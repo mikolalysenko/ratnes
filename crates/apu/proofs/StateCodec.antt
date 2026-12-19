@@ -1,0 +1,302 @@
+-- Round-trip, key-injectivity, and observability theorems for the APU savestate codec.
+
+from Prim.Native.Nat use ℕ
+from Rattle.apu.crate.proofs.Codec use
+    bind-encode-bool, bind-encode-option-bool, bind-encode-option-u8, bind-encode-u16,
+    bind-encode-u32, bind-encode-u8, decode-bind-ok, encode-bool-prefix-inj,
+    of_little_endian-little_endian
+from Rattle.apu.crate.proofs.Observability use obseq-after-events
+from Rattle.apu.specs.Apu use apu_dmc_request, apu_irq, apu_read_status
+from Rattle.apu.specs.Codec use decode_bind, encode_bool
+from Rattle.apu.specs.Observability use ApuEvent, ObsEq, run_events
+from Rattle.apu.specs.StateCodec use
+    ApuValid, DmcValid, EnvelopeValid, FrameValid, NoiseValid, PulseValid, SweepValid,
+    TriangleValid, bool_eq_b, decode_apu, decode_dmc, decode_envelope, decode_frame, decode_length,
+    decode_noise, decode_pulse, decode_sweep, decode_triangle, encode_apu, encode_dmc,
+    encode_envelope, encode_frame, encode_key, encode_length, encode_noise, encode_pulse,
+    encode_sweep, encode_triangle
+from Rattle.apu.types use
+    Apu, InvalidBool, InvalidEnumTag, Truncated, dmc-Dmc, envelope-Envelope, frame-FrameCounter,
+    length-LengthCounter, noise-Noise, pulse-Pulse, state-ApuStateError, sweep-Sweep,
+    triangle-Triangle
+from RattleGenerated.Prelude use Ok, Result
+from native.Bool use ltb
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, append-nil, append_assoc, ◌++◌, []
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+bool-eq-b-refl : (b : Bool) → bool_eq_b b b ≡ true
+bool-eq-b-refl false = refl
+bool-eq-b-refl true = refl
+
+-- ---- Per-struct round-trip lemmas (with arbitrary trailing bytes) ----
+
+pub decode-encode-envelope :
+  (e : envelope-Envelope) (rest : List ℕ) →
+  EnvelopeValid e →
+  decode_envelope (encode_envelope e ++ rest) ≡ Ok (e, rest)
+decode-encode-envelope e rest (hv, hd, hdec) =
+  simp (append_assoc,
+        bind-encode-bool Truncated InvalidBool,
+        bind-encode-u8 Truncated)
+    (grind only (hv, hd, hdec))
+
+pub bind-encode-envelope :
+  {B : Type 0} (k : envelope-Envelope → List ℕ → Result (B × List ℕ) state-ApuStateError)
+  (e : envelope-Envelope) (rest : List ℕ) →
+  EnvelopeValid e →
+  decode_bind decode_envelope k (encode_envelope e ++ rest) ≡ k e rest
+bind-encode-envelope k e rest hv =
+  decode-bind-ok decode_envelope k (encode_envelope e ++ rest) rest e (decode-encode-envelope e rest hv)
+
+pub decode-encode-length :
+  (l : length-LengthCounter) (rest : List ℕ) →
+  decode_length (encode_length l ++ rest) ≡ Ok (l, rest)
+decode-encode-length l rest =
+  simp (append_assoc,
+        bind-encode-bool Truncated InvalidBool,
+        bind-encode-u8 Truncated)
+    refl
+
+pub bind-encode-length :
+  {B : Type 0} (k : length-LengthCounter → List ℕ → Result (B × List ℕ) state-ApuStateError)
+  (l : length-LengthCounter) (rest : List ℕ) →
+  decode_bind decode_length k (encode_length l ++ rest) ≡ k l rest
+bind-encode-length k l rest =
+  decode-bind-ok decode_length k (encode_length l ++ rest) rest l (decode-encode-length l rest)
+
+pub decode-encode-sweep :
+  (s : sweep-Sweep) (expect_ones : Bool) (rest : List ℕ) →
+  SweepValid s expect_ones →
+  decode_sweep expect_ones (encode_sweep s ++ rest) ≡ Ok (s, rest)
+decode-encode-sweep s expect_ones rest (hp, hs, hd, hones) =
+  simp (append_assoc,
+        bind-encode-bool Truncated InvalidBool,
+        bind-encode-u8 Truncated)
+    (grind only (hp, hs, hd, hones, bool-eq-b-refl expect_ones))
+
+pub bind-encode-sweep :
+  {B : Type 0} (expect_ones : Bool)
+  (k : sweep-Sweep → List ℕ → Result (B × List ℕ) state-ApuStateError)
+  (s : sweep-Sweep) (rest : List ℕ) →
+  SweepValid s expect_ones →
+  decode_bind (decode_sweep expect_ones) k (encode_sweep s ++ rest) ≡ k s rest
+bind-encode-sweep expect_ones k s rest hs =
+  decode-bind-ok (decode_sweep expect_ones) k (encode_sweep s ++ rest) rest s
+    (decode-encode-sweep s expect_ones rest hs)
+
+pub decode-encode-pulse :
+  (p : pulse-Pulse) (expect_ones : Bool) (rest : List ℕ) →
+  PulseValid p expect_ones →
+  decode_pulse expect_ones (encode_pulse p ++ rest) ≡ Ok (p, rest)
+decode-encode-pulse p expect_ones rest (hd, hdp, htp, htc, henv, hsw) =
+  let c : (ltb 3 p.duty || ltb 7 p.duty_pos || ltb 2047 p.timer_period || ltb 2047 p.timer_counter) ≡ false =
+    grind only (hd, hdp, htp, htc) in
+  simp (append_assoc,
+        bind-encode-u8 Truncated,
+        bind-encode-u16 Truncated _ p.timer_period _ (omega htp),
+        bind-encode-u16 Truncated _ p.timer_counter _ (omega htc),
+        of_little_endian-little_endian 2 p.timer_period (omega htp),
+        of_little_endian-little_endian 2 p.timer_counter (omega htc),
+        c,
+        bind-encode-envelope _ p.envelope _ henv,
+        bind-encode-sweep expect_ones _ p.sweep _ hsw,
+        bind-encode-length _ p.length rest)
+    refl
+
+pub bind-encode-pulse :
+  {B : Type 0} (expect_ones : Bool)
+  (k : pulse-Pulse → List ℕ → Result (B × List ℕ) state-ApuStateError)
+  (p : pulse-Pulse) (rest : List ℕ) →
+  PulseValid p expect_ones →
+  decode_bind (decode_pulse expect_ones) k (encode_pulse p ++ rest) ≡ k p rest
+bind-encode-pulse expect_ones k p rest hp =
+  decode-bind-ok (decode_pulse expect_ones) k (encode_pulse p ++ rest) rest p
+    (decode-encode-pulse p expect_ones rest hp)
+
+pub decode-encode-triangle :
+  (t : triangle-Triangle) (rest : List ℕ) →
+  TriangleValid t →
+  decode_triangle (encode_triangle t ++ rest) ≡ Ok (t, rest)
+decode-encode-triangle t rest (hr, hl, htp, htc, hs) =
+  simp (append_assoc,
+        bind-encode-bool Truncated InvalidBool,
+        bind-encode-u8 Truncated,
+        bind-encode-u16 Truncated _ t.timer_period _ (omega htp),
+        bind-encode-u16 Truncated _ t.timer_counter _ (omega htc),
+        bind-encode-length _ t.length rest)
+    (grind only (hr, hl, htp, htc, hs))
+
+pub bind-encode-triangle :
+  {B : Type 0} (k : triangle-Triangle → List ℕ → Result (B × List ℕ) state-ApuStateError)
+  (t : triangle-Triangle) (rest : List ℕ) →
+  TriangleValid t →
+  decode_bind decode_triangle k (encode_triangle t ++ rest) ≡ k t rest
+bind-encode-triangle k t rest ht =
+  decode-bind-ok decode_triangle k (encode_triangle t ++ rest) rest t
+    (decode-encode-triangle t rest ht)
+
+pub decode-encode-noise :
+  (n : noise-Noise) (expect_pal : Bool) (rest : List ℕ) →
+  NoiseValid n expect_pal →
+  decode_noise expect_pal (encode_noise n ++ rest) ≡ Ok (n, rest)
+decode-encode-noise n expect_pal rest (hpal, hpi, htc, hsh, henv) =
+  let c1 : not (bool_eq_b n.pal expect_pal) ≡ false =
+    grind only (hpal, bool-eq-b-refl expect_pal) in
+  let c2 : (ltb 15 n.period_index || ltb 32767 n.shift) ≡ false =
+    grind only (hpi, hsh) in
+  simp (append_assoc,
+        bind-encode-bool Truncated InvalidBool,
+        bind-encode-u8 Truncated,
+        bind-encode-u16 Truncated _ n.timer_counter _ htc,
+        bind-encode-u16 Truncated _ n.shift _ (omega hsh),
+        of_little_endian-little_endian 2 n.timer_counter htc,
+        of_little_endian-little_endian 2 n.shift (omega hsh),
+        c1, c2,
+        bind-encode-envelope _ n.envelope _ henv,
+        bind-encode-length _ n.length rest)
+    refl
+
+pub bind-encode-noise :
+  {B : Type 0} (expect_pal : Bool)
+  (k : noise-Noise → List ℕ → Result (B × List ℕ) state-ApuStateError)
+  (n : noise-Noise) (rest : List ℕ) →
+  NoiseValid n expect_pal →
+  decode_bind (decode_noise expect_pal) k (encode_noise n ++ rest) ≡ k n rest
+bind-encode-noise expect_pal k n rest hn =
+  decode-bind-ok (decode_noise expect_pal) k (encode_noise n ++ rest) rest n
+    (decode-encode-noise n expect_pal rest hn)
+
+pub decode-encode-dmc :
+  (d : dmc-Dmc) (expect_pal : Bool) (rest : List ℕ) →
+  DmcValid d expect_pal →
+  decode_dmc expect_pal (encode_dmc d ++ rest) ≡ Ok (d, rest)
+decode-encode-dmc d expect_pal rest (hpal, hri, htc, hol, hsa, hsl, hca, hbr, hbits) =
+  simp (append_assoc,
+        bind-encode-bool Truncated InvalidBool,
+        bind-encode-u8 Truncated,
+        bind-encode-u16 Truncated _ d.timer_counter _ htc,
+        bind-encode-u16 Truncated _ d.sample_address _ hsa,
+        bind-encode-u16 Truncated _ d.sample_length _ hsl,
+        bind-encode-u16 Truncated _ d.current_address _ hca,
+        bind-encode-u16 Truncated _ d.bytes_remaining _ hbr,
+        bind-encode-option-u8 Truncated InvalidEnumTag)
+    (grind only (hpal, hri, hol, hbits, bool-eq-b-refl expect_pal))
+
+pub bind-encode-dmc :
+  {B : Type 0} (expect_pal : Bool)
+  (k : dmc-Dmc → List ℕ → Result (B × List ℕ) state-ApuStateError)
+  (d : dmc-Dmc) (rest : List ℕ) →
+  DmcValid d expect_pal →
+  decode_bind (decode_dmc expect_pal) k (encode_dmc d ++ rest) ≡ k d rest
+bind-encode-dmc expect_pal k d rest hd =
+  decode-bind-ok (decode_dmc expect_pal) k (encode_dmc d ++ rest) rest d
+    (decode-encode-dmc d expect_pal rest hd)
+
+pub decode-encode-frame :
+  (f : frame-FrameCounter) (expect_pal : Bool) (rest : List ℕ) →
+  FrameValid f expect_pal →
+  decode_frame expect_pal (encode_frame f ++ rest) ≡ Ok (f, rest)
+decode-encode-frame f expect_pal rest (hpal, hcyc, hdel) =
+  simp (append_assoc,
+        bind-encode-bool Truncated InvalidBool,
+        bind-encode-u8 Truncated,
+        bind-encode-u32 Truncated _ f.cycle _ (omega hcyc),
+        bind-encode-option-bool Truncated InvalidBool InvalidEnumTag)
+    (grind only (hpal, hcyc, hdel, bool-eq-b-refl expect_pal))
+
+pub bind-encode-frame :
+  {B : Type 0} (expect_pal : Bool)
+  (k : frame-FrameCounter → List ℕ → Result (B × List ℕ) state-ApuStateError)
+  (f : frame-FrameCounter) (rest : List ℕ) →
+  FrameValid f expect_pal →
+  decode_bind (decode_frame expect_pal) k (encode_frame f ++ rest) ≡ k f rest
+bind-encode-frame expect_pal k f rest hf =
+  decode-bind-ok (decode_frame expect_pal) k (encode_frame f ++ rest) rest f
+    (decode-encode-frame f expect_pal rest hf)
+
+-- ---- Whole-APU round-trip theorem ----
+
+pub decode-encode-apu :
+  (a : Apu) (rest : List ℕ) →
+  ApuValid a →
+  decode_apu a.pal (encode_apu a ++ rest) ≡ Ok (a, rest)
+decode-encode-apu a rest (hp1, hp2, htr, hno, hdmc, hfr) =
+  let e_fr = encode_frame a.frame ++ rest in
+  let e_dmc = encode_dmc a.dmc ++ e_fr in
+  let e_no = encode_noise a.noise ++ e_dmc in
+  let e_tr = encode_triangle a.triangle ++ e_no in
+  let e_p2 = encode_pulse a.pulse2 ++ e_tr in
+  let e_p1 = encode_pulse a.pulse1 ++ e_p2 in
+  let e_odd = encode_bool a.odd_cycle ++ e_p1 in
+  let assoc : encode_apu a ++ rest ≡ encode_bool a.pal ++ e_odd =
+    simp (append_assoc) refl in
+  let c : not (bool_eq_b a.pal a.pal) ≡ false =
+    grind only (bool-eq-b-refl a.pal) in
+  ap (decode_apu a.pal) assoc
+  ∙ bind-encode-bool Truncated InvalidBool _ a.pal e_odd
+  ∙ rw c
+      (bind-encode-bool Truncated InvalidBool _ a.odd_cycle e_p1
+       ∙ bind-encode-pulse true _ a.pulse1 e_p2 hp1
+       ∙ bind-encode-pulse false _ a.pulse2 e_tr hp2
+       ∙ bind-encode-triangle _ a.triangle e_no htr
+       ∙ bind-encode-noise a.pal _ a.noise e_dmc hno
+       ∙ bind-encode-dmc a.pal _ a.dmc e_fr hdmc
+       ∙ bind-encode-frame a.pal _ a.frame rest hfr)
+
+pub decode-encode-apu-exact :
+  (a : Apu) →
+  ApuValid a →
+  decode_apu a.pal (encode_apu a) ≡ Ok (a, [])
+decode-encode-apu-exact a hv =
+  ap (decode_apu a.pal) (sym (append-nil (encode_apu a)))
+  ∙ decode-encode-apu a [] hv
+
+-- ---- Key injectivity and connection to CPU observability ----
+
+-- `encode_key` is identical to `encode_apu`: it omits zero fields of `Apu`.
+-- Equal keys imply identical APU states (and hence identical `ObsEq` states).
+abbrev apu_tail : Apu → List ℕ
+apu_tail a =
+  encode_bool a.odd_cycle ++ (encode_pulse a.pulse1 ++ (encode_pulse a.pulse2 ++
+    (encode_triangle a.triangle ++ (encode_noise a.noise ++ (encode_dmc a.dmc ++ encode_frame a.frame)))))
+
+encode-apu-cons : (a : Apu) → encode_apu a ≡ encode_bool a.pal ++ apu_tail a
+encode-apu-cons _ = simp (append_assoc) refl
+
+pub key-injective :
+  (a b : Apu) →
+  ApuValid a → ApuValid b →
+  encode_key a ≡ encode_key b →
+  a ≡ b
+key-injective a b ha hb eq =
+  let eq_norm : encode_bool a.pal ++ apu_tail a ≡ encode_bool b.pal ++ apu_tail b =
+    sym (encode-apu-cons a) ∙ eq ∙ encode-apu-cons b in
+  let pal_eq : a.pal ≡ b.pal =
+    encode-bool-prefix-inj a.pal b.pal (apu_tail a) (apu_tail b) eq_norm in
+  let dec_a : decode_apu a.pal (encode_apu a) ≡ Ok (a, []) = decode-encode-apu-exact a ha in
+  let dec_b : decode_apu b.pal (encode_apu b) ≡ Ok (b, []) = decode-encode-apu-exact b hb in
+  grind only (eq, pal_eq, dec_a, dec_b)
+
+pub obseq-refl : (a : Apu) → ObsEq a a
+obseq-refl _ = (refl, refl, refl, refl, refl, refl,
+  (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl), refl)
+
+pub key-implies-obseq :
+  (a b : Apu) →
+  ApuValid a → ApuValid b →
+  encode_key a ≡ encode_key b →
+  ObsEq a b
+key-implies-obseq a b ha hb eq =
+  let ab : a ≡ b = key-injective a b ha hb eq in
+  subst (λ x. ObsEq a x) ab (obseq-refl a)
+
+pub key-after-events :
+  (a b : Apu) (events : List ApuEvent) →
+  ApuValid a → ApuValid b →
+  encode_key a ≡ encode_key b →
+  (apu_irq (run_events a events) ≡ apu_irq (run_events b events))
+  × (apu_dmc_request (run_events a events) ≡ apu_dmc_request (run_events b events))
+  × ((apu_read_status (run_events a events)).1 ≡ (apu_read_status (run_events b events)).1)
+key-after-events a b events ha hb eq =
+  obseq-after-events {a = a} {b = b} events (key-implies-obseq a b ha hb eq)

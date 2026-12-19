@@ -176,14 +176,96 @@ transition system.
 
 ## What was not proved
 
-- The 26 savestate codec functions in `crates/apu/src/state.rt` are proved
-  `#[total]` (with `pos ≤ data.len()` bounds on private helpers) but do not yet
-  have round-trip (`load (save a) ≡ Ok (a, len)`) specs.
 - `dmc_supply` non-interference (`obseq-dmc-supply`) is proved for two
   independent bytes `d1` and `d2`, and `ApuEvent::EvDmcSupply` wraps a single
   byte; an even more general event trace carrying independent byte pairs for
   `EvDmcSupply` follows immediately from the same lemma.
-- `FrameCounter::cycle ≤ 41566` remains unstated as a struct invariant for the
-  reason noted in the totality work (`load_frame` accepts up to `41566` in
-  every mode while `step_ntsc` resets at `29830`/`37282` and PAL 4-step at
-  `33254`).
+- `FrameCounter::cycle ≤ 41566` remains unstated as a struct invariant because
+  `FrameCounter::clock` transiently sets `cycle` to `29830`/`37282`/`33254`/
+  `41566` before calling `step_ntsc`/`step_pal`, and `load_frame` checks
+  `cycle > 41566` uniformly across all four modes. The round-trip theorem
+  therefore includes `f.cycle ≤ 41566` explicitly in `FrameValid`/`ApuValid`.
+
+## Savestate codec (`crates/apu/src/state.rt`, GitHub issue #11)
+
+The APU savestate codec is specified in
+[specs/Codec.antt](../crates/apu/specs/Codec.antt) and
+[specs/StateCodec.antt](../crates/apu/specs/StateCodec.antt), proved in
+[proofs/Codec.antt](../crates/apu/proofs/Codec.antt) and
+[proofs/StateCodec.antt](../crates/apu/proofs/StateCodec.antt), and linked to
+all 26 functions of [crates/apu/src/state.rt](../crates/apu/src/state.rt) via
+`ensures codec` clauses.
+
+### Invariant mismatches found and fixed
+
+Comparing `state.rt`'s `load` checks against `Apu`'s `ghost` invariants found
+six checks that were not yet invariants of the type:
+
+- **Fixed (5 cross-struct `pub ghost` invariants added to `Apu` in `crates/apu/src/lib.rt`):**
+  - `noise_pal: { noise.pal ≡ pal }`
+  - `dmc_pal: { dmc.pal ≡ pal }`
+  - `frame_pal: { frame.pal ≡ pal }`
+  - `pulse1_ones: { pulse1.sweep.ones_complement ≡ true }`
+  - `pulse2_twos: { pulse2.sweep.ones_complement ≡ false }`
+  Previously, an `Apu` value could satisfy every `ghost` field yet be rejected
+  by `load(save(a), a.pal)` with `RegionMismatch` or `InvalidValue`. All 65
+  APU method `ensures sem` proofs already preserve these five fields without
+  changing any sub-struct contract or runtime behaviour.
+- **Documented (not changed):** `frame.cycle ≤ 41566` is checked by
+  `load_frame` across all modes, whereas `FrameCounter::clock` transiently sets
+  `cycle` to `29830`/`37282`/`33254`/`41566` before calling `step_ntsc`/
+  `step_pal`. Changing `load_frame` or refactoring `step_ntsc`/`step_pal` was
+  avoided; `FrameValid` states `f.cycle ≤ 41566` explicitly.
+
+### Reusable byte-codec lemma set
+
+`specs/Codec.antt` and `proofs/Codec.antt` have zero crate-specific types and
+can be copied verbatim by `cpu`, `ppu`, `cart`, `nes`, `movie`, and `search`:
+
+- **Specs (`specs/Codec.antt`):** `encode_u8`, `encode_bool`, `encode_u16`,
+  `encode_u32` (via `Rattle.core.specs.Numbers.Bits.little_endian`),
+  `encode_option_u8`, `encode_option_bool`; matching `decode_*` parameterized
+  by error constructors; `decode_bind`; and `decode_step` for `&mut usize`
+  slice readers (`drop old_pos bytes` -> `drop new_pos bytes`).
+- **Lemmas (`proofs/Codec.antt`):**
+  - `of_little_endian-little_endian` (arbitrary byte count `count`)
+  - `length-of-drop-nil`, `head-eq-of-append`, `drop-cons-of-get_elem?`
+  - `decode-bind-ok`
+  - `decode-encode-{u8,bool,u16,u32,option-u8,option-bool}` (with trailing `rest`)
+  - `bind-encode-{u8,bool,u16,u32,option-u8,option-bool}`
+  - `encode-bool-prefix-inj`
+
+### Codec theorems proved
+
+1. **Implementation matches spec (`crates/apu/src/state.rt`):**
+   - `save`: `out.new ≡ out.old ++ specs.encode_apu apu.now`
+   - `key`: `out.new ≡ out.old ++ specs.encode_key apu.now`
+   - `load`:
+     ```antt
+     elim result [
+       Ok pair ↦ (pair.1 ≤ length «data».now) × (specs.decode_apu expect_pal «data».now ≡ Ok (pair.0, drop pair.1 «data».now))
+     | Err e ↦ specs.decode_apu expect_pal «data».now ≡ Err e
+     ]
+     ```
+   - All private `put_*`, `save_*`, `get_*`, `load_*` helpers carry matching
+     `ensures codec` clauses. (`default_tactic = (auto, append_assoc)` closed
+     every `save_*`/`put_*` and every `load_*` goal with no manual proof; only
+     `get_u8`, `get_u16`, `get_u32` needed `drop-cons-of-get_elem?`.)
+2. **Round trip (`crates/apu/proofs/StateCodec.antt`):**
+   - Per-struct `decode-encode-{envelope,length,sweep,pulse,triangle,noise,dmc,frame}`
+     and `bind-encode-*` helpers with arbitrary trailing `rest : List ℕ`.
+   - `decode-encode-apu : (a : Apu) (rest : List ℕ) → ApuValid a → decode_apu a.pal (encode_apu a ++ rest) ≡ Ok (a, rest)`
+   - `decode-encode-apu-exact : (a : Apu) → ApuValid a → decode_apu a.pal (encode_apu a) ≡ Ok (a, [])`
+   - Paired with `load`'s `ensures codec` and `length-of-drop-nil`, calling
+     `load` on `encode_apu a` returns `Ok (a, length (encode_apu a))`.
+3. **Key injectivity and observability (`crates/apu/proofs/StateCodec.antt`):**
+   - For `crates/apu`, `key` omits **zero** fields (`encode_key = encode_apu`).
+   - `key-injective : (a b : Apu) → ApuValid a → ApuValid b → encode_key a ≡ encode_key b → a ≡ b`
+   - `key-implies-obseq : (a b : Apu) → ApuValid a → ApuValid b → encode_key a ≡ encode_key b → ObsEq a b`
+   - `key-after-events`: equal keys yield equal `irq`, `dmc_request`, and
+     `read_status` bytes after any finite `List ApuEvent`.
+4. **Loader totality on arbitrary bytes:** `state::load` is `#[total]` with
+   no `requires`, and `Apu` carries all range and cross-struct `ghost`
+   invariants, so for any `data: &[u8]` and `expect_pal: bool`, `load` always
+   terminates without panicking and returns either `Err(_)` or `Ok((apu, pos))`
+   where `apu` satisfies every invariant and `pos <= data.len()`.
