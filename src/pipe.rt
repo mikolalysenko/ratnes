@@ -1,0 +1,723 @@
+//! `ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm]`:
+//! interactive line-and-binary protocol over stdin/stdout (docs/pipe-protocol.md).
+//!
+//! Every frame step calls `Nes::run_frame`; this module adds no machine behaviour.
+#![dialect(Rust)]
+
+use cart::{CartError, Region, Rom};
+use movie::{ExpansionDevice, Frame, Movie, PortDevice};
+use nes::{Input, Nes, Output, PowerOn, RamInit, StateError};
+use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
+
+const PROTOCOL_VERSION: u32 = 1;
+const FRAME_WIDTH: u32 = 256;
+const FRAME_HEIGHT: u32 = 240;
+const PIXEL_COUNT: usize = 61_440;
+const VIDEO_BYTES: usize = PIXEL_COUNT * 2;
+const PALETTE_ENTRIES: usize = 512;
+const PALETTE_BYTES: usize = PALETTE_ENTRIES * 3;
+const MAX_LINE_BYTES: usize = 4096;
+const RAM_SIZE: usize = 2048;
+
+struct Options {
+    rom: String,
+    movie: Option<String>,
+    force: bool,
+    record: Option<String>,
+}
+
+struct Session {
+    nes: Nes,
+    out: Output,
+    image: Vec<u8>,
+    power_on: PowerOn,
+    loaded_movie: Option<Movie>,
+    movie_cursor: usize,
+    record_path: Option<String>,
+    recorded: Vec<Frame>,
+    resampler: crate::wav::Resampler,
+    quit: bool,
+    exit_ok: bool,
+}
+
+/// `args` is what follows `pipe` on the command line.
+pub fn command(args: &[String]) -> ExitCode {
+    let options = match parse_args(args) {
+        Some(opts) => opts,
+        None => {
+            crate::say("usage: ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm]\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(ref rec) = options.record {
+        if !rec.ends_with(".rnm") {
+            crate::say("ratnes: --record expects a .rnm path\n");
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut session = match init_session(&options) {
+        Some(s) => s,
+        None => return ExitCode::FAILURE,
+    };
+    run_loop(&mut session)
+}
+
+fn parse_args(args: &[String]) -> Option<Options> {
+    let mut opts = Options { rom: String::new(), movie: None, force: false, record: None };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--force" {
+            opts.force = true;
+        } else if arg == "--movie" || arg == "--record" {
+            i += 1;
+            if i >= args.len() {
+                return None;
+            }
+            if arg == "--movie" {
+                opts.movie = Some(args[i].clone());
+            } else {
+                opts.record = Some(args[i].clone());
+            }
+        } else if opts.rom.is_empty() && !arg.starts_with("--") {
+            opts.rom = arg.clone();
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if opts.rom.is_empty() { None } else { Some(opts) }
+}
+
+fn init_session(options: &Options) -> Option<Session> {
+    let image = match std::fs::read(&options.rom) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read the ROM image\n");
+            return None;
+        }
+    };
+    let rom = match cart::parse(&image) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::say("ratnes: not a ROM image that ratnes can read\n");
+            return None;
+        }
+    };
+    let loaded_movie = match load_optional_movie(options, &image, &rom) {
+        Ok(m) => m,
+        Err(()) => return None,
+    };
+    let power_on = match &loaded_movie {
+        Some(m) => crate::run::to_nes_power_on(m.header.power_on),
+        None => PowerOn::default(),
+    };
+    let nes = match Nes::power_on(rom, power_on) {
+        Ok(n) => n,
+        Err(CartError::UnsupportedMapper(_)) => {
+            crate::say("ratnes: this cartridge board is not supported yet\n");
+            return None;
+        }
+    };
+    let timing = nes::clock::timing(nes.region);
+    let resampler = crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div);
+    let mut out = Output::new();
+    out.want_audio = true;
+    Some(Session {
+        nes,
+        out,
+        image,
+        power_on,
+        loaded_movie,
+        movie_cursor: 0,
+        record_path: options.record.clone(),
+        recorded: Vec::new(),
+        resampler,
+        quit: false,
+        exit_ok: true,
+    })
+}
+
+fn load_optional_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Option<Movie>, ()> {
+    let path = match &options.movie {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let m = crate::run::load_movie_path(path, options.force, image, rom)?;
+    Ok(Some(m))
+}
+
+fn run_loop(s: &mut Session) -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+
+    let greeting = format!(
+        "ok ratnes-pipe {} {} {} {} {}\n",
+        PROTOCOL_VERSION,
+        region_str(s.nes.region),
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+        crate::wav::SAMPLE_RATE,
+    );
+    if write_flushed(&mut output, greeting.as_bytes()).is_err() {
+        return ExitCode::FAILURE;
+    }
+
+    let mut line_buf: Vec<u8> = Vec::new();
+    while !s.quit {
+        line_buf.clear();
+        match read_bounded_line(&mut input, &mut line_buf) {
+            LineRead::Eof => {
+                if !flush_recording(s) {
+                    s.exit_ok = false;
+                }
+                break;
+            }
+            LineRead::IoError => {
+                s.exit_ok = false;
+                break;
+            }
+            LineRead::TooLong => {
+                if write_err(&mut output, "line too long").is_err() {
+                    return ExitCode::FAILURE;
+                }
+            }
+            LineRead::Ok => {
+                if handle_line(s, &line_buf, &mut output).is_err() {
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    if s.exit_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+enum LineRead {
+    Ok,
+    Eof,
+    TooLong,
+    IoError,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> LineRead {
+    let n = match reader.read_until(b'\n', buf) {
+        Ok(n) => n,
+        Err(_) => return LineRead::IoError,
+    };
+    if n == 0 {
+        return LineRead::Eof;
+    }
+    if buf.len() > MAX_LINE_BYTES {
+        let ended = buf[buf.len() - 1] == b'\n';
+        if !ended {
+            let mut discard: Vec<u8> = Vec::new();
+            loop {
+                discard.clear();
+                match reader.read_until(b'\n', &mut discard) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if discard[discard.len() - 1] == b'\n' {
+                            break;
+                        }
+                    }
+                    Err(_) => return LineRead::IoError,
+                }
+            }
+        }
+        return LineRead::TooLong;
+    }
+    LineRead::Ok
+}
+
+fn handle_line<W: Write>(s: &mut Session, raw: &[u8], out: &mut W) -> io::Result<()> {
+    let mut end = raw.len();
+    if end > 0 && raw[end - 1] == b'\n' {
+        end -= 1;
+    }
+    if end > 0 && raw[end - 1] == b'\r' {
+        end -= 1;
+    }
+    let slice = &raw[0..end];
+    if slice.is_empty() {
+        return write_err(out, "empty command");
+    }
+    if has_control_byte(slice) {
+        return write_err(out, "invalid control byte");
+    }
+    let line = match core::str::from_utf8(slice) {
+        Ok(text) => text,
+        Err(_) => return write_err(out, "invalid utf-8"),
+    };
+    dispatch(s, line, out)
+}
+
+fn has_control_byte(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 || bytes[i] == b'\r' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn dispatch<W: Write>(s: &mut Session, line: &str, out: &mut W) -> io::Result<()> {
+    if line.starts_with("save ") {
+        return cmd_save(s, &line[5..line.len()], out);
+    }
+    if line.starts_with("load ") {
+        return cmd_load(s, &line[5..line.len()], out);
+    }
+    let parts = split_strict_spaces(line);
+    if parts.is_empty() {
+        return write_err(out, "invalid spacing");
+    }
+    let cmd = parts[0];
+    if cmd == "step" {
+        cmd_step(s, &parts, out)
+    } else if cmd == "step_n" {
+        cmd_step_n(s, &parts, out)
+    } else if cmd == "step_movie" {
+        cmd_step_movie(s, &parts, out)
+    } else if cmd == "movie" {
+        cmd_movie(s, &parts, out)
+    } else if cmd == "palette" {
+        cmd_palette(s, &parts, out)
+    } else if cmd == "reset" {
+        cmd_reset(s, &parts, out)
+    } else if cmd == "peek" {
+        cmd_peek(s, &parts, out)
+    } else if cmd == "time" {
+        cmd_time(s, &parts, out)
+    } else if cmd == "hash" {
+        cmd_hash(s, &parts, out)
+    } else if cmd == "quit" {
+        cmd_quit(s, &parts, out)
+    } else if cmd == "save" || cmd == "load" {
+        write_err(out, "missing path")
+    } else {
+        write_err(out, "unknown command")
+    }
+}
+
+/// Splits on single ASCII spaces, rejecting leading, trailing, or doubled spaces.
+fn split_strict_spaces(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b' ' {
+            if i == start {
+                return Vec::new();
+            }
+            parts.push(&line[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts
+}
+
+fn cmd_step<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 3 {
+        return write_err(out, "usage: step <pad0> <pad1>");
+    }
+    let pad0 = match parse_hex_byte(parts[1]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pad0 byte"),
+    };
+    let pad1 = match parse_hex_byte(parts[2]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pad1 byte"),
+    };
+    let frame = Frame { pads: [pad0, pad1], reset: false, power: false, extra_commands: 0 };
+    step_and_reply(s, frame, out)
+}
+
+fn cmd_step_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 {
+        return write_err(out, "usage: step_movie");
+    }
+    let frame = match &s.loaded_movie {
+        None => return write_err(out, "no movie loaded"),
+        Some(m) => {
+            if s.movie_cursor >= m.frames.len() {
+                return write_err(out, "end of movie");
+            }
+            m.frames[s.movie_cursor]
+        }
+    };
+    s.movie_cursor += 1;
+    if frame.power && !power_cycle(s) {
+        return write_err(out, "failed to power cycle ROM");
+    }
+    step_and_reply(s, frame, out)
+}
+
+fn step_and_reply<W: Write>(s: &mut Session, frame: Frame, out: &mut W) -> io::Result<()> {
+    s.out.want_audio = true;
+    s.out.audio.clear();
+    s.resampler.samples.clear();
+    s.nes.run_frame(Input { pads: frame.pads, reset: frame.reset }, &mut s.out);
+    if s.record_path.is_some() {
+        s.recorded.push(frame);
+    }
+    let audio_bytes = drain_audio_bytes(s);
+    let header = format!(
+        "frame {} {} {} {}\n",
+        s.nes.frames(),
+        s.nes.counters.cycles,
+        VIDEO_BYTES,
+        audio_bytes.len(),
+    );
+    out.write_all(header.as_bytes())?;
+    write_pixels_raw(&s.out.video.pixels, out)?;
+    out.write_all(&audio_bytes)?;
+    out.write_all(b"end\n")?;
+    out.flush()
+}
+
+fn drain_audio_bytes(s: &mut Session) -> Vec<u8> {
+    let mut i = 0;
+    while i < s.out.audio.len() {
+        let lv = s.out.audio[i];
+        s.resampler.push(lv.pulse1, lv.pulse2, lv.triangle, lv.noise, lv.dmc);
+        i += 1;
+    }
+    s.out.audio.clear();
+    let mut bytes: Vec<u8> = Vec::with_capacity(s.resampler.samples.len() * 2);
+    let mut j = 0;
+    while j < s.resampler.samples.len() {
+        bytes.extend_from_slice(&s.resampler.samples[j].to_le_bytes());
+        j += 1;
+    }
+    s.resampler.samples.clear();
+    bytes
+}
+
+fn write_pixels_raw<W: Write>(pixels: &[u16; PIXEL_COUNT], out: &mut W) -> io::Result<()> {
+    let mut raw: Vec<u8> = Vec::with_capacity(VIDEO_BYTES);
+    let mut i = 0;
+    while i < PIXEL_COUNT {
+        let p = pixels[i] & 0x01FF;
+        raw.extend_from_slice(&p.to_le_bytes());
+        i += 1;
+    }
+    out.write_all(&raw)
+}
+
+fn cmd_step_n<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 4 {
+        return write_err(out, "usage: step_n <count> <pad0> <pad1>");
+    }
+    let count = match crate::number(parts[1], 10) {
+        Some(v) => v,
+        None => return write_err(out, "invalid frame count"),
+    };
+    let pad0 = match parse_hex_byte(parts[2]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pad0 byte"),
+    };
+    let pad1 = match parse_hex_byte(parts[3]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pad1 byte"),
+    };
+    let frame = Frame { pads: [pad0, pad1], reset: false, power: false, extra_commands: 0 };
+    let input = Input { pads: [pad0, pad1], reset: false };
+    s.out.want_audio = false;
+    s.out.audio.clear();
+    let mut i: u64 = 0;
+    while i < count {
+        s.nes.run_frame(input, &mut s.out);
+        if s.record_path.is_some() {
+            s.recorded.push(frame);
+        }
+        i += 1;
+    }
+    write_ok(out, &format!("stepped {} {} {}", count, s.nes.frames(), s.nes.counters.cycles))
+}
+
+fn cmd_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 {
+        return write_err(out, "usage: movie");
+    }
+    let total = match &s.loaded_movie {
+        Some(m) => m.frames.len(),
+        None => 0,
+    };
+    write_ok(out, &format!("movie {} {}", s.movie_cursor, total))
+}
+
+fn cmd_palette<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 {
+        return write_err(out, "usage: palette");
+    }
+    let mut rgb: Vec<u8> = Vec::with_capacity(PALETTE_BYTES);
+    let mut p: u16 = 0;
+    while p < (PALETTE_ENTRIES as u16) {
+        let (r, g, b) = crate::png::pixel_to_rgb(p, s.nes.region);
+        rgb.push(r);
+        rgb.push(g);
+        rgb.push(b);
+        p += 1;
+    }
+    let header = format!("data {}\n", PALETTE_BYTES);
+    out.write_all(header.as_bytes())?;
+    out.write_all(&rgb)?;
+    out.write_all(b"end\n")?;
+    out.flush()
+}
+
+fn cmd_reset<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 {
+        return write_err(out, "usage: reset");
+    }
+    s.out.want_audio = false;
+    s.out.audio.clear();
+    let frame = Frame { pads: [0, 0], reset: true, power: false, extra_commands: 0 };
+    s.nes.run_frame(Input { pads: [0, 0], reset: true }, &mut s.out);
+    if s.record_path.is_some() {
+        s.recorded.push(frame);
+    }
+    write_ok(out, &format!("reset {} {}", s.nes.frames(), s.nes.counters.cycles))
+}
+
+fn cmd_save<W: Write>(s: &mut Session, path: &str, out: &mut W) -> io::Result<()> {
+    if path.is_empty() || path.starts_with(' ') || path.ends_with(' ') {
+        return write_err(out, "invalid save path");
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    s.nes.save(&mut bytes);
+    let len = bytes.len();
+    if std::fs::write(path, bytes).is_err() {
+        return write_err(out, "cannot write state file");
+    }
+    write_ok(out, &format!("saved {}", len))
+}
+
+fn cmd_load<W: Write>(s: &mut Session, path: &str, out: &mut W) -> io::Result<()> {
+    if path.is_empty() || path.starts_with(' ') || path.ends_with(' ') {
+        return write_err(out, "invalid load path");
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return write_err(out, "cannot read state file"),
+    };
+    if let Err(err) = s.nes.restore(&bytes) {
+        return write_err(out, state_error_msg(err));
+    }
+    write_ok(out, &format!("loaded {} {}", s.nes.frames(), s.nes.counters.cycles))
+}
+
+fn cmd_peek<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 2 && parts.len() != 3 {
+        return write_err(out, "usage: peek <addr> [count]");
+    }
+    if parts[1].is_empty() || parts[1].len() > 4 {
+        return write_err(out, "invalid ram address");
+    }
+    let addr = match crate::number(parts[1], 16) {
+        Some(v) => {
+            if v < (RAM_SIZE as u64) {
+                v as usize
+            } else {
+                return write_err(out, "ram address out of range (0000-07ff)");
+            }
+        }
+        None => return write_err(out, "ram address out of range (0000-07ff)"),
+    };
+    let count = if parts.len() == 3 {
+        match crate::number(parts[2], 10) {
+            Some(v) => {
+                if v >= 1 && v <= (RAM_SIZE as u64) {
+                    v as usize
+                } else {
+                    return write_err(out, "invalid peek count");
+                }
+            }
+            None => return write_err(out, "invalid peek count"),
+        }
+    } else {
+        1
+    };
+    if addr + count > RAM_SIZE {
+        return write_err(out, "peek range exceeds 07ff");
+    }
+    let mut hex = String::with_capacity(count * 2);
+    let mut i = 0;
+    while i < count {
+        hex.push_str(&format!("{:02X}", s.nes.ram[addr + i]));
+        i += 1;
+    }
+    write_ok(out, &format!("peek {:04X} {}", addr, hex))
+}
+
+fn cmd_time<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 {
+        return write_err(out, "usage: time");
+    }
+    let master = s.nes.counters.master;
+    let elapsed = movie::time::for_region(master, to_movie_region(s.nes.region));
+    let formatted = movie::time::format_hms_ms(elapsed);
+    write_ok(
+        out,
+        &format!(
+            "time {} {} {} {} {} {} {}",
+            s.nes.frames(),
+            s.nes.counters.cycles,
+            master,
+            formatted,
+            elapsed.seconds,
+            elapsed.rem_num,
+            elapsed.rem_den,
+        ),
+    )
+}
+
+fn cmd_hash<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 {
+        return write_err(out, "usage: hash");
+    }
+    let mut raw: Vec<u8> = Vec::with_capacity(VIDEO_BYTES);
+    let mut i = 0;
+    while i < PIXEL_COUNT {
+        let p = s.out.video.pixels[i] & 0x01FF;
+        raw.extend_from_slice(&p.to_le_bytes());
+        i += 1;
+    }
+    let digest = movie::sha256::sha256(&raw);
+    write_ok(
+        out,
+        &format!(
+            "hash {} {} {}",
+            s.nes.frames(),
+            s.nes.counters.cycles,
+            movie::sha256::to_hex(&digest),
+        ),
+    )
+}
+
+fn cmd_quit<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 {
+        return write_err(out, "usage: quit");
+    }
+    s.quit = true;
+    if !flush_recording(s) {
+        s.exit_ok = false;
+        return write_err(out, "cannot write recording file");
+    }
+    write_ok(out, "bye")
+}
+
+fn power_cycle(s: &mut Session) -> bool {
+    let rom = match cart::parse(&s.image) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    s.nes = match Nes::power_on(rom, s.power_on) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    let timing = nes::clock::timing(s.nes.region);
+    s.resampler = crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div);
+    s.out = Output::new();
+    s.out.want_audio = true;
+    true
+}
+
+fn flush_recording(s: &mut Session) -> bool {
+    let path = match &s.record_path {
+        Some(p) => p.clone(),
+        None => return true,
+    };
+    let mut m = Movie::new();
+    m.header.region = to_movie_region(s.nes.region);
+    m.header.power_on = to_movie_power_on(s.power_on);
+    m.header.rom_sha256 = Some(movie::sha256::sha256(&s.image));
+    m.header.rom_md5 = Some(crate::run::prg_chr_md5(&s.nes.cart.rom.prg, &s.nes.cart.rom.chr));
+    m.header.ports = [PortDevice::Gamepad, PortDevice::Gamepad];
+    m.header.expansion = ExpansionDevice::None;
+    let mut i = 0;
+    while i < s.recorded.len() {
+        m.frames.push(s.recorded[i]);
+        i += 1;
+    }
+    let text = movie::rnm::write(&m);
+    if std::fs::write(&path, text).is_err() {
+        return false;
+    }
+    s.record_path = None;
+    true
+}
+
+fn parse_hex_byte(text: &str) -> Option<u8> {
+    if text.len() != 2 {
+        return None;
+    }
+    match crate::number(text, 16) {
+        Some(v) => Some(v as u8),
+        None => None,
+    }
+}
+
+fn write_ok<W: Write>(out: &mut W, msg: &str) -> io::Result<()> {
+    let line = format!("ok {}\n", msg);
+    write_flushed(out, line.as_bytes())
+}
+
+fn write_err<W: Write>(out: &mut W, msg: &str) -> io::Result<()> {
+    let line = format!("err {}\n", msg);
+    write_flushed(out, line.as_bytes())
+}
+
+fn write_flushed<W: Write>(out: &mut W, bytes: &[u8]) -> io::Result<()> {
+    out.write_all(bytes)?;
+    out.flush()
+}
+
+fn region_str(region: Region) -> &'static str {
+    match region {
+        Region::Ntsc => "ntsc",
+        Region::Pal => "pal",
+        Region::Dendy => "dendy",
+    }
+}
+
+fn to_movie_region(region: Region) -> movie::Region {
+    match region {
+        Region::Ntsc => movie::Region::Ntsc,
+        Region::Pal => movie::Region::Pal,
+        Region::Dendy => movie::Region::Dendy,
+    }
+}
+
+fn to_movie_power_on(po: PowerOn) -> movie::PowerOn {
+    let ram = match po.ram {
+        RamInit::Fill(v) => movie::RamInit::Fill(v),
+        RamInit::Stripes => movie::RamInit::Stripes,
+    };
+    movie::PowerOn { ram, alignment: po.alignment, ane_magic: po.ane_magic, lxa_magic: po.lxa_magic }
+}
+
+fn state_error_msg(err: StateError) -> &'static str {
+    match err {
+        StateError::BadMagic => "invalid state: bad magic",
+        StateError::BadVersion(_) => "invalid state: bad version",
+        StateError::BadSectionTag(_) => "invalid state: bad section tag",
+        StateError::BadSectionLength(_) => "invalid state: bad section length",
+        StateError::Truncated => "invalid state: truncated",
+        StateError::TrailingBytes => "invalid state: trailing bytes",
+        StateError::InvalidBool(_) => "invalid state: invalid bool",
+        StateError::InvalidEnumTag(_) => "invalid state: invalid enum tag",
+        StateError::InvalidValue => "invalid state: invalid value",
+        StateError::RegionMismatch => "invalid state: region mismatch",
+        StateError::MapperMismatch => "invalid state: mapper mismatch",
+        StateError::LengthMismatch => "invalid state: length mismatch",
+    }
+}
