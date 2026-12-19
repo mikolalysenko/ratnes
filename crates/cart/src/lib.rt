@@ -1,0 +1,172 @@
+//! Cartridges: ROM image formats and the boards (mappers) inside the cartridge.
+//!
+//! No IO here: `parse` takes the bytes of an image. See docs/design.md.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod ines;
+
+pub use ines::parse;
+
+/// The television system a cartridge, and so the console running it, is built for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Region {
+    Ntsc,
+    Pal,
+    Dendy,
+}
+
+/// How the board wires the console's 2 KiB of nametable RAM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mirroring {
+    Horizontal,
+    Vertical,
+    FourScreen,
+}
+
+/// What an image's header says about its board.
+#[derive(Clone, Copy, Debug)]
+pub struct Header {
+    pub mapper: u16,
+    pub submapper: u8,
+    pub mirroring: Mirroring,
+    pub battery: bool,
+    pub region: Region,
+    /// Bytes of volatile and battery-backed PRG RAM, and of CHR RAM.
+    pub prg_ram: usize,
+    pub prg_nvram: usize,
+    pub chr_ram: usize,
+    pub nes2: bool,
+}
+
+/// A ROM image. Nothing ever writes to it once it is parsed.
+pub struct Rom {
+    pub header: Header,
+    pub prg: Vec<u8>,
+    pub chr: Vec<u8>,
+}
+
+/// Why an image was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RomError {
+    /// It doesn't start with "NES\x1A".
+    NotInes,
+    /// It is shorter than its header says.
+    Truncated,
+    /// It has no PRG ROM.
+    NoPrg,
+}
+
+/// Why a cartridge could not be built from an image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CartError {
+    UnsupportedMapper(u16),
+}
+
+/// The logic on the board. One variant per supported board, never a trait object.
+pub enum Board {
+    /// Mapper 0: no banking. 16 or 32 KiB of PRG ROM, 8 KiB of CHR.
+    Nrom,
+}
+
+/// A cartridge in the slot: the image, the board's registers and its RAM.
+pub struct Cart {
+    pub rom: Rom,
+    pub board: Board,
+    pub prg_ram: Vec<u8>,
+    pub chr_ram: Vec<u8>,
+}
+
+impl Cart {
+    pub fn new(rom: Rom) -> Result<Cart, CartError> {
+        let board = match rom.header.mapper {
+            0 => Board::Nrom,
+            other => return Err(CartError::UnsupportedMapper(other)),
+        };
+        let prg_ram = vec![0u8; rom.header.prg_ram + rom.header.prg_nvram];
+        let chr_ram = vec![0u8; rom.header.chr_ram];
+        Ok(Cart { rom, board, prg_ram, chr_ram })
+    }
+
+    /// The CPU reads `addr` ($4020-$FFFF). `None` means that the board drives
+    /// nothing there, so the console sees open bus.
+    pub fn cpu_read(&mut self, addr: u16) -> Option<u8> {
+        match self.board {
+            Board::Nrom => {
+                if addr >= 0x8000 {
+                    let at = (addr as usize - 0x8000) % self.rom.prg.len();
+                    Some(self.rom.prg[at])
+                } else if addr >= 0x6000 && !self.prg_ram.is_empty() {
+                    let at = (addr as usize - 0x6000) % self.prg_ram.len();
+                    Some(self.prg_ram[at])
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// The CPU writes `data` to `addr` ($4020-$FFFF).
+    pub fn cpu_write(&mut self, addr: u16, data: u8) {
+        match self.board {
+            Board::Nrom => {
+                if addr >= 0x6000 && addr < 0x8000 && !self.prg_ram.is_empty() {
+                    let at = (addr as usize - 0x6000) % self.prg_ram.len();
+                    self.prg_ram[at] = data;
+                }
+            }
+        }
+    }
+
+    /// The PPU reads `addr` ($0000-$3EFF). `ciram` is the console's nametable RAM,
+    /// which the board decides how to map.
+    pub fn ppu_read(&mut self, addr: u16, ciram: &[u8; 2048]) -> u8 {
+        let addr = addr & 0x3FFF;
+        if addr < 0x2000 {
+            if self.rom.chr.is_empty() {
+                self.chr_ram[addr as usize % self.chr_ram.len()]
+            } else {
+                self.rom.chr[addr as usize % self.rom.chr.len()]
+            }
+        } else {
+            ciram[self.nametable(addr)]
+        }
+    }
+
+    /// The PPU writes `data` to `addr` ($0000-$3EFF).
+    pub fn ppu_write(&mut self, addr: u16, data: u8, ciram: &mut [u8; 2048]) {
+        let addr = addr & 0x3FFF;
+        if addr < 0x2000 {
+            if self.rom.chr.is_empty() {
+                let at = addr as usize % self.chr_ram.len();
+                self.chr_ram[at] = data;
+            }
+        } else {
+            ciram[self.nametable(addr)] = data;
+        }
+    }
+
+    /// The PPU's address bus now holds `addr`, with no read or write. Boards that
+    /// watch address lines, such as MMC3 on A12, need every change.
+    pub fn ppu_addr(&mut self, _addr: u16) {}
+
+    /// Called once per CPU cycle, for boards that count M2.
+    pub fn cpu_clock(&mut self) {}
+
+    /// Whether the board is pulling the IRQ line low.
+    pub fn irq(&self) -> bool {
+        false
+    }
+
+    /// Where a nametable address ($2000-$3EFF) lands in the console's RAM.
+    fn nametable(&self, addr: u16) -> usize {
+        let addr = addr as usize & 0x0FFF;
+        match self.rom.header.mirroring {
+            Mirroring::Horizontal => ((addr >> 1) & 0x400) | (addr & 0x3FF),
+            Mirroring::Vertical => addr & 0x7FF,
+            // A four-screen board carries its own RAM. Until one is supported,
+            // this folds it onto the console's.
+            Mirroring::FourScreen => addr & 0x7FF,
+        }
+    }
+}

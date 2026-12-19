@@ -21,11 +21,20 @@ library := core=$(libs)/core/src/lib.rt \
 build = $(RATTLE)/build/rattle build --unproved $(flags) \
         --library-crates core,os,access,heap,global,alloc,std
 
+# The machine's crates, each with the crates it depends on. Keep this in step
+# with the BUILD.bazel files.
+crates := cart=crates/cart/src/lib.rt,core,std \
+          cpu=crates/cpu/src/lib.rt,core,std \
+          ppu=crates/ppu/src/lib.rt,core,std,cart \
+          apu=crates/apu/src/lib.rt,core,std \
+          nes=crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu \
+          movie=crates/movie/src/lib.rt,core,std
+
 fast: flags = -O3 --whole-program
 dev fast:
 	mkdir -p $(OUT)
-	$(build) --crate-name ratnes --output $(OUT)/ratnes-$@ $(library) \
-		ratnes=src/main.rt,core,std
+	$(build) --crate-name ratnes --output $(OUT)/ratnes-$@ $(library) $(crates) \
+		ratnes=src/main.rt,core,std,cart,nes,movie
 
 # Runs the suite against the unproved build. Set RATNES to test another
 # executable, such as the one `make check` leaves in bazel-bin.

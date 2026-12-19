@@ -1,0 +1,228 @@
+//! The console: clocks, bus decoding, open bus, RAM, controller ports, and
+//! `cycle`, the step function that everything else is defined by.
+//!
+//! No IO here. See docs/design.md.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod clock;
+pub mod ports;
+
+use apu::{Apu, Levels};
+use cart::{Cart, CartError, Region, Rom};
+use clock::Clock;
+use cpu::{Cpu, Lines};
+use ports::Ports;
+use ppu::{Ppu, Video};
+
+/// What RAM holds as power is applied. Hardware leaves this to chance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RamInit {
+    /// Every byte the same.
+    Fill(u8),
+    /// Four bytes of $00 then four of $FF, repeating.
+    Stripes,
+}
+
+/// Everything that real consoles leave to chance, as explicit parameters.
+/// See docs/nondeterminism.md before adding a field.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PowerOn {
+    pub ram: RamInit,
+    /// The phase between the CPU's and the PPU's clock dividers.
+    pub alignment: u8,
+}
+
+impl PowerOn {
+    pub fn default() -> PowerOn {
+        PowerOn { ram: RamInit::Fill(0), alignment: 0 }
+    }
+}
+
+/// What the outside world does during one CPU cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Input {
+    /// The buttons held on each controller: A, B, Select, Start, Up, Down,
+    /// Left, Right from bit 0.
+    pub pads: [u8; 2],
+    /// Whether the reset button is held.
+    pub reset: bool,
+}
+
+impl Input {
+    pub fn none() -> Input {
+        Input { pads: [0, 0], reset: false }
+    }
+}
+
+/// What leaves the machine. It is never read back, so it is not state.
+pub struct Output {
+    pub video: Video,
+    /// One entry per CPU cycle, if `want_audio`. The host drains it.
+    pub audio: Vec<Levels>,
+    pub want_audio: bool,
+}
+
+impl Output {
+    pub fn new() -> Output {
+        Output { video: Video::new(), audio: Vec::new(), want_audio: false }
+    }
+}
+
+/// The whole machine. A savestate is this value.
+pub struct Nes {
+    pub region: Region,
+    pub clock: Clock,
+    pub cpu: Cpu,
+    pub ppu: Ppu,
+    pub apu: Apu,
+    pub cart: Cart,
+    pub ram: [u8; 2048],
+    /// The last byte on the CPU's data bus, which is what an undriven read
+    /// returns.
+    pub bus: u8,
+    pub ports: Ports,
+    /// Whether reset was held on the previous cycle, to find its edge.
+    pub reset_held: bool,
+}
+
+impl Nes {
+    /// The machine as power is applied with `rom` in the slot.
+    pub fn power_on(rom: Rom, config: PowerOn) -> Result<Nes, CartError> {
+        let region = rom.header.region;
+        let cart = match Cart::new(rom) {
+            Ok(cart) => cart,
+            Err(error) => return Err(error),
+        };
+        let mut ram = [0u8; 2048];
+        match config.ram {
+            RamInit::Fill(value) => {
+                for byte in ram.iter_mut() {
+                    *byte = value;
+                }
+            }
+            RamInit::Stripes => {
+                for (at, byte) in ram.iter_mut().enumerate() {
+                    *byte = if at & 4 != 0 { 0xFF } else { 0x00 };
+                }
+            }
+        }
+        Ok(Nes {
+            region,
+            clock: Clock::power_on(clock::timing(region), config.alignment),
+            cpu: Cpu::power_on(),
+            ppu: Ppu::power_on(region),
+            apu: Apu::power_on(region == Region::Pal),
+            cart,
+            ram,
+            bus: 0,
+            ports: Ports::power_on(),
+            reset_held: false,
+        })
+    }
+
+    /// One CPU cycle: one bus access, with every other chip advanced through
+    /// the same stretch of the master clock. This is the step function.
+    pub fn cycle(&mut self, input: Input, out: &mut Output) {
+        let timing = clock::timing(self.region);
+        let start = self.clock.master;
+
+        // 1. Who drives the bus. DMA will take it from the CPU here (issue #6).
+        let pins = self.cpu.pins();
+
+        // 2-4. The access, with the PPU run up to it and then to the cycle's end.
+        let at = if pins.write { timing.write_at } else { timing.read_at };
+        self.run_ppu(start + at, out);
+        let data = if pins.write {
+            self.write(pins.addr, pins.data, input);
+            pins.data
+        } else {
+            self.read(pins.addr, input)
+        };
+        self.run_ppu(start + timing.cpu_div, out);
+        self.clock.master = start + timing.cpu_div;
+        self.clock.cycles += 1;
+
+        // 5. The chips that run once per CPU cycle.
+        self.apu.clock();
+        self.cart.cpu_clock();
+        if out.want_audio {
+            out.audio.push(self.apu.levels());
+        }
+
+        // 6. The CPU finishes its cycle with the lines as they stand.
+        if input.reset && !self.reset_held {
+            self.ppu.reset();
+            self.apu.reset();
+        }
+        self.reset_held = input.reset;
+        let lines = Lines {
+            irq: self.apu.irq() || self.cart.irq(),
+            nmi: self.ppu.nmi(),
+            rdy: true,
+            reset: input.reset,
+        };
+        self.cpu.clock(data, lines);
+    }
+
+    /// Cycles until the PPU completes a frame. Derived, never primitive.
+    pub fn run_frame(&mut self, input: Input, out: &mut Output) {
+        let frame = self.ppu.frame;
+        while self.ppu.frame == frame {
+            self.cycle(input, out);
+        }
+    }
+
+    /// Runs each PPU dot that completes at or before master time `until`.
+    fn run_ppu(&mut self, until: u64, out: &mut Output) {
+        let step = clock::timing(self.region).ppu_div;
+        while self.clock.ppu_due <= until {
+            self.ppu.tick(&mut self.cart, &mut out.video);
+            self.clock.ppu_due += step;
+        }
+    }
+
+    /// The CPU's view of a read. https://www.nesdev.org/wiki/CPU_memory_map
+    fn read(&mut self, addr: u16, input: Input) -> u8 {
+        let value = if addr < 0x2000 {
+            self.ram[(addr & 0x07FF) as usize]
+        } else if addr < 0x4000 {
+            self.ppu.read(addr & 7, &mut self.cart)
+        } else if addr == 0x4015 {
+            // $4015 is inside the 2A03 and never reaches the external bus,
+            // so it must not refresh the open bus latch.
+            return self.apu.read_status();
+        } else if addr == 0x4016 || addr == 0x4017 {
+            // Only the low bits are driven. The rest is open bus.
+            let port = (addr - 0x4016) as usize;
+            (self.bus & 0xE0) | self.ports.read(port, input.pads)
+        } else if addr < 0x4020 {
+            self.bus
+        } else {
+            match self.cart.cpu_read(addr) {
+                Some(value) => value,
+                None => self.bus,
+            }
+        };
+        self.bus = value;
+        value
+    }
+
+    /// The CPU's view of a write.
+    fn write(&mut self, addr: u16, data: u8, input: Input) {
+        self.bus = data;
+        if addr < 0x2000 {
+            self.ram[(addr & 0x07FF) as usize] = data;
+        } else if addr < 0x4000 {
+            self.ppu.write(addr & 7, data, &mut self.cart);
+        } else if addr == 0x4014 {
+            // OAM DMA starts here (issue #6).
+        } else if addr == 0x4016 {
+            self.ports.write(data, input.pads);
+        } else if addr < 0x4018 {
+            self.apu.write(addr, data);
+        } else if addr >= 0x4020 {
+            self.cart.cpu_write(addr, data);
+        }
+    }
+}

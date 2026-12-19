@@ -1,0 +1,30 @@
+"""Shared helpers for the test suite: where the executable is, and how to
+make small ROM images without any file from outside this repository."""
+import os
+import subprocess
+
+RATNES = os.environ.get("RATNES", "build/ratnes-dev")
+# Where tools/fetch-test-roms.sh put the test ROMs, if it has run.
+ROMS = os.environ.get("RATNES_ROMS", "roms")
+
+
+def ines(prg, chr_data=b"", mapper=0, flags6=0):
+    """An iNES image. `prg` is padded with $EA (NOP) to a multiple of 16 KiB,
+    and to at least one such bank."""
+    prg = bytes(prg) or b"\xEA"
+    prg += b"\xEA" * (-len(prg) % 16384)
+    chr_data = bytes(chr_data)
+    chr_data += b"\x00" * (-len(chr_data) % 8192)
+    header = bytes([
+        0x4E, 0x45, 0x53, 0x1A,
+        len(prg) // 16384,
+        len(chr_data) // 8192,
+        ((mapper & 0x0F) << 4) | flags6,
+        mapper & 0xF0,
+    ]) + bytes(8)
+    return header + prg + chr_data
+
+
+def ratnes(*args, timeout=120):
+    """Runs the executable and returns the completed process."""
+    return subprocess.run([RATNES, *map(str, args)], capture_output=True, timeout=timeout)
