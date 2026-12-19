@@ -1,0 +1,455 @@
+//! FCEUX FM2 text movie format parser and writer.
+//!
+//! Specification: https://fceux.com/web/FM2.html
+//!
+//! Only the text form is accepted. The binary form (`binary 1`) and any
+//! malformed header key, checksum, or input line are refused with a specific
+//! `MovieError`. Unrecognized header keys are preserved in `header.extras`.
+#![dialect(Rust)]
+
+use crate::{
+    base64, parse_u32, parse_u64, split_lines, ExpansionDevice, ExtraHeader, Frame, Header, Movie,
+    MovieError, PortDevice, RawPortFrame, Region, Subtitle, A, B, CMD_POWER, CMD_RESET, DOWN, LEFT,
+    RIGHT, SELECT, START, UP,
+};
+
+const PAD_CHARS: [u8; 8] = [b'R', b'L', b'D', b'U', b'T', b'S', b'B', b'A'];
+const PAD_BITS: [u8; 8] = [RIGHT, LEFT, DOWN, UP, START, SELECT, B, A];
+
+/// Parses an FM2 text movie from raw bytes.
+pub fn parse(bytes: &[u8]) -> Result<Movie, MovieError> {
+    if bytes.is_empty() {
+        return Err(MovieError::new("empty FM2 file"));
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return Err(MovieError::new("FM2 file contains NUL byte (binary data not supported)"));
+        }
+        i += 1;
+    }
+    let text = match core::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => return Err(MovieError::new("FM2 file is not valid UTF-8")),
+    };
+
+    let lines = split_lines(text);
+    let mut movie = Movie::new();
+    let mut saw_version = false;
+    let mut saw_pal = false;
+    let mut saw_dendy = false;
+    let mut in_frames = false;
+
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line_no = idx + 1;
+        let line = lines[idx];
+        if contains_byte(line.as_bytes(), b'\r') {
+            return Err(MovieError::at(line_no, "unexpected carriage return inside line"));
+        }
+        if line.is_empty() {
+            return Err(MovieError::at(line_no, "unexpected blank line in FM2 file"));
+        }
+        if line.starts_with("|") {
+            if !saw_version {
+                return Err(MovieError::at(line_no, "missing required header key 'version' before input log"));
+            }
+            in_frames = true;
+            parse_frame_line(&mut movie, line, line_no)?;
+        } else {
+            if in_frames {
+                return Err(MovieError::at(line_no, "header key found after input log started"));
+            }
+            parse_header_line(&mut movie.header, line, line_no, &mut saw_version, &mut saw_pal, &mut saw_dendy)?;
+        }
+        idx += 1;
+    }
+
+    if !saw_version {
+        return Err(MovieError::new("missing required FM2 header key 'version'"));
+    }
+    if saw_pal && saw_dendy {
+        return Err(MovieError::new("conflicting FM2 headers: palFlag 1 and dendy 1"));
+    }
+    if saw_dendy {
+        movie.header.region = Region::Dendy;
+    } else if saw_pal {
+        movie.header.region = Region::Pal;
+    } else {
+        movie.header.region = Region::Ntsc;
+    }
+
+    Ok(movie)
+}
+
+/// Serializes `movie` as an FM2 text file.
+pub fn write(movie: &Movie) -> String {
+    let mut out = String::new();
+    write_header(&movie.header, &mut out);
+    let mut i = 0;
+    while i < movie.frames.len() {
+        let frame = movie.frames[i];
+        let cmd = frame.command_bits();
+        match movie.raw_ports_for(i) {
+            Some(raw) => {
+                out.push_str(&format!("|{}|{}|{}|{}|\n", cmd, raw.port0, raw.port1, raw.port2));
+            }
+            None => {
+                let p0 = encode_port(movie.header.ports[0], frame.pads[0], movie.header.fourscore);
+                let p1 = encode_port(movie.header.ports[1], frame.pads[1], movie.header.fourscore);
+                out.push_str(&format!("|{}|{}|{}||\n", cmd, p0, p1));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn write_header(h: &Header, out: &mut String) {
+    out.push_str(&format!("version {}\n", h.version));
+    if let Some(ev) = h.emu_version {
+        out.push_str(&format!("emuVersion {}\n", ev));
+    }
+    out.push_str(&format!("rerecordCount {}\n", h.rerecord_count));
+    match h.region {
+        Region::Ntsc => out.push_str("palFlag 0\n"),
+        Region::Pal => out.push_str("palFlag 1\n"),
+        Region::Dendy => {
+            out.push_str("palFlag 0\n");
+            out.push_str("dendy 1\n");
+        }
+    }
+    if let Some(ref name) = h.rom_filename {
+        out.push_str(&format!("romFilename {}\n", name));
+    }
+    if let Some(md5_bytes) = h.rom_md5 {
+        out.push_str(&format!("romChecksum base64:{}\n", base64::encode(&md5_bytes)));
+    }
+    if let Some(ref guid) = h.guid {
+        out.push_str(&format!("guid {}\n", guid));
+    }
+    out.push_str(&format!("fourscore {}\n", if h.fourscore { 1 } else { 0 }));
+    if h.microphone {
+        out.push_str("microphone 1\n");
+    }
+    if !h.fourscore {
+        out.push_str(&format!("port0 {}\n", h.ports[0].to_fm2_id()));
+        out.push_str(&format!("port1 {}\n", h.ports[1].to_fm2_id()));
+    }
+    out.push_str(&format!("port2 {}\n", h.expansion.to_fm2_id()));
+    if h.fds {
+        out.push_str("FDS 1\n");
+    }
+    if h.new_ppu {
+        out.push_str("NewPPU 1\n");
+    }
+    if let Some(ref ss) = h.savestate {
+        out.push_str(&format!("savestate {}\n", ss));
+    }
+    let mut i = 0;
+    while i < h.extras.len() {
+        let ex = &h.extras[i];
+        if ex.value.is_empty() {
+            out.push_str(&format!("{}\n", ex.key));
+        } else {
+            out.push_str(&format!("{} {}\n", ex.key, ex.value));
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < h.comments.len() {
+        out.push_str(&format!("comment {}\n", h.comments[i]));
+        i += 1;
+    }
+    i = 0;
+    while i < h.subtitles.len() {
+        let sub = &h.subtitles[i];
+        out.push_str(&format!("subtitle {} {}\n", sub.frame, sub.text));
+        i += 1;
+    }
+}
+
+fn encode_port(device: PortDevice, pad: u8, fourscore: bool) -> String {
+    if fourscore {
+        return format_pad(pad);
+    }
+    match device {
+        PortDevice::Gamepad => format_pad(pad),
+        _ => String::new(),
+    }
+}
+
+fn format_pad(pad: u8) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < 8 {
+        if (pad & PAD_BITS[i]) != 0 {
+            s.push(PAD_CHARS[i] as char);
+        } else {
+            s.push('.');
+        }
+        i += 1;
+    }
+    s
+}
+
+fn parse_header_line(
+    h: &mut Header,
+    line: &str,
+    line_no: usize,
+    saw_version: &mut bool,
+    saw_pal: &mut bool,
+    saw_dendy: &mut bool,
+) -> Result<(), MovieError> {
+    let (key, value) = split_key_value(line, line_no)?;
+    if key == "version" {
+        if *saw_version {
+            return Err(MovieError::at(line_no, "duplicate FM2 header key 'version'"));
+        }
+        let v = parse_u32_field(value, line_no, "version")?;
+        if v != 3 {
+            return Err(MovieError::at(line_no, &format!("unsupported FM2 version {} (expected 3)", v)));
+        }
+        h.version = v;
+        *saw_version = true;
+    } else if key == "emuVersion" {
+        h.emu_version = Some(parse_u32_field(value, line_no, "emuVersion")?);
+    } else if key == "rerecordCount" {
+        h.rerecord_count = match parse_u64(value) {
+            Some(v) => v,
+            None => return Err(MovieError::at(line_no, "invalid integer for 'rerecordCount'")),
+        };
+    } else if key == "palFlag" {
+        *saw_pal = parse_bool_field(value, line_no, "palFlag")?;
+    } else if key == "dendy" {
+        *saw_dendy = parse_bool_field(value, line_no, "dendy")?;
+    } else if key == "romFilename" {
+        h.rom_filename = Some(String::from(value));
+    } else if key == "romChecksum" {
+        h.rom_md5 = Some(parse_checksum(value, line_no)?);
+    } else if key == "guid" {
+        if value.is_empty() {
+            return Err(MovieError::at(line_no, "empty value for 'guid'"));
+        }
+        h.guid = Some(String::from(value));
+    } else if key == "fourscore" {
+        h.fourscore = parse_bool_field(value, line_no, "fourscore")?;
+    } else if key == "microphone" {
+        h.microphone = parse_bool_field(value, line_no, "microphone")?;
+    } else if key == "port0" {
+        h.ports[0] = PortDevice::from_fm2_id(parse_u32_field(value, line_no, "port0")?);
+    } else if key == "port1" {
+        h.ports[1] = PortDevice::from_fm2_id(parse_u32_field(value, line_no, "port1")?);
+    } else if key == "port2" {
+        h.expansion = ExpansionDevice::from_fm2_id(parse_u32_field(value, line_no, "port2")?);
+    } else if key == "FDS" {
+        h.fds = parse_bool_field(value, line_no, "FDS")?;
+    } else if key == "NewPPU" {
+        h.new_ppu = parse_bool_field(value, line_no, "NewPPU")?;
+    } else if key == "binary" {
+        let is_bin = parse_bool_field(value, line_no, "binary")?;
+        if is_bin {
+            return Err(MovieError::at(line_no, "binary FM2 format is not supported"));
+        }
+        h.extras.push(ExtraHeader { key: String::from(key), value: String::from(value) });
+    } else if key == "savestate" {
+        h.savestate = Some(String::from(value));
+    } else if key == "comment" {
+        h.comments.push(String::from(value));
+    } else if key == "subtitle" {
+        let sub = parse_subtitle(value, line_no)?;
+        h.subtitles.push(sub);
+    } else {
+        h.extras.push(ExtraHeader { key: String::from(key), value: String::from(value) });
+    }
+    Ok(())
+}
+
+fn split_key_value<'a>(line: &'a str, line_no: usize) -> Result<(&'a str, &'a str), MovieError> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() || bytes[0] == b' ' || bytes[0] == b'\t' {
+        return Err(MovieError::at(line_no, "FM2 header line must begin with a key"));
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            return Ok((&line[0..i], &line[i + 1..bytes.len()]));
+        }
+        i += 1;
+    }
+    Ok((line, ""))
+}
+
+fn parse_u32_field(value: &str, line_no: usize, key: &str) -> Result<u32, MovieError> {
+    match parse_u32(value) {
+        Some(v) => Ok(v),
+        None => Err(MovieError::at(line_no, &format!("invalid integer for '{}'", key))),
+    }
+}
+
+fn parse_bool_field(value: &str, line_no: usize, key: &str) -> Result<bool, MovieError> {
+    if value == "0" {
+        Ok(false)
+    } else if value == "1" {
+        Ok(true)
+    } else {
+        Err(MovieError::at(line_no, &format!("expected 0 or 1 for '{}'", key)))
+    }
+}
+
+fn parse_checksum(value: &str, line_no: usize) -> Result<[u8; 16], MovieError> {
+    if !value.starts_with("base64:") {
+        return Err(MovieError::at(line_no, "romChecksum must start with 'base64:'"));
+    }
+    let encoded = &value[7..value.len()];
+    let decoded = match base64::decode(encoded) {
+        Ok(b) => b,
+        Err(_) => return Err(MovieError::at(line_no, "romChecksum contains invalid base64")),
+    };
+    if decoded.len() != 16 {
+        return Err(MovieError::at(line_no, "romChecksum must decode to exactly 16 bytes (MD5)"));
+    }
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = decoded[i];
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_subtitle(value: &str, line_no: usize) -> Result<Subtitle, MovieError> {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b' ' {
+        i += 1;
+    }
+    let frame_str = &value[0..i];
+    let frame = match parse_u64(frame_str) {
+        Some(v) => v,
+        None => return Err(MovieError::at(line_no, "invalid frame number in subtitle")),
+    };
+    let text = if i < bytes.len() { &value[i + 1..bytes.len()] } else { "" };
+    Ok(Subtitle { frame, text: String::from(text) })
+}
+
+fn parse_frame_line(movie: &mut Movie, line: &str, line_no: usize) -> Result<(), MovieError> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if len < 5 || bytes[0] != b'|' || bytes[len - 1] != b'|' {
+        return Err(MovieError::at(line_no, "input line must have form |commands|port0|port1|port2|"));
+    }
+    let mut pipes = [0usize; 5];
+    let mut count = 0;
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'|' {
+            if count >= 5 {
+                return Err(MovieError::at(line_no, "too many '|' separators in input line"));
+            }
+            pipes[count] = i;
+            count += 1;
+        }
+        i += 1;
+    }
+    if count != 5 {
+        return Err(MovieError::at(line_no, "input line must have exactly 5 '|' separators"));
+    }
+
+    let cmd_str = &line[pipes[0] + 1..pipes[1]];
+    let p0_str = &line[pipes[1] + 1..pipes[2]];
+    let p1_str = &line[pipes[2] + 1..pipes[3]];
+    let p2_str = &line[pipes[3] + 1..pipes[4]];
+
+    let cmd_val = match parse_u32(cmd_str) {
+        Some(v) => {
+            if v <= 0xFF {
+                v as u8
+            } else {
+                return Err(MovieError::at(line_no, "command bitmask out of range (0..=255)"));
+            }
+        }
+        None => return Err(MovieError::at(line_no, "invalid command bitmask in input line")),
+    };
+
+    let mut pads = [0u8; 2];
+    let mut need_raw = false;
+
+    if movie.header.fourscore {
+        need_raw = true;
+    } else {
+        match movie.header.ports[0] {
+            PortDevice::Gamepad => pads[0] = parse_pad(p0_str, line_no)?,
+            PortDevice::None => {
+                if !p0_str.is_empty() {
+                    return Err(MovieError::at(line_no, "port0 is None but input field is not empty"));
+                }
+            }
+            _ => need_raw = true,
+        }
+        match movie.header.ports[1] {
+            PortDevice::Gamepad => pads[1] = parse_pad(p1_str, line_no)?,
+            PortDevice::None => {
+                if !p1_str.is_empty() {
+                    return Err(MovieError::at(line_no, "port1 is None but input field is not empty"));
+                }
+            }
+            _ => need_raw = true,
+        }
+        match movie.header.expansion {
+            ExpansionDevice::None => {
+                if !p2_str.is_empty() {
+                    return Err(MovieError::at(line_no, "port2 is None but expansion field is not empty"));
+                }
+            }
+            _ => need_raw = true,
+        }
+    }
+
+    let frame_index = movie.frames.len();
+    movie.frames.push(Frame {
+        pads,
+        reset: (cmd_val & CMD_RESET) != 0,
+        power: (cmd_val & CMD_POWER) != 0,
+        extra_commands: cmd_val & !(CMD_RESET | CMD_POWER),
+    });
+    if need_raw {
+        movie.raw_ports.push(RawPortFrame {
+            frame: frame_index,
+            port0: String::from(p0_str),
+            port1: String::from(p1_str),
+            port2: String::from(p2_str),
+        });
+    }
+    Ok(())
+}
+
+fn parse_pad(field: &str, line_no: usize) -> Result<u8, MovieError> {
+    let bytes = field.as_bytes();
+    if bytes.len() != 8 {
+        return Err(MovieError::at(line_no, "gamepad field must be exactly 8 characters (RLDUTSBA)"));
+    }
+    let mut pad: u8 = 0;
+    let mut i = 0;
+    while i < 8 {
+        let ch = bytes[i];
+        if ch == PAD_CHARS[i] {
+            pad |= PAD_BITS[i];
+        } else if ch != b'.' && ch != b' ' {
+            return Err(MovieError::at(line_no, "invalid character in RLDUTSBA gamepad field"));
+        }
+        i += 1;
+    }
+    Ok(pad)
+}
+
+fn contains_byte(bytes: &[u8], needle: u8) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
