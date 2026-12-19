@@ -69,7 +69,7 @@ Of the 104 ROMs that previously had no verdict recorded:
 - `mmc3_irq_tests/5.MMC3_rev_A.nes` (`FAILED #3`)
 - `mmc3_test/` and `mmc3_test_2/` (2 failures each: Rev A IRQ behavior)
 - `pal_apu_tests/` (7 timing failures: `04`–`08`, `10`, `11`)
-- `AccuracyCoin` (7 of 147 sub-tests fail; see `tests/expected/accuracycoin.txt`)
+- `AccuracyCoin` (8 of 147 sub-tests fail; see `tests/expected/accuracycoin.txt`)
 
 ## Suites in `nes-test-roms`
 

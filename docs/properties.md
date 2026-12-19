@@ -72,10 +72,11 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 
 | Crate | Specified and proved | Not yet |
 |---|---|---|
-| `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit | The savestate codec (in progress) |
+| `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding | That every reachable state is inside the ranges the loader accepts |
 | `crates/cart` | 54 of 69 functions: every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers ([semantics-cart.md](semantics-cart.md)) | The savestate codec |
 | `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
-| `crates/ppu`, `crates/nes` | Not started | |
+| `crates/nes` | The CPU's memory map (which part answers each address); the bus code follows it for RAM, open bus and the cartridge ([semantics-nes.md](semantics-nes.md)) | `cycle` as a whole: it needs the CPU's and the PPU's specifications first |
+| `crates/ppu` | Not started | |
 
 The first theorem stated against a specification
 ([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the
@@ -103,6 +104,9 @@ Some other functional facts are proved as well:
 | `Ppu::tick` | Each dot either raises the count of vertical blanks by one or brings the next one closer, by a distance defined in [`crates/ppu/specs`](../crates/ppu/specs/Lib.antt) that is always less than a frame. The proof that `run_frame` returns rests on it |
 | `Nes::cycle` | The master clock advances by exactly the region's CPU divider and the cycle count by one; each cycle either starts a new vertical blank or does not move away from it |
 | `Nes::run_frame` | It returns: its loop's measure is the distance to the next vertical blank |
+| `Nes::cycle`, `Nes::run_frame` | The cartridge's ROM bytes are unchanged: a game cannot rewrite itself |
+| The memory map | A write below `$2000` changes the one byte of RAM at the address modulo 2048, and the bus latch, and no other byte of RAM; a read there returns that byte ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
+| The APU's codec | Decoding what `save` wrote gives back the same state; two APU states with equal keys are equal ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt)) |
 | NROM cartridges | No sequence of CPU or PPU accesses changes the board, the ROM, or what a later read of PRG or CHR ROM returns ([`crates/cart/proofs/Theorems.antt`](../crates/cart/proofs/Theorems.antt)). Super Mario Bros. is one |
 | `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
