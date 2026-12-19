@@ -9,12 +9,13 @@ a difference behind a constant or a random number: each is a field of `PowerOn` 
 |---|---|---|---|
 | `ram` | The contents of the 2 KiB of RAM at power-on | All zero | Games that read RAM before writing it, RNG seeding, movie sync |
 | `alignment` | The phase between the CPU's and the PPU's clock dividers, fixed at power-on | 0 | Anything timed to the dot: sprite 0 hit races, NMI at the edge of vblank |
+| `ane_magic` | The constant that the unstable opcode ANE (`$8B`) ORs into A, which depends on the chip and its temperature | `$EE`, the value in the recorded traces (not pinned on a console) | Code that runs data as instructions, which is what arbitrary code execution does |
+| `lxa_magic` | The same for LXA (`$AB`) | `$FF`, with which blargg's `instr_test-v5` passes; the recorded traces show `$EE` | The same |
 
 Parameters of single chips sit beside the chip's other state and are set by its `power_on`:
 
 | Field | What varies on hardware | Default |
 |---|---|---|
-| `Cpu::ane_const`, `Cpu::lxa_const` | The "magic" constant that the unstable opcodes ANE (`$8B`) and LXA (`$AB`) OR into A, which depends on the chip and its temperature | `$EE`, which is what the recorded traces show |
 | `Ppu::power_on_oam`, `Ppu::power_on_palette` | Sprite and palette memory at power-on | All zero |
 | `Ppu::latch_decay_dots` | How long an undriven bit of the PPU's I/O latch holds its value | About 600 ms (UNPINNED) |
 | `Ppu::warmup_enabled` | Whether the PPU ignores some register writes until the end of its first frame, which depends on the chip revision | Yes |

@@ -31,12 +31,21 @@ whether games look right. A row counts only when the hosted job runs it on the c
 |---|---|---|
 | Per-cycle CPU traces (SingleStepTests `nes6502`) | Every bus access of all 256 opcodes: address, data, read or write | **all 2,560,000 cases pass** (`tests/test_cpu.py`) |
 | `nestest` | Official and unofficial opcodes, flags, cycle counts, reset length, three dots per cycle | **all 8,991 lines match the golden log** (`tests/test_nestest.py`) |
-| blargg `instr_test-v5`, `instr_misc`, `instr_timing` | Instruction behaviour and timing through a whole console | not run yet |
-| blargg `cpu_interrupts_v2`, `cpu_reset`, `cpu_dummy_reads/writes` | Interrupt polling, reset, dummy accesses | not run yet |
-| blargg `ppu_vbl_nmi`, `ppu_sprite_hit`, `ppu_sprite_overflow`, `ppu_open_bus`, `ppu_read_buffer`, `oam_read`, `oam_stress` | PPU flags, timing to the dot, open bus | not run yet |
-| blargg `apu_test`, `apu_mixer`, `dmc_dma_during_read4`, `sprdma_and_dmc_dma` | APU counters, frame counter timing, DMA | not run yet |
-| blargg and others, per board (`mmc3_test`, `mmc3_irq_tests`, ...) | Mapper banking and IRQ counters | not run yet |
+| blargg `instr_test-v5`, `instr_test-v3`, `nes_instr_test`, `instr_misc`, `instr_timing` | Instruction behaviour and timing through a whole console | **all 54 ROMs pass** |
+| blargg `cpu_reset`, `cpu_dummy_writes`, `cpu_exec_space` | Reset, dummy writes, running code from every address | **all 6 pass** |
+| blargg `cpu_interrupts_v2` | Interrupt polling and hijacking | 1 of 6 passes |
+| blargg `apu_test`, `apu_reset`, `apu_mixer` | APU counters, frame counter timing, reset, channel output | 15 of 19 pass |
+| blargg `sprdma_and_dmc_dma` | DMA timing | 0 of 2: DMA is not written yet |
+| blargg `ppu_vbl_nmi`, `ppu_open_bus`, `ppu_read_buffer`, `oam_read`, `oam_stress` | PPU flags, timing to the dot, open bus, sprite memory | 7 of 15 pass |
+| blargg `mmc3_test`, `mmc3_test_2` | MMC3 banking and its scanline counter | 8 of 12 pass |
+| ROMs that report only on screen or by sound (163 of them, among them the sprite hit and overflow tests, `cpu_dummy_reads`, `branch_timing_tests`) | Sprite 0 hit, sprite overflow, much else | not judged yet: listed in `tests/expected/screen.txt` |
 | AccuracyCoin | A broad sweep of the above in one ROM | not run yet |
+
+The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt),
+which records what every ROM of [the collection](../tools/fetch-test-roms.sh) does, pass or not.
+`tests/test_blargg.py` asserts each line exactly, so a fix has to update the file and a regression
+fails the suite. `python3 tests/blargg_matrix.py --markdown` prints the table by suite. Twelve ROMs
+need a board that is not written.
 
 Constants that no test here checks yet are marked `UNPINNED` in the source.
 
