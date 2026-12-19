@@ -1,0 +1,341 @@
+//! Canonical little-endian serialization for the 2C02 PPU state.
+//!
+//! `save` writes every field of `Ppu`. `key` omits:
+//! - `frame` and `vblanks` (monotonic counters never read by PPU logic)
+//! - `power_on_oam` and `power_on_palette` (copied into `oam`/`palette` once at
+//!   `power_on` and never read again, not even on reset)
+//! `latch_decay_dots` and `warmup_enabled` are kept in `key` because
+//! `tick_decay` and `reset` still read them.
+#![dialect(Rust)]
+
+use cart::Region;
+
+use crate::background::BgState;
+use crate::sprites::SpriteState;
+use crate::timing;
+use crate::Ppu;
+
+/// Why a saved PPU section was rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PpuStateError {
+    Truncated,
+    InvalidBool(u8),
+    InvalidEnumTag(u8),
+    InvalidValue,
+    RegionMismatch,
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(if v { 1 } else { 0 });
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn get_u8(data: &[u8], pos: &mut usize) -> Result<u8, PpuStateError> {
+    if *pos >= data.len() {
+        return Err(PpuStateError::Truncated);
+    }
+    let v = data[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn get_bool(data: &[u8], pos: &mut usize) -> Result<bool, PpuStateError> {
+    let b = get_u8(data, pos)?;
+    match b {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PpuStateError::InvalidBool(b)),
+    }
+}
+
+fn get_u16(data: &[u8], pos: &mut usize) -> Result<u16, PpuStateError> {
+    if data.len() - *pos < 2 {
+        return Err(PpuStateError::Truncated);
+    }
+    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn get_u64(data: &[u8], pos: &mut usize) -> Result<u64, PpuStateError> {
+    if data.len() - *pos < 8 {
+        return Err(PpuStateError::Truncated);
+    }
+    let mut buf = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        buf[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 8;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn get_bytes(data: &[u8], pos: &mut usize, dst: &mut [u8]) -> Result<(), PpuStateError> {
+    let n = dst.len();
+    if data.len() - *pos < n {
+        return Err(PpuStateError::Truncated);
+    }
+    let mut i = 0;
+    while i < n {
+        dst[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += n;
+    Ok(())
+}
+
+fn encode_region(region: Region) -> u8 {
+    match region {
+        Region::Ntsc => 0,
+        Region::Pal => 1,
+        Region::Dendy => 2,
+    }
+}
+
+fn decode_region(tag: u8) -> Result<Region, PpuStateError> {
+    match tag {
+        0 => Ok(Region::Ntsc),
+        1 => Ok(Region::Pal),
+        2 => Ok(Region::Dendy),
+        _ => Err(PpuStateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn save_bg(bg: &BgState, out: &mut Vec<u8>) {
+    out.push(bg.latch_nt);
+    out.push(bg.latch_at);
+    out.push(bg.latch_lo);
+    out.push(bg.latch_hi);
+    put_u16(out, bg.shift_pat_lo);
+    put_u16(out, bg.shift_pat_hi);
+    put_u16(out, bg.shift_at_lo);
+    put_u16(out, bg.shift_at_hi);
+}
+
+fn load_bg(data: &[u8], pos: &mut usize) -> Result<BgState, PpuStateError> {
+    let latch_nt = get_u8(data, pos)?;
+    let latch_at = get_u8(data, pos)?;
+    let latch_lo = get_u8(data, pos)?;
+    let latch_hi = get_u8(data, pos)?;
+    if latch_at > 3 {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let shift_pat_lo = get_u16(data, pos)?;
+    let shift_pat_hi = get_u16(data, pos)?;
+    let shift_at_lo = get_u16(data, pos)?;
+    let shift_at_hi = get_u16(data, pos)?;
+    Ok(BgState {
+        latch_nt,
+        latch_at,
+        latch_lo,
+        latch_hi,
+        shift_pat_lo,
+        shift_pat_hi,
+        shift_at_lo,
+        shift_at_hi,
+    })
+}
+
+fn save_spr(spr: &SpriteState, out: &mut Vec<u8>) {
+    out.extend_from_slice(&spr.secondary_oam);
+    out.push(spr.eval_n);
+    out.push(spr.eval_m);
+    out.push(spr.eval_found);
+    out.push(spr.eval_copying);
+    put_bool(out, spr.eval_overflow_check);
+    out.push(spr.eval_overflow_skip);
+    put_bool(out, spr.eval_done);
+    put_bool(out, spr.sprite0_in_next);
+    out.push(spr.oam_read_latch);
+    out.push(spr.fetch_pat_lo);
+    out.push(spr.fetch_pat_hi);
+    put_u16(out, spr.fetch_addr_lo);
+    out.extend_from_slice(&spr.pat_lo);
+    out.extend_from_slice(&spr.pat_hi);
+    out.extend_from_slice(&spr.attr);
+    out.extend_from_slice(&spr.x);
+    let mut i = 0;
+    while i < 8 {
+        put_bool(out, spr.is_zero[i]);
+        i += 1;
+    }
+}
+
+fn load_spr(data: &[u8], pos: &mut usize) -> Result<SpriteState, PpuStateError> {
+    let mut secondary_oam = [0u8; 32];
+    get_bytes(data, pos, &mut secondary_oam)?;
+    let eval_n = get_u8(data, pos)?;
+    let eval_m = get_u8(data, pos)?;
+    let eval_found = get_u8(data, pos)?;
+    let eval_copying = get_u8(data, pos)?;
+    let eval_overflow_check = get_bool(data, pos)?;
+    let eval_overflow_skip = get_u8(data, pos)?;
+    let eval_done = get_bool(data, pos)?;
+    let sprite0_in_next = get_bool(data, pos)?;
+    let oam_read_latch = get_u8(data, pos)?;
+    let fetch_pat_lo = get_u8(data, pos)?;
+    let fetch_pat_hi = get_u8(data, pos)?;
+    let fetch_addr_lo = get_u16(data, pos)?;
+    if eval_n >= 64 || eval_m > 3 || eval_found > 8 || eval_copying > 3 || eval_overflow_skip > 3 {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let mut pat_lo = [0u8; 8];
+    let mut pat_hi = [0u8; 8];
+    let mut attr = [0u8; 8];
+    let mut x = [0u8; 8];
+    let mut is_zero = [false; 8];
+    get_bytes(data, pos, &mut pat_lo)?;
+    get_bytes(data, pos, &mut pat_hi)?;
+    get_bytes(data, pos, &mut attr)?;
+    get_bytes(data, pos, &mut x)?;
+    let mut i = 0;
+    while i < 8 {
+        is_zero[i] = get_bool(data, pos)?;
+        i += 1;
+    }
+    Ok(SpriteState {
+        secondary_oam,
+        eval_n,
+        eval_m,
+        eval_found,
+        eval_copying,
+        eval_overflow_check,
+        eval_overflow_skip,
+        eval_done,
+        sprite0_in_next,
+        oam_read_latch,
+        fetch_pat_lo,
+        fetch_pat_hi,
+        fetch_addr_lo,
+        pat_lo,
+        pat_hi,
+        attr,
+        x,
+        is_zero,
+    })
+}
+
+fn write_common(ppu: &Ppu, include_full: bool, out: &mut Vec<u8>) {
+    out.push(encode_region(ppu.region));
+    put_u16(out, ppu.scanline);
+    put_u16(out, ppu.dot);
+    if include_full {
+        put_u64(out, ppu.frame);
+        put_u64(out, ppu.vblanks);
+    }
+    out.extend_from_slice(&ppu.ciram);
+    out.extend_from_slice(&ppu.oam);
+    out.extend_from_slice(&ppu.palette);
+    put_u64(out, ppu.latch_decay_dots);
+    if include_full {
+        out.extend_from_slice(&ppu.power_on_oam);
+        out.extend_from_slice(&ppu.power_on_palette);
+    }
+    put_bool(out, ppu.warmup_enabled);
+
+    out.push(ppu.ctrl);
+    out.push(ppu.mask);
+    out.push(ppu.oam_addr);
+    put_u16(out, ppu.v);
+    put_u16(out, ppu.t);
+    out.push(ppu.fine_x);
+    put_bool(out, ppu.w);
+    out.push(ppu.read_buffer);
+    out.push(ppu.io_latch);
+    let mut i = 0;
+    while i < 8 {
+        put_u64(out, ppu.latch_age[i]);
+        i += 1;
+    }
+
+    put_bool(out, ppu.vblank);
+    put_bool(out, ppu.sprite0_hit);
+    put_bool(out, ppu.sprite_overflow);
+    put_bool(out, ppu.suppress_vbl);
+    put_bool(out, ppu.suppress_nmi);
+    put_bool(out, ppu.odd_frame);
+    put_bool(out, ppu.odd_skip_latched);
+    put_bool(out, ppu.warming_up);
+
+    save_bg(&ppu.bg, out);
+    save_spr(&ppu.spr, out);
+}
+
+/// Appends the full canonical encoding of `ppu` to `out`.
+pub fn save(ppu: &Ppu, out: &mut Vec<u8>) {
+    write_common(ppu, true, out);
+}
+
+/// Appends the search-key encoding of `ppu` (without `frame`, `vblanks`,
+/// `power_on_oam`, and `power_on_palette`) to `out`.
+pub fn key(ppu: &Ppu, out: &mut Vec<u8>) {
+    write_common(ppu, false, out);
+}
+
+fn load_regs_and_flags(data: &[u8], pos: &mut usize, ppu: &mut Ppu) -> Result<(), PpuStateError> {
+    ppu.ctrl = get_u8(data, pos)?;
+    ppu.mask = get_u8(data, pos)?;
+    ppu.oam_addr = get_u8(data, pos)?;
+    ppu.v = get_u16(data, pos)?;
+    ppu.t = get_u16(data, pos)?;
+    ppu.fine_x = get_u8(data, pos)?;
+    if ppu.v > 0x7FFF || ppu.t > 0x7FFF || ppu.fine_x > 7 {
+        return Err(PpuStateError::InvalidValue);
+    }
+    ppu.w = get_bool(data, pos)?;
+    ppu.read_buffer = get_u8(data, pos)?;
+    ppu.io_latch = get_u8(data, pos)?;
+    let mut i = 0;
+    while i < 8 {
+        ppu.latch_age[i] = get_u64(data, pos)?;
+        i += 1;
+    }
+    ppu.vblank = get_bool(data, pos)?;
+    ppu.sprite0_hit = get_bool(data, pos)?;
+    ppu.sprite_overflow = get_bool(data, pos)?;
+    ppu.suppress_vbl = get_bool(data, pos)?;
+    ppu.suppress_nmi = get_bool(data, pos)?;
+    ppu.odd_frame = get_bool(data, pos)?;
+    ppu.odd_skip_latched = get_bool(data, pos)?;
+    ppu.warming_up = get_bool(data, pos)?;
+    Ok(())
+}
+
+/// Reads and validates a `Ppu` for `expect_region` from `data`.
+pub fn load(data: &[u8], expect_region: Region) -> Result<(Ppu, usize), PpuStateError> {
+    let mut pos = 0;
+    let region = decode_region(get_u8(data, &mut pos)?)?;
+    if region != expect_region {
+        return Err(PpuStateError::RegionMismatch);
+    }
+    let t = timing::region_timing(region);
+    let scanline = get_u16(data, &mut pos)?;
+    let dot = get_u16(data, &mut pos)?;
+    if scanline >= t.lines_per_frame || dot >= t.dots_per_line {
+        return Err(PpuStateError::InvalidValue);
+    }
+    let mut ppu = Ppu::power_on(region);
+    ppu.scanline = scanline;
+    ppu.dot = dot;
+    ppu.frame = get_u64(data, &mut pos)?;
+    ppu.vblanks = get_u64(data, &mut pos)?;
+    get_bytes(data, &mut pos, &mut ppu.ciram)?;
+    get_bytes(data, &mut pos, &mut ppu.oam)?;
+    get_bytes(data, &mut pos, &mut ppu.palette)?;
+    ppu.latch_decay_dots = get_u64(data, &mut pos)?;
+    get_bytes(data, &mut pos, &mut ppu.power_on_oam)?;
+    get_bytes(data, &mut pos, &mut ppu.power_on_palette)?;
+    ppu.warmup_enabled = get_bool(data, &mut pos)?;
+    load_regs_and_flags(data, &mut pos, &mut ppu)?;
+    ppu.bg = load_bg(data, &mut pos)?;
+    ppu.spr = load_spr(data, &mut pos)?;
+    Ok((ppu, pos))
+}
