@@ -1,0 +1,147 @@
+//! Per-region frame geometry, dot advancement, and scrolling address helpers.
+//!
+//! References:
+//! - https://www.nesdev.org/wiki/PPU_frame_timing
+//! - https://www.nesdev.org/wiki/PPU_scrolling
+#![dialect(Rust)]
+
+use cart::Region;
+
+use super::{Ppu, Video};
+
+/// All per-region timing constants live in `region_timing` below so PAL and
+/// Dendy can be refined without scattering literals through the PPU.
+#[derive(Clone, Copy, Debug)]
+pub struct RegionTiming {
+    pub dots_per_line: u16,
+    pub visible_lines: u16,
+    pub post_render_line: u16,
+    pub vblank_start_line: u16,
+    pub vblank_end_line: u16,
+    pub pre_render_line: u16,
+    pub lines_per_frame: u16,
+    pub odd_frame_skip: bool,
+    pub vblank_suppress_enabled: bool,
+}
+
+/// Returns the frame timing parameters for `region`. Only NTSC is fully
+/// verified on this pass; PAL and Dendy values are UNPINNED placeholders
+/// matching the NESdev wiki clock tables.
+pub fn region_timing(region: Region) -> RegionTiming {
+    match region {
+        Region::Ntsc => RegionTiming {
+            dots_per_line: 341,
+            visible_lines: 240,
+            post_render_line: 240,
+            vblank_start_line: 241,
+            vblank_end_line: 260,
+            pre_render_line: 261,
+            lines_per_frame: 262,
+            odd_frame_skip: true,
+            vblank_suppress_enabled: true,
+        },
+        // UNPINNED: PAL timing from https://www.nesdev.org/wiki/PPU_frame_timing
+        Region::Pal => RegionTiming {
+            dots_per_line: 341,
+            visible_lines: 240,
+            post_render_line: 240,
+            vblank_start_line: 241,
+            vblank_end_line: 310,
+            pre_render_line: 311,
+            lines_per_frame: 312,
+            odd_frame_skip: false,
+            vblank_suppress_enabled: false,
+        },
+        // UNPINNED: Dendy timing from https://www.nesdev.org/wiki/PPU_frame_timing
+        Region::Dendy => RegionTiming {
+            dots_per_line: 341,
+            visible_lines: 240,
+            post_render_line: 240,
+            vblank_start_line: 241,
+            vblank_end_line: 310,
+            pre_render_line: 311,
+            lines_per_frame: 312,
+            odd_frame_skip: false,
+            vblank_suppress_enabled: false,
+        },
+    }
+}
+
+/// Increments coarse X in `v`, flipping horizontal nametable bit 10 on wrap.
+/// Reference: https://www.nesdev.org/wiki/PPU_scrolling#Coarse_X_increment
+pub fn increment_x(ppu: &mut Ppu) {
+    if (ppu.v & 0x001F) == 31 {
+        ppu.v &= !0x001F;
+        ppu.v ^= 0x0400;
+    } else {
+        ppu.v = ppu.v.wrapping_add(1) & 0x7FFF;
+    }
+}
+
+/// Increments fine Y (and coarse Y on overflow) in `v`.
+/// Reference: https://www.nesdev.org/wiki/PPU_scrolling#Y_increment
+pub fn increment_y(ppu: &mut Ppu) {
+    if (ppu.v & 0x7000) != 0x7000 {
+        ppu.v = ppu.v.wrapping_add(0x1000) & 0x7FFF;
+    } else {
+        ppu.v &= !0x7000;
+        let mut y = (ppu.v & 0x03E0) >> 5;
+        if y == 29 {
+            y = 0;
+            ppu.v ^= 0x0800;
+        } else if y == 31 {
+            y = 0;
+        } else {
+            y = y.wrapping_add(1);
+        }
+        ppu.v = (ppu.v & !0x03E0) | (y << 5);
+    }
+}
+
+/// Copies horizontal scroll bits (coarse X and horizontal nametable) from `t` to `v`.
+/// Reference: https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+pub fn copy_horizontal(ppu: &mut Ppu) {
+    ppu.v = (ppu.v & !0x041F) | (ppu.t & 0x041F);
+}
+
+/// Copies vertical scroll bits (fine Y, coarse Y, vertical nametable) from `t` to `v`.
+/// Reference: https://www.nesdev.org/wiki/PPU_scrolling#During_dots_280_to_304_of_the_pre-render_scanline
+pub fn copy_vertical(ppu: &mut Ppu) {
+    ppu.v = (ppu.v & !0x7BE0) | (ppu.t & 0x7BE0);
+}
+
+/// Advances `(scanline, dot)` after running the current dot. Handles the NTSC
+/// odd-frame skip from (pre_render_line, dots_per_line - 2) straight to (0, 0)
+/// when rendering is enabled.
+///
+/// Reference: https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+pub fn advance_dot(ppu: &mut Ppu, t: &RegionTiming, video: &mut Video) {
+    let skip_last_dot = t.odd_frame_skip
+        && ppu.odd_frame
+        && ppu.scanline == t.pre_render_line
+        && ppu.dot == t.dots_per_line - 2
+        && ppu.rendering_enabled();
+
+    if skip_last_dot {
+        finish_frame(ppu, video);
+        return;
+    }
+
+    ppu.dot = ppu.dot.wrapping_add(1);
+    if ppu.dot >= t.dots_per_line {
+        ppu.dot = 0;
+        ppu.scanline = ppu.scanline.wrapping_add(1);
+        if ppu.scanline >= t.lines_per_frame {
+            finish_frame(ppu, video);
+        }
+    }
+}
+
+fn finish_frame(ppu: &mut Ppu, video: &mut Video) {
+    ppu.scanline = 0;
+    ppu.dot = 0;
+    ppu.frame = ppu.frame.wrapping_add(1);
+    video.frames = video.frames.wrapping_add(1);
+    ppu.odd_frame = !ppu.odd_frame;
+    ppu.warming_up = false;
+}

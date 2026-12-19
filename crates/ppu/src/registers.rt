@@ -1,0 +1,212 @@
+//! CPU-visible PPU registers ($2000-$2007), the shared I/O latch and its
+//! decay, warm-up write locking, and mid-rendering access quirks.
+//!
+//! References:
+//! - https://www.nesdev.org/wiki/PPU_registers
+//! - https://www.nesdev.org/wiki/PPU_power_up_state
+//! - https://www.nesdev.org/wiki/PPU_scrolling#Wrapping_around
+#![dialect(Rust)]
+
+use cart::Cart;
+
+use super::palette;
+use super::timing;
+use super::Ppu;
+
+/// Advances the I/O latch decay timer by one dot.
+pub fn tick_decay(ppu: &mut Ppu) {
+    if ppu.io_latch != 0 && ppu.latch_decay_dots != 0 {
+        ppu.latch_age = ppu.latch_age.saturating_add(1);
+        if ppu.latch_age >= ppu.latch_decay_dots {
+            ppu.io_latch = 0;
+            ppu.latch_age = 0;
+        }
+    }
+}
+
+/// Handles a CPU read of register `reg` (0-7, i.e. $2000-$2007).
+pub fn read(ppu: &mut Ppu, reg: u16, cart: &mut Cart) -> u8 {
+    match reg & 7 {
+        2 => read_status(ppu),
+        4 => read_oam_data(ppu),
+        7 => read_data(ppu, cart),
+        // Write-only registers return the shared I/O latch without refreshing it.
+        _ => ppu.io_latch,
+    }
+}
+
+/// Handles a CPU write of `data` to register `reg` (0-7, i.e. $2000-$2007).
+pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart) {
+    ppu.io_latch = data;
+    ppu.latch_age = 0;
+
+    match reg & 7 {
+        0 => {
+            if ppu.warming_up {
+                return;
+            }
+            ppu.ctrl = data;
+            ppu.t = (ppu.t & 0xF3FF) | (((data & 0x03) as u16) << 10);
+        }
+        1 => {
+            if ppu.warming_up {
+                return;
+            }
+            ppu.mask = data;
+        }
+        2 => {}
+        3 => {
+            ppu.oam_addr = data;
+        }
+        4 => write_oam_data(ppu, data),
+        5 => write_scroll(ppu, data),
+        6 => write_addr(ppu, data, cart),
+        7 => write_data(ppu, data, cart),
+        _ => {}
+    }
+}
+
+fn read_status(ppu: &mut Ppu) -> u8 {
+    let t = timing::region_timing(ppu.region);
+    let mut vbl = ppu.vblank;
+
+    // Reference: https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+    // Reading $2002 right as VBL is set suppresses the flag and/or NMI on NTSC.
+    if t.vblank_suppress_enabled && ppu.scanline == t.vblank_start_line {
+        if ppu.dot == 1 {
+            // One dot before (241, 1) sets VBL: reads 0 and prevents it from setting.
+            vbl = false;
+            ppu.suppress_vbl = true;
+            ppu.suppress_nmi = true;
+        } else if ppu.dot == 2 || ppu.dot == 3 {
+            // On the dot VBL was set or one dot after: reads 1, clears VBL, suppresses NMI.
+            ppu.suppress_nmi = true;
+        }
+    }
+
+    let mut status = ppu.io_latch & 0x1F;
+    if vbl { status |= 0x80; }
+    if ppu.sprite0_hit { status |= 0x40; }
+    if ppu.sprite_overflow { status |= 0x20; }
+
+    ppu.vblank = false;
+    ppu.w = false;
+    ppu.io_latch = status;
+    ppu.latch_age = 0;
+    status
+}
+
+fn read_oam_data(ppu: &mut Ppu) -> u8 {
+    let t = timing::region_timing(ppu.region);
+    let in_visible = ppu.scanline < t.visible_lines;
+    let val = if in_visible && ppu.rendering_enabled() {
+        // https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+        if ppu.dot >= 1 && ppu.dot <= 64 {
+            0xFF
+        } else {
+            ppu.spr.oam_read_latch
+        }
+    } else {
+        let mut b = ppu.oam[ppu.oam_addr as usize];
+        if (ppu.oam_addr & 3) == 2 {
+            b &= 0xE3;
+        }
+        b
+    };
+    ppu.io_latch = val;
+    ppu.latch_age = 0;
+    val
+}
+
+fn write_oam_data(ppu: &mut Ppu, data: u8) {
+    let t = timing::region_timing(ppu.region);
+    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+    if in_render_line && ppu.rendering_enabled() {
+        // Glitchy coarse increment of OAMADDR without writing OAM during rendering.
+        // https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+        ppu.oam_addr = ppu.oam_addr.wrapping_add(4) & 0xFC;
+        return;
+    }
+    let val = if (ppu.oam_addr & 3) == 2 { data & 0xE3 } else { data };
+    ppu.oam[ppu.oam_addr as usize] = val;
+    ppu.oam_addr = ppu.oam_addr.wrapping_add(1);
+}
+
+fn write_scroll(ppu: &mut Ppu, data: u8) {
+    if ppu.warming_up {
+        return;
+    }
+    if !ppu.w {
+        ppu.t = (ppu.t & 0xFFE0) | ((data >> 3) as u16);
+        ppu.fine_x = data & 0x07;
+        ppu.w = true;
+    } else {
+        ppu.t = (ppu.t & 0x8C1F) | (((data & 0x07) as u16) << 12) | (((data & 0xF8) as u16) << 2);
+        ppu.w = false;
+    }
+}
+
+fn write_addr(ppu: &mut Ppu, data: u8, cart: &mut Cart) {
+    if ppu.warming_up {
+        return;
+    }
+    if !ppu.w {
+        ppu.t = (ppu.t & 0x00FF) | (((data & 0x3F) as u16) << 8);
+        ppu.w = true;
+    } else {
+        ppu.t = (ppu.t & 0xFF00) | (data as u16);
+        ppu.v = ppu.t;
+        let bus = ppu.v & 0x3FFF;
+        if bus < 0x3F00 {
+            cart.ppu_addr(bus);
+        }
+        ppu.w = false;
+    }
+}
+
+fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8 {
+    let addr = ppu.v & 0x3FFF;
+    let ret = if addr >= 0x3F00 {
+        let color = palette::read_color(&ppu.palette, addr, ppu.mask);
+        // Palette reads return immediately with upper 2 bits from open bus,
+        // and still fill the buffer from the mirrored nametable beneath.
+        ppu.read_buffer = cart.ppu_read(addr & 0x2FFF, &ppu.ciram);
+        (ppu.io_latch & 0xC0) | color
+    } else {
+        let prev = ppu.read_buffer;
+        ppu.read_buffer = cart.ppu_read(addr, &ppu.ciram);
+        prev
+    };
+    increment_v_after_data_access(ppu, cart);
+    ppu.io_latch = ret;
+    ppu.latch_age = 0;
+    ret
+}
+
+fn write_data(ppu: &mut Ppu, data: u8, cart: &mut Cart) {
+    let addr = ppu.v & 0x3FFF;
+    if addr >= 0x3F00 {
+        ppu.palette[palette::mirror_index(addr)] = data & 0x3F;
+    } else {
+        cart.ppu_write(addr, data, &mut ppu.ciram);
+    }
+    increment_v_after_data_access(ppu, cart);
+}
+
+fn increment_v_after_data_access(ppu: &mut Ppu, cart: &mut Cart) {
+    let t = timing::region_timing(ppu.region);
+    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+    if in_render_line && ppu.rendering_enabled() {
+        // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
+        // During rendering, $2007 increments both coarse X and Y.
+        timing::increment_x(ppu);
+        timing::increment_y(ppu);
+    } else {
+        let step: u16 = if ppu.ctrl & 0x04 != 0 { 32 } else { 1 };
+        ppu.v = ppu.v.wrapping_add(step) & 0x7FFF;
+        let bus = ppu.v & 0x3FFF;
+        if bus < 0x3F00 {
+            cart.ppu_addr(bus);
+        }
+    }
+}

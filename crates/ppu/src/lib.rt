@@ -1,14 +1,31 @@
 //! The picture processing unit (2C02 and its PAL relatives), one dot at a time.
 //!
-//! The placeholder below only counts dots, lines and frames with NTSC timing.
-//! See docs/design.md.
+//! See docs/design.md. References:
+//! - https://www.nesdev.org/wiki/PPU_registers
+//! - https://www.nesdev.org/wiki/PPU_frame_timing
+//! - https://www.nesdev.org/wiki/PPU_rendering
+//! - https://www.nesdev.org/wiki/PPU_scrolling
+//! - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+//! - https://www.nesdev.org/wiki/PPU_OAM
+//! - https://www.nesdev.org/wiki/PPU_palettes
+//! - https://www.nesdev.org/wiki/PPU_power_up_state
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+
+pub mod background;
+pub mod palette;
+pub mod registers;
+pub mod sprites;
+pub mod timing;
 
 use cart::{Cart, Region};
 
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 240;
+
+/// Default I/O latch decay duration in dots (~600 ms at NTSC 5.369 MHz).
+/// UNPINNED: varies between consoles, temperatures, and bits.
+pub const DEFAULT_LATCH_DECAY_DOTS: u64 = 3_221_590;
 
 /// The picture leaving the PPU. Each visible dot is a palette index in bits
 /// 0-5 and the three emphasis bits in bits 6-8. Turning that into colour is
@@ -36,40 +53,235 @@ pub struct Ppu {
     pub ciram: [u8; 2048],
     pub oam: [u8; 256],
     pub palette: [u8; 32],
+
+    // Nondeterministic hardware parameters (public with documented defaults).
+    /// Dots before an unrefreshed I/O latch decays to 0.
+    pub latch_decay_dots: u64,
+    /// OAM bytes copied into `oam` at `power_on` (default all zero).
+    pub power_on_oam: [u8; 256],
+    /// Palette bytes copied into `palette` at `power_on` (default all zero).
+    pub power_on_palette: [u8; 32],
+    /// Whether $2000/$2001/$2005/$2006 ignore writes until the end of the
+    /// first frame after power-on or reset (2C02G behaviour).
+    pub warmup_enabled: bool,
+
+    // Register state and internal latches.
+    pub ctrl: u8,
+    pub mask: u8,
+    pub oam_addr: u8,
+    pub v: u16,
+    pub t: u16,
+    pub fine_x: u8,
+    pub w: bool,
+    pub read_buffer: u8,
+    pub io_latch: u8,
+    pub latch_age: u64,
+
+    // Status flags and timing latches.
+    pub vblank: bool,
+    pub sprite0_hit: bool,
+    pub sprite_overflow: bool,
+    pub suppress_vbl: bool,
+    pub suppress_nmi: bool,
+    pub odd_frame: bool,
+    pub warming_up: bool,
+
+    // Rendering pipelines.
+    pub bg: background::BgState,
+    pub spr: sprites::SpriteState,
 }
 
 impl Ppu {
     pub fn power_on(region: Region) -> Ppu {
-        Ppu { region, scanline: 0, dot: 0, frame: 0, ciram: [0u8; 2048], oam: [0u8; 256], palette: [0u8; 32] }
-    }
-
-    /// The reset line was asserted.
-    pub fn reset(&mut self) {}
-
-    /// Runs one dot.
-    pub fn tick(&mut self, _cart: &mut Cart, video: &mut Video) {
-        self.dot += 1;
-        if self.dot == 341 {
-            self.dot = 0;
-            self.scanline += 1;
-            if self.scanline == 262 {
-                self.scanline = 0;
-                self.frame += 1;
-                video.frames += 1;
-            }
+        let power_on_oam = [0u8; 256];
+        let power_on_palette = [0u8; 32];
+        let warmup_enabled = true;
+        Ppu {
+            region,
+            scanline: 0,
+            dot: 0,
+            frame: 0,
+            ciram: [0u8; 2048],
+            oam: power_on_oam,
+            palette: power_on_palette,
+            latch_decay_dots: DEFAULT_LATCH_DECAY_DOTS,
+            power_on_oam,
+            power_on_palette,
+            warmup_enabled,
+            ctrl: 0,
+            mask: 0,
+            oam_addr: 0,
+            v: 0,
+            t: 0,
+            fine_x: 0,
+            w: false,
+            read_buffer: 0,
+            io_latch: 0,
+            latch_age: 0,
+            vblank: false,
+            sprite0_hit: false,
+            sprite_overflow: false,
+            suppress_vbl: false,
+            suppress_nmi: false,
+            odd_frame: false,
+            warming_up: warmup_enabled,
+            bg: background::BgState::new(),
+            spr: sprites::SpriteState::new(),
         }
     }
 
+    /// The reset line was asserted.
+    /// Reference: https://www.nesdev.org/wiki/PPU_power_up_state
+    pub fn reset(&mut self) {
+        self.ctrl = 0;
+        self.mask = 0;
+        self.fine_x = 0;
+        self.w = false;
+        self.t &= !0x7FFF;
+        self.read_buffer = 0;
+        self.odd_frame = false;
+        self.warming_up = self.warmup_enabled;
+        self.suppress_vbl = false;
+        self.suppress_nmi = false;
+    }
+
+    /// True when either background or sprite rendering is enabled in PPUMASK.
+    pub fn rendering_enabled(&self) -> bool {
+        (self.mask & 0x18) != 0
+    }
+
+    /// Runs one dot.
+    pub fn tick(&mut self, cart: &mut Cart, video: &mut Video) {
+        let t = timing::region_timing(self.region);
+        let line = self.scanline;
+        let dot = self.dot;
+
+        registers::tick_decay(self);
+
+        if line < t.visible_lines {
+            self.tick_visible(dot, cart, video);
+        } else if line == t.pre_render_line {
+            self.tick_pre_render(dot, cart);
+        } else if line == t.vblank_start_line && dot == 1 {
+            if !self.suppress_vbl {
+                self.vblank = true;
+            }
+            self.suppress_vbl = false;
+        }
+
+        timing::advance_dot(self, &t, video);
+    }
+
     /// The CPU reads register `reg` (0-7, that is $2000-$2007 and mirrors).
-    pub fn read(&mut self, _reg: u16, _cart: &mut Cart) -> u8 {
-        0
+    pub fn read(&mut self, reg: u16, cart: &mut Cart) -> u8 {
+        registers::read(self, reg, cart)
     }
 
     /// The CPU writes register `reg` (0-7).
-    pub fn write(&mut self, _reg: u16, _data: u8, _cart: &mut Cart) {}
+    pub fn write(&mut self, reg: u16, data: u8, cart: &mut Cart) {
+        registers::write(self, reg, data, cart);
+    }
 
     /// Whether the PPU is asserting NMI.
     pub fn nmi(&self) -> bool {
-        false
+        self.vblank && (self.ctrl & 0x80 != 0) && !self.suppress_nmi
+    }
+
+    fn tick_visible(&mut self, dot: u16, cart: &mut Cart, video: &mut Video) {
+        let rendering = self.rendering_enabled();
+
+        if dot >= 1 && dot <= 256 {
+            self.emit_pixel(self.scanline, dot - 1, video);
+            if rendering {
+                background::shift(self);
+                background::fetch_step(self, dot, cart);
+                if dot <= 64 {
+                    sprites::clear_step(self, dot);
+                } else {
+                    sprites::eval_step(self, dot);
+                }
+                if dot == 256 {
+                    timing::increment_y(self);
+                }
+            }
+        } else if dot >= 257 && dot <= 320 && rendering {
+            if dot == 257 {
+                timing::copy_horizontal(self);
+            }
+            self.oam_addr = 0;
+            sprites::fetch_step(self, dot, false, cart);
+        } else if dot >= 321 && dot <= 336 && rendering {
+            background::shift(self);
+            background::fetch_step(self, dot, cart);
+            self.spr.oam_read_latch = self.spr.secondary_oam[0];
+        } else if dot >= 337 && dot <= 340 && rendering {
+            background::unused_nt_fetch(self, dot, cart);
+            self.spr.oam_read_latch = self.spr.secondary_oam[0];
+        }
+    }
+
+    fn tick_pre_render(&mut self, dot: u16, cart: &mut Cart) {
+        if dot == 1 {
+            self.vblank = false;
+            self.sprite0_hit = false;
+            self.sprite_overflow = false;
+            self.suppress_vbl = false;
+            self.suppress_nmi = false;
+        }
+        if !self.rendering_enabled() {
+            return;
+        }
+        if dot >= 1 && dot <= 256 {
+            background::shift(self);
+            background::fetch_step(self, dot, cart);
+            if dot == 256 {
+                timing::increment_y(self);
+            }
+        } else if dot >= 257 && dot <= 320 {
+            if dot == 257 {
+                timing::copy_horizontal(self);
+            }
+            if dot >= 280 && dot <= 304 {
+                timing::copy_vertical(self);
+            }
+            self.oam_addr = 0;
+            sprites::fetch_step(self, dot, true, cart);
+        } else if dot >= 321 && dot <= 336 {
+            background::shift(self);
+            background::fetch_step(self, dot, cart);
+        } else if dot >= 337 && dot <= 340 {
+            background::unused_nt_fetch(self, dot, cart);
+        }
+    }
+
+    fn emit_pixel(&mut self, y: u16, x: u16, video: &mut Video) {
+        let rendering = self.rendering_enabled();
+        let pal_addr = if !rendering {
+            palette::backdrop_index(self.v, false)
+        } else {
+            let (bg_pix, bg_pal) = background::sample_pixel(self, x);
+            let (spr_pix, spr_pal, spr_behind, spr_zero) = sprites::sample_pixel(self, x);
+            sprites::shift_all(self);
+
+            if bg_pix != 0 && spr_pix != 0 && spr_zero && x < 255 {
+                let left_ok = x >= 8 || ((self.mask & 0x06) == 0x06);
+                if left_ok {
+                    // UNPINNED: pipeline may delay flag visibility by 1 dot on real 2C02.
+                    self.sprite0_hit = true;
+                }
+            }
+
+            if bg_pix == 0 && spr_pix == 0 {
+                0
+            } else if bg_pix != 0 && (spr_pix == 0 || spr_behind) {
+                ((bg_pal as u16) << 2) | (bg_pix as u16)
+            } else {
+                0x10 | ((spr_pal as u16) << 2) | (spr_pix as u16)
+            }
+        };
+
+        let color = palette::read_color(&self.palette, pal_addr, self.mask);
+        let at = (y as usize) * WIDTH + (x as usize);
+        video.pixels[at] = palette::pack_pixel(color, self.mask);
     }
 }

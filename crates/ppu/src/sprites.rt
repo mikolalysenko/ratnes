@@ -1,0 +1,336 @@
+//! Sprite evaluation (including the overflow bug), secondary OAM, tile
+//! fetches (8x8 and 8x16), and sprite output shifters.
+//!
+//! References:
+//! - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+//! - https://www.nesdev.org/wiki/PPU_OAM
+#![dialect(Rust)]
+
+use cart::Cart;
+
+use super::background;
+use super::Ppu;
+
+/// Holds secondary OAM, evaluation counters, and the 8 active sprite shifters.
+pub struct SpriteState {
+    pub secondary_oam: [u8; 32],
+    pub eval_n: u8,
+    pub eval_m: u8,
+    pub eval_found: u8,
+    pub eval_copying: u8,
+    pub eval_overflow_check: bool,
+    pub eval_overflow_skip: u8,
+    pub eval_done: bool,
+    pub sprite0_in_next: bool,
+    pub oam_read_latch: u8,
+    /// Temporary latches for the sprite currently being fetched in dots 257..=320.
+    pub fetch_pat_lo: u8,
+    pub fetch_pat_hi: u8,
+    pub fetch_addr_lo: u16,
+    /// Active sprite slots for the current scanline.
+    pub pat_lo: [u8; 8],
+    pub pat_hi: [u8; 8],
+    pub attr: [u8; 8],
+    pub x: [u8; 8],
+    pub is_zero: [bool; 8],
+}
+
+impl SpriteState {
+    pub fn new() -> SpriteState {
+        SpriteState {
+            secondary_oam: [0xFFu8; 32],
+            eval_n: 0,
+            eval_m: 0,
+            eval_found: 0,
+            eval_copying: 0,
+            eval_overflow_check: false,
+            eval_overflow_skip: 0,
+            eval_done: false,
+            sprite0_in_next: false,
+            oam_read_latch: 0xFF,
+            fetch_pat_lo: 0,
+            fetch_pat_hi: 0,
+            fetch_addr_lo: 0,
+            pat_lo: [0u8; 8],
+            pat_hi: [0u8; 8],
+            attr: [0u8; 8],
+            x: [0xFFu8; 8],
+            is_zero: [false; 8],
+        }
+    }
+}
+
+/// Clears secondary OAM to $FF during dots 1..=64 of visible scanlines.
+pub fn clear_step(ppu: &mut Ppu, dot: u16) {
+    if dot & 1 == 1 {
+        ppu.spr.oam_read_latch = 0xFF;
+    } else {
+        let idx = ((dot - 1) >> 1) as usize & 0x1F;
+        ppu.spr.secondary_oam[idx] = 0xFF;
+        ppu.spr.oam_read_latch = 0xFF;
+    }
+    if dot == 64 {
+        ppu.spr.eval_n = 0;
+        ppu.spr.eval_m = 0;
+        ppu.spr.eval_found = 0;
+        ppu.spr.eval_copying = 0;
+        ppu.spr.eval_overflow_check = false;
+        ppu.spr.eval_overflow_skip = 0;
+        ppu.spr.eval_done = false;
+        ppu.spr.sprite0_in_next = false;
+    }
+}
+
+/// Evaluates primary OAM into secondary OAM during dots 65..=256 of visible
+/// scanlines, reproducing the diagonal increment sprite overflow bug.
+///
+/// Reference: https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+pub fn eval_step(ppu: &mut Ppu, dot: u16) {
+    if dot & 1 == 1 {
+        let addr = ((ppu.spr.eval_n as usize) * 4 + (ppu.spr.eval_m as usize)) & 0xFF;
+        let mut val = ppu.oam[addr];
+        if (addr & 3) == 2 {
+            val &= 0xE3;
+        }
+        ppu.spr.oam_read_latch = val;
+        return;
+    }
+
+    if ppu.spr.eval_done {
+        ppu.spr.oam_read_latch = ppu.spr.secondary_oam[0];
+        return;
+    }
+
+    if ppu.spr.eval_copying > 0 {
+        eval_copy_byte(ppu);
+        return;
+    }
+
+    if ppu.spr.eval_overflow_check {
+        eval_overflow_step(ppu);
+        return;
+    }
+
+    eval_check_y(ppu);
+}
+
+fn sprite_height(ctrl: u8) -> i32 {
+    if ctrl & 0x20 != 0 { 16 } else { 8 }
+}
+
+fn in_range(scanline: u16, y: u8, ctrl: u8) -> bool {
+    let diff = (scanline as i32) - (y as i32);
+    diff >= 0 && diff < sprite_height(ctrl)
+}
+
+fn eval_copy_byte(ppu: &mut Ppu) {
+    let slot = (ppu.spr.eval_found as usize) * 4;
+    let dst = (slot + (ppu.spr.eval_m as usize)) & 0x1F;
+    let val = ppu.spr.oam_read_latch;
+    ppu.spr.secondary_oam[dst] = val;
+    ppu.spr.eval_m = (ppu.spr.eval_m.wrapping_add(1)) & 3;
+    ppu.spr.eval_copying -= 1;
+    if ppu.spr.eval_copying == 0 {
+        ppu.spr.eval_found = ppu.spr.eval_found.wrapping_add(1);
+        advance_n(ppu);
+        if ppu.spr.eval_found == 8 {
+            ppu.spr.eval_overflow_check = true;
+        }
+    }
+}
+
+fn eval_check_y(ppu: &mut Ppu) {
+    let val = ppu.spr.oam_read_latch;
+    let dst = (ppu.spr.eval_found as usize) * 4;
+    ppu.spr.secondary_oam[dst] = val;
+    if in_range(ppu.scanline, val, ppu.ctrl) {
+        if ppu.spr.eval_n == 0 {
+            ppu.spr.sprite0_in_next = true;
+        }
+        ppu.spr.eval_m = 1;
+        ppu.spr.eval_copying = 3;
+    } else {
+        advance_n(ppu);
+    }
+}
+
+fn eval_overflow_step(ppu: &mut Ppu) {
+    let val = ppu.spr.oam_read_latch;
+    // Secondary OAM writes are disabled once 8 sprites are found.
+    ppu.spr.oam_read_latch = ppu.spr.secondary_oam[0];
+
+    if ppu.spr.eval_overflow_skip > 0 {
+        ppu.spr.eval_overflow_skip -= 1;
+        ppu.spr.eval_m = ppu.spr.eval_m.wrapping_add(1);
+        if ppu.spr.eval_m >= 4 {
+            ppu.spr.eval_m = 0;
+            advance_n(ppu);
+        }
+        if ppu.spr.eval_overflow_skip == 0 {
+            ppu.spr.eval_done = true;
+        }
+        return;
+    }
+
+    if in_range(ppu.scanline, val, ppu.ctrl) {
+        ppu.sprite_overflow = true;
+        // Hardware reads the next 3 bytes, incrementing m (and carrying to n).
+        ppu.spr.eval_m = ppu.spr.eval_m.wrapping_add(1);
+        if ppu.spr.eval_m >= 4 {
+            ppu.spr.eval_m = 0;
+            advance_n(ppu);
+        }
+        ppu.spr.eval_overflow_skip = 3;
+    } else {
+        // Hardware bug: both n and m increment without carry from m to n.
+        ppu.spr.eval_m = (ppu.spr.eval_m.wrapping_add(1)) & 3;
+        advance_n(ppu);
+    }
+}
+
+fn advance_n(ppu: &mut Ppu) {
+    ppu.spr.eval_n = ppu.spr.eval_n.wrapping_add(1);
+    if ppu.spr.eval_n >= 64 {
+        ppu.spr.eval_n = 0;
+        ppu.spr.eval_done = true;
+    }
+}
+
+/// Fetches sprite pattern bytes for the next scanline during dots 257..=320.
+pub fn fetch_step(ppu: &mut Ppu, dot: u16, is_pre_render: bool, cart: &mut Cart) {
+    let slot = ((dot - 257) >> 3) as usize;
+    let step = (dot - 257) & 7;
+    let base = slot * 4;
+    let y = ppu.spr.secondary_oam[base];
+    let tile = ppu.spr.secondary_oam[base + 1];
+    let attr = ppu.spr.secondary_oam[base + 2] & 0xE3;
+    let x = ppu.spr.secondary_oam[base + 3];
+
+    if step < 4 {
+        ppu.spr.oam_read_latch = ppu.spr.secondary_oam[base + (step as usize)];
+    } else {
+        ppu.spr.oam_read_latch = y;
+    }
+
+    match step {
+        0 => cart.ppu_addr(background::nt_addr(ppu.v)),
+        1 => { let _ = cart.ppu_read(background::nt_addr(ppu.v), &ppu.ciram); }
+        2 => cart.ppu_addr(background::at_addr(ppu.v)),
+        3 => { let _ = cart.ppu_read(background::at_addr(ppu.v), &ppu.ciram); }
+        4 => {
+            let addr = sprite_pattern_addr(ppu.ctrl, ppu.scanline, y, tile, attr);
+            ppu.spr.fetch_addr_lo = addr;
+            cart.ppu_addr(addr);
+        }
+        5 => {
+            let val = cart.ppu_read(ppu.spr.fetch_addr_lo, &ppu.ciram);
+            ppu.spr.fetch_pat_lo = val;
+        }
+        6 => {
+            let addr = ppu.spr.fetch_addr_lo.wrapping_add(8) & 0x3FFF;
+            cart.ppu_addr(addr);
+        }
+        7 => {
+            let addr = ppu.spr.fetch_addr_lo.wrapping_add(8) & 0x3FFF;
+            let hi = cart.ppu_read(addr, &ppu.ciram);
+            ppu.spr.fetch_pat_hi = hi;
+            let empty = is_pre_render || !in_range(ppu.scanline, y, ppu.ctrl);
+            load_slot(ppu, slot, empty, attr, x);
+        }
+        _ => {}
+    }
+}
+
+fn load_slot(ppu: &mut Ppu, slot: usize, empty: bool, attr: u8, x: u8) {
+    if empty {
+        ppu.spr.pat_lo[slot] = 0;
+        ppu.spr.pat_hi[slot] = 0;
+        ppu.spr.attr[slot] = 0xFF;
+        ppu.spr.x[slot] = 0xFF;
+        ppu.spr.is_zero[slot] = false;
+        return;
+    }
+    let mut lo = ppu.spr.fetch_pat_lo;
+    let mut hi = ppu.spr.fetch_pat_hi;
+    if attr & 0x40 != 0 {
+        lo = reverse_bits(lo);
+        hi = reverse_bits(hi);
+    }
+    ppu.spr.pat_lo[slot] = lo;
+    ppu.spr.pat_hi[slot] = hi;
+    ppu.spr.attr[slot] = attr;
+    ppu.spr.x[slot] = x;
+    ppu.spr.is_zero[slot] = slot == 0 && ppu.spr.sprite0_in_next;
+}
+
+fn sprite_pattern_addr(ctrl: u8, scanline: u16, y: u8, tile: u8, attr: u8) -> u16 {
+    let mut row = (scanline as i32) - (y as i32);
+    let height = sprite_height(ctrl);
+    if row < 0 || row >= height {
+        row = 0;
+    }
+    if attr & 0x80 != 0 {
+        row = height - 1 - row;
+    }
+    if height == 16 {
+        let table: u16 = if tile & 1 != 0 { 0x1000 } else { 0x0000 };
+        let base_tile = (tile & 0xFE) as u16;
+        let tile_idx = if row >= 8 { base_tile + 1 } else { base_tile };
+        let fine = (row & 7) as u16;
+        table | (tile_idx << 4) | fine
+    } else {
+        let table: u16 = if ctrl & 0x08 != 0 { 0x1000 } else { 0x0000 };
+        table | ((tile as u16) << 4) | ((row & 7) as u16)
+    }
+}
+
+fn reverse_bits(mut b: u8) -> u8 {
+    let mut out = 0u8;
+    let mut i = 0;
+    while i < 8 {
+        out = (out << 1) | (b & 1);
+        b >>= 1;
+        i += 1;
+    }
+    out
+}
+
+/// Returns `(pixel, palette_0_to_3, behind_bg, is_sprite_zero)` for the highest-
+/// priority active opaque sprite at column `x`, respecting PPUMASK flags.
+pub fn sample_pixel(ppu: &Ppu, x: u16) -> (u8, u8, bool, bool) {
+    if ppu.mask & 0x10 == 0 {
+        return (0, 0, false, false);
+    }
+    if x < 8 && (ppu.mask & 0x04 == 0) {
+        return (0, 0, false, false);
+    }
+    let mut i = 0;
+    while i < 8 {
+        if ppu.spr.x[i] == 0 {
+            let p0 = (ppu.spr.pat_lo[i] >> 7) & 1;
+            let p1 = (ppu.spr.pat_hi[i] >> 7) & 1;
+            let pixel = (p1 << 1) | p0;
+            if pixel != 0 {
+                let pal = ppu.spr.attr[i] & 0x03;
+                let behind = ppu.spr.attr[i] & 0x20 != 0;
+                return (pixel, pal, behind, ppu.spr.is_zero[i]);
+            }
+        }
+        i += 1;
+    }
+    (0, 0, false, false)
+}
+
+/// Decrements X counters or shifts pattern registers for all 8 sprite slots.
+pub fn shift_all(ppu: &mut Ppu) {
+    let mut i = 0;
+    while i < 8 {
+        if ppu.spr.x[i] > 0 {
+            ppu.spr.x[i] -= 1;
+        } else {
+            ppu.spr.pat_lo[i] <<= 1;
+            ppu.spr.pat_hi[i] <<= 1;
+        }
+        i += 1;
+    }
+}

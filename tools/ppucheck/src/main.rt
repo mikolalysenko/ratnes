@@ -1,15 +1,291 @@
-//! ppucheck: drives the PPU alone, one command per line of input.
+//! ppucheck: drives the PPU alone, one command per line of standard input.
 //!
-//! Placeholder: prints its name and exits. tests/test_ppu.py drives it.
+//! Usage:
+//!   ppucheck ROM [--region ntsc|pal|dendy]
+//!
+//! Protocol (blank lines and `#` comments are ignored; numbers are decimal,
+//! `0x`-prefixed hex, or `$`-prefixed hex):
+//!   w REG DATA      Write DATA to register REG (0-7, $2000-$2007). No output.
+//!   r REG           Read register REG (0-7). Prints 2-digit uppercase hex.
+//!   t N             Run N dots (`ppu.tick`). No output.
+//!   pos             Prints `SCANLINE DOT FRAME` (decimal).
+//!   nmi             Prints `1` if `ppu.nmi()` is asserted, else `0`.
+//!   px X Y          Prints the 9-bit pixel at (X, Y) as 3-digit uppercase hex.
+//!   frame           Prints `<FNV1A_64_HEX> <VIDEO_FRAMES>`.
+//!   dump [Y0 Y1]    Prints rows Y0..Y1 (default 0..240) as 256 packed 3-digit
+//!                   uppercase hex values per line.
+//!   oam I           Prints `ppu.oam[I]` as 2-digit uppercase hex.
+//!   pal I           Prints `ppu.palette[I & 31]` as 2-digit uppercase hex.
+//!   state           Prints `v=XXXX t=XXXX x=X w=B latch=XX vbl=B s0=B ovf=B svbl=B snmi=B odd=B warm=B oam=XX`.
+//!   decay N         Sets `ppu.latch_decay_dots = N`. No output.
+//!   warmup 0|1      Sets `ppu.warmup_enabled` and `ppu.warming_up`. No output.
+//!   reset           Calls `ppu.reset()`. No output.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use std::io::{self, Write};
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
+use cart::{Cart, Region};
+use ppu::{Ppu, Video, HEIGHT, WIDTH};
+
 fn main() -> ExitCode {
-    let ppu = ppu::Ppu::power_on(cart::Region::Ntsc);
-    let _ = ppu.nmi();
-    let _ = io::stdout().write_all(b"ppucheck\n");
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        let _ = io::stderr().write_all(b"usage: ppucheck ROM [--region ntsc|pal|dendy]\n");
+        return ExitCode::FAILURE;
+    }
+
+    let rom_path = &args[1];
+    let mut region = Region::Ntsc;
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--region" && i + 1 < args.len() {
+            match parse_region(&args[i + 1]) {
+                Some(r) => region = r,
+                None => {
+                    let _ = io::stderr().write_all(b"unknown region (use ntsc, pal, or dendy)\n");
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
+        } else {
+            let _ = io::stderr().write_all(b"usage: ppucheck ROM [--region ntsc|pal|dendy]\n");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let image = match fs::read(rom_path) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = io::stderr().write_all(b"failed to read ROM file\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rom = match cart::parse(&image) {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = io::stderr().write_all(b"failed to parse ROM image\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut cart = match Cart::new(rom) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = io::stderr().write_all(b"unsupported mapper\n");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut input = String::new();
+    if io::stdin().read_to_string(&mut input).is_err() {
+        let _ = io::stderr().write_all(b"failed to read stdin\n");
+        return ExitCode::FAILURE;
+    }
+
+    let mut ppu = Ppu::power_on(region);
+    let mut video = Video::new();
+    let mut out = String::new();
+
+    for line in input.lines() {
+        if let Err(msg) = run_command(line, &mut ppu, &mut cart, &mut video, &mut out) {
+            let _ = io::stderr().write_all(msg.as_bytes());
+            let _ = io::stderr().write_all(b"\n");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let _ = io::stdout().write_all(out.as_bytes());
     ExitCode::SUCCESS
+}
+
+fn parse_region(s: &str) -> Option<Region> {
+    if s == "ntsc" {
+        Some(Region::Ntsc)
+    } else if s == "pal" {
+        Some(Region::Pal)
+    } else if s == "dendy" {
+        Some(Region::Dendy)
+    } else {
+        None
+    }
+}
+
+fn split_tokens(line: &str) -> Vec<&str> {
+    let mut tokens: Vec<&str> = Vec::new();
+    for part in line.split_whitespace() {
+        tokens.push(part);
+    }
+    tokens
+}
+
+fn parse_u64(s: &str) -> Result<u64, String> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return Err(format!("empty number"));
+    }
+    let (radix, start) = if bytes.len() >= 2 && bytes[0] == b'0' && (bytes[1] == b'x' || bytes[1] == b'X') {
+        (16u64, 2usize)
+    } else if bytes[0] == b'$' {
+        (16u64, 1usize)
+    } else {
+        (10u64, 0usize)
+    };
+    if start >= bytes.len() {
+        return Err(format!("bad number: {}", s));
+    }
+    let mut val = 0u64;
+    let mut i = start;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let d = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u64
+        } else if radix == 16 && c >= b'a' && c <= b'f' {
+            (c - b'a' + 10) as u64
+        } else if radix == 16 && c >= b'A' && c <= b'F' {
+            (c - b'A' + 10) as u64
+        } else {
+            return Err(format!("bad number: {}", s));
+        };
+        if d >= radix {
+            return Err(format!("bad digit in number: {}", s));
+        }
+        val = val.wrapping_mul(radix).wrapping_add(d);
+        i += 1;
+    }
+    Ok(val)
+}
+
+fn run_command(
+    raw: &str,
+    ppu: &mut Ppu,
+    cart: &mut Cart,
+    video: &mut Video,
+    out: &mut String,
+) -> Result<(), String> {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(());
+    }
+    let tok = split_tokens(line);
+    let cmd = tok[0];
+
+    if cmd == "w" {
+        if tok.len() != 3 { return Err(format!("usage: w REG DATA")); }
+        let reg = parse_u64(tok[1])? as u16;
+        let data = parse_u64(tok[2])? as u8;
+        ppu.write(reg, data, cart);
+    } else if cmd == "r" {
+        if tok.len() != 2 { return Err(format!("usage: r REG")); }
+        let reg = parse_u64(tok[1])? as u16;
+        let val = ppu.read(reg, cart);
+        out.push_str(&format!("{:02X}\n", val));
+    } else if cmd == "t" {
+        if tok.len() != 2 { return Err(format!("usage: t N")); }
+        let mut n = parse_u64(tok[1])?;
+        while n > 0 {
+            ppu.tick(cart, video);
+            n -= 1;
+        }
+    } else if cmd == "pos" {
+        out.push_str(&format!("{} {} {}\n", ppu.scanline, ppu.dot, ppu.frame));
+    } else if cmd == "nmi" {
+        out.push_str(if ppu.nmi() { "1\n" } else { "0\n" });
+    } else if cmd == "px" {
+        if tok.len() != 3 { return Err(format!("usage: px X Y")); }
+        let x = parse_u64(tok[1])? as usize;
+        let y = parse_u64(tok[2])? as usize;
+        if x >= WIDTH || y >= HEIGHT {
+            return Err(format!("pixel out of range: {},{}", x, y));
+        }
+        out.push_str(&format!("{:03X}\n", video.pixels[y * WIDTH + x] & 0x1FF));
+    } else if cmd == "frame" {
+        let h = hash_pixels(&video.pixels);
+        out.push_str(&format!("{:016X} {}\n", h, video.frames));
+    } else if cmd == "dump" {
+        let (y0, y1) = if tok.len() == 1 {
+            (0usize, HEIGHT)
+        } else if tok.len() == 3 {
+            (parse_u64(tok[1])? as usize, parse_u64(tok[2])? as usize)
+        } else {
+            return Err(format!("usage: dump [Y0 Y1]"));
+        };
+        if y0 > y1 || y1 > HEIGHT {
+            return Err(format!("dump rows out of range"));
+        }
+        dump_rows(&video.pixels, y0, y1, out);
+    } else if cmd == "oam" {
+        if tok.len() != 2 { return Err(format!("usage: oam I")); }
+        let i = (parse_u64(tok[1])? as usize) & 0xFF;
+        out.push_str(&format!("{:02X}\n", ppu.oam[i]));
+    } else if cmd == "pal" {
+        if tok.len() != 2 { return Err(format!("usage: pal I")); }
+        let i = (parse_u64(tok[1])? as usize) & 0x1F;
+        out.push_str(&format!("{:02X}\n", ppu.palette[i]));
+    } else if cmd == "state" {
+        format_state(ppu, out);
+    } else if cmd == "decay" {
+        if tok.len() != 2 { return Err(format!("usage: decay N")); }
+        ppu.latch_decay_dots = parse_u64(tok[1])?;
+    } else if cmd == "warmup" {
+        if tok.len() != 2 { return Err(format!("usage: warmup 0|1")); }
+        let on = parse_u64(tok[1])? != 0;
+        ppu.warmup_enabled = on;
+        ppu.warming_up = on;
+    } else if cmd == "reset" {
+        ppu.reset();
+    } else {
+        return Err(format!("unknown command: {}", cmd));
+    }
+    Ok(())
+}
+
+fn format_state(ppu: &Ppu, out: &mut String) {
+    out.push_str(&format!(
+        "v={:04X} t={:04X} x={} w={} latch={:02X} vbl={} s0={} ovf={} svbl={} snmi={} odd={} warm={} oam={:02X}\n",
+        ppu.v,
+        ppu.t,
+        ppu.fine_x,
+        if ppu.w { 1 } else { 0 },
+        ppu.io_latch,
+        if ppu.vblank { 1 } else { 0 },
+        if ppu.sprite0_hit { 1 } else { 0 },
+        if ppu.sprite_overflow { 1 } else { 0 },
+        if ppu.suppress_vbl { 1 } else { 0 },
+        if ppu.suppress_nmi { 1 } else { 0 },
+        if ppu.odd_frame { 1 } else { 0 },
+        if ppu.warming_up { 1 } else { 0 },
+        ppu.oam_addr
+    ));
+}
+
+fn hash_pixels(pixels: &[u16; 61440]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    let prime: u64 = 0x0000_0100_0000_01B3;
+    let mut i = 0;
+    while i < 61440 {
+        let p = pixels[i];
+        h ^= (p & 0xFF) as u64;
+        h = h.wrapping_mul(prime);
+        h ^= ((p >> 8) & 0xFF) as u64;
+        h = h.wrapping_mul(prime);
+        i += 1;
+    }
+    h
+}
+
+fn dump_rows(pixels: &[u16; 61440], y0: usize, y1: usize, out: &mut String) {
+    let mut y = y0;
+    while y < y1 {
+        let mut x = 0;
+        while x < WIDTH {
+            let p = pixels[y * WIDTH + x] & 0x1FF;
+            out.push_str(&format!("{:03X}", p));
+            x += 1;
+        }
+        out.push('\n');
+        y += 1;
+    }
 }
