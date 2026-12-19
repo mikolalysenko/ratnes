@@ -205,3 +205,86 @@ The disagreements across these five references fall cleanly into four classes:
   phase, and even CRC state — so raw RAM comparison against references cannot
   judge ratnes there; the test ROM's own `$6000`/screen verdict (and hardware
   documentation / silicon simulation) decides.
+
+## Full-duration CI matrix (293 public ROMs, 204,420 frames)
+
+Measured in CI (`.github/workflows/compare.yml`, run `50553503300`, compare step
+**544.3 s**, total job **12m31s**). Each ROM runs at least 600 frames, up to
+its measured Blargg settle budget (900–2,600 frames for the 14 slower Blargg
+ROMs), `host_screen.py`'s suite budget (`blargg_nes_cpu_test5`: 3,000;
+`cpu_timing_test6`: 2,120 holding `B`; `read_joy3`: 1,800), probe registry
+frames (`p06_odd_frame`: 2,400), or 4,500 frames (`AccuracyCoin`).
+
+### 5×5 matrix: final state agrees (last 30 aligned frames identical)
+
+| Emulator | `ratnes` | `nestopia` | `fceumm` | `quicknes` | `mesen` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ratnes` | — | 213/281 | 82/280 | 21/280 | 218/281 |
+| `nestopia` | 213/281 | — | 79/280 | 19/280 | 216/281 |
+| `fceumm` | 82/280 | 79/280 | — | 25/280 | 80/280 |
+| `quicknes` | 21/280 | 19/280 | 25/280 | — | 19/280 |
+| `mesen` | 218/281 | 216/281 | 80/280 | 19/280 | — |
+
+### 5×5 matrix: whole run agrees (`identical` or `blips`)
+
+| Emulator | `ratnes` | `nestopia` | `fceumm` | `quicknes` | `mesen` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ratnes` | — | 73/281 | 33/280 | 11/280 | 46/281 |
+| `nestopia` | 73/281 | — | 33/280 | 9/280 | 49/281 |
+| `fceumm` | 33/280 | 33/280 | — | 10/280 | 47/280 |
+| `quicknes` | 11/280 | 9/280 | 10/280 | — | 9/280 |
+| `mesen` | 46/281 | 49/281 | 47/280 | 9/280 | — |
+
+**What the matrix says:** on final state (last 30 frames identical), `ratnes`,
+`nestopia`, and `mesen` form a tight cluster — `ratnes`–`mesen` **218/281**,
+`nestopia`–`mesen` **216/281**, `ratnes`–`nestopia` **213/281** — while
+`fceumm` agrees with that cluster on only 79–82/280 ROMs and `quicknes` on
+19–21/280 (mostly due to QuickNES's hardcoded dirty `$FF` power-on RAM fill).
+On whole-run equality (`identical` or `blips`), every pair disagrees heavily
+because of mid-test stack and timing jitter: `ratnes`–`nestopia` is the closest
+pair (73/281), ahead of `nestopia`–`mesen` (49/281), `fceumm`–`mesen` (47/280),
+and `ratnes`–`mesen` (46/281).
+
+### Cartridge RAM (`$6000`) verdicts
+
+Reading the `$6000` Blargg protocol verdict directly from each libretro core
+is **not supported** by the current host: `tools/compare/libretro/host.c` only
+queries `RETRO_MEMORY_SYSTEM_RAM` (`$0000-$07FF`), not `RETRO_MEMORY_SAVE_RAM`
+(`$6000-$7FFF`), and `tools/compare/libretro/` was outside this update's scope.
+Adding a `$6000` snapshot to `host.c` would enable direct comparison against
+the TASVideos table quoted in [comparison.md](comparison.md).
+
+### ROMs where `ratnes` stands alone (no fix)
+
+- **`nes-test-roms/full_palette/full_palette.nes`** (`pass`, `alone=yes/yes`)
+  and **`nes-test-roms/full_palette/full_palette_smooth.nes`** (`pass`,
+  `alone=yes/yes`):
+  - **Bytes & frames:** `fd=3` vs Nestopia only (`$01FF`: `0x00` vs `0x80`);
+    `fld=13` vs all three `$00`-RAM cores (`$01FE`: `0x4D` vs `0x63`, `$01FF`:
+    `0x00` vs `0x30`); final frame **differs by 1 byte only**: `$0200`
+    (`0x44` vs `0x4A` for Nestopia and Mesen 0.9.9 at `sh=0`; `0x43` vs `0x49`
+    for FCEUmm at `sh=+1`).
+  - **What the ROM does:** `full_palette.s` turns rendering off, runs a
+    27-cycle double-`LDA $2002` VBL-synchronization loop, and increments
+    `even_frame` (`$0200`) once per frame. `ratnes` takes 6 extra frames to
+    lock onto VBL, shifting `$0200` by `-6`, and then passes cleanly.
+- **`nes-test-roms/other/Duelito.nes`** (`unjudged`, `alone=yes/no`):
+  - **Bytes & frames:** at best shift `-3` against Nestopia, FCEUmm, and Mesen
+    0.9.9, `fd=0` / `fld=0` differ in `$0001-$0006`, `$0008`, `$01FE`
+    (`ratnes` already has `AF 8B 50 8B 02 02 ... 8B ... E3` at frame 3 while
+    the three references are still `00` at frame 0). By the **final 30 frames**,
+    all three agree identically with `ratnes` (`final_ok=True`, `last_bytes=0`).
+  - **What the ROM does:** an early homebrew game (`The Duel - Readme.txt`
+    notes it was tuned for NESticle). The whole-run flag reflects an early
+    startup frame-count offset (>3 frames at the start) that converges before
+    frame 570.
+- **Additional final-state stand-alones at 600 frames:**
+  - `nes-test-roms/ny2011/ny2011.nes` (`unjudged`, `alone=no/yes`,
+    `alone_all4_final=yes`): diverges from frame 2 (`$00FF`: `0x00` vs `0x01`,
+    `$01FB-$01FE`), ending **358 bytes** apart from **all four** cores
+    (including QuickNES, which agrees identically with the other three on the
+    last 30 frames).
+  - `nes-test-roms/scrolltest/scroll.nes` (`unjudged`, `alone=no/yes`):
+    diverges from frame 1–2 (`$0000`, `$0013-$0014`, `$01F9-$01FB`), ending
+    **19–20 bytes** apart (`ratnes` stays `0x00` in `$0000-$0013` while the
+    three `$00`-RAM cores agree on the final 30 frames).
