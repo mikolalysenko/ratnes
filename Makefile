@@ -4,11 +4,11 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast test matrix cpucheck cartcheck ppucheck apucheck
+.PHONY: all check dev fast test matrix games cpucheck cartcheck ppucheck apucheck statecheck
 all: check
 
 check:
-	$(BAZEL) build //:ratnes //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck
+	$(BAZEL) build //:ratnes //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck //tools/statecheck
 
 libs := $(RATTLE)/library
 library := core=$(libs)/core/src/lib.rt \
@@ -28,7 +28,8 @@ crates := cart=crates/cart/src/lib.rt,core,std \
           ppu=crates/ppu/src/lib.rt,core,std,cart \
           apu=crates/apu/src/lib.rt,core,std \
           nes=crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu \
-          movie=crates/movie/src/lib.rt,core,std
+          movie=crates/movie/src/lib.rt,core,std \
+          search=crates/search/src/lib.rt,core,std
 
 fast: flags = -O3 --whole-program
 dev fast:
@@ -57,7 +58,12 @@ apucheck:
 	$(build) --crate-name apucheck --output $(OUT)/apucheck $(library) $(crates) \
 		apucheck=tools/apucheck/src/main.rt,core,std,apu
 
-# Runs the suite against the unproved build. Set RATNES and the four *CHECK
+statecheck:
+	mkdir -p $(OUT)
+	$(build) --crate-name statecheck --output $(OUT)/statecheck $(library) $(crates) \
+		statecheck=tools/statecheck/src/main.rt,core,std,cart,nes,search
+
+# Runs the suite against the unproved build. Set RATNES and the five *CHECK
 # variables to test other executables, such as the ones `make check` leaves
 # in bazel-bin. Tests that need fetched test ROMs (tools/fetch-test-roms.sh)
 # look in RATNES_ROMS and skip without it, unless RATNES_REQUIRE_ROMS is set.
@@ -68,9 +74,11 @@ CPUCHECK ?= $(abspath $(OUT))/cpucheck
 CARTCHECK ?= $(abspath $(OUT))/cartcheck
 PPUCHECK ?= $(abspath $(OUT))/ppucheck
 APUCHECK ?= $(abspath $(OUT))/apucheck
-test: dev cpucheck cartcheck ppucheck apucheck
+STATECHECK ?= $(abspath $(OUT))/statecheck
+test: dev cpucheck cartcheck ppucheck apucheck statecheck
 	RATNES=$(RATNES) CPUCHECK=$(CPUCHECK) CARTCHECK=$(CARTCHECK) \
-		PPUCHECK=$(PPUCHECK) APUCHECK=$(APUCHECK) RATNES_BLARGG_ONLY=$(BLARGG) \
+		PPUCHECK=$(PPUCHECK) APUCHECK=$(APUCHECK) STATECHECK=$(STATECHECK) \
+		RATNES_BLARGG_ONLY=$(BLARGG) \
 		python3 -B -m unittest discover -s tests $(TESTFLAGS)
 
 # Runs every test ROM (or, with BLARGG=suite,suite, only those suites) and
@@ -83,3 +91,8 @@ matrix: fast
 		--dump-json $(OUT)/expected/matrix.json $(if $(BLARGG),--only $(BLARGG))
 	RATNES=$(OUT)/ratnes-fast python3 -B tests/host_screen.py --write \
 		--expected $(OUT)/expected/onscreen.txt $(if $(BLARGG),--only $(BLARGG))
+
+# Replays whole games from movies. It needs ROMs and movies that are not in
+# this repository (RATNES_GAMES names their folder) and skips without them.
+games: fast
+	RATNES=$(abspath $(OUT))/ratnes-fast python3 -B -m unittest discover -s tests -p 'games_*.py' $(TESTFLAGS)

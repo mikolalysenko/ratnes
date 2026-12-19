@@ -8,6 +8,7 @@ CPUCHECK = os.environ.get("CPUCHECK", "build/cpucheck")
 CARTCHECK = os.environ.get("CARTCHECK", "build/cartcheck")
 PPUCHECK = os.environ.get("PPUCHECK", "build/ppucheck")
 APUCHECK = os.environ.get("APUCHECK", "build/apucheck")
+STATECHECK = os.environ.get("STATECHECK", "build/statecheck")
 # Where tools/fetch-test-roms.sh put the test ROMs, if it has run.
 ROMS = os.environ.get("RATNES_ROMS", "roms")
 # Set where a missing test ROM must fail the run instead of skipping a test.
