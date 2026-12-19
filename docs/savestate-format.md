@@ -9,6 +9,8 @@ as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 Format version: **`2`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `3`: the PPU gained the state of its sprite evaluation and of register writes
+  that take effect a few dots later (see `PPU\0` below).
 - Version `2`: removed `Clock::master` and `Clock::cycles` from `CONS` (now
   stored only in `Nes::counters`); added `Nes::restore` for in-place loading
   without copying the ROM image.
@@ -30,8 +32,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `2` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `2` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `3` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `3` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -125,6 +127,17 @@ Owner: `crates/ppu/src/state.rt`.
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)
 11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `eval_n` (`< 64`), `eval_m` (`<= 3`), `eval_found` (`<= 8`), `eval_copying` (`<= 3`), `eval_overflow_check` (`bool`), `eval_overflow_skip` (`<= 3`), `eval_done` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`)
+
+Added in version 3, all in both `save` and `key` (their order among the fields above is the
+order in `crates/ppu/src/state.rt`, which is authoritative):
+
+- With the registers: `rendering_active`, `mask_next_active` (`bool`), `mask_delay`
+  (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `addr_latch`,
+  `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `oam_corrupt_pending`
+  (`bool`).
+- With the sprites: `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`),
+  `eval_oam1_overflow`, `eval_oam2_full`, `eval_done_mode` (`bool`), `active` (`[bool; 8]`),
+  `counting_reset_pending` (`bool`).
 
 ### `APU\0` (2A03 Audio Processing Unit)
 

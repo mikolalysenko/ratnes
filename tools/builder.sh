@@ -46,12 +46,14 @@ ssh_opts=(-o BatchMode=yes -o ConnectTimeout=15 -o ClearAllForwardings=yes)
 
 # The tree is unpacked beside the last one and swapped in only once this run
 # holds the lock, so a run that is still going keeps the tree it started with.
+# It is touched after unpacking: tar restores the directory's old date, and the
+# sweep of abandoned copies below goes by date, so a waiting copy would be swept.
 stamp=$$-$RANDOM
 # COPYFILE_DISABLE keeps macOS tar from adding ._ files.
 COPYFILE_DISABLE=1 tar -C "$root" --no-xattrs --no-mac-metadata --exclude .git --exclude './build' --exclude './bazel-*' \
     --exclude '__pycache__' --exclude '*.nes' -cf - . |
     ssh "${ssh_opts[@]}" "$host" "set -e; s=$dir/trees/$tree.in.$stamp; rm -rf \"\$s\"; mkdir -p \"\$s\"; \
-        tar -C \"\$s\" -xf -"
+        tar -C \"\$s\" -xf -; touch \"\$s\""
 
 exec ssh "${ssh_opts[@]}" "$host" "set -e; cd $dir; exec 9<$dir/lock; flock 9; d=$dir/trees/$tree; \
     rm -rf \"\$d\"; mv \"\$d.in.$stamp\" \"\$d\"; \
