@@ -9,7 +9,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 * [Design](docs/design.md) says how the machine is modelled and where each part lives.
 * [Claims](docs/properties.md) separates what is proved from what is tested, and says what is not claimed.
 
-**Status.** Early. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included, and 91 of the 127 hardware test ROMs that report a verdict in memory pass; [each ROM's outcome is recorded](tests/expected/blargg.txt) and may only improve. Sprite DMA is missing, so few games run yet, and nothing is shown or heard: the picture and sound have no output yet. [Claims](docs/properties.md) has the test matrix and what is proved, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs that give a verdict, 160 of 186 pass, and [each ROM's outcome is recorded](tests/expected) and may only improve. A published 17,868-frame tool-assisted run of Super Mario Bros. replays from power-on to the ending. The program writes pictures, sound, movies and exact run times; it has no window yet. Six cartridge boards are written. [Claims](docs/properties.md) has the test matrix and what is proved (so far, very little), and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Building
 

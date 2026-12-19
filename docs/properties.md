@@ -25,26 +25,33 @@ to be proved equal to a specification of the console written in AnTT
 ## Tested
 
 Accuracy is defined by a matrix of test programs that were written against real consoles, not by
-whether games look right. A row counts only when the hosted job runs it on the checked executable.
+whether games look right. A row counts only when the hosted job runs it on the checked executable,
+except the last, which says so.
 
 | Suite | What it pins | Status |
 |---|---|---|
 | Per-cycle CPU traces (SingleStepTests `nes6502`) | Every bus access of all 256 opcodes: address, data, read or write | **all 2,560,000 cases pass** (`tests/test_cpu.py`) |
 | `nestest` | Official and unofficial opcodes, flags, cycle counts, reset length, three dots per cycle | **all 8,991 lines match the golden log** (`tests/test_nestest.py`) |
 | blargg `instr_test-v5`, `instr_test-v3`, `nes_instr_test`, `instr_misc`, `instr_timing` | Instruction behaviour and timing through a whole console | **all 54 ROMs pass** |
-| blargg `cpu_reset`, `cpu_dummy_writes`, `cpu_exec_space` | Reset, dummy writes, running code from every address | **all 6 pass** |
-| blargg `cpu_interrupts_v2` | Interrupt polling and hijacking | 1 of 6 passes |
-| blargg `apu_test`, `apu_reset`, `apu_mixer` | APU counters, frame counter timing, reset, channel output | 15 of 19 pass |
-| blargg `sprdma_and_dmc_dma` | DMA timing | 0 of 2: DMA is not written yet |
-| blargg `ppu_vbl_nmi`, `ppu_open_bus`, `ppu_read_buffer`, `oam_read`, `oam_stress` | PPU flags, timing to the dot, open bus, sprite memory | 7 of 15 pass |
-| blargg `mmc3_test`, `mmc3_test_2` | MMC3 banking and its scanline counter | 8 of 12 pass |
-| ROMs that report only on screen or by sound (163 of them, among them the sprite hit and overflow tests, `cpu_dummy_reads`, `branch_timing_tests`) | Sprite 0 hit, sprite overflow, much else | not judged yet: listed in `tests/expected/screen.txt` |
+| blargg `cpu_reset`, `cpu_dummy_writes`, `cpu_dummy_reads`, `cpu_exec_space`, `branch_timing_tests` | Reset, dummy accesses, running code from every address, branch timing | **all 10 pass** |
+| blargg `cpu_interrupts_v2` | Interrupt polling, hijacking, the branch quirk, interrupts during DMA | **all 6 pass** |
+| blargg `apu_test`, `apu_reset`, `apu_mixer`, `blargg_apu_2005.07.30` | APU counters, frame counter timing, reset, the DMC, channel output | **all 30 pass** |
+| blargg `sprdma_and_dmc_dma` | The cycles that sprite DMA and DMC DMA steal | **both pass** |
+| blargg `ppu_vbl_nmi`, `vbl_nmi_timing`, `ppu_open_bus`, `ppu_read_buffer`, `oam_read`, `oam_stress` | Vblank and NMI to the dot, open bus, the read buffer, sprite memory | **all 22 pass** |
+| blargg `sprite_hit_tests`, `sprite_overflow_tests` | Sprite 0 hit and sprite overflow, their timing and the overflow bug | **all 16 pass** |
+| blargg `blargg_ppu_tests` | Palette RAM, sprite RAM, VRAM access, vblank clear time | 4 of 5: `power_up_palette` expects one console's power-on palette, which is a [chance parameter](nondeterminism.md) |
+| blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | 13 of 18: scanline timing fails in both suites (sub-test 12), and three ROMs test the other chip revision, which cannot pass together with the default one |
+| blargg `pal_apu_tests` | The APU on a PAL console | 3 of 10: the ROMs carry no region flag and run as NTSC (#13) |
+| Other ROMs that report only on screen or by sound (104 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
 | AccuracyCoin | A broad sweep of the above in one ROM | not run yet |
+| A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
-The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt),
-which records what every ROM of [the collection](../tools/fetch-test-roms.sh) does, pass or not.
-`tests/test_blargg.py` asserts each line exactly, so a fix has to update the file and a regression
-fails the suite. `python3 tests/blargg_matrix.py --markdown` prints the table by suite. Twelve ROMs
+The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)
+(verdicts that a ROM leaves in memory: 110 of 127 pass) and
+[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 50
+of 59), which record what every ROM of [the collection](../tools/fetch-test-roms.sh) does, pass or
+not. `tests/test_blargg.py` and `tests/test_host.py` assert each line exactly, so a fix has to
+update the file and a regression fails the suite. `tools/matrix.sh` regenerates both. Twelve ROMs
 need a board that is not written.
 
 Constants that no test here checks yet are marked `UNPINNED` in the source.
