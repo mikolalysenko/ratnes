@@ -14,6 +14,7 @@ import zlib
 
 from harness import ines, need, ratnes
 import host_screen
+import screen_pictures
 
 
 # Matches 2C02G_wiki.pal entry $12 (0x4B30FF) from src/png.rt.
@@ -630,6 +631,55 @@ class HostTests(unittest.TestCase):
         self.assertTrue(host_screen.classify_screen(0, b"..HELLO WORLD..\n").startswith("error "))
         self.assertTrue(host_screen.classify_screen(1, b"PASSED\n").startswith("error "))
 
+        # Documented CRC outputs for dmc_dma_during_read4.
+        self.assertEqual(
+            host_screen.classify_screen(
+                0, b"11 22\n5E3DF9C4\n", rel="dmc_dma_during_read4/dma_2007_read.nes"
+            ),
+            "pass",
+        )
+        self.assertTrue(
+            host_screen.classify_screen(
+                0, b"22 33\nD84F6815\n", rel="dmc_dma_during_read4/double_2007_read.nes"
+            ).startswith("fail ")
+        )
+        # blargg_nes_cpu_test5 checks All tests complete with no failed opcode lines.
+        cpu5_ok = (
+            b"Running tests...\n---\n01-implied\n02-immediate\n---\nAll tests complete\n"
+        )
+        self.assertEqual(
+            host_screen.classify_screen(0, cpu5_ok, rel="blargg_nes_cpu_test5/cpu.nes"),
+            "pass",
+        )
+        cpu5_bad = (
+            b"Running tests...\n---\n01-implied\n09 ORA #n\n---\nAll tests complete\n"
+        )
+        self.assertTrue(
+            host_screen.classify_screen(0, cpu5_bad, rel="blargg_nes_cpu_test5/cpu.nes").startswith("fail ")
+        )
+        # read_joy3 conflict/error counters (trailing '-' tolerated on scrolling screen).
+        self.assertEqual(
+            host_screen.classify_screen(0, b"Conflicts: 50/1000-\n", rel="read_joy3/count_errors.nes"),
+            "pass",
+        )
+        self.assertEqual(
+            host_screen.classify_screen(0, b"Errors: 10/1000\n", rel="read_joy3/count_errors_fast.nes"),
+            "pass",
+        )
+        self.assertTrue(
+            host_screen.classify_screen(0, b"Errors: 0/1000\n", rel="read_joy3/count_errors_fast.nes").startswith("fail ")
+        )
+        # nestest checks every menu line reports OK.
+        nt_lines = "\n".join([f"  OK Test {i}" for i in range(10)] + ["Start: run test"]) + "\n"
+        self.assertEqual(
+            host_screen.classify_screen(0, nt_lines.encode(), rel="other/nestest.nes"),
+            "pass",
+        )
+        nt_bad = nt_lines.replace("OK Test 3", "04 Test 3")
+        self.assertTrue(
+            host_screen.classify_screen(0, nt_bad.encode(), rel="other/nestest.nes").startswith("fail ")
+        )
+
 
 class OnscreenMatrix(unittest.TestCase):
     def test_onscreen_file_is_sorted_and_well_formed(self):
@@ -657,13 +707,82 @@ class OnscreenMatrix(unittest.TestCase):
         workers = min(2, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(
-                pool.map(lambda job: (job[0], job[2], host_screen.run_rom(job[1], job[3])), jobs)
+                pool.map(
+                    lambda job: (
+                        job[0],
+                        job[2],
+                        host_screen.run_rom(job[1], job[3], rel=job[0]),
+                    ),
+                    jobs,
+                )
             )
 
         for rel, want, res in results:
             with self.subTest(rom=rel):
                 got = res["outcome"]
                 self.assertEqual(got, want, f"{rel}: expected {want!r}, got {got!r}")
+
+
+class PictureMatrix(unittest.TestCase):
+    def test_pictures_file_is_sorted_and_well_formed(self):
+        entries = screen_pictures.load_expected()
+        self.assertTrue(entries, "tests/expected/pictures.txt is empty")
+        rels = [rel for rel, _, _ in entries]
+        self.assertEqual(rels, sorted(rels), "tests/expected/pictures.txt must be sorted")
+        for rel, outcome, rule in entries:
+            with self.subTest(rom=rel):
+                self.assertIn(rel, screen_pictures.CHECKS, f"{rel}: missing check function")
+                self.assertTrue(
+                    outcome == "pass" or outcome == "crash" or outcome.startswith("fail "),
+                    f"{rel}: unexpected outcome {outcome!r}",
+                )
+                self.assertTrue(rule.strip(), f"{rel}: missing documented rule")
+
+    def test_picture_rom_outcomes_match_expected(self):
+        entries = screen_pictures.load_expected()
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        if only:
+            entries = [entry for entry in entries if any(entry[0].startswith(part) for part in only)]
+        jobs = []
+        for rel, want, _rule in entries:
+            path = need(self, "nes-test-roms", *rel.split("/"))
+            jobs.append((rel, path, want))
+
+        workers = min(2, os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(
+                pool.map(lambda job: (job[0], job[2], screen_pictures.run_check(job[0], job[1])), jobs)
+            )
+
+        for rel, want, res in results:
+            with self.subTest(rom=rel):
+                got = res["outcome"]
+                self.assertEqual(got, want, f"{rel}: expected {want!r}, got {got!r}")
+
+
+class ScreenList(unittest.TestCase):
+    def test_screen_file_accounts_for_every_unjudged_rom(self):
+        onscreen = {rel for rel, _ in host_screen.load_expected()}
+        pictures = {rel for rel, _, _ in screen_pictures.load_expected()}
+        screen_path = host_screen.SCREEN_LIST_PATH
+        with open(screen_path, encoding="utf-8") as source:
+            lines = [raw.rstrip("\n") for raw in source if raw.strip()]
+        self.assertEqual(lines, sorted(lines, key=lambda l: l.partition("\t")[0]), "tests/expected/screen.txt must be sorted")
+        seen = set()
+        for line in lines:
+            rel, sep, comment = line.partition("\t")
+            with self.subTest(rom=rel):
+                self.assertNotIn(rel, seen, f"{rel}: duplicate entry in screen.txt")
+                seen.add(rel)
+                if rel in onscreen or rel in pictures:
+                    self.assertFalse(sep, f"{rel}: judged in onscreen.txt or pictures.txt, so it needs no reason here")
+                else:
+                    self.assertTrue(
+                        sep and comment.startswith("# ") and len(comment) > 2,
+                        f"{rel}: unjudged ROM in screen.txt must have a '\\t# reason' comment",
+                    )
+        for rel in sorted(onscreen | pictures):
+            self.assertIn(rel, seen, f"{rel}: judged from its screen, so screen.txt must list it")
 
 
 if __name__ == "__main__":
