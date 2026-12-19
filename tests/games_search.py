@@ -5,6 +5,7 @@ Run manually via `tools/builder.sh games` (requires `RATNES_GAMES`).
 """
 import os
 import re
+import tempfile
 import time
 import unittest
 
@@ -110,6 +111,108 @@ class SmbSearch(unittest.TestCase):
             print(f"FINDING: search reached 0x{TARGET_HEX} in {search_depth} frames, {pub_frames - search_depth} frame(s) faster than published run!")
 
         self.assertLessEqual(search_depth, pub_frames)
+
+    def test_beam_search_to_second_screen(self):
+        rom, fm2 = self.need_games()
+        beam_target_hex = "0100"
+        beam_target_val = int(beam_target_hex, 16)
+        beam_width = 48
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_movie = os.path.join(tmp_dir, "smb_beam.rnm")
+            t0 = time.perf_counter()
+            proc = ratnes(
+                "search", rom,
+                "--start-movie", fm2,
+                "--start-frames", START_FRAMES,
+                "--buttons", BUTTONS,
+                "--goal", f"ge:006D+0086:{beam_target_hex}",
+                "--avoid", "eq:000E:0B",
+                "--max-depth", 400,
+                "--max-states", MAX_STATES,
+                "--beam", beam_width,
+                "--score", "006D+0086+0400",
+                "--write-movie", out_movie,
+                timeout=900,
+            )
+            elapsed = time.perf_counter() - t0
+            stdout = proc.stdout.decode("utf-8")
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace") + stdout)
+
+            m = re.search(r"^found depth (\d+) frames (\d+) moves (.*)$", stdout, re.MULTILINE)
+            self.assertIsNotNone(m, stdout)
+            beam_depth = int(m.group(1))
+            beam_frames = int(m.group(2))
+            beam_moves = m.group(3)
+
+            total_states = 0
+            total_kept = 0
+            total_expanded = 0
+            for line in stdout.splitlines():
+                lm = re.match(
+                    r"^depth \d+ states (\d+) kept (\d+) best \S+ expanded (\d+) duplicates (\d+) avoided (\d+)$",
+                    line,
+                )
+                if lm:
+                    total_states += int(lm.group(1))
+                    total_kept += int(lm.group(2))
+                    total_expanded += int(lm.group(3))
+
+            # Replay the movie the beam wrote as the certificate.
+            replay = ratnes(
+                "run", rom,
+                "--movie", out_movie,
+                "--peek", "006D,0086,000E",
+                timeout=300,
+            )
+            self.assertEqual(replay.returncode, 0, replay.stderr.decode(errors="replace"))
+            vals = {}
+            for line in replay.stdout.decode("utf-8").splitlines():
+                if line.startswith("peek "):
+                    k, v = line[5:].split("=", 1)
+                    vals[k] = int(v, 16)
+            replayed_pos = (vals["006D"] << 8) | vals["0086"]
+            replayed_status = vals["000E"]
+            self.assertNotEqual(replayed_status, 0x0B, "beam movie ended dead")
+            self.assertGreaterEqual(
+                replayed_pos, beam_target_val,
+                f"beam movie reached 0x{replayed_pos:04X}, below 0x{beam_target_hex}",
+            )
+
+        # Replay the published run from START_FRAMES to count its frames to the same goal.
+        # Coarse step of 10 frames, then refine one frame at a time.
+        pub_frames = None
+        coarse = 0
+        while coarse <= 400:
+            pos, status = _peek_pos(rom, fm2, START_FRAMES + coarse)
+            if status != 0x0B and pos >= beam_target_val:
+                start_fine = max(0, coarse - 9)
+                for delta in range(start_fine, coarse + 1):
+                    p2, s2 = _peek_pos(rom, fm2, START_FRAMES + delta)
+                    if s2 != 0x0B and p2 >= beam_target_val:
+                        pub_frames = delta
+                        break
+                break
+            coarse += 10
+        self.assertIsNotNone(pub_frames, f"published run did not reach 0x{beam_target_hex} within 400 frames")
+
+        diff = beam_frames - pub_frames
+        print(f"\n[SMB beam search width={beam_width} target=0x{beam_target_hex} from frame {START_FRAMES}]")
+        print(stdout.rstrip())
+        print(
+            f"elapsed={elapsed:.2f}s states={total_states} kept={total_kept} "
+            f"expanded={total_expanded} expanded/s={total_expanded / max(elapsed, 1e-9):.1f}"
+        )
+        print(f"replayed_pos=0x{replayed_pos:04X} replayed_status=0x{replayed_status:02X}")
+        print(f"beam_depth={beam_depth} beam_frames={beam_frames}")
+        print(f"published_run_frames={pub_frames}")
+        if diff < 0:
+            print(f"difference={diff} frames (beam was {-diff} frame(s) faster than published run)")
+        elif diff > 0:
+            print(f"difference=+{diff} frames (beam was {diff} frame(s) slower than published run)")
+        else:
+            print("difference=0 frames (beam matched published run)")
+        print(f"moves={beam_moves}")
 
 
 if __name__ == "__main__":
