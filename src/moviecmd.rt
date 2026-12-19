@@ -1,11 +1,235 @@
-//! `ratnes movie ...`: inspect and convert input movies.
+//! `ratnes movie ...`: inspect, convert, hash, and time input movies.
 #![dialect(Rust)]
 
+use movie::{ExpansionDevice, Movie, MovieError, PortDevice, RamInit, Region};
 use std::process::ExitCode;
+
+const USAGE: &str = "usage: ratnes movie info FILE
+       ratnes movie convert IN OUT
+       ratnes movie sha256 FILE
+       ratnes movie time MASTER (ntsc|pal|dendy)
+";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Fm2,
+    Rnm,
+}
 
 /// `args` is what follows `movie` on the command line.
 pub fn command(args: &[String]) -> ExitCode {
-    let _ = args;
-    crate::say("ratnes: movies are not implemented yet\n");
-    ExitCode::FAILURE
+    if args.is_empty() {
+        crate::say(USAGE);
+        return ExitCode::FAILURE;
+    }
+    let sub = &args[0];
+    if sub == "info" {
+        if args.len() != 2 {
+            crate::say(USAGE);
+            return ExitCode::FAILURE;
+        }
+        cmd_info(&args[1])
+    } else if sub == "convert" {
+        if args.len() != 3 {
+            crate::say(USAGE);
+            return ExitCode::FAILURE;
+        }
+        cmd_convert(&args[1], &args[2])
+    } else if sub == "sha256" {
+        if args.len() != 2 {
+            crate::say(USAGE);
+            return ExitCode::FAILURE;
+        }
+        cmd_sha256(&args[1])
+    } else if sub == "time" {
+        if args.len() != 3 {
+            crate::say(USAGE);
+            return ExitCode::FAILURE;
+        }
+        cmd_time(&args[1], &args[2])
+    } else {
+        crate::say(USAGE);
+        ExitCode::FAILURE
+    }
+}
+
+fn format_from_path(path: &str) -> Option<Format> {
+    if path.ends_with(".fm2") {
+        Some(Format::Fm2)
+    } else if path.ends_with(".rnm") {
+        Some(Format::Rnm)
+    } else {
+        None
+    }
+}
+
+fn parse_movie(bytes: &[u8], fmt: Format) -> Result<Movie, MovieError> {
+    match fmt {
+        Format::Fm2 => movie::fm2::parse(bytes),
+        Format::Rnm => movie::rnm::parse(bytes),
+    }
+}
+
+fn write_movie(m: &Movie, fmt: Format) -> String {
+    match fmt {
+        Format::Fm2 => movie::fm2::write(m),
+        Format::Rnm => movie::rnm::write(m),
+    }
+}
+
+fn cmd_info(path: &str) -> ExitCode {
+    let fmt = match format_from_path(path) {
+        Some(f) => f,
+        None => {
+            crate::say("ratnes: unknown movie extension (expected .fm2 or .rnm)\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read movie file\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let m = match parse_movie(&bytes, fmt) {
+        Ok(m) => m,
+        Err(err) => {
+            crate::say(&format!("ratnes: {}\n", err.describe()));
+            return ExitCode::FAILURE;
+        }
+    };
+    let fmt_name = match fmt {
+        Format::Fm2 => "fm2",
+        Format::Rnm => "rnm",
+    };
+    let ram = match m.header.power_on.ram {
+        RamInit::Fill(v) => format!("fill:{:02x}", v),
+        RamInit::Stripes => String::from("stripes"),
+    };
+    let mut out = String::new();
+    out.push_str(&format!("format: {}\n", fmt_name));
+    out.push_str(&format!("region: {}\n", m.header.region.as_str()));
+    out.push_str(&format!("frames: {}\n", m.frames.len()));
+    out.push_str(&format!("events: {}\n", m.events.len()));
+    out.push_str(&format!("rerecord-count: {}\n", m.header.rerecord_count));
+    out.push_str(&format!(
+        "ports: {},{},{}\n",
+        port_name(m.header.ports[0]),
+        port_name(m.header.ports[1]),
+        exp_name(m.header.expansion),
+    ));
+    out.push_str(&format!("power-on.ram: {}\n", ram));
+    out.push_str(&format!("power-on.alignment: {}\n", m.header.power_on.alignment));
+    if let Some(d) = m.header.rom_sha256 {
+        out.push_str(&format!("rom-sha256: {}\n", movie::sha256::to_hex(&d)));
+    }
+    if let Some(d) = m.header.rom_md5 {
+        out.push_str(&format!("rom-md5: {}\n", movie::md5::to_hex(&d)));
+    }
+    if let Some(ref name) = m.header.rom_filename {
+        out.push_str(&format!("rom-filename: {}\n", name));
+    }
+    out.push_str(&format!("comments: {}\n", m.header.comments.len()));
+    out.push_str(&format!("subtitles: {}\n", m.header.subtitles.len()));
+    out.push_str(&format!("extras: {}\n", m.header.extras.len()));
+    crate::print(&out);
+    ExitCode::SUCCESS
+}
+
+fn cmd_convert(in_path: &str, out_path: &str) -> ExitCode {
+    let in_fmt = match format_from_path(in_path) {
+        Some(f) => f,
+        None => {
+            crate::say("ratnes: unknown input movie extension (expected .fm2 or .rnm)\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out_fmt = match format_from_path(out_path) {
+        Some(f) => f,
+        None => {
+            crate::say("ratnes: unknown output movie extension (expected .fm2 or .rnm)\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bytes = match std::fs::read(in_path) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read input movie file\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let m = match parse_movie(&bytes, in_fmt) {
+        Ok(m) => m,
+        Err(err) => {
+            crate::say(&format!("ratnes: {}\n", err.describe()));
+            return ExitCode::FAILURE;
+        }
+    };
+    let encoded = write_movie(&m, out_fmt);
+    match std::fs::write(out_path, encoded) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => {
+            crate::say("ratnes: cannot write output movie file\n");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_sha256(path: &str) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read file\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let digest = movie::sha256::sha256(&bytes);
+    crate::print(&format!("{}\n", movie::sha256::to_hex(&digest)));
+    ExitCode::SUCCESS
+}
+
+fn cmd_time(master_str: &str, region_str: &str) -> ExitCode {
+    let master = match crate::number(master_str, 10) {
+        Some(v) => v,
+        None => {
+            crate::say("ratnes: invalid master clock count\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let region = if region_str == "ntsc" {
+        Region::Ntsc
+    } else if region_str == "pal" {
+        Region::Pal
+    } else if region_str == "dendy" {
+        Region::Dendy
+    } else {
+        crate::say("ratnes: unknown region (expected ntsc, pal, or dendy)\n");
+        return ExitCode::FAILURE;
+    };
+    let elapsed = movie::time::for_region(master, region);
+    let formatted = movie::time::format_hms_ms(elapsed);
+    crate::print(&format!(
+        "time: {}\nexact: {} + {}/{} s\n",
+        formatted, elapsed.seconds, elapsed.rem_num, elapsed.rem_den
+    ));
+    ExitCode::SUCCESS
+}
+
+fn port_name(dev: PortDevice) -> String {
+    match dev {
+        PortDevice::None => String::from("none"),
+        PortDevice::Gamepad => String::from("gamepad"),
+        PortDevice::Zapper => String::from("zapper"),
+        PortDevice::PowerPad => String::from("powerpad"),
+        PortDevice::Arkanoid => String::from("arkanoid"),
+        PortDevice::Other(id) => format!("other:{}", id),
+    }
+}
+
+fn exp_name(dev: ExpansionDevice) -> String {
+    match dev {
+        ExpansionDevice::None => String::from("none"),
+        ExpansionDevice::Other(id) => format!("other:{}", id),
+    }
 }

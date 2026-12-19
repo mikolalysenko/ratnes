@@ -1,8 +1,13 @@
-//! Input movies and time arithmetic. No IO: parsers take bytes, writers give bytes.
-//!
-//! Placeholder. See docs/design.md.
+//! Input movies and exact time arithmetic. No IO: parsers take bytes, writers give bytes.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+
+pub mod base64;
+pub mod fm2;
+pub mod md5;
+pub mod rnm;
+pub mod sha256;
+pub mod time;
 
 /// The buttons of a standard controller, as bits of one byte. This is the
 /// order in which the controller shifts them out.
@@ -15,14 +20,328 @@ pub const DOWN: u8 = 0x20;
 pub const LEFT: u8 = 0x40;
 pub const RIGHT: u8 = 0x80;
 
+/// FM2 command bitmask values. https://fceux.com/web/FM2.html
+pub const CMD_RESET: u8 = 0x01;
+pub const CMD_POWER: u8 = 0x02;
+pub const CMD_FDS_INSERT: u8 = 0x04;
+pub const CMD_FDS_SELECT: u8 = 0x08;
+pub const CMD_VS_COIN: u8 = 0x10;
+
+/// Console region / timing standard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Region {
+    Ntsc,
+    Pal,
+    Dendy,
+}
+
+impl Region {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Region::Ntsc => "ntsc",
+            Region::Pal => "pal",
+            Region::Dendy => "dendy",
+        }
+    }
+}
+
+/// What RAM holds as power is applied. Mirrors `PowerOn` in `crates/nes/src/lib.rt`
+/// without depending on the `nes` crate. See docs/nondeterminism.md.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RamInit {
+    /// Every byte the same.
+    Fill(u8),
+    /// Four bytes of $00 then four of $FF, repeating.
+    Stripes,
+}
+
+/// Console power-on parameters that real hardware leaves to chance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PowerOn {
+    pub ram: RamInit,
+    /// The phase between the CPU's and the PPU's clock dividers.
+    pub alignment: u8,
+}
+
+impl PowerOn {
+    pub fn default() -> PowerOn {
+        PowerOn { ram: RamInit::Fill(0), alignment: 0 }
+    }
+}
+
+/// Device plugged into controller port 0 or port 1.
+/// Numeric values match FCEUX `enum ESI`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PortDevice {
+    None,
+    Gamepad,
+    Zapper,
+    PowerPad,
+    Arkanoid,
+    Other(u32),
+}
+
+impl PortDevice {
+    pub fn from_fm2_id(id: u32) -> PortDevice {
+        match id {
+            0 => PortDevice::None,
+            1 => PortDevice::Gamepad,
+            2 => PortDevice::Zapper,
+            3 => PortDevice::PowerPad,
+            4 => PortDevice::Arkanoid,
+            other => PortDevice::Other(other),
+        }
+    }
+
+    pub fn to_fm2_id(self) -> u32 {
+        match self {
+            PortDevice::None => 0,
+            PortDevice::Gamepad => 1,
+            PortDevice::Zapper => 2,
+            PortDevice::PowerPad => 3,
+            PortDevice::Arkanoid => 4,
+            PortDevice::Other(id) => id,
+        }
+    }
+}
+
+/// Device plugged into the Famicom expansion port (FM2 `port2`).
+/// Numeric values match FCEUX `enum ESIFC`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpansionDevice {
+    None,
+    Other(u32),
+}
+
+impl ExpansionDevice {
+    pub fn from_fm2_id(id: u32) -> ExpansionDevice {
+        match id {
+            0 => ExpansionDevice::None,
+            other => ExpansionDevice::Other(other),
+        }
+    }
+
+    pub fn to_fm2_id(self) -> u32 {
+        match self {
+            ExpansionDevice::None => 0,
+            ExpansionDevice::Other(id) => id,
+        }
+    }
+}
+
 /// What the player does during one frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Frame {
     pub pads: [u8; 2],
     pub reset: bool,
+    pub power: bool,
+    /// Additional command bits outside reset (bit 0) and power (bit 1),
+    /// e.g. FDS disk insert/select and VS coin.
+    pub extra_commands: u8,
 }
 
-/// A recorded run: how the console was powered on, then one entry per frame.
+impl Frame {
+    pub fn empty() -> Frame {
+        Frame { pads: [0, 0], reset: false, power: false, extra_commands: 0 }
+    }
+
+    /// Combines `reset`, `power`, and `extra_commands` into the FM2 command bitmask.
+    pub fn command_bits(self) -> u8 {
+        let mut bits = self.extra_commands & !(CMD_RESET | CMD_POWER);
+        if self.reset {
+            bits |= CMD_RESET;
+        }
+        if self.power {
+            bits |= CMD_POWER;
+        }
+        bits
+    }
+}
+
+/// An input change stamped with an exact CPU cycle count from power-on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CycleEvent {
+    pub cycle: u64,
+    pub pads: [u8; 2],
+    pub reset: bool,
+    pub power: bool,
+}
+
+/// On-screen subtitle attached to a frame.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Subtitle {
+    pub frame: u64,
+    pub text: String,
+}
+
+/// Unrecognized FM2 header key preserved for lossless round-tripping.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExtraHeader {
+    pub key: String,
+    pub value: String,
+}
+
+/// Raw port strings for a frame whose ports are not standard gamepads
+/// (e.g. fourscore, zapper, or non-empty expansion port).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RawPortFrame {
+    pub frame: usize,
+    pub port0: String,
+    pub port1: String,
+    pub port2: String,
+}
+
+/// Metadata describing how a movie was recorded and what ROM/console it needs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Header {
+    pub version: u32,
+    pub emu_version: Option<u32>,
+    pub guid: Option<String>,
+    pub rom_filename: Option<String>,
+    pub rom_sha256: Option<[u8; 32]>,
+    pub rom_md5: Option<[u8; 16]>,
+    pub region: Region,
+    pub rerecord_count: u64,
+    pub power_on: PowerOn,
+    pub ports: [PortDevice; 2],
+    pub expansion: ExpansionDevice,
+    pub fourscore: bool,
+    pub microphone: bool,
+    pub fds: bool,
+    pub new_ppu: bool,
+    pub comments: Vec<String>,
+    pub subtitles: Vec<Subtitle>,
+    pub savestate: Option<String>,
+    pub extras: Vec<ExtraHeader>,
+}
+
+impl Header {
+    pub fn default() -> Header {
+        Header {
+            version: 3,
+            emu_version: None,
+            guid: None,
+            rom_filename: None,
+            rom_sha256: None,
+            rom_md5: None,
+            region: Region::Ntsc,
+            rerecord_count: 0,
+            power_on: PowerOn::default(),
+            ports: [PortDevice::Gamepad, PortDevice::None],
+            expansion: ExpansionDevice::None,
+            fourscore: false,
+            microphone: false,
+            fds: false,
+            new_ppu: false,
+            comments: Vec::new(),
+            subtitles: Vec::new(),
+            savestate: None,
+            extras: Vec::new(),
+        }
+    }
+}
+
+/// A recorded run: header metadata, per-frame inputs, and optional
+/// cycle-stamped mid-frame input events.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Movie {
+    pub header: Header,
     pub frames: Vec<Frame>,
+    pub events: Vec<CycleEvent>,
+    pub raw_ports: Vec<RawPortFrame>,
+}
+
+impl Movie {
+    pub fn new() -> Movie {
+        Movie {
+            header: Header::default(),
+            frames: Vec::new(),
+            events: Vec::new(),
+            raw_ports: Vec::new(),
+        }
+    }
+
+    /// Looks up preserved raw port strings for `frame_index`, if any.
+    pub fn raw_ports_for(&self, frame_index: usize) -> Option<&RawPortFrame> {
+        let mut i = 0;
+        while i < self.raw_ports.len() {
+            if self.raw_ports[i].frame == frame_index {
+                return Some(&self.raw_ports[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// Specific parse or format error with optional 1-based line number.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MovieError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl MovieError {
+    pub fn new(message: &str) -> MovieError {
+        MovieError { line: 0, message: String::from(message) }
+    }
+
+    pub fn at(line: usize, message: &str) -> MovieError {
+        MovieError { line, message: String::from(message) }
+    }
+
+    pub fn describe(&self) -> String {
+        if self.line > 0 {
+            format!("line {}: {}", self.line, self.message)
+        } else {
+            self.message.clone()
+        }
+    }
+}
+
+/// Shared decimal integer parser with overflow checking.
+pub(crate) fn parse_u64(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for byte in text.bytes() {
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if value > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        value = value * 10 + digit;
+    }
+    Some(value)
+}
+
+/// Shared decimal `u32` parser.
+pub(crate) fn parse_u32(text: &str) -> Option<u32> {
+    let v = parse_u64(text)?;
+    if v <= u32::MAX as u64 { Some(v as u32) } else { None }
+}
+
+/// Splits a UTF-8 string into lines on `\n` or `\r\n` without panicking.
+/// If the input ends with `\n`, does not emit a trailing empty line.
+pub(crate) fn split_lines(text: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut start = 0;
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'\n' {
+            let end = if i > start && bytes[i - 1] == b'\r' { i - 1 } else { i };
+            lines.push(&text[start..end]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < len {
+        lines.push(&text[start..len]);
+    }
+    lines
 }
