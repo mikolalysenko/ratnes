@@ -221,7 +221,8 @@ class MovieFormats(unittest.TestCase):
         kv = parse_kv(info.stdout)
         self.assertEqual(kv["format"], "fm2")
         self.assertEqual(kv["region"], "ntsc")
-        self.assertEqual(kv["frames"], "6")
+        # FM2's first (lead) frame is dropped on parse (FCEUX ppudead = 2 offset).
+        self.assertEqual(kv["frames"], "5")
         self.assertEqual(kv["rerecord-count"], "42")
         self.assertEqual(kv["ports"], "gamepad,gamepad,none")
         self.assertEqual(kv["comments"], "1")
@@ -287,6 +288,7 @@ class MovieFormats(unittest.TestCase):
     def test_fourscore_and_zapper_round_trip_via_rnm(self):
         raw_fm2 = (
             b"version 3\nfourscore 1\nport2 0\n"
+            b"|0|................|........|....|\n"
             b"|0|R......A........|..D.....|....|\n"
         )
         src = self.write("fs.fm2", raw_fm2)
@@ -298,6 +300,7 @@ class MovieFormats(unittest.TestCase):
 
         zap_fm2 = (
             b"version 3\nport0 1\nport1 2\nport2 0\n"
+            b"|0|........|||\n"
             b"|0|........|120 080 1 0||\n"
         )
         zsrc = self.write("zap.fm2", zap_fm2)
@@ -307,8 +310,42 @@ class MovieFormats(unittest.TestCase):
         self.assertEqual(ratnes("movie", "convert", zmid, zback).returncode, 0)
         self.assertIn(b"|0|........|120 080 1 0||\n", self.read("zap_back.fm2"))
 
+    def test_fm2_lead_frame_drop_prepend_and_empty(self):
+        # Empty FM2 stays empty.
+        empty = self.write("empty.fm2", b"version 3\nport0 1\nport1 0\nport2 0\n")
+        self.assertEqual(parse_kv(ratnes("movie", "info", empty).stdout)["frames"], "0")
+        empty_out = os.path.join(self.dir.name, "empty_out.fm2")
+        self.assertEqual(ratnes("movie", "convert", empty, empty_out).returncode, 0)
+        self.assertNotIn(b"|", self.read("empty_out.fm2"))
+
+        # Lead frame carrying reset (1) or power (2) with no buttons is dropped.
+        for cmd in (1, 2):
+            fm2 = f"version 3\nport0 1\nport1 1\nport2 0\n|{cmd}|........|........||\n|0|.......A|........||\n".encode()
+            p = self.write(f"lead_{cmd}.fm2", fm2)
+            info = ratnes("movie", "info", p)
+            self.assertEqual(info.returncode, 0, info.stderr)
+            self.assertEqual(parse_kv(info.stdout)["frames"], "1")
+            rnm_out = os.path.join(self.dir.name, f"lead_{cmd}.rnm")
+            self.assertEqual(ratnes("movie", "convert", p, rnm_out).returncode, 0)
+            self.assertIn(b"f . .......A ........\n", self.read(f"lead_{cmd}.rnm"))
+
+        # RNM with buttons on frame 0 writes a blank lead frame in FM2 and round-trips.
+        rnm_src = self.write(
+            "btn0.rnm",
+            b"rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\n"
+            b"port0 gamepad\nport1 none\nport2 none\nf . .......A -\n",
+        )
+        fm2_mid = os.path.join(self.dir.name, "btn0.fm2")
+        rnm_back = os.path.join(self.dir.name, "btn0_back.rnm")
+        self.assertEqual(ratnes("movie", "convert", rnm_src, fm2_mid).returncode, 0)
+        fm2_lines = [l for l in self.read("btn0.fm2").decode().splitlines() if l.startswith("|")]
+        self.assertEqual(fm2_lines, ["|0|........|||", "|0|.......A|||"])
+        self.assertEqual(ratnes("movie", "convert", fm2_mid, rnm_back).returncode, 0)
+        rnm_frames = [l for l in self.read("btn0_back.rnm").decode().splitlines() if l.startswith("f ")]
+        self.assertEqual(rnm_frames, ["f . .......A -"])
+
     def test_fm2_spaces_accepted_as_released(self):
-        data = b"version 3\nport0 1\nport1 0\nport2 0\n|0|R      A|||\n"
+        data = b"version 3\nport0 1\nport1 0\nport2 0\n|0|........|||\n|0|R      A|||\n"
         path = self.write("sp.fm2", data)
         out = os.path.join(self.dir.name, "sp_out.fm2")
         done = ratnes("movie", "convert", path, out)
@@ -387,6 +424,9 @@ class MovieFormats(unittest.TestCase):
             ("bad_bool", b"version 3\npalFlag 2\n"),
             ("bad_subtitle", b"version 3\nsubtitle nope hi\n"),
             ("bare_cr", b"version 3\rcomment x\n"),
+            ("lead_frame_btn", b"version 3\nport0 1\nport1 0\nport2 0\n|0|.......A|||\n"),
+            ("lead_frame_power_btn", b"version 3\nport0 1\nport1 0\nport2 0\n|2|.......A|||\n"),
+            ("lead_frame_fourscore_btn", b"version 3\nfourscore 1\nport2 0\n|0|R...............|........|....|\n"),
         ]
         for name, data in bad_cases:
             path = self.write(f"bad_{name}.fm2", data)

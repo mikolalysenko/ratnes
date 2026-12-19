@@ -176,8 +176,27 @@ fractions (never round). Hours are not wrapped at 24.
 ## Frame boundary
 
 The console itself defines where one frame ends and the next begins (in
-`crates/nes/src/lib.rt`, `run_frame` steps `cycle` until `ppu.frame` advances).
-This document specifies only the `.rnm` movie representation and makes **no**
-claim about how FCEUX FM2's frame boundaries line up with ratnes's frames. The
-mapping between FM2 frame indexing and ratnes console frames is still to be
-validated once movie playback through the console is implemented.
+`crates/nes/src/lib.rt`, `run_frame` steps `cycle` until `Nes::frames()`,
+which counts vertical blank starts, advances). Frame `k` of a `Movie` is held
+from frame boundary `k` to `k + 1`, with frame `0` running from power-on.
+
+### FCEUX FM2 offset
+
+In FCEUX's source (`ppu.cpp`), after power-on and after reset the emulator sets
+`ppudead = 2`, suppressing the vblank flag and NMI for two frames. On real
+hardware (and in ratnes), the PPU sets its first vblank flag 241 scanlines
+after power-on. So FCEUX's first vblank occurs at the start of its frame 2,
+whereas ours occurs at the start of our frame 1, and FM2 frame `k` corresponds
+to our frame `k - 1`.
+
+- On FM2 parse, the first frame is dropped. It may carry a reset or power
+  command (movies recorded from power-on often start with one, restating the
+  power-on that a `Movie` already starts from), but if it has any button
+  pressed (or non-blank raw port input), parsing fails with an error rather
+  than silently losing input. An FM2 with no frames stays empty.
+- On FM2 write, one blank frame is prepended before frame `0` when the movie
+  is non-empty. An empty movie stays empty.
+
+**Known gap:** a reset in the middle of an FM2 also costs FCEUX two dead
+frames (`ppudead = 2`). Mid-movie reset offset handling is neither implemented
+nor tested.

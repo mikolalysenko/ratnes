@@ -5,6 +5,12 @@
 //! Only the text form is accepted. The binary form (`binary 1`) and any
 //! malformed header key, checksum, or input line are refused with a specific
 //! `MovieError`. Unrecognized header keys are preserved in `header.extras`.
+//!
+//! Frame offset: FCEUX's PPU suppresses vblank/NMI for two frames after power-on
+//! (`ppudead = 2` in `ppu.cpp`), so FCEUX's first vblank occurs at the start of
+//! FM2 frame 2 while hardware's occurs at the start of frame 1. On parse, the
+//! first FM2 frame is dropped (refusing it if any button is pressed); on write,
+//! one blank frame is prepended when `movie.frames` is non-empty.
 #![dialect(Rust)]
 
 use crate::{
@@ -39,6 +45,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, MovieError> {
     let mut saw_pal = false;
     let mut saw_dendy = false;
     let mut in_frames = false;
+    let mut dropped_first = false;
 
     let mut idx = 0;
     while idx < lines.len() {
@@ -55,7 +62,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, MovieError> {
                 return Err(MovieError::at(line_no, "missing required header key 'version' before input log"));
             }
             in_frames = true;
-            parse_frame_line(&mut movie, line, line_no)?;
+            parse_frame_line(&mut movie, line, line_no, &mut dropped_first)?;
         } else {
             if in_frames {
                 return Err(MovieError::at(line_no, "header key found after input log started"));
@@ -83,9 +90,16 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, MovieError> {
 }
 
 /// Serializes `movie` as an FM2 text file.
+///
+/// Prepends one blank frame before `movie.frames[0]` when `movie.frames` is
+/// non-empty, matching FCEUX's `ppudead = 2` power-on offset. An empty movie
+/// stays empty.
 pub fn write(movie: &Movie) -> String {
     let mut out = String::new();
     write_header(&movie.header, &mut out);
+    if !movie.frames.is_empty() {
+        write_blank_lead_frame(movie, &mut out);
+    }
     let mut i = 0;
     while i < movie.frames.len() {
         let frame = movie.frames[i];
@@ -103,6 +117,33 @@ pub fn write(movie: &Movie) -> String {
         i += 1;
     }
     out
+}
+
+fn write_blank_lead_frame(movie: &Movie, out: &mut String) {
+    if movie.header.fourscore {
+        let (l0, l1, l2) = match movie.raw_ports_for(0) {
+            Some(raw) => (raw.port0.len(), raw.port1.len(), raw.port2.len()),
+            None => (16, 8, 4),
+        };
+        let p0 = repeat_dot(l0);
+        let p1 = repeat_dot(l1);
+        let p2 = repeat_dot(l2);
+        out.push_str(&format!("|0|{}|{}|{}|\n", p0, p1, p2));
+    } else {
+        let p0 = encode_port(movie.header.ports[0], 0, false);
+        let p1 = encode_port(movie.header.ports[1], 0, false);
+        out.push_str(&format!("|0|{}|{}||\n", p0, p1));
+    }
+}
+
+fn repeat_dot(count: usize) -> String {
+    let mut s = String::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        s.push('.');
+        i += 1;
+    }
+    s
 }
 
 fn write_header(h: &Header, out: &mut String) {
@@ -333,34 +374,13 @@ fn parse_subtitle(value: &str, line_no: usize) -> Result<Subtitle, MovieError> {
     Ok(Subtitle { frame, text: String::from(text) })
 }
 
-fn parse_frame_line(movie: &mut Movie, line: &str, line_no: usize) -> Result<(), MovieError> {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    if len < 5 || bytes[0] != b'|' || bytes[len - 1] != b'|' {
-        return Err(MovieError::at(line_no, "input line must have form |commands|port0|port1|port2|"));
-    }
-    let mut pipes = [0usize; 5];
-    let mut count = 0;
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'|' {
-            if count >= 5 {
-                return Err(MovieError::at(line_no, "too many '|' separators in input line"));
-            }
-            pipes[count] = i;
-            count += 1;
-        }
-        i += 1;
-    }
-    if count != 5 {
-        return Err(MovieError::at(line_no, "input line must have exactly 5 '|' separators"));
-    }
-
-    let cmd_str = &line[pipes[0] + 1..pipes[1]];
-    let p0_str = &line[pipes[1] + 1..pipes[2]];
-    let p1_str = &line[pipes[2] + 1..pipes[3]];
-    let p2_str = &line[pipes[3] + 1..pipes[4]];
-
+fn parse_frame_line(
+    movie: &mut Movie,
+    line: &str,
+    line_no: usize,
+    dropped_first: &mut bool,
+) -> Result<(), MovieError> {
+    let (cmd_str, p0_str, p1_str, p2_str) = split_pipe_fields(line, line_no)?;
     let cmd_val = match parse_u32(cmd_str) {
         Some(v) => {
             if v <= 0xFF {
@@ -374,7 +394,6 @@ fn parse_frame_line(movie: &mut Movie, line: &str, line_no: usize) -> Result<(),
 
     let mut pads = [0u8; 2];
     let mut need_raw = false;
-
     if movie.header.fourscore {
         need_raw = true;
     } else {
@@ -406,6 +425,11 @@ fn parse_frame_line(movie: &mut Movie, line: &str, line_no: usize) -> Result<(),
         }
     }
 
+    if !*dropped_first {
+        *dropped_first = true;
+        return check_lead_frame(pads, need_raw, p0_str, p1_str, p2_str, line_no);
+    }
+
     let frame_index = movie.frames.len();
     movie.frames.push(Frame {
         pads,
@@ -422,6 +446,77 @@ fn parse_frame_line(movie: &mut Movie, line: &str, line_no: usize) -> Result<(),
         });
     }
     Ok(())
+}
+
+fn split_pipe_fields<'a>(
+    line: &'a str,
+    line_no: usize,
+) -> Result<(&'a str, &'a str, &'a str, &'a str), MovieError> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if len < 5 || bytes[0] != b'|' || bytes[len - 1] != b'|' {
+        return Err(MovieError::at(line_no, "input line must have form |commands|port0|port1|port2|"));
+    }
+    let mut pipes = [0usize; 5];
+    let mut count = 0;
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'|' {
+            if count >= 5 {
+                return Err(MovieError::at(line_no, "too many '|' separators in input line"));
+            }
+            pipes[count] = i;
+            count += 1;
+        }
+        i += 1;
+    }
+    if count != 5 {
+        return Err(MovieError::at(line_no, "input line must have exactly 5 '|' separators"));
+    }
+    Ok((
+        &line[pipes[0] + 1..pipes[1]],
+        &line[pipes[1] + 1..pipes[2]],
+        &line[pipes[2] + 1..pipes[3]],
+        &line[pipes[3] + 1..pipes[4]],
+    ))
+}
+
+fn check_lead_frame(
+    pads: [u8; 2],
+    need_raw: bool,
+    p0_str: &str,
+    p1_str: &str,
+    p2_str: &str,
+    line_no: usize,
+) -> Result<(), MovieError> {
+    // FCEUX's first frame corresponds to its power-on dead frame and may
+    // carry reset/power flags, but must not carry pressed buttons.
+    if pads[0] != 0 || pads[1] != 0 {
+        return Err(MovieError::at(
+            line_no,
+            "first FM2 frame has buttons pressed; cannot drop power-on lead frame",
+        ));
+    }
+    if need_raw && (has_button_char(p0_str) || has_button_char(p1_str) || has_button_char(p2_str)) {
+        return Err(MovieError::at(
+            line_no,
+            "first FM2 frame has input on raw port; cannot drop power-on lead frame",
+        ));
+    }
+    Ok(())
+}
+
+fn has_button_char(field: &str) -> bool {
+    let bytes = field.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch != b'.' && ch != b' ' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn parse_pad(field: &str, line_no: usize) -> Result<u8, MovieError> {
