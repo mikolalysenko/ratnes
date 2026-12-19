@@ -4,7 +4,7 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast test matrix games cpucheck cartcheck ppucheck apucheck statecheck
+.PHONY: all check dev fast test matrix coin games cpucheck cartcheck ppucheck apucheck statecheck
 all: check
 
 check:
@@ -94,6 +94,12 @@ matrix: fast
 	$(if $(BLARGG),cp tests/expected/accuracycoin.txt $(OUT)/expected/accuracycoin.txt, \
 		RATNES=$(OUT)/ratnes-fast python3 -B tests/accuracycoin_matrix.py --write \
 		--expected $(OUT)/expected/accuracycoin.txt)
+
+# AccuracyCoin alone, for tools/matrix.sh accuracycoin.
+coin: fast
+	mkdir -p $(OUT)/expected
+	RATNES=$(OUT)/ratnes-fast python3 -B tests/accuracycoin_matrix.py --write \
+		--expected $(OUT)/expected/accuracycoin.txt
 
 # Replays whole games from movies. It needs ROMs and movies that are not in
 # this repository (RATNES_GAMES names their folder) and skips without them.
