@@ -91,6 +91,9 @@ matrix: fast
 		--dump-json $(OUT)/expected/matrix.json $(if $(BLARGG),--only $(BLARGG))
 	RATNES=$(OUT)/ratnes-fast python3 -B tests/host_screen.py --write \
 		--expected $(OUT)/expected/onscreen.txt $(if $(BLARGG),--only $(BLARGG))
+	$(if $(BLARGG),cp tests/expected/accuracycoin.txt $(OUT)/expected/accuracycoin.txt, \
+		RATNES=$(OUT)/ratnes-fast python3 -B tests/accuracycoin_matrix.py --write \
+		--expected $(OUT)/expected/accuracycoin.txt)
 
 # Replays whole games from movies. It needs ROMs and movies that are not in
 # this repository (RATNES_GAMES names their folder) and skips without them.
