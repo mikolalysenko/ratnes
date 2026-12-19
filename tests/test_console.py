@@ -213,6 +213,130 @@ class ConsoleDmaTests(unittest.TestCase):
         delta = run_with(0x10) - run_with(0x00)
         self.assertIn(delta, (3, 4))
 
+    def test_4015_bit5_is_open_bus(self):
+        # https://www.nesdev.org/wiki/Open_bus_behavior
+        # $4015 bit 5 reflects the internal data bus latch. Use indexed
+        # addressing across $3FF0 + $25 = $4015 so the dummy read of PPU open
+        # bus ($3F15) immediately precedes the $4015 read (avoiding $40's
+        # zero bit 5 from LDA $4015's operand fetch).
+        code = bytearray([
+            0xA9, 0x20,              # LDA #$20
+            0x8D, 0x02, 0x20,        # STA $2002 (sets PPU io_latch = $20)
+            0xA2, 0x25,              # LDX #$25
+            0xBD, 0xF0, 0x3F,        # LDA $3FF0, X (dummy read $3F15=$20, read $4015)
+            0x29, 0x20,              # AND #$20
+            0x85, 0x00,              # STA $00
+            0xA9, 0x00,              # LDA #$00
+            0x8D, 0x02, 0x20,        # STA $2002 (sets PPU io_latch = $00)
+            0xBD, 0xF0, 0x3F,        # LDA $3FF0, X (dummy read $3F15=$00, read $4015)
+            0x29, 0x20,              # AND #$20
+            0x85, 0x01,              # STA $01
+        ])
+        done = ratnes(
+            "run", self.rom(_stub_rom(code)),
+            "--cycles", 200, "--peek", "0000,0001",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = dict(
+            line[5:].split("=")
+            for line in done.stdout.decode().splitlines()
+            if line.startswith("peek ")
+        )
+        self.assertEqual(lines["0000"], "20")
+        self.assertEqual(lines["0001"], "00")
+
+    def test_oam_dma_page_40_does_not_clear_frame_irq(self):
+        # https://www.nesdev.org/wiki/DMA#Bus_conflicts
+        # Executing STA $4014 from ROM ($8000) with A=$40 must not activate the
+        # internal APU registers, so $4015 bit 6 stays set across the DMA.
+        code = bytearray([
+            0x78,                    # SEI
+            0xA9, 0x00,              # LDA #$00 (4-step, IRQ enabled)
+            0x8D, 0x17, 0x40,        # STA $4017
+            0xA2, 0x00,              # LDX #$00
+            0xA0, 0x1E,              # LDY #$1E (wait > 30000 cycles)
+            # loop (0x800A):
+            0xCA,                    # DEX (2)
+            0xD0, 0xFD,              # BNE -3 (~1280 cycles per Y)
+            0x88,                    # DEY
+            0xD0, 0xFA,              # BNE -6
+            0xA9, 0x40,              # LDA #$40
+            0x8D, 0x14, 0x40,        # STA $4014 (OAM DMA from $4000..$40FF)
+            0xAD, 0x15, 0x40,        # LDA $4015
+            0x29, 0x40,              # AND #$40
+            0x85, 0x00,              # STA $00
+        ])
+        done = ratnes(
+            "run", self.rom(_stub_rom(code)),
+            "--cycles", 60_000, "--peek", "0000",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("peek 0000=40", done.stdout.decode().splitlines())
+
+    def test_controller_double_read_returns_same_bit(self):
+        # https://www.nesdev.org/wiki/Standard_controller
+        # SLO $4016,X performs two consecutive reads while /OE stays low;
+        # the second read must see bit 8 (0) rather than shifting into bit 9 (1).
+        code = bytearray([
+            0xA9, 0x01,              # LDA #$01
+            0x8D, 0x16, 0x40,        # STA $4016
+            0xA9, 0x00,              # LDA #$00
+            0x8D, 0x16, 0x40,        # STA $4016 (latch 0x00)
+            0xA2, 0x07,              # LDX #$07
+            # loop (0x800C):
+            0xAD, 0x16, 0x40,        # LDA $4016 (read 7 times)
+            0xCA,                    # DEX
+            0xD0, 0xFA,              # BNE loop
+            0x1F, 0x16, 0x40,        # SLO $4016, X (X=0: reads $4016 twice)
+            0x29, 0x02,              # AND #$02 (must be 0; bit 9 would shift to bit 1)
+            0x85, 0x00,              # STA $00
+        ])
+        done = ratnes(
+            "run", self.rom(_stub_rom(code)),
+            "--cycles", 500, "--peek", "0000",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("peek 0000=00", done.stdout.decode().splitlines())
+
+    def test_controller_strobe_depends_on_get_put_parity(self):
+        # https://www.nesdev.org/wiki/Standard_controller
+        # DEC $4016 pulses bit 0 for a single cycle ($40 -> $41 -> $40? Write 1
+        # writes the read value back; write $41 to $4016 via open bus so DEC
+        # produces a 1-cycle high pulse only on the active GET->PUT phase).
+        def run_dec(flip_parity):
+            code = bytearray([
+                0xA9, 0x01,          # LDA #$01
+                0x8D, 0x16, 0x40,    # STA $4016
+                0xA9, 0x00,          # LDA #$00
+                0x8D, 0x16, 0x40,    # STA $4016 (latch 0x00)
+                0xA2, 0x08,          # LDX #$08
+                # drain (shift becomes $FF):
+                0xAD, 0x16, 0x40,    # LDA $4016
+                0xCA,                # DEX
+                0xD0, 0xFA,          # BNE drain
+                0xA9, 0x02,          # LDA #$02
+                0x8D, 0x14, 0x40,    # STA $4014 (sync to GET after OAM DMA)
+            ])
+            if flip_parity:
+                code.extend([0xA5, 0x00])  # LDA $00 (3 cycles -> flips parity)
+            code.extend([
+                0xCE, 0x16, 0x40,    # DEC $4016 (reads $41, writes $41 then $40)
+                0xAD, 0x16, 0x40,    # LDA $4016 (0 if re-strobed, 1 if not)
+                0x29, 0x01,          # AND #$01
+                0x85, 0x00,          # STA $00
+            ])
+            done = ratnes(
+                "run", self.rom(_stub_rom(code)),
+                "--cycles", 2000, "--peek", "0000",
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            for line in done.stdout.decode().splitlines():
+                if line.startswith("peek 0000="):
+                    return line.split("=")[1]
+            self.fail("missing peek 0000")
+
+        self.assertEqual(sorted([run_dec(False), run_dec(True)]), ["00", "01"])
+
 
 if __name__ == "__main__":
     unittest.main()

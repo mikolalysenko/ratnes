@@ -128,9 +128,14 @@ pub struct Nes {
     pub apu: Apu,
     pub cart: Cart,
     pub ram: [u8; 2048],
-    /// The last byte on the CPU's data bus, which is what an undriven read
-    /// returns.
+    /// The last byte on the CPU's external data bus, which is what an undriven
+    /// external read returns.
     pub bus: u8,
+    /// The last byte on the 2A03's internal data bus, which drives bit 5 on
+    /// reads from $4015. Updated by CPU reads/writes (including $4015 reads),
+    /// not by DMA accesses.
+    /// https://www.nesdev.org/wiki/Open_bus_behavior
+    pub internal_bus: u8,
     pub ports: Ports,
     pub dma: Dma,
     /// Whether reset was held on the previous cycle, to find its edge.
@@ -171,6 +176,7 @@ impl Nes {
             cart,
             ram,
             bus: 0,
+            internal_bus: 0,
             ports: Ports::power_on(),
             dma: Dma::power_on(),
             reset_held: false,
@@ -237,11 +243,29 @@ impl Nes {
         // https://www.nesdev.org/wiki/CPU_interrupts
         let irq = self.apu.irq() || cart_irq;
         let dmc_before = self.apu.dmc_request();
+        let buf_before = self.apu.dmc.sample_buffer.is_some();
+        let bits_before = self.apu.dmc.bits_remaining;
+        let active_before = self.apu.dmc.is_active();
+        self.ports.tick(self.apu.odd_cycle, input.pads);
         self.apu.clock();
+        let buf_emptied = buf_before && self.apu.dmc.sample_buffer.is_none();
         if dmc_before.is_none() {
             if let Some(dmc_addr) = self.apu.dmc_request() {
                 self.dma.start_dmc_reload(dmc_addr);
+            } else if buf_emptied && self.dma.dmc_disable_delay > 0 {
+                // Explicit abort window: disabling DMC 2-3 cycles before the
+                // halt produces a 1-cycle abort; disabling 1 cycle before lets
+                // the full reload DMA run.
+                // https://www.nesdev.org/wiki/DMA
+                if self.dma.dmc_disable_delay == 1 {
+                    self.dma.start_dmc_abort();
+                } else {
+                    self.dma.start_dmc_reload(self.apu.dmc.current_address);
+                }
             }
+        }
+        if active_before && bits_before == 1 && self.apu.dmc.bits_remaining == 8 {
+            self.dma.note_reload_during_load();
         }
         self.cart.cpu_clock();
         if out.want_audio {
@@ -297,6 +321,7 @@ impl Nes {
     }
 
     /// Performs the single bus access chosen by the DMA unit for this cycle.
+    /// https://www.nesdev.org/wiki/DMA
     fn perform_bus_access(
         &mut self,
         owner: BusOwner,
@@ -304,63 +329,60 @@ impl Nes {
         cpu_data: u8,
         input: Input,
     ) -> u8 {
-        match owner {
+        let mut new_oe = 0u8;
+        let val = match owner {
             BusOwner::Cpu => {
                 if self.cpu.pins().write {
                     self.write(cpu_addr, cpu_data, input);
                     self.dma.record_bus(cpu_addr, true);
                     cpu_data
                 } else {
-                    let val = self.read(cpu_addr, input);
+                    let (v, oe) = self.read_cpu(cpu_addr, input);
+                    new_oe = oe;
+                    self.internal_bus = v;
                     self.dma.record_bus(cpu_addr, false);
-                    val
+                    v
                 }
             }
             BusOwner::HaltRepeat => {
-                let val = self.read(cpu_addr, input);
+                let (v, oe) = self.read_cpu(cpu_addr, input);
+                new_oe = oe;
                 self.dma.record_bus(cpu_addr, false);
-                val
+                v
             }
             BusOwner::OamRead(addr) => {
-                let val = self.read(addr, input);
-                self.dma.record_bus(addr, false);
-                self.dma.finish_oam_read(val);
-                val
+                let (v, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, false);
+                new_oe = oe;
+                self.dma.record_bus(bus_addr, false);
+                self.dma.finish_oam_read(v);
+                v
             }
             BusOwner::OamWrite(byte) => {
-                self.write(0x2004, byte, input);
+                self.bus = byte;
+                self.ppu.write(4, byte, &mut self.cart);
                 self.dma.record_bus(0x2004, true);
                 byte
             }
             BusOwner::DmcRead(addr) => {
-                let val = self.read(addr, input);
-                self.dma.record_bus(addr, false);
-                self.apu.dmc_supply(val);
-                val
+                let (v, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, true);
+                new_oe = oe;
+                self.dma.finish_dmc_read(self.apu.dmc.is_active());
+                self.dma.record_bus(bus_addr, false);
+                v
             }
-        }
+        };
+        self.ports.finish_bus(new_oe, input.pads);
+        val
     }
 
-    /// The CPU's view of a read. https://www.nesdev.org/wiki/CPU_memory_map
-    fn read(&mut self, addr: u16, input: Input) -> u8 {
-        let value = if addr < 0x2000 {
+    /// Reads external memory or PPU without touching 2A03 internal APU/joypad
+    /// registers ($4000-$401F returns the external open bus latch).
+    /// https://www.nesdev.org/wiki/CPU_memory_map
+    fn read_external(&mut self, addr: u16) -> u8 {
+        if addr < 0x2000 {
             self.ram[ram_index(addr)]
         } else if addr < 0x4000 {
             self.ppu.read(addr & 7, &mut self.cart)
-        } else if addr == 0x4015 {
-            // $4015 is inside the 2A03 and never reaches the external bus,
-            // so it must not refresh the open bus latch.
-            return self.apu.read_status();
-        } else if addr == 0x4016 || addr == 0x4017 {
-            // Only the low bits are driven. The rest is open bus.
-            // Contiguous reads on the 2A03 keep /OE asserted (single clock).
-            let port = (addr - 0x4016) as usize;
-            let bit = if self.dma.is_repeated_joy_read(addr) {
-                self.ports.peek(port, input.pads)
-            } else {
-                self.ports.read(port, input.pads)
-            };
-            (self.bus & 0xE0) | bit
         } else if addr < 0x4020 {
             self.bus
         } else {
@@ -368,14 +390,81 @@ impl Nes {
                 Some(value) => value,
                 None => self.bus,
             }
-        };
-        self.bus = value;
-        value
+        }
+    }
+
+    /// Performs a read driven by the CPU address bus (normal or halt repeat).
+    /// Returns `(value, joypad_oe_mask)`.
+    /// https://www.nesdev.org/wiki/Open_bus_behavior
+    fn read_cpu(&mut self, addr: u16, input: Input) -> (u8, u8) {
+        if addr == 0x4015 {
+            // $4015 is internal to the 2A03 and never drives the external bus;
+            // bit 5 reads the internal data bus latch.
+            // https://www.nesdev.org/wiki/Open_bus_behavior
+            let val = self.apu.read_status() | (self.internal_bus & 0x20);
+            return (val, 0);
+        }
+        if addr == 0x4016 || addr == 0x4017 {
+            let port = (addr - 0x4016) as usize;
+            let bit = self.ports.read_port(port, input.pads);
+            let val = (self.bus & 0xE0) | bit;
+            self.bus = val;
+            return (val, 1u8 << port);
+        }
+        let val = self.read_external(addr);
+        self.bus = val;
+        (val, 0)
+    }
+
+    /// Performs a DMA read from `dma_addr` while the 6502 address bus holds
+    /// `cpu_addr`. On the 2A03, APU/joypad registers respond to `dma_addr & $1F`
+    /// only when `cpu_addr` is in `$4000..=$401F`.
+    /// Returns `(bus_value, joypad_oe_mask, recorded_addr)`.
+    /// https://www.nesdev.org/wiki/DMA#Bus_conflicts
+    fn read_dma_bus(
+        &mut self,
+        dma_addr: u16,
+        cpu_addr: u16,
+        input: Input,
+        is_dmc: bool,
+    ) -> (u8, u8, u16) {
+        let ext = self.read_external(dma_addr);
+        let apu_active = cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
+        let reg = dma_addr & 0x1F;
+        if apu_active && reg == 0x15 {
+            let apu_val = self.apu.read_status();
+            if is_dmc {
+                // DMC bus conflict clears the frame IRQ flag without driving
+                // the external bus or sample byte with APU status.
+                self.bus = ext;
+                self.apu.dmc_supply(ext);
+                return (ext, 0, 0x4015);
+            }
+            let val = apu_val | (ext & 0x20);
+            self.bus = val;
+            return (val, 0, 0x4015);
+        }
+        if apu_active && (reg == 0x16 || reg == 0x17) {
+            let port = (reg - 0x16) as usize;
+            let bit = self.ports.read_port(port, input.pads);
+            let val = (ext & 0xE0) | bit;
+            self.bus = val;
+            if is_dmc {
+                self.apu.dmc_supply(ext);
+            }
+            return (val, 1u8 << port, 0x4000 | reg);
+        }
+        self.bus = ext;
+        if is_dmc {
+            self.apu.dmc_supply(ext);
+        }
+        (ext, 0, dma_addr)
     }
 
     /// The CPU's view of a write.
     fn write(&mut self, addr: u16, data: u8, input: Input) {
         self.bus = data;
+        self.internal_bus = data;
         if addr < 0x2000 {
             self.ram[ram_index(addr)] = data;
         } else if addr < 0x4000 {
@@ -385,15 +474,20 @@ impl Nes {
         } else if addr == 0x4016 {
             self.ports.write(data, input.pads);
         } else if addr == 0x4015 {
+            let active_before = self.apu.dmc.is_active();
             let before = self.apu.dmc_request();
             self.apu.write(addr, data);
             let after = self.apu.dmc_request();
             if before.is_none() {
                 if let Some(dmc_addr) = after {
                     self.dma.start_dmc_load(dmc_addr, self.apu.odd_cycle);
+                } else if !active_before && (data & 0x10) != 0 {
+                    self.dma.start_dmc_enable_delay(self.apu.odd_cycle);
+                } else if active_before && (data & 0x10) == 0 {
+                    self.dma.start_dmc_disable(self.apu.odd_cycle);
                 }
             } else if after.is_none() {
-                self.dma.cancel_dmc();
+                self.dma.start_dmc_disable(self.apu.odd_cycle);
             }
         } else if addr < 0x4018 {
             self.apu.write(addr, data);

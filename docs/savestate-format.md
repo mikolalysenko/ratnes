@@ -6,9 +6,13 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`2`** (`nes::FORMAT_VERSION`).
+Format version: **`3`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `4`: added `internal_bus`, `ports.out_strobe`, `ports.oe`,
+  `dma.dmc_enable_delay`, `dma.dmc_disable_delay`, `dma.dmc_reload_after_load`,
+  and `DmcPhase::Abort` (`6`) in `CONS`; added `rdy_dropped` in `CPU\0`; added
+  `frame.irq_clear_pending` in `APU\0`.
 - Version `3`: the PPU gained the state of its sprite evaluation and of register writes
   that take effect a few dots later (see `PPU\0` below).
 - Version `2`: removed `Clock::master` and `Clock::cycles` from `CONS` (now
@@ -32,8 +36,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `3` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `3` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `4` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `4` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -94,13 +98,13 @@ Owner: `crates/nes/src/state.rt`.
 5. *(save only)* `counters.frames`: `u64`
 6. *(save only)* `counters.vblanks`: `u64`
 7. `ram`: `[u8; 2048]`
-8. `bus`: `u8`
-9. `ports.strobe`: `bool`
+8. `bus`: `u8`, `internal_bus`: `u8`
+9. `ports.strobe`: `bool`, `ports.out_strobe`: `bool`, `ports.oe`: `u8` (`<= 3`)
 10. `ports.shift`: `[u8; 2]`
 11. *(save only)* `ports.polled`: `bool`
 12. `dma.oam_page`: `u8`, `oam_offset`: `u8`, `oam_pending`: `bool`, `oam_active`: `bool`, `oam_latch`: `u8`, `oam_have_byte`: `bool`
-13. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read)
-14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`
+13. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read, `6` = Abort)
+14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`, `dmc_enable_delay`: `u8` (`<= 3`), `dmc_disable_delay`: `u8` (`<= 3`), `dmc_reload_after_load`: `bool`
 15. `dma.prev_read`: `Option<u16>`
 16. `reset_held`: `bool`
 
@@ -110,7 +114,7 @@ Owner: `crates/cpu/src/state.rt`. Identical in `save` and `key`.
 
 1. Registers: `a`, `x`, `y`, `s`, `p` (validated: `(p & 0x30) == 0x20`), `pc` (`u16`), `ane_const`, `lxa_const`
 2. Sequencer: `phase` (`0` = Fetch, `1` = Exec, `2` = Interrupt, `3` = Jammed), `opcode`, `mode` (`<= 34`), `op` (`<= 75`), `step` (`<= 6`), `ptr`, `addr_lo`, `addr_hi`, `data`, `crossed` (`bool`)
-3. Interrupts: `int_kind` (`0` = Reset, `1` = Nmi, `2` = Irq, `3` = Brk), `vec_nmi`, `nmi_prev`, `nmi_pending`, `irq_line`, `run_nmi`, `run_irq`, `reset_prev` (all `bool`)
+3. Interrupts: `int_kind` (`0` = Reset, `1` = Nmi, `2` = Irq, `3` = Brk), `vec_nmi`, `nmi_prev`, `nmi_pending`, `irq_line`, `run_nmi`, `run_irq`, `reset_prev`, `rdy_dropped` (all `bool`)
 
 ### `PPU\0` (2C02 Picture Processing Unit)
 
@@ -148,7 +152,7 @@ Owner: `crates/apu/src/state.rt`. Identical in `save` and `key`.
 3. `triangle` (`Triangle`): `control_flag` (`bool`), `linear_reload_value` (`<= 127`), `linear_counter` (`<= 127`), `linear_reload_flag` (`bool`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `step` (`<= 31`), `LengthCounter`
 4. `noise` (`Noise`): `pal` (`bool`, matches `apu.pal`), `mode` (`bool`), `period_index` (`<= 15`), `timer_counter` (`u16`), `shift` (`u16 <= 0x7FFF`), `Envelope`, `LengthCounter`
 5. `dmc` (`Dmc`): `pal` (`bool`, matches `apu.pal`), `irq_enable`, `irq_flag`, `loop_flag`, `rate_index` (`<= 15`), `timer_counter` (`u16`), `output_level` (`<= 127`), `sample_address` (`u16`), `sample_length` (`u16`), `current_address` (`u16`), `bytes_remaining` (`u16`), `sample_buffer` (`Option<u8>`), `shift_register`, `bits_remaining` (`<= 8`), `silence` (`bool`)
-6. `frame` (`FrameCounter`): `pal` (`bool`, matches `apu.pal`), `five_step`, `irq_inhibit`, `irq_flag`, `cycle` (`u32 <= 41566`), `pending_mode` (`Option<bool>`), `pending_delay` (`<= 4`)
+6. `frame` (`FrameCounter`): `pal` (`bool`, matches `apu.pal`), `five_step`, `irq_inhibit`, `irq_flag`, `irq_clear_pending`, `cycle` (`u32 <= 41566`), `pending_mode` (`Option<bool>`), `pending_delay` (`<= 4`)
 
 Sub-structs:
 - `Envelope`: `start` (`bool`), `loop_flag` (`bool`), `constant_volume` (`bool`), `volume` (`<= 15`), `divider` (`<= 15`), `decay_level` (`<= 15`)

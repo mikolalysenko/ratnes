@@ -25,5 +25,11 @@ To add one: add the field with a default that matches the commonest console, add
 link to the evidence, and never read host state (time, randomness, the environment) to fill it.
 
 Known gaps, to be turned into parameters as each part is written: per-bit decay of the open bus
-latches, the PPU's and APU's own alignment to the CPU clock at reset, and the DMC's interaction
-with controller reads.
+latches, the PPU's and APU's own alignment to the CPU clock at reset, and CPU/APU revision
+differences that ratnes currently fixes to the commonest NTSC console:
+- Controller `/OE` deduplication (`$4016`/`$4017` consecutive reads clock once, matching US NES /
+  AV Famicom rather than Famicom).
+- DMC load DMA delay of 2 APU cycles (common revision, vs. 3 APU cycles on rare revisions).
+- DMC implicit abort behaviour (post-mid-1990 2A03G/H, vs. pre-mid-1990 revisions).
+- `SH*` (`$93`/`$9B`/`$9C`/`$9E`/`$9F`) high-byte corruption formula (AND with `A & X & (H + 1)`).
+- `$4016`/`$4017` open-bus upper 3 bits (bits 7–5 open bus, bits 4–0 driven).
