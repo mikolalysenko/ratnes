@@ -589,16 +589,19 @@ class FrameCounterTests(unittest.TestCase):
             "c 1",
             "r",          # irq_start+1 (also q4): bit 6 set, clears flag
             "c 1",
-            "r",          # irq_start+2 (reset): bit 6 set, clears flag
+            "r",          # irq_start+2 (reset, GET cycle): bit 6 set, clear deferred to next PUT->GET
             "c 1",
-            "irq",        # irq_start+3: stays clear
+            "irq",        # irq_start+3 (PUT cycle): still set until PUT->GET
+            "c 1",
+            "irq",        # irq_start+4 (GET cycle): cleared
         ]
         out = run_apu(cmds, pal=pal)
         self.assertEqual(out[0], "0")
         self.assertEqual(int(out[1], 16) & 0x40, 0x40)
         self.assertEqual(int(out[2], 16) & 0x40, 0x40)
         self.assertEqual(int(out[3], 16) & 0x40, 0x40)
-        self.assertEqual(out[4], "0")
+        self.assertEqual(out[4], "1")
+        self.assertEqual(out[5], "0")
 
         # Verify exact quarter-frame and half-frame clock timings using length counter=2.
         cmds_len = [
@@ -753,6 +756,57 @@ class FrameCounterTests(unittest.TestCase):
             "irq",
         ])
         self.assertEqual(out, ["1", "0"])
+
+    def test_4017_inhibit_sets_status_flag_on_29828_29829_without_irq(self):
+        # https://www.nesdev.org/wiki/APU_Frame_Counter
+        # Even when $4017 bit 6 (inhibit) is set, $4015.6 reads 1 on cycles
+        # 29828 and 29829 (then 0 on 29830), while /IRQ stays deasserted.
+        out = run_apu([
+            "w 4017 40",
+            "c 3",
+            "c 29827",
+            "r",
+            "irq",
+            "c 1",
+            "r",
+            "irq",
+            "c 1",
+            "r",
+            "irq",
+            "c 1",
+            "r",
+            "irq",
+        ])
+        self.assertEqual(
+            out,
+            ["00", "0", "40", "0", "40", "0", "00", "0"],
+        )
+
+    def test_4015_irq_clear_deferred_until_put_to_get(self):
+        # https://www.nesdev.org/wiki/APU_Frame_Counter
+        # Reading $4015 on a PUT cycle clears bit 6 on the next GET cycle;
+        # reading on a GET cycle keeps bit 6 set through the next PUT cycle.
+        put_read = run_apu([
+            "w 4017 00",
+            "c 3",
+            "c 29833",   # odd (PUT) cycle, past the 29828-29830 re-assert window
+            "r",         # read on PUT: schedules clear for end of this PUT cycle
+            "c 1",
+            "r",         # next GET cycle: already cleared
+        ])
+        self.assertEqual(put_read, ["40", "00"])
+
+        get_read = run_apu([
+            "w 4017 00",
+            "c 3",
+            "c 29832",   # even (GET) cycle, past the 29828-29830 re-assert window
+            "r",         # read on GET: deferred past the following PUT cycle
+            "c 1",
+            "r",         # next PUT cycle: still set
+            "c 1",
+            "r",         # subsequent GET cycle: cleared
+        ])
+        self.assertEqual(get_read, ["40", "40", "00"])
 
 
 class DmcTests(unittest.TestCase):

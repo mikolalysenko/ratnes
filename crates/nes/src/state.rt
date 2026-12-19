@@ -23,7 +23,7 @@ use crate::ports::Ports;
 use crate::{Counters, Nes};
 
 /// Savestate and key format version. Bump on any wire layout change.
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 
 const SAVE_MAGIC: [u8; 4] = [0x52, 0x4E, 0x53, 0x54]; // "RNST"
 const KEY_MAGIC: [u8; 4] = [0x52, 0x4E, 0x4B, 0x59]; // "RNKY"
@@ -170,6 +170,7 @@ fn encode_dmc_phase(phase: DmcPhase) -> u8 {
         DmcPhase::HaltNow => 3,
         DmcPhase::Dummy => 4,
         DmcPhase::Read => 5,
+        DmcPhase::Abort => 6,
     }
 }
 
@@ -181,6 +182,7 @@ fn decode_dmc_phase(tag: u8) -> Result<DmcPhase, StateError> {
         3 => Ok(DmcPhase::HaltNow),
         4 => Ok(DmcPhase::Dummy),
         5 => Ok(DmcPhase::Read),
+        6 => Ok(DmcPhase::Abort),
         _ => Err(StateError::InvalidEnumTag(tag)),
     }
 }
@@ -196,8 +198,11 @@ fn save_console(nes: &Nes, include_full: bool, out: &mut Vec<u8>) {
     }
     out.extend_from_slice(&nes.ram);
     out.push(nes.bus);
+    out.push(nes.internal_bus);
 
     put_bool(out, nes.ports.strobe);
+    put_bool(out, nes.ports.out_strobe);
+    out.push(nes.ports.oe);
     out.extend_from_slice(&nes.ports.shift);
     if include_full {
         put_bool(out, nes.ports.polled);
@@ -213,6 +218,9 @@ fn save_console(nes: &Nes, include_full: bool, out: &mut Vec<u8>) {
     out.push(nes.dma.dmc_delay);
     put_u16(out, nes.dma.dmc_addr);
     put_bool(out, nes.dma.dmc_wait_get);
+    out.push(nes.dma.dmc_enable_delay);
+    out.push(nes.dma.dmc_disable_delay);
+    put_bool(out, nes.dma.dmc_reload_after_load);
     match nes.dma.prev_read {
         None => out.push(0),
         Some(addr) => {
@@ -256,6 +264,12 @@ fn load_dma(data: &[u8], pos: &mut usize) -> Result<Dma, StateError> {
     let dmc_delay = get_u8(data, pos)?;
     let dmc_addr = get_u16(data, pos)?;
     let dmc_wait_get = get_bool(data, pos)?;
+    let dmc_enable_delay = get_u8(data, pos)?;
+    let dmc_disable_delay = get_u8(data, pos)?;
+    let dmc_reload_after_load = get_bool(data, pos)?;
+    if dmc_enable_delay > 3 || dmc_disable_delay > 3 {
+        return Err(StateError::InvalidValue);
+    }
     let prev_tag = get_u8(data, pos)?;
     let prev_read = match prev_tag {
         0 => None,
@@ -273,6 +287,9 @@ fn load_dma(data: &[u8], pos: &mut usize) -> Result<Dma, StateError> {
         dmc_delay,
         dmc_addr,
         dmc_wait_get,
+        dmc_enable_delay,
+        dmc_disable_delay,
+        dmc_reload_after_load,
         prev_read,
     })
 }
@@ -280,7 +297,7 @@ fn load_dma(data: &[u8], pos: &mut usize) -> Result<Dma, StateError> {
 fn load_console(
     data: &[u8],
     expect_region: Region,
-) -> Result<(Region, Clock, Counters, [u8; 2048], u8, Ports, Dma, bool), StateError> {
+) -> Result<(Region, Clock, Counters, [u8; 2048], u8, u8, Ports, Dma, bool), StateError> {
     let mut pos = 0;
     let region = decode_region(get_u8(data, &mut pos)?)?;
     if region != expect_region {
@@ -309,17 +326,23 @@ fn load_console(
     }
     pos += 2048;
     let bus = get_u8(data, &mut pos)?;
+    let internal_bus = get_u8(data, &mut pos)?;
     let strobe = get_bool(data, &mut pos)?;
+    let out_strobe = get_bool(data, &mut pos)?;
+    let oe = get_u8(data, &mut pos)?;
+    if oe > 3 {
+        return Err(StateError::InvalidValue);
+    }
     let shift0 = get_u8(data, &mut pos)?;
     let shift1 = get_u8(data, &mut pos)?;
     let polled = get_bool(data, &mut pos)?;
-    let ports = Ports { strobe, shift: [shift0, shift1], polled };
+    let ports = Ports { strobe, out_strobe, oe, shift: [shift0, shift1], polled };
     let dma = load_dma(data, &mut pos)?;
     let reset_held = get_bool(data, &mut pos)?;
     if pos != data.len() {
         return Err(StateError::BadSectionLength(TAG_CONS));
     }
-    Ok((region, clock, counters, ram, bus, ports, dma, reset_held))
+    Ok((region, clock, counters, ram, bus, internal_bus, ports, dma, reset_held))
 }
 
 fn map_cpu_err(e: CpuStateError) -> StateError {
@@ -437,7 +460,7 @@ pub fn load(rom: Rom, bytes: &[u8]) -> Result<Nes, StateError> {
     let expect_region = rom.header.region;
 
     let cons_slice = read_section(bytes, &mut pos, TAG_CONS)?;
-    let (region, clock, counters, ram, bus, ports, dma, reset_held) =
+    let (region, clock, counters, ram, bus, internal_bus, ports, dma, reset_held) =
         load_console(cons_slice, expect_region)?;
 
     let cpu_slice = read_section(bytes, &mut pos, TAG_CPU)?;
@@ -480,7 +503,7 @@ pub fn load(rom: Rom, bytes: &[u8]) -> Result<Nes, StateError> {
         return Err(StateError::TrailingBytes);
     }
 
-    Ok(Nes { region, clock, counters, cpu, ppu, apu, cart, ram, bus, ports, dma, reset_held })
+    Ok(Nes { region, clock, counters, cpu, ppu, apu, cart, ram, bus, internal_bus, ports, dma, reset_held })
 }
 
 /// Restores a canonical savestate into an existing `Nes` without copying its
@@ -510,6 +533,7 @@ pub fn restore(nes: &mut Nes, bytes: &[u8]) -> Result<(), StateError> {
     nes.cart.vram = parsed.cart.vram;
     nes.ram = parsed.ram;
     nes.bus = parsed.bus;
+    nes.internal_bus = parsed.internal_bus;
     nes.ports = parsed.ports;
     nes.dma = parsed.dma;
     nes.reset_held = parsed.reset_held;

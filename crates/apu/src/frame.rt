@@ -24,8 +24,13 @@ pub struct FrameCounter {
     pub five_step: bool,
     /// Interrupt inhibit flag ($4017 bit 6).
     pub irq_inhibit: bool,
-    /// Frame interrupt flag (read in $4015 bit 6, cleared on read or inhibit).
+    /// Frame interrupt flag (read in $4015 bit 6, cleared on PUT->GET after
+    /// reading $4015, or when IRQ inhibit is written).
     pub irq_flag: bool,
+    /// Deferred clear of `irq_flag` requested by reading $4015; takes effect
+    /// on the next PUT->GET transition (when `!odd_cycle` finishes).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub irq_clear_pending: bool,
     /// CPU cycles elapsed since the last sequence reset (0 before first tick).
     pub cycle: u32,
     /// Pending mode from a recent write to $4017.
@@ -41,6 +46,7 @@ impl FrameCounter {
             five_step: false,
             irq_inhibit: false,
             irq_flag: false,
+            irq_clear_pending: false,
             cycle: 0,
             pending_mode: None,
             pending_delay: 0,
@@ -52,6 +58,7 @@ impl FrameCounter {
     /// https://www.nesdev.org/wiki/APU_Frame_Counter
     pub fn reset(&mut self, odd_cycle: bool) {
         self.irq_flag = false;
+        self.irq_clear_pending = false;
         self.pending_mode = Some(self.five_step);
         self.pending_delay = if odd_cycle { 4 } else { 3 };
     }
@@ -65,20 +72,30 @@ impl FrameCounter {
         self.irq_inhibit = (data & 0x40) != 0;
         if self.irq_inhibit {
             self.irq_flag = false;
+            self.irq_clear_pending = false;
         }
         self.pending_mode = Some((data & 0x80) != 0);
         self.pending_delay = if odd_cycle { 4 } else { 3 };
     }
 
-    /// Clears the frame interrupt flag (side effect of reading $4015).
+    /// Schedules clearing the frame interrupt flag on the next PUT->GET
+    /// boundary (side effect of reading $4015).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
     pub fn clear_irq(&mut self) {
-        self.irq_flag = false;
+        self.irq_clear_pending = true;
     }
 
     /// Advances the frame counter by one CPU cycle.
+    /// `odd_cycle` is false on PUT cycles (transitioning PUT->GET) and true
+    /// on GET cycles (transitioning GET->PUT).
     /// https://www.nesdev.org/wiki/APU_Frame_Counter
-    pub fn clock(&mut self) -> FrameTick {
+    pub fn clock(&mut self, odd_cycle: bool) -> FrameTick {
         let mut tick = FrameTick::none();
+
+        if !odd_cycle && self.irq_clear_pending {
+            self.irq_flag = false;
+            self.irq_clear_pending = false;
+        }
 
         self.cycle = self.cycle.wrapping_add(1);
         let step_tick = if self.pal {
@@ -123,7 +140,10 @@ impl FrameCounter {
                 tick.quarter = true;
             }
             29828 => {
-                if !self.five_step && !self.irq_inhibit {
+                // $4015.6 is set on 29828 and 29829 even when irq_inhibit is set,
+                // then cleared on 29830 if inhibited; /IRQ stays gated by !irq_inhibit.
+                // https://www.nesdev.org/wiki/APU_Frame_Counter
+                if !self.five_step {
                     self.irq_flag = true;
                 }
             }
@@ -131,16 +151,12 @@ impl FrameCounter {
                 if !self.five_step {
                     tick.quarter = true;
                     tick.half = true;
-                    if !self.irq_inhibit {
-                        self.irq_flag = true;
-                    }
+                    self.irq_flag = true;
                 }
             }
             29830 => {
                 if !self.five_step {
-                    if !self.irq_inhibit {
-                        self.irq_flag = true;
-                    }
+                    self.irq_flag = !self.irq_inhibit;
                     self.cycle = 0;
                 }
             }
@@ -176,7 +192,9 @@ impl FrameCounter {
                 tick.quarter = true;
             }
             33252 => {
-                if !self.five_step && !self.irq_inhibit {
+                // Mirror NTSC 4-step inhibit flag timing on PAL.
+                // https://www.nesdev.org/wiki/APU_Frame_Counter
+                if !self.five_step {
                     self.irq_flag = true;
                 }
             }
@@ -184,16 +202,12 @@ impl FrameCounter {
                 if !self.five_step {
                     tick.quarter = true;
                     tick.half = true;
-                    if !self.irq_inhibit {
-                        self.irq_flag = true;
-                    }
+                    self.irq_flag = true;
                 }
             }
             33254 => {
                 if !self.five_step {
-                    if !self.irq_inhibit {
-                        self.irq_flag = true;
-                    }
+                    self.irq_flag = !self.irq_inhibit;
                     self.cycle = 0;
                 }
             }
