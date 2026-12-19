@@ -1,0 +1,346 @@
+-- Formal specification of the canonical little-endian APU savestate codec
+-- (`crates/apu/src/state.rt`). Every field of `Apu` feeds back into future
+-- execution, so `encode_key` is identical to `encode_apu`.
+-- Format: docs/savestate-format.md
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.apu.specs.Codec use
+    decode_bind, decode_bool, decode_option_bool, decode_option_u8, decode_u16, decode_u32, decode_u8,
+    encode_bool, encode_option_bool, encode_option_u8, encode_u16, encode_u32, encode_u8
+from Rattle.apu.types use
+    Apu, InvalidBool, InvalidEnumTag, InvalidValue, RegionMismatch, Truncated,
+    dmc-Dmc, envelope-Envelope, frame-FrameCounter, length-LengthCounter, noise-Noise, pulse-Pulse,
+    state-ApuStateError, sweep-Sweep, triangle-Triangle
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, ◌++◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- Error-specialized primitive decoders for `ApuStateError`.
+
+abbrev pub apu_get_u8 : List ℕ → Result (ℕ × List ℕ) state-ApuStateError
+apu_get_u8 = decode_u8 Truncated
+
+abbrev pub apu_get_bool : List ℕ → Result (Bool × List ℕ) state-ApuStateError
+apu_get_bool = decode_bool Truncated InvalidBool
+
+abbrev pub apu_get_u16 : List ℕ → Result (ℕ × List ℕ) state-ApuStateError
+apu_get_u16 = decode_u16 Truncated
+
+abbrev pub apu_get_u32 : List ℕ → Result (ℕ × List ℕ) state-ApuStateError
+apu_get_u32 = decode_u32 Truncated
+
+abbrev pub apu_get_opt_u8 : List ℕ → Result (Option ℕ × List ℕ) state-ApuStateError
+apu_get_opt_u8 = decode_option_u8 Truncated InvalidEnumTag
+
+abbrev pub apu_get_opt_bool : List ℕ → Result (Option Bool × List ℕ) state-ApuStateError
+apu_get_opt_bool = decode_option_bool Truncated InvalidBool InvalidEnumTag
+
+-- ---- Validity predicates (type invariants + integer bit widths + frame cycle bound) ----
+
+abbrev pub EnvelopeValid : envelope-Envelope → Type 0
+EnvelopeValid e = (e.volume ≤ 15) × (e.divider ≤ 15) × (e.decay_level ≤ 15)
+
+abbrev pub SweepValid : sweep-Sweep → Bool → Type 0
+SweepValid s expect_ones =
+  (s.period ≤ 7) × (s.shift ≤ 7) × (s.divider ≤ 7) × (s.ones_complement ≡ expect_ones)
+
+abbrev pub PulseValid : pulse-Pulse → Bool → Type 0
+PulseValid p expect_ones =
+  (p.duty ≤ 3) × (p.duty_pos ≤ 7) × (p.timer_period ≤ 2047) × (p.timer_counter ≤ 2047)
+  × EnvelopeValid p.envelope
+  × SweepValid p.sweep expect_ones
+
+abbrev pub TriangleValid : triangle-Triangle → Type 0
+TriangleValid t =
+  (t.linear_reload_value ≤ 127) × (t.linear_counter ≤ 127)
+  × (t.timer_period ≤ 2047) × (t.timer_counter ≤ 2047) × (t.step ≤ 31)
+
+abbrev pub NoiseValid : noise-Noise → Bool → Type 0
+NoiseValid n expect_pal =
+  (n.pal ≡ expect_pal) × (n.period_index ≤ 15) × (n.timer_counter < 2 ^ 16) × (n.shift ≤ 32767)
+  × EnvelopeValid n.envelope
+
+abbrev pub DmcValid : dmc-Dmc → Bool → Type 0
+DmcValid d expect_pal =
+  (d.pal ≡ expect_pal) × (d.rate_index ≤ 15) × (d.timer_counter < 2 ^ 16)
+  × (d.output_level ≤ 127) × (d.sample_address < 2 ^ 16) × (d.sample_length < 2 ^ 16)
+  × (d.current_address < 2 ^ 16) × (d.bytes_remaining < 2 ^ 16) × (d.bits_remaining ≤ 8)
+
+abbrev pub FrameValid : frame-FrameCounter → Bool → Type 0
+FrameValid f expect_pal =
+  (f.pal ≡ expect_pal) × (f.cycle ≤ 41566) × (f.pending_delay ≤ 4)
+
+abbrev pub ApuValid : Apu → Type 0
+ApuValid a =
+  PulseValid a.pulse1 true
+  × PulseValid a.pulse2 false
+  × TriangleValid a.triangle
+  × NoiseValid a.noise a.pal
+  × DmcValid a.dmc a.pal
+  × FrameValid a.frame a.pal
+
+-- ---- Encoders ----
+
+abbrev pub encode_envelope : envelope-Envelope → List ℕ
+encode_envelope e =
+  encode_bool e.start
+  ++ encode_bool e.loop_flag
+  ++ encode_bool e.constant_volume
+  ++ encode_u8 e.volume
+  ++ encode_u8 e.divider
+  ++ encode_u8 e.decay_level
+
+abbrev pub encode_length : length-LengthCounter → List ℕ
+encode_length l =
+  encode_bool l.enabled
+  ++ encode_u8 l.counter
+  ++ encode_bool l.halt
+  ++ encode_bool l.halt_pending
+  ++ encode_u8 l.reload_pending
+  ++ encode_u8 l.prev_counter
+
+abbrev pub encode_sweep : sweep-Sweep → List ℕ
+encode_sweep s =
+  encode_bool s.enabled
+  ++ encode_u8 s.period
+  ++ encode_bool s.negate
+  ++ encode_u8 s.shift
+  ++ encode_u8 s.divider
+  ++ encode_bool s.reload
+  ++ encode_bool s.ones_complement
+
+abbrev pub encode_pulse : pulse-Pulse → List ℕ
+encode_pulse p =
+  encode_u8 p.duty
+  ++ encode_u8 p.duty_pos
+  ++ encode_u16 p.timer_period
+  ++ encode_u16 p.timer_counter
+  ++ encode_envelope p.envelope
+  ++ encode_sweep p.sweep
+  ++ encode_length p.length
+
+abbrev pub encode_triangle : triangle-Triangle → List ℕ
+encode_triangle t =
+  encode_bool t.control_flag
+  ++ encode_u8 t.linear_reload_value
+  ++ encode_u8 t.linear_counter
+  ++ encode_bool t.linear_reload_flag
+  ++ encode_u16 t.timer_period
+  ++ encode_u16 t.timer_counter
+  ++ encode_u8 t.step
+  ++ encode_length t.length
+
+abbrev pub encode_noise : noise-Noise → List ℕ
+encode_noise n =
+  encode_bool n.pal
+  ++ encode_bool n.mode
+  ++ encode_u8 n.period_index
+  ++ encode_u16 n.timer_counter
+  ++ encode_u16 n.shift
+  ++ encode_envelope n.envelope
+  ++ encode_length n.length
+
+abbrev pub encode_dmc : dmc-Dmc → List ℕ
+encode_dmc d =
+  encode_bool d.pal
+  ++ encode_bool d.irq_enable
+  ++ encode_bool d.irq_flag
+  ++ encode_bool d.loop_flag
+  ++ encode_u8 d.rate_index
+  ++ encode_u16 d.timer_counter
+  ++ encode_u8 d.output_level
+  ++ encode_u16 d.sample_address
+  ++ encode_u16 d.sample_length
+  ++ encode_u16 d.current_address
+  ++ encode_u16 d.bytes_remaining
+  ++ encode_option_u8 d.sample_buffer
+  ++ encode_u8 d.shift_register
+  ++ encode_u8 d.bits_remaining
+  ++ encode_bool d.silence
+
+abbrev pub encode_frame : frame-FrameCounter → List ℕ
+encode_frame f =
+  encode_bool f.pal
+  ++ encode_bool f.five_step
+  ++ encode_bool f.irq_inhibit
+  ++ encode_bool f.irq_flag
+  ++ encode_bool f.irq_clear_pending
+  ++ encode_u32 f.cycle
+  ++ encode_option_bool f.pending_mode
+  ++ encode_u8 f.pending_delay
+
+abbrev pub encode_apu : Apu → List ℕ
+encode_apu a =
+  encode_bool a.pal
+  ++ encode_bool a.odd_cycle
+  ++ encode_pulse a.pulse1
+  ++ encode_pulse a.pulse2
+  ++ encode_triangle a.triangle
+  ++ encode_noise a.noise
+  ++ encode_dmc a.dmc
+  ++ encode_frame a.frame
+
+abbrev pub encode_key : Apu → List ℕ
+encode_key = encode_apu
+
+-- ---- Decoders ----
+
+abbrev pub decode_envelope : List ℕ → Result (envelope-Envelope × List ℕ) state-ApuStateError
+decode_envelope =
+  decode_bind apu_get_bool λ start.
+  decode_bind apu_get_bool λ loop_flag.
+  decode_bind apu_get_bool λ constant_volume.
+  decode_bind apu_get_u8 λ volume.
+  decode_bind apu_get_u8 λ divider.
+  decode_bind apu_get_u8 λ decay_level rest.
+  cond (ltb 15 volume || ltb 15 divider || ltb 15 decay_level)
+    (Err InvalidValue)
+    (Ok (record { start = start; loop_flag = loop_flag; constant_volume = constant_volume;
+                  volume = volume; divider = divider; decay_level = decay_level }, rest))
+
+abbrev pub decode_length : List ℕ → Result (length-LengthCounter × List ℕ) state-ApuStateError
+decode_length =
+  decode_bind apu_get_bool λ enabled.
+  decode_bind apu_get_u8 λ counter.
+  decode_bind apu_get_bool λ halt.
+  decode_bind apu_get_bool λ halt_pending.
+  decode_bind apu_get_u8 λ reload_pending.
+  decode_bind apu_get_u8 λ prev_counter rest.
+  Ok (record { enabled = enabled; counter = counter; halt = halt;
+               halt_pending = halt_pending; reload_pending = reload_pending; prev_counter = prev_counter }, rest)
+
+abbrev pub bool_eq_b : Bool → Bool → Bool
+bool_eq_b false false = true
+bool_eq_b true true = true
+bool_eq_b _ _ = false
+
+abbrev pub decode_sweep : Bool → List ℕ → Result (sweep-Sweep × List ℕ) state-ApuStateError
+decode_sweep expect_ones =
+  decode_bind apu_get_bool λ enabled.
+  decode_bind apu_get_u8 λ period.
+  decode_bind apu_get_bool λ negate.
+  decode_bind apu_get_u8 λ shift.
+  decode_bind apu_get_u8 λ divider.
+  decode_bind apu_get_bool λ reload.
+  decode_bind apu_get_bool λ ones_complement rest.
+  cond (ltb 7 period || ltb 7 shift || ltb 7 divider || not (bool_eq_b ones_complement expect_ones))
+    (Err InvalidValue)
+    (Ok (record { enabled = enabled; period = period; negate = negate;
+                  shift = shift; divider = divider; reload = reload; ones_complement = ones_complement }, rest))
+
+abbrev pub decode_pulse : Bool → List ℕ → Result (pulse-Pulse × List ℕ) state-ApuStateError
+decode_pulse expect_ones =
+  decode_bind apu_get_u8 λ duty.
+  decode_bind apu_get_u8 λ duty_pos.
+  decode_bind apu_get_u16 λ timer_period.
+  decode_bind apu_get_u16 λ timer_counter.
+  cond (ltb 3 duty || ltb 7 duty_pos || ltb 2047 timer_period || ltb 2047 timer_counter)
+    (λ _. Err InvalidValue)
+    (decode_bind decode_envelope λ envelope.
+     decode_bind (decode_sweep expect_ones) λ sweep.
+     decode_bind decode_length λ length rest.
+     Ok (record { duty = duty; duty_pos = duty_pos; timer_period = timer_period;
+                  timer_counter = timer_counter; envelope = envelope; sweep = sweep; length = length }, rest))
+
+abbrev pub decode_triangle : List ℕ → Result (triangle-Triangle × List ℕ) state-ApuStateError
+decode_triangle =
+  decode_bind apu_get_bool λ control_flag.
+  decode_bind apu_get_u8 λ linear_reload_value.
+  decode_bind apu_get_u8 λ linear_counter.
+  decode_bind apu_get_bool λ linear_reload_flag.
+  decode_bind apu_get_u16 λ timer_period.
+  decode_bind apu_get_u16 λ timer_counter.
+  decode_bind apu_get_u8 λ step.
+  cond (ltb 127 linear_reload_value || ltb 127 linear_counter
+        || ltb 2047 timer_period || ltb 2047 timer_counter || ltb 31 step)
+    (λ _. Err InvalidValue)
+    (decode_bind decode_length λ length rest.
+     Ok (record { control_flag = control_flag; linear_reload_value = linear_reload_value;
+                  linear_counter = linear_counter; linear_reload_flag = linear_reload_flag;
+                  timer_period = timer_period; timer_counter = timer_counter; step = step; length = length }, rest))
+
+abbrev pub decode_noise : Bool → List ℕ → Result (noise-Noise × List ℕ) state-ApuStateError
+decode_noise expect_pal =
+  decode_bind apu_get_bool λ pal.
+  decode_bind apu_get_bool λ mode.
+  decode_bind apu_get_u8 λ period_index.
+  decode_bind apu_get_u16 λ timer_counter.
+  decode_bind apu_get_u16 λ shift.
+  cond (not (bool_eq_b pal expect_pal))
+    (λ _. Err RegionMismatch)
+    (cond (ltb 15 period_index || ltb 32767 shift)
+      (λ _. Err InvalidValue)
+      (decode_bind decode_envelope λ envelope.
+       decode_bind decode_length λ length rest.
+       Ok (record { pal = pal; mode = mode; period_index = period_index;
+                    timer_counter = timer_counter; shift = shift; envelope = envelope; length = length }, rest)))
+
+abbrev pub decode_dmc : Bool → List ℕ → Result (dmc-Dmc × List ℕ) state-ApuStateError
+decode_dmc expect_pal =
+  decode_bind apu_get_bool λ pal.
+  decode_bind apu_get_bool λ irq_enable.
+  decode_bind apu_get_bool λ irq_flag.
+  decode_bind apu_get_bool λ loop_flag.
+  decode_bind apu_get_u8 λ rate_index.
+  decode_bind apu_get_u16 λ timer_counter.
+  decode_bind apu_get_u8 λ output_level.
+  decode_bind apu_get_u16 λ sample_address.
+  decode_bind apu_get_u16 λ sample_length.
+  decode_bind apu_get_u16 λ current_address.
+  decode_bind apu_get_u16 λ bytes_remaining.
+  decode_bind apu_get_opt_u8 λ sample_buffer.
+  decode_bind apu_get_u8 λ shift_register.
+  decode_bind apu_get_u8 λ bits_remaining.
+  decode_bind apu_get_bool λ silence rest.
+  cond (not (bool_eq_b pal expect_pal))
+    (Err RegionMismatch)
+    (cond (ltb 15 rate_index || ltb 127 output_level || ltb 8 bits_remaining)
+      (Err InvalidValue)
+      (Ok (record {
+        pal = pal; irq_enable = irq_enable; irq_flag = irq_flag; loop_flag = loop_flag;
+        rate_index = rate_index; timer_counter = timer_counter; output_level = output_level;
+        sample_address = sample_address; sample_length = sample_length; current_address = current_address;
+        bytes_remaining = bytes_remaining; sample_buffer = sample_buffer;
+        shift_register = shift_register; bits_remaining = bits_remaining; silence = silence;
+      }, rest)))
+
+abbrev pub decode_frame : Bool → List ℕ → Result (frame-FrameCounter × List ℕ) state-ApuStateError
+decode_frame expect_pal =
+  decode_bind apu_get_bool λ pal.
+  decode_bind apu_get_bool λ five_step.
+  decode_bind apu_get_bool λ irq_inhibit.
+  decode_bind apu_get_bool λ irq_flag.
+  decode_bind apu_get_bool λ irq_clear_pending.
+  decode_bind apu_get_u32 λ cycle.
+  decode_bind apu_get_opt_bool λ pending_mode.
+  decode_bind apu_get_u8 λ pending_delay rest.
+  cond (not (bool_eq_b pal expect_pal))
+    (Err RegionMismatch)
+    (cond (ltb 41566 cycle || ltb 4 pending_delay)
+      (Err InvalidValue)
+      (Ok (record {
+        pal = pal; five_step = five_step; irq_inhibit = irq_inhibit; irq_flag = irq_flag;
+        irq_clear_pending = irq_clear_pending; cycle = cycle;
+        pending_mode = pending_mode; pending_delay = pending_delay;
+      }, rest)))
+
+abbrev pub decode_apu : Bool → List ℕ → Result (Apu × List ℕ) state-ApuStateError
+decode_apu expect_pal =
+  decode_bind apu_get_bool λ pal.
+  cond (not (bool_eq_b pal expect_pal))
+    (λ _. Err RegionMismatch)
+    (decode_bind apu_get_bool λ odd_cycle.
+     decode_bind (decode_pulse true) λ pulse1.
+     decode_bind (decode_pulse false) λ pulse2.
+     decode_bind decode_triangle λ triangle.
+     decode_bind (decode_noise expect_pal) λ noise.
+     decode_bind (decode_dmc expect_pal) λ dmc.
+     decode_bind (decode_frame expect_pal) λ frame rest.
+     Ok (record {
+       pal = pal; odd_cycle = odd_cycle;
+       pulse1 = pulse1; pulse2 = pulse2; triangle = triangle;
+       noise = noise; dmc = dmc; frame = frame;
+     }, rest))
