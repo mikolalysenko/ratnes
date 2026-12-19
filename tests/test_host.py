@@ -462,7 +462,7 @@ class HostTests(unittest.TestCase):
         bad_b64 = base64.b64encode(b"\x11" * 16).decode("ascii")
         fm2_bad = self.write(
             "bad_md5.fm2",
-            f"version 3\nromChecksum base64:{bad_b64}\nport0 1\nport1 0\nport2 0\n|0|........|||\n".encode(),
+            f"version 3\nromChecksum base64:{bad_b64}\nport0 1\nport1 0\nport2 0\n|0|........|||\n|0|........|||\n".encode(),
         )
         refused_fm2 = ratnes("run", rom_path, "--movie", fm2_bad)
         self.assertNotEqual(refused_fm2.returncode, 0)
@@ -473,11 +473,53 @@ class HostTests(unittest.TestCase):
         good_b64 = base64.b64encode(prg_chr_md5(rom_bytes)).decode("ascii")
         fm2_good = self.write(
             "good_md5.fm2",
-            f"version 3\nromChecksum base64:{good_b64}\nport0 1\nport1 0\nport2 0\n|0|........|||\n".encode(),
+            f"version 3\nromChecksum base64:{good_b64}\nport0 1\nport1 0\nport2 0\n|0|........|||\n|0|........|||\n".encode(),
         )
         ok_fm2 = ratnes("run", rom_path, "--movie", fm2_good)
         self.assertEqual(ok_fm2.returncode, 0, ok_fm2.stderr)
         self.assertNotIn(b"sync", ok_fm2.stdout.lower())
+
+    def test_fm2_playback_drops_lead_frame_and_reports_count(self):
+        rom_bytes = controller_log_rom()
+        rom_path = self.write("fm2pad.nes", rom_bytes)
+        b64 = base64.b64encode(prg_chr_md5(rom_bytes)).decode("ascii")
+        fm2_lines = [
+            "version 3",
+            f"romChecksum base64:{b64}",
+            "port0 1",
+            "port1 0",
+            "port2 0",
+            "|2|........|||",  # power-on lead frame: dropped
+            "|0|........|||",  # our frame 0
+            "|0|........|||",  # our frame 1
+            "|0|.......A|||",  # our frame 2 -> A
+            "|0|........|||",  # our frame 3 -> .
+            "|0|.......A|||",  # our frame 4 -> A
+        ]
+        fm2_path = self.write("fm2pad.fm2", ("\n".join(fm2_lines) + "\n").encode())
+        done = ratnes("run", rom_path, "--movie", fm2_path, "--screen", "--time")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.decode().splitlines()
+        self.assertEqual(lines[0][:3], "A.A")
+        kv = parse_kv("\n".join(lines[30:]).encode())
+        self.assertEqual(kv["frames"], "5")
+
+    def test_peek_ram_and_refusals(self):
+        code = bytearray()
+        code.extend((0xA9, 0x02, 0x8D, 0x70, 0x07))  # STA $0770
+        code.extend((0xA9, 0x07, 0x8D, 0x5F, 0x07))  # STA $075F
+        code.extend((0xA9, 0xAB, 0x85, 0x10))        # STA $10
+        spin(code)
+        rom_path = self.write("peek.nes", make_rom(code))
+        done = ratnes("run", rom_path, "--cycles", 200, "--peek", "0770,075f,0010")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            done.stdout.decode(),
+            "peek 0770=02\npeek 075F=07\npeek 0010=AB\n",
+        )
+        for bad in ("0800", "FFFF", "0770,0800", "", "zzzz", "0770,"):
+            d = ratnes("run", rom_path, "--cycles", 10, "--peek", bad)
+            self.assertNotEqual(d.returncode, 0, f"--peek {bad!r} should be refused")
 
     def test_lag_frames_and_exact_time(self):
         idle_rom = self.write("idle.nes", make_rom(b"\x4C\x00\x80"))
