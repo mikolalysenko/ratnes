@@ -1,0 +1,145 @@
+-- Top-level `Cart` transition semantics across all supported boards.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use ciram_index, read_chr, write_chr
+from Rattle.cart.specs.Boards use
+    axrom_arrangement, axrom_cpu_read, axrom_cpu_write_board, axrom_cpu_write_ram,
+    cnrom_cpu_read, cnrom_cpu_write_board, cnrom_cpu_write_ram,
+    mmc1_arrangement, mmc1_cpu_clock, mmc1_cpu_read, mmc1_cpu_write_board, mmc1_cpu_write_ram,
+    mmc1_ppu_read_chr, mmc1_ppu_write_chr,
+    mmc3_arrangement, mmc3_cpu_clock, mmc3_cpu_read, mmc3_cpu_write_board, mmc3_cpu_write_ram,
+    mmc3_irq, mmc3_ppu_addr, mmc3_ppu_read_chr, mmc3_ppu_write_chr,
+    nrom_cpu_read, nrom_cpu_write,
+    uxrom_cpu_read, uxrom_cpu_write_board, uxrom_cpu_write_ram
+from Rattle.cart.types use
+    Board, Cart, Mirroring, board-Arrangement as Arrangement
+from RattleGenerated.Prelude use
+    Bool, List, Option, bit_and, cond, false, leb, length, ltb, ◌&&◌
+from native.List use get_or, set
+
+-- Current nametable arrangement driven by the cartridge.
+abbrev pub cart_arrangement : Cart → Arrangement
+cart_arrangement c =
+    elim c.rom.header.mirroring [
+        Mirroring.FourScreen ↦ Arrangement.FourScreen
+        | Mirroring.Horizontal ↦ elim c.board [
+            Board.Mmc1 b ↦ mmc1_arrangement b
+            | Board.Mmc3 b ↦ mmc3_arrangement b
+            | Board.Axrom b ↦ axrom_arrangement b
+            | _ ↦ Arrangement.Horizontal
+        ]
+        | Mirroring.Vertical ↦ elim c.board [
+            Board.Mmc1 b ↦ mmc1_arrangement b
+            | Board.Mmc3 b ↦ mmc3_arrangement b
+            | Board.Axrom b ↦ axrom_arrangement b
+            | _ ↦ Arrangement.Vertical
+        ]
+    ]
+
+-- Whether the cartridge is currently asserting the IRQ line.
+abbrev pub cart_irq : Cart → Bool
+cart_irq c =
+    elim c.board [
+        Board.Mmc3 b ↦ mmc3_irq b
+        | _ ↦ false
+    ]
+
+-- State transition for one CPU cycle (M2 edge).
+abbrev pub cart_cpu_clock : Cart → Cart
+cart_cpu_clock c =
+    let next_board : Board = elim c.board [
+        Board.Mmc1 b ↦ Board.Mmc1 (mmc1_cpu_clock b)
+        | Board.Mmc3 b ↦ Board.Mmc3 (mmc3_cpu_clock b)
+        | other ↦ other
+    ] in
+    record c { board = next_board }
+
+-- State transition when the PPU address bus changes to `addr`.
+abbrev pub cart_ppu_addr : Cart → (addr : ℕ) → Cart
+cart_ppu_addr c addr =
+    let next_board : Board = elim c.board [
+        Board.Mmc3 b ↦ Board.Mmc3 (mmc3_ppu_addr b addr)
+        | other ↦ other
+    ] in
+    record c { board = next_board }
+
+-- Byte returned by a CPU read at `addr` ($4020-$FFFF), or `None` for open bus.
+abbrev pub cart_cpu_read : Cart → (addr : ℕ) → Option ℕ
+cart_cpu_read c addr =
+    elim c.board [
+        Board.Nrom ↦ nrom_cpu_read c.rom.prg c.prg_ram addr
+        | Board.Mmc1 b ↦ mmc1_cpu_read b c.rom.prg c.prg_ram addr
+        | Board.Uxrom b ↦ uxrom_cpu_read b c.rom.prg c.prg_ram addr
+        | Board.Cnrom b ↦ cnrom_cpu_read b c.rom.prg c.prg_ram addr
+        | Board.Mmc3 b ↦ mmc3_cpu_read b c.rom.prg c.prg_ram addr
+        | Board.Axrom b ↦ axrom_cpu_read b c.rom.prg c.prg_ram addr
+    ]
+
+-- Cartridge state after a CPU write of `data` to `addr` ($4020-$FFFF).
+abbrev pub cart_cpu_write : Cart → (addr byte : ℕ) → Cart
+cart_cpu_write c addr byte =
+    elim c.board [
+        Board.Nrom ↦ record c { prg_ram = nrom_cpu_write c.prg_ram addr byte }
+        | Board.Mmc1 b ↦ record c {
+            board = Board.Mmc1 (mmc1_cpu_write_board b addr byte);
+            prg_ram = mmc1_cpu_write_ram b c.prg_ram addr byte;
+        }
+        | Board.Uxrom b ↦ record c {
+            board = Board.Uxrom (uxrom_cpu_write_board b c.rom.prg c.prg_ram addr byte);
+            prg_ram = uxrom_cpu_write_ram b c.prg_ram addr byte;
+        }
+        | Board.Cnrom b ↦ record c {
+            board = Board.Cnrom (cnrom_cpu_write_board b c.rom.prg c.prg_ram addr byte);
+            prg_ram = cnrom_cpu_write_ram b c.prg_ram addr byte;
+        }
+        | Board.Mmc3 b ↦ record c {
+            board = Board.Mmc3 (mmc3_cpu_write_board b addr byte);
+            prg_ram = mmc3_cpu_write_ram b c.prg_ram addr byte;
+        }
+        | Board.Axrom b ↦ record c {
+            board = Board.Axrom (axrom_cpu_write_board b c.rom.prg c.prg_ram addr byte);
+            prg_ram = axrom_cpu_write_ram b c.prg_ram addr byte;
+        }
+    ]
+
+-- Byte returned by a PPU read at `addr` (masked to $0000-$3FFF).
+abbrev pub cart_ppu_read_val : Cart → (addr : ℕ) → (ciram : List ℕ) → ℕ
+cart_ppu_read_val c addr ciram =
+    let masked = bit_and addr 16383 in
+    cond (ltb masked 8192)
+        (elim c.board [
+            Board.Mmc1 b ↦ mmc1_ppu_read_chr b c.rom.chr c.chr_ram masked
+            | Board.Cnrom b ↦ read_chr c.rom.chr c.chr_ram 8192 b.bank masked
+            | Board.Mmc3 b ↦ mmc3_ppu_read_chr b c.rom.chr c.chr_ram masked
+            | _ ↦ read_chr c.rom.chr c.chr_ram 8192 0 masked
+        ])
+        (cond (elim c.rom.header.mirroring [ Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false ])
+            (get_or c.vram (bit_and masked 4095) 0)
+            (get_or ciram (ciram_index (cart_arrangement c) masked) 0))
+
+-- Cartridge state after a PPU write of `data` to `addr` (masked to $0000-$3FFF).
+abbrev pub cart_ppu_write_cart : Cart → (addr byte : ℕ) → Cart
+cart_ppu_write_cart c addr byte =
+    let masked = bit_and addr 16383 in
+    let clocked = cart_ppu_addr c masked in
+    cond (ltb masked 8192)
+        (let next_chr_ram : List ℕ = elim clocked.board [
+            Board.Mmc1 b ↦ mmc1_ppu_write_chr b clocked.rom.chr clocked.chr_ram masked byte
+            | Board.Cnrom b ↦ write_chr clocked.rom.chr clocked.chr_ram 8192 b.bank masked byte
+            | Board.Mmc3 b ↦ mmc3_ppu_write_chr b clocked.rom.chr clocked.chr_ram masked byte
+            | _ ↦ write_chr clocked.rom.chr clocked.chr_ram 8192 0 masked byte
+        ] in
+        record clocked { chr_ram = next_chr_ram })
+        (cond (elim clocked.rom.header.mirroring [ Mirroring.FourScreen ↦ leb 4096 (length clocked.vram) | _ ↦ false ])
+            (record clocked { vram = set clocked.vram (bit_and masked 4095) byte })
+            clocked)
+
+-- Console CIRAM state after a PPU write of `data` to `addr`.
+abbrev pub cart_ppu_write_ciram : Cart → (addr byte : ℕ) → (ciram : List ℕ) → List ℕ
+cart_ppu_write_ciram c addr byte ciram =
+    let masked = bit_and addr 16383 in
+    cond (ltb masked 8192)
+        ciram
+        (cond (elim c.rom.header.mirroring [ Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false ])
+            ciram
+            (set ciram (ciram_index (cart_arrangement c) masked) byte))

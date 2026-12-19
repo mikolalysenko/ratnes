@@ -1,0 +1,196 @@
+# Cartridge Formal Semantics (`crates/cart`)
+
+This document describes the formal specification of `crates/cart` in `crates/cart/specs/`, how
+the Rattle implementation is proved to compute it, the example theorems proved over the
+specification, and a recipe for doing the same on the next crate.
+
+## What is specified
+
+All specification files are AnTT modules under `crates/cart/specs/`, re-exported through
+`crates/cart/specs/Lib.antt` so `.rt` contracts can refer to every definition as `specs.NAME`.
+Bazel picks up `specs/**/*.antt` automatically via `rattle_library` — no `BUILD.bazel` changes
+were needed.
+
+| File | Contents | NESdev sources |
+|---|---|---|
+| `crates/cart/specs/Addressing.antt` | `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index` | Mirroring, CPU memory map, PPU memory map |
+| `crates/cart/specs/Boards.antt` | NROM (mapper 0), UxROM (mapper 2), CNROM (mapper 3), AxROM (mapper 7), MMC1 (mapper 1), MMC3 (mapper 4) | NROM, UxROM, CNROM, AxROM, MMC1, MMC3, NES 2.0 submappers |
+| `crates/cart/specs/Ines.antt` | `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines_header`, `parse_nes2_header`, `parse_rom`, `declared_sizes` | iNES, NES 2.0 |
+| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_cpu_read`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram` | All of the above |
+| `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` | NROM, Mirroring, iNES, NES 2.0 |
+| `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions | — |
+
+### Coverage
+
+- **Total functions in `crates/cart`**: 69 (`#![total]`, 0 `#[partial]`)
+- **With semantic `ensures` clauses tied to `specs.*`**: **54**
+  - `crates/cart/src/board.rt`: 8 / 9 (`bank_offset`, `last_bank`, `second_last_bank`,
+    `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`)
+  - `crates/cart/src/board/nrom.rt`: 2 / 2
+  - `crates/cart/src/board/uxrom.rt`: 3 / 3
+  - `crates/cart/src/board/cnrom.rt`: 3 / 3
+  - `crates/cart/src/board/axrom.rt`: 4 / 4
+  - `crates/cart/src/board/mmc1.rt`: 8 / 8
+  - `crates/cart/src/board/mmc3.rt`: 12 / 12
+  - `crates/cart/src/ines.rt`: 6 / 6
+  - `crates/cart/src/lib.rt`: 8 / 9 (`cpu_read`, `cpu_write`, `ppu_read`, `ppu_write`,
+    `ppu_addr`, `cpu_clock`, `irq`, `arrangement`)
+- **Without a semantic `ensures` clause**: **15**
+  - `crates/cart/src/board.rt:name` (human-readable mapper name string)
+  - `crates/cart/src/lib.rt:new` (allocates RAM vectors and copies the optional trainer in a
+    `for` loop; `Cart::new` stays proved total)
+  - `crates/cart/src/state.rt` (13 canonical serialization/deserialization helpers; they stay
+    proved total with bounds-preservation contracts)
+
+### Hardware notes and differences from literal code
+
+- **`ciram_index` is written by nametable page**, not by copying the code's bit-mask formula.
+  For `nt = (addr / 1024) % 4` and `within = addr % 1024`, the spec directly encodes which
+  1 KiB CIRAM page each of the four nametables maps to; `board-ciram_index-returns-clause-sem`
+  in `crates/cart/proofs/Lib.antt` proves that `((offset >> 1) & 0x400) | (offset & 0x3FF)`,
+  `offset & 0x7FF`, `offset & 0x3FF`, and `0x400 | (offset & 0x3FF)` compute the exact same
+  mapping.
+- **Mirroring terminology**: `Mirroring` and `board::Arrangement` in `crates/cart` follow iNES
+  **mirroring** names rather than "arrangement" names:
+  - `Horizontal` (horizontal mirroring / vertical arrangement, CIRAM A10 = PPU A11, iNES
+    `flags6 & 1 == 0`): `$2000` and `$2400` share page 0; `$2800` and `$2C00` share page 1.
+  - `Vertical` (vertical mirroring / horizontal arrangement, CIRAM A10 = PPU A10, iNES
+    `flags6 & 1 == 1`): `$2000` and `$2800` share page 0; `$2400` and `$2C00` share page 1.
+- **`bank_offset` and powers of two**: `board::bank_offset`'s `requires` checks only
+  `(0 < len) × (0 < bank_size)` and does not require `bank_size` to be a power of two (though
+  all callers pass 1024, 4096, 8192, 16384, or 32768). Rather than strengthening a `pub`
+  function's precondition, `specs.bank_offset` uses `bit_and addr (bank_size - 1)` and
+  `BankOffsetPow2` in `specs/Theorems.antt` proves that this equals `addr % bank_size` whenever
+  `0 < bank_size` and `bit_and bank_size (bank_size - 1) ≡ 0`.
+- **Single code rewrite for provability**: In `crates/cart/src/lib.rt` (`ppu_read`, `ppu_write`,
+  `arrangement`), `self.rom.header.mirroring == Mirroring::FourScreen` was replaced with an
+  equivalent `match self.rom.header.mirroring { Mirroring::FourScreen => true, _ => false }`
+  because the derived `PartialEq::eq` impl exposes no `ensures` clause to callers. Behaviour is
+  identical on every input.
+- **Target width**: `ines.rt` runs under `#![targets("x86_64-linux")]`, so `specs/Ines.antt`
+  uses `limit = 2 ^ 64` for `checked_add` and `nes2_rom_size` overflow checks.
+- **No axioms, no `#[partial]`, no `BUILD.bazel` changes.**
+
+## How functions are tied to the specification
+
+Each specified function carries named `ensures` clauses relating its return value and/or
+mutated references to the corresponding `specs.*` definition:
+
+```rust
+pub fn cpu_read(prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+    ensures sem { result ≡ specs.nrom_cpu_read prg.now prg_ram.now addr }
+```
+
+For methods that mutate both board state and RAM (or CIRAM), both post-states are tied:
+
+```rust
+pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+    ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
+    ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram self.old prg_ram.old addr «data» }
+```
+
+`data` is a reserved keyword in AnTT, so parameters named `data` are written `«data»` in `.rt`
+clauses and named `byte` in `.antt` files.
+
+## Theorems stated in `specs/` and proved in `proofs/`
+
+All theorems are declared as `abbrev pub` types in `crates/cart/specs/Theorems.antt` and
+proved in `crates/cart/proofs/Theorems.antt` (re-exported via `pub mod Theorems` in
+`crates/cart/proofs/Lib.antt` so the build always checks them):
+
+1. **NROM immutability** (over any finite sequence `ops : List Access` of `CpuRead`,
+   `CpuWrite`, `PpuRead`, `PpuWrite`, `PpuAddr`, `CpuClock`):
+   - `NromRomStateInvariant`: `(run_accesses c ops).board ≡ Board.Nrom` and
+     `(run_accesses c ops).rom ≡ c.rom`.
+   - `NromCpuRomInvariant`: for `32768 ≤ addr`,
+     `cart_cpu_read (run_accesses c ops) addr ≡ cart_cpu_read c addr`.
+   - `NromPpuChrRomInvariant`: for `0 < length c.rom.chr`, `bit_and addr 16383 < 8192`, and
+     any `ciram1 ciram2`,
+     `cart_ppu_read_val (run_accesses c ops) addr ciram1 ≡ cart_ppu_read_val c addr ciram2`.
+2. **`ciram_index` mirroring**:
+   - `CiramHorizontalMirroring`: for `off < 1024`, `$2000+off` and `$2400+off` both equal
+     `off`; `$2800+off` and `$2C00+off` both equal `1024 + off`.
+   - `CiramVerticalMirroring`: for `off < 1024`, `$2000+off` and `$2800+off` both equal `off`;
+     `$2400+off` and `$2C00+off` both equal `1024 + off`.
+   - `CiramUpperMirroring`: for every `arr : Arrangement` and `off < 3840`,
+     `ciram_index arr (12288 + off) ≡ ciram_index arr (8192 + off)` (`$3000-$3EFF` mirrors
+     `$2000-$2EFF`).
+3. **Header / ROM size consistency**:
+   - `ParseSizesMatch`: if `parse_rom image ≡ Ok rom`, then
+     `declared_sizes image ≡ Ok (length rom.trainer, length rom.prg, length rom.chr)` and
+     `0 < length rom.prg`.
+4. **Power-of-two bank masking**:
+   - `BankOffsetPow2`: when `0 < bank_size` and `bit_and bank_size (bank_size - 1) ≡ 0`,
+     `bank_offset len bank_size bank addr` computes the offset with `addr % bank_size`.
+
+## Recipe for the next crate
+
+### What went through automatically with `auto`
+
+With `pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic` in `proofs/Lib.antt`
+and `abbrev pub` on every definition in `specs/`, **42+ of the 54 semantic contracts proved
+with zero hand proofs**, including:
+
+- All of `nrom.rt`, `uxrom.rt`, `cnrom.rt`, `axrom.rt`, `mmc1.rt`
+- All of `mmc3.rt` except `Mmc3::new`
+- `Cart::cpu_read`, `Cart::cpu_write`, `Cart::ppu_addr`, `Cart::ppu_clock`, `Cart::irq`,
+  `Cart::arrangement`, and `Cart::ppu_write`
+- `board::{bank_offset, last_bank, second_last_bank, read_prg_ram, write_prg_ram, write_chr}`
+  and `ines::parse_mirroring`
+
+### Shapes that needed hand proofs
+
+Only **7 functions** needed explicit answers in `crates/cart/proofs/Lib.antt` (plus the 2
+pre-existing totality goals):
+
+1. **Array literal vs `replicate`**: `[0u8; 8]` in `Mmc3::new` lowers to `replicate 8 0`, so
+   `board-mmc3-impl-Mmc3-new-returns-clause-sem` imports `replicate` from `native.List` and
+   closes with `unfolding replicate` + `refl`.
+2. **`get_elem?` vs `get_or`**: Indexing `xs[i]` gives `get_elem? xs i ≡ Some v`, while specs
+   using `get_or xs i 0` need a 3-line helper using `native.List.get_elem?-eq-get_or`.
+3. **`slice::to_vec`**: Use `equal_clones` from `Rattle.core.specs.Lemmas.Traits.Clone` to turn
+   `AreClones Equal xs ys` into `ys ≡ xs`.
+4. **Shift/multiply truncation inside `usize` or `u16`**: `(64 * 2 ^ nibble) % 2 ^ 64`,
+   `(1 * 2 ^ exp) % 2 ^ 64`, `(msb * 256) % 2 ^ 64`, and `((byte8 & 15) * 256) % 65536` drop
+   their `%` via `native.Nat.mod-eq_of_lt` + `native.Bits.{two-pow-le-two-pow, two-pow-lt-two-pow}`.
+5. **Independent bit-math spec (`ciram_index`)**: Proved via `bit_and-two-pow-sub-one`,
+   `bit_and-two-pow`, `bit_and-eq-zero`, `bit_and-zero`, `bit_and_comm`, `bit_or-eq-add`, and
+   `test_bit_def`.
+6. **Derived `PartialEq` on enums**: `x == Variant` produces an opaque call with no `ensures`.
+   Replacing it with `match x { Variant => true, _ => false }` lets `auto` prove the callers
+   directly.
+7. **Theorems using `specs.*` definitions**: Keep theorem statements in `specs/Theorems.antt`
+   and their proofs in `proofs/Theorems.antt`, imported by `pub mod Theorems` in
+   `proofs/Lib.antt` (otherwise AnTT skips the file).
+
+### AnTT gotchas that cost round trips
+
+- `data` is reserved in AnTT: rename binders to `byte` in `.antt` and write `«data»` in `.rt`
+  `ensures` clauses.
+- `get_or` takes `(list, index, default)`, **not** `(default, list, index)`.
+- `let x = elim ...` requires a type annotation (`let x : T = elim ...`).
+- `let` uses `=`, never `:=` (a single `:=` aborts parsing the whole file and hides all other
+  errors).
+- `replicate` lives in `native.List`, not `RattleGenerated.Prelude`.
+- `×` is built in; do not import `◌×◌`.
+- Implicit binders in a signature come **after** the colon: `f : {A : Type 0} → ...`, not
+  `f {A : Type 0} : ...`.
+- Under `rw p (...)`, AnTT checks the argument before rewriting the goal, so `_` arguments
+  often fail to infer; pass explicit `let` bindings or use `grind`.
+- `rw` does not always unfold `ciram_index` or `let`-bound `cond` terms; `grind` with the
+  branch hypotheses does.
+- For `x ≡ y` across `lhs` and `rhs`, build an explicit `mid` step and chain `lhs ∙ mid ∙ sym rhs`
+  rather than calling `rw` on `sym rhs`.
+- `mod-eq_of_lt (omega p)` leaves `{m}` undetermined; hoist the bound into a typed `let`.
+- `tuple1 ≡ tuple2` requires prefix notation `◌≡◌ {A = T1 × T2 × T3} tuple1 tuple2`.
+- `check_bound` on `[u8; 2048]` gives `i < 2048`; combine with `known.ranges.ciram-length`
+  via `omega` when a lemma expects `i < length ciram.now`.
+
+## Cost and verification
+
+- Hosted proof iterations: **11 runs** of `tools/prove.sh` (~3m20s–3m58s each for proof-only
+  runs, **6m01s** for the final `--test` run).
+- Final verification:
+  - Command: `RATNES_PROVE_LINES=2000 tools/prove.sh --test sem-cart`
+  - Result: `proved and tested: every goal and every test of try/sem-cart at ab61f6ba60f8f5bdd5ad08224fcccaee05e3f2e6`
+  - Exit code: `0`
