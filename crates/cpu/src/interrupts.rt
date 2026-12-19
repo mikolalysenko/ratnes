@@ -1,0 +1,164 @@
+//! Interrupt detectors, polling, and the 7-cycle interrupt / BRK / RESET / JAM sequences.
+//!
+//! Reference: https://www.nesdev.org/wiki/CPU_interrupts
+//! Reference: https://www.nesdev.org/wiki/CPU_power_up_state
+//! Reference: https://www.nesdev.org/6502_cpu.txt
+#![dialect(Rust)]
+
+use crate::ops::{FLAG_B, FLAG_I, FLAG_U};
+use crate::{Cpu, IntKind, Lines, Phase, Pins};
+
+/// Updates the NMI edge detector and IRQ level detector from the lines sampled
+/// at the end of a completed cycle.
+/// https://www.nesdev.org/wiki/CPU_interrupts
+pub fn sample_lines(cpu: &mut Cpu, lines: Lines) {
+    if lines.nmi && !cpu.nmi_prev {
+        cpu.nmi_pending = true;
+    }
+    cpu.nmi_prev = lines.nmi;
+    cpu.irq_line = lines.irq;
+}
+
+/// Polls the interrupt detectors, overwriting the polled decision.
+pub fn poll(cpu: &mut Cpu) {
+    cpu.run_nmi = cpu.nmi_pending;
+    cpu.run_irq = cpu.irq_line && (cpu.p & FLAG_I) == 0;
+}
+
+/// Polls the interrupt detectors, OR-ing into the previous decision (used on
+/// the second polling point of a page-crossing taken branch).
+pub fn poll_or(cpu: &mut Cpu) {
+    if cpu.nmi_pending {
+        cpu.run_nmi = true;
+    }
+    if cpu.irq_line && (cpu.p & FLAG_I) == 0 {
+        cpu.run_irq = true;
+    }
+}
+
+/// Ends an instruction: starts a pending NMI/IRQ sequence if polled, otherwise
+/// moves to `Phase::Fetch`.
+pub fn finish_instruction(cpu: &mut Cpu) {
+    let take_nmi = cpu.run_nmi;
+    let take_irq = cpu.run_irq;
+    cpu.run_nmi = false;
+    cpu.run_irq = false;
+    cpu.step = 0;
+    if take_nmi {
+        cpu.nmi_pending = false;
+        cpu.phase = Phase::Interrupt;
+        cpu.int_kind = IntKind::Nmi;
+        cpu.vec_nmi = true;
+    } else if take_irq {
+        cpu.phase = Phase::Interrupt;
+        cpu.int_kind = IntKind::Irq;
+        cpu.vec_nmi = false;
+    } else {
+        cpu.phase = Phase::Fetch;
+    }
+}
+
+fn vector_low(cpu: &Cpu) -> u16 {
+    match cpu.int_kind {
+        IntKind::Reset => 0xFFFC,
+        _ => {
+            if cpu.vec_nmi {
+                0xFFFA
+            } else {
+                0xFFFE
+            }
+        }
+    }
+}
+
+/// Bus access driven during a cycle of `Phase::Interrupt` (BRK/IRQ/NMI/RESET).
+pub fn int_pins(cpu: &Cpu) -> Pins {
+    let sp = 0x0100u16 | (cpu.s as u16);
+    let is_reset = cpu.int_kind == IntKind::Reset;
+    match cpu.step {
+        0 => Pins { addr: cpu.pc, data: 0, write: false },
+        1 => Pins { addr: cpu.pc, data: 0, write: false },
+        2 => Pins { addr: sp, data: (cpu.pc >> 8) as u8, write: !is_reset },
+        3 => Pins { addr: sp, data: (cpu.pc & 0xFF) as u8, write: !is_reset },
+        4 => {
+            let b = if cpu.int_kind == IntKind::Brk { FLAG_B } else { 0 };
+            Pins { addr: sp, data: (cpu.p & !FLAG_B) | FLAG_U | b, write: !is_reset }
+        }
+        5 => Pins { addr: vector_low(cpu), data: 0, write: false },
+        _ => Pins { addr: vector_low(cpu).wrapping_add(1), data: 0, write: false },
+    }
+}
+
+/// Advances one cycle of `Phase::Interrupt`. `lines` has already been sampled
+/// at the end of the cycle for steps where hijacking can occur.
+pub fn int_clock(cpu: &mut Cpu, data: u8, lines: Lines) {
+    match cpu.step {
+        0 => {
+            sample_lines(cpu, lines);
+            cpu.step = 1;
+        }
+        1 => {
+            // Only BRK increments PC on cycle 2; IRQ/NMI/RESET suppress it.
+            if cpu.int_kind == IntKind::Brk {
+                cpu.pc = cpu.pc.wrapping_add(1);
+            }
+            sample_lines(cpu, lines);
+            cpu.step = 2;
+        }
+        2 => {
+            cpu.s = cpu.s.wrapping_sub(1);
+            sample_lines(cpu, lines);
+            cpu.step = 3;
+        }
+        3 => {
+            cpu.s = cpu.s.wrapping_sub(1);
+            sample_lines(cpu, lines);
+            // Interrupt hijacking check happens after pushing PCL and before
+            // pushing P (cycle 5). RESET cannot be hijacked.
+            if cpu.int_kind != IntKind::Reset && cpu.nmi_pending {
+                cpu.vec_nmi = true;
+                cpu.nmi_pending = false;
+            }
+            cpu.step = 4;
+        }
+        4 => {
+            cpu.s = cpu.s.wrapping_sub(1);
+            sample_lines(cpu, lines);
+            cpu.step = 5;
+        }
+        5 => {
+            cpu.addr_lo = data;
+            cpu.p |= FLAG_I;
+            sample_lines(cpu, lines);
+            cpu.step = 6;
+        }
+        _ => {
+            cpu.pc = ((data as u16) << 8) | (cpu.addr_lo as u16);
+            sample_lines(cpu, lines);
+            cpu.run_nmi = false;
+            cpu.run_irq = false;
+            cpu.step = 0;
+            cpu.phase = Phase::Fetch;
+        }
+    }
+}
+
+/// Bus access driven while halted by a JAM (KIL/STP) opcode.
+/// Observed in SingleStepTests (e.g. 02.json): pc, pc+1, $FFFF, $FFFE, $FFFE, $FFFF...
+pub fn jam_pins(cpu: &Cpu) -> Pins {
+    let addr = match cpu.step {
+        1 => cpu.pc,
+        3 => 0xFFFE,
+        4 => 0xFFFE,
+        _ => 0xFFFF,
+    };
+    Pins { addr, data: 0, write: false }
+}
+
+/// Advances one cycle while halted by a JAM opcode. Only RESET exits it.
+pub fn jam_clock(cpu: &mut Cpu, lines: Lines) {
+    sample_lines(cpu, lines);
+    if cpu.step < 5 {
+        cpu.step += 1;
+    }
+}
