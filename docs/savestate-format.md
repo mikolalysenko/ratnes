@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`3`** (`nes::FORMAT_VERSION`).
+Format version: **`5`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `5`: added `sprite0_hit_pending` and `sprite_overflow_pending` in `PPU\0`.
 - Version `4`: added `internal_bus`, `ports.out_strobe`, `ports.oe`,
   `dma.dmc_enable_delay`, `dma.dmc_disable_delay`, `dma.dmc_reload_after_load`,
   and `DmcPhase::Abort` (`6`) in `CONS`; added `rdy_dropped` in `CPU\0`; added
@@ -36,8 +37,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `4` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `4` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `5` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `5` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -128,7 +129,7 @@ Owner: `crates/ppu/src/state.rt`.
 6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`
 7. `warmup_enabled`: `bool`
 8. Registers: `ctrl`, `mask`, `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `io_latch`, `latch_age` (`[u64; 8]`)
-9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
+9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)
 11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `eval_n` (`< 64`), `eval_m` (`<= 3`), `eval_found` (`<= 8`), `eval_copying` (`<= 3`), `eval_overflow_check` (`bool`), `eval_overflow_skip` (`<= 3`), `eval_done` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`)
 
