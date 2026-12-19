@@ -1,0 +1,140 @@
+//! Background tile fetch pipeline and 16-bit shift registers.
+//!
+//! References:
+//! - https://www.nesdev.org/wiki/PPU_rendering
+//! - https://www.nesdev.org/wiki/PPU_scrolling
+#![dialect(Rust)]
+
+use cart::Cart;
+
+use super::timing;
+use super::Ppu;
+
+/// Holds the latches and 16-bit shifters for the two prefetched background tiles.
+pub struct BgState {
+    pub latch_nt: u8,
+    pub latch_at: u8,
+    pub latch_lo: u8,
+    pub latch_hi: u8,
+    pub shift_pat_lo: u16,
+    pub shift_pat_hi: u16,
+    pub shift_at_lo: u16,
+    pub shift_at_hi: u16,
+}
+
+impl BgState {
+    pub fn new() -> BgState {
+        BgState {
+            latch_nt: 0,
+            latch_at: 0,
+            latch_lo: 0,
+            latch_hi: 0,
+            shift_pat_lo: 0,
+            shift_pat_hi: 0,
+            shift_at_lo: 0,
+            shift_at_hi: 0,
+        }
+    }
+}
+
+/// Shifts all four background shift registers left by one pixel.
+pub fn shift(ppu: &mut Ppu) {
+    ppu.bg.shift_pat_lo <<= 1;
+    ppu.bg.shift_pat_hi <<= 1;
+    ppu.bg.shift_at_lo <<= 1;
+    ppu.bg.shift_at_hi <<= 1;
+}
+
+/// Loads the just-fetched tile latches into the low 8 bits of the shifters.
+pub fn load_shifters(ppu: &mut Ppu) {
+    ppu.bg.shift_pat_lo = (ppu.bg.shift_pat_lo & 0xFF00) | (ppu.bg.latch_lo as u16);
+    ppu.bg.shift_pat_hi = (ppu.bg.shift_pat_hi & 0xFF00) | (ppu.bg.latch_hi as u16);
+    let at_lo: u16 = if ppu.bg.latch_at & 0x01 != 0 { 0x00FF } else { 0x0000 };
+    let at_hi: u16 = if ppu.bg.latch_at & 0x02 != 0 { 0x00FF } else { 0x0000 };
+    ppu.bg.shift_at_lo = (ppu.bg.shift_at_lo & 0xFF00) | at_lo;
+    ppu.bg.shift_at_hi = (ppu.bg.shift_at_hi & 0xFF00) | at_hi;
+}
+
+/// Runs one step of the 8-dot background fetch cycle (dots 1..=256 and 321..=336).
+pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart) {
+    match dot & 7 {
+        1 => {
+            let addr = nt_addr(ppu.v);
+            cart.ppu_addr(addr);
+        }
+        2 => {
+            let addr = nt_addr(ppu.v);
+            ppu.bg.latch_nt = cart.ppu_read(addr, &ppu.ciram);
+        }
+        3 => {
+            let addr = at_addr(ppu.v);
+            cart.ppu_addr(addr);
+        }
+        4 => {
+            let addr = at_addr(ppu.v);
+            let byte = cart.ppu_read(addr, &ppu.ciram);
+            let shift = ((ppu.v >> 4) & 4) | (ppu.v & 2);
+            ppu.bg.latch_at = (byte >> shift) & 0x03;
+        }
+        5 => {
+            let addr = pt_addr(ppu);
+            cart.ppu_addr(addr);
+        }
+        6 => {
+            let addr = pt_addr(ppu);
+            ppu.bg.latch_lo = cart.ppu_read(addr, &ppu.ciram);
+        }
+        7 => {
+            let addr = pt_addr(ppu).wrapping_add(8) & 0x3FFF;
+            cart.ppu_addr(addr);
+        }
+        0 => {
+            let addr = pt_addr(ppu).wrapping_add(8) & 0x3FFF;
+            ppu.bg.latch_hi = cart.ppu_read(addr, &ppu.ciram);
+            load_shifters(ppu);
+            timing::increment_x(ppu);
+        }
+        _ => {}
+    }
+}
+
+/// Runs the two unused nametable fetches at dots 337..=340.
+pub fn unused_nt_fetch(ppu: &mut Ppu, dot: u16, cart: &mut Cart) {
+    let addr = nt_addr(ppu.v);
+    if dot & 1 == 1 {
+        cart.ppu_addr(addr);
+    } else {
+        let _ = cart.ppu_read(addr, &ppu.ciram);
+    }
+}
+
+/// Samples the current background pixel (2-bit pattern, 2-bit palette) using
+/// `fine_x`, respecting PPUMASK background enable and left-8 clipping.
+pub fn sample_pixel(ppu: &Ppu, x: u16) -> (u8, u8) {
+    if ppu.mask & 0x08 == 0 {
+        return (0, 0);
+    }
+    if x < 8 && (ppu.mask & 0x02 == 0) {
+        return (0, 0);
+    }
+    let mux = 15u16 - (ppu.fine_x as u16 & 7);
+    let p0 = ((ppu.bg.shift_pat_lo >> mux) & 1) as u8;
+    let p1 = ((ppu.bg.shift_pat_hi >> mux) & 1) as u8;
+    let a0 = ((ppu.bg.shift_at_lo >> mux) & 1) as u8;
+    let a1 = ((ppu.bg.shift_at_hi >> mux) & 1) as u8;
+    ((p1 << 1) | p0, (a1 << 1) | a0)
+}
+
+pub fn nt_addr(v: u16) -> u16 {
+    0x2000 | (v & 0x0FFF)
+}
+
+pub fn at_addr(v: u16) -> u16 {
+    0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07)
+}
+
+fn pt_addr(ppu: &Ppu) -> u16 {
+    let table: u16 = if ppu.ctrl & 0x10 != 0 { 0x1000 } else { 0x0000 };
+    let fine_y = (ppu.v >> 12) & 7;
+    table | ((ppu.bg.latch_nt as u16) << 4) | fine_y
+}
