@@ -1,9 +1,11 @@
-//! Sprite evaluation (including the overflow bug), secondary OAM, tile
-//! fetches (8x8 and 8x16), and sprite output shifters.
+//! Sprite evaluation (using primary OAMADDR and secondary OAM address
+//! directly, including misaligned OAM and the overflow bug), secondary OAM,
+//! tile fetches (8x8 and 8x16), and sprite output shifters.
 //!
 //! References:
 //! - https://www.nesdev.org/wiki/PPU_sprite_evaluation
 //! - https://www.nesdev.org/wiki/PPU_OAM
+//! - https://www.nesdev.org/wiki/PPU_rendering
 #![dialect(Rust)]
 
 use cart::Cart;
@@ -15,13 +17,19 @@ use super::Ppu;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SpriteState {
     pub secondary_oam: [u8; 32],
-    pub eval_n: u8,
-    pub eval_m: u8,
-    pub eval_found: u8,
-    pub eval_copying: u8,
-    pub eval_overflow_check: bool,
-    pub eval_overflow_skip: u8,
-    pub eval_done: bool,
+    /// 5-bit secondary OAM address (0..=31).
+    pub oam2_addr: u8,
+    /// Freeze flag set whenever `oam2_addr` wraps 31 -> 0; cleared on dots
+    /// 63, 255, and 339 when rendering is enabled.
+    pub oam2_overflow: bool,
+    /// Copy sub-step within a matched sprite (0 = checking Y, 1..=3 = T/A/X).
+    pub eval_copy_step: u8,
+    /// Set when primary `oam_addr` wraps past sprite 63 during evaluation.
+    pub eval_oam1_overflow: bool,
+    /// Set when secondary OAM becomes full during this scanline's evaluation.
+    pub eval_oam2_full: bool,
+    /// Set once sprite overflow's 3 dummy reads finish, switching to aligned +4.
+    pub eval_done_mode: bool,
     pub sprite0_in_next: bool,
     pub oam_read_latch: u8,
     /// Temporary latches for the sprite currently being fetched in dots 257..=320.
@@ -34,19 +42,23 @@ pub struct SpriteState {
     pub attr: [u8; 8],
     pub x: [u8; 8],
     pub is_zero: [bool; 8],
+    /// True when a sprite shifter is actively drawing/shifting (vs counting down `x`).
+    pub active: [bool; 8],
+    /// Set on dot 339 with rendering enabled; transitions slots to counting mode
+    /// on dot 340 (or dot 1 of scanline 0 if dot 340 was skipped).
+    pub counting_reset_pending: bool,
 }
 
 impl SpriteState {
     pub fn new() -> SpriteState {
         SpriteState {
             secondary_oam: [0xFFu8; 32],
-            eval_n: 0,
-            eval_m: 0,
-            eval_found: 0,
-            eval_copying: 0,
-            eval_overflow_check: false,
-            eval_overflow_skip: 0,
-            eval_done: false,
+            oam2_addr: 0,
+            oam2_overflow: false,
+            eval_copy_step: 0,
+            eval_oam1_overflow: false,
+            eval_oam2_full: false,
+            eval_done_mode: false,
             sprite0_in_next: false,
             oam_read_latch: 0xFF,
             fetch_pat_lo: 0,
@@ -57,62 +69,84 @@ impl SpriteState {
             attr: [0u8; 8],
             x: [0xFFu8; 8],
             is_zero: [false; 8],
+            active: [false; 8],
+            counting_reset_pending: false,
         }
     }
 }
 
+/// Increments `oam2_addr` (5-bit) unless `oam2_overflow` freezes it.
+/// Wrapping 31 -> 0 raises `oam2_overflow`.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn inc_oam2_addr(ppu: &mut Ppu) {
+    if ppu.spr.oam2_overflow {
+        return;
+    }
+    let next = (ppu.spr.oam2_addr.wrapping_add(1)) & 0x1F;
+    ppu.spr.oam2_addr = next;
+    if next == 0 {
+        ppu.spr.oam2_overflow = true;
+    }
+}
+
 /// Clears secondary OAM to $FF during dots 1..=64 of visible scanlines.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
 pub fn clear_step(ppu: &mut Ppu, dot: u16) {
+    if dot == 63 {
+        ppu.spr.oam2_overflow = false;
+    }
     if dot & 1 == 1 {
         ppu.spr.oam_read_latch = 0xFF;
     } else {
-        let idx = ((dot - 1) >> 1) as usize & 0x1F;
+        let idx = (ppu.spr.oam2_addr & 0x1F) as usize;
         ppu.spr.secondary_oam[idx] = 0xFF;
         ppu.spr.oam_read_latch = 0xFF;
+        inc_oam2_addr(ppu);
     }
     if dot == 64 {
-        ppu.spr.eval_n = 0;
-        ppu.spr.eval_m = 0;
-        ppu.spr.eval_found = 0;
-        ppu.spr.eval_copying = 0;
-        ppu.spr.eval_overflow_check = false;
-        ppu.spr.eval_overflow_skip = 0;
-        ppu.spr.eval_done = false;
+        ppu.spr.oam2_addr = 0;
+        ppu.spr.oam2_overflow = false;
+        ppu.spr.eval_copy_step = 0;
+        ppu.spr.eval_oam1_overflow = false;
+        ppu.spr.eval_oam2_full = false;
+        ppu.spr.eval_done_mode = false;
         ppu.spr.sprite0_in_next = false;
     }
 }
 
 /// Evaluates primary OAM into secondary OAM during dots 65..=256 of visible
-/// scanlines, reproducing the diagonal increment sprite overflow bug.
+/// scanlines, using `ppu.oam_addr` directly to model misaligned OAM and the
+/// diagonal sprite overflow bug.
 ///
-/// Reference: https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+/// Reference: https://www.nesdev.org/wiki/PPU_sprite_evaluation
 pub fn eval_step(ppu: &mut Ppu, dot: u16) {
+    if dot == 255 {
+        ppu.spr.oam2_overflow = false;
+    }
     if dot & 1 == 1 {
-        let addr = ((ppu.spr.eval_n as usize) * 4 + (ppu.spr.eval_m as usize)) & 0xFF;
+        let addr = ppu.oam_addr as usize;
         let mut val = ppu.oam[addr];
         if (addr & 3) == 2 {
             val &= 0xE3;
         }
         ppu.spr.oam_read_latch = val;
+        if dot == 256 {
+            ppu.spr.oam2_addr = 0;
+        }
         return;
     }
 
-    if ppu.spr.eval_done {
-        ppu.spr.oam_read_latch = ppu.spr.secondary_oam[0];
-        return;
+    let val = ppu.spr.oam_read_latch;
+    if ppu.spr.eval_oam1_overflow || ppu.spr.eval_oam2_full {
+        ppu.spr.oam_read_latch = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
+        eval_step_full(ppu, val);
+    } else {
+        eval_step_normal(ppu, dot, val);
     }
 
-    if ppu.spr.eval_copying > 0 {
-        eval_copy_byte(ppu);
-        return;
+    if dot == 256 {
+        ppu.spr.oam2_addr = 0;
     }
-
-    if ppu.spr.eval_overflow_check {
-        eval_overflow_step(ppu);
-        return;
-    }
-
-    eval_check_y(ppu);
 }
 
 fn sprite_height(ctrl: u8) -> i32 {
@@ -124,118 +158,151 @@ fn in_range(scanline: u16, y: u8, ctrl: u8) -> bool {
     diff >= 0 && diff < sprite_height(ctrl)
 }
 
-fn eval_copy_byte(ppu: &mut Ppu) {
-    let slot = (ppu.spr.eval_found as usize) * 4;
-    let dst = (slot + (ppu.spr.eval_m as usize)) & 0x1F;
-    let val = ppu.spr.oam_read_latch;
+fn eval_step_normal(ppu: &mut Ppu, dot: u16, val: u8) {
+    let dst = (ppu.spr.oam2_addr & 0x1F) as usize;
     ppu.spr.secondary_oam[dst] = val;
-    ppu.spr.eval_m = (ppu.spr.eval_m.wrapping_add(1)) & 3;
-    ppu.spr.eval_copying -= 1;
-    if ppu.spr.eval_copying == 0 {
-        ppu.spr.eval_found = ppu.spr.eval_found.wrapping_add(1);
-        advance_n(ppu);
-        if ppu.spr.eval_found == 8 {
-            ppu.spr.eval_overflow_check = true;
-        }
-    }
-}
+    let prev = ppu.oam_addr;
+    let hit = in_range(ppu.scanline, val, ppu.ctrl);
 
-fn eval_check_y(ppu: &mut Ppu) {
-    let val = ppu.spr.oam_read_latch;
-    let dst = (ppu.spr.eval_found as usize) * 4;
-    ppu.spr.secondary_oam[dst] = val;
-    if in_range(ppu.scanline, val, ppu.ctrl) {
-        if ppu.spr.eval_n == 0 {
-            ppu.spr.sprite0_in_next = true;
-        }
-        ppu.spr.eval_m = 1;
-        ppu.spr.eval_copying = 3;
-    } else {
-        advance_n(ppu);
-    }
-}
-
-fn eval_overflow_step(ppu: &mut Ppu) {
-    let val = ppu.spr.oam_read_latch;
-    // Secondary OAM writes are disabled once 8 sprites are found.
-    ppu.spr.oam_read_latch = ppu.spr.secondary_oam[0];
-
-    if ppu.spr.eval_overflow_skip > 0 {
-        ppu.spr.eval_overflow_skip -= 1;
-        ppu.spr.eval_m = ppu.spr.eval_m.wrapping_add(1);
-        if ppu.spr.eval_m >= 4 {
-            ppu.spr.eval_m = 0;
-            advance_n(ppu);
-        }
-        if ppu.spr.eval_overflow_skip == 0 {
-            ppu.spr.eval_done = true;
+    if ppu.spr.eval_copy_step == 0 {
+        if hit {
+            if dot == 66 {
+                ppu.spr.sprite0_in_next = true;
+            }
+            ppu.oam_addr = prev.wrapping_add(1);
+            inc_oam2_addr(ppu);
+            ppu.spr.eval_copy_step = 1;
+        } else {
+            let next = prev.wrapping_add(4) & 0xFC;
+            ppu.oam_addr = next;
+            if next == 0 {
+                ppu.spr.eval_oam1_overflow = true;
+            }
         }
         return;
     }
 
-    if in_range(ppu.scanline, val, ppu.ctrl) {
-        ppu.sprite_overflow = true;
-        // Hardware reads the next 3 bytes, incrementing m (and carrying to n).
-        ppu.spr.eval_m = ppu.spr.eval_m.wrapping_add(1);
-        if ppu.spr.eval_m >= 4 {
-            ppu.spr.eval_m = 0;
-            advance_n(ppu);
-        }
-        ppu.spr.eval_overflow_skip = 3;
+    inc_oam2_addr(ppu);
+    if ppu.spr.oam2_overflow {
+        ppu.spr.eval_oam2_full = true;
+    }
+    if ppu.spr.eval_copy_step < 3 {
+        ppu.oam_addr = prev.wrapping_add(1);
+        ppu.spr.eval_copy_step += 1;
     } else {
-        // Hardware bug: both n and m increment without carry from m to n.
-        ppu.spr.eval_m = (ppu.spr.eval_m.wrapping_add(1)) & 3;
-        advance_n(ppu);
+        // On X byte (step 3): out-of-range realigns with +1 & $FC.
+        // https://www.nesdev.org/wiki/PPU_sprite_evaluation
+        ppu.oam_addr = if hit {
+            prev.wrapping_add(1)
+        } else {
+            prev.wrapping_add(1) & 0xFC
+        };
+        ppu.spr.eval_copy_step = 0;
+    }
+    if prev >= 0xFC && ppu.oam_addr < 4 {
+        ppu.spr.eval_oam1_overflow = true;
     }
 }
 
-fn advance_n(ppu: &mut Ppu) {
-    ppu.spr.eval_n = ppu.spr.eval_n.wrapping_add(1);
-    if ppu.spr.eval_n >= 64 {
-        ppu.spr.eval_n = 0;
-        ppu.spr.eval_done = true;
+fn eval_step_full(ppu: &mut Ppu, val: u8) {
+    let prev = ppu.oam_addr;
+    if ppu.spr.eval_oam1_overflow || ppu.spr.eval_done_mode {
+        ppu.oam_addr = prev.wrapping_add(4) & 0xFC;
+        return;
+    }
+
+    let hit = in_range(ppu.scanline, val, ppu.ctrl);
+    if ppu.spr.eval_copy_step == 0 {
+        if hit {
+            ppu.sprite_overflow = true;
+            ppu.oam_addr = prev.wrapping_add(1);
+            ppu.spr.eval_copy_step = 1;
+        } else {
+            // Sprite overflow bug: increment n and m independently without carry.
+            // https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+            let n = (prev >> 2).wrapping_add(1) & 0x3F;
+            let m = (prev & 3).wrapping_add(1) & 3;
+            ppu.oam_addr = (n << 2) | m;
+            if n == 0 {
+                ppu.spr.eval_oam1_overflow = true;
+            }
+        }
+        return;
+    }
+
+    if ppu.spr.eval_copy_step < 3 {
+        ppu.oam_addr = prev.wrapping_add(1);
+        ppu.spr.eval_copy_step += 1;
+    } else {
+        ppu.oam_addr = if hit {
+            prev.wrapping_add(1)
+        } else {
+            prev.wrapping_add(1) & 0xFC
+        };
+        ppu.spr.eval_copy_step = 0;
+        ppu.spr.eval_done_mode = true;
+    }
+    if prev >= 0xFC && ppu.oam_addr < 4 {
+        ppu.spr.eval_oam1_overflow = true;
     }
 }
 
 /// Fetches sprite pattern bytes for the next scanline during dots 257..=320.
-pub fn fetch_step(ppu: &mut Ppu, dot: u16, is_pre_render: bool, cart: &mut Cart) {
+/// Advances `oam2_addr` on steps 0, 1, 2, and 7 (holding X for 5 dots: 3..=7).
+/// On the pre-render line, the 8-bit in-range comparator sees `261 & 0xFF = 5`,
+/// allowing stale secondary OAM entries matching row 5 to load onto scanline 0.
+///
+/// References:
+/// - https://www.nesdev.org/wiki/PPU_rendering
+/// - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart) {
     let slot = ((dot - 257) >> 3) as usize;
     let step = (dot - 257) & 7;
-    let base = slot * 4;
-    let y = ppu.spr.secondary_oam[base];
-    let tile = ppu.spr.secondary_oam[base + 1];
-    let attr = ppu.spr.secondary_oam[base + 2] & 0xE3;
-    let x = ppu.spr.secondary_oam[base + 3];
+    let oam2_idx = (ppu.spr.oam2_addr & 0x1F) as usize;
+    let byte = ppu.spr.secondary_oam[oam2_idx];
+    ppu.spr.oam_read_latch = byte;
 
-    if step < 4 {
-        ppu.spr.oam_read_latch = ppu.spr.secondary_oam[base + (step as usize)];
-    } else {
-        ppu.spr.oam_read_latch = y;
+    if step < 3 || step == 7 {
+        inc_oam2_addr(ppu);
     }
 
+    let base = slot * 4;
+    let (y, tile, attr, x) = if ppu.spr.oam2_overflow {
+        (byte, byte, byte & 0xE3, byte)
+    } else {
+        (
+            ppu.spr.secondary_oam[base],
+            ppu.spr.secondary_oam[base + 1],
+            ppu.spr.secondary_oam[base + 2] & 0xE3,
+            ppu.spr.secondary_oam[base + 3],
+        )
+    };
+    // Pre-render line 261 wraps to 5 in the 8-bit row comparator.
+    let eff_line = ppu.scanline & 0xFF;
+
     match step {
-        0 => cart.ppu_addr(background::nt_addr(ppu.v)),
-        1 => { let _ = cart.ppu_read(background::nt_addr(ppu.v), &ppu.ciram); }
-        2 => cart.ppu_addr(background::at_addr(ppu.v)),
-        3 => { let _ = cart.ppu_read(background::at_addr(ppu.v), &ppu.ciram); }
+        0 => background::bus_ale(ppu, background::nt_addr(ppu.v), cart),
+        1 => { let _ = background::bus_read(ppu, background::nt_addr(ppu.v), cart); }
+        2 => background::bus_ale(ppu, background::nt_addr(ppu.v), cart),
+        3 => { let _ = background::bus_read(ppu, background::nt_addr(ppu.v), cart); }
         4 => {
-            let addr = sprite_pattern_addr(ppu.ctrl, ppu.scanline, y, tile, attr);
+            let addr = sprite_pattern_addr(ppu.ctrl, eff_line, y, tile, attr);
             ppu.spr.fetch_addr_lo = addr;
-            cart.ppu_addr(addr);
+            background::bus_ale(ppu, addr, cart);
         }
         5 => {
-            let val = cart.ppu_read(ppu.spr.fetch_addr_lo, &ppu.ciram);
+            let val = background::bus_read(ppu, ppu.spr.fetch_addr_lo, cart);
             ppu.spr.fetch_pat_lo = val;
         }
         6 => {
             let addr = ppu.spr.fetch_addr_lo.wrapping_add(8) & 0x3FFF;
-            cart.ppu_addr(addr);
+            background::bus_ale(ppu, addr, cart);
         }
         7 => {
             let addr = ppu.spr.fetch_addr_lo.wrapping_add(8) & 0x3FFF;
-            let hi = cart.ppu_read(addr, &ppu.ciram);
+            let hi = background::bus_read(ppu, addr, cart);
             ppu.spr.fetch_pat_hi = hi;
-            let empty = is_pre_render || !in_range(ppu.scanline, y, ppu.ctrl);
+            let empty = !in_range(eff_line, y, ppu.ctrl);
             load_slot(ppu, slot, empty, attr, x);
         }
         _ => {}
@@ -296,6 +363,18 @@ fn reverse_bits(mut b: u8) -> u8 {
     out
 }
 
+/// Applies the dot-339 `0/HPOS` reset: puts sprite slots with `x > 0` into
+/// counting mode and leaves slots with `x == 0` active.
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn apply_counting_reset(ppu: &mut Ppu) {
+    let mut i = 0;
+    while i < 8 {
+        ppu.spr.active[i] = ppu.spr.x[i] == 0;
+        i += 1;
+    }
+    ppu.spr.counting_reset_pending = false;
+}
+
 /// Returns `(pixel, palette_0_to_3, behind_bg, is_sprite_zero)` for the highest-
 /// priority active opaque sprite at column `x`, respecting PPUMASK flags.
 pub fn sample_pixel(ppu: &Ppu, x: u16) -> (u8, u8, bool, bool) {
@@ -307,7 +386,7 @@ pub fn sample_pixel(ppu: &Ppu, x: u16) -> (u8, u8, bool, bool) {
     }
     let mut i = 0;
     while i < 8 {
-        if ppu.spr.x[i] == 0 {
+        if ppu.spr.active[i] {
             let p0 = (ppu.spr.pat_lo[i] >> 7) & 1;
             let p1 = (ppu.spr.pat_hi[i] >> 7) & 1;
             let pixel = (p1 << 1) | p0;
@@ -322,16 +401,44 @@ pub fn sample_pixel(ppu: &Ppu, x: u16) -> (u8, u8, bool, bool) {
     (0, 0, false, false)
 }
 
-/// Decrements X counters or shifts pattern registers for all 8 sprite slots.
-pub fn shift_all(ppu: &mut Ppu) {
+/// Steps sprite X counters (always, even during forced blanking) and shifts
+/// active sprite pattern registers (only when rendering is enabled).
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn shift_all(ppu: &mut Ppu, rendering: bool) {
     let mut i = 0;
     while i < 8 {
-        if ppu.spr.x[i] > 0 {
-            ppu.spr.x[i] -= 1;
-        } else {
+        if !ppu.spr.active[i] {
+            if ppu.spr.x[i] > 0 {
+                ppu.spr.x[i] -= 1;
+            }
+            if ppu.spr.x[i] == 0 {
+                ppu.spr.active[i] = true;
+            }
+        } else if rendering {
             ppu.spr.pat_lo[i] <<= 1;
             ppu.spr.pat_hi[i] <<= 1;
         }
         i += 1;
     }
+}
+
+/// Applies OAM row corruption triggered by disabling rendering during OAM2
+/// clear/fetch and later resuming on dot 1 of a rendering scanline.
+/// Copies the 8 bytes of row `oam_addr >> 3` over row `oam2_addr` and the
+/// corresponding secondary OAM byte.
+/// https://www.nesdev.org/wiki/PPU_errata
+pub fn apply_oam_corruption(ppu: &mut Ppu) {
+    let src_row = ((ppu.oam_addr >> 3) & 0x1F) as usize;
+    let dst_row = (ppu.spr.oam2_addr & 0x1F) as usize;
+    if src_row != dst_row {
+        let src_base = src_row * 8;
+        let dst_base = dst_row * 8;
+        let mut i = 0;
+        while i < 8 {
+            ppu.oam[dst_base + i] = ppu.oam[src_base + i];
+            i += 1;
+        }
+        ppu.spr.secondary_oam[dst_row] = ppu.spr.secondary_oam[src_row];
+    }
+    ppu.oam_corrupt_pending = false;
 }
