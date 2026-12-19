@@ -1,0 +1,289 @@
+"""Run the nes-test-roms collection through `ratnes run --blargg`.
+
+Usage:
+    python3 tests/blargg_matrix.py --write [--cycles N] [--timeout-cycles N] [--jobs J]
+    python3 tests/blargg_matrix.py --markdown
+    python3 tests/blargg_matrix.py --write --dump-json PATH
+
+`--write` runs every `.nes` file under `$RATNES_ROMS/nes-test-roms`, puts ROMs
+that never show the `$6001-$6003` signature into `tests/expected/screen.txt`,
+and writes the remaining outcomes (`pass`, `fail NN`, `timeout`, `unsupported`)
+to `tests/expected/blargg.txt`, sorted by relative path.
+
+`--markdown` reads `tests/expected/blargg.txt` and `tests/expected/screen.txt`
+and prints a Markdown summary table grouped by suite folder.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXPECTED_PATH = os.path.join(ROOT, "tests", "expected", "blargg.txt")
+SCREEN_PATH = os.path.join(ROOT, "tests", "expected", "screen.txt")
+
+DEFAULT_CYCLES = 80_000_000
+DEFAULT_TIMEOUT_CYCLES = 15_000_000
+DEFAULT_WALL_TIMEOUT = 120
+
+
+def ratnes_bin():
+    return os.environ.get("RATNES", "build/ratnes-dev")
+
+
+def roms_root():
+    return os.environ.get("RATNES_ROMS", "roms")
+
+
+def suite_root():
+    return os.path.join(roms_root(), "nes-test-roms")
+
+
+def find_roms(base):
+    found = []
+    for folder, dirs, names in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(names):
+            if name.lower().endswith(".nes"):
+                full = os.path.join(folder, name)
+                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                found.append(rel)
+    found.sort()
+    return found
+
+
+def parse_outcome(returncode, stdout):
+    """Turn `ratnes run --blargg` output into (outcome, body_text)."""
+    text = stdout.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if not lines:
+        return f"error rc={returncode}", ""
+    first = lines[0].strip()
+    body = "\n".join(lines[1:]).strip()
+    if first == "status: unsupported" and returncode == 3:
+        return "unsupported", body
+    if first == "status: no-signature" and returncode == 2:
+        return "no-signature", body
+    if first == "status: timeout" and returncode == 2:
+        return "timeout", body
+    if first.startswith("status: "):
+        code = first[len("status: "):].strip().upper()
+        if len(code) == 2 and all(c in "0123456789ABCDEF" for c in code):
+            if code == "00" and returncode == 0:
+                return "pass", body
+            if code != "00" and returncode == 1:
+                return f"fail {code}", body
+    return f"error rc={returncode} header={first!r}", body
+
+
+def run_rom(path, cycles=DEFAULT_CYCLES, wall_timeout=DEFAULT_WALL_TIMEOUT):
+    """Run one ROM via `ratnes run --blargg` and return a result dict."""
+    args = [ratnes_bin(), "run", path, "--blargg", "--cycles", str(cycles)]
+    t0 = time.monotonic()
+    try:
+        done = subprocess.run(args, capture_output=True, timeout=wall_timeout)
+        elapsed = time.monotonic() - t0
+        outcome, body = parse_outcome(done.returncode, done.stdout)
+        stderr = done.stderr.decode("utf-8", errors="replace").strip()
+        return {
+            "outcome": outcome,
+            "body": body,
+            "returncode": done.returncode,
+            "stderr": stderr,
+            "elapsed": elapsed,
+            "cycles": cycles,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "outcome": "error wall-timeout",
+            "body": "",
+            "returncode": None,
+            "stderr": "",
+            "elapsed": time.monotonic() - t0,
+            "cycles": cycles,
+        }
+
+
+def load_expected(path=EXPECTED_PATH):
+    """Read `path<TAB>outcome` lines from blargg.txt."""
+    entries = []
+    if not os.path.exists(path):
+        return entries
+    with open(path, encoding="utf-8") as source:
+        for lineno, raw in enumerate(source, 1):
+            line = raw.rstrip("\n")
+            if not line:
+                continue
+            rel, sep, outcome = line.partition("\t")
+            if not sep:
+                raise ValueError(f"{path}:{lineno}: missing tab separator")
+            entries.append((rel, outcome))
+    return entries
+
+
+def load_screen(path=SCREEN_PATH):
+    """Read relative ROM paths from screen.txt."""
+    entries = []
+    if not os.path.exists(path):
+        return entries
+    with open(path, encoding="utf-8") as source:
+        for raw in source:
+            line = raw.strip()
+            if line:
+                entries.append(line)
+    return entries
+
+
+def suite_name(rel):
+    parts = rel.split("/", 1)
+    return parts[0] if len(parts) > 1 else "(root)"
+
+
+def format_markdown(expected, screen):
+    counts = {}
+
+    def bucket(suite):
+        if suite not in counts:
+            counts[suite] = {
+                "roms": 0,
+                "pass": 0,
+                "fail": 0,
+                "timeout": 0,
+                "no-signature": 0,
+                "unsupported": 0,
+            }
+        return counts[suite]
+
+    for rel, outcome in expected:
+        row = bucket(suite_name(rel))
+        row["roms"] += 1
+        if outcome == "pass":
+            row["pass"] += 1
+        elif outcome.startswith("fail "):
+            row["fail"] += 1
+        elif outcome == "timeout":
+            row["timeout"] += 1
+        elif outcome == "no-signature":
+            row["no-signature"] += 1
+        elif outcome == "unsupported":
+            row["unsupported"] += 1
+
+    for rel in screen:
+        row = bucket(suite_name(rel))
+        row["roms"] += 1
+        row["no-signature"] += 1
+
+    total = {
+        "roms": 0,
+        "pass": 0,
+        "fail": 0,
+        "timeout": 0,
+        "no-signature": 0,
+        "unsupported": 0,
+    }
+    lines = [
+        "| Suite | ROMs | Passed | Failed | Timed out | No signature | Unsupported |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for suite in sorted(counts):
+        row = counts[suite]
+        for key in total:
+            total[key] += row[key]
+        lines.append(
+            f"| `{suite}` | {row['roms']} | {row['pass']} | {row['fail']} "
+            f"| {row['timeout']} | {row['no-signature']} | {row['unsupported']} |"
+        )
+    lines.append(
+        f"| **Total** | **{total['roms']}** | **{total['pass']}** | **{total['fail']}** "
+        f"| **{total['timeout']}** | **{total['no-signature']}** | **{total['unsupported']}** |"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def write_results(results, expected_path=EXPECTED_PATH, screen_path=SCREEN_PATH):
+    blargg_lines = []
+    screen_lines = []
+    for rel in sorted(results):
+        outcome = results[rel]["outcome"]
+        if outcome == "no-signature":
+            screen_lines.append(rel)
+        elif not outcome.startswith("error "):
+            blargg_lines.append(f"{rel}\t{outcome}")
+    os.makedirs(os.path.dirname(expected_path), exist_ok=True)
+    with open(expected_path, "w", encoding="utf-8", newline="\n") as out:
+        out.write("\n".join(blargg_lines) + ("\n" if blargg_lines else ""))
+    with open(screen_path, "w", encoding="utf-8", newline="\n") as out:
+        out.write("\n".join(screen_lines) + ("\n" if screen_lines else ""))
+
+
+def run_all(base, cycles, jobs, only=None):
+    rels = find_roms(base)
+    if only:
+        rels = [r for r in rels if r in only]
+    results = {}
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        future_to_rel = {
+            pool.submit(run_rom, os.path.join(base, rel), cycles): rel
+            for rel in rels
+        }
+        done_count = 0
+        for fut in as_completed(future_to_rel):
+            rel = future_to_rel[fut]
+            res = fut.result()
+            results[rel] = res
+            done_count += 1
+            if done_count % 25 == 0 or done_count == len(rels):
+                dt = time.monotonic() - t0
+                print(
+                    f"[{done_count}/{len(rels)}] {dt:.1f}s elapsed",
+                    file=sys.stderr,
+                )
+    return results
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--write", action="store_true", help="Run all ROMs and write expected files")
+    parser.add_argument("--markdown", action="store_true", help="Print Markdown summary table by suite")
+    parser.add_argument("--cycles", type=int, default=DEFAULT_CYCLES, help="Cycle limit per ROM")
+    parser.add_argument("--jobs", type=int, default=min(2, os.cpu_count() or 1), help="Parallel worker processes")
+    parser.add_argument("--dump-json", help="Write full per-ROM results (including output text and timings) to JSON")
+    parser.add_argument("--expected", default=EXPECTED_PATH, help="Path to blargg.txt")
+    parser.add_argument("--screen", default=SCREEN_PATH, help="Path to screen.txt")
+    args = parser.parse_args(argv)
+
+    if not args.write and not args.markdown:
+        parser.error("specify --write and/or --markdown")
+
+    if args.write:
+        base = suite_root()
+        if not os.path.isdir(base):
+            print(f"blargg_matrix: missing {base}", file=sys.stderr)
+            return 2
+        results = run_all(base, args.cycles, args.jobs)
+        if args.dump_json:
+            os.makedirs(os.path.dirname(os.path.abspath(args.dump_json)), exist_ok=True)
+            with open(args.dump_json, "w", encoding="utf-8") as out:
+                json.dump(results, out, indent=2, sort_keys=True)
+        write_results(results, expected_path=args.expected, screen_path=args.screen)
+        errors = {r: v for r, v in results.items() if v["outcome"].startswith("error ")}
+        if errors:
+            print(f"WARNING: {len(errors)} ROM(s) returned unexpected error:", file=sys.stderr)
+            for r in sorted(errors):
+                v = errors[r]
+                print(f"  {r}: {v['outcome']} stderr={v['stderr']!r}", file=sys.stderr)
+
+    if args.markdown:
+        expected = load_expected(args.expected)
+        screen = load_screen(args.screen)
+        sys.stdout.write(format_markdown(expected, screen))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
