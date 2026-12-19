@@ -67,6 +67,71 @@ fn cmd_hash() -> Result<(), String> {
     Ok(())
 }
 
+/// Flips every byte of a buffer.
+fn flip(bytes: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < bytes.len() {
+        bytes[i] = bytes[i] ^ 0xFF;
+        i += 1;
+    }
+}
+
+/// Changes every part of a machine that a savestate holds, so that a restore
+/// which skips a part cannot pass by luck. The result need not be a state that
+/// a console can reach: it is only ever overwritten.
+fn scribble(nes: &mut Nes) {
+    nes.bus = nes.bus ^ 0xFF;
+    nes.reset_held = !nes.reset_held;
+    nes.ports.strobe = !nes.ports.strobe;
+    nes.ports.shift[0] = nes.ports.shift[0] ^ 0xFF;
+    nes.dma.oam_page = nes.dma.oam_page ^ 0xFF;
+    nes.clock.ppu_wait = nes.clock.ppu_wait ^ 1;
+    nes.counters.master = nes.counters.master ^ 0x5555;
+    let mut i = 0;
+    while i < 2048 {
+        nes.ram[i] = nes.ram[i] ^ 0xFF;
+        i += 1;
+    }
+    flip(&mut nes.cart.prg_ram);
+    flip(&mut nes.cart.chr_ram);
+    flip(&mut nes.cart.vram);
+    // Every register of every board answers to some of these writes.
+    let mut reg: u16 = 0;
+    while reg < 8 {
+        let addr = 0x8000 | ((reg >> 1) << 13) | (reg & 1);
+        let mut k: u8 = 0;
+        while k < 5 {
+            nes.cart.cpu_write(addr, 0x0D ^ (k & 1) ^ (reg as u8));
+            nes.cart.cpu_clock();
+            k += 1;
+        }
+        reg += 1;
+    }
+}
+
+/// The name of a part in which two machines agree, if there is one.
+fn same_part(a: &Nes, b: &Nes) -> Option<&'static str> {
+    if a.clock == b.clock { return Some("clock"); }
+    if a.counters == b.counters { return Some("counters"); }
+    if a.cpu == b.cpu { return Some("cpu"); }
+    if a.ppu == b.ppu { return Some("ppu"); }
+    if a.apu == b.apu { return Some("apu"); }
+    if a.ram == b.ram { return Some("ram"); }
+    if a.bus == b.bus { return Some("bus"); }
+    if a.ports == b.ports { return Some("ports"); }
+    if a.dma == b.dma { return Some("dma"); }
+    if a.reset_held == b.reset_held { return Some("reset_held"); }
+    same_cart_part(a, b)
+}
+
+fn same_cart_part(a: &Nes, b: &Nes) -> Option<&'static str> {
+    if a.cart.rom.header.mapper != 0 && a.cart.board == b.cart.board { return Some("board"); }
+    if a.cart.prg_ram.len() > 0 && a.cart.prg_ram == b.cart.prg_ram { return Some("prg_ram"); }
+    if a.cart.chr_ram.len() > 0 && a.cart.chr_ram == b.cart.chr_ram { return Some("chr_ram"); }
+    if a.cart.vram.len() > 0 && a.cart.vram == b.cart.vram { return Some("vram"); }
+    None
+}
+
 fn cmd_roundtrip(path: &str, step_n: u64, points: u64) -> Result<(), String> {
     let rom = load_rom(path)?;
     let mut nes = make_nes(&rom, PowerOn::default())?;
@@ -98,6 +163,20 @@ fn cmd_roundtrip(path: &str, step_n: u64, points: u64) -> Result<(), String> {
         dirty.ppu.power_on_oam[0] = 0xDE;
         dirty.ppu.power_on_palette[0] = 0x21;
         step_cycles(&mut dirty, &mut out_dirty, 137 + i * 29, Input { pads: [0xFF, 0x0F], reset: false });
+
+        // `restore` is what a search uses, and it must be `load` exactly: put the
+        // state into a machine of which every part is known to differ, in place.
+        let mut restored = dirty.clone();
+        scribble(&mut restored);
+        if let Some(part) = same_part(&restored, &nes) {
+            return Err(format!("the dirty machine's {} equals the target's at point {}", part, i));
+        }
+        if let Err(e) = restored.restore(&saved) {
+            return Err(format!("restore failed at point {}: {:?}", i, e));
+        }
+        if restored != nes {
+            return Err(format!("state mismatch after restore at point {}", i));
+        }
 
         dirty = match Nes::load(rom.clone(), &saved) {
             Ok(loaded) => loaded,
