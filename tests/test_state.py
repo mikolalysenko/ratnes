@@ -221,6 +221,31 @@ class StateTests(unittest.TestCase):
         self.assertIn("empty=00000000000000000000000000000000", proc.stdout)
         self.assertIn("hello=cbd8a7b341bd9b025b1e906a48ae1d19", proc.stdout)
 
+    def test_run_writes_state_and_key(self):
+        """`run --save-state` and `--save-key` write the documented containers,
+        the same bytes for the same run and a different key one frame later."""
+        harness.need(harness.RATNES)
+        def files(tag, frames):
+            state = os.path.join(self.tmpdir.name, "s%s.rnst" % tag)
+            key = os.path.join(self.tmpdir.name, "k%s.rnky" % tag)
+            proc = harness.ratnes("run", self.nrom_path, "--frames", str(frames),
+                                  "--save-state", state, "--save-key", key)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(state, "rb") as f:
+                state_bytes = f.read()
+            with open(key, "rb") as f:
+                key_bytes = f.read()
+            return state_bytes, key_bytes
+        state_a, key_a = files("a", 5)
+        state_b, key_b = files("b", 5)
+        state_c, key_c = files("c", 6)
+        self.assertEqual(state_a[:4], b"RNST")
+        self.assertEqual(key_a[:4], b"RNKY")
+        self.assertEqual(state_a, state_b)
+        self.assertEqual(key_a, key_b)
+        self.assertNotEqual(key_a, key_c)
+        self.assertEqual(len(key_a), len(key_c))
+
     def test_roundtrip_into_dirty_machine(self):
         # 400 checkpoints * 300 cycles = 120,000 cycles (~4 NTSC frames, covering
         # warm-up, rendering, sprites, all APU channels, NMI, IRQ, and DMA).
