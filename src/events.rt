@@ -1,0 +1,440 @@
+//! Event splitting and interval timing for `ratnes run`.
+//!
+//! Splits mark named events during a run:
+//! - `press:BUTTONS[@N]`: frame `f` whose controller 1 input holds all listed
+//!   buttons (letters `RLDUTSBA`, as in `ratnes search --buttons`). Event
+//!   instant is the start of frame `f`.
+//! - `ram:COND[,COND...][@N]`: frame `f` at whose end every listed RAM
+//!   condition holds (each `COND` in `ratnes search --goal` syntax). Event
+//!   instant is the end of frame `f`.
+//!
+//! `@N` (default `1`) selects the N-th rising edge: the N-th frame where the
+//! event is true after having been false (starting from false before frame 0).
+//!
+//! See `docs/timing.md` for the fixed output format and interval semantics.
+#![dialect(Rust)]
+
+use crate::search_args::{CmpOp, Cond, eval_cond};
+use movie::Region;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EventKind {
+    Press(u8),
+    Ram(Vec<Cond>),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SplitSpec {
+    pub name: String,
+    pub kind: EventKind,
+    pub occurrence: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct IntervalSpec {
+    pub start_name: String,
+    pub end_name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SplitHit {
+    pub frame: u64,
+    pub start_master: u64,
+    pub end_master: u64,
+}
+
+pub struct SplitTracker {
+    specs: Vec<SplitSpec>,
+    prev_true: Vec<bool>,
+    seen: Vec<u64>,
+    pending_start: Vec<Option<u64>>,
+    hits: Vec<Option<SplitHit>>,
+}
+
+fn split_parts<'a>(text: &'a str, sep: u8) -> Vec<&'a str> {
+    let mut parts: Vec<&'a str> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == sep {
+            parts.push(&text[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts
+}
+
+fn valid_split_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'=' {
+            return false;
+        }
+        if i + 1 < bytes.len() && b == b'.' && bytes[i + 1] == b'.' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn button_bit(ch: u8) -> Option<u8> {
+    match ch {
+        b'R' => Some(movie::RIGHT),
+        b'L' => Some(movie::LEFT),
+        b'D' => Some(movie::DOWN),
+        b'U' => Some(movie::UP),
+        b'T' => Some(movie::START),
+        b'S' => Some(movie::SELECT),
+        b'B' => Some(movie::B),
+        b'A' => Some(movie::A),
+        _ => None,
+    }
+}
+
+fn parse_press_mask(text: &str) -> Result<u8, String> {
+    if text.is_empty() {
+        return Err(String::from("empty button list in press: event"));
+    }
+    let mut mask: u8 = 0;
+    for ch in text.bytes() {
+        match button_bit(ch) {
+            Some(bit) => mask |= bit,
+            None => return Err(format!("unknown button '{}' in press: event", ch as char)),
+        }
+    }
+    Ok(mask)
+}
+
+fn parse_addrs(text: &str) -> Option<Vec<u16>> {
+    let addr_strs = split_parts(text, b'+');
+    if addr_strs.is_empty() || addr_strs.len() > 8 {
+        return None;
+    }
+    let mut addrs: Vec<u16> = Vec::new();
+    let mut i = 0;
+    while i < addr_strs.len() {
+        let a = crate::number(addr_strs[i], 16)?;
+        if a > 0x07FF {
+            return None;
+        }
+        addrs.push(a as u16);
+        i += 1;
+    }
+    Some(addrs)
+}
+
+fn parse_cond(text: &str) -> Option<Cond> {
+    let parts = split_parts(text, b':');
+    if parts.len() != 3 {
+        return None;
+    }
+    let op = if parts[0] == "eq" {
+        CmpOp::Eq
+    } else if parts[0] == "ne" {
+        CmpOp::Ne
+    } else if parts[0] == "ge" {
+        CmpOp::Ge
+    } else if parts[0] == "le" {
+        CmpOp::Le
+    } else {
+        return None;
+    };
+    let addrs = parse_addrs(parts[1])?;
+    let value = crate::number(parts[2], 16)?;
+    Some(Cond { op, addrs, value })
+}
+
+fn parse_ram_conds(text: &str) -> Result<Vec<Cond>, String> {
+    if text.is_empty() {
+        return Err(String::from("empty condition list in ram: event"));
+    }
+    let parts = split_parts(text, b',');
+    let mut conds: Vec<Cond> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        match parse_cond(parts[i]) {
+            Some(c) => conds.push(c),
+            None => return Err(format!("invalid RAM condition '{}'", parts[i])),
+        }
+        i += 1;
+    }
+    Ok(conds)
+}
+
+fn parse_occurrence<'a>(event_text: &'a str) -> Result<(&'a str, u64), String> {
+    let parts = split_parts(event_text, b'@');
+    if parts.len() == 1 {
+        return Ok((parts[0], 1));
+    }
+    if parts.len() != 2 {
+        return Err(format!("invalid '@N' suffix in event '{}'", event_text));
+    }
+    let occ = match crate::number(parts[1], 10) {
+        Some(v) => v,
+        None => return Err(format!("invalid occurrence '{}' in event '{}'", parts[1], event_text)),
+    };
+    if occ == 0 {
+        return Err(format!("occurrence in event '{}' must be >= 1", event_text));
+    }
+    Ok((parts[0], occ))
+}
+
+pub fn parse_split(text: &str) -> Result<SplitSpec, String> {
+    let (name, event_text) = match text.split_once("=") {
+        Some(pair) => pair,
+        None => return Err(format!("expected NAME=EVENT in --split '{}'", text)),
+    };
+    if !valid_split_name(name) {
+        return Err(format!("invalid split name '{}'", name));
+    }
+    let (body, occurrence) = parse_occurrence(event_text)?;
+    let kind = if let Some(buttons) = body.strip_prefix("press:") {
+        EventKind::Press(parse_press_mask(buttons)?)
+    } else if let Some(cond_text) = body.strip_prefix("ram:") {
+        EventKind::Ram(parse_ram_conds(cond_text)?)
+    } else {
+        return Err(format!("unknown event '{}' (expected press:... or ram:...)", body));
+    };
+    Ok(SplitSpec { name: name.to_string(), kind, occurrence })
+}
+
+pub fn parse_interval(text: &str) -> Result<IntervalSpec, String> {
+    let (start_name, rest) = match text.split_once("..") {
+        Some(pair) => pair,
+        None => return Err(format!("expected A..B in --interval '{}'", text)),
+    };
+    if rest.split_once("..").is_some() {
+        return Err(format!("expected single '..' in --interval '{}'", text));
+    }
+    if !valid_split_name(start_name) || !valid_split_name(rest) {
+        return Err(format!("invalid split name in --interval '{}'", text));
+    }
+    Ok(IntervalSpec {
+        start_name: start_name.to_string(),
+        end_name: rest.to_string(),
+    })
+}
+
+fn find_split(specs: &[SplitSpec], name: &str) -> Option<usize> {
+    let mut i = 0;
+    while i < specs.len() {
+        if specs[i].name == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn validate_specs(splits: &[SplitSpec], intervals: &[IntervalSpec]) -> Result<(), String> {
+    let mut i = 0;
+    while i < splits.len() {
+        let mut j = i + 1;
+        while j < splits.len() {
+            if splits[i].name == splits[j].name {
+                return Err(format!("duplicate split name '{}'", splits[i].name));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < intervals.len() {
+        if find_split(splits, &intervals[k].start_name).is_none() {
+            return Err(format!("unknown split '{}' in --interval", intervals[k].start_name));
+        }
+        if find_split(splits, &intervals[k].end_name).is_none() {
+            return Err(format!("unknown split '{}' in --interval", intervals[k].end_name));
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
+fn all_conds_hold(ram: &[u8; 2048], conds: &[Cond]) -> bool {
+    let mut i = 0;
+    while i < conds.len() {
+        if !eval_cond(ram, &conds[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn split_instant(spec: &SplitSpec, hit: SplitHit) -> (&'static str, u64, u64) {
+    match spec.kind {
+        EventKind::Press(_) => ("start", hit.frame, hit.start_master),
+        EventKind::Ram(_) => ("end", hit.frame + 1, hit.end_master),
+    }
+}
+
+impl SplitTracker {
+    pub fn new(specs: Vec<SplitSpec>) -> SplitTracker {
+        let n = specs.len();
+        let mut prev_true: Vec<bool> = Vec::with_capacity(n);
+        let mut seen: Vec<u64> = Vec::with_capacity(n);
+        let mut pending_start: Vec<Option<u64>> = Vec::with_capacity(n);
+        let mut hits: Vec<Option<SplitHit>> = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            prev_true.push(false);
+            seen.push(0);
+            pending_start.push(None);
+            hits.push(None);
+            i += 1;
+        }
+        SplitTracker { specs, prev_true, seen, pending_start, hits }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    pub fn on_frame_start(&mut self, pads0: u8, start_master: u64) {
+        let mut i = 0;
+        while i < self.specs.len() {
+            if self.hits[i].is_none() && self.pending_start[i].is_none() {
+                if let EventKind::Press(mask) = self.specs[i].kind {
+                    let matched = (pads0 & mask) == mask;
+                    if matched && !self.prev_true[i] {
+                        self.seen[i] += 1;
+                        if self.seen[i] == self.specs[i].occurrence {
+                            self.pending_start[i] = Some(start_master);
+                        }
+                    }
+                    self.prev_true[i] = matched;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub fn on_frame_end(&mut self, frame: u64, start_master: u64, end_master: u64, ram: &[u8; 2048]) {
+        let mut i = 0;
+        while i < self.specs.len() {
+            if let Some(pending_ms) = self.pending_start[i] {
+                self.pending_start[i] = None;
+                self.hits[i] = Some(SplitHit { frame, start_master: pending_ms, end_master });
+            } else if self.hits[i].is_none() {
+                if let EventKind::Ram(ref conds) = self.specs[i].kind {
+                    let matched = all_conds_hold(ram, conds);
+                    if matched && !self.prev_true[i] {
+                        self.seen[i] += 1;
+                        if self.seen[i] == self.specs[i].occurrence {
+                            self.hits[i] = Some(SplitHit { frame, start_master, end_master });
+                        }
+                    }
+                    self.prev_true[i] = matched;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub fn report(&self, intervals: &[IntervalSpec], region: Region) -> Result<String, String> {
+        let mut missing = String::new();
+        let mut i = 0;
+        while i < self.specs.len() {
+            if self.hits[i].is_none() {
+                missing.push_str(&format!(
+                    "ratnes: split '{}' did not occur during the run\n",
+                    self.specs[i].name
+                ));
+            }
+            i += 1;
+        }
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+
+        let mut out = String::new();
+        let mut s = 0;
+        while s < self.specs.len() {
+            let hit = match self.hits[s] {
+                Some(h) => h,
+                None => return Err(String::from("ratnes: internal split error\n")),
+            };
+            let (at_name, _, event_master) = split_instant(&self.specs[s], hit);
+            let elapsed = movie::time::for_region(event_master, region);
+            let formatted = movie::time::format_hms_ms(elapsed);
+            out.push_str(&format!(
+                "split {} at={} frame={} start_master={} end_master={} master={} time={} exact={} + {}/{} s\n",
+                self.specs[s].name,
+                at_name,
+                hit.frame,
+                hit.start_master,
+                hit.end_master,
+                event_master,
+                formatted,
+                elapsed.seconds,
+                elapsed.rem_num,
+                elapsed.rem_den,
+            ));
+            s += 1;
+        }
+
+        let mut k = 0;
+        while k < intervals.len() {
+            out.push_str(&self.format_interval(&intervals[k], region)?);
+            k += 1;
+        }
+        Ok(out)
+    }
+
+    fn format_interval(&self, iv: &IntervalSpec, region: Region) -> Result<String, String> {
+        let si = match find_split(&self.specs, &iv.start_name) {
+            Some(i) => i,
+            None => return Err(format!("ratnes: unknown split '{}'\n", iv.start_name)),
+        };
+        let ei = match find_split(&self.specs, &iv.end_name) {
+            Some(i) => i,
+            None => return Err(format!("ratnes: unknown split '{}'\n", iv.end_name)),
+        };
+        let s_hit = match self.hits[si] {
+            Some(h) => h,
+            None => return Err(format!("ratnes: split '{}' did not occur during the run\n", iv.start_name)),
+        };
+        let e_hit = match self.hits[ei] {
+            Some(h) => h,
+            None => return Err(format!("ratnes: split '{}' did not occur during the run\n", iv.end_name)),
+        };
+        let (s_at, s_boundary, s_master) = split_instant(&self.specs[si], s_hit);
+        let (e_at, e_boundary, e_master) = split_instant(&self.specs[ei], e_hit);
+        if e_boundary < s_boundary || e_master < s_master {
+            return Err(format!(
+                "ratnes: interval '{}..{}' ends before it starts\n",
+                iv.start_name, iv.end_name
+            ));
+        }
+        let d_frames = e_boundary - s_boundary;
+        let d_master = e_master - s_master;
+        let elapsed = movie::time::for_region(d_master, region);
+        let formatted = movie::time::format_hms_ms(elapsed);
+        Ok(format!(
+            "interval {}..{} from={}:{}@{} to={}:{}@{} frames={} master={} time={} exact={} + {}/{} s\n",
+            iv.start_name,
+            iv.end_name,
+            iv.start_name,
+            s_at,
+            s_hit.frame,
+            iv.end_name,
+            e_at,
+            e_hit.frame,
+            d_frames,
+            d_master,
+            formatted,
+            elapsed.seconds,
+            elapsed.rem_num,
+            elapsed.rem_den,
+        ))
+    }
+}

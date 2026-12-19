@@ -62,6 +62,10 @@ pub struct Options {
     pub time: bool,
     /// Console RAM addresses ($0000-$07FF) to print at end of run.
     pub peek: Vec<u16>,
+    /// Named event splits (`NAME=EVENT`).
+    pub splits: Vec<String>,
+    /// Intervals between named splits (`A..B`).
+    pub intervals: Vec<String>,
     /// Write the machine's state at the end of the run (docs/savestate-format.md).
     pub save_state: Option<String>,
     /// Write the state's key at the end of the run: its identity for search.
@@ -90,6 +94,8 @@ impl Options {
             record: None,
             time: false,
             peek: Vec::new(),
+            splits: Vec::new(),
+            intervals: Vec::new(),
             save_state: None,
             save_key: None,
             coverage: None,
@@ -107,12 +113,52 @@ struct RunState {
     trace_lines: String,
     entry: Option<u16>,
     coverage: Option<crate::coverage::Coverage>,
+    tracker: crate::events::SplitTracker,
+    intervals: Vec<crate::events::IntervalSpec>,
+}
+
+fn parse_event_options(
+    options: &Options,
+) -> Result<(Vec<crate::events::SplitSpec>, Vec<crate::events::IntervalSpec>), ()> {
+    let mut splits: Vec<crate::events::SplitSpec> = Vec::new();
+    let mut i = 0;
+    while i < options.splits.len() {
+        match crate::events::parse_split(&options.splits[i]) {
+            Ok(s) => splits.push(s),
+            Err(msg) => {
+                crate::say(&format!("ratnes: {}\n", msg));
+                return Err(());
+            }
+        }
+        i += 1;
+    }
+    let mut intervals: Vec<crate::events::IntervalSpec> = Vec::new();
+    let mut k = 0;
+    while k < options.intervals.len() {
+        match crate::events::parse_interval(&options.intervals[k]) {
+            Ok(iv) => intervals.push(iv),
+            Err(msg) => {
+                crate::say(&format!("ratnes: {}\n", msg));
+                return Err(());
+            }
+        }
+        k += 1;
+    }
+    if let Err(msg) = crate::events::validate_specs(&splits, &intervals) {
+        crate::say(&format!("ratnes: {}\n", msg));
+        return Err(());
+    }
+    Ok((splits, intervals))
 }
 
 pub fn run(options: &Options) -> ExitCode {
     if !validate_options(options) {
         return ExitCode::FAILURE;
     }
+    let (split_specs, interval_specs) = match parse_event_options(options) {
+        Ok(pair) => pair,
+        Err(()) => return ExitCode::FAILURE,
+    };
     let image = match std::fs::read(&options.rom) {
         Ok(image) => image,
         Err(_) => {
@@ -159,7 +205,16 @@ pub fn run(options: &Options) -> ExitCode {
     if options.blargg {
         return run_blargg(&mut nes, &mut out, options);
     }
-    run_normal(&mut nes, &mut out, &image, power_on, loaded_movie.as_ref(), options)
+    run_normal(
+        &mut nes,
+        &mut out,
+        &image,
+        power_on,
+        loaded_movie.as_ref(),
+        options,
+        split_specs,
+        interval_specs,
+    )
 }
 
 fn validate_options(options: &Options) -> bool {
@@ -182,6 +237,10 @@ fn validate_options(options: &Options) -> bool {
             crate::say("ratnes: --record expects a .rnm path\n");
             return false;
         }
+    }
+    if options.blargg && (!options.splits.is_empty() || !options.intervals.is_empty()) {
+        crate::say("ratnes: --split and --interval cannot be used with --blargg\n");
+        return false;
     }
     true
 }
@@ -308,6 +367,8 @@ fn run_normal(
     power_on: PowerOn,
     loaded_movie: Option<&Movie>,
     options: &Options,
+    split_specs: Vec<crate::events::SplitSpec>,
+    intervals: Vec<crate::events::IntervalSpec>,
 ) -> ExitCode {
     let timing = nes::clock::timing(nes.region);
     let resampler = if options.wav.is_some() {
@@ -325,6 +386,8 @@ fn run_normal(
         trace_lines: String::new(),
         entry: options.pc,
         coverage: if options.coverage.is_some() { Some(crate::coverage::Coverage::new()) } else { None },
+        tracker: crate::events::SplitTracker::new(split_specs),
+        intervals,
     };
 
     let movie_len = match loaded_movie {
@@ -333,6 +396,8 @@ fn run_normal(
     };
     let no_explicit_limit = options.frames == 0 && options.cycles == 0;
     let mut cur_frame = frame_for(loaded_movie, 0);
+    let mut frame_start_master: u64 = 0;
+    let mut in_frame = false;
 
     loop {
         if options.cycles != 0 && state.total_cycles >= options.cycles {
@@ -348,6 +413,11 @@ fn run_normal(
                 }
             }
         }
+        if !in_frame {
+            frame_start_master = state.total_master;
+            state.tracker.on_frame_start(cur_frame.pads[0], frame_start_master);
+            in_frame = true;
+        }
         let prev_frame = nes.frames();
         if !step_one_cycle(nes, out, &mut state, cur_frame, options) {
             return ExitCode::FAILURE;
@@ -360,6 +430,13 @@ fn run_normal(
                 state.lag_frames += 1;
             }
             nes.ports.polled = false;
+            state.tracker.on_frame_end(
+                state.completed_frames,
+                frame_start_master,
+                state.total_master,
+                &nes.ram,
+            );
+            in_frame = false;
             if options.record.is_some() {
                 state.recorded.push(cur_frame);
             }
@@ -517,6 +594,15 @@ fn finish_outputs(
     }
     if options.time {
         print_time(state, nes.region);
+    }
+    if !state.tracker.is_empty() {
+        match state.tracker.report(&state.intervals, to_movie_region(nes.region)) {
+            Ok(text) => crate::print(&text),
+            Err(msg) => {
+                crate::say(&msg);
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if !options.peek.is_empty() {
         print_peek(&nes.ram, &options.peek);
