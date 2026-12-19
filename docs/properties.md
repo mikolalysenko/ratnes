@@ -73,9 +73,9 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 | Crate | Specified and proved | Not yet |
 |---|---|---|
 | `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding | That every reachable state is inside the ranges the loader accepts |
-| `crates/cart` | 54 of 69 functions: every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers ([semantics-cart.md](semantics-cart.md)) | The savestate codec |
+| `crates/cart` | Every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers; `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | `Cart::new` (which board a header selects); the codec theorems assume each RAM is under 2^32 bytes |
 | `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
-| `crates/nes` | The CPU's memory map (which part answers each address); the bus code follows it for RAM, open bus and the cartridge ([semantics-nes.md](semantics-nes.md)) | `cycle` as a whole: it needs the CPU's and the PPU's specifications first |
+| `crates/nes` | The clock (divider table, dots per CPU cycle, the access instants), the controller ports, the DMA unit (all 18 methods), and the memory map for RAM, open bus, the cartridge, the APU's registers, the ports and `$4014` ([semantics-nes.md](semantics-nes.md)) | `cycle` as a whole: it needs the CPU's cycle model and the PPU's specification first; the PPU's registers are a parameter of the memory map |
 | `crates/ppu` | Not started | |
 
 The first theorem stated against a specification
@@ -106,7 +106,10 @@ Some other functional facts are proved as well:
 | `Nes::run_frame` | It returns: its loop's measure is the distance to the next vertical blank |
 | `Nes::cycle`, `Nes::run_frame` | The cartridge's ROM bytes are unchanged: a game cannot rewrite itself |
 | The memory map | A write below `$2000` changes the one byte of RAM at the address modulo 2048, and the bus latch, and no other byte of RAM; a read there returns that byte ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
-| The APU's codec | Decoding what `save` wrote gives back the same state; two APU states with equal keys are equal ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt)) |
+| The codecs of the APU and the cartridge | Decoding what `save` wrote gives back the same state; two states with equal keys are equal, for a cartridge given the same ROM ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt), [`crates/cart/proofs/StateCodec.antt`](../crates/cart/proofs/StateCodec.antt)). Both assume the state is inside the ranges the loader accepts |
+| The clock | NTSC and Dendy run exactly three PPU dots per CPU cycle in steady state, PAL sixteen every five cycles; the power-on alignment shifts every dot by a constant ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
+| The controller ports | The buttons reach the machine only through reads of `$4016` and `$4017`: every other read and every write gives the same result whatever is held |
+| OAM DMA | With no DMC DMA in the way, it takes 513 or 514 cycles and copies the 256 bytes of the page written to `$4014`, in order |
 | NROM cartridges | No sequence of CPU or PPU accesses changes the board, the ROM, or what a later read of PRG or CHR ROM returns ([`crates/cart/proofs/Theorems.antt`](../crates/cart/proofs/Theorems.antt)). Super Mario Bros. is one |
 | `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
