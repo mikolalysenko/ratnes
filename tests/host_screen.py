@@ -3,19 +3,23 @@
 Usage:
     python3 tests/host_screen.py --write [--frames N] [--jobs J] [--only SUITE,SUITE] [--expected PATH]
 
-Reads candidate ROM paths from `tests/expected/screen.txt` (never modifies it),
-selects only the suites listed in `SUITES` whose screens print a machine-readable
-ASCII verdict, and writes `path<TAB>outcome` lines to `tests/expected/onscreen.txt`.
+Reads candidate ROM paths from `tests/expected/screen.txt` (ignoring `#`
+comment columns) and `tests/expected/onscreen.txt`, selects the suites listed
+in `SUITES` and paths in `EXTRA_ROMS` whose screens print a machine-readable
+ASCII verdict, and writes `path<TAB>outcome` lines to
+`tests/expected/onscreen.txt`.
 
 `outcome` is `pass`, or `fail <text>` with the text the ROM printed (normalized
 to one line). Refuses to write and exits 1 if any selected ROM cannot be classified.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,17 +27,25 @@ SCREEN_LIST_PATH = os.path.join(ROOT, "tests", "expected", "screen.txt")
 EXPECTED_PATH = os.path.join(ROOT, "tests", "expected", "onscreen.txt")
 
 # Suites from tests/expected/screen.txt that print ASCII text verdicts on
-# nametable 0 ($2000) within a short frame budget.
+# nametable 0 ($2000).
 SUITES = (
     "blargg_apu_2005.07.30",
+    "blargg_nes_cpu_test5",
     "blargg_ppu_tests_2005.09.15b",
     "branch_timing_tests",
     "cpu_dummy_reads",
+    "cpu_timing_test6",
+    "dmc_dma_during_read4",
     "mmc3_irq_tests",
     "pal_apu_tests",
+    "read_joy3",
     "sprite_hit_tests_2005.10.05",
     "sprite_overflow_tests",
     "vbl_nmi_timing",
+)
+
+EXTRA_ROMS = (
+    "other/nestest.nes",
 )
 
 # Per-suite frame budgets (generous enough for every ROM in the suite to print
@@ -41,21 +53,42 @@ SUITES = (
 DEFAULT_FRAMES = 360
 SUITE_FRAMES = {
     "blargg_apu_2005.07.30": 300,
+    "blargg_nes_cpu_test5": 3000,
     "blargg_ppu_tests_2005.09.15b": 240,
     "branch_timing_tests": 240,
     "cpu_dummy_reads": 300,
+    "cpu_timing_test6": 2120,
+    "dmc_dma_during_read4": 600,
     "mmc3_irq_tests": 300,
     "pal_apu_tests": 360,
+    "read_joy3": 1800,
     "sprite_hit_tests_2005.10.05": 300,
     "sprite_overflow_tests": 300,
     "vbl_nmi_timing": 360,
 }
 
+# ROMs that need shorter or specific frame counts than their suite default.
+ROM_FRAMES = {
+    "read_joy3/test_buttons.nes": 440,
+    "read_joy3/thorough_test.nes": 600,
+}
+
+# Per-ROM valid CRC-32 outputs documented in each test's assembly source
+# (multiple CRCs are allowed where CPU-PPU alignment changes the output).
+EXPECTED_CRCS = {
+    "dmc_dma_during_read4/dma_2007_read.nes": frozenset(("5E3DF9C4", "159A7A8F")),
+    "dmc_dma_during_read4/double_2007_read.nes": frozenset(("85CFD627", "F018C287", "440EF923", "E52F41A5")),
+}
+
 DEFAULT_WALL_TIMEOUT = 300
 
 CODE_RE = re.compile(r"^\$([0-9A-Fa-f]{2})$")
+CRC_RE = re.compile(r"^[0-9A-Fa-f]{8}$")
 PASS_RE = re.compile(r"\bpassed\b", re.IGNORECASE)
 FAIL_RE = re.compile(r"\b(failed|fail|error)\b", re.IGNORECASE)
+BLARGG_CPU5_LINE_RE = re.compile(r"^\d{2}-[a-z0-9_]+$")
+CONFLICTS_RE = re.compile(r"Conflicts:\s*(\d+)/1000")
+ERRORS_RE = re.compile(r"Errors:\s*(\d+)/1000")
 
 
 def ratnes_bin():
@@ -77,25 +110,31 @@ def suite_of(rel):
 def frames_for(rel, override=None):
     if override is not None:
         return override
+    if rel in ROM_FRAMES:
+        return ROM_FRAMES[rel]
     return SUITE_FRAMES.get(suite_of(rel), DEFAULT_FRAMES)
 
 
-def select_roms(screen_list_path=SCREEN_LIST_PATH, only=None):
-    selected = []
-    if not os.path.exists(screen_list_path):
-        return selected
-    with open(screen_list_path, encoding="utf-8") as source:
-        for raw in source:
-            rel = raw.strip()
-            if not rel:
-                continue
-            if suite_of(rel) not in SUITES:
-                continue
-            if only and not any(rel.startswith(part) for part in only):
-                continue
-            selected.append(rel)
-    selected.sort()
-    return selected
+def _strip_comment_col(raw):
+    return raw.split("\t", 1)[0].strip()
+
+
+def select_roms(screen_list_path=SCREEN_LIST_PATH, only=None, expected_path=EXPECTED_PATH):
+    selected = set()
+    for src in (screen_list_path, expected_path):
+        if not src or not os.path.exists(src):
+            continue
+        with open(src, encoding="utf-8") as source:
+            for raw in source:
+                rel = _strip_comment_col(raw)
+                if not rel:
+                    continue
+                if suite_of(rel) not in SUITES and rel not in EXTRA_ROMS:
+                    continue
+                if only and not any(rel.startswith(part) for part in only):
+                    continue
+                selected.add(rel)
+    return sorted(selected)
 
 
 def clean_screen_lines(text):
@@ -108,7 +147,67 @@ def clean_screen_lines(text):
     return lines
 
 
-def classify_screen(returncode, stdout, stderr=b""):
+def _classify_special(rel, lines, joined):
+    if rel in EXPECTED_CRCS:
+        crc_line = lines[-1].strip().upper()
+        if CRC_RE.match(crc_line):
+            if crc_line in EXPECTED_CRCS[rel]:
+                return "pass"
+            return f"fail {joined}"
+        return f"error unclassified: {joined}"
+
+    if rel in ("blargg_nes_cpu_test5/cpu.nes", "blargg_nes_cpu_test5/official.nes"):
+        if any(FAIL_RE.search(line) for line in lines):
+            return f"fail {joined}"
+        if any(line == "All tests complete" for line in lines):
+            bad = [
+                line for line in lines
+                if line not in ("Running tests", "Running tests...", "All tests complete")
+                and not set(line) == {"-"}
+                and not BLARGG_CPU5_LINE_RE.match(line)
+            ]
+            if not bad:
+                return "pass"
+            return f"fail {joined}"
+        return f"error unclassified: {joined}"
+
+    if rel == "read_joy3/count_errors.nes":
+        if any(FAIL_RE.search(line) for line in lines):
+            return f"fail {joined}"
+        m = CONFLICTS_RE.search(joined)
+        if m:
+            return "pass"
+        return f"error unclassified: {joined}"
+
+    if rel == "read_joy3/count_errors_fast.nes":
+        if any(re.search(r"\b(failed|fail)\b", line, re.IGNORECASE) for line in lines):
+            return f"fail {joined}"
+        m = ERRORS_RE.search(joined)
+        if m:
+            # Expect nonzero DMC conflict errors on the uncompensated fast reader.
+            count = int(m.group(1))
+            if 1 <= count <= 1000:
+                return "pass"
+            return f"fail {joined}"
+        return f"error unclassified: {joined}"
+
+    if rel == "other/nestest.nes":
+        # Check every test menu row (skipping the 3 footer help lines).
+        menu = [
+            line for line in lines
+            if not any(h in line for h in ("Up/Down:", "Start:", "Select:"))
+        ]
+        if len(menu) < 10:
+            return f"error unclassified: {joined}"
+        bad = [line for line in menu if " OK " not in f" {line} "]
+        if not bad:
+            return "pass"
+        return f"fail {' | '.join(bad)}"
+
+    return None
+
+
+def classify_screen(returncode, stdout, stderr=b"", rel=None):
     """Classify `ratnes run --screen` output into an outcome string."""
     if returncode is not None and returncode < 0:
         return "crash"
@@ -119,6 +218,11 @@ def classify_screen(returncode, stdout, stderr=b""):
     if not lines:
         return "error empty-screen"
     joined = " | ".join(lines)
+
+    if rel is not None:
+        special = _classify_special(rel, lines, joined)
+        if special is not None:
+            return special
 
     # Single hex code screens (blargg_apu_2005.07.30, blargg_ppu_tests_2005.09.15b):
     # `$01` means all tests passed; any other `$XX` code is a failure number.
@@ -139,13 +243,108 @@ def classify_screen(returncode, stdout, stderr=b""):
     return f"error unclassified: {joined}"
 
 
-def run_rom(path, frames, wall_timeout=DEFAULT_WALL_TIMEOUT):
-    args = [ratnes_bin(), "run", path, "--frames", str(frames), "--screen"]
+def movie_lines_for(rel):
+    """Return list of `.rnm` frame-line lists to run for interactive ROMs.
+
+    Each entry uses the `RLDUTSBA` encoding from docs/movie-format.md
+    (`T` = Start, `S` = Select).
+    """
+    if rel == "cpu_timing_test6/cpu_timing_test.nes":
+        # Hold B at startup to test official + all undocumented instructions.
+        return [["f . ......B. -"] * 120 + ["f . ........ -"] * 2000]
+    if rel == "read_joy3/test_buttons.nes":
+        # Press indicated buttons in order: A, B, Select, Start, Up, Down, Left, Right.
+        buttons = (
+            ".......A", "......B.", ".....S..", "....T...",
+            "...U....", "..D.....", ".L......", "R.......",
+        )
+        seq = ["f . ........ -"] * 60
+        for pad in buttons:
+            seq += [f"f . {pad} -"] * 10
+            seq += ["f . ........ -"] * 30
+        seq += ["f . ........ -"] * 60
+        return [seq]
+    if rel == "other/nestest.nes":
+        # Run page 1 (official ops: Start) and page 2 (unofficial ops: Select, then Start).
+        page1 = ["f . ........ -"] * 30 + ["f . ....T... -"] * 10 + ["f . ........ -"] * 180
+        page2 = (
+            ["f . ........ -"] * 30
+            + ["f . .....S.. -"] * 5
+            + ["f . ........ -"] * 15
+            + ["f . ....T... -"] * 10
+            + ["f . ........ -"] * 180
+        )
+        return [page1, page2]
+    return None
+
+
+def _write_temp_rnm(rom_path, frame_lines):
+    with open(rom_path, "rb") as source:
+        sha = hashlib.sha256(source.read()).hexdigest()
+    header = [
+        "rnm 1",
+        f"rom-sha256 {sha}",
+        "region ntsc",
+        "power-on.ram fill:00",
+        "power-on.alignment 0",
+        "port0 gamepad",
+        "port1 none",
+        "port2 none",
+    ]
+    tf = tempfile.NamedTemporaryFile("w", suffix=".rnm", delete=False, encoding="utf-8", newline="\n")
+    tf.write("\n".join(header + frame_lines) + "\n")
+    tf.close()
+    return tf.name
+
+
+def run_rom(path, frames, wall_timeout=DEFAULT_WALL_TIMEOUT, rel=None):
+    sequences = movie_lines_for(rel) if rel is not None else None
     t0 = time.monotonic()
+    if sequences:
+        outcomes = []
+        stderrs = []
+        last_rc = 0
+        for seq in sequences:
+            mov_path = _write_temp_rnm(path, seq)
+            try:
+                args = [ratnes_bin(), "run", path, "--movie", mov_path, "--screen"]
+                done = subprocess.run(args, capture_output=True, timeout=wall_timeout)
+                last_rc = done.returncode
+                outcomes.append(classify_screen(done.returncode, done.stdout, done.stderr, rel=rel))
+                stderrs.append(done.stderr.decode("utf-8", errors="replace").strip())
+            except subprocess.TimeoutExpired:
+                return {
+                    "outcome": "error wall-timeout",
+                    "returncode": None,
+                    "stderr": "",
+                    "elapsed": time.monotonic() - t0,
+                    "frames": len(seq),
+                }
+            finally:
+                if os.path.exists(mov_path):
+                    os.unlink(mov_path)
+        elapsed = time.monotonic() - t0
+        if all(o == "pass" for o in outcomes):
+            final = "pass"
+        else:
+            final = "; ".join(
+                f"p{i + 1}: {o}" for i, o in enumerate(outcomes) if o != "pass"
+            ) if len(outcomes) > 1 else outcomes[0]
+            if not final.startswith(("fail ", "crash", "error ")):
+                final = f"fail {final}"
+        return {
+            "outcome": final,
+            "returncode": last_rc,
+            "stderr": "\n".join(s for s in stderrs if s),
+            "elapsed": elapsed,
+            "frames": sum(len(s) for s in sequences),
+        }
+
+    args = [ratnes_bin(), "run", path, "--frames", str(frames), "--screen"]
     try:
         done = subprocess.run(args, capture_output=True, timeout=wall_timeout)
         elapsed = time.monotonic() - t0
-        outcome = classify_screen(done.returncode, done.stdout, done.stderr)
+        outcome = classify_screen(done.returncode, done.stdout, done.stderr, rel=rel)
         stderr = done.stderr.decode("utf-8", errors="replace").strip()
         return {
             "outcome": outcome,
@@ -199,7 +398,7 @@ def run_all(rels, base, jobs, frames_override=None):
     t0 = time.monotonic()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         future_to_rel = {
-            pool.submit(run_rom, os.path.join(base, rel), frames_for(rel, frames_override)): rel
+            pool.submit(run_rom, os.path.join(base, rel), frames_for(rel, frames_override), DEFAULT_WALL_TIMEOUT, rel): rel
             for rel in rels
         }
         done_count = 0

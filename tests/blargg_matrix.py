@@ -137,17 +137,24 @@ def load_expected(path=EXPECTED_PATH):
     return entries
 
 
-def load_screen(path=SCREEN_PATH):
-    """Read relative ROM paths from screen.txt."""
-    entries = []
+def load_screen_reasons(path=SCREEN_PATH):
+    """Read screen.txt: each ROM that never shows the signature, mapped to the
+    reason written beside it (`path<TAB># reason`), or to "" if it has none
+    because onscreen.txt or pictures.txt judges it."""
+    reasons = {}
     if not os.path.exists(path):
-        return entries
+        return reasons
     with open(path, encoding="utf-8") as source:
         for raw in source:
-            line = raw.strip()
-            if line:
-                entries.append(line)
-    return entries
+            rel, _, comment = raw.rstrip("\n").partition("\t")
+            if rel.strip():
+                reasons[rel.strip()] = comment.strip()
+    return reasons
+
+
+def load_screen(path=SCREEN_PATH):
+    """Read relative ROM paths from screen.txt."""
+    return list(load_screen_reasons(path))
 
 
 def suite_name(rel):
@@ -217,9 +224,12 @@ def format_markdown(expected, screen):
     return "\n".join(lines) + "\n"
 
 
-def write_results(results, expected_path=EXPECTED_PATH, screen_path=SCREEN_PATH, keep=None):
+def write_results(results, expected_path=EXPECTED_PATH, screen_path=SCREEN_PATH, keep=None, reasons=None):
     """Writes both files from `results`. `keep` is (expected, screen) as read
-    from the files before a partial run: ROMs that did not run keep their lines."""
+    from the files before a partial run: ROMs that did not run keep their lines.
+    `reasons` is what load_screen_reasons read: a reason written by hand beside
+    a ROM stays beside it."""
+    reasons = reasons or {}
     outcomes = {}
     if keep is not None:
         for rel, outcome in keep[0]:
@@ -234,7 +244,7 @@ def write_results(results, expected_path=EXPECTED_PATH, screen_path=SCREEN_PATH,
     screen_lines = []
     for rel in sorted(outcomes):
         if outcomes[rel] == "no-signature":
-            screen_lines.append(rel)
+            screen_lines.append(rel + ("\t" + reasons[rel] if reasons.get(rel) else ""))
         else:
             blargg_lines.append(f"{rel}\t{outcomes[rel]}")
     os.makedirs(os.path.dirname(os.path.abspath(expected_path)), exist_ok=True)
@@ -317,7 +327,7 @@ def main(argv=None):
                 print(f"  {r}: {v['outcome']} stderr={v['stderr']!r}", file=sys.stderr)
             return 1
         write_results(results, expected_path=args.expected, screen_path=args.screen,
-                      keep=recorded if only else None)
+                      keep=recorded if only else None, reasons=load_screen_reasons(SCREEN_PATH))
 
     if args.markdown:
         expected = load_expected(args.expected)
