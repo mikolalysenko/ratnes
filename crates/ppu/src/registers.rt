@@ -13,14 +13,38 @@ use super::palette;
 use super::timing;
 use super::Ppu;
 
-/// Advances the I/O latch decay timer by one dot.
+/// Advances the per-bit I/O latch decay timers by one dot.
+/// Each bit decays independently to 0 once unrefreshed for `latch_decay_dots`.
+/// Pinned by ppu_open_bus/ppu_open_bus.nes.
+/// https://www.nesdev.org/wiki/PPU_registers
 pub fn tick_decay(ppu: &mut Ppu) {
-    if ppu.io_latch != 0 && ppu.latch_decay_dots != 0 {
-        ppu.latch_age = ppu.latch_age.saturating_add(1);
-        if ppu.latch_age >= ppu.latch_decay_dots {
-            ppu.io_latch = 0;
-            ppu.latch_age = 0;
+    if ppu.io_latch == 0 || ppu.latch_decay_dots == 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < 8 {
+        if (ppu.io_latch >> i) & 1 != 0 {
+            ppu.latch_age[i] = ppu.latch_age[i].saturating_add(1);
+            if ppu.latch_age[i] >= ppu.latch_decay_dots {
+                ppu.io_latch &= !(1u8 << i);
+                ppu.latch_age[i] = 0;
+            }
         }
+        i += 1;
+    }
+}
+
+/// Refreshes only the bits selected by `mask` in `io_latch` and resets their
+/// decay timers; open-bus bits outside `mask` are preserved and continue aging.
+/// https://www.nesdev.org/wiki/PPU_registers
+fn refresh_latch(ppu: &mut Ppu, value: u8, mask: u8) {
+    ppu.io_latch = (ppu.io_latch & !mask) | (value & mask);
+    let mut i = 0;
+    while i < 8 {
+        if (mask >> i) & 1 != 0 {
+            ppu.latch_age[i] = 0;
+        }
+        i += 1;
     }
 }
 
@@ -37,8 +61,7 @@ pub fn read(ppu: &mut Ppu, reg: u16, cart: &mut Cart) -> u8 {
 
 /// Handles a CPU write of `data` to register `reg` (0-7, i.e. $2000-$2007).
 pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart) {
-    ppu.io_latch = data;
-    ppu.latch_age = 0;
+    refresh_latch(ppu, data, 0xFF);
 
     match reg & 7 {
         0 => {
@@ -91,8 +114,8 @@ fn read_status(ppu: &mut Ppu) -> u8 {
 
     ppu.vblank = false;
     ppu.w = false;
-    ppu.io_latch = status;
-    ppu.latch_age = 0;
+    // Reading $2002 drives and refreshes only bits 7-5; bits 4-0 stay open bus.
+    refresh_latch(ppu, status, 0xE0);
     status
 }
 
@@ -113,8 +136,7 @@ fn read_oam_data(ppu: &mut Ppu) -> u8 {
         }
         b
     };
-    ppu.io_latch = val;
-    ppu.latch_age = 0;
+    refresh_latch(ppu, val, 0xFF);
     val
 }
 
@@ -166,20 +188,20 @@ fn write_addr(ppu: &mut Ppu, data: u8, cart: &mut Cart) {
 
 fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8 {
     let addr = ppu.v & 0x3FFF;
-    let ret = if addr >= 0x3F00 {
+    let (ret, refresh_mask) = if addr >= 0x3F00 {
         let color = palette::read_color(&ppu.palette, addr, ppu.mask);
         // Palette reads return immediately with upper 2 bits from open bus,
         // and still fill the buffer from the mirrored nametable beneath.
+        // Only bits 5-0 are driven and refreshed on the I/O latch.
         ppu.read_buffer = cart.ppu_read(addr & 0x2FFF, &ppu.ciram);
-        (ppu.io_latch & 0xC0) | color
+        ((ppu.io_latch & 0xC0) | color, 0x3F)
     } else {
         let prev = ppu.read_buffer;
         ppu.read_buffer = cart.ppu_read(addr, &ppu.ciram);
-        prev
+        (prev, 0xFF)
     };
     increment_v_after_data_access(ppu, cart);
-    ppu.io_latch = ret;
-    ppu.latch_age = 0;
+    refresh_latch(ppu, ret, refresh_mask);
     ret
 }
 

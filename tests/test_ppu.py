@@ -128,6 +128,32 @@ class PpuTimingTests(unittest.TestCase):
         )
         self.assertEqual(out, ["0 0 1", "261 339 1", "0 0 2", "0 0 3", "0 0 4"])
 
+    def test_odd_frame_skip_latched_at_dot_338(self):
+        # Enable rendering at dot 339 of an odd frame (after dot 338 latch):
+        # dot 340 must NOT be skipped.
+        out_en = self.ppu.run(
+            "warmup 0",
+            f"t {FRAME_DOTS}",  # Advance to odd frame (frame 1)
+            f"t {261 * 341 + 339}",  # After dot 338 ran with rendering off
+            "w 1 0x08",  # Enable BG at dot 339
+            "t 1",  # Runs dot 339 -> must advance to dot 340, not skip
+            "pos",
+        )
+        self.assertEqual(out_en, ["261 340 1"])
+
+        # Disable rendering at dot 339 of an odd frame (after dot 338 latch):
+        # dot 340 MUST be skipped.
+        out_dis = self.ppu.run(
+            "warmup 0",
+            f"t {FRAME_DOTS}",  # Advance to odd frame (frame 1)
+            "w 1 0x08",  # Rendering enabled before dot 338
+            f"t {261 * 341 + 339}",  # After dot 338 ran with rendering on
+            "w 1 0x00",  # Disable BG at dot 339
+            "t 1",  # Runs dot 339 -> must skip dot 340 to (0, 0) frame 2
+            "pos",
+        )
+        self.assertEqual(out_dis, ["0 0 2"])
+
     def test_reset_clears_odd_frame_flag(self):
         out = self.ppu.run(
             "warmup 0",
@@ -288,6 +314,46 @@ class PpuRegisterTests(unittest.TestCase):
             "r 0",  # decayed to 0 at dot 10
         )
         self.assertEqual(out, ["5A", "5A", "5A", "5A", "1A", "1A", "00"])
+
+    def test_io_latch_per_bit_decay_2002_and_palette_2007(self):
+        # Reading $2002 must not refresh low 5 open-bus bits.
+        out_2002 = self.ppu.run(
+            "decay 10",
+            "w 2 0xFF",
+            "t 5",
+            "r 2",  # returns 0x1F; refreshes only bits 7-5 (to 0)
+            "t 4",  # bits 4-0 at age 9 -> still alive
+            "r 0",
+            "t 1",  # bits 4-0 at age 10 -> decayed to 0
+            "r 2",
+        )
+        self.assertEqual(out_2002, ["1F", "1F", "00"])
+
+        # Reading palette via $2007 must not refresh high 2 open-bus bits.
+        out_2007 = self.ppu.run(
+            "warmup 0",
+            "decay 10",
+            *setup_vram_cmds(0x3F00, [0x2A]),
+            "w 6 0x3F",
+            "w 6 0x00",
+            "w 2 0xFF",
+            "t 5",
+            "r 7",  # returns 0xC0 | 0x2A = 0xEA; refreshes only bits 5-0
+            "t 4",  # bits 7-6 at age 9 -> still alive
+            "r 0",
+            "t 1",  # bits 7-6 at age 10 -> decayed to 0
+            "r 0",
+        )
+        self.assertEqual(out_2007, ["EA", "EA", "2A"])
+
+        # Reading OAM byte 2 ($2004) clears and refreshes bits 2-4 in io_latch.
+        out_2004 = self.ppu.run(
+            "w 3 0x02",
+            "w 2 0xFF",
+            "r 4",  # returns 0x00 (masked with 0xE3); refreshes all 8 bits
+            "r 0",
+        )
+        self.assertEqual(out_2004, ["00", "00"])
 
     def test_scroll_and_addr_latch_t_v_x_w(self):
         out = self.ppu.run(
