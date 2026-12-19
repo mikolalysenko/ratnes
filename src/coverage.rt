@@ -1,0 +1,1132 @@
+//! Coverage instrumentation for `ratnes run --coverage FILE`.
+//!
+//! Observes every CPU cycle strictly through the public fields and pure
+//! helpers exposed by `nes::Nes`, without modifying any crate under `crates/`.
+//! Writes a sorted `key value` text report documented in its own header.
+#![dialect(Rust)]
+
+use cart::Region;
+use nes::dma::{BusOwner, DmcPhase};
+use nes::Nes;
+
+const MAX_LINES: usize = 312;
+const DOTS_PER_LINE: usize = 341;
+const HIST_LEN: usize = MAX_LINES * DOTS_PER_LINE;
+const MAX_PAD_BIN: usize = 32;
+
+const HEADER: &str = "\
+# ratnes coverage report (sorted 'key value' lines)
+#
+# apu.dmc_irq_asserted            rising edges of apu.dmc.irq_flag
+# apu.dmc_irq_enabled_writes      writes to $4010 with bit 7 set
+# apu.enable.<ch>                 writes to $4015 enabling pulse1/pulse2/triangle/noise/dmc
+# apu.frame_irq_asserted          rising edges of frame IRQ asserted (flag && !inhibit)
+# apu.frame_irq_enabled_writes    writes to $4017 with bit 6 clear
+# apu.frame_irq_flag_sets         rising edges of apu.frame.irq_flag
+# apu.frame_irq_inhibited_writes  writes to $4017 with bit 6 set
+# apu.w4017.<mode>                writes to $4017 by bits 7-6 (4step/5step, irq_on/irq_off)
+# bus.6000_7fff.read/.write       all CPU accesses to $6000-$7FFF (even if iNES 1.0 inferred PRG RAM)
+# bus.total_cycles                total CPU cycles observed
+# dma.dmc.aborts                  1-cycle aborted DMC halts executed on PUT cycles
+# dma.dmc.read_cycles             BusOwner::DmcRead cycles
+# dma.halt_repeat                 BusOwner::HaltRepeat cycles
+# dma.halt_repeat.<XXXX>          HaltRepeat cycles on I/O address $2000-$401F
+# dma.oam.read_cycles             BusOwner::OamRead cycles
+# dma.oam.start_even              writes to $4014 when apu.odd_cycle is false (PUT; 513 cyc)
+# dma.oam.start_odd               writes to $4014 when apu.odd_cycle is true (GET; 514 cyc)
+# dma.oam.total                   total writes to $4014
+# dma.oam.write_cycles            BusOwner::OamWrite cycles
+# int.<kind>                      interrupts taken (nmi, irq, brk, reset) via bus signature
+# int.<kind>.after_op.<XX>        opcode completed immediately before <kind>
+# int.nmi_hijack_brk              BRK sequences hijacked to the NMI vector ($FFFA/$FFFB)
+# int.irq_edge.during_cycle.<N>   IRQ rising edge at 1-based cycle N of current instruction
+# int.irq_edge.during_dma         IRQ rising edge while DMA halted the CPU
+# int.irq_edge.during_op.<XX>     opcode executing on IRQ rising edge (end-of-cycle sample)
+# int.nmi_edge.during_cycle.<N>   NMI rising edge at 1-based cycle N of current instruction
+# int.nmi_edge.during_dma         NMI rising edge while DMA halted the CPU
+# int.nmi_edge.during_op.<XX>     opcode executing on NMI rising edge (end-of-cycle sample)
+# mirror.ppu.read / .write        CPU accesses to $2008-$3FFF
+# mirror.ram.read / .write        CPU accesses to $0800-$1FFF
+# opcode.<XX>                     executions of opcode byte $XX
+# opcode.total                    total instructions fetched (excluding DMA halts/reset)
+# ports.frames.total              frames completed
+# ports.lag_frames                frames with zero reads of $4016 and $4017
+# ports.reads_4016_per_frame.<N>  frames with N reads of $4016 (32 = 32+)
+# ports.reads_4017_per_frame.<N>  frames with N reads of $4017 (32 = 32+)
+# ports.strobe_writes_per_frame.<N> frames with N writes to $4016 (32 = 32+)
+# ppu.mask_or                     bitwise OR of all bytes written to $2001 (post-warmup)
+# ppu.nmi_suppressed              rising edges of ppu.suppress_nmi
+# ppu.normal_frames               PPU frames of full length (lines*341 dots)
+# ppu.oam_corrupt_pending         rising edges of ppu.oam_corrupt_pending
+# ppu.odd_frame_skips             PPU frames shortened by 1 dot (odd-frame skip)
+# ppu.r2002.halt_repeat           HaltRepeat reads of $2002 (and mirrors)
+# ppu.r2002.near_vbl_clear        $2002 reads near pre-render dot 1 (vbl clear window)
+# ppu.r2002.near_vbl_set          $2002 reads near vblank_start dot 1 (vbl set window)
+# ppu.r2002.s<SSS>.d<DDD>         $2002 reads at exact (scanline, dot) seen by read_status
+# ppu.r2002.total                 total $2002 reads (CPU + HaltRepeat)
+# ppu.r2007_rendering             $2007 reads during rendering (visible/pre-render lines)
+# ppu.render_active_off.mid_frame ppu.rendering_active false edge on visible scanline
+# ppu.render_active_on.mid_frame  ppu.rendering_active true edge on visible scanline
+# ppu.render_off.pre_render       $2001 writes disabling rendering on pre-render line
+# ppu.render_off.total            $2001 writes disabling rendering (bits 3-4 -> 0)
+# ppu.render_off.vblank           $2001 writes disabling rendering in vblank/post-render
+# ppu.render_off.visible          $2001 writes disabling rendering on visible lines
+# ppu.render_on.pre_render        $2001 writes enabling rendering on pre-render line
+# ppu.render_on.total             $2001 writes enabling rendering (bits 3-4 -> nonzero)
+# ppu.render_on.vblank            $2001 writes enabling rendering in vblank/post-render
+# ppu.render_on.visible           $2001 writes enabling rendering on visible lines
+# ppu.spr0_hit.cycle_end.s<SSS>.d<DDD> sprite 0 hit rising edge (post-cycle pos; exact dot in -3..-1)
+# ppu.spr0_hit.sets               rising edges of ppu.sprite0_hit
+# ppu.sprite_8x16_cycles          CPU cycles spent with ppu.ctrl bit 5 set
+# ppu.sprite_overflow.sets        rising edges of ppu.sprite_overflow
+# ppu.vbl_suppressed              rising edges of ppu.suppress_vbl
+# ppu.w2000_rendering.s<SSS>.d<DDD> $2000 writes during rendering at (scanline, dot)
+# ppu.w2000_rendering.total       $2000 writes during rendering (visible/pre-render lines)
+# ppu.w2005_rendering.s<SSS>.d<DDD> $2005 writes during rendering at (scanline, dot)
+# ppu.w2005_rendering.total       $2005 writes during rendering (and .w0/.w1/.visible/.pre_render)
+# ppu.w2006_rendering.s<SSS>.d<DDD> $2006 writes during rendering at (scanline, dot)
+# ppu.w2006_rendering.total       $2006 writes during rendering (and .w0/.w1/.visible/.pre_render)
+# ppu.w2007_rendering             $2007 writes during rendering (visible/pre-render lines)
+# ppu.warmup_ignored              writes to $2000/$2001/$2005/$2006 ignored by warmup
+# reg.<XXXX>.mirror_read/.mirror_write CPU accesses to $2008-$3FFF mapped to $2000-$2007
+# reg.<XXXX>.read / .write        direct CPU accesses to $2000-$2007 and $4000-$4017
+# unmapped.4000_4014.read         CPU reads of write-only APU/OAM DMA addresses (open bus)
+# unmapped.4018_401f.read/.write  CPU accesses to disabled test space
+# unmapped.4020_5fff.read/.write  CPU accesses to $4020-$5FFF
+# unmapped.6000_7fff.read/.write  CPU accesses to $6000-$7FFF when prg_ram is empty
+# unmapped.rom.write              CPU writes to $8000-$FFFF on NROM (mapper 0)
+";
+
+pub struct CycleSnap {
+    owner: BusOwner,
+    addr: u16,
+    data: u8,
+    write: bool,
+    sync_before: bool,
+    reset_edge: bool,
+    odd_cycle: bool,
+    ppu_frame_before: u64,
+    cycle_dots: u64,
+    nmi_before: bool,
+    irq_before: bool,
+    spr0_before: bool,
+    ovf_before: bool,
+    render_active_before: bool,
+    sup_vbl_before: bool,
+    sup_nmi_before: bool,
+    oam_corrupt_before: bool,
+    frame_irq_flag_before: bool,
+    frame_irq_asserted_before: bool,
+    dmc_irq_flag_before: bool,
+    dmc_abort_now: bool,
+}
+
+struct Geom {
+    dots_per_line: u16,
+    visible_lines: u16,
+    vblank_start_line: u16,
+    pre_render_line: u16,
+    lines_per_frame: u16,
+    odd_frame_skip: bool,
+}
+
+fn region_geom(region: Region) -> Geom {
+    match region {
+        Region::Ntsc => Geom {
+            dots_per_line: 341,
+            visible_lines: 240,
+            vblank_start_line: 241,
+            pre_render_line: 261,
+            lines_per_frame: 262,
+            odd_frame_skip: true,
+        },
+        Region::Pal | Region::Dendy => Geom {
+            dots_per_line: 341,
+            visible_lines: 240,
+            vblank_start_line: 241,
+            pre_render_line: 311,
+            lines_per_frame: 312,
+            odd_frame_skip: false,
+        },
+    }
+}
+
+fn dots_until(wait: u64, until: u64, step: u64) -> u16 {
+    let mut w = wait;
+    let mut n: u16 = 0;
+    while w <= until {
+        n = n.wrapping_add(1);
+        w = w.wrapping_add(step);
+    }
+    n
+}
+
+fn advance_pos(nes: &Nes, g: &Geom, n: u16) -> (u16, u16) {
+    let mut line = nes.ppu.scanline;
+    let mut dot = nes.ppu.dot;
+    let mut odd_skip = nes.ppu.odd_skip_latched;
+    let mut i: u16 = 0;
+    while i < n {
+        if line == g.pre_render_line && dot == 338 {
+            odd_skip = (nes.ppu.mask & 0x18) != 0;
+        }
+        let skip = g.odd_frame_skip
+            && nes.ppu.odd_frame
+            && line == g.pre_render_line
+            && dot == g.dots_per_line - 2
+            && odd_skip;
+        if skip {
+            line = 0;
+            dot = 0;
+            odd_skip = false;
+        } else {
+            dot = dot.wrapping_add(1);
+            if dot >= g.dots_per_line {
+                dot = 0;
+                line = line.wrapping_add(1);
+                if line >= g.lines_per_frame {
+                    line = 0;
+                    odd_skip = false;
+                }
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    (line, dot)
+}
+
+fn rendering_at(nes: &Nes, dots: u16) -> bool {
+    if nes.ppu.mask_delay > 0 && dots >= nes.ppu.mask_delay as u16 {
+        nes.ppu.mask_next_active
+    } else {
+        nes.ppu.rendering_active
+    }
+}
+
+fn hist_index(line: u16, dot: u16) -> usize {
+    (line as usize) * DOTS_PER_LINE + (dot as usize)
+}
+
+fn inc_hist(hist: &mut Vec<u64>, line: u16, dot: u16) {
+    let idx = hist_index(line, dot);
+    if idx < hist.len() {
+        hist[idx] = hist[idx].wrapping_add(1);
+    }
+}
+
+pub struct Coverage {
+    total_cycles: u64,
+    opcodes: [u64; 256],
+    opcode_total: u64,
+
+    // Registers $2000-$2007 (direct and mirrored) and $4000-$4017.
+    ppu_read: [u64; 8],
+    ppu_write: [u64; 8],
+    ppu_mirror_read: [u64; 8],
+    ppu_mirror_write: [u64; 8],
+    io_read: [u64; 24],
+    io_write: [u64; 24],
+
+    // Mirrors and unmapped accesses.
+    mirror_ram_read: u64,
+    mirror_ram_write: u64,
+    mirror_ppu_read: u64,
+    mirror_ppu_write: u64,
+    unmapped_4000_4014_read: u64,
+    unmapped_4018_401f_read: u64,
+    unmapped_4018_401f_write: u64,
+    unmapped_4020_5fff_read: u64,
+    unmapped_4020_5fff_write: u64,
+    unmapped_6000_7fff_read: u64,
+    unmapped_6000_7fff_write: u64,
+    bus_6000_7fff_read: u64,
+    bus_6000_7fff_write: u64,
+    unmapped_rom_write: u64,
+
+    // DMA counters.
+    dma_oam_start_odd: u64,
+    dma_oam_start_even: u64,
+    dma_oam_read_cycles: u64,
+    dma_oam_write_cycles: u64,
+    dma_dmc_read_cycles: u64,
+    dma_dmc_aborts: u64,
+    dma_halt_repeat: u64,
+    dma_halt_repeat_io: [u64; 32],
+    dma_halt_repeat_2002: u64,
+
+    // PPU timing histograms and flags.
+    r2002_hist: Vec<u64>,
+    r2002_total: u64,
+    r2002_near_vbl_set: u64,
+    r2002_near_vbl_clear: u64,
+    w2000_rend_hist: Vec<u64>,
+    w2000_rend_total: u64,
+    w2005_rend_hist: Vec<u64>,
+    w2005_rend_total: u64,
+    w2005_rend_w0: u64,
+    w2005_rend_w1: u64,
+    w2005_rend_visible: u64,
+    w2005_rend_pre_render: u64,
+    w2006_rend_hist: Vec<u64>,
+    w2006_rend_total: u64,
+    w2006_rend_w0: u64,
+    w2006_rend_w1: u64,
+    w2006_rend_visible: u64,
+    w2006_rend_pre_render: u64,
+    r2007_rendering: u64,
+    w2007_rendering: u64,
+    render_on_visible: u64,
+    render_on_pre_render: u64,
+    render_on_vblank: u64,
+    render_off_visible: u64,
+    render_off_pre_render: u64,
+    render_off_vblank: u64,
+    render_active_on_mid: u64,
+    render_active_off_mid: u64,
+    mask_or: u8,
+    spr0_hist: Vec<u64>,
+    spr0_sets: u64,
+    spr_ovf_sets: u64,
+    sprite_8x16_cycles: u64,
+    vbl_suppressed: u64,
+    nmi_suppressed: u64,
+    oam_corrupt_pending: u64,
+    warmup_ignored: u64,
+    ppu_frame_dots: u64,
+    odd_frame_skips: u64,
+    normal_frames: u64,
+
+    // APU flags and modes.
+    apu_enable: [u64; 5],
+    apu_frame_irq_en_writes: u64,
+    apu_frame_irq_inh_writes: u64,
+    apu_dmc_irq_en_writes: u64,
+    apu_w4017_mode: [u64; 4],
+    apu_frame_irq_flag_sets: u64,
+    apu_frame_irq_asserted: u64,
+    apu_dmc_irq_asserted: u64,
+
+    // Interrupt tracking via 6502 bus-access signatures.
+    int_counts: [u64; 4], // 0=nmi, 1=irq, 2=brk, 3=reset
+    int_after_op: [[u64; 256]; 4],
+    int_nmi_hijack_brk: u64,
+    nmi_edge_during_op: [u64; 256],
+    nmi_edge_during_dma: u64,
+    nmi_edge_during_cycle: [u64; 16],
+    irq_edge_during_op: [u64; 256],
+    irq_edge_during_dma: u64,
+    irq_edge_during_cycle: [u64; 16],
+
+    // Live instruction/interrupt tracking state.
+    has_cur_op: bool,
+    cur_op: u8,
+    cur_cycle: u8,
+    in_brk: bool,
+    stack_run: u8,
+    last_stack_write: bool,
+    last_stack_b: bool,
+    vec_lo: u16,
+
+    // Controller reads per frame.
+    frame_reads_4016: u64,
+    frame_reads_4017: u64,
+    frame_strobe_writes: u64,
+    reads_4016_hist: [u64; MAX_PAD_BIN + 1],
+    reads_4017_hist: [u64; MAX_PAD_BIN + 1],
+    strobe_hist: [u64; MAX_PAD_BIN + 1],
+    frames_total: u64,
+    lag_frames: u64,
+}
+
+impl Coverage {
+    pub fn new() -> Coverage {
+        Coverage {
+            total_cycles: 0, opcodes: [0; 256], opcode_total: 0,
+            ppu_read: [0; 8], ppu_write: [0; 8],
+            ppu_mirror_read: [0; 8], ppu_mirror_write: [0; 8],
+            io_read: [0; 24], io_write: [0; 24],
+            mirror_ram_read: 0, mirror_ram_write: 0,
+            mirror_ppu_read: 0, mirror_ppu_write: 0,
+            unmapped_4000_4014_read: 0,
+            unmapped_4018_401f_read: 0, unmapped_4018_401f_write: 0,
+            unmapped_4020_5fff_read: 0, unmapped_4020_5fff_write: 0,
+            unmapped_6000_7fff_read: 0, unmapped_6000_7fff_write: 0,
+            bus_6000_7fff_read: 0, bus_6000_7fff_write: 0,
+            unmapped_rom_write: 0,
+            dma_oam_start_odd: 0, dma_oam_start_even: 0,
+            dma_oam_read_cycles: 0, dma_oam_write_cycles: 0,
+            dma_dmc_read_cycles: 0, dma_dmc_aborts: 0,
+            dma_halt_repeat: 0, dma_halt_repeat_io: [0; 32], dma_halt_repeat_2002: 0,
+            r2002_hist: vec![0; HIST_LEN], r2002_total: 0,
+            r2002_near_vbl_set: 0, r2002_near_vbl_clear: 0,
+            w2000_rend_hist: vec![0; HIST_LEN], w2000_rend_total: 0,
+            w2005_rend_hist: vec![0; HIST_LEN], w2005_rend_total: 0,
+            w2005_rend_w0: 0, w2005_rend_w1: 0,
+            w2005_rend_visible: 0, w2005_rend_pre_render: 0,
+            w2006_rend_hist: vec![0; HIST_LEN], w2006_rend_total: 0,
+            w2006_rend_w0: 0, w2006_rend_w1: 0,
+            w2006_rend_visible: 0, w2006_rend_pre_render: 0,
+            r2007_rendering: 0, w2007_rendering: 0,
+            render_on_visible: 0, render_on_pre_render: 0, render_on_vblank: 0,
+            render_off_visible: 0, render_off_pre_render: 0, render_off_vblank: 0,
+            render_active_on_mid: 0, render_active_off_mid: 0,
+            mask_or: 0,
+            spr0_hist: vec![0; HIST_LEN], spr0_sets: 0, spr_ovf_sets: 0,
+            sprite_8x16_cycles: 0, vbl_suppressed: 0, nmi_suppressed: 0,
+            oam_corrupt_pending: 0, warmup_ignored: 0,
+            ppu_frame_dots: 0, odd_frame_skips: 0, normal_frames: 0,
+            apu_enable: [0; 5],
+            apu_frame_irq_en_writes: 0, apu_frame_irq_inh_writes: 0,
+            apu_dmc_irq_en_writes: 0, apu_w4017_mode: [0; 4],
+            apu_frame_irq_flag_sets: 0, apu_frame_irq_asserted: 0,
+            apu_dmc_irq_asserted: 0,
+            int_counts: [0; 4], int_after_op: [[0; 256]; 4], int_nmi_hijack_brk: 0,
+            nmi_edge_during_op: [0; 256], nmi_edge_during_dma: 0,
+            nmi_edge_during_cycle: [0; 16],
+            irq_edge_during_op: [0; 256], irq_edge_during_dma: 0,
+            irq_edge_during_cycle: [0; 16],
+            has_cur_op: false, cur_op: 0, cur_cycle: 0, in_brk: false,
+            stack_run: 0, last_stack_write: false, last_stack_b: false, vec_lo: 0,
+            frame_reads_4016: 0, frame_reads_4017: 0, frame_strobe_writes: 0,
+            reads_4016_hist: [0; MAX_PAD_BIN + 1],
+            reads_4017_hist: [0; MAX_PAD_BIN + 1],
+            strobe_hist: [0; MAX_PAD_BIN + 1],
+            frames_total: 0, lag_frames: 0,
+        }
+    }
+
+    pub fn on_power_cycle(&mut self) {
+        self.ppu_frame_dots = 0;
+        self.has_cur_op = false;
+        self.cur_op = 0;
+        self.cur_cycle = 0;
+        self.in_brk = false;
+        self.stack_run = 0;
+        self.vec_lo = 0;
+    }
+
+    /// Snapshot and record pre-cycle state, run via caller's `nes.cycle`, then
+    /// call `after_cycle`.
+    pub fn before_cycle(&mut self, nes: &Nes, reset_line: bool) -> CycleSnap {
+        let pins = nes.cpu.pins();
+        let mut dma_copy = nes.dma;
+        let odd_cycle = nes.apu.odd_cycle;
+        let dmc_abort_now = nes.dma.dmc_phase == DmcPhase::Abort && !odd_cycle;
+        let owner = dma_copy.step(pins.write, odd_cycle);
+        let timing = nes::clock::timing(nes.region);
+        let cycle_dots = dots_until(nes.clock.ppu_wait, timing.cpu_div, timing.ppu_div) as u64;
+        let snap = CycleSnap {
+            owner,
+            addr: pins.addr,
+            data: pins.data,
+            write: pins.write,
+            sync_before: nes.cpu.sync(),
+            reset_edge: reset_line && !nes.reset_held,
+            odd_cycle,
+            ppu_frame_before: nes.ppu.frame,
+            cycle_dots,
+            nmi_before: nes.ppu.nmi(),
+            irq_before: nes.apu.irq() || nes.cart.irq(),
+            spr0_before: nes.ppu.sprite0_hit,
+            ovf_before: nes.ppu.sprite_overflow,
+            render_active_before: nes.ppu.rendering_active,
+            sup_vbl_before: nes.ppu.suppress_vbl,
+            sup_nmi_before: nes.ppu.suppress_nmi,
+            oam_corrupt_before: nes.ppu.oam_corrupt_pending,
+            frame_irq_flag_before: nes.apu.frame.irq_flag,
+            frame_irq_asserted_before: nes.apu.frame.irq_flag && !nes.apu.frame.irq_inhibit,
+            dmc_irq_flag_before: nes.apu.dmc.irq_flag,
+            dmc_abort_now,
+        };
+        if dmc_abort_now {
+            self.dma_dmc_aborts = self.dma_dmc_aborts.wrapping_add(1);
+        }
+        self.record_bus_access(nes, &snap);
+        snap
+    }
+
+    pub fn after_cycle(&mut self, nes: &Nes, snap: &CycleSnap) {
+        self.total_cycles = self.total_cycles.wrapping_add(1);
+        let g = region_geom(nes.region);
+        let sync_after = nes.cpu.sync();
+
+        self.update_ppu_after(nes, snap, &g);
+        self.update_apu_after(nes, snap);
+        self.update_cpu_and_int(nes, snap, sync_after);
+    }
+
+    pub fn on_frame_boundary(&mut self) {
+        self.frames_total = self.frames_total.wrapping_add(1);
+        if self.frame_reads_4016 == 0 && self.frame_reads_4017 == 0 {
+            self.lag_frames = self.lag_frames.wrapping_add(1);
+        }
+        let b16 = clamp_bin(self.frame_reads_4016);
+        let b17 = clamp_bin(self.frame_reads_4017);
+        let bs = clamp_bin(self.frame_strobe_writes);
+        self.reads_4016_hist[b16] = self.reads_4016_hist[b16].wrapping_add(1);
+        self.reads_4017_hist[b17] = self.reads_4017_hist[b17].wrapping_add(1);
+        self.strobe_hist[bs] = self.strobe_hist[bs].wrapping_add(1);
+        self.frame_reads_4016 = 0;
+        self.frame_reads_4017 = 0;
+        self.frame_strobe_writes = 0;
+    }
+
+    fn record_bus_access(&mut self, nes: &Nes, snap: &CycleSnap) {
+        match snap.owner {
+            BusOwner::OamRead(_) => {
+                self.dma_oam_read_cycles = self.dma_oam_read_cycles.wrapping_add(1);
+                return;
+            }
+            BusOwner::OamWrite(_) => {
+                self.dma_oam_write_cycles = self.dma_oam_write_cycles.wrapping_add(1);
+                return;
+            }
+            BusOwner::DmcRead(_) => {
+                self.dma_dmc_read_cycles = self.dma_dmc_read_cycles.wrapping_add(1);
+                return;
+            }
+            BusOwner::HaltRepeat => {
+                self.record_halt_repeat(nes, snap.addr);
+                return;
+            }
+            BusOwner::Cpu => {}
+        }
+        self.record_cpu_access(nes, snap);
+    }
+
+    fn record_halt_repeat(&mut self, nes: &Nes, addr: u16) {
+        self.dma_halt_repeat = self.dma_halt_repeat.wrapping_add(1);
+        if addr >= 0x4000 && addr <= 0x401F {
+            let idx = (addr - 0x4000) as usize;
+            self.dma_halt_repeat_io[idx] = self.dma_halt_repeat_io[idx].wrapping_add(1);
+            if addr == 0x4016 {
+                self.frame_reads_4016 = self.frame_reads_4016.wrapping_add(1);
+            } else if addr == 0x4017 {
+                self.frame_reads_4017 = self.frame_reads_4017.wrapping_add(1);
+            }
+        } else if addr >= 0x2000 && addr < 0x4000 && (addr & 7) == 2 {
+            self.dma_halt_repeat_2002 = self.dma_halt_repeat_2002.wrapping_add(1);
+            self.record_r2002(nes);
+        }
+    }
+
+    fn record_cpu_access(&mut self, nes: &Nes, snap: &CycleSnap) {
+        let addr = snap.addr;
+        let write = snap.write;
+        if addr < 0x0800 {
+            return;
+        }
+        if addr < 0x2000 {
+            if write {
+                self.mirror_ram_write = self.mirror_ram_write.wrapping_add(1);
+            } else {
+                self.mirror_ram_read = self.mirror_ram_read.wrapping_add(1);
+            }
+            return;
+        }
+        if addr < 0x4000 {
+            self.record_ppu_access(nes, snap);
+            return;
+        }
+        if addr < 0x4018 {
+            self.record_io_access(addr, snap.data, write, snap.odd_cycle);
+            return;
+        }
+        if addr < 0x4020 {
+            if write {
+                self.unmapped_4018_401f_write = self.unmapped_4018_401f_write.wrapping_add(1);
+            } else {
+                self.unmapped_4018_401f_read = self.unmapped_4018_401f_read.wrapping_add(1);
+            }
+        } else if addr < 0x6000 {
+            if write {
+                self.unmapped_4020_5fff_write = self.unmapped_4020_5fff_write.wrapping_add(1);
+            } else {
+                self.unmapped_4020_5fff_read = self.unmapped_4020_5fff_read.wrapping_add(1);
+            }
+        } else if addr < 0x8000 {
+            if write {
+                self.bus_6000_7fff_write = self.bus_6000_7fff_write.wrapping_add(1);
+            } else {
+                self.bus_6000_7fff_read = self.bus_6000_7fff_read.wrapping_add(1);
+            }
+            if nes.cart.prg_ram.is_empty() {
+                if write {
+                    self.unmapped_6000_7fff_write = self.unmapped_6000_7fff_write.wrapping_add(1);
+                } else {
+                    self.unmapped_6000_7fff_read = self.unmapped_6000_7fff_read.wrapping_add(1);
+                }
+            }
+        } else if write && nes.cart.rom.header.mapper == 0 {
+            self.unmapped_rom_write = self.unmapped_rom_write.wrapping_add(1);
+        }
+    }
+
+    fn record_ppu_access(&mut self, nes: &Nes, snap: &CycleSnap) {
+        let reg = (snap.addr & 7) as usize;
+        let mirrored = snap.addr >= 0x2008;
+        if snap.write {
+            if mirrored {
+                self.mirror_ppu_write = self.mirror_ppu_write.wrapping_add(1);
+                self.ppu_mirror_write[reg] = self.ppu_mirror_write[reg].wrapping_add(1);
+            } else {
+                self.ppu_write[reg] = self.ppu_write[reg].wrapping_add(1);
+            }
+            self.record_ppu_write_detail(nes, reg, snap.data);
+        } else {
+            if mirrored {
+                self.mirror_ppu_read = self.mirror_ppu_read.wrapping_add(1);
+                self.ppu_mirror_read[reg] = self.ppu_mirror_read[reg].wrapping_add(1);
+            } else {
+                self.ppu_read[reg] = self.ppu_read[reg].wrapping_add(1);
+            }
+            if reg == 2 {
+                self.record_r2002(nes);
+            } else if reg == 7 {
+                let (line, _dot, rend) = self.access_pos(nes, false);
+                let g = region_geom(nes.region);
+                if rend && (line < g.visible_lines || line == g.pre_render_line) {
+                    self.r2007_rendering = self.r2007_rendering.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    fn access_pos(&self, nes: &Nes, is_write: bool) -> (u16, u16, bool) {
+        let timing = nes::clock::timing(nes.region);
+        let at = if is_write { timing.write_at } else { timing.read_at };
+        let dots = dots_until(nes.clock.ppu_wait, at, timing.ppu_div);
+        let g = region_geom(nes.region);
+        let (line, dot) = advance_pos(nes, &g, dots);
+        (line, dot, rendering_at(nes, dots))
+    }
+
+    fn record_r2002(&mut self, nes: &Nes) {
+        let (line, dot, _rend) = self.access_pos(nes, false);
+        let g = region_geom(nes.region);
+        self.r2002_total = self.r2002_total.wrapping_add(1);
+        inc_hist(&mut self.r2002_hist, line, dot);
+        let near_set = (line == g.vblank_start_line && dot <= 6)
+            || (line == g.visible_lines && dot >= g.dots_per_line - 3);
+        let near_clear = (line == g.pre_render_line && dot <= 6)
+            || (line == g.pre_render_line - 1 && dot >= g.dots_per_line - 3);
+        if near_set {
+            self.r2002_near_vbl_set = self.r2002_near_vbl_set.wrapping_add(1);
+        }
+        if near_clear {
+            self.r2002_near_vbl_clear = self.r2002_near_vbl_clear.wrapping_add(1);
+        }
+    }
+
+    fn record_ppu_write_detail(&mut self, nes: &Nes, reg: usize, data: u8) {
+        if nes.ppu.warming_up && (reg == 0 || reg == 1 || reg == 5 || reg == 6) {
+            self.warmup_ignored = self.warmup_ignored.wrapping_add(1);
+            return;
+        }
+        let g = region_geom(nes.region);
+        let (line, dot, rend) = self.access_pos(nes, true);
+        let in_render_line = line < g.visible_lines || line == g.pre_render_line;
+        if reg == 0 && in_render_line && rend {
+            self.w2000_rend_total = self.w2000_rend_total.wrapping_add(1);
+            inc_hist(&mut self.w2000_rend_hist, line, dot);
+        } else if reg == 1 {
+            self.mask_or |= data;
+            let old_on = (nes.ppu.mask & 0x18) != 0;
+            let new_on = (data & 0x18) != 0;
+            if !old_on && new_on {
+                if line < g.visible_lines {
+                    self.render_on_visible = self.render_on_visible.wrapping_add(1);
+                } else if line == g.pre_render_line {
+                    self.render_on_pre_render = self.render_on_pre_render.wrapping_add(1);
+                } else {
+                    self.render_on_vblank = self.render_on_vblank.wrapping_add(1);
+                }
+            } else if old_on && !new_on {
+                if line < g.visible_lines {
+                    self.render_off_visible = self.render_off_visible.wrapping_add(1);
+                } else if line == g.pre_render_line {
+                    self.render_off_pre_render = self.render_off_pre_render.wrapping_add(1);
+                } else {
+                    self.render_off_vblank = self.render_off_vblank.wrapping_add(1);
+                }
+            }
+        } else if reg == 5 && in_render_line && rend {
+            self.w2005_rend_total = self.w2005_rend_total.wrapping_add(1);
+            inc_hist(&mut self.w2005_rend_hist, line, dot);
+            if nes.ppu.w {
+                self.w2005_rend_w1 = self.w2005_rend_w1.wrapping_add(1);
+            } else {
+                self.w2005_rend_w0 = self.w2005_rend_w0.wrapping_add(1);
+            }
+            if line < g.visible_lines {
+                self.w2005_rend_visible = self.w2005_rend_visible.wrapping_add(1);
+            } else {
+                self.w2005_rend_pre_render = self.w2005_rend_pre_render.wrapping_add(1);
+            }
+        } else if reg == 6 && in_render_line && rend {
+            self.w2006_rend_total = self.w2006_rend_total.wrapping_add(1);
+            inc_hist(&mut self.w2006_rend_hist, line, dot);
+            if nes.ppu.w {
+                self.w2006_rend_w1 = self.w2006_rend_w1.wrapping_add(1);
+            } else {
+                self.w2006_rend_w0 = self.w2006_rend_w0.wrapping_add(1);
+            }
+            if line < g.visible_lines {
+                self.w2006_rend_visible = self.w2006_rend_visible.wrapping_add(1);
+            } else {
+                self.w2006_rend_pre_render = self.w2006_rend_pre_render.wrapping_add(1);
+            }
+        } else if reg == 7 && in_render_line && rend {
+            self.w2007_rendering = self.w2007_rendering.wrapping_add(1);
+        }
+    }
+
+    fn record_io_access(&mut self, addr: u16, data: u8, write: bool, odd_cycle: bool) {
+        let idx = (addr - 0x4000) as usize;
+        if write {
+            self.io_write[idx] = self.io_write[idx].wrapping_add(1);
+            if addr == 0x4010 && (data & 0x80) != 0 {
+                self.apu_dmc_irq_en_writes = self.apu_dmc_irq_en_writes.wrapping_add(1);
+            } else if addr == 0x4014 {
+                if odd_cycle {
+                    self.dma_oam_start_odd = self.dma_oam_start_odd.wrapping_add(1);
+                } else {
+                    self.dma_oam_start_even = self.dma_oam_start_even.wrapping_add(1);
+                }
+            } else if addr == 0x4015 {
+                let mut bit = 0usize;
+                while bit < 5 {
+                    if ((data >> bit) & 1) != 0 {
+                        self.apu_enable[bit] = self.apu_enable[bit].wrapping_add(1);
+                    }
+                    bit += 1;
+                }
+            } else if addr == 0x4016 {
+                self.frame_strobe_writes = self.frame_strobe_writes.wrapping_add(1);
+            } else if addr == 0x4017 {
+                let mode_idx = ((data >> 6) & 0x03) as usize;
+                self.apu_w4017_mode[mode_idx] = self.apu_w4017_mode[mode_idx].wrapping_add(1);
+                if (data & 0x40) != 0 {
+                    self.apu_frame_irq_inh_writes = self.apu_frame_irq_inh_writes.wrapping_add(1);
+                } else {
+                    self.apu_frame_irq_en_writes = self.apu_frame_irq_en_writes.wrapping_add(1);
+                }
+            }
+        } else {
+            self.io_read[idx] = self.io_read[idx].wrapping_add(1);
+            if addr <= 0x4014 {
+                self.unmapped_4000_4014_read = self.unmapped_4000_4014_read.wrapping_add(1);
+            } else if addr == 0x4016 {
+                self.frame_reads_4016 = self.frame_reads_4016.wrapping_add(1);
+            } else if addr == 0x4017 {
+                self.frame_reads_4017 = self.frame_reads_4017.wrapping_add(1);
+            }
+        }
+    }
+
+    fn update_ppu_after(&mut self, nes: &Nes, snap: &CycleSnap, g: &Geom) {
+        if nes.ppu.frame != snap.ppu_frame_before {
+            let full = (g.lines_per_frame as u64) * (g.dots_per_line as u64);
+            let new_pos = (nes.ppu.scanline as u64) * (g.dots_per_line as u64) + (nes.ppu.dot as u64);
+            let finished = self.ppu_frame_dots.wrapping_add(snap.cycle_dots).wrapping_sub(new_pos);
+            if finished == full.wrapping_sub(1) {
+                self.odd_frame_skips = self.odd_frame_skips.wrapping_add(1);
+            } else {
+                self.normal_frames = self.normal_frames.wrapping_add(1);
+            }
+            self.ppu_frame_dots = new_pos;
+        } else {
+            self.ppu_frame_dots = self.ppu_frame_dots.wrapping_add(snap.cycle_dots);
+        }
+
+        if !snap.spr0_before && nes.ppu.sprite0_hit {
+            self.spr0_sets = self.spr0_sets.wrapping_add(1);
+            inc_hist(&mut self.spr0_hist, nes.ppu.scanline, nes.ppu.dot);
+        }
+        if !snap.ovf_before && nes.ppu.sprite_overflow {
+            self.spr_ovf_sets = self.spr_ovf_sets.wrapping_add(1);
+        }
+        if (nes.ppu.ctrl & 0x20) != 0 {
+            self.sprite_8x16_cycles = self.sprite_8x16_cycles.wrapping_add(1);
+        }
+        if !snap.sup_vbl_before && nes.ppu.suppress_vbl {
+            self.vbl_suppressed = self.vbl_suppressed.wrapping_add(1);
+        }
+        if !snap.sup_nmi_before && nes.ppu.suppress_nmi {
+            self.nmi_suppressed = self.nmi_suppressed.wrapping_add(1);
+        }
+        if !snap.oam_corrupt_before && nes.ppu.oam_corrupt_pending {
+            self.oam_corrupt_pending = self.oam_corrupt_pending.wrapping_add(1);
+        }
+        if snap.render_active_before != nes.ppu.rendering_active && nes.ppu.scanline < g.visible_lines {
+            if nes.ppu.rendering_active {
+                self.render_active_on_mid = self.render_active_on_mid.wrapping_add(1);
+            } else {
+                self.render_active_off_mid = self.render_active_off_mid.wrapping_add(1);
+            }
+        }
+    }
+
+    fn update_apu_after(&mut self, nes: &Nes, snap: &CycleSnap) {
+        if !snap.frame_irq_flag_before && nes.apu.frame.irq_flag {
+            self.apu_frame_irq_flag_sets = self.apu_frame_irq_flag_sets.wrapping_add(1);
+        }
+        if !snap.dmc_irq_flag_before && nes.apu.dmc.irq_flag {
+            self.apu_dmc_irq_asserted = self.apu_dmc_irq_asserted.wrapping_add(1);
+        }
+        let frame_irq_now = nes.apu.frame.irq_flag && !nes.apu.frame.irq_inhibit;
+        if !snap.frame_irq_asserted_before && frame_irq_now {
+            self.apu_frame_irq_asserted = self.apu_frame_irq_asserted.wrapping_add(1);
+        }
+    }
+
+    fn update_cpu_and_int(&mut self, nes: &Nes, snap: &CycleSnap, sync_after: bool) {
+        let is_cpu = snap.owner == BusOwner::Cpu;
+        let nmi_after = nes.ppu.nmi();
+        let irq_after = nes.apu.irq() || nes.cart.irq();
+        if !snap.nmi_before && nmi_after {
+            if !is_cpu {
+                self.nmi_edge_during_dma = self.nmi_edge_during_dma.wrapping_add(1);
+            } else if self.has_cur_op {
+                self.nmi_edge_during_op[self.cur_op as usize] =
+                    self.nmi_edge_during_op[self.cur_op as usize].wrapping_add(1);
+                let c = clamp_cycle(self.cur_cycle);
+                self.nmi_edge_during_cycle[c] = self.nmi_edge_during_cycle[c].wrapping_add(1);
+            }
+        }
+        if !snap.irq_before && irq_after {
+            if !is_cpu {
+                self.irq_edge_during_dma = self.irq_edge_during_dma.wrapping_add(1);
+            } else if self.has_cur_op {
+                self.irq_edge_during_op[self.cur_op as usize] =
+                    self.irq_edge_during_op[self.cur_op as usize].wrapping_add(1);
+                let c = clamp_cycle(self.cur_cycle);
+                self.irq_edge_during_cycle[c] = self.irq_edge_during_cycle[c].wrapping_add(1);
+            }
+        }
+
+        if snap.reset_edge {
+            self.in_brk = false;
+            self.stack_run = 0;
+            self.vec_lo = 0;
+            return;
+        }
+        if !is_cpu {
+            return;
+        }
+
+        if snap.sync_before && !sync_after {
+            let op = nes.internal_bus;
+            self.opcodes[op as usize] = self.opcodes[op as usize].wrapping_add(1);
+            self.opcode_total = self.opcode_total.wrapping_add(1);
+            self.stack_run = 0;
+            self.vec_lo = 0;
+            if op == 0x00 {
+                self.in_brk = true;
+            } else {
+                self.in_brk = false;
+                self.has_cur_op = true;
+                self.cur_op = op;
+                self.cur_cycle = 1;
+            }
+            return;
+        }
+
+        if !snap.sync_before {
+            if !self.in_brk && self.cur_cycle < 255 {
+                self.cur_cycle = self.cur_cycle.wrapping_add(1);
+            }
+            self.step_int_detector(snap, sync_after);
+        }
+    }
+
+    fn step_int_detector(&mut self, snap: &CycleSnap, sync_after: bool) {
+        if self.vec_lo != 0 {
+            if !snap.write && snap.addr == self.vec_lo.wrapping_add(1) && sync_after {
+                let kind = if self.vec_lo == 0xFFFC && !self.last_stack_write {
+                    3usize
+                } else if self.vec_lo == 0xFFFA && self.last_stack_write {
+                    if self.in_brk {
+                        self.int_nmi_hijack_brk = self.int_nmi_hijack_brk.wrapping_add(1);
+                    }
+                    0usize
+                } else if self.vec_lo == 0xFFFE && self.last_stack_write {
+                    if self.in_brk && self.last_stack_b { 2usize } else { 1usize }
+                } else {
+                    4usize
+                };
+                if kind < 4 {
+                    self.int_counts[kind] = self.int_counts[kind].wrapping_add(1);
+                    if self.has_cur_op {
+                        let op = self.cur_op as usize;
+                        self.int_after_op[kind][op] = self.int_after_op[kind][op].wrapping_add(1);
+                    }
+                }
+            }
+            self.vec_lo = 0;
+            self.stack_run = 0;
+            self.in_brk = false;
+            return;
+        }
+
+        if snap.addr >= 0x0100 && snap.addr <= 0x01FF {
+            if self.stack_run == 0 || snap.write == self.last_stack_write {
+                if self.stack_run < 255 {
+                    self.stack_run = self.stack_run.wrapping_add(1);
+                }
+                self.last_stack_write = snap.write;
+                self.last_stack_b = (snap.data & 0x10) != 0;
+            } else {
+                self.stack_run = 1;
+                self.last_stack_write = snap.write;
+                self.last_stack_b = (snap.data & 0x10) != 0;
+            }
+            return;
+        }
+
+        if self.stack_run >= 3
+            && !snap.write
+            && (snap.addr == 0xFFFA || snap.addr == 0xFFFC || snap.addr == 0xFFFE)
+        {
+            self.vec_lo = snap.addr;
+            return;
+        }
+
+        self.stack_run = 0;
+    }
+
+    pub fn format_report(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        self.push_summary(&mut lines);
+        self.push_regs(&mut lines);
+        self.push_opcodes(&mut lines);
+        self.push_interrupts(&mut lines);
+        self.push_ppu_hists(&mut lines);
+        self.push_ports(&mut lines);
+        lines.sort();
+
+        let mut out = String::from(HEADER);
+        let mut i = 0;
+        while i < lines.len() {
+            out.push_str(&lines[i]);
+            out.push('\n');
+            i += 1;
+        }
+        out
+    }
+
+    fn push_summary(&self, lines: &mut Vec<String>) {
+        push_kv(lines, "bus.total_cycles", self.total_cycles);
+        push_kv(lines, "opcode.total", self.opcode_total);
+        push_kv(lines, "mirror.ram.read", self.mirror_ram_read);
+        push_kv(lines, "mirror.ram.write", self.mirror_ram_write);
+        push_kv(lines, "mirror.ppu.read", self.mirror_ppu_read);
+        push_kv(lines, "mirror.ppu.write", self.mirror_ppu_write);
+        push_kv(lines, "unmapped.4000_4014.read", self.unmapped_4000_4014_read);
+        push_kv(lines, "unmapped.4018_401f.read", self.unmapped_4018_401f_read);
+        push_kv(lines, "unmapped.4018_401f.write", self.unmapped_4018_401f_write);
+        push_kv(lines, "unmapped.4020_5fff.read", self.unmapped_4020_5fff_read);
+        push_kv(lines, "unmapped.4020_5fff.write", self.unmapped_4020_5fff_write);
+        push_kv(lines, "unmapped.6000_7fff.read", self.unmapped_6000_7fff_read);
+        push_kv(lines, "unmapped.6000_7fff.write", self.unmapped_6000_7fff_write);
+        push_kv(lines, "bus.6000_7fff.read", self.bus_6000_7fff_read);
+        push_kv(lines, "bus.6000_7fff.write", self.bus_6000_7fff_write);
+        push_kv(lines, "unmapped.rom.write", self.unmapped_rom_write);
+
+        push_kv(lines, "dma.oam.total", self.dma_oam_start_odd + self.dma_oam_start_even);
+        push_kv(lines, "dma.oam.start_odd", self.dma_oam_start_odd);
+        push_kv(lines, "dma.oam.start_even", self.dma_oam_start_even);
+        push_kv(lines, "dma.oam.read_cycles", self.dma_oam_read_cycles);
+        push_kv(lines, "dma.oam.write_cycles", self.dma_oam_write_cycles);
+        push_kv(lines, "dma.dmc.read_cycles", self.dma_dmc_read_cycles);
+        push_kv(lines, "dma.dmc.aborts", self.dma_dmc_aborts);
+        push_kv(lines, "dma.halt_repeat", self.dma_halt_repeat);
+        push_kv(lines, "ppu.r2002.halt_repeat", self.dma_halt_repeat_2002);
+
+        push_kv(lines, "ppu.r2002.total", self.r2002_total);
+        push_kv(lines, "ppu.r2002.near_vbl_set", self.r2002_near_vbl_set);
+        push_kv(lines, "ppu.r2002.near_vbl_clear", self.r2002_near_vbl_clear);
+        push_kv(lines, "ppu.w2000_rendering.total", self.w2000_rend_total);
+        push_kv(lines, "ppu.w2005_rendering.total", self.w2005_rend_total);
+        push_kv(lines, "ppu.w2005_rendering.w0", self.w2005_rend_w0);
+        push_kv(lines, "ppu.w2005_rendering.w1", self.w2005_rend_w1);
+        push_kv(lines, "ppu.w2005_rendering.visible", self.w2005_rend_visible);
+        push_kv(lines, "ppu.w2005_rendering.pre_render", self.w2005_rend_pre_render);
+        push_kv(lines, "ppu.w2006_rendering.total", self.w2006_rend_total);
+        push_kv(lines, "ppu.w2006_rendering.w0", self.w2006_rend_w0);
+        push_kv(lines, "ppu.w2006_rendering.w1", self.w2006_rend_w1);
+        push_kv(lines, "ppu.w2006_rendering.visible", self.w2006_rend_visible);
+        push_kv(lines, "ppu.w2006_rendering.pre_render", self.w2006_rend_pre_render);
+        push_kv(lines, "ppu.r2007_rendering", self.r2007_rendering);
+        push_kv(lines, "ppu.w2007_rendering", self.w2007_rendering);
+        push_kv(lines, "ppu.render_on.total", self.render_on_visible + self.render_on_pre_render + self.render_on_vblank);
+        push_kv(lines, "ppu.render_on.visible", self.render_on_visible);
+        push_kv(lines, "ppu.render_on.pre_render", self.render_on_pre_render);
+        push_kv(lines, "ppu.render_on.vblank", self.render_on_vblank);
+        push_kv(lines, "ppu.render_off.total", self.render_off_visible + self.render_off_pre_render + self.render_off_vblank);
+        push_kv(lines, "ppu.render_off.visible", self.render_off_visible);
+        push_kv(lines, "ppu.render_off.pre_render", self.render_off_pre_render);
+        push_kv(lines, "ppu.render_off.vblank", self.render_off_vblank);
+        push_kv(lines, "ppu.render_active_on.mid_frame", self.render_active_on_mid);
+        push_kv(lines, "ppu.render_active_off.mid_frame", self.render_active_off_mid);
+        lines.push(format!("ppu.mask_or 0x{:02X}", self.mask_or));
+        push_kv(lines, "ppu.spr0_hit.sets", self.spr0_sets);
+        push_kv(lines, "ppu.sprite_overflow.sets", self.spr_ovf_sets);
+        push_kv(lines, "ppu.sprite_8x16_cycles", self.sprite_8x16_cycles);
+        push_kv(lines, "ppu.vbl_suppressed", self.vbl_suppressed);
+        push_kv(lines, "ppu.nmi_suppressed", self.nmi_suppressed);
+        push_kv(lines, "ppu.oam_corrupt_pending", self.oam_corrupt_pending);
+        push_kv(lines, "ppu.warmup_ignored", self.warmup_ignored);
+        push_kv(lines, "ppu.odd_frame_skips", self.odd_frame_skips);
+        push_kv(lines, "ppu.normal_frames", self.normal_frames);
+
+        push_kv(lines, "apu.enable.pulse1", self.apu_enable[0]);
+        push_kv(lines, "apu.enable.pulse2", self.apu_enable[1]);
+        push_kv(lines, "apu.enable.triangle", self.apu_enable[2]);
+        push_kv(lines, "apu.enable.noise", self.apu_enable[3]);
+        push_kv(lines, "apu.enable.dmc", self.apu_enable[4]);
+        push_kv(lines, "apu.frame_irq_enabled_writes", self.apu_frame_irq_en_writes);
+        push_kv(lines, "apu.frame_irq_inhibited_writes", self.apu_frame_irq_inh_writes);
+        push_kv(lines, "apu.dmc_irq_enabled_writes", self.apu_dmc_irq_en_writes);
+        push_kv(lines, "apu.w4017.4step_irq_on", self.apu_w4017_mode[0]);
+        push_kv(lines, "apu.w4017.4step_irq_off", self.apu_w4017_mode[1]);
+        push_kv(lines, "apu.w4017.5step_irq_on", self.apu_w4017_mode[2]);
+        push_kv(lines, "apu.w4017.5step_irq_off", self.apu_w4017_mode[3]);
+        push_kv(lines, "apu.frame_irq_flag_sets", self.apu_frame_irq_flag_sets);
+        push_kv(lines, "apu.frame_irq_asserted", self.apu_frame_irq_asserted);
+        push_kv(lines, "apu.dmc_irq_asserted", self.apu_dmc_irq_asserted);
+    }
+
+    fn push_regs(&self, lines: &mut Vec<String>) {
+        let mut r = 0usize;
+        while r < 8 {
+            let addr = 0x2000 + r;
+            push_kv(lines, &format!("reg.{:04X}.read", addr), self.ppu_read[r]);
+            push_kv(lines, &format!("reg.{:04X}.write", addr), self.ppu_write[r]);
+            if self.ppu_mirror_read[r] > 0 {
+                push_kv(lines, &format!("reg.{:04X}.mirror_read", addr), self.ppu_mirror_read[r]);
+            }
+            if self.ppu_mirror_write[r] > 0 {
+                push_kv(lines, &format!("reg.{:04X}.mirror_write", addr), self.ppu_mirror_write[r]);
+            }
+            r += 1;
+        }
+        let mut i = 0usize;
+        while i < 24 {
+            let addr = 0x4000 + i;
+            push_kv(lines, &format!("reg.{:04X}.read", addr), self.io_read[i]);
+            push_kv(lines, &format!("reg.{:04X}.write", addr), self.io_write[i]);
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < 32 {
+            if self.dma_halt_repeat_io[j] > 0 {
+                push_kv(lines, &format!("dma.halt_repeat.{:04X}", 0x4000 + j), self.dma_halt_repeat_io[j]);
+            }
+            j += 1;
+        }
+    }
+
+    fn push_opcodes(&self, lines: &mut Vec<String>) {
+        let mut op = 0usize;
+        while op < 256 {
+            if self.opcodes[op] > 0 {
+                push_kv(lines, &format!("opcode.{:02X}", op), self.opcodes[op]);
+            }
+            op += 1;
+        }
+    }
+
+    fn push_interrupts(&self, lines: &mut Vec<String>) {
+        let names = ["nmi", "irq", "brk", "reset"];
+        let mut k = 0usize;
+        while k < 4 {
+            push_kv(lines, &format!("int.{}", names[k]), self.int_counts[k]);
+            let mut op = 0usize;
+            while op < 256 {
+                if self.int_after_op[k][op] > 0 {
+                    push_kv(lines, &format!("int.{}.after_op.{:02X}", names[k], op), self.int_after_op[k][op]);
+                }
+                op += 1;
+            }
+            k += 1;
+        }
+        push_kv(lines, "int.nmi_hijack_brk", self.int_nmi_hijack_brk);
+        push_kv(lines, "int.nmi_edge.during_dma", self.nmi_edge_during_dma);
+        push_kv(lines, "int.irq_edge.during_dma", self.irq_edge_during_dma);
+        let mut op = 0usize;
+        while op < 256 {
+            if self.nmi_edge_during_op[op] > 0 {
+                push_kv(lines, &format!("int.nmi_edge.during_op.{:02X}", op), self.nmi_edge_during_op[op]);
+            }
+            if self.irq_edge_during_op[op] > 0 {
+                push_kv(lines, &format!("int.irq_edge.during_op.{:02X}", op), self.irq_edge_during_op[op]);
+            }
+            op += 1;
+        }
+        let mut c = 0usize;
+        while c < 16 {
+            if self.nmi_edge_during_cycle[c] > 0 {
+                push_kv(lines, &format!("int.nmi_edge.during_cycle.{}", c), self.nmi_edge_during_cycle[c]);
+            }
+            if self.irq_edge_during_cycle[c] > 0 {
+                push_kv(lines, &format!("int.irq_edge.during_cycle.{}", c), self.irq_edge_during_cycle[c]);
+            }
+            c += 1;
+        }
+    }
+
+    fn push_ppu_hists(&self, lines: &mut Vec<String>) {
+        push_hist(lines, "ppu.r2002", &self.r2002_hist);
+        push_hist(lines, "ppu.w2000_rendering", &self.w2000_rend_hist);
+        push_hist(lines, "ppu.w2005_rendering", &self.w2005_rend_hist);
+        push_hist(lines, "ppu.w2006_rendering", &self.w2006_rend_hist);
+        push_hist(lines, "ppu.spr0_hit.cycle_end", &self.spr0_hist);
+    }
+
+    fn push_ports(&self, lines: &mut Vec<String>) {
+        push_kv(lines, "ports.frames.total", self.frames_total);
+        push_kv(lines, "ports.lag_frames", self.lag_frames);
+        let mut n = 0usize;
+        while n <= MAX_PAD_BIN {
+            if self.reads_4016_hist[n] > 0 {
+                push_kv(lines, &format!("ports.reads_4016_per_frame.{}", n), self.reads_4016_hist[n]);
+            }
+            if self.reads_4017_hist[n] > 0 {
+                push_kv(lines, &format!("ports.reads_4017_per_frame.{}", n), self.reads_4017_hist[n]);
+            }
+            if self.strobe_hist[n] > 0 {
+                push_kv(lines, &format!("ports.strobe_writes_per_frame.{}", n), self.strobe_hist[n]);
+            }
+            n += 1;
+        }
+    }
+}
+
+fn push_kv(lines: &mut Vec<String>, key: &str, value: u64) {
+    lines.push(format!("{} {}", key, value));
+}
+
+fn push_hist(lines: &mut Vec<String>, prefix: &str, hist: &[u64]) {
+    let mut line = 0usize;
+    while line < MAX_LINES {
+        let base = line * DOTS_PER_LINE;
+        let mut dot = 0usize;
+        while dot < DOTS_PER_LINE {
+            let count = hist[base + dot];
+            if count > 0 {
+                lines.push(format!("{}.s{:03}.d{:03} {}", prefix, line, dot, count));
+            }
+            dot += 1;
+        }
+        line += 1;
+    }
+}
+
+fn clamp_bin(v: u64) -> usize {
+    if v >= MAX_PAD_BIN as u64 { MAX_PAD_BIN } else { v as usize }
+}
+
+fn clamp_cycle(c: u8) -> usize {
+    if c >= 15 { 15 } else { c as usize }
+}
