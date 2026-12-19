@@ -54,7 +54,7 @@ def functions(path):
 # Crates whose every function is proved total by the hosted job, and how many
 # functions each may still exempt with `#[partial]`. A number here only ever
 # goes down; a crate is added when its proof is merged. See docs/proving.md.
-PROVED_TOTAL = {"cpu": 0, "apu": 0, "cart": 0, "movie": 0, "ppu": 17}
+PROVED_TOTAL = {"cpu": 0, "apu": 0, "cart": 0, "movie": 0, "ppu": 0}
 
 
 class Rules(unittest.TestCase):

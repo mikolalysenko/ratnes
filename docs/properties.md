@@ -29,8 +29,8 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 Verified:
 
 - [ ] `cycle` is total: for every state and every input it returns and does not panic (#10).
-      The CPU, APU, cartridge and movie crates are proved; the PPU nearly; the console crate
-      that ties them together is in progress.
+      The CPU, APU, PPU, cartridge and movie crates are proved; the console crate that ties
+      them together is in progress.
 - [ ] Equal state keys give equal futures, as a theorem and not only as a test.
 - [ ] `cycle` computes a written specification of the console (#11).
 
@@ -54,7 +54,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 91 | 0 |
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 69 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 93 | 0 |
-| `crates/ppu` | The registers' decoding, timing, sprite evaluation and the codec | 81 | 17, which call the cartridge and waited for its proof; being removed |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 81 | 0 |
 | `crates/nes`, `crates/search` | In progress | | |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
@@ -71,6 +71,8 @@ specification (#11):
 | `Apu::levels` | Each channel's level is inside its DAC's range (15, or 127 for the DMC) |
 | `movie::time` | An elapsed time's remainder is a reduced fraction below one |
 | `Cpu` | The two fixed bits of the status register hold after power-on and after every flag update |
+| `Ppu::tick` | Each dot either brings the next start of vertical blank closer or is that start, so a frame always ends ([`crates/ppu/specs`](../crates/ppu/specs/Lib.antt)) |
+| `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
 
 What is not proved yet: that `cycle` as a whole is total (the console crate is in progress),
 that equal state keys give equal futures, and that `cycle` computes a written specification of
