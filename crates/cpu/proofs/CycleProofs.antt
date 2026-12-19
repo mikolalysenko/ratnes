@@ -3,12 +3,13 @@
 -- architectural state (`specs.Instructions`) for interrupts, reset, and official
 -- instruction classes.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
 from RattleIntegers.Integer use modulo, negsuc, pos, ℤ, ◌+ℤ◌
-from native.Bool use eqb, leb
-from std.Bool use Bool, cond, false, true
+from native.Bool use all_below, eqb, eqb-eq-false_iff, leb, of_all_below
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
-from std.Option use some
+from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from Rattle.cpu.specs.Ops use
     FLAG_B, FLAG_C, FLAG_D, FLAG_I, FLAG_U, FLAG_V,
@@ -16,7 +17,11 @@ from Rattle.cpu.specs.Ops use
 from Rattle.cpu.specs.Instructions use
     Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
     MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
-    Mem, Mode, OBrk, OPhp, OPlp, Op, Regs, State,
+    Mem, Mode, OAdc, OAnd, OAsl, OBcc, OBcs, OBeq, OBit, OBmi, OBne, OBpl, OBrk,
+    OBvc, OBvs, OClc, OCld, OCli, OClv, OCmp, OCpx, OCpy, ODec, ODex, ODey,
+    OEor, OInc, OInx, OIny, OJmp, OJsr, OLda, OLdx, OLdy, OLsr, ONop, OOra,
+    OPha, OPhp, OPla, OPlp, ORol, ORor, ORti, ORts, OSbc, OSec, OSed, OSei,
+    OSta, OStx, OSty, OTax, OTay, OTsx, OTxa, OTxs, OTya, Op, Regs, State,
     abs_addr, abx_addr, aby_addr, apply_imp, apply_read, apply_rmw,
     branch_page_crossed, branch_tag, branch_target, decode_official,
     exec_instr, exec_irq, exec_nmi, exec_reset, hi8, is_rmw, is_store,
@@ -27,8 +32,9 @@ from Rattle.cpu.specs.Cycles use
     BusOp, Read, Write, cycles_instr, trace_instr, trace_irq, trace_nmi, trace_reset
 from Rattle.cpu.specs.CycleStep use
     Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset, PhExec, PhFetch,
-    PhInterrupt, core_clock_official, core_pins, core_regs, fetch_core, int_core,
-    run_cycles, step_sys
+    PhInterrupt, core_clock_official, core_pins, core_regs, exec_imp_spec,
+    exec_read_spec, exec_rmw_spec, fetch_core, int_core, run_cycles, step_sys,
+    store_val_spec
 
 -- Pointwise helper for RMW dummy write overwritten by final write.
 cond_same : {A : Type 0} (b : Bool) (x y z : A) → cond b x (cond b y z) ≡ cond b x z
@@ -249,3 +255,2779 @@ rel_taken_cross_cycles_ok r m op hdec htag htaken hcross =
     let htarget_lt : target < 65536 = modulo_lt_65536 _ in
     let hjoin : u16_of (lo8 target) (hi8 target) ≡ target = u16_of_lo_hi target htarget_lt in
     grind_qf (hdec, htag, htaken, hcross, hpc11, hjoin)
+
+-- ---------------------------------------------------------------------------
+-- Shared helpers for the remaining 18 official addressing modes
+-- ---------------------------------------------------------------------------
+
+-- Peel cycle 1 (`PhFetch` → `PhExec`) for any non-BRK official instruction.
+fetch_exec_ok : (n : ℕ) (r : Regs) (m : Mem) (instr : Instr)
+    → decode_official (m r.pc) ≡ some instr
+    → eqb (mode_tag instr.mode instr.op) 33 ≡ false
+    → run_cycles (suc n) (fetch_core r) m ≡
+      let c1 : Core = record (fetch_core r) {
+        opcode = m r.pc;
+        mode = mode_tag instr.mode instr.op;
+        op = op_tag instr.op;
+        pc = wrap16_add r.pc 1;
+        step = 1;
+        phase = PhExec;
+      } in
+      let rest : List BusOp × (Core × Mem) = run_cycles n c1 m in
+      (Read r.pc ∷ rest.0, rest.1)
+fetch_exec_ok n r m instr hdec hnotbrk =
+    let h1 : run_cycles (suc n) (fetch_core r) m ≡
+      let c1 : Core = core_clock_official (fetch_core r) (m r.pc) in
+      let rest : List BusOp × (Core × Mem) = run_cycles n c1 m in
+      (Read r.pc ∷ rest.0, rest.1) = refl in
+    h1 ∙ grind_qf (hdec, hnotbrk)
+
+-- Indexed effective-address arithmetic for 8-bit bytes `lo, hi, idx < 256`.
+indexed_addr_eq : (lo hi idx : ℕ) → lo < 256 → hi < 256 → idx < 256
+    → u16_of ((lo + idx) % 256) (cond (leb 256 (lo + idx)) ((hi + 1) % 256) hi)
+      ≡ wrap16_add (u16_of lo hi) idx
+indexed_addr_eq lo hi idx hlo hhi hidx =
+    grind_qf only (hlo, hhi, hidx)
+
+indexed_nocross_eq : (lo hi idx : ℕ) → lo < 256 → hi < 256 → idx < 256
+    → leb 256 (lo + idx) ≡ false
+    → u16_of ((lo + idx) % 256) hi ≡ wrap16_add (u16_of lo hi) idx
+indexed_nocross_eq lo hi idx hlo hhi hidx hnc = grind_qf (hlo, hhi, hidx, hnc)
+
+indexed_cross_eq : (lo hi idx : ℕ) → lo < 256 → hi < 256 → idx < 256
+    → leb 256 (lo + idx) ≡ true
+    → u16_of ((lo + idx) % 256) ((hi + 1) % 256) ≡ wrap16_add (u16_of lo hi) idx
+indexed_cross_eq lo hi idx hlo hhi hidx hc = grind_qf (hlo, hhi, hidx, hc)
+
+page_crossed_u16_eq : (lo hi idx : ℕ) → lo < 256 → hi < 256 → idx < 256
+    → page_crossed (u16_of lo hi) idx ≡ leb 256 (lo + idx)
+page_crossed_u16_eq lo hi idx hlo hhi hidx =
+    let hlo_eq : u16_of lo hi % 256 ≡ lo = omega in
+    let hidx_eq : idx % 256 ≡ idx = omega in
+    ap (λ a. leb 256 (a + idx % 256)) hlo_eq ∙ ap (λ b. leb 256 (lo + b)) hidx_eq
+
+unfixed_u16_eq : (lo hi idx : ℕ) → lo < 256 → hi < 256
+    → u16_of ((lo8 (u16_of lo hi) + idx) % 256) (hi8 (u16_of lo hi))
+      ≡ u16_of ((lo + idx) % 256) hi
+unfixed_u16_eq lo hi idx hlo hhi = omega
+
+u16_of_bytes_eq : (lo hi : ℕ) → lo < 256 → hi < 256 → u16_of lo hi ≡ lo + 256 * hi
+u16_of_bytes_eq lo hi hlo hhi = omega
+
+-- No official `MZpy` instruction is an RMW operation.
+check_no_zpy_rmw : ℕ → Bool
+check_no_zpy_rmw op =
+    elim (decode_official op) [
+      | some instr ↦
+          elim instr.mode [
+            | MZpy ↦ cond (is_rmw instr.op) false true
+            | _ ↦ true
+          ]
+      | none ↦ true
+    ]
+
+all_no_zpy_rmw : all_below 256 check_no_zpy_rmw ≡ true
+unfolding check_no_zpy_rmw
+all_no_zpy_rmw = refl
+
+decode_zpy_not_rmw : (op_byte : ℕ) (op : Op) → op_byte < 256
+    → decode_official op_byte ≡ some (record { op = op; mode = MZpy })
+    → is_rmw op ≡ false
+unfolding check_no_zpy_rmw
+decode_zpy_not_rmw op_byte op hlt hdec =
+    let hok = of_all_below 256 check_no_zpy_rmw all_no_zpy_rmw op_byte hlt in
+    grind_qf only (hok, hdec)
+
+-- Tag-to-Op agreement lemmas (exact, by case analysis on `Op`).
+store_val_at : (op : Op) (c : Core)
+    → store_val_spec (record c { op = op_tag op }) ≡ store_byte (core_regs c) op
+store_val_at OOra _ = refl
+store_val_at OAnd _ = refl
+store_val_at OEor _ = refl
+store_val_at OAdc _ = refl
+store_val_at OSbc _ = refl
+store_val_at OCmp _ = refl
+store_val_at OCpx _ = refl
+store_val_at OCpy _ = refl
+store_val_at OBit _ = refl
+store_val_at OLda _ = refl
+store_val_at OLdx _ = refl
+store_val_at OLdy _ = refl
+store_val_at OSta _ = refl
+store_val_at OStx _ = refl
+store_val_at OSty _ = refl
+store_val_at OAsl _ = refl
+store_val_at OLsr _ = refl
+store_val_at ORol _ = refl
+store_val_at ORor _ = refl
+store_val_at OInc _ = refl
+store_val_at ODec _ = refl
+store_val_at OInx _ = refl
+store_val_at OIny _ = refl
+store_val_at ODex _ = refl
+store_val_at ODey _ = refl
+store_val_at OTax _ = refl
+store_val_at OTay _ = refl
+store_val_at OTsx _ = refl
+store_val_at OTxa _ = refl
+store_val_at OTxs _ = refl
+store_val_at OTya _ = refl
+store_val_at OClc _ = refl
+store_val_at OCld _ = refl
+store_val_at OCli _ = refl
+store_val_at OClv _ = refl
+store_val_at OSec _ = refl
+store_val_at OSed _ = refl
+store_val_at OSei _ = refl
+store_val_at ONop _ = refl
+store_val_at OPha _ = refl
+store_val_at OPhp _ = refl
+store_val_at OPla _ = refl
+store_val_at OPlp _ = refl
+store_val_at OBpl _ = refl
+store_val_at OBmi _ = refl
+store_val_at OBvc _ = refl
+store_val_at OBvs _ = refl
+store_val_at OBcc _ = refl
+store_val_at OBcs _ = refl
+store_val_at OBne _ = refl
+store_val_at OBeq _ = refl
+store_val_at OJmp _ = refl
+store_val_at OJsr _ = refl
+store_val_at ORts _ = refl
+store_val_at ORti _ = refl
+store_val_at OBrk _ = refl
+
+exec_read_at : (op : Op) (c : Core) (val : ℕ)
+    → core_regs (exec_read_spec (record c { op = op_tag op }) val) ≡ apply_read (core_regs c) op val
+exec_read_at OOra _ _ = refl
+exec_read_at OAnd _ _ = refl
+exec_read_at OEor _ _ = refl
+exec_read_at OAdc _ _ = refl
+exec_read_at OSbc _ _ = refl
+exec_read_at OCmp _ _ = refl
+exec_read_at OCpx _ _ = refl
+exec_read_at OCpy _ _ = refl
+exec_read_at OBit _ _ = refl
+exec_read_at OLda _ _ = refl
+exec_read_at OLdx _ _ = refl
+exec_read_at OLdy _ _ = refl
+exec_read_at OSta _ _ = refl
+exec_read_at OStx _ _ = refl
+exec_read_at OSty _ _ = refl
+exec_read_at OAsl _ _ = refl
+exec_read_at OLsr _ _ = refl
+exec_read_at ORol _ _ = refl
+exec_read_at ORor _ _ = refl
+exec_read_at OInc _ _ = refl
+exec_read_at ODec _ _ = refl
+exec_read_at OInx _ _ = refl
+exec_read_at OIny _ _ = refl
+exec_read_at ODex _ _ = refl
+exec_read_at ODey _ _ = refl
+exec_read_at OTax _ _ = refl
+exec_read_at OTay _ _ = refl
+exec_read_at OTsx _ _ = refl
+exec_read_at OTxa _ _ = refl
+exec_read_at OTxs _ _ = refl
+exec_read_at OTya _ _ = refl
+exec_read_at OClc _ _ = refl
+exec_read_at OCld _ _ = refl
+exec_read_at OCli _ _ = refl
+exec_read_at OClv _ _ = refl
+exec_read_at OSec _ _ = refl
+exec_read_at OSed _ _ = refl
+exec_read_at OSei _ _ = refl
+exec_read_at ONop _ _ = refl
+exec_read_at OPha _ _ = refl
+exec_read_at OPhp _ _ = refl
+exec_read_at OPla _ _ = refl
+exec_read_at OPlp _ _ = refl
+exec_read_at OBpl _ _ = refl
+exec_read_at OBmi _ _ = refl
+exec_read_at OBvc _ _ = refl
+exec_read_at OBvs _ _ = refl
+exec_read_at OBcc _ _ = refl
+exec_read_at OBcs _ _ = refl
+exec_read_at OBne _ _ = refl
+exec_read_at OBeq _ _ = refl
+exec_read_at OJmp _ _ = refl
+exec_read_at OJsr _ _ = refl
+exec_read_at ORts _ _ = refl
+exec_read_at ORti _ _ = refl
+exec_read_at OBrk _ _ = refl
+
+exec_rmw_at : (op : Op) (c : Core) (val : ℕ)
+    → exec_rmw_spec (record c { op = op_tag op }) val
+      ≡ (record c { op = op_tag op; p = (apply_rmw (core_regs c) op val).0.p },
+         (apply_rmw (core_regs c) op val).1)
+exec_rmw_at OOra _ _ = refl
+exec_rmw_at OAnd _ _ = refl
+exec_rmw_at OEor _ _ = refl
+exec_rmw_at OAdc _ _ = refl
+exec_rmw_at OSbc _ _ = refl
+exec_rmw_at OCmp _ _ = refl
+exec_rmw_at OCpx _ _ = refl
+exec_rmw_at OCpy _ _ = refl
+exec_rmw_at OBit _ _ = refl
+exec_rmw_at OLda _ _ = refl
+exec_rmw_at OLdx _ _ = refl
+exec_rmw_at OLdy _ _ = refl
+exec_rmw_at OSta _ _ = refl
+exec_rmw_at OStx _ _ = refl
+exec_rmw_at OSty _ _ = refl
+exec_rmw_at OAsl _ _ = refl
+exec_rmw_at OLsr _ _ = refl
+exec_rmw_at ORol _ _ = refl
+exec_rmw_at ORor _ _ = refl
+exec_rmw_at OInc _ _ = refl
+exec_rmw_at ODec _ _ = refl
+exec_rmw_at OInx _ _ = refl
+exec_rmw_at OIny _ _ = refl
+exec_rmw_at ODex _ _ = refl
+exec_rmw_at ODey _ _ = refl
+exec_rmw_at OTax _ _ = refl
+exec_rmw_at OTay _ _ = refl
+exec_rmw_at OTsx _ _ = refl
+exec_rmw_at OTxa _ _ = refl
+exec_rmw_at OTxs _ _ = refl
+exec_rmw_at OTya _ _ = refl
+exec_rmw_at OClc _ _ = refl
+exec_rmw_at OCld _ _ = refl
+exec_rmw_at OCli _ _ = refl
+exec_rmw_at OClv _ _ = refl
+exec_rmw_at OSec _ _ = refl
+exec_rmw_at OSed _ _ = refl
+exec_rmw_at OSei _ _ = refl
+exec_rmw_at ONop _ _ = refl
+exec_rmw_at OPha _ _ = refl
+exec_rmw_at OPhp _ _ = refl
+exec_rmw_at OPla _ _ = refl
+exec_rmw_at OPlp _ _ = refl
+exec_rmw_at OBpl _ _ = refl
+exec_rmw_at OBmi _ _ = refl
+exec_rmw_at OBvc _ _ = refl
+exec_rmw_at OBvs _ _ = refl
+exec_rmw_at OBcc _ _ = refl
+exec_rmw_at OBcs _ _ = refl
+exec_rmw_at OBne _ _ = refl
+exec_rmw_at OBeq _ _ = refl
+exec_rmw_at OJmp _ _ = refl
+exec_rmw_at OJsr _ _ = refl
+exec_rmw_at ORts _ _ = refl
+exec_rmw_at ORti _ _ = refl
+exec_rmw_at OBrk _ _ = refl
+
+exec_imp_at : (op : Op) (c : Core)
+    → core_regs (exec_imp_spec (record c { op = op_tag op })) ≡ apply_imp (core_regs c) op
+exec_imp_at OOra _ = refl
+exec_imp_at OAnd _ = refl
+exec_imp_at OEor _ = refl
+exec_imp_at OAdc _ = refl
+exec_imp_at OSbc _ = refl
+exec_imp_at OCmp _ = refl
+exec_imp_at OCpx _ = refl
+exec_imp_at OCpy _ = refl
+exec_imp_at OBit _ = refl
+exec_imp_at OLda _ = refl
+exec_imp_at OLdx _ = refl
+exec_imp_at OLdy _ = refl
+exec_imp_at OSta _ = refl
+exec_imp_at OStx _ = refl
+exec_imp_at OSty _ = refl
+exec_imp_at OAsl _ = refl
+exec_imp_at OLsr _ = refl
+exec_imp_at ORol _ = refl
+exec_imp_at ORor _ = refl
+exec_imp_at OInc _ = refl
+exec_imp_at ODec _ = refl
+exec_imp_at OInx _ = refl
+exec_imp_at OIny _ = refl
+exec_imp_at ODex _ = refl
+exec_imp_at ODey _ = refl
+exec_imp_at OTax _ = refl
+exec_imp_at OTay _ = refl
+exec_imp_at OTsx _ = refl
+exec_imp_at OTxa _ = refl
+exec_imp_at OTxs _ = refl
+exec_imp_at OTya _ = refl
+exec_imp_at OClc _ = refl
+exec_imp_at OCld _ = refl
+exec_imp_at OCli _ = refl
+exec_imp_at OClv _ = refl
+exec_imp_at OSec _ = refl
+exec_imp_at OSed _ = refl
+exec_imp_at OSei _ = refl
+exec_imp_at ONop _ = refl
+exec_imp_at OPha _ = refl
+exec_imp_at OPhp _ = refl
+exec_imp_at OPla _ = refl
+exec_imp_at OPlp _ = refl
+exec_imp_at OBpl _ = refl
+exec_imp_at OBmi _ = refl
+exec_imp_at OBvc _ = refl
+exec_imp_at OBvs _ = refl
+exec_imp_at OBcc _ = refl
+exec_imp_at OBcs _ = refl
+exec_imp_at OBne _ = refl
+exec_imp_at OBeq _ = refl
+exec_imp_at OJmp _ = refl
+exec_imp_at OJsr _ = refl
+exec_imp_at ORts _ = refl
+exec_imp_at ORti _ = refl
+exec_imp_at OBrk _ = refl
+
+push_op_eq : (op : Op) (p a : ℕ)
+    → cond (eqb (op_tag op) 59) (with_flag (with_flag p FLAG_U true) FLAG_B true) a
+      ≡ elim op [ | OPhp ↦ with_flag (with_flag p FLAG_U true) FLAG_B true | _ ↦ a ]
+push_op_eq OOra _ _ = refl
+push_op_eq OAnd _ _ = refl
+push_op_eq OEor _ _ = refl
+push_op_eq OAdc _ _ = refl
+push_op_eq OSbc _ _ = refl
+push_op_eq OCmp _ _ = refl
+push_op_eq OCpx _ _ = refl
+push_op_eq OCpy _ _ = refl
+push_op_eq OBit _ _ = refl
+push_op_eq OLda _ _ = refl
+push_op_eq OLdx _ _ = refl
+push_op_eq OLdy _ _ = refl
+push_op_eq OSta _ _ = refl
+push_op_eq OStx _ _ = refl
+push_op_eq OSty _ _ = refl
+push_op_eq OAsl _ _ = refl
+push_op_eq OLsr _ _ = refl
+push_op_eq ORol _ _ = refl
+push_op_eq ORor _ _ = refl
+push_op_eq OInc _ _ = refl
+push_op_eq ODec _ _ = refl
+push_op_eq OInx _ _ = refl
+push_op_eq OIny _ _ = refl
+push_op_eq ODex _ _ = refl
+push_op_eq ODey _ _ = refl
+push_op_eq OTax _ _ = refl
+push_op_eq OTay _ _ = refl
+push_op_eq OTsx _ _ = refl
+push_op_eq OTxa _ _ = refl
+push_op_eq OTxs _ _ = refl
+push_op_eq OTya _ _ = refl
+push_op_eq OClc _ _ = refl
+push_op_eq OCld _ _ = refl
+push_op_eq OCli _ _ = refl
+push_op_eq OClv _ _ = refl
+push_op_eq OSec _ _ = refl
+push_op_eq OSed _ _ = refl
+push_op_eq OSei _ _ = refl
+push_op_eq ONop _ _ = refl
+push_op_eq OPha _ _ = refl
+push_op_eq OPhp _ _ = refl
+push_op_eq OPla _ _ = refl
+push_op_eq OPlp _ _ = refl
+push_op_eq OBpl _ _ = refl
+push_op_eq OBmi _ _ = refl
+push_op_eq OBvc _ _ = refl
+push_op_eq OBvs _ _ = refl
+push_op_eq OBcc _ _ = refl
+push_op_eq OBcs _ _ = refl
+push_op_eq OBne _ _ = refl
+push_op_eq OBeq _ _ = refl
+push_op_eq OJmp _ _ = refl
+push_op_eq OJsr _ _ = refl
+push_op_eq ORts _ _ = refl
+push_op_eq ORti _ _ = refl
+push_op_eq OBrk _ _ = refl
+
+pull_op_eq : (op : Op) (r : Regs) (val : ℕ)
+    → cond (eqb (op_tag op) 61) (record r { p = norm_p val }) (record r { a = val; p = set_nz_p r.p val })
+      ≡ elim op [
+          | OPlp ↦ record r { p = norm_p val }
+          | _ ↦ record r { a = val; p = set_nz_p r.p val }
+        ]
+pull_op_eq OOra _ _ = refl
+pull_op_eq OAnd _ _ = refl
+pull_op_eq OEor _ _ = refl
+pull_op_eq OAdc _ _ = refl
+pull_op_eq OSbc _ _ = refl
+pull_op_eq OCmp _ _ = refl
+pull_op_eq OCpx _ _ = refl
+pull_op_eq OCpy _ _ = refl
+pull_op_eq OBit _ _ = refl
+pull_op_eq OLda _ _ = refl
+pull_op_eq OLdx _ _ = refl
+pull_op_eq OLdy _ _ = refl
+pull_op_eq OSta _ _ = refl
+pull_op_eq OStx _ _ = refl
+pull_op_eq OSty _ _ = refl
+pull_op_eq OAsl _ _ = refl
+pull_op_eq OLsr _ _ = refl
+pull_op_eq ORol _ _ = refl
+pull_op_eq ORor _ _ = refl
+pull_op_eq OInc _ _ = refl
+pull_op_eq ODec _ _ = refl
+pull_op_eq OInx _ _ = refl
+pull_op_eq OIny _ _ = refl
+pull_op_eq ODex _ _ = refl
+pull_op_eq ODey _ _ = refl
+pull_op_eq OTax _ _ = refl
+pull_op_eq OTay _ _ = refl
+pull_op_eq OTsx _ _ = refl
+pull_op_eq OTxa _ _ = refl
+pull_op_eq OTxs _ _ = refl
+pull_op_eq OTya _ _ = refl
+pull_op_eq OClc _ _ = refl
+pull_op_eq OCld _ _ = refl
+pull_op_eq OCli _ _ = refl
+pull_op_eq OClv _ _ = refl
+pull_op_eq OSec _ _ = refl
+pull_op_eq OSed _ _ = refl
+pull_op_eq OSei _ _ = refl
+pull_op_eq ONop _ _ = refl
+pull_op_eq OPha _ _ = refl
+pull_op_eq OPhp _ _ = refl
+pull_op_eq OPla _ _ = refl
+pull_op_eq OPlp _ _ = refl
+pull_op_eq OBpl _ _ = refl
+pull_op_eq OBmi _ _ = refl
+pull_op_eq OBvc _ _ = refl
+pull_op_eq OBvs _ _ = refl
+pull_op_eq OBcc _ _ = refl
+pull_op_eq OBcs _ _ = refl
+pull_op_eq OBne _ _ = refl
+pull_op_eq OBeq _ _ = refl
+pull_op_eq OJmp _ _ = refl
+pull_op_eq OJsr _ _ = refl
+pull_op_eq ORts _ _ = refl
+pull_op_eq ORti _ _ = refl
+pull_op_eq OBrk _ _ = refl
+
+-- ---------------------------------------------------------------------------
+-- Remaining 18 official addressing-mode cycle-refinement theorems
+-- ---------------------------------------------------------------------------
+
+-- 1. MImp: 2 cycles.
+pub imp_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MImp })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MImp })
+imp_cycles_ok r m op hdec =
+    let instr : Instr = record { op = op; mode = MImp } in
+    let hfe = fetch_exec_ok 1 r m instr hdec refl in
+    let c1 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 0; op = op_tag op;
+        pc = wrap16_add r.pc 1; step = 1; phase = PhExec;
+      } in
+    let himp = exec_imp_at op c1 in
+    grind_qf (hfe, himp)
+
+-- 2. MAcc: 2 cycles.
+pub acc_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAcc })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAcc })
+acc_cycles_ok r m op hdec =
+    let instr : Instr = record { op = op; mode = MAcc } in
+    let hfe = fetch_exec_ok 1 r m instr hdec refl in
+    let c1 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 0; op = op_tag op;
+        pc = wrap16_add r.pc 1; step = 1; phase = PhExec;
+      } in
+    let himp = exec_imp_at op c1 in
+    grind_qf (hfe, himp)
+
+-- 3. MImm: 2 cycles.
+pub imm_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MImm })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MImm })
+imm_cycles_ok r m op hdec =
+    let instr : Instr = record { op = op; mode = MImm } in
+    let hfe = fetch_exec_ok 1 r m instr hdec refl in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let c1 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 1; op = op_tag op;
+        pc = pc1; step = 1; phase = PhExec;
+      } in
+    let hread = exec_read_at op (record c1 { pc = wrap16_add pc1 1 }) (m pc1) in
+    let hpc = wrap16_add_1_1 r.pc in
+    grind_qf (hfe, hread, hpc)
+
+-- `apply_rmw` only ever modifies `p` in the register record.
+apply_rmw_only_p : (r : Regs) (op : Op) (val : ℕ)
+    → record r { p = (apply_rmw r op val).0.p } ≡ (apply_rmw r op val).0
+apply_rmw_only_p _ OOra _ = refl
+apply_rmw_only_p _ OAnd _ = refl
+apply_rmw_only_p _ OEor _ = refl
+apply_rmw_only_p _ OAdc _ = refl
+apply_rmw_only_p _ OSbc _ = refl
+apply_rmw_only_p _ OCmp _ = refl
+apply_rmw_only_p _ OCpx _ = refl
+apply_rmw_only_p _ OCpy _ = refl
+apply_rmw_only_p _ OBit _ = refl
+apply_rmw_only_p _ OLda _ = refl
+apply_rmw_only_p _ OLdx _ = refl
+apply_rmw_only_p _ OLdy _ = refl
+apply_rmw_only_p _ OSta _ = refl
+apply_rmw_only_p _ OStx _ = refl
+apply_rmw_only_p _ OSty _ = refl
+apply_rmw_only_p _ OAsl _ = refl
+apply_rmw_only_p _ OLsr _ = refl
+apply_rmw_only_p _ ORol _ = refl
+apply_rmw_only_p _ ORor _ = refl
+apply_rmw_only_p _ OInc _ = refl
+apply_rmw_only_p _ ODec _ = refl
+apply_rmw_only_p _ OInx _ = refl
+apply_rmw_only_p _ OIny _ = refl
+apply_rmw_only_p _ ODex _ = refl
+apply_rmw_only_p _ ODey _ = refl
+apply_rmw_only_p _ OTax _ = refl
+apply_rmw_only_p _ OTay _ = refl
+apply_rmw_only_p _ OTsx _ = refl
+apply_rmw_only_p _ OTxa _ = refl
+apply_rmw_only_p _ OTxs _ = refl
+apply_rmw_only_p _ OTya _ = refl
+apply_rmw_only_p _ OClc _ = refl
+apply_rmw_only_p _ OCld _ = refl
+apply_rmw_only_p _ OCli _ = refl
+apply_rmw_only_p _ OClv _ = refl
+apply_rmw_only_p _ OSec _ = refl
+apply_rmw_only_p _ OSed _ = refl
+apply_rmw_only_p _ OSei _ = refl
+apply_rmw_only_p _ ONop _ = refl
+apply_rmw_only_p _ OPha _ = refl
+apply_rmw_only_p _ OPhp _ = refl
+apply_rmw_only_p _ OPla _ = refl
+apply_rmw_only_p _ OPlp _ = refl
+apply_rmw_only_p _ OBpl _ = refl
+apply_rmw_only_p _ OBmi _ = refl
+apply_rmw_only_p _ OBvc _ = refl
+apply_rmw_only_p _ OBvs _ = refl
+apply_rmw_only_p _ OBcc _ = refl
+apply_rmw_only_p _ OBcs _ = refl
+apply_rmw_only_p _ OBne _ = refl
+apply_rmw_only_p _ OBeq _ = refl
+apply_rmw_only_p _ OJmp _ = refl
+apply_rmw_only_p _ OJsr _ = refl
+apply_rmw_only_p _ ORts _ = refl
+apply_rmw_only_p _ ORti _ = refl
+apply_rmw_only_p _ OBrk _ = refl
+
+-- Helper: rewrite `CycleOk` using explicit equations for `trace_instr`,
+-- `cycles_instr`, and `exec_instr` (avoids reducing `run_cycles` under a stuck `cond`).
+cycle_ok_of : (st : State) (instr : Instr) (n : ℕ) (tr : List BusOp) (er : Regs) (em : Mem)
+    → trace_instr st instr ≡ tr
+    → cycles_instr st instr ≡ n
+    → (exec_instr st instr).regs ≡ er
+    → (exec_instr st instr).mem ≡ em
+    → let out = run_cycles n (fetch_core st.regs) st.mem in
+      (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch) × (core_regs out.1.0 ≡ er) × (out.1.1 ≡ em)
+    → CycleOk st instr
+cycle_ok_of st instr n tr er em htr hn her hem hrun =
+    let h1 = subst (λ n0.
+        let out = run_cycles n0 (fetch_core st.regs) st.mem in
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch) × (core_regs out.1.0 ≡ er) × (out.1.1 ≡ em)) (sym hn) hrun in
+    let h2 = subst (λ t.
+        let out = run_cycles (cycles_instr st instr) (fetch_core st.regs) st.mem in
+        (out.0 ≡ t) × (out.1.0.phase ≡ PhFetch) × (core_regs out.1.0 ≡ er) × (out.1.1 ≡ em)) (sym htr) h1 in
+    let h3 = subst (λ r0.
+        let out = run_cycles (cycles_instr st instr) (fetch_core st.regs) st.mem in
+        (out.0 ≡ trace_instr st instr) × (out.1.0.phase ≡ PhFetch) × (core_regs out.1.0 ≡ r0) × (out.1.1 ≡ em)) (sym her) h2 in
+    subst (λ m0.
+        let out = run_cycles (cycles_instr st instr) (fetch_core st.regs) st.mem in
+        (out.0 ≡ trace_instr st instr) × (out.1.0.phase ≡ PhFetch) × (core_regs out.1.0 ≡ (exec_instr st instr).regs) × (out.1.1 ≡ m0)) (sym hem) h3
+
+-- 4. MZp: 3 (R/W) or 5 (RMW) cycles.
+zp_rmw_tail_ok : (r : Regs) (m : Mem) (op : Op) (b1 pc2 : ℕ)
+    → is_store op ≡ false → is_rmw op ≡ true
+    → b1 ≡ m (wrap16_add r.pc 1) → b1 % 256 ≡ b1
+    → wrap16_add (wrap16_add r.pc 1) 1 ≡ pc2
+    → let c1 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 4; op = op_tag op;
+        pc = wrap16_add r.pc 1; step = 1; phase = PhExec;
+      } in
+      let out : List BusOp × (Core × Mem) = run_cycles 4 c1 m in
+      let exp = apply_rmw (record r { pc = pc2 }) op (m b1) in
+      (Read r.pc ∷ out.0 ≡
+        Read r.pc ∷ Read (wrap16_add r.pc 1)
+          ∷ Read b1 ∷ Write b1 (m b1) ∷ Write b1 exp.1 ∷ [])
+      × (out.1.0.phase ≡ PhFetch)
+      × (core_regs out.1.0 ≡ exp.0)
+      × (out.1.1 ≡ mem_write m b1 exp.1)
+zp_rmw_tail_ok r m op b1 pc2 hs hrw hb1_eq hb1_mod hpc2 =
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 4; op = op_tag op;
+        pc = pc2; addr_lo = b1; bus_data = m b1; step = 3; phase = PhExec;
+      } in
+    let exp = apply_rmw (record r { pc = pc2 }) op (m b1) in
+    let hrmw = exec_rmw_at op c3 (m b1) in
+    let hop = apply_rmw_only_p (record r { pc = pc2 }) op (m b1) in
+    let hov = mem_write_overwrite m b1 (m b1) exp.1 in
+    let step_tag : (tag p_new v_new : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 4; op = tag;
+            pc = wrap16_add r.pc 1; step = 1; phase = PhExec;
+          } in
+          let c3t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 4; op = tag;
+            pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = m (wrap16_add r.pc 1);
+            bus_data = m (m (wrap16_add r.pc 1)); step = 3; phase = PhExec;
+          } in
+          exec_rmw_spec c3t (m (m (wrap16_add r.pc 1))) ≡ (record c3t { p = p_new }, v_new)
+        → run_cycles 4 c1t m ≡
+            (Read (wrap16_add r.pc 1) ∷ Read (m (wrap16_add r.pc 1))
+              ∷ Write (m (wrap16_add r.pc 1)) (m (m (wrap16_add r.pc 1)))
+              ∷ Write (m (wrap16_add r.pc 1)) v_new ∷ [],
+             (record c3t { p = p_new; bus_data = v_new; step = 0; phase = PhFetch },
+              mem_write (mem_write m (m (wrap16_add r.pc 1)) (m (m (wrap16_add r.pc 1))))
+                        (m (wrap16_add r.pc 1)) v_new)) =
+      λ tag p_new v_new hr.
+        let ef = m (wrap16_add r.pc 1) in
+        let m1 : Mem = mem_write m ef (m ef) in
+        ap (λ x. let rest : List BusOp × (Core × Mem) = run_cycles 1 (record x.0 { bus_data = x.1; step = 4 }) m1 in
+                 (Read (wrap16_add r.pc 1) ∷ Read ef ∷ Write ef (m ef) ∷ rest.0, rest.1)) hr in
+    let hraw =
+      subst (λ p.
+        let c3p : Core = record c3 { pc = p } in
+        run_cycles 4 (record (fetch_core r) {
+          opcode = m r.pc; mode = 4; op = op_tag op;
+          pc = wrap16_add r.pc 1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read (wrap16_add r.pc 1) ∷ Read b1 ∷ Write b1 (m b1) ∷ Write b1 exp.1 ∷ [],
+           (record c3p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+            mem_write (mem_write m b1 (m b1)) b1 exp.1)))
+        hpc2 (subst (λ b.
+          let c3b : Core = record c3 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = b; bus_data = m b } in
+          run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = 4; op = op_tag op;
+            pc = wrap16_add r.pc 1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read (wrap16_add r.pc 1) ∷ Read b ∷ Write b (m b) ∷ Write b exp.1 ∷ [],
+             (record c3b { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+              mem_write (mem_write m b (m b)) b exp.1)))
+          (sym hb1_eq)
+          (step_tag (op_tag op) exp.0.p exp.1
+            (subst (λ b.
+              let c3b : Core = record c3 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = b; bus_data = m b } in
+              exec_rmw_spec c3b (m b) ≡ (record c3b { p = exp.0.p }, exp.1)) hb1_eq
+              (subst (λ p. exec_rmw_spec (record c3 { pc = p }) (m b1) ≡ (record c3 { pc = p; p = exp.0.p }, exp.1)) (sym hpc2) hrmw)))) in
+    let hfinal =
+      hraw
+      ∙ ap (λ mm. (Read (wrap16_add r.pc 1) ∷ Read b1 ∷ Write b1 (m b1) ∷ Write b1 exp.1 ∷ [],
+                   (record c3 { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch }, mm))) hov in
+    subst (λ out.
+      (Read r.pc ∷ out.0 ≡
+        Read r.pc ∷ Read (wrap16_add r.pc 1)
+          ∷ Read b1 ∷ Write b1 (m b1) ∷ Write b1 exp.1 ∷ [])
+      × (out.1.0.phase ≡ PhFetch)
+      × (core_regs out.1.0 ≡ exp.0)
+      × (out.1.1 ≡ mem_write m b1 exp.1))
+      (sym hfinal) (refl, refl, hop, refl)
+
+zp_class_ok : (s r_w : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ r_w
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MZp })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MZp })
+zp_class_ok true r_w r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MZp } in
+    let hfe = fetch_exec_ok 2 r m instr hdec (grind_qf hs) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hmode : mode_tag MZp op ≡ 3 = ap (λ s. 2 + cond s 1 (cond (is_rmw op) 2 0)) hs in
+    let c2 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 3; op = op_tag op;
+        pc = pc2; addr_lo = b1; step = 2; phase = PhExec;
+      } in
+    let hst = store_val_at op c2 in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 3; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let c2t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 3; op = tag;
+            pc = wrap16_add pc1 1; addr_lo = b1; step = 2; phase = PhExec;
+          } in
+          run_cycles 2 c1t m ≡
+            (Read pc1 ∷ Write b1 (store_val_spec c2t) ∷ [],
+             (record c2t { step = 0; phase = PhFetch }, mem_write m b1 (store_val_spec c2t))) =
+      λ tag. refl in
+    let htail_raw =
+      subst (λ p2.
+        let c2p : Core = record c2 { pc = p2 } in
+        run_cycles 2 (record (fetch_core r) {
+          opcode = m r.pc; mode = 3; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Write b1 (store_val_spec c2p) ∷ [],
+           (record c2p { step = 0; phase = PhFetch }, mem_write m b1 (store_val_spec c2p)))) hpc2 (step_tag (op_tag op)) in
+    let hstep : run_cycles 3 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Write b1 (store_byte r op) ∷ [],
+       (record c2 { step = 0; phase = PhFetch }, mem_write m b1 (store_byte r op))) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 2 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ v.
+          (Read r.pc ∷ Read pc1 ∷ Write b1 v ∷ [],
+           (record c2 { step = 0; phase = PhFetch }, mem_write m b1 v))) hst in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Write b1 (store_byte r op) ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hb1) in
+    let hn : cycles_instr st instr ≡ 3 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ record r { pc = pc2 } = grind_qf only (hs, hb1) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m b1 (store_byte r op) = grind_qf only (hs, hb1) in
+    cycle_ok_of st instr 3 tr (record r { pc = pc2 }) (mem_write m b1 (store_byte r op)) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ record r { pc = pc2 })
+        × (out.1.1 ≡ mem_write m b1 (store_byte r op)))
+        (sym hstep) (refl, refl, refl, refl))
+zp_class_ok false true r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MZp } in
+    let hfe = fetch_exec_ok 4 r m instr hdec (grind_qf only (hs, hrw)) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf only (hm pc1) in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hmode : mode_tag MZp op ≡ 4 =
+      ap (λ s. 2 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 2 + cond false 1 (cond rw 2 0)) hrw in
+    let htail = zp_rmw_tail_ok r m op b1 pc2 hs hrw refl hb1 hpc2 in
+    let h0 :
+      let out = run_cycles 5 (fetch_core r) m in
+      (out.0 ≡ Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Write b1 (m b1) ∷ Write b1 (apply_rmw (record r { pc = pc2 }) op (m b1)).1 ∷ [])
+      × (out.1.0.phase ≡ PhFetch)
+      × (core_regs out.1.0 ≡ (apply_rmw (record r { pc = pc2 }) op (m b1)).0)
+      × (out.1.1 ≡ mem_write m b1 (apply_rmw (record r { pc = pc2 }) op (m b1)).1) =
+      subst (λ out.
+        let exp = apply_rmw (record r { pc = pc2 }) op (m b1) in
+        (out.0 ≡ Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Write b1 (m b1) ∷ Write b1 exp.1 ∷ [])
+        × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ exp.0)
+        × (out.1.1 ≡ mem_write m b1 exp.1))
+        (sym (hfe ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode))
+        htail in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read (b1 % 256) ∷ Write (b1 % 256) (m (b1 % 256)) ∷ Write (b1 % 256) (apply_rmw (record r { pc = pc2 }) op (m (b1 % 256))).1 ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw) in
+    let hn : cycles_instr st instr ≡ 5 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ (apply_rmw (record r { pc = pc2 }) op (m (b1 % 256))).0 = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m (b1 % 256) (apply_rmw (record r { pc = pc2 }) op (m (b1 % 256))).1 = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 5 tr (apply_rmw (record r { pc = pc2 }) op (m (b1 % 256))).0 (mem_write m (b1 % 256) (apply_rmw (record r { pc = pc2 }) op (m (b1 % 256))).1) htr hn her hem
+      (subst (λ bm.
+        let out = run_cycles 5 (fetch_core r) m in
+        (out.0 ≡ Read r.pc ∷ Read pc1 ∷ Read bm ∷ Write bm (m bm) ∷ Write bm (apply_rmw (record r { pc = pc2 }) op (m bm)).1 ∷ [])
+        × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ (apply_rmw (record r { pc = pc2 }) op (m bm)).0)
+        × (out.1.1 ≡ mem_write m bm (apply_rmw (record r { pc = pc2 }) op (m bm)).1))
+        (sym hb1) h0)
+zp_class_ok false false r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MZp } in
+    let hfe = fetch_exec_ok 2 r m instr hdec (grind_qf (hs, hrw)) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let c2 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 2; op = op_tag op;
+        pc = wrap16_add pc1 1; addr_lo = b1; step = 2; phase = PhExec;
+      } in
+    let hread = exec_read_at op c2 (m b1) in
+    grind_qf (hfe, hs, hrw, hb1, wrap16_add_1_1 r.pc, hread)
+
+pub zp_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MZp })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MZp })
+zp_cycles_ok r m op hm hdec = zp_class_ok (is_store op) (is_rmw op) r m op refl refl hm hdec
+
+-- 5. MZpx: 4 (R/W) or 6 (RMW) cycles.
+zpx_class_ok : (s r_w : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ r_w
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MZpx })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MZpx })
+zpx_class_ok true r_w r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MZpx } in
+    let hfe = fetch_exec_ok 3 r m instr hdec (grind_qf hs) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let eff : ℕ = zpx_addr b1 r.x in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 6; op = op_tag op;
+        pc = wrap16_add pc1 1; addr_lo = eff; step = 3; phase = PhExec;
+      } in
+    grind_qf (hfe, hs, hb1, wrap16_add_1_1 r.pc, store_val_at op c3)
+zpx_class_ok false true r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MZpx } in
+    let hfe = fetch_exec_ok 5 r m instr hdec (grind_qf (hs, hrw)) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let eff : ℕ = zpx_addr b1 r.x in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hmode : mode_tag MZpx op ≡ 7 =
+      ap (λ s. 5 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 5 + cond false 1 (cond rw 2 0)) hrw in
+    let c4' : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 7; op = op_tag op;
+        pc = pc2; addr_lo = eff; bus_data = m eff; step = 4; phase = PhExec;
+      } in
+    let exp = apply_rmw (record r { pc = pc2 }) op (m eff) in
+    let hrmw' = exec_rmw_at op c4' (m eff) in
+    let hop = apply_rmw_only_p (record r { pc = pc2 }) op (m eff) in
+    let hov' = mem_write_overwrite m eff (m eff) exp.1 in
+    let step_tag : (tag p_new v_new : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 7; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let ef = (m pc1 + r.x) % 256 in
+          let c4t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 7; op = tag;
+            pc = wrap16_add pc1 1; addr_lo = ef; bus_data = m ef; step = 4; phase = PhExec;
+          } in
+          exec_rmw_spec c4t (m ef) ≡ (record c4t { p = p_new }, v_new)
+        → run_cycles 5 c1t m ≡
+            (Read pc1 ∷ Read (m pc1) ∷ Read ef ∷ Write ef (m ef) ∷ Write ef v_new ∷ [],
+             (record c4t { p = p_new; bus_data = v_new; step = 0; phase = PhFetch },
+              mem_write (mem_write m ef (m ef)) ef v_new)) =
+      λ tag p_new v_new hr.
+        let ef = (m pc1 + r.x) % 256 in
+        let m1 : Mem = mem_write m ef (m ef) in
+        ap (λ x. let rest : List BusOp × (Core × Mem) = run_cycles 1 (record x.0 { bus_data = x.1; step = 5 }) m1 in
+                 (Read pc1 ∷ Read (m pc1) ∷ Read ef ∷ Write ef (m ef) ∷ rest.0, rest.1)) hr in
+    let htail_raw =
+      subst (λ p.
+        let c4p : Core = record c4' { pc = p } in
+        run_cycles 5 (record (fetch_core r) {
+          opcode = m r.pc; mode = 7; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read b1 ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c4p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+            mem_write (mem_write m eff (m eff)) eff exp.1)))
+        hpc2 (step_tag (op_tag op) exp.0.p exp.1 (subst (λ p. exec_rmw_spec (record c4' { pc = p }) (m eff) ≡ (record c4' { pc = p; p = exp.0.p }, exp.1)) (sym hpc2) hrmw')) in
+    let hstep : run_cycles 6 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+       (record c4' { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+        mem_write m eff exp.1)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 5 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ mm.
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c4' { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch }, mm))) hov' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hb1) in
+    let hn : cycles_instr st instr ≡ 6 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ exp.0 = grind_qf only (hs, hrw, hb1) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff exp.1 = grind_qf only (hs, hrw, hb1) in
+    cycle_ok_of st instr 6 tr exp.0 (mem_write m eff exp.1) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ exp.0)
+        × (out.1.1 ≡ mem_write m eff exp.1))
+        (sym hstep) (refl, refl, hop, refl))
+zpx_class_ok false false r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MZpx } in
+    let hfe = fetch_exec_ok 3 r m instr hdec (grind_qf (hs, hrw)) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let eff : ℕ = zpx_addr b1 r.x in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 5; op = op_tag op;
+        pc = wrap16_add pc1 1; addr_lo = eff; step = 3; phase = PhExec;
+      } in
+    grind_qf (hfe, hs, hrw, hb1, wrap16_add_1_1 r.pc, exec_read_at op c3 (m eff))
+
+pub zpx_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MZpx })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MZpx })
+zpx_cycles_ok r m op hm hdec = zpx_class_ok (is_store op) (is_rmw op) r m op refl refl hm hdec
+
+-- 6. MZpy: 4 cycles (official opcodes are LDX read and STX store).
+zpy_class_ok : (s : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ false
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MZpy })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MZpy })
+zpy_class_ok true r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MZpy } in
+    let hfe = fetch_exec_ok 3 r m instr hdec (grind_qf hs) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let eff : ℕ = zpy_addr b1 r.y in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 9; op = op_tag op;
+        pc = wrap16_add pc1 1; addr_lo = eff; step = 3; phase = PhExec;
+      } in
+    let hmode : mode_tag MZpy op ≡ 9 = ap (λ s. 8 + cond s 1 (cond (is_rmw op) 2 0)) hs in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hst = store_val_at op (record c3 { pc = pc2 }) in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 9; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let c3t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 9; op = tag;
+            pc = wrap16_add pc1 1; addr_lo = (m pc1 + r.y) % 256; step = 3; phase = PhExec;
+          } in
+          run_cycles 3 c1t m ≡
+            (Read pc1 ∷ Read (m pc1) ∷ Write ((m pc1 + r.y) % 256) (store_val_spec c3t) ∷ [],
+             (record c3t { step = 0; phase = PhFetch },
+              mem_write m ((m pc1 + r.y) % 256) (store_val_spec c3t))) =
+      λ tag. refl in
+    let htail_raw =
+      subst (λ p.
+        let c3p : Core = record c3 { pc = p } in
+        run_cycles 3 (record (fetch_core r) {
+          opcode = m r.pc; mode = 9; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read b1 ∷ Write eff (store_val_spec c3p) ∷ [],
+           (record c3p { step = 0; phase = PhFetch }, mem_write m eff (store_val_spec c3p)))) hpc2 (step_tag (op_tag op)) in
+    let hstep : run_cycles 4 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Write eff (store_byte r op) ∷ [],
+       (record c3 { pc = pc2; step = 0; phase = PhFetch },
+        mem_write m eff (store_byte r op))) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 3 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ v.
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Write eff v ∷ [],
+           (record c3 { pc = pc2; step = 0; phase = PhFetch },
+            mem_write m eff v))) hst in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Write eff (store_byte r op) ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hb1) in
+    let hn : cycles_instr st instr ≡ 4 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ record r { pc = pc2 } = grind_qf only (hs, hb1) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff (store_byte r op) = grind_qf only (hs, hb1) in
+    cycle_ok_of st instr 4 tr (record r { pc = pc2 }) (mem_write m eff (store_byte r op)) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ record r { pc = pc2 })
+        × (out.1.1 ≡ mem_write m eff (store_byte r op)))
+        (sym hstep) (refl, refl, refl, refl))
+zpy_class_ok false r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MZpy } in
+    let hfe = fetch_exec_ok 3 r m instr hdec (grind_qf (hs, hrw)) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let eff : ℕ = zpy_addr b1 r.y in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 8; op = op_tag op;
+        pc = wrap16_add pc1 1; addr_lo = eff; step = 3; phase = PhExec;
+      } in
+    grind_qf (hfe, hs, hrw, hb1, wrap16_add_1_1 r.pc, exec_read_at op c3 (m eff))
+
+pub zpy_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → r.pc < 65536 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MZpy })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MZpy })
+zpy_cycles_ok r m op hpc hm hdec =
+    zpy_class_ok (is_store op) r m op refl (decode_zpy_not_rmw (m r.pc) op (hm r.pc) hdec) hm hdec
+
+-- 7. MAbs: 4 (R/W) or 6 (RMW) cycles.
+abs_class_ok : (s r_w : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ r_w
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAbs })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAbs })
+abs_class_ok true r_w r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MAbs } in
+    let hfe = fetch_exec_ok 3 r m instr hdec (grind_qf hs) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 11; op = op_tag op;
+        pc = wrap16_add pc2 1; addr_lo = b1; addr_hi = b2; step = 3; phase = PhExec;
+      } in
+    grind_qf (hfe, hs, wrap16_add_1_1 r.pc, wrap16_add_2_1 r.pc, store_val_at op c3)
+abs_class_ok false true r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MAbs } in
+    let hfe = fetch_exec_ok 5 r m instr hdec (grind_qf (hs, hrw)) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = abs_addr b1 b2 in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let c4' : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 12; op = op_tag op;
+        pc = pc3; addr_lo = b1; addr_hi = b2; bus_data = m eff; step = 4; phase = PhExec;
+      } in
+    let hrmw' = exec_rmw_at op c4' (m eff) in
+    let exp = apply_rmw (record r { pc = pc3 }) op (m eff) in
+    let hop = apply_rmw_only_p (record r { pc = pc3 }) op (m eff) in
+    let hov' = mem_write_overwrite m eff (m eff) exp.1 in
+    let step_tag : (tag p_new v_new : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 12; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let eft = u16_of b1 bt2 in
+          let c4t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 12; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = b1; addr_hi = bt2;
+            bus_data = m eft; step = 4; phase = PhExec;
+          } in
+          exec_rmw_spec c4t (m eft) ≡ (record c4t { p = p_new }, v_new)
+        → run_cycles 5 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read eft ∷ Write eft (m eft) ∷ Write eft v_new ∷ [],
+             (record c4t { p = p_new; bus_data = v_new; step = 0; phase = PhFetch },
+              mem_write (mem_write m eft (m eft)) eft v_new)) =
+      λ tag p_new v_new hr.
+        let p2t = wrap16_add pc1 1 in
+        let bt2 = m p2t in
+        let eft = u16_of b1 bt2 in
+        let m1 : Mem = mem_write m eft (m eft) in
+        ap (λ x. let rest : List BusOp × (Core × Mem) = run_cycles 1 (record x.0 { bus_data = x.1; step = 5 }) m1 in
+                 (Read pc1 ∷ Read p2t ∷ Read eft ∷ Write eft (m eft) ∷ rest.0, rest.1)) hr in
+    let hrmw_step : exec_rmw_spec c4' (m eff) ≡ (record c4' { p = exp.0.p }, exp.1) = hrmw' in
+    let htail_raw =
+      subst (λ p3.
+        let c4p : Core = record c4' { pc = p3 } in
+        run_cycles 5 (record (fetch_core r) {
+          opcode = m r.pc; mode = 12; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c4p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+            mem_write (mem_write m eff (m eff)) eff exp.1))) hpc21
+        (subst (λ p2.
+          let ef = u16_of b1 (m p2) in
+          let c4p : Core = record (fetch_core r) {
+              opcode = m r.pc; mode = 12; op = op_tag op;
+              pc = wrap16_add p2 1; addr_lo = b1; addr_hi = m p2;
+              bus_data = m ef; step = 4; phase = PhExec;
+            } in
+          run_cycles 5 (record (fetch_core r) {
+            opcode = m r.pc; mode = 12; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read p2 ∷ Read ef ∷ Write ef (m ef) ∷ Write ef exp.1 ∷ [],
+             (record c4p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+              mem_write (mem_write m ef (m ef)) ef exp.1))) hpc11
+          (step_tag (op_tag op) exp.0.p exp.1
+            (subst (λ p2.
+              let ef = u16_of b1 (m p2) in
+              let c4p : Core = record (fetch_core r) {
+                  opcode = m r.pc; mode = 12; op = op_tag op;
+                  pc = wrap16_add p2 1; addr_lo = b1; addr_hi = m p2;
+                  bus_data = m ef; step = 4; phase = PhExec;
+                } in
+              exec_rmw_spec c4p (m ef) ≡ (record c4p { p = exp.0.p }, exp.1)) (sym hpc11)
+              (subst (λ p3. exec_rmw_spec (record c4' { pc = p3 }) (m eff) ≡ (record c4' { pc = p3; p = exp.0.p }, exp.1)) (sym hpc21) hrmw_step)))) in
+    let hmode : mode_tag MAbs op ≡ 12 =
+      ap (λ s. 10 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 10 + cond false 1 (cond rw 2 0)) hrw in
+    let hstep : run_cycles 6 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+       (record c4' { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+        mem_write m eff exp.1)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 5 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ mm.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c4' { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch }, mm))) hov' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw) in
+    let hn : cycles_instr st instr ≡ 6 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ exp.0 = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff exp.1 = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 6 tr exp.0 (mem_write m eff exp.1) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ exp.0)
+        × (out.1.1 ≡ mem_write m eff exp.1))
+        (sym hstep) (refl, refl, hop, refl))
+abs_class_ok false false r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MAbs } in
+    let hfe = fetch_exec_ok 3 r m instr hdec (grind_qf (hs, hrw)) in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = abs_addr b1 b2 in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 10; op = op_tag op;
+        pc = wrap16_add pc2 1; addr_lo = b1; addr_hi = b2; step = 3; phase = PhExec;
+      } in
+    grind_qf (hfe, hs, hrw, wrap16_add_1_1 r.pc, wrap16_add_2_1 r.pc, exec_read_at op c3 (m eff))
+
+pub abs_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAbs })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAbs })
+abs_cycles_ok r m op hm hdec = abs_class_ok (is_store op) (is_rmw op) r m op refl refl hm hdec
+
+-- 8. MAbx: R (4/5), W (5), RMW (7) cycles.
+abx_read_ok : (cr : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ false → is_rmw op ≡ false
+    → r.x < 256 → ((a : ℕ) → m a < 256)
+    → leb 256 (m (wrap16_add r.pc 1) + r.x) ≡ cr
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAbx })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAbx })
+abx_read_ok false r m op hs hrw hx hm hcr hdec =
+    let instr : Instr = record { op = op; mode = MAbx } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = abx_addr b1 b2 r.x in
+    let hfe = fetch_exec_ok 3 r m instr hdec (grind_qf (hs, hrw)) in
+    let hpg = page_crossed_u16_eq b1 b2 r.x (hm pc1) (hm pc2) hx ∙ hcr in
+    let haddr = indexed_nocross_eq b1 b2 r.x (hm pc1) (hm pc2) hx hcr in
+    let haddr' : u16_of ((b1 + r.x) % 256) b2 ≡ eff = haddr ∙ omega in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 13; op = op_tag op;
+        pc = wrap16_add pc2 1; addr_lo = (b1 + r.x) % 256; addr_hi = b2;
+        crossed = false; step = 3; phase = PhExec;
+      } in
+    let hmode : mode_tag MAbx op ≡ 13 =
+      ap (λ s. 13 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 13 + cond false 1 (cond rw 2 0)) hrw in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let c3' : Core = record c3 { pc = pc3 } in
+    let hread = exec_read_at op c3' (m eff) in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 13; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let eft = u16_of ((b1 + r.x) % 256) bt2 in
+          let c3t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 13; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.x) % 256; addr_hi = bt2;
+            crossed = false; step = 3; phase = PhExec;
+          } in
+          run_cycles 3 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read eft ∷ [],
+             (record (exec_read_spec c3t (m eft)) { step = 0; phase = PhFetch }, m)) =
+      λ tag.
+        let p2t = wrap16_add pc1 1 in
+        let bt2 = m p2t in
+        let c3b : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 13; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.x) % 256; addr_hi = bt2;
+            step = 3; phase = PhExec;
+          } in
+        ap (λ cb. let rs : List BusOp × (Core × Mem) = run_cycles 1 (record c3b { crossed = cb }) m in
+                  (Read pc1 ∷ Read p2t ∷ rs.0, rs.1)) hcr in
+    let htail_raw =
+      subst (λ p3.
+        let c3p : Core = record c3 { pc = p3 } in
+        run_cycles 3 (record (fetch_core r) {
+          opcode = m r.pc; mode = 13; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read (u16_of ((b1 + r.x) % 256) b2) ∷ [],
+           (record (exec_read_spec c3p (m (u16_of ((b1 + r.x) % 256) b2))) { step = 0; phase = PhFetch }, m))) hpc21
+        (subst (λ p2.
+          let bt2 = m p2 in
+          let eft = u16_of ((b1 + r.x) % 256) bt2 in
+          let c3p : Core = record (fetch_core r) {
+              opcode = m r.pc; mode = 13; op = op_tag op;
+              pc = wrap16_add p2 1; addr_lo = (b1 + r.x) % 256; addr_hi = bt2;
+              crossed = false; step = 3; phase = PhExec;
+            } in
+          run_cycles 3 (record (fetch_core r) {
+            opcode = m r.pc; mode = 13; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read p2 ∷ Read eft ∷ [],
+             (record (exec_read_spec c3p (m eft)) { step = 0; phase = PhFetch }, m))) hpc11 (step_tag (op_tag op))) in
+    let hstep : run_cycles 4 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read eff ∷ [],
+       (record (exec_read_spec c3' (m eff)) { step = 0; phase = PhFetch }, m)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 3 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ a.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read a ∷ [],
+           (record (exec_read_spec c3' (m a)) { step = 0; phase = PhFetch }, m))) haddr' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read eff ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hpg) in
+    let hn : cycles_instr st instr ≡ 4 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ apply_read (record r { pc = pc3 }) op (m eff) = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ m = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 4 tr (apply_read (record r { pc = pc3 }) op (m eff)) m htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ apply_read (record r { pc = pc3 }) op (m eff))
+        × (out.1.1 ≡ m))
+        (sym hstep) (refl, refl, hread, refl))
+abx_read_ok true r m op hs hrw hx hm hcr hdec =
+    let instr : Instr = record { op = op; mode = MAbx } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = abx_addr b1 b2 r.x in
+    let hfe = fetch_exec_ok 4 r m instr hdec (grind_qf (hs, hrw)) in
+    let hpg = page_crossed_u16_eq b1 b2 r.x (hm pc1) (hm pc2) hx ∙ hcr in
+    let hunf = unfixed_u16_eq b1 b2 r.x (hm pc1) (hm pc2) in
+    let haddr = indexed_cross_eq b1 b2 r.x (hm pc1) (hm pc2) hx hcr in
+    let haddr' : u16_of ((b1 + r.x) % 256) ((b2 + 1) % 256) ≡ eff = haddr ∙ omega in
+    let unf : ℕ = u16_of ((b1 + r.x) % 256) b2 in
+    let c4 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 13; op = op_tag op;
+        pc = wrap16_add pc2 1; addr_lo = (b1 + r.x) % 256; addr_hi = (b2 + 1) % 256;
+        crossed = true; step = 4; phase = PhExec;
+      } in
+    let hmode : mode_tag MAbx op ≡ 13 =
+      ap (λ s. 13 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 13 + cond false 1 (cond rw 2 0)) hrw in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let c4' : Core = record c4 { pc = pc3 } in
+    let hread = exec_read_at op c4' (m eff) in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 13; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let unft = u16_of ((b1 + r.x) % 256) bt2 in
+          let eft = u16_of ((b1 + r.x) % 256) ((bt2 + 1) % 256) in
+          let c4t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 13; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.x) % 256; addr_hi = (bt2 + 1) % 256;
+            crossed = true; step = 4; phase = PhExec;
+          } in
+          run_cycles 4 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read unft ∷ Read eft ∷ [],
+             (record (exec_read_spec c4t (m eft)) { step = 0; phase = PhFetch }, m)) =
+      λ tag.
+        let p2t = wrap16_add pc1 1 in
+        let bt2 = m p2t in
+        let c3b : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 13; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.x) % 256; addr_hi = bt2;
+            step = 3; phase = PhExec;
+          } in
+        ap (λ cb. let rs : List BusOp × (Core × Mem) = run_cycles 2 (record c3b { crossed = cb }) m in
+                  (Read pc1 ∷ Read p2t ∷ rs.0, rs.1)) hcr in
+    let htail_raw =
+      subst (λ p3.
+        let c4p : Core = record c4 { pc = p3 } in
+        run_cycles 4 (record (fetch_core r) {
+          opcode = m r.pc; mode = 13; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read (u16_of ((b1 + r.x) % 256) ((b2 + 1) % 256)) ∷ [],
+           (record (exec_read_spec c4p (m (u16_of ((b1 + r.x) % 256) ((b2 + 1) % 256)))) { step = 0; phase = PhFetch }, m))) hpc21
+        (subst (λ p2.
+          let bt2 = m p2 in
+          let unft = u16_of ((b1 + r.x) % 256) bt2 in
+          let eft = u16_of ((b1 + r.x) % 256) ((bt2 + 1) % 256) in
+          let c4p : Core = record (fetch_core r) {
+              opcode = m r.pc; mode = 13; op = op_tag op;
+              pc = wrap16_add p2 1; addr_lo = (b1 + r.x) % 256; addr_hi = (bt2 + 1) % 256;
+              crossed = true; step = 4; phase = PhExec;
+            } in
+          run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = 13; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read p2 ∷ Read unft ∷ Read eft ∷ [],
+             (record (exec_read_spec c4p (m eft)) { step = 0; phase = PhFetch }, m))) hpc11 (step_tag (op_tag op))) in
+    let hstep : run_cycles 5 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ [],
+       (record (exec_read_spec c4' (m eff)) { step = 0; phase = PhFetch }, m)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ a.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read a ∷ [],
+           (record (exec_read_spec c4' (m a)) { step = 0; phase = PhFetch }, m))) haddr' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hpg, hunf) in
+    let hn : cycles_instr st instr ≡ 5 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ apply_read (record r { pc = pc3 }) op (m eff) = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ m = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 5 tr (apply_read (record r { pc = pc3 }) op (m eff)) m htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ apply_read (record r { pc = pc3 }) op (m eff))
+        × (out.1.1 ≡ m))
+        (sym hstep) (refl, refl, hread, refl))
+
+abx_class_ok : (s r_w : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ r_w
+    → r.x < 256 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAbx })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAbx })
+abx_class_ok true r_w r m op hs hrw hx hm hdec =
+    let instr : Instr = record { op = op; mode = MAbx } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = abx_addr b1 b2 r.x in
+    let hfe = fetch_exec_ok 4 r m instr hdec (grind_qf hs) in
+    let hunf = unfixed_u16_eq b1 b2 r.x (hm pc1) (hm pc2) in
+    let hx_mod : r.x % 256 ≡ r.x = grind_qf only hx in
+    let haddr : u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2) ≡ eff =
+      indexed_addr_eq b1 b2 r.x (hm pc1) (hm pc2) hx ∙ ap (λ x. wrap16_add (u16_of b1 b2) x) (sym hx_mod) in
+    let unf : ℕ = u16_of ((b1 + r.x) % 256) b2 in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let hmode : mode_tag MAbx op ≡ 14 = ap (λ s. 13 + cond s 1 (cond (is_rmw op) 2 0)) hs in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 14; op = op_tag op;
+        pc = pc3; addr_lo = (b1 + r.x) % 256; addr_hi = b2;
+        crossed = leb 256 (b1 + r.x); step = 3; phase = PhExec;
+      } in
+    let hst = store_val_at op c3 in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 14; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let ef_t = u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2) in
+          let c3t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 14; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.x) % 256; addr_hi = bt2;
+            crossed = leb 256 (b1 + r.x); step = 3; phase = PhExec;
+          } in
+          run_cycles 4 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read (u16_of ((b1 + r.x) % 256) bt2) ∷ Write ef_t (store_val_spec c3t) ∷ [],
+             (record c3t {
+                addr_hi = cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2;
+                bus_data = store_val_spec c3t; step = 0; phase = PhFetch;
+              }, mem_write m ef_t (store_val_spec c3t))) =
+      λ tag. refl in
+    let htail_raw =
+      subst (λ p3.
+        let c3p : Core = record c3 { pc = p3 } in
+        run_cycles 4 (record (fetch_core r) {
+          opcode = m r.pc; mode = 14; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write eff (store_val_spec c3p) ∷ [],
+           (record c3p {
+              addr_hi = cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2;
+              bus_data = store_val_spec c3p; step = 0; phase = PhFetch;
+            }, mem_write m eff (store_val_spec c3p)))) hpc21
+        (subst (λ a.
+          let c3p : Core = record c3 { pc = wrap16_add pc2 1 } in
+          run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = 14; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write a (store_val_spec c3p) ∷ [],
+             (record c3p {
+                addr_hi = cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2;
+                bus_data = store_val_spec c3p; step = 0; phase = PhFetch;
+              }, mem_write m a (store_val_spec c3p)))) haddr
+          (subst (λ p2.
+            let bt2 = m p2 in
+            let ef_t = u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2) in
+            let c3p : Core = record (fetch_core r) {
+                opcode = m r.pc; mode = 14; op = op_tag op;
+                pc = wrap16_add p2 1; addr_lo = (b1 + r.x) % 256; addr_hi = bt2;
+                crossed = leb 256 (b1 + r.x); step = 3; phase = PhExec;
+              } in
+            run_cycles 4 (record (fetch_core r) {
+              opcode = m r.pc; mode = 14; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+            }) m ≡
+              (Read pc1 ∷ Read p2 ∷ Read (u16_of ((b1 + r.x) % 256) bt2) ∷ Write ef_t (store_val_spec c3p) ∷ [],
+               (record c3p {
+                  addr_hi = cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2;
+                  bus_data = store_val_spec c3p; step = 0; phase = PhFetch;
+                }, mem_write m ef_t (store_val_spec c3p)))) hpc11 (step_tag (op_tag op)))) in
+    let hstep : run_cycles 5 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write eff (store_byte r op) ∷ [],
+       (record c3 {
+          addr_hi = cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2;
+          bus_data = store_byte r op; step = 0; phase = PhFetch;
+        }, mem_write m eff (store_byte r op))) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ v.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write eff v ∷ [],
+           (record c3 {
+              addr_hi = cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2;
+              bus_data = v; step = 0; phase = PhFetch;
+            }, mem_write m eff v))) hst in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write eff (store_byte r op) ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hunf) in
+    let hn : cycles_instr st instr ≡ 5 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ record r { pc = pc3 } = grind_qf only hs in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff (store_byte r op) = grind_qf only hs in
+    cycle_ok_of st instr 5 tr (record r { pc = pc3 }) (mem_write m eff (store_byte r op)) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ record r { pc = pc3 })
+        × (out.1.1 ≡ mem_write m eff (store_byte r op)))
+        (sym hstep) (refl, refl, refl, refl))
+abx_class_ok false true r m op hs hrw hx hm hdec =
+    let instr : Instr = record { op = op; mode = MAbx } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = abx_addr b1 b2 r.x in
+    let hfe = fetch_exec_ok 6 r m instr hdec (grind_qf (hs, hrw)) in
+    let hunf = unfixed_u16_eq b1 b2 r.x (hm pc1) (hm pc2) in
+    let hx_mod : r.x % 256 ≡ r.x = grind_qf only hx in
+    let haddr : u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2) ≡ eff =
+      indexed_addr_eq b1 b2 r.x (hm pc1) (hm pc2) hx ∙ ap (λ x. wrap16_add (u16_of b1 b2) x) (sym hx_mod) in
+    let unf : ℕ = u16_of ((b1 + r.x) % 256) b2 in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let hmode : mode_tag MAbx op ≡ 15 =
+      ap (λ s. 13 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 13 + cond false 1 (cond rw 2 0)) hrw in
+    let c5 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 15; op = op_tag op;
+        pc = pc3; addr_lo = (b1 + r.x) % 256;
+        addr_hi = cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2;
+        crossed = leb 256 (b1 + r.x); step = 5; bus_data = m eff; phase = PhExec;
+      } in
+    let exp = apply_rmw (record r { pc = pc3 }) op (m eff) in
+    let hrmw = exec_rmw_at op c5 (m eff) in
+    let hop = apply_rmw_only_p (record r { pc = pc3 }) op (m eff) in
+    let hov = mem_write_overwrite m eff (m eff) exp.1 in
+    let step_tag : (tag p_new v_new : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 15; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let ef_t = u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2) in
+          let c5t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 15; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.x) % 256;
+            addr_hi = cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2;
+            crossed = leb 256 (b1 + r.x); step = 5; bus_data = m ef_t; phase = PhExec;
+          } in
+          exec_rmw_spec c5t (m ef_t) ≡ (record c5t { p = p_new }, v_new)
+        → run_cycles 6 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read (u16_of ((b1 + r.x) % 256) bt2) ∷ Read ef_t ∷ Write ef_t (m ef_t) ∷ Write ef_t v_new ∷ [],
+             (record c5t { p = p_new; bus_data = v_new; step = 0; phase = PhFetch },
+              mem_write (mem_write m ef_t (m ef_t)) ef_t v_new)) =
+      λ tag p_new v_new hr.
+        let p2t = wrap16_add pc1 1 in
+        let bt2 = m p2t in
+        let ef_t = u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2) in
+        let m1 : Mem = mem_write m ef_t (m ef_t) in
+        ap (λ x. let rest : List BusOp × (Core × Mem) = run_cycles 1 (record x.0 { bus_data = x.1; step = 6 }) m1 in
+                 (Read pc1 ∷ Read p2t ∷ Read (u16_of ((b1 + r.x) % 256) bt2) ∷ Read ef_t ∷ Write ef_t (m ef_t) ∷ rest.0, rest.1)) hr in
+    let htail_raw =
+      subst (λ p3.
+        let c5p : Core = record c5 { pc = p3 } in
+        run_cycles 6 (record (fetch_core r) {
+          opcode = m r.pc; mode = 15; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c5p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+            mem_write (mem_write m eff (m eff)) eff exp.1))) hpc21
+        (subst (λ a.
+          let e0 = u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2) in
+          let c5p : Core = record c5 { pc = wrap16_add pc2 1; bus_data = m a } in
+          run_cycles 6 (record (fetch_core r) {
+            opcode = m r.pc; mode = 15; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read a ∷ Write a (m a) ∷ Write a exp.1 ∷ [],
+             (record c5p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+              mem_write (mem_write m a (m a)) a exp.1))) haddr
+          (subst (λ p2.
+            let bt2 = m p2 in
+            let ef_t = u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2) in
+            let c5p : Core = record (fetch_core r) {
+                opcode = m r.pc; mode = 15; op = op_tag op;
+                pc = wrap16_add p2 1; addr_lo = (b1 + r.x) % 256;
+                addr_hi = cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2;
+                crossed = leb 256 (b1 + r.x); step = 5; bus_data = m ef_t; phase = PhExec;
+              } in
+            run_cycles 6 (record (fetch_core r) {
+              opcode = m r.pc; mode = 15; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+            }) m ≡
+              (Read pc1 ∷ Read p2 ∷ Read (u16_of ((b1 + r.x) % 256) bt2) ∷ Read ef_t ∷ Write ef_t (m ef_t) ∷ Write ef_t exp.1 ∷ [],
+               (record c5p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+                mem_write (mem_write m ef_t (m ef_t)) ef_t exp.1))) hpc11
+            (step_tag (op_tag op) exp.0.p exp.1
+              (subst (λ p2.
+                let bt2 = m p2 in
+                let ef_t = u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2) in
+                let c5p : Core = record (fetch_core r) {
+                    opcode = m r.pc; mode = 15; op = op_tag op;
+                    pc = wrap16_add p2 1; addr_lo = (b1 + r.x) % 256;
+                    addr_hi = cond (leb 256 (b1 + r.x)) ((bt2 + 1) % 256) bt2;
+                    crossed = leb 256 (b1 + r.x); step = 5; bus_data = m ef_t; phase = PhExec;
+                  } in
+                exec_rmw_spec c5p (m ef_t) ≡ (record c5p { p = exp.0.p }, exp.1)) (sym hpc11)
+                (subst (λ p3.
+                  let e0 = u16_of ((b1 + r.x) % 256) (cond (leb 256 (b1 + r.x)) ((b2 + 1) % 256) b2) in
+                  let c5p : Core = record c5 { pc = p3; bus_data = m e0 } in
+                  exec_rmw_spec c5p (m e0) ≡ (record c5p { p = exp.0.p }, exp.1)) (sym hpc21)
+                  (subst (λ a.
+                    let c5p : Core = record c5 { bus_data = m a } in
+                    exec_rmw_spec c5p (m a) ≡ (record c5p { p = exp.0.p }, exp.1)) (sym haddr) hrmw)))))) in
+    let hstep : run_cycles 7 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+       (record c5 { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+        mem_write m eff exp.1)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 6 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ mm.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c5 { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch }, mm))) hov in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hunf) in
+    let hn : cycles_instr st instr ≡ 7 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ exp.0 = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff exp.1 = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 7 tr exp.0 (mem_write m eff exp.1) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ exp.0)
+        × (out.1.1 ≡ mem_write m eff exp.1))
+        (sym hstep) (refl, refl, hop, refl))
+abx_class_ok false false r m op hs hrw hx hm hdec =
+    abx_read_ok (leb 256 (m (wrap16_add r.pc 1) + r.x)) r m op hs hrw hx hm refl hdec
+
+pub abx_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → r.x < 256 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAbx })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAbx })
+abx_cycles_ok r m op hx hm hdec = abx_class_ok (is_store op) (is_rmw op) r m op refl refl hx hm hdec
+
+-- 9. MAby: R (4/5), W (5), RMW (7) cycles.
+aby_read_ok : (cr : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ false → is_rmw op ≡ false
+    → r.y < 256 → ((a : ℕ) → m a < 256)
+    → leb 256 (m (wrap16_add r.pc 1) + r.y) ≡ cr
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAby })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAby })
+aby_read_ok false r m op hs hrw hy hm hcr hdec =
+    let instr : Instr = record { op = op; mode = MAby } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = aby_addr b1 b2 r.y in
+    let hfe = fetch_exec_ok 3 r m instr hdec (grind_qf (hs, hrw)) in
+    let hpg = page_crossed_u16_eq b1 b2 r.y (hm pc1) (hm pc2) hy ∙ hcr in
+    let haddr' : u16_of ((b1 + r.y) % 256) b2 ≡ eff = indexed_nocross_eq b1 b2 r.y (hm pc1) (hm pc2) hy hcr ∙ omega in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 16; op = op_tag op;
+        pc = wrap16_add pc2 1; addr_lo = (b1 + r.y) % 256; addr_hi = b2;
+        crossed = false; step = 3; phase = PhExec;
+      } in
+    let hmode : mode_tag MAby op ≡ 16 =
+      ap (λ s. 16 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 16 + cond false 1 (cond rw 2 0)) hrw in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let c3' : Core = record c3 { pc = pc3 } in
+    let hread = exec_read_at op c3' (m eff) in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 16; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let eft = u16_of ((b1 + r.y) % 256) bt2 in
+          let c3t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 16; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.y) % 256; addr_hi = bt2;
+            crossed = false; step = 3; phase = PhExec;
+          } in
+          run_cycles 3 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read eft ∷ [],
+             (record (exec_read_spec c3t (m eft)) { step = 0; phase = PhFetch }, m)) =
+      λ tag.
+        let p2t = wrap16_add pc1 1 in
+        let bt2 = m p2t in
+        let c3b : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 16; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.y) % 256; addr_hi = bt2;
+            step = 3; phase = PhExec;
+          } in
+        ap (λ cb. let rs : List BusOp × (Core × Mem) = run_cycles 1 (record c3b { crossed = cb }) m in
+                  (Read pc1 ∷ Read p2t ∷ rs.0, rs.1)) hcr in
+    let htail_raw =
+      subst (λ p3.
+        let c3p : Core = record c3 { pc = p3 } in
+        run_cycles 3 (record (fetch_core r) {
+          opcode = m r.pc; mode = 16; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read (u16_of ((b1 + r.y) % 256) b2) ∷ [],
+           (record (exec_read_spec c3p (m (u16_of ((b1 + r.y) % 256) b2))) { step = 0; phase = PhFetch }, m))) hpc21
+        (subst (λ p2.
+          let bt2 = m p2 in
+          let eft = u16_of ((b1 + r.y) % 256) bt2 in
+          let c3p : Core = record (fetch_core r) {
+              opcode = m r.pc; mode = 16; op = op_tag op;
+              pc = wrap16_add p2 1; addr_lo = (b1 + r.y) % 256; addr_hi = bt2;
+              crossed = false; step = 3; phase = PhExec;
+            } in
+          run_cycles 3 (record (fetch_core r) {
+            opcode = m r.pc; mode = 16; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read p2 ∷ Read eft ∷ [],
+             (record (exec_read_spec c3p (m eft)) { step = 0; phase = PhFetch }, m))) hpc11 (step_tag (op_tag op))) in
+    let hstep : run_cycles 4 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read eff ∷ [],
+       (record (exec_read_spec c3' (m eff)) { step = 0; phase = PhFetch }, m)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 3 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ a.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read a ∷ [],
+           (record (exec_read_spec c3' (m a)) { step = 0; phase = PhFetch }, m))) haddr' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read eff ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hpg) in
+    let hn : cycles_instr st instr ≡ 4 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ apply_read (record r { pc = pc3 }) op (m eff) = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ m = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 4 tr (apply_read (record r { pc = pc3 }) op (m eff)) m htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ apply_read (record r { pc = pc3 }) op (m eff))
+        × (out.1.1 ≡ m))
+        (sym hstep) (refl, refl, hread, refl))
+aby_read_ok true r m op hs hrw hy hm hcr hdec =
+    let instr : Instr = record { op = op; mode = MAby } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = aby_addr b1 b2 r.y in
+    let hfe = fetch_exec_ok 4 r m instr hdec (grind_qf (hs, hrw)) in
+    let hpg = page_crossed_u16_eq b1 b2 r.y (hm pc1) (hm pc2) hy ∙ hcr in
+    let hunf = unfixed_u16_eq b1 b2 r.y (hm pc1) (hm pc2) in
+    let haddr' : u16_of ((b1 + r.y) % 256) ((b2 + 1) % 256) ≡ eff = indexed_cross_eq b1 b2 r.y (hm pc1) (hm pc2) hy hcr ∙ omega in
+    let unf : ℕ = u16_of ((b1 + r.y) % 256) b2 in
+    let c4 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 16; op = op_tag op;
+        pc = wrap16_add pc2 1; addr_lo = (b1 + r.y) % 256; addr_hi = (b2 + 1) % 256;
+        crossed = true; step = 4; phase = PhExec;
+      } in
+    let hmode : mode_tag MAby op ≡ 16 =
+      ap (λ s. 16 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 16 + cond false 1 (cond rw 2 0)) hrw in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let c4' : Core = record c4 { pc = pc3 } in
+    let hread = exec_read_at op c4' (m eff) in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 16; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let unft = u16_of ((b1 + r.y) % 256) bt2 in
+          let eft = u16_of ((b1 + r.y) % 256) ((bt2 + 1) % 256) in
+          let c4t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 16; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.y) % 256; addr_hi = (bt2 + 1) % 256;
+            crossed = true; step = 4; phase = PhExec;
+          } in
+          run_cycles 4 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read unft ∷ Read eft ∷ [],
+             (record (exec_read_spec c4t (m eft)) { step = 0; phase = PhFetch }, m)) =
+      λ tag.
+        let p2t = wrap16_add pc1 1 in
+        let bt2 = m p2t in
+        let c3b : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 16; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.y) % 256; addr_hi = bt2;
+            step = 3; phase = PhExec;
+          } in
+        ap (λ cb. let rs : List BusOp × (Core × Mem) = run_cycles 2 (record c3b { crossed = cb }) m in
+                  (Read pc1 ∷ Read p2t ∷ rs.0, rs.1)) hcr in
+    let htail_raw =
+      subst (λ p3.
+        let c4p : Core = record c4 { pc = p3 } in
+        run_cycles 4 (record (fetch_core r) {
+          opcode = m r.pc; mode = 16; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read (u16_of ((b1 + r.y) % 256) ((b2 + 1) % 256)) ∷ [],
+           (record (exec_read_spec c4p (m (u16_of ((b1 + r.y) % 256) ((b2 + 1) % 256)))) { step = 0; phase = PhFetch }, m))) hpc21
+        (subst (λ p2.
+          let bt2 = m p2 in
+          let unft = u16_of ((b1 + r.y) % 256) bt2 in
+          let eft = u16_of ((b1 + r.y) % 256) ((bt2 + 1) % 256) in
+          let c4p : Core = record (fetch_core r) {
+              opcode = m r.pc; mode = 16; op = op_tag op;
+              pc = wrap16_add p2 1; addr_lo = (b1 + r.y) % 256; addr_hi = (bt2 + 1) % 256;
+              crossed = true; step = 4; phase = PhExec;
+            } in
+          run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = 16; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read p2 ∷ Read unft ∷ Read eft ∷ [],
+             (record (exec_read_spec c4p (m eft)) { step = 0; phase = PhFetch }, m))) hpc11 (step_tag (op_tag op))) in
+    let hstep : run_cycles 5 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ [],
+       (record (exec_read_spec c4' (m eff)) { step = 0; phase = PhFetch }, m)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ a.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read a ∷ [],
+           (record (exec_read_spec c4' (m a)) { step = 0; phase = PhFetch }, m))) haddr' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hpg, hunf) in
+    let hn : cycles_instr st instr ≡ 5 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ apply_read (record r { pc = pc3 }) op (m eff) = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ m = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 5 tr (apply_read (record r { pc = pc3 }) op (m eff)) m htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ apply_read (record r { pc = pc3 }) op (m eff))
+        × (out.1.1 ≡ m))
+        (sym hstep) (refl, refl, hread, refl))
+
+aby_class_ok : (s r_w : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ r_w
+    → r.y < 256 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAby })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAby })
+aby_class_ok true r_w r m op hs hrw hy hm hdec =
+    let instr : Instr = record { op = op; mode = MAby } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = aby_addr b1 b2 r.y in
+    let hfe = fetch_exec_ok 4 r m instr hdec (grind_qf hs) in
+    let hunf = unfixed_u16_eq b1 b2 r.y (hm pc1) (hm pc2) in
+    let hy_mod : r.y % 256 ≡ r.y = grind_qf only hy in
+    let haddr : u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((b2 + 1) % 256) b2) ≡ eff =
+      indexed_addr_eq b1 b2 r.y (hm pc1) (hm pc2) hy ∙ ap (λ y. wrap16_add (u16_of b1 b2) y) (sym hy_mod) in
+    let unf : ℕ = u16_of ((b1 + r.y) % 256) b2 in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let hmode : mode_tag MAby op ≡ 17 = ap (λ s. 16 + cond s 1 (cond (is_rmw op) 2 0)) hs in
+    let c3 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 17; op = op_tag op;
+        pc = pc3; addr_lo = (b1 + r.y) % 256; addr_hi = b2;
+        crossed = leb 256 (b1 + r.y); step = 3; phase = PhExec;
+      } in
+    let hst = store_val_at op c3 in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 17; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let ef_t = u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2) in
+          let c3t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 17; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.y) % 256; addr_hi = bt2;
+            crossed = leb 256 (b1 + r.y); step = 3; phase = PhExec;
+          } in
+          run_cycles 4 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read (u16_of ((b1 + r.y) % 256) bt2) ∷ Write ef_t (store_val_spec c3t) ∷ [],
+             (record c3t {
+                addr_hi = cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2;
+                bus_data = store_val_spec c3t; step = 0; phase = PhFetch;
+              }, mem_write m ef_t (store_val_spec c3t))) =
+      λ tag. refl in
+    let htail_raw =
+      subst (λ p3.
+        let c3p : Core = record c3 { pc = p3 } in
+        run_cycles 4 (record (fetch_core r) {
+          opcode = m r.pc; mode = 17; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write eff (store_val_spec c3p) ∷ [],
+           (record c3p {
+              addr_hi = cond (leb 256 (b1 + r.y)) ((b2 + 1) % 256) b2;
+              bus_data = store_val_spec c3p; step = 0; phase = PhFetch;
+            }, mem_write m eff (store_val_spec c3p)))) hpc21
+        (subst (λ a.
+          let c3p : Core = record c3 { pc = wrap16_add pc2 1 } in
+          run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = 17; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write a (store_val_spec c3p) ∷ [],
+             (record c3p {
+                addr_hi = cond (leb 256 (b1 + r.y)) ((b2 + 1) % 256) b2;
+                bus_data = store_val_spec c3p; step = 0; phase = PhFetch;
+              }, mem_write m a (store_val_spec c3p)))) haddr
+          (subst (λ p2.
+            let bt2 = m p2 in
+            let ef_t = u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2) in
+            let c3p : Core = record (fetch_core r) {
+                opcode = m r.pc; mode = 17; op = op_tag op;
+                pc = wrap16_add p2 1; addr_lo = (b1 + r.y) % 256; addr_hi = bt2;
+                crossed = leb 256 (b1 + r.y); step = 3; phase = PhExec;
+              } in
+            run_cycles 4 (record (fetch_core r) {
+              opcode = m r.pc; mode = 17; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+            }) m ≡
+              (Read pc1 ∷ Read p2 ∷ Read (u16_of ((b1 + r.y) % 256) bt2) ∷ Write ef_t (store_val_spec c3p) ∷ [],
+               (record c3p {
+                  addr_hi = cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2;
+                  bus_data = store_val_spec c3p; step = 0; phase = PhFetch;
+                }, mem_write m ef_t (store_val_spec c3p)))) hpc11 (step_tag (op_tag op)))) in
+    let hstep : run_cycles 5 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write eff (store_byte r op) ∷ [],
+       (record c3 {
+          addr_hi = cond (leb 256 (b1 + r.y)) ((b2 + 1) % 256) b2;
+          bus_data = store_byte r op; step = 0; phase = PhFetch;
+        }, mem_write m eff (store_byte r op))) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ v.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write eff v ∷ [],
+           (record c3 {
+              addr_hi = cond (leb 256 (b1 + r.y)) ((b2 + 1) % 256) b2;
+              bus_data = v; step = 0; phase = PhFetch;
+            }, mem_write m eff v))) hst in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Write eff (store_byte r op) ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hunf) in
+    let hn : cycles_instr st instr ≡ 5 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ record r { pc = pc3 } = grind_qf only hs in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff (store_byte r op) = grind_qf only hs in
+    cycle_ok_of st instr 5 tr (record r { pc = pc3 }) (mem_write m eff (store_byte r op)) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ record r { pc = pc3 })
+        × (out.1.1 ≡ mem_write m eff (store_byte r op)))
+        (sym hstep) (refl, refl, refl, refl))
+aby_class_ok false true r m op hs hrw hy hm hdec =
+    let instr : Instr = record { op = op; mode = MAby } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let b1 : ℕ = m pc1 in
+    let b2 : ℕ = m pc2 in
+    let eff : ℕ = aby_addr b1 b2 r.y in
+    let hfe = fetch_exec_ok 6 r m instr hdec (grind_qf (hs, hrw)) in
+    let hunf = unfixed_u16_eq b1 b2 r.y (hm pc1) (hm pc2) in
+    let hy_mod : r.y % 256 ≡ r.y = grind_qf only hy in
+    let haddr : u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((b2 + 1) % 256) b2) ≡ eff =
+      indexed_addr_eq b1 b2 r.y (hm pc1) (hm pc2) hy ∙ ap (λ y. wrap16_add (u16_of b1 b2) y) (sym hy_mod) in
+    let unf : ℕ = u16_of ((b1 + r.y) % 256) b2 in
+    let pc3 : ℕ = wrap16_add r.pc 3 in
+    let hpc11 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hpc21 : wrap16_add pc2 1 ≡ pc3 = wrap16_add_2_1 r.pc in
+    let hmode : mode_tag MAby op ≡ 18 =
+      ap (λ s. 16 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 16 + cond false 1 (cond rw 2 0)) hrw in
+    let c5 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 18; op = op_tag op;
+        pc = pc3; addr_lo = (b1 + r.y) % 256;
+        addr_hi = cond (leb 256 (b1 + r.y)) ((b2 + 1) % 256) b2;
+        crossed = leb 256 (b1 + r.y); step = 5; bus_data = m eff; phase = PhExec;
+      } in
+    let exp = apply_rmw (record r { pc = pc3 }) op (m eff) in
+    let hrmw = exec_rmw_at op c5 (m eff) in
+    let hop = apply_rmw_only_p (record r { pc = pc3 }) op (m eff) in
+    let hov = mem_write_overwrite m eff (m eff) exp.1 in
+    let step_tag : (tag p_new v_new : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 18; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let p2t = wrap16_add pc1 1 in
+          let bt2 = m p2t in
+          let ef_t = u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2) in
+          let c5t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 18; op = tag;
+            pc = wrap16_add p2t 1; addr_lo = (b1 + r.y) % 256;
+            addr_hi = cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2;
+            crossed = leb 256 (b1 + r.y); step = 5; bus_data = m ef_t; phase = PhExec;
+          } in
+          exec_rmw_spec c5t (m ef_t) ≡ (record c5t { p = p_new }, v_new)
+        → run_cycles 6 c1t m ≡
+            (Read pc1 ∷ Read p2t ∷ Read (u16_of ((b1 + r.y) % 256) bt2) ∷ Read ef_t ∷ Write ef_t (m ef_t) ∷ Write ef_t v_new ∷ [],
+             (record c5t { p = p_new; bus_data = v_new; step = 0; phase = PhFetch },
+              mem_write (mem_write m ef_t (m ef_t)) ef_t v_new)) =
+      λ tag p_new v_new hr.
+        let p2t = wrap16_add pc1 1 in
+        let bt2 = m p2t in
+        let ef_t = u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2) in
+        let m1 : Mem = mem_write m ef_t (m ef_t) in
+        ap (λ x. let rest : List BusOp × (Core × Mem) = run_cycles 1 (record x.0 { bus_data = x.1; step = 6 }) m1 in
+                 (Read pc1 ∷ Read p2t ∷ Read (u16_of ((b1 + r.y) % 256) bt2) ∷ Read ef_t ∷ Write ef_t (m ef_t) ∷ rest.0, rest.1)) hr in
+    let htail_raw =
+      subst (λ p3.
+        let c5p : Core = record c5 { pc = p3 } in
+        run_cycles 6 (record (fetch_core r) {
+          opcode = m r.pc; mode = 18; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c5p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+            mem_write (mem_write m eff (m eff)) eff exp.1))) hpc21
+        (subst (λ a.
+          let c5p : Core = record c5 { pc = wrap16_add pc2 1; bus_data = m a } in
+          run_cycles 6 (record (fetch_core r) {
+            opcode = m r.pc; mode = 18; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read a ∷ Write a (m a) ∷ Write a exp.1 ∷ [],
+             (record c5p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+              mem_write (mem_write m a (m a)) a exp.1))) haddr
+          (subst (λ p2.
+            let bt2 = m p2 in
+            let ef_t = u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2) in
+            let c5p : Core = record (fetch_core r) {
+                opcode = m r.pc; mode = 18; op = op_tag op;
+                pc = wrap16_add p2 1; addr_lo = (b1 + r.y) % 256;
+                addr_hi = cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2;
+                crossed = leb 256 (b1 + r.y); step = 5; bus_data = m ef_t; phase = PhExec;
+              } in
+            run_cycles 6 (record (fetch_core r) {
+              opcode = m r.pc; mode = 18; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+            }) m ≡
+              (Read pc1 ∷ Read p2 ∷ Read (u16_of ((b1 + r.y) % 256) bt2) ∷ Read ef_t ∷ Write ef_t (m ef_t) ∷ Write ef_t exp.1 ∷ [],
+               (record c5p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+                mem_write (mem_write m ef_t (m ef_t)) ef_t exp.1))) hpc11
+            (step_tag (op_tag op) exp.0.p exp.1
+              (subst (λ p2.
+                let bt2 = m p2 in
+                let ef_t = u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2) in
+                let c5p : Core = record (fetch_core r) {
+                    opcode = m r.pc; mode = 18; op = op_tag op;
+                    pc = wrap16_add p2 1; addr_lo = (b1 + r.y) % 256;
+                    addr_hi = cond (leb 256 (b1 + r.y)) ((bt2 + 1) % 256) bt2;
+                    crossed = leb 256 (b1 + r.y); step = 5; bus_data = m ef_t; phase = PhExec;
+                  } in
+                exec_rmw_spec c5p (m ef_t) ≡ (record c5p { p = exp.0.p }, exp.1)) (sym hpc11)
+                (subst (λ p3.
+                  let e0 = u16_of ((b1 + r.y) % 256) (cond (leb 256 (b1 + r.y)) ((b2 + 1) % 256) b2) in
+                  let c5p : Core = record c5 { pc = p3; bus_data = m e0 } in
+                  exec_rmw_spec c5p (m e0) ≡ (record c5p { p = exp.0.p }, exp.1)) (sym hpc21)
+                  (subst (λ a.
+                    let c5p : Core = record c5 { bus_data = m a } in
+                    exec_rmw_spec c5p (m a) ≡ (record c5p { p = exp.0.p }, exp.1)) (sym haddr) hrmw)))))) in
+    let hstep : run_cycles 7 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+       (record c5 { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+        mem_write m eff exp.1)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 6 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ mm.
+          (Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c5 { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch }, mm))) hov in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hunf) in
+    let hn : cycles_instr st instr ≡ 7 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ exp.0 = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff exp.1 = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 7 tr exp.0 (mem_write m eff exp.1) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ exp.0)
+        × (out.1.1 ≡ mem_write m eff exp.1))
+        (sym hstep) (refl, refl, hop, refl))
+aby_class_ok false false r m op hs hrw hy hm hdec =
+    aby_read_ok (leb 256 (m (wrap16_add r.pc 1) + r.y)) r m op hs hrw hy hm refl hdec
+
+pub aby_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → r.y < 256 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MAby })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MAby })
+aby_cycles_ok r m op hy hm hdec = aby_class_ok (is_store op) (is_rmw op) r m op refl refl hy hm hdec
+
+-- 10. MIzx: 6 (R/W) or 8 (RMW) cycles.
+izx_class_ok : (s r_w : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ r_w
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MIzx })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MIzx })
+izx_class_ok true r_w r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MIzx } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let ptr : ℕ = izx_ptr b1 r.x in
+    let eff : ℕ = izx_addr m b1 r.x in
+    let hfe = fetch_exec_ok 5 r m instr hdec (grind_qf hs) in
+    let c5 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 20; op = op_tag op;
+        pc = wrap16_add pc1 1; ptr = ptr;
+        addr_lo = m ptr; addr_hi = m ((ptr + 1) % 256); step = 5; phase = PhExec;
+      } in
+    let hmode : mode_tag MIzx op ≡ 20 = ap (λ s. 19 + cond s 1 (cond (is_rmw op) 2 0)) hs in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let c5' : Core = record c5 { pc = pc2 } in
+    let hst = store_val_at op c5' in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 20; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let c5t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 20; op = tag;
+            pc = wrap16_add pc1 1; ptr = ptr;
+            addr_lo = m ptr; addr_hi = m ((ptr + 1) % 256); step = 5; phase = PhExec;
+          } in
+          run_cycles 5 c1t m ≡
+            (Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Write eff (store_val_spec c5t) ∷ [],
+             (record c5t { step = 0; phase = PhFetch }, mem_write m eff (store_val_spec c5t))) =
+      λ tag. refl in
+    let htail_raw =
+      subst (λ p2.
+        let c5p : Core = record c5 { pc = p2 } in
+        run_cycles 5 (record (fetch_core r) {
+          opcode = m r.pc; mode = 20; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Write eff (store_val_spec c5p) ∷ [],
+           (record c5p { step = 0; phase = PhFetch }, mem_write m eff (store_val_spec c5p)))) hpc2 (step_tag (op_tag op)) in
+    let hstep : run_cycles 6 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Write eff (store_byte r op) ∷ [],
+       (record c5' { step = 0; phase = PhFetch }, mem_write m eff (store_byte r op))) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 5 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ v.
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Write eff v ∷ [],
+           (record c5' { step = 0; phase = PhFetch }, mem_write m eff v))) hst in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Write eff (store_byte r op) ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only hs in
+    let hn : cycles_instr st instr ≡ 6 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ record r { pc = pc2 } = grind_qf only hs in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff (store_byte r op) = grind_qf only hs in
+    cycle_ok_of st instr 6 tr (record r { pc = pc2 }) (mem_write m eff (store_byte r op)) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ record r { pc = pc2 })
+        × (out.1.1 ≡ mem_write m eff (store_byte r op)))
+        (sym hstep) (refl, refl, refl, refl))
+izx_class_ok false true r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MIzx } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let ptr : ℕ = izx_ptr b1 r.x in
+    let eff : ℕ = izx_addr m b1 r.x in
+    let hfe = fetch_exec_ok 7 r m instr hdec (grind_qf (hs, hrw)) in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let c6' : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 21; op = op_tag op;
+        pc = pc2; ptr = ptr;
+        addr_lo = m ptr; addr_hi = m ((ptr + 1) % 256);
+        bus_data = m eff; step = 6; phase = PhExec;
+      } in
+    let hrmw' = exec_rmw_at op c6' (m eff) in
+    let exp = apply_rmw (record r { pc = pc2 }) op (m eff) in
+    let hop = apply_rmw_only_p (record r { pc = pc2 }) op (m eff) in
+    let hov' = mem_write_overwrite m eff (m eff) exp.1 in
+    let step_tag : (tag p_new v_new : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 21; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let c6t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 21; op = tag;
+            pc = wrap16_add pc1 1; ptr = ptr;
+            addr_lo = m ptr; addr_hi = m ((ptr + 1) % 256);
+            bus_data = m eff; step = 6; phase = PhExec;
+          } in
+          exec_rmw_spec c6t (m eff) ≡ (record c6t { p = p_new }, v_new)
+        → run_cycles 7 c1t m ≡
+            (Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+              ∷ Read eff ∷ Write eff (m eff) ∷ Write eff v_new ∷ [],
+             (record c6t { p = p_new; bus_data = v_new; step = 0; phase = PhFetch },
+              mem_write (mem_write m eff (m eff)) eff v_new)) =
+      λ tag p_new v_new hr.
+        let m1 : Mem = mem_write m eff (m eff) in
+        ap (λ x. let rest : List BusOp × (Core × Mem) = run_cycles 1 (record x.0 { bus_data = x.1; step = 7 }) m1 in
+                 (Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Read eff ∷ Write eff (m eff) ∷ rest.0, rest.1)) hr in
+    let htail_raw =
+      subst (λ p2.
+        let c6p : Core = record c6' { pc = p2 } in
+        run_cycles 7 (record (fetch_core r) {
+          opcode = m r.pc; mode = 21; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+            ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c6p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+            mem_write (mem_write m eff (m eff)) eff exp.1)))
+        hpc2 (step_tag (op_tag op) exp.0.p exp.1 (subst (λ p2. exec_rmw_spec (record c6' { pc = p2 }) (m eff) ≡ (record c6' { pc = p2; p = exp.0.p }, exp.1)) (sym hpc2) hrmw')) in
+    let hmode : mode_tag MIzx op ≡ 21 =
+      ap (λ s. 19 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 19 + cond false 1 (cond rw 2 0)) hrw in
+    let hstep : run_cycles 8 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+        ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+       (record c6' { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+        mem_write m eff exp.1)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 7 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ mm.
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+            ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c6' { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch }, mm))) hov' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+               ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw) in
+    let hn : cycles_instr st instr ≡ 8 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ exp.0 = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff exp.1 = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 8 tr exp.0 (mem_write m eff exp.1) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ exp.0)
+        × (out.1.1 ≡ mem_write m eff exp.1))
+        (sym hstep) (refl, refl, hop, refl))
+izx_class_ok false false r m op hs hrw hm hdec =
+    let instr : Instr = record { op = op; mode = MIzx } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let ptr : ℕ = izx_ptr b1 r.x in
+    let eff : ℕ = izx_addr m b1 r.x in
+    let hfe = fetch_exec_ok 5 r m instr hdec (grind_qf (hs, hrw)) in
+    let c5 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 19; op = op_tag op;
+        pc = wrap16_add pc1 1; ptr = ptr;
+        addr_lo = m ptr; addr_hi = m ((ptr + 1) % 256); step = 5; phase = PhExec;
+      } in
+    grind_qf only (hfe, hs, hrw, wrap16_add_1_1 r.pc, exec_read_at op c5 (m eff)) steps 12800000
+
+pub izx_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MIzx })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MIzx })
+izx_cycles_ok r m op hm hdec = izx_class_ok (is_store op) (is_rmw op) r m op refl refl hm hdec
+
+-- 11. MIzy: R (5/6), W (6), RMW (8) cycles.
+izy_read_ok : (cr : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ false → is_rmw op ≡ false
+    → r.y < 256 → ((a : ℕ) → m a < 256)
+    → let b1 = m (wrap16_add r.pc 1) in
+      leb 256 (m b1 + r.y) ≡ cr
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MIzy })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MIzy })
+izy_read_ok false r m op hs hrw hy hm hcr hdec =
+    let instr : Instr = record { op = op; mode = MIzy } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let lo : ℕ = m b1 in
+    let hi : ℕ = m ((b1 + 1) % 256) in
+    let eff : ℕ = izy_addr m b1 r.y in
+    let hfe = fetch_exec_ok 4 r m instr hdec (grind_qf (hs, hrw)) in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let hpg = page_crossed_u16_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) hy ∙ hcr in
+    let hy_mod : r.y % 256 ≡ r.y = grind_qf only hy in
+    let haddr' : u16_of ((lo + r.y) % 256) hi ≡ eff =
+      indexed_nocross_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) hy hcr
+      ∙ ap (λ z. wrap16_add (u16_of (m z) (m ((b1 + 1) % 256))) r.y) (sym hb1)
+      ∙ ap (λ y. wrap16_add (u16_of (m (b1 % 256)) (m ((b1 + 1) % 256))) y) (sym hy_mod) in
+    let hmode : mode_tag MIzy op ≡ 22 =
+      ap (λ s. 22 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 22 + cond false 1 (cond rw 2 0)) hrw in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let c4 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 22; op = op_tag op;
+        pc = wrap16_add pc1 1; ptr = b1;
+        addr_lo = (lo + r.y) % 256; addr_hi = hi;
+        crossed = false; step = 4; phase = PhExec;
+      } in
+    let c4' : Core = record c4 { pc = pc2 } in
+    let hread = exec_read_at op c4' (m eff) in
+    let hstep : run_cycles 5 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read eff ∷ [],
+       (record (exec_read_spec c4' (m eff)) { step = 0; phase = PhFetch }, m)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 4 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ cr_b.
+          let rest : List BusOp × (Core × Mem) = run_cycles 1 (record (fetch_core r) {
+            opcode = m r.pc; mode = 22; op = op_tag op;
+            pc = wrap16_add pc1 1; ptr = b1;
+            addr_lo = (lo + r.y) % 256; addr_hi = hi;
+            crossed = cr_b; step = 4; phase = PhExec;
+          }) m in (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ rest.0, rest.1)) hcr
+      ∙ ap (λ p2.
+          let c4p : Core = record c4 { pc = p2 } in
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read (u16_of ((lo + r.y) % 256) hi) ∷ [],
+           (record (exec_read_spec c4p (m (u16_of ((lo + r.y) % 256) hi))) { step = 0; phase = PhFetch }, m))) hpc2
+      ∙ ap (λ a.
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read a ∷ [],
+           (record (exec_read_spec c4' (m a)) { step = 0; phase = PhFetch }, m))) haddr' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read eff ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hpg, hb1) in
+    let hn : cycles_instr st instr ≡ 5 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ apply_read (record r { pc = pc2 }) op (m eff) = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ m = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 5 tr (apply_read (record r { pc = pc2 }) op (m eff)) m htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ apply_read (record r { pc = pc2 }) op (m eff))
+        × (out.1.1 ≡ m))
+        (sym hstep) (refl, refl, hread, refl))
+izy_read_ok true r m op hs hrw hy hm hcr hdec =
+    let instr : Instr = record { op = op; mode = MIzy } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let lo : ℕ = m b1 in
+    let hi : ℕ = m ((b1 + 1) % 256) in
+    let eff : ℕ = izy_addr m b1 r.y in
+    let hfe = fetch_exec_ok 5 r m instr hdec (grind_qf (hs, hrw)) in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let hpg = page_crossed_u16_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) hy ∙ hcr in
+    let hunf = unfixed_u16_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) in
+    let hy_mod : r.y % 256 ≡ r.y = grind_qf only hy in
+    let haddr' : u16_of ((lo + r.y) % 256) ((hi + 1) % 256) ≡ eff =
+      indexed_cross_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) hy hcr
+      ∙ ap (λ z. wrap16_add (u16_of (m z) (m ((b1 + 1) % 256))) r.y) (sym hb1)
+      ∙ ap (λ y. wrap16_add (u16_of (m (b1 % 256)) (m ((b1 + 1) % 256))) y) (sym hy_mod) in
+    let unf : ℕ = u16_of ((lo + r.y) % 256) hi in
+    let c5 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 22; op = op_tag op;
+        pc = wrap16_add pc1 1; ptr = b1;
+        addr_lo = (lo + r.y) % 256; addr_hi = (hi + 1) % 256;
+        crossed = true; step = 5; phase = PhExec;
+      } in
+    let hmode : mode_tag MIzy op ≡ 22 =
+      ap (λ s. 22 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 22 + cond false 1 (cond rw 2 0)) hrw in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let c5' : Core = record c5 { pc = pc2 } in
+    let hread = exec_read_at op c5' (m eff) in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 22; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let c5t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 22; op = tag;
+            pc = wrap16_add pc1 1; ptr = b1;
+            addr_lo = (lo + r.y) % 256; addr_hi = (hi + 1) % 256;
+            crossed = true; step = 5; phase = PhExec;
+          } in
+          run_cycles 5 c1t m ≡
+            (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read (u16_of ((lo + r.y) % 256) ((hi + 1) % 256)) ∷ [],
+             (record (exec_read_spec c5t (m (u16_of ((lo + r.y) % 256) ((hi + 1) % 256)))) { step = 0; phase = PhFetch }, m)) =
+      λ tag.
+        let c4b : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 22; op = tag;
+            pc = wrap16_add pc1 1; ptr = b1;
+            addr_lo = (lo + r.y) % 256; addr_hi = hi;
+            step = 4; phase = PhExec;
+          } in
+        ap (λ cb. let rs : List BusOp × (Core × Mem) = run_cycles 2 (record c4b { crossed = cb }) m in
+                  (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ rs.0, rs.1)) hcr in
+    let htail_raw =
+      subst (λ p2.
+        let c5p : Core = record c5 { pc = p2 } in
+        run_cycles 5 (record (fetch_core r) {
+          opcode = m r.pc; mode = 22; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read (u16_of ((lo + r.y) % 256) ((hi + 1) % 256)) ∷ [],
+           (record (exec_read_spec c5p (m (u16_of ((lo + r.y) % 256) ((hi + 1) % 256)))) { step = 0; phase = PhFetch }, m))) hpc2 (step_tag (op_tag op)) in
+    let hstep : run_cycles 6 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read eff ∷ [],
+       (record (exec_read_spec c5' (m eff)) { step = 0; phase = PhFetch }, m)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 5 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ a.
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read a ∷ [],
+           (record (exec_read_spec c5' (m a)) { step = 0; phase = PhFetch }, m))) haddr' in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read eff ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hpg, hunf, hb1) in
+    let hn : cycles_instr st instr ≡ 6 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ apply_read (record r { pc = pc2 }) op (m eff) = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ m = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 6 tr (apply_read (record r { pc = pc2 }) op (m eff)) m htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ apply_read (record r { pc = pc2 }) op (m eff))
+        × (out.1.1 ≡ m))
+        (sym hstep) (refl, refl, hread, refl))
+
+izy_class_ok : (s r_w : Bool) (r : Regs) (m : Mem) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ r_w
+    → r.y < 256 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MIzy })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MIzy })
+izy_class_ok true r_w r m op hs hrw hy hm hdec =
+    let instr : Instr = record { op = op; mode = MIzy } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let lo : ℕ = m b1 in
+    let hi : ℕ = m ((b1 + 1) % 256) in
+    let eff : ℕ = izy_addr m b1 r.y in
+    let hfe = fetch_exec_ok 5 r m instr hdec (grind_qf hs) in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let hunf = unfixed_u16_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) in
+    let hy_mod : r.y % 256 ≡ r.y = grind_qf only hy in
+    let haddr : u16_of ((lo + r.y) % 256) (cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi) ≡ eff =
+      indexed_addr_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) hy
+      ∙ ap (λ z. wrap16_add (u16_of (m z) (m ((b1 + 1) % 256))) r.y) (sym hb1)
+      ∙ ap (λ y. wrap16_add (u16_of (m (b1 % 256)) (m ((b1 + 1) % 256))) y) (sym hy_mod) in
+    let unf : ℕ = u16_of ((lo + r.y) % 256) hi in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hmode : mode_tag MIzy op ≡ 23 = ap (λ s. 22 + cond s 1 (cond (is_rmw op) 2 0)) hs in
+    let c4 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 23; op = op_tag op;
+        pc = pc2; ptr = b1;
+        addr_lo = (lo + r.y) % 256; addr_hi = hi;
+        crossed = leb 256 (lo + r.y); step = 4; phase = PhExec;
+      } in
+    let hst = store_val_at op c4 in
+    let step_tag : (tag : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 23; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let ef_t = u16_of ((lo + r.y) % 256) (cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi) in
+          let c4t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 23; op = tag;
+            pc = wrap16_add pc1 1; ptr = b1;
+            addr_lo = (lo + r.y) % 256; addr_hi = hi;
+            crossed = leb 256 (lo + r.y); step = 4; phase = PhExec;
+          } in
+          run_cycles 5 c1t m ≡
+            (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Write ef_t (store_val_spec c4t) ∷ [],
+             (record c4t {
+                addr_hi = cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi;
+                bus_data = store_val_spec c4t; step = 0; phase = PhFetch;
+              }, mem_write m ef_t (store_val_spec c4t))) =
+      λ tag. refl in
+    let htail_raw =
+      subst (λ p2.
+        let c4p : Core = record c4 { pc = p2 } in
+        run_cycles 5 (record (fetch_core r) {
+          opcode = m r.pc; mode = 23; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Write eff (store_val_spec c4p) ∷ [],
+           (record c4p {
+              addr_hi = cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi;
+              bus_data = store_val_spec c4p; step = 0; phase = PhFetch;
+            }, mem_write m eff (store_val_spec c4p)))) hpc2
+        (subst (λ a.
+          let c4p : Core = record c4 { pc = wrap16_add pc1 1 } in
+          run_cycles 5 (record (fetch_core r) {
+            opcode = m r.pc; mode = 23; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Write a (store_val_spec c4p) ∷ [],
+             (record c4p {
+                addr_hi = cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi;
+                bus_data = store_val_spec c4p; step = 0; phase = PhFetch;
+              }, mem_write m a (store_val_spec c4p)))) haddr (step_tag (op_tag op))) in
+    let hstep : run_cycles 6 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Write eff (store_byte r op) ∷ [],
+       (record c4 {
+          addr_hi = cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi;
+          bus_data = store_byte r op; step = 0; phase = PhFetch;
+        }, mem_write m eff (store_byte r op))) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 5 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ v.
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Write eff v ∷ [],
+           (record c4 {
+              addr_hi = cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi;
+              bus_data = v; step = 0; phase = PhFetch;
+            }, mem_write m eff v))) hst in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Write eff (store_byte r op) ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hb1, hunf) in
+    let hn : cycles_instr st instr ≡ 6 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ record r { pc = pc2 } = grind_qf only hs in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff (store_byte r op) = grind_qf only hs in
+    cycle_ok_of st instr 6 tr (record r { pc = pc2 }) (mem_write m eff (store_byte r op)) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ record r { pc = pc2 })
+        × (out.1.1 ≡ mem_write m eff (store_byte r op)))
+        (sym hstep) (refl, refl, refl, refl))
+izy_class_ok false true r m op hs hrw hy hm hdec =
+    let instr : Instr = record { op = op; mode = MIzy } in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let lo : ℕ = m b1 in
+    let hi : ℕ = m ((b1 + 1) % 256) in
+    let eff : ℕ = izy_addr m b1 r.y in
+    let hfe = fetch_exec_ok 7 r m instr hdec (grind_qf (hs, hrw)) in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    let hunf = unfixed_u16_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) in
+    let hy_mod : r.y % 256 ≡ r.y = grind_qf only hy in
+    let haddr : u16_of ((lo + r.y) % 256) (cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi) ≡ eff =
+      indexed_addr_eq lo hi r.y (hm b1) (hm ((b1 + 1) % 256)) hy
+      ∙ ap (λ z. wrap16_add (u16_of (m z) (m ((b1 + 1) % 256))) r.y) (sym hb1)
+      ∙ ap (λ y. wrap16_add (u16_of (m (b1 % 256)) (m ((b1 + 1) % 256))) y) (sym hy_mod) in
+    let unf : ℕ = u16_of ((lo + r.y) % 256) hi in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let hpc2 : wrap16_add pc1 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hmode : mode_tag MIzy op ≡ 24 =
+      ap (λ s. 22 + cond s 1 (cond (is_rmw op) 2 0)) hs ∙ ap (λ rw. 22 + cond false 1 (cond rw 2 0)) hrw in
+    let c6 : Core = record (fetch_core r) {
+        opcode = m r.pc; mode = 24; op = op_tag op;
+        pc = pc2; ptr = b1;
+        addr_lo = (lo + r.y) % 256;
+        addr_hi = cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi;
+        crossed = leb 256 (lo + r.y); step = 6; bus_data = m eff; phase = PhExec;
+      } in
+    let exp = apply_rmw (record r { pc = pc2 }) op (m eff) in
+    let hrmw = exec_rmw_at op c6 (m eff) in
+    let hop = apply_rmw_only_p (record r { pc = pc2 }) op (m eff) in
+    let hov = mem_write_overwrite m eff (m eff) exp.1 in
+    let step_tag : (tag p_new v_new : ℕ)
+        → let c1t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 24; op = tag; pc = pc1; step = 1; phase = PhExec;
+          } in
+          let ef_t = u16_of ((lo + r.y) % 256) (cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi) in
+          let c6t : Core = record (fetch_core r) {
+            opcode = m r.pc; mode = 24; op = tag;
+            pc = wrap16_add pc1 1; ptr = b1;
+            addr_lo = (lo + r.y) % 256;
+            addr_hi = cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi;
+            crossed = leb 256 (lo + r.y); step = 6; bus_data = m ef_t; phase = PhExec;
+          } in
+          exec_rmw_spec c6t (m ef_t) ≡ (record c6t { p = p_new }, v_new)
+        → run_cycles 7 c1t m ≡
+            (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read ef_t ∷ Write ef_t (m ef_t) ∷ Write ef_t v_new ∷ [],
+             (record c6t { p = p_new; bus_data = v_new; step = 0; phase = PhFetch },
+              mem_write (mem_write m ef_t (m ef_t)) ef_t v_new)) =
+      λ tag p_new v_new hr.
+        let ef_t = u16_of ((lo + r.y) % 256) (cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi) in
+        let m1 : Mem = mem_write m ef_t (m ef_t) in
+        ap (λ x. let rest : List BusOp × (Core × Mem) = run_cycles 1 (record x.0 { bus_data = x.1; step = 7 }) m1 in
+                 (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read ef_t ∷ Write ef_t (m ef_t) ∷ rest.0, rest.1)) hr in
+    let htail_raw =
+      subst (λ p2.
+        let c6p : Core = record c6 { pc = p2 } in
+        run_cycles 7 (record (fetch_core r) {
+          opcode = m r.pc; mode = 24; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+        }) m ≡
+          (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c6p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+            mem_write (mem_write m eff (m eff)) eff exp.1))) hpc2
+        (subst (λ a.
+          let c6p : Core = record c6 { pc = wrap16_add pc1 1; bus_data = m a } in
+          run_cycles 7 (record (fetch_core r) {
+            opcode = m r.pc; mode = 24; op = op_tag op; pc = pc1; step = 1; phase = PhExec;
+          }) m ≡
+            (Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read a ∷ Write a (m a) ∷ Write a exp.1 ∷ [],
+             (record c6p { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+              mem_write (mem_write m a (m a)) a exp.1))) haddr
+          (step_tag (op_tag op) exp.0.p exp.1
+            (subst (λ p2.
+              let e0 = u16_of ((lo + r.y) % 256) (cond (leb 256 (lo + r.y)) ((hi + 1) % 256) hi) in
+              let c6p : Core = record c6 { pc = p2; bus_data = m e0 } in
+              exec_rmw_spec c6p (m e0) ≡ (record c6p { p = exp.0.p }, exp.1)) (sym hpc2)
+              (subst (λ a.
+                let c6p : Core = record c6 { bus_data = m a } in
+                exec_rmw_spec c6p (m a) ≡ (record c6p { p = exp.0.p }, exp.1)) (sym haddr) hrmw)))) in
+    let hstep : run_cycles 8 (fetch_core r) m ≡
+      (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+       (record c6 { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch },
+        mem_write m eff exp.1)) =
+      hfe
+      ∙ ap (λ md.
+          let rest : List BusOp × (Core × Mem) = run_cycles 7 (record (fetch_core r) {
+            opcode = m r.pc; mode = md; op = op_tag op;
+            pc = pc1; step = 1; phase = PhExec;
+          }) m in (Read r.pc ∷ rest.0, rest.1)) hmode
+      ∙ ap (λ rs. (Read r.pc ∷ rs.0, rs.1)) htail_raw
+      ∙ ap (λ mm.
+          (Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [],
+           (record c6 { p = exp.0.p; bus_data = exp.1; step = 0; phase = PhFetch }, mm))) hov in
+    let st : State = record { regs = r; mem = m } in
+    let tr = Read r.pc ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unf ∷ Read eff ∷ Write eff (m eff) ∷ Write eff exp.1 ∷ [] in
+    let htr : trace_instr st instr ≡ tr = grind_qf only (hs, hrw, hb1, hunf) in
+    let hn : cycles_instr st instr ≡ 8 = ap length htr in
+    let her : (exec_instr st instr).regs ≡ exp.0 = grind_qf only (hs, hrw) in
+    let hem : (exec_instr st instr).mem ≡ mem_write m eff exp.1 = grind_qf only (hs, hrw) in
+    cycle_ok_of st instr 8 tr exp.0 (mem_write m eff exp.1) htr hn her hem
+      (subst (λ out.
+        (out.0 ≡ tr) × (out.1.0.phase ≡ PhFetch)
+        × (core_regs out.1.0 ≡ exp.0)
+        × (out.1.1 ≡ mem_write m eff exp.1))
+        (sym hstep) (refl, refl, hop, refl))
+izy_class_ok false false r m op hs hrw hy hm hdec =
+    izy_read_ok (leb 256 (m (m (wrap16_add r.pc 1)) + r.y)) r m op hs hrw hy hm refl hdec
+
+pub izy_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → r.y < 256 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MIzy })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MIzy })
+izy_cycles_ok r m op hy hm hdec = izy_class_ok (is_store op) (is_rmw op) r m op refl refl hy hm hdec
+
+-- 12. MJmpAbs: 3 cycles.
+pub jmp_abs_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MJmpAbs })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MJmpAbs })
+jmp_abs_cycles_ok r m op hdec =
+    let instr : Instr = record { op = op; mode = MJmpAbs } in
+    let hfe = fetch_exec_ok 2 r m instr hdec refl in
+    grind_qf (hfe, wrap16_add_1_1 r.pc)
+
+-- 13. MJmpInd: 5 cycles (NMOS 6502 page-wrap bug).
+pub jmp_ind_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MJmpInd })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MJmpInd })
+jmp_ind_cycles_ok r m op hm hdec =
+    let instr : Instr = record { op = op; mode = MJmpInd } in
+    let hfe = fetch_exec_ok 4 r m instr hdec refl in
+    let pc1 : ℕ = wrap16_add r.pc 1 in
+    let b1 : ℕ = m pc1 in
+    let hb1 : b1 % 256 ≡ b1 = grind_qf (hm pc1) in
+    grind_qf (hfe, hb1, wrap16_add_1_1 r.pc)
+
+-- 14. MJsr: 6 cycles (requires pc+2 not to alias the two pushed stack bytes).
+pub jsr_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → (wrap16_add r.pc 2 ≡ stack_addr r.s → ⊥)
+    → (wrap16_add r.pc 2 ≡ stack_addr (push_s r.s) → ⊥)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MJsr })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MJsr })
+jsr_cycles_ok r m op hna1 hna2 hdec =
+    let instr : Instr = record { op = op; mode = MJsr } in
+    let pc2 : ℕ = wrap16_add r.pc 2 in
+    let m1 : Mem = mem_write m (stack_addr r.s) (hi8 pc2) in
+    let m2 : Mem = mem_write m1 (stack_addr (push_s r.s)) (lo8 pc2) in
+    let hfe = fetch_exec_ok 5 r m instr hdec refl in
+    let hne1 : eqb pc2 (stack_addr r.s) ≡ false = (eqb-eq-false_iff pc2 (stack_addr r.s)).1 hna1 in
+    let hne2 : eqb pc2 (stack_addr (push_s r.s)) ≡ false = (eqb-eq-false_iff pc2 (stack_addr (push_s r.s))).1 hna2 in
+    let hread : m2 pc2 ≡ m pc2 = grind_qf only (hne1, hne2) in
+    grind_qf only (hfe, wrap16_add_1_1 r.pc, hread) steps 12800000
+
+-- 15. MRts: 6 cycles.
+pub rts_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MRts })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MRts })
+rts_cycles_ok r m op hdec =
+    let instr : Instr = record { op = op; mode = MRts } in
+    let hfe = fetch_exec_ok 5 r m instr hdec refl in
+    grind_qf hfe
+
+-- 16. MRti: 6 cycles.
+pub rti_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MRti })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MRti })
+rti_cycles_ok r m op hdec =
+    let instr : Instr = record { op = op; mode = MRti } in
+    let hfe = fetch_exec_ok 5 r m instr hdec refl in
+    grind_qf hfe
+
+-- 17. MPush (PHA / PHP): 3 cycles.
+pub push_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MPush })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MPush })
+push_cycles_ok r m op hdec =
+    let instr : Instr = record { op = op; mode = MPush } in
+    let hfe = fetch_exec_ok 2 r m instr hdec refl in
+    let hpush = push_op_eq op r.p r.a in
+    grind_qf (hfe, hpush)
+
+-- 18. MPull (PLA / PLP): 4 cycles.
+pub pull_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MPull })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MPull })
+pull_cycles_ok r m op hdec =
+    let instr : Instr = record { op = op; mode = MPull } in
+    let hfe = fetch_exec_ok 3 r m instr hdec refl in
+    let s1 : ℕ = pull_s r.s in
+    let val : ℕ = m (stack_addr s1) in
+    let hpull = pull_op_eq op (record r { s = s1; pc = wrap16_add r.pc 1 }) val in
+    grind_qf only (hfe, hpull) steps 12800000
+
+-- ---------------------------------------------------------------------------
+-- Unified theorem covering all 151 official NMOS 6502 opcodes
+-- ---------------------------------------------------------------------------
+
+check_branch_tag : ℕ → Bool
+check_branch_tag op =
+    elim (decode_official op) [
+      | some instr ↦
+          elim instr.mode [
+            | MRel ↦ eqb (branch_tag instr.op) (op_tag instr.op)
+            | _ ↦ true
+          ]
+      | none ↦ true
+    ]
+
+all_branch_tags_ok : all_below 256 check_branch_tag ≡ true
+unfolding check_branch_tag
+all_branch_tags_ok = refl
+
+check_brk_op : ℕ → Bool
+check_brk_op op =
+    elim (decode_official op) [
+      | some instr ↦
+          elim instr.mode [
+            | MBrk ↦ eqb op 0
+            | _ ↦ true
+          ]
+      | none ↦ true
+    ]
+
+all_brk_op_ok : all_below 256 check_brk_op ≡ true
+unfolding check_brk_op
+all_brk_op_ok = refl
+
+rel_class_ok : (t c : Bool) (r : Regs) (m : Mem) (op : Op)
+    → r.pc < 65536 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MRel })
+    → branch_tag op ≡ op_tag op
+    → branch_cond (branch_tag op) r.p ≡ t
+    → branch_page_crossed (wrap16_add r.pc 2) (m (wrap16_add r.pc 1)) ≡ c
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MRel })
+rel_class_ok true true r m op hpc hm hdec htag ht hc =
+    rel_taken_cross_cycles_ok r m op hdec htag ht hc
+rel_class_ok true false r m op hpc hm hdec htag ht hc =
+    rel_taken_no_cross_cycles_ok r m op hpc hdec htag ht hc
+rel_class_ok false _ r m op hpc hm hdec htag ht hc =
+    rel_not_taken_cycles_ok r m op hdec htag ht
+
+rel_cycles_ok : (r : Regs) (m : Mem) (op : Op)
+    → r.pc < 65536 → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some (record { op = op; mode = MRel })
+    → CycleOk (record { regs = r; mem = m }) (record { op = op; mode = MRel })
+unfolding check_branch_tag
+rel_cycles_ok r m op hpc hm hdec =
+    let htag_ok = of_all_below 256 check_branch_tag all_branch_tags_ok (m r.pc) (hm r.pc) in
+    let htag : branch_tag op ≡ op_tag op = grind_qf only (htag_ok, hdec) in
+    rel_class_ok (branch_cond (branch_tag op) r.p) (branch_page_crossed (wrap16_add r.pc 2) (m (wrap16_add r.pc 1))) r m op hpc hm hdec htag refl refl
+
+decode_brk_is_zero : (op : ℕ) (o : Op)
+    → decode_official op ≡ some (record { op = o; mode = MBrk })
+    → check_brk_op op ≡ true
+    → op ≡ 0
+unfolding check_brk_op
+decode_brk_is_zero op o hdec hok = grind_qf only (hdec, hok)
+
+pub official_cycles_ok : (r : Regs) (m : Mem) (instr : Instr)
+    → r.a < 256 → r.x < 256 → r.y < 256 → r.s < 256 → r.p < 256 → r.pc < 65536
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some instr
+    → (instr.mode ≡ MJsr →
+        (wrap16_add r.pc 2 ≡ stack_addr r.s → ⊥)
+        × (wrap16_add r.pc 2 ≡ stack_addr (push_s r.s) → ⊥))
+    → CycleOk (record { regs = r; mem = m }) instr
+official_cycles_ok r m (record { op = op; mode = MImp }) ha hx hy hs hp hpc hm hdec hjsr =
+    imp_cycles_ok r m op hdec
+official_cycles_ok r m (record { op = op; mode = MAcc }) ha hx hy hs hp hpc hm hdec hjsr =
+    acc_cycles_ok r m op hdec
+official_cycles_ok r m (record { op = op; mode = MImm }) ha hx hy hs hp hpc hm hdec hjsr =
+    imm_cycles_ok r m op hdec
+official_cycles_ok r m (record { op = op; mode = MZp }) ha hx hy hs hp hpc hm hdec hjsr =
+    zp_cycles_ok r m op hm hdec
+official_cycles_ok r m (record { op = op; mode = MZpx }) ha hx hy hs hp hpc hm hdec hjsr =
+    zpx_cycles_ok r m op hm hdec
+official_cycles_ok r m (record { op = op; mode = MZpy }) ha hx hy hs hp hpc hm hdec hjsr =
+    zpy_cycles_ok r m op hpc hm hdec
+official_cycles_ok r m (record { op = op; mode = MAbs }) ha hx hy hs hp hpc hm hdec hjsr =
+    abs_cycles_ok r m op hm hdec
+official_cycles_ok r m (record { op = op; mode = MAbx }) ha hx hy hs hp hpc hm hdec hjsr =
+    abx_cycles_ok r m op hx hm hdec
+official_cycles_ok r m (record { op = op; mode = MAby }) ha hx hy hs hp hpc hm hdec hjsr =
+    aby_cycles_ok r m op hy hm hdec
+official_cycles_ok r m (record { op = op; mode = MIzx }) ha hx hy hs hp hpc hm hdec hjsr =
+    izx_cycles_ok r m op hm hdec
+official_cycles_ok r m (record { op = op; mode = MIzy }) ha hx hy hs hp hpc hm hdec hjsr =
+    izy_cycles_ok r m op hy hm hdec
+official_cycles_ok r m (record { op = op; mode = MRel }) ha hx hy hs hp hpc hm hdec hjsr =
+    rel_cycles_ok r m op hpc hm hdec
+official_cycles_ok r m (record { op = op; mode = MJmpAbs }) ha hx hy hs hp hpc hm hdec hjsr =
+    jmp_abs_cycles_ok r m op hdec
+official_cycles_ok r m (record { op = op; mode = MJmpInd }) ha hx hy hs hp hpc hm hdec hjsr =
+    jmp_ind_cycles_ok r m op hm hdec
+official_cycles_ok r m (record { op = op; mode = MJsr }) ha hx hy hs hp hpc hm hdec hjsr =
+    let hpair = hjsr refl in
+    jsr_cycles_ok r m op hpair.0 hpair.1 hdec
+official_cycles_ok r m (record { op = op; mode = MRts }) ha hx hy hs hp hpc hm hdec hjsr =
+    rts_cycles_ok r m op hdec
+official_cycles_ok r m (record { op = op; mode = MRti }) ha hx hy hs hp hpc hm hdec hjsr =
+    rti_cycles_ok r m op hdec
+official_cycles_ok r m (record { op = op; mode = MPush }) ha hx hy hs hp hpc hm hdec hjsr =
+    push_cycles_ok r m op hdec
+official_cycles_ok r m (record { op = op; mode = MPull }) ha hx hy hs hp hpc hm hdec hjsr =
+    pull_cycles_ok r m op hdec
+official_cycles_ok r m (record { op = op; mode = MBrk }) ha hx hy hs hp hpc hm hdec hjsr =
+    let hok = of_all_below 256 check_brk_op all_brk_op_ok (m r.pc) (hm r.pc) in
+    let hm0 : m r.pc ≡ 0 = decode_brk_is_zero (m r.pc) op hdec hok in
+    let hdec0 : some (record { op = OBrk; mode = MBrk }) ≡ some (record { op = op; mode = MBrk }) =
+        subst (λ x. decode_official x ≡ some (record { op = op; mode = MBrk })) hm0 hdec in
+    let hop : op ≡ OBrk =
+        sym (ap (λ oi. elim oi [ | some i ↦ i.op | none ↦ OBrk ]) hdec0) in
+    subst (λ o. CycleOk (record { regs = r; mem = m }) (record { op = o; mode = MBrk })) (sym hop)
+        (brk_cycles_ok r m ha hx hy hs hp hpc hm0)
