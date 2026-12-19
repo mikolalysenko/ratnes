@@ -15,7 +15,7 @@ and `tests/test_accuracycoin.py`.
 | `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 7 | 4 | 3 | 0 | 0 |
 | `tests/expected/screen.txt` (unjudged entries) | 84 | 0 | 0 | 0 | 84 |
 | **nes-test-roms total** | **290** | **176** | **17** | **13** | **84** |
-| `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 139 | 8 | 0 | 0 |
+| `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 146 | 1 | 0 | 0 |
 
 Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 163 of them.
 The 79 that `onscreen.txt` or `pictures.txt` judges are bare paths there; the 84 that nothing
@@ -69,7 +69,7 @@ Of the 104 ROMs that previously had no verdict recorded:
 - `mmc3_irq_tests/5.MMC3_rev_A.nes` (`FAILED #3`)
 - `mmc3_test/` and `mmc3_test_2/` (2 failures each: Rev A IRQ behavior)
 - `pal_apu_tests/` (7 timing failures: `04`–`08`, `10`, `11`)
-- `AccuracyCoin` (8 of 147 sub-tests fail; see `tests/expected/accuracycoin.txt`)
+- `AccuracyCoin` (1 of 147 sub-tests fails; see `tests/expected/accuracycoin.txt`)
 
 ## Suites in `nes-test-roms`
 

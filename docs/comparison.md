@@ -93,20 +93,11 @@ Where to look in reference emulator source (leads only; hardware tests settle wh
 
 ### `ratnes` results on AccuracyCoin (`tests/expected/accuracycoin.txt`)
 
-- **Pass:** **139 / 147** (94.6%)
-- **Fail:** **8 / 147** (Note: `docs/test-roms.md` line 55 still reads *"7 of 147 sub-tests fail"*,
-  which is stale relative to its own summary table and `tests/expected/accuracycoin.txt`, both of
-  which record 8 failures.)
+- **Pass:** **146 / 147**
+- **Fail:** **1 / 147**
 
-Exact error descriptions quoted from AccuracyCoin `README.md` (`df7b38b3`) for each `ratnes` failure:
+The one failure, with the error description quoted from AccuracyCoin `README.md` (`df7b38b3`):
 
 | Suite / Test | `ratnes` | Meaning quoted from AccuracyCoin `README.md` (`df7b38b3`) |
 | --- | --- | --- |
 | `APU Registers and DMA tests / Implicit DMA Abort` | `fail 2` | *"The aborted DMAs did not spend the correct number of CPU cycles."* |
-| `Advanced Background Evaluation / BG Serial In` | `fail 2` | *"Background shift registers should bring in a 1 into bit 0 when shifted. These can be drawn on screen with carefully timed writes to $2001 to enable/disable rendering to skip reloading the shift registers."* |
-| `Advanced Sprite Evaluation / Frozen OAM2 Increment` | `fail 3` | *"If the OAM2 address overflows for any reason, including the end of sprite fetch where the address is incremented on dot 321, the 'OAM2 Overflowed Flag' is raised."* |
-| `Advanced Sprite Evaluation / Misaligned OAM2 Address` | `fail 4` | Listed error codes in `README.md` stop at `3`; consult `AccuracyCoin.asm` at `df7b38b3` for code `4` (misaligned OAM2 address during sprite fetch with rendering toggle). |
-| `Advanced Sprite Evaluation / Stale Sprite Shift Regs` | `fail 5` | *"Sprites should be drawn as soon as rendering is enabled if the shifters were reset during H-Blank, but dot 339 was during F-Blank."* |
-| `PPU Misc. / $2004 Stress Test` | `fail 2` | *"Reading from $2004 (with rendering enabled) should read from the 'OAM Buffer' used during OAM Evaluation. Your results did not match the expected results of the test where OAMADDR overflows."* |
-| `PPU Misc. / $2007 Stress Test` | `fail 2` | *"Reading from $2007 should set up the PPU Read Buffer two ppu cycles after the CPU Read ends... If you fail this test, you are likely reading from memory to set up the PPU Read Buffer on the wrong ppu cycle, missing dummy nametable reads during sprite fetch, or missing dummy nametable reads at the end of a scanline."* |
-| `Sprite Evaluation / $2002 flag timing` | `fail 1` | *"The flags were not cleared on the correct ppu cycle."* |

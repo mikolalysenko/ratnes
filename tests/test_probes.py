@@ -3,6 +3,11 @@
 These assertions record ratnes's current output, NOT hardware truth. See
 docs/compare-probes.md for the comparison against Mesen 2.1.1 and the
 hardware documentation for each probe.
+
+When a deliberate accuracy change moves an output, record the new one here and
+say in the commit which probes moved and why. Last moved by the AccuracyCoin
+work of issue #18: p02_vbl_clear (the sprite flags now clear one dot before
+the vertical blank flag, as Mesen has it) and p04_ppumask_off.
 """
 
 import os
@@ -24,7 +29,7 @@ EXPECTED = {
         "nmi": [1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1],
     },
     "p02_vbl_clear": {
-        "2002": [224, 224, 224, 224, 224, 224, 0, 0, 0, 0, 0, 0, 0, 0],
+        "2002": [224, 224, 224, 224, 224, 128, 0, 0, 0, 0, 0, 0, 0, 0],
     },
     "p03_sprite0_hit": {
         "2002": [30, 30, 30, 30, 30, 30, 30, 30, 94, 94, 94, 94, 94, 94, 94, 94, 94, 94, 94, 94, 94, 94, 94, 94],
@@ -33,7 +38,7 @@ EXPECTED = {
         "2002": [94] * 24,
     },
     "p04_ppumask_off": {
-        "2002": [0, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0, 0, 0, 0, 64, 64, 64, 64, 64, 64, 64, 64],
+        "2002": [0, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0, 64, 64, 64, 64, 64, 64, 64, 64],
     },
     "p05_nmi_enable_delay": {
         "delay": [1, 1, 1, 1, 1, 2],
@@ -99,6 +104,8 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in PROBES], list(EXPECTED.keys()))
 
     def test_probes_match_current_ratnes(self):
+        if not os.path.isfile(RATNES):
+            self.skipTest(f"missing ratnes binary at {RATNES}")
         with tempfile.TemporaryDirectory() as td:
             for probe in PROBES:
                 with self.subTest(probe=probe["name"]):

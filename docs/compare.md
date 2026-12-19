@@ -1,5 +1,10 @@
 # Comparing ratnes against reference emulators
 
+> **Stale in part.** These measurements were taken before the AccuracyCoin work of
+> [#18](https://github.com/mikolalysenko/ratnes/issues/18) was merged (139 of 147 then, 146 now);
+> that work moved the sprite flags of `$2002`, the `$2001` write delay and `$2007` during
+> rendering. Every table below describe the emulator before it and are being measured again (#21).
+
 **Another emulator is not hardware.** Agreement with a reference emulator pins nothing and removes
 no `UNPINNED` mark. A disagreement is a lead that points at where to look; a hardware test ROM or
 hardware documentation settles who is right.

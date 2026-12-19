@@ -19,7 +19,7 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 - [ ] Every behaviour of the machine that the game exercises during that run is pinned by a
       hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: what is
       left is the exact timing of `$2002`'s flags and four constants marked `UNPINNED`.
-- [ ] AccuracyCoin passes whole: 139 of 147 today (#18).
+- [ ] AccuracyCoin passes whole: 146 of 147 today; Implicit DMA Abort is left (#18).
 - [ ] No constant on the game's path is marked `UNPINNED`.
 - [x] Movies record and replay; a run's time is exact, from the master clock.
 - [x] The time between two events (first Start press, the axe in 8-4) is a command:
@@ -135,7 +135,7 @@ except the last, which says so.
 | blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | 13 of 18: scanline timing fails in both suites (sub-test 12), and three ROMs test the other chip revision, which cannot pass together with the default one |
 | blargg `pal_apu_tests` | The APU on a PAL console | 3 of 10: the ROMs carry no region flag and run as NTSC (#13) |
 | Other ROMs that report only on screen or by sound (104 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
-| AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **139 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) and #18 lists the rest |
+| AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **146 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) and #18 lists the rest |
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
 The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)

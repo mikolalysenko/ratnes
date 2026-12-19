@@ -1,5 +1,12 @@
 # Hardware Comparison Probes: ratnes vs. Mesen 2.1.1
 
+> **Stale in part.** These measurements were taken before the AccuracyCoin work of
+> [#18](https://github.com/mikolalysenko/ratnes/issues/18) was merged (139 of 147 then, 146 now);
+> that work moved the sprite flags of `$2002`, the `$2001` write delay and `$2007` during
+> rendering. The tables below describe the emulator before it and are being measured again (#21).
+> Already known: `p02_vbl_clear` now gives what Mesen gives, `p04_ppumask_off` moved and still
+> differs, and no other probe changed.
+
 Each probe in [`tools/compare/probes/`](../tools/compare/probes/) builds a
 self-contained iNES NROM ROM that writes a table of measured bytes to CPU RAM
 starting at `$0300`, followed by the completion marker `$D0, $0D` at
