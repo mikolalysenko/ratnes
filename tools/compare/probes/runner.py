@@ -18,6 +18,10 @@ from . import DONE_HI, DONE_LO, DONE_MAGIC, PROBES, PROBES_BY_NAME, build_probe,
 
 DEFAULT_MESEN = "~/.cache/ratnes/ref/mesen-2.1.1/Mesen.app/Contents/MacOS/Mesen"
 DEFAULT_WORK = "~/.cache/ratnes/work/probes"
+DEFAULT_EXPECTED = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "tests", "expected", "probes.json",
+)
 
 MESEN_LUA = r"""
 local out_path = os.getenv("PROBE_RAM_OUT")
@@ -64,7 +68,14 @@ def run_mesen(probe, rom_path, mesen_bin, timeout=60):
         env["PROBE_RAM_OUT"] = ram_path
         env["PROBE_FRAMES"] = str(probe["frames"])
         proc = subprocess.run(
-            [mesen_bin, "--testrunner", lua_path, rom_path],
+            [
+                mesen_bin,
+                "--testrunner",
+                lua_path,
+                rom_path,
+                "--nes.port1.type=NesController",
+                "--nes.port2.type=NesController",
+            ],
             env=env,
             capture_output=True,
             timeout=timeout,
@@ -82,13 +93,28 @@ def run_mesen(probe, rom_path, mesen_bin, timeout=60):
     return {"name": probe["name"], "emulator": "mesen", "done": done, "data": data}
 
 
-def run_ratnes_local(probe, rom_path, ratnes_bin, timeout=120):
+def run_ratnes_local(probe, rom_path, ratnes_bin, timeout=120, alignment=0):
     addrs = ",".join(f"{a:04X}" for a in peek_addrs(probe))
-    proc = subprocess.run(
-        [ratnes_bin, "run", rom_path, "--frames", str(probe["frames"]), "--peek", addrs],
-        capture_output=True,
-        timeout=timeout,
-    )
+    cmd = [ratnes_bin, "run", rom_path, "--frames", str(probe["frames"]), "--peek", addrs]
+    with tempfile.TemporaryDirectory() as td:
+        if alignment != 0:
+            rnm_path = os.path.join(td, "align.rnm")
+            with open(rnm_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "rnm 1\n"
+                    "region ntsc\n"
+                    "power-on.ram fill:00\n"
+                    f"power-on.alignment {alignment}\n"
+                    "port0 gamepad\n"
+                    "port1 gamepad\n"
+                    "port2 none\n"
+                )
+            cmd.extend(["--movie", rnm_path, "--force"])
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout,
+        )
     if proc.returncode != 0:
         raise RuntimeError(
             f"ratnes exited {proc.returncode} for {probe['name']}: "
@@ -102,6 +128,20 @@ def run_ratnes_local(probe, rom_path, ratnes_bin, timeout=120):
             ram[int(k, 16)] = int(v, 16)
     data, done = extract_ranges(probe, ram)
     return {"name": probe["name"], "emulator": "ratnes", "done": done, "data": data}
+
+
+def load_expected(path):
+    if not os.path.isfile(path):
+        return {"format": "probes-1", "probes": {}}
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_expected(path, doc):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2)
+        f.write("\n")
 
 
 def write_roms(out_dir, names=None):
@@ -134,7 +174,14 @@ def main(argv=None):
     p_ratnes.add_argument("--bin", dest="ratnes_bin", required=True)
     p_ratnes.add_argument("--work", default=os.path.expanduser(os.environ.get("RATNES_PROBES_DIR", DEFAULT_WORK)))
     p_ratnes.add_argument("--json", dest="json_out", default=None)
+    p_ratnes.add_argument("--alignment", type=int, default=0)
     p_ratnes.add_argument("probes", nargs="*")
+
+    p_record = sub.add_parser("record", help="Run probes in ratnes and rewrite the ratnes half of tests/expected/probes.json")
+    p_record.add_argument("--bin", dest="ratnes_bin", default=os.environ.get("RATNES", "build/ratnes-dev"))
+    p_record.add_argument("--work", default=os.path.expanduser(os.environ.get("RATNES_PROBES_DIR", DEFAULT_WORK)))
+    p_record.add_argument("--expected", default=DEFAULT_EXPECTED)
+    p_record.add_argument("probes", nargs="*")
 
     p_check = sub.add_parser("check-mame", help="Check whether MAME is available")
     p_check.add_argument("--mame", default=None)
@@ -183,7 +230,7 @@ def main(argv=None):
         paths = write_roms(rom_dir, args.probes or None)
         results = {}
         for p, path in paths:
-            res = run_ratnes_local(p, path, args.ratnes_bin)
+            res = run_ratnes_local(p, path, args.ratnes_bin, alignment=args.alignment)
             results[p["name"]] = res
             status = "DONE" if res["done"] else "TIMEOUT"
             summary = " ".join(
@@ -195,6 +242,31 @@ def main(argv=None):
             os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
             with open(args.json_out, "w") as f:
                 json.dump(results, f, indent=2)
+        return 0
+
+    if args.cmd == "record":
+        rom_dir = os.path.join(args.work, "roms")
+        paths = write_roms(rom_dir, args.probes or None)
+        doc = load_expected(args.expected)
+        doc.setdefault("format", "probes-1")
+        doc.setdefault("probes", {})
+        for p, path in paths:
+            res = run_ratnes_local(p, path, args.ratnes_bin)
+            if not res["done"]:
+                raise RuntimeError(f"{p['name']} did not write done marker")
+            entry = doc["probes"].get(p["name"], {})
+            entry["ratnes"] = res["data"]
+            doc["probes"][p["name"]] = entry
+            summary = " ".join(
+                f"{k}=[{','.join(f'{v:02X}' for v in vals)}]"
+                for k, vals in res["data"].items()
+            )
+            print(f"recorded {p['name']}: {summary}")
+        # Keep probe order matching PROBES.
+        ordered = {p["name"]: doc["probes"][p["name"]] for p in PROBES if p["name"] in doc["probes"]}
+        doc["probes"] = ordered
+        save_expected(args.expected, doc)
+        print(f"wrote {args.expected}")
         return 0
 
     return 1
