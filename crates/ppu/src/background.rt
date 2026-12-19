@@ -3,6 +3,7 @@
 //! References:
 //! - https://www.nesdev.org/wiki/PPU_rendering
 //! - https://www.nesdev.org/wiki/PPU_scrolling
+//! - https://www.nesdev.org/wiki/PPU_pinout
 #![dialect(Rust)]
 
 use cart::Cart;
@@ -39,9 +40,13 @@ impl BgState {
 }
 
 /// Shifts all four background shift registers left by one pixel.
+///
+/// On the 2C02, the low pattern shift register shifts in 0 and the high
+/// pattern shift register shifts in 1.
+/// https://www.nesdev.org/wiki/PPU_rendering
 pub fn shift(ppu: &mut Ppu) {
     ppu.bg.shift_pat_lo <<= 1;
-    ppu.bg.shift_pat_hi <<= 1;
+    ppu.bg.shift_pat_hi = (ppu.bg.shift_pat_hi << 1) | 1;
     ppu.bg.shift_at_lo <<= 1;
     ppu.bg.shift_at_hi <<= 1;
 }
@@ -56,42 +61,86 @@ pub fn load_shifters(ppu: &mut Ppu) {
     ppu.bg.shift_at_hi = (ppu.bg.shift_at_hi & 0xFF00) | at_hi;
 }
 
+/// Drives a 14-bit address onto the PPU bus and latches A0..A7 into the
+/// external octal latch (ALE dot). If the $2007 read state machine asserts RD
+/// on the same dot, models the ALE+RD conflict: the octal latch holds the
+/// previous data bus byte instead of latching A0..A7, and the read fills
+/// `read_buffer`.
+/// https://www.nesdev.org/wiki/PPU_pinout
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn bus_ale(ppu: &mut Ppu, addr: u16, cart: &mut Cart) {
+    let a = addr & 0x3FFF;
+    if ppu.ppudata_read_pending == 1 {
+        ppu.ppudata_read_pending = 0;
+        let conflict_addr = (a & 0x3F00) | (ppu.bus_data as u16);
+        ppu.addr_latch = ppu.bus_data;
+        cart.ppu_addr(conflict_addr);
+        let val = cart.ppu_read(conflict_addr, &ppu.ciram);
+        ppu.bus_data = val;
+        ppu.read_buffer = val;
+        return;
+    }
+    if ppu.ppudata_read_pending > 1 {
+        // Advance the $2007 read state machine; if both ALE lines assert,
+        // the render cadence takes priority.
+        ppu.ppudata_read_pending -= 1;
+    }
+    ppu.addr_latch = (a & 0xFF) as u8;
+    cart.ppu_addr(a);
+}
+
+/// Reads from the PPU bus using the current upper 6 address bits from `addr`
+/// and the lower 8 bits latched in `addr_latch` (RD dot). This produces the
+/// hybrid-address effect when `v` changes between ALE and RD. If the $2007
+/// read state machine asserts RD on the same dot, the fetched byte also fills
+/// `read_buffer`.
+/// https://www.nesdev.org/wiki/PPU_pinout
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn bus_read(ppu: &mut Ppu, addr: u16, cart: &mut Cart) -> u8 {
+    let eff_addr = (addr & 0x3F00) | (ppu.addr_latch as u16);
+    let val = cart.ppu_read(eff_addr, &ppu.ciram);
+    ppu.bus_data = val;
+    if ppu.ppudata_read_pending == 1 {
+        ppu.ppudata_read_pending = 0;
+        ppu.read_buffer = val;
+    } else if ppu.ppudata_read_pending > 1 {
+        ppu.ppudata_read_pending -= 1;
+    }
+    val
+}
+
 /// Runs one step of the 8-dot background fetch cycle (dots 1..=256 and 321..=336).
 pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart) {
     match dot & 7 {
         1 => {
-            let addr = nt_addr(ppu.v);
-            cart.ppu_addr(addr);
+            bus_ale(ppu, nt_addr(ppu.v), cart);
         }
         2 => {
-            let addr = nt_addr(ppu.v);
-            ppu.bg.latch_nt = cart.ppu_read(addr, &ppu.ciram);
+            ppu.bg.latch_nt = bus_read(ppu, nt_addr(ppu.v), cart);
         }
         3 => {
-            let addr = at_addr(ppu.v);
-            cart.ppu_addr(addr);
+            bus_ale(ppu, at_addr(ppu.v), cart);
         }
         4 => {
-            let addr = at_addr(ppu.v);
-            let byte = cart.ppu_read(addr, &ppu.ciram);
+            let byte = bus_read(ppu, at_addr(ppu.v), cart);
             let shift = ((ppu.v >> 4) & 4) | (ppu.v & 2);
             ppu.bg.latch_at = (byte >> shift) & 0x03;
         }
         5 => {
             let addr = pt_addr(ppu);
-            cart.ppu_addr(addr);
+            bus_ale(ppu, addr, cart);
         }
         6 => {
             let addr = pt_addr(ppu);
-            ppu.bg.latch_lo = cart.ppu_read(addr, &ppu.ciram);
+            ppu.bg.latch_lo = bus_read(ppu, addr, cart);
         }
         7 => {
             let addr = pt_addr(ppu).wrapping_add(8) & 0x3FFF;
-            cart.ppu_addr(addr);
+            bus_ale(ppu, addr, cart);
         }
         0 => {
             let addr = pt_addr(ppu).wrapping_add(8) & 0x3FFF;
-            ppu.bg.latch_hi = cart.ppu_read(addr, &ppu.ciram);
+            ppu.bg.latch_hi = bus_read(ppu, addr, cart);
             load_shifters(ppu);
             timing::increment_x(ppu);
         }
@@ -103,9 +152,9 @@ pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart) {
 pub fn unused_nt_fetch(ppu: &mut Ppu, dot: u16, cart: &mut Cart) {
     let addr = nt_addr(ppu.v);
     if dot & 1 == 1 {
-        cart.ppu_addr(addr);
+        bus_ale(ppu, addr, cart);
     } else {
-        let _ = cart.ppu_read(addr, &ppu.ciram);
+        let _ = bus_read(ppu, addr, cart);
     }
 }
 

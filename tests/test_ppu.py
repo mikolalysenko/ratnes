@@ -735,5 +735,212 @@ class PpuSpriteFlagTests(unittest.TestCase):
         self.assertIn("ovf=1", out_bug[0])
 
 
+class PpuAccuracyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        chr_buf = bytearray(8192)
+        # Tile 1: solid color 1 (lo=FF, hi=00).
+        chr_buf[16:24] = b"\xFF" * 8
+        # Tile 2: solid color 3 (lo=FF, hi=FF) — used for sprite 0 and hybrid NT.
+        chr_buf[32:40] = b"\xFF" * 8
+        chr_buf[40:48] = b"\xFF" * 8
+        # Tile 3: single pixel at (0, 0) color 3.
+        chr_buf[48:49] = b"\x80"
+        chr_buf[56:57] = b"\x80"
+        # Tile 4: single pixel at (0, 5) color 3 (for pre-render 261 & 0xFF == 5 fetch).
+        chr_buf[64 + 5] = 0x80
+        chr_buf[72 + 5] = 0x80
+        # Tile 5: all zero except row 0x0F? Put 0xFF at $0FF0..$0FFF for ALE+Read.
+        chr_buf[0x0FF0:0x1000] = b"\xFF" * 16
+        # Tile $E3: solid color 3 (for misaligned OAM where attr bits 2-4 are masked).
+        chr_buf[0xE3 * 16 : 0xE3 * 16 + 16] = b"\xFF" * 16
+        self.ppu = PpuSession(self.tmp.name, chr_data=bytes(chr_buf))
+
+    def test_bg_serial_in_shifts_ones_into_high_bitplane(self):
+        # Empty nametable with palette color 2 = 0x30 (white), color 0 = 0x0F (black).
+        # Skip load_shifters at dot 8 by disabling rendering across dot 8, leaving
+        # serial-in 1 bits in shift_pat_hi to emit pixel color 2.
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x3F00, [0x0F, 0x11, 0x30, 0x26]),
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x0A",  # BG on (takes effect after 5 dots)
+            "t 262",     # Advance past frame 0 dots? Stay on line 0: t 10 -> dot 10
+            "pos",
+        )
+        self.assertEqual(out[0], "0 262 0")
+        # Run a fresh session on scanline 1 with clean prefetch of tile 0.
+        ppu = PpuSession(self.tmp.name, chr_data=bytes(8192))
+        out2 = ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x3F00, [0x0F, 0x11, 0x30, 0x26]),
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x0A",
+            "t 341",     # Scanline 1, dot 0 (rendering active)
+            "t 10",      # Scanline 1, dot 10 -> write disable at dot 10, effective after dot 14 (skips dot 16 load!)
+            "w 1 0x00",
+            "t 14",      # Scanline 1, dot 24 -> write enable at dot 24, effective after dot 28
+            "w 1 0x0A",
+            "t 30",      # Emit past dots 29..40; shifted-in 1s from shift_pat_hi emit palette color 2 (0x30)
+            "dump 1 2",
+        )
+        row = [int(out2[0][i : i + 3], 16) for i in range(0, len(out2[0]), 3)]
+        self.assertIn(0x030, row, "expected serial-in color 2 (0x030) pixel from shift_pat_hi")
+
+    def test_hybrid_address_nt_fetch_uses_new_high_and_old_low(self):
+        # Put tile 2 (solid color 3) at $2319; nametable $2000 is all tile 0.
+        # Write $2300 via $2006 (3-dot delayed t->v) right before NT ALE/RD at
+        # scanline 0 dots 185/186 so NT RD fetches ($2300 & $3F00) | 0x19 = $2319.
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2319, [0x02]),
+            *setup_vram_cmds(0x3F00, [0x0F, 0x11, 0x21, 0x31]),
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x0A",
+            f"t {341 + 184}",  # Scanline 1, dot 184 (coarse_x = 0x19 ready after dot 184)
+            "w 6 0x23",
+            "w 6 0x00",        # v_copy_delay = 3 -> fires at dot 186 (after dot 185 latched 0x19!)
+            "t 30",            # Tile 25 emits at x=200..207 on scanline 1
+            "px 200 1",
+        )
+        self.assertEqual(out[0], "031")
+
+    def test_arbitrary_sprite_zero_and_misaligned_oam_realign(self):
+        # Solid BG at $2000; sprite 32 (OAM $80) at (y=0, tile=2, attr=0, x=8).
+        # Setting $2003 = $80 before dot 65 of scanline 0 makes sprite 32 be
+        # evaluated at dot 66 and trigger sprite 0 hit on scanline 1.
+        nt = [1] * 960 + [0] * 64
+        oam = [(0xFF, 0xFF, 0xFF, 0xFF)] * 64
+        oam[32] = (0x00, 0x02, 0x00, 0x08)
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2000, nt),
+            *setup_oam_cmds(oam),
+            "w 1 0x1E",
+            "t 10",      # Scanline 0, dot 10 (rendering active, before dot 65)
+            "w 3 0x80",
+            f"t {341 + 20}",  # Scanline 1, dot 30 (past x=8)
+            "state",
+        )
+        self.assertIn("s0=1", out[0])
+
+        # Misaligned OAM realignment on out-of-range Y: start at OAM $01.
+        # $01..$18 = 6 in-range sprites, $19 = $80 (out of range -> (0x19+4)&0xFC = $1C),
+        # $1C, $20, $24 = 3 more in-range sprites -> overflow flag set!
+        cmds = ["warmup 0", "w 3 0x00"]
+        buf = [0xFF] * 256
+        for i in range(6):
+            base = 1 + i * 4
+            buf[base : base + 4] = [0x00, 0xE3, 0x00, 0x00]
+        buf[0x19] = 0x80
+        for base in (0x1C, 0x20, 0x24):
+            buf[base : base + 4] = [0x00, 0xE3, 0x00, 0x00]
+        for b in buf:
+            cmds.append(f"w 4 0x{b:02X}")
+        cmds.extend([
+            "w 1 0x10",
+            "t 10",
+            "w 3 0x01",
+            "t 331",  # Finish scanline 0
+            "state",
+        ])
+        out2 = self.ppu.run(*cmds)
+        self.assertIn("ovf=1", out2[0])
+
+    def test_misaligned_oam2_address_and_frozen_overflow(self):
+        # Fill OAM with 8 distinct sprites on scanline 0..7 so secondary OAM is full.
+        oam = [(i, 0x21 + i * 0x20, 0x22 + i * 0x20, 0x23 + i * 0x20) for i in range(8)]
+        # Wait to scanline 7 (all 8 sprites in range on scanline 7).
+        # Under normal operation, $2004 during dots 321..340 reads secondary_oam[0] (0x00).
+        out_norm = self.ppu.run(
+            "warmup 0",
+            *setup_oam_cmds(oam),
+            "w 1 0x18",
+            f"t {7 * 341 + 324}",
+            "r 4",
+        )
+        self.assertEqual(out_norm[0], "00")
+
+        # Disable rendering briefly during sprite fetch (effective dots 269..286),
+        # pausing oam2_addr at 7 so by dot 324 it reads secondary_oam[0x18] = 0x06.
+        out_mis = self.ppu.run(
+            "warmup 0",
+            *setup_oam_cmds(oam),
+            "w 1 0x18",
+            f"t {7 * 341 + 264}",  # write disable at dot 264 -> takes effect after dot 268
+            "w 1 0x00",
+            "t 18",                # dot 282 -> write enable takes effect after dot 286
+            "w 1 0x18",
+            "t 42",                # dot 324
+            "r 4",
+        )
+        self.assertEqual(out_mis[0], "06")
+
+    def test_oam_row_corruption_deferred_until_dot_1(self):
+        # Row 0 holds marker 0x00; other bytes hold 0xFF.
+        # Disable rendering at dot 3 (effective after dot 7, when oam2_addr = 3).
+        # Row 3 must NOT be corrupted immediately, and MUST equal row 0 after dot 1
+        # of the pre-render line with rendering enabled.
+        oam = [(0x00, 0xFF, 0xFF, 0xFF)] + [(0xFF, 0xFF, 0xFF, 0xFF)] * 63
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_oam_cmds(oam),
+            "w 1 0x10",
+            "t 10",      # rendering becomes active after dot 5 (oam2_addr increments on dots 6, 8, 10 -> 3)
+            "w 1 0x00",  # effective after dot 15 (oam2_addr increments on dots 12, 14 -> 5)
+            "t 10",
+            "oam 40",    # row 5 byte 0 before re-enable: still FF
+            f"t {260 * 341}",
+            "w 1 0x10",  # re-enable before pre-render dot 1
+            f"t {341}",
+            "oam 40",    # row 5 byte 0 after pre-render dot 1: copied from row 0 (00)
+        )
+        self.assertEqual(out, ["FF", "00"])
+
+    def test_stale_sprite_counters_tick_during_fblank_and_dot339_reset(self):
+        # Solid BG everywhere; sprite 0 at y=4 (scanline 5), tile=2, x=0xFE.
+        # Disable rendering briefly during scanline 5 dots 15..33; sprite counter
+        # still decrements so sprite 0 hit still occurs at x=0xFE.
+        nt = [1] * 960 + [0] * 64
+        oam = [(4, 2, 0x00, 0xFE)]
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2000, nt),
+            *setup_oam_cmds(oam),
+            "w 1 0x1E",
+            f"t {5 * 341 + 10}",
+            "w 1 0x00",
+            "t 18",
+            "w 1 0x1E",
+            "t 260",
+            "state",
+        )
+        self.assertIn("s0=1", out[0])
+
+    def test_ale_read_conflict_fills_buffer_and_holds_latch(self):
+        # Fill nametable with $F0 (transparent) and attribute table with $FF.
+        # Time $2007 read on dot 224 so the 6-dot state machine asserts RD on
+        # dot 229 (BG PT0 ALE), causing ALE+RD conflict: octal latch holds $FF,
+        # read buffer gets $FF from $0FFF, and dot 230 reads $FF into tile 30.
+        nt = [0xF0] * 960 + [0xFF] * 64
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2000, nt),
+            *setup_vram_cmds(0x3F00, [0x0F, 0x21, 0x22, 0x23, 0x0F, 0x21, 0x22, 0x23, 0x0F, 0x21, 0x22, 0x23, 0x0F, 0x21, 0x22, 0x23]),
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x0A",
+            f"t {341 + 224}",  # Scanline 1, dot 224
+            "r 7",             # Triggers 6-dot state machine -> conflict at dot 229
+            "t 40",            # Tile 30 renders at x=240..247 with color 1 (0x21)
+            "px 244 1",
+        )
+        self.assertEqual(out[1], "021")
+
+
 if __name__ == "__main__":
     unittest.main()

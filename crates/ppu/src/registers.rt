@@ -76,6 +76,11 @@ pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart) {
                 return;
             }
             ppu.mask = data;
+            let want_active = (data & 0x18) != 0;
+            if want_active != ppu.rendering_active || ppu.mask_delay > 0 {
+                ppu.mask_next_active = want_active;
+                ppu.mask_delay = super::MASK_RENDER_DELAY_DOTS;
+            }
         }
         2 => {}
         3 => {
@@ -177,27 +182,50 @@ fn write_addr(ppu: &mut Ppu, data: u8, cart: &mut Cart) {
         ppu.w = true;
     } else {
         ppu.t = (ppu.t & 0xFF00) | (data as u16);
-        ppu.v = ppu.t;
-        let bus = ppu.v & 0x3FFF;
-        if bus < 0x3F00 {
-            cart.ppu_addr(bus);
+        let t = timing::region_timing(ppu.region);
+        let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+        if in_render_line && ppu.rendering_enabled() {
+            ppu.v_copy_delay = super::V_COPY_DELAY_DOTS;
+        } else {
+            ppu.v = ppu.t;
+            ppu.v_copy_delay = 0;
+            let bus = ppu.v & 0x3FFF;
+            if bus < 0x3F00 {
+                ppu.addr_latch = (bus & 0xFF) as u8;
+                cart.ppu_addr(bus);
+            }
         }
         ppu.w = false;
     }
 }
 
 fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8 {
+    let t = timing::region_timing(ppu.region);
+    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+    let rendering = in_render_line && ppu.rendering_enabled();
     let addr = ppu.v & 0x3FFF;
     let (ret, refresh_mask) = if addr >= 0x3F00 {
         let color = palette::read_color(&ppu.palette, addr, ppu.mask);
         // Palette reads return immediately with upper 2 bits from open bus,
         // and still fill the buffer from the mirrored nametable beneath.
         // Only bits 5-0 are driven and refreshed on the I/O latch.
-        ppu.read_buffer = cart.ppu_read(addr & 0x2FFF, &ppu.ciram);
+        if rendering {
+            ppu.ppudata_read_pending = super::PPUDATA_READ_DELAY_DOTS;
+        } else {
+            let val = cart.ppu_read(addr & 0x2FFF, &ppu.ciram);
+            ppu.read_buffer = val;
+            ppu.bus_data = val;
+        }
         ((ppu.io_latch & 0xC0) | color, 0x3F)
     } else {
         let prev = ppu.read_buffer;
-        ppu.read_buffer = cart.ppu_read(addr, &ppu.ciram);
+        if rendering {
+            ppu.ppudata_read_pending = super::PPUDATA_READ_DELAY_DOTS;
+        } else {
+            let val = cart.ppu_read(addr, &ppu.ciram);
+            ppu.read_buffer = val;
+            ppu.bus_data = val;
+        }
         (prev, 0xFF)
     };
     increment_v_after_data_access(ppu, cart);
@@ -228,6 +256,7 @@ fn increment_v_after_data_access(ppu: &mut Ppu, cart: &mut Cart) {
         ppu.v = ppu.v.wrapping_add(step) & 0x7FFF;
         let bus = ppu.v & 0x3FFF;
         if bus < 0x3F00 {
+            ppu.addr_latch = (bus & 0xFF) as u8;
             cart.ppu_addr(bus);
         }
     }
