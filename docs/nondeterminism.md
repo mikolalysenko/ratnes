@@ -10,9 +10,19 @@ a difference behind a constant or a random number: each is a field of `PowerOn` 
 | `ram` | The contents of the 2 KiB of RAM at power-on | All zero | Games that read RAM before writing it, RNG seeding, movie sync |
 | `alignment` | The phase between the CPU's and the PPU's clock dividers, fixed at power-on | 0 | Anything timed to the dot: sprite 0 hit races, NMI at the edge of vblank |
 
+Parameters of single chips sit beside the chip's other state and are set by its `power_on`:
+
+| Field | What varies on hardware | Default |
+|---|---|---|
+| `Cpu::ane_const`, `Cpu::lxa_const` | The "magic" constant that the unstable opcodes ANE (`$8B`) and LXA (`$AB`) OR into A, which depends on the chip and its temperature | `$EE`, which is what the recorded traces show |
+| `Ppu::power_on_oam`, `Ppu::power_on_palette` | Sprite and palette memory at power-on | All zero |
+| `Ppu::latch_decay_dots` | How long an undriven bit of the PPU's I/O latch holds its value | About 600 ms (UNPINNED) |
+| `Ppu::warmup_enabled` | Whether the PPU ignores some register writes until the end of its first frame, which depends on the chip revision | Yes |
+| MMC3's revision (`crates/cart/src/board/mmc3.rt`) | Whether the IRQ counter fires when it is reloaded with zero | The later Sharp behaviour |
+
 To add one: add the field with a default that matches the commonest console, add a row here with a
 link to the evidence, and never read host state (time, randomness, the environment) to fill it.
 
-Known gaps, to be turned into parameters as each part is written: the unstable opcodes' "magic"
-constants, the PPU's power-on register state and warm-up period, OAM and palette contents at
-power-on, open bus decay, and the DMC's interaction with controller reads.
+Known gaps, to be turned into parameters as each part is written: per-bit decay of the open bus
+latches, the PPU's and APU's own alignment to the CPU clock at reset, and the DMC's interaction
+with controller reads.
