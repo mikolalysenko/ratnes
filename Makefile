@@ -4,11 +4,11 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast test cpucheck cartcheck
+.PHONY: all check dev fast test cpucheck cartcheck ppucheck apucheck
 all: check
 
 check:
-	$(BAZEL) build //:ratnes //tools/cpucheck //tools/cartcheck
+	$(BAZEL) build //:ratnes //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck
 
 libs := $(RATTLE)/library
 library := core=$(libs)/core/src/lib.rt \
@@ -47,13 +47,26 @@ cartcheck:
 	$(build) --crate-name cartcheck --output $(OUT)/cartcheck $(library) $(crates) \
 		cartcheck=tools/cartcheck/src/main.rt,core,std,cart
 
-# Runs the suite against the unproved build. Set RATNES, CPUCHECK and
-# CARTCHECK to test other executables, such as the ones `make check` leaves
+ppucheck:
+	mkdir -p $(OUT)
+	$(build) --crate-name ppucheck --output $(OUT)/ppucheck $(library) $(crates) \
+		ppucheck=tools/ppucheck/src/main.rt,core,std,cart,ppu
+
+apucheck:
+	mkdir -p $(OUT)
+	$(build) --crate-name apucheck --output $(OUT)/apucheck $(library) $(crates) \
+		apucheck=tools/apucheck/src/main.rt,core,std,apu
+
+# Runs the suite against the unproved build. Set RATNES and the four *CHECK
+# variables to test other executables, such as the ones `make check` leaves
 # in bazel-bin. Tests that need fetched test ROMs (tools/fetch-test-roms.sh)
 # look in RATNES_ROMS and skip without it, unless RATNES_REQUIRE_ROMS is set.
 RATNES ?= $(abspath $(OUT))/ratnes-dev
 CPUCHECK ?= $(abspath $(OUT))/cpucheck
 CARTCHECK ?= $(abspath $(OUT))/cartcheck
-test: dev cpucheck cartcheck
+PPUCHECK ?= $(abspath $(OUT))/ppucheck
+APUCHECK ?= $(abspath $(OUT))/apucheck
+test: dev cpucheck cartcheck ppucheck apucheck
 	RATNES=$(RATNES) CPUCHECK=$(CPUCHECK) CARTCHECK=$(CARTCHECK) \
+		PPUCHECK=$(PPUCHECK) APUCHECK=$(APUCHECK) \
 		python3 -B -m unittest discover -s tests $(TESTFLAGS)
