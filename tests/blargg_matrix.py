@@ -1,14 +1,15 @@
 """Run the nes-test-roms collection through `ratnes run --blargg`.
 
 Usage:
-    python3 tests/blargg_matrix.py --write [--cycles N] [--timeout-cycles N] [--jobs J]
+    python3 tests/blargg_matrix.py --write [--cycles N] [--jobs J] [--only SUITE,SUITE]
     python3 tests/blargg_matrix.py --markdown
     python3 tests/blargg_matrix.py --write --dump-json PATH
 
 `--write` runs every `.nes` file under `$RATNES_ROMS/nes-test-roms`, puts ROMs
 that never show the `$6001-$6003` signature into `tests/expected/screen.txt`,
-and writes the remaining outcomes (`pass`, `fail NN`, `timeout`, `unsupported`)
-to `tests/expected/blargg.txt`, sorted by relative path.
+and writes the remaining outcomes (`pass`, `fail NN`, `timeout`, `unsupported`,
+`crash`, `unreadable`) to `tests/expected/blargg.txt`, sorted by relative path.
+It writes nothing and exits 1 if any ROM's run could not be classified.
 
 `--markdown` reads `tests/expected/blargg.txt` and `tests/expected/screen.txt`
 and prints a Markdown summary table grouped by suite folder.
@@ -27,7 +28,13 @@ SCREEN_PATH = os.path.join(ROOT, "tests", "expected", "screen.txt")
 
 DEFAULT_CYCLES = 80_000_000
 DEFAULT_TIMEOUT_CYCLES = 15_000_000
-DEFAULT_WALL_TIMEOUT = 120
+# A ROM that uses the protocol writes its signature while it starts up, so a
+# ROM already listed as reporting on screen gets this long to show one before
+# it is given the full limit.
+DEFAULT_SCREEN_CYCLES = 20_000_000
+# Only a guard against a hung process. Hitting it is an error, never an
+# outcome: what is recorded must not depend on how busy the machine is.
+DEFAULT_WALL_TIMEOUT = 900
 
 
 def ratnes_bin():
@@ -55,11 +62,17 @@ def find_roms(base):
     return found
 
 
-def parse_outcome(returncode, stdout):
+def parse_outcome(returncode, stdout, stderr=b""):
     """Turn `ratnes run --blargg` output into (outcome, body_text)."""
     text = stdout.decode("utf-8", errors="replace")
     lines = text.splitlines()
+    if returncode is not None and returncode < 0:
+        # Killed by a signal. A panic in the machine ends the process with
+        # SIGILL, so this is a finding about the emulator, and it is recorded.
+        return "crash", "\n".join(lines[1:]).strip()
     if not lines:
+        if returncode == 1 and b"not a ROM image" in stderr:
+            return "unreadable", ""
         return f"error rc={returncode}", ""
     first = lines[0].strip()
     body = "\n".join(lines[1:]).strip()
@@ -86,7 +99,7 @@ def run_rom(path, cycles=DEFAULT_CYCLES, wall_timeout=DEFAULT_WALL_TIMEOUT):
     try:
         done = subprocess.run(args, capture_output=True, timeout=wall_timeout)
         elapsed = time.monotonic() - t0
-        outcome, body = parse_outcome(done.returncode, done.stdout)
+        outcome, body = parse_outcome(done.returncode, done.stdout, done.stderr)
         stderr = done.stderr.decode("utf-8", errors="replace").strip()
         return {
             "outcome": outcome,
@@ -162,13 +175,14 @@ def format_markdown(expected, screen):
         row["roms"] += 1
         if outcome == "pass":
             row["pass"] += 1
-        elif outcome.startswith("fail "):
+        elif outcome.startswith("fail ") or outcome == "crash":
+            # The table has no column of its own for a crash: the file does.
             row["fail"] += 1
         elif outcome == "timeout":
             row["timeout"] += 1
         elif outcome == "no-signature":
             row["no-signature"] += 1
-        elif outcome == "unsupported":
+        elif outcome == "unsupported" or outcome == "unreadable":
             row["unsupported"] += 1
 
     for rel in screen:
@@ -203,31 +217,52 @@ def format_markdown(expected, screen):
     return "\n".join(lines) + "\n"
 
 
-def write_results(results, expected_path=EXPECTED_PATH, screen_path=SCREEN_PATH):
+def write_results(results, expected_path=EXPECTED_PATH, screen_path=SCREEN_PATH, keep=None):
+    """Writes both files from `results`. `keep` is (expected, screen) as read
+    from the files before a partial run: ROMs that did not run keep their lines."""
+    outcomes = {}
+    if keep is not None:
+        for rel, outcome in keep[0]:
+            outcomes[rel] = outcome
+        for rel in keep[1]:
+            outcomes[rel] = "no-signature"
+    for rel in results:
+        outcome = results[rel]["outcome"]
+        if not outcome.startswith("error "):
+            outcomes[rel] = outcome
     blargg_lines = []
     screen_lines = []
-    for rel in sorted(results):
-        outcome = results[rel]["outcome"]
-        if outcome == "no-signature":
+    for rel in sorted(outcomes):
+        if outcomes[rel] == "no-signature":
             screen_lines.append(rel)
-        elif not outcome.startswith("error "):
-            blargg_lines.append(f"{rel}\t{outcome}")
-    os.makedirs(os.path.dirname(expected_path), exist_ok=True)
+        else:
+            blargg_lines.append(f"{rel}\t{outcomes[rel]}")
+    os.makedirs(os.path.dirname(os.path.abspath(expected_path)), exist_ok=True)
     with open(expected_path, "w", encoding="utf-8", newline="\n") as out:
         out.write("\n".join(blargg_lines) + ("\n" if blargg_lines else ""))
     with open(screen_path, "w", encoding="utf-8", newline="\n") as out:
         out.write("\n".join(screen_lines) + ("\n" if screen_lines else ""))
 
 
-def run_all(base, cycles, jobs, only=None):
+def run_listed(path, cycles, on_screen):
+    """Runs one ROM, briefly first if it is already known to report on screen."""
+    if on_screen and cycles > DEFAULT_SCREEN_CYCLES:
+        first = run_rom(path, DEFAULT_SCREEN_CYCLES)
+        if first["outcome"] == "no-signature":
+            return first
+    return run_rom(path, cycles)
+
+
+def run_all(base, cycles, jobs, only=None, screen=()):
     rels = find_roms(base)
     if only:
-        rels = [r for r in rels if r in only]
+        rels = [r for r in rels if any(r.startswith(part) for part in only)]
+    screen = set(screen)
     results = {}
     t0 = time.monotonic()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         future_to_rel = {
-            pool.submit(run_rom, os.path.join(base, rel), cycles): rel
+            pool.submit(run_listed, os.path.join(base, rel), cycles, rel in screen): rel
             for rel in rels
         }
         done_count = 0
@@ -254,6 +289,7 @@ def main(argv=None):
     parser.add_argument("--dump-json", help="Write full per-ROM results (including output text and timings) to JSON")
     parser.add_argument("--expected", default=EXPECTED_PATH, help="Path to blargg.txt")
     parser.add_argument("--screen", default=SCREEN_PATH, help="Path to screen.txt")
+    parser.add_argument("--only", default="", help="Run only ROMs whose paths start with one of these, comma-separated; the rest keep their recorded outcomes")
     args = parser.parse_args(argv)
 
     if not args.write and not args.markdown:
@@ -264,18 +300,24 @@ def main(argv=None):
         if not os.path.isdir(base):
             print(f"blargg_matrix: missing {base}", file=sys.stderr)
             return 2
-        results = run_all(base, args.cycles, args.jobs)
+        only = [part for part in args.only.split(",") if part]
+        recorded = (load_expected(EXPECTED_PATH), load_screen(SCREEN_PATH))
+        results = run_all(base, args.cycles, args.jobs, only=only, screen=recorded[1])
         if args.dump_json:
             os.makedirs(os.path.dirname(os.path.abspath(args.dump_json)), exist_ok=True)
             with open(args.dump_json, "w", encoding="utf-8") as out:
                 json.dump(results, out, indent=2, sort_keys=True)
-        write_results(results, expected_path=args.expected, screen_path=args.screen)
         errors = {r: v for r, v in results.items() if v["outcome"].startswith("error ")}
-        if errors:
-            print(f"WARNING: {len(errors)} ROM(s) returned unexpected error:", file=sys.stderr)
+        if errors or not results:
+            # Nothing is written: a run that could not classify a ROM must
+            # never replace what is recorded.
+            print(f"blargg_matrix: {len(errors)} of {len(results)} ROM(s) could not be classified:", file=sys.stderr)
             for r in sorted(errors):
                 v = errors[r]
                 print(f"  {r}: {v['outcome']} stderr={v['stderr']!r}", file=sys.stderr)
+            return 1
+        write_results(results, expected_path=args.expected, screen_path=args.screen,
+                      keep=recorded if only else None)
 
     if args.markdown:
         expected = load_expected(args.expected)

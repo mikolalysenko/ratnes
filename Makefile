@@ -4,7 +4,7 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast test cpucheck cartcheck ppucheck apucheck
+.PHONY: all check dev fast test matrix cpucheck cartcheck ppucheck apucheck
 all: check
 
 check:
@@ -61,6 +61,8 @@ apucheck:
 # variables to test other executables, such as the ones `make check` leaves
 # in bazel-bin. Tests that need fetched test ROMs (tools/fetch-test-roms.sh)
 # look in RATNES_ROMS and skip without it, unless RATNES_REQUIRE_ROMS is set.
+# BLARGG=apu_test,cpu_reset limits the test ROMs to those suites, and
+# TESTFLAGS='-k test_ppu' limits the tests, for a quick check of one part.
 RATNES ?= $(abspath $(OUT))/ratnes-dev
 CPUCHECK ?= $(abspath $(OUT))/cpucheck
 CARTCHECK ?= $(abspath $(OUT))/cartcheck
@@ -68,5 +70,14 @@ PPUCHECK ?= $(abspath $(OUT))/ppucheck
 APUCHECK ?= $(abspath $(OUT))/apucheck
 test: dev cpucheck cartcheck ppucheck apucheck
 	RATNES=$(RATNES) CPUCHECK=$(CPUCHECK) CARTCHECK=$(CARTCHECK) \
-		PPUCHECK=$(PPUCHECK) APUCHECK=$(APUCHECK) \
+		PPUCHECK=$(PPUCHECK) APUCHECK=$(APUCHECK) RATNES_BLARGG_ONLY=$(BLARGG) \
 		python3 -B -m unittest discover -s tests $(TESTFLAGS)
+
+# Runs every test ROM (or, with BLARGG=suite,suite, only those suites) and
+# leaves the outcomes in $(OUT)/expected, from where tools/matrix.sh copies
+# them into tests/expected.
+matrix: fast
+	mkdir -p $(OUT)/expected
+	RATNES=$(OUT)/ratnes-fast python3 -B tests/blargg_matrix.py --write \
+		--expected $(OUT)/expected/blargg.txt --screen $(OUT)/expected/screen.txt \
+		--dump-json $(OUT)/expected/matrix.json $(if $(BLARGG),--only $(BLARGG))

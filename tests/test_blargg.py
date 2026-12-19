@@ -9,7 +9,7 @@ import unittest
 import blargg_matrix
 from harness import ines, need, ratnes
 
-VALID_OUTCOME = re.compile(r"^(pass|fail [0-9A-F]{2}|timeout|no-signature|unsupported)$")
+VALID_OUTCOME = re.compile(r"^(pass|fail [0-9A-F]{2}|timeout|unsupported|crash|unreadable)$")
 
 
 def _write_bytes(buf, addr, data):
@@ -137,6 +137,11 @@ class BlarggMatrix(unittest.TestCase):
 
     def test_rom_outcomes_match_expected(self):
         entries = blargg_matrix.load_expected()
+        # RATNES_BLARGG_ONLY=apu_test,cpu_reset runs only the ROMs whose paths
+        # start with one of those, for a quick check while working on one part.
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        if only:
+            entries = [entry for entry in entries if any(entry[0].startswith(part) for part in only)]
         jobs = []
         for rel, want in entries:
             path = need(self, "nes-test-roms", *rel.split("/"))

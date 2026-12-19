@@ -6,6 +6,8 @@
 #   tools/builder.sh test           # make test  (unproved build + test suite)
 #   tools/builder.sh run CMD ARG..  # any command inside the sandbox, at /ratnes
 #
+# tools/matrix.sh uses it to rerun every test ROM and update tests/expected.
+#
 # It copies the working tree (not .git) to the builder, then runs make inside
 # tools/sandbox.sh there: no network, read-only sources, output under /work.
 # Runs are serialized with a lock, since builders are small and shared.
@@ -42,12 +44,17 @@ fi
 quoted=$(printf ' %q' "${command[@]}")
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=15 -o ClearAllForwardings=yes)
 
+# The tree is unpacked beside the last one and swapped in only once this run
+# holds the lock, so a run that is still going keeps the tree it started with.
+stamp=$$-$RANDOM
 # COPYFILE_DISABLE keeps macOS tar from adding ._ files.
 COPYFILE_DISABLE=1 tar -C "$root" --no-xattrs --no-mac-metadata --exclude .git --exclude './build' --exclude './bazel-*' \
     --exclude '__pycache__' --exclude '*.nes' -cf - . |
-    ssh "${ssh_opts[@]}" "$host" "set -e; d=$dir/trees/$tree; rm -rf \"\$d.new\"; mkdir -p \"\$d.new\"; \
-        tar -C \"\$d.new\" -xf -; rm -rf \"\$d\"; mv \"\$d.new\" \"\$d\""
+    ssh "${ssh_opts[@]}" "$host" "set -e; s=$dir/trees/$tree.in.$stamp; rm -rf \"\$s\"; mkdir -p \"\$s\"; \
+        tar -C \"\$s\" -xf -"
 
-exec ssh "${ssh_opts[@]}" "$host" "cd $dir && exec flock $dir/lock \
-    env RATNES_BUILDER=$dir RATNES_PROJECT=$dir/trees/$tree RATNES_WORK=$dir/work/$tree \
+exec ssh "${ssh_opts[@]}" "$host" "set -e; cd $dir; exec 9<$dir/lock; flock 9; d=$dir/trees/$tree; \
+    rm -rf \"\$d\"; mv \"\$d.in.$stamp\" \"\$d\"; \
+    find $dir/trees -maxdepth 1 -name '*.in.*' -mmin +240 -exec rm -rf {} +; \
+    exec env RATNES_BUILDER=$dir RATNES_PROJECT=\$d RATNES_WORK=$dir/work/$tree \
     timeout --kill-after=10 ${RATNES_TIMEOUT:-900} $dir/bin/sandbox.sh$quoted"
