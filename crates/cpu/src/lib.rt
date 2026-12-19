@@ -11,6 +11,7 @@
 //! - https://www.nesdev.org/wiki/CPU_power_up_state
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![total]
 
 mod decode;
 mod interrupts;
@@ -60,6 +61,23 @@ pub enum IntKind {
     Brk,
 }
 
+/// Instruction sequencer indices and step counter, kept in a private struct so
+/// their invariants stay intact across direct writes to `Cpu`'s public register
+/// fields (such as `tools/cpucheck/src/main.rt:214`).
+/// Note: `step ≤ 7` (not `≤ 6`) because `izx_rmw` and `izy_rmw` run an 8th
+/// cycle at `step = 7`. `(p & 0x30) == 0x20` is proved as contracts on
+/// `ops::norm_p`, `ops::set_flag`, and `Cpu::power_on` rather than a struct
+/// invariant, because `tools/cpucheck/src/main.rt:214` writes `cpu.p` directly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Seq {
+    mode: u8,
+    op: u8,
+    step: u8,
+    ghost valid_mode: { mode ≤ 34 },
+    ghost valid_op: { op ≤ 75 },
+    ghost valid_step: { step ≤ 7 },
+}
+
 /// Every register and internal latch of the 2A03's 6502 core.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cpu {
@@ -80,9 +98,7 @@ pub struct Cpu {
     // Instruction state machine latches.
     phase: Phase,
     opcode: u8,
-    mode: u8,
-    op: u8,
-    step: u8,
+    seq: Seq,
     ptr: u8,
     addr_lo: u8,
     addr_hi: u8,
@@ -109,7 +125,9 @@ impl Cpu {
     /// The CPU as power is applied, about to run its 7-cycle reset sequence.
     /// The three stack "pushes" are reads, decrementing S from $00 to $FD,
     /// I is set, and the reset vector is fetched from $FFFC/$FFFD.
-    pub fn power_on() -> Cpu {
+    pub fn power_on() -> Cpu
+        ensures { bit_and result.p 0x30 ≡ 0x20 }
+    {
         Cpu {
             a: 0,
             x: 0,
@@ -121,9 +139,7 @@ impl Cpu {
             lxa_const: 0xEE,
             phase: Phase::Interrupt,
             opcode: 0,
-            mode: 0,
-            op: 0,
-            step: 0,
+            seq: Seq { mode: 0, op: 0, step: 0 },
             ptr: 0,
             addr_lo: 0,
             addr_hi: 0,
@@ -161,7 +177,7 @@ impl Cpu {
             self.phase = Phase::Interrupt;
             self.int_kind = IntKind::Reset;
             self.vec_nmi = false;
-            self.step = 0;
+            self.seq.step = 0;
             self.run_nmi = false;
             self.run_irq = false;
             self.rdy_dropped = false;
@@ -174,9 +190,10 @@ impl Cpu {
         // https://www.nesdev.org/wiki/CPU_interrupts
         if !lines.rdy && !self.pins().write {
             if self.phase == Phase::Exec {
-                let ab_dummy = (self.mode == decode::MODE_ABX_W || self.mode == decode::MODE_ABY_W)
-                    && self.step == 3;
-                let izy_dummy = self.mode == decode::MODE_IZY_W && self.step == 4;
+                let ab_dummy = (self.seq.mode == decode::MODE_ABX_W
+                    || self.seq.mode == decode::MODE_ABY_W)
+                    && self.seq.step == 3;
+                let izy_dummy = self.seq.mode == decode::MODE_IZY_W && self.seq.step == 4;
                 if ab_dummy || izy_dummy {
                     self.rdy_dropped = true;
                 }
@@ -188,16 +205,16 @@ impl Cpu {
         match self.phase {
             Phase::Fetch => {
                 self.opcode = data;
-                self.mode = decode::ADDR_MODE[data as usize];
-                self.op = decode::OPCODE_OP[data as usize];
+                self.seq.mode = decode::addr_mode(data);
+                self.seq.op = decode::opcode_op(data);
                 self.pc = self.pc.wrapping_add(1);
-                self.step = 1;
+                self.seq.step = 1;
                 self.rdy_dropped = false;
-                if self.mode == decode::MODE_BRK {
+                if self.seq.mode == decode::MODE_BRK {
                     self.phase = Phase::Interrupt;
                     self.int_kind = IntKind::Brk;
                     self.vec_nmi = false;
-                } else if self.mode == decode::MODE_JAM {
+                } else if self.seq.mode == decode::MODE_JAM {
                     self.phase = Phase::Jammed;
                 } else {
                     self.phase = Phase::Exec;
