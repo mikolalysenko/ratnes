@@ -1,0 +1,212 @@
+-- iNES 1.0 and NES 2.0 header and ROM image parsing semantics.
+--
+-- Specifications are written from NESdev hardware documentation:
+-- - https://www.nesdev.org/wiki/INES
+-- - https://www.nesdev.org/wiki/NES_2.0
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.types use
+    Header, Mirroring, Region, Rom, RomError
+from Rattle.core.specs.Sequences.Slice use between
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
+    true, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌
+from native.List use get_or
+
+-- Byte 6 mirroring bits: bit 3 overrides to four-screen; else bit 0 selects
+-- vertical mirroring (1) vs horizontal mirroring (0).
+-- https://www.nesdev.org/wiki/INES#Flags_6
+abbrev pub parse_mirroring : (flags6 : ℕ) → Mirroring
+parse_mirroring flags6 =
+    cond (not (eqb (bit_and flags6 8) 0))
+        Mirroring.FourScreen
+        (cond (not (eqb (bit_and flags6 1) 0))
+            Mirroring.Vertical
+            Mirroring.Horizontal)
+
+-- NES 2.0 RAM/NVRAM shift count (bytes 10 and 11 nibbles):
+-- 0 means absent, 1..=14 means `64 * 2^nibble`, 15 is reserved/invalid.
+-- https://www.nesdev.org/wiki/NES_2.0#PRG-RAM_Area
+abbrev pub nes2_ram_size : (nibble : ℕ) → Result ℕ RomError
+nes2_ram_size nibble =
+    cond (eqb nibble 0)
+        (Ok 0)
+        (cond (eqb nibble 15)
+            (Err RomError.InvalidRamSize)
+            (Ok (64 * (2 ^ nibble))))
+
+-- NES 2.0 PRG/CHR ROM size from (LSB, MSB nibble, unit size):
+-- When MSB == 15, exponent-multiplier notation `2^E * (2*MM + 1)` with
+-- `E = lsb / 4`, `MM = lsb % 4` (checked against 64-bit `usize` range).
+-- Otherwise `((msb * 256) | lsb) * unit`.
+-- https://www.nesdev.org/wiki/NES_2.0#PRG-ROM_Area
+abbrev pub nes2_rom_size : (lsb msb unit : ℕ) → Result ℕ RomError
+nes2_rom_size lsb msb unit =
+    let limit = 2 ^ 64 in
+    cond (eqb msb 15)
+        (let exp = lsb / 4 in
+         let mult = (bit_and lsb 3) * 2 + 1 in
+         cond (leb 64 exp)
+             (Err RomError.SizeOverflow)
+             (let base = 2 ^ exp in
+              cond (ltb ((limit - 1) / mult) base)
+                  (Err RomError.SizeOverflow)
+                  (Ok (base * mult))))
+        (Ok ((bit_or (msb * 256) lsb) * unit))
+
+-- Plain iNES 1.0 (or archaic iNES) header decoding.
+-- https://www.nesdev.org/wiki/INES#Header
+abbrev pub parse_ines_header :
+    (image : List ℕ) → Mirroring → (battery has_trainer : Bool) → Header × ℕ × ℕ
+parse_ines_header image mirroring battery has_trainer =
+    let flags6 = get_or image 6 0 in
+    let flags7 = get_or image 7 0 in
+    let byte8 = get_or image 8 0 in
+    let byte9 = get_or image 9 0 in
+    let clean = eqb (bit_and flags7 12) 0
+        && eqb (get_or image 12 0) 0
+        && eqb (get_or image 13 0) 0
+        && eqb (get_or image 14 0) 0
+        && eqb (get_or image 15 0) 0 in
+    let prg_len = (get_or image 4 0) * 16384 in
+    let chr_len = (get_or image 5 0) * 8192 in
+    let mapper = cond clean (bit_or (bit_and flags7 240) (flags6 / 16)) (flags6 / 16) in
+    let prg_ram_total = cond clean
+        (cond (eqb byte8 0) 8192 (byte8 * 8192))
+        8192 in
+    let region = cond clean
+        (cond (not (eqb (bit_and byte9 1) 0)) Region.Pal Region.Ntsc)
+        Region.Ntsc in
+    let prg_ram = cond battery 0 prg_ram_total in
+    let prg_nvram = cond battery prg_ram_total 0 in
+    let chr_ram = cond (eqb chr_len 0) 8192 0 in
+    (record {
+        mapper = mapper;
+        submapper = 0;
+        mirroring = mirroring;
+        battery = battery;
+        trainer = has_trainer;
+        region = region;
+        prg_ram = prg_ram;
+        prg_nvram = prg_nvram;
+        chr_ram = chr_ram;
+        chr_nvram = 0;
+        nes2 = false;
+    }, prg_len, chr_len)
+
+-- NES 2.0 header decoding.
+-- https://www.nesdev.org/wiki/NES_2.0
+abbrev pub parse_nes2_header :
+    (image : List ℕ) → Mirroring → (battery has_trainer : Bool) → Result (Header × ℕ × ℕ) RomError
+parse_nes2_header image mirroring battery has_trainer =
+    let flags6 = get_or image 6 0 in
+    let flags7 = get_or image 7 0 in
+    let byte8 = get_or image 8 0 in
+    let byte9 = get_or image 9 0 in
+    let byte10 = get_or image 10 0 in
+    let byte11 = get_or image 11 0 in
+    let byte12 = get_or image 12 0 in
+    let mapper = bit_or (bit_or (flags6 / 16) (bit_and flags7 240)) ((bit_and byte8 15) * 256) in
+    let submapper = byte8 / 16 in
+    let region = cond (eqb (bit_and byte12 3) 1) Region.Pal
+        (cond (eqb (bit_and byte12 3) 3) Region.Dendy Region.Ntsc) in
+    elim (nes2_rom_size (get_or image 4 0) (bit_and byte9 15) 16384) [
+        Err e ↦ Err e
+        | Ok prg_len ↦ elim (nes2_rom_size (get_or image 5 0) (byte9 / 16) 8192) [
+            Err e ↦ Err e
+            | Ok chr_len ↦ elim (nes2_ram_size (bit_and byte10 15)) [
+                Err e ↦ Err e
+                | Ok prg_ram ↦ elim (nes2_ram_size (byte10 / 16)) [
+                    Err e ↦ Err e
+                    | Ok prg_nvram ↦ elim (nes2_ram_size (bit_and byte11 15)) [
+                        Err e ↦ Err e
+                        | Ok chr_ram ↦ elim (nes2_ram_size (byte11 / 16)) [
+                            Err e ↦ Err e
+                            | Ok chr_nvram ↦ Ok (record {
+                                mapper = mapper;
+                                submapper = submapper;
+                                mirroring = mirroring;
+                                battery = battery;
+                                trainer = has_trainer;
+                                region = region;
+                                prg_ram = prg_ram;
+                                prg_nvram = prg_nvram;
+                                chr_ram = chr_ram;
+                                chr_nvram = chr_nvram;
+                                nes2 = true;
+                            }, prg_len, chr_len)
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+-- Complete iNES / NES 2.0 image parser specification.
+-- Validates header length (>= 16), magic bytes "NES\x1A" (78, 69, 83, 26),
+-- non-zero PRG ROM size, 64-bit address-space bounds, and total image length.
+-- https://www.nesdev.org/wiki/INES
+-- https://www.nesdev.org/wiki/NES_2.0
+abbrev pub parse_rom : (image : List ℕ) → Result Rom RomError
+parse_rom image =
+    cond (ltb (length image) 16)
+        (Err RomError.HeaderTooShort)
+        (cond (not (eqb (get_or image 0 0) 78
+                && eqb (get_or image 1 0) 69
+                && eqb (get_or image 2 0) 83
+                && eqb (get_or image 3 0) 26))
+            (Err RomError.NotInes)
+            (let flags6 = get_or image 6 0 in
+             let flags7 = get_or image 7 0 in
+             let nes2 = eqb (bit_and flags7 12) 8 in
+             let mirroring = parse_mirroring flags6 in
+             let battery = not (eqb (bit_and flags6 2) 0) in
+             let has_trainer = not (eqb (bit_and flags6 4) 0) in
+             let parsed = cond nes2
+                 (parse_nes2_header image mirroring battery has_trainer)
+                 (Ok (parse_ines_header image mirroring battery has_trainer)) in
+             elim parsed [
+                 Err e ↦ Err e
+                 | Ok triple ↦
+                     let header = triple.0 in
+                     let prg_len = triple.1 in
+                     let chr_len = triple.2 in
+                     let trainer_len = cond has_trainer 512 0 in
+                     let prg_at = 16 + trainer_len in
+                     let limit = 2 ^ 64 in
+                     cond (eqb prg_len 0)
+                         (Err RomError.NoPrg)
+                         (cond (leb limit (prg_at + prg_len))
+                             (Err RomError.SizeOverflow)
+                             (let chr_at = prg_at + prg_len in
+                              cond (leb limit (chr_at + chr_len))
+                                  (Err RomError.SizeOverflow)
+                                  (let end = chr_at + chr_len in
+                                   cond (ltb (length image) end)
+                                       (Err RomError.Truncated)
+                                       (let trainer = cond has_trainer (between image 16 prg_at) [] in
+                                        Ok (record {
+                                            header = header;
+                                            trainer = trainer;
+                                            prg = between image prg_at chr_at;
+                                            chr = between image chr_at end;
+                                        })))))
+             ]))
+
+-- Expected PRG and CHR byte lengths declared by a valid header in `image`.
+abbrev pub declared_sizes : (image : List ℕ) → Result (ℕ × ℕ × ℕ) RomError
+declared_sizes image =
+    let flags6 = get_or image 6 0 in
+    let flags7 = get_or image 7 0 in
+    let nes2 = eqb (bit_and flags7 12) 8 in
+    let mirroring = parse_mirroring flags6 in
+    let battery = not (eqb (bit_and flags6 2) 0) in
+    let has_trainer = not (eqb (bit_and flags6 4) 0) in
+    let trainer_len = cond has_trainer 512 0 in
+    let parsed = cond nes2
+        (parse_nes2_header image mirroring battery has_trainer)
+        (Ok (parse_ines_header image mirroring battery has_trainer)) in
+    elim parsed [
+        Err e ↦ Err e
+        | Ok triple ↦ Ok (trainer_len, triple.1, triple.2)
+    ]
