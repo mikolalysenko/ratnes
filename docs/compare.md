@@ -284,7 +284,15 @@ runs `tools/compare/public/run.py` across every fetched test ROM (including `Acc
 its menu Start press), every probe ROM in `tools/compare/probes`, and the synthetic ROMs built
 with `tests/harness.py`.
 
-The recorded classification table lives at `tests/expected/compare-public.txt` (regenerated with
-`tools/compare/public/run.py --write`). No commercial ROM or movie of one ever runs in CI. The
-workflow fails and prints a unified diff whenever a ROM's classification changes, and posts the
-summary counts plus the list of ROMs where `ratnes` stands alone to the job summary.
+The recorded classification table lives at `tests/expected/compare-public.txt`, recording two
+measures per ROM and core: the whole-run verdict (`identical`, `blips`, `differs`, `unsupported`,
+or `error`) and the final-state check over the last 30 aligned frames (`ok`, or `diff:<N>` with
+the differing byte count in the final frame). The job summary shows the 5×5 pairwise agreement
+matrix across `ratnes`, `nestopia`, `fceumm`, `quicknes`, and `mesen`, plus the ROMs where
+`ratnes` stands alone. No commercial ROM or movie of one ever runs in CI.
+
+When the workflow goes red after a deliberate change, inspect the diff, then run
+`tools/compare/public/accept.sh [RUN_ID]` (default: latest completed `compare.yml` run on
+`main`) to download the `compare-public-results` artifact into `tests/expected/compare-public.txt`,
+and commit the result saying which ROMs moved. (Locally with a built `ratnes`,
+`tools/compare/public/run.py --write` regenerates the same file.)
