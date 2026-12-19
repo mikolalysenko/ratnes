@@ -156,6 +156,26 @@ def build_mapper_rom(mapper):
             0x8D, 0x01, 0xE0,
             0x4C, 0x1A, 0x80,
         ])
+    elif mapper == 2:
+        # UxROM: switch PRG bank at $8000 and write PRG RAM at $6000
+        code = bytes([
+            0xA9, 0x01, 0x8D, 0x00, 0x80,
+            0xA9, 0x3C, 0x8D, 0x00, 0x60,
+            0x4C, 0x0A, 0x80,
+        ])
+    elif mapper == 3:
+        # CNROM: switch CHR bank at $8000 and write PRG RAM at $6000
+        code = bytes([
+            0xA9, 0x02, 0x8D, 0x00, 0x80,
+            0xA9, 0x7E, 0x8D, 0x00, 0x60,
+            0x4C, 0x0A, 0x80,
+        ])
+    elif mapper == 7:
+        # AxROM: select PRG bank 1 and upper single-screen nametable (bit 4)
+        code = bytes([
+            0xA9, 0x11, 0x8D, 0x00, 0x80,
+            0x4C, 0x05, 0x80,
+        ])
     else:
         code = bytes([
             0xA9, 0x01, 0x8D, 0x00, 0x80,
@@ -180,6 +200,15 @@ class StateTests(unittest.TestCase):
         cls.mmc3_path = os.path.join(cls.tmpdir.name, "mmc3.nes")
         with open(cls.mmc3_path, "wb") as f:
             f.write(build_mapper_rom(4))
+        cls.uxrom_path = os.path.join(cls.tmpdir.name, "uxrom.nes")
+        with open(cls.uxrom_path, "wb") as f:
+            f.write(build_mapper_rom(2))
+        cls.cnrom_path = os.path.join(cls.tmpdir.name, "cnrom.nes")
+        with open(cls.cnrom_path, "wb") as f:
+            f.write(build_mapper_rom(3))
+        cls.axrom_path = os.path.join(cls.tmpdir.name, "axrom.nes")
+        with open(cls.axrom_path, "wb") as f:
+            f.write(build_mapper_rom(7))
 
     @classmethod
     def tearDownClass(cls):
@@ -200,7 +229,7 @@ class StateTests(unittest.TestCase):
         self.assertIn("ok points=400", proc.stdout)
 
     def test_roundtrip_other_mappers(self):
-        for path in (self.mmc1_path, self.mmc3_path):
+        for path in (self.mmc1_path, self.uxrom_path, self.cnrom_path, self.mmc3_path, self.axrom_path):
             with self.subTest(rom=os.path.basename(path)):
                 proc = statecheck("roundtrip", path, 100, 20)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -231,7 +260,7 @@ class StateTests(unittest.TestCase):
         base_dt = time.perf_counter() - t0
         self.assertEqual(base.returncode, 0, base.stderr)
         results = {}
-        for op in ("clone", "save", "key", "hash128", "load"):
+        for op in ("clone", "save", "key", "hash128", "load", "restore"):
             t0 = time.perf_counter()
             proc = statecheck("bench", self.nrom_path, 70000, op, iters)
             dt = max(0.0, (time.perf_counter() - t0) - base_dt)

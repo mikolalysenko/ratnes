@@ -1,12 +1,18 @@
 # Savestate and Search Key Format
 
 This document specifies the canonical binary formats emitted by `Nes::save` and
-`Nes::key`, and parsed by `Nes::load`. All multi-byte integers are
-little-endian. Booleans are encoded as a single byte (`0` = `false`, `1` =
-`true`); any other byte is rejected on load. `Option<T>` values are encoded as
-a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
+`Nes::key`, and parsed by `Nes::load` and `Nes::restore`. All multi-byte
+integers are little-endian. Booleans are encoded as a single byte (`0` = `false`,
+`1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
+as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`1`** (`nes::FORMAT_VERSION`).
+Format version: **`2`** (`nes::FORMAT_VERSION`).
+
+Changelog:
+- Version `2`: removed `Clock::master` and `Clock::cycles` from `CONS` (now
+  stored only in `Nes::counters`); added `Nes::restore` for in-place loading
+  without copying the ROM image.
+- Version `1`: initial format.
 
 ## Core Guarantee for Search
 
@@ -24,8 +30,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `1` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `1` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `2` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `2` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -51,15 +57,16 @@ Sections must appear in the exact order listed above. `Nes::load` rejects:
 - PRG RAM / CHR RAM / VRAM length mismatch vs. the board (`LengthMismatch`)
 
 The immutable ROM image is **never** included in either format; `Nes::load`
-takes the `Rom` explicitly.
+takes the `Rom` explicitly, and `Nes::restore(&mut self, bytes)` loads into an
+existing `Nes` with the same ROM without copying the ROM image (leaving `self`
+unchanged on any error).
 
 ## Fields in `save` but Omitted from `key`
 
 | Field | Reason omitted from `key` |
 |---|---|
 | `Nes::counters` (`master`, `cycles`, `frames`, `vblanks`) | Monotonic host-facing counts ("how long this took"). Never read by `Nes::cycle` or any chip. |
-| `Clock::master`, `Clock::cycles` | Legacy compatibility mirrors kept for `src/run.rt`. Never read by `Nes::cycle`. |
-| `Ppu::frame`, `Ppu::vblanks` | Monotonic counters kept for `tools/ppucheck` and `src/run.rt`. Never read by `Ppu::tick`. |
+| `Ppu::frame`, `Ppu::vblanks` | Monotonic counters kept for `tools/ppucheck` (PPU standalone tests). Never read by `Ppu::tick`. |
 | `Ports::polled` | Set when `$4016`/`$4017` is read so the host can detect lag frames; never read inside `crates/`. |
 | `Ppu::power_on_oam` (256 B) | Copied into `oam` once during `Ppu::power_on` and never read again (not even on reset). |
 | `Ppu::power_on_palette` (32 B) | Copied into `palette` once during `Ppu::power_on` and never read again (not even on reset). |
@@ -80,22 +87,20 @@ Owner: `crates/nes/src/state.rt`.
 
 1. `region`: `u8` (`0` = NTSC, `1` = PAL, `2` = Dendy; must match ROM region)
 2. `clock.ppu_wait`: `u64` (validated: `1 <= ppu_wait <= 2 * ppu_div - 1`)
-3. *(save only)* `clock.master`: `u64`
-4. *(save only)* `clock.cycles`: `u64`
-5. *(save only)* `counters.master`: `u64`
-6. *(save only)* `counters.cycles`: `u64`
-7. *(save only)* `counters.frames`: `u64`
-8. *(save only)* `counters.vblanks`: `u64`
-9. `ram`: `[u8; 2048]`
-10. `bus`: `u8`
-11. `ports.strobe`: `bool`
-12. `ports.shift`: `[u8; 2]`
-13. *(save only)* `ports.polled`: `bool`
-14. `dma.oam_page`: `u8`, `oam_offset`: `u8`, `oam_pending`: `bool`, `oam_active`: `bool`, `oam_latch`: `u8`, `oam_have_byte`: `bool`
-15. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read)
-16. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`
-17. `dma.prev_read`: `Option<u16>`
-18. `reset_held`: `bool`
+3. *(save only)* `counters.master`: `u64`
+4. *(save only)* `counters.cycles`: `u64`
+5. *(save only)* `counters.frames`: `u64`
+6. *(save only)* `counters.vblanks`: `u64`
+7. `ram`: `[u8; 2048]`
+8. `bus`: `u8`
+9. `ports.strobe`: `bool`
+10. `ports.shift`: `[u8; 2]`
+11. *(save only)* `ports.polled`: `bool`
+12. `dma.oam_page`: `u8`, `oam_offset`: `u8`, `oam_pending`: `bool`, `oam_active`: `bool`, `oam_latch`: `u8`, `oam_have_byte`: `bool`
+13. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read)
+14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`
+15. `dma.prev_read`: `Option<u16>`
+16. `reset_held`: `bool`
 
 ### `CPU\0` (6502 Core)
 
