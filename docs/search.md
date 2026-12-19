@@ -119,3 +119,53 @@ ratnes search game.nes --start-movie start.rnm --start-frames 2 \
   ```sh
   ratnes run game.nes --movie win.rnm --peek 0010,0011
   ```
+
+## What the first search shows
+
+Super Mario Bros., from the frame before the published run's first input, with the eight moves
+`-,R,RB,RA,RBA,A,B,L` and death avoided:
+
+| Depth | Distinct states | Growth |
+|---:|---:|---:|
+| 1 | 8 | |
+| 2 | 48 | 6.0 |
+| 3 | 271 | 5.6 |
+| 4 | 1,404 | 5.2 |
+| 5 | 6,217 | 4.4 |
+
+No sequence of fewer than 6 of these moves takes Mario one pixel to the right, and the published
+run also takes 6. Twelve pixels is out of reach: the layer after depth 5 passes 20,000 states.
+The builder expands about 200 states a second, which is the speed of the emulator: a state costs
+one frame.
+
+Why do the layers grow? Comparing the keys of the states in a layer, part by part:
+
+| Distinct at depth | 2 | 3 |
+|---|---:|---:|
+| Whole key | 48 | 271 |
+| Without the APU | 48 | 271 |
+| RAM, CPU, data bus and cartridge only | 47 | 269 |
+| RAM only | 47 | 267 |
+
+So the states differ in the game's own memory, not in the machine around it. The machine does
+add differences that a game never sees (the phase of the sound channels, how long ago each bit
+of the PPU's bus was driven, which of three cycles of the game's idle loop the NMI interrupts),
+and pressing B alone takes twenty frames to wash out. But removing all of that would merge 4
+states of 271. The game remembers what was pressed, where Mario is to a 256th of a pixel, how
+fast he moves and a handful of timers, and different input gives different values of those.
+
+What follows from that:
+
+- **Exact search is the sound baseline and will not reach the end of a level.** It answers
+  questions a few frames deep, exhaustively, and it is the reference that anything faster has
+  to agree with.
+- **A fastest run needs two bounds that meet.** An upper bound is a movie: however it was
+  found (by a person, by beam search, by guessing), replaying it proves that the time is
+  achievable. A lower bound is a claim about every input sequence, and for a whole level that
+  takes reasoning about the game rather than enumeration: an invariant such as a limit on
+  Mario's speed, proved to hold for every state the game can reach, bounds how soon any run can
+  arrive. That is the use of the formal semantics that this project is built for.
+- **Equal keys are not the only sound way to merge.** Two states can be merged when one can be
+  shown never to do worse than the other, or when they differ only in state that can be shown
+  not to reach the goal. Both are theorems about a game and neither exists yet.
+
