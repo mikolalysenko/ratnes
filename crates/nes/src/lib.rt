@@ -6,12 +6,14 @@
 #![targets("x86_64-linux")]
 
 pub mod clock;
+pub mod dma;
 pub mod ports;
 
 use apu::{Apu, Levels};
 use cart::{Cart, CartError, Region, Rom};
 use clock::Clock;
 use cpu::{Cpu, Lines};
+use dma::{BusOwner, Dma};
 use ports::Ports;
 use ppu::{Ppu, Video};
 
@@ -104,6 +106,7 @@ pub struct Nes {
     /// returns.
     pub bus: u8,
     pub ports: Ports,
+    pub dma: Dma,
     /// Whether reset was held on the previous cycle, to find its edge.
     pub reset_held: bool,
 }
@@ -142,6 +145,7 @@ impl Nes {
             ram,
             bus: 0,
             ports: Ports::power_on(),
+            dma: Dma::power_on(),
             reset_held: false,
         })
     }
@@ -152,24 +156,36 @@ impl Nes {
         let timing = clock::timing(self.region);
         let start = self.clock.master;
 
-        // 1. Who drives the bus. DMA will take it from the CPU here (issue #6).
+        // 1. Who drives the bus: the CPU, or the DMA unit if it halted the CPU.
         let pins = self.cpu.pins();
+        let owner = self.dma.step(pins.write, self.apu.odd_cycle);
 
         // 2-4. The access, with the PPU run up to it and then to the cycle's end.
-        let at = if pins.write { timing.write_at } else { timing.read_at };
-        self.run_ppu(start + at, out);
-        let data = if pins.write {
-            self.write(pins.addr, pins.data, input);
-            pins.data
-        } else {
-            self.read(pins.addr, input)
+        let is_write = match owner {
+            BusOwner::Cpu => pins.write,
+            BusOwner::OamWrite(_) => true,
+            _ => false,
         };
+        let at = if is_write { timing.write_at } else { timing.read_at };
+        self.run_ppu(start + at, out);
+        let data = self.perform_bus_access(owner, pins.addr, pins.data, input);
         self.run_ppu(start + timing.cpu_div, out);
         self.clock.master = start + timing.cpu_div;
         self.clock.cycles += 1;
 
         // 5. The chips that run once per CPU cycle.
+        // Sample APU IRQ before advancing the APU clock: on the 2A03 the CPU
+        // polls /IRQ on the same boundary as a $4015 read, so an IRQ flag
+        // raised during this cycle is seen on the following cycle.
+        // https://www.nesdev.org/wiki/CPU_interrupts
+        let irq = self.apu.irq() || self.cart.irq();
+        let dmc_before = self.apu.dmc_request();
         self.apu.clock();
+        if dmc_before.is_none() {
+            if let Some(dmc_addr) = self.apu.dmc_request() {
+                self.dma.start_dmc_reload(dmc_addr);
+            }
+        }
         self.cart.cpu_clock();
         if out.want_audio {
             out.audio.push(self.apu.levels());
@@ -179,12 +195,13 @@ impl Nes {
         if input.reset && !self.reset_held {
             self.ppu.reset();
             self.apu.reset();
+            self.dma.reset();
         }
         self.reset_held = input.reset;
         let lines = Lines {
-            irq: self.apu.irq() || self.cart.irq(),
+            irq,
             nmi: self.ppu.nmi(),
-            rdy: true,
+            rdy: owner == BusOwner::Cpu,
             reset: input.reset,
         };
         self.cpu.clock(data, lines);
@@ -215,6 +232,51 @@ impl Nes {
         }
     }
 
+    /// Performs the single bus access chosen by the DMA unit for this cycle.
+    fn perform_bus_access(
+        &mut self,
+        owner: BusOwner,
+        cpu_addr: u16,
+        cpu_data: u8,
+        input: Input,
+    ) -> u8 {
+        match owner {
+            BusOwner::Cpu => {
+                if self.cpu.pins().write {
+                    self.write(cpu_addr, cpu_data, input);
+                    self.dma.record_bus(cpu_addr, true);
+                    cpu_data
+                } else {
+                    let val = self.read(cpu_addr, input);
+                    self.dma.record_bus(cpu_addr, false);
+                    val
+                }
+            }
+            BusOwner::HaltRepeat => {
+                let val = self.read(cpu_addr, input);
+                self.dma.record_bus(cpu_addr, false);
+                val
+            }
+            BusOwner::OamRead(addr) => {
+                let val = self.read(addr, input);
+                self.dma.record_bus(addr, false);
+                self.dma.finish_oam_read(val);
+                val
+            }
+            BusOwner::OamWrite(byte) => {
+                self.write(0x2004, byte, input);
+                self.dma.record_bus(0x2004, true);
+                byte
+            }
+            BusOwner::DmcRead(addr) => {
+                let val = self.read(addr, input);
+                self.dma.record_bus(addr, false);
+                self.apu.dmc_supply(val);
+                val
+            }
+        }
+    }
+
     /// The CPU's view of a read. https://www.nesdev.org/wiki/CPU_memory_map
     fn read(&mut self, addr: u16, input: Input) -> u8 {
         let value = if addr < 0x2000 {
@@ -227,8 +289,14 @@ impl Nes {
             return self.apu.read_status();
         } else if addr == 0x4016 || addr == 0x4017 {
             // Only the low bits are driven. The rest is open bus.
+            // Contiguous reads on the 2A03 keep /OE asserted (single clock).
             let port = (addr - 0x4016) as usize;
-            (self.bus & 0xE0) | self.ports.read(port, input.pads)
+            let bit = if self.dma.is_repeated_joy_read(addr) {
+                self.ports.peek(port, input.pads)
+            } else {
+                self.ports.read(port, input.pads)
+            };
+            (self.bus & 0xE0) | bit
         } else if addr < 0x4020 {
             self.bus
         } else {
@@ -249,9 +317,20 @@ impl Nes {
         } else if addr < 0x4000 {
             self.ppu.write(addr & 7, data, &mut self.cart);
         } else if addr == 0x4014 {
-            // OAM DMA starts here (issue #6).
+            self.dma.start_oam(data);
         } else if addr == 0x4016 {
             self.ports.write(data, input.pads);
+        } else if addr == 0x4015 {
+            let before = self.apu.dmc_request();
+            self.apu.write(addr, data);
+            let after = self.apu.dmc_request();
+            if before.is_none() {
+                if let Some(dmc_addr) = after {
+                    self.dma.start_dmc_load(dmc_addr, self.apu.odd_cycle);
+                }
+            } else if after.is_none() {
+                self.dma.cancel_dmc();
+            }
         } else if addr < 0x4018 {
             self.apu.write(addr, data);
         } else if addr >= 0x4020 {
