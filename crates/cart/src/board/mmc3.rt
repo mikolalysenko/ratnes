@@ -1,0 +1,224 @@
+//! MMC3 / TxROM (iNES mapper 4): flexible 8 KiB PRG and 1/2 KiB CHR banking,
+//! dynamic mirroring, PRG RAM protect, and PPU A12 rising-edge IRQ counter.
+//!
+//! https://www.nesdev.org/wiki/MMC3
+#![dialect(Rust)]
+
+use super::{
+    Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank, write_chr,
+    write_prg_ram,
+};
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+/// Minimum CPU cycles (M2 edges) PPU A12 must remain low before a rising edge
+/// clocks the scanline counter.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// UNPINNED: not yet verified against a blargg MMC3 IRQ test ROM.
+const A12_LOW_THRESHOLD: u8 = 3;
+
+/// Hardware revision difference for MMC3 IRQ counter behaviour at latch 0.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mmc3Revision {
+    /// Sharp MMC3B / MMC3C ("normal"): fires an IRQ on every clock while the
+    /// counter ends at 0 (including reloads to 0). Default revision.
+    SharpB,
+    /// Sharp MMC3A and NEC MMC3 ("alt"): fires an IRQ only when the counter
+    /// transitions to 0 from non-zero or via an explicit `$C001` reload.
+    Alt,
+}
+
+pub struct Mmc3 {
+    /// $8000 (even): CP---BBB (CHR inversion, PRG mode, register select).
+    pub bank_select: u8,
+    /// R0-R1: 2 KiB CHR banks (bit 0 ignored); R2-R5: 1 KiB CHR banks;
+    /// R6-R7: 8 KiB PRG banks (6-bit).
+    pub regs: [u8; 8],
+    /// $A000 (even) bit 0: false = vertical, true = horizontal.
+    pub mirror_horizontal: bool,
+    /// $A001 (odd) bit 7.
+    pub prg_ram_enable: bool,
+    /// $A001 (odd) bit 6.
+    pub prg_ram_write_protect: bool,
+    /// $C000 (even): IRQ counter reload value.
+    pub irq_latch: u8,
+    pub irq_counter: u8,
+    /// Set by writes to $C001 (odd); cleared on next filtered A12 rise.
+    pub irq_reload: bool,
+    pub irq_enabled: bool,
+    pub irq_pending: bool,
+    /// Revision controlling IRQ behaviour when latch is 0. Defaults to `SharpB`.
+    pub revision: Mmc3Revision,
+    /// Last sampled state of PPU A12.
+    pub a12_last: bool,
+    /// Consecutive CPU cycles observed while PPU A12 is low (saturated at 8).
+    pub a12_low_cycles: u8,
+}
+
+impl Mmc3 {
+    pub fn new() -> Mmc3 {
+        Mmc3 {
+            bank_select: 0,
+            regs: [0; 8],
+            mirror_horizontal: false,
+            // Power-on register contents are unspecified on real MMC3; defaulting
+            // PRG RAM enabled and writable matches common emulator behaviour.
+            prg_ram_enable: true,
+            prg_ram_write_protect: false,
+            irq_latch: 0,
+            irq_counter: 0,
+            irq_reload: false,
+            irq_enabled: false,
+            irq_pending: false,
+            revision: Mmc3Revision::SharpB,
+            a12_last: false,
+            a12_low_cycles: 0,
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement {
+        if self.mirror_horizontal {
+            Arrangement::Horizontal
+        } else {
+            Arrangement::Vertical
+        }
+    }
+
+    pub fn irq(&self) -> bool {
+        self.irq_pending
+    }
+
+    pub fn cpu_clock(&mut self) {
+        if !self.a12_last && self.a12_low_cycles < 8 {
+            self.a12_low_cycles += 1;
+        }
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16) {
+        let a12 = (addr & 0x1000) != 0;
+        if a12 && !self.a12_last && self.a12_low_cycles >= A12_LOW_THRESHOLD {
+            self.clock_irq();
+        }
+        if a12 {
+            self.a12_low_cycles = 0;
+        }
+        self.a12_last = a12;
+    }
+
+    fn clock_irq(&mut self) {
+        let was_zero = self.irq_counter == 0;
+        let reloaded = self.irq_reload;
+        if was_zero || reloaded {
+            self.irq_counter = self.irq_latch;
+            self.irq_reload = false;
+        } else {
+            self.irq_counter = self.irq_counter.wrapping_sub(1);
+        }
+        let fire = match self.revision {
+            Mmc3Revision::SharpB => self.irq_counter == 0,
+            Mmc3Revision::Alt => self.irq_counter == 0 && (!was_zero || reloaded),
+        };
+        if fire && self.irq_enabled {
+            self.irq_pending = true;
+        }
+    }
+
+    fn prg_bank(&self, prg_len: usize, addr: u16) -> usize {
+        let slot = ((addr as usize) - 0x8000) >> 13;
+        let mode1 = (self.bank_select & 0x40) != 0;
+        match slot {
+            0 => {
+                if mode1 {
+                    second_last_bank(prg_len, PRG_8K)
+                } else {
+                    self.regs[6] as usize
+                }
+            }
+            1 => self.regs[7] as usize,
+            2 => {
+                if mode1 {
+                    self.regs[6] as usize
+                } else {
+                    second_last_bank(prg_len, PRG_8K)
+                }
+            }
+            _ => last_bank(prg_len, PRG_8K),
+        }
+    }
+
+    fn chr_bank(&self, addr: u16) -> usize {
+        let invert = (self.bank_select & 0x80) != 0;
+        let raw_slot = ((addr as usize) >> 10) & 0x07;
+        let slot = if invert { raw_slot ^ 0x04 } else { raw_slot };
+        let bank = match slot {
+            0 => self.regs[0] & 0xFE,
+            1 => (self.regs[0] & 0xFE) | 1,
+            2 => self.regs[1] & 0xFE,
+            3 => (self.regs[1] & 0xFE) | 1,
+            4 => self.regs[2],
+            5 => self.regs[3],
+            6 => self.regs[4],
+            _ => self.regs[5],
+        };
+        bank as usize
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8> {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let bank = self.prg_bank(prg.len(), addr);
+                Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
+            }
+        } else if addr >= 0x6000 && self.prg_ram_enable {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8) {
+        if addr >= 0x8000 {
+            match addr & 0xE001 {
+                0x8000 => self.bank_select = data,
+                0x8001 => {
+                    let index = (self.bank_select & 0x07) as usize;
+                    if index < 2 {
+                        self.regs[index] = data & 0xFE;
+                    } else if index >= 6 {
+                        self.regs[index] = data & 0x3F;
+                    } else {
+                        self.regs[index] = data;
+                    }
+                }
+                0xA000 => self.mirror_horizontal = (data & 0x01) != 0,
+                0xA001 => {
+                    self.prg_ram_enable = (data & 0x80) != 0;
+                    self.prg_ram_write_protect = (data & 0x40) != 0;
+                }
+                0xC000 => self.irq_latch = data,
+                0xC001 => {
+                    self.irq_counter = 0;
+                    self.irq_reload = true;
+                }
+                0xE000 => {
+                    self.irq_enabled = false;
+                    self.irq_pending = false;
+                }
+                _ => self.irq_enabled = true,
+            }
+        } else if addr >= 0x6000 && self.prg_ram_enable && !self.prg_ram_write_protect {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8 {
+        read_chr(chr, chr_ram, CHR_1K, self.chr_bank(addr), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8) {
+        write_chr(chr, chr_ram, CHR_1K, self.chr_bank(addr), addr, data);
+    }
+}
