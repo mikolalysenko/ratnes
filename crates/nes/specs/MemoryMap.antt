@@ -1,0 +1,258 @@
+-- Specification of the NES 2A03 CPU memory map and the counter-free cycle core.
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/Open_bus_behavior
+-- - https://www.nesdev.org/wiki/DMA
+
+from Prim.Native.Nat use ℕ
+from Rattle.apu.types use Apu, Levels
+from Rattle.cart.specs.Cart use cart_cpu_read, cart_cpu_write
+from Rattle.cart.types use Cart, Region
+from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.nes.specs.Clock use cpu_div, ppu_div
+from Rattle.nes.types use
+    Counters, Input, Nes, Output, clock-Clock as Clock, dma-BusOwner as BusOwner, dma-Dma as Dma,
+    ports-Ports as Ports
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, ltb, true, ◌%◌, ◌*◌,
+    ◌+◌, ◌-◌, ◌≡◌
+from native.List use get_or, set
+
+-- Decoded target of a 2A03 CPU bus access (https://www.nesdev.org/wiki/CPU_memory_map).
+pub data BusTarget : Type 0 where
+  Ram : ℕ → BusTarget          -- $0000-$1FFF: internal 2 KiB RAM, index = addr % 2048
+  PpuReg : ℕ → BusTarget       -- $2000-$3FFF: 8 PPU registers, reg = addr & 7
+  ApuStatus : BusTarget        -- $4015: internal APU status / DMC enable
+  OamDma : BusTarget           -- $4014: OAM DMA page register (write-only)
+  JoyPort : ℕ → BusTarget      -- $4016 (0), $4017 (1): controller ports
+  ApuReg : ℕ → BusTarget       -- $4000-$4013, $4017 (writes): APU / frame counter
+  OpenBus : BusTarget          -- $4018-$401F (and unmapped external reads in $4000-$401F)
+  CartSpace : ℕ → BusTarget    -- $4020-$FFFF: cartridge space
+
+-- External read decoding (matches `Nes::read_external`): $4000-$401F returns open bus.
+abbrev pub decode_external : ℕ → BusTarget
+decode_external addr =
+  cond (ltb addr 8192)
+    (Ram (addr % 2048))
+    (cond (ltb addr 16384)
+      (PpuReg (bit_and addr 7))
+      (cond (ltb addr 16416)
+        OpenBus
+        (CartSpace addr)))
+
+-- CPU read decoding (matches `Nes::read_cpu`): $4015 and $4016/$4017 are internal.
+abbrev pub decode_cpu_read : ℕ → BusTarget
+decode_cpu_read addr =
+  cond (eqb addr 16405)
+    ApuStatus
+    (cond (eqb addr 16406)
+      (JoyPort 0)
+      (cond (eqb addr 16407)
+        (JoyPort 1)
+        (decode_external addr)))
+
+-- CPU write decoding (matches `Nes::write`).
+abbrev pub decode_cpu_write : ℕ → BusTarget
+decode_cpu_write addr =
+  cond (ltb addr 8192)
+    (Ram (addr % 2048))
+    (cond (ltb addr 16384)
+      (PpuReg (bit_and addr 7))
+      (cond (eqb addr 16404)
+        OamDma
+        (cond (eqb addr 16406)
+          (JoyPort 0)
+          (cond (eqb addr 16405)
+            ApuStatus
+            (cond (ltb addr 16408)
+              (ApuReg addr)
+              (cond (leb 16416 addr)
+                (CartSpace addr)
+                OpenBus))))))
+
+-- Concrete post-states for the memory map arms that do not call PPU/APU/Ports/DMA.
+
+abbrev pub read_ram_val : Nes → ℕ → ℕ
+read_ram_val nes addr = get_or nes.ram (addr % 2048) 0
+
+abbrev pub read_cart_val : Nes → ℕ → ℕ
+read_cart_val nes addr =
+  elim (cart_cpu_read nes.cart addr) [
+    Some v ↦ v
+    | None ↦ nes.bus
+  ]
+
+abbrev pub read_ram_nes : Nes → ℕ → Nes
+read_ram_nes nes addr =
+  record nes { bus = get_or nes.ram (addr % 2048) 0 }
+
+abbrev pub read_cart_nes : Nes → ℕ → Nes
+read_cart_nes nes addr =
+  record nes { bus = read_cart_val nes addr }
+
+abbrev pub write_ram_nes : Nes → ℕ → ℕ → Nes
+write_ram_nes nes addr byte =
+  record nes {
+    bus = byte;
+    internal_bus = byte;
+    ram = set nes.ram (addr % 2048) byte;
+  }
+
+abbrev pub write_open_bus_nes : Nes → ℕ → Nes
+write_open_bus_nes nes byte =
+  record nes {
+    bus = byte;
+    internal_bus = byte;
+  }
+
+abbrev pub write_cart_nes : Nes → ℕ → ℕ → Nes
+write_cart_nes nes addr byte =
+  record nes {
+    bus = byte;
+    internal_bus = byte;
+    cart = cart_cpu_write nes.cart addr byte;
+  }
+
+-- Opaque hooks for chips whose full functional specs are still in progress
+-- (PPU, APU, CPU, and the local Ports/Dma state machines).
+pub record BusHooks : Type 0 where
+  pub ppu_read : Ppu → ℕ → Cart → (Ppu × Cart × ℕ)
+  pub ppu_write : Ppu → ℕ → ℕ → Cart → (Ppu × Cart)
+  pub apu_read_status : Apu → (Apu × ℕ)
+  pub apu_write : Apu → ℕ → ℕ → Apu
+  pub apu_is_active : Apu → Bool
+  pub apu_dmc_req : Apu → Option ℕ
+  pub ports_read : Ports → ℕ → List ℕ → (Ports × ℕ)
+  pub ports_write : Ports → ℕ → List ℕ → Ports
+  pub dma_start_oam : Dma → ℕ → Dma
+  pub dma_on_4015_write : Dma → Bool → Option ℕ → Option ℕ → ℕ → Bool → Dma
+
+-- Specification of `Nes::read_cpu` returning `(nes', value, oe_mask)`.
+abbrev pub cpu_read_spec : BusHooks → Nes → ℕ → List ℕ → (Nes × ℕ × ℕ)
+cpu_read_spec h nes addr pads =
+  elim (decode_cpu_read addr) [
+    Ram idx ↦
+      let val = get_or nes.ram idx 0 in
+      (record nes { bus = val }, val, 0)
+    | PpuReg reg ↦
+      let r = h.ppu_read nes.ppu reg nes.cart in
+      (record nes { ppu = r.0; cart = r.1; bus = r.2 }, r.2, 0)
+    | ApuStatus ↦
+      let r = h.apu_read_status nes.apu in
+      let val = bit_or r.1 (bit_and nes.internal_bus 32) in
+      (record nes { apu = r.0 }, val, 0)
+    | JoyPort port ↦
+      let r = h.ports_read nes.ports port pads in
+      let val = bit_or (bit_and nes.bus 224) r.1 in
+      (record nes { ports = r.0; bus = val }, val, cond (eqb port 0) 1 2)
+    | CartSpace a ↦
+      let val = read_cart_val nes a in
+      (record nes { bus = val }, val, 0)
+    | _ ↦
+      (nes, nes.bus, 0)
+  ]
+
+-- Specification of `Nes::write`.
+abbrev pub cpu_write_spec : BusHooks → Nes → ℕ → ℕ → List ℕ → Nes
+cpu_write_spec h nes addr byte pads =
+  let base = record nes { bus = byte; internal_bus = byte } in
+  elim (decode_cpu_write addr) [
+    Ram idx ↦
+      record base { ram = set base.ram idx byte }
+    | PpuReg reg ↦
+      let r = h.ppu_write base.ppu reg byte base.cart in
+      record base { ppu = r.0; cart = r.1 }
+    | OamDma ↦
+      record base { dma = h.dma_start_oam base.dma byte }
+    | JoyPort _ ↦
+      record base { ports = h.ports_write base.ports byte pads }
+    | ApuStatus ↦
+      let active_before = h.apu_is_active base.apu in
+      let before = h.apu_dmc_req base.apu in
+      let next_apu = h.apu_write base.apu addr byte in
+      let after = h.apu_dmc_req next_apu in
+      record base {
+        apu = next_apu;
+        dma = h.dma_on_4015_write base.dma active_before before after byte true;
+      }
+    | ApuReg a ↦
+      record base { apu = h.apu_write base.apu a byte }
+    | CartSpace a ↦
+      record base { cart = cart_cpu_write base.cart a byte }
+    | OpenBus ↦
+      base
+  ]
+
+-- Non-counter console state, showing structurally that `Counters` never steer a cycle.
+pub record CoreState : Type 0 where
+  pub region : Region
+  pub clock : Clock
+  pub cpu : Cpu
+  pub ppu : Ppu
+  pub apu : Apu
+  pub cart : Cart
+  pub ram : List ℕ
+  pub bus : ℕ
+  pub internal_bus : ℕ
+  pub ports : Ports
+  pub dma : Dma
+  pub reset_held : Bool
+
+abbrev pub core_of : Nes → CoreState
+core_of n = record {
+  region = n.region;
+  clock = n.clock;
+  cpu = n.cpu;
+  ppu = n.ppu;
+  apu = n.apu;
+  cart = n.cart;
+  ram = n.ram;
+  bus = n.bus;
+  internal_bus = n.internal_bus;
+  ports = n.ports;
+  dma = n.dma;
+  reset_held = n.reset_held;
+}
+
+abbrev pub with_counters : CoreState → Counters → Nes
+with_counters c ctr = record {
+  region = c.region;
+  clock = c.clock;
+  counters = ctr;
+  cpu = c.cpu;
+  ppu = c.ppu;
+  apu = c.apu;
+  cart = c.cart;
+  ram = c.ram;
+  bus = c.bus;
+  internal_bus = c.internal_bus;
+  ports = c.ports;
+  dma = c.dma;
+  reset_held = c.reset_held;
+}
+
+abbrev pub same_except_counters : Nes → Nes → Type 0
+same_except_counters a b = core_of a ≡ core_of b
+
+-- Hooks for the cycle-level counter-independence model.
+-- Every chip transition takes only `CoreState` components, never `Counters`.
+pub record CycleHooks : Type 0 where
+  pub step_core : CoreState → Input → Output → (CoreState × Output × ℕ × ℕ)
+
+-- `cycle_spec` factors through `step_core`, which never receives `Counters`.
+abbrev pub cycle_spec : CycleHooks → Nes → Input → Output → (Nes × Output)
+cycle_spec h nes input out =
+  let r = h.step_core (core_of nes) input out in
+  let c' = r.0 in
+  let out' = r.1 in
+  let df = r.2 in
+  let dv = r.3 in
+  let ctr' : Counters = record {
+    master = nes.counters.master + cpu_div nes.region;
+    cycles = nes.counters.cycles + 1;
+    frames = nes.counters.frames + df;
+    vblanks = nes.counters.vblanks + dv;
+  } in
+  (with_counters c' ctr', out')
