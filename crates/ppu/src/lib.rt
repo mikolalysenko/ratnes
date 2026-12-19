@@ -42,8 +42,9 @@ pub const PPUDATA_READ_DELAY_DOTS: u8 = 6;
 /// clock alignment.
 /// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 /// UNPINNED: consoles differ, so this belongs with the power-on parameters
-/// (docs/nondeterminism.md); 5 is the value AccuracyCoin's tests pass with.
-pub const MASK_RENDER_DELAY_DOTS: u8 = 5;
+/// (docs/nondeterminism.md); 2 is the smallest documented delay (5 only worked
+/// before the frame-counter IRQ fix while Sync_ToPreRenderDot324 ran 3 dots early).
+pub const MASK_RENDER_DELAY_DOTS: u8 = 2;
 
 /// Delay in dots before the second PPUADDR ($2006) write copies `t` to `v`
 /// while rendering is enabled.
@@ -133,6 +134,10 @@ pub struct Ppu {
     pub vblank: bool,
     pub sprite0_hit: bool,
     pub sprite_overflow: bool,
+    /// 1-dot pipeline latches before sprite flags become visible in $2002.
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+    pub sprite0_hit_pending: bool,
+    pub sprite_overflow_pending: bool,
     pub suppress_vbl: bool,
     pub suppress_nmi: bool,
     pub odd_frame: bool,
@@ -198,6 +203,8 @@ impl Ppu {
             vblank: false,
             sprite0_hit: false,
             sprite_overflow: false,
+            sprite0_hit_pending: false,
+            sprite_overflow_pending: false,
             suppress_vbl: false,
             suppress_nmi: false,
             odd_frame: false,
@@ -230,6 +237,8 @@ impl Ppu {
         self.odd_frame = false;
         self.odd_skip_latched = false;
         self.warming_up = self.warmup_enabled;
+        self.sprite0_hit_pending = false;
+        self.sprite_overflow_pending = false;
         self.suppress_vbl = false;
         self.suppress_nmi = false;
     }
@@ -258,6 +267,15 @@ impl Ppu {
         let dot = self.dot;
 
         registers::tick_decay(self);
+
+        if self.sprite0_hit_pending {
+            self.sprite0_hit = true;
+            self.sprite0_hit_pending = false;
+        }
+        if self.sprite_overflow_pending {
+            self.sprite_overflow = true;
+            self.sprite_overflow_pending = false;
+        }
 
         if self.v_copy_delay > 0 {
             self.v_copy_delay -= 1;
@@ -311,6 +329,8 @@ impl Ppu {
                 self.read_buffer = val;
                 self.bus_data = val;
                 self.ppudata_read_pending = 0;
+                timing::increment_x(self);
+                timing::increment_y(self);
             }
         }
     }
@@ -348,6 +368,19 @@ impl Ppu {
 
         if dot == 1 && rendering && self.oam_corrupt_pending {
             sprites::apply_oam_corruption(self);
+        }
+
+        if dot == 0 && rendering && self.ppudata_read_pending > 0 {
+            self.ppudata_read_pending -= 1;
+            if self.ppudata_read_pending == 0 {
+                let addr = self.v & 0x3FFF;
+                let fetch_addr = if addr >= 0x3F00 { addr & 0x2FFF } else { addr };
+                let val = cart.ppu_read(fetch_addr, &self.ciram);
+                self.read_buffer = val;
+                self.bus_data = val;
+                timing::increment_x(self);
+                timing::increment_y(self);
+            }
         }
 
         if dot >= 1 && dot <= 256 {
@@ -402,6 +435,8 @@ impl Ppu {
             self.vblank = false;
             self.sprite0_hit = false;
             self.sprite_overflow = false;
+            self.sprite0_hit_pending = false;
+            self.sprite_overflow_pending = false;
             self.suppress_vbl = false;
             self.suppress_nmi = false;
             if self.rendering_enabled() && self.oam_corrupt_pending {
@@ -419,6 +454,19 @@ impl Ppu {
         if !self.rendering_enabled() {
             return;
         }
+        if dot == 0 && self.ppudata_read_pending > 0 {
+            self.ppudata_read_pending -= 1;
+            if self.ppudata_read_pending == 0 {
+                let addr = self.v & 0x3FFF;
+                let fetch_addr = if addr >= 0x3F00 { addr & 0x2FFF } else { addr };
+                let val = cart.ppu_read(fetch_addr, &self.ciram);
+                self.read_buffer = val;
+                self.bus_data = val;
+                timing::increment_x(self);
+                timing::increment_y(self);
+            }
+        }
+
         if dot >= 1 && dot <= 256 {
             background::shift(self);
             background::fetch_step(self, dot, cart);
@@ -476,8 +524,9 @@ impl Ppu {
             if bg_pix != 0 && spr_pix != 0 && spr_zero && x < 255 {
                 let left_ok = x >= 8 || ((self.mask & 0x06) == 0x06);
                 if left_ok {
-                    // UNPINNED: pipeline may delay flag visibility by 1 dot on real 2C02.
-                    self.sprite0_hit = true;
+                    // 1-dot pipeline delay before visibility in $2002, pinned
+                    // by AccuracyCoin $2002 flag timing.
+                    self.sprite0_hit_pending = true;
                 }
             }
 
