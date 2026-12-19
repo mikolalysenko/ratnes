@@ -17,18 +17,20 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 
 - [x] A published 17,868-frame run replays from power-on to the ending (`tests/games_smb.py`).
 - [ ] Every behaviour of the machine that the game exercises during that run is pinned by a
-      hardware test that passes ([mario-coverage.md](mario-coverage.md), being written).
+      hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: what is
+      left is the exact timing of `$2002`'s flags and four constants marked `UNPINNED`.
 - [ ] AccuracyCoin passes whole: 139 of 147 today (#18).
 - [ ] No constant on the game's path is marked `UNPINNED`.
 - [x] Movies record and replay; a run's time is exact, from the master clock.
 - [ ] The time between two events (first Start press, the axe in 8-4) is a command, not a
       subtraction done by hand.
-- [ ] It can be watched and played (#12).
+- [x] It can be watched and played: `tools/play/play.py` (#12). No sound yet.
 
 Verified:
 
 - [ ] `cycle` is total: for every state and every input it returns and does not panic (#10).
-      In progress crate by crate.
+      The CPU, APU, cartridge and movie crates are proved; the PPU nearly; the console crate
+      that ties them together is in progress.
 - [ ] Equal state keys give equal futures, as a theorem and not only as a test.
 - [ ] `cycle` computes a written specification of the console (#11).
 
@@ -41,17 +43,38 @@ What the checked build gives every Rattle program: the executable that
 [the hosted job](../.github/workflows/check.yml) produces has no undefined behaviour. It may still
 panic, loop forever or emulate the console wrongly.
 
-Beyond that, one function so far, as a first check that handwritten contracts go through the
-hosted build:
+Beyond that, **totality**, crate by crate: every function of the crate returns and does not
+panic, for every input and every state that satisfies the type's invariants. The hosted job
+checks it on every push, and `tests/test_rules.py` keeps a crate from quietly losing it.
+[proving.md](proving.md) says how it is done.
+
+| Crate | What is total | Functions | Left `#[partial]` |
+|---|---|---:|---:|
+| `crates/cpu` | `pins`, `clock`, reset and power-on, the savestate codec: for every CPU state, bus byte and line level | 85 | 0 |
+| `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 91 | 0 |
+| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 69 | 0 |
+| `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 93 | 0 |
+| `crates/ppu` | The registers' decoding, timing, sprite evaluation and the codec | 81 | 17, which call the cartridge and waited for its proof; being removed |
+| `crates/nes`, `crates/search` | In progress | | |
+
+Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
+in the last cycle of an eight-cycle instruction.
+
+Some functional facts are proved as well, and more will follow as each crate gets a written
+specification (#11):
 
 | Function | Theorem |
 |---|---|
-| `nes::ram_index` | Returns for every address without panicking, and its result is the address modulo 2048, so it is always inside the console's RAM |
+| `nes::ram_index` | Its result is the address modulo 2048, so it is always inside the console's RAM |
+| `cart::ciram_index` | A nametable address lands inside the console's 2 KiB of nametable RAM, for every arrangement |
+| `Apu::read_status` | Bit 5 of the result is never set (on the console it is open bus) |
+| `Apu::levels` | Each channel's level is inside its DAC's range (15, or 127 for the DMC) |
+| `movie::time` | An elapsed time's remainder is a reduced fraction below one |
+| `Cpu` | The two fixed bits of the status register hold after power-on and after every flag update |
 
-The first real theorem planned is totality of `cycle`: for every ROM that `parse` accepts and
-every state reachable from `power_on`, one step returns and does not panic. After that, `cycle` is
-to be proved equal to a specification of the console written in AnTT
-([design](design.md#why-rattle-and-how-the-proofs-will-attach)). Neither exists yet.
+What is not proved yet: that `cycle` as a whole is total (the console crate is in progress),
+that equal state keys give equal futures, and that `cycle` computes a written specification of
+the console ([design](design.md#why-rattle-and-how-the-proofs-will-attach)).
 
 ## Tested
 

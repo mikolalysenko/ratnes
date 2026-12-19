@@ -51,7 +51,31 @@ def functions(path):
                 break
 
 
+# Crates whose every function is proved total by the hosted job, and how many
+# functions each may still exempt with `#[partial]`. A number here only ever
+# goes down; a crate is added when its proof is merged. See docs/proving.md.
+PROVED_TOTAL = {"cpu": 0, "apu": 0, "cart": 0, "movie": 0, "ppu": 17}
+
+
 class Rules(unittest.TestCase):
+    def test_proved_crates_stay_total(self):
+        for crate, allowed in sorted(PROVED_TOTAL.items()):
+            with self.subTest(crate=crate):
+                src = os.path.join(ROOT, "crates", crate, "src")
+                with open(os.path.join(src, "lib.rt")) as f:
+                    root = f.read()
+                self.assertRegex(root, r"(?m)^#!\[total\]", "%s lost #![total]" % crate)
+                partial = 0
+                for folder, _, names in os.walk(src):
+                    for name in names:
+                        if name.endswith(".rt"):
+                            with open(os.path.join(folder, name)) as f:
+                                partial += len(re.findall(r"(?m)^\s*#\[partial\]", f.read()))
+                self.assertLessEqual(partial, allowed, "%s has more #[partial] functions than recorded" % crate)
+                self.assertTrue(os.path.isfile(os.path.join(ROOT, "crates", crate, "proofs", "Lib.antt")))
+                build = open(os.path.join(ROOT, "crates", crate, "BUILD.bazel")).read()
+                self.assertNotIn("axioms", build, "%s uses axioms" % crate)
+
     def test_crate_roots_use_the_dialect(self):
         roots = [path for path in sources("crates") if path.endswith(os.path.join("src", "lib.rt"))]
         self.assertTrue(roots)
