@@ -1,0 +1,98 @@
+-- Formal specification of the 2A03 APU pulse channel.
+-- Reference: https://www.nesdev.org/wiki/APU_Pulse
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.apu.specs.Envelope use envelope_clock, envelope_output, envelope_power_on, envelope_restart, envelope_write_control
+from Rattle.apu.specs.Length use length_clock, length_is_active, length_load, length_power_on, length_set_halt
+from Rattle.apu.specs.Sweep use sweep_clock, sweep_is_muting, sweep_power_on, sweep_write
+from Rattle.apu.types use pulse-Pulse
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, not, ◌||◌
+from std.List use List, ◌∷◌, []
+from std.Option use none as None, some as Some
+
+-- 8-step duty cycle waveforms (4 duties x 8 steps), ordered forward to match
+-- hardware step order (0, 7, 6, 5, 4, 3, 2, 1).
+-- https://www.nesdev.org/wiki/APU_Pulse
+abbrev pub duty_table : List ℕ
+duty_table = [
+  0, 1, 0, 0, 0, 0, 0, 0,
+  0, 1, 1, 0, 0, 0, 0, 0,
+  0, 1, 1, 1, 1, 0, 0, 0,
+  1, 0, 0, 1, 1, 1, 1, 1
+]
+
+abbrev pub pulse_power_on : Bool → pulse-Pulse
+pulse_power_on ones_complement = record {
+  duty = 0;
+  duty_pos = 0;
+  timer_period = 0;
+  timer_counter = 0;
+  envelope = envelope_power_on;
+  sweep = sweep_power_on ones_complement;
+  length = length_power_on;
+}
+
+-- Writes register offset 0-3 ($4000-$4003 or $4004-$4007).
+-- https://www.nesdev.org/wiki/APU_Pulse
+abbrev pub pulse_write : pulse-Pulse → ℕ → ℕ → pulse-Pulse
+pulse_write p reg val =
+  cond (eqb reg 0)
+    (record p {
+      duty = bit_and (val / 2 ^ 6) 3;
+      length = length_set_halt p.length (not (eqb (bit_and val 32) 0));
+      envelope = envelope_write_control p.envelope val;
+    })
+    (cond (eqb reg 1)
+      (record p { sweep = sweep_write p.sweep val })
+      (cond (eqb reg 2)
+        (record p { timer_period = bit_or (bit_and p.timer_period 1792) val })
+        (cond (eqb reg 3)
+          (record p {
+            timer_period = bit_or (bit_and p.timer_period 255) ((bit_and val 7) * (2 ^ 8));
+            length = length_load p.length val;
+            duty_pos = 0;
+            envelope = envelope_restart p.envelope;
+          })
+          p)))
+
+-- Clocks the pulse timer once per APU cycle (every 2 CPU cycles).
+-- https://www.nesdev.org/wiki/APU_Pulse
+abbrev pub pulse_clock_timer : pulse-Pulse → pulse-Pulse
+pulse_clock_timer p =
+  cond (eqb p.timer_counter 0)
+    (record p {
+      timer_counter = p.timer_period;
+      duty_pos = (p.duty_pos + 1) % 8;
+    })
+    (record p { timer_counter = p.timer_counter - 1 })
+
+-- Quarter-frame clock (envelope).
+abbrev pub pulse_clock_quarter_frame : pulse-Pulse → pulse-Pulse
+pulse_clock_quarter_frame p = record p { envelope = envelope_clock p.envelope }
+
+-- Half-frame clock (length counter and sweep).
+-- https://www.nesdev.org/wiki/APU_Pulse
+abbrev pub pulse_clock_half_frame : pulse-Pulse → pulse-Pulse
+pulse_clock_half_frame p =
+  let sw = sweep_clock p.sweep p.timer_period in
+  record p {
+    length = length_clock p.length;
+    sweep = sw.0;
+    timer_period = elim sw.1 [
+      None ↦ p.timer_period
+    | Some new_period ↦ bit_and new_period 2047
+    ];
+  }
+
+-- Current DAC input level (0-15).
+-- https://www.nesdev.org/wiki/APU_Pulse
+abbrev pub pulse_output : pulse-Pulse → ℕ
+pulse_output p =
+  cond (not (length_is_active p.length) || sweep_is_muting p.sweep p.timer_period)
+    0
+    (let idx = bit_or (p.duty * 2 ^ 3) p.duty_pos in
+     cond (eqb (get_or duty_table idx 0) 0)
+       0
+       (envelope_output p.envelope))

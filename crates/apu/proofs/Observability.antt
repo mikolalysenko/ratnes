@@ -1,0 +1,143 @@
+-- Proof of CPU-observability non-interference for the 2A03 APU specification.
+--
+-- Shows that the unobservable fields of `Apu` (pulse duty/timers/envelopes/
+-- sweeps, triangle linear counter/control_flag/timer/step, noise pal/mode/
+-- period_index/timer/shift/envelope, and DMC output_level/shift_register/
+-- silence/sample_buffer payload byte) never affect:
+--   - `apu_irq`
+--   - `apu_dmc_request`
+--   - the byte returned by `apu_read_status`
+-- immediately or after any finite sequence of `ApuEvent` steps.
+
+from Prim.Native.Nat use ℕ, bit_and, ◌-◌
+from Rattle.apu.specs.Apu use apu_clock, apu_dmc_request, apu_dmc_supply, apu_irq, apu_read_status, apu_reset, apu_write, apu_write_status
+from Rattle.apu.specs.Dmc use dmc_clock_output_unit, dmc_clock_timer, dmc_rate_value, dmc_request, dmc_set_enabled, dmc_supply, dmc_write
+from Rattle.apu.specs.Observability use ApuEvent, DmcObsEq, EvClock, EvDmcSupply, EvReadStatus, EvReset, EvWrite, ObsEq, is_some, run_event, run_events
+from Rattle.apu.types use Apu, dmc-Dmc
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true
+from std.List use List, ◌∷◌, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none as None, some as Some
+from std.Path use refl, ◌≡◌
+
+-- Two options with the same `is_some` bit are either both `None` or both `Some`.
+option-same-shape :
+  {A : Type 0} (x y : Option A) →
+  is_some x ≡ is_some y →
+  ((x ≡ None) × (y ≡ None)) ⊎ ((u v : A) × (x ≡ Some u) × (y ≡ Some v))
+option-same-shape None None _ = inl (refl, refl)
+option-same-shape None (Some _) h = absurd (grind only (h))
+option-same-shape (Some _) None h = absurd (grind only (h))
+option-same-shape (Some u) (Some v) _ = inr (u, v, refl, refl)
+
+-- Immediate observations agree on `ObsEq` states.
+
+pub obseq-irq : {a b : Apu} → ObsEq a b → apu_irq a ≡ apu_irq b
+obseq-irq (_, _, _, _, _, _, (_, _, irq_flag, _, _, _, _, _, _, _, _, _), frame) =
+  grind only (irq_flag, frame)
+
+pub obseq-dmc-request : {a b : Apu} → ObsEq a b → apu_dmc_request a ≡ apu_dmc_request b
+obseq-dmc-request {a} {b} (_, _, _, _, _, _, dmc_eq, _) =
+  let (_, _, _, _, _, _, _, _, cur, rem, buf, _) = dmc_eq in
+  elim (option-same-shape a.dmc.sample_buffer b.dmc.sample_buffer buf) [
+    inl both_none ↦ grind only (cur, rem, both_none.0, both_none.1)
+  | inr both_some ↦ grind only (both_some.2, both_some.3)
+  ]
+
+pub obseq-read-status : {a b : Apu} → ObsEq a b → (apu_read_status a).1 ≡ (apu_read_status b).1
+obseq-read-status (_, _, p1, p2, tr, noi, (_, _, irq_flag, _, _, _, _, _, _, rem, _, _), frame) =
+  grind only (p1, p2, tr, noi, irq_flag, rem, frame)
+
+-- DMC-level preservation lemmas.
+
+obseq-dmc-rate : {a b : dmc-Dmc} → DmcObsEq a b → dmc_rate_value a ≡ dmc_rate_value b
+obseq-dmc-rate (pal, _, _, _, rate_idx, _, _, _, _, _, _, _) = grind only (pal, rate_idx)
+
+pub obseq-dmc-clock-output-unit : {a b : dmc-Dmc} → DmcObsEq a b → DmcObsEq (dmc_clock_output_unit a) (dmc_clock_output_unit b)
+obseq-dmc-clock-output-unit {a} {b} (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits) =
+  elim (option-same-shape a.sample_buffer b.sample_buffer buf) [
+    inl both_none ↦ grind only (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits, both_none.0, both_none.1)
+  | inr both_some ↦ grind only (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits, both_some.2, both_some.3)
+  ]
+
+pub obseq-dmc-clock-timer : {a b : dmc-Dmc} → DmcObsEq a b → DmcObsEq (dmc_clock_timer a) (dmc_clock_timer b)
+obseq-dmc-clock-timer {a} {b} d =
+  let (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits) = d in
+  let rate_eq = obseq-dmc-rate {a = a} {b = b} d in
+  let out_eq = obseq-dmc-clock-output-unit {a = a} {b = b} d in
+  grind only (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits, rate_eq, out_eq)
+
+pub obseq-dmc-supply : {a b : dmc-Dmc} (d1 d2 : ℕ) → DmcObsEq a b → DmcObsEq (dmc_supply a d1) (dmc_supply b d2)
+obseq-dmc-supply {a} {b} _ _ (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits) =
+  elim (option-same-shape a.sample_buffer b.sample_buffer buf) [
+    inl both_none ↦ grind only (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits, both_none.0, both_none.1)
+  | inr both_some ↦ grind only (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits, both_some.2, both_some.3)
+  ]
+
+pub obseq-dmc-set-enabled : {a b : dmc-Dmc} (en : Bool) → DmcObsEq a b → DmcObsEq (dmc_set_enabled a en) (dmc_set_enabled b en)
+obseq-dmc-set-enabled _ (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits) =
+  grind only (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits)
+
+pub obseq-dmc-write : {a b : dmc-Dmc} (reg val : ℕ) → DmcObsEq a b → DmcObsEq (dmc_write a reg val) (dmc_write b reg val)
+obseq-dmc-write _ _ (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits) =
+  grind only (pal, ie, ifl, lf, ri, tc, sa, sl, ca, rem, buf, bits)
+
+-- Whole-APU step preservation lemmas.
+
+pub obseq-clock : {a b : Apu} → ObsEq a b → ObsEq (apu_clock a) (apu_clock b)
+obseq-clock {a} {b} (pal, odd, p1, p2, tr, noi, dmc, frame) =
+  let dmc_next = obseq-dmc-clock-timer {a = a.dmc} {b = b.dmc} dmc in
+  grind only (pal, odd, p1, p2, tr, noi, dmc_next, frame)
+
+pub obseq-write-status : {a b : Apu} (val : ℕ) → ObsEq a b → ObsEq (apu_write_status a val) (apu_write_status b val)
+obseq-write-status {a} {b} val (pal, odd, p1, p2, tr, noi, dmc, frame) =
+  let dmc_next = obseq-dmc-set-enabled {a = a.dmc} {b = b.dmc} (not (eqb (bit_and val 16) 0)) dmc in
+  grind only (pal, odd, p1, p2, tr, noi, dmc_next, frame)
+
+pub obseq-write : {a b : Apu} (addr val : ℕ) → ObsEq a b → ObsEq (apu_write a addr val) (apu_write b addr val)
+obseq-write {a} {b} addr val h =
+  let (pal, odd, p1, p2, tr, noi, dmc, frame) = h in
+  let dmc_w = obseq-dmc-write {a = a.dmc} {b = b.dmc} (addr - 16400) val dmc in
+  let ws = obseq-write-status {a = a} {b = b} val h in
+  grind only (pal, odd, p1, p2, tr, noi, dmc, frame, dmc_w, ws)
+
+pub obseq-read-status-step : {a b : Apu} → ObsEq a b → ObsEq (apu_read_status a).0 (apu_read_status b).0
+obseq-read-status-step (pal, odd, p1, p2, tr, noi, dmc, frame) =
+  grind only (pal, odd, p1, p2, tr, noi, dmc, frame)
+
+pub obseq-dmc-supply-apu : {a b : Apu} (d1 d2 : ℕ) → ObsEq a b → ObsEq (apu_dmc_supply a d1) (apu_dmc_supply b d2)
+obseq-dmc-supply-apu {a} {b} d1 d2 (pal, odd, p1, p2, tr, noi, dmc, frame) =
+  (pal, odd, p1, p2, tr, noi, obseq-dmc-supply {a = a.dmc} {b = b.dmc} d1 d2 dmc, frame)
+
+pub obseq-reset : {a b : Apu} → ObsEq a b → ObsEq (apu_reset a) (apu_reset b)
+obseq-reset {a} {b} h =
+  let cleared = obseq-write-status {a = a} {b = b} 0 h in
+  let (pal, odd, p1, p2, tr, noi, dmc, frame) = cleared in
+  grind only (pal, odd, p1, p2, tr, noi, dmc, frame)
+
+-- Single event and arbitrary finite event-sequence theorems.
+
+pub obseq-run-event : {a b : Apu} (ev : ApuEvent) → ObsEq a b → ObsEq (run_event a ev) (run_event b ev)
+obseq-run-event {a} {b} EvClock h = obseq-clock {a = a} {b = b} h
+obseq-run-event {a} {b} (EvWrite addr val) h = obseq-write {a = a} {b = b} addr val h
+obseq-run-event {a} {b} EvReadStatus h = obseq-read-status-step {a = a} {b = b} h
+obseq-run-event {a} {b} (EvDmcSupply byte) h = obseq-dmc-supply-apu {a = a} {b = b} byte byte h
+obseq-run-event {a} {b} EvReset h = obseq-reset {a = a} {b = b} h
+
+pub obseq-run-events : {a b : Apu} (events : List ApuEvent) → ObsEq a b → ObsEq (run_events a events) (run_events b events)
+obseq-run-events [] h = h
+obseq-run-events {a} {b} (ev ∷ rest) h =
+  obseq-run-events {a = run_event a ev} {b = run_event b ev} rest (obseq-run-event {a = a} {b = b} ev h)
+
+pub obseq-after-events :
+  {a b : Apu} (events : List ApuEvent) →
+  ObsEq a b →
+  (apu_irq (run_events a events) ≡ apu_irq (run_events b events))
+  × (apu_dmc_request (run_events a events) ≡ apu_dmc_request (run_events b events))
+  × ((apu_read_status (run_events a events)).1 ≡ (apu_read_status (run_events b events)).1)
+obseq-after-events {a} {b} events h =
+  let eq = obseq-run-events {a = a} {b = b} events h in
+  (obseq-irq {a = run_events a events} {b = run_events b events} eq,
+   obseq-dmc-request {a = run_events a events} {b = run_events b events} eq,
+   obseq-read-status {a = run_events a events} {b = run_events b events} eq)

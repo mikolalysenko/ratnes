@@ -1,0 +1,169 @@
+-- Formal specification of the 2A03 APU Delta Modulation Channel (DMC).
+-- Reference: https://www.nesdev.org/wiki/APU_DMC
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.apu.types use dmc-Dmc
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, ◌∷◌, []
+from std.Option use Option, none as None, some as Some
+
+-- NTSC and PAL DMC rate periods in CPU cycles, indexed by bits 3-0 of $4010.
+-- https://www.nesdev.org/wiki/APU_DMC
+abbrev pub dmc_rate_ntsc : List ℕ
+dmc_rate_ntsc = [ 428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54 ]
+
+abbrev pub dmc_rate_pal : List ℕ
+dmc_rate_pal = [ 398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118, 98, 78, 66, 50 ]
+
+abbrev pub dmc_power_on : Bool → dmc-Dmc
+dmc_power_on pal = record {
+  pal = pal;
+  irq_enable = false;
+  irq_flag = false;
+  loop_flag = false;
+  rate_index = 0;
+  timer_counter = 1;
+  output_level = 0;
+  sample_address = 49152;
+  sample_length = 1;
+  current_address = 49152;
+  bytes_remaining = 0;
+  sample_buffer = None;
+  shift_register = 0;
+  bits_remaining = 8;
+  silence = true;
+}
+
+abbrev pub dmc_rate_value : dmc-Dmc → ℕ
+dmc_rate_value d =
+  let idx = bit_and d.rate_index 15 in
+  cond d.pal (get_or dmc_rate_pal idx 0) (get_or dmc_rate_ntsc idx 0)
+
+-- Writes register offset 0-3 ($4010-$4013).
+-- https://www.nesdev.org/wiki/APU_DMC
+abbrev pub dmc_write : dmc-Dmc → ℕ → ℕ → dmc-Dmc
+dmc_write d reg val =
+  cond (eqb reg 0)
+    (let irq_en = not (eqb (bit_and val 128) 0) in
+     record d {
+       irq_enable = irq_en;
+       irq_flag = cond irq_en d.irq_flag false;
+       loop_flag = not (eqb (bit_and val 64) 0);
+       rate_index = bit_and val 15;
+     })
+    (cond (eqb reg 1)
+      (record d { output_level = bit_and val 127 })
+      (cond (eqb reg 2)
+        (record d { sample_address = (49152 + val * 64) % (2 ^ 16) })
+        (cond (eqb reg 3)
+          (record d { sample_length = (val * 16 + 1) % (2 ^ 16) })
+          d)))
+
+-- Called on every write to $4015. Always clears DMC IRQ flag; clears
+-- bytes_remaining when disabled, or restarts the sample when enabled and idle.
+-- https://www.nesdev.org/wiki/APU#Status_($4015)
+abbrev pub dmc_set_enabled : dmc-Dmc → Bool → dmc-Dmc
+dmc_set_enabled d enabled =
+  cond enabled
+    (cond (eqb d.bytes_remaining 0)
+      (record d {
+        irq_flag = false;
+        current_address = d.sample_address;
+        bytes_remaining = d.sample_length;
+      })
+      (record d { irq_flag = false }))
+    (record d { irq_flag = false; bytes_remaining = 0 })
+
+abbrev pub dmc_is_active : dmc-Dmc → Bool
+dmc_is_active d = ltb 0 d.bytes_remaining
+
+-- Address the console should fetch for the sample buffer, if any.
+-- https://www.nesdev.org/wiki/APU_DMC
+abbrev pub dmc_request : dmc-Dmc → Option ℕ
+dmc_request d =
+  elim d.sample_buffer [
+    Some _ ↦ None
+  | None ↦ cond (ltb 0 d.bytes_remaining) (Some d.current_address) None
+  ]
+
+-- Supplies the fetched sample byte to the memory reader.
+-- https://www.nesdev.org/wiki/APU_DMC
+abbrev pub dmc_supply : dmc-Dmc → ℕ → dmc-Dmc
+dmc_supply d val =
+  elim d.sample_buffer [
+    Some _ ↦ d
+  | None ↦
+      cond (eqb d.bytes_remaining 0)
+        d
+        (let next_addr =
+           cond (eqb d.current_address 65535)
+             32768
+             ((d.current_address + 1) % (2 ^ 16)) in
+         let next_rem = d.bytes_remaining - 1 in
+         cond (eqb next_rem 0)
+           (cond d.loop_flag
+             (record d {
+               sample_buffer = Some val;
+               current_address = d.sample_address;
+               bytes_remaining = d.sample_length;
+             })
+             (record d {
+               sample_buffer = Some val;
+               current_address = next_addr;
+               bytes_remaining = 0;
+               irq_flag = cond d.irq_enable true d.irq_flag;
+             }))
+           (record d {
+             sample_buffer = Some val;
+             current_address = next_addr;
+             bytes_remaining = next_rem;
+           }))
+  ]
+
+-- Steps the DMC output unit once per rate period.
+-- https://www.nesdev.org/wiki/APU_DMC
+abbrev pub dmc_clock_output_unit : dmc-Dmc → dmc-Dmc
+dmc_clock_output_unit d =
+  let next_level =
+    cond d.silence
+      d.output_level
+      (cond (not (eqb (bit_and d.shift_register 1) 0))
+        (cond (leb d.output_level 125) (d.output_level + 2) d.output_level)
+        (cond (leb 2 d.output_level) (d.output_level - 2) d.output_level)) in
+  let shifted = d.shift_register / 2 in
+  let next_bits = cond (ltb 0 d.bits_remaining) (d.bits_remaining - 1) d.bits_remaining in
+  cond (eqb next_bits 0)
+    (elim d.sample_buffer [
+      Some byte ↦ record d {
+        output_level = next_level;
+        shift_register = byte;
+        bits_remaining = 8;
+        sample_buffer = None;
+        silence = false;
+      }
+    | None ↦ record d {
+        output_level = next_level;
+        shift_register = shifted;
+        bits_remaining = 8;
+        silence = true;
+      }
+    ])
+    (record d {
+      output_level = next_level;
+      shift_register = shifted;
+      bits_remaining = next_bits;
+    })
+
+-- Clocks the DMC timer every CPU cycle.
+-- https://www.nesdev.org/wiki/APU_DMC
+abbrev pub dmc_clock_timer : dmc-Dmc → dmc-Dmc
+dmc_clock_timer d =
+  cond (eqb d.timer_counter 0)
+    (let stepped = dmc_clock_output_unit d in
+     record stepped { timer_counter = dmc_rate_value d - 1 })
+    (record d { timer_counter = d.timer_counter - 1 })
+
+abbrev pub dmc_output : dmc-Dmc → ℕ
+dmc_output d = d.output_level
