@@ -103,6 +103,22 @@ Chips talk through values, the way the hardware talks through pins:
   `cart.cpu_clock()` once per CPU cycle and `cart.irq()`. A board is a variant of one enum, never a
   trait object.
 
+## What search needs
+
+The long-term use of this project is to search for optimal runs of games and to prove claims about
+them, not only to replay runs that people found. That is a search over input sequences, and it is
+why the rules above are strict:
+
+- **Fork.** A state is copied millions of times. The ROM never changes, so it must be shared and
+  not copied with the state, and the mutable part should stay small and flat.
+- **Identity.** Two states that are equal must hash equal, so that a search can merge them. Output
+  buffers, counters that only the host reads, and anything else that does not feed back into
+  `cycle` must stay out of the state or be excluded from its identity.
+- **Speed without output.** Search runs with no picture and no sound. Producing them must cost
+  nothing when nobody asks.
+- **One semantics.** Search steps the same `cycle` that the hardware tests pin. A faster path is
+  only allowed as a function proved equal to it.
+
 ## Why Rattle, and how the proofs will attach
 
 Rattle code is checked against contracts written in AnTT. The plan has three layers, in order:
