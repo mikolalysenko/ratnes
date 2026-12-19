@@ -1,0 +1,132 @@
+# Design
+
+ratnes is two things at once: an emulator you can run, and a definition of what the console does
+that tools and proofs can reason about. Every decision below follows from wanting the second
+without giving up the first.
+
+Read [properties.md](properties.md) for what is and isn't claimed. This file says how the machine
+is modelled and where each part lives.
+
+## The machine is a transition system
+
+```
+power_on : Rom × PowerOn → Nes
+cycle    : Nes × Input → Nes × Output
+```
+
+- **`Nes` is plain data.** Registers, latches, counters, RAM and the cartridge's memory, in structs,
+  fixed arrays and byte vectors. No pointers between parts, no callbacks, no host handles, no
+  clocks other than its own counters. A savestate is this value, written out. Two machines are
+  equal when these values are equal.
+- **`cycle` is a function.** It does no IO and reads nothing but its arguments. The same ROM,
+  power-on parameters and inputs always give the same states and outputs, bit for bit. Movies,
+  replay verification, state hashing, rewind and speedrun timing all rest on this and on nothing
+  else.
+- **`Input` is what the outside world does during one cycle**: the buttons held on each controller
+  and the reset line. A movie is a sequence of inputs. Frame-based formats hold the buttons
+  constant across a frame, which is a special case.
+- **`Output` is what leaves the machine**: one palette index and emphasis bits for each visible dot,
+  and the five DAC input levels of the sound channels on each CPU cycle. Output is never read back,
+  so it is not part of the state. Turning it into RGB or PCM (palettes, NTSC decoding, filters,
+  resampling) is presentation and lives in the host program, outside the semantics.
+
+### One step is one CPU cycle
+
+The 6502 performs exactly one bus access, a read or a write, on every cycle, including the "dummy"
+accesses that a simpler emulator skips. Those accesses are visible: they clear flags in the PPU and
+APU, clock mapper counters and are repeated when DMA halts the CPU. So the unit of the semantics is
+the CPU cycle, and the CPU is an explicit state machine that is stepped one cycle at a time. It is
+not an interpreter that runs a whole instruction and calls back into the bus.
+
+Within one cycle the other chips advance on the master clock, in a fixed order:
+
+1. Decide who drives the bus: the CPU, or the DMA unit if it has halted the CPU.
+2. Advance the master clock to the point where the access takes effect, running each PPU dot that
+   falls due.
+3. Perform the access. Reads see the PPU and APU as they are at that moment.
+4. Advance the master clock to the end of the cycle, running the remaining PPU dots.
+5. Clock the APU and the cartridge (M2).
+6. Sample the interrupt lines and RDY, and step the CPU with the byte that was on the data bus.
+
+The master clock divides differently by region (NTSC 12:4, PAL 16:5, Dendy 15:5 for CPU:PPU), so
+PAL's 3.2 dots per cycle is ordinary integer arithmetic on the master count. The offsets in steps 2
+and 4, and the CPU/PPU alignment at power-on, are named constants in `crates/nes/src/clock.rt`, each
+with the test that pins it.
+
+Coarser steps are derived, never primitive: `run_frame` is `cycle` until the PPU finishes a frame,
+and an instruction step is `cycle` until the next opcode fetch.
+
+### Nothing is random; everything unknown is a parameter
+
+Real consoles differ from each other and from one power-on to the next. Each such difference is a
+field of `PowerOn`, with a documented default, never a hidden constant and never host randomness:
+
+- the contents of RAM at power-on,
+- the alignment of the CPU and PPU clock dividers,
+- the "magic" constants of the unstable opcodes,
+- anything else that hardware leaves to analog effects, as we meet it.
+
+A claim about a game then says plainly what it quantifies over: "for every power-on RAM state", or
+"for the default one". [nondeterminism.md](nondeterminism.md) lists the parameters.
+
+### Open bus is state
+
+Reading an address that nothing drives returns the last value left on the data bus. The CPU data
+bus latch and the PPU's register latch are fields of the state and are updated on every access.
+
+## Crates
+
+Each crate is small enough to check quickly (about a thousand lines), has no IO, and depends only on
+the ones listed.
+
+| Crate | What it models | Depends on |
+|---|---|---|
+| `crates/cart` | ROM image formats (iNES, NES 2.0) and the cartridge boards (mappers): PRG/CHR banking, cartridge RAM, mirroring, IRQ counters | |
+| `crates/cpu` | The 6502 core of the 2A03, one bus cycle at a time, all 256 opcodes | |
+| `crates/ppu` | The 2C02 picture unit and its relatives, one dot at a time | `cart` |
+| `crates/apu` | The 2A03's sound channels, frame counter and DMC | |
+| `crates/nes` | The console: clocks, bus decoding, open bus, RAM, DMA, controller ports, and `cycle` | all of the above |
+| `crates/movie` | Input movies (our format and FM2) and time arithmetic | |
+| `src/` | The `ratnes` program: files, the command line, traces, pictures, sound | `nes`, `movie` |
+
+Chips talk through values, the way the hardware talks through pins:
+
+- **CPU.** `cpu.pins()` is the access it wants this cycle (address, data, read or write).
+  `cpu.clock(data, lines)` completes the cycle with the byte on the bus and the levels of IRQ, NMI,
+  RDY and RESET. The CPU never sees memory.
+- **PPU.** `ppu.tick(cart, video)` runs one dot. `ppu.read(reg, cart)` and `ppu.write(reg, data,
+  cart)` are the CPU's eight registers. `ppu.nmi()` is the level of its NMI output.
+- **APU.** `apu.clock()` runs one CPU cycle. `apu.read_status()` and `apu.write(addr, data)` are its
+  registers. `apu.irq()` is its interrupt output, `apu.dmc_request()` asks the console for a sample
+  byte, and `apu.levels()` is what the DACs see.
+- **Cartridge.** `cart.cpu_read`, `cart.cpu_write`, `cart.ppu_read`, `cart.ppu_write`, plus
+  `cart.cpu_clock()` once per CPU cycle and `cart.irq()`. A board is a variant of one enum, never a
+  trait object.
+
+## Why Rattle, and how the proofs will attach
+
+Rattle code is checked against contracts written in AnTT. The plan has three layers, in order:
+
+1. **Now: the Rust dialect, tested.** Every file starts with `#![dialect(Rust)]`, so a bad index or
+   an overflow aborts instead of corrupting memory, and the checked build proves the program memory
+   safe. Hardware behaviour is pinned by test ROMs and per-cycle CPU traces
+   ([properties.md](properties.md)).
+2. **Next: totality.** `cycle` never panics and always returns, for every state that `power_on` and
+   `cycle` can produce and every ROM that `parse` accepts. This is the first theorem worth having: it
+   says the semantics is defined everywhere.
+3. **Then: a specification.** The same transition function written in AnTT under `specs/`, with
+   `cycle` proved to compute it. Statements about games ("this address is never executed", "this
+   state is unreachable under these inputs") are then statements about that function.
+
+The code is shaped for this from the start: small functions, plain `match` arms, `for` loops,
+explicit `wrapping_*` arithmetic, enums instead of `dyn`, and no closures that capture `&mut`.
+
+## The host program
+
+`ratnes` runs headless. It reads a ROM and an optional movie, steps the machine, and writes what was
+asked for: a CPU trace, frame hashes, pictures, sound, a savestate, timing. An interactive front end
+is a separate process that feeds inputs and shows frames over a pipe, since the verified program
+cannot link a windowing library.
+
+Time is always counted, never measured: a run's length is its master clock count divided by the
+crystal frequency, exactly.
