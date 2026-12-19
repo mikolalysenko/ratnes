@@ -1,0 +1,154 @@
+//! MMC1 / SxROM (iNES mapper 1): serial 5-bit shift register controlling
+//! mirroring, PRG banking (32 KiB or 16 KiB fixed/switchable), CHR banking
+//! (8 KiB or two 4 KiB banks), and PRG RAM enable.
+//!
+//! https://www.nesdev.org/wiki/MMC1
+#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram};
+
+const PRG_32K: usize = 32768;
+const PRG_16K: usize = 16384;
+const CHR_8K: usize = 8192;
+const CHR_4K: usize = 4096;
+
+pub struct Mmc1 {
+    pub shift: u8,
+    /// Number of bits currently shifted into `shift` (0..4).
+    pub count: u8,
+    /// $8000-$9FFF: CPPMM (CHR mode, PRG mode, mirroring).
+    /// Power-on default 0x0C fixes the last PRG bank at $C000-$FFFF.
+    /// UNPINNED: power-on control register varies across early MMC1 revisions.
+    pub control: u8,
+    /// $A000-$BFFF: CHR bank 0.
+    pub chr_bank0: u8,
+    /// $C000-$DFFF: CHR bank 1.
+    pub chr_bank1: u8,
+    /// $E000-$FFFF: PRG bank (bits 3..0) and PRG RAM disable (bit 4, MMC1B/C).
+    pub prg_bank: u8,
+    /// CPU cycle counter incremented by `cpu_clock()`.
+    pub cycle: u64,
+    /// Cycle of the most recent write to $8000-$FFFF.
+    pub last_write_cycle: u64,
+    pub has_written: bool,
+}
+
+impl Mmc1 {
+    pub fn new() -> Mmc1 {
+        Mmc1 {
+            shift: 0,
+            count: 0,
+            control: 0x0C,
+            chr_bank0: 0,
+            chr_bank1: 0,
+            prg_bank: 0,
+            cycle: 0,
+            last_write_cycle: 0,
+            has_written: false,
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement {
+        match self.control & 0x03 {
+            0 => Arrangement::SingleLower,
+            1 => Arrangement::SingleUpper,
+            2 => Arrangement::Vertical,
+            _ => Arrangement::Horizontal,
+        }
+    }
+
+    /// On MMC1B/C, bit 4 of the PRG bank register disables PRG RAM.
+    /// UNPINNED: MMC1A ignores bit 4 and keeps PRG RAM always enabled.
+    fn prg_ram_enabled(&self) -> bool {
+        (self.prg_bank & 0x10) == 0
+    }
+
+    pub fn cpu_clock(&mut self) {
+        self.cycle = self.cycle.wrapping_add(1);
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8> {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                return None;
+            }
+            let prg_mode = (self.control >> 2) & 0x03;
+            let bank_reg = (self.prg_bank & 0x0F) as usize;
+            let at = if prg_mode <= 1 {
+                bank_offset(prg.len(), PRG_32K, bank_reg >> 1, addr)
+            } else if prg_mode == 2 {
+                let bank = if addr < 0xC000 { 0 } else { bank_reg };
+                bank_offset(prg.len(), PRG_16K, bank, addr)
+            } else {
+                let bank = if addr < 0xC000 {
+                    bank_reg
+                } else {
+                    last_bank(prg.len(), PRG_16K)
+                };
+                bank_offset(prg.len(), PRG_16K, bank, addr)
+            };
+            Some(prg[at])
+        } else if addr >= 0x6000 && self.prg_ram_enabled() {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8) {
+        if addr >= 0x8000 {
+            // MMC1 ignores bit 0 shifts on consecutive CPU write cycles (such as
+            // the second write of a 6502 RMW instruction), while bit 7 reset always
+            // takes effect.
+            // https://www.nesdev.org/wiki/MMC1#Load_register
+            let consecutive = self.has_written && self.cycle.wrapping_sub(self.last_write_cycle) <= 1;
+            self.last_write_cycle = self.cycle;
+            self.has_written = true;
+
+            if (data & 0x80) != 0 {
+                self.shift = 0;
+                self.count = 0;
+                self.control |= 0x0C;
+                return;
+            }
+            if consecutive {
+                return;
+            }
+
+            let next = (self.shift >> 1) | ((data & 0x01) << 4);
+            if self.count == 4 {
+                self.shift = 0;
+                self.count = 0;
+                match (addr >> 13) & 0x03 {
+                    0 => self.control = next & 0x1F,
+                    1 => self.chr_bank0 = next & 0x1F,
+                    2 => self.chr_bank1 = next & 0x1F,
+                    _ => self.prg_bank = next & 0x1F,
+                }
+            } else {
+                self.shift = next;
+                self.count += 1;
+            }
+        } else if addr >= 0x6000 && self.prg_ram_enabled() {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8 {
+        if (self.control & 0x10) == 0 {
+            read_chr(chr, chr_ram, CHR_8K, (self.chr_bank0 & 0x1E) as usize >> 1, addr)
+        } else {
+            let bank = if addr < 0x1000 { self.chr_bank0 } else { self.chr_bank1 };
+            read_chr(chr, chr_ram, CHR_4K, (bank & 0x1F) as usize, addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8) {
+        if (self.control & 0x10) == 0 {
+            write_chr(chr, chr_ram, CHR_8K, (self.chr_bank0 & 0x1E) as usize >> 1, addr, data);
+        } else {
+            let bank = if addr < 0x1000 { self.chr_bank0 } else { self.chr_bank1 };
+            write_chr(chr, chr_ram, CHR_4K, (bank & 0x1F) as usize, addr, data);
+        }
+    }
+}

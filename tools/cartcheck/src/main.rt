@@ -1,14 +1,254 @@
-//! cartcheck: drives a cartridge alone, one bus access per line of input.
+//! cartcheck: drives a cartridge alone, one command per line on standard input.
 //!
-//! Placeholder: prints its name and exits. tests/test_cart.py drives it.
+//! Usage: `cartcheck ROM`
+//!
+//! Protocol:
+//! Reads one command per line from stdin (ASCII whitespace-separated tokens;
+//! blank lines and lines starting with `#` are ignored). Prints one line to
+//! stdout for each command that produces a result. Addresses and byte values
+//! are hexadecimal (optional `0x`/`0X`/`$` prefix); cycle counts are decimal.
+//!
+//! Commands:
+//! - `r ADDR`        Read CPU address `ADDR` (0..FFFF); prints `XX` or `--` (open bus).
+//! - `w ADDR DATA`   Write byte `DATA` (0..FF) to CPU address `ADDR` (0..FFFF).
+//! - `pr ADDR`       Read PPU address `ADDR` (0..3FFF); prints `XX`.
+//! - `pw ADDR DATA`  Write byte `DATA` (0..FF) to PPU address `ADDR` (0..3FFF).
+//! - `pa ADDR`       Set PPU address bus to `ADDR` (0..3FFF) via `ppu_addr`.
+//! - `clk N`         Call `cpu_clock` `N` times (decimal, max 1000000 per line).
+//! - `irq`           Print `1` if the cartridge IRQ line is active, else `0`.
+//!
+//! Malformed lines and non-UTF-8 input print `err` to stdout and are skipped
+//! without panicking. Holds 2 KiB of console nametable RAM (`ciram`) for PPU
+//! reads and writes.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use std::io::{self, Write};
+use cart::{Cart, CartError, RomError};
+use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
+const MAX_CLOCK_STEP: u64 = 1_000_000;
+
+fn say_err(text: &str) {
+    let _ = io::stderr().write_all(text.as_bytes());
+}
+
+fn say_out(text: &str) {
+    let _ = io::stdout().write_all(text.as_bytes());
+}
+
+fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+/// Splits a raw line into up to 4 whitespace-separated byte slices without
+/// requiring UTF-8.
+fn tokenize<'a>(line: &'a [u8]) -> ([&'a [u8]; 4], usize) {
+    let empty: &'a [u8] = &[];
+    let mut parts = [empty; 4];
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < line.len() {
+        while i < line.len() && is_space(line[i]) {
+            i += 1;
+        }
+        if i >= line.len() {
+            break;
+        }
+        if count == 0 && line[i] == b'#' {
+            return (parts, 0);
+        }
+        let start = i;
+        while i < line.len() && !is_space(line[i]) {
+            i += 1;
+        }
+        if count < 4 {
+            parts[count] = &line[start..i];
+            count += 1;
+        } else {
+            return (parts, 5);
+        }
+    }
+    (parts, count)
+}
+
+fn parse_number(raw: &[u8], radix: u64) -> Option<u64> {
+    let mut digits = raw;
+    if radix == 16 {
+        if digits.len() >= 2 && digits[0] == b'0' && (digits[1] == b'x' || digits[1] == b'X') {
+            digits = &digits[2..];
+        } else if !digits.is_empty() && digits[0] == b'$' {
+            digits = &digits[1..];
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for b in digits.iter() {
+        let byte = *b;
+        let digit = if byte >= b'0' && byte <= b'9' {
+            (byte - b'0') as u64
+        } else if byte >= b'a' && byte <= b'f' {
+            (byte - b'a') as u64 + 10
+        } else if byte >= b'A' && byte <= b'F' {
+            (byte - b'A') as u64 + 10
+        } else {
+            return None;
+        };
+        if digit >= radix || value > (u64::MAX - digit) / radix {
+            return None;
+        }
+        value = value * radix + digit;
+    }
+    Some(value)
+}
+
+fn parse_u16(raw: &[u8]) -> Option<u16> {
+    match parse_number(raw, 16) {
+        Some(v) => {
+            if v <= 0xFFFF {
+                Some(v as u16)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+fn parse_u8(raw: &[u8]) -> Option<u8> {
+    match parse_number(raw, 16) {
+        Some(v) => {
+            if v <= 0xFF {
+                Some(v as u8)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+fn run_line(line: &[u8], cart: &mut Cart, ciram: &mut [u8; 2048]) {
+    let (parts, count) = tokenize(line);
+    if count == 0 {
+        return;
+    }
+    let cmd = parts[0];
+    if cmd == b"r" && count == 2 {
+        match parse_u16(parts[1]) {
+            Some(addr) => match cart.cpu_read(addr) {
+                Some(byte) => say_out(&format!("{:02X}\n", byte)),
+                None => say_out("--\n"),
+            },
+            None => say_out("err\n"),
+        }
+    } else if cmd == b"w" && count == 3 {
+        match (parse_u16(parts[1]), parse_u8(parts[2])) {
+            (Some(addr), Some(data)) => cart.cpu_write(addr, data),
+            _ => say_out("err\n"),
+        }
+    } else if cmd == b"pr" && count == 2 {
+        match parse_u16(parts[1]) {
+            Some(addr) => {
+                let byte = cart.ppu_read(addr, ciram);
+                say_out(&format!("{:02X}\n", byte));
+            }
+            None => say_out("err\n"),
+        }
+    } else if cmd == b"pw" && count == 3 {
+        match (parse_u16(parts[1]), parse_u8(parts[2])) {
+            (Some(addr), Some(data)) => cart.ppu_write(addr, data, ciram),
+            _ => say_out("err\n"),
+        }
+    } else if cmd == b"pa" && count == 2 {
+        match parse_u16(parts[1]) {
+            Some(addr) => cart.ppu_addr(addr),
+            None => say_out("err\n"),
+        }
+    } else if cmd == b"clk" && count == 2 {
+        match parse_number(parts[1], 10) {
+            Some(n) => {
+                if n <= MAX_CLOCK_STEP {
+                    let mut i: u64 = 0;
+                    while i < n {
+                        cart.cpu_clock();
+                        i += 1;
+                    }
+                } else {
+                    say_out("err\n");
+                }
+            }
+            None => say_out("err\n"),
+        }
+    } else if cmd == b"irq" && count == 1 {
+        if cart.irq() {
+            say_out("1\n");
+        } else {
+            say_out("0\n");
+        }
+    } else {
+        say_out("err\n");
+    }
+}
+
+fn rom_err_text(err: RomError) -> &'static str {
+    match err {
+        RomError::HeaderTooShort => "cartcheck: ROM header too short\n",
+        RomError::NotInes => "cartcheck: not an iNES or NES 2.0 ROM\n",
+        RomError::Truncated => "cartcheck: ROM image truncated\n",
+        RomError::NoPrg => "cartcheck: ROM image has no PRG ROM\n",
+        RomError::SizeOverflow => "cartcheck: ROM size overflows\n",
+        RomError::InvalidRamSize => "cartcheck: invalid NES 2.0 RAM shift count\n",
+    }
+}
+
 fn main() -> ExitCode {
-    let _ = cart::parse(&[]);
-    let _ = io::stdout().write_all(b"cartcheck\n");
+    let mut args = std::env::args().skip(1);
+    let path = match args.next() {
+        Some(p) => p,
+        None => {
+            say_err("usage: cartcheck ROM\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.next().is_some() {
+        say_err("usage: cartcheck ROM\n");
+        return ExitCode::FAILURE;
+    }
+    let image = match std::fs::read(&path) {
+        Ok(data) => data,
+        Err(_) => {
+            say_err("cartcheck: cannot read ROM image\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rom = match cart::parse(&image) {
+        Ok(rom) => rom,
+        Err(err) => {
+            say_err(rom_err_text(err));
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut cart = match Cart::new(rom) {
+        Ok(cart) => cart,
+        Err(CartError::UnsupportedMapper(m)) => {
+            say_err(&format!("cartcheck: unsupported mapper {}\n", m));
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut ciram = [0u8; 2048];
+    let stdin = io::stdin();
+    let mut lock = stdin.lock();
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        line.clear();
+        match lock.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => run_line(&line, &mut cart, &mut ciram),
+            Err(_) => return ExitCode::FAILURE,
+        }
+    }
     ExitCode::SUCCESS
 }

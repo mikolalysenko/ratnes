@@ -4,8 +4,11 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+pub mod board;
 pub mod ines;
 
+pub use board::Arrangement;
+pub use board::mmc3::Mmc3Revision;
 pub use ines::parse;
 
 /// The television system a cartridge, and so the console running it, is built for.
@@ -31,17 +34,22 @@ pub struct Header {
     pub submapper: u8,
     pub mirroring: Mirroring,
     pub battery: bool,
+    pub trainer: bool,
     pub region: Region,
-    /// Bytes of volatile and battery-backed PRG RAM, and of CHR RAM.
+    /// Bytes of volatile and battery-backed PRG RAM, and volatile and
+    /// battery-backed CHR RAM.
     pub prg_ram: usize,
     pub prg_nvram: usize,
     pub chr_ram: usize,
+    pub chr_nvram: usize,
     pub nes2: bool,
 }
 
 /// A ROM image. Nothing ever writes to it once it is parsed.
 pub struct Rom {
     pub header: Header,
+    /// Optional 512-byte trainer loaded at $7000 in PRG RAM.
+    pub trainer: Vec<u8>,
     pub prg: Vec<u8>,
     pub chr: Vec<u8>,
 }
@@ -49,12 +57,18 @@ pub struct Rom {
 /// Why an image was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RomError {
+    /// Fewer than 16 bytes.
+    HeaderTooShort,
     /// It doesn't start with "NES\x1A".
     NotInes,
     /// It is shorter than its header says.
     Truncated,
     /// It has no PRG ROM.
     NoPrg,
+    /// A NES 2.0 exponent-multiplier size or offset overflowed `usize`.
+    SizeOverflow,
+    /// A NES 2.0 RAM shift count used the reserved value 15.
+    InvalidRamSize,
 }
 
 /// Why a cartridge could not be built from an image.
@@ -67,6 +81,16 @@ pub enum CartError {
 pub enum Board {
     /// Mapper 0: no banking. 16 or 32 KiB of PRG ROM, 8 KiB of CHR.
     Nrom,
+    /// Mapper 1: MMC1 (SxROM).
+    Mmc1(board::mmc1::Mmc1),
+    /// Mapper 2: UxROM.
+    Uxrom(board::uxrom::Uxrom),
+    /// Mapper 3: CNROM.
+    Cnrom(board::cnrom::Cnrom),
+    /// Mapper 4: MMC3 (TxROM).
+    Mmc3(board::mmc3::Mmc3),
+    /// Mapper 7: AxROM.
+    Axrom(board::axrom::Axrom),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -75,46 +99,65 @@ pub struct Cart {
     pub board: Board,
     pub prg_ram: Vec<u8>,
     pub chr_ram: Vec<u8>,
+    /// Cartridge-side 4 KiB nametable RAM, allocated only for four-screen boards.
+    pub vram: Vec<u8>,
 }
 
 impl Cart {
     pub fn new(rom: Rom) -> Result<Cart, CartError> {
         let board = match rom.header.mapper {
             0 => Board::Nrom,
+            1 => Board::Mmc1(board::mmc1::Mmc1::new()),
+            2 => Board::Uxrom(board::uxrom::Uxrom::new(rom.header.submapper)),
+            3 => Board::Cnrom(board::cnrom::Cnrom::new(rom.header.submapper)),
+            4 => Board::Mmc3(board::mmc3::Mmc3::new()),
+            7 => Board::Axrom(board::axrom::Axrom::new(rom.header.submapper)),
             other => return Err(CartError::UnsupportedMapper(other)),
         };
-        let prg_ram = vec![0u8; rom.header.prg_ram + rom.header.prg_nvram];
-        let chr_ram = vec![0u8; rom.header.chr_ram];
-        Ok(Cart { rom, board, prg_ram, chr_ram })
+        let mut prg_ram_total = rom.header.prg_ram.saturating_add(rom.header.prg_nvram);
+        // A 512-byte trainer loads at $7000-$71FF (offset 0x1000..0x1200 in PRG RAM).
+        // If a header declares a trainer with less than 0x1200 bytes of PRG RAM,
+        // back it with 8 KiB so the trainer is always loaded without panicking.
+        if !rom.trainer.is_empty() && prg_ram_total < 0x1200 {
+            prg_ram_total = 8192;
+        }
+        let mut prg_ram = vec![0u8; prg_ram_total];
+        for i in 0..rom.trainer.len() {
+            if 0x1000 + i < prg_ram.len() {
+                prg_ram[0x1000 + i] = rom.trainer[i];
+            }
+        }
+        let chr_ram = vec![0u8; rom.header.chr_ram.saturating_add(rom.header.chr_nvram)];
+        let vram = if rom.header.mirroring == Mirroring::FourScreen {
+            vec![0u8; 4096]
+        } else {
+            Vec::new()
+        };
+        Ok(Cart { rom, board, prg_ram, chr_ram, vram })
     }
 
     /// The CPU reads `addr` ($4020-$FFFF). `None` means that the board drives
     /// nothing there, so the console sees open bus.
     pub fn cpu_read(&mut self, addr: u16) -> Option<u8> {
-        match self.board {
-            Board::Nrom => {
-                if addr >= 0x8000 {
-                    let at = (addr as usize - 0x8000) % self.rom.prg.len();
-                    Some(self.rom.prg[at])
-                } else if addr >= 0x6000 && !self.prg_ram.is_empty() {
-                    let at = (addr as usize - 0x6000) % self.prg_ram.len();
-                    Some(self.prg_ram[at])
-                } else {
-                    None
-                }
-            }
+        match &self.board {
+            Board::Nrom => board::nrom::cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc1(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Uxrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Cnrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc3(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Axrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
         }
     }
 
     /// The CPU writes `data` to `addr` ($4020-$FFFF).
     pub fn cpu_write(&mut self, addr: u16, data: u8) {
-        match self.board {
-            Board::Nrom => {
-                if addr >= 0x6000 && addr < 0x8000 && !self.prg_ram.is_empty() {
-                    let at = (addr as usize - 0x6000) % self.prg_ram.len();
-                    self.prg_ram[at] = data;
-                }
-            }
+        match &mut self.board {
+            Board::Nrom => board::nrom::cpu_write(&mut self.prg_ram, addr, data),
+            Board::Mmc1(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Uxrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Cnrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Mmc3(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Axrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
         }
     }
 
@@ -122,51 +165,82 @@ impl Cart {
     /// which the board decides how to map.
     pub fn ppu_read(&mut self, addr: u16, ciram: &[u8; 2048]) -> u8 {
         let addr = addr & 0x3FFF;
+        self.ppu_addr(addr);
         if addr < 0x2000 {
-            if self.rom.chr.is_empty() {
-                self.chr_ram[addr as usize % self.chr_ram.len()]
-            } else {
-                self.rom.chr[addr as usize % self.rom.chr.len()]
+            match &self.board {
+                Board::Mmc1(b) => b.ppu_read_chr(&self.rom.chr, &self.chr_ram, addr),
+                Board::Cnrom(b) => {
+                    board::read_chr(&self.rom.chr, &self.chr_ram, 8192, b.bank as usize, addr)
+                }
+                Board::Mmc3(b) => b.ppu_read_chr(&self.rom.chr, &self.chr_ram, addr),
+                _ => board::read_chr(&self.rom.chr, &self.chr_ram, 8192, 0, addr),
             }
+        } else if self.rom.header.mirroring == Mirroring::FourScreen && self.vram.len() >= 4096 {
+            self.vram[(addr as usize) & 0x0FFF]
         } else {
-            ciram[self.nametable(addr)]
+            ciram[board::ciram_index(self.arrangement(), addr)]
         }
     }
 
     /// The PPU writes `data` to `addr` ($0000-$3EFF).
     pub fn ppu_write(&mut self, addr: u16, data: u8, ciram: &mut [u8; 2048]) {
         let addr = addr & 0x3FFF;
+        self.ppu_addr(addr);
         if addr < 0x2000 {
-            if self.rom.chr.is_empty() {
-                let at = addr as usize % self.chr_ram.len();
-                self.chr_ram[at] = data;
+            match &self.board {
+                Board::Mmc1(b) => b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data),
+                Board::Cnrom(b) => {
+                    board::write_chr(&self.rom.chr, &mut self.chr_ram, 8192, b.bank as usize, addr, data)
+                }
+                Board::Mmc3(b) => b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data),
+                _ => board::write_chr(&self.rom.chr, &mut self.chr_ram, 8192, 0, addr, data),
             }
+        } else if self.rom.header.mirroring == Mirroring::FourScreen && self.vram.len() >= 4096 {
+            self.vram[(addr as usize) & 0x0FFF] = data;
         } else {
-            ciram[self.nametable(addr)] = data;
+            ciram[board::ciram_index(self.arrangement(), addr)] = data;
         }
     }
 
     /// The PPU's address bus now holds `addr`, with no read or write. Boards that
     /// watch address lines, such as MMC3 on A12, need every change.
-    pub fn ppu_addr(&mut self, _addr: u16) {}
+    pub fn ppu_addr(&mut self, addr: u16) {
+        if let Board::Mmc3(b) = &mut self.board {
+            b.ppu_addr(addr);
+        }
+    }
 
     /// Called once per CPU cycle, for boards that count M2.
-    pub fn cpu_clock(&mut self) {}
+    pub fn cpu_clock(&mut self) {
+        match &mut self.board {
+            Board::Mmc1(b) => b.cpu_clock(),
+            Board::Mmc3(b) => b.cpu_clock(),
+            _ => {}
+        }
+    }
 
     /// Whether the board is pulling the IRQ line low.
     pub fn irq(&self) -> bool {
-        false
+        match &self.board {
+            Board::Mmc3(b) => b.irq(),
+            _ => false,
+        }
     }
 
-    /// Where a nametable address ($2000-$3EFF) lands in the console's RAM.
-    fn nametable(&self, addr: u16) -> usize {
-        let addr = addr as usize & 0x0FFF;
-        match self.rom.header.mirroring {
-            Mirroring::Horizontal => ((addr >> 1) & 0x400) | (addr & 0x3FF),
-            Mirroring::Vertical => addr & 0x7FF,
-            // A four-screen board carries its own RAM. Until one is supported,
-            // this folds it onto the console's.
-            Mirroring::FourScreen => addr & 0x7FF,
+    /// The board's current nametable arrangement.
+    pub fn arrangement(&self) -> Arrangement {
+        if self.rom.header.mirroring == Mirroring::FourScreen {
+            return Arrangement::FourScreen;
+        }
+        match &self.board {
+            Board::Mmc1(b) => b.arrangement(),
+            Board::Mmc3(b) => b.arrangement(),
+            Board::Axrom(b) => b.arrangement(),
+            _ => match self.rom.header.mirroring {
+                Mirroring::Horizontal => Arrangement::Horizontal,
+                Mirroring::Vertical => Arrangement::Vertical,
+                Mirroring::FourScreen => Arrangement::FourScreen,
+            },
         }
     }
 }
