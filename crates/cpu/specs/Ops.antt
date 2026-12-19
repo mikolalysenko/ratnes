@@ -1,0 +1,271 @@
+-- Layer 1: Mathematical semantics of the 6502's arithmetic, logic, shift,
+-- compare, register, flag, and branch operations (Ricoh 2A03, no decimal mode).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/Status_flags
+-- - https://www.nesdev.org/wiki/Instruction_reference
+-- - https://www.nesdev.org/obelisk-6502-guide/reference.html
+-- - https://www.nesdev.org/6502_cpu.txt
+--
+-- Decimal mode (D flag) is absent on the NES 2A03: D can be set, cleared,
+-- pushed, and pulled, but ADC and SBC always operate in binary.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RattleIntegers.Integer use difference, ltb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+
+-- Status register bit masks (P = NVUBDIZC).
+-- https://www.nesdev.org/wiki/Status_flags
+abbrev pub FLAG_C : ℕ
+FLAG_C = 1
+
+abbrev pub FLAG_Z : ℕ
+FLAG_Z = 2
+
+abbrev pub FLAG_I : ℕ
+FLAG_I = 4
+
+abbrev pub FLAG_D : ℕ
+FLAG_D = 8
+
+abbrev pub FLAG_B : ℕ
+FLAG_B = 16
+
+abbrev pub FLAG_U : ℕ
+FLAG_U = 32
+
+abbrev pub FLAG_V : ℕ
+FLAG_V = 64
+
+abbrev pub FLAG_N : ℕ
+FLAG_N = 128
+
+-- Small arithmetic helpers over bytes (values in 0..255).
+
+abbrev pub bool_to_nat : Bool → ℕ
+bool_to_nat b = cond b 1 0
+
+abbrev pub is_zero : ℕ → Bool
+is_zero v = eqb (v % 256) 0
+
+-- Bit 7 of a byte: whether its unsigned value mod 256 is in 128..255.
+abbrev pub is_neg : ℕ → Bool
+is_neg v = leb 128 (v % 256)
+
+-- Extract a single power-of-two flag bit from status register P.
+abbrev pub flag_bit : ℕ → ℕ → Bool
+flag_bit p mask = eqb ((p / mask) % 2) 1
+
+abbrev pub flag_c : ℕ → Bool
+flag_c p = flag_bit p FLAG_C
+
+abbrev pub flag_z : ℕ → Bool
+flag_z p = flag_bit p FLAG_Z
+
+abbrev pub flag_i : ℕ → Bool
+flag_i p = flag_bit p FLAG_I
+
+abbrev pub flag_d : ℕ → Bool
+flag_d p = flag_bit p FLAG_D
+
+abbrev pub flag_v : ℕ → Bool
+flag_v p = flag_bit p FLAG_V
+
+abbrev pub flag_n : ℕ → Bool
+flag_n p = flag_bit p FLAG_N
+
+-- Set or clear the bits in `mask` (for mask < 256).
+abbrev pub with_flag : ℕ → ℕ → Bool → ℕ
+with_flag p mask on = cond on (bit_or p mask) (bit_and p (255 - mask))
+
+-- Normalize a status register stored internally: bit 5 (U) set, bit 4 (B) clear.
+abbrev pub norm_p : ℕ → ℕ
+norm_p p = with_flag (with_flag p FLAG_U true) FLAG_B false
+
+-- Update Z and N flags from an 8-bit result value.
+abbrev pub set_nz_p : ℕ → ℕ → ℕ
+set_nz_p p v = with_flag (with_flag p FLAG_Z (is_zero v)) FLAG_N (is_neg v)
+
+-- Two's-complement interpretation of a byte: 0..127 -> 0..127, 128..255 -> -128..-1.
+abbrev pub signed8 : ℕ → ℤ
+signed8 b = cond (ltb b 128) (pos b) (difference b 256)
+
+-- Whether a mathematical integer lies outside signed 8-bit range [-128, 127].
+abbrev pub overflows_s8 : ℤ → Bool
+overflows_s8 s = ltb_ℤ s (negsuc 127) || ltb_ℤ (pos 127) s
+
+-- 8-bit wrapping increment and decrement.
+abbrev pub wrap8_add : ℕ → ℕ → ℕ
+wrap8_add a b = (a + b) % 256
+
+abbrev pub wrap8_sub : ℕ → ℕ → ℕ
+wrap8_sub a b = (a + 256 - (b % 256)) % 256
+
+-- ---------------------------------------------------------------------------
+-- ADC: Add with Carry
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#ADC
+-- Result = (A + M + C) mod 256
+-- C      = (A + M + C >= 256)
+-- V      = signed8(A) + signed8(M) + C outside [-128, 127]
+-- Z, N   = from Result
+-- ---------------------------------------------------------------------------
+
+abbrev pub adc_value : ℕ → ℕ → Bool → ℕ
+adc_value a m c = (a + m + bool_to_nat c) % 256
+
+abbrev pub adc_carry : ℕ → ℕ → Bool → Bool
+adc_carry a m c = leb 256 (a + m + bool_to_nat c)
+
+abbrev pub adc_overflow : ℕ → ℕ → Bool → Bool
+adc_overflow a m c = overflows_s8 (signed8 a +ℤ signed8 m +ℤ pos (bool_to_nat c))
+
+abbrev pub adc_p : ℕ → ℕ → ℕ → Bool → ℕ
+adc_p p a m c =
+    set_nz_p
+        (with_flag (with_flag p FLAG_C (adc_carry a m c)) FLAG_V (adc_overflow a m c))
+        (adc_value a m c)
+
+-- ---------------------------------------------------------------------------
+-- SBC: Subtract with Carry (borrow = 1 - C)
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#SBC
+-- Result = (A - M - (1 - C)) mod 256
+-- C      = (A >= M + (1 - C))   (set iff no borrow occurred)
+-- V      = signed8(A) - signed8(M) - (1 - C) outside [-128, 127]
+-- Z, N   = from Result
+-- ---------------------------------------------------------------------------
+
+abbrev pub sbc_value : ℕ → ℕ → Bool → ℕ
+sbc_value a m c = (a + 256 - (m % 256) - (1 - bool_to_nat c)) % 256
+
+abbrev pub sbc_carry : ℕ → ℕ → Bool → Bool
+sbc_carry a m c = leb (m + (1 - bool_to_nat c)) a
+
+abbrev pub sbc_overflow : ℕ → ℕ → Bool → Bool
+sbc_overflow a m c = overflows_s8 (signed8 a -ℤ signed8 m -ℤ pos (1 - bool_to_nat c))
+
+abbrev pub sbc_p : ℕ → ℕ → ℕ → Bool → ℕ
+sbc_p p a m c =
+    set_nz_p
+        (with_flag (with_flag p FLAG_C (sbc_carry a m c)) FLAG_V (sbc_overflow a m c))
+        (sbc_value a m c)
+
+-- ---------------------------------------------------------------------------
+-- Logical operations: ORA, AND, EOR
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#ORA
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#AND
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#EOR
+-- ---------------------------------------------------------------------------
+
+abbrev pub ora_value : ℕ → ℕ → ℕ
+ora_value a m = bit_or a m
+
+abbrev pub and_value : ℕ → ℕ → ℕ
+and_value a m = bit_and a m
+
+abbrev pub eor_value : ℕ → ℕ → ℕ
+eor_value a m = bit_xor a m
+
+-- ---------------------------------------------------------------------------
+-- Comparisons: CMP, CPX, CPY
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#CMP
+-- C = (reg >= M), Z = (reg == M), N = bit 7 of (reg - M mod 256)
+-- ---------------------------------------------------------------------------
+
+abbrev pub cmp_value : ℕ → ℕ → ℕ
+cmp_value reg m = wrap8_sub reg m
+
+abbrev pub cmp_carry : ℕ → ℕ → Bool
+cmp_carry reg m = leb m reg
+
+abbrev pub cmp_p : ℕ → ℕ → ℕ → ℕ
+cmp_p p reg m = set_nz_p (with_flag p FLAG_C (cmp_carry reg m)) (cmp_value reg m)
+
+-- ---------------------------------------------------------------------------
+-- BIT: Bit test
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#BIT
+-- Z = ((A & M) == 0), V = bit 6 of M, N = bit 7 of M
+-- ---------------------------------------------------------------------------
+
+abbrev pub bit_z : ℕ → ℕ → Bool
+bit_z a m = eqb (bit_and a m) 0
+
+abbrev pub bit_v : ℕ → Bool
+bit_v m = flag_bit m FLAG_V
+
+abbrev pub bit_n : ℕ → Bool
+bit_n m = flag_bit m FLAG_N
+
+abbrev pub bit_p : ℕ → ℕ → ℕ → ℕ
+bit_p p a m =
+    with_flag (with_flag (with_flag p FLAG_Z (bit_z a m)) FLAG_V (bit_v m)) FLAG_N (bit_n m)
+
+-- ---------------------------------------------------------------------------
+-- Shifts and rotates: ASL, LSR, ROL, ROR
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#ASL
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#LSR
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#ROL
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#ROR
+-- ---------------------------------------------------------------------------
+
+abbrev pub asl_value : ℕ → ℕ
+asl_value m = (m * 2) % 256
+
+abbrev pub asl_carry : ℕ → Bool
+asl_carry m = leb 128 m
+
+abbrev pub asl_p : ℕ → ℕ → ℕ
+asl_p p m = set_nz_p (with_flag p FLAG_C (asl_carry m)) (asl_value m)
+
+abbrev pub lsr_value : ℕ → ℕ
+lsr_value m = m / 2
+
+abbrev pub lsr_carry : ℕ → Bool
+lsr_carry m = eqb (m % 2) 1
+
+abbrev pub lsr_p : ℕ → ℕ → ℕ
+lsr_p p m = set_nz_p (with_flag p FLAG_C (lsr_carry m)) (lsr_value m)
+
+abbrev pub rol_value : ℕ → Bool → ℕ
+rol_value m c = (m * 2 + bool_to_nat c) % 256
+
+abbrev pub rol_carry : ℕ → Bool
+rol_carry m = leb 128 m
+
+abbrev pub rol_p : ℕ → ℕ → Bool → ℕ
+rol_p p m c = set_nz_p (with_flag p FLAG_C (rol_carry m)) (rol_value m c)
+
+abbrev pub ror_value : ℕ → Bool → ℕ
+ror_value m c = m / 2 + bool_to_nat c * 128
+
+abbrev pub ror_carry : ℕ → Bool
+ror_carry m = eqb (m % 2) 1
+
+abbrev pub ror_p : ℕ → ℕ → Bool → ℕ
+ror_p p m c = set_nz_p (with_flag p FLAG_C (ror_carry m)) (ror_value m c)
+
+-- ---------------------------------------------------------------------------
+-- Increment and decrement: INC, DEC, INX, INY, DEX, DEY
+-- ---------------------------------------------------------------------------
+
+abbrev pub inc_value : ℕ → ℕ
+inc_value m = wrap8_add m 1
+
+abbrev pub dec_value : ℕ → ℕ
+dec_value m = wrap8_sub m 1
+
+-- ---------------------------------------------------------------------------
+-- Branch conditions
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html#BPL
+-- ---------------------------------------------------------------------------
+
+abbrev pub branch_cond : ℕ → ℕ → Bool
+branch_cond op p =
+    cond (eqb op 62) (not (flag_n p))
+    (cond (eqb op 63) (flag_n p)
+    (cond (eqb op 64) (not (flag_v p))
+    (cond (eqb op 65) (flag_v p)
+    (cond (eqb op 66) (not (flag_c p))
+    (cond (eqb op 67) (flag_c p)
+    (cond (eqb op 68) (not (flag_z p))
+    (cond (eqb op 69) (flag_z p) false)))))))

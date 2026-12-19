@@ -1,0 +1,229 @@
+-- Layer 3: Cycle-by-cycle bus-access semantics for the NMOS 6502 (Ricoh 2A03).
+--
+-- Every cycle performs exactly one bus access: either a read of an address
+-- or a write of a byte to an address (including dummy reads and dummy writes).
+--
+-- Sources:
+-- - https://www.nesdev.org/6502_cpu.txt
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+-- - https://www.nesdev.org/wiki/CPU_power_up_state
+-- - https://www.nesdev.org/wiki/Errata
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, branch_cond, with_flag
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, OPhp, Op, OStx, Regs, State,
+    abs_addr, abx_addr, aby_addr, apply_rmw, branch_page_crossed, branch_tag,
+    branch_target, decode_official, hi8, is_rmw, is_store, izx_addr, izx_ptr,
+    izy_addr, izy_base, jmp_ind_target, lo8, page_crossed, pull_s, push_s,
+    stack_addr, store_byte, u16_of, wrap16_add, zp_addr, zpx_addr, zpy_addr
+
+-- One bus cycle's access.
+pub data BusOp : Type 0 where
+  Read : ℕ → BusOp
+  Write : ℕ → ℕ → BusOp
+
+-- Uncorrected indexed effective address (low byte wrapped, high byte not yet incremented).
+abbrev unfixed_addr : ℕ → ℕ → ℕ
+unfixed_addr base idx = u16_of ((lo8 base + idx) % 256) (hi8 base)
+
+-- Tail of a memory access trace for R / W / RMW after effective address is formed.
+abbrev access_tail : State → Op → ℕ → List BusOp
+access_tail st op eff =
+    cond (is_store op)
+        (Write eff (store_byte st.regs op) ∷ [])
+        (cond (is_rmw op)
+            (let old_val = st.mem eff in
+             let new_val = (apply_rmw st.regs op old_val).1 in
+             Read eff ∷ Write eff old_val ∷ Write eff new_val ∷ [])
+            (Read eff ∷ []))
+
+-- Bus trace for a decoded official instruction starting at `st.regs.pc`.
+abbrev pub trace_instr : State → Instr → List BusOp
+trace_instr st instr =
+    let r = st.regs in
+    let m = st.mem in
+    let pc0 = r.pc in
+    let pc1 = wrap16_add pc0 1 in
+    let pc2 = wrap16_add pc0 2 in
+    let b1 = m pc1 in
+    let b2 = m pc2 in
+    elim instr.mode [
+      -- 2 cycles: fetch opcode, dummy read pc+1
+      | MImp ↦ Read pc0 ∷ Read pc1 ∷ []
+      | MAcc ↦ Read pc0 ∷ Read pc1 ∷ []
+      | MImm ↦ Read pc0 ∷ Read pc1 ∷ []
+
+      -- Zero page: 3 (R/W) or 5 (RMW) cycles
+      | MZp ↦ Read pc0 ∷ Read pc1 ∷ access_tail st instr.op (zp_addr b1)
+
+      -- Zero page indexed: 4 (R/W) or 6 (RMW) cycles (includes dummy read of unindexed zp)
+      | MZpx ↦
+          Read pc0 ∷ Read pc1 ∷ Read (zp_addr b1)
+            ∷ access_tail st instr.op (zpx_addr b1 r.x)
+      | MZpy ↦
+          Read pc0 ∷ Read pc1 ∷ Read (zp_addr b1)
+            ∷ access_tail st instr.op (zpy_addr b1 r.y)
+
+      -- Absolute: 4 (R/W) or 6 (RMW) cycles
+      | MAbs ↦ Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ access_tail st instr.op (abs_addr b1 b2)
+
+      -- Absolute indexed:
+      --   R:   4 cycles (no page cross) or 5 cycles (page cross dummy read)
+      --   W:   5 cycles (always dummy read at uncorrected high byte)
+      --   RMW: 7 cycles (always dummy read at uncorrected high byte + dummy write)
+      | MAbx ↦
+          let base = abs_addr b1 b2 in
+          let eff = abx_addr b1 b2 r.x in
+          let unfixed = unfixed_addr base r.x in
+          let tail = access_tail st instr.op eff in
+          let need_dummy = cond (is_store instr.op) true
+              (cond (is_rmw instr.op) true (page_crossed base r.x)) in
+          Read pc0 ∷ Read pc1 ∷ Read pc2
+            ∷ cond need_dummy (Read unfixed ∷ tail) tail
+      | MAby ↦
+          let base = abs_addr b1 b2 in
+          let eff = aby_addr b1 b2 r.y in
+          let unfixed = unfixed_addr base r.y in
+          let tail = access_tail st instr.op eff in
+          let need_dummy = cond (is_store instr.op) true
+              (cond (is_rmw instr.op) true (page_crossed base r.y)) in
+          Read pc0 ∷ Read pc1 ∷ Read pc2
+            ∷ cond need_dummy (Read unfixed ∷ tail) tail
+
+      -- Indexed indirect (ind, X): 6 (R/W) or 8 (RMW) cycles
+      | MIzx ↦
+          let ptr = izx_ptr b1 r.x in
+          let eff = izx_addr m b1 r.x in
+          Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+            ∷ access_tail st instr.op eff
+
+      -- Indirect indexed (ind), Y:
+      --   R:   5 cycles (no page cross) or 6 cycles (page cross dummy read)
+      --   W:   6 cycles (always dummy read at uncorrected high byte)
+      --   RMW: 8 cycles (always dummy read at uncorrected high byte + dummy write)
+      | MIzy ↦
+          let base = izy_base m b1 in
+          let eff = izy_addr m b1 r.y in
+          let unfixed = unfixed_addr base r.y in
+          let tail = access_tail st instr.op eff in
+          let need_dummy = cond (is_store instr.op) true
+              (cond (is_rmw instr.op) true (page_crossed base r.y)) in
+          Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256)
+            ∷ cond need_dummy (Read unfixed ∷ tail) tail
+
+      -- Relative branch: 2 (not taken), 3 (taken same page), 4 (taken page cross)
+      | MRel ↦
+          let taken = branch_cond (branch_tag instr.op) r.p in
+          let target = branch_target pc2 b1 in
+          let crossed = branch_page_crossed pc2 b1 in
+          let unfixed = u16_of (lo8 target) (hi8 pc2) in
+          cond taken
+              (cond crossed
+                  (Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ [])
+                  (Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ []))
+              (Read pc0 ∷ Read pc1 ∷ [])
+
+      -- JMP absolute: 3 cycles
+      | MJmpAbs ↦ Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ []
+
+      -- JMP indirect: 5 cycles (high byte wraps within pointer's page)
+      | MJmpInd ↦
+          let p0 = u16_of b1 b2 in
+          let p1 = u16_of ((b1 + 1) % 256) b2 in
+          Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read p0 ∷ Read p1 ∷ []
+
+      -- JSR: 6 cycles
+      | MJsr ↦
+          Read pc0 ∷ Read pc1 ∷ Read (stack_addr r.s)
+            ∷ Write (stack_addr r.s) (hi8 pc2)
+            ∷ Write (stack_addr (push_s r.s)) (lo8 pc2)
+            ∷ Read pc2 ∷ []
+
+      -- RTS: 6 cycles
+      | MRts ↦
+          let s1 = pull_s r.s in
+          let s2 = pull_s s1 in
+          let ret = u16_of (m (stack_addr s1)) (m (stack_addr s2)) in
+          Read pc0 ∷ Read pc1 ∷ Read (stack_addr r.s)
+            ∷ Read (stack_addr s1) ∷ Read (stack_addr s2) ∷ Read ret ∷ []
+
+      -- RTI: 6 cycles
+      | MRti ↦
+          let s1 = pull_s r.s in
+          let s2 = pull_s s1 in
+          let s3 = pull_s s2 in
+          Read pc0 ∷ Read pc1 ∷ Read (stack_addr r.s)
+            ∷ Read (stack_addr s1) ∷ Read (stack_addr s2) ∷ Read (stack_addr s3) ∷ []
+
+      -- PHA / PHP: 3 cycles
+      | MPush ↦
+          let val : ℕ = elim instr.op [
+            | OPhp ↦ with_flag (with_flag r.p FLAG_U true) FLAG_B true
+            | _ ↦ r.a
+          ] in
+          Read pc0 ∷ Read pc1 ∷ Write (stack_addr r.s) val ∷ []
+
+      -- PLA / PLP: 4 cycles
+      | MPull ↦
+          Read pc0 ∷ Read pc1 ∷ Read (stack_addr r.s) ∷ Read (stack_addr (pull_s r.s)) ∷ []
+
+      -- BRK: 7 cycles (pushes PC+2 and P with B=1, U=1; reads $FFFE/$FFFF)
+      | MBrk ↦
+          let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B true in
+          Read pc0 ∷ Read pc1
+            ∷ Write (stack_addr r.s) (hi8 pc2)
+            ∷ Write (stack_addr (push_s r.s)) (lo8 pc2)
+            ∷ Write (stack_addr (push_s (push_s r.s))) p_push
+            ∷ Read 65534 ∷ Read 65535 ∷ []
+    ]
+
+-- Bus trace for fetching and executing one official instruction.
+abbrev pub trace_official : State → Option (List BusOp)
+trace_official st =
+    elim (decode_official (st.mem st.regs.pc)) [
+      | some instr ↦ some (trace_instr st instr)
+      | none ↦ none
+    ]
+
+-- Number of cycles taken by a decoded official instruction.
+abbrev pub cycles_instr : State → Instr → ℕ
+cycles_instr st instr = length (trace_instr st instr)
+
+-- ---------------------------------------------------------------------------
+-- Interrupt and RESET bus traces (7 cycles each)
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+-- ---------------------------------------------------------------------------
+
+abbrev pub trace_irq : Regs → List BusOp
+trace_irq r =
+    let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    Read r.pc ∷ Read r.pc
+      ∷ Write (stack_addr r.s) (hi8 r.pc)
+      ∷ Write (stack_addr (push_s r.s)) (lo8 r.pc)
+      ∷ Write (stack_addr (push_s (push_s r.s))) p_push
+      ∷ Read 65534 ∷ Read 65535 ∷ []
+
+abbrev pub trace_nmi : Regs → List BusOp
+trace_nmi r =
+    let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    Read r.pc ∷ Read r.pc
+      ∷ Write (stack_addr r.s) (hi8 r.pc)
+      ∷ Write (stack_addr (push_s r.s)) (lo8 r.pc)
+      ∷ Write (stack_addr (push_s (push_s r.s))) p_push
+      ∷ Read 65530 ∷ Read 65531 ∷ []
+
+abbrev pub trace_reset : Regs → List BusOp
+trace_reset r =
+    Read r.pc ∷ Read r.pc
+      ∷ Read (stack_addr r.s)
+      ∷ Read (stack_addr (push_s r.s))
+      ∷ Read (stack_addr (push_s (push_s r.s)))
+      ∷ Read 65532 ∷ Read 65533 ∷ []

@@ -1,0 +1,727 @@
+-- Layer 2: Instruction-level semantics for all 151 official NMOS 6502 opcodes
+-- (Ricoh 2A03, binary mode only).
+--
+-- Built directly on Layer 1 (`specs.Ops`).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/CPU
+-- - https://www.nesdev.org/wiki/Instruction_reference
+-- - https://www.nesdev.org/obelisk-6502-guide/reference.html
+-- - https://www.nesdev.org/6502_cpu.txt
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RattleIntegers.Integer use modulo, pos, ◌+ℤ◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from Rattle.cpu.specs.Ops use
+    FLAG_B, FLAG_C, FLAG_D, FLAG_I, FLAG_U, FLAG_V,
+    adc_p, adc_value, and_value, asl_p, asl_value, bit_p, branch_cond,
+    cmp_p, dec_value, eor_value, flag_c, inc_value, lsr_p, lsr_value,
+    norm_p, ora_value, rol_p, rol_value, ror_p, ror_value, sbc_p, sbc_value,
+    set_nz_p, signed8, with_flag
+
+-- Architectural register state of the 6502.
+pub record Regs : Type 0 where
+  pub a : ℕ
+  pub x : ℕ
+  pub y : ℕ
+  pub s : ℕ
+  pub p : ℕ
+  pub pc : ℕ
+
+-- Byte-addressed memory (64 KiB address space, values in 0..255).
+abbrev pub Mem : Type 0
+Mem = ℕ → ℕ
+
+abbrev pub mem_write : Mem → ℕ → ℕ → Mem
+mem_write mem addr val = λ a. cond (eqb a addr) (val % 256) (mem a)
+
+-- Combined architectural machine state.
+pub record State : Type 0 where
+  pub regs : Regs
+  pub mem : Mem
+
+-- ---------------------------------------------------------------------------
+-- 16-bit address arithmetic and addressing modes
+-- https://www.nesdev.org/wiki/CPU_addressing_modes
+-- ---------------------------------------------------------------------------
+
+abbrev pub u16_of : ℕ → ℕ → ℕ
+u16_of lo hi = (lo % 256) + 256 * (hi % 256)
+
+abbrev pub lo8 : ℕ → ℕ
+lo8 a = a % 256
+
+abbrev pub hi8 : ℕ → ℕ
+hi8 a = (a / 256) % 256
+
+abbrev pub wrap16_add : ℕ → ℕ → ℕ
+wrap16_add a b = (a + b) % 65536
+
+abbrev pub wrap16_sub : ℕ → ℕ → ℕ
+wrap16_sub a b = (a + 65536 - (b % 65536)) % 65536
+
+abbrev pub stack_addr : ℕ → ℕ
+stack_addr s = 256 + (s % 256)
+
+abbrev pub push_s : ℕ → ℕ
+push_s s = (s + 255) % 256
+
+abbrev pub pull_s : ℕ → ℕ
+pull_s s = (s + 1) % 256
+
+-- Whether adding an 8-bit unsigned offset crosses a 256-byte page boundary.
+abbrev pub page_crossed : ℕ → ℕ → Bool
+page_crossed base idx = leb 256 ((base % 256) + (idx % 256))
+
+-- Signed relative branch target from the PC immediately after the 2-byte instruction.
+abbrev pub branch_target : ℕ → ℕ → ℕ
+branch_target pc_next offset = modulo (pos pc_next +ℤ signed8 (offset % 256)) 65536
+
+abbrev pub branch_page_crossed : ℕ → ℕ → Bool
+branch_page_crossed pc_next offset =
+    cond (eqb (hi8 (branch_target pc_next offset)) (hi8 pc_next)) false true
+
+-- Effective addresses for each addressing mode.
+abbrev pub zp_addr : ℕ → ℕ
+zp_addr op = op % 256
+
+abbrev pub zpx_addr : ℕ → ℕ → ℕ
+zpx_addr op x = (op + x) % 256
+
+abbrev pub zpy_addr : ℕ → ℕ → ℕ
+zpy_addr op y = (op + y) % 256
+
+abbrev pub abs_addr : ℕ → ℕ → ℕ
+abs_addr lo hi = u16_of lo hi
+
+abbrev pub abx_addr : ℕ → ℕ → ℕ → ℕ
+abx_addr lo hi x = wrap16_add (u16_of lo hi) (x % 256)
+
+abbrev pub aby_addr : ℕ → ℕ → ℕ → ℕ
+aby_addr lo hi y = wrap16_add (u16_of lo hi) (y % 256)
+
+abbrev pub izx_ptr : ℕ → ℕ → ℕ
+izx_ptr op x = (op + x) % 256
+
+abbrev pub izx_addr : Mem → ℕ → ℕ → ℕ
+izx_addr mem op x =
+    let ptr = izx_ptr op x in
+    u16_of (mem ptr) (mem ((ptr + 1) % 256))
+
+abbrev pub izy_base : Mem → ℕ → ℕ
+izy_base mem op = u16_of (mem (op % 256)) (mem ((op + 1) % 256))
+
+abbrev pub izy_addr : Mem → ℕ → ℕ → ℕ
+izy_addr mem op y = wrap16_add (izy_base mem op) (y % 256)
+
+-- NMOS 6502 JMP (indirect) page-wrap bug: the high byte wraps within the same page.
+-- https://www.nesdev.org/wiki/Errata
+abbrev pub jmp_ind_target : Mem → ℕ → ℕ → ℕ
+jmp_ind_target mem ptr_lo ptr_hi =
+    u16_of (mem (u16_of ptr_lo ptr_hi)) (mem (u16_of ((ptr_lo + 1) % 256) ptr_hi))
+
+-- ---------------------------------------------------------------------------
+-- Official 6502 addressing modes and operation kinds
+-- ---------------------------------------------------------------------------
+
+pub data Mode : Type 0 where
+  MImp : Mode
+  MAcc : Mode
+  MImm : Mode
+  MZp : Mode
+  MZpx : Mode
+  MZpy : Mode
+  MAbs : Mode
+  MAbx : Mode
+  MAby : Mode
+  MIzx : Mode
+  MIzy : Mode
+  MRel : Mode
+  MJmpAbs : Mode
+  MJmpInd : Mode
+  MJsr : Mode
+  MRts : Mode
+  MRti : Mode
+  MPush : Mode
+  MPull : Mode
+  MBrk : Mode
+
+pub data Op : Type 0 where
+  -- Logical, arithmetic, compare, bit test
+  OOra OAnd OEor OAdc OSbc OCmp OCpx OCpy OBit : Op
+  -- Loads and stores
+  OLda OLdx OLdy OSta OStx OSty : Op
+  -- Shifts, rotates, inc/dec (memory or accumulator)
+  OAsl OLsr ORol ORor OInc ODec : Op
+  -- Register inc/dec and transfers
+  OInx OIny ODex ODey OTax OTay OTsx OTxa OTxs OTya : Op
+  -- Flags and NOP
+  OClc OCld OCli OClv OSec OSed OSei ONop : Op
+  -- Stack
+  OPha OPhp OPla OPlp : Op
+  -- Branches
+  OBpl OBmi OBvc OBvs OBcc OBcs OBne OBeq : Op
+  -- Control flow
+  OJmp OJsr ORts ORti OBrk : Op
+
+pub record Instr : Type 0 where
+  pub op : Op
+  pub mode : Mode
+
+abbrev mk : Op → Mode → Option Instr
+mk op mode = some (record { op = op; mode = mode })
+
+-- Decode all 151 official NMOS 6502 opcodes; unofficial opcodes map to `none`.
+-- Organized by high nibble (row 0x0_ .. 0xF_).
+-- https://www.nesdev.org/obelisk-6502-guide/reference.html
+abbrev decode_row0 : ℕ → Option Instr
+decode_row0 lo =
+    cond (eqb lo 0) (mk OBrk MBrk)
+    (cond (eqb lo 1) (mk OOra MIzx)
+    (cond (eqb lo 5) (mk OOra MZp)
+    (cond (eqb lo 6) (mk OAsl MZp)
+    (cond (eqb lo 8) (mk OPhp MPush)
+    (cond (eqb lo 9) (mk OOra MImm)
+    (cond (eqb lo 10) (mk OAsl MAcc)
+    (cond (eqb lo 13) (mk OOra MAbs)
+    (cond (eqb lo 14) (mk OAsl MAbs) none))))))))
+
+abbrev decode_row1 : ℕ → Option Instr
+decode_row1 lo =
+    cond (eqb lo 0) (mk OBpl MRel)
+    (cond (eqb lo 1) (mk OOra MIzy)
+    (cond (eqb lo 5) (mk OOra MZpx)
+    (cond (eqb lo 6) (mk OAsl MZpx)
+    (cond (eqb lo 8) (mk OClc MImp)
+    (cond (eqb lo 9) (mk OOra MAby)
+    (cond (eqb lo 13) (mk OOra MAbx)
+    (cond (eqb lo 14) (mk OAsl MAbx) none)))))))
+
+abbrev decode_row2 : ℕ → Option Instr
+decode_row2 lo =
+    cond (eqb lo 0) (mk OJsr MJsr)
+    (cond (eqb lo 1) (mk OAnd MIzx)
+    (cond (eqb lo 4) (mk OBit MZp)
+    (cond (eqb lo 5) (mk OAnd MZp)
+    (cond (eqb lo 6) (mk ORol MZp)
+    (cond (eqb lo 8) (mk OPlp MPull)
+    (cond (eqb lo 9) (mk OAnd MImm)
+    (cond (eqb lo 10) (mk ORol MAcc)
+    (cond (eqb lo 12) (mk OBit MAbs)
+    (cond (eqb lo 13) (mk OAnd MAbs)
+    (cond (eqb lo 14) (mk ORol MAbs) none))))))))))
+
+abbrev decode_row3 : ℕ → Option Instr
+decode_row3 lo =
+    cond (eqb lo 0) (mk OBmi MRel)
+    (cond (eqb lo 1) (mk OAnd MIzy)
+    (cond (eqb lo 5) (mk OAnd MZpx)
+    (cond (eqb lo 6) (mk ORol MZpx)
+    (cond (eqb lo 8) (mk OSec MImp)
+    (cond (eqb lo 9) (mk OAnd MAby)
+    (cond (eqb lo 13) (mk OAnd MAbx)
+    (cond (eqb lo 14) (mk ORol MAbx) none)))))))
+
+abbrev decode_row4 : ℕ → Option Instr
+decode_row4 lo =
+    cond (eqb lo 0) (mk ORti MRti)
+    (cond (eqb lo 1) (mk OEor MIzx)
+    (cond (eqb lo 5) (mk OEor MZp)
+    (cond (eqb lo 6) (mk OLsr MZp)
+    (cond (eqb lo 8) (mk OPha MPush)
+    (cond (eqb lo 9) (mk OEor MImm)
+    (cond (eqb lo 10) (mk OLsr MAcc)
+    (cond (eqb lo 12) (mk OJmp MJmpAbs)
+    (cond (eqb lo 13) (mk OEor MAbs)
+    (cond (eqb lo 14) (mk OLsr MAbs) none)))))))))
+
+abbrev decode_row5 : ℕ → Option Instr
+decode_row5 lo =
+    cond (eqb lo 0) (mk OBvc MRel)
+    (cond (eqb lo 1) (mk OEor MIzy)
+    (cond (eqb lo 5) (mk OEor MZpx)
+    (cond (eqb lo 6) (mk OLsr MZpx)
+    (cond (eqb lo 8) (mk OCli MImp)
+    (cond (eqb lo 9) (mk OEor MAby)
+    (cond (eqb lo 13) (mk OEor MAbx)
+    (cond (eqb lo 14) (mk OLsr MAbx) none)))))))
+
+abbrev decode_row6 : ℕ → Option Instr
+decode_row6 lo =
+    cond (eqb lo 0) (mk ORts MRts)
+    (cond (eqb lo 1) (mk OAdc MIzx)
+    (cond (eqb lo 5) (mk OAdc MZp)
+    (cond (eqb lo 6) (mk ORor MZp)
+    (cond (eqb lo 8) (mk OPla MPull)
+    (cond (eqb lo 9) (mk OAdc MImm)
+    (cond (eqb lo 10) (mk ORor MAcc)
+    (cond (eqb lo 12) (mk OJmp MJmpInd)
+    (cond (eqb lo 13) (mk OAdc MAbs)
+    (cond (eqb lo 14) (mk ORor MAbs) none)))))))))
+
+abbrev decode_row7 : ℕ → Option Instr
+decode_row7 lo =
+    cond (eqb lo 0) (mk OBvs MRel)
+    (cond (eqb lo 1) (mk OAdc MIzy)
+    (cond (eqb lo 5) (mk OAdc MZpx)
+    (cond (eqb lo 6) (mk ORor MZpx)
+    (cond (eqb lo 8) (mk OSei MImp)
+    (cond (eqb lo 9) (mk OAdc MAby)
+    (cond (eqb lo 13) (mk OAdc MAbx)
+    (cond (eqb lo 14) (mk ORor MAbx) none)))))))
+
+abbrev decode_row8 : ℕ → Option Instr
+decode_row8 lo =
+    cond (eqb lo 1) (mk OSta MIzx)
+    (cond (eqb lo 4) (mk OSty MZp)
+    (cond (eqb lo 5) (mk OSta MZp)
+    (cond (eqb lo 6) (mk OStx MZp)
+    (cond (eqb lo 8) (mk ODey MImp)
+    (cond (eqb lo 10) (mk OTxa MImp)
+    (cond (eqb lo 12) (mk OSty MAbs)
+    (cond (eqb lo 13) (mk OSta MAbs)
+    (cond (eqb lo 14) (mk OStx MAbs) none))))))))
+
+abbrev decode_row9 : ℕ → Option Instr
+decode_row9 lo =
+    cond (eqb lo 0) (mk OBcc MRel)
+    (cond (eqb lo 1) (mk OSta MIzy)
+    (cond (eqb lo 4) (mk OSty MZpx)
+    (cond (eqb lo 5) (mk OSta MZpx)
+    (cond (eqb lo 6) (mk OStx MZpy)
+    (cond (eqb lo 8) (mk OTya MImp)
+    (cond (eqb lo 9) (mk OSta MAby)
+    (cond (eqb lo 10) (mk OTxs MImp)
+    (cond (eqb lo 13) (mk OSta MAbx) none))))))))
+
+abbrev decode_rowA : ℕ → Option Instr
+decode_rowA lo =
+    cond (eqb lo 0) (mk OLdy MImm)
+    (cond (eqb lo 1) (mk OLda MIzx)
+    (cond (eqb lo 2) (mk OLdx MImm)
+    (cond (eqb lo 4) (mk OLdy MZp)
+    (cond (eqb lo 5) (mk OLda MZp)
+    (cond (eqb lo 6) (mk OLdx MZp)
+    (cond (eqb lo 8) (mk OTay MImp)
+    (cond (eqb lo 9) (mk OLda MImm)
+    (cond (eqb lo 10) (mk OTax MImp)
+    (cond (eqb lo 12) (mk OLdy MAbs)
+    (cond (eqb lo 13) (mk OLda MAbs)
+    (cond (eqb lo 14) (mk OLdx MAbs) none)))))))))))
+
+abbrev decode_rowB : ℕ → Option Instr
+decode_rowB lo =
+    cond (eqb lo 0) (mk OBcs MRel)
+    (cond (eqb lo 1) (mk OLda MIzy)
+    (cond (eqb lo 4) (mk OLdy MZpx)
+    (cond (eqb lo 5) (mk OLda MZpx)
+    (cond (eqb lo 6) (mk OLdx MZpy)
+    (cond (eqb lo 8) (mk OClv MImp)
+    (cond (eqb lo 9) (mk OLda MAby)
+    (cond (eqb lo 10) (mk OTsx MImp)
+    (cond (eqb lo 12) (mk OLdy MAbx)
+    (cond (eqb lo 13) (mk OLda MAbx)
+    (cond (eqb lo 14) (mk OLdx MAby) none))))))))))
+
+abbrev decode_rowC : ℕ → Option Instr
+decode_rowC lo =
+    cond (eqb lo 0) (mk OCpy MImm)
+    (cond (eqb lo 1) (mk OCmp MIzx)
+    (cond (eqb lo 4) (mk OCpy MZp)
+    (cond (eqb lo 5) (mk OCmp MZp)
+    (cond (eqb lo 6) (mk ODec MZp)
+    (cond (eqb lo 8) (mk OIny MImp)
+    (cond (eqb lo 9) (mk OCmp MImm)
+    (cond (eqb lo 10) (mk ODex MImp)
+    (cond (eqb lo 12) (mk OCpy MAbs)
+    (cond (eqb lo 13) (mk OCmp MAbs)
+    (cond (eqb lo 14) (mk ODec MAbs) none))))))))))
+
+abbrev decode_rowD : ℕ → Option Instr
+decode_rowD lo =
+    cond (eqb lo 0) (mk OBne MRel)
+    (cond (eqb lo 1) (mk OCmp MIzy)
+    (cond (eqb lo 5) (mk OCmp MZpx)
+    (cond (eqb lo 6) (mk ODec MZpx)
+    (cond (eqb lo 8) (mk OCld MImp)
+    (cond (eqb lo 9) (mk OCmp MAby)
+    (cond (eqb lo 13) (mk OCmp MAbx)
+    (cond (eqb lo 14) (mk ODec MAbx) none)))))))
+
+abbrev decode_rowE : ℕ → Option Instr
+decode_rowE lo =
+    cond (eqb lo 0) (mk OCpx MImm)
+    (cond (eqb lo 1) (mk OSbc MIzx)
+    (cond (eqb lo 4) (mk OCpx MZp)
+    (cond (eqb lo 5) (mk OSbc MZp)
+    (cond (eqb lo 6) (mk OInc MZp)
+    (cond (eqb lo 8) (mk OInx MImp)
+    (cond (eqb lo 9) (mk OSbc MImm)
+    (cond (eqb lo 10) (mk ONop MImp)
+    (cond (eqb lo 12) (mk OCpx MAbs)
+    (cond (eqb lo 13) (mk OSbc MAbs)
+    (cond (eqb lo 14) (mk OInc MAbs) none))))))))))
+
+abbrev decode_rowF : ℕ → Option Instr
+decode_rowF lo =
+    cond (eqb lo 0) (mk OBeq MRel)
+    (cond (eqb lo 1) (mk OSbc MIzy)
+    (cond (eqb lo 5) (mk OSbc MZpx)
+    (cond (eqb lo 6) (mk OInc MZpx)
+    (cond (eqb lo 8) (mk OSed MImp)
+    (cond (eqb lo 9) (mk OSbc MAby)
+    (cond (eqb lo 13) (mk OSbc MAbx)
+    (cond (eqb lo 14) (mk OInc MAbx) none)))))))
+
+abbrev pub decode_official : ℕ → Option Instr
+decode_official opcode =
+    let hi = (opcode / 16) % 16 in
+    let lo = opcode % 16 in
+    cond (eqb hi 0) (decode_row0 lo)
+    (cond (eqb hi 1) (decode_row1 lo)
+    (cond (eqb hi 2) (decode_row2 lo)
+    (cond (eqb hi 3) (decode_row3 lo)
+    (cond (eqb hi 4) (decode_row4 lo)
+    (cond (eqb hi 5) (decode_row5 lo)
+    (cond (eqb hi 6) (decode_row6 lo)
+    (cond (eqb hi 7) (decode_row7 lo)
+    (cond (eqb hi 8) (decode_row8 lo)
+    (cond (eqb hi 9) (decode_row9 lo)
+    (cond (eqb hi 10) (decode_rowA lo)
+    (cond (eqb hi 11) (decode_rowB lo)
+    (cond (eqb hi 12) (decode_rowC lo)
+    (cond (eqb hi 13) (decode_rowD lo)
+    (cond (eqb hi 14) (decode_rowE lo)
+    (decode_rowF lo)))))))))))))))
+
+-- ---------------------------------------------------------------------------
+-- Applying an official operation to registers (given already-fetched operand
+-- or PC after operand bytes)
+-- ---------------------------------------------------------------------------
+
+abbrev pub apply_read : Regs → Op → ℕ → Regs
+apply_read r op val = elim op [
+  | OOra ↦ let v = ora_value r.a val in record r { a = v; p = set_nz_p r.p v }
+  | OAnd ↦ let v = and_value r.a val in record r { a = v; p = set_nz_p r.p v }
+  | OEor ↦ let v = eor_value r.a val in record r { a = v; p = set_nz_p r.p v }
+  | OAdc ↦ let c = flag_c r.p in record r { a = adc_value r.a val c; p = adc_p r.p r.a val c }
+  | OSbc ↦ let c = flag_c r.p in record r { a = sbc_value r.a val c; p = sbc_p r.p r.a val c }
+  | OCmp ↦ record r { p = cmp_p r.p r.a val }
+  | OCpx ↦ record r { p = cmp_p r.p r.x val }
+  | OCpy ↦ record r { p = cmp_p r.p r.y val }
+  | OBit ↦ record r { p = bit_p r.p r.a val }
+  | OLda ↦ record r { a = val; p = set_nz_p r.p val }
+  | OLdx ↦ record r { x = val; p = set_nz_p r.p val }
+  | OLdy ↦ record r { y = val; p = set_nz_p r.p val }
+  | _ ↦ r
+]
+
+abbrev pub apply_rmw : Regs → Op → ℕ → Regs × ℕ
+apply_rmw r op val = elim op [
+  | OAsl ↦ (record r { p = asl_p r.p val }, asl_value val)
+  | OLsr ↦ (record r { p = lsr_p r.p val }, lsr_value val)
+  | ORol ↦ let c = flag_c r.p in (record r { p = rol_p r.p val c }, rol_value val c)
+  | ORor ↦ let c = flag_c r.p in (record r { p = ror_p r.p val c }, ror_value val c)
+  | OInc ↦ let v = inc_value val in (record r { p = set_nz_p r.p v }, v)
+  | ODec ↦ let v = dec_value val in (record r { p = set_nz_p r.p v }, v)
+  | _ ↦ (r, val)
+]
+
+abbrev pub store_byte : Regs → Op → ℕ
+store_byte r op = elim op [
+  | OSta ↦ r.a
+  | OStx ↦ r.x
+  | OSty ↦ r.y
+  | _ ↦ 0
+]
+
+abbrev pub apply_imp : Regs → Op → Regs
+apply_imp r op = elim op [
+  | OAsl ↦ record r { a = asl_value r.a; p = asl_p r.p r.a }
+  | OLsr ↦ record r { a = lsr_value r.a; p = lsr_p r.p r.a }
+  | ORol ↦ let c = flag_c r.p in record r { a = rol_value r.a c; p = rol_p r.p r.a c }
+  | ORor ↦ let c = flag_c r.p in record r { a = ror_value r.a c; p = ror_p r.p r.a c }
+  | OInx ↦ let v = inc_value r.x in record r { x = v; p = set_nz_p r.p v }
+  | OIny ↦ let v = inc_value r.y in record r { y = v; p = set_nz_p r.p v }
+  | ODex ↦ let v = dec_value r.x in record r { x = v; p = set_nz_p r.p v }
+  | ODey ↦ let v = dec_value r.y in record r { y = v; p = set_nz_p r.p v }
+  | OTax ↦ record r { x = r.a; p = set_nz_p r.p r.a }
+  | OTay ↦ record r { y = r.a; p = set_nz_p r.p r.a }
+  | OTsx ↦ record r { x = r.s; p = set_nz_p r.p r.s }
+  | OTxa ↦ record r { a = r.x; p = set_nz_p r.p r.x }
+  | OTxs ↦ record r { s = r.x }
+  | OTya ↦ record r { a = r.y; p = set_nz_p r.p r.y }
+  | OClc ↦ record r { p = with_flag r.p FLAG_C false }
+  | OCld ↦ record r { p = with_flag r.p FLAG_D false }
+  | OCli ↦ record r { p = with_flag r.p FLAG_I false }
+  | OClv ↦ record r { p = with_flag r.p FLAG_V false }
+  | OSec ↦ record r { p = with_flag r.p FLAG_C true }
+  | OSed ↦ record r { p = with_flag r.p FLAG_D true }
+  | OSei ↦ record r { p = with_flag r.p FLAG_I true }
+  | ONop ↦ r
+  | _ ↦ r
+]
+
+abbrev pub branch_tag : Op → ℕ
+branch_tag op = elim op [
+  | OBpl ↦ 62
+  | OBmi ↦ 63
+  | OBvc ↦ 64
+  | OBvs ↦ 65
+  | OBcc ↦ 66
+  | OBcs ↦ 67
+  | OBne ↦ 68
+  | OBeq ↦ 69
+  | _ ↦ 0
+]
+
+abbrev pub is_store : Op → Bool
+is_store op = elim op [
+  | OSta ↦ true
+  | OStx ↦ true
+  | OSty ↦ true
+  | _ ↦ false
+]
+
+abbrev pub is_rmw : Op → Bool
+is_rmw op = elim op [
+  | OAsl ↦ true
+  | OLsr ↦ true
+  | ORol ↦ true
+  | ORor ↦ true
+  | OInc ↦ true
+  | ODec ↦ true
+  | _ ↦ false
+]
+
+abbrev apply_mem_op : State → Op → ℕ → State
+apply_mem_op st op addr =
+    cond (is_store op)
+        (record st { mem = mem_write st.mem addr (store_byte st.regs op) })
+        (cond (is_rmw op)
+            (let out = apply_rmw st.regs op (st.mem addr) in
+             record { regs = out.0; mem = mem_write st.mem addr out.1 })
+            (record st { regs = apply_read st.regs op (st.mem addr) }))
+
+-- Execute a decoded official instruction starting at `st.regs.pc`.
+abbrev pub exec_instr : State → Instr → State
+exec_instr st instr =
+    let r = st.regs in
+    let m = st.mem in
+    let b1 = m (wrap16_add r.pc 1) in
+    let b2 = m (wrap16_add r.pc 2) in
+    elim instr.mode [
+      | MImp ↦ record st { regs = apply_imp (record r { pc = wrap16_add r.pc 1 }) instr.op }
+      | MAcc ↦ record st { regs = apply_imp (record r { pc = wrap16_add r.pc 1 }) instr.op }
+      | MImm ↦ record st { regs = apply_read (record r { pc = wrap16_add r.pc 2 }) instr.op b1 }
+      | MZp ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_mem_op st1 instr.op (zp_addr b1)
+      | MZpx ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_mem_op st1 instr.op (zpx_addr b1 r.x)
+      | MZpy ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_mem_op st1 instr.op (zpy_addr b1 r.y)
+      | MAbs ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 3 } } in
+          apply_mem_op st1 instr.op (abs_addr b1 b2)
+      | MAbx ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 3 } } in
+          apply_mem_op st1 instr.op (abx_addr b1 b2 r.x)
+      | MAby ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 3 } } in
+          apply_mem_op st1 instr.op (aby_addr b1 b2 r.y)
+      | MIzx ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_mem_op st1 instr.op (izx_addr m b1 r.x)
+      | MIzy ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_mem_op st1 instr.op (izy_addr m b1 r.y)
+      | MRel ↦
+          let pc_next = wrap16_add r.pc 2 in
+          let taken = branch_cond (branch_tag instr.op) r.p in
+          let next_pc = cond taken (branch_target pc_next b1) pc_next in
+          record st { regs = record r { pc = next_pc } }
+      | MJmpAbs ↦ record st { regs = record r { pc = abs_addr b1 b2 } }
+      | MJmpInd ↦ record st { regs = record r { pc = jmp_ind_target m b1 b2 } }
+      | MJsr ↦
+          let ret = wrap16_add r.pc 2 in
+          let m1 = mem_write m (stack_addr r.s) (hi8 ret) in
+          let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 ret) in
+          record {
+            regs = record r { s = push_s (push_s r.s); pc = abs_addr b1 b2 };
+            mem = m2;
+          }
+      | MRts ↦
+          let lo = m (stack_addr (pull_s r.s)) in
+          let hi = m (stack_addr (pull_s (pull_s r.s))) in
+          record st {
+            regs = record r { s = pull_s (pull_s r.s); pc = wrap16_add (u16_of lo hi) 1 };
+          }
+      | MRti ↦
+          let p_val = norm_p (m (stack_addr (pull_s r.s))) in
+          let lo = m (stack_addr (pull_s (pull_s r.s))) in
+          let hi = m (stack_addr (pull_s (pull_s (pull_s r.s)))) in
+          record st {
+            regs = record r {
+              s = pull_s (pull_s (pull_s r.s));
+              p = p_val;
+              pc = u16_of lo hi;
+            };
+          }
+      | MPush ↦
+          let val : ℕ = elim instr.op [
+            | OPhp ↦ with_flag (with_flag r.p FLAG_U true) FLAG_B true
+            | _ ↦ r.a
+          ] in
+          record {
+            regs = record r { s = push_s r.s; pc = wrap16_add r.pc 1 };
+            mem = mem_write m (stack_addr r.s) val;
+          }
+      | MPull ↦
+          let s1 = pull_s r.s in
+          let val = m (stack_addr s1) in
+          let r1 : Regs = elim instr.op [
+            | OPlp ↦ record r { s = s1; p = norm_p val; pc = wrap16_add r.pc 1 }
+            | _ ↦ record r { s = s1; a = val; p = set_nz_p r.p val; pc = wrap16_add r.pc 1 }
+          ] in
+          record st { regs = r1 }
+      | MBrk ↦
+          let ret = wrap16_add r.pc 2 in
+          let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B true in
+          let m1 = mem_write m (stack_addr r.s) (hi8 ret) in
+          let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 ret) in
+          let m3 = mem_write m2 (stack_addr (push_s (push_s r.s))) p_push in
+          let vec = u16_of (m3 65534) (m3 65535) in
+          record {
+            regs = record r {
+              s = push_s (push_s (push_s r.s));
+              p = with_flag r.p FLAG_I true;
+              pc = vec;
+            };
+            mem = m3;
+          }
+    ]
+
+-- Fetch and execute one official instruction at `st.regs.pc`.
+abbrev pub step_official : State → Option State
+step_official st =
+    elim (decode_official (st.mem st.regs.pc)) [
+      | some instr ↦ some (exec_instr st instr)
+      | none ↦ none
+    ]
+
+-- ---------------------------------------------------------------------------
+-- Mapping official instructions to the implementation's numeric decode tags
+-- (crates/cpu/src/decode.rt).
+-- ---------------------------------------------------------------------------
+
+abbrev pub op_tag : Op → ℕ
+op_tag op = elim op [
+  | ONop ↦ 0  | OOra ↦ 1  | OAnd ↦ 2  | OEor ↦ 3  | OAdc ↦ 4  | OSbc ↦ 5
+  | OCmp ↦ 6  | OCpx ↦ 7  | OCpy ↦ 8  | OBit ↦ 9  | OLda ↦ 10 | OLdx ↦ 11 | OLdy ↦ 12
+  | OAsl ↦ 21 | ORol ↦ 22 | OLsr ↦ 23 | ORor ↦ 24 | ODec ↦ 25 | OInc ↦ 26
+  | OSta ↦ 33 | OStx ↦ 34 | OSty ↦ 35
+  | ODex ↦ 41 | ODey ↦ 42 | OInx ↦ 43 | OIny ↦ 44
+  | OTax ↦ 45 | OTay ↦ 46 | OTsx ↦ 47 | OTxa ↦ 48 | OTxs ↦ 49 | OTya ↦ 50
+  | OClc ↦ 51 | OCld ↦ 52 | OCli ↦ 53 | OClv ↦ 54 | OSec ↦ 55 | OSed ↦ 56 | OSei ↦ 57
+  | OPha ↦ 58 | OPhp ↦ 59 | OPla ↦ 60 | OPlp ↦ 61
+  | OBpl ↦ 62 | OBmi ↦ 63 | OBvc ↦ 64 | OBvs ↦ 65
+  | OBcc ↦ 66 | OBcs ↦ 67 | OBne ↦ 68 | OBeq ↦ 69
+  | OBrk ↦ 70 | OJmp ↦ 71 | OJsr ↦ 72 | ORts ↦ 73 | ORti ↦ 74
+]
+
+abbrev rwm_offset : Op → ℕ
+rwm_offset op = cond (is_store op) 1 (cond (is_rmw op) 2 0)
+
+abbrev pub mode_tag : Mode → Op → ℕ
+mode_tag mode op = elim mode [
+  | MImp ↦ 0
+  | MAcc ↦ 0
+  | MImm ↦ 1
+  | MZp ↦ 2 + rwm_offset op
+  | MZpx ↦ 5 + rwm_offset op
+  | MZpy ↦ 8 + rwm_offset op
+  | MAbs ↦ 10 + rwm_offset op
+  | MAbx ↦ 13 + rwm_offset op
+  | MAby ↦ 16 + rwm_offset op
+  | MIzx ↦ 19 + rwm_offset op
+  | MIzy ↦ 22 + rwm_offset op
+  | MRel ↦ 25
+  | MJmpAbs ↦ 26
+  | MJmpInd ↦ 27
+  | MJsr ↦ 28
+  | MRts ↦ 29
+  | MRti ↦ 30
+  | MPush ↦ 31
+  | MPull ↦ 32
+  | MBrk ↦ 33
+]
+
+abbrev pub official_mode_ok : ℕ → ℕ → Bool
+official_mode_ok opcode mode =
+    elim (decode_official opcode) [
+      | some instr ↦ eqb mode (mode_tag instr.mode instr.op)
+      | none ↦ true
+    ]
+
+abbrev pub official_op_ok : ℕ → ℕ → Bool
+official_op_ok opcode op =
+    elim (decode_official opcode) [
+      | some instr ↦ eqb op (op_tag instr.op)
+      | none ↦ true
+    ]
+
+-- Execute an interrupt (IRQ/NMI) or RESET sequence (architectural effect).
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub exec_irq : State → State
+exec_irq st =
+    let r = st.regs in
+    let m = st.mem in
+    let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    let m1 = mem_write m (stack_addr r.s) (hi8 r.pc) in
+    let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 r.pc) in
+    let m3 = mem_write m2 (stack_addr (push_s (push_s r.s))) p_push in
+    let vec = u16_of (m3 65534) (m3 65535) in
+    record {
+      regs = record r {
+        s = push_s (push_s (push_s r.s));
+        p = with_flag r.p FLAG_I true;
+        pc = vec;
+      };
+      mem = m3;
+    }
+
+abbrev pub exec_nmi : State → State
+exec_nmi st =
+    let r = st.regs in
+    let m = st.mem in
+    let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    let m1 = mem_write m (stack_addr r.s) (hi8 r.pc) in
+    let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 r.pc) in
+    let m3 = mem_write m2 (stack_addr (push_s (push_s r.s))) p_push in
+    let vec = u16_of (m3 65530) (m3 65531) in
+    record {
+      regs = record r {
+        s = push_s (push_s (push_s r.s));
+        p = with_flag r.p FLAG_I true;
+        pc = vec;
+      };
+      mem = m3;
+    }
+
+abbrev pub exec_reset : State → State
+exec_reset st =
+    let r = st.regs in
+    let m = st.mem in
+    let vec = u16_of (m 65532) (m 65533) in
+    record st {
+      regs = record r {
+        s = push_s (push_s (push_s r.s));
+        p = with_flag r.p FLAG_I true;
+        pc = vec;
+      };
+    }
