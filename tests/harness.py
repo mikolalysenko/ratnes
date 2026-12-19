@@ -4,8 +4,23 @@ import os
 import subprocess
 
 RATNES = os.environ.get("RATNES", "build/ratnes-dev")
+CPUCHECK = os.environ.get("CPUCHECK", "build/cpucheck")
+CARTCHECK = os.environ.get("CARTCHECK", "build/cartcheck")
 # Where tools/fetch-test-roms.sh put the test ROMs, if it has run.
 ROMS = os.environ.get("RATNES_ROMS", "roms")
+# Set where a missing test ROM must fail the run instead of skipping a test.
+REQUIRE_ROMS = bool(os.environ.get("RATNES_REQUIRE_ROMS"))
+
+
+def need(case, *parts):
+    """The path of a fetched test file under ROMS. Skips the test if it is
+    absent, or fails it where REQUIRE_ROMS is set."""
+    path = os.path.join(ROMS, *parts)
+    if not os.path.exists(path):
+        if REQUIRE_ROMS:
+            case.fail("missing test file: " + path)
+        case.skipTest("no " + path + " (run tools/fetch-test-roms.sh)")
+    return path
 
 
 def ines(prg, chr_data=b"", mapper=0, flags6=0):
