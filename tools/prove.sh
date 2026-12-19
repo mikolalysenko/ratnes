@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Have the hosted job check the proofs of this working tree, and wait for the
+# answer. The compiler's prover needs more machine than the shared builder
+# has, so proofs are checked by .github/workflows/check.yml, which stops after
+# its proof step for a branch named proof/NAME.
+#
+#   tools/prove.sh NAME      # NAME: letters, digits and dashes; one per piece of work
+#
+# It snapshots the tree as it is (tracked and new files, not ignored ones)
+# into a commit that no local branch points to, pushes that to proof/NAME on
+# the public repository, and prints either "proved" or the end of the failing
+# step's log. Your branch, index and files are not touched. One attempt takes
+# a few minutes: think before you push, and never run two at once for one NAME.
+#
+# Before pushing it refuses a tree that adds anything that must not be
+# published: ROM images and other binaries, large files, and text matching the
+# patterns in ~/.config/ratnes/private-patterns (one extended regex a line),
+# which every machine that pushes must have.
+set -euo pipefail
+name=${1:?usage: prove.sh NAME}
+[[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "prove.sh: NAME must be lowercase letters, digits and dashes" >&2; exit 2; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+patterns=${RATNES_PRIVATE_PATTERNS:-$HOME/.config/ratnes/private-patterns}
+[[ -s $patterns ]] || { echo "prove.sh: $patterns is missing: refusing to publish an unchecked tree" >&2; exit 2; }
+
+index=$(mktemp)
+trap 'rm -f "$index"' EXIT
+cp "$(git rev-parse --git-path index)" "$index"
+export GIT_INDEX_FILE=$index
+git add -A
+git fetch -q origin main
+base=origin/main
+
+bad=$(git diff --cached --numstat "$base" | awk '$1 == "-" { print $3 }')
+[[ -z $bad ]] || { echo "prove.sh: refusing to publish binary files:" >&2; echo "$bad" >&2; exit 2; }
+bad=$(git diff --cached --name-only --diff-filter=AM "$base" | grep -E -i '\.(nes|fds|unf|unif|zip|7z|fm2|sav|bin)$' || true)
+[[ -z $bad ]] || { echo "prove.sh: refusing to publish these files:" >&2; echo "$bad" >&2; exit 2; }
+big=$(git diff --cached --name-only --diff-filter=AM "$base" | while IFS= read -r f; do
+    [[ -f $f && $(wc -c < "$f") -gt 400000 ]] && echo "$f"; done || true)
+[[ -z $big ]] || { echo "prove.sh: refusing to publish files over 400 kB:" >&2; echo "$big" >&2; exit 2; }
+hits=$(git diff --cached "$base" | grep -E '^\+' | grep -E -n -f "$patterns" | cut -c1-160 || true)
+[[ -z $hits ]] || { echo "prove.sh: refusing to publish lines that match the private patterns:" >&2; echo "$hits" >&2; exit 2; }
+
+tree=$(git write-tree)
+commit=$(git commit-tree "$tree" -p "$(git rev-parse HEAD)" -m "Proof attempt: $name")
+unset GIT_INDEX_FILE
+git push -q -f origin "$commit:refs/heads/proof/$name"
+echo "prove.sh: pushed $commit to proof/$name; waiting for the hosted job" >&2
+
+id=
+for _ in $(seq 60); do
+    id=$(gh run list --commit "$commit" --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)
+    [[ -n $id ]] && break
+    sleep 5
+done
+[[ -n $id ]] || { echo "prove.sh: no hosted run appeared for $commit (does the tree differ from main only in docs?)" >&2; exit 3; }
+while :; do
+    state=$(gh run view "$id" --json status,conclusion --jq '.status + " " + (.conclusion // "")')
+    [[ $state == completed* ]] && break
+    sleep 20
+done
+if [[ $state == "completed success" ]]; then
+    echo "proved: every goal of proof/$name at $commit"
+    exit 0
+fi
+echo "not proved ($state). The failing step's log ends:"
+gh run view "$id" --log-failed | cut -f3- | sed -E 's/^[0-9T:.-]+Z //' | tail -n "${RATNES_PROVE_LINES:-150}"
+exit 1
