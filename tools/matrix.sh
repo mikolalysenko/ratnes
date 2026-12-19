@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Rerun every hardware test ROM on the builder and record what each one did in
-# tests/expected/blargg.txt and tests/expected/screen.txt. Read the diff before
-# committing it: a ROM should only ever move toward `pass`.
+# tests/expected: blargg.txt (verdicts reported in memory), screen.txt (ROMs
+# that report only on screen) and onscreen.txt (the verdicts that can be read
+# off the screen). Read the diff before committing it: a ROM should only ever
+# move toward `pass`.
 #
 #   tools/matrix.sh                    # every ROM: several minutes
 #   tools/matrix.sh apu_test,apu_reset # only these suites; the rest keep their lines
@@ -16,7 +18,7 @@ if [[ ! $only =~ ^[A-Za-z0-9._,/-]*$ ]]; then
     exit 2
 fi
 RATNES_TIMEOUT=${RATNES_TIMEOUT:-3000} "$root/tools/builder.sh" matrix ${only:+BLARGG=$only} >&2
-for name in blargg screen; do
+for name in blargg screen onscreen; do
     "$root/tools/builder.sh" run cat "/work/build/expected/$name.txt" > "$root/tests/expected/$name.txt.new"
     mv "$root/tests/expected/$name.txt.new" "$root/tests/expected/$name.txt"
 done

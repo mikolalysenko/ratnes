@@ -81,3 +81,5 @@ matrix: fast
 	RATNES=$(OUT)/ratnes-fast python3 -B tests/blargg_matrix.py --write \
 		--expected $(OUT)/expected/blargg.txt --screen $(OUT)/expected/screen.txt \
 		--dump-json $(OUT)/expected/matrix.json $(if $(BLARGG),--only $(BLARGG))
+	RATNES=$(OUT)/ratnes-fast python3 -B tests/host_screen.py --write \
+		--expected $(OUT)/expected/onscreen.txt $(if $(BLARGG),--only $(BLARGG))
