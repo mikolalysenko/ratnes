@@ -1,32 +1,167 @@
--- Functional theorems for the console memory map and counter independence.
+-- Functional theorems for the NES console: clock, ports, DMA, memory map, and counters.
 -- Proved in `crates/nes/proofs/Theorems.antt`.
 
 from Prim.Native.Nat use ℕ
+from Rattle.cart.types use Dendy, Ntsc, Pal, Region
+from Rattle.nes.specs.Clock use
+    clock_power_on, cycle_clock_run, dot_offsets_from, dots_in_cycle, next_wait, ppu_div,
+    timing_spec
+from Rattle.nes.specs.Dma use dma_start_oam, page_bytes, run_dma_cycles
 from Rattle.nes.specs.MemoryMap use
-    BusHooks, CycleHooks, PpuReg, Ram, core_of, cpu_read_spec, cpu_write_spec, cycle_spec,
+    CycleHooks, PpuBusHooks, PpuReg, Ram, cpu_read_spec, cpu_write_spec, cycle_spec,
     decode_cpu_read, decode_cpu_write, same_except_counters
-from Rattle.nes.types use Input, Nes, Output
-from RattleGenerated.Prelude use List, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
-from native.List use get_or, set
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_read_port
+from Rattle.nes.types use Input, Nes, Output, dma-Dma as Dma, dma-DmcPhase as DmcPhase, ports-Ports as Ports
+from RattleGenerated.Prelude use
+    List, bit_and, bit_or, cond, eqb, false, true, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, length, set
+from std.List use map
 
--- Internal 2 KiB RAM mirrors four times across $0000-$1FFF.
+-- Clock theorems --
+
+-- In steady state (1 <= wait <= 4), NTSC runs exactly 3 PPU dots every CPU cycle
+-- and returns to the same clock phase.
+abbrev pub NtscSteadyThreeDots : Type 0
+NtscSteadyThreeDots =
+  (w : ℕ) → 1 ≤ w → w ≤ 4
+  → (dots_in_cycle Ntsc w ≡ 3) × (next_wait Ntsc w ≡ w)
+
+-- In steady state (1 <= wait <= 5), PAL runs exactly 16 PPU dots every 5 CPU cycles
+-- and returns to the same clock phase.
+abbrev pub PalFiveCyclesSixteenDots : Type 0
+PalFiveCyclesSixteenDots =
+  (w : ℕ) → 1 ≤ w → w ≤ 5
+  → cycle_clock_run Pal w 5 ≡ (16, w)
+
+-- In steady state (1 <= wait <= 5), Dendy runs exactly 3 PPU dots every CPU cycle.
+abbrev pub DendySteadyThreeDots : Type 0
+DendySteadyThreeDots =
+  (w : ℕ) → 1 ≤ w → w ≤ 5
+  → (dots_in_cycle Dendy w ≡ 3) × (next_wait Dendy w ≡ w)
+
+-- Shifting `ppu_wait` and `limit` by a constant `s` shifts every dot offset by `+ s`.
+abbrev pub AlignmentShiftsDotOffsets : Type 0
+AlignmentShiftsDotOffsets =
+  (w step lim s fuel : ℕ)
+  → dot_offsets_from (w + s) step (lim + s) fuel
+    ≡ map (λ x. x + s) (dot_offsets_from w step lim fuel)
+
+-- Power-on `alignment` shifts the k-th dot completion master clock by `alignment % ppu_div r`.
+abbrev pub AlignmentShiftsPowerOn : Type 0
+AlignmentShiftsPowerOn =
+  (r : Region) (alignment k : ℕ)
+  → (clock_power_on (timing_spec r) alignment).ppu_wait + k * ppu_div r
+    ≡ (clock_power_on (timing_spec r) 0).ppu_wait + k * ppu_div r + alignment % ppu_div r
+
+-- Read, write, and interrupt-sampling instants are strictly ordered within every CPU cycle.
+abbrev pub TimingInstantsOrdered : Type 0
+TimingInstantsOrdered =
+  (r : Region)
+  → let t = timing_spec r in
+    (t.read_at < t.write_at) × (t.write_at < t.lines_at) × (t.lines_at < t.cpu_div)
+
+-- Controller port theorems --
+
+-- While OUT0 strobe is high, reading either port reloads both shift registers from `pads`
+-- and returns button A (bit 0).
+abbrev pub PortsReadStrobeReloads : Type 0
+PortsReadStrobeReloads =
+  (p : Ports) (port : ℕ) (pads : List ℕ)
+  → p.out_strobe ≡ true
+  → ports_read_port p port pads
+    ≡ (record p { polled = true; shift = pads }, bit_and (get_or pads port 0) 1)
+
+-- With strobe low and /OE initially released, reading and releasing `port` returns bit 0
+-- and shifts the register right with 1 shifted into bit 7.
+abbrev pub PortsReadReleaseShifts : Type 0
+PortsReadReleaseShifts =
+  (p : Ports) (port : ℕ) (pads : List ℕ)
+  → p.out_strobe ≡ false
+  → p.oe ≡ 0
+  → length p.shift ≡ 2
+  → (port ≡ 0) ⊎ (port ≡ 1)
+  → let r = ports_read_port p port pads in
+    let p' = ports_finish_bus (ports_finish_bus r.0 (cond (eqb port 0) 1 2) pads) 0 pads in
+    (r.1 ≡ bit_and (get_or p.shift port 0) 1)
+    × (get_or p'.shift port 0 ≡ bit_or (get_or p.shift port 0 / 2) 128)
+
+-- Contiguous reads of the same port (holding /OE low) do not shift the register.
+abbrev pub PortsContiguousReadNoShift : Type 0
+PortsContiguousReadNoShift =
+  (p : Ports) (port : ℕ) (pads : List ℕ)
+  → p.out_strobe ≡ false
+  → p.oe ≡ cond (eqb port 0) 1 2
+  → length p.shift ≡ 2
+  → (port ≡ 0) ⊎ (port ≡ 1)
+  → let r = ports_read_port p port pads in
+    let p' = ports_finish_bus r.0 (cond (eqb port 0) 1 2) pads in
+    p'.shift ≡ p.shift
+
+-- Buttons influence CPU reads solely at $4016 and $4017.
+abbrev pub PadsOnlyViaPortsRead : Type 0
+PadsOnlyViaPortsRead =
+  (h : PpuBusHooks) (nes : Nes) (addr : ℕ) (pads1 pads2 : List ℕ)
+  → (addr ≡ 16406 → ⊥)
+  → (addr ≡ 16407 → ⊥)
+  → cpu_read_spec h nes addr pads1 ≡ cpu_read_spec h nes addr pads2
+
+-- Buttons never influence any CPU write (including $4016).
+abbrev pub PadsOnlyViaPortsWrite : Type 0
+PadsOnlyViaPortsWrite =
+  (h : PpuBusHooks) (nes : Nes) (addr byte : ℕ) (pads1 pads2 : List ℕ)
+  → cpu_write_spec h nes addr byte pads1 ≡ cpu_write_spec h nes addr byte pads2
+
+-- DMA theorems --
+
+-- An OAM DMA started on a PUT cycle (`odd = false`) takes 513 cycles and copies all
+-- 256 bytes of `page` in order, when no DMC DMA intervenes.
+abbrev pub OamDmaPut513 : Type 0
+OamDmaPut513 =
+  (d : Dma) (page : ℕ) (mem : ℕ → ℕ)
+  → page < 256
+  → d.oam_active ≡ false
+  → d.dmc_phase ≡ DmcPhase.Idle
+  → d.dmc_enable_delay ≡ 0
+  → d.dmc_disable_delay ≡ 0
+  → let r = run_dma_cycles (dma_start_oam d page) mem false 513 in
+    (r.0.oam_active ≡ false)
+    × (r.0.oam_pending ≡ false)
+    × (r.0.oam_offset ≡ 0)
+    × (r.1 ≡ page_bytes mem page 0 256)
+
+-- An OAM DMA started on a GET cycle (`odd = true`) takes 514 cycles and copies all
+-- 256 bytes of `page` in order, when no DMC DMA intervenes.
+abbrev pub OamDmaGet514 : Type 0
+OamDmaGet514 =
+  (d : Dma) (page : ℕ) (mem : ℕ → ℕ)
+  → page < 256
+  → d.oam_active ≡ false
+  → d.dmc_phase ≡ DmcPhase.Idle
+  → d.dmc_enable_delay ≡ 0
+  → d.dmc_disable_delay ≡ 0
+  → let r = run_dma_cycles (dma_start_oam d page) mem true 514 in
+    (r.0.oam_active ≡ false)
+    × (r.0.oam_pending ≡ false)
+    × (r.0.oam_offset ≡ 0)
+    × (r.1 ≡ page_bytes mem page 0 256)
+
+-- Memory map and counter theorems --
+
 abbrev pub RamMirroring : Type 0
 RamMirroring =
   (k off : ℕ) → k < 4 → off < 2048
   → (decode_cpu_read (k * 2048 + off) ≡ Ram off)
     × (decode_cpu_write (k * 2048 + off) ≡ Ram off)
 
--- The 8 PPU registers mirror every 8 bytes across $2000-$3FFF.
 abbrev pub PpuMirroring : Type 0
 PpuMirroring =
   (k off : ℕ) → k < 1024 → off < 8
   → (decode_cpu_read (8192 + k * 8 + off) ≡ PpuReg off)
     × (decode_cpu_write (8192 + k * 8 + off) ≡ PpuReg off)
 
--- Writing below $2000 changes only `ram[addr % 2048]`, `bus`, and `internal_bus`.
 abbrev pub CpuWriteBelow2000 : Type 0
 CpuWriteBelow2000 =
-  (h : BusHooks) (nes : Nes) (addr byte : ℕ) (pads : List ℕ)
+  (h : PpuBusHooks) (nes : Nes) (addr byte : ℕ) (pads : List ℕ)
   → addr < 8192
   → cpu_write_spec h nes addr byte pads
     ≡ record nes {
@@ -35,18 +170,16 @@ CpuWriteBelow2000 =
         ram = set nes.ram (addr % 2048) byte;
       }
 
--- Every other RAM byte is preserved by a write below $2000.
 abbrev pub CpuWriteBelow2000PreservesOtherRam : Type 0
 CpuWriteBelow2000PreservesOtherRam =
-  (h : BusHooks) (nes : Nes) (addr byte i : ℕ) (pads : List ℕ)
+  (h : PpuBusHooks) (nes : Nes) (addr byte i : ℕ) (pads : List ℕ)
   → addr < 8192
   → (i ≡ addr % 2048 → ⊥)
   → get_or (cpu_write_spec h nes addr byte pads).ram i 0 ≡ get_or nes.ram i 0
 
--- Reading below $2000 returns `ram[addr % 2048]` and changes only `bus`.
 abbrev pub CpuReadBelow2000 : Type 0
 CpuReadBelow2000 =
-  (h : BusHooks) (nes : Nes) (addr : ℕ) (pads : List ℕ)
+  (h : PpuBusHooks) (nes : Nes) (addr : ℕ) (pads : List ℕ)
   → addr < 8192
   → cpu_read_spec h nes addr pads
     ≡ ( record nes { bus = get_or nes.ram (addr % 2048) 0 }
@@ -54,7 +187,6 @@ CpuReadBelow2000 =
       , 0
       )
 
--- `Nes::counters` cannot steer the machine state or output across a cycle.
 abbrev pub CountersDoNotSteer : Type 0
 CountersDoNotSteer =
   (h : CycleHooks) (nes1 nes2 : Nes) (input : Input) (out : Output)
