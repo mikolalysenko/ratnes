@@ -74,7 +74,7 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 |---|---|---|
 | `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit | The savestate codec (in progress) |
 | `crates/cart` | 54 of 69 functions: every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers ([semantics-cart.md](semantics-cart.md)) | The savestate codec |
-| `crates/cpu` | In progress | |
+| `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
 | `crates/ppu`, `crates/nes` | Not started | |
 
 The first theorem stated against a specification
