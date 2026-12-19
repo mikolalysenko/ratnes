@@ -22,8 +22,9 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 - [ ] AccuracyCoin passes whole: 139 of 147 today (#18).
 - [ ] No constant on the game's path is marked `UNPINNED`.
 - [x] Movies record and replay; a run's time is exact, from the master clock.
-- [ ] The time between two events (first Start press, the axe in 8-4) is a command, not a
-      subtraction done by hand.
+- [x] The time between two events (first Start press, the axe in 8-4) is a command:
+      `ratnes run --split ... --interval start..end` ([timing.md](timing.md)). By it the
+      published run takes 17,826 frames, 296 + 12039893/19687500 seconds (4:56.611).
 - [ ] It can be watched and played (#12). `tools/play/play.py` serves the picture to a browser
       and takes the keyboard, and the suite drives it over HTTP; but it has no sound, and
       nobody has yet sat in front of it. The executable runs on x86-64 Linux only (the hosted
@@ -31,9 +32,9 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 
 Verified:
 
-- [ ] `cycle` is total: for every state and every input it returns and does not panic (#10).
-      The CPU, APU, PPU, cartridge and movie crates are proved; the console crate that ties
-      them together is in progress.
+- [x] `cycle` is total: for every state, every cartridge and every input it returns and does
+      not panic, and `run_frame` returns (#10). All seven crates are proved total with no
+      exemption.
 - [ ] Equal state keys give equal futures, as a theorem and not only as a test.
 - [ ] `cycle` computes a written specification of the console (#11).
 
@@ -58,7 +59,8 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 69 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 93 | 0 |
 | `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 81 | 0 |
-| `crates/nes`, `crates/search` | In progress | | |
+| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 70 | 0 |
+| `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 30 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
@@ -71,7 +73,8 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 | Crate | Specified and proved | Not yet |
 |---|---|---|
 | `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit | The savestate codec (in progress) |
-| `crates/cpu`, `crates/cart` | In progress | |
+| `crates/cart` | 54 of 69 functions: every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers ([semantics-cart.md](semantics-cart.md)) | The savestate codec |
+| `crates/cpu` | In progress | |
 | `crates/ppu`, `crates/nes` | Not started | |
 
 The first theorem stated against a specification
@@ -97,12 +100,15 @@ Some other functional facts are proved as well:
 | `Apu::levels` | Each channel's level is inside its DAC's range (15, or 127 for the DMC) |
 | `movie::time` | An elapsed time's remainder is a reduced fraction below one |
 | `Cpu` | The two fixed bits of the status register hold after power-on and after every flag update |
-| `Ppu::tick` | Each dot either raises the count of vertical blanks by one or brings the next one closer, by a distance defined in [`crates/ppu/specs`](../crates/ppu/specs/Lib.antt) that is always less than a frame. This is what a proof that `run_frame` returns will rest on; that proof is not done |
+| `Ppu::tick` | Each dot either raises the count of vertical blanks by one or brings the next one closer, by a distance defined in [`crates/ppu/specs`](../crates/ppu/specs/Lib.antt) that is always less than a frame. The proof that `run_frame` returns rests on it |
+| `Nes::cycle` | The master clock advances by exactly the region's CPU divider and the cycle count by one; each cycle either starts a new vertical blank or does not move away from it |
+| `Nes::run_frame` | It returns: its loop's measure is the distance to the next vertical blank |
+| NROM cartridges | No sequence of CPU or PPU accesses changes the board, the ROM, or what a later read of PRG or CHR ROM returns ([`crates/cart/proofs/Theorems.antt`](../crates/cart/proofs/Theorems.antt)). Super Mario Bros. is one |
+| `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
 
-What is not proved yet: that `cycle` as a whole is total (the console crate is in progress),
-that equal state keys give equal futures, and that `cycle` computes a written specification of
-the console ([design](design.md#why-rattle-and-how-the-proofs-will-attach)).
+What is not proved yet: that equal state keys give equal futures, and that `cycle` computes a
+written specification of the console ([design](design.md#why-rattle-and-how-the-proofs-will-attach)).
 
 ## Tested
 

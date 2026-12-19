@@ -55,13 +55,22 @@ unset GIT_INDEX_FILE
 git push -q -f origin "$commit:refs/heads/$kind/$name"
 echo "prove.sh: pushed $commit to $kind/$name; waiting for the hosted job" >&2
 
-id=
-for _ in $(seq 60); do
-    id=$(gh run list --commit "$commit" --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)
-    [[ -n $id ]] && break
-    sleep 5
-done
-[[ -n $id ]] || { echo "prove.sh: no hosted run appeared for $commit (does the tree differ from main only in docs?)" >&2; exit 3; }
+find_run() {
+    id=
+    for _ in $(seq "$1"); do
+        id=$(gh run list --commit "$commit" --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)
+        [[ -n $id ]] && return 0
+        sleep 5
+    done
+    return 1
+}
+# A push starts no run when the files it changes are all ones the workflow
+# ignores, which is the case for a snapshot of a tree that is already
+# committed. Then the run is asked for by name.
+if ! find_run 12; then
+    gh workflow run check.yml --ref "$kind/$name" >&2
+    find_run 36 || { echo "prove.sh: no hosted run appeared for $commit" >&2; exit 3; }
+fi
 while :; do
     state=$(gh run view "$id" --json status,conclusion --jq '.status + " " + (.conclusion // "")')
     [[ $state == completed* ]] && break
