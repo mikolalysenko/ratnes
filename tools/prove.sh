@@ -43,7 +43,9 @@ bad=$(git diff --cached --numstat "$base" | awk '$1 == "-" { print $3 }')
 [[ -z $bad ]] || { echo "prove.sh: refusing to publish binary files:" >&2; echo "$bad" >&2; exit 2; }
 bad=$(git diff --cached --name-only --diff-filter=AM "$base" | grep -E -i '\.(nes|fds|unf|unif|zip|7z|fm2|sav|bin)$' || true)
 [[ -z $bad ]] || { echo "prove.sh: refusing to publish these files:" >&2; echo "$bad" >&2; exit 2; }
+# The corpus manifests are JSON text listing published runs; they may be larger.
 big=$(git diff --cached --name-only --diff-filter=AM "$base" | while IFS= read -r f; do
+    [[ $f =~ ^tools/compare/corpus/[a-z_]+\.json$ ]] && continue
     [[ -f $f && $(wc -c < "$f") -gt 400000 ]] && echo "$f"; done || true)
 [[ -z $big ]] || { echo "prove.sh: refusing to publish files over 400 kB:" >&2; echo "$big" >&2; exit 2; }
 hits=$(git diff --cached "$base" | grep -E '^\+' | grep -E -n -f "$patterns" | cut -c1-160 || true)
