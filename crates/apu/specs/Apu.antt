@@ -1,0 +1,138 @@
+-- Formal specification of the whole 2A03 APU, built compositionally from
+-- the specifications of its channels, frame counter, and DMC.
+-- Reference: https://www.nesdev.org/wiki/APU
+
+from Prim.Native.Nat use bit_and, ℕ, ◌+◌, ◌-◌
+from Rattle.apu.specs.Dmc use dmc_clock_timer, dmc_is_active, dmc_output, dmc_power_on, dmc_request, dmc_set_enabled, dmc_supply, dmc_write
+from Rattle.apu.specs.Frame use frame_clear_irq, frame_clock, frame_power_on, frame_reset, frame_write
+from Rattle.apu.specs.Length use length_flush_pending, length_is_active, length_set_enabled
+from Rattle.apu.specs.Noise use noise_clock_half_frame, noise_clock_quarter_frame, noise_clock_timer, noise_output, noise_power_on, noise_write
+from Rattle.apu.specs.Pulse use pulse_clock_half_frame, pulse_clock_quarter_frame, pulse_clock_timer, pulse_output, pulse_power_on, pulse_write
+from Rattle.apu.specs.Triangle use triangle_clock_half_frame, triangle_clock_quarter_frame, triangle_clock_timer, triangle_output, triangle_power_on, triangle_write
+from Rattle.apu.types use Apu, Levels, length-LengthCounter
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option
+
+-- Power-on state.
+-- https://www.nesdev.org/wiki/APU#Power-up_state
+abbrev pub apu_power_on : Bool → Apu
+apu_power_on pal = record {
+  pal = pal;
+  odd_cycle = false;
+  pulse1 = pulse_power_on true;
+  pulse2 = pulse_power_on false;
+  triangle = triangle_power_on;
+  noise = noise_power_on pal;
+  dmc = dmc_power_on pal;
+  frame = frame_power_on pal;
+}
+
+-- Helper: enable/disable a length counter from bit `mask` of a $4015 write.
+abbrev pub length_set_enabled_from : length-LengthCounter → ℕ → ℕ → length-LengthCounter
+length_set_enabled_from l byte mask = length_set_enabled l (not (eqb (bit_and byte mask) 0))
+
+-- Writes $4015 (---D NT21) and clears the DMC interrupt flag.
+-- https://www.nesdev.org/wiki/APU#Status_($4015)
+abbrev pub apu_write_status : Apu → ℕ → Apu
+apu_write_status a val = record a {
+  pulse1 = record a.pulse1 { length = length_set_enabled_from a.pulse1.length val 1 };
+  pulse2 = record a.pulse2 { length = length_set_enabled_from a.pulse2.length val 2 };
+  triangle = record a.triangle { length = length_set_enabled_from a.triangle.length val 4 };
+  noise = record a.noise { length = length_set_enabled_from a.noise.length val 8 };
+  dmc = dmc_set_enabled a.dmc (not (eqb (bit_and val 16) 0));
+}
+
+-- Reset line asserted.
+-- https://www.nesdev.org/wiki/APU#After_reset
+abbrev pub apu_reset : Apu → Apu
+apu_reset a =
+  let cleared = apu_write_status a 0 in
+  record cleared {
+    triangle = record cleared.triangle { step = 0 };
+    dmc = record cleared.dmc { output_level = bit_and cleared.dmc.output_level 1 };
+    frame = frame_reset cleared.frame cleared.odd_cycle;
+  }
+
+-- One CPU cycle of the APU.
+-- https://www.nesdev.org/wiki/APU
+abbrev pub apu_clock : Apu → Apu
+apu_clock a =
+  let t1 = triangle_clock_timer a.triangle in
+  let n1 = noise_clock_timer a.noise in
+  let d1 = dmc_clock_timer a.dmc in
+  let p1_1 = cond a.odd_cycle (pulse_clock_timer a.pulse1) a.pulse1 in
+  let p2_1 = cond a.odd_cycle (pulse_clock_timer a.pulse2) a.pulse2 in
+  let fr = frame_clock a.frame a.odd_cycle in
+  let f1 = fr.0 in
+  let tick = fr.1 in
+  let p1_2 = cond tick.quarter (pulse_clock_quarter_frame p1_1) p1_1 in
+  let p2_2 = cond tick.quarter (pulse_clock_quarter_frame p2_1) p2_1 in
+  let t2 = cond tick.quarter (triangle_clock_quarter_frame t1) t1 in
+  let n2 = cond tick.quarter (noise_clock_quarter_frame n1) n1 in
+  let p1_3 = cond tick.half (pulse_clock_half_frame p1_2) p1_2 in
+  let p2_3 = cond tick.half (pulse_clock_half_frame p2_2) p2_2 in
+  let t3 = cond tick.half (triangle_clock_half_frame t2) t2 in
+  let n3 = cond tick.half (noise_clock_half_frame n2) n2 in
+  record a {
+    odd_cycle = not a.odd_cycle;
+    pulse1 = record p1_3 { length = length_flush_pending p1_3.length tick.half };
+    pulse2 = record p2_3 { length = length_flush_pending p2_3.length tick.half };
+    triangle = record t3 { length = length_flush_pending t3.length tick.half };
+    noise = record n3 { length = length_flush_pending n3.length tick.half };
+    dmc = d1;
+    frame = f1;
+  }
+
+-- Reads $4015 (IF-D NT21) and schedules clearing the frame IRQ flag.
+-- https://www.nesdev.org/wiki/APU#Status_($4015)
+abbrev pub apu_read_status : Apu → Apu × ℕ
+apu_read_status a =
+  let status =
+    cond (length_is_active a.pulse1.length) 1 0
+    + cond (length_is_active a.pulse2.length) 2 0
+    + cond (length_is_active a.triangle.length) 4 0
+    + cond (length_is_active a.noise.length) 8 0
+    + cond (dmc_is_active a.dmc) 16 0
+    + cond a.frame.irq_flag 64 0
+    + cond a.dmc.irq_flag 128 0 in
+  (record a { frame = frame_clear_irq a.frame }, status)
+
+-- Writes a CPU register ($4000-$4013, $4015, or $4017).
+-- https://www.nesdev.org/wiki/APU_registers
+abbrev pub apu_write : Apu → ℕ → ℕ → Apu
+apu_write a addr val =
+  cond (leb 16384 addr && leb addr 16387)
+    (record a { pulse1 = pulse_write a.pulse1 (addr - 16384) val })
+    (cond (leb 16388 addr && leb addr 16391)
+      (record a { pulse2 = pulse_write a.pulse2 (addr - 16388) val })
+      (cond (leb 16392 addr && leb addr 16395)
+        (record a { triangle = triangle_write a.triangle (addr - 16392) val })
+        (cond (leb 16396 addr && leb addr 16399)
+          (record a { noise = noise_write a.noise (addr - 16396) val })
+          (cond (leb 16400 addr && leb addr 16403)
+            (record a { dmc = dmc_write a.dmc (addr - 16400) val })
+            (cond (eqb addr 16405)
+              (apu_write_status a val)
+              (cond (eqb addr 16407)
+                (record a { frame = frame_write a.frame val a.odd_cycle })
+                a))))))
+
+-- Interrupt line driven by the frame counter or DMC.
+abbrev pub apu_irq : Apu → Bool
+apu_irq a = (a.frame.irq_flag && not a.frame.irq_inhibit) || a.dmc.irq_flag
+
+abbrev pub apu_dmc_request : Apu → Option ℕ
+apu_dmc_request a = dmc_request a.dmc
+
+abbrev pub apu_dmc_supply : Apu → ℕ → Apu
+apu_dmc_supply a val = record a { dmc = dmc_supply a.dmc val }
+
+abbrev pub apu_levels : Apu → Levels
+apu_levels a = record {
+  pulse1 = pulse_output a.pulse1;
+  pulse2 = pulse_output a.pulse2;
+  triangle = triangle_output a.triangle;
+  noise = noise_output a.noise;
+  dmc = dmc_output a.dmc;
+}
