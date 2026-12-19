@@ -1,15 +1,222 @@
-//! apucheck: drives the APU alone, one command per line of input.
+//! apucheck: drives the APU alone, one command per line of stdin.
 //!
-//! Placeholder: prints its name and exits. tests/test_apu.py drives it.
+//! Usage:
+//!   apucheck        # power on NTSC APU
+//!   apucheck pal    # power on PAL APU
+//!
+//! Protocol (blank lines and lines starting with `#` are ignored):
+//!   w ADDR DATA     write hex byte DATA to hex register ADDR ($4000-$4013, $4015, $4017)
+//!   r               read $4015 and print two-digit uppercase hex (clears frame IRQ flag)
+//!   c N             clock the APU for N decimal CPU cycles
+//!   reset           assert reset on the APU
+//!   irq             print `1` if apu.irq() is true, else `0`
+//!   lv              print the five DAC levels in decimal: `p1 p2 tri noise dmc`
+//!   dmc             print the pending DMC sample request address as 4-digit hex, or `-`
+//!   supply DATA     supply hex byte DATA via apu.dmc_supply(DATA)
+//!   trace N         clock N decimal CPU cycles and print `CYC p1 p2 tri noise dmc`
+//!                   whenever levels() changes from the previous cycle, where CYC is
+//!                   the absolute CPU cycle count after that clock (1-based from power-on)
+//!
+//! Numbers accept optional `0x`, `0X`, or `$` prefixes for hex commands.
+//! Returns exit code 0 on EOF, non-zero on bad arguments or malformed commands.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+use apu::{Apu, Levels};
+use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+struct Runner {
+    apu: Apu,
+    cycles: u64,
+    out: String,
+}
+
+fn strip_hex_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("0x") {
+        rest
+    } else if let Some(rest) = s.strip_prefix("0X") {
+        rest
+    } else if let Some(rest) = s.strip_prefix('$') {
+        rest
+    } else {
+        s
+    }
+}
+
+fn parse_hex_u16(s: &str) -> Option<u16> {
+    match u16::from_str_radix(strip_hex_prefix(s), 16) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+fn parse_hex_u8(s: &str) -> Option<u8> {
+    match u8::from_str_radix(strip_hex_prefix(s), 16) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+fn parse_dec_u64(s: &str) -> Option<u64> {
+    match s.parse::<u64>() {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+fn push_levels(out: &mut String, lv: Levels) {
+    out.push_str(&format!(
+        "{} {} {} {} {}\n",
+        lv.pulse1, lv.pulse2, lv.triangle, lv.noise, lv.dmc
+    ));
+}
+
+fn exec_command(runner: &mut Runner, parts: &[&str]) -> Result<(), String> {
+    match parts[0] {
+        "w" => {
+            if parts.len() != 3 {
+                return Err(String::from("usage: w ADDR DATA"));
+            }
+            let addr = match parse_hex_u16(parts[1]) {
+                Some(v) => v,
+                None => return Err(format!("bad address: {}", parts[1])),
+            };
+            let data = match parse_hex_u8(parts[2]) {
+                Some(v) => v,
+                None => return Err(format!("bad byte: {}", parts[2])),
+            };
+            runner.apu.write(addr, data);
+        }
+        "r" => {
+            let val = runner.apu.read_status();
+            runner.out.push_str(&format!("{:02X}\n", val));
+        }
+        "c" => {
+            if parts.len() != 2 {
+                return Err(String::from("usage: c N"));
+            }
+            let count = match parse_dec_u64(parts[1]) {
+                Some(v) => v,
+                None => return Err(format!("bad cycle count: {}", parts[1])),
+            };
+            let mut i = 0u64;
+            while i < count {
+                runner.apu.clock();
+                runner.cycles = runner.cycles.wrapping_add(1);
+                i = i.wrapping_add(1);
+            }
+        }
+        "reset" => {
+            runner.apu.reset();
+        }
+        "irq" => {
+            let bit = if runner.apu.irq() { "1\n" } else { "0\n" };
+            runner.out.push_str(bit);
+        }
+        "lv" => {
+            push_levels(&mut runner.out, runner.apu.levels());
+        }
+        "dmc" => match runner.apu.dmc_request() {
+            Some(addr) => runner.out.push_str(&format!("{:04X}\n", addr)),
+            None => runner.out.push_str("-\n"),
+        },
+        "supply" => {
+            if parts.len() != 2 {
+                return Err(String::from("usage: supply DATA"));
+            }
+            let data = match parse_hex_u8(parts[1]) {
+                Some(v) => v,
+                None => return Err(format!("bad byte: {}", parts[1])),
+            };
+            runner.apu.dmc_supply(data);
+        }
+        "trace" => exec_trace(runner, parts)?,
+        other => return Err(format!("unknown command: {}", other)),
+    }
+    Ok(())
+}
+
+fn exec_trace(runner: &mut Runner, parts: &[&str]) -> Result<(), String> {
+    if parts.len() != 2 {
+        return Err(String::from("usage: trace N"));
+    }
+    let count = match parse_dec_u64(parts[1]) {
+        Some(v) => v,
+        None => return Err(format!("bad cycle count: {}", parts[1])),
+    };
+    let mut prev = runner.apu.levels();
+    let mut i = 0u64;
+    while i < count {
+        runner.apu.clock();
+        runner.cycles = runner.cycles.wrapping_add(1);
+        let cur = runner.apu.levels();
+        if cur != prev {
+            runner.out.push_str(&format!("{} ", runner.cycles));
+            push_levels(&mut runner.out, cur);
+            prev = cur;
+        }
+        i = i.wrapping_add(1);
+    }
+    Ok(())
+}
+
+fn parse_region() -> Result<bool, String> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() == 1 {
+        Ok(false)
+    } else if args.len() == 2 && args[1] == "pal" {
+        Ok(true)
+    } else if args.len() == 2 && args[1] == "ntsc" {
+        Ok(false)
+    } else {
+        Err(String::from("usage: apucheck [ntsc|pal]"))
+    }
+}
+
 fn main() -> ExitCode {
-    let apu = apu::Apu::power_on(false);
-    let _ = apu.irq();
-    let _ = io::stdout().write_all(b"apucheck\n");
+    let pal = match parse_region() {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = io::stderr().write_all(msg.as_bytes());
+            let _ = io::stderr().write_all(b"\n");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut runner = Runner {
+        apu: Apu::power_on(pal),
+        cycles: 0,
+        out: String::new(),
+    };
+
+    let stdin = io::stdin();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match stdin.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                let _ = io::stderr().write_all(b"failed reading stdin\n");
+                return ExitCode::FAILURE;
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if let Err(msg) = exec_command(&mut runner, &parts) {
+            let err_line = format!("error: {}\n", msg);
+            let _ = io::stderr().write_all(err_line.as_bytes());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if !runner.out.is_empty() {
+        let _ = io::stdout().write_all(runner.out.as_bytes());
+    }
     ExitCode::SUCCESS
 }
