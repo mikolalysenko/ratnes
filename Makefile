@@ -35,7 +35,7 @@ fast: flags = -O3 --whole-program
 dev fast:
 	mkdir -p $(OUT)
 	$(build) --crate-name ratnes --output $(OUT)/ratnes-$@ $(library) $(crates) \
-		ratnes=src/main.rt,core,std,cart,nes,movie
+		ratnes=src/main.rt,core,std,cart,nes,movie,search
 
 # The harnesses that tests drive: see each one's first lines under tools.
 cpucheck:
