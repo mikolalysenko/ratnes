@@ -1,0 +1,89 @@
+"""The rules in AGENTS.md that a program can check, over the source itself.
+
+These keep the machine's crates provable: no IO or host state, no trait
+objects, no unsafe code, and functions small enough to check one at a time.
+"""
+import os
+import re
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The longest function allowed, in lines. AGENTS.md asks for about 60.
+LONGEST = 100
+
+# What the machine's crates may not mention, and why.
+FORBIDDEN = [
+    (r"\bunsafe\b", "unsafe code"),
+    (r"\bdyn\b", "trait objects"),
+    (r"\bstatic\s+mut\b", "mutable statics"),
+    (r"\bstd::(fs|io|env|net|process|thread|time|sync)\b", "IO or host state"),
+    (r"\b(println|eprintln|print|eprint)!", "printing"),
+    (r"\b(RefCell|Rc|Arc|Mutex|Cell)\s*<", "shared mutable state"),
+]
+
+
+def sources(*parts):
+    top = os.path.join(ROOT, *parts)
+    for folder, _, names in sorted(os.walk(top)):
+        for name in sorted(names):
+            if name.endswith(".rt") or name.endswith(".rs"):
+                yield os.path.join(folder, name)
+
+
+def code_lines(path):
+    """The file's lines with `//` comments removed, numbered from 1."""
+    with open(path, encoding="utf-8") as source:
+        for number, line in enumerate(source, 1):
+            yield number, re.sub(r"//.*", "", line.rstrip("\n"))
+
+
+def functions(path):
+    """(name, first line, length) of each function, by indentation."""
+    lines = list(code_lines(path))
+    for index, (number, line) in enumerate(lines):
+        match = re.match(r"^(\s*)(pub(\([a-z]+\))? )?(const )?fn (\w+)", line)
+        if not match:
+            continue
+        indent = match.group(1)
+        for later, text in lines[index:]:
+            if text == indent + "}":
+                yield match.group(5), number, later - number + 1
+                break
+
+
+class Rules(unittest.TestCase):
+    def test_crate_roots_use_the_dialect(self):
+        roots = [path for path in sources("crates") if path.endswith(os.path.join("src", "lib.rt"))]
+        self.assertTrue(roots)
+        for path in roots:
+            with open(path, encoding="utf-8") as source:
+                text = source.read()
+            with self.subTest(path=os.path.relpath(path, ROOT)):
+                self.assertIn("#![dialect(Rust)]", text)
+                self.assertIn('#![targets("x86_64-linux")]', text)
+
+    def test_the_machine_does_no_io(self):
+        for path in sources("crates"):
+            for number, line in code_lines(path):
+                for pattern, what in FORBIDDEN:
+                    with self.subTest(path=os.path.relpath(path, ROOT), line=number, rule=what):
+                        self.assertIsNone(re.search(pattern, line), line.strip())
+
+    def test_functions_are_small(self):
+        for top in ("crates", "src", "tools"):
+            for path in sources(top):
+                for name, number, length in functions(path):
+                    with self.subTest(path=os.path.relpath(path, ROOT), function=name, line=number):
+                        self.assertLessEqual(length, LONGEST)
+
+    def test_no_rom_images_are_tracked(self):
+        for folder, _, names in os.walk(ROOT):
+            if os.sep + "." in folder or os.sep + "roms" in folder or os.sep + "build" in folder:
+                continue
+            for name in names:
+                with self.subTest(file=name):
+                    self.assertFalse(name.lower().endswith((".nes", ".fds", ".unf", ".unif")))
+
+
+if __name__ == "__main__":
+    unittest.main()
