@@ -1,7 +1,16 @@
-//! `ratnes run`: step a ROM with no display and print what was asked for.
+//! `ratnes run`: step a ROM and emit requested traces, hashes, screen text,
+//! PNG frames, WAV audio, recorded movies, and exact timing.
+//!
+//! Frame hash format (regression oracle, fixed):
+//!   `hash frame=<F> cycles=<C> sha256=<HEX>`
+//! where `<F>` is the completed frame count, `<C>` is the total CPU cycle
+//! count, and `<HEX>` is the lowercase hex SHA-256 of the raw 9-bit PPU picture
+//! (61,440 little-endian `u16` values, each masked with `0x01FF`, 122,880 bytes).
 #![dialect(Rust)]
 
-use nes::{Input, Nes, Output, PowerOn};
+use cart::{CartError, Region, Rom};
+use movie::{ExpansionDevice, Frame, Movie, PortDevice};
+use nes::{Input, Nes, Output, PowerOn, RamInit};
 use std::process::ExitCode;
 
 /// Default cycle limit when `--blargg` is used without `--cycles` or `--frames`.
@@ -32,11 +41,63 @@ pub struct Options {
     pub trace: bool,
     /// Monitor blargg's cartridge RAM protocol at $6000-$6004 and report the result.
     pub blargg: bool,
+    /// Write final PNG (or `%d`-formatted series with `png_every`).
+    pub png: Option<String>,
+    pub png_every: u64,
+    /// Print frame hash line at end of run.
+    pub hash: bool,
+    /// Print frame hash line every K completed frames.
+    pub hash_every: u64,
+    /// Print the first nametable (32x30 tiles) as ASCII text at end of run.
+    pub screen: bool,
+    /// Write 16-bit mono 48 kHz WAV audio of the run.
+    pub wav: Option<String>,
+    /// Replay an `.fm2` or `.rnm` movie.
+    pub movie: Option<String>,
+    /// Bypass ROM hash mismatch refusal when replaying a movie.
+    pub force: bool,
+    /// Record executed frames to a `.rnm` movie file.
+    pub record: Option<String>,
+    /// Print exact timing and lag frame statistics at end of run.
+    pub time: bool,
+}
+
+impl Options {
+    pub fn new() -> Options {
+        Options {
+            rom: String::new(),
+            frames: 0,
+            cycles: 0,
+            pc: None,
+            trace: false,
+            blargg: false,
+            png: None,
+            png_every: 0,
+            hash: false,
+            hash_every: 0,
+            screen: false,
+            wav: None,
+            movie: None,
+            force: false,
+            record: None,
+            time: false,
+        }
+    }
+}
+
+struct RunState {
+    completed_frames: u64,
+    lag_frames: u64,
+    total_cycles: u64,
+    total_master: u64,
+    recorded: Vec<Frame>,
+    resampler: Option<crate::wav::Resampler>,
+    trace_lines: String,
+    entry: Option<u16>,
 }
 
 pub fn run(options: &Options) -> ExitCode {
-    if !options.blargg && options.frames == 0 && options.cycles == 0 {
-        crate::say("ratnes: give --frames or --cycles\n");
+    if !validate_options(options) {
         return ExitCode::FAILURE;
     }
     let image = match std::fs::read(&options.rom) {
@@ -53,9 +114,24 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut nes = match Nes::power_on(rom, PowerOn::default()) {
+
+    let loaded_movie = match load_movie(options, &image, &rom) {
+        Ok(m) => m,
+        Err(()) => return ExitCode::FAILURE,
+    };
+
+    if !options.blargg && options.frames == 0 && options.cycles == 0 && loaded_movie.is_none() {
+        crate::say("ratnes: give --frames, --cycles, or --movie\n");
+        return ExitCode::FAILURE;
+    }
+
+    let power_on = match &loaded_movie {
+        Some(m) => to_nes_power_on(m.header.power_on),
+        None => PowerOn::default(),
+    };
+    let mut nes = match Nes::power_on(rom, power_on) {
         Ok(nes) => nes,
-        Err(_) => {
+        Err(CartError::UnsupportedMapper(_)) => {
             if options.blargg {
                 crate::print("status: unsupported\n");
                 return ExitCode::from(3);
@@ -64,40 +140,431 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
     let mut out = Output::new();
+    out.want_audio = options.wav.is_some();
     if options.blargg {
         return run_blargg(&mut nes, &mut out, options);
     }
-    run_normal(&mut nes, &mut out, options)
+    run_normal(&mut nes, &mut out, &image, power_on, loaded_movie.as_ref(), options)
 }
 
-fn run_normal(nes: &mut Nes, out: &mut Output, options: &Options) -> ExitCode {
-    let mut entry = options.pc;
-    let mut lines = String::new();
-    loop {
-        if options.cycles != 0 && nes.clock.cycles >= options.cycles {
-            break;
-        }
-        if options.frames != 0 && nes.ppu.frame >= options.frames {
-            break;
-        }
-        if nes.cpu.sync() {
-            if let Some(pc) = entry {
-                nes.cpu.jump(pc);
-                entry = None;
+fn validate_options(options: &Options) -> bool {
+    if options.png_every != 0 {
+        match &options.png {
+            Some(pattern) => {
+                if crate::png::format_series_path(pattern, 0).is_none() {
+                    crate::say("ratnes: --png-every requires %d in --png path\n");
+                    return false;
+                }
             }
-            if options.trace {
-                trace(&nes, &mut lines);
-                if lines.len() >= 65536 {
-                    crate::print(&lines);
-                    lines.clear();
+            None => {
+                crate::say("ratnes: --png-every requires --png\n");
+                return false;
+            }
+        }
+    }
+    if let Some(ref rec) = options.record {
+        if !rec.ends_with(".rnm") {
+            crate::say("ratnes: --record expects a .rnm path\n");
+            return false;
+        }
+    }
+    true
+}
+
+fn load_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Option<Movie>, ()> {
+    let path = match &options.movie {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let is_fm2 = path.ends_with(".fm2");
+    let is_rnm = path.ends_with(".rnm");
+    if !is_fm2 && !is_rnm {
+        crate::say("ratnes: unknown movie extension (expected .fm2 or .rnm)\n");
+        return Err(());
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read movie file\n");
+            return Err(());
+        }
+    };
+    let m = if is_fm2 {
+        movie::fm2::parse(&bytes)
+    } else {
+        movie::rnm::parse(&bytes)
+    };
+    let m = match m {
+        Ok(m) => m,
+        Err(err) => {
+            crate::say(&format!("ratnes: {}\n", err.describe()));
+            return Err(());
+        }
+    };
+    if !options.force && !verify_rom_hashes(&m, image, rom) {
+        return Err(());
+    }
+    Ok(Some(m))
+}
+
+fn verify_rom_hashes(m: &Movie, image: &[u8], rom: &Rom) -> bool {
+    if let Some(expected) = m.header.rom_sha256 {
+        let actual = movie::sha256::sha256(image);
+        if actual != expected {
+            crate::say(&format!(
+                "ratnes: ROM SHA-256 mismatch (movie {}, rom {}); pass --force to override\n",
+                movie::sha256::to_hex(&expected),
+                movie::sha256::to_hex(&actual),
+            ));
+            return false;
+        }
+    }
+    if let Some(expected) = m.header.rom_md5 {
+        // FM2 romChecksum is the MD5 of PRG ROM followed by CHR ROM (no iNES header).
+        // https://fceux.com/web/FM2.html
+        let actual = prg_chr_md5(&rom.prg, &rom.chr);
+        if actual != expected {
+            crate::say(&format!(
+                "ratnes: ROM MD5 mismatch (movie {}, rom {}); pass --force to override\n",
+                movie::md5::to_hex(&expected),
+                movie::md5::to_hex(&actual),
+            ));
+            return false;
+        }
+    }
+    true
+}
+
+fn prg_chr_md5(prg: &[u8], chr: &[u8]) -> [u8; 16] {
+    let mut data: Vec<u8> = Vec::with_capacity(prg.len() + chr.len());
+    data.extend_from_slice(prg);
+    data.extend_from_slice(chr);
+    movie::md5::md5(&data)
+}
+
+fn to_nes_power_on(po: movie::PowerOn) -> PowerOn {
+    let ram = match po.ram {
+        movie::RamInit::Fill(v) => RamInit::Fill(v),
+        movie::RamInit::Stripes => RamInit::Stripes,
+    };
+    PowerOn { ram, alignment: po.alignment, ane_magic: po.ane_magic, lxa_magic: po.lxa_magic }
+}
+
+fn to_movie_power_on(po: PowerOn) -> movie::PowerOn {
+    let ram = match po.ram {
+        RamInit::Fill(v) => movie::RamInit::Fill(v),
+        RamInit::Stripes => movie::RamInit::Stripes,
+    };
+    movie::PowerOn { ram, alignment: po.alignment, ane_magic: po.ane_magic, lxa_magic: po.lxa_magic }
+}
+
+fn to_movie_region(region: Region) -> movie::Region {
+    match region {
+        Region::Ntsc => movie::Region::Ntsc,
+        Region::Pal => movie::Region::Pal,
+        Region::Dendy => movie::Region::Dendy,
+    }
+}
+
+fn frame_for(loaded: Option<&Movie>, index: u64) -> Frame {
+    match loaded {
+        Some(m) => {
+            if (index as usize) < m.frames.len() {
+                m.frames[index as usize]
+            } else {
+                Frame::empty()
+            }
+        }
+        None => Frame::empty(),
+    }
+}
+
+fn run_normal(
+    nes: &mut Nes,
+    out: &mut Output,
+    image: &[u8],
+    power_on: PowerOn,
+    loaded_movie: Option<&Movie>,
+    options: &Options,
+) -> ExitCode {
+    let timing = nes::clock::timing(nes.region);
+    let resampler = if options.wav.is_some() {
+        Some(crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div))
+    } else {
+        None
+    };
+    let mut state = RunState {
+        completed_frames: 0,
+        lag_frames: 0,
+        total_cycles: 0,
+        total_master: 0,
+        recorded: Vec::new(),
+        resampler,
+        trace_lines: String::new(),
+        entry: options.pc,
+    };
+
+    let movie_len = match loaded_movie {
+        Some(m) => Some(m.frames.len() as u64),
+        None => None,
+    };
+    let no_explicit_limit = options.frames == 0 && options.cycles == 0;
+    let mut cur_frame = frame_for(loaded_movie, 0);
+
+    loop {
+        if options.cycles != 0 && state.total_cycles >= options.cycles {
+            break;
+        }
+        if options.frames != 0 && state.completed_frames >= options.frames {
+            break;
+        }
+        if no_explicit_limit {
+            if let Some(len) = movie_len {
+                if state.completed_frames >= len {
+                    break;
                 }
             }
         }
-        nes.cycle(Input::none(), out);
+        let prev_frame = nes.frames();
+        if !step_one_cycle(nes, out, &mut state, cur_frame, options) {
+            return ExitCode::FAILURE;
+        }
+        if nes.frames() != prev_frame {
+            if !nes.ports.polled {
+                state.lag_frames += 1;
+            }
+            nes.ports.polled = false;
+            if options.record.is_some() {
+                state.recorded.push(cur_frame);
+            }
+            state.completed_frames += 1;
+            if !on_frame_boundary(nes, out, &state, options) {
+                return ExitCode::FAILURE;
+            }
+            cur_frame = frame_for(loaded_movie, state.completed_frames);
+            if cur_frame.power {
+                if !power_cycle(nes, out, image, power_on, options.wav.is_some()) {
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
     }
-    crate::print(&lines);
+
+    finish_outputs(nes, out, image, power_on, &state, options)
+}
+
+fn step_one_cycle(
+    nes: &mut Nes,
+    out: &mut Output,
+    state: &mut RunState,
+    cur_frame: Frame,
+    options: &Options,
+) -> bool {
+    if nes.cpu.sync() {
+        if let Some(pc) = state.entry {
+            nes.cpu.jump(pc);
+            state.entry = None;
+        }
+        if options.trace {
+            trace(nes, &mut state.trace_lines);
+            if state.trace_lines.len() >= 65536 {
+                crate::print(&state.trace_lines);
+                state.trace_lines.clear();
+            }
+        }
+    }
+    let master_before = nes.clock.master;
+    nes.cycle(Input { pads: cur_frame.pads, reset: cur_frame.reset }, out);
+    state.total_cycles += 1;
+    state.total_master += nes.clock.master - master_before;
+    if let Some(ref mut r) = state.resampler {
+        let mut i = 0;
+        while i < out.audio.len() {
+            let lv = out.audio[i];
+            r.push(lv.pulse1, lv.pulse2, lv.triangle, lv.noise, lv.dmc);
+            i += 1;
+        }
+        out.audio.clear();
+    }
+    true
+}
+
+fn power_cycle(
+    nes: &mut Nes,
+    out: &mut Output,
+    image: &[u8],
+    power_on: PowerOn,
+    want_audio: bool,
+) -> bool {
+    let rom = match cart::parse(image) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::say("ratnes: failed to re-parse ROM during power cycle\n");
+            return false;
+        }
+    };
+    *nes = match Nes::power_on(rom, power_on) {
+        Ok(n) => n,
+        Err(_) => {
+            crate::say("ratnes: failed to power cycle cartridge\n");
+            return false;
+        }
+    };
+    *out = Output::new();
+    out.want_audio = want_audio;
+    true
+}
+
+fn on_frame_boundary(nes: &Nes, out: &Output, state: &RunState, options: &Options) -> bool {
+    let f = state.completed_frames;
+    if options.hash_every != 0 && f % options.hash_every == 0 {
+        print_hash(f, state.total_cycles, &out.video.pixels);
+    }
+    if options.png_every != 0 && f % options.png_every == 0 {
+        if let Some(ref pattern) = options.png {
+            let path = match crate::png::format_series_path(pattern, f) {
+                Some(p) => p,
+                None => {
+                    crate::say("ratnes: --png-every requires %d in --png path\n");
+                    return false;
+                }
+            };
+            let bytes = crate::png::encode(&out.video.pixels, nes.region);
+            if std::fs::write(&path, bytes).is_err() {
+                crate::say("ratnes: cannot write PNG file\n");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn finish_outputs(
+    nes: &Nes,
+    out: &Output,
+    image: &[u8],
+    power_on: PowerOn,
+    state: &RunState,
+    options: &Options,
+) -> ExitCode {
+    if !state.trace_lines.is_empty() {
+        crate::print(&state.trace_lines);
+    }
+    if options.hash {
+        print_hash(state.completed_frames, state.total_cycles, &out.video.pixels);
+    }
+    if options.screen {
+        print_screen(&nes.ppu.ciram);
+    }
+    if options.png_every == 0 {
+        if let Some(ref path) = options.png {
+            let bytes = crate::png::encode(&out.video.pixels, nes.region);
+            if std::fs::write(path, bytes).is_err() {
+                crate::say("ratnes: cannot write PNG file\n");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(ref path) = options.wav {
+        if let Some(ref r) = state.resampler {
+            let bytes = crate::wav::encode_wav(&r.samples);
+            if std::fs::write(path, bytes).is_err() {
+                crate::say("ratnes: cannot write WAV file\n");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(ref path) = options.record {
+        if !write_recording(path, image, nes, power_on, &state.recorded) {
+            return ExitCode::FAILURE;
+        }
+    }
+    if options.time {
+        print_time(state, nes.region);
+    }
     ExitCode::SUCCESS
+}
+
+fn write_recording(
+    path: &str,
+    image: &[u8],
+    nes: &Nes,
+    power_on: PowerOn,
+    frames: &[Frame],
+) -> bool {
+    let mut m = Movie::new();
+    m.header.region = to_movie_region(nes.region);
+    m.header.power_on = to_movie_power_on(power_on);
+    m.header.rom_sha256 = Some(movie::sha256::sha256(image));
+    m.header.rom_md5 = Some(prg_chr_md5(&nes.cart.rom.prg, &nes.cart.rom.chr));
+    m.header.ports = [PortDevice::Gamepad, PortDevice::Gamepad];
+    m.header.expansion = ExpansionDevice::None;
+    let mut i = 0;
+    while i < frames.len() {
+        m.frames.push(frames[i]);
+        i += 1;
+    }
+    let text = movie::rnm::write(&m);
+    if std::fs::write(path, text).is_err() {
+        crate::say("ratnes: cannot write recording file\n");
+        return false;
+    }
+    true
+}
+
+fn print_hash(frame: u64, cycles: u64, pixels: &[u16; 61440]) {
+    let mut raw: Vec<u8> = Vec::with_capacity(pixels.len() * 2);
+    let mut i = 0;
+    while i < pixels.len() {
+        let p = pixels[i] & 0x01FF;
+        raw.extend_from_slice(&p.to_le_bytes());
+        i += 1;
+    }
+    let digest = movie::sha256::sha256(&raw);
+    crate::print(&format!(
+        "hash frame={} cycles={} sha256={}\n",
+        frame,
+        cycles,
+        movie::sha256::to_hex(&digest),
+    ));
+}
+
+fn print_screen(ciram: &[u8; 2048]) {
+    let mut out = String::with_capacity(30 * 33);
+    let mut row = 0;
+    while row < 30 {
+        let mut col = 0;
+        while col < 32 {
+            let tile = ciram[row * 32 + col];
+            if tile >= 0x20 && tile <= 0x7E {
+                out.push(tile as char);
+            } else {
+                out.push('.');
+            }
+            col += 1;
+        }
+        out.push('\n');
+        row += 1;
+    }
+    crate::print(&out);
+}
+
+fn print_time(state: &RunState, region: Region) {
+    let elapsed = movie::time::for_region(state.total_master, to_movie_region(region));
+    let formatted = movie::time::format_hms_ms(elapsed);
+    crate::print(&format!(
+        "frames: {}\nlag: {}\ncycles: {}\nmaster: {}\ntime: {}\nexact: {} + {}/{} s\n",
+        state.completed_frames,
+        state.lag_frames,
+        state.total_cycles,
+        state.total_master,
+        formatted,
+        elapsed.seconds,
+        elapsed.rem_num,
+        elapsed.rem_den,
+    ));
 }
 
 /// True when blargg's signature ($DE $B0 $61) is present at $6001-$6003.

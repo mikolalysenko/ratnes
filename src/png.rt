@@ -1,0 +1,232 @@
+//! Presentation only: turns the machine's 9-bit PPU pixels into RGB PNG files.
+//!
+//! Outside the machine semantics (docs/design.md): nothing here feeds back
+//! into `Nes`.
+//!
+//! Palette: the 64-entry 2C02 RGB table (`2C02G_wiki.pal` from
+//! https://www.nesdev.org/wiki/PPU_palettes), encoded as 0xRRGGBB integers.
+//! Emphasis: bits 6-8 of each pixel hold PPUMASK bits 5-7. As described at
+//! https://www.nesdev.org/wiki/PPU_palettes and
+//! https://www.nesdev.org/wiki/Colour_emphasis, each active emphasis bit
+//! attenuates the other two colour channels (factor ~0.746 from the NTSC
+//! composite signal measurements; Red and Green swap on PAL 2C07 / Dendy).
+//!
+//! PNG encoding uses uncompressed (stored) DEFLATE blocks (RFC 1951),
+//! Adler-32 (RFC 1950), and IEEE CRC-32 (PNG specification).
+#![dialect(Rust)]
+
+use cart::Region;
+
+pub const WIDTH: usize = 256;
+pub const HEIGHT: usize = 240;
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const MAX_STORED_BLOCK: usize = 65535;
+const ADLER_MOD: u32 = 65521;
+
+/// Attenuation multiplier for non-emphasized channels, in thousandths (~0.746).
+/// https://www.nesdev.org/wiki/NTSC_video#Color_tint_bits
+const EMPH_NUM: u32 = 746;
+const EMPH_DEN: u32 = 1000;
+
+/// 64-entry 2C02 RGB palette (`2C02G_wiki.pal`).
+/// Source: https://www.nesdev.org/wiki/PPU_palettes
+const PALETTE_2C02: [u32; 64] = [
+    0x626262, 0x001FB2, 0x2404C8, 0x5200B2, 0x730076, 0x800024, 0x730B00, 0x522800,
+    0x244400, 0x005700, 0x005C00, 0x005324, 0x003C76, 0x000000, 0x000000, 0x000000,
+    0xABABAB, 0x0D57FF, 0x4B30FF, 0x8A13FF, 0xBC08D6, 0xD2126A, 0xC72E00, 0x9D5400,
+    0x687A00, 0x1A9600, 0x00A200, 0x009E35, 0x007CBD, 0x000000, 0x000000, 0x000000,
+    0xFFFFFF, 0x55BFFF, 0x948BFF, 0xD365FF, 0xFF4FFF, 0xFF53C6, 0xFF735A, 0xFCA02A,
+    0xC6CC00, 0x5EF800, 0x2DEB46, 0x00E4A4, 0x00CCFF, 0x787878, 0x000000, 0x000000,
+    0xFFFFFF, 0xBEE8FF, 0xD4D4FF, 0xE8C8FF, 0xFBC4FF, 0xFCC4E9, 0xFCD4C4, 0xFCE4B2,
+    0xEFECA8, 0xC4F8B8, 0xB4F8C8, 0xA2F8E2, 0xA2F8FC, 0xC4C4C4, 0x000000, 0x000000,
+];
+
+/// Converts one 9-bit PPU pixel (bits 0-5 palette index, bits 6-8 emphasis)
+/// to `(r, g, b)`.
+pub fn pixel_to_rgb(pixel: u16, region: Region) -> (u8, u8, u8) {
+    let index = (pixel & 0x3F) as usize;
+    let rgb = PALETTE_2C02[index];
+    let mut r = (rgb >> 16) & 0xFF;
+    let mut g = (rgb >> 8) & 0xFF;
+    let mut b = rgb & 0xFF;
+
+    let emph = (pixel >> 6) & 0x07;
+    if emph != 0 && (index & 0x0F) < 0x0E {
+        // On NTSC (2C02), bit 0 = Red, bit 1 = Green, bit 2 = Blue.
+        // On PAL (2C07) and Dendy, bits 0 and 1 are swapped.
+        let (r_bit, g_bit) = match region {
+            Region::Ntsc => (0x01u16, 0x02u16),
+            Region::Pal | Region::Dendy => (0x02u16, 0x01u16),
+        };
+        let b_bit = 0x04u16;
+        if (emph & (g_bit | b_bit)) != 0 {
+            r = (r * EMPH_NUM) / EMPH_DEN;
+        }
+        if (emph & (r_bit | b_bit)) != 0 {
+            g = (g * EMPH_NUM) / EMPH_DEN;
+        }
+        if (emph & (r_bit | g_bit)) != 0 {
+            b = (b * EMPH_NUM) / EMPH_DEN;
+        }
+    }
+    (r as u8, g as u8, b as u8)
+}
+
+/// Encodes a 256x240 frame of 9-bit PPU pixels as an 8-bit RGB PNG image.
+pub fn encode(pixels: &[u16], region: Region) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::with_capacity(HEIGHT * (1 + WIDTH * 3));
+    let mut y = 0;
+    while y < HEIGHT {
+        raw.push(0); // Filter type 0 (None)
+        let row_start = y * WIDTH;
+        let mut x = 0;
+        while x < WIDTH {
+            let p = if row_start + x < pixels.len() {
+                pixels[row_start + x]
+            } else {
+                0
+            };
+            let (r, g, b) = pixel_to_rgb(p, region);
+            raw.push(r);
+            raw.push(g);
+            raw.push(b);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    let zdata = zlib_stored(&raw);
+    let table = make_crc_table();
+
+    let mut out: Vec<u8> = Vec::with_capacity(zdata.len() + 128);
+    out.extend_from_slice(&PNG_SIGNATURE);
+
+    let ihdr = make_ihdr(WIDTH as u32, HEIGHT as u32);
+    write_chunk(&mut out, b"IHDR", &ihdr, &table);
+    write_chunk(&mut out, b"IDAT", &zdata, &table);
+    write_chunk(&mut out, b"IEND", &[], &table);
+    out
+}
+
+/// Replaces the first `%d` in `pattern` with decimal `frame`.
+pub fn format_series_path(pattern: &str, frame: u64) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'%' && bytes[i + 1] == b'd' {
+            let prefix = &pattern[0..i];
+            let suffix = &pattern[i + 2..pattern.len()];
+            return Some(format!("{}{}{}", prefix, frame, suffix));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn make_ihdr(width: u32, height: u32) -> [u8; 13] {
+    let wb = width.to_be_bytes();
+    let hb = height.to_be_bytes();
+    [
+        wb[0], wb[1], wb[2], wb[3],
+        hb[0], hb[1], hb[2], hb[3],
+        8, // bit depth: 8
+        2, // color type: truecolour RGB
+        0, // compression method: deflate
+        0, // filter method: adaptive
+        0, // interlace method: none
+    ]
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len() + 32);
+    // CMF = 0x78 (deflate, 32K window), FLG = 0x01 (check bits valid, no dict).
+    out.push(0x78);
+    out.push(0x01);
+
+    let mut pos = 0;
+    while pos < raw.len() || (raw.is_empty() && pos == 0) {
+        let remaining = raw.len() - pos;
+        let len = if remaining > MAX_STORED_BLOCK {
+            MAX_STORED_BLOCK
+        } else {
+            remaining
+        };
+        let is_last = pos + len >= raw.len();
+        out.push(if is_last { 0x01 } else { 0x00 });
+        let len_u16 = len as u16;
+        let nlen_u16 = len_u16 ^ 0xFFFF;
+        out.extend_from_slice(&len_u16.to_le_bytes());
+        out.extend_from_slice(&nlen_u16.to_le_bytes());
+        out.extend_from_slice(&raw[pos..pos + len]);
+        pos += len;
+        if raw.is_empty() {
+            break;
+        }
+    }
+
+    let adler = adler32(raw);
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    let mut i = 0;
+    while i < data.len() {
+        a = (a + data[i] as u32) % ADLER_MOD;
+        b = (b + a) % ADLER_MOD;
+        i += 1;
+    }
+    (b << 16) | a
+}
+
+fn make_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut n = 0usize;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB88320 ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+            k += 1;
+        }
+        table[n] = c;
+        n += 1;
+    }
+    table
+}
+
+fn crc32(table: &[u32; 256], kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut c: u32 = 0xFFFF_FFFF;
+    let mut i = 0;
+    while i < 4 {
+        let idx = ((c ^ kind[i] as u32) & 0xFF) as usize;
+        c = table[idx] ^ (c >> 8);
+        i += 1;
+    }
+    i = 0;
+    while i < data.len() {
+        let idx = ((c ^ data[i] as u32) & 0xFF) as usize;
+        c = table[idx] ^ (c >> 8);
+        i += 1;
+    }
+    c ^ 0xFFFF_FFFF
+}
+
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8], table: &[u32; 256]) {
+    let len = data.len() as u32;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let c = crc32(table, kind, data);
+    out.extend_from_slice(&c.to_be_bytes());
+}
