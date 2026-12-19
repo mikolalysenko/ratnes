@@ -4,6 +4,22 @@
 use nes::{Input, Nes, Output, PowerOn};
 use std::process::ExitCode;
 
+/// Default cycle limit when `--blargg` is used without `--cycles` or `--frames`.
+/// ~44.7 seconds of NTSC CPU time (1.789773 MHz); enough headroom for
+/// instr_test-v5/official_only.nes (~45M-50M cycles).
+const DEFAULT_BLARGG_CYCLES: u64 = 80_000_000;
+
+/// How many CPU cycles to keep the reset line asserted on a `$81` request.
+const RESET_HOLD_CYCLES: u64 = 16;
+
+/// State machine for blargg's `$6000 = $81` reset request protocol.
+enum ResetState {
+    Idle,
+    Waiting(u64),
+    Holding(u64),
+    Cooldown,
+}
+
 pub struct Options {
     pub rom: String,
     /// Stop after this many frames, or cycles. Zero means no limit of that kind.
@@ -14,10 +30,12 @@ pub struct Options {
     pub pc: Option<u16>,
     /// Print one line per instruction: the registers before it runs.
     pub trace: bool,
+    /// Monitor blargg's cartridge RAM protocol at $6000-$6004 and report the result.
+    pub blargg: bool,
 }
 
 pub fn run(options: &Options) -> ExitCode {
-    if options.frames == 0 && options.cycles == 0 {
+    if !options.blargg && options.frames == 0 && options.cycles == 0 {
         crate::say("ratnes: give --frames or --cycles\n");
         return ExitCode::FAILURE;
     }
@@ -38,11 +56,22 @@ pub fn run(options: &Options) -> ExitCode {
     let mut nes = match Nes::power_on(rom, PowerOn::default()) {
         Ok(nes) => nes,
         Err(_) => {
+            if options.blargg {
+                crate::print("status: unsupported\n");
+                return ExitCode::from(3);
+            }
             crate::say("ratnes: this cartridge board is not supported yet\n");
             return ExitCode::FAILURE;
         }
     };
     let mut out = Output::new();
+    if options.blargg {
+        return run_blargg(&mut nes, &mut out, options);
+    }
+    run_normal(&mut nes, &mut out, options)
+}
+
+fn run_normal(nes: &mut Nes, out: &mut Output, options: &Options) -> ExitCode {
     let mut entry = options.pc;
     let mut lines = String::new();
     loop {
@@ -65,10 +94,145 @@ pub fn run(options: &Options) -> ExitCode {
                 }
             }
         }
-        nes.cycle(Input::none(), &mut out);
+        nes.cycle(Input::none(), out);
     }
     crate::print(&lines);
     ExitCode::SUCCESS
+}
+
+/// True when blargg's signature ($DE $B0 $61) is present at $6001-$6003.
+/// We read `nes.cart.prg_ram` directly without side effects; for the supported
+/// boards that expose WRAM at $6000-$7FFF, $6000 is offset 0 of `prg_ram`.
+fn blargg_signature(prg_ram: &[u8]) -> bool {
+    prg_ram.len() >= 4
+        && prg_ram[1] == 0xDE
+        && prg_ram[2] == 0xB0
+        && prg_ram[3] == 0x61
+}
+
+/// Reads the zero-terminated result string starting at $6004 (offset 4 of `prg_ram`).
+fn blargg_text(prg_ram: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 4;
+    while i < prg_ram.len() {
+        let b = prg_ram[i];
+        if b == 0 {
+            break;
+        }
+        if (b >= 0x20 && b <= 0x7E) || b == b'\n' || b == b'\r' || b == b'\t' {
+            out.push(b as char);
+        } else {
+            out.push('.');
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Number of CPU cycles representing 150 ms for the cartridge's region, safely
+/// above the "at least 100 msec" delay blargg's `$81` reset protocol specifies.
+fn reset_delay_cycles(nes: &Nes) -> u64 {
+    let t = nes::clock::timing(nes.region);
+    (t.hz_num * 3) / (t.hz_den * t.cpu_div * 20) + 1
+}
+
+fn print_blargg_output(header: &str, text: &str) {
+    crate::print(header);
+    if !text.is_empty() {
+        crate::print(text);
+        if !text.ends_with('\n') {
+            crate::print("\n");
+        }
+    }
+}
+
+fn step_reset_state(state: ResetState, sig: bool, status: u8, delay: u64) -> (ResetState, bool) {
+    match state {
+        ResetState::Idle => {
+            if sig && status == 0x81 {
+                (ResetState::Waiting(delay), false)
+            } else {
+                (ResetState::Idle, false)
+            }
+        }
+        ResetState::Waiting(left) => {
+            if left == 0 {
+                (ResetState::Holding(RESET_HOLD_CYCLES), false)
+            } else {
+                (ResetState::Waiting(left - 1), false)
+            }
+        }
+        ResetState::Holding(left) => {
+            if left <= 1 {
+                (ResetState::Cooldown, true)
+            } else {
+                (ResetState::Holding(left - 1), true)
+            }
+        }
+        ResetState::Cooldown => {
+            if !sig || status != 0x81 {
+                (ResetState::Idle, false)
+            } else {
+                (ResetState::Cooldown, false)
+            }
+        }
+    }
+}
+
+fn run_blargg(nes: &mut Nes, out: &mut Output, options: &Options) -> ExitCode {
+    let cycle_limit = if options.cycles == 0 && options.frames == 0 {
+        DEFAULT_BLARGG_CYCLES
+    } else {
+        options.cycles
+    };
+    let delay = reset_delay_cycles(nes);
+    let mut entry = options.pc;
+    let mut reset_state = ResetState::Idle;
+    let mut saw_sig = false;
+
+    loop {
+        if cycle_limit != 0 && nes.clock.cycles >= cycle_limit {
+            break;
+        }
+        if options.frames != 0 && nes.ppu.frame >= options.frames {
+            break;
+        }
+        if nes.cpu.sync() {
+            if let Some(pc) = entry {
+                nes.cpu.jump(pc);
+                entry = None;
+            }
+        }
+        let sig = blargg_signature(&nes.cart.prg_ram);
+        let status = if sig { nes.cart.prg_ram[0] } else { 0xFF };
+        if sig {
+            saw_sig = true;
+            if status < 0x80 {
+                let text = blargg_text(&nes.cart.prg_ram);
+                print_blargg_output(&format!("status: {:02X}\n", status), &text);
+                return if status == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+        }
+        let (next_state, reset_btn) = step_reset_state(reset_state, sig, status, delay);
+        reset_state = next_state;
+        nes.cycle(Input { pads: [0, 0], reset: reset_btn }, out);
+    }
+
+    if saw_sig {
+        let text = if blargg_signature(&nes.cart.prg_ram) {
+            blargg_text(&nes.cart.prg_ram)
+        } else {
+            String::new()
+        };
+        print_blargg_output("status: timeout\n", &text);
+    } else {
+        crate::print("status: no-signature\n");
+    }
+    ExitCode::from(2)
 }
 
 /// One line in the column layout of nestest.log, without the disassembly:
