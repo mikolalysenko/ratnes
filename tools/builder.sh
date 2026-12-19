@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Build and test this checkout on a remote x86-64 Linux builder, for hosts
+# that can't run the Rattle compiler (it is Linux-only).
+#
+#   tools/builder.sh dev            # make dev   (unproved build, seconds)
+#   tools/builder.sh test           # make test  (unproved build + test suite)
+#   tools/builder.sh run CMD ARG..  # any command inside the sandbox, at /ratnes
+#
+# It copies the working tree (not .git) to the builder, then runs make inside
+# tools/sandbox.sh there: no network, read-only sources, output under /work.
+# Runs are serialized with a lock, since builders are small and shared.
+#
+# Configuration comes from the environment, or from the file named by
+# RATNES_BUILDER_ENV (default ~/.config/ratnes/builder.env), which is sourced:
+#
+#   RATNES_BUILDER_SSH   ssh destination of the builder
+#   RATNES_BUILDER_DIR   builder directory there: upstream/ bin/ roms/ trees/ work/
+#   RATNES_TREE          name of this tree on the builder (default: folder name)
+#   RATNES_TIMEOUT       seconds before a run is killed (default 900)
+set -euo pipefail
+env_file=${RATNES_BUILDER_ENV:-$HOME/.config/ratnes/builder.env}
+# shellcheck disable=SC1090
+[[ -f $env_file ]] && source "$env_file"
+host=${RATNES_BUILDER_SSH:?set RATNES_BUILDER_SSH (see tools/builder.sh)}
+dir=${RATNES_BUILDER_DIR:?set RATNES_BUILDER_DIR (see tools/builder.sh)}
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+tree=${RATNES_TREE:-$(basename -- "$root")}
+if [[ ! $tree =~ ^[A-Za-z0-9._-]+$ || ! $dir =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    echo "builder.sh: unsafe tree or directory name" >&2
+    exit 2
+fi
+if (( $# == 0 )); then
+    echo "usage: builder.sh (dev|fast|test|TARGET.. | run COMMAND [ARG ..])" >&2
+    exit 2
+fi
+if [[ $1 == run ]]; then
+    shift
+    command=("$@")
+else
+    command=(make OUT=/work/build RATTLE=/rattle/rattle "$@")
+fi
+quoted=$(printf ' %q' "${command[@]}")
+ssh_opts=(-o BatchMode=yes -o ConnectTimeout=15)
+
+# COPYFILE_DISABLE keeps macOS tar from adding ._ files.
+COPYFILE_DISABLE=1 tar -C "$root" --no-xattrs --no-mac-metadata --exclude .git --exclude './build' --exclude './bazel-*' \
+    --exclude '__pycache__' --exclude '*.nes' -cf - . |
+    ssh "${ssh_opts[@]}" "$host" "set -e; d=$dir/trees/$tree; rm -rf \"\$d.new\"; mkdir -p \"\$d.new\"; \
+        tar -C \"\$d.new\" -xf -; rm -rf \"\$d\"; mv \"\$d.new\" \"\$d\""
+
+exec ssh "${ssh_opts[@]}" "$host" "cd $dir && exec flock $dir/lock \
+    env RATNES_BUILDER=$dir RATNES_PROJECT=$dir/trees/$tree RATNES_WORK=$dir/work/$tree \
+    timeout --kill-after=10 ${RATNES_TIMEOUT:-900} $dir/bin/sandbox.sh$quoted"
