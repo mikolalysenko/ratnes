@@ -1,0 +1,215 @@
+//! APU frame counter ($4017): 4-step and 5-step sequences for NTSC and PAL.
+//!
+//! Reference: https://www.nesdev.org/wiki/APU_Frame_Counter
+#![dialect(Rust)]
+
+/// Clocks emitted by the frame counter on one CPU cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FrameTick {
+    pub quarter: bool,
+    pub half: bool,
+}
+
+impl FrameTick {
+    pub fn none() -> FrameTick {
+        FrameTick { quarter: false, half: false }
+    }
+}
+
+/// Frame counter state, clocked every CPU cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FrameCounter {
+    pub pal: bool,
+    /// False = 4-step mode, true = 5-step mode ($4017 bit 7).
+    pub five_step: bool,
+    /// Interrupt inhibit flag ($4017 bit 6).
+    pub irq_inhibit: bool,
+    /// Frame interrupt flag (read in $4015 bit 6, cleared on read or inhibit).
+    pub irq_flag: bool,
+    /// CPU cycles elapsed since the last sequence reset (0 before first tick).
+    pub cycle: u32,
+    /// Pending mode from a recent write to $4017.
+    pub pending_mode: Option<bool>,
+    /// CPU cycles remaining until the pending $4017 write takes effect (3 or 4).
+    pub pending_delay: u8,
+}
+
+impl FrameCounter {
+    pub fn power_on(pal: bool) -> FrameCounter {
+        FrameCounter {
+            pal,
+            five_step: false,
+            irq_inhibit: false,
+            irq_flag: false,
+            cycle: 0,
+            pending_mode: None,
+            pending_delay: 0,
+        }
+    }
+
+    /// Re-applies the last written $4017 mode/inhibit on reset, with the same
+    /// 3- or 4-cycle delay depending on APU cycle parity.
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub fn reset(&mut self, odd_cycle: bool) {
+        self.irq_flag = false;
+        self.pending_mode = Some(self.five_step);
+        self.pending_delay = if odd_cycle { 4 } else { 3 };
+    }
+
+    /// Writes $4017 (`MI-- ----`).
+    /// If the write occurs on an even CPU cycle (during an APU cycle), the
+    /// reset takes effect 3 CPU cycles later; on an odd CPU cycle (between APU
+    /// cycles), 4 CPU cycles later.
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub fn write(&mut self, data: u8, odd_cycle: bool) {
+        self.irq_inhibit = (data & 0x40) != 0;
+        if self.irq_inhibit {
+            self.irq_flag = false;
+        }
+        self.pending_mode = Some((data & 0x80) != 0);
+        self.pending_delay = if odd_cycle { 4 } else { 3 };
+    }
+
+    /// Clears the frame interrupt flag (side effect of reading $4015).
+    pub fn clear_irq(&mut self) {
+        self.irq_flag = false;
+    }
+
+    /// Advances the frame counter by one CPU cycle.
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    pub fn clock(&mut self) -> FrameTick {
+        let mut tick = FrameTick::none();
+
+        self.cycle = self.cycle.wrapping_add(1);
+        let step_tick = if self.pal {
+            self.step_pal()
+        } else {
+            self.step_ntsc()
+        };
+        tick.quarter = step_tick.quarter;
+        tick.half = step_tick.half;
+
+        if let Some(new_five_step) = self.pending_mode {
+            if self.pending_delay > 0 {
+                self.pending_delay = self.pending_delay.wrapping_sub(1);
+            }
+            if self.pending_delay == 0 {
+                self.pending_mode = None;
+                self.five_step = new_five_step;
+                self.cycle = 0;
+                if self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                }
+            }
+        }
+
+        tick
+    }
+
+    /// NTSC step schedule in CPU cycles (2x the wiki's APU cycle numbers).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    fn step_ntsc(&mut self) -> FrameTick {
+        let mut tick = FrameTick::none();
+        match self.cycle {
+            7457 => {
+                tick.quarter = true;
+            }
+            14913 => {
+                tick.quarter = true;
+                tick.half = true;
+            }
+            22371 => {
+                tick.quarter = true;
+            }
+            29828 => {
+                if !self.five_step && !self.irq_inhibit {
+                    self.irq_flag = true;
+                }
+            }
+            29829 => {
+                if !self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                    if !self.irq_inhibit {
+                        self.irq_flag = true;
+                    }
+                }
+            }
+            29830 => {
+                if !self.five_step {
+                    if !self.irq_inhibit {
+                        self.irq_flag = true;
+                    }
+                    self.cycle = 0;
+                }
+            }
+            37281 => {
+                if self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                }
+            }
+            37282 => {
+                if self.five_step {
+                    self.cycle = 0;
+                }
+            }
+            _ => {}
+        }
+        tick
+    }
+
+    /// PAL step schedule in CPU cycles (2x the wiki's PAL APU cycle numbers).
+    /// https://www.nesdev.org/wiki/APU_Frame_Counter
+    fn step_pal(&mut self) -> FrameTick {
+        let mut tick = FrameTick::none();
+        match self.cycle {
+            8313 => {
+                tick.quarter = true;
+            }
+            16627 => {
+                tick.quarter = true;
+                tick.half = true;
+            }
+            24939 => {
+                tick.quarter = true;
+            }
+            33252 => {
+                if !self.five_step && !self.irq_inhibit {
+                    self.irq_flag = true;
+                }
+            }
+            33253 => {
+                if !self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                    if !self.irq_inhibit {
+                        self.irq_flag = true;
+                    }
+                }
+            }
+            33254 => {
+                if !self.five_step {
+                    if !self.irq_inhibit {
+                        self.irq_flag = true;
+                    }
+                    self.cycle = 0;
+                }
+            }
+            41565 => {
+                if self.five_step {
+                    tick.quarter = true;
+                    tick.half = true;
+                }
+            }
+            41566 => {
+                if self.five_step {
+                    self.cycle = 0;
+                }
+            }
+            _ => {}
+        }
+        tick
+    }
+}

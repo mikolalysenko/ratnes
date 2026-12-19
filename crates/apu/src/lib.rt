@@ -1,8 +1,26 @@
 //! The 2A03's sound: two pulses, triangle, noise, DMC and the frame counter.
 //!
-//! The placeholder below is silent. See docs/design.md.
+//! References:
+//! - https://www.nesdev.org/wiki/APU
+//! - https://www.nesdev.org/wiki/APU_registers
+//! - https://www.nesdev.org/wiki/APU#Status_($4015)
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+
+pub mod dmc;
+pub mod envelope;
+pub mod frame;
+pub mod length;
+pub mod noise;
+pub mod pulse;
+pub mod sweep;
+pub mod triangle;
+
+use dmc::Dmc;
+use frame::FrameCounter;
+use noise::Noise;
+use pulse::Pulse;
+use triangle::Triangle;
 
 /// What each channel feeds its DAC on one CPU cycle. Mixing them is analog,
 /// so that is the host's job and these levels are output, not state.
@@ -18,43 +36,171 @@ pub struct Levels {
 }
 
 /// Every latch of the APU.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Apu {
     pub pal: bool,
+    /// Cycle parity from power-on: false on even CPU cycles (APU cycle),
+    /// true on odd CPU cycles (between APU cycles).
+    pub odd_cycle: bool,
+    pub pulse1: Pulse,
+    pub pulse2: Pulse,
+    pub triangle: Triangle,
+    pub noise: Noise,
+    pub dmc: Dmc,
+    pub frame: FrameCounter,
 }
 
 impl Apu {
+    /// Power-on state.
+    /// https://www.nesdev.org/wiki/APU#Power-up_state
     pub fn power_on(pal: bool) -> Apu {
-        Apu { pal }
+        Apu {
+            pal,
+            odd_cycle: false,
+            pulse1: Pulse::power_on(true),
+            pulse2: Pulse::power_on(false),
+            triangle: Triangle::power_on(),
+            noise: Noise::power_on(pal),
+            dmc: Dmc::power_on(pal),
+            frame: FrameCounter::power_on(pal),
+        }
     }
 
-    /// The reset line was asserted.
-    pub fn reset(&mut self) {}
+    /// The reset line was asserted. Acts as writing $00 to $4015, resets the
+    /// triangle phase to 0, clears bits 6-1 of the DMC output level (leaving
+    /// bit 0 untouched), leaves the noise LFSR untouched, and re-applies the
+    /// previous $4017 mode/inhibit.
+    /// https://www.nesdev.org/wiki/APU#After_reset
+    pub fn reset(&mut self) {
+        self.write_status(0x00);
+        self.triangle.step = 0;
+        self.dmc.output_level &= 0x01;
+        self.frame.reset(self.odd_cycle);
+    }
 
     /// Runs one CPU cycle.
-    pub fn clock(&mut self) {}
+    /// Pulse timers run on every APU cycle (every 2 CPU cycles).
+    /// Triangle, noise, and DMC timers run on every CPU cycle (using CPU-cycle
+    /// periods for noise and DMC).
+    /// https://www.nesdev.org/wiki/APU
+    pub fn clock(&mut self) {
+        // Triangle, noise, and DMC timers tick every CPU cycle.
+        self.triangle.clock_timer();
+        self.noise.clock_timer();
+        self.dmc.clock_timer();
 
-    /// The CPU reads $4015.
+        // Pulse timers tick every APU cycle (every other CPU cycle).
+        if self.odd_cycle {
+            self.pulse1.clock_timer();
+            self.pulse2.clock_timer();
+        }
+
+        // Advance the frame counter and dispatch quarter/half-frame clocks.
+        let tick = self.frame.clock();
+        if tick.quarter {
+            self.pulse1.clock_quarter_frame();
+            self.pulse2.clock_quarter_frame();
+            self.triangle.clock_quarter_frame();
+            self.noise.clock_quarter_frame();
+        }
+        if tick.half {
+            self.pulse1.clock_half_frame();
+            self.pulse2.clock_half_frame();
+            self.triangle.clock_half_frame();
+            self.noise.clock_half_frame();
+        }
+
+        // Flush staged length-counter halt and reload updates.
+        self.pulse1.length.flush_pending(tick.half);
+        self.pulse2.length.flush_pending(tick.half);
+        self.triangle.length.flush_pending(tick.half);
+        self.noise.length.flush_pending(tick.half);
+
+        self.odd_cycle = !self.odd_cycle;
+    }
+
+    /// The CPU reads $4015 (`IF-D NT21`) and clears the frame interrupt flag.
+    /// Does not clear the DMC interrupt flag.
+    /// https://www.nesdev.org/wiki/APU#Status_($4015)
     pub fn read_status(&mut self) -> u8 {
-        0
+        let mut status = 0u8;
+        if self.pulse1.length.is_active() {
+            status |= 0x01;
+        }
+        if self.pulse2.length.is_active() {
+            status |= 0x02;
+        }
+        if self.triangle.length.is_active() {
+            status |= 0x04;
+        }
+        if self.noise.length.is_active() {
+            status |= 0x08;
+        }
+        if self.dmc.is_active() {
+            status |= 0x10;
+        }
+        if self.frame.irq_flag {
+            status |= 0x40;
+        }
+        if self.dmc.irq_flag {
+            status |= 0x80;
+        }
+        self.frame.clear_irq();
+        status
     }
 
     /// The CPU writes `data` to `addr` ($4000-$4013, $4015 or $4017).
-    pub fn write(&mut self, _addr: u16, _data: u8) {}
+    /// https://www.nesdev.org/wiki/APU_registers
+    pub fn write(&mut self, addr: u16, data: u8) {
+        if addr >= 0x4000 && addr <= 0x4003 {
+            self.pulse1.write(addr.wrapping_sub(0x4000), data);
+        } else if addr >= 0x4004 && addr <= 0x4007 {
+            self.pulse2.write(addr.wrapping_sub(0x4004), data);
+        } else if addr >= 0x4008 && addr <= 0x400B {
+            self.triangle.write(addr.wrapping_sub(0x4008), data);
+        } else if addr >= 0x400C && addr <= 0x400F {
+            self.noise.write(addr.wrapping_sub(0x400C), data);
+        } else if addr >= 0x4010 && addr <= 0x4013 {
+            self.dmc.write(addr.wrapping_sub(0x4010), data);
+        } else if addr == 0x4015 {
+            self.write_status(data);
+        } else if addr == 0x4017 {
+            self.frame.write(data, self.odd_cycle);
+        }
+    }
+
+    /// Writes $4015 (`---D NT21`) and clears the DMC interrupt flag.
+    /// https://www.nesdev.org/wiki/APU#Status_($4015)
+    fn write_status(&mut self, data: u8) {
+        self.pulse1.length.set_enabled((data & 0x01) != 0);
+        self.pulse2.length.set_enabled((data & 0x02) != 0);
+        self.triangle.length.set_enabled((data & 0x04) != 0);
+        self.noise.length.set_enabled((data & 0x08) != 0);
+        self.dmc.set_enabled((data & 0x10) != 0);
+    }
 
     /// Whether the frame counter or the DMC is asserting IRQ.
     pub fn irq(&self) -> bool {
-        false
+        self.frame.irq_flag || self.dmc.irq_flag
     }
 
     /// The address of the sample byte that the DMC needs now, if any. The
     /// console halts the CPU, reads it and hands it to `dmc_supply`.
     pub fn dmc_request(&self) -> Option<u16> {
-        None
+        self.dmc.request()
     }
 
-    pub fn dmc_supply(&mut self, _data: u8) {}
+    pub fn dmc_supply(&mut self, data: u8) {
+        self.dmc.supply(data);
+    }
 
     pub fn levels(&self) -> Levels {
-        Levels { pulse1: 0, pulse2: 0, triangle: 0, noise: 0, dmc: 0 }
+        Levels {
+            pulse1: self.pulse1.output(),
+            pulse2: self.pulse2.output(),
+            triangle: self.triangle.output(),
+            noise: self.noise.output(),
+            dmc: self.dmc.output(),
+        }
     }
 }
