@@ -5,6 +5,7 @@
 #
 #   nes-test-roms/      test ROMs written against real consoles (blargg and others)
 #   65x02/nes6502/v1/   SingleStepTests: every bus cycle of every 6502 opcode (MIT)
+#   AccuracyCoin/       one ROM of over a hundred tests of CPU, PPU and APU details (MIT)
 set -euo pipefail
 dest=${1:-roms}
 mkdir -p "$dest"
@@ -31,3 +32,5 @@ fetch() { # NAME URL COMMIT [SPARSE-PATH ...]
 
 fetch nes-test-roms https://github.com/christopherpow/nes-test-roms 95d8f621ae55cee0d09b91519a8989ae0e64753b
 fetch 65x02 https://github.com/SingleStepTests/65x02 2f6980a2d95757486c7bee24355c360e40e2a224 '/nes6502/v1/*' /LICENSE
+fetch AccuracyCoin https://github.com/100thCoin/AccuracyCoin df7b38b3cdd68c6af34c898960e18c58094d6a39 \
+    /AccuracyCoin.nes /AccuracyCoin.asm /README.md /LICENSE
