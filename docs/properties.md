@@ -6,14 +6,21 @@ the code is to it.
 
 ## Proved
 
-Nothing beyond what the checked build gives every Rattle program: the executable that
+What the checked build gives every Rattle program: the executable that
 [the hosted job](../.github/workflows/check.yml) produces has no undefined behaviour. It may still
 panic, loop forever or emulate the console wrongly.
 
-The first theorem planned is totality of `cycle`: for every ROM that `parse` accepts and every
-state reachable from `power_on`, one step returns and does not panic. After that, `cycle` is to be
-proved equal to a specification of the console written in AnTT ([design](design.md#why-rattle-and-how-the-proofs-will-attach)).
-Neither exists yet.
+Beyond that, one function so far, as a first check that handwritten contracts go through the
+hosted build:
+
+| Function | Theorem |
+|---|---|
+| `nes::ram_index` | Returns for every address without panicking, and its result is the address modulo 2048, so it is always inside the console's RAM |
+
+The first real theorem planned is totality of `cycle`: for every ROM that `parse` accepts and
+every state reachable from `power_on`, one step returns and does not panic. After that, `cycle` is
+to be proved equal to a specification of the console written in AnTT
+([design](design.md#why-rattle-and-how-the-proofs-will-attach)). Neither exists yet.
 
 ## Tested
 
