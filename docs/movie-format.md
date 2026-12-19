@@ -84,6 +84,8 @@ hex-byte    = 2HEXDIG                      ; lowercase or uppercase on read; low
 | `fds` | `0` or `1` | Famicom Disk System movie |
 | `new-ppu` | `0` or `1` | FCEUX `NewPPU` flag |
 | `savestate` | UTF-8 text | Embedded savestate payload (preserved from FM2) |
+| `power-on.ane-magic` | 2 hex digits | Unstable opcode ANE (`$8B`) magic byte (defaults to `ee` when absent, matching `nes::PowerOn::default()`; omitted when writing the default) |
+| `power-on.lxa-magic` | 2 hex digits | Unstable opcode LXA (`$AB`) magic byte (defaults to `ff` when absent, matching `nes::PowerOn::default()`; omitted when writing the default) |
 
 ### Repeatable keys
 

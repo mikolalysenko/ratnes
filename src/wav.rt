@@ -1,0 +1,129 @@
+//! Presentation only: mixes APU DAC levels and writes 16-bit mono 48 kHz WAV.
+//!
+//! Outside the machine semantics (docs/design.md): nothing here feeds back
+//! into `Nes`.
+//!
+//! Formulas (non-linear approximation from https://www.nesdev.org/wiki/APU_Mixer):
+//!   pulse_out = 95.88 / ((8128 / (pulse1 + pulse2)) + 100)
+//!   tnd_out   = 159.79 / (1 / (tri/8227 + noise/12241 + dmc/22638) + 100)
+//!   output    = pulse_out + tnd_out
+//!
+//! Pure integer arithmetic is used throughout (no floating point): each cycle
+//! is mixed into `[0, MIX_SCALE]` (where `MIX_SCALE = 1_000_000`), averaged
+//! across the exact set of CPU cycles belonging to each 48 kHz output sample,
+//! and scaled to 16-bit signed PCM `[0, 32767]`.
+#![dialect(Rust)]
+
+pub const SAMPLE_RATE: u32 = 48_000;
+const MIX_SCALE: u128 = 1_000_000;
+
+const TND_A: u128 = 8227;
+const TND_B: u128 = 12241;
+const TND_C: u128 = 22638;
+const TND_ABC: u128 = TND_A * TND_B * TND_C;
+
+/// Mixes one CPU cycle's five APU DAC levels to an integer in `0..=MIX_SCALE`.
+/// https://www.nesdev.org/wiki/APU_Mixer
+pub fn mix_levels(pulse1: u8, pulse2: u8, triangle: u8, noise: u8, dmc: u8) -> u64 {
+    let pulse_sum = (pulse1 as u128) + (pulse2 as u128);
+    let pulse_out = if pulse_sum == 0 {
+        0u128
+    } else {
+        let num = 9588u128 * pulse_sum * MIX_SCALE;
+        let den = 812_800u128 + 10_000u128 * pulse_sum;
+        num / den
+    };
+
+    let tnd_num = (triangle as u128) * (TND_B * TND_C)
+        + (noise as u128) * (TND_A * TND_C)
+        + (dmc as u128) * (TND_A * TND_B);
+    let tnd_out = if tnd_num == 0 {
+        0u128
+    } else {
+        let num = 15_979u128 * tnd_num * MIX_SCALE;
+        let den = 100u128 * TND_ABC + 10_000u128 * tnd_num;
+        num / den
+    };
+
+    let total = pulse_out + tnd_out;
+    if total > MIX_SCALE {
+        MIX_SCALE as u64
+    } else {
+        total as u64
+    }
+}
+
+/// Exact rational resampler averaging CPU-cycle mixed values into 48 kHz PCM.
+pub struct Resampler {
+    /// Numerator of `(SAMPLE_RATE / cpu_hz) = (SAMPLE_RATE * hz_den * cpu_div) / hz_num`.
+    step: u64,
+    /// Denominator (`hz_num`).
+    period: u64,
+    phase: u64,
+    acc_sum: u128,
+    acc_count: u64,
+    pub samples: Vec<i16>,
+}
+
+impl Resampler {
+    /// Builds a resampler for a region with crystal `hz_num / hz_den` and
+    /// CPU clock divider `cpu_div`.
+    pub fn new(hz_num: u64, hz_den: u64, cpu_div: u64) -> Resampler {
+        Resampler {
+            step: (SAMPLE_RATE as u64) * hz_den * cpu_div,
+            period: hz_num,
+            phase: 0,
+            acc_sum: 0,
+            acc_count: 0,
+            samples: Vec::new(),
+        }
+    }
+
+    /// Feeds one CPU cycle's DAC levels into the resampler.
+    pub fn push(&mut self, pulse1: u8, pulse2: u8, triangle: u8, noise: u8, dmc: u8) {
+        let mixed = mix_levels(pulse1, pulse2, triangle, noise, dmc);
+        self.acc_sum += mixed as u128;
+        self.acc_count += 1;
+        self.phase += self.step;
+        if self.phase >= self.period {
+            self.phase -= self.period;
+            let avg = self.acc_sum / (self.acc_count as u128);
+            let pcm = (avg * 32_767u128) / MIX_SCALE;
+            let sample = if pcm > 32_767u128 {
+                32_767i16
+            } else {
+                pcm as i16
+            };
+            self.samples.push(sample);
+            self.acc_sum = 0;
+            self.acc_count = 0;
+        }
+    }
+}
+
+/// Encodes mono 16-bit signed PCM samples at 48 kHz as a RIFF/WAVE file.
+pub fn encode_wav(samples: &[i16]) -> Vec<u8> {
+    let data_bytes = (samples.len() as u32) * 2;
+    let riff_size = 36u32 + data_bytes;
+    let byte_rate = SAMPLE_RATE * 2;
+    let mut out: Vec<u8> = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes());  // audio format: PCM
+    out.extend_from_slice(&1u16.to_le_bytes());  // channels: mono
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());  // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    let mut i = 0;
+    while i < samples.len() {
+        out.extend_from_slice(&samples[i].to_le_bytes());
+        i += 1;
+    }
+    out
+}
