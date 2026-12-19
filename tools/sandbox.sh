@@ -3,7 +3,9 @@
 # a memory limit, and a read-only view of the toolchain and of this project.
 #
 #   RATNES_BUILDER  a directory holding upstream/ (from preview-toolchain.sh)
-#                   and, optionally, roms/ (from tools/fetch-test-roms.sh)
+#                   and, optionally, roms/ (from tools/fetch-test-roms.sh) and
+#                   games/ (your own cartridge dumps, for tests that are
+#                   skipped without them; never part of this repository)
 #   RATNES_PROJECT  the source tree to show at /ratnes (default: this checkout)
 #   RATNES_WORK     the only writable directory, shown at /work
 #                   (default: $RATNES_BUILDER/work)
@@ -21,7 +23,7 @@ if [[ -L $work ]]; then
     echo "sandbox work directory must be a private directory" >&2
     exit 2
 fi
-mkdir -p -- "$work" "$builder/roms"
+mkdir -p -- "$work" "$builder/roms" "$builder/games"
 work=$(cd -- "$work" && pwd -P)
 ulimit -c 0
 exec systemd-run --user --scope --quiet \
@@ -32,10 +34,12 @@ exec systemd-run --user --scope --quiet \
     --tmpfs /tmp --dev /dev --proc /proc \
     --ro-bind "$builder/upstream" /upstream --symlink /upstream /rattle \
     --ro-bind "$builder/roms" /roms \
+    --ro-bind "$builder/games" /games \
     --ro-bind "$project" /ratnes \
     --bind "$work" /work --chdir /ratnes \
     --clearenv --setenv HOME /work --setenv LANG C.UTF-8 \
     --setenv PATH /usr/bin:/upstream/rattle/build \
     --setenv ANTT_CACHE_DIR /work/cache \
     --setenv RATNES_ROMS /roms \
+    --setenv RATNES_GAMES /games \
     -- "$@"

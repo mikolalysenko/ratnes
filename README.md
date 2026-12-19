@@ -9,7 +9,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 * [Design](docs/design.md) says how the machine is modelled and where each part lives.
 * [Claims](docs/properties.md) separates what is proved from what is tested, and says what is not claimed.
 
-**Status.** Scaffolding. Nothing is emulated yet, so nothing here is accurate yet. Work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Status.** Early. The CPU is modelled one bus cycle at a time and matches 2.56 million recorded hardware traces, every opcode included. The picture, sound, cartridge boards and movies are being written, and no game runs yet. [Claims](docs/properties.md) has the test matrix, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Building
 
