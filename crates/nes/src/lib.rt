@@ -240,11 +240,19 @@ impl Nes {
             _ => false,
         };
         let at = if is_write { timing.write_at } else { timing.read_at };
+        let status_read = is_ppu_status_read(owner, pins.write, pins.addr);
         self.run_ppu(at, out);
-        let data = self.perform_bus_access(owner, pins.addr, pins.data, input);
+        let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input);
         // The CPU samples the lines that the PPU and the cartridge drive
         // before the cycle's last master clocks: see `Timing::lines_at`.
         self.run_ppu(timing.lines_at, out);
+        // On a $2002 read, the 2C02 latches VBL when M2 rises (`read_at`),
+        // while sprite 0 hit and sprite overflow are unlatched and reflect
+        // their state as M2 falls late in the cycle (`lines_at`).
+        // https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+        if status_read {
+            data = self.refresh_status_sprites(owner, data);
+        }
         let nmi = self.ppu.nmi();
         let cart_irq = self.cart.irq();
         self.run_ppu(timing.cpu_div, out);
@@ -373,6 +381,30 @@ impl Nes {
             self.counters.frames.wrapping_add(self.ppu.frame.wrapping_sub(frames_before));
         self.counters.vblanks =
             self.counters.vblanks.wrapping_add(self.ppu.vblanks.wrapping_sub(vblanks_before));
+    }
+
+    /// Re-samples unlatched sprite 0 hit and sprite overflow flags at M2
+    /// falling edge (end of cycle) for a $2002 read started at `read_at`.
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+    fn refresh_status_sprites(&mut self, owner: BusOwner, data: u8) -> u8 {
+        let mut spr_bits = 0u8;
+        if self.ppu.sprite0_hit { spr_bits |= 0x40; }
+        if self.ppu.sprite_overflow { spr_bits |= 0x20; }
+        let updated = (data & !0x60) | spr_bits;
+        self.bus = (self.bus & !0x60) | spr_bits;
+        self.ppu.io_latch = (self.ppu.io_latch & !0x60) | spr_bits;
+        self.ppu.latch_age[5] = 0;
+        self.ppu.latch_age[6] = 0;
+        match owner {
+            BusOwner::Cpu => {
+                self.internal_bus = (self.internal_bus & !0x60) | spr_bits;
+            }
+            BusOwner::OamRead(_) => {
+                self.dma.oam_latch = (self.dma.oam_latch & !0x60) | spr_bits;
+            }
+            _ => {}
+        }
+        updated
     }
 
     /// Performs the single bus access chosen by the DMA unit for this cycle.
@@ -619,4 +651,20 @@ impl Nes {
             self.cart.cpu_write(addr, data);
         }
     }
+}
+
+fn is_ppu_status_read(owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool {
+    let addr = match owner {
+        BusOwner::Cpu => {
+            if cpu_write {
+                return false;
+            }
+            cpu_addr
+        }
+        BusOwner::HaltRepeat => cpu_addr,
+        BusOwner::OamRead(a) => a,
+        BusOwner::DmcRead(a) => a,
+        BusOwner::OamWrite(_) => return false,
+    };
+    addr >= 0x2000 && addr < 0x4000 && (addr & 7) == 2
 }
