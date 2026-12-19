@@ -113,7 +113,7 @@ Owner: `crates/nes/src/state.rt`.
 Owner: `crates/cpu/src/state.rt`. Identical in `save` and `key`.
 
 1. Registers: `a`, `x`, `y`, `s`, `p` (validated: `(p & 0x30) == 0x20`), `pc` (`u16`), `ane_const`, `lxa_const`
-2. Sequencer: `phase` (`0` = Fetch, `1` = Exec, `2` = Interrupt, `3` = Jammed), `opcode`, `mode` (`<= 34`), `op` (`<= 75`), `step` (`<= 6`), `ptr`, `addr_lo`, `addr_hi`, `data`, `crossed` (`bool`)
+2. Sequencer: `phase` (`0` = Fetch, `1` = Exec, `2` = Interrupt, `3` = Jammed), `opcode`, `mode` (`<= 34`), `op` (`<= 75`), `step` (`<= 7`), `ptr`, `addr_lo`, `addr_hi`, `data`, `crossed` (`bool`)
 3. Interrupts: `int_kind` (`0` = Reset, `1` = Nmi, `2` = Irq, `3` = Brk), `vec_nmi`, `nmi_prev`, `nmi_pending`, `irq_line`, `run_nmi`, `run_irq`, `reset_prev`, `rdy_dropped` (all `bool`)
 
 ### `PPU\0` (2C02 Picture Processing Unit)
