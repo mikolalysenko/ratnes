@@ -1,0 +1,547 @@
+-- Layer 3 (pin-level transition model): mathematical state machine mirroring
+-- `Cpu::pins()` and `Cpu::clock(data, lines)` (with RDY=true, RESET=false,
+-- IRQ=false, NMI=false) for all official instructions, interrupts, and reset.
+--
+-- Used in `crates/cpu/proofs/CycleProofs.antt` to prove that stepping the
+-- pin-level machine cycle-by-cycle from `PhFetch` emits the exact `List BusOp`
+-- trace in `specs/Cycles.antt` and ends in the exact architectural state in
+-- `specs/Instructions.antt`.
+--
+-- Sources:
+-- - https://www.nesdev.org/6502_cpu.txt
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+-- - https://www.nesdev.org/wiki/CPU_power_up_state
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from RattleIntegers.Integer use modulo, pos, ◌+ℤ◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from Rattle.cpu.specs.Ops use
+    FLAG_B, FLAG_C, FLAG_D, FLAG_I, FLAG_U, FLAG_V,
+    adc_p, adc_value, and_value, asl_p, asl_value, bit_p, branch_cond,
+    cmp_p, dec_value, eor_value, flag_c, inc_value, lsr_p, lsr_value,
+    norm_p, ora_value, rol_p, rol_value, ror_p, ror_value, sbc_p, sbc_value,
+    set_nz_p, signed8, with_flag
+from Rattle.cpu.specs.Instructions use
+    Mem, Regs, State, decode_official, hi8, lo8, mem_write, mode_tag, op_tag,
+    pull_s, push_s, stack_addr, u16_of, wrap16_add
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+
+pub data CpuPhase : Type 0 where
+  PhFetch PhExec PhInterrupt PhJammed : CpuPhase
+
+pub data CpuIntKind : Type 0 where
+  IKReset IKNmi IKIrq IKBrk : CpuIntKind
+
+-- Cycle-level core state mirroring `crates/cpu/src/lib.rt::Cpu`
+-- (excluding line-sampling latches and unstable-opcode magic constants).
+pub record Core : Type 0 where
+  pub a : ℕ
+  pub x : ℕ
+  pub y : ℕ
+  pub s : ℕ
+  pub p : ℕ
+  pub pc : ℕ
+  pub phase : CpuPhase
+  pub opcode : ℕ
+  pub mode : ℕ
+  pub op : ℕ
+  pub step : ℕ
+  pub ptr : ℕ
+  pub addr_lo : ℕ
+  pub addr_hi : ℕ
+  pub bus_data : ℕ
+  pub crossed : Bool
+  pub int_kind : CpuIntKind
+  pub vec_nmi : Bool
+
+abbrev pub core_regs : Core → Regs
+core_regs c = record { a = c.a; x = c.x; y = c.y; s = c.s; p = c.p; pc = c.pc }
+
+abbrev pub fetch_core : Regs → Core
+fetch_core r = record {
+  a = r.a; x = r.x; y = r.y; s = r.s; p = r.p; pc = r.pc;
+  phase = PhFetch; opcode = 0; mode = 0; op = 0; step = 0;
+  ptr = 0; addr_lo = 0; addr_hi = 0; bus_data = 0; crossed = false;
+  int_kind = IKReset; vec_nmi = false;
+}
+
+abbrev pub int_core : CpuIntKind → Bool → Regs → Core
+int_core kind vec_nmi r = record {
+  a = r.a; x = r.x; y = r.y; s = r.s; p = r.p; pc = r.pc;
+  phase = PhInterrupt; opcode = 0; mode = 0; op = 0; step = 0;
+  ptr = 0; addr_lo = 0; addr_hi = 0; bus_data = 0; crossed = false;
+  int_kind = kind; vec_nmi = vec_nmi;
+}
+
+abbrev eff_of : Core → ℕ
+eff_of c = u16_of c.addr_lo c.addr_hi
+
+abbrev sp_of : Core → ℕ
+sp_of c = stack_addr c.s
+
+abbrev finish : Core → Core
+finish c = record c { step = 0; phase = PhFetch }
+
+abbrev eq_int_kind : CpuIntKind → CpuIntKind → Bool
+eq_int_kind IKReset IKReset = true
+eq_int_kind IKNmi IKNmi = true
+eq_int_kind IKIrq IKIrq = true
+eq_int_kind IKBrk IKBrk = true
+eq_int_kind _ _ = false
+
+abbrev vector_low_of : Core → ℕ
+vector_low_of c = elim c.int_kind [
+  | IKReset ↦ 65532
+  | _ ↦ cond c.vec_nmi 65530 65534
+]
+
+-- ---------------------------------------------------------------------------
+-- Tag-based ALU / RMW / store / implied helpers (official operations)
+-- ---------------------------------------------------------------------------
+
+abbrev store_val_tag : Core → ℕ
+store_val_tag c =
+    cond (eqb c.op 33) c.a
+    (cond (eqb c.op 34) c.x
+    (cond (eqb c.op 35) c.y 0))
+
+abbrev exec_read_tag : Core → ℕ → Core
+exec_read_tag c val =
+    let op = c.op in
+    let cf = flag_c c.p in
+    cond (eqb op 0) c
+    (cond (eqb op 1) (let v = ora_value c.a val in record c { a = v; p = set_nz_p c.p v })
+    (cond (eqb op 2) (let v = and_value c.a val in record c { a = v; p = set_nz_p c.p v })
+    (cond (eqb op 3) (let v = eor_value c.a val in record c { a = v; p = set_nz_p c.p v })
+    (cond (eqb op 4) (record c { a = adc_value c.a val cf; p = adc_p c.p c.a val cf })
+    (cond (eqb op 5) (record c { a = sbc_value c.a val cf; p = sbc_p c.p c.a val cf })
+    (cond (eqb op 6) (record c { p = cmp_p c.p c.a val })
+    (cond (eqb op 7) (record c { p = cmp_p c.p c.x val })
+    (cond (eqb op 8) (record c { p = cmp_p c.p c.y val })
+    (cond (eqb op 9) (record c { p = bit_p c.p c.a val })
+    (cond (eqb op 10) (record c { a = val; p = set_nz_p c.p val })
+    (cond (eqb op 11) (record c { x = val; p = set_nz_p c.p val })
+    (cond (eqb op 12) (record c { y = val; p = set_nz_p c.p val }) c))))))))))))
+
+abbrev exec_rmw_tag : Core → ℕ → Core × ℕ
+exec_rmw_tag c val =
+    let op = c.op in
+    let cf = flag_c c.p in
+    cond (eqb op 21) (record c { p = asl_p c.p val }, asl_value val)
+    (cond (eqb op 22) (record c { p = rol_p c.p val cf }, rol_value val cf)
+    (cond (eqb op 23) (record c { p = lsr_p c.p val }, lsr_value val)
+    (cond (eqb op 24) (record c { p = ror_p c.p val cf }, ror_value val cf)
+    (cond (eqb op 25) (let v = dec_value val in (record c { p = set_nz_p c.p v }, v))
+    (cond (eqb op 26) (let v = inc_value val in (record c { p = set_nz_p c.p v }, v))
+      (c, val))))))
+
+abbrev exec_imp_tag : Core → Core
+exec_imp_tag c =
+    let op = c.op in
+    let cf = flag_c c.p in
+    cond (eqb op 0) c
+    (cond (eqb op 21) (record c { a = asl_value c.a; p = asl_p c.p c.a })
+    (cond (eqb op 22) (record c { a = rol_value c.a cf; p = rol_p c.p c.a cf })
+    (cond (eqb op 23) (record c { a = lsr_value c.a; p = lsr_p c.p c.a })
+    (cond (eqb op 24) (record c { a = ror_value c.a cf; p = ror_p c.p c.a cf })
+    (cond (eqb op 41) (let v = dec_value c.x in record c { x = v; p = set_nz_p c.p v })
+    (cond (eqb op 42) (let v = dec_value c.y in record c { y = v; p = set_nz_p c.p v })
+    (cond (eqb op 43) (let v = inc_value c.x in record c { x = v; p = set_nz_p c.p v })
+    (cond (eqb op 44) (let v = inc_value c.y in record c { y = v; p = set_nz_p c.p v })
+    (cond (eqb op 45) (record c { x = c.a; p = set_nz_p c.p c.a })
+    (cond (eqb op 46) (record c { y = c.a; p = set_nz_p c.p c.a })
+    (cond (eqb op 47) (record c { x = c.s; p = set_nz_p c.p c.s })
+    (cond (eqb op 48) (record c { a = c.x; p = set_nz_p c.p c.x })
+    (cond (eqb op 49) (record c { s = c.x })
+    (cond (eqb op 50) (record c { a = c.y; p = set_nz_p c.p c.y })
+    (cond (eqb op 51) (record c { p = with_flag c.p FLAG_C false })
+    (cond (eqb op 52) (record c { p = with_flag c.p FLAG_D false })
+    (cond (eqb op 53) (record c { p = with_flag c.p FLAG_I false })
+    (cond (eqb op 54) (record c { p = with_flag c.p FLAG_V false })
+    (cond (eqb op 55) (record c { p = with_flag c.p FLAG_C true })
+    (cond (eqb op 56) (record c { p = with_flag c.p FLAG_D true })
+    (cond (eqb op 57) (record c { p = with_flag c.p FLAG_I true }) c)))))))))))))))))))))
+
+-- ---------------------------------------------------------------------------
+-- Pure single-cycle bus pins (`core_pins`)
+-- ---------------------------------------------------------------------------
+
+abbrev zp_pins : Core → BusOp
+zp_pins c =
+    cond (eqb c.step 1) (Read c.pc)
+    (cond (eqb c.step 2) (cond (eqb c.mode 3) (Write c.addr_lo (store_val_tag c)) (Read c.addr_lo))
+    (Write c.addr_lo c.bus_data))
+
+abbrev zpi_pins : Core → BusOp
+zpi_pins c =
+    let is_w = eqb c.mode 6 || eqb c.mode 9 in
+    cond (eqb c.step 1) (Read c.pc)
+    (cond (eqb c.step 2) (Read c.addr_lo)
+    (cond (eqb c.step 3) (cond is_w (Write c.addr_lo (store_val_tag c)) (Read c.addr_lo))
+    (Write c.addr_lo c.bus_data)))
+
+abbrev abs_pins : Core → BusOp
+abs_pins c =
+    cond (eqb c.step 1 || eqb c.step 2) (Read c.pc)
+    (cond (eqb c.step 3) (cond (eqb c.mode 11) (Write (eff_of c) (store_val_tag c)) (Read (eff_of c)))
+    (Write (eff_of c) c.bus_data))
+
+abbrev abi_pins : Core → BusOp
+abi_pins c =
+    let is_w = eqb c.mode 14 || eqb c.mode 17 in
+    cond (eqb c.step 1 || eqb c.step 2) (Read c.pc)
+    (cond (eqb c.step 3) (Read (eff_of c))
+    (cond (eqb c.step 4) (cond is_w (Write (eff_of c) c.bus_data) (Read (eff_of c)))
+    (Write (eff_of c) c.bus_data)))
+
+abbrev izx_pins : Core → BusOp
+izx_pins c =
+    cond (eqb c.step 1) (Read c.pc)
+    (cond (eqb c.step 2 || eqb c.step 3) (Read c.ptr)
+    (cond (eqb c.step 4) (Read ((c.ptr + 1) % 256))
+    (cond (eqb c.step 5) (cond (eqb c.mode 20) (Write (eff_of c) (store_val_tag c)) (Read (eff_of c)))
+    (Write (eff_of c) c.bus_data))))
+
+abbrev izy_pins : Core → BusOp
+izy_pins c =
+    cond (eqb c.step 1) (Read c.pc)
+    (cond (eqb c.step 2) (Read c.ptr)
+    (cond (eqb c.step 3) (Read ((c.ptr + 1) % 256))
+    (cond (eqb c.step 4) (Read (eff_of c))
+    (cond (eqb c.step 5) (cond (eqb c.mode 23) (Write (eff_of c) c.bus_data) (Read (eff_of c)))
+    (Write (eff_of c) c.bus_data)))))
+
+abbrev special_pins : Core → BusOp
+special_pins c =
+    let m = c.mode in
+    cond (eqb m 25 || eqb m 26) (Read c.pc)
+    (cond (eqb m 27) (cond (leb c.step 2) (Read c.pc) (Read (eff_of c)))
+    (cond (eqb m 28)
+        (cond (eqb c.step 1 || eqb c.step 5) (Read c.pc)
+        (cond (eqb c.step 2) (Read (sp_of c))
+        (cond (eqb c.step 3) (Write (sp_of c) (hi8 c.pc))
+        (Write (sp_of c) (lo8 c.pc)))))
+    (cond (eqb m 29) (cond (eqb c.step 1 || eqb c.step 5) (Read c.pc) (Read (sp_of c)))
+    (cond (eqb m 30) (cond (eqb c.step 1) (Read c.pc) (Read (sp_of c)))
+    (cond (eqb m 31) (cond (eqb c.step 1) (Read c.pc) (Write (sp_of c) c.bus_data))
+    (cond (eqb c.step 1) (Read c.pc) (Read (sp_of c))))))))
+
+abbrev pub exec_pins : Core → BusOp
+exec_pins c =
+    let m = c.mode in
+    cond (eqb m 0 || eqb m 1) (Read c.pc)
+    (cond (eqb m 2 || eqb m 3 || eqb m 4) (zp_pins c)
+    (cond (eqb m 5 || eqb m 6 || eqb m 7 || eqb m 8 || eqb m 9) (zpi_pins c)
+    (cond (eqb m 10 || eqb m 11 || eqb m 12) (abs_pins c)
+    (cond (eqb m 13 || eqb m 14 || eqb m 15 || eqb m 16 || eqb m 17 || eqb m 18) (abi_pins c)
+    (cond (eqb m 19 || eqb m 20 || eqb m 21) (izx_pins c)
+    (cond (eqb m 22 || eqb m 23 || eqb m 24) (izy_pins c)
+    (special_pins c)))))))
+
+abbrev pub int_pins : Core → BusOp
+int_pins c =
+    let is_reset = eq_int_kind c.int_kind IKReset in
+    let sp = sp_of c in
+    let vl = vector_low_of c in
+    cond (eqb c.step 0 || eqb c.step 1) (Read c.pc)
+    (cond (eqb c.step 2) (cond is_reset (Read sp) (Write sp (hi8 c.pc)))
+    (cond (eqb c.step 3) (cond is_reset (Read sp) (Write sp (lo8 c.pc)))
+    (cond (eqb c.step 4)
+        (let pv = with_flag (with_flag c.p FLAG_U true) FLAG_B (eq_int_kind c.int_kind IKBrk) in
+         cond is_reset (Read sp) (Write sp pv))
+    (cond (eqb c.step 5) (Read vl)
+    (Read (wrap16_add vl 1))))))
+
+abbrev jam_pins : Core → BusOp
+jam_pins c =
+    cond (eqb c.step 1) (Read c.pc)
+    (cond (eqb c.step 3 || eqb c.step 4) (Read 65534) (Read 65535))
+
+abbrev pub core_pins : Core → BusOp
+core_pins c = elim c.phase [
+  | PhFetch ↦ Read c.pc
+  | PhExec ↦ exec_pins c
+  | PhInterrupt ↦ int_pins c
+  | PhJammed ↦ jam_pins c
+]
+
+-- ---------------------------------------------------------------------------
+-- Pure single-cycle clock transition (`core_clock`)
+-- ---------------------------------------------------------------------------
+
+abbrev zpi_idx : Core → ℕ
+zpi_idx c = cond (eqb c.mode 8 || eqb c.mode 9) c.y c.x
+
+abbrev abi_idx : Core → ℕ
+abi_idx c = cond (eqb c.mode 16 || eqb c.mode 17 || eqb c.mode 18) c.y c.x
+
+abbrev exec_clock_zp : Core → ℕ → Core
+exec_clock_zp c d =
+    let m = c.mode in
+    cond (eqb m 2)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (finish (exec_read_tag c d)))
+    (cond (eqb m 3)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (finish c))
+    -- m == 4 (ZP_RMW)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { bus_data = d; step = 3 })
+        (cond (eqb c.step 3) (let o = exec_rmw_tag c c.bus_data in record o.0 { bus_data = o.1; step = 4 })
+        (finish c)))))
+
+abbrev exec_clock_zpi : Core → ℕ → Core
+exec_clock_zpi c d =
+    let m = c.mode in
+    cond (eqb m 5 || eqb m 8)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = (c.addr_lo + zpi_idx c) % 256; step = 3 })
+        (finish (exec_read_tag c d))))
+    (cond (eqb m 6 || eqb m 9)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = (c.addr_lo + zpi_idx c) % 256; step = 3 })
+        (finish c)))
+    -- m == 7 (ZPX_RMW)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = (c.addr_lo + c.x) % 256; step = 3 })
+        (cond (eqb c.step 3) (record c { bus_data = d; step = 4 })
+        (cond (eqb c.step 4) (let o = exec_rmw_tag c c.bus_data in record o.0 { bus_data = o.1; step = 5 })
+        (finish c))))))
+
+abbrev exec_clock_abs : Core → ℕ → Core
+exec_clock_abs c d =
+    let m = c.mode in
+    cond (eqb m 10)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_hi = d; pc = wrap16_add c.pc 1; step = 3 })
+        (finish (exec_read_tag c d))))
+    (cond (eqb m 11)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_hi = d; pc = wrap16_add c.pc 1; step = 3 })
+        (finish c)))
+    -- m == 12 (ABS_RMW)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_hi = d; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3) (record c { bus_data = d; step = 4 })
+        (cond (eqb c.step 4) (let o = exec_rmw_tag c c.bus_data in record o.0 { bus_data = o.1; step = 5 })
+        (finish c))))))
+
+abbrev exec_clock_abi : Core → ℕ → Core
+exec_clock_abi c d =
+    let m = c.mode in
+    let idx = abi_idx c in
+    let sum = c.addr_lo + idx in
+    cond (eqb m 13 || eqb m 16)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3)
+            (cond c.crossed (record c { addr_hi = (c.addr_hi + 1) % 256; step = 4 })
+                (finish (exec_read_tag c d)))
+        (finish (exec_read_tag c d)))))
+    (cond (eqb m 14 || eqb m 17)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3)
+            (record c {
+              bus_data = store_val_tag c;
+              addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi;
+              step = 4;
+            })
+        (finish c))))
+    -- m == 15 or 18 (ABX_RMW / ABY_RMW)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3)
+            (record c { addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi; step = 4 })
+        (cond (eqb c.step 4) (record c { bus_data = d; step = 5 })
+        (cond (eqb c.step 5) (let o = exec_rmw_tag c c.bus_data in record o.0 { bus_data = o.1; step = 6 })
+        (finish c)))))))
+
+abbrev exec_clock_izx : Core → ℕ → Core
+exec_clock_izx c d =
+    let m = c.mode in
+    cond (eqb m 19)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { ptr = (c.ptr + c.x) % 256; step = 3 })
+        (cond (eqb c.step 3) (record c { addr_lo = d; step = 4 })
+        (cond (eqb c.step 4) (record c { addr_hi = d; step = 5 })
+        (finish (exec_read_tag c d))))))
+    (cond (eqb m 20)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { ptr = (c.ptr + c.x) % 256; step = 3 })
+        (cond (eqb c.step 3) (record c { addr_lo = d; step = 4 })
+        (cond (eqb c.step 4) (record c { addr_hi = d; step = 5 })
+        (finish c)))))
+    -- m == 21 (IZX_RMW)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { ptr = (c.ptr + c.x) % 256; step = 3 })
+        (cond (eqb c.step 3) (record c { addr_lo = d; step = 4 })
+        (cond (eqb c.step 4) (record c { addr_hi = d; step = 5 })
+        (cond (eqb c.step 5) (record c { bus_data = d; step = 6 })
+        (cond (eqb c.step 6) (let o = exec_rmw_tag c c.bus_data in record o.0 { bus_data = o.1; step = 7 })
+        (finish c))))))))
+
+abbrev exec_clock_izy : Core → ℕ → Core
+exec_clock_izy c d =
+    let m = c.mode in
+    let sum = c.addr_lo + c.y in
+    cond (eqb m 22)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = d; step = 3 })
+        (cond (eqb c.step 3)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; step = 4 })
+        (cond (eqb c.step 4)
+            (cond c.crossed (record c { addr_hi = (c.addr_hi + 1) % 256; step = 5 })
+                (finish (exec_read_tag c d)))
+        (finish (exec_read_tag c d))))))
+    (cond (eqb m 23)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = d; step = 3 })
+        (cond (eqb c.step 3)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; step = 4 })
+        (cond (eqb c.step 4)
+            (record c {
+              bus_data = store_val_tag c;
+              addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi;
+              step = 5;
+            })
+        (finish c)))))
+    -- m == 24 (IZY_RMW)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = d; step = 3 })
+        (cond (eqb c.step 3)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; step = 4 })
+        (cond (eqb c.step 4)
+            (record c { addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi; step = 5 })
+        (cond (eqb c.step 5) (record c { bus_data = d; step = 6 })
+        (cond (eqb c.step 6) (let o = exec_rmw_tag c c.bus_data in record o.0 { bus_data = o.1; step = 7 })
+        (finish c))))))))
+
+abbrev exec_clock_special : Core → ℕ → Core
+exec_clock_special c d =
+    let m = c.mode in
+    -- REL (25)
+    cond (eqb m 25)
+        (cond (eqb c.step 1)
+            (let c1 = record c { pc = wrap16_add c.pc 1 } in
+             cond (branch_cond c.op c.p) (record c1 { bus_data = d; step = 2 }) (finish c1))
+        (cond (eqb c.step 2)
+            (let old_hi = hi8 c.pc in
+             let target = modulo (pos c.pc +ℤ signed8 (c.bus_data % 256)) 65536 in
+             let t_hi = hi8 target in
+             let c1 = record c { addr_hi = t_hi; pc = u16_of (lo8 target) old_hi } in
+             cond (eqb t_hi old_hi) (finish c1) (record c1 { step = 3 }))
+        (finish (record c { pc = u16_of (lo8 c.pc) c.addr_hi }))))
+    -- JMP_ABS (26)
+    (cond (eqb m 26)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (finish (record c { pc = u16_of c.addr_lo d })))
+    -- JMP_IND (27)
+    (cond (eqb m 27)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_hi = d; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3) (record c { bus_data = d; addr_lo = (c.addr_lo + 1) % 256; step = 4 })
+        (finish (record c { pc = u16_of c.bus_data d })))))
+    -- JSR (28)
+    (cond (eqb m 28)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { step = 3 })
+        (cond (eqb c.step 3 || eqb c.step 4) (record c { s = push_s c.s; step = c.step + 1 })
+        (finish (record c { pc = u16_of c.addr_lo d })))))
+    -- RTS (29)
+    (cond (eqb m 29)
+        (cond (eqb c.step 1) (record c { step = 2 })
+        (cond (eqb c.step 2) (record c { s = pull_s c.s; step = 3 })
+        (cond (eqb c.step 3) (record c { addr_lo = d; s = pull_s c.s; step = 4 })
+        (cond (eqb c.step 4) (record c { pc = u16_of c.addr_lo d; step = 5 })
+        (finish (record c { pc = wrap16_add c.pc 1 }))))))
+    -- RTI (30)
+    (cond (eqb m 30)
+        (cond (eqb c.step 1) (record c { step = 2 })
+        (cond (eqb c.step 2) (record c { s = pull_s c.s; step = 3 })
+        (cond (eqb c.step 3) (record c { p = norm_p d; s = pull_s c.s; step = 4 })
+        (cond (eqb c.step 4) (record c { addr_lo = d; s = pull_s c.s; step = 5 })
+        (finish (record c { pc = u16_of c.addr_lo d }))))))
+    -- PUSH (31)
+    (cond (eqb m 31)
+        (cond (eqb c.step 1)
+            (let val = cond (eqb c.op 59) (with_flag (with_flag c.p FLAG_U true) FLAG_B true) c.a in
+             record c { bus_data = val; step = 2 })
+        (finish (record c { s = push_s c.s })))
+    -- PULL (32)
+        (cond (eqb c.step 1) (record c { step = 2 })
+        (cond (eqb c.step 2) (record c { s = pull_s c.s; step = 3 })
+        (finish (cond (eqb c.op 61)
+            (record c { p = norm_p d })
+            (record c { a = d; p = set_nz_p c.p d })))))))))))
+
+abbrev pub exec_clock : Core → ℕ → Core
+exec_clock c d =
+    let m = c.mode in
+    cond (eqb m 0) (finish (exec_imp_tag c))
+    (cond (eqb m 1) (finish (exec_read_tag (record c { pc = wrap16_add c.pc 1 }) d))
+    (cond (eqb m 2 || eqb m 3 || eqb m 4) (exec_clock_zp c d)
+    (cond (eqb m 5 || eqb m 6 || eqb m 7 || eqb m 8 || eqb m 9) (exec_clock_zpi c d)
+    (cond (eqb m 10 || eqb m 11 || eqb m 12) (exec_clock_abs c d)
+    (cond (eqb m 13 || eqb m 14 || eqb m 15 || eqb m 16 || eqb m 17 || eqb m 18) (exec_clock_abi c d)
+    (cond (eqb m 19 || eqb m 20 || eqb m 21) (exec_clock_izx c d)
+    (cond (eqb m 22 || eqb m 23 || eqb m 24) (exec_clock_izy c d)
+    (exec_clock_special c d))))))))
+
+abbrev pub int_clock : Core → ℕ → Core
+int_clock c d =
+    cond (eqb c.step 0) (record c { step = 1 })
+    (cond (eqb c.step 1)
+        (let pc1 = cond (eq_int_kind c.int_kind IKBrk) (wrap16_add c.pc 1) c.pc in
+         record c { pc = pc1; step = 2 })
+    (cond (eqb c.step 2) (record c { s = push_s c.s; step = 3 })
+    (cond (eqb c.step 3) (record c { s = push_s c.s; step = 4 })
+    (cond (eqb c.step 4) (record c { s = push_s c.s; step = 5 })
+    (cond (eqb c.step 5) (record c { addr_lo = d; p = with_flag c.p FLAG_I true; step = 6 })
+    (record c { pc = u16_of c.addr_lo d; step = 0; phase = PhFetch }))))))
+
+-- Single-cycle clock step when `opcode` is decoded by `decode_official`
+-- (used for official instructions; returns `c` unchanged on unofficial opcodes).
+abbrev pub core_clock_official : Core → ℕ → Core
+core_clock_official c d = elim c.phase [
+  | PhFetch ↦
+      elim (decode_official d) [
+        | some instr ↦
+            let m = mode_tag instr.mode instr.op in
+            let o = op_tag instr.op in
+            let c1 = record c {
+              opcode = d; mode = m; op = o;
+              pc = wrap16_add c.pc 1; step = 1;
+            } in
+            cond (eqb m 33) (record c1 { phase = PhInterrupt; int_kind = IKBrk; vec_nmi = false })
+                            (record c1 { phase = PhExec })
+        | none ↦ c
+      ]
+  | PhExec ↦ exec_clock c d
+  | PhInterrupt ↦ int_clock c d
+  | PhJammed ↦ c
+]
+
+-- ---------------------------------------------------------------------------
+-- Multi-cycle system stepper over `(Core, Mem)`
+-- ---------------------------------------------------------------------------
+
+abbrev pub step_sys : Core → Mem → BusOp × (Core × Mem)
+step_sys c m =
+    elim (core_pins c) [
+      | Read addr ↦ (Read addr, (core_clock_official c (m addr), m))
+      | Write addr val ↦ (Write addr val, (core_clock_official c val, mem_write m addr val))
+    ]
+
+abbrev pub run_cycles : ℕ → Core → Mem → List BusOp × (Core × Mem)
+run_cycles zero c m = ([], (c, m))
+run_cycles (suc n) c m =
+    let s1 = step_sys c m in
+    let rest = run_cycles n s1.1.0 s1.1.1 in
+    (s1.0 ∷ rest.0, rest.1)
