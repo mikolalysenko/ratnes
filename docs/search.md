@@ -87,6 +87,9 @@ Verdict lines and exit codes:
 | No goal within depth limit | `none within depth D` | `1` |
 | Layer limit reached | `stopped at depth d: layer exceeds N states` | `2` |
 
+Exit code `3` means the search itself failed (a state it saved did not load): a bug to report,
+with no verdict.
+
 After `found` or `none`, `ratnes search` prints a fixed scope statement:
 
 > Every sequence of the given moves shorter than depth D was tried from this start state.
