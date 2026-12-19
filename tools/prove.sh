@@ -4,7 +4,9 @@
 # has, so proofs are checked by .github/workflows/check.yml, which stops after
 # its proof step for a branch named proof/NAME.
 #
-#   tools/prove.sh NAME      # NAME: letters, digits and dashes; one per piece of work
+#   tools/prove.sh NAME          # NAME: letters, digits and dashes; one per piece of work
+#   tools/prove.sh --test NAME   # the proofs, then the whole test suite on the checked
+#                                # executables (branch try/NAME; about ten minutes)
 #
 # It snapshots the tree as it is (tracked and new files, not ignored ones)
 # into a commit that no local branch points to, pushes that to proof/NAME on
@@ -17,7 +19,12 @@
 # patterns in ~/.config/ratnes/private-patterns (one extended regex a line),
 # which every machine that pushes must have.
 set -euo pipefail
-name=${1:?usage: prove.sh NAME}
+kind=proof
+if [[ ${1:-} == --test ]]; then
+    kind=try
+    shift
+fi
+name=${1:?usage: prove.sh [--test] NAME}
 [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "prove.sh: NAME must be lowercase letters, digits and dashes" >&2; exit 2; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -45,8 +52,8 @@ hits=$(git diff --cached "$base" | grep -E '^\+' | grep -E -n -f "$patterns" | c
 tree=$(git write-tree)
 commit=$(git commit-tree "$tree" -p "$(git rev-parse HEAD)" -m "Proof attempt: $name")
 unset GIT_INDEX_FILE
-git push -q -f origin "$commit:refs/heads/proof/$name"
-echo "prove.sh: pushed $commit to proof/$name; waiting for the hosted job" >&2
+git push -q -f origin "$commit:refs/heads/$kind/$name"
+echo "prove.sh: pushed $commit to $kind/$name; waiting for the hosted job" >&2
 
 id=
 for _ in $(seq 60); do
@@ -61,9 +68,16 @@ while :; do
     sleep 20
 done
 if [[ $state == "completed success" ]]; then
-    echo "proved: every goal of proof/$name at $commit"
+    if [[ $kind == try ]]; then
+        echo "proved and tested: every goal and every test of try/$name at $commit"
+    else
+        echo "proved: every goal of proof/$name at $commit"
+    fi
     exit 0
 fi
-echo "not proved ($state). The failing step's log ends:"
-gh run view "$id" --log-failed | cut -f3- | sed -E 's/^[0-9T:.-]+Z //' | tail -n "${RATNES_PROVE_LINES:-150}"
+echo "failed ($state). The failing step's log ends:"
+# Bazel's progress lines are dropped: what is left is the compiler's account of
+# each goal it could not prove, which says what is known and how to answer it.
+gh run view "$id" --log-failed | cut -f3- | sed -E 's/^[0-9T:.-]+Z //' |
+    grep -v -E '^\[[0-9,]+ / [0-9,]+\]|^INFO: |^Loading:|^Analyzing:' | tail -n "${RATNES_PROVE_LINES:-300}"
 exit 1
