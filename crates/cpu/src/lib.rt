@@ -3,8 +3,19 @@
 //! The CPU never sees memory. Each cycle it names one access with `pins`, the
 //! console performs it, and `clock` finishes the cycle with the byte that was
 //! on the data bus. See docs/design.md.
+//!
+//! References:
+//! - https://www.nesdev.org/6502_cpu.txt
+//! - https://www.nesdev.org/wiki/CPU_interrupts
+//! - https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+//! - https://www.nesdev.org/wiki/CPU_power_up_state
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+
+mod decode;
+mod interrupts;
+mod modes;
+mod ops;
 
 /// What the CPU drives during a cycle: every cycle is one read or one write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,42 +37,170 @@ pub struct Lines {
     pub reset: bool,
 }
 
-/// Every latch of the CPU. The placeholder below only fetches bytes in order.
+/// Top-level state machine phase of the CPU.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    /// About to fetch the first byte of an instruction (`sync()` is true).
+    Fetch,
+    /// Executing cycle 2.. of a decoded instruction.
+    Exec,
+    /// Executing the 7-cycle BRK / IRQ / NMI / RESET sequence.
+    Interrupt,
+    /// Halted by a JAM (KIL/STP) opcode until RESET.
+    Jammed,
+}
+
+/// Which sequence `Phase::Interrupt` is executing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IntKind {
+    Reset,
+    Nmi,
+    Irq,
+    Brk,
+}
+
+/// Every register and internal latch of the 2A03's 6502 core.
 pub struct Cpu {
     pub a: u8,
     pub x: u8,
     pub y: u8,
     pub s: u8,
+    /// Processor status, always stored with bit 5 set and bit 4 (B) clear.
     pub p: u8,
     pub pc: u16,
+    /// Magic constant for unstable opcode $8B (ANE/XAA): `(A | ane_const) & X & imm`.
+    /// Default 0xEE matches the SingleStepTests nes6502 v1 traces.
+    pub ane_const: u8,
+    /// Magic constant for unstable opcode $AB (LXA/ATX): `(A | lxa_const) & imm`.
+    /// Default 0xEE matches the SingleStepTests nes6502 v1 traces.
+    pub lxa_const: u8,
+
+    // Instruction state machine latches.
+    phase: Phase,
+    opcode: u8,
+    mode: u8,
+    op: u8,
+    step: u8,
+    ptr: u8,
+    addr_lo: u8,
+    addr_hi: u8,
+    data: u8,
+    crossed: bool,
+
+    // Interrupt and reset latches.
+    int_kind: IntKind,
+    vec_nmi: bool,
+    nmi_prev: bool,
+    nmi_pending: bool,
+    irq_line: bool,
+    run_nmi: bool,
+    run_irq: bool,
+    reset_prev: bool,
 }
 
 impl Cpu {
-    /// The CPU as power is applied, about to run its reset sequence.
+    /// The CPU as power is applied, about to run its 7-cycle reset sequence.
+    /// The three stack "pushes" are reads, decrementing S from $00 to $FD,
+    /// I is set, and the reset vector is fetched from $FFFC/$FFFD.
     pub fn power_on() -> Cpu {
-        Cpu { a: 0, x: 0, y: 0, s: 0xFD, p: 0x24, pc: 0xFFFC }
+        Cpu {
+            a: 0,
+            x: 0,
+            y: 0,
+            s: 0x00,
+            p: ops::FLAG_U | ops::FLAG_I,
+            pc: 0x0000,
+            ane_const: 0xEE,
+            lxa_const: 0xEE,
+            phase: Phase::Interrupt,
+            opcode: 0,
+            mode: 0,
+            op: 0,
+            step: 0,
+            ptr: 0,
+            addr_lo: 0,
+            addr_hi: 0,
+            data: 0,
+            crossed: false,
+            int_kind: IntKind::Reset,
+            vec_nmi: false,
+            nmi_prev: false,
+            nmi_pending: false,
+            irq_line: false,
+            run_nmi: false,
+            run_irq: false,
+            reset_prev: false,
+        }
     }
 
-    /// The access of the current cycle.
+    /// The access of the current cycle. Pure function of the CPU state.
     pub fn pins(&self) -> Pins {
-        Pins { addr: self.pc, data: 0, write: false }
+        match self.phase {
+            Phase::Fetch => Pins { addr: self.pc, data: 0, write: false },
+            Phase::Exec => modes::exec_pins(self),
+            Phase::Interrupt => interrupts::int_pins(self),
+            Phase::Jammed => interrupts::jam_pins(self),
+        }
     }
 
     /// Finishes the current cycle. `data` is the byte on the data bus: what a
     /// read returned, or what a write drove.
-    pub fn clock(&mut self, _data: u8, lines: Lines) {
-        if lines.rdy {
-            self.pc = self.pc.wrapping_add(1);
+    pub fn clock(&mut self, data: u8, lines: Lines) {
+        // RDY low halts read cycles (state unchanged); ignored on writes.
+        if !lines.rdy && !self.pins().write {
+            return;
+        }
+
+        // Entering reset starts the 7-cycle reset sequence.
+        let reset_edge = lines.reset && !self.reset_prev;
+        self.reset_prev = lines.reset;
+        if reset_edge {
+            self.phase = Phase::Interrupt;
+            self.int_kind = IntKind::Reset;
+            self.vec_nmi = false;
+            self.step = 0;
+            self.run_nmi = false;
+            self.run_irq = false;
+            interrupts::sample_lines(self, lines);
+            return;
+        }
+
+        match self.phase {
+            Phase::Fetch => {
+                self.opcode = data;
+                self.mode = decode::ADDR_MODE[data as usize];
+                self.op = decode::OPCODE_OP[data as usize];
+                self.pc = self.pc.wrapping_add(1);
+                self.step = 1;
+                if self.mode == decode::MODE_BRK {
+                    self.phase = Phase::Interrupt;
+                    self.int_kind = IntKind::Brk;
+                    self.vec_nmi = false;
+                } else if self.mode == decode::MODE_JAM {
+                    self.phase = Phase::Jammed;
+                } else {
+                    self.phase = Phase::Exec;
+                }
+                interrupts::sample_lines(self, lines);
+            }
+            Phase::Exec => {
+                modes::exec_clock(self, data);
+                interrupts::sample_lines(self, lines);
+            }
+            Phase::Interrupt => interrupts::int_clock(self, data, lines),
+            Phase::Jammed => interrupts::jam_clock(self, lines),
         }
     }
 
     /// Whether the current cycle fetches the first byte of an instruction.
     pub fn sync(&self) -> bool {
-        true
+        self.phase == Phase::Fetch
     }
 
     /// For tests and traces: continue from `pc`. Only meaningful when `sync()`.
     pub fn jump(&mut self, pc: u16) {
-        self.pc = pc;
+        if self.sync() {
+            self.pc = pc;
+        }
     }
 }

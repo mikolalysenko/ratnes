@@ -1,15 +1,375 @@
-//! cpucheck: runs the CPU core alone against recorded bus traces.
+//! cpucheck: runs the CPU core alone against recorded SingleStepTests bus traces.
 //!
-//! Placeholder: prints its name and exits. tests/test_cpu.py drives it.
+//! Reads a binary stream from stdin with the following little-endian format:
+//!
+//! Header (8 bytes):
+//!   magic:   [u8; 4] = "CCHK"
+//!   version: u8      = 1
+//!   pad:     [u8; 3] = 0
+//!
+//! Followed by zero or more test case records until EOF:
+//!   opcode:          u8
+//!   name_len:        u8
+//!   name:            [u8; name_len]
+//!   init_pc:         u16 LE
+//!   init_s:          u8
+//!   init_a:          u8
+//!   init_x:          u8
+//!   init_y:          u8
+//!   init_p:          u8
+//!   final_pc:        u16 LE
+//!   final_s:         u8
+//!   final_a:         u8
+//!   final_x:         u8
+//!   final_y:         u8
+//!   final_p:         u8
+//!   init_ram_count:  u16 LE
+//!   init_ram:        [init_ram_count] of { addr: u16 LE, val: u8 }
+//!   final_ram_count: u16 LE
+//!   final_ram:       [final_ram_count] of { addr: u16 LE, val: u8 }
+//!   cycle_count:     u16 LE
+//!   cycles:          [cycle_count] of { addr: u16 LE, data: u8, write: u8 }
+//!
+//! Status register bits 5 (unused) and 4 (B) are normalized to bit 5 = 1,
+//! bit 4 = 0 when loading `init_p` and comparing `final_p`, because
+//! SingleStepTests nes6502 v1 contains mixed B-bit values across opcode files.
+//! `cpu.p & 0x30 == 0x20` is asserted after every test case.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use std::io::{self, Write};
+use cpu::{Cpu, Lines};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
+const MAX_ERRORS: usize = 50;
+
+struct Cursor {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Cursor {
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        if self.pos >= self.buf.len() {
+            return None;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_u16(&mut self) -> Option<u16> {
+        let lo = self.read_u8()?;
+        let hi = self.read_u8()?;
+        Some((lo as u16) | ((hi as u16) << 8))
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Option<&[u8]> {
+        if self.remaining() < n {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += n;
+        Some(&self.buf[start..self.pos])
+    }
+}
+
+struct Case {
+    opcode: u8,
+    name: String,
+    init_pc: u16,
+    init_s: u8,
+    init_a: u8,
+    init_x: u8,
+    init_y: u8,
+    init_p: u8,
+    final_pc: u16,
+    final_s: u8,
+    final_a: u8,
+    final_x: u8,
+    final_y: u8,
+    final_p: u8,
+    init_ram: Vec<(u16, u8)>,
+    final_ram: Vec<(u16, u8)>,
+    cycles: Vec<(u16, u8, bool)>,
+}
+
+fn read_name(cur: &mut Cursor, len: usize) -> Option<String> {
+    let bytes = cur.read_bytes(len)?;
+    let mut s = String::new();
+    for &b in bytes {
+        if b >= 0x20 && b < 0x7F {
+            s.push(b as char);
+        } else {
+            s.push('?');
+        }
+    }
+    Some(s)
+}
+
+fn read_case(cur: &mut Cursor) -> Option<Case> {
+    let opcode = cur.read_u8()?;
+    let name_len = cur.read_u8()? as usize;
+    let name = read_name(cur, name_len)?;
+
+    let init_pc = cur.read_u16()?;
+    let init_s = cur.read_u8()?;
+    let init_a = cur.read_u8()?;
+    let init_x = cur.read_u8()?;
+    let init_y = cur.read_u8()?;
+    let init_p = cur.read_u8()?;
+
+    let final_pc = cur.read_u16()?;
+    let final_s = cur.read_u8()?;
+    let final_a = cur.read_u8()?;
+    let final_x = cur.read_u8()?;
+    let final_y = cur.read_u8()?;
+    let final_p = cur.read_u8()?;
+
+    let init_ram_count = cur.read_u16()? as usize;
+    let mut init_ram = Vec::with_capacity(init_ram_count);
+    for _ in 0..init_ram_count {
+        let addr = cur.read_u16()?;
+        let val = cur.read_u8()?;
+        init_ram.push((addr, val));
+    }
+
+    let final_ram_count = cur.read_u16()? as usize;
+    let mut final_ram = Vec::with_capacity(final_ram_count);
+    for _ in 0..final_ram_count {
+        let addr = cur.read_u16()?;
+        let val = cur.read_u8()?;
+        final_ram.push((addr, val));
+    }
+
+    let cycle_count = cur.read_u16()? as usize;
+    let mut cycles = Vec::with_capacity(cycle_count);
+    for _ in 0..cycle_count {
+        let addr = cur.read_u16()?;
+        let data = cur.read_u8()?;
+        let write = cur.read_u8()? != 0;
+        cycles.push((addr, data, write));
+    }
+
+    Some(Case {
+        opcode,
+        name,
+        init_pc,
+        init_s,
+        init_a,
+        init_x,
+        init_y,
+        init_p,
+        final_pc,
+        final_s,
+        final_a,
+        final_x,
+        final_y,
+        final_p,
+        init_ram,
+        final_ram,
+        cycles,
+    })
+}
+
+/// The opcodes that halt the CPU: $x2 for x in 0-7, 9, B, D and F.
+fn is_jam(opcode: u8) -> bool {
+    opcode & 0x0F == 0x02 && (opcode < 0x80 || opcode & 0x10 != 0)
+}
+
+fn norm_p(p: u8) -> u8 {
+    (p | 0x20) & !0x10
+}
+
+fn run_case(case: &Case, mem: &mut [u8], dirty: &mut Vec<u16>) -> Option<String> {
+    dirty.clear();
+    for &(addr, val) in case.init_ram.iter() {
+        mem[addr as usize] = val;
+        dirty.push(addr);
+    }
+
+    let lines = Lines { irq: false, nmi: false, rdy: true, reset: false };
+    let mut cpu = Cpu::power_on();
+    let mut guard: usize = 0;
+    while !cpu.sync() {
+        let pins = cpu.pins();
+        let bus = if pins.write { pins.data } else { 0 };
+        cpu.clock(bus, lines);
+        guard += 1;
+        if guard > 16 {
+            clear_dirty(mem, dirty);
+            return Some(String::from("reset did not reach sync"));
+        }
+    }
+
+    cpu.jump(case.init_pc);
+    cpu.a = case.init_a;
+    cpu.x = case.init_x;
+    cpu.y = case.init_y;
+    cpu.s = case.init_s;
+    cpu.p = norm_p(case.init_p);
+
+    let mut err: Option<String> = None;
+    for (idx, &(exp_addr, exp_data, exp_write)) in case.cycles.iter().enumerate() {
+        if idx > 0 && cpu.sync() {
+            err = Some(format!("instruction ended early, before cycle {}", idx));
+            break;
+        }
+        let pins = cpu.pins();
+        if pins.addr != exp_addr {
+            err = Some(format!(
+                "cycle {} addr got={:04X} want={:04X}",
+                idx, pins.addr, exp_addr
+            ));
+            break;
+        }
+        if pins.write != exp_write {
+            err = Some(format!(
+                "cycle {} dir got={} want={}",
+                idx,
+                if pins.write { "write" } else { "read" },
+                if exp_write { "write" } else { "read" }
+            ));
+            break;
+        }
+        if exp_write && pins.data != exp_data {
+            err = Some(format!(
+                "cycle {} write data got={:02X} want={:02X}",
+                idx, pins.data, exp_data
+            ));
+            break;
+        }
+        let bus = if pins.write {
+            mem[pins.addr as usize] = pins.data;
+            dirty.push(pins.addr);
+            pins.data
+        } else {
+            mem[pins.addr as usize]
+        };
+        cpu.clock(bus, lines);
+    }
+
+    // A trace is exactly one instruction, so the next cycle must be a fetch.
+    // The JAM opcodes never fetch again.
+    if err.is_none() && !is_jam(case.opcode) && !cpu.sync() {
+        err = Some(String::from("instruction did not end where the trace does"));
+    }
+    if err.is_none() {
+        err = check_final(&cpu, case, mem);
+    }
+    clear_dirty(mem, dirty);
+    err
+}
+
+fn check_final(cpu: &Cpu, case: &Case, mem: &[u8]) -> Option<String> {
+    if cpu.pc != case.final_pc {
+        return Some(format!("final pc got={:04X} want={:04X}", cpu.pc, case.final_pc));
+    }
+    if cpu.s != case.final_s {
+        return Some(format!("final s got={:02X} want={:02X}", cpu.s, case.final_s));
+    }
+    if cpu.a != case.final_a {
+        return Some(format!("final a got={:02X} want={:02X}", cpu.a, case.final_a));
+    }
+    if cpu.x != case.final_x {
+        return Some(format!("final x got={:02X} want={:02X}", cpu.x, case.final_x));
+    }
+    if cpu.y != case.final_y {
+        return Some(format!("final y got={:02X} want={:02X}", cpu.y, case.final_y));
+    }
+    if (cpu.p & 0x30) != 0x20 {
+        return Some(format!("final p invariant violated got={:02X}", cpu.p));
+    }
+    let want_p = norm_p(case.final_p);
+    if cpu.p != want_p {
+        return Some(format!("final p got={:02X} want={:02X}", cpu.p, want_p));
+    }
+    for &(addr, want) in case.final_ram.iter() {
+        let got = mem[addr as usize];
+        if got != want {
+            return Some(format!(
+                "final ram[{:04X}] got={:02X} want={:02X}",
+                addr, got, want
+            ));
+        }
+    }
+    None
+}
+
+fn clear_dirty(mem: &mut [u8], dirty: &mut Vec<u16>) {
+    for &addr in dirty.iter() {
+        mem[addr as usize] = 0;
+    }
+    dirty.clear();
+}
+
+fn print_out(s: &str) {
+    let _ = io::stdout().write_all(s.as_bytes());
+}
+
 fn main() -> ExitCode {
-    let cpu = cpu::Cpu::power_on();
-    let _ = cpu.pins();
-    let _ = io::stdout().write_all(b"cpucheck\n");
-    ExitCode::SUCCESS
+    let mut input: Vec<u8> = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() {
+        let _ = io::stderr().write_all(b"cpucheck: failed to read stdin\n");
+        return ExitCode::FAILURE;
+    }
+    let mut cur = Cursor { buf: input, pos: 0 };
+    let header = match cur.read_bytes(8) {
+        Some(h) => h,
+        None => {
+            let _ = io::stderr().write_all(b"cpucheck: truncated header\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    if header[0] != b'C'
+        || header[1] != b'C'
+        || header[2] != b'H'
+        || header[3] != b'K'
+        || header[4] != 1
+    {
+        let _ = io::stderr().write_all(b"cpucheck: bad header\n");
+        return ExitCode::FAILURE;
+    }
+
+    let mut mem = vec![0u8; 65536];
+    let mut dirty: Vec<u16> = Vec::new();
+    let mut total: usize = 0;
+    let mut failed: usize = 0;
+    let mut printed: usize = 0;
+
+    while cur.remaining() > 0 {
+        let case = match read_case(&mut cur) {
+            Some(c) => c,
+            None => {
+                let _ = io::stderr().write_all(b"cpucheck: truncated case record\n");
+                return ExitCode::FAILURE;
+            }
+        };
+        total += 1;
+        if let Some(reason) = run_case(&case, &mut mem, &mut dirty) {
+            failed += 1;
+            if printed < MAX_ERRORS {
+                print_out(&format!(
+                    "FAIL op={:02X} case=\"{}\" {}\n",
+                    case.opcode, case.name, reason
+                ));
+                printed += 1;
+            }
+        }
+    }
+
+    let passed = total - failed;
+    print_out(&format!(
+        "cpucheck: passed {}/{} cases ({} failed)\n",
+        passed, total, failed
+    ));
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

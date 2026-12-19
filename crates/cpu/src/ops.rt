@@ -1,0 +1,335 @@
+//! ALU, flag, register, branch, and unofficial operation helpers.
+//!
+//! Reference: https://www.nesdev.org/6502_cpu.txt
+//! Reference: https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+//! Decimal mode is absent on the 2A03: D is stored/pushed, ignored by ADC/SBC/ARR.
+#![dialect(Rust)]
+
+use crate::decode;
+use crate::Cpu;
+
+pub const FLAG_C: u8 = 0x01;
+pub const FLAG_Z: u8 = 0x02;
+pub const FLAG_I: u8 = 0x04;
+pub const FLAG_D: u8 = 0x08;
+pub const FLAG_B: u8 = 0x10;
+pub const FLAG_U: u8 = 0x20;
+pub const FLAG_V: u8 = 0x40;
+pub const FLAG_N: u8 = 0x80;
+
+pub fn set_flag(cpu: &mut Cpu, flag: u8, on: bool) {
+    if on {
+        cpu.p |= flag;
+    } else {
+        cpu.p &= !flag;
+    }
+}
+
+pub fn set_nz(cpu: &mut Cpu, val: u8) {
+    set_flag(cpu, FLAG_Z, val == 0);
+    set_flag(cpu, FLAG_N, (val & 0x80) != 0);
+}
+
+fn adc(cpu: &mut Cpu, val: u8) {
+    let carry: u16 = if (cpu.p & FLAG_C) != 0 { 1 } else { 0 };
+    let sum = (cpu.a as u16) + (val as u16) + carry;
+    let res = (sum & 0xFF) as u8;
+    let ov = (!(cpu.a ^ val) & (cpu.a ^ res) & 0x80) != 0;
+    cpu.a = res;
+    set_flag(cpu, FLAG_C, sum > 0xFF);
+    set_flag(cpu, FLAG_V, ov);
+    set_nz(cpu, res);
+}
+
+fn cmp(cpu: &mut Cpu, reg: u8, val: u8) {
+    let res = reg.wrapping_sub(val);
+    set_flag(cpu, FLAG_C, reg >= val);
+    set_nz(cpu, res);
+}
+
+fn asl(cpu: &mut Cpu, val: u8) -> u8 {
+    set_flag(cpu, FLAG_C, (val & 0x80) != 0);
+    let res = val.wrapping_shl(1);
+    set_nz(cpu, res);
+    res
+}
+
+fn lsr(cpu: &mut Cpu, val: u8) -> u8 {
+    set_flag(cpu, FLAG_C, (val & 0x01) != 0);
+    let res = val >> 1;
+    set_nz(cpu, res);
+    res
+}
+
+fn rol(cpu: &mut Cpu, val: u8) -> u8 {
+    let carry: u8 = if (cpu.p & FLAG_C) != 0 { 1 } else { 0 };
+    set_flag(cpu, FLAG_C, (val & 0x80) != 0);
+    let res = val.wrapping_shl(1) | carry;
+    set_nz(cpu, res);
+    res
+}
+
+fn ror(cpu: &mut Cpu, val: u8) -> u8 {
+    let carry: u8 = if (cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
+    set_flag(cpu, FLAG_C, (val & 0x01) != 0);
+    let res = (val >> 1) | carry;
+    set_nz(cpu, res);
+    res
+}
+
+/// Applies a read or immediate operation to `cpu` with operand `val`.
+pub fn exec_read(cpu: &mut Cpu, op: u8, val: u8) {
+    match op {
+        decode::OP_NOP => {}
+        decode::OP_ORA => {
+            cpu.a |= val;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_AND => {
+            cpu.a &= val;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_EOR => {
+            cpu.a ^= val;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_ADC => adc(cpu, val),
+        decode::OP_SBC => adc(cpu, !val),
+        decode::OP_CMP => cmp(cpu, cpu.a, val),
+        decode::OP_CPX => cmp(cpu, cpu.x, val),
+        decode::OP_CPY => cmp(cpu, cpu.y, val),
+        decode::OP_BIT => {
+            set_flag(cpu, FLAG_Z, (cpu.a & val) == 0);
+            set_flag(cpu, FLAG_V, (val & 0x40) != 0);
+            set_flag(cpu, FLAG_N, (val & 0x80) != 0);
+        }
+        decode::OP_LDA => {
+            cpu.a = val;
+            set_nz(cpu, val);
+        }
+        decode::OP_LDX => {
+            cpu.x = val;
+            set_nz(cpu, val);
+        }
+        decode::OP_LDY => {
+            cpu.y = val;
+            set_nz(cpu, val);
+        }
+        decode::OP_LAX => {
+            cpu.a = val;
+            cpu.x = val;
+            set_nz(cpu, val);
+        }
+        decode::OP_LAS => {
+            let v = val & cpu.s;
+            cpu.a = v;
+            cpu.x = v;
+            cpu.s = v;
+            set_nz(cpu, v);
+        }
+        _ => exec_read_imm_unofficial(cpu, op, val),
+    }
+}
+
+fn exec_read_imm_unofficial(cpu: &mut Cpu, op: u8, val: u8) {
+    match op {
+        decode::OP_ANC => {
+            cpu.a &= val;
+            set_nz(cpu, cpu.a);
+            set_flag(cpu, FLAG_C, (cpu.a & 0x80) != 0);
+        }
+        decode::OP_ALR => {
+            let v = cpu.a & val;
+            cpu.a = lsr(cpu, v);
+        }
+        decode::OP_ARR => {
+            // Binary-mode ARR (no decimal fixup on 2A03).
+            let c: u8 = if (cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
+            let r = ((cpu.a & val) >> 1) | c;
+            cpu.a = r;
+            set_nz(cpu, r);
+            set_flag(cpu, FLAG_C, (r & 0x40) != 0);
+            set_flag(cpu, FLAG_V, (((r >> 6) ^ (r >> 5)) & 1) != 0);
+        }
+        decode::OP_ANE => {
+            // Unstable opcode $8B: uses configurable magic constant.
+            let v = (cpu.a | cpu.ane_const) & cpu.x & val;
+            cpu.a = v;
+            set_nz(cpu, v);
+        }
+        decode::OP_LXA => {
+            // Unstable opcode $AB: uses configurable magic constant.
+            let v = (cpu.a | cpu.lxa_const) & val;
+            cpu.a = v;
+            cpu.x = v;
+            set_nz(cpu, v);
+        }
+        decode::OP_SBX => {
+            let t = cpu.a & cpu.x;
+            let r = t.wrapping_sub(val);
+            cpu.x = r;
+            set_flag(cpu, FLAG_C, t >= val);
+            set_nz(cpu, r);
+        }
+        _ => {}
+    }
+}
+
+/// Applies a read-modify-write operation to `val` and returns the new byte.
+pub fn exec_rmw(cpu: &mut Cpu, op: u8, val: u8) -> u8 {
+    match op {
+        decode::OP_ASL => asl(cpu, val),
+        decode::OP_ROL => rol(cpu, val),
+        decode::OP_LSR => lsr(cpu, val),
+        decode::OP_ROR => ror(cpu, val),
+        decode::OP_DEC => {
+            let v = val.wrapping_sub(1);
+            set_nz(cpu, v);
+            v
+        }
+        decode::OP_INC => {
+            let v = val.wrapping_add(1);
+            set_nz(cpu, v);
+            v
+        }
+        decode::OP_SLO => {
+            let v = asl(cpu, val);
+            cpu.a |= v;
+            set_nz(cpu, cpu.a);
+            v
+        }
+        decode::OP_RLA => {
+            let v = rol(cpu, val);
+            cpu.a &= v;
+            set_nz(cpu, cpu.a);
+            v
+        }
+        decode::OP_SRE => {
+            let v = lsr(cpu, val);
+            cpu.a ^= v;
+            set_nz(cpu, cpu.a);
+            v
+        }
+        decode::OP_RRA => {
+            let v = ror(cpu, val);
+            adc(cpu, v);
+            v
+        }
+        decode::OP_DCP => {
+            let v = val.wrapping_sub(1);
+            cmp(cpu, cpu.a, v);
+            v
+        }
+        decode::OP_ISC => {
+            let v = val.wrapping_add(1);
+            adc(cpu, !v);
+            v
+        }
+        _ => val,
+    }
+}
+
+/// Value to write for a non-unstable store instruction.
+pub fn store_val(cpu: &Cpu, op: u8) -> u8 {
+    match op {
+        decode::OP_STA => cpu.a,
+        decode::OP_STX => cpu.x,
+        decode::OP_STY => cpu.y,
+        decode::OP_SAX => cpu.a & cpu.x,
+        _ => 0,
+    }
+}
+
+/// Prepares `cpu.data` and `cpu.addr_hi` for the final write cycle of an
+/// indexed store, including page-cross high-byte corruption for SHA/SHY/SHX/TAS.
+/// https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+pub fn prepare_indexed_store(cpu: &mut Cpu, op: u8, base_hi: u8, crossed: bool) {
+    let hi_plus_1 = base_hi.wrapping_add(1);
+    let val = match op {
+        decode::OP_SHA => cpu.a & cpu.x & hi_plus_1,
+        decode::OP_SHY => cpu.y & hi_plus_1,
+        decode::OP_SHX => cpu.x & hi_plus_1,
+        decode::OP_TAS => {
+            cpu.s = cpu.a & cpu.x;
+            cpu.s & hi_plus_1
+        }
+        _ => {
+            cpu.data = store_val(cpu, op);
+            cpu.addr_hi = if crossed { hi_plus_1 } else { base_hi };
+            return;
+        }
+    };
+    cpu.data = val;
+    cpu.addr_hi = if crossed { val } else { base_hi };
+}
+
+/// Executes an implied or accumulator instruction on its final cycle.
+pub fn exec_imp(cpu: &mut Cpu, op: u8) {
+    match op {
+        decode::OP_NOP => {}
+        decode::OP_ASL => cpu.a = asl(cpu, cpu.a),
+        decode::OP_ROL => cpu.a = rol(cpu, cpu.a),
+        decode::OP_LSR => cpu.a = lsr(cpu, cpu.a),
+        decode::OP_ROR => cpu.a = ror(cpu, cpu.a),
+        decode::OP_DEX => {
+            cpu.x = cpu.x.wrapping_sub(1);
+            set_nz(cpu, cpu.x);
+        }
+        decode::OP_DEY => {
+            cpu.y = cpu.y.wrapping_sub(1);
+            set_nz(cpu, cpu.y);
+        }
+        decode::OP_INX => {
+            cpu.x = cpu.x.wrapping_add(1);
+            set_nz(cpu, cpu.x);
+        }
+        decode::OP_INY => {
+            cpu.y = cpu.y.wrapping_add(1);
+            set_nz(cpu, cpu.y);
+        }
+        decode::OP_TAX => {
+            cpu.x = cpu.a;
+            set_nz(cpu, cpu.x);
+        }
+        decode::OP_TAY => {
+            cpu.y = cpu.a;
+            set_nz(cpu, cpu.y);
+        }
+        decode::OP_TSX => {
+            cpu.x = cpu.s;
+            set_nz(cpu, cpu.x);
+        }
+        decode::OP_TXA => {
+            cpu.a = cpu.x;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_TXS => cpu.s = cpu.x,
+        decode::OP_TYA => {
+            cpu.a = cpu.y;
+            set_nz(cpu, cpu.a);
+        }
+        decode::OP_CLC => set_flag(cpu, FLAG_C, false),
+        decode::OP_CLD => set_flag(cpu, FLAG_D, false),
+        decode::OP_CLI => set_flag(cpu, FLAG_I, false),
+        decode::OP_CLV => set_flag(cpu, FLAG_V, false),
+        decode::OP_SEC => set_flag(cpu, FLAG_C, true),
+        decode::OP_SED => set_flag(cpu, FLAG_D, true),
+        decode::OP_SEI => set_flag(cpu, FLAG_I, true),
+        _ => {}
+    }
+}
+
+/// Evaluates whether a relative branch condition holds.
+pub fn branch_taken(cpu: &Cpu, op: u8) -> bool {
+    match op {
+        decode::OP_BPL => (cpu.p & FLAG_N) == 0,
+        decode::OP_BMI => (cpu.p & FLAG_N) != 0,
+        decode::OP_BVC => (cpu.p & FLAG_V) == 0,
+        decode::OP_BVS => (cpu.p & FLAG_V) != 0,
+        decode::OP_BCC => (cpu.p & FLAG_C) == 0,
+        decode::OP_BCS => (cpu.p & FLAG_C) != 0,
+        decode::OP_BNE => (cpu.p & FLAG_Z) == 0,
+        decode::OP_BEQ => (cpu.p & FLAG_Z) != 0,
+        _ => false,
+    }
+}
