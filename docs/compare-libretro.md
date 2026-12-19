@@ -14,6 +14,9 @@ minimal headless C host (`tools/compare/libretro/host.c`) using only `libc` and
 
 ## How to build and run
 
+Works on both macOS arm64 (`.dylib`) and Linux x86-64 (`.so`, `-ldl`), used in
+CI by `.github/workflows/compare.yml` (cached by the hash of `pins.json`).
+
 ```sh
 # 1. Clone pinned commits, apply the 1-line SOCD patches to Nestopia and
 #    Mesen 0.9.9, build all four cores and host under $RATNES_LIBRETRO_DIR

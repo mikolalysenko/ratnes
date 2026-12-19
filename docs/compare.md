@@ -270,3 +270,21 @@ Note: `addrs` shows up to 4 differing addresses at `first_lasting_diff` as `addr
 - **High-signal non-stack leads**: `StarTropics` (MMC6 submapper), `Battletoads`,
   `Battletoads-Double Dragon`, `Nightmare on Elm Street`, `Dragon Warrior IV`, `720 Degrees`,
   `Mega Man 3`, `Arkanoid`, `3-D WorldRunner`, `Arch Rivals`, and `Time Lord`.
+
+## Automated CI comparison (public ROMs)
+
+**Another emulator is not hardware.** Agreement with the libretro cores pins nothing and removes
+no `UNPINNED` mark; "ratnes stands alone" is a lead, not a failure.
+
+`.github/workflows/compare.yml` runs on every push to `main` (and `try/cmp-ci*`). It builds the
+checked `ratnes` executable, fetches the public test ROMs via `tools/fetch-test-roms.sh`, builds
+the pinned libretro cores (`nestopia`, `fceumm`, `quicknes`, `mesen`) and headless host via
+`tools/compare/libretro/build.sh` (cached by the hash of `tools/compare/libretro/pins.json`), and
+runs `tools/compare/public/run.py` across every fetched test ROM (including `AccuracyCoin` with
+its menu Start press), every probe ROM in `tools/compare/probes`, and the synthetic ROMs built
+with `tests/harness.py`.
+
+The recorded classification table lives at `tests/expected/compare-public.txt` (regenerated with
+`tools/compare/public/run.py --write`). No commercial ROM or movie of one ever runs in CI. The
+workflow fails and prints a unified diff whenever a ROM's classification changes, and posts the
+summary counts plus the list of ROMs where `ratnes` stands alone to the job summary.
