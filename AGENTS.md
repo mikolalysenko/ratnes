@@ -45,6 +45,10 @@ These rules exist so that the code can later be proved correct. They are not sty
   closures that capture `&mut`, no iterator chains in the machine's logic.
 - **No hidden hardware constants.** If real consoles differ on something, it is a parameter
   ([docs/nondeterminism.md](docs/nondeterminism.md)), not a literal in the code.
+- **Proved code stays proved.** A function marked `#[total]` or carrying an `ensures` is checked
+  by the hosted job on every push. If you change one, run `tools/prove.sh` before you finish. Never
+  remove a mark or a clause, add an axiom, or mark a function `#[partial]` to get past a failure
+  without saying so in your report.
 - **Keep the public interfaces** in each crate's `lib.rt` unless your brief says to change them.
   Other crates and other people depend on them.
 
@@ -68,6 +72,19 @@ tools/builder.sh test     # compile, then run the Python suite in tests/
 tools/builder.sh run /work/build/ratnes-dev run /ratnes/some.file --cycles 100
 ```
 
+Those builds check no proof. To have the proofs of your working tree checked, when your brief
+asks for proofs:
+
+```sh
+tools/prove.sh NAME          # every proof, on the hosted job; three to five minutes
+tools/prove.sh --test NAME   # the proofs, then the whole suite on the checked executables
+```
+
+It prints `proved`, or the compiler's account of each goal that it could not prove: what is
+known there, the goal, and how to answer it in the crate's `proofs/` folder. It publishes your
+tree to a scratch branch of the public repository, so it refuses ROM images, binaries and
+anything that looks private; never work around a refusal. `NAME` is the one your brief gives.
+
 They copy your working tree to a shared Linux builder and run inside a sandbox with no network.
 Inside it the tree is at `/ratnes` (read-only), build output is in `/work/build`, and test ROMs
 are in `/roms` (also `$RATNES_ROMS`). The builder is small and shared: runs queue behind a lock,
@@ -87,7 +104,8 @@ repository. Never add a ROM image to the repository.
   `BUILD.bazel`, another crate's interface, `tools/builder.sh`, `tools/sandbox.sh`, CI), stop and
   say so in your report instead of making it.
 - Do not run `git` commands that change anything: no commit, push, checkout, reset or stash. Your
-  work is reviewed from the working tree.
+  work is reviewed from the working tree. (`tools/prove.sh` publishes a snapshot for you without
+  touching your branch.)
 - Do not weaken or delete a test to make it pass. If a test is wrong, say why in your report.
 
 ## Your report
