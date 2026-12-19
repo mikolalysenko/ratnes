@@ -7,8 +7,26 @@
 
 use crate::hash128;
 
+ghost { from native.List use get_elem? };
+
 const EMPTY: usize = usize::MAX;
 const MIN_BUCKETS: usize = 16;
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool
+    ensures { (result ≡ true) ↔ (a.now ≡ b.now) }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Metadata for one stored key slice inside `SeenTable::arena`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,10 +42,24 @@ pub struct SeenTable {
     buckets: Vec<usize>,
     entries: Vec<Entry>,
     arena: Vec<u8>,
+    ghost valid: {
+        (16 ≤ length buckets)
+        × ((p : ℕ) × (length buckets ≡ 2 ^ p))
+        × (length entries < length buckets)
+        × ((e : ℕ) × (e < length buckets) × (get_elem? buckets e ≡ Some 18446744073709551615))
+        × ((s : ℕ) (v : ℕ) → get_elem? buckets s ≡ Some v → (v ≡ 18446744073709551615) ⊎ (v < length entries))
+        × ((s1 : ℕ) (s2 : ℕ) (v : ℕ) → get_elem? buckets s1 ≡ Some v → get_elem? buckets s2 ≡ Some v → (v ≢ 18446744073709551615) → s1 ≡ s2)
+        × ((i : ℕ) (it : _) → get_elem? entries i ≡ Some it → it.offset + it.len ≤ length arena)
+        × ((i : ℕ) → i < length entries → (s : ℕ) × (get_elem? buckets s ≡ Some i))
+        × ((s : ℕ) (i : ℕ) (e : _) → get_elem? buckets s ≡ Some i → get_elem? entries i ≡ Some e → (k : ℕ) → k < (s + length buckets - (e.hash.0 % length buckets)) % length buckets → get_elem? buckets ((e.hash.0 % length buckets + k) % length buckets) ≢ Some 18446744073709551615)
+        × ((i : ℕ) (j : ℕ) (ei : _) (ej : _) → get_elem? entries i ≡ Some ei → get_elem? entries j ≡ Some ej → ei.hash.0 ≡ ej.hash.0 → ei.hash.1 ≡ ej.hash.1 → take ei.len (drop ei.offset arena) ≡ take ej.len (drop ej.offset arena) → i ≡ j)
+    },
 }
 
 impl SeenTable {
-    pub fn new() -> SeenTable {
+    pub fn new() -> SeenTable
+        ensures empty { result.entries ≡ [] }
+    {
         SeenTable {
             buckets: vec![EMPTY; MIN_BUCKETS],
             entries: Vec::new(),
@@ -35,7 +67,9 @@ impl SeenTable {
         }
     }
 
-    pub fn with_capacity(entry_cap: usize, byte_cap: usize) -> SeenTable {
+    pub fn with_capacity(entry_cap: usize, byte_cap: usize) -> SeenTable
+        ensures empty { result.entries ≡ [] }
+    {
         let mut cap = MIN_BUCKETS;
         let need = entry_cap.saturating_mul(2);
         while cap < need {
@@ -52,7 +86,9 @@ impl SeenTable {
     }
 
     /// Removes all entries and resets the byte arena while keeping allocations.
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self)
+        ensures empty { self.new.entries ≡ [] }
+    {
         let mut i = 0;
         while i < self.buckets.len() {
             self.buckets[i] = EMPTY;
@@ -71,25 +107,60 @@ impl SeenTable {
     }
 
     /// Returns the stored key bytes for entry `index`.
-    pub fn key_bytes(&self, index: usize) -> &[u8] {
+    pub fn key_bytes(&self, index: usize) -> &[u8]
+        requires { index < length self.now.entries }
+    {
         let e = self.entries[index];
         &self.arena[e.offset..e.offset + e.len]
     }
 
     /// Returns `true` if `key` is already stored (comparing full key bytes).
-    pub fn contains(&self, key: &[u8]) -> bool {
+    pub fn contains(&self, key: &[u8]) -> bool
+        ensures sound {
+            (result ≡ true) →
+            ((i : ℕ) × (e : _) × (get_elem? self.now.entries i ≡ Some e)
+             × (take e.len (drop e.offset self.now.arena) ≡ key.now))
+        }
+    {
         self.contains_with_hash(key, hash128(key))
     }
 
     /// Inserts `key` if absent. Returns `true` if newly inserted, `false` if
     /// an equal key was already present.
-    pub fn insert(&mut self, key: &[u8]) -> bool {
+    pub fn insert(&mut self, key: &[u8]) -> bool
+        ensures present {
+            (i : ℕ) × (e : _) × (get_elem? self.new.entries i ≡ Some e)
+            × (take e.len (drop e.offset self.new.arena) ≡ key.now)
+        }
+        ensures keeps_old {
+            (i : ℕ) (e : _) → get_elem? self.old.entries i ≡ Some e →
+            (e' : _) × (get_elem? self.new.entries i ≡ Some e')
+            × (e'.hash.0 ≡ e.hash.0) × (e'.hash.1 ≡ e.hash.1)
+            × (take e'.len (drop e'.offset self.new.arena) ≡ take e.len (drop e.offset self.old.arena))
+        }
+        ensures only_adds {
+            (i : ℕ) (e : _) → get_elem? self.new.entries i ≡ Some e →
+            (get_elem? self.old.entries i ≡ Some e)
+            ⊎ (take e.len (drop e.offset self.new.arena) ≡ key.now)
+        }
+        ensures dup_keeps {
+            (result ≡ false) →
+            (self.new.entries ≡ self.old.entries) × (self.new.arena ≡ self.old.arena)
+        }
+    {
         self.insert_with_hash(key, hash128(key))
     }
 
     /// Test hook: checks membership using a caller-supplied hash. Still
     /// compares the full key bytes on every bucket hit.
-    pub fn contains_with_hash(&self, key: &[u8], hash: (u64, u64)) -> bool {
+    pub fn contains_with_hash(&self, key: &[u8], hash: (u64, u64)) -> bool
+        ensures exact {
+            (result ≡ true) ↔
+            ((i : ℕ) × (e : _) × (get_elem? self.now.entries i ≡ Some e)
+             × (e.hash.0 ≡ hash.0) × (e.hash.1 ≡ hash.1)
+             × (take e.len (drop e.offset self.now.arena) ≡ key.now))
+        }
+    {
         let mask = self.buckets.len() - 1;
         let mut slot = (hash.0 as usize) & mask;
         loop {
@@ -98,7 +169,7 @@ impl SeenTable {
                 return false;
             }
             let e = self.entries[idx];
-            if e.hash == hash && &self.arena[e.offset..e.offset + e.len] == key {
+            if e.hash.0 == hash.0 && e.hash.1 == hash.1 && bytes_eq(&self.arena[e.offset..e.offset + e.len], key) {
                 return true;
             }
             slot = slot.wrapping_add(1) & mask;
@@ -107,7 +178,39 @@ impl SeenTable {
 
     /// Test hook: inserts `key` using a caller-supplied hash so tests can
     /// force hash collisions and verify that distinct keys remain separate.
-    pub fn insert_with_hash(&mut self, key: &[u8], hash: (u64, u64)) -> bool {
+    pub fn insert_with_hash(&mut self, key: &[u8], hash: (u64, u64)) -> bool
+        ensures fresh {
+            (result ≡ true) →
+            (((i : ℕ) × (e : _) × (get_elem? self.old.entries i ≡ Some e)
+              × (e.hash.0 ≡ hash.0) × (e.hash.1 ≡ hash.1)
+              × (take e.len (drop e.offset self.old.arena) ≡ key.now)) → ⊥)
+        }
+        ensures dup {
+            (result ≡ false) →
+            ((i : ℕ) × (e : _) × (get_elem? self.old.entries i ≡ Some e)
+             × (e.hash.0 ≡ hash.0) × (e.hash.1 ≡ hash.1)
+             × (take e.len (drop e.offset self.old.arena) ≡ key.now))
+            × (self.new.entries ≡ self.old.entries)
+            × (self.new.arena ≡ self.old.arena)
+        }
+        ensures present {
+            (i : ℕ) × (e : _) × (get_elem? self.new.entries i ≡ Some e)
+            × (e.hash.0 ≡ hash.0) × (e.hash.1 ≡ hash.1)
+            × (take e.len (drop e.offset self.new.arena) ≡ key.now)
+        }
+        ensures keeps_old {
+            (i : ℕ) (e : _) → get_elem? self.old.entries i ≡ Some e →
+            (e' : _) × (get_elem? self.new.entries i ≡ Some e')
+            × (e'.hash.0 ≡ e.hash.0) × (e'.hash.1 ≡ e.hash.1)
+            × (take e'.len (drop e'.offset self.new.arena) ≡ take e.len (drop e.offset self.old.arena))
+        }
+        ensures only_adds {
+            (i : ℕ) (e : _) → get_elem? self.new.entries i ≡ Some e →
+            (get_elem? self.old.entries i ≡ Some e)
+            ⊎ ((e.hash.0 ≡ hash.0) × (e.hash.1 ≡ hash.1)
+               × (take e.len (drop e.offset self.new.arena) ≡ key.now))
+        }
+    {
         if self.needs_grow() {
             self.grow();
         }
@@ -124,19 +227,25 @@ impl SeenTable {
                 return true;
             }
             let e = self.entries[idx];
-            if e.hash == hash && &self.arena[e.offset..e.offset + e.len] == key {
+            if e.hash.0 == hash.0 && e.hash.1 == hash.1 && bytes_eq(&self.arena[e.offset..e.offset + e.len], key) {
                 return false;
             }
             slot = slot.wrapping_add(1) & mask;
         }
     }
 
-    fn needs_grow(&self) -> bool {
+    fn needs_grow(&self) -> bool
+        ensures { (result ≡ false) → (length self.now.entries + 1 < length self.now.buckets) }
+    {
         // Keep load factor <= 0.7 so probing stays fast and always terminates.
         (self.entries.len() + 1).saturating_mul(10) >= self.buckets.len().saturating_mul(7)
     }
 
-    fn grow(&mut self) {
+    fn grow(&mut self)
+        ensures keeps_entries { self.new.entries ≡ self.old.entries }
+        ensures keeps_arena { self.new.arena ≡ self.old.arena }
+        ensures grew { length self.old.buckets < length self.new.buckets }
+    {
         let new_len = self.buckets.len().saturating_mul(2);
         let mut new_buckets = vec![EMPTY; new_len];
         let mask = new_len - 1;
