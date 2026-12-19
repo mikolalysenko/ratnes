@@ -1,0 +1,372 @@
+//! Canonical little-endian serialization for the 2A03 APU state.
+//!
+//! Every field of `Apu` feeds back into future execution, so `key` emits the
+//! exact same bytes as `save`.
+#![dialect(Rust)]
+
+use crate::dmc::Dmc;
+use crate::envelope::Envelope;
+use crate::frame::FrameCounter;
+use crate::length::LengthCounter;
+use crate::noise::Noise;
+use crate::pulse::Pulse;
+use crate::sweep::Sweep;
+use crate::triangle::Triangle;
+use crate::Apu;
+
+/// Why a saved APU section was rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApuStateError {
+    Truncated,
+    InvalidBool(u8),
+    InvalidEnumTag(u8),
+    InvalidValue,
+    RegionMismatch,
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(if v { 1 } else { 0 });
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn get_u8(data: &[u8], pos: &mut usize) -> Result<u8, ApuStateError> {
+    if *pos >= data.len() {
+        return Err(ApuStateError::Truncated);
+    }
+    let v = data[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn get_bool(data: &[u8], pos: &mut usize) -> Result<bool, ApuStateError> {
+    let b = get_u8(data, pos)?;
+    match b {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(ApuStateError::InvalidBool(b)),
+    }
+}
+
+fn get_u16(data: &[u8], pos: &mut usize) -> Result<u16, ApuStateError> {
+    if data.len() - *pos < 2 {
+        return Err(ApuStateError::Truncated);
+    }
+    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn get_u32(data: &[u8], pos: &mut usize) -> Result<u32, ApuStateError> {
+    if data.len() - *pos < 4 {
+        return Err(ApuStateError::Truncated);
+    }
+    let v = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+    *pos += 4;
+    Ok(v)
+}
+
+fn save_envelope(env: &Envelope, out: &mut Vec<u8>) {
+    put_bool(out, env.start);
+    put_bool(out, env.loop_flag);
+    put_bool(out, env.constant_volume);
+    out.push(env.volume);
+    out.push(env.divider);
+    out.push(env.decay_level);
+}
+
+fn load_envelope(data: &[u8], pos: &mut usize) -> Result<Envelope, ApuStateError> {
+    let start = get_bool(data, pos)?;
+    let loop_flag = get_bool(data, pos)?;
+    let constant_volume = get_bool(data, pos)?;
+    let volume = get_u8(data, pos)?;
+    let divider = get_u8(data, pos)?;
+    let decay_level = get_u8(data, pos)?;
+    if volume > 15 || divider > 15 || decay_level > 15 {
+        return Err(ApuStateError::InvalidValue);
+    }
+    Ok(Envelope { start, loop_flag, constant_volume, volume, divider, decay_level })
+}
+
+fn save_length(len: &LengthCounter, out: &mut Vec<u8>) {
+    put_bool(out, len.enabled);
+    out.push(len.counter);
+    put_bool(out, len.halt);
+    put_bool(out, len.halt_pending);
+    out.push(len.reload_pending);
+    out.push(len.prev_counter);
+}
+
+fn load_length(data: &[u8], pos: &mut usize) -> Result<LengthCounter, ApuStateError> {
+    let enabled = get_bool(data, pos)?;
+    let counter = get_u8(data, pos)?;
+    let halt = get_bool(data, pos)?;
+    let halt_pending = get_bool(data, pos)?;
+    let reload_pending = get_u8(data, pos)?;
+    let prev_counter = get_u8(data, pos)?;
+    Ok(LengthCounter { enabled, counter, halt, halt_pending, reload_pending, prev_counter })
+}
+
+fn save_sweep(s: &Sweep, out: &mut Vec<u8>) {
+    put_bool(out, s.enabled);
+    out.push(s.period);
+    put_bool(out, s.negate);
+    out.push(s.shift);
+    out.push(s.divider);
+    put_bool(out, s.reload);
+    put_bool(out, s.ones_complement);
+}
+
+fn load_sweep(data: &[u8], pos: &mut usize, expect_ones: bool) -> Result<Sweep, ApuStateError> {
+    let enabled = get_bool(data, pos)?;
+    let period = get_u8(data, pos)?;
+    let negate = get_bool(data, pos)?;
+    let shift = get_u8(data, pos)?;
+    let divider = get_u8(data, pos)?;
+    let reload = get_bool(data, pos)?;
+    let ones_complement = get_bool(data, pos)?;
+    if period > 7 || shift > 7 || divider > 7 || ones_complement != expect_ones {
+        return Err(ApuStateError::InvalidValue);
+    }
+    Ok(Sweep { enabled, period, negate, shift, divider, reload, ones_complement })
+}
+
+fn save_pulse(p: &Pulse, out: &mut Vec<u8>) {
+    out.push(p.duty);
+    out.push(p.duty_pos);
+    put_u16(out, p.timer_period);
+    put_u16(out, p.timer_counter);
+    save_envelope(&p.envelope, out);
+    save_sweep(&p.sweep, out);
+    save_length(&p.length, out);
+}
+
+fn load_pulse(data: &[u8], pos: &mut usize, expect_ones: bool) -> Result<Pulse, ApuStateError> {
+    let duty = get_u8(data, pos)?;
+    let duty_pos = get_u8(data, pos)?;
+    let timer_period = get_u16(data, pos)?;
+    let timer_counter = get_u16(data, pos)?;
+    if duty > 3 || duty_pos > 7 || timer_period > 0x07FF || timer_counter > 0x07FF {
+        return Err(ApuStateError::InvalidValue);
+    }
+    let envelope = load_envelope(data, pos)?;
+    let sweep = load_sweep(data, pos, expect_ones)?;
+    let length = load_length(data, pos)?;
+    Ok(Pulse { duty, duty_pos, timer_period, timer_counter, envelope, sweep, length })
+}
+
+fn save_triangle(t: &Triangle, out: &mut Vec<u8>) {
+    put_bool(out, t.control_flag);
+    out.push(t.linear_reload_value);
+    out.push(t.linear_counter);
+    put_bool(out, t.linear_reload_flag);
+    put_u16(out, t.timer_period);
+    put_u16(out, t.timer_counter);
+    out.push(t.step);
+    save_length(&t.length, out);
+}
+
+fn load_triangle(data: &[u8], pos: &mut usize) -> Result<Triangle, ApuStateError> {
+    let control_flag = get_bool(data, pos)?;
+    let linear_reload_value = get_u8(data, pos)?;
+    let linear_counter = get_u8(data, pos)?;
+    let linear_reload_flag = get_bool(data, pos)?;
+    let timer_period = get_u16(data, pos)?;
+    let timer_counter = get_u16(data, pos)?;
+    let step = get_u8(data, pos)?;
+    if linear_reload_value > 127
+        || linear_counter > 127
+        || timer_period > 0x07FF
+        || timer_counter > 0x07FF
+        || step > 31
+    {
+        return Err(ApuStateError::InvalidValue);
+    }
+    let length = load_length(data, pos)?;
+    Ok(Triangle {
+        control_flag,
+        linear_reload_value,
+        linear_counter,
+        linear_reload_flag,
+        timer_period,
+        timer_counter,
+        step,
+        length,
+    })
+}
+
+fn save_noise(n: &Noise, out: &mut Vec<u8>) {
+    put_bool(out, n.pal);
+    put_bool(out, n.mode);
+    out.push(n.period_index);
+    put_u16(out, n.timer_counter);
+    put_u16(out, n.shift);
+    save_envelope(&n.envelope, out);
+    save_length(&n.length, out);
+}
+
+fn load_noise(data: &[u8], pos: &mut usize, expect_pal: bool) -> Result<Noise, ApuStateError> {
+    let pal = get_bool(data, pos)?;
+    let mode = get_bool(data, pos)?;
+    let period_index = get_u8(data, pos)?;
+    let timer_counter = get_u16(data, pos)?;
+    let shift = get_u16(data, pos)?;
+    if pal != expect_pal {
+        return Err(ApuStateError::RegionMismatch);
+    }
+    if period_index > 15 || shift > 0x7FFF {
+        return Err(ApuStateError::InvalidValue);
+    }
+    let envelope = load_envelope(data, pos)?;
+    let length = load_length(data, pos)?;
+    Ok(Noise { pal, mode, period_index, timer_counter, shift, envelope, length })
+}
+
+fn save_dmc(d: &Dmc, out: &mut Vec<u8>) {
+    put_bool(out, d.pal);
+    put_bool(out, d.irq_enable);
+    put_bool(out, d.irq_flag);
+    put_bool(out, d.loop_flag);
+    out.push(d.rate_index);
+    put_u16(out, d.timer_counter);
+    out.push(d.output_level);
+    put_u16(out, d.sample_address);
+    put_u16(out, d.sample_length);
+    put_u16(out, d.current_address);
+    put_u16(out, d.bytes_remaining);
+    match d.sample_buffer {
+        None => out.push(0),
+        Some(byte) => {
+            out.push(1);
+            out.push(byte);
+        }
+    }
+    out.push(d.shift_register);
+    out.push(d.bits_remaining);
+    put_bool(out, d.silence);
+}
+
+fn load_dmc(data: &[u8], pos: &mut usize, expect_pal: bool) -> Result<Dmc, ApuStateError> {
+    let pal = get_bool(data, pos)?;
+    let irq_enable = get_bool(data, pos)?;
+    let irq_flag = get_bool(data, pos)?;
+    let loop_flag = get_bool(data, pos)?;
+    let rate_index = get_u8(data, pos)?;
+    let timer_counter = get_u16(data, pos)?;
+    let output_level = get_u8(data, pos)?;
+    let sample_address = get_u16(data, pos)?;
+    let sample_length = get_u16(data, pos)?;
+    let current_address = get_u16(data, pos)?;
+    let bytes_remaining = get_u16(data, pos)?;
+    let buf_tag = get_u8(data, pos)?;
+    let sample_buffer = match buf_tag {
+        0 => None,
+        1 => Some(get_u8(data, pos)?),
+        _ => return Err(ApuStateError::InvalidEnumTag(buf_tag)),
+    };
+    let shift_register = get_u8(data, pos)?;
+    let bits_remaining = get_u8(data, pos)?;
+    let silence = get_bool(data, pos)?;
+    if pal != expect_pal {
+        return Err(ApuStateError::RegionMismatch);
+    }
+    if rate_index > 15 || output_level > 127 || bits_remaining > 8 {
+        return Err(ApuStateError::InvalidValue);
+    }
+    Ok(Dmc {
+        pal,
+        irq_enable,
+        irq_flag,
+        loop_flag,
+        rate_index,
+        timer_counter,
+        output_level,
+        sample_address,
+        sample_length,
+        current_address,
+        bytes_remaining,
+        sample_buffer,
+        shift_register,
+        bits_remaining,
+        silence,
+    })
+}
+
+fn save_frame(f: &FrameCounter, out: &mut Vec<u8>) {
+    put_bool(out, f.pal);
+    put_bool(out, f.five_step);
+    put_bool(out, f.irq_inhibit);
+    put_bool(out, f.irq_flag);
+    put_u32(out, f.cycle);
+    match f.pending_mode {
+        None => out.push(0),
+        Some(m) => {
+            out.push(1);
+            put_bool(out, m);
+        }
+    }
+    out.push(f.pending_delay);
+}
+
+fn load_frame(data: &[u8], pos: &mut usize, expect_pal: bool) -> Result<FrameCounter, ApuStateError> {
+    let pal = get_bool(data, pos)?;
+    let five_step = get_bool(data, pos)?;
+    let irq_inhibit = get_bool(data, pos)?;
+    let irq_flag = get_bool(data, pos)?;
+    let cycle = get_u32(data, pos)?;
+    let mode_tag = get_u8(data, pos)?;
+    let pending_mode = match mode_tag {
+        0 => None,
+        1 => Some(get_bool(data, pos)?),
+        _ => return Err(ApuStateError::InvalidEnumTag(mode_tag)),
+    };
+    let pending_delay = get_u8(data, pos)?;
+    if pal != expect_pal {
+        return Err(ApuStateError::RegionMismatch);
+    }
+    if cycle > 41566 || pending_delay > 4 {
+        return Err(ApuStateError::InvalidValue);
+    }
+    Ok(FrameCounter { pal, five_step, irq_inhibit, irq_flag, cycle, pending_mode, pending_delay })
+}
+
+/// Appends the canonical encoding of `apu` to `out`.
+pub fn save(apu: &Apu, out: &mut Vec<u8>) {
+    put_bool(out, apu.pal);
+    put_bool(out, apu.odd_cycle);
+    save_pulse(&apu.pulse1, out);
+    save_pulse(&apu.pulse2, out);
+    save_triangle(&apu.triangle, out);
+    save_noise(&apu.noise, out);
+    save_dmc(&apu.dmc, out);
+    save_frame(&apu.frame, out);
+}
+
+/// Appends the search-key bytes for `apu` (identical to `save`).
+pub fn key(apu: &Apu, out: &mut Vec<u8>) {
+    save(apu, out);
+}
+
+/// Reads and validates an `Apu` for `expect_pal` from `data`.
+pub fn load(data: &[u8], expect_pal: bool) -> Result<(Apu, usize), ApuStateError> {
+    let mut pos = 0;
+    let pal = get_bool(data, &mut pos)?;
+    if pal != expect_pal {
+        return Err(ApuStateError::RegionMismatch);
+    }
+    let odd_cycle = get_bool(data, &mut pos)?;
+    let pulse1 = load_pulse(data, &mut pos, true)?;
+    let pulse2 = load_pulse(data, &mut pos, false)?;
+    let triangle = load_triangle(data, &mut pos)?;
+    let noise = load_noise(data, &mut pos, expect_pal)?;
+    let dmc = load_dmc(data, &mut pos, expect_pal)?;
+    let frame = load_frame(data, &mut pos, expect_pal)?;
+    let apu = Apu { pal, odd_cycle, pulse1, pulse2, triangle, noise, dmc, frame };
+    Ok((apu, pos))
+}

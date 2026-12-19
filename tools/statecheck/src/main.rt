@@ -1,12 +1,472 @@
-//! statecheck: exercises saving, loading, keying, hashing and forking of the
-//! whole machine. A placeholder until the state layer is written.
+//! statecheck: exercises saving, loading, keying, hashing, forking, refusal
+//! checks, and iteration counts for benchmarks (timed externally by Python).
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+use std::env;
+use std::fs;
 use std::process::ExitCode;
 
+use cart::{Rom, parse};
+use nes::{Input, Nes, Output, PowerOn, RamInit, StateError};
+
+fn parse_u64(text: &str) -> Result<u64, String> {
+    match text.parse::<u64>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(format!("bad integer: {}", text)),
+    }
+}
+
+fn load_rom(path: &str) -> Result<Rom, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("cannot read {}: {}", path, e)),
+    };
+    match parse(&bytes) {
+        Ok(rom) => Ok(rom),
+        Err(e) => Err(format!("bad rom {}: {:?}", path, e)),
+    }
+}
+
+fn make_nes(rom: &Rom, config: PowerOn) -> Result<Nes, String> {
+    match Nes::power_on(rom.clone(), config) {
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("power_on failed: {:?}", e)),
+    }
+}
+
+fn step_cycles(nes: &mut Nes, out: &mut Output, count: u64, input: Input) {
+    let mut i: u64 = 0;
+    while i < count {
+        nes.cycle(input, out);
+        i += 1;
+    }
+}
+
+fn cmd_hash() -> Result<(), String> {
+    let mut key = [0u8; 256];
+    let mut hashes: Vec<u8> = Vec::with_capacity(256 * 16);
+    let mut i: usize = 0;
+    while i < 256 {
+        key[i] = i as u8;
+        let (h1, h2) = search::murmurhash3_x64_128(&key[0..i], (256 - i) as u64);
+        hashes.extend_from_slice(&h1.to_le_bytes());
+        hashes.extend_from_slice(&h2.to_le_bytes());
+        i += 1;
+    }
+    let (final_h1, _) = search::hash128(&hashes);
+    let smhasher = (final_h1 & 0xFFFF_FFFF) as u32;
+    let empty = search::hash128(b"");
+    let hello = search::hash128(b"hello");
+    println!("smhasher={:08x}", smhasher);
+    println!("empty={:016x}{:016x}", empty.0, empty.1);
+    println!("hello={:016x}{:016x}", hello.0, hello.1);
+    if smhasher != 0x6384BA69 {
+        return Err(format!("SMHasher verification mismatch: {:08x}", smhasher));
+    }
+    Ok(())
+}
+
+fn cmd_roundtrip(path: &str, step_n: u64, points: u64) -> Result<(), String> {
+    let rom = load_rom(path)?;
+    let mut nes = make_nes(&rom, PowerOn::default())?;
+    let mut out = Output::new();
+    let mut out_dirty = Output::new();
+    let mut saved: Vec<u8> = Vec::new();
+    let mut saved2: Vec<u8> = Vec::new();
+    let mut key1: Vec<u8> = Vec::new();
+    let mut key2: Vec<u8> = Vec::new();
+
+    let mut i: u64 = 0;
+    while i < points {
+        let pad = ((i * 37 + 0x15) & 0xFF) as u8;
+        let input = Input { pads: [pad, pad ^ 0xA5], reset: false };
+        step_cycles(&mut nes, &mut out, step_n, input);
+
+        saved.clear();
+        nes.save(&mut saved);
+        key1.clear();
+        nes.key(&mut key1);
+
+        let dirty_cfg = PowerOn {
+            ram: RamInit::Stripes,
+            alignment: 3,
+            ane_magic: 0xAA,
+            lxa_magic: 0x55,
+        };
+        let mut dirty = make_nes(&rom, dirty_cfg)?;
+        dirty.ppu.power_on_oam[0] = 0xDE;
+        dirty.ppu.power_on_palette[0] = 0x21;
+        step_cycles(&mut dirty, &mut out_dirty, 137 + i * 29, Input { pads: [0xFF, 0x0F], reset: false });
+
+        dirty = match Nes::load(rom.clone(), &saved) {
+            Ok(loaded) => loaded,
+            Err(e) => return Err(format!("load failed at point {}: {:?}", i, e)),
+        };
+        if dirty != nes {
+            return Err(format!("state mismatch after load at point {}", i));
+        }
+
+        saved2.clear();
+        dirty.save(&mut saved2);
+        if saved2 != saved {
+            return Err(format!("resave bytes differ at point {}", i));
+        }
+
+        key2.clear();
+        dirty.key(&mut key2);
+        if key2 != key1 {
+            return Err(format!("key mismatch after load at point {}", i));
+        }
+        i += 1;
+    }
+
+    println!("ok points={} state_bytes={} key_bytes={}", points, saved.len(), key1.len());
+    Ok(())
+}
+
+fn cmd_samekey(path: &str, warmup: u64, frames: u64) -> Result<(), String> {
+    let rom = load_rom(path)?;
+    let mut a = make_nes(&rom, PowerOn::default())?;
+    let mut out_a = Output::new();
+    let mut out_b = Output::new();
+    out_a.want_audio = true;
+    out_b.want_audio = true;
+
+    step_cycles(&mut a, &mut out_a, warmup, Input::none());
+    let mut b = a.clone();
+    // Reset both output buffers so frame 0 starts from identical blank frames.
+    out_a = Output::new();
+    out_a.want_audio = true;
+
+    b.counters.master = b.counters.master.wrapping_add(1_000_000_000);
+    b.counters.cycles = b.counters.cycles.wrapping_add(83_333_333);
+    b.counters.frames = b.counters.frames.wrapping_add(10_000);
+    b.counters.vblanks = b.counters.vblanks.wrapping_add(10_000);
+    b.clock.master = b.clock.master.wrapping_add(987_654_321);
+    b.clock.cycles = b.clock.cycles.wrapping_add(77_777_777);
+    b.ppu.frame = b.ppu.frame.wrapping_add(5_555);
+    b.ppu.vblanks = b.ppu.vblanks.wrapping_add(4_444);
+    b.ports.polled = !a.ports.polled;
+    b.ppu.power_on_oam[7] ^= 0xFF;
+    b.ppu.power_on_palette[3] ^= 0x3F;
+
+    let mut ka: Vec<u8> = Vec::new();
+    let mut kb: Vec<u8> = Vec::new();
+    a.key(&mut ka);
+    b.key(&mut kb);
+    if ka != kb {
+        return Err("initial keys differ after counter/power-on mutation".to_string());
+    }
+
+    let mut f: u64 = 0;
+    while f < frames {
+        let input = Input { pads: [((f * 13) & 0xFF) as u8, 0], reset: false };
+        out_a.audio.clear();
+        out_b.audio.clear();
+        a.run_frame(input, &mut out_a);
+        b.run_frame(input, &mut out_b);
+        ka.clear();
+        kb.clear();
+        a.key(&mut ka);
+        b.key(&mut kb);
+        if ka != kb {
+            return Err(format!("keys diverged after frame {}", f));
+        }
+        if out_a.video.pixels != out_b.video.pixels {
+            return Err(format!("pixels diverged after frame {}", f));
+        }
+        if out_a.audio != out_b.audio {
+            return Err(format!("audio diverged after frame {}", f));
+        }
+        f += 1;
+    }
+
+    let h = search::hash128(&ka);
+    println!("ok frames={} key_hash={:016x}{:016x}", frames, h.0, h.1);
+    Ok(())
+}
+
+fn cmd_fork(path: &str, warmup: u64, branch: u64) -> Result<(), String> {
+    let rom = load_rom(path)?;
+    let mut base = make_nes(&rom, PowerOn::default())?;
+    let mut out_base = Output::new();
+    let mut out_orig = Output::new();
+    let mut out_fork = Output::new();
+    step_cycles(&mut base, &mut out_base, warmup, Input::none());
+
+    let mut orig = base.clone();
+    let mut fork = base.clone();
+    step_cycles(&mut fork, &mut out_fork, branch, Input { pads: [0xFF, 0x55], reset: false });
+    if orig != base {
+        return Err("original changed after stepping fork".to_string());
+    }
+
+    let same_in = Input { pads: [0x01, 0x00], reset: false };
+    out_base = Output::new();
+    step_cycles(&mut orig, &mut out_orig, branch, same_in);
+    step_cycles(&mut base, &mut out_base, branch, same_in);
+    if orig != base {
+        return Err("original diverged from unforked run".to_string());
+    }
+    if out_orig.video.pixels != out_base.video.pixels {
+        return Err("original video diverged from unforked run".to_string());
+    }
+    if fork == orig {
+        return Err("fork with different input unexpectedly matched original".to_string());
+    }
+
+    println!("ok");
+    Ok(())
+}
+
+fn find_section(bytes: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
+    let mut pos: usize = 6;
+    while pos + 8 <= bytes.len() {
+        let cur = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+        let len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        if pos + 8 + len > bytes.len() {
+            return None;
+        }
+        if cur == *tag {
+            return Some((pos, pos + 8));
+        }
+        pos += 8 + len;
+    }
+    None
+}
+
+fn check_err(rom: &Rom, data: &[u8], name: &str, match_ok: bool) -> Result<(), String> {
+    if !match_ok {
+        let got = Nes::load(rom.clone(), data);
+        return Err(format!("expected {} but got {:?}", name, got));
+    }
+    Ok(())
+}
+
+fn test_specific_refusals(rom: &Rom, saved: &[u8]) -> Result<(), String> {
+    let mut bad = saved.to_vec();
+    bad[0] = b'X';
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "BadMagic", r == Err(StateError::BadMagic))?;
+
+    let mut bad = saved.to_vec();
+    bad[4] = 99;
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "BadVersion", r == Err(StateError::BadVersion(99)))?;
+
+    let mut bad = saved.to_vec();
+    bad[6] = b'Z';
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "BadSectionTag", r == Err(StateError::BadSectionTag([b'Z', b'O', b'N', b'S'])))?;
+
+    let mut bad = saved.to_vec();
+    bad.push(0xAA);
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "TrailingBytes", r == Err(StateError::TrailingBytes))?;
+
+    let r = Nes::load(rom.clone(), &saved[0..saved.len() - 1]);
+    check_err(rom, &saved[0..saved.len() - 1], "Truncated", r == Err(StateError::Truncated))?;
+
+    let (cpu_hdr, cpu_body) = find_section(saved, b"CPU\0").unwrap();
+    let cpu_len = u32::from_le_bytes([
+        saved[cpu_hdr + 4],
+        saved[cpu_hdr + 5],
+        saved[cpu_hdr + 6],
+        saved[cpu_hdr + 7],
+    ]) as usize;
+    let mut bad = saved.to_vec();
+    bad[cpu_hdr + 4] = bad[cpu_hdr + 4].wrapping_add(1);
+    bad.insert(cpu_body + cpu_len, 0);
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "BadSectionLength", r == Err(StateError::BadSectionLength(*b"CPU\0")))?;
+
+    let mut bad = saved.to_vec();
+    bad[cpu_body + 18] = 2; // crossed bool
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "InvalidBool", r == Err(StateError::InvalidBool(2)))?;
+
+    let mut bad = saved.to_vec();
+    bad[cpu_body + 9] = 9; // phase enum
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "InvalidEnumTag", r == Err(StateError::InvalidEnumTag(9)))?;
+
+    let mut bad = saved.to_vec();
+    bad[cpu_body + 4] = 0x00; // cpu.p missing bit 5
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "InvalidValue", r == Err(StateError::InvalidValue))?;
+
+    let mut wrong_region = rom.clone();
+    wrong_region.header.region = cart::Region::Pal;
+    let r = Nes::load(wrong_region.clone(), saved);
+    check_err(&wrong_region, saved, "RegionMismatch", r == Err(StateError::RegionMismatch))?;
+
+    let mut wrong_mapper = rom.clone();
+    wrong_mapper.header.mapper = 2;
+    let r = Nes::load(wrong_mapper.clone(), saved);
+    check_err(&wrong_mapper, saved, "MapperMismatch", r == Err(StateError::MapperMismatch))?;
+
+    let (_, cart_body) = find_section(saved, b"CART").unwrap();
+    let mut bad = saved.to_vec();
+    bad[cart_body + 1] ^= 0x01; // prg_ram len byte 0
+    let r = Nes::load(rom.clone(), &bad);
+    check_err(rom, &bad, "LengthMismatch", r == Err(StateError::LengthMismatch))?;
+    Ok(())
+}
+
+fn step_bounded_frame(nes: &mut Nes, out: &mut Output) {
+    let start_frame = nes.frames();
+    let mut i: u32 = 0;
+    while i < 40_000 && nes.frames() == start_frame {
+        nes.cycle(Input::none(), out);
+        i += 1;
+    }
+}
+
+fn cmd_refusals(path: &str, warmup: u64) -> Result<(), String> {
+    let rom = load_rom(path)?;
+    let mut nes = make_nes(&rom, PowerOn::default())?;
+    let mut out = Output::new();
+    step_cycles(&mut nes, &mut out, warmup, Input { pads: [0x12, 0x34], reset: false });
+    let mut saved: Vec<u8> = Vec::new();
+    nes.save(&mut saved);
+
+    test_specific_refusals(&rom, &saved)?;
+
+    let mut len: usize = 0;
+    while len < saved.len() {
+        if Nes::load(rom.clone(), &saved[0..len]).is_ok() {
+            return Err(format!("truncation at length {} unexpectedly loaded", len));
+        }
+        len += 1;
+    }
+
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut refused: usize = 0;
+    let mut stepped: usize = 0;
+    let total: usize = 400;
+    let mut trial: usize = 0;
+    while trial < total {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let idx = if trial < 64 {
+            trial % saved.len()
+        } else {
+            (seed as usize) % saved.len()
+        };
+        let mut bad = saved.clone();
+        bad[idx] ^= ((seed >> 24) as u8) | 0x01;
+        match Nes::load(rom.clone(), &bad) {
+            Err(_) => refused += 1,
+            Ok(mut m) => {
+                step_bounded_frame(&mut m, &mut out);
+                stepped += 1;
+            }
+        }
+        trial += 1;
+    }
+
+    println!("ok truncations={} corruptions={} refused={} stepped={}", saved.len(), total, refused, stepped);
+    Ok(())
+}
+
+fn cmd_bench(path: &str, warmup: u64, op: &str, iters: u64) -> Result<(), String> {
+    let rom = load_rom(path)?;
+    let mut nes = make_nes(&rom, PowerOn::default())?;
+    let mut out = Output::new();
+    step_cycles(&mut nes, &mut out, warmup, Input { pads: [0x09, 0x00], reset: false });
+
+    let mut saved: Vec<u8> = Vec::new();
+    let mut key: Vec<u8> = Vec::new();
+    nes.save(&mut saved);
+    nes.key(&mut key);
+
+    let mut sink: u64 = 0;
+    if op == "sizes" {
+        println!("state_bytes={} key_bytes={}", saved.len(), key.len());
+        return Ok(());
+    } else if op == "clone" {
+        let mut i: u64 = 0;
+        while i < iters {
+            let c = nes.clone();
+            sink = sink.wrapping_add(c.bus as u64);
+            i += 1;
+        }
+    } else if op == "save" {
+        let mut i: u64 = 0;
+        while i < iters {
+            saved.clear();
+            nes.save(&mut saved);
+            sink = sink.wrapping_add(saved[0] as u64);
+            i += 1;
+        }
+    } else if op == "key" {
+        let mut i: u64 = 0;
+        while i < iters {
+            key.clear();
+            nes.key(&mut key);
+            sink = sink.wrapping_add(key[0] as u64);
+            i += 1;
+        }
+    } else if op == "hash128" {
+        let mut i: u64 = 0;
+        while i < iters {
+            let (h1, h2) = search::hash128(&key);
+            sink = sink.wrapping_add(h1 ^ h2);
+            i += 1;
+        }
+    } else if op == "load" {
+        let mut i: u64 = 0;
+        while i < iters {
+            match Nes::load(rom.clone(), &saved) {
+                Ok(m) => sink = sink.wrapping_add(m.bus as u64),
+                Err(e) => return Err(format!("load failed: {:?}", e)),
+            }
+            i += 1;
+        }
+    } else {
+        return Err(format!("unknown bench op: {}", op));
+    }
+
+    println!("ok op={} iters={} state_bytes={} key_bytes={} sink={}", op, iters, saved.len(), key.len(), sink);
+    Ok(())
+}
+
+fn dispatch(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("usage: statecheck <hash|roundtrip|samekey|fork|refusals|bench> ...".to_string());
+    }
+    let cmd = args[1].as_str();
+    if cmd == "hash" {
+        cmd_hash()
+    } else if cmd == "roundtrip" && args.len() == 5 {
+        cmd_roundtrip(&args[2], parse_u64(&args[3])?, parse_u64(&args[4])?)
+    } else if cmd == "samekey" && args.len() == 5 {
+        cmd_samekey(&args[2], parse_u64(&args[3])?, parse_u64(&args[4])?)
+    } else if cmd == "fork" && args.len() == 5 {
+        cmd_fork(&args[2], parse_u64(&args[3])?, parse_u64(&args[4])?)
+    } else if cmd == "refusals" && args.len() == 4 {
+        cmd_refusals(&args[2], parse_u64(&args[3])?)
+    } else if cmd == "bench" && args.len() == 6 {
+        cmd_bench(&args[2], parse_u64(&args[3])?, &args[4], parse_u64(&args[5])?)
+    } else {
+        Err(format!("bad arguments for {}", cmd))
+    }
+}
+
 fn main() -> ExitCode {
-    let name = search::hash128(&[0u8; 0]);
-    println!("statecheck: not written yet ({:016x}{:016x})", name.0, name.1);
-    ExitCode::from(2)
+    let args: Vec<String> = env::args().collect();
+    match dispatch(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("statecheck: {}", msg);
+            ExitCode::from(1)
+        }
+    }
 }

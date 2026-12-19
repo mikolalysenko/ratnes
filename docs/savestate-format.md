@@ -1,0 +1,163 @@
+# Savestate and Search Key Format
+
+This document specifies the canonical binary formats emitted by `Nes::save` and
+`Nes::key`, and parsed by `Nes::load`. All multi-byte integers are
+little-endian. Booleans are encoded as a single byte (`0` = `false`, `1` =
+`true`); any other byte is rejected on load. `Option<T>` values are encoded as
+a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
+
+Format version: **`1`** (`nes::FORMAT_VERSION`).
+
+## Core Guarantee for Search
+
+> **If two machines loaded with the same ROM produce equal byte sequences from
+> `Nes::key`, then for every future sequence of `Input` values they behave
+> identically forever** (producing the same video pixels, the same audio DAC
+> levels, and equal keys after every cycle), regardless of their `Counters`,
+> legacy host-facing counters, `ports.polled`, `ppu.power_on_oam`, or
+> `ppu.power_on_palette`.
+
+Every state struct (`Nes`, `Cpu`, `Ppu`, `Apu`, `Cart` and everything inside
+them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
+
+## Outer Framing
+
+| Format | Magic (4 bytes) | Version (u16 LE) | Sections |
+|---|---|---|---|
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `1` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `1` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+
+Each section is framed as:
+
+```
+tag: [u8; 4]
+payload_len: u32 (LE)
+payload: [u8; payload_len]
+```
+
+Sections must appear in the exact order listed above. `Nes::load` rejects:
+
+- wrong or short magic (`BadMagic`)
+- wrong version (`BadVersion`)
+- unexpected section tag (`BadSectionTag`)
+- truncated input (`Truncated`)
+- payload length mismatch (`BadSectionLength`)
+- trailing bytes after `CART` (`TrailingBytes`)
+- invalid boolean bytes (`InvalidBool`)
+- out-of-range enum tags (`InvalidEnumTag`)
+- values violating machine invariants (`InvalidValue`)
+- region mismatch vs. the ROM (`RegionMismatch`)
+- board tag mismatch vs. the ROM mapper (`MapperMismatch`)
+- PRG RAM / CHR RAM / VRAM length mismatch vs. the board (`LengthMismatch`)
+
+The immutable ROM image is **never** included in either format; `Nes::load`
+takes the `Rom` explicitly.
+
+## Fields in `save` but Omitted from `key`
+
+| Field | Reason omitted from `key` |
+|---|---|
+| `Nes::counters` (`master`, `cycles`, `frames`, `vblanks`) | Monotonic host-facing counts ("how long this took"). Never read by `Nes::cycle` or any chip. |
+| `Clock::master`, `Clock::cycles` | Legacy compatibility mirrors kept for `src/run.rt`. Never read by `Nes::cycle`. |
+| `Ppu::frame`, `Ppu::vblanks` | Monotonic counters kept for `tools/ppucheck` and `src/run.rt`. Never read by `Ppu::tick`. |
+| `Ports::polled` | Set when `$4016`/`$4017` is read so the host can detect lag frames; never read inside `crates/`. |
+| `Ppu::power_on_oam` (256 B) | Copied into `oam` once during `Ppu::power_on` and never read again (not even on reset). |
+| `Ppu::power_on_palette` (32 B) | Copied into `palette` once during `Ppu::power_on` and never read again (not even on reset). |
+
+Fields that *are* kept in `key` because future execution can still observe them:
+
+- `Cpu::ane_const`, `Cpu::lxa_const` (read by unofficial opcodes `$8B` and `$AB`)
+- `Ppu::latch_decay_dots` (read every dot by I/O latch decay)
+- `Ppu::warmup_enabled` (read by `Ppu::reset`)
+- `Clock::ppu_wait` (relative master-clock countdown to the next PPU dot)
+- `Mmc1::write_cooldown` (relative 2-cycle countdown replacing the old absolute cycle counter)
+
+## Sections
+
+### `CONS` (Console)
+
+Owner: `crates/nes/src/state.rt`.
+
+1. `region`: `u8` (`0` = NTSC, `1` = PAL, `2` = Dendy; must match ROM region)
+2. `clock.ppu_wait`: `u64` (validated: `1 <= ppu_wait <= 2 * ppu_div - 1`)
+3. *(save only)* `clock.master`: `u64`
+4. *(save only)* `clock.cycles`: `u64`
+5. *(save only)* `counters.master`: `u64`
+6. *(save only)* `counters.cycles`: `u64`
+7. *(save only)* `counters.frames`: `u64`
+8. *(save only)* `counters.vblanks`: `u64`
+9. `ram`: `[u8; 2048]`
+10. `bus`: `u8`
+11. `ports.strobe`: `bool`
+12. `ports.shift`: `[u8; 2]`
+13. *(save only)* `ports.polled`: `bool`
+14. `dma.oam_page`: `u8`, `oam_offset`: `u8`, `oam_pending`: `bool`, `oam_active`: `bool`, `oam_latch`: `u8`, `oam_have_byte`: `bool`
+15. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read)
+16. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`
+17. `dma.prev_read`: `Option<u16>`
+18. `reset_held`: `bool`
+
+### `CPU\0` (6502 Core)
+
+Owner: `crates/cpu/src/state.rt`. Identical in `save` and `key`.
+
+1. Registers: `a`, `x`, `y`, `s`, `p` (validated: `(p & 0x30) == 0x20`), `pc` (`u16`), `ane_const`, `lxa_const`
+2. Sequencer: `phase` (`0` = Fetch, `1` = Exec, `2` = Interrupt, `3` = Jammed), `opcode`, `mode` (`<= 34`), `op` (`<= 75`), `step` (`<= 6`), `ptr`, `addr_lo`, `addr_hi`, `data`, `crossed` (`bool`)
+3. Interrupts: `int_kind` (`0` = Reset, `1` = Nmi, `2` = Irq, `3` = Brk), `vec_nmi`, `nmi_prev`, `nmi_pending`, `irq_line`, `run_nmi`, `run_irq`, `reset_prev` (all `bool`)
+
+### `PPU\0` (2C02 Picture Processing Unit)
+
+Owner: `crates/ppu/src/state.rt`.
+
+1. `region`: `u8` (must match ROM region)
+2. `scanline`: `u16` (`< lines_per_frame`), `dot`: `u16` (`< dots_per_line`)
+3. *(save only)* `frame`: `u64`, `vblanks`: `u64`
+4. `ciram`: `[u8; 2048]`, `oam`: `[u8; 256]`, `palette`: `[u8; 32]`
+5. `latch_decay_dots`: `u64`
+6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`
+7. `warmup_enabled`: `bool`
+8. Registers: `ctrl`, `mask`, `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `io_latch`, `latch_age` (`[u64; 8]`)
+9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
+10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)
+11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `eval_n` (`< 64`), `eval_m` (`<= 3`), `eval_found` (`<= 8`), `eval_copying` (`<= 3`), `eval_overflow_check` (`bool`), `eval_overflow_skip` (`<= 3`), `eval_done` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`)
+
+### `APU\0` (2A03 Audio Processing Unit)
+
+Owner: `crates/apu/src/state.rt`. Identical in `save` and `key`.
+
+1. `pal`: `bool` (must match `region == Region::Pal`), `odd_cycle`: `bool`
+2. `pulse1`, `pulse2` (`Pulse`): `duty` (`<= 3`), `duty_pos` (`<= 7`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `Envelope`, `Sweep` (`ones_complement` must be `true` for pulse1, `false` for pulse2), `LengthCounter`
+3. `triangle` (`Triangle`): `control_flag` (`bool`), `linear_reload_value` (`<= 127`), `linear_counter` (`<= 127`), `linear_reload_flag` (`bool`), `timer_period` (`u16 <= 0x07FF`), `timer_counter` (`u16 <= 0x07FF`), `step` (`<= 31`), `LengthCounter`
+4. `noise` (`Noise`): `pal` (`bool`, matches `apu.pal`), `mode` (`bool`), `period_index` (`<= 15`), `timer_counter` (`u16`), `shift` (`u16 <= 0x7FFF`), `Envelope`, `LengthCounter`
+5. `dmc` (`Dmc`): `pal` (`bool`, matches `apu.pal`), `irq_enable`, `irq_flag`, `loop_flag`, `rate_index` (`<= 15`), `timer_counter` (`u16`), `output_level` (`<= 127`), `sample_address` (`u16`), `sample_length` (`u16`), `current_address` (`u16`), `bytes_remaining` (`u16`), `sample_buffer` (`Option<u8>`), `shift_register`, `bits_remaining` (`<= 8`), `silence` (`bool`)
+6. `frame` (`FrameCounter`): `pal` (`bool`, matches `apu.pal`), `five_step`, `irq_inhibit`, `irq_flag`, `cycle` (`u32 <= 41566`), `pending_mode` (`Option<bool>`), `pending_delay` (`<= 4`)
+
+Sub-structs:
+- `Envelope`: `start` (`bool`), `loop_flag` (`bool`), `constant_volume` (`bool`), `volume` (`<= 15`), `divider` (`<= 15`), `decay_level` (`<= 15`)
+- `Sweep`: `enabled` (`bool`), `period` (`<= 7`), `negate` (`bool`), `shift` (`<= 7`), `divider` (`<= 7`), `reload` (`bool`), `ones_complement` (`bool`)
+- `LengthCounter`: `enabled` (`bool`), `counter` (`u8`), `halt` (`bool`), `halt_pending` (`bool`), `reload_pending` (`u8`), `prev_counter` (`u8`)
+
+### `CART` (Cartridge Mutable State)
+
+Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
+
+1. `board` tag (`u8`, must match ROM mapper):
+   - `0`: NROM (mapper 0) — no extra fields
+   - `1`: MMC1 (mapper 1) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`)
+   - `2`: UxROM (mapper 2) — `bank` (`u8`), `bus_conflicts` (`bool`)
+   - `3`: CNROM (mapper 3) — `bank` (`u8`), `bus_conflicts` (`bool`)
+   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`)
+   - `5`: AxROM (mapper 7) — `prg_bank` (`<= 7`), `nametable_high` (`bool`), `bus_conflicts` (`bool`)
+2. `prg_ram`: `u32` length (must match board) + raw bytes
+3. `chr_ram`: `u32` length (must match board) + raw bytes
+4. `vram`: `u32` length (must match board) + raw bytes
+
+## State Hash (`crates/search`)
+
+`search::hash128(bytes)` computes **MurmurHash3_x64_128** (Austin Appleby,
+2011, seed `0`, SMHasher verification checksum `0x6384BA69`).
+
+It is a fast, **non-cryptographic** 128-bit hash for in-memory hash tables.
+Two distinct keys can collide. An exhaustive search MUST compare the full key
+bytes themselves whenever two hashes match; it may never treat equal hashes
+alone as proof of equal states.

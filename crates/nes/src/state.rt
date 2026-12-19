@@ -1,0 +1,490 @@
+//! Canonical little-endian savestate (`save`/`load`) and search key (`key`)
+//! for the whole console.
+//!
+//! See `docs/savestate-format.md` for the wire format.
+//!
+//! Soundness property relied on by search: if two machines loaded with the
+//! same ROM produce equal byte sequences from `Nes::key`, then for every
+//! future sequence of `Input` values they behave identically forever (same
+//! video pixels, same audio levels, and equal keys after every cycle),
+//! regardless of their `Counters`, legacy host-facing counters, `ports.polled`,
+//! or `ppu.power_on_oam` / `ppu.power_on_palette`.
+#![dialect(Rust)]
+
+use apu::state::{ApuStateError, key as apu_key, load as apu_load, save as apu_save};
+use cart::state::{CartStateError, key as cart_key, load as cart_load, save as cart_save};
+use cart::{Region, Rom};
+use cpu::state::{CpuStateError, key as cpu_key, load as cpu_load, save as cpu_save};
+use ppu::state::{PpuStateError, key as ppu_key, load as ppu_load, save as ppu_save};
+
+use crate::clock::{self, Clock};
+use crate::dma::{Dma, DmcPhase};
+use crate::ports::Ports;
+use crate::{Counters, Nes};
+
+/// Savestate and key format version. Bump on any wire layout change.
+pub const FORMAT_VERSION: u16 = 1;
+
+const SAVE_MAGIC: [u8; 4] = [0x52, 0x4E, 0x53, 0x54]; // "RNST"
+const KEY_MAGIC: [u8; 4] = [0x52, 0x4E, 0x4B, 0x59]; // "RNKY"
+
+const TAG_CONS: [u8; 4] = [0x43, 0x4F, 0x4E, 0x53]; // "CONS"
+const TAG_CPU: [u8; 4] = [0x43, 0x50, 0x55, 0x00]; // "CPU\0"
+const TAG_PPU: [u8; 4] = [0x50, 0x50, 0x55, 0x00]; // "PPU\0"
+const TAG_APU: [u8; 4] = [0x41, 0x50, 0x55, 0x00]; // "APU\0"
+const TAG_CART: [u8; 4] = [0x43, 0x41, 0x52, 0x54]; // "CART"
+
+/// Why a saved state was refused by `Nes::load`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StateError {
+    /// Missing magic header or header shorter than 6 bytes.
+    BadMagic,
+    /// Format version does not match `FORMAT_VERSION`.
+    BadVersion(u16),
+    /// Expected one section tag and encountered another.
+    BadSectionTag([u8; 4]),
+    /// Section payload length did not match the bytes consumed by its decoder.
+    BadSectionLength([u8; 4]),
+    /// Input ended before all required fields were read.
+    Truncated,
+    /// Extra bytes remained after the final section.
+    TrailingBytes,
+    /// A boolean byte was neither 0 nor 1.
+    InvalidBool(u8),
+    /// An enum discriminant was out of range.
+    InvalidEnumTag(u8),
+    /// A field value violated a machine invariant.
+    InvalidValue,
+    /// Saved region did not match the ROM's region.
+    RegionMismatch,
+    /// Saved board tag did not match the ROM's mapper.
+    MapperMismatch,
+    /// Saved PRG RAM, CHR RAM, or VRAM length did not match the board.
+    LengthMismatch,
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(if v { 1 } else { 0 });
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn patch_len(out: &mut Vec<u8>, len_pos: usize) {
+    let payload_len = (out.len() - len_pos - 4) as u32;
+    let b = payload_len.to_le_bytes();
+    out[len_pos] = b[0];
+    out[len_pos + 1] = b[1];
+    out[len_pos + 2] = b[2];
+    out[len_pos + 3] = b[3];
+}
+
+fn begin_section(out: &mut Vec<u8>, tag: [u8; 4]) -> usize {
+    out.extend_from_slice(&tag);
+    let len_pos = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    len_pos
+}
+
+fn get_u8(data: &[u8], pos: &mut usize) -> Result<u8, StateError> {
+    if *pos >= data.len() {
+        return Err(StateError::Truncated);
+    }
+    let v = data[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn get_bool(data: &[u8], pos: &mut usize) -> Result<bool, StateError> {
+    let b = get_u8(data, pos)?;
+    match b {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(StateError::InvalidBool(b)),
+    }
+}
+
+fn get_u16(data: &[u8], pos: &mut usize) -> Result<u16, StateError> {
+    if data.len() - *pos < 2 {
+        return Err(StateError::Truncated);
+    }
+    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn get_u32(data: &[u8], pos: &mut usize) -> Result<u32, StateError> {
+    if data.len() - *pos < 4 {
+        return Err(StateError::Truncated);
+    }
+    let v = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+    *pos += 4;
+    Ok(v)
+}
+
+fn get_u64(data: &[u8], pos: &mut usize) -> Result<u64, StateError> {
+    if data.len() - *pos < 8 {
+        return Err(StateError::Truncated);
+    }
+    let mut buf = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        buf[i] = data[*pos + i];
+        i += 1;
+    }
+    *pos += 8;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn encode_region(region: Region) -> u8 {
+    match region {
+        Region::Ntsc => 0,
+        Region::Pal => 1,
+        Region::Dendy => 2,
+    }
+}
+
+fn decode_region(tag: u8) -> Result<Region, StateError> {
+    match tag {
+        0 => Ok(Region::Ntsc),
+        1 => Ok(Region::Pal),
+        2 => Ok(Region::Dendy),
+        _ => Err(StateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn encode_dmc_phase(phase: DmcPhase) -> u8 {
+    match phase {
+        DmcPhase::Idle => 0,
+        DmcPhase::Delay => 1,
+        DmcPhase::Halt => 2,
+        DmcPhase::HaltNow => 3,
+        DmcPhase::Dummy => 4,
+        DmcPhase::Read => 5,
+    }
+}
+
+fn decode_dmc_phase(tag: u8) -> Result<DmcPhase, StateError> {
+    match tag {
+        0 => Ok(DmcPhase::Idle),
+        1 => Ok(DmcPhase::Delay),
+        2 => Ok(DmcPhase::Halt),
+        3 => Ok(DmcPhase::HaltNow),
+        4 => Ok(DmcPhase::Dummy),
+        5 => Ok(DmcPhase::Read),
+        _ => Err(StateError::InvalidEnumTag(tag)),
+    }
+}
+
+fn save_console(nes: &Nes, include_full: bool, out: &mut Vec<u8>) {
+    out.push(encode_region(nes.region));
+    put_u64(out, nes.clock.ppu_wait);
+    if include_full {
+        put_u64(out, nes.clock.master);
+        put_u64(out, nes.clock.cycles);
+        put_u64(out, nes.counters.master);
+        put_u64(out, nes.counters.cycles);
+        put_u64(out, nes.counters.frames);
+        put_u64(out, nes.counters.vblanks);
+    }
+    out.extend_from_slice(&nes.ram);
+    out.push(nes.bus);
+
+    put_bool(out, nes.ports.strobe);
+    out.extend_from_slice(&nes.ports.shift);
+    if include_full {
+        put_bool(out, nes.ports.polled);
+    }
+
+    out.push(nes.dma.oam_page);
+    out.push(nes.dma.oam_offset);
+    put_bool(out, nes.dma.oam_pending);
+    put_bool(out, nes.dma.oam_active);
+    out.push(nes.dma.oam_latch);
+    put_bool(out, nes.dma.oam_have_byte);
+    out.push(encode_dmc_phase(nes.dma.dmc_phase));
+    out.push(nes.dma.dmc_delay);
+    put_u16(out, nes.dma.dmc_addr);
+    put_bool(out, nes.dma.dmc_wait_get);
+    match nes.dma.prev_read {
+        None => out.push(0),
+        Some(addr) => {
+            out.push(1);
+            put_u16(out, addr);
+        }
+    }
+    put_bool(out, nes.reset_held);
+}
+
+fn read_section<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    expected_tag: [u8; 4],
+) -> Result<&'a [u8], StateError> {
+    if bytes.len() - *pos < 4 {
+        return Err(StateError::Truncated);
+    }
+    let tag = [bytes[*pos], bytes[*pos + 1], bytes[*pos + 2], bytes[*pos + 3]];
+    if tag != expected_tag {
+        return Err(StateError::BadSectionTag(tag));
+    }
+    *pos += 4;
+    let len = get_u32(bytes, pos)? as usize;
+    if bytes.len() - *pos < len {
+        return Err(StateError::Truncated);
+    }
+    let slice = &bytes[*pos..*pos + len];
+    *pos += len;
+    Ok(slice)
+}
+
+fn load_dma(data: &[u8], pos: &mut usize) -> Result<Dma, StateError> {
+    let oam_page = get_u8(data, pos)?;
+    let oam_offset = get_u8(data, pos)?;
+    let oam_pending = get_bool(data, pos)?;
+    let oam_active = get_bool(data, pos)?;
+    let oam_latch = get_u8(data, pos)?;
+    let oam_have_byte = get_bool(data, pos)?;
+    let dmc_phase = decode_dmc_phase(get_u8(data, pos)?)?;
+    let dmc_delay = get_u8(data, pos)?;
+    let dmc_addr = get_u16(data, pos)?;
+    let dmc_wait_get = get_bool(data, pos)?;
+    let prev_tag = get_u8(data, pos)?;
+    let prev_read = match prev_tag {
+        0 => None,
+        1 => Some(get_u16(data, pos)?),
+        _ => return Err(StateError::InvalidEnumTag(prev_tag)),
+    };
+    Ok(Dma {
+        oam_page,
+        oam_offset,
+        oam_pending,
+        oam_active,
+        oam_latch,
+        oam_have_byte,
+        dmc_phase,
+        dmc_delay,
+        dmc_addr,
+        dmc_wait_get,
+        prev_read,
+    })
+}
+
+fn load_console(
+    data: &[u8],
+    expect_region: Region,
+) -> Result<(Region, Clock, Counters, [u8; 2048], u8, Ports, Dma, bool), StateError> {
+    let mut pos = 0;
+    let region = decode_region(get_u8(data, &mut pos)?)?;
+    if region != expect_region {
+        return Err(StateError::RegionMismatch);
+    }
+    let timing = clock::timing(region);
+    let ppu_wait = get_u64(data, &mut pos)?;
+    if ppu_wait < 1 || ppu_wait > timing.ppu_div * 2 - 1 {
+        return Err(StateError::InvalidValue);
+    }
+    let clock = Clock {
+        ppu_wait,
+        master: get_u64(data, &mut pos)?,
+        cycles: get_u64(data, &mut pos)?,
+    };
+    let counters = Counters {
+        master: get_u64(data, &mut pos)?,
+        cycles: get_u64(data, &mut pos)?,
+        frames: get_u64(data, &mut pos)?,
+        vblanks: get_u64(data, &mut pos)?,
+    };
+    if data.len() - pos < 2048 {
+        return Err(StateError::Truncated);
+    }
+    let mut ram = [0u8; 2048];
+    let mut i = 0;
+    while i < 2048 {
+        ram[i] = data[pos + i];
+        i += 1;
+    }
+    pos += 2048;
+    let bus = get_u8(data, &mut pos)?;
+    let strobe = get_bool(data, &mut pos)?;
+    let shift0 = get_u8(data, &mut pos)?;
+    let shift1 = get_u8(data, &mut pos)?;
+    let polled = get_bool(data, &mut pos)?;
+    let ports = Ports { strobe, shift: [shift0, shift1], polled };
+    let dma = load_dma(data, &mut pos)?;
+    let reset_held = get_bool(data, &mut pos)?;
+    if pos != data.len() {
+        return Err(StateError::BadSectionLength(TAG_CONS));
+    }
+    Ok((region, clock, counters, ram, bus, ports, dma, reset_held))
+}
+
+fn map_cpu_err(e: CpuStateError) -> StateError {
+    match e {
+        CpuStateError::Truncated => StateError::Truncated,
+        CpuStateError::InvalidBool(b) => StateError::InvalidBool(b),
+        CpuStateError::InvalidEnumTag(t) => StateError::InvalidEnumTag(t),
+        CpuStateError::InvalidValue => StateError::InvalidValue,
+    }
+}
+
+fn map_ppu_err(e: PpuStateError) -> StateError {
+    match e {
+        PpuStateError::Truncated => StateError::Truncated,
+        PpuStateError::InvalidBool(b) => StateError::InvalidBool(b),
+        PpuStateError::InvalidEnumTag(t) => StateError::InvalidEnumTag(t),
+        PpuStateError::InvalidValue => StateError::InvalidValue,
+        PpuStateError::RegionMismatch => StateError::RegionMismatch,
+    }
+}
+
+fn map_apu_err(e: ApuStateError) -> StateError {
+    match e {
+        ApuStateError::Truncated => StateError::Truncated,
+        ApuStateError::InvalidBool(b) => StateError::InvalidBool(b),
+        ApuStateError::InvalidEnumTag(t) => StateError::InvalidEnumTag(t),
+        ApuStateError::InvalidValue => StateError::InvalidValue,
+        ApuStateError::RegionMismatch => StateError::RegionMismatch,
+    }
+}
+
+fn map_cart_err(e: CartStateError) -> StateError {
+    match e {
+        CartStateError::Truncated => StateError::Truncated,
+        CartStateError::InvalidBool(b) => StateError::InvalidBool(b),
+        CartStateError::InvalidEnumTag(t) => StateError::InvalidEnumTag(t),
+        CartStateError::InvalidValue => StateError::InvalidValue,
+        CartStateError::MapperMismatch => StateError::MapperMismatch,
+        CartStateError::LengthMismatch => StateError::LengthMismatch,
+    }
+}
+
+/// Appends the full canonical savestate of `nes` to `out`.
+pub fn save(nes: &Nes, out: &mut Vec<u8>) {
+    out.extend_from_slice(&SAVE_MAGIC);
+    put_u16(out, FORMAT_VERSION);
+
+    let p = begin_section(out, TAG_CONS);
+    save_console(nes, true, out);
+    patch_len(out, p);
+
+    let p = begin_section(out, TAG_CPU);
+    cpu_save(&nes.cpu, out);
+    patch_len(out, p);
+
+    let p = begin_section(out, TAG_PPU);
+    ppu_save(&nes.ppu, out);
+    patch_len(out, p);
+
+    let p = begin_section(out, TAG_APU);
+    apu_save(&nes.apu, out);
+    patch_len(out, p);
+
+    let p = begin_section(out, TAG_CART);
+    cart_save(&nes.cart, out);
+    patch_len(out, p);
+}
+
+/// Appends the canonical search key of `nes` to `out`.
+pub fn key(nes: &Nes, out: &mut Vec<u8>) {
+    out.extend_from_slice(&KEY_MAGIC);
+    put_u16(out, FORMAT_VERSION);
+
+    let p = begin_section(out, TAG_CONS);
+    save_console(nes, false, out);
+    patch_len(out, p);
+
+    let p = begin_section(out, TAG_CPU);
+    cpu_key(&nes.cpu, out);
+    patch_len(out, p);
+
+    let p = begin_section(out, TAG_PPU);
+    ppu_key(&nes.ppu, out);
+    patch_len(out, p);
+
+    let p = begin_section(out, TAG_APU);
+    apu_key(&nes.apu, out);
+    patch_len(out, p);
+
+    let p = begin_section(out, TAG_CART);
+    cart_key(&nes.cart, out);
+    patch_len(out, p);
+}
+
+/// Reads and validates a full canonical savestate for `rom`.
+pub fn load(rom: Rom, bytes: &[u8]) -> Result<Nes, StateError> {
+    if bytes.len() < 4 {
+        return Err(StateError::BadMagic);
+    }
+    if bytes[0] != SAVE_MAGIC[0]
+        || bytes[1] != SAVE_MAGIC[1]
+        || bytes[2] != SAVE_MAGIC[2]
+        || bytes[3] != SAVE_MAGIC[3]
+    {
+        return Err(StateError::BadMagic);
+    }
+    if bytes.len() < 6 {
+        return Err(StateError::Truncated);
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != FORMAT_VERSION {
+        return Err(StateError::BadVersion(version));
+    }
+    let mut pos = 6;
+    let expect_region = rom.header.region;
+
+    let cons_slice = read_section(bytes, &mut pos, TAG_CONS)?;
+    let (region, clock, counters, ram, bus, ports, dma, reset_held) =
+        load_console(cons_slice, expect_region)?;
+
+    let cpu_slice = read_section(bytes, &mut pos, TAG_CPU)?;
+    let (cpu, cpu_n) = match cpu_load(cpu_slice) {
+        Ok(ok) => ok,
+        Err(e) => return Err(map_cpu_err(e)),
+    };
+    if cpu_n != cpu_slice.len() {
+        return Err(StateError::BadSectionLength(TAG_CPU));
+    }
+
+    let ppu_slice = read_section(bytes, &mut pos, TAG_PPU)?;
+    let (ppu, ppu_n) = match ppu_load(ppu_slice, expect_region) {
+        Ok(ok) => ok,
+        Err(e) => return Err(map_ppu_err(e)),
+    };
+    if ppu_n != ppu_slice.len() {
+        return Err(StateError::BadSectionLength(TAG_PPU));
+    }
+
+    let apu_slice = read_section(bytes, &mut pos, TAG_APU)?;
+    let (apu, apu_n) = match apu_load(apu_slice, expect_region == Region::Pal) {
+        Ok(ok) => ok,
+        Err(e) => return Err(map_apu_err(e)),
+    };
+    if apu_n != apu_slice.len() {
+        return Err(StateError::BadSectionLength(TAG_APU));
+    }
+
+    let cart_slice = read_section(bytes, &mut pos, TAG_CART)?;
+    let (cart, cart_n) = match cart_load(rom, cart_slice) {
+        Ok(ok) => ok,
+        Err(e) => return Err(map_cart_err(e)),
+    };
+    if cart_n != cart_slice.len() {
+        return Err(StateError::BadSectionLength(TAG_CART));
+    }
+
+    if pos != bytes.len() {
+        return Err(StateError::TrailingBytes);
+    }
+
+    Ok(Nes { region, clock, counters, cpu, ppu, apu, cart, ram, bus, ports, dma, reset_held })
+}
