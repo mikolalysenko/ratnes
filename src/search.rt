@@ -1,0 +1,635 @@
+//! `ratnes search`: breadth-first exhaustive search over per-frame
+//! controller 1 inputs from a start state produced by a movie prefix.
+//!
+//! See `docs/search.md` for the exact semantics, output format, and limits.
+#![dialect(Rust)]
+
+use std::process::ExitCode;
+
+use cart::CartError;
+use movie::{Frame, Movie, PortDevice};
+use nes::{Input, Nes, Output};
+use search::table::SeenTable;
+use search::tree::SearchTree;
+
+const DEFAULT_MAX_STATES: usize = 20_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Ge,
+    Le,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Cond {
+    op: CmpOp,
+    addrs: Vec<u16>,
+    value: u64,
+}
+
+struct MoveSet {
+    bits: u8,
+    label: String,
+}
+
+struct Options {
+    rom: String,
+    start_movie: String,
+    start_frames: Option<u64>,
+    moves: Vec<MoveSet>,
+    goals: Vec<Cond>,
+    avoids: Vec<Cond>,
+    max_depth: Option<u64>,
+    max_states: usize,
+    write_movie: Option<String>,
+}
+
+impl Options {
+    fn new() -> Options {
+        Options {
+            rom: String::new(),
+            start_movie: String::new(),
+            start_frames: None,
+            moves: Vec::new(),
+            goals: Vec::new(),
+            avoids: Vec::new(),
+            max_depth: None,
+            max_states: DEFAULT_MAX_STATES,
+            write_movie: None,
+        }
+    }
+}
+
+/// Flat arena storing one BFS frontier layer of saved states and node IDs.
+struct Layer {
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
+    node_ids: Vec<usize>,
+}
+
+impl Layer {
+    fn new() -> Layer {
+        Layer { bytes: Vec::new(), offsets: Vec::new(), node_ids: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.offsets.clear();
+        self.node_ids.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len()
+    }
+
+    fn push(&mut self, state_bytes: &[u8], node_id: usize) {
+        self.offsets.push(self.bytes.len());
+        self.bytes.extend_from_slice(state_bytes);
+        self.node_ids.push(node_id);
+    }
+
+    fn state(&self, index: usize) -> &[u8] {
+        let start = self.offsets[index];
+        let end = if index + 1 < self.offsets.len() {
+            self.offsets[index + 1]
+        } else {
+            self.bytes.len()
+        };
+        &self.bytes[start..end]
+    }
+}
+
+struct LayerStats {
+    states: usize,
+    expanded: usize,
+    duplicates: usize,
+    avoided: usize,
+    found_node: Option<usize>,
+    stopped: bool,
+}
+
+fn button_bit(ch: u8) -> Option<u8> {
+    match ch {
+        b'R' => Some(movie::RIGHT),
+        b'L' => Some(movie::LEFT),
+        b'D' => Some(movie::DOWN),
+        b'U' => Some(movie::UP),
+        b'T' => Some(movie::START),
+        b'S' => Some(movie::SELECT),
+        b'B' => Some(movie::B),
+        b'A' => Some(movie::A),
+        _ => None,
+    }
+}
+
+fn parse_buttons(text: &str, out: &mut Vec<MoveSet>) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b',' {
+            let part = &text[start..i];
+            if part.is_empty() {
+                return false;
+            }
+            let bits = if part == "-" {
+                0
+            } else {
+                let mut b: u8 = 0;
+                for ch in part.bytes() {
+                    match button_bit(ch) {
+                        Some(bit) => b |= bit,
+                        None => return false,
+                    }
+                }
+                b
+            };
+            out.push(MoveSet { bits, label: part.to_string() });
+            start = i + 1;
+        }
+        i += 1;
+    }
+    !out.is_empty()
+}
+
+fn split_cond_parts<'a>(text: &'a str, sep: u8) -> Vec<&'a str> {
+    let mut parts: Vec<&'a str> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == sep {
+            parts.push(&text[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts
+}
+
+fn parse_cond(text: &str) -> Option<Cond> {
+    let parts = split_cond_parts(text, b':');
+    if parts.len() != 3 {
+        return None;
+    }
+    let op = if parts[0] == "eq" {
+        CmpOp::Eq
+    } else if parts[0] == "ne" {
+        CmpOp::Ne
+    } else if parts[0] == "ge" {
+        CmpOp::Ge
+    } else if parts[0] == "le" {
+        CmpOp::Le
+    } else {
+        return None;
+    };
+    let addr_strs = split_cond_parts(parts[1], b'+');
+    if addr_strs.is_empty() || addr_strs.len() > 8 {
+        return None;
+    }
+    let mut addrs: Vec<u16> = Vec::new();
+    let mut i = 0;
+    while i < addr_strs.len() {
+        let a = crate::number(addr_strs[i], 16)?;
+        if a > 0x07FF {
+            return None;
+        }
+        addrs.push(a as u16);
+        i += 1;
+    }
+    let value = crate::number(parts[2], 16)?;
+    Some(Cond { op, addrs, value })
+}
+
+fn eval_cond(ram: &[u8; 2048], cond: &Cond) -> bool {
+    let mut val: u64 = 0;
+    let mut i = 0;
+    while i < cond.addrs.len() {
+        val = (val << 8) | (ram[cond.addrs[i] as usize] as u64);
+        i += 1;
+    }
+    match cond.op {
+        CmpOp::Eq => val == cond.value,
+        CmpOp::Ne => val != cond.value,
+        CmpOp::Ge => val >= cond.value,
+        CmpOp::Le => val <= cond.value,
+    }
+}
+
+fn is_avoided(ram: &[u8; 2048], avoids: &[Cond]) -> bool {
+    let mut i = 0;
+    while i < avoids.len() {
+        if eval_cond(ram, &avoids[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_goal(ram: &[u8; 2048], goals: &[Cond]) -> bool {
+    let mut i = 0;
+    while i < goals.len() {
+        if !eval_cond(ram, &goals[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_args(args: &[String]) -> Option<Options> {
+    let mut opts = Options::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--start-movie" {
+            i += 1;
+            if i >= args.len() {
+                return None;
+            }
+            opts.start_movie = args[i].clone();
+        } else if arg == "--start-frames" {
+            i += 1;
+            if i >= args.len() {
+                return None;
+            }
+            opts.start_frames = Some(crate::number(&args[i], 10)?);
+        } else if arg == "--buttons" {
+            i += 1;
+            if i >= args.len() || !parse_buttons(&args[i], &mut opts.moves) {
+                return None;
+            }
+        } else if arg == "--goal" || arg == "--avoid" {
+            i += 1;
+            if i >= args.len() {
+                return None;
+            }
+            let cond = parse_cond(&args[i])?;
+            if arg == "--goal" {
+                opts.goals.push(cond);
+            } else {
+                opts.avoids.push(cond);
+            }
+        } else if arg == "--max-depth" || arg == "--max-states" || arg == "--write-movie" {
+            i += 1;
+            if i >= args.len() {
+                return None;
+            }
+            if !apply_limit_or_out(&mut opts, arg, &args[i]) {
+                return None;
+            }
+        } else if opts.rom.is_empty() && !arg.starts_with("--") {
+            opts.rom = arg.clone();
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if opts.rom.is_empty()
+        || opts.start_movie.is_empty()
+        || opts.moves.is_empty()
+        || opts.goals.is_empty()
+        || opts.max_depth.is_none()
+    {
+        return None;
+    }
+    Some(opts)
+}
+
+fn apply_limit_or_out(opts: &mut Options, arg: &str, val: &str) -> bool {
+    if arg == "--max-depth" {
+        match crate::number(val, 10) {
+            Some(v) => opts.max_depth = Some(v),
+            None => return false,
+        }
+    } else if arg == "--max-states" {
+        match crate::number(val, 10) {
+            Some(v) => {
+                if v == 0 {
+                    return false;
+                }
+                opts.max_states = v as usize;
+            }
+            None => return false,
+        }
+    } else {
+        if !val.ends_with(".rnm") {
+            crate::say("ratnes: --write-movie expects a .rnm path\n");
+            return false;
+        }
+        opts.write_movie = Some(val.to_string());
+    }
+    true
+}
+
+fn build_start_state(
+    image: &[u8],
+    start_movie: &Movie,
+    start_frames: usize,
+) -> Result<(Nes, Output), ()> {
+    let rom = match cart::parse(image) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::say("ratnes: not a ROM image that ratnes can read\n");
+            return Err(());
+        }
+    };
+    let po = crate::run::to_nes_power_on(start_movie.header.power_on);
+    let mut nes = match Nes::power_on(rom, po) {
+        Ok(n) => n,
+        Err(CartError::UnsupportedMapper(_)) => {
+            crate::say("ratnes: this cartridge board is not supported yet\n");
+            return Err(());
+        }
+    };
+    let mut out = Output::new();
+    let mut f = 0;
+    while f < start_frames {
+        let fr = if f < start_movie.frames.len() {
+            start_movie.frames[f]
+        } else {
+            Frame::empty()
+        };
+        nes.run_frame(Input { pads: fr.pads, reset: fr.reset }, &mut out);
+        if fr.power {
+            let r2 = match cart::parse(image) {
+                Ok(r) => r,
+                Err(_) => return Err(()),
+            };
+            nes = match Nes::power_on(r2, po) {
+                Ok(n) => n,
+                Err(_) => return Err(()),
+            };
+            out = Output::new();
+        }
+        f += 1;
+    }
+    Ok((nes, out))
+}
+
+fn expand_layer(
+    nes: &mut Nes,
+    out: &mut Output,
+    cur: &Layer,
+    next: &mut Layer,
+    seen: &mut SeenTable,
+    tree: &mut SearchTree,
+    opts: &Options,
+    save_buf: &mut Vec<u8>,
+    key_buf: &mut Vec<u8>,
+) -> LayerStats {
+    let mut stats = LayerStats {
+        states: 0,
+        expanded: 0,
+        duplicates: 0,
+        avoided: 0,
+        found_node: None,
+        stopped: false,
+    };
+    next.clear();
+    seen.clear();
+
+    let mut p = 0;
+    while p < cur.len() {
+        let parent_bytes = cur.state(p);
+        let parent_node = cur.node_ids[p];
+        let mut m = 0;
+        while m < opts.moves.len() {
+            if nes.restore(parent_bytes).is_err() {
+                stats.stopped = true;
+                return stats;
+            }
+            let input = Input { pads: [opts.moves[m].bits, 0], reset: false };
+            nes.run_frame(input, out);
+            stats.expanded += 1;
+
+            if is_avoided(&nes.ram, &opts.avoids) {
+                stats.avoided += 1;
+                m += 1;
+                continue;
+            }
+            if is_goal(&nes.ram, &opts.goals) {
+                let goal_node = tree.push(parent_node, m as u8);
+                stats.found_node = Some(goal_node);
+                stats.states = next.len();
+                return stats;
+            }
+            key_buf.clear();
+            nes.key(key_buf);
+            if !seen.insert(key_buf) {
+                stats.duplicates += 1;
+                m += 1;
+                continue;
+            }
+            if next.len() >= opts.max_states {
+                stats.stopped = true;
+                stats.states = next.len();
+                return stats;
+            }
+            save_buf.clear();
+            nes.save(save_buf);
+            let child_node = tree.push(parent_node, m as u8);
+            next.push(save_buf, child_node);
+            m += 1;
+        }
+        p += 1;
+    }
+    stats.states = next.len();
+    stats
+}
+
+fn format_moves(moves: &[MoveSet], indices: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < indices.len() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&moves[indices[i] as usize].label);
+        i += 1;
+    }
+    s
+}
+
+fn write_solution_movie(
+    path: &str,
+    image: &[u8],
+    nes: &Nes,
+    start_movie: &Movie,
+    start_frames: usize,
+    moves: &[MoveSet],
+    indices: &[u8],
+) -> bool {
+    let mut m = Movie::new();
+    m.header = start_movie.header.clone();
+    m.header.ports = [PortDevice::Gamepad, PortDevice::None];
+    if m.header.rom_sha256.is_none() {
+        m.header.rom_sha256 = Some(movie::sha256::sha256(image));
+    }
+    if m.header.rom_md5.is_none() {
+        m.header.rom_md5 = Some(crate::run::prg_chr_md5(&nes.cart.rom.prg, &nes.cart.rom.chr));
+    }
+    let mut i = 0;
+    while i < start_frames {
+        if i < start_movie.frames.len() {
+            m.frames.push(start_movie.frames[i]);
+        } else {
+            m.frames.push(Frame::empty());
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < indices.len() {
+        m.frames.push(Frame {
+            pads: [moves[indices[j] as usize].bits, 0],
+            reset: false,
+            power: false,
+            extra_commands: 0,
+        });
+        j += 1;
+    }
+    let text = movie::rnm::write(&m);
+    if std::fs::write(path, text).is_err() {
+        crate::say("ratnes: cannot write --write-movie file\n");
+        return false;
+    }
+    true
+}
+
+fn print_claim(found: bool, depth: u64) {
+    let scope = if found {
+        format!("Every sequence of the given moves shorter than depth {} was tried from this start state.\n", depth)
+    } else {
+        format!("Every sequence of the given moves up to depth {} was tried from this start state.\n", depth)
+    };
+    crate::print(&scope);
+    crate::print(
+        "This claim holds only for ratnes's model of the console (see docs/properties.md)\n\
+         and these moves (one per frame, controller 1 only), and says nothing about other start states.\n",
+    );
+}
+
+fn finish_found(
+    depth: u64,
+    indices: &[u8],
+    image: &[u8],
+    nes: &Nes,
+    start_movie: &Movie,
+    start_frames: usize,
+    opts: &Options,
+) -> ExitCode {
+    if let Some(ref path) = opts.write_movie {
+        if !write_solution_movie(path, image, nes, start_movie, start_frames, &opts.moves, indices) {
+            return ExitCode::FAILURE;
+        }
+    }
+    if indices.is_empty() {
+        crate::print(&format!("found depth {} moves\n", depth));
+    } else {
+        crate::print(&format!("found depth {} moves {}\n", depth, format_moves(&opts.moves, indices)));
+    }
+    print_claim(true, depth);
+    ExitCode::SUCCESS
+}
+
+/// Entry point for `ratnes search ...`.
+pub fn command(args: &[String]) -> ExitCode {
+    let opts = match parse_args(args) {
+        Some(o) => o,
+        None => {
+            crate::say("ratnes: invalid search arguments\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let image = match std::fs::read(&opts.rom) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read the ROM image\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rom = match cart::parse(&image) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::say("ratnes: not a ROM image that ratnes can read\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let start_movie = match crate::run::load_movie_path(&opts.start_movie, false, &image, &rom) {
+        Ok(m) => m,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    let start_frames = match opts.start_frames {
+        Some(n) => n as usize,
+        None => start_movie.frames.len(),
+    };
+    let (mut nes, mut out) = match build_start_state(&image, &start_movie, start_frames) {
+        Ok(pair) => pair,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    if is_avoided(&nes.ram, &opts.avoids) {
+        crate::print("none within depth 0\n");
+        print_claim(false, 0);
+        return ExitCode::from(1);
+    }
+    if is_goal(&nes.ram, &opts.goals) {
+        return finish_found(0, &[], &image, &nes, &start_movie, start_frames, &opts);
+    }
+
+    run_bfs(&mut nes, &mut out, &image, &start_movie, start_frames, &opts)
+}
+
+fn run_bfs(
+    nes: &mut Nes,
+    out: &mut Output,
+    image: &[u8],
+    start_movie: &Movie,
+    start_frames: usize,
+    opts: &Options,
+) -> ExitCode {
+    let max_depth = opts.max_depth.unwrap_or(0);
+    let mut save_buf: Vec<u8> = Vec::new();
+    let mut key_buf: Vec<u8> = Vec::new();
+    nes.save(&mut save_buf);
+
+    let mut cur = Layer::new();
+    let mut next = Layer::new();
+    let mut tree = SearchTree::new();
+    let mut seen = SeenTable::new();
+    cur.push(&save_buf, 0);
+
+    let mut depth: u64 = 1;
+    while depth <= max_depth {
+        let stats = expand_layer(nes, out, &cur, &mut next, &mut seen, &mut tree, opts, &mut save_buf, &mut key_buf);
+        if stats.stopped {
+            crate::print(&format!(
+                "stopped at depth {}: layer exceeds {} states\n",
+                depth, opts.max_states
+            ));
+            return ExitCode::from(2);
+        }
+        crate::print(&format!(
+            "depth {} states {} expanded {} duplicates {} avoided {}\n",
+            depth, stats.states, stats.expanded, stats.duplicates, stats.avoided
+        ));
+        if let Some(goal_node) = stats.found_node {
+            let indices = tree.path(goal_node);
+            return finish_found(depth, &indices, image, nes, start_movie, start_frames, opts);
+        }
+        if next.len() == 0 {
+            break;
+        }
+        std::mem::swap(&mut cur, &mut next);
+        depth += 1;
+    }
+
+    crate::print(&format!("none within depth {}\n", max_depth));
+    print_claim(false, max_depth);
+    ExitCode::from(1)
+}

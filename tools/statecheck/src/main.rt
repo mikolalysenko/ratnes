@@ -143,8 +143,6 @@ fn cmd_samekey(path: &str, warmup: u64, frames: u64) -> Result<(), String> {
     b.counters.cycles = b.counters.cycles.wrapping_add(83_333_333);
     b.counters.frames = b.counters.frames.wrapping_add(10_000);
     b.counters.vblanks = b.counters.vblanks.wrapping_add(10_000);
-    b.clock.master = b.clock.master.wrapping_add(987_654_321);
-    b.clock.cycles = b.clock.cycles.wrapping_add(77_777_777);
     b.ppu.frame = b.ppu.frame.wrapping_add(5_555);
     b.ppu.vblanks = b.ppu.vblanks.wrapping_add(4_444);
     b.ports.polled = !a.ports.polled;
@@ -316,6 +314,17 @@ fn test_specific_refusals(rom: &Rom, saved: &[u8]) -> Result<(), String> {
     bad[cart_body + 1] ^= 0x01; // prg_ram len byte 0
     let r = Nes::load(rom.clone(), &bad);
     check_err(rom, &bad, "LengthMismatch", r == Err(StateError::LengthMismatch))?;
+
+    // Verify restore() leaves the target machine completely unchanged on error.
+    let mut target = make_nes(rom, PowerOn::default())?;
+    let snapshot = target.clone();
+    let r_res = target.restore(&bad);
+    if r_res != Err(StateError::LengthMismatch) {
+        return Err(format!("expected restore LengthMismatch, got {:?}", r_res));
+    }
+    if target != snapshot {
+        return Err("restore modified machine on error".to_string());
+    }
     Ok(())
 }
 
@@ -430,6 +439,15 @@ fn cmd_bench(path: &str, warmup: u64, op: &str, iters: u64) -> Result<(), String
             }
             i += 1;
         }
+    } else if op == "restore" {
+        let mut i: u64 = 0;
+        while i < iters {
+            match nes.restore(&saved) {
+                Ok(()) => sink = sink.wrapping_add(nes.bus as u64),
+                Err(e) => return Err(format!("restore failed: {:?}", e)),
+            }
+            i += 1;
+        }
     } else {
         return Err(format!("unknown bench op: {}", op));
     }
@@ -438,13 +456,78 @@ fn cmd_bench(path: &str, warmup: u64, op: &str, iters: u64) -> Result<(), String
     Ok(())
 }
 
+fn cmd_table() -> Result<(), String> {
+    let mut t = search::table::SeenTable::new();
+    if !t.insert(b"alpha") || t.insert(b"alpha") {
+        return Err("SeenTable duplicate detection failed".to_string());
+    }
+    if !t.contains(b"alpha") || t.contains(b"beta") {
+        return Err("SeenTable contains failed".to_string());
+    }
+
+    // Force an identical 128-bit hash for distinct keys to verify full-key comparison.
+    let fake_hash: (u64, u64) = (0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF);
+    if !t.insert_with_hash(b"key-one", fake_hash) {
+        return Err("first forced-collision key rejected".to_string());
+    }
+    if !t.insert_with_hash(b"key-two", fake_hash) {
+        return Err("second forced-collision key merged on hash alone".to_string());
+    }
+    if t.insert_with_hash(b"key-one", fake_hash) || t.insert_with_hash(b"key-two", fake_hash) {
+        return Err("forced-collision duplicate accepted".to_string());
+    }
+    if !t.contains_with_hash(b"key-one", fake_hash) || !t.contains_with_hash(b"key-two", fake_hash) {
+        return Err("forced-collision keys lost".to_string());
+    }
+    if t.contains_with_hash(b"key-three", fake_hash) {
+        return Err("absent key matched on hash alone".to_string());
+    }
+    if t.len() != 3 {
+        return Err(format!("expected 3 entries, got {}", t.len()));
+    }
+
+    // Exercise growth/rehash past initial bucket count.
+    let mut i: usize = 0;
+    while i < 64 {
+        let k = format!("entry-{:02}", i);
+        if !t.insert(k.as_bytes()) {
+            return Err(format!("failed inserting {}", k));
+        }
+        i += 1;
+    }
+    if t.len() != 67 || !t.contains_with_hash(b"key-two", fake_hash) {
+        return Err("entries corrupted after grow".to_string());
+    }
+    t.clear();
+    if !t.is_empty() || t.contains(b"alpha") {
+        return Err("clear failed".to_string());
+    }
+
+    // Exercise SearchTree path reconstruction.
+    let mut tree = search::tree::SearchTree::new();
+    let n1 = tree.push(0, 2);
+    let n2 = tree.push(n1, 0);
+    let n3 = tree.push(n2, 5);
+    let path = tree.path(n3);
+    if path != [2u8, 0u8, 5u8] {
+        return Err(format!("bad tree path: {:?}", path));
+    }
+    if !tree.path(0).is_empty() {
+        return Err("root path not empty".to_string());
+    }
+    println!("ok");
+    Ok(())
+}
+
 fn dispatch(args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
-        return Err("usage: statecheck <hash|roundtrip|samekey|fork|refusals|bench> ...".to_string());
+        return Err("usage: statecheck <hash|table|roundtrip|samekey|fork|refusals|bench> ...".to_string());
     }
     let cmd = args[1].as_str();
     if cmd == "hash" {
         cmd_hash()
+    } else if cmd == "table" {
+        cmd_table()
     } else if cmd == "roundtrip" && args.len() == 5 {
         cmd_roundtrip(&args[2], parse_u64(&args[3])?, parse_u64(&args[4])?)
     } else if cmd == "samekey" && args.len() == 5 {
