@@ -40,7 +40,7 @@ else
     command=(make OUT=/work/build RATTLE=/rattle/rattle "$@")
 fi
 quoted=$(printf ' %q' "${command[@]}")
-ssh_opts=(-o BatchMode=yes -o ConnectTimeout=15)
+ssh_opts=(-o BatchMode=yes -o ConnectTimeout=15 -o ClearAllForwardings=yes)
 
 # COPYFILE_DISABLE keeps macOS tar from adding ._ files.
 COPYFILE_DISABLE=1 tar -C "$root" --no-xattrs --no-mac-metadata --exclude .git --exclude './build' --exclude './bazel-*' \
