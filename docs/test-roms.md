@@ -15,12 +15,12 @@ and `tests/test_accuracycoin.py`.
 | `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 7 | 4 | 3 | 0 | 0 |
 | `tests/expected/screen.txt` (unjudged entries) | 84 | 0 | 0 | 0 | 84 |
 | **nes-test-roms total** | **290** | **176** | **17** | **13** | **84** |
-| `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 140 | 7 | 0 | 0 |
+| `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 139 | 8 | 0 | 0 |
 
-Note: `tests/expected/screen.txt` also retains the 59 bare paths that already
-appear in `tests/expected/onscreen.txt` (so `blargg_matrix.py` /
-`host_screen.py` stay compatible with the earlier split). The 84 unjudged
-entries each carry a `\t# <reason>` comment column.
+Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 163 of them.
+The 79 that `onscreen.txt` or `pictures.txt` judges are bare paths there; the 84 that nothing
+judges each carry a reason after a tab. `tools/matrix.sh` rewrites the file and keeps the
+reasons.
 
 ## Known failures from the 104 previously unjudged ROMs
 

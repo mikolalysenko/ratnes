@@ -24,7 +24,10 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 - [x] Movies record and replay; a run's time is exact, from the master clock.
 - [ ] The time between two events (first Start press, the axe in 8-4) is a command, not a
       subtraction done by hand.
-- [x] It can be watched and played: `tools/play/play.py` (#12). No sound yet.
+- [ ] It can be watched and played (#12). `tools/play/play.py` serves the picture to a browser
+      and takes the keyboard, and the suite drives it over HTTP; but it has no sound, and
+      nobody has yet sat in front of it. The executable runs on x86-64 Linux only (the hosted
+      job publishes one as the artifact `ratnes-checked`).
 
 Verified:
 
@@ -60,8 +63,31 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
 
-Some functional facts are proved as well, and more will follow as each crate gets a written
-specification (#11):
+**A written semantics**, crate by crate (#11). A crate's `specs/` folder defines, from the
+hardware's documentation, what each of its functions computes, as mathematics; each function
+carries `ensures sem`, and the checker proves the code computes exactly that.
+[semantics.md](semantics.md) says how.
+
+| Crate | Specified and proved | Not yet |
+|---|---|---|
+| `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit | The savestate codec (in progress) |
+| `crates/cpu`, `crates/cart` | In progress | |
+| `crates/ppu`, `crates/nes` | Not started | |
+
+The first theorem stated against a specification
+([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the
+CPU can observe of the APU (the IRQ line, a read of `$4015`, the DMC's request for a byte),
+now and after any sequence of clocks, register writes, reads, supplied bytes and resets,
+depends only on the length counters, the frame counter, and eleven fields of the DMC plus
+whether its sample buffer is full. The channels' timers, envelopes, sweeps, sequencers and
+output levels never reach the CPU. It is a theorem about the APU alone: that the console
+passes nothing else from the APU to the CPU is still to be proved in `crates/nes`.
+
+A specification is only as right as its reading of the documentation. Two things guard it:
+the code it is proved equal to passes the hardware test ROMs, and each specification is read
+against its sources by someone who did not write it.
+
+Some other functional facts are proved as well:
 
 | Function | Theorem |
 |---|---|
@@ -71,7 +97,7 @@ specification (#11):
 | `Apu::levels` | Each channel's level is inside its DAC's range (15, or 127 for the DMC) |
 | `movie::time` | An elapsed time's remainder is a reduced fraction below one |
 | `Cpu` | The two fixed bits of the status register hold after power-on and after every flag update |
-| `Ppu::tick` | Each dot either brings the next start of vertical blank closer or is that start, so a frame always ends ([`crates/ppu/specs`](../crates/ppu/specs/Lib.antt)) |
+| `Ppu::tick` | Each dot either raises the count of vertical blanks by one or brings the next one closer, by a distance defined in [`crates/ppu/specs`](../crates/ppu/specs/Lib.antt) that is always less than a frame. This is what a proof that `run_frame` returns will rest on; that proof is not done |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
 
 What is not proved yet: that `cycle` as a whole is total (the console crate is in progress),
