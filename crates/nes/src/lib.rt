@@ -4,6 +4,7 @@
 //! No IO here. See docs/design.md.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![total]
 
 pub mod clock;
 pub mod dma;
@@ -210,7 +211,21 @@ impl Nes {
 
     /// One CPU cycle: one bus access, with every other chip advanced through
     /// the same stretch of the master clock. This is the step function.
-    pub fn cycle(&mut self, input: Input, out: &mut Output) {
+    pub fn cycle(&mut self, input: Input, out: &mut Output)
+        ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }
+        ensures master_advances { self.new.counters.master ≡ (self.old.counters.master + specs.cpu_div self.old.region) % 2 ^ 64 }
+        ensures cycles_advances { self.new.counters.cycles ≡ (self.old.counters.cycles + 1) % 2 ^ 64 }
+        ensures wait_step {
+            ((specs.cpu_div self.old.region < self.old.clock.ppu_wait) → (self.new.clock.ppu_wait ≡ self.old.clock.ppu_wait - specs.cpu_div self.old.region))
+            × ((self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region) → (1 ≤ self.new.clock.ppu_wait) × (self.new.clock.ppu_wait ≤ specs.ppu_div self.old.region))
+        }
+        ensures progress {
+            (¬ (self.new.counters.vblanks ≡ self.old.counters.vblanks))
+            ⊎ ((self.new.counters.vblanks ≡ self.old.counters.vblanks)
+                × (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot ≤ specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot)
+                × ((self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region) → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot < specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot)))
+        }
+    {
         let timing = clock::timing(self.region);
 
         // 1. Who drives the bus: the CPU, or the DMA unit if it halted the CPU.
@@ -292,7 +307,9 @@ impl Nes {
     /// start of vertical blank to the next, and frame 0 from power-on to the
     /// first: that is where a game's NMI handler is about to read the
     /// controllers.
-    pub fn frames(&self) -> u64 {
+    pub fn frames(&self) -> u64
+        ensures { result ≡ self.now.counters.vblanks }
+    {
         self.counters.vblanks
     }
 
@@ -306,7 +323,37 @@ impl Nes {
 
     /// Runs each PPU dot that completes at or before offset `until` master
     /// clocks from the start of the current CPU cycle.
-    fn run_ppu(&mut self, until: u64, out: &mut Output) {
+    fn run_ppu(&mut self, until: u64, out: &mut Output)
+        requires { until ≤ specs.cpu_div self.old.region }
+        ensures keeps_region {
+            (self.new.region ≡ self.old.region)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+        }
+        ensures keeps_counters {
+            (self.new.counters.master ≡ self.old.counters.master)
+            × (self.new.counters.cycles ≡ self.old.counters.cycles)
+        }
+        ensures past_until { until < self.new.clock.ppu_wait }
+        ensures wait_mono { self.old.clock.ppu_wait ≤ self.new.clock.ppu_wait }
+        ensures wait_skip {
+            until < self.old.clock.ppu_wait
+            → self.new.clock.ppu_wait ≡ self.old.clock.ppu_wait
+        }
+        ensures wait_upper {
+            (self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region + specs.ppu_div self.old.region)
+            → (self.new.clock.ppu_wait ≤ specs.cpu_div self.old.region + specs.ppu_div self.old.region)
+        }
+        ensures progress {
+            (n : ℕ) × (n ≤ 5)
+            × (self.new.counters.vblanks ≡ (self.old.counters.vblanks + n) % 2 ^ 64)
+            × (self.new.ppu.vblanks ≡ (self.old.ppu.vblanks + n) % 2 ^ 64)
+            × ((n ≡ 0) → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot
+                          ≤ specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot))
+            × (((self.old.clock.ppu_wait ≤ until) × (n ≡ 0))
+               → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot
+                  < specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot))
+        }
+    {
         let step = clock::timing(self.region).ppu_div;
         let frames_before = self.ppu.frame;
         let vblanks_before = self.ppu.vblanks;
@@ -328,7 +375,17 @@ impl Nes {
         cpu_addr: u16,
         cpu_data: u8,
         input: Input,
-    ) -> u8 {
+    ) -> u8
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+        }
+    {
         let mut new_oe = 0u8;
         let val = match owner {
             BusOwner::Cpu => {
@@ -378,7 +435,17 @@ impl Nes {
     /// Reads external memory or PPU without touching 2A03 internal APU/joypad
     /// registers ($4000-$401F returns the external open bus latch).
     /// https://www.nesdev.org/wiki/CPU_memory_map
-    fn read_external(&mut self, addr: u16) -> u8 {
+    fn read_external(&mut self, addr: u16) -> u8
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+        }
+    {
         if addr < 0x2000 {
             self.ram[ram_index(addr)]
         } else if addr < 0x4000 {
@@ -396,7 +463,18 @@ impl Nes {
     /// Performs a read driven by the CPU address bus (normal or halt repeat).
     /// Returns `(value, joypad_oe_mask)`.
     /// https://www.nesdev.org/wiki/Open_bus_behavior
-    fn read_cpu(&mut self, addr: u16, input: Input) -> (u8, u8) {
+    fn read_cpu(&mut self, addr: u16, input: Input) -> (u8, u8)
+        ensures { result.1 ≤ 3 }
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+        }
+    {
         if addr == 0x4015 {
             // $4015 is internal to the 2A03 and never drives the external bus;
             // bit 5 reads the internal data bus latch.
@@ -427,7 +505,18 @@ impl Nes {
         cpu_addr: u16,
         input: Input,
         is_dmc: bool,
-    ) -> (u8, u8, u16) {
+    ) -> (u8, u8, u16)
+        ensures { result.1 ≤ 3 }
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+        }
+    {
         let ext = self.read_external(dma_addr);
         let apu_active = cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
         let reg = dma_addr & 0x1F;
@@ -462,7 +551,17 @@ impl Nes {
     }
 
     /// The CPU's view of a write.
-    fn write(&mut self, addr: u16, data: u8, input: Input) {
+    fn write(&mut self, addr: u16, data: u8, input: Input)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+        }
+    {
         self.bus = data;
         self.internal_bus = data;
         if addr < 0x2000 {
