@@ -23,7 +23,7 @@ whether games look right. A row counts only when the hosted job runs it on the c
 | Suite | What it pins | Status |
 |---|---|---|
 | Per-cycle CPU traces (SingleStepTests `nes6502`) | Every bus access of all 256 opcodes: address, data, read or write | **all 2,560,000 cases pass** (`tests/test_cpu.py`) |
-| `nestest` | Official and unofficial opcodes, flags, cycle counts | not run yet |
+| `nestest` | Official and unofficial opcodes, flags, cycle counts, reset length, three dots per cycle | **all 8,991 lines match the golden log** (`tests/test_nestest.py`) |
 | blargg `instr_test-v5`, `instr_misc`, `instr_timing` | Instruction behaviour and timing through a whole console | not run yet |
 | blargg `cpu_interrupts_v2`, `cpu_reset`, `cpu_dummy_reads/writes` | Interrupt polling, reset, dummy accesses | not run yet |
 | blargg `ppu_vbl_nmi`, `ppu_sprite_hit`, `ppu_sprite_overflow`, `ppu_open_bus`, `ppu_read_buffer`, `oam_read`, `oam_stress` | PPU flags, timing to the dot, open bus | not run yet |
