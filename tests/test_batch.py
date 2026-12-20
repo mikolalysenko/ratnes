@@ -127,3 +127,75 @@ class CarryTests(unittest.TestCase):
         r = lift.run_liftcheck(gated_game(5), affine_cert(5), ("--carry-at", "auto"))
         self.assertEqual(r.returncode, 1, r)
         self.assertIn("needs a v1 certificate", r.stderr)
+
+
+def straight(code, target, *, source=None, elapsed=0):
+    """One non-root obligation, kept independent of reset and its optional tick."""
+    start = 0x8040
+    stop = start + len(code)
+    rom = lift.make_rom(b"\x4c\x00\x80", code + bytes((0x4C, stop & 255, stop >> 8)))
+    initial = lift.power_on_member(1, [])
+    extra = lift.power_on_member(1, [2])
+    extra.update(kind=lift.KIND_UNTIL_PC, pc=start, stop_pc=stop,
+                 min_until_tick=100, shift0=(0xAA, 255), shift1=(0x55, 255))
+    extra.update(source or {})
+    want = lift.member_rec(
+        1, lift.KIND_UNTIL_NMI, pc=stop, p=(4, 4), started=lift.TB_TRUE,
+        nmi_enabled=lift.TB_FALSE, nmi_pending=lift.TB_FALSE,
+        nmi_inhibit=lift.TB_FALSE, dmc_active=lift.TB_FALSE,
+        min_until_tick=100 - elapsed, ram=[(1, 0, 255)],
+    )
+    want.update(target)
+    raw = lift.pack_cert(1, [(1, 1, 255)], [initial, extra, want, lift.all_states_member()],
+                         require_dmc_silent=True)
+    return rom, raw
+
+
+class StraightTests(unittest.TestCase):
+    def check_step(self, accepted, code, target, **kw):
+        rom, raw = straight(code, target, **kw)
+        meta, pages = pack(raw)
+        for r in (lift.run_liftcheck(rom, raw),
+                  invoke(rom, meta, pages, "--jobs", "2")):
+            self.assertEqual(r.returncode, 0 if accepted else 1, r.stderr)
+            if accepted:
+                self.assertTrue(r.stdout.startswith("accepted 1 "), r.stdout)
+            else:
+                self.assertIn("rejected:", r.stderr)
+                self.assertEqual(r.stdout, "")
+
+    def test_register_run(self):
+        # LDA #$81, ASL A, TAX, INX, TAY, CLC, ADC #8, NOP.
+        code = bytes.fromhex("a9 81 0a aa e8 a8 18 69 08 ea")
+        target = dict(a=(10, 255), x=(3, 255), y=(2, 255),
+                      shift0=(0xAA, 255), shift1=(0x55, 255))
+        self.check_step(True, code, target, elapsed=16)
+        for bad in (dict(a=(9, 255)), dict(x=(2, 255)), dict(y=(3, 255)),
+                    dict(shift0=(0, 255)), dict(min_until_tick=85)):
+            with self.subTest(bad=bad):
+                self.check_step(False, code, {**target, **bad}, elapsed=16)
+
+    def test_stop_and_guard(self):
+        # Check a stop on the first immediate instruction. A missed stop
+        # would let the spin loop hide an invalid target.
+        self.check_step(True, b"\xa9\x31", dict(a=(49, 255)), elapsed=2)
+        self.check_step(False, b"\xa9\x31", dict(a=(48, 255)), elapsed=2)
+        # CLI followed by SEI still exposes a boundary with IRQ unmasked.
+        self.check_step(False, b"\x58\x78", {}, elapsed=4)
+        # Unknown strobe loses precision. A pending interrupt can change control flow.
+        self.check_step(False, b"\xea\xea", dict(shift0=(0xAA, 255)), elapsed=4,
+                        source=dict(strobe=lift.TB_ANY))
+        self.check_step(False, b"\xea\xea", {}, elapsed=4,
+                        source=dict(nmi_pending=lift.TB_TRUE))
+
+    def test_shift_and_tick(self):
+        # An enabled tick that is already covered by this same node
+        # must preserve both the source bound and the real successor.
+        src = dict(strobe=lift.TB_ANY, vblank=lift.TB_ANY, min_until_tick=0)
+        post = dict(min_until_tick=0, a=(5, 255))
+        self.check_step(True, b"\xa9\x05\xea", post, source=src)
+        self.check_step(False, b"\xa9\x05\xea", {**post, "a": (4, 255)}, source=src)
+        self.check_step(False, b"\xa9\x05\xea", {**post, "min_until_tick": 1}, source=src)
+        # When strobe can be high, a precise shift register is unjustified.
+        for shift, val in (("shift0", 0xAA), ("shift1", 0x55)):
+            self.check_step(False, b"\xa9\x05\xea", {**post, shift: (val, 255)}, source=src)

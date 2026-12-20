@@ -1705,3 +1705,54 @@ the distances from `D`, truncated at zero, gives a feasible
 correction on rows and a predictor on keys. This is a test of
 a specific graph and band of prices. It gives no impossibility
 claim for a finer machine model or a different base potential.
+
+### Lower bounds on the number of keys to refine
+
+For a finite residual graph,
+[`R1Packing`](../crates/lift/proofs/R1Packing.antt) asks how many
+feature keys need extra distinctions before a requested correction
+is possible. Follow residual edges and permit jumps between rows
+with the same key. On a walk from the start to a terminal that
+costs less than the requested correction, at least one jump must
+use a key whose rows have different prices. Otherwise the correction
+could drop by at most the cost of the walk. Thus any collection of
+such walks with disjoint sets of jump keys bounds the number of
+required splits from below.
+
+For instance, supply `2k` walks and count visits to keys. If a set of
+`k` keys is visited at most twice apiece and the other keys at most
+once, at least `k` keys have to split. A solution with exactly `k`
+splits has to spend them all within that set. This gives a way to
+rule out small feature maps using a collection of paths. A matching
+feasible correction still needs its own check on every edge. Neither
+calculation makes the graph a cover of the machine.
+
+### Half units for a temporarily stopped clock
+
+[`R1Freeze`](../crates/lift/proofs/R1Freeze.antt) gives local rules
+for changing between an active price on a periodic grid and a
+paused price that includes a countdown. They apply to an even
+positive denominator `2v`. Use half units `x = floor(N/v)` for
+the motion cost and `z = max(f - a, 0)` for the countdown above
+a cutoff. The paused price `floor((x + z)/2)` equals
+`floor((N + v*z)/(2v))`. Adding two separately rounded terms
+would lose a unit when both half counts are odd.
+
+Suppose an active price rounds `floor(x/2)` up by at most
+`m - 1`, where `m` is the period. Write `y` and `w` for the next
+motion and countdown. For a step costing `k`, these sufficient
+tests do not depend on the clock phase.
+
+| Transition | Sufficient inequality |
+| --- | --- |
+| Active to paused | `x + 2*(m-1) ≤ y + w + 2*k` |
+| Paused to paused | `x + z ≤ y + w + 2*k` |
+| Paused to active | `x + z ≤ y + 2*k` |
+
+For two active states it suffices to bound `x ≤ y + 2*k` and
+show that the old price and the new price plus `k` land on the
+same grid. The numerator test `N ≤ N' + j*v` gives `x ≤ y + j`
+for any `j`. The caller must still justify motion, counter
+changes, phase alignment and every exceptional transition for the
+states being covered. These rules do not establish any particular
+motion limit, cutoff, period or reachability invariant.
