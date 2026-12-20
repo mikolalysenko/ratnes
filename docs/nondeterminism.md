@@ -5,6 +5,44 @@ a difference behind a constant or a random number: each is a field of `PowerOn` 
 [`crates/nes/src/lib.rt`](../crates/nes/src/lib.rt), and a run is a function of its ROM, its
 `PowerOn` and its inputs.
 
+## Modeled console revision
+
+With default settings (`region = ntsc` and `PowerOn::default()`), ratnes models a
+**front-loading NES-001** console:
+
+- **CPU:** post-mid-1990 **RP2A03G** (same DMC implicit-stop behaviour as RP2A03H;
+  [`DMA`](https://www.nesdev.org/wiki/DMA)). `PowerOn::default()` sets
+  `unexpected_dmc_reload: true` (matching AccuracyCoin `Implicit Abort Behavior 1`); setting it to
+  `false` (`power-on.unexpected-dmc-reload 0`) selects pre-mid-1990 RP2A03G and earlier revisions.
+  The clock divider is NTSC 12:4 (236.25 MHz / 11). `HaltRepeat` and low-5-bit DMA register
+  conflicts follow the 2A03 ([`DMA#Register_conflicts`](https://www.nesdev.org/wiki/DMA#Register_conflicts)).
+- **PPU:** **RP2C02G** (NTSC). `Ppu::warmup_enabled` defaults to `true` (2C02G behaviour),
+  `Ppu::oam_prerender_copy` defaults to `true` on NTSC (2C02C/E/G/H), and PNG rendering uses
+  `2C02G_wiki.pal` ([`src/png.rt`](../src/png.rt)). Note that `warming_up = false` currently clears
+  at frame wrap (~1 scanline late vs [`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state);
+  `UNPINNED`).
+- **Controllers and expansion port:** two standard 4021 shift-register controllers on
+  `$4016`/`$4017` and an empty expansion port
+  ([`Controller_reading`](https://www.nesdev.org/wiki/Controller_reading)). `/OE` rising-edge
+  deduplication matches NES-001 and AV Famicom (not RF Famicom, Twin Famicom, or Famicom Titler,
+  which clock on every read cycle). `$4016`/`$4017` reads return bits 7–5 from external open bus,
+  bits 4–1 as `0`, and bit 0 from the controller (not NES-101 `$4016.D2` or original Famicom
+  `$4016.D3–D4` open bus). `OUT1`/`OUT2` output latches and input lines `D1`–`D4` are unmodeled.
+- **Reset wiring:** `ResetWiring::FrontLoader` (NES-001, where `/RST` resets the PPU to `(0, 0)`)
+  is implemented in `crates/ppu` as `Ppu::reset_for`, though `Nes::cycle` still calls legacy
+  `Ppu::reset` until `nes::PowerOn` wires `reset_wiring`.
+
+Other `region` values select **PAL** (RP2A07 CPU + RP2C07 PPU, 16:5 divider) or **Dendy**
+(UA6527P CPU + UA6538 PPU, 15:5 divider), subject to the caveats in the table below.
+
+Because `PowerOn` parameters exist specifically for differences *within* or *across* revisions,
+default values follow the NES-001 / RP2A03G / RP2C02G hardware above except where noted:
+`ane_magic` (`$EE`) and `lxa_magic` (`$FF`) are die- and temperature-dependent values (not fixed
+to one RP2A03G sample); `ram`, `alignment`, `power_on_oam`, `power_on_palette`, `power_on_vblank`,
+and `power_on_sprite_overflow` default to deterministic zero/`false` values rather than random
+power-up states; and `latch_decay_dots` is `UNPINNED`.
+
+
 | Parameter | What varies on hardware | Default | Who needs to care |
 |---|---|---|---|
 | `ram` | The contents of the 2 KiB of RAM at power-on | All zero | Games that read RAM before writing it, RNG seeding, movie sync |
@@ -25,7 +63,7 @@ Parameters of single chips sit beside the chip's other state and are set by its 
 | `ResetWiring` (`Ppu::reset_for`) | How console `/RST` is wired to the PPU ([`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state)): `FrontLoader` (NES-001) restarts the PPU at `(0, 0)` while preserving `vblank` and `vblanks`; `Ignored` (Famicom / NES-101 top-loader) does not reach the PPU at all. Legacy `Ppu::reset` is still called by `Nes::cycle` until `nes::PowerOn` wires `reset_wiring`. | `FrontLoader` (pending `crates/nes` wiring) |
 | `Mmc3::revision` (`crates/cart/src/board/mmc3.rt`) | Which MMC3-family chip is on the board: Sharp MMC3B/C (`sharp-b`, IRQ on every reload to 0), Sharp MMC3A / NEC MMC3 (`alt`, IRQ only on non-zero → 0 or `$C001` reload), or Nintendo MMC6 (`mmc6`, 1 KiB internal RAM protection + Sharp IRQ). Chosen from the NES 2.0 submapper (1 = `mmc6`, 4 = `alt`, otherwise `sharp-b`) when declared, or via `ratnes run --board-revision NAME` (`sharp-b`, `alt`, `mmc6`). Note: `.rnm` movie headers do not yet carry this field. | `sharp-b` (the later Sharp behaviour) |
 | `Apu::swapped_duty` (`crates/apu/src/lib.rt`) | Clone CPU quirk on UMC UA6527 / UA6527P / UA6540: swaps pulse duty cycles 1 (25%) and 2 (50%), leaving 0 (12.5%) and 3 (25% negated) unchanged ([`APU_Pulse`](https://www.nesdev.org/wiki/APU_Pulse), [`CPU_variants`](https://www.nesdev.org/wiki/CPU_variants)). Set via `Apu::power_on_with_swapped_duty`; not yet exposed on `nes::PowerOn`. | `false` (Ricoh 2A03 / 2A07) |
-| `region` (`crates/cart/src/lib.rt`, `Nes::region`) | Console TV system and clock dividers (`ntsc`, `pal`, or `dendy`). Taken from `--region` if given, else from the movie's `region` header when the ROM header does not explicitly state one (disagreements with an explicit header are refused), else from the ROM header. PAL/Dendy PPU details marked `UNPINNED`: exact 3-dot `$2002` VBL/NMI suppression window width (enabled on both), PAL 2C07 forced OAM refresh dot parity / dot-340 edge / `$2004` read & write glitch on scanlines `265..=310`, PAL/Dendy 252×239 black border crop, and warm-up end instant (~1 scanline late on all regions vs `PPU_power_up_state`). PAL 2A07 DMC DMA register conflict suppression (`$2000-$3FFF`, `$4015`, `$4016`, `$4017` not re-read on DMA halt cycles and internal registers not triggered on DMA reads; [`DMA#Register_conflicts`](https://www.nesdev.org/wiki/DMA#Register_conflicts)) is implemented for the documented outcome, with the unknown hardware dummy-read mechanism marked `UNPINNED`. Dendy `vblank_start_line` is `291` (`crates/ppu/src/timing.rt:86`, pinned by `tests/test_ppu_regions.py::test_dendy_vblank_starts_on_line_291_not_241`; #27). | `ntsc` (for untagged/dirty iNES 1.0 and multi-region NES 2.0) |
+| `region` (`crates/cart/src/lib.rt`, `Nes::region`) | Console TV system and clock dividers (`ntsc`, `pal`, or `dendy`). Taken from `--region` if given, else from the movie's `region` header when the ROM header does not explicitly state one (disagreements with an explicit header are refused), else from the ROM header. PAL/Dendy PPU details marked `UNPINNED`: exact 3-dot `$2002` VBL/NMI suppression window width (enabled on both), PAL 2C07 forced OAM refresh dot parity / dot-340 edge / `$2004` read & write glitch on scanlines `265..=310`, PAL/Dendy 252×239 black border crop, and warm-up end instant (~1 scanline late on all regions vs `PPU_power_up_state`). PAL 2A07 DMC DMA register conflict suppression (`$2000-$3FFF`, `$4015`, `$4016`, `$4017` not re-read on DMA halt cycles and internal registers not triggered on DMA reads; [`DMA#Register_conflicts`](https://www.nesdev.org/wiki/DMA#Register_conflicts)) is implemented for the documented outcome, with the unknown hardware dummy-read mechanism marked `UNPINNED`. Dendy `vblank_start_line` is `291` (`crates/ppu/src/timing.rt:86`, pinned by `tests/test_ppu_regions.py::test_dendy_vblank_starts_on_line_291_not_241` and at the console level by `tests/test_region_timing.py`; #27). | `ntsc` (for untagged/dirty iNES 1.0 and multi-region NES 2.0) |
 
 To add one: add the field with a default that matches the commonest console, add a row here with a
 link to the evidence, and never read host state (time, randomness, the environment) to fill it.
