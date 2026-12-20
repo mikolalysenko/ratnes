@@ -1,0 +1,86 @@
+-- A protected piece of an interrupt handler. Tick separation
+-- prevents a new tick, while a separate latch invariant rules
+-- out a nested NMI. This proof is about L's existing step relation.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.lift.crate.proofs.R1Gate use any-high, high
+from Rattle.lift.crate.proofs.R1Order use Signals, fold, op, state, trace
+from Rattle.lift.crate.proofs.R1Ram use start-acc
+from Rattle.lift.crate.proofs.R1Ticket use credit
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, LEvent, LState, LStep, MIN_TICK_GAP,
+    Pads, StepInstr, StepNmi, cpu_trace_instr, is_ppu_status
+from RattleGenerated.Prelude use Bool, List, [], false, true, ◌∷◌, ◌≡◌, ◌||◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Window : ℕ → LState → Type 0
+Window n s = (n ≤ s.until_tick) × (s.nmi_pending ≡ false)
+
+pub enter : (prg : List ℕ) (s z : LState) → StepNmi prg s z → s.dmc_active ≡ false →
+    Window MIN_TICK_GAP z
+enter prg s z edge silent = (grind only (edge.2, silent), grind only edge.2)
+
+-- The interrupt mask is a separate premise at each boundary.
+pub only-instr : (prg : List ℕ) (n : ℕ) (s : LState) (e : LEvent) (z : LState) →
+    Window n s → 0 < n → flag_i s.regs.p ≡ true → LStep prg s e z →
+    (p : Pads) × (e ≡ EvInstr p)
+only-instr prg n s (EvInstr p) z w pos mask step = (p, grind)
+only-instr prg n s EvTick z w pos mask step = absurd (omega only (w.0, pos, step.0))
+only-instr prg n s EvNmi z w pos mask step = absurd (grind only (w.1, step.0))
+only-instr prg n s EvIrq z w pos mask step = absurd (grind only (mask, step.0))
+
+abbrev pub status : BusOp → Bool
+status (Read a) = is_ppu_status a
+status (Write _ _) = false
+
+abbrev pub reads : List BusOp → Bool
+reads [] = false
+reads (x ∷ xs) = status x || reads xs
+
+hold : (s : Signals) (x : BusOp) → s.pending ≡ false → high x ≡ false →
+    (op s x).pending ≡ false
+hold s (Read _) clear no-high = clear
+hold s (Write _ _) clear no-high = grind only (clear, no-high)
+
+latch : (s : Signals) (xs : List BusOp) → s.pending ≡ false → any-high xs ≡ false →
+    (fold s xs).pending ≡ false
+latch s [] free off = free
+latch s (x ∷ xs) free off =
+    latch (op s x) xs (hold s x free (grind only off)) (grind only off)
+
+-- Without a tick a cleared status bit stays clear even across
+-- later writes. This part alone says nothing about the NMI latch.
+flags : (s : Signals) (xs : List BusOp) → (fold s xs).flag ≡ false
+    ⊎ ((s.flag ≡ true) × (reads xs ≡ false))
+flags s [] = grind
+flags s (Read a ∷ xs) = grind only (flags (op s (Read a)) xs)
+flags s (Write a v ∷ xs) = grind only (flags (op s (Write a v)) xs)
+
+abbrev pub bus : (prg : List ℕ) (s z : LState) (p : Pads) →
+    StepInstr prg s p z → List BusOp
+bus prg s z p rule = cpu_trace_instr s.regs rule.1.0 rule.1.1
+
+pub pins : (prg : List ℕ) (s z : LState) (p : Pads) (rule : StepInstr prg s p z) →
+    state z ≡ fold (state s) (bus prg s z p rule)
+pins prg s z p rule =
+    ap state rule.1.6 ∙ trace p (start-acc s) (bus prg s z p rule)
+
+pub advance : {prg : List ℕ} {s z : LState} {p : Pads} (n elapsed : ℕ) →
+    (rule : StepInstr prg s p z) → Window n s → s.until_tick ≤ z.until_tick + elapsed →
+    any-high (bus prg s z p rule) ≡ false → Window (n - elapsed) z
+advance {prg} {s} {z} {p} n elapsed rule open-window bound off =
+    (omega only (open-window.0, bound),
+     subst (λ q. q.pending ≡ false) (sym (pins prg s z p rule)) (latch (state s) (bus prg s z p rule) open-window.1 off))
+
+cleared : (b : Bool) (z : LState) → z.vblank ≡ false → z.nmi_pending ≡ false → credit b z ≡ 0
+cleared false z v p = grind
+cleared true z v p = grind only (v, p)
+
+pub rearm : {prg : List ℕ} {s z : LState} {p : Pads} (b : Bool) →
+    (rule : StepInstr prg s p z) → z.nmi_pending ≡ false → reads (bus prg s z p rule) ≡ true →
+    credit b z ≡ 0
+rearm {prg} {s} {z} {p} b rule quiet seen =
+    let raw : (fold (state s) (bus prg s z p rule)).flag ≡ false =
+        grind only (flags (state s) (bus prg s z p rule), seen) in
+    cleared b z (subst (λ q. q.flag ≡ false) (sym (pins prg s z p rule)) raw) quiet
