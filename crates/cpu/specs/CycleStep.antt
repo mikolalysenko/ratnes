@@ -12,13 +12,13 @@
 -- - https://www.nesdev.org/wiki/CPU_interrupts
 -- - https://www.nesdev.org/wiki/CPU_power_up_state
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
 from RattleIntegers.Integer use modulo, pos, ◌+ℤ◌
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
-from std.Path use ◌≡◌
+from std.Path use sym, ◌∙◌, ◌≡◌
 from Rattle.cpu.specs.Ops use
     FLAG_B, FLAG_C, FLAG_D, FLAG_I, FLAG_U, FLAG_V,
     adc_p, adc_value, and_value, asl_p, asl_value, bit_p, branch_cond,
@@ -107,7 +107,8 @@ abbrev store_val_tag : Core → ℕ
 store_val_tag c =
     cond (eqb c.op 33) c.a
     (cond (eqb c.op 34) c.x
-    (cond (eqb c.op 35) c.y 0))
+    (cond (eqb c.op 35) c.y
+    (cond (eqb c.op 36) (bit_and c.a c.x) 0)))
 
 abbrev exec_read_tag : Core → ℕ → Core
 exec_read_tag c val =
@@ -732,6 +733,49 @@ pub cpu_pins_refines_elim : (core : Core) (addr «data» : ℕ) (write : Bool)
 unfolding cpu_pins_refines
 cpu_pins_refines_elim _ _ _ _ h ok = h ok
 
+-- On `Write`, `data` is the written byte. On `Read`, `data` is `0` everywhere
+-- except `PhInterrupt` steps 2–4 of `IKReset`, where `interrupts::int_pins`
+-- places the suppressed push byte in `Pins.data` with `write = false`.
+abbrev pub core_pins_data_exact : Core → ℕ
+core_pins_data_exact c = elim c.phase [
+  | PhInterrupt ↦
+      cond (eq_int_kind c.int_kind IKReset)
+          (cond (eqb c.step 2) (hi8 c.pc)
+          (cond (eqb c.step 3) (lo8 c.pc)
+          (cond (eqb c.step 4) (with_flag (with_flag c.p FLAG_U true) FLAG_B false)
+          0)))
+          (bus_data (int_pins c))
+  | _ ↦ bus_data (core_pins c)
+]
+
+-- Unconditional exact contract for `Cpu::pins`: holds for every `Cpu` state
+-- (official and unofficial opcodes alike), so two calls to `self.cpu.pins()`
+-- on the same `Cpu` agree on `addr`, `data`, and `write`.
+unfoldable pub cpu_pins_exact : Core → ℕ → ℕ → Bool → Type 0
+cpu_pins_exact core addr «data» write =
+    let bus = core_pins core in
+    (addr ≡ bus_addr bus)
+    × («data» ≡ core_pins_data_exact core)
+    × (write ≡ bus_write bus)
+
+pub cpu_pins_exact_elim : (core : Core) (addr «data» : ℕ) (write : Bool)
+    → cpu_pins_exact core addr «data» write
+    → let bus = core_pins core in
+      (addr ≡ bus_addr bus)
+      × («data» ≡ core_pins_data_exact core)
+      × (write ≡ bus_write bus)
+unfolding cpu_pins_exact
+cpu_pins_exact_elim _ _ _ _ h = h
+
+-- One-line congruence lemma for callers (e.g. `crates/nes`) that invoke
+-- `self.cpu.pins()` twice in the same cycle.
+pub cpu_pins_exact_eq : (core : Core) (a1 d1 : ℕ) (w1 : Bool) (a2 d2 : ℕ) (w2 : Bool)
+    → cpu_pins_exact core a1 d1 w1
+    → cpu_pins_exact core a2 d2 w2
+    → (a1 ≡ a2) × (d1 ≡ d2) × (w1 ≡ w2)
+unfolding cpu_pins_exact
+cpu_pins_exact_eq _ _ _ _ _ _ _ h1 h2 = (h1.0 ∙ sym h2.0, h1.1 ∙ sym h2.1, h1.2 ∙ sym h2.2)
+
 unfoldable pub cpu_clock_refines :
     Core → Core → ℕ → Bool → Bool → Bool → Bool
     → Bool → Bool → Bool → Bool → Bool → Bool
@@ -806,6 +850,37 @@ pub cpu_clock_rdy_refines_elim :
       × (n6 ≡ o6)
 unfolding cpu_clock_rdy_refines
 cpu_clock_rdy_refines_elim _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h ok = h ok
+
+-- 4(d): RDY low never halts a write cycle (`6502_cpu.txt` line 770;
+-- https://www.nesdev.org/wiki/CPU_interrupts).
+unfoldable pub cpu_clock_rdy_write_refines :
+    Core → Core → ℕ → Bool → Bool → Bool → Bool
+    → Bool → Bool → Bool → Bool → Bool → Bool → Type 0
+cpu_clock_rdy_write_refines c0 c1 d rdy reset irq nmi
+    o_reset_prev o_rdy_dropped o_nmi_pending o_irq_line o_run_nmi o_run_irq =
+    (rdy ≡ false × reset ≡ false × irq ≡ false × nmi ≡ false
+        × o_reset_prev ≡ false × o_rdy_dropped ≡ false
+        × o_nmi_pending ≡ false × o_irq_line ≡ false
+        × o_run_nmi ≡ false × o_run_irq ≡ false
+        × ¬ (c0.phase ≡ PhJammed)
+        × (c0.phase ≡ PhExec → is_official_exec c0.mode c0.op ≡ true)
+        × (c0.phase ≡ PhFetch → is_official_opcode d ≡ true)
+        × bus_write (core_pins c0) ≡ true) →
+    c1 ≡ core_clock_official c0 d
+
+pub cpu_clock_rdy_write_refines_elim :
+    (c0 c1 : Core) (d : ℕ) (rdy reset irq nmi : Bool)
+    (o1 o2 o3 o4 o5 o6 : Bool)
+    → cpu_clock_rdy_write_refines c0 c1 d rdy reset irq nmi o1 o2 o3 o4 o5 o6
+    → (rdy ≡ false × reset ≡ false × irq ≡ false × nmi ≡ false
+        × o1 ≡ false × o2 ≡ false × o3 ≡ false × o4 ≡ false × o5 ≡ false × o6 ≡ false
+        × ¬ (c0.phase ≡ PhJammed)
+        × (c0.phase ≡ PhExec → is_official_exec c0.mode c0.op ≡ true)
+        × (c0.phase ≡ PhFetch → is_official_opcode d ≡ true)
+        × bus_write (core_pins c0) ≡ true)
+    → c1 ≡ core_clock_official c0 d
+unfolding cpu_clock_rdy_write_refines
+cpu_clock_rdy_write_refines_elim _ _ _ _ _ _ _ _ _ _ _ _ _ h ok = h ok
 
 -- Opaque contract for NMI rising-edge deferral (`crates/cpu/src/lib.rt`):
 -- 1. On a `PhExec` cycle with no previously pending NMI/IRQ, `exec_clock` runs
