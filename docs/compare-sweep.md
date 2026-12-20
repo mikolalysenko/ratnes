@@ -123,15 +123,96 @@ resumable passes using `tools/compare/sweep/published.py hard_cases`).
 | `#4890` | Spot: The Video Game | 1 | 1,547 | `+1/0/+1/0` | `555/1,546` | none | clean |
 | `#7467` | Solar Jetman | 7 | 10,686 | `+2/-1/0/0` | `4/10,683` | none | noise floor (`soft_reset`) |
 
-## 4. All-games sweep (`index.tsv`, 1,583 ROMs on mappers 0, 1, 2, 3, 4, 7)
+## 4. All-games boot sweep (round 2: 1,702 ROMs across 16 supported mappers)
 
-First resumable batch completed: **120 / 1,583 ROMs**, 600 frames each (300 idle then Start
-pressed 1 frame every 60 frames), `ratnes` vs Mesen 2.1.1. Per-ROM JSON results live under
-`~/.cache/ratnes/work/harness/sweep/commercial_all/`; remaining 1,463 ROMs can be continued with:
+> Counts only — no commercial game names, filenames, hashes, or internals appear in this
+> section. Private per-game JSONL results live under `~/.cache/ratnes/work/sweep2/`.
 
-```sh
-python3 tools/compare/sweep/commercial.py --batch-size 80 --max-batches 1
-```
+Using `tools/compare/sweep/boot_sweep.py` and `tools/compare/sweep/builder_boot.py`
+(`ratnes-fast` built on current `main`, `max_workers=2`, 3 builder runs), every ROM in
+`index.tsv` on all 16 supported mappers (`0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34,
+66, 69, 71`) was run for **600 frames** (300 idle then Start held 1 frame every 60 frames)
+with the same startup refusal, signal/crash, hang/timeout (`60 s` per ROM), pipe-error,
+and `ram_changes_after_frame2` checks as round 1. All `10` ROMs whose internal RAM did not
+change after frame 2 were then triaged locally against Mesen 2.1.1 (exact SHA-1 check on
+frames 2 and 599): `6` were genuinely static in both emulators, and `4` were stuck in
+`ratnes` only.
+
+| Mapper | Board | Total | Booted | Active RAM | Static (both) | Stuck (ratnes) | Refused | Crash | Timeout | Error |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | NROM | 182 | 178 | 178 | 2 | 1 | 1 | 0 | 0 | 0 |
+| 1 | MMC1 | 536 | 532 | 532 | 2 | 2 | 0 | 0 | 0 | 0 |
+| 2 | UxROM | 211 | 211 | 211 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 3 | CNROM | 146 | 144 | 144 | 1 | 1 | 0 | 0 | 0 | 0 |
+| 4 | MMC3/6 | 471 | 470 | 470 | 1 | 0 | 0 | 0 | 0 | 0 |
+| 7 | AxROM | 37 | 37 | 37 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 11 | Color Dreams | 36 | 36 | 36 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 13 | CPROM | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 21 | VRC4a/c | 4 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 22 | VRC2a | 3 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 23 | VRC2b/4e/f | 13 | 13 | 13 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 25 | VRC2c/4b/d | 7 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 34 | BNROM/NINA-001 | 6 | 6 | 6 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 66 | GxROM | 15 | 15 | 15 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 69 | FME-7 | 11 | 11 | 11 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 71 | Camerica | 23 | 23 | 23 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **Total** | | **1,702** | **1,691** | **1,691** | **6** | **4** | **1** | **0** | **0** | **0** |
+
+Summary: **1,701 / 1,702** exited cleanly after 600 frames (`0` crashes / `SIGILL`, `0`
+timeouts, `0` pipe errors), **1,697 / 1,702** booted cleanly (`1,691` active + `6`
+static-in-both matching Mesen 2.1.1 frame-2 and frame-599 RAM), and **119 / 119** ROMs on
+the 10 newly supported mappers (`11, 13, 21, 22, 23, 25, 34, 66, 69, 71`) booted with
+changing RAM and `0` errors.
+
+*(Booted column shows active RAM; adding the 6 static-in-both ROMs gives **1,697 / 1,702**
+non-stuck, non-refused ROMs.)*
+
+### Round 2 findings (no emulator code changed in this lane)
+
+1. **iNES 1.0 8 KiB PRG ROM refused (`1` ROM, mapper `0`)**
+   - Component: `crates/cart/src/ines.rt` (`parse`, `RomError::NoPrg`) and `src/pipe.rt`
+     (`init_session`).
+   - Mechanism: iNES 1.0 header byte 4 counts PRG ROM in 16 KiB units, so an 8 KiB PRG
+     ROM encodes byte 4 as `0` (per <https://www.nesdev.org/wiki/INES>, NES 2.0
+     exponent-multiplier notation is required for PRG sizes under 16 KiB). `cart::parse`
+     rejects `prg_len == 0` with `RomError::NoPrg`, and `ratnes pipe` prints
+     `ratnes: not a ROM image that ratnes can read` and exits `1`.
+   - Synthetic reproduction: 16-byte iNES 1.0 header `NES\x1a\x00\x01\x00\x00` followed
+     by 8 zero bytes, 8,192 bytes of `$EA`, and 8,192 zero bytes (16,400 bytes total).
+
+2. **PPU `warming_up` cleared at `finish_frame` instead of pre-render dot 1 (`2` ROMs: `1` mapper `0`, `1` mapper `3`)**
+   - Component: `crates/ppu/src/timing.rt` (`finish_frame`, already marked `UNPINNED`).
+   - Mechanism: per <https://www.nesdev.org/wiki/PPU_power_up_state>, the internal reset
+     signal clears at the end of VBlank (pre-render scanline dot 1). `ratnes` clears
+     `ppu.warming_up` at `finish_frame` (end of the pre-render line), so writes to
+     `$2000`/`$2001`/`$2005`/`$2006` during pre-render dots `1..340` are ignored. Both
+     affected ROMs write `$2000` (enabling NMI) during the pre-render scanline after dot 1
+     and then spin waiting for NMI to set a zero-page flag, deadlocking permanently.
+   - Synthetic reproduction: mapper 0, 16 KiB PRG (`tests/harness.py: ines(prg, mapper=0)`):
+     poll `$2002` bit 7 until the first VBlank, delay ~2,350 CPU cycles to land on the
+     pre-render scanline after dot 1, write `$80` to `$2000`, and spin until the NMI
+     handler increments `$00`. Mesen advances `$00` every frame (`[0, 0, 1, 2, 3, 4]`);
+     `ratnes` ignores the `$2000` write while `warming_up` is still `true`.
+
+3. **512 KiB MMC1 (SUROM) missing PRG A18 banking (`2` stuck ROMs, mapper `1`; `3` other 512 KiB mapper-`1` ROMs also diverged when checked against Mesen)**
+   - Component: `crates/cart/src/board/mmc1.rt` (`Mmc1::cpu_read`).
+   - Mechanism: per <https://www.nesdev.org/wiki/MMC1#SUROM>, on 512 KiB MMC1 cartridges
+     bit 4 of the CHR bank register (`$A000-$BFFF`, and `$C000-$DFFF` in 4 KiB CHR mode)
+     selects the upper or lower 256 KiB PRG-ROM half for both the switchable and fixed
+     16 KiB banks. `Mmc1::cpu_read` masks `prg_bank` to 4 bits and never applies PRG A18,
+     so the two 256 KiB halves cannot be selected properly (in mode 3, `$8000` stays in
+     the lower half while fixed `$C000` stays at bank 31 in the upper half).
+   - Synthetic reproduction: mapper 1, 512 KiB PRG (`32 × 16 KiB` banks), 0 KiB CHR.
+     Place distinct markers in banks 1 and 17 at `$8000`, and in banks 15 and 31 at
+     `$C100` (with identical reset code in both banks 15 and 31). Select mode 3 (`$0E`),
+     write `$10` to `$A000` and `$01` to `$E000`, copy `$8000` and `$C100` to `$00/$01`,
+     then write `$00` to `$A000` and copy `$8000` and `$C100` to `$02/$03`. Mesen reads
+     `[$22, $BB, $11, $AA]` across both halves; `mmc1.rt` ignores bit 4 of `$A000`.
+
+### Round 1 comparison batch (historical, 120 / 1,583 ROMs on mappers 0, 1, 2, 3, 4, 7)
+
+First resumable batch (`commercial.py`, 600 frames each, `ratnes` vs Mesen 2.1.1; per-ROM
+JSON results remain under `~/.cache/ratnes/work/harness/sweep/commercial_all/`):
 
 | Mapper | Board | Done | Identical | Blip only | Stack only | Diverges (non-stack) | Errors | Broken in ratnes only |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|
@@ -143,8 +224,8 @@ python3 tools/compare/sweep/commercial.py --batch-size 80 --max-batches 1
 | 7 | AxROM | 2 | 0 | 0 | 1 | 1 | 0 | 0 |
 | **Total** | | **120** | **7** | **2** | **46** | **65** | **0** | **0** |
 
-Zero ROMs were refused by `ratnes`, zero errored, and zero had RAM stuck after frame 2 in `ratnes`
-while advancing in Mesen.
+Zero ROMs in that 120-ROM batch were refused by `ratnes`, zero errored, and zero had RAM
+stuck after frame 2 in `ratnes` while advancing in Mesen.
 
 ## 5. Verified 3-against-1 leads (earliest first)
 
