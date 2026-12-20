@@ -127,6 +127,134 @@ e <cycle> <flags> <pad0> <pad1>
 - `<flags>` may be `.`, `r`, `p`, or `rp` (extra command bits are rejected).
 - `<pad0>` and `<pad1>` always use the 8-character `RLDUTSBA` encoding.
 
+### Event semantics (version 1 clarification)
+
+The original version 1 specification gave only the syntax of `e` lines. The rules
+below clarify their exact meaning during replay so that recordings are
+unambiguous and replay requires no lookahead:
+
+- **Cycle origin and duration:** `<cycle>` is the 0-based CPU cycle count since
+  initial power-on (`Nes::counters.cycles` immediately before `Nes::cycle` runs
+  that cycle). An event applies right before cycle `<cycle>` executes. Its
+  `pads` and `reset` hold on cycle `<cycle>` and every subsequent cycle until
+  either a later event arrives or the next frame boundary begins (where that
+  frame's `f` line takes over with its own `pads` and `reset`).
+- **Frame boundary order:** When a frame boundary and an event fall on the same
+  cycle (including cycle `0`), the frame boundary takes effect first (applying
+  the frame's `power` cycle if set, then setting active input from the frame's
+  `f` line), and then the event(s) at that cycle apply in file order.
+- **Same-cycle events:** Multiple events stamped with the same `<cycle>` apply
+  in file order before that cycle executes. The last event supplies the `pads`
+  and `reset` seen on that cycle; if any of them carries `p`, the console power
+  cycles before that cycle runs.
+- **Reset (`r`):** `r` asserts the console Reset line (`Input::reset = true`)
+  from cycle `<cycle>` until the next event (without `r`) or the next frame
+  boundary (whose `f` line lacks `r`), whichever comes first. Because
+  `Nes::cycle` triggers reset on the rising edge of `input.reset`, asserting `r`
+  for one cycle followed by an event without `r` on `<cycle> + 1` produces the
+  same 7-cycle CPU reset sequence (and PPU/APU/DMA reset) as holding it longer;
+  a subsequent event with `r` does not re-trigger reset unless an intervening
+  event or frame boundary first released it.
+- **Power (`p`):** `p` is an instantaneous action, not a held level. Immediately
+  before cycle `<cycle>` executes, the console is re-created via
+  `Nes::power_on` using the movie's `PowerOn` parameters; then cycle `<cycle>`
+  runs with the event's `pads` and `reset` (so `rp` power-cycles and asserts
+  Reset on the fresh machine). Monotonic host counters (total cycles, total
+  master clocks, and completed frame count) continue accumulating across the
+  power cycle.
+- **Events at or after the last frame:** For a movie with one or more `f` lines
+  (`N > 0`) run without `--frames` or `--cycles`, replay stops when frame
+  `N - 1` completes (at frame boundary `N`). Events stamped at or after the
+  cycle where frame `N` begins are not reached and are neither applied nor
+  re-emitted by `--record`. When `--frames` or `--cycles` extends the run past
+  frame `N - 1`, frame boundaries `k >= N` reset active input to empty
+  (`pads = [0, 0]`, `reset = false`, `power = false`) and events stamped in the
+  extended range fire normally.
+- **Pure-event movies (events with no `f` lines):** A movie with zero `f` lines
+  and one or more `e` lines starts with empty input (`pads = [0, 0]`,
+  `reset = false`) and changes input only on `e` lines; frame boundaries do not
+  reset it. Without `--frames` or `--cycles`, replay steps cycle by cycle
+  through the last event's `<cycle>` inclusive (`total_cycles == last + 1`).
+  With `--frames` or `--cycles`, replay stops at the requested limit. When
+  recording (`--record`) a pure-event movie, no `f` lines are emitted so
+  record-then-replay is the identity.
+- **Empty movies:** A movie with zero `f` lines and zero `e` lines executes
+  `0` cycles and `0` frames unless `--frames` or `--cycles` is given.
+
+## Replay support and refusals
+
+`ratnes run --movie` either replays a movie faithfully or exits non-zero with
+a single line on stderr naming the unsupported feature and its 1-based line
+number, before executing a single frame. `ratnes movie info` reports the same
+check as `replayable: yes` or `replayable: no (line N: REASON)`.
+
+**Replayed:**
+- Standard controllers on `port0`/`port1` (`gamepad`, or `none` when no button
+  is pressed on that port in any `f` or `e` line), with `port2 none`.
+- Frame lines (`f`) with `.`, `r`, `p`, or `rp` flags.
+- Cycle-stamped events (`e`) with `.`, `r`, `p`, or `rp` flags (see semantics
+  above). When no event falls within a frame (and no per-cycle host hook such
+  as `--cycles`, `--trace`, `--wav`, `--coverage`, or `--pc` is active),
+  `ratnes run` steps the frame with `Nes::run_frame`.
+- `PowerOn` parameters (`power-on.ram`, `power-on.alignment`,
+  `power-on.ane-magic`, `power-on.lxa-magic`, `power-on.unexpected-dmc-reload`).
+- ROM hash verification (`rom-sha256`, `rom-md5`) unless `--force` is passed.
+- Non-hardware metadata keys: `fm2-version`, `emu-version`, `guid`,
+  `rerecord-count`, `rom-filename`, `new-ppu`/`NewPPU`, `comment`, `subtitle`,
+  and FM2 `binary 0` (text mode).
+- Region (`region` header in `.rnm`, `palFlag`/`dendy` in `.fm2`), resolved as
+  described below.
+
+### Region precedence and refusals
+
+`ratnes run` and `ratnes pipe` determine the console region (and preserve it
+across every power cycle) from `--region`, the movie's `region` header, and the
+ROM header, in this order:
+
+1. **`--region ntsc|pal|dendy` on the command line** always wins, overriding
+   both the movie and the ROM header (settling any disagreement).
+2. **Without `--region`, when a movie is loaded:** the host checks whether the
+   ROM header *explicitly states* a single region:
+   - NES 2.0 (`rom.header.nes2 == true`): states a single region when byte 12
+     bits 1..0 are `0` (`ntsc`), `1` (`pal`), or `3` (`dendy`); value `2`
+     (multi-region) does **not** state one.
+   - iNES 1.0 (`rom.header.nes2 == false`): states `pal` only when the header is
+     clean (`(byte7 & 0x0C) == 0` and bytes 12–15 are all zero) and byte 9 bit 0
+     is `1`. Byte 9 bit 0 = `0` and dirty/archaic headers (e.g. `DiskDude!`) do
+     **not** state a region.
+   - If the ROM header does **not** state a region, the movie's region is used.
+   - If the ROM header states the **same** region as the movie, that region is
+     used.
+   - If the ROM header states a **different** region than the movie, replay is
+     refused before frame 0 with one line on stderr naming both:
+     `ratnes: movie region '<M>' does not match ROM header region '<H>'; pass --region to override`
+     (`--force` only overrides ROM hash mismatches, not region mismatches).
+3. **Without `--region` or a movie:** the parsed ROM header's region is used
+   (defaulting to `ntsc` for untagged/dirty iNES 1.0 and multi-region NES 2.0).
+
+`--record` always writes the region the console actually ran in. `ratnes info`
+continues to report what the ROM header says, and `ratnes movie info` continues
+to report the movie's own `region` header.
+
+**Refused (non-zero exit before frame 0):**
+- `fourscore 1` (four-player adapter).
+- `microphone 1` (Famicom controller 2 microphone).
+- `fds 1` / `FDS 1` (Famicom Disk System).
+- `savestate` header (movie starting from a savestate rather than power-on).
+- Non-standard devices on `port0` or `port1` (`zapper`, `powerpad`, `arkanoid`,
+  `other:<id>`).
+- Any expansion device on `port2` (`other:<id>`).
+- Any raw port frame (`fraw`, or FM2 frames parsed into `raw_ports`).
+- Extra command bits on any frame line (`+XX` / FM2 bits 2..7 such as FDS disk
+  insert `0x04`, FDS disk select `0x08`, VS coin `0x10`, on boards that lack
+  them).
+- Cycle events that press buttons on a port declared `none`.
+- A movie whose `region` disagrees with the single region explicitly stated by
+  a ROM header, unless `--region` is passed.
+- Any unknown header key preserved in `extras` (RNM `extra <key> [value]` or
+  unrecognized FM2 header keys such as `RAMInitOption` / `RAMInitSeed`), other
+  than `binary 0`.
+
 ## Full example
 
 ```text

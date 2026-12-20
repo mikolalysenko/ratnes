@@ -1,0 +1,453 @@
+-- Formal specification of the canonical little-endian 2C02 PPU savestate codec
+-- (`crates/ppu/src/state.rt`).
+--
+-- `save` writes every field of `Ppu`, `BgState`, and `SpriteState` (including
+-- `ppudata_read_cooldown` and `out_pipe`).
+-- `key` omits four fields that cannot affect future PPU execution:
+-- - `frame` and `vblanks` (monotonic counters never read by PPU logic)
+-- - `power_on_oam` and `power_on_palette` (copied once in `Ppu::power_on` and
+--   never read again, not even on reset)
+-- `latch_decay_dots` and `warmup_enabled` are kept in `key` because
+-- `tick_decay` and `reset` still read them.
+-- Format: docs/savestate-format.md
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.types use Dendy, Ntsc, Pal, Region
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.ppu.specs.Codec use
+    decode_bind, decode_bool, decode_u16, decode_u8, encode_bool, encode_u16, encode_u8
+from Rattle.ppu.types use
+    InvalidBool, InvalidEnumTag, InvalidValue, Ppu, RegionMismatch, Truncated,
+    background-BgState, sprites-SpriteState, state-PpuStateError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, ◌++◌, ◌∷◌, []
+from std.Path use ◌≡◌
+
+-- ---- PPU-local timing helper (kept independent of Lib.antt to avoid cycles) ----
+
+abbrev pub ppu_lines_for : Region → ℕ
+ppu_lines_for Ntsc = 262
+ppu_lines_for Pal = 312
+ppu_lines_for Dendy = 312
+
+-- ---- Error-specialized primitive decoders for `PpuStateError` ----
+
+abbrev pub ppu_get_u8 : List ℕ → Result (ℕ × List ℕ) state-PpuStateError
+ppu_get_u8 = decode_u8 Truncated
+
+abbrev pub ppu_get_bool : List ℕ → Result (Bool × List ℕ) state-PpuStateError
+ppu_get_bool = decode_bool Truncated InvalidBool
+
+abbrev pub ppu_get_u16 : List ℕ → Result (ℕ × List ℕ) state-PpuStateError
+ppu_get_u16 = decode_u16 Truncated
+
+abbrev pub encode_u64 : ℕ → List ℕ
+encode_u64 v = little_endian 8 v
+
+abbrev pub decode_u64 : List ℕ → Result (ℕ × List ℕ) state-PpuStateError
+decode_u64 (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ rest) =
+  Ok (of_little_endian [ b0, b1, b2, b3, b4, b5, b6, b7 ], rest)
+decode_u64 _ = Err Truncated
+
+abbrev pub decode_fixed_bytes : ℕ → List ℕ → Result (List ℕ × List ℕ) state-PpuStateError
+decode_fixed_bytes n bytes =
+  cond (ltb (length bytes) n)
+    (Err Truncated)
+    (Ok (take n bytes, drop n bytes))
+
+abbrev pub encode_bools : List Bool → List ℕ
+encode_bools [] = []
+encode_bools (b ∷ bs) = encode_bool b ++ encode_bools bs
+
+abbrev pub decode_bools : ℕ → List ℕ → Result (List Bool × List ℕ) state-PpuStateError
+decode_bools zero bytes = Ok ([], bytes)
+decode_bools (suc n) bytes =
+  decode_bind ppu_get_bool (λ b.
+  decode_bind (decode_bools n) λ bs rest.
+  Ok (b ∷ bs, rest)) bytes
+
+abbrev pub encode_u64s : List ℕ → List ℕ
+encode_u64s [] = []
+encode_u64s (v ∷ vs) = encode_u64 v ++ encode_u64s vs
+
+abbrev pub decode_u64s : ℕ → List ℕ → Result (List ℕ × List ℕ) state-PpuStateError
+decode_u64s zero bytes = Ok ([], bytes)
+decode_u64s (suc n) bytes =
+  decode_bind decode_u64 (λ v.
+  decode_bind (decode_u64s n) λ vs rest.
+  Ok (v ∷ vs, rest)) bytes
+
+abbrev pub AllLt : ℕ → List ℕ → Type 0
+AllLt _ [] = Unit
+AllLt bound (x ∷ xs) = (x < bound) × AllLt bound xs
+
+-- ---- Region tag codec ----
+
+abbrev pub encode_region_tag : Region → ℕ
+encode_region_tag Ntsc = 0
+encode_region_tag Pal = 1
+encode_region_tag Dendy = 2
+
+abbrev pub decode_region_tag : ℕ → Result Region state-PpuStateError
+decode_region_tag zero = Ok Ntsc
+decode_region_tag (suc zero) = Ok Pal
+decode_region_tag (suc (suc zero)) = Ok Dendy
+decode_region_tag (suc (suc (suc n))) = Err (InvalidEnumTag (suc (suc (suc n))))
+
+abbrev pub encode_region : Region → List ℕ
+encode_region r = encode_u8 (encode_region_tag r)
+
+abbrev pub decode_region : List ℕ → Result (Region × List ℕ) state-PpuStateError
+decode_region =
+  decode_bind ppu_get_u8 λ tag rest.
+  elim (decode_region_tag tag) [
+    Ok r ↦ Ok (r, rest)
+  | Err e ↦ Err e
+  ]
+
+-- ---- Validity predicates (matching every loader check and integer/array width) ----
+
+abbrev pub BgValid : background-BgState → Type 0
+BgValid bg =
+  (bg.latch_at ≤ 3)
+  × (bg.shift_pat_lo < 2 ^ 16)
+  × (bg.shift_pat_hi < 2 ^ 16)
+  × (bg.shift_at_lo < 2 ^ 16)
+  × (bg.shift_at_hi < 2 ^ 16)
+
+abbrev pub SprValid : sprites-SpriteState → Type 0
+SprValid spr =
+  (length spr.secondary_oam ≡ 32)
+  × (spr.oam2_addr ≤ 31)
+  × (spr.eval_copy_step ≤ 3)
+  × (spr.fetch_addr_lo < 2 ^ 16)
+  × (length spr.pat_lo ≡ 8)
+  × (length spr.pat_hi ≡ 8)
+  × (length spr.attr ≡ 8)
+  × (length spr.x ≡ 8)
+  × (length spr.is_zero ≡ 8)
+  × (length spr.active ≡ 8)
+
+abbrev pub PpuKeyValid : Ppu → Type 0
+PpuKeyValid p =
+  (p.scanline < ppu_lines_for p.region)
+  × (p.dot < 341)
+  × (length p.ciram ≡ 2048)
+  × (length p.oam ≡ 256)
+  × (length p.palette ≡ 32)
+  × (p.latch_decay_dots < 2 ^ 64)
+  × (p.mask_delay ≤ 2)
+  × (p.v_copy_delay ≤ 3)
+  × (p.v ≤ 32767)
+  × (p.t ≤ 32767)
+  × (p.fine_x ≤ 7)
+  × (p.ppudata_read_pending ≤ 6)
+  × (p.ppudata_read_cooldown ≤ 6)
+  × (length p.out_pipe ≡ 2)
+  × (get_or p.out_pipe 0 0 ≤ 31)
+  × (get_or p.out_pipe 1 0 ≤ 31)
+  × (length p.latch_age ≡ 8)
+  × AllLt (2 ^ 64) p.latch_age
+  × BgValid p.bg
+  × SprValid p.spr
+
+abbrev pub PpuValid : Ppu → Type 0
+PpuValid p =
+  PpuKeyValid p
+  × (p.frame < 2 ^ 64)
+  × (p.vblanks < 2 ^ 64)
+  × (length p.power_on_oam ≡ 256)
+  × (length p.power_on_palette ≡ 32)
+
+-- ---- Equivalence on every field covered by `key` ----
+
+abbrev pub KeyEq : Ppu → Ppu → Type 0
+KeyEq a b =
+  record b {
+    frame = a.frame;
+    vblanks = a.vblanks;
+    power_on_oam = a.power_on_oam;
+    power_on_palette = a.power_on_palette;
+  } ≡ a
+
+-- ---- Sub-struct encoders ----
+
+abbrev pub encode_bg : background-BgState → List ℕ
+encode_bg bg =
+  encode_u8 bg.latch_nt
+  ++ encode_u8 bg.latch_at
+  ++ encode_u8 bg.latch_lo
+  ++ encode_u8 bg.latch_hi
+  ++ encode_u16 bg.shift_pat_lo
+  ++ encode_u16 bg.shift_pat_hi
+  ++ encode_u16 bg.shift_at_lo
+  ++ encode_u16 bg.shift_at_hi
+
+abbrev pub encode_spr : sprites-SpriteState → List ℕ
+encode_spr spr =
+  spr.secondary_oam
+  ++ encode_u8 spr.oam2_addr
+  ++ encode_bool spr.oam2_overflow
+  ++ encode_u8 spr.eval_copy_step
+  ++ encode_bool spr.eval_oam1_overflow
+  ++ encode_bool spr.eval_oam2_full
+  ++ encode_bool spr.eval_done_mode
+  ++ encode_bool spr.sprite0_in_next
+  ++ encode_u8 spr.oam_read_latch
+  ++ encode_u8 spr.fetch_pat_lo
+  ++ encode_u8 spr.fetch_pat_hi
+  ++ encode_u16 spr.fetch_addr_lo
+  ++ spr.pat_lo
+  ++ spr.pat_hi
+  ++ spr.attr
+  ++ spr.x
+  ++ encode_bools spr.is_zero
+  ++ encode_bools spr.active
+  ++ encode_bool spr.counting_reset_pending
+
+abbrev pub encode_regs_and_flags : Ppu → List ℕ
+encode_regs_and_flags p =
+  encode_u8 p.ctrl
+  ++ encode_u8 p.mask
+  ++ encode_bool p.rendering_active
+  ++ encode_bool p.mask_next_active
+  ++ encode_u8 p.mask_delay
+  ++ encode_u8 p.v_copy_delay
+  ++ encode_u8 p.oam_addr
+  ++ encode_u16 p.v
+  ++ encode_u16 p.t
+  ++ encode_u8 p.fine_x
+  ++ encode_bool p.w
+  ++ encode_u8 p.read_buffer
+  ++ encode_u8 p.addr_latch
+  ++ encode_u8 p.bus_data
+  ++ encode_u8 p.ppudata_read_pending
+  ++ encode_u8 p.ppudata_read_cooldown
+  ++ encode_u8 (get_or p.out_pipe 0 0)
+  ++ encode_u8 (get_or p.out_pipe 1 0)
+  ++ encode_bool p.oam_corrupt_pending
+  ++ encode_u8 p.io_latch
+  ++ encode_u64s p.latch_age
+  ++ encode_bool p.vblank
+  ++ encode_bool p.sprite0_hit
+  ++ encode_bool p.sprite_overflow
+  ++ encode_bool p.sprite0_hit_pending
+  ++ encode_bool p.sprite_overflow_pending
+  ++ encode_bool p.suppress_vbl
+  ++ encode_bool p.suppress_nmi
+  ++ encode_bool p.odd_frame
+  ++ encode_bool p.odd_skip_latched
+  ++ encode_bool p.warming_up
+
+abbrev pub encode_common : Bool → Ppu → List ℕ
+encode_common include_full p =
+  encode_region p.region
+  ++ encode_u16 p.scanline
+  ++ encode_u16 p.dot
+  ++ cond include_full (encode_u64 p.frame ++ encode_u64 p.vblanks) []
+  ++ p.ciram
+  ++ p.oam
+  ++ p.palette
+  ++ encode_u64 p.latch_decay_dots
+  ++ cond include_full (p.power_on_oam ++ p.power_on_palette) []
+  ++ encode_bool p.warmup_enabled
+  ++ encode_regs_and_flags p
+  ++ encode_bg p.bg
+  ++ encode_spr p.spr
+
+abbrev pub encode_ppu : Ppu → List ℕ
+encode_ppu = encode_common true
+
+abbrev pub encode_key : Ppu → List ℕ
+encode_key = encode_common false
+
+-- ---- Sub-struct decoders ----
+
+abbrev pub decode_bg : List ℕ → Result (background-BgState × List ℕ) state-PpuStateError
+decode_bg =
+  decode_bind ppu_get_u8 λ latch_nt.
+  decode_bind ppu_get_u8 λ latch_at.
+  decode_bind ppu_get_u8 λ latch_lo.
+  decode_bind ppu_get_u8 λ latch_hi.
+  cond (ltb 3 latch_at)
+    (λ _. Err InvalidValue)
+    (decode_bind ppu_get_u16 λ shift_pat_lo.
+     decode_bind ppu_get_u16 λ shift_pat_hi.
+     decode_bind ppu_get_u16 λ shift_at_lo.
+     decode_bind ppu_get_u16 λ shift_at_hi rest.
+     Ok (record {
+       latch_nt = latch_nt; latch_at = latch_at; latch_lo = latch_lo; latch_hi = latch_hi;
+       shift_pat_lo = shift_pat_lo; shift_pat_hi = shift_pat_hi;
+       shift_at_lo = shift_at_lo; shift_at_hi = shift_at_hi;
+     }, rest))
+
+abbrev pub decode_spr : List ℕ → Result (sprites-SpriteState × List ℕ) state-PpuStateError
+decode_spr =
+  decode_bind (decode_fixed_bytes 32) λ secondary_oam.
+  decode_bind ppu_get_u8 λ oam2_addr.
+  decode_bind ppu_get_bool λ oam2_overflow.
+  decode_bind ppu_get_u8 λ eval_copy_step.
+  decode_bind ppu_get_bool λ eval_oam1_overflow.
+  decode_bind ppu_get_bool λ eval_oam2_full.
+  decode_bind ppu_get_bool λ eval_done_mode.
+  decode_bind ppu_get_bool λ sprite0_in_next.
+  decode_bind ppu_get_u8 λ oam_read_latch.
+  decode_bind ppu_get_u8 λ fetch_pat_lo.
+  decode_bind ppu_get_u8 λ fetch_pat_hi.
+  decode_bind ppu_get_u16 λ fetch_addr_lo.
+  cond (ltb 31 oam2_addr || ltb 3 eval_copy_step)
+    (λ _. Err InvalidValue)
+    (decode_bind (decode_fixed_bytes 8) λ pat_lo.
+     decode_bind (decode_fixed_bytes 8) λ pat_hi.
+     decode_bind (decode_fixed_bytes 8) λ attr.
+     decode_bind (decode_fixed_bytes 8) λ x.
+     decode_bind (decode_bools 8) λ is_zero.
+     decode_bind (decode_bools 8) λ active.
+     decode_bind ppu_get_bool λ counting_reset_pending rest.
+     Ok (record {
+       secondary_oam = secondary_oam; oam2_addr = oam2_addr; oam2_overflow = oam2_overflow;
+       eval_copy_step = eval_copy_step; eval_oam1_overflow = eval_oam1_overflow;
+       eval_oam2_full = eval_oam2_full; eval_done_mode = eval_done_mode;
+       sprite0_in_next = sprite0_in_next; oam_read_latch = oam_read_latch;
+       fetch_pat_lo = fetch_pat_lo; fetch_pat_hi = fetch_pat_hi; fetch_addr_lo = fetch_addr_lo;
+       pat_lo = pat_lo; pat_hi = pat_hi; attr = attr; x = x;
+       is_zero = is_zero; active = active; counting_reset_pending = counting_reset_pending;
+     }, rest))
+
+abbrev pub decode_regs_and_flags : Ppu → List ℕ → Result (Ppu × List ℕ) state-PpuStateError
+decode_regs_and_flags p =
+  decode_bind ppu_get_u8 λ ctrl.
+  decode_bind ppu_get_u8 λ mask.
+  decode_bind ppu_get_bool λ rendering_active.
+  decode_bind ppu_get_bool λ mask_next_active.
+  decode_bind ppu_get_u8 λ mask_delay.
+  decode_bind ppu_get_u8 λ v_copy_delay.
+  cond (ltb 2 mask_delay || ltb 3 v_copy_delay)
+    (λ _. Err InvalidValue)
+    (decode_bind ppu_get_u8 λ oam_addr.
+     decode_bind ppu_get_u16 λ v.
+     decode_bind ppu_get_u16 λ t.
+     decode_bind ppu_get_u8 λ fine_x.
+     cond (ltb 32767 v || ltb 32767 t || ltb 7 fine_x)
+       (λ _. Err InvalidValue)
+       (decode_bind ppu_get_bool λ w.
+        decode_bind ppu_get_u8 λ read_buffer.
+        decode_bind ppu_get_u8 λ addr_latch.
+        decode_bind ppu_get_u8 λ bus_data.
+        decode_bind ppu_get_u8 λ ppudata_read_pending.
+        decode_bind ppu_get_u8 λ ppudata_read_cooldown.
+        decode_bind ppu_get_u8 λ out_pipe0.
+        decode_bind ppu_get_u8 λ out_pipe1.
+        cond (ltb 6 ppudata_read_pending || ltb 6 ppudata_read_cooldown || ltb 31 out_pipe0 || ltb 31 out_pipe1)
+          (λ _. Err InvalidValue)
+          (decode_bind ppu_get_bool λ oam_corrupt_pending.
+           decode_bind ppu_get_u8 λ io_latch.
+           decode_bind (decode_u64s 8) λ latch_age.
+           decode_bind ppu_get_bool λ vblank.
+           decode_bind ppu_get_bool λ sprite0_hit.
+           decode_bind ppu_get_bool λ sprite_overflow.
+           decode_bind ppu_get_bool λ sprite0_hit_pending.
+           decode_bind ppu_get_bool λ sprite_overflow_pending.
+           decode_bind ppu_get_bool λ suppress_vbl.
+           decode_bind ppu_get_bool λ suppress_nmi.
+           decode_bind ppu_get_bool λ odd_frame.
+           decode_bind ppu_get_bool λ odd_skip_latched.
+           decode_bind ppu_get_bool λ warming_up rest.
+           Ok (record p {
+             ctrl = ctrl; mask = mask;
+             rendering_active = rendering_active; mask_next_active = mask_next_active;
+             mask_delay = mask_delay; v_copy_delay = v_copy_delay;
+             oam_addr = oam_addr; v = v; t = t; fine_x = fine_x; w = w;
+             read_buffer = read_buffer; addr_latch = addr_latch; bus_data = bus_data;
+             ppudata_read_pending = ppudata_read_pending;
+             ppudata_read_cooldown = ppudata_read_cooldown;
+             out_pipe = [ out_pipe0, out_pipe1 ];
+             oam_corrupt_pending = oam_corrupt_pending;
+             io_latch = io_latch; latch_age = latch_age;
+             vblank = vblank; sprite0_hit = sprite0_hit; sprite_overflow = sprite_overflow;
+             sprite0_hit_pending = sprite0_hit_pending; sprite_overflow_pending = sprite_overflow_pending;
+             suppress_vbl = suppress_vbl; suppress_nmi = suppress_nmi;
+             odd_frame = odd_frame; odd_skip_latched = odd_skip_latched; warming_up = warming_up;
+           }, rest))))
+
+abbrev pub decode_ppu : Region → List ℕ → Result (Ppu × List ℕ) state-PpuStateError
+decode_ppu expect_region =
+  decode_bind decode_region λ region.
+  cond (not (eqb (encode_region_tag region) (encode_region_tag expect_region)))
+    (λ _. Err RegionMismatch)
+    (decode_bind ppu_get_u16 λ scanline.
+     decode_bind ppu_get_u16 λ dot.
+     cond (ltb (ppu_lines_for region - 1) scanline || ltb 340 dot)
+       (λ _. Err InvalidValue)
+       (decode_bind decode_u64 λ frame.
+        decode_bind decode_u64 λ vblanks.
+        decode_bind (decode_fixed_bytes 2048) λ ciram.
+        decode_bind (decode_fixed_bytes 256) λ oam.
+        decode_bind (decode_fixed_bytes 32) λ palette.
+        decode_bind decode_u64 λ latch_decay_dots.
+        decode_bind (decode_fixed_bytes 256) λ power_on_oam.
+        decode_bind (decode_fixed_bytes 32) λ power_on_palette.
+        decode_bind ppu_get_bool λ warmup_enabled.
+        λ bytes.
+        let base : Ppu = record {
+          region = region; scanline = scanline; dot = dot;
+          frame = frame; vblanks = vblanks;
+          ciram = ciram; oam = oam; palette = palette;
+          latch_decay_dots = latch_decay_dots;
+          power_on_oam = power_on_oam; power_on_palette = power_on_palette;
+          warmup_enabled = warmup_enabled;
+          ctrl = 0; mask = 0; rendering_active = false; mask_next_active = false;
+          mask_delay = 0; v_copy_delay = 0; oam_addr = 0; v = 0; t = 0; fine_x = 0; w = false;
+          read_buffer = 0; addr_latch = 0; bus_data = 0;
+          ppudata_read_pending = 0; ppudata_read_cooldown = 0; out_pipe = [ 0, 0 ];
+          oam_corrupt_pending = false; io_latch = 0; latch_age = [];
+          vblank = false; sprite0_hit = false; sprite_overflow = false;
+          sprite0_hit_pending = false; sprite_overflow_pending = false;
+          suppress_vbl = false; suppress_nmi = false;
+          odd_frame = false; odd_skip_latched = false; warming_up = false;
+          bg = record {
+            latch_nt = 0; latch_at = 0; latch_lo = 0; latch_hi = 0;
+            shift_pat_lo = 0; shift_pat_hi = 0; shift_at_lo = 0; shift_at_hi = 0;
+          };
+          spr = record {
+            secondary_oam = []; oam2_addr = 0; oam2_overflow = false;
+            eval_copy_step = 0; eval_oam1_overflow = false; eval_oam2_full = false;
+            eval_done_mode = false; sprite0_in_next = false; oam_read_latch = 0;
+            fetch_pat_lo = 0; fetch_pat_hi = 0; fetch_addr_lo = 0;
+            pat_lo = []; pat_hi = []; attr = []; x = [];
+            is_zero = []; active = []; counting_reset_pending = false;
+          };
+        } in
+        decode_bind (decode_regs_and_flags base) (λ p1.
+        decode_bind decode_bg λ bg.
+        decode_bind decode_spr λ spr rest.
+        Ok (record p1 { bg = bg; spr = spr }, rest)) bytes))
+
+-- Decodes key bytes over a template supplying the 4 omitted fields
+-- (`frame`, `vblanks`, `power_on_oam`, `power_on_palette`).
+abbrev pub decode_key_into : Ppu → List ℕ → Result (Ppu × List ℕ) state-PpuStateError
+decode_key_into tmpl =
+  decode_bind decode_region λ region.
+  decode_bind ppu_get_u16 λ scanline.
+  decode_bind ppu_get_u16 λ dot.
+  cond (ltb (ppu_lines_for region - 1) scanline || ltb 340 dot)
+    (λ _. Err InvalidValue)
+    (decode_bind (decode_fixed_bytes 2048) λ ciram.
+     decode_bind (decode_fixed_bytes 256) λ oam.
+     decode_bind (decode_fixed_bytes 32) λ palette.
+     decode_bind decode_u64 λ latch_decay_dots.
+     decode_bind ppu_get_bool λ warmup_enabled.
+     λ bytes.
+     let base : Ppu = record tmpl {
+       region = region; scanline = scanline; dot = dot;
+       ciram = ciram; oam = oam; palette = palette;
+       latch_decay_dots = latch_decay_dots;
+       warmup_enabled = warmup_enabled;
+     } in
+     decode_bind (decode_regs_and_flags base) (λ p1.
+     decode_bind decode_bg λ bg.
+     decode_bind decode_spr λ spr rest.
+     Ok (record p1 { bg = bg; spr = spr }, rest)) bytes)

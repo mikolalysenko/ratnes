@@ -1,0 +1,83 @@
+-- A trace that satisfies the read/latch conditions admits a frame-held
+-- replay with the same RAM and vblank count at every frame boundary.
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.exact.crate.proofs.Ports use ports-agree
+from Rattle.exact.specs.Console use ConsoleBridge, Quiet, Reaches, Sound, Until
+from Rattle.exact.specs.Rules use Admitted, Classifies
+from Rattle.exact.specs.Sampling use
+    CycleWin, Fits, Pads, State, Timed, Twin, Wiring, advance, base, exchange, replace, run
+from Rattle.exact.types use Query, Row, Verdict, rules-Class as Class
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Output
+from RattleGenerated.Prelude use List, [], length, refl, ◌∷◌, ◌≡◌, ◌↔◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+same-ram : {s t : State} → Twin s t → s.0.ram ≡ t.0.ram
+same-ram eq = ap (λ u. u.0.ram) eq.0
+
+same-vblank : {s t : State} → Twin s t → s.0.counters.vblanks ≡ t.0.counters.vblanks
+same-vblank eq = ap (λ u. u.0.counters.vblanks) eq.0
+
+stop-together : {s t a b : State} → Twin s t → Twin a b → Quiet s.0 a.0 ↔ Quiet t.0 b.0
+stop-together {s} {t} {a} {b} before after =
+    let m = same-vblank {s = s} {t = t} before in
+    let n = same-vblank {s = a} {t = b} after in
+    (λ eq. sym m ∙ eq ∙ n, λ eq. m ∙ eq ∙ sym n)
+
+step : (h : CycleHooks) (w : Wiring h) (s t : State) (x : Pads) (held : ℕ) →
+    Twin s t → Fits (w.request (base s)) s.0.ports x held →
+    Twin (advance h s x) (advance h t (held, 0))
+step h w s t x held eq fits =
+    let b = w.request (base s) in
+    let a = exchange b s.0.ports x in
+    let r = exchange b t.0.ports (held, 0) in
+    let ok = ports-agree b s.0.ports t.0.ports x held eq.1 fits in
+    let rest : w.complete (base s) a.1 ≡ w.complete (base s) r.1 =
+        ap (w.complete (base s)) ok.1 in
+    let other : State → State = λ u.
+        let v = exchange (w.request u) t.0.ports (held, 0) in
+        replace (w.complete u v.1) v.0 in
+    let target = w.wired t (held, 0) ∙ ap other (sym eq.0) in
+    subst (Twin (advance h s x)) (sym target)
+        (subst (λ s'. Twin s' (other (base s))) (sym (w.wired s x)) (ap base rest, ok.0))
+
+-- Match all cycles up to and including the first change, carrying the
+-- masked relation across boundaries where OUT0 is still high.
+pub match-frame : (h : CycleHooks) (w : Wiring h) (s t : State) (held : ℕ) (xs : List Pads) →
+    Twin s t → Timed h w s held xs →
+    (n : ℕ) × (u : State) × Until h held n t.0 t.1 u.0 × Twin (run h s xs) u
+match-frame h w s t held [] eq bad = absurd bad
+match-frame h w s t held [ x ] eq one =
+    let t' = advance h t (held, 0) in
+    let post = step h w s t x held eq one.0 in
+    let both = stop-together {s = s} {t = t} {a = advance h s x} {b = t'} eq post in
+    (0, t', (λ still. one.1 (both.1 still), refl), post)
+match-frame h w s t held (x ∷ y ∷ ys) eq more =
+    let s' = advance h s x in
+    let t' = advance h t (held, 0) in
+    let post = step h w s t x held eq more.0 in
+    let both = stop-together {s = s} {t = t} {a = s'} {b = t'} eq post in
+    let rest = match-frame h w s' t' held (y ∷ ys) post more.2 in
+    (suc rest.0, rest.1, (both.0 more.1, rest.2), rest.3)
+
+pub match-win :
+    (h : CycleHooks) (w : Wiring h) (q : Query) (s t : State) (frames : List (List Pads)) →
+    Twin s t → CycleWin h w q s frames →
+    (path : List ℕ) × (length path ≡ length frames) × Reaches h q t.0 path
+match-win h w q s t [] eq win =
+    ([], refl, subst (λ ram. Classifies ram q.goals q.avoids Class.Win) (same-ram {s = s} {t = t} eq) win)
+match-win h w q s t (xs ∷ xss) eq win =
+    let frame = match-frame h w s t win.1.0 xs eq win.1.2 in
+    let rest = match-win h w q (run h s xs) frame.1 xss frame.3 win.2 in
+    let ok = subst (λ ram. Admitted ram q.avoids) (same-ram {s = s} {t = t} eq) win.0 in
+    (win.1.0 ∷ rest.0, ap suc rest.1, (ok, win.1.1, frame.1.0, (frame.0, t.1, frame.2), rest.2))
+
+pub sampled-lower-bound :
+    (q : Query) (s : State) (rows : List Row) →
+    Sound s.0 q rows Verdict.Exhausted →
+    (h : CycleHooks) → ConsoleBridge h q s.0 rows → (w : Wiring h) →
+    (frames : List (List Pads)) → length frames ≤ q.depth → ¬ CycleWin h w q s frames
+sampled-lower-bound q s rows sound h c w frames bound win =
+    let eq : Twin s s = (refl, (refl, refl, refl, refl, λ _. refl)) in
+    let path = match-win h w q s s frames eq win in
+    sound h c path.0 (omega only (bound, path.1)) path.2

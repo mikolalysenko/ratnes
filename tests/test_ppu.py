@@ -675,6 +675,36 @@ class PpuRenderingTests(unittest.TestCase):
         # Left clipping enabled for BG & sprites (mask = 0x18).
         self._compare_scene(nt0, nt1, pal, oam, ctrl=0x08, mask=0x18)
 
+    def test_eight_sprites_on_one_line_are_all_drawn(self):
+        # https://www.nesdev.org/wiki/PPU_sprite_evaluation ("Cycles 257-320: Sprite
+        # fetches (8 sprites total, 8 cycles per sprite)"): each of the eight sprites of
+        # a line is loaded from its own four bytes of secondary OAM. The eighth used to
+        # be loaded from its X byte alone, because the secondary-OAM address wraps from
+        # 31 to 0 on that sprite's last fetch step (issue #30).
+        nt0 = [0] * 1024
+        nt1 = [0] * 1024
+        pal = [
+            0x0F, 0x01, 0x11, 0x21,
+            0x0F, 0x06, 0x16, 0x26,
+            0x0F, 0x09, 0x19, 0x29,
+            0x0F, 0x0C, 0x1C, 0x2C,
+            0x0F, 0x15, 0x25, 0x35,
+            0x0F, 0x17, 0x27, 0x37,
+            0x0F, 0x19, 0x29, 0x39,
+            0x0F, 0x1B, 0x2B, 0x3B,
+        ]
+        oam = []
+        # Eight on lines 50..57. The eighth's X (120) is not one of those rows, so the
+        # old code dropped it.
+        for i in range(8):
+            oam.append((49, 2, i & 3, 8 + 16 * i))
+        # Eight on lines 101..108. The eighth's X (104) is one of those rows, so the old
+        # code kept it on some lines but took its palette, priority and flip from X.
+        for i in range(7):
+            oam.append((100, 2, 0x40 | (i & 3), 8 + 12 * i))
+        oam.append((100, 2, 0x03, 104))
+        self._compare_scene(nt0, nt1, pal, oam, ctrl=0x08, mask=0x18)
+
     def test_8x16_sprites(self):
         nt0 = [0] * 1024
         nt1 = [0] * 1024

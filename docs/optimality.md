@@ -21,12 +21,24 @@ not a fact about the game.
 | Choice | Default | Why it matters |
 |---|---|---|
 | Cartridge | The NROM image that TASVideos lists as `Super Mario Bros. (W) [!]` (the SHA-1 is in `tools/compare/corpus/smb_runs.json`) | Other revisions and regions are other games. |
-| Power-on RAM | All `$00` | The game's reset routine skips clearing the top of memory when it finds a signature byte and six valid score digits there. The top of memory holds the flag that enables choosing a world at the title screen. With RAM left undefined at power-on, "start in world 8" may be a legal run. (Read from the reset routine of the image; the consequence is believed, not yet measured.) |
-| Reset button | Never pressed, one power-on | A published, console-verified run ([TASVideos 6012M](https://tasvideos.org/6012M)) resets the console in the middle of frames to corrupt memory and execute data as code, and finishes sooner than any run that only uses the controllers. With Reset allowed the question is a different one. |
+| Power-on RAM | All `$00` | The game's reset routine skips clearing the top of memory when it finds a signature byte and six valid score digits there, and the top of memory holds the flags the title screen consults: with one byte set, B chooses the world; with another, A+Start begins in whatever world that byte names, on the very first press (measured, [docs/lift.md](lift.md)). Worse, a published console-verified run ([TASVideos 6012M](https://tasvideos.org/6012M)) starts this cartridge with RAM left over from another game and executes data as code; replayed here it meets the end condition in 17,577 frames on this clock ([docs/compare-ace.md](compare-ace.md)). It presses no button the theorem forbids. It is this row that excludes it. |
+| Reset button | Never pressed, one power-on | Reset keeps RAM, so with it the warm-start path of the reset routine is reachable and the row above stops meaning anything. With Reset allowed the question is a different one. |
 | Controllers | Both ports, any of the 256 button combinations at any time, including Left+Right | A standard pad cannot press opposite directions; the port can carry them. The game also polls the second controller. |
-| Clock start | The first frame in which Start is held on either controller | Waiting at the title screen is free, so the state of the game when Start is pressed (its random numbers, its timers) is chosen by the player. |
-| Clock end | The first frame at whose end `$0770 == 2` and `$075F == 7` | The mode the game enters when the axe in 8-4 is touched. |
+| Clock start | The first frame in which Start is held on either controller, on any CPU cycle of it, whether or not the program reads the port | Waiting at the title screen is free, so the state of the game when Start is pressed (its random numbers, its timers) is chosen by the player. Frames are the movie's own: frame 0 runs from power-on to the first vertical blank. |
+| Clock end | The first frame at whose end `$0770 == 2` and `$075F == 7`; both ends count (`end − start + 1`) | The mode the game enters when the axe in 8-4 is touched. The frame can end in the middle of an instruction; the test is on RAM as it is then. |
+| Region | NTSC | The PAL and Dendy tables are not pinned by any test, and one row is known wrong ([#27](https://github.com/mikolalysenko/ratnes/issues/27)). |
 | Other power-on parameters | Every value of `PowerOn` other than `ram` | The bound must hold on every console. |
+
+**`PowerOn` does not yet hold everything consoles differ on at power-on**, so today the
+last row covers fewer consoles than it reads. Missing from it: the PPU's vertical-blank
+and sprite-overflow flags (undefined on hardware, often set; clear here) and nametable
+RAM ([#30](https://github.com/mikolalysenko/ratnes/issues/30)), and the parity of the
+first CPU cycle against the APU ([#14](https://github.com/mikolalysenko/ratnes/issues/14)).
+The first of these cannot be assumed harmless: the usual reset idiom waits twice for
+vertical blank before using the PPU, and with the flag already set the first wait ends
+at once, a frame early. Whether that changes anything the clock measures in this game
+has not been examined. The proof of R1 also fixes these values for now. Each has to
+become a parameter that R1 quantifies over, or be shown not to change the bound.
 
 ## What the theorem trusts
 
@@ -43,7 +55,7 @@ about the console once, or is checked on every step of a certificate by a small 
 
 ## The reductions
 
-### 1. The lifted machine (proved once, about the console, for any NROM program)
+### 1. The lifted machine (to be proved once, about the NTSC console, for any NROM program)
 
 The console steps in master-clock cycles and has a PPU, an APU and a bus with decaying
 capacitance. A game does not see most of that. The lifted machine **L** has only:
@@ -53,12 +65,19 @@ capacitance. A game does not see most of that. The lifted machine **L** has only
   vertical blank flag may be set;
 - the controller ports' shift registers.
 
-It has three kinds of step:
+It is written down in `crates/lift/specs/Machine.antt`, which like the proof of R1 is on a
+branch that the hosted job checks and is not on the main branch yet.
+Besides the above its state holds an NMI edge latch and a one-instruction inhibit (the CPU
+polls for interrupts before the last cycle of an instruction), whether the sample channel has
+ever been started (after which stolen cycles make timing unknown), and a countdown that
+forbids two ticks closer together than a frame can be.
 
-- **instruction**: one official instruction, as `exec_instr` in `crates/cpu/specs` defines it.
-  A read of anything that is not RAM, ROM or a controller port returns an arbitrary value (an
-  oracle). A read of `$2002` also clears the flag. A write to `$4016` strobes the ports, which
-  latch the buttons held at that moment.
+It has four kinds of step:
+
+- **instruction**: one official instruction, as the CPU's specification defines it over a bus
+  whose reads may have side effects (`crates/cpu/specs/Bus.antt`). A read of anything that is
+  not RAM, ROM or a controller port returns an arbitrary value (an oracle). A read of `$2002`
+  also clears the flag. A write to `$4016` strobes the ports, which latch the buttons.
 - **tick**: a vertical blank begins; the flag becomes set. A frame of the console contains
   exactly one.
 - **NMI**: the line to the CPU is "enabled and flag set", and the CPU answers its rising edge:
@@ -66,17 +85,40 @@ It has three kinds of step:
   between two instructions, not before the instruction that follows the write that raised the
   line: push PC and P and jump through the vector. One tick can therefore cause a second NMI
   only if the program lowers and raises the enable bit while the flag is still set.
+- **IRQ**: only while the I flag is clear.
 
-**Theorem R1.** Every run of the console from power-on, with Reset never pressed, projects to a
-run of L with the same RAM at every instruction boundary and one tick per frame. (If the
-program executes an unofficial opcode, L stops; a certificate must show that this is not
-reachable.)
+**Theorem R1.** Every run of the NTSC console from power-on, with Reset never pressed and any
+input on both controllers on every CPU cycle, projects to a run of L with the same RAM at
+every instruction boundary and no more ticks than the console had frames, **or** reaches a
+state that fails a safety check. The check is part of the statement: the program counter and
+the instruction's bytes are in the cartridge's ROM, the I flag is set, the instruction is
+official and is not `BRK`, and it does not write `$4016` twice. A certificate must show that
+no reachable state fails it.
+
+R1 was first stated for every program that executes official opcodes, and a review found that
+false, with a concrete program each time: an NMI arriving during a `BRK` or an IRQ sequence
+takes over its pushes; `SEI` and `PLP` let through an IRQ that the new flag forbids; a strobe
+pulse one cycle long can fail to latch the controllers, depending on the parity of the cycle;
+an IRQ sequence consumed no time in L; `JSR` executed from the stack page overwrites its own
+operand. The safety check excludes every one of these instead of modelling it, and each
+exclusion is an obligation on the certificate, not an assumption about the game.
+
+Two further corrections came from the same review and from the proof itself. The frame count
+is taken at frame ends, which can fall inside an instruction: the bound on L is used through
+the run's prefix before the closing tick, which needs the end condition to be insensitive to
+stack writes (it is: two bytes outside the stack). And input may change on any cycle while
+the program reads the ports only at a few: that arbitrary input on both controllers reaches
+exactly the histories that one choice per latch or read reaches is proved
+(`crates/exact`, [docs/semantics-search.md](semantics-search.md)), under stated wiring
+hypotheses.
+
+R1 is proved in `crates/lift` by induction over CPU cycles from one record of seventeen
+named hypotheses, each about one component in that component's own terms. Until every field
+is discharged from the proved contracts of `crates/cpu`, `crates/ppu` and `crates/nes`, R1 is
+a conditional theorem and is to be cited as one.
 
 L is an over-approximation: it forgets when things happen inside a frame. That is sound for a
-lower bound and it is what makes the rest tractable. It needs, from the crates: the CPU's
-instruction theorem over a bus with oracle reads, NMI entry and the RDY stall
-(`crates/cpu`); when the PPU raises and lowers the NMI line (`crates/ppu`); the memory map,
-the ports and the DMA (`crates/nes`, proved).
+lower bound and it is what makes the rest tractable.
 
 ### 2. Counting frames in L
 
@@ -136,19 +178,67 @@ on its own: if a simplification is wrong, the certificate that uses it fails the
 | S6 | The route is a small graph: worlds and levels change only at level ends, warp pipes and the title screen | The certificate splits into one piece per level, joined at the frame rule. |
 | S7 | Only states still able to beat the record are expanded exactly | The exact part of the search is a corridor around the fastest runs, not the whole game. |
 
-S5 and S6 are the hard ones. A coarse member has to be closed under the abstract step, and
-with enemies unknown the game's code does not stay inside its tables. How much of the enemies'
-state a coarse member must keep is the open question, and it is settled by experiment with the
-tools below, not by argument.
+None of these is assumed: a certificate that leans on a false one fails its check. Measured
+against the game ([docs/lift.md](lift.md), [docs/lift-gap.md](lift-gap.md),
+[docs/lift-invariant.md](lift-invariant.md), [docs/smb-tricks.md](smb-tricks.md)), they stand
+as follows. Everything in this list is measurement, not proof.
+
+- **S1 holds only in part.** Some of what looks like picture and sound flows back into play:
+  the event-music state ends level-end sequences, one sprite byte is read back, and the
+  occupancy of the display buffer gates work. That buffer has no bound check on several
+  paths and overruns its end **in the published run itself**, twice, without consequence
+  there.
+- **S2 holds**, once the byte in which the game stores the buttons is treated bit by bit:
+  along the published run the 65,536 inputs have a median of 26 distinct effects on a step,
+  and the second controller matters only at the title screen.
+- **S3 needs restating.** The generator steps once per run of the handler, not per frame, and
+  not on the frames the game spends loading; waiting at the title screen reaches every one
+  of its 32,767 states at no cost on this clock.
+- **S4 holds except** at the end of the last level and at pipes within a level, which do not
+  wait for the 21-step timer; pause and loading freeze the timer. From Start to the first
+  step with control takes `150 + ((counter at Start − 7) mod 21)` steps, and the published
+  run presses Start on the last frame of the best phase.
+- **S5 is false as written.** A looping castle moves the screen back four pages; a stale
+  scroll amount moves it 3 pixels a step for 28 steps; the player's position can jump (a
+  vine with Left+Right held, wall ejection, whirlpools, platforms). Amortized versions
+  survive every attack so far: over any window of active play the screen advances at most
+  `floor((5k+1)/2)` pixels in `k` steps on land.
+- **S6 needs the wrong warps**: the game stores one pipe destination for the whole screen,
+  so the route graph has edges the level designers did not intend.
+- **S7 alone is not enough.** Exact breadth-first search from a state in the first level
+  exhausts 2 GiB within 6 to 12 steps even on a key projected to the bytes the game was seen
+  to read, and a corridor a few pixels wide around the record prunes almost nothing.
+
+Two things follow. First, the bound has to come from `h` as a **potential** (a per-level
+distance divided by a speed limit, rounded to the 21-step grid, plus fixed stretches), with
+search only where the potential is slack. The potential built from the facts above gave
+16,945 frames against the run's 17,826, the 881 between them sitting in accelerations from
+rest, rooms that do not scroll, two warp-zone turnarounds, a wait on a cannon and the last
+level's rooms. **That figure is withdrawn**: an attack on the lifted machine
+([lift-attack.md](lift-attack.md)) found two of those facts false. The screen can advance
+four pixels a step while the player stands still on a springboard, and its page counter
+wraps in a looping castle, so the screen's position is not a sound measure of progress as
+it stands. Second, **no invariant of the whole game exists in a domain that tracks each byte
+separately**: in three places (the display buffer, a staircase counter, a vine counter) and
+in a scan over the object slots, the game's own code stays in bounds only because of facts
+that relate several bytes. Each has to be proved harmless with a relational fact, or shown to
+be a real way to corrupt memory from the theorem's starting conditions. The attack settled
+two of the four: the display buffer and the slot scan **do** overflow from those starting
+conditions, so an invariant has to bound the damage instead of excluding it; the two
+counters were not driven out of range in any step.
 
 ## Tools
 
-- `tools/lift/`: the game as L runs it, generated from the image at run time: an exact
-  interpreter (one NMI handler per step) checked against the console's own RAM on every frame
-  of every published run, and an abstract interpreter with the search. C, not trusted.
-- `crates/lift/`: L, the abstract step and the checker, in Rattle, with R3.
+- `tools/lift/exact`, `tools/lift/gap`, `tools/lift/vsa`: the game as L runs it, generated
+  from the image at run time. An exact interpreter (one NMI handler per step) checked against
+  the console's own RAM on every step of twenty published runs; measurement and attack tools;
+  a value-set analysis with an independent certificate checker. C, not trusted.
+- `crates/exact`: exact search on the console itself with a checked verdict, and the proved
+  reduction of per-cycle input ([docs/semantics-search.md](semantics-search.md)).
+- `crates/lift`: L, the abstract step and the checker, in Rattle, with R1 and R3.
 - No disassembly, table or level of the game is in this repository, and no hand-written model
-  of its physics. Addresses of the game's variables appear only where a statement needs them.
+  of its physics. Addresses of the game's variables appear only where a statement or a
+  measurement needs them.
 
 ## Status
 
@@ -156,8 +246,12 @@ tools below, not by argument.
 |---|---|
 | Statement and defaults | This page; awaiting confirmation of the defaults |
 | Upper bound | 17,826 frames, by replaying the published run |
-| R1 | Not started; its prerequisites in `crates/cpu` and `crates/ppu` are in progress |
-| Exact lifted interpreter, checked against the console | Not started |
-| Abstract interpreter and search | Not started |
-| Checker and R3 | Not started |
-| Any lower bound | None |
+| Component contracts for R1 | On `main`, proved: the CPU's instruction theorem over a bus with side effects, its pins exact for every opcode, when it polls for interrupts and when an NMI takes over a vector, and a stalled run equal to its granted cycles; what changes RAM and what the CPU reads, on `Nes::cycle`; when the PPU's flag and NMI output change, that a tick moves the beam one dot, and the dots from the pre-render line to the next vertical blank. Not yet: a contract on the console's power-on, and the executable CPU's run while interrupt lines change |
+| R1 | Restated after review (above). The composition is proved by induction over CPU cycles from seventeen component hypotheses, including a frame that ends inside an instruction and the delayed controller strobe; a further theorem carries the bound to a console whose frame counter wraps at 2^64, under one more per-cycle contract on the executable (its core and output follow the model, its counter is the model's modulo 2^64). Checked on the hosted job, on a branch, not yet on `main`. A further layer builds the seventeen from fixed controller, line and timing relations and local hypotheses about each device. An independent review of the statement found one hypothesis false as first written (fixed) and the power-on predicate both too loose (no byte bounds) and too tight (it fixed the APU's parity and the open-bus bytes); the second is being reworked. No concrete safety check is defined yet: that is the certificate's part. No instance of the hypotheses for the executable console exists, so R1 is conditional |
+| L in Rattle | Specified, with its basic lemmas proved; interpreter, abstract step and checker in progress |
+| Exact lifted interpreter | Matches the console's RAM on every step of twenty runs (1,030,359 steps) |
+| Abstract interpreter | Certificates for the title screen from power-on and for the last room, checked by an independent C checker; no whole-game invariant yet (above) |
+| Potential | Withdrawn for now: 16,945 frames was what its candidate facts would give, and an attack found two of them false ([lift-attack.md](lift-attack.md)); to be restated and attacked again |
+| Exact search on the console | A pixel in the first level needs six frames over eight moves; the verdict is conditional on a hypothesis that also covers the producer's output, not only the console (#29); the checker is being rebuilt to replay every edge |
+| Attack on the lifted machine | 5.1×10⁸ steps from the start state with both controllers free: no faster input and no control-flow anomaly observed; two RAM-corrupting overflows are reachable. Observations, not proofs; the exact safety check was not among the detectors yet |
+| Any lower bound on the whole game | None |

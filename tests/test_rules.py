@@ -8,8 +8,14 @@ import re
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# The longest function allowed, in lines. AGENTS.md asks for about 60.
+# The longest function body allowed, in lines. AGENTS.md asks for about 60.
+# The clauses of a contract (`requires`, `ensures`) stand between the signature
+# and the body and are not counted: they are specification, and counting them
+# only invites joining them into lines nobody can read.
 LONGEST = 100
+# The longest source line allowed, in characters. Three lines of contract are
+# wider than 200 today (the widest is 280); this number only ever goes down.
+WIDEST = 300
 
 # What the machine's crates may not mention, and why.
 FORBIDDEN = [
@@ -38,16 +44,24 @@ def code_lines(path):
 
 
 def functions(path):
-    """(name, first line, length) of each function, by indentation."""
+    """(name, first line, length of the body) of each function, by indentation.
+
+    A function with a contract opens its body with a brace alone on a line at
+    the function's indentation; the body is counted from there. One without
+    has the brace on its signature and is counted from the signature.
+    """
     lines = list(code_lines(path))
     for index, (number, line) in enumerate(lines):
         match = re.match(r"^(\s*)(pub(\([a-z]+\))? )?(const )?fn (\w+)", line)
         if not match:
             continue
         indent = match.group(1)
+        start = number
         for later, text in lines[index:]:
+            if text == indent + "{":
+                start = later
             if text == indent + "}":
-                yield match.group(5), number, later - number + 1
+                yield match.group(5), number, later - start + 1
                 break
 
 
@@ -55,6 +69,7 @@ def functions(path):
 # functions each may still exempt with `#[partial]`. A number here only ever
 # goes down; a crate is added when its proof is merged. See docs/proving.md.
 PROVED_TOTAL = {"cpu": 0, "apu": 0, "cart": 0, "movie": 0, "ppu": 0, "nes": 0, "search": 0}
+PROVED_TOTAL["exact"] = 0
 
 
 class Rules(unittest.TestCase):
@@ -99,6 +114,14 @@ class Rules(unittest.TestCase):
                 for name, number, length in functions(path):
                     with self.subTest(path=os.path.relpath(path, ROOT), function=name, line=number):
                         self.assertLessEqual(length, LONGEST)
+
+    def test_lines_are_not_too_wide(self):
+        for top in ("crates", "src", "tools"):
+            for path in sources(top):
+                with open(path, encoding="utf-8") as source:
+                    for number, line in enumerate(source, 1):
+                        with self.subTest(path=os.path.relpath(path, ROOT), line=number):
+                            self.assertLessEqual(len(line.rstrip("\n")), WIDEST)
 
     def test_no_rom_images_are_tracked(self):
         for folder, _, names in os.walk(ROOT):
