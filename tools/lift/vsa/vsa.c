@@ -25,8 +25,11 @@
 
 #define MAX_CALL_DEPTH 16
 
+/* Keys below are hashed and compared bytewise (hash_bytes, memcmp), so they must
+ * have no implicit padding: padding bytes are indeterminate and differ by compiler. */
 typedef struct {
     uint8_t  depth;
+    uint8_t  pad0;                  /* explicit, always zero */
     uint16_t stack[MAX_CALL_DEPTH]; /* caller return PCs */
     int16_t  tags[MAX_CALL_DEPTH];  /* caller local specialization tag */
 } CallCtx;
@@ -222,10 +225,17 @@ typedef struct {
 /* Tracks how many spec_x variants exist for a base (pc, ctx_id, part_id, spec_local). */
 typedef struct {
     uint16_t pc;
+    uint16_t pad0;       /* explicit, always zero: see the note on keys above */
     uint32_t ctx_id;
     uint32_t part_id;
     int16_t  spec_local;
+    uint16_t pad1;       /* explicit, always zero */
 } BaseKey;
+
+_Static_assert(sizeof(CallCtx) == 2 + 4 * MAX_CALL_DEPTH, "CallCtx has implicit padding");
+_Static_assert(sizeof(PartKey) == MAX_PART_BYTES + 2, "PartKey has implicit padding");
+_Static_assert(sizeof(NodeKey) == 16, "NodeKey has implicit padding");
+_Static_assert(sizeof(BaseKey) == 16, "BaseKey has implicit padding");
 
 typedef struct {
     BaseKey  key;
@@ -702,7 +712,7 @@ static void join_into_node(Analyser *an, uint16_t pc, uint32_t ctx_id,
 
     int16_t sx = -1;
     if (!is_idle_target && an->max_spec_x > 0) {
-        BaseKey bk = { pc, ctx_id, part_id, sloc };
+        BaseKey bk = { .pc = pc, .ctx_id = ctx_id, .part_id = part_id, .spec_local = sloc };
         SpecEntry *se = get_spec_entry(an, bk);
         uint8_t xc;
         if (!se->collapsed && val_is_const(st->x, &xc)) {
@@ -1568,7 +1578,7 @@ static int32_t lookup_target_node_ro(const Analyser *an, uint16_t pc, uint32_t c
     }
     int16_t sx = -1;
     if (!is_idle_target && an->max_spec_x > 0) {
-        BaseKey bk = { pc, ctx_id, part_id, sloc };
+        BaseKey bk = { .pc = pc, .ctx_id = ctx_id, .part_id = part_id, .spec_local = sloc };
         int32_t sei = find_spec_entry_ro(an, bk);
         uint8_t xc;
         if (sei >= 0 && !an->specs[sei].collapsed && val_is_const(st->x, &xc)) {

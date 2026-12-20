@@ -1,5 +1,6 @@
 CC ?= cc
-CFLAGS ?= -O3 -Wall -Wextra -std=c11
+# gnu11, not c11: bfs.c uses clock_gettime, which strict C11 hides on glibc.
+CFLAGS ?= -O3 -Wall -Wextra -std=gnu11
 LDFLAGS ?= -lz -pthread
 OUT ?= .
 
