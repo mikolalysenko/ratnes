@@ -484,6 +484,16 @@ class CycleTests(unittest.TestCase):
         self.assertEqual((r["start"], r["billed"], r["ram[0]"]), ("5", "5", "5"))
         self.check(game, (0, 5, 1, 1), cert=affine_cert(5, bound=6), fail=(2, "Certificate"))
 
+    def test_power_on_palette(self):
+        zero = self.header + "power-on.palette zero\n"
+        preset = self.header + "power-on.palette blargg-nes\n"
+        self.check(self.both, header=zero)
+        self.check(self.both, header=preset, fail=(1, "Profile"))
+        self.rom.write_bytes(gated_game())
+        game = self.wait * 5 + "f . ....T... ........\n" * 2
+        self.check(game, (0, 2, 1, 1), cert=gated_cert(), header=zero)
+        self.check(game, (0, 2, 1, 1), cert=gated_cert(), header=preset, fail=(1, "Profile"))
+
     def test_reject_commands_and_wrong_movie(self):
         for flag in ("r", "p", "rp"):
             for cmd in (f"f {flag} ........ ........\n", f"e 11 {flag} ........ ........\n"):

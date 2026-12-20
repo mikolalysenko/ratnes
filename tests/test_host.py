@@ -1586,6 +1586,170 @@ class PictureMatrix(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn(b"unknown --power-on-palette", bad.stderr)
 
+    def test_power_on_palette_movie_pipe_search(self):
+        import subprocess
+        from harness import RATNES
+
+        # Reads all 32 bytes of $3F00-$3F1F via $2007 into $0000-$001F after warm-up.
+        code = bytearray()
+        code.extend((0x78, 0xD8))        # SEI; CLD
+        code.extend((0x2C, 0x02, 0x20))  # BIT $2002
+        wait_vbl(code)
+        wait_vbl(code)
+        code.extend((0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20))
+        set_ppu_addr(code, 0x3F00)
+        code.extend((0xA2, 0x00))
+        loop = 0x8000 + len(code)
+        code.extend((0xAD, 0x07, 0x20))
+        code.extend((0x95, 0x00))
+        code.append(0xE8)
+        code.extend((0xE0, 0x20))
+        rel = loop - (0x8000 + len(code) + 2)
+        code.extend((0xD0, rel & 0xFF))
+        spin(code)
+        rom_bytes = make_rom(code)
+
+        blargg_table = [
+            0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D,
+            0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+            0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14,
+            0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+        ]
+        blargg_hex = "".join(f"{b:02X}" for b in blargg_table)
+        zero_hex = "00" * 32
+        peek_arg = ",".join(f"{i:04X}" for i in range(32))
+
+        def read_peeks(stdout):
+            return [
+                int(line.split("=")[1], 16)
+                for line in stdout.decode().splitlines()
+                if line.startswith("peek ")
+            ]
+
+        def pipe_peeks(stdout):
+            lines = [
+                line.decode() for line in stdout.splitlines()
+                if line.startswith(b"ok peek ")
+            ]
+            return [line.split()[-1] for line in lines]
+
+        with tempfile.TemporaryDirectory() as td:
+            rom_path = os.path.join(td, "pal_read.nes")
+            with open(rom_path, "wb") as out:
+                out.write(rom_bytes)
+
+            # 1. `.rnm` record, info, replay without flag, CLI override, default omits key.
+            rec_blargg = os.path.join(td, "rec_blargg.rnm")
+            rec_zero = os.path.join(td, "rec_zero.rnm")
+            r = ratnes("run", rom_path, "--frames", 5, "--power-on-palette", "blargg-nes", "--record", rec_blargg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(rec_blargg, "r", encoding="utf-8") as src:
+                self.assertIn("power-on.palette blargg-nes\n", src.read())
+            info = parse_kv(ratnes("movie", "info", rec_blargg).stdout)
+            self.assertEqual(info["power-on.palette"], "blargg-nes")
+
+            r_zero = ratnes("run", rom_path, "--frames", 5, "--record", rec_zero)
+            self.assertEqual(r_zero.returncode, 0, r_zero.stderr)
+            with open(rec_zero, "r", encoding="utf-8") as src:
+                self.assertNotIn("power-on.palette", src.read())
+            self.assertEqual(parse_kv(ratnes("movie", "info", rec_zero).stdout)["power-on.palette"], "zero")
+
+            replay = ratnes("run", rom_path, "--movie", rec_blargg, "--peek", peek_arg)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertEqual(read_peeks(replay.stdout), blargg_table)
+
+            override = ratnes("run", rom_path, "--movie", rec_blargg, "--power-on-palette", "zero", "--peek", peek_arg)
+            self.assertEqual(override.returncode, 0, override.stderr)
+            self.assertEqual(read_peeks(override.stdout), [0] * 32)
+
+            bad_val = os.path.join(td, "bad_val.rnm")
+            with open(bad_val, "wb") as out:
+                out.write(make_rnm(rom_bytes, ["f . ........ -"], extra_headers=["power-on.palette bogus"]))
+            self.assertNotEqual(ratnes("movie", "info", bad_val).returncode, 0)
+
+            dup_key = os.path.join(td, "dup_key.rnm")
+            with open(dup_key, "wb") as out:
+                out.write(make_rnm(rom_bytes, ["f . ........ -"], extra_headers=[
+                    "power-on.palette blargg-nes", "power-on.palette zero",
+                ]))
+            self.assertNotEqual(ratnes("movie", "info", dup_key).returncode, 0)
+
+            # 2. `ratnes pipe`: CLI preset, power cycle persistence, --record, movie replay, override, unknown.
+            pipe_pwr = os.path.join(td, "pipe_pwr.rnm")
+            with open(pipe_pwr, "wb") as out:
+                out.write(make_rnm(rom_bytes, [
+                    "f . ........ -", "f . ........ -", "f . ........ -", "f . ........ -",
+                    "f p ........ -",
+                    "f . ........ -", "f . ........ -", "f . ........ -", "f . ........ -",
+                ]))
+            pipe_rec = os.path.join(td, "pipe_rec.rnm")
+            pipe_in = b"step_movie\n" * 4 + b"peek 0000 32\n" + b"step_movie\n" * 5 + b"peek 0000 32\nquit\n"
+            p = subprocess.run(
+                [RATNES, "pipe", rom_path, "--power-on-palette", "blargg-nes", "--movie", pipe_pwr, "--record", pipe_rec],
+                input=pipe_in,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(pipe_peeks(p.stdout), [blargg_hex, blargg_hex])
+            self.assertEqual(parse_kv(ratnes("movie", "info", pipe_rec).stdout)["power-on.palette"], "blargg-nes")
+
+            p_mov = subprocess.run(
+                [RATNES, "pipe", rom_path, "--movie", pipe_rec],
+                input=b"step_movie\n" * 4 + b"peek 0000 32\nquit\n",
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(p_mov.returncode, 0, p_mov.stderr)
+            self.assertEqual(pipe_peeks(p_mov.stdout), [blargg_hex])
+
+            p_ovr = subprocess.run(
+                [RATNES, "pipe", rom_path, "--movie", pipe_rec, "--power-on-palette", "zero"],
+                input=b"step_movie\n" * 4 + b"peek 0000 32\nquit\n",
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(p_ovr.returncode, 0, p_ovr.stderr)
+            self.assertEqual(pipe_peeks(p_ovr.stdout), [zero_hex])
+
+            bad_pipe = ratnes("pipe", rom_path, "--power-on-palette", "bogus")
+            self.assertNotEqual(bad_pipe.returncode, 0)
+            self.assertIn(b"unknown --power-on-palette", bad_pipe.stderr)
+
+            # 3. `ratnes search`: CLI preset + --write-movie, start-movie carries key, override, unknown.
+            search_out = os.path.join(td, "search_out.rnm")
+            s_cli = ratnes(
+                "search", rom_path, "--start-movie", rec_zero, "--start-frames", 5,
+                "--power-on-palette", "blargg-nes", "--buttons", "-", "--max-depth", 0,
+                "--goal", "eq:0000:09", "--write-movie", search_out,
+            )
+            self.assertEqual(s_cli.returncode, 0, s_cli.stderr + s_cli.stdout)
+            self.assertIn(b"found depth 0 moves\n", s_cli.stdout)
+            self.assertEqual(parse_kv(ratnes("movie", "info", search_out).stdout)["power-on.palette"], "blargg-nes")
+
+            s_mov = ratnes(
+                "search", rom_path, "--start-movie", search_out, "--start-frames", 5,
+                "--buttons", "-", "--max-depth", 0, "--goal", "eq:0000:09",
+            )
+            self.assertEqual(s_mov.returncode, 0, s_mov.stderr + s_mov.stdout)
+            self.assertIn(b"found depth 0 moves\n", s_mov.stdout)
+
+            s_ovr = ratnes(
+                "search", rom_path, "--start-movie", search_out, "--start-frames", 5,
+                "--power-on-palette", "zero", "--buttons", "-", "--max-depth", 0,
+                "--goal", "eq:0000:09",
+            )
+            self.assertEqual(s_ovr.returncode, 1, s_ovr.stderr + s_ovr.stdout)
+            self.assertIn(b"none within depth 0", s_ovr.stdout)
+
+            bad_search = ratnes(
+                "search", rom_path, "--start-movie", rec_zero, "--start-frames", 5,
+                "--power-on-palette", "bogus", "--buttons", "-", "--max-depth", 0,
+                "--goal", "eq:0000:00",
+            )
+            self.assertNotEqual(bad_search.returncode, 0)
+            self.assertIn(b"unknown --power-on-palette", bad_search.stderr)
+
 
 class ScreenList(unittest.TestCase):
     def test_screen_file_accounts_for_every_unjudged_rom(self):

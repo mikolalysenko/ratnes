@@ -1393,8 +1393,10 @@ liftcheck bracket ROM CERT MOVIE.rnm ADDR VALUE ADDR VALUE --cycles
 
 Here the movie header selects alignment, both unstable instruction
 constants and the DMC reload setting. The region must be NTSC,
-internal CPU RAM must start filled with zeros and the initial
-machine must come from power-on. The checker rejects resets, a
+internal CPU RAM and PPU palette RAM must start filled with zeros,
+and the initial machine must come from power-on. Both commands
+accept an absent palette key or `power-on.palette zero`. They reject
+`power-on.palette blargg-nes`. The checker also rejects resets, a
 second power-on and extra command bits, even after an early win.
 The usual checks on peripheral support, header extensions and
 optional ROM identifiers also apply. The CLI reports
