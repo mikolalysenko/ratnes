@@ -239,6 +239,18 @@ class LiftGapSyntheticTest(unittest.TestCase):
                 "-o", cls.bin_path,
             ]
         )
+        cls.checker_path = os.path.join(cls.tmpdir, "lift_abs_check")
+        subprocess.check_call(
+            [
+                "cc", "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", "-std=c11",
+                "-I", os.path.join(ROOT, "tools", "lift", "abs"),
+                os.path.join(ROOT, "tools", "lift", "abs", "cert_check.c"),
+                os.path.join(ROOT, "tools", "lift", "abs", "rom.c"),
+                os.path.join(ROOT, "tools", "lift", "abs", "step.c"),
+                "-pthread",
+                "-o", cls.checker_path,
+            ]
+        )
         rom_bytes, cls.labels = _build_synthetic_rom()
         cls.rom_path = os.path.join(cls.tmpdir, "synth.nes")
         with open(cls.rom_path, "wb") as f:
@@ -739,12 +751,14 @@ class LiftGapSyntheticTest(unittest.TestCase):
         )
         self.assertIn("constancy_viols=0", m0_out)
         self.assertIn("step_viols=0", m0_out)
+        cert_path = os.path.join(self.tmpdir, "synth_psi0.cert")
         close0_out = subprocess.check_output(
             [
                 self.bin_path, "abs-close", self.rom_path,
                 "--members", m0_path,
                 "--phi", psi0_path,
-                "--widen-rounds", "4",
+                "--widen-rounds", "6",
+                "--export-cert", cert_path,
                 "--threads", "2",
             ],
             text=True,
@@ -754,6 +768,70 @@ class LiftGapSyntheticTest(unittest.TestCase):
         self.assertIn("escape=0", close0_out)
         self.assertIn("giveup=0", close0_out)
         self.assertIn("unsafe=0", close0_out)
+        self.assertIn("EXPORT_CERT:", close0_out)
+
+        # 6) Independently check the cyclic potential certificate via tools/lift/abs's lift_abs_check
+        chk_out = subprocess.check_output(
+            [self.checker_path, "--rom", self.rom_path, "--cert", cert_path, "--threads", "1"],
+            text=True,
+        )
+        self.assertIn("CERT_OK", chk_out)
+        self.assertIn("bound=3", chk_out)
+        self.assertIn("unsafes=0", chk_out)
+        self.assertIn("giveups=0", chk_out)
+
+        # 7) Verify --refine-key and sharded --start-idx/--end-idx abs-close
+        ref_path = os.path.join(self.tmpdir, "refine.txt")
+        with open(ref_path, "w") as f:
+            f.write("Mode1 0011:FF\n")
+        m0_ref = os.path.join(self.tmpdir, "synth_m0_ref.txt")
+        ref_out = subprocess.check_output(
+            [
+                self.bin_path, "members", self.rom_path,
+                "--phi", psi0_path,
+                "--refine-key", ref_path,
+                "--pads", pads_dir,
+                "--out", m0_ref,
+                "--seed-stride", "1",
+                "--all256", "25",
+                "--beam-starts", "5",
+                "--beam-width", "6",
+                "--beam-horizon", "6",
+                "--walks", "200",
+                "--walk-len", "32",
+            ],
+            text=True,
+        )
+        self.assertIn("constancy_viols=0", ref_out)
+        self.assertIn("step_viols=0", ref_out)
+        # Splitting Mode1 on the 5-step counter ($0011) increases class count from 5 to >= 9
+        with open(m0_ref) as f:
+            ref_rows = [ln for ln in f if ln.startswith("id=")]
+        self.assertGreaterEqual(len(ref_rows), 9)
+
+        mid = len(ref_rows) // 2
+        s0 = subprocess.check_output(
+            [
+                self.bin_path, "abs-close", self.rom_path,
+                "--members", m0_ref, "--phi", psi0_path, "--refine-key", ref_path,
+                "--start-idx", "0", "--end-idx", str(mid), "--threads", "1",
+            ],
+            text=True,
+        )
+        s1 = subprocess.check_output(
+            [
+                self.bin_path, "abs-close", self.rom_path,
+                "--members", m0_ref, "--phi", psi0_path, "--refine-key", ref_path,
+                "--start-idx", str(mid), "--end-idx", str(len(ref_rows)), "--threads", "1",
+            ],
+            text=True,
+        )
+        self.assertIn(f"range=0..{mid}", s0)
+        self.assertIn(f"range={mid}..{len(ref_rows)}", s1)
+        self.assertIn("giveup=0", s0)
+        self.assertIn("giveup=0", s1)
+        self.assertIn("unsafe=0", s0)
+        self.assertIn("unsafe=0", s1)
 
 
 if __name__ == "__main__":
