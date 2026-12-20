@@ -1,0 +1,697 @@
+//! `ratnes serve ROM [--region ntsc|pal|dendy] [--movie-out FILE]`:
+//! framed binary protocol over stdin/stdout (docs/serve.md).
+//!
+//! Host-side presentation bridge only: frames call `Nes::run_frame`, savestate
+//! slots use the existing `Nes::save`/`Nes::restore` codec, and `--movie-out`
+//! writes a native `.rnm` recording on clean exit.
+#![dialect(Rust)]
+
+use cart::{CartError, Region};
+use movie::{ExpansionDevice, Frame, Movie, PortDevice};
+use nes::{Input, Nes, Output, PowerOn, RamInit, StateError};
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+const MAGIC_0: u8 = b'R';
+const MAGIC_1: u8 = b'N';
+const MAGIC_2: u8 = b'S';
+const MAGIC_3: u8 = b'V';
+const PROTOCOL_VERSION: u8 = 1;
+const HEADER_LEN: usize = 16;
+
+const FRAME_WIDTH: u32 = 256;
+const FRAME_HEIGHT: u32 = 240;
+const PIXEL_COUNT: usize = 61_440;
+const VIDEO_BYTES: usize = PIXEL_COUNT * 2;
+const SAMPLE_RATE: u32 = 48_000;
+const SLOT_COUNT: usize = 4;
+const MAX_REQ_PAYLOAD: u32 = 1024;
+
+const MSG_STEP: u8 = 0x01;
+const MSG_SAVE: u8 = 0x02;
+const MSG_LOAD: u8 = 0x03;
+const MSG_QUIT: u8 = 0x04;
+
+const MSG_HELLO: u8 = 0x80;
+const MSG_FRAME: u8 = 0x81;
+const MSG_ACK: u8 = 0x82;
+const MSG_ERROR: u8 = 0xFF;
+
+const ERR_BAD_HEADER: u16 = 1;
+const ERR_UNKNOWN_TYPE: u16 = 2;
+const ERR_BAD_PAYLOAD: u16 = 3;
+const ERR_EMPTY_SLOT: u16 = 4;
+const ERR_SAVESTATE: u16 = 5;
+const ERR_POWER_CYCLE: u16 = 6;
+const ERR_MOVIE_WRITE: u16 = 7;
+
+struct Options {
+    rom: String,
+    region: Option<String>,
+    movie_out: Option<String>,
+}
+
+struct Slot {
+    bytes: Vec<u8>,
+    frame_index: u64,
+    total_cycles: u64,
+    recorded_len: usize,
+}
+
+struct Session {
+    nes: Nes,
+    out: Output,
+    image: Vec<u8>,
+    region: Region,
+    power_on: PowerOn,
+    resampler: crate::wav::Resampler,
+    slots: Vec<Option<Slot>>,
+    movie_out: Option<String>,
+    recorded: Vec<Frame>,
+    frame_index: u64,
+    total_cycles: u64,
+    quit: bool,
+    exit_ok: bool,
+}
+
+enum NextHeader {
+    Eof,
+    Truncated,
+    BadMagic([u8; 4]),
+    Ok([u8; HEADER_LEN]),
+}
+
+/// `args` is what follows `serve` on the command line.
+pub fn command(args: &[String]) -> ExitCode {
+    let options = match parse_args(args) {
+        Some(opts) => opts,
+        None => {
+            crate::say("usage: ratnes serve ROM [--region ntsc|pal|dendy] [--movie-out FILE.rnm]\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(ref path) = options.movie_out {
+        if !path.ends_with(".rnm") {
+            crate::say("ratnes: --movie-out expects a .rnm path\n");
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut session = match init_session(&options) {
+        Some(s) => s,
+        None => return ExitCode::FAILURE,
+    };
+    run_loop(&mut session)
+}
+
+fn parse_args(args: &[String]) -> Option<Options> {
+    let mut opts = Options { rom: String::new(), region: None, movie_out: None };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--region" || arg == "--movie-out" {
+            i += 1;
+            if i >= args.len() {
+                return None;
+            }
+            if arg == "--region" {
+                opts.region = Some(args[i].clone());
+            } else {
+                opts.movie_out = Some(args[i].clone());
+            }
+        } else if opts.rom.is_empty() && !arg.starts_with("--") {
+            opts.rom = arg.clone();
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if opts.rom.is_empty() { None } else { Some(opts) }
+}
+
+fn init_session(options: &Options) -> Option<Session> {
+    let image = match std::fs::read(&options.rom) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read the ROM image\n");
+            return None;
+        }
+    };
+    let rom = match cart::parse(&image) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::say("ratnes: not a ROM image that ratnes can read\n");
+            return None;
+        }
+    };
+    let region_override = match crate::run::parse_region_arg(options.region.as_deref()) {
+        Ok(r) => r,
+        Err(()) => return None,
+    };
+    let effective_region = match crate::run::resolve_region(region_override, None, &image, &rom) {
+        Ok(r) => r,
+        Err(()) => return None,
+    };
+    let power_on = PowerOn::default();
+    let mut rom = rom;
+    rom.header.region = effective_region;
+    let nes = match Nes::power_on(rom, power_on) {
+        Ok(n) => n,
+        Err(CartError::UnsupportedMapper(_)) => {
+            crate::say("ratnes: this cartridge board is not supported yet\n");
+            return None;
+        }
+    };
+    let timing = nes::clock::timing(nes.region);
+    let resampler = crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div);
+    let mut out = Output::new();
+    out.want_audio = true;
+    let mut slots: Vec<Option<Slot>> = Vec::with_capacity(SLOT_COUNT);
+    let mut s = 0;
+    while s < SLOT_COUNT {
+        slots.push(None);
+        s += 1;
+    }
+    Some(Session {
+        nes,
+        out,
+        image,
+        region: effective_region,
+        power_on,
+        resampler,
+        slots,
+        movie_out: options.movie_out.clone(),
+        recorded: Vec::new(),
+        frame_index: 0,
+        total_cycles: 0,
+        quit: false,
+        exit_ok: true,
+    })
+}
+
+fn is_magic(b: [u8; 4]) -> bool {
+    b[0] == MAGIC_0 && b[1] == MAGIC_1 && b[2] == MAGIC_2 && b[3] == MAGIC_3
+}
+
+fn read_byte<R: Read>(input: &mut R) -> io::Result<Option<u8>> {
+    let mut buf = [0u8; 1];
+    match input.read(&mut buf) {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(buf[0])),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_exact_flag<R: Read>(input: &mut R, buf: &mut [u8]) -> io::Result<u8> {
+    // 0 = clean EOF before any byte, 1 = truncated mid-read, 2 = full read.
+    let mut got = 0;
+    while got < buf.len() {
+        let n = input.read(&mut buf[got..])?;
+        if n == 0 {
+            return Ok(if got == 0 { 0 } else { 1 });
+        }
+        got += n;
+    }
+    Ok(2)
+}
+
+fn read_next_header<R: Read>(input: &mut R) -> io::Result<NextHeader> {
+    let mut head4 = [0u8; 4];
+    match read_exact_flag(input, &mut head4)? {
+        0 => return Ok(NextHeader::Eof),
+        1 => return Ok(NextHeader::Truncated),
+        _ => {}
+    }
+    if !is_magic(head4) {
+        return Ok(NextHeader::BadMagic(head4));
+    }
+    let mut rest = [0u8; 12];
+    match read_exact_flag(input, &mut rest)? {
+        0 | 1 => return Ok(NextHeader::Truncated),
+        _ => {}
+    }
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0] = head4[0];
+    hdr[1] = head4[1];
+    hdr[2] = head4[2];
+    hdr[3] = head4[3];
+    let mut i = 0;
+    while i < 12 {
+        hdr[4 + i] = rest[i];
+        i += 1;
+    }
+    Ok(NextHeader::Ok(hdr))
+}
+
+fn scan_to_magic<R: Read>(input: &mut R, initial: [u8; 4]) -> io::Result<Option<[u8; HEADER_LEN]>> {
+    let mut w = initial;
+    loop {
+        if is_magic(w) {
+            let mut rest = [0u8; 12];
+            if read_exact_flag(input, &mut rest)? != 2 {
+                return Ok(None);
+            }
+            let mut hdr = [0u8; HEADER_LEN];
+            hdr[0] = w[0];
+            hdr[1] = w[1];
+            hdr[2] = w[2];
+            hdr[3] = w[3];
+            let mut i = 0;
+            while i < 12 {
+                hdr[4 + i] = rest[i];
+                i += 1;
+            }
+            return Ok(Some(hdr));
+        }
+        match read_byte(input)? {
+            Some(b) => {
+                w[0] = w[1];
+                w[1] = w[2];
+                w[2] = w[3];
+                w[3] = b;
+            }
+            None => return Ok(None),
+        }
+    }
+}
+
+fn discard_bytes<R: Read>(input: &mut R, count: u32) -> io::Result<bool> {
+    let mut left = count as usize;
+    let mut scratch = [0u8; 256];
+    while left > 0 {
+        let want = if left < scratch.len() { left } else { scratch.len() };
+        let n = input.read(&mut scratch[..want])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        left -= n;
+    }
+    Ok(true)
+}
+
+fn write_header<W: Write>(
+    out: &mut W,
+    msg_type: u8,
+    flags: u16,
+    seq: u32,
+    payload_len: u32,
+) -> io::Result<()> {
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0] = MAGIC_0;
+    hdr[1] = MAGIC_1;
+    hdr[2] = MAGIC_2;
+    hdr[3] = MAGIC_3;
+    hdr[4] = PROTOCOL_VERSION;
+    hdr[5] = msg_type;
+    let f = flags.to_le_bytes();
+    hdr[6] = f[0];
+    hdr[7] = f[1];
+    let s = seq.to_le_bytes();
+    hdr[8] = s[0];
+    hdr[9] = s[1];
+    hdr[10] = s[2];
+    hdr[11] = s[3];
+    let p = payload_len.to_le_bytes();
+    hdr[12] = p[0];
+    hdr[13] = p[1];
+    hdr[14] = p[2];
+    hdr[15] = p[3];
+    out.write_all(&hdr)
+}
+
+fn send_error<W: Write>(out: &mut W, seq: u32, code: u16, msg: &str) -> io::Result<()> {
+    let bytes = msg.as_bytes();
+    write_header(out, MSG_ERROR, code, seq, bytes.len() as u32)?;
+    out.write_all(bytes)?;
+    out.flush()
+}
+
+fn send_hello<W: Write>(out: &mut W, region: Region) -> io::Result<()> {
+    let reg_code: u8 = match region {
+        Region::Ntsc => 0,
+        Region::Pal => 1,
+        Region::Dendy => 2,
+    };
+    let mut payload = [0u8; 16];
+    payload[0] = reg_code;
+    let w = FRAME_WIDTH.to_le_bytes();
+    payload[4] = w[0];
+    payload[5] = w[1];
+    payload[6] = w[2];
+    payload[7] = w[3];
+    let h = FRAME_HEIGHT.to_le_bytes();
+    payload[8] = h[0];
+    payload[9] = h[1];
+    payload[10] = h[2];
+    payload[11] = h[3];
+    let sr = SAMPLE_RATE.to_le_bytes();
+    payload[12] = sr[0];
+    payload[13] = sr[1];
+    payload[14] = sr[2];
+    payload[15] = sr[3];
+    write_header(out, MSG_HELLO, 0, 0, payload.len() as u32)?;
+    out.write_all(&payload)?;
+    out.flush()
+}
+
+fn send_ack<W: Write>(out: &mut W, seq: u32, op: u8, slot: u8, state_len: u32) -> io::Result<()> {
+    let mut payload = [0u8; 8];
+    payload[0] = op;
+    payload[1] = slot;
+    let len_b = state_len.to_le_bytes();
+    payload[4] = len_b[0];
+    payload[5] = len_b[1];
+    payload[6] = len_b[2];
+    payload[7] = len_b[3];
+    write_header(out, MSG_ACK, 0, seq, payload.len() as u32)?;
+    out.write_all(&payload)?;
+    out.flush()
+}
+
+fn run_loop(s: &mut Session) -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+
+    if send_hello(&mut output, s.region).is_err() {
+        return ExitCode::FAILURE;
+    }
+
+    while !s.quit {
+        let hdr = match read_next_header(&mut input) {
+            Ok(NextHeader::Eof) => break,
+            Ok(NextHeader::Truncated) => {
+                let _ = send_error(&mut output, 0, ERR_BAD_HEADER, "truncated frame header");
+                s.exit_ok = false;
+                break;
+            }
+            Ok(NextHeader::BadMagic(initial)) => {
+                if send_error(&mut output, 0, ERR_BAD_HEADER, "bad frame magic").is_err() {
+                    s.exit_ok = false;
+                    break;
+                }
+                match scan_to_magic(&mut input, initial) {
+                    Ok(Some(h)) => h,
+                    Ok(None) => break,
+                    Err(_) => {
+                        s.exit_ok = false;
+                        break;
+                    }
+                }
+            }
+            Ok(NextHeader::Ok(h)) => h,
+            Err(_) => {
+                s.exit_ok = false;
+                break;
+            }
+        };
+        if process_frame(s, hdr, &mut input, &mut output).is_err() {
+            s.exit_ok = false;
+            break;
+        }
+    }
+
+    if s.movie_out.is_some() && !write_recording(s) {
+        s.exit_ok = false;
+    }
+    if s.exit_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn process_frame<R: Read, W: Write>(
+    s: &mut Session,
+    hdr: [u8; HEADER_LEN],
+    input: &mut R,
+    out: &mut W,
+) -> io::Result<()> {
+    let version = hdr[4];
+    let msg_type = hdr[5];
+    let seq = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let payload_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+
+    if version != PROTOCOL_VERSION {
+        send_error(out, seq, ERR_BAD_HEADER, "unsupported protocol version")?;
+        if payload_len <= MAX_REQ_PAYLOAD {
+            let _ = discard_bytes(input, payload_len)?;
+        }
+        return Ok(());
+    }
+    if payload_len > MAX_REQ_PAYLOAD {
+        send_error(out, seq, ERR_BAD_PAYLOAD, "payload too large")?;
+        return Ok(());
+    }
+    let mut payload: Vec<u8> = vec![0u8; payload_len as usize];
+    if payload_len > 0 && read_exact_flag(input, &mut payload)? != 2 {
+        send_error(out, seq, ERR_BAD_HEADER, "truncated frame payload")?;
+        s.quit = true;
+        s.exit_ok = false;
+        return Ok(());
+    }
+
+    match msg_type {
+        MSG_STEP => handle_step(s, seq, &payload, out),
+        MSG_SAVE => handle_save(s, seq, &payload, out),
+        MSG_LOAD => handle_load(s, seq, &payload, out),
+        MSG_QUIT => handle_quit(s, seq, &payload, out),
+        _ => send_error(out, seq, ERR_UNKNOWN_TYPE, "unknown message type"),
+    }
+}
+
+fn handle_step<W: Write>(
+    s: &mut Session,
+    seq: u32,
+    payload: &[u8],
+    out: &mut W,
+) -> io::Result<()> {
+    if payload.len() != 4 {
+        return send_error(out, seq, ERR_BAD_PAYLOAD, "STEP requires 4-byte payload");
+    }
+    let pad0 = payload[0];
+    let pad1 = payload[1];
+    let cmd = payload[2];
+    let reserved = payload[3];
+    if (cmd & !0x03) != 0 || reserved != 0 {
+        return send_error(out, seq, ERR_BAD_PAYLOAD, "invalid STEP cmd or reserved byte");
+    }
+    let reset = (cmd & 0x01) != 0;
+    let power = (cmd & 0x02) != 0;
+    if s.frame_index > 0 && power && !power_cycle(s) {
+        return send_error(out, seq, ERR_POWER_CYCLE, "failed to power cycle ROM");
+    }
+
+    let frame = Frame { pads: [pad0, pad1], reset, power, extra_commands: 0 };
+    if s.movie_out.is_some() {
+        s.recorded.push(frame);
+    }
+
+    s.out.want_audio = true;
+    s.out.audio.clear();
+    s.resampler.samples.clear();
+    let cycles_before = s.nes.counters.cycles;
+    s.nes.run_frame(Input { pads: [pad0, pad1], reset }, &mut s.out);
+    s.total_cycles += s.nes.counters.cycles.wrapping_sub(cycles_before);
+    s.frame_index += 1;
+
+    let audio_bytes = drain_audio_bytes(s);
+    let payload_len = (24 + VIDEO_BYTES + audio_bytes.len()) as u32;
+    write_header(out, MSG_FRAME, 0, seq, payload_len)?;
+
+    let mut meta = [0u8; 24];
+    let fi = s.frame_index.to_le_bytes();
+    let tc = s.total_cycles.to_le_bytes();
+    let vl = (VIDEO_BYTES as u32).to_le_bytes();
+    let al = (audio_bytes.len() as u32).to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        meta[i] = fi[i];
+        meta[8 + i] = tc[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 4 {
+        meta[16 + j] = vl[j];
+        meta[20 + j] = al[j];
+        j += 1;
+    }
+    out.write_all(&meta)?;
+    write_pixels_raw(&s.out.video.pixels, out)?;
+    out.write_all(&audio_bytes)?;
+    out.flush()
+}
+
+fn handle_save<W: Write>(
+    s: &mut Session,
+    seq: u32,
+    payload: &[u8],
+    out: &mut W,
+) -> io::Result<()> {
+    if payload.len() != 1 {
+        return send_error(out, seq, ERR_BAD_PAYLOAD, "SAVE requires 1-byte payload");
+    }
+    let slot = payload[0] as usize;
+    if slot >= SLOT_COUNT {
+        return send_error(out, seq, ERR_BAD_PAYLOAD, "slot must be 0..3");
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    s.nes.save(&mut bytes);
+    let len = bytes.len() as u32;
+    s.slots[slot] = Some(Slot {
+        bytes,
+        frame_index: s.frame_index,
+        total_cycles: s.total_cycles,
+        recorded_len: s.recorded.len(),
+    });
+    send_ack(out, seq, MSG_SAVE, slot as u8, len)
+}
+
+fn handle_load<W: Write>(
+    s: &mut Session,
+    seq: u32,
+    payload: &[u8],
+    out: &mut W,
+) -> io::Result<()> {
+    if payload.len() != 1 {
+        return send_error(out, seq, ERR_BAD_PAYLOAD, "LOAD requires 1-byte payload");
+    }
+    let slot = payload[0] as usize;
+    if slot >= SLOT_COUNT {
+        return send_error(out, seq, ERR_BAD_PAYLOAD, "slot must be 0..3");
+    }
+    let saved = match &s.slots[slot] {
+        Some(sl) => sl,
+        None => return send_error(out, seq, ERR_EMPTY_SLOT, "savestate slot is empty"),
+    };
+    if let Err(err) = s.nes.restore(&saved.bytes) {
+        return send_error(out, seq, ERR_SAVESTATE, state_error_msg(err));
+    }
+    s.frame_index = saved.frame_index;
+    s.total_cycles = saved.total_cycles;
+    let rec_len = saved.recorded_len;
+    let state_len = saved.bytes.len() as u32;
+    if s.movie_out.is_some() && rec_len < s.recorded.len() {
+        s.recorded.truncate(rec_len);
+    }
+    s.out.audio.clear();
+    s.resampler.samples.clear();
+    send_ack(out, seq, MSG_LOAD, slot as u8, state_len)
+}
+
+fn handle_quit<W: Write>(
+    s: &mut Session,
+    seq: u32,
+    payload: &[u8],
+    out: &mut W,
+) -> io::Result<()> {
+    if !payload.is_empty() {
+        return send_error(out, seq, ERR_BAD_PAYLOAD, "QUIT expects empty payload");
+    }
+    if s.movie_out.is_some() {
+        let ok = write_recording(s);
+        s.movie_out = None;
+        if !ok {
+            s.quit = true;
+            s.exit_ok = false;
+            return send_error(out, seq, ERR_MOVIE_WRITE, "cannot write --movie-out file");
+        }
+    }
+    s.quit = true;
+    send_ack(out, seq, MSG_QUIT, 0, 0)
+}
+
+fn power_cycle(s: &mut Session) -> bool {
+    let mut rom = match cart::parse(&s.image) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    rom.header.region = s.region;
+    s.nes = match Nes::power_on(rom, s.power_on) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    s.out = Output::new();
+    s.out.want_audio = true;
+    true
+}
+
+fn drain_audio_bytes(s: &mut Session) -> Vec<u8> {
+    let mut i = 0;
+    while i < s.out.audio.len() {
+        let lv = s.out.audio[i];
+        s.resampler.push(lv.pulse1, lv.pulse2, lv.triangle, lv.noise, lv.dmc);
+        i += 1;
+    }
+    s.out.audio.clear();
+    let mut bytes: Vec<u8> = Vec::with_capacity(s.resampler.samples.len() * 2);
+    let mut j = 0;
+    while j < s.resampler.samples.len() {
+        let pair = s.resampler.samples[j].to_le_bytes();
+        bytes.push(pair[0]);
+        bytes.push(pair[1]);
+        j += 1;
+    }
+    s.resampler.samples.clear();
+    bytes
+}
+
+fn write_pixels_raw<W: Write>(pixels: &[u16; PIXEL_COUNT], out: &mut W) -> io::Result<()> {
+    let mut raw: Vec<u8> = Vec::with_capacity(VIDEO_BYTES);
+    let mut i = 0;
+    while i < PIXEL_COUNT {
+        let pair = (pixels[i] & 0x01FF).to_le_bytes();
+        raw.push(pair[0]);
+        raw.push(pair[1]);
+        i += 1;
+    }
+    out.write_all(&raw)
+}
+
+fn write_recording(s: &Session) -> bool {
+    let path = match &s.movie_out {
+        Some(p) => p,
+        None => return true,
+    };
+    let mut m = Movie::new();
+    m.header.region = crate::run::to_movie_region(s.region);
+    m.header.power_on = to_movie_power_on(s.power_on);
+    m.header.rom_sha256 = Some(movie::sha256::sha256(&s.image));
+    m.header.rom_md5 = Some(crate::run::prg_chr_md5(&s.nes.cart.rom.prg, &s.nes.cart.rom.chr));
+    m.header.ports = [PortDevice::Gamepad, PortDevice::Gamepad];
+    m.header.expansion = ExpansionDevice::None;
+    let mut i = 0;
+    while i < s.recorded.len() {
+        m.frames.push(s.recorded[i]);
+        i += 1;
+    }
+    let text = movie::rnm::write(&m);
+    std::fs::write(path, text).is_ok()
+}
+
+fn to_movie_power_on(po: PowerOn) -> movie::PowerOn {
+    let ram = match po.ram {
+        RamInit::Fill(v) => movie::RamInit::Fill(v),
+        RamInit::Stripes => movie::RamInit::Stripes,
+    };
+    movie::PowerOn {
+        ram,
+        alignment: po.alignment,
+        ane_magic: po.ane_magic,
+        lxa_magic: po.lxa_magic,
+        unexpected_dmc_reload: po.unexpected_dmc_reload,
+    }
+}
+
+fn state_error_msg(err: StateError) -> &'static str {
+    match err {
+        StateError::BadMagic => "invalid state: bad magic",
+        StateError::BadVersion(_) => "invalid state: bad version",
+        StateError::BadSectionTag(_) => "invalid state: bad section tag",
+        StateError::BadSectionLength(_) => "invalid state: bad section length",
+        StateError::Truncated => "invalid state: truncated",
+        StateError::TrailingBytes => "invalid state: trailing bytes",
+        StateError::InvalidBool(_) => "invalid state: invalid bool",
+        StateError::InvalidEnumTag(_) => "invalid state: invalid enum tag",
+        StateError::InvalidValue => "invalid state: invalid value",
+        StateError::RegionMismatch => "invalid state: region mismatch",
+        StateError::MapperMismatch => "invalid state: mapper mismatch",
+        StateError::LengthMismatch => "invalid state: length mismatch",
+    }
+}
