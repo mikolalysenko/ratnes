@@ -245,21 +245,81 @@ def parse_hash_line(line):
     return int(m.group(1)), int(m.group(2)), m.group(3)
 
 
-def make_rnm(rom_bytes, frames, extra_headers=None, ram="fill:00", alignment=0):
+def make_rnm(rom_bytes, frames, extra_headers=None, ram="fill:00", alignment=0, events=None,
+             port0="gamepad", port1="none", port2="none"):
     lines = [
         "rnm 1",
         f"rom-sha256 {hashlib.sha256(rom_bytes).hexdigest()}",
         "region ntsc",
         f"power-on.ram {ram}",
         f"power-on.alignment {alignment}",
-        "port0 gamepad",
-        "port1 none",
-        "port2 none",
+        f"port0 {port0}",
+        f"port1 {port1}",
+        f"port2 {port2}",
     ]
     if extra_headers:
         lines.extend(extra_headers)
     lines.extend(frames)
+    if events:
+        lines.extend(events)
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def two_reads_rom():
+    """Holds controller strobe high and reads $4016 twice with a known gap.
+    Power-on reset occupies cycles 0..6; first opcode fetch at $8000 is cycle 7.
+      $8000: LDA #$01      (cycles 7..8)
+      $8002: STA $4016     (cycles 9..12)
+      $8005: NOP; NOP      (cycles 13..16) -> out_strobe is guaranteed high
+      $8007: LDA $4016     (cycles 17..20) -> READ #1 bus access on cycle 20
+      $800A: STA $00       (cycles 21..23)
+      $800C: 5 x NOP       (cycles 24..33)
+      $8011: LDA $4016     (cycles 34..37) -> READ #2 bus access on cycle 37
+      $8014: STA $01       (cycles 38..40)
+      $8016: JMP $8016
+    """
+    code = bytearray()
+    code.extend((0xA9, 0x01))        # LDA #$01
+    code.extend((0x8D, 0x16, 0x40))  # STA $4016
+    code.extend((0xEA, 0xEA))        # NOP; NOP
+    code.extend((0xAD, 0x16, 0x40))  # LDA $4016 (read #1 on cycle 20)
+    code.extend((0x85, 0x00))        # STA $00
+    code.extend((0xEA,) * 5)         # 5 NOPs (10 cycles)
+    code.extend((0xAD, 0x16, 0x40))  # LDA $4016 (read #2 on cycle 37)
+    code.extend((0x85, 0x01))        # STA $01
+    spin(code)
+    return make_rom(code)
+
+
+def reset_probe_rom():
+    """Distinguishes power-on (RAM cleared) from soft reset (RAM preserved).
+    If $10 != $5A: stores $5A -> $10, $33 -> $11, increments $12 (boot count).
+    If $10 == $5A: leaves $11 intact, increments $12, stores $77 -> $14.
+    """
+    code = bytearray()
+    code.extend((0xA5, 0x10))        # LDA $10
+    code.extend((0xC9, 0x5A))        # CMP #$5A
+    code.extend((0xF0, 0x0A))        # BEQ warm (+10 bytes)
+    # Cold boot:
+    code.extend((0xA9, 0x5A, 0x85, 0x10))  # STA $10
+    code.extend((0xA9, 0x33, 0x85, 0x11))  # STA $11
+    code.extend((0xE6, 0x12))              # INC $12
+    code.extend((0xD0, 0x06))              # BNE done (+6 bytes, always taken since $12 >= 1)
+    # Warm boot (soft reset):
+    code.extend((0xE6, 0x12))              # INC $12
+    code.extend((0xA9, 0x77, 0x85, 0x14))  # STA $14
+    # done:
+    spin(code)
+    return make_rom(code)
+
+
+def parse_peeks(stdout_bytes):
+    out = {}
+    for line in stdout_bytes.decode("utf-8").splitlines():
+        if line.startswith("peek "):
+            k, v = line[5:].split("=", 1)
+            out[k] = int(v, 16)
+    return out
 
 
 def prg_chr_md5(rom_bytes):
@@ -649,6 +709,391 @@ class HostTests(unittest.TestCase):
             self.assertEqual(db.returncode, 0, db.stderr)
             self.assertTrue(da.stdout.decode().startswith("A"), f"opcode {opcode:#x} A")
             self.assertTrue(db.stdout.decode().startswith("B"), f"opcode {opcode:#x} B")
+
+    def test_midframe_event_exact_cycle_both_sides(self):
+        rom_bytes = two_reads_rom()
+        rom_path = self.write("two_reads.nes", rom_bytes)
+
+        # Press A between reads (at cycle 21) -> read #1 sees 0, read #2 sees 1.
+        for ev_cyc, want in ((21, (0, 1)), (37, (0, 1)), (38, (0, 0)), (20, (1, 1))):
+            mov = self.write(
+                f"ev_{ev_cyc}.rnm",
+                make_rnm(rom_bytes, ["f . ........ -"], events=[f"e {ev_cyc} . .......A ........"]),
+            )
+            done = ratnes("run", rom_path, "--movie", mov, "--peek", "0000,0001")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            peeks = parse_peeks(done.stdout)
+            got = (peeks["0000"] & 1, peeks["0001"] & 1)
+            self.assertEqual(got, want, f"press A at cycle {ev_cyc}: got {got}, want {want}")
+
+        # Release A (held on frame 0) at read #2 cycle (37) vs one cycle past (38).
+        for ev_cyc, want in ((37, (1, 0)), (38, (1, 1)), (20, (0, 0))):
+            mov = self.write(
+                f"rel_{ev_cyc}.rnm",
+                make_rnm(rom_bytes, ["f . .......A -"], events=[f"e {ev_cyc} . ........ ........"]),
+            )
+            done = ratnes("run", rom_path, "--movie", mov, "--peek", "0000,0001")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            peeks = parse_peeks(done.stdout)
+            got = (peeks["0000"] & 1, peeks["0001"] & 1)
+            self.assertEqual(got, want, f"release A at cycle {ev_cyc}: got {got}, want {want}")
+
+    def test_midframe_reset_event_preserves_ram_and_pins_cycle(self):
+        rom_bytes = reset_probe_rom()
+        rom_path = self.write("rst.nes", rom_bytes)
+
+        # Single mid-frame Reset pulse: RAM ($10/$11) preserved, reset vector re-entered.
+        mov = self.write(
+            "rst.rnm",
+            make_rnm(
+                rom_bytes,
+                ["f . ........ -"],
+                events=[
+                    "e 100 r ........ ........",
+                    "e 101 . ........ ........",
+                ],
+            ),
+        )
+        done = ratnes("run", rom_path, "--movie", mov, "--peek", "0010,0011,0012,0014")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        p = parse_peeks(done.stdout)
+        self.assertEqual((p["0010"], p["0011"], p["0012"], p["0014"]), (0x5A, 0x33, 2, 0x77))
+
+        # Exact cycle of reset vector fetch: edge sampled end of cycle 100,
+        # 7-cycle reset sequence on 101..107, first opcode fetch at $8000 on cycle 108.
+        tr = ratnes("run", rom_path, "--movie", mov, "--cycles", 130, "--trace")
+        self.assertEqual(tr.returncode, 0, tr.stderr)
+        entries = [
+            int(line.rsplit("CYC:", 1)[1])
+            for line in tr.stdout.decode().splitlines()
+            if line.startswith("8000  ")
+        ]
+        self.assertEqual(entries, [7, 108])
+
+        # Holding Reset continuously without releasing does NOT re-trigger on a second 'r' event.
+        mov_held = self.write(
+            "rst_held.rnm",
+            make_rnm(
+                rom_bytes,
+                ["f . ........ -"],
+                events=[
+                    "e 100 r ........ ........",
+                    "e 200 r ........ ........",
+                ],
+            ),
+        )
+        d_held = ratnes("run", rom_path, "--movie", mov_held, "--peek", "0012,0014")
+        self.assertEqual(d_held.returncode, 0, d_held.stderr)
+        ph = parse_peeks(d_held.stdout)
+        self.assertEqual((ph["0012"], ph["0014"]), (2, 0x77))
+
+        # Releasing between two 'r' events DOES trigger a second reset.
+        mov_twice = self.write(
+            "rst_twice.rnm",
+            make_rnm(
+                rom_bytes,
+                ["f . ........ -"],
+                events=[
+                    "e 100 r ........ ........",
+                    "e 120 . ........ ........",
+                    "e 200 r ........ ........",
+                ],
+            ),
+        )
+        d_twice = ratnes("run", rom_path, "--movie", mov_twice, "--peek", "0012,0014")
+        self.assertEqual(d_twice.returncode, 0, d_twice.stderr)
+        pt = parse_peeks(d_twice.stdout)
+        self.assertEqual((pt["0012"], pt["0014"]), (3, 0x77))
+
+    def test_midframe_power_and_rp_events(self):
+        rom_bytes = reset_probe_rom()
+        rom_path = self.write("pwr.nes", rom_bytes)
+
+        for name, flags in (("pwr", "p"), ("rp", "rp")):
+            mov = self.write(
+                f"{name}.rnm",
+                make_rnm(
+                    rom_bytes,
+                    ["f . ........ -", "f . ........ -"],
+                    events=[f"e 100 {flags} ........ ........"],
+                ),
+            )
+            done = ratnes(
+                "run", rom_path, "--movie", mov,
+                "--peek", "0010,0011,0012,0014", "--time",
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            p = parse_peeks(done.stdout)
+            # Power cycle cleared RAM to $00, so boot count is 1 (cold boot, not warm).
+            self.assertEqual((p["0010"], p["0011"], p["0012"], p["0014"]), (0x5A, 0x33, 1, 0x00))
+            kv = parse_kv(
+                "\n".join(l for l in done.stdout.decode().splitlines() if ": " in l).encode()
+            )
+            self.assertEqual(kv["frames"], "2")
+            self.assertGreater(int(kv["cycles"]), 30000)
+
+        # Verify trace shows reset vector re-fetch right after power cycle at cycle 100.
+        mov_p = self.write(
+            "pwr_tr.rnm",
+            make_rnm(rom_bytes, ["f . ........ -"], events=["e 100 p ........ ........"]),
+        )
+        tr = ratnes("run", rom_path, "--movie", mov_p, "--cycles", 130, "--trace")
+        self.assertEqual(tr.returncode, 0, tr.stderr)
+        entries = [
+            int(line.rsplit("CYC:", 1)[1])
+            for line in tr.stdout.decode().splitlines()
+            if line.startswith("8000  ")
+        ]
+        # Second boot resets nes.counters.cycles to 0 at total cycle 100, so trace prints CYC:7 twice.
+        self.assertEqual(entries, [7, 7])
+
+    def test_record_then_replay_with_events_and_pure_event_movie(self):
+        rom_bytes = two_reads_rom()
+        rom_path = self.write("rec_ev.nes", rom_bytes)
+
+        # 1. Mixed movie (f lines + e lines) round-trip identity.
+        mixed = self.write(
+            "mixed.rnm",
+            make_rnm(
+                rom_bytes,
+                ["f . ........ -", "f . ........ -", "f . .......A -"],
+                events=[
+                    "e 37 . .......A ........",
+                    "e 38 . ........ ........",
+                    "e 30000 . .......A ........",
+                ],
+            ),
+        )
+        rec_mixed = os.path.join(self.dir.name, "rec_mixed.rnm")
+        d1 = ratnes("run", rom_path, "--movie", mixed, "--hash", "--time",
+                    "--peek", "0000,0001", "--record", rec_mixed)
+        self.assertEqual(d1.returncode, 0, d1.stderr)
+        d2 = ratnes("run", rom_path, "--movie", rec_mixed, "--hash", "--time",
+                    "--peek", "0000,0001")
+        self.assertEqual(d2.returncode, 0, d2.stderr)
+        self.assertEqual(d1.stdout, d2.stdout)
+        info = parse_kv(ratnes("movie", "info", rec_mixed).stdout)
+        self.assertEqual(info["frames"], "3")
+        self.assertEqual(info["events"], "3")
+        self.assertEqual(info["replayable"], "yes")
+
+        # 2. Pure-event movie (no f lines): runs through last_event.cycle + 1 and round-trips.
+        pure = self.write(
+            "pure.rnm",
+            make_rnm(
+                rom_bytes,
+                [],
+                events=[
+                    "e 21 . .......A ........",
+                    "e 45 . ........ ........",
+                ],
+            ),
+        )
+        rec_pure = os.path.join(self.dir.name, "rec_pure.rnm")
+        p1 = ratnes("run", rom_path, "--movie", pure, "--time",
+                    "--peek", "0000,0001", "--record", rec_pure)
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        p1_kv = parse_kv("\n".join(l for l in p1.stdout.decode().splitlines() if ": " in l).encode())
+        self.assertEqual(p1_kv["cycles"], "46")
+        self.assertEqual(p1_kv["frames"], "0")
+        p1_peeks = parse_peeks(p1.stdout)
+        self.assertEqual((p1_peeks["0000"] & 1, p1_peeks["0001"] & 1), (0, 1))
+
+        p2 = ratnes("run", rom_path, "--movie", rec_pure, "--time", "--peek", "0000,0001")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(p1.stdout, p2.stdout)
+        pinfo = parse_kv(ratnes("movie", "info", rec_pure).stdout)
+        self.assertEqual(pinfo["frames"], "0")
+        self.assertEqual(pinfo["events"], "2")
+
+        # Pure-event movie holds input across frame boundaries (no f line to reset it).
+        ctrl_bytes = controller_log_rom()
+        ctrl_path = self.write("ctrl_pure.nes", ctrl_bytes)
+        pure_hold = self.write(
+            "pure_hold.rnm",
+            make_rnm(
+                ctrl_bytes,
+                [],
+                events=[
+                    "e 10 . .......A ........",
+                    "e 190000 . ........ ........",
+                ],
+            ),
+        )
+        ph = ratnes("run", ctrl_path, "--movie", pure_hold, "--frames", 6, "--screen")
+        self.assertEqual(ph.returncode, 0, ph.stderr)
+        # Frames 2, 3, 4, 5 all see A held across frame boundaries.
+        self.assertEqual(ph.stdout.decode().splitlines()[0][:4], "AAAA")
+
+    def test_events_after_last_frame_not_reached_unless_extended(self):
+        rom_bytes = controller_log_rom()
+        rom_path = self.write("after.nes", rom_bytes)
+        # Frames 0..2 end at cycle ~86956; event at 90000 is inside frame 3.
+        mov = self.write(
+            "after.rnm",
+            make_rnm(
+                rom_bytes,
+                ["f . ........ -"] * 3,
+                events=["e 90000 . .......A ........"],
+            ),
+        )
+        rec = os.path.join(self.dir.name, "after_rec.rnm")
+        d1 = ratnes("run", rom_path, "--movie", mov, "--time", "--record", rec)
+        self.assertEqual(d1.returncode, 0, d1.stderr)
+        kv = parse_kv(d1.stdout)
+        self.assertEqual(kv["frames"], "3")
+        info = parse_kv(ratnes("movie", "info", rec).stdout)
+        self.assertEqual(info["events"], "0")
+
+        # Without --frames 4, the event is not reached so press:A does not fire.
+        miss = ratnes("run", rom_path, "--movie", mov, "--split", "a=press:A")
+        self.assertNotEqual(miss.returncode, 0)
+        self.assertIn(b"did not occur", miss.stderr)
+
+        # With --frames 4, frame 3 runs and event at cycle 90000 takes effect.
+        d2 = ratnes("run", rom_path, "--movie", mov, "--frames", 4, "--split", "a=press:A")
+        self.assertEqual(d2.returncode, 0, d2.stderr)
+        self.assertIn(b"split a at=start frame=3 ", d2.stdout)
+
+    def test_movie_refusals_report_feature_and_line_number(self):
+        rom_bytes = solid_color_rom(0x12)
+        rom_path = self.write("refuse.nes", rom_bytes)
+        sha = hashlib.sha256(rom_bytes).hexdigest()
+
+        def rnm(extra_hdrs=(), body=("f . ........ -",), p0="gamepad", p1="none", p2="none"):
+            lines = [
+                "rnm 1",
+                f"rom-sha256 {sha}",
+                "region ntsc",
+                "power-on.ram fill:00",
+                "power-on.alignment 0",
+                f"port0 {p0}",
+                f"port1 {p1}",
+                f"port2 {p2}",
+            ]
+            lines.extend(extra_hdrs)
+            lines.extend(body)
+            return ("\n".join(lines) + "\n").encode("utf-8")
+
+        cases = [
+            ("fourscore.rnm", rnm(extra_hdrs=["fourscore 1"], body=["f . ........ ........"]), 9, "fourscore"),
+            ("mic.rnm", rnm(extra_hdrs=["microphone 1"]), 9, "microphone"),
+            ("fds.rnm", rnm(extra_hdrs=["fds 1"]), 9, "fds"),
+            ("savestate.rnm", rnm(extra_hdrs=["savestate abcdef"]), 9, "savestate"),
+            ("zapper.rnm", rnm(p1="zapper", body=["f . ........ -"]), 7, "zapper"),
+            ("powerpad.rnm", rnm(p1="powerpad", body=["f . ........ -"]), 7, "powerpad"),
+            ("arkanoid.rnm", rnm(p0="arkanoid", body=["f . - -"]), 6, "arkanoid"),
+            ("other_p0.rnm", rnm(p0="other:99", body=["f . - -"]), 6, "other:99"),
+            ("expansion.rnm", rnm(p2="other:2"), 8, "other:2"),
+            ("fraw.rnm", rnm(body=["f . ........ -", "fraw 0 - - -"]), 10, "fraw"),
+            ("extra_fds_ins.rnm", rnm(body=["f +04 ........ -"]), 9, "FDS disk insert"),
+            ("extra_fds_sel.rnm", rnm(body=["f +08 ........ -"]), 9, "FDS disk select"),
+            ("extra_vs_coin.rnm", rnm(body=["f +10 ........ -"]), 9, "VS coin"),
+            ("extra_hdr_ram.rnm", rnm(extra_hdrs=["extra RAMInitOption 0"]), 9, "RAMInitOption"),
+            ("extra_hdr_unk.rnm", rnm(extra_hdrs=["extra overclock 1"]), 9, "overclock"),
+            ("ev_unplugged.rnm", rnm(body=["f . ........ -", "e 10 . ........ .......A"]), 10, "port1"),
+        ]
+        # FM2 refusal cases (including line number skipping lead frame).
+        fm2_hdr = "version 3\nport0 1\nport1 0\nport2 0\n"
+        cases.extend([
+            ("fs.fm2", (fm2_hdr + "fourscore 1\n").encode(), 5, "fourscore"),
+            ("fds.fm2", (fm2_hdr + "FDS 1\n").encode(), 5, "fds"),
+            ("ss.fm2", (fm2_hdr + "savestate deadbeef\n").encode(), 5, "savestate"),
+            ("unk.fm2", (fm2_hdr + "RAMInitOption 2\n").encode(), 5, "RAMInitOption"),
+            ("coin.fm2", (fm2_hdr + "|0|........|||\n|16|........|||\n").encode(), 6, "VS coin"),
+        ])
+
+        for name, data, want_line, want_substr in cases:
+            with self.subTest(movie=name):
+                mp = self.write(name, data)
+                run = ratnes("run", rom_path, "--movie", mp, "--force", "--hash")
+                self.assertNotEqual(run.returncode, 0, f"{name} should be refused")
+                self.assertEqual(run.stdout, b"", f"{name} ran or printed stdout before refusing")
+                err = run.stderr.decode("utf-8").splitlines()
+                self.assertEqual(len(err), 1, f"{name} stderr should be one line: {err!r}")
+                self.assertIn(f"line {want_line}", err[0], err[0])
+                self.assertIn(want_substr, err[0], err[0])
+
+                info = ratnes("movie", "info", mp)
+                self.assertEqual(info.returncode, 0, info.stderr)
+                rep = parse_kv(info.stdout)["replayable"]
+                self.assertTrue(rep.startswith(f"no (line {want_line}:"), rep)
+                self.assertIn(want_substr, rep)
+
+    def test_midframe_press_split_timing(self):
+        rom_bytes = controller_log_rom()
+        rom_path = self.write("split_ev.nes", rom_bytes)
+        # Frames 0..8 (~29780 cycles/frame). Place 1-cycle mid-frame events at
+        # known interior cycles: frame 4 ~= 130000, frame 5 ~= 160000,
+        # frame 6 ~= 190000, frame 7 ~= 220000, frame 8 ~= 250000.
+        frames = ["f . ........ -"] * 10
+        frames[7] = "f . R....... -"
+        frames[8] = "f . R....... -"
+        events = [
+            "e 130000 . ....T... ........",  # frame 4: 1-cycle Start -> counts
+            "e 130001 . ........ ........",
+            "e 160000 . ....T... ........",  # frame 5: overwritten at same cycle -> does NOT count
+            "e 160000 . ........ ........",
+            "e 190000 . ....T... ........",  # frame 6: 2nd rising edge of Start
+            "e 190001 . ........ ........",
+            "e 220000 . R......A ........",  # frame 7: R+A simultaneously for 1 cycle -> matches press:RA
+            "e 220001 . R....... ........",
+            "e 250000 . .......A ........",  # frame 8: A replaces R (never simultaneous) -> no press:RA
+            "e 250001 . ........ ........",
+        ]
+        mov = self.write("split_ev.rnm", make_rnm(rom_bytes, frames, events=events))
+        done = ratnes(
+            "run", rom_path, "--movie", mov,
+            "--split", "t1=press:T",
+            "--split", "t2=press:T@2",
+            "--split", "ra=press:RA",
+            "--interval", "t1..t2",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr.decode(errors="replace"))
+        lines = done.stdout.decode().splitlines()
+        by_key = {}
+        for line in lines:
+            toks = line.split()
+            by_key[toks[1]] = dict(t.split("=", 1) for t in toks[2:] if "=" in t)
+        self.assertEqual((by_key["t1"]["at"], by_key["t1"]["frame"]), ("start", "4"))
+        self.assertEqual(by_key["t1"]["master"], by_key["t1"]["start_master"])
+        self.assertEqual((by_key["t2"]["at"], by_key["t2"]["frame"]), ("start", "6"))
+        self.assertEqual((by_key["ra"]["at"], by_key["ra"]["frame"]), ("start", "7"))
+        self.assertEqual(by_key["t1..t2"]["frames"], "2")
+
+        # Confirm frame 8 did NOT produce a second rising edge of press:RA.
+        miss = ratnes(
+            "run", rom_path, "--movie", mov,
+            "--split", "ra2=press:RA@2",
+        )
+        self.assertNotEqual(miss.returncode, 0)
+        self.assertIn(b"did not occur", miss.stderr)
+
+    def test_movie_without_events_matches_baseline_hash(self):
+        rom_bytes = controller_log_rom()
+        rom_path = self.write("base.nes", rom_bytes)
+        frames = [
+            "f . ........ -",
+            "f . ........ -",
+            "f . .......A -",
+            "f . ........ -",
+            "f . .......A -",
+        ]
+        mov = self.write("base.rnm", make_rnm(rom_bytes, frames))
+        done = ratnes("run", rom_path, "--movie", mov, "--hash", "--time")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.decode().splitlines()
+        self.assertEqual(
+            lines[0],
+            "hash frame=5 cycles=146517 sha256=6d7bd1fa33ee71b2d2c4fc8062f6c4b09804b84449ff73a687fe7cfd568d0625",
+        )
+        kv = parse_kv("\n".join(lines[1:]).encode())
+        self.assertEqual(kv["frames"], "5")
+        self.assertEqual(kv["lag"], "2")
+        self.assertEqual(kv["cycles"], "146517")
+        self.assertEqual(kv["master"], "1758204")
+        self.assertEqual(kv["time"], "0:00:00.081")
+        self.assertEqual(kv["exact"], "0 + 76747/937500 s")
 
     def test_host_screen_classifier(self):
         self.assertEqual(host_screen.classify_screen(0, b"....$01....\n"), "pass")

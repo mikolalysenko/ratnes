@@ -8,8 +8,8 @@
 //! (61,440 little-endian `u16` values, each masked with `0x01FF`, 122,880 bytes).
 #![dialect(Rust)]
 
-use cart::{CartError, Region, Rom};
-use movie::{ExpansionDevice, Frame, Movie, PortDevice};
+use cart::{CartError, Mmc3Revision, Region, Rom};
+use movie::{CycleEvent, ExpansionDevice, Frame, Movie, PortDevice};
 use nes::{Input, Nes, Output, PowerOn, RamInit};
 use std::process::ExitCode;
 
@@ -72,6 +72,9 @@ pub struct Options {
     pub save_key: Option<String>,
     /// Write a sorted coverage report of exercised hardware behaviours.
     pub coverage: Option<String>,
+    /// Override MMC3-family board revision when the ROM header has no NES 2.0
+    /// submapper (`sharp-b`, `alt`, or `mmc6`; default `sharp-b`).
+    pub board_revision: Option<String>,
 }
 
 impl Options {
@@ -99,6 +102,7 @@ impl Options {
             save_state: None,
             save_key: None,
             coverage: None,
+            board_revision: None,
         }
     }
 }
@@ -109,6 +113,7 @@ struct RunState {
     total_cycles: u64,
     total_master: u64,
     recorded: Vec<Frame>,
+    recorded_events: Vec<CycleEvent>,
     resampler: Option<crate::wav::Resampler>,
     trace_lines: String,
     /// Whether the cycle before this one was also an opcode fetch: then the
@@ -192,6 +197,11 @@ pub fn run(options: &Options) -> ExitCode {
         Some(m) => to_nes_power_on(m.header.power_on),
         None => PowerOn::default(),
     };
+    let revision_override = match parse_board_revision(options.board_revision.as_deref()) {
+        Ok(rev) => rev,
+        Err(()) => return ExitCode::FAILURE,
+    };
+
     let mut nes = match Nes::power_on(rom, power_on) {
         Ok(nes) => nes,
         Err(CartError::UnsupportedMapper(_)) => {
@@ -203,6 +213,7 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    apply_board_revision(&mut nes, revision_override);
 
     let mut out = Output::new();
     out.want_audio = options.wav.is_some();
@@ -214,11 +225,38 @@ pub fn run(options: &Options) -> ExitCode {
         &mut out,
         &image,
         power_on,
+        revision_override,
         loaded_movie.as_ref(),
         options,
         split_specs,
         interval_specs,
     )
+}
+
+fn parse_board_revision(name: Option<&str>) -> Result<Option<Mmc3Revision>, ()> {
+    match name {
+        None => Ok(None),
+        Some("sharp-b") => Ok(Some(Mmc3Revision::SharpB)),
+        Some("alt") => Ok(Some(Mmc3Revision::Alt)),
+        Some("mmc6") => Ok(Some(Mmc3Revision::Mmc6)),
+        Some(other) => {
+            crate::say(&format!(
+                "ratnes: unknown --board-revision '{}' (expected sharp-b, alt, or mmc6)\n",
+                other
+            ));
+            Err(())
+        }
+    }
+}
+
+fn apply_board_revision(nes: &mut Nes, revision_override: Option<Mmc3Revision>) {
+    // A NES 2.0 header with an explicit submapper takes precedence over the CLI override.
+    if nes.cart.rom.header.nes2 && nes.cart.rom.header.submapper != 0 {
+        return;
+    }
+    if let Some(rev) = revision_override {
+        nes.cart.set_mmc3_revision(rev);
+    }
 }
 
 fn validate_options(options: &Options) -> bool {
@@ -286,10 +324,42 @@ fn load_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Option<Movie
         Some(p) => p,
         None => return Ok(None),
     };
-    match load_movie_path(path, options.force, image, rom) {
-        Ok(m) => Ok(Some(m)),
-        Err(()) => Err(()),
+    let is_fm2 = path.ends_with(".fm2");
+    let is_rnm = path.ends_with(".rnm");
+    if !is_fm2 && !is_rnm {
+        crate::say("ratnes: unknown movie extension (expected .fm2 or .rnm)\n");
+        return Err(());
     }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read movie file\n");
+            return Err(());
+        }
+    };
+    let m = if is_fm2 {
+        movie::fm2::parse(&bytes)
+    } else {
+        movie::rnm::parse(&bytes)
+    };
+    let m = match m {
+        Ok(m) => m,
+        Err(err) => {
+            crate::say(&format!("ratnes: {}\n", err.describe()));
+            return Err(());
+        }
+    };
+    if let Some(issue) = crate::moviecmd::find_replay_issue(&m, &bytes, is_fm2) {
+        crate::say(&format!(
+            "ratnes: movie line {}: cannot replay {}\n",
+            issue.line, issue.reason
+        ));
+        return Err(());
+    }
+    if !options.force && !verify_rom_hashes(&m, image, rom) {
+        return Err(());
+    }
+    Ok(Some(m))
 }
 
 fn verify_rom_hashes(m: &Movie, image: &[u8], rom: &Rom) -> bool {
@@ -376,28 +446,123 @@ fn frame_for(loaded: Option<&Movie>, index: u64) -> Frame {
     }
 }
 
-fn run_normal(
+fn max_frame_cycles(region: Region) -> u64 {
+    // Upper bound on CPU cycles between two vertical blank starts.
+    // NTSC has 262 scanlines x 341 dots; PAL/Dendy have 312 x 341 dots.
+    // 313 scanlines plus the maximum alignment byte (255 master clocks) safely
+    // covers every region and power-on phase.
+    // https://www.nesdev.org/wiki/PPU_frame_timing
+    let t = nes::clock::timing(region);
+    (313u64 * 341 * t.ppu_div + 255) / t.cpu_div + 2
+}
+
+fn should_stop(
+    state: &RunState,
+    options: &Options,
+    no_explicit_limit: bool,
+    pure_event_movie: bool,
+    movie_len: Option<u64>,
+    stop_after_cycle: Option<u64>,
+) -> bool {
+    if options.cycles != 0 && state.total_cycles >= options.cycles {
+        return true;
+    }
+    if options.frames != 0 && state.completed_frames >= options.frames {
+        return true;
+    }
+    if no_explicit_limit && !pure_event_movie {
+        if let Some(len) = movie_len {
+            if state.completed_frames >= len {
+                return true;
+            }
+        }
+    }
+    if let Some(limit) = stop_after_cycle {
+        if state.total_cycles >= limit {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_cycle_events(
+    events: &[CycleEvent],
+    event_idx: &mut usize,
+    active_input: &mut Input,
     nes: &mut Nes,
     out: &mut Output,
     image: &[u8],
     power_on: PowerOn,
-    loaded_movie: Option<&Movie>,
+    revision_override: Option<Mmc3Revision>,
+    state: &mut RunState,
+    options: &Options,
+) -> bool {
+    while *event_idx < events.len() && events[*event_idx].cycle == state.total_cycles {
+        let ev = events[*event_idx];
+        if ev.power {
+            if !power_cycle(nes, out, image, power_on, revision_override, options.wav.is_some()) {
+                return false;
+            }
+            if let Some(ref mut cov) = state.coverage {
+                cov.on_power_cycle();
+            }
+        }
+        *active_input = Input { pads: ev.pads, reset: ev.reset };
+        if options.record.is_some() {
+            state.recorded_events.push(ev);
+        }
+        *event_idx += 1;
+    }
+    true
+}
+
+fn finish_frame(
+    nes: &mut Nes,
+    out: &Output,
+    state: &mut RunState,
+    frame_start_master: u64,
+    cur_frame: Frame,
+    pure_event_movie: bool,
+    options: &Options,
+) -> bool {
+    if let Some(ref mut cov) = state.coverage {
+        cov.on_frame_boundary();
+    }
+    if !nes.ports.polled {
+        state.lag_frames += 1;
+    }
+    nes.ports.polled = false;
+    state.tracker.on_frame_end(
+        state.completed_frames,
+        frame_start_master,
+        state.total_master,
+        &nes.ram,
+    );
+    if options.record.is_some() && !pure_event_movie {
+        state.recorded.push(cur_frame);
+    }
+    state.completed_frames += 1;
+    on_frame_boundary(nes, out, state, options)
+}
+
+fn new_run_state(
+    timing: nes::clock::Timing,
     options: &Options,
     split_specs: Vec<crate::events::SplitSpec>,
     intervals: Vec<crate::events::IntervalSpec>,
-) -> ExitCode {
-    let timing = nes::clock::timing(nes.region);
+) -> RunState {
     let resampler = if options.wav.is_some() {
         Some(crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div))
     } else {
         None
     };
-    let mut state = RunState {
+    RunState {
         completed_frames: 0,
         lag_frames: 0,
         total_cycles: 0,
         total_master: 0,
         recorded: Vec::new(),
+        recorded_events: Vec::new(),
         resampler,
         trace_lines: String::new(),
         held_at_fetch: false,
@@ -405,82 +570,139 @@ fn run_normal(
         coverage: if options.coverage.is_some() { Some(crate::coverage::Coverage::new()) } else { None },
         tracker: crate::events::SplitTracker::new(split_specs),
         intervals,
-    };
+    }
+}
 
+fn can_use_fast_path(
+    events: &[CycleEvent],
+    event_idx: usize,
+    total_cycles: u64,
+    frame_cycle_bound: u64,
+    pure_event_movie: bool,
+    state: &RunState,
+    options: &Options,
+) -> bool {
+    let next_event_far = event_idx >= events.len()
+        || (events[event_idx].cycle > total_cycles
+            && events[event_idx].cycle - total_cycles > frame_cycle_bound);
+    next_event_far
+        && options.cycles == 0
+        && !options.trace
+        && state.entry.is_none()
+        && state.coverage.is_none()
+        && state.resampler.is_none()
+        && !pure_event_movie
+}
+
+fn step_fast_frame(
+    nes: &mut Nes,
+    out: &mut Output,
+    state: &mut RunState,
+    active_input: Input,
+    frame_start_master: u64,
+    cur_frame: Frame,
+    options: &Options,
+) -> bool {
+    state.tracker.on_cycle_input(active_input.pads[0]);
+    let cycles_before = nes.counters.cycles;
+    let master_before = nes.counters.master;
+    nes.run_frame(active_input, out);
+    state.total_cycles += nes.counters.cycles.wrapping_sub(cycles_before);
+    state.total_master += nes.counters.master.wrapping_sub(master_before);
+    finish_frame(nes, out, state, frame_start_master, cur_frame, false, options)
+}
+
+fn run_normal(
+    nes: &mut Nes,
+    out: &mut Output,
+    image: &[u8],
+    power_on: PowerOn,
+    revision_override: Option<Mmc3Revision>,
+    loaded_movie: Option<&Movie>,
+    options: &Options,
+    split_specs: Vec<crate::events::SplitSpec>,
+    intervals: Vec<crate::events::IntervalSpec>,
+) -> ExitCode {
+    let timing = nes::clock::timing(nes.region);
+    let mut state = new_run_state(timing, options, split_specs, intervals);
     let movie_len = match loaded_movie {
         Some(m) => Some(m.frames.len() as u64),
         None => None,
     };
+    let events: &[CycleEvent] = match loaded_movie {
+        Some(m) => &m.events,
+        None => &[],
+    };
+    let pure_event_movie = match loaded_movie {
+        Some(m) => m.frames.is_empty() && !m.events.is_empty(),
+        None => false,
+    };
     let no_explicit_limit = options.frames == 0 && options.cycles == 0;
+    let stop_after_cycle = if pure_event_movie && no_explicit_limit {
+        let last = events[events.len() - 1].cycle;
+        if last == u64::MAX { None } else { Some(last + 1) }
+    } else {
+        None
+    };
+    let frame_cycle_bound = max_frame_cycles(nes.region);
+    let mut event_idx: usize = 0;
     let mut cur_frame = frame_for(loaded_movie, 0);
+    let mut active_input = Input::none();
     let mut frame_start_master: u64 = 0;
     let mut in_frame = false;
 
     loop {
-        if options.cycles != 0 && state.total_cycles >= options.cycles {
+        if should_stop(&state, options, no_explicit_limit, pure_event_movie, movie_len, stop_after_cycle) {
             break;
-        }
-        if options.frames != 0 && state.completed_frames >= options.frames {
-            break;
-        }
-        if no_explicit_limit {
-            if let Some(len) = movie_len {
-                if state.completed_frames >= len {
-                    break;
-                }
-            }
         }
         if !in_frame {
+            if !pure_event_movie {
+                if state.completed_frames > 0 && cur_frame.power {
+                    if !power_cycle(nes, out, image, power_on, revision_override, options.wav.is_some()) {
+                        return ExitCode::FAILURE;
+                    }
+                    if let Some(ref mut cov) = state.coverage {
+                        cov.on_power_cycle();
+                    }
+                }
+                active_input = Input { pads: cur_frame.pads, reset: cur_frame.reset };
+            }
             frame_start_master = state.total_master;
-            state.tracker.on_frame_start(cur_frame.pads[0], frame_start_master);
             in_frame = true;
+            if can_use_fast_path(events, event_idx, state.total_cycles, frame_cycle_bound, pure_event_movie, &state, options) {
+                if !step_fast_frame(nes, out, &mut state, active_input, frame_start_master, cur_frame, options) {
+                    return ExitCode::FAILURE;
+                }
+                cur_frame = frame_for(loaded_movie, state.completed_frames);
+                in_frame = false;
+                continue;
+            }
+        }
+        if !apply_cycle_events(events, &mut event_idx, &mut active_input, nes, out, image, power_on, revision_override, &mut state, options) {
+            return ExitCode::FAILURE;
         }
         let prev_frame = nes.frames();
-        if !step_one_cycle(nes, out, &mut state, cur_frame, options) {
+        state.tracker.on_cycle_input(active_input.pads[0]);
+        if !step_one_cycle(nes, out, &mut state, active_input, options) {
             return ExitCode::FAILURE;
         }
         if nes.frames() != prev_frame {
-            if let Some(ref mut cov) = state.coverage {
-                cov.on_frame_boundary();
-            }
-            if !nes.ports.polled {
-                state.lag_frames += 1;
-            }
-            nes.ports.polled = false;
-            state.tracker.on_frame_end(
-                state.completed_frames,
-                frame_start_master,
-                state.total_master,
-                &nes.ram,
-            );
-            in_frame = false;
-            if options.record.is_some() {
-                state.recorded.push(cur_frame);
-            }
-            state.completed_frames += 1;
-            if !on_frame_boundary(nes, out, &state, options) {
+            if !finish_frame(nes, out, &mut state, frame_start_master, cur_frame, pure_event_movie, options) {
                 return ExitCode::FAILURE;
             }
             cur_frame = frame_for(loaded_movie, state.completed_frames);
-            if cur_frame.power {
-                if !power_cycle(nes, out, image, power_on, options.wav.is_some()) {
-                    return ExitCode::FAILURE;
-                }
-                if let Some(ref mut cov) = state.coverage {
-                    cov.on_power_cycle();
-                }
-            }
+            in_frame = false;
         }
     }
 
-    finish_outputs(nes, out, image, power_on, &state, options)
+    finish_outputs(nes, out, image, power_on, loaded_movie, &state, options)
 }
 
 fn step_one_cycle(
     nes: &mut Nes,
     out: &mut Output,
     state: &mut RunState,
-    cur_frame: Frame,
+    input: Input,
     options: &Options,
 ) -> bool {
     if nes.cpu.sync() {
@@ -503,7 +725,6 @@ fn step_one_cycle(
         state.held_at_fetch = false;
     }
     let master_before = nes.counters.master;
-    let input = Input { pads: cur_frame.pads, reset: cur_frame.reset };
     if let Some(ref mut cov) = state.coverage {
         let snap = cov.before_cycle(nes, input.reset);
         nes.cycle(input, out);
@@ -530,6 +751,7 @@ fn power_cycle(
     out: &mut Output,
     image: &[u8],
     power_on: PowerOn,
+    revision_override: Option<Mmc3Revision>,
     want_audio: bool,
 ) -> bool {
     let rom = match cart::parse(image) {
@@ -546,6 +768,7 @@ fn power_cycle(
             return false;
         }
     };
+    apply_board_revision(nes, revision_override);
     *out = Output::new();
     out.want_audio = want_audio;
     true
@@ -580,6 +803,7 @@ fn finish_outputs(
     out: &Output,
     image: &[u8],
     power_on: PowerOn,
+    loaded_movie: Option<&Movie>,
     state: &RunState,
     options: &Options,
 ) -> ExitCode {
@@ -611,7 +835,7 @@ fn finish_outputs(
         }
     }
     if let Some(ref path) = options.record {
-        if !write_recording(path, image, nes, power_on, &state.recorded) {
+        if !write_recording(path, image, nes, power_on, loaded_movie, &state.recorded, &state.recorded_events) {
             return ExitCode::FAILURE;
         }
     }
@@ -681,19 +905,29 @@ fn write_recording(
     image: &[u8],
     nes: &Nes,
     power_on: PowerOn,
+    loaded_movie: Option<&Movie>,
     frames: &[Frame],
+    events: &[CycleEvent],
 ) -> bool {
     let mut m = Movie::new();
     m.header.region = to_movie_region(nes.region);
     m.header.power_on = to_movie_power_on(power_on);
     m.header.rom_sha256 = Some(movie::sha256::sha256(image));
     m.header.rom_md5 = Some(prg_chr_md5(&nes.cart.rom.prg, &nes.cart.rom.chr));
-    m.header.ports = [PortDevice::Gamepad, PortDevice::Gamepad];
+    m.header.ports = match loaded_movie {
+        Some(src) => src.header.ports,
+        None => [PortDevice::Gamepad, PortDevice::Gamepad],
+    };
     m.header.expansion = ExpansionDevice::None;
     let mut i = 0;
     while i < frames.len() {
         m.frames.push(frames[i]);
         i += 1;
+    }
+    let mut j = 0;
+    while j < events.len() {
+        m.events.push(events[j]);
+        j += 1;
     }
     let text = movie::rnm::write(&m);
     if std::fs::write(path, text).is_err() {

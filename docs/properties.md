@@ -17,8 +17,9 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 
 - [x] A published 17,868-frame run replays from power-on to the ending (`tests/games_smb.py`).
 - [ ] Every behaviour of the machine that the game exercises during that run is pinned by a
-      hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: what is
-      left is the exact timing of `$2002`'s flags and four constants marked `UNPINNED`.
+      hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: `$2002`'s
+      flag timing now passes (147 of 147 on AccuracyCoin), leaving four constants marked
+      `UNPINNED` on the game's path.
 - [x] AccuracyCoin passes whole, 147 of 147 (#18). The last test, Implicit DMA Abort, depends on
       the revision of the chip, so it became a power-on parameter
       ([nondeterminism.md](nondeterminism.md)); the default is the later chips' behaviour.
@@ -59,8 +60,8 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/cpu` | `pins`, `clock`, reset and power-on, the savestate codec: for every CPU state, bus byte and line level | 85 | 0 |
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 91 | 0 |
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 69 | 0 |
-| `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 93 | 0 |
-| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 81 | 0 |
+| `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 96 | 0 |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 82 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 74 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 30 | 0 |
 
@@ -76,7 +77,7 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 |---|---|---|
 | `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding; the loader's ranges as invariants of every reachable state | |
 | `crates/cart` | Every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers; `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | `Cart::new` (which board a header selects); the codec theorems assume each RAM is under 2^32 bytes |
-| `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
+| `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes; `save`, `key` and `load` against a written encoding, with round-trip and key injectivity ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
 | `crates/nes` | The clock (divider table, dots per CPU cycle, the access instants), the controller ports, the DMA unit (all 18 methods), and the memory map for RAM, open bus, the cartridge, the APU's registers, the ports and `$4014` ([semantics-nes.md](semantics-nes.md)) | `cycle` as a whole: it needs the CPU's cycle model and the PPU's specification first; the PPU's registers are a parameter of the memory map |
 | `crates/ppu` | Not started | |
 
@@ -144,12 +145,14 @@ except the last, which says so.
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
 The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)
-(verdicts that a ROM leaves in memory: 110 of 127 pass) and
-[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 50
-of 59), which record what every ROM of [the collection](../tools/fetch-test-roms.sh) does, pass or
-not. `tests/test_blargg.py` and `tests/test_host.py` assert each line exactly, so a fix has to
-update the file and a regression fails the suite. `tools/matrix.sh` regenerates both. Twelve ROMs
-need a board that is not written.
+(verdicts that a ROM leaves in memory: 110 of 127 pass, 12 unsupported),
+[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 63
+of 72 pass, including `dmc_dma_during_read4/double_2007_read.nes`), and
+[`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 5 of 7 pass,
+including `nmi_sync/demo_ntsc.nes`), which record what every ROM of
+[the collection](../tools/fetch-test-roms.sh) does, pass or not. `tests/test_blargg.py` and
+`tests/test_host.py` assert each line exactly, so a fix has to update the file and a regression
+fails the suite. `tools/matrix.sh` regenerates them. Twelve ROMs need a board that is not written.
 
 Constants that no test here checks yet are marked `UNPINNED` in the source.
 
