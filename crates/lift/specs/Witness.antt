@@ -1,0 +1,136 @@
+-- A binary movie holds two raw controller bytes per frame. Every
+-- accepted stamp is tied to the parsed image, launch parameters,
+-- target and the consumed prefix of those exact bytes.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Ines use parse_rom
+from Rattle.cart.types use Ntsc, Rom
+from Rattle.lift.specs.Machine use input_start_held
+from Rattle.lift.specs.R1 use IsNromPowerOn', LegalInput, matches, unit
+from Rattle.lift.types use
+    witness-Boot as Boot, witness-Receipt as Receipt, witness-Target as Target
+from Rattle.nes.specs.Clock use clock_power_on, timing_spec
+from Rattle.nes.specs.Launch use Fixed
+from Rattle.nes.specs.Watch use Frame
+from Rattle.nes.types use Input, Nes, Output, PowerOn, RamInit
+from RattleGenerated.Prelude use Bool, List, Ok, [], false, length, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use get_or
+
+from Prim.Native.Nat use bit_and
+from Rattle.lift.specs.Cert use
+    cert_bytes_bound_t, cert_bytes_flags, cert_bytes_goals, cert_bytes_prg_len,
+    cert_bytes_require_dmc_silent, cert_bytes_wait_for_start, goal_holds_spec
+from Rattle.lift.specs.Safety use DmcSilentBound, GameBoundSafe, safe_instr
+from Rattle.lift.types use cert-VerifiedClaim as Claim, cert-GoalRec as Goal, witness-Bracket as Bracket
+from RattleGenerated.Prelude use Some, eqb, leb, ltb, not, ◌⊎◌
+from native.List use get_elem?
+
+abbrev pub Console : Type 0
+Console = Nes
+
+abbrev pub power : Boot → PowerOn
+power b = record {
+    ram = RamInit.Fill 0; alignment = b.alignment; ane_magic = b.ane;
+    lxa_magic = b.lxa; unexpected_dmc_reload = b.reload
+}
+
+abbrev pub Booted : List ℕ → Boot → Nes → Type 0
+Booted image b a = (r : Rom) × (parse_rom image ≡ Ok r)
+    × (r.header.region ≡ Ntsc) × (r.header.mapper ≡ 0)
+    × (a.cart.rom ≡ r)
+    × (a.clock ≡ clock_power_on (timing_spec Ntsc) b.alignment)
+    × (a.cpu.ane_const ≡ b.ane) × (a.cpu.lxa_const ≡ b.lxa)
+    × (a.dma.unexpected_dmc_reload ≡ b.reload)
+    × IsNromPowerOn' r.prg a × (a.counters.cycles ≡ 0)
+    × Fixed r (power b) a
+    × (b.alignment < 256) × (b.ane < 256) × (b.lxa < 256)
+
+abbrev pub Fits : Target → Type 0
+Fits g = (g.left < 2048) × (g.right < 2048)
+
+abbrev pub hit : Target → List ℕ → Bool
+hit g ram = matches (g.left, g.x) ram && matches (g.right, g.y) ram
+
+abbrev pub entry : List ℕ → ℕ → Input
+entry raw j = record {
+    pads = get_or raw (2 * j) 0 ∷ get_or raw (2 * j + 1) 0 ∷ [];
+    reset = false
+}
+
+abbrev pub After : Nes → Nes
+After a = record a { ports = record a.ports { polled = false } }
+
+abbrev pub Active : Bool → Input → Bool
+Active begun i = begun || input_start_held i
+
+abbrev pub Supplied : List ℕ → ℕ → Input → Type 0
+Supplied raw j i = (2 * j + 1 < length raw) × (i ≡ entry raw j) × LegalInput i
+
+-- j is the number of whole frames before this call. The two
+-- returned counts refer to this call and its continuation only.
+pub data Movie (raw : List ℕ) (g : Target) : ℕ → Nes → Bool → ℕ → ℕ → Nes → Type 0 where
+    win : {j : ℕ} {a z : Nes} {b : Bool} {i : Input} (x y : Output) →
+        Supplied raw j i → Frame a i x z y → hit g z.ram ≡ true →
+        Movie raw g j a b 1 (unit (Active b i)) z
+    miss : {j : ℕ} {a u z : Nes} {b : Bool} {i : Input} {k d : ℕ} (x y : Output) →
+        Supplied raw j i → Frame a i x u y → hit g u.ram ≡ false →
+        Movie raw g (j + 1) (After u) (Active b i) k d z →
+        Movie raw g j a b (1 + k) (unit (Active b i) + d) z
+
+abbrev pub Prefix : List ℕ → Target → Nes → ℕ → Nes → Bool → ℕ → Type 0
+Prefix raw g a j u b paid = (k d : ℕ) (z : Nes) →
+    Movie raw g j u b k d z → Movie raw g 0 a false (j + k) (paid + d) z
+
+abbrev pub Played : List ℕ → Target → Nes → Receipt → Type 0
+Played raw g a p =
+    (z : Nes) × (z.counters.cycles ≡ p.cycles) × (p.billed ≤ p.frames)
+    × (0 < p.frames) × (2 * p.frames ≤ length raw)
+    × Movie raw g 0 a false p.frames p.billed z
+
+abbrev pub Verified : List ℕ → List ℕ → Boot → Target → Receipt → Type 0
+Verified image raw b g p = (length raw % 2 ≡ 0) × Fits g ×
+    ((a : Nes) × Booted image b a × Played raw g a p)
+
+
+abbrev pub implied : Target → Goal → Bool
+implied g v = not (leb 256 v.addr && ltb v.addr 512) &&
+    ((eqb v.addr g.left && eqb (bit_and g.x v.mask) v.val)
+        || (eqb v.addr g.right && eqb (bit_and g.y v.mask) v.val))
+
+abbrev pub Through : Target → List Goal → ℕ → Type 0
+Through g goals j = (k : ℕ) (v : Goal) → k < j →
+    get_elem? goals k ≡ Some v → implied g v ≡ true
+
+abbrev pub Covers : Target → List Goal → Type 0
+Covers g goals = Through g goals (length goals)
+
+abbrev pub Flags : List ℕ → Type 0
+Flags blob = (8 ≤ length blob) × (get_or blob 6 0 ≡ 3) × (get_or blob 7 0 ≡ 0)
+
+abbrev pub Strict : Rom → Type 0
+Strict r = (r.header.submapper ≡ 0) × (r.header.trainer ≡ false) × (length r.trainer ≡ 0) ×
+    ((length r.prg ≡ 16384) ⊎ (length r.prg ≡ 32768))
+
+-- Exactly the success guarantee of verify_certificate_claim.
+-- Keep all the fields bound to the byte stream even when some are
+-- unused by the interval theorem (e.g. optional PRG length).
+abbrev pub Checked : List ℕ → List ℕ → Claim → Type 0
+Checked prg blob c =
+    (c.bound_t ≡ cert_bytes_bound_t blob)
+    × (c.flags ≡ cert_bytes_flags blob)
+    × (c.wait_for_start ≡ cert_bytes_wait_for_start blob)
+    × (c.require_dmc_silent ≡ cert_bytes_require_dmc_silent blob)
+    × (c.prg_len ≡ cert_bytes_prg_len blob)
+    × (c.goals ≡ cert_bytes_goals blob)
+    × GameBoundSafe safe_instr prg (goal_holds_spec c.goals) c.bound_t c.wait_for_start
+    × (c.require_dmc_silent ≡ true → DmcSilentBound prg c.bound_t c.wait_for_start)
+
+abbrev pub Justified : List ℕ → List ℕ → Target → ℕ → Type 0
+Justified prg blob g d =
+    Flags blob × ((c : Claim) × (c.wait_for_start ≡ true) × (c.require_dmc_silent ≡ true)
+        × Covers g c.goals × Checked prg blob c × (c.bound_t ≡ d) × (c.flags ≡ 3))
+
+abbrev pub Paired : List ℕ → List ℕ → List ℕ → Boot → Target → Bracket → Type 0
+Paired image blob raw b g r =
+    (length raw % 2 ≡ 0) × Fits g ×
+    ((a : Nes) × Booted image b a × Strict a.cart.rom × (r.prg ≡ a.cart.rom.prg)
+        × Justified r.prg blob g r.lower × Played raw g a r.upper)

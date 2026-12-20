@@ -1,0 +1,267 @@
+//! Check a frame-held movie against two RAM comparisons.
+//! https://www.nesdev.org/wiki/Standard_controller
+//! https://www.nesdev.org/wiki/NROM
+//! https://www.nesdev.org/wiki/CPU_power_up_state
+#![dialect(Rust)]
+
+use cart::{parse, Region};
+use nes::{Input, Nes, Output, PowerOn, RamInit};
+use nes::watch::frame;
+use crate::{GoalRec, start_held, verify_certificate_claim};
+
+#[derive(Clone, Copy)]
+pub struct Boot {
+    pub alignment: u8,
+    pub ane: u8,
+    pub lxa: u8,
+    pub reload: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub left: u16,
+    pub x: u8,
+    pub right: u16,
+    pub y: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Reject {
+    Image,
+    Region,
+    Mapper,
+    Boot,
+    Address,
+    OddLength,
+    Unchecked,
+    NoMatch,
+    Flags,
+    Certificate,
+    Goal,
+    Profile,
+}
+
+#[derive(Clone, Copy)]
+pub struct Receipt {
+    pub frames: usize,
+    pub billed: usize,
+    pub cycles: u64,
+}
+
+fn power(b: Boot) -> PowerOn
+    ensures same { result ≡ specs.witness.power b }
+{
+    PowerOn {
+        ram: RamInit::Fill(0),
+        alignment: b.alignment,
+        ane_magic: b.ane,
+        lxa_magic: b.lxa,
+        unexpected_dmc_reload: b.reload,
+    }
+}
+
+fn launch(image: &[u8], b: Boot) -> Result<Nes, Reject>
+    ensures boot { (a : specs.witness.Console) → result ≡ Ok a → specs.witness.Booted image.now b a }
+{
+    let r = match parse(image) {
+        Ok(rom) => rom,
+        Err(_) => return Err(Reject::Image),
+    };
+    if r.header.mapper != 0 {
+        return Err(Reject::Mapper);
+    }
+    match r.header.region {
+        Region::Ntsc => (),
+        _ => return Err(Reject::Region),
+    }
+    let n = match Nes::power_on(r, power(b)) {
+        Ok(nes) => nes,
+        Err(_) => return Err(Reject::Boot),
+    };
+    Ok(n)
+}
+
+fn matches(g: Target, n: &Nes) -> bool
+    requires fits { specs.witness.Fits g }
+    ensures value { result ≡ specs.witness.hit g n.now.ram }
+{
+    let a = n.ram[g.left as usize];
+    let b = n.ram[g.right as usize];
+    a == g.x && b == g.y
+}
+
+fn input(raw: &[u8], j: usize) -> Input
+    requires in_bounds { 2 * j + 1 < length raw.now }
+    ensures supplied { specs.witness.Supplied raw.now j result }
+{
+    Input { pads: [raw[2 * j], raw[2 * j + 1]], reset: false }
+}
+
+fn active(begun: bool, i: Input) -> bool
+    ensures starts { result ≡ specs.witness.Active begun i }
+{
+    begun || start_held(i.pads[0], i.pads[1])
+}
+
+fn play(mut n: Nes, raw: &[u8], g: Target) -> Result<Receipt, Reject>
+    requires fits { specs.witness.Fits g }
+    ensures play { (p : types.witness-Receipt) → result ≡ Ok p → specs.witness.Played raw.now g n p }
+{
+    let mut out = Output::new();
+    let mut billed = 0usize;
+    let mut begun = false;
+    let mut j = 0usize;
+    while j < raw.len() / 2 {
+        let i = input(raw, j);
+        begun = active(begun, i);
+        if begun {
+            billed += 1;
+        }
+        if !frame(&mut n, i, &mut out) {
+            return Err(Reject::Unchecked);
+        }
+        if matches(g, &n) {
+            return Ok(Receipt { frames: j + 1, billed, cycles: n.counters.cycles });
+        }
+        n.ports.polled = false;
+        j += 1;
+    }
+    Err(Reject::NoMatch)
+}
+
+/// A pair of bytes per frame, first controller then second. No
+/// reset or power commands. Ignore the suffix after the first hit.
+pub fn verify(image: &[u8], raw: &[u8], b: Boot, g: Target) -> Result<Receipt, Reject>
+    ensures accepted {
+        (p : types.witness-Receipt) → result ≡ Ok p → specs.witness.Verified image.now raw.now b g p
+    }
+{
+    if raw.len() % 2 != 0 {
+        return Err(Reject::OddLength);
+    }
+    if g.left >= 2048 || g.right >= 2048 {
+        return Err(Reject::Address);
+    }
+    let machine = match launch(image, b) {
+        Ok(nes) => nes,
+        Err(err) => return Err(err),
+    };
+    play(machine, raw, g)
+}
+
+pub struct Bracket {
+    pub lower: u32,
+    pub upper: Receipt,
+    pub prg: Vec<u8>,
+}
+
+// One of the requested equalities has to imply *this* goal record.
+// A stack write may be visible at a frame end before it is visible
+// to the lifted machine. The certificate cannot test such a byte.
+fn implied(g: Target, v: GoalRec) -> bool
+    ensures value { result ≡ specs.witness.implied g v }
+{
+    if v.addr >= 256 && v.addr < 512 {
+        return false;
+    }
+    (v.addr == g.left && (g.x & v.mask) == v.val)
+        || (v.addr == g.right && (g.y & v.mask) == v.val)
+}
+
+fn covers(g: Target, goals: &[GoalRec]) -> bool
+    ensures all { result ≡ true → specs.witness.Covers g goals.now }
+{
+    let mut j = 0usize;
+    while j < goals.len() {
+        let test = goals[j];
+        if !implied(g, test) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn flags(blob: &[u8]) -> bool
+    ensures accepted { result ≡ true → specs.witness.Flags blob.now }
+{
+    if blob.len() < 8 {
+        return false;
+    }
+    let lo = blob[6];
+    let hi = blob[7];
+    lo == 3 && hi == 0
+}
+
+fn certified(prg: &[u8], blob: &[u8], g: Target) -> Result<u32, Reject>
+    ensures lower {
+        (d : ℕ) → result ≡ Ok d → specs.witness.Justified prg.now blob.now g d
+    }
+{
+    if !flags(blob) {
+        return Err(Reject::Flags);
+    }
+    let c = match verify_certificate_claim(prg, blob) {
+        Ok(cert) => cert,
+        Err(_) => return Err(Reject::Certificate),
+    };
+    if c.flags != 3 || !c.wait_for_start || !c.require_dmc_silent {
+        return Err(Reject::Flags);
+    }
+    if !covers(g, &c.goals) {
+        return Err(Reject::Goal);
+    }
+    Ok(c.bound_t)
+}
+
+// The bracket follows the standalone lower checker's header profile.
+// https://www.nesdev.org/wiki/INES
+// https://www.nesdev.org/wiki/NES_2.0
+fn clean(image: &[u8], nes2: bool) -> bool {
+    if image.len() < 16 || (image[7] & 3) != 0 {
+        return false;
+    }
+    nes2 || ((image[7] & 12) == 0 && image[12] == 0 && image[13] == 0
+        && image[14] == 0 && image[15] == 0)
+}
+
+fn profile(n: &Nes) -> bool
+    ensures strict { result ≡ true → specs.witness.Strict n.now.cart.rom }
+{
+    let size = n.cart.rom.prg.len();
+    n.cart.rom.header.submapper == 0 && !n.cart.rom.header.trainer && n.cart.rom.trainer.is_empty()
+        && (size == 16384 || size == 32768)
+}
+
+/// Verify both directions against a single parse. Report the actual
+/// bytes used in the lower checker, so the caller can name the program.
+pub fn bracket(image: &[u8], blob: &[u8], raw: &[u8], b: Boot, g: Target) -> Result<Bracket, Reject>
+    ensures paired {
+        (r : types.witness-Bracket) → result ≡ Ok r →
+            specs.witness.Paired image.now blob.now raw.now b g r
+    }
+{
+    if raw.len() % 2 != 0 {
+        return Err(Reject::OddLength);
+    }
+    if g.left >= 2048 || g.right >= 2048 {
+        return Err(Reject::Address);
+    }
+    let machine = match launch(image, b) {
+        Ok(nes) => nes,
+        Err(err) => return Err(err),
+    };
+    if !profile(&machine) || !clean(image, machine.cart.rom.header.nes2) {
+        return Err(Reject::Profile);
+    }
+    let prg = machine.cart.rom.prg.clone();
+    let lower = match certified(&prg, blob, g) {
+        Ok(d) => d,
+        Err(err) => return Err(err),
+    };
+    let upper = match play(machine, raw, g) {
+        Ok(r) => r,
+        Err(err) => return Err(err),
+    };
+    Ok(Bracket { lower, upper, prg })
+}
