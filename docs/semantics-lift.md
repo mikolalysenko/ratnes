@@ -37,9 +37,10 @@ is a fixed parameter of the transition relation. Mutable state is `LState`:
 At power-on (`l_power_on prg`), RAM is all `$00` (`replicate 2048 0`), CPU
 registers are `(exec_reset cpu0).regs` from `power_on_raw_regs` (`A=X=Y=0`,
 `S=$FD`, `P=$24` with `U=1, I=1`, `PC=prg[$FFFC..$FFFD]`), all PPU/NMI/DMC
-booleans are `false` (including `vblank = false`, matching `Ppu::power_on`;
-consoles powering on with VBlank set are outside the statement until #30 is
-resolved), `ports` is `lports_power_on`, and `until_tick = 0`.
+booleans are `false` (including `vblank = false` in **L**'s abstraction, where
+it tracks interrupt exposure since `$2002` is an oracle and warm-up suppresses NMI
+before the first tick — `R1InitialFlag.antt`; `R1Choices.span` spans every
+initial `Picture`), `ports` is `lports_power_on`, and `until_tick = 0`.
 
 ### Memory agreement and the controller bit-1 decision (`MemAgrees`)
 
@@ -616,8 +617,8 @@ little-endian fields decoded directly from `bytes`, every run of **L** from
 that clock convention, every state strictly before `cl.bound_t` satisfies
 `SafeAt safe_instr` (and `DmcSilentAt` when `cl.require_dmc_silent` is set),
 and by `safe_instr_progress` no safe state before `cl.bound_t` can get stuck.
-Console-level conclusions remain conditional on discharging Theorem R1 (NTSC
-only, standard US NES controllers, power-on `vblank = false`).
+Console-level conclusions follow from `R1Console.lower` and `R1Choices.span`
+(no `Chips` premise; NTSC NROM, CPU RAM `$00`, US NES pads, every `Choice`/`Picture`).
 
 ## 7. The checker on a real game, and what limits it
 
@@ -694,8 +695,8 @@ Measurements below compare round 4 against the round 5 **proof-checked**
      with `frames_after_start false es < 152`, every reachable state with
      `frames_after_start false es < 152` satisfies `SafeAt safe_instr`, and no
      instruction strictly before `152` enables the DMC channel.
-   - Conditional on Theorem R1 (NTSC only, standard US NES controllers, power-on
-     `vblank = false`).
+   - Carried to the console by `R1Console.lower` and `R1Choices.span` (NTSC NROM,
+     US NES pads, CPU RAM `$00`, every `Picture`).
 4. **Latest `from-start` run** (`main` `6354c58d`, hosted run `50652512381`,
    same flags, goals, and program checks): `accepted 155 clock=from-start`
    (`577 s`, peak `782 MiB` on the shared builder; certificate is private and
@@ -742,9 +743,8 @@ Of the seven findings from the independent review (#31):
    dirty/archaic iNES headers.
 4. **Two clock conventions (closed):** documented in Section 2 and stated beside
    every quoted number in Section 7.
-5. **Power-on `vblank` and US NES controller scope (still open / scoped):**
-   `l_power_on` fixes `vblank = false` (#30) and `MemAgrees` assumes standard US
-   NES-001 controllers (stated in Section 1 and Section 6).
+5. **Power-on `vblank` and US NES controller scope (PPU closed in R1; US pads scoped):**
+   `l_power_on` sets `vblank = false` for **L**'s interrupt-exposure abstraction (`R1InitialFlag.antt`), while `R1Choices.span` spans every `Picture` (`vblank`, `overflow`, CIRAM, OAM, palette); `MemAgrees` assumes standard US NES-001 pads.
 6. **Named progress lemma (closed):** `safe_state_progress` and
    `safe_instr_progress` are proved in `crates/lift/proofs/InterpProofs.antt`.
 7. **Missing tests, review mutations, and adversarial C-checker attacks (closed):**
