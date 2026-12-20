@@ -3,6 +3,7 @@
 
 #include "domain.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -14,30 +15,43 @@ typedef union {
     uint64_t w[RAM_WORDS];
 } RamPlane;
 
+_Static_assert(sizeof(RamPlane) == 2048, "RamPlane must be 2048 bytes");
+
 /*
  * Abstract state of L at a step boundary (idle loop, between NMI handlers).
+ * All padding bytes are explicit and kept zeroed for portable bytewise hashing/serialization.
  */
 typedef struct {
-    RamPlane ram_val;
-    RamPlane ram_mask;
-    uint16_t pc;
-    uint8_t  is_top;
-    uint8_t  _pad0;
-    Ab a, x, y, s, p;
-    Ab shift[2];
-    uint8_t strobe; /* AF_0, AF_1, AF_UNK */
-    uint8_t _pad1[3];
+    RamPlane ram_val;   /* offset 0..2047 */
+    RamPlane ram_mask;  /* offset 2048..4095 */
+    uint16_t pc;        /* offset 4096..4097 */
+    uint8_t  is_top;    /* offset 4098 */
+    uint8_t  _pad0;     /* offset 4099 (always 0) */
+    Ab a, x, y, s, p;   /* offset 4100..4109 */
+    Ab shift[2];        /* offset 4110..4113 */
+    uint8_t strobe;     /* offset 4114 (AF_0, AF_1, AF_UNK) */
+    uint8_t _pad1[5];   /* offset 4115..4119 (always 0) */
 } AbsState;
+
+_Static_assert(sizeof(AbsState) == 4120, "AbsState must be 4120 bytes with no hidden padding");
 
 /* Bitmask of which bits to KEEP at step boundaries (1 = keep, 0 = forget). */
 typedef struct {
-    RamPlane ram;
+    RamPlane ram;       /* offset 0..2047 */
     uint8_t a, x, y, s, p;
-    uint8_t ports; /* 0 = forget strobe & shifts, 1 = keep */
-    uint8_t _pad[2];
+    uint8_t ports;      /* 0 = forget strobe & shifts, 1 = keep */
+    uint8_t _pad[2];    /* always 0 */
 } KeepMask;
 
+_Static_assert(sizeof(KeepMask) == 2056, "KeepMask must be 2056 bytes with no hidden padding");
+
+static inline void state_zero_pad(AbsState *st) {
+    st->_pad0 = 0u;
+    memset(st->_pad1, 0, sizeof(st->_pad1));
+}
+
 static inline void keep_mask_all(KeepMask *km) {
+    memset(km, 0, sizeof(*km));
     memset(km->ram.b, 0xFF, RAM_SIZE);
     km->a = 0xFFu;
     km->x = 0xFFu;
@@ -45,7 +59,6 @@ static inline void keep_mask_all(KeepMask *km) {
     km->s = 0xFFu;
     km->p = 0xFFu;
     km->ports = 1u;
-    km->_pad[0] = km->_pad[1] = 0u;
 }
 
 static inline void state_set_top(AbsState *st) {
@@ -95,6 +108,7 @@ static inline void state_apply_keep(AbsState *st, const KeepMask *km) {
         st->shift[1] = ab_top();
         st->strobe = AF_UNK;
     }
+    state_zero_pad(st);
 }
 
 /* True iff a <= b (every concrete state in a is in b). */
@@ -148,7 +162,7 @@ static inline void state_join(AbsState *dst, const AbsState *a, const AbsState *
     dst->shift[0] = ab_join(a->shift[0], b->shift[0]);
     dst->shift[1] = ab_join(a->shift[1], b->shift[1]);
     dst->strobe = (uint8_t)(a->strobe | b->strobe);
-    dst->_pad1[0] = dst->_pad1[1] = dst->_pad1[2] = 0u;
+    memset(dst->_pad1, 0, sizeof(dst->_pad1));
     for (uint32_t i = 0; i < RAM_WORDS; i++) {
         uint64_t m = a->ram_mask.w[i] & b->ram_mask.w[i] & ~(a->ram_val.w[i] ^ b->ram_val.w[i]);
         dst->ram_mask.w[i] = m;
@@ -179,11 +193,64 @@ static inline uint64_t state_hash(const AbsState *st) {
                      ((uint64_t)st->shift[0].val << 32) | ((uint64_t)st->shift[0].mask << 40) |
                      ((uint64_t)st->shift[1].val << 48) | ((uint64_t)st->strobe << 56);
     h ^= meta2; h *= 1099511628211ull;
+    h ^= (uint64_t)st->shift[1].mask; h *= 1099511628211ull;
     for (uint32_t i = 0; i < RAM_WORDS; i++) {
         h ^= st->ram_val.w[i];  h *= 1099511628211ull;
         h ^= st->ram_mask.w[i]; h *= 1099511628211ull;
     }
     return h;
+}
+
+/* Goal predicate: conjunction of up to 8 RAM-byte clauses (eq / ne / ge / le). */
+#define GOAL_MAX_CLAUSES 8u
+
+typedef enum {
+    GOAL_OP_EQ = 0,
+    GOAL_OP_NE = 1,
+    GOAL_OP_GE = 2,
+    GOAL_OP_LE = 3
+} GoalOp;
+
+typedef struct {
+    uint16_t addr;   /* 0x0000..0x07FF */
+    uint8_t  op;     /* GoalOp */
+    uint8_t  val;
+} GoalClause;
+
+_Static_assert(sizeof(GoalClause) == 4, "GoalClause must be 4 bytes");
+
+typedef struct {
+    uint32_t   n_clauses;
+    GoalClause clauses[GOAL_MAX_CLAUSES];
+} GoalSpec;
+
+_Static_assert(sizeof(GoalSpec) == 36, "GoalSpec must be 36 bytes");
+
+/* Sound over-approximation: true if ANY concrete state in `st` can satisfy ALL clauses. */
+static inline bool goal_may_hold(const AbsState *st, const GoalSpec *g) {
+    if (!g || g->n_clauses == 0u) return false;
+    if (st->is_top) return true;
+    for (uint32_t i = 0; i < g->n_clauses; i++) {
+        Ab b = state_ram_get(st, g->clauses[i].addr);
+        uint8_t v = g->clauses[i].val;
+        switch (g->clauses[i].op) {
+            case GOAL_OP_EQ:
+                if (!ab_contains(b, v)) return false;
+                break;
+            case GOAL_OP_NE:
+                if (ab_is_known(b) && b.val == v) return false;
+                break;
+            case GOAL_OP_GE:
+                if (ab_hi(b) < v) return false;
+                break;
+            case GOAL_OP_LE:
+                if (ab_lo(b) > v) return false;
+                break;
+            default:
+                return true;
+        }
+    }
+    return true;
 }
 
 #endif /* LIFT_ABS_STATE_H */

@@ -270,17 +270,28 @@ static void diag_record(
 
 const char *giveup_reason_name(GiveUpReason r) {
     switch (r) {
-        case GIVEUP_NONE:          return "none";
-        case GIVEUP_INPUT_TOP:     return "input_top";
-        case GIVEUP_UNOFFICIAL_OP: return "unofficial_opcode";
-        case GIVEUP_WRITE_LIMIT:   return "write_limit";
-        case GIVEUP_JUMP_LIMIT:    return "jump_limit";
-        case GIVEUP_UNK_SP:        return "unknown_sp";
-        case GIVEUP_UNK_OPCODE:    return "unknown_opcode";
-        case GIVEUP_SIDE_COND:     return "side_condition";
-        case GIVEUP_PATH_LIMIT:    return "path_limit";
-        case GIVEUP_STEP_LIMIT:    return "step_limit";
-        default:                   return "unknown";
+        case GIVEUP_NONE:              return "none";
+        case GIVEUP_INPUT_TOP:         return "input_top";
+        case GIVEUP_WRITE_LIMIT:       return "write_limit";
+        case GIVEUP_JUMP_LIMIT:        return "jump_limit";
+        case GIVEUP_UNK_SP:            return "unknown_sp";
+        case GIVEUP_PATH_LIMIT:        return "path_limit";
+        case GIVEUP_STEP_LIMIT:        return "step_limit";
+        case GIVEUP_TOTAL_INSTR_LIMIT: return "total_instr_limit";
+        default:                       return "unknown";
+    }
+}
+
+const char *unsafe_reason_name(UnsafeReason r) {
+    switch (r) {
+        case UNSAFE_NONE:              return "none";
+        case UNSAFE_PC_OUT_OF_ROM:     return "pc_out_of_rom";
+        case UNSAFE_I_FLAG_CLEAR:      return "i_flag_clear";
+        case UNSAFE_UNOFFICIAL_OP:     return "unofficial_opcode";
+        case UNSAFE_BRK:               return "brk";
+        case UNSAFE_DOUBLE_WRITE_4016: return "double_write_4016";
+        case UNSAFE_SIDE_COND:         return "side_condition";
+        default:                       return "unknown";
     }
 }
 
@@ -313,12 +324,22 @@ void step_result_clear(StepResult *res) {
     res->n_exits = 0;
     res->gave_up = false;
     res->giveup_reason = GIVEUP_NONE;
-    res->side_cond_err = SC_OK;
     res->giveup_pc = 0;
     res->giveup_opcode = 0;
     res->giveup_count = 0;
     res->giveup_val = 0;
     res->giveup_mask = 0;
+    res->has_unsafe = false;
+    res->unsafe_reason = UNSAFE_NONE;
+    res->side_cond_err = SC_OK;
+    res->unsafe_pc = 0;
+    res->unsafe_opcode = 0;
+    res->unsafe_val = 0;
+    res->unsafe_mask = 0;
+    res->may_hit_goal_mid_step = false;
+    res->first_fork_pc = 0;
+    res->first_fork_opcode = 0;
+    res->_pad_res = 0;
     res->instrs_executed = 0;
     res->paths_explored = 0;
 }
@@ -400,6 +421,7 @@ static bool try_lossless_one_byte_merge(AbsState *dst, const AbsState *a, const 
 /* Insert an exit state into `res` with subsumption & optional lossless 1-byte merging. */
 static bool step_result_add_exit(StepResult *res, const AbsState *st_in, const KeepMask *keep, bool merge_one_byte) {
     AbsState cand = *st_in;
+    state_zero_pad(&cand);
     if (keep) {
         state_apply_keep(&cand, keep);
     }
@@ -451,8 +473,9 @@ typedef struct {
     AbsState     st;
 } SeenEntry;
 
-#define SEEN_BUCKETS 256u
-#define SEEN_MAX     4096u
+#define SEEN_BUCKETS   256u
+#define SEEN_MAX       4096u
+#define BACK_RING_SIZE 64u
 
 typedef struct {
     const NromRom    *rom;
@@ -473,6 +496,13 @@ typedef struct {
     uint32_t          seen_cap;
     int32_t           seen_head[SEEN_BUCKETS];
 
+    /* Dedicated circular ring buffer strictly for backward edges ($2002 loops, etc.):
+     * never stops recording even when `seen` reaches SEEN_MAX, so polling loops always
+     * terminate in 2 iterations regardless of total path count. */
+    SeenEntry        *back_ring;
+    uint32_t          back_ring_len;
+    uint32_t          back_ring_pos;
+
     uint32_t          premature_nmi_windows;
 } StepCtx;
 
@@ -484,6 +514,7 @@ static void ctx_init(StepCtx *ctx) {
 static void ctx_free(StepCtx *ctx) {
     free(ctx->work);
     free(ctx->seen);
+    free(ctx->back_ring);
 }
 
 static bool ctx_push_work(StepCtx *ctx, const ExecPath *ep) {
@@ -509,11 +540,22 @@ static inline uint8_t sc_pack(const SideCond *sc) {
 }
 
 /* Returns true if (pc, sc, st) is already covered by a previously seen state at this PC. */
-static bool ctx_check_or_add_seen(StepCtx *ctx, const ExecPath *ep) {
+static bool ctx_check_or_add_seen(StepCtx *ctx, const ExecPath *ep, bool is_back_edge) {
     uint16_t pc = ep->st.pc;
     uint8_t scb = sc_pack(&ep->sc);
+    if (is_back_edge && ctx->back_ring) {
+        for (uint32_t i = 0; i < ctx->back_ring_len; i++) {
+            const SeenEntry *be = &ctx->back_ring[i];
+            if (be->pc == pc && be->sc_bits == scb &&
+                ppu_trans_subset(&ep->ppu, &be->ppu) &&
+                state_subset(&ep->st, &be->st)) {
+                return true;
+            }
+        }
+    }
     uint32_t b = (uint32_t)((pc ^ (pc >> 8) ^ ((uint16_t)scb << 4)) & (SEEN_BUCKETS - 1u));
-    for (int32_t idx = ctx->seen_head[b]; idx >= 0; idx = ctx->seen[idx].next) {
+    int scanned = 0;
+    for (int32_t idx = ctx->seen_head[b]; idx >= 0 && scanned < 64; idx = ctx->seen[idx].next, scanned++) {
         if (ctx->seen[idx].pc == pc && ctx->seen[idx].sc_bits == scb) {
             if (ppu_trans_subset(&ep->ppu, &ctx->seen[idx].ppu) &&
                 state_subset(&ep->st, &ctx->seen[idx].st)) {
@@ -521,7 +563,24 @@ static bool ctx_check_or_add_seen(StepCtx *ctx, const ExecPath *ep) {
             }
         }
     }
-    if (ctx->seen_len < SEEN_MAX) {
+    if (is_back_edge) {
+        if (!ctx->back_ring) {
+            ctx->back_ring = (SeenEntry *)malloc(BACK_RING_SIZE * sizeof(SeenEntry));
+        }
+        if (ctx->back_ring) {
+            SeenEntry *be = &ctx->back_ring[ctx->back_ring_pos];
+            be->pc = pc;
+            be->sc_bits = scb;
+            be->_pad = 0;
+            be->next = -1;
+            be->ppu = ep->ppu;
+            be->st = ep->st;
+            ctx->back_ring_pos = (ctx->back_ring_pos + 1u) & (BACK_RING_SIZE - 1u);
+            if (ctx->back_ring_len < BACK_RING_SIZE) ctx->back_ring_len++;
+        }
+    }
+    uint32_t cap_lim = is_back_edge ? SEEN_MAX : (SEEN_MAX - 512u);
+    if (ctx->seen_len < cap_lim) {
         if (ctx->seen_len >= ctx->seen_cap) {
             uint32_t ncap = ctx->seen_cap ? ctx->seen_cap * 2u : 64u;
             if (ncap > SEEN_MAX) ncap = SEEN_MAX;
@@ -544,13 +603,12 @@ static bool ctx_check_or_add_seen(StepCtx *ctx, const ExecPath *ep) {
 }
 
 static void ctx_giveup(
-    StepCtx *ctx, GiveUpReason reason, SideCondError sc_err,
+    StepCtx *ctx, GiveUpReason reason,
     uint16_t pc, uint8_t opcode, uint32_t count, uint8_t val, uint8_t mask, uint16_t src_addr
 ) {
     if (!ctx->res->gave_up) {
         ctx->res->gave_up = true;
         ctx->res->giveup_reason = reason;
-        ctx->res->side_cond_err = sc_err;
         ctx->res->giveup_pc = pc;
         ctx->res->giveup_opcode = opcode;
         ctx->res->giveup_count = count;
@@ -559,7 +617,39 @@ static void ctx_giveup(
     }
     if (ctx->diag) {
         diag_record(ctx->diag->giveups, &ctx->diag->n_giveups, &ctx->diag->total_giveups,
-                    pc, opcode, (uint8_t)reason, (uint8_t)sc_err, val, mask, src_addr, count);
+                    pc, opcode, (uint8_t)reason, 0u, val, mask, src_addr, count);
+    }
+}
+
+static void ctx_unsafe(
+    StepCtx *ctx, UnsafeReason reason, SideCondError sc_err,
+    uint16_t pc, uint8_t opcode, uint8_t val, uint8_t mask, uint16_t src_addr
+) {
+    if (!ctx->res->has_unsafe) {
+        ctx->res->has_unsafe = true;
+        ctx->res->unsafe_reason = reason;
+        ctx->res->side_cond_err = sc_err;
+        ctx->res->unsafe_pc = pc;
+        ctx->res->unsafe_opcode = opcode;
+        ctx->res->unsafe_val = val;
+        ctx->res->unsafe_mask = mask;
+    }
+    if (ctx->diag) {
+        diag_record(ctx->diag->unsafes, &ctx->diag->n_unsafes, &ctx->diag->total_unsafes,
+                    pc, opcode, (uint8_t)reason, (uint8_t)sc_err, val, mask, src_addr, 1u);
+    }
+}
+
+static inline void ctx_check_goal_write(StepCtx *ctx, const AbsState *st, uint16_t ram_idx) {
+    const GoalSpec *g = ctx->cfg->goal;
+    if (!g || g->n_clauses == 0u || ctx->res->may_hit_goal_mid_step) return;
+    for (uint32_t i = 0; i < g->n_clauses; i++) {
+        if ((g->clauses[i].addr & 0x7FFu) == ram_idx) {
+            if (goal_may_hold(st, g)) {
+                ctx->res->may_hit_goal_mid_step = true;
+            }
+            return;
+        }
     }
 }
 
@@ -679,6 +769,7 @@ static bool mem_write_concrete(
             state_ram_join(&ep->st, idx, val);
             prov_on_weak_write_ram(&ep->prov);
         }
+        ctx_check_goal_write(ctx, &ep->st, idx);
         return true;
     }
     if (addr < 0x4000u) {
@@ -695,8 +786,8 @@ static bool mem_write_concrete(
                 } else if (bit7 == AF_0) {
                     ep->sc.enabled = 0u;
                 } else {
-                    ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_PPUCTRL_UNK_BIT7,
-                               cur_pc, opcode, 0, val.val, val.mask, 0xFFFFu);
+                    ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_PPUCTRL_UNK_BIT7,
+                               cur_pc, opcode, val.val, val.mask, 0xFFFFu);
                     return false;
                 }
                 return true;
@@ -705,14 +796,14 @@ static bool mem_write_concrete(
                 return true;
             }
             if (bit7 == AF_UNK) {
-                ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_PPUCTRL_UNK_BIT7,
-                           cur_pc, opcode, 0, val.val, val.mask, 0xFFFFu);
+                ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_PPUCTRL_UNK_BIT7,
+                           cur_pc, opcode, val.val, val.mask, 0xFFFFu);
                 return false;
             }
             if (bit7 == AF_0) {
                 if (ep->sc.enabled) {
-                    ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_DISABLE_AFTER_ENABLE,
-                               cur_pc, opcode, 0, val.val, val.mask, 0xFFFFu);
+                    ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_DISABLE_AFTER_ENABLE,
+                               cur_pc, opcode, val.val, val.mask, 0xFFFFu);
                     return false;
                 }
                 if (definite) {
@@ -720,18 +811,18 @@ static bool mem_write_concrete(
                 }
             } else { /* bit7 == AF_1 */
                 if (!ep->sc.disabled) {
-                    ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_ENABLE_WITHOUT_DISABLE,
-                               cur_pc, opcode, 0, val.val, val.mask, 0xFFFFu);
+                    ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_ENABLE_WITHOUT_DISABLE,
+                               cur_pc, opcode, val.val, val.mask, 0xFFFFu);
                     return false;
                 }
                 if (!ep->sc.read_2002) {
-                    ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_ENABLE_WITHOUT_2002,
-                               cur_pc, opcode, 0, val.val, val.mask, 0xFFFFu);
+                    ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_ENABLE_WITHOUT_2002,
+                               cur_pc, opcode, val.val, val.mask, 0xFFFFu);
                     return false;
                 }
                 if (ep->sc.enabled) {
-                    ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_DOUBLE_ENABLE,
-                               cur_pc, opcode, 0, val.val, val.mask, 0xFFFFu);
+                    ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_DOUBLE_ENABLE,
+                               cur_pc, opcode, val.val, val.mask, 0xFFFFu);
                     return false;
                 }
                 ep->sc.enabled = 1u;
@@ -1034,7 +1125,7 @@ static bool write_operand(
 ) {
     AddrSet as;
     if (!resolve_addr(ctx, ep, mode, op_addr, ctx->cfg->write_limit, &as)) {
-        ctx_giveup(ctx, GIVEUP_WRITE_LIMIT, SC_OK, op_addr, opcode,
+        ctx_giveup(ctx, GIVEUP_WRITE_LIMIT, op_addr, opcode,
                    as.raw_count, as.unk_val, as.unk_mask, as.unk_src_addr);
         return false;
     }
@@ -1062,14 +1153,16 @@ static bool stack_push(StepCtx *ctx, ExecPath *ep, Ab val, uint16_t cur_pc, uint
     if (!ab_is_known(ep->st.s)) {
         uint32_t cnt = ab_count(ep->st.s);
         if (cnt > ctx->cfg->write_limit) {
-            ctx_giveup(ctx, GIVEUP_UNK_SP, SC_OK, cur_pc, opcode, cnt,
+            ctx_giveup(ctx, GIVEUP_UNK_SP, cur_pc, opcode, cnt,
                        ep->st.s.val, ep->st.s.mask, 0xFFFFu);
             return false;
         }
         uint8_t svals[256];
         ab_enumerate(ep->st.s, svals);
         for (uint32_t i = 0; i < cnt; i++) {
-            state_ram_join(&ep->st, (uint16_t)(0x0100u | svals[i]), val);
+            uint16_t idx = (uint16_t)(0x0100u | svals[i]);
+            state_ram_join(&ep->st, idx, val);
+            ctx_check_goal_write(ctx, &ep->st, idx);
         }
         prov_on_weak_write_ram(&ep->prov);
         uint8_t dz, dn;
@@ -1351,24 +1444,40 @@ static uint16_t instr_len(uint8_t mode) {
  */
 static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, AbsState *single_out, int *single_n, int single_cap) {
     uint16_t pc = ep->st.pc;
-    if (pc < 0x8000u) {
-        if (pc < 0x2000u) {
-            Ab opb = state_ram_get(&ep->st, pc);
-            if (!ab_is_known(opb)) {
-                ctx_giveup(ctx, GIVEUP_UNK_OPCODE, SC_OK, pc, 0, 0, opb.val, opb.mask, (uint16_t)(pc & 0x7FFu));
-                return 0;
-            }
-            /* Not expected for NROM games; give up cleanly if executing from RAM. */
-        }
-        ctx_giveup(ctx, GIVEUP_UNK_OPCODE, SC_OK, pc, 0, 0, 0, 0, 0xFFFFu);
+    /* R1 safety check 1: PC must be in cartridge PRG-ROM [$8000..$FFFD]. */
+    if (pc < 0x8000u || (ctx->cfg->strict_side_cond && !single_instr_mode && pc > 0xFFFDu)) {
+        ctx_unsafe(ctx, UNSAFE_PC_OUT_OF_ROM, SC_OK, pc, 0,
+                   (uint8_t)(pc & 0xFFu), (uint8_t)(pc >> 8), 0xFFFFu);
         return 0;
     }
 
     uint8_t opcode = rom_read8(ctx->rom, pc);
     DecodedOp dec = DECODE_TABLE[opcode];
+    /* R1 safety check 2: official opcode only. */
     if (dec.op == OP_ILL) {
-        ctx_giveup(ctx, GIVEUP_UNOFFICIAL_OP, SC_OK, pc, opcode, 0, 0, 0, 0xFFFFu);
+        ctx_unsafe(ctx, UNSAFE_UNOFFICIAL_OP, SC_OK, pc, opcode, 0, 0, 0xFFFFu);
         return 0;
+    }
+
+    uint16_t ilen = instr_len(dec.mode);
+    if (ctx->cfg->strict_side_cond && !single_instr_mode) {
+        /* R1 safety check 1b: all instruction bytes must lie in PRG-ROM ($8000..$FFFF). */
+        if ((uint32_t)pc + (uint32_t)ilen > 0x10000u) {
+            ctx_unsafe(ctx, UNSAFE_PC_OUT_OF_ROM, SC_OK, pc, opcode,
+                       (uint8_t)(pc & 0xFFu), (uint8_t)(pc >> 8), 0xFFFFu);
+            return 0;
+        }
+        /* R1 safety check 3: I flag must be definitely set at every instruction boundary. */
+        if (get_flag(&ep->st, BIT_I) != AF_1) {
+            ctx_unsafe(ctx, UNSAFE_I_FLAG_CLEAR, SC_OK, pc, opcode,
+                       ep->st.p.val, ep->st.p.mask, 0xFFFFu);
+            return 0;
+        }
+        /* R1 safety check 4: BRK is forbidden. */
+        if (dec.op == OP_BRK) {
+            ctx_unsafe(ctx, UNSAFE_BRK, SC_OK, pc, opcode, 0, 0, 0xFFFFu);
+            return 0;
+        }
     }
 
     /* Reset mode: stop when reaching `JMP self` with NMI enabled. */
@@ -1380,8 +1489,6 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
                 return 0;
             }
         }
-        /* Count instructions executed while NMI is already enabled during reset
-         * (excluding the single instruction immediately following STA $2000). */
         if (ep->sc.enabled) {
             ctx->premature_nmi_windows++;
         }
@@ -1390,7 +1497,7 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
     /* NMI mode side condition: after re-enabling NMI, ONLY RTI may execute! */
     if (!ctx->is_reset_mode && !single_instr_mode && ctx->cfg->strict_side_cond) {
         if (ep->sc.enabled && dec.op != OP_RTI) {
-            ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_INSTR_AFTER_ENABLE, pc, opcode, 0, 0, 0, 0xFFFFu);
+            ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_INSTR_AFTER_ENABLE, pc, opcode, 0, 0, 0xFFFFu);
             return 0;
         }
     }
@@ -1398,12 +1505,20 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
     ep->instrs++;
     ctx->res->instrs_executed++;
     if (ctx->diag) ctx->diag->total_instrs++;
-    if (!single_instr_mode && ep->instrs > ctx->cfg->max_instrs) {
-        ctx_giveup(ctx, GIVEUP_STEP_LIMIT, SC_OK, pc, opcode, ep->instrs, 0, 0, 0xFFFFu);
-        return 0;
+    if (!single_instr_mode) {
+        if (ep->instrs > ctx->cfg->max_instrs) {
+            ctx_giveup(ctx, GIVEUP_STEP_LIMIT, pc, opcode, ep->instrs, 0, 0, 0xFFFFu);
+            return 0;
+        }
+        if (ctx->cfg->max_total_instrs > 0u && ctx->res->instrs_executed > ctx->cfg->max_total_instrs) {
+            ctx_giveup(ctx, GIVEUP_TOTAL_INSTR_LIMIT, pc, opcode,
+                       (uint32_t)(ctx->res->instrs_executed > 0xFFFFFFFFull ? 0xFFFFFFFFu : ctx->res->instrs_executed),
+                       0, 0, 0xFFFFu);
+            return 0;
+        }
     }
 
-    uint16_t next_pc = (uint16_t)(pc + instr_len(dec.mode));
+    uint16_t next_pc = (uint16_t)(pc + ilen);
 
     switch (dec.op) {
         /* ---- Loads ---- */
@@ -1571,9 +1686,19 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
             /* Memory RMW */
             AddrSet as;
             if (!resolve_addr(ctx, ep, dec.mode, pc, ctx->cfg->write_limit, &as)) {
-                ctx_giveup(ctx, GIVEUP_WRITE_LIMIT, SC_OK, pc, opcode,
+                ctx_giveup(ctx, GIVEUP_WRITE_LIMIT, pc, opcode,
                            as.raw_count, as.unk_val, as.unk_mask, as.unk_src_addr);
                 return 0;
+            }
+            /* R1 safety check 5: no RMW instruction may write $4016 twice. */
+            if (ctx->cfg->strict_side_cond && !single_instr_mode) {
+                for (uint32_t i = 0; i < as.count; i++) {
+                    if (as.addrs[i] == 0x4016u) {
+                        ctx_unsafe(ctx, UNSAFE_DOUBLE_WRITE_4016, SC_OK, pc, opcode,
+                                   as.unk_val, as.unk_mask, as.unk_src_addr);
+                        return 0;
+                    }
+                }
             }
             uint8_t cin = get_flag(&ep->st, BIT_C);
             if (as.count == 1u) {
@@ -1781,6 +1906,10 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
             }
 
             /* Genuine fork! Record diagnostics. */
+            if (ctx->res->first_fork_pc == 0u && target > pc) {
+                ctx->res->first_fork_pc = pc;
+                ctx->res->first_fork_opcode = opcode;
+            }
             if (ctx->diag && ctx->cfg->track_forks) {
                 uint8_t dv, dm;
                 uint16_t sa = diag_flag_source(ep, flag_bit, &dv, &dm);
@@ -1795,22 +1924,38 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
             untaken.forks_on_path++;
 
             /* Deduplicate/cycle-detect at both taken and untaken targets on a fork. */
-            bool taken_pruned = ctx_check_or_add_seen(ctx, &taken);
-            bool untaken_pruned = ctx_check_or_add_seen(ctx, &untaken);
+            bool is_back = (target <= pc);
+            bool taken_pruned = ctx_check_or_add_seen(ctx, &taken, is_back);
+            bool untaken_pruned = ctx_check_or_add_seen(ctx, &untaken, false);
 
             if (taken_pruned && untaken_pruned) return 0;
             if (!taken_pruned && untaken_pruned) {
                 *ep = taken;
                 break;
             }
-            if (!taken_pruned) {
-                if (!ctx_push_work(ctx, &taken)) {
+            if (taken_pruned && !untaken_pruned) {
+                *ep = untaken;
+                break;
+            }
+            if (is_back) {
+                /* For backward edges (e.g. $2002 poll loops), close the tight loop immediately
+                 * before exploring the forward fallthrough so BackRing catches it in 2 iterations. */
+                if (!ctx_push_work(ctx, &untaken)) {
                     uint8_t dv, dm;
                     uint16_t sa = diag_flag_source(ep, flag_bit, &dv, &dm);
-                    ctx_giveup(ctx, GIVEUP_PATH_LIMIT, SC_OK, pc, opcode,
+                    ctx_giveup(ctx, GIVEUP_PATH_LIMIT, pc, opcode,
                                ctx->work_len, dv, dm, sa);
                     return 0;
                 }
+                *ep = taken;
+                break;
+            }
+            if (!ctx_push_work(ctx, &taken)) {
+                uint8_t dv, dm;
+                uint16_t sa = diag_flag_source(ep, flag_bit, &dv, &dm);
+                ctx_giveup(ctx, GIVEUP_PATH_LIMIT, pc, opcode,
+                           ctx->work_len, dv, dm, sa);
+                return 0;
             }
             /* Continue current path on the untaken (forward) branch first. */
             *ep = untaken;
@@ -1823,7 +1968,7 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
                 uint16_t target = rom_read16(ctx->rom, (uint16_t)(pc + 1u));
                 ep->st.pc = target;
                 if (!single_instr_mode && target <= pc && ep->forks_on_path > 0u) {
-                    if (ctx_check_or_add_seen(ctx, ep)) return 0;
+                    if (ctx_check_or_add_seen(ctx, ep, true)) return 0;
                 }
                 break;
             }
@@ -1843,7 +1988,7 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
                 uint8_t dv = (lc > 1) ? lo.val : hi.val;
                 uint8_t dm = (lc > 1) ? lo.mask : hi.mask;
                 uint16_t sa = (ptr < 0x2000u) ? (uint16_t)(((lc > 1) ? ptr : ptr_hi) & 0x7FFu) : 0xFFFFu;
-                ctx_giveup(ctx, GIVEUP_JUMP_LIMIT, SC_OK, pc, opcode, prod, dv, dm, sa);
+                ctx_giveup(ctx, GIVEUP_JUMP_LIMIT, pc, opcode, prod, dv, dm, sa);
                 return 0;
             }
             if (ctx->diag && ctx->cfg->track_forks) {
@@ -1874,7 +2019,7 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
                         ExecPath br = base_ep;
                         br.st.pc = target;
                         if (!ctx_push_work(ctx, &br)) {
-                            ctx_giveup(ctx, GIVEUP_PATH_LIMIT, SC_OK, pc, opcode,
+                            ctx_giveup(ctx, GIVEUP_PATH_LIMIT, pc, opcode,
                                        ctx->work_len, lo.val, lo.mask, 0xFFFFu);
                             return 0;
                         }
@@ -1902,12 +2047,12 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
                 uint16_t ret = (uint16_t)((uint16_t)lo.val | ((uint16_t)hi.val << 8));
                 ep->st.pc = (uint16_t)(ret + 1u);
                 if (!single_instr_mode && ep->forks_on_path > 0u) {
-                    if (ctx_check_or_add_seen(ctx, ep)) return 0;
+                    if (ctx_check_or_add_seen(ctx, ep, false)) return 0;
                 }
                 break;
             }
             if (prod > ctx->cfg->jump_limit) {
-                ctx_giveup(ctx, GIVEUP_JUMP_LIMIT, SC_OK, pc, opcode, prod,
+                ctx_giveup(ctx, GIVEUP_JUMP_LIMIT, pc, opcode, prod,
                            (lc > 1) ? lo.val : hi.val, (lc > 1) ? lo.mask : hi.mask, 0xFFFFu);
                 return 0;
             }
@@ -1938,7 +2083,7 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
                         ExecPath br = base_ep;
                         br.st.pc = target;
                         if (!ctx_push_work(ctx, &br)) {
-                            ctx_giveup(ctx, GIVEUP_PATH_LIMIT, SC_OK, pc, opcode,
+                            ctx_giveup(ctx, GIVEUP_PATH_LIMIT, pc, opcode,
                                        ctx->work_len, lo.val, lo.mask, 0xFFFFu);
                             return 0;
                         }
@@ -1978,36 +2123,44 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
                 return 0;
             }
 
-            /* NMI step completion + side-condition checks! */
+            /* NMI step completion + R1 safety & sec 2 side-condition checks! */
             if (ctx->cfg->strict_side_cond) {
                 if (!ep->sc.enabled) {
-                    ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_RTI_WITHOUT_ENABLE, pc, opcode, 0, 0, 0, 0xFFFFu);
+                    ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_RTI_WITHOUT_ENABLE, pc, opcode, 0, 0, 0xFFFFu);
                     return 0;
                 }
                 if (!ab_is_known(ep->st.s) || ep->st.s.val != ep->sc.entry_s) {
-                    ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_RTI_WRONG_SP, pc, opcode, 0,
+                    ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_RTI_WRONG_SP, pc, opcode,
                                ep->st.s.val, ep->st.s.mask, 0xFFFFu);
+                    return 0;
+                }
+                if (get_flag(&ep->st, BIT_I) != AF_1) {
+                    ctx_unsafe(ctx, UNSAFE_I_FLAG_CLEAR, SC_OK, pc, opcode,
+                               ep->st.p.val, ep->st.p.mask, 0xFFFFu);
                     return 0;
                 }
             }
             if (!ab_is_known(lo) || !ab_is_known(hi)) {
-                ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_RTI_WRONG_PC, pc, opcode,
-                           ab_count(lo) * ab_count(hi), lo.val, lo.mask, 0xFFFFu);
+                ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_RTI_WRONG_PC, pc, opcode,
+                           lo.val, lo.mask, 0xFFFFu);
                 return 0;
             }
             uint16_t ret_pc = (uint16_t)((uint16_t)lo.val | ((uint16_t)hi.val << 8));
             if (ctx->cfg->strict_side_cond && ret_pc != ep->sc.idle_pc) {
-                ctx_giveup(ctx, GIVEUP_SIDE_COND, SC_RTI_WRONG_PC, pc, opcode, ret_pc,
+                ctx_unsafe(ctx, UNSAFE_SIDE_COND, SC_RTI_WRONG_PC, pc, opcode,
                            lo.val, hi.val, 0xFFFFu);
                 return 0;
             }
             ep->st.pc = ret_pc;
+            if (ctx->cfg->goal && goal_may_hold(&ep->st, ctx->cfg->goal)) {
+                ctx->res->may_hit_goal_mid_step = true;
+            }
             if (!step_result_add_exit(ctx->res, &ep->st, ctx->keep, ctx->cfg->merge_one_byte)) {
-                ctx_giveup(ctx, GIVEUP_PATH_LIMIT, SC_OK, pc, opcode, ctx->res->n_exits, 0, 0, 0xFFFFu);
+                ctx_giveup(ctx, GIVEUP_PATH_LIMIT, pc, opcode, ctx->res->n_exits, 0, 0, 0xFFFFu);
                 return 0;
             }
             if (ctx->res->n_exits > ctx->cfg->max_exits) {
-                ctx_giveup(ctx, GIVEUP_PATH_LIMIT, SC_OK, pc, opcode, ctx->res->n_exits, 0, 0, 0xFFFFu);
+                ctx_giveup(ctx, GIVEUP_PATH_LIMIT, pc, opcode, ctx->res->n_exits, 0, 0, 0xFFFFu);
                 return 0;
             }
             return 0; /* Path finished cleanly! */
@@ -2024,7 +2177,7 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
             break;
         }
         default:
-            ctx_giveup(ctx, GIVEUP_UNOFFICIAL_OP, SC_OK, pc, opcode, 0, 0, 0, 0xFFFFu);
+            ctx_unsafe(ctx, UNSAFE_UNOFFICIAL_OP, SC_OK, pc, opcode, 0, 0, 0xFFFFu);
             return 0;
     }
 
@@ -2036,16 +2189,16 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
 }
 
 static void run_worklist(StepCtx *ctx) {
-    while (ctx->work_len > 0 && !ctx->res->gave_up) {
+    while (ctx->work_len > 0 && !ctx->res->gave_up && !ctx->res->has_unsafe) {
         ExecPath ep = ctx->work[--ctx->work_len];
         ctx->res->paths_explored++;
-        while (!ctx->res->gave_up) {
+        while (!ctx->res->gave_up && !ctx->res->has_unsafe) {
             int cont = exec_one_instr(ctx, &ep, false, NULL, NULL, 0);
             if (!cont) break;
         }
     }
-    if (ctx->res->gave_up) {
-        /* Give-up semantics: successor is the set of all states { Top }. */
+    if (ctx->res->gave_up || ctx->res->has_unsafe) {
+        /* Sound over-approximation: successor is the set of all states { Top }. */
         ctx->res->n_exits = 0;
         AbsState top;
         state_set_top(&top);
@@ -2095,7 +2248,7 @@ bool abs_run_reset(
         *out_premature_nmi_windows = ctx.premature_nmi_windows;
     }
     ctx_free(&ctx);
-    return !res->gave_up && res->n_exits > 0;
+    return !res->gave_up && !res->has_unsafe && res->n_exits > 0;
 }
 
 void abs_step_nmi(
@@ -2112,10 +2265,15 @@ void abs_step_nmi(
     if (in->is_top) {
         res->gave_up = true;
         res->giveup_reason = GIVEUP_INPUT_TOP;
+        if (cfg->goal && cfg->goal->n_clauses > 0u) res->may_hit_goal_mid_step = true;
         AbsState top;
         state_set_top(&top);
         step_result_push_raw(res, &top);
         return;
+    }
+
+    if (cfg->goal && goal_may_hold(in, cfg->goal)) {
+        res->may_hit_goal_mid_step = true;
     }
 
     StepCtx ctx;
@@ -2137,13 +2295,31 @@ void abs_step_nmi(
     init.sc.idle_pc = in->pc;
 
     if (!ab_is_known(in->s)) {
-        ctx_giveup(&ctx, GIVEUP_UNK_SP, SC_OK, in->pc, 0, ab_count(in->s),
+        ctx_giveup(&ctx, GIVEUP_UNK_SP, in->pc, 0, ab_count(in->s),
                    in->s.val, in->s.mask, 0xFFFFu);
         run_worklist(&ctx);
         ctx_free(&ctx);
         return;
     }
     init.sc.entry_s = in->s.val;
+
+    /* R1 safety check on idle-loop entry: PC in $8000..$FFFD and I flag set. */
+    if (cfg->strict_side_cond) {
+        if (in->pc < 0x8000u || in->pc > 0xFFFDu) {
+            ctx_unsafe(&ctx, UNSAFE_PC_OUT_OF_ROM, SC_OK, in->pc, 0,
+                       (uint8_t)(in->pc & 0xFFu), (uint8_t)(in->pc >> 8), 0xFFFFu);
+            run_worklist(&ctx);
+            ctx_free(&ctx);
+            return;
+        }
+        if (get_flag(in, BIT_I) != AF_1) {
+            ctx_unsafe(&ctx, UNSAFE_I_FLAG_CLEAR, SC_OK, in->pc, 0,
+                       in->p.val, in->p.mask, 0xFFFFu);
+            run_worklist(&ctx);
+            ctx_free(&ctx);
+            return;
+        }
+    }
 
     /* NMI entry: push PCH, PCL, P (B=0, U=1), set I=1, jump through [$FFFA]. */
     uint16_t ret_pc = in->pc;
