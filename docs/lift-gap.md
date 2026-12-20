@@ -318,6 +318,15 @@ The winning counterexample pad files (`attack_s23415_k28_d84.step.pad` and
 Each statement is a *candidate* invariant supported by all 9 traces and surviving every attack
 above:
 
+> **Update, 2026-12-20: F1 and F3 are false as stated.** A fuzzing campaign over the lifted
+> machine found a state in which the screen advances 4 pixels in one active-play step, and 16
+> in five, while the player stands still on a springboard; the console reproduces it at the
+> same frame ([lift-attack.md](lift-attack.md), mechanism 6). The level table of Section 3 is
+> assembled from F3, so until F3 is restated (the springboard excluded, or progress measured
+> by the player and not by the screen) and attacked again, that table is not a lower bound
+> even conditionally. The same campaign shows the page counter is not monotonic in the looping
+> castles.
+
 - **F1 (1-step screen advance):** In every step from a state with `$0770 == 1, $0772 == 3`
   staying in the same area, `scr = $071A:$071C` changes by at most **`+3`** when `$0704 == 0`
   (land) and at most **`+2`** when `$0704 == 1` (underwater). *Evidence:* 159,741 scrolling
@@ -534,3 +543,210 @@ seeds on run 1715:
 
 Accordingly, we did **not** find a delayed-Start + re-timed movie faster than 17,826 frames;
 17,826 remains the tightest upper bound verified by this repository.
+
+---
+
+## 5. Executable Potential Function (`phi`)
+
+> **Measurement vs. Proof:** Everything in Sections 5–8 is **measurement and falsification
+> (all of it)**; **none of it is proved**. A zero-violation campaign over `10^9` transitions
+> hardens `phi` and exposes every concrete mechanism the static analyser and proved checker
+> must handle, but only a checked proof over abstract states establishes property (b) for all
+> reachable states.
+
+Sections 1–4 computed per-level lower bounds offline (`16,490` grid-rounded screen bound;
+`16,945` grid-rounded player-X bound). To hand `tools/lift/vsa` and the future proved checker
+an executable target, we turned the bound into a total, single-step **potential**
+`phi: State -> int32` satisfying:
+
+- **(a) Goal zero:** `phi(s) == 0` on every state where the end condition holds
+  (`$0770 == 2 && $075F == 7`);
+- **(b) Single-step soundness:** `phi(s) <= 1 + phi(s')` on every lifted-machine step `s -> s'`
+  under all `256 × 256` `(P1, P2)` controller inputs (per [semantics-search.md](semantics-search.md),
+  arbitrary per-cycle inputs on both pads reduce to one `(P1, P2)` pair per latch).
+
+### 5.1 Generic evaluator and checker (`tools/lift/gap`)
+
+`tools/lift/gap/phi.{h,c}` and `tools/lift/gap/phi_check.{h,c}` implement a completely
+game-agnostic potential evaluator and multi-threaded transition falsifier (zero game
+addresses, level tables, or physics constants in the repository):
+
+- **Parameter file format (`.phi`):**
+  - `[machine]` binds RAM addresses for the end predicate (`end`), player/screen coordinates
+    (`pos_px`, `pos_scr`), signed velocity + fractional byte (`vel`), master grid counter +
+    period + pause byte (`grid`), grid-freeze timer (`freeze_timer`), decimal game timer +
+    sub-counter (`game_timer`), optional enemy slots (`enemies`), and 1- or 2-byte O(1)
+    dispatch bucket keys (`dispatch`).
+  - `node NAME` blocks declare ordered state predicates (`when_eq`, `when_ne`, `when_in`,
+    `when_bit`, `when_eq16`, `when_px`, `when_scr`), canonical entry coordinates (`entry_px`,
+    `entry_v`, `entry_timer`, `entry_g`), and one or more weighted edges to successor nodes
+    (or `END`), taking the **minimum** over all outgoing edges.
+  - Generic edge primitives: `const`, `timer`, `sub_timer`, `add_timer` (positive multiplier or
+    negative divisor), `screen_load`, `interim`, `tally`, `pos_fwd`, `pos_rev`, `pos_pwl`
+    (piecewise-linear velocity segments), `turnaround` (two-phase trigger-then-reverse),
+    `enemy_flight` (`max(t_player, min(t_existing_enemy, t_spawner_load + t_flight))`),
+    `enemy_y_timer`, and `enemy_slot_timer`, with composable modifiers `sub` (sub-pixel),
+    `tally` / `tally_raw` (game-timer countdown accounting), `grid` (ceiling snap to the grid
+    counter, with continuous `freeze_timer` decay when frozen), and `loop` (periodic loopback
+    unwrapping).
+  - At load time, `phi_finalize()` runs Bellman-Ford shortest paths over the route graph to
+    compute every node's `entry_phi`, builds O(1) dispatch buckets on `dispatch`, and
+    automatically constructs the 2048-bit `watch_mask` of every RAM address read by `phi`.
+- **Subcommands (`lift-gap`):**
+  - `phi-eval <rom> --phi <spec> --pad <step.pad> [--print-nodes]` evaluates `phi` along a run,
+    verifies (a) and (b), reports `phi(Start)`, and prints exact `GapWatch` write PCs for any
+    violating step.
+  - `phi-check <rom> --phi <spec> --pads <dir> --threads N ...` runs a 4-phase campaign using
+    the register-cached `gap_step_fast` interpreter (~600k–1.0M transitions/sec on 4 cores):
+    1. **Phase 1 (all runs):** replays every `.step.pad` file in `<dir>` (all 20 published
+       runs, `1,030,359` steps) and harvests seed states on every node change and every
+       `--seed-stride` steps.
+    2. **Phase 2 (`all256`):** tests all 256 P1 inputs (`P2 = 0`) plus 64 P2/joint `(P1, P2)`
+       inputs from sampled seeds.
+    3. **Phase 3 (`beam`):** adversarial beam search maximizing `phi(root) - phi(s) - depth`
+       over movement + `L+R` + Start/Select/P2 input classes.
+    4. **Phase 4 (`walks`):** multi-style random walks (uniform P1/P2, movement/L+R biased,
+       held-input bursts, P1-only) probing far off-trace states (deaths, Game Over, bonus rooms,
+       wrong pipes, vines, platforms, pauses).
+    Every violation is deduplicated by `(node_before, node_after, write_pcs)` via `GapWatch`.
+
+### 5.2 Total coverage on this game
+
+The parameter files for this game are generated by a private script and live only in the
+private work folder, with the full version of this section and of sections 6 to 8 (node
+definitions, positions, speed limits, write sites). What they cover, in words: a node for the
+title screen and demo, for game over (by world), for each castle's victory sequence, and for
+play in each of the 32 levels with its interim screens, halfway restarts, bonus rooms, pipes,
+vines, warp zones, flagpole sequence, water areas, moving-platform areas and the rooms of the
+last castle, plus the degenerate cases (a world number past the eighth, the death handlers,
+a pipe that leads back). Every machine state, reachable or not, maps to a node; a state that
+matches none has potential 0. Every level off the warp route carries an edge for dying and
+starting again from the first level, so that route can never violate (b).
+
+---
+
+## 6. Scale Verification and Violation Log
+
+Testing (b) across all **20 published runs** (`1,030,359` trace steps) plus exhaustive 256-input
+sweeps, adversarial beam search, and `> 10^9` random-walk transitions exposed **21 distinct real
+game mechanisms** alongside modelling and parameter mistakes. The first potential encoded
+Round 1's beliefs directly, and the checker fired **444 violations in 72 classes** within ten
+seconds. A 52.4M-transition stress test exposed five subtler mechanisms away from the published
+runs, and the first campaign of 10⁹ transitions passed its first three phases (63.8M
+transitions) clean before its random walks found **98 violations in 48 classes**, which
+reduced to five rare cases.
+
+### The mechanisms, in words
+
+Each of these is a real behaviour of the game that made an earlier potential unsound, with a
+sample run and step, the size of the drop, the write sites, and how the potential now prices
+it, in the private log. None is a defect of the lifted machine.
+
+1. **The flagpole wait can be skipped in one step** in two more levels than Round 1 believed,
+   in one of them with no enemy involved. Round 1's bound for both levels was unsound.
+2. **The last castle is not a line.** Its first room loops back four pages; the room can be
+   walked through without its pipe; a later room has a second pipe forward; a wrong pipe can
+   be re-entered from the last room; and taking damage while descending a wrong pipe cancels
+   the descent (found only in the 10⁹ campaign).
+3. **Moving platforms and whirlpools carry the player faster than the walking limit.**
+4. **Vines teleport.** Grabbing one snaps the position; climbing wraps vertically; in a warp
+   zone a vine that is not drawn wraps the horizontal position across the screen.
+5. **Dying is a route.** Game over followed by the continue code, a death shortcut at one
+   level's exit, an enemy knocking the player into a pit, and the levels that have no halfway
+   point all reach states with fewer steps left than a potential that ignores them says.
+6. **The 21-step grid freezes** while a pause-like timer runs, and a pipe's own countdown
+   runs concurrently with that freeze (found in the second 10⁹ campaign, five hits).
+7. **Small arithmetic**: ejection from a wall at zero speed moves the player a pixel; leftward
+   speed rounds the other way; skidding and holding both directions accelerate half again as
+   fast as walking; a cannon's projectile inherits stale state from the slot it spawns in.
+
+
+### Large-scale transition verification campaign (`smb_s5.phi`, `phi(Start) = 16,398`)
+
+After resolving all 21 mechanisms above across two earlier `10^9`-transition campaigns (`98`
+violations → `5` violations), the final hardened `smb_s5.phi` survived **`1,008,844,299`
+transitions** (`454,647` end-state checks) on 4 cores with **zero violations and zero errors**
+(`s5_1b.log` in the work folder; cumulative `> 3.1 × 10^9` transitions checked across all
+hardening iterations):
+
+| Phase | Workload | Transitions | End checks (`end_viols`) | Step violations | Wall time (4 cores) |
+|---|---|---:|---:|---:|---:|
+| **Phase 1** (20 published runs) | All 20 `.step.pad` runs (`58,032` seeds) | 1,030,359 | 44 (`0`) | **0** | 11.26 s |
+| **Phase 2** (`all256` + P2) | All `58,032` seeds × `(256 P1 + 64 P2)` | 18,570,240 | — | **0** | 37.71 s |
+| **Phase 3** (adversarial beam) | `6,000` seeds, `W = 16`, `H = 24` | 44,243,700 | — | **0** | 111.35 s |
+| **Phase 4** (random walks) | `3,150,000` walks × `300` steps (4 input styles) | 945,000,000 | — | **0** | 1,790.60 s |
+| **Total (`smb_s5.phi`)** | **`phi-check` final clean campaign** | **1,008,844,299** | **454,647 (`0`)** | **0** | **1,950.92 s (517k st/s)** |
+
+---
+
+## 7. Raising the Bound: Stage-by-Stage Progression (`s0` → `s5`)
+
+Every stage below passes on the published run and on all 20 runs, the 256-input sweeps, the
+beam attacks and the random walks, with no violation of (a) or (b):
+
+- **`s0` (`15,344`):** the hardened baseline: prices every mechanism of section 6.
+- **`s1` (`15,444`, `+100`):** the time it takes to accelerate from rest.
+- **`s2` (`16,242`, `+798`):** rooms that do not scroll and animations that cannot be
+  shortened: the walk-in at the start of two underground levels, a bonus room, and the timers
+  before the walk to the castle.
+- **`s3` (`16,305`, `+63`):** the turn-around a warp zone forces (the trigger column is past
+  the pipe) in two levels.
+- **`s4` (`16,368`, `+63`):** in one level, the flight time of the projectile that the fast
+  flagpole trick needs.
+- **`s5` (`16,398`, `+30`):** the two ways through one room of the last castle.
+- **`s5 --all-fpg` (`16,167`):** the same without assuming that the one-step flagpole skip
+  is impossible where no enemy can help (`-231` steps over three levels).
+
+
+### Per-level comparison table (L-steps, `1715` Start step `34` → Victory step `17,843`)
+
+| Level | `1715` (L-steps) | Round 1 `LB_px` (grid)* | `s0` | `s1` (+accel) | `s2` (+rooms/intro) | `s3` (+warp turn) | `s4` (+8-2 BB) | **`s5` (+8-4 R3)** | `s5 --all-fpg` | `s5` gap |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Start → `1-1 t0` | 1 | 0 | 1 | 1 | 1 | 1 | 1 | **1** | 1 | 0 |
+| **1-1** | 1,899 | 1,977† | 1,656 | 1,677 | 1,782 | 1,782 | 1,782 | **1,782** | 1,698 | 117 |
+| **1-2** | 1,868 | 1,722 | 1,342 | 1,342 | 1,678 | 1,699 | 1,699 | **1,699** | 1,699 | 169 |
+| **4-1** | 2,227 | 2,205* | 2,076 | 2,076 | 2,076 | 2,076 | 2,076 | **2,076** | 2,076 | 151 |
+| **4-2** | 1,726 | 1,491* | 838 | 859 | 1,174 | 1,216 | 1,216 | **1,216** | 1,216 | 510 |
+| **8-1** | 3,041 | 3,024 | 2,958 | 2,958 | 3,000 | 3,000 | 3,000 | **3,000** | 2,916 | **41** |
+| **8-2** | 2,142 | 2,016 | 2,013 | 2,034 | 2,034 | 2,034 | 2,097 | **2,097** | 2,034 | **45** |
+| **8-3** | 2,100 | 2,037* | 1,908 | 1,908 | 1,908 | 1,908 | 1,908 | **1,908** | 1,908 | 192 |
+| **8-4** | 2,805 | 2,473*† | 2,552 | 2,589 | 2,589 | 2,589 | 2,589 | **2,619** | 2,619 | 186 |
+| **Total (L-steps)** | **17,809** | **16,945*** | **15,344** | **15,444** | **16,242** | **16,305** | **16,368** | **16,398** | **16,167** | **1,411** |
+| **Gap vs. 17,809 (L)** | 0 | 864* | 2,465 | 2,365 | 1,567 | 1,504 | 1,441 | **1,411** | 1,642 | — |
+| **Gap vs. 17,826 (frm)** | 17 | 881* | 2,482 | 2,382 | 1,584 | 1,521 | 1,458 | **1,428** | 1,659 | — |
+
+*\*Round 1's `16,945` rested on five assumptions that the 20 runs and the random walks
+falsified (`502` steps in all); without them it would be near `16,443`. `s5` reaches
+**`16,398`** as one total executable potential with no violation. †Round 1 split levels at a
+different point of the interim screen, which moves `161` steps between two rows and leaves
+the total unchanged.*
+
+`s5` is within two periods of the 21-step grid of the published run on two levels (`41` and
+`45` steps); the largest remaining gap is `510` steps on one level with a vine route.
+
+---
+
+## 8. Proof Work Order: What `phi` Needs from a Checker
+
+Every term of `phi` is an obligation on the lifted machine. Ranked by the steps of
+`phi(Start)` at stake, measured by removing the term from `s5`. The code sites, the exact
+invariants and their status against [lift-invariant.md](lift-invariant.md) are in the private
+log.
+
+| Rank | Term | Steps at stake | What has to be proved, in words |
+|---:|---|---:|---|
+| 1 | Route closure and memory safety | 16,398 (all) | From power-on, the world, level and mode change only at the few places the route graph has edges for; the two reachable buffer overflows and the slot overflow do not write those bytes; a world number past the eighth cannot reach the end condition sooner |
+| 2 | Horizontal speed limit on land, and every other write to the position | ~8,440 | The speed is clamped; the position advances by the speed; every write to the position that is not that advance is one of a short list, each bounded |
+| 3 | Screens between levels and the waits after the flagpole | ~2,250 | Each runs a fixed number of steps |
+| 4 | Rooms that do not scroll, walk-ins, pipe animations | ~1,630 | Each counter counts down by one per step from a fixed start |
+| 5 | The game timer's countdown and its tally at the flagpole | ~1,630 | The timer falls at most once per fixed number of steps and is tallied one unit per step |
+| 6 | The 21-step grid and its freeze | ~850 | The grid counter falls by at most one per step, and a freeze only delays it |
+| 7 | Underwater speed limit in one room of the last castle | ~680 | The lower clamp holds there and nothing in that room carries the player |
+| 8 | No one-step flagpole skip without an enemy, three levels | 231 | Optional: dropping it leaves 16,167 |
+| 9 | Acceleration from rest | 100 | The speed rises by at most a fixed amount per step |
+| 10 | Turn-arounds at warp zones and in the last castle | 93 | The trigger is reached before the pipe can be used |
+| 11 | A projectile's flight in one level | 63 | It spawns only past a point and flies at a fixed speed |
+
+Ranks 1 to 7 are about 97.5% of `phi(Start)`. The last line of the private log's analysis
+carries over: rank 8 can be deferred or settled by exact search near three flagpoles, and
+ranks 1 to 7 need only coarse invariants per level once the overflows of rank 1 are bounded.

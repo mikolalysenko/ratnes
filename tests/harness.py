@@ -26,6 +26,36 @@ def need(case, *parts):
     return path
 
 
+def need_c(*headers):
+    """Skips a test class whose C tool cannot be built on this host.
+
+    The tools under `tools/` are plain C; some need a library's headers (zlib).
+    A host without the compiler or a header skips, with the reason; where
+    REQUIRE_ROMS is set (the hosted job, which must run everything) it fails.
+    """
+    import shutil
+    import tempfile
+    import unittest
+
+    def missing(reason):
+        if REQUIRE_ROMS:
+            raise AssertionError(reason)
+        raise unittest.SkipTest(reason)
+
+    if not shutil.which("cc") or not shutil.which("make"):
+        missing("no C compiler (cc) or make on this host")
+    for header in headers:
+        with tempfile.TemporaryDirectory(prefix="ratnes_cc_") as tmp:
+            src = os.path.join(tmp, "probe.c")
+            with open(src, "w") as f:
+                f.write(f"#include <{header}>\nint main(void) {{ return 0; }}\n")
+            res = subprocess.run(
+                ["cc", "-fsyntax-only", src], capture_output=True, text=True
+            )
+            if res.returncode != 0:
+                missing(f"C header <{header}> is not installed on this host")
+
+
 def ines(prg, chr_data=b"", mapper=0, flags6=0):
     """An iNES image. `prg` is padded with $EA (NOP) to a multiple of 16 KiB,
     and to at least one such bank."""

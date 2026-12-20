@@ -11,10 +11,10 @@ and `tests/test_accuracycoin.py`.
 | Source | Total | Pass | Fail | Unsupported / Unreadable | Unjudged (with reason) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `tests/expected/blargg.txt` (`$6000` RAM protocol) | 127 | 114 | 0 | 13 | 0 |
-| `tests/expected/onscreen.txt` (`--screen` text) | 72 | 64 | 8 | 0 | 0 |
+| `tests/expected/onscreen.txt` (`--screen` text) | 72 | 71 | 1 | 0 | 0 |
 | `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 7 | 5 | 2 | 0 | 0 |
 | `tests/expected/screen.txt` (unjudged entries) | 84 | 0 | 0 | 0 | 84 |
-| **nes-test-roms total** | **290** | **183** | **10** | **13** | **84** |
+| **nes-test-roms total** | **290** | **190** | **3** | **13** | **84** |
 | `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 147 | 0 | 0 | 0 |
 
 Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 163 of them.
@@ -66,7 +66,6 @@ Of the 104 ROMs that previously had no verdict recorded:
 ### Other existing failures (already tracked)
 
 - `blargg_ppu_tests_2005.09.15b/power_up_palette.nes` (`fail $02`)
-- `pal_apu_tests/` (7 timing failures: `04`–`08`, `10`, `11`)
 
 ### MMC3-family revision selection
 
@@ -130,7 +129,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `oam_read` | OAM `$2004` reads | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
 | `oam_stress` | OAM read/write stress | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
 | `other` | `nestest.nes` + misc demos/unsupported ROMs | Movie on both pages for `nestest`; rest unjudged | 63 | 1 | 0 | 8 | 54 |
-| `pal_apu_tests` | PAL APU length & frame IRQ timing | `--screen` text verdict | 10 | 3 | 7 | 0 | 0 |
+| `pal_apu_tests` | PAL APU length & frame IRQ timing | `--screen` text verdict (`--region pal`) | 10 | 10 | 0 | 0 | 0 |
 | `ppu_open_bus` | PPU open-bus decay/latch | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
 | `ppu_read_buffer` | PPU `$2007` read buffer | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
 | `ppu_vbl_nmi` | VBL flag, NMI timing & suppression | `$6000` RAM protocol | 11 | 11 | 0 | 0 | 0 |
@@ -165,8 +164,9 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 - **PAL ROMs with NTSC headers:** `nes15-1.0.0/nes15-PAL.nes`,
   `nmi_sync/demo_pal.nes`, `other/logo (E).nes`, `other/window2_pal.nes`,
   `other/window_old_pal.nes`, and `window5/colorwin_pal.nes` carry iNES 1.0
-  headers with region bit 0 (NTSC). `ratnes` has no `--region` CLI override
-  flag, so they remain in `screen.txt`.
+  headers with region bit 0 (NTSC). `pal_apu_tests/` now runs with
+  `--region pal` in `tests/host_screen.py`; these remaining ROMs are still
+  unjudged in `screen.txt`.
 - **`blargg_matrix.py` / `tools/matrix.sh`:** `blargg_matrix.py` (outside this
   change's file scope) writes bare paths to `tests/expected/screen.txt` when
   run via `tools/matrix.sh`, which would drop the comment column and re-add

@@ -22,6 +22,8 @@ pub mod timing;
 
 use cart::{Cart, Region};
 
+ghost { from native.List use get_or };
+
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 240;
 
@@ -173,10 +175,11 @@ pub struct Ppu {
     ghost v_ok: { v < 32768 },
     ghost t_ok: { t < 32768 },
     ghost fine_x_ok: { fine_x < 8 },
-    ghost mask_delay_ok: { mask_delay ≤ 5 },
+    ghost mask_delay_ok: { mask_delay ≤ 2 },
     ghost v_copy_delay_ok: { v_copy_delay ≤ 3 },
     ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 6 },
     ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 6 },
+    ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 31) × (get_or out_pipe 1 0 ≤ 31) },
 }
 
 impl Ppu {
@@ -279,6 +282,7 @@ impl Ppu {
     pub fn tick(&mut self, cart: &mut Cart, video: &mut Video)
         ensures keeps_region { self.new.region ≡ self.old.region }
         ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures keeps_board { specs.keeps_board cart.old cart.new }
         ensures bounded { specs.dots_to_vblank self.new.region self.new.scanline self.new.dot < specs.frame_dots self.new.region }
         ensures progress {
             (self.new.vblanks ≡ (self.old.vblanks + 1) % 2 ^ 64)
@@ -286,6 +290,7 @@ impl Ppu {
                 × (specs.dots_to_vblank self.new.region self.new.scanline self.new.dot
                     < specs.dots_to_vblank self.old.region self.old.scanline self.old.dot))
         }
+        ensures step { specs.ppu_tick_step self.old self.new }
         ensures sem { (self.new, cart.new, video.new) ≡ specs.ppu_tick self.old cart.old video.old }
     {
         let t = timing::region_timing(self.region);
@@ -324,6 +329,12 @@ impl Ppu {
                 self.vblank = true;
             }
             self.suppress_vbl = false;
+        } else if t.forced_oam_refresh && line >= 265 && line <= 310 && dot >= 1 && (dot & 1) == 0 {
+            // PAL 2C07 forced OAM refresh during scanlines 265..=310:
+            // increments OAMADDR once every 2 pixels (except at pixel 0).
+            // Exact dot parity and dot 340 edge are UNPINNED.
+            // https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay
+            self.oam_addr = self.oam_addr.wrapping_add(1);
         }
 
         if self.mask_delay > 0 {
@@ -373,6 +384,7 @@ impl Ppu {
         ensures keeps_pos { (self.new.region ≡ self.old.region) × (self.new.scanline ≡ self.old.scanline) × (self.new.dot ≡ self.old.dot) × (self.new.vblanks ≡ self.old.vblanks) }
         ensures status_clears { (bit_and reg 7 ≡ 2) → (self.new.vblank ≡ false) × (self.new.w ≡ false) }
         ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures keeps_board { specs.keeps_board cart.old cart.new }
         ensures sem { (self.new, cart.new, result) ≡ specs.reg_read self.old reg cart.old }
     {
         registers::read(self, reg, cart)
@@ -382,6 +394,7 @@ impl Ppu {
     pub fn write(&mut self, reg: u16, data: u8, cart: &mut Cart)
         ensures keeps_pos { (self.new.region ≡ self.old.region) × (self.new.scanline ≡ self.old.scanline) × (self.new.dot ≡ self.old.dot) × (self.new.vblanks ≡ self.old.vblanks) }
         ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures keeps_board { specs.keeps_board cart.old cart.new }
         ensures sem { (self.new, cart.new) ≡ specs.reg_write self.old reg «data» cart.old }
     {
         registers::write(self, reg, data, cart);
@@ -589,9 +602,15 @@ impl Ppu {
         self.out_pipe[0] = self.out_pipe[1];
         self.out_pipe[1] = (pal_addr & 0x1F) as u8;
         if x >= 2 {
-            let color = palette::read_color(&self.palette, (delayed & 0x1F) as u16, self.mask);
-            let at = (y as usize) * WIDTH + ((x - 2) as usize);
-            video.pixels[at] = palette::pack_pixel(color, self.mask);
+            let out_x = x - 2;
+            let pixel = if is_border_pixel(self.region, y, out_x) {
+                0x000F
+            } else {
+                let color = palette::read_color(&self.palette, (delayed & 0x1F) as u16, self.mask);
+                palette::pack_pixel(color, self.mask)
+            };
+            let at = (y as usize) * WIDTH + (out_x as usize);
+            video.pixels[at] = pixel;
         }
     }
 
@@ -602,8 +621,29 @@ impl Ppu {
     {
         let delayed = self.out_pipe[0];
         self.out_pipe[0] = self.out_pipe[1];
-        let color = palette::read_color(&self.palette, (delayed & 0x1F) as u16, self.mask);
+        let pixel = if is_border_pixel(self.region, y, x) {
+            0x000F
+        } else {
+            let color = palette::read_color(&self.palette, (delayed & 0x1F) as u16, self.mask);
+            palette::pack_pixel(color, self.mask)
+        };
         let at = (y as usize) * WIDTH + (x as usize);
-        video.pixels[at] = palette::pack_pixel(color, self.mask);
+        video.pixels[at] = pixel;
+    }
+}
+
+/// True for the always-black border region on PAL (2C07) and Dendy (UA6538):
+/// scanline 0, columns 0-1, and columns 254-255 (leaving a 252x239 picture).
+/// Does not affect rendering, sprite evaluation, or sprite-0 hit.
+///
+/// References:
+/// - https://www.nesdev.org/wiki/PAL_video
+/// - https://www.nesdev.org/wiki/PPU_rendering#PAL
+fn is_border_pixel(region: Region, y: u16, x: u16) -> bool
+    ensures sem { result ≡ specs.is_border_pixel region y x }
+{
+    match region {
+        Region::Ntsc => false,
+        Region::Pal | Region::Dendy => y == 0 || x < 2 || x >= 254,
     }
 }

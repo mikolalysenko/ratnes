@@ -25,8 +25,11 @@
 
 #define MAX_CALL_DEPTH 16
 
+/* Keys below are hashed and compared bytewise (hash_bytes, memcmp), so they must
+ * have no implicit padding: padding bytes are indeterminate and differ by compiler. */
 typedef struct {
     uint8_t  depth;
+    uint8_t  pad0;                  /* explicit, always zero */
     uint16_t stack[MAX_CALL_DEPTH]; /* caller return PCs */
     int16_t  tags[MAX_CALL_DEPTH];  /* caller local specialization tag */
 } CallCtx;
@@ -261,6 +264,11 @@ typedef struct {
     int16_t  spec_local;
     uint16_t pad;
 } BaseKey;
+
+_Static_assert(sizeof(CallCtx) == 2 + 4 * MAX_CALL_DEPTH, "CallCtx has implicit padding");
+_Static_assert(MAX_PART_BYTES % 4 == 0 && sizeof(PartKey) == MAX_PART_BYTES + 4, "PartKey has implicit padding");
+_Static_assert(sizeof(NodeKey) == 20, "NodeKey has implicit padding");
+_Static_assert(sizeof(BaseKey) == 16, "BaseKey has implicit padding");
 
 typedef struct {
     BaseKey  key;
