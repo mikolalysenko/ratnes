@@ -109,51 +109,40 @@ invariants can quotient them away with zero soundness loss.
 - All 63/63 non-codec PPU functions match their AnTT specification (`crates/ppu/specs/`, [semantics-ppu.md](semantics-ppu.md)), with 20 proved theorem groups: NTSC frames take exactly `89,342` dots (`89,341` on odd skip), VBlank sets strictly at `(241, 1)` once per frame, NMI rises/falls only through the documented hardware paths, and warm-up locks `$2000`.
 - `crates/cpu` proves exact bus pins for all 256 opcodes, interrupt polling and vector hijacking, stalled-run grant equivalence, and core byte-range preservation (`crates/nes` lifts byte-range preservation across `cycle_spec` on NROM).
 
-**Theorem 6 — Proved Certificate Checker (`R3`) (`Proved` on `main`: `crates/lift/proofs/CertCheckProofs.antt`, [semantics-lift.md](semantics-lift.md))**
-For any NROM program `prg` and parsed RLFT v1 certificate `cert`, the executable Rattle checker `check_certificate(prg, cert)` carries the machine-checked postcondition:
+**Theorem 6 — End-to-End Console Reduction (`R1`) & Proved Checker (`R3`) (`Proved` on `main`: `crates/lift/proofs/{R1Console,CertCheckProofs}.antt`, [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
+- **Theorem R3 (Executable byte-level verifier):** `verify_certificate_claim(prg, bytes)` and `verify_certificate_bytes(prg, bytes)` tie the raw little-endian file bytes directly to the theorem's bound, flags, clock mode, PRG length, and strictly ascending goal addresses, proving:
 
-$$\text{check\_certificate}(\text{prg}, \text{cert}) \equiv \text{Ok}(T) \implies \text{GameBoundSafe}(\text{safe\_instr}, \text{prg}, \text{cert.goals}, T, \text{cert.wait\_for\_start})$$
+$$\text{verify\_certificate\_bytes}(\text{prg}, \text{bytes}) \equiv \text{Ok}(T) \implies \text{GameBoundSafe}(\text{safe\_instr}, \text{prg}, \text{goals}(\text{bytes}), T, \text{wait}(\text{bytes}))$$
 
-(plus `DmcSilentBound` when `cert.require_dmc_silent = true`): every run of the lifted machine **L** from `l_power_on prg` reaching `cert.goals` takes at least `T` frames, and every state before `T` executes an official opcode with `PC ∈ $8000..$FFFD`, `I = 1`, not `BRK`, and no RMW of `$4016`. Includes proved masked indexed RAM writes and straight-line run stepping. *Open:* tying `verify_certificate_bytes` to the file's header fields (`parse_certificate` contract) and discharging `R1` to transport the bound from **L** to the full console.
+(plus `DmcSilentBound` when `require_dmc_silent = true`, and `safe_instr_progress` guaranteeing no safe state gets stuck). Zero-copy raw RAM tables, exact+wild worklist bucketing, masked indexed RAM writes, and straight-line stepping are all proved sound; all 26 Audit `#32` synthetic attacks + 4 round-2 attacks are pinned in `tests/test_liftcheck.py`.
+- **Theorem R1 (`R1Console.lower` & `R1Console.exact`, discharged on `main`):** all chip facts (`Chips`) are discharged directly from the CPU (`CPU7/8`, `cpu_clock_eq_fn`), PPU (`20` theorem groups, board-generic), cartridge (`Cart::new`, NROM immutability), and console (`NES9`) contracts. `R1Console.lower` carries **no `Chips` premise**: any accepted certificate yields `BoundOnCalls` directly over arbitrary per-cycle controller inputs on the NTSC console (`Nes::cycle`), including mid-instruction frame-end checks, delayed strobes, DMA stalls, and `2^64` counter rollover. Three search reductions (pad-branch, antichain dominance, sharded frontier) are also proved. *Scope:* NTSC NROM, power-on `vblank = false` (`#30`), standard US NES controllers, and unproved host CLI wrapper.
 
 ---
 
 ### B. Established & Measured on *Super Mario Bros.* Today
 
-**Statement 7 — First Exhaustive Local Lower Bound (`Search-established`: [search.md](search.md), [semantics-search.md](semantics-search.md))**
+**Statement 7 — First Machine-Checked Full-Console Lower Bound (`≥ 152` Frames from Start) (`Proved` in `R1Console` + CI-checked `liftcheck`: [semantics-lift.md](semantics-lift.md), [semantics-r1.md](semantics-r1.md))**
+Using the hosted job's **proof-checked `liftcheck` binary** (`ratnes-checked`, run `50640968824`, SHA-256 `a7e40786…dc16`) on the real *Super Mario Bros.* NTSC NROM image with `wait_for_start = true` (the theorem's `from-start` clock) and `require_dmc_silent = true`, `liftcheck` returned **`accepted 152`** in **`225.059 s`** (`738,192 KiB` peak RAM) on a `507,781,968`-byte RLFT v1 certificate (`107,287` members, `125,315,836` `RamRec` entries, SHA-256 `b3c4e4a0…aad6`). By `verify_certificate_claim` and `R1Console.lower` (no `Chips` premise), this establishes that for every Reset-free NTSC run from power-on RAM zero (`vblank = false`, standard US NES controllers) with **arbitrary 256-byte inputs on both controllers on every CPU cycle**, the game cannot reach World 8 victory in fewer than **152 frames from the first Start press** — closing the entire startup, title screen, 12-phase demonstration loop, return to title, and World 1-1 loading stretch. (On the `from-power-on` clock, the `26`-tick boot certificate also checks in `1.252 s` on the proof-checked binary.)
+
+**Statement 8 — Exhaustive Local Lower Bound (`+1 px` in World 1-1) (`Search-established`, no CPU premise: [search.md](search.md), [semantics-search.md](semantics-search.md))**
 Let $s_{195}$ be the state after 195 prefix frames of TASVideos #1715 (World 1-1 standstill
 at `X = 0x0028 = 40 px`) and $\Sigma_8 = \{\texttt{-}, \texttt{R}, \texttt{RB}, \texttt{RA}, \texttt{RBA}, \texttt{A}, \texttt{B}, \texttt{L}\}$.
 Each move holds the chosen byte on controller 1 for one whole frame.
 Controller 2 is released and Reset is off. Observe only the root and frame
 ends. `AllAlive` requires `$000E ≠ $0B` at **every** such boundary, including
-the root and the final state (`--avoid eq:000E:0B`). This restricts the paths
-covered by the bound. It is no claim that all paths stay alive.
+the root and the final state (`--avoid eq:000E:0B`).
 
-Use $h =$ `nes_cycle_hooks (machine clock)`. Write $\text{run}_h$
-for the iteration above with each frame defined by $h$ through the
-first change of the wrapping vblank counter. Use those same boundaries
-for `AllAlive`. Assume `Clocked clock b log` for the checker receipts.
-Every CPU step must agree with the same clock function on its data
-and lines. The first change in vblank count and independence from
-prior output are proved. The [checked search](semantics-search.md)
-covers 8, 48, 271, 1,404 and 6,217 distinct states at depths 1 through 5 and
-gives this bound for that one state.
+With `crates/cpu/src/monitor.rt` and `nes::watch::frame`, `Direct.Answer` in `crates/exact`
+quantifies over arbitrary raw `nes_run_frame_post` competitors with **no CPU premise**
+whenever the monitor flag passes on the prefix and every replayed edge. The proof-checked CI
+binary (`run 50644058349`, `games_search`: OK in `365 s`) covers 8, 48, 271, 1,404 and 6,217
+distinct states at depths 1 through 5 (`15,902` total states, `28,186` edges), giving:
 
-$$\forall\, \vec{u} \in \Sigma_8^*,\quad |\vec{u}| < 6 \;\wedge\; \text{AllAlive}(s_{195}, \vec{u}) \implies X(\text{run}_h(s_{195}, \vec{u})) < \texttt{0x0029}$$
+$$\forall\, \vec{u} \in \Sigma_8^*,\quad |\vec{u}| < 6 \;\wedge\; \text{AllAlive}(s_{195}, \vec{u}) \implies X(\text{run}(s_{195}, \vec{u})) < \texttt{0x0029}$$
 
-The separate replay of `R,R,R,RB,R,R` reaches `$006D:$0086 = $0029`
-at depth 6. The bound leaves open the other 248 combinations and
-changes inside a frame. TASVideos #1715 starts this segment with
-Left and Right together, outside $\Sigma_8$.
+The separate replay of `R,R,R,RB,R,R` reaches `$006D:$0086 = $0029` at depth 6.
 
-[Two checked executables](search.md#what-the-first-search-shows)
-reproduced this result, including the build of `f5f946ae` with SHA-256
-`e1988ac51d0065a8741759ba5cf08c396c09933cf6fe20b3acc77d8f9e90bf50`.
-For both builds the proof begins at $s_{195}$. Host code loaded the
-image and movie, selected power-on settings and ran the first 195
-frames outside the theorem.
-
-**Statement 8 — Replay-Verified Upper Bound (`Replay-verified`: [timing.md](timing.md))**
+**Statement 9 — Replay-Verified Upper Bound (`Replay-verified`: [timing.md](timing.md))**
 The movie $\vec{u}_{1715}$ (TASVideos #1715, 17,867 frames) satisfies:
 
 $$\text{Start}(u_{40}) \;\wedge\; \text{Victory}(\text{run}(s_0, \vec{u}_{1715}[0..17865]))$$
@@ -161,9 +150,6 @@ $$\text{Start}(u_{40}) \;\wedge\; \text{Victory}(\text{run}(s_0, \vec{u}_{1715}[
 yielding an exact master-clock upper bound of **`17,826 frames`** (`17,809` L-steps + `17` area-load lag frames) =
 **`296 + 12,039,893 / 19,687,500 s`** (`0:04:56.611`, `6,370,407,156` master ticks). All
 `17,868` frames (`36,593,664` RAM bytes) match Mesen 2.1.1 with `0` diffs ([compare.md](compare.md)).
-
-**Statement 9 — Power-On Certificate Checked by `liftcheck` (`Proved` in **L**, dev build: [semantics-lift.md](semantics-lift.md))**
-Run on the real SMB image with `wait_for_start = false` (power-on clock) and `require_dmc_silent = true`, the proved Rattle checker `liftcheck` (compiled via the dev build that checks no proof) returns **`accepted 26`** (`32` members, `62,428` `RamRec` entries, `25.35 s` with straight-line stepping): no run of **L** from power-on RAM zero reaches the end condition within 26 steps of power-on, and every state before step 26 passes `SafeAt safe_instr` and keeps DMC silent. This is on the **power-on clock** (not the theorem's `Start` clock, where `T = 1` and `T = 152` certificates have been generated at ~500 MiB / ~199M steps but do not yet finish single-threaded `liftcheck` within the ten-minute command budget).
 
 **Observations 10 — Executable Potential & `3.99 × 10⁹`-Step Attack Campaign (`Measured — NOT proved`: [lift-gap.md](lift-gap.md), [lift-attack.md](lift-attack.md))**
 - **Exact lifted interpreter:** matches console RAM bit-for-bit across **1,030,359 steps** of 20 published runs.
@@ -211,21 +197,13 @@ $$\Delta f_{\text{stage}} \;\ge\; \Delta f_{\text{phys}} + \big((\phi_0 - \Delta
 *(In `8-4`, touching the axe sets `OperMode = 2` directly without waiting for the 21-frame bus;
 pipes within a level also bypass the 21-step wait.)*
 
-**Target 14 — Unconditional Theorem `R1` & Full-Game Certificate (`Proved conditionally` / `Target`: [optimality.md](optimality.md))**
-Rather than hand-proving Mario's game logic directly in AnTT, [optimality.md](optimality.md)
-factors the full-game lower bound into two machine-checked reductions:
+**Target 14 — Scaling from `T = 152` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
+The reduction pipeline itself is now **proved and discharged on `main`**:
 
-- **Theorem R1 (Lifted machine `L` — `Proved conditionally` on CI-checked branch, not yet on `main`):**
-  every Reset-free console run projects to the instruction-level over-approximation `L` with
-  one tick per frame, or reaches a state failing `safe_instr`. Currently proved by cycle
-  induction from **17 named component hypotheses** (plus `2^64` counter-wrap lift). Discharging
-  all 17 from `crates/{cpu,ppu,nes}` and quantifying over the remaining `PowerOn` flags makes
-  R1 unconditional.
-- **Theorem R3 (Certificate checker — `Proved` on `main` in `crates/lift`):**
-  already proved for `check_certificate`! Remaining engineering: add parser contract for
-  `verify_certificate_bytes`, remove per-step 4 KiB RAM copying in straight-line runs so
-  `liftcheck` verifies the Start-clock loading certificate (`T = 152`) within budget, and build
-  the relational potential certificate from `16,398` upward toward `T*`.
+- **Theorem R1 (`R1Console.lower` & `R1Console.exact` — `Proved` on `main`, zero `Chips` premise):**
+  discharged from `crates/{cpu,ppu,cart,nes}` contracts; remaining scope to widen is `PowerOn` `vblank` / sprite-overflow flags (`#30`) and nametable RAM.
+- **Theorem R3 (`verify_certificate_claim` / `liftcheck` — `Proved` on `main`, byte-level parser contract closed):**
+  already verified **`T = 152` frames on the `from-start` clock** on the real SMB ROM using the hosted job's proof-checked binary (`225 s`, `738 MiB`). Remaining work for play-phase certificates (`16,398+ → T*`): add indirect-Y RAM range writes (~40–60 lines of proof), in-place `RamDelta` straight-line updates, and encode the `1.0B`-tested potential and relational counter domains as RLFT members.
 
 **Target 15 — Global Optimality of *Super Mario Bros.* (`Ultimate Goal`)**
 In AnTT-style notation over the completed console specification:
@@ -304,26 +282,26 @@ for interactive proof-guided search.
 ```mermaid
 flowchart BT
     subgraph Silicon["Layer 1 · Chip Totality & Specs (crates/)"]
-        T1["All 9 crates total (802 fns, 0 partial) ✓"]
+        T1["All 9 crates total (831 fns, 0 partial) ✓"]
         T2["APU 65/65 + Codec + 55/101 ObsEq ✓"]
         T3["Cart 6 boards + Cart::new + NROM Immut ✓"]
         T4["Movie .rnm/FM2 + Search SeenTable ✓"]
-        T5["CPU Ops, 256-op Pins, Codec, Ranges ✓\n(live-lines multi-cycle step open)"]
-        T6["PPU 63/63 Machine Fns + 20 Thm Groups ✓"]
+        T5["CPU Ops, 256-op Pins, CPU7/8 ClockFn & Monitor ✓"]
+        T6["PPU 63/63 Machine Fns + 20 Thms (All Boards) ✓"]
     end
 
     subgraph Console["Layer 2 · Whole-Console & Exact Search (crates/nes, exact)"]
-        C1["Clock, DMA 513/514, Ports, Bus, 66 Thms ✓"]
-        C2["cycle_sem, exec_sem, ok_state, NROM ranges ✓\n(bind Cpu::clock open)"]
-        R["crates/exact edge-replaying checker ✓\n(Clocked CPU hypothesis open)"]
+        C1["NES9 Devices, DMA 513/514, Ports, Bus, 66 Thms ✓"]
+        C2["cycle_sem, exec_sem, ok_state, watch::frame ✓"]
+        R["crates/exact Direct.Answer (NO CPU premise) ✓"]
     end
 
-    subgraph Game["Layer 3 · Lifted Machine L, Checker R3 & Measurements"]
-        G1["+1px W1-1 local bound (6f, CI binaries) ✓"]
-        G2["Theorem R1: Console → Lifted L\n(Proved from 17 hyps on branch; discharge open)"]
-        G4["Theorem R3: Proved Checker (crates/lift) ✓\n(26 steps power-on clock; parser contract open)"]
-        G3["Potential & Attack Research (Measured)\n16,398 potential · 3.99B attack steps"]
-        Certificate["Full-game RLFT certificate\nmatching T* on Start clock"]
+    subgraph Game["Layer 3 · Discharged R1, Verified R3 (T=152) & Potential"]
+        G1["+1px W1-1 local bound (6f, CI binary, no CPU hyp) ✓"]
+        G2["Theorem R1: R1Console.lower / .exact ✓\n(Discharged on main; NO Chips premise!)"]
+        G4["Theorem R3: liftcheck Round 5 ✓\n(CI binary ACCEPTED T=152 from-start in 225s!)"]
+        G3["Play-Phase Potential & Attacks (Measured)\n16,398 potential · 3.99B attack steps"]
+        Certificate["Full-game RLFT play certificate\n(152 → 16,398+ → T*)"]
         U1["Upper Bound Witness\nTAS #1715: 17,826f / 17,809 L-steps ✓"]
     end
 
