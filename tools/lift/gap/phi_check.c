@@ -130,6 +130,20 @@ int cmd_phi_eval(int argc, char **argv) {
         }
     }
 
+    uint8_t gmask[GAP_RAM_SIZE];
+    phi_global_read_mask(spec, gmask);
+    int gbytes = 0, gbits = 0, gmasks_seen[256];
+    memset(gmasks_seen, 0, sizeof(gmasks_seen));
+    for (int a = 0; a < GAP_RAM_SIZE; a++) {
+        if (gmask[a]) {
+            gbytes++;
+            gbits += __builtin_popcount((unsigned)gmask[a]);
+            gmasks_seen[gmask[a]] = 1;
+        }
+    }
+    int ndmasks = 0;
+    for (int m = 1; m < 256; m++) if (gmasks_seen[m]) ndmasks++;
+
     if (!pad_path) {
         phi_free(spec);
         free(spec);
@@ -208,10 +222,10 @@ int cmd_phi_eval(int argc, char **argv) {
         }
     }
 
-    printf("phi-eval: steps=%zu start_step=%d phi_start=%d end_step=%d clock=%d end_checks=%zu end_viols=%zu step_viols=%zu\n",
+    printf("phi-eval: steps=%zu start_step=%d phi_start=%d end_step=%d clock=%d end_checks=%zu end_viols=%zu step_viols=%zu nodes=%d bytes_read=%d bits_read=%d distinct_masks=%d\n",
            mv.count, start_step, phi_start, end_step,
            (start_step >= 0 && end_step >= 0) ? (end_step - start_step) : -1,
-           end_checks, end_viols, step_viols);
+           end_checks, end_viols, step_viols, spec->n_nodes, gbytes, gbits, ndmasks);
 
     gap_pad_free(&mv);
     phi_free(spec);
@@ -255,6 +269,7 @@ typedef struct {
     int beam_width;
     int beam_horizon;
     int max_log_viols;
+    uint64_t rng_seed;
 
     /* Shared counters / violation log */
     pthread_mutex_t mu;
@@ -379,7 +394,8 @@ typedef struct {
 static void *worker_fn(void *arg) {
     WorkerArg *wa = (WorkerArg *)arg;
     CheckCtx *ctx = wa->ctx;
-    uint64_t rng = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)(wa->tid + 1) * 0xBF58476D1CE4E5B9ULL);
+    uint64_t rng = 0x9E3779B97F4A7C15ULL ^ ctx->rng_seed ^ ((uint64_t)(wa->tid + 1) * 0xBF58476D1CE4E5B9ULL);
+    if (rng == 0) rng = 0x9E3779B97F4A7C15ULL;
     uint64_t loc_tr = 0, loc_ec = 0, loc_ev = 0, loc_err = 0;
 
     if (ctx->mode == 0) {
@@ -595,6 +611,7 @@ int cmd_phi_check(int argc, char **argv) {
     int beam_width = 16;
     int beam_horizon = 24;
     int max_log = 200;
+    uint64_t rng_seed = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--phi") == 0 && i + 1 < argc) phi_path = argv[++i];
@@ -610,6 +627,7 @@ int cmd_phi_check(int argc, char **argv) {
         else if (strcmp(argv[i], "--beam-horizon") == 0 && i + 1 < argc) beam_horizon = atoi(argv[++i]);
         else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) log_path = argv[++i];
         else if (strcmp(argv[i], "--max-log") == 0 && i + 1 < argc) max_log = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--rng-seed") == 0 && i + 1 < argc) rng_seed = (uint64_t)strtoull(argv[++i], NULL, 0);
         else { fprintf(stderr, "unknown option '%s'\n", argv[i]); return 2; }
     }
     if (!phi_path || !pads_path) {
@@ -670,6 +688,7 @@ int cmd_phi_check(int argc, char **argv) {
     ctx->spec = spec;
     ctx->check_p2 = check_p2;
     ctx->max_log_viols = max_log;
+    ctx->rng_seed = rng_seed;
     pthread_mutex_init(&ctx->mu, NULL);
     if (log_path) ctx->logf = fopen(log_path, "w");
 
