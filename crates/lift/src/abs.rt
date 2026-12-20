@@ -1,0 +1,678 @@
+//! Abstract domain for the lifted machine **L**: bit-level byte constraints
+//! `(val, mask)`, three-valued booleans, three-valued status flags on `P`,
+//! abstract machine states, and `(cf, ct)` frame-cost bounds.
+#![dialect(Rust)]
+
+use crate::MIN_TICK_GAP;
+use crate::state::LState;
+
+ghost { from native.List use get_or, set };
+
+pub const TB_FALSE: u8 = 0;
+pub const TB_TRUE: u8 = 1;
+pub const TB_ANY: u8 = 2;
+
+/// A byte constrained by `(b & mask) == val` in canonical form `(val & !mask) == 0`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AbsByte {
+    pub val: u8,
+    pub mask: u8,
+}
+
+impl AbsByte {
+    pub fn unknown() -> AbsByte
+        ensures sem { (result.val ≡ 0) × (result.mask ≡ 0) }
+    {
+        AbsByte { val: 0, mask: 0 }
+    }
+
+    pub fn exact(v: u8) -> AbsByte
+        ensures sem { (result.val ≡ v) × (result.mask ≡ 255) }
+    {
+        AbsByte { val: v, mask: 0xFF }
+    }
+
+    pub fn is_canonical(self) -> bool
+        ensures sem { result ≡ eqb (bit_and self.val (255 - self.mask)) 0 }
+    {
+        (self.val & !self.mask) == 0
+    }
+
+    pub fn is_exact(self) -> bool
+        ensures sem { result ≡ eqb self.mask 255 }
+    {
+        self.mask == 0xFF
+    }
+
+    pub fn is_whole_byte(self) -> bool
+        ensures sem { result ≡ (eqb self.mask 0 || eqb self.mask 255) }
+    {
+        self.mask == 0 || self.mask == 0xFF
+    }
+
+    /// True iff concrete byte `b` satisfies `(b & self.mask) == self.val`.
+    pub fn contains(self, b: u8) -> bool
+        ensures sem { result ≡ eqb (bit_and b self.mask) self.val }
+    {
+        (b & self.mask) == self.val
+    }
+
+    /// True iff every concrete byte in `sub` is also in `self`.
+    pub fn subsumes(self, sub: AbsByte) -> bool
+        ensures sem {
+            result ≡ (eqb (bit_and sub.mask self.mask) self.mask
+                      && eqb (bit_and sub.val self.mask) self.val)
+        }
+    {
+        (sub.mask & self.mask) == self.mask && (sub.val & self.mask) == self.val
+    }
+
+    /// True iff there exists a concrete byte belonging to both `self` and `other`.
+    pub fn compatible(self, other: AbsByte) -> bool
+        ensures sem {
+            let common = bit_and self.mask other.mask in
+            result ≡ eqb (bit_and self.val common) (bit_and other.val common)
+        }
+    {
+        let common = self.mask & other.mask;
+        (self.val & common) == (other.val & common)
+    }
+
+    /// Sound join (least upper bound) of two canonical `AbsByte` values.
+    pub fn join(self, other: AbsByte) -> AbsByte
+        ensures sem {
+            let m = bit_and (bit_and self.mask other.mask) (255 - bit_xor self.val other.val) in
+            (result.mask ≡ m) × (result.val ≡ bit_and self.val m)
+        }
+    {
+        let mask = (self.mask & other.mask) & !(self.val ^ other.val);
+        AbsByte { val: self.val & mask, mask }
+    }
+
+    /// Returns `TB_FALSE`/`TB_TRUE`/`TB_ANY` for bit `k` (`0..=7`) of `self`.
+    pub fn bit_known(self, k: u8) -> u8
+        requires small_k { k < 8 }
+        ensures sem { result ≡ specs.abs_bit_known self k }
+    {
+        let bm = 1u8 << k;
+        if (self.mask & bm) == 0 {
+            TB_ANY
+        } else if (self.val & bm) == 0 {
+            TB_FALSE
+        } else {
+            TB_TRUE
+        }
+    }
+
+    /// Sets bit `k` (`0..=7`) of `self` to three-valued `tb`, leaving all other bits unchanged.
+    pub fn set_bit_tb(self, k: u8, tb: u8) -> AbsByte
+        requires small_k { k < 8 }
+        ensures sem { result ≡ specs.abs_set_bit_tb self k tb }
+    {
+        let bm = 1u8 << k;
+        if tb == TB_FALSE {
+            AbsByte { val: self.val & !bm, mask: self.mask | bm }
+        } else if tb == TB_TRUE {
+            AbsByte { val: self.val | bm, mask: self.mask | bm }
+        } else {
+            AbsByte { val: self.val & !bm, mask: self.mask & !bm }
+        }
+    }
+
+    /// Three-valued zero test: `TB_FALSE` if any bit is known 1, `TB_TRUE` if exact 0, else `TB_ANY`.
+    pub fn is_zero_tb(self) -> u8
+        ensures sem { result ≡ specs.abs_is_zero_tb self }
+    {
+        if self.val != 0 {
+            TB_FALSE
+        } else if self.mask == 0xFF {
+            TB_TRUE
+        } else {
+            TB_ANY
+        }
+    }
+
+    /// Bitwise NOT (`!b`) preserving every known bit.
+    pub fn bit_not(self) -> AbsByte
+        ensures sem { (result.val ≡ bit_and (255 - self.val) self.mask) × (result.mask ≡ self.mask) }
+    {
+        AbsByte { val: (!self.val) & self.mask, mask: self.mask }
+    }
+
+    /// Best bit-level transfer function for `a | b` (`ORA`).
+    pub fn bit_ora(self, other: AbsByte) -> AbsByte
+        ensures sem {
+            (result.val ≡ bit_or self.val other.val)
+            × (result.mask ≡ bit_or (bit_or (bit_and self.mask other.mask) self.val) other.val)
+        }
+    {
+        let val = self.val | other.val;
+        let mask = (self.mask & other.mask) | self.val | other.val;
+        AbsByte { val, mask }
+    }
+
+    /// Best bit-level transfer function for `a & b` (`AND`, `BIT`).
+    pub fn bit_and_abs(self, other: AbsByte) -> AbsByte
+        ensures sem {
+            (result.val ≡ bit_and self.val other.val)
+            × (result.mask ≡ bit_or (bit_or (bit_and self.mask other.mask) (bit_and self.mask (255 - self.val))) (bit_and other.mask (255 - other.val)))
+        }
+    {
+        let val = self.val & other.val;
+        let mask = (self.mask & other.mask) | (self.mask & !self.val) | (other.mask & !other.val);
+        AbsByte { val, mask }
+    }
+
+    /// Best bit-level transfer function for `a ^ b` (`EOR`).
+    pub fn bit_eor(self, other: AbsByte) -> AbsByte
+        ensures sem {
+            let m = bit_and self.mask other.mask in
+            (result.val ≡ bit_and (bit_xor self.val other.val) m) × (result.mask ≡ m)
+        }
+    {
+        let mask = self.mask & other.mask;
+        AbsByte { val: (self.val ^ other.val) & mask, mask }
+    }
+
+    /// Best bit-level transfer function for `ASL`: returns `(shifted, carry_tb)`.
+    pub fn bit_asl(self) -> (AbsByte, u8)
+        ensures sem {
+            (result.0.val ≡ (self.val * 2) % 256)
+            × (result.0.mask ≡ bit_or ((self.mask * 2) % 256) 1)
+            × (result.1 ≡ specs.abs_bit_known self 7)
+        }
+    {
+        let res = AbsByte { val: self.val.wrapping_shl(1), mask: self.mask.wrapping_shl(1) | 1 };
+        (res, self.bit_known(7))
+    }
+
+    /// Best bit-level transfer function for `LSR`: returns `(shifted, carry_tb)`.
+    pub fn bit_lsr(self) -> (AbsByte, u8)
+        ensures sem {
+            (result.0.val ≡ self.val / 2)
+            × (result.0.mask ≡ bit_or (self.mask / 2) 128)
+            × (result.1 ≡ specs.abs_bit_known self 0)
+        }
+    {
+        let res = AbsByte { val: self.val >> 1, mask: (self.mask >> 1) | 0x80 };
+        (res, self.bit_known(0))
+    }
+
+    /// Best bit-level transfer function for `ROL` with three-valued carry-in `c_tb`.
+    pub fn bit_rol(self, c_tb: u8) -> (AbsByte, u8)
+        ensures sem {
+            (result.0 ≡ specs.abs_set_bit_tb (record { val = (self.val * 2) % 256; mask = (self.mask * 2) % 256; }) 0 c_tb)
+            × (result.1 ≡ specs.abs_bit_known self 7)
+        }
+    {
+        let base = AbsByte { val: self.val.wrapping_shl(1), mask: self.mask.wrapping_shl(1) };
+        (base.set_bit_tb(0, c_tb), self.bit_known(7))
+    }
+
+    /// Best bit-level transfer function for `ROR` with three-valued carry-in `c_tb`.
+    pub fn bit_ror(self, c_tb: u8) -> (AbsByte, u8)
+        ensures sem {
+            (result.0 ≡ specs.abs_set_bit_tb (record { val = self.val / 2; mask = self.mask / 2; }) 7 c_tb)
+            × (result.1 ≡ specs.abs_bit_known self 0)
+        }
+    {
+        let base = AbsByte { val: self.val >> 1, mask: self.mask >> 1 };
+        (base.set_bit_tb(7, c_tb), self.bit_known(0))
+    }
+}
+
+/// Bit-level `N` (bit 7) and `Z` (bit 1) flag update on `P` from `res`.
+pub fn set_nz_abs(p: AbsByte, res: AbsByte) -> AbsByte
+    ensures sem { result ≡ specs.abs_set_nz_p p res }
+{
+    p.set_bit_tb(1, res.is_zero_tb()).set_bit_tb(7, res.bit_known(7))
+}
+
+pub fn tb_of_bool(b: bool) -> u8
+    ensures sem { result ≡ cond b 1 0 }
+{
+    if b { TB_TRUE } else { TB_FALSE }
+}
+
+pub fn tb_is_valid(t: u8) -> bool
+    ensures sem { result ≡ leb t 2 }
+{
+    t <= TB_ANY
+}
+
+pub fn tb_contains(t: u8, b: bool) -> bool
+    ensures sem { result ≡ (eqb t 2 || eqb t (cond b 1 0)) }
+{
+    t == TB_ANY || t == tb_of_bool(b)
+}
+
+pub fn tb_subsumes(sup: u8, sub: u8) -> bool
+    ensures sem { result ≡ (eqb sup 2 || eqb sup sub) }
+{
+    sup == TB_ANY || sup == sub
+}
+
+pub fn tb_join(a: u8, b: u8) -> u8
+    ensures sem { result ≡ cond (eqb a b) a 2 }
+{
+    if a == b { a } else { TB_ANY }
+}
+
+pub fn tb_not(t: u8) -> u8
+    ensures sem { result ≡ cond (eqb t 0) 1 (cond (eqb t 1) 0 2) }
+{
+    if t == TB_FALSE {
+        TB_TRUE
+    } else if t == TB_TRUE {
+        TB_FALSE
+    } else {
+        TB_ANY
+    }
+}
+
+pub fn tb_and(a: u8, b: u8) -> u8
+    ensures sem {
+        result ≡ cond (eqb a 0 || eqb b 0) 0
+          (cond (eqb a 1 && eqb b 1) 1 2)
+    }
+{
+    if a == TB_FALSE || b == TB_FALSE {
+        TB_FALSE
+    } else if a == TB_TRUE && b == TB_TRUE {
+        TB_TRUE
+    } else {
+        TB_ANY
+    }
+}
+
+pub fn tb_or(a: u8, b: u8) -> u8
+    ensures sem {
+        result ≡ cond (eqb a 1 || eqb b 1) 1
+          (cond (eqb a 0 && eqb b 0) 0 2)
+    }
+{
+    if a == TB_TRUE || b == TB_TRUE {
+        TB_TRUE
+    } else if a == TB_FALSE && b == TB_FALSE {
+        TB_FALSE
+    } else {
+        TB_ANY
+    }
+}
+
+pub fn tb_xor(a: u8, b: u8) -> u8
+    ensures sem { result ≡ specs.tb_xor_spec a b }
+{
+    if a == TB_ANY || b == TB_ANY {
+        TB_ANY
+    } else if a == b {
+        TB_FALSE
+    } else {
+        TB_TRUE
+    }
+}
+
+/// Abstract 6502 architectural registers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AbsRegs {
+    pub a: AbsByte,
+    pub x: AbsByte,
+    pub y: AbsByte,
+    pub s: AbsByte,
+    pub p: AbsByte,
+    pub pc: u16,
+    pub pc_known: bool,
+}
+
+/// Abstract state of the lifted machine **L**.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AbsState {
+    pub regs: AbsRegs,
+    pub ram_val: [u8; 2048],
+    pub ram_mask: [u8; 2048],
+    pub nmi_enabled: u8,
+    pub vblank: u8,
+    pub nmi_pending: u8,
+    pub nmi_inhibit: u8,
+    pub strobe: u8,
+    pub shift0: AbsByte,
+    pub shift1: AbsByte,
+    pub dmc_active: u8,
+    pub min_until_tick: u32,
+}
+
+impl AbsState {
+    pub fn ram_at(&self, addr: u16) -> AbsByte
+        ensures sem {
+            let idx = addr % 2048 in
+            (result.val ≡ get_or self.now.ram_val idx 0)
+            × (result.mask ≡ get_or self.now.ram_mask idx 0)
+        }
+    {
+        let idx = (addr as usize) & 0x07FF;
+        AbsByte { val: self.ram_val[idx], mask: self.ram_mask[idx] }
+    }
+
+    pub fn set_ram(&mut self, addr: u16, b: AbsByte)
+        ensures sem {
+            let idx = addr % 2048 in
+            self.new ≡ record self.old {
+                ram_val = set self.old.ram_val idx b.val;
+                ram_mask = set self.old.ram_mask idx b.mask;
+            }
+        }
+    {
+        let idx = (addr as usize) & 0x07FF;
+        self.ram_val[idx] = b.val;
+        self.ram_mask[idx] = b.mask;
+    }
+
+    pub fn regs_subsumes(&self, sub: &AbsState) -> bool
+        ensures sem { result ≡ specs.abs_regs_subsumes self.now.regs sub.now.regs }
+    {
+        self.regs.a.subsumes(sub.regs.a)
+            && self.regs.x.subsumes(sub.regs.x)
+            && self.regs.y.subsumes(sub.regs.y)
+            && self.regs.s.subsumes(sub.regs.s)
+            && self.regs.p.subsumes(sub.regs.p)
+            && (!self.regs.pc_known || (sub.regs.pc_known && self.regs.pc == sub.regs.pc))
+    }
+
+    pub fn non_ram_subsumes(&self, sub: &AbsState) -> bool
+        ensures sem { result ≡ specs.abs_non_ram_subsumes self.now sub.now }
+    {
+        self.regs_subsumes(sub)
+            && tb_subsumes(self.nmi_enabled, sub.nmi_enabled)
+            && tb_subsumes(self.vblank, sub.vblank)
+            && tb_subsumes(self.nmi_pending, sub.nmi_pending)
+            && tb_subsumes(self.nmi_inhibit, sub.nmi_inhibit)
+            && tb_subsumes(self.strobe, sub.strobe)
+            && self.shift0.subsumes(sub.shift0)
+            && self.shift1.subsumes(sub.shift1)
+            && tb_subsumes(self.dmc_active, sub.dmc_active)
+            && self.min_until_tick <= sub.min_until_tick
+    }
+
+    pub fn subsumes(&self, sub: &AbsState) -> bool
+        ensures sem {
+            result ≡ true → specs.AbsStateSubsumes self.now sub.now
+        }
+    {
+        if !self.non_ram_subsumes(sub) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < 2048 {
+            let sup_b = AbsByte { val: self.ram_val[i], mask: self.ram_mask[i] };
+            let sub_b = AbsByte { val: sub.ram_val[i], mask: sub.ram_mask[i] };
+            if !sup_b.subsumes(sub_b) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// True iff `self` and `other` have identical execution state except possibly
+    /// `min_until_tick`, identifying spin loops (such as `BIT $2002; BPL -` and
+    /// idle `JMP self`) without ever merging distinct `vblank`/`nmi_pending`/`cost`.
+    pub fn same_core(&self, other: &AbsState) -> bool {
+        if self.regs.pc_known != other.regs.pc_known || self.regs.pc != other.regs.pc {
+            return false;
+        }
+        if self.regs.a != other.regs.a
+            || self.regs.x != other.regs.x
+            || self.regs.y != other.regs.y
+            || self.regs.s != other.regs.s
+            || self.regs.p != other.regs.p
+            || self.nmi_enabled != other.nmi_enabled
+            || self.vblank != other.vblank
+            || self.nmi_pending != other.nmi_pending
+            || self.nmi_inhibit != other.nmi_inhibit
+            || self.strobe != other.strobe
+            || self.shift0 != other.shift0
+            || self.shift1 != other.shift1
+            || self.dmc_active != other.dmc_active
+        {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < 2048 {
+            if self.ram_val[i] != other.ram_val[i] || self.ram_mask[i] != other.ram_mask[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Widens `self` on a loop back-edge by dropping `min_until_tick` to `0`.
+    pub fn widen_tick(&self) -> AbsState
+        ensures sem { specs.AbsStateSubsumes result self.now }
+    {
+        let mut out = *self;
+        out.min_until_tick = 0;
+        out
+    }
+
+    pub fn contains_concrete(&self, st: &LState) -> bool
+        ensures sem { result ≡ true → specs.StateInAbs self.now (specs.state_to_spec st.now) }
+    {
+        if !self.regs.a.contains(st.regs.a)
+            || !self.regs.x.contains(st.regs.x)
+            || !self.regs.y.contains(st.regs.y)
+            || !self.regs.s.contains(st.regs.s)
+            || !self.regs.p.contains(st.regs.p)
+            || (self.regs.pc_known && self.regs.pc != st.regs.pc)
+        {
+            return false;
+        }
+        if !tb_contains(self.nmi_enabled, st.nmi_enabled)
+            || !tb_contains(self.vblank, st.vblank)
+            || !tb_contains(self.nmi_pending, st.nmi_pending)
+            || !tb_contains(self.nmi_inhibit, st.nmi_inhibit)
+            || !tb_contains(self.strobe, st.ports.strobe)
+            || !self.shift0.contains(st.ports.shift0)
+            || !self.shift1.contains(st.ports.shift1)
+            || !tb_contains(self.dmc_active, st.dmc_active)
+            || st.until_tick < self.min_until_tick
+        {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < 2048 {
+            let b = AbsByte { val: self.ram_val[i], mask: self.ram_mask[i] };
+            if !b.contains(st.ram[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+/// Guaranteed minimum `frames_after_start` cost accumulated inside a macro-step,
+/// split by whether concrete `started` is currently `false` (`cf`) or `true` (`ct`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CostBound {
+    pub has_cf: bool,
+    pub cf: u32,
+    pub has_ct: bool,
+    pub ct: u32,
+}
+
+fn sat_inc(x: u32) -> u32
+    ensures sem { result ≤ x + 1 }
+    ensures exact { x < 4294967295 → result ≡ x + 1 }
+{
+    if x < 0xFFFF_FFFF { x + 1 } else { x }
+}
+
+fn min_u32(a: u32, b: u32) -> u32
+    ensures sem { (result ≤ a) × (result ≤ b) }
+{
+    if a <= b { a } else { b }
+}
+
+impl CostBound {
+    pub fn seed(started_tb: u8) -> CostBound
+        ensures sem {
+            (started_tb ≡ 0 → (result.has_cf ≡ true) × (result.cf ≡ 0) × (result.has_ct ≡ false))
+            × (started_tb ≡ 1 → (result.has_cf ≡ false) × (result.has_ct ≡ true) × (result.ct ≡ 0))
+            × (started_tb ≡ 2 → (result.has_cf ≡ true) × (result.cf ≡ 0) × (result.has_ct ≡ true) × (result.ct ≡ 0))
+        }
+    {
+        if started_tb == TB_FALSE {
+            CostBound { has_cf: true, cf: 0, has_ct: false, ct: 0 }
+        } else if started_tb == TB_TRUE {
+            CostBound { has_cf: false, cf: 0, has_ct: true, ct: 0 }
+        } else {
+            CostBound { has_cf: true, cf: 0, has_ct: true, ct: 0 }
+        }
+    }
+
+    /// Cost update for an `EvInstr` where Start may or may not be held.
+    pub fn after_instr(self) -> CostBound
+        ensures sem { specs.CostStepInstr self result }
+    {
+        if !self.has_cf {
+            self
+        } else {
+            let flipped = sat_inc(self.cf);
+            let ct = if self.has_ct { min_u32(self.ct, flipped) } else { flipped };
+            CostBound { has_cf: true, cf: self.cf, has_ct: true, ct }
+        }
+    }
+
+    /// Cost update for an `EvInstr` where Start is known to be held on pad0 or pad1.
+    pub fn after_start_instr(self) -> CostBound
+        ensures sem { specs.CostStepStartInstr self result }
+    {
+        if !self.has_cf {
+            self
+        } else {
+            let flipped = sat_inc(self.cf);
+            let ct = if self.has_ct { min_u32(self.ct, flipped) } else { flipped };
+            CostBound { has_cf: false, cf: 0, has_ct: true, ct }
+        }
+    }
+
+    /// Cost update for `EvTick`: `started == true` pays +1, `started == false` pays 0.
+    pub fn after_tick(self) -> CostBound
+        ensures sem { specs.CostStepTick self result }
+    {
+        CostBound {
+            has_cf: self.has_cf,
+            cf: self.cf,
+            has_ct: self.has_ct,
+            ct: if self.has_ct { sat_inc(self.ct) } else { 0 },
+        }
+    }
+
+    pub fn subsumes(self, sub: CostBound) -> bool
+        ensures sem { result ≡ true → specs.CostSubsumes self sub }
+    {
+        let f_ok = !sub.has_cf || (self.has_cf && self.cf <= sub.cf);
+        let t_ok = !sub.has_ct || (self.has_ct && self.ct <= sub.ct);
+        f_ok && t_ok
+    }
+
+    pub fn join(self, other: CostBound) -> CostBound
+        ensures sem { specs.CostSubsumes result self × specs.CostSubsumes result other }
+    {
+        let has_cf = self.has_cf || other.has_cf;
+        let cf = if self.has_cf && other.has_cf {
+            min_u32(self.cf, other.cf)
+        } else if self.has_cf {
+            self.cf
+        } else {
+            other.cf
+        };
+        let has_ct = self.has_ct || other.has_ct;
+        let ct = if self.has_ct && other.has_ct {
+            min_u32(self.ct, other.ct)
+        } else if self.has_ct {
+            self.ct
+        } else {
+            other.ct
+        };
+        CostBound { has_cf, cf, has_ct, ct }
+    }
+
+    /// True iff every reachable concrete `(started, cost)` in `self` already satisfies `h <= cost`.
+    pub fn covers_h(self, h: u32) -> bool
+        ensures sem {
+            result ≡ true → ((self.has_cf ≡ true → h ≤ self.cf) × (self.has_ct ≡ true → h ≤ self.ct))
+        }
+    {
+        let f_ok = !self.has_cf || h <= self.cf;
+        let t_ok = !self.has_ct || h <= self.ct;
+        f_ok && t_ok
+    }
+
+    /// True iff transitioning to a member with `(target_started, target_h)` satisfies `h <= target_h + cost`.
+    pub fn covers_target(self, h: u32, target_started: u8, target_h: u32) -> bool
+        ensures sem {
+            result ≡ true → specs.CostCoversTarget self h target_started target_h
+        }
+    {
+        let f_ok = !self.has_cf || (tb_contains(target_started, false) && (h as u64) <= (target_h as u64) + (self.cf as u64));
+        let t_ok = !self.has_ct || (tb_contains(target_started, true) && (h as u64) <= (target_h as u64) + (self.ct as u64));
+        f_ok && t_ok
+    }
+}
+
+/// One node in the per-member abstract execution queue.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExecNode {
+    pub st: AbsState,
+    pub cost: CostBound,
+    pub has_nmi: bool,
+    pub latched: bool,
+    pub leaf_idx: u32,
+}
+
+impl ExecNode {
+    pub fn subsumes(&self, sub: &ExecNode) -> bool
+        ensures sem {
+            result ≡ true → specs.NodeSubsumes self.now sub.now
+        }
+    {
+        self.has_nmi == sub.has_nmi
+            && self.latched == sub.latched
+            && (!sub.latched || self.leaf_idx == sub.leaf_idx)
+            && self.cost.subsumes(sub.cost)
+            && self.st.subsumes(&sub.st)
+    }
+
+    pub fn same_loop_core(&self, other: &ExecNode) -> bool {
+        self.has_nmi == other.has_nmi
+            && self.latched == other.latched
+            && (!self.latched || self.leaf_idx == other.leaf_idx)
+            && self.cost == other.cost
+            && self.st.same_core(&other.st)
+    }
+
+    pub fn widen_tick(&self) -> ExecNode
+        ensures sem {
+            specs.NodeSubsumes result self.now
+            × (result.latched ≡ self.now.latched)
+            × (result.leaf_idx ≡ self.now.leaf_idx)
+        }
+    {
+        ExecNode {
+            st: self.st.widen_tick(),
+            cost: self.cost,
+            has_nmi: self.has_nmi,
+            latched: self.latched,
+            leaf_idx: self.leaf_idx,
+        }
+    }
+}
+
+/// Sound reset value of `min_until_tick` after `EvTick` or `EvNmi`.
+pub fn next_min_until_tick(dmc_active: u8) -> u32
+    ensures sem { result ≡ cond (eqb dmc_active 0) 20000 0 }
+{
+    if dmc_active == TB_FALSE { MIN_TICK_GAP } else { 0 }
+}

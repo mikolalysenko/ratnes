@@ -1,0 +1,352 @@
+//! Bit-level abstract transfer functions for official 6502 ALU, RMW, implied,
+//! stack, and branch operations over `(val, mask)` bytes and three-valued status
+//! flags on `P` (Phase D).
+#![dialect(Rust)]
+
+use crate::abs::{
+    AbsByte, AbsRegs, TB_ANY, TB_FALSE, TB_TRUE,
+    set_nz_abs, tb_and, tb_not, tb_of_bool, tb_xor,
+};
+use crate::decode;
+
+fn tb_min(t: u8) -> u8
+    ensures sem { result ≡ cond (eqb t 1) 1 0 }
+{
+    if t == TB_TRUE { 1 } else { 0 }
+}
+
+fn tb_max(t: u8) -> u8
+    ensures sem { result ≡ cond (eqb t 0) 0 1 }
+{
+    if t == TB_FALSE { 0 } else { 1 }
+}
+
+fn tb_carry_step(min_s: u8, max_s: u8) -> u8
+    ensures sem { result ≡ cond (leb 2 min_s) 1 (cond (leb max_s 1) 0 2) }
+{
+    if min_s >= 2 {
+        TB_TRUE
+    } else if max_s <= 1 {
+        TB_FALSE
+    } else {
+        TB_ANY
+    }
+}
+
+/// Bit-level ripple-carry addition `a + b + c_in`: returns `(sum, carry_out_tb, overflow_tb)`.
+/// Used directly for `ADC`, `SBC` (`a + !b + c`), `CMP`/`CPX`/`CPY` (`lhs + !m + 1`),
+/// `INC`/`INX`/`INY` (`v + 1 + 0`), and `DEC`/`DEX`/`DEY` (`v + 0xFF + 0`).
+pub fn abs_add8(a: AbsByte, b: AbsByte, c_in: u8) -> (AbsByte, u8, u8)
+    ensures sem { specs.AbsAdd8Sound a b c_in result }
+{
+    let mut res_val: u8 = 0;
+    let mut res_mask: u8 = 0;
+    let mut carry: u8 = c_in;
+    let mut k: u8 = 0;
+    while k < 8 {
+        let ak = a.bit_known(k);
+        let bk = b.bit_known(k);
+        let min_s = tb_min(ak) + tb_min(bk) + tb_min(carry);
+        let max_s = tb_max(ak) + tb_max(bk) + tb_max(carry);
+        let bm = 1u8 << k;
+        if min_s == max_s {
+            res_mask = res_mask | bm;
+            if (min_s & 1) != 0 {
+                res_val = res_val | bm;
+            }
+        }
+        carry = tb_carry_step(min_s, max_s);
+        k += 1;
+    }
+    let sum = AbsByte { val: res_val, mask: res_mask };
+    let a7 = a.bit_known(7);
+    let b7 = b.bit_known(7);
+    let s7 = sum.bit_known(7);
+    let ov = tb_and(tb_not(tb_xor(a7, b7)), tb_xor(a7, s7));
+    (sum, carry, ov)
+}
+
+fn abs_cmp_p(p: AbsByte, lhs: AbsByte, val: AbsByte) -> AbsByte
+    ensures sem {
+        (vp vl vv : ℕ) → specs.byte_in_abs p vp → specs.byte_in_abs lhs vl → specs.byte_in_abs val vv
+        → specs.byte_in_abs result (specs.cmp_p vp vl vv)
+    }
+{
+    let (diff, c, _) = abs_add8(lhs, val.bit_not(), TB_TRUE);
+    set_nz_abs(p.set_bit_tb(0, c), diff)
+}
+
+/// Bit-level abstract read-modify-register operation (`LDA`, `LDX`, `LDY`, `ORA`,
+/// `AND`, `EOR`, `ADC`, `SBC`, `CMP`, `CPX`, `CPY`, `BIT`).
+pub fn abs_apply_read(mut r: AbsRegs, op: u8, val: AbsByte, out: &mut Vec<AbsRegs>)
+    ensures sem { specs.AbsApplyReadSound r op val out.old out.new }
+{
+    if op == decode::OP_LDA {
+        r.a = val;
+        r.p = set_nz_abs(r.p, val);
+    } else if op == decode::OP_LDX {
+        r.x = val;
+        r.p = set_nz_abs(r.p, val);
+    } else if op == decode::OP_LDY {
+        r.y = val;
+        r.p = set_nz_abs(r.p, val);
+    } else if op == decode::OP_ORA {
+        r.a = r.a.bit_ora(val);
+        r.p = set_nz_abs(r.p, r.a);
+    } else if op == decode::OP_AND {
+        r.a = r.a.bit_and_abs(val);
+        r.p = set_nz_abs(r.p, r.a);
+    } else if op == decode::OP_EOR {
+        r.a = r.a.bit_eor(val);
+        r.p = set_nz_abs(r.p, r.a);
+    } else if op == decode::OP_ADC {
+        let (sum, c, ov) = abs_add8(r.a, val, r.p.bit_known(0));
+        r.a = sum;
+        r.p = set_nz_abs(r.p.set_bit_tb(0, c).set_bit_tb(6, ov), sum);
+    } else if op == decode::OP_SBC {
+        let (sum, c, ov) = abs_add8(r.a, val.bit_not(), r.p.bit_known(0));
+        r.a = sum;
+        r.p = set_nz_abs(r.p.set_bit_tb(0, c).set_bit_tb(6, ov), sum);
+    } else if op == decode::OP_CMP {
+        r.p = abs_cmp_p(r.p, r.a, val);
+    } else if op == decode::OP_CPX {
+        r.p = abs_cmp_p(r.p, r.x, val);
+    } else if op == decode::OP_CPY {
+        r.p = abs_cmp_p(r.p, r.y, val);
+    } else if op == decode::OP_BIT {
+        let z = r.a.bit_and_abs(val).is_zero_tb();
+        r.p = r.p.set_bit_tb(1, z).set_bit_tb(6, val.bit_known(6)).set_bit_tb(7, val.bit_known(7));
+    }
+    out.push(r);
+}
+
+/// Bit-level abstract memory RMW operation (`ASL`, `LSR`, `ROL`, `ROR`, `INC`, `DEC`).
+/// Returns the abstract written byte and pushes the post-register state to `out`.
+pub fn abs_apply_rmw(mut r: AbsRegs, op: u8, val: AbsByte, out: &mut Vec<AbsRegs>) -> AbsByte
+    ensures sem { specs.AbsApplyRmwSound r op val result out.old out.new }
+{
+    let new_v = if op == decode::OP_ASL {
+        let (nv, c) = val.bit_asl();
+        r.p = set_nz_abs(r.p.set_bit_tb(0, c), nv);
+        nv
+    } else if op == decode::OP_LSR {
+        let (nv, c) = val.bit_lsr();
+        r.p = set_nz_abs(r.p.set_bit_tb(0, c), nv);
+        nv
+    } else if op == decode::OP_ROL {
+        let (nv, c) = val.bit_rol(r.p.bit_known(0));
+        r.p = set_nz_abs(r.p.set_bit_tb(0, c), nv);
+        nv
+    } else if op == decode::OP_ROR {
+        let (nv, c) = val.bit_ror(r.p.bit_known(0));
+        r.p = set_nz_abs(r.p.set_bit_tb(0, c), nv);
+        nv
+    } else if op == decode::OP_INC {
+        let (nv, _, _) = abs_add8(val, AbsByte::exact(1), TB_FALSE);
+        r.p = set_nz_abs(r.p, nv);
+        nv
+    } else if op == decode::OP_DEC {
+        let (nv, _, _) = abs_add8(val, AbsByte::exact(0xFF), TB_FALSE);
+        r.p = set_nz_abs(r.p, nv);
+        nv
+    } else {
+        val
+    };
+    out.push(r);
+    new_v
+}
+
+pub fn abs_store_byte(r: AbsRegs, op: u8) -> AbsByte
+    ensures sem { specs.AbsStoreByteSound r op result }
+{
+    if op == decode::OP_STA {
+        r.a
+    } else if op == decode::OP_STX {
+        r.x
+    } else if op == decode::OP_STY {
+        r.y
+    } else {
+        AbsByte::exact(0)
+    }
+}
+
+fn abs_imp_shift_acc(mut r: AbsRegs, op: u8, out: &mut Vec<AbsRegs>)
+    requires is_shift { (op ≡ 21) ⊎ (op ≡ 22) ⊎ (op ≡ 23) ⊎ (op ≡ 24) }
+    ensures sem { specs.AbsApplyImpSound r op out.old out.new }
+{
+    let (nv, c) = if op == decode::OP_ASL {
+        r.a.bit_asl()
+    } else if op == decode::OP_ROL {
+        r.a.bit_rol(r.p.bit_known(0))
+    } else if op == decode::OP_LSR {
+        r.a.bit_lsr()
+    } else {
+        r.a.bit_ror(r.p.bit_known(0))
+    };
+    r.a = nv;
+    r.p = set_nz_abs(r.p.set_bit_tb(0, c), nv);
+    out.push(r);
+}
+
+fn abs_imp_inc_transfer(mut r: AbsRegs, op: u8, out: &mut Vec<AbsRegs>)
+    requires is_xfer { (41 ≤ op) × (op ≤ 50) × (op ≢ 49) }
+    ensures sem { specs.AbsApplyImpSound r op out.old out.new }
+{
+    let res = if op == decode::OP_INX {
+        let (v, _, _) = abs_add8(r.x, AbsByte::exact(1), TB_FALSE);
+        r.x = v;
+        v
+    } else if op == decode::OP_DEX {
+        let (v, _, _) = abs_add8(r.x, AbsByte::exact(0xFF), TB_FALSE);
+        r.x = v;
+        v
+    } else if op == decode::OP_INY {
+        let (v, _, _) = abs_add8(r.y, AbsByte::exact(1), TB_FALSE);
+        r.y = v;
+        v
+    } else if op == decode::OP_DEY {
+        let (v, _, _) = abs_add8(r.y, AbsByte::exact(0xFF), TB_FALSE);
+        r.y = v;
+        v
+    } else if op == decode::OP_TAX {
+        r.x = r.a;
+        r.a
+    } else if op == decode::OP_TAY {
+        r.y = r.a;
+        r.a
+    } else if op == decode::OP_TSX {
+        r.x = r.s;
+        r.s
+    } else if op == decode::OP_TXA {
+        r.a = r.x;
+        r.x
+    } else {
+        r.a = r.y;
+        r.y
+    };
+    r.p = set_nz_abs(r.p, res);
+    out.push(r);
+}
+
+fn abs_apply_flag(p: AbsByte, op: u8) -> AbsByte
+    ensures sem {
+        (r : specs.Regs) → specs.byte_in_abs p r.p → (50 < op)
+        → specs.byte_in_abs result (specs.apply_imp_tag r op).p
+          × ((specs.apply_imp_tag r op) ≡ record r { p = (specs.apply_imp_tag r op).p })
+    }
+{
+    if op == decode::OP_CLC {
+        p.set_bit_tb(0, TB_FALSE)
+    } else if op == decode::OP_SEC {
+        p.set_bit_tb(0, TB_TRUE)
+    } else if op == decode::OP_CLI {
+        p.set_bit_tb(2, TB_FALSE)
+    } else if op == decode::OP_SEI {
+        p.set_bit_tb(2, TB_TRUE)
+    } else if op == decode::OP_CLV {
+        p.set_bit_tb(6, TB_FALSE)
+    } else if op == decode::OP_CLD {
+        p.set_bit_tb(3, TB_FALSE)
+    } else if op == decode::OP_SED {
+        p.set_bit_tb(3, TB_TRUE)
+    } else {
+        p
+    }
+}
+
+/// Bit-level abstract implied / accumulator operation.
+pub fn abs_apply_imp(mut r: AbsRegs, op: u8, out: &mut Vec<AbsRegs>)
+    ensures sem { specs.AbsApplyImpSound r op out.old out.new }
+{
+    if op == decode::OP_TXS {
+        r.s = r.x;
+        out.push(r);
+    } else if op <= decode::OP_ROR {
+        if op >= decode::OP_ASL {
+            abs_imp_shift_acc(r, op, out);
+        } else {
+            out.push(r);
+        }
+    } else if op <= decode::OP_TYA {
+        if op >= decode::OP_DEX {
+            abs_imp_inc_transfer(r, op, out);
+        } else {
+            out.push(r);
+        }
+    } else {
+        r.p = abs_apply_flag(r.p, op);
+        out.push(r);
+    }
+}
+
+/// Three-valued branch condition for `op` (`OP_BPL..OP_BEQ`).
+pub fn abs_branch_taken(p: AbsByte, op: u8) -> u8
+    ensures sem { specs.AbsBranchTakenSound p op result }
+{
+    if op == decode::OP_BPL {
+        tb_not(p.bit_known(7))
+    } else if op == decode::OP_BMI {
+        p.bit_known(7)
+    } else if op == decode::OP_BVC {
+        tb_not(p.bit_known(6))
+    } else if op == decode::OP_BVS {
+        p.bit_known(6)
+    } else if op == decode::OP_BCC {
+        tb_not(p.bit_known(0))
+    } else if op == decode::OP_BCS {
+        p.bit_known(0)
+    } else if op == decode::OP_BNE {
+        tb_not(p.bit_known(1))
+    } else if op == decode::OP_BEQ {
+        p.bit_known(1)
+    } else {
+        TB_FALSE
+    }
+}
+
+/// Refines the status flag tested by branch `op` to reflect `taken`.
+pub fn abs_refine_branch(p: AbsByte, op: u8, taken: bool) -> AbsByte
+    ensures sem { specs.AbsRefineBranchSound p op taken result }
+{
+    if op == decode::OP_BPL {
+        p.set_bit_tb(7, tb_of_bool(!taken))
+    } else if op == decode::OP_BMI {
+        p.set_bit_tb(7, tb_of_bool(taken))
+    } else if op == decode::OP_BVC {
+        p.set_bit_tb(6, tb_of_bool(!taken))
+    } else if op == decode::OP_BVS {
+        p.set_bit_tb(6, tb_of_bool(taken))
+    } else if op == decode::OP_BCC {
+        p.set_bit_tb(0, tb_of_bool(!taken))
+    } else if op == decode::OP_BCS {
+        p.set_bit_tb(0, tb_of_bool(taken))
+    } else if op == decode::OP_BNE {
+        p.set_bit_tb(1, tb_of_bool(!taken))
+    } else if op == decode::OP_BEQ {
+        p.set_bit_tb(1, tb_of_bool(taken))
+    } else {
+        p
+    }
+}
+
+pub fn abs_push_val(r: AbsRegs, op: u8) -> AbsByte
+    ensures sem { specs.AbsPushValSound r op result }
+{
+    if op == decode::OP_PHP {
+        r.p.set_bit_tb(5, TB_TRUE).set_bit_tb(4, TB_TRUE)
+    } else {
+        r.a
+    }
+}
+
+pub fn abs_pull_regs(mut r: AbsRegs, op: u8, val: AbsByte, out: &mut Vec<AbsRegs>)
+    ensures sem { specs.AbsPullRegsSound r op val out.old out.new }
+{
+    if op == decode::OP_PLP {
+        r.p = val.set_bit_tb(5, TB_TRUE).set_bit_tb(4, TB_FALSE);
+    } else {
+        r.a = val;
+        r.p = set_nz_abs(r.p, val);
+    }
+    out.push(r);
+}

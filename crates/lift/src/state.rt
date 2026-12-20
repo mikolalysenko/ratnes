@@ -1,0 +1,261 @@
+//! Plain-data state, oracle, memory view, and non-instruction transitions
+//! (`power_on`, `step_tick`, `step_nmi`, `step_irq`) of the lifted machine L.
+//!
+//! Hardware references:
+//! - https://www.nesdev.org/wiki/CPU_memory_map
+//! - https://www.nesdev.org/wiki/NROM
+//! - https://www.nesdev.org/wiki/Standard_controller
+//! - https://www.nesdev.org/wiki/Open_bus_behavior
+//! - https://www.nesdev.org/wiki/CPU_power_up_state
+//! - https://www.nesdev.org/wiki/CPU_interrupts
+#![dialect(Rust)]
+
+use crate::MIN_TICK_GAP;
+
+/// Architectural 6502 registers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Regs {
+    pub a: u8,
+    pub x: u8,
+    pub y: u8,
+    pub s: u8,
+    pub p: u8,
+    pub pc: u16,
+}
+
+/// Buttons held on both standard NES controllers (A, B, Select, Start, U, D, L, R).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pads {
+    pub pad0: u8,
+    pub pad1: u8,
+}
+
+/// Controller port shift registers and strobe latch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ports {
+    pub strobe: bool,
+    pub shift0: u8,
+    pub shift1: u8,
+}
+
+/// Complete state of the lifted machine L.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LState {
+    pub regs: Regs,
+    pub ram: [u8; 2048],
+    pub nmi_enabled: bool,
+    pub vblank: bool,
+    pub nmi_pending: bool,
+    pub nmi_inhibit: bool,
+    pub ports: Ports,
+    pub dmc_active: bool,
+    pub until_tick: u32,
+}
+
+/// Oracle bytes supplied for addresses not driven by RAM, PRG ROM, or
+/// controller shift bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Oracle {
+    /// Bytes for unmapped / PPU / APU reads in `$2000..=$7FFF` (indexed by `addr & 7`).
+    pub bus: [u8; 8],
+    /// Open-bus upper 3 bits (`& 0xE0`) and fallback bit 0 (when `!joy_port_exact`) for `$4016`.
+    pub joy0: u8,
+    /// Open-bus upper 3 bits (`& 0xE0`) and fallback bit 0 (when `!joy_port_exact`) for `$4017`.
+    pub joy1: u8,
+    /// Post-instruction shift registers used only when `dmc_active` is true.
+    pub dmc_shift0: u8,
+    pub dmc_shift1: u8,
+}
+
+impl Oracle {
+    pub fn zero() -> Oracle {
+        Oracle {
+            bus: [0; 8],
+            joy0: 0,
+            joy1: 0,
+            dmc_shift0: 0,
+            dmc_shift1: 0,
+        }
+    }
+}
+
+/// Reads PRG ROM at `addr >= $8000` with 16 KiB / 32 KiB NROM mirroring.
+/// https://www.nesdev.org/wiki/NROM
+pub fn prg_read(prg: &[u8], addr: u16) -> u8
+    requires non_empty { 0 < length prg.now }
+    requires in_prg { 32768 ≤ addr }
+    ensures sem { result ≡ specs.prg_read prg.now addr }
+{
+    let off = ((addr - 0x8000) as usize) % prg.len();
+    prg[off]
+}
+
+/// Reads internal 2 KiB RAM at `addr < $2000` with 2 KiB mirroring.
+/// https://www.nesdev.org/wiki/CPU_memory_map
+pub fn ram_read(ram: &[u8; 2048], addr: u16) -> u8
+    ensures sem { result ≡ specs.ram_read ram.now addr }
+{
+    ram[(addr % 2048) as usize]
+}
+
+/// Returns the current unshifted value of controller port `port` (0 or 1).
+pub fn port_shift_val(ports: Ports, port: u8, pads: Pads) -> u8
+    ensures sem { result ≡ specs.port_shift_val (specs.ports_to_spec ports) port (specs.pads_to_spec pads) }
+{
+    if port == 0 {
+        if ports.strobe { pads.pad0 } else { ports.shift0 }
+    } else {
+        if ports.strobe { pads.pad1 } else { ports.shift1 }
+    }
+}
+
+/// Whether controller port reads return exact bit 0 (no DMC/IO-PC conflict).
+pub fn joy_port_exact(st: &LState) -> bool
+    ensures sem { result ≡ specs.joy_port_exact (specs.state_to_spec st.now) }
+{
+    !st.dmc_active && st.regs.pc != 0x4016 && st.regs.pc != 0x4017
+}
+
+/// Reads one byte from L's bus view with oracle answers `oracle`.
+/// Controller reads (`$4016`/`$4017`) always drive bits 1..4 to 0, bit 0 from
+/// the shift register (when `joy_port_exact`), and bits 5..7 from `oracle`.
+/// https://www.nesdev.org/wiki/Standard_controller
+/// https://www.nesdev.org/wiki/Open_bus_behavior
+pub fn read_byte(prg: &[u8], st: &LState, pads: Pads, oracle: Oracle, addr: u16) -> u8
+    requires non_empty { 0 < length prg.now }
+    ensures sem { result ≡ specs.oracle_mem prg.now (specs.state_to_spec st.now) (specs.pads_to_spec pads) oracle addr }
+{
+    if addr < 0x2000 {
+        ram_read(&st.ram, addr)
+    } else if addr >= 0x8000 {
+        prg_read(prg, addr)
+    } else if addr == 0x4016 {
+        if joy_port_exact(st) {
+            (oracle.joy0 & 0xE0) | (port_shift_val(st.ports, 0, pads) & 1)
+        } else {
+            oracle.joy0 & 0xE1
+        }
+    } else if addr == 0x4017 {
+        if joy_port_exact(st) {
+            (oracle.joy1 & 0xE0) | (port_shift_val(st.ports, 1, pads) & 1)
+        } else {
+            oracle.joy1 & 0xE1
+        }
+    } else {
+        oracle.bus[(addr & 7) as usize]
+    }
+}
+
+/// Power-on state of L (all-zero RAM, after the 7-cycle RESET sequence).
+/// https://www.nesdev.org/wiki/CPU_power_up_state
+pub fn power_on(prg: &[u8]) -> LState
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.state_to_spec result ≡ specs.l_power_on prg.now }
+{
+    let lo = prg_read(prg, 0xFFFC);
+    let hi = prg_read(prg, 0xFFFD);
+    let pc = (lo as u16) + ((hi as u16) << 8);
+    LState {
+        regs: Regs { a: 0, x: 0, y: 0, s: 0xFD, p: 0x24, pc },
+        ram: [0u8; 2048],
+        nmi_enabled: false,
+        vblank: false,
+        nmi_pending: false,
+        nmi_inhibit: false,
+        ports: Ports { strobe: false, shift0: 0, shift1: 0 },
+        dmc_active: false,
+        until_tick: 0,
+    }
+}
+
+/// VBlank tick transition of L (`StepTick`).
+pub fn step_tick(st: &LState) -> Option<LState>
+    ensures sem {
+        let s = specs.state_to_spec st.now in
+        elim result [
+          Some st' ↦ (specs.state_to_spec st' ≡ specs.tick_state s) × specs.StepTick s (specs.state_to_spec st')
+        | None ↦ ¬ (s.until_tick ≡ 0)
+        ]
+    }
+{
+    if st.until_tick != 0 {
+        return None;
+    }
+    let mut next = st.clone();
+    next.vblank = true;
+    next.nmi_pending = st.nmi_pending || st.nmi_enabled;
+    next.until_tick = if st.dmc_active { 0 } else { MIN_TICK_GAP };
+    Some(next)
+}
+
+/// NMI entry transition of L (`StepNmi`).
+/// https://www.nesdev.org/wiki/CPU_interrupts
+pub fn step_nmi(prg: &[u8], st: &LState) -> Option<LState>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        let s = specs.state_to_spec st.now in
+        elim result [
+          Some st' ↦ (specs.state_to_spec st' ≡ specs.nmi_state prg.now s) × specs.StepNmi prg.now s (specs.state_to_spec st')
+        | None ↦ ¬ ((s.nmi_pending ≡ true) × (s.nmi_inhibit ≡ false))
+        ]
+    }
+{
+    if !st.nmi_pending || st.nmi_inhibit {
+        return None;
+    }
+    let mut next = st.clone();
+    let s0 = st.regs.s;
+    let s1 = s0.wrapping_sub(1);
+    let s2 = s1.wrapping_sub(1);
+    let s3 = s2.wrapping_sub(1);
+    let hi_pc = (st.regs.pc >> 8) as u8;
+    let lo_pc = (st.regs.pc % 256) as u8;
+    let p_push = (st.regs.p | 0x20) & !0x10;
+    next.ram[0x0100 + (s0 as usize)] = hi_pc;
+    next.ram[0x0100 + (s1 as usize)] = lo_pc;
+    next.ram[0x0100 + (s2 as usize)] = p_push;
+    let lo = prg_read(prg, 0xFFFA);
+    let hi = prg_read(prg, 0xFFFB);
+    next.regs.s = s3;
+    next.regs.p = st.regs.p | 0x04;
+    next.regs.pc = (lo as u16) + ((hi as u16) << 8);
+    next.nmi_pending = false;
+    next.nmi_inhibit = false;
+    next.until_tick = if st.dmc_active { 0 } else { MIN_TICK_GAP };
+    Some(next)
+}
+
+/// Hardware IRQ transition of L (`StepIrq`, enabled only when `I == 0`).
+/// https://www.nesdev.org/wiki/CPU_interrupts
+pub fn step_irq(prg: &[u8], st: &LState) -> Option<LState>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        let s = specs.state_to_spec st.now in
+        elim result [
+          Some st' ↦ (specs.state_to_spec st' ≡ specs.irq_state prg.now s) × specs.StepIrq prg.now s (specs.state_to_spec st')
+        | None ↦ specs.flag_i s.regs.p ≡ true
+        ]
+    }
+{
+    if (st.regs.p & 0x04) != 0 {
+        return None;
+    }
+    let mut next = st.clone();
+    let s0 = st.regs.s;
+    let s1 = s0.wrapping_sub(1);
+    let s2 = s1.wrapping_sub(1);
+    let s3 = s2.wrapping_sub(1);
+    let hi_pc = (st.regs.pc >> 8) as u8;
+    let lo_pc = (st.regs.pc % 256) as u8;
+    let p_push = (st.regs.p | 0x20) & !0x10;
+    next.ram[0x0100 + (s0 as usize)] = hi_pc;
+    next.ram[0x0100 + (s1 as usize)] = lo_pc;
+    next.ram[0x0100 + (s2 as usize)] = p_push;
+    let lo = prg_read(prg, 0xFFFE);
+    let hi = prg_read(prg, 0xFFFF);
+    next.regs.s = s3;
+    next.regs.p = st.regs.p | 0x04;
+    next.regs.pc = (lo as u16) + ((hi as u16) << 8);
+    next.nmi_inhibit = false;
+    Some(next)
+}

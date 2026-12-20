@@ -1,0 +1,144 @@
+//! liftcheck: verifies an RLFT v1 lower-bound certificate against an NROM iNES
+//! cartridge image using the proved checker in `crates/lift`.
+//!
+//! Usage: liftcheck <rom.nes> <cert.rlft>
+//! Prints `accepted <T>` on stdout (exit 0) or `rejected: <reason>` on stderr (exit 1).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+
+use cart::parse;
+use lift::{CertError, Oracle, Pads, power_on, step_instr, verify_certificate_bytes};
+
+fn err_reason(err: CertError) -> &'static str {
+    match err {
+        CertError::BadMagic => "bad magic (expected RLFT)",
+        CertError::BadVersion => "unsupported certificate version",
+        CertError::BadFlags => "unknown header flags",
+        CertError::BadLength => "certificate byte length mismatch",
+        CertError::BadReserved => "non-zero reserved bytes",
+        CertError::BadCount => "invalid header count or index",
+        CertError::BadBounds => "out-of-range record field",
+        CertError::BadTriBool => "invalid TriBool value",
+        CertError::BadMask => "unsupported partial byte mask",
+        CertError::NonCanonicalByte => "non-canonical (val, mask) pair",
+        CertError::UnsortedRam => "member RAM entries not strictly ascending",
+        CertError::BadKind => "invalid member kind or kind-specific fields",
+        CertError::BadInputTree => "invalid input partition DAG",
+        CertError::BadAllStates => "invalid AllStates member (condition 4)",
+        CertError::BadInitMember => "power-on state not covered with h >= T (condition 1)",
+        CertError::GoalViolation => "goal may hold before bound reaches zero (condition 3)",
+        CertError::DmcActive => "DMC sample channel may become active ($4015 bit 4)",
+        CertError::UnsupportedStep => "unsafe or unofficial instruction, or unsupported abstract step",
+        CertError::OutOfFuel => "member exceeded max_nodes worklist budget",
+        CertError::UncoveredSuccessor => "abstract successor not covered by witness targets (condition 2)",
+        CertError::BadSplit => "invalid KIND_SPLIT refinement or DAG order",
+        CertError::PrgLengthMismatch => "PRG ROM length does not match certificate prg_len",
+        CertError::EmptyPrg => "empty PRG ROM",
+    }
+}
+
+fn parse_u32_dec(s: &str) -> Result<u32, String> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return Err("empty integer".to_string());
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c < b'0' || c > b'9' {
+            return Err(format!("bad integer: {}", s));
+        }
+        acc = acc.wrapping_mul(10).wrapping_add((c - b'0') as u64);
+        if acc > 10_000_000 {
+            return Err(format!("integer too large: {}", s));
+        }
+        i += 1;
+    }
+    Ok(acc as u32)
+}
+
+fn run_concrete(rom_path: &str, steps_str: &str) -> Result<String, String> {
+    let rom_bytes = match fs::read(rom_path) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("cannot read rom {}: {}", rom_path, e)),
+    };
+    let rom = match parse(&rom_bytes) {
+        Ok(r) => r,
+        Err(e) => return Err(format!("bad rom {}: {:?}", rom_path, e)),
+    };
+    if rom.header.mapper != 0 {
+        return Err(format!("mapper {} is not NROM (0)", rom.header.mapper));
+    }
+    if rom.prg.is_empty() {
+        return Err("empty PRG ROM".to_string());
+    }
+    let steps = parse_u32_dec(steps_str)?;
+    let mut st = power_on(&rom.prg);
+    let pads = Pads { pad0: 0, pad1: 0 };
+    let oracle = Oracle {
+        bus: [0u8; 8],
+        joy0: 0,
+        joy1: 0,
+        dmc_shift0: 0,
+        dmc_shift1: 0,
+    };
+    let mut i: u32 = 0;
+    while i < steps {
+        match step_instr(&rom.prg, &st, pads, oracle) {
+            Some(next) => { st = next; }
+            None => return Err(format!("stopped at unofficial opcode PC={:04X}", st.regs.pc)),
+        }
+        i += 1;
+    }
+    Ok(format!(
+        "pc={:04X} s={:02X} a={:02X} x={:02X} y={:02X} p={:02X}",
+        st.regs.pc, st.regs.s, st.regs.a, st.regs.x, st.regs.y, st.regs.p
+    ))
+}
+
+fn run(args: &[String]) -> Result<String, String> {
+    if args.len() == 4 && args[1] == "run" {
+        return run_concrete(&args[2], &args[3]);
+    }
+    if args.len() != 3 {
+        return Err("usage: liftcheck <rom.nes> <cert.rlft> | liftcheck run <rom.nes> <steps>".to_string());
+    }
+    let rom_bytes = match fs::read(&args[1]) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("cannot read rom {}: {}", args[1], e)),
+    };
+    let rom = match parse(&rom_bytes) {
+        Ok(r) => r,
+        Err(e) => return Err(format!("bad rom {}: {:?}", args[1], e)),
+    };
+    if rom.header.mapper != 0 {
+        return Err(format!("mapper {} is not NROM (0)", rom.header.mapper));
+    }
+    let cert_bytes = match fs::read(&args[2]) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("cannot read certificate {}: {}", args[2], e)),
+    };
+    match verify_certificate_bytes(&rom.prg, &cert_bytes) {
+        Ok(t) => Ok(format!("accepted {}", t)),
+        Err(e) => Err(err_reason(e).to_string()),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    match run(&args) {
+        Ok(msg) => {
+            println!("{}", msg);
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("rejected: {}", msg);
+            ExitCode::from(1)
+        }
+    }
+}

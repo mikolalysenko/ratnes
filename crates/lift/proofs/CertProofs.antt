@@ -1,0 +1,350 @@
+-- Theorem R3 (`r3_certificate_implies_game_bound_safe`, `r3_safe_from_start`,
+-- and legacy corollaries `r3_certificate_implies_game_bound`, `r3_from_start`):
+-- If `CertAccepted prg cert T` holds (established by `check_certificate`), then
+-- `GameBoundSafe safe_instr prg (goal_holds_spec cert.goals) T cert.wait_for_start`
+-- holds for every concrete run of **L** from power-on (and if
+-- `cert.require_dmc_silent ≡ true`, `DmcSilentBound prg T cert.wait_for_start`
+-- also holds).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.specs.Cert use
+    CertAccepted, MemberClosed, MemberMatches, MemberOk, MemberSplitValid,
+    NodeMatches, NodeSatisfies, goal_holds_spec, next_started, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, GameBound, GameBoundFromStart, GoalPred,
+    LEvent, LRun, LState, LStep, OfficialAt, Pads, TraceAcc, apply_bus_op,
+    apply_ram_writes, apply_trace, cpu_trace_instr, cpu_trace_irq,
+    cpu_trace_nmi, frames_after_start, is_ram_addr, l_power_on, run_cons,
+    run_nil
+from Rattle.lift.specs.Safety use
+    Check, DmcSilentAt, DmcSilentBound, GameBoundSafe, SafeAt, safe_instr
+from Rattle.lift.types use
+    abs-ExecNode as RtExecNode,
+    cert-Certificate as RtCert,
+    cert-MemberRec as RtMemberRec
+from RattleGenerated.Prelude use ◌⊎◌
+from native.List use elements, get_elem?, get_or, length, lengths, replicate, set
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- Exact single-step decomposition of `frames_after_start`
+-- ============================================================================
+
+pub frames_after_start_cons :
+  (s : Bool) (ev : LEvent) (rest : List LEvent)
+  → frames_after_start s (ev ∷ rest)
+    ≡ tick_cost s ev + frames_after_start (next_started s ev) rest
+frames_after_start_cons true (EvInstr _) _ = omega
+frames_after_start_cons true EvTick _ = omega
+frames_after_start_cons true EvNmi _ = omega
+frames_after_start_cons true EvIrq _ = omega
+frames_after_start_cons false (EvInstr pads) rest = grind_qf
+frames_after_start_cons false EvTick _ = omega
+frames_after_start_cons false EvNmi _ = omega
+frames_after_start_cons false EvIrq _ = omega
+
+-- ============================================================================
+-- RAM byte-range preservation along every step of **L**
+-- ============================================================================
+
+abbrev pub Ram2048Valid : List ℕ → Type 0
+Ram2048Valid ram = (length ram ≡ 2048) × ((i : ℕ) → i < 2048 → get_or ram i 0 < 256)
+
+pub replicate_2048_valid : Ram2048Valid (replicate 2048 0)
+replicate_2048_valid =
+  ( grind only lengths
+  , λ i hi. grind only (hi, elements, lengths)
+  )
+
+pub set_preserves_ram_valid :
+  (ram : List ℕ) (idx val : ℕ)
+  → Ram2048Valid ram → idx < 2048 → val < 256
+  → Ram2048Valid (set ram idx val)
+set_preserves_ram_valid ram idx val (hlen, hbytes) hidx hval =
+  ( grind only (hlen, hidx, lengths)
+  , λ i hi. grind only (hlen, hidx, hi, hval, hbytes i hi, elements, lengths)
+  )
+
+pub apply_trace_preserves_ram_valid :
+  (pads : Pads) (acc : TraceAcc) (ops : List BusOp)
+  → Ram2048Valid acc.ram
+  → Ram2048Valid (apply_trace pads acc ops).ram
+apply_trace_preserves_ram_valid _ _ [] h = h
+apply_trace_preserves_ram_valid pads acc (Read addr ∷ rest) h =
+  apply_trace_preserves_ram_valid pads (apply_bus_op pads acc (Read addr)) rest h
+apply_trace_preserves_ram_valid pads acc (Write addr val ∷ rest) h =
+  let h1 : Ram2048Valid (apply_bus_op pads acc (Write addr val)).ram =
+    elim (is_ram_addr addr)
+      as (λ b. Ram2048Valid (cond b (set acc.ram (addr % 2048) (val % 256)) acc.ram)) [
+      | true ↦ set_preserves_ram_valid acc.ram (addr % 2048) (val % 256) h omega omega
+      | false ↦ h
+    ] in
+  apply_trace_preserves_ram_valid pads (apply_bus_op pads acc (Write addr val)) rest h1
+
+pub apply_ram_writes_preserves_valid :
+  (ram : List ℕ) (ops : List BusOp)
+  → Ram2048Valid ram
+  → Ram2048Valid (apply_ram_writes ram ops)
+apply_ram_writes_preserves_valid _ [] h = h
+apply_ram_writes_preserves_valid ram (Read _ ∷ rest) h =
+  apply_ram_writes_preserves_valid ram rest h
+apply_ram_writes_preserves_valid ram (Write addr val ∷ rest) h =
+  let h1 : Ram2048Valid
+      (cond (is_ram_addr addr) (set ram (addr % 2048) (val % 256)) ram) =
+    elim (is_ram_addr addr)
+      as (λ b. Ram2048Valid (cond b (set ram (addr % 2048) (val % 256)) ram)) [
+      | true ↦ set_preserves_ram_valid ram (addr % 2048) (val % 256) h omega omega
+      | false ↦ h
+    ] in
+  apply_ram_writes_preserves_valid
+    (cond (is_ram_addr addr) (set ram (addr % 2048) (val % 256)) ram) rest h1
+
+pub lstep_preserves_ram_valid :
+  (prg : List ℕ) (st st' : LState) (ev : LEvent)
+  → LStep prg st ev st'
+  → Ram2048Valid st.ram
+  → Ram2048Valid st'.ram
+lstep_preserves_ram_valid prg st st' (EvInstr pads) (_, (m, instr, ds0, ds1, _, _, heq)) hram =
+  subst (λ s. Ram2048Valid s.ram) (sym heq)
+    (apply_trace_preserves_ram_valid pads
+      (record {
+        ram = st.ram; nmi_enabled = st.nmi_enabled; vblank = st.vblank;
+        nmi_pending = st.nmi_pending; ports = st.ports; dmc_active = st.dmc_active;
+        prev_oe = 0; has_oam_dma = false;
+      })
+      (cpu_trace_instr st.regs m instr)
+      hram)
+lstep_preserves_ram_valid _ st st' EvTick (_, heq) hram =
+  subst (λ s. Ram2048Valid s.ram) (sym heq) hram
+lstep_preserves_ram_valid prg st st' EvNmi (_, _, heq) hram =
+  subst (λ s. Ram2048Valid s.ram) (sym heq)
+    (apply_ram_writes_preserves_valid st.ram (cpu_trace_nmi st.regs) hram)
+lstep_preserves_ram_valid prg st st' EvIrq (_, heq) hram =
+  subst (λ s. Ram2048Valid s.ram) (sym heq)
+    (apply_ram_writes_preserves_valid st.ram (cpu_trace_irq st.regs) hram)
+
+-- ============================================================================
+-- Core Macro-Step Closure Lemma (structural recursion on `LRun`)
+-- ============================================================================
+
+abbrev EndOutcome : List ℕ → RtCert → ℕ → Bool → List LEvent → ℕ → LState → Type 0
+EndOutcome prg cert h_src started evs cost s_end =
+  (goal_holds_spec cert.goals s_end.ram ≡ true → h_src ≤ cost + frames_after_start started evs)
+  × (cost + frames_after_start started evs < h_src → SafeAt safe_instr prg s_end)
+  × (cert.require_dmc_silent ≡ true → cost + frames_after_start started evs < h_src → DmcSilentAt prg s_end)
+
+abbrev ExitSplit : List ℕ → RtCert → ℕ → Bool → List LEvent → ℕ → LState → Type 0
+ExitSplit prg cert h_src started evs cost s_end =
+  (st1 : LState) × (evs2 : List LEvent) × (c1 : ℕ) × (s1 : Bool)
+  × (length evs2 < length evs)
+  × (frames_after_start started evs ≡ c1 + frames_after_start s1 evs2)
+  × Ram2048Valid st1.ram
+  × LRun prg st1 evs2 s_end
+  × (j : ℕ) × (tm : RtMemberRec) × (get_elem? cert.members j ≡ some tm)
+  × MemberMatches cert j s1 st1
+  × (h_src ≤ tm.h + (cost + c1))
+
+pub closed_set_implies_macro_closure :
+  (prg : List ℕ) (cert : RtCert) (h_src : ℕ) (nodes : List RtExecNode)
+  → ((j : ℕ) (u : RtExecNode) → get_elem? nodes j ≡ some u → NodeSatisfies prg cert h_src nodes u)
+  → {st s_end : LState} {evs : List LEvent}
+  → LRun prg st evs s_end
+  → (j0 : ℕ) (u0 : RtExecNode) → get_elem? nodes j0 ≡ some u0
+  → (started : Bool) (cost : ℕ)
+  → Ram2048Valid st.ram
+  → NodeMatches u0 started st cost
+  → EndOutcome prg cert h_src started evs cost s_end
+    ⊎ ExitSplit prg cert h_src started evs cost s_end
+closed_set_implies_macro_closure prg cert h_src nodes hclosed run_nil j0 u0 hu0 started cost _ hmatch =
+  let (hsafe, hdmc, hgoal, _) = hclosed j0 u0 hu0 started _ cost hmatch in
+  inl (λ hg. omega (hgoal hg), λ hlt. hsafe (omega hlt), λ hreq hlt. hdmc hreq (omega hlt))
+closed_set_implies_macro_closure prg cert h_src nodes hclosed (run_cons {st0 = st} {st1} {st2 = s_end} {ev} {evs = rest} hstep hrest) j0 u0 hu0 started cost hram hmatch =
+  let (_, _, _, hsucc) = hclosed j0 u0 hu0 started st cost hmatch in
+  let hcons = frames_after_start_cons started ev rest in
+  let hram1 = lstep_preserves_ram_valid prg st st1 ev hstep hram in
+  elim (hsucc ev st1 hstep) [
+    | inl hdead ↦
+        inl (λ _. omega (hdead, hcons), λ hlt. absurd (omega (hdead, hcons, hlt)), λ _ hlt. absurd (omega (hdead, hcons, hlt)))
+    | inr hrest_case ↦ elim hrest_case [
+        | inl (j', v', hv', hmatch') ↦
+            elim (closed_set_implies_macro_closure prg cert h_src nodes hclosed hrest j' v' hv'
+                    (next_started started ev) (cost + tick_cost started ev) hram1 hmatch') [
+              | inl (hg, hs, hd) ↦
+                  inl (λ h. omega (hg h, hcons), λ hlt. hs (omega (hlt, hcons)), λ hreq hlt. hd hreq (omega (hlt, hcons)))
+              | inr (st_ex, evs2, c1', s1, hlt_len, hfr, hram_ex, hrun2, jm, tm, htm, hmem, hle) ↦
+                  inr (st_ex, evs2, tick_cost started ev + c1', s1,
+                       omega hlt_len, omega (hcons, hfr), hram_ex, hrun2,
+                       jm, tm, htm, hmem, omega hle)
+            ]
+        | inr (jm, tm, htm, hmem, hle) ↦
+            inr (st1, rest, tick_cost started ev, next_started started ev,
+                 omega, hcons, hram1, hrest,
+                 jm, tm, htm, hmem, hle)
+      ]
+  ]
+
+-- ============================================================================
+-- Lexicographic Induction over `(length evs, member_count - i)`
+-- ============================================================================
+
+pub cert_accepted_from_member :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → (n fuel : ℕ)
+  → {st s_end : LState} {evs : List LEvent}
+  → LRun prg st evs s_end
+  → length evs ≤ n
+  → (i : ℕ) (m : RtMemberRec) → get_elem? cert.members i ≡ some m
+  → length cert.members - i ≤ fuel
+  → (started : Bool)
+  → Ram2048Valid st.ram
+  → MemberMatches cert i started st
+  → EndOutcome prg cert m.h started evs 0 s_end
+cert_accepted_from_member prg cert T hacc _ zero _ _ i m hm hfuel _ _ _ =
+  let hlt : i < length cert.members = at_bound cert.members i hm in
+  absurd (omega (hlt, hfuel))
+cert_accepted_from_member prg cert T hacc zero (suc fuel') {st} {s_end} {evs} hrun hlen i m hm hfuel started hram hmem =
+  let (_, _, _, _, hmembers) = hacc in
+  let hi_lt : i < length cert.members = at_bound cert.members i hm in
+  elim (hmembers i hi_lt) [
+    | inl hzero ↦
+        let hz : m.h ≡ 0 = hzero m hm in
+        (λ _. omega hz, λ hlt. absurd (omega (hz, hlt)), λ _ hlt. absurd (omega (hz, hlt)))
+    | inr h1 ↦ elim h1 [
+        | inl hsplit ↦
+            let (hlt0, hbd0, hlt1, hbd1, hhs, hcases) = hsplit m hm in
+            elim (hcases started st hram hmem) [
+              | inl hmem0 ↦
+                  let (c0, hc0, _, _) = hmem0 in
+                  let c1_ex = has_some cert.members m.aux1 hbd1 in
+                  let (hle0, _) = hhs c0 c1_ex.0 hc0 c1_ex.1 in
+                  let (hg, hs, hd) = cert_accepted_from_member prg cert T hacc zero fuel' hrun hlen
+                    m.aux0 c0 hc0 (omega (hlt0, hfuel)) started hram hmem0 in
+                  (λ h. omega (hg h, hle0), λ hlt. hs (omega (hlt, hle0)), λ hreq hlt. hd hreq (omega (hlt, hle0)))
+              | inr hmem1 ↦
+                  let (c1, hc1, _, _) = hmem1 in
+                  let c0_ex = has_some cert.members m.aux0 hbd0 in
+                  let (_, hle1) = hhs c0_ex.0 c1 c0_ex.1 hc1 in
+                  let (hg, hs, hd) = cert_accepted_from_member prg cert T hacc zero fuel' hrun hlen
+                    m.aux1 c1 hc1 (omega (hlt1, hfuel)) started hram hmem1 in
+                  (λ h. omega (hg h, hle1), λ hlt. hs (omega (hlt, hle1)), λ hreq hlt. hd hreq (omega (hlt, hle1)))
+            ]
+        | inr hclosed_m ↦
+            let (nodes, seed, hseed0, hseed_match, hnode_sat) = hclosed_m m hm in
+            let hm0 : NodeMatches seed started st 0 = hseed_match started st hram hmem in
+            elim (closed_set_implies_macro_closure prg cert m.h nodes hnode_sat hrun 0 seed hseed0 started 0 hram hm0) [
+              | inl hout ↦ hout
+              | inr (_, _, _, _, hlt_evs, _, _, _, _, _, _, _, _) ↦ absurd (omega (hlen, hlt_evs))
+            ]
+      ]
+  ]
+cert_accepted_from_member prg cert T hacc (suc n') (suc fuel') {st} {s_end} {evs} hrun hlen i m hm hfuel started hram hmem =
+  let (_, _, _, _, hmembers) = hacc in
+  let hi_lt : i < length cert.members = at_bound cert.members i hm in
+  elim (hmembers i hi_lt) [
+    | inl hzero ↦
+        let hz : m.h ≡ 0 = hzero m hm in
+        (λ _. omega hz, λ hlt. absurd (omega (hz, hlt)), λ _ hlt. absurd (omega (hz, hlt)))
+    | inr h1 ↦ elim h1 [
+        | inl hsplit ↦
+            let (hlt0, hbd0, hlt1, hbd1, hhs, hcases) = hsplit m hm in
+            elim (hcases started st hram hmem) [
+              | inl hmem0 ↦
+                  let (c0, hc0, _, _) = hmem0 in
+                  let c1_ex = has_some cert.members m.aux1 hbd1 in
+                  let (hle0, _) = hhs c0 c1_ex.0 hc0 c1_ex.1 in
+                  let (hg, hs, hd) = cert_accepted_from_member prg cert T hacc (suc n') fuel' hrun hlen
+                    m.aux0 c0 hc0 (omega (hlt0, hfuel)) started hram hmem0 in
+                  (λ h. omega (hg h, hle0), λ hlt. hs (omega (hlt, hle0)), λ hreq hlt. hd hreq (omega (hlt, hle0)))
+              | inr hmem1 ↦
+                  let (c1, hc1, _, _) = hmem1 in
+                  let c0_ex = has_some cert.members m.aux0 hbd0 in
+                  let (_, hle1) = hhs c0_ex.0 c1 c0_ex.1 hc1 in
+                  let (hg, hs, hd) = cert_accepted_from_member prg cert T hacc (suc n') fuel' hrun hlen
+                    m.aux1 c1 hc1 (omega (hlt1, hfuel)) started hram hmem1 in
+                  (λ h. omega (hg h, hle1), λ hlt. hs (omega (hlt, hle1)), λ hreq hlt. hd hreq (omega (hlt, hle1)))
+            ]
+        | inr hclosed_m ↦
+            let (nodes, seed, hseed0, hseed_match, hnode_sat) = hclosed_m m hm in
+            let hm0 : NodeMatches seed started st 0 = hseed_match started st hram hmem in
+            elim (closed_set_implies_macro_closure prg cert m.h nodes hnode_sat hrun 0 seed hseed0 started 0 hram hm0) [
+              | inl hout ↦ hout
+              | inr (st1, evs2, c1, s1, hlt_evs, hfr, hram1, hrun2, jm, tm, htm, hmem_j, hle_m) ↦
+                  let (hg2, hs2, hd2) = cert_accepted_from_member prg cert T hacc n' (length cert.members)
+                    hrun2 (omega (hlen, hlt_evs)) jm tm htm omega s1 hram1 hmem_j in
+                  ( λ hg. omega (hg2 hg, hfr, hle_m)
+                  , λ hlt. hs2 (omega (hlt, hfr, hle_m))
+                  , λ hreq hlt. hd2 hreq (omega (hlt, hfr, hle_m))
+                  )
+            ]
+      ]
+  ]
+
+-- ============================================================================
+-- Theorem R3: Certificate Acceptance Implies `GameBoundSafe` (and `GameBound`)
+-- ============================================================================
+
+pub game_bound_safe_implies_game_bound :
+  (check : Check) (prg : List ℕ) (g : GoalPred) (T : ℕ) (wait : Bool)
+  → GameBoundSafe check prg g T wait
+  → GameBound prg g T wait
+game_bound_safe_implies_game_bound _ _ _ _ _ hsafe evs st_end hrun =
+  let (hg, hs) = hsafe evs st_end hrun in
+  ( hg
+  , λ hlt pads mem hpads hag.
+      let (k, hdec, _) = hs hlt pads mem hpads hag in
+      (k, hdec)
+  )
+
+pub r3_certificate_implies_game_bound_safe :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → GameBoundSafe safe_instr prg (goal_holds_spec cert.goals) T cert.wait_for_start
+    × (cert.require_dmc_silent ≡ true → DmcSilentBound prg T cert.wait_for_start)
+r3_certificate_implies_game_bound_safe prg cert T hacc =
+  let (ht_eq, _, _, (m_init, hm_init, ht_le, hmem_init), _) = hacc in
+  ( λ evs st_end hrun.
+      let (hg, hs, _) = cert_accepted_from_member prg cert T hacc (length evs) (length cert.members)
+        hrun omega cert.init_member m_init hm_init omega (not cert.wait_for_start)
+        replicate_2048_valid hmem_init in
+      ( λ h. omega (hg h, ht_eq, ht_le)
+      , λ hlt. hs (omega (hlt, ht_eq, ht_le))
+      )
+  , λ hreq evs st_end hrun hlt.
+      let (_, _, hd) = cert_accepted_from_member prg cert T hacc (length evs) (length cert.members)
+        hrun omega cert.init_member m_init hm_init omega (not cert.wait_for_start)
+        replicate_2048_valid hmem_init in
+      hd hreq (omega (hlt, ht_eq, ht_le))
+  )
+
+pub r3_safe_from_start :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → cert.wait_for_start ≡ true
+  → GameBoundSafe safe_instr prg (goal_holds_spec cert.goals) T true
+r3_safe_from_start prg cert T hacc hwait =
+  subst (λ w. GameBoundSafe safe_instr prg (goal_holds_spec cert.goals) T w) hwait
+    (r3_certificate_implies_game_bound_safe prg cert T hacc).0
+
+pub r3_certificate_implies_game_bound :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → GameBound prg (goal_holds_spec cert.goals) T cert.wait_for_start
+r3_certificate_implies_game_bound prg cert T hacc =
+  game_bound_safe_implies_game_bound safe_instr prg (goal_holds_spec cert.goals) T cert.wait_for_start
+    (r3_certificate_implies_game_bound_safe prg cert T hacc).0
+
+pub r3_from_start :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → cert.wait_for_start ≡ true
+  → GameBoundFromStart prg (goal_holds_spec cert.goals) T
+r3_from_start prg cert T hacc hwait =
+  subst (λ w. GameBound prg (goal_holds_spec cert.goals) T w) hwait
+    (r3_certificate_implies_game_bound prg cert T hacc)

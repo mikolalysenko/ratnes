@@ -1,0 +1,753 @@
+-- Formal specification of the lifted NES machine L (docs/optimality.md §1),
+-- its runs and frame-counting property, and the statement of Theorem R1
+-- linking `Nes::cycle` (crates/nes/specs) to L.
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/NROM
+-- - https://www.nesdev.org/wiki/PPU_registers
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+-- - https://www.nesdev.org/wiki/Standard_controller
+-- - https://www.nesdev.org/wiki/Controller_reading
+-- - https://www.nesdev.org/wiki/Open_bus_behavior
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+-- - https://www.nesdev.org/wiki/DMA
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.types use Board
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, cycles_instr, trace_instr, trace_irq, trace_nmi
+from Rattle.cpu.specs.Instructions use
+    Instr, Mem, Regs, State, decode_official, exec_instr, exec_irq, exec_nmi, exec_reset
+from Rattle.cpu.specs.Ops use FLAG_I, FLAG_U, flag_i
+from Rattle.cpu.specs.StateCodec use encode_cpu
+from Rattle.cpu.types use Cpu
+from Rattle.nes.specs.MemoryMap use CycleHooks, cycle_spec
+from Rattle.nes.specs.Ports use ports_power_on
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, true, ⊤,
+    ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌||◌
+from native.List use get_or, replicate, set
+from std.Option use none, some
+
+-- ============================================================================
+-- CPU specification adapter
+-- ============================================================================
+-- Every reference in `crates/lift` to `crates/cpu/specs`'s instruction and
+-- interrupt execution/trace functions sits in this single section, so moving L
+-- onto a corrected `JSR` or bus-oracle CPU spec (`specs/Bus.antt`) is a local
+-- change here.
+
+abbrev pub cpu_exec_instr_regs : Regs → Mem → Instr → Regs
+cpu_exec_instr_regs r m instr = (exec_instr (record { regs = r; mem = m }) instr).regs
+
+abbrev pub cpu_trace_instr : Regs → Mem → Instr → List BusOp
+cpu_trace_instr r m instr = trace_instr (record { regs = r; mem = m }) instr
+
+abbrev pub cpu_cycles_instr : Regs → Mem → Instr → ℕ
+cpu_cycles_instr r m instr = cycles_instr (record { regs = r; mem = m }) instr
+
+abbrev pub cpu_exec_nmi_regs : Regs → Mem → Regs
+cpu_exec_nmi_regs r m = (exec_nmi (record { regs = r; mem = m })).regs
+
+abbrev pub cpu_trace_nmi : Regs → List BusOp
+cpu_trace_nmi = trace_nmi
+
+abbrev pub cpu_exec_irq_regs : Regs → Mem → Regs
+cpu_exec_irq_regs r m = (exec_irq (record { regs = r; mem = m })).regs
+
+abbrev pub cpu_trace_irq : Regs → List BusOp
+cpu_trace_irq = trace_irq
+
+abbrev pub cpu_exec_reset_regs : Regs → Mem → Regs
+cpu_exec_reset_regs r m = (exec_reset (record { regs = r; mem = m })).regs
+
+-- ============================================================================
+-- Constants and address decoding
+-- ============================================================================
+
+-- Standard NES controller Start button mask: bit 3 ($08).
+-- Bit order from bit 0: A, B, Select, Start, Up, Down, Left, Right.
+-- https://www.nesdev.org/wiki/Standard_controller
+abbrev pub START_MASK : ℕ
+START_MASK = 8
+
+-- Minimum CPU cycles between a VBlank start or NMI entry and the next VBlank
+-- start across NTSC, PAL, and Dendy when DMC DMA is inactive.
+--
+-- Justification from crates/ppu and crates/nes:
+-- - VBlank is only active before pre-render dot 1, leaving at least
+--   242 * 341 - 1 = 82,521 PPU dots until the next VBlank start (241, 1).
+-- - At <= 3.2 dots/CPU cycle (NTSC/Dendy 3, PAL 3.2), that is >= 25,787 CPU
+--   cycles. Subtracting worst-case NMI entry latency (~1,051 cycles with OAM
+--   DMA) still leaves > 24,700 CPU cycles. 20,000 is a conservative lower bound.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+abbrev pub MIN_TICK_GAP : ℕ
+MIN_TICK_GAP = 20000
+
+-- $0000-$1FFF: 2 KiB internal RAM, mirrored four times.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+abbrev pub is_ram_addr : ℕ → Bool
+is_ram_addr a = ltb a 8192
+
+-- $8000-$FFFF: NROM PRG ROM (32 KiB direct, or 16 KiB mirrored).
+-- https://www.nesdev.org/wiki/NROM
+abbrev pub is_prg_addr : ℕ → Bool
+is_prg_addr a = leb 32768 a && ltb a 65536
+
+-- $2000-$3FFF: 8 PPU registers, mirrored every 8 bytes.
+-- https://www.nesdev.org/wiki/PPU_registers
+abbrev pub is_ppu_addr : ℕ → Bool
+is_ppu_addr a = leb 8192 a && ltb a 16384
+
+-- $2000 (PPUCTRL) and its mirrors.
+abbrev pub is_ppu_ctrl : ℕ → Bool
+is_ppu_ctrl a = is_ppu_addr a && eqb (bit_and a 7) 0
+
+-- $2002 (PPUSTATUS) and its mirrors.
+abbrev pub is_ppu_status : ℕ → Bool
+is_ppu_status a = is_ppu_addr a && eqb (bit_and a 7) 2
+
+-- $4014 (OAMDMA), $4015 (APU status / DMC enable), $4016/$4017 (joypads).
+abbrev pub is_oam_dma : ℕ → Bool
+is_oam_dma a = eqb a 16404
+
+abbrev pub is_apu_status : ℕ → Bool
+is_apu_status a = eqb a 16405
+
+abbrev pub is_joy0 : ℕ → Bool
+is_joy0 a = eqb a 16406
+
+abbrev pub is_joy1 : ℕ → Bool
+is_joy1 a = eqb a 16407
+
+-- $4000-$401F: internal 2A03 I/O window (relevant for DMA bus conflicts).
+abbrev pub is_io_4000 : ℕ → Bool
+is_io_4000 a = leb 16384 a && ltb a 16416
+
+-- Read from 2 KiB RAM with mirroring.
+abbrev pub ram_read : List ℕ → ℕ → ℕ
+ram_read ram a = get_or ram (a % 2048) 0
+
+-- Read from NROM PRG ROM ($8000-$FFFF) with 16 KiB / 32 KiB mirroring.
+abbrev pub prg_read : List ℕ → ℕ → ℕ
+prg_read prg a = get_or prg ((a - 32768) % length prg) 0
+
+-- ============================================================================
+-- State of L and controller input
+-- ============================================================================
+
+-- Buttons held on both standard controllers (each byte in 0..255).
+pub record Pads : Type 0 where
+  pub pad0 : ℕ
+  pub pad1 : ℕ
+
+abbrev pub PadsValid : Pads → Type 0
+PadsValid pads = (pads.pad0 < 256) × (pads.pad1 < 256)
+
+-- Whether Start (bit 3) is held on either controller.
+abbrev pub start_held : Pads → Bool
+start_held pads =
+  not (eqb (bit_and pads.pad0 START_MASK) 0)
+  || not (eqb (bit_and pads.pad1 START_MASK) 0)
+
+-- Controller port shift registers and strobe latch.
+-- https://www.nesdev.org/wiki/Standard_controller
+pub record LPorts : Type 0 where
+  pub strobe : Bool
+  pub shift0 : ℕ
+  pub shift1 : ℕ
+
+abbrev pub lports_power_on : LPorts
+lports_power_on = record {
+  strobe = false;
+  shift0 = 0;
+  shift1 = 0;
+}
+
+-- Complete state of the lifted machine L.
+pub record LState : Type 0 where
+  pub regs : Regs           -- CPU architectural registers (crates/cpu/specs)
+  pub ram : List ℕ          -- 2 KiB console RAM (length 2048, bytes < 256)
+  pub nmi_enabled : Bool    -- PPUCTRL ($2000) bit 7
+  pub vblank : Bool         -- PPUSTATUS ($2002) bit 7 may be set
+  pub nmi_pending : Bool    -- CPU NMI edge detector may be latched
+  pub nmi_inhibit : Bool    -- 1-instruction delay after last-cycle $2000 enable
+  pub ports : LPorts        -- controller port strobe and shift registers
+  pub dmc_active : Bool     -- whether DMC or $4000-$401F PC conflict may occur
+  pub until_tick : ℕ        -- minimum CPU cycles remaining before next VBlank tick
+
+abbrev pub RegsValid : Regs → Type 0
+RegsValid r =
+  (r.a < 256) × (r.x < 256) × (r.y < 256) × (r.s < 256)
+  × (r.p < 256) × (bit_and r.p 48 ≡ 32) × (r.pc < 65536)
+
+abbrev pub BytesValid : List ℕ → Type 0
+BytesValid xs = (i : ℕ) → i < length xs → get_or xs i 0 < 256
+
+abbrev pub LStateValid : LState → Type 0
+LStateValid st =
+  RegsValid st.regs
+  × (length st.ram ≡ 2048)
+  × BytesValid st.ram
+  × (st.ports.shift0 < 256)
+  × (st.ports.shift1 < 256)
+
+-- Architectural registers of the 6502 right before the power-on RESET sequence
+-- (matches `Cpu::power_on`: a=x=y=s=0, p=FLAG_U|FLAG_I=36, pc=0).
+abbrev pub power_on_raw_regs : Regs
+power_on_raw_regs = record {
+  a = 0; x = 0; y = 0; s = 0; p = bit_or FLAG_U FLAG_I; pc = 0;
+}
+
+-- Pure RAM+ROM memory view used for power-on RESET and NMI/IRQ vector reads.
+abbrev pub rom_ram_mem : List ℕ → List ℕ → Mem
+rom_ram_mem prg ram a =
+  cond (is_ram_addr a) (ram_read ram a)
+    (cond (is_prg_addr a) (prg_read prg a) 0)
+
+-- State of L at power-on (all-zero RAM, after the 7-cycle hardware RESET
+-- sequence defined by `cpu_exec_reset_regs` / `exec_reset`).
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+abbrev pub l_power_on : List ℕ → LState
+l_power_on prg =
+  let ram0 = replicate 2048 0 in
+  record {
+    regs = cpu_exec_reset_regs power_on_raw_regs (rom_ram_mem prg ram0);
+    ram = ram0;
+    nmi_enabled = false;
+    vblank = false;
+    nmi_pending = false;
+    nmi_inhibit = false;
+    ports = lports_power_on;
+    dmc_active = false;
+    until_tick = 0;
+  }
+
+-- ============================================================================
+-- Memory agreement and controller port bit discipline (the bit 1 trap)
+-- ============================================================================
+--
+-- In `crates/nes/specs/MemoryMap.antt` (`read_joy_val`) and `Ports.antt`:
+--   read_joy_val nes port pads = (nes.bus & 0xE0) | (shift[port] & 1)
+-- On an NES with two standard controllers (74HC368 inverting buffers):
+--   - Bit 0     ($01): shift register output (or `pads[port] & 1` while strobe is high).
+--   - Bits 1..4 ($1E): driven to 0 by the console.
+--   - Bits 5..7 ($E0): undriven open bus (arbitrary in L).
+--
+-- Fixing bits 1..4 to 0 in `MemAgrees` matches `crates/nes` exactly and
+-- prevents the "bit 1 trap": games such as SMB OR bit 1 of $4016/$4017 into
+-- their button state (for Famicom expansion pads), so leaving bit 1 arbitrary
+-- would let L synthesize Start presses when Start is not held.
+
+abbrev pub port_shift_val : LPorts → ℕ → Pads → ℕ
+port_shift_val ports port pads =
+  cond (eqb port 0)
+    (cond ports.strobe pads.pad0 ports.shift0)
+    (cond ports.strobe pads.pad1 ports.shift1)
+
+-- Whether controller port reads return exact bit 0 (no DMC DMA conflict and
+-- PC is not executing out of $4016/$4017).
+abbrev pub joy_port_exact : LState → Bool
+joy_port_exact st =
+  not st.dmc_active && not (is_joy0 st.regs.pc) && not (is_joy1 st.regs.pc)
+
+-- A 64 KiB memory function `mem` agrees with `(prg, st, pads)` when:
+-- - every byte in $0000-$FFFF is < 256;
+-- - $0000-$1FFF matches RAM mirrored every 2 KiB;
+-- - $8000-$FFFF matches PRG ROM mirrored over `length prg`;
+-- - $4016/$4017 have bits 1..4 equal to 0, bit 0 equal to the shift register
+--   (when `joy_port_exact st`), and bits 5..7 arbitrary (open bus);
+-- - all other addresses ($2000-$3FFF PPU, $4000-$4015 APU, $4018-$7FFF open)
+--   are unconstrained oracle bytes < 256.
+abbrev pub MemAgrees : List ℕ → LState → Pads → Mem → Type 0
+MemAgrees prg st pads mem =
+  (a : ℕ) → a < 65536 →
+    (mem a < 256)
+    × (is_ram_addr a ≡ true → mem a ≡ ram_read st.ram a)
+    × (is_prg_addr a ≡ true → mem a ≡ prg_read prg a)
+    × (is_joy0 a ≡ true →
+        (bit_and (mem a) 30 ≡ 0)
+        × (joy_port_exact st ≡ true → bit_and (mem a) 31 ≡ bit_and (port_shift_val st.ports 0 pads) 1))
+    × (is_joy1 a ≡ true →
+        (bit_and (mem a) 30 ≡ 0)
+        × (joy_port_exact st ≡ true → bit_and (mem a) 31 ≡ bit_and (port_shift_val st.ports 1 pads) 1))
+
+-- ============================================================================
+-- Reading side effects off `trace_instr` (crates/cpu/specs/Cycles.antt)
+-- ============================================================================
+
+-- Accumulator folded over `trace_instr cpu_st instr`.
+pub record TraceAcc : Type 0 where
+  pub ram : List ℕ
+  pub nmi_enabled : Bool
+  pub vblank : Bool
+  pub nmi_pending : Bool
+  pub ports : LPorts
+  pub dmc_active : Bool
+  pub prev_oe : ℕ
+  pub has_oam_dma : Bool
+
+-- Releases /OE on port 0 or 1 when it transitions asserted -> deasserted,
+-- shifting right with 1 shifted into bit 7 (matching `ports_finish_bus`).
+-- https://www.nesdev.org/wiki/Standard_controller
+abbrev pub release_oe : LPorts → ℕ → ℕ → Pads → LPorts
+release_oe ports prev_oe new_oe pads =
+  cond ports.strobe
+    (record ports { shift0 = pads.pad0 % 256; shift1 = pads.pad1 % 256 })
+    (record ports {
+      shift0 = cond (eqb prev_oe 1 && not (eqb new_oe 1))
+                 (bit_or (ports.shift0 / 2) 128)
+                 ports.shift0;
+      shift1 = cond (eqb prev_oe 2 && not (eqb new_oe 2))
+                 (bit_or (ports.shift1 / 2) 128)
+                 ports.shift1;
+    })
+
+-- Apply one `BusOp` from `trace_instr` to the lifted side-effect accumulator.
+abbrev pub apply_bus_op : Pads → TraceAcc → BusOp → TraceAcc
+apply_bus_op pads acc (Read addr) =
+  let new_oe = cond (is_joy0 addr) 1 (cond (is_joy1 addr) 2 0) in
+  let ports1 = release_oe acc.ports acc.prev_oe new_oe pads in
+  let vbl1 = cond (is_ppu_status addr) false acc.vblank in
+  record acc {
+    vblank = vbl1;
+    ports = ports1;
+    prev_oe = new_oe;
+  }
+apply_bus_op pads acc (Write addr val) =
+  let byte = val % 256 in
+  let ram1 = cond (is_ram_addr addr) (set acc.ram (addr % 2048) byte) acc.ram in
+  let ctrl_hit = is_ppu_ctrl addr in
+  let bit7 = leb 128 byte in
+  let en1 = cond ctrl_hit bit7 acc.nmi_enabled in
+  let pend1 = acc.nmi_pending || (ctrl_hit && not acc.nmi_enabled && bit7 && acc.vblank) in
+  let ports_rel = release_oe acc.ports acc.prev_oe 0 pads in
+  let ports1 : LPorts =
+    cond (is_joy0 addr)
+      (let ns = eqb (bit_and byte 1) 1 in
+       let latch = ports_rel.strobe || ns in
+       record {
+         strobe = ns;
+         shift0 = cond latch (pads.pad0 % 256) ports_rel.shift0;
+         shift1 = cond latch (pads.pad1 % 256) ports_rel.shift1;
+       })
+      ports_rel in
+  let dmc1 = acc.dmc_active || (is_apu_status addr && not (eqb (bit_and byte 16) 0)) in
+  let oam1 = acc.has_oam_dma || is_oam_dma addr in
+  record acc {
+    ram = ram1;
+    nmi_enabled = en1;
+    nmi_pending = pend1;
+    ports = ports1;
+    dmc_active = dmc1;
+    prev_oe = 0;
+    has_oam_dma = oam1;
+  }
+
+-- Fold `apply_bus_op` over an instruction's bus trace.
+abbrev pub apply_trace : Pads → TraceAcc → List BusOp → TraceAcc
+apply_trace _ acc [] = acc
+apply_trace pads acc (op ∷ rest) = apply_trace pads (apply_bus_op pads acc op) rest
+
+-- Apply only RAM writes from a bus trace (used for `trace_nmi` and `trace_irq`).
+abbrev pub apply_ram_writes : List ℕ → List BusOp → List ℕ
+apply_ram_writes ram [] = ram
+apply_ram_writes ram (Read _ ∷ rest) = apply_ram_writes ram rest
+apply_ram_writes ram (Write addr val ∷ rest) =
+  let ram1 = cond (is_ram_addr addr) (set ram (addr % 2048) (val % 256)) ram in
+  apply_ram_writes ram1 rest
+
+-- True iff `ops` has no earlier write to $2000 and its last cycle writes $2000
+-- with bit 7 set. On the 6502, interrupt polling on that last cycle runs before
+-- the write's NMI edge is sampled, so NMI cannot fire until after the following
+-- instruction (e.g. `STA $2000; RTI`).
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub last_enables_nmi : List BusOp → Bool
+last_enables_nmi [] = false
+last_enables_nmi (op ∷ []) = elim op [
+  | Write addr val ↦ is_ppu_ctrl addr && leb 128 (val % 256)
+  | Read _ ↦ false
+]
+last_enables_nmi (op ∷ rest) = elim op [
+  | Write addr _ ↦ cond (is_ppu_ctrl addr) false (last_enables_nmi rest)
+  | Read _ ↦ last_enables_nmi rest
+]
+
+-- Deterministic post-state of an official instruction `instr` over memory `mem`,
+-- reading architectural register updates from `cpu_exec_instr_regs` and all
+-- RAM/PPU/port side effects from `cpu_trace_instr` and `cpu_cycles_instr`.
+abbrev pub finish_instr_state : LState → Pads → Mem → Instr → ℕ → ℕ → LState
+finish_instr_state st pads mem instr dmc_s0 dmc_s1 =
+  let next_regs = cpu_exec_instr_regs st.regs mem instr in
+  let ops = cpu_trace_instr st.regs mem instr in
+  let acc0 : TraceAcc = record {
+    ram = st.ram;
+    nmi_enabled = st.nmi_enabled;
+    vblank = st.vblank;
+    nmi_pending = st.nmi_pending;
+    ports = st.ports;
+    dmc_active = st.dmc_active;
+    prev_oe = 0;
+    has_oam_dma = false;
+  } in
+  let acc1 = apply_trace pads acc0 ops in
+  let ports_rel = release_oe acc1.ports acc1.prev_oe 0 pads in
+  let dmc_final = acc1.dmc_active || is_io_4000 next_regs.pc in
+  let ports_final =
+    cond dmc_final
+      (record ports_rel { shift0 = dmc_s0 % 256; shift1 = dmc_s1 % 256 })
+      ports_rel in
+  let inhibit_final =
+    not st.nmi_pending && not st.nmi_enabled && last_enables_nmi ops in
+  let elapsed = cpu_cycles_instr st.regs mem instr + cond acc1.has_oam_dma 514 0 in
+  let until_final = cond dmc_final 0 (st.until_tick - elapsed) in
+  record {
+    regs = next_regs;
+    ram = acc1.ram;
+    nmi_enabled = acc1.nmi_enabled;
+    vblank = acc1.vblank;
+    nmi_pending = acc1.nmi_pending;
+    nmi_inhibit = inhibit_final;
+    ports = ports_final;
+    dmc_active = dmc_final;
+    until_tick = until_final;
+  }
+
+-- ============================================================================
+-- The steps of L: instruction, tick, NMI (plus IRQ when I=0)
+-- ============================================================================
+
+-- 1. Instruction step: there exists an agreeing memory `mem` under which the
+-- opcode at PC decodes to an official instruction `instr`, and the post-state
+-- is `finish_instr_state` (built from `exec_instr` and `trace_instr`).
+-- If the opcode is unofficial (`decode_official = none`), no step exists.
+abbrev pub StepInstr : List ℕ → LState → Pads → LState → Type 0
+StepInstr prg st pads st' =
+  PadsValid pads
+  × ((mem : Mem) × (instr : Instr) × (dmc_s0 : ℕ) × (dmc_s1 : ℕ)
+     × MemAgrees prg st pads mem
+     × (decode_official (mem st.regs.pc) ≡ some instr)
+     × (st' ≡ finish_instr_state st pads mem instr dmc_s0 dmc_s1))
+
+-- 2. Tick step: a vertical blank begins; `vblank` becomes set, `nmi_pending`
+-- latches if `nmi_enabled`, and `until_tick` resets to `MIN_TICK_GAP`.
+-- Requires `until_tick ≡ 0` (at least `MIN_TICK_GAP` cycles since the previous
+-- tick or NMI entry when DMC is inactive).
+abbrev pub tick_state : LState → LState
+tick_state st = record st {
+  vblank = true;
+  nmi_pending = st.nmi_pending || st.nmi_enabled;
+  until_tick = cond st.dmc_active 0 MIN_TICK_GAP;
+}
+
+abbrev pub StepTick : LState → LState → Type 0
+StepTick st st' = (st.until_tick ≡ 0) × (st' ≡ tick_state st)
+
+-- 3. NMI step: when `nmi_pending` is set and not inhibited by a last-cycle
+-- $2000 enable on the immediately preceding instruction, execute `exec_nmi`
+-- (push PC and P with U=1, B=0, set I=1, jump through $FFFA/$FFFB).
+-- Note: NMI entry does NOT clear `vblank` (matching hardware).
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub nmi_state : List ℕ → LState → LState
+nmi_state prg st =
+  record st {
+    regs = cpu_exec_nmi_regs st.regs (rom_ram_mem prg st.ram);
+    ram = apply_ram_writes st.ram (cpu_trace_nmi st.regs);
+    nmi_pending = false;
+    nmi_inhibit = false;
+    until_tick = cond st.dmc_active 0 MIN_TICK_GAP;
+  }
+
+abbrev pub StepNmi : List ℕ → LState → LState → Type 0
+StepNmi prg st st' =
+  (st.nmi_pending ≡ true)
+  × (st.nmi_inhibit ≡ false)
+  × (st' ≡ nmi_state prg st)
+
+-- 4. Hardware IRQ step (APU frame counter / DMC IRQ): enabled only when the
+-- CPU's IRQ-disable flag `I` is clear (`flag_i st.regs.p ≡ false`). For any
+-- program that keeps `I = 1` (standard after power-on / SEI), this step is
+-- never enabled; including it keeps R1 unconditional for all NROM programs.
+abbrev pub irq_state : List ℕ → LState → LState
+irq_state prg st =
+  record st {
+    regs = cpu_exec_irq_regs st.regs (rom_ram_mem prg st.ram);
+    ram = apply_ram_writes st.ram (cpu_trace_irq st.regs);
+    nmi_inhibit = false;
+  }
+
+abbrev pub StepIrq : List ℕ → LState → LState → Type 0
+StepIrq prg st st' =
+  (flag_i st.regs.p ≡ false)
+  × (st' ≡ irq_state prg st)
+
+-- ============================================================================
+-- Runs of L and frame / tick counting
+-- ============================================================================
+
+pub data LEvent : Type 0 where
+  EvInstr : Pads → LEvent
+  EvTick : LEvent
+  EvNmi : LEvent
+  EvIrq : LEvent
+
+abbrev pub LStep : List ℕ → LState → LEvent → LState → Type 0
+LStep prg st (EvInstr pads) st' = StepInstr prg st pads st'
+LStep prg st EvTick st' = StepTick st st'
+LStep prg st EvNmi st' = StepNmi prg st st'
+LStep prg st EvIrq st' = StepIrq prg st st'
+
+-- A finite run of L from `st0` to `st_end`, carrying its event sequence.
+pub data LRun (prg : List ℕ) : LState → List LEvent → LState → Type 0 where
+  run_nil : {st : LState} → LRun prg st [] st
+  run_cons : {st0 st1 st2 : LState} {ev : LEvent} {evs : List LEvent}
+    → LStep prg st0 ev st1
+    → LRun prg st1 evs st2
+    → LRun prg st0 (ev ∷ evs) st2
+
+-- Total number of `EvTick` steps in a run.
+abbrev pub count_ticks : List LEvent → ℕ
+count_ticks [] = 0
+count_ticks (EvTick ∷ rest) = 1 + count_ticks rest
+count_ticks (EvInstr _ ∷ rest) = count_ticks rest
+count_ticks (EvNmi ∷ rest) = count_ticks rest
+count_ticks (EvIrq ∷ rest) = count_ticks rest
+
+-- Whether Start has been held (starting from `started`) by the end of `evs`.
+abbrev pub has_start : Bool → List LEvent → Bool
+has_start started [] = started
+has_start started (EvInstr pads ∷ rest) = has_start (started || start_held pads) rest
+has_start started (EvTick ∷ rest) = has_start started rest
+has_start started (EvNmi ∷ rest) = has_start started rest
+has_start started (EvIrq ∷ rest) = has_start started rest
+
+-- Number of frames elapsed in `evs`:
+-- - With `started = false`: frames from the first frame in which Start is held
+--   on either controller to the end of `evs`, inclusive (`(f_end + 1) - f_start`,
+--   matching `docs/timing.md` and `docs/optimality.md`; 0 if Start is never held).
+-- - With `started = true`: identically equal to `count_ticks evs` (ticks from
+--   the start of the run).
+abbrev pub frames_after_start : Bool → List LEvent → ℕ
+frames_after_start _ [] = 0
+frames_after_start started (EvTick ∷ rest) =
+  cond started 1 0 + frames_after_start started rest
+frames_after_start started (EvInstr pads ∷ rest) =
+  cond (not started && start_held pads)
+    (1 + frames_after_start true rest)
+    (frames_after_start started rest)
+frames_after_start started (EvNmi ∷ rest) = frames_after_start started rest
+frames_after_start started (EvIrq ∷ rest) = frames_after_start started rest
+
+-- ============================================================================
+-- The game optimality property in terms of L
+-- ============================================================================
+
+-- A goal predicate inspected on the console's 2 KiB of RAM.
+abbrev pub GoalPred : Type 0
+GoalPred = List ℕ → Bool
+
+-- Every agreeing memory at `st` decodes an official opcode at `st.regs.pc`.
+abbrev pub OfficialAt : List ℕ → LState → Type 0
+OfficialAt prg st =
+  (pads : Pads) (mem : Mem) → PadsValid pads → MemAgrees prg st pads mem
+  → (instr : Instr) × (decode_official (mem st.regs.pc) ≡ some instr)
+
+-- Main lower-bound property on L for an NROM PRG image `prg`, goal predicate
+-- `goal`, lower bound `T`, and `wait_for_start`:
+-- - `wait_for_start = true` (the `docs/optimality.md` default): counts frames
+--   from the first frame in which Start is held on either controller.
+-- - `wait_for_start = false`: counts all ticks from power-on.
+--
+-- For every run of L from power-on (all-zero RAM, after the hardware reset
+-- sequence):
+--   1. If the final state satisfies `goal`, at least `T` frames elapsed.
+--   2. Every state reached strictly before `T` frames have elapsed is at an
+--      official opcode (so L never stops before the bound).
+abbrev pub GameBound : List ℕ → GoalPred → ℕ → Bool → Type 0
+GameBound prg goal T wait_for_start =
+  let s0 : Bool = not wait_for_start in
+  (evs : List LEvent) (st : LState) →
+    LRun prg (l_power_on prg) evs st →
+    (goal st.ram ≡ true → T ≤ frames_after_start s0 evs)
+    × (frames_after_start s0 evs < T → OfficialAt prg st)
+
+-- Specialization to `docs/optimality.md`: clock starts at the first Start press.
+abbrev pub GameBoundFromStart : List ℕ → GoalPred → ℕ → Type 0
+GameBoundFromStart prg goal T = GameBound prg goal T true
+
+-- ============================================================================
+-- Theorem R1 (statement only; to be proved later in `crates/nes`)
+-- ============================================================================
+--
+-- Facts about the chips and console that proving R1 in `crates/nes` will need:
+--
+-- 1. CPU (`crates/cpu`):
+--    - Pin-level refinement for all 151 official opcodes: starting at
+--      `Phase::Fetch` with `rdy = true, reset = false`, running `Cpu::pins` /
+--      `Cpu::clock` emits the exact `List BusOp` of `trace_instr` and arrives
+--      at `Phase::Fetch` (or `Phase::Interrupt`) with architectural registers
+--      matching `exec_instr` over the bus values actually read.
+--    - 7-cycle `RESET`, `NMI`, and `IRQ` refinement against `exec_reset` /
+--      `exec_nmi` / `exec_irq` and `trace_reset` / `trace_nmi` / `trace_irq`
+--      (already proved on `CycleStep.antt` in `crates/cpu/proofs/CycleProofs.antt`,
+--      still to be linked to `Cpu::pins`/`Cpu::clock`).
+--    - RDY stall preservation: holding `rdy = false` on read cycles stalls the
+--      CPU without altering its architectural state, repeating the read access
+--      while continuing to sample NMI/IRQ lines.
+--    - NMI polling / 1-instruction delay: an NMI rising edge sampled on the
+--      final cycle of an instruction (after `poll`) sets `nmi_pending` without
+--      setting `run_nmi`, so the next instruction executes before `Phase::Interrupt`.
+--    - `I` flag gating: `run_irq` is never set while `flag_i cpu.p ≡ true`.
+--
+-- 2. PPU (`crates/ppu`):
+--    - Functional spec for `Ppu::tick`, `Ppu::read`, `Ppu::write`, `Ppu::nmi`:
+--      * `Ppu::nmi()` is `vblank && (ctrl & 0x80 != 0) && !suppress_nmi`.
+--      * `vblank` transitions `false -> true` only at `(241, 1)` (the exact dot
+--        that increments `ppu.vblanks` by 1) and is cleared by reading `$2002`
+--        (any `$2000-$3FFF` with `addr & 7 == 2`) and at `(pre_render, 1)`.
+--      * `ctrl & 0x80` changes only on writes to `$2000` (mod 8 in `$2000-$3FFF`)
+--        when `!warming_up`; at power-on `ctrl = 0` and `warming_up` becomes
+--        false monotonically, so `ctrl.7 → L.nmi_enabled` and a rising edge
+--        occurs only when L also latches `nmi_pending`.
+--      * Whenever `vblank` is true, `dots_to_vblank >= 242 * 341 - 1 = 82,521`
+--        dots across NTSC, PAL, and Dendy.
+--
+-- 3. Console (`crates/nes` + `crates/cart` + `crates/apu`):
+--    - End-to-end `Nes::cycle` refinement to `cycle_spec h` (combining the
+--      already-proved memory map, clock, ports, DMA, APU, and NROM specs).
+--    - NROM immutability (`crates/cart/proofs/Theorems.antt`): PRG ROM never
+--      changes and reads at `$8000-$FFFF` return `prg[(addr - 32768) % len]`.
+--    - RAM mirroring (`RamMirroring`, `CpuReadBelow2000`, `CpuWriteBelow2000`).
+--    - Controller ports (`read_joy_val`, `PortsReadStrobeReloads`,
+--      `PortsReadReleaseShifts`, `PortsContiguousReadNoShift`): reads of
+--      `$4016`/`$4017` always have bits 1..4 = 0 (`& 30 == 0`), bit 0 from the
+--      shift register, and bits 5..7 from open bus; buttons enter the machine
+--      only via `$4016`/`$4017` (`PadsOnlyViaPortsRead`/`Write`).
+--    - DMA (`OamDmaPut513`, `OamDmaGet514`, `write_4015_nes`): when `$4015`
+--      bit 4 has never been written 1, DMC DMA never runs; OAM DMA takes at
+--      most 514 cycles, never writes RAM or `$2000`, and never touches
+--      `$4016`/`$4017` unless CPU `pc` is in `$4000-$401F`.
+--    - Clock (`NtscSteadyThreeDots`, `PalFiveCyclesSixteenDots`,
+--      `DendySteadyThreeDots`): `82,521` dots is >= 25,787 CPU cycles, giving
+--      the `MIN_TICK_GAP = 20000` bound between VBlank/NMI and the next VBlank.
+
+-- Architectural CPU registers projected from `crates/cpu`'s `Cpu`.
+abbrev pub regs_of_cpu : Cpu → Regs
+regs_of_cpu c = record {
+  a = c.a; x = c.x; y = c.y; s = c.s; p = c.p; pc = c.pc;
+}
+
+-- Instruction boundary check (`cpu.phase ≡ Phase::Fetch`), read through the
+-- public canonical encoder `encode_cpu` (byte 9 is `encode_phase_tag phase`,
+-- where `Fetch = 0`).
+abbrev pub cpu_at_fetch : Cpu → Bool
+cpu_at_fetch c = eqb (get_or (encode_cpu c) 9 255) 0
+
+-- Power-on CPU reset-entry check (`phase = Interrupt (2)`, `step = 0`,
+-- `int_kind = Reset (0)` in `encode_cpu`).
+abbrev pub cpu_at_reset : Cpu → Bool
+cpu_at_reset c =
+  eqb (get_or (encode_cpu c) 9 255) 2
+  && eqb (get_or (encode_cpu c) 13 255) 0
+  && eqb (get_or (encode_cpu c) 19 255) 0
+
+-- Valid power-on console state for an NROM cartridge with PRG image `prg`
+-- and all-zero power-on RAM; all other `PowerOn` parameters (region, clock
+-- alignment, unstable-opcode constants, DMC revision, PPU warmup/OAM/palette)
+-- are universally quantified.
+abbrev pub IsNromPowerOn : List ℕ → Nes → Type 0
+IsNromPowerOn prg nes0 =
+  (0 < length prg)
+  × (nes0.cart.board ≡ Board.Nrom)
+  × (nes0.cart.rom.prg ≡ prg)
+  × (nes0.cart.prg_ram ≡ [])
+  × (nes0.ram ≡ replicate 2048 0)
+  × (nes0.counters.vblanks ≡ 0)
+  × (nes0.ppu.ctrl ≡ 0)
+  × (nes0.ppu.vblank ≡ false)
+  × (nes0.ports ≡ ports_power_on)
+  × (nes0.reset_held ≡ false)
+  × (nes0.cpu.a ≡ 0)
+  × (nes0.cpu.x ≡ 0)
+  × (nes0.cpu.y ≡ 0)
+  × (nes0.cpu.s ≡ 0)
+  × (nes0.cpu.p ≡ 36)
+  × (cpu_at_reset nes0.cpu ≡ true)
+
+-- Reset is never pressed during the input sequence.
+abbrev pub AllNoReset : List Input → Type 0
+AllNoReset [] = ⊤
+AllNoReset (inp ∷ rest) = (inp.reset ≡ false) × AllNoReset rest
+
+-- Whether Start (bit 3) is held on either controller in a console `Input`.
+abbrev pub input_start_held : Input → Bool
+input_start_held inp =
+  not (eqb (bit_and (get_or inp.pads 0 0) START_MASK) 0)
+  || not (eqb (bit_and (get_or inp.pads 1 0) START_MASK) 0)
+
+-- Final `(Nes, Output)` after running `cycle_spec h` on `inputs`.
+abbrev pub run_nes_end : CycleHooks → Nes → Output → List Input → (Nes × Output)
+run_nes_end _ nes out [] = (nes, out)
+run_nes_end h nes out (inp ∷ rest) =
+  let r = cycle_spec h nes inp out in
+  run_nes_end h r.0 r.1 rest
+
+-- Frame counter along a console run, matching `frames_after_start`:
+-- - `started = false`: `(f_end + 1) - f_start` (0 if Start is never held).
+-- - `started = true`: total VBlank increments (`nes_end.counters.vblanks - nes0.counters.vblanks`).
+abbrev pub nes_frames_after_start : CycleHooks → Bool → Nes → Output → List Input → ℕ
+nes_frames_after_start _ _ _ _ [] = 0
+nes_frames_after_start h started nes out (inp ∷ rest) =
+  let r = cycle_spec h nes inp out in
+  let dv = r.0.counters.vblanks - nes.counters.vblanks in
+  let tick_add = cond started dv 0 in
+  let first_start = not started && input_start_held inp in
+  let start_add = cond first_start 1 0 in
+  let next_started = started || input_start_held inp in
+  tick_add + start_add + nes_frames_after_start h next_started r.0 r.1 rest
+
+-- Projection of a console run to L: at any instruction boundary reached from
+-- power-on without pressing Reset, either there is a run of L matching RAM,
+-- CPU registers, and frame/tick counts, or an earlier prefix reaches a state
+-- where L stops on an unofficial opcode.
+abbrev pub NesProjectsToL : CycleHooks → List ℕ → Nes → Output → List Input → Type 0
+NesProjectsToL h prg nes0 out0 inputs =
+  let nes_end = (run_nes_end h nes0 out0 inputs).0 in
+  (cpu_at_fetch nes_end.cpu ≡ true) →
+  ( (evs : List LEvent) × (lst : LState)
+    × LRun prg (l_power_on prg) evs lst
+    × (lst.ram ≡ nes_end.ram)
+    × (lst.regs ≡ regs_of_cpu nes_end.cpu)
+    × (count_ticks evs ≡ nes_end.counters.vblanks)
+    × (count_ticks evs ≤ nes_frames_after_start h true nes0 out0 inputs)
+    × (frames_after_start false evs ≤ nes_frames_after_start h false nes0 out0 inputs)
+  )
+  ⊎
+  ( (evs : List LEvent) × (lst : LState)
+    × LRun prg (l_power_on prg) evs lst
+    × (count_ticks evs ≤ nes_frames_after_start h true nes0 out0 inputs)
+    × (frames_after_start false evs ≤ nes_frames_after_start h false nes0 out0 inputs)
+    × (OfficialAt prg lst → ⊥)
+  )
+
+-- Statement of Theorem R1 (to be proved in `crates/nes` once `cycle_spec` is
+-- instantiated with the full CPU and PPU cycle specs).
+abbrev pub R1Statement : CycleHooks → Type 0
+R1Statement h =
+  (prg : List ℕ) (nes0 : Nes) (out0 : Output) (inputs : List Input)
+  → IsNromPowerOn prg nes0
+  → AllNoReset inputs
+  → NesProjectsToL h prg nes0 out0 inputs
+
+-- Corresponding lower-bound property stated directly on the console `cycle_spec h`.
+abbrev pub ConsoleGameBound : CycleHooks → List ℕ → GoalPred → ℕ → Bool → Type 0
+ConsoleGameBound h prg goal T wait_for_start =
+  let s0 : Bool = not wait_for_start in
+  (nes0 : Nes) (out0 : Output) (inputs : List Input)
+  → IsNromPowerOn prg nes0
+  → AllNoReset inputs
+  → let nes_end = (run_nes_end h nes0 out0 inputs).0 in
+    cpu_at_fetch nes_end.cpu ≡ true
+  → goal nes_end.ram ≡ true
+  → T ≤ nes_frames_after_start h s0 nes0 out0 inputs
