@@ -121,6 +121,28 @@
     max-width: 780px;
     line-height: 1.7;
   }
+  button.slot {
+    padding: 4px 8px;
+    font-size: 12px;
+    min-width: 28px;
+  }
+  button.slot.has-data {
+    border-color: #6b8e6b;
+  }
+  button.slot.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .slot-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--muted);
+  }
   kbd {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -147,6 +169,7 @@
     <button id="btnStep">Step</button>
     <button id="btnMovie" disabled>Play Movie</button>
     <button id="btnReset">Reset</button>
+    <button id="btnMute">Mute</button>
     <button id="btnSave">Save State</button>
     <button id="btnLoad">Load State</button>
     <select id="zoom" title="Canvas scale">
@@ -157,15 +180,21 @@
     </select>
   </div>
 
+  <div class="slot-bar" id="slotBar">
+    <span>Slots:</span>
+  </div>
+
   <div class="status">
     <span>frame: <strong id="statFrame">0</strong></span>
     <span>cycles: <strong id="statCycles">0</strong></span>
     <span>fps: <strong id="statFps">0.0</strong></span>
     <span>movie: <strong id="statMovie">none</strong></span>
+    <span>slot: <strong id="statSlot">0</strong></span>
     <span>pad1: <strong id="statPad">00</strong></span>
+    <span>gp: <strong id="statGp">0</strong></span>
   </div>
 
-  <div id="message">Video only (sound is not played in this viewer).</div>
+  <div id="message">Click or press a key to enable Web Audio.</div>
 
   <div class="keys">
     Controller 1:
@@ -173,10 +202,12 @@
     <kbd>X</kbd> A,
     <kbd>Z</kbd> B,
     <kbd>Enter</kbd> Start,
-    <kbd>Shift</kbd> Select.
+    <kbd>Shift</kbd> Select (or connect a standard gamepad).
     &nbsp;|&nbsp;
     <kbd>Space</kbd> Pause/Resume,
-    <kbd>.</kbd> Step.
+    <kbd>.</kbd> Step,
+    <kbd>M</kbd> Mute,
+    <kbd>0</kbd>-<kbd>9</kbd> Slot (<kbd>Shift+0..9</kbd> Save, <kbd>S</kbd> Save, <kbd>L</kbd> Load).
   </div>
 
 <script>
@@ -216,8 +247,10 @@
   const btnStep = document.getElementById("btnStep");
   const btnMovie = document.getElementById("btnMovie");
   const btnReset = document.getElementById("btnReset");
+  const btnMute = document.getElementById("btnMute");
   const btnSave = document.getElementById("btnSave");
   const btnLoad = document.getElementById("btnLoad");
+  const slotBar = document.getElementById("slotBar");
   const zoomSel = document.getElementById("zoom");
 
   const romInfo = document.getElementById("romInfo");
@@ -225,7 +258,9 @@
   const statCycles = document.getElementById("statCycles");
   const statFps = document.getElementById("statFps");
   const statMovie = document.getElementById("statMovie");
+  const statSlot = document.getElementById("statSlot");
   const statPad = document.getElementById("statPad");
+  const statGp = document.getElementById("statGp");
   const msgEl = document.getElementById("message");
 
   const palR = new Uint8Array(512);
@@ -234,15 +269,108 @@
 
   let pad1 = 0;
   let paused = false;
+  let muted = false;
   let playingMovie = false;
   let hasMovie = false;
   let movieCursor = 0;
   let movieTotal = 0;
+  let currentSlot = 0;
+  let slotPopulated = new Array(10).fill(false);
+  const slotButtons = [];
+  let sampleRate = 48000;
+  let audioCtx = null;
+  let nextAudioTime = 0;
   let inFlight = false;
   let targetFrameMs = 1000 / 60;
   let nextTickAt = 0;
   let fpsCount = 0;
   let fpsSince = performance.now();
+
+  for (let i = 0; i < 10; i++) {
+    const b = document.createElement("button");
+    b.className = "slot";
+    b.textContent = String(i);
+    b.title = "Select savestate slot " + i + " (Shift+" + i + " to save)";
+    b.addEventListener("click", () => {
+      currentSlot = i;
+      updateButtons();
+    });
+    slotBar.appendChild(b);
+    slotButtons.push(b);
+  }
+
+  function ensureAudio() {
+    if (muted) return null;
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC({ sampleRate });
+      nextAudioTime = audioCtx.currentTime;
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+
+  function enqueueAudio(pcmBytes) {
+    if (muted || !pcmBytes || pcmBytes.byteLength < 2) return;
+    const ctxAudio = ensureAudio();
+    if (!ctxAudio || ctxAudio.state !== "running") return;
+    const count = pcmBytes.byteLength >> 1;
+    const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, count * 2);
+    const buffer = ctxAudio.createBuffer(1, count, sampleRate);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < count; i++) {
+      channel[i] = view.getInt16(i * 2, true) / 32768.0;
+    }
+    const src = ctxAudio.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctxAudio.destination);
+    const now = ctxAudio.currentTime;
+    if (nextAudioTime < now || nextAudioTime > now + 0.25) {
+      nextAudioTime = now + 0.04;
+    }
+    src.start(nextAudioTime);
+    nextAudioTime += buffer.duration;
+  }
+
+  function readGamepads() {
+    if (!navigator.getGamepads) return { p1: 0, p2: 0, count: 0 };
+    const pads = navigator.getGamepads();
+    let p1 = 0;
+    let p2 = 0;
+    let count = 0;
+    for (let i = 0; i < pads.length; i++) {
+      const gp = pads[i];
+      if (!gp || !gp.connected) continue;
+      count += 1;
+      let bits = 0;
+      const b = gp.buttons || [];
+      if (b[0] && b[0].pressed) bits |= BTN_A;
+      if (b[1] && b[1].pressed) bits |= BTN_B;
+      if (b[2] && b[2].pressed) bits |= BTN_B;
+      if (b[3] && b[3].pressed) bits |= BTN_A;
+      if (b[8] && b[8].pressed) bits |= BTN_SELECT;
+      if (b[9] && b[9].pressed) bits |= BTN_START;
+      if (b[12] && b[12].pressed) bits |= BTN_UP;
+      if (b[13] && b[13].pressed) bits |= BTN_DOWN;
+      if (b[14] && b[14].pressed) bits |= BTN_LEFT;
+      if (b[15] && b[15].pressed) bits |= BTN_RIGHT;
+      const ax = gp.axes || [];
+      if (ax[0] !== undefined) {
+        if (ax[0] < -0.5) bits |= BTN_LEFT;
+        else if (ax[0] > 0.5) bits |= BTN_RIGHT;
+      }
+      if (ax[1] !== undefined) {
+        if (ax[1] < -0.5) bits |= BTN_UP;
+        else if (ax[1] > 0.5) bits |= BTN_DOWN;
+      }
+      if (count === 1) p1 = bits;
+      else if (count === 2) p2 = bits;
+    }
+    return { p1, p2, count };
+  }
 
   function setMessage(text, isErr) {
     msgEl.textContent = text;
@@ -255,8 +383,9 @@
     canvas.style.height = (HEIGHT * z) + "px";
   }
 
-  function updateButtons() {
+  function updateButtons(gpCount) {
     btnPause.textContent = paused ? "Resume" : "Pause";
+    btnMute.textContent = muted ? "Unmute" : "Mute";
     btnMovie.disabled = !hasMovie;
     btnMovie.textContent = playingMovie ? "Stop Movie" : "Play Movie";
     if (hasMovie) {
@@ -264,11 +393,20 @@
     } else {
       statMovie.textContent = "none";
     }
+    statSlot.textContent = String(currentSlot);
+    for (let i = 0; i < 10; i++) {
+      let cls = "slot";
+      if (slotPopulated[i]) cls += " has-data";
+      if (i === currentSlot) cls += " active";
+      slotButtons[i].className = cls;
+    }
+    const gp = gpCount !== undefined ? gpCount : readGamepads().count;
+    statGp.textContent = String(gp);
     statPad.textContent = pad1.toString(16).toUpperCase().padStart(2, "0");
   }
 
   function renderFrame(buffer) {
-    const view = new Uint16Array(buffer);
+    const view = new Uint16Array(buffer, 0, PIXELS);
     let o = 0;
     for (let i = 0; i < PIXELS; i++) {
       const idx = view[i] & 0x01FF;
@@ -297,16 +435,19 @@
     }
     inFlight = true;
     try {
+      const gp = readGamepads();
+      const sendPad0 = pad1 | gp.p1;
+      const sendPad1 = gp.p2;
       const resp = await fetch("/api/step", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pad0: pad1, pad1: 0, movie: useMovie }),
+        body: JSON.stringify({ pad0: sendPad0, pad1: sendPad1, movie: useMovie, audio: !muted }),
       });
       if (resp.status === 409) {
         const data = await resp.json();
         playingMovie = false;
         paused = true;
-        updateButtons();
+        updateButtons(gp.count);
         setMessage(data.error || "Movie finished.", false);
         return;
       }
@@ -315,11 +456,13 @@
         setMessage("Step failed: " + text, true);
         paused = true;
         playingMovie = false;
-        updateButtons();
+        updateButtons(gp.count);
         return;
       }
       const frame = resp.headers.get("X-Ratnes-Frame");
       const cycles = resp.headers.get("X-Ratnes-Cycles");
+      const vl = Number(resp.headers.get("X-Ratnes-Video-Len")) || EXPECTED_BYTES;
+      const al = Number(resp.headers.get("X-Ratnes-Audio-Len")) || 0;
       const mc = resp.headers.get("X-Ratnes-Movie-Cursor");
       const mt = resp.headers.get("X-Ratnes-Movie-Total");
       if (frame !== null) statFrame.textContent = frame;
@@ -327,11 +470,14 @@
       if (mc !== null) movieCursor = Number(mc);
       if (mt !== null) movieTotal = Number(mt);
       const buf = await resp.arrayBuffer();
-      if (buf.byteLength === EXPECTED_BYTES) {
+      if (buf.byteLength >= vl && vl === EXPECTED_BYTES) {
         renderFrame(buf);
       }
+      if (!muted && al > 0 && buf.byteLength >= vl + al) {
+        enqueueAudio(new Uint8Array(buf, vl, al));
+      }
       noteFrameFps();
-      updateButtons();
+      updateButtons(gp.count);
     } catch (err) {
       paused = true;
       playingMovie = false;
@@ -342,9 +488,14 @@
     }
   }
 
-  async function postJson(url, label) {
+  async function postJson(url, label, body) {
     try {
-      const resp = await fetch(url, { method: "POST" });
+      const opts = { method: "POST" };
+      if (body !== undefined) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify(body);
+      }
+      const resp = await fetch(url, opts);
       const data = await resp.json();
       if (!resp.ok) {
         setMessage(label + " failed: " + (data.error || resp.status), true);
@@ -352,10 +503,27 @@
       }
       if (data.frame !== undefined) statFrame.textContent = String(data.frame);
       if (data.cycles !== undefined) statCycles.textContent = String(data.cycles);
+      if (Array.isArray(data.slots)) slotPopulated = data.slots;
       return data;
     } catch (err) {
       setMessage(label + " failed: " + err, true);
       return null;
+    }
+  }
+
+  async function saveSlot(slot) {
+    const data = await postJson("/api/save", "Save", { slot });
+    if (data) {
+      setMessage("Saved slot " + slot + " (" + data.bytes + " bytes).", false);
+      updateButtons();
+    }
+  }
+
+  async function loadSlot(slot) {
+    const data = await postJson("/api/load", "Load", { slot });
+    if (data) {
+      setMessage("Loaded slot " + slot + " at frame " + data.frame + ".", false);
+      updateButtons();
     }
   }
 
@@ -368,6 +536,7 @@
   }
 
   window.addEventListener("keydown", (e) => {
+    ensureAudio();
     if (e.code === "Space") {
       e.preventDefault();
       if (!e.repeat) {
@@ -382,6 +551,34 @@
       paused = true;
       updateButtons();
       doStep(playingMovie);
+      return;
+    }
+    if (e.code === "KeyM" && !e.repeat) {
+      e.preventDefault();
+      muted = !muted;
+      if (!muted) ensureAudio();
+      updateButtons();
+      return;
+    }
+    if (e.code === "KeyS" && !e.repeat) {
+      e.preventDefault();
+      saveSlot(currentSlot);
+      return;
+    }
+    if (e.code === "KeyL" && !e.repeat) {
+      e.preventDefault();
+      loadSlot(currentSlot);
+      return;
+    }
+    if (e.code.startsWith("Digit") && e.code.length === 6 && !e.repeat) {
+      e.preventDefault();
+      const idx = Number(e.code[5]);
+      currentSlot = idx;
+      if (e.shiftKey) {
+        saveSlot(idx);
+      } else {
+        updateButtons();
+      }
       return;
     }
     const bit = KEY_MAP[e.code];
@@ -406,13 +603,18 @@
     updateButtons();
   });
 
+  window.addEventListener("gamepadconnected", () => updateButtons());
+  window.addEventListener("gamepaddisconnected", () => updateButtons());
+
   btnPause.addEventListener("click", () => {
+    ensureAudio();
     paused = !paused;
     if (!paused) nextTickAt = performance.now();
     updateButtons();
   });
 
   btnStep.addEventListener("click", () => {
+    ensureAudio();
     paused = true;
     updateButtons();
     doStep(playingMovie);
@@ -420,6 +622,7 @@
 
   btnMovie.addEventListener("click", () => {
     if (!hasMovie) return;
+    ensureAudio();
     playingMovie = !playingMovie;
     if (playingMovie) {
       paused = false;
@@ -436,20 +639,14 @@
     if (data) setMessage("Soft reset (1 frame).", false);
   });
 
-  btnSave.addEventListener("click", async () => {
-    const data = await postJson("/api/save", "Save");
-    if (data) setMessage("Saved state (" + data.bytes + " bytes).", false);
+  btnMute.addEventListener("click", () => {
+    muted = !muted;
+    if (!muted) ensureAudio();
+    updateButtons();
   });
 
-  btnLoad.addEventListener("click", async () => {
-    const data = await postJson("/api/load", "Load");
-    if (data) {
-      setMessage("Loaded state at frame " + data.frame + ".", false);
-      if (paused) {
-        updateButtons();
-      }
-    }
-  });
+  btnSave.addEventListener("click", () => saveSlot(currentSlot));
+  btnLoad.addEventListener("click", () => loadSlot(currentSlot));
 
   zoomSel.addEventListener("change", applyZoom);
 
@@ -468,13 +665,15 @@
         palG[i] = pal[i * 3 + 1];
         palB[i] = pal[i * 3 + 2];
       }
+      sampleRate = Number(info.sampleRate) || 48000;
+      if (Array.isArray(info.slots)) slotPopulated = info.slots;
       targetFrameMs = info.region === "pal" || info.region === "dendy" ? 20 : 1000 / 60;
       hasMovie = info.movie && info.movie.total > 0;
       movieCursor = info.movie ? info.movie.cursor : 0;
       movieTotal = info.movie ? info.movie.total : 0;
       statFrame.textContent = String(info.frame || 0);
       statCycles.textContent = String(info.cycles || 0);
-      romInfo.textContent = info.region.toUpperCase() + " " + info.width + "x" + info.height + " (no sound)";
+      romInfo.textContent = info.region.toUpperCase() + " " + info.width + "x" + info.height + " " + (sampleRate / 1000) + " kHz";
       if (hasMovie) {
         playingMovie = true;
         setMessage("Playing loaded movie (" + movieTotal + " frames).", false);
