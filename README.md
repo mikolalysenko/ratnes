@@ -37,19 +37,19 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `226` commits (`116,172` total lines: `23,730` Rattle `.rt`, `50,395` AnTT specs & proofs, `29,907` Python tests & comparison harness, `12,140` docs):
+Built across `229` commits (`116,195` total lines: `23,753` Rattle `.rt`, `50,395` AnTT specs & proofs, `29,907` Python tests & comparison harness, `12,140` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `crates/apu` | 1,906 | 1,496 | 674 | 91 (`0`) | **100%** (65 methods + unconditional codec + 55/101 `ObsEq`) |
+| `crates/apu` | 1,924 | 1,496 | 674 | 91 (`0`) | **100%** (65 methods + unconditional codec + 55/101 `ObsEq`) |
 | `crates/cart` | 1,813 | 1,468 | 1,397 | 74 (`0`) | **100%** (6 boards + codec + NROM immutability) |
 | `crates/cpu` | 3,672 | 3,271 | 8,582 | 85 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**; the run over several cycles with live interrupt lines in progress |
 | `crates/exact` | 579 | 566 | 970 | 27 (`0`) | Verified BFS search & certificate checker ([semantics-search.md](docs/semantics-search.md)) |
-| `crates/nes` | 1,982 | 4,621 | 2,279 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map; contracts on `cycle` and `run_frame`; `66` exported theorems |
+| `crates/nes` | 1,987 | 4,621 | 2,279 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map; contracts on `cycle` and `run_frame`; `66` exported theorems |
 | `crates/search` | 722 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,840 | 2,292 | 10,228 | 98 (`0`) | Total parsers (`.rnm`, FM2), **both formats' round trips proved**, SHA-256/MD5, reduced rational clock |
 | `crates/ppu` | 2,502 | 2,523 | 7,439 | 83 (`0`) | Total + VBlank distance measure (`run_frame` termination); functional spec in progress |
-| **Total (`crates/`)** | **16,016** | **16,237** | **34,156** | **563 (`0`)** | `+ 5,937` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
+| **Total (`crates/`)** | **16,039** | **16,237** | **34,156** | **563 (`0`)** | `+ 5,937` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
 
 ## Live Gameplay & Proof Debug Overlays
 
