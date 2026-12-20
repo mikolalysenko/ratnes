@@ -29,6 +29,17 @@ not a fact about the game.
 | Region | NTSC | The PAL and Dendy tables are not pinned by any test, and one row is known wrong ([#27](https://github.com/mikolalysenko/ratnes/issues/27)). |
 | Other power-on parameters | Every value of `PowerOn` other than `ram` | The bound must hold on every console. |
 
+**`PowerOn` does not yet hold everything consoles differ on at power-on**, so today the
+last row covers fewer consoles than it reads. Missing from it: the PPU's vertical-blank
+and sprite-overflow flags (undefined on hardware, often set; clear here) and nametable
+RAM ([#30](https://github.com/mikolalysenko/ratnes/issues/30)), and the parity of the
+first CPU cycle against the APU ([#14](https://github.com/mikolalysenko/ratnes/issues/14)).
+The first of these cannot be assumed harmless: the usual reset idiom waits twice for
+vertical blank before using the PPU, and with the flag already set the first wait ends
+at once, a frame early. Whether that changes anything the clock measures in this game
+has not been examined. The proof of R1 also fixes these values for now. Each has to
+become a parameter that R1 quantifies over, or be shown not to change the bound.
+
 ## What the theorem trusts
 
 - The bytes of the cartridge image, by hash.
@@ -44,7 +55,7 @@ about the console once, or is checked on every step of a certificate by a small 
 
 ## The reductions
 
-### 1. The lifted machine (proved once, about the console, for any NROM program)
+### 1. The lifted machine (to be proved once, about the NTSC console, for any NROM program)
 
 The console steps in master-clock cycles and has a PPU, an APU and a bus with decaying
 capacitance. A game does not see most of that. The lifted machine **L** has only:
@@ -200,14 +211,26 @@ as follows. Everything in this list is measurement, not proof.
 
 Two things follow. First, the bound has to come from `h` as a **potential** (a per-level
 distance divided by a speed limit, rounded to the 21-step grid, plus fixed stretches), with
-search only where the potential is slack. The potential built from the facts above gives
-16,945 frames against the run's 17,826; the 881 between them sit in accelerations from rest,
-rooms that do not scroll, two warp-zone turnarounds, a wait on a cannon and the last level's
-rooms. Second, **no invariant of the whole game exists in a domain that tracks each byte
+search only where the potential is slack. The potential built from the facts above gave
+16,945 frames against the run's 17,826, the 881 between them sitting in accelerations from
+rest, rooms that do not scroll, two warp-zone turnarounds, a wait on a cannon and the last
+level's rooms. **That figure is withdrawn**: an attack on the lifted machine
+([lift-attack.md](lift-attack.md)) found two of those facts false. The screen can advance
+four pixels a step while the player stands still on a springboard, and its page counter
+wraps in a looping castle, so the screen's position is not a sound measure of progress as
+it stands. It has since been rebuilt as an executable function and attacked directly
+([lift-gap.md](lift-gap.md), sections 5 to 8): the version that survives 1.0×10⁹
+transitions without falling by more than one per step is worth 16,398 steps at the first
+Start press. That is a measurement of what a proof could reach, not a bound. Second, **no invariant of the whole game exists in a domain that tracks each byte
 separately**: in three places (the display buffer, a staircase counter, a vine counter) and
 in a scan over the object slots, the game's own code stays in bounds only because of facts
 that relate several bytes. Each has to be proved harmless with a relational fact, or shown to
-be a real way to corrupt memory from the theorem's starting conditions; both are being tried.
+be a real way to corrupt memory from the theorem's starting conditions. The attack settled
+two of the four: the display buffer and the slot scan **do** overflow from those starting
+conditions, so an invariant has to bound the damage instead of excluding it; the two
+counters were not driven out of range in any step. For the two counters there are now two
+small relational domains that would discharge them, tested on synthetic images only
+([lift-invariant.md](lift-invariant.md), section 8).
 
 ## Tools
 
@@ -228,11 +251,12 @@ be a real way to corrupt memory from the theorem's starting conditions; both are
 |---|---|
 | Statement and defaults | This page; awaiting confirmation of the defaults |
 | Upper bound | 17,826 frames, by replaying the published run |
-| Component contracts for R1 | On `main`, proved: the CPU's instruction theorem over a bus with side effects; what changes RAM and what the CPU reads, on `Nes::cycle`; when the PPU's flag and NMI output change |
-| R1 | Restated after review (above). The composition is proved by induction over CPU cycles from seventeen component hypotheses, including a frame that ends inside an instruction and the delayed controller strobe; a further theorem carries the bound to a console whose frame counter wraps at 2^64, under one more per-cycle contract on the executable (its core and output follow the model, its counter is the model's modulo 2^64). Checked on the hosted job, on a branch, not yet on `main`. No instance of the seventeen hypotheses or of that contract for the executable console exists yet, so R1 is conditional |
-| L in Rattle | Specified, with its basic lemmas proved; interpreter, abstract step and checker in progress |
+| Component contracts for R1 | On `main`, proved: the CPU's instruction theorem over a bus with side effects, its pins exact for every opcode, when it polls for interrupts and when an NMI takes over a vector, and a stalled run equal to its granted cycles; what changes RAM and what the CPU reads, on `Nes::cycle`; when the PPU's flag and NMI output change, that a tick moves the beam one dot, and the dots from the pre-render line to the next vertical blank. Since: one cycle of the executable console equals the written cycle up to the CPU's own step (`cycle_sem`: the pins and the next CPU are still unconstrained there, which is being closed from the CPU's contracts), a frame of the executable is a run of such cycles ending at the first that changes the vertical-blank count (`exec_sem`), and the console's power-on state (`ok_state`). Not yet: those two tied to the CPU, and the executable CPU's run while interrupt lines change |
+| R1 | Restated after review (above). The composition is proved by induction over CPU cycles from seventeen component hypotheses, including a frame that ends inside an instruction and the delayed controller strobe; a further theorem carries the bound to a console whose frame counter wraps at 2^64, under one more per-cycle contract on the executable (its core and output follow the model, its counter is the model's modulo 2^64). Checked on the hosted job, on a branch, not yet on `main`. A further layer builds the seventeen from fixed controller, line and timing relations and local hypotheses about each device. An independent review of the statement found one hypothesis false as first written (fixed) and the power-on predicate both too loose (no byte bounds) and too tight (it fixed the APU's parity and the open-bus bytes); the second is being reworked. No concrete safety check is defined yet: that is the certificate's part. No instance of the hypotheses for the executable console exists, so R1 is conditional |
+| L in Rattle | Specified, with its basic lemmas proved. On a branch and not yet on `main`: an interpreter of L, a bit-level abstract step and a certificate checker, with R3 proved on the executable checker for the old safety condition (official opcodes only). Two of its proofs broke when the CPU specification's `JSR` was corrected and are being repaired, and R3 is being restated for the safety check that R1 consumes |
 | Exact lifted interpreter | Matches the console's RAM on every step of twenty runs (1,030,359 steps) |
-| Abstract interpreter | Certificates for the title screen from power-on and for the last room, checked by an independent C checker; no whole-game invariant yet (above) |
-| Potential | 16,945 frames if its facts were proved; none is |
-| Exact search on the console | A pixel in the first level needs six frames over eight moves; checked verdict, conditional on one named hypothesis |
+| Abstract interpreter | Two prototypes in C, neither with a proved checker. The first ([lift-invariant.md](lift-invariant.md)) keeps a set of values per byte and has an independent C checker. That checker accepts certificates for the title screen from power-on, for the last room, and, from power-on through the whole title and demonstration loop, that the end condition is not met within **173 steps of the first Start press**. That is the first bound on the clock above, but it is about that tool's own C model under its own side conditions, which are not R1's safety check, so it does not yet connect to the theorem. It stops at 174 because the display buffer's overflow is real; scoped to the first level, that overflow is the only thing that keeps an invariant from closing. The second ([lift-abstract.md](lift-abstract.md)): a step over known and unknown bits that agrees with the exact interpreter on all 17,845 steps of the published run and showed no unsound step in 39.6 million random cases, with a certificate, accepted by its own separate checker, that the title screen cannot be left in fewer than 27 steps from power-on whatever both controllers do (steps counted from power-on, which is not the clock above); once the player has control its states multiply between two and four and a half times a step. No whole-game invariant yet (above) |
+| Potential | Measured, not proved: an executable potential worth **16,398 steps** at the first Start press (the published run takes 17,809 steps) falls by at most one per step on 1.0×10⁹ transitions of L, after 21 real mechanisms of the game had each broken an earlier version; 16,167 without one optional assumption ([lift-gap.md](lift-gap.md), sections 5 to 8). The earlier 16,945 is withdrawn: five of its assumptions were false. Its proof obligations are ranked there by steps at stake; turning it into certificate members is in progress |
+| Exact search on the console | A pixel in the first level needs six frames over eight moves. On `main` the verdict is conditional on a hypothesis that also covers the producer's output, not only the console (#29). On a branch, proved and not yet merged: a checker that replays every recorded edge on the console and compares states in memory, which leaves two assumptions about the console (a frame of the executable is a frame of the specification; the output buffer passed in does not steer it), the first now a contract on `Nes::run_frame` and the second a theorem proved in the console crate, neither yet connected to the search |
+| Attack on the lifted machine | 2.2×10⁹ steps with both controllers free, from the published runs, from power-on and from the anomalous states: no faster input and no control-flow anomaly observed; two RAM-corrupting overflows are reachable. On 1.7×10⁹ of those steps the four parts of the safety check were tested at every instruction: no failure. A one-pixel difference between L and the console on one witness was the conversion from steps to frames (a lag frame during play), not L: L matched the console's RAM on every step, and all eight witnesses are confirmed on the console. Observations, not proofs ([lift-attack.md](lift-attack.md)) |
 | Any lower bound on the whole game | None |

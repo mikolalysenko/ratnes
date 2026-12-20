@@ -411,7 +411,38 @@ void lift_to_gap_state(const LiftState *src, GapState *dst) {
 int det_check_step(const LiftRom *rom, const DetectorConfig *cfg,
                    const LiftState *before, const LiftState *after,
                    uint8_t pad1, uint8_t pad2, LiftError err,
-                   const LiftStepInfo *opt_info, DetectorHit *hit) {
+                   const LiftStepInfo *opt_info, const SafetyResult *opt_safety,
+                   DetectorHit *hit) {
+    /* Exact Theorem R1 instruction-boundary safety checks (highest priority) */
+    if (opt_safety && opt_safety->violations != 0) {
+        uint32_t v = opt_safety->violations;
+        memset(hit, 0, sizeof(*hit));
+        hit->lift_err = err;
+        hit->safety = *opt_safety;
+        hit->addr = opt_safety->first_addr;
+        hit->new_val = opt_safety->first_val;
+        if (opt_info) {
+            hit->step_info = *opt_info;
+        }
+        hit->step_info.err_pc = opt_safety->first_pc;
+        hit->step_info.err_addr = opt_safety->first_addr;
+        hit->step_info.err_opcode = opt_safety->first_op;
+        hit->step_info.min_sp = opt_safety->min_sp;
+        hit->step_info.max_sp = opt_safety->max_sp;
+
+        if (v & SAFETY_BIT_PC_RANGE) hit->kind = DET_PC_LEFT_ROM;
+        else if (v & SAFETY_BIT_UNOFFICIAL) hit->kind = DET_UNOFFICIAL_OP;
+        else if (v & SAFETY_BIT_I_CLEAR) hit->kind = DET_I_FLAG_CLEAR;
+        else if (v & SAFETY_BIT_BRK) hit->kind = DET_BRK_EXEC;
+        else if (v & SAFETY_BIT_RMW_4016) hit->kind = DET_RMW_4016;
+        else if (v & SAFETY_BIT_DMC_START) hit->kind = DET_DMC_START;
+        else if (v & SAFETY_BIT_NMI_NEST) hit->kind = DET_NMI_NEST;
+        else if (v & SAFETY_BIT_NMI_NO_2002) hit->kind = DET_NMI_NO_2002;
+        else if (v & SAFETY_BIT_SP_RANGE) hit->kind = DET_SP_RANGE;
+        else hit->kind = DET_NMI_SIDE_COND;
+        return 1;
+    }
+
     if (err != LIFT_OK) {
         memset(hit, 0, sizeof(*hit));
         hit->lift_err = err;
@@ -422,6 +453,11 @@ int det_check_step(const LiftRom *rom, const DetectorConfig *cfg,
             hit->kind = DET_UNOFFICIAL_OP;
         } else if (err == LIFT_ERR_SP_OUT_OF_RANGE || err == LIFT_ERR_SP_WRAP) {
             hit->kind = DET_SP_RANGE;
+        } else if (err == LIFT_ERR_NO_2002_READ || err == LIFT_ERR_NMI_DISABLED_AT_RTI ||
+                   err == LIFT_ERR_NMI_NOT_ENABLED) {
+            hit->kind = DET_NMI_NO_2002;
+        } else if (err == LIFT_ERR_EARLY_NMI_ENABLE || err == LIFT_ERR_RTI_BAD_RETURN) {
+            hit->kind = DET_NMI_NEST;
         } else {
             hit->kind = DET_NMI_SIDE_COND;
         }
@@ -600,6 +636,13 @@ void det_attribute_hit(const LiftRom *lrom, const GapRom *grom,
     LiftError err = lift_step(lrom, &lcfg, &ltmp, pad1, pad2, &info);
     hit->lift_err = err;
     hit->step_info = info;
+    if (hit->safety.violations != 0) {
+        hit->step_info.err_pc = hit->safety.first_pc;
+        hit->step_info.err_addr = hit->safety.first_addr;
+        hit->step_info.err_opcode = hit->safety.first_op;
+        hit->step_info.min_sp = hit->safety.min_sp;
+        hit->step_info.max_sp = hit->safety.max_sp;
+    }
 
     /* 2. Re-run with gap_step + GapWatch to record exact write PCs */
     GapState gst;
@@ -646,8 +689,43 @@ const char *det_kind_name(DetectorKind k) {
         case DET_POS_LIMIT: return "pos_limit";
         case DET_GOAL: return "goal";
         case DET_RANGE_CHANGE: return "range_change";
+        case DET_I_FLAG_CLEAR: return "i_flag_clear";
+        case DET_BRK_EXEC: return "brk_exec";
+        case DET_RMW_4016: return "rmw_4016";
+        case DET_DMC_START: return "dmc_start";
+        case DET_NMI_NEST: return "nmi_nest";
+        case DET_NMI_NO_2002: return "nmi_no_2002";
         default: return "unknown";
     }
+}
+
+void det_safety_counts_add(SafetyCounts *dst, uint32_t v) {
+    if (!v) return;
+    if (v & SAFETY_BIT_PC_RANGE)    dst->pc_range++;
+    if (v & SAFETY_BIT_I_CLEAR)     dst->i_clear++;
+    if (v & SAFETY_BIT_BRK)         dst->brk_exec++;
+    if (v & SAFETY_BIT_RMW_4016)    dst->rmw_4016++;
+    if (v & SAFETY_BIT_DMC_START)   dst->dmc_start++;
+    if (v & SAFETY_BIT_NMI_NEST)    dst->nmi_nest++;
+    if (v & SAFETY_BIT_NMI_NO_2002) dst->nmi_no_2002++;
+    if (v & SAFETY_BIT_UNOFFICIAL)  dst->unofficial_op++;
+    if (v & SAFETY_BIT_SP_RANGE)    dst->sp_range++;
+}
+
+void det_safety_counts_format(const SafetyCounts *c, char *buf, size_t buflen) {
+    snprintf(buf, buflen,
+             "pc_outside_8000_fffd=%llu i_flag_clear=%llu brk_exec=%llu "
+             "rmw_4016=%llu dmc_start=%llu nmi_nest=%llu nmi_no_2002=%llu "
+             "unofficial_op=%llu sp_range=%llu",
+             (unsigned long long)c->pc_range,
+             (unsigned long long)c->i_clear,
+             (unsigned long long)c->brk_exec,
+             (unsigned long long)c->rmw_4016,
+             (unsigned long long)c->dmc_start,
+             (unsigned long long)c->nmi_nest,
+             (unsigned long long)c->nmi_no_2002,
+             (unsigned long long)c->unofficial_op,
+             (unsigned long long)c->sp_range);
 }
 
 void det_format_pad(uint8_t v, char out[9]) {
@@ -683,11 +761,15 @@ uint64_t det_hit_signature(const DetectorHit *hit) {
     } else if (hit->kind == DET_POS_LIMIT) {
         MIX((uint32_t)hit->delta);
     } else if (hit->kind == DET_PC_LEFT_ROM || hit->kind == DET_UNOFFICIAL_OP ||
-               hit->kind == DET_NMI_SIDE_COND) {
+               hit->kind == DET_NMI_SIDE_COND || hit->kind == DET_I_FLAG_CLEAR ||
+               hit->kind == DET_BRK_EXEC || hit->kind == DET_RMW_4016 ||
+               hit->kind == DET_DMC_START || hit->kind == DET_NMI_NEST ||
+               hit->kind == DET_NMI_NO_2002) {
         MIX(hit->lift_err);
         MIX(hit->step_info.err_pc);
         MIX(hit->step_info.err_addr);
         MIX(hit->step_info.err_opcode);
+        MIX(hit->new_val);
     } else if (hit->kind == DET_SP_RANGE) {
         MIX(hit->step_info.min_sp);
         MIX(hit->step_info.max_sp);

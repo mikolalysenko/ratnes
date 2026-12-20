@@ -281,6 +281,8 @@ static int cmd_baseline(int argc, char **argv) {
     int events_printed = 0;
     uint8_t stack_written[256];
     memset(stack_written, 0, sizeof(stack_written));
+    SafetyCounts scounts;
+    memset(&scounts, 0, sizeof(scounts));
 
     LiftConfig lcfg = lift_default_config();
 
@@ -292,15 +294,16 @@ static int cmd_baseline(int argc, char **argv) {
             return 1;
         }
         LiftState st;
-        LiftStepInfo info;
-        LiftError e = lift_init(&lrom, &lcfg, &st, &info);
+        SafetyResult sres0;
+        LiftError e = safety_init(&lrom, &lcfg, &st, &sres0);
+        det_safety_counts_add(&scounts, sres0.violations);
         if (e != LIFT_OK) {
             fprintf(stderr, "lift_init failed on %s: %s\n", pads[r], lift_error_name(e));
             pad_free(&mv);
             return 1;
         }
-        if (info.min_sp < global_min_sp) global_min_sp = info.min_sp;
-        if (info.max_sp > global_max_sp) global_max_sp = info.max_sp;
+        if (sres0.min_sp < global_min_sp) global_min_sp = sres0.min_sp;
+        if (sres0.max_sp > global_max_sp) global_max_sp = sres0.max_sp;
         for (int k = 0; k < num_collect; k++) {
             uint8_t v = st.ram[collect_addrs[k]];
             collected[k][v >> 6] |= (1ULL << (v & 63u));
@@ -308,10 +311,13 @@ static int cmd_baseline(int argc, char **argv) {
 
         for (size_t s = 0; s < mv.count; s++) {
             LiftState prev = st;
-            e = lift_step(&lrom, &lcfg, &st, mv.frames[s].pad1, mv.frames[s].pad2, &info);
+            SafetyResult sres;
+            e = safety_step(&lrom, &st, mv.frames[s].pad1, mv.frames[s].pad2,
+                            det.sp_min, det.sp_max, &sres);
             total_steps++;
-            if (info.min_sp < global_min_sp) global_min_sp = info.min_sp;
-            if (info.max_sp > global_max_sp) global_max_sp = info.max_sp;
+            det_safety_counts_add(&scounts, sres.violations);
+            if (sres.min_sp < global_min_sp) global_min_sp = sres.min_sp;
+            if (sres.max_sp > global_max_sp) global_max_sp = sres.max_sp;
             for (int a = 0; a < 256; a++) {
                 if (st.ram[0x100 + a] != 0) stack_written[a] = 1;
             }
@@ -331,7 +337,7 @@ static int cmd_baseline(int argc, char **argv) {
 
             DetectorHit hit;
             if (det_check_step(&lrom, &det, &prev, &st, mv.frames[s].pad1, mv.frames[s].pad2,
-                               e, &info, &hit)) {
+                               e, NULL, &sres, &hit)) {
                 if (events_printed < max_events) {
                     det_attribute_hit(&lrom, &grom, &det, &prev,
                                       mv.frames[s].pad1, mv.frames[s].pad2, &hit);
@@ -350,6 +356,9 @@ static int cmd_baseline(int argc, char **argv) {
 
     printf("baseline: runs=%d total_steps=%llu global_sp=[$%02X,$%02X]\n",
            num_pads, (unsigned long long)total_steps, global_min_sp, global_max_sp);
+    char sbuf[512];
+    det_safety_counts_format(&scounts, sbuf, sizeof(sbuf));
+    printf("safety_counts: %s\n", sbuf);
 
     /* Print zero-preserved stack region */
     int first_z = -1, last_z = -1;
@@ -448,21 +457,65 @@ typedef struct {
     pthread_mutex_t hit_mu;
     uint64_t seen_sigs[MAX_DEDUP_SIGS];
     int num_seen_sigs;
+    uint64_t fast_sigs[MAX_DEDUP_SIGS];
+    uint16_t fast_counts[MAX_DEDUP_SIGS];
+    int num_fast_sigs;
     uint64_t total_hits;
     int witnesses_saved;
+    SafetyCounts scounts;
     FILE *hits_fp;
 } FuzzCtx;
+
+static uint64_t fast_hit_key(const DetectorHit *hit) {
+    uint64_t h = 14695981039346656037ULL;
+    h ^= (uint64_t)hit->kind;      h *= 1099511628211ULL;
+    h ^= (uint64_t)hit->rule_idx;  h *= 1099511628211ULL;
+    h ^= (uint64_t)hit->addr;      h *= 1099511628211ULL;
+    h ^= (uint64_t)hit->addr2;     h *= 1099511628211ULL;
+    h ^= (uint64_t)hit->old_val;   h *= 1099511628211ULL;
+    h ^= (uint64_t)hit->new_val;   h *= 1099511628211ULL;
+    h ^= (uint64_t)(uint32_t)hit->delta; h *= 1099511628211ULL;
+    return h;
+}
 
 static void record_fuzz_hit(FuzzCtx *ctx, const FuzzSeed *seed,
                             const LiftState *before, size_t ep_step,
                             const uint8_t *ep_p1, const uint8_t *ep_p2,
                             DetectorHit *hit) {
+    int is_safety = (hit->safety.violations != 0 || hit->kind == DET_GOAL ||
+                     hit->kind == DET_PC_LEFT_ROM || hit->kind == DET_UNOFFICIAL_OP ||
+                     hit->kind == DET_SP_RANGE || hit->kind == DET_NMI_SIDE_COND ||
+                     hit->kind == DET_I_FLAG_CLEAR || hit->kind == DET_BRK_EXEC ||
+                     hit->kind == DET_RMW_4016 || hit->kind == DET_DMC_START ||
+                     hit->kind == DET_NMI_NEST || hit->kind == DET_NMI_NO_2002);
+    if (!is_safety) {
+        uint64_t fk = fast_hit_key(hit);
+        pthread_mutex_lock(&ctx->hit_mu);
+        ctx->total_hits++;
+        int found = -1;
+        for (int i = 0; i < ctx->num_fast_sigs; i++) {
+            if (ctx->fast_sigs[i] == fk) { found = i; break; }
+        }
+        if (found >= 0 && ctx->fast_counts[found] >= 8u) {
+            pthread_mutex_unlock(&ctx->hit_mu);
+            return;
+        }
+        if (found >= 0) {
+            ctx->fast_counts[found]++;
+        } else if (ctx->num_fast_sigs < MAX_DEDUP_SIGS) {
+            ctx->fast_sigs[ctx->num_fast_sigs] = fk;
+            ctx->fast_counts[ctx->num_fast_sigs] = 1u;
+            ctx->num_fast_sigs++;
+        }
+        pthread_mutex_unlock(&ctx->hit_mu);
+    }
+
     det_attribute_hit(ctx->lrom, ctx->grom, ctx->det, before,
                       ep_p1[ep_step], ep_p2[ep_step], hit);
     uint64_t sig = det_hit_signature(hit);
 
     pthread_mutex_lock(&ctx->hit_mu);
-    ctx->total_hits++;
+    if (is_safety) ctx->total_hits++;
     int is_new = 1;
     for (int i = 0; i < ctx->num_seen_sigs; i++) {
         if (ctx->seen_sigs[i] == sig) { is_new = 0; break; }
@@ -648,18 +701,20 @@ static void *fuzz_worker(void *arg) {
         LiftState st = seed->st;
         for (int t = 0; t < H; t++) {
             LiftState prev = st;
-            LiftStepInfo info;
-            LiftError e;
-            if (ctx->det->exact_sp) {
-                e = lift_step(ctx->lrom, &lcfg, &st, ep_p1[t], ep_p2[t], &info);
-            } else {
-                e = lift_step_fast(ctx->lrom, &st, ep_p1[t], ep_p2[t]);
-            }
+            SafetyResult sres;
+            LiftError e = safety_step(ctx->lrom, &st, ep_p1[t], ep_p2[t],
+                                      ctx->det->sp_min, ctx->det->sp_max, &sres);
             local_steps++;
+
+            if (__builtin_expect(sres.violations != 0, 0)) {
+                pthread_mutex_lock(&ctx->hit_mu);
+                det_safety_counts_add(&ctx->scounts, sres.violations);
+                pthread_mutex_unlock(&ctx->hit_mu);
+            }
 
             DetectorHit hit;
             if (det_check_step(ctx->lrom, ctx->det, &prev, &st, ep_p1[t], ep_p2[t],
-                               e, ctx->det->exact_sp ? &info : NULL, &hit)) {
+                               e, NULL, &sres, &hit)) {
                 record_fuzz_hit(ctx, seed, &prev, (size_t)t, ep_p1, ep_p2, &hit);
             }
             if (e != LIFT_OK) break;
@@ -890,6 +945,9 @@ static int cmd_fuzz(int argc, char **argv) {
            (unsigned long long)tot_steps, (unsigned long long)tot_eps,
            elapsed, elapsed > 0.0 ? (double)tot_steps / elapsed : 0.0,
            ctx.num_seen_sigs, (unsigned long long)ctx.total_hits, ctx.witnesses_saved);
+    char sbuf[512];
+    det_safety_counts_format(&ctx.scounts, sbuf, sizeof(sbuf));
+    printf("safety_counts: %s\n", sbuf);
 
     if (hits_fp) fclose(hits_fp);
     pthread_mutex_destroy(&ctx.hit_mu);
@@ -1100,6 +1158,7 @@ typedef struct {
     uint64_t seen_sigs[1024];
     int num_seen_sigs;
     int witnesses_saved;
+    SafetyCounts scounts;
 } BeamCtx;
 
 typedef struct {
@@ -1124,18 +1183,20 @@ static void *beam_worker(void *arg) {
             out->parent = idx;
             out->p1 = ctx->in_p1[k];
             out->p2 = ctx->in_p2[k];
-            LiftStepInfo info;
-            LiftError e;
-            if (ctx->det->exact_sp) {
-                e = lift_step(ctx->lrom, &lcfg, &out->st, out->p1, out->p2, &info);
-            } else {
-                e = lift_step_fast(ctx->lrom, &out->st, out->p1, out->p2);
-            }
+            SafetyResult sres;
+            LiftError e = safety_step(ctx->lrom, &out->st, out->p1, out->p2,
+                                      ctx->det->sp_min, ctx->det->sp_max, &sres);
             atomic_fetch_add_explicit(&ctx->steps_done, 1, memory_order_relaxed);
+
+            if (__builtin_expect(sres.violations != 0, 0)) {
+                pthread_mutex_lock(&ctx->hit_mu);
+                det_safety_counts_add(&ctx->scounts, sres.violations);
+                pthread_mutex_unlock(&ctx->hit_mu);
+            }
 
             DetectorHit hit;
             if (det_check_step(ctx->lrom, ctx->det, &par->st, &out->st, out->p1, out->p2,
-                               e, ctx->det->exact_sp ? &info : NULL, &hit)) {
+                               e, NULL, &sres, &hit)) {
                 det_attribute_hit(ctx->lrom, ctx->grom, ctx->det, &par->st, out->p1, out->p2, &hit);
                 uint64_t sig = det_hit_signature(&hit);
                 pthread_mutex_lock(&ctx->hit_mu);
@@ -1483,6 +1544,10 @@ static int cmd_beam(int argc, char **argv) {
         free(fp2);
     }
 
+    char bsbuf[512];
+    det_safety_counts_format(&ctx.scounts, bsbuf, sizeof(bsbuf));
+    printf("safety_counts: %s\n", bsbuf);
+
     pthread_mutex_destroy(&ctx.hit_mu);
     for (int i = 0; i < width; i++) {
         free(cur[i].hist_p1); free(cur[i].hist_p2);
@@ -1572,8 +1637,11 @@ static int cmd_replay(int argc, char **argv) {
     lcfg.sp_min = det.sp_min;
     lcfg.sp_max = det.sp_max;
     LiftState st;
-    LiftStepInfo info;
-    LiftError e = lift_init(&lrom, &lcfg, &st, &info);
+    SafetyResult sres0;
+    SafetyCounts scounts;
+    memset(&scounts, 0, sizeof(scounts));
+    LiftError e = safety_init(&lrom, &lcfg, &st, &sres0);
+    det_safety_counts_add(&scounts, sres0.violations);
     if (e != LIFT_OK) {
         fprintf(stderr, "lift_init failed: %s\n", lift_error_name(e));
         pad_free(&mv);
@@ -1581,12 +1649,15 @@ static int cmd_replay(int argc, char **argv) {
     }
 
     int hits = 0;
-    uint8_t min_sp = info.min_sp, max_sp = info.max_sp;
+    uint8_t min_sp = sres0.min_sp, max_sp = sres0.max_sp;
     for (size_t s = 0; s < mv.count; s++) {
         LiftState prev = st;
-        e = lift_step(&lrom, &lcfg, &st, mv.frames[s].pad1, mv.frames[s].pad2, &info);
-        if (info.min_sp < min_sp) min_sp = info.min_sp;
-        if (info.max_sp > max_sp) max_sp = info.max_sp;
+        SafetyResult sres;
+        e = safety_step(&lrom, &st, mv.frames[s].pad1, mv.frames[s].pad2,
+                        det.sp_min, det.sp_max, &sres);
+        det_safety_counts_add(&scounts, sres.violations);
+        if (sres.min_sp < min_sp) min_sp = sres.min_sp;
+        if (sres.max_sp > max_sp) max_sp = sres.max_sp;
 
         if ((long)s == trace_step && ntrace > 0) {
             GapState gst;
@@ -1607,7 +1678,7 @@ static int cmd_replay(int argc, char **argv) {
 
         DetectorHit hit;
         if (det_check_step(&lrom, &det, &prev, &st, mv.frames[s].pad1, mv.frames[s].pad2,
-                           e, &info, &hit)) {
+                           e, NULL, &sres, &hit)) {
             det_attribute_hit(&lrom, &grom, &det, &prev, mv.frames[s].pad1, mv.frames[s].pad2, &hit);
             char wbuf[512];
             det_format_writes(&hit, wbuf, sizeof(wbuf));
@@ -1632,6 +1703,9 @@ static int cmd_replay(int argc, char **argv) {
 
     printf("replay_done: steps=%zu sp=[$%02X,$%02X] hits=%d final_hash=%016llx\n",
            mv.count, min_sp, max_sp, hits, (unsigned long long)lift_state_hash(&st));
+    char rsbuf[512];
+    det_safety_counts_format(&scounts, rsbuf, sizeof(rsbuf));
+    printf("safety_counts: %s\n", rsbuf);
     pad_free(&mv);
     return 0;
 }
