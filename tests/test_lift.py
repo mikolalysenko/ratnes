@@ -62,8 +62,7 @@ def parse_ram_dump(stdout):
 class TestLiftExact(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not shutil.which("cc") or not shutil.which("make"):
-            raise unittest.SkipTest("C compiler (cc) or make not available")
+        harness.need_c("zlib.h")
         cls.tmp = tempfile.TemporaryDirectory(prefix="test_lift_")
         cls.build_dir = os.path.join(cls.tmp.name, "build")
         cls.exact_bin = os.path.join(cls.build_dir, "lift-exact")

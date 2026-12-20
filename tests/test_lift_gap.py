@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import unittest
 
-from harness import ines
+from harness import ines, need_c
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GAP_DIR = os.path.join(ROOT, "tools", "lift", "gap")
@@ -208,6 +208,7 @@ def _build_synthetic_rom():
 class LiftGapSyntheticTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        need_c("zlib.h")
         cls.tmpdir = tempfile.mkdtemp(prefix="ratnes_gap_test_")
         cls.bin_path = os.path.join(cls.tmpdir, "lift-gap")
         subprocess.check_call(

@@ -177,18 +177,24 @@ def load_rom_spec(spec: str) -> Tuple[bytes, str, str]:
 
 
 def rom_header_region(rom_bytes: bytes) -> str:
-    """Best-effort region from iNES / NES 2.0 header bytes (ntsc, pal, dendy)."""
+    """Region from iNES / NES 2.0 header bytes (ntsc, pal, dendy).
+
+    Matches `crates/cart/src/ines.rt`: NES 2.0 uses byte 12 bits 1..0
+    (1 = pal, 3 = dendy, 0/2 = ntsc); iNES 1.0 trusts byte 9 bit 0 only when
+    `(byte7 & 0x0C) == 0x00` and bytes 12..15 are all zero (ignoring byte 10).
+    """
     if len(rom_bytes) < 16 or rom_bytes[:4] != b"NES\x1a":
         return "ntsc"
-    is_nes2 = (rom_bytes[7] & 0x0C) == 0x08
-    if is_nes2:
+    flags7 = rom_bytes[7]
+    if (flags7 & 0x0C) == 0x08:
         mode = rom_bytes[12] & 0x03
         if mode == 1:
             return "pal"
         if mode == 3:
             return "dendy"
         return "ntsc"
-    if (rom_bytes[9] & 0x01) or (rom_bytes[10] & 0x03) == 2:
+    clean_ines = (flags7 & 0x0C) == 0x00 and rom_bytes[12:16] == b"\x00\x00\x00\x00"
+    if clean_ines and (rom_bytes[9] & 0x01) != 0:
         return "pal"
     return "ntsc"
 
