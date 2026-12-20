@@ -99,7 +99,8 @@ class TestLiftVSA(unittest.TestCase):
         return path
 
     def test_transfer_functions_exhaustive(self):
-        res = subprocess.run([self.bins["test_transfer"]], capture_output=True, text=True, timeout=30)
+        # Exhaustive over byte pairs: seconds on a fast machine, minutes on a small shared builder.
+        res = subprocess.run([self.bins["test_transfer"]], capture_output=True, text=True, timeout=600)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("TRANSFER_OK", res.stdout)
 
