@@ -1,9 +1,33 @@
 # `tools/play`
 
-A minimal browser viewer for `ratnes pipe` using only the Python 3 standard library and one
-self-contained HTML page (`index.html`).
+Reference front ends for `ratnes`, using only the Python 3 standard library:
 
-## Usage
+- **Tkinter desktop player (`ratnes serve`, default)** — displays frames via
+  `tools/play/serve_client.py` (protocol documented in
+  [`docs/serve.md`](../../docs/serve.md)), with keyboard input, pause,
+  single-frame advance, savestate slots 1–4, optional `.rnm` recording, and
+  optional WAV audio capture.
+- **Browser viewer (`ratnes pipe`)** — served by one self-contained HTML page
+  (`index.html`) when `--host`, `--port`, `--state`, `--movie`, or `--record`
+  is given.
+
+## Usage (tkinter / `ratnes serve`)
+
+```sh
+python3 tools/play/play.py path/to/game.nes [--region ntsc|pal|dendy] \
+    [--movie-out out.rnm] [--wav out.wav] [--scale 2]
+```
+
+Keys: Arrow keys = D-pad, `X` = A, `Z` = B, `Enter` = Start, `Shift` = Select,
+`Space` = Pause/Resume, `.` or `F` = Step 1 frame, `R` = Soft reset,
+`P` = Power cycle, `1`–`4` = Load slot 1–4, `F1`–`F4` (or `Shift+1..4`) = Save
+slot 1–4, `Q` / `Esc` = Quit.
+
+Live audio playback is out of scope (no third-party installs); pass
+`--wav FILE` to write the captured 48 kHz mono PCM samples to a WAV file on
+exit.
+
+## Usage (browser / `ratnes pipe`)
 
 ```sh
 python3 tools/play/play.py path/to/game.nes --port 8080
