@@ -1,0 +1,131 @@
+-- Per-cycle simulation for BOTH controllers. While OUT0 is high, a read
+-- observes the current A bit and overwrites the latent shift registers.
+-- A simultaneous falling edge has priority and requires the whole pair.
+from Prim.Native.Nat use ℕ, bit_and
+from Rattle.exact.crate.proofs.Choices use bool-cases
+from Rattle.exact.specs.Inputs use sense
+from Rattle.exact.specs.Sampling use
+    Access, Bus, Falls, Idle, Pads, Read1, Read2, State, Wiring, Write,
+    access, advance, base, exchange, pins, replace
+from Rattle.exact.specs.Sparse use Agrees, Indicates, Lines, Related, Together, probe
+from Rattle.exact.types use inputs-Sample as Sample
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_tick
+from Rattle.nes.types use ports-Ports as Ports
+from RattleGenerated.Prelude use Bool, cond, false, inl, inr, refl, true, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+first : (after : Bool) (x y : Pads) → Agrees (sense true after 1) x y →
+    bit_and x.0 1 ≡ bit_and y.0 1
+first true x y a = a
+first false x y a = ap (λ z. bit_and z.0 1) a
+
+second : (after : Bool) (x y : Pads) → Agrees (sense true after 2) x y →
+    bit_and x.1 1 ≡ bit_and y.1 1
+second true x y a = a
+second false x y a = ap (λ z. bit_and z.1 1) a
+
+read : (op : Access) (p r : Ports) (x y : Pads) (after : Bool) (oe : ℕ) →
+    Related p r → Indicates op oe → Agrees (sense r.out_strobe after oe) x y →
+    Related (access op p x).0 (access op r y).0 × ((access op p x).1 ≡ (access op r y).1)
+read Idle p r x y after oe eq lines a = (eq, refl)
+read (Write b) p r x y after oe eq lines a = ((refl, eq.1, eq.2, eq.3, eq.4), refl)
+read Read1 p r x y after oe eq lines a =
+    ((eq.0, eq.1, eq.2, refl, λ lo. rw (lo, sym eq.1 ∙ lo) (eq.4 lo)),
+     elim (bool-cases r.out_strobe) [
+       inl hi ↦ rw (eq.1 ∙ hi, hi) (first after x y
+           (subst (λ m. Agrees m x y) (rw (hi, lines) refl) a))
+     | inr lo ↦ rw (eq.1 ∙ lo, lo, eq.4 (eq.1 ∙ lo)) refl
+     ])
+read Read2 p r x y after oe eq lines a =
+    ((eq.0, eq.1, eq.2, refl, λ lo. rw (lo, sym eq.1 ∙ lo) (eq.4 lo)),
+     elim (bool-cases r.out_strobe) [
+       inl hi ↦ rw (eq.1 ∙ hi, hi) (second after x y
+           (subst (λ m. Agrees m x y) (rw (hi, lines) refl) a))
+     | inr lo ↦ rw (eq.1 ∙ lo, lo, eq.4 (eq.1 ∙ lo)) refl
+     ])
+
+release : (p r : Ports) (oe : ℕ) (x y : Pads) → Related p r →
+    Related (ports_finish_bus p oe (pins x)) (ports_finish_bus r oe (pins y))
+release p r oe x y eq =
+    (eq.0, eq.1, refl, eq.3, λ lo. rw (lo, sym eq.1 ∙ lo, eq.2, eq.4 lo) refl)
+
+tick : (odd : Bool) (p r : Ports) (x y : Pads) → Related p r →
+    (Falls odd r → x ≡ y) → Related (ports_tick p odd (pins x)) (ports_tick r odd (pins y))
+tick false p r x y eq sample = eq
+tick true p r x y eq sample =
+    (eq.0, eq.0, eq.2, eq.3, λ low.
+        let lo : p.strobe ≡ false = low in
+        let lo' = sym eq.0 ∙ lo in
+        elim (bool-cases r.out_strobe) [
+          inl hi ↦ rw (eq.1 ∙ hi, hi, sample (refl, hi, lo')) refl
+        | inr off ↦ rw (eq.1 ∙ off, off, lo, lo') (eq.4 (eq.1 ∙ off))
+        ])
+
+-- The data on the pads cannot affect propagation of the strobe.
+flags : (op : Access) (r : Ports) (y : Pads) →
+    ((access op r y).0.out_strobe ≡ r.out_strobe)
+    × ((access op r y).0.strobe ≡ (access op r (0, 0)).0.strobe)
+flags Idle r y = (refl, refl)
+flags (Write _) r y = (refl, refl)
+flags Read1 r y = (refl, refl)
+flags Read2 r y = (refl, refl)
+
+abbrev after-line : Bus → Ports → Bool
+after-line b r = cond b.odd (access b.op r (0, 0)).0.strobe r.out_strobe
+
+abbrev mode : Bus → Ports → Sample
+mode b r = sense r.out_strobe (after-line b r) b.oe
+
+falling : (b : Bus) (r : Ports) (x y : Pads) → Agrees (mode b r) x y →
+    Falls b.odd (access b.op r y).0 → x ≡ y
+falling b r x y a f =
+    let same = flags b.op r y in
+    let hi = sym same.0 ∙ f.1 in
+    let lo = sym same.1 ∙ f.2 in
+    let latch : mode b r ≡ Sample.Latch = rw (f.0, lo, hi) refl in
+    subst (λ m. Agrees m x y) latch a
+
+agree : (b : Bus) (p r : Ports) (x y : Pads) →
+    Related p r → Indicates b.op b.oe → Agrees (mode b r) x y →
+    Related (exchange b p x).0 (exchange b r y).0 × ((exchange b p x).1 ≡ (exchange b r y).1)
+agree b p r x y eq lines a =
+    let rd = read b.op p r x y (after-line b r) b.oe eq lines a in
+    let rel = release (access b.op p x).0 (access b.op r y).0 b.oe x y rd.0 in
+    let s = ports_finish_bus (access b.op p x).0 b.oe (pins x) in
+    let t = ports_finish_bus (access b.op r y).0 b.oe (pins y) in
+    (tick b.odd s t x y rel (falling b r x y a), rd.1)
+
+-- Classify the bus using the actual result of a zero-input probe.
+predict : (b : Bus) (r : Ports) →
+    let q = (exchange b r (0, 0)).0 in
+    sense r.out_strobe q.out_strobe q.oe ≡ mode b r
+predict b r =
+    elim (bool-cases b.odd) [
+      inl odd ↦ rw odd refl
+    | inr even ↦ rw (even, (flags b.op r (0, 0)).0) refl
+    ]
+
+trial : (h : CycleHooks) (w : Wiring h) (t : State) →
+    probe h t ≡ mode (w.request (base t)) t.0.ports
+trial h w t =
+    ap (λ u. sense t.0.ports.out_strobe u.0.ports.out_strobe u.0.ports.oe)
+        (w.wired t (0, 0))
+    ∙ predict (w.request (base t)) t.0.ports
+
+pub simulate : (h : CycleHooks) (w : Wiring h) → Lines w → (s t : State) (x y : Pads) →
+    Together s t → Agrees (probe h t) x y → Together (advance h s x) (advance h t y)
+simulate h w lines s t x y eq a =
+    let b = w.request (base t) in
+    let v = exchange b s.0.ports x in
+    let u = exchange b t.0.ports y in
+    let ok = agree b s.0.ports t.0.ports x y eq.1 (lines t)
+        (subst (λ m. Agrees m x y) (trial h w t) a) in
+    let rest : w.complete (base t) v.1 ≡ w.complete (base t) u.1 =
+        ap (w.complete (base t)) ok.1 in
+    let other : State → State = λ z.
+        let r = exchange (w.request z) s.0.ports x in
+        replace (w.complete z r.1) r.0 in
+    let source = w.wired s x ∙ ap other eq.0 in
+    subst (λ z. Together z (advance h t y)) (sym source)
+        (subst (Together (other (base t))) (sym (w.wired t y)) (ap base rest, ok.0))

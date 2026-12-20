@@ -10,11 +10,11 @@ and `tests/test_accuracycoin.py`.
 
 | Source | Total | Pass | Fail | Unsupported / Unreadable | Unjudged (with reason) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `tests/expected/blargg.txt` (`$6000` RAM protocol) | 127 | 110 | 4 | 13 | 0 |
-| `tests/expected/onscreen.txt` (`--screen` text) | 72 | 63 | 9 | 0 | 0 |
+| `tests/expected/blargg.txt` (`$6000` RAM protocol) | 127 | 114 | 0 | 13 | 0 |
+| `tests/expected/onscreen.txt` (`--screen` text) | 72 | 64 | 8 | 0 | 0 |
 | `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 7 | 5 | 2 | 0 | 0 |
 | `tests/expected/screen.txt` (unjudged entries) | 84 | 0 | 0 | 0 | 84 |
-| **nes-test-roms total** | **290** | **178** | **15** | **13** | **84** |
+| **nes-test-roms total** | **290** | **183** | **10** | **13** | **84** |
 | `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 147 | 0 | 0 | 0 |
 
 Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 163 of them.
@@ -66,9 +66,25 @@ Of the 104 ROMs that previously had no verdict recorded:
 ### Other existing failures (already tracked)
 
 - `blargg_ppu_tests_2005.09.15b/power_up_palette.nes` (`fail $02`)
-- `mmc3_irq_tests/5.MMC3_rev_A.nes` (`FAILED #3`)
-- `mmc3_test/` and `mmc3_test_2/` (2 failures each: Rev A IRQ behavior)
 - `pal_apu_tests/` (7 timing failures: `04`–`08`, `10`, `11`)
+
+### MMC3-family revision selection
+
+All five ROMs across `mmc3_irq_tests`, `mmc3_test`, and `mmc3_test_2` have plain
+iNES 1.0 mapper 4 headers (no NES 2.0 submapper). The runners
+(`tests/blargg_matrix.py` and `tests/host_screen.py`) pass `--board-revision`
+for the three ROMs that specifically target the alternate zero-reload IRQ
+behaviour (Sharp MMC3A / NEC MMC3; NES 2.0 submapper 4):
+
+| ROM | `--board-revision` | Why |
+| --- | --- | --- |
+| `mmc3_test/6-MMC6.nes` | `alt` | Despite its filename (renamed to `6-MMC3_alt.nes` in `mmc3_test_2`), it tests only the alternate zero-reload IRQ behaviour (no IRQ on natural `0 → 0` reload), not MMC6 RAM protection. |
+| `mmc3_test_2/rom_singles/6-MMC3_alt.nes` | `alt` | Explicitly tests the alternate zero-reload IRQ behaviour (passes under `alt`, fails `#2` under `sharp-b`). |
+| `mmc3_irq_tests/5.MMC3_rev_A.nes` | `alt` | Explicitly tests MMC3 revision A / alternate zero-reload IRQ behaviour (passes under `alt`, fails `#3` under `sharp-b`). |
+
+All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
+`4-scanline_timing`, `5-MMC3`, `6.MMC3_rev_B`, etc.) run under the default
+`sharp-b` revision (Sharp MMC3B/C).
 
 ## Suites in `nes-test-roms`
 
@@ -101,9 +117,9 @@ Of the 104 ROMs that previously had no verdict recorded:
 | `instr_test-v5` | 6502 official & unofficial opcodes | `$6000` RAM protocol | 18 | 18 | 0 | 0 | 0 |
 | `instr_timing` | 6502 instruction & branch timing | `$6000` RAM protocol | 3 | 3 | 0 | 0 | 0 |
 | `m22chrbankingtest` | Mapper 22 (VRC2a) CHR banking | Unsupported mapper | 1 | 0 | 0 | 1 | 0 |
-| `mmc3_irq_tests` | Legacy MMC3 IRQ clocking & rev A/B | `--screen` text verdict | 6 | 5 | 1 | 0 | 0 |
-| `mmc3_test` | MMC3 IRQ counter, details, rev A/B | `$6000` RAM protocol | 6 | 4 | 2 | 0 | 0 |
-| `mmc3_test_2` | MMC3 IRQ counter (v2), rev A/B | `$6000` RAM protocol | 6 | 4 | 2 | 0 | 0 |
+| `mmc3_irq_tests` | Legacy MMC3 IRQ clocking & rev A/B | `--screen` text verdict (`5.MMC3_rev_A` with `--board-revision alt`) | 6 | 6 | 0 | 0 | 0 |
+| `mmc3_test` | MMC3 IRQ counter, details, rev A/B | `$6000` RAM protocol (`6-MMC6` with `--board-revision alt`) | 6 | 6 | 0 | 0 | 0 |
+| `mmc3_test_2` | MMC3 IRQ counter (v2), rev A/B | `$6000` RAM protocol (`6-MMC3_alt` with `--board-revision alt`) | 6 | 6 | 0 | 0 | 0 |
 | `mmc5test` | MMC5 features | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
 | `mmc5test_v2` | MMC5 features (v2) | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
 | `nes15-1.0.0` | Fifteen Puzzle (NTSC & PAL) | Interactive game; PAL header claims NTSC | 2 | 0 | 0 | 0 | 2 |

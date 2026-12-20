@@ -297,7 +297,7 @@ Notes on `unreadable` counts:
 
 | Emulator | `blargg.txt` (114 judged) | `onscreen.txt` (72 judged) | `AccuracyCoin` (147 sub-tests) |
 | --- | ---: | ---: | ---: |
-| `ratnes` | **110/114** (fail 4) | **62/72** (fail 10) | **146/147** (fail 1) |
+| `ratnes` | **110/114** (fail 4) | **63/72** (fail 9) | **147/147** (fail 0) |
 | `nestopia` (`2.0.0 d071ee0`) | **97/114** (fail 0, unr 17) | **65/72** (fail 7) | **147/147** (fail 0) |
 | `fceumm` (`fb919fb`) | **60/114** (fail 53, unr 1) | **32/72** (fail 40) | unfinished (`$0037=0`) |
 | `quicknes` (`26bb785`) | **5/114** (fail 3, to 1, unr 105) | **0/72** (unr 72) | unfinished (`$0037=0`) |
@@ -311,24 +311,25 @@ all three ran them in NTSC mode.
 **What the table supports about `ratnes`:** against the three readable
 references measured here, `ratnes` sits between `nestopia` (`2.0.0 d071ee0`)
 and the older `mesen` `0.9.9` / `fceumm` cores — **ahead** of `mesen` `0.9.9`
-(`146/147` vs `109/147` on AccuracyCoin) and far ahead of `fceumm` and
+(`147/147` vs `109/147` on AccuracyCoin) and far ahead of `fceumm` and
 `quicknes`, yet **behind** `nestopia` on every single NTSC test where `ratnes`
-still fails (`0/8` vs `8/8`: 4 MMC3/MMC6 blargg tests, `5.MMC3_rev_A`,
-`double_2007_read`, `power_up_palette`, and AccuracyCoin's `Implicit DMA Abort`).
+still fails (`0/6` vs `6/6`: 4 MMC3/MMC6 blargg tests, `5.MMC3_rev_A` and
+`power_up_palette`). The `ratnes` row is as of the merge that brought
+AccuracyCoin to 147 of 147; before it the row read `62/72` and `146/147`, with
+`double_2007_read` and `Implicit DMA Abort` also failing.
 
-#### Tests `ratnes` fails that a reference passes (8 — accuracy work list)
+#### Tests `ratnes` fails that a reference passes (6 — accuracy work list)
 
-Ordered by how many references pass each test:
+Ordered by how many references pass each test. Two more rows stood here when this was
+measured (AccuracyCoin's `Implicit DMA Abort` and `double_2007_read`); both pass now.
 
 | Suite | Test | `ratnes` | Passing refs | Failing refs |
 | --- | --- | --- | --- | --- |
-| `accuracycoin` | `APU Registers and DMA tests / Implicit DMA Abort` | `fail 2` | 1: `nestopia` | `mesen` (`fail 2`) |
 | `blargg` | `nes-test-roms/mmc3_test/4-scanline_timing.nes` | `fail 0C` | 1: `nestopia` | `fceumm` (`fail 02`) |
 | `blargg` | `nes-test-roms/mmc3_test/6-MMC6.nes` | `fail 03` | 1: `nestopia` | `fceumm` (`fail 02`) |
 | `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/4-scanline_timing.nes` | `fail 0C` | 1: `nestopia` | `fceumm` (`fail 02`) |
 | `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/6-MMC3_alt.nes` | `fail 02` | 1: `nestopia` | `fceumm` (`fail 02`) |
 | `onscreen` | `nes-test-roms/blargg_ppu_tests_2005.09.15b/power_up_palette.nes` | `fail $02` | 1: `nestopia` | `fceumm` (`fail $02`) |
-| `onscreen` | `nes-test-roms/dmc_dma_during_read4/double_2007_read.nes` | `fail D84F6815` | 1: `nestopia` | `fceumm` (`fail D84F6815`) |
 | `onscreen` | `nes-test-roms/mmc3_irq_tests/5.MMC3_rev_A.nes` | `fail #3` | 1: `nestopia` | `fceumm` (`fail #2`) |
 
 #### Tests `ratnes` passes that a reference fails (117)

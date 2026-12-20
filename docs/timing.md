@@ -24,6 +24,15 @@ An `EVENT` has one of two forms, optionally followed by `@N`:
   `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A), the same letters
   used by `ratnes search --buttons`. For example, `press:T` matches any frame
   holding Start, and `press:RA` matches any frame holding both Right and A.
+  When cycle-stamped events (`e` lines) modify input during a frame, the frame
+  matches if controller-1 input holds all listed buttons simultaneously on **at
+  least one executed cycle** of that frame (so a button held for a single cycle
+  by a mid-frame event counts, consistent with [optimality.md](optimality.md)).
+  Events overwritten at the same cycle before that cycle executes do not count.
+  Rising-edge detection (`@N`) still operates per frame: frame `k` is a rising
+  edge when it matches and frame `k - 1` did not (starting from false before
+  frame `0`), and the split's instant remains the start of frame `k` (`at=start`,
+  frame boundary `k`, `start_master`).
 - **`ram:COND[,COND...]`** — the frame at whose end every listed condition on
   console RAM (`$0000`–`$07FF`) holds. Each `COND` uses the exact syntax of
   `ratnes search --goal`: `OP:ADDR[+ADDR...]:VALUE`, where `OP` is one of
