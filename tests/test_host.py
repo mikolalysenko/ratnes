@@ -1482,6 +1482,84 @@ class PictureMatrix(unittest.TestCase):
                 got[fr] = mid_xs[0]
             self.assertEqual(got, {120: 83, 121: 81, 122: 83, 123: 81})
 
+    def test_power_on_palette_presets(self):
+        # Reads all 32 bytes of $3F00-$3F1F via $2007 into $0000-$001F after warm-up.
+        code = bytearray()
+        code.extend((0x78, 0xD8))        # SEI; CLD
+        code.extend((0x2C, 0x02, 0x20))  # BIT $2002
+        wait_vbl(code)
+        wait_vbl(code)
+        code.extend((0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20))  # $2000=$2001=0
+        set_ppu_addr(code, 0x3F00)
+        code.extend((0xA2, 0x00))        # LDX #$00
+        loop = 0x8000 + len(code)
+        code.extend((0xAD, 0x07, 0x20))  # LDA $2007
+        code.extend((0x95, 0x00))        # STA $00,X
+        code.append(0xE8)                # INX
+        code.extend((0xE0, 0x20))        # CPX #$20
+        rel = loop - (0x8000 + len(code) + 2)
+        code.extend((0xD0, rel & 0xFF))  # BNE loop
+        spin(code)
+        rom_bytes = make_rom(code)
+
+        # Table from blargg_ppu_tests_2005.09.15b/source/power_up_palette.asm.
+        blargg_table = [
+            0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D,
+            0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+            0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14,
+            0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+        ]
+        peek_arg = ",".join(f"{i:04X}" for i in range(32))
+
+        with tempfile.TemporaryDirectory() as td:
+            rom_path = os.path.join(td, "pal_read.nes")
+            with open(rom_path, "wb") as out:
+                out.write(rom_bytes)
+
+            def read_palette(*extra):
+                res = ratnes("run", rom_path, "--frames", 5, "--peek", peek_arg, *extra)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                vals = []
+                for line in res.stdout.decode().splitlines():
+                    if line.startswith("peek "):
+                        vals.append(int(line.split("=")[1], 16))
+                self.assertEqual(len(vals), 32)
+                return vals
+
+            self.assertEqual(read_palette(), [0] * 32)
+            self.assertEqual(read_palette("--power-on-palette", "zero"), [0] * 32)
+            self.assertEqual(read_palette("--power-on-palette", "blargg-nes"), blargg_table)
+
+            # Verify the preset survives a reset and a power cycle inside a movie.
+            mov_path = os.path.join(td, "reset_power.rnm")
+            mov_frames = [
+                "f . ........ -",
+                "f r ........ -",
+                "f . ........ -",
+                "f p ........ -",
+                "f . ........ -",
+                "f . ........ -",
+                "f . ........ -",
+                "f . ........ -",
+            ]
+            with open(mov_path, "wb") as out:
+                out.write(make_rnm(rom_bytes, mov_frames))
+            res_mov = ratnes(
+                "run", rom_path, "--movie", mov_path, "--force",
+                "--power-on-palette", "blargg-nes", "--peek", peek_arg,
+            )
+            self.assertEqual(res_mov.returncode, 0, res_mov.stderr)
+            vals_mov = [
+                int(line.split("=")[1], 16)
+                for line in res_mov.stdout.decode().splitlines()
+                if line.startswith("peek ")
+            ]
+            self.assertEqual(vals_mov, blargg_table)
+
+            bad = ratnes("run", rom_path, "--frames", 1, "--power-on-palette", "bogus")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"unknown --power-on-palette", bad.stderr)
+
 
 class ScreenList(unittest.TestCase):
     def test_screen_file_accounts_for_every_unjudged_rom(self):

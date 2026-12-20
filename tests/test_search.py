@@ -408,6 +408,44 @@ fn rollover(start: &Nes) -> bool {
     }
 }
 
+// A generated graph must still pass a separate, fresh replay after
+// its working slots have been released. Corrupt a duplicate edge in
+// that same graph and check that the replay rejects it.
+fn both_passes(n: &Nes) -> bool {
+    let mut q = Query {
+        moves: vec![128, 32, 128],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![16], value: 255 }],
+        avoids: vec![], depth: 3, max_states: 100,
+    };
+    let mut r = exact::solve(n.clone(), &q);
+    let candidate = certify(&n.ram, &q, &r.rows, r.verdict);
+    let full = exact::audit::review(n, &q, &r.rows, candidate);
+    let mut ok = full.official == r.official
+        && r.layers.len() == 3 && r.layers[0].duplicates > 0
+        && !r.rows.is_empty() && r.rows[0].edges.len() == 3;
+    ok &= match full.verdict {
+        Verdict::Exhausted => true,
+        _ => false,
+    };
+    if !ok { return false; }
+    let wrong = r.rows[0].edges[1].to;
+    r.rows[0].edges[2].to = wrong;
+    ok &= rejects_observation(n, &q, &r.rows, Verdict::Exhausted);
+
+    q.goals[0].value = 3;
+    q.avoids.push(Cond { op: CmpOp::Eq, addrs: vec![18], value: 1 });
+    let hint = vec![32, 128, 128];
+    let win = exact::guided(n.clone(), &q, &hint);
+    let v = certify(&n.ram, &q, &win.rows, win.verdict);
+    let replayed = exact::audit::review(n, &q, &win.rows, v);
+    ok &= win.official == replayed.official && win.replay_ram[16] == 3
+        && win.replay_ram[18] == 0 && win.layers[0].avoided == 2;
+    ok && match replayed.verdict {
+        Verdict::Found(p) => p == hint,
+        _ => false,
+    }
+}
+
 fn replay_checks() -> bool {
     let file = std::env::args().skip(1).next().unwrap();
     let rom = cart::parse(&std::fs::read(&file).unwrap()).unwrap();
@@ -426,6 +464,7 @@ fn replay_checks() -> bool {
     ok &= inspect("console comparisons", more_comparisons(&start));
     ok &= inspect("cartridge comparisons", board_checks(&start));
     ok &= inspect("replayed edge targets", edge_checks(&start));
+    ok &= inspect("generated and replayed graphs", both_passes(&start));
     ok &= inspect("frame wrap and output independence", rollover(&start));
     ok &= replay(&mut start.clone(), &q, &[128, 128]);
     ok &= !replay(&mut start.clone(), &q, &[128]); // fails to win
