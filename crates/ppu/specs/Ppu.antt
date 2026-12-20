@@ -59,6 +59,8 @@ ppu_power_on r = record {
   addr_latch = 0;
   bus_data = 0;
   ppudata_read_pending = 0;
+  ppudata_read_cooldown = 0;
+  out_pipe = replicate 2 0;
   oam_corrupt_pending = false;
   io_latch = 0;
   latch_age = replicate 8 0;
@@ -93,6 +95,8 @@ ppu_reset ppu = record ppu {
   addr_latch = 0;
   bus_data = 0;
   ppudata_read_pending = 0;
+  ppudata_read_cooldown = 0;
+  out_pipe = replicate 2 0;
   oam_corrupt_pending = false;
   odd_frame = false;
   odd_skip_latched = false;
@@ -134,9 +138,29 @@ ppu_emit_pixel ppu y x vid =
          (bit_or ((bg.1 * 4) % 65536) bg.0)
          (bit_or (bit_or 16 ((spr.1 * 4) % 65536)) spr.0)) in
      (ppu2, pal)) in
-  let color = read_color pair.0.palette pair.1 pair.0.mask in
+  let delayed = get_or pair.0.out_pipe 0 0 in
+  let ppu3 = record pair.0 {
+    out_pipe = set (set pair.0.out_pipe 0 (get_or pair.0.out_pipe 1 0)) 1 (bit_and pair.1 31);
+  } in
+  let vid1 = cond (leb 2 x)
+    (let color = read_color ppu3.palette (bit_and delayed 31) ppu3.mask in
+     let at = y * 256 + (x - 2) in
+     record vid { pixels = set vid.pixels at (pack_pixel color ppu3.mask) })
+    vid in
+  (ppu3, vid1)
+
+-- Flushes one delayed palette index from the two-dot output pipeline and
+-- applies greyscale/emphasis at the DAC stage.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub ppu_flush_pixel : Ppu → ℕ → ℕ → Video → (Ppu × Video)
+ppu_flush_pixel ppu y x vid =
+  let delayed = get_or ppu.out_pipe 0 0 in
+  let ppu1 = record ppu {
+    out_pipe = set ppu.out_pipe 0 (get_or ppu.out_pipe 1 0);
+  } in
+  let color = read_color ppu1.palette (bit_and delayed 31) ppu1.mask in
   let at = y * 256 + x in
-  (pair.0, record vid { pixels = set vid.pixels at (pack_pixel color pair.0.mask) })
+  (ppu1, record vid { pixels = set vid.pixels at (pack_pixel color ppu1.mask) })
 
 -- Completes a deferred `$2007` read state machine at dot 0 (or on render disable).
 abbrev pub finish_pending_ppudata_read : Ppu → Cart → (Ppu × Cart)
@@ -164,7 +188,8 @@ ppu_apply_mask_active ppu line dot t c =
        (record p1 { v = p1.t; v_copy_delay = 0 })
        p1 in
      cond (ltb 0 p2.ppudata_read_pending)
-       (finish_pending_ppudata_read p2 c)
+       (let r = finish_pending_ppudata_read p2 c in
+        (record r.0 { ppudata_read_cooldown = 0; out_pipe = replicate 2 0 }, r.1))
        (p2, c))
     (p0, c)
 
@@ -207,11 +232,18 @@ ppu_tick_visible_1_256 rendering dot p1 c1 vid =
 -- Dots 257..=340 and dot 0 of `ppu_tick_visible` (non-`abbrev` to keep conversion small).
 unfoldable pub ppu_tick_visible_else : Bool → ℕ → Ppu → Cart → Video → (Ppu × Cart × Video)
 ppu_tick_visible_else rendering dot p1 c1 vid =
-  cond (leb 257 dot && leb dot 320 && rendering)
-    (let p2 = record p1 { oam_addr = 0 } in
-     let f = spr_fetch_step p2 dot c1 in
-     let p3 = cond (eqb dot 257) (copy_horizontal f.0) f.0 in
-     (p3, f.1, vid))
+  cond (leb 257 dot && leb dot 320)
+    (let f1 : (Ppu × Video) = cond (eqb dot 257)
+       (ppu_flush_pixel p1 p1.scanline 254 vid)
+       (cond (eqb dot 258)
+         (ppu_flush_pixel p1 p1.scanline 255 vid)
+         (p1, vid)) in
+     cond rendering
+       (let p2 = record f1.0 { oam_addr = 0 } in
+        let f = spr_fetch_step p2 dot c1 in
+        let p3 = cond (eqb dot 257) (copy_horizontal f.0) f.0 in
+        (p3, f.1, f1.1))
+       (f1.0, c1, f1.1))
   (cond (leb 321 dot && leb dot 336 && rendering)
     (let f = bg_fetch_step (bg_shift p1) dot c1 in
      let latched = get_or f.0.spr.secondary_oam (bit_and f.0.spr.oam2_addr 31) 0 in
@@ -305,7 +337,10 @@ ppu_tick ppu c vid =
   let t = region_timing ppu.region in
   let line = ppu.scanline in
   let dot = ppu.dot in
-  let p0 = reg_tick_decay ppu in
+  let p0_d = reg_tick_decay ppu in
+  let p0 = cond (ltb 0 p0_d.ppudata_read_cooldown)
+    (record p0_d { ppudata_read_cooldown = p0_d.ppudata_read_cooldown - 1 })
+    p0_d in
   let p1 = cond p0.sprite0_hit_pending
     (record p0 { sprite0_hit = true; sprite0_hit_pending = false })
     p0 in
