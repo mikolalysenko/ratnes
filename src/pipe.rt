@@ -28,6 +28,7 @@ struct Options {
     movie: Option<String>,
     force: bool,
     record: Option<String>,
+    save_ram: Option<String>,
 }
 
 struct Session {
@@ -39,6 +40,7 @@ struct Session {
     movie_cursor: usize,
     record_path: Option<String>,
     recorded: Vec<Frame>,
+    save_ram_path: Option<String>,
     resampler: crate::wav::Resampler,
     quit: bool,
     exit_ok: bool,
@@ -49,7 +51,7 @@ pub fn command(args: &[String]) -> ExitCode {
     let options = match parse_args(args) {
         Some(opts) => opts,
         None => {
-            crate::say("usage: ratnes pipe ROM [--region ntsc|pal|dendy] [--movie FILE] [--force] [--record FILE.rnm]\n");
+            crate::say("usage: ratnes pipe ROM [--region ntsc|pal|dendy] [--movie FILE] [--force] [--record FILE.rnm] [--save-ram FILE]\n");
             return ExitCode::FAILURE;
         }
     };
@@ -67,13 +69,13 @@ pub fn command(args: &[String]) -> ExitCode {
 }
 
 fn parse_args(args: &[String]) -> Option<Options> {
-    let mut opts = Options { rom: String::new(), region: None, movie: None, force: false, record: None };
+    let mut opts = Options { rom: String::new(), region: None, movie: None, force: false, record: None, save_ram: None };
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--force" {
             opts.force = true;
-        } else if arg == "--region" || arg == "--movie" || arg == "--record" {
+        } else if arg == "--region" || arg == "--movie" || arg == "--record" || arg == "--save-ram" {
             i += 1;
             if i >= args.len() {
                 return None;
@@ -82,8 +84,10 @@ fn parse_args(args: &[String]) -> Option<Options> {
                 opts.region = Some(args[i].clone());
             } else if arg == "--movie" {
                 opts.movie = Some(args[i].clone());
-            } else {
+            } else if arg == "--record" {
                 opts.record = Some(args[i].clone());
+            } else {
+                opts.save_ram = Some(args[i].clone());
             }
         } else if opts.rom.is_empty() && !arg.starts_with("--") {
             opts.rom = arg.clone();
@@ -132,13 +136,18 @@ fn init_session(options: &Options) -> Option<Session> {
     };
     let mut rom = rom;
     rom.header.region = effective_region;
-    let nes = match Nes::power_on(rom, power_on) {
+    let mut nes = match Nes::power_on(rom, power_on) {
         Ok(n) => n,
         Err(CartError::UnsupportedMapper(_)) => {
             crate::say("ratnes: this cartridge board is not supported yet\n");
             return None;
         }
     };
+    if let Some(ref path) = options.save_ram {
+        if crate::run::load_save_ram(path, &mut nes).is_err() {
+            return None;
+        }
+    }
     let timing = nes::clock::timing(nes.region);
     let resampler = crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div);
     let mut out = Output::new();
@@ -152,6 +161,7 @@ fn init_session(options: &Options) -> Option<Session> {
         movie_cursor: 0,
         record_path: options.record.clone(),
         recorded: Vec::new(),
+        save_ram_path: options.save_ram.clone(),
         resampler,
         quit: false,
         exit_ok: true,
@@ -191,6 +201,9 @@ fn run_loop(s: &mut Session) -> ExitCode {
         match read_bounded_line(&mut input, &mut line_buf) {
             LineRead::Eof => {
                 if !flush_recording(s) {
+                    s.exit_ok = false;
+                }
+                if !flush_save_ram(s) {
                     s.exit_ok = false;
                 }
                 break;
@@ -760,10 +773,20 @@ fn cmd_quit<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Resul
         s.exit_ok = false;
         return write_err(out, "cannot write recording file");
     }
+    if !flush_save_ram(s) {
+        s.exit_ok = false;
+        return write_err(out, "cannot write save RAM file");
+    }
     write_ok(out, "bye")
 }
 
 fn power_cycle(s: &mut Session) -> bool {
+    let keep_nvram = s.save_ram_path.is_some();
+    let (saved_prg, saved_chr) = if keep_nvram {
+        crate::run::snapshot_nvram(&s.nes)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let region = s.nes.region;
     let mut rom = match cart::parse(&s.image) {
         Ok(r) => r,
@@ -774,11 +797,23 @@ fn power_cycle(s: &mut Session) -> bool {
         Ok(n) => n,
         Err(_) => return false,
     };
+    if keep_nvram {
+        crate::run::restore_nvram(&mut s.nes, &saved_prg, &saved_chr);
+    }
     let timing = nes::clock::timing(s.nes.region);
     s.resampler = crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div);
     s.out = Output::new();
     s.out.want_audio = true;
     true
+}
+
+fn flush_save_ram(s: &mut Session) -> bool {
+    let path = match &s.save_ram_path {
+        Some(p) => p.clone(),
+        None => return true,
+    };
+    s.save_ram_path = None;
+    crate::run::write_save_ram(&path, &s.nes)
 }
 
 fn flush_recording(s: &mut Session) -> bool {

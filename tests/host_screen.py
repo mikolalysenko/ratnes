@@ -78,6 +78,9 @@ ROM_FRAMES = {
 ROM_ARGS = {
     # Tests Sharp MMC3A / NEC MMC3 ("alt") zero-reload IRQ behaviour.
     "mmc3_irq_tests/5.MMC3_rev_A.nes": ("--board-revision", "alt"),
+    # Checks power-on palette RAM against values measured on blargg's NTSC NES
+    # (unique to that console; see docs/nondeterminism.md).
+    "blargg_ppu_tests_2005.09.15b/power_up_palette.nes": ("--power-on-palette", "blargg-nes"),
     # PAL APU timing tests carry untagged iNES 1.0 headers.
     "pal_apu_tests/01.len_ctr.nes": ("--region", "pal"),
     "pal_apu_tests/02.len_table.nes": ("--region", "pal"),
@@ -227,6 +230,47 @@ def _classify_special(rel, lines, joined):
         return f"fail {' | '.join(bad)}"
 
     return None
+
+
+def classify_holy_mapperel(returncode, stdout, stderr=b""):
+    """Classify `holy-mapperel` raw `--screen` output.
+
+    `holy-mapperel/src/main.s` writes 6-bit ASCII (`ch & $3F`), so `ratnes --screen`
+    emits digits `0-9`, spaces, and `:` verbatim and `.` for `A-Z` (and hex `A-F`):
+      - `DETAILED TEST RESULT: XXXX` -> `........ .... ......: [0-9.]{4}` (`0000` = pass)
+      - WRAM/CHR lines end with ` OK` (` ..`) or ` PROBLEM` (` .......`).
+    """
+    if returncode is not None and returncode < 0:
+        return "crash"
+    if returncode != 0:
+        return f"error rc={returncode}"
+    raw_lines = [line.rstrip(" ") for line in stdout.decode("utf-8", errors="replace").splitlines()]
+    detail_re = re.compile(r"\.{8} \.{4} \.{6}: ([0-9.]{4})(?:\s|$)")
+    code = None
+    problems = []
+    mapper_line = ""
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.match(r"^\s+\d{3} ", line):
+            mapper_line = stripped
+        m = detail_re.search(line)
+        if m:
+            code = m.group(1)
+        if re.search(r"\d+\. \.{3} \.{3} \.{7}(?:\s|$)", line):
+            problems.append(stripped)
+    if code is None:
+        summary = " | ".join(l.strip() for l in raw_lines if l.strip())[:160]
+        return f"error no-detailed-result: {summary}"
+    if code == "0000" and not problems:
+        return "pass"
+    parts = [f"code={code}"]
+    if problems:
+        parts.append("problems=" + "; ".join(problems))
+    if mapper_line:
+        parts.append(f"hdr={mapper_line}")
+    return "fail " + " ".join(parts)
 
 
 def classify_screen(returncode, stdout, stderr=b"", rel=None):

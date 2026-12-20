@@ -227,51 +227,72 @@ mmc1_cpu_clock b =
         (record b { write_cooldown = b.write_cooldown - 1 })
         b
 
-abbrev pub mmc1_cpu_read : Mmc1 → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
-mmc1_cpu_read b prg prg_ram addr =
+abbrev pub mmc1_prg_ram_offset : Mmc1 → (prg_ram_len : ℕ) → Bool → (addr : ℕ) → ℕ
+mmc1_prg_ram_offset b prg_ram_len large_chr addr =
+    cond (ltb prg_ram_len 16384)
+        ((addr - 24576) % prg_ram_len)
+        (cond (leb 32768 prg_ram_len)
+            (bank_offset prg_ram_len 8192 (bit_and (b.chr_bank0 / 4) 3) addr)
+            (cond large_chr
+                (bank_offset prg_ram_len 8192 (bit_and (b.chr_bank0 / 16) 1) addr)
+                (bank_offset prg_ram_len 8192 (bit_and (b.chr_bank0 / 8) 1) addr)))
+
+abbrev pub mmc1_cpu_read_with_chr : Mmc1 → (prg prg_ram : List ℕ) → Bool → (addr : ℕ) → Option ℕ
+mmc1_cpu_read_with_chr b prg prg_ram large_chr addr =
     cond (leb 32768 addr)
         (cond (eqb (length prg) 0)
             None
             (let prg_mode = bit_and (b.control / 4) 3 in
              let bank_reg = bit_and b.prg_bank 15 in
+             let large_prg = ltb 262144 (length prg) in
+             let outer = cond large_prg (bit_and b.chr_bank0 16) 0 in
              let at = cond (leb prg_mode 1)
-                 (bank_offset (length prg) 32768 (bank_reg / 2) addr)
+                 (bank_offset (length prg) 32768 (bit_or outer bank_reg / 2) addr)
                  (cond (eqb prg_mode 2)
-                     (let bank = cond (ltb addr 49152) 0 bank_reg in
+                     (let bank = cond (ltb addr 49152) outer (bit_or outer bank_reg) in
                       bank_offset (length prg) 16384 bank addr)
-                     (let bank = cond (ltb addr 49152) bank_reg (last_bank (length prg) 16384) in
+                     (let fixed = cond large_prg (bit_or outer 15) (last_bank (length prg) 16384) in
+                      let bank = cond (ltb addr 49152) (bit_or outer bank_reg) fixed in
                       bank_offset (length prg) 16384 bank addr)) in
              get_elem? prg at))
         (cond (leb 24576 addr && mmc1_prg_ram_enabled b)
-            (read_prg_ram prg_ram addr)
+            (cond (eqb (length prg_ram) 0)
+                None
+                (get_elem? prg_ram (mmc1_prg_ram_offset b (length prg_ram) large_chr addr)))
             None)
+
+abbrev pub mmc1_cpu_read : Mmc1 → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+mmc1_cpu_read b prg prg_ram addr = mmc1_cpu_read_with_chr b prg prg_ram false addr
 
 abbrev pub mmc1_cpu_write_board : Mmc1 → (addr byte : ℕ) → Mmc1
 mmc1_cpu_write_board b addr byte =
+    let consecutive = ltb 0 b.write_cooldown in
+    let cooled = record b { write_cooldown = 2 } in
     cond (leb 32768 addr)
-        (let consecutive = ltb 0 b.write_cooldown in
-         let cooled = record b { write_cooldown = 2 } in
-         cond (not (eqb (bit_and byte 128) 0))
-             (record cooled { shift = 0; count = 0; control = bit_or b.control 12 })
-             (cond consecutive
-                 cooled
-                 (let next = bit_or (b.shift / 2) ((bit_and byte 1) * 16) in
-                  cond (eqb b.count 4)
-                      (let reg = bit_and (addr / 8192) 3 in
-                       let val = bit_and next 31 in
-                       let cleared = record cooled { shift = 0; count = 0 } in
-                       cond (eqb reg 0) (record cleared { control = val })
-                           (cond (eqb reg 1) (record cleared { chr_bank0 = val })
-                               (cond (eqb reg 2) (record cleared { chr_bank1 = val })
-                                   (record cleared { prg_bank = val }))))
-                      (record cooled { shift = next; count = b.count + 1 }))))
-        b
+        (cond (not (eqb (bit_and byte 128) 0))
+            (record cooled { shift = 0; count = 0; control = bit_or b.control 12 })
+            (cond consecutive
+                cooled
+                (let next = bit_or (b.shift / 2) ((bit_and byte 1) * 16) in
+                 cond (eqb b.count 4)
+                     (let reg = bit_and (addr / 8192) 3 in
+                      let val = bit_and next 31 in
+                      let cleared = record cooled { shift = 0; count = 0 } in
+                      cond (eqb reg 0) (record cleared { control = val })
+                          (cond (eqb reg 1) (record cleared { chr_bank0 = val })
+                              (cond (eqb reg 2) (record cleared { chr_bank1 = val })
+                                  (record cleared { prg_bank = val }))))
+                     (record cooled { shift = next; count = b.count + 1 }))))
+        cooled
+
+abbrev pub mmc1_cpu_write_ram_with_chr : Mmc1 → (prg_ram : List ℕ) → Bool → (addr byte : ℕ) → List ℕ
+mmc1_cpu_write_ram_with_chr b prg_ram large_chr addr byte =
+    cond (leb 24576 addr && ltb addr 32768 && mmc1_prg_ram_enabled b && not (eqb (length prg_ram) 0))
+        (set prg_ram (mmc1_prg_ram_offset b (length prg_ram) large_chr addr) byte)
+        prg_ram
 
 abbrev pub mmc1_cpu_write_ram : Mmc1 → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
-mmc1_cpu_write_ram b prg_ram addr byte =
-    cond (leb 24576 addr && ltb addr 32768 && mmc1_prg_ram_enabled b)
-        (write_prg_ram prg_ram addr byte)
-        prg_ram
+mmc1_cpu_write_ram b prg_ram addr byte = mmc1_cpu_write_ram_with_chr b prg_ram false addr byte
 
 abbrev pub mmc1_ppu_read_chr : Mmc1 → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
 mmc1_ppu_read_chr b chr chr_ram addr =
