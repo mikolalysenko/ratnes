@@ -20,7 +20,15 @@ from Rattle.apu.specs use
 from Rattle.apu.specs.Dmc use dmc_is_active
 from Rattle.cart.specs.Cart use cart_cpu_clock, cart_irq
 from Rattle.cart.types use Cart
-from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset, PhExec, PhFetch, PhInterrupt,
+    PhJammed, cpu_clock_nmi_edge_refines, cpu_clock_rdy_refines,
+    cpu_clock_rdy_write_refines, cpu_clock_refines, cpu_pins_exact, cpu_pins_refines, mk_core
+from Rattle.cpu.specs.Instructions use branch_page_crossed
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, hijack_step_ok, poll_clock_decision_eq, rel_no_poll_clock_eq
+from Rattle.cpu.types use
+    Brk, Cpu, Exec, Fetch, Interrupt, Irq, Jammed, Lines, Nmi, Pins, Reset
 from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
 from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
 from Rattle.nes.specs.Dma use
@@ -37,7 +45,7 @@ from Rattle.ppu.specs.Registers use reg_read, reg_write
 from Rattle.ppu.types use Ppu, Video
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, not, true,
-    ◌&&◌, ◌≡◌, ◌||◌
+    ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.List use replicate, set
 from std.List use [], ◌++◌, ◌∷◌
 
@@ -313,9 +321,99 @@ nes_cycle_hooks ch = record {
   step_core = nes_step_core_spec ch;
 }
 
+-- Exact exported CPU projections and contracts (`crates/cpu/src/lib.rt`).
+
+abbrev pub is_cpu_owner : BusOwner → Bool
+is_cpu_owner BusOwner.Cpu = true
+is_cpu_owner _ = false
+
+abbrev pub cpu_phase_of : Cpu → CpuPhase
+cpu_phase_of c = elim c.phase [
+  Fetch ↦ PhFetch | Exec ↦ PhExec | Interrupt ↦ PhInterrupt | Jammed ↦ PhJammed
+]
+
+abbrev pub cpu_int_kind_of : Cpu → CpuIntKind
+cpu_int_kind_of c = elim c.int_kind [
+  Reset ↦ IKReset | Nmi ↦ IKNmi | Irq ↦ IKIrq | Brk ↦ IKBrk
+]
+
+abbrev pub cpu_core_of : Cpu → Core
+cpu_core_of c =
+  mk_core c.a c.x c.y c.s c.p c.pc (cpu_phase_of c) c.opcode c.seq.mode c.seq.op c.seq.step
+    c.ptr c.addr_lo c.addr_hi c.«data» c.crossed (cpu_int_kind_of c) c.vec_nmi
+
+abbrev pub cpu_int_latches_of : Cpu → IntLatches
+cpu_int_latches_of c = record {
+  nmi_prev = c.nmi_prev; nmi_pending = c.nmi_pending;
+  irq_line = c.irq_line; run_nmi = c.run_nmi;
+  run_irq = c.run_irq; reset_prev = c.reset_prev;
+}
+
+abbrev pub lines_state_of : Lines → LinesState
+lines_state_of l = record {
+  rdy = l.rdy; reset = l.reset; irq = l.irq; nmi = l.nmi;
+}
+
+-- Matches the postcondition of `Cpu::pins` (`crates/cpu/src/lib.rt`).
+abbrev pub CpuPinsOf : Cpu → Pins → Type 0
+CpuPinsOf c pins =
+  let core = cpu_core_of c in
+  cpu_pins_refines core pins.addr pins.«data» pins.write
+  × cpu_pins_exact core pins.addr pins.«data» pins.write
+
+-- Matches every `ensures` clause of `Cpu::clock` (`crates/cpu/src/lib.rt`):
+-- unnamed (`cpu_clock_refines`, `cpu_clock_rdy_refines`, `cpu_clock_nmi_edge_refines`),
+-- `rdy_write`, `hijack`, `poll_i`, and `rel_no_poll`.
+abbrev pub CpuClockOf : Cpu → ℕ → Lines → Cpu → Type 0
+CpuClockOf c0 d lines c1 =
+  let core0 = cpu_core_of c0 in
+  let core1 = cpu_core_of c1 in
+  let ik0 = cpu_int_kind_of c0 in
+  let ph1 = cpu_phase_of c1 in
+  let ik1 = cpu_int_kind_of c1 in
+  let lat = cpu_int_latches_of c0 in
+  let ls = lines_state_of lines in
+  cpu_clock_refines core0 core1 d lines.rdy lines.reset lines.irq lines.nmi
+    c0.reset_prev c0.rdy_dropped c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+    c1.reset_prev c1.rdy_dropped c1.nmi_pending c1.irq_line c1.run_nmi c1.run_irq
+  × cpu_clock_rdy_refines core0 core1 lines.rdy lines.reset lines.irq lines.nmi
+      c0.reset_prev c0.nmi_prev c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+      c1.reset_prev c1.nmi_prev c1.nmi_pending c1.irq_line c1.run_nmi c1.run_irq
+  × cpu_clock_nmi_edge_refines core0 core1 d lines.rdy lines.reset lines.irq lines.nmi
+      c0.rdy_dropped c0.nmi_prev c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+      c1.reset_prev c1.rdy_dropped c1.nmi_prev c1.nmi_pending c1.run_nmi c1.run_irq
+  × cpu_clock_rdy_write_refines core0 core1 d lines.rdy lines.reset lines.irq lines.nmi
+      c0.reset_prev c0.rdy_dropped c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+  × ((lines.rdy ≡ true × lines.reset ≡ false × c0.phase ≡ Interrupt) →
+     hijack_step_ok c0.seq.step ik0 c0.vec_nmi lat ls c1.vec_nmi c1.nmi_pending
+     × (c1.int_kind ≡ c0.int_kind))
+  × ((lines.rdy ≡ true × lines.reset ≡ false × c0.phase ≡ Exec
+      × ((c0.seq.mode ≡ 0 × c0.seq.op ≡ 53)
+        ⊎ (c0.seq.mode ≡ 0 × c0.seq.op ≡ 57)
+        ⊎ (c0.seq.mode ≡ 32 × c0.seq.op ≡ 61 × c0.seq.step ≡ 3)
+        ⊎ (c0.seq.mode ≡ 30 × c0.seq.step ≡ 5))) →
+     poll_clock_decision_eq lat ls c0.p ik0 c0.vec_nmi
+       ph1 ik1 c1.vec_nmi c1.nmi_pending c1.run_nmi c1.run_irq)
+  × ((lines.rdy ≡ true × lines.reset ≡ false × c0.phase ≡ Exec
+      × c0.seq.mode ≡ 25 × c0.seq.step ≡ 2
+      × branch_page_crossed c0.pc c0.«data» ≡ false) →
+     rel_no_poll_clock_eq lat ls ik0 c0.vec_nmi
+       ph1 ik1 c1.vec_nmi c1.nmi_pending c1.run_nmi c1.run_irq)
+
+-- Wrapper for `perform_bus_access`'s `pins_exact` clause (avoids needing to
+-- import `cpu::Pins` in `crates/nes/src/lib.rt`).
+abbrev pub perform_bus_access_pins_exact :
+    Nes → BusOwner → ℕ → ℕ → Input → Nes → ℕ → Type 0
+perform_bus_access_pins_exact old owner cpu_addr cpu_data input new result =
+  (is_cpu_owner owner ≡ true)
+  → (p2 : Pins) × CpuPinsOf old.cpu p2
+    × ((new, result) ≡ perform_bus_access_spec old owner cpu_addr cpu_data p2.write input)
+
 -- Direct postcondition of `Nes::cycle` tying the executable step to `nes_cycle_body`
 -- (and thus to `cycle_spec (nes_cycle_hooks ch)` when `CpuHooks` supplies `pins` and `clock`).
 -- Counters are stated up to wrapping mod 2^64, never as absolute ℕ equality.
+-- Strengthened (proof-nes8 item 2) with `CpuPinsOf`, `cw2 ≡ pins1.write`, and `CpuClockOf`;
+-- the original six conjuncts remain first and in the same order.
 abbrev pub nes_cycle_post : Nes → Nes → Output → Output → Input → Type 0
 nes_cycle_post old new out_old out_new input =
   (pins1 : Pins) × (cw2 : Bool) × (cpu_next : Cpu)
@@ -327,7 +425,10 @@ nes_cycle_post old new out_old out_new input =
      × (new.counters.master ≡ (old.counters.master + cpu_div old.region) % 2 ^ 64)
      × (new.counters.cycles ≡ (old.counters.cycles + 1) % 2 ^ 64)
      × (new.counters.frames ≡ (old.counters.frames + df) % 2 ^ 64)
-     × (new.counters.vblanks ≡ (old.counters.vblanks + dv) % 2 ^ 64))
+     × (new.counters.vblanks ≡ (old.counters.vblanks + dv) % 2 ^ 64)
+     × CpuPinsOf old.cpu pins1
+     × (cw2 ≡ pins1.write)
+     × CpuClockOf b.0.cpu b.2 b.3 cpu_next)
 
 -- Item 2 (R1): Exact execution trace of `Nes::run_frame`.
 
