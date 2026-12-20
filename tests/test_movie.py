@@ -494,6 +494,49 @@ class MovieFormats(unittest.TestCase):
             self.assertNotEqual(done.returncode, 0, f"RNM case {name} should fail")
             self.assertGreaterEqual(done.returncode, 0, f"RNM case {name} died with signal {done.returncode}")
 
+    def test_movie_info_replayable_status(self):
+        base = "\n".join([
+            "rnm 1",
+            "region ntsc",
+            "power-on.ram fill:00",
+            "power-on.alignment 0",
+            "port0 gamepad",
+            "port1 none",
+            "port2 none",
+            "new-ppu 1",
+            "f . ........ -",
+            "e 100 . .......A ........",
+        ]) + "\n"
+        ok_path = self.write("ok.rnm", base.encode())
+        ok_info = ratnes("movie", "info", ok_path)
+        self.assertEqual(ok_info.returncode, 0, ok_info.stderr)
+        self.assertEqual(parse_kv(ok_info.stdout)["replayable"], "yes")
+
+        # Non-replayable RNM reports `replayable: no (line N: REASON)` while exiting 0.
+        bad_rnm = base.replace("f . ........ -", "f +04 ........ -")
+        bad_path = self.write("bad.rnm", bad_rnm.encode())
+        bad_info = ratnes("movie", "info", bad_path)
+        self.assertEqual(bad_info.returncode, 0, bad_info.stderr)
+        rep = parse_kv(bad_info.stdout)["replayable"]
+        self.assertTrue(rep.startswith("no (line 9:"), rep)
+        self.assertIn("FDS disk insert", rep)
+
+        # valid_fm2 has RAMInitOption/RAMInitSeed/customUnknownKey extras.
+        fm2_path = self.write("v.fm2", valid_fm2())
+        fm2_info = ratnes("movie", "info", fm2_path)
+        self.assertEqual(fm2_info.returncode, 0, fm2_info.stderr)
+        self.assertTrue(parse_kv(fm2_info.stdout)["replayable"].startswith("no (line "))
+
+        # Clean FM2 with NewPPU 1 and binary 0 is replayable.
+        clean_fm2 = (
+            b"version 3\nNewPPU 1\nbinary 0\nport0 1\nport1 0\nport2 0\n"
+            b"|0|........|||\n|0|.......A|||\n"
+        )
+        clean_path = self.write("clean.fm2", clean_fm2)
+        clean_info = ratnes("movie", "info", clean_path)
+        self.assertEqual(clean_info.returncode, 0, clean_info.stderr)
+        self.assertEqual(parse_kv(clean_info.stdout)["replayable"], "yes")
+
     def test_cli_edge_cases(self):
         for args in (
             (),

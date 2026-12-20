@@ -77,6 +77,259 @@ fn write_movie(m: &Movie, fmt: Format) -> String {
     }
 }
 
+pub struct ReplayIssue {
+    pub line: usize,
+    pub reason: String,
+}
+
+fn split_lines_text<'a>(text: &'a str) -> Vec<&'a str> {
+    let mut lines: Vec<&'a str> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        match rest.split_once("\n") {
+            Some((line, after)) => {
+                let line = match line.strip_suffix("\r") {
+                    Some(trimmed) => trimmed,
+                    None => line,
+                };
+                lines.push(line);
+                rest = after;
+            }
+            None => {
+                lines.push(rest);
+                break;
+            }
+        }
+    }
+    lines
+}
+
+fn split_first_space<'a>(line: &'a str) -> (&'a str, &'a str) {
+    match line.split_once(" ") {
+        Some(parts) => parts,
+        None => (line, ""),
+    }
+}
+
+fn is_known_fm2_key(key: &str) -> bool {
+    key == "version"
+        || key == "emuVersion"
+        || key == "rerecordCount"
+        || key == "palFlag"
+        || key == "dendy"
+        || key == "romFilename"
+        || key == "romChecksum"
+        || key == "guid"
+        || key == "fourscore"
+        || key == "microphone"
+        || key == "port0"
+        || key == "port1"
+        || key == "port2"
+        || key == "FDS"
+        || key == "NewPPU"
+        || key == "comment"
+        || key == "subtitle"
+}
+
+fn check_rnm_header_line(key: &str, value: &str, line_no: usize) -> Option<ReplayIssue> {
+    if key == "fourscore" && value == "1" {
+        return Some(ReplayIssue { line: line_no, reason: String::from("four-player adapter (fourscore)") });
+    }
+    if key == "microphone" && value == "1" {
+        return Some(ReplayIssue { line: line_no, reason: String::from("Famicom microphone") });
+    }
+    if key == "fds" && value == "1" {
+        return Some(ReplayIssue { line: line_no, reason: String::from("Famicom Disk System (fds)") });
+    }
+    if key == "savestate" {
+        return Some(ReplayIssue { line: line_no, reason: String::from("savestate start") });
+    }
+    if key == "port0" && value != "none" && value != "gamepad" {
+        return Some(ReplayIssue { line: line_no, reason: format!("unsupported port0 device '{}'", value) });
+    }
+    if key == "port1" && value != "none" && value != "gamepad" {
+        return Some(ReplayIssue { line: line_no, reason: format!("unsupported port1 device '{}'", value) });
+    }
+    if key == "port2" && value != "none" {
+        return Some(ReplayIssue { line: line_no, reason: format!("expansion device '{}'", value) });
+    }
+    if key == "extra" {
+        let (ex_key, ex_val) = split_first_space(value);
+        if !(ex_key == "binary" && ex_val == "0") {
+            return Some(ReplayIssue { line: line_no, reason: format!("unknown header key '{}'", ex_key) });
+        }
+    }
+    None
+}
+
+fn check_fm2_header_line(key: &str, value: &str, line_no: usize) -> Option<ReplayIssue> {
+    if key == "fourscore" && value == "1" {
+        return Some(ReplayIssue { line: line_no, reason: String::from("four-player adapter (fourscore)") });
+    }
+    if key == "microphone" && value == "1" {
+        return Some(ReplayIssue { line: line_no, reason: String::from("Famicom microphone") });
+    }
+    if key == "FDS" && value == "1" {
+        return Some(ReplayIssue { line: line_no, reason: String::from("Famicom Disk System (fds)") });
+    }
+    if key == "savestate" {
+        return Some(ReplayIssue { line: line_no, reason: String::from("savestate start") });
+    }
+    if key == "port0" {
+        let ok = match crate::number(value, 10) { Some(id) => id <= 1, None => false };
+        if !ok {
+            return Some(ReplayIssue { line: line_no, reason: format!("unsupported port0 device '{}'", value) });
+        }
+    }
+    if key == "port1" {
+        let ok = match crate::number(value, 10) { Some(id) => id <= 1, None => false };
+        if !ok {
+            return Some(ReplayIssue { line: line_no, reason: format!("unsupported port1 device '{}'", value) });
+        }
+    }
+    if key == "port2" {
+        let ok = match crate::number(value, 10) { Some(id) => id == 0, None => false };
+        if !ok {
+            return Some(ReplayIssue { line: line_no, reason: format!("expansion device '{}'", value) });
+        }
+    }
+    if key == "binary" {
+        let ok = match crate::number(value, 10) { Some(v) => v == 0, None => false };
+        if !ok {
+            return Some(ReplayIssue { line: line_no, reason: String::from("binary FM2 movie") });
+        }
+        return None;
+    }
+    if !is_known_fm2_key(key) {
+        return Some(ReplayIssue { line: line_no, reason: format!("unknown header key '{}'", key) });
+    }
+    None
+}
+
+fn describe_extra_commands(bits: u8) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut rem = bits;
+    if (rem & movie::CMD_FDS_INSERT) != 0 {
+        parts.push(String::from("FDS disk insert"));
+        rem &= !movie::CMD_FDS_INSERT;
+    }
+    if (rem & movie::CMD_FDS_SELECT) != 0 {
+        parts.push(String::from("FDS disk select"));
+        rem &= !movie::CMD_FDS_SELECT;
+    }
+    if (rem & movie::CMD_VS_COIN) != 0 {
+        parts.push(String::from("VS coin"));
+        rem &= !movie::CMD_VS_COIN;
+    }
+    if rem != 0 {
+        parts.push(format!("0x{:02x}", rem));
+    }
+    let mut out = format!("extra command bits 0x{:02x}", bits);
+    if !parts.is_empty() {
+        out.push_str(" (");
+        let mut i = 0;
+        while i < parts.len() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&parts[i]);
+            i += 1;
+        }
+        out.push(')');
+    }
+    out
+}
+
+/// Checks whether a parsed movie can be replayed faithfully by `ratnes run`.
+/// Returns the first unsupported feature found with its 1-based line number.
+pub(crate) fn find_replay_issue(m: &Movie, bytes: &[u8], is_fm2: bool) -> Option<ReplayIssue> {
+    let text = match core::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => return Some(ReplayIssue { line: 0, reason: String::from("invalid UTF-8") }),
+    };
+    let lines = split_lines_text(text);
+    let mut frame_lines: Vec<usize> = Vec::new();
+    let mut event_lines: Vec<usize> = Vec::new();
+    let mut in_body = false;
+    let mut dropped_fm2_lead = false;
+    let start_idx: usize = if is_fm2 { 0 } else { 1 };
+    let mut idx = start_idx;
+    while idx < lines.len() {
+        let line_no = idx + 1;
+        let line = lines[idx];
+        if is_fm2 {
+            if line.starts_with("|") {
+                in_body = true;
+                if !dropped_fm2_lead {
+                    dropped_fm2_lead = true;
+                } else {
+                    frame_lines.push(line_no);
+                }
+            } else if !in_body {
+                let (key, value) = split_first_space(line);
+                if let Some(issue) = check_fm2_header_line(key, value, line_no) {
+                    return Some(issue);
+                }
+            }
+        } else {
+            let (key, value) = split_first_space(line);
+            if key == "f" || key == "fraw" {
+                in_body = true;
+                frame_lines.push(line_no);
+            } else if key == "e" {
+                in_body = true;
+                event_lines.push(line_no);
+            } else if !in_body {
+                if let Some(issue) = check_rnm_header_line(key, value, line_no) {
+                    return Some(issue);
+                }
+            }
+        }
+        idx += 1;
+    }
+    check_body_issues(m, is_fm2, &frame_lines, &event_lines)
+}
+
+fn check_body_issues(
+    m: &Movie,
+    is_fm2: bool,
+    frame_lines: &[usize],
+    event_lines: &[usize],
+) -> Option<ReplayIssue> {
+    let mut i = 0;
+    while i < m.frames.len() {
+        let line_no = if i < frame_lines.len() { frame_lines[i] } else { 0 };
+        if m.raw_ports_for(i).is_some() {
+            let reason = if is_fm2 { "raw port frame" } else { "raw port frame (fraw)" };
+            return Some(ReplayIssue { line: line_no, reason: String::from(reason) });
+        }
+        let extra = m.frames[i].extra_commands;
+        if extra != 0 {
+            return Some(ReplayIssue { line: line_no, reason: describe_extra_commands(extra) });
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < m.events.len() {
+        let line_no = if j < event_lines.len() { event_lines[j] } else { 0 };
+        let ev = m.events[j];
+        if m.header.ports[0] == PortDevice::None && ev.pads[0] != 0 {
+            return Some(ReplayIssue {
+                line: line_no,
+                reason: String::from("cycle event presses buttons on unplugged port0 (none)"),
+            });
+        }
+        if m.header.ports[1] == PortDevice::None && ev.pads[1] != 0 {
+            return Some(ReplayIssue {
+                line: line_no,
+                reason: String::from("cycle event presses buttons on unplugged port1 (none)"),
+            });
+        }
+        j += 1;
+    }
+    None
+}
+
 fn cmd_info(path: &str) -> ExitCode {
     let fmt = match format_from_path(path) {
         Some(f) => f,
@@ -139,6 +392,13 @@ fn cmd_info(path: &str) -> ExitCode {
     out.push_str(&format!("comments: {}\n", m.header.comments.len()));
     out.push_str(&format!("subtitles: {}\n", m.header.subtitles.len()));
     out.push_str(&format!("extras: {}\n", m.header.extras.len()));
+    match find_replay_issue(&m, &bytes, fmt == Format::Fm2) {
+        None => out.push_str("replayable: yes\n"),
+        Some(issue) => out.push_str(&format!(
+            "replayable: no (line {}: {})\n",
+            issue.line, issue.reason
+        )),
+    }
     crate::print(&out);
     ExitCode::SUCCESS
 }
