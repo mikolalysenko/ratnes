@@ -1185,6 +1185,61 @@ class HostTests(unittest.TestCase):
         self.assertGreater(master, 400_000)
         self.assertEqual(master % 16, 0)
 
+    def test_search_region_agrees_with_replay(self):
+        # A free-running counter distinguishes the *first* PAL and NTSC
+        # frame already. No timing assumptions about subsequent frames.
+        image = make_rom(bytes([0xE6, 0x00, 0xD0, 0xFC, 0xE6, 0x01, 0x4C, 0, 0x80]))
+        rom = self.write("clock.nes", image)
+        frame = "f . ........ -"
+        power = "f p ........ -"
+        out = os.path.join(self.dir.name, "out.rnm")
+        for frames in ([frame], [frame, power]):
+            movie = self.write("pal.rnm", make_rnm(image, frames, region="pal"))
+            for option, region in (((), "pal"), (("--region", "ntsc"), "ntsc"),
+                                   (("--region", "dendy"), "dendy")):
+                with self.subTest(frames=frames, option=option):
+                    run = ratnes("run", rom, "--movie", movie, "--peek", "0000,0001", *option)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    ram = parse_peeks(run.stdout)
+                    if region in ("pal", "ntsc"):
+                        self.assertEqual(ram["0001"], 12 if region == "pal" else 13)
+                    base = ("search", rom, "--start-movie", movie, "--start-frames", len(frames),
+                            "--buttons", "-", "--max-depth", 0, *option)
+                    check = ratnes(*base, "--goal", f"eq:0001:{ram['0001']:02X}",
+                                   "--write-movie", out)
+                    self.assertEqual(check.returncode, 0, check.stderr + check.stdout)
+                    self.assertIn(b"found depth 0 moves\n", check.stdout)
+                    self.assertEqual(parse_kv(ratnes("movie", "info", out).stdout)["region"], region)
+                    replay = ratnes("run", rom, "--movie", out, "--peek", "0000,0001")
+                    self.assertEqual(replay.returncode, 0, replay.stderr)
+                    self.assertEqual(parse_peeks(replay.stdout), ram)
+                    if region == "pal":
+                        neg = ratnes(*base, "--goal", "eq:0001:0D")
+                        self.assertEqual(neg.returncode, 1, neg.stderr + neg.stdout)
+                        self.assertIn(b"none within depth 0", neg.stdout)
+
+    def test_search_region_mismatch_and_override(self):
+        image = region_counter_rom(nes2_byte12=0)
+        rom = self.write("tagged.nes", image)
+        movie = self.write("other.rnm", make_rnm(image, ["f . ........ -"], region="pal"))
+        out = os.path.join(self.dir.name, "corrected.rnm")
+        base = ("search", rom, "--start-movie", movie, "--buttons", "-", "--max-depth", 0,
+                "--goal", "eq:0001:00", "--write-movie", out)
+        run = ratnes("run", rom, "--movie", movie)
+        self.assertIn(b"does not match ROM header region", run.stderr)
+        for extra in ((), ("--start-frames", 0)):
+            bad = ratnes(*base, *extra)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stderr, run.stderr)
+            self.assertFalse(os.path.exists(out))
+        bad = ratnes(*base, "--region", "bad")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertFalse(os.path.exists(out))
+        fixed = ratnes(*base, "--region", "ntsc")
+        self.assertEqual(fixed.returncode, 0, fixed.stderr + fixed.stdout)
+        self.assertEqual(parse_kv(ratnes("movie", "info", out).stdout)["region"], "ntsc")
+        self.assertEqual(ratnes("run", rom, "--movie", out).returncode, 0)
+
     def test_movie_region_precedence_refusal_and_record_roundtrip(self):
         untagged_bytes = region_counter_rom(ines_byte9=0)
         ntsc_nes2_bytes = region_counter_rom(nes2_byte12=0)

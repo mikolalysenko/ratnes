@@ -349,6 +349,46 @@ class Timing(unittest.TestCase):
         self.assertEqual(splits["t2"]["frame"], 3)
         self.assertEqual(splits["r0"]["frame"], 0)
 
+    def test_press_any_counts_rising_frames_on_either_controller(self):
+        rom = self._save("pads.nes", build_counter_rom())
+        movie = self._save("pads.rnm", (
+            "rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\n"
+            "port0 gamepad\nport1 gamepad\nport2 none\n"
+            "f . R....... ....T..A\n"   # cannot combine Right on 1 and A on 2
+            "f . ....T... ........\n"   # still held on either, first on 1
+            "f . ........ R......A\n"
+            "f . ....T... ....T...\n"   # only one more rising frame
+        ).encode())
+        run = self._run_movie(rom, movie,
+                              "--split", "either=press-any:T", "--split", "one=press:T",
+                              "--split", "combo=press-any:RA", "--split", "again=press-any:T@2",
+                              "--interval", "either..again")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        marks, times = parse_output(run.stdout)
+        for i, name in enumerate(("either", "one", "combo", "again")):
+            self.assertEqual(marks[name]["frame"], i)
+            self.assertEqual(marks[name]["at"], "start")
+        self.assertEqual(times["either..again"]["frames"], 3)
+
+    def test_press_any_counts_one_cycle_without_changing_press(self):
+        rom = self._save("clock.nes", build_counter_rom())
+        movie = self._save("clock.rnm", (
+            "rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\n"
+            "port0 gamepad\nport1 gamepad\nport2 none\n"
+            "f . ........ ........\n"
+            "e 37 . ........ ....T...\n"
+            "e 38 . ........ ........\n"
+        ).encode())
+        run = self._run_movie(rom, movie, "--split", "a=press-any:T",
+                              "--split", "z=ram:eq:0000:00", "--interval", "a..z")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        marks, times = parse_output(run.stdout)
+        self.assertEqual(marks["a"]["master"], 0)
+        self.assertEqual(times["a..z"]["frames"], 1)
+        missing = self._run_movie(rom, movie, "--split", "one=press:T")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn(b"split 'one' did not occur", missing.stderr)
+
     def test_missing_split_is_error_not_zero(self):
         rom = self._save("m.nes", build_counter_rom(pal=False))
         mov = self._movie("m.rnm", ["........"] * 6, region="ntsc")
@@ -379,6 +419,9 @@ class Timing(unittest.TestCase):
             ("--split", "a=press:"),
             ("--split", "a=press:X"),
             ("--split", "a=press:T@0"),
+            ("--split", "a=press-any:"),
+            ("--split", "a=press-any:X"),
+            ("--split", "a=press-any:T@0"),
             ("--split", "a=ram:"),
             ("--split", "a=ram:eq:0800:00"),
             ("--split", "a=bogus:123"),

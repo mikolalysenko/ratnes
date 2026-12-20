@@ -1,0 +1,268 @@
+//! Abstract bus side-effect accumulator mirroring `crates/lift/src/bus.rt`
+//! (`BusAcc`) over `AbsState` (`AbsByte` + `TriBool`).
+#![dialect(Rust)]
+
+use crate::abs::{
+    AbsByte, AbsRegs, AbsState, TB_ANY, TB_FALSE, TB_TRUE,
+    tb_and, tb_not, tb_of_bool, tb_or,
+};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AbsBus {
+    pub ram_val: [u8; 2048],
+    pub ram_mask: [u8; 2048],
+    pub nmi_enabled: u8,
+    pub vblank: u8,
+    pub nmi_pending: u8,
+    pub strobe: u8,
+    pub shift0: AbsByte,
+    pub shift1: AbsByte,
+    pub dmc_active: u8,
+    pub prev_oe: u8,
+    pub has_oam_dma: bool,
+    pub ctrl_before_last: u8,
+    pub last_is_ctrl: u8,
+    pub last_enables: u8,
+    pub cycles: u32,
+    pub did_latch: bool,
+}
+
+fn shift_right_hi(b: AbsByte) -> AbsByte
+    ensures sem { result ≡ specs.abs_shift_right_hi b }
+{
+    AbsByte { val: (b.val >> 1) | 0x80, mask: (b.mask >> 1) | 0x80 }
+}
+
+impl AbsBus {
+    pub fn init(st: &AbsState) -> AbsBus
+        ensures sem { result ≡ specs.abs_bus_init st.now }
+    {
+        AbsBus {
+            ram_val: st.ram_val,
+            ram_mask: st.ram_mask,
+            nmi_enabled: st.nmi_enabled,
+            vblank: st.vblank,
+            nmi_pending: st.nmi_pending,
+            strobe: st.strobe,
+            shift0: st.shift0,
+            shift1: st.shift1,
+            dmc_active: st.dmc_active,
+            prev_oe: 0,
+            has_oam_dma: false,
+            ctrl_before_last: TB_FALSE,
+            last_is_ctrl: TB_FALSE,
+            last_enables: TB_FALSE,
+            cycles: 0,
+            did_latch: false,
+        }
+    }
+
+    fn release_oe(&mut self, new_oe: u8)
+        requires valid_oe { (self.old.prev_oe ≤ 2) × (new_oe ≤ 2) }
+        ensures sem { self.new ≡ specs.abs_bus_release_oe self.old new_oe }
+    {
+        if self.strobe != TB_FALSE {
+            self.shift0 = AbsByte::unknown();
+            self.shift1 = AbsByte::unknown();
+            self.did_latch = false;
+        } else {
+            if self.prev_oe == 1 && new_oe != 1 {
+                self.shift0 = shift_right_hi(self.shift0);
+                self.did_latch = false;
+            }
+            if self.prev_oe == 2 && new_oe != 2 {
+                self.shift1 = shift_right_hi(self.shift1);
+                self.did_latch = false;
+            }
+        }
+    }
+
+    /// Records a bus read at a known address `addr`.
+    pub fn read(&mut self, addr: u16)
+        requires small_cycles { self.old.cycles < 16 }
+        requires valid_oe { self.old.prev_oe ≤ 2 }
+        ensures sem { self.new ≡ specs.abs_bus_read self.old addr }
+    {
+        let new_oe: u8 = if addr == 0x4016 { 1 } else if addr == 0x4017 { 2 } else { 0 };
+        self.release_oe(new_oe);
+        if addr >= 0x2000 && addr < 0x4000 && (addr & 7) == 2 {
+            self.vblank = TB_FALSE;
+        }
+        if new_oe != 0 {
+            self.did_latch = false;
+        }
+        self.prev_oe = new_oe;
+        self.ctrl_before_last = tb_or(self.ctrl_before_last, self.last_is_ctrl);
+        self.last_is_ctrl = TB_FALSE;
+        self.last_enables = TB_FALSE;
+        self.cycles = self.cycles + 1;
+    }
+
+    /// Records a bus read whose address is guaranteed to be pure RAM (`< $2000`)
+    /// or pure PRG ROM (`>= $8000`) — never touches PPU/APU/controller registers.
+    pub fn read_pure(&mut self)
+        requires small_cycles { self.old.cycles < 16 }
+        requires valid_oe { self.old.prev_oe ≤ 2 }
+        ensures sem { self.new ≡ specs.abs_bus_read_pure self.old }
+    {
+        self.release_oe(0);
+        self.prev_oe = 0;
+        self.ctrl_before_last = tb_or(self.ctrl_before_last, self.last_is_ctrl);
+        self.last_is_ctrl = TB_FALSE;
+        self.last_enables = TB_FALSE;
+        self.cycles = self.cycles + 1;
+    }
+
+    /// Records a bus write of abstract byte `val` to a known address `addr`.
+    pub fn write(&mut self, addr: u16, val: AbsByte)
+        requires small_cycles { self.old.cycles < 16 }
+        requires valid_oe { self.old.prev_oe ≤ 2 }
+        ensures sem { self.new ≡ specs.abs_bus_write self.old addr val }
+    {
+        self.release_oe(0);
+        if addr < 0x2000 {
+            let idx = (addr as usize) & 0x07FF;
+            self.ram_val[idx] = val.val;
+            self.ram_mask[idx] = val.mask;
+        }
+        let ctrl_hit = addr >= 0x2000 && addr < 0x4000 && (addr & 7) == 0;
+        let bit7 = val.bit_known(7);
+        if ctrl_hit {
+            let trig = tb_and(tb_not(self.nmi_enabled), tb_and(bit7, self.vblank));
+            self.nmi_pending = tb_or(self.nmi_pending, trig);
+            self.nmi_enabled = bit7;
+        }
+        if addr == 0x4016 {
+            let ns = val.bit_known(0);
+            if self.strobe == TB_TRUE && ns == TB_FALSE {
+                self.strobe = TB_FALSE;
+                self.shift0 = AbsByte::unknown();
+                self.shift1 = AbsByte::unknown();
+                self.did_latch = true;
+            } else if self.strobe == TB_FALSE && ns == TB_FALSE {
+                self.strobe = TB_FALSE;
+                self.did_latch = false;
+            } else {
+                self.strobe = ns;
+                self.shift0 = AbsByte::unknown();
+                self.shift1 = AbsByte::unknown();
+                self.did_latch = false;
+            }
+        }
+        if addr == 0x4015 {
+            self.dmc_active = tb_or(self.dmc_active, val.bit_known(4));
+        }
+        if addr == 0x4014 {
+            self.has_oam_dma = true;
+        }
+        self.prev_oe = 0;
+        self.ctrl_before_last = tb_or(self.ctrl_before_last, self.last_is_ctrl);
+        self.last_is_ctrl = tb_of_bool(ctrl_hit);
+        self.last_enables = if ctrl_hit { bit7 } else { TB_FALSE };
+        self.cycles = self.cycles + 1;
+    }
+
+    /// Records a write to an unknown RAM address in `[lo ..= lo + 255]` (`lo < 0x1F00`)
+    /// or zero-page `[0 ..= 255]`, clearing known masks across the affected slice.
+    pub fn write_ram_range(&mut self, lo: u16, count: usize)
+        requires small_cycles { self.old.cycles < 16 }
+        requires valid_oe { self.old.prev_oe ≤ 2 }
+        requires in_ram { (lo + count) ≤ 8192 }
+        requires small_count { count ≤ 256 }
+        ensures sem { specs.AbsBusWriteRangeOk self.old self.new lo count }
+    {
+        self.release_oe(0);
+        let mut k: usize = 0;
+        while k < count {
+            let idx = ((lo as usize) + k) & 0x07FF;
+            self.ram_val[idx] = 0;
+            self.ram_mask[idx] = 0;
+            k += 1;
+        }
+        self.prev_oe = 0;
+        self.ctrl_before_last = tb_or(self.ctrl_before_last, self.last_is_ctrl);
+        self.last_is_ctrl = TB_FALSE;
+        self.last_enables = TB_FALSE;
+        self.cycles = self.cycles + 1;
+    }
+
+    /// Records a write to an unknown PRG ROM address (`>= $8000`, no RAM/IO effect).
+    pub fn write_rom_noop(&mut self)
+        requires small_cycles { self.old.cycles < 16 }
+        requires valid_oe { self.old.prev_oe ≤ 2 }
+        ensures sem { self.new ≡ specs.abs_bus_read_pure self.old }
+    {
+        self.release_oe(0);
+        self.prev_oe = 0;
+        self.ctrl_before_last = tb_or(self.ctrl_before_last, self.last_is_ctrl);
+        self.last_is_ctrl = TB_FALSE;
+        self.last_enables = TB_FALSE;
+        self.cycles = self.cycles + 1;
+    }
+
+    /// Finalizes the instruction bus trace into the post-instruction `AbsState`.
+    pub fn finish(mut self, st: &AbsState, next_regs: AbsRegs) -> AbsState
+        requires small_cycles { self.cycles < 16 }
+        requires valid_oe { self.prev_oe ≤ 2 }
+        ensures sem { result ≡ specs.abs_bus_finish self st.now next_regs }
+    {
+        self.release_oe(0);
+        let pc_io = if next_regs.pc_known {
+            tb_of_bool(next_regs.pc >= 0x4000 && next_regs.pc < 0x4020)
+        } else {
+            TB_ANY
+        };
+        let dmc_final = tb_or(self.dmc_active, pc_io);
+        let shift0 = if dmc_final == TB_FALSE { self.shift0 } else { AbsByte::unknown() };
+        let shift1 = if dmc_final == TB_FALSE { self.shift1 } else { AbsByte::unknown() };
+        let inhibit_final = tb_and(
+            tb_not(st.nmi_pending),
+            tb_and(
+                tb_not(st.nmi_enabled),
+                tb_and(tb_not(self.ctrl_before_last), self.last_enables),
+            ),
+        );
+        let elapsed = self.cycles + if self.has_oam_dma { 514 } else { 0 };
+        let min_until = if dmc_final == TB_FALSE {
+            st.min_until_tick.saturating_sub(elapsed)
+        } else {
+            0
+        };
+        AbsState {
+            regs: next_regs,
+            ram_val: self.ram_val,
+            ram_mask: self.ram_mask,
+            nmi_enabled: self.nmi_enabled,
+            vblank: self.vblank,
+            nmi_pending: self.nmi_pending,
+            nmi_inhibit: inhibit_final,
+            strobe: self.strobe,
+            shift0,
+            shift1,
+            dmc_active: dmc_final,
+            min_until_tick: min_until,
+        }
+    }
+
+    /// Finalizes after 1 or 2 reads at arbitrary (unknown) 16-bit addresses.
+    pub fn finish_after_any_reads(
+        mut self,
+        st: &AbsState,
+        next_regs: AbsRegs,
+        max_extra: u32,
+    ) -> AbsState
+        requires small_cycles { self.cycles + max_extra < 16 }
+        requires valid_oe { self.prev_oe ≡ 0 }
+        ensures sem { result ≡ specs.abs_bus_finish_any self st.now next_regs max_extra }
+    {
+        self.vblank = if self.vblank == TB_FALSE { TB_FALSE } else { TB_ANY };
+        self.shift0 = AbsByte::unknown();
+        self.shift1 = AbsByte::unknown();
+        self.did_latch = false;
+        self.ctrl_before_last = tb_or(self.ctrl_before_last, self.last_is_ctrl);
+        self.last_is_ctrl = TB_FALSE;
+        self.last_enables = TB_FALSE;
+        self.cycles = self.cycles + max_extra;
+        self.finish(st, next_regs)
+    }
+}

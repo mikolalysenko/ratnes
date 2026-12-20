@@ -1,0 +1,164 @@
+-- Lemmas connecting `oracle_mem` to `MemAgrees` and `BusAcc` folds to
+-- `apply_trace`, `last_enables_nmi`, and `cycles_instr`.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, decode_official
+from Rattle.lift.specs.Interp use
+    acc_to_spec, bus_acc_finish, bus_acc_fold, bus_acc_init, bus_acc_read,
+    bus_acc_step, bus_acc_write, exec_and_trace, init_trace_acc, oracle_mem,
+    ports_from_spec, ports_to_spec
+from Rattle.lift.specs.Machine use
+    LState, MemAgrees, Pads, PadsValid, StepInstr,
+    apply_bus_op, apply_trace, cpu_cycles_instr, cpu_exec_instr_regs,
+    cpu_trace_instr, finish_instr_state, is_joy0, is_joy1, is_ppu_ctrl,
+    is_prg_addr, is_ram_addr, joy_port_exact, last_enables_nmi, port_shift_val,
+    prg_read, ram_read
+from Rattle.lift.types use bus-BusAcc as RtBusAcc, state-Oracle as RtOracle
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-le_right, bit_and_assoc, bit_and-zero,
+    bit_or-lt-two-pow, bit_or-zero, digit_laws, eq_of_test_bit-eq, zero-bit_and,
+    zero-bit_or
+from native.List use get_elem?-eq-get_or, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Bitwise laws for controller port values `(joy & 0xE0) | (shift & 1)` and `joy & 0xE1`.
+pub joy_masked_30 : (j s : ℕ)
+  → bit_and (bit_or (bit_and j 224) (bit_and s 1)) 30 ≡ 0
+joy_masked_30 j s =
+  let h1 : bit_and 224 30 ≡ 0 = refl in
+  let h2 : bit_and 1 30 ≡ 0 = refl in
+  bit_and-bit_or_distrib_right (bit_and j 224) (bit_and s 1) 30
+  ∙ ap (λ x. bit_or x (bit_and (bit_and s 1) 30)) (bit_and_assoc j 224 30 ∙ ap (λ m. bit_and j m) h1 ∙ bit_and-zero j)
+  ∙ zero-bit_or (bit_and (bit_and s 1) 30)
+  ∙ bit_and_assoc s 1 30 ∙ ap (λ m. bit_and s m) h2 ∙ bit_and-zero s
+
+pub joy_masked_31 : (j s : ℕ)
+  → bit_and (bit_or (bit_and j 224) (bit_and s 1)) 31 ≡ bit_and s 1
+joy_masked_31 j s =
+  let h1 : bit_and 224 31 ≡ 0 = refl in
+  let h2 : bit_and 1 31 ≡ 1 = refl in
+  bit_and-bit_or_distrib_right (bit_and j 224) (bit_and s 1) 31
+  ∙ ap (λ x. bit_or x (bit_and (bit_and s 1) 31)) (bit_and_assoc j 224 31 ∙ ap (λ m. bit_and j m) h1 ∙ bit_and-zero j)
+  ∙ zero-bit_or (bit_and (bit_and s 1) 31)
+  ∙ bit_and_assoc s 1 31 ∙ ap (λ m. bit_and s m) h2
+
+pub joy_fallback_30 : (j : ℕ) → bit_and (bit_and j 225) 30 ≡ 0
+joy_fallback_30 j =
+  let h : bit_and 225 30 ≡ 0 = refl in
+  bit_and_assoc j 225 30 ∙ ap (λ m. bit_and j m) h ∙ bit_and-zero j
+
+pub joy_val_lt256 : (j s : ℕ) → bit_or (bit_and j 224) (bit_and s 1) < 256
+joy_val_lt256 j s =
+  bit_or-lt-two-pow 8 (bit_and j 224) (bit_and s 1)
+    (omega (bit_and-le_right j 224))
+    (omega (bit_and-le_right s 1))
+
+pub joy_fallback_lt256 : (j : ℕ) → bit_and j 225 < 256
+joy_fallback_lt256 j = omega (bit_and-le_right j 225)
+
+-- `oracle_mem` unconditionally satisfies `MemAgrees` whenever `prg`, `ram`, and
+-- `oracle.bus` hold valid bytes (< 256).
+pub oracle_mem_agrees :
+  (prg : List ℕ) (st : LState) (pads : Pads) (oracle : RtOracle)
+  → 0 < length prg
+  → ((i : ℕ) → i < length prg → get_or prg i 0 < 256)
+  → ((i : ℕ) → i < length st.ram → get_or st.ram i 0 < 256)
+  → ((i : ℕ) → i < length oracle.bus → get_or oracle.bus i 0 < 256)
+  → length st.ram ≡ 2048
+  → length oracle.bus ≡ 8
+  → MemAgrees prg st pads (oracle_mem prg st pads oracle)
+oracle_mem_agrees prg st pads oracle hprg_ne hprg_b hram_b hbus_b hram_len hbus_len a ha =
+  let hram_lt : ram_read st.ram a < 256 = hram_b (a % 2048) (omega hram_len) in
+  let hprg_lt : prg_read prg a < 256 = hprg_b ((a - 32768) % length prg) (omega hprg_ne) in
+  let hbus_lt : get_or oracle.bus (bit_and a 7) 0 < 256 =
+    hbus_b (bit_and a 7) (omega (hbus_len, bit_and-le_right a 7)) in
+  let hj0_lt : bit_or (bit_and oracle.joy0 224) (bit_and (port_shift_val st.ports 0 pads) 1) < 256 =
+    joy_val_lt256 oracle.joy0 (port_shift_val st.ports 0 pads) in
+  let hj1_lt : bit_or (bit_and oracle.joy1 224) (bit_and (port_shift_val st.ports 1 pads) 1) < 256 =
+    joy_val_lt256 oracle.joy1 (port_shift_val st.ports 1 pads) in
+  let hf0_lt : bit_and oracle.joy0 225 < 256 = joy_fallback_lt256 oracle.joy0 in
+  let hf1_lt : bit_and oracle.joy1 225 < 256 = joy_fallback_lt256 oracle.joy1 in
+  ( grind_qf (hram_lt, hprg_lt, hbus_lt, hj0_lt, hj1_lt, hf0_lt, hf1_lt)
+  , λ h. grind_qf h
+  , λ h. grind_qf h
+  , λ h.
+      ( grind_qf (h, joy_masked_30 oracle.joy0 (port_shift_val st.ports 0 pads), joy_fallback_30 oracle.joy0)
+      , λ hex. grind_qf (h, hex, joy_masked_31 oracle.joy0 (port_shift_val st.ports 0 pads))
+      )
+  , λ h.
+      ( grind_qf (h, joy_masked_30 oracle.joy1 (port_shift_val st.ports 1 pads), joy_fallback_30 oracle.joy1)
+      , λ hex. grind_qf (h, hex, joy_masked_31 oracle.joy1 (port_shift_val st.ports 1 pads))
+      )
+  )
+
+-- `BusAcc` incremental step agrees with `apply_bus_op`, `length`, and `last_enables_nmi`.
+
+pub bus_acc_step_spec : (pads : Pads) (acc : RtBusAcc) (op : BusOp)
+  → acc_to_spec (bus_acc_step pads acc op) ≡ apply_bus_op pads (acc_to_spec acc) op
+bus_acc_step_spec _ _ (Read _) = refl
+bus_acc_step_spec _ _ (Write _ _) = refl
+
+pub bus_acc_fold_spec : (pads : Pads) (acc : RtBusAcc) (ops : List BusOp)
+  → acc_to_spec (bus_acc_fold pads acc ops) ≡ apply_trace pads (acc_to_spec acc) ops
+bus_acc_fold_spec _ _ [] = refl
+bus_acc_fold_spec pads acc (op ∷ rest) =
+  bus_acc_fold_spec pads (bus_acc_step pads acc op) rest
+  ∙ ap (λ x. apply_trace pads x rest) (bus_acc_step_spec pads acc op)
+
+pub bus_acc_fold_cycles : (pads : Pads) (acc : RtBusAcc) (ops : List BusOp)
+  → (bus_acc_fold pads acc ops).cycles ≡ acc.cycles + length ops
+bus_acc_fold_cycles _ _ [] = omega
+bus_acc_fold_cycles pads acc (Read addr ∷ rest) =
+  omega (bus_acc_fold_cycles pads (bus_acc_read acc addr pads) rest)
+bus_acc_fold_cycles pads acc (Write addr val ∷ rest) =
+  omega (bus_acc_fold_cycles pads (bus_acc_write acc addr val pads) rest)
+
+abbrev en_expected : Bool → Bool → Bool → List BusOp → Bool
+en_expected cbl _ le [] = not cbl && le
+en_expected cbl lic _ (op ∷ rest) = cond (cbl || lic) false (last_enables_nmi (op ∷ rest))
+
+bus_acc_fold_en_gen : (pads : Pads) (acc : RtBusAcc) (ops : List BusOp)
+  → let fin = bus_acc_fold pads acc ops in
+    (not fin.ctrl_before_last && fin.last_enables)
+    ≡ en_expected acc.ctrl_before_last acc.last_is_ctrl acc.last_enables ops
+bus_acc_fold_en_gen _ _ [] = refl
+bus_acc_fold_en_gen pads acc (Read addr ∷ []) =
+  let ih = bus_acc_fold_en_gen pads (bus_acc_read acc addr pads) [] in
+  grind_qf ih
+bus_acc_fold_en_gen pads acc (Read addr ∷ op2 ∷ rest) =
+  let ih = bus_acc_fold_en_gen pads (bus_acc_read acc addr pads) (op2 ∷ rest) in
+  grind_qf ih
+bus_acc_fold_en_gen pads acc (Write addr val ∷ []) =
+  let ih = bus_acc_fold_en_gen pads (bus_acc_write acc addr val pads) [] in
+  grind_qf ih
+bus_acc_fold_en_gen pads acc (Write addr val ∷ op2 ∷ rest) =
+  let ih = bus_acc_fold_en_gen pads (bus_acc_write acc addr val pads) (op2 ∷ rest) in
+  grind_qf ih
+
+pub bus_acc_fold_last_enables : (st : LState) (pads : Pads) (ops : List BusOp)
+  → let fin = bus_acc_fold pads (bus_acc_init st) ops in
+    (not fin.ctrl_before_last && fin.last_enables) ≡ last_enables_nmi ops
+bus_acc_fold_last_enables _ _ [] = refl
+bus_acc_fold_last_enables st pads (op ∷ rest) =
+  bus_acc_fold_en_gen pads (bus_acc_init st) (op ∷ rest)
+
+-- Combining `bus_acc_finish` with `bus_acc_fold` yields `finish_instr_state` identically.
+pub bus_acc_finish_eq_finish_instr :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (oracle : RtOracle)
+  → bus_acc_finish
+      (bus_acc_fold pads (bus_acc_init st) (cpu_trace_instr st.regs m instr))
+      st
+      (cpu_exec_instr_regs st.regs m instr)
+      pads
+      oracle
+    ≡ finish_instr_state st pads m instr oracle.dmc_shift0 oracle.dmc_shift1
+bus_acc_finish_eq_finish_instr st pads m instr oracle =
+  let ops = cpu_trace_instr st.regs m instr in
+  let hspec = bus_acc_fold_spec pads (bus_acc_init st) ops in
+  let hcyc = bus_acc_fold_cycles pads (bus_acc_init st) ops in
+  let hen = bus_acc_fold_last_enables st pads ops in
+  grind_qf (hspec, hcyc, hen)

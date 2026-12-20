@@ -6,12 +6,19 @@ the contents of RAM and every power-on choice are fixed by the time search begin
 The caller supplies the starting state. Nothing here asserts that the starting
 state is reachable from every power-on configuration.
 
-[`exact::solve`](../crates/exact/src/lib.rt) has three checked postconditions.
-The graph is structurally sufficient for the verdict (`checked`). Under a named
-connection to the NES, the verdict holds in the console model (`sound`).
-For a win the RAM returned by a fresh replay meets the goal and avoidance tests
-(`final_ram`). The proof covers the one-frame exhaustive path. It does not cover
-the CLI parser, movie loading or printing, `--beam` or `--hold K` for K > 1.
+[`exact::solve`](../crates/exact/src/lib.rt) has six postconditions.
+
+| Clause | What it establishes |
+|---|---|
+| `checked` | The graph has the required closure and, for a win, a legal labelled walk. |
+| `replayed` | The checker obtained the start and edge evidence described below. |
+| `sound` | Intermediate implication from a graph interpretation to the verdict. |
+| `console` | Intermediate implication from frame behavior and output independence to the verdict. |
+| `machine` | The checker supplies a cycle trace for each replayed frame. Given CPU clock agreement below, the verdict holds for `nes_cycle_hooks`. |
+| `final_ram` | For a win, a separate replay ends in RAM satisfying the goal and avoidance tests. |
+
+Only one-frame exhaustive search takes this path. The CLI parser, movie
+loading, printing, `--beam` and `--hold K` for K > 1 lie outside the proof.
 
 The [global speedrun statement](optimality.md) asks about all allowed power-on
 choices, arbitrary inputs on both controllers every CPU cycle, free waiting
@@ -61,15 +68,17 @@ moves. Neither a state cap nor failed replay is evidence of exhaustion.
 
 [`crates/search`](../crates/search/src/table.rt) keeps the data structures
 independent of the emulator. [`crates/exact`](../crates/exact/src/bfs.rt)
-depends on both `search` and `nes` and contains no IO. It stores only two
-layers of snapshots, one layer of keys, a predecessor tree and a graph.
+uses `search`, `nes` and the component codecs. It contains no IO. The
+producer stores two layers of snapshots, one layer of lookup keys,
+a predecessor tree and a graph.
 No ROM or snapshot is embedded in that graph. A row number denotes a node
 and the row records its depth. Edge `j` stores the actual pad byte in column
 `j` and one outcome, `Cut`, `Hit` or `Next(id)`.
 
 1. [`intern_with_hash`](../crates/search/src/table.rt) returns the index of
    the matching **whole key** in insertion order, including when a hash
-   collides. Its checked postcondition names the exact byte slice at the
+   collides. This producer uses the entire `Nes::save` as its key.
+   The checked postcondition names the exact byte slice at the
    returned index. A fresh index is the previous table length. A duplicate
    keeps the old entries and arena. The producer checks fresh slot and row
    numbering and records a duplicate's existing target. For each successful
@@ -90,76 +99,155 @@ and the row records its depth. Edge `j` stores the actual pad byte in column
    is needed. [`Soundness.antt`](../crates/exact/proofs/Soundness.antt)
    excludes a shorter win by induction on the hypothetical input list,
    and constructs a winning execution along the stored walk.
-4. [`replay`](../crates/exact/src/check.rt) executes that list on the
+4. [`review`](../crates/exact/src/audit.rt) starts a separate pass with
+   the root. For **each recorded edge**, it copies a representative,
+   calls `run_frame` on the labelled move and classifies the resulting RAM.
+   A `Cut` requires an avoided state, a `Hit` a winning state and a `Next`
+   a live state equal to the target. The first reference to a new node
+   must use the next available number. The checker keeps its own copy of
+   that endpoint. It accepts no producer save, representative, table
+   or hash as evidence.
+5. [`replay`](../crates/exact/src/check.rt) executes the winning list on the
    original console without restoring a snapshot, merging keys or using
    the graph. It rejects an avoided prefix, an earlier win and a final
-   non-win. [`Solve.antt`](../crates/exact/proofs/Solve.antt) proves this
-   extra check can only withdraw a claim. The final RAM check alone
-   cannot prove that the emulator performed the correct transitions.
+   non-win. [`Solve.antt`](../crates/exact/proofs/Solve.antt) combines the
+   checks. Any failed check can only withdraw a claim.
 
-The checker proves a **one-way** property. An inefficient producer may give up.
-It need not enumerate states in a particular order or reach the cap to make
-the theorem true. Failing the checks always leaves the question open.
+The producer has no obligation to finish. It may stop or use a different
+search order. To get a verdict it must still submit a graph accepted by
+all the checks. An all-`Cut` graph can be closed, but will be rejected
+when the checker replays a move that is actually admissible.
 
-## The remaining console obligation
+### How a checked edge is tied to a frame
 
-The full type of [`Sound`](../crates/exact/specs/Console.antt) is a universal
-statement over the console's `CycleHooks h`. Its single named hypothesis is
-`ConsoleBridge h q root rows`. It contains real obligations. Passing a graph
-to `certify` does **not** establish them. A graph that labels every edge
-`Cut` can be structurally closed even if none of the corresponding states
-is avoided.
+[`Audit.antt`](../crates/exact/specs/Audit.antt) defines the evidence.
+A slot retains a logical stamp containing its representative, with
+the immutable ROM buffers removed. At runtime it holds one console
+until its row finishes, then releases it. The slot invariant requires
+its first element, when present, to agree with the stamp. Each frame
+call records its source, input, destination and both output buffers.
+Its `played` field carries the starting counter range and the public
+`Nes::run_frame` execution proof. `seal` lifts this invariant of every
+call in the slice to the book, even after failed reviews.
+`Seen` keeps those values in the logic without copying them into the
+runtime graph.
 
-* `key` describes the full encoding and the domain of valid states. `Same`
-  requires two valid states with identical cartridge ROMs and equal key
-  **bytes**. No hash is part of this relation.
-* `laws.ram` makes the 2 KiB observations equal. `laws.sync` says that from
-  any two such states, one `cycle_spec` step on the same permitted input
-  gives another related pair. They must agree on whether that step changes
-  the vblank count, even starting with different outputs. The numeric
-  counter values need not be equal.
-* `node` interprets a row number as a representative console. `initial`
-  relates row zero to the specified start.
-* `observed` must account for **every stored edge**. Starting at its
-  representative, the recorded pad must yield a concrete first-vblank
-  execution. The endpoint must be avoided for `Cut`, winning for `Hit`, or
-  live and related to the target representative for `Next`. Coverage,
-  absence of shorter wins and a path to a goal are all derived.
+[`copies.rt`](../crates/exact/src/copies.rt) strips the PRG, CHR and
+trainer vectors. It replaces the image with the root's image before
+executing a frame. The public ROM preservation postcondition of
+`run_frame` and [`Structural.restore`](../crates/exact/proofs/Structural.antt)
+justify this even when the cartridge has RAM. Mapper state and cartridge
+RAM always stay with the representative.
 
-[`Frames.antt`](../crates/exact/proofs/Frames.antt) lifts synchronization
-of individual cycles to complete frames by induction, including the first
-stopping event. From a representative's frame it constructs a matching
-frame from the equivalent state. Conversely, any two completed frames
-from equivalent starts agree on the resulting key. This is why sharing
-a row is safe under these hypotheses.
+[`compare.rt`](../crates/exact/src/compare.rt) tests the fields of the
+two packed states. A successful comparison must imply logical identity.
+The derived `PartialEq` supplies no such postcondition. For the CPU,
+PPU and APU the checker compares the encodings whose decoders have
+proved round trips. It matches the region arguments before relying on
+a decoder. The CPU decoder restricts the status register, so the
+checker compares the status separately and normalizes it in **both**
+local copies. Board registers, cartridge memory, DMA, ports, counters,
+buses and RAM are compared directly. A table collision, a bug in the
+whole-console codec or an incorrect merge proposed by the producer
+cannot substitute for this check.
 
-### What would discharge it?
+[`AuditProof.antt`](../crates/exact/proofs/AuditProof.antt) and
+[`AuditFacts.antt`](../crates/exact/proofs/AuditFacts.antt) track which
+rows and columns have been checked. Appending a slot or releasing
+its buffer preserves all earlier stamps. Each accepted edge has a source
+lookup, a frame call using the restored representative and actual pad,
+and a checked destination. The loop invariant keeps those facts true
+after a row's buffer has been released.
 
-1. Connect the executable `Nes::cycle` to the actual `CycleHooks.step_core`,
-   including output independence. The [console specification](../crates/nes/specs/MemoryMap.antt)
-   uses mathematical counters. The executable increments `u64` counters
-   with wrap. Prove agreement on changes of vblank count, including rollover,
-   and on all state that influences the next cycle. Absolute unbounded and
-   wrapped counts cannot be assumed equal forever.
-2. Give `Nes::run_frame` the first-change execution contract. Its current
-   public functional postcondition in this checkout only preserves the ROM.
-   Transfer totality and the stopping rule across that correspondence.
-3. Connect `Nes::key` to the composite encoding and prove section framing
-   and byte decoding recover the live fields. The APU, CPU and cartridge
-   codec results alone leave the PPU and console composition to do.
-   Prove that the [omitted fields](savestate-format.md#fields-in-save-but-omitted-from-key)
-   do not affect RAM, event timing or future keys. This includes the old PPU
-   counters, `ports.polled` and the power-on copies of OAM and palette.
-4. Prove the save/restore round trip for the fixed ROM, then carry through
-   the producer a correspondence between snapshots, table indices, row
-   numbers and the actual source and destination of each edge. The index
-   and `Tagged` postconditions are local. The link from `work.key` to the
-   post-step console, the contents of each snapshot and preservation of
-   that correspondence across iterations are still needed for `observed`.
+## From executed frames to the console model
 
-These are model and implementation obligations even on a fully checked
-build. Matching another emulator, passing hardware tests or replaying one
-witness cannot establish them for all reachable states.
+[`ConsoleSound`](../crates/exact/specs/Interface.antt) quantifies over
+`CycleHooks h` and `ConsoleBridge h q.moves root book`. This record has
+no rows, outcomes, targets, goals, avoid rules or producer invariants.
+Here `book` is the checker's logical record of its own calls.
+
+* `blind` requires that one cycle from the **same core state** and
+  the same allowed move gives the same next core and vblank increment
+  regardless of the previous output buffer.
+* `frames` requires a first-vblank execution on each recorded frame's
+  arguments with the resulting core state. The mathematical specification
+  counts in unbounded naturals and the executable wraps its `u64` counters.
+  Equating the absolute counters would fail at rollover.
+
+[`Structural.laws`](../crates/exact/proofs/Structural.antt) proves
+the single-cycle law for `core_of` from `blind`. This projection keeps
+every field except the four top-level counters. `cycle_spec` never
+passes these counters to the next core step. Adding equal increments
+changes both mathematical vblank counts or neither. The projection
+still includes both PPU counters, `ports.polled`, the power-on copies of
+OAM and palette and the entire cartridge image. At an executable merge
+the checker compares even the four top-level counters.
+
+[`Interpret.bridge`](../crates/exact/proofs/Interpret.antt) **derives**
+`GraphBridge.initial` and `GraphBridge.observed` from these two obligations
+and `replayed`. It obtains a representative from its stamp, connects the
+actual source to that representative and transfers the observed RAM
+and destination to the mathematical endpoint. Applying `sound` proves
+`console`. [`Frames.antt`](../crates/exact/proofs/Frames.antt) lifts the
+synchronization of cycles to complete frames, including the first
+stopping event. It constructs a matching run from a related state and
+proves that any such run agrees on the resulting core.
+
+### What is proved about the executable?
+
+[`Executed`](../crates/exact/specs/Executable.antt) requires a witness of
+[`RunFrameExec`](../crates/nes/specs/NesCycle.antt) for **every** call
+before it quantifies over a CPU model. A witness contains a positive
+number of individual cycles with the same input. Each intermediate
+vblank count equals the starting count. The terminal count differs.
+`Seen::of` alone cannot prove this. The proof of the `played` field
+uses `Nes::run_frame`'s `exec_sem` clause.
+
+[`Executable.walk`](../crates/exact/proofs/Executable.antt) inducts on
+that concrete witness. [`Wrap.sync`](../crates/exact/proofs/Wrap.antt)
+relates each physical change of a bounded counter to an unbounded
+counter increment, including the step from `2^64 - 1` to zero. This
+gives a mathematical frame with the same final core and discharges
+`frames` for the checker. `Executed` uses the actual trace regardless
+of the graph the producer proposed. No path from the producer and no
+successful replay of a published movie is among its hypotheses.
+
+[`ClockReceipt`](../crates/exact/proofs/ClockReceipt.antt) discharges
+two more conditions with the public
+[console proofs](../crates/nes/specs/Facts.antt).
+
+* `independent` proves `Blind` for the console hooks. Prior video and
+  audio output cannot change the next core or either frame increment.
+* `link` proves `Connect` from `nes_cycle_post_to_step_core`. Given
+  matching CPU calls, the core, output and wrapped increment all
+  agree with the specification. No additional frame law is needed.
+
+**The remaining condition is CPU clock agreement.** For arbitrary
+`CpuHooks`, `Follows` requires agreement of the pins, write direction
+and CPU result on the recorded steps. The stronger specialization
+`machine clock` chooses the pins from `cpu_pins_exact`, including
+the data on reads. The write direction is already part of
+`nes_cycle_post`. This leaves `Clocked`. On every step in the
+checker traces, the next CPU must equal the result of the same
+deterministic `clock` on that step's pre-clock CPU, data and lines.
+
+The receipt proof is available unconditionally. The implication
+works on **any** receipt for the same frame calls, so one can use
+the actual CPU traces without having to prove that every logical
+witness is the same. The current CPU contract alone need not determine
+a unique full CPU state. Nothing here asserts that each arbitrary
+choice of `clock` meets this condition.
+
+The theorem concerns this model of the console. Agreement with the
+physical console, the reachability of a chosen root, movie parsing and
+the interpretation of an arbitrary game goal are separate questions.
+
+[`Example.antt`](../crates/exact/proofs/Example.antt) checks that the
+intermediate `console` theorem can be used both ways. A one-cycle
+model puts the first controller byte in RAM. One query is exhausted
+and another finds a one-step win. Both include a concrete bridge,
+row and evidence book. These are checks on the proof interface.
+They make no claim about `Nes::run_frame`.
 
 ## Controller timing
 
@@ -170,14 +258,29 @@ falls, reads see the latched serial data. [Controller reading](https://www.nesde
 and [DMA](https://www.nesdev.org/wiki/DMA) matter even when there is no explicit
 controller instruction. A stall or a DMA access can expose a port.
 
-The common hypothesis [`Wiring h`](../crates/exact/specs/Sampling.antt) says that
-the cycle factors through a physical bus request, the specified port action,
-the release of the /OE lines and the GET/PUT tick. The request is determined
-by the rest of the console. Completion receives that state and the returned
-bit. Raw pad values and hidden port registers cannot reach any other part of
-the console by a second path. The two-port results also require `Lines w`.
-Each effective read must assert the corresponding /OE mask, 1 or 2. The
-executable bus arbitrator still needs a proof of those facts.
+[`Wiring.console` and `Wiring.lines`](../crates/exact/proofs/Wiring.antt)
+establish [`Wiring h`](../crates/exact/specs/Sampling.antt) and `Lines` for
+`h = nes_cycle_hooks ch`, for **every** choice of CPU functions `ch`.
+The bus owner, access and GET/PUT phase depend only on the rest of the
+console. [`BusPort`](../crates/exact/proofs/BusPort.antt) handles a CPU
+transfer, a repeated halt read, OAM writes, and OAM or DMC reads. In the
+model a DMA read can reach the ports when the CPU address is in
+`$4000..$401F` and the low five bits of the DMA address select `$16` or
+`$17`. Each effective read asserts the corresponding /OE mask, 1 or 2.
+
+The proof replaces both shift bytes by the single bit returned by the
+access, with OUT0 low and both pads released. The same bus arbitration
+and the rest of the cycle now give the same result **outside the ports**,
+including the output. For the ports themselves the proof uses the real
+access, `ports_finish_bus` and `ports_tick`. Thus raw pad values and
+hidden port registers have no second path to the rest of the machine.
+
+The guard `Valid` requires two bytes. `PortsValid` requires two shift
+bytes and an /OE mask at most 3. The request must return a mask in the
+same range. [`valid-exchange`](../crates/exact/proofs/PortBounds.antt)
+derives preservation through access, release and tick from the port
+equations. Each simulation requires valid ports initially and carries
+the bounds for both executions, including the zero-input probe.
 
 ### From cycle inputs to the existing controller-1 search
 
@@ -196,9 +299,12 @@ there must be a byte in the query's alphabet satisfying all of the following.
 construct a frame-held replay with the same RAM and vblank count at each
 boundary. The relation also handles a latch spanning a frame boundary.
 `sampled-lower-bound` transfers an exhausted verdict to all such traces of
-at most the queried length under `ConsoleBridge` and `Wiring`. This is a
-bound from a fixed root. It does not preserve the first held Start. The
+at most the queried length under `ConsoleBridge` and `Wiring`. For the
+NES cycle use `Wiring.console ch` for the latter. This is a bound from
+a fixed root. It does not preserve the first held Start. The
 no-read condition on port 2 already fails in the measured movie below.
+`LegalRead` and `CycleWin` are program hypotheses. Nothing in the
+checker establishes them for arbitrary executions.
 
 ### An exact alphabet for arbitrary changes on both pads
 
@@ -207,44 +313,63 @@ for future cycle-level searches. It allows all 256 bytes on each pad, including
 opposite directions. It makes **no** one-poll assumption. Use the current
 external strobe. If it is high, run a trial cycle on a copy with both pads
 released. Read the resulting strobe and /OE from that copy. Choose the branch
-on the original state, using a separate bit for whether either pad has ever
-held Start. Never advance the original for the trial.
+on the original state. Never advance the original for the trial.
 
-| Observation of new inputs in this cycle | Before first Start | Once started |
+Maintain two bits `seen` recording whether each pad has ever held Start.
+Set `both = seen[0] && seen[1]`. This is distinct from the speedrun clock,
+which runs once **either** bit is true.
+
+| Observation of new inputs in this cycle | At least one pad has never held Start | Both have held Start |
 |---|---:|---:|
-| OUT0 was low, or remained high with no read | 2 | 1 |
-| OUT0 remains high and one port is read | 4 | 2 |
+| OUT0 was low, or remained high with no read | 4 | 1 |
+| OUT0 remains high and one port is read | 8 | 2 |
 | OUT0 falls, even during a read | 65,536 | 65,536 |
 
 A nonstandard active /OE mask while OUT0 stays high conservatively keeps the
-entire pair. A silent cycle can always represent the first held Start with
-a single pulse. A high read can use a pulse on the **other** pad while
-preserving the observed A bit. A falling edge can carry the entire pair.
+entire pair. A silent cycle needs at most two independent Start bits.
+A high-strobe read needs one additional A bit on the selected port.
+A and Start occupy different bits, so both can be pressed on **that same
+pad**. For example, a Start-only pulse on controller 1 during a high
+read of that port maps to `(8, 0)`. A simultaneous Start on both with
+controller 1 holding A maps to `(9, 8)`. A falling edge keeps both bytes.
 
-For a sample mode `m` and clock bit `b`, enumerate `0..count(m,b)`.
-Cast each index to `u16` **after** choosing it. The count itself is `u32`.
-`input(m,b,j)` decodes the representative and `started` updates the bit.
-For a given source pair `x`, `index(m,b,x)` selects an in-range representative
-preserving the observation and the clock bit. The executable contracts refer
-to the same functions as the proof.
+For sample mode `m`, enumerate `0..count(m,both)`. Cast each index to
+`u16` **after** choosing it. The count itself is `u32`.
+`input(m,both,j)` decodes a representative. Update `seen` with `track`.
+For an original pair `x`, `index(m,both,x)` selects an in-range representative
+preserving the observation and the updated bits. The executable contracts
+refer to the same functions as [the proof](../crates/exact/proofs/Choices.antt).
 
 [`exact-reduction`](../crates/exact/proofs/Normalize.antt) gives an equivalence.
-For **any predicate on the entire history** of RAM, vblank count and the
-ever-held Start bit, including the initial sample and every CPU cycle,
+For **any predicate on the entire history** of RAM, vblank count and both
+ever-held Start bits, including the initial sample and every CPU cycle,
 a legal input trace satisfies it if and only if a legal trace over the
 reduced choices does. The reverse inclusion holds because the generated
 choices are ordinary inputs. In the forward direction
 [`simulate`](../crates/exact/proofs/TwoPorts.antt) preserves equality of the
 rest of the machine and both port shift registers whenever OUT0 is low.
 While high those registers may differ, since a high read reloads them and
-a falling edge overwrites them. This is also why a trial run can choose
+a falling edge overwrites them. This is also why a trial can choose
 the correct alphabet without knowing the source buttons.
+`Wiring.reduction` specializes the equivalence to the NES cycle.
+It needs valid initial ports and legal input bytes. It has no
+hypothesis about the number or spacing of the game's polls.
 
-Taking the first boundary with a true Start bit and the first winning
-boundary from that log preserves the inclusive frame duration exactly.
-Any arbitrary waiting time before Start is allowed in a finite trace.
-This theorem removes irrelevant input choices. It does not bound the
-number of reachable states or limit how long the player can wait.
+[`FirstPress.preserved`](../crates/exact/proofs/FirstPress.antt) constructs
+**one** replay and compares three clocks on the original and replayed
+inputs. Select controller 1 (`press:T`), controller 2 or either
+(`press-any:T`). Each clock records the first held Start's zero-based
+cycle and frame if it occurs, and the number of charged frames at
+**every** prefix. A press on a frame's last cycle bills that frame.
+A victory before any Start costs zero. A first press in a still-open
+frame is recorded immediately and billed when the frame ends.
+`Wiring.starts` gives the result for the NES cycle. The result concerns
+first presses. Later releases and repetitions
+such as `press:T@2` can differ.
+
+Any finite waiting time before Start is allowed. This theorem removes
+irrelevant input choices. It places no limit on the number of reachable
+states or how long the player can wait.
 
 ### When one pair per frame suffices for a lower bound
 
@@ -255,7 +380,7 @@ there must be no high-strobe A sample. Reads of either pad while the
 external strobe is low are allowed, including reads of an earlier frame's
 latch. This condition needs to hold on the source traces to be covered.
 
-Under `Wiring` and `Lines`, [`hold`](../crates/exact/proofs/Held.antt)
+With the port equations proved, [`hold`](../crates/exact/proofs/Held.antt)
 chooses the pair at that latch or two released pads if there is none.
 Holding it for the frame preserves the exact frame lengths and the RAM at
 every boundary, including the root. A selected Start was held at some
@@ -267,7 +392,12 @@ the first one with either Start held, inclusive.
 winners to every such source trace, for any test of the boundary RAM log.
 The hypothesis must cover a win without Start as a zero-cost win. A game
 proof can instead exclude such wins. This is separate from the one-pad CLI.
-No proof here asserts that all runs of any given game poll this way.
+`Wiring.held` instantiates the port hypotheses for the NES cycle.
+Neither `Single` nor `Runs` is checked for the game. The
+[whole-game route](optimality.md) uses the lifted machine. Restrictions
+on reachable behavior used there must follow from its simulation and
+checked certificate obligations. A pattern seen in a movie or a
+successful eight-move search cannot supply these hypotheses.
 
 ### A measurement on the published movie
 
@@ -281,7 +411,8 @@ Of 17,865,923 CPU cycles, 593 latched the two pads and none required a
 high-strobe A choice. On each of 593 frames the program latched once and
 read each pad eight times. Frames 0, 1, 2, 3, 5, 6 and 42 had neither
 latches nor reads. The first held Start was on frame 40. Frame 41 polled
-normally. Both executions agreed on the clock bit on every cycle and on
+normally. Both executions agreed on each pad's ever-held Start bit and the joint
+clock on every cycle. They agreed on
 the whole console at every frame end, comparing shift registers only when
 OUT0 was low. These are measurements on one trace. They cannot justify a
 restriction on any other input.
@@ -304,16 +435,31 @@ The ordinary suite uses synthetic programs in
 [`test_search.py`](../tests/test_search.py). It compares small searches
 with enumeration, forces distinct keys to collide, rejects incomplete
 graphs and checks the output movie by replay. The driver also checks
-the input selector with all 65,536 pairs for both clock states and each
+the input selector with all 65,536 pairs for all four prior Start masks and each
 of the four sampling modes. A separate program exercises controller
 reads during high strobe and DMA. The commercial movie is optional.
 
-Two deliberate changes were tried separately, then reverted.
+The driver supplies a closed graph with invented avoided outcomes and
+one with the wrong target. Both must fail the independent replay. It
+checks 24 single-field changes, the six board variants and a run starting
+at `u64::MAX` for both sets of frame counters. That run crosses zero
+with different video and audio buffers and has to take the same number
+of CPU cycles as an ordinary run, with the same remaining state. It also
+checks both verdicts across wrap. Omitting the port's `polled` flag or
+skipping an existing target comparison fails the driver.
+
+The following proof changes were tried separately, then reverted.
+The tests involving a target key, a `Cut` or a removed call used the
+earlier byte-key replay pass.
 
 | Change | Result of `tools/prove.sh search-sound` |
 |---|---|
 | Accept a hash hit without comparing to the requested bytes | Three failures in [`TableFunctional.antt`](../crates/search/proofs/TableFunctional.antt). The collision test failed too. |
 | Weaken `NoWin` from lengths `≤ d` to `< d` | [`no-winning-prefix`](../crates/exact/proofs/Soundness.antt) and [`sampled-lower-bound`](../crates/exact/proofs/Sampling.antt) could no longer cover the endpoint. At depth zero the weaker statement says nothing about the root. |
+| Skip the target-key comparison for an existing node | `audit-destination` cannot establish `target`. The runtime driver also rejected the change. |
+| Permit any state on a `Cut` | [`Interpret`](../crates/exact/proofs/Interpret.antt) lacks evidence of an avoided state. |
+| Remove the frame call from the checker | `audit-run` cannot establish `observed`. |
+| Replace `nes.run_frame(input, out)` with a wrapping increment of `counters.vblanks` | The earlier summary (count changes, region and ROM preserved) still holds. `audit-run` fails `invariant_of-result` because the `played` proof is missing. |
 
 A weakened result can still be provable. The second rejection depends on
 downstream theorems independently demanding the inclusive conclusion.

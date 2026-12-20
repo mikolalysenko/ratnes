@@ -1,0 +1,97 @@
+-- The APU phase drives the end-of-cycle tick. DMA may re-arm
+-- during the APU update, but cannot consult the new pad state.
+-- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.apu.specs.Apu use apu_clock, apu_dmc_request, apu_irq, apu_levels
+from Rattle.cart.specs.Cart use cart_cpu_clock
+from Rattle.cpu.types use Lines
+from Rattle.exact.crate.proofs.Socket use cases, plug
+from Rattle.exact.specs.Sampling use State, replace
+from Rattle.nes.specs.Clock use cpu_div
+from Rattle.nes.specs.NesCycle use
+    CpuHooks, opt_is_none, opt_is_some, update_dmc_after_apu_spec
+from Rattle.nes.specs.Ports use ports_tick
+from Rattle.nes.types use Nes, Output, dma-BusOwner as Owner, ports-Ports as Ports
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, not, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl
+
+buffer : (v : Option ℕ) → (v ≡ None) ⊎ ((x : ℕ) × (v ≡ Some x))
+buffer None = inl refl
+buffer (Some x) = inr (x, refl)
+
+update : (n : Nes) (p : Ports) (b : Option ℕ) (has : Bool) (bits : ℕ) →
+    update_dmc_after_apu_spec (plug n p) b has bits
+        ≡ plug (update_dmc_after_apu_spec n b has bits) p
+update n p None has bits =
+    let d = n.dma in
+    let loss = has && opt_is_none n.apu.dmc.sample_buffer in
+    elim (buffer (apu_dmc_request n.apu)) [
+      inr fetch ↦ elim (cases (not (eqb d.dmc_after_load 3) || d.unexpected_dmc_reload)) [
+          inl enable ↦ rw (fetch.1, enable) refl
+        | inr suppress ↦ rw (fetch.1, suppress) refl
+        ]
+    | inl quiet ↦ elim (cases (loss && not (eqb d.dmc_disable_delay 0))) [
+          inl disable ↦ elim (cases (eqb d.dmc_disable_delay 1)) [
+              inl last ↦ rw (quiet, disable, last) refl
+            | inr delay ↦ rw (quiet, disable, delay) refl
+            ]
+        | inr running ↦ elim (cases loss) [
+              inl empty ↦ rw (quiet, running, empty) refl
+            | inr still ↦ rw (quiet, running, still) refl
+            ]
+        ]
+    ]
+update n p (Some x) has bits =
+    let flip = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+    elim (cases (flip && not n.dma.unexpected_dmc_reload)) [
+      inl reload ↦ elim (buffer (apu_dmc_request n.apu)) [
+          inl empty ↦ rw (reload, empty) refl
+        | inr fetch ↦ rw (fetch.1, reload) refl
+        ]
+    | inr wait ↦ rw wait refl
+    ]
+
+abbrev clock : Nes → List ℕ → Nes
+clock n xs = record n { ports = ports_tick n.ports n.apu.odd_cycle xs; apu = apu_clock n.apu }
+
+abbrev scheduled : Nes → List ℕ → Nes
+scheduled n xs = update_dmc_after_apu_spec (clock n xs)
+    (apu_dmc_request n.apu) (opt_is_some n.apu.dmc.sample_buffer) n.apu.dmc.bits_remaining
+
+abbrev latch : CpuHooks → Nes → Output → ℕ → Lines → Nes → State
+latch ch old o v l n =
+    let final = record n {
+        cpu = ch.clock n.cpu v l;
+        cart = cart_cpu_clock n.cart;
+        reset_held = false;
+        counters = record {
+            master = old.counters.master + cpu_div old.region;
+            cycles = old.counters.cycles + 1;
+            frames = old.counters.frames + (n.ppu.frame + 2 ^ 64 - old.ppu.frame) % 2 ^ 64;
+            vblanks = old.counters.vblanks + (n.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64
+        }
+    } in
+    (final, record o { audio = cond o.want_audio (o.audio ++ (apu_levels n.apu ∷ [])) o.audio })
+
+abbrev lines : Owner → Bool → Bool → Nes → Lines
+lines k nmi irq n =
+    let ready : Bool = elim k [ Owner.Cpu ↦ true | _ ↦ false ] in
+    record { irq = apu_irq n.apu || irq; nmi = nmi; rdy = ready; reset = false }
+
+abbrev pub last : CpuHooks → Nes → Owner → Output → ℕ → Bool → Bool → Nes → List ℕ → State
+last ch old k o v nmi irq n xs =
+    latch ch old o v (lines k nmi irq n) (scheduled n xs)
+
+pub moved : (ch : CpuHooks) (old : Nes) (k : Owner) (o : Output) (v : ℕ)
+    (nmi irq : Bool) (n : Nes) (p : Ports) (xs ys : List ℕ) →
+    last ch old k o v nmi irq (plug n p) xs
+        ≡ replace (last ch old k o v nmi irq n ys) (ports_tick p n.apu.odd_cycle xs)
+moved ch old k o v nmi irq n p xs ys =
+    let next = ports_tick p n.apu.odd_cycle xs in
+    let same = update (clock n ys) next (apu_dmc_request n.apu)
+        (opt_is_some n.apu.dmc.sample_buffer) n.apu.dmc.bits_remaining in
+    ap (latch ch old o v (lines k nmi irq n)) same

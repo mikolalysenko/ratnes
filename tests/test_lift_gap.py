@@ -226,10 +226,14 @@ class LiftGapSyntheticTest(unittest.TestCase):
         subprocess.check_call(
             [
                 "cc", *cflags,
+                "-I", os.path.join(ROOT, "tools", "lift", "abs"),
                 os.path.join(GAP_DIR, "lifted.c"),
                 os.path.join(GAP_DIR, "io.c"),
                 os.path.join(GAP_DIR, "phi.c"),
                 os.path.join(GAP_DIR, "phi_check.c"),
+                os.path.join(GAP_DIR, "members.c"),
+                os.path.join(ROOT, "tools", "lift", "abs", "rom.c"),
+                os.path.join(ROOT, "tools", "lift", "abs", "step.c"),
                 os.path.join(GAP_DIR, "main.c"),
                 *libs,
                 "-o", cls.bin_path,
@@ -573,6 +577,183 @@ class LiftGapSyntheticTest(unittest.TestCase):
         )
         self.assertIn("end_viols=0", out)
         self.assertIn("step_viols=0", out)
+
+    def test_members_hulls_fixpoint_roundtrip_and_abs_close(self):
+        # Coarse bit-masked potential on the synthetic ROM:
+        # Mode 3 -> END (0)
+        # Mode 2 -> END via bucketed position (shift=2 -> 4 px/step >= max +3/step, mask $FC)
+        # Mode 1 -> Mode 2 via exact grid-gated timer ($14, $11)
+        # Mode 0 -> Mode 1 (const 0)
+        psi_path = os.path.join(self.tmpdir, "synth_psi.phi")
+        with open(psi_path, "w") as f:
+            f.write(
+                "[machine]\n"
+                "end 0010 $FF 3\n"
+                "pos_px 0012 0013\n"
+                "grid 0011 5\n"
+                "dispatch 0010\n"
+                "\n"
+                "node Mode3\n"
+                "  when_eq 0010 3\n"
+                "  edge END const 0\n"
+                "\n"
+                "node Mode2\n"
+                "  when_eq 0010 2\n"
+                "  entry_px 0\n"
+                "  edge END pos_fwd 30 64 0 0 bucket 2\n"
+                "\n"
+                "node Mode1\n"
+                "  when_eq 0010 1\n"
+                "  entry_g 4\n"
+                "  edge Mode2 timer 0014 1 0 grid\n"
+                "\n"
+                "node Mode0\n"
+                "  when_eq 0010 0\n"
+                "  edge Mode2 const 7\n"
+            )
+
+        # 1) Verify bucketed phi-eval reports exact bitmask metadata and 0 violations
+        eval_out = subprocess.check_output(
+            [
+                self.bin_path, "phi-eval", self.rom_path,
+                "--phi", psi_path,
+                "--pad", self.pad_path,
+                "--start-bit", "0x08",
+            ],
+            text=True,
+        )
+        # pos=0 -> bucket 0, target=30 -> bucket 7 => 7 steps in Mode2 + 7 in Mode1 = 14
+        self.assertIn("phi_start=14", eval_out)
+        self.assertIn("end_viols=0", eval_out)
+        self.assertIn("step_viols=0", eval_out)
+        self.assertIn("bytes_read=5", eval_out)
+
+        # 2) Build sampled member hulls + concrete fixpoint widening
+        pads_dir = os.path.join(self.tmpdir, "pads_members")
+        os.makedirs(pads_dir, exist_ok=True)
+        shutil.copy(self.pad_path, os.path.join(pads_dir, "run.step.pad"))
+        members_path = os.path.join(self.tmpdir, "synth_members.txt")
+        graph_path = os.path.join(self.tmpdir, "synth_graph.txt")
+        mem_out = subprocess.check_output(
+            [
+                self.bin_path, "members", self.rom_path,
+                "--phi", psi_path,
+                "--pads", pads_dir,
+                "--out", members_path,
+                "--graph", graph_path,
+                "--seed-stride", "1",
+                "--all256", "25",
+                "--beam-starts", "5",
+                "--beam-width", "6",
+                "--beam-horizon", "6",
+                "--walks", "200",
+                "--walk-len", "32",
+            ],
+            text=True,
+        )
+        self.assertIn("constancy_viols=0", mem_out)
+        self.assertIn("step_viols=0", mem_out)
+        self.assertTrue(os.path.exists(members_path))
+        self.assertTrue(os.path.exists(graph_path))
+
+        # 3) Check plain-text RLFT-mapped format structure (header + members + graph)
+        with open(members_path) as f:
+            mlines = [ln.strip() for ln in f if ln.strip()]
+        self.assertEqual(mlines[0], "# rlft-members-v1")
+        self.assertTrue(any(ln.startswith("# goals ") for ln in mlines))
+        member_rows = [ln for ln in mlines if ln.startswith("id=")]
+        self.assertGreaterEqual(len(member_rows), 10)
+        # Every member row has registers + RAM addr:val:mask triples
+        for row in member_rows:
+            self.assertIn("kind=", row)
+            self.assertIn("pc=", row)
+            self.assertIn("ram=", row)
+
+        with open(graph_path) as f:
+            glines = [ln.strip() for ln in f if ln.strip()]
+        self.assertEqual(glines[0], "# rlft-graph-v1")
+        edge_rows = [ln for ln in glines if not ln.startswith("#")]
+        self.assertGreaterEqual(len(edge_rows), 10)
+
+        # 4) Round-trip members.txt into abs-close (sound known-bits NMI step).
+        # On the bucketed potential, non-key bits cause 0 giveup and 0 unsafe, while
+        # unsplit grid phase / bucket carry produce clean ESCAPE diagnostics.
+        esc_path = os.path.join(self.tmpdir, "synth_escapes.txt")
+        close_out = subprocess.check_output(
+            [
+                self.bin_path, "abs-close", self.rom_path,
+                "--members", members_path,
+                "--phi", psi_path,
+                "--threads", "2",
+                "--out-escapes", esc_path,
+            ],
+            text=True,
+        )
+        self.assertIn("ABS_CLOSE:", close_out)
+        self.assertIn("giveup=0", close_out)
+        self.assertIn("unsafe=0", close_out)
+        self.assertIn("ESCAPE_BYTES:", close_out)
+        self.assertTrue(os.path.exists(esc_path))
+
+        # 5) Route-only potential (psi_0 reading only mode byte $0010):
+        # Every mode branch is exact in the abstract step, so all non-zero members close 100%!
+        psi0_path = os.path.join(self.tmpdir, "synth_psi0.phi")
+        with open(psi0_path, "w") as f:
+            f.write(
+                "[machine]\n"
+                "end 0010 $FF 3\n"
+                "dispatch 0010\n"
+                "\n"
+                "node Mode3\n"
+                "  when_eq 0010 3\n"
+                "  edge END const 0\n"
+                "\n"
+                "node Mode2\n"
+                "  when_eq 0010 2\n"
+                "  edge Mode3 const 1\n"
+                "\n"
+                "node Mode1\n"
+                "  when_eq 0010 1\n"
+                "  edge Mode2 const 1\n"
+                "\n"
+                "node Mode0\n"
+                "  when_eq 0010 0\n"
+                "  edge Mode1 const 1\n"
+            )
+        m0_path = os.path.join(self.tmpdir, "synth_m0.txt")
+        m0_out = subprocess.check_output(
+            [
+                self.bin_path, "members", self.rom_path,
+                "--phi", psi0_path,
+                "--pads", pads_dir,
+                "--out", m0_path,
+                "--seed-stride", "1",
+                "--all256", "25",
+                "--beam-starts", "5",
+                "--beam-width", "6",
+                "--beam-horizon", "6",
+                "--walks", "200",
+                "--walk-len", "32",
+            ],
+            text=True,
+        )
+        self.assertIn("constancy_viols=0", m0_out)
+        self.assertIn("step_viols=0", m0_out)
+        close0_out = subprocess.check_output(
+            [
+                self.bin_path, "abs-close", self.rom_path,
+                "--members", m0_path,
+                "--phi", psi0_path,
+                "--widen-rounds", "4",
+                "--threads", "2",
+            ],
+            text=True,
+        )
+        self.assertIn("ABS_CLOSE:", close0_out)
+        self.assertIn("(100.0%)", close0_out)
+        self.assertIn("escape=0", close0_out)
+        self.assertIn("giveup=0", close0_out)
+        self.assertIn("unsafe=0", close0_out)
 
 
 if __name__ == "__main__":

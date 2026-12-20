@@ -1,0 +1,240 @@
+//! Instruction-level ALU, flag, register, and branch helpers for official 6502
+//! operations (Ricoh 2A03 binary mode, no BCD decimal mode).
+//!
+//! Reference: https://www.nesdev.org/wiki/Status_flags
+//! Reference: https://www.nesdev.org/obelisk-6502-guide/reference.html
+#![dialect(Rust)]
+
+use crate::decode;
+use crate::state::Regs;
+
+pub const FLAG_C: u8 = 0x01;
+pub const FLAG_Z: u8 = 0x02;
+pub const FLAG_I: u8 = 0x04;
+pub const FLAG_D: u8 = 0x08;
+pub const FLAG_B: u8 = 0x10;
+pub const FLAG_U: u8 = 0x20;
+pub const FLAG_V: u8 = 0x40;
+pub const FLAG_N: u8 = 0x80;
+
+pub fn norm_p(val: u8) -> u8
+    ensures sem { result ≡ specs.norm_p val }
+{
+    (val | FLAG_U) & !FLAG_B
+}
+
+pub fn with_flag(p: u8, flag: u8, on: bool) -> u8
+    ensures sem { result ≡ specs.with_flag p flag on }
+{
+    if on { p | flag } else { p & !flag }
+}
+
+pub fn set_nz(p: u8, val: u8) -> u8
+    ensures sem { result ≡ specs.set_nz_p p val }
+{
+    let p1 = with_flag(p, FLAG_Z, val == 0);
+    with_flag(p1, FLAG_N, (val & 0x80) != 0)
+}
+
+pub fn adc(mut r: Regs, val: u8) -> Regs
+    ensures sem {
+        specs.regs_to_spec result ≡ record (specs.regs_to_spec r) {
+            a = specs.adc_value r.a val (specs.flag_c r.p);
+            p = specs.adc_p r.p r.a val (specs.flag_c r.p);
+        }
+    }
+{
+    let carry: u16 = if (r.p & FLAG_C) != 0 { 1 } else { 0 };
+    let sum = (r.a as u16) + (val as u16) + carry;
+    let res = (sum & 0xFF) as u8;
+    let ov = (!(r.a ^ val) & (r.a ^ res) & 0x80) != 0;
+    let p1 = with_flag(r.p, FLAG_C, sum > 0xFF);
+    let p2 = with_flag(p1, FLAG_V, ov);
+    r.a = res;
+    r.p = set_nz(p2, res);
+    r
+}
+
+pub fn sbc(r: Regs, val: u8) -> Regs
+    ensures sem {
+        specs.regs_to_spec result ≡ record (specs.regs_to_spec r) {
+            a = specs.sbc_value r.a val (specs.flag_c r.p);
+            p = specs.sbc_p r.p r.a val (specs.flag_c r.p);
+        }
+    }
+{
+    adc(r, !val)
+}
+
+pub fn cmp_p(p: u8, reg: u8, val: u8) -> u8
+    ensures sem { result ≡ specs.cmp_p p reg val }
+{
+    let res = reg.wrapping_sub(val);
+    let p1 = with_flag(p, FLAG_C, reg >= val);
+    set_nz(p1, res)
+}
+
+pub fn asl_step(p: u8, val: u8) -> (u8, u8)
+    ensures sem { (result.0 ≡ specs.asl_p p val) × (result.1 ≡ specs.asl_value val) }
+{
+    let p1 = with_flag(p, FLAG_C, (val & 0x80) != 0);
+    let res = val.wrapping_shl(1);
+    (set_nz(p1, res), res)
+}
+
+pub fn lsr_step(p: u8, val: u8) -> (u8, u8)
+    ensures sem { (result.0 ≡ specs.lsr_p p val) × (result.1 ≡ specs.lsr_value val) }
+{
+    let p1 = with_flag(p, FLAG_C, (val & 0x01) != 0);
+    let res = val >> 1;
+    (set_nz(p1, res), res)
+}
+
+pub fn rol_step(p: u8, val: u8) -> (u8, u8)
+    ensures sem {
+        (result.0 ≡ specs.rol_p p val (specs.flag_c p))
+        × (result.1 ≡ specs.rol_value val (specs.flag_c p))
+    }
+{
+    let carry: u8 = if (p & FLAG_C) != 0 { 1 } else { 0 };
+    let p1 = with_flag(p, FLAG_C, (val & 0x80) != 0);
+    let res = val.wrapping_shl(1) | carry;
+    (set_nz(p1, res), res)
+}
+
+pub fn ror_step(p: u8, val: u8) -> (u8, u8)
+    ensures sem {
+        (result.0 ≡ specs.ror_p p val (specs.flag_c p))
+        × (result.1 ≡ specs.ror_value val (specs.flag_c p))
+    }
+{
+    let carry: u8 = if (p & FLAG_C) != 0 { 0x80 } else { 0 };
+    let p1 = with_flag(p, FLAG_C, (val & 0x01) != 0);
+    let res = (val >> 1) | carry;
+    (set_nz(p1, res), res)
+}
+
+pub fn apply_read(mut r: Regs, op: u8, val: u8) -> Regs
+    ensures sem { specs.regs_to_spec result ≡ specs.apply_read_tag (specs.regs_to_spec r) op val }
+{
+    match op {
+        decode::OP_ORA => { r.a |= val; r.p = set_nz(r.p, r.a); r }
+        decode::OP_AND => { r.a &= val; r.p = set_nz(r.p, r.a); r }
+        decode::OP_EOR => { r.a ^= val; r.p = set_nz(r.p, r.a); r }
+        decode::OP_ADC => adc(r, val),
+        decode::OP_SBC => sbc(r, val),
+        decode::OP_CMP => { r.p = cmp_p(r.p, r.a, val); r }
+        decode::OP_CPX => { r.p = cmp_p(r.p, r.x, val); r }
+        decode::OP_CPY => { r.p = cmp_p(r.p, r.y, val); r }
+        decode::OP_BIT => {
+            let p1 = with_flag(r.p, FLAG_Z, (r.a & val) == 0);
+            let p2 = with_flag(p1, FLAG_V, (val & 0x40) != 0);
+            r.p = with_flag(p2, FLAG_N, (val & 0x80) != 0);
+            r
+        }
+        decode::OP_LDA => { r.a = val; r.p = set_nz(r.p, val); r }
+        decode::OP_LDX => { r.x = val; r.p = set_nz(r.p, val); r }
+        decode::OP_LDY => { r.y = val; r.p = set_nz(r.p, val); r }
+        _ => r,
+    }
+}
+
+pub fn apply_rmw(mut r: Regs, op: u8, val: u8) -> (Regs, u8)
+    ensures sem {
+        let out = specs.apply_rmw_tag (specs.regs_to_spec r) op val in
+        (specs.regs_to_spec result.0 ≡ out.0) × (result.1 ≡ out.1)
+    }
+{
+    match op {
+        decode::OP_ASL => { let (p, v) = asl_step(r.p, val); r.p = p; (r, v) }
+        decode::OP_LSR => { let (p, v) = lsr_step(r.p, val); r.p = p; (r, v) }
+        decode::OP_ROL => { let (p, v) = rol_step(r.p, val); r.p = p; (r, v) }
+        decode::OP_ROR => { let (p, v) = ror_step(r.p, val); r.p = p; (r, v) }
+        decode::OP_INC => { let v = val.wrapping_add(1); r.p = set_nz(r.p, v); (r, v) }
+        decode::OP_DEC => { let v = val.wrapping_sub(1); r.p = set_nz(r.p, v); (r, v) }
+        _ => (r, val),
+    }
+}
+
+pub fn store_byte(r: Regs, op: u8) -> u8
+    ensures sem { result ≡ specs.store_byte_tag (specs.regs_to_spec r) op }
+{
+    match op {
+        decode::OP_STA => r.a,
+        decode::OP_STX => r.x,
+        decode::OP_STY => r.y,
+        _ => 0,
+    }
+}
+
+pub fn is_store(op: u8) -> bool
+    ensures sem { result ≡ specs.is_store_tag op }
+{
+    op == decode::OP_STA || op == decode::OP_STX || op == decode::OP_STY
+}
+
+pub fn is_rmw(op: u8) -> bool
+    ensures sem { result ≡ specs.is_rmw_tag op }
+{
+    op == decode::OP_ASL
+        || op == decode::OP_LSR
+        || op == decode::OP_ROL
+        || op == decode::OP_ROR
+        || op == decode::OP_INC
+        || op == decode::OP_DEC
+}
+
+pub fn apply_imp(mut r: Regs, op: u8) -> Regs
+    ensures sem { specs.regs_to_spec result ≡ specs.apply_imp_tag (specs.regs_to_spec r) op }
+{
+    match op {
+        decode::OP_ASL => { let (p, v) = asl_step(r.p, r.a); r.a = v; r.p = p; r }
+        decode::OP_LSR => { let (p, v) = lsr_step(r.p, r.a); r.a = v; r.p = p; r }
+        decode::OP_ROL => { let (p, v) = rol_step(r.p, r.a); r.a = v; r.p = p; r }
+        decode::OP_ROR => { let (p, v) = ror_step(r.p, r.a); r.a = v; r.p = p; r }
+        decode::OP_INX => { r.x = r.x.wrapping_add(1); r.p = set_nz(r.p, r.x); r }
+        decode::OP_INY => { r.y = r.y.wrapping_add(1); r.p = set_nz(r.p, r.y); r }
+        decode::OP_DEX => { r.x = r.x.wrapping_sub(1); r.p = set_nz(r.p, r.x); r }
+        decode::OP_DEY => { r.y = r.y.wrapping_sub(1); r.p = set_nz(r.p, r.y); r }
+        decode::OP_TAX => { r.x = r.a; r.p = set_nz(r.p, r.a); r }
+        decode::OP_TAY => { r.y = r.a; r.p = set_nz(r.p, r.a); r }
+        decode::OP_TSX => { r.x = r.s; r.p = set_nz(r.p, r.s); r }
+        decode::OP_TXA => { r.a = r.x; r.p = set_nz(r.p, r.x); r }
+        decode::OP_TXS => { r.s = r.x; r }
+        decode::OP_TYA => { r.a = r.y; r.p = set_nz(r.p, r.y); r }
+        decode::OP_CLC => { r.p = with_flag(r.p, FLAG_C, false); r }
+        decode::OP_CLD => { r.p = with_flag(r.p, FLAG_D, false); r }
+        decode::OP_CLI => { r.p = with_flag(r.p, FLAG_I, false); r }
+        decode::OP_CLV => { r.p = with_flag(r.p, FLAG_V, false); r }
+        decode::OP_SEC => { r.p = with_flag(r.p, FLAG_C, true); r }
+        decode::OP_SED => { r.p = with_flag(r.p, FLAG_D, true); r }
+        decode::OP_SEI => { r.p = with_flag(r.p, FLAG_I, true); r }
+        _ => r,
+    }
+}
+
+pub fn branch_taken(p: u8, op: u8) -> bool
+    ensures sem { result ≡ specs.branch_cond op p }
+{
+    match op {
+        decode::OP_BPL => (p & FLAG_N) == 0,
+        decode::OP_BMI => (p & FLAG_N) != 0,
+        decode::OP_BVC => (p & FLAG_V) == 0,
+        decode::OP_BVS => (p & FLAG_V) != 0,
+        decode::OP_BCC => (p & FLAG_C) == 0,
+        decode::OP_BCS => (p & FLAG_C) != 0,
+        decode::OP_BNE => (p & FLAG_Z) == 0,
+        decode::OP_BEQ => (p & FLAG_Z) != 0,
+        _ => false,
+    }
+}
+
+pub fn branch_target(pc_next: u16, offset: u8) -> u16
+    ensures sem { result ≡ specs.branch_target pc_next offset }
+{
+    if offset < 128 {
+        pc_next.wrapping_add(offset as u16)
+    } else {
+        pc_next.wrapping_sub(256u16 - (offset as u16))
+    }
+}

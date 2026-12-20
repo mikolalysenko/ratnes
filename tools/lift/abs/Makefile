@@ -26,6 +26,10 @@ $(OUT)/cert_gen.o: cert_gen.c $(ABS_HDRS) $(EXACT_DIR)/lift.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -I$(EXACT_DIR) -c -o $@ cert_gen.c
 
+$(OUT)/part_cert.o: part_cert.c $(ABS_HDRS)
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -c -o $@ part_cert.c
+
 $(OUT)/main.o: main.c $(ABS_HDRS) $(EXACT_DIR)/lift.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -I$(EXACT_DIR) -c -o $@ main.c
@@ -34,12 +38,12 @@ $(OUT)/cert_check.o: cert_check.c domain.h decode.h rom.h state.h step.h cert.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c -o $@ cert_check.c
 
-$(OUT)/lift_abs: $(OUT)/main.o $(OUT)/cert_gen.o $(OUT)/rom.o $(OUT)/step.o $(OUT)/exact_lift.o
+$(OUT)/lift_abs: $(OUT)/main.o $(OUT)/cert_gen.o $(OUT)/part_cert.o $(OUT)/rom.o $(OUT)/step.o $(OUT)/exact_lift.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 $(OUT)/lift_abs_check: $(OUT)/cert_check.o $(OUT)/rom.o $(OUT)/step.o
-	$(CC) $(CFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 clean:
-	rm -f $(OUT)/rom.o $(OUT)/step.o $(OUT)/exact_lift.o $(OUT)/cert_gen.o \
+	rm -f $(OUT)/rom.o $(OUT)/step.o $(OUT)/exact_lift.o $(OUT)/cert_gen.o $(OUT)/part_cert.o \
 	      $(OUT)/main.o $(OUT)/cert_check.o $(OUT)/lift_abs $(OUT)/lift_abs_check

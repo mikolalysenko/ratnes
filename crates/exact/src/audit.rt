@@ -1,0 +1,187 @@
+//! Re-execute every edge from the checker's own console states. Compare
+//! the full state directly at merges. The producer's serialization, keys,
+//! lookup table, queue and predecessor tree are outside this check.
+#![dialect(Rust)]
+
+use std::cell::Seen;
+use nes::{Input, Nes, Output};
+use crate::{Edge, End, Query, Row, Verdict};
+use crate::copies::{attach, pack};
+pub use crate::compare::equal;
+use crate::rules::{Class, classify};
+
+ghost { from native.List use get_elem? };
+
+pub struct Stamp {
+    state: Seen<Nes>,
+}
+
+// A one-element buffer can be freed once the row is checked. Keeping
+// Option<Nes> inline would reserve space for every row in the graph.
+struct Slot {
+    stamp: Stamp,
+    states: Vec<Nes>,
+    ghost stored: {
+        0 < length states → get_elem? states 0 ≡ Some stamp.state.1
+    },
+}
+
+pub struct Call {
+    before: Seen<Nes>,
+    input: Seen<Input>,
+    prior: Seen<Output>,
+    after: Seen<Nes>,
+    written: Seen<Output>,
+    ghost played: {
+        specs.FrameReceipt before.1 input.1 prior.1 after.1 written.1
+    },
+}
+
+pub struct Book {
+    nodes: Vec<Slot>,
+    calls: Vec<Call>,
+}
+
+pub struct Review {
+    pub verdict: Verdict,
+    pub evidence: Seen<Book>,
+}
+
+fn snapshot(nes: &Nes) -> Slot
+    ensures state { result.stamp.state.1 ≡ specs.packed nes.now }
+{
+    let state = pack(nes);
+    let stamp = Stamp { state: Seen::of(&state) };
+    let mut states = Vec::with_capacity(1);
+    states.push(state);
+    Slot { stamp, states }
+}
+
+fn release(slot: &mut Slot)
+    ensures stable { slot.new.stamp ≡ slot.old.stamp }
+{
+    slot.states = Vec::new();
+}
+
+fn run(nes: &mut Nes, out: &mut Output, source: &Slot, pad: u8, root: &Nes)
+    -> Option<Call>
+    ensures observed { specs.Recorded root.now source.now pad nes.new out.old out.new result }
+{
+    if source.states.is_empty() {
+        return None;
+    }
+    *nes = attach(&source.states[0], root);
+    let input = Input { pads: [pad, 0], reset: false };
+    let before = Seen::of(nes);
+    let request = Seen::of(&input);
+    let prior = Seen::of(out);
+    nes.run_frame(input, out);
+    Some(Call { before, input: request, prior, after: Seen::of(nes), written: Seen::of(out) })
+}
+
+fn matches(nes: &Nes, slot: &Slot) -> bool
+    ensures same { result ≡ true → specs.packed nes.now ≡ slot.now.stamp.state.1 }
+{
+    !slot.states.is_empty() && equal(&pack(nes), &slot.states[0])
+}
+
+fn destination(nes: &Nes, q: &Query, nodes: &mut Vec<Slot>, to: End) -> bool
+    ensures old { result ≡ true → specs.Preserved nodes.old nodes.new }
+    ensures target { result ≡ true → specs.Destination nodes.new q.now nes.now to }
+{
+    let class = classify(&nes.ram, &q.goals, &q.avoids);
+    match to {
+        End::Cut => match class { Class::Avoid => true, _ => false },
+        End::Hit => match class { Class::Win => true, _ => false },
+        End::Next(id) => {
+            match class { Class::Live => {}, _ => return false }
+            if id > nodes.len() {
+                return false;
+            }
+            if id == nodes.len() {
+                nodes.push(snapshot(nes));
+            }
+            id < nodes.len() && matches(nes, &nodes[id])
+        }
+    }
+}
+
+fn edge(
+    nes: &mut Nes, out: &mut Output, root: &Nes, q: &Query, book: &mut Book,
+    id: usize, e: Edge,
+) -> bool
+    ensures old { result ≡ true → specs.Extends book.old book.new }
+    ensures checked { result ≡ true → specs.Witnessed root.now book.new q.now id e }
+{
+    if id >= book.nodes.len() {
+        return false;
+    }
+    let call = match run(nes, out, &book.nodes[id], e.pad, root) {
+        Some(c) => c,
+        None => return false,
+    };
+    if !destination(nes, q, &mut book.nodes, e.to) {
+        return false;
+    }
+    book.calls.push(call);
+    true
+}
+
+fn row(
+    nes: &mut Nes, out: &mut Output, root: &Nes, q: &Query, book: &mut Book,
+    id: usize, r: &Row,
+) -> bool
+    ensures old { result ≡ true → specs.Extends book.old book.new }
+    ensures checked { result ≡ true → specs.Columns root.now book.new q.now id r.now (length r.now.edges) }
+{
+    let mut j = 0;
+    while j < r.edges.len() {
+        if !edge(nes, out, root, q, book, id, r.edges[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn inspect(root: &Nes, q: &Query, rows: &[Row], book: &mut Book) -> bool
+    ensures checked { result ≡ true → specs.Audited root.now q.now rows.now book.new }
+{
+    book.nodes.clear();
+    book.calls.clear();
+    book.nodes.push(snapshot(root));
+    let mut machine = root.clone();
+    let mut out = Output::new();
+    let mut i = 0;
+    while i < rows.len() {
+        if !row(&mut machine, &mut out, root, q, book, i, &rows[i]) || i >= book.nodes.len() {
+            return false;
+        }
+        release(&mut book.nodes[i]);
+        i += 1;
+    }
+    rows.is_empty() || book.nodes.len() == rows.len()
+}
+
+// Lift the invariant of a typed call to the slice. No replay or
+// traversal of the erased values is needed here.
+fn seal(calls: &[Call])
+    ensures actual { specs.Logged calls.now }
+{}
+
+/// Call after check::certify. Limits and failures make no claim and do
+/// not need replay. A bad observation can only withdraw a verdict.
+pub fn review(root: &Nes, q: &Query, rows: &[Row], candidate: Verdict) -> Review
+    ensures keep { (result.verdict ≡ candidate) ⊎ (result.verdict ≡ types.Verdict.InvalidEvidence) }
+    ensures checked { specs.Replayed root.now q.now rows.now result.evidence.1 result.verdict }
+    ensures actual { specs.Traced result.evidence.1 }
+{
+    let mut book = Book { nodes: Vec::new(), calls: Vec::new() };
+    let ok = match &candidate {
+        Verdict::Exhausted | Verdict::Found(_) => inspect(root, q, rows, &mut book),
+        _ => true,
+    };
+    let verdict = if ok { candidate } else { Verdict::InvalidEvidence };
+    seal(&book.calls);
+    Review { verdict, evidence: Seen::of(&book) }
+}

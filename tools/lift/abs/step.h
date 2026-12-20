@@ -33,6 +33,7 @@ typedef enum {
     UNSAFE_UNOFFICIAL_OP,     /* opcode outside the 151 official 2A03 opcodes */
     UNSAFE_BRK,               /* BRK ($00) instruction */
     UNSAFE_DOUBLE_WRITE_4016, /* memory RMW instruction writing $4016 twice */
+    UNSAFE_DMC_ENABLE,        /* write to $4015 with bit 4 set or unknown (enables DMC) */
     UNSAFE_SIDE_COND          /* docs/optimality.md sec 2 NMI/$2002/SP/RTI violation */
 } UnsafeReason;
 
@@ -121,6 +122,7 @@ typedef struct {
     bool          gave_up;
     GiveUpReason  giveup_reason;
     uint16_t      giveup_pc;
+    uint16_t      giveup_src_addr; /* RAM address that caused give-up, or 0xFFFF */
     uint8_t       giveup_opcode;
     uint32_t      giveup_count;
     uint8_t       giveup_val;

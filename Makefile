@@ -4,11 +4,11 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast test matrix coin games cpucheck cartcheck ppucheck apucheck statecheck
+.PHONY: all check dev fast test matrix coin games cpucheck cartcheck ppucheck apucheck statecheck liftcheck
 all: check
 
 check:
-	$(BAZEL) build //:ratnes //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck //tools/statecheck
+	$(BAZEL) build //:ratnes //crates/lift //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck //tools/statecheck //tools/liftcheck
 
 libs := $(RATTLE)/library
 library := core=$(libs)/core/src/lib.rt \
@@ -30,7 +30,8 @@ crates := cart=crates/cart/src/lib.rt,core,std \
           nes=crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu \
           movie=crates/movie/src/lib.rt,core,std \
           search=crates/search/src/lib.rt,core,std \
-          exact=crates/exact/src/lib.rt,core,std,nes,search
+          exact=crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,search \
+          lift=crates/lift/src/lib.rt,core,std,cart,cpu,ppu,apu,nes
 
 fast: flags = -O3 --whole-program
 dev fast:
@@ -64,6 +65,11 @@ statecheck:
 	$(build) --crate-name statecheck --output $(OUT)/statecheck $(library) $(crates) \
 		statecheck=tools/statecheck/src/main.rt,core,std,cart,nes,search
 
+liftcheck:
+	mkdir -p $(OUT)
+	$(build) --crate-name liftcheck --output $(OUT)/liftcheck $(library) $(crates) \
+		liftcheck=tools/liftcheck/src/main.rt,core,std,cart,lift
+
 # Runs the suite against the unproved build. Set RATNES and the five *CHECK
 # variables to test other executables, such as the ones `make check` leaves
 # in bazel-bin. Tests that need fetched test ROMs (tools/fetch-test-roms.sh)
@@ -76,9 +82,11 @@ CARTCHECK ?= $(abspath $(OUT))/cartcheck
 PPUCHECK ?= $(abspath $(OUT))/ppucheck
 APUCHECK ?= $(abspath $(OUT))/apucheck
 STATECHECK ?= $(abspath $(OUT))/statecheck
-test: dev cpucheck cartcheck ppucheck apucheck statecheck
+LIFTCHECK ?= $(abspath $(OUT))/liftcheck
+test: dev cpucheck cartcheck ppucheck apucheck statecheck liftcheck
 	RATNES=$(RATNES) CPUCHECK=$(CPUCHECK) CARTCHECK=$(CARTCHECK) \
 		PPUCHECK=$(PPUCHECK) APUCHECK=$(APUCHECK) STATECHECK=$(STATECHECK) \
+		LIFTCHECK=$(LIFTCHECK) \
 		RATNES_BLARGG_ONLY=$(BLARGG) \
 		python3 -B -m unittest discover -s tests $(TESTFLAGS)
 

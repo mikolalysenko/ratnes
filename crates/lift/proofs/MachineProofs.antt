@@ -1,0 +1,193 @@
+-- Foundational theorems about the lifted machine L (`crates/lift/specs/Machine.antt`).
+--
+-- Proves:
+-- - Exact equivalence of `frames_after_start true` and `count_ticks`.
+-- - Exact additivity of `has_start`, `frames_after_start`, and `LRun` over `++`.
+-- - Bit 1 of `$4016` and `$4017` reads is always 0 (eliminating the bit 1 trap).
+-- - `StepNmi` is blocked while `nmi_inhibit ≡ true`; `StepIrq` is blocked when `I = 1`.
+-- - End-to-end composition: `R1Statement h` + `GameBound` implies `ConsoleGameBound`.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Instructions use Mem
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.lift.specs.Machine use
+    AllNoReset, ConsoleGameBound, EvInstr, EvIrq, EvNmi, EvTick,
+    GameBound, GoalPred, IsNromPowerOn, LEvent, LRun, LState, MemAgrees,
+    OfficialAt, Pads, R1Statement, StepIrq, StepNmi,
+    count_ticks, cpu_at_fetch, frames_after_start, has_start, l_power_on,
+    nes_frames_after_start, run_cons, run_nes_end, run_nil, start_held
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, Output
+from native.Bits use bit_and_assoc, zero-bit_and
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- With `started = true`, `frames_after_start` counts every `EvTick`.
+pub frames_after_start_true_eq_count_ticks :
+  (evs : List LEvent) → frames_after_start true evs ≡ count_ticks evs
+frames_after_start_true_eq_count_ticks [] = refl
+frames_after_start_true_eq_count_ticks (EvTick ∷ rest) =
+  ap (λ n. 1 + n) (frames_after_start_true_eq_count_ticks rest)
+frames_after_start_true_eq_count_ticks (EvInstr _ ∷ rest) =
+  frames_after_start_true_eq_count_ticks rest
+frames_after_start_true_eq_count_ticks (EvNmi ∷ rest) =
+  frames_after_start_true_eq_count_ticks rest
+frames_after_start_true_eq_count_ticks (EvIrq ∷ rest) =
+  frames_after_start_true_eq_count_ticks rest
+
+-- `has_start` composes over event list concatenation.
+pub has_start_append :
+  (s : Bool) (a b : List LEvent) → has_start s (a ++ b) ≡ has_start (has_start s a) b
+has_start_append _ [] _ = refl
+has_start_append s (EvTick ∷ rest) b = has_start_append s rest b
+has_start_append s (EvInstr pads ∷ rest) b = has_start_append (s || start_held pads) rest b
+has_start_append s (EvNmi ∷ rest) b = has_start_append s rest b
+has_start_append s (EvIrq ∷ rest) b = has_start_append s rest b
+
+-- Helper splitting on `start_held pads` for `frames_after_start_append`.
+fas_append_instr_false :
+  (b0 : Bool) (pads : Pads) (rest b : List LEvent)
+  → b0 ≡ start_held pads
+  → (frames_after_start b0 (rest ++ b)
+     ≡ frames_after_start b0 rest + frames_after_start (has_start b0 rest) b)
+  → frames_after_start false (EvInstr pads ∷ (rest ++ b))
+    ≡ frames_after_start false (EvInstr pads ∷ rest)
+      + frames_after_start (has_start false (EvInstr pads ∷ rest)) b
+fas_append_instr_false true pads rest b hb hrest =
+  grind_qf (sym hb, hrest)
+fas_append_instr_false false pads rest b hb hrest =
+  grind_qf (sym hb, hrest)
+
+-- `frames_after_start` is exactly additive over event list concatenation.
+pub frames_after_start_append :
+  (s : Bool) (a b : List LEvent)
+  → frames_after_start s (a ++ b)
+    ≡ frames_after_start s a + frames_after_start (has_start s a) b
+frames_after_start_append _ [] _ = omega
+frames_after_start_append s (EvTick ∷ rest) b =
+  omega (frames_after_start_append s rest b)
+frames_after_start_append true (EvInstr _ ∷ rest) b =
+  frames_after_start_append true rest b
+frames_after_start_append false (EvInstr pads ∷ rest) b =
+  fas_append_instr_false (start_held pads) pads rest b refl
+    (frames_after_start_append (start_held pads) rest b)
+frames_after_start_append s (EvNmi ∷ rest) b =
+  frames_after_start_append s rest b
+frames_after_start_append s (EvIrq ∷ rest) b =
+  frames_after_start_append s rest b
+
+-- Concatenation of two valid runs of L.
+pub lrun_append :
+  {prg : List ℕ} {s0 s1 s2 : LState} {a b : List LEvent}
+  → LRun prg s0 a s1 → LRun prg s1 b s2 → LRun prg s0 (a ++ b) s2
+lrun_append run_nil r2 = r2
+lrun_append (run_cons step r1) r2 = run_cons step (lrun_append r1 r2)
+
+-- Bit 1 trap guarantee: any memory agreeing with L has bit 1 = 0 on $4016 and $4017.
+bit_and_2_of_bit_and_30 : (v : ℕ) → bit_and v 30 ≡ 0 → bit_and v 2 ≡ 0
+bit_and_2_of_bit_and_30 v h =
+  let h30_2 : bit_and 30 2 ≡ 2 = refl in
+  sym (ap (λ m. bit_and v m) h30_2)
+  ∙ sym (bit_and_assoc v 30 2)
+  ∙ ap (λ x. bit_and x 2) h
+  ∙ zero-bit_and 2
+
+pub joy0_bit1_zero :
+  (prg : List ℕ) (st : LState) (pads : Pads) (mem : Mem)
+  → MemAgrees prg st pads mem
+  → bit_and (mem 16406) 2 ≡ 0
+joy0_bit1_zero prg st pads mem hag =
+  let h30 : bit_and (mem 16406) 30 ≡ 0 = ((hag 16406 omega).3 refl).0 in
+  bit_and_2_of_bit_and_30 (mem 16406) h30
+
+pub joy1_bit1_zero :
+  (prg : List ℕ) (st : LState) (pads : Pads) (mem : Mem)
+  → MemAgrees prg st pads mem
+  → bit_and (mem 16407) 2 ≡ 0
+joy1_bit1_zero prg st pads mem hag =
+  let h30 : bit_and (mem 16407) 30 ≡ 0 = ((hag 16407 omega).4 refl).0 in
+  bit_and_2_of_bit_and_30 (mem 16407) h30
+
+-- NMI cannot fire while the 1-instruction enable inhibit is active.
+pub nmi_blocked_while_inhibit :
+  (prg : List ℕ) (st st' : LState)
+  → st.nmi_inhibit ≡ true
+  → StepNmi prg st st' → ⊥
+nmi_blocked_while_inhibit _ _ _ hin hstep =
+  grind_qf (hin, hstep.1)
+
+-- Hardware IRQ cannot fire while the CPU's I flag is set.
+pub irq_blocked_when_i_set :
+  (prg : List ℕ) (st st' : LState)
+  → flag_i st.regs.p ≡ true
+  → StepIrq prg st st' → ⊥
+irq_blocked_when_i_set _ _ _ hi hstep =
+  grind_qf (hi, hstep.0)
+
+-- End-to-end composition: R1 + a lower bound on L imply the same lower bound
+-- directly on the console (`cycle_spec h`).
+pub r1_and_lbound_implies_console_bound :
+  (h : CycleHooks) (prg : List ℕ) (goal : GoalPred) (T : ℕ) (wait_for_start : Bool)
+  → R1Statement h
+  → GameBound prg goal T wait_for_start
+  → ConsoleGameBound h prg goal T wait_for_start
+r1_and_lbound_implies_console_bound h prg goal T true hr1 hgb nes0 out0 inputs hpon hnr hfetch hgoal =
+  let nes_end = (run_nes_end h nes0 out0 inputs).0 in
+  let total = nes_frames_after_start h false nes0 out0 inputs in
+  elim (hr1 prg nes0 out0 inputs hpon hnr hfetch) [
+    | inl proj ↦
+        let evs = proj.0 in
+        let lst = proj.1 in
+        let hrun = proj.2 in
+        let hram : lst.ram ≡ nes_end.ram = proj.3 in
+        let hfas : frames_after_start false evs ≤ total = proj.7 in
+        let hgoal_l : goal lst.ram ≡ true = subst (λ r. goal r ≡ true) (sym hram) hgoal in
+        let hle : T ≤ frames_after_start false evs = (hgb evs lst hrun).0 hgoal_l in
+        omega (hle, hfas)
+    | inr unoff ↦
+        let evs = unoff.0 in
+        let lst = unoff.1 in
+        let hrun = unoff.2 in
+        let hfas : frames_after_start false evs ≤ total = unoff.4 in
+        let hnotoff : OfficialAt prg lst → ⊥ = unoff.5 in
+        let cases : (total < T) ⊎ (T ≤ total) = omega in
+        elim cases [
+          | inl hlt ↦
+              let hlt_l : frames_after_start false evs < T = omega (hlt, hfas) in
+              absurd (hnotoff ((hgb evs lst hrun).1 hlt_l))
+          | inr hge ↦ hge
+        ]
+  ]
+r1_and_lbound_implies_console_bound h prg goal T false hr1 hgb nes0 out0 inputs hpon hnr hfetch hgoal =
+  let nes_end = (run_nes_end h nes0 out0 inputs).0 in
+  let total = nes_frames_after_start h true nes0 out0 inputs in
+  elim (hr1 prg nes0 out0 inputs hpon hnr hfetch) [
+    | inl proj ↦
+        let evs = proj.0 in
+        let lst = proj.1 in
+        let hrun = proj.2 in
+        let hram : lst.ram ≡ nes_end.ram = proj.3 in
+        let hct : count_ticks evs ≤ total = proj.6 in
+        let hgoal_l : goal lst.ram ≡ true = subst (λ r. goal r ≡ true) (sym hram) hgoal in
+        let hle : T ≤ frames_after_start true evs = (hgb evs lst hrun).0 hgoal_l in
+        let heq : frames_after_start true evs ≡ count_ticks evs =
+          frames_after_start_true_eq_count_ticks evs in
+        omega (hle, heq, hct)
+    | inr unoff ↦
+        let evs = unoff.0 in
+        let lst = unoff.1 in
+        let hrun = unoff.2 in
+        let hct : count_ticks evs ≤ total = unoff.3 in
+        let hnotoff : OfficialAt prg lst → ⊥ = unoff.5 in
+        let heq : frames_after_start true evs ≡ count_ticks evs =
+          frames_after_start_true_eq_count_ticks evs in
+        let cases : (total < T) ⊎ (T ≤ total) = omega in
+        elim cases [
+          | inl hlt ↦
+              let hlt_l : frames_after_start true evs < T = omega (hlt, hct, heq) in
+              absurd (hnotoff ((hgb evs lst hrun).1 hlt_l))
+          | inr hge ↦ hge
+        ]
+  ]
