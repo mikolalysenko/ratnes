@@ -1,0 +1,105 @@
+-- End-to-end refinement specification: ties any implementation satisfying
+-- the `ensures` contracts of `Cpu::pins` and `Cpu::clock` (`crates/cpu/src/lib.rt`)
+-- to the multi-cycle pin-level model (`specs.CycleStep`), the cycle-by-cycle
+-- bus trace (`specs.Cycles`), and the instruction-level semantics
+-- (`specs.Instructions`).
+--
+-- Sources:
+-- - https://www.nesdev.org/6502_cpu.txt
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+
+from Prim.Native.Nat use suc, zero, ℕ
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+from Rattle.cpu.specs.Instructions use
+    Instr, MJsr, Mem, Regs, State, decode_official, exec_instr, mem_write,
+    push_s, stack_addr, wrap16_add
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, cycles_instr, trace_instr
+from Rattle.cpu.specs.CycleStep use
+    Core, PhExec, PhFetch, PhJammed, bus_addr, bus_data, bus_write,
+    core_clock_official, core_pins, core_regs, fetch_core,
+    is_official_exec, is_official_opcode, official_pins_ok, run_cycles, step_sys
+
+-- Mirrors `crates/cpu/src/lib.rt::Pins { addr, data, write }`.
+pub record PinOut : Type 0 where
+  pub addr : ℕ
+  pub pin_data : ℕ
+  pub write : Bool
+
+-- Exact single-cycle contract proved for `Cpu::pins` in `crates/cpu/src/lib.rt`.
+-- Note: on reads (`write = false`), `pin_data` is unspecified on real hardware.
+abbrev pub ImplRefinesPins : {S : Type 0} → (S → Core) → (S → PinOut) → Type 0
+ImplRefinesPins {S = S} abs pins =
+    (s : S) → official_pins_ok (abs s).mode (abs s).op ≡ true
+    → let p = pins s in
+      let bus = core_pins (abs s) in
+      (p.addr ≡ bus_addr bus)
+      × (p.write ≡ bus_write bus)
+      × (p.write ≡ true → p.pin_data ≡ bus_data bus)
+
+-- Exact single-cycle contract proved for `Cpu::clock` in `crates/cpu/src/lib.rt`
+-- under quiet control lines (`rdy = true, reset = false, irq = false, nmi = false`).
+abbrev pub ImplRefinesClock : {S : Type 0}
+    → (S → Core) → (S → Type 0) → (S → ℕ → S) → Type 0
+ImplRefinesClock {S = S} abs quiet_latches clock =
+    (s : S) (d : ℕ)
+    → quiet_latches s
+    → ((abs s).phase ≡ PhJammed → ⊥)
+    → ((abs s).phase ≡ PhExec → is_official_exec (abs s).mode (abs s).op ≡ true)
+    → ((abs s).phase ≡ PhFetch → is_official_opcode d ≡ true)
+    → let s' = clock s d in
+      (abs s' ≡ core_clock_official (abs s) d)
+      × quiet_latches s'
+      × ((abs s').phase ≡ PhExec → is_official_exec (abs s').mode (abs s').op ≡ true)
+
+-- One system bus cycle driven by an implementation's `pins` and `clock`.
+abbrev pub step_impl : {S : Type 0}
+    → (S → PinOut) → (S → ℕ → S) → S → Mem → BusOp × (S × Mem)
+step_impl pins clock s m =
+    let p = pins s in
+    cond p.write
+        (Write p.addr p.pin_data, (clock s p.pin_data, mem_write m p.addr p.pin_data))
+        (Read p.addr, (clock s (m p.addr), m))
+
+-- Run an implementation for `n` cycles against a pure memory function `m`.
+abbrev pub run_impl_cycles : {S : Type 0}
+    → (S → PinOut) → (S → ℕ → S) → ℕ → S → Mem → List BusOp × (S × Mem)
+run_impl_cycles _ _ zero s m = ([], (s, m))
+run_impl_cycles pins clock (suc n) s m =
+    let s1 = step_impl pins clock s m in
+    let rest = run_impl_cycles pins clock n s1.1.0 s1.1.1 in
+    (s1.0 ∷ rest.0, rest.1)
+
+-- Every cycle in a run of length `n` that starts in `PhFetch` reads an official opcode.
+abbrev pub official_for_n : ℕ → Core → Mem → Type 0
+official_for_n zero _ _ = true ≡ true
+official_for_n (suc n) c m =
+    (c.phase ≡ PhFetch → is_official_opcode (m c.pc) ≡ true)
+    × official_for_n n (step_sys c m).1.0 (step_sys c m).1.1
+
+-- Boolean check that none of `n` consecutive cycles enters `PhFetch`
+-- (used to show cycles 1..k-1 of an instruction are internal exec/interrupt steps).
+abbrev pub no_fetch_in_tail : ℕ → Core → Mem → Bool
+no_fetch_in_tail zero _ _ = true
+no_fetch_in_tail (suc n) c m =
+    let ok : Bool = elim c.phase [ | PhFetch ↦ false | _ ↦ true ] in
+    ok && no_fetch_in_tail n (step_sys c m).1.0 (step_sys c m).1.1
+
+-- End-to-end theorem statement for a single official instruction:
+-- running any implementation satisfying `Cpu::pins` and `Cpu::clock`'s proved
+-- contracts from an instruction boundary for `cycles_instr st instr` cycles
+-- emits `trace_instr st instr`, returns to `PhFetch` with quiet latches, and
+-- produces the exact registers and memory of Layer 2's `exec_instr`.
+abbrev pub ImplRefinesInstr : {S : Type 0}
+    → (S → Core) → (S → Type 0) → (S → PinOut) → (S → ℕ → S)
+      → S → Regs → Mem → Instr → Type 0
+ImplRefinesInstr abs quiet_latches pins clock s r m instr =
+    let st : State = record { regs = r; mem = m } in
+    let out = run_impl_cycles pins clock (cycles_instr st instr) s m in
+    (out.0 ≡ trace_instr st instr)
+    × ((abs out.1.0).phase ≡ PhFetch)
+    × (core_regs (abs out.1.0) ≡ (exec_instr st instr).regs)
+    × (out.1.1 ≡ (exec_instr st instr).mem)
+    × quiet_latches out.1.0

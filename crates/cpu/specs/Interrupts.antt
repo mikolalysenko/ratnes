@@ -1,0 +1,121 @@
+-- Layer 3 (interrupt polling, hijacking, branch-delays-interrupt, and RDY):
+-- mathematical specification of the NMOS 6502 control-line logic.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+-- - https://www.nesdev.org/wiki/CPU_power_up_state
+-- - https://www.nesdev.org/6502_cpu.txt
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from Rattle.cpu.specs.Ops use FLAG_I, flag_bit
+from Rattle.cpu.specs.CycleStep use CpuIntKind, CpuPhase, IKIrq, IKNmi, IKReset, PhFetch, PhInterrupt
+
+-- External control lines sampled on a cycle (`true` = active/asserted, except `rdy`).
+pub record LinesState : Type 0 where
+  pub rdy : Bool
+  pub reset : Bool
+  pub irq : Bool
+  pub nmi : Bool
+
+-- Interrupt and stall latches mirroring `crates/cpu/src/lib.rt::Cpu`.
+pub record IntLatches : Type 0 where
+  pub nmi_prev : Bool
+  pub nmi_pending : Bool
+  pub irq_line : Bool
+  pub run_nmi : Bool
+  pub run_irq : Bool
+  pub reset_prev : Bool
+
+-- End-of-cycle line sampling: NMI is rising-edge latched; IRQ is level-sampled.
+-- Matches `crates/cpu/src/interrupts.rt::sample_lines`.
+abbrev pub sample_lines_spec : IntLatches → LinesState → IntLatches
+sample_lines_spec lat lines =
+    record lat {
+      nmi_pending = cond (lines.nmi && not lat.nmi_prev) true lat.nmi_pending;
+      nmi_prev = lines.nmi;
+      irq_line = lines.irq;
+    }
+
+-- Interrupt polling decision at a polling point (overwrites previous decision).
+-- NMI ignores the I flag; IRQ is masked when I = 1.
+-- Matches `crates/cpu/src/interrupts.rt::poll`.
+abbrev pub poll_spec : IntLatches → ℕ → IntLatches
+poll_spec lat p =
+    record lat {
+      run_nmi = lat.nmi_pending;
+      run_irq = lat.irq_line && not (flag_bit p FLAG_I);
+    }
+
+-- Second polling point on a page-crossing taken branch: ORs into prior decision.
+-- Matches `crates/cpu/src/interrupts.rt::poll_or`.
+abbrev pub poll_or_spec : IntLatches → ℕ → IntLatches
+poll_or_spec lat p =
+    record lat {
+      run_nmi = cond lat.nmi_pending true lat.run_nmi;
+      run_irq = cond (lat.irq_line && not (flag_bit p FLAG_I)) true lat.run_irq;
+    }
+
+-- Next phase and interrupt kind chosen at the end of an instruction.
+-- Priority: NMI > IRQ > normal opcode fetch.
+-- Matches `crates/cpu/src/interrupts.rt::finish_instruction`.
+pub record FinishOutcome : Type 0 where
+  pub latches : IntLatches
+  pub phase : CpuPhase
+  pub int_kind : CpuIntKind
+  pub vec_nmi : Bool
+
+abbrev pub finish_decision_spec : IntLatches → CpuIntKind → Bool → FinishOutcome
+finish_decision_spec lat cur_kind cur_vec =
+    cond lat.run_nmi
+        (record {
+          latches = record lat { run_nmi = false; run_irq = false; nmi_pending = false };
+          phase = PhInterrupt;
+          int_kind = IKNmi;
+          vec_nmi = true;
+        })
+        (cond lat.run_irq
+            (record {
+              latches = record lat { run_nmi = false; run_irq = false };
+              phase = PhInterrupt;
+              int_kind = IKIrq;
+              vec_nmi = false;
+            })
+            (record {
+              latches = record lat { run_nmi = false; run_irq = false };
+              phase = PhFetch;
+              int_kind = cur_kind;
+              vec_nmi = cur_vec;
+            }))
+
+-- Interrupt hijacking check after pushing PCL (step 3 of `PhInterrupt`),
+-- before pushing P (cycle 5). RESET cannot be hijacked.
+-- Matches `crates/cpu/src/interrupts.rt::int_clock` step 3.
+pub record HijackOutcome : Type 0 where
+  pub vec_nmi : Bool
+  pub nmi_pending : Bool
+
+abbrev pub hijack_spec : CpuIntKind → Bool → Bool → HijackOutcome
+hijack_spec kind cur_vec nmi_pending =
+    let not_reset : Bool = elim kind [ | IKReset ↦ false | _ ↦ true ] in
+    cond (not_reset && nmi_pending)
+        (record { vec_nmi = true; nmi_pending = false })
+        (record { vec_nmi = cur_vec; nmi_pending = nmi_pending })
+
+-- RDY stalls read cycles only; writes ignore RDY; a rising RESET edge overrides RDY.
+-- Matches `crates/cpu/src/lib.rt::Cpu::clock`.
+abbrev pub rdy_halts_cycle : LinesState → Bool → Bool → Bool
+rdy_halts_cycle lines reset_prev is_write =
+    let reset_edge = lines.reset && not reset_prev in
+    cond reset_edge false (not lines.rdy && not is_write)
+
+-- Branch-delays-interrupt quirk:
+--   - not taken:             polls once  (step 1 / cycle 2)
+--   - taken, same page:      polls once  (step 1 / cycle 2; NO poll on step 2 / cycle 3)
+--   - taken, page crossing:  polls twice (step 1 / cycle 2 AND ORs on step 3 / cycle 4)
+-- https://www.nesdev.org/wiki/CPU_interrupts#Branch_instructions_and_interrupts
+abbrev pub rel_poll_on_step : Bool → Bool → ℕ → Bool
+rel_poll_on_step taken crossed step =
+    cond (eqb step 1) true
+        (cond (taken && crossed && eqb step 3) true false)
