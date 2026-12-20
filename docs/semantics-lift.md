@@ -992,3 +992,30 @@ Two high-leverage patterns from abstract-step profiling are also pinned in
      is a natural future extension (for example, a cutpoint kind that stops on
      either `pc == stop_pc` or `EvNmi`, or sound back-edge register widening).
 
+### Two-worker checking
+
+The lower-only command accepts `--jobs 2` on either v1 layout.
+Affine v2 files use the serial checker with both settings. Omitting
+the option or supplying `--jobs 1` uses the existing serial checker.
+
+```sh
+liftcheck ROM CERT.rlft --jobs 2 --expect-bound T
+liftcheck ROM META.rlft --blocks PAGES.rblk --jobs 2 --expect-bound T
+```
+
+[The host](../tools/liftcheck/src/parallel.rt) parses once through the
+[batch interface](../crates/lift/src/batch.rt). Structural checks and
+both distinguished members precede the launch. Each worker has its own
+worklist and borrows the same immutable program, certificate and RAM
+storage. One checks even indices and the other checks odd indices. The
+conclusion requires both checks, including the worker with an empty set
+if the file has just one member. Two independent errors can be reported
+in a different order from a serial run.
+
+[The partition proof](../crates/lift/proofs/BatchFacts.antt) converts
+both successes to the original pointwise `MemberOk` requirement and
+back. The only thread operation is the host's fork and join. It returns
+the postconditions of both closures. The bound uses the same R3 theorem.
+The time saved depends on load balance, available processors and the
+fraction of the run spent on member work. The second worklist needs more
+memory and thread creation can fail on a constrained host.

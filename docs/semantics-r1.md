@@ -669,8 +669,14 @@ the image, leaving the NTSC region and power settings explicit.
 
 [`R1Console.launch`](../crates/lift/proofs/R1Console.antt) joins
 `ok_state` and `devices` from a successful `Nes::power_on` to the
-parser result. It needs mapper zero, NTSC and zero-filled internal
-RAM. Alignment and both unstable instruction constants can be any
+parser result. It needs ordinary mapper zero, NTSC and zero-filled
+internal RAM. The loader excludes a parsed PRG length of 49,152
+bytes because [NROM-368](https://www.nesdev.org/wiki/NROM-368)
+uses a different address map under mapper zero. Header, trainer and
+CHR bytes do not contribute to this length. The witness checker
+enforces this restriction before power-on.
+
+Alignment and both unstable instruction constants can be any
 byte. [`R1Loader`](../crates/lift/proofs/R1Loader.antt) uses the
 actual cartridge constructor. The configured CPU equality covers the
 sequencer and latches as well as the processor status flags.
@@ -1177,6 +1183,60 @@ to `Open`. Applying a delay after an arbitrary earlier pulse would
 miss a possible interrupt. This projection covers interrupt
 eligibility only. The other fields of a step still need checking.
 
+### Limiting the work between ticks
+
+[`R1Density.Path`](../crates/lift/proofs/R1Density.antt) records the
+sequence of lifted instruction windows. Each window uses the same
+memory, input, interrupt, minimum-gap and decode conditions as the
+forward simulation. If a tick is placed at either end, discard
+the entire window's work and reset the age to zero. Otherwise add
+the length of its CPU bus trace. At every completed window, require
+`3 × age ≤ 89342`. This gives a necessary timing condition that
+ordinary lifted runs can lack. `forget` erases the annotation and
+`relax` imports a bound already proved on the larger set of runs.
+
+[`R1AgeMeter`](../crates/lift/proofs/R1AgeMeter.antt) derives the
+restriction from [the console interval
+bound](../crates/lift/proofs/R1Length.antt). Between instruction
+boundaries count all calls. Upon retirement replace that count
+by the number of CPU grants, which cannot be larger. During a
+window with no tick the accumulated work, measured in dots, plus
+the remaining dots to vblank cannot exceed 89,342. This includes
+the starting phase adjustment. Consequently 29,781 grants cannot
+fit without a tick. The reasoning also works before Start, when
+that tick has zero price.
+
+[`R1Aged`](../crates/lift/proofs/R1Aged.antt) maintains this
+inequality across the actual wrapping cycle calls. At the closing
+vblank [`R1AgeEnd`](../crates/lift/proofs/R1AgeEnd.antt) can
+observe the old state or include the final write without charging
+the closing tick. `R1Density.Bound.last` explicitly requires the
+goal check for that final instruction without any age restriction.
+[`R1AgeConsole.lower`](../crates/lift/proofs/R1AgeConsole.antt)
+then gives the ordinary lower bound on console calls for a goal
+that is unchanged by stack writes.
+
+This timing filter does not by itself price lag. A proof using a
+forced tick as an extra charge must show that the clock has
+started, account for each disjoint interval, and rule out using
+the same tick again for a later interrupt.
+
+### Sparse price corrections
+
+[`R1Correction`](../crates/lift/proofs/R1Correction.antt) takes a
+valid base inequality `h(x) ≤ cost + h(y)`. Its residual is the
+nonnegative difference `cost + h(y) − h(x)`. A correction `k`
+must satisfy `k(x) ≤ residual + k(y)`. Fix a common value `a`.
+This second check follows immediately for an edge with
+`k(x) ≤ a ≤ k(y)`. All remaining edges need the joint check,
+including those from above `a` to below `a`. When both endpoints
+have certified intervals, clamping the same `a` to each interval
+preserves the inequality if both interval endpoints obey it.
+
+The base case for a goal, safety up to the increased price and a
+proof covering all outgoing steps are still necessary. A previously
+verified small bound supplies none of the new coverage by itself.
+
 ### Reusing a checked segment
 
 [`R1Reuse`](../crates/lift/proofs/R1Reuse.antt) imports a closed
@@ -1244,7 +1304,13 @@ not report a measurement of every sample channel access in the
 winning movie.
 
 One parsed image supplies the replay and the PRG given to
-`verify_certificate_claim`. The header checks reject a nonstandard
+`verify_certificate_v2_claim`. It accepts raw RLFT v1 and v2 for
+both pad-pair and RNM brackets. V2 adds checked affine potentials.
+Both formats return the same lower-bound theorem, including the
+claim fields read from the certificate bytes. The `--blocks` option
+is confined to standalone lower-bound checking.
+
+The header checks reject a nonstandard
 console type, a nonzero submapper, or ambiguous iNES padding and
 format bits. As in the lower checker, the model uses NTSC timing
 for the NES 2.0 multi-region code. The returned byte vector supplies the reported
@@ -1374,3 +1440,83 @@ The host still checks optional file identifiers, the meaning of
 extension strings and events on unplugged ports. The theorem concerns
 the decoded input bytes. A conversion from any other movie format is
 a separate step.
+
+### Pricing a bounded gap
+
+[`R1AgePlan.Local`](../crates/lift/proofs/R1AgePlan.antt) gives
+the checks for one instruction window. A row names an age, a
+Start flag, a lifted state and a price. It may cover a whole range
+of ages. For every permitted window that stays within the age
+limit, show that its cost covers the price, or give the next row
+and pay the difference. Compute that cost on the whole event list
+to distinguish ticks before Start from those after it. Separately,
+check a possible final write without the cap or the closing tick.
+
+`R1AgePlan.calls` composes these checks with the console simulation.
+Its scale can carry fractional prices. At a strictly cheaper prefix
+the proof obtains a live row with positive price, which supplies
+safety even in a loop of zero-cost transitions.
+
+### Keeping route choices consistent
+
+A proof may price two ways to reach the goal separately. Adding the
+minimum travel cost to the minimum wait can underestimate the cost
+of both routes if the minima occur on different routes.
+
+[`R1Suffix`](../crates/lift/proofs/R1Suffix.antt) lets terms share
+a label describing the remaining path. At a goal there must be a
+label of price zero. For every allowed step and **every** label
+and price at its destination, exhibit a predecessor label whose
+price is at most that price plus the step cost. This is a backward
+condition. The source lower bound must hold for *all* of its labels.
+The proof propagates the unpaid amount forward and never needs to
+guess the route an input will take. State coverage and safety remain
+forward checks even at a state with no labelled completions.
+
+`R1Suffix.split` checks the same condition with signed shares.
+The predecessor label chosen for an edge is common to the entire
+sum. A producer can infer such labels by scanning samples in
+reverse, but it must still prove the condition on every step and
+handle every goal.
+
+### Charging for a forced tick
+
+[`R1Delay`](../crates/lift/proofs/R1Delay.antt) carries one extra
+unit through a span of work. Start must already have occurred.
+At entry the age plus the required remaining work must be at least
+29,781 grants. On each continuing instruction the remaining work
+can decrease by at most that instruction's grants. A tick clears
+the mark. Without a tick the age limit rules out reaching the
+normal exit with zero work remaining.
+
+`R1Delay.step` charges that tick against the same budget used for
+every other price change. To combine a marked loop with an
+interrupt price, the loop proof must cover its entries, skipped
+paths, exits and final writes. It must show that the interrupt
+price does not also spend the marked tick. There is no assumption
+about a program's route or the number of visits.
+
+### Raising the bound on an old segment
+
+A completed lower-bound check can stop at its price. It can leave
+an unchecked transition on the very next frame. Comparing the
+bytes of two source rows alone cannot justify a higher price.
+
+[`R1Raise.extend`](../crates/lift/proofs/R1Raise.antt) uses a
+stronger record of the previous work. Keep the nodes and the
+one-step proofs, including nodes on straight paths. For each
+present Start flag, its **minimum** cost plus one must be strictly
+below the old price. Every concrete match also matches at that
+minimum. The step costs at most one, so the old proof cannot have
+stopped for lack of budget. Internal matches remain valid when
+the true cost is larger.
+
+Use a table local to the segment when producing that proof. A
+positive exit must still cover the same state and Start flag,
+with a price increase at least as large as the source increase.
+`mapped` gives a sufficient test using the row layout and all RAM
+constraints. An unused exit may be omitted from the local table
+when the old proof is built. Dropping it from an existing proof
+requires fresh evidence. Split rows, changed exits and segments
+that run out of room can always be rechecked. This is a proof
+interface. The file checker still checks every row.
