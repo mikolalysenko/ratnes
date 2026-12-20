@@ -32,12 +32,20 @@ Direct host CLI (writes raw 2048-byte-per-frame RAM; pass `-` for no pad file):
 
 ```sh
 host CORE.dylib ROM.nes PAD OUT.ram [--input-offset D] [--frames N] \
-     [--opt KEY=VAL]... [--sysdir DIR] [--savedir DIR] [--meta OUT.json] [--quiet]
+     [--opt KEY=VAL]... [--sysdir DIR] [--savedir DIR] [--meta OUT.json] \
+     [--wram-out OUT.bin] [--vram-out OUT.bin] [--blargg-reset] [--quiet]
 ```
 
 `host.c` logs every `RETRO_ENVIRONMENT_GET_VARIABLE` request and the exact
 value answered (default or `--opt` override) when `--quiet` is omitted, and
-writes full `variables_queried` / `variables_available` maps into `--meta`.
+writes full `variables_queried` / `variables_available` maps plus memory-API
+exposure (`save_ram_size`, `video_ram_size`, `mmap_wram_size`, `mmap_nt_size`,
+`wram_source`, `vram_source`) into `--meta`. `--wram-out` dumps final
+`$6000-$7FFF` (8 KiB) via `RETRO_ENVIRONMENT_SET_MEMORY_MAPS` or
+`RETRO_MEMORY_SAVE_RAM`; `--vram-out` dumps final 2 KiB nametable RAM via
+`RETRO_MEMORY_VIDEO_RAM` or `SET_MEMORY_MAPS` (`PPUNTA`/`NTARAM`).
+`--blargg-reset` honors blargg's `$6000 = $81` reset request by calling
+`retro_reset()` after 7 frames (~117 ms).
 `trace.py` embeds the core's name, version, pinned commit, license, observed
 power-on RAM prefix, and options into `<out>.ramtrace.json`.
 
@@ -208,51 +216,173 @@ The disagreements across these five references fall cleanly into four classes:
 
 ## Full-duration CI matrix (293 public ROMs, 204,420 frames)
 
-Measured in CI (`.github/workflows/compare.yml`, run `50553503300`, compare step
-**544.3 s**, total job **12m31s**). Each ROM runs at least 600 frames, up to
+Measured in CI (`.github/workflows/compare.yml`, run `50557343641`, compare step
+**456.54 s**, total job **11m01s**). Each ROM runs at least 600 frames, up to
 its measured Blargg settle budget (900–2,600 frames for the 14 slower Blargg
 ROMs), `host_screen.py`'s suite budget (`blargg_nes_cpu_test5`: 3,000;
-`cpu_timing_test6`: 2,120 holding `B`; `read_joy3`: 1,800), probe registry
-frames (`p06_odd_frame`: 2,400), or 4,500 frames (`AccuracyCoin`).
+`cpu_timing_test6`: 2,120 with `B` held for 120 frames then released;
+`read_joy3`: 1,800), probe registry frames (`p06_odd_frame`: 2,400), or 4,500
+frames (`AccuracyCoin`).
 
 ### 5×5 matrix: final state agrees (last 30 aligned frames identical)
 
 | Emulator | `ratnes` | `nestopia` | `fceumm` | `quicknes` | `mesen` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `ratnes` | — | 213/281 | 82/280 | 21/280 | 218/281 |
-| `nestopia` | 213/281 | — | 79/280 | 19/280 | 216/281 |
-| `fceumm` | 82/280 | 79/280 | — | 25/280 | 80/280 |
-| `quicknes` | 21/280 | 19/280 | 25/280 | — | 19/280 |
-| `mesen` | 218/281 | 216/281 | 80/280 | 19/280 | — |
+| `ratnes` | — | 213/281 | 81/280 | 21/280 | 211/281 |
+| `nestopia` | 213/281 | — | 78/280 | 19/280 | 209/281 |
+| `fceumm` | 81/280 | 78/280 | — | 24/280 | 79/280 |
+| `quicknes` | 21/280 | 19/280 | 24/280 | — | 18/280 |
+| `mesen` | 211/281 | 209/281 | 79/280 | 18/280 | — |
 
 ### 5×5 matrix: whole run agrees (`identical` or `blips`)
 
 | Emulator | `ratnes` | `nestopia` | `fceumm` | `quicknes` | `mesen` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `ratnes` | — | 73/281 | 33/280 | 11/280 | 46/281 |
-| `nestopia` | 73/281 | — | 33/280 | 9/280 | 49/281 |
+| `ratnes` | — | 73/281 | 33/280 | 11/280 | 44/281 |
+| `nestopia` | 73/281 | — | 33/280 | 9/280 | 48/281 |
 | `fceumm` | 33/280 | 33/280 | — | 10/280 | 47/280 |
 | `quicknes` | 11/280 | 9/280 | 10/280 | — | 9/280 |
-| `mesen` | 46/281 | 49/281 | 47/280 | 9/280 | — |
+| `mesen` | 44/281 | 48/281 | 47/280 | 9/280 | — |
 
 **What the matrix says:** on final state (last 30 frames identical), `ratnes`,
-`nestopia`, and `mesen` form a tight cluster — `ratnes`–`mesen` **218/281**,
-`nestopia`–`mesen` **216/281**, `ratnes`–`nestopia` **213/281** — while
-`fceumm` agrees with that cluster on only 79–82/280 ROMs and `quicknes` on
-19–21/280 (mostly due to QuickNES's hardcoded dirty `$FF` power-on RAM fill).
-On whole-run equality (`identical` or `blips`), every pair disagrees heavily
+`nestopia`, and `mesen` form a tight cluster — `ratnes`–`nestopia` **213/281**,
+`ratnes`–`mesen` **211/281**, `nestopia`–`mesen` **209/281** — while `fceumm`
+agrees with that cluster on only 78–81/280 ROMs and `quicknes` on 18–21/280
+(mostly due to QuickNES's hardcoded dirty `$FF` power-on RAM fill). On
+whole-run equality (`identical` or `blips`), every pair disagrees heavily
 because of mid-test stack and timing jitter: `ratnes`–`nestopia` is the closest
-pair (73/281), ahead of `nestopia`–`mesen` (49/281), `fceumm`–`mesen` (47/280),
-and `ratnes`–`mesen` (46/281).
+pair (73/281), ahead of `nestopia`–`mesen` (48/281), `fceumm`–`mesen` (47/280),
+and `ratnes`–`mesen` (44/281).
 
-### Cartridge RAM (`$6000`) verdicts
+### Per-emulator test-ROM verdicts (measured here)
 
-Reading the `$6000` Blargg protocol verdict directly from each libretro core
-is **not supported** by the current host: `tools/compare/libretro/host.c` only
-queries `RETRO_MEMORY_SYSTEM_RAM` (`$0000-$07FF`), not `RETRO_MEMORY_SAVE_RAM`
-(`$6000-$7FFF`), and `tools/compare/libretro/` was outside this update's scope.
-Adding a `$6000` snapshot to `host.c` would enable direct comparison against
-the TASVideos table quoted in [comparison.md](comparison.md).
+Verdicts are computed by importing the repository's own parsers
+(`tests/blargg_matrix.py::parse_outcome`, `tests/host_screen.py::classify_screen`,
+and `tests/accuracycoin_matrix.py::{parse_tests,check_finished,decode_result}`).
+Interactive onscreen ROMs (`cpu_timing_test6`, `read_joy3/test_buttons`,
+`other/nestest`) replay `host_screen.movie_lines_for()`.
+
+#### Core memory API exposure (libretro)
+
+None of the four cores implements `RETRO_MEMORY_VIDEO_RAM` (`id=3`). All four
+expose memory via `RETRO_ENVIRONMENT_SET_MEMORY_MAPS` (`36 | 0x10000`):
+
+| Core | Runs | `SAVE_RAM` > 0 | `SET_MEMORY_MAPS` `$6000-$7FFF` (8K) | `VIDEO_RAM` > 0 | `SET_MEMORY_MAPS` nametable (>=2K) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `nestopia` | 281 | 6 | 114 | 0 | 281 (`PPUNTA`) |
+| `fceumm` | 280 | 6 | 280 | 0 | 280 (`NTARAM`) |
+| `quicknes` | 280 | 6 | 280 | 0 | 0 |
+| `mesen` | 281 | 26 | 269 | 0 | 0 |
+
+Notes on `unreadable` counts:
+- **Nestopia** (`blargg.txt`: 17 unreadable): does not map `$6000-$7FFF` on
+  NROM, so it falls back to `PPUNTA` screen text. Those 17 are 4 `apu_mixer`
+  tone demos (no text verdict), 6 `apu_reset` + 2 `cpu_reset` ROMs waiting on
+  reset (cannot trigger `--blargg-reset` without `$6000`), 4 ROMs using a
+  shifted CHR font where `print_screen` outputs `0ASSED`, and
+  `ppu_read_buffer` (custom CHR font).
+- **Mesen 0.9.9** (`blargg.txt`: 12 unreadable, `onscreen.txt`: 72 unreadable):
+  exposes no nametables, and its MMC3 initializes `_wramEnabled = 0` under
+  `All 0s` power-on state while `mmc3_test` / `mmc3_test_2` write `$6000`
+  without unlocking `$A001`.
+- **QuickNES** (`blargg.txt`: 105 unreadable, `onscreen.txt`: 72 unreadable):
+  exposes no nametables and leaves `$6000-$7FFF` unmapped on NROM; only the 9
+  MMC1 multi-test ROMs report a `$6000` verdict (`5` pass, `3` fail, `1`
+  timeout).
+- **FCEUmm** (`blargg.txt`: 1 unreadable): `cpu_interrupts_v2/cpu_interrupts.nes`
+  showed an empty screen at 900 frames. Both FCEUmm and QuickNES leave
+  `AccuracyCoin` `unfinished` (`PostAllTestTally ($0037) == 0` at 4,500 frames).
+
+#### Pass counts by suite
+
+| Emulator | `blargg.txt` (114 judged) | `onscreen.txt` (72 judged) | `AccuracyCoin` (147 sub-tests) |
+| --- | ---: | ---: | ---: |
+| `ratnes` | **110/114** (fail 4) | **62/72** (fail 10) | **146/147** (fail 1) |
+| `nestopia` (`2.0.0 d071ee0`) | **97/114** (fail 0, unr 17) | **65/72** (fail 7) | **147/147** (fail 0) |
+| `fceumm` (`fb919fb`) | **60/114** (fail 53, unr 1) | **32/72** (fail 40) | unfinished (`$0037=0`) |
+| `quicknes` (`26bb785`) | **5/114** (fail 3, to 1, unr 105) | **0/72** (unr 72) | unfinished (`$0037=0`) |
+| `mesen` (`0.9.9 db07fcf`) | **102/114** (fail 0, unr 12) | **0/72** (unr 72) | **109/147** (fail 38) |
+
+All 7 `onscreen.txt` failures in `nestopia` are `pal_apu_tests/` (`04, 05, 06,
+07, 08, 10, 11`), which fail identically on `ratnes`, `nestopia`, and `fceumm`
+(`#2`, and `#3` on `08`) because their iNES headers lack a PAL region flag and
+all three ran them in NTSC mode.
+
+**What the table supports about `ratnes`:** against the three readable
+references measured here, `ratnes` sits between `nestopia` (`2.0.0 d071ee0`)
+and the older `mesen` `0.9.9` / `fceumm` cores — **ahead** of `mesen` `0.9.9`
+(`146/147` vs `109/147` on AccuracyCoin) and far ahead of `fceumm` and
+`quicknes`, yet **behind** `nestopia` on every single NTSC test where `ratnes`
+still fails (`0/8` vs `8/8`: 4 MMC3/MMC6 blargg tests, `5.MMC3_rev_A`,
+`double_2007_read`, `power_up_palette`, and AccuracyCoin's `Implicit DMA Abort`).
+
+#### Tests `ratnes` fails that a reference passes (8 — accuracy work list)
+
+Ordered by how many references pass each test:
+
+| Suite | Test | `ratnes` | Passing refs | Failing refs |
+| --- | --- | --- | --- | --- |
+| `accuracycoin` | `APU Registers and DMA tests / Implicit DMA Abort` | `fail 2` | 1: `nestopia` | `mesen` (`fail 2`) |
+| `blargg` | `nes-test-roms/mmc3_test/4-scanline_timing.nes` | `fail 0C` | 1: `nestopia` | `fceumm` (`fail 02`) |
+| `blargg` | `nes-test-roms/mmc3_test/6-MMC6.nes` | `fail 03` | 1: `nestopia` | `fceumm` (`fail 02`) |
+| `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/4-scanline_timing.nes` | `fail 0C` | 1: `nestopia` | `fceumm` (`fail 02`) |
+| `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/6-MMC3_alt.nes` | `fail 02` | 1: `nestopia` | `fceumm` (`fail 02`) |
+| `onscreen` | `nes-test-roms/blargg_ppu_tests_2005.09.15b/power_up_palette.nes` | `fail $02` | 1: `nestopia` | `fceumm` (`fail $02`) |
+| `onscreen` | `nes-test-roms/dmc_dma_during_read4/double_2007_read.nes` | `fail D84F6815` | 1: `nestopia` | `fceumm` (`fail D84F6815`) |
+| `onscreen` | `nes-test-roms/mmc3_irq_tests/5.MMC3_rev_A.nes` | `fail #3` | 1: `nestopia` | `fceumm` (`fail #2`) |
+
+#### Tests `ratnes` passes that a reference fails (117)
+
+- **`blargg.txt` (50):**
+  - **2 refs fail (`fceumm`, `quicknes`):** `apu_test/apu_test.nes`,
+    `instr_timing/instr_timing.nes`, `ppu_vbl_nmi/ppu_vbl_nmi.nes`.
+  - **1 ref fails (`quicknes`):** `cpu_interrupts_v2/cpu_interrupts.nes`.
+  - **1 ref fails (`fceumm`):** `apu_reset/{4017_timing,4017_written}`,
+    `apu_test/rom_singles/{4-jitter,5-len_timing,6-irq_flag_timing}`,
+    `cpu_dummy_writes/cpu_dummy_writes_oam`,
+    `cpu_exec_space/test_cpu_exec_space_ppuio`,
+    `cpu_interrupts_v2/rom_singles/{2-nmi_and_brk,3-nmi_and_irq,4-irq_and_dma,5-branch_delays_irq}`,
+    `cpu_reset/registers`, `instr_misc/{instr_misc,rom_singles/03-dummy_reads}`,
+    `instr_test-v3/{all_instrs,rom_singles/02-immediate,rom_singles/06-abs_xy}`,
+    `instr_test-v5/{all_instrs,rom_singles/03-immediate,rom_singles/07-abs_xy}`,
+    `instr_timing/rom_singles/1-instr_timing`,
+    `mmc3_test/{1-clocking,2-details,3-A12_clocking,5-MMC3}`,
+    `mmc3_test_2/rom_singles/{1-clocking,2-details,3-A12_clocking,5-MMC3}`,
+    `nes_instr_test/rom_singles/{02-immediate,06-abs_xy}`,
+    `oam_read/oam_read`, `oam_stress/oam_stress`, `ppu_open_bus/ppu_open_bus`,
+    `ppu_read_buffer/test_ppu_read_buffer`,
+    `ppu_vbl_nmi/rom_singles/{01-vbl_basics,02-vbl_set_time,03-vbl_clear_time,05-nmi_timing,06-suppression,07-nmi_on_timing,08-nmi_off_timing,09-even_odd_frames,10-even_odd_timing}`,
+    `sprdma_and_dmc_dma/{sprdma_and_dmc_dma,sprdma_and_dmc_dma_512}`.
+- **`onscreen.txt` (30, all `fceumm` fails):**
+  `blargg_apu_2005.07.30/{04..09,11}`, `blargg_nes_cpu_test5/cpu`,
+  `blargg_ppu_tests_2005.09.15b/sprite_ram`, `cpu_dummy_reads/cpu_dummy_reads`,
+  `cpu_timing_test6/cpu_timing_test`,
+  `dmc_dma_during_read4/{dma_2007_read,dma_4016_read}`,
+  `mmc3_irq_tests/{1.Clocking,2.Details,3.A12_clocking,4.Scanline_timing,6.MMC3_rev_B}`,
+  `read_joy3/count_errors_fast`,
+  `sprite_hit_tests_2005.10.05/{05.left_clip,09.timing_basics}`,
+  `sprite_overflow_tests/{3.Timing,4.Obscure}`,
+  `vbl_nmi_timing/{1..7}`.
+- **`AccuracyCoin` (37, all `mesen` `0.9.9` fails):**
+  - *APU Registers and DMA tests:* `DMA + $2002 Read`, `DMA + $4015 Read`,
+    `DMC DMA + OAM DMA`, `DMC DMA Bus Conflicts`, `Explicit DMA Abort`.
+  - *APU Tests:* `Controller Strobing`, `Delta Modulation Channel`,
+    `Frame Counter IRQ`.
+  - *Advanced Background Evaluation:* `ALE + Read`, `BG Serial In`,
+    `Hybrid Addresses`, `Stale BG Shift Registers`.
+  - *Advanced Sprite Evaluation:* `Frozen OAM2 Increment`,
+    `Misaligned OAM2 Address`, `Sprites On Scanline 0`,
+    `Stale Sprite Shift Regs`.
+  - *CPU Behavior / CPU Behavior 2 / CPU Interrupts:* `Open Bus`,
+    `Branch Dummy Reads`, `DMC Reload Timing`, `Implied Dummy Reads`,
+    `Internal Data Bus`, `JSR Edge Cases`, `Interrupt flag latency`.
+  - *PPU Misc. / Sprite Evaluation:* `$2004 Stress Test`,
+    `$2007 Stress Test`, `Address $2004 behavior`, `$2002 flag timing`,
+    `Arbitrary Sprite zero`, `Misaligned OAM behavior`, `OAM Corruption`,
+    `Suddenly Resize Sprite`.
+  - *Unofficial instructions:* `$8B ANE immediate`, `$93 SHA indirect,Y`,
+    `$9B SHS absolute,Y`, `$9C SHY absolute,X`, `$9E SHX absolute,Y`,
+    `$9F SHA absolute,Y`.
 
 ### ROMs where `ratnes` stands alone (no fix)
 
@@ -278,13 +408,33 @@ the TASVideos table quoted in [comparison.md](comparison.md).
     notes it was tuned for NESticle). The whole-run flag reflects an early
     startup frame-count offset (>3 frames at the start) that converges before
     frame 570.
-- **Additional final-state stand-alones at 600 frames:**
-  - `nes-test-roms/ny2011/ny2011.nes` (`unjudged`, `alone=no/yes`,
-    `alone_all4_final=yes`): diverges from frame 2 (`$00FF`: `0x00` vs `0x01`,
-    `$01FB-$01FE`), ending **358 bytes** apart from **all four** cores
-    (including QuickNES, which agrees identically with the other three on the
-    last 30 frames).
-  - `nes-test-roms/scrolltest/scroll.nes` (`unjudged`, `alone=no/yes`):
-    diverges from frame 1–2 (`$0000`, `$0013-$0014`, `$01F9-$01FB`), ending
-    **19–20 bytes** apart (`ratnes` stays `0x00` in `$0000-$0013` while the
-    three `$00`-RAM cores agree on the final 30 frames).
+- **`nes-test-roms/ny2011/ny2011.nes`** (`unjudged`, `alone=no/yes`,
+  `alone_all4_final=yes`) and **`nes-test-roms/scrolltest/scroll.nes`**
+  (`unjudged`, `alone=no/yes`) — **not the 4-dot PPU offset from
+  [compare-trace.md](compare-trace.md):**
+  - Both fail for the same reason: **the PPU power-on warmup write-ignore
+    window** (`warmup_enabled = true` in `crates/ppu/src/lib.rt:97,171`,
+    ignoring `$2000/$2001/$2005/$2006` writes until `finish_frame` clears
+    `warming_up` at `crates/ppu/src/timing.rt:182`;
+    <https://www.nesdev.org/wiki/PPU_power_up_state>). Neither is caused by the
+    `+4`-dot power-on PPU dot offset (`0,21` vs `0,25` at `CYC:7`) found in
+    [compare-trace.md](compare-trace.md).
+  - **`ny2011.nes`:** writes `LDA #$80; STA $2000` at `$8012` (18 bytes after
+    reset, during frame 0 while `warming_up` is true), calls `JSR $847E`
+    (`BIT $2002` wait) at `$8015` and `$8034`, initializes music/ZP via
+    `JSR $AC00` at `$805B`, and then calls `JSR $8487` (`LDA $00FF; CMP $00FF;
+    BEQ $8487`) at `$815B` — **before** its only other `STA $2000` at `$816D`.
+    `ratnes` ignores `$8012`, never triggers NMI (`$00FF = 0x00` vs `0x01` at
+    frame 2 in Nestopia; `$01FB-$01FE` differ; `0x01FE = 0x36` is the `$8036`
+    return address from `JSR $847E`), and stalls at `$815B` with `$00EC-$00EF =
+    00 00 00 00` (`$0003 = 0x1D`, `$0005 = 0x35`), ending **358 bytes** apart
+    from all four cores (Nestopia, FCEUmm, Mesen 0.9.9, and QuickNES all reach
+    `$00EC-$00EF = 01 60 02 01`, `$00FF = 0x46`/`0x47`, `$0003 = 0x10`).
+  - **`scrolltest/scroll.nes`:** immediately calls `setupppu`
+    (`LDA #$80; STA $2000`) at `$C003`, then `detectntsc` → `waitvblank`, which
+    spins waiting for `nmicount` (`$0000`) to increment via NMI (`INC $0000;
+    RTI`). Because `ratnes` ignores that first `STA $2000`, it diverges at
+    frame 1–2 (`$0000`: `0x00` vs `0x01`, `$0013-$0014`, `$01F9-$01FB`) and
+    stays deadlocked with `$0000-$001C = 0x00` for all 600 frames (**20 bytes**
+    from Nestopia/FCEUmm, **19 bytes** from Mesen 0.9.9, which reach `$0000 =
+    0x56`/`0x57`).
