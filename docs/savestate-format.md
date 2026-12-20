@@ -6,9 +6,12 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`5`** (`nes::FORMAT_VERSION`).
+Format version: **`6`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `6`: replaced `dma.dmc_reload_after_load` with `dma.dmc_after_load` (`<= 3`) and
+  `dma.unexpected_dmc_reload` (`bool`) in `CONS`; added `ppudata_read_cooldown` (`<= 6`) and
+  `out_pipe` (`[u8; 2]`, each `<= 31`) in `PPU\0`.
 - Version `5`: added `sprite0_hit_pending` and `sprite_overflow_pending` in `PPU\0`.
 - Version `4`: added `internal_bus`, `ports.out_strobe`, `ports.oe`,
   `dma.dmc_enable_delay`, `dma.dmc_disable_delay`, `dma.dmc_reload_after_load`,
@@ -37,8 +40,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `5` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `5` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `6` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `6` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -105,7 +108,7 @@ Owner: `crates/nes/src/state.rt`.
 11. *(save only)* `ports.polled`: `bool`
 12. `dma.oam_page`: `u8`, `oam_offset`: `u8`, `oam_pending`: `bool`, `oam_active`: `bool`, `oam_latch`: `u8`, `oam_have_byte`: `bool`
 13. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read, `6` = Abort)
-14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`, `dmc_enable_delay`: `u8` (`<= 3`), `dmc_disable_delay`: `u8` (`<= 3`), `dmc_reload_after_load`: `bool`
+14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`, `dmc_enable_delay`: `u8` (`<= 3`), `dmc_disable_delay`: `u8` (`<= 3`), `dmc_after_load`: `u8` (`<= 3`), `unexpected_dmc_reload`: `bool`
 15. `dma.prev_read`: `Option<u16>`
 16. `reset_held`: `bool`
 
@@ -138,7 +141,8 @@ order in `crates/ppu/src/state.rt`, which is authoritative):
 
 - With the registers: `rendering_active`, `mask_next_active` (`bool`), `mask_delay`
   (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `addr_latch`,
-  `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `oam_corrupt_pending`
+  `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown`
+  (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u8; 2]`, each `<= 31`), `oam_corrupt_pending`
   (`bool`).
 - With the sprites: `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`),
   `eval_oam1_overflow`, `eval_oam2_full`, `eval_done_mode` (`bool`), `active` (`[bool; 8]`),
