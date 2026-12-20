@@ -6,6 +6,8 @@
  * .phi parameter file (phi.h).
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "phi_check.h"
 #include "io.h"
 #include "lifted.h"
@@ -19,6 +21,13 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+
+static char *dup_str(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
 
 static double now_sec(void) {
     struct timespec ts;
@@ -105,35 +114,54 @@ int cmd_phi_eval(int argc, char **argv) {
     if (!phi_path) { fprintf(stderr, "phi-eval requires --phi\n"); return 2; }
 
     char err[256];
-    PhiSpec spec;
-    if (phi_load(phi_path, &spec, err, sizeof(err)) != 0) {
+    PhiSpec *spec = (PhiSpec *)calloc(1, sizeof(*spec));
+    if (!spec) { fprintf(stderr, "out of memory\n"); return 1; }
+    if (phi_load(phi_path, spec, err, sizeof(err)) != 0) {
         fprintf(stderr, "phi error: %s\n", err);
+        free(spec);
         return 1;
     }
 
     if (print_nodes) {
-        printf("=== Nodes (%d) ===\n", spec.n_nodes);
-        for (int i = 0; i < spec.n_nodes; i++) {
+        printf("=== Nodes (%d) ===\n", spec->n_nodes);
+        for (int i = 0; i < spec->n_nodes; i++) {
             printf("  [%3d] %-24s entry_phi=%6d edges=%d\n",
-                   i, spec.nodes[i].name, spec.nodes[i].entry_phi, spec.nodes[i].n_edges);
+                   i, spec->nodes[i].name, spec->nodes[i].entry_phi, spec->nodes[i].n_edges);
         }
     }
 
+    uint8_t gmask[GAP_RAM_SIZE];
+    phi_global_read_mask(spec, gmask);
+    int gbytes = 0, gbits = 0, gmasks_seen[256];
+    memset(gmasks_seen, 0, sizeof(gmasks_seen));
+    for (int a = 0; a < GAP_RAM_SIZE; a++) {
+        if (gmask[a]) {
+            gbytes++;
+            gbits += __builtin_popcount((unsigned)gmask[a]);
+            gmasks_seen[gmask[a]] = 1;
+        }
+    }
+    int ndmasks = 0;
+    for (int m = 1; m < 256; m++) if (gmasks_seen[m]) ndmasks++;
+
     if (!pad_path) {
-        phi_free(&spec);
+        phi_free(spec);
+        free(spec);
         return 0;
     }
 
     GapRom rom;
     if (gap_load_rom(rom_path, &rom, err, sizeof(err)) != 0) {
         fprintf(stderr, "rom error: %s\n", err);
-        phi_free(&spec);
+        phi_free(spec);
+        free(spec);
         return 1;
     }
     GapPadMovie mv = {NULL, 0};
     if (gap_pad_load(pad_path, &mv, err, sizeof(err)) != 0) {
         fprintf(stderr, "pad error: %s\n", err);
-        phi_free(&spec);
+        phi_free(spec);
+        free(spec);
         return 1;
     }
 
@@ -141,7 +169,8 @@ int cmd_phi_eval(int argc, char **argv) {
     if (gap_init(&rom, &st, 500000u) != GAP_OK) {
         fprintf(stderr, "gap_init failed\n");
         gap_pad_free(&mv);
-        phi_free(&spec);
+        phi_free(spec);
+        free(spec);
         return 1;
     }
 
@@ -153,8 +182,8 @@ int cmd_phi_eval(int argc, char **argv) {
 
     for (size_t s = 0; s < mv.count; s++) {
         int n0 = -2;
-        int32_t p0 = phi_eval(&spec, st.ram, &n0);
-        if (phi_is_end(&spec, st.ram)) {
+        int32_t p0 = phi_eval(spec, st.ram, &n0);
+        if (phi_is_end(spec, st.ram)) {
             end_checks++;
             if (p0 != 0) end_viols++;
             if (end_step < 0) end_step = (int)s;
@@ -164,7 +193,7 @@ int cmd_phi_eval(int argc, char **argv) {
             phi_start = p0;
         }
         if (print_nodes && n0 != prev_node) {
-            printf("  step=%5zu node=%-24s phi=%6d\n", s, node_name_safe(&spec, n0), p0);
+            printf("  step=%5zu node=%-24s phi=%6d\n", s, node_name_safe(spec, n0), p0);
             prev_node = n0;
         }
 
@@ -175,8 +204,8 @@ int cmd_phi_eval(int argc, char **argv) {
             break;
         }
         int n1 = -2;
-        int32_t p1 = phi_eval(&spec, st.ram, &n1);
-        if (phi_is_end(&spec, st.ram)) {
+        int32_t p1 = phi_eval(spec, st.ram, &n1);
+        if (phi_is_end(spec, st.ram)) {
             end_checks++;
             if (p1 != 0) end_viols++;
             if (end_step < 0) end_step = (int)(s + 1);
@@ -185,21 +214,22 @@ int cmd_phi_eval(int argc, char **argv) {
             step_viols++;
             if ((int)step_viols <= max_viol) {
                 char pcs[256];
-                trace_violation_pcs(&rom, &spec, &before, mv.frames[s].p1, mv.frames[s].p2, pcs, sizeof(pcs));
+                trace_violation_pcs(&rom, spec, &before, mv.frames[s].p1, mv.frames[s].p2, pcs, sizeof(pcs));
                 printf("VIOL step=%zu p1=%02X p2=%02X phi:%d->%d (drop=%d) %s->%s pcs=[%s]\n",
                        s, mv.frames[s].p1, mv.frames[s].p2, p0, p1, p0 - p1,
-                       node_name_safe(&spec, n0), node_name_safe(&spec, n1), pcs);
+                       node_name_safe(spec, n0), node_name_safe(spec, n1), pcs);
             }
         }
     }
 
-    printf("phi-eval: steps=%zu start_step=%d phi_start=%d end_step=%d clock=%d end_checks=%zu end_viols=%zu step_viols=%zu\n",
+    printf("phi-eval: steps=%zu start_step=%d phi_start=%d end_step=%d clock=%d end_checks=%zu end_viols=%zu step_viols=%zu nodes=%d bytes_read=%d bits_read=%d distinct_masks=%d\n",
            mv.count, start_step, phi_start, end_step,
            (start_step >= 0 && end_step >= 0) ? (end_step - start_step) : -1,
-           end_checks, end_viols, step_viols);
+           end_checks, end_viols, step_viols, spec->n_nodes, gbytes, gbits, ndmasks);
 
     gap_pad_free(&mv);
-    phi_free(&spec);
+    phi_free(spec);
+    free(spec);
     return (end_viols == 0 && step_viols == 0) ? 0 : 1;
 }
 
@@ -239,6 +269,7 @@ typedef struct {
     int beam_width;
     int beam_horizon;
     int max_log_viols;
+    uint64_t rng_seed;
 
     /* Shared counters / violation log */
     pthread_mutex_t mu;
@@ -363,7 +394,8 @@ typedef struct {
 static void *worker_fn(void *arg) {
     WorkerArg *wa = (WorkerArg *)arg;
     CheckCtx *ctx = wa->ctx;
-    uint64_t rng = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)(wa->tid + 1) * 0xBF58476D1CE4E5B9ULL);
+    uint64_t rng = 0x9E3779B97F4A7C15ULL ^ ctx->rng_seed ^ ((uint64_t)(wa->tid + 1) * 0xBF58476D1CE4E5B9ULL);
+    if (rng == 0) rng = 0x9E3779B97F4A7C15ULL;
     uint64_t loc_tr = 0, loc_ec = 0, loc_ev = 0, loc_err = 0;
 
     if (ctx->mode == 0) {
@@ -579,6 +611,7 @@ int cmd_phi_check(int argc, char **argv) {
     int beam_width = 16;
     int beam_horizon = 24;
     int max_log = 200;
+    uint64_t rng_seed = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--phi") == 0 && i + 1 < argc) phi_path = argv[++i];
@@ -594,6 +627,7 @@ int cmd_phi_check(int argc, char **argv) {
         else if (strcmp(argv[i], "--beam-horizon") == 0 && i + 1 < argc) beam_horizon = atoi(argv[++i]);
         else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) log_path = argv[++i];
         else if (strcmp(argv[i], "--max-log") == 0 && i + 1 < argc) max_log = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--rng-seed") == 0 && i + 1 < argc) rng_seed = (uint64_t)strtoull(argv[++i], NULL, 0);
         else { fprintf(stderr, "unknown option '%s'\n", argv[i]); return 2; }
     }
     if (!phi_path || !pads_path) {
@@ -607,9 +641,11 @@ int cmd_phi_check(int argc, char **argv) {
         fprintf(stderr, "rom error: %s\n", err);
         return 1;
     }
-    PhiSpec spec;
-    if (phi_load(phi_path, &spec, err, sizeof(err)) != 0) {
+    PhiSpec *spec = (PhiSpec *)calloc(1, sizeof(*spec));
+    if (!spec) { fprintf(stderr, "out of memory\n"); return 1; }
+    if (phi_load(phi_path, spec, err, sizeof(err)) != 0) {
         fprintf(stderr, "phi error: %s\n", err);
+        free(spec);
         return 1;
     }
 
@@ -619,35 +655,42 @@ int cmd_phi_check(int argc, char **argv) {
     struct stat sb;
     if (stat(pads_path, &sb) != 0) {
         fprintf(stderr, "cannot stat '%s'\n", pads_path);
-        phi_free(&spec);
+        phi_free(spec);
+        free(spec);
         return 1;
     }
     if (S_ISDIR(sb.st_mode)) {
         DIR *d = opendir(pads_path);
-        if (!d) { phi_free(&spec); return 1; }
+        if (!d) { phi_free(spec); free(spec); return 1; }
         struct dirent *de;
         while ((de = readdir(d)) != NULL && nf < 256) {
             size_t len = strlen(de->d_name);
             if (len > 4 && strcmp(de->d_name + len - 4, ".pad") == 0) {
                 char pbuf[1024];
                 snprintf(pbuf, sizeof(pbuf), "%s/%s", pads_path, de->d_name);
-                files[nf++] = strdup(pbuf);
+                files[nf++] = dup_str(pbuf);
             }
         }
         closedir(d);
         qsort(files, (size_t)nf, sizeof(char *), cmp_str);
     } else {
-        files[nf++] = strdup(pads_path);
+        files[nf++] = dup_str(pads_path);
     }
 
-    CheckCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.rom = &rom;
-    ctx.spec = &spec;
-    ctx.check_p2 = check_p2;
-    ctx.max_log_viols = max_log;
-    pthread_mutex_init(&ctx.mu, NULL);
-    if (log_path) ctx.logf = fopen(log_path, "w");
+    CheckCtx *ctx = (CheckCtx *)calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        for (int fi = 0; fi < nf; fi++) free(files[fi]);
+        phi_free(spec);
+        free(spec);
+        return 1;
+    }
+    ctx->rom = &rom;
+    ctx->spec = spec;
+    ctx->check_p2 = check_p2;
+    ctx->max_log_viols = max_log;
+    ctx->rng_seed = rng_seed;
+    pthread_mutex_init(&ctx->mu, NULL);
+    if (log_path) ctx->logf = fopen(log_path, "w");
 
     /* Phase 1: Replay all pad files and collect seed reservoir */
     double t0 = now_sec();
@@ -671,10 +714,10 @@ int cmd_phi_check(int argc, char **argv) {
 
         for (size_t s = 0; s < mv.count; s++) {
             int n0 = -2;
-            int32_t phi0 = phi_eval(&spec, st.ram, &n0);
-            if (phi_is_end(&spec, st.ram)) {
-                ctx.total_end_checks++;
-                if (phi0 != 0) ctx.total_end_viols++;
+            int32_t phi0 = phi_eval(spec, st.ram, &n0);
+            if (phi_is_end(spec, st.ram)) {
+                ctx->total_end_checks++;
+                if (phi0 != 0) ctx->total_end_viols++;
             }
             /* Always sample node-transition boundary states + strided states */
             if ((s % seed_stride == 0 || n0 != prev_n) && n_seeds < 65536) {
@@ -691,16 +734,16 @@ int cmd_phi_check(int argc, char **argv) {
 
             GapState before = st;
             GapError ge = gap_step_fast(&rom, &st, mv.frames[s].p1, mv.frames[s].p2);
-            ctx.total_transitions++;
-            if (ge != GAP_OK) { ctx.total_errors++; break; }
+            ctx->total_transitions++;
+            if (ge != GAP_OK) { ctx->total_errors++; break; }
             int n1 = -2;
-            int32_t phi1 = phi_eval(&spec, st.ram, &n1);
-            if (phi_is_end(&spec, st.ram)) {
-                ctx.total_end_checks++;
-                if (phi1 != 0) ctx.total_end_viols++;
+            int32_t phi1 = phi_eval(spec, st.ram, &n1);
+            if (phi_is_end(spec, st.ram)) {
+                ctx->total_end_checks++;
+                if (phi1 != 0) ctx->total_end_viols++;
             }
             if (phi0 > 1 + phi1) {
-                record_violation(&ctx, bname, s, &before, mv.frames[s].p1, mv.frames[s].p2,
+                record_violation(ctx, bname, s, &before, mv.frames[s].p1, mv.frames[s].p2,
                                  phi0, phi1, n0, n1);
             }
         }
@@ -709,89 +752,92 @@ int cmd_phi_check(int argc, char **argv) {
 
     double t1 = now_sec();
     printf("phase1(runs=%d): transitions=%llu seeds=%zu viols=%llu (%.2fs)\n",
-           nf, (unsigned long long)ctx.total_transitions, n_seeds,
-           (unsigned long long)ctx.total_step_viols, t1 - t0);
+           nf, (unsigned long long)ctx->total_transitions, n_seeds,
+           (unsigned long long)ctx->total_step_viols, t1 - t0);
     fflush(stdout);
 
-    ctx.seeds = seeds;
-    ctx.n_seeds = n_seeds;
+    ctx->seeds = seeds;
+    ctx->n_seeds = n_seeds;
 
     if (all256_n > 0 && n_seeds > 0) {
         double ta = now_sec();
-        uint64_t prev_tr = ctx.total_transitions;
-        ctx.mode = 0;
-        ctx.all256_count = all256_n;
-        run_phase(&ctx, threads);
+        uint64_t prev_tr = ctx->total_transitions;
+        ctx->mode = 0;
+        ctx->all256_count = all256_n;
+        run_phase(ctx, threads);
         double tb = now_sec();
         printf("phase2(all256=%zu): +%llu transitions (total=%llu) viols=%llu (%.2fs, %.0f st/s)\n",
-               all256_n, (unsigned long long)(ctx.total_transitions - prev_tr),
-               (unsigned long long)ctx.total_transitions,
-               (unsigned long long)ctx.total_step_viols,
-               tb - ta, (double)(ctx.total_transitions - prev_tr) / (tb - ta + 1e-9));
+               all256_n, (unsigned long long)(ctx->total_transitions - prev_tr),
+               (unsigned long long)ctx->total_transitions,
+               (unsigned long long)ctx->total_step_viols,
+               tb - ta, (double)(ctx->total_transitions - prev_tr) / (tb - ta + 1e-9));
         fflush(stdout);
     }
 
     if (beam_starts > 0 && n_seeds > 0) {
         double ta = now_sec();
-        uint64_t prev_tr = ctx.total_transitions;
-        ctx.mode = 2;
-        ctx.beam_starts = beam_starts;
-        ctx.beam_width = beam_width;
-        ctx.beam_horizon = beam_horizon;
-        run_phase(&ctx, threads);
+        uint64_t prev_tr = ctx->total_transitions;
+        ctx->mode = 2;
+        ctx->beam_starts = beam_starts;
+        ctx->beam_width = beam_width;
+        ctx->beam_horizon = beam_horizon;
+        run_phase(ctx, threads);
         double tb = now_sec();
         printf("phase3(beam=%zu W=%d H=%d): +%llu transitions (total=%llu) viols=%llu (%.2fs, %.0f st/s)\n",
                beam_starts, beam_width, beam_horizon,
-               (unsigned long long)(ctx.total_transitions - prev_tr),
-               (unsigned long long)ctx.total_transitions,
-               (unsigned long long)ctx.total_step_viols,
-               tb - ta, (double)(ctx.total_transitions - prev_tr) / (tb - ta + 1e-9));
+               (unsigned long long)(ctx->total_transitions - prev_tr),
+               (unsigned long long)ctx->total_transitions,
+               (unsigned long long)ctx->total_step_viols,
+               tb - ta, (double)(ctx->total_transitions - prev_tr) / (tb - ta + 1e-9));
         fflush(stdout);
     }
 
     if (total_walks > 0 && n_seeds > 0) {
         double ta = now_sec();
-        uint64_t prev_tr = ctx.total_transitions;
-        ctx.mode = 1;
-        ctx.walks_per_thread = (total_walks + (size_t)threads - 1) / (size_t)threads;
-        ctx.walk_len = walk_len;
-        run_phase(&ctx, threads);
+        uint64_t prev_tr = ctx->total_transitions;
+        ctx->mode = 1;
+        ctx->walks_per_thread = (total_walks + (size_t)threads - 1) / (size_t)threads;
+        ctx->walk_len = walk_len;
+        run_phase(ctx, threads);
         double tb = now_sec();
         printf("phase4(walks=%zu len=%d): +%llu transitions (total=%llu) viols=%llu (%.2fs, %.0f st/s)\n",
                total_walks, walk_len,
-               (unsigned long long)(ctx.total_transitions - prev_tr),
-               (unsigned long long)ctx.total_transitions,
-               (unsigned long long)ctx.total_step_viols,
-               tb - ta, (double)(ctx.total_transitions - prev_tr) / (tb - ta + 1e-9));
+               (unsigned long long)(ctx->total_transitions - prev_tr),
+               (unsigned long long)ctx->total_transitions,
+               (unsigned long long)ctx->total_step_viols,
+               tb - ta, (double)(ctx->total_transitions - prev_tr) / (tb - ta + 1e-9));
         fflush(stdout);
     }
 
     double dt = now_sec() - t0;
     printf("SUMMARY: transitions=%llu end_checks=%llu end_viols=%llu step_viols=%llu classes=%d errors=%llu time=%.2fs rate=%.0f st/s\n",
-           (unsigned long long)ctx.total_transitions,
-           (unsigned long long)ctx.total_end_checks,
-           (unsigned long long)ctx.total_end_viols,
-           (unsigned long long)ctx.total_step_viols,
-           ctx.n_vclasses,
-           (unsigned long long)ctx.total_errors,
-           dt, (double)ctx.total_transitions / (dt + 1e-9));
+           (unsigned long long)ctx->total_transitions,
+           (unsigned long long)ctx->total_end_checks,
+           (unsigned long long)ctx->total_end_viols,
+           (unsigned long long)ctx->total_step_viols,
+           ctx->n_vclasses,
+           (unsigned long long)ctx->total_errors,
+           dt, (double)ctx->total_transitions / (dt + 1e-9));
 
-    if (ctx.n_vclasses > 0) {
-        printf("=== Violation classes (%d) ===\n", ctx.n_vclasses);
-        for (int i = 0; i < ctx.n_vclasses; i++) {
-            ViolClass *vc = &ctx.vclasses[i];
+    if (ctx->n_vclasses > 0) {
+        printf("=== Violation classes (%d) ===\n", ctx->n_vclasses);
+        for (int i = 0; i < ctx->n_vclasses; i++) {
+            ViolClass *vc = &ctx->vclasses[i];
             printf("  [%2d] count=%-8llu max_drop=%-6d %s -> %s | sample(%s s=%zu p1=%02X p2=%02X %d->%d) pcs=[%s]\n",
                    i, (unsigned long long)vc->count, vc->max_drop,
-                   node_name_safe(&spec, vc->n0), node_name_safe(&spec, vc->n1),
+                   node_name_safe(spec, vc->n0), node_name_safe(spec, vc->n1),
                    vc->sample_tag, vc->sample_step, vc->sample_p1, vc->sample_p2,
                    vc->sample_p0, vc->sample_p1v, vc->pcs);
         }
     }
 
-    if (ctx.logf) fclose(ctx.logf);
-    pthread_mutex_destroy(&ctx.mu);
+    int rc = (ctx->total_end_viols == 0 && ctx->total_step_viols == 0) ? 0 : 1;
+    if (ctx->logf) fclose(ctx->logf);
+    pthread_mutex_destroy(&ctx->mu);
+    free(ctx);
     free(seeds);
     for (int fi = 0; fi < nf; fi++) free(files[fi]);
-    phi_free(&spec);
-    return (ctx.total_end_viols == 0 && ctx.total_step_viols == 0) ? 0 : 1;
+    phi_free(spec);
+    free(spec);
+    return rc;
 }

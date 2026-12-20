@@ -269,6 +269,30 @@ static int32_t eval_edge(const PhiSpec *s, const PhiEdge *e, const uint8_t ram[G
         }
 
         case PHI_EDGE_POS_FWD: {
+            if (e->flags & PHI_FLAG_BUCKET) {
+                uint8_t sh = e->bucket_shift;
+                uint8_t xmask = (sh >= 8u) ? 0x00u : (uint8_t)(0xFFu << sh);
+                int32_t pg = (s->px_page_addr >= 0) ? (int32_t)ram[s->px_page_addr] : 0;
+                int32_t xx = (s->px_x_addr >= 0) ? (int32_t)(ram[s->px_x_addr] & xmask) : 0;
+                int32_t cur_px = (pg << 8) | xx;
+                if (e->flags & PHI_FLAG_LOOP) {
+                    if (ram[e->loop_flag_addr] == (uint8_t)e->loop_flag_val && cur_px < e->loop_thresh) {
+                        cur_px += e->loop_shift;
+                    }
+                }
+                int32_t cur_b = cur_px >> sh;
+                int32_t tgt_b = e->p1 >> sh;
+                double r = (tgt_b > cur_b) ? (double)(tgt_b - cur_b) : 0.0;
+                if (e->flags & PHI_FLAG_TALLY) {
+                    r = apply_tally(s, r, ram);
+                } else if (e->flags & PHI_FLAG_TALLY_RAW) {
+                    r += (double)read_game_timer(s, ram);
+                }
+                if (e->flags & PHI_FLAG_GRID) return apply_grid_dbl(s, r, e->add, ram, e->post_grid) + tail;
+                int32_t c = (int32_t)floor(r) + e->add;
+                if (c < 0) c = 0;
+                return c + tail;
+            }
             int32_t pos256;
             int32_t f0 = 0;
             if (e->flags & PHI_FLAG_USE_SCR) {
@@ -324,6 +348,20 @@ static int32_t eval_edge(const PhiSpec *s, const PhiEdge *e, const uint8_t ram[G
         }
 
         case PHI_EDGE_POS_REV: {
+            if (e->flags & PHI_FLAG_BUCKET) {
+                uint8_t sh = e->bucket_shift;
+                uint8_t xmask = (sh >= 8u) ? 0x00u : (uint8_t)(0xFFu << sh);
+                int32_t pg = (s->px_page_addr >= 0) ? (int32_t)ram[s->px_page_addr] : 0;
+                int32_t xx = (s->px_x_addr >= 0) ? (int32_t)(ram[s->px_x_addr] & xmask) : 0;
+                int32_t cur_b = ((pg << 8) | xx) >> sh;
+                int32_t tgt_b = e->p1 >> sh;
+                double r = (cur_b > tgt_b) ? (double)(cur_b - tgt_b) : 0.0;
+                if (e->flags & PHI_FLAG_TALLY) r = apply_tally(s, r, ram);
+                if (e->flags & PHI_FLAG_GRID) return apply_grid_dbl(s, r, e->add, ram, e->post_grid) + tail;
+                int32_t c = (int32_t)floor(r) + e->add;
+                if (c < 0) c = 0;
+                return c + tail;
+            }
             int32_t sub = ((e->flags & PHI_FLAG_USE_SUB) && s->px_sub_addr >= 0) ? (int32_t)ram[s->px_sub_addr] : 0;
             int32_t pos256 = (px << 8) | sub;
             double dist256 = (double)(pos256 - e->p1 * 256);
@@ -341,6 +379,28 @@ static int32_t eval_edge(const PhiSpec *s, const PhiEdge *e, const uint8_t ram[G
              * e->addr = cond_addr, e->p1 = cond_val (trigger reached when ram[addr] == p1)
              * e->p2 = trig_px, e->p3 = pipe_px, e->p4 = trig_scr (unused; folded into trig_px)
              */
+            if (e->flags & PHI_FLAG_BUCKET) {
+                uint8_t sh = e->bucket_shift;
+                uint8_t xmask = (sh >= 8u) ? 0x00u : (uint8_t)(0xFFu << sh);
+                int32_t pg = (s->px_page_addr >= 0) ? (int32_t)ram[s->px_page_addr] : 0;
+                int32_t xx = (s->px_x_addr >= 0) ? (int32_t)(ram[s->px_x_addr] & xmask) : 0;
+                int32_t cur_b = ((pg << 8) | xx) >> sh;
+                int32_t trig_b = e->p2 >> sh;
+                int32_t pipe_b = e->p3 >> sh;
+                double r;
+                if (ram[e->addr] != (uint8_t)e->p1) {
+                    int32_t fwd = (trig_b > cur_b) ? (trig_b - cur_b) : 0;
+                    int32_t bck = (trig_b > pipe_b) ? (trig_b - pipe_b) : 0;
+                    r = (double)(fwd + bck);
+                } else {
+                    r = (cur_b > pipe_b) ? (double)(cur_b - pipe_b) : 0.0;
+                }
+                if (e->flags & PHI_FLAG_TALLY) r = apply_tally(s, r, ram);
+                if (e->flags & PHI_FLAG_GRID) return apply_grid_dbl(s, r, e->add, ram, e->post_grid) + tail;
+                int32_t c = (int32_t)floor(r) + e->add;
+                if (c < 0) c = 0;
+                return c + tail;
+            }
             int32_t sub = ((e->flags & PHI_FLAG_USE_SUB) && s->px_sub_addr >= 0) ? (int32_t)ram[s->px_sub_addr] : 0;
             int32_t pos256 = (px << 8) | sub;
             double r;
@@ -511,6 +571,11 @@ static int parse_flags(char **toks, int start, int nt, PhiEdge *e) {
             if (parse_hex_or_dec(toks[++i], &e->scr_target) != 0) return -1;
             if (parse_hex_or_dec(toks[++i], &e->scr_vmax) != 0) return -1;
             e->flags |= PHI_FLAG_MAX_SCR;
+        } else if (strcmp(toks[i], "bucket") == 0 && i + 1 < nt) {
+            int32_t sh;
+            if (parse_hex_or_dec(toks[++i], &sh) != 0 || sh < 1 || sh > 8) return -1;
+            e->bucket_shift = (uint8_t)sh;
+            e->flags |= PHI_FLAG_BUCKET;
         } else {
             return -1;
         }
@@ -1072,4 +1137,144 @@ int32_t phi_eval(const PhiSpec *s, const uint8_t ram[GAP_RAM_SIZE], int *node_ou
         if (v < best) best = v;
     }
     return best < 0 ? 0 : best;
+}
+
+static void add_pred_mask(const PhiSpec *s, const PhiPred *pr, uint8_t m[GAP_RAM_SIZE]) {
+    switch (pr->kind) {
+        case PHI_PRED_EQ:
+        case PHI_PRED_NE:
+        case PHI_PRED_IN:
+            m[pr->addr & 0x7FFu] |= 0xFFu;
+            break;
+        case PHI_PRED_BIT:
+            m[pr->addr & 0x7FFu] |= (uint8_t)pr->v1;
+            break;
+        case PHI_PRED_EQ16:
+            m[pr->addr & 0x7FFu] |= 0xFFu;
+            m[pr->addr2 & 0x7FFu] |= 0xFFu;
+            break;
+        case PHI_PRED_PX_IN:
+            if (s->px_page_addr >= 0) m[s->px_page_addr] |= 0xFFu;
+            if (s->px_x_addr >= 0) m[s->px_x_addr] |= 0xFFu;
+            break;
+        case PHI_PRED_SCR_IN:
+            if (s->scr_page_addr >= 0) m[s->scr_page_addr] |= 0xFFu;
+            if (s->scr_x_addr >= 0) m[s->scr_x_addr] |= 0xFFu;
+            break;
+    }
+}
+
+static void add_edge_mask(const PhiSpec *s, const PhiEdge *e, uint8_t m[GAP_RAM_SIZE]) {
+    if (e->flags & PHI_FLAG_GRID) {
+        if (s->grid_addr >= 0) m[s->grid_addr] |= 0xFFu;
+        if (s->freeze_addr >= 0) m[s->freeze_addr] |= 0xFFu;
+    }
+    if (e->flags & (PHI_FLAG_TALLY | PHI_FLAG_TALLY_RAW)) {
+        for (int i = 0; i < s->gt_digits; i++) m[s->gt_addr[i]] |= 0xFFu;
+        if ((e->flags & PHI_FLAG_TALLY) && s->gt_ctrl_addr >= 0) m[s->gt_ctrl_addr] |= 0xFFu;
+    }
+    if (e->flags & PHI_FLAG_LOOP) {
+        m[e->loop_flag_addr & 0x7FFu] |= 0xFFu;
+    }
+    switch (e->kind) {
+        case PHI_EDGE_CONST:
+            break;
+        case PHI_EDGE_TIMER:
+            m[e->addr & 0x7FFu] |= 0xFFu;
+            break;
+        case PHI_EDGE_SUB_TIMER:
+        case PHI_EDGE_ADD_TIMER:
+            if (e->p2 != 0) m[e->addr & 0x7FFu] |= 0xFFu;
+            break;
+        case PHI_EDGE_SCREEN_LOAD:
+            m[e->addr & 0x7FFu] |= 0xFFu;
+            m[e->addr2 & 0x7FFu] |= 0xFFu;
+            break;
+        case PHI_EDGE_INTERIM:
+            if (s->grid_addr >= 0) m[s->grid_addr] |= 0xFFu;
+            break;
+        case PHI_EDGE_TALLY:
+            for (int i = 0; i < s->gt_digits; i++) m[s->gt_addr[i]] |= 0xFFu;
+            break;
+        case PHI_EDGE_POS_FWD:
+        case PHI_EDGE_POS_REV:
+        case PHI_EDGE_TURNAROUND:
+            if (e->kind == PHI_EDGE_TURNAROUND) m[e->addr & 0x7FFu] |= 0xFFu;
+            if (e->flags & PHI_FLAG_BUCKET) {
+                uint8_t sh = e->bucket_shift;
+                uint8_t xmask = (sh >= 8u) ? 0x00u : (uint8_t)(0xFFu << sh);
+                if (s->px_page_addr >= 0) m[s->px_page_addr] |= 0xFFu;
+                if (s->px_x_addr >= 0 && xmask) m[s->px_x_addr] |= xmask;
+            } else {
+                if (e->flags & PHI_FLAG_USE_SCR) {
+                    if (s->scr_page_addr >= 0) m[s->scr_page_addr] |= 0xFFu;
+                    if (s->scr_x_addr >= 0) m[s->scr_x_addr] |= 0xFFu;
+                    if ((e->flags & PHI_FLAG_USE_SUB) && s->scr_carry_addr >= 0) m[s->scr_carry_addr] |= 0xFFu;
+                } else {
+                    if (s->px_page_addr >= 0) m[s->px_page_addr] |= 0xFFu;
+                    if (s->px_x_addr >= 0) m[s->px_x_addr] |= 0xFFu;
+                }
+                if ((e->flags & PHI_FLAG_USE_SUB) && s->px_sub_addr >= 0) m[s->px_sub_addr] |= 0xFFu;
+                if (e->amax > 0) {
+                    if (s->vel_spd_addr >= 0) m[s->vel_spd_addr] |= 0xFFu;
+                    if (s->vel_frac_addr >= 0) m[s->vel_frac_addr] |= 0xFFu;
+                }
+            }
+            break;
+        case PHI_EDGE_POS_PWL:
+            if (s->px_page_addr >= 0) m[s->px_page_addr] |= 0xFFu;
+            if (s->px_x_addr >= 0) m[s->px_x_addr] |= 0xFFu;
+            if ((e->flags & PHI_FLAG_USE_SUB) && s->px_sub_addr >= 0) m[s->px_sub_addr] |= 0xFFu;
+            break;
+        case PHI_EDGE_ENEMY_FLIGHT:
+            if (s->px_page_addr >= 0) m[s->px_page_addr] |= 0xFFu;
+            if (s->px_x_addr >= 0) m[s->px_x_addr] |= 0xFFu;
+            if ((e->flags & PHI_FLAG_USE_SUB) && s->px_sub_addr >= 0) m[s->px_sub_addr] |= 0xFFu;
+            if (e->amax > 0 && s->vel_spd_addr >= 0) m[s->vel_spd_addr] |= 0xFFu;
+            if (e->amax > 0 && s->vel_frac_addr >= 0) m[s->vel_frac_addr] |= 0xFFu;
+            for (int k = 0; k < s->enemy_slots; k++) {
+                if (s->enemy_flag_base >= 0) m[(s->enemy_flag_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_id_base >= 0) m[(s->enemy_id_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_xpage_base >= 0) m[(s->enemy_xpage_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_xpos_base >= 0) m[(s->enemy_xpos_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_sub_base >= 0) m[(s->enemy_sub_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_vx_base >= 0) m[(s->enemy_vx_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_state_base >= 0) m[(s->enemy_state_base + k) & 0x7FFu] |= 0xFFu;
+            }
+            break;
+        case PHI_EDGE_ENEMY_Y_TIMER:
+            for (int k = 0; k < s->enemy_slots; k++) {
+                if (s->enemy_flag_base >= 0) m[(s->enemy_flag_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_id_base >= 0) m[(s->enemy_id_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_ypos_base >= 0) m[(s->enemy_ypos_base + k) & 0x7FFu] |= 0xFFu;
+            }
+            break;
+        case PHI_EDGE_ENEMY_STIMER:
+            if (s->grid_addr >= 0 && (e->flags & PHI_FLAG_GRID)) m[s->grid_addr] |= 0xFFu;
+            for (int k = 0; k < s->enemy_slots; k++) {
+                if (s->enemy_flag_base >= 0) m[(s->enemy_flag_base + k) & 0x7FFu] |= 0xFFu;
+                if (s->enemy_id_base >= 0) m[(s->enemy_id_base + k) & 0x7FFu] |= 0xFFu;
+                m[(e->addr + k) & 0x7FFu] |= 0xFFu;
+            }
+            break;
+    }
+}
+
+void phi_node_read_mask(const PhiSpec *s, int node_idx, uint8_t out_mask[GAP_RAM_SIZE]) {
+    memset(out_mask, 0, GAP_RAM_SIZE);
+    for (int i = 0; i < s->n_end_preds; i++) add_pred_mask(s, &s->end_preds[i], out_mask);
+    if (node_idx < 0 || node_idx >= s->n_nodes) return;
+    const PhiNode *n = &s->nodes[node_idx];
+    for (int p = 0; p < n->n_preds; p++) add_pred_mask(s, &n->preds[p], out_mask);
+    for (int j = 0; j < n->n_edges; j++) add_edge_mask(s, &n->edges[j], out_mask);
+}
+
+void phi_global_read_mask(const PhiSpec *s, uint8_t out_mask[GAP_RAM_SIZE]) {
+    memset(out_mask, 0, GAP_RAM_SIZE);
+    for (int i = 0; i < s->n_end_preds; i++) add_pred_mask(s, &s->end_preds[i], out_mask);
+    for (int idx = 0; idx < s->n_nodes; idx++) {
+        const PhiNode *n = &s->nodes[idx];
+        for (int p = 0; p < n->n_preds; p++) add_pred_mask(s, &n->preds[p], out_mask);
+        for (int j = 0; j < n->n_edges; j++) add_edge_mask(s, &n->edges[j], out_mask);
+    }
 }

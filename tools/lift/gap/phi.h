@@ -72,6 +72,7 @@ typedef enum {
 #define PHI_FLAG_USE_SUB   0x10u
 #define PHI_FLAG_MAX_SCR   0x20u
 #define PHI_FLAG_TALLY_RAW 0x40u
+#define PHI_FLAG_BUCKET    0x80u
 
 typedef struct {
     PhiEdgeKind kind;
@@ -102,6 +103,9 @@ typedef struct {
     int n_pwl;
     int32_t pwl_x[PHI_MAX_PWL_SEGS + 1];
     int32_t pwl_v[PHI_MAX_PWL_SEGS];
+
+    /* Optional bit-masked position bucket shift (PHI_FLAG_BUCKET, 1..8) */
+    uint8_t bucket_shift;
 } PhiEdge;
 
 typedef struct {
@@ -200,5 +204,12 @@ int32_t phi_eval(const PhiSpec *spec, const uint8_t ram[GAP_RAM_SIZE], int *node
 
 /* Lookup node index by name (-1 if not found). */
 int phi_find_node(const PhiSpec *spec, const char *name);
+
+/* Compute the exact per-byte bitmask of RAM bits read by phi_eval for node_idx
+ * (node_idx == -1 for END, -2 for DEFAULT, or 0..n_nodes-1). */
+void phi_node_read_mask(const PhiSpec *spec, int node_idx, uint8_t out_mask[GAP_RAM_SIZE]);
+
+/* Compute the union of bitmasks read across all nodes (plus end predicates). */
+void phi_global_read_mask(const PhiSpec *spec, uint8_t out_mask[GAP_RAM_SIZE]);
 
 #endif /* LIFT_GAP_PHI_H */

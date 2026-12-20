@@ -750,3 +750,319 @@ log.
 Ranks 1 to 7 are about 97.5% of `phi(Start)`. The last line of the private log's analysis
 carries over: rank 8 can be deferred or settled by exact search near three flagpoles, and
 ranks 1 to 7 need only coarse invariants per level once the overflows of rank 1 are bounded.
+
+---
+
+## 9. Coarse Bit-Masked Potential Family (`psi_0`–`psi_3`)
+
+> **Measurement, not proof:** Every number in Sections 9–11 is **measurement and
+> falsification** on the lifted machine; **none of it is proved**. Zero violations across
+> `10^8`–`10^9` transitions hardens each `psi_k`, and one-step abstract closure measures how
+> much of the resulting candidate certificate already closes under the existing known-bits
+> abstract interpreter (`tools/lift/abs`), but only the proved Rattle checker establishes
+> soundness.
+
+The full arithmetic potential `phi` (`16,398` steps) computes divisions, piecewise-linear
+velocity terms, sub-pixel carries, and multi-slot enemy distances. By contrast, the proved
+certificate checker (`RLFT` v1) represents each **member** as a single bit-mask cube — one
+`(val, mask)` constraint per RAM byte and CPU register — with **one constant `h`** on the
+member. To bridge `phi` to the checker, we extended `tools/lift/gap/phi.{h,c}` with a
+bit-masked position-bucket mode (`bucket <shift>`, reading only the page byte and the top
+`8 - shift` bits of the low coordinate via mask `0xFF << shift`) and exact per-node and global
+read-mask reporting (`phi_node_read_mask`, `phi_global_read_mask`).
+
+From coarsest to finest, we generated and hardened eight bit-masked potentials `psi_k` (all
+game-specific parameter files, address tables, and logs live only in the private work folder):
+
+- **`psi_0` (route alone):** reads only the bytes that identify where in the route graph the
+  machine is (mode, task, world, level, sub-area, screen-load step, player state). Because any
+  class with a self-loop can drop by at most `1` on exit under `psi(s) <= 1 + psi(s')`, `psi_0`
+  gives the exact shortest route-hop count across the game (`180` steps, zero timers, zero
+  grid, zero position).
+- **`psi_1` (route + self-decrementing timers + 21-step grid — recommended first target):** adds
+  the countdown timers that advance by themselves (screen loads, interim timers, pipe and
+  post-flagpole animations, final victory countdown) and the 21-step grid counter with its
+  freeze timer and pause flag. Still reads **zero** position, velocity, sub-pixel, or
+  game-timer bytes.
+- **`psi_1t` (`psi_1` + decimal game timer):** adds the three decimal game-timer digits and
+  their sub-counter (`+4` bytes) so each flagpole level charges the unavoidable game-timer
+  tally (`+1,785` steps over `psi_1`, still zero position or velocity).
+- **`psi_2a`, `psi_2b`, `psi_2c`, `psi_2` (`psi_1` + bit-masked position buckets):** adds the
+  horizontal page byte and progressively more top bits of the low coordinate (`shift = 8`
+  page-only, `shift = 6` top 2 bits / 64 px per step, `shift = 4` top 4 bits / 16 px per step,
+  and `shift = 2` land / `shift = 1` underwater = 4 px/step land and 2 px/step water). A
+  power-of-two bucket step of 4 px/step on land automatically bounds walking, running, moving
+  platforms, and wall ejection in a single mask, with zero velocity or sub-pixel bytes.
+- **`psi_3` (`psi_2` + decimal game timer + non-scrolling rooms + bucketed turnarounds):**
+  combines the finest bit-masked position buckets with the game-timer tally, non-scrolling
+  walk-in and bonus rooms, and bucketed warp-zone / final-castle turnarounds (`11,944` steps,
+  **67.1% of 17,809**, still reading zero velocity, acceleration, sub-pixel, or enemy-flight
+  state).
+
+### 9.1 Family summary (measured, `1715` Start → Victory = `17,809` L-steps)
+
+| Variant | `psi(Start)` | `% of 17,809` | `% of phi (16,398)` | Nodes | Bytes read | Bits read | Distinct masks | Transitions checked | End checks (`viols`) | Step viols |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`psi_0`** | **180** | 1.0% | 1.1% | 1,229 | 18 | 144 | 1 | 107,601,359 | 61,326 (`0`) | **0** |
+| **`psi_1`** *(rec.)* | **2,863** | 16.1% | 17.5% | 998 | 44 | 352 | 1 | **1,059,997,795** | 779,601 (`0`) | **0** |
+| **`psi_1t`** | **4,648** | 26.1% | 28.3% | 998 | 48 | 384 | 1 | 107,599,559 | 97,505 (`0`) | **0** |
+| `psi_2a` (page only) | 2,902 | 16.3% | 17.7% | 1,041 | 45 | 360 | 1 | 107,600,459 | 85,489 (`0`) | **0** |
+| `psi_2b` (top 2 bits) | 3,242 | 18.2% | 19.8% | 1,041 | 46 | 362 | 2 | 107,600,159 | 85,489 (`0`) | **0** |
+| `psi_2c` (top 4 bits) | 4,588 | 25.8% | 28.0% | 1,041 | 46 | 364 | 2 | 107,600,159 | 85,489 (`0`) | **0** |
+| **`psi_2`** (4 / 2 px) | **10,140** | 56.9% | 61.8% | 1,041 | 46 | 367 | 2 | 107,600,159 | 85,489 (`0`) | **0** |
+| **`psi_3`** | **11,944** | 67.1% | 72.8% | 1,041 | 50 | 399 | 2 | 107,600,159 | 85,489 (`0`) | **0** |
+
+*All eight variants read every byte through a single exact mask (`0xFF`) except the low
+position coordinate in `psi_2b`–`psi_3`, which adds one partial mask (distinct non-zero masks
+`= 2`). The 44 bytes of `psi_1` comprise the 18 route bytes, 3 grid/pause/freeze bytes, 4
+countdown/load timers, 4 animation/interim counters, and 15 bytes for the five enemy-slot
+entries that carry the final-castle victory timer.*
+
+### 9.2 Per-level breakdown (`1715`, L-steps, same level boundaries as Section 7)
+
+| Level | `1715` | `psi_0` | **`psi_1`** | `psi_1t` | `psi_2a` | `psi_2b` | `psi_2c` | `psi_2` | **`psi_3`** | Full `phi` (`s5`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Start → `1-1` | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| **1-1** | 1,899 | 19 | 300 | 699 | 303 | 340 | 486 | 990 | 1,412 | 1,782 |
+| **1-2** | 1,868 | 30 | 396 | 396 | 390 | 423 | 555 | 1,084 | 1,154 | 1,699 |
+| **4-1** | 2,227 | 19 | 313 | 712 | 318 | 360 | 526 | 1,190 | 1,553 | 2,076 |
+| **4-2** | 1,726 | 30 | 422 | 422 | 418 | 436 | 507 | 792 | 864 | 1,216 |
+| **8-1** | 3,041 | 19 | 308 | 602 | 322 | 392 | 672 | 1,789 | 2,026 | 3,000 |
+| **8-2** | 2,142 | 19 | 312 | 711 | 316 | 356 | 515 | 1,152 | 1,516 | 2,097 |
+| **8-3** | 2,100 | 19 | 312 | 606 | 316 | 356 | 513 | 1,144 | 1,408 | 1,908 |
+| **8-4** | 2,805 | 24 | 499 | 499 | 518 | 578 | 813 | 1,998 | 2,010 | 2,619 |
+| **Total (L-steps)** | **17,809** | **180** | **2,863** | **4,648** | **2,902** | **3,242** | **4,588** | **10,140** | **11,944** | **16,398** |
+| **Gap vs. 17,809** | 0 | 17,629 | 14,946 | 13,161 | 14,907 | 14,567 | 13,221 | 7,669 | 5,865 | 1,411 |
+
+### 9.3 Violations found while building `psi_0`–`psi_3` and how each was priced
+
+Every violation surfaced by `phi-check` on the coarse family was a real game transition or an
+interaction between discretization and an already-known mechanism (full violation logs are in
+the private work folder):
+
+1. **Underground warp-level pipe exit and halfway respawn (`psi_0`):** exiting a horizontal
+   pipe in the second warp level passes through the generic sub-area reload state, and
+   re-entering after a halfway respawn clears the halfway flag into the underground drop node;
+   both edges were added to the route-only graph.
+2. **Wrong-pipe descent and reload in the final castle (`psi_0`):** descending any non-forward
+   pipe in the looping castle rooms reloads into the first room regardless of the destination
+   page, and taking damage mid-descent returns to the originating room; adding room-scoped
+   wrong-pipe nodes and a catch-all first-room reload resolved all violations without lowering
+   `psi_0(Start)`.
+3. **Discrete bucket drop vs. grid freeze during wall ejection (`psi_2a`–`psi_3`):** unlike
+   continuous position (where a 1-pixel wall ejection costs `0.4` steps, so `0.4 + 0.5 <= 1.0`
+   when a grid-freeze timer decays concurrently), crossing a discrete bucket boundary drops the
+   bucket term by a full `1.0` step, producing a `1.5`-step (rounded to `2`) drop when combined
+   with grid rounding during a freeze. Dropping grid-ceiling rounding on bucketed play and
+   pre-play edges (while retaining it on interim screens, post-flagpole stages, and warp
+   transitions) eliminated the violation cleanly across all five bucketed variants.
+4. **Coarse-bucket walk-through shortcut in the final castle (`psi_2a`):** under page-only
+   buckets (256 px/step), walking through the looping rooms without using the forward pipe
+   costs fewer bucket steps than the pipe's fixed load animation, so wrong-pipe reload nodes
+   also had to carry the walk-through edge.
+5. **Off-route halfway respawn missing level tail (`psi_1`, found at 347M transitions):** in
+   the first `10^9`-scale campaign on `psi_1`, two random-walk pit deaths in an off-route world
+   dropped by 158 and 164 steps because halfway-respawn load nodes off the warp route bypassed
+   the level's own post-flagpole sequence. Routing every non-warp halfway respawn through its
+   own play node fixed both `psi_1` and `psi_1t` with zero effect on `psi(Start)`, after which
+   `psi_1` survived `1,059,997,795` transitions (`5` independent RNG shards, `779,601` end
+   checks) with zero violations.
+
+**Recommendation:** **`psi_1` (`2,863` steps)** is our recommended first whole-game
+certificate target. It delivers `15.9x` the bound of `psi_0` without requiring any position,
+velocity, or speed-limit invariant, uses a single full-byte mask across 44 bytes, and keeps the
+sampled class table under 45,000 members (~952 MB plain text). `psi_1t` (`4,648` steps) adds
+`+1,785` steps for only four extra bytes, but multiplying active play by ~400 decimal timer
+states inflates the unsplit class table by roughly an order of magnitude; it becomes the clear
+second target once timer states are handled relationally or by a compact split. `psi_3`
+(`11,944` steps) shows that coarse power-of-two position buckets alone recover **72.8%** of the
+full arithmetic `phi` without touching velocity or sub-pixel physics.
+
+---
+
+## 10. Sample-Driven Member Hulls, Concrete Fixpoint, and `RLFT` Mapping
+
+### 10.1 Construction (`lift-gap members`)
+
+`tools/lift/gap/members.{h,c}` implements a generic candidate-certificate generator:
+
+1. **Equivalence class key:** For each concrete state at handler entry, evaluate `psi` to find
+   its matched route node `n` and extract the values of all bytes in `phi_node_read_mask(n)`
+   masked by their per-node bit masks (plus the `started` bit for pre-Start vs. post-Start
+   separation). By construction, `psi` is constant on every class (`constancy_viols` is
+   checked on every observation).
+2. **Bit-hull accumulation:** Across all four sampling phases (all 20 published runs,
+   exhaustive 256-input P1 + 64 P2/joint sweeps, adversarial beam search, and multi-style
+   random walks), each class maintains the bitwise meet (exact known-bits hull `(val, mask)`)
+   over all 2,048 RAM bytes, all 7 byte-sized registers (`A, X, Y, S, P, shift0, shift1`), and
+   all `TriBool` control flags, along with a reservoir of concrete samples.
+3. **Concrete fixpoint widening:** Using a multi-threaded worker pool (`--threads`), every
+   stored concrete sample in every class is stepped across all 256 controller-1 inputs plus 64
+   controller-2 / joint inputs. Every concrete successor is checked for `psi(c') >= psi(c) - 1`,
+   recorded in the class successor graph, and folded into its class hull (adding any newly
+   discovered class). Rounds repeat until a fixpoint is reached (`0` new classes and `0` bits
+   dropped across all stored samples).
+
+### 10.2 Plain-text format and field-for-field `RLFT` v1 mapping
+
+`lift-gap members` writes two plain-text files in the private work folder:
+
+- **Member file (`# rlft-members-v1`):** header lines `# rlft-members-v1`, `# goals
+  ADDR:VAL:MASK ...`, `# count N`, followed by one line per class:
+  ```text
+  id=<u32> h=<i32> kind=<KIND_*> pc=<HEX4|*> started=<0|1|2> \
+    a=<V:M> x=<V:M> y=<V:M> s=<V:M> p=<V:M> sh0=<V:M> sh1=<V:M> \
+    nmi=<0|1|2> vb=<0|1|2> np=<0|1|2> ni=<0|1|2> str=<0|1|2> dmc=<0|1|2> mut=<u32> \
+    node=<NAME> samples=<u64> ram=<ADDR4:VAL2:MASK2,...|->
+  ```
+- **Successor graph (`# rlft-graph-v1`):** header lines `# rlft-graph-v1`, `# edges E`,
+  followed by one line `<src_id> <dst_id> <observed_count>` per directed edge (sorted).
+
+Every line maps field-for-field onto the binary `RLFT` v1 tables:
+
+| Text field | `RLFT` v1 table & field | Size / encoding |
+|---|---|---|
+| `# goals ADDR:VAL:MASK` | `GoalRec.{addr, val, mask}` | 4 B each; `(val & !mask) == 0` |
+| `id` | Index in `MemberRec[]` | `0 .. member_count - 1` |
+| `h` | `MemberRec.h` | `u32` (non-negative lower bound) |
+| `kind` | `MemberRec.kind` | `0=KIND_ZERO` (`h==0`), `2=KIND_UNTIL_RTI` (`h>0`) |
+| `pc` (`HEX4` vs. `*`) | `MemberRec.{pc_known, pc}` | `1` + `u16` if exact; `0` + `0` if `*` |
+| `started` | `MemberRec.started` | `TriBool` (`0=False, 1=True, 2=Any`) |
+| `a, x, y, s, p, sh0, sh1` | `MemberRec.{a..shift1}_{val, mask}` | `2` B each (`AbsByte`, canonical) |
+| `nmi, vb, np, ni, str, dmc` | `MemberRec.{nmi_enabled..dmc_active}` | `TriBool` (`1` B each; `dmc=0` supports `require_dmc_silent`) |
+| `mut` | `MemberRec.min_until_tick` | `u32` |
+| `ram=ADDR:VAL:MASK,...` | Contiguous slice `RamRec[ram_start .. +ram_len]` | 4 B each, strictly ascending `addr`, `mask != 0` |
+| Graph edges `(src, dst)` | Contiguous slice `TargetRec[start .. +len]` | `u32` target member index |
+| `node`, `samples` | Diagnostic metadata only | Omitted in binary `RLFT` |
+
+**What the text format cannot yet supply for a complete `RLFT` binary:**
+
+1. **`InputNodeRec[]` input-partition DAG:** the graph file gives the flat union of observed
+   successor classes per member (equivalent to a single `INPUT_LEAF` with no bit-splits). Dead
+   steps and steps whose single abstract exit covers all inputs need no split, but decision
+   steps that branch to different `h` values on a specific button (e.g., pressing Start on the
+   title screen) require `INPUT_SPLIT` nodes partitioning the 16 `(pad0, pad1)` bits.
+2. **Boundary boilerplate:** `Header.init_member` (a `KIND_UNTIL_NMI` member stepping from
+   power-on through the reset sequence to the first NMI) and `Header.all_states_member`
+   (`KIND_ZERO`, `h=0`, all fields unconstrained, `ram_len=0`), plus `Header.{flags, bound_t,
+   max_nodes, prg_len}`.
+3. **`KIND_SPLIT` and mid-frame cutpoints:** `KIND_SPLIT` intermediate nodes (strictly ordered
+   `i < child_zero, child_one`) and `KIND_UNTIL_PC` / `KIND_UNTIL_NMI` cutpoints (needed to
+   merge normal frames with `$2002`-loop overrun frames).
+
+**Format-expressiveness findings (`RLFT` v1 vs. bit-masked potentials):**
+
+1. **Non-cube predicates create overlapping hulls:** because `RLFT` members are single bitwise
+   cubes `(val, mask)` per byte, non-power-of-two ranges and ordered fallback predicates widen
+   into cubes that can intersect sibling classes. Among the `903` `psi_0` hulls, we measured
+   **36 overlapping pairs** (`16` with *different* `h` values and `20` with the same `h`).
+   Overlapping members are still sound in `RLFT` (a concrete state in two members satisfies
+   both bounds), provided each member's own cube is closed under its own `h`; where the widened
+   cube admits an out-of-range value (such as the 3 `UNSAFE` jump-table members below), a
+   `KIND_SPLIT` DAG is required to partition the non-convex set into exact cubes.
+2. **Carry across bit-mask bucket boundaries (`psi_2`–`psi_3`):** in a bit-cube domain without
+   relational constraints, adding a small constant (`+2` or `+3`) to a bucketed coordinate
+   whose low bits are unknown (`mask = 0xFC`) smears carry uncertainty into bit 2 (`mask =
+   0xF8`), straddling two adjacent buckets in a single abstract exit. Closing bucketed
+   potentials in `RLFT` therefore requires either pre-step `KIND_SPLIT` down to exact low bits
+   (a `4x` member factor) or a domain extension (intervals / octagons).
+
+### 10.3 Member statistics (`psi_0` and recommended `psi_1`, measured)
+
+| Metric | `psi_0` (`h(Start) = 180`) | **`psi_1` (`h(Start) = 2,863`)** |
+|---|---:|---:|
+| Total classes (members) | **903** | **44,342** |
+| Directed edges in successor graph | 1,520 | 76,769 |
+| Plain-text member file size | 19.8 MB (`19,820,037` B) | 951.9 MB (`998,124,314` B) |
+| Concrete fixpoint rounds to convergence | 3 | 61 (`0` new classes / `0` bits at round 61) |
+| Classes added during concrete fixpoint | 0 | 1,338 |
+| Hull bits dropped during concrete fixpoint | 921 | 2,567,101 |
+| `psi` constancy violations / step violations | **0 / 0** | **0 / 0** |
+| Total known bits across all members | 13,502,727 | 702,472,061 |
+| Avg fully-known RAM bytes / member (of 2,048) | 1,732.6 (84.6%) | 1,898.6 (92.7%) |
+| Avg partly-known RAM bytes / member | 246.2 (12.0%) | 130.8 (6.4%) |
+| Avg fully-unknown RAM bytes / member | 69.2 (3.4%) | 18.6 (0.9%) |
+| Classes with `< 10` samples | 0 (0.0%) | 397 (0.9%) |
+| Classes with `< 100` samples | **9** (1.0%) | **433** (1.0%) |
+| Classes with `100 .. 999` samples | 37 (4.1%) | 2,237 (5.0%) |
+| Classes with `>= 1,000` samples | 857 (94.9%) | 41,672 (94.0%) |
+
+**Three largest class families (what drives class count):**
+
+- In **`psi_0` (`903` classes):** route-only nodes split only on sub-mode, screen-load counter,
+  or page bucket inside the looping final castle (`12` classes in the largest single node; `6`
+  in sub-area warp-reload and level-entry nodes).
+- In **`psi_1` (`44,336` classes):** class count is dominated by **Cartesian products of two
+  independent counters/timers** read simultaneously on the same node:
+  1. **Active-play nodes (`1,353` / `1,243` / `1,011` classes in the top three levels):**
+     product of the 21-step grid counter (`21` phases) × the grid-freeze timer (which takes
+     dozens of values during power-up/damage animations) × the pause flag.
+  2. **Pipe-animation nodes (`1,280` classes in the largest bonus-exit pipe):** product of the
+     pipe-animation countdown timer (~60 steps) × the 21-step grid counter (`21` phases).
+  3. **Post-flagpole sequence nodes (`1,209` / `1,177` / `1,010` / `965` classes in the top
+     stages):** product of the post-flagpole sub-timer × the 21-step grid counter (× freeze
+     timer).
+
+---
+
+## 11. One-Step Abstract Closure (`lift-gap abs-close`)
+
+To measure how close these concrete hulls already are to a machine-checked invariant, we linked
+`tools/lift/abs/{rom.c,step.c}` (read-only) into `lift-gap abs-close`. Each non-zero member's
+hull is converted to an `AbsState` and stepped once through `abs_step_nmi` (`KIND_UNTIL_RTI`)
+with **both controller inputs completely unknown (`top`)** and full R1 safety and
+side-condition checks enabled. Each stepped member is classified as:
+
+- **`CLOSED`:** the abstract step completed with zero safety violations, and every abstract exit
+  is a subset of some member with `h' >= h - 1`.
+- **`ESCAPE`:** the abstract step completed safely, but at least one exit fell outside all
+  members with `h' >= h - 1`. We record which bytes escaped and whether weakening only
+  *non-key* bits of the closest valid target (`--widen-rounds`) absorbs the escape without
+  violating any key bit or lowering `h`.
+- **`GIVEUP`:** the abstract step hit an internal budget (`path_limit = 2,048`,
+  `write_limit`, `jump_limit`, or `total_instr_limit = 2,000,000`).
+- **`UNSAFE`:** the abstract step reported a possible R1 safety violation (such as an indirect
+  jump target leaving ROM).
+
+### 11.1 Closure results on `psi_0` (`903` total, `2` zero, `901` stepped, all 65,536 inputs unknown)
+
+| Pass | Closed | `% closed` | Escape (`widenable`) | Give-up | Unsafe |
+|---|---:|---:|---:|---:|---:|
+| **Round 0** (raw concrete sample hulls) | 124 / 901 | **13.8%** | 324 (`324` — 100%) | 450 | 3 |
+| Round 1 (after 1 non-key hull widening) | 342 / 901 | 38.0% | 106 (`106`) | 450 | 3 |
+| Round 2 | 401 / 901 | 44.5% | 47 (`47`) | 450 | 3 |
+| Round 3 | 418 / 901 | 46.4% | 30 (`30`) | 450 | 3 |
+| Round 4 | 420 / 901 | 46.6% | 28 (`28`) | 450 | 3 |
+| Round 7 | 429 / 901 | 47.6% | 19 (`19`) | 450 | 3 |
+| **Round 8 (fixpoint, `0` bits changed)** | **448 / 901** | **49.7%** | **0 (`0`)** | **450** | **3** |
+
+**Key finding:** Every single `psi_0` member whose abstract step completed without hitting a
+budget or safety limit closed **100% (`448 / 448`)** after weakening only non-key bits across
+169 non-key RAM addresses (sound-channel counters, the unkeyed 21-step grid counter, the frame
+counter, VRAM/music buffer pointers, and scratchpad bytes; **zero** registers and **zero**
+route-key bits escaped). Furthermore, widening non-key bits did **not** create a single new
+`GIVEUP` or `UNSAFE` (`450` and `3` remained invariant from Round 0 through Round 8).
+
+By game phase (after Round 8):
+- **Loading and interim screens:** **`446 / 582` (76.6%) CLOSED**, `133` give-up, `3` unsafe.
+- **Title, death, and game over:** **`2 / 21` (9.5%) CLOSED**, `19` give-up.
+- **Active play (`0 / 106`), flagpole/victory (`0 / 151`), pipes/vines/intros (`0 / 29`),
+  other (`0 / 12`):** **0% closed** — every single member hits an abstract-step `GIVEUP` before
+  reaching `RTI`.
+
+### 11.2 Ranked obstacles and what each needs from the abstract domain
+
+All `453` non-closed `psi_0` members (`450` `GIVEUP` + `3` `UNSAFE`) cluster tightly into five
+distinct causes (exact PCs and per-address escape counts are in the private work folder):
+
+| Rank | Outcome & cause | Members | Share of non-closed | What happens in the handler | What the abstract domain needs |
+|---:|---|---:|---:|---|---|
+| **1** | `GIVEUP` (`path_limit`) — VRAM transfer loop | **323** | **71.3%** | A tight loop copies bytes from the VRAM update buffer to the PPU data port while decrementing a length counter; because the length byte is unknown, each iteration forks on the loop branch until `path_limit = 2,048`. | **Loop-head widening / PPU-write loop summary:** collapse loops that only stream to the write-only PPU data port and advance a pointer/counter. Eliminating this single site unlocks >70% of all remaining members. |
+| **2** | `GIVEUP` (`total_instr_limit`) — clear, scroll, and engine loops | **68** | **15.0%** | Loops with unknown trip counts (memory clears, attribute/scroll updates, engine sweeps) exhaust the `2,000,000`-instruction budget across forked paths. | **Loop invariant / widening at backward branches** instead of unrolling unknown trip counts. |
+| **3** | `GIVEUP` (`write_limit`) — tile-buffer and OAM sprite shadow writes | **51** | **11.3%** | Indirect indexed stores to the metatile block buffer (`31`) and indexed stores to the 256-byte OAM sprite shadow page (`20` across three sites) fan out past the scatter-write cap when the index has unknown bits. | **Write-only region abstraction for OAM shadow RAM** (never read back by gameplay logic) plus coarse sound widening over bounded buffer ranges instead of aborting on `write_limit`. |
+| **4** | `GIVEUP` (`jump_limit`, `5`) + `UNSAFE` (`pc_out_of_rom`, `3`) — indirect jump-table dispatch | **8** | **1.8%** | The indirect jump-table helper loads a handler address from a table indexed by a partially unknown byte; either the index fans out past `jump_limit`, or a non-convex hull includes an out-of-range index pointing outside ROM (all 3 `UNSAFE` hits occur on level-entry setup frames). | **`KIND_SPLIT` on the jump-table index byte** (or an interval/value-set bound keeping the index inside the table). |
+| **5** | `GIVEUP` (`path_limit`) — audio engine and NMI exit fan-out | **4** | **0.9%** | Path explosion inside audio-channel updates (`3`) and NMI epilogue (`1`). | **Dead-region / audio-RAM abstraction** (audio state does not feed back into gameplay or route bytes). |
+
+*Note: one member may hit a loop-budget `GIVEUP` before reaching later sites (e.g., an active
+play member blocked at Rank 1 may subsequently encounter Rank 3 once Rank 1 is summarized);
+solving Rank 1 first is therefore the highest-leverage next step for `tools/lift/abs`.*
