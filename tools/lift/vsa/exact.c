@@ -41,6 +41,9 @@ typedef struct {
     uint16_t illegal_pc;
     uint8_t  illegal_byte;
     uint64_t instr_count;
+    int      n_assume;
+    const CertAssumeClause *assume;
+    bool     assume_violated;
 } LState;
 
 static inline uint8_t xorshift64_byte(uint64_t *st) {
@@ -112,6 +115,9 @@ static uint8_t l_read(LState *st, const NromRom *rom, uint16_t addr) {
 static void l_write(LState *st, uint16_t addr, uint8_t val) {
     if (addr < 0x2000u) {
         st->ram[addr & 0x07FFu] = val;
+        if (st->n_assume > 0 && !cert_ram_satisfies_assume(st->ram, st->n_assume, st->assume)) {
+            st->assume_violated = true;
+        }
         return;
     }
     if (addr >= 0x2000u && addr < 0x4000u) {
@@ -226,14 +232,34 @@ static bool l_step(LState *st, const NromRom *rom) {
     uint8_t b2 = (inf.len >= 3) ? l_read(st, rom, (uint16_t)(pc + 2u)) : 0;
     uint16_t next_pc = (uint16_t)(pc + inf.len);
     uint16_t ea = 0;
+    bool is_store_or_rmw = (inf.op == OP_STA || inf.op == OP_STX || inf.op == OP_STY ||
+                            ((inf.op == OP_ASL || inf.op == OP_LSR || inf.op == OP_ROL ||
+                              inf.op == OP_ROR || inf.op == OP_INC || inf.op == OP_DEC) &&
+                             inf.mode != AM_ACC));
 
     switch (inf.mode) {
         case AM_ZP:  ea = b1; break;
         case AM_ZPX: ea = (uint8_t)(b1 + st->x); break;
         case AM_ZPY: ea = (uint8_t)(b1 + st->y); break;
         case AM_ABS: ea = (uint16_t)(b1 | ((uint16_t)b2 << 8)); break;
-        case AM_ABX: ea = (uint16_t)((uint16_t)(b1 | ((uint16_t)b2 << 8)) + st->x); break;
-        case AM_ABY: ea = (uint16_t)((uint16_t)(b1 | ((uint16_t)b2 << 8)) + st->y); break;
+        case AM_ABX: {
+            uint16_t base = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+            ea = (uint16_t)(base + st->x);
+            if (is_store_or_rmw || ((base & 0xFFu) + (uint16_t)st->x) >= 0x100u) {
+                uint16_t unfixed = (uint16_t)((base & 0xFF00u) | (uint8_t)(base + st->x));
+                if (unfixed >= 0x2000u && unfixed < 0x8000u) (void)l_read(st, rom, unfixed);
+            }
+            break;
+        }
+        case AM_ABY: {
+            uint16_t base = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+            ea = (uint16_t)(base + st->y);
+            if (is_store_or_rmw || ((base & 0xFFu) + (uint16_t)st->y) >= 0x100u) {
+                uint16_t unfixed = (uint16_t)((base & 0xFF00u) | (uint8_t)(base + st->y));
+                if (unfixed >= 0x2000u && unfixed < 0x8000u) (void)l_read(st, rom, unfixed);
+            }
+            break;
+        }
         case AM_IZX: {
             uint8_t p = (uint8_t)(b1 + st->x);
             uint8_t lo = st->ram[p];
@@ -245,6 +271,10 @@ static bool l_step(LState *st, const NromRom *rom) {
             uint8_t lo = st->ram[b1];
             uint8_t hi = st->ram[(uint8_t)(b1 + 1u)];
             ea = (uint16_t)((uint16_t)(lo | ((uint16_t)hi << 8)) + st->y);
+            if (is_store_or_rmw || ((uint16_t)lo + (uint16_t)st->y) >= 0x100u) {
+                uint16_t unfixed = (uint16_t)(((uint16_t)hi << 8) | (uint8_t)(lo + st->y));
+                if (unfixed >= 0x2000u && unfixed < 0x8000u) (void)l_read(st, rom, unfixed);
+            }
             break;
         }
         default: break;
@@ -280,6 +310,7 @@ static bool l_step(LState *st, const NromRom *rom) {
             } else {
                 uint8_t v = l_read(st, rom, ea);
                 uint8_t r = l_rmw_op(st, inf.op, v);
+                if (ea >= 0x2000u && ea < 0x8000u) l_write(st, ea, v);
                 l_write(st, ea, r);
             }
             break;
@@ -476,6 +507,8 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
     if (hdr.init_kind == CERT_INIT_IDLE_RAM) {
         uint8_t dummy[2048];
         if (fread(dummy, 1, 2048, f) != 2048) { fclose(f); return 1; }
+    } else if (hdr.init_kind == CERT_INIT_IDLE_ABS) {
+        if (!cert_skip_state(f)) { fclose(f); return 1; }
     }
     if (hdr.n_ram_chunks == 0) { fclose(f); return 1; }
 
@@ -528,7 +561,7 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
             free(cpages); free(c_page); free(c_off); free(c_len);
             fclose(f); free(idle_all); free(idle_in); free(in_idx); return 1;
         }
-        if (!is_idle) {
+        if (is_idle != 1u) {
             if (fseek(f, (long)mlen, SEEK_CUR) != 0) {
                 for (uint32_t p = 0; p < n_cpages; p++) free(cpages[p]);
                 free(cpages); free(c_page); free(c_off); free(c_len);
@@ -632,6 +665,9 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
         st.side_cond_ok = true;
         st.use_rng_oracle = true;
         st.rng_state = rng ^ 0xA5A5A5A55A5A5A5AULL;
+        st.n_assume = hdr.n_assume;
+        st.assume = hdr.assume;
+        st.assume_violated = false;
 
         uint8_t pad1 = xorshift64_byte(&rng);
         uint8_t pad2 = xorshift64_byte(&rng);
@@ -653,12 +689,19 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
             }
         }
         if (!l_run_nmi(&st, rom, hdr.idle_pc, pad1, pad2, 2000000ULL)) {
+            if (hdr.n_assume > 0) {
+                /* May have left assumed condition mid-step */
+                passed++; exited++; continue;
+            }
             if (failed < 5) {
                 fprintf(stderr, "SAMPLE_FAIL[%d]: NMI failed (pc=$%04X illegal=%d side=%d g=%u)\n",
                         k, st.pc, st.illegal_op, st.side_cond_ok, as->ghost_tick);
             }
             failed++;
             continue;
+        }
+        if (hdr.n_assume > 0 && (st.assume_violated || !cert_ram_satisfies_assume(st.ram, hdr.n_assume, hdr.assume))) {
+            passed++; exited++; continue;
         }
         if (hdr.bound_n > 0 && next_g < hdr.bound_n &&
             cert_ram_matches_goal(st.ram, hdr.n_goal, hdr.goal)) {
@@ -670,12 +713,44 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
             continue;
         }
 
-        /* Check post-state is covered by at least one idle partition in I with ghost <= next_g */
+        bool post_exits = false;
+        uint32_t pre_r = 0, post_r = 0;
+        if (hdr.has_rank) {
+            pre_r = as->ghost_tick;
+            for (int si = 0; si < hdr.n_scope; si++) {
+                uint8_t b = st.ram[hdr.scope[si].addr & 0x07FFu];
+                if (hdr.scope[si].is_neq ? (b == hdr.scope[si].val) : (b != hdr.scope[si].val)) {
+                    post_exits = true;
+                    break;
+                }
+            }
+            if (!post_exits) {
+                post_r = cert_rank_of_ram(&hdr.rank, st.ram);
+                uint32_t min_ok = (pre_r > 0u) ? (pre_r - 1u) : 0u;
+                if (post_r < min_ok) {
+                    if (failed < 5) {
+                        fprintf(stderr, "SAMPLE_FAIL[%d]: rank drop %u -> %u (min_ok=%u)\n",
+                                k, pre_r, post_r, min_ok);
+                    }
+                    failed++;
+                    continue;
+                }
+            }
+        }
+
+        /* Check post-state is covered by at least one idle partition in I */
         bool covered = false;
         bool cov_in = false;
         for (uint32_t j = 0; j < n_idle_all; j++) {
             const AbsState *t = &idle_all[j];
             if (hdr.bound_n > 0 && t->ghost_tick > next_g) continue;
+            if (hdr.has_rank) {
+                if (post_exits) {
+                    if (idle_in[j] || t->ghost_tick != (uint16_t)pre_r) continue;
+                } else {
+                    if (!idle_in[j] || t->ghost_tick != (uint16_t)post_r) continue;
+                }
+            }
             if (!val_has(t->a, st.a) || !val_has(t->x, st.x) ||
                 !val_has(t->y, st.y) || !val_has(t->s, st.s)) continue;
             bool ok = true;

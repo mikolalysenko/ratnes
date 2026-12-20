@@ -23,6 +23,7 @@ static const uint8_t CERT_MAGIC[CERT_MAGIC_LEN] = { 'R','A','T','V','S','A','0',
 #define CERT_MAX_SPLITS  24
 #define CERT_MAX_TARGETS 1024
 #define CERT_MAX_SCOPE   8
+#define CERT_MAX_ASSUME  4
 #define CERT_RAM_CHUNKS  32u
 #define CERT_CHUNK_BYTES 64u
 #define CERT_SPLIT_PRED_BIT  0x8000u /* split_addrs bit: 2-way (==0 vs !=0) split */
@@ -62,6 +63,57 @@ static inline bool cert_state_exits_scope(const AbsState *st, int n_scope,
     return false;
 }
 
+static inline bool cert_state_all_in_scope(const AbsState *st, int n_scope,
+                                           const CertScopeClause *sc) {
+    /* Returns true iff EVERY concrete state in `st` satisfies ALL clauses of `sc`. */
+    for (int i = 0; i < n_scope; i++) {
+        Val v = st->ram[sc[i].addr & 0x07FFu];
+        if (val_is_bot(v)) return true;
+        if (sc[i].is_neq) {
+            if (val_has(v, sc[i].val)) return false;
+        } else {
+            uint8_t c;
+            if (!val_is_const(v, &c) || c != sc[i].val) return false;
+        }
+    }
+    return true;
+}
+
+typedef void (*CertScopeSplitFn)(const AbsState *piece, bool is_exit, void *ctx);
+
+static inline void cert_split_state_by_scope_rec(AbsState *st, int n_scope,
+                                                 const CertScopeClause *sc, int idx,
+                                                 CertScopeSplitFn cb, void *ctx) {
+    if (idx >= n_scope) {
+        cb(st, false, ctx);
+        return;
+    }
+    uint16_t addr = sc[idx].addr & 0x07FFu;
+    Val saved = st->ram[addr];
+    if (val_is_bot(saved)) return;
+    Val mask_in, mask_out;
+    if (sc[idx].is_neq) {
+        mask_out = val_const(sc[idx].val);
+        mask_in  = val_top();
+        val_clr(&mask_in, sc[idx].val);
+    } else {
+        mask_in  = val_const(sc[idx].val);
+        mask_out = val_top();
+        val_clr(&mask_out, sc[idx].val);
+    }
+    Val v_out = val_meet(saved, mask_out);
+    if (!val_is_bot(v_out)) {
+        st->ram[addr] = v_out;
+        cb(st, true, ctx);
+    }
+    Val v_in = val_meet(saved, mask_in);
+    if (!val_is_bot(v_in)) {
+        st->ram[addr] = v_in;
+        cert_split_state_by_scope_rec(st, n_scope, sc, idx + 1, cb, ctx);
+    }
+    st->ram[addr] = saved;
+}
+
 static inline bool cert_state_can_match_goal(const AbsState *st, int n_goal,
                                              const CertScopeClause *goal) {
     /* Sound goal intersection test: returns true if SOME concrete state in `st`
@@ -93,16 +145,364 @@ static inline bool cert_ram_matches_goal(const uint8_t ram[2048], int n_goal,
 
 typedef enum {
     CERT_INIT_POWER_ON = 0,
-    CERT_INIT_IDLE_RAM = 1
+    CERT_INIT_IDLE_RAM = 1,
+    CERT_INIT_IDLE_ABS = 2
 } CertInitKind;
 
 typedef enum {
     CERT_TERM_INSTR       = 0, /* normal abs_step_instr (branch/JMP/JSR/RTS/RTI/yield) */
-    CERT_TERM_JUMP_ENGINE = 1, /* JSR JumpEngine (re-verified by checker from ROM) */
+    CERT_TERM_JUMP_ENGINE = 1, /* JSR to return-address table dispatcher (re-verified from ROM) */
     CERT_TERM_YIELD       = 2  /* direct yield to leader at current pc (no instruction) */
 } CertTermKind;
 
-#define CERT_HDR_FLAG_REL 0x01u /* reserved bit 0: header includes RelDiff/RelBudget config */
+#define CERT_HDR_FLAG_REL    0x01u /* reserved bit 0: header includes RelDiff/RelBudget config */
+#define CERT_HDR_FLAG_R1     0x02u /* reserved bit 1: verified under Theorem R1 safety check */
+#define CERT_HDR_FLAG_ASSUME 0x04u /* reserved bit 2: conditional certificate with explicit assumption */
+#define CERT_HDR_FLAG_RANK   0x08u /* reserved bit 3: rank-based progress certificate */
+
+#define CERT_MAX_RANK_BYTES   4
+#define CERT_MAX_EXIT_KINDS   8
+#define CERT_MAX_EXIT_CLAUSES 4
+
+typedef struct {
+    uint8_t  n_bytes;
+    uint16_t addrs[CERT_MAX_RANK_BYTES]; /* big-endian RAM addresses */
+    uint32_t target;
+    uint32_t divisor;
+} CertRankSpec;
+
+typedef struct {
+    char            name[16];
+    uint8_t         n_clauses;
+    CertScopeClause clauses[CERT_MAX_EXIT_CLAUSES];
+} CertExitKind;
+
+static inline uint32_t cert_rank_of_val(const CertRankSpec *rk, uint64_t val) {
+    if (val >= (uint64_t)rk->target) return 0u;
+    return (uint32_t)(((uint64_t)rk->target - val) / (uint64_t)rk->divisor);
+}
+
+static inline uint32_t cert_rank_of_ram(const CertRankSpec *rk, const uint8_t ram[2048]) {
+    uint64_t val = 0;
+    for (int i = 0; i < rk->n_bytes; i++) {
+        val = (val << 8) | (uint64_t)ram[rk->addrs[i] & 0x07FFu];
+    }
+    return cert_rank_of_val(rk, val);
+}
+
+static inline bool cert_rank_bounds(const CertRankSpec *rk, const AbsState *st,
+                                    uint32_t *r_min_out, uint32_t *r_max_out) {
+    uint64_t vmin = 0, vmax = 0;
+    for (int i = 0; i < rk->n_bytes; i++) {
+        Val v = st->ram[rk->addrs[i] & 0x07FFu];
+        if (val_is_bot(v)) return false;
+        vmin = (vmin << 8) | (uint64_t)val_min(v);
+        vmax = (vmax << 8) | (uint64_t)val_max(v);
+    }
+    *r_min_out = cert_rank_of_val(rk, vmax);
+    *r_max_out = cert_rank_of_val(rk, vmin);
+    return true;
+}
+
+static inline void cert_rank_val_interval(const CertRankSpec *rk, uint32_t r,
+                                          uint64_t *lo_out, uint64_t *hi_out) {
+    uint64_t max_v = (rk->n_bytes >= 8) ? UINT64_MAX : ((1ULL << (8 * rk->n_bytes)) - 1ULL);
+    uint64_t span = (uint64_t)rk->divisor - 1ULL;
+    if (r == 0u) {
+        *lo_out = ((uint64_t)rk->target > span) ? ((uint64_t)rk->target - span) : 0ULL;
+        *hi_out = max_v;
+        return;
+    }
+    uint64_t rD = (uint64_t)r * (uint64_t)rk->divisor;
+    if (rD > (uint64_t)rk->target) {
+        *lo_out = 1ULL; *hi_out = 0ULL;
+        return;
+    }
+    *hi_out = (uint64_t)rk->target - rD;
+    *lo_out = (*hi_out > span) ? (*hi_out - span) : 0ULL;
+}
+
+typedef void (*CertRankBoxFn)(const AbsState *box, uint16_t rank_v, void *ctx);
+
+static inline void cert_split_be_boxes_rec(AbsState *st, const CertRankSpec *rk, int bi,
+                                           uint64_t lo, uint64_t hi, uint16_t rank_v,
+                                           CertRankBoxFn cb, void *ctx) {
+    if (lo > hi) return;
+    if (bi == (int)rk->n_bytes) {
+        AbsState b = *st;
+        if (abs_reduce_rel(&b)) cb(&b, rank_v, ctx);
+        return;
+    }
+    int sh = 8 * ((int)rk->n_bytes - 1 - bi);
+    uint64_t sub_mask = (sh == 0) ? 0ULL : ((1ULL << sh) - 1ULL);
+    uint8_t b_lo = (uint8_t)((lo >> sh) & 0xFFu);
+    uint8_t b_hi = (uint8_t)((hi >> sh) & 0xFFu);
+    uint16_t addr = rk->addrs[bi] & 0x07FFu;
+    Val saved = st->ram[addr];
+    if (val_is_bot(saved)) return;
+
+    if (b_lo == b_hi) {
+        st->ram[addr] = val_meet(saved, val_const(b_lo));
+        if (!val_is_bot(st->ram[addr])) {
+            cert_split_be_boxes_rec(st, rk, bi + 1, lo & sub_mask, hi & sub_mask, rank_v, cb, ctx);
+        }
+        st->ram[addr] = saved;
+        return;
+    }
+    int mid_lo = b_lo, mid_hi = b_hi;
+    if ((lo & sub_mask) != 0ULL) {
+        st->ram[addr] = val_meet(saved, val_const(b_lo));
+        if (!val_is_bot(st->ram[addr])) {
+            cert_split_be_boxes_rec(st, rk, bi + 1, lo & sub_mask, sub_mask, rank_v, cb, ctx);
+        }
+        mid_lo++;
+    }
+    if ((hi & sub_mask) != sub_mask) {
+        st->ram[addr] = val_meet(saved, val_const(b_hi));
+        if (!val_is_bot(st->ram[addr])) {
+            cert_split_be_boxes_rec(st, rk, bi + 1, 0ULL, hi & sub_mask, rank_v, cb, ctx);
+        }
+        mid_hi--;
+    }
+    if (mid_lo <= mid_hi) {
+        st->ram[addr] = val_meet(saved, val_range((uint8_t)mid_lo, (uint8_t)mid_hi));
+        if (!val_is_bot(st->ram[addr])) {
+            cert_split_be_boxes_rec(st, rk, bi + 1, 0ULL, sub_mask, rank_v, cb, ctx);
+        }
+    }
+    st->ram[addr] = saved;
+}
+
+static inline void cert_split_state_by_rank(const AbsState *st, const CertRankSpec *rk,
+                                            CertRankBoxFn cb, void *ctx) {
+    uint32_t rmin = 0, rmax = 0;
+    if (!cert_rank_bounds(rk, st, &rmin, &rmax)) return;
+    if (rmax >= GHOST_NONE) rmax = GHOST_NONE - 1u;
+    AbsState tmp = *st;
+    for (uint32_t r = rmin; r <= rmax; r++) {
+        uint64_t lo = 0, hi = 0;
+        cert_rank_val_interval(rk, r, &lo, &hi);
+        cert_split_be_boxes_rec(&tmp, rk, 0, lo, hi, (uint16_t)r, cb, ctx);
+    }
+}
+
+static inline bool cert_exit_kind_can_match(const AbsState *st, const CertExitKind *ek) {
+    if (ek->n_clauses == 0) return false;
+    return cert_state_can_match_goal(st, ek->n_clauses, ek->clauses);
+}
+
+/* True iff `st` contains at least one concrete state matching NO declared exit kind (Finding 11A). */
+static inline bool cert_state_has_unnamed_exit_rec(AbsState *st, int n_ek,
+                                                   const CertExitKind *eks, int idx) {
+    if (idx == n_ek) return !abs_is_bot(st);
+    const CertExitKind *ek = &eks[idx];
+    if (ek->n_clauses == 0) return cert_state_has_unnamed_exit_rec(st, n_ek, eks, idx + 1);
+    for (int j = 0; j < ek->n_clauses; j++) {
+        uint16_t a = ek->clauses[j].addr & 0x07FFu;
+        Val saved = st->ram[a];
+        Val fail_v;
+        if (ek->clauses[j].is_neq) {
+            fail_v = val_meet(saved, val_const(ek->clauses[j].val));
+        } else {
+            fail_v = saved;
+            val_clr(&fail_v, ek->clauses[j].val);
+        }
+        if (!val_is_bot(fail_v)) {
+            st->ram[a] = fail_v;
+            bool found = cert_state_has_unnamed_exit_rec(st, n_ek, eks, idx + 1);
+            st->ram[a] = saved;
+            if (found) return true;
+        }
+    }
+    return false;
+}
+
+static inline bool cert_state_has_unnamed_exit(const AbsState *st, int n_ek,
+                                               const CertExitKind *eks) {
+    if (abs_is_bot(st)) return false;
+    AbsState tmp = *st;
+    return cert_state_has_unnamed_exit_rec(&tmp, n_ek, eks, 0);
+}
+
+/* True iff `st` contains a concrete state that exits `scope` AND matches NO declared exit kind. */
+static inline bool cert_state_has_unnamed_scope_exit(const AbsState *st,
+                                                     int n_scope, const CertScopeClause *sc,
+                                                     int n_ek, const CertExitKind *eks) {
+    if (abs_is_bot(st) || n_scope <= 0) return false;
+    AbsState tmp = *st;
+    for (int i = 0; i < n_scope; i++) {
+        uint16_t a = sc[i].addr & 0x07FFu;
+        Val saved = tmp.ram[a];
+        Val exit_v;
+        if (sc[i].is_neq) {
+            exit_v = val_meet(saved, val_const(sc[i].val));
+        } else {
+            exit_v = saved;
+            val_clr(&exit_v, sc[i].val);
+        }
+        if (!val_is_bot(exit_v)) {
+            tmp.ram[a] = exit_v;
+            bool found = cert_state_has_unnamed_exit_rec(&tmp, n_ek, eks, 0);
+            tmp.ram[a] = saved;
+            if (found) return true;
+        }
+    }
+    return false;
+}
+
+/* Minimal standalone SHA-256 for verdict commitments (Finding 9). */
+static inline uint32_t cert_sha_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static inline void cert_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+               ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = cert_sha_rotr(w[i - 15], 7) ^ cert_sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = cert_sha_rotr(w[i - 2], 17) ^ cert_sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = cert_sha_rotr(e, 6) ^ cert_sha_rotr(e, 11) ^ cert_sha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + K[i] + w[i];
+        uint32_t S0 = cert_sha_rotr(a, 2) ^ cert_sha_rotr(a, 13) ^ cert_sha_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+static inline void cert_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    uint32_t st[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    size_t off = 0;
+    while (off + 64u <= len) {
+        cert_sha256_block(st, data + off);
+        off += 64u;
+    }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = len - off;
+    if (rem > 0) memcpy(tail, data + off, rem);
+    tail[rem] = 0x80u;
+    size_t total_blk = (rem < 56u) ? 64u : 128u;
+    uint64_t bitlen = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; i++) tail[total_blk - 1u - (size_t)i] = (uint8_t)(bitlen >> (8 * i));
+    cert_sha256_block(st, tail);
+    if (total_blk == 128u) cert_sha256_block(st, tail + 64);
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        for (int j = 0; j < 8; j++) {
+            out_hex[i * 8 + j] = HEX[(st[i] >> (28 - 4 * j)) & 0xFu];
+        }
+    }
+    out_hex[64] = '\0';
+}
+
+static inline void cert_rom_sha256_hex(const NromRom *rom, char out_hex[65]) {
+    cert_sha256_hex(rom->prg, 32768u, out_hex);
+}
+
+typedef enum {
+    ASSUME_EQ = 0,
+    ASSUME_NE = 1,
+    ASSUME_LT = 2,
+    ASSUME_LE = 3,
+    ASSUME_GT = 4,
+    ASSUME_GE = 5
+} AssumeOp;
+
+typedef struct {
+    uint16_t addr;
+    uint8_t  val;
+    uint8_t  op; /* AssumeOp */
+} CertAssumeClause;
+
+static inline Val cert_assume_mask(uint8_t op, uint8_t v) {
+    switch (op) {
+        case ASSUME_EQ: return val_const(v);
+        case ASSUME_NE: { Val m = val_top(); val_clr(&m, v); return m; }
+        case ASSUME_LT: return (v == 0) ? val_bot() : val_range(0, (uint8_t)(v - 1u));
+        case ASSUME_LE: return val_range(0, v);
+        case ASSUME_GT: return (v == 255) ? val_bot() : val_range((uint8_t)(v + 1u), 255);
+        case ASSUME_GE: return val_range(v, 255);
+        default: return val_top();
+    }
+}
+
+static inline bool cert_ram_satisfies_assume(const uint8_t ram[2048], int n_assume,
+                                             const CertAssumeClause *as) {
+    for (int i = 0; i < n_assume; i++) {
+        uint8_t b = ram[as[i].addr & 0x07FFu];
+        switch (as[i].op) {
+            case ASSUME_EQ: if (!(b == as[i].val)) return false; break;
+            case ASSUME_NE: if (!(b != as[i].val)) return false; break;
+            case ASSUME_LT: if (!(b <  as[i].val)) return false; break;
+            case ASSUME_LE: if (!(b <= as[i].val)) return false; break;
+            case ASSUME_GT: if (!(b >  as[i].val)) return false; break;
+            case ASSUME_GE: if (!(b >= as[i].val)) return false; break;
+            default: break;
+        }
+    }
+    return true;
+}
+
+static inline bool cert_apply_assume(AbsState *st, int n_assume,
+                                     const CertAssumeClause *as) {
+    if (n_assume <= 0) return true;
+    for (int i = 0; i < n_assume; i++) {
+        uint16_t a = as[i].addr & 0x07FFu;
+        Val m = cert_assume_mask(as[i].op, as[i].val);
+        Val nv = val_meet(st->ram[a], m);
+        if (val_is_bot(nv)) return false;
+        if (!val_eq(nv, st->ram[a])) {
+            st->ram[a] = nv;
+            for (int r = 0; r < 3; r++) {
+                if (st->prov.reg_alias[r] == (int16_t)a) {
+                    Val *rp = abs_reg_ptr(st, r);
+                    *rp = val_meet(*rp, val_rotl(nv, st->prov.reg_alias_off[r]));
+                    if (val_is_bot(*rp)) return false;
+                }
+            }
+            if (!abs_reduce_rel(st)) return false;
+        }
+    }
+    return true;
+}
+
+static inline const char *cert_assume_op_str(uint8_t op) {
+    switch (op) {
+        case ASSUME_EQ: return "=";
+        case ASSUME_NE: return "!=";
+        case ASSUME_LT: return "<";
+        case ASSUME_LE: return "<=";
+        case ASSUME_GT: return ">";
+        case ASSUME_GE: return ">=";
+        default: return "?";
+    }
+}
 
 typedef struct {
     uint16_t addr_a;
@@ -136,6 +536,12 @@ typedef struct {
     uint8_t       n_rel_bud;
     CertRelDiff   rel_diff[MAX_REL_DIFF];
     CertRelBudget rel_bud[MAX_REL_BUDGET];
+    uint8_t          n_assume;
+    CertAssumeClause assume[CERT_MAX_ASSUME];
+    uint8_t          has_rank;
+    CertRankSpec     rank;
+    uint8_t          n_exit_kinds;
+    CertExitKind     exit_kinds[CERT_MAX_EXIT_KINDS];
 } CertHeader;
 
 static inline void cert_apply_rel_config(AbsState *st, const CertHeader *hdr) {
@@ -429,6 +835,32 @@ static inline bool cert_write_header(FILE *f, const CertHeader *hdr) {
                 !cert_w_u8(f, hdr->rel_bud[i].watch2)) return false;
         }
     }
+    if (hdr->reserved & CERT_HDR_FLAG_ASSUME) {
+        if (!cert_w_u8(f, hdr->n_assume)) return false;
+        for (int i = 0; i < hdr->n_assume; i++) {
+            if (!cert_w_u16(f, hdr->assume[i].addr) ||
+                !cert_w_u8(f, hdr->assume[i].val) ||
+                !cert_w_u8(f, hdr->assume[i].op)) return false;
+        }
+    }
+    if (hdr->reserved & CERT_HDR_FLAG_RANK) {
+        if (!cert_w_u8(f, hdr->rank.n_bytes) ||
+            !cert_w_u32(f, hdr->rank.target) ||
+            !cert_w_u32(f, hdr->rank.divisor)) return false;
+        for (int i = 0; i < hdr->rank.n_bytes; i++) {
+            if (!cert_w_u16(f, hdr->rank.addrs[i])) return false;
+        }
+        if (!cert_w_u8(f, hdr->n_exit_kinds)) return false;
+        for (int k = 0; k < hdr->n_exit_kinds; k++) {
+            if (fwrite(hdr->exit_kinds[k].name, 1, 16, f) != 16 ||
+                !cert_w_u8(f, hdr->exit_kinds[k].n_clauses)) return false;
+            for (int c = 0; c < hdr->exit_kinds[k].n_clauses; c++) {
+                if (!cert_w_u16(f, hdr->exit_kinds[k].clauses[c].addr) ||
+                    !cert_w_u8(f, hdr->exit_kinds[k].clauses[c].val) ||
+                    !cert_w_u8(f, hdr->exit_kinds[k].clauses[c].is_neq)) return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -482,6 +914,40 @@ static inline bool cert_read_header(FILE *f, CertHeader *hdr) {
                 !cert_r_u16(f, &hdr->rel_bud[i].reg_hi) ||
                 !cert_r_u8(f, &hdr->rel_bud[i].watch1) ||
                 !cert_r_u8(f, &hdr->rel_bud[i].watch2)) return false;
+        }
+    }
+    if (hdr->reserved & CERT_HDR_FLAG_ASSUME) {
+        if (!cert_r_u8(f, &hdr->n_assume) || hdr->n_assume == 0 ||
+            hdr->n_assume > CERT_MAX_ASSUME) return false;
+        for (int i = 0; i < hdr->n_assume; i++) {
+            if (!cert_r_u16(f, &hdr->assume[i].addr) ||
+                !cert_r_u8(f, &hdr->assume[i].val) ||
+                !cert_r_u8(f, &hdr->assume[i].op) ||
+                hdr->assume[i].op > ASSUME_GE) return false;
+        }
+    }
+    if (hdr->reserved & CERT_HDR_FLAG_RANK) {
+        hdr->has_rank = 1;
+        if (!cert_r_u8(f, &hdr->rank.n_bytes) || hdr->rank.n_bytes == 0 ||
+            hdr->rank.n_bytes > CERT_MAX_RANK_BYTES ||
+            !cert_r_u32(f, &hdr->rank.target) ||
+            !cert_r_u32(f, &hdr->rank.divisor) || hdr->rank.divisor == 0 ||
+            (hdr->rank.target / hdr->rank.divisor) >= GHOST_NONE) return false;
+        for (int i = 0; i < hdr->rank.n_bytes; i++) {
+            if (!cert_r_u16(f, &hdr->rank.addrs[i])) return false;
+        }
+        if (!cert_r_u8(f, &hdr->n_exit_kinds) || hdr->n_exit_kinds > CERT_MAX_EXIT_KINDS) return false;
+        for (int k = 0; k < hdr->n_exit_kinds; k++) {
+            if (fread(hdr->exit_kinds[k].name, 1, 16, f) != 16 ||
+                !cert_r_u8(f, &hdr->exit_kinds[k].n_clauses) ||
+                hdr->exit_kinds[k].n_clauses == 0 ||
+                hdr->exit_kinds[k].n_clauses > CERT_MAX_EXIT_CLAUSES) return false;
+            hdr->exit_kinds[k].name[15] = '\0';
+            for (int c = 0; c < hdr->exit_kinds[k].n_clauses; c++) {
+                if (!cert_r_u16(f, &hdr->exit_kinds[k].clauses[c].addr) ||
+                    !cert_r_u8(f, &hdr->exit_kinds[k].clauses[c].val) ||
+                    !cert_r_u8(f, &hdr->exit_kinds[k].clauses[c].is_neq)) return false;
+            }
         }
     }
     return true;
@@ -663,7 +1129,7 @@ static inline uint32_t cert_pack_meta(uint8_t *out, uint32_t cap, const AbsState
     pw_u8(&w, st->nmi_en);
     pw_u8(&w, st->nmi_disabled);
     pw_u8(&w, st->vbl_cleared);
-    pw_u8(&w, st->in_reset);
+    pw_u8(&w, (uint8_t)((st->in_reset & 1u) | ((st->nmi_inhibit & 1u) << 1) | ((st->reset_nmi_ever & 1u) << 2)));
     pw_u8(&w, st->port_strobe);
     pw_u8(&w, st->port_bit[0]);
     pw_u8(&w, st->port_bit[1]);
@@ -761,6 +1227,66 @@ static inline uint32_t cert_pack_meta(uint8_t *out, uint32_t cap, const AbsState
     return w.err ? 0u : w.pos;
 }
 
+/* Validate all deserialized indices and flags (Finding 14). */
+static inline bool cert_validate_reg_idx(int8_t r) {
+    return r >= -1 && r <= 2;
+}
+static inline bool cert_validate_ram_idx(int16_t a) {
+    return a >= -1 && a < 2048;
+}
+static inline bool cert_validate_meta_and_prov(const AbsState *st) {
+    if (val_is_bot(st->a) || val_is_bot(st->x) || val_is_bot(st->y) || val_is_bot(st->s))
+        return false;
+    if ((uint8_t)(st->p_can0 | st->p_can1) != 0xFFu) return false;
+    if ((st->p_can0 & FLAG_U) != 0 || (st->p_can1 & FLAG_B) != 0) return false;
+    if (st->nmi_en < 1u || st->nmi_en > 3u) return false;
+    if (st->nmi_disabled > 1u || st->vbl_cleared > 1u) return false;
+    if (st->in_reset > 1u || st->nmi_inhibit > 1u || st->reset_nmi_ever > 1u) return false;
+    if (st->port_strobe > 2u || st->start_mode > 1u) return false;
+    if ((st->port_bit[0] > 8u && st->port_bit[0] != 255u) ||
+        (st->port_bit[1] > 8u && st->port_bit[1] != 255u)) return false;
+    if (st->ptr16_n != 0u) return false; /* Ptr16Slot is unused/disallowed (Finding 14) */
+    const Provenance *p = &st->prov;
+    for (int i = 0; i < 3; i++) {
+        if (!cert_validate_ram_idx(p->reg_alias[i])) return false;
+    }
+    if (!cert_validate_reg_idx(p->nz_reg) || !cert_validate_ram_idx(p->nz_ram)) return false;
+    if (!cert_validate_reg_idx(p->cmp_reg) || !cert_validate_ram_idx(p->cmp_lhs_ram) ||
+        !cert_validate_ram_idx(p->cmp_rhs_ram)) return false;
+    if (!cert_validate_ram_idx(p->and_ram) || !cert_validate_ram_idx(p->bit_ram) ||
+        !cert_validate_ram_idx(p->carry_ram) || p->carry_bit > 7u) return false;
+    if (!cert_validate_reg_idx(p->idx_alias_val_reg) || !cert_validate_reg_idx(p->idx_alias_reg) ||
+        !cert_validate_reg_idx(p->idx_guard_reg)) return false;
+    if (!cert_validate_reg_idx(p->rom_val_reg) || !cert_validate_reg_idx(p->rom_idx_reg) ||
+        !cert_validate_ram_idx(p->rom_idx_ram) || p->rom_shift < -7 || p->rom_shift > 7) return false;
+    if (!cert_validate_ram_idx(p->srom_val_ram) || !cert_validate_ram_idx(p->srom_idx_ram) ||
+        p->srom_shift < -7 || p->srom_shift > 7) return false;
+    if (!cert_validate_reg_idx(p->cmp_rhs_rom_idx_reg) ||
+        !cert_validate_ram_idx(p->cmp_rhs_rom_idx_ram)) return false;
+    if (!cert_validate_reg_idx(p->izy_alias_reg) ||
+        !cert_validate_ram_idx(p->izy_alias_y_ram)) return false;
+    if (p->izy_guard_zp < -1 || p->izy_guard_zp > 255 ||
+        !cert_validate_ram_idx(p->izy_guard_y_ram)) return false;
+    for (int i = 0; i < st->rel_diff_n; i++) {
+        if (st->rel_diff_a[i] >= 2048u || st->rel_diff_b[i] >= 2048u || val_is_bot(st->rel_diff[i]))
+            return false;
+    }
+    for (int i = 0; i < st->rel_bud_n; i++) {
+        if (st->rel_bud_ctr[i] >= 2048u || st->rel_bud_lo[i] >= 2048u ||
+            st->rel_bud_hi[i] >= 2048u || st->rel_bud_lo[i] > st->rel_bud_hi[i])
+            return false;
+    }
+    return true;
+}
+
+static inline bool cert_validate_full_state(const AbsState *st) {
+    if (!cert_validate_meta_and_prov(st)) return false;
+    for (int i = 0; i < 2048; i++) {
+        if (val_is_bot(st->ram[i])) return false;
+    }
+    return true;
+}
+
 static inline bool cert_unpack_meta(const uint8_t *in, uint32_t len, AbsState *st) {
     PackReader r = { in, 0, len, false };
     st->a = pr_val(&r);
@@ -772,7 +1298,11 @@ static inline bool cert_unpack_meta(const uint8_t *in, uint32_t len, AbsState *s
     st->nmi_en       = pr_u8(&r);
     st->nmi_disabled = pr_u8(&r);
     st->vbl_cleared  = pr_u8(&r);
-    st->in_reset     = pr_u8(&r);
+    uint8_t rst_byte = pr_u8(&r);
+    if ((rst_byte & ~0x07u) != 0) return false;
+    st->in_reset       = (uint8_t)(rst_byte & 1u);
+    st->nmi_inhibit    = (uint8_t)((rst_byte >> 1) & 1u);
+    st->reset_nmi_ever = (uint8_t)((rst_byte >> 2) & 1u);
     st->port_strobe  = pr_u8(&r);
     st->port_bit[0]  = pr_u8(&r);
     st->port_bit[1]  = pr_u8(&r);
@@ -878,7 +1408,7 @@ static inline bool cert_unpack_meta(const uint8_t *in, uint32_t len, AbsState *s
             p->izy_guard_val = pr_val(&r);
         }
     }
-    return !r.err && r.pos == r.len;
+    return !r.err && r.pos == r.len && cert_validate_meta_and_prov(st);
 }
 
 static inline uint32_t cert_pack_state(uint8_t *out, uint32_t cap, const AbsState *st) {
@@ -892,7 +1422,7 @@ static inline uint32_t cert_pack_state(uint8_t *out, uint32_t cap, const AbsStat
     pw_u8(&w, st->nmi_en);
     pw_u8(&w, st->nmi_disabled);
     pw_u8(&w, st->vbl_cleared);
-    pw_u8(&w, st->in_reset);
+    pw_u8(&w, (uint8_t)((st->in_reset & 1u) | ((st->nmi_inhibit & 1u) << 1) | ((st->reset_nmi_ever & 1u) << 2)));
     pw_u8(&w, st->port_strobe);
     pw_u8(&w, st->port_bit[0]);
     pw_u8(&w, st->port_bit[1]);
@@ -1032,7 +1562,11 @@ static inline bool cert_unpack_state(const uint8_t *in, uint32_t len, AbsState *
     st->nmi_en       = pr_u8(&r);
     st->nmi_disabled = pr_u8(&r);
     st->vbl_cleared  = pr_u8(&r);
-    st->in_reset     = pr_u8(&r);
+    uint8_t rst_byte = pr_u8(&r);
+    if ((rst_byte & ~0x07u) != 0) return false;
+    st->in_reset       = (uint8_t)(rst_byte & 1u);
+    st->nmi_inhibit    = (uint8_t)((rst_byte >> 1) & 1u);
+    st->reset_nmi_ever = (uint8_t)((rst_byte >> 2) & 1u);
     st->port_strobe  = pr_u8(&r);
     st->port_bit[0]  = pr_u8(&r);
     st->port_bit[1]  = pr_u8(&r);
@@ -1163,7 +1697,7 @@ static inline bool cert_unpack_state(const uint8_t *in, uint32_t len, AbsState *
             p->izy_guard_val = pr_val(&r);
         }
     }
-    return !r.err && r.pos == r.len;
+    return !r.err && r.pos == r.len && cert_validate_full_state(st);
 }
 
 static inline bool cert_write_state(FILE *f, const AbsState *st) {
@@ -1173,18 +1707,50 @@ static inline bool cert_write_state(FILE *f, const AbsState *st) {
     return cert_w_u32(f, n) && fwrite(buf, 1, n, f) == n;
 }
 
-static inline bool cert_read_state(FILE *f, AbsState *st) {
+static inline bool cert_read_state_digest(FILE *f, AbsState *st, char out_hex[65]) {
     uint32_t n = 0;
     if (!cert_r_u32(f, &n) || n == 0u || n > CERT_PACK_MAX) return false;
     uint8_t buf[CERT_PACK_MAX];
     if (fread(buf, 1, n, f) != n) return false;
+    if (out_hex) cert_sha256_hex(buf, n, out_hex);
     return cert_unpack_state(buf, n, st);
+}
+
+static inline bool cert_read_state(FILE *f, AbsState *st) {
+    return cert_read_state_digest(f, st, NULL);
 }
 
 static inline bool cert_skip_state(FILE *f) {
     uint32_t n = 0;
     if (!cert_r_u32(f, &n) || n == 0u || n > CERT_PACK_MAX) return false;
     return fseek(f, (long)n, SEEK_CUR) == 0;
+}
+
+static inline bool cert_read_abs_file(const char *path, uint16_t *idle_pc_out, AbsState *st) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t magic[8];
+    uint16_t ipc = 0, mlen = 0;
+    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "VSAABS01", 8) != 0 ||
+        !cert_r_u16(f, &ipc) || !cert_r_u16(f, &mlen) || mlen == 0u || mlen > CERT_META_PACK_MAX) {
+        fclose(f); return false;
+    }
+    uint8_t mbuf[CERT_META_PACK_MAX];
+    if (fread(mbuf, 1, mlen, f) != mlen || !cert_unpack_meta(mbuf, mlen, st)) {
+        fclose(f); return false;
+    }
+    for (uint32_t c = 0; c < CERT_RAM_CHUNKS; c++) {
+        uint16_t clen = 0;
+        uint8_t cbuf[CERT_CHUNK_PACK_MAX];
+        if (!cert_r_u16(f, &clen) || clen == 0u || clen > CERT_CHUNK_PACK_MAX ||
+            fread(cbuf, 1, clen, f) != clen ||
+            !cert_unpack_chunk(cbuf, clen, &st->ram[c * CERT_CHUNK_BYTES])) {
+            fclose(f); return false;
+        }
+    }
+    fclose(f);
+    if (idle_pc_out) *idle_pc_out = ipc;
+    return true;
 }
 
 #endif /* LIFT_VSA_CERT_H */

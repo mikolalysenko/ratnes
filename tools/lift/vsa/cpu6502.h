@@ -267,4 +267,29 @@ static inline uint8_t cpu6502_norm_p(uint8_t p) {
     return (uint8_t)((p | FLAG_U) & (uint8_t)~FLAG_B);
 }
 
+/* Upper bound on CPU bus cycles for an official instruction (matches cpu-Bus.antt). */
+static inline uint32_t cpu6502_max_cycles(InstrInfo inf) {
+    bool is_rmw = (inf.op == OP_ASL || inf.op == OP_LSR || inf.op == OP_ROL ||
+                   inf.op == OP_ROR || inf.op == OP_INC || inf.op == OP_DEC) &&
+                  inf.mode != AM_ACC;
+    switch (inf.mode) {
+        case AM_IMP:
+            if (inf.op == OP_PHA || inf.op == OP_PHP) return 3u;
+            if (inf.op == OP_PLA || inf.op == OP_PLP) return 4u;
+            return 2u;
+        case AM_ACC: case AM_IMM: return 2u;
+        case AM_ZP:  return is_rmw ? 5u : 3u;
+        case AM_ZPX: case AM_ZPY: return is_rmw ? 6u : 4u;
+        case AM_ABS: return is_rmw ? 6u : 4u;
+        case AM_ABX: case AM_ABY: return is_rmw ? 7u : 5u;
+        case AM_IZX: case AM_IZY: return is_rmw ? 8u : 6u;
+        case AM_REL: return 4u;
+        case AM_JMP_ABS: return 3u;
+        case AM_JMP_IND: return 5u;
+        case AM_JSR: case AM_RTS: case AM_RTI: return 6u;
+        case AM_BRK: return 7u;
+        default: return 8u;
+    }
+}
+
 #endif /* LIFT_VSA_CPU6502_H */
