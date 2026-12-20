@@ -7,17 +7,46 @@ frames, master clocks, and rational time between any two of them.
 
 ```sh
 ratnes run ROM --movie FILE --split NAME=EVENT [--split NAME=EVENT ...] \
-    [--interval A..B ...]
+    [--interval A..B ...] [--splits FILE ...] [--time]
 ```
 
-Both `--split` and `--interval` are repeatable. Split names must be non-empty,
-unique, and must not contain whitespace, `=`, or `..`. Every name referenced by
-`--interval` must be defined by a `--split` option. Neither flag may be used
-with `--blargg`.
+`--split`, `--interval`, and `--splits` are all repeatable and may be mixed
+freely; an interval defined in one source may reference splits defined in
+another. Split names must be non-empty, unique across all sources, and must not
+contain whitespace, `=`, or `..`. Every name referenced by `--interval` (or an
+interval line in a splits file) must be defined by some split. None of these
+flags may be used with `--blargg`.
+
+### Splits file (`--splits FILE`)
+
+A splits file is UTF-8 text containing one split or interval per line in the
+same syntax as the command-line options:
+
+- Leading and trailing ASCII spaces and tabs (and trailing `\r` in CRLF lines)
+  are ignored.
+- Blank lines are skipped.
+- Lines starting with `#` (after trimming leading whitespace) are comments, as
+  is an inline comment starting with `#` preceded by a space or tab.
+- A non-empty line containing `=` is parsed as a split (`NAME=EVENT`).
+- A non-empty line containing `..` (and no `=`) is parsed as an interval
+  (`A..B`).
+- Any other non-empty line is a parse error reporting `FILE:LINE`.
+
+```text
+# Timing splits and intervals
+start=press-any:T          # first Start press on either controller
+boss=pc=C200               # first frame fetching $C200
+last=last-input            # last frame where effective input changed
+end=ram:eq:0001:01,ge:0002:03
+
+start..boss
+start..last
+start..end
+```
 
 ## Events
 
-An `EVENT` has one of three forms. Each accepts an optional `@N`.
+An `EVENT` has one of five forms. All except `last-input` accept an optional `@N`.
 
 - **`press:BUTTONS`** — the frame whose controller-1 input holds every listed
   button simultaneously. `BUTTONS` is a non-empty string of characters from
@@ -46,6 +75,24 @@ An `EVENT` has one of three forms. Each accepts an optional `@N`.
   `eq`, `ne`, `ge`, `le`, `ADDR` is 1–8 hexadecimal addresses joined by `+`
   (combined MSB first), and `VALUE` is an unsigned hexadecimal integer. RAM is
   read directly with no bus side effects.
+- **`pc=HEX`** — the frame in which the CPU fetches an instruction opcode at the
+  16-bit hexadecimal address `HEX` (`0000`–`FFFF`, case-insensitive). Fetches
+  are observed on `cpu.sync()` (matching `--trace`, so a DMA-held fetch is
+  counted once on the cycle it is first attempted, and after any `--pc` entry
+  override).
+- **`last-input`** — the last completed frame in which the effective input
+  (controller 1/2 buttons, reset line, or a power cycle flag) changed from the
+  previous executed cycle. Starting from empty input (`pads = [0, 0]`,
+  `reset = false`) before frame `0`:
+  - A frame with a button held on frame `0` counts as a change on frame `0`.
+  - Holding a constant input across consecutive frames does not count again;
+    releasing a button back to empty **does** count as a change.
+  - A cycle-stamped event (`e` line) overwritten at the same cycle before that
+    cycle executes does not count.
+  - If the input never changes during the run (an all-blank movie with no reset
+    or power cycle), the split does not occur and `ratnes` reports it as
+    missing.
+  - `last-input` does not accept `@N`.
 - **`@N`** (optional, default `1`, must be `>= 1`) — selects the `N`-th rising
   edge: the `N`-th executed frame where the event evaluates to true after
   having been false. State starts as false before frame `0`, so an event that
@@ -68,10 +115,11 @@ occurs:
 - Both **`press:`** and **`press-any:`** mark the **start** of frame `k`
   (`at=start`, frame boundary `k`, `start_master`). This charges the
   whole frame even if the first matching cycle occurs late in the frame.
-- A **`ram:`** event has its instant at the **end** of frame `k` (`at=end`,
-  frame boundary `k + 1`, `end_master`). RAM is inspected once per completed
-  frame, so boundary `k + 1` is the earliest instant the condition is known
-  to hold.
+- A **`ram:`**, **`pc=`**, or **`last-input`** event has its instant at the
+  **end** of frame `k` (`at=end`, frame boundary `k + 1`, `end_master`). RAM
+  is inspected once per completed frame, and `pc=` / `last-input` are finalized
+  at the end of the completed frame, so boundary `k + 1` is the earliest
+  instant the event is complete.
 
 An interval `A..B` measures from split `A`'s instant to split `B`'s instant:
 
@@ -81,8 +129,8 @@ master = end_master   - start_master
 ```
 
 where either kind of button split on frame `k` has boundary `k` and master count
-`start_master`, and a `ram:` split on frame `k` has boundary `k + 1` and master
-count `end_master`. Thus:
+`start_master`, and a `ram:`, `pc=`, or `last-input` split on frame `k` has
+boundary `k + 1` and master count `end_master`. Thus:
 
 - `press:` on frame `a` to `ram:` on frame `b` covers `(b + 1) - a` complete
   frames (frames `a` through `b` inclusive). For example, `press:T` on frame
@@ -99,15 +147,35 @@ region's crystal frequency (`crates/movie/src/time.rt`), formatted as
 Master clock counts accumulate across any mid-movie power cycle from initial
 power-on (`state.total_master`).
 
+## Lag Frames
+
+A lag frame is a completed frame in which neither controller port (`$4016` or
+`$4017`) was read, tracked directly from `nes.ports.polled`
+([Standard controller](https://www.nesdev.org/wiki/Standard_controller)).
+Writing the strobe latch (`$4016`) without reading either port still counts as
+a lag frame.
+
+- `--time` reports the total lag-frame count for the run as `lag: <N>`.
+- Each interval also reports the number of lag frames within its half-open
+  frame-boundary span (`end_lag - start_lag`), so lag counts are additive
+  across contiguous intervals (`lag(A..B) + lag(B..C) == lag(A..C)`) and match
+  the same frame inclusion rule as `frames`.
+
 ## Output Format and Errors
 
 When all splits occur, `ratnes` prints one line per split (in the order given),
-followed by one line per interval (in the order given):
+followed by each interval and its lag count (in the order given):
 
 ```text
 split <NAME> at=<start|end> frame=<F> start_master=<MS> end_master=<ME> master=<M> time=<H:MM:SS.mmm> exact=<S> + <N>/<D> s
 interval <A>..<B> from=<A>:<start|end>@<F_A> to=<B>:<start|end>@<F_B> frames=<DF> master=<DM> time=<H:MM:SS.mmm> exact=<S> + <N>/<D> s
+interval-lag interval=<A>..<B> lag=<DL>
 ```
+
+The per-interval lag count is emitted on its own `interval-lag` line immediately
+following each `interval` line (keyed by `interval=<A>..<B>`) so the existing
+`interval` line format and `toks[1]` keys remain unchanged for callers that
+parse them.
 
 - `frame` is the 0-based frame index.
 - `start_master` and `end_master` are the total master clock counts at the
@@ -116,7 +184,8 @@ interval <A>..<B> from=<A>:<start|end>@<F_A> to=<B>:<start|end>@<F_B> frames=<DF
   instant (`start_master` for `at=start`, `end_master` for `at=end`) since
   power-on.
 - `frames`, `master`, `time`, and `exact` on an `interval` line refer to the
-  span from split `A`'s instant to split `B`'s instant.
+  span from split `A`'s instant to split `B`'s instant; `lag` on the following
+  `interval-lag` line counts lag frames across that same span.
 
 If any split does not occur before the run ends (or if a button split starts
 on a frame cut short by `--cycles`), `ratnes` prints nothing for splits/intervals
