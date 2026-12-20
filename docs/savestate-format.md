@@ -9,7 +9,7 @@ as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 Format version: **`7`** (`nes::FORMAT_VERSION`).
 
 Changelog:
-- Version `7`: added `Mmc3Revision::Mmc6` (`2`) and `mmc6_ram_protect` (`<= 15`) to MMC3 in `CART`.
+- Version `7`: added `Mmc3Revision::Mmc6` (`2`) and `mmc6_ram_protect` (`<= 15`) to MMC3 in `CART`; added `power_on_vblank` (`bool`, save only), `power_on_sprite_overflow` (`bool`, save only), and `oam_prerender_copy` (`bool`) to `PPU\0`.
 - Version `6`: replaced `dma.dmc_reload_after_load` with `dma.dmc_after_load` (`<= 3`) and
   `dma.unexpected_dmc_reload` (`bool`) in `CONS`; added `ppudata_read_cooldown` (`<= 6`) and
   `out_pipe` (`[u8; 2]`, each `<= 31`) in `PPU\0`.
@@ -31,8 +31,9 @@ Changelog:
 > `Nes::key`, then for every future sequence of `Input` values they behave
 > identically forever** (producing the same video pixels, the same audio DAC
 > levels, and equal keys after every cycle), regardless of their `Counters`,
-> legacy host-facing counters, `ports.polled`, `ppu.power_on_oam`, or
-> `ppu.power_on_palette`.
+> legacy host-facing counters, `ports.polled`, `ppu.power_on_oam`,
+> `ppu.power_on_palette`, `ppu.power_on_vblank`, or
+> `ppu.power_on_sprite_overflow`.
 
 Every state struct (`Nes`, `Cpu`, `Ppu`, `Apu`, `Cart` and everything inside
 them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
@@ -81,12 +82,15 @@ unchanged on any error).
 | `Ports::polled` | Set when `$4016`/`$4017` is read so the host can detect lag frames; never read inside `crates/`. |
 | `Ppu::power_on_oam` (256 B) | Copied into `oam` once during `Ppu::power_on` and never read again (not even on reset). |
 | `Ppu::power_on_palette` (32 B) | Copied into `palette` once during `Ppu::power_on` and never read again (not even on reset). |
+| `Ppu::power_on_vblank` (1 B) | Applied once to `vblank` during `Ppu::power_on_with_flags` and never read again (not even on reset). |
+| `Ppu::power_on_sprite_overflow` (1 B) | Applied once to `sprite_overflow` during `Ppu::power_on_with_flags` and never read again (not even on reset). |
 
 Fields that *are* kept in `key` because future execution can still observe them:
 
 - `Cpu::ane_const`, `Cpu::lxa_const` (read by unofficial opcodes `$8B` and `$AB`)
 - `Ppu::latch_decay_dots` (read every dot by I/O latch decay)
 - `Ppu::warmup_enabled` (read by `Ppu::reset`)
+- `Ppu::oam_prerender_copy` (read on pre-render dot 0 when rendering starts with `oam_addr >= 8`)
 - `Clock::ppu_wait` (relative master-clock countdown to the next PPU dot)
 - `Mmc1::write_cooldown` (relative 2-cycle countdown replacing the old absolute cycle counter)
 
@@ -130,8 +134,8 @@ Owner: `crates/ppu/src/state.rt`.
 3. *(save only)* `frame`: `u64`, `vblanks`: `u64`
 4. `ciram`: `[u8; 2048]`, `oam`: `[u8; 256]`, `palette`: `[u8; 32]`
 5. `latch_decay_dots`: `u64`
-6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`
-7. `warmup_enabled`: `bool`
+6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`, `power_on_vblank`: `bool`, `power_on_sprite_overflow`: `bool`
+7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`
 8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown` (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u8; 2]`, each `<= 31`), `oam_corrupt_pending` (`bool`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)
