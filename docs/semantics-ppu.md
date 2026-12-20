@@ -343,6 +343,52 @@ what `crates/ppu` proves for the PPU-dependent obligations and what remains in
   - `specs/Sprites.antt` initially initialized `attr = replicate 8 255` instead of
     `replicate 8 0` (the code initializes `[0; 8]`).
 
+## PAL and Dendy
+
+Changes from the region audit (issue #28), proved step by step as `sem-ppu4`. `vblank_start_line`
+is **not** changed here (Dendy line `291` is #27, tracked separately).
+
+### Step 1: `$2002` VBL/NMI suppression on PAL and Dendy
+
+- **Wiki:**
+  - [PPU_registers#Vblank_flag](https://www.nesdev.org/wiki/PPU_registers#Vblank_flag): reading
+    `$2002` on the exact dot before VBL is set reads `0`, clears the flag, and can suppress NMI
+    on NTSC, PAL, and Dendy (on Dendy it can even drop every frame).
+  - [PPU_frame_timing](https://www.nesdev.org/wiki/PPU_frame_timing): *"Only the NTSC PPU is
+    covered, though most probably applies to the PAL PPU."*
+- **Implemented:** Set `vblank_suppress_enabled = true` for `Region::Pal` and `Region::Dendy`
+  in `crates/ppu/src/timing.rt` and `crates/ppu/specs/Timing.antt`; updated the stale comment in
+  `crates/ppu/src/registers.rt:123`.
+- **Test:** `tests/test_ppu_regions.py` (`VblankSuppressionTests`, `ppucheck --region pal|dendy`):
+  failed on both regions before (`dot 1 should keep NMI=0`: `'1' != '0'`), passed after (`2/2 OK`).
+- **`UNPINNED`:** Exact 3-dot suppression window width (dots `1..=3`) on PAL and Dendy is measured
+  only on NTSC.
+- **Verification:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu4` ->
+  `proved: every goal of proof/sem-ppu4 at d7d8f5486b594954306da6b5185932f338d7fcc2`.
+
+### Step 2: Forced OAM refresh on the 2C07 (PAL only, scanlines `265..=310`)
+
+- **Wiki:**
+  - [PPU_OAM#Dynamic_RAM_decay](https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay):
+    *"the 2C07 (PAL PPU) forcibly refreshes OAM during scanlines 265 through 310 (starting 24
+    scanlines after the start of NMI), incrementing the OAM address once every 2 pixels (except
+    at pixel 0)."*
+  - [Cycle_reference_chart](https://www.nesdev.org/wiki/Cycle_reference_chart): OAM can be
+    written on PAL *"Only during the first 24 scanlines after NMI (approximately 2557 CPU
+    cycles)"*; Dendy is *"Like NTSC"*.
+- **Implemented:** Added `forced_oam_refresh: bool` to `RegionTiming` (not `Ppu`, so no savestate
+  change): `true` only for `Region::Pal`. In `Ppu::tick` / `ppu_tick_idle`, lines `265..=310`
+  with `dot >= 1 && (dot & 1) == 0` increment `oam_addr` by 1 (wrapping mod 256). In
+  `write_oam_data` / `reg_write_oam_data` (which also serves OAM DMA `$4014` via
+  `crates/nes/src/lib.rt:539`), writes during PAL lines `265..=310` do not write OAM and
+  perform the coarse increment `(oam_addr + 4) & 0xFC`.
+- **Test:** `tests/test_ppu_regions.py` (`PalForcedOamRefreshTests`): both PAL tests failed
+  before (`'10' != 'BA'`, `'AA' != '00'`), all 5 tests pass after (`5/5 OK`). Dendy is unaffected.
+- **`UNPINNED`:** Exact dot parity (`dot & 1 == 0` vs `1`), dot `340` edge, exact `$2004` write
+  glitch (`+4 & $FC` vs ignored write), and exact `$2004` read byte during PAL forced refresh.
+- **Verification:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu4` ->
+  `proved: every goal of proof/sem-ppu4 at 317091ac271889288b7ae70a0e94a988ff909780`.
+
 ## Verification (`sem-ppu3`)
 
 - **`//crates/ppu:ppu` proofs:**
