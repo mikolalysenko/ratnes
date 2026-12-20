@@ -3,19 +3,128 @@
 from Prim.Native.Nat use ℕ
 from Rattle.cart.specs.Addressing use ciram_index, read_chr, write_chr
 from Rattle.cart.specs.Boards use
-    axrom_arrangement, axrom_cpu_read, axrom_cpu_write_board, axrom_cpu_write_ram,
-    cnrom_cpu_read, cnrom_cpu_write_board, cnrom_cpu_write_ram,
+    axrom_arrangement, axrom_cpu_read, axrom_cpu_write_board, axrom_cpu_write_ram, axrom_new,
+    cnrom_cpu_read, cnrom_cpu_write_board, cnrom_cpu_write_ram, cnrom_new,
     mmc1_arrangement, mmc1_cpu_clock, mmc1_cpu_read, mmc1_cpu_write_board, mmc1_cpu_write_ram,
-    mmc1_ppu_read_chr, mmc1_ppu_write_chr,
+    mmc1_new, mmc1_ppu_read_chr, mmc1_ppu_write_chr,
     mmc3_arrangement, mmc3_cpu_clock, mmc3_cpu_read, mmc3_cpu_write_board, mmc3_cpu_write_ram,
-    mmc3_irq, mmc3_ppu_addr, mmc3_ppu_read_chr, mmc3_ppu_write_chr,
+    mmc3_irq, mmc3_ppu_addr, mmc3_ppu_read_chr, mmc3_ppu_write_chr, mmc3_with_revision,
     nrom_cpu_read, nrom_cpu_write,
-    uxrom_cpu_read, uxrom_cpu_write_board, uxrom_cpu_write_ram
+    uxrom_cpu_read, uxrom_cpu_write_board, uxrom_cpu_write_ram, uxrom_new
 from Rattle.cart.types use
-    Board, Cart, Mirroring, board-Arrangement as Arrangement
+    Board, Cart, CartError, Header, Mirroring, Rom,
+    board-Arrangement as Arrangement,
+    board-mmc3-Mmc3Revision as Mmc3Revision
 from RattleGenerated.Prelude use
-    Bool, List, Option, bit_and, cond, false, leb, length, ltb, ◌&&◌
-from native.List use get_or, set
+    Bool, Err, List, Ok, Option, Result, bit_and, cond, eqb, false, leb, length, ltb, min, not,
+    ◌&&◌, ◌+◌, ◌-◌, ◌^◌
+from native.List use drop, get_or, replicate, set, take
+from std.List use ◌++◌
+
+-- Selects the initial board state for a cartridge header, or returns
+-- `CartError.UnsupportedMapper` for unsupported mapper numbers.
+-- - NROM (0): https://www.nesdev.org/wiki/NROM
+-- - MMC1 (1): https://www.nesdev.org/wiki/MMC1
+-- - UxROM (2): https://www.nesdev.org/wiki/UxROM
+-- - CNROM (3): https://www.nesdev.org/wiki/CNROM
+-- - MMC3 (4) / MMC6 (4, submapper 1): https://www.nesdev.org/wiki/MMC3,
+--   https://www.nesdev.org/wiki/MMC6, https://www.nesdev.org/wiki/NES_2.0_submappers
+-- - AxROM (7): https://www.nesdev.org/wiki/AxROM
+abbrev pub cart_new_board : Header → Result Board CartError
+cart_new_board h =
+    cond (eqb h.mapper 0)
+        (Ok Board.Nrom)
+        (cond (eqb h.mapper 1)
+            (Ok (Board.Mmc1 mmc1_new))
+            (cond (eqb h.mapper 2)
+                (Ok (Board.Uxrom (uxrom_new h.submapper)))
+                (cond (eqb h.mapper 3)
+                    (Ok (Board.Cnrom (cnrom_new h.submapper)))
+                    (cond (eqb h.mapper 4)
+                        (let rev : Mmc3Revision = cond h.nes2
+                            (cond (eqb h.submapper 1)
+                                Mmc3Revision.Mmc6
+                                (cond (eqb h.submapper 4)
+                                    Mmc3Revision.Alt
+                                    Mmc3Revision.SharpB))
+                            Mmc3Revision.SharpB in
+                         Ok (Board.Mmc3 (mmc3_with_revision rev)))
+                        (cond (eqb h.mapper 7)
+                            (Ok (Board.Axrom (axrom_new h.submapper)))
+                            (Err (CartError.UnsupportedMapper h.mapper)))))))
+
+-- Total volatile + battery-backed PRG RAM bytes allocated by `Cart::new`.
+-- Uses saturating 64-bit addition (`x86_64-linux`); if a trainer is present
+-- and the sum is below `0x1200` (4608), falls back to 8192 bytes so the
+-- 512-byte trainer fits at `$7000-$71FF` (offset `0x1000` in PRG RAM).
+-- https://www.nesdev.org/wiki/INES#Trainer
+abbrev pub cart_new_prg_ram_len : Rom → ℕ
+cart_new_prg_ram_len rom =
+    let total = min (rom.header.prg_ram + rom.header.prg_nvram) (2 ^ 64 - 1) in
+    cond (not (eqb (length rom.trainer) 0) && ltb total 4608)
+        8192
+        total
+
+-- Total volatile + battery-backed CHR RAM bytes allocated by `Cart::new`
+-- using saturating 64-bit addition (`x86_64-linux`).
+abbrev pub cart_new_chr_ram_len : Rom → ℕ
+cart_new_chr_ram_len rom =
+    min (rom.header.chr_ram + rom.header.chr_nvram) (2 ^ 64 - 1)
+
+-- Cartridge-side 4 KiB nametable RAM length: 4096 for four-screen mirroring, else 0.
+-- https://www.nesdev.org/wiki/Mirroring#Four-screen
+abbrev pub cart_new_vram_len : Rom → ℕ
+cart_new_vram_len rom =
+    elim rom.header.mirroring [
+        Mirroring.FourScreen ↦ 4096
+        | _ ↦ 0
+    ]
+
+-- Copies the first `k` bytes of `src` into `dst` starting at offset `base`,
+-- truncating if `base + k > length dst` (and leaving `dst` unchanged if
+-- `length dst ≤ base`).
+-- https://www.nesdev.org/wiki/INES#Trainer
+abbrev pub load_trainer_prefix : (dst src : List ℕ) → (base k : ℕ) → List ℕ
+load_trainer_prefix dst src base k =
+    let n = min k (length dst - base) in
+    take base dst ++ take n src ++ drop (base + n) dst
+
+-- Initial PRG RAM contents produced by `Cart::new`: zero-filled to
+-- `cart_new_prg_ram_len rom`, with `rom.trainer` copied starting at offset
+-- `0x1000` (4096, CPU `$7000`).
+-- https://www.nesdev.org/wiki/INES#Trainer
+abbrev pub cart_new_prg_ram : Rom → List ℕ
+cart_new_prg_ram rom =
+    load_trainer_prefix (replicate (cart_new_prg_ram_len rom) 0) rom.trainer 4096 (length rom.trainer)
+
+-- Top-level specification of `Cart::new`.
+-- Stores `rom` unchanged, initializes the board for `rom.header.mapper`
+-- (or returns `CartError.UnsupportedMapper`), and allocates zero-filled
+-- `prg_ram` (with trainer copied at offset `0x1000` and 8 KiB fallback when
+-- a trainer is present and declared PRG RAM < `0x1200`), `chr_ram`, and `vram`
+-- (4096 bytes iff four-screen mirroring).
+-- - NROM (0): https://www.nesdev.org/wiki/NROM
+-- - MMC1 (1): https://www.nesdev.org/wiki/MMC1
+-- - UxROM (2): https://www.nesdev.org/wiki/UxROM
+-- - CNROM (3): https://www.nesdev.org/wiki/CNROM
+-- - MMC3 (4): https://www.nesdev.org/wiki/MMC3
+-- - MMC6 (4, submapper 1): https://www.nesdev.org/wiki/MMC6
+-- - AxROM (7): https://www.nesdev.org/wiki/AxROM
+-- - Submappers: https://www.nesdev.org/wiki/NES_2.0_submappers
+-- - Trainer: https://www.nesdev.org/wiki/INES#Trainer
+-- - Four-screen mirroring: https://www.nesdev.org/wiki/Mirroring#Four-screen
+abbrev pub cart_new : Rom → Result Cart CartError
+cart_new rom =
+    elim (cart_new_board rom.header) [
+        Err e ↦ Err e
+        | Ok board ↦ Ok (record {
+            rom = rom;
+            board = board;
+            prg_ram = cart_new_prg_ram rom;
+            chr_ram = replicate (cart_new_chr_ram_len rom) 0;
+            vram = replicate (cart_new_vram_len rom) 0;
+        })
+    ]
 
 -- Current nametable arrangement driven by the cartridge.
 abbrev pub cart_arrangement : Cart → Arrangement

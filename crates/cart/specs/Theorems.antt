@@ -3,13 +3,18 @@
 from Prim.Native.Nat use ℕ
 from Rattle.cart.specs.Addressing use bank_offset, ciram_index
 from Rattle.cart.specs.Cart use
-    cart_cpu_clock, cart_cpu_read, cart_cpu_write, cart_ppu_addr, cart_ppu_read_val,
+    cart_cpu_clock, cart_cpu_read, cart_cpu_write, cart_new, cart_new_chr_ram_len,
+    cart_new_prg_ram_len, cart_new_vram_len, cart_ppu_addr, cart_ppu_read_val,
     cart_ppu_write_cart
-from Rattle.cart.specs.Ines use declared_sizes, parse_rom
+from Rattle.cart.specs.Ines use
+    declared_sizes, nes2_ram_size, nes2_rom_size, parse_ines_header, parse_mirroring,
+    parse_nes2_header, parse_rom
 from Rattle.cart.types use
-    Board, Cart, Rom, board-Arrangement as Arrangement
+    Board, Cart, CartError, Header, Mirroring, Rom, board-Arrangement as Arrangement
 from RattleGenerated.Prelude use
-    List, Ok, [], bit_and, cond, eqb, length, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+    Bool, Err, List, Ok, [], bit_and, bit_or, cond, eqb, false, length, min, not, true, ◌%◌,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌^◌, ◌⊎◌
+from native.List use get_or
 
 -- A single bus or clock event observed by a cartridge.
 pub data Access : Type 0 where
@@ -110,3 +115,142 @@ BankOffsetPow2 =
       ≡ cond (eqb (len / bank_size) 0)
             (addr % len)
             (((bank % (len / bank_size)) * bank_size + addr % bank_size) % len)
+
+-- Theorem 5: `cart_new` on a mapper-0 (NROM) image always succeeds with
+-- `Board.Nrom`, preserves `rom` unchanged, and yields the three RAM lengths.
+abbrev pub CartNewNrom : Type 0
+CartNewNrom =
+    (rom : Rom)
+    → rom.header.mapper ≡ 0
+    → (c : Cart)
+      × (cart_new rom ≡ Ok c)
+      × (c.board ≡ Board.Nrom)
+      × (c.rom ≡ rom)
+      × (length c.prg_ram ≡ cart_new_prg_ram_len rom)
+      × (length c.chr_ram ≡ cart_new_chr_ram_len rom)
+      × (length c.vram ≡ cart_new_vram_len rom)
+
+-- Corollary framed directly on `cart_new rom ≡ Ok c` for callers matching on `Cart::new`.
+abbrev pub CartNewNromOk : Type 0
+CartNewNromOk =
+    (rom : Rom) (c : Cart)
+    → rom.header.mapper ≡ 0
+    → cart_new rom ≡ Ok c
+    → (c.board ≡ Board.Nrom)
+      × (c.rom ≡ rom)
+      × (length c.prg_ram ≡ cart_new_prg_ram_len rom)
+      × (length c.chr_ram ≡ cart_new_chr_ram_len rom)
+      × (length c.vram ≡ cart_new_vram_len rom)
+
+-- When `rom.trainer` is empty, all three RAM lengths of a mapper-0 cartridge depend
+-- only on `rom.header`.
+abbrev pub CartNewNromNoTrainer : Type 0
+CartNewNromNoTrainer =
+    (rom : Rom)
+    → rom.header.mapper ≡ 0
+    → rom.trainer ≡ []
+    → (c : Cart)
+      × (cart_new rom ≡ Ok c)
+      × (c.board ≡ Board.Nrom)
+      × (c.rom ≡ rom)
+      × (length c.prg_ram ≡ min (rom.header.prg_ram + rom.header.prg_nvram) (2 ^ 64 - 1))
+      × (length c.chr_ram ≡ min (rom.header.chr_ram + rom.header.chr_nvram) (2 ^ 64 - 1))
+      × (length c.vram ≡ elim rom.header.mirroring [ Mirroring.FourScreen ↦ 4096 | _ ↦ 0 ])
+
+-- Any mapper number outside `{0, 1, 2, 3, 4, 7}` yields `Err (CartError.UnsupportedMapper m)`.
+abbrev pub CartNewUnsupportedMapper : Type 0
+CartNewUnsupportedMapper =
+    (rom : Rom)
+    → (rom.header.mapper ≡ 0 → ⊥)
+    → (rom.header.mapper ≡ 1 → ⊥)
+    → (rom.header.mapper ≡ 2 → ⊥)
+    → (rom.header.mapper ≡ 3 → ⊥)
+    → (rom.header.mapper ≡ 4 → ⊥)
+    → (rom.header.mapper ≡ 7 → ⊥)
+    → cart_new rom ≡ Err (CartError.UnsupportedMapper rom.header.mapper)
+
+-- Theorem 6: PRG and PRG RAM lengths yielded by `parse_ines_header` for an iNES 1.0 header.
+-- https://www.nesdev.org/wiki/INES#Header
+abbrev pub ParseInesSizes : Type 0
+ParseInesSizes =
+    (image : List ℕ) (mirroring : Mirroring) (battery has_trainer : Bool)
+    → let triple = parse_ines_header image mirroring battery has_trainer in
+      let h = triple.0 in
+      let prg_len = triple.1 in
+      let byte4 = get_or image 4 0 in
+      let byte8 = get_or image 8 0 in
+      let clean = eqb (bit_and (get_or image 7 0) 12) 0
+          && eqb (get_or image 12 0) 0
+          && eqb (get_or image 13 0) 0
+          && eqb (get_or image 14 0) 0
+          && eqb (get_or image 15 0) 0 in
+      let prg_ram_total = cond clean (cond (eqb byte8 0) 8192 (byte8 * 8192)) 8192 in
+      (prg_len ≡ byte4 * 16384)
+      × (h.prg_ram ≡ cond battery 0 prg_ram_total)
+      × (h.prg_nvram ≡ cond battery prg_ram_total 0)
+      × (h.prg_ram + h.prg_nvram ≡ prg_ram_total)
+      × (8192 ≤ h.prg_ram + h.prg_nvram)
+      × (0 < byte4 → 0 < prg_len)
+
+-- Theorem 7: PRG and PRG RAM lengths yielded by `parse_nes2_header` for a NES 2.0 header.
+-- https://www.nesdev.org/wiki/NES_2.0
+abbrev pub ParseNes2Sizes : Type 0
+ParseNes2Sizes =
+    (image : List ℕ) (mirroring : Mirroring) (battery has_trainer : Bool)
+    (h : Header) (prg_len chr_len : ℕ)
+    → parse_nes2_header image mirroring battery has_trainer ≡ Ok (h, prg_len, chr_len)
+    → let byte4 = get_or image 4 0 in
+      let byte9 = get_or image 9 0 in
+      let byte10 = get_or image 10 0 in
+      (nes2_rom_size byte4 (bit_and byte9 15) 16384 ≡ Ok prg_len)
+      × (nes2_ram_size (bit_and byte10 15) ≡ Ok h.prg_ram)
+      × (nes2_ram_size (byte10 / 16) ≡ Ok h.prg_nvram)
+      × (0 < byte4 → 0 < prg_len)
+
+-- Theorem 8: PRG, PRG RAM, and non-emptiness for `parse_rom` on an iNES 1.0 image.
+abbrev pub ParseRomInesSizes : Type 0
+ParseRomInesSizes =
+    (image : List ℕ) (rom : Rom)
+    → eqb (bit_and (get_or image 7 0) 12) 8 ≡ false
+    → parse_rom image ≡ Ok rom
+    → let byte4 = get_or image 4 0 in
+      let byte8 = get_or image 8 0 in
+      let battery = not (eqb (bit_and (get_or image 6 0) 2) 0) in
+      let clean = eqb (bit_and (get_or image 7 0) 12) 0
+          && eqb (get_or image 12 0) 0
+          && eqb (get_or image 13 0) 0
+          && eqb (get_or image 14 0) 0
+          && eqb (get_or image 15 0) 0 in
+      let prg_ram_total = cond clean (cond (eqb byte8 0) 8192 (byte8 * 8192)) 8192 in
+      (length rom.prg ≡ byte4 * 16384)
+      × (rom.header.prg_ram ≡ cond battery 0 prg_ram_total)
+      × (rom.header.prg_nvram ≡ cond battery prg_ram_total 0)
+      × (rom.header.prg_ram + rom.header.prg_nvram ≡ prg_ram_total)
+      × (8192 ≤ rom.header.prg_ram + rom.header.prg_nvram)
+      × (0 < length rom.prg)
+      × (0 < byte4 → 0 < length rom.prg)
+
+-- Theorem 9: PRG, PRG RAM, and non-emptiness for `parse_rom` on a NES 2.0 image.
+abbrev pub ParseRomNes2Sizes : Type 0
+ParseRomNes2Sizes =
+    (image : List ℕ) (rom : Rom)
+    → eqb (bit_and (get_or image 7 0) 12) 8 ≡ true
+    → parse_rom image ≡ Ok rom
+    → let byte4 = get_or image 4 0 in
+      let byte9 = get_or image 9 0 in
+      let byte10 = get_or image 10 0 in
+      (nes2_rom_size byte4 (bit_and byte9 15) 16384 ≡ Ok (length rom.prg))
+      × (nes2_ram_size (bit_and byte10 15) ≡ Ok rom.header.prg_ram)
+      × (nes2_ram_size (byte10 / 16) ≡ Ok rom.header.prg_nvram)
+      × (0 < length rom.prg)
+      × (0 < byte4 → 0 < length rom.prg)
+
+-- Corollary: every cartridge built by `Cart::new` from an iNES 1.0 image parsed by
+-- `parse_rom` has at least 8 KiB (8192 bytes) of PRG RAM.
+abbrev pub CartNewInesPrgRamGe8192 : Type 0
+CartNewInesPrgRamGe8192 =
+    (image : List ℕ) (rom : Rom) (c : Cart)
+    → eqb (bit_and (get_or image 7 0) 12) 8 ≡ false
+    → parse_rom image ≡ Ok rom
+    → cart_new rom ≡ Ok c
+    → 8192 ≤ length c.prg_ram
