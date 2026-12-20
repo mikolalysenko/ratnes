@@ -24,6 +24,21 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | 69 | — | Sunsoft FME-7 / 5A / 5B | Three 8 KiB (`$8000-$DFFF`) + fixed last (`$E000`) + ROM/banked RAM (`$6000`) | Eight 1 KiB | Dynamic (4-way) | No | Yes (16-bit CPU-cycle down-counter) | `UNPINNED` (regs 0; `$E000` fixed last) | **Without Sunsoft 5B expansion sound** (`$C000-$FFFF` writes ignored); [Sunsoft FME-7](https://www.nesdev.org/wiki/Sunsoft_FME-7) |
 | 71 | 0 (BF9093 + Fire Hawk heuristic), 1 (BF9097 1-screen) | Camerica / Codemasters | 16 KiB `$8000` (`$C000-$FFFF` write) + fixed last `$C000` | 8 KiB fixed | Header, or dynamic 1-screen (submapper 1 / Fire Hawk `$9000-$9FFF` write) | No | No | `UNPINNED` (`prg_bank = 0`) | [INES Mapper 071](https://www.nesdev.org/wiki/INES_Mapper_071) |
 
+## Battery-backed RAM (`--save-ram FILE`)
+
+Both `ratnes run` and `ratnes pipe` accept an opt-in `--save-ram FILE` flag to load
+battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean exit:
+
+- iNES 1.0 headers with Flags 6 bit 1 set ([INES](https://www.nesdev.org/wiki/INES)) persist
+  `prg_nvram` as raw bytes (typically 8 KiB, compatible with standard `.sav` files).
+- NES 2.0 headers ([NES 2.0](https://www.nesdev.org/wiki/NES_2.0#PRG-RAM_Area)) persist
+  `prg_nvram` followed immediately by `chr_nvram` when CHR NVRAM is declared.
+- Power cycles preserve the battery-backed slices when `--save-ram` is active.
+- Runs without `--save-ram` never touch save files, keeping headless runs and movie replays
+  deterministic. The ROM image itself is never written.
+- Refused on ROMs with no battery-backed RAM, when an existing file's length does not match
+  `prg_nvram + chr_nvram`, or alongside `--blargg`.
+
 ## Not yet supported
 
 - **PPU-fetch-watching boards** (MMC2 / mapper 9, MMC4 / mapper 10, MMC5 / mapper 5): require PPU read/fetch address notifications rather than just `ppu_addr` A12 edges.
