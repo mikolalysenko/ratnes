@@ -62,19 +62,19 @@ identical to that page's figures (full breakdown and core memory-API notes in
 | **FCEUmm** (`fb919fb`) | FCEUX `r2085` (75–84/156) | **60/114** (53 fail, 1 unr) | **32/72** (40 fail) | unfinished (`$0037=0`) |
 | **QuickNES** (`26bb785`) | unknown (108/156, 69.23%) | **5/114** (3 fail, 1 to, 105 unr) | 0/72 (72 unr) | unfinished (`$0037=0`) |
 | **Mesen** (`0.9.9 db07fcf`) | unknown (156/156, 100%) | **102/114** (0 fail, 12 unr) | 0/72 (72 unr) | **109/147** (38 fail) |
-| **ratnes** (`tests/expected/`) | — | **110/114** (4 fail) | **62/72** (10 fail) | **146/147** (1 fail) |
+| **ratnes** (`tests/expected/`) | — | **110/114** (4 fail) | **63/72** (9 fail) | **147/147** |
 
 Where our measurement differs from (or cannot check) the TASVideos claims:
 - **Nestopia (`2.0.0 d071ee0` vs `1.53.1`):** passes **every** readable NTSC
-  Blargg and onscreen ROM (passing all 7 `ratnes` NTSC ROM failures:
-  `double_2007_read`, `5.MMC3_rev_A`, both `4-scanline_timing` ROMs, `6-MMC6`,
+  Blargg and onscreen ROM (passing all 6 `ratnes` NTSC ROM failures:
+  `5.MMC3_rev_A`, both `4-scanline_timing` ROMs, `6-MMC6`,
   `6-MMC3_alt`, and `power_up_palette`, plus `AccuracyCoin` `147/147`). The 7
   `onscreen.txt` fails are `pal_apu_tests/{04,05,06,07,08,10,11}` (run in NTSC
   mode because their headers lack a PAL flag; `ratnes` and `fceumm` fail them
   identically). The 17 `unreadable` Blargg ROMs reflect missing `$6000` mapping
   on NROM and shifted/custom CHR fonts or reset-request screens.
 - **FCEUmm (`fb919fb` vs FCEUX `r2085`):** different lineage build/version;
-  fails all 7 `ratnes` NTSC ROM failures (`double_2007_read`, `5.MMC3_rev_A`
+  fails all 6 `ratnes` NTSC ROM failures (`5.MMC3_rev_A`
   `#2`, both `4-scanline_timing` `02`, `6-MMC6` `02`, `6-MMC3_alt` `02`, and
   `power_up_palette` `$02`), matching TASVideos' `FCEUX r2085` fails where
   listed, and fails 93 of 185 readable ROMs across `blargg.txt` + `onscreen.txt` (including all
@@ -140,11 +140,9 @@ Where to look in reference emulator source (leads only; hardware tests settle wh
 
 ### `ratnes` results on AccuracyCoin (`tests/expected/accuracycoin.txt`)
 
-- **Pass:** **146 / 147**
-- **Fail:** **1 / 147**
+- **Pass:** **147 / 147**
 
-The one failure, with the error description quoted from AccuracyCoin `README.md` (`df7b38b3`):
-
-| Suite / Test | `ratnes` | Meaning quoted from AccuracyCoin `README.md` (`df7b38b3`) |
-| --- | --- | --- |
-| `APU Registers and DMA tests / Implicit DMA Abort` | `fail 2` | *"The aborted DMAs did not spend the correct number of CPU cycles."* |
+The last test to pass was `APU Registers and DMA tests / Implicit DMA Abort`. What it checks
+differs between revisions of the chip ([NESdev, DMA](https://www.nesdev.org/wiki/DMA)), so ratnes
+takes the revision as a power-on parameter and passes with the later chips' behaviour, which
+is the default.
