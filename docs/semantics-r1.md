@@ -1812,3 +1812,49 @@ carried as history. An observed timestamp on one trace cannot serve
 as a lower bound for every arrival at a state. The plan still
 requires safety and DMC silence at positive prices, zero at goals
 and coverage of every permitted successor until the target is paid.
+
+### A displacement with a speed cap after a push
+
+[`R1Capped`](../crates/lift/proofs/R1Capped.antt) allows an ordinary
+move with speed growth at most `a` or a push of at most `e` leaving
+speed at most `b`. That last bound may exceed the incoming speed.
+For `n+1` remaining moves, take the larger of `apart(n+1,v)` and
+`e + apart(n,b)` from `R1Motion`. This takes two ordinary ramp
+bounds regardless of the number of possible pushes.
+
+To see why a later push is covered, compare `b` with `v+a`. If the
+ordinary update leaves a speed bound at least `b`, the next push
+is already covered by the first term. Otherwise that first ordinary
+step cannot beat an ordinary step from `b`, so allowing the push
+first covers the pair. When `b <= v`, `small` proves that adding
+this option costs nothing at entry.
+
+`preserve` allows a reserve for additional displacement. A step
+must pay for any excess and its successor's reserve. The hypotheses
+on speed still apply. A new source of displacement or a change of
+velocity law needs separate justification before using the bound.
+
+### Keeping track of slack already spent
+
+[`R1Savings`](../crates/lift/proofs/R1Savings.antt) applies the
+deadline test to just an improvement `D`. For a step of cost `c`
+between base prices `h,k`, first prove `h <= c+k`. Define the
+available slack `s = c+k-h`. Give each state a forward label
+`f` and an extra price `x`. Check the following conditions for
+the successor's label `g` and offer `y`.
+
+* `g <= f+s`.
+* If `f+s+y < D`, require `x <= s+y`.
+
+The resulting state price is `h + min(x, max(0,D-f))`. An entry
+with `f=0` and `x >= D` gets the full improvement. One way to
+construct the label from a lower bound `t` on elapsed time and
+the initial base price `a` is to clamp `t+h-a` between zero and
+`D`. The `accrue` lemma pays the first condition from a prefix
+step inequality. A direct proof of that condition works too.
+
+An auxiliary bit may remember a predicate at entry into a region.
+The `remember` update takes the previous bit, membership before and
+after the step, and the new observation. If two histories reach the
+same state with different bits, both must have covered successors.
+The plan permits any ghost update that satisfies these obligations.

@@ -200,6 +200,27 @@ class StraightTests(unittest.TestCase):
         for shift, val in (("shift0", 0xAA), ("shift1", 0x55)):
             self.check_step(False, b"\xa9\x05\xea", {**post, shift: (val, 255)}, source=src)
 
+    def test_zero_page_reads(self):
+        # LDA $ff, EOR $00 and LDX $ff each use one data cycle.
+        code = bytes.fromhex("a5 ff 45 00 a6 ff ea")
+        for mask in (255, 240, 0):
+            with self.subTest(mask=mask):
+                ram = [(0, 0x10, 255), (1, 0, 255)]
+                if mask:
+                    ram.append((255, 0x42 & mask, mask))
+                src = dict(ram=ram)
+                post = dict(a=(0x52 & mask, mask), x=(0x42 & mask, mask))
+                self.check_step(True, code, post, source=src, elapsed=11)
+                self.check_step(False, code, post, source=src, elapsed=10)
+                self.check_step(False, code, {**post, "x": (0x43, 255)}, source=src, elapsed=11)
+
+    def test_zero_page_write_and_increment(self):
+        # Store and RMW must keep the real RAM effects in the general bus.
+        code = bytes.fromhex("a9 fe 85 ff e6 ff a5 ff ea")
+        post = dict(a=(255, 255), ram=[(1, 0, 255), (255, 255, 255)])
+        self.check_step(True, code, post, elapsed=15)
+        self.check_step(False, code, {**post, "a": (254, 255)}, elapsed=15)
+
     def test_branches_and_jumps(self):
         # Two taken branches and an absolute jump skip three loads.
         chain = bytes.fromhex("a9 00 f0 02 a9 77 a2 02 d0 02 a2 88 4c 51 80 a2 35 ea")
