@@ -6,9 +6,9 @@
 -- - https://www.nesdev.org/wiki/PPU_rendering
 -- - https://www.nesdev.org/wiki/PPU_power_up_state
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val
-from Rattle.cart.types use Cart, Region
+from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region
 from Rattle.ppu.specs.Background use bg_fetch_step, bg_new, bg_sample_pixel, bg_shift, bg_unused_nt_fetch
 from Rattle.ppu.specs.Palette use backdrop_index, pack_pixel, read_color
 from Rattle.ppu.specs.Registers use reg_tick_decay
@@ -17,9 +17,9 @@ from Rattle.ppu.specs.Sprites use
     spr_eval_step, spr_fetch_step, spr_new, spr_sample_pixel, spr_shift_all
 from Rattle.ppu.specs.Timing use
     advance_dot_ppu, advance_dot_video, copy_horizontal, copy_vertical,
-    increment_x, increment_y, region_timing
+    dots_to_vblank, increment_x, increment_y, region_timing
 from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
-from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ⊤, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.List use get_or, replicate, set
 
 abbrev pub video_new : Video
@@ -113,6 +113,16 @@ abbrev pub ppu_nmi : Ppu → Bool
 ppu_nmi ppu =
   (ppu.vblank && not (eqb (bit_and ppu.ctrl 128) 0)) && not ppu.suppress_nmi
 
+-- On PAL (2C07) and Dendy (UA6538), the active picture is 252x239: scanline 0
+-- and columns 0..=1 and 254..=255 are always unemphasized black ($000F).
+-- Rendering, sprite evaluation, and sprite-0 hit are unaffected.
+-- https://www.nesdev.org/wiki/PAL_video
+-- https://www.nesdev.org/wiki/PPU_rendering#PAL
+abbrev pub is_border_pixel : Region → ℕ → ℕ → Bool
+is_border_pixel Ntsc _ _ = false
+is_border_pixel Pal y x = eqb y 0 || ltb x 2 || leb 254 x
+is_border_pixel Dendy y x = eqb y 0 || ltb x 2 || leb 254 x
+
 -- Emits one visible pixel `(x, y)` into `video`, updates sprite X counters
 -- and shifters, and arms `sprite0_hit_pending` on an eligible sprite-0 hit.
 -- https://www.nesdev.org/wiki/PPU_rendering
@@ -143,9 +153,13 @@ ppu_emit_pixel ppu y x vid =
     out_pipe = set (set pair.0.out_pipe 0 (get_or pair.0.out_pipe 1 0)) 1 (bit_and pair.1 31);
   } in
   let vid1 = cond (leb 2 x)
-    (let color = read_color ppu3.palette (bit_and delayed 31) ppu3.mask in
-     let at = y * 256 + (x - 2) in
-     record vid { pixels = set vid.pixels at (pack_pixel color ppu3.mask) })
+    (let out_x = x - 2 in
+     let pixel = cond (is_border_pixel ppu3.region y out_x)
+       15
+       (let color = read_color ppu3.palette (bit_and delayed 31) ppu3.mask in
+        pack_pixel color ppu3.mask) in
+     let at = y * 256 + out_x in
+     record vid { pixels = set vid.pixels at pixel })
     vid in
   (ppu3, vid1)
 
@@ -158,9 +172,12 @@ ppu_flush_pixel ppu y x vid =
   let ppu1 = record ppu {
     out_pipe = set ppu.out_pipe 0 (get_or ppu.out_pipe 1 0);
   } in
-  let color = read_color ppu1.palette (bit_and delayed 31) ppu1.mask in
+  let pixel = cond (is_border_pixel ppu1.region y x)
+    15
+    (let color = read_color ppu1.palette (bit_and delayed 31) ppu1.mask in
+     pack_pixel color ppu1.mask) in
   let at = y * 256 + x in
-  (ppu1, record vid { pixels = set vid.pixels at (pack_pixel color ppu1.mask) })
+  (ppu1, record vid { pixels = set vid.pixels at pixel })
 
 -- Completes a deferred `$2007` read state machine at dot 0 (or on render disable).
 abbrev pub finish_pending_ppudata_read : Ppu → Cart → (Ppu × Cart)
@@ -330,6 +347,16 @@ ppu_tick_pre_render ppu dot c =
         (p3, f.1))
        (p2, c1)))))
 
+-- Idle-dot step of `ppu_tick` (post-render / vblank lines other than vblank start dot 1).
+-- On PAL (2C07), scanlines 265..=310 forcibly refresh OAM, incrementing OAMADDR once every
+-- 2 pixels (except pixel 0). Exact dot parity and dot 340 edge are UNPINNED.
+-- https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay
+abbrev pub ppu_tick_idle : RegionTiming → ℕ → ℕ → Ppu → Ppu
+ppu_tick_idle t line dot p =
+  cond (t.forced_oam_refresh && leb 265 line && leb line 310 && leb 1 dot && eqb (bit_and dot 1) 0)
+    (record p { oam_addr = (p.oam_addr + 1) % 256 })
+    p
+
 -- Complete single-dot transition of the PPU.
 -- https://www.nesdev.org/wiki/PPU_frame_timing
 abbrev pub ppu_tick : Ppu → Cart → Video → (Ppu × Cart × Video)
@@ -363,7 +390,7 @@ ppu_tick ppu c vid =
           vblank = cond (not p3.suppress_vbl) true p3.vblank;
           suppress_vbl = false;
         }, c, vid)
-        (p3, c, vid))) in
+        (ppu_tick_idle t line dot p3, c, vid))) in
   let after_mask : (Ppu × Cart) = cond (ltb 0 mid.0.mask_delay)
     (let md = mid.0.mask_delay - 1 in
      let pm = record mid.0 { mask_delay = md } in
@@ -372,3 +399,33 @@ ppu_tick ppu c vid =
        (pm, mid.1))
     (mid.0, mid.1) in
   (advance_dot_ppu after_mask.0 t, after_mask.1, advance_dot_video after_mask.0 t mid.2)
+
+-- Cartridge board invariance for PPU operations: non-MMC3 boards (including
+-- NROM) are completely unchanged; MMC3 may update its internal A12 counter
+-- state while remaining `Board.Mmc3`.
+abbrev pub keeps_board : Cart → Cart → Type 0
+keeps_board c0 c1 =
+  elim c0.board [
+    Board.Mmc3 _ ↦ elim c1.board [ Board.Mmc3 _ ↦ ⊤ | _ ↦ ⊥ ]
+    | other ↦ c1.board ≡ other
+  ]
+
+-- Exact single-dot step relation matching `crates/nes`'s `PpuTickStepHyp`,
+-- parameterized by `(region_timing p.region).vblank_start_line` and
+-- `(region_timing p.region).pre_render_line`.
+abbrev pub ppu_tick_step : Ppu → Ppu → Type 0
+ppu_tick_step p p' =
+  let t = region_timing p.region in
+  let vbl = t.vblank_start_line in
+  (p'.region ≡ p.region)
+  × ((((p.scanline ≡ vbl) × (p.dot ≡ 1))
+      × (p'.vblanks ≡ (p.vblanks + 1) % 2 ^ 64)
+      × (p'.scanline ≡ vbl) × (p'.dot ≡ 2))
+     ⊎ ((((p.scanline ≡ vbl) × (p.dot ≡ 1)) → ⊥)
+        × (p'.vblanks ≡ p.vblanks)
+        × ((dots_to_vblank p.region p'.scanline p'.dot + 1
+            ≡ dots_to_vblank p.region p.scanline p.dot)
+           ⊎ ((p.region ≡ Ntsc) × (p.scanline ≡ t.pre_render_line) × (p.dot ≡ 339)
+              × (p'.scanline ≡ 0) × (p'.dot ≡ 0)
+              × (dots_to_vblank p.region p'.scanline p'.dot + 2
+                 ≡ dots_to_vblank p.region p.scanline p.dot)))))

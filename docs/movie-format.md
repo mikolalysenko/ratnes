@@ -201,8 +201,40 @@ check as `replayable: yes` or `replayable: no (line N: REASON)`.
 - ROM hash verification (`rom-sha256`, `rom-md5`) unless `--force` is passed.
 - Non-hardware metadata keys: `fm2-version`, `emu-version`, `guid`,
   `rerecord-count`, `rom-filename`, `new-ppu`/`NewPPU`, `comment`, `subtitle`,
-  and FM2 `binary 0` (text mode). Note: console region during `ratnes run` is
-  taken from the ROM header; `region` is metadata checked by `movie info`.
+  and FM2 `binary 0` (text mode).
+- Region (`region` header in `.rnm`, `palFlag`/`dendy` in `.fm2`), resolved as
+  described below.
+
+### Region precedence and refusals
+
+`ratnes run` and `ratnes pipe` determine the console region (and preserve it
+across every power cycle) from `--region`, the movie's `region` header, and the
+ROM header, in this order:
+
+1. **`--region ntsc|pal|dendy` on the command line** always wins, overriding
+   both the movie and the ROM header (settling any disagreement).
+2. **Without `--region`, when a movie is loaded:** the host checks whether the
+   ROM header *explicitly states* a single region:
+   - NES 2.0 (`rom.header.nes2 == true`): states a single region when byte 12
+     bits 1..0 are `0` (`ntsc`), `1` (`pal`), or `3` (`dendy`); value `2`
+     (multi-region) does **not** state one.
+   - iNES 1.0 (`rom.header.nes2 == false`): states `pal` only when the header is
+     clean (`(byte7 & 0x0C) == 0` and bytes 12–15 are all zero) and byte 9 bit 0
+     is `1`. Byte 9 bit 0 = `0` and dirty/archaic headers (e.g. `DiskDude!`) do
+     **not** state a region.
+   - If the ROM header does **not** state a region, the movie's region is used.
+   - If the ROM header states the **same** region as the movie, that region is
+     used.
+   - If the ROM header states a **different** region than the movie, replay is
+     refused before frame 0 with one line on stderr naming both:
+     `ratnes: movie region '<M>' does not match ROM header region '<H>'; pass --region to override`
+     (`--force` only overrides ROM hash mismatches, not region mismatches).
+3. **Without `--region` or a movie:** the parsed ROM header's region is used
+   (defaulting to `ntsc` for untagged/dirty iNES 1.0 and multi-region NES 2.0).
+
+`--record` always writes the region the console actually ran in. `ratnes info`
+continues to report what the ROM header says, and `ratnes movie info` continues
+to report the movie's own `region` header.
 
 **Refused (non-zero exit before frame 0):**
 - `fourscore 1` (four-player adapter).
@@ -217,6 +249,8 @@ check as `replayable: yes` or `replayable: no (line N: REASON)`.
   insert `0x04`, FDS disk select `0x08`, VS coin `0x10`, on boards that lack
   them).
 - Cycle events that press buttons on a port declared `none`.
+- A movie whose `region` disagrees with the single region explicitly stated by
+  a ROM header, unless `--region` is passed.
 - Any unknown header key preserved in `extras` (RNM `extra <key> [value]` or
   unrecognized FM2 header keys such as `RAMInitOption` / `RAMInitSeed`), other
   than `binary 0`.
