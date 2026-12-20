@@ -3749,3 +3749,56 @@ reg_write_keeps_rom p reg byte c =
             (cond-eq (eqb r 6) _ _ (λ (q : Ppu × Cart). q.1.rom) c.rom (reg-write-addr-keeps-rom p1 byte c)
               (cond-eq (eqb r 7) _ _ (λ (q : Ppu × Cart). q.1.rom) c.rom (reg-write-data-keeps-rom p1 byte c) refl))))))
 
+-- The lower-bound proof need only know that warm-up cannot end
+-- before the first vblank. Even on a scanline carry, advancing the
+-- beam this early cannot finish an NTSC frame. This does not select
+-- a particular dot for the end of warm-up on a physical console.
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+pub tick_warming_before_vblank :
+  (p : Ppu) (c : Cart) (v : Video) → p.region ≡ Ntsc → p.scanline < 242 → p.dot < 341 →
+  (ppu_tick p c v).0.warming_up ≡ p.warming_up
+tick_warming_before_vblank p c v region line _ =
+  let t = region_timing p.region in
+  let h_p3 = tick-pre-mid-core p in
+  let p0d = reg_tick_decay p in
+  let p0 = cond (ltb 0 p0d.ppudata_read_cooldown) (record p0d { ppudata_read_cooldown = p0d.ppudata_read_cooldown - 1 }) p0d in
+  let p1 = cond p0.sprite0_hit_pending (record p0 { sprite0_hit = true; sprite0_hit_pending = false }) p0 in
+  let p2 = cond p1.sprite_overflow_pending (record p1 { sprite_overflow = true; sprite_overflow_pending = false }) p1 in
+  let p3 = cond (ltb 0 p2.v_copy_delay)
+    (let vd = p2.v_copy_delay - 1 in cond (eqb vd 0) (record p2 { v_copy_delay = 0; v = p2.t }) (record p2 { v_copy_delay = vd }))
+    p2 in
+  let mid = cond (ltb p.scanline t.visible_lines)
+    (ppu_tick_visible p3 p.dot c v)
+    (cond (eqb p.scanline t.pre_render_line)
+      (let r = ppu_tick_pre_render p3 p.dot c in (r.0, r.1, v))
+      (cond (eqb p.scanline t.vblank_start_line && eqb p.dot 1)
+        (record p3 { vblanks = (p3.vblanks + 1) % 18446744073709551616; vblank = cond (not p3.suppress_vbl) true p3.vblank; suppress_vbl = false }, c, v)
+        (ppu_tick_idle t p.scanline p.dot p3, c, v))) in
+  let fields = λ (q : Ppu × Cart × Video).
+    (q.0.scanline ≡ p3.scanline) × (q.0.warming_up ≡ p3.warming_up) in
+  let hm : fields mid =
+    cond-p (ltb p.scanline t.visible_lines) _ _ fields
+      (let h = tick-visible-core p3 p.dot c v in (h.1, h.9))
+      (cond-p (eqb p.scanline t.pre_render_line) _ _ fields
+        ((tick-pre-render-eq p3 p.dot c).1, tick-pre-render-keeps-warming p3 p.dot c)
+        (cond-p (eqb p.scanline t.vblank_start_line && eqb p.dot 1) _ _ fields
+          (refl, refl)
+          (let h = tick-idle-core t p.scanline p.dot p3 in (h.1, h.9)))) in
+  let am : (Ppu × Cart) = cond (ltb 0 mid.0.mask_delay)
+    (let md = mid.0.mask_delay - 1 in
+     let pm = record mid.0 { mask_delay = md } in
+     cond (eqb md 0) (ppu_apply_mask_active pm p.scanline p.dot t mid.1) (pm, mid.1))
+    (mid.0, mid.1) in
+  let ha = tick-am-core t p.scanline p.dot mid in
+  let early : (s : Ppu) → s.scanline < 242 →
+          (advance_dot_ppu s (region_timing Ntsc)).warming_up ≡ s.warming_up =
+    λ s bound.
+      let ordinary : skip_last_dot (region_timing Ntsc) s ≡ false = grind only bound in
+      let stays : leb 262 ((s.scanline + 1) % 65536) ≡ false = grind only bound in
+      elim-bool (leb 341 ((s.dot + 1) % 65536))
+        (λ carry. grind only (ordinary, carry, stays))
+        (λ within. grind only (ordinary, within)) in
+  let same = ha.1 ∙ hm.0 ∙ h_p3.1 in
+  ap (λ r. (advance_dot_ppu am.0 (region_timing r)).warming_up) region
+    ∙ early am.0 (subst (λ y. y < 242) (sym same) line) ∙ ha.9 ∙ hm.1 ∙ h_p3.9
