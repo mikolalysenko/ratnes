@@ -1,6 +1,6 @@
 /*
  * Certificate generator (worklist + subsumption + backward Bellman-Ford h)
- * and abstract-state BFS explorer for Level 1-1 growth measurement.
+ * and abstract-state BFS explorer for per-step frontier growth measurement.
  *
  * Completely separate from cert_check.c: the standalone checker never compiles
  * or links this file.
@@ -55,6 +55,39 @@ bool keep_mask_save(const char *path, const KeepMask *km) {
     size_t put = fwrite(km, sizeof(KeepMask), 1, f);
     fclose(f);
     return put == 1;
+}
+
+bool watch_list_load(const char *path, WatchList *out) {
+    memset(out, 0, sizeof(*out));
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#') continue;
+        if (*p == '$') p++;
+        unsigned v = 0;
+        if (sscanf(p, "%x", &v) == 1 && v < RAM_SIZE && out->len < WATCH_MAX_ADDRS) {
+            out->addr[out->len++] = (uint16_t)v;
+        }
+    }
+    fclose(f);
+    return true;
+}
+
+void watch_list_print_abs(const WatchList *w, const AbsState *st) {
+    for (uint32_t i = 0; i < w->len; i++) {
+        uint16_t a = w->addr[i];
+        printf(" $%04X=%02X/%02X", a, st->ram_val.b[a], st->ram_mask.b[a]);
+    }
+}
+
+void watch_list_print_ram(const WatchList *w, const uint8_t *ram) {
+    for (uint32_t i = 0; i < w->len; i++) {
+        uint16_t a = w->addr[i];
+        printf(" $%04X=%02X", a, ram[a]);
+    }
 }
 
 /* ---- Local step-pad loader (same RLDUTSBA format) ---- */
@@ -252,21 +285,16 @@ static int gen_input_cubes(uint32_t clock_mode, uint8_t phase, GenCube cubes[3])
         return 1;
     }
     if (phase == 0u) {
-        cubes[0].pad0 = (Ab){ 0x00u, 0x08u };
-        cubes[0].pad1 = (Ab){ 0x00u, 0x08u };
+        cubes[0].pad0 = ab_from_kb(0x00u, 0x08u);
+        cubes[0].pad1 = ab_from_kb(0x00u, 0x08u);
         cubes[0].cost = 0u;
         cubes[0].next_phase = 0u;
 
-        cubes[1].pad0 = (Ab){ 0x08u, 0x08u };
+        cubes[1].pad0 = ab_top();
         cubes[1].pad1 = ab_top();
         cubes[1].cost = 1u;
         cubes[1].next_phase = 1u;
-
-        cubes[2].pad0 = ab_top();
-        cubes[2].pad1 = (Ab){ 0x08u, 0x08u };
-        cubes[2].cost = 1u;
-        cubes[2].next_phase = 1u;
-        return 3;
+        return 2;
     }
     cubes[0].pad0 = ab_top();
     cubes[0].pad1 = ab_top();
@@ -285,6 +313,7 @@ int cmd_gen_cert(int argc, char **argv) {
     double max_seconds = 300.0;
     bool join_layer = false;
     bool no_start_only = false;
+    bool intra_join = false;
     GoalSpec goal;
     memset(&goal, 0, sizeof(goal));
 
@@ -311,6 +340,7 @@ int cmd_gen_cert(int argc, char **argv) {
         else if (strcmp(argv[i], "--max-seconds") == 0 && i + 1 < argc) max_seconds = atof(argv[++i]);
         else if (strcmp(argv[i], "--join-layer") == 0) join_layer = true;
         else if (strcmp(argv[i], "--no-start-only") == 0) no_start_only = true;
+        else if (strcmp(argv[i], "--intra-join") == 0) intra_join = true;
     }
     if (!rom_path || !out_path || goal.n_clauses == 0u) {
         fprintf(stderr, "usage: lift_abs gen-cert --rom ROM --goal OP:ADDR:VAL --out CERT [--clock all|start] [--keep FILE] [--max-members N] [--max-depth D] [--join-layer]\n");
@@ -338,6 +368,7 @@ int cmd_gen_cert(int argc, char **argv) {
 
     StepConfig cfg = step_config_default();
     cfg.goal = &goal;
+    cfg.intra_join = intra_join;
     StepDiag diag;
     step_diag_init(&diag);
     StepResult sres;
@@ -353,14 +384,7 @@ int cmd_gen_cert(int argc, char **argv) {
         return 1;
     }
 
-    /* Join post-reset exits if > 1 (for SMB there is exactly 1). */
-    AbsState init_st = sres.exits[0];
-    for (uint32_t e = 1; e < sres.n_exits; e++) {
-        AbsState tmp;
-        state_join(&tmp, &init_st, &sres.exits[e]);
-        init_st = tmp;
-    }
-    if (use_keep) state_apply_keep(&init_st, &keep);
+    bool reset_hit_goal_mid = sres.may_hit_goal_mid_step;
 
     GenGraph g;
     gg_init(&g);
@@ -371,8 +395,15 @@ int cmd_gen_cert(int argc, char **argv) {
     uint32_t top_id = gg_add_node(&g, &top_st, 0u, 0u, &goal);
     g.nodes[top_id].expanded = 1u;
 
-    /* Member 1: initial post-reset state. */
-    uint32_t init_id = gg_add_node(&g, &init_st, 0u, 0u, &goal);
+    /* Add every post-reset exit (idle loop + any premature NMI boundaries) as phase-0 init nodes. */
+    uint32_t init_ids[64];
+    uint32_t n_init = 0u;
+    for (uint32_t e = 0; e < sres.n_exits && n_init < 64u; e++) {
+        AbsState ist = sres.exits[e];
+        if (use_keep) state_apply_keep(&ist, &keep);
+        init_ids[n_init++] = gg_add_node(&g, &ist, 0u, 0u, &goal);
+    }
+    uint32_t init_id = (n_init > 0u) ? init_ids[0] : top_id;
 
     /* BFS expansion queue. */
     uint32_t q_head = 1u; /* start from init_id */
@@ -539,14 +570,18 @@ int cmd_gen_cert(int argc, char **argv) {
         }
     }
 
-    uint32_t bound_T = g.nodes[init_id].h;
+    uint32_t bound_T = INF_H;
+    for (uint32_t e = 0; e < n_init; e++) {
+        if (g.nodes[init_ids[e]].h < bound_T) bound_T = g.nodes[init_ids[e]].h;
+    }
+    if (reset_hit_goal_mid) bound_T = 0u;
     bool goal_unreachable = (bound_T >= INF_H);
     if (goal_unreachable) {
         /* Cap at a large finite number so condition 2 holds trivially (h <= h + 0 or h + 1). */
         for (uint32_t i = 0; i < g.n_nodes; i++) {
             if (g.nodes[i].h >= INF_H) g.nodes[i].h = 100000u;
         }
-        bound_T = g.nodes[init_id].h;
+        bound_T = 100000u;
     }
 
     /* Compact certificate: emit Top (h=0) plus all nodes with h > 0 (since Top covers h=0!). */
@@ -590,6 +625,8 @@ int cmd_gen_cert(int argc, char **argv) {
     hdr.max_exits = cfg.max_exits;
     hdr.max_total_instrs = cfg.max_total_instrs;
     hdr.goal = goal;
+    hdr.intra_join = cfg.intra_join ? 1u : 0u;
+    hdr.join_key = cfg.join_key;
     hdr.keep = keep;
 
     if (!cert_write_file(out_path, &hdr, recs, err, sizeof(err))) {
@@ -611,7 +648,7 @@ int cmd_gen_cert(int argc, char **argv) {
     return 0;
 }
 
-/* ---- Abstract BFS from a concrete step boundary of a run (measures Level 1-1 growth) ---- */
+/* ---- Abstract BFS from a concrete step boundary of a run (per-step frontier growth) ---- */
 typedef struct {
     AbsState *arr;
     uint32_t  len;
@@ -692,7 +729,8 @@ int cmd_bfs_abs(int argc, char **argv) {
     const char *rom_path = NULL;
     const char *step_pad_path = NULL;
     const char *keep_path = NULL;
-    uint32_t start_step = 188u;
+    const char *watch_path = NULL;
+    uint32_t start_step = 0u;
     uint32_t max_depth = 12u;
     uint32_t max_states = 50000u;
     double max_seconds = 120.0;
@@ -702,6 +740,7 @@ int cmd_bfs_abs(int argc, char **argv) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
         else if (strcmp(argv[i], "--step-pad") == 0 && i + 1 < argc) step_pad_path = argv[++i];
         else if (strcmp(argv[i], "--keep") == 0 && i + 1 < argc) keep_path = argv[++i];
+        else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc) watch_path = argv[++i];
         else if (strcmp(argv[i], "--start-step") == 0 && i + 1 < argc) start_step = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-depth") == 0 && i + 1 < argc) max_depth = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-states") == 0 && i + 1 < argc) max_states = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -764,8 +803,7 @@ int cmd_bfs_abs(int argc, char **argv) {
     /* Convert exact LiftState to AbsState and apply KeepMask. */
     AbsState root;
     memset(&root, 0, sizeof(root));
-    memcpy(root.ram_val.b, lst.ram, RAM_SIZE);
-    memset(root.ram_mask.b, 0xFF, RAM_SIZE);
+    state_set_concrete_ram(&root, lst.ram);
     root.pc = lst.pc;
     root.a = ab_const(lst.a);
     root.x = ab_const(lst.x);
@@ -777,9 +815,21 @@ int cmd_bfs_abs(int argc, char **argv) {
     root.strobe = lst.strobe ? AF_1 : AF_0;
     if (use_keep) state_apply_keep(&root, &keep);
 
-    printf("BFS-ABS start_step=%u ($0770=%02X $0772=%02X $075F=%02X $075C=%02X $000E=%02X $071A:$071C=%02X:%02X) keep=%s\n",
-           start_step, lst.ram[0x770], lst.ram[0x772], lst.ram[0x75F], lst.ram[0x75C],
-           lst.ram[0x0E], lst.ram[0x71A], lst.ram[0x71C], use_keep ? keep_path : "ALL");
+    WatchList watch;
+    memset(&watch, 0, sizeof(watch));
+    if (watch_path && !watch_list_load(watch_path, &watch)) {
+        fprintf(stderr, "cannot load watch list: %s\n", watch_path);
+        free(pads);
+        return 1;
+    }
+
+    printf("BFS-ABS start_step=%u keep=%s", start_step, use_keep ? keep_path : "ALL");
+    if (watch.len > 0u) {
+        printf(" [");
+        watch_list_print_ram(&watch, lst.ram);
+        printf(" ]");
+    }
+    printf("\n");
     printf("| Depth | States | Growth | Raw exits | Giveups | Unsafes | Elapsed (s) |\n");
     printf("|---:|---:|---:|---:|---:|---:|---:|\n");
 

@@ -50,8 +50,7 @@ static inline uint64_t rng_next(Rng *r) {
 /* ---- Conversion between tools/lift/exact LiftState and AbsState ---- */
 static void lift_to_abs(const LiftState *ls, AbsState *as) {
     memset(as, 0, sizeof(*as));
-    memcpy(as->ram_val.b, ls->ram, RAM_SIZE);
-    memset(as->ram_mask.b, 0xFF, RAM_SIZE);
+    state_set_concrete_ram(as, ls->ram);
     as->pc = ls->pc;
     as->a = ab_const(ls->a);
     as->x = ab_const(ls->x);
@@ -317,6 +316,30 @@ static bool conc_in_abs(const ConcCpu *c, const AbsState *a) {
     return state_contains_ram(a, c->ram);
 }
 
+static Ab make_exact_ab_from_set(const uint8_t *vals, uint32_t n) {
+    uint8_t kb_lo = 0xFFu, kb_hi = 0x00u, mn = 0xFFu, mx = 0x00u;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t v = vals[i];
+        kb_lo &= v; kb_hi |= v;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    Ab kb = ab_from_lohi(kb_lo, kb_hi);
+    Ab out;
+    if (!ab_reduce(kb.val, kb.mask, mn, mx, &out)) return kb;
+    return out;
+}
+
+static uint8_t sample_from_ab(Ab a, Rng *rng) {
+    if (ab_is_known(a)) return a.val;
+    if (ab_is_pure_kb(a)) {
+        return (uint8_t)(a.val | ((uint8_t)rng_next(rng) & (uint8_t)~a.mask));
+    }
+    uint8_t vals[256];
+    uint32_t n = ab_enumerate(a, vals);
+    return vals[rng_next(rng) % n];
+}
+
 /* ---- Subcommand: test-ops ---- */
 static int cmd_test_ops(void) {
     printf("Testing domain primitives exhaustively...\n");
@@ -324,27 +347,27 @@ static int cmd_test_ops(void) {
     for (int mask = 0; mask < 256; mask++) {
         for (int val = 0; val < 256; val++) {
             if ((val & ~mask) != 0) continue;
-            Ab a = { (uint8_t)val, (uint8_t)mask };
+            Ab a = ab_from_kb((uint8_t)val, (uint8_t)mask);
             uint8_t vals[256];
             uint32_t n = ab_enumerate(a, vals);
 
             uint8_t iz, in_f, dz, dn_f;
             Ab ir = ab_inc(a, &iz, &in_f);
             Ab dr = ab_dec(a, &dz, &dn_f);
-            uint8_t i_lo = 0xFF, i_hi = 0, i_z = 0, i_n = 0;
-            uint8_t d_lo = 0xFF, d_hi = 0, d_z = 0, d_n = 0;
+            uint8_t ivs[256], dvs[256];
+            uint8_t i_z = 0, i_n = 0, d_z = 0, d_n = 0;
             for (uint32_t k = 0; k < n; k++) {
-                uint8_t iv = (uint8_t)(vals[k] + 1u);
-                i_lo &= iv; i_hi |= iv;
-                i_z |= (iv == 0u) ? AF_1 : AF_0;
-                i_n |= (iv & 0x80u) ? AF_1 : AF_0;
-                uint8_t dv = (uint8_t)(vals[k] - 1u);
-                d_lo &= dv; d_hi |= dv;
-                d_z |= (dv == 0u) ? AF_1 : AF_0;
-                d_n |= (dv & 0x80u) ? AF_1 : AF_0;
+                ivs[k] = (uint8_t)(vals[k] + 1u);
+                i_z |= (ivs[k] == 0u) ? AF_1 : AF_0;
+                i_n |= (ivs[k] & 0x80u) ? AF_1 : AF_0;
+                dvs[k] = (uint8_t)(vals[k] - 1u);
+                d_z |= (dvs[k] == 0u) ? AF_1 : AF_0;
+                d_n |= (dvs[k] & 0x80u) ? AF_1 : AF_0;
             }
-            if (!ab_eq(ir, ab_from_lohi(i_lo, i_hi)) || iz != i_z || in_f != i_n ||
-                !ab_eq(dr, ab_from_lohi(d_lo, d_hi)) || dz != d_z || dn_f != d_n) {
+            Ab ex_i = make_exact_ab_from_set(ivs, n);
+            Ab ex_d = make_exact_ab_from_set(dvs, n);
+            if (!ab_is_canonical(ir) || !ab_subset(ex_i, ir) || iz != i_z || in_f != i_n ||
+                !ab_is_canonical(dr) || !ab_subset(ex_d, dr) || dz != d_z || dn_f != d_n) {
                 fprintf(stderr, "FAIL INC/DEC val=%02X mask=%02X\n", val, mask);
                 return 1;
             }
@@ -352,22 +375,29 @@ static int cmd_test_ops(void) {
                 uint8_t ac, lc, rlc, rrc;
                 Ab ra = ab_asl(a, &ac), rl = ab_lsr(a, &lc);
                 Ab rrol = ab_rol(a, cin, &rlc), rror = ab_ror(a, cin, &rrc);
-                uint8_t alo=0xFF, ahi=0, ac_ex=0, llo=0xFF, lhi=0, lc_ex=0;
-                uint8_t rllo=0xFF, rlhi=0, rlc_ex=0, rrlo=0xFF, rrhi=0, rrc_ex=0;
+                uint8_t ac_ex = 0, lc_ex = 0, rlc_ex = 0, rrc_ex = 0;
                 for (uint32_t k = 0; k < n; k++) {
                     uint8_t v = vals[k];
-                    uint8_t av = (uint8_t)(v << 1); alo &= av; ahi |= av; ac_ex |= (v & 0x80u) ? AF_1 : AF_0;
-                    uint8_t lv = (uint8_t)(v >> 1); llo &= lv; lhi |= lv; lc_ex |= (v & 1u) ? AF_1 : AF_0;
+                    uint8_t av = (uint8_t)(v << 1); ac_ex |= (v & 0x80u) ? AF_1 : AF_0;
+                    uint8_t lv = (uint8_t)(v >> 1); lc_ex |= (v & 1u) ? AF_1 : AF_0;
+                    if (!ab_contains(ra, av) || !ab_contains(rl, lv)) {
+                        fprintf(stderr, "FAIL ASL/LSR SOUNDNESS val=%02X mask=%02X\n", val, mask);
+                        return 1;
+                    }
                     for (int cb = 0; cb <= 1; cb++) {
                         if (!(cin & (cb ? AF_1 : AF_0))) continue;
-                        uint8_t rlv = (uint8_t)((v << 1) | cb); rllo &= rlv; rlhi |= rlv; rlc_ex |= (v & 0x80u) ? AF_1 : AF_0;
-                        uint8_t rrv = (uint8_t)((v >> 1) | (cb << 7)); rrlo &= rrv; rrhi |= rrv; rrc_ex |= (v & 1u) ? AF_1 : AF_0;
+                        uint8_t rlv = (uint8_t)((v << 1) | cb); rlc_ex |= (v & 0x80u) ? AF_1 : AF_0;
+                        uint8_t rrv = (uint8_t)((v >> 1) | (cb << 7)); rrc_ex |= (v & 1u) ? AF_1 : AF_0;
+                        if (!ab_contains(rrol, rlv) || !ab_contains(rror, rrv)) {
+                            fprintf(stderr, "FAIL ROL/ROR SOUNDNESS val=%02X mask=%02X cin=%u\n", val, mask, cin);
+                            return 1;
+                        }
                     }
                 }
-                if (!ab_eq(ra, ab_from_lohi(alo, ahi)) || ac != ac_ex ||
-                    !ab_eq(rl, ab_from_lohi(llo, lhi)) || lc != lc_ex ||
-                    !ab_eq(rrol, ab_from_lohi(rllo, rlhi)) || rlc != rlc_ex ||
-                    !ab_eq(rror, ab_from_lohi(rrlo, rrhi)) || rrc != rrc_ex) {
+                if (!ab_is_canonical(ra) || ac != ac_ex ||
+                    !ab_is_canonical(rl) || lc != lc_ex ||
+                    !ab_is_canonical(rrol) || rlc != rlc_ex ||
+                    !ab_is_canonical(rror) || rrc != rrc_ex) {
                     fprintf(stderr, "FAIL SHIFT val=%02X mask=%02X cin=%u\n", val, mask, cin);
                     return 1;
                 }
@@ -375,17 +405,36 @@ static int cmd_test_ops(void) {
             checked++;
         }
     }
-    printf("  Unary ops (INC/DEC/ASL/LSR/ROL/ROR): all %llu abstract values EXACT!\n", (unsigned long long)checked);
+    printf("  Unary ops (INC/DEC/ASL/LSR/ROL/ROR): all %llu abstract values SOUND & CANONICAL!\n",
+           (unsigned long long)checked);
 
     Rng rng;
     rng_seed(&rng, 0x123456789ABCDEF0ull);
+    uint64_t bin_exhaustive = 0, bin_sampled = 0;
     for (int trial = 0; trial < 200000; trial++) {
-        uint8_t ma = (uint8_t)rng_next(&rng);
-        uint8_t va = (uint8_t)(rng_next(&rng) & ma);
-        uint8_t mb = (uint8_t)rng_next(&rng);
-        uint8_t vb = (uint8_t)(rng_next(&rng) & mb);
-        if (trial < 150000) { ma |= 0x0Fu; mb |= 0xF0u; va &= ma; vb &= mb; }
-        Ab a = { va, ma }, b = { vb, mb };
+        Ab a, b;
+        if (trial & 1) {
+            /* Interval + known-bits reduced product pair */
+            uint8_t la = (uint8_t)rng_next(&rng), ha = (uint8_t)rng_next(&rng);
+            if (la > ha) { uint8_t t = la; la = ha; ha = t; }
+            uint8_t ma = (uint8_t)(rng_next(&rng) & 0x0Fu);
+            uint8_t va = (uint8_t)(la & ma);
+            if (!ab_reduce(va, ma, la, ha, &a)) a = ab_from_interval(la, ha);
+
+            uint8_t lb = (uint8_t)rng_next(&rng), hb = (uint8_t)rng_next(&rng);
+            if (lb > hb) { uint8_t t = lb; lb = hb; hb = t; }
+            uint8_t mb = (uint8_t)(rng_next(&rng) & 0x0Fu);
+            uint8_t vb = (uint8_t)(lb & mb);
+            if (!ab_reduce(vb, mb, lb, hb, &b)) b = ab_from_interval(lb, hb);
+        } else {
+            uint8_t ma = (uint8_t)rng_next(&rng);
+            uint8_t va = (uint8_t)(rng_next(&rng) & ma);
+            uint8_t mb = (uint8_t)rng_next(&rng);
+            uint8_t vb = (uint8_t)(rng_next(&rng) & mb);
+            if (trial < 150000) { ma |= 0x0Fu; mb |= 0xF0u; va &= ma; vb &= mb; }
+            a = ab_from_kb(va, ma);
+            b = ab_from_kb(vb, mb);
+        }
         uint8_t avs[256], bvs[256];
         uint32_t na = ab_enumerate(a, avs), nb = ab_enumerate(b, bvs);
         uint8_t cin = (uint8_t)(1u + (rng_next(&rng) % 3u));
@@ -396,60 +445,59 @@ static int cmd_test_ops(void) {
         uint8_t cmp_c, cmp_z, cmp_n;
         ab_cmp(a, b, &cmp_c, &cmp_z, &cmp_n);
 
-        if ((uint64_t)na * (uint64_t)nb <= 4096u) {
-            uint8_t alo=0xFF,ahi=0, olo=0xFF,ohi=0, xlo=0xFF,xhi=0;
-            uint8_t adlo=0xFF,adhi=0, adc_c=0, adc_v=0, adc_z=0, adc_n=0;
-            uint8_t sblo=0xFF,sbhi=0, sbc_c=0, sbc_v=0, sbc_z=0, sbc_n=0;
-            uint8_t cc_ex=0, cz_ex=0, cn_ex=0;
-            for (uint32_t i = 0; i < na; i++) {
-                for (uint32_t j = 0; j < nb; j++) {
-                    uint8_t x = avs[i], y = bvs[j];
-                    uint8_t an = x & y; alo &= an; ahi |= an;
-                    uint8_t orv = x | y; olo &= orv; ohi |= orv;
-                    uint8_t xv = x ^ y; xlo &= xv; xhi |= xv;
-                    uint8_t cd = (uint8_t)(x - y);
-                    cc_ex |= (x >= y) ? AF_1 : AF_0;
-                    cz_ex |= (x == y) ? AF_1 : AF_0;
-                    cn_ex |= (cd & 0x80u) ? AF_1 : AF_0;
-                    for (int cb = 0; cb <= 1; cb++) {
-                        if (!(cin & (cb ? AF_1 : AF_0))) continue;
-                        uint16_t s = (uint16_t)x + (uint16_t)y + (uint16_t)cb;
-                        uint8_t sr = (uint8_t)s;
-                        adlo &= sr; adhi |= sr;
-                        adc_c |= (s > 0xFFu) ? AF_1 : AF_0;
-                        adc_v |= ((~(x ^ y) & (x ^ sr) & 0x80u) != 0u) ? AF_1 : AF_0;
-                        adc_z |= (sr == 0u) ? AF_1 : AF_0;
-                        adc_n |= (sr & 0x80u) ? AF_1 : AF_0;
+        if (!ab_is_canonical(r_and) || !ab_is_canonical(r_or) || !ab_is_canonical(r_xor) ||
+            !ab_is_canonical(r_adc.res) || !ab_is_canonical(r_sbc.res)) {
+            fprintf(stderr, "FAIL NON-CANONICAL BINARY RESULT\n"); return 1;
+        }
 
-                        uint8_t ny = (uint8_t)~y;
-                        uint16_t ss = (uint16_t)x + (uint16_t)ny + (uint16_t)cb;
-                        uint8_t ssr = (uint8_t)ss;
-                        sblo &= ssr; sbhi |= ssr;
-                        sbc_c |= (ss > 0xFFu) ? AF_1 : AF_0;
-                        sbc_v |= ((~(x ^ ny) & (x ^ ssr) & 0x80u) != 0u) ? AF_1 : AF_0;
-                        sbc_z |= (ssr == 0u) ? AF_1 : AF_0;
-                        sbc_n |= (ssr & 0x80u) ? AF_1 : AF_0;
-                    }
-                }
+        uint8_t adc_c=0, adc_v=0, adc_z=0, adc_n=0;
+        uint8_t sbc_c=0, sbc_v=0, sbc_z=0, sbc_n=0;
+        uint8_t cc_ex=0, cz_ex=0, cn_ex=0;
+        bool is_exh = ((uint64_t)na * (uint64_t)nb <= 4096u);
+        uint32_t n_pairs = is_exh ? (na * nb) : 256u;
+        if (is_exh) bin_exhaustive++; else bin_sampled++;
+        for (uint32_t p = 0; p < n_pairs; p++) {
+            uint8_t x = is_exh ? avs[p / nb] : avs[rng_next(&rng) % na];
+            uint8_t y = is_exh ? bvs[p % nb] : bvs[rng_next(&rng) % nb];
+            if (!ab_contains(r_and, (uint8_t)(x & y)) ||
+                !ab_contains(r_or,  (uint8_t)(x | y)) ||
+                !ab_contains(r_xor, (uint8_t)(x ^ y))) {
+                fprintf(stderr, "FAIL BITWISE SOUNDNESS\n"); return 1;
             }
-            if (!ab_eq(r_and, ab_from_lohi(alo, ahi)) ||
-                !ab_eq(r_or,  ab_from_lohi(olo, ohi)) ||
-                !ab_eq(r_xor, ab_from_lohi(xlo, xhi))) {
-                fprintf(stderr, "FAIL BITWISE\n"); return 1;
+            uint8_t cd = (uint8_t)(x - y);
+            cc_ex |= (x >= y) ? AF_1 : AF_0;
+            cz_ex |= (x == y) ? AF_1 : AF_0;
+            cn_ex |= (cd & 0x80u) ? AF_1 : AF_0;
+            for (int cb = 0; cb <= 1; cb++) {
+                if (!(cin & (cb ? AF_1 : AF_0))) continue;
+                uint16_t s = (uint16_t)x + (uint16_t)y + (uint16_t)cb;
+                uint8_t sr = (uint8_t)s;
+                if (!ab_contains(r_adc.res, sr)) { fprintf(stderr, "FAIL ADC RES\n"); return 1; }
+                adc_c |= (s > 0xFFu) ? AF_1 : AF_0;
+                adc_v |= ((~(x ^ y) & (x ^ sr) & 0x80u) != 0u) ? AF_1 : AF_0;
+                adc_z |= (sr == 0u) ? AF_1 : AF_0;
+                adc_n |= (sr & 0x80u) ? AF_1 : AF_0;
+
+                uint8_t ny = (uint8_t)~y;
+                uint16_t ss = (uint16_t)x + (uint16_t)ny + (uint16_t)cb;
+                uint8_t ssr = (uint8_t)ss;
+                if (!ab_contains(r_sbc.res, ssr)) { fprintf(stderr, "FAIL SBC RES\n"); return 1; }
+                sbc_c |= (ss > 0xFFu) ? AF_1 : AF_0;
+                sbc_v |= ((~(x ^ ny) & (x ^ ssr) & 0x80u) != 0u) ? AF_1 : AF_0;
+                sbc_z |= (ssr == 0u) ? AF_1 : AF_0;
+                sbc_n |= (ssr & 0x80u) ? AF_1 : AF_0;
             }
-            if (!ab_eq(r_adc.res, ab_from_lohi(adlo, adhi)) ||
-                r_adc.c != adc_c || r_adc.v != adc_v || r_adc.n != adc_n ||
-                (r_adc.z & adc_z) != adc_z) {
-                fprintf(stderr, "FAIL ADC\n"); return 1;
-            }
-            if (!ab_eq(r_sbc.res, ab_from_lohi(sblo, sbhi)) ||
-                r_sbc.c != sbc_c || r_sbc.v != sbc_v || r_sbc.n != sbc_n ||
-                (r_sbc.z & sbc_z) != sbc_z) {
-                fprintf(stderr, "FAIL SBC\n"); return 1;
-            }
-            if (cmp_c != cc_ex || cmp_z != cz_ex || cmp_n != cn_ex) {
-                fprintf(stderr, "FAIL CMP\n"); return 1;
-            }
+        }
+        if ((r_adc.c & adc_c) != adc_c || (r_adc.v & adc_v) != adc_v ||
+            (r_adc.n & adc_n) != adc_n || (r_adc.z & adc_z) != adc_z) {
+            fprintf(stderr, "FAIL ADC FLAGS\n"); return 1;
+        }
+        if ((r_sbc.c & sbc_c) != sbc_c || (r_sbc.v & sbc_v) != sbc_v ||
+            (r_sbc.n & sbc_n) != sbc_n || (r_sbc.z & sbc_z) != sbc_z) {
+            fprintf(stderr, "FAIL SBC FLAGS\n"); return 1;
+        }
+        if ((cmp_c & cc_ex) != cc_ex || (cmp_z & cz_ex) != cz_ex || (cmp_n & cn_ex) != cn_ex) {
+            fprintf(stderr, "FAIL CMP FLAGS\n"); return 1;
         }
     }
     for (int trial = 0; trial < 100000; trial++) {
@@ -458,26 +506,26 @@ static int cmd_test_ops(void) {
         uint8_t L = (uint8_t)rng_next(&rng);
         uint8_t U = (uint8_t)rng_next(&rng);
         if (L > U) { uint8_t t = L; L = U; U = t; }
-        Ab a = { v, m }, ref;
+        Ab a = ab_from_kb(v, m), ref;
         bool ok = ab_refine_range(a, L, U, &ref);
-        uint8_t vals[256];
-        uint32_t n = ab_enumerate(a, vals);
-        uint8_t lo = 0xFF, hi = 0;
-        bool any = false;
+        uint8_t vals[256], kept[256];
+        uint32_t n = ab_enumerate(a, vals), nk = 0;
         for (uint32_t k = 0; k < n; k++) {
-            if (vals[k] >= L && vals[k] <= U) { lo &= vals[k]; hi |= vals[k]; any = true; }
+            if (vals[k] >= L && vals[k] <= U) kept[nk++] = vals[k];
         }
-        if (ok != any || (ok && !ab_eq(ref, ab_from_lohi(lo, hi)))) {
+        if (ok != (nk > 0u) || (ok && (!ab_is_canonical(ref) || !ab_eq(ref, make_exact_ab_from_set(kept, nk))))) {
             fprintf(stderr, "FAIL REFINE_RANGE\n"); return 1;
         }
     }
-    printf("  Binary ops (AND/ORA/EOR/ADC/SBC/CMP) & range refinement: 300,000 trials OK!\n");
+    printf("  Binary ops (AND/ORA/EOR/ADC/SBC/CMP): %llu exhaustive + %llu sampled trials + 100,000 range refine OK!\n",
+           (unsigned long long)bin_exhaustive, (unsigned long long)bin_sampled);
 
     NromRom rom;
     memset(&rom, 0, sizeof(rom));
     rom.prg_mask = 0x7FFFu;
     int official_count = 0;
     uint64_t instr_checks = 0;
+    uint64_t unk_sp_checks = 0;
     for (int op = 0; op < 256; op++) {
         DecodedOp d = DECODE_TABLE[op];
         if (d.op == OP_ILL) continue;
@@ -512,12 +560,29 @@ static int cmd_test_ops(void) {
             uint8_t ma = (uint8_t)(rng_next(&rng) | 0xF0u);
             uint8_t mx = (uint8_t)(rng_next(&rng) | 0xFCu);
             uint8_t my = (uint8_t)(rng_next(&rng) | 0xFCu);
-            st.a = (Ab){ (uint8_t)(rng_next(&rng) & ma), ma };
-            st.x = (Ab){ (uint8_t)(rng_next(&rng) & mx), mx };
-            st.y = (Ab){ (uint8_t)(rng_next(&rng) & my), my };
-            st.s = ab_const((uint8_t)(0x80u + (rng_next(&rng) & 0x7Fu)));
+            st.a = ab_from_kb((uint8_t)(rng_next(&rng) & ma), ma);
+            st.x = ab_from_kb((uint8_t)(rng_next(&rng) & mx), mx);
+            st.y = ab_from_kb((uint8_t)(rng_next(&rng) & my), my);
+            if (t & 1) {
+                uint8_t la = (uint8_t)(rng_next(&rng) & 0x0Fu), ha = (uint8_t)(la + (rng_next(&rng) & 0x07u));
+                st.a = ab_from_interval(la, ha);
+            }
+            if ((t & 3) == 0) {
+                /* Unknown stack pointer S (including carry-widening non-power-of-2 sets) */
+                if ((t & 7) == 0) {
+                    uint8_t base_s = (uint8_t)(rng_next(&rng) & 0xFCu);
+                    st.s = ab_from_kb((uint8_t)(base_s | 0x01u), 0xFDu); /* {base+1, base+3} */
+                } else {
+                    uint8_t ms = (uint8_t)(rng_next(&rng) | 0xFCu);
+                    st.s = ab_from_kb((uint8_t)(rng_next(&rng) & ms), ms);
+                }
+            } else {
+                st.s = ab_const((uint8_t)(0x80u + (rng_next(&rng) & 0x7Fu)));
+            }
             uint8_t mp = (uint8_t)(rng_next(&rng) | 0x30u);
-            st.p = (Ab){ (uint8_t)(((rng_next(&rng) & mp) | 0x20u) & ~0x10u), mp };
+            st.p = ab_from_kb((uint8_t)(((rng_next(&rng) & mp) | 0x20u) & ~0x10u), mp);
+            st.shift[0] = ab_top();
+            st.shift[1] = ab_top();
             st.strobe = AF_0;
             for (uint32_t i = 0; i < RAM_SIZE; i++) {
                 uint8_t rm = (uint8_t)(rng_next(&rng) | 0xFCu);
@@ -525,26 +590,26 @@ static int cmd_test_ops(void) {
                     d.mode == AM_RTS || d.mode == AM_RTI) {
                     rm = (uint8_t)(rng_next(&rng) | 0xFEu);
                 }
-                st.ram_mask.b[i] = rm;
-                st.ram_val.b[i] = (uint8_t)(rng_next(&rng) & rm);
+                Ab rb = ab_from_kb((uint8_t)(rng_next(&rng) & rm), rm);
                 if ((d.mode == AM_IZX || d.mode == AM_IZY) && (i < 0x100u)) {
-                    st.ram_mask.b[i] = 0xFEu;
-                    st.ram_val.b[i] = (uint8_t)(rng_next(&rng) & 0x06u);
+                    rb = ab_from_kb((uint8_t)(rng_next(&rng) & 0x06u), 0xFEu);
                 }
+                state_ram_set(&st, (uint16_t)i, rb);
             }
             AbsState outs[64];
             int n_out = abs_exec_single_instr(&rom, &st, outs, 64);
             if (n_out <= 0) continue;
+            bool s_unk = !ab_is_known(st.s);
             for (int k = 0; k < 20; k++) {
                 ConcCpu cc;
                 cc.pc = pc;
-                cc.a = (uint8_t)(st.a.val | ((uint8_t)rng_next(&rng) & (uint8_t)~st.a.mask));
-                cc.x = (uint8_t)(st.x.val | ((uint8_t)rng_next(&rng) & (uint8_t)~st.x.mask));
-                cc.y = (uint8_t)(st.y.val | ((uint8_t)rng_next(&rng) & (uint8_t)~st.y.mask));
-                cc.s = st.s.val;
-                cc.p = (uint8_t)((st.p.val | ((uint8_t)rng_next(&rng) & (uint8_t)~st.p.mask) | 0x20u) & ~0x10u);
+                cc.a = sample_from_ab(st.a, &rng);
+                cc.x = sample_from_ab(st.x, &rng);
+                cc.y = sample_from_ab(st.y, &rng);
+                cc.s = sample_from_ab(st.s, &rng);
+                cc.p = (uint8_t)((sample_from_ab(st.p, &rng) | 0x20u) & ~0x10u);
                 for (uint32_t i = 0; i < RAM_SIZE; i++) {
-                    cc.ram[i] = (uint8_t)(st.ram_val.b[i] | ((uint8_t)rng_next(&rng) & (uint8_t)~st.ram_mask.b[i]));
+                    cc.ram[i] = sample_from_ab(state_ram_get(&st, (uint16_t)i), &rng);
                 }
                 conc_exec_one(&rom, &cc);
                 bool covered = false;
@@ -552,15 +617,157 @@ static int cmd_test_ops(void) {
                     if (conc_in_abs(&cc, &outs[o])) { covered = true; break; }
                 }
                 if (!covered) {
-                    fprintf(stderr, "SOUNDNESS FAILURE on opcode 0x%02X trial %d sample %d!\n", op, t, k);
+                    fprintf(stderr, "SOUNDNESS FAILURE on opcode 0x%02X trial %d sample %d (s_unk=%d)!\n",
+                            op, t, k, s_unk ? 1 : 0);
+                    fprintf(stderr, "  conc: pc=%04X A=%02X X=%02X Y=%02X S=%02X P=%02X\n",
+                            cc.pc, cc.a, cc.x, cc.y, cc.s, cc.p);
+                    fprintf(stderr, "  abs0: pc=%04X A=%02X/%02X[%02X,%02X] S=%02X/%02X[%02X,%02X] P=%02X/%02X[%02X,%02X]\n",
+                            outs[0].pc,
+                            outs[0].a.val, outs[0].a.mask, outs[0].a.lo, outs[0].a.hi,
+                            outs[0].s.val, outs[0].s.mask, outs[0].s.lo, outs[0].s.hi,
+                            outs[0].p.val, outs[0].p.mask, outs[0].p.lo, outs[0].p.hi);
                     return 1;
                 }
                 instr_checks++;
+                if (s_unk) unk_sp_checks++;
             }
         }
     }
-    printf("  All %d official opcodes passed %llu randomized soundness checks!\n",
-           official_count, (unsigned long long)instr_checks);
+
+    /* Dedicated exhaustive unknown-S checks on PHA/PHP/PLA/PLP (covers carry-widening S sets). */
+    const uint8_t stack_ops[4] = { 0x48u, 0x08u, 0x68u, 0x28u };
+    const Ab sp_cases[6] = {
+        ab_from_kb(0x01u, 0xFDu),          /* {0x01, 0x03}: +1 -> {0x02, 0x04} (widens to 4 vals) */
+        ab_from_kb(0xFEu, 0xFEu),          /* {0xFE, 0xFF}: +1 wraps to {0xFF, 0x00} */
+        ab_from_kb(0x00u, 0xFEu),          /* {0x00, 0x01}: -1 wraps to {0xFF, 0x00} */
+        ab_from_kb(0xF0u, 0xF8u),          /* 8 values */
+        ab_from_interval(0x10u, 0x15u),    /* 6-value interval */
+        ab_from_kb(0xFDu, 0xFDu),          /* {0xFD, 0xFF}: +1 -> {0xFE, 0x00} */
+    };
+    uint64_t stack_exh_checks = 0;
+    for (int oi = 0; oi < 4; oi++) {
+        rom.prg[0] = stack_ops[oi];
+        for (int ci = 0; ci < 6; ci++) {
+            AbsState st;
+            memset(&st, 0, sizeof(st));
+            st.pc = 0x8000u;
+            st.a = ab_const(0xA5u);
+            st.s = sp_cases[ci];
+            st.p = ab_const(0x24u);
+            for (uint32_t i = 0; i < RAM_SIZE; i++) {
+                state_ram_set(&st, (uint16_t)i, ab_const((uint8_t)(i ^ 0x5Au)));
+            }
+            AbsState outs[16];
+            int n_out = abs_exec_single_instr(&rom, &st, outs, 16);
+            if (n_out <= 0) {
+                fprintf(stderr, "FAIL stack op 0x%02X case %d gave 0 outputs\n", stack_ops[oi], ci);
+                return 1;
+            }
+            uint8_t svals[256];
+            uint32_t ns = ab_enumerate(st.s, svals);
+            for (uint32_t si = 0; si < ns; si++) {
+                ConcCpu cc;
+                memset(&cc, 0, sizeof(cc));
+                cc.pc = 0x8000u;
+                cc.a = 0xA5u;
+                cc.s = svals[si];
+                cc.p = 0x24u;
+                for (uint32_t i = 0; i < RAM_SIZE; i++) cc.ram[i] = (uint8_t)(i ^ 0x5Au);
+                conc_exec_one(&rom, &cc);
+                bool covered = false;
+                for (int o = 0; o < n_out; o++) {
+                    if (conc_in_abs(&cc, &outs[o])) { covered = true; break; }
+                }
+                if (!covered) {
+                    fprintf(stderr, "FAIL unknown-S stack op 0x%02X case %d s=%02X\n",
+                            stack_ops[oi], ci, svals[si]);
+                    return 1;
+                }
+                stack_exh_checks++;
+            }
+        }
+    }
+
+    /* Dedicated I/O single-instruction checks ($2000..$3FFF, $4016/$4017, dummy read, RMW). */
+    {
+        AbsState st, outs[16];
+        bool uflag = false;
+        /* 1. LDA $2000..$2007 and mirror $3FFF must return Top (unconstrained oracle byte). */
+        const uint16_t ppu_addrs[9] = { 0x2000u, 0x2001u, 0x2002u, 0x2003u, 0x2004u,
+                                        0x2005u, 0x2006u, 0x2007u, 0x3FFFu };
+        for (int i = 0; i < 9; i++) {
+            memset(&st, 0, sizeof(st));
+            st.pc = 0x8000u; st.s = ab_const(0xFFu); st.p = ab_const(0x24u);
+            rom.prg[0] = 0xADu; /* LDA abs */
+            rom.prg[1] = (uint8_t)(ppu_addrs[i] & 0xFFu);
+            rom.prg[2] = (uint8_t)(ppu_addrs[i] >> 8);
+            int n = abs_exec_single_instr_io(&rom, &st, ab_top(), ab_top(), false, outs, 16, &uflag);
+            if (n != 1 || uflag || !ab_eq(outs[0].a, ab_top())) {
+                fprintf(stderr, "FAIL I/O read $%04X did not return Top\n", ppu_addrs[i]);
+                return 1;
+            }
+        }
+        /* 2. STA $4016 sets strobe and reloads shift registers on strobe=1. */
+        memset(&st, 0, sizeof(st));
+        st.pc = 0x8000u; st.s = ab_const(0xFFu); st.p = ab_const(0x24u);
+        st.a = ab_const(0x01u); st.strobe = AF_0;
+        rom.prg[0] = 0x8Du; rom.prg[1] = 0x16u; rom.prg[2] = 0x40u; /* STA $4016 */
+        int n = abs_exec_single_instr_io(&rom, &st, ab_const(0x5Au), ab_const(0xA5u), false, outs, 16, &uflag);
+        if (n != 1 || outs[0].strobe != AF_1 || !ab_eq(outs[0].shift[0], ab_const(0x5Au)) ||
+            !ab_eq(outs[0].shift[1], ab_const(0xA5u))) {
+            fprintf(stderr, "FAIL STA $4016 strobe=1\n"); return 1;
+        }
+        /* 3. LDA $4016 with strobe=0 shifts shift[0] right with 1 shifted into bit 7. */
+        st = outs[0]; st.pc = 0x8000u; st.strobe = AF_0;
+        rom.prg[0] = 0xADu; rom.prg[1] = 0x16u; rom.prg[2] = 0x40u; /* LDA $4016 */
+        n = abs_exec_single_instr_io(&rom, &st, ab_const(0x5Au), ab_const(0xA5u), false, outs, 16, &uflag);
+        if (n != 1 || !ab_eq(outs[0].shift[0], ab_const(0xADu)) || (outs[0].a.val & 0x1Fu) != 0x00u ||
+            (outs[0].a.mask & 0x1Fu) != 0x1Fu || (outs[0].a.mask & 0xE0u) != 0x00u) {
+            fprintf(stderr, "FAIL LDA $4016 shift\n"); return 1;
+        }
+        /* 4. Indexed dummy read: STA $4016,X (X=0) and page-crossing LDA $40F0,X (X=$26 -> unfixed $4016)
+         * both shift shift[0]! */
+        memset(&st, 0, sizeof(st));
+        st.pc = 0x8000u; st.s = ab_const(0xFFu); st.p = ab_const(0x24u);
+        st.x = ab_const(0x00u); st.a = ab_const(0x00u); st.strobe = AF_0;
+        st.shift[0] = ab_const(0x5Au); st.shift[1] = ab_const(0xFFu);
+        rom.prg[0] = 0x9Du; rom.prg[1] = 0x16u; rom.prg[2] = 0x40u; /* STA $4016,X */
+        n = abs_exec_single_instr_io(&rom, &st, ab_const(0x00u), ab_const(0x00u), false, outs, 16, &uflag);
+        if (n != 1 || !ab_eq(outs[0].shift[0], ab_const(0xADu))) {
+            fprintf(stderr, "FAIL STA $4016,X dummy read did not shift shift[0]\n"); return 1;
+        }
+        memset(&st, 0, sizeof(st));
+        st.pc = 0x8000u; st.s = ab_const(0xFFu); st.p = ab_const(0x24u);
+        st.x = ab_const(0x26u); st.strobe = AF_0;
+        st.shift[0] = ab_const(0x5Au); st.shift[1] = ab_const(0xFFu);
+        rom.prg[0] = 0xBDu; rom.prg[1] = 0xF0u; rom.prg[2] = 0x40u; /* LDA $40F0,X -> unfixed $4016 */
+        n = abs_exec_single_instr_io(&rom, &st, ab_const(0x00u), ab_const(0x00u), false, outs, 16, &uflag);
+        if (n != 1 || !ab_eq(outs[0].shift[0], ab_const(0xADu))) {
+            fprintf(stderr, "FAIL LDA $40F0,X page-cross dummy read did not shift shift[0]\n"); return 1;
+        }
+        /* 5. RMW dummy write: LSR $2000 and INC $4016 and weak STA $2000,X must flag unsafe. */
+        memset(&st, 0, sizeof(st));
+        st.pc = 0x8000u; st.s = ab_const(0xFFu); st.p = ab_const(0x24u);
+        rom.prg[0] = 0x4Eu; rom.prg[1] = 0x00u; rom.prg[2] = 0x20u; /* LSR $2000 */
+        uflag = false;
+        (void)abs_exec_single_instr_io(&rom, &st, ab_top(), ab_top(), true, outs, 16, &uflag);
+        if (!uflag) { fprintf(stderr, "FAIL LSR $2000 did not flag unsafe\n"); return 1; }
+
+        rom.prg[0] = 0xEEu; rom.prg[1] = 0x16u; rom.prg[2] = 0x40u; /* INC $4016 */
+        uflag = false;
+        (void)abs_exec_single_instr_io(&rom, &st, ab_top(), ab_top(), true, outs, 16, &uflag);
+        if (!uflag) { fprintf(stderr, "FAIL INC $4016 did not flag unsafe\n"); return 1; }
+
+        st.x = ab_from_kb(0x00u, 0xFEu); /* {0, 1} */
+        st.a = ab_const(0x00u);
+        rom.prg[0] = 0x9Du; rom.prg[1] = 0x00u; rom.prg[2] = 0x20u; /* STA $2000,X */
+        uflag = false;
+        (void)abs_exec_single_instr_io(&rom, &st, ab_top(), ab_top(), true, outs, 16, &uflag);
+        if (!uflag) { fprintf(stderr, "FAIL weak STA $2000,X did not flag unsafe\n"); return 1; }
+    }
+    printf("  All %d official opcodes passed %llu checks (%llu with unknown S), %llu exhaustive stack checks, and I/O checks!\n",
+           official_count, (unsigned long long)instr_checks,
+           (unsigned long long)unk_sp_checks, (unsigned long long)stack_exh_checks);
     printf("TEST_OPS_OK\n");
     return 0;
 }
@@ -570,14 +777,18 @@ static int cmd_replay_exact(int argc, char **argv) {
     const char *rom_path = NULL;
     const char *step_pad_path = NULL;
     int max_steps = -1;
+    bool intra_join = false;
+    bool allow_unk = false;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
         else if (strcmp(argv[i], "--step-pad") == 0 && i + 1 < argc) step_pad_path = argv[++i];
         else if (strcmp(argv[i], "--max-steps") == 0 && i + 1 < argc) max_steps = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--intra-join") == 0) intra_join = true;
+        else if (strcmp(argv[i], "--allow-unk") == 0) allow_unk = true;
     }
     if (!rom_path || !step_pad_path) {
-        fprintf(stderr, "usage: lift_abs replay-exact --rom ROM --step-pad STEP_PAD [--max-steps N]\n");
+        fprintf(stderr, "usage: lift_abs replay-exact --rom ROM --step-pad STEP_PAD [--max-steps N] [--intra-join] [--allow-unk]\n");
         return 2;
     }
 
@@ -595,6 +806,7 @@ static int cmd_replay_exact(int argc, char **argv) {
 
     StepConfig cfg = step_config_default();
     cfg.track_rbw = true;
+    cfg.intra_join = intra_join;
     StepDiag diag;
     step_diag_init(&diag);
     StepResult res;
@@ -605,9 +817,19 @@ static int cmd_replay_exact(int argc, char **argv) {
         fprintf(stderr, "abs reset failed: gave_up=%d unsafe=%d\n", res.gave_up, res.has_unsafe);
         return 1;
     }
-    AbsState cur = res.exits[0];
-    if (!lift_in_abs(&lst, &cur) || memcmp(cur.ram_val.b, lst.ram, RAM_SIZE) != 0) {
-        fprintf(stderr, "RESET MISMATCH vs tools/lift/exact!\n");
+    bool found_reset = false;
+    AbsState cur;
+    memset(&cur, 0, sizeof(cur));
+    for (uint32_t e = 0; e < res.n_exits; e++) {
+        if (res.exits[e].pc == lst.pc && lift_in_abs(&lst, &res.exits[e]) &&
+            memcmp(res.exits[e].ram_val.b, lst.ram, RAM_SIZE) == 0) {
+            cur = res.exits[e];
+            found_reset = true;
+            break;
+        }
+    }
+    if (!found_reset) {
+        fprintf(stderr, "RESET MISMATCH vs tools/lift/exact (exits=%u)!\n", res.n_exits);
         return 1;
     }
 
@@ -625,7 +847,7 @@ static int cmd_replay_exact(int argc, char **argv) {
             return 1;
         }
         abs_step_nmi(&rom, &cur, ab_const(fr.pad0), ab_const(fr.pad1), NULL, &cfg, &res, &diag);
-        if (res.gave_up || res.has_unsafe || res.n_exits != 1u) {
+        if (res.gave_up || res.has_unsafe || res.n_exits == 0u || (!allow_unk && res.n_exits != 1u)) {
             fprintf(stderr, "abs step %zu failed: gave_up=%d(%s) unsafe=%d(%s/%s) pc=$%04X exits=%u\n",
                     s, res.gave_up, giveup_reason_name(res.giveup_reason),
                     res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
@@ -633,13 +855,26 @@ static int cmd_replay_exact(int argc, char **argv) {
                     res.has_unsafe ? res.unsafe_pc : res.giveup_pc, res.n_exits);
             return 1;
         }
-        cur = res.exits[0];
+        int found_idx = -1;
+        for (uint32_t e = 0; e < res.n_exits; e++) {
+            if (lift_in_abs(&lst, &res.exits[e])) {
+                found_idx = (int)e;
+                break;
+            }
+        }
+        if (found_idx < 0) {
+            fprintf(stderr, "SOUNDNESS MISMATCH vs tools/lift/exact at step %zu (exits=%u)!\n",
+                    s, res.n_exits);
+            return 1;
+        }
+        cur = res.exits[found_idx];
         int unkb = 0;
         for (uint32_t i = 0; i < RAM_SIZE; i++) if (cur.ram_mask.b[i] != 0xFFu) unkb++;
         if (unkb > max_unk_ram) max_unk_ram = unkb;
 
-        if (memcmp(cur.ram_val.b, lst.ram, RAM_SIZE) != 0 || cur.pc != lst.pc ||
-            cur.s.val != lst.s || cur.p.val != lst.p || unkb != 0) {
+        if (!allow_unk &&
+            (memcmp(cur.ram_val.b, lst.ram, RAM_SIZE) != 0 || cur.pc != lst.pc ||
+             cur.s.val != lst.s || cur.p.val != lst.p || unkb != 0)) {
             fprintf(stderr, "MISMATCH vs tools/lift/exact at step %zu (unkb=%d)!\n", s, unkb);
             int dc = 0;
             for (uint32_t i = 0; i < RAM_SIZE; i++) {
@@ -677,6 +912,7 @@ typedef struct {
     uint64_t         seed;
     int              forget_bits;
     int              k_samples;
+    bool             intra_join;
     /* outputs */
     uint64_t         tested;
     uint64_t         abs_steps;
@@ -696,6 +932,7 @@ static void *prop_worker_fn(void *arg) {
     cfg.max_paths = 512u;
     cfg.max_instrs = 60000u;
     cfg.max_total_instrs = 400000ull;
+    cfg.intra_join = w->intra_join;
     LiftConfig lcfg = lift_default_config();
 
     StepResult res;
@@ -717,8 +954,9 @@ static void *prop_worker_fn(void *arg) {
         for (int b = 0; b < nbits && nf < 64; b++) {
             uint16_t addr = (uint16_t)(rng_next(&rng) & 0x7FFu);
             uint8_t bit = (uint8_t)(1u << (rng_next(&rng) & 7u));
-            abst.ram_mask.b[addr] &= (uint8_t)~bit;
-            abst.ram_val.b[addr]  &= abst.ram_mask.b[addr];
+            Ab cur_b = state_ram_get(&abst, addr);
+            Ab next_b = ab_from_kb(cur_b.val, (uint8_t)(cur_b.mask & (uint8_t)~bit));
+            state_ram_set(&abst, addr, next_b);
             f_addrs[nf] = addr;
             f_bits[nf] = bit;
             nf++;
@@ -726,17 +964,17 @@ static void *prop_worker_fn(void *arg) {
         /* Occasionally also forget random bits in A, X, Y */
         if ((rng_next(&rng) & 3u) == 0u) {
             uint8_t m = (uint8_t)~(1u << (rng_next(&rng) & 7u));
-            abst.a.mask &= m; abst.a.val &= abst.a.mask;
-            abst.x.mask &= m; abst.x.val &= abst.x.mask;
-            abst.y.mask &= m; abst.y.val &= abst.y.mask;
+            abst.a = ab_from_kb(abst.a.val, (uint8_t)(abst.a.mask & m));
+            abst.x = ab_from_kb(abst.x.val, (uint8_t)(abst.x.mask & m));
+            abst.y = ab_from_kb(abst.y.val, (uint8_t)(abst.y.mask & m));
         }
         /* Abstract controller inputs with 1..3 unknown bits */
         uint8_t pm0 = 0xFFu, pm1 = 0xFFu;
         pm0 &= (uint8_t)~(1u << (rng_next(&rng) & 7u));
         if (rng_next(&rng) & 1u) pm0 &= (uint8_t)~(1u << (rng_next(&rng) & 7u));
         if (rng_next(&rng) & 1u) pm1 &= (uint8_t)~(1u << (rng_next(&rng) & 7u));
-        Ab pad0 = { (uint8_t)(rng_next(&rng) & pm0), pm0 };
-        Ab pad1 = { (uint8_t)(rng_next(&rng) & pm1), pm1 };
+        Ab pad0 = ab_from_kb((uint8_t)(rng_next(&rng) & pm0), pm0);
+        Ab pad1 = ab_from_kb((uint8_t)(rng_next(&rng) & pm1), pm1);
 
         abs_step_nmi(w->rom, &abst, pad0, pad1, NULL, &cfg, &res, NULL);
         w->abs_steps++;
@@ -831,6 +1069,7 @@ static int cmd_prop_test(int argc, char **argv) {
     int sample_steps = 500;
     int threads = 4;
     int k_samples = 16;
+    bool intra_join = false;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
@@ -842,6 +1081,7 @@ static int cmd_prop_test(int argc, char **argv) {
         else if (strcmp(argv[i], "--sample-steps") == 0 && i + 1 < argc) sample_steps = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--samples-per-step") == 0 && i + 1 < argc) k_samples = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--intra-join") == 0) intra_join = true;
     }
     if (!rom_path) {
         fprintf(stderr, "usage: lift_abs prop-test --rom ROM [--step-pad STEP_PAD] [--cases N] [--max-seconds S] [--threads T]\n");
@@ -895,6 +1135,7 @@ static int cmd_prop_test(int argc, char **argv) {
         workers[i].seed = seed ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ull);
         workers[i].forget_bits = forget_bits;
         workers[i].k_samples = k_samples;
+        workers[i].intra_join = intra_join;
         if (threads == 1) prop_worker_fn(&workers[0]);
         else pthread_create(&tids[i], NULL, prop_worker_fn, &workers[i]);
     }
@@ -1003,6 +1244,7 @@ static int cmd_branch_sweep(int argc, char **argv) {
     const char *rom_path = NULL;
     const char *step_pad_path = NULL;
     const char *keep_path = NULL;
+    const char *watch_path = NULL;
     const char *steps_csv = NULL;
     int threads = 4;
 
@@ -1010,11 +1252,12 @@ static int cmd_branch_sweep(int argc, char **argv) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
         else if (strcmp(argv[i], "--step-pad") == 0 && i + 1 < argc) step_pad_path = argv[++i];
         else if (strcmp(argv[i], "--keep") == 0 && i + 1 < argc) keep_path = argv[++i];
+        else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc) watch_path = argv[++i];
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps_csv = argv[++i];
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
     }
     if (!rom_path || !step_pad_path || !steps_csv) {
-        fprintf(stderr, "usage: lift_abs branch-sweep --rom ROM --step-pad STEP_PAD --steps S1,S2,... [--keep FILE] [--threads T]\n");
+        fprintf(stderr, "usage: lift_abs branch-sweep --rom ROM --step-pad STEP_PAD --steps S1,S2,... [--keep FILE] [--watch FILE] [--threads T]\n");
         return 2;
     }
     if (threads < 1) threads = 1;
@@ -1050,15 +1293,18 @@ static int cmd_branch_sweep(int argc, char **argv) {
         use_keep = true;
     }
 
-    /* Dead-button-bit-only mask: all RAM except $06FC/$06FD/$074B forgotten and $074A masked to $30 */
-    KeepMask mask74a;
-    keep_mask_all(&mask74a);
-    mask74a.a = mask74a.x = mask74a.y = 0u;
-    mask74a.ports = 0u;
-    mask74a.ram.b[0x6FC] = 0x00u;
-    mask74a.ram.b[0x6FD] = 0x00u;
-    mask74a.ram.b[0x74A] = 0x30u;
-    mask74a.ram.b[0x74B] = 0x30u;
+    WatchList watch;
+    memset(&watch, 0, sizeof(watch));
+    if (watch_path && !watch_list_load(watch_path, &watch)) {
+        fprintf(stderr, "cannot load watch list: %s\n", watch_path);
+        return 1;
+    }
+
+    /* Default projection when --keep is omitted: keep all RAM, forget scratch regs/ports. */
+    KeepMask default_proj;
+    keep_mask_all(&default_proj);
+    default_proj.a = default_proj.x = default_proj.y = 0u;
+    default_proj.ports = 0u;
 
     uint8_t all_ff[RAM_SIZE];
     memset(all_ff, 0xFF, RAM_SIZE);
@@ -1077,8 +1323,8 @@ static int cmd_branch_sweep(int argc, char **argv) {
     step_result_init(&res_raw);
     step_result_init(&res_keep);
 
-    printf("| Step | W-L | Mode/Task/Sub | Scr | Exact 65536 (full RAM) | Exact 65536 (proj) | Abs exits (raw) | Abs exits (proj) | Abs ms | Status |\n");
-    printf("|---:|---|---|---:|---:|---:|---:|---:|---:|---|\n");
+    printf("| Step | Exact 65536 (full RAM) | Exact 65536 (proj) | Abs exits (raw) | Abs exits (proj) | Abs ms | Status |\n");
+    printf("|---:|---:|---:|---:|---:|---:|---|\n");
 
     uint32_t cur_s = 0;
     double t_start = wall_seconds();
@@ -1091,7 +1337,7 @@ static int cmd_branch_sweep(int argc, char **argv) {
         AbsState ast;
         lift_to_abs(&lst, &ast);
 
-        const KeepMask *proj = use_keep ? &keep : &mask74a;
+        const KeepMask *proj = use_keep ? &keep : &default_proj;
 
         double ta = wall_seconds();
         abs_step_nmi(&rom, &ast, ab_top(), ab_top(), NULL, &cfg, &res_raw, NULL);
@@ -1125,11 +1371,10 @@ static int cmd_branch_sweep(int argc, char **argv) {
         else if (res_raw.gave_up) snprintf(status, sizeof(status), "GIVEUP:%s@$%04X", giveup_reason_name(res_raw.giveup_reason), res_raw.giveup_pc);
         else snprintf(status, sizeof(status), "OK");
 
-        uint16_t scr = (uint16_t)(((uint16_t)lst.ram[0x71A] << 8) | lst.ram[0x71C]);
-        printf("| %u | %u-%u | %u/%u/%02X | %u | %u | %u | %u | %u | %.2f | %s |\n",
-               target, lst.ram[0x75F] + 1u, lst.ram[0x75C] + 1u,
-               lst.ram[0x770], lst.ram[0x772], lst.ram[0x0E], scr,
-               ex_all, ex_keep, res_raw.n_exits, res_keep.n_exits, abs_ms, status);
+        printf("| %u | %u | %u | %u | %u | %.2f | %s |",
+               target, ex_all, ex_keep, res_raw.n_exits, res_keep.n_exits, abs_ms, status);
+        if (watch.len > 0u) watch_list_print_ram(&watch, lst.ram);
+        printf("\n");
         fflush(stdout);
     }
     printf("BRANCH_SWEEP_DONE samples=%u time=%.2fs\n", n_want, wall_seconds() - t_start);
@@ -1199,7 +1444,7 @@ static void *keep_test_worker_fn(void *arg) {
             w->ok = false;
             break;
         }
-        /* Also check a 2nd consecutive step to catch cross-step dependencies (e.g. step 23->24, $0300, $0778). */
+        /* Also check a 2nd consecutive step to catch cross-step dependencies. */
         if (!w->free_pads && res.n_exits >= 1u) {
             AbsState st2 = res.exits[0];
             Ab n0 = ab_const(w->sample_pads_next[i].pad0);
@@ -1719,318 +1964,488 @@ static int cmd_forget_find(int argc, char **argv) {
     return 0;
 }
 
-/* ---- Subcommand: probe-obstacles (SO #1 $0300, SO #2 $0734, SO #3 $0398) ---- */
-static int cmd_probe_obstacles(int argc, char **argv) {
+/* ---- Subcommand: probe-state (generic parameter-file perturbation probe) ---- */
+/*
+ * Spec file format: one probe case per line (# comments and blank lines ignored):
+ *   LABEL STEP free|conc [top:ADDR] [set:ADDR=VAL] [join:ADDR=VAL]
+ *                        [join-range:LO-HI=VAL] [join-step:STEP2] [chain:N]
+ * Addresses and byte values are hexadecimal (0000..07FF and 00..FF).
+ */
+static bool advance_lift_to(const LiftRom *lrom, const LiftConfig *lcfg,
+                            const PadFile *pf, uint32_t target, LiftState *out) {
+    lift_init(lrom, lcfg, out, NULL);
+    if (target > pf->len) return false;
+    for (uint32_t s = 0; s < target; s++) {
+        lift_step(lrom, lcfg, out, pf->frames[s].pad0, pf->frames[s].pad1, NULL);
+    }
+    return true;
+}
+
+static int cmd_probe_state(int argc, char **argv) {
     const char *rom_path = NULL;
     const char *step_pad_path = NULL;
+    const char *spec_path = NULL;
+    const char *watch_path = NULL;
+    bool intra_join = false;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
         else if (strcmp(argv[i], "--step-pad") == 0 && i + 1 < argc) step_pad_path = argv[++i];
+        else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) spec_path = argv[++i];
+        else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc) watch_path = argv[++i];
+        else if (strcmp(argv[i], "--intra-join") == 0) intra_join = true;
     }
-    if (!rom_path || !step_pad_path) {
-        fprintf(stderr, "usage: lift_abs probe-obstacles --rom ROM --step-pad STEP_PAD\n");
+    if (!rom_path || !step_pad_path || !spec_path) {
+        fprintf(stderr, "usage: lift_abs probe-state --rom ROM --step-pad PAD --spec FILE [--watch FILE]\n");
         return 2;
     }
 
     NromRom rom;
     LiftRom lrom;
     char err[256];
-    if (!rom_load_file(rom_path, &rom, err, sizeof(err))) return 1;
-    if (lift_load_rom(rom_path, &lrom, err, sizeof(err)) != 0) return 1;
+    if (!rom_load_file(rom_path, &rom, err, sizeof(err))) { fprintf(stderr, "rom: %s\n", err); return 1; }
+    if (lift_load_rom(rom_path, &lrom, err, sizeof(err)) != 0) { fprintf(stderr, "exact rom: %s\n", err); return 1; }
     PadFile pf;
-    if (!load_pad_file(step_pad_path, &pf)) return 1;
+    if (!load_pad_file(step_pad_path, &pf)) { fprintf(stderr, "pad: %s\n", step_pad_path); return 1; }
+
+    WatchList watch;
+    memset(&watch, 0, sizeof(watch));
+    if (watch_path && !watch_list_load(watch_path, &watch)) {
+        fprintf(stderr, "watch: %s\n", watch_path);
+        free(pf.frames);
+        return 1;
+    }
+
+    FILE *sf = fopen(spec_path, "r");
+    if (!sf) {
+        fprintf(stderr, "spec: %s\n", spec_path);
+        free(pf.frames);
+        return 1;
+    }
 
     LiftConfig lcfg = lift_default_config();
-    LiftState lcur;
-    lift_init(&lrom, &lcfg, &lcur, NULL);
-
     StepConfig cfg = step_config_default();
+    cfg.intra_join = intra_join;
     StepResult res;
     step_result_init(&res);
 
-    printf("=== Probing Structural Obstacles (docs/lift-invariant.md) on %s ===\n", step_pad_path);
-    bool saw_so1_41 = false, saw_so1_82 = false, saw_so2 = false, saw_so3_inc = false;
-    bool saw_so1_71f[8] = {false};
-    for (size_t s = 0; s < pf.len; s++) {
-        /* SO #1b: $0340=Top across each $071F AreaParserTaskNum value 0..7 in active World 1-1 gameplay */
-        if (lcur.ram[0x770] == 1u && lcur.ram[0x772] == 3u && lcur.ram[0x0E] == 8u &&
-            lcur.ram[0x75F] == 0u && lcur.ram[0x75C] == 0u && lcur.ram[0x71F] < 8u &&
-            !saw_so1_71f[lcur.ram[0x71F]]) {
-            uint8_t t = lcur.ram[0x71F];
-            saw_so1_71f[t] = true;
-            AbsState st;
-            lift_to_abs(&lcur, &st);
-            AbsState st_u340 = st;
-            st_u340.ram_mask.b[0x340] = 0x00u; st_u340.ram_val.b[0x340] = 0x00u;
-            abs_step_nmi(&rom, &st_u340, ab_const(pf.frames[s].pad0), ab_const(pf.frames[s].pad1), NULL, &cfg, &res, NULL);
-            if (res.gave_up || res.has_unsafe || res.n_exits != 1u) {
-                printf("SO #1b ($0340=Top World 1-1 step %zu, $071F=$%02X): exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X\n",
-                       s, t, res.n_exits, res.gave_up, giveup_reason_name(res.giveup_reason),
-                       res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
-                       res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
-                       res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode);
-            }
+    char line[1024];
+    while (fgets(line, sizeof(line), sf)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#') continue;
+
+        char *toks[64];
+        int nt = 0;
+        for (char *t = strtok(p, " \t\r\n"); t && nt < 64; t = strtok(NULL, " \t\r\n")) {
+            toks[nt++] = t;
         }
+        if (nt < 3) continue;
 
-        /* SO #1: VRAM_Buffer1 ($0300) > $3F (real overflow in 1715!) */
-        if (lcur.ram[0x300] >= 0x30u && ((!saw_so1_41 && lcur.ram[0x75F] == 3) || (!saw_so1_82 && lcur.ram[0x75F] == 7))) {
-            bool is41 = (lcur.ram[0x75F] == 3);
-            if (is41) saw_so1_41 = true; else saw_so1_82 = true;
-            AbsState st;
-            lift_to_abs(&lcur, &st);
-            /* Test 1: exact step; Test 2: all-16-btn unknown; Test 3: forget $0300; Test 4: forget $0340 */
-            abs_step_nmi(&rom, &st, ab_const(pf.frames[s].pad0), ab_const(pf.frames[s].pad1), NULL, &cfg, &res, NULL);
-            uint8_t next300 = res.n_exits ? res.exits[0].ram_val.b[0x300] : 0;
-            uint8_t next340 = res.n_exits ? res.exits[0].ram_val.b[0x340] : 0;
-            printf("SO #1 (World %u-%u step %zu): $0300=$%02X $0340=$%02X $0773=$%02X $071F=$%02X -> exact next $0300=$%02X $0340=$%02X (exits=%u gaveup=%d unsafe=%d)\n",
-                   lcur.ram[0x75F] + 1u, lcur.ram[0x75C] + 1u, s,
-                   lcur.ram[0x300], lcur.ram[0x340], lcur.ram[0x773], lcur.ram[0x71F],
-                   next300, next340, res.n_exits, res.gave_up, res.has_unsafe);
+        const char *label = toks[0];
+        uint32_t step_idx = (uint32_t)strtoul(toks[1], NULL, 10);
+        bool free_pads = (strcmp(toks[2], "free") == 0);
+        uint32_t chain_n = 1u;
 
-            AbsState st_u300 = st;
-            st_u300.ram_mask.b[0x300] = 0x00u; st_u300.ram_val.b[0x300] = 0x00u;
-            abs_step_nmi(&rom, &st_u300, ab_const(pf.frames[s].pad0), ab_const(pf.frames[s].pad1), NULL, &cfg, &res, NULL);
-            printf("  with $0300=Top: exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X\n",
-                   res.n_exits, res.gave_up, giveup_reason_name(res.giveup_reason),
-                   res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
-                   res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
-                   res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode);
-
-            AbsState st_u340 = st;
-            st_u340.ram_mask.b[0x340] = 0x00u; st_u340.ram_val.b[0x340] = 0x00u;
-            abs_step_nmi(&rom, &st_u340, ab_const(pf.frames[s].pad0), ab_const(pf.frames[s].pad1), NULL, &cfg, &res, NULL);
-            printf("  with $0340=Top: exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X\n",
-                   res.n_exits, res.gave_up, giveup_reason_name(res.giveup_reason),
-                   res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
-                   res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
-                   res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode);
+        LiftState lst;
+        if (!advance_lift_to(&lrom, &lcfg, &pf, step_idx, &lst)) {
+            fprintf(stderr, "probe-state %s: step %u out of range\n", label, step_idx);
+            continue;
         }
+        AbsState st;
+        lift_to_abs(&lst, &st);
 
-        /* SO #2: StaircaseCounter ($0734) active (> 0) */
-        if (!saw_so2 && lcur.ram[0x734] > 0u && lcur.ram[0x770] == 1u) {
-            saw_so2 = true;
-            AbsState st;
-            lift_to_abs(&lcur, &st);
-            printf("SO #2 (World %u-%u step %zu): $0734=$%02X $071F=$%02X $0725:$0726=%02X:%02X\n",
-                   lcur.ram[0x75F] + 1u, lcur.ram[0x75C] + 1u, s,
-                   lcur.ram[0x734], lcur.ram[0x71F], lcur.ram[0x725], lcur.ram[0x726]);
-            /* Test forgetting $0734 (unknown staircase counter) and joining $0734=0 with active staircase slot */
-            AbsState st_u734 = st;
-            st_u734.ram_mask.b[0x734] = 0x00u; st_u734.ram_val.b[0x734] = 0x00u;
-            abs_step_nmi(&rom, &st_u734, ab_const(pf.frames[s].pad0), ab_const(pf.frames[s].pad1), NULL, &cfg, &res, NULL);
-            printf("  with $0734=Top: exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X\n",
-                   res.n_exits, res.gave_up, giveup_reason_name(res.giveup_reason),
-                   res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
-                   res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
-                   res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode);
-            /* Also test stepping 8 frames with $0734 merged with 0 ({0, cur}) */
-            AbsState st_m = st;
-            Ab j = ab_join(ab_const(0u), ab_const(lcur.ram[0x734]));
-            state_ram_set(&st_m, 0x734, j);
-            for (int k = 0; k < 8 && s + (size_t)k < pf.len; k++) {
-                abs_step_nmi(&rom, &st_m, ab_const(pf.frames[s + (size_t)k].pad0), ab_const(pf.frames[s + (size_t)k].pad1), NULL, &cfg, &res, NULL);
-                if (res.gave_up || res.has_unsafe) {
-                    printf("  with $0734=join(0,%02X) at +%d steps: gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X\n",
-                           lcur.ram[0x734], k + 1, res.gave_up, giveup_reason_name(res.giveup_reason),
-                           res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
-                           res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
-                           res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode);
-                    break;
+        for (int ti = 3; ti < nt; ti++) {
+            unsigned a = 0, b = 0, v = 0;
+            if (sscanf(toks[ti], "top:%x", &a) == 1 && a < RAM_SIZE) {
+                state_ram_set(&st, (uint16_t)a, ab_top());
+            } else if (sscanf(toks[ti], "set:%x=%x", &a, &v) == 2 && a < RAM_SIZE) {
+                state_ram_set(&st, (uint16_t)a, ab_const((uint8_t)v));
+            } else if (sscanf(toks[ti], "join:%x=%x", &a, &v) == 2 && a < RAM_SIZE) {
+                state_ram_set(&st, (uint16_t)a, ab_join(state_ram_get(&st, (uint16_t)a), ab_const((uint8_t)v)));
+            } else if (sscanf(toks[ti], "join-range:%x-%x=%x", &a, &b, &v) == 3 &&
+                       a <= b && b < RAM_SIZE) {
+                for (unsigned k = a; k <= b; k++) {
+                    state_ram_set(&st, (uint16_t)k, ab_join(state_ram_get(&st, (uint16_t)k), ab_const((uint8_t)v)));
                 }
-                st_m = res.exits[0];
-                if (k == 7) printf("  with $0734=join(0,%02X) after 8 steps: survived (exits=%u $0734=%02X/%02X $075F=%02X/%02X)\n",
-                                   lcur.ram[0x734], res.n_exits, st_m.ram_val.b[0x734], st_m.ram_mask.b[0x734],
-                                   st_m.ram_val.b[0x75F], st_m.ram_mask.b[0x75F]);
+            } else if (sscanf(toks[ti], "join-step:%u", &a) == 1) {
+                LiftState lst2;
+                if (advance_lift_to(&lrom, &lcfg, &pf, a, &lst2)) {
+                    AbsState st2, jst;
+                    lift_to_abs(&lst2, &st2);
+                    state_join(&jst, &st, &st2);
+                    st = jst;
+                }
+            } else if (sscanf(toks[ti], "chain:%u", &a) == 1 && a >= 1u) {
+                chain_n = a;
             }
         }
 
-        /* Peek next exact state to detect the exact Setup_Vine step where $0398 increments! */
-        LiftState lnext = lcur;
-        lift_step(&lrom, &lcfg, &lnext, pf.frames[s].pad0, pf.frames[s].pad1, NULL);
-
-        /* SO #3: Exact Setup_Vine step where $0398 increments during active gameplay */
-        if (!saw_so3_inc && lcur.ram[0x770] == 1u && lcur.ram[0x772] == 3u && lcur.ram[0x0E] == 8u &&
-            lnext.ram[0x398] > lcur.ram[0x398]) {
-            saw_so3_inc = true;
-            AbsState st;
-            lift_to_abs(&lcur, &st);
-            printf("SO #3 (Setup_Vine World %u-%u step %zu): $0398: $%02X -> $%02X ($000E=$%02X)\n",
-                   lcur.ram[0x75F] + 1u, lcur.ram[0x75C] + 1u, s, lcur.ram[0x398], lnext.ram[0x398], lcur.ram[0x0E]);
-            AbsState st_u398 = st;
-            st_u398.ram_mask.b[0x398] = 0x00u; st_u398.ram_val.b[0x398] = 0x00u;
-            abs_step_nmi(&rom, &st_u398, ab_const(pf.frames[s].pad0), ab_const(pf.frames[s].pad1), NULL, &cfg, &res, NULL);
-            printf("  with $0398=Top (conc pad): exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X\n",
-                   res.n_exits, res.gave_up, giveup_reason_name(res.giveup_reason),
-                   res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
-                   res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
-                   res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode);
-
-            AbsState st_ovf = st;
-            state_ram_set(&st_ovf, 0x398, ab_const(0x20u));
-            abs_step_nmi(&rom, &st_ovf, ab_const(pf.frames[s].pad0), ab_const(pf.frames[s].pad1), NULL, &cfg, &res, NULL);
-            printf("  with $0398=$20 (simulated multi-bump): exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X\n",
-                   res.n_exits, res.gave_up, giveup_reason_name(res.giveup_reason),
-                   res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
-                   res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
-                   res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode);
+        AbsState cur = st;
+        uint32_t done_steps = 0u;
+        for (uint32_t k = 0; k < chain_n; k++) {
+            uint32_t s = step_idx + k;
+            Ab p0 = (free_pads || s >= pf.len) ? ab_top() : ab_const(pf.frames[s].pad0);
+            Ab p1 = (free_pads || s >= pf.len) ? ab_top() : ab_const(pf.frames[s].pad1);
+            abs_step_nmi(&rom, &cur, p0, p1, NULL, &cfg, &res, NULL);
+            done_steps = k + 1u;
+            if (res.has_unsafe || res.gave_up || res.n_exits == 0u) break;
+            cur = res.exits[0];
         }
 
-        lcur = lnext;
+        printf("PROBE %-32s step=%u+%u -> exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X src=$%04X",
+               label, step_idx, done_steps, res.n_exits,
+               res.gave_up, giveup_reason_name(res.giveup_reason),
+               res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
+               res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
+               res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode,
+               res.giveup_src_addr);
+        if (!res.gave_up && !res.has_unsafe && res.n_exits > 0u && watch.len > 0u) {
+            printf(" [");
+            watch_list_print_abs(&watch, &res.exits[0]);
+            printf(" ]");
+        }
+        printf("\n");
     }
 
+    fclose(sf);
     step_result_free(&res);
     free(pf.frames);
     return 0;
 }
 
-/* ---- Subcommand: probe-attack (Task 4: behavior on docs/lift-attack.md M1 & M2 overflows) ---- */
-static void probe_one_step_report(const char *tag, const NromRom *rom, const AbsState *st,
-                                  Ab p0, Ab p1, const StepConfig *cfg) {
-    StepResult res;
-    step_result_init(&res);
-    abs_step_nmi(rom, st, p0, p1, NULL, cfg, &res, NULL);
-    printf("  %-44s -> exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X src=$%04X",
-           tag, res.n_exits, res.gave_up, giveup_reason_name(res.giveup_reason),
-           res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
-           res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
-           res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode,
-           res.giveup_src_addr);
-    if (!res.gave_up && !res.has_unsafe && res.n_exits > 0) {
-        const AbsState *e = &res.exits[0];
-        printf(" [exit0: $0300=%02X/%02X $0340=%02X/%02X $0363=%02X/%02X $06CF=%02X/%02X $0014=%02X/%02X $001B=%02X/%02X]",
-               e->ram_val.b[0x300], e->ram_mask.b[0x300],
-               e->ram_val.b[0x340], e->ram_mask.b[0x340],
-               e->ram_val.b[0x363], e->ram_mask.b[0x363],
-               e->ram_val.b[0x6CF], e->ram_mask.b[0x6CF],
-               e->ram_val.b[0x014], e->ram_mask.b[0x014],
-               e->ram_val.b[0x01B], e->ram_mask.b[0x01B]);
+/* ---- Subcommand: diff-pad (differential check: concrete pads covered by unknown pads) ---- */
+typedef struct {
+    const NromRom  *rom;
+    const AbsState *bases;
+    uint32_t        n_bases;
+    const GoalSpec *goal;
+    StepConfig      abs_cfg;
+    bool            all_p1;
+    bool            verbose;
+    uint32_t        pad_samples;
+    uint64_t        seed;
+    uint32_t        tid;
+    uint32_t        n_threads;
+    /* outputs */
+    uint64_t        bases_done;
+    uint64_t        checks_done;
+    uint64_t        abs_unsafes;
+    uint64_t        abs_giveups;
+    uint64_t        conc_unsafes;
+    int             failed;
+    char            fail_msg[512];
+} DiffPadWorker;
+
+static void *diff_pad_worker_fn(void *arg) {
+    DiffPadWorker *w = (DiffPadWorker *)arg;
+    StepConfig cfg = w->abs_cfg;
+    cfg.goal = w->goal;
+    StepConfig conc_cfg = step_config_default();
+    conc_cfg.goal = w->goal;
+
+    StepResult abs_res, conc_res;
+    step_result_init(&abs_res);
+    step_result_init(&conc_res);
+    Rng rng;
+    rng_seed(&rng, w->seed);
+
+    for (uint32_t bi = w->tid; bi < w->n_bases && !w->failed; bi += w->n_threads) {
+        const AbsState *base = &w->bases[bi];
+        if (base->is_top) continue;
+
+        abs_step_nmi(w->rom, base, ab_top(), ab_top(), NULL, &cfg, &abs_res, NULL);
+        w->bases_done++;
+        if (abs_res.has_unsafe) {
+            w->abs_unsafes++;
+            if (w->verbose) {
+                printf("DIFF_PAD_ABS_UNSAFE base=%u reason=%s(%s) pc=$%04X op=$%02X val=$%02X mask=$%02X\n",
+                       bi, unsafe_reason_name(abs_res.unsafe_reason),
+                       side_cond_name(abs_res.side_cond_err),
+                       abs_res.unsafe_pc, abs_res.unsafe_opcode,
+                       abs_res.unsafe_val, abs_res.unsafe_mask);
+            }
+        }
+        if (abs_res.gave_up) w->abs_giveups++;
+
+        uint32_t n_pads = w->all_p1 ? 256u : w->pad_samples;
+        for (uint32_t pi = 0; pi < n_pads && !w->failed; pi++) {
+            uint8_t p0, p1;
+            if (w->all_p1) {
+                p0 = (uint8_t)pi;
+                p1 = 0u;
+            } else {
+                if (pi == 0u)      { p0 = 0x00u; p1 = 0x00u; }
+                else if (pi == 1u) { p0 = 0x08u; p1 = 0x00u; }
+                else if (pi == 2u) { p0 = 0x00u; p1 = 0x08u; }
+                else if (pi == 3u) { p0 = 0xFFu; p1 = 0xFFu; }
+                else {
+                    uint64_t r = rng_next(&rng);
+                    p0 = (uint8_t)(r & 0xFFu);
+                    p1 = (uint8_t)((r >> 8) & 0xFFu);
+                }
+            }
+            /* When base is an abstract member (from --cert), sample a concrete state
+             * s in gamma(base) so we test true soundness: step(s, p0, p1) <= step(base, Top, Top).
+             * (When base is already concrete, conc_in == *base identically.) */
+            AbsState conc_in = *base;
+            if (!ab_is_known(base->a)) conc_in.a = ab_const(sample_from_ab(base->a, &rng));
+            if (!ab_is_known(base->x)) conc_in.x = ab_const(sample_from_ab(base->x, &rng));
+            if (!ab_is_known(base->y)) conc_in.y = ab_const(sample_from_ab(base->y, &rng));
+            if (!ab_is_known(base->s)) conc_in.s = ab_const(sample_from_ab(base->s, &rng));
+            if (!ab_is_known(base->p)) conc_in.p = ab_const((uint8_t)((sample_from_ab(base->p, &rng) | 0x20u) & ~0x10u));
+            if (!ab_is_known(base->shift[0])) conc_in.shift[0] = ab_const(sample_from_ab(base->shift[0], &rng));
+            if (!ab_is_known(base->shift[1])) conc_in.shift[1] = ab_const(sample_from_ab(base->shift[1], &rng));
+            if (conc_in.strobe == AF_UNK) conc_in.strobe = (rng_next(&rng) & 1u) ? AF_1 : AF_0;
+            for (uint32_t r = 0; r < RAM_SIZE; r++) {
+                Ab b = state_ram_get(base, (uint16_t)r);
+                if (!ab_is_known(b)) {
+                    state_ram_set(&conc_in, (uint16_t)r, ab_const(sample_from_ab(b, &rng)));
+                }
+            }
+            abs_step_nmi(w->rom, &conc_in, ab_const(p0), ab_const(p1), NULL, &conc_cfg, &conc_res, NULL);
+            w->checks_done++;
+            if (conc_res.has_unsafe) w->conc_unsafes++;
+
+            if (abs_res.gave_up || abs_res.has_unsafe) {
+                /* Abstract step already rejected (unsafe or universal Top). */
+                continue;
+            }
+            if (conc_res.has_unsafe) {
+                w->failed = 1;
+                snprintf(w->fail_msg, sizeof(w->fail_msg),
+                         "base=%u pad=(%02X,%02X): concrete unsafe (%s/%s pc=$%04X) NOT covered by abstract (Top,Top)",
+                         bi, p0, p1, unsafe_reason_name(conc_res.unsafe_reason),
+                         side_cond_name(conc_res.side_cond_err), conc_res.unsafe_pc);
+                break;
+            }
+            if (conc_res.gave_up) {
+                continue;
+            }
+            if (w->goal && conc_res.may_hit_goal_mid_step && !abs_res.may_hit_goal_mid_step) {
+                w->failed = 1;
+                snprintf(w->fail_msg, sizeof(w->fail_msg),
+                         "base=%u pad=(%02X,%02X): concrete mid-step goal NOT covered by abstract (Top,Top)",
+                         bi, p0, p1);
+                break;
+            }
+            for (uint32_t e = 0; e < conc_res.n_exits; e++) {
+                bool cov = false;
+                for (uint32_t a = 0; a < abs_res.n_exits; a++) {
+                    if (state_subset(&conc_res.exits[e], &abs_res.exits[a])) {
+                        cov = true;
+                        break;
+                    }
+                }
+                if (!cov) {
+                    w->failed = 1;
+                    snprintf(w->fail_msg, sizeof(w->fail_msg),
+                             "base=%u pad=(%02X,%02X): concrete exit %u (pc=$%04X) NOT covered by %u abstract exits",
+                             bi, p0, p1, e, conc_res.exits[e].pc, abs_res.n_exits);
+                    break;
+                }
+            }
+        }
     }
-    printf("\n");
-    step_result_free(&res);
+    step_result_free(&abs_res);
+    step_result_free(&conc_res);
+    return NULL;
 }
 
-static int cmd_probe_attack(int argc, char **argv) {
+static int cmd_diff_pad(int argc, char **argv) {
     const char *rom_path = NULL;
     const char *step_pad_path = NULL;
-    uint32_t target_step = 0;
-    const char *kind = "m1";
+    const char *cert_path = NULL;
+    bool from_reset = false;
+    bool all_p1 = false;
+    bool verbose = false;
+    uint32_t sample_steps = 500u;
+    uint32_t sample_members = 500u;
+    uint32_t pad_samples = 16u;
+    uint32_t n_threads = 1u;
+    uint64_t seed = 0xD1FF005Au;
+    GoalSpec goal;
+    memset(&goal, 0, sizeof(goal));
+
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
         else if (strcmp(argv[i], "--step-pad") == 0 && i + 1 < argc) step_pad_path = argv[++i];
-        else if (strcmp(argv[i], "--step") == 0 && i + 1 < argc) target_step = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--kind") == 0 && i + 1 < argc) kind = argv[++i];
+        else if (strcmp(argv[i], "--cert") == 0 && i + 1 < argc) cert_path = argv[++i];
+        else if (strcmp(argv[i], "--from-reset") == 0) from_reset = true;
+        else if (strcmp(argv[i], "--all-p1") == 0) all_p1 = true;
+        else if (strcmp(argv[i], "--verbose") == 0) verbose = true;
+        else if (strcmp(argv[i], "--sample-steps") == 0 && i + 1 < argc) sample_steps = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--sample-members") == 0 && i + 1 < argc) sample_members = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--pad-samples") == 0 && i + 1 < argc) pad_samples = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) n_threads = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = strtoull(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--goal") == 0 && i + 1 < argc) {
+            if (goal.n_clauses < GOAL_MAX_CLAUSES) {
+                if (!cert_parse_goal_clause(argv[++i], &goal.clauses[goal.n_clauses])) {
+                    fprintf(stderr, "bad --goal: %s\n", argv[i]); return 2;
+                }
+                goal.n_clauses++;
+            } else { i++; }
+        }
     }
-    if (!rom_path || !step_pad_path) {
-        fprintf(stderr, "usage: lift_abs probe-attack --rom ROM --step-pad PAD --step S --kind m1a|m1b|m2\n");
+    if (!rom_path || (!from_reset && !step_pad_path && !cert_path)) {
+        fprintf(stderr, "usage: lift_abs diff-pad --rom ROM [--from-reset] [--step-pad PAD --sample-steps N] [--cert CERT --sample-members N] [--all-p1|--pad-samples K] [--threads T]\n");
         return 2;
     }
+    if (n_threads < 1u) n_threads = 1u;
+    if (n_threads > 4u) n_threads = 4u;
 
     NromRom rom;
-    LiftRom lrom;
     char err[256];
-    if (!rom_load_file(rom_path, &rom, err, sizeof(err))) return 1;
-    if (lift_load_rom(rom_path, &lrom, err, sizeof(err)) != 0) return 1;
-    PadFile pf;
-    if (!load_pad_file(step_pad_path, &pf)) return 1;
+    if (!rom_load_file(rom_path, &rom, err, sizeof(err))) { fprintf(stderr, "rom: %s\n", err); return 1; }
 
-    LiftConfig lcfg = lift_default_config();
-    LiftState lcur;
-    lift_init(&lrom, &lcfg, &lcur, NULL);
-    for (uint32_t s = 0; s < target_step && s < pf.len; s++) {
-        lift_step(&lrom, &lcfg, &lcur, pf.frames[s].pad0, pf.frames[s].pad1, NULL);
-    }
+    AbsState *bases = NULL;
+    uint32_t n_bases = 0u, cap_bases = 0u;
+    #define PUSH_BASE(ST) do { \
+        if (n_bases >= cap_bases) { \
+            uint32_t nc = cap_bases ? cap_bases * 2u : 256u; \
+            AbsState *nb = (AbsState *)realloc(bases, (size_t)nc * sizeof(AbsState)); \
+            if (!nb) { fprintf(stderr, "oom\n"); free(bases); return 1; } \
+            bases = nb; cap_bases = nc; \
+        } \
+        bases[n_bases++] = (ST); \
+    } while (0)
 
-    StepConfig cfg = step_config_default();
-    printf("=== probe-attack kind=%s step=%u pad=%s ===\n", kind, target_step, step_pad_path);
-    printf("  Pre-state: W%u-%u $0770=%02X $0772=%02X $071F=%02X $0773=%02X $0300=%02X $0340=%02X $0363=%02X $06CF=%02X $0014=%02X $001B=%02X\n",
-           lcur.ram[0x75F] + 1u, lcur.ram[0x75C] + 1u, lcur.ram[0x770], lcur.ram[0x772],
-           lcur.ram[0x71F], lcur.ram[0x773], lcur.ram[0x300], lcur.ram[0x340],
-           lcur.ram[0x363], lcur.ram[0x6CF], lcur.ram[0x014], lcur.ram[0x01B]);
-
-    AbsState pre, post1, post2;
-    lift_to_abs(&lcur, &pre);
-    LiftState l1 = lcur;
-    if (target_step < pf.len) lift_step(&lrom, &lcfg, &l1, pf.frames[target_step].pad0, pf.frames[target_step].pad1, NULL);
-    lift_to_abs(&l1, &post1);
-    LiftState l2 = l1;
-    if (target_step + 1 < pf.len) lift_step(&lrom, &lcfg, &l2, pf.frames[target_step + 1].pad0, pf.frames[target_step + 1].pad1, NULL);
-    lift_to_abs(&l2, &post2);
-
-    printf("  Post+1:    $0300=%02X $0340=%02X $0363..66=%02X %02X %02X %02X $06CF=%02X $0014=%02X $001B=%02X\n",
-           l1.ram[0x300], l1.ram[0x340], l1.ram[0x363], l1.ram[0x364], l1.ram[0x365], l1.ram[0x366],
-           l1.ram[0x6CF], l1.ram[0x014], l1.ram[0x01B]);
-    printf("  Post+2:    $0300=%02X $0340=%02X $0363..66=%02X %02X %02X %02X $06CF=%02X $0014=%02X $001B=%02X\n",
-           l2.ram[0x300], l2.ram[0x340], l2.ram[0x363], l2.ram[0x364], l2.ram[0x365], l2.ram[0x366],
-           l2.ram[0x6CF], l2.ram[0x014], l2.ram[0x01B]);
-
-    /* 1. Exact state under all-16-bits-unknown pads at overflow step and post-overflow step */
-    probe_one_step_report("Exact pre (free pads)", &rom, &pre, ab_top(), ab_top(), &cfg);
-    probe_one_step_report("Exact post+1 (free pads)", &rom, &post1, ab_top(), ab_top(), &cfg);
-    probe_one_step_report("Exact post+2 (free pads)", &rom, &post2, ab_top(), ab_top(), &cfg);
-
-    /* 2. Joined member: damage merged with clean (0) values, stepped under free pads! */
-    if (strcmp(kind, "m1a") == 0) {
-        AbsState j1 = post1;
-        state_ram_set(&j1, 0x300, ab_join(ab_const(0x00u), ab_const(l1.ram[0x300])));
-        state_ram_set(&j1, 0x340, ab_join(ab_const(0x00u), ab_const(l1.ram[0x340])));
-        probe_one_step_report("Post+1 join($0300={0,ovf},$0340={0,ovf})", &rom, &j1, ab_top(), ab_top(), &cfg);
-
-        AbsState j2 = post1;
-        state_ram_set(&j2, 0x340, ab_join(ab_const(0x00u), ab_const(l1.ram[0x340])));
-        probe_one_step_report("Post+1 exact $0300, join($0340={0,ovf})", &rom, &j2, ab_top(), ab_top(), &cfg);
-    } else if (strcmp(kind, "m1b") == 0) {
-        /* Step target_step=30885 is the stale $0340=$09 -> $26 step! */
-        AbsState j_stale = post1; /* after 30885 -> before 30886 where $0340=$09 and RenderAreaGraphics runs */
-        state_ram_set(&j_stale, 0x340, ab_join(ab_const(0x00u), ab_const(l1.ram[0x340])));
-        probe_one_step_report("Pre-cascade join($0340={0,09}) free pads", &rom, &j_stale, ab_top(), ab_top(), &cfg);
-
-        AbsState j_dmg = post2;
-        for (uint16_t a = 0x363; a <= 0x366; a++) {
-            state_ram_set(&j_dmg, a, ab_join(ab_const(0x00u), ab_const(l2.ram[a])));
+    if (from_reset) {
+        StepConfig cfg = step_config_default();
+        StepResult rres;
+        step_result_init(&rres);
+        if (!abs_run_reset(&rom, 0x00u, &cfg, &rres, NULL, NULL)) {
+            fprintf(stderr, "diff-pad: reset failed\n");
+            step_result_free(&rres);
+            free(bases);
+            return 1;
         }
-        probe_one_step_report("Post-cascade join($0363..66={0,24}) free", &rom, &j_dmg, ab_top(), ab_top(), &cfg);
-    } else if (strcmp(kind, "m2") == 0) {
-        /* Target step = 32413 (pre-overflow). post1 = after 32413 ($06CF=05, $0014=84). post2 = after 32414 ($001B=2D). */
-        AbsState j_y5 = post1;
-        state_ram_set(&j_y5, 0x6CF, ab_join(ab_const(0x00u), ab_const(l1.ram[0x6CF])));
-        state_ram_set(&j_y5, 0x014, ab_join(ab_const(0x00u), ab_const(l1.ram[0x014])));
-        probe_one_step_report("Post+1 join($06CF={0,05},$0014={0,84})", &rom, &j_y5, ab_top(), ab_top(), &cfg);
-
-        AbsState j_1b = post2;
-        state_ram_set(&j_1b, 0x014, ab_join(ab_const(0x00u), ab_const(l2.ram[0x014])));
-        state_ram_set(&j_1b, 0x01B, ab_join(ab_const(0x00u), ab_const(l2.ram[0x01B])));
-        probe_one_step_report("Post+2 join($0014={0,84},$001B={0,2D})", &rom, &j_1b, ab_top(), ab_top(), &cfg);
-
-        AbsState j_1b_only = post2;
-        state_ram_set(&j_1b_only, 0x01B, ab_join(ab_const(0x00u), ab_const(l2.ram[0x01B])));
-        probe_one_step_report("Post+2 exact $0014, join($001B={0,2D})", &rom, &j_1b_only, ab_top(), ab_top(), &cfg);
-
-        /* Also test joining full pre-overflow and post-overflow states! */
-        AbsState j_full;
-        state_join(&j_full, &pre, &post1);
-        probe_one_step_report("Full state_join(pre, post+1) free pads", &rom, &j_full, ab_top(), ab_top(), &cfg);
+        for (uint32_t e = 0; e < rres.n_exits; e++) PUSH_BASE(rres.exits[e]);
+        step_result_free(&rres);
     }
 
-    free(pf.frames);
+    if (step_pad_path) {
+        LiftRom lrom;
+        if (lift_load_rom(rom_path, &lrom, err, sizeof(err)) != 0) {
+            fprintf(stderr, "exact rom: %s\n", err); free(bases); return 1;
+        }
+        PadFile pf;
+        if (!load_pad_file(step_pad_path, &pf)) {
+            fprintf(stderr, "pad: %s\n", step_pad_path); free(bases); return 1;
+        }
+        LiftConfig lcfg = lift_default_config();
+        LiftState lst;
+        if (lift_init(&lrom, &lcfg, &lst, NULL) != LIFT_OK) {
+            fprintf(stderr, "exact init failed\n"); free(pf.frames); free(bases); return 1;
+        }
+        uint32_t total = (uint32_t)pf.len;
+        uint32_t stride = (sample_steps > 0u && total > sample_steps) ? (total / sample_steps) : 1u;
+        uint32_t added = 0u;
+        for (uint32_t s = 0; s < total; s++) {
+            if ((s % stride) == 0u && (sample_steps == 0u || added < sample_steps)) {
+                AbsState st;
+                lift_to_abs(&lst, &st);
+                PUSH_BASE(st);
+                added++;
+            }
+            if (lift_step(&lrom, &lcfg, &lst, pf.frames[s].pad0, pf.frames[s].pad1, NULL) != LIFT_OK) break;
+        }
+        free(pf.frames);
+    }
+
+    StepConfig abs_cfg = step_config_default();
+    if (cert_path) {
+        AbsCertHeader hdr;
+        AbsCertRecord *recs = NULL;
+        if (!cert_read_file(cert_path, &hdr, &recs, err, sizeof(err))) {
+            fprintf(stderr, "cert: %s\n", err); free(bases); return 1;
+        }
+        abs_cfg.read_limit = hdr.read_limit;
+        abs_cfg.write_limit = hdr.write_limit;
+        abs_cfg.jump_limit = hdr.jump_limit;
+        abs_cfg.max_paths = hdr.max_paths;
+        abs_cfg.max_instrs = hdr.max_instrs;
+        abs_cfg.max_exits = hdr.max_exits;
+        abs_cfg.max_total_instrs = hdr.max_total_instrs;
+        abs_cfg.intra_join = (hdr.intra_join != 0u);
+        abs_cfg.join_key = hdr.join_key;
+        uint32_t stride = (sample_members > 0u && hdr.n_members > sample_members)
+                        ? (hdr.n_members / sample_members) : 1u;
+        uint32_t added = 0u;
+        for (uint32_t i = 0; i < hdr.n_members; i += stride) {
+            if (recs[i].state.is_top) continue;
+            if (sample_members > 0u && added >= sample_members) break;
+            PUSH_BASE(recs[i].state);
+            added++;
+        }
+        free(recs);
+    }
+    #undef PUSH_BASE
+
+    double t0 = wall_seconds();
+    DiffPadWorker ws[4];
+    pthread_t ths[4];
+    for (uint32_t t = 0; t < n_threads; t++) {
+        memset(&ws[t], 0, sizeof(ws[t]));
+        ws[t].rom = &rom;
+        ws[t].bases = bases;
+        ws[t].n_bases = n_bases;
+        ws[t].goal = goal.n_clauses > 0u ? &goal : NULL;
+        ws[t].abs_cfg = abs_cfg;
+        ws[t].all_p1 = all_p1;
+        ws[t].verbose = verbose;
+        ws[t].pad_samples = pad_samples;
+        ws[t].seed = seed ^ (0x9E3779B97F4A7C15ull * (uint64_t)(t + 1u));
+        ws[t].tid = t;
+        ws[t].n_threads = n_threads;
+    }
+    if (n_threads == 1u) {
+        diff_pad_worker_fn(&ws[0]);
+    } else {
+        for (uint32_t t = 0; t < n_threads; t++) pthread_create(&ths[t], NULL, diff_pad_worker_fn, &ws[t]);
+        for (uint32_t t = 0; t < n_threads; t++) pthread_join(ths[t], NULL);
+    }
+    double dt = wall_seconds() - t0;
+
+    uint64_t tot_bases = 0, tot_checks = 0, tot_au = 0, tot_ag = 0, tot_cu = 0;
+    int any_fail = 0;
+    for (uint32_t t = 0; t < n_threads; t++) {
+        tot_bases += ws[t].bases_done;
+        tot_checks += ws[t].checks_done;
+        tot_au += ws[t].abs_unsafes;
+        tot_ag += ws[t].abs_giveups;
+        tot_cu += ws[t].conc_unsafes;
+        if (ws[t].failed) {
+            any_fail = 1;
+            fprintf(stderr, "DIFF_PAD_FAIL: %s\n", ws[t].fail_msg);
+        }
+    }
+    free(bases);
+    if (any_fail) return 1;
+    printf("DIFF_PAD_OK bases=%llu checks=%llu fails=0 abs_unsafes=%llu abs_giveups=%llu conc_unsafes=%llu time=%.3fs\n",
+           (unsigned long long)tot_bases, (unsigned long long)tot_checks,
+           (unsigned long long)tot_au, (unsigned long long)tot_ag,
+           (unsigned long long)tot_cu, dt);
     return 0;
 }
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 2) {
-        fprintf(stderr, "usage: lift_abs <test-ops|replay-exact|prop-test|branch-sweep|forget-find|gen-cert|bfs-abs|probe-obstacles> [args...]\n");
+        fprintf(stderr, "usage: lift_abs <test-ops|replay-exact|prop-test|diff-pad|branch-sweep|forget-find|gen-cert|part-cert|close-region|bfs-abs|probe-state> [args...]\n");
         return 2;
     }
     if (strcmp(argv[1], "test-ops") == 0)        return cmd_test_ops();
     if (strcmp(argv[1], "replay-exact") == 0)    return cmd_replay_exact(argc - 2, argv + 2);
     if (strcmp(argv[1], "prop-test") == 0)       return cmd_prop_test(argc - 2, argv + 2);
+    if (strcmp(argv[1], "diff-pad") == 0)        return cmd_diff_pad(argc - 2, argv + 2);
     if (strcmp(argv[1], "branch-sweep") == 0)    return cmd_branch_sweep(argc - 2, argv + 2);
     if (strcmp(argv[1], "forget-find") == 0)     return cmd_forget_find(argc - 2, argv + 2);
     if (strcmp(argv[1], "gen-cert") == 0)        return cmd_gen_cert(argc - 2, argv + 2);
     if (strcmp(argv[1], "part-cert") == 0)       return cmd_part_cert(argc - 2, argv + 2);
+    if (strcmp(argv[1], "close-region") == 0)    return cmd_close_region(argc - 2, argv + 2);
     if (strcmp(argv[1], "bfs-abs") == 0)         return cmd_bfs_abs(argc - 2, argv + 2);
-    if (strcmp(argv[1], "probe-obstacles") == 0) return cmd_probe_obstacles(argc - 2, argv + 2);
-    if (strcmp(argv[1], "probe-attack") == 0)    return cmd_probe_attack(argc - 2, argv + 2);
+    if (strcmp(argv[1], "probe-state") == 0)     return cmd_probe_state(argc - 2, argv + 2);
     fprintf(stderr, "unknown subcommand: %s\n", argv[1]);
     return 2;
 }

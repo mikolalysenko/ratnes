@@ -12,15 +12,15 @@
  *   2. Transition Phase 0 -> Phase 1 via both Start cubes (P1 Start, P2 Start,
  *      cost 1), forming Layer 1 of Phase 1.
  *   3. Phase 1 (started, cost 1): layered BFS (up to 4 threads per layer),
- *      reusing earlier Phase-1 members on subset cover (closing Pause and
- *      post-Start title loops), and joining within each (layer, partition key)
+ *      reusing earlier Phase-1 members on subset cover (closing wait loops and
+ *      post-Start self-loops), and joining within each (layer, partition key)
  *      bucket.
  *   4. Auto-key refinement: if any joined member triggers a give-up or unsafe
  *      step, binary-search the RAM bytes widened by that join to find the
  *      exact byte(s) forcing the failure, add them to the partition key, log
  *      the retry, and restart (up to --max-retries).
  *   5. Backward Bellman-Ford relaxation computes the exact maximum valid h(m)
- *      satisfying all five checker conditions, and writes a compact RATABS01
+ *      satisfying all five checker conditions, and writes a compact RATABS02
  *      certificate (Top + all positive-h members).
  */
 
@@ -87,8 +87,15 @@ static uint64_t pk_hash(const AbsState *st, const PartKey *pk) {
     for (uint32_t i = 0; i < pk->len; i++) {
         uint16_t a = pk->addrs[i];
         uint8_t m = pk->masks[i];
-        uint16_t pair = (uint16_t)((uint16_t)(st->ram_val.b[a] & m) |
-                                   ((uint16_t)(st->ram_mask.b[a] & m) << 8));
+        uint16_t pair;
+        if (m == 0xFFu) {
+            pair = (st->ram_mask.b[a] == 0xFFu)
+                 ? (uint16_t)(0x0100u | (uint16_t)st->ram_val.b[a])
+                 : 0x0000u;
+        } else {
+            pair = (uint16_t)((uint16_t)(st->ram_val.b[a] & m) |
+                              ((uint16_t)(st->ram_mask.b[a] & m) << 8));
+        }
         h ^= pair;
         h *= 1099511628211ull;
     }
@@ -100,9 +107,16 @@ static bool pk_eq(const AbsState *a, const AbsState *b, const PartKey *pk) {
     for (uint32_t i = 0; i < pk->len; i++) {
         uint16_t addr = pk->addrs[i];
         uint8_t m = pk->masks[i];
-        if (((a->ram_val.b[addr] ^ b->ram_val.b[addr]) & m) != 0u ||
-            ((a->ram_mask.b[addr] ^ b->ram_mask.b[addr]) & m) != 0u) {
-            return false;
+        if (m == 0xFFu) {
+            bool ea = (a->ram_mask.b[addr] == 0xFFu);
+            bool eb = (b->ram_mask.b[addr] == 0xFFu);
+            if (ea != eb) return false;
+            if (ea && a->ram_val.b[addr] != b->ram_val.b[addr]) return false;
+        } else {
+            if (((a->ram_val.b[addr] ^ b->ram_val.b[addr]) & m) != 0u ||
+                ((a->ram_mask.b[addr] ^ b->ram_mask.b[addr]) & m) != 0u) {
+                return false;
+            }
         }
     }
     return true;
@@ -331,6 +345,14 @@ static int32_t km_find_subset(const KeyMap *m, const PGraph *g, const AbsState *
 }
 
 /* ---- Auto-key refinement from a give-up or unsafe on a joined member ---- */
+static Ab apply_partial_restore(Ab cur, Ab orig, uint8_t try_m) {
+    uint8_t nm = (uint8_t)(cur.mask | try_m);
+    uint8_t nv = (uint8_t)(((cur.val & (uint8_t)~try_m) | (orig.val & try_m)) & nm);
+    Ab out;
+    if (ab_reduce(nv, nm, cur.lo, cur.hi, &out)) return out;
+    return ab_from_kb(nv, nm);
+}
+
 static uint32_t refine_key_from_failure(
     const NromRom *rom,
     const AbsState *orig_st,
@@ -370,10 +392,9 @@ static uint32_t refine_key_from_failure(
     if (fail_res->gave_up && fail_res->giveup_src_addr < RAM_SIZE &&
         pk_mask_of(pk, fail_res->giveup_src_addr) != 0xFFu) {
         uint16_t sa = (uint16_t)(fail_res->giveup_src_addr & 0x7FFu);
-        if (joined_st->ram_mask.b[sa] != orig_st->ram_mask.b[sa]) {
+        if (!ab_eq(state_ram_get(joined_st, sa), state_ram_get(orig_st, sa))) {
             AbsState probe = *joined_st;
-            probe.ram_val.b[sa] = orig_st->ram_val.b[sa];
-            probe.ram_mask.b[sa] = orig_st->ram_mask.b[sa];
+            state_ram_set(&probe, sa, state_ram_get(orig_st, sa));
             abs_step_nmi(rom, &probe, pad0, pad1, keep, cfg, &tr, NULL);
             if (!tr.gave_up && !tr.has_unsafe) {
                 uint8_t need_m = (uint8_t)(~joined_st->ram_mask.b[sa] & orig_st->ram_mask.b[sa]);
@@ -383,10 +404,8 @@ static uint32_t refine_key_from_failure(
                     if (!(need_m & bit)) continue;
                     uint8_t try_m = (uint8_t)(need_m & ~bit);
                     AbsState p2 = *joined_st;
-                    p2.ram_mask.b[sa] = (uint8_t)(joined_st->ram_mask.b[sa] | try_m);
-                    p2.ram_val.b[sa] = (uint8_t)((joined_st->ram_val.b[sa] & ~try_m) |
-                                                 (orig_st->ram_val.b[sa] & try_m));
-                    p2.ram_val.b[sa] &= p2.ram_mask.b[sa];
+                    state_ram_set(&p2, sa, apply_partial_restore(state_ram_get(joined_st, sa),
+                                                                 state_ram_get(orig_st, sa), try_m));
                     abs_step_nmi(rom, &p2, pad0, pad1, keep, cfg, &tr, NULL);
                     if (!tr.gave_up && !tr.has_unsafe) need_m = try_m;
                 }
@@ -426,8 +445,7 @@ static uint32_t refine_key_from_failure(
             AbsState probe = cur_bad;
             for (uint32_t k = 0; k < mid; k++) {
                 uint16_t a = rem[k];
-                probe.ram_val.b[a] = orig_st->ram_val.b[a];
-                probe.ram_mask.b[a] = orig_st->ram_mask.b[a];
+                state_ram_set(&probe, a, state_ram_get(orig_st, a));
             }
             abs_step_nmi(rom, &probe, pad0, pad1, keep, cfg, &tr, NULL);
             if (!tr.gave_up && !tr.has_unsafe) hi = mid;
@@ -438,8 +456,7 @@ static uint32_t refine_key_from_failure(
         AbsState base_prefix = cur_bad;
         for (uint32_t k = 0; k < lo; k++) {
             uint16_t a = rem[k];
-            base_prefix.ram_val.b[a] = orig_st->ram_val.b[a];
-            base_prefix.ram_mask.b[a] = orig_st->ram_mask.b[a];
+            state_ram_set(&base_prefix, a, state_ram_get(orig_st, a));
         }
         uint8_t need_m = (uint8_t)(~cur_bad.ram_mask.b[cul] & orig_st->ram_mask.b[cul]);
         if (need_m == 0u) need_m = 0xFFu;
@@ -448,10 +465,8 @@ static uint32_t refine_key_from_failure(
             if (!(need_m & bit)) continue;
             uint8_t try_m = (uint8_t)(need_m & ~bit);
             AbsState p2 = base_prefix;
-            p2.ram_mask.b[cul] = (uint8_t)(cur_bad.ram_mask.b[cul] | try_m);
-            p2.ram_val.b[cul] = (uint8_t)((cur_bad.ram_val.b[cul] & ~try_m) |
-                                          (orig_st->ram_val.b[cul] & try_m));
-            p2.ram_val.b[cul] &= p2.ram_mask.b[cul];
+            state_ram_set(&p2, cul, apply_partial_restore(state_ram_get(&cur_bad, cul),
+                                                          state_ram_get(orig_st, cul), try_m));
             abs_step_nmi(rom, &p2, pad0, pad1, keep, cfg, &tr, NULL);
             if (!tr.gave_up && !tr.has_unsafe) need_m = try_m;
         }
@@ -459,10 +474,8 @@ static uint32_t refine_key_from_failure(
         if (pk_add_mask(pk, cul, need_m)) {
             added_out[n_added++] = cul;
         }
-        cur_bad.ram_mask.b[cul] = (uint8_t)(cur_bad.ram_mask.b[cul] | need_m);
-        cur_bad.ram_val.b[cul] = (uint8_t)((cur_bad.ram_val.b[cul] & ~need_m) |
-                                           (orig_st->ram_val.b[cul] & need_m));
-        cur_bad.ram_val.b[cul] &= cur_bad.ram_mask.b[cul];
+        state_ram_set(&cur_bad, cul, apply_partial_restore(state_ram_get(&cur_bad, cul),
+                                                           state_ram_get(orig_st, cul), need_m));
         /* Check if restoring the culprit(s) found so far already fixes cur_bad. */
         abs_step_nmi(rom, &cur_bad, pad0, pad1, keep, cfg, &tr, NULL);
         if (!tr.gave_up && !tr.has_unsafe) break;
@@ -500,9 +513,9 @@ static uint32_t refine_key_any(
         if (na > 0u) return na;
     }
 
-    /* Concretize all unknown RAM bytes of `st` (setting unknown bits to 0) to isolate culprits. */
+    /* Concretize all unknown RAM bytes of `st` using st->ram_lo (always in st). */
     AbsState conc = *st;
-    memset(conc.ram_mask.b, 0xFF, RAM_SIZE);
+    state_set_concrete_ram(&conc, st->ram_lo.b);
     uint32_t na = refine_key_from_failure(rom, &conc, st, pad0, pad1,
                                           keep, cfg, fail_res, pk, added_out);
     if (na > 0u) return na;
@@ -752,6 +765,7 @@ int cmd_part_cert(int argc, char **argv) {
     const char *rom_path = NULL;
     const char *out_path = NULL;
     const char *keep_path = NULL;
+    const char *watch_path = NULL;
     const char *key_csv = NULL;
     const char *key_file = NULL;
     const char *p1_key_csv = NULL;
@@ -774,6 +788,7 @@ int cmd_part_cert(int argc, char **argv) {
     bool     no_p1_join = false;
     bool     p0_only = false;
     bool     verbose_branch = false;
+    bool     intra_join = false;
     int      diff_layer = -1;
     GoalSpec goal;
     memset(&goal, 0, sizeof(goal));
@@ -782,6 +797,7 @@ int cmd_part_cert(int argc, char **argv) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
         else if (strcmp(argv[i], "--keep") == 0 && i + 1 < argc) keep_path = argv[++i];
+        else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc) watch_path = argv[++i];
         else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) key_csv = argv[++i];
         else if (strcmp(argv[i], "--p1-key") == 0 && i + 1 < argc) p1_key_csv = argv[++i];
         else if (strcmp(argv[i], "--key-file") == 0 && i + 1 < argc) key_file = argv[++i];
@@ -819,6 +835,7 @@ int cmd_part_cert(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-p1-join") == 0) no_p1_join = true;
         else if (strcmp(argv[i], "--p0-only") == 0) p0_only = true;
         else if (strcmp(argv[i], "--verbose-branch") == 0) verbose_branch = true;
+        else if (strcmp(argv[i], "--intra-join") == 0) intra_join = true;
         else if (strcmp(argv[i], "--diff-layer") == 0 && i + 1 < argc) diff_layer = atoi(argv[++i]);
     }
     if (!rom_path || goal.n_clauses == 0u || (!out_path && !p0_only)) {
@@ -848,6 +865,13 @@ int cmd_part_cert(int argc, char **argv) {
         use_keep = true;
     }
 
+    WatchList watch;
+    memset(&watch, 0, sizeof(watch));
+    if (watch_path && !watch_list_load(watch_path, &watch)) {
+        fprintf(stderr, "cannot load watch list: %s\n", watch_path);
+        return 1;
+    }
+
     PartKey pk;
     memset(&pk, 0, sizeof(pk));
     if (key_file) {
@@ -869,6 +893,14 @@ int cmd_part_cert(int argc, char **argv) {
     StepConfig cfg = step_config_default();
     if (max_total_instrs > 0ull) cfg.max_total_instrs = max_total_instrs;
     if (max_exits_opt > 0u) cfg.max_exits = max_exits_opt;
+    cfg.intra_join = intra_join;
+    if (intra_join) {
+        cfg.join_key.len = (pk.len < STEP_JOIN_KEY_MAX) ? pk.len : STEP_JOIN_KEY_MAX;
+        for (uint32_t ji = 0; ji < cfg.join_key.len; ji++) {
+            cfg.join_key.addr[ji] = pk.addrs[ji];
+            cfg.join_key.mask[ji] = pk.masks[ji];
+        }
+    }
     cfg.goal = &goal;
 
     /* Run power-on reset once. */
@@ -883,19 +915,19 @@ int cmd_part_cert(int argc, char **argv) {
         step_result_free(&sres);
         return 1;
     }
-    AbsState init_st = sres.exits[0];
-    for (uint32_t e = 1; e < sres.n_exits; e++) {
-        AbsState tmp;
-        state_join(&tmp, &init_st, &sres.exits[e]);
-        init_st = tmp;
+    bool reset_hit_goal_mid = sres.may_hit_goal_mid_step;
+    AbsState init_exits[64];
+    uint32_t n_init_exits = 0u;
+    for (uint32_t e = 0; e < sres.n_exits && n_init_exits < 64u; e++) {
+        init_exits[n_init_exits] = sres.exits[e];
+        if (use_keep) state_apply_keep(&init_exits[n_init_exits], &keep);
+        n_init_exits++;
     }
-    if (use_keep) state_apply_keep(&init_st, &keep);
 
     AbsState top_st;
     state_set_top(&top_st);
 
-    const Ab p_nostart = { 0x00u, 0x08u };
-    const Ab p_start   = { 0x08u, 0x08u };
+    const Ab p_nostart = ab_from_kb(0x00u, 0x08u);
 
     pk_print("Initial partition key", &pk);
     if (use_p1_pk) pk_print("Initial Phase-1 key", &p1_pk);
@@ -903,6 +935,8 @@ int cmd_part_cert(int argc, char **argv) {
     /* Outer auto-key refinement loop. */
     PGraph g;
     memset(&g, 0, sizeof(g));
+    uint32_t init_ids[64];
+    uint32_t n_init_ids = 0u;
     uint32_t init_id = 1u;
     uint32_t p0_count = 0u;
     uint32_t final_depth = 0u;
@@ -921,7 +955,11 @@ int cmd_part_cert(int argc, char **argv) {
         uint8_t top_phase = (clock_mode == CERT_CLOCK_AFTER_START) ? 1u : 0u;
         uint32_t top_id = pg_add_node(&g, &top_st, top_phase, 0u, 0u, &goal);
         g.nodes[top_id].expanded = 1u;
-        init_id = pg_add_node(&g, &init_st, 0u, 0u, 0u, &goal);
+        n_init_ids = 0u;
+        for (uint32_t e = 0; e < n_init_exits; e++) {
+            init_ids[n_init_ids++] = pg_add_node(&g, &init_exits[e], 0u, 0u, 0u, &goal);
+        }
+        init_id = (n_init_ids > 0u) ? init_ids[0] : top_id;
 
         bool need_retry = false;
 
@@ -1061,13 +1099,15 @@ int cmd_part_cert(int argc, char **argv) {
                 printf("PHASE0_SEEDED_FROM_CERT path=%s members=%u init_id=%u time=%.3fs\n",
                        load_p0_cert, g.n_nodes - 1u, init_id, pc_wall_s() - t0);
             } else {
-            km_put(&p0_map, pk_hash(&init_st, &pk), init_id);
-
             uint32_t q_cap = 65536u;
             uint32_t *p0_q = (uint32_t *)malloc(q_cap * sizeof(uint32_t));
             uint32_t q_head = 0u, q_tail = 0u;
-            p0_q[q_tail++] = init_id;
-            g.nodes[init_id].in_queue = 1u;
+            for (uint32_t e = 0; e < n_init_ids; e++) {
+                uint32_t iid = init_ids[e];
+                km_put(&p0_map, pk_hash(&g.nodes[iid].st, &pk), iid);
+                p0_q[q_tail++] = iid;
+                g.nodes[iid].in_queue = 1u;
+            }
 
             while (q_head != q_tail && !need_retry) {
                 if (pc_wall_s() - t0 > max_seconds) { hit_limit = true; break; }
@@ -1103,6 +1143,11 @@ int cmd_part_cert(int argc, char **argv) {
                     LayerNodeRes *r = &batch_res[bi];
                     uint32_t uid = r->node_id;
                     p0_steps++;
+                    if ((p0_steps % 25000u) == 0u) {
+                        uint32_t qlen = (q_tail >= q_head) ? (q_tail - q_head) : (q_cap - q_head + q_tail);
+                        printf("  P0 progress: steps=%u members=%u queue=%u time=%.1fs\n",
+                               p0_steps, g.n_nodes - 1u, qlen, pc_wall_s() - t0);
+                    }
                     if (need_retry || hit_limit || p0_failed) {
                         free(r->exits);
                         continue;
@@ -1214,37 +1259,21 @@ int cmd_part_cert(int argc, char **argv) {
                        g.n_nodes - 1u, p0_steps, p0_failed ? 1 : 0, hit_limit ? 1 : 0, pc_wall_s() - t0);
                 uint32_t p0_n = g.n_nodes - 1u;
                 uint32_t *ids = (uint32_t *)malloc(p0_n * sizeof(uint32_t));
-                uint32_t max_d = 0, cnt_title = 0, cnt_demo = 0, cnt_other = 0;
+                uint32_t max_d = 0;
                 for (uint32_t ii = 0; ii < p0_n; ii++) {
                     uint32_t id = ii + 1u;
                     ids[ii] = id;
                     if (g.nodes[id].depth > max_d) max_d = g.nodes[id].depth;
-                    const AbsState *s = &g.nodes[id].st;
-                    if (s->ram_mask.b[0x770] == 0xFF && s->ram_val.b[0x770] == 0 &&
-                        s->ram_mask.b[0x772] == 0xFF && s->ram_val.b[0x772] == 3) {
-                        if (s->ram_mask.b[0x717] == 0xFF && s->ram_val.b[0x717] > 0) cnt_demo++;
-                        else cnt_title++;
-                    } else {
-                        cnt_other++;
-                    }
                 }
-                printf("  Phase0 breakdown: max_depth=%u title(717=0)=%u demo(717>0)=%u other(boot/load)=%u\n",
-                       max_d, cnt_title, cnt_demo, cnt_other);
-                int shown_o = 0;
-                for (uint32_t ii = 0; ii < p0_n && shown_o < 12; ii++) {
-                    uint32_t id = ii + 1u;
-                    const AbsState *s = &g.nodes[id].st;
-                    if (!(s->ram_mask.b[0x770] == 0xFF && s->ram_val.b[0x770] == 0 &&
-                          s->ram_mask.b[0x772] == 0xFF && s->ram_val.b[0x772] == 3)) {
-                        if (id > 30u) {
-                            printf("    other uid=%u d=%u $0770=%02X/%02X $0772=%02X/%02X $073C=%02X $077F=%02X $07A2=%02X $0717=%02X\n",
-                                   id, g.nodes[id].depth,
-                                   s->ram_val.b[0x770], s->ram_mask.b[0x770],
-                                   s->ram_val.b[0x772], s->ram_mask.b[0x772],
-                                   s->ram_val.b[0x73C], s->ram_val.b[0x77F],
-                                   s->ram_val.b[0x7A2], s->ram_val.b[0x717]);
-                            shown_o++;
-                        }
+                printf("  Phase0 breakdown: members=%u max_depth=%u\n", p0_n, max_d);
+                if (watch.len > 0u) {
+                    uint32_t shown = 0u;
+                    for (uint32_t ii = 0; ii < p0_n && shown < 12u; ii++) {
+                        uint32_t id = ii + 1u;
+                        printf("    uid=%u d=%u", id, g.nodes[id].depth);
+                        watch_list_print_abs(&watch, &g.nodes[id].st);
+                        printf("\n");
+                        shown++;
                     }
                 }
                 analyze_layer_diffs(&g, ids, p0_n, &pk, 0u);
@@ -1254,12 +1283,14 @@ int cmd_part_cert(int argc, char **argv) {
             }
 
             p0_count = g.n_nodes - 1u; /* excluding Top */
+            printf("  P0 fixpoint closed: p0_count=%u steps=%u time=%.1fs; running Cube 0/1 pass...\n",
+                   p0_count, p0_steps, pc_wall_s() - t0);
             /* Final pass over all Phase-0 nodes (parallelized in batches of 256):
              *   - cube 0 (no-Start): record final Phase-0 edges.
              *   - cube 1 & 2 (P1/P2 Start):
-             *       * exits whose PartKey is still in p0_map (Start ignored, e.g. boot/demo)
+             *       * exits whose PartKey is still in p0_map (Start ignored by program)
              *         go into p1_loop (phase-1 chaotic fixpoint under (Top, Top)),
-             *       * exits whose PartKey leaves p0_map (e.g. mode changes) go into Layer 1! */
+             *       * exits whose PartKey leaves p0_map go into Layer 1! */
             KeyMap p1_loop_map;
             km_init(&p1_loop_map, 65536u);
             KeyMap l1_map;
@@ -1270,8 +1301,8 @@ int cmd_part_cert(int argc, char **argv) {
             uint32_t lq_head = 0u, lq_tail = 0u;
             p1_loop_start = g.n_nodes;
 
-            Ab cube_p0[3] = { p_nostart, p_start, ab_top() };
-            Ab cube_p1[3] = { p_nostart, ab_top(), p_start };
+            Ab cube_p0[2] = { p_nostart, ab_top() };
+            Ab cube_p1[2] = { p_nostart, ab_top() };
             for (uint32_t base = 1u; base <= p0_count && !need_retry; base += 256u) {
                 uint32_t bcnt = p0_count - base + 1u;
                 if (bcnt > 256u) bcnt = 256u;
@@ -1279,7 +1310,7 @@ int cmd_part_cert(int argc, char **argv) {
                     batch_ids[bi] = base + bi;
                     g.nodes[base + bi].expanded = 1u;
                 }
-                for (int ci = 0; ci < 3 && !need_retry; ci++) {
+                for (int ci = 0; ci < 2 && !need_retry; ci++) {
                     int use_t = (bcnt >= 8u) ? threads : 1;
                     LayerWorker pw[4];
                     pthread_t ptids[4];
@@ -1365,7 +1396,11 @@ int cmd_part_cert(int argc, char **argv) {
                                     continue;
                                 }
                                 uint64_t pkh = pk_hash(ex, &pk);
-                                if (km_find_key(&p0_map, &g, ex, &pk, pkh) >= 0) {
+                                int32_t p0_match = km_find_key(&p0_map, &g, ex, &pk, pkh);
+                                if (p0_match >= 0 && state_subset(ex, &g.nodes[p0_match].st)) {
+                                    /* Covered directly by existing phase-0 member (Finding 3 2-cube proof!). */
+                                    pg_add_edge(&g, uid, (uint32_t)p0_match, 1u);
+                                } else if (p0_match >= 0) {
                                     int32_t ex_l = km_find_key(&p1_loop_map, &g, ex, &pk, pkh);
                                     uint32_t vid;
                                     if (ex_l < 0) {
@@ -1407,9 +1442,10 @@ int cmd_part_cert(int argc, char **argv) {
                                     }
                                     pg_add_edge(&g, uid, vid, 1u);
                                 } else {
-                                    uint64_t kh = no_p1_join ? state_hash(ex) : pkh;
+                                    const PartKey *l1_pk = use_p1_pk ? &p1_pk : &pk;
+                                    uint64_t kh = no_p1_join ? state_hash(ex) : pk_hash(ex, l1_pk);
                                     int32_t existing = no_p1_join ? km_find_exact(&l1_map, &g, ex, kh)
-                                                                  : km_find_key(&l1_map, &g, ex, &pk, kh);
+                                                                  : km_find_key(&l1_map, &g, ex, l1_pk, kh);
                                     uint32_t vid;
                                     if (existing < 0) {
                                         vid = pg_add_node(&g, ex, 1u, 1u, uid, &goal);
@@ -1626,9 +1662,10 @@ int cmd_part_cert(int argc, char **argv) {
                                 pg_add_edge(&g, uid, (uint32_t)ex_l, 1u);
                                 continue;
                             }
-                            uint64_t kh = no_p1_join ? state_hash(ex) : pkh;
+                            const PartKey *l1_pk = use_p1_pk ? &p1_pk : &pk;
+                            uint64_t kh = no_p1_join ? state_hash(ex) : pk_hash(ex, l1_pk);
                             int32_t existing = no_p1_join ? km_find_exact(&l1_map, &g, ex, kh)
-                                                          : km_find_key(&l1_map, &g, ex, &pk, kh);
+                                                          : km_find_key(&l1_map, &g, ex, l1_pk, kh);
                             uint32_t vid;
                             if (existing < 0) {
                                 vid = pg_add_node(&g, ex, 1u, 1u, uid, &goal);
@@ -1687,10 +1724,12 @@ int cmd_part_cert(int argc, char **argv) {
                 break;
             }
         } else {
-            /* ALL_STEPS mode: Layer 0 = {init_id}. */
-            cur_cap = 16u;
-            cur_layer = (uint32_t *)malloc(cur_cap * sizeof(uint32_t));
-            cur_layer[cur_len++] = init_id;
+            /* ALL_STEPS mode: Layer 0 = all post-reset exits. */
+            cur_cap = n_init_ids ? n_init_ids : 1u;
+            cur_layer = (uint32_t *)malloc((size_t)cur_cap * sizeof(uint32_t));
+            for (uint32_t e = 0; e < n_init_ids; e++) {
+                cur_layer[cur_len++] = init_ids[e];
+            }
         }
 
         /* ---- PHASE 1: Layered expansion (started, cost 1) ---- */
@@ -1738,7 +1777,7 @@ int cmd_part_cert(int argc, char **argv) {
             if (diff_layer >= 0 && (uint32_t)diff_layer == d) {
                 analyze_layer_diffs(&g, cur_layer, cur_len, phase1_pk, d);
             }
-            /* Index current layer in prev_p1 so future layers (Pause/loops) can reuse it! */
+            /* Index current layer in prev_p1 so future layers (wait loops) can reuse it. */
             for (uint32_t i = 0; i < cur_len; i++) {
                 uint32_t uid = cur_layer[i];
                 uint64_t kh = pk_hash(&g.nodes[uid].st, phase1_pk);
@@ -1866,7 +1905,7 @@ int cmd_part_cert(int argc, char **argv) {
                         pg_add_edge(&g, uid, top_id, 1u);
                         continue;
                     }
-                    /* Check subsumption against earlier Phase-1 layers (closes Pause / wait loops!). */
+                    /* Check subsumption against earlier Phase-1 layers (closes wait loops). */
                     uint64_t pkh = pk_hash(ex, phase1_pk);
                     int32_t prev_id = km_find_subset(&prev_p1, &g, ex, phase1_pk, pkh);
                     if (prev_id >= 0) {
@@ -1984,13 +2023,17 @@ int cmd_part_cert(int argc, char **argv) {
         }
     }
 
-    uint32_t bound_T = g.nodes[init_id].h;
+    uint32_t bound_T = INF_H;
+    for (uint32_t e = 0; e < n_init_ids; e++) {
+        if (g.nodes[init_ids[e]].h < bound_T) bound_T = g.nodes[init_ids[e]].h;
+    }
+    if (reset_hit_goal_mid) bound_T = 0u;
     bool unreachable = (bound_T >= INF_H);
     if (unreachable) {
         for (uint32_t i = 0; i < g.n_nodes; i++) {
             if (g.nodes[i].h >= INF_H) g.nodes[i].h = 100000u;
         }
-        bound_T = g.nodes[init_id].h;
+        bound_T = 100000u;
     }
 
     /* Compact: emit Top (index 0) plus all members with h > 0 (since Top covers h == 0!). */
@@ -2044,6 +2087,8 @@ int cmd_part_cert(int argc, char **argv) {
     hdr.max_exits = cfg.max_exits;
     hdr.max_total_instrs = cfg.max_total_instrs;
     hdr.goal = goal;
+    hdr.intra_join = cfg.intra_join ? 1u : 0u;
+    hdr.join_key = cfg.join_key;
     hdr.keep = keep;
 
     if (!cert_write_file(out_path, &hdr, recs, err, sizeof(err))) {

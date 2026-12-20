@@ -1,20 +1,25 @@
 /*
  * Standalone certificate checker for docs/optimality.md section 3.
  *
- * Shares NO code with the certificate generator's search loop; shares only the
- * ROM loader (rom.c), abstract step (step.c), and binary format (cert.h).
- * Re-validates all five checker conditions directly from the certificate file
- * and ROM alone:
- *   1. Power-on state (after reset) is covered by a not-yet-started (phase 0)
- *      member with label h >= bound_T.
+ * Shares NO code with the certificate generator's search loop; shares the ROM
+ * loader (rom.c), abstract step (step.c), domain/state/decode headers, and
+ * binary format (cert.h). Re-validates all five checker conditions directly
+ * from the certificate file, ROM, and CLI expectations (--clock, --goal,
+ * --ram-fill):
+ *   1. Every power-on reset exit (idle loop and every non-inhibited premature
+ *      NMI boundary after enabling NMI) is covered by a phase-0 member with
+ *      h >= bound_T, and the goal does not hold at power-on or during reset
+ *      when bound_T > 0.
  *   2. For a phase 0 member (in CERT_CLOCK_AFTER_START):
- *        - every successor under an input without Start on either controller
- *          is covered by a phase 0 member with h' >= h;
- *        - every successor under an input with Start on P1 or P2 is covered
- *          by a phase 1 (started) member with h' >= max(0, h - 1).
- *   3. For a started member (phase 1 in AFTER_START, or phase 0 in ALL_STEPS):
- *        - every successor under any input is covered by a started member with
+ *        - Cube 0 (no Start on either controller on any cycle): cost 0, every
+ *          successor covered by a phase 0 member with h' >= h.
+ *        - Cube 1 (Top, Top — covers Start held on any cycle/strobe of the
+ *          step, including toggling Start between multiple strobes): cost 1,
+ *          every successor covered by a phase 0 or phase 1 member with
  *          h' >= max(0, h - 1).
+ *   3. For a started member (phase 1 in AFTER_START, or phase 0 in ALL_STEPS):
+ *        - every successor under (Top, Top) is covered by a member (phase 0 or
+ *          phase 1 in AFTER_START; phase 0 in ALL_STEPS) with h' >= max(0, h - 1).
  *   4. No member with h > 0 contains a state satisfying the end condition, and
  *      no step from a member with h > cost may make the end condition hold at
  *      any instruction boundary during that step.
@@ -39,47 +44,47 @@ static double wall_s(void) {
     return (double)tv.tv_sec + (double)tv.tv_usec * 1e-6;
 }
 
-/* Input cube for checking all 65,536 two-controller inputs in a given clock phase. */
+/* Input cube for checking all per-instruction two-controller input sequences. */
 typedef struct {
     Ab       pad0;
     Ab       pad1;
     uint32_t cost;
     uint8_t  next_phase;
+    bool     allow_any_phase; /* true: phase 0 or phase 1 member with h' >= need_h may cover */
 } InputCube;
 
-static int get_input_cubes(uint32_t clock_mode, uint8_t phase, InputCube cubes[3]) {
-    if (clock_mode == CERT_CLOCK_ALL_STEPS) {
+static int get_input_cubes(uint32_t clock_mode, uint8_t phase, InputCube cubes[2]) {
+    if (clock_mode == CERT_CLOCK_ALL_STEPS || clock_mode == CERT_CLOCK_REGION) {
         cubes[0].pad0 = ab_top();
         cubes[0].pad1 = ab_top();
         cubes[0].cost = 1u;
         cubes[0].next_phase = 0u;
+        cubes[0].allow_any_phase = false;
         return 1;
     }
     if (phase == 0u) {
-        /* Exact cover of {0..255} x {0..255} partitioned on Start bit (bit 3 = 0x08):
-         *   0. Neither controller holds Start -> cost 0, stays phase 0
-         *   1. Controller 1 holds Start       -> cost 1, moves to phase 1
-         *   2. Controller 2 holds Start       -> cost 1, moves to phase 1 */
-        cubes[0].pad0 = (Ab){ 0x00u, 0x08u };
-        cubes[0].pad1 = (Ab){ 0x00u, 0x08u };
+        /* Sound 2-cube cover for per-instruction Pads in Machine.antt (Finding 3):
+         *   0. Neither controller holds Start on ANY cycle -> cost 0, stays phase 0
+         *   1. Start held on AT LEAST ONE cycle/strobe     -> cost 1, (Top, Top),
+         *      may land in phase 0 or phase 1 (since Cube 1 is checked on both!). */
+        cubes[0].pad0 = ab_from_kb(0x00u, 0x08u);
+        cubes[0].pad1 = ab_from_kb(0x00u, 0x08u);
         cubes[0].cost = 0u;
         cubes[0].next_phase = 0u;
+        cubes[0].allow_any_phase = false;
 
-        cubes[1].pad0 = (Ab){ 0x08u, 0x08u };
+        cubes[1].pad0 = ab_top();
         cubes[1].pad1 = ab_top();
         cubes[1].cost = 1u;
         cubes[1].next_phase = 1u;
-
-        cubes[2].pad0 = ab_top();
-        cubes[2].pad1 = (Ab){ 0x08u, 0x08u };
-        cubes[2].cost = 1u;
-        cubes[2].next_phase = 1u;
-        return 3;
+        cubes[1].allow_any_phase = true;
+        return 2;
     }
     cubes[0].pad0 = ab_top();
     cubes[0].pad1 = ab_top();
     cubes[0].cost = 1u;
     cubes[0].next_phase = 1u;
+    cubes[0].allow_any_phase = true;
     return 1;
 }
 
@@ -144,8 +149,8 @@ static void cover_index_build(CoverIndex *ci, const AbsCertRecord *recs,
             }
         }
         /* Sample up to 4096 members of phase p to pick up to IDX_MAX_KEYS bytes that
-         * greedily split the largest current equivalence class (so distinct modes such
-         * as Title vs Demo all get balanced O(1) hash buckets). */
+         * greedily split the largest current equivalence class (so distinct program
+         * phases all get balanced O(1) hash buckets). */
         uint32_t samp[4096];
         uint32_t n_samp = 0u;
         uint32_t step = (phase_cnt[p] > 4096u) ? (phase_cnt[p] / 4096u) : 1u;
@@ -270,9 +275,12 @@ static bool find_covering_member(
     const AbsCertRecord *recs,
     const AbsState *target,
     uint8_t want_phase,
-    uint32_t min_h
+    uint32_t min_h,
+    int32_t *out_best_idx
 ) {
+    if (out_best_idx) *out_best_idx = -1;
     if (min_h == 0u && ci->top_idx >= 0 && ci->top_phase == want_phase) {
+        if (out_best_idx) *out_best_idx = ci->top_idx;
         return true;
     }
     if (target->is_top || !ci->head[want_phase]) {
@@ -282,18 +290,22 @@ static bool find_covering_member(
     uint32_t nk = ci->n_keys[want_phase];
     for (uint32_t k = 0; k < nk; k++) {
         if (target->ram_mask.b[keys[k]] != 0xFFu) {
-            /* Every non-Top member in want_phase has mask 0xFF here, so none can cover target. */
             return false;
         }
     }
     uint64_t h = idx_hash_state(target, want_phase, keys, nk);
     uint32_t slot = (uint32_t)(h & (ci->nbuckets[want_phase] - 1u));
+    int32_t best = -1;
     for (int32_t j = ci->head[want_phase][slot]; j >= 0; j = ci->next[j]) {
-        if (recs[j].h < min_h) continue;
         if (state_subset(target, &recs[j].state)) {
-            return true;
+            if (recs[j].h >= min_h) {
+                if (out_best_idx) *out_best_idx = j;
+                return true;
+            }
+            if (best < 0 || recs[j].h > recs[best].h) best = j;
         }
     }
+    if (out_best_idx) *out_best_idx = best;
     return false;
 }
 
@@ -305,13 +317,45 @@ typedef struct {
     StepConfig           cfg;
     uint32_t             tid;
     uint32_t             n_threads;
+    bool                 report_all;
+    bool                 audit_mode;
+    uint32_t             audit_shard_id;
+    uint32_t             audit_shard_n;
+    uint64_t             checked_members;
     uint64_t             checked_steps;
     uint64_t             checked_exits;
+    uint64_t             region_exits_hit;
     uint64_t             unsafes;
     uint64_t             giveups;
+    uint64_t             n_violations;
+    uint64_t             fail_members_unsafe;
+    uint64_t             fail_members_giveup;
+    uint64_t             fail_members_goal;
+    uint64_t             fail_members_uncovered;
+    uint64_t             pre_start_multi_strobe;
+    uint64_t             post_start_multi_strobe;
+    StepAuditCounters    audit;
     int                  failed;
     char                 err_msg[512];
 } CheckWorker;
+
+static bool find_covering_member_any(
+    const CoverIndex *ci, const AbsCertRecord *recs, const AbsState *target,
+    uint8_t primary_phase, bool allow_any_phase, uint32_t min_h, int32_t *out_best_idx
+) {
+    if (find_covering_member(ci, recs, target, primary_phase, min_h, out_best_idx)) {
+        return true;
+    }
+    if (allow_any_phase) {
+        uint8_t other = (primary_phase == 0u) ? 1u : 0u;
+        int32_t b2 = -1;
+        if (find_covering_member(ci, recs, target, other, min_h, &b2)) {
+            if (out_best_idx) *out_best_idx = b2;
+            return true;
+        }
+    }
+    return false;
+}
 
 static void *check_worker_fn(void *arg) {
     CheckWorker *w = (CheckWorker *)arg;
@@ -319,59 +363,135 @@ static void *check_worker_fn(void *arg) {
     step_result_init(&sres);
     StepDiag diag;
     step_diag_init(&diag);
+    StepConfig lcfg = w->cfg;
+    if (w->audit_mode) lcfg.audit = &w->audit;
+
+    bool is_region = (w->hdr->clock_mode == CERT_CLOCK_REGION);
 
     for (uint32_t i = w->tid; i < w->hdr->n_members; i += w->n_threads) {
         if (w->recs[i].state.is_top) continue;
-        InputCube cubes[3];
+        if (w->audit_shard_n > 1u && ((i / w->n_threads) % w->audit_shard_n) != w->audit_shard_id) continue;
+        w->checked_members++;
+        InputCube cubes[2];
         int n_cubes = get_input_cubes(w->hdr->clock_mode, w->recs[i].phase, cubes);
+        bool mem_unsafe = false, mem_giveup = false, mem_goal = false, mem_uncov = false;
         for (int ci_i = 0; ci_i < n_cubes; ci_i++) {
+            uint64_t ms_before = w->audit.steps_multi_strobe;
             /*
-             * Independently step with keep = NULL (do not trust generator's forget set):
+             * Step with keep = NULL (do not trust generator's forget set):
              * every raw successor must still be covered by a certificate member!
              */
             abs_step_nmi(w->rom, &w->recs[i].state, cubes[ci_i].pad0, cubes[ci_i].pad1,
-                         NULL, &w->cfg, &sres, &diag);
+                         NULL, &lcfg, &sres, &diag);
             w->checked_steps++;
+            if (w->audit_mode && w->audit.steps_multi_strobe > ms_before) {
+                if (w->recs[i].phase == 0u && cubes[ci_i].cost == 0u) w->pre_start_multi_strobe++;
+                else w->post_start_multi_strobe++;
+            }
             if (sres.has_unsafe) {
-                w->failed = 1;
-                snprintf(w->err_msg, sizeof(w->err_msg),
-                         "CERT_REJECT: condition 5 (safety) violated from member %u (h=%u, phase=%u): %s (%s) @ $%04X op=$%02X",
-                         i, w->recs[i].h, w->recs[i].phase,
-                         unsafe_reason_name(sres.unsafe_reason),
-                         side_cond_name(sres.side_cond_err), sres.unsafe_pc, sres.unsafe_opcode);
-                goto done;
+                mem_unsafe = true;
+                if (!w->failed) {
+                    w->failed = 1;
+                    snprintf(w->err_msg, sizeof(w->err_msg),
+                             "CERT_REJECT: condition 5 (safety) violated from member %u (h=%u, phase=%u): %s (%s) @ $%04X op=$%02X",
+                             i, w->recs[i].h, w->recs[i].phase,
+                             unsafe_reason_name(sres.unsafe_reason),
+                             side_cond_name(sres.side_cond_err), sres.unsafe_pc, sres.unsafe_opcode);
+                }
+                if (!w->audit_mode) goto done;
+                continue;
             }
             if (sres.gave_up) {
-                w->failed = 1;
-                snprintf(w->err_msg, sizeof(w->err_msg),
-                         "CERT_REJECT: condition 5 (give-up) from member %u (h=%u, phase=%u): %s @ $%04X op=$%02X",
-                         i, w->recs[i].h, w->recs[i].phase,
-                         giveup_reason_name(sres.giveup_reason),
-                         sres.giveup_pc, sres.giveup_opcode);
-                goto done;
+                mem_giveup = true;
+                if (!w->failed) {
+                    w->failed = 1;
+                    snprintf(w->err_msg, sizeof(w->err_msg),
+                             "CERT_REJECT: condition 5 (give-up) from member %u (h=%u, phase=%u): %s @ $%04X op=$%02X",
+                             i, w->recs[i].h, w->recs[i].phase,
+                             giveup_reason_name(sres.giveup_reason),
+                             sres.giveup_pc, sres.giveup_opcode);
+                }
+                if (!w->audit_mode) goto done;
+                continue;
             }
-            if (sres.may_hit_goal_mid_step && w->recs[i].h > cubes[ci_i].cost) {
-                w->failed = 1;
-                snprintf(w->err_msg, sizeof(w->err_msg),
-                         "CERT_REJECT: condition 4 (end condition) violated at member %u (goal reachable mid-step, h=%u > c=%u)",
-                         i, w->recs[i].h, cubes[ci_i].cost);
-                goto done;
+            if (!is_region && sres.may_hit_goal_mid_step && w->recs[i].h > cubes[ci_i].cost) {
+                mem_goal = true;
+                if (!w->failed) {
+                    w->failed = 1;
+                    snprintf(w->err_msg, sizeof(w->err_msg),
+                             "CERT_REJECT: condition 4 (end condition) violated at member %u (goal reachable mid-step, h=%u > c=%u)",
+                             i, w->recs[i].h, cubes[ci_i].cost);
+                }
+                if (!w->audit_mode) goto done;
             }
             uint32_t need_h = (w->recs[i].h > cubes[ci_i].cost) ? (w->recs[i].h - cubes[ci_i].cost) : 0u;
             for (uint32_t e = 0; e < sres.n_exits; e++) {
                 w->checked_exits++;
-                if (!find_covering_member(w->ci, w->recs, &sres.exits[e],
-                                          cubes[ci_i].next_phase, need_h)) {
-                    w->failed = 1;
-                    snprintf(w->err_msg, sizeof(w->err_msg),
-                             "CERT_REJECT: condition %s violated at member %u (h=%u, phase=%u, cube=%d, exit=%u/%u): no phase-%u member covers successor with h >= %u",
-                             (w->recs[i].phase == 0u) ? "2" : "3",
-                             i, w->recs[i].h, w->recs[i].phase, ci_i, e, sres.n_exits,
-                             cubes[ci_i].next_phase, need_h);
-                    goto done;
+                if (is_region) {
+                    uint32_t ex_h = 0u, ex_idx = 0u;
+                    if (cert_is_definite_region_exit(w->hdr, &sres.exits[e], &ex_h, &ex_idx)) {
+                        w->region_exits_hit++;
+                        if (ex_h >= need_h) continue;
+                        w->n_violations++;
+                        if (w->report_all) {
+                            printf("VIOL_EXIT member=%u exit=%u/%u region_exit=%u h=%u exit_h=%u shortfall=%u\n",
+                                   i, e, sres.n_exits, ex_idx, w->recs[i].h, ex_h, need_h - ex_h);
+                            continue;
+                        }
+                        w->failed = 1;
+                        snprintf(w->err_msg, sizeof(w->err_msg),
+                                 "CERT_REJECT: region exit %u from member %u (h=%u) has exit_h=%u < need_h=%u (shortfall=%u)",
+                                 ex_idx, i, w->recs[i].h, ex_h, need_h, need_h - ex_h);
+                        goto done;
+                    }
+                    int32_t best_j = -1;
+                    if (!find_covering_member(w->ci, w->recs, &sres.exits[e], 0u, need_h, &best_j)) {
+                        w->n_violations++;
+                        if (w->report_all) {
+                            if (best_j >= 0) {
+                                printf("VIOL_EDGE member=%u exit=%u/%u cover=%d h=%u cover_h=%u shortfall=%u\n",
+                                       i, e, sres.n_exits, best_j, w->recs[i].h, w->recs[best_j].h,
+                                       need_h - w->recs[best_j].h);
+                            } else {
+                                printf("VIOL_UNCOVERED member=%u exit=%u/%u h=%u\n",
+                                       i, e, sres.n_exits, w->recs[i].h);
+                            }
+                            continue;
+                        }
+                        w->failed = 1;
+                        if (best_j >= 0) {
+                            snprintf(w->err_msg, sizeof(w->err_msg),
+                                     "CERT_REJECT: region edge member %u (h=%u) exit %u/%u covered by %d (h=%u < %u, shortfall=%u)",
+                                     i, w->recs[i].h, e, sres.n_exits, best_j,
+                                     w->recs[best_j].h, need_h, need_h - w->recs[best_j].h);
+                        } else {
+                            snprintf(w->err_msg, sizeof(w->err_msg),
+                                     "CERT_REJECT: region member %u exit %u/%u neither matches a named exit nor is covered",
+                                     i, e, sres.n_exits);
+                        }
+                        goto done;
+                    }
+                    continue;
+                }
+                if (!find_covering_member_any(w->ci, w->recs, &sres.exits[e],
+                                              cubes[ci_i].next_phase, cubes[ci_i].allow_any_phase,
+                                              need_h, NULL)) {
+                    mem_uncov = true;
+                    if (!w->failed) {
+                        w->failed = 1;
+                        snprintf(w->err_msg, sizeof(w->err_msg),
+                                 "CERT_REJECT: condition %s violated at member %u (h=%u, phase=%u, cube=%d, exit=%u/%u): no member covers successor with h >= %u",
+                                 (w->recs[i].phase == 0u) ? "2" : "3",
+                                 i, w->recs[i].h, w->recs[i].phase, ci_i, e, sres.n_exits, need_h);
+                    }
+                    if (!w->audit_mode) goto done;
                 }
             }
         }
+        if (mem_unsafe) w->fail_members_unsafe++;
+        if (mem_giveup) w->fail_members_giveup++;
+        if (mem_goal)   w->fail_members_goal++;
+        if (mem_uncov)  w->fail_members_uncovered++;
     }
 done:
     w->unsafes = diag.total_unsafes;
@@ -380,17 +500,98 @@ done:
     return NULL;
 }
 
+static bool load_goal_file(const char *path, GoalSpec *g) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#') continue;
+        char *tok = strtok(p, " \t\r\n");
+        while (tok) {
+            if (g->n_clauses >= GOAL_MAX_CLAUSES ||
+                !cert_parse_goal_clause(tok, &g->clauses[g->n_clauses])) {
+                fclose(f);
+                return false;
+            }
+            g->n_clauses++;
+            tok = strtok(NULL, " \t\r\n");
+        }
+    }
+    fclose(f);
+    return true;
+}
+
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     const char *rom_path = NULL;
     const char *cert_path = NULL;
+    const char *goal_file = NULL;
+    bool has_clock = false;
+    uint32_t want_clock = 0u;
+    bool has_ram_fill = false;
+    uint8_t want_ram_fill = 0u;
+    GoalSpec want_goal;
+    memset(&want_goal, 0, sizeof(want_goal));
     int threads = 4;
+    bool report_all = false;
+    bool audit_mode = false;
+    uint32_t audit_shard_id = 0u, audit_shard_n = 1u;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
         else if (strcmp(argv[i], "--cert") == 0 && i + 1 < argc) cert_path = argv[++i];
+        else if (strcmp(argv[i], "--clock") == 0 && i + 1 < argc) {
+            const char *cm = argv[++i];
+            if (strcmp(cm, "all") == 0)         { want_clock = CERT_CLOCK_ALL_STEPS; has_clock = true; }
+            else if (strcmp(cm, "start") == 0)  { want_clock = CERT_CLOCK_AFTER_START; has_clock = true; }
+            else if (strcmp(cm, "region") == 0) { want_clock = CERT_CLOCK_REGION; has_clock = true; }
+            else { fprintf(stderr, "CERT_REJECT: unknown --clock '%s'\n", cm); return 2; }
+        }
+        else if (strcmp(argv[i], "--ram-fill") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            unsigned long v = strtoul(argv[++i], &end, 16);
+            if (!end || *end != '\0' || v > 0xFFul) {
+                fprintf(stderr, "CERT_REJECT: invalid --ram-fill\n");
+                return 2;
+            }
+            want_ram_fill = (uint8_t)v;
+            has_ram_fill = true;
+        }
+        else if (strcmp(argv[i], "--goal") == 0 && i + 1 < argc) {
+            if (want_goal.n_clauses >= GOAL_MAX_CLAUSES ||
+                !cert_parse_goal_clause(argv[++i], &want_goal.clauses[want_goal.n_clauses])) {
+                fprintf(stderr, "CERT_REJECT: invalid --goal clause\n");
+                return 2;
+            }
+            want_goal.n_clauses++;
+        }
+        else if (strcmp(argv[i], "--goal-file") == 0 && i + 1 < argc) goal_file = argv[++i];
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--report-violations") == 0) report_all = true;
+        else if (strcmp(argv[i], "--audit") == 0) audit_mode = true;
+        else if (strcmp(argv[i], "--audit-shard") == 0 && i + 1 < argc) {
+            unsigned a = 0, b = 1;
+            if (sscanf(argv[++i], "%u/%u", &a, &b) != 2 || b == 0u || a >= b) {
+                fprintf(stderr, "CERT_REJECT: invalid --audit-shard (expected k/n)\n");
+                return 2;
+            }
+            audit_shard_id = a;
+            audit_shard_n = b;
+            audit_mode = true;
+        }
     }
-    if (!rom_path || !cert_path) {
-        fprintf(stderr, "usage: lift_abs_check --rom ROM --cert CERT [--threads T]\n");
+    if (goal_file && !load_goal_file(goal_file, &want_goal)) {
+        fprintf(stderr, "CERT_REJECT: cannot load --goal-file %s\n", goal_file);
+        return 2;
+    }
+    if (!rom_path || !cert_path || !has_clock) {
+        fprintf(stderr, "usage: lift_abs_check --rom ROM --cert CERT --clock all|start|region [--goal CLAUSE... | --goal-file FILE] [--ram-fill HEX] [--threads T] [--report-violations] [--audit]\n");
+        return 2;
+    }
+    if (want_clock != CERT_CLOCK_REGION && (want_goal.n_clauses == 0u || !has_ram_fill)) {
+        fprintf(stderr, "CERT_REJECT: --goal (or --goal-file) and --ram-fill are required for --clock %s\n",
+                cert_clock_name(want_clock));
         return 2;
     }
     if (threads < 1) threads = 1;
@@ -417,12 +618,31 @@ int main(int argc, char **argv) {
         free(recs);
         return 1;
     }
-    if (hdr.clock_mode != CERT_CLOCK_ALL_STEPS && hdr.clock_mode != CERT_CLOCK_AFTER_START) {
-        fprintf(stderr, "CERT_REJECT: invalid clock_mode %u\n", hdr.clock_mode);
+    /* Finding 8: verify expected clock, ram_fill, and goal match header verbatim. */
+    if (hdr.clock_mode != want_clock) {
+        fprintf(stderr, "CERT_REJECT: header clock_mode=%s differs from expected --clock %s\n",
+                cert_clock_name(hdr.clock_mode), cert_clock_name(want_clock));
         free(recs);
         return 1;
     }
-    if (hdr.goal.n_clauses == 0u || hdr.goal.n_clauses > GOAL_MAX_CLAUSES) {
+    bool is_region = (hdr.clock_mode == CERT_CLOCK_REGION);
+    if (!is_region) {
+        if (hdr.ram_fill != want_ram_fill) {
+            fprintf(stderr, "CERT_REJECT: header ram_fill=%02X differs from expected %02X\n",
+                    hdr.ram_fill, want_ram_fill);
+            free(recs);
+            return 1;
+        }
+        if (!cert_goals_equal(&hdr.goal, &want_goal)) {
+            char hbuf[256], wbuf[256];
+            cert_format_goal(&hdr.goal, hbuf, sizeof(hbuf));
+            cert_format_goal(&want_goal, wbuf, sizeof(wbuf));
+            fprintf(stderr, "CERT_REJECT: header goal=%s differs from expected %s\n", hbuf, wbuf);
+            free(recs);
+            return 1;
+        }
+    }
+    if (!is_region && (hdr.goal.n_clauses == 0u || hdr.goal.n_clauses > GOAL_MAX_CLAUSES)) {
         fprintf(stderr, "CERT_REJECT: invalid goal clause count %u\n", hdr.goal.n_clauses);
         free(recs);
         return 1;
@@ -449,12 +669,17 @@ int main(int argc, char **argv) {
             free(recs);
             return 1;
         }
-        if (hdr.clock_mode == CERT_CLOCK_ALL_STEPS && recs[i].phase != 0u) {
-            fprintf(stderr, "CERT_REJECT: member %u has non-zero phase in ALL_STEPS mode\n", i);
+        if ((hdr.clock_mode == CERT_CLOCK_ALL_STEPS || is_region) && recs[i].phase != 0u) {
+            fprintf(stderr, "CERT_REJECT: member %u has non-zero phase\n", i);
             free(recs);
             return 1;
         }
         if (recs[i].state.is_top) {
+            if (is_region) {
+                fprintf(stderr, "CERT_REJECT: Top member %u is forbidden in REGION mode\n", i);
+                free(recs);
+                return 1;
+            }
             if (recs[i].h != 0u) {
                 fprintf(stderr, "CERT_REJECT: condition 4 violated at Top member %u (h=%u != 0)\n",
                         i, recs[i].h);
@@ -469,14 +694,14 @@ int main(int argc, char **argv) {
             }
             has_top_zero = true;
         }
-        if (goal_may_hold(&recs[i].state, &hdr.goal) && recs[i].h != 0u) {
+        if (!is_region && goal_may_hold(&recs[i].state, &hdr.goal) && recs[i].h != 0u) {
             fprintf(stderr, "CERT_REJECT: condition 4 violated at member %u (may satisfy goal, h=%u != 0)\n",
                     i, recs[i].h);
             free(recs);
             return 1;
         }
     }
-    if (!has_top_zero) {
+    if (!is_region && !has_top_zero) {
         fprintf(stderr, "CERT_REJECT: condition 5 violated (no Top member with h = 0 and phase = %u)\n",
                 top_phase);
         free(recs);
@@ -487,49 +712,71 @@ int main(int argc, char **argv) {
     cover_index_build(&ci, recs, hdr.n_members, top_phase);
 
     StepConfig cfg = cert_header_step_config(&hdr);
-    StepResult sres;
-    step_result_init(&sres);
     StepDiag diag;
     step_diag_init(&diag);
+    StepAuditCounters total_audit;
+    memset(&total_audit, 0, sizeof(total_audit));
+    bool cond1_failed = false;
+    char cond1_err[512] = "";
+    uint32_t reset_exits_total = 0u, reset_exits_uncov = 0u;
+    uint32_t prem_nmi = 0u;
 
-    /* Condition 1: power-on reset states covered by a phase-0 member with h >= bound_T. */
-    uint32_t prem_nmi = 0;
-    if (!abs_run_reset(&rom, hdr.ram_fill, &cfg, &sres, &diag, &prem_nmi)) {
-        fprintf(stderr, "CERT_REJECT: condition 1/5 reset failed (gave_up=%d:%s unsafe=%d:%s @ $%04X)\n",
-                sres.gave_up, giveup_reason_name(sres.giveup_reason),
-                sres.has_unsafe, unsafe_reason_name(sres.unsafe_reason),
-                sres.has_unsafe ? sres.unsafe_pc : sres.giveup_pc);
-        step_result_free(&sres);
-        cover_index_free(&ci);
-        free(recs);
-        return 1;
-    }
-    if (sres.may_hit_goal_mid_step && hdr.bound_T > 0u) {
-        fprintf(stderr, "CERT_REJECT: condition 1/4 violated (goal may hold during reset, T=%u > 0)\n",
-                hdr.bound_T);
-        step_result_free(&sres);
-        cover_index_free(&ci);
-        free(recs);
-        return 1;
-    }
-    for (uint32_t e = 0; e < sres.n_exits; e++) {
-        bool ok = (!recs[hdr.init_index].state.is_top &&
-                   recs[hdr.init_index].phase == 0u &&
-                   recs[hdr.init_index].h >= hdr.bound_T &&
-                   state_subset(&sres.exits[e], &recs[hdr.init_index].state));
-        if (!ok) {
-            ok = find_covering_member(&ci, recs, &sres.exits[e], 0u, hdr.bound_T);
+    if (is_region) {
+        if (recs[hdr.init_index].state.is_top || recs[hdr.init_index].h < hdr.bound_T) {
+            fprintf(stderr, "CERT_REJECT: region init_index %u has h=%u < bound_T=%u\n",
+                    hdr.init_index, recs[hdr.init_index].h, hdr.bound_T);
+            cover_index_free(&ci);
+            free(recs);
+            return 1;
         }
-        if (!ok) {
-            fprintf(stderr, "CERT_REJECT: condition 1 violated (post-reset exit %u not covered by phase-0 member with h >= %u)\n",
-                    e, hdr.bound_T);
-            step_result_free(&sres);
+    } else {
+        /* Condition 1: every power-on reset exit (idle + premature NMI boundaries)
+         * is covered by a phase-0 member with h >= bound_T. */
+        StepResult sres;
+        step_result_init(&sres);
+        StepConfig rcfg = cfg;
+        if (audit_mode) rcfg.audit = &total_audit;
+        if (!abs_run_reset(&rom, hdr.ram_fill, &rcfg, &sres, &diag, &prem_nmi)) {
+            snprintf(cond1_err, sizeof(cond1_err),
+                     "CERT_REJECT: condition 1/5 reset failed (gave_up=%d:%s unsafe=%d:%s @ $%04X)",
+                     sres.gave_up, giveup_reason_name(sres.giveup_reason),
+                     sres.has_unsafe, unsafe_reason_name(sres.unsafe_reason),
+                     sres.has_unsafe ? sres.unsafe_pc : sres.giveup_pc);
+            cond1_failed = true;
+        } else if (sres.may_hit_goal_mid_step && hdr.bound_T > 0u) {
+            snprintf(cond1_err, sizeof(cond1_err),
+                     "CERT_REJECT: condition 1/4 violated (goal may hold at power-on or during reset, T=%u > 0)",
+                     hdr.bound_T);
+            cond1_failed = true;
+        } else {
+            reset_exits_total = sres.n_exits;
+            for (uint32_t e = 0; e < sres.n_exits; e++) {
+                bool ok = (!recs[hdr.init_index].state.is_top &&
+                           recs[hdr.init_index].phase == 0u &&
+                           recs[hdr.init_index].h >= hdr.bound_T &&
+                           state_subset(&sres.exits[e], &recs[hdr.init_index].state));
+                if (!ok) {
+                    ok = find_covering_member(&ci, recs, &sres.exits[e], 0u, hdr.bound_T, NULL);
+                }
+                if (!ok) {
+                    reset_exits_uncov++;
+                    if (!cond1_failed) {
+                        cond1_failed = true;
+                        snprintf(cond1_err, sizeof(cond1_err),
+                                 "CERT_REJECT: condition 1 violated (post-reset exit %u/%u at pc=$%04X not covered by phase-0 member with h >= %u)",
+                                 e, sres.n_exits, sres.exits[e].pc, hdr.bound_T);
+                    }
+                }
+            }
+        }
+        step_result_free(&sres);
+        if (cond1_failed && !audit_mode) {
+            fprintf(stderr, "%s\n", cond1_err);
             cover_index_free(&ci);
             free(recs);
             return 1;
         }
     }
-    step_result_free(&sres);
 
     /* Conditions 2, 3, 4b, 5 for every non-Top member (parallelized up to 4 threads). */
     if (hdr.n_members < 64u) threads = 1;
@@ -544,6 +791,10 @@ int main(int argc, char **argv) {
         workers[t].cfg = cfg;
         workers[t].tid = (uint32_t)t;
         workers[t].n_threads = (uint32_t)threads;
+        workers[t].report_all = report_all;
+        workers[t].audit_mode = audit_mode;
+        workers[t].audit_shard_id = audit_shard_id;
+        workers[t].audit_shard_n = audit_shard_n;
         if (threads == 1) check_worker_fn(&workers[0]);
         else pthread_create(&tids[t], NULL, check_worker_fn, &workers[t]);
     }
@@ -551,26 +802,103 @@ int main(int argc, char **argv) {
         for (int t = 0; t < threads; t++) pthread_join(tids[t], NULL);
     }
 
-    uint64_t checked_steps = 0, checked_exits = 0, unsafes = diag.total_unsafes, giveups = diag.total_giveups;
+    uint64_t checked_members = 0, checked_steps = 0, checked_exits = 0, region_exits_hit = 0;
+    uint64_t unsafes = diag.total_unsafes, giveups = diag.total_giveups, n_viol = 0;
+    uint64_t fm_unsafe = 0, fm_giveup = 0, fm_goal = 0, fm_uncov = 0;
+    uint64_t pre_ms = 0, post_ms = 0;
+    const char *first_worker_err = NULL;
     for (int t = 0; t < threads; t++) {
-        if (workers[t].failed) {
-            fprintf(stderr, "%s\n", workers[t].err_msg);
-            cover_index_free(&ci);
-            free(recs);
-            return 1;
-        }
+        if (workers[t].failed && !first_worker_err) first_worker_err = workers[t].err_msg;
+        checked_members += workers[t].checked_members;
         checked_steps += workers[t].checked_steps;
         checked_exits += workers[t].checked_exits;
+        region_exits_hit += workers[t].region_exits_hit;
         unsafes += workers[t].unsafes;
         giveups += workers[t].giveups;
+        n_viol += workers[t].n_violations;
+        fm_unsafe += workers[t].fail_members_unsafe;
+        fm_giveup += workers[t].fail_members_giveup;
+        fm_goal   += workers[t].fail_members_goal;
+        fm_uncov  += workers[t].fail_members_uncovered;
+        pre_ms    += workers[t].pre_start_multi_strobe;
+        post_ms   += workers[t].post_start_multi_strobe;
+        if (audit_mode) step_audit_merge(&total_audit, &workers[t].audit);
     }
 
     double secs = wall_s() - t0;
-    printf("CERT_OK bound=%u members=%u checked_steps=%llu checked_exits=%llu unsafes=%llu giveups=%llu time=%.3fs\n",
-           hdr.bound_T, hdr.n_members,
-           (unsigned long long)checked_steps, (unsigned long long)checked_exits,
-           (unsigned long long)unsafes, (unsigned long long)giveups,
-           secs);
+    if (audit_mode) {
+        printf("AUDIT_SHARD id=%u/%u checked_members=%llu checked_steps=%llu time=%.3fs\n",
+               audit_shard_id, audit_shard_n,
+               (unsigned long long)checked_members, (unsigned long long)checked_steps, secs);
+        printf("AUDIT_RESET exits=%u uncovered=%u prem_nmi_windows=%u\n",
+               reset_exits_total, reset_exits_uncov, prem_nmi);
+        printf("AUDIT_FAILS unsafe_members=%llu giveup_members=%llu goal_members=%llu uncovered_members=%llu\n",
+               (unsigned long long)fm_unsafe, (unsigned long long)fm_giveup,
+               (unsigned long long)fm_goal, (unsigned long long)fm_uncov);
+        printf("AUDIT_COUNTERS pruned_with_rel=%llu inserted_with_rel=%llu pull_unk_sp=%llu "
+               "pre_start_multi_strobe=%llu post_start_multi_strobe=%llu rmw_reg=%llu "
+               "dummy_read_reg=%llu weak_write_2000=%llu ppu2007_reads=%llu ppu2007_from_image=%llu "
+               "max_pre_disable_instrs=%llu max_pre_disable_cycles=%llu\n",
+               (unsigned long long)total_audit.pruned_with_relation,
+               (unsigned long long)total_audit.inserted_with_relation,
+               (unsigned long long)total_audit.pull_unknown_sp,
+               (unsigned long long)pre_ms,
+               (unsigned long long)post_ms,
+               (unsigned long long)total_audit.rmw_on_register,
+               (unsigned long long)total_audit.dummy_read_on_register,
+               (unsigned long long)total_audit.weak_write_2000,
+               (unsigned long long)total_audit.ppudata_2007_reads,
+               (unsigned long long)total_audit.ppudata_2007_from_image,
+               (unsigned long long)total_audit.max_pre_disable_instrs,
+               (unsigned long long)total_audit.max_pre_disable_cycles);
+    }
+    if (audit_shard_n > 1u) {
+        fprintf(stderr, "AUDIT_SHARD_PARTIAL: partial shard %u/%u is not a full verification\n",
+                audit_shard_id, audit_shard_n);
+        cover_index_free(&ci);
+        free(recs);
+        return 1;
+    }
+    if (cond1_failed) {
+        fprintf(stderr, "%s\n", cond1_err);
+        if (first_worker_err) fprintf(stderr, "%s\n", first_worker_err);
+        cover_index_free(&ci);
+        free(recs);
+        return 1;
+    }
+    if (first_worker_err) {
+        fprintf(stderr, "%s\n", first_worker_err);
+        cover_index_free(&ci);
+        free(recs);
+        return 1;
+    }
+    if (n_viol > 0u) {
+        fprintf(stderr, "CERT_REJECT: %llu edge violations reported (members=%u checked_steps=%llu time=%.3fs)\n",
+                (unsigned long long)n_viol, hdr.n_members, (unsigned long long)checked_steps, secs);
+        cover_index_free(&ci);
+        free(recs);
+        return 1;
+    }
+
+    char prg_hex[41];
+    sha1_hex(rom.prg_sha1, prg_hex);
+    char goal_str[256];
+    cert_format_goal(&hdr.goal, goal_str, sizeof(goal_str));
+
+    if (is_region) {
+        printf("CERT_OK region=1 bound=%u prg=%s clock=region members=%u checked_steps=%llu checked_exits=%llu region_exits=%llu unsafes=%llu giveups=%llu time=%.3fs\n",
+               hdr.bound_T, prg_hex, hdr.n_members,
+               (unsigned long long)checked_steps, (unsigned long long)checked_exits,
+               (unsigned long long)region_exits_hit,
+               (unsigned long long)unsafes, (unsigned long long)giveups, secs);
+    } else {
+        printf("CERT_OK bound=%u prg=%s clock=%s ram_fill=%02X goal=%s members=%u checked_steps=%llu checked_exits=%llu unsafes=%llu giveups=%llu time=%.3fs\n",
+               hdr.bound_T, prg_hex, cert_clock_name(hdr.clock_mode), hdr.ram_fill, goal_str,
+               hdr.n_members,
+               (unsigned long long)checked_steps, (unsigned long long)checked_exits,
+               (unsigned long long)unsafes, (unsigned long long)giveups,
+               secs);
+    }
 
     cover_index_free(&ci);
     free(recs);

@@ -47,8 +47,52 @@ typedef enum {
     SC_PPUCTRL_UNK_BIT7,
     SC_RTI_WITHOUT_ENABLE,
     SC_RTI_WRONG_SP,
-    SC_RTI_WRONG_PC
+    SC_RTI_WRONG_PC,
+    SC_WEAK_WRITE_2000,
+    SC_PRE_DISABLE_CYCLE_LIMIT,
+    SC_POST_RTI_LIMIT
 } SideCondError;
+
+/* Per-mechanism audit counters (populated only when StepConfig.audit != NULL). */
+typedef struct {
+    uint64_t pruned_with_relation;     /* seen/back_ring prune while path carried non-empty prov */
+    uint64_t inserted_with_relation;   /* seen/back_ring insert that cleared non-empty prov */
+    uint64_t pull_unknown_sp;          /* stack_pull calls with unknown S */
+    uint64_t steps_multi_strobe;       /* steps with >1 $4016 strobe latch */
+    uint64_t rmw_on_register;          /* memory RMW targeting $2000..$7FFF */
+    uint64_t dummy_read_on_register;   /* indexed dummy read landing on $2000..$7FFF */
+    uint64_t weak_write_2000;          /* non-definite writes that may hit $2000 (or mirrors) */
+    uint64_t ppudata_2007_reads;       /* total reads of $2007 (and mirrors) */
+    uint64_t ppudata_2007_from_image;  /* $2007 reads that legacy CHR-ROM slice would answer */
+    uint64_t max_pre_disable_instrs;   /* max instructions before NMI disable in a handler */
+    uint64_t max_pre_disable_cycles;   /* max upper-bound cycles before NMI disable */
+} StepAuditCounters;
+
+static inline void step_audit_merge(StepAuditCounters *dst, const StepAuditCounters *src) {
+    dst->pruned_with_relation    += src->pruned_with_relation;
+    dst->inserted_with_relation  += src->inserted_with_relation;
+    dst->pull_unknown_sp         += src->pull_unknown_sp;
+    dst->steps_multi_strobe      += src->steps_multi_strobe;
+    dst->rmw_on_register         += src->rmw_on_register;
+    dst->dummy_read_on_register  += src->dummy_read_on_register;
+    dst->weak_write_2000         += src->weak_write_2000;
+    dst->ppudata_2007_reads      += src->ppudata_2007_reads;
+    dst->ppudata_2007_from_image += src->ppudata_2007_from_image;
+    if (src->max_pre_disable_instrs > dst->max_pre_disable_instrs)
+        dst->max_pre_disable_instrs = src->max_pre_disable_instrs;
+    if (src->max_pre_disable_cycles > dst->max_pre_disable_cycles)
+        dst->max_pre_disable_cycles = src->max_pre_disable_cycles;
+}
+
+#define STEP_JOIN_KEY_MAX 64u
+
+typedef struct {
+    uint16_t addr[STEP_JOIN_KEY_MAX];
+    uint8_t  mask[STEP_JOIN_KEY_MAX];
+    uint32_t len;
+} StepJoinKey;
+
+_Static_assert(sizeof(StepJoinKey) == 196, "StepJoinKey must be 196 bytes");
 
 typedef struct {
     uint32_t read_limit;        /* max concrete addresses to enumerate on an abstract read */
@@ -62,11 +106,15 @@ typedef struct {
     bool     track_rbw;         /* record RAM bytes read-before-written */
     bool     track_forks;       /* record per-PC fork/giveup/unsafe statistics */
     bool     strict_side_cond;  /* enforce R1 safety checks & sec 2 side conditions */
+    bool     intra_join;        /* join converging paths inside a step at RTS / merge points */
+    StepJoinKey join_key;       /* RAM bytes kept separate during intra_join */
     const GoalSpec *goal;       /* optional: detect mid-step goal satisfaction at instr boundaries */
+    StepAuditCounters *audit;   /* optional: per-mechanism audit counters (NULL = disabled) */
 } StepConfig;
 
 static inline StepConfig step_config_default(void) {
     StepConfig c;
+    memset(&c, 0, sizeof(c));
     c.read_limit = 64u;
     c.write_limit = 32u;
     c.jump_limit = 32u;
@@ -78,6 +126,7 @@ static inline StepConfig step_config_default(void) {
     c.track_rbw = false;
     c.track_forks = false;
     c.strict_side_cond = true;
+    c.intra_join = false;
     c.goal = NULL;
     return c;
 }
@@ -192,6 +241,18 @@ int abs_exec_single_instr(
     const AbsState *in,
     AbsState *out_buf,
     int out_cap
+);
+
+/* Same as abs_exec_single_instr, with explicit controller inputs and optional unsafe output. */
+int abs_exec_single_instr_io(
+    const NromRom *rom,
+    const AbsState *in,
+    Ab pad0,
+    Ab pad1,
+    bool strict_side_cond,
+    AbsState *out_buf,
+    int out_cap,
+    bool *out_unsafe
 );
 
 #endif /* LIFT_ABS_STEP_H */
