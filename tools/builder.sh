@@ -18,7 +18,8 @@
 #   RATNES_BUILDER_SSH   ssh destination of the builder
 #   RATNES_BUILDER_DIR   builder directory there: upstream/ bin/ roms/ trees/ work/
 #   RATNES_TREE          name of this tree on the builder (default: folder name)
-#   RATNES_TIMEOUT       seconds before a run is killed (default 900)
+#   RATNES_TIMEOUT       seconds before a run is killed (default 900; 1800 for
+#                        `games`, whose eight whole-game checks take about 1000)
 set -euo pipefail
 env_file=${RATNES_BUILDER_ENV:-$HOME/.config/ratnes/builder.env}
 # shellcheck disable=SC1090
@@ -33,6 +34,14 @@ if [[ ! $tree =~ ^[A-Za-z0-9._-]+$ || ! $dir =~ ^/[A-Za-z0-9._/-]+$ ]]; then
 fi
 if (( $# == 0 )); then
     echo "usage: builder.sh (dev|fast|test|TARGET.. | run COMMAND [ARG ..])" >&2
+    exit 2
+fi
+limit=${RATNES_TIMEOUT:-900}
+if [[ $1 == games && -z ${RATNES_TIMEOUT:-} ]]; then
+    limit=1800
+fi
+if [[ ! $limit =~ ^[0-9]+$ ]]; then
+    echo "builder.sh: RATNES_TIMEOUT must be a number of seconds" >&2
     exit 2
 fi
 if [[ $1 == run ]]; then
@@ -59,4 +68,4 @@ exec ssh "${ssh_opts[@]}" "$host" "set -e; cd $dir; exec 9<$dir/lock; flock 9; d
     rm -rf \"\$d\"; mv \"\$d.in.$stamp\" \"\$d\"; \
     find $dir/trees -maxdepth 1 -name '*.in.*' -mmin +240 -exec rm -rf {} +; \
     exec env RATNES_BUILDER=$dir RATNES_PROJECT=\$d RATNES_WORK=$dir/work/$tree \
-    timeout --kill-after=10 ${RATNES_TIMEOUT:-900} $dir/bin/sandbox.sh$quoted"
+    timeout --kill-after=10 $limit $dir/bin/sandbox.sh$quoted"
