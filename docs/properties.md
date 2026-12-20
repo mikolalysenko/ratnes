@@ -60,7 +60,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/cpu` | `pins`, `clock`, reset and power-on, the savestate codec: for every CPU state, bus byte and line level | 85 | 0 |
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 91 | 0 |
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 74 | 0 |
-| `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 96 | 0 |
+| `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 98 | 0 |
 | `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 83 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 74 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
@@ -111,6 +111,7 @@ Some other functional facts are proved as well:
 | `Nes::cycle`, `Nes::run_frame` | The cartridge's ROM bytes are unchanged: a game cannot rewrite itself |
 | The memory map | A write below `$2000` changes the one byte of RAM at the address modulo 2048, and the bus latch, and no other byte of RAM; a read there returns that byte ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
 | The codecs of the APU, the cartridge and the CPU | Decoding what `save` wrote gives back the same state; two states with equal keys are equal, for a cartridge given the same ROM ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt), [`crates/cart/proofs/StateCodec.antt`](../crates/cart/proofs/StateCodec.antt), [`crates/cpu/proofs/StateCodec.antt`](../crates/cpu/proofs/StateCodec.antt)). For the APU this holds of every state the program can reach, with no hypothesis; for the cartridge it assumes each RAM is under 2^32 bytes; for the CPU it assumes the two unused bits of the status byte hold their fixed pattern, which the code keeps but the type does not yet carry |
+| The movie formats | `parse` and `write` compute the written decoding and encoding of `.rnm` and of FM2; for every valid movie, decoding its `.rnm` encoding gives the same movie back, and decoding its FM2 encoding gives the part of it that FM2 can carry; two files that decode to the same movie replay the same ([`crates/movie/proofs/Rnm.antt`](../crates/movie/proofs/Rnm.antt), [`crates/movie/proofs/Fm2.antt`](../crates/movie/proofs/Fm2.antt), [semantics-movie.md](semantics-movie.md)). The two hashes and the time formatter are total and tested only |
 | The clock | NTSC and Dendy run exactly three PPU dots per CPU cycle in steady state, PAL sixteen every five cycles; the power-on alignment shifts every dot by a constant ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
 | The controller ports | The buttons reach the machine only through reads of `$4016` and `$4017`: every other read and every write gives the same result whatever is held |
 | OAM DMA | With no DMC DMA in the way, it takes 513 or 514 cycles and copies the 256 bytes of the page written to `$4014`, in order |
