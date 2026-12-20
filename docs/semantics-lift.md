@@ -1055,17 +1055,21 @@ input routing remain in the node. If strobe is not known low,
 the checker forgets both shift registers just as the bus model does.
 
 The cases cover implied, accumulator and immediate operations in
-PRG, zero-page reads, direct jumps back to PRG and relative branches
-with a known direction. Zero-page reads pass the full abstract byte
-to the register operation, including its mask. A taken branch that
+PRG, zero-page reads, absolute reads from RAM or PRG, direct jumps
+back to PRG and relative branches with a known direction. RAM reads
+pass the abstract byte and its mask to the register operation. All
+RAM mirrors use the same underlying 2 KiB. Absolute reads in the
+range $2000 through $7FFF use the general bus. A taken branch that
 crosses a page uses the general bus to include the extra access.
 The fast step requires no pending NMI, IRQ masked and DMC inactive.
 A tick must either be impossible at that point or keep the
 state and cost within the current node's bounds.
 The result must have a single set of abstract registers with a known
-PC in PRG. An uncertain case, carry hint with unknown carry, occupied
-destination bucket, stop PC or exhausted run budget goes through the
-general transfer. The checker still tests the goal at every step.
+PC in PRG. A selected carry split, occupied destination bucket, stop
+PC or exhausted run budget goes through the general transfer, as does
+any uncertain case. Both paths consult the same selector. A hint for
+another address leaves this step eligible, even if the carry is
+unknown. The checker still tests the goal at every step.
 
 [FastFacts](../crates/lift/proofs/FastFacts.antt) uses the existing
 bus and register proofs to justify the change against every concrete
