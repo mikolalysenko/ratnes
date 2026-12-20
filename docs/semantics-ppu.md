@@ -1050,3 +1050,124 @@ findings 3, 10, and NTSC line 241 dot 1):
    - Empty sprite slot pattern row clamping is left unchanged (not definite on NESdev).
    - Immediate `t -> v` outside rendering on `$2006` write 2 is left unchanged and marked
      `UNPINNED` in `crates/ppu/src/registers.rt` (hardware delay is 1–1.5 alignment-dependent dots).
+
+## PPUMASK delay and left-column clipping (`mask30`, issue #30 task 2)
+
+Read-only investigation of `MASK_RENDER_DELAY_DOTS` (`crates/ppu/src/lib.rt:66`, marked
+`UNPINNED`) and left-column clipping (`$2001` bits 1–2) at `out_pipe` exit, without changing
+`crates/`.
+
+### Sources checked
+
+- **NESdev Wiki:**
+  - [PPU_registers#PPUMASK](https://www.nesdev.org/wiki/PPU_registers#PPUMASK): states that
+    toggling rendering takes effect *"approximately 3-4 dots after the write"*, and notes that
+    this delay is required by *Battletoads* to avoid a crash.
+  - [PPU_rendering](https://www.nesdev.org/wiki/PPU_rendering): priority multiplexer decision
+    table (background and sprite left-column clipping force the respective layer transparent
+    before the priority mux, falling back to backdrop `$3F00` when both layers are transparent).
+  - [PPU_OAM#Sprite_zero_hits](https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits): sprite-0
+    hit does not occur when background or sprites are disabled or clipped in the left 8 pixels.
+- **AccuracyCoin source (`/roms/AccuracyCoin/AccuracyCoin.asm`):**
+  - `BG Serial In` (lines 16448–16460) states: *"writes to `$2001` don't happen immediately when
+    the CPU writes there, and has a delay of 2 to 5 ppu cycles, depending on the ppu and the
+    clock alignments"*, and comments on `STA $2001` that *"adding the smallest known delay of 2
+    brings us to dot%8 == 0"*. It also writes a mirror (`$3E01`) on disable to avoid a hardware
+    glitch where the wrong value is latched for a single dot.
+  - `Frozen OAM2 Increment` (lines 14035–14190) disables rendering at scanline 194 dot 242 /
+    scanline 196 dot 325 / scanline 196 dot 340 and re-enables at dot 256 to test the OAM2
+    overflow freeze flag (cleared if rendering is enabled on dots 63, 255, and 339).
+  - `Stale Sprite Shift Registers` (lines 3090–3140) explicitly relies on sprite pattern shift
+    registers freezing while rendering is disabled (disabling at scanline 3 dot 334–335 /
+    scanline 4 dot 258–259 and re-enabling at dot 161–162 / dot 336–337).
+  - `Sprite 0 Hit behavior` (lines 7305–7360) checks static left-8 clipping at `X = 0` and
+    `X = 1` (`$1A` and `$1C`), not mid-scanline `$2001` bit 1–2 toggles across `out_pipe`.
+- **Builder mutation runs (copies under `/work` only; `crates/` untouched):**
+  Unproved `make fast` builds swept `MASK_RENDER_DELAY_DOTS` in `{2, 3, 4, 5}` and tested
+  moving `$2001` bits 1–2 gating to `gate_pipe_pixel`.
+
+### Finding 1: `MASK_RENDER_DELAY_DOTS` sweep (`2..=5`)
+
+Under `ratnes`'s current NTSC `write_at = 7` (`docs/pinning.md` pins `write_at <= 7`):
+
+| `MASK_RENDER_DELAY_DOTS` | `p04_ppumask_off` (`2002`) | `p04_ppumask_on` (`2002`) | AccuracyCoin | Pictures & `05.left_clip.nes` |
+| --- | --- | --- | --- | --- |
+| `1` (`docs/pinning.md`) | fail (probe) | — | **2 fail**: `BG Serial In` (`fail 2`), `Frozen OAM2 Increment` (`fail 2`) | — |
+| **`2`** (current `main`) | `[00, 40×14, 00, 40×8]` | `[5E×24]` | **147/147 pass** | `scanline`, `scanline-a1`, `demo_ntsc`, `05.left_clip` all **pass** |
+| **`3`** | `[00, 40×13, 00×2, 40×8]` | `[5E×24]` | **147/147 pass** | `scanline`, `scanline-a1`, `demo_ntsc`, `05.left_clip` all **pass** |
+| `4` | `[00, 40×12, 00×3, 40×8]` | `[5E×24]` | **2 fail**: `BG Serial In` (`fail 2`), `Misaligned OAM2 Address` (`fail 4`) | `scanline`, `scanline-a1`, `demo_ntsc`, `05.left_clip` all **pass** |
+| `5` | `[00, 40×11, 00×4, 40×8]` | `[5E×24]` | **5 fail**: `BG Serial In` (`fail 2`), `Frozen OAM2 Increment` (`fail 3`), `Misaligned OAM2 Address` (`fail 4`), `Stale Sprite Shift Regs` (`fail 5`), `$2007 Stress Test` (`fail 2`) | `scanline`, `scanline-a1`, `demo_ntsc`, `05.left_clip` all **pass** |
+
+Key takeaways:
+1. Both `2` and `3` pass every checked hardware test (147/147 AccuracyCoin, `scanline`,
+   `scanline-a1`, `demo_ntsc`, `05.left_clip.nes`).
+2. `4` and `5` **fail** AccuracyCoin under `write_at = 7` (because `BG Serial In` disables
+   rendering on `dot % 8 == 6` and re-enables on `dot % 8 == 0` to catch `load_shifters`;
+   with delay `>= 4`, the disable lands too late relative to `write_at = 7` and `tick()`
+   countdown order).
+3. `MASK_RENDER_DELAY_DOTS` therefore remains `UNPINNED` between `2` and `3` (matching
+   AccuracyCoin's lower bound of `2` and overlapping the NESdev wiki's `3-4` dots). Because
+   real consoles vary with revision and CPU-PPU clock alignment, any eventual fix belongs as
+   a parameter rather than a different single literal.
+
+### Finding 2: Root cause of `p04_ppumask_off` and `p04_ppumask_on`
+
+`p04_ppumask_off` returns `[00, 40×(16−d), 00×(d−1), 40×8]` for every tested `d ∈ {2, 3, 4, 5}`,
+while Mesen 2.1.1 returns `[00×16, 40×8]`:
+- For `i >= 16`, `STA $2001 = $00` lands at dot `>= 122` (after `emit_pixel(41, 120)` at
+  dot `121`), so `saved_mask` is still `0x1E` and a real sprite-0 hit fires (`40`).
+- For `i = 15`, `STA $2001 = $00` lands at dot `121` (before `emit_pixel(41, 120)`), so
+  `saved_mask` is `0x00` and no hit fires on scanline 41 (`00`).
+- For `i = 1..16−d`, the `40` hits do **not** happen on scanline 41 (where `saved_mask` is
+  already `0x00`). By inspecting `tools/compare/probes/ppu_probes.py` and `crates/ppu/src/`
+  (`lib.rt`, `sprites.rt`, `background.rt`), the exact boundary `i = 16−d` (`40`) vs
+  `i = 17−d` (`00`) corresponds to `106 + i + d == 122` vs `123` — i.e. whether
+  `emit_pixel(41, 121)` at dot `122` runs with `rendering_active == false` or `true`:
+  - When frame `i` turns `rendering_active` off at dot `<= 121` (`i <= 15−d`),
+    `sprites::shift_all(self, false)` leaves `spr.active[0] = true`, `spr.pat_lo[0] = 0x80`,
+    and `spr.is_zero[0] = true` **frozen**, and `bg.shift_pat_lo` retains opaque tile 1 data
+    from scanline 41.
+  - When frame `i+1` re-enables rendering at `(1, 48 + i + 1)` before the next
+    `load_shifters`, the stale BG shifter collides with the frozen sprite-0 shifter and sets
+    `sprite0_hit = true` (`40`).
+  - When frame `i` leaves `rendering_active == true` through dot `122` (`i >= 16−d`),
+    `sprites::shift_all(self, true)` shifts `spr.pat_lo[0]` from `0x80` to `0x00`, so frame
+    `i+1` reads `00` (until `i >= 16`, where frame `i` hits for real on scanline 41).
+  - Frame `0` has no prior frame, so `i = 0` is always `00`.
+- `p04_ppumask_on` returns `[5E×24]` for every `d ∈ {2, 3, 4, 5}` (vs Mesen 2.1.1
+  `[5E×7, 1E×17]`) for the same reason: while rendering is disabled between `(41, 20)` and
+  `(41, 106+i)`, `sprites::shift_all(self, false)` keeps decrementing `spr.x[0]` down to `0`
+  and sets `spr.active[0] = true` while freezing `spr.pat_lo[0] = 0x80`. The moment rendering
+  turns back on, sprite 0 collides with solid BG row 5.
+- **Note on trace hook:** The temporary stderr trace hook added to `/work/mask30-trace/src/run.rt`
+  in the builder run produced 0 lines in `off.log`/`on.log`, so the cross-frame carryover
+  explanation above is derived from source inspection and verified quantitatively against all
+  96 bytes of the `d ∈ {2, 3, 4, 5}` sweep (exact match at every index), not from a cycle log.
+- **Hardware question still open:** `Stale Sprite Shift Registers` proves sprite pattern
+  shifters freeze during forced blanking, but no source in this repository or AccuracyCoin
+  explicitly confirms whether sprite X down-counters decrement or freeze during mid-scanline
+  forced blanking. Mesen 2.1.1 (`NesPpu.cpp:836-854`) computes sprite offset from `_cycle`
+  rather than running an X down-counter.
+
+### Finding 3: Left-column clipping (`$2001` bits 1–2) at `out_pipe` exit
+
+Moving `$2001` bits 1–2 gating from `background::sample_pixel` / `sprites::sample_pixel`
+(`out_pipe` entry) into `gate_pipe_pixel` (`out_pipe` exit, keeping live
+`(self.mask & 0x06) == 0x06` for sprite-0 hit at sample time) in an unproved `/work` copy:
+- Passes AccuracyCoin 147/147, `scanline/scanline.nes`, `scanline-a1/scanline.nes`,
+  `nmi_sync/demo_ntsc.nes`, and `sprite_hit_tests_2005.10.05/05.left_clip.nes`.
+- **Does NOT preserve the priority-mux rule with a 5-bit `out_pipe`:** when a solid BG pixel
+  obscures a behind-BG sprite (`attr & 0x20 != 0`) at `x < 8` and `PPUMASK = $1C` (BG clipped,
+  sprites shown), real hardware forces BG transparent **before** the priority mux so the
+  behind-BG sprite is visible. With a 5-bit post-mux `out_pipe`, BG wins at entry and is then
+  blanked to backdrop `0` at `gate_pipe_pixel`, hiding the sprite (the same 5-bit approximation
+  already documented for `$2001` bits 3–4 at `crates/ppu/src/lib.rt:838`).
+- (In the builder run, the inline `test_ppu.py` invocation failed to import `ppu_ref` due to
+  missing `PYTHONPATH=/ratnes/tests`, and the synthetic behind-BG sprite probe forgot to reset
+  `oam_addr` to `0` before ticking, so both baseline and mutant returned `00F`.)
+- **Recommendation:** Do **not** change `crates/ppu` in this lane. Keep
+  `MASK_RENDER_DELAY_DOTS = 2` (marked `UNPINNED`, pinned to `2..=3` by AccuracyCoin under
+  `write_at = 7`) and keep bits 1–2 at `sample_pixel` until either (a) a hardware ROM or Visual
+  2C02 trace pins the exact tap point for `$2001` bits 1–4 and sprite X counter behavior during
+  forced blanking, or (b) `out_pipe` is widened to carry separate BG and sprite candidates so
+  gating bits 1–4 at pipe exit does not hide behind-BG sprites.
