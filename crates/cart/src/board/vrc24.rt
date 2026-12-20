@@ -1,0 +1,398 @@
+//! Konami VRC2 and VRC4 (iNES mappers 21, 22, 23, 25 and their NES 2.0
+//! submappers): two 8 KiB switchable PRG banks (with VRC4 swap mode), eight
+//! 1 KiB switchable CHR banks (split low/high nibbles; VRC2a right-shifts by 1),
+//! dynamic mirroring, VRC2 1-bit microwire latch / VRC4 PRG RAM enable, and
+//! VRC4 CPU-cycle / scanline-prescaler IRQ counter.
+//!
+//! - https://www.nesdev.org/wiki/VRC2_and_VRC4
+//! - https://www.nesdev.org/wiki/VRC_IRQ
+//! - https://www.nesdev.org/wiki/NES_2.0_submappers
+#![dialect(Rust)]
+
+use super::{
+    Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank, write_chr,
+    write_prg_ram,
+};
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+const PRESCALER_RESET: u16 = 341;
+
+/// Chip generation and PCB address-line wiring for VRC2/VRC4.
+/// - https://www.nesdev.org/wiki/VRC2_and_VRC4#Variations
+/// - https://www.nesdev.org/wiki/NES_2.0_submappers
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Vrc24Variant {
+    /// Mapper 22: VRC2a (A0=A1, A1=A0; CHR bank right-shifted by 1).
+    Vrc2a,
+    /// Mapper 23 submapper 3: VRC2b (A0=A0, A1=A1).
+    Vrc2b,
+    /// Mapper 25 submapper 3: VRC2c (A0=A1, A1=A0).
+    Vrc2c,
+    /// Mapper 21 submapper 1: VRC4a (A0=A1, A1=A2).
+    Vrc4a,
+    /// Mapper 25 submapper 1: VRC4b (A0=A1, A1=A0).
+    Vrc4b,
+    /// Mapper 21 submapper 2: VRC4c (A0=A6, A1=A7).
+    Vrc4c,
+    /// Mapper 25 submapper 2: VRC4d (A0=A3, A1=A2).
+    Vrc4d,
+    /// Mapper 23 submapper 2: VRC4e (A0=A2, A1=A3).
+    Vrc4e,
+    /// Mapper 23 submapper 1: VRC4f (A0=A0, A1=A1).
+    Vrc4f,
+    /// Mapper 21 submapper 0: VRC4a | VRC4c combined compatibility mode.
+    M21Compat,
+    /// Mapper 23 submapper 0: VRC4f | VRC4e combined compatibility mode.
+    M23Compat,
+    /// Mapper 25 submapper 0: VRC4b | VRC4d combined compatibility mode.
+    M25Compat,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Vrc24 {
+    pub variant: Vrc24Variant,
+    /// $8000: 5-bit 8 KiB PRG bank (at $8000-$9FFF, or $C000-$DFFF when `prg_swap`).
+    /// UNPINNED: power-on register values are unspecified on hardware; default to 0.
+    pub prg_bank0: u8,
+    /// $A000: 5-bit 8 KiB PRG bank at $A000-$BFFF.
+    pub prg_bank1: u8,
+    /// $9002 bit 1 (VRC4 only): false = $8000 switchable / $C000 second-last,
+    /// true = $8000 second-last / $C000 switchable.
+    pub prg_swap: bool,
+    /// $9002 bit 0 (VRC4 only): enables PRG RAM at $6000-$7FFF.
+    pub prg_ram_enable: bool,
+    /// Low 4 bits of each 1 KiB CHR bank ($B000/$B002/.../$E002).
+    pub chr_lo: [u8; 8],
+    /// High 4 (VRC2) or 5 (VRC4) bits of each 1 KiB CHR bank ($B001/$B003/.../$E003).
+    pub chr_hi: [u8; 8],
+    /// $9000 bits 1..0: 0 = Vertical (PPU A10), 1 = Horizontal (PPU A11),
+    /// 2 = SingleLower (VRC4), 3 = SingleUpper (VRC4).
+    pub mirroring: u8,
+    /// VRC2 1-bit microwire latch at $6000-$6FFF when no PRG RAM is present.
+    /// UNPINNED: upper 7 bits on read return 0 here because `Cart::cpu_read`
+    /// returns `Option<u8>` without receiving the CPU data-bus open-bus byte.
+    pub microwire_latch: u8,
+    /// $F000/$F001 (VRC4): 8-bit IRQ reload latch.
+    pub irq_latch: u8,
+    /// VRC4 8-bit up-counter; reloads from `irq_latch` and fires on $FF -> clock.
+    pub irq_counter: u8,
+    /// VRC4 scanline prescaler (1..=341, subtracts 3 per CPU cycle; when <= 3,
+    /// adds 338 and clocks `irq_counter`, yielding the 114, 114, 113 sequence).
+    pub irq_prescaler: u16,
+    /// $F002 bit 2 (M): true = cycle mode, false = scanline prescaler mode.
+    pub irq_mode_cycle: bool,
+    /// $F002 bit 1 (E): true = IRQ counter/prescaler running.
+    pub irq_enabled: bool,
+    /// $F002 bit 0 (A): copied to `irq_enabled` on write to $F003.
+    pub irq_enable_after_ack: bool,
+    pub irq_pending: bool,
+    ghost prg_bank0_ok: { prg_bank0 ≤ 31 },
+    ghost prg_bank1_ok: { prg_bank1 ≤ 31 },
+    ghost mirroring_ok: { mirroring ≤ 3 },
+    ghost microwire_ok: { microwire_latch ≤ 1 },
+    ghost prescaler_ok: { irq_prescaler ≤ 341 },
+}
+
+pub fn select_variant(mapper: u16, nes2: bool, submapper: u8) -> Vrc24Variant
+    ensures sem { result ≡ specs.vrc24_select_variant mapper nes2 submapper }
+{
+    if mapper == 22 {
+        Vrc24Variant::Vrc2a
+    } else if mapper == 21 {
+        if nes2 && submapper == 1 {
+            Vrc24Variant::Vrc4a
+        } else if nes2 && submapper == 2 {
+            Vrc24Variant::Vrc4c
+        } else {
+            Vrc24Variant::M21Compat
+        }
+    } else if mapper == 23 {
+        if nes2 && submapper == 1 {
+            Vrc24Variant::Vrc4f
+        } else if nes2 && submapper == 2 {
+            Vrc24Variant::Vrc4e
+        } else if nes2 && submapper == 3 {
+            Vrc24Variant::Vrc2b
+        } else {
+            Vrc24Variant::M23Compat
+        }
+    } else if nes2 && submapper == 1 {
+        Vrc24Variant::Vrc4b
+    } else if nes2 && submapper == 2 {
+        Vrc24Variant::Vrc4d
+    } else if nes2 && submapper == 3 {
+        Vrc24Variant::Vrc2c
+    } else {
+        Vrc24Variant::M25Compat
+    }
+}
+
+impl Vrc24 {
+    /// UNPINNED: power-on bank and mirroring registers default to 0.
+    /// Plain iNES 1.0 (`!nes2`) defaults `prg_ram_enable = true` so VRC2 games
+    /// emulated under mapper 23/25 submapper 0 can access `$6000-$6FFF`.
+    pub fn new(mapper: u16, nes2: bool, submapper: u8) -> Vrc24
+        ensures sem { result ≡ specs.vrc24_new mapper nes2 submapper }
+    {
+        let variant = select_variant(mapper, nes2, submapper);
+        let prg_ram_enable = !nes2;
+        Vrc24 {
+            variant,
+            prg_bank0: 0,
+            prg_bank1: 0,
+            prg_swap: false,
+            prg_ram_enable,
+            chr_lo: [0; 8],
+            chr_hi: [0; 8],
+            mirroring: 0,
+            microwire_latch: 0,
+            irq_latch: 0,
+            irq_counter: 0,
+            irq_prescaler: PRESCALER_RESET,
+            irq_mode_cycle: false,
+            irq_enabled: false,
+            irq_enable_after_ack: false,
+            irq_pending: false,
+        }
+    }
+
+    fn is_vrc2(&self) -> bool
+        ensures sem { result ≡ specs.vrc24_is_vrc2 self.now.variant }
+    {
+        match self.variant {
+            Vrc24Variant::Vrc2a | Vrc24Variant::Vrc2b | Vrc24Variant::Vrc2c => true,
+            _ => false,
+        }
+    }
+
+    /// Decodes chip register select lines `(A1 << 1) | A0` (0..=3) from CPU `addr`.
+    fn reg_offset(&self, addr: u16) -> u8
+        ensures sem { result ≡ specs.vrc24_reg_offset self.now.variant addr }
+    {
+        let (a0, a1) = match self.variant {
+            Vrc24Variant::Vrc2a | Vrc24Variant::Vrc2c | Vrc24Variant::Vrc4b => {
+                ((addr >> 1) & 1, addr & 1)
+            }
+            Vrc24Variant::Vrc2b | Vrc24Variant::Vrc4f => (addr & 1, (addr >> 1) & 1),
+            Vrc24Variant::Vrc4a => ((addr >> 1) & 1, (addr >> 2) & 1),
+            Vrc24Variant::Vrc4c => ((addr >> 6) & 1, (addr >> 7) & 1),
+            Vrc24Variant::Vrc4d => ((addr >> 3) & 1, (addr >> 2) & 1),
+            Vrc24Variant::Vrc4e => ((addr >> 2) & 1, (addr >> 3) & 1),
+            Vrc24Variant::M21Compat => {
+                (((addr >> 1) | (addr >> 6)) & 1, ((addr >> 2) | (addr >> 7)) & 1)
+            }
+            Vrc24Variant::M23Compat => {
+                ((addr | (addr >> 2)) & 1, ((addr >> 1) | (addr >> 3)) & 1)
+            }
+            Vrc24Variant::M25Compat => {
+                (((addr >> 1) | (addr >> 3)) & 1, (addr | (addr >> 2)) & 1)
+            }
+        };
+        let hi: u8 = if a1 != 0 { 2 } else { 0 };
+        let lo: u8 = if a0 != 0 { 1 } else { 0 };
+        hi | lo
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.vrc24_arrangement self.now }
+    {
+        match self.mirroring {
+            0 => Arrangement::Vertical,
+            1 => Arrangement::Horizontal,
+            2 => Arrangement::SingleLower,
+            _ => Arrangement::SingleUpper,
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.vrc24_irq self.now }
+    {
+        self.irq_pending
+    }
+
+    fn clock_irq_counter(&mut self)
+        ensures sem { self.new ≡ specs.vrc24_clock_irq_counter self.old }
+    {
+        if self.irq_counter == 0xFF {
+            self.irq_counter = self.irq_latch;
+            self.irq_pending = true;
+        } else {
+            self.irq_counter += 1;
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.vrc24_cpu_clock self.old }
+    {
+        if self.is_vrc2() || !self.irq_enabled {
+            return;
+        }
+        if self.irq_mode_cycle {
+            self.clock_irq_counter();
+        } else if self.irq_prescaler <= 3 {
+            self.irq_prescaler += 338;
+            self.clock_irq_counter();
+        } else {
+            self.irq_prescaler -= 3;
+        }
+    }
+
+    fn prg_bank(&self, prg_len: usize, addr: u16) -> usize
+        requires in_range { 32768 ≤ addr }
+        ensures sem { result ≡ specs.vrc24_prg_bank self.now prg_len addr }
+    {
+        let slot = ((addr as usize) - 0x8000) >> 13;
+        let swap = !self.is_vrc2() && self.prg_swap;
+        match slot {
+            0 => {
+                if swap {
+                    second_last_bank(prg_len, PRG_8K)
+                } else {
+                    self.prg_bank0 as usize
+                }
+            }
+            1 => self.prg_bank1 as usize,
+            2 => {
+                if swap {
+                    self.prg_bank0 as usize
+                } else {
+                    second_last_bank(prg_len, PRG_8K)
+                }
+            }
+            _ => last_bank(prg_len, PRG_8K),
+        }
+    }
+
+    fn chr_bank(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.vrc24_chr_bank self.now addr }
+    {
+        let slot = ((addr as usize) >> 10) & 0x07;
+        let lo = (self.chr_lo[slot] & 0x0F) as usize;
+        let hi = (self.chr_hi[slot] & 0x1F) as usize;
+        let raw = hi * 16 + lo;
+        match self.variant {
+            Vrc24Variant::Vrc2a => raw >> 1,
+            _ => raw,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.vrc24_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let bank = self.prg_bank(prg.len(), addr);
+                Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
+            }
+        } else if addr >= 0x6000 {
+            if self.is_vrc2() {
+                if !prg_ram.is_empty() {
+                    read_prg_ram(prg_ram, addr)
+                } else if addr < 0x7000 {
+                    Some(self.microwire_latch)
+                } else {
+                    None
+                }
+            } else if self.prg_ram_enable {
+                read_prg_ram(prg_ram, addr)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn write_chr_reg(&mut self, addr: u16, offset: u8, data: u8)
+        requires in_range { (45056 ≤ addr) × (addr < 61440) }
+        ensures sem { self.new ≡ specs.vrc24_write_chr_reg self.old addr offset «data» }
+    {
+        let base = (((addr - 0xB000) >> 12) as usize) * 2;
+        let slot = base + (if (offset & 0x02) != 0 { 1 } else { 0 });
+        if (offset & 0x01) == 0 {
+            self.chr_lo[slot] = data & 0x0F;
+        } else if self.is_vrc2() {
+            self.chr_hi[slot] = data & 0x0F;
+        } else {
+            self.chr_hi[slot] = data & 0x1F;
+        }
+    }
+
+    fn write_irq_reg(&mut self, offset: u8, data: u8)
+        ensures sem { self.new ≡ specs.vrc24_write_irq_reg self.old offset «data» }
+    {
+        if self.is_vrc2() {
+            return;
+        }
+        match offset {
+            0 => self.irq_latch = (self.irq_latch & 0xF0) | (data & 0x0F),
+            1 => self.irq_latch = (self.irq_latch & 0x0F) | ((data & 0x0F) * 16),
+            2 => {
+                self.irq_pending = false;
+                self.irq_enable_after_ack = (data & 0x01) != 0;
+                self.irq_enabled = (data & 0x02) != 0;
+                self.irq_mode_cycle = (data & 0x04) != 0;
+                if self.irq_enabled {
+                    self.irq_counter = self.irq_latch;
+                    self.irq_prescaler = PRESCALER_RESET;
+                }
+            }
+            _ => {
+                self.irq_pending = false;
+                self.irq_enabled = self.irq_enable_after_ack;
+            }
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.vrc24_cpu_write_board self.old prg_ram.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.vrc24_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            let offset = self.reg_offset(addr);
+            if addr < 0x9000 {
+                self.prg_bank0 = data & 0x1F;
+            } else if addr < 0xA000 {
+                if self.is_vrc2() {
+                    self.mirroring = data & 0x01;
+                } else if offset < 2 {
+                    self.mirroring = data & 0x03;
+                } else if offset == 2 {
+                    self.prg_ram_enable = (data & 0x01) != 0;
+                    self.prg_swap = (data & 0x02) != 0;
+                }
+            } else if addr < 0xB000 {
+                self.prg_bank1 = data & 0x1F;
+            } else if addr < 0xF000 {
+                self.write_chr_reg(addr, offset, data);
+            } else {
+                self.write_irq_reg(offset, data);
+            }
+        } else if addr >= 0x6000 {
+            if self.is_vrc2() {
+                if !prg_ram.is_empty() {
+                    write_prg_ram(prg_ram, addr, data);
+                } else if addr < 0x7000 {
+                    self.microwire_latch = data & 0x01;
+                }
+            } else if self.prg_ram_enable {
+                write_prg_ram(prg_ram, addr, data);
+            }
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.vrc24_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_1K, self.chr_bank(addr), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.vrc24_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, CHR_1K, self.chr_bank(addr), addr, data);
+    }
+}
