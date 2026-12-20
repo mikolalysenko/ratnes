@@ -1,0 +1,929 @@
+-- Reusable arithmetic, bitwise, flag, and 6502 RAM-preservation lemmas for
+-- `crates/lift/src/pot.rt` and `crates/lift/src/cert_v2.rt`.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, OAdc, OAnd, OAsl, OBeq, OBit, OBmi, OBne, OBpl, OBrk, OBcc,
+    OBcs, OBvc, OBvs, OClc, OCld, OCli, OClv, OCmp, OCpx, OCpy, ODec, ODex,
+    ODey, OEor, OInc, OInx, OIny, OJmp, OJsr, OLda, OLdx, OLdy, OLsr, ONop,
+    OOra, OPha, OPhp, OPla, OPlp, ORol, ORor, ORti, ORts, OSbc, OSec, OSed,
+    OSei, OSta, OStx, OSty, OTax, OTay, OTsx, OTxa, OTxs, OTya, Op, Regs,
+    abs_addr, abx_addr, aby_addr, apply_read, apply_rmw, branch_tag,
+    branch_target, is_rmw, is_store, mode_tag, op_tag, stack_addr, store_byte,
+    u16_of, wrap16_add, zp_addr
+from Rattle.cpu.specs.Ops use
+    FLAG_C, FLAG_N, FLAG_V, FLAG_Z,
+    adc_carry, adc_p, branch_cond, cmp_p, flag_bit, flag_c, flag_z, is_zero,
+    sbc_carry, sbc_p, set_nz_p, with_flag
+from Rattle.lift.crate.proofs.AbsProofs use
+    apply_ram_writes_irq_eq_nmi, get_elem_push_cases
+from Rattle.lift.crate.proofs.OpsProofs use branch_cond_op_tag_eq, op_of_tag_id
+from Rattle.lift.specs.Cert use ListPrefix, byte_in_abs
+from Rattle.lift.specs.Interp use apply_read_tag, apply_rmw_tag, no_zpy_rmw
+from Rattle.lift.specs.Machine use
+    LState, Pads, TraceAcc, apply_bus_op, apply_ram_writes, apply_trace,
+    cpu_exec_instr_regs, cpu_trace_instr, cpu_trace_irq, cpu_trace_nmi,
+    finish_instr_state, is_ram_addr
+from Rattle.lift.specs.Pot use
+    NodeV2Matches, NodeV2Satisfies, PotValid, WordTrackMatches,
+    member_pot_spec, pot_eval_spec, word_val
+from Rattle.lift.types use
+    cert-Certificate as RtCert,
+    pot-ExecNodeV2 as RtExecNodeV2,
+    pot-PotRec as RtPotRec,
+    pot-WordTrack as RtWordTrack
+from RattleGenerated.Prelude use ◌≢◌, ◌⊎◌
+from native.Bits use
+    bit_and-le_left, bit_not, bit_not_of_lt, digit_laws, eq_of_test_bit-eq,
+    le-bit_or_left, test_bit, test_bit-bit_and, test_bit-bit_or,
+    test_bit_def, test_bit_of_lt-two-pow
+from native.Bool use eqb, leb, ltb
+from native.List use
+    get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from native.Nat use add-mul-div_right, div-mul-le_self, le-div_iff_mul-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- Division monotonicity & affine potential inequalities
+-- ============================================================================
+
+pub div_mono : (a b d : ℕ) → 0 < d → a ≤ b → a / d ≤ b / d
+div_mono a b d hd hab =
+  (le-div_iff_mul-le hd).1 (omega (div-mul-le_self a d, hab))
+
+pub div_le_add_mul : (a b k d : ℕ) → 0 < d → a ≤ b + k * d → a / d ≤ b / d + k
+div_le_add_mul a b k d hd hle =
+  let h1 : a / d ≤ (b + k * d) / d = div_mono a (b + k * d) d hd hle in
+  let h2 : (b + k * d) / d ≡ b / d + k = add-mul-div_right b k hd in
+  omega (h1, h2)
+
+pub pot_eval_up_mono :
+  (base_h : ℕ) (p : RtPotRec) (w1 w2 : ℕ)
+  → PotValid p → p.pot_dir ≡ 1 → w1 ≤ w2
+  → pot_eval_spec base_h p w2 ≤ pot_eval_spec base_h p w1
+pot_eval_up_mono base_h p w1 w2 hval hdir hle =
+  let hd : 0 < p.pot_div = elim hval [
+    | inl h0 ↦ absurd (omega (h0.0, hdir))
+    | inr h1 ↦ h1.1
+  ] in
+  let hdiv : (p.pot_limit - w2) / p.pot_div ≤ (p.pot_limit - w1) / p.pot_div =
+    div_mono (p.pot_limit - w2) (p.pot_limit - w1) p.pot_div hd (omega hle) in
+  grind_qf (hdir, hdiv)
+
+pub pot_eval_down_mono :
+  (base_h : ℕ) (p : RtPotRec) (w1 w2 : ℕ)
+  → PotValid p → p.pot_dir ≡ 2 → w1 ≤ w2
+  → pot_eval_spec base_h p w1 ≤ pot_eval_spec base_h p w2
+pot_eval_down_mono base_h p w1 w2 hval hdir hle =
+  let hd : 0 < p.pot_div = elim hval [
+    | inl h0 ↦ absurd (omega (h0.0, hdir))
+    | inr h1 ↦ h1.1
+  ] in
+  let hdiv : (w1 - p.pot_limit) / p.pot_div ≤ (w2 - p.pot_limit) / p.pot_div =
+    div_mono (w1 - p.pot_limit) (w2 - p.pot_limit) p.pot_div hd (omega hle) in
+  grind_qf (hdir, hdiv)
+
+pub pot_up_relational :
+  (hs ht cost lm lt d db w0 w1 : ℕ)
+  → 0 < d
+  → w1 + 65536 ≡ w0 + db
+  → hs ≤ ht + cost
+  → lm + db ≤ lt + 65536 + (ht + cost - hs) * d
+  → hs + (lm - w0) / d ≤ ht + (lt - w1) / d + cost
+pot_up_relational hs ht cost lm lt d db w0 w1 hd hw hbase hrel =
+  let k : ℕ = ht + cost - hs in
+  let hnum : lm - w0 ≤ (lt - w1) + k * d = omega (hw, hrel) in
+  let hdiv : (lm - w0) / d ≤ (lt - w1) / d + k = div_le_add_mul (lm - w0) (lt - w1) k d hd hnum in
+  omega (hbase, hdiv)
+
+pub pot_down_relational :
+  (hs ht cost lm lt d db w0 w1 : ℕ)
+  → 0 < d
+  → w1 + 65536 ≡ w0 + db
+  → hs ≤ ht + cost
+  → lt + 65536 ≤ lm + db + (ht + cost - hs) * d
+  → hs + (w0 - lm) / d ≤ ht + (w1 - lt) / d + cost
+pot_down_relational hs ht cost lm lt d db w0 w1 hd hw hbase hrel =
+  let k : ℕ = ht + cost - hs in
+  let hnum : w0 - lm ≤ (w1 - lt) + k * d = omega (hw, hrel) in
+  let hdiv : (w0 - lm) / d ≤ (w1 - lt) / d + k = div_le_add_mul (w0 - lm) (w1 - lt) k d hd hnum in
+  omega (hbase, hdiv)
+
+-- ============================================================================
+-- Bit-mask byte range bounds (`val <= b <= val | (255 - mask)`)
+-- ============================================================================
+
+pub byte_in_abs_ge : (b v m : ℕ) → bit_and b m ≡ v → v ≤ b
+byte_in_abs_ge b v m h = omega (sym h, bit_and-le_left b m)
+
+pub bit_or_and_not_eq : (b m : ℕ) → b < 256 → m < 256 → bit_or (bit_and b m) (255 - m) ≡ bit_or b (255 - m)
+bit_or_and_not_eq b m hb hm =
+  let hnot : bit_not 8 m ≡ 255 - m = bit_not_of_lt 8 m hm in
+  subst (λ x. bit_or (bit_and b m) x ≡ bit_or b x) hnot
+    (eq_of_test_bit-eq _ _ (λ i.
+      elim (ltb i 8) as (λ c. ltb i 8 ≡ c → test_bit (bit_or (bit_and b m) (bit_not 8 m)) i ≡ test_bit (bit_or b (bit_not 8 m)) i) [
+        | true ↦ λ hlt. simp digit_laws (grind_qf hlt)
+        | false ↦ λ hge.
+            let htb : test_bit b i ≡ false = test_bit_of_lt-two-pow 8 b i hb (grind_qf hge) in
+            simp digit_laws (grind_qf (hge, htb))
+      ] refl))
+
+pub byte_in_abs_le : (b v m : ℕ) → b < 256 → m < 256 → bit_and b m ≡ v → b ≤ bit_or v (255 - m)
+byte_in_abs_le b v m hb hm h =
+  let heq : bit_or v (255 - m) ≡ bit_or b (255 - m) =
+    ap (λ x. bit_or x (255 - m)) (sym h) ∙ bit_or_and_not_eq b m hb hm in
+  omega (heq, le-bit_or_left b (255 - m))
+
+-- ============================================================================
+-- Flag C and Z extraction lemmas
+-- ============================================================================
+
+test_bit_with_flag :
+  (p f k : ℕ) (on : Bool)
+  → f < 256 → k < 8
+  → test_bit (with_flag p f on) k
+    ≡ cond (test_bit f k) on (test_bit p k)
+test_bit_with_flag p f k on hf hk =
+  let hnot : bit_not 8 f ≡ 255 - f = bit_not_of_lt 8 f hf in
+  elim on as (λ b. test_bit (with_flag p f b) k ≡ cond (test_bit f k) b (test_bit p k)) [
+    | true ↦ test_bit-bit_or p f k ∙ grind_qf
+    | false ↦
+        ap (λ x. test_bit (bit_and p x) k) (sym hnot)
+        ∙ (simp digit_laws (grind_qf hk))
+  ]
+
+pub flag_c_eq_tb0 : (p : ℕ) → flag_c p ≡ test_bit p 0
+flag_c_eq_tb0 p = sym (test_bit_def p 0)
+
+pub flag_z_eq_tb1 : (p : ℕ) → flag_z p ≡ test_bit p 1
+flag_z_eq_tb1 p = sym (test_bit_def p 1)
+
+pub flag_c_with_flag :
+  (p f : ℕ) (on : Bool) → f < 256
+  → flag_c (with_flag p f on) ≡ cond (test_bit f 0) on (flag_c p)
+flag_c_with_flag p f on hf =
+  flag_c_eq_tb0 _ ∙ test_bit_with_flag p f 0 on hf omega ∙ ap (λ x. cond (test_bit f 0) on x) (sym (flag_c_eq_tb0 p))
+
+pub flag_z_with_flag :
+  (p f : ℕ) (on : Bool) → f < 256
+  → flag_z (with_flag p f on) ≡ cond (test_bit f 1) on (flag_z p)
+flag_z_with_flag p f on hf =
+  flag_z_eq_tb1 _ ∙ test_bit_with_flag p f 1 on hf omega ∙ ap (λ x. cond (test_bit f 1) on x) (sym (flag_z_eq_tb1 p))
+
+pub flag_c_set_nz_p : (p v : ℕ) → flag_c (set_nz_p p v) ≡ flag_c p
+unfolding test_bit
+flag_c_set_nz_p p v =
+  flag_c_with_flag (with_flag p FLAG_Z (is_zero v)) FLAG_N _ omega
+  ∙ flag_c_with_flag p FLAG_Z _ omega
+
+pub flag_z_set_nz_p : (p v : ℕ) → flag_z (set_nz_p p v) ≡ is_zero v
+unfolding test_bit
+flag_z_set_nz_p p v =
+  flag_z_with_flag (with_flag p FLAG_Z (is_zero v)) FLAG_N _ omega
+  ∙ flag_z_with_flag p FLAG_Z (is_zero v) omega
+
+pub flag_c_adc_p : (p a m : ℕ) (c : Bool) → flag_c (adc_p p a m c) ≡ adc_carry a m c
+unfolding test_bit
+flag_c_adc_p p a m c =
+  flag_c_set_nz_p _ _
+  ∙ flag_c_with_flag (with_flag p FLAG_C (adc_carry a m c)) FLAG_V _ omega
+  ∙ flag_c_with_flag p FLAG_C (adc_carry a m c) omega
+
+pub flag_c_sbc_p : (p a m : ℕ) (c : Bool) → flag_c (sbc_p p a m c) ≡ sbc_carry a m c
+unfolding test_bit
+flag_c_sbc_p p a m c =
+  flag_c_set_nz_p _ _
+  ∙ flag_c_with_flag (with_flag p FLAG_C (sbc_carry a m c)) FLAG_V _ omega
+  ∙ flag_c_with_flag p FLAG_C (sbc_carry a m c) omega
+
+pub flag_c_cmp_p : (p r m : ℕ) → flag_c (cmp_p p r m) ≡ leb m r
+unfolding test_bit
+flag_c_cmp_p p r m =
+  flag_c_set_nz_p _ _ ∙ flag_c_with_flag p FLAG_C (leb m r) omega
+
+pub flag_z_cmp_p : (p r m : ℕ) → r < 256 → m < 256 → flag_z (cmp_p p r m) ≡ eqb r m
+flag_z_cmp_p p r m hr hm =
+  flag_z_set_nz_p _ ((r + 256 - m % 256) % 256) ∙ grind_qf (hr, hm)
+
+-- ============================================================================
+-- Bus-trace RAM preservation lemmas
+-- ============================================================================
+
+pub apply_trace_read_ram :
+  (pads : Pads) (acc : TraceAcc) (addr : ℕ) (rest : List BusOp)
+  → (apply_trace pads acc (Read addr ∷ rest)).ram ≡ (apply_trace pads (apply_bus_op pads acc (Read addr)) rest).ram
+apply_trace_read_ram _ _ _ _ = refl
+
+pub apply_trace_nil_ram : (pads : Pads) (acc : TraceAcc) → (apply_trace pads acc []).ram ≡ acc.ram
+apply_trace_nil_ram _ _ = refl
+
+pub apply_trace_preserves_addr :
+  (pads : Pads) (acc : TraceAcc) (ops : List BusOp) (a : ℕ)
+  → a < 2048 → length acc.ram ≡ 2048
+  → ((w : ℕ) (v : ℕ) → (i : ℕ) → get_elem? ops i ≡ some (Write w v)
+     → (8192 ≤ w) ⊎ (w % 2048 ≢ a))
+  → get_or (apply_trace pads acc ops).ram a 0 ≡ get_or acc.ram a 0
+apply_trace_preserves_addr _ _ [] _ _ _ _ = refl
+apply_trace_preserves_addr pads acc (Read addr ∷ rest) a ha hlen hnow =
+  apply_trace_preserves_addr pads (apply_bus_op pads acc (Read addr)) rest a ha hlen
+    (λ w v i hi. hnow w v (suc i) hi)
+apply_trace_preserves_addr pads acc (Write w v ∷ rest) a ha hlen hnow =
+  let h0 : (8192 ≤ w) ⊎ (w % 2048 ≢ a) = hnow w v 0 refl in
+  let hlen1 : length (apply_bus_op pads acc (Write w v)).ram ≡ 2048 =
+    elim (is_ram_addr w) as (λ b. length (cond b (set acc.ram (w % 2048) (v % 256)) acc.ram) ≡ 2048) [
+      | true ↦ length-set acc.ram (w % 2048) (v % 256) ∙ hlen
+      | false ↦ hlen
+    ] in
+  let hget1 : get_or (apply_bus_op pads acc (Write w v)).ram a 0 ≡ get_or acc.ram a 0 =
+    elim (is_ram_addr w) as (λ b. is_ram_addr w ≡ b → get_or (cond b (set acc.ram (w % 2048) (v % 256)) acc.ram) a 0 ≡ get_or acc.ram a 0) [
+      | true ↦ λ hram.
+          elim h0 [
+            | inl hge ↦ absurd (grind_qf (hram, hge))
+            | inr hne ↦ get_or-set-ne acc.ram (w % 2048) a (v % 256) 0 hne
+          ]
+      | false ↦ λ _. refl
+    ] refl in
+  apply_trace_preserves_addr pads (apply_bus_op pads acc (Write w v)) rest a ha hlen1
+    (λ w2 v2 i hi. hnow w2 v2 (suc i) hi) ∙ hget1
+
+pub apply_ram_writes_preserves_addr :
+  (ram : List ℕ) (ops : List BusOp) (a : ℕ)
+  → a < 2048
+  → ((w : ℕ) (v : ℕ) → (i : ℕ) → get_elem? ops i ≡ some (Write w v)
+     → (8192 ≤ w) ⊎ (w % 2048 ≢ a))
+  → get_or (apply_ram_writes ram ops) a 0 ≡ get_or ram a 0
+apply_ram_writes_preserves_addr _ [] _ _ _ = refl
+apply_ram_writes_preserves_addr ram (Read addr ∷ rest) a ha hnow =
+  apply_ram_writes_preserves_addr ram rest a ha (λ w v i hi. hnow w v (suc i) hi)
+apply_ram_writes_preserves_addr ram (Write w v ∷ rest) a ha hnow =
+  let h0 : (8192 ≤ w) ⊎ (w % 2048 ≢ a) = hnow w v 0 refl in
+  let ram1 = cond (is_ram_addr w) (set ram (w % 2048) (v % 256)) ram in
+  let hget1 : get_or ram1 a 0 ≡ get_or ram a 0 =
+    elim (is_ram_addr w) as (λ b. is_ram_addr w ≡ b → get_or (cond b (set ram (w % 2048) (v % 256)) ram) a 0 ≡ get_or ram a 0) [
+      | true ↦ λ hram.
+          elim h0 [
+            | inl hge ↦ absurd (grind_qf (hram, hge))
+            | inr hne ↦ get_or-set-ne ram (w % 2048) a (v % 256) 0 hne
+          ]
+      | false ↦ λ _. refl
+    ] refl in
+  apply_ram_writes_preserves_addr ram1 rest a ha (λ w2 v2 i hi. hnow w2 v2 (suc i) hi) ∙ hget1
+
+pub apply_ram_writes_nmi_non_stack :
+  (ram : List ℕ) (r : Regs) (a : ℕ)
+  → a < 2048 → ((a < 256) ⊎ (512 ≤ a))
+  → get_or (apply_ram_writes ram (cpu_trace_nmi r)) a 0 ≡ get_or ram a 0
+apply_ram_writes_nmi_non_stack ram r a ha hns =
+  apply_ram_writes_preserves_addr ram (cpu_trace_nmi r) a ha (λ w v i hi.
+    elim i as (λ k. get_elem? (cpu_trace_nmi r) k ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+      | zero ↦ λ h. absurd (grind_qf h)
+      | suc i1 ↦ elim i1 as (λ k. get_elem? (cpu_trace_nmi r) (suc k) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+          | zero ↦ λ h. absurd (grind_qf h)
+          | suc i2 ↦ elim i2 as (λ k. get_elem? (cpu_trace_nmi r) (suc (suc k)) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+              | zero ↦ λ h. inr (grind_qf (h, hns))
+              | suc i3 ↦ elim i3 as (λ k. get_elem? (cpu_trace_nmi r) (suc (suc (suc k))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                  | zero ↦ λ h. inr (grind_qf (h, hns))
+                  | suc i4 ↦ elim i4 as (λ k. get_elem? (cpu_trace_nmi r) (suc (suc (suc (suc k)))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                      | zero ↦ λ h. inr (grind_qf (h, hns))
+                      | suc i5 ↦ elim i5 as (λ k. get_elem? (cpu_trace_nmi r) (suc (suc (suc (suc (suc k))))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                          | zero ↦ λ h. absurd (grind_qf h)
+                          | suc i6 ↦ elim i6 as (λ k. get_elem? (cpu_trace_nmi r) (suc (suc (suc (suc (suc (suc k)))))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                              | zero ↦ λ h. absurd (grind_qf h)
+                              | suc _ ↦ λ h. absurd (grind_qf h)
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ] hi)
+
+pub apply_ram_writes_irq_non_stack :
+  (ram : List ℕ) (r : Regs) (a : ℕ)
+  → a < 2048 → ((a < 256) ⊎ (512 ≤ a))
+  → get_or (apply_ram_writes ram (cpu_trace_irq r)) a 0 ≡ get_or ram a 0
+apply_ram_writes_irq_non_stack ram r a ha hns =
+  ap (λ x. get_or x a 0) (apply_ram_writes_irq_eq_nmi ram r)
+  ∙ apply_ram_writes_nmi_non_stack ram r a ha hns
+
+-- ============================================================================
+-- 6502 instruction RAM preservation & direct-write lemmas
+-- ============================================================================
+
+apply_trace_read_tail :
+  (pads : Pads) (acc : TraceAcc) (op : Op) (eff : ℕ) (m : Mem) (r : Regs)
+  → is_store op ≡ false → is_rmw op ≡ false
+  → (apply_trace pads acc (cond (is_store op) (Write eff (store_byte r op) ∷ [])
+      (cond (is_rmw op) (Read eff ∷ Write eff (m eff) ∷ Write eff (apply_rmw r op (m eff)).1 ∷ [])
+        (Read eff ∷ [])))).ram ≡ acc.ram
+apply_trace_read_tail pads acc op eff m r hns hnr =
+  elim (is_store op) as (λ b. is_store op ≡ b → (apply_trace pads acc (cond b (Write eff (store_byte r op) ∷ [])
+      (cond (is_rmw op) (Read eff ∷ Write eff (m eff) ∷ Write eff (apply_rmw r op (m eff)).1 ∷ [])
+        (Read eff ∷ [])))).ram ≡ acc.ram) [
+    | true ↦ λ ht. absurd (grind_qf (ht, hns))
+    | false ↦ λ _.
+        elim (is_rmw op) as (λ b2. is_rmw op ≡ b2 → (apply_trace pads acc
+            (cond b2 (Read eff ∷ Write eff (m eff) ∷ Write eff (apply_rmw r op (m eff)).1 ∷ [])
+              (Read eff ∷ []))).ram ≡ acc.ram) [
+          | true ↦ λ ht2. absurd (grind_qf (ht2, hnr))
+          | false ↦ λ _. refl
+        ] refl
+  ] refl
+
+apply_trace_opt_dummy_read_tail :
+  (pads : Pads) (acc : TraceAcc) (op : Op) (unfixed eff : ℕ) (m : Mem) (r : Regs) (d : Bool)
+  → is_store op ≡ false → is_rmw op ≡ false
+  → (apply_trace pads acc (cond d
+      (Read unfixed ∷ cond (is_store op) (Write eff (store_byte r op) ∷ [])
+        (cond (is_rmw op) (Read eff ∷ Write eff (m eff) ∷ Write eff (apply_rmw r op (m eff)).1 ∷ [])
+          (Read eff ∷ [])))
+      (cond (is_store op) (Write eff (store_byte r op) ∷ [])
+        (cond (is_rmw op) (Read eff ∷ Write eff (m eff) ∷ Write eff (apply_rmw r op (m eff)).1 ∷ [])
+          (Read eff ∷ []))))).ram ≡ acc.ram
+apply_trace_opt_dummy_read_tail pads acc op unfixed eff m r true hns hnr =
+  apply_trace_read_tail pads (apply_bus_op pads acc (Read unfixed)) op eff m r hns hnr
+apply_trace_opt_dummy_read_tail pads acc op _ eff m r false hns hnr =
+  apply_trace_read_tail pads acc op eff m r hns hnr
+
+pub read_only_mode_preserves_ram :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (ds0 ds1 : ℕ)
+  → ((mode_tag instr.mode instr.op ≡ 0) ⊎ (mode_tag instr.mode instr.op ≡ 1)
+     ⊎ (mode_tag instr.mode instr.op ≡ 2) ⊎ (mode_tag instr.mode instr.op ≡ 5)
+     ⊎ (mode_tag instr.mode instr.op ≡ 8) ⊎ (mode_tag instr.mode instr.op ≡ 10)
+     ⊎ (mode_tag instr.mode instr.op ≡ 13) ⊎ (mode_tag instr.mode instr.op ≡ 16)
+     ⊎ (mode_tag instr.mode instr.op ≡ 19) ⊎ (mode_tag instr.mode instr.op ≡ 22)
+     ⊎ (mode_tag instr.mode instr.op ≡ 25) ⊎ (mode_tag instr.mode instr.op ≡ 26)
+     ⊎ (mode_tag instr.mode instr.op ≡ 27) ⊎ (mode_tag instr.mode instr.op ≡ 29)
+     ⊎ (mode_tag instr.mode instr.op ≡ 30) ⊎ (mode_tag instr.mode instr.op ≡ 32))
+  → no_zpy_rmw instr
+  → (finish_instr_state st pads m instr ds0 ds1).ram ≡ st.ram
+read_only_mode_preserves_ram st pads m instr ds0 ds1 hmode hnz =
+  let acc0 : TraceAcc = record {
+    ram = st.ram; nmi_enabled = st.nmi_enabled; vblank = st.vblank;
+    nmi_pending = st.nmi_pending; ports = st.ports; dmc_active = st.dmc_active;
+    prev_oe = 0; has_oam_dma = false;
+  } in
+  elim instr.mode as (λ md.
+    ((mode_tag md instr.op ≡ 0) ⊎ (mode_tag md instr.op ≡ 1)
+     ⊎ (mode_tag md instr.op ≡ 2) ⊎ (mode_tag md instr.op ≡ 5)
+     ⊎ (mode_tag md instr.op ≡ 8) ⊎ (mode_tag md instr.op ≡ 10)
+     ⊎ (mode_tag md instr.op ≡ 13) ⊎ (mode_tag md instr.op ≡ 16)
+     ⊎ (mode_tag md instr.op ≡ 19) ⊎ (mode_tag md instr.op ≡ 22)
+     ⊎ (mode_tag md instr.op ≡ 25) ⊎ (mode_tag md instr.op ≡ 26)
+     ⊎ (mode_tag md instr.op ≡ 27) ⊎ (mode_tag md instr.op ≡ 29)
+     ⊎ (mode_tag md instr.op ≡ 30) ⊎ (mode_tag md instr.op ≡ 32))
+    → no_zpy_rmw (record { op = instr.op; mode = md; })
+    → (apply_trace pads acc0 (cpu_trace_instr st.regs m (record { op = instr.op; mode = md; }))).ram ≡ st.ram) [
+    | MImp ↦ λ _ _. refl
+    | MAcc ↦ λ _ _. refl
+    | MImm ↦ λ _ _. refl
+    | MZp ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        apply_trace_read_tail pads _ instr.op _ m st.regs hns hnr
+    | MZpx ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        apply_trace_read_tail pads _ instr.op _ m st.regs hns hnr
+    | MZpy ↦ λ hm hnz1.
+        let hns : is_store instr.op ≡ false = grind_qf (hm, hnz1) in
+        let hnr : is_rmw instr.op ≡ false = grind_qf (hm, hnz1) in
+        apply_trace_read_tail pads _ instr.op _ m st.regs hns hnr
+    | MAbs ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        apply_trace_read_tail pads _ instr.op _ m st.regs hns hnr
+    | MAbx ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        apply_trace_opt_dummy_read_tail pads _ instr.op _ _ m st.regs _ hns hnr
+    | MAby ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        apply_trace_opt_dummy_read_tail pads _ instr.op _ _ m st.regs _ hns hnr
+    | MIzx ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        apply_trace_read_tail pads _ instr.op _ m st.regs hns hnr
+    | MIzy ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        apply_trace_opt_dummy_read_tail pads _ instr.op _ _ m st.regs _ hns hnr
+    | MRel ↦ λ _ _. grind_qf
+    | MJmpAbs ↦ λ _ _. refl
+    | MJmpInd ↦ λ _ _. refl
+    | MJsr ↦ λ hm _. absurd (grind_qf hm)
+    | MRts ↦ λ _ _. refl
+    | MRti ↦ λ _ _. refl
+    | MPush ↦ λ hm _. absurd (grind_qf hm)
+    | MPull ↦ λ _ _. refl
+    | MBrk ↦ λ hm _. absurd (grind_qf hm)
+  ] hmode hnz
+
+pub stack_mode_preserves_non_stack_ram :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (ds0 ds1 a : ℕ)
+  → ((mode_tag instr.mode instr.op ≡ 28) ⊎ (mode_tag instr.mode instr.op ≡ 31)
+     ⊎ (mode_tag instr.mode instr.op ≡ 33))
+  → a < 2048 → length st.ram ≡ 2048 → ((a < 256) ⊎ (512 ≤ a))
+  → get_or (finish_instr_state st pads m instr ds0 ds1).ram a 0 ≡ get_or st.ram a 0
+stack_mode_preserves_non_stack_ram st pads m instr ds0 ds1 a hmode ha hlen hns =
+  let acc0 : TraceAcc = record {
+    ram = st.ram; nmi_enabled = st.nmi_enabled; vblank = st.vblank;
+    nmi_pending = st.nmi_pending; ports = st.ports; dmc_active = st.dmc_active;
+    prev_oe = 0; has_oam_dma = false;
+  } in
+  elim instr.mode as (λ md.
+    ((mode_tag md instr.op ≡ 28) ⊎ (mode_tag md instr.op ≡ 31) ⊎ (mode_tag md instr.op ≡ 33))
+    → get_or (apply_trace pads acc0 (cpu_trace_instr st.regs m (record { op = instr.op; mode = md; }))).ram a 0 ≡ get_or st.ram a 0) [
+    | MJsr ↦ λ _.
+        apply_trace_preserves_addr pads acc0 (cpu_trace_instr st.regs m (record { op = instr.op; mode = MJsr; })) a ha hlen (λ w v i hi.
+          elim i as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MJsr; })) k ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+            | zero ↦ λ h. absurd (grind_qf h)
+            | suc i1 ↦ elim i1 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MJsr; })) (suc k) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                | zero ↦ λ h. absurd (grind_qf h)
+                | suc i2 ↦ elim i2 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MJsr; })) (suc (suc k)) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                    | zero ↦ λ h. absurd (grind_qf h)
+                    | suc i3 ↦ elim i3 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MJsr; })) (suc (suc (suc k))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                        | zero ↦ λ h. inr (grind_qf (h, hns))
+                        | suc i4 ↦ elim i4 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MJsr; })) (suc (suc (suc (suc k)))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                            | zero ↦ λ h. inr (grind_qf (h, hns))
+                            | suc i5 ↦ elim i5 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MJsr; })) (suc (suc (suc (suc (suc k))))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                                | zero ↦ λ h. absurd (grind_qf h)
+                                | suc _ ↦ λ h. absurd (grind_qf h)
+                              ]
+                          ]
+                      ]
+                  ]
+              ]
+          ] hi)
+    | MPush ↦ λ _.
+        apply_trace_preserves_addr pads acc0 (cpu_trace_instr st.regs m (record { op = instr.op; mode = MPush; })) a ha hlen (λ w v i hi.
+          elim i as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MPush; })) k ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+            | zero ↦ λ h. absurd (grind_qf h)
+            | suc i1 ↦ elim i1 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MPush; })) (suc k) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                | zero ↦ λ h. absurd (grind_qf h)
+                | suc i2 ↦ elim i2 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MPush; })) (suc (suc k)) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                    | zero ↦ λ h. inr (grind_qf (h, hns))
+                    | suc _ ↦ λ h. absurd (grind_qf h)
+                  ]
+              ]
+          ] hi)
+    | MBrk ↦ λ _.
+        apply_trace_preserves_addr pads acc0 (cpu_trace_instr st.regs m (record { op = instr.op; mode = MBrk; })) a ha hlen (λ w v i hi.
+          elim i as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MBrk; })) k ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+            | zero ↦ λ h. absurd (grind_qf h)
+            | suc i1 ↦ elim i1 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MBrk; })) (suc k) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                | zero ↦ λ h. absurd (grind_qf h)
+                | suc i2 ↦ elim i2 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MBrk; })) (suc (suc k)) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                    | zero ↦ λ h. inr (grind_qf (h, hns))
+                    | suc i3 ↦ elim i3 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MBrk; })) (suc (suc (suc k))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                        | zero ↦ λ h. inr (grind_qf (h, hns))
+                        | suc i4 ↦ elim i4 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MBrk; })) (suc (suc (suc (suc k)))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                            | zero ↦ λ h. inr (grind_qf (h, hns))
+                            | suc i5 ↦ elim i5 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MBrk; })) (suc (suc (suc (suc (suc k))))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                                | zero ↦ λ h. absurd (grind_qf h)
+                                | suc i6 ↦ elim i6 as (λ k. get_elem? (cpu_trace_instr st.regs m (record { op = instr.op; mode = MBrk; })) (suc (suc (suc (suc (suc (suc k)))))) ≡ some (Write w v) → (8192 ≤ w) ⊎ (w % 2048 ≢ a)) [
+                                    | zero ↦ λ h. absurd (grind_qf h)
+                                    | suc _ ↦ λ h. absurd (grind_qf h)
+                                  ]
+                              ]
+                          ]
+                      ]
+                  ]
+              ]
+          ] hi)
+    | MImp ↦ λ hm. absurd (grind_qf hm)
+    | MAcc ↦ λ hm. absurd (grind_qf hm)
+    | MImm ↦ λ hm. absurd (grind_qf hm)
+    | MZp ↦ λ hm. absurd (grind_qf hm)
+    | MZpx ↦ λ hm. absurd (grind_qf hm)
+    | MZpy ↦ λ hm. absurd (grind_qf hm)
+    | MAbs ↦ λ hm. absurd (grind_qf hm)
+    | MAbx ↦ λ hm. absurd (grind_qf hm)
+    | MAby ↦ λ hm. absurd (grind_qf hm)
+    | MIzx ↦ λ hm. absurd (grind_qf hm)
+    | MIzy ↦ λ hm. absurd (grind_qf hm)
+    | MRel ↦ λ hm. absurd (grind_qf hm)
+    | MJmpAbs ↦ λ hm. absurd (grind_qf hm)
+    | MJmpInd ↦ λ hm. absurd (grind_qf hm)
+    | MRts ↦ λ hm. absurd (grind_qf hm)
+    | MRti ↦ λ hm. absurd (grind_qf hm)
+    | MPull ↦ λ hm. absurd (grind_qf hm)
+  ] hmode
+
+-- ============================================================================
+-- Monotonicity of `NodeV2Satisfies` under worklist prefix extension
+-- ============================================================================
+
+pub node_v2_satisfies_prefix :
+  (prg : List ℕ) (cert : RtCert) (pots : List RtPotRec)
+  (h_base : ℕ) (p_src : RtPotRec)
+  (old new : List RtExecNodeV2) (u : RtExecNodeV2)
+  → ((i : ℕ) (x : RtExecNodeV2) → get_elem? old i ≡ some x → get_elem? new i ≡ some x)
+  → NodeV2Satisfies prg cert pots h_base p_src old u
+  → NodeV2Satisfies prg cert pots h_base p_src new u
+node_v2_satisfies_prefix prg cert pots h_base p_src old new u hpref hsat w0 started st cost hm =
+  let (hsafe, hdmc, hgoal, hstep) = hsat w0 started st cost hm in
+  ( hsafe
+  , hdmc
+  , hgoal
+  , λ ev st' hst.
+      elim (hstep ev st' hst) [
+        | inl hdead ↦ inl hdead
+        | inr hr ↦ elim hr [
+            | inl (j, v, hv, hmv) ↦ inr (inl (j, v, hpref j v hv, hmv))
+            | inr hmem ↦ inr (inr hmem)
+          ]
+      ]
+  )
+
+-- ============================================================================
+-- `WordTrackMatches` extensionality & 6502 instruction effect helpers
+-- ============================================================================
+
+pub wt_matches_ext :
+  (wt : RtWordTrack) (w0 : ℕ) (st1 st2 : LState)
+  → (wt.active ≡ true → get_or st2.ram wt.w_lo 0 ≡ get_or st1.ram wt.w_lo 0)
+  → (wt.active ≡ true → wt.w_hi ≢ 65535 → get_or st2.ram wt.w_hi 0 ≡ get_or st1.ram wt.w_hi 0)
+  → st2.regs.a ≡ st1.regs.a
+  → st2.regs.p ≡ st1.regs.p
+  → WordTrackMatches wt w0 st1
+  → WordTrackMatches wt w0 st2
+wt_matches_ext wt w0 st1 st2 hlo hhi ha hp hm hact =
+  let (hmin, hmax, hw, hac) = hm hact in
+  let hlo' = hlo hact in
+  let hhi' : cond (eqb wt.w_hi 65535) 0 (get_or st2.ram wt.w_hi 0)
+             ≡ cond (eqb wt.w_hi 65535) 0 (get_or st1.ram wt.w_hi 0) =
+    elim (eqb wt.w_hi 65535) as (λ b. eqb wt.w_hi 65535 ≡ b → cond b 0 (get_or st2.ram wt.w_hi 0) ≡ cond b 0 (get_or st1.ram wt.w_hi 0)) [
+      | true ↦ λ _. refl
+      | false ↦ λ hne. hhi hact (grind_qf hne)
+    ] refl in
+  let hwv : word_val st2.ram wt.w_lo wt.w_hi ≡ word_val st1.ram wt.w_lo wt.w_hi =
+    elim (eqb wt.w_hi 65535) as (λ b. eqb wt.w_hi 65535 ≡ b → cond b (get_or st2.ram wt.w_lo 0) (get_or st2.ram wt.w_lo 0 + get_or st2.ram wt.w_hi 0 * 256) ≡ cond b (get_or st1.ram wt.w_lo 0) (get_or st1.ram wt.w_lo 0 + get_or st1.ram wt.w_hi 0 * 256)) [
+      | true ↦ λ _. hlo'
+      | false ↦ λ hne. grind_qf (hlo', hhi hact (grind_qf hne))
+    ] refl in
+  ( hmin
+  , hmax
+  , ( λ hs. grind_qf (hw.0 hs, hwv)
+    , λ hs. grind_qf (hw.1 hs, hlo', hhi')
+    , λ hs. grind_qf (hw.2 hs, hlo', hhi')
+    , λ hs. grind_qf (hw.3 hs, hlo', hhi')
+    , λ hs. grind_qf (hw.4 hs, hlo', hhi')
+    )
+  , λ hlt.
+      let (ha1, hc1) = hac hlt in
+      (grind_qf (ha1, ha), grind_qf (hc1, hp))
+  )
+
+pub wt_matches_clear_tags :
+  (wt : RtWordTrack) (w0 : ℕ) (st1 st2 : LState)
+  → (wt.active ≡ true → get_or st2.ram wt.w_lo 0 ≡ get_or st1.ram wt.w_lo 0)
+  → (wt.active ≡ true → wt.w_hi ≢ 65535 → get_or st2.ram wt.w_hi 0 ≡ get_or st1.ram wt.w_hi 0)
+  → WordTrackMatches wt w0 st1
+  → WordTrackMatches (record wt { a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0; }) w0 st2
+wt_matches_clear_tags wt w0 st1 st2 hlo hhi hm hact =
+  let (hmin, hmax, hw, _) = hm hact in
+  let hlo' = hlo hact in
+  let hhi' : cond (eqb wt.w_hi 65535) 0 (get_or st2.ram wt.w_hi 0)
+             ≡ cond (eqb wt.w_hi 65535) 0 (get_or st1.ram wt.w_hi 0) =
+    elim (eqb wt.w_hi 65535) as (λ b. eqb wt.w_hi 65535 ≡ b → cond b 0 (get_or st2.ram wt.w_hi 0) ≡ cond b 0 (get_or st1.ram wt.w_hi 0)) [
+      | true ↦ λ _. refl
+      | false ↦ λ hne. hhi hact (grind_qf hne)
+    ] refl in
+  let hwv : word_val st2.ram wt.w_lo wt.w_hi ≡ word_val st1.ram wt.w_lo wt.w_hi =
+    elim (eqb wt.w_hi 65535) as (λ b. eqb wt.w_hi 65535 ≡ b → cond b (get_or st2.ram wt.w_lo 0) (get_or st2.ram wt.w_lo 0 + get_or st2.ram wt.w_hi 0 * 256) ≡ cond b (get_or st1.ram wt.w_lo 0) (get_or st1.ram wt.w_lo 0 + get_or st1.ram wt.w_hi 0 * 256)) [
+      | true ↦ λ _. hlo'
+      | false ↦ λ hne. grind_qf (hlo', hhi hact (grind_qf hne))
+    ] refl in
+  ( hmin
+  , hmax
+  , ( λ hs. grind_qf (hw.0 hs, hwv)
+    , λ hs. grind_qf (hw.1 hs, hlo', hhi')
+    , λ hs. grind_qf (hw.2 hs, hlo', hhi')
+    , λ hs. grind_qf (hw.3 hs, hlo', hhi')
+    , λ hs. grind_qf (hw.4 hs, hlo', hhi')
+    )
+  , λ _. ( (λ h. absurd (omega h), λ h. absurd (omega h), λ h. absurd (omega h)
+           , λ h. absurd (omega h), λ h. absurd (omega h), λ h. absurd (omega h))
+         , (λ h. absurd (omega h), λ h. absurd (omega h), λ h. absurd (omega h)
+           , λ h. absurd (omega h), λ h. absurd (omega h)) )
+  )
+
+pub apply_read_pc_indep :
+  (r : Regs) (op : Op) (pc2 v : ℕ)
+  → ((apply_read (record r { pc = pc2 }) op v).a ≡ (apply_read r op v).a)
+    × ((apply_read (record r { pc = pc2 }) op v).p ≡ (apply_read r op v).p)
+apply_read_pc_indep r op pc2 v =
+  elim op as (λ o. ((apply_read (record r { pc = pc2 }) o v).a ≡ (apply_read r o v).a)
+                   × ((apply_read (record r { pc = pc2 }) o v).p ≡ (apply_read r o v).p)) [
+    | OOra ↦ (refl, refl) | OAnd ↦ (refl, refl) | OEor ↦ (refl, refl)
+    | OAdc ↦ (refl, refl) | OSbc ↦ (refl, refl) | OCmp ↦ (refl, refl)
+    | OCpx ↦ (refl, refl) | OCpy ↦ (refl, refl) | OBit ↦ (refl, refl)
+    | OLda ↦ (refl, refl) | OLdx ↦ (refl, refl) | OLdy ↦ (refl, refl)
+    | OSta ↦ (refl, refl) | OStx ↦ (refl, refl) | OSty ↦ (refl, refl)
+    | OAsl ↦ (refl, refl) | OLsr ↦ (refl, refl) | ORol ↦ (refl, refl)
+    | ORor ↦ (refl, refl) | OInc ↦ (refl, refl) | ODec ↦ (refl, refl)
+    | OInx ↦ (refl, refl) | OIny ↦ (refl, refl) | ODex ↦ (refl, refl)
+    | ODey ↦ (refl, refl) | OTax ↦ (refl, refl) | OTay ↦ (refl, refl)
+    | OTsx ↦ (refl, refl) | OTxa ↦ (refl, refl) | OTxs ↦ (refl, refl)
+    | OTya ↦ (refl, refl) | OClc ↦ (refl, refl) | OCld ↦ (refl, refl)
+    | OCli ↦ (refl, refl) | OClv ↦ (refl, refl) | OSec ↦ (refl, refl)
+    | OSed ↦ (refl, refl) | OSei ↦ (refl, refl) | ONop ↦ (refl, refl)
+    | OPha ↦ (refl, refl) | OPhp ↦ (refl, refl) | OPla ↦ (refl, refl)
+    | OPlp ↦ (refl, refl) | OBpl ↦ (refl, refl) | OBmi ↦ (refl, refl)
+    | OBvc ↦ (refl, refl) | OBvs ↦ (refl, refl) | OBcc ↦ (refl, refl)
+    | OBcs ↦ (refl, refl) | OBne ↦ (refl, refl) | OBeq ↦ (refl, refl)
+    | OJmp ↦ (refl, refl) | OJsr ↦ (refl, refl) | ORts ↦ (refl, refl)
+    | ORti ↦ (refl, refl) | OBrk ↦ (refl, refl)
+  ]
+
+pub apply_rmw_pc_indep :
+  (r : Regs) (op : Op) (pc2 v : ℕ)
+  → let o1 = apply_rmw (record r { pc = pc2 }) op v in
+    let o2 = apply_rmw r op v in
+    (o1.0.a ≡ o2.0.a) × (o1.0.p ≡ o2.0.p) × (o1.1 ≡ o2.1)
+apply_rmw_pc_indep r op pc2 v =
+  elim op as (λ o. let o1 = apply_rmw (record r { pc = pc2 }) o v in
+                   let o2 = apply_rmw r o v in
+                   (o1.0.a ≡ o2.0.a) × (o1.0.p ≡ o2.0.p) × (o1.1 ≡ o2.1)) [
+    | OOra ↦ (refl, refl, refl) | OAnd ↦ (refl, refl, refl) | OEor ↦ (refl, refl, refl)
+    | OAdc ↦ (refl, refl, refl) | OSbc ↦ (refl, refl, refl) | OCmp ↦ (refl, refl, refl)
+    | OCpx ↦ (refl, refl, refl) | OCpy ↦ (refl, refl, refl) | OBit ↦ (refl, refl, refl)
+    | OLda ↦ (refl, refl, refl) | OLdx ↦ (refl, refl, refl) | OLdy ↦ (refl, refl, refl)
+    | OSta ↦ (refl, refl, refl) | OStx ↦ (refl, refl, refl) | OSty ↦ (refl, refl, refl)
+    | OAsl ↦ (refl, refl, refl) | OLsr ↦ (refl, refl, refl) | ORol ↦ (refl, refl, refl)
+    | ORor ↦ (refl, refl, refl) | OInc ↦ (refl, refl, refl) | ODec ↦ (refl, refl, refl)
+    | OInx ↦ (refl, refl, refl) | OIny ↦ (refl, refl, refl) | ODex ↦ (refl, refl, refl)
+    | ODey ↦ (refl, refl, refl) | OTax ↦ (refl, refl, refl) | OTay ↦ (refl, refl, refl)
+    | OTsx ↦ (refl, refl, refl) | OTxa ↦ (refl, refl, refl) | OTxs ↦ (refl, refl, refl)
+    | OTya ↦ (refl, refl, refl) | OClc ↦ (refl, refl, refl) | OCld ↦ (refl, refl, refl)
+    | OCli ↦ (refl, refl, refl) | OClv ↦ (refl, refl, refl) | OSec ↦ (refl, refl, refl)
+    | OSed ↦ (refl, refl, refl) | OSei ↦ (refl, refl, refl) | ONop ↦ (refl, refl, refl)
+    | OPha ↦ (refl, refl, refl) | OPhp ↦ (refl, refl, refl) | OPla ↦ (refl, refl, refl)
+    | OPlp ↦ (refl, refl, refl) | OBpl ↦ (refl, refl, refl) | OBmi ↦ (refl, refl, refl)
+    | OBvc ↦ (refl, refl, refl) | OBvs ↦ (refl, refl, refl) | OBcc ↦ (refl, refl, refl)
+    | OBcs ↦ (refl, refl, refl) | OBne ↦ (refl, refl, refl) | OBeq ↦ (refl, refl, refl)
+    | OJmp ↦ (refl, refl, refl) | OJsr ↦ (refl, refl, refl) | ORts ↦ (refl, refl, refl)
+    | ORti ↦ (refl, refl, refl) | OBrk ↦ (refl, refl, refl)
+  ]
+
+pub get_or_set_overwrite :
+  (ram : List ℕ) (idx a v1 v2 : ℕ)
+  → idx < length ram
+  → get_or (set (set ram idx v1) idx v2) a 0 ≡ get_or (set ram idx v2) a 0
+get_or_set_overwrite ram idx a v1 v2 hlt =
+  elim (same_or_not idx a) [
+    | inl heq ↦
+        subst (λ x. get_or (set (set ram idx v1) idx v2) x 0 ≡ get_or (set ram idx v2) x 0) heq
+          (get_or-set_same (set ram idx v1) idx v2 0 (omega (length-set ram idx v1, hlt))
+           ∙ sym (get_or-set_same ram idx v2 0 hlt))
+    | inr hne ↦
+        get_or-set-ne (set ram idx v1) idx a v2 0 hne
+        ∙ get_or-set-ne ram idx a v1 0 hne
+        ∙ sym (get_or-set-ne ram idx a v2 0 hne)
+  ]
+
+pub direct_store_effect :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (ds0 ds1 : ℕ)
+  → ((mode_tag instr.mode instr.op ≡ 3) ⊎ (mode_tag instr.mode instr.op ≡ 11))
+  → let b1 = m (wrap16_add st.regs.pc 1) in
+    let b2 = m (wrap16_add st.regs.pc 2) in
+    let eff = cond (eqb (mode_tag instr.mode instr.op) 3) (zp_addr b1) (abs_addr b1 b2) in
+    let st' = finish_instr_state st pads m instr ds0 ds1 in
+    (st'.ram ≡ cond (is_ram_addr eff) (set st.ram (eff % 2048) (store_byte st.regs instr.op % 256)) st.ram)
+    × (st'.regs.a ≡ st.regs.a)
+    × (st'.regs.p ≡ st.regs.p)
+direct_store_effect st pads m instr ds0 ds1 hmode =
+  elim instr.mode as (λ md.
+    ((mode_tag md instr.op ≡ 3) ⊎ (mode_tag md instr.op ≡ 11))
+    → let b1 = m (wrap16_add st.regs.pc 1) in
+      let b2 = m (wrap16_add st.regs.pc 2) in
+      let eff = cond (eqb (mode_tag md instr.op) 3) (zp_addr b1) (abs_addr b1 b2) in
+      let st' = finish_instr_state st pads m (record { op = instr.op; mode = md; }) ds0 ds1 in
+      (st'.ram ≡ cond (is_ram_addr eff) (set st.ram (eff % 2048) (store_byte st.regs instr.op % 256)) st.ram)
+      × (st'.regs.a ≡ st.regs.a)
+      × (st'.regs.p ≡ st.regs.p)) [
+    | MZp ↦ λ hm.
+        let hs : is_store instr.op ≡ true = grind_qf hm in
+        grind_qf hs
+    | MAbs ↦ λ hm.
+        let hs : is_store instr.op ≡ true = grind_qf hm in
+        grind_qf hs
+    | MImp ↦ λ hm. absurd (grind_qf hm) | MAcc ↦ λ hm. absurd (grind_qf hm)
+    | MImm ↦ λ hm. absurd (grind_qf hm) | MZpx ↦ λ hm. absurd (grind_qf hm)
+    | MZpy ↦ λ hm. absurd (grind_qf hm) | MAbx ↦ λ hm. absurd (grind_qf hm)
+    | MAby ↦ λ hm. absurd (grind_qf hm) | MIzx ↦ λ hm. absurd (grind_qf hm)
+    | MIzy ↦ λ hm. absurd (grind_qf hm) | MRel ↦ λ hm. absurd (grind_qf hm)
+    | MJmpAbs ↦ λ hm. absurd (grind_qf hm) | MJmpInd ↦ λ hm. absurd (grind_qf hm)
+    | MJsr ↦ λ hm. absurd (grind_qf hm) | MRts ↦ λ hm. absurd (grind_qf hm)
+    | MRti ↦ λ hm. absurd (grind_qf hm) | MPush ↦ λ hm. absurd (grind_qf hm)
+    | MPull ↦ λ hm. absurd (grind_qf hm) | MBrk ↦ λ hm. absurd (grind_qf hm)
+  ] hmode
+
+pub direct_rmw_effect :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (ds0 ds1 a : ℕ)
+  → ((mode_tag instr.mode instr.op ≡ 4) ⊎ (mode_tag instr.mode instr.op ≡ 12))
+  → length st.ram ≡ 2048
+  → let b1 = m (wrap16_add st.regs.pc 1) in
+    let b2 = m (wrap16_add st.regs.pc 2) in
+    let eff = cond (eqb (mode_tag instr.mode instr.op) 4) (zp_addr b1) (abs_addr b1 b2) in
+    let out = apply_rmw_tag st.regs (op_tag instr.op) (m eff) in
+    let st' = finish_instr_state st pads m instr ds0 ds1 in
+    (get_or st'.ram a 0 ≡ get_or (cond (is_ram_addr eff) (set st.ram (eff % 2048) (out.1 % 256)) st.ram) a 0)
+    × (st'.regs.a ≡ out.0.a)
+    × (st'.regs.p ≡ out.0.p)
+direct_rmw_effect st pads m instr ds0 ds1 a hmode hlen =
+  let htag : apply_rmw_tag st.regs (op_tag instr.op) ≡ apply_rmw st.regs instr.op =
+    ap (λ o. apply_rmw st.regs o) (op_of_tag_id instr.op) in
+  elim instr.mode as (λ md.
+    ((mode_tag md instr.op ≡ 4) ⊎ (mode_tag md instr.op ≡ 12))
+    → let b1 = m (wrap16_add st.regs.pc 1) in
+      let b2 = m (wrap16_add st.regs.pc 2) in
+      let eff = cond (eqb (mode_tag md instr.op) 4) (zp_addr b1) (abs_addr b1 b2) in
+      let out = apply_rmw_tag st.regs (op_tag instr.op) (m eff) in
+      let st' = finish_instr_state st pads m (record { op = instr.op; mode = md; }) ds0 ds1 in
+      (get_or st'.ram a 0 ≡ get_or (cond (is_ram_addr eff) (set st.ram (eff % 2048) (out.1 % 256)) st.ram) a 0)
+      × (st'.regs.a ≡ out.0.a)
+      × (st'.regs.p ≡ out.0.p)) [
+    | MZp ↦ λ hm.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ true = grind_qf hm in
+        let eff = zp_addr (m (wrap16_add st.regs.pc 1)) in
+        let hpc = apply_rmw_pc_indep st.regs instr.op (wrap16_add st.regs.pc 2) (m eff) in
+        let hram : get_or (cond (is_ram_addr eff) (set (cond (is_ram_addr eff) (set st.ram (eff % 2048) (m eff % 256)) st.ram) (eff % 2048) ((apply_rmw st.regs instr.op (m eff)).1 % 256)) (cond (is_ram_addr eff) (set st.ram (eff % 2048) (m eff % 256)) st.ram)) a 0
+                   ≡ get_or (cond (is_ram_addr eff) (set st.ram (eff % 2048) ((apply_rmw st.regs instr.op (m eff)).1 % 256)) st.ram) a 0 =
+          elim (is_ram_addr eff) as (λ b. get_or (cond b (set (cond b (set st.ram (eff % 2048) (m eff % 256)) st.ram) (eff % 2048) ((apply_rmw st.regs instr.op (m eff)).1 % 256)) (cond b (set st.ram (eff % 2048) (m eff % 256)) st.ram)) a 0 ≡ get_or (cond b (set st.ram (eff % 2048) ((apply_rmw st.regs instr.op (m eff)).1 % 256)) st.ram) a 0) [
+            | true ↦ get_or_set_overwrite st.ram (eff % 2048) a (m eff % 256) ((apply_rmw st.regs instr.op (m eff)).1 % 256) (omega hlen)
+            | false ↦ refl
+          ] in
+        grind_qf (hns, hnr, hpc, hram, htag)
+    | MAbs ↦ λ hm.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ true = grind_qf hm in
+        let eff = abs_addr (m (wrap16_add st.regs.pc 1)) (m (wrap16_add st.regs.pc 2)) in
+        let hpc = apply_rmw_pc_indep st.regs instr.op (wrap16_add st.regs.pc 3) (m eff) in
+        let hram : get_or (cond (is_ram_addr eff) (set (cond (is_ram_addr eff) (set st.ram (eff % 2048) (m eff % 256)) st.ram) (eff % 2048) ((apply_rmw st.regs instr.op (m eff)).1 % 256)) (cond (is_ram_addr eff) (set st.ram (eff % 2048) (m eff % 256)) st.ram)) a 0
+                   ≡ get_or (cond (is_ram_addr eff) (set st.ram (eff % 2048) ((apply_rmw st.regs instr.op (m eff)).1 % 256)) st.ram) a 0 =
+          elim (is_ram_addr eff) as (λ b. get_or (cond b (set (cond b (set st.ram (eff % 2048) (m eff % 256)) st.ram) (eff % 2048) ((apply_rmw st.regs instr.op (m eff)).1 % 256)) (cond b (set st.ram (eff % 2048) (m eff % 256)) st.ram)) a 0 ≡ get_or (cond b (set st.ram (eff % 2048) ((apply_rmw st.regs instr.op (m eff)).1 % 256)) st.ram) a 0) [
+            | true ↦ get_or_set_overwrite st.ram (eff % 2048) a (m eff % 256) ((apply_rmw st.regs instr.op (m eff)).1 % 256) (omega hlen)
+            | false ↦ refl
+          ] in
+        grind_qf (hns, hnr, hpc, hram, htag)
+    | MImp ↦ λ hm. absurd (grind_qf hm) | MAcc ↦ λ hm. absurd (grind_qf hm)
+    | MImm ↦ λ hm. absurd (grind_qf hm) | MZpx ↦ λ hm. absurd (grind_qf hm)
+    | MZpy ↦ λ hm. absurd (grind_qf hm) | MAbx ↦ λ hm. absurd (grind_qf hm)
+    | MAby ↦ λ hm. absurd (grind_qf hm) | MIzx ↦ λ hm. absurd (grind_qf hm)
+    | MIzy ↦ λ hm. absurd (grind_qf hm) | MRel ↦ λ hm. absurd (grind_qf hm)
+    | MJmpAbs ↦ λ hm. absurd (grind_qf hm) | MJmpInd ↦ λ hm. absurd (grind_qf hm)
+    | MJsr ↦ λ hm. absurd (grind_qf hm) | MRts ↦ λ hm. absurd (grind_qf hm)
+    | MRti ↦ λ hm. absurd (grind_qf hm) | MPush ↦ λ hm. absurd (grind_qf hm)
+    | MPull ↦ λ hm. absurd (grind_qf hm) | MBrk ↦ λ hm. absurd (grind_qf hm)
+  ] hmode
+
+pub abxy_write_high_preserves_ram :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (ds0 ds1 : ℕ)
+  → ((mode_tag instr.mode instr.op ≡ 14) ⊎ (mode_tag instr.mode instr.op ≡ 17))
+  → 32 ≤ m (wrap16_add st.regs.pc 2) → m (wrap16_add st.regs.pc 2) < 255
+  → (finish_instr_state st pads m instr ds0 ds1).ram ≡ st.ram
+abxy_write_high_preserves_ram st pads m instr ds0 ds1 hmode hb2lo hb2hi =
+  elim instr.mode as (λ md.
+    ((mode_tag md instr.op ≡ 14) ⊎ (mode_tag md instr.op ≡ 17))
+    → (finish_instr_state st pads m (record { op = instr.op; mode = md; }) ds0 ds1).ram ≡ st.ram) [
+    | MAbx ↦ λ hm.
+        let hs : is_store instr.op ≡ true = grind_qf hm in
+        let b1 = m (wrap16_add st.regs.pc 1) in
+        let b2 = m (wrap16_add st.regs.pc 2) in
+        let hnr : is_ram_addr (abx_addr b1 b2 st.regs.x) ≡ false = grind_qf (hb2lo, hb2hi) in
+        grind_qf (hs, hnr)
+    | MAby ↦ λ hm.
+        let hs : is_store instr.op ≡ true = grind_qf hm in
+        let b1 = m (wrap16_add st.regs.pc 1) in
+        let b2 = m (wrap16_add st.regs.pc 2) in
+        let hnr : is_ram_addr (aby_addr b1 b2 st.regs.y) ≡ false = grind_qf (hb2lo, hb2hi) in
+        grind_qf (hs, hnr)
+    | MImp ↦ λ hm. absurd (grind_qf hm) | MAcc ↦ λ hm. absurd (grind_qf hm)
+    | MImm ↦ λ hm. absurd (grind_qf hm) | MZp ↦ λ hm. absurd (grind_qf hm)
+    | MZpx ↦ λ hm. absurd (grind_qf hm) | MZpy ↦ λ hm. absurd (grind_qf hm)
+    | MAbs ↦ λ hm. absurd (grind_qf hm) | MIzx ↦ λ hm. absurd (grind_qf hm)
+    | MIzy ↦ λ hm. absurd (grind_qf hm) | MRel ↦ λ hm. absurd (grind_qf hm)
+    | MJmpAbs ↦ λ hm. absurd (grind_qf hm) | MJmpInd ↦ λ hm. absurd (grind_qf hm)
+    | MJsr ↦ λ hm. absurd (grind_qf hm) | MRts ↦ λ hm. absurd (grind_qf hm)
+    | MRti ↦ λ hm. absurd (grind_qf hm) | MPush ↦ λ hm. absurd (grind_qf hm)
+    | MPull ↦ λ hm. absurd (grind_qf hm) | MBrk ↦ λ hm. absurd (grind_qf hm)
+  ] hmode
+
+pub read_mode_imm_regs :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (ds0 ds1 : ℕ)
+  → mode_tag instr.mode instr.op ≡ 1
+  → let v = m (wrap16_add st.regs.pc 1) in
+    let r1 = apply_read_tag st.regs (op_tag instr.op) v in
+    let st' = finish_instr_state st pads m instr ds0 ds1 in
+    (st'.regs.a ≡ r1.a) × (st'.regs.p ≡ r1.p)
+read_mode_imm_regs st pads m instr ds0 ds1 hmode =
+  let htag = ap (λ o. apply_read st.regs o (m (wrap16_add st.regs.pc 1))) (op_of_tag_id instr.op) in
+  let hpc = apply_read_pc_indep st.regs instr.op (wrap16_add st.regs.pc 2) (m (wrap16_add st.regs.pc 1)) in
+  elim instr.mode as (λ md.
+    mode_tag md instr.op ≡ 1
+    → let v = m (wrap16_add st.regs.pc 1) in
+      let r1 = apply_read_tag st.regs (op_tag instr.op) v in
+      let st' = finish_instr_state st pads m (record { op = instr.op; mode = md; }) ds0 ds1 in
+      (st'.regs.a ≡ r1.a) × (st'.regs.p ≡ r1.p)) [
+    | MImm ↦ λ _. (hpc.0 ∙ sym (ap (λ r. r.a) htag), hpc.1 ∙ sym (ap (λ r. r.p) htag))
+    | MImp ↦ λ hm. absurd (grind_qf hm) | MAcc ↦ λ hm. absurd (grind_qf hm)
+    | MZp ↦ λ hm. absurd (grind_qf hm) | MZpx ↦ λ hm. absurd (grind_qf hm)
+    | MZpy ↦ λ hm. absurd (grind_qf hm) | MAbs ↦ λ hm. absurd (grind_qf hm)
+    | MAbx ↦ λ hm. absurd (grind_qf hm) | MAby ↦ λ hm. absurd (grind_qf hm)
+    | MIzx ↦ λ hm. absurd (grind_qf hm) | MIzy ↦ λ hm. absurd (grind_qf hm)
+    | MRel ↦ λ hm. absurd (grind_qf hm) | MJmpAbs ↦ λ hm. absurd (grind_qf hm)
+    | MJmpInd ↦ λ hm. absurd (grind_qf hm) | MJsr ↦ λ hm. absurd (grind_qf hm)
+    | MRts ↦ λ hm. absurd (grind_qf hm) | MRti ↦ λ hm. absurd (grind_qf hm)
+    | MPush ↦ λ hm. absurd (grind_qf hm) | MPull ↦ λ hm. absurd (grind_qf hm)
+    | MBrk ↦ λ hm. absurd (grind_qf hm)
+  ] hmode
+
+pub read_mode_direct_regs :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (ds0 ds1 : ℕ)
+  → ((mode_tag instr.mode instr.op ≡ 2) ⊎ (mode_tag instr.mode instr.op ≡ 10))
+  → no_zpy_rmw instr
+  → let b1 = m (wrap16_add st.regs.pc 1) in
+    let b2 = m (wrap16_add st.regs.pc 2) in
+    let eff = cond (eqb (mode_tag instr.mode instr.op) 2) (zp_addr b1) (abs_addr b1 b2) in
+    let r1 = apply_read_tag st.regs (op_tag instr.op) (m eff) in
+    let st' = finish_instr_state st pads m instr ds0 ds1 in
+    (st'.regs.a ≡ r1.a) × (st'.regs.p ≡ r1.p)
+read_mode_direct_regs st pads m instr ds0 ds1 hmode hnz =
+  elim instr.mode as (λ md.
+    ((mode_tag md instr.op ≡ 2) ⊎ (mode_tag md instr.op ≡ 10))
+    → no_zpy_rmw (record { op = instr.op; mode = md; })
+    → let b1 = m (wrap16_add st.regs.pc 1) in
+      let b2 = m (wrap16_add st.regs.pc 2) in
+      let eff = cond (eqb (mode_tag md instr.op) 2) (zp_addr b1) (abs_addr b1 b2) in
+      let r1 = apply_read_tag st.regs (op_tag instr.op) (m eff) in
+      let st' = finish_instr_state st pads m (record { op = instr.op; mode = md; }) ds0 ds1 in
+      (st'.regs.a ≡ r1.a) × (st'.regs.p ≡ r1.p)) [
+    | MZp ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        let eff = zp_addr (m (wrap16_add st.regs.pc 1)) in
+        let htag = ap (λ o. apply_read st.regs o (m eff)) (op_of_tag_id instr.op) in
+        let hpc = apply_read_pc_indep st.regs instr.op (wrap16_add st.regs.pc 2) (m eff) in
+        grind_qf (hns, hnr, htag, hpc)
+    | MAbs ↦ λ hm _.
+        let hns : is_store instr.op ≡ false = grind_qf hm in
+        let hnr : is_rmw instr.op ≡ false = grind_qf hm in
+        let eff = abs_addr (m (wrap16_add st.regs.pc 1)) (m (wrap16_add st.regs.pc 2)) in
+        let htag = ap (λ o. apply_read st.regs o (m eff)) (op_of_tag_id instr.op) in
+        let hpc = apply_read_pc_indep st.regs instr.op (wrap16_add st.regs.pc 3) (m eff) in
+        grind_qf (hns, hnr, htag, hpc)
+    | MImp ↦ λ hm _. absurd (grind_qf hm) | MAcc ↦ λ hm _. absurd (grind_qf hm)
+    | MImm ↦ λ hm _. absurd (grind_qf hm) | MZpx ↦ λ hm _. absurd (grind_qf hm)
+    | MZpy ↦ λ hm hnz1. absurd (grind_qf (hm, hnz1))
+    | MAbx ↦ λ hm _. absurd (grind_qf hm) | MAby ↦ λ hm _. absurd (grind_qf hm)
+    | MIzx ↦ λ hm _. absurd (grind_qf hm) | MIzy ↦ λ hm _. absurd (grind_qf hm)
+    | MRel ↦ λ hm _. absurd (grind_qf hm) | MJmpAbs ↦ λ hm _. absurd (grind_qf hm)
+    | MJmpInd ↦ λ hm _. absurd (grind_qf hm) | MJsr ↦ λ hm _. absurd (grind_qf hm)
+    | MRts ↦ λ hm _. absurd (grind_qf hm) | MRti ↦ λ hm _. absurd (grind_qf hm)
+    | MPush ↦ λ hm _. absurd (grind_qf hm) | MPull ↦ λ hm _. absurd (grind_qf hm)
+    | MBrk ↦ λ hm _. absurd (grind_qf hm)
+  ] hmode hnz
+
+pub read_mode_rel_effect :
+  (st : LState) (pads : Pads) (m : Mem) (instr : Instr) (ds0 ds1 : ℕ)
+  → mode_tag instr.mode instr.op ≡ 25
+  → let fall = wrap16_add st.regs.pc 2 in
+    let targ = branch_target fall (m (wrap16_add st.regs.pc 1)) in
+    let st' = finish_instr_state st pads m instr ds0 ds1 in
+    (st'.regs.a ≡ st.regs.a)
+    × (st'.regs.p ≡ st.regs.p)
+    × (st'.regs.pc ≡ cond (branch_cond (op_tag instr.op) st.regs.p) targ fall)
+read_mode_rel_effect st pads m instr ds0 ds1 hmode =
+  let hbc = sym (branch_cond_op_tag_eq instr.op st.regs.p) in
+  elim instr.mode as (λ md.
+    mode_tag md instr.op ≡ 25
+    → let fall = wrap16_add st.regs.pc 2 in
+      let targ = branch_target fall (m (wrap16_add st.regs.pc 1)) in
+      let st' = finish_instr_state st pads m (record { op = instr.op; mode = md; }) ds0 ds1 in
+      (st'.regs.a ≡ st.regs.a)
+      × (st'.regs.p ≡ st.regs.p)
+      × (st'.regs.pc ≡ cond (branch_cond (op_tag instr.op) st.regs.p) targ fall)) [
+    | MRel ↦ λ _. (refl, refl, ap (λ b. cond b (branch_target (wrap16_add st.regs.pc 2) (m (wrap16_add st.regs.pc 1))) (wrap16_add st.regs.pc 2)) hbc)
+    | MImp ↦ λ hm. absurd (grind_qf hm) | MAcc ↦ λ hm. absurd (grind_qf hm)
+    | MImm ↦ λ hm. absurd (grind_qf hm) | MZp ↦ λ hm. absurd (grind_qf hm)
+    | MZpx ↦ λ hm. absurd (grind_qf hm) | MZpy ↦ λ hm. absurd (grind_qf hm)
+    | MAbs ↦ λ hm. absurd (grind_qf hm) | MAbx ↦ λ hm. absurd (grind_qf hm)
+    | MAby ↦ λ hm. absurd (grind_qf hm) | MIzx ↦ λ hm. absurd (grind_qf hm)
+    | MIzy ↦ λ hm. absurd (grind_qf hm) | MJmpAbs ↦ λ hm. absurd (grind_qf hm)
+    | MJmpInd ↦ λ hm. absurd (grind_qf hm) | MJsr ↦ λ hm. absurd (grind_qf hm)
+    | MRts ↦ λ hm. absurd (grind_qf hm) | MRti ↦ λ hm. absurd (grind_qf hm)
+    | MPush ↦ λ hm. absurd (grind_qf hm) | MPull ↦ λ hm. absurd (grind_qf hm)
+    | MBrk ↦ λ hm. absurd (grind_qf hm)
+  ] hmode

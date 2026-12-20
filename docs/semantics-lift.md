@@ -445,6 +445,17 @@ Every module in `crates/lift/src/` is `#![total]`, plain data, zero IO, zero
   plus `WL_BUCKETS = 4096` keyed on `pc`), straight-line run compression
   (`step_straight_run_raw`, `can_straight_advance`, `check_step_outs_raw`),
   `check_certificate`, `verify_certificate_claim`, and `verify_certificate_bytes`.
+- [`crates/lift/src/pot.rt`](../crates/lift/src/pot.rt) and
+  [`crates/lift/src/cert_v2.rt`](../crates/lift/src/cert_v2.rt): RLFT v2 affine
+  member potentials (`PotRec`), watched-word symbolic overlay (`WordTrack`),
+  interval-union target cover (`extend_cover_step`, `check_target_slice_v2_cost`),
+  and `verify_certificate_v2_claim` (accepting both RLFT v1 and RLFT v2 with the
+  exact same `GameBoundSafe` and `DmcSilentBound` conclusions, proved in
+  [`crates/lift/specs/Pot.antt`](../crates/lift/specs/Pot.antt),
+  [`crates/lift/proofs/PotLemmas.antt`](../crates/lift/proofs/PotLemmas.antt),
+  [`crates/lift/proofs/CertV2Thm.antt`](../crates/lift/proofs/CertV2Thm.antt),
+  [`crates/lift/proofs/PotProofs.antt`](../crates/lift/proofs/PotProofs.antt),
+  and [`crates/lift/proofs/CertV2Proofs.antt`](../crates/lift/proofs/CertV2Proofs.antt)).
 
 Outside the proved crate is the **unproved host CLI wrapper**:
 
@@ -454,7 +465,8 @@ Outside the proved crate is the **unproved host CLI wrapper**:
   refuses PAL and Dendy), 512-byte trainers, PRG sizes other than `16384` or
   `32768` bytes, non-standard console types in byte 7, non-zero NES 2.0
   submappers, and dirty/archaic iNES headers whose mapper number is doubtful;
-  calls `verify_certificate_claim(&rom.prg, &cert_bytes)`; enforces any
+  calls `verify_certificate_v2_claim(&rom.prg, &cert_bytes)` (dispatching RLFT v1
+  to `verify_certificate_claim` and RLFT v2 to the proved v2 checker); enforces any
   caller-supplied `--expect-bound`, `--expect-clock`, `--expect-flags`,
   `--expect-dmc-silent`, `--expect-goals`, `--expect-prg-len`, or
   `--expect-prg-sha256` flags; and prints the full verified claim on one line:
@@ -742,4 +754,196 @@ Of the seven findings from the independent review (#31):
    the four edge-case families (reset/handler preemption, mid-handler controller
    change between strobes, RMW hitting `$2000`, and indexed dummy read hitting
    `$4016`).
+
+## 8. Scaling Potentials: RLFT v2 (`crates/lift/src/{pot,cert_v2}.rt`)
+
+### Why RLFT v1 scales linearly with distance travelled
+
+In RLFT v1 every member carries a single constant potential `h : u32`. Because
+each frame increases the concrete cost by at most `1`, any transition from member
+`u` to member `v` must satisfy `h(u) ≤ h(v) + 1`. A certificate proving a lower
+bound `T` therefore needs at least `T + 1` distinct members (`h = 0, 1, …, T`),
+so certificate size is at least `Ω(P / v)` for a distance-`P` goal with speed
+cap `v`.
+
+On top of that `Ω(P / v)` floor, known-bits RAM entries `(val, mask)` suffer
+carry blur across arbitrary strides: on a 16-bit unsigned position `$00:$01`
+incremented by a speed `$02 ∈ 0..=4` (accelerating by `+1` while Right is held,
+decelerating by `-1` when released, setting goal `$03 = 1` once `pos ≥ P`, true
+minimum `T = ceil((P + 6) / 4)` ticks on the `from-power-on` clock), merging 4
+consecutive positions into a bit-cube `(4k, 0xFC)` loses carry precision as soon
+as `speed = 3` (`{4k..4k+3} + 3 = {4k+3..4k+6}`), forcing exact `(pos, speed)`
+members (`5P - 33` members, `460P - 3036` bytes).
+
+### RLFT v2 binary format (beside RLFT v1)
+
+RLFT v2 keeps the exact RLFT v1 header, `GoalRec[]`, `MemberRec[]`, `RamRec[]`,
+`InputNodeRec[]`, and `TargetRec[]` layouts unchanged — changing only `version`
+from `1` to `2` at offset `4` — and appends one 16-byte `PotRec` per member:
+
+```text
+Offset 0 .. 64 + 4*G + 56*M + 4*R + 16*I + 4*E : identical to RLFT v1 (version = 2)
+Trailing M * 16 bytes                          : PotRec[member_count]
+```
+
+Each `PotRec` (16 bytes, little-endian) attaches an optional affine potential over
+one 8-bit or 16-bit internal RAM word `w(ram)` to member `i`:
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 1 | `u8` | `pot_dir` | `0 = POT_CONST`, `1 = POT_UP`, `2 = POT_DOWN` (`> 2` rejected). |
+| 1 | 1 | `u8` | `reserved` | Must be `0`. |
+| 2 | 2 | `u16` | `pot_div` | Positive divisor `≥ 1` when `pot_dir != 0`; `0` for `POT_CONST`. |
+| 4 | 2 | `u16` | `w_lo` | Low-byte RAM offset `< 2048` (`0` for `POT_CONST`). |
+| 6 | 2 | `u16` | `w_hi` | High-byte RAM offset `< 2048` with `w_hi != w_lo`, or `0xFFFF` for an 8-bit word (`0` for `POT_CONST`). |
+| 8 | 2 | `u16` | `w_min` | Inclusive lower bound on `w(ram)` for membership (`0` for `POT_CONST`). |
+| 10 | 2 | `u16` | `w_max` | Inclusive upper bound on `w(ram)` (`w_min ≤ w_max ≤ 255` for 8-bit, `≤ 65535` for 16-bit; `0` for `POT_CONST`). |
+| 12 | 4 | `u32` | `pot_limit` | Threshold constant (`0` for `POT_CONST`). |
+
+The concrete potential of member `(m, p)` on concrete `ram` is:
+
+- `POT_CONST`: `m.h`
+- `POT_UP`: `m.h + floor(max(0, pot_limit - w(ram)) / pot_div)`
+- `POT_DOWN`: `m.h + floor(max(0, w(ram) - pot_limit) / pot_div)`
+
+where membership also requires `w_min ≤ w(ram) ≤ w_max` whenever `pot_dir != 0`,
+`KIND_ZERO` and `all_states_member` must use `POT_CONST`, `KIND_SPLIT` children
+must share their parent's exact `PotRec`, and `init_member` must admit `w = 0`
+with `bound_t ≤ pot_eval(m.h, p, 0)`.
+
+### Watched-word symbolic overlay (`WordTrack`) and Theorem R3 v2
+
+Because `WordTrack` sits beside `AbsState` as an orthogonal symbolic overlay
+(`ExecNodeV2 { exec: ExecNode, wt: WordTrack }`), RLFT v1 and all existing
+`Abs*` / `CertCheckProofs` proofs remain completely untouched. While stepping a
+member with `pot_dir != 0`, `WordTrack` tracks:
+
+- `[w0_min, w0_max]`: entry interval of `w0 = w(ram_entry)`, narrowed along
+  `CMP`/`BCC`/`BCS`/`BEQ`/`BNE` branches (and 8-bit `LDA`/`INC`/`DEC` zero
+  flags);
+- `delta_bias` (biased by `65536` so all arithmetic is non-negative `ℕ`): exact
+  displacement `w(ram_cur) = w0 + delta_bias - 65536` when `w_state == WS_SYNC`;
+- half-updated states (`WS_LO_ADD`, `WS_LO_ADD_CY`, `WS_LO_SUB`, `WS_LO_SUB_BOR`)
+  and register/flag tags (`a_tag`, `c_tag`) bridging 16-bit multi-instruction
+  updates (`CLC; LDA lo; ADC k; STA lo` followed by either `BCC +2; INC hi` or
+  `LDA hi; ADC #$00; STA hi`, and the symmetric `SEC`/`SBC`/`BCS`/`DEC` forms)
+  plus 8-bit `INC`/`DEC`/`ADC`/`SBC`;
+- sound fallback to `WS_LOST` on any unmodeled write to `w_lo`/`w_hi` or
+  possible unsigned underflow/overflow at `0` or `255`/`65535`.
+
+At a member's stopping boundary, `check_target_slice_v2_cost` greedily covers
+`[w0_min, w0_max]` by a union of sub-intervals `[cur, seg_hi]` matched against
+candidate targets in `TargetRec[]`, proving each sub-interval either via exact
+relational arithmetic (`pot_up_relational` / `pot_down_relational` for
+same-word, same-direction, same-divisor transitions, where `w0` cancels) or via
+endpoint worst-case `pot_max_on_range(src) ≤ pot_min_on_range(tgt) + cost_v`
+(for cross-word or constant-potential transitions).
+
+`verify_certificate_v2_claim` in [`crates/lift/src/cert_v2.rt`](../crates/lift/src/cert_v2.rt)
+carries the exact same contract as `verify_certificate_claim` (binding
+`bound_t`, `flags`, `wait_for_start`, `require_dmc_silent`, `prg_len`, and
+`goals` to `cert_bytes_*`, and concluding `GameBoundSafe` and conditional
+`DmcSilentBound` via `r3_v2_implies_game_bound_safe` in
+[`crates/lift/proofs/CertV2Thm.antt`](../crates/lift/proofs/CertV2Thm.antt)),
+and dispatches version `1` directly to `verify_certificate_claim`.
+
+### Toy scaling comparison: RLFT v1 vs RLFT v2 (`tests/test_liftcheck_pot.py`)
+
+Measured on the synthetic NROM acceleration toy (`v = 4`, acceleration `±1`/frame,
+16-bit position `$00:$01`, speed `$02`, goal `$03 = 1` once `pos ≥ P`):
+
+| `P` | Clock convention | Exact min `T` | RLFT v1 members / bytes | RLFT v1 check time | RLFT v2 members / bytes | RLFT v2 accepted `T` |
+|---:|---|---:|---|---:|---|---:|
+| `40` | `from-power-on` (0-based ticks, `flags=0x0000`) | `12` | `167` / `15,364 B` | `0.492 s` | `8` / `840 B` | `12` (`13` rejected) |
+| `160` | `from-power-on` (0-based ticks, `flags=0x0000`) | `42` | `767` / `70,564 B` | `2.376 s` | `8` / `840 B` | `42` |
+| `400` | `from-power-on` (0-based ticks, `flags=0x0000`) | `102` | `1,967` / `180,964 B` | `5.790 s` | `8` / `840 B` | `102` (`103` rejected) |
+| `1,600` | `from-power-on` (0-based ticks, `flags=0x0000`) | `402` | `7,967` / `732,964 B` | `23.602 s` | `8` / `840 B` | `402` |
+| `4,000` | `from-power-on` (0-based ticks, `flags=0x0000`) | `1,002` | `19,967` / `1,836,964 B` | `> 60 s` (timeout) | `8` / `840 B` | `1,002` |
+| `40,000` | `from-power-on` (0-based ticks, `flags=0x0000`) | `10,002` | `199,967` / `~17.5 MiB` (extrap.) | `~590 s` (extrap.) | `8` / `840 B` | `10,002` |
+| `40` / `4,000` / `40,000` | `from-start` (1-based theorem clock, `flags=0x0003`, Start-gated title screen) | `13` / `1,003` / `10,003` | `O(P)` | `O(P)` | `10` / `1,156 B` (constant) | `13` / `1,003` / `10,003` (`T+1` rejected) |
+
+The RLFT v2 suite (`tests/test_liftcheck_pot.py`) also verifies the alternative
+`LDA $01; ADC #$00; STA $01` 16-bit carry idiom, an 8-bit `POT_DOWN` countdown
+(`DEC`/`BNE`, `N = 10` and `N = 200` at constant size), a 16-bit `POT_DOWN`
+countdown (`SBC #$04` / `SBC #$00`, `N = 40` and `N = 40,000` at constant size),
+and 9 adversarial mutations (all rejected).
+
+### What RLFT v2 can and cannot express
+
+**What it can express:**
+- **Distance/progress lower bounds at `O(1)` size** (`POT_UP`: `h + floor((L - w) / v)`)
+  for any 8-bit or 16-bit unsigned RAM coordinate updated by exact per-member
+  step constants (`ADC`/`INC`, both `BCC +2; INC hi` and `LDA hi; ADC #$00; STA hi`),
+  including exact acceleration/deceleration transients by splitting on the
+  small discrete velocity state while leaving the 16-bit position symbolic.
+- **Countdown/timer lower bounds at `O(1)` size** (`POT_DOWN`: `h + floor((w - L) / v)`)
+  for 8-bit or 16-bit timers decremented by `DEC`/`SBC`.
+- **Piecewise potentials and phase handoffs:** interval-union target coverage
+  (`check_target_slice_v2_cost`) lets a single symbolic member split across
+  multiple target ranges (for example, `pos < P` looping back to the affine
+  member while `pos ≥ P` exits to `AllStates`, or handing off from one room/timer
+  word to another at a boundary via the constant/endpoint fallback).
+- **Exact branch pruning on the watched word:** `CMP #c` + `BCC`/`BCS`/`BEQ`/`BNE`
+  and 8-bit zero checks prune unreachable goal branches without enumerating the
+  word's values.
+
+**What it cannot express (and why):**
+- **Multi-word coupled potentials (`c₁·w₁ + c₂·w₂`):** each member watches at
+  most one 8-bit or 16-bit RAM word (`w_lo`, `w_hi`). A bound that depends
+  jointly on two symbolic counters simultaneously (for example, horizontal
+  position plus an unsplit multi-frame sub-pixel/timer accumulator, or two
+  independent objects) must either split one counter in RAM or hand off
+  sequentially between members.
+- **Unknown symbolic step sizes without splitting:** `WordTrack` requires the
+  per-frame increment `k` in `ADC k` / `SBC k` to be an exact byte on each
+  execution path (`wt_read_exact`). If speed or stride is unknown, the
+  certificate must split on speed (as in the toy's 5 speed members `0..4`);
+  it does not track symbolic interval displacements `w1 ∈ [w0 + k_min, w0 + k_max]`.
+- **Non-byte-aligned or signed/wrapping words:** `w(ram)` is an unsigned 8-bit
+  or 16-bit value (`w_lo + 256 * w_hi`) that must not wrap across `0` or
+  `65535` (possible wrap drops `WordTrack` to `WS_LOST`). Signed deltas,
+  sub-pixel 24-bit fixed-point words, or bitfield-packed coordinates are not
+  tracked directly.
+- **Indirect/indexed writes or arithmetic through `X`/`Y`/memory transfers:**
+  `WordTrack` follows direct zero-page/absolute loads/stores/RMWs on `w_lo`,
+  `w_hi` through `A` (`LDA`/`ADC`/`SBC`/`CMP`/`STA`/`INC`/`DEC`). Updating
+  the watched word via `LDX`/`INX`/`STX`, `STA ($zz),Y`, shifts (`ASL`/`LSR`),
+  or bit masks (`AND`/`ORA`) drops tracking to `WS_LOST` (sound, never unsound).
+- **General relational or modular invariants across bytes:** invariants like
+  `frame_counter ≡ phase (mod 4)` or `x + y = const` are outside `WordTrack`.
+
+### Step-level capabilities for streaming loops and multi-page RAM stores (`tests/test_liftcheck_steps.py`)
+
+Two high-leverage patterns from abstract-step profiling are also pinned in
+[`tests/test_liftcheck_steps.py`](../tests/test_liftcheck_steps.py):
+
+1. **Indirect-Y pure-RAM range stores (`abs_step_izy_ram_range`, proved in
+   `crates/lift/src/{abs_bus,abs_step}.rt` and
+   `crates/lift/proofs/AbsStepProofs.antt`):** `write_ram_range` and
+   `abs_apply_mem_range` now accept ranges up to `count ≤ 2048` bytes inside
+   `$0000..$1FFF`, and `abs_step_izy_ram_range` handles `STA ($zz),Y` and
+   indirect-Y read-modify-write instructions even when the zero-page pointer's
+   low and/or high bytes are non-exact, whenever `hi_max < 0x1F` (proving both
+   the unfixed dummy read and effective target lie in pure internal RAM) and
+   `addr_hi - addr_lo + 1 ≤ 2048`. Multi-page tile-buffer writes (e.g., `$0400..$07FF`
+   or `$0500..$06FE`) and indexed sprite-shadow writes (`STA $0200,Y` across all
+   256 bytes of `$0200..$02FF`, already handled by `abs_apply_ram_masked`) both
+   close in `≤ 40` worklist nodes per interrupt while leaving zero-page, stack,
+   and untouched RAM pages intact; pointers that can mirror into zero page or
+   reach I/O (`hi_max ≥ 0x1F`) are soundly widened or refused.
+2. **Counted write-only PPU streaming loops (`LDX $02; BEQ done; loop: LDA ($00),Y; STA $2007; INY; DEX; BNE loop`):**
+   - When the index register `Y` is unknown at loop entry (with NMI disabled
+     around the loop so `min_until_tick` widening cannot fire a nested NMI),
+     `LDA ($00),Y` uses `abs_apply_ram_masked` on `$0300..$03FF`, `STA $2007`
+     leaves RAM untouched, and the loop closes on its first back-edge in
+     `≤ 256` worklist nodes per interrupt (compatible with both RLFT v1 and
+     RLFT v2 `POT_UP`).
+   - When `Y` starts at exact `0` (`LDY #$00`) without a cutpoint at `loop:`,
+     a single `KIND_UNTIL_NMI` member still closes cleanly without hitting any
+     step failure, but unrolls `Y = 0..255` once before wraparound hits
+     `find_loop_partner`. Avoiding that 256× unroll without losing the
+     `BEQ done` exit (and avoiding `min_until_tick` widening to `0` on bounded
+     8-bit `DEX; BNE` loops whose worst-case trip count is `< 20,000` cycles)
+     is a natural future extension (for example, a cutpoint kind that stops on
+     either `pc == stop_pc` or `EvNmi`, or sound back-edge register widening).
 
