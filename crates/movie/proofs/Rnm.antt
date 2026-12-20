@@ -1,0 +1,2323 @@
+mod Rnm where
+
+from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_or, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use test_append, test_ascii
+from Rattle.core.specs.Numbers.Decimal use digit, digits_within
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.movie.specs.Base64 use b64_char, decode_b64_field, encode_b64, encode_b64_field
+from Rattle.movie.specs.Input use cmd_power, cmd_reset, command_bits_spec, frame_input, frame_presses, raw_ports_for_spec
+from Rattle.movie.specs.Rnm use
+    AllRawValid, CommentsValid, EventsValid, EventsValidFrom, ExpansionDeviceValid, ExtrasValid,
+    FrameValid, FramesValid, HeaderValid, KeyTextValid, LineTextValid, MovieValid, OptBytesValid,
+    OptLineValid, OptNonEmptyLineValid, PortDeviceValid, PortPadOk, RamInitValid, RawPortValid,
+    RawPortsSortedFrom, RawPortsValid, RnmSeen, RnmState, SubtitlesValid, bool_eq,
+    decode_expansion_device, decode_flags, decode_movie, decode_port_device, decode_power_on_field,
+    decode_ram_init, decode_region, decode_rnm_event_line, decode_rnm_frame_line,
+    decode_rnm_frame_pad, decode_rnm_fraw_line, decode_rnm_header_line, decode_rnm_header_meta,
+    decode_rnm_lines, decode_rnm_step, decode_rnm_subtitle, default_ane_magic, default_header,
+    default_lxa_magic, default_power_on, default_unexpected_dmc_reload, empty_movie, empty_seen,
+    encode_comments, encode_event_line, encode_events, encode_expansion_device, encode_extras,
+    encode_flag_line, encode_flags, encode_frame_line, encode_frames, encode_header, encode_movie,
+    encode_opt_hex, encode_opt_line, encode_opt_u32, encode_po_bool, encode_po_hex,
+    encode_port_device, encode_power_on, encode_ram_init, encode_region, encode_rnm_port,
+    encode_subtitles, init_rnm_state, is_power_on_key, mk_rnm_header_state, rnm_magic_bytes,
+    rnm_magic_line, seen_has, seen_mark, seen_required, set_header_ports, set_power_on, with_header
+from Rattle.movie.specs.Text use
+    byte_cr, byte_dash, byte_dot, byte_lf, byte_nul, byte_plus, byte_space, bytes_below,
+    bytes_eq_b, contains_byte_spec, decode_bool_str, decode_hex_byte, decode_hex_bytes,
+    decode_pad_strict, decode_u32, decode_u64, decode_u8, encode_bool_str, encode_decimal,
+    encode_hex_byte, encode_hex_bytes, encode_pad, hex_char_lower, key_clean_b, line_clean_b,
+    split_first_space_spec, split_lines_spec, split_once_byte, split_spaces_exact_spec,
+    split_spaces_go, strip_prefix_bytes, strip_suffix_byte, u32_max, u64_max
+from Rattle.movie.types use
+    CycleEvent, ExpansionDevice, ExtraHeader, Frame, Header, Movie, PortDevice, PowerOn, RamInit,
+    RawPortFrame, Region, Subtitle
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, not, true, ◌&&◌, ◌++◌,
+    ◌∷◌, ◌||◌
+from Rattle.movie.crate.proofs.Base64 use decode-encode-b64-field, encode-b64-clean
+from Rattle.movie.crate.proofs.Helpers use append_nil
+from Rattle.movie.crate.proofs.Text use
+    bytes-eq-b-refl, contains-byte-false-append, decode-bool-encode, decode-hex-byte-encode,
+    decode-hex-bytes-encode, decode-pad-strict-encode, decode-u32-encode, decode-u64-encode,
+    decode-u8-encode, digits-within-nonempty, encode-decimal-clean, encode-hex-byte-clean,
+    encode-hex-bytes-clean, split-first-space-append, split-first-space-none, split-lines-cons,
+    split-once-append, split-once-none, split-spaces-go-enough, strip-prefix-append
+from native.Bits use bit_and-eq-zero, bit_and-two-pow-sub-one, bit_or-eq-add
+from native.Bool use eqb-eq-true_iff
+from native.List use get_or, length-append, set
+from std.List use append_assoc
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, sym, transport, ◌∙◌, ◌≡◌
+
+-- ---- Determinism and same-movie-same-replay ----
+
+pub parse-deterministic :
+  (bs : List ℕ) (m1 m2 : Movie) →
+  decode_movie bs ≡ Some m1 →
+  decode_movie bs ≡ Some m2 →
+  m1 ≡ m2
+parse-deterministic bs m1 m2 h1 h2 =
+  let heq : Some m1 ≡ Some m2 = sym h1 ∙ h2 in
+  grind only (heq)
+
+pub same-movie-same-replay :
+  (b1 b2 : List ℕ) (m1 m2 : Movie) →
+  decode_movie b1 ≡ Some m1 →
+  decode_movie b2 ≡ Some m2 →
+  m1 ≡ m2 →
+  (k : ℕ) →
+  (frame_input m1 k ≡ frame_input m2 k)
+    × ((port button : ℕ) → frame_presses m1 k port button ≡ frame_presses m2 k port button)
+    × (m1.events ≡ m2.events)
+    × (m1.header.power_on ≡ m2.header.power_on)
+    × (m1.header.region ≡ m2.header.region)
+same-movie-same-replay _ _ m1 m2 _ _ hm k =
+  (ap (λ m. frame_input m k) hm,
+   λ port button. ap (λ m. frame_presses m k port button) hm,
+   ap (λ m. m.events) hm,
+   ap (λ m. m.header.power_on) hm,
+   ap (λ m. m.header.region) hm)
+
+-- ---- Clean/UTF-8 helpers ----
+
+pub is-utf8-append : (a b : List ℕ) → is_utf8 a ≡ true → is_utf8 b ≡ true → is_utf8 (a ++ b) ≡ true
+is-utf8-append a b ha hb = test_append a b ha hb
+
+pub is-utf8-ascii : (bs : List ℕ) → bytes_below 128 bs → is_utf8 bs ≡ true
+is-utf8-ascii [] _ = refl
+is-utf8-ascii (b ∷ bs) (hb, hbs) =
+  test_ascii b bs hb ∙ is-utf8-ascii bs hbs
+
+pub line-clean-of-parts :
+  (a b : List ℕ) →
+  line_clean_b a ≡ true →
+  line_clean_b b ≡ true →
+  line_clean_b (a ++ b) ≡ true
+line-clean-of-parts a b ha hb =
+  let hlf = contains-byte-false-append byte_lf a b (grind only (ha)) (grind only (hb)) in
+  let hcr = contains-byte-false-append byte_cr a b (grind only (ha)) (grind only (hb)) in
+  let hnul = contains-byte-false-append byte_nul a b (grind only (ha)) (grind only (hb)) in
+  grind only (hlf, hcr, hnul)
+
+pub line-clean-of-clean-parts :
+  (bs : List ℕ) →
+  contains_byte_spec byte_lf bs ≡ false →
+  contains_byte_spec byte_cr bs ≡ false →
+  contains_byte_spec byte_nul bs ≡ false →
+  line_clean_b bs ≡ true
+line-clean-of-clean-parts _ hlf hcr hnul = grind only (hlf, hcr, hnul)
+
+pub line-clean-no-lf : (bs : List ℕ) → line_clean_b bs ≡ true → contains_byte_spec byte_lf bs ≡ false
+line-clean-no-lf _ h = grind only (h)
+
+pub line-clean-no-cr : (bs : List ℕ) → line_clean_b bs ≡ true → contains_byte_spec byte_cr bs ≡ false
+line-clean-no-cr _ h = grind only (h)
+
+pub line-clean-no-nul : (bs : List ℕ) → line_clean_b bs ≡ true → contains_byte_spec byte_nul bs ≡ false
+line-clean-no-nul _ h = grind only (h)
+
+pub is-utf8-of-bytes-below-128 : (bs : List ℕ) →
+  ((b : ℕ) → contains_byte_spec b bs ≡ true → b < 128) → is_utf8 bs ≡ true
+is-utf8-of-bytes-below-128 [] _ = refl
+is-utf8-of-bytes-below-128 (x ∷ xs) h =
+  let hx : x < 128 = h x (grind) in
+  let ih : is_utf8 xs ≡ true = is-utf8-of-bytes-below-128 xs (λ b hb. h b (grind only (hb))) in
+  test_ascii x xs hx ∙ ih
+
+pub pad-ascii-clean : (p : ℕ) → (is_utf8 (encode_pad p) ≡ true) × (line_clean_b (encode_pad p) ≡ true)
+pad-ascii-clean p =
+  let bit_ok : (b c : ℕ) → c < 128 →
+               eqb c byte_lf ≡ false → eqb c byte_cr ≡ false → eqb c byte_nul ≡ false →
+               (cond (eqb (bit_and p b) 0) 46 c < 128)
+               × (eqb (cond (eqb (bit_and p b) 0) 46 c) byte_lf ≡ false)
+               × (eqb (cond (eqb (bit_and p b) 0) 46 c) byte_cr ≡ false)
+               × (eqb (cond (eqb (bit_and p b) 0) 46 c) byte_nul ≡ false) =
+    λ b c hc hlf hcr hnul.
+      (grind only (hc), grind only (hlf), grind only (hcr), grind only (hnul)) in
+  let h0 = bit_ok 128 82 omega refl refl refl in
+  let h1 = bit_ok 64 76 omega refl refl refl in
+  let h2 = bit_ok 32 68 omega refl refl refl in
+  let h3 = bit_ok 16 85 omega refl refl refl in
+  let h4 = bit_ok 8 84 omega refl refl refl in
+  let h5 = bit_ok 4 83 omega refl refl refl in
+  let h6 = bit_ok 2 66 omega refl refl refl in
+  let h7 = bit_ok 1 65 omega refl refl refl in
+  (is-utf8-ascii (encode_pad p) (h0.0, (h1.0, (h2.0, (h3.0, (h4.0, (h5.0, (h6.0, (h7.0, record {})))))))),
+   grind only (h0, h1, h2, h3, h4, h5, h6, h7))
+
+b64_lt_128_check : ℕ → Bool
+b64_lt_128_check zero = true
+b64_lt_128_check (suc k) = ltb (b64_char k) 128 && b64_lt_128_check k
+
+b64_lt_128_sound : (m k : ℕ) → k < m → b64_lt_128_check m ≡ true → b64_char k < 128
+unfolding b64_lt_128_check
+b64_lt_128_sound zero _ h _ = absurd (omega h)
+b64_lt_128_sound (suc m) k h ok =
+  let hhead : b64_char m < 128 = grind only (ok) in
+  let htail : b64_lt_128_check m ≡ true = grind only (ok) in
+  let step : (b : Bool) → eqb k m ≡ b → b64_char k < 128 = λ b eq.
+    elim b as (λ x. eqb k m ≡ x → b64_char k < 128) [
+      true ↦ λ eq'. transport (λ j. b64_char ((sym ((eqb-eq-true_iff k m).0 eq')) j) < 128) hhead
+    | false ↦ λ ne'.
+        let hne : k ≡ m → ⊥ = λ heq. absurd (grind only (ne', (eqb-eq-true_iff k m).1 heq)) in
+        b64_lt_128_sound m k (omega (h, hne)) htail
+    ] eq in
+  step (eqb k m) refl
+
+b64_char_lt_128 : (n : ℕ) → n < 64 → b64_char n < 128
+unfolding b64_lt_128_check
+b64_char_lt_128 n h = b64_lt_128_sound 64 n h refl
+
+pub encode_b64_below_128 : (bs : List ℕ) → bytes_below 256 bs → bytes_below 128 (encode_b64 bs)
+encode_b64_below_128 [] _ = record {}
+encode_b64_below_128 [ b0 ] (h0, _) =
+  (b64_char_lt_128 (b0 / 4) (omega h0),
+   (b64_char_lt_128 ((bit_and b0 3) * 16) (grind only (bit_and-two-pow-sub-one 2 b0)),
+    (omega, (omega, record {}))))
+encode_b64_below_128 [ b0, b1 ] (h0, (h1, _)) =
+  let i1 = bit_or ((bit_and b0 3) * 16) (b1 / 16) in
+  let hi1 : i1 < 64 =
+    let hdisj : bit_and ((b0 % 4) * 16) (b1 / 16) ≡ 0 = bit_and-eq-zero 4 ((b0 % 4) * 16) (b1 / 16) omega (omega h1) in
+    let heq : i1 ≡ (b0 % 4) * 16 + b1 / 16 = ap (λ x. bit_or (x * 16) (b1 / 16)) (bit_and-two-pow-sub-one 2 b0) ∙ bit_or-eq-add ((b0 % 4) * 16) (b1 / 16) hdisj in
+    transport (λ j. (sym heq) j < 64) (omega h1) in
+  (b64_char_lt_128 (b0 / 4) (omega h0),
+   (b64_char_lt_128 i1 hi1,
+    (b64_char_lt_128 ((bit_and b1 15) * 4) (grind only (bit_and-two-pow-sub-one 4 b1)),
+     (omega, record {}))))
+encode_b64_below_128 (b0 ∷ b1 ∷ b2 ∷ rest) (h0, (h1, (h2, hrest))) =
+  let i1 = bit_or ((bit_and b0 3) * 16) (b1 / 16) in
+  let i2 = bit_or ((bit_and b1 15) * 4) (b2 / 64) in
+  let hi1 : i1 < 64 =
+    let hdisj : bit_and ((b0 % 4) * 16) (b1 / 16) ≡ 0 = bit_and-eq-zero 4 ((b0 % 4) * 16) (b1 / 16) omega (omega h1) in
+    let heq : i1 ≡ (b0 % 4) * 16 + b1 / 16 = ap (λ x. bit_or (x * 16) (b1 / 16)) (bit_and-two-pow-sub-one 2 b0) ∙ bit_or-eq-add ((b0 % 4) * 16) (b1 / 16) hdisj in
+    transport (λ j. (sym heq) j < 64) (omega h1) in
+  let hi2 : i2 < 64 =
+    let hdisj : bit_and ((b1 % 16) * 4) (b2 / 64) ≡ 0 = bit_and-eq-zero 2 ((b1 % 16) * 4) (b2 / 64) omega (omega h2) in
+    let heq : i2 ≡ (b1 % 16) * 4 + b2 / 64 = ap (λ x. bit_or (x * 4) (b2 / 64)) (bit_and-two-pow-sub-one 4 b1) ∙ bit_or-eq-add ((b1 % 16) * 4) (b2 / 64) hdisj in
+    transport (λ j. (sym heq) j < 64) (omega h2) in
+  (b64_char_lt_128 (b0 / 4) (omega h0),
+   (b64_char_lt_128 i1 hi1,
+    (b64_char_lt_128 i2 hi2,
+     (b64_char_lt_128 (bit_and b2 63) (grind only (bit_and-two-pow-sub-one 6 b2)),
+      encode_b64_below_128 rest hrest))))
+
+pub b64-field-utf8 : (s : List ℕ) → is_utf8 s ≡ true → bytes_below 256 s →
+  is_utf8 (encode_b64_field s) ≡ true
+b64-field-utf8 [] _ _ = refl
+b64-field-utf8 (x ∷ xs) _ hb =
+  is-utf8-ascii (encode_b64 (x ∷ xs)) (encode_b64_below_128 (x ∷ xs) hb)
+
+pub b64-field-clean : (s : List ℕ) → bytes_below 256 s →
+  line_clean_b (encode_b64_field s) ≡ true
+b64-field-clean [] _ = refl
+b64-field-clean (x ∷ xs) hb =
+  let hlf = encode-b64-clean byte_lf (x ∷ xs) (inr (inl refl)) hb in
+  let hcr = encode-b64-clean byte_cr (x ∷ xs) (inr (inr (inl refl))) hb in
+  let hnul = encode-b64-clean byte_nul (x ∷ xs) (inl refl) hb in
+  grind only (hlf, hcr, hnul)
+
+pub b64-field-no-space : (s : List ℕ) → bytes_below 256 s →
+  contains_byte_spec byte_space (encode_b64_field s) ≡ false
+b64-field-no-space [] _ = refl
+b64-field-no-space (x ∷ xs) hb =
+  encode-b64-clean byte_space (x ∷ xs) (inr (inr (inr refl))) hb
+
+encode_b64_nonempty : (bs : List ℕ) → bs ≢ [] → encode_b64 bs ≢ []
+encode_b64_nonempty [] h _ = h refl
+encode_b64_nonempty [ _ ] _ h = absurd (grind only (h))
+encode_b64_nonempty [ _, _ ] _ h = absurd (grind only (h))
+encode_b64_nonempty (_ ∷ _ ∷ _ ∷ _) _ h = absurd (grind only (h))
+
+pub b64-field-nonempty : (s : List ℕ) → encode_b64_field s ≢ []
+b64-field-nonempty [] h = absurd (grind only (h))
+b64-field-nonempty (x ∷ xs) h = encode_b64_nonempty (x ∷ xs) (λ e. absurd (grind only (e))) h
+
+-- ---- Seen congruence (keeps RnmSeen = List (List ℕ) completely modular) ----
+
+pub seen-has-mark-eq : (s : RnmSeen) (k : List ℕ) → seen_has (seen_mark s k) k ≡ true
+seen-has-mark-eq _ k = grind only (bytes-eq-b-refl k)
+
+pub seen-has-mark-ne : (s : RnmSeen) (k q : List ℕ) → bytes_eq_b k q ≡ false → seen_has (seen_mark s k) q ≡ seen_has s q
+seen-has-mark-ne _ _ _ h = grind only (h)
+
+abbrev seen_equiv : RnmSeen → RnmSeen → Type 0
+seen_equiv s1 s2 = (k : List ℕ) → seen_has s1 k ≡ seen_has s2 k
+
+pub seen_equiv_mark : (s1 s2 : RnmSeen) (key : List ℕ) →
+  seen_equiv s1 s2 → seen_equiv (seen_mark s1 key) (seen_mark s2 key)
+seen_equiv_mark s1 s2 key heq k = grind only (heq k)
+
+pub seen_equiv_required : (s1 s2 : RnmSeen) → seen_equiv s1 s2 → seen_required s1 ≡ seen_required s2
+seen_equiv_required s1 s2 heq =
+  grind only (heq [ 114, 101, 103, 105, 111, 110 ],
+    heq [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ],
+    heq [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ],
+    heq [ 112, 111, 114, 116, 48 ],
+    heq [ 112, 111, 114, 116, 49 ],
+    heq [ 112, 111, 114, 116, 50 ])
+
+pub map_opt_seen_equiv :
+  (r1 r2 : Option RnmState) (s1 s2 : RnmSeen) →
+  (elim r1 [ None ↦ r2 ≡ None | Some st1 ↦ elim r2 [ None ↦ ⊥ | Some st2 ↦ (st1.movie ≡ st2.movie) × (st1.section ≡ st2.section) × (st1.last_cycle ≡ st2.last_cycle) × (st1.have_event ≡ st2.have_event) × seen_equiv st1.seen st2.seen ] ]) →
+  (rest : List (List ℕ)) →
+  ((s1' s2' : RnmSeen) (m : Movie) (sec lc : ℕ) (he : Bool) →
+    seen_equiv s1' s2' →
+    decode_rnm_lines (record { movie = m; seen = s1'; section = sec; last_cycle = lc; have_event = he; }) rest
+      ≡ decode_rnm_lines (record { movie = m; seen = s2'; section = sec; last_cycle = lc; have_event = he; }) rest) →
+  elim r1 [ Some st ↦ decode_rnm_lines st rest | None ↦ None ]
+    ≡ elim r2 [ Some st ↦ decode_rnm_lines st rest | None ↦ None ]
+map_opt_seen_equiv None None _ _ _ _ _ = refl
+map_opt_seen_equiv None (Some _) _ _ h _ _ = absurd (grind only (h))
+map_opt_seen_equiv (Some _) None _ _ h _ _ = absurd h
+map_opt_seen_equiv (Some st1) (Some st2) _ _ (hm, hsec, hlc, hhe, hse) rest ih =
+  let h = ih st1.seen st2.seen st1.movie st1.section st1.last_cycle st1.have_event hse in
+  grind only (hm, hsec, hlc, hhe, h)
+
+-- ---- Per-field header helpers (adding a PowerOn field only edits `decode-power-on-step`) ----
+
+pub decode-region-encode : (r : Region) → decode_region (encode_region r) ≡ Some r
+decode-region-encode Region.Ntsc = refl
+decode-region-encode Region.Pal = refl
+decode-region-encode Region.Dendy = refl
+
+pub decode-ram-init-encode : (rm : RamInit) → RamInitValid rm → decode_ram_init (encode_ram_init rm) ≡ Some rm
+decode-ram-init-encode RamInit.Stripes _ = refl
+decode-ram-init-encode (RamInit.Fill v) hv =
+  let hhex = decode-hex-byte-encode v hv in
+  grind only (hhex)
+
+pub decode-port-device-encode : (d : PortDevice) → PortDeviceValid d → decode_port_device (encode_port_device d) ≡ Some d
+decode-port-device-encode PortDevice.None _ = refl
+decode-port-device-encode PortDevice.Gamepad _ = refl
+decode-port-device-encode PortDevice.Zapper _ = refl
+decode-port-device-encode PortDevice.PowerPad _ = refl
+decode-port-device-encode PortDevice.Arkanoid _ = refl
+decode-port-device-encode (PortDevice.Other id) hid =
+  let hu = decode-u32-encode id (omega hid) in
+  let hpre = strip-prefix-append [ 111, 116, 104, 101, 114, 58 ] (encode_decimal id) in
+  grind only (hu, hpre)
+
+pub decode-expansion-device-encode : (d : ExpansionDevice) → ExpansionDeviceValid d → decode_expansion_device (encode_expansion_device d) ≡ Some d
+decode-expansion-device-encode ExpansionDevice.None _ = refl
+decode-expansion-device-encode (ExpansionDevice.Other id) hid =
+  let hu = decode-u32-encode id (omega hid) in
+  let hpre = strip-prefix-append [ 111, 116, 104, 101, 114, 58 ] (encode_decimal id) in
+  grind only (hu, hpre)
+
+pub decode-flags-encode : (reset power : Bool) (extra : ℕ) →
+  extra < 256 → bit_and extra 3 ≡ 0 →
+  decode_flags true (encode_flags reset power extra) ≡ Some (reset, power, extra)
+decode-flags-encode false false zero _ _ = refl
+decode-flags-encode true false zero _ _ = refl
+decode-flags-encode false true zero _ _ = refl
+decode-flags-encode true true zero _ _ = refl
+decode-flags-encode false false (suc e) he hb =
+  let hh = decode-hex-byte-encode (suc e) he in
+  grind only (hh, hb)
+decode-flags-encode true false (suc e) he hb =
+  let hh = decode-hex-byte-encode (suc e) he in
+  grind only (hh, hb)
+decode-flags-encode false true (suc e) he hb =
+  let hh = decode-hex-byte-encode (suc e) he in
+  grind only (hh, hb)
+decode-flags-encode true true (suc e) he hb =
+  let hh = decode-hex-byte-encode (suc e) he in
+  grind only (hh, hb)
+
+pub decode-flags-event-encode : (reset power : Bool) →
+  decode_flags false (encode_flags reset power 0) ≡ Some (reset, power, 0)
+decode-flags-event-encode false false = refl
+decode-flags-event-encode true false = refl
+decode-flags-event-encode false true = refl
+decode-flags-event-encode true true = refl
+
+pub decode-rnm-port-encode : (d : PortDevice) (fourscore : Bool) (pad : ℕ) →
+  pad < 256 → PortPadOk d fourscore pad →
+  decode_rnm_frame_pad d fourscore (encode_rnm_port d pad fourscore) ≡ Some pad
+decode-rnm-port-encode _ true pad hpad _ = decode-pad-strict-encode pad hpad
+decode-rnm-port-encode PortDevice.Gamepad false pad hpad _ = decode-pad-strict-encode pad hpad
+decode-rnm-port-encode PortDevice.None false _ _ h0 = grind only (h0)
+decode-rnm-port-encode PortDevice.Zapper false _ _ h0 = grind only (h0)
+decode-rnm-port-encode PortDevice.PowerPad false _ _ h0 = grind only (h0)
+decode-rnm-port-encode PortDevice.Arkanoid false _ _ h0 = grind only (h0)
+decode-rnm-port-encode (PortDevice.Other _) false _ _ h0 = grind only (h0)
+
+-- ---- Clean/UTF-8 helpers for encoded fields ----
+
+pub bytes-below-append : (lim : ℕ) (a b : List ℕ) →
+  bytes_below lim a → bytes_below lim b → bytes_below lim (a ++ b)
+bytes-below-append _ [] _ _ hb = hb
+bytes-below-append lim (_ ∷ xs) b (ha, hxs) hb = (ha, bytes-below-append lim xs b hxs hb)
+
+digits-within-below-128 : (fuel n : ℕ) → n ≤ fuel → bytes_below 128 (digits_within fuel n)
+digits-within-below-128 zero n h =
+  let h0 : n ≡ 0 = omega h in
+  let hd : digit n < 128 = grind only (h0) in
+  (hd, record {})
+digits-within-below-128 (suc fuel) n h =
+  elim (ltb n 10) as (λ b. ltb n 10 ≡ b → bytes_below 128 (digits_within (suc fuel) n)) [
+    true ↦ λ lt.
+      let hd : digit n < 128 = grind only (lt) in
+      grind only (lt, hd)
+  | false ↦ λ ge.
+      let hrec = digits-within-below-128 fuel (n / 10) (omega (h, ge)) in
+      let hlast : bytes_below 128 [ digit (n % 10) ] = (omega, record {}) in
+      grind only (ge, bytes-below-append 128 (digits_within fuel (n / 10)) [ digit (n % 10) ] hrec hlast)
+  ] refl
+
+pub encode-decimal-utf8 : (n : ℕ) → is_utf8 (encode_decimal n) ≡ true
+encode-decimal-utf8 n = is-utf8-ascii (encode_decimal n) (digits-within-below-128 n n omega)
+
+pub encode-decimal-line-clean : (n : ℕ) → line_clean_b (encode_decimal n) ≡ true
+encode-decimal-line-clean n =
+  line-clean-of-clean-parts (encode_decimal n)
+    (encode-decimal-clean byte_lf n omega)
+    (encode-decimal-clean byte_cr n omega)
+    (encode-decimal-clean byte_nul n omega)
+
+pub encode-hex-byte-below-128 : (b : ℕ) → b < 256 → bytes_below 128 (encode_hex_byte b)
+encode-hex-byte-below-128 b hb =
+  (grind only (hb), (grind only (hb), record {}))
+
+pub encode-hex-byte-utf8 : (b : ℕ) → b < 256 → is_utf8 (encode_hex_byte b) ≡ true
+encode-hex-byte-utf8 b hb = is-utf8-ascii (encode_hex_byte b) (encode-hex-byte-below-128 b hb)
+
+pub encode-hex-byte-line-clean : (b : ℕ) → line_clean_b (encode_hex_byte b) ≡ true
+encode-hex-byte-line-clean b =
+  line-clean-of-clean-parts (encode_hex_byte b)
+    (encode-hex-byte-clean byte_lf b omega)
+    (encode-hex-byte-clean byte_cr b omega)
+    (encode-hex-byte-clean byte_nul b omega)
+
+pub encode-hex-bytes-below-128 : (bs : List ℕ) → bytes_below 256 bs → bytes_below 128 (encode_hex_bytes bs)
+encode-hex-bytes-below-128 [] _ = record {}
+encode-hex-bytes-below-128 (b ∷ bs) (hb, hbs) =
+  bytes-below-append 128 (encode_hex_byte b) (encode_hex_bytes bs)
+    (encode-hex-byte-below-128 b hb) (encode-hex-bytes-below-128 bs hbs)
+
+pub encode-hex-bytes-utf8 : (bs : List ℕ) → bytes_below 256 bs → is_utf8 (encode_hex_bytes bs) ≡ true
+encode-hex-bytes-utf8 bs hbs = is-utf8-ascii (encode_hex_bytes bs) (encode-hex-bytes-below-128 bs hbs)
+
+pub encode-hex-bytes-line-clean : (bs : List ℕ) → line_clean_b (encode_hex_bytes bs) ≡ true
+encode-hex-bytes-line-clean bs =
+  line-clean-of-clean-parts (encode_hex_bytes bs)
+    (encode-hex-bytes-clean byte_lf bs omega)
+    (encode-hex-bytes-clean byte_cr bs omega)
+    (encode-hex-bytes-clean byte_nul bs omega)
+
+pub encode-pad-no-space : (p : ℕ) → contains_byte_spec byte_space (encode_pad p) ≡ false
+encode-pad-no-space p =
+  let bit_ne : (b c : ℕ) → eqb c byte_space ≡ false →
+    eqb (cond (eqb (bit_and p b) 0) 46 c) byte_space ≡ false =
+    λ _ _ hc. grind only (hc) in
+  grind only (bit_ne 128 82 refl, bit_ne 64 76 refl, bit_ne 32 68 refl, bit_ne 16 85 refl,
+    bit_ne 8 84 refl, bit_ne 4 83 refl, bit_ne 2 66 refl, bit_ne 1 65 refl)
+
+pub encode-pad-nonempty : (p : ℕ) → encode_pad p ≢ []
+encode-pad-nonempty _ h = absurd (grind only (h))
+
+encode-region-clean : (r : Region) → (is_utf8 (encode_region r) ≡ true) × (line_clean_b (encode_region r) ≡ true)
+encode-region-clean Region.Ntsc = (refl, refl)
+encode-region-clean Region.Pal = (refl, refl)
+encode-region-clean Region.Dendy = (refl, refl)
+
+encode-ram-init-clean : (rm : RamInit) → RamInitValid rm → (is_utf8 (encode_ram_init rm) ≡ true) × (line_clean_b (encode_ram_init rm) ≡ true)
+encode-ram-init-clean RamInit.Stripes _ = (refl, refl)
+encode-ram-init-clean (RamInit.Fill v) hv =
+  (is-utf8-append [ 102, 105, 108, 108, 58 ] (encode_hex_byte v) refl (encode-hex-byte-utf8 v hv),
+   line-clean-of-parts [ 102, 105, 108, 108, 58 ] (encode_hex_byte v) refl (encode-hex-byte-line-clean v))
+
+encode-port-device-clean : (d : PortDevice) → (is_utf8 (encode_port_device d) ≡ true) × (line_clean_b (encode_port_device d) ≡ true)
+encode-port-device-clean PortDevice.None = (refl, refl)
+encode-port-device-clean PortDevice.Gamepad = (refl, refl)
+encode-port-device-clean PortDevice.Zapper = (refl, refl)
+encode-port-device-clean PortDevice.PowerPad = (refl, refl)
+encode-port-device-clean PortDevice.Arkanoid = (refl, refl)
+encode-port-device-clean (PortDevice.Other id) =
+  (is-utf8-append [ 111, 116, 104, 101, 114, 58 ] (encode_decimal id) refl (encode-decimal-utf8 id),
+   line-clean-of-parts [ 111, 116, 104, 101, 114, 58 ] (encode_decimal id) refl (encode-decimal-line-clean id))
+
+encode-expansion-device-clean : (d : ExpansionDevice) → (is_utf8 (encode_expansion_device d) ≡ true) × (line_clean_b (encode_expansion_device d) ≡ true)
+encode-expansion-device-clean ExpansionDevice.None = (refl, refl)
+encode-expansion-device-clean (ExpansionDevice.Other id) =
+  (is-utf8-append [ 111, 116, 104, 101, 114, 58 ] (encode_decimal id) refl (encode-decimal-utf8 id),
+   line-clean-of-parts [ 111, 116, 104, 101, 114, 58 ] (encode_decimal id) refl (encode-decimal-line-clean id))
+
+encode-flags-clean : (reset power : Bool) (extra : ℕ) → extra < 256 →
+  (is_utf8 (encode_flags reset power extra) ≡ true)
+  × (line_clean_b (encode_flags reset power extra) ≡ true)
+  × (contains_byte_spec byte_space (encode_flags reset power extra) ≡ false)
+  × (encode_flags reset power extra ≢ [])
+encode-flags-clean false false zero _ = (refl, refl, refl, λ h. absurd (grind only (h)))
+encode-flags-clean true false zero _ = (refl, refl, refl, λ h. absurd (grind only (h)))
+encode-flags-clean false true zero _ = (refl, refl, refl, λ h. absurd (grind only (h)))
+encode-flags-clean true true zero _ = (refl, refl, refl, λ h. absurd (grind only (h)))
+encode-flags-clean false false (suc e) he =
+  let heq : [ byte_plus ] ++ encode_hex_byte (suc e) ≡ encode_flags false false (suc e) = grind in
+  transport (λ j. (is_utf8 (heq j) ≡ true) × (line_clean_b (heq j) ≡ true) × (contains_byte_spec byte_space (heq j) ≡ false) × ((heq j) ≢ []))
+    (is-utf8-append [ byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-utf8 (suc e) he),
+     line-clean-of-parts [ byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-line-clean (suc e)),
+     contains-byte-false-append byte_space [ byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-clean byte_space (suc e) omega),
+     λ h. absurd (grind only (h)))
+encode-flags-clean true false (suc e) he =
+  let heq : [ 114, byte_plus ] ++ encode_hex_byte (suc e) ≡ encode_flags true false (suc e) = grind in
+  transport (λ j. (is_utf8 (heq j) ≡ true) × (line_clean_b (heq j) ≡ true) × (contains_byte_spec byte_space (heq j) ≡ false) × ((heq j) ≢ []))
+    (is-utf8-append [ 114, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-utf8 (suc e) he),
+     line-clean-of-parts [ 114, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-line-clean (suc e)),
+     contains-byte-false-append byte_space [ 114, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-clean byte_space (suc e) omega),
+     λ h. absurd (grind only (h)))
+encode-flags-clean false true (suc e) he =
+  let heq : [ 112, byte_plus ] ++ encode_hex_byte (suc e) ≡ encode_flags false true (suc e) = grind in
+  transport (λ j. (is_utf8 (heq j) ≡ true) × (line_clean_b (heq j) ≡ true) × (contains_byte_spec byte_space (heq j) ≡ false) × ((heq j) ≢ []))
+    (is-utf8-append [ 112, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-utf8 (suc e) he),
+     line-clean-of-parts [ 112, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-line-clean (suc e)),
+     contains-byte-false-append byte_space [ 112, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-clean byte_space (suc e) omega),
+     λ h. absurd (grind only (h)))
+encode-flags-clean true true (suc e) he =
+  let heq : [ 114, 112, byte_plus ] ++ encode_hex_byte (suc e) ≡ encode_flags true true (suc e) = grind in
+  transport (λ j. (is_utf8 (heq j) ≡ true) × (line_clean_b (heq j) ≡ true) × (contains_byte_spec byte_space (heq j) ≡ false) × ((heq j) ≢ []))
+    (is-utf8-append [ 114, 112, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-utf8 (suc e) he),
+     line-clean-of-parts [ 114, 112, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-line-clean (suc e)),
+     contains-byte-false-append byte_space [ 114, 112, byte_plus ] (encode_hex_byte (suc e)) refl (encode-hex-byte-clean byte_space (suc e) omega),
+     λ h. absurd (grind only (h)))
+
+encode-rnm-port-clean : (d : PortDevice) (pad : ℕ) (fourscore : Bool) →
+  (is_utf8 (encode_rnm_port d pad fourscore) ≡ true)
+  × (line_clean_b (encode_rnm_port d pad fourscore) ≡ true)
+  × (contains_byte_spec byte_space (encode_rnm_port d pad fourscore) ≡ false)
+  × (encode_rnm_port d pad fourscore ≢ [])
+encode-rnm-port-clean _ pad true =
+  let pc = pad-ascii-clean pad in
+  (pc.0, pc.1, encode-pad-no-space pad, encode-pad-nonempty pad)
+encode-rnm-port-clean PortDevice.Gamepad pad false =
+  let pc = pad-ascii-clean pad in
+  (pc.0, pc.1, encode-pad-no-space pad, encode-pad-nonempty pad)
+encode-rnm-port-clean PortDevice.None _ false = (refl, refl, refl, λ h. absurd (grind only (h)))
+encode-rnm-port-clean PortDevice.Zapper _ false = (refl, refl, refl, λ h. absurd (grind only (h)))
+encode-rnm-port-clean PortDevice.PowerPad _ false = (refl, refl, refl, λ h. absurd (grind only (h)))
+encode-rnm-port-clean PortDevice.Arkanoid _ false = (refl, refl, refl, λ h. absurd (grind only (h)))
+encode-rnm-port-clean (PortDevice.Other _) _ false = (refl, refl, refl, λ h. absurd (grind only (h)))
+
+-- ---- Splitting space-separated frame/fraw/event fields ----
+
+len-ne-zero-of-ne-nil : {A : Type 0} (xs : List A) → xs ≢ [] → eqb (length xs) 0 ≡ false
+len-ne-zero-of-ne-nil [] h = absurd (h refl)
+len-ne-zero-of-ne-nil (_ ∷ _) _ = grind
+
+pub split-spaces-exact-3 : (a b c : List ℕ) →
+  a ≢ [] → b ≢ [] → c ≢ [] →
+  contains_byte_spec byte_space a ≡ false →
+  contains_byte_spec byte_space b ≡ false →
+  contains_byte_spec byte_space c ≡ false →
+  split_spaces_exact_spec 3 (a ++ byte_space ∷ b ++ byte_space ∷ c) ≡ Some [ a, b, c ]
+split-spaces-exact-3 a b c ha hb hc hsa hsb hsc =
+  let full = a ++ byte_space ∷ (b ++ byte_space ∷ c) in
+  let rest1 = b ++ byte_space ∷ c in
+  let hfull_ne : eqb (length full) 0 ≡ false =
+    len-ne-zero-of-ne-nil full (λ he. ha (elim a as (λ x. x ++ byte_space ∷ rest1 ≡ [] → x ≡ []) [ [] ↦ λ _. refl | y ∷ ys ↦ λ e. absurd (grind only (e)) ] he)) in
+  let h1 = split-once-append byte_space a rest1 hsa in
+  let h2 = split-once-append byte_space b c hsb in
+  let h3 = split-once-none byte_space c hsc in
+  let ha_ne = len-ne-zero-of-ne-nil a ha in
+  let hb_ne = len-ne-zero-of-ne-nil b hb in
+  let hc_ne = len-ne-zero-of-ne-nil c hc in
+  let hr1_ne = len-ne-zero-of-ne-nil rest1 (λ he. hb (elim b as (λ x. x ++ byte_space ∷ c ≡ [] → x ≡ []) [ [] ↦ λ _. refl | y ∷ ys ↦ λ e. absurd (grind only (e)) ] he)) in
+  let lf : length full ≡ length a + 1 + length rest1 =
+    length-append a (byte_space ∷ rest1) ∙ omega in
+  let lr1 : length rest1 ≡ length b + 1 + length c =
+    length-append b (byte_space ∷ c) ∙ omega in
+  let lc_step : split_spaces_go (length c) c ≡ Some [ c ] =
+    elim c as (λ xs. xs ≢ [] → contains_byte_spec byte_space xs ≡ false → split_spaces_go (length xs) xs ≡ Some [ xs ]) [
+      [] ↦ λ h _. absurd (h refl)
+    | y ∷ ys ↦ λ _ hns. grind only (split-once-none byte_space (y ∷ ys) hns)
+    ] hc hsc in
+  let s2 : split_spaces_go (suc (length b + length c)) rest1 ≡ Some [ b, c ] =
+    let he : split_spaces_go (length b + length c) c ≡ split_spaces_go (length c) c =
+      split-spaces-go-enough (length b + length c) (length c) c omega omega in
+    grind only (h2, hb_ne, hc_ne, he, lc_step) in
+  let s2' : split_spaces_go (length full - 1) rest1 ≡ Some [ b, c ] =
+    split-spaces-go-enough (length full - 1) (suc (length b + length c)) rest1 (omega (lf, lr1)) (omega lr1) ∙ s2 in
+  let s1 : split_spaces_go (length full) full ≡ Some [ a, b, c ] =
+    let hf_pos : length full ≡ suc (length full - 1) = omega lf in
+    ap (λ k. split_spaces_go k full) hf_pos ∙ grind only (h1, ha_ne, hr1_ne, s2') in
+  let hassoc : a ++ byte_space ∷ b ++ byte_space ∷ c ≡ full = grind only (append_assoc) in
+  ap (split_spaces_exact_spec 3) hassoc
+    ∙ ap (λ b. cond b None (elim (split_spaces_go (length full) full) [ None ↦ None | Some ps ↦ cond (eqb (length ps) 3) (Some ps) None ])) hfull_ne
+    ∙ ap (λ r. elim r [ None ↦ None | Some ps ↦ cond (eqb (length ps) 3) (Some ps) None ]) s1
+
+pub split-spaces-exact-4 : (a b c d : List ℕ) →
+  a ≢ [] → b ≢ [] → c ≢ [] → d ≢ [] →
+  contains_byte_spec byte_space a ≡ false →
+  contains_byte_spec byte_space b ≡ false →
+  contains_byte_spec byte_space c ≡ false →
+  contains_byte_spec byte_space d ≡ false →
+  split_spaces_exact_spec 4 (a ++ byte_space ∷ b ++ byte_space ∷ c ++ byte_space ∷ d) ≡ Some [ a, b, c, d ]
+split-spaces-exact-4 a b c d ha hb hc hd hsa hsb hsc hsd =
+  let tail = b ++ byte_space ∷ c ++ byte_space ∷ d in
+  let full = a ++ byte_space ∷ tail in
+  let hfull_ne : eqb (length full) 0 ≡ false =
+    len-ne-zero-of-ne-nil full (λ he. ha (elim a as (λ x. x ++ byte_space ∷ tail ≡ [] → x ≡ []) [ [] ↦ λ _. refl | y ∷ ys ↦ λ e. absurd (grind only (e)) ] he)) in
+  let ht_ne : eqb (length tail) 0 ≡ false =
+    len-ne-zero-of-ne-nil tail (λ he. hb (elim b as (λ x. x ++ byte_space ∷ c ++ byte_space ∷ d ≡ [] → x ≡ []) [ [] ↦ λ _. refl | y ∷ ys ↦ λ e. absurd (grind only (e)) ] he)) in
+  let htail3 : split_spaces_exact_spec 3 tail ≡ Some [ b, c, d ] =
+    split-spaces-exact-3 b c d hb hc hd hsb hsc hsd in
+  let htail_go : split_spaces_go (length tail) tail ≡ Some [ b, c, d ] =
+    elim (split_spaces_go (length tail) tail) as (λ r.
+      cond (eqb (length tail) 0) None (elim r [ Some parts ↦ cond (eqb (length parts) 3) (Some parts) None | None ↦ None ]) ≡ Some [ b, c, d ] →
+      r ≡ Some [ b, c, d ]) [
+      None ↦ λ e. absurd (grind only (ht_ne, e))
+    | Some parts ↦ λ e. grind only (ht_ne, e)
+    ] htail3 in
+  let lf : length full ≡ length a + 1 + length tail =
+    length-append a (byte_space ∷ tail) ∙ omega in
+  let h1 = split-once-append byte_space a tail hsa in
+  let ha_ne = len-ne-zero-of-ne-nil a ha in
+  let ht_go' : split_spaces_go (length full - 1) tail ≡ Some [ b, c, d ] =
+    split-spaces-go-enough (length full - 1) (length tail) tail (omega lf) omega ∙ htail_go in
+  let s1 : split_spaces_go (length full) full ≡ Some [ a, b, c, d ] =
+    let hf_pos : length full ≡ suc (length full - 1) = omega lf in
+    ap (λ k. split_spaces_go k full) hf_pos ∙ grind only (h1, ha_ne, ht_ne, ht_go') in
+  let hassoc : a ++ byte_space ∷ b ++ byte_space ∷ c ++ byte_space ∷ d ≡ full = grind only (append_assoc) in
+  ap (split_spaces_exact_spec 4) hassoc
+    ∙ ap (λ b. cond b None (elim (split_spaces_go (length full) full) [ None ↦ None | Some ps ↦ cond (eqb (length ps) 4) (Some ps) None ])) hfull_ne
+    ∙ ap (λ r. elim r [ None ↦ None | Some ps ↦ cond (eqb (length ps) 4) (Some ps) None ]) s1
+
+-- ---- Raw-ports partitioning lemmas (reused in `proofs/Fm2.antt`) ----
+
+abbrev pub AllRawBelow : ℕ → List RawPortFrame → Type 0
+AllRawBelow _ [] = Unit {0}
+AllRawBelow n (r ∷ rs) = (r.frame < n) × AllRawBelow n rs
+
+pub raw-ports-for-append-lt :
+  (done todo : List RawPortFrame) (idx : ℕ) →
+  AllRawBelow idx done →
+  raw_ports_for_spec (done ++ todo) idx ≡ raw_ports_for_spec todo idx
+raw-ports-for-append-lt [] _ _ _ = refl
+raw-ports-for-append-lt (r ∷ rs) todo idx (hlt, hrs) =
+  let hne : eqb r.frame idx ≡ false = grind only (hlt) in
+  grind only (hne, raw-ports-for-append-lt rs todo idx hrs)
+
+pub raw-ports-for-sorted-gt :
+  (rs : List RawPortFrame) (idx : ℕ) →
+  RawPortsSortedFrom (idx + 1) rs →
+  raw_ports_for_spec rs idx ≡ None
+raw-ports-for-sorted-gt [] _ _ = refl
+raw-ports-for-sorted-gt (r ∷ rs) idx (hge, htail) =
+  let hne : eqb r.frame idx ≡ false = grind only (hge) in
+  let htail' : RawPortsSortedFrom (idx + 1) rs =
+    raw-ports-sorted-weaken rs (r.frame + 1) (idx + 1) (omega hge) htail in
+  grind only (hne, raw-ports-for-sorted-gt rs idx htail')
+  where
+    raw-ports-sorted-weaken : (xs : List RawPortFrame) (a b : ℕ) →
+      b ≤ a → RawPortsSortedFrom a xs → RawPortsSortedFrom b xs
+    raw-ports-sorted-weaken [] _ _ _ _ = record {}
+    raw-ports-sorted-weaken (x ∷ xs) _ _ hle (hx, hxs) = (omega (hle, hx), hxs)
+
+pub raw-ports-sorted-end-nil :
+  (n : ℕ) (rs : List RawPortFrame) →
+  RawPortsSortedFrom n rs →
+  AllRawBelow n rs →
+  rs ≡ []
+raw-ports-sorted-end-nil _ [] _ _ = refl
+raw-ports-sorted-end-nil _ (_ ∷ _) (hge, _) (hlt, _) = absurd (omega (hge, hlt))
+
+pub all-raw-below-snoc :
+  (done : List RawPortFrame) (r : RawPortFrame) (idx : ℕ) →
+  AllRawBelow idx done →
+  r.frame < idx + 1 →
+  AllRawBelow (idx + 1) (done ++ [ r ])
+all-raw-below-snoc [] _ _ _ hr = (hr, record {})
+all-raw-below-snoc (x ∷ xs) r idx (hx, hxs) hr =
+  (omega hx, all-raw-below-snoc xs r idx hxs hr)
+
+pub all-raw-below-weaken :
+  (done : List RawPortFrame) (a b : ℕ) →
+  a ≤ b →
+  AllRawBelow a done →
+  AllRawBelow b done
+all-raw-below-weaken [] _ _ _ _ = record {}
+all-raw-below-weaken (_ ∷ xs) a b hle (hx, hxs) =
+  (omega (hx, hle), all-raw-below-weaken xs a b hle hxs)
+
+-- ---- Line-splitting helpers for encoded lines ----
+
+contains-byte-get-or-false :
+  (needle : ℕ) (xs : List ℕ) (i : ℕ) →
+  i < length xs →
+  contains_byte_spec needle xs ≡ false →
+  eqb (get_or xs i 0) needle ≡ false
+contains-byte-get-or-false _ [] _ h _ = absurd (omega h)
+contains-byte-get-or-false _ (_ ∷ _) zero _ hc = grind only (hc)
+contains-byte-get-or-false needle (_ ∷ xs) (suc i) h hc =
+  contains-byte-get-or-false needle xs i (omega h) (grind only (hc))
+
+strip-suffix-none-of-no-cr :
+  (bs : List ℕ) → contains_byte_spec byte_cr bs ≡ false → strip_suffix_byte byte_cr bs ≡ None
+strip-suffix-none-of-no-cr [] _ = refl
+strip-suffix-none-of-no-cr (x ∷ xs) hc =
+  let hlast : eqb (get_or (x ∷ xs) (length (x ∷ xs) - 1) 0) byte_cr ≡ false =
+    contains-byte-get-or-false byte_cr (x ∷ xs) (length (x ∷ xs) - 1) omega hc in
+  grind only (hlast)
+
+pub split-lines-of-line : (line rest : List ℕ) →
+  line_clean_b line ≡ true →
+  split_lines_spec (line ++ byte_lf ∷ rest) ≡ line ∷ split_lines_spec rest
+split-lines-of-line line rest hclean =
+  split-lines-cons line rest (line-clean-no-lf line hclean) (strip-suffix-none-of-no-cr line (line-clean-no-cr line hclean))
+
+-- ---- Generic single-line header step ----
+
+decode-rnm-header-line-step :
+  (st st2 : RnmState) (key val tail : List ℕ) →
+  st.section ≡ 0 →
+  line_clean_b key ≡ true →
+  line_clean_b val ≡ true →
+  contains_byte_spec byte_space key ≡ false →
+  bytes_eq_b key [ 102 ] ≡ false →
+  bytes_eq_b key [ 102, 114, 97, 119 ] ≡ false →
+  bytes_eq_b key [ 101 ] ≡ false →
+  key ≢ [] →
+  decode_rnm_header_line st key val ≡ Some st2 →
+  decode_rnm_lines st (split_lines_spec ((key ++ byte_space ∷ val) ++ byte_lf ∷ tail))
+    ≡ decode_rnm_lines st2 (split_lines_spec tail)
+decode-rnm-header-line-step st st2 key val tail hsec hk_c hv_c hk_sp hnf hnfr hne hk_nn hdec =
+  let line = key ++ byte_space ∷ val in
+  let hl_c : line_clean_b line ≡ true =
+    line-clean-of-parts key (byte_space ∷ val) hk_c (line-clean-of-parts [ byte_space ] val refl hv_c) in
+  let hsp_lines = split-lines-of-line line tail hl_c in
+  let hncr = line-clean-no-cr line hl_c in
+  let hlen_ne : eqb (length line) 0 ≡ false =
+    len-ne-zero-of-ne-nil line (λ he. hk_nn (elim key as (λ x. x ++ byte_space ∷ val ≡ [] → x ≡ []) [ [] ↦ λ _. refl | y ∷ ys ↦ λ e. absurd (grind only (e)) ] he)) in
+  let hfirst = split-first-space-append key val hk_sp in
+  ap (decode_rnm_lines st) hsp_lines
+    ∙ grind only (hncr, hlen_ne, hfirst, hnf, hnfr, hne, hsec, hdec)
+
+-- Helpers for optional header fields (reused for `PowerOn` and optional header lines).
+-- When adding a new `PowerOn` field (e.g. issue #14), add one `decode-po-*-step` call
+-- in `decode-power-on-step`.
+
+abbrev seen_extends : List ℕ → RnmSeen → RnmSeen → Type 0
+seen_extends key s s2 =
+  ((q : List ℕ) → seen_has s q ≡ true → seen_has s2 q ≡ true)
+  × ((q : List ℕ) → bytes_eq_b key q ≡ false → seen_has s2 q ≡ seen_has s q)
+
+seen_extends_refl : (key : List ℕ) (s : RnmSeen) → seen_extends key s s
+seen_extends_refl _ _ = (λ _ h. h, λ _ _. refl)
+
+seen_extends_mark : (key : List ℕ) (s : RnmSeen) → seen_extends key s (seen_mark s key)
+seen_extends_mark _ _ = (λ _ h. grind only (h), λ _ hne. grind only (hne))
+
+decode-rnm-header-line-po :
+  (st : RnmState) (key val : List ℕ) (po2 : PowerOn) →
+  bytes_eq_b key [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54 ] ≡ false →
+  bytes_eq_b key [ 114, 111, 109, 45, 109, 100, 53 ] ≡ false →
+  bytes_eq_b key [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101 ] ≡ false →
+  bytes_eq_b key [ 114, 101, 103, 105, 111, 110 ] ≡ false →
+  is_power_on_key key ≡ true →
+  seen_has st.seen key ≡ false →
+  decode_power_on_field st.movie.header.power_on key val ≡ Some po2 →
+  decode_rnm_header_line st key val ≡ Some (with_header st (set_power_on st.movie.header po2) (seen_mark st.seen key))
+decode-rnm-header-line-po _ _ _ _ h0 h1 h2 h3 hipo hns hdec =
+  grind only (h0, h1, h2, h3, hipo, hns, hdec)
+
+decode-po-hex-step :
+  (h : Header) (s : RnmSeen) (po : PowerOn) (key : List ℕ) (val def : ℕ)
+  (po_updated : PowerOn) (tail : List ℕ) →
+  line_clean_b key ≡ true →
+  contains_byte_spec byte_space key ≡ false →
+  bytes_eq_b key [ 102 ] ≡ false →
+  bytes_eq_b key [ 102, 114, 97, 119 ] ≡ false →
+  bytes_eq_b key [ 101 ] ≡ false →
+  bytes_eq_b key [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54 ] ≡ false →
+  bytes_eq_b key [ 114, 111, 109, 45, 109, 100, 53 ] ≡ false →
+  bytes_eq_b key [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101 ] ≡ false →
+  bytes_eq_b key [ 114, 101, 103, 105, 111, 110 ] ≡ false →
+  key ≢ [] →
+  is_power_on_key key ≡ true →
+  seen_has s key ≡ false →
+  (val ≡ def → po_updated ≡ po) →
+  decode_power_on_field po key (encode_hex_byte val) ≡ Some po_updated →
+  (s2 : RnmSeen)
+  × (decode_rnm_lines (mk_rnm_header_state (set_power_on h po) s)
+       (split_lines_spec (encode_po_hex (key ++ [ byte_space ]) val def ++ tail))
+     ≡ decode_rnm_lines (mk_rnm_header_state (set_power_on h po_updated) s2) (split_lines_spec tail))
+  × seen_extends key s s2
+decode-po-hex-step h s po key val def po_updated tail hk_c hk_sp hnf hnfr hne hns0 hns1 hns2 hns3 hk_nn hipo hns hdef hdec =
+  elim (eqb val def) as (λ b. eqb val def ≡ b →
+    (s2 : RnmSeen)
+    × (decode_rnm_lines (mk_rnm_header_state (set_power_on h po) s)
+         (split_lines_spec (cond b [] ((key ++ [ byte_space ]) ++ encode_hex_byte val ++ [ 10 ]) ++ tail))
+       ≡ decode_rnm_lines (mk_rnm_header_state (set_power_on h po_updated) s2) (split_lines_spec tail))
+    × seen_extends key s s2) [
+    true ↦ λ eq.
+      let hpu : po ≡ po_updated = sym (hdef ((eqb-eq-true_iff val def).0 eq)) in
+      (s,
+       ap (λ p. decode_rnm_lines (mk_rnm_header_state (set_power_on h p) s) (split_lines_spec tail)) hpu,
+       seen_extends_refl key s)
+  | false ↦ λ _.
+      let hline_dec : decode_rnm_header_line (mk_rnm_header_state (set_power_on h po) s) key (encode_hex_byte val)
+                    ≡ Some (mk_rnm_header_state (set_power_on h po_updated) (seen_mark s key)) =
+        decode-rnm-header-line-po (mk_rnm_header_state (set_power_on h po) s) key (encode_hex_byte val) po_updated hns0 hns1 hns2 hns3 hipo hns hdec in
+      let hassoc : ((key ++ [ byte_space ]) ++ encode_hex_byte val ++ [ 10 ]) ++ tail
+                 ≡ (key ++ byte_space ∷ encode_hex_byte val) ++ byte_lf ∷ tail =
+        grind only (append_assoc) in
+      (seen_mark s key,
+       ap (λ bs. decode_rnm_lines (mk_rnm_header_state (set_power_on h po) s) (split_lines_spec bs)) hassoc
+         ∙ decode-rnm-header-line-step
+             (mk_rnm_header_state (set_power_on h po) s)
+             (mk_rnm_header_state (set_power_on h po_updated) (seen_mark s key))
+             key (encode_hex_byte val) tail refl hk_c (encode-hex-byte-line-clean val) hk_sp hnf hnfr hne hk_nn hline_dec,
+       seen_extends_mark key s)
+  ] refl
+
+bool_eq_true_eq : (a b : Bool) → bool_eq a b ≡ true → a ≡ b
+bool_eq_true_eq true true _ = refl
+bool_eq_true_eq false false _ = refl
+bool_eq_true_eq true false h = absurd (grind only (h))
+bool_eq_true_eq false true h = absurd (grind only (h))
+
+decode-po-bool-step :
+  (h : Header) (s : RnmSeen) (po : PowerOn) (key : List ℕ) (val def : Bool)
+  (po_updated : PowerOn) (tail : List ℕ) →
+  line_clean_b key ≡ true →
+  contains_byte_spec byte_space key ≡ false →
+  bytes_eq_b key [ 102 ] ≡ false →
+  bytes_eq_b key [ 102, 114, 97, 119 ] ≡ false →
+  bytes_eq_b key [ 101 ] ≡ false →
+  bytes_eq_b key [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54 ] ≡ false →
+  bytes_eq_b key [ 114, 111, 109, 45, 109, 100, 53 ] ≡ false →
+  bytes_eq_b key [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101 ] ≡ false →
+  bytes_eq_b key [ 114, 101, 103, 105, 111, 110 ] ≡ false →
+  key ≢ [] →
+  is_power_on_key key ≡ true →
+  seen_has s key ≡ false →
+  (val ≡ def → po_updated ≡ po) →
+  decode_power_on_field po key [ cond val 49 48 ] ≡ Some po_updated →
+  (s2 : RnmSeen)
+  × (decode_rnm_lines (mk_rnm_header_state (set_power_on h po) s)
+       (split_lines_spec (encode_po_bool (key ++ [ byte_space ]) val def ++ tail))
+     ≡ decode_rnm_lines (mk_rnm_header_state (set_power_on h po_updated) s2) (split_lines_spec tail))
+  × seen_extends key s s2
+decode-po-bool-step h s po key val def po_updated tail hk_c hk_sp hnf hnfr hne hns0 hns1 hns2 hns3 hk_nn hipo hns hdef hdec =
+  elim (bool_eq val def) as (λ b. bool_eq val def ≡ b →
+    (s2 : RnmSeen)
+    × (decode_rnm_lines (mk_rnm_header_state (set_power_on h po) s)
+         (split_lines_spec (cond b [] ((key ++ [ byte_space ]) ++ [ cond val 49 48, 10 ]) ++ tail))
+       ≡ decode_rnm_lines (mk_rnm_header_state (set_power_on h po_updated) s2) (split_lines_spec tail))
+    × seen_extends key s s2) [
+    true ↦ λ eq.
+      let hpu : po ≡ po_updated = sym (hdef (bool_eq_true_eq val def eq)) in
+      (s,
+       ap (λ p. decode_rnm_lines (mk_rnm_header_state (set_power_on h p) s) (split_lines_spec tail)) hpu,
+       seen_extends_refl key s)
+  | false ↦ λ _.
+      let vb : List ℕ = [ cond val 49 48 ] in
+      let hvc : line_clean_b vb ≡ true = elim val as (λ v. line_clean_b [ cond v 49 48 ] ≡ true) [ true ↦ refl | false ↦ refl ] in
+      let hline_dec : decode_rnm_header_line (mk_rnm_header_state (set_power_on h po) s) key vb
+                    ≡ Some (mk_rnm_header_state (set_power_on h po_updated) (seen_mark s key)) =
+        decode-rnm-header-line-po (mk_rnm_header_state (set_power_on h po) s) key vb po_updated hns0 hns1 hns2 hns3 hipo hns hdec in
+      let hassoc : ((key ++ [ byte_space ]) ++ [ cond val 49 48, 10 ]) ++ tail
+                 ≡ (key ++ byte_space ∷ vb) ++ byte_lf ∷ tail =
+        grind only (append_assoc) in
+      (seen_mark s key,
+       ap (λ bs. decode_rnm_lines (mk_rnm_header_state (set_power_on h po) s) (split_lines_spec bs)) hassoc
+         ∙ decode-rnm-header-line-step _ _ key vb tail refl hk_c hvc hk_sp hnf hnfr hne hk_nn hline_dec,
+       seen_extends_mark key s)
+  ] refl
+
+-- Self-contained round-trip for `encode_power_on`.
+-- Adding a new `PowerOn` field (e.g. issue #14) adds one `decode-po-*-step` call here.
+bytes_eq_b_sym : (a b : List ℕ) → bytes_eq_b a b ≡ bytes_eq_b b a
+bytes_eq_b_sym [] [] = refl
+bytes_eq_b_sym [] (_ ∷ _) = refl
+bytes_eq_b_sym (_ ∷ _) [] = refl
+bytes_eq_b_sym (x ∷ xs) (y ∷ ys) =
+  let hxy : eqb x y ≡ eqb y x =
+    elim (eqb x y) as (λ b1. eqb x y ≡ b1 → b1 ≡ eqb y x) [
+      true ↦ λ e. sym ((eqb-eq-true_iff y x).1 (sym ((eqb-eq-true_iff x y).0 e)))
+    | false ↦ λ e. sym (elim (eqb y x) as (λ b2. eqb y x ≡ b2 → b2 ≡ false) [
+        true ↦ λ e2. absurd (grind only (e, (eqb-eq-true_iff x y).1 (sym ((eqb-eq-true_iff y x).0 e2))))
+      | false ↦ λ _. refl
+      ] refl)
+    ] refl in
+  ap (λ r. r && bytes_eq_b xs ys) hxy ∙ ap (λ r. eqb y x && r) (bytes_eq_b_sym xs ys)
+
+pub decode-power-on-step :
+  (h : Header) (s : RnmSeen) (po : PowerOn) (tail : List ℕ) →
+  h.power_on ≡ default_power_on →
+  RamInitValid po.ram →
+  po.alignment < 256 →
+  po.ane_magic < 256 →
+  po.lxa_magic < 256 →
+  seen_has s [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ] ≡ false →
+  seen_has s [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ] ≡ false →
+  seen_has s [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99 ] ≡ false →
+  seen_has s [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99 ] ≡ false →
+  seen_has s [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100 ] ≡ false →
+  (s2 : RnmSeen)
+  × (decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec (encode_power_on po ++ tail))
+     ≡ decode_rnm_lines (mk_rnm_header_state (set_power_on h po) s2) (split_lines_spec tail))
+  × ((q : List ℕ) → seen_has s q ≡ true → seen_has s2 q ≡ true)
+  × (seen_has s2 [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ] ≡ true)
+  × (seen_has s2 [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ] ≡ true)
+  × ((q : List ℕ) → is_power_on_key q ≡ false → seen_has s2 q ≡ seen_has s q)
+decode-power-on-step h s po tail hpo_def hram halign hane hlxa ns_ram ns_align ns_ane ns_lxa ns_dmc =
+  let k_ram = [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ] in
+  let k_align = [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ] in
+  let k_ane = [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99 ] in
+  let k_lxa = [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99 ] in
+  let k_dmc = [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100 ] in
+  let po1 : PowerOn = record { ram = po.ram; alignment = h.power_on.alignment; ane_magic = default_ane_magic; lxa_magic = default_lxa_magic; unexpected_dmc_reload = default_unexpected_dmc_reload; } in
+  let po2 : PowerOn = record { ram = po.ram; alignment = po.alignment; ane_magic = default_ane_magic; lxa_magic = default_lxa_magic; unexpected_dmc_reload = default_unexpected_dmc_reload; } in
+  let po3 : PowerOn = record { ram = po.ram; alignment = po.alignment; ane_magic = po.ane_magic; lxa_magic = default_lxa_magic; unexpected_dmc_reload = default_unexpected_dmc_reload; } in
+  let po4 : PowerOn = record { ram = po.ram; alignment = po.alignment; ane_magic = po.ane_magic; lxa_magic = po.lxa_magic; unexpected_dmc_reload = default_unexpected_dmc_reload; } in
+  let s1 = seen_mark s k_ram in
+  let s2 = seen_mark s1 k_align in
+  let t_dmc = encode_po_bool (k_dmc ++ [ byte_space ]) po.unexpected_dmc_reload default_unexpected_dmc_reload ++ tail in
+  let t_lxa = encode_po_hex (k_lxa ++ [ byte_space ]) po.lxa_magic default_lxa_magic ++ t_dmc in
+  let t_ane = encode_po_hex (k_ane ++ [ byte_space ]) po.ane_magic default_ane_magic ++ t_lxa in
+  let t_align = (k_align ++ byte_space ∷ encode_decimal po.alignment) ++ byte_lf ∷ t_ane in
+  let hassoc : encode_power_on po ++ tail ≡ (k_ram ++ byte_space ∷ encode_ram_init po.ram) ++ byte_lf ∷ t_align =
+    grind only (append_assoc) in
+  let d1 : decode_rnm_header_line (mk_rnm_header_state h s) k_ram (encode_ram_init po.ram) ≡ Some (mk_rnm_header_state (set_power_on h po1) s1) =
+    grind only (ns_ram, hpo_def, decode-ram-init-encode po.ram hram) in
+  let st1 = decode-rnm-header-line-step _ _ k_ram (encode_ram_init po.ram) t_align refl refl (encode-ram-init-clean po.ram hram).1 refl refl refl refl (λ e. absurd (grind only (e))) d1 in
+  let d2 : decode_rnm_header_line (mk_rnm_header_state (set_power_on h po1) s1) k_align (encode_decimal po.alignment) ≡ Some (mk_rnm_header_state (set_power_on h po2) s2) =
+    grind only (ns_align, decode-u8-encode po.alignment (omega halign)) in
+  let st2 = decode-rnm-header-line-step _ _ k_align (encode_decimal po.alignment) t_ane refl refl (encode-decimal-line-clean po.alignment) refl refl refl refl (λ e. absurd (grind only (e))) d2 in
+  let (s3, st3, e3) = decode-po-hex-step h s2 po2 k_ane po.ane_magic default_ane_magic po3 t_lxa refl refl refl refl refl refl refl refl refl (λ e. absurd (grind only (e))) refl (grind only (ns_ane)) (λ eq. grind only (eq)) (grind only (decode-hex-byte-encode po.ane_magic hane)) in
+  let (s4, st4, e4) = decode-po-hex-step h s3 po3 k_lxa po.lxa_magic default_lxa_magic po4 t_dmc refl refl refl refl refl refl refl refl refl (λ e. absurd (grind only (e))) refl (grind only (e3.1 k_lxa refl, ns_lxa)) (λ eq. grind only (eq)) (grind only (decode-hex-byte-encode po.lxa_magic hlxa)) in
+  let (s5, st5, e5) = decode-po-bool-step h s4 po4 k_dmc po.unexpected_dmc_reload default_unexpected_dmc_reload po tail refl refl refl refl refl refl refl refl refl (λ e. absurd (grind only (e))) refl (grind only (e4.1 k_dmc refl, e3.1 k_dmc refl, ns_dmc)) (λ eq. grind only (eq)) (grind only (decode-bool-encode po.unexpected_dmc_reload)) in
+  let or_f : (b1 b2 : Bool) → (b1 || b2) ≡ false → (b1 ≡ false) × (b2 ≡ false) =
+    λ b1 b2 h. elim b1 as (λ x. (x || b2) ≡ false → (x ≡ false) × (b2 ≡ false)) [ true ↦ λ e. absurd (grind only (e)) | false ↦ λ e. (refl, e) ] h in
+  (s5,
+   ap (λ bs. decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec bs)) hassoc
+     ∙ st1 ∙ st2 ∙ st3 ∙ st4 ∙ st5,
+   λ q hq. e5.0 q (e4.0 q (e3.0 q (grind only (hq)))),
+   e5.0 k_ram (e4.0 k_ram (e3.0 k_ram (grind only (bytes-eq-b-refl k_ram)))),
+   e5.0 k_align (e4.0 k_align (e3.0 k_align (grind only (bytes-eq-b-refl k_align)))),
+   λ q hnp.
+     let (h1234, hn5) = or_f (bytes_eq_b q k_ram || bytes_eq_b q k_align || bytes_eq_b q k_ane || bytes_eq_b q k_lxa) (bytes_eq_b q k_dmc) hnp in
+     let (h123, hn4) = or_f (bytes_eq_b q k_ram || bytes_eq_b q k_align || bytes_eq_b q k_ane) (bytes_eq_b q k_lxa) h1234 in
+     let (h12, hn3) = or_f (bytes_eq_b q k_ram || bytes_eq_b q k_align) (bytes_eq_b q k_ane) h123 in
+     let (hn1, hn2) = or_f (bytes_eq_b q k_ram) (bytes_eq_b q k_align) h12 in
+     e5.1 q (bytes_eq_b_sym k_dmc q ∙ hn5) ∙ e4.1 q (bytes_eq_b_sym k_lxa q ∙ hn4) ∙ e3.1 q (bytes_eq_b_sym k_ane q ∙ hn3)
+       ∙ grind only (bytes_eq_b_sym k_ram q ∙ hn1, bytes_eq_b_sym k_align q ∙ hn2))
+
+-- ---- Full `.rnm` round-trip (`decode_movie (encode_movie m) ≡ Some m`) ----
+
+decode-opt-line-step :
+  (h h2 : Header) (s : RnmSeen) (key : List ℕ) (opt : Option (List ℕ)) (tail : List ℕ) →
+  line_clean_b key ≡ true →
+  contains_byte_spec byte_space key ≡ false →
+  bytes_eq_b key [ 102 ] ≡ false →
+  bytes_eq_b key [ 102, 114, 97, 119 ] ≡ false →
+  bytes_eq_b key [ 101 ] ≡ false →
+  key ≢ [] →
+  (opt ≡ None → h2 ≡ h) →
+  ((v : List ℕ) → opt ≡ Some v →
+    line_clean_b v ≡ true
+    × decode_rnm_header_line (mk_rnm_header_state h s) key v ≡ Some (mk_rnm_header_state h2 (seen_mark s key))) →
+  (s2 : RnmSeen)
+  × (decode_rnm_lines (mk_rnm_header_state h s)
+       (split_lines_spec (encode_opt_line (key ++ [ byte_space ]) opt ++ tail))
+     ≡ decode_rnm_lines (mk_rnm_header_state h2 s2) (split_lines_spec tail))
+  × seen_extends key s s2
+decode-opt-line-step h h2 s key None tail _ _ _ _ _ _ hnone _ =
+  (s, ap (λ hx. decode_rnm_lines (mk_rnm_header_state hx s) (split_lines_spec tail)) (sym (hnone refl)), seen_extends_refl key s)
+decode-opt-line-step h h2 s key (Some v) tail hk_c hk_sp hnf hnfr hne hk_nn _ hsome =
+  let (hvc, hdec) = hsome v refl in
+  let hassoc : ((key ++ [ byte_space ]) ++ v ++ [ 10 ]) ++ tail
+             ≡ (key ++ byte_space ∷ v) ++ byte_lf ∷ tail =
+    grind only (append_assoc) in
+  (seen_mark s key,
+   ap (λ bs. decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec bs)) hassoc
+     ∙ decode-rnm-header-line-step _ _ key v tail refl hk_c hvc hk_sp hnf hnfr hne hk_nn hdec,
+   seen_extends_mark key s)
+
+decode-flag-line-step :
+  (h h2 : Header) (s : RnmSeen) (key : List ℕ) (flag : Bool) (tail : List ℕ) →
+  line_clean_b key ≡ true →
+  contains_byte_spec byte_space key ≡ false →
+  bytes_eq_b key [ 102 ] ≡ false →
+  bytes_eq_b key [ 102, 114, 97, 119 ] ≡ false →
+  bytes_eq_b key [ 101 ] ≡ false →
+  key ≢ [] →
+  (flag ≡ false → h2 ≡ h) →
+  (flag ≡ true → decode_rnm_header_line (mk_rnm_header_state h s) key [ 49 ] ≡ Some (mk_rnm_header_state h2 (seen_mark s key))) →
+  (s2 : RnmSeen)
+  × (decode_rnm_lines (mk_rnm_header_state h s)
+       (split_lines_spec (encode_flag_line (key ++ [ byte_space, 49, 10 ]) flag ++ tail))
+     ≡ decode_rnm_lines (mk_rnm_header_state h2 s2) (split_lines_spec tail))
+  × seen_extends key s s2
+decode-flag-line-step h h2 s key false tail _ _ _ _ _ _ hff _ =
+  (s, ap (λ hx. decode_rnm_lines (mk_rnm_header_state hx s) (split_lines_spec tail)) (sym (hff refl)), seen_extends_refl key s)
+decode-flag-line-step h h2 s key true tail hk_c hk_sp hnf hnfr hne hk_nn _ hft =
+  let hassoc : (key ++ [ byte_space, 49, 10 ]) ++ tail
+             ≡ (key ++ byte_space ∷ [ 49 ]) ++ byte_lf ∷ tail =
+    grind only (append_assoc) in
+  (seen_mark s key,
+   ap (λ bs. decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec bs)) hassoc
+     ∙ decode-rnm-header-line-step _ _ key [ 49 ] tail refl hk_c refl hk_sp hnf hnfr hne hk_nn (hft refl),
+   seen_extends_mark key s)
+
+set2-eq-of-len2 : {A : Type 0} (xs : List A) (d0 d1 : A) →
+  length xs ≡ 2 →
+  set (set [ d0, d1 ] 0 (get_or xs 0 d0)) 1 (get_or xs 1 d0) ≡ xs
+set2-eq-of-len2 [] _ _ hl = absurd (omega hl)
+set2-eq-of-len2 [ _ ] _ _ hl = absurd (omega hl)
+set2-eq-of-len2 [ _, _ ] _ _ _ = refl
+set2-eq-of-len2 (_ ∷ _ ∷ _ ∷ _) _ _ hl = absurd (omega hl)
+
+decode-encode-comments :
+  (h : Header) (s : RnmSeen) (cs : List (List ℕ)) (tail : List ℕ) →
+  CommentsValid cs →
+  decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec (encode_comments cs ++ tail))
+    ≡ decode_rnm_lines
+        (mk_rnm_header_state
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments ++ cs;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          }) s)
+        (split_lines_spec tail)
+decode-encode-comments h s [] tail _ =
+  ap (λ cs. decode_rnm_lines (mk_rnm_header_state (record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = cs;
+    subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+  }) s) (split_lines_spec tail)) (sym (append_nil h.comments))
+decode-encode-comments h s (c ∷ cs) tail ((_, hcc), hcs) =
+  let k = [ 99, 111, 109, 109, 101, 110, 116 ] in
+  let h1 : Header = record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments ++ [ c ];
+    subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+  } in
+  let hassoc : ((k ++ [ byte_space ]) ++ c ++ [ 10 ] ++ encode_comments cs) ++ tail
+             ≡ (k ++ byte_space ∷ c) ++ byte_lf ∷ (encode_comments cs ++ tail) =
+    grind only (append_assoc) in
+  let st = decode-rnm-header-line-step (mk_rnm_header_state h s) (mk_rnm_header_state h1 s)
+    k c (encode_comments cs ++ tail) refl refl hcc refl refl refl refl (λ e. absurd (grind only (e))) refl in
+  ap (λ bs. decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec bs)) hassoc
+    ∙ st ∙ decode-encode-comments h1 s cs tail hcs
+    ∙ grind only (append_assoc)
+
+decode-encode-subtitles :
+  (h : Header) (s : RnmSeen) (ss : List Subtitle) (tail : List ℕ) →
+  SubtitlesValid ss →
+  decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec (encode_subtitles ss ++ tail))
+    ≡ decode_rnm_lines
+        (mk_rnm_header_state
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles ++ ss; savestate = h.savestate; extras = h.extras;
+          }) s)
+        (split_lines_spec tail)
+decode-encode-subtitles h s [] tail _ =
+  ap (λ ss. decode_rnm_lines (mk_rnm_header_state (record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = ss; savestate = h.savestate; extras = h.extras;
+  }) s) (split_lines_spec tail)) (sym (append_nil h.subtitles))
+decode-encode-subtitles h s (sub ∷ ss) tail (hf, (_, htc), hss) =
+  let k = [ 115, 117, 98, 116, 105, 116, 108, 101 ] in
+  let v = encode_decimal sub.frame ++ byte_space ∷ sub.text in
+  let hvc : line_clean_b v ≡ true =
+    line-clean-of-parts (encode_decimal sub.frame) (byte_space ∷ sub.text)
+      (encode-decimal-line-clean sub.frame)
+      (line-clean-of-parts [ byte_space ] sub.text refl htc) in
+  let hsub_dec : decode_rnm_subtitle v ≡ Some sub =
+    grind only (split-first-space-append (encode_decimal sub.frame) sub.text (encode-decimal-clean byte_space sub.frame omega),
+                decode-u64-encode sub.frame (omega hf)) in
+  let h1 : Header = record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = h.subtitles ++ [ sub ]; savestate = h.savestate; extras = h.extras;
+  } in
+  let hassoc : ((k ++ [ byte_space ]) ++ encode_decimal sub.frame ++ [ byte_space ] ++ sub.text ++ [ 10 ] ++ encode_subtitles ss) ++ tail
+             ≡ (k ++ byte_space ∷ v) ++ byte_lf ∷ (encode_subtitles ss ++ tail) =
+    grind only (append_assoc) in
+  let st = decode-rnm-header-line-step (mk_rnm_header_state h s) (mk_rnm_header_state h1 s)
+    k v (encode_subtitles ss ++ tail) refl refl hvc refl refl refl refl (λ e. absurd (grind only (e)))
+    (grind only (hsub_dec)) in
+  ap (λ bs. decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec bs)) hassoc
+    ∙ st ∙ decode-encode-subtitles h1 s ss tail hss
+    ∙ grind only (append_assoc)
+
+decode-encode-extras :
+  (h : Header) (s : RnmSeen) (exs : List ExtraHeader) (tail : List ℕ) →
+  ExtrasValid exs →
+  decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec (encode_extras exs ++ tail))
+    ≡ decode_rnm_lines
+        (mk_rnm_header_state
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras ++ exs;
+          }) s)
+        (split_lines_spec tail)
+decode-encode-extras h s [] tail _ =
+  ap (λ exs. decode_rnm_lines (mk_rnm_header_state (record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = h.subtitles; savestate = h.savestate; extras = exs;
+  }) s) (split_lines_spec tail)) (sym (append_nil h.extras))
+decode-encode-extras h s (ex ∷ exs) tail ((_, hkc), (_, hvc), hexs) =
+  let k = [ 101, 120, 116, 114, 97 ] in
+  let hkn : eqb (length ex.key) 0 ≡ false = grind only (hkc) in
+  let hk_sp : contains_byte_spec byte_space ex.key ≡ false = grind only (hkc) in
+  let hk_lc : line_clean_b ex.key ≡ true = grind only (hkc) in
+  let h1 : Header = record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = h.subtitles; savestate = h.savestate; extras = h.extras ++ [ ex ];
+  } in
+  let hstep = elim ex.value as (λ ev. line_clean_b ev ≡ true →
+      decode_rnm_lines (mk_rnm_header_state h s)
+        (split_lines_spec ((cond (eqb (length ev) 0) (k ++ [ byte_space ] ++ ex.key ++ [ 10 ]) (k ++ [ byte_space ] ++ ex.key ++ [ byte_space ] ++ ev ++ [ 10 ]) ++ encode_extras exs) ++ tail))
+        ≡ decode_rnm_lines (mk_rnm_header_state (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras ++ [ record { key = ex.key; value = ev; } ];
+          }) s) (split_lines_spec (encode_extras exs ++ tail))) [
+      [] ↦ λ _.
+        let hassoc : (k ++ [ byte_space ] ++ ex.key ++ [ 10 ] ++ encode_extras exs) ++ tail
+                   ≡ (k ++ byte_space ∷ ex.key) ++ byte_lf ∷ (encode_extras exs ++ tail) =
+          grind only (append_assoc) in
+        ap (λ bs. decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec bs)) hassoc
+          ∙ decode-rnm-header-line-step _ _ k ex.key (encode_extras exs ++ tail) refl refl hk_lc refl refl refl refl (λ e. absurd (grind only (e)))
+              (grind only (split-first-space-none ex.key hk_sp, hkn))
+    | y ∷ ys ↦ λ hevc.
+        let v = ex.key ++ byte_space ∷ (y ∷ ys) in
+        let hvl : line_clean_b v ≡ true =
+          line-clean-of-parts ex.key (byte_space ∷ (y ∷ ys)) hk_lc (line-clean-of-parts [ byte_space ] (y ∷ ys) refl hevc) in
+        let hlen_ne : eqb (length (y ∷ ys)) 0 ≡ false = len-ne-zero-of-ne-nil (y ∷ ys) (λ e. absurd (grind only (e))) in
+        let hassoc : ((k ++ [ byte_space ] ++ ex.key ++ [ byte_space ] ++ (y ∷ ys) ++ [ 10 ]) ++ encode_extras exs) ++ tail
+                   ≡ (k ++ byte_space ∷ v) ++ byte_lf ∷ (encode_extras exs ++ tail) =
+          grind only (append_assoc) in
+        ap (λ b. decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec ((cond b (k ++ [ byte_space ] ++ ex.key ++ [ 10 ]) (k ++ [ byte_space ] ++ ex.key ++ [ byte_space ] ++ (y ∷ ys) ++ [ 10 ]) ++ encode_extras exs) ++ tail))) hlen_ne
+          ∙ ap (λ bs. decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec bs)) hassoc
+          ∙ decode-rnm-header-line-step _ _ k v (encode_extras exs ++ tail) refl refl hvl refl refl refl refl (λ e. absurd (grind only (e)))
+              (grind only (split-first-space-append ex.key (y ∷ ys) hk_sp, hkn))
+    ] hvc in
+  hstep ∙ decode-encode-extras h1 s exs tail hexs ∙ grind only (append_assoc)
+
+peel_l : (p x acc : List ℕ) → (p ++ x) ++ acc ≡ p ++ (x ++ acc)
+peel_l p x acc = append_assoc p x acc
+
+peel_line_l : (p k v acc : List ℕ) → (((p ++ k) ++ v) ++ [ 10 ]) ++ acc ≡ p ++ (((k ++ v) ++ [ 10 ]) ++ acc)
+peel_line_l p k v acc = grind only (append_assoc)
+
+encode-header-reassoc : (h : Header) (tail : List ℕ) →
+  encode_header h ++ tail
+    ≡ encode_opt_line [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54, 32 ] (encode_opt_hex h.rom_sha256)
+      ++ (encode_opt_line [ 114, 111, 109, 45, 109, 100, 53, 32 ] (encode_opt_hex h.rom_md5)
+      ++ (encode_opt_line [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename
+      ++ (([ 114, 101, 103, 105, 111, 110, 32 ] ++ encode_region h.region ++ [ 10 ])
+      ++ (encode_power_on h.power_on
+      ++ (([ 112, 111, 114, 116, 48, 32 ] ++ encode_port_device (get_or h.ports 0 PortDevice.None) ++ [ 10 ])
+      ++ (([ 112, 111, 114, 116, 49, 32 ] ++ encode_port_device (get_or h.ports 1 PortDevice.None) ++ [ 10 ])
+      ++ (([ 112, 111, 114, 116, 50, 32 ] ++ encode_expansion_device h.expansion ++ [ 10 ])
+      ++ (([ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ])
+      ++ (encode_opt_line [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_opt_u32 h.emu_version)
+      ++ (encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid
+      ++ (([ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ])
+      ++ (encode_flag_line [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, 49, 10 ] h.fourscore
+      ++ (encode_flag_line [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] h.microphone
+      ++ (encode_flag_line [ 102, 100, 115, 32, 49, 10 ] h.fds
+      ++ (encode_flag_line [ 110, 101, 119, 45, 112, 112, 117, 32, 49, 10 ] h.new_ppu
+      ++ (encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate
+      ++ (encode_comments h.comments
+      ++ (encode_subtitles h.subtitles
+      ++ (encode_extras h.extras ++ tail)))))))))))))))))))
+encode-header-reassoc h tail =
+  let p0_v = get_or h.ports 0 PortDevice.None in
+  let p1_v = get_or h.ports 1 PortDevice.None in
+  let l_sha = encode_opt_line [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54, 32 ] (encode_opt_hex h.rom_sha256) in
+  let l_md5 = encode_opt_line [ 114, 111, 109, 45, 109, 100, 53, 32 ] (encode_opt_hex h.rom_md5) in
+  let l_fn = encode_opt_line [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename in
+  let l_reg = [ 114, 101, 103, 105, 111, 110, 32 ] ++ encode_region h.region ++ [ 10 ] in
+  let l_po = encode_power_on h.power_on in
+  let l_p0 = [ 112, 111, 114, 116, 48, 32 ] ++ encode_port_device p0_v ++ [ 10 ] in
+  let l_p1 = [ 112, 111, 114, 116, 49, 32 ] ++ encode_port_device p1_v ++ [ 10 ] in
+  let l_p2 = [ 112, 111, 114, 116, 50, 32 ] ++ encode_expansion_device h.expansion ++ [ 10 ] in
+  let l_fm2v = [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ] in
+  let l_emu = encode_opt_line [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_opt_u32 h.emu_version) in
+  let l_guid = encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid in
+  let l_rc = [ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ] in
+  let l_fs = encode_flag_line [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, 49, 10 ] h.fourscore in
+  let l_mic = encode_flag_line [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] h.microphone in
+  let l_fds = encode_flag_line [ 102, 100, 115, 32, 49, 10 ] h.fds in
+  let l_nppu = encode_flag_line [ 110, 101, 119, 45, 112, 112, 117, 32, 49, 10 ] h.new_ppu in
+  let l_ss = encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate in
+  let l_cs = encode_comments h.comments in
+  let l_sub = encode_subtitles h.subtitles in
+  let l_exs = encode_extras h.extras in
+  let t_sub = l_exs ++ tail in
+  let t_cs = l_sub ++ t_sub in
+  let t_ss = l_cs ++ t_cs in
+  let t_nppu = l_ss ++ t_ss in
+  let t_fds = l_nppu ++ t_nppu in
+  let t_mic = l_fds ++ t_fds in
+  let t_fs = l_mic ++ t_mic in
+  let t_rc = l_fs ++ t_fs in
+  let t_guid = l_rc ++ t_rc in
+  let t_emu = l_guid ++ t_guid in
+  let t_fm2v = l_emu ++ t_emu in
+  let t_p2 = l_fm2v ++ t_fm2v in
+  let t_p1 = l_p2 ++ t_p2 in
+  let t_p0 = l_p1 ++ t_p1 in
+  let t_po = l_p0 ++ t_p0 in
+  let t_reg = l_po ++ t_po in
+  let t_fn = l_reg ++ t_reg in
+  let t_md5 = l_fn ++ t_fn in
+  let t_sha = l_md5 ++ t_md5 in
+  let p1 = l_sha ++ l_md5 ++ l_fn in
+  let p2 = p1 ++ [ 114, 101, 103, 105, 111, 110, 32 ] ++ encode_region h.region ++ [ 10 ] ++ l_po in
+  let p3 = p2 ++ [ 112, 111, 114, 116, 48, 32 ] ++ encode_port_device p0_v ++ [ 10 ] in
+  let p4 = p3 ++ [ 112, 111, 114, 116, 49, 32 ] ++ encode_port_device p1_v ++ [ 10 ] in
+  let p5 = p4 ++ [ 112, 111, 114, 116, 50, 32 ] ++ encode_expansion_device h.expansion ++ [ 10 ] in
+  let p6 = p5 ++ [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ] ++ l_emu ++ l_guid in
+  let p7 = p6 ++ [ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ] in
+  peel_l (p7 ++ l_fs ++ l_mic ++ l_fds ++ l_nppu ++ l_ss ++ l_cs ++ l_sub) l_exs tail
+    ∙ peel_l (p7 ++ l_fs ++ l_mic ++ l_fds ++ l_nppu ++ l_ss ++ l_cs) l_sub t_sub
+    ∙ peel_l (p7 ++ l_fs ++ l_mic ++ l_fds ++ l_nppu ++ l_ss) l_cs t_cs
+    ∙ peel_l (p7 ++ l_fs ++ l_mic ++ l_fds ++ l_nppu) l_ss t_ss
+    ∙ peel_l (p7 ++ l_fs ++ l_mic ++ l_fds) l_nppu t_nppu
+    ∙ peel_l (p7 ++ l_fs ++ l_mic) l_fds t_fds
+    ∙ peel_l (p7 ++ l_fs) l_mic t_mic
+    ∙ peel_l p7 l_fs t_fs
+    ∙ peel_line_l p6 [ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] (encode_decimal h.rerecord_count) t_rc
+    ∙ peel_l (p5 ++ [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ] ++ l_emu) l_guid t_guid
+    ∙ peel_l (p5 ++ [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ]) l_emu t_emu
+    ∙ peel_line_l p5 [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_decimal h.version) t_fm2v
+    ∙ peel_line_l p4 [ 112, 111, 114, 116, 50, 32 ] (encode_expansion_device h.expansion) t_p2
+    ∙ peel_line_l p3 [ 112, 111, 114, 116, 49, 32 ] (encode_port_device p1_v) t_p1
+    ∙ peel_line_l p2 [ 112, 111, 114, 116, 48, 32 ] (encode_port_device p0_v) t_p0
+    ∙ peel_l (p1 ++ [ 114, 101, 103, 105, 111, 110, 32 ] ++ encode_region h.region ++ [ 10 ]) l_po t_po
+    ∙ peel_line_l p1 [ 114, 101, 103, 105, 111, 110, 32 ] (encode_region h.region) t_reg
+    ∙ peel_l (l_sha ++ l_md5) l_fn t_fn
+    ∙ peel_l l_sha l_md5 t_md5
+
+decode-encode-header-p1 :
+  (h : Header) (t_po : List ℕ) →
+  OptLineValid h.rom_filename →
+  OptBytesValid 32 h.rom_sha256 →
+  OptBytesValid 16 h.rom_md5 →
+  RamInitValid h.power_on.ram →
+  h.power_on.alignment < 256 →
+  h.power_on.ane_magic < 256 →
+  h.power_on.lxa_magic < 256 →
+  (let d = default_header in
+   let h5 : Header = set_power_on (record { version = d.version; emu_version = d.emu_version; guid = d.guid; rom_filename = h.rom_filename; rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = d.rerecord_count; power_on = d.power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; }) h.power_on in
+   (s5 : RnmSeen)
+   × (seen_has s5 [ 114, 101, 103, 105, 111, 110 ] ≡ true)
+   × (seen_has s5 [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ] ≡ true)
+   × (seen_has s5 [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ] ≡ true)
+   × ((q : List ℕ) → is_power_on_key q ≡ false → bytes_eq_b [ 114, 101, 103, 105, 111, 110 ] q ≡ false → bytes_eq_b [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54 ] q ≡ false → bytes_eq_b [ 114, 111, 109, 45, 109, 100, 53 ] q ≡ false → bytes_eq_b [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101 ] q ≡ false → seen_has s5 q ≡ false)
+   × (decode_rnm_lines init_rnm_state (split_lines_spec
+        (encode_opt_line [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54, 32 ] (encode_opt_hex h.rom_sha256)
+         ++ (encode_opt_line [ 114, 111, 109, 45, 109, 100, 53, 32 ] (encode_opt_hex h.rom_md5)
+         ++ (encode_opt_line [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename
+         ++ (([ 114, 101, 103, 105, 111, 110, 32 ] ++ encode_region h.region ++ [ 10 ])
+         ++ (encode_power_on h.power_on ++ t_po))))))
+      ≡ decode_rnm_lines (mk_rnm_header_state h5 s5) (split_lines_spec t_po)))
+decode-encode-header-p1 h t_po hfn hsha hmd5 hram halign hane hlxa =
+  let d = default_header in
+  let k_sha = [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54 ] in
+  let k_md5 = [ 114, 111, 109, 45, 109, 100, 53 ] in
+  let k_fn = [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101 ] in
+  let k_region = [ 114, 101, 103, 105, 111, 110 ] in
+  let t_reg = encode_power_on h.power_on ++ t_po in
+  let t_fn = ([ 114, 101, 103, 105, 111, 110, 32 ] ++ encode_region h.region ++ [ 10 ]) ++ t_reg in
+  let t_md5 = encode_opt_line [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename ++ t_fn in
+  let t_sha = encode_opt_line [ 114, 111, 109, 45, 109, 100, 53, 32 ] (encode_opt_hex h.rom_md5) ++ t_md5 in
+  let h1 : Header = record { version = d.version; emu_version = d.emu_version; guid = d.guid; rom_filename = d.rom_filename; rom_sha256 = h.rom_sha256; rom_md5 = d.rom_md5; region = d.region; rerecord_count = d.rerecord_count; power_on = d.power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; } in
+  let (s1, st1, e1) = decode-opt-line-step d h1 empty_seen k_sha (encode_opt_hex h.rom_sha256) t_sha refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ he. grind only (he))
+    (λ v hv. elim h.rom_sha256 as (λ r. h.rom_sha256 ≡ r → OptBytesValid 32 r → encode_opt_hex r ≡ Some v → line_clean_b v ≡ true × decode_rnm_header_line (mk_rnm_header_state d empty_seen) k_sha v ≡ Some (mk_rnm_header_state h1 (seen_mark empty_seen k_sha))) [
+        None ↦ λ _ _ e. absurd (grind only (e))
+      | Some bs ↦ λ hsr (hl, hb) e.
+          let hveq : encode_hex_bytes bs ≡ v = grind only (e) in
+          let hdec : decode_hex_bytes 32 v ≡ Some bs =
+            ap (decode_hex_bytes 32) (sym hveq) ∙ transport (λ j. decode_hex_bytes (hl j) (encode_hex_bytes bs) ≡ Some bs) (decode-hex-bytes-encode bs hb) in
+          (ap line_clean_b (sym hveq) ∙ encode-hex-bytes-line-clean bs,
+           ap (λ r. elim r [ None ↦ None | Some dg ↦ Some (mk_rnm_header_state (record { version = d.version; emu_version = d.emu_version; guid = d.guid; rom_filename = d.rom_filename; rom_sha256 = Some dg; rom_md5 = d.rom_md5; region = d.region; rerecord_count = d.rerecord_count; power_on = d.power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; }) (seen_mark empty_seen k_sha)) ]) hdec
+             ∙ ap (λ sha. Some (mk_rnm_header_state (record { version = d.version; emu_version = d.emu_version; guid = d.guid; rom_filename = d.rom_filename; rom_sha256 = sha; rom_md5 = d.rom_md5; region = d.region; rerecord_count = d.rerecord_count; power_on = d.power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; }) (seen_mark empty_seen k_sha))) (sym hsr))
+      ] refl hsha hv) in
+  let h2 : Header = record { version = d.version; emu_version = d.emu_version; guid = d.guid; rom_filename = d.rom_filename; rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = d.region; rerecord_count = d.rerecord_count; power_on = d.power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; } in
+  let (s2, st2, e2) = decode-opt-line-step h1 h2 s1 k_md5 (encode_opt_hex h.rom_md5) t_md5 refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ he. grind only (he))
+    (λ v hv. elim h.rom_md5 as (λ r. h.rom_md5 ≡ r → OptBytesValid 16 r → encode_opt_hex r ≡ Some v → line_clean_b v ≡ true × decode_rnm_header_line (mk_rnm_header_state h1 s1) k_md5 v ≡ Some (mk_rnm_header_state h2 (seen_mark s1 k_md5))) [
+        None ↦ λ _ _ e. absurd (grind only (e))
+      | Some bs ↦ λ hmr (hl, hb) e.
+          let hveq : encode_hex_bytes bs ≡ v = grind only (e) in
+          let hdec : decode_hex_bytes 16 v ≡ Some bs =
+            ap (decode_hex_bytes 16) (sym hveq) ∙ transport (λ j. decode_hex_bytes (hl j) (encode_hex_bytes bs) ≡ Some bs) (decode-hex-bytes-encode bs hb) in
+          (ap line_clean_b (sym hveq) ∙ encode-hex-bytes-line-clean bs,
+           ap (λ b. cond b None (elim (decode_hex_bytes 16 v) [ None ↦ None | Some dg ↦ Some (mk_rnm_header_state (record { version = h1.version; emu_version = h1.emu_version; guid = h1.guid; rom_filename = h1.rom_filename; rom_sha256 = h1.rom_sha256; rom_md5 = Some dg; region = h1.region; rerecord_count = h1.rerecord_count; power_on = h1.power_on; ports = h1.ports; expansion = h1.expansion; fourscore = h1.fourscore; microphone = h1.microphone; fds = h1.fds; new_ppu = h1.new_ppu; comments = h1.comments; subtitles = h1.subtitles; savestate = h1.savestate; extras = h1.extras; }) (seen_mark s1 k_md5)) ])) (e1.1 k_md5 refl)
+             ∙ ap (λ r. elim r [ None ↦ None | Some dg ↦ Some (mk_rnm_header_state (record { version = h1.version; emu_version = h1.emu_version; guid = h1.guid; rom_filename = h1.rom_filename; rom_sha256 = h1.rom_sha256; rom_md5 = Some dg; region = h1.region; rerecord_count = h1.rerecord_count; power_on = h1.power_on; ports = h1.ports; expansion = h1.expansion; fourscore = h1.fourscore; microphone = h1.microphone; fds = h1.fds; new_ppu = h1.new_ppu; comments = h1.comments; subtitles = h1.subtitles; savestate = h1.savestate; extras = h1.extras; }) (seen_mark s1 k_md5)) ]) hdec
+             ∙ ap (λ md. Some (mk_rnm_header_state (record { version = h1.version; emu_version = h1.emu_version; guid = h1.guid; rom_filename = h1.rom_filename; rom_sha256 = h1.rom_sha256; rom_md5 = md; region = h1.region; rerecord_count = h1.rerecord_count; power_on = h1.power_on; ports = h1.ports; expansion = h1.expansion; fourscore = h1.fourscore; microphone = h1.microphone; fds = h1.fds; new_ppu = h1.new_ppu; comments = h1.comments; subtitles = h1.subtitles; savestate = h1.savestate; extras = h1.extras; }) (seen_mark s1 k_md5))) (sym hmr))
+      ] refl hmd5 hv) in
+  let h3 : Header = record { version = d.version; emu_version = d.emu_version; guid = d.guid; rom_filename = h.rom_filename; rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = d.region; rerecord_count = d.rerecord_count; power_on = d.power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; } in
+  let (s3, st3, e3) = decode-opt-line-step h2 h3 s2 k_fn h.rom_filename t_fn refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ he. grind only (he))
+    (λ v hv. (grind only (hfn, hv), grind only (hv, e2.1 k_fn refl, e1.1 k_fn refl))) in
+  let h4 : Header = record { version = d.version; emu_version = d.emu_version; guid = d.guid; rom_filename = h.rom_filename; rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = d.rerecord_count; power_on = d.power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; } in
+  let s4 = seen_mark s3 k_region in
+  let st4 = decode-rnm-header-line-step (mk_rnm_header_state h3 s3) (mk_rnm_header_state h4 s4)
+    k_region (encode_region h.region) t_reg refl refl (encode-region-clean h.region).1 refl refl refl refl (λ e. absurd (grind only (e)))
+    (grind only (e3.1 k_region refl, e2.1 k_region refl, e1.1 k_region refl, decode-region-encode h.region)) in
+  let h5 : Header = set_power_on h4 h.power_on in
+  let not_po : (q : List ℕ) → is_power_on_key q ≡ true → seen_has s4 q ≡ false =
+    λ q hq. grind only (e3.1 q (grind only (hq)), e2.1 q (grind only (hq)), e1.1 q (grind only (hq)), hq) in
+  let (s5, st5, po_mono, po_ram, po_align, po_other) = decode-power-on-step h4 s4 h.power_on t_po refl hram halign hane hlxa
+    (not_po [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ] refl)
+    (not_po [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ] refl)
+    (not_po [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99 ] refl)
+    (not_po [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99 ] refl)
+    (not_po [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100 ] refl) in
+  let hassoc_reg : t_fn ≡ (k_region ++ byte_space ∷ encode_region h.region) ++ byte_lf ∷ t_reg =
+    grind only (append_assoc) in
+  (s5,
+   po_mono k_region (grind only (bytes-eq-b-refl k_region)),
+   po_ram,
+   po_align,
+   λ q hnp hnr hns hnm hnf. po_other q hnp ∙ grind only (hnr, e3.1 q hnf, e2.1 q hnm, e1.1 q hns),
+   st1 ∙ st2 ∙ st3 ∙ ap (λ bs. decode_rnm_lines (mk_rnm_header_state h3 s3) (split_lines_spec bs)) hassoc_reg ∙ st4 ∙ st5)
+
+decode-encode-header-p2 :
+  (h h5 : Header) (s5 : RnmSeen) (tail : List ℕ) →
+  h5 ≡ set_power_on (record { version = default_header.version; emu_version = default_header.emu_version; guid = default_header.guid; rom_filename = h.rom_filename; rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = default_header.rerecord_count; power_on = default_header.power_on; ports = default_header.ports; expansion = default_header.expansion; fourscore = default_header.fourscore; microphone = default_header.microphone; fds = default_header.fds; new_ppu = default_header.new_ppu; comments = default_header.comments; subtitles = default_header.subtitles; savestate = default_header.savestate; extras = default_header.extras; }) h.power_on →
+  seen_has s5 [ 114, 101, 103, 105, 111, 110 ] ≡ true →
+  seen_has s5 [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ] ≡ true →
+  seen_has s5 [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ] ≡ true →
+  ((q : List ℕ) → is_power_on_key q ≡ false → bytes_eq_b [ 114, 101, 103, 105, 111, 110 ] q ≡ false → bytes_eq_b [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54 ] q ≡ false → bytes_eq_b [ 114, 111, 109, 45, 109, 100, 53 ] q ≡ false → bytes_eq_b [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101 ] q ≡ false → seen_has s5 q ≡ false) →
+  h.version < 2 ^ 32 →
+  (elim h.emu_version [ None ↦ Unit {0} | Some v ↦ v < 2 ^ 32 ]) →
+  OptNonEmptyLineValid h.guid →
+  h.rerecord_count < 2 ^ 64 →
+  length h.ports ≡ 2 →
+  PortDeviceValid (get_or h.ports 0 PortDevice.None) →
+  PortDeviceValid (get_or h.ports 1 PortDevice.None) →
+  ExpansionDeviceValid h.expansion →
+  CommentsValid h.comments →
+  SubtitlesValid h.subtitles →
+  OptLineValid h.savestate →
+  ExtrasValid h.extras →
+  (s : RnmSeen)
+  × (seen_required s ≡ true)
+  × (decode_rnm_lines (mk_rnm_header_state h5 s5) (split_lines_spec
+       (([ 112, 111, 114, 116, 48, 32 ] ++ encode_port_device (get_or h.ports 0 PortDevice.None) ++ [ 10 ])
+        ++ (([ 112, 111, 114, 116, 49, 32 ] ++ encode_port_device (get_or h.ports 1 PortDevice.None) ++ [ 10 ])
+        ++ (([ 112, 111, 114, 116, 50, 32 ] ++ encode_expansion_device h.expansion ++ [ 10 ])
+        ++ (([ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ])
+        ++ (encode_opt_line [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_opt_u32 h.emu_version)
+        ++ (encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid
+        ++ (([ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ])
+        ++ (encode_flag_line [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, 49, 10 ] h.fourscore
+        ++ (encode_flag_line [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] h.microphone
+        ++ (encode_flag_line [ 102, 100, 115, 32, 49, 10 ] h.fds
+        ++ (encode_flag_line [ 110, 101, 119, 45, 112, 112, 117, 32, 49, 10 ] h.new_ppu
+        ++ (encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate
+        ++ (encode_comments h.comments
+        ++ (encode_subtitles h.subtitles
+        ++ (encode_extras h.extras ++ tail))))))))))))))))
+     ≡ decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec tail))
+decode-encode-header-p2 h h5 s5 tail hh5 hreg5 hram5 halign5 not_s5 hver hemu hguid hrc hplen hp0 hp1 hexp hcs hss hsv hexs =
+  let k_p0 = [ 112, 111, 114, 116, 48 ] in
+  let k_p1 = [ 112, 111, 114, 116, 49 ] in
+  let k_p2 = [ 112, 111, 114, 116, 50 ] in
+  let k_fm2v = [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110 ] in
+  let k_emu = [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110 ] in
+  let k_guid = [ 103, 117, 105, 100 ] in
+  let k_rc = [ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116 ] in
+  let k_fs = [ 102, 111, 117, 114, 115, 99, 111, 114, 101 ] in
+  let k_mic = [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101 ] in
+  let k_fds = [ 102, 100, 115 ] in
+  let k_nppu = [ 110, 101, 119, 45, 112, 112, 117 ] in
+  let k_ss = [ 115, 97, 118, 101, 115, 116, 97, 116, 101 ] in
+  let p0_v = get_or h.ports 0 PortDevice.None in
+  let p1_v = get_or h.ports 1 PortDevice.None in
+  let t_sub = encode_extras h.extras ++ tail in
+  let t_cs = encode_subtitles h.subtitles ++ t_sub in
+  let t_ss = encode_comments h.comments ++ t_cs in
+  let t_nppu = encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate ++ t_ss in
+  let t_fds = encode_flag_line [ 110, 101, 119, 45, 112, 112, 117, 32, 49, 10 ] h.new_ppu ++ t_nppu in
+  let t_mic = encode_flag_line [ 102, 100, 115, 32, 49, 10 ] h.fds ++ t_fds in
+  let t_fs = encode_flag_line [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] h.microphone ++ t_mic in
+  let t_rc = encode_flag_line [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, 49, 10 ] h.fourscore ++ t_fs in
+  let t_guid = ([ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ]) ++ t_rc in
+  let t_emu = encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid ++ t_guid in
+  let t_fm2v = encode_opt_line [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_opt_u32 h.emu_version) ++ t_emu in
+  let t_p2 = ([ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ]) ++ t_fm2v in
+  let t_p1 = ([ 112, 111, 114, 116, 50, 32 ] ++ encode_expansion_device h.expansion ++ [ 10 ]) ++ t_p2 in
+  let t_p0 = ([ 112, 111, 114, 116, 49, 32 ] ++ encode_port_device p1_v ++ [ 10 ]) ++ t_p1 in
+  let h6 : Header = set_header_ports h5 (set h5.ports 0 p0_v) in
+  let s6 = seen_mark s5 k_p0 in
+  let st6 = decode-rnm-header-line-step (mk_rnm_header_state h5 s5) (mk_rnm_header_state h6 s6)
+    k_p0 (encode_port_device p0_v) t_p0 refl refl (encode-port-device-clean p0_v).1 refl refl refl refl (λ e. absurd (grind only (e)))
+    (grind only (not_s5 k_p0 refl refl refl refl refl, decode-port-device-encode p0_v hp0)) in
+  let h7 : Header = set_header_ports h6 (set h6.ports 1 p1_v) in
+  let s7 = seen_mark s6 k_p1 in
+  let st7 = decode-rnm-header-line-step (mk_rnm_header_state h6 s6) (mk_rnm_header_state h7 s7)
+    k_p1 (encode_port_device p1_v) t_p1 refl refl (encode-port-device-clean p1_v).1 refl refl refl refl (λ e. absurd (grind only (e)))
+    (grind only (not_s5 k_p1 refl refl refl refl refl, decode-port-device-encode p1_v hp1)) in
+  let h8 : Header = record { version = h7.version; emu_version = h7.emu_version; guid = h7.guid; rom_filename = h7.rom_filename; rom_sha256 = h7.rom_sha256; rom_md5 = h7.rom_md5; region = h7.region; rerecord_count = h7.rerecord_count; power_on = h7.power_on; ports = h7.ports; expansion = h.expansion; fourscore = h7.fourscore; microphone = h7.microphone; fds = h7.fds; new_ppu = h7.new_ppu; comments = h7.comments; subtitles = h7.subtitles; savestate = h7.savestate; extras = h7.extras; } in
+  let s8 = seen_mark s7 k_p2 in
+  let st8 = decode-rnm-header-line-step (mk_rnm_header_state h7 s7) (mk_rnm_header_state h8 s8)
+    k_p2 (encode_expansion_device h.expansion) t_p2 refl refl (encode-expansion-device-clean h.expansion).1 refl refl refl refl (λ e. absurd (grind only (e)))
+    (grind only (not_s5 k_p2 refl refl refl refl refl, decode-expansion-device-encode h.expansion hexp)) in
+  let h9 : Header = record { version = h.version; emu_version = h8.emu_version; guid = h8.guid; rom_filename = h8.rom_filename; rom_sha256 = h8.rom_sha256; rom_md5 = h8.rom_md5; region = h8.region; rerecord_count = h8.rerecord_count; power_on = h8.power_on; ports = h8.ports; expansion = h8.expansion; fourscore = h8.fourscore; microphone = h8.microphone; fds = h8.fds; new_ppu = h8.new_ppu; comments = h8.comments; subtitles = h8.subtitles; savestate = h8.savestate; extras = h8.extras; } in
+  let s9 = seen_mark s8 k_fm2v in
+  let st9 = decode-rnm-header-line-step (mk_rnm_header_state h8 s8) (mk_rnm_header_state h9 s9)
+    k_fm2v (encode_decimal h.version) t_fm2v refl refl (encode-decimal-line-clean h.version) refl refl refl refl (λ e. absurd (grind only (e)))
+    (grind only (not_s5 k_fm2v refl refl refl refl refl, decode-u32-encode h.version (omega hver))) in
+  let h10 : Header = record { version = h9.version; emu_version = h.emu_version; guid = h9.guid; rom_filename = h9.rom_filename; rom_sha256 = h9.rom_sha256; rom_md5 = h9.rom_md5; region = h9.region; rerecord_count = h9.rerecord_count; power_on = h9.power_on; ports = h9.ports; expansion = h9.expansion; fourscore = h9.fourscore; microphone = h9.microphone; fds = h9.fds; new_ppu = h9.new_ppu; comments = h9.comments; subtitles = h9.subtitles; savestate = h9.savestate; extras = h9.extras; } in
+  let (s10, st10, e10) = decode-opt-line-step h9 h10 s9 k_emu (encode_opt_u32 h.emu_version) t_emu refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ he. grind only (he, hh5))
+    (λ v hv. elim h.emu_version as (λ r. h.emu_version ≡ r → elim r [ None ↦ Unit {0} | Some x ↦ x < 2 ^ 32 ] → encode_opt_u32 r ≡ Some v → line_clean_b v ≡ true × decode_rnm_header_line (mk_rnm_header_state h9 s9) k_emu v ≡ Some (mk_rnm_header_state h10 (seen_mark s9 k_emu))) [
+        None ↦ λ _ _ e. absurd (grind only (e))
+      | Some x ↦ λ her hx e.
+          let hveq : encode_decimal x ≡ v = grind only (e) in
+          let hdec : decode_u32 v ≡ Some x = ap decode_u32 (sym hveq) ∙ decode-u32-encode x (omega hx) in
+          let hns : seen_has s9 k_emu ≡ false = not_s5 k_emu refl refl refl refl refl in
+          (ap line_clean_b (sym hveq) ∙ encode-decimal-line-clean x,
+           ap (λ b. cond b None (elim (decode_u32 v) [ None ↦ None | Some u ↦
+             Some (with_header (mk_rnm_header_state h9 s9) (record {
+               version = h9.version; emu_version = Some u; guid = h9.guid; rom_filename = h9.rom_filename;
+               rom_sha256 = h9.rom_sha256; rom_md5 = h9.rom_md5; region = h9.region; rerecord_count = h9.rerecord_count;
+               power_on = h9.power_on; ports = h9.ports; expansion = h9.expansion; fourscore = h9.fourscore;
+               microphone = h9.microphone; fds = h9.fds; new_ppu = h9.new_ppu; comments = h9.comments;
+               subtitles = h9.subtitles; savestate = h9.savestate; extras = h9.extras;
+             }) (seen_mark s9 k_emu)) ])) hns
+             ∙ ap (λ r. elim r [ None ↦ None | Some u ↦
+                 Some (with_header (mk_rnm_header_state h9 s9) (record {
+                   version = h9.version; emu_version = Some u; guid = h9.guid; rom_filename = h9.rom_filename;
+                   rom_sha256 = h9.rom_sha256; rom_md5 = h9.rom_md5; region = h9.region; rerecord_count = h9.rerecord_count;
+                   power_on = h9.power_on; ports = h9.ports; expansion = h9.expansion; fourscore = h9.fourscore;
+                   microphone = h9.microphone; fds = h9.fds; new_ppu = h9.new_ppu; comments = h9.comments;
+                   subtitles = h9.subtitles; savestate = h9.savestate; extras = h9.extras;
+                 }) (seen_mark s9 k_emu)) ]) hdec
+             ∙ ap (λ ev. Some (mk_rnm_header_state (record {
+                 version = h9.version; emu_version = ev; guid = h9.guid; rom_filename = h9.rom_filename;
+                 rom_sha256 = h9.rom_sha256; rom_md5 = h9.rom_md5; region = h9.region; rerecord_count = h9.rerecord_count;
+                 power_on = h9.power_on; ports = h9.ports; expansion = h9.expansion; fourscore = h9.fourscore;
+                 microphone = h9.microphone; fds = h9.fds; new_ppu = h9.new_ppu; comments = h9.comments;
+                 subtitles = h9.subtitles; savestate = h9.savestate; extras = h9.extras;
+               }) (seen_mark s9 k_emu))) (sym her))
+      ] refl hemu hv) in
+  let h11 : Header = record { version = h10.version; emu_version = h10.emu_version; guid = h.guid; rom_filename = h10.rom_filename; rom_sha256 = h10.rom_sha256; rom_md5 = h10.rom_md5; region = h10.region; rerecord_count = h10.rerecord_count; power_on = h10.power_on; ports = h10.ports; expansion = h10.expansion; fourscore = h10.fourscore; microphone = h10.microphone; fds = h10.fds; new_ppu = h10.new_ppu; comments = h10.comments; subtitles = h10.subtitles; savestate = h10.savestate; extras = h10.extras; } in
+  let (s11, st11, e11) = decode-opt-line-step h10 h11 s10 k_guid h.guid t_guid refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ he. grind only (he, hh5))
+    (λ v hv. elim h.guid as (λ r. h.guid ≡ r → OptNonEmptyLineValid r → r ≡ Some v → line_clean_b v ≡ true × decode_rnm_header_line (mk_rnm_header_state h10 s10) k_guid v ≡ Some (mk_rnm_header_state h11 (seen_mark s10 k_guid))) [
+        None ↦ λ _ _ e. absurd (grind only (e))
+      | Some g ↦ λ hgr ((_, hgc), hgnn) e.
+          let hgv : g ≡ v = grind only (e) in
+          let hns : seen_has s10 k_guid ≡ false = e10.1 k_guid refl ∙ not_s5 k_guid refl refl refl refl refl in
+          let hlen0 : eqb (length v) 0 ≡ false = ap (λ xs. eqb (length xs) 0) (sym hgv) ∙ len-ne-zero-of-ne-nil g hgnn in
+          let hor : (seen_has s10 k_guid || eqb (length v) 0) ≡ false = grind only (hns, hlen0) in
+          (ap line_clean_b (sym hgv) ∙ hgc,
+           ap (λ b. cond b None (Some (with_header (mk_rnm_header_state h10 s10) (record {
+             version = h10.version; emu_version = h10.emu_version; guid = Some v; rom_filename = h10.rom_filename;
+             rom_sha256 = h10.rom_sha256; rom_md5 = h10.rom_md5; region = h10.region; rerecord_count = h10.rerecord_count;
+             power_on = h10.power_on; ports = h10.ports; expansion = h10.expansion; fourscore = h10.fourscore;
+             microphone = h10.microphone; fds = h10.fds; new_ppu = h10.new_ppu; comments = h10.comments;
+             subtitles = h10.subtitles; savestate = h10.savestate; extras = h10.extras;
+           }) (seen_mark s10 k_guid)))) hor
+             ∙ ap (λ gv. Some (mk_rnm_header_state (record {
+                 version = h10.version; emu_version = h10.emu_version; guid = gv; rom_filename = h10.rom_filename;
+                 rom_sha256 = h10.rom_sha256; rom_md5 = h10.rom_md5; region = h10.region; rerecord_count = h10.rerecord_count;
+                 power_on = h10.power_on; ports = h10.ports; expansion = h10.expansion; fourscore = h10.fourscore;
+                 microphone = h10.microphone; fds = h10.fds; new_ppu = h10.new_ppu; comments = h10.comments;
+                 subtitles = h10.subtitles; savestate = h10.savestate; extras = h10.extras;
+               }) (seen_mark s10 k_guid))) (sym (hgr ∙ ap Some hgv)))
+      ] refl hguid hv) in
+  let h12 : Header = record { version = h11.version; emu_version = h11.emu_version; guid = h11.guid; rom_filename = h11.rom_filename; rom_sha256 = h11.rom_sha256; rom_md5 = h11.rom_md5; region = h11.region; rerecord_count = h.rerecord_count; power_on = h11.power_on; ports = h11.ports; expansion = h11.expansion; fourscore = h11.fourscore; microphone = h11.microphone; fds = h11.fds; new_ppu = h11.new_ppu; comments = h11.comments; subtitles = h11.subtitles; savestate = h11.savestate; extras = h11.extras; } in
+  let s12 = seen_mark s11 k_rc in
+  let hns_rc : seen_has s11 k_rc ≡ false = e11.1 k_rc refl ∙ e10.1 k_rc refl ∙ not_s5 k_rc refl refl refl refl refl in
+  let hd_rc : decode_rnm_header_line (mk_rnm_header_state h11 s11) k_rc (encode_decimal h.rerecord_count) ≡ Some (mk_rnm_header_state h12 s12) =
+    ap (λ b. cond b None (elim (decode_u64 (encode_decimal h.rerecord_count)) [ None ↦ None | Some u ↦
+      Some (with_header (mk_rnm_header_state h11 s11) (record {
+        version = h11.version; emu_version = h11.emu_version; guid = h11.guid; rom_filename = h11.rom_filename;
+        rom_sha256 = h11.rom_sha256; rom_md5 = h11.rom_md5; region = h11.region; rerecord_count = u;
+        power_on = h11.power_on; ports = h11.ports; expansion = h11.expansion; fourscore = h11.fourscore;
+        microphone = h11.microphone; fds = h11.fds; new_ppu = h11.new_ppu; comments = h11.comments;
+        subtitles = h11.subtitles; savestate = h11.savestate; extras = h11.extras;
+      }) (seen_mark s11 k_rc)) ])) hns_rc
+      ∙ ap (λ r. elim r [ None ↦ None | Some u ↦
+          Some (with_header (mk_rnm_header_state h11 s11) (record {
+            version = h11.version; emu_version = h11.emu_version; guid = h11.guid; rom_filename = h11.rom_filename;
+            rom_sha256 = h11.rom_sha256; rom_md5 = h11.rom_md5; region = h11.region; rerecord_count = u;
+            power_on = h11.power_on; ports = h11.ports; expansion = h11.expansion; fourscore = h11.fourscore;
+            microphone = h11.microphone; fds = h11.fds; new_ppu = h11.new_ppu; comments = h11.comments;
+            subtitles = h11.subtitles; savestate = h11.savestate; extras = h11.extras;
+          }) (seen_mark s11 k_rc)) ]) (decode-u64-encode h.rerecord_count (omega hrc)) in
+  let st12 = decode-rnm-header-line-step (mk_rnm_header_state h11 s11) (mk_rnm_header_state h12 s12)
+    k_rc (encode_decimal h.rerecord_count) t_rc refl refl (encode-decimal-line-clean h.rerecord_count) refl refl refl refl (λ e. absurd (grind only (e)))
+    hd_rc in
+  let h13 : Header = record { version = h12.version; emu_version = h12.emu_version; guid = h12.guid; rom_filename = h12.rom_filename; rom_sha256 = h12.rom_sha256; rom_md5 = h12.rom_md5; region = h12.region; rerecord_count = h12.rerecord_count; power_on = h12.power_on; ports = h12.ports; expansion = h12.expansion; fourscore = h.fourscore; microphone = h12.microphone; fds = h12.fds; new_ppu = h12.new_ppu; comments = h12.comments; subtitles = h12.subtitles; savestate = h12.savestate; extras = h12.extras; } in
+  let (s13, st13, e13) = decode-flag-line-step h12 h13 s12 k_fs h.fourscore t_fs refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ hf. grind only (hf, hh5)) (λ ht. grind only (ht, e11.1 k_fs refl, e10.1 k_fs refl, not_s5 k_fs refl refl refl refl refl)) in
+  let h14 : Header = record { version = h13.version; emu_version = h13.emu_version; guid = h13.guid; rom_filename = h13.rom_filename; rom_sha256 = h13.rom_sha256; rom_md5 = h13.rom_md5; region = h13.region; rerecord_count = h13.rerecord_count; power_on = h13.power_on; ports = h13.ports; expansion = h13.expansion; fourscore = h13.fourscore; microphone = h.microphone; fds = h13.fds; new_ppu = h13.new_ppu; comments = h13.comments; subtitles = h13.subtitles; savestate = h13.savestate; extras = h13.extras; } in
+  let (s14, st14, e14) = decode-flag-line-step h13 h14 s13 k_mic h.microphone t_mic refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ hf. grind only (hf, hh5)) (λ ht. grind only (ht, e13.1 k_mic refl, e11.1 k_mic refl, e10.1 k_mic refl, not_s5 k_mic refl refl refl refl refl)) in
+  let h15 : Header = record { version = h14.version; emu_version = h14.emu_version; guid = h14.guid; rom_filename = h14.rom_filename; rom_sha256 = h14.rom_sha256; rom_md5 = h14.rom_md5; region = h14.region; rerecord_count = h14.rerecord_count; power_on = h14.power_on; ports = h14.ports; expansion = h14.expansion; fourscore = h14.fourscore; microphone = h14.microphone; fds = h.fds; new_ppu = h14.new_ppu; comments = h14.comments; subtitles = h14.subtitles; savestate = h14.savestate; extras = h14.extras; } in
+  let (s15, st15, e15) = decode-flag-line-step h14 h15 s14 k_fds h.fds t_fds refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ hf. grind only (hf, hh5)) (λ ht. grind only (ht, e14.1 k_fds refl, e13.1 k_fds refl, e11.1 k_fds refl, e10.1 k_fds refl, not_s5 k_fds refl refl refl refl refl)) in
+  let h16 : Header = record { version = h15.version; emu_version = h15.emu_version; guid = h15.guid; rom_filename = h15.rom_filename; rom_sha256 = h15.rom_sha256; rom_md5 = h15.rom_md5; region = h15.region; rerecord_count = h15.rerecord_count; power_on = h15.power_on; ports = h15.ports; expansion = h15.expansion; fourscore = h15.fourscore; microphone = h15.microphone; fds = h15.fds; new_ppu = h.new_ppu; comments = h15.comments; subtitles = h15.subtitles; savestate = h15.savestate; extras = h15.extras; } in
+  let (s16, st16, e16) = decode-flag-line-step h15 h16 s15 k_nppu h.new_ppu t_nppu refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ hf. grind only (hf, hh5)) (λ ht. grind only (ht, e15.1 k_nppu refl, e14.1 k_nppu refl, e13.1 k_nppu refl, e11.1 k_nppu refl, e10.1 k_nppu refl, not_s5 k_nppu refl refl refl refl refl)) in
+  let h17 : Header = record { version = h16.version; emu_version = h16.emu_version; guid = h16.guid; rom_filename = h16.rom_filename; rom_sha256 = h16.rom_sha256; rom_md5 = h16.rom_md5; region = h16.region; rerecord_count = h16.rerecord_count; power_on = h16.power_on; ports = h16.ports; expansion = h16.expansion; fourscore = h16.fourscore; microphone = h16.microphone; fds = h16.fds; new_ppu = h16.new_ppu; comments = h16.comments; subtitles = h16.subtitles; savestate = h.savestate; extras = h16.extras; } in
+  let (s17, st17, e17) = decode-opt-line-step h16 h17 s16 k_ss h.savestate t_ss refl refl refl refl refl (λ e. absurd (grind only (e)))
+    (λ he. grind only (he, hh5))
+    (λ v hv. (grind only (hsv, hv), grind only (hv, e16.1 k_ss refl, e15.1 k_ss refl, e14.1 k_ss refl, e13.1 k_ss refl, e11.1 k_ss refl, e10.1 k_ss refl, not_s5 k_ss refl refl refl refl refl))) in
+  let st18 = decode-encode-comments h17 s17 h.comments t_cs hcs in
+  let h18 : Header = record { version = h17.version; emu_version = h17.emu_version; guid = h17.guid; rom_filename = h17.rom_filename; rom_sha256 = h17.rom_sha256; rom_md5 = h17.rom_md5; region = h17.region; rerecord_count = h17.rerecord_count; power_on = h17.power_on; ports = h17.ports; expansion = h17.expansion; fourscore = h17.fourscore; microphone = h17.microphone; fds = h17.fds; new_ppu = h17.new_ppu; comments = h.comments; subtitles = h17.subtitles; savestate = h17.savestate; extras = h17.extras; } in
+  let st19 = decode-encode-subtitles h18 s17 h.subtitles t_sub hss in
+  let h19 : Header = record { version = h18.version; emu_version = h18.emu_version; guid = h18.guid; rom_filename = h18.rom_filename; rom_sha256 = h18.rom_sha256; rom_md5 = h18.rom_md5; region = h18.region; rerecord_count = h18.rerecord_count; power_on = h18.power_on; ports = h18.ports; expansion = h18.expansion; fourscore = h18.fourscore; microphone = h18.microphone; fds = h18.fds; new_ppu = h18.new_ppu; comments = h18.comments; subtitles = h.subtitles; savestate = h18.savestate; extras = h18.extras; } in
+  let st20 = decode-encode-extras h19 s17 h.extras tail hexs in
+  let h5ports : h5.ports ≡ default_header.ports = ap (λ x. x.ports) hh5 in
+  let hports : h19.ports ≡ h.ports =
+    ap (λ ps. set (set ps 0 (get_or h.ports 0 PortDevice.None)) 1 (get_or h.ports 1 PortDevice.None)) h5ports
+      ∙ set2-eq-of-len2 h.ports PortDevice.None PortDevice.None hplen in
+  let hfinal : record { version = h19.version; emu_version = h19.emu_version; guid = h19.guid; rom_filename = h19.rom_filename; rom_sha256 = h19.rom_sha256; rom_md5 = h19.rom_md5; region = h19.region; rerecord_count = h19.rerecord_count; power_on = h19.power_on; ports = h19.ports; expansion = h19.expansion; fourscore = h19.fourscore; microphone = h19.microphone; fds = h19.fds; new_ppu = h19.new_ppu; comments = h19.comments; subtitles = h19.subtitles; savestate = h19.savestate; extras = h19.extras ++ h.extras; } ≡ h =
+    grind only (hh5, hports) in
+  let hup5_9 : (q : List ℕ) → seen_has s5 q ≡ true → seen_has s9 q ≡ true =
+    λ q hq. grind only (hq) in
+  let hup9_17 : (q : List ℕ) → seen_has s9 q ≡ true → seen_has s17 q ≡ true =
+    λ q hq.
+      let h11q : seen_has s11 q ≡ true = e11.0 q (e10.0 q hq) in
+      let h12q : seen_has s12 q ≡ true = grind only (h11q) in
+      e17.0 q (e16.0 q (e15.0 q (e14.0 q (e13.0 q h12q)))) in
+  let hup : (q : List ℕ) → seen_has s5 q ≡ true → seen_has s17 q ≡ true =
+    λ q hq. hup9_17 q (hup5_9 q hq) in
+  let hreq : seen_required s17 ≡ true =
+    grind only (
+      hup [ 114, 101, 103, 105, 111, 110 ] hreg5,
+      hup [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ] hram5,
+      hup [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ] halign5,
+      hup9_17 k_p0 (grind only (bytes-eq-b-refl k_p0)),
+      hup9_17 k_p1 (grind only (bytes-eq-b-refl k_p1)),
+      hup9_17 k_p2 (grind only (bytes-eq-b-refl k_p2))) in
+  let hassoc_p0 : (([ 112, 111, 114, 116, 48, 32 ] ++ encode_port_device p0_v ++ [ 10 ]) ++ t_p0)
+                ≡ (k_p0 ++ byte_space ∷ encode_port_device p0_v) ++ byte_lf ∷ t_p0 =
+    grind only (append_assoc) in
+  let hassoc_p1 : t_p0 ≡ (k_p1 ++ byte_space ∷ encode_port_device p1_v) ++ byte_lf ∷ t_p1 =
+    grind only (append_assoc) in
+  let hassoc_p2 : t_p1 ≡ (k_p2 ++ byte_space ∷ encode_expansion_device h.expansion) ++ byte_lf ∷ t_p2 =
+    grind only (append_assoc) in
+  let hassoc_fm2v : t_p2 ≡ (k_fm2v ++ byte_space ∷ encode_decimal h.version) ++ byte_lf ∷ t_fm2v =
+    grind only (append_assoc) in
+  let hassoc_rc : t_guid ≡ (k_rc ++ byte_space ∷ encode_decimal h.rerecord_count) ++ byte_lf ∷ t_rc =
+    grind only (append_assoc) in
+  let h17_cs : h17.comments ++ h.comments ≡ h.comments =
+    ap (λ x. x.comments ++ h.comments) hh5 in
+  let h18_ss : h18.subtitles ++ h.subtitles ≡ h.subtitles =
+    ap (λ x. x.subtitles ++ h.subtitles) hh5 in
+  let heq18 : record { version = h17.version; emu_version = h17.emu_version; guid = h17.guid; rom_filename = h17.rom_filename; rom_sha256 = h17.rom_sha256; rom_md5 = h17.rom_md5; region = h17.region; rerecord_count = h17.rerecord_count; power_on = h17.power_on; ports = h17.ports; expansion = h17.expansion; fourscore = h17.fourscore; microphone = h17.microphone; fds = h17.fds; new_ppu = h17.new_ppu; comments = h17.comments ++ h.comments; subtitles = h17.subtitles; savestate = h17.savestate; extras = h17.extras; } ≡ h18 =
+    ap (λ cs. record { version = h17.version; emu_version = h17.emu_version; guid = h17.guid; rom_filename = h17.rom_filename; rom_sha256 = h17.rom_sha256; rom_md5 = h17.rom_md5; region = h17.region; rerecord_count = h17.rerecord_count; power_on = h17.power_on; ports = h17.ports; expansion = h17.expansion; fourscore = h17.fourscore; microphone = h17.microphone; fds = h17.fds; new_ppu = h17.new_ppu; comments = cs; subtitles = h17.subtitles; savestate = h17.savestate; extras = h17.extras; }) h17_cs in
+  let heq19 : record { version = h18.version; emu_version = h18.emu_version; guid = h18.guid; rom_filename = h18.rom_filename; rom_sha256 = h18.rom_sha256; rom_md5 = h18.rom_md5; region = h18.region; rerecord_count = h18.rerecord_count; power_on = h18.power_on; ports = h18.ports; expansion = h18.expansion; fourscore = h18.fourscore; microphone = h18.microphone; fds = h18.fds; new_ppu = h18.new_ppu; comments = h18.comments; subtitles = h18.subtitles ++ h.subtitles; savestate = h18.savestate; extras = h18.extras; } ≡ h19 =
+    ap (λ ss. record { version = h18.version; emu_version = h18.emu_version; guid = h18.guid; rom_filename = h18.rom_filename; rom_sha256 = h18.rom_sha256; rom_md5 = h18.rom_md5; region = h18.region; rerecord_count = h18.rerecord_count; power_on = h18.power_on; ports = h18.ports; expansion = h18.expansion; fourscore = h18.fourscore; microphone = h18.microphone; fds = h18.fds; new_ppu = h18.new_ppu; comments = h18.comments; subtitles = ss; savestate = h18.savestate; extras = h18.extras; }) h18_ss in
+  (s17, hreq,
+   ap (λ bs. decode_rnm_lines (mk_rnm_header_state h5 s5) (split_lines_spec bs)) hassoc_p0 ∙ st6
+     ∙ ap (λ bs. decode_rnm_lines (mk_rnm_header_state h6 s6) (split_lines_spec bs)) hassoc_p1 ∙ st7
+     ∙ ap (λ bs. decode_rnm_lines (mk_rnm_header_state h7 s7) (split_lines_spec bs)) hassoc_p2 ∙ st8
+     ∙ ap (λ bs. decode_rnm_lines (mk_rnm_header_state h8 s8) (split_lines_spec bs)) hassoc_fm2v ∙ st9
+     ∙ st10 ∙ st11
+     ∙ ap (λ bs. decode_rnm_lines (mk_rnm_header_state h11 s11) (split_lines_spec bs)) hassoc_rc ∙ st12
+     ∙ st13 ∙ st14 ∙ st15 ∙ st16 ∙ st17
+     ∙ st18 ∙ ap (λ hdr. decode_rnm_lines (mk_rnm_header_state hdr s17) (split_lines_spec t_cs)) heq18
+     ∙ st19 ∙ ap (λ hdr. decode_rnm_lines (mk_rnm_header_state hdr s17) (split_lines_spec t_sub)) heq19
+     ∙ st20 ∙ ap (λ hdr. decode_rnm_lines (mk_rnm_header_state hdr s17) (split_lines_spec tail)) hfinal)
+
+decode-encode-header :
+  (h : Header) (tail : List ℕ) →
+  HeaderValid h →
+  (s : RnmSeen)
+  × (seen_required s ≡ true)
+  × (decode_rnm_lines init_rnm_state (split_lines_spec (encode_header h ++ tail))
+     ≡ decode_rnm_lines (mk_rnm_header_state h s) (split_lines_spec tail))
+decode-encode-header h tail
+  (hver, hemu, hguid, hfn, hsha, hmd5, hrc, hram, halign, hane, hlxa, hplen, hp0, hp1, hexp, hcs, hss, hsv, hexs) =
+  let d = default_header in
+  let h5 : Header = set_power_on (record { version = d.version; emu_version = d.emu_version; guid = d.guid; rom_filename = h.rom_filename; rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = d.rerecord_count; power_on = d.power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; }) h.power_on in
+  let t_po =
+    ([ 112, 111, 114, 116, 48, 32 ] ++ encode_port_device (get_or h.ports 0 PortDevice.None) ++ [ 10 ])
+    ++ (([ 112, 111, 114, 116, 49, 32 ] ++ encode_port_device (get_or h.ports 1 PortDevice.None) ++ [ 10 ])
+    ++ (([ 112, 111, 114, 116, 50, 32 ] ++ encode_expansion_device h.expansion ++ [ 10 ])
+    ++ (([ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ])
+    ++ (encode_opt_line [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_opt_u32 h.emu_version)
+    ++ (encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid
+    ++ (([ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ])
+    ++ (encode_flag_line [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, 49, 10 ] h.fourscore
+    ++ (encode_flag_line [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] h.microphone
+    ++ (encode_flag_line [ 102, 100, 115, 32, 49, 10 ] h.fds
+    ++ (encode_flag_line [ 110, 101, 119, 45, 112, 112, 117, 32, 49, 10 ] h.new_ppu
+    ++ (encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate
+    ++ (encode_comments h.comments
+    ++ (encode_subtitles h.subtitles
+    ++ (encode_extras h.extras ++ tail)))))))))))))) in
+  let (s5, hreg5, hram5, halign5, not_s5, heq_p1) =
+    decode-encode-header-p1 h t_po hfn hsha hmd5 hram halign hane hlxa in
+  let (s17, hreq, heq_p2) =
+    decode-encode-header-p2 h h5 s5 tail refl hreg5 hram5 halign5 not_s5 hver hemu hguid hrc hplen hp0 hp1 hexp hcs hss hsv hexs in
+  (s17, hreq,
+   ap (λ bs. decode_rnm_lines init_rnm_state (split_lines_spec bs)) (encode-header-reassoc h tail) ∙ heq_p1 ∙ heq_p2)
+
+cmd_ok_check : ℕ → Bool
+cmd_ok_check zero = true
+cmd_ok_check (suc k) =
+  (elim (eqb (bit_and k 3) 0) [
+    true ↦ eqb (bit_and k 1) 0 && eqb (bit_and k 2) 0 && eqb (bit_and k 252) k
+             && eqb (bit_and (bit_or k 1) 1) 1 && eqb (bit_and (bit_or k 1) 2) 0 && eqb (bit_and (bit_or k 1) 252) k && ltb (bit_or k 1) 256
+             && eqb (bit_and (bit_or k 2) 1) 0 && eqb (bit_and (bit_or k 2) 2) 2 && eqb (bit_and (bit_or k 2) 252) k && ltb (bit_or k 2) 256
+             && eqb (bit_and (bit_or (bit_or k 1) 2) 1) 1 && eqb (bit_and (bit_or (bit_or k 1) 2) 2) 2 && eqb (bit_and (bit_or (bit_or k 1) 2) 252) k && ltb (bit_or (bit_or k 1) 2) 256
+  | false ↦ true
+  ]) && cmd_ok_check k
+
+cmd_ok_sound : (m x : ℕ) → x < m → cmd_ok_check m ≡ true → bit_and x 3 ≡ 0 →
+  (bit_and x 1 ≡ 0) × (bit_and x 2 ≡ 0) × (bit_and x 252 ≡ x)
+  × (bit_and (bit_or x 1) 1 ≡ 1) × (bit_and (bit_or x 1) 2 ≡ 0) × (bit_and (bit_or x 1) 252 ≡ x) × (ltb (bit_or x 1) 256 ≡ true)
+  × (bit_and (bit_or x 2) 1 ≡ 0) × (bit_and (bit_or x 2) 2 ≡ 2) × (bit_and (bit_or x 2) 252 ≡ x) × (ltb (bit_or x 2) 256 ≡ true)
+  × (bit_and (bit_or (bit_or x 1) 2) 1 ≡ 1) × (bit_and (bit_or (bit_or x 1) 2) 2 ≡ 2) × (bit_and (bit_or (bit_or x 1) 2) 252 ≡ x) × (ltb (bit_or (bit_or x 1) 2) 256 ≡ true)
+unfolding cmd_ok_check
+cmd_ok_sound zero _ h _ _ = absurd (omega h)
+cmd_ok_sound (suc m) x h ok hb =
+  elim (eqb x m) as (λ b. eqb x m ≡ b →
+    (bit_and x 1 ≡ 0) × (bit_and x 2 ≡ 0) × (bit_and x 252 ≡ x)
+    × (bit_and (bit_or x 1) 1 ≡ 1) × (bit_and (bit_or x 1) 2 ≡ 0) × (bit_and (bit_or x 1) 252 ≡ x) × (ltb (bit_or x 1) 256 ≡ true)
+    × (bit_and (bit_or x 2) 1 ≡ 0) × (bit_and (bit_or x 2) 2 ≡ 2) × (bit_and (bit_or x 2) 252 ≡ x) × (ltb (bit_or x 2) 256 ≡ true)
+    × (bit_and (bit_or (bit_or x 1) 2) 1 ≡ 1) × (bit_and (bit_or (bit_or x 1) 2) 2 ≡ 2) × (bit_and (bit_or (bit_or x 1) 2) 252 ≡ x) × (ltb (bit_or (bit_or x 1) 2) 256 ≡ true)) [
+    true ↦ λ eq.
+      let hxm : x ≡ m = (eqb-eq-true_iff x m).0 eq in
+      grind only (ok, hb, hxm)
+  | false ↦ λ ne.
+      let hne : x ≡ m → ⊥ = λ e. absurd (grind only (ne, (eqb-eq-true_iff x m).1 e)) in
+      cmd_ok_sound m x (omega (h, hne)) (grind only (ok)) hb
+  ] refl
+
+pub command-bits-roundtrip : (f : Frame) →
+  f.extra_commands < 256 →
+  bit_and f.extra_commands 3 ≡ 0 →
+  (command_bits_spec f < 256)
+  × (not (eqb (bit_and (command_bits_spec f) cmd_reset) 0) ≡ f.reset)
+  × (not (eqb (bit_and (command_bits_spec f) cmd_power) 0) ≡ f.power)
+  × (bit_and (command_bits_spec f) 252 ≡ f.extra_commands)
+unfolding cmd_ok_check
+command-bits-roundtrip f he hb =
+  let laws = cmd_ok_sound 256 f.extra_commands he refl hb in
+  let h0 : (bit_and f.extra_commands 1 ≡ 0) × (bit_and f.extra_commands 2 ≡ 0) = (laws.0, laws.1) in
+  let hbase : bit_and f.extra_commands 252 ≡ f.extra_commands = laws.2 in
+  let h1 : (bit_and (bit_or f.extra_commands 1) 1 ≡ 1) × (bit_and (bit_or f.extra_commands 1) 2 ≡ 0) × (bit_and (bit_or f.extra_commands 1) 252 ≡ f.extra_commands) × (ltb (bit_or f.extra_commands 1) 256 ≡ true) = (laws.3, laws.4, laws.5, laws.6) in
+  let h2 : (bit_and (bit_or f.extra_commands 2) 1 ≡ 0) × (bit_and (bit_or f.extra_commands 2) 2 ≡ 2) × (bit_and (bit_or f.extra_commands 2) 252 ≡ f.extra_commands) × (ltb (bit_or f.extra_commands 2) 256 ≡ true) = (laws.7, laws.8, laws.9, laws.10) in
+  let h3 : (bit_and (bit_or (bit_or f.extra_commands 1) 2) 1 ≡ 1) × (bit_and (bit_or (bit_or f.extra_commands 1) 2) 2 ≡ 2) × (bit_and (bit_or (bit_or f.extra_commands 1) 2) 252 ≡ f.extra_commands) × (ltb (bit_or (bit_or f.extra_commands 1) 2) 256 ≡ true) = (laws.11, laws.12, laws.13, laws.14) in
+  elim f.reset as (λ r.
+    let c = cond f.power (bit_or (cond r (bit_or (bit_and f.extra_commands 252) 1) (bit_and f.extra_commands 252)) 2) (cond r (bit_or (bit_and f.extra_commands 252) 1) (bit_and f.extra_commands 252)) in
+    (c < 256) × (not (eqb (bit_and c 1) 0) ≡ r) × (not (eqb (bit_and c 2) 0) ≡ f.power) × (bit_and c 252 ≡ f.extra_commands)) [
+    true ↦ elim f.power as (λ p.
+      let c = cond p (bit_or (bit_or (bit_and f.extra_commands 252) 1) 2) (bit_or (bit_and f.extra_commands 252) 1) in
+      (c < 256) × (not (eqb (bit_and c 1) 0) ≡ true) × (not (eqb (bit_and c 2) 0) ≡ p) × (bit_and c 252 ≡ f.extra_commands)) [
+      true ↦ (grind only (hbase, h3.3), grind only (hbase, h3.0), grind only (hbase, h3.1), grind only (hbase, h3.2))
+    | false ↦ (grind only (hbase, h1.3), grind only (hbase, h1.0), grind only (hbase, h1.1), grind only (hbase, h1.2))
+    ]
+  | false ↦ elim f.power as (λ p.
+      let c = cond p (bit_or (bit_and f.extra_commands 252) 2) (bit_and f.extra_commands 252) in
+      (c < 256) × (not (eqb (bit_and c 1) 0) ≡ false) × (not (eqb (bit_and c 2) 0) ≡ p) × (bit_and c 252 ≡ f.extra_commands)) [
+      true ↦ (grind only (hbase, h2.3), grind only (hbase, h2.0), grind only (hbase, h2.1), grind only (hbase, h2.2))
+    | false ↦ (grind only (he, hbase), grind only (hbase, h0.0), grind only (hbase, h0.1), grind only (hbase))
+    ]
+  ]
+
+decode-rnm-f-step :
+  (h : Header) (acc : List Frame) (done : List RawPortFrame) (s : RnmSeen) (sec : ℕ)
+  (f : Frame) (fl_s p0_s p1_s : List ℕ) →
+  line_clean_b (102 ∷ byte_space ∷ (fl_s ++ byte_space ∷ (p0_s ++ byte_space ∷ p1_s))) ≡ true →
+  split_spaces_exact_spec 3 (fl_s ++ byte_space ∷ (p0_s ++ byte_space ∷ p1_s)) ≡ Some [ fl_s, p0_s, p1_s ] →
+  decode_flags true fl_s ≡ Some (f.reset, f.power, f.extra_commands) →
+  decode_rnm_frame_pad (get_or h.ports 0 PortDevice.None) h.fourscore p0_s ≡ Some (get_or f.pads 0 0) →
+  decode_rnm_frame_pad (get_or h.ports 1 PortDevice.None) h.fourscore p1_s ≡ Some (get_or f.pads 1 0) →
+  [ get_or f.pads 0 0, get_or f.pads 1 0 ] ≡ f.pads →
+  eqb sec 2 ≡ false →
+  (eqb sec 0 && not (seen_required s)) ≡ false →
+  decode_rnm_step (record { movie = record { header = h; frames = acc; events = []; raw_ports = done; }; seen = s; section = sec; last_cycle = 0; have_event = false; })
+    (102 ∷ byte_space ∷ (fl_s ++ byte_space ∷ (p0_s ++ byte_space ∷ p1_s)))
+    ≡ Some (record { movie = record { header = h; frames = acc ++ [ f ]; events = []; raw_ports = done; }; seen = s; section = 1; last_cycle = 0; have_event = false; })
+decode-rnm-f-step h acc done s sec f fl_s p0_s p1_s hlc hsp hfl hp0 hp1 hfps hs2 hreq =
+  let rest = fl_s ++ byte_space ∷ (p0_s ++ byte_space ∷ p1_s) in
+  let hncr = line-clean-no-cr (102 ∷ byte_space ∷ rest) hlc in
+  let m : Movie = record { header = h; frames = acc; events = []; raw_ports = done; } in
+  let hmf : decode_rnm_frame_line m rest
+          ≡ Some (record { header = h; frames = acc ++ [ f ]; events = []; raw_ports = done; }) =
+    ap (λ sp. elim sp [ None ↦ None | Some parts ↦
+        elim (decode_flags true (get_or parts 0 [])) [ None ↦ None | Some fl ↦
+        elim (decode_rnm_frame_pad (get_or h.ports 0 PortDevice.None) h.fourscore (get_or parts 1 [])) [ None ↦ None | Some p0 ↦
+        elim (decode_rnm_frame_pad (get_or h.ports 1 PortDevice.None) h.fourscore (get_or parts 2 [])) [ None ↦ None | Some p1 ↦
+          Some (record { header = h; frames = acc ++ [ record { pads = [ p0, p1 ]; reset = fl.0; power = fl.1; extra_commands = fl.2; } ]; events = []; raw_ports = done; })
+        ] ] ] ]) hsp
+      ∙ ap (λ r. elim r [ None ↦ None | Some fl ↦
+          elim (decode_rnm_frame_pad (get_or h.ports 0 PortDevice.None) h.fourscore p0_s) [ None ↦ None | Some p0 ↦
+          elim (decode_rnm_frame_pad (get_or h.ports 1 PortDevice.None) h.fourscore p1_s) [ None ↦ None | Some p1 ↦
+            Some (record { header = h; frames = acc ++ [ record { pads = [ p0, p1 ]; reset = fl.0; power = fl.1; extra_commands = fl.2; } ]; events = []; raw_ports = done; })
+          ] ] ]) hfl
+      ∙ ap (λ r. elim r [ None ↦ None | Some p0 ↦
+          elim (decode_rnm_frame_pad (get_or h.ports 1 PortDevice.None) h.fourscore p1_s) [ None ↦ None | Some p1 ↦
+            Some (record { header = h; frames = acc ++ [ record { pads = [ p0, p1 ]; reset = f.reset; power = f.power; extra_commands = f.extra_commands; } ]; events = []; raw_ports = done; })
+          ] ]) hp0
+      ∙ ap (λ r. elim r [ None ↦ None | Some p1 ↦
+          Some (record { header = h; frames = acc ++ [ record { pads = [ get_or f.pads 0 0, p1 ]; reset = f.reset; power = f.power; extra_commands = f.extra_commands; } ]; events = []; raw_ports = done; })
+        ]) hp1
+      ∙ ap (λ ps. Some (record { header = h; frames = acc ++ [ record { pads = ps; reset = f.reset; power = f.power; extra_commands = f.extra_commands; } ]; events = []; raw_ports = done; })) hfps in
+  grind only (hncr, hs2, hreq, hmf)
+
+decode-rnm-fraw-step :
+  (h : Header) (acc : List Frame) (done : List RawPortFrame) (s : RnmSeen) (sec : ℕ)
+  (f : Frame) (r : RawPortFrame) (cmd_s b0_s b1_s b2_s : List ℕ) →
+  line_clean_b ([ 102, 114, 97, 119, byte_space ] ++ (cmd_s ++ byte_space ∷ (b0_s ++ byte_space ∷ (b1_s ++ byte_space ∷ b2_s)))) ≡ true →
+  split_spaces_exact_spec 4 (cmd_s ++ byte_space ∷ (b0_s ++ byte_space ∷ (b1_s ++ byte_space ∷ b2_s))) ≡ Some [ cmd_s, b0_s, b1_s, b2_s ] →
+  decode_u8 cmd_s ≡ Some (command_bits_spec f) →
+  decode_b64_field b0_s ≡ Some r.port0 →
+  decode_b64_field b1_s ≡ Some r.port1 →
+  decode_b64_field b2_s ≡ Some r.port2 →
+  not (eqb (bit_and (command_bits_spec f) cmd_reset) 0) ≡ f.reset →
+  not (eqb (bit_and (command_bits_spec f) cmd_power) 0) ≡ f.power →
+  bit_and (command_bits_spec f) 252 ≡ f.extra_commands →
+  f.pads ≡ [ 0, 0 ] →
+  r.frame ≡ length acc →
+  eqb sec 2 ≡ false →
+  (eqb sec 0 && not (seen_required s)) ≡ false →
+  decode_rnm_step (record { movie = record { header = h; frames = acc; events = []; raw_ports = done; }; seen = s; section = sec; last_cycle = 0; have_event = false; })
+    ([ 102, 114, 97, 119, byte_space ] ++ (cmd_s ++ byte_space ∷ (b0_s ++ byte_space ∷ (b1_s ++ byte_space ∷ b2_s))))
+    ≡ Some (record { movie = record { header = h; frames = acc ++ [ f ]; events = []; raw_ports = done ++ [ r ]; }; seen = s; section = 1; last_cycle = 0; have_event = false; })
+decode-rnm-fraw-step h acc done s sec f r cmd_s b0_s b1_s b2_s hlc hsp hcmd hb0 hb1 hb2 hcr hcp hce hp0 hrf hs2 hreq =
+  let rest = cmd_s ++ byte_space ∷ (b0_s ++ byte_space ∷ (b1_s ++ byte_space ∷ b2_s)) in
+  let hncr = line-clean-no-cr ([ 102, 114, 97, 119, byte_space ] ++ rest) hlc in
+  let m : Movie = record { header = h; frames = acc; events = []; raw_ports = done; } in
+  let hmf : decode_rnm_fraw_line m rest
+          ≡ Some (record { header = h; frames = acc ++ [ f ]; events = []; raw_ports = done ++ [ r ]; }) =
+    ap (λ sp. elim sp [ None ↦ None | Some parts ↦
+        elim (decode_u8 (get_or parts 0 [])) [ None ↦ None | Some cmd ↦
+        elim (decode_b64_field (get_or parts 1 [])) [ None ↦ None | Some p0 ↦
+        elim (decode_b64_field (get_or parts 2 [])) [ None ↦ None | Some p1 ↦
+        elim (decode_b64_field (get_or parts 3 [])) [ None ↦ None | Some p2 ↦
+          Some (record {
+            header = h;
+            frames = acc ++ [ record { pads = [ 0, 0 ]; reset = not (eqb (bit_and cmd cmd_reset) 0); power = not (eqb (bit_and cmd cmd_power) 0); extra_commands = bit_and cmd 252; } ];
+            events = [];
+            raw_ports = done ++ [ record { frame = length acc; port0 = p0; port1 = p1; port2 = p2; } ];
+          })
+        ] ] ] ] ]) hsp
+      ∙ ap (λ rc. elim rc [ None ↦ None | Some cmd ↦
+          elim (decode_b64_field b0_s) [ None ↦ None | Some p0 ↦
+          elim (decode_b64_field b1_s) [ None ↦ None | Some p1 ↦
+          elim (decode_b64_field b2_s) [ None ↦ None | Some p2 ↦
+            Some (record {
+              header = h;
+              frames = acc ++ [ record { pads = [ 0, 0 ]; reset = not (eqb (bit_and cmd cmd_reset) 0); power = not (eqb (bit_and cmd cmd_power) 0); extra_commands = bit_and cmd 252; } ];
+              events = [];
+              raw_ports = done ++ [ record { frame = length acc; port0 = p0; port1 = p1; port2 = p2; } ];
+            })
+          ] ] ] ]) hcmd
+      ∙ ap (λ r0. elim r0 [ None ↦ None | Some p0 ↦
+          elim (decode_b64_field b1_s) [ None ↦ None | Some p1 ↦
+          elim (decode_b64_field b2_s) [ None ↦ None | Some p2 ↦
+            Some (record {
+              header = h;
+              frames = acc ++ [ record { pads = [ 0, 0 ]; reset = not (eqb (bit_and (command_bits_spec f) cmd_reset) 0); power = not (eqb (bit_and (command_bits_spec f) cmd_power) 0); extra_commands = bit_and (command_bits_spec f) 252; } ];
+              events = [];
+              raw_ports = done ++ [ record { frame = length acc; port0 = p0; port1 = p1; port2 = p2; } ];
+            })
+          ] ] ]) hb0
+      ∙ ap (λ r1. elim r1 [ None ↦ None | Some p1 ↦
+          elim (decode_b64_field b2_s) [ None ↦ None | Some p2 ↦
+            Some (record {
+              header = h;
+              frames = acc ++ [ record { pads = [ 0, 0 ]; reset = not (eqb (bit_and (command_bits_spec f) cmd_reset) 0); power = not (eqb (bit_and (command_bits_spec f) cmd_power) 0); extra_commands = bit_and (command_bits_spec f) 252; } ];
+              events = [];
+              raw_ports = done ++ [ record { frame = length acc; port0 = r.port0; port1 = p1; port2 = p2; } ];
+            })
+          ] ]) hb1
+      ∙ ap (λ r2. elim r2 [ None ↦ None | Some p2 ↦
+          Some (record {
+            header = h;
+            frames = acc ++ [ record { pads = [ 0, 0 ]; reset = not (eqb (bit_and (command_bits_spec f) cmd_reset) 0); power = not (eqb (bit_and (command_bits_spec f) cmd_power) 0); extra_commands = bit_and (command_bits_spec f) 252; } ];
+            events = [];
+            raw_ports = done ++ [ record { frame = length acc; port0 = r.port0; port1 = r.port1; port2 = p2; } ];
+          })
+        ]) hb2
+      ∙ grind only (hcr, hcp, hce, hp0, hrf) in
+  grind only (hncr, hs2, hreq, hmf)
+
+decode-encode-frames :
+  (h : Header) (all_raws done todo : List RawPortFrame) (acc_frames : List Frame) (fs : List Frame)
+  (s : RnmSeen) (sec : ℕ) (tail : List ℕ) →
+  done ++ todo ≡ all_raws →
+  length acc_frames ≡ length acc_frames →
+  AllRawBelow (length acc_frames) done →
+  RawPortsSortedFrom (length acc_frames) todo →
+  AllRawValid (length acc_frames + length fs) todo →
+  FramesValid h all_raws (length acc_frames) fs →
+  (eqb sec 2 ≡ false) →
+  (eqb sec 0 && not (seen_required s)) ≡ false →
+  (sec2 : ℕ)
+  × (eqb sec2 0 && not (seen_required s) ≡ false)
+  × (decode_rnm_lines
+       (record { movie = record { header = h; frames = acc_frames; events = []; raw_ports = done; }; seen = s; section = sec; last_cycle = 0; have_event = false; })
+       (split_lines_spec (encode_frames h all_raws (length acc_frames) fs ++ tail))
+     ≡ decode_rnm_lines
+         (record { movie = record { header = h; frames = acc_frames ++ fs; events = []; raw_ports = all_raws; }; seen = s; section = sec2; last_cycle = 0; have_event = false; })
+         (split_lines_spec tail))
+decode-encode-frames h all_raws done todo acc_frames [] s sec tail hpart _ hbelow hsort hrv _ _ hreq =
+  let hnil : todo ≡ [] = raw-ports-sorted-end-nil (length acc_frames) todo hsort (all-raw-valid-below (length acc_frames) todo hrv) in
+  let hdone : done ≡ all_raws = sym (append_nil done) ∙ ap (done ++◌) (sym hnil) ∙ hpart in
+  (sec, hreq,
+   grind only (append_nil acc_frames, hdone))
+  where
+    all-raw-valid-below : (n : ℕ) (rs : List RawPortFrame) → AllRawValid (n + 0) rs → AllRawBelow n rs
+    all-raw-valid-below _ [] _ = record {}
+    all-raw-valid-below n (_ ∷ rs) ((hlt, _, _, _, _, _, _), hrs) = (omega hlt, all-raw-valid-below n rs hrs)
+decode-encode-frames h all_raws done todo acc_frames (f ∷ fs) s sec tail hpart _ hbelow hsort hrv (hfv, hfsv) hs2 hreq =
+  let idx = length acc_frames in
+  let (hflen, hp0_lt, hp1_lt, hex_lt, hex_b, hpad_ok) = hfv in
+  let hraw_eq : raw_ports_for_spec all_raws idx ≡ raw_ports_for_spec todo idx =
+    ap (λ rs. raw_ports_for_spec rs idx) (sym hpart) ∙ raw-ports-for-append-lt done todo idx hbelow in
+  let hlen_succ : length (acc_frames ++ [ f ]) ≡ idx + 1 = length-append acc_frames [ f ] in
+  elim todo as (λ td. done ++ td ≡ all_raws → RawPortsSortedFrom idx td → AllRawValid (idx + length (f ∷ fs)) td →
+    raw_ports_for_spec all_raws idx ≡ raw_ports_for_spec td idx →
+    (sec2 : ℕ)
+    × (eqb sec2 0 && not (seen_required s) ≡ false)
+    × (decode_rnm_lines
+         (record { movie = record { header = h; frames = acc_frames; events = []; raw_ports = done; }; seen = s; section = sec; last_cycle = 0; have_event = false; })
+         (split_lines_spec (encode_frames h all_raws idx (f ∷ fs) ++ tail))
+       ≡ decode_rnm_lines
+           (record { movie = record { header = h; frames = acc_frames ++ (f ∷ fs); events = []; raw_ports = all_raws; }; seen = s; section = sec2; last_cycle = 0; have_event = false; })
+           (split_lines_spec tail))) [
+    [] ↦ λ hp' _ _ hr'.
+      let hnone : raw_ports_for_spec all_raws idx ≡ None = hr' in
+      let h01 : PortPadOk (get_or h.ports 0 PortDevice.None) h.fourscore (get_or f.pads 0 0)
+              × PortPadOk (get_or h.ports 1 PortDevice.None) h.fourscore (get_or f.pads 1 0) =
+        grind only (hnone, hpad_ok) in
+      let h0 = h01.0 in
+      let h1 = h01.1 in
+      let p0_v = get_or h.ports 0 PortDevice.None in
+      let p1_v = get_or h.ports 1 PortDevice.None in
+      let p0_pad = get_or f.pads 0 0 in
+      let p1_pad = get_or f.pads 1 0 in
+      let fl_s = encode_flags f.reset f.power f.extra_commands in
+      let p0_s = encode_rnm_port p0_v p0_pad h.fourscore in
+      let p1_s = encode_rnm_port p1_v p1_pad h.fourscore in
+      let cfl = encode-flags-clean f.reset f.power f.extra_commands hex_lt in
+      let cp0 = encode-rnm-port-clean p0_v p0_pad h.fourscore in
+      let cp1 = encode-rnm-port-clean p1_v p1_pad h.fourscore in
+      let tail_p1 = byte_space ∷ p1_s in
+      let tail_p0 = p0_s ++ tail_p1 in
+      let tail_sp0 = byte_space ∷ tail_p0 in
+      let rest_line = fl_s ++ tail_sp0 in
+      let line = 102 ∷ byte_space ∷ rest_line in
+      let hl_c : line_clean_b line ≡ true =
+        line-clean-of-parts [ 102, byte_space ] rest_line refl
+          (line-clean-of-parts fl_s tail_sp0 cfl.1
+            (line-clean-of-parts [ byte_space ] tail_p0 refl
+              (line-clean-of-parts p0_s tail_p1 cp0.1
+                (line-clean-of-parts [ byte_space ] p1_s refl cp1.1)))) in
+      let hsp_l = split-lines-of-line line (encode_frames h all_raws (idx + 1) fs ++ tail) hl_c in
+      let hsp3 = split-spaces-exact-3 fl_s p0_s p1_s cfl.3 cp0.3 cp1.3 cfl.2 cp0.2 cp1.2 in
+      let hfdec = decode-flags-encode f.reset f.power f.extra_commands hex_lt hex_b in
+      let hp0dec = decode-rnm-port-encode p0_v h.fourscore p0_pad hp0_lt h0 in
+      let hp1dec = decode-rnm-port-encode p1_v h.fourscore p1_pad hp1_lt h1 in
+      let hfps : [ p0_pad, p1_pad ] ≡ f.pads = set2-eq-of-len2 f.pads 0 0 hflen in
+      let st_cur : RnmState = record { movie = record { header = h; frames = acc_frames; events = []; raw_ports = done; }; seen = s; section = sec; last_cycle = 0; have_event = false; } in
+      let st_next : RnmState = record { movie = record { header = h; frames = acc_frames ++ [ f ]; events = []; raw_ports = done; }; seen = s; section = 1; last_cycle = 0; have_event = false; } in
+      let htail_eq : encode_frames h all_raws (idx + 1) fs ++ tail ≡ encode_frames h all_raws (length (acc_frames ++ [ f ])) fs ++ tail =
+        ap (λ j. encode_frames h all_raws j fs ++ tail) (sym hlen_succ) in
+      let hline_bytes : encode_frames h all_raws idx (f ∷ fs) ++ tail ≡ line ++ byte_lf ∷ (encode_frames h all_raws (idx + 1) fs ++ tail) =
+        ap (λ o. (elim o [
+          Some raw ↦ [ 102, 114, 97, 119, 32 ] ++ encode_decimal (command_bits_spec f) ++ [ 32 ] ++ encode_b64_field raw.port0 ++ [ 32 ] ++ encode_b64_field raw.port1 ++ [ 32 ] ++ encode_b64_field raw.port2 ++ [ 10 ]
+        | None ↦ [ 102, 32 ] ++ fl_s ++ [ 32 ] ++ p0_s ++ [ 32 ] ++ p1_s ++ [ 10 ]
+        ] ++ encode_frames h all_raws (idx + 1) fs) ++ tail) hnone ∙ grind only (append_assoc) in
+      let hassoc_sp3 : fl_s ++ byte_space ∷ (p0_s ++ byte_space ∷ p1_s)
+                     ≡ fl_s ++ byte_space ∷ p0_s ++ byte_space ∷ p1_s =
+        grind only (append_assoc) in
+      let hdec_line : decode_rnm_lines st_cur (split_lines_spec (encode_frames h all_raws idx (f ∷ fs) ++ tail))
+                    ≡ decode_rnm_lines st_next (split_lines_spec (encode_frames h all_raws (idx + 1) fs ++ tail)) =
+        ap (λ bs. decode_rnm_lines st_cur (split_lines_spec bs)) hline_bytes
+          ∙ ap (decode_rnm_lines st_cur) hsp_l
+          ∙ ap (λ r. elim r [ Some st2 ↦ decode_rnm_lines st2 (split_lines_spec (encode_frames h all_raws (idx + 1) fs ++ tail)) | None ↦ None ])
+              (decode-rnm-f-step h acc_frames done s sec f fl_s p0_s p1_s hl_c
+                (ap (split_spaces_exact_spec 3) hassoc_sp3 ∙ hsp3)
+                hfdec hp0dec hp1dec hfps hs2 hreq) in
+      let (sec2, hreq2, hrest) = decode-encode-frames h all_raws done [] (acc_frames ++ [ f ]) fs s 1 tail hp' refl
+        (transport (λ j. AllRawBelow (sym hlen_succ j) done) (all-raw-below-weaken done idx (idx + 1) omega hbelow)) record {} record {} (grind only (hlen_succ, hfsv)) refl refl in
+      (sec2, hreq2,
+       hdec_line ∙ ap (λ bs. decode_rnm_lines st_next (split_lines_spec bs)) htail_eq ∙ hrest ∙ grind only (append_assoc))
+  | r ∷ rs ↦ λ hp' (hrge, hrst) (hrv, hrsv) hr'.
+      elim (eqb r.frame idx) as (λ b. eqb r.frame idx ≡ b →
+        (sec2 : ℕ)
+        × (eqb sec2 0 && not (seen_required s) ≡ false)
+        × (decode_rnm_lines
+             (record { movie = record { header = h; frames = acc_frames; events = []; raw_ports = done; }; seen = s; section = sec; last_cycle = 0; have_event = false; })
+             (split_lines_spec (encode_frames h all_raws idx (f ∷ fs) ++ tail))
+           ≡ decode_rnm_lines
+               (record { movie = record { header = h; frames = acc_frames ++ (f ∷ fs); events = []; raw_ports = all_raws; }; seen = s; section = sec2; last_cycle = 0; have_event = false; })
+               (split_lines_spec tail))) [
+        true ↦ λ heq.
+          let hreq_idx : r.frame ≡ idx = (eqb-eq-true_iff r.frame idx).0 heq in
+          let hsome : raw_ports_for_spec all_raws idx ≡ Some r = hr' ∙ grind only (heq) in
+          let hpads_0 : f.pads ≡ [ 0, 0 ] = grind only (hsome, hpad_ok) in
+          let (hcmd_lt, hcr, hcp, hce) = command-bits-roundtrip f hex_lt hex_b in
+          let (_, hu0, hu1, hu2, hb0, hb1, hb2) = hrv in
+          let cmd_s = encode_decimal (command_bits_spec f) in
+          let b0_s = encode_b64_field r.port0 in
+          let b1_s = encode_b64_field r.port1 in
+          let b2_s = encode_b64_field r.port2 in
+          let t_b2 = byte_space ∷ b2_s in
+          let t_b1 = b1_s ++ t_b2 in
+          let t_sb1 = byte_space ∷ t_b1 in
+          let t_b0 = b0_s ++ t_sb1 in
+          let t_sb0 = byte_space ∷ t_b0 in
+          let rest_line = cmd_s ++ t_sb0 in
+          let line = [ 102, 114, 97, 119, byte_space ] ++ rest_line in
+          let hl_c : line_clean_b line ≡ true =
+            line-clean-of-parts [ 102, 114, 97, 119, byte_space ] rest_line refl
+              (line-clean-of-parts cmd_s t_sb0 (encode-decimal-line-clean (command_bits_spec f))
+                (line-clean-of-parts [ byte_space ] t_b0 refl
+                  (line-clean-of-parts b0_s t_sb1 (b64-field-clean r.port0 hb0)
+                    (line-clean-of-parts [ byte_space ] t_b1 refl
+                      (line-clean-of-parts b1_s t_b2 (b64-field-clean r.port1 hb1)
+                        (line-clean-of-parts [ byte_space ] b2_s refl (b64-field-clean r.port2 hb2))))))) in
+          let hsp_l = split-lines-of-line line (encode_frames h all_raws (idx + 1) fs ++ tail) hl_c in
+          let hsp4 = split-spaces-exact-4 cmd_s b0_s b1_s b2_s
+            (digits-within-nonempty (command_bits_spec f) (command_bits_spec f)) (b64-field-nonempty r.port0) (b64-field-nonempty r.port1) (b64-field-nonempty r.port2)
+            (encode-decimal-clean byte_space (command_bits_spec f) omega) (b64-field-no-space r.port0 hb0) (b64-field-no-space r.port1 hb1) (b64-field-no-space r.port2 hb2) in
+          let hdone' : (done ++ [ r ]) ++ rs ≡ all_raws = grind only (append_assoc, hp') in
+          let hsort' : RawPortsSortedFrom (length (acc_frames ++ [ f ])) rs =
+            grind only (hlen_succ, hreq_idx, hrst) in
+          let hrv' : AllRawValid (length (acc_frames ++ [ f ]) + length fs) rs =
+            grind only (hlen_succ, hrsv) in
+          let st_cur : RnmState = record { movie = record { header = h; frames = acc_frames; events = []; raw_ports = done; }; seen = s; section = sec; last_cycle = 0; have_event = false; } in
+          let st_next : RnmState = record { movie = record { header = h; frames = acc_frames ++ [ f ]; events = []; raw_ports = done ++ [ r ]; }; seen = s; section = 1; last_cycle = 0; have_event = false; } in
+          let htail_eq : encode_frames h all_raws (idx + 1) fs ++ tail ≡ encode_frames h all_raws (length (acc_frames ++ [ f ])) fs ++ tail =
+            ap (λ j. encode_frames h all_raws j fs ++ tail) (sym hlen_succ) in
+          let hline_bytes : encode_frames h all_raws idx (f ∷ fs) ++ tail ≡ line ++ byte_lf ∷ (encode_frames h all_raws (idx + 1) fs ++ tail) =
+            ap (λ o. (elim o [
+              Some raw ↦ [ 102, 114, 97, 119, 32 ] ++ encode_decimal (command_bits_spec f) ++ [ 32 ] ++ encode_b64_field raw.port0 ++ [ 32 ] ++ encode_b64_field raw.port1 ++ [ 32 ] ++ encode_b64_field raw.port2 ++ [ 10 ]
+            | None ↦ [ 102, 32 ] ++ encode_flags f.reset f.power f.extra_commands ++ [ 32 ] ++ encode_rnm_port (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore ++ [ 32 ] ++ encode_rnm_port (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore ++ [ 10 ]
+            ] ++ encode_frames h all_raws (idx + 1) fs) ++ tail) hsome ∙ grind only (append_assoc) in
+          let hassoc_sp4 : cmd_s ++ byte_space ∷ (b0_s ++ byte_space ∷ (b1_s ++ byte_space ∷ b2_s))
+                         ≡ cmd_s ++ byte_space ∷ b0_s ++ byte_space ∷ b1_s ++ byte_space ∷ b2_s =
+            grind only (append_assoc) in
+          let hdec_line : decode_rnm_lines st_cur (split_lines_spec (encode_frames h all_raws idx (f ∷ fs) ++ tail))
+                        ≡ decode_rnm_lines st_next (split_lines_spec (encode_frames h all_raws (idx + 1) fs ++ tail)) =
+            ap (λ bs. decode_rnm_lines st_cur (split_lines_spec bs)) hline_bytes
+              ∙ ap (decode_rnm_lines st_cur) hsp_l
+              ∙ ap (λ r. elim r [ Some st2 ↦ decode_rnm_lines st2 (split_lines_spec (encode_frames h all_raws (idx + 1) fs ++ tail)) | None ↦ None ])
+                  (decode-rnm-fraw-step h acc_frames done s sec f r cmd_s b0_s b1_s b2_s hl_c
+                    (ap (split_spaces_exact_spec 4) hassoc_sp4 ∙ hsp4)
+                    (decode-u8-encode (command_bits_spec f) (omega hcmd_lt))
+                    (decode-encode-b64-field r.port0 hb0 hu0)
+                    (decode-encode-b64-field r.port1 hb1 hu1)
+                    (decode-encode-b64-field r.port2 hb2 hu2)
+                    hcr hcp hce hpads_0 hreq_idx hs2 hreq) in
+          let (sec2, hreq2, hrest) = decode-encode-frames h all_raws (done ++ [ r ]) rs (acc_frames ++ [ f ]) fs s 1 tail
+            hdone' refl (transport (λ j. AllRawBelow (sym hlen_succ j) (done ++ [ r ])) (all-raw-below-snoc done r idx hbelow (omega hreq_idx))) hsort' hrv' (grind only (hlen_succ, hfsv)) refl refl in
+          (sec2, hreq2,
+           hdec_line ∙ ap (λ bs. decode_rnm_lines st_next (split_lines_spec bs)) htail_eq ∙ hrest ∙ grind only (append_assoc))
+      | false ↦ λ hne.
+          let hne_eq : r.frame ≡ idx → ⊥ = λ e. absurd (grind only (hne, (eqb-eq-true_iff r.frame idx).1 e)) in
+          let hgt : idx + 1 ≤ r.frame = omega (hrge, hne_eq) in
+          let hsort_gt : RawPortsSortedFrom (idx + 1) (r ∷ rs) = (hgt, hrst) in
+          let hnone : raw_ports_for_spec all_raws idx ≡ None = hr' ∙ raw-ports-for-sorted-gt (r ∷ rs) idx hsort_gt in
+          let h01 : PortPadOk (get_or h.ports 0 PortDevice.None) h.fourscore (get_or f.pads 0 0)
+                  × PortPadOk (get_or h.ports 1 PortDevice.None) h.fourscore (get_or f.pads 1 0) =
+            grind only (hnone, hpad_ok) in
+          let h0 = h01.0 in
+          let h1 = h01.1 in
+          let p0_v = get_or h.ports 0 PortDevice.None in
+          let p1_v = get_or h.ports 1 PortDevice.None in
+          let p0_pad = get_or f.pads 0 0 in
+          let p1_pad = get_or f.pads 1 0 in
+          let fl_s = encode_flags f.reset f.power f.extra_commands in
+          let p0_s = encode_rnm_port p0_v p0_pad h.fourscore in
+          let p1_s = encode_rnm_port p1_v p1_pad h.fourscore in
+          let cfl = encode-flags-clean f.reset f.power f.extra_commands hex_lt in
+          let cp0 = encode-rnm-port-clean p0_v p0_pad h.fourscore in
+          let cp1 = encode-rnm-port-clean p1_v p1_pad h.fourscore in
+          let tail_p1 = byte_space ∷ p1_s in
+          let tail_p0 = p0_s ++ tail_p1 in
+          let tail_sp0 = byte_space ∷ tail_p0 in
+          let rest_line = fl_s ++ tail_sp0 in
+          let line = 102 ∷ byte_space ∷ rest_line in
+          let hl_c : line_clean_b line ≡ true =
+            line-clean-of-parts [ 102, byte_space ] rest_line refl
+              (line-clean-of-parts fl_s tail_sp0 cfl.1
+                (line-clean-of-parts [ byte_space ] tail_p0 refl
+                  (line-clean-of-parts p0_s tail_p1 cp0.1
+                    (line-clean-of-parts [ byte_space ] p1_s refl cp1.1)))) in
+          let hsp_l = split-lines-of-line line (encode_frames h all_raws (idx + 1) fs ++ tail) hl_c in
+          let hsp3 = split-spaces-exact-3 fl_s p0_s p1_s cfl.3 cp0.3 cp1.3 cfl.2 cp0.2 cp1.2 in
+          let hfdec = decode-flags-encode f.reset f.power f.extra_commands hex_lt hex_b in
+          let hp0dec = decode-rnm-port-encode p0_v h.fourscore p0_pad hp0_lt h0 in
+          let hp1dec = decode-rnm-port-encode p1_v h.fourscore p1_pad hp1_lt h1 in
+          let hfps : [ p0_pad, p1_pad ] ≡ f.pads = set2-eq-of-len2 f.pads 0 0 hflen in
+          let hall_r : AllRawValid (idx + length (f ∷ fs)) (r ∷ rs) = (hrv, hrsv) in
+          let st_cur : RnmState = record { movie = record { header = h; frames = acc_frames; events = []; raw_ports = done; }; seen = s; section = sec; last_cycle = 0; have_event = false; } in
+          let st_next : RnmState = record { movie = record { header = h; frames = acc_frames ++ [ f ]; events = []; raw_ports = done; }; seen = s; section = 1; last_cycle = 0; have_event = false; } in
+          let htail_eq : encode_frames h all_raws (idx + 1) fs ++ tail ≡ encode_frames h all_raws (length (acc_frames ++ [ f ])) fs ++ tail =
+            ap (λ j. encode_frames h all_raws j fs ++ tail) (sym hlen_succ) in
+          let hline_bytes : encode_frames h all_raws idx (f ∷ fs) ++ tail ≡ line ++ byte_lf ∷ (encode_frames h all_raws (idx + 1) fs ++ tail) =
+            ap (λ o. (elim o [
+              Some raw ↦ [ 102, 114, 97, 119, 32 ] ++ encode_decimal (command_bits_spec f) ++ [ 32 ] ++ encode_b64_field raw.port0 ++ [ 32 ] ++ encode_b64_field raw.port1 ++ [ 32 ] ++ encode_b64_field raw.port2 ++ [ 10 ]
+            | None ↦ [ 102, 32 ] ++ fl_s ++ [ 32 ] ++ p0_s ++ [ 32 ] ++ p1_s ++ [ 10 ]
+            ] ++ encode_frames h all_raws (idx + 1) fs) ++ tail) hnone ∙ grind only (append_assoc) in
+          let hassoc_sp3 : fl_s ++ byte_space ∷ (p0_s ++ byte_space ∷ p1_s)
+                         ≡ fl_s ++ byte_space ∷ p0_s ++ byte_space ∷ p1_s =
+            grind only (append_assoc) in
+          let hdec_line : decode_rnm_lines st_cur (split_lines_spec (encode_frames h all_raws idx (f ∷ fs) ++ tail))
+                        ≡ decode_rnm_lines st_next (split_lines_spec (encode_frames h all_raws (idx + 1) fs ++ tail)) =
+            ap (λ bs. decode_rnm_lines st_cur (split_lines_spec bs)) hline_bytes
+              ∙ ap (decode_rnm_lines st_cur) hsp_l
+              ∙ ap (λ r. elim r [ Some st2 ↦ decode_rnm_lines st2 (split_lines_spec (encode_frames h all_raws (idx + 1) fs ++ tail)) | None ↦ None ])
+                  (decode-rnm-f-step h acc_frames done s sec f fl_s p0_s p1_s hl_c
+                    (ap (split_spaces_exact_spec 3) hassoc_sp3 ∙ hsp3)
+                    hfdec hp0dec hp1dec hfps hs2 hreq) in
+          let (sec2, hreq2, hrest) = decode-encode-frames h all_raws done (r ∷ rs) (acc_frames ++ [ f ]) fs s 1 tail
+            hp' refl (transport (λ j. AllRawBelow (sym hlen_succ j) done) (all-raw-below-weaken done idx (idx + 1) omega hbelow))
+            (grind only (hlen_succ, hsort_gt)) (grind only (hlen_succ, hall_r)) (grind only (hlen_succ, hfsv)) refl refl in
+          (sec2, hreq2,
+           hdec_line ∙ ap (λ bs. decode_rnm_lines st_next (split_lines_spec bs)) htail_eq ∙ hrest ∙ grind only (append_assoc))
+      ] refl
+  ] hpart hsort hrv hraw_eq
+
+decode-encode-events :
+  (h : Header) (frames : List Frame) (raws : List RawPortFrame)
+  (acc_evs evs : List CycleEvent) (s : RnmSeen) (sec lc : ℕ) (he : Bool) →
+  (eqb sec 0 && not (seen_required s)) ≡ false →
+  (elim he [ true ↦ EventsValidFrom (Some lc) evs | false ↦ EventsValidFrom None evs ]) →
+  decode_rnm_lines
+    (record { movie = record { header = h; frames = frames; events = acc_evs; raw_ports = raws; }; seen = s; section = sec; last_cycle = lc; have_event = he; })
+    (split_lines_spec (encode_events evs))
+    ≡ Some (record { header = h; frames = frames; events = acc_evs ++ evs; raw_ports = raws; })
+decode-encode-events h frames raws acc_evs [] s sec lc he hreq _ =
+  grind only (hreq, append_nil acc_evs)
+decode-encode-events h frames raws acc_evs (ev ∷ evs) s sec lc he hreq hevs =
+  let (hcyc, hplen, hp0, hp1, hord, htail) = elim he as (λ b. elim b [ true ↦ EventsValidFrom (Some lc) (ev ∷ evs) | false ↦ EventsValidFrom None (ev ∷ evs) ] →
+      (ev.cycle < 2 ^ 64) × (length ev.pads ≡ 2) × (get_or ev.pads 0 0 < 256) × (get_or ev.pads 1 0 < 256)
+      × elim b [ true ↦ lc ≤ ev.cycle | false ↦ Unit {0} ] × EventsValidFrom (Some ev.cycle) evs) [
+      true ↦ λ x. x
+    | false ↦ λ x. x
+    ] hevs in
+  let cfl = encode-flags-clean ev.reset ev.power 0 omega in
+  let cp0 = pad-ascii-clean (get_or ev.pads 0 0) in
+  let cp1 = pad-ascii-clean (get_or ev.pads 1 0) in
+  let ec = encode_decimal ev.cycle in
+  let ef = encode_flags ev.reset ev.power 0 in
+  let ep0 = encode_pad (get_or ev.pads 0 0) in
+  let ep1 = encode_pad (get_or ev.pads 1 0) in
+  let eline : List ℕ = [ 101, byte_space ] ++ ec ++ byte_space ∷ ef ++ byte_space ∷ ep0 ++ byte_space ∷ ep1 in
+  let hel_c : line_clean_b eline ≡ true =
+    line-clean-of-parts [ 101, byte_space ] (ec ++ byte_space ∷ ef ++ byte_space ∷ ep0 ++ byte_space ∷ ep1) refl
+      (line-clean-of-parts ((ec ++ byte_space ∷ ef) ++ byte_space ∷ ep0) (byte_space ∷ ep1)
+        (line-clean-of-parts (ec ++ byte_space ∷ ef) (byte_space ∷ ep0)
+          (line-clean-of-parts ec (byte_space ∷ ef) (encode-decimal-line-clean ev.cycle) (line-clean-of-parts [ byte_space ] ef refl cfl.1))
+          (line-clean-of-parts [ byte_space ] ep0 refl cp0.1))
+        (line-clean-of-parts [ byte_space ] ep1 refl cp1.1)) in
+  let hsp_l = split-lines-of-line eline (encode_events evs) hel_c in
+  let hsp4 = split-spaces-exact-4 ec ef ep0 ep1
+    (digits-within-nonempty ev.cycle ev.cycle) cfl.3 (encode-pad-nonempty (get_or ev.pads 0 0)) (encode-pad-nonempty (get_or ev.pads 1 0))
+    (encode-decimal-clean byte_space ev.cycle omega) cfl.2 (encode-pad-no-space (get_or ev.pads 0 0)) (encode-pad-no-space (get_or ev.pads 1 0)) in
+  let hpads : [ get_or ev.pads 0 0, get_or ev.pads 1 0 ] ≡ ev.pads = set2-eq-of-len2 ev.pads 0 0 hplen in
+  let hlt_false : (he && ltb ev.cycle lc) ≡ false =
+    elim he as (λ b. elim b [ true ↦ lc ≤ ev.cycle | false ↦ Unit {0} ] → (b && ltb ev.cycle lc) ≡ false) [
+      true ↦ λ hle. let hnot : ¬ (ev.cycle < lc) = omega hle in grind only (hnot)
+    | false ↦ λ _. refl
+    ] hord in
+  let erest = ec ++ byte_space ∷ ef ++ byte_space ∷ ep0 ++ byte_space ∷ ep1 in
+  let hev_dec : decode_rnm_event_line erest ≡ Some ev =
+    grind only (hsp4, decode-u64-encode ev.cycle (omega hcyc), decode-flags-event-encode ev.reset ev.power,
+      decode-pad-strict-encode (get_or ev.pads 0 0) hp0, decode-pad-strict-encode (get_or ev.pads 1 0) hp1, hpads) in
+  let st0 : RnmState = record { movie = record { header = h; frames = frames; events = acc_evs; raw_ports = raws; }; seen = s; section = sec; last_cycle = lc; have_event = he; } in
+  let hstep : decode_rnm_lines st0 (split_lines_spec (eline ++ byte_lf ∷ encode_events evs))
+      ≡ decode_rnm_lines
+        (record { movie = record { header = h; frames = frames; events = acc_evs ++ [ ev ]; raw_ports = raws; }; seen = s; section = 2; last_cycle = ev.cycle; have_event = true; })
+        (split_lines_spec (encode_events evs)) =
+    ap (decode_rnm_lines st0) hsp_l
+      ∙ grind only (line-clean-no-cr eline hel_c, split-first-space-append [ 101 ] erest refl, hreq, hev_dec, hlt_false) in
+  let hassoc : encode_event_line ev ++ encode_events evs ≡ eline ++ byte_lf ∷ encode_events evs =
+    grind only (append_assoc) in
+  let ih = decode-encode-events h frames raws (acc_evs ++ [ ev ]) evs s 2 ev.cycle true refl htail in
+  ap (decode_rnm_lines st0) (ap split_lines_spec hassoc) ∙ hstep ∙ ih ∙ grind only (append_assoc)
+
+utf8_nul_app : {a b : List ℕ} →
+  (is_utf8 a ≡ true) × (contains_byte_spec byte_nul a ≡ false) →
+  (is_utf8 b ≡ true) × (contains_byte_spec byte_nul b ≡ false) →
+  (is_utf8 (a ++ b) ≡ true) × (contains_byte_spec byte_nul (a ++ b) ≡ false)
+utf8_nul_app {a} {b} (au, an) (bu, bn) =
+  (is-utf8-append a b au bu, contains-byte-false-append byte_nul a b an bn)
+
+utf8_nul_app_e : (a b : List ℕ) →
+  (is_utf8 a ≡ true) × (contains_byte_spec byte_nul a ≡ false) →
+  (is_utf8 b ≡ true) × (contains_byte_spec byte_nul b ≡ false) →
+  (is_utf8 (a ++ b) ≡ true) × (contains_byte_spec byte_nul (a ++ b) ≡ false)
+utf8_nul_app_e a b (au, an) (bu, bn) =
+  (is-utf8-append a b au bu, contains-byte-false-append byte_nul a b an bn)
+
+record CleanBytes : Type 0 where
+  bytes : List ℕ
+  ok : (is_utf8 bytes ≡ true) × (contains_byte_spec byte_nul bytes ≡ false)
+
+cb_mk : (xs : List ℕ) → (is_utf8 xs ≡ true) × (contains_byte_spec byte_nul xs ≡ false) → CleanBytes
+cb_mk xs ok = record { bytes = xs; ok = ok; }
+
+cb_app : CleanBytes → CleanBytes → CleanBytes
+cb_app a b = record {
+  bytes = a.bytes ++ b.bytes;
+  ok = utf8_nul_app_e a.bytes b.bytes a.ok b.ok;
+}
+
+utf8_nul_lit : (pre : List ℕ) {b : List ℕ} →
+  bytes_below 128 pre →
+  contains_byte_spec byte_nul pre ≡ false →
+  (is_utf8 b ≡ true) × (contains_byte_spec byte_nul b ≡ false) →
+  (is_utf8 (pre ++ b) ≡ true) × (contains_byte_spec byte_nul (pre ++ b) ≡ false)
+utf8_nul_lit [] _ _ h = h
+utf8_nul_lit (x ∷ xs) (hx, hxs) hpn h =
+  let (hu, hn) = utf8_nul_lit xs hxs (grind only (hpn)) h in
+  (is-utf8-append [ x ] _ (is-utf8-ascii [ x ] (hx, record {})) hu, grind only (hpn, hn))
+
+comments_utf8_nul : (cs : List (List ℕ)) → CommentsValid cs →
+  (is_utf8 (encode_comments cs) ≡ true) × (contains_byte_spec byte_nul (encode_comments cs) ≡ false)
+unfolding cb_app cb_mk
+comments_utf8_nul [] _ = (refl, refl)
+comments_utf8_nul (c ∷ rest) ((cu, cl), hrest) =
+  let p = cb_app (cb_app (cb_app (cb_mk [ 99, 111, 109, 109, 101, 110, 116, 32 ] (refl, refl))
+            (cb_mk c (cu, line-clean-no-nul c cl)))
+            (cb_mk [ 10 ] (refl, refl)))
+            (cb_mk (encode_comments rest) (comments_utf8_nul rest hrest)) in
+  p.ok
+
+subtitles_utf8_nul : (ss : List Subtitle) → SubtitlesValid ss →
+  (is_utf8 (encode_subtitles ss) ≡ true) × (contains_byte_spec byte_nul (encode_subtitles ss) ≡ false)
+unfolding cb_app cb_mk
+subtitles_utf8_nul [] _ = (refl, refl)
+subtitles_utf8_nul (sub ∷ rest) (_, (tu, tl), hrest) =
+  let p = cb_app (cb_app (cb_app (cb_app (cb_app
+            (cb_mk [ 115, 117, 98, 116, 105, 116, 108, 101, 32 ] (refl, refl))
+            (cb_mk (encode_decimal sub.frame) (encode-decimal-utf8 sub.frame, encode-decimal-clean byte_nul sub.frame omega)))
+            (cb_mk [ 32 ] (refl, refl)))
+            (cb_mk sub.text (tu, line-clean-no-nul sub.text tl)))
+            (cb_mk [ 10 ] (refl, refl)))
+            (cb_mk (encode_subtitles rest) (subtitles_utf8_nul rest hrest)) in
+  p.ok
+
+extras_utf8_nul : (exs : List ExtraHeader) → ExtrasValid exs →
+  (is_utf8 (encode_extras exs) ≡ true) × (contains_byte_spec byte_nul (encode_extras exs) ≡ false)
+unfolding cb_app cb_mk
+extras_utf8_nul [] _ = (refl, refl)
+extras_utf8_nul (ex ∷ rest) ((ku, kl), (vu, vl), hrest) =
+  let hkn : contains_byte_spec byte_nul ex.key ≡ false = grind only (kl) in
+  let l_true = cb_app (cb_app (cb_mk [ 101, 120, 116, 114, 97, 32 ] (refl, refl))
+                        (cb_mk ex.key (ku, hkn)))
+                        (cb_mk [ 10 ] (refl, refl)) in
+  let l_false = cb_app (cb_app (cb_app (cb_app
+                         (cb_mk [ 101, 120, 116, 114, 97, 32 ] (refl, refl))
+                         (cb_mk ex.key (ku, hkn)))
+                         (cb_mk [ 32 ] (refl, refl)))
+                         (cb_mk ex.value (vu, line-clean-no-nul ex.value vl)))
+                         (cb_mk [ 10 ] (refl, refl)) in
+  let hline = elim (eqb (length ex.value) 0) as (λ b.
+      (is_utf8 (cond b l_true.bytes l_false.bytes) ≡ true)
+      × (contains_byte_spec byte_nul (cond b l_true.bytes l_false.bytes) ≡ false)) [
+      true ↦ l_true.ok
+    | false ↦ l_false.ok
+    ] in
+  utf8_nul_app_e (cond (eqb (length ex.value) 0) l_true.bytes l_false.bytes) (encode_extras rest) hline (extras_utf8_nul rest hrest)
+
+raw_lookup_utf8_nul : (n : ℕ) (rs : List RawPortFrame) (k : ℕ) → AllRawValid n rs →
+  elim (raw_ports_for_spec rs k) [
+    None ↦ Unit {0}
+  | Some r ↦ (is_utf8 r.port0 ≡ true) × (is_utf8 r.port1 ≡ true) × (is_utf8 r.port2 ≡ true)
+             × bytes_below 256 r.port0 × bytes_below 256 r.port1 × bytes_below 256 r.port2
+  ]
+raw_lookup_utf8_nul _ [] _ _ = record {}
+raw_lookup_utf8_nul n (r ∷ rest) k ((_, u0, u1, u2, b0, b1, b2), hrest) =
+  elim (eqb r.frame k) as (λ b.
+    elim (cond b (Some r) (raw_ports_for_spec rest k)) [
+      None ↦ Unit {0}
+    | Some r' ↦ (is_utf8 r'.port0 ≡ true) × (is_utf8 r'.port1 ≡ true) × (is_utf8 r'.port2 ≡ true)
+                × bytes_below 256 r'.port0 × bytes_below 256 r'.port1 × bytes_below 256 r'.port2
+    ]) [
+    true ↦ (u0, u1, u2, b0, b1, b2)
+  | false ↦ raw_lookup_utf8_nul n rest k hrest
+  ]
+
+frames_utf8_nul : (h : Header) (n : ℕ) (all_raws : List RawPortFrame) (idx : ℕ) (fs : List Frame) →
+  AllRawValid n all_raws →
+  FramesValid h all_raws idx fs →
+  (is_utf8 (encode_frames h all_raws idx fs) ≡ true) × (contains_byte_spec byte_nul (encode_frames h all_raws idx fs) ≡ false)
+unfolding cb_app cb_mk
+frames_utf8_nul _ _ _ _ [] _ _ = (refl, refl)
+frames_utf8_nul h n all_raws idx (f ∷ rest) hall ((_, _, _, hex_lt, _, _), hfsv) =
+  let one = elim (raw_ports_for_spec all_raws idx) as (λ o. elim o [
+        None ↦ Unit {0}
+      | Some r ↦ (is_utf8 r.port0 ≡ true) × (is_utf8 r.port1 ≡ true) × (is_utf8 r.port2 ≡ true)
+                 × bytes_below 256 r.port0 × bytes_below 256 r.port1 × bytes_below 256 r.port2
+      ] →
+      let fl : List ℕ = elim o [
+          Some raw ↦ [ 102, 114, 97, 119, 32 ] ++ encode_decimal (command_bits_spec f) ++ [ 32 ] ++ encode_b64_field raw.port0 ++ [ 32 ] ++ encode_b64_field raw.port1 ++ [ 32 ] ++ encode_b64_field raw.port2 ++ [ 10 ]
+        | None ↦ [ 102, 32 ] ++ encode_flags f.reset f.power f.extra_commands ++ [ 32 ] ++ encode_rnm_port (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore ++ [ 32 ] ++ encode_rnm_port (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore ++ [ 10 ]
+        ] in
+      (is_utf8 fl ≡ true) × (contains_byte_spec byte_nul fl ≡ false)) [
+        Some r ↦ λ (u0, u1, u2, b0, b1, b2).
+          (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app
+            (cb_mk [ 102, 114, 97, 119, 32 ] (refl, refl))
+            (cb_mk (encode_decimal (command_bits_spec f)) (encode-decimal-utf8 (command_bits_spec f), encode-decimal-clean byte_nul (command_bits_spec f) omega)))
+            (cb_mk [ 32 ] (refl, refl)))
+            (cb_mk (encode_b64_field r.port0) (b64-field-utf8 r.port0 u0 b0, line-clean-no-nul (encode_b64_field r.port0) (b64-field-clean r.port0 b0))))
+            (cb_mk [ 32 ] (refl, refl)))
+            (cb_mk (encode_b64_field r.port1) (b64-field-utf8 r.port1 u1 b1, line-clean-no-nul (encode_b64_field r.port1) (b64-field-clean r.port1 b1))))
+            (cb_mk [ 32 ] (refl, refl)))
+            (cb_mk (encode_b64_field r.port2) (b64-field-utf8 r.port2 u2 b2, line-clean-no-nul (encode_b64_field r.port2) (b64-field-clean r.port2 b2))))
+            (cb_mk [ 10 ] (refl, refl))).ok
+      | None ↦ λ _.
+          let cf = encode-flags-clean f.reset f.power f.extra_commands hex_lt in
+          let c0 = encode-rnm-port-clean (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore in
+          let c1 = encode-rnm-port-clean (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore in
+          (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app
+            (cb_mk [ 102, 32 ] (refl, refl))
+            (cb_mk (encode_flags f.reset f.power f.extra_commands) (cf.0, line-clean-no-nul (encode_flags f.reset f.power f.extra_commands) cf.1)))
+            (cb_mk [ 32 ] (refl, refl)))
+            (cb_mk (encode_rnm_port (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore) (c0.0, line-clean-no-nul (encode_rnm_port (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore) c0.1)))
+            (cb_mk [ 32 ] (refl, refl)))
+            (cb_mk (encode_rnm_port (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore) (c1.0, line-clean-no-nul (encode_rnm_port (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore) c1.1)))
+            (cb_mk [ 10 ] (refl, refl))).ok
+      ] (raw_lookup_utf8_nul n all_raws idx hall) in
+  utf8_nul_app_e (encode_frame_line h all_raws idx f) (encode_frames h all_raws (idx + 1) rest) one (frames_utf8_nul h n all_raws (idx + 1) rest hall hfsv)
+
+events_utf8_nul : (evs : List CycleEvent) →
+  (is_utf8 (encode_events evs) ≡ true) × (contains_byte_spec byte_nul (encode_events evs) ≡ false)
+unfolding cb_app cb_mk
+events_utf8_nul [] = (refl, refl)
+events_utf8_nul (ev ∷ rest) =
+  let cf = encode-flags-clean ev.reset ev.power 0 omega in
+  let c0 = pad-ascii-clean (get_or ev.pads 0 0) in
+  let c1 = pad-ascii-clean (get_or ev.pads 1 0) in
+  (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app
+    (cb_mk [ 101, 32 ] (refl, refl))
+    (cb_mk (encode_decimal ev.cycle) (encode-decimal-utf8 ev.cycle, encode-decimal-clean byte_nul ev.cycle omega)))
+    (cb_mk [ 32 ] (refl, refl)))
+    (cb_mk (encode_flags ev.reset ev.power 0) (cf.0, line-clean-no-nul (encode_flags ev.reset ev.power 0) cf.1)))
+    (cb_mk [ 32 ] (refl, refl)))
+    (cb_mk (encode_pad (get_or ev.pads 0 0)) (c0.0, line-clean-no-nul (encode_pad (get_or ev.pads 0 0)) c0.1)))
+    (cb_mk [ 32 ] (refl, refl)))
+    (cb_mk (encode_pad (get_or ev.pads 1 0)) (c1.0, line-clean-no-nul (encode_pad (get_or ev.pads 1 0)) c1.1)))
+    (cb_mk [ 10 ] (refl, refl)))
+    (cb_mk (encode_events rest) (events_utf8_nul rest))).ok
+
+encode-movie-utf8-clean : (m : Movie) → MovieValid m →
+  (is_utf8 (encode_movie m) ≡ true) × (contains_byte_spec byte_nul (encode_movie m) ≡ false)
+unfolding cb_app cb_mk
+encode-movie-utf8-clean m (hh, (_, har), hfv, _) =
+  let h = m.header in
+  let (_, _, hguid, hfn, hsha, hmd5, _, hram, _, hane, hlxa, _, _, _, _, hcs, hss, hsv, hexs) = hh in
+  let opt_c : (pre : List ℕ) (opt : Option (List ℕ)) → is_utf8 pre ≡ true → contains_byte_spec byte_nul pre ≡ false →
+    elim opt [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ] →
+    (is_utf8 (encode_opt_line pre opt) ≡ true) × (contains_byte_spec byte_nul (encode_opt_line pre opt) ≡ false) =
+    λ pre opt hpu hpn hv. elim opt as (λ o. elim o [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ] → (is_utf8 (encode_opt_line pre o) ≡ true) × (contains_byte_spec byte_nul (encode_opt_line pre o) ≡ false)) [
+      None ↦ λ _. (refl, refl)
+    | Some v ↦ λ (hvu, hvn). (cb_app (cb_app (cb_mk pre (hpu, hpn)) (cb_mk v (hvu, hvn))) (cb_mk [ 10 ] (refl, refl))).ok
+    ] hv in
+  let flag_c : (line : List ℕ) (b : Bool) → is_utf8 line ≡ true → contains_byte_spec byte_nul line ≡ false →
+    (is_utf8 (encode_flag_line line b) ≡ true) × (contains_byte_spec byte_nul (encode_flag_line line b) ≡ false) =
+    λ line b hu hn. elim b as (λ k. (is_utf8 (encode_flag_line line k) ≡ true) × (contains_byte_spec byte_nul (encode_flag_line line k) ≡ false)) [ true ↦ (hu, hn) | false ↦ (refl, refl) ] in
+  let po_c : (is_utf8 (encode_power_on h.power_on) ≡ true) × (contains_byte_spec byte_nul (encode_power_on h.power_on) ≡ false) =
+    let rm = encode-ram-init-clean h.power_on.ram hram in
+    let po_hex_c : (pre : List ℕ) (v d : ℕ) → is_utf8 pre ≡ true → contains_byte_spec byte_nul pre ≡ false → v < 256 →
+      (is_utf8 (encode_po_hex pre v d) ≡ true) × (contains_byte_spec byte_nul (encode_po_hex pre v d) ≡ false) =
+      λ pre v d pu pn hv. elim (eqb v d) as (λ b. (is_utf8 (cond b [] (pre ++ encode_hex_byte v ++ [ 10 ])) ≡ true) × (contains_byte_spec byte_nul (cond b [] (pre ++ encode_hex_byte v ++ [ 10 ])) ≡ false)) [
+        true ↦ (refl, refl)
+      | false ↦ (cb_app (cb_app (cb_mk pre (pu, pn)) (cb_mk (encode_hex_byte v) (encode-hex-byte-utf8 v hv, encode-hex-byte-clean byte_nul v omega))) (cb_mk [ 10 ] (refl, refl))).ok
+      ] in
+    let po_bool_c : (pre : List ℕ) (v d : Bool) → is_utf8 pre ≡ true → contains_byte_spec byte_nul pre ≡ false →
+      (is_utf8 (encode_po_bool pre v d) ≡ true) × (contains_byte_spec byte_nul (encode_po_bool pre v d) ≡ false) =
+      λ pre v d pu pn. elim (bool_eq v d) as (λ b. (is_utf8 (cond b [] (pre ++ [ cond v 49 48, 10 ])) ≡ true) × (contains_byte_spec byte_nul (cond b [] (pre ++ [ cond v 49 48, 10 ])) ≡ false)) [
+        true ↦ (refl, refl)
+      | false ↦ (cb_app (cb_mk pre (pu, pn)) (cb_mk [ cond v 49 48, 10 ] (elim v as (λ k. (is_utf8 [ cond k 49 48, 10 ] ≡ true) × (contains_byte_spec byte_nul [ cond k 49 48, 10 ] ≡ false)) [ true ↦ (refl, refl) | false ↦ (refl, refl) ]))).ok
+      ] in
+    (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app
+      (cb_mk [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109, 32 ] (refl, refl))
+      (cb_mk (encode_ram_init h.power_on.ram) (rm.0, line-clean-no-nul (encode_ram_init h.power_on.ram) rm.1)))
+      (cb_mk [ 10 ] (refl, refl)))
+      (cb_mk [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116, 32 ] (refl, refl)))
+      (cb_mk (encode_decimal h.power_on.alignment) (encode-decimal-utf8 h.power_on.alignment, encode-decimal-clean byte_nul h.power_on.alignment omega)))
+      (cb_mk [ 10 ] (refl, refl)))
+      (cb_mk (encode_po_hex [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99, 32 ] h.power_on.ane_magic default_ane_magic) (po_hex_c [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99, 32 ] h.power_on.ane_magic default_ane_magic refl refl hane)))
+      (cb_mk (encode_po_hex [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99, 32 ] h.power_on.lxa_magic default_lxa_magic) (po_hex_c [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99, 32 ] h.power_on.lxa_magic default_lxa_magic refl refl hlxa)))
+      (cb_mk (encode_po_bool [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100, 32 ] h.power_on.unexpected_dmc_reload default_unexpected_dmc_reload) (po_bool_c [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100, 32 ] h.power_on.unexpected_dmc_reload default_unexpected_dmc_reload refl refl))).ok in
+  let h0 = cb_mk (encode_opt_line [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54, 32 ] (encode_opt_hex h.rom_sha256)) (opt_c [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54, 32 ] (encode_opt_hex h.rom_sha256) refl refl (elim h.rom_sha256 as (λ o. OptBytesValid 32 o → elim (encode_opt_hex o) [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ λ _. record {} | Some d ↦ λ (_, hb). (encode-hex-bytes-utf8 d hb, encode-hex-bytes-clean byte_nul d omega) ] hsha)) in
+  let h1 = cb_app h0 (cb_mk (encode_opt_line [ 114, 111, 109, 45, 109, 100, 53, 32 ] (encode_opt_hex h.rom_md5)) (opt_c [ 114, 111, 109, 45, 109, 100, 53, 32 ] (encode_opt_hex h.rom_md5) refl refl (elim h.rom_md5 as (λ o. OptBytesValid 16 o → elim (encode_opt_hex o) [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ λ _. record {} | Some d ↦ λ (_, hb). (encode-hex-bytes-utf8 d hb, encode-hex-bytes-clean byte_nul d omega) ] hmd5))) in
+  let h2 = cb_app h1 (cb_mk (encode_opt_line [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename) (opt_c [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename refl refl (elim h.rom_filename as (λ o. OptLineValid o → elim o [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ λ _. record {} | Some v ↦ λ (u, l). (u, line-clean-no-nul v l) ] hfn))) in
+  let h3 = cb_app (cb_app (cb_app h2 (cb_mk [ 114, 101, 103, 105, 111, 110, 32 ] (refl, refl))) (cb_mk (encode_region h.region) ((encode-region-clean h.region).0, line-clean-no-nul (encode_region h.region) (encode-region-clean h.region).1))) (cb_mk [ 10 ] (refl, refl)) in
+  let h4 = cb_app h3 (cb_mk (encode_power_on h.power_on) po_c) in
+  let p0d = get_or h.ports 0 PortDevice.None in
+  let p1d = get_or h.ports 1 PortDevice.None in
+  let h5 = cb_app (cb_app (cb_app h4 (cb_mk [ 112, 111, 114, 116, 48, 32 ] (refl, refl))) (cb_mk (encode_port_device p0d) ((encode-port-device-clean p0d).0, line-clean-no-nul (encode_port_device p0d) (encode-port-device-clean p0d).1))) (cb_mk [ 10 ] (refl, refl)) in
+  let h6 = cb_app (cb_app (cb_app h5 (cb_mk [ 112, 111, 114, 116, 49, 32 ] (refl, refl))) (cb_mk (encode_port_device p1d) ((encode-port-device-clean p1d).0, line-clean-no-nul (encode_port_device p1d) (encode-port-device-clean p1d).1))) (cb_mk [ 10 ] (refl, refl)) in
+  let h7 = cb_app (cb_app (cb_app h6 (cb_mk [ 112, 111, 114, 116, 50, 32 ] (refl, refl))) (cb_mk (encode_expansion_device h.expansion) ((encode-expansion-device-clean h.expansion).0, line-clean-no-nul (encode_expansion_device h.expansion) (encode-expansion-device-clean h.expansion).1))) (cb_mk [ 10 ] (refl, refl)) in
+  let h8 = cb_app (cb_app (cb_app h7 (cb_mk [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (refl, refl))) (cb_mk (encode_decimal h.version) (encode-decimal-utf8 h.version, encode-decimal-clean byte_nul h.version omega))) (cb_mk [ 10 ] (refl, refl)) in
+  let h9 = cb_app h8 (cb_mk (encode_opt_line [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_opt_u32 h.emu_version)) (opt_c [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_opt_u32 h.emu_version) refl refl (elim h.emu_version as (λ o. elim (encode_opt_u32 o) [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ record {} | Some v ↦ (encode-decimal-utf8 v, encode-decimal-clean byte_nul v omega) ]))) in
+  let h10 = cb_app h9 (cb_mk (encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid) (opt_c [ 103, 117, 105, 100, 32 ] h.guid refl refl (elim h.guid as (λ o. OptNonEmptyLineValid o → elim o [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ λ _. record {} | Some v ↦ λ ((u, l), _). (u, line-clean-no-nul v l) ] hguid))) in
+  let h11 = cb_app (cb_app (cb_app h10 (cb_mk [ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] (refl, refl))) (cb_mk (encode_decimal h.rerecord_count) (encode-decimal-utf8 h.rerecord_count, encode-decimal-clean byte_nul h.rerecord_count omega))) (cb_mk [ 10 ] (refl, refl)) in
+  let h12 = cb_app h11 (cb_mk (encode_flag_line [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, 49, 10 ] h.fourscore) (flag_c [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, 49, 10 ] h.fourscore refl refl)) in
+  let h13 = cb_app h12 (cb_mk (encode_flag_line [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] h.microphone) (flag_c [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] h.microphone refl refl)) in
+  let h14 = cb_app h13 (cb_mk (encode_flag_line [ 102, 100, 115, 32, 49, 10 ] h.fds) (flag_c [ 102, 100, 115, 32, 49, 10 ] h.fds refl refl)) in
+  let h15 = cb_app h14 (cb_mk (encode_flag_line [ 110, 101, 119, 45, 112, 112, 117, 32, 49, 10 ] h.new_ppu) (flag_c [ 110, 101, 119, 45, 112, 112, 117, 32, 49, 10 ] h.new_ppu refl refl)) in
+  let h16 = cb_app h15 (cb_mk (encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate) (opt_c [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate refl refl (elim h.savestate as (λ o. OptLineValid o → elim o [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ λ _. record {} | Some v ↦ λ (u, l). (u, line-clean-no-nul v l) ] hsv))) in
+  let h17 = cb_app h16 (cb_mk (encode_comments h.comments) (comments_utf8_nul h.comments hcs)) in
+  let h18 = cb_app h17 (cb_mk (encode_subtitles h.subtitles) (subtitles_utf8_nul h.subtitles hss)) in
+  let h19 = cb_app h18 (cb_mk (encode_extras h.extras) (extras_utf8_nul h.extras hexs)) in
+  (cb_app (cb_app (cb_app
+    (cb_mk rnm_magic_bytes (refl, refl))
+    h19)
+    (cb_mk (encode_frames h m.raw_ports 0 m.frames) (frames_utf8_nul h (length m.frames) m.raw_ports 0 m.frames har hfv)))
+    (cb_mk (encode_events m.events) (events_utf8_nul m.events))).ok
+
+pub decode-encode-movie : (m : Movie) → MovieValid m → decode_movie (encode_movie m) ≡ Some m
+decode-encode-movie m mv =
+  let (hh, (hrs, har), hfv, hev) = mv in
+  let (hu, hn) = encode-movie-utf8-clean m mv in
+  let tail_all = encode_frames m.header m.raw_ports 0 m.frames ++ encode_events m.events in
+  let hmagic : split_lines_spec (encode_movie m) ≡ rnm_magic_line ∷ split_lines_spec (encode_header m.header ++ tail_all) =
+    let hassoc : encode_movie m ≡ rnm_magic_line ++ byte_lf ∷ (encode_header m.header ++ tail_all) =
+      grind only (append_assoc) in
+    ap split_lines_spec hassoc ∙ split-lines-of-line rnm_magic_line (encode_header m.header ++ tail_all) refl in
+  let (s_hdr, hreq, st_hdr) = decode-encode-header m.header tail_all hh in
+  let hlen0 : length m.frames ≡ length {A = Frame} [] + length m.frames = omega in
+  let (sec_f, hreq_f, st_fr) = decode-encode-frames m.header m.raw_ports [] m.raw_ports [] m.frames s_hdr 0 (encode_events m.events)
+    refl refl record {} hrs (transport (λ j. AllRawValid (hlen0 j) m.raw_ports) har) hfv refl (grind only (hreq)) in
+  let st_ev = decode-encode-events m.header m.frames m.raw_ports [] m.events s_hdr sec_f 0 false hreq_f hev in
+  grind only (hn, hu, hmagic, bytes-eq-b-refl rnm_magic_line) ∙ st_hdr ∙ st_fr ∙ st_ev
+
+
