@@ -73,6 +73,17 @@ ROM_FRAMES = {
     "read_joy3/thorough_test.nes": 600,
 }
 
+# Per-ROM extra CLI flags for plain iNES 1.0 ROMs that specifically test an
+# alternate hardware revision (see docs/test-roms.md).
+ROM_ARGS = {
+    # Tests Sharp MMC3A / NEC MMC3 ("alt") zero-reload IRQ behaviour.
+    "mmc3_irq_tests/5.MMC3_rev_A.nes": ("--board-revision", "alt"),
+}
+
+
+def args_for(rel):
+    return list(ROM_ARGS.get(rel, ()))
+
 # Per-ROM valid CRC-32 outputs documented in each test's assembly source
 # (multiple CRCs are allowed where CPU-PPU alignment changes the output).
 EXPECTED_CRCS = {
@@ -340,7 +351,7 @@ def run_rom(path, frames, wall_timeout=DEFAULT_WALL_TIMEOUT, rel=None):
             "frames": sum(len(s) for s in sequences),
         }
 
-    args = [ratnes_bin(), "run", path, "--frames", str(frames), "--screen"]
+    args = [ratnes_bin(), "run", path, "--frames", str(frames), "--screen", *args_for(rel)]
     try:
         done = subprocess.run(args, capture_output=True, timeout=wall_timeout)
         elapsed = time.monotonic() - t0

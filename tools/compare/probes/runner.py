@@ -73,6 +73,7 @@ def run_mesen(probe, rom_path, mesen_bin, timeout=60):
                 "--testrunner",
                 lua_path,
                 rom_path,
+                "--nes.autoConfigureInput=false",
                 "--nes.port1.type=NesController",
                 "--nes.port2.type=NesController",
             ],

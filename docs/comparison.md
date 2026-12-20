@@ -35,7 +35,7 @@ page; entries marked *unknown* have no version stated in the page text or cell n
 | Nestopia | `1.53.1` (stated in page prose) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | Mesen | unknown (not stated on page) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | BizHawk | `2.3` (in detail header `Bizhawk (2.3)`) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
-| **ratnes** (`tests/expected/*.txt`) | working tree (detail-table match below) | **34** | **50** | **9** | **42*** | **2*** | **2** | **139 / 156** | 89.1% (94.6% of 147 judged) |
+| **ratnes** (`tests/expected/*.txt`) | working tree (detail-table match below) | **35** | **50** | **9** | **42*** | **2*** | **3** | **141 / 156** | 90.4% (95.9% of 147 judged) |
 
 Notes:
 - `**` on NES (+PowerPak) is quoted from the page: *"denotes emulators that haven't been
@@ -43,7 +43,7 @@ Notes:
   and some APU tests because its menu alters power-on palette/APU state before launching a ROM.
 - `*` The TASVideos detail table groups its 156 rows as APU (40), CPU (50), Mapper-specific (13),
   PPU/graphics (47), Miscellaneous (3), Demos (3), which differs slightly from the summary table's
-  `ppu=45, misc=5`. In `ratnes`, **139 pass**, **7 fail**, **1 is unsupported** (`exram/mmc5exram`),
+  `ppu=45, misc=5`. In `ratnes`, **141 pass**, **5 fail**, **1 is unsupported** (`exram/mmc5exram`),
   and **9 are not matched/unjudged** in `tests/expected/` (`dmc_tests/buffer_retained`,
   `dmc_tests/latency`, `dmc_tests/status_irq`, `dmc_tests/status`, `volume_tests/volumes`,
   `scrolltest/scroll`, `tvpassfail/tv`, `PaddleTest3/PaddleTest`, and `full_nes_palette`, though
@@ -100,16 +100,15 @@ Where our measurement differs from (or cannot check) the TASVideos claims:
 
 Every non-pass among the 147 matched rows in `tests/expected/{blargg,onscreen,pictures}.txt`
 is listed below with verbatim cell text from TASVideos (page last edited 2026-09-15).
+(`dmc_dma_during_read4/double_2007_read` and `nmi_sync/demo_ntsc` now **pass**.)
 
 | Test ROM | `ratnes` result | FCEUX (old / new, `r2085`) | BizHawk (`2.3`) | Mesen | Nestopia (`1.53.1`) | Nintendulator | puNES | NES (+PowerPak) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `dmc_dma_during_read4/double_2007_read` | `fail 22 33 44 55 66 \| 33 44 55 66 77 \| D84F6815` | Fail / Fail | **Pass** | **Pass** | **Pass** | Pass? (0.9.70) [1] | **Pass** | Pass? |
 | `exram/mmc5exram` | `unsupported` (MMC5 not implemented) | **Pass** / **Pass** | **Pass** | **Pass** | **Pass** | **Pass** (0.9.70) | **Pass** | **Pass** |
 | `mmc3_irq_tests/5.MMC3_rev_A` | `fail MMC3 IRQ COUNTER REVISION A \| FAILED #3` | Fail / Fail (#2) | **Pass** | **Pass** | **Pass** | **Pass** (0.9.75b) | **Pass** | Fail |
 | `mmc3_test/4-scanline_timing` | `fail 0C` | Fail / Fail (#9) | **Pass** | **Pass** | **Pass** | **Pass** (0.9.70) | **Pass** | **Pass** |
 | `mmc3_test/6-MMC6` | `fail 03` | Fail / Fail (#2) | **Pass** | **Pass** | **Pass** | **Pass** (0.9.75b) | **Pass** | Fail (#2) |
 | `blargg_ppu_tests_2005.09.15b/power_up_palette` | `fail $02` | Fail / Fail ($02) | **Pass** | **Pass** | **Pass** | Fail (0.9.70) | Fail ($02) | Fail (powerpak?) |
-| `nmi_sync/demo_ntsc` | `fail y=121 left edge x=82..83 (expected 80..81; 2 px right of reference)` | Fail / Fail | **Pass** | **Pass** | **Pass** | Fail (0.9.75b) | Fail | **Pass** |
 | `scanline/scanline` | `fail frame 120: 0 err px; frame 121: 10 err px in star column` | **Pass** / **Pass** | Fail | **Pass** | **Pass** | Fail? (0.9.70) [1] | Fail | Test |
 
 Additional `ratnes` failures not present as separate rows in the TASVideos table:
@@ -118,11 +117,9 @@ Additional `ratnes` failures not present as separate rows in the TASVideos table
 - `scanline-a1/scanline.nes` — byte-identical duplicate of `scanline/scanline.nes`.
 
 Where to look in reference emulator source (leads only; hardware tests settle who is right):
-1. `double_2007_read`: Mesen / Nestopia / puNES / BizHawk (NesHawk) `$2007` rapid double-read suppression.
-2. `nmi_sync/demo_ntsc`: Mesen / Nestopia / BizHawk NMI-to-rendering dot alignment.
-3. `scanline/scanline`: Mesen / Nestopia odd-frame mid-scanline timing.
-4. `4-scanline_timing`, `5.MMC3_rev_A`, `6-MMC6`: MMC3 scanline counter timing and revision selection (Rev A vs Rev B / MMC6).
-5. `power_up_palette`: note TASVideos explicitly remarks this varies across NES revisions and tests one canonical power-up palette.
+1. `scanline/scanline`: Mesen / Nestopia odd-frame mid-scanline timing (note Mesen shows the same error pixels on one frame in four).
+2. `4-scanline_timing`, `5.MMC3_rev_A`, `6-MMC6`: MMC3 scanline counter timing and revision selection (Rev A vs Rev B / MMC6).
+3. `power_up_palette`: note TASVideos explicitly remarks this varies across NES revisions and tests one canonical power-up palette.
 
 ## 2. AccuracyCoin (147 sub-tests)
 

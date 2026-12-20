@@ -1,0 +1,420 @@
+"""Tests for tools/lift/gap on a synthetic NROM image from tests/harness.py.
+
+Constructs a minimal NROM game whose NMI handler has:
+  - a 5-step grid counter ($0011: 4,3,2,1,0,4,...) that gates a countdown
+    timer ($0014) controlling a mode transition (mode 1 loading -> mode 2 play),
+  - a mode byte ($0010: 0=title, 1=loading, 2=play, 3=victory),
+  - a 16-bit position ($0012:$0013) that advances by at most +3 per step
+    (+3 with Right+B, +2 with Right, -1 with Left, 0 otherwise) during mode 2.
+
+Verifies that `lift-gap` recovers the exact constructed decision-step counts,
+dead-step counts, window maxima, write-site PCs, beam-search attack maximum,
+and title-screen pre-Start counter phase dependence.
+"""
+import csv
+import gzip
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from harness import ines
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GAP_DIR = os.path.join(ROOT, "tools", "lift", "gap")
+
+
+def _build_synthetic_rom():
+    """Assemble a small NROM-128 image at $C000-$FFFF (mirrored at $8000).
+
+    RAM layout:
+      $0000: temp joypad accumulator (dead store each NMI)
+      $0010: mode (0=title, 1=loading, 2=play, 3=victory)
+      $0011: 5-step grid counter (counts 4,3,2,1,0,4,...)
+      $0012: position high byte
+      $0013: position low byte
+      $0014: loading timer (decremented only when $0011 wraps 0->4)
+    """
+    code = bytearray()
+    labels = {}
+    fixups = []
+
+    def emit(*bs):
+        code.extend(bs)
+
+    def pc():
+        return 0xC000 + len(code)
+
+    def label(name):
+        labels[name] = pc()
+
+    def jmp_abs(op, name):
+        emit(op)
+        fixups.append(("abs", len(code), name))
+        emit(0, 0)
+
+    def branch(op, name):
+        emit(op)
+        fixups.append(("rel", len(code), name))
+        emit(0)
+
+    # --- RESET ($C000) ---
+    label("reset")
+    emit(0x78, 0xD8)              # SEI; CLD
+    emit(0xA2, 0xFF, 0x9A)        # LDX #$FF; TXS
+    emit(0xA9, 0x00)              # LDA #$00
+    emit(0x85, 0x10)              # STA $10 (mode = 0)
+    emit(0x85, 0x12)              # STA $12 (pos_hi = 0)
+    emit(0x85, 0x13)              # STA $13 (pos_lo = 0)
+    emit(0x85, 0x14)              # STA $14 (load_timer = 0)
+    emit(0xA9, 0x04, 0x85, 0x11)  # LDA #$04; STA $11 (5-step counter = 4)
+
+    # Wait two $2002 vblank polls
+    label("vwait1")
+    emit(0x2C, 0x02, 0x20)        # BIT $2002
+    branch(0x10, "vwait1")        # BPL vwait1
+    label("vwait2")
+    emit(0x2C, 0x02, 0x20)        # BIT $2002
+    branch(0x10, "vwait2")        # BPL vwait2
+
+    # Enable NMI and enter idle loop
+    emit(0xA9, 0x80, 0x8D, 0x00, 0x20)  # LDA #$80; STA $2000
+    label("idle")
+    jmp_abs(0x4C, "idle")               # JMP idle
+
+    # --- NMI HANDLER ---
+    label("nmi")
+    # Disable NMI, read $2002
+    emit(0xA9, 0x00, 0x8D, 0x00, 0x20)  # LDA #$00; STA $2000
+    emit(0x2C, 0x02, 0x20)              # BIT $2002
+
+    # Read controller 1 into $00 (bit order after 8 LSR/ROR: bit0=A..bit3=Start..bit7=Right)
+    # Standard shift order: read 0=A, 1=B, 2=Sel, 3=Start, 4=U, 5=D, 6=L, 7=R.
+    # ROR into $00 puts read 0 into bit 0 and read 7 into bit 7!
+    emit(0xA9, 0x01, 0x8D, 0x16, 0x40)  # LDA #$01; STA $4016
+    emit(0xA9, 0x00, 0x8D, 0x16, 0x40)  # LDA #$00; STA $4016
+    emit(0x85, 0x00)                    # STA $00 (overwrite before read -> dead store!)
+    emit(0xA2, 0x08)                    # LDX #$08
+    label("joy_loop")
+    emit(0xAD, 0x16, 0x40)              # LDA $4016
+    emit(0x4A)                          # LSR A (bit 0 -> C)
+    emit(0x66, 0x00)                    # ROR $00
+    emit(0xCA)                          # DEX
+    branch(0xD0, "joy_loop")            # BNE joy_loop
+
+    # Step 5-step grid counter ($11: 4->3->2->1->0->4)
+    emit(0xC6, 0x11)                    # DEC $11
+    branch(0x10, "no_wrap")             # BPL no_wrap
+    emit(0xA9, 0x04, 0x85, 0x11)        # LDA #$04; STA $11
+    emit(0xA5, 0x14)                    # LDA $14
+    branch(0xF0, "no_wrap")             # BEQ no_wrap
+    emit(0xC6, 0x14)                    # DEC $14
+    label("no_wrap")
+
+    # Dispatch on mode ($10)
+    emit(0xA5, 0x10)                    # LDA $10
+    branch(0xF0, "mode0")               # BEQ mode0
+    emit(0xC9, 0x01)                    # CMP #$01
+    branch(0xF0, "mode1")               # BEQ mode1
+    emit(0xC9, 0x02)                    # CMP #$02
+    branch(0xF0, "mode2")               # BEQ mode2
+    jmp_abs(0x4C, "nmi_done")           # mode 3 (victory): dead!
+
+    # Mode 0 (title): Start (bit 3 = $08) enters loading mode ($10=1, $14=2)
+    label("mode0")
+    emit(0xA5, 0x00, 0x29, 0x08)        # LDA $00; AND #$08
+    branch(0xF0, "nmi_done_j")          # BEQ nmi_done
+    emit(0xA9, 0x01, 0x85, 0x10)        # LDA #$01; STA $10
+    emit(0xA9, 0x02, 0x85, 0x14)        # LDA #$02; STA $14
+    label("nmi_done_j")
+    jmp_abs(0x4C, "nmi_done")
+
+    # Mode 1 (loading): wait for $14 == 0, ignore controller
+    label("mode1")
+    emit(0xA5, 0x14)                    # LDA $14
+    branch(0xD0, "nmi_done_j")          # BNE nmi_done
+    emit(0xA9, 0x02, 0x85, 0x10)        # LDA #$02; STA $10
+    jmp_abs(0x4C, "nmi_done")
+
+    # Mode 2 (play): Right ($80) -> +2 (or +3 if B=$02 held); else Left ($40) -> -1 (clamped at 0)
+    label("mode2")
+    emit(0xA5, 0x00, 0x29, 0x80)        # LDA $00; AND #$80 (Right)
+    branch(0xF0, "chk_left")            # BEQ chk_left
+    emit(0xA5, 0x00, 0x29, 0x02)        # LDA $00; AND #$02 (B)
+    branch(0xF0, "add2")                # BEQ add2
+    emit(0xA9, 0x03)                    # LDA #$03
+    branch(0xD0, "do_add")              # BNE do_add
+    label("add2")
+    emit(0xA9, 0x02)                    # LDA #$02
+    label("do_add")
+    emit(0x18, 0x65, 0x13)              # CLC; ADC $13
+    label("write_pos_lo_inc")
+    emit(0x85, 0x13)                    # STA $13
+    branch(0x90, "chk_win")             # BCC chk_win
+    emit(0xE6, 0x12)                    # INC $12
+    jmp_abs(0x4C, "chk_win")
+
+    label("chk_left")
+    emit(0xA5, 0x00, 0x29, 0x40)        # LDA $00; AND #$40 (Left)
+    branch(0xF0, "nmi_done")            # BEQ nmi_done
+    emit(0xA5, 0x13, 0x05, 0x12)        # LDA $13; ORA $12
+    branch(0xF0, "nmi_done")            # BEQ nmi_done (already 0)
+    emit(0xA5, 0x13)                    # LDA $13
+    branch(0xD0, "dec_lo")              # BNE dec_lo
+    emit(0xC6, 0x12)                    # DEC $12
+    label("dec_lo")
+    emit(0xC6, 0x13)                    # DEC $13
+    jmp_abs(0x4C, "nmi_done")
+
+    label("chk_win")
+    emit(0xA5, 0x12)                    # LDA $12
+    branch(0xD0, "set_win")             # BNE set_win
+    emit(0xA5, 0x13, 0xC9, 0x1E)        # LDA $13; CMP #30
+    branch(0x90, "nmi_done")            # BCC nmi_done
+    label("set_win")
+    emit(0xA9, 0x03, 0x85, 0x10)        # LDA #$03; STA $10
+
+    label("nmi_done")
+    emit(0xA9, 0x80, 0x8D, 0x00, 0x20)  # LDA #$80; STA $2000
+    emit(0x40)                          # RTI
+
+    # Resolve fixups
+    for kind, pos, name in fixups:
+        target = labels[name]
+        if kind == "abs":
+            code[pos] = target & 0xFF
+            code[pos + 1] = (target >> 8) & 0xFF
+        else:
+            delta = target - (0xC000 + pos + 1)
+            assert -128 <= delta <= 127, f"branch out of range to {name}: {delta}"
+            code[pos] = delta & 0xFF
+
+    # Build 16 KiB PRG bank with vectors at $FFFA-$FFFF
+    prg = bytearray([0xEA] * 16384)
+    prg[: len(code)] = code
+    nmi_pc = labels["nmi"]
+    rst_pc = labels["reset"]
+    prg[0x3FFA] = nmi_pc & 0xFF
+    prg[0x3FFB] = (nmi_pc >> 8) & 0xFF
+    prg[0x3FFC] = rst_pc & 0xFF
+    prg[0x3FFD] = (rst_pc >> 8) & 0xFF
+    prg[0x3FFE] = rst_pc & 0xFF
+    prg[0x3FFF] = (rst_pc >> 8) & 0xFF
+
+    return ines(prg), labels
+
+
+class LiftGapSyntheticTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdir = tempfile.mkdtemp(prefix="ratnes_gap_test_")
+        cls.bin_path = os.path.join(cls.tmpdir, "lift-gap")
+        subprocess.check_call(
+            [
+                "cc", "-O2", "-std=c11",
+                os.path.join(GAP_DIR, "lifted.c"),
+                os.path.join(GAP_DIR, "io.c"),
+                os.path.join(GAP_DIR, "main.c"),
+                "-lz", "-pthread",
+                "-o", cls.bin_path,
+            ]
+        )
+        rom_bytes, cls.labels = _build_synthetic_rom()
+        cls.rom_path = os.path.join(cls.tmpdir, "synth.nes")
+        with open(cls.rom_path, "wb") as f:
+            f.write(rom_bytes)
+
+        # Build a 30-step movie:
+        #   steps 0..1: idle on title (mode 0)
+        #   step 2: press Start (enters mode 1 with $14=2; $11 goes 4->3->2->1 on step 2)
+        #   steps 3..10: loading (mode 1):
+        #     step 3: $11=0; step 4: wrap -> $11=4, $14=1;
+        #     steps 5..8: $11=3,2,1,0; step 9: wrap -> $11=4, $14=0 -> sets mode=2!
+        #     Wait: mode 1 checks $14==0 on step 9 (sets mode=2 at end of step 9)!
+        #     So steps 3..9 (7 steps!) are loading (dead!).
+        #   steps 10..19: play (mode 2) holding Right+B (+3/step -> reaches 30 at step 19, sets mode=3!)
+        #   steps 20..24: victory (mode 3, dead!)
+        cls.pad_path = os.path.join(cls.tmpdir, "run.step.pad")
+        lines = []
+        for s in range(25):
+            if s == 2:
+                lines.append("....T...|........\n")
+            elif 10 <= s <= 19:
+                lines.append("R.....B.|........\n")
+            else:
+                lines.append("........|........\n")
+        with open(cls.pad_path, "w") as f:
+            f.writelines(lines)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    def test_decisions_counts_and_dead_steps(self):
+        out = subprocess.check_output(
+            [self.bin_path, "decisions", self.rom_path, "--step-pad", self.pad_path, "--live", "--both", "--threads", "2"],
+            text=True,
+        )
+        rows = list(csv.DictReader(out.splitlines()))
+        self.assertEqual(len(rows), 25)
+
+        # Steps 0..2 (title): exactly 2 distinct successors (Start vs non-Start), P2 ignored
+        for s in range(0, 3):
+            self.assertEqual(int(rows[s]["p1_distinct"]), 2, f"step {s}")
+            self.assertEqual(int(rows[s]["p2_distinct"]), 1, f"step {s}")
+            self.assertEqual(rows[s]["p1_eff_mask"], "08", f"step {s}")
+
+        # Steps 3..9 (loading, gated by 5-step counter): ALL 7 steps are DEAD (distinct == 1)
+        for s in range(3, 10):
+            self.assertEqual(int(rows[s]["p1_distinct"]), 1, f"loading step {s} should be dead")
+            self.assertEqual(int(rows[s]["p2_distinct"]), 1, f"loading step {s}")
+
+        # Step 10 (play at pos=0): Left is clamped at 0 -> 3 distinct outcomes (0, +2, +3)
+        self.assertEqual(int(rows[10]["p1_distinct"]), 3)
+        # Steps 11..18 (mid-play at pos>0): 4 distinct outcomes (-1, 0, +2, +3)
+        for s in range(11, 19):
+            self.assertEqual(int(rows[s]["p1_distinct"]), 4, f"play step {s}")
+            self.assertEqual(int(rows[s]["p2_distinct"]), 1, f"play step {s}")
+        # Step 19 (final play step reaching mode=3): under backward liveness, position is never
+        # read after victory so only mode (2 vs 3) is live -> 2 distinct live outcomes.
+        self.assertEqual(int(rows[19]["p1_distinct"]), 2)
+        self.assertEqual(int(rows[19]["p2_distinct"]), 1)
+
+        # Steps 20..24 (victory): ALL 5 steps are DEAD (distinct == 1)
+        for s in range(20, 25):
+            self.assertEqual(int(rows[s]["p1_distinct"]), 1, f"victory step {s} should be dead")
+
+    def test_windows_maximum_as_constructed(self):
+        out = subprocess.check_output(
+            [
+                self.bin_path, "windows", self.rom_path,
+                "--step-pad", self.pad_path,
+                "--pos", "0012:0013",
+                "--segment", "0010",
+                "--max-k", "10",
+            ],
+            text=True,
+        )
+        rows = {int(r["k"]): int(r["max_delta"]) for r in csv.DictReader(out.splitlines())}
+        # In mode 2 (steps 10..19, 10 steps -> pos goes 0,3,6,...,27,30; mode changes to 3 on step 19)
+        # Contiguous mode==2 segment has 9 entries (pos 3..27 -> k=1..8 give 3*k)
+        for k in range(1, 9):
+            self.assertEqual(rows[k], 3 * k, f"window k={k}")
+
+    def test_writes_records_exact_pc_site(self):
+        out = subprocess.check_output(
+            [
+                self.bin_path, "writes", self.rom_path,
+                "--step-pad", self.pad_path,
+                "--watch", "0012,0013",
+                "--summary-pos", "0012:0013",
+            ],
+            text=True,
+        )
+        rows = list(csv.DictReader(out.splitlines()))
+        self.assertEqual(len(rows), 1)
+        expected_pc = f"{self.labels['write_pos_lo_inc']:04X}:0013"
+        self.assertEqual(rows[0]["sig"], expected_pc)
+        self.assertEqual(int(rows[0]["count"]), 10)
+        self.assertEqual(int(rows[0]["max_delta"]), 3)
+
+    def test_attack_finds_maximum_advance(self):
+        # Start at step 10 (mode=2, pos=0) with horizon 8 -> attack must discover R+B (+3/step = 24)
+        out = subprocess.check_output(
+            [
+                self.bin_path, "attack", self.rom_path,
+                "--step-pad", self.pad_path,
+                "--samples", "10",
+                "--pos", "0012:0013",
+                "--horizon", "8",
+                "--beam", "16",
+                "--same", "0010",
+                "--watch", "0012,0013",
+                "--threads", "2",
+            ],
+            text=True,
+        )
+        rows = list(csv.DictReader(out.splitlines()))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(int(rows[0]["best_delta"]), 24)
+        self.assertEqual(int(rows[0]["max_1step"]), 3)
+        self.assertIn(f"{self.labels['write_pos_lo_inc']:04X}", rows[0]["write_pcs"])
+
+    def test_title_sweep_grid_phase(self):
+        # Waiting 0..9 steps cycles the 5-step grid counter ($0011) through all 5 phases,
+        # varying whether mode 2 is reached after 7 steps!
+        out = subprocess.check_output(
+            [
+                self.bin_path, "title-sweep", self.rom_path,
+                "--max-wait", "9",
+                "--after", "7",
+                "--inspect", "0010,0011,0014",
+            ],
+            text=True,
+        )
+        modes = []
+        for ln in out.splitlines():
+            if ln.startswith("wait="):
+                parts = dict(p.split("=") for p in ln.split())
+                modes.append(int(parts["0010"], 16))
+        self.assertEqual(len(modes), 10)
+        # At the best phase ($11==0 right before wrap), 6 loading steps suffice -> mode==2 after 7 steps;
+        # at worse phases, still in mode==1 after 7 steps!
+        self.assertIn(2, modes)
+        self.assertIn(1, modes)
+        self.assertIn("0011", out.splitlines()[-1])
+
+    def test_python_windows_scanner(self):
+        # Build a tiny synthetic 12-frame ramtrace-1 .gz file
+        buf = bytearray(12 * 2048)
+        for i in range(12):
+            off = i * 2048
+            buf[off + 0x10] = 2  # mode 2
+            buf[off + 0x11] = 1  # area kind 1
+            pos = i * 3
+            buf[off + 0x12] = (pos >> 8) & 0xFF
+            buf[off + 0x13] = pos & 0xFF
+        tpath = os.path.join(self.tmpdir, "synth.ramtrace.gz")
+        with gzip.open(tpath, "wb") as f:
+            f.write(buf)
+        out = subprocess.check_output(
+            [
+                "python3", os.path.join(GAP_DIR, "windows.py"), tpath,
+                "--pos", "0012:0013", "--group", "0011", "--segment", "0010",
+                "--cond", "0010=02", "--max-k", "5",
+            ],
+            text=True,
+        )
+        self.assertIn("k=  5 max_delta=   15", out)
+
+    def test_private_image_smoke(self):
+        rom = os.path.expanduser(
+            os.environ.get("RATNES_SMB_ROM", "~/.cache/ratnes/work/lift/rom/smb.nes")
+        )
+        work = os.path.expanduser(
+            os.environ.get("RATNES_LIFT_WORK", "~/.cache/ratnes/work/lift")
+        )
+        step_pad = os.path.join(work, "exact", "step_pads", "1715.step.pad")
+        if not (os.path.exists(rom) and os.path.exists(step_pad)):
+            self.skipTest("private ROM or 1715.step.pad absent")
+        out = subprocess.check_output(
+            [
+                self.bin_path, "decisions", rom,
+                "--step-pad", step_pad,
+                "--start", "34", "--end", "42",
+                "--live", "--ignore", "06FC,06FD,074A,074B",
+                "--threads", "2",
+            ],
+            text=True,
+        )
+        rows = list(csv.DictReader(out.splitlines()))
+        self.assertEqual(len(rows), 8)
+        # Step 34 is title-screen Start (3 distinct outcomes); steps 35..41 are dead loading steps (1)
+        self.assertEqual(int(rows[0]["p1_distinct"]), 3)
+        for r in rows[1:]:
+            self.assertEqual(int(r["p1_distinct"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

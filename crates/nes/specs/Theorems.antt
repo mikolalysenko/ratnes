@@ -1,19 +1,29 @@
 -- Functional theorems for the NES console: clock, ports, DMA, memory map, and counters.
 -- Proved in `crates/nes/proofs/Theorems.antt`.
 
-from Prim.Native.Nat use ℕ
-from Rattle.cart.types use Dendy, Ntsc, Pal, Region
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Rattle.apu.specs.Dmc use dmc_clock_timer, dmc_request, dmc_set_enabled
+from Rattle.apu.types use dmc-Dmc as ApuDmc
+from Rattle.cart.specs.Cart use cart_irq
+from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region
 from Rattle.nes.specs.Clock use
-    clock_power_on, cycle_clock_run, dot_offsets_from, dots_in_cycle, next_wait, ppu_div,
-    timing_spec
-from Rattle.nes.specs.Dma use dma_start_oam, page_bytes, run_dma_cycles
+    clock_power_on, cycle_clock_run, dot_offsets_from, dots_in_cycle, dots_to_vblank,
+    frame_dots, next_wait, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use cpu_rdy_view, is_ppu_status_read_spec, nrom_prg_byte
+from Rattle.nes.specs.Dma use
+    dma_note_dmc_output_empty, dma_start_oam, dma_step, page_bytes, run_dma_cycles
 from Rattle.nes.specs.MemoryMap use
     CycleHooks, PpuBusHooks, PpuReg, Ram, cpu_read_spec, cpu_write_spec, cycle_spec,
-    decode_cpu_read, decode_cpu_write, same_except_counters
+    decode_cpu_read, decode_cpu_write, dma_on_4015_write, ram_cycle_frame, read_joy_val,
+    read_ram_val, same_except_counters
 from Rattle.nes.specs.Ports use ports_finish_bus, ports_read_port
-from Rattle.nes.types use Input, Nes, Output, dma-Dma as Dma, dma-DmcPhase as DmcPhase, ports-Ports as Ports
+from Rattle.nes.types use
+    Input, Nes, Output, dma-BusOwner as BusOwner, dma-Dma as Dma, dma-DmcPhase as DmcPhase,
+    ports-Ports as Ports
+from Rattle.ppu.types use Ppu
 from RattleGenerated.Prelude use
-    List, bit_and, bit_or, cond, eqb, false, true, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, bit_and, bit_or, cond, eqb, false, true, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_or, length, set
 from std.List use map
 
@@ -194,3 +204,273 @@ CountersDoNotSteer =
   → let r1 = cycle_spec h nes1 input out in
     let r2 = cycle_spec h nes2 input out in
     same_except_counters r1.0 r2.0 × (r1.1 ≡ r2.1)
+
+-- Fact 1 (lifting theorem): RAM changes only on a CPU write below $2000.
+
+-- If `dma_step` grants the bus to the CPU for either read or write, it also does for a write.
+abbrev pub DmaCpuOwnerImpliesWriteCpuOwner : Type 0
+DmaCpuOwnerImpliesWriteCpuOwner =
+  (d : Dma) (w odd : Bool)
+  → (dma_step d w odd).1 ≡ BusOwner.Cpu
+  → (dma_step d true odd).1 ≡ BusOwner.Cpu
+
+-- On any cycle where a write would still not give the CPU the bus (i.e. an active DMA
+-- cycle: OAM read/write, DMC read, or DMA-halted cycle), `ram_cycle_frame` forces RAM unchanged.
+abbrev pub RamUnchangedOnDmaCycle : Type 0
+RamUnchangedOnDmaCycle =
+  (old new : Nes)
+  → ram_cycle_frame old new
+  → ((dma_step old.dma true old.apu.odd_cycle).1 ≡ BusOwner.Cpu → ⊥)
+  → new.ram ≡ old.ram
+
+-- Fact 2 (lifting theorem): CpuView properties.
+
+-- For a 16 KiB NROM image (NROM-128), $C000-$FFFF mirrors $8000-$BFFF.
+abbrev pub Nrom16kMirroring : Type 0
+Nrom16kMirroring =
+  (prg : List ℕ) (off : ℕ)
+  → length prg ≡ 16384
+  → off < 16384
+  → nrom_prg_byte prg (49152 + off) ≡ nrom_prg_byte prg (32768 + off)
+
+-- For a 32 KiB NROM image (NROM-256), $8000-$FFFF indexes linearly into PRG ROM.
+abbrev pub Nrom32kDirect : Type 0
+Nrom32kDirect =
+  (prg : List ℕ) (addr : ℕ)
+  → length prg ≡ 32768
+  → 32768 ≤ addr
+  → addr < 65536
+  → nrom_prg_byte prg addr ≡ get_or prg (addr - 32768) 0
+
+-- On NROM, the cartridge never asserts IRQ.
+abbrev pub NromCartIrqFalse : Type 0
+NromCartIrqFalse =
+  (c : Cart) → c.board ≡ Board.Nrom → cart_irq c ≡ false
+
+-- `refresh_status_sprites` never runs on any address claimed by `cpu_read_data_claim`
+-- (< $2000, $4016, $4017, or >= $8000), whether driven by the CPU or by HaltRepeat.
+abbrev pub StatusReadFalseOnCpuViewAddrs : Type 0
+StatusReadFalseOnCpuViewAddrs =
+  (addr : ℕ) (cpu_write : Bool)
+  → (addr < 8192) ⊎ (addr ≡ 16406) ⊎ (addr ≡ 16407) ⊎ (32768 ≤ addr)
+  → (is_ppu_status_read_spec BusOwner.Cpu false addr ≡ false)
+    × (is_ppu_status_read_spec BusOwner.HaltRepeat cpu_write addr ≡ false)
+
+-- Exact bit decomposition of a `$4016`/`$4017` read:
+-- bits 7-5 (0xE0 = 224) come from `nes.bus`, bits 4-1 (0x1E = 30) are 0,
+-- and bit 0 comes from `ports_read_port`.
+abbrev pub JoyReadLatchBits : Type 0
+JoyReadLatchBits =
+  (nes : Nes) (port : ℕ) (pads : List ℕ)
+  → (bit_and (read_joy_val nes port pads) 224 ≡ bit_and nes.bus 224)
+    × (bit_and (read_joy_val nes port pads) 30 ≡ 0)
+    × (bit_and (read_joy_val nes port pads) 1 ≡ (ports_read_port nes.ports port pads).1)
+
+-- Fact 3 (lifting theorem): cycle kinds, DMC hold bounds, and silent-DMC preservation.
+
+-- Every cycle is either CPU-owned (`rdy = true`) or held (`rdy = false`, owner != Cpu).
+abbrev pub DmaCycleTwoKinds : Type 0
+DmaCycleTwoKinds =
+  (d : Dma) (w odd : Bool)
+  → let owner = (dma_step d w odd).1 in
+    ((owner ≡ BusOwner.Cpu) × (cpu_rdy_view d w odd ≡ true))
+    ⊎ ((cpu_rdy_view d w odd ≡ false) × (owner ≡ BusOwner.Cpu → ⊥))
+
+-- If no transfer is already holding the bus (`oam_active = false`, `dmc_phase` not Dummy/Read),
+-- `dma_step` never halts a CPU write cycle.
+abbrev pub DmaNeverHaltsOnWrite : Type 0
+DmaNeverHaltsOnWrite =
+  (d : Dma) (odd : Bool)
+  → d.oam_active ≡ false
+  → (d.dmc_phase ≡ DmcPhase.Dummy → ⊥)
+  → (d.dmc_phase ≡ DmcPhase.Read → ⊥)
+  → (dma_step d true odd).1 ≡ BusOwner.Cpu
+
+-- A DMC load DMA in phase `Halt` (wait_get = true) starting on a GET cycle finishes in 3 cycles.
+abbrev pub DmcLoadHold3 : Type 0
+DmcLoadHold3 =
+  (d : Dma) (mem : ℕ → ℕ)
+  → d.oam_active ≡ false
+  → d.oam_pending ≡ false
+  → d.dmc_phase ≡ DmcPhase.Halt
+  → d.dmc_wait_get ≡ true
+  → let r = run_dma_cycles d mem true 3 in
+    (r.0.dmc_phase ≡ DmcPhase.Idle) × (r.2 ≡ false)
+
+-- A DMC reload DMA in phase `Halt` (wait_get = false) starting on a PUT cycle finishes in 4 cycles.
+abbrev pub DmcReloadHold4 : Type 0
+DmcReloadHold4 =
+  (d : Dma) (mem : ℕ → ℕ)
+  → d.oam_active ≡ false
+  → d.oam_pending ≡ false
+  → d.dmc_phase ≡ DmcPhase.Halt
+  → d.dmc_wait_get ≡ false
+  → let r = run_dma_cycles d mem false 4 in
+    (r.0.dmc_phase ≡ DmcPhase.Idle) × (r.2 ≡ false)
+
+-- A 1-cycle aborted DMC DMA in phase `Abort` starting on a PUT cycle finishes in 1 cycle.
+abbrev pub DmcAbortHold1 : Type 0
+DmcAbortHold1 =
+  (d : Dma) (mem : ℕ → ℕ)
+  → d.oam_active ≡ false
+  → d.dmc_phase ≡ DmcPhase.Abort
+  → let r = run_dma_cycles d mem false 1 in
+    (r.0.dmc_phase ≡ DmcPhase.Idle) × (r.2 ≡ true)
+
+-- State condition ensuring the DMC unit is completely silent and cannot trigger a DMA.
+abbrev pub DmcSilent : Dma → ApuDmc → Type 0
+DmcSilent d dmc =
+  (d.dmc_phase ≡ DmcPhase.Idle)
+  × (d.dmc_enable_delay ≡ 0)
+  × (d.dmc_disable_delay ≡ 0)
+  × (d.dmc_after_load ≡ 0)
+  × (dmc.bytes_remaining ≡ 0)
+  × (dmc.sample_buffer ≡ None)
+
+-- Under `DmcSilent`, `dma_step` keeps `dmc_phase = Idle`, `dmc_enable_delay = 0`,
+-- `dmc_disable_delay = 0`, `dmc_after_load = 0`, and never issues `BusOwner.DmcRead`.
+abbrev pub DmcSilentStepPreserved : Type 0
+DmcSilentStepPreserved =
+  (d : Dma) (dmc : ApuDmc) (cw odd : Bool)
+  → DmcSilent d dmc
+  → let r = dma_step d cw odd in
+    (r.0.dmc_phase ≡ DmcPhase.Idle)
+    × (r.0.dmc_enable_delay ≡ 0)
+    × (r.0.dmc_disable_delay ≡ 0)
+    × (r.0.dmc_after_load ≡ 0)
+    × ((addr : ℕ) → r.1 ≡ BusOwner.DmcRead addr → ⊥)
+
+-- Under `DmcSilent`, `dmc_clock_timer` keeps `bytes_remaining = 0` and `sample_buffer = None`,
+-- and `dmc_request` is `None`.
+abbrev pub DmcSilentApuPreserved : Type 0
+DmcSilentApuPreserved =
+  (d : Dma) (dmc : ApuDmc)
+  → DmcSilent d dmc
+  → let dmc' = dmc_clock_timer dmc in
+    (dmc_request dmc ≡ None)
+    × (dmc'.bytes_remaining ≡ 0)
+    × (dmc'.sample_buffer ≡ None)
+
+-- Writing `$4015` with bit 4 clear (value & $10 == 0) preserves `DmcSilent`.
+abbrev pub DmcSilentWrite4015Preserved : Type 0
+DmcSilentWrite4015Preserved =
+  (d : Dma) (dmc : ApuDmc) (byte : ℕ) (odd : Bool)
+  → DmcSilent d dmc
+  → bit_and byte 16 ≡ 0
+  → let dmc' = dmc_set_enabled dmc false in
+    let d' = dma_on_4015_write d false (dmc_request dmc) (dmc_request dmc') byte odd in
+    DmcSilent d' dmc'
+
+-- Fact 4 (lifting theorem): one tick per frame and per-region minimum CPU cycles per frame.
+
+-- Hypothesis about `Ppu::tick` (not yet exported in `crates/ppu`):
+-- Each tick either runs at `(241, 1)` (raising `vblanks` by 1 mod 2^64 and moving to
+-- `(241, 2)`), or leaves `vblanks` unchanged and lowers `dots_to_vblank` by 1
+-- (or by 2 on NTSC odd-frame skip from `(261, 339)` to `(0, 0)`).
+abbrev pub PpuTickStepHyp : (Ppu → Ppu) → Type 0
+PpuTickStepHyp step =
+  (p : Ppu) →
+  let p' = step p in
+  (p'.region ≡ p.region)
+  × ((((p.scanline ≡ 241) × (p.dot ≡ 1))
+      × (p'.vblanks ≡ (p.vblanks + 1) % 2 ^ 64)
+      × (p'.scanline ≡ 241) × (p'.dot ≡ 2))
+     ⊎ ((((p.scanline ≡ 241) × (p.dot ≡ 1)) → ⊥)
+        × (p'.vblanks ≡ p.vblanks)
+        × ((dots_to_vblank p.region p'.scanline p'.dot + 1
+            ≡ dots_to_vblank p.region p.scanline p.dot)
+           ⊎ ((p.region ≡ Ntsc) × (p.scanline ≡ 261) × (p.dot ≡ 339)
+              × (p'.scanline ≡ 0) × (p'.dot ≡ 0)
+              × (dots_to_vblank p.region p'.scanline p'.dot + 2
+                 ≡ dots_to_vblank p.region p.scanline p.dot)))))
+
+-- Iterates a PPU dot transition function `k` times.
+abbrev pub iter_ppu : (Ppu → Ppu) → ℕ → Ppu → Ppu
+iter_ppu _ zero p = p
+iter_ppu step (suc k) p = iter_ppu step k (step p)
+
+-- Under `PpuTickStepHyp`, if we start `d` dots from `(241, 1)` (`dots_to_vblank p = d`)
+-- and at most `skips` odd-frame skips can occur with `k + skips ≤ d`, then `k` ticks
+-- never hit `(241, 1)` and leave `vblanks` unchanged.
+-- For NTSC, `skips = 1`; for PAL and Dendy, `skips = 0`.
+abbrev pub PpuNoVblankBeforeDots : Type 0
+PpuNoVblankBeforeDots =
+  (step : Ppu → Ppu) → PpuTickStepHyp step
+  → (k : ℕ) (p : Ppu)
+  → (p.region ≡ Pal) ⊎ (p.region ≡ Dendy)
+  → k ≤ dots_to_vblank p.region p.scanline p.dot
+  → (iter_ppu step k p).vblanks ≡ p.vblanks
+
+-- Per-region clock-divider cycle bounds between consecutive `(241, 1)` vblank starts:
+-- NTSC: 29,779 cycles run 89,337 dots < 89,338 (min dots left after a cycle that ticked
+-- `(241, 1)` with odd-frame skip) -> at least 29,780 CPU cycles per frame.
+abbrev pub NtscMinCyclesPerFrame : Type 0
+NtscMinCyclesPerFrame =
+  (w : ℕ) → 1 ≤ w → w ≤ 4
+  → (cycle_clock_run Ntsc w 29779 ≡ (89337, w))
+    × (89337 < frame_dots Ntsc - 4)
+
+-- PAL: at `w = 1`, `c1` runs 4 dots (leaving `106,388` dots, `next_wait = 5`), and
+-- 33,246 cycles run `106,387 < 106,388`. At `w = 2..5`, `c1` runs 3 dots (leaving
+-- `106,389` dots), and 33,246 cycles run at most `106,388 < 106,389`.
+-- -> at least 33,247 CPU cycles per frame.
+abbrev pub PalMinCyclesPerFrame : Type 0
+PalMinCyclesPerFrame =
+  (w : ℕ) → 1 ≤ w → w ≤ 5
+  → let rem_dots = frame_dots Pal - dots_in_cycle Pal w in
+    (cycle_clock_run Pal (next_wait Pal w) 33246).0 < rem_dots
+
+-- Dendy: `c1` runs 3 dots (leaving `106,389` dots to `(241, 1)`), and 35,463 cycles
+-- run `106,389` dots (reaching `(241, 1)` without ticking it yet).
+-- -> at least 35,464 CPU cycles per frame.
+abbrev pub DendyMinCyclesPerFrame : Type 0
+DendyMinCyclesPerFrame =
+  (w : ℕ) → 1 ≤ w → w ≤ 5
+  → (cycle_clock_run Dendy w 35463 ≡ (106389, w))
+    × (106389 ≤ frame_dots Dendy - 3)
+
+-- Fact 5 (lifting theorem): power-on parameters other than `ram`.
+
+-- Under `DmcSilent` (`dmc_phase = Idle`, `dmc_after_load = 0`), `PowerOn.unexpected_dmc_reload`
+-- is never observed by `dma_note_dmc_output_empty` or `dma_step`.
+abbrev pub UnexpectedDmcReloadIgnoredWhenSilent : Type 0
+UnexpectedDmcReloadIgnoredWhenSilent =
+  (d : Dma) (dmc : ApuDmc) (odd active : Bool) (u1 u2 : Bool)
+  → DmcSilent d dmc
+  → let d1 = record d { unexpected_dmc_reload = u1 } in
+    let d2 = record d { unexpected_dmc_reload = u2 } in
+    (dma_note_dmc_output_empty d1 odd active ≡ d1)
+    × (dma_note_dmc_output_empty d2 odd active ≡ d2)
+    × ((dma_step d1 false odd).1 ≡ (dma_step d2 false odd).1)
+
+-- The CPU's unstable-opcode magic constants (`ane_magic`, `lxa_magic`) never enter
+-- `cpu_read_spec` (output, open-bus mask, or resulting RAM).
+abbrev pub MagicConstsIgnoredByCpuRead : Type 0
+MagicConstsIgnoredByCpuRead =
+  (h : PpuBusHooks) (nes : Nes) (addr : ℕ) (pads : List ℕ) (a1 a2 l1 l2 : ℕ)
+  → let n1 = record nes { cpu = record nes.cpu { ane_const = a1; lxa_const = l1 } } in
+    let n2 = record nes { cpu = record nes.cpu { ane_const = a2; lxa_const = l2 } } in
+    let r1 = cpu_read_spec h n1 addr pads in
+    let r2 = cpu_read_spec h n2 addr pads in
+    (r1.1 ≡ r2.1) × (r1.2 ≡ r2.2) × (r1.0.ram ≡ r2.0.ram)
+
+-- `ane_magic` and `lxa_magic` never enter `cpu_write_spec`'s resulting RAM.
+abbrev pub MagicConstsIgnoredByCpuWrite : Type 0
+MagicConstsIgnoredByCpuWrite =
+  (h : PpuBusHooks) (nes : Nes) (addr byte : ℕ) (pads : List ℕ) (a1 a2 l1 l2 : ℕ)
+  → let n1 = record nes { cpu = record nes.cpu { ane_const = a1; lxa_const = l1 } } in
+    let n2 = record nes { cpu = record nes.cpu { ane_const = a2; lxa_const = l2 } } in
+    (cpu_write_spec h n1 addr byte pads).ram ≡ (cpu_write_spec h n2 addr byte pads).ram
+
+-- `PowerOn.alignment` only sets `clock.ppu_wait`, which never enters RAM reads,
+-- joypad reads, NROM PRG reads, or the DMA unit's RDY decision.
+abbrev pub AlignmentIgnoredByRamAndPortsAndNrom : Type 0
+AlignmentIgnoredByRamAndPortsAndNrom =
+  (nes : Nes) (w1 w2 : ℕ) (addr : ℕ) (pads : List ℕ) (cw odd : Bool)
+  → let n1 = record nes { clock = record nes.clock { ppu_wait = w1 } } in
+    let n2 = record nes { clock = record nes.clock { ppu_wait = w2 } } in
+    (read_ram_val n1 addr ≡ read_ram_val n2 addr)
+    × (read_joy_val n1 0 pads ≡ read_joy_val n2 0 pads)
+    × (read_joy_val n1 1 pads ≡ read_joy_val n2 1 pads)
+    × (cpu_rdy_view n1.dma cw odd ≡ cpu_rdy_view n2.dma cw odd)
+    × (nrom_prg_byte n1.cart.rom.prg addr ≡ nrom_prg_byte n2.cart.rom.prg addr)
