@@ -54,11 +54,11 @@ Built across `166` commits (`61,500` total lines: `19,996` Rattle `.rt`, `12,964
 
 Each clip below overlays live `ratnes` RAM telemetry, hardware-proof indicators, and search bounds onto the 17,868-frame TASVideos #1715 replay of *Super Mario Bros.* (36,593,664 RAM bytes verified bit-for-bit identical against Mesen 2.1.1; see [docs/compare.md](docs/compare.md)).
 
-### 1. First Proved Local Lower Bound (`+1 pixel ≥ 6 frames`)
+### 1. First Exhaustive Local Lower Bound (`+1 pixel ≥ 6 frames` over eight moves)
 
 ![Exhaustive BFS lower bound on World 1-1 frames 194-200](docs/media/smb-1-1-bound.gif)
 
-Starting from World 1-1 standstill (`X = 0x0028` at frame 195), `ratnes search` exhaustively expands all 8 controller moves (`-, R, RB, RA, RBA, A, B, L`) with exact 13 KiB key deduplication (`8 → 48 → 271 → 1,404 → 6,217` states across depths 1–5) and establishes that **no sequence shorter than 6 frames reaches `X = 0x0029`**, matching TASVideos #1715 (`0x0028.00 → .10 → .30 → .60 → .A0 → .F0 → 0x0029.60`). Depth 6 passes the 20,000-state cap — showing why full-game lower bounds require formal invariants rather than pure enumeration ([docs/search.md](docs/search.md)).
+Starting from World 1-1 standstill (`X = 0x0028` at frame 195), `ratnes search` exhaustively expands all 8 controller moves (`-, R, RB, RA, RBA, A, B, L`) with exact 13 KiB key deduplication (`8 → 48 → 271 → 1,404 → 6,217` states across depths 1–5) and establishes that **no sequence of those eight moves shorter than 6 frames reaches `X = 0x0029`**; a six-frame witness in that alphabet is `R, R, R, RB, R, R`. The verdict comes from a checked search ([`crates/exact`](crates/exact/src/lib.rt)): its graph is proved sufficient for the answer, and the answer holds in the console model under one named hypothesis, `ConsoleBridge` ([docs/semantics-search.md](docs/semantics-search.md)). It is a statement about those eight moves only: TASVideos #1715 also takes six frames here, but begins with Left+Right together, which is outside them, and with that move a sub-pixel position the eight cannot reach in four frames is reached in four ([docs/search.md](docs/search.md)). Depth 6 passes the 20,000-state cap — showing why full-game lower bounds require formal invariants rather than pure enumeration ([docs/search.md](docs/search.md)).
 
 ### 2. Live Proof × Game Interface (Speed Envelope, 21-Frame Bus & 2 KiB RAM Heatmap)
 
