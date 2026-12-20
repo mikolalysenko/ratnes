@@ -1,0 +1,284 @@
+# PPU Formal Semantics (`crates/ppu`)
+
+This document describes the formal specification of the 2C02/2C07 PPU in `crates/ppu/specs/`,
+how the Rattle implementation in `crates/ppu/src/` is proved to compute it, the standalone
+theorems proved over the specification, the hardware/code findings noticed while writing the
+specification, and a recipe for proving similar stateful hardware crates.
+
+## What is specified
+
+All specification files are AnTT modules under `crates/ppu/specs/`, re-exported through
+`crates/ppu/specs/Lib.antt` so `.rt` contracts refer to every definition as `specs.NAME`.
+Bazel picks up `specs/**/*.antt` and `proofs/**/*.antt` automatically via `rattle_library` —
+no `BUILD.bazel` changes were needed.
+
+| File | Contents | NESdev sources |
+|---|---|---|
+| `crates/ppu/specs/Palette.antt` | `mirror_index`, `read_color`, `pack_pixel`, `backdrop_index` | [PPU palettes](https://www.nesdev.org/wiki/PPU_palettes), [PPUMASK](https://www.nesdev.org/wiki/PPU_registers#PPUMASK) |
+| `crates/ppu/specs/Timing.antt` | `lines_for`, `dots_per_line`, `vblank_start_line`, `vblank_start_pos`, `frame_dots`, `dots_to_vblank`, `region_timing`, `increment_x`/`increment_x_v`, `increment_y`/`increment_y_v`, `copy_horizontal`, `copy_vertical`, `skip_last_dot`, `next_pos`, `finish_frame_ppu`/`finish_frame_video`, `advance_dot_ppu`/`advance_dot_video` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU scrolling](https://www.nesdev.org/wiki/PPU_scrolling) |
+| `crates/ppu/specs/Background.antt` | `bg_new`, `bg_shift`, `bg_load_shifters`, `bg_bus_ale`, `bg_bus_read`, `bg_fetch_step`, `bg_unused_nt_fetch`, `bg_sample_pixel`, `nt_addr`, `at_addr`, `pt_addr` | [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPU scrolling](https://www.nesdev.org/wiki/PPU_scrolling) |
+| `crates/ppu/specs/Sprites.antt` | `spr_new`, `spr_inc_oam2_addr`, `spr_clear_step`, `spr_eval_step`, `sprite_height`/`sprite_height_nat`, `spr_in_range`, `spr_eval_step_normal`, `spr_eval_step_full`, `spr_fetch_step`, `spr_load_slot`, `sprite_pattern_addr`, `reverse_bits`/`reverse_bits_steps`, `spr_apply_counting_reset`/`spr_counting_reset_steps`, `spr_sample_pixel`/`spr_sample_steps`, `spr_shift_all`/`spr_shift_one`/`spr_shift_steps`, `spr_apply_oam_corruption`/`spr_corrupt_steps` | [PPU sprite evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation), [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPU errata](https://www.nesdev.org/wiki/PPU_errata) |
+| `crates/ppu/specs/Registers.antt` | `decay_steps`, `reg_tick_decay`, `refresh_age_steps`, `reg_refresh_latch`, `in_render_line`, `reg_read_status`, `reg_read_oam_data`, `reg_write_oam_data`, `reg_write_scroll`, `reg_write_addr`, `reg_read_data`, `reg_write_data`, `reg_inc_v_after_data`, `reg_read`, `reg_write` | [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [VBL Flag Timing](https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing), [PPU power up state](https://www.nesdev.org/wiki/PPU_power_up_state) |
+| `crates/ppu/specs/Ppu.antt` | `video_new`, `ppu_power_on`, `ppu_reset`, `ppu_nmi`, `ppu_emit_pixel`, `ppu_flush_pixel`, `finish_pending_ppudata_read`, `ppu_apply_mask_active`, `ppu_tick_visible_d0`, `ppu_tick_visible_rest`, `ppu_tick_visible_1_256`, `ppu_tick_visible_else`, `ppu_tick_visible`, `ppu_tick_pre_render`, `ppu_tick` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [NMI](https://www.nesdev.org/wiki/NMI) |
+| `crates/ppu/specs/Theorems.antt` | `step_pos`, `PpuOp`/`apply_op_ppu`, and the 14 theorem groups proved in `crates/ppu/proofs/Theorems.antt` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [NMI](https://www.nesdev.org/wiki/NMI) |
+| `crates/ppu/specs/Lib.antt` | Root module re-exporting all submodules and definitions | — |
+
+Cartridge nametable/CHR reads and writes reuse `Rattle.cart.specs.Cart` directly
+(`cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, `cart_ppu_addr`), so the
+PPU semantics compose with the cartridge specification without duplicating mirroring logic.
+
+### Coverage
+
+All **63 / 63** non-codec functions in `crates/ppu` carry `ensures sem` (or `sem_ppu` /
+`sem_video`) clauses tied to `specs.*`. The crate is `#![total]` with **0** `#[partial]`
+annotations, **0** axioms, and **0** behaviour changes in `crates/ppu/src/`.
+
+| File | Semantic `ensures` / Total | Notes |
+|---|---:|---|
+| `crates/ppu/src/palette.rt` | 4 / 4 | `mirror_index`, `read_color`, `pack_pixel`, `backdrop_index` |
+| `crates/ppu/src/timing.rt` | 7 / 7 | `region_timing`, `increment_x`, `increment_y`, `copy_horizontal`, `copy_vertical`, `advance_dot`, `finish_frame` (`advance_dot` and `finish_frame` carry both `sem_ppu` and `sem_video`) |
+| `crates/ppu/src/background.rt` | 11 / 11 | `BgState::new`, `shift`, `load_shifters`, `bus_ale`, `bus_read`, `fetch_step`, `unused_nt_fetch`, `sample_pixel`, `nt_addr`, `at_addr`, `pt_addr` |
+| `crates/ppu/src/sprites.rt` | 16 / 16 | `SpriteState::new`, `inc_oam2_addr`, `clear_step`, `eval_step`, `sprite_height`, `in_range`, `eval_step_normal`, `eval_step_full`, `fetch_step`, `load_slot`, `sprite_pattern_addr`, `reverse_bits`, `apply_counting_reset`, `sample_pixel`, `shift_all`, `apply_oam_corruption` |
+| `crates/ppu/src/registers.rt` | 12 / 12 | `tick_decay`, `refresh_latch`, `read`, `write`, `read_status`, `read_oam_data`, `write_oam_data`, `write_scroll`, `write_addr`, `read_data`, `write_data`, `increment_v_after_data_access` |
+| `crates/ppu/src/lib.rt` | 13 / 13 | `Video::new`, `Ppu::power_on`, `Ppu::reset`, `Ppu::rendering_enabled`, `Ppu::tick`, `Ppu::apply_mask_active`, `Ppu::read`, `Ppu::write`, `Ppu::nmi`, `Ppu::tick_visible`, `Ppu::tick_pre_render`, `Ppu::emit_pixel`, `Ppu::flush_pixel` |
+| `crates/ppu/src/state.rt` | 0 / 19 | Savestate codec; stays proved `#[total]` with buffer-position bounds contracts |
+| **Total** | **63 / 82** | **All 63 machine functions specified** |
+
+## Scope completed
+
+1. **Frame timing.** `next_pos` gives the per-region successor of `(scanline, dot, odd_frame)`
+   including the odd-frame skip at NTSC `(261, 339)`. `ppu_tick` captures the exact per-dot
+   ordering of I/O latch decay, latching of `sprite0_hit_pending` / `sprite_overflow_pending`,
+   `v_copy_delay`, visible/pre-render/vblank-start dispatch, `mask_delay`, and `advance_dot`.
+   `ppu_nmi` captures the NMI line. `reg_read_status` captures NTSC `(241, 1..3)` suppression.
+2. **Registers.** Every read and write of `$2000`–`$2007`: loopy registers (`t`, `v`, `fine_x`,
+   `w`) and `v_copy_delay`, `read_buffer`, the 6-dot non-rendering `$2007` read cooldown
+   (`ppudata_read_cooldown`), address increment (`+1`/`+32`, or coarse-X+Y during rendering),
+   `io_latch` and per-bit `latch_age` decay, `warming_up` write locking, and `mask_delay`.
+3. **Memory.** Palette mirroring (`$3F10/$3F14/$3F18/$3F1C` -> `$3F00/$3F04/$3F08/$3F0C`),
+   greyscale (`$2001` bit 0) and emphasis packing (`$2001` bits 5–7), backdrop palette hack,
+   nametable/CHR accesses through `Rattle.cart.specs.Cart`, OAM reads/writes, and attribute byte
+   masking (`& 0xE3`, dropping unimplemented bits 2–4).
+4. **Rendering.** All of `timing.rt`, `background.rt`, `sprites.rt`, and `lib.rt` are specified
+   and proved equal to their specs: scroll increments/copies, background fetches and shifters,
+   OAM2 clear/evaluation (including the diagonal sprite overflow bug), sprite fetches/loading/
+   bit reversal/counting reset/OAM corruption, sprite sampling/shifting, sprite 0 hit arming,
+   pixel mux, and the two-dot DAC output pipeline (`out_pipe` and `flush_pixel` at dots 257–258).
+
+Stopped only at `crates/ppu/src/state.rt` (savestate serialization/deserialization), which is
+proved total with bounds-preservation contracts but intentionally has no `ensures sem`.
+
+## Theorems stated in `specs/Theorems.antt` and proved in `proofs/Theorems.antt`
+
+Re-exported via `pub mod Theorems` in `crates/ppu/proofs/Lib.antt` so the hosted build always
+checks them:
+
+1. **`NtscFrameNormal`** — NTSC frames without the odd-frame skip take exactly **89,342** dots:
+   ```antt
+   (odd skip_latched : Bool) →
+   ((odd ≡ false) ⊎ (skip_latched ≡ false)) →
+   step_pos 89342 Ntsc 0 0 odd skip_latched ≡ (0, 0, not odd)
+   ```
+2. **`NtscFrameSkip`** — NTSC odd frames with `skip_latched = true` (i.e. `PPUMASK` bits 3–4
+   non-zero when latched at dot 338 of pre-render line 261) take exactly **89,341** dots:
+   ```antt
+   step_pos 89341 Ntsc 0 0 true true ≡ (0, 0, false)
+   ```
+3. **`PalFrameLength`** and **`DendyFrameLength`** — PAL and Dendy frames always take
+   **106,392** dots (no odd-frame skip):
+   ```antt
+   (odd skip_latched : Bool) →
+   step_pos 106392 Pal 0 0 odd skip_latched ≡ (0, 0, not odd)
+
+   (odd skip_latched : Bool) →
+   step_pos 106392 Dendy 0 0 odd skip_latched ≡ (0, 0, not odd)
+   ```
+4. **`VblankSetOnlyAt241_1`** — `vblank` transitions from `false` to `true` during `ppu_tick`
+   only at `(scanline = 241, dot = 1)`:
+   ```antt
+   (ppu : Ppu) (c : Cart) (vid : Video) →
+   ppu.scanline < lines_for ppu.region →
+   ppu.dot < 341 →
+   ppu.vblank ≡ false →
+   (ppu_tick ppu c vid).0.vblank ≡ true →
+   (ppu.scanline ≡ 241) × (ppu.dot ≡ 1)
+   ```
+5. **`VblankSuppressedAt241_1`** — At `(241, 1)` with `suppress_vbl = true`, `vblank` stays
+   `false` while `vblanks` still increments by 1 (mod 2^64):
+   ```antt
+   (ppu : Ppu) (c : Cart) (vid : Video) →
+   ppu.scanline ≡ 241 →
+   ppu.dot ≡ 1 →
+   ppu.vblank ≡ false →
+   ppu.suppress_vbl ≡ true →
+   ((ppu_tick ppu c vid).0.vblank ≡ false)
+     × ((ppu_tick ppu c vid).0.vblanks ≡ (ppu.vblanks + 1) % 18446744073709551616)
+   ```
+6. **`NmiCondition`** — `ppu_nmi` asserts only when `vblank = true`, `ctrl & $80 != 0`, and
+   `suppress_nmi = false`:
+   ```antt
+   (ppu : Ppu) →
+   ppu_nmi ppu ≡ true →
+   (ppu.vblank ≡ true) × (bit_and ppu.ctrl 128 ≢ 0) × (ppu.suppress_nmi ≡ false)
+   ```
+7. **`ReadStatusClears`** — Reading `$2002` always clears both `vblank` and `w`:
+   ```antt
+   (ppu : Ppu) →
+   ((reg_read_status ppu).0.vblank ≡ false) × ((reg_read_status ppu).0.w ≡ false)
+   ```
+
+The remaining theorem groups (8–14) state what the console's lifted machine
+(`docs/optimality.md` § "The lifted machine") needs from the PPU:
+
+8. **The vertical blank flag rises only at a tick at `(241, 1)`**
+   (`RegReadKeepsVblankFalse`, `RegWriteKeepsVblankFalse`, `VblankRiseOnlyAtTick241_1`):
+   no read or write of any PPU register can turn `vblank` from `false` to `true`. Combined with
+   `VblankSetOnlyAt241_1` over `PpuOp` (`OpTick | OpRead | OpWrite`), the only PPU operation
+   after which `vblank` is `true` when it was `false` before is a tick at `(241, 1)`.
+9. **The NMI output rises in only two ways**
+   (`RegReadKeepsNmiFalse`, `TickNmiRiseOnlyAt241_1`, `RegWriteNmiRiseOnlyCtrl`):
+   a register read never turns `ppu_nmi` from `false` to `true`; a tick turns `ppu_nmi` on only
+   at `(241, 1)`; and a register write turns `ppu_nmi` on only when writing `$2000` (modulo 8)
+   while not warming up, with bit 7 non-zero, while `vblank` is already `true` and
+   `suppress_nmi` is `false`.
+10. **Three ways the NMI output falls**
+    (`ReadStatusClearsNmi`, `WriteCtrlClearBit7ClearsNmi`, `TickPreRenderDot1ClearsNmi`):
+    reading `$2002` makes `ppu_nmi` `false`; writing `$2000` (modulo 8) with bit 7 clear while
+    not warming up makes `ppu_nmi` `false`; and ticking at `(pre_render_line, 1)` makes
+    `ppu_nmi` `false` (clearing `vblank`).
+11. **`ppu_tick` follows `next_pos` for every value of the non-position fields**
+    (`TickFollowsNextPos`):
+    for every valid `(scanline, dot)`, the post-tick `(scanline, dot, odd_frame)` equals
+    `next_pos` applied to the pre-tick position (using the updated `odd_skip_latched` when
+    ticking dot 338 of the pre-render line).
+12. **Exactly one `(241, 1)` per frame, starting from `(241, 1)`**
+    (`NtscVblToVblNormal`, `NtscVblToVblSkip`, `PalVblToVbl`, `DendyVblToVbl`):
+    from `(241, 1)`, `step_pos` returns to `(241, 1)` (with flipped frame parity) after exactly
+    **89,342** dots on NTSC when the odd-frame skip does not apply, **89,341** dots on NTSC when
+    `odd = true` and `skip_latched = true`, and **106,392** dots on PAL and Dendy — and visits
+    `(241, 1)` at no strictly intermediate step `0 < k < N`.
+13. **Register accesses do not move the beam**
+    (`RegReadKeepsBeam`, `RegWriteKeepsBeam`):
+    no read or write of `$2000`–`$2007` changes `region`, `scanline`, `dot`, `odd_frame`, or
+    `odd_skip_latched`.
+14. **Bit-by-bit result of reading `$2002`**
+    (`ReadStatusBits`):
+    bit 7 is `vblank` masked to `0` inside the suppression window (NTSC `(241, 1)`), bit 6 is
+    `sprite0_hit`, bit 5 is `sprite_overflow`, and bits 4–0 are the low five bits of `io_latch`.
+
+## Findings (where the code differs from, refines, or goes beyond the wiki)
+
+1. **`MASK_RENDER_DELAY_DOTS = 2`** (`crates/ppu/src/lib.rt:47`): marked `UNPINNED`. Real
+   consoles vary between 2 and 5 dots depending on revision and CPU/PPU alignment
+   ([PPUMASK](https://www.nesdev.org/wiki/PPU_registers#PPUMASK)).
+2. **`PPUDATA_READ_DELAY_DOTS = 6`** (`crates/ppu/src/lib.rt:38`): marked `UNPINNED`. The
+   formerly stale doc comment on `ppudata_read_pending` (`lib.rt:131`) that still described a
+   "3-dot `$2007` read state machine (0..=3)" has been updated to match the 6-dot state machine
+   `(0..=6)`.
+3. **`tick_decay` with `latch_decay_dots == 0`** (`crates/ppu/src/registers.rt:23`): returns
+   immediately without decaying any bits, acting as infinite decay rather than immediate
+   0-dot decay. `latch_age[i].saturating_add(1)` clamps at `2^64 - 1`.
+4. **Deferred `$2007` increment during rendering** (`crates/ppu/src/registers.rt:267-288`):
+   when rendering is active on a visible or pre-render line, `read_data` arms
+   `ppudata_read_pending = PPUDATA_READ_DELAY_DOTS` and defers the coarse-X/Y increment until
+   the read state machine completes (in `background::bus_ale`, `background::bus_read`, dot 0 of
+   `tick_visible`/`tick_pre_render`, or `apply_mask_active` when disabling rendering).
+5. **`background::fetch_step` step 4 reads post-`bus_read` `ppu.v`**
+   (`crates/ppu/src/background.rt:149-153`): `bus_read` can execute `increment_x`/`increment_y`
+   if `ppudata_read_pending == 1`, so the attribute byte shift uses `r.0.v` (post-read), not
+   the pre-read `ppu.v`. The spec mirrors this exact ordering.
+6. **1-dot pipeline for sprite 0 hit and sprite overflow**
+   (`crates/ppu/src/lib.rt:278-285,451-452,543`, `crates/ppu/src/sprites.rt:241`):
+   `emit_pixel` sets `sprite0_hit_pending = true` and `eval_step_full` sets
+   `sprite_overflow_pending = true`. Both latch into `sprite0_hit`/`sprite_overflow` at the
+   start of the next `Ppu::tick`. On dot 1 of the pre-render line, `tick` latches any pending
+   flags before `tick_pre_render` clears both the visible flags and the pending bits.
+7. **Pre-render line sprite fetch wraps `scanline` to 8 bits**
+   (`crates/ppu/src/sprites.rt:310`): `eff_line = ppu.scanline & 0xFF` wraps NTSC pre-render
+   line `261` to `5` (and PAL/Dendy `311` to `55`) when computing sprite pattern row addresses
+   and range checks during pre-render sprite fetches.
+8. **2C02 high pattern shifter fills with `1`** (`crates/ppu/src/background.rt:55`):
+   `shift_pat_hi = (shift_pat_hi << 1) | 1`, modelling the 2C02 hardware quirk noted in the
+   code comment ([PPU rendering](https://www.nesdev.org/wiki/PPU_rendering)).
+9. **PAL/Dendy timing placeholders** (`crates/ppu/src/timing.rt:54-79`): marked `UNPINNED`;
+   follow the NESdev clock tables with `odd_frame_skip = false` and
+   `vblank_suppress_enabled = false`.
+10. **`Ppu::vblanks` wraps at `2^64`** (`crates/ppu/src/lib.rt:299`): uses `wrapping_add(1)`
+    so `tick` stays unconditionally total without a precondition on frame count.
+11. **`$2002` read suppression window** (`crates/ppu/src/registers.rt:123-133`): enabled only
+    on NTSC at `scanline == 241`: dot 1 reads VBL as `0` and sets
+    `suppress_vbl = true, suppress_nmi = true`; dots 2–3 read VBL normally, clear it, and set
+    `suppress_nmi = true` (because CPU reads happen before `tick` for the current `ppu.dot`).
+12. **Non-rendering `$2007` read cooldown (`PPUDATA_READ_COOLDOWN_DOTS = 6`)**
+    (`crates/ppu/src/lib.rt:45`, `crates/ppu/src/registers.rt:252-301`, `crates/ppu/specs/Registers.antt:190`):
+    after a non-palette, non-rendering `$2007` read, `ppudata_read_cooldown` is set to `6` and
+    decremented once per `Ppu::tick`. A second read while `ppudata_read_cooldown > 0` returns
+    and refreshes `io_latch` without refilling `read_buffer` or incrementing `v`
+    ([PPUDATA](https://www.nesdev.org/wiki/PPU_registers#PPUDATA)).
+13. **Two-dot DAC output pipeline (`out_pipe` and `flush_pixel`)**
+    (`crates/ppu/src/lib.rt:443-447,588-609`, `crates/ppu/specs/Ppu.antt:140-163`):
+    `emit_pixel` pushes the 5-bit palette index into `out_pipe` and applies greyscale/emphasis
+    when writing pixel `x - 2` for `x >= 2`; `tick_visible` calls `flush_pixel` at dots 257 and
+    258 (regardless of `rendering`) to drain pixels 254 and 255
+    ([PPU rendering](https://www.nesdev.org/wiki/PPU_rendering)). `apply_mask_active` clears
+    both `ppudata_read_cooldown` and `out_pipe` only when `ppudata_read_pending > 0` on a
+    rendering-disable transition (`tick_visible_d0` and `tick_pre_render` do not clear them).
+
+## Proof notes and lessons for the next crate
+
+- **`get_elem?-eq-get_or` in `default_tactic`**: adding
+  `pub ruleset default_tactic = (auto, get_elem?-eq-get_or)` in `crates/ppu/proofs/Lib.antt`
+  closes almost all array-index vs `get_or` goals automatically.
+- **Factor `ppu_tick_visible` into `unfoldable pub` pieces to avoid exponential substitution**:
+  AnTT `let` bindings substitute syntactically, so keeping `p0`/`r_d0`/all five dot ranges inside a
+  single `abbrev` exceeded the 200,000-step conversion limit. Factoring `ppu_tick_visible_d0`,
+  `ppu_tick_visible_rest`, `ppu_tick_visible_1_256`, and `ppu_tick_visible_else` as
+  `unfoldable pub` (with no semantic change) made `ppu_tick_visible` verify cleanly.
+- **Avoid `rw` on large `step_pos` terms**: `rw` tries to normalize `step_pos (261 * 341)` and
+  `step_pos (311 * 341)` when searching for the left endpoint, hitting the recursion limit in
+  `◌&&◌` / `is_le`. Writing a 3-line `step_pos_chain` helper using `step_pos_add`, `ap`, and
+  `∙` avoids `rw` completely and typechecks instantaneously.
+- **Use `cond-p` / `cond-eq` instead of large `grind` calls**: on deeply nested functions like
+  `ppu_tick_visible`, `ppu_tick_pre_render`, and `vblank-suppressed-at-241-1`, splitting each
+  `cond` with a 2-line helper (`cond-p` / `cond-eq`) avoids hitting `grind`'s step limit.
+- **Direction of `subst` on loop invariants**: when `decay_steps (8 - i)` has already unfolded
+  to `decay_steps (suc (8 - (i + 1)))`, `rw step` fails; use
+  `subst (λ n. decay_steps n i cur ≡ ...) step inv` explicitly.
+- **Nested `set` and `bit_and` inside loops**: `registers-tick_decay-loop-i-preserved` uses
+  `native.List.{set-set, get_or-set_same, length-set}` and `native.Bits.bit_and-two-pow-sub-one`;
+  `sprites-shift_all-loop-i-preserved` uses `native.List.{set-get_or, get_or-set_same, length-set}`.
+- **`data` is reserved in AnTT**: escape parameters named `data` as `«data»` in `.rt` clauses
+  and name them `byte` in `.antt` specs.
+- **`pub mod Theorems` goes right under `mod proofs ... where`** at the top of `proofs/Lib.antt`.
+- **Two subtle bugs caught by the proof**:
+  - `specs/Background.antt` initially used pre-read `ppu.v` instead of post-read `r.0.v` in
+    `bg_fetch_step` step 4.
+  - `specs/Sprites.antt` initially initialized `attr = replicate 8 255` instead of
+    `replicate 8 0` (the code initializes `[0; 8]`).
+
+## Verification
+
+- **Proof and full test suite:**
+  `RATNES_PROVE_LINES=2000 tools/prove.sh --test sem-ppu` passed:
+  ```
+  proved and tested: every goal and every test of try/sem-ppu at 9ce1a54243c508a056ea521b0093f0615f15aadf
+  ```
+  All 63/63 machine functions in `crates/ppu`, all `specs/*.antt` modules,
+  `proofs/Invariants.antt`, all 14 theorem groups in `proofs/Theorems.antt`, and the entire
+  repository test suite passed on the checked executables.
+- **Mutation check 1 (`specs/`):**
+  Changed `vblank_start_line = 241;` to `vblank_start_line = 242;` in `region_timing Ntsc`
+  (`crates/ppu/specs/Timing.antt:55`). `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu` failed
+  with 2 errors in `crates/ppu`:
+  - `crates/ppu/proofs/Theorems.antt:707` (`rt-vbl-241 Ntsc`):
+    `expected type (region_timing Ntsc).vblank_start_line ≡ 241` (`Path ℕ 242 241` vs `Path ℕ 242 242`).
+  - `crates/ppu/src/timing.rt:33` (`timing-region_timing`, `goal returns-clause-sem, line 79`):
+    `result ≡ specs.region_timing region`, counterexample at `region = Ntsc` (`vblank_start_line = 241` vs spec `242`).
+  Restored immediately.
+- **Mutation check 2 (`src/`):**
+  Changed `pub const PPUDATA_READ_COOLDOWN_DOTS: u8 = 6;` to `5;`
+  (`crates/ppu/src/lib.rt:45`). `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu` failed with
+  1 error in `crates/ppu`:
+  - `crates/ppu/src/registers.rt:252` (`registers-read_data`, `goal returns-clause-sem, line 301`):
+    `(ppu.new, cart.new, result) ≡ specs.reg_read_data ppu.old cart.old`.
+  Restored immediately.

@@ -1,0 +1,144 @@
+-- Search certificates, interpreted on the NES's first-vblank relation.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.exact.crate.proofs.Frames use agree-frame, compose, copy-frame
+from Rattle.exact.specs.Console use
+    Answer, ConsoleBridge, Effect, Frame, Key, Laws, NoWin, Reaches, Same, Sound
+from Rattle.exact.specs.Graph use Allowed, Arc, Checked, Closed, Safe, Target, Walk
+from Rattle.exact.specs.Rules use Admitted, Classifies
+from Rattle.exact.types use End, Query, Row, Verdict, rules-Class as Class
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use List, [], Some, length, inl, inr, refl, ◌∷◌, ◌≡◌
+from native.List use get_elem?, length-append
+from std.List use ◌++◌
+from std.Path use subst, sym
+
+in-range : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ Some x → i < length xs
+in-range [] _ _ eq = absurd (grind only eq)
+in-range (_ ∷ _) zero _ _ = omega
+in-range (_ ∷ xs) (suc i) x eq = omega only (in-range xs i x eq)
+
+admitted : (h : CycleHooks) (q : Query) (a : Nes) (ps : List ℕ) →
+    Reaches h q a ps → Admitted a.ram q.avoids
+admitted h q a [] win = win.0
+admitted h q a (_ ∷ _) win = win.0
+
+-- Coverage and the witness both use this decoding of an individual arc.
+observation : {h : CycleHooks} {q : Query} {root : Nes} {rows : List Row}
+    (c : ConsoleBridge h q root rows) (i p : ℕ) (to : End) →
+    Arc rows q.moves i p to →
+    (t : Nes) × Frame h (c.node i) p t × Effect c.key c.node q t to
+observation {h} {q} c i p to arc =
+    let obs = c.observed i arc.1 arc.0 arc.2 arc.3 arc.5 in
+    (obs.0,
+     subst (λ x. Frame h (c.node i) x obs.0) arc.6 obs.1,
+     subst (Effect c.key c.node q obs.0) arc.7 obs.2)
+
+transfer : {h : CycleHooks} {q : Query} {root : Nes} {rows : List Row}
+    (c : ConsoleBridge h q root rows) (a b : Nes) (to : End) →
+    Same c.key a b → Effect c.key c.node q b to → Effect c.key c.node q a to
+transfer {q = q} c a b End.Cut eq eff =
+    subst (λ ram. Classifies ram q.goals q.avoids Class.Avoid) (sym (c.laws.ram a b eq)) eff
+transfer {q = q} c a b End.Hit eq eff =
+    subst (λ ram. Classifies ram q.goals q.avoids Class.Win) (sym (c.laws.ram a b eq)) eff
+transfer {q = q} c a b (End.Next j) eq eff =
+    (subst (λ ram. Classifies ram q.goals q.avoids Class.Live) (sym (c.laws.ram a b eq)) eff.0,
+     compose {k = c.key} {a = a} {b = b} {c = c.node j} eq eff.1)
+
+-- At an admissible successor, a covered transition cannot be Cut, and
+-- coverage forbids Hit. A live edge keeps both a representative and depth.
+continue-at :
+    (k : Key) (node : ℕ → Nes) (q : Query) (rows : List Row) (a : Nes) (d : ℕ) (to : End) →
+    Safe rows d to → Effect k node q a to → Admitted a.ram q.avoids →
+    (j : ℕ) × Target rows j d × Same k a (node j) × Classifies a.ram q.goals q.avoids Class.Live
+continue-at k node q rows a d End.Cut _ cut ok = absurd (cut ok)
+continue-at k node q rows a d End.Hit bad _ _ = absurd bad
+continue-at k node q rows a d (End.Next j) target live _ = (j, target, live.1, live.0)
+
+exclude : {h : CycleHooks} {q : Query} {root : Nes} {rows : List Row}
+    (c : ConsoleBridge h q root rows) (d : ℕ) → Closed rows q.moves d →
+    (ps : List ℕ) (a : Nes) (i depth : ℕ) →
+    depth + length ps ≤ d → Target rows i depth → Same c.key a (c.node i) →
+    Classifies a.ram q.goals q.avoids Class.Live → ¬ Reaches h q a ps
+exclude c d closed [] a i depth fits at same live win = live.1 win.1
+exclude {h} {q} {root} {rows} c d closed (p ∷ ps) a i depth fits at same live win =
+    let r = at.0 in
+    let j = win.1.0 in
+    let cover = closed.1 i r (in-range rows i r at.1) at.1 (omega only (at.2, fits)) in
+    let edge = cover j p (in-range q.moves j p win.1.1) win.1.1 in
+    let arc : Arc rows q.moves i p edge.0.to =
+        (r, j, edge.0, at.1, win.1.1, edge.1, edge.2, refl) in
+    let obs = observation c i p edge.0.to arc in
+    let eq = agree-frame c.laws p win.1 a (c.node i) win.2 obs.0 same win.3 obs.1 in
+    let eff = transfer c win.2 obs.0 edge.0.to eq obs.2 in
+    let next = continue-at c.key c.node q rows win.2 (r.depth + 1) edge.0.to edge.3 eff
+                   (admitted h q win.2 ps win.4) in
+    exclude c d closed ps win.2 next.0 (r.depth + 1)
+        (omega only (at.2, fits)) next.1 next.2 next.3 win.4
+
+-- Follow a terminal hit or invoke the induction hypothesis on the remainder.
+finish : (h : CycleHooks) (q : Query) (rows : List Row) (k : Key) (node : ℕ → Nes)
+    (a : Nes) (ps : List ℕ) (to : End) → Effect k node q a to →
+    (elim to [
+       End.Cut ↦ ⊥
+     | End.Hit ↦ ps ≡ []
+     | End.Next j ↦ Walk rows q.moves j ps
+     ]) →
+    ((j : ℕ) → Same k a (node j) → Classifies a.ram q.goals q.avoids Class.Live →
+        Walk rows q.moves j ps → Reaches h q a ps) →
+    Reaches h q a ps
+finish h q rows k node a ps End.Cut _ bad _ = absurd bad
+finish h q rows k node a ps End.Hit won last _ = subst (Reaches h q a) (sym last) won
+finish h q rows k node a ps (End.Next j) live rest ih = ih j live.1 live.0 rest
+
+realize : {h : CycleHooks} {q : Query} {root : Nes} {rows : List Row}
+    (c : ConsoleBridge h q root rows) (ps : List ℕ) (a : Nes) (i : ℕ) →
+    Same c.key a (c.node i) → Classifies a.ram q.goals q.avoids Class.Live →
+    Walk rows q.moves i ps → Reaches h q a ps
+realize c [] a i _ _ bad = absurd bad
+realize {h} {q} {root} {rows} c (p ∷ ps) a i same live walk =
+    let obs = observation c i p walk.0 walk.1 in
+    let allowed : Allowed q.moves p = (walk.1.1, walk.1.4) in
+    let g = copy-frame c.laws p allowed a (c.node i) obs.0 same obs.1 in
+    let eff = transfer c g.0 obs.0 walk.0 g.2 obs.2 in
+    (live.0, allowed, g.0, g.1,
+     finish h q rows c.key c.node g.0 ps walk.0 eff walk.2 (realize c ps g.0))
+
+pub sound : (root : Nes) (q : Query) (rows : List Row) (v : Verdict) →
+    Checked root.ram q rows v → Sound root q rows v
+sound root q rows Verdict.Exhausted check h c =
+    elim check [
+      inl cut ↦ λ ps le win. cut (admitted h q root ps win)
+    | inr ok ↦ λ ps le. exclude c q.depth ok.1 ps root 0 0
+        (omega only le) ok.1.0 c.initial ok.0
+    ]
+sound root q rows (Verdict.Found ps) check h c =
+    elim check [
+      inl won ↦
+        let len : length ps ≡ 0 = grind only won.0 in
+        (subst (Reaches h q root) (sym won.0) won.1, omega only len,
+         λ xs lt. absurd (omega only (lt, len)))
+    | inr ok ↦
+        (realize c ps root 0 c.initial ok.0 ok.2, ok.1,
+         λ xs lt. exclude c (length ps - 1) ok.3 xs root 0 0
+            (omega only lt) ok.3.0 c.initial ok.0)
+    ]
+sound root q rows (Verdict.StateLimit _) check h c = check
+sound root q rows (Verdict.RestoreFailed _) check h c = check
+sound root q rows Verdict.InvalidEvidence check h c = check
+
+-- A consumer needs every prefix, including the root and the entire input.
+-- This is deliberately a corollary of the exported contract alone.
+pub no-winning-prefix : (root : Nes) (q : Query) (rows : List Row) →
+    Sound root q rows Verdict.Exhausted →
+    (h : CycleHooks) → ConsoleBridge h q root rows →
+    (before after : List ℕ) → length (before ++ after) ≤ q.depth →
+    ¬ Reaches h q root before
+no-winning-prefix root q rows promise h c before after bound =
+    promise h c before (omega only (bound, length-append before after))
+
+pub found-reaches : (root : Nes) (q : Query) (rows : List Row) (ps : List ℕ) →
+    Sound root q rows (Verdict.Found ps) →
+    (h : CycleHooks) → ConsoleBridge h q root rows → Reaches h q root ps
+found-reaches root q rows ps promise h c = (promise h c).0

@@ -573,25 +573,173 @@ class CartTests(unittest.TestCase):
             "w C000 02",
             "w C001 00",
             "w E001 00",
-            # Filtered pulses (< 3 low cycles) must NOT clock the counter.
+            # Filtered pulses (< 4 low cycles) must NOT clock the counter.
             *mmc3_pulse_cmds(low_cycles=1), "irq",
             *mmc3_pulse_cmds(low_cycles=2), "irq",
+            *mmc3_pulse_cmds(low_cycles=3), "irq",
             # Pulse 1: reloads counter to 2
-            *mmc3_pulse_cmds(low_cycles=3), "irq",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
             # Pulse 2: decrements to 1
-            *mmc3_pulse_cmds(low_cycles=3), "irq",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
             # Pulse 3: decrements to 0 -> IRQ asserted!
-            *mmc3_pulse_cmds(low_cycles=3), "irq",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
             # Acknowledge & disable via $E000
             "w E000 00", "irq",
             # Latch = 0 on default SharpB revision fires on every clock.
             "w C000 00", "w C001 00", "w E001 00",
-            *mmc3_pulse_cmds(low_cycles=3), "irq",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
             "w E000 00", "w E001 00",
-            *mmc3_pulse_cmds(low_cycles=3), "irq",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
         ]
         out = self.check_cmds(img, cmds)
-        self.assertEqual(out, ["0", "0", "0", "0", "0", "1", "0", "1", "1"])
+        self.assertEqual(out, ["0", "0", "0", "0", "0", "0", "1", "0", "1", "1"])
+
+    def test_mmc3_alt_revision_zero_reload(self):
+        # NES 2.0 mapper 4 submapper 4 selects Sharp MMC3A / NEC MMC3 ("alt").
+        img = nes2(tagged_banks(4, 8192), mapper=4, submapper=4)
+        cmds = [
+            "w C000 00", "w C001 00", "w E001 00",
+            # Reload to 0 after explicit $C001 clear MUST fire IRQ.
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
+            # Natural reload from counter 0 -> 0 MUST NOT fire IRQ.
+            "w E000 00", "w E001 00",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
+            # Explicit $C001 followed by clock reloading 0 MUST fire IRQ again.
+            "w C001 00",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
+        ]
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, ["1", "0", "1"])
+
+    def test_mmc6_ram_protection_and_irq(self):
+        # NES 2.0 mapper 4 submapper 1 selects MMC6 with 1 KiB internal RAM
+        # (shift count 5 = 1024 bytes).
+        img = nes2(tagged_banks(4, 8192), mapper=4, submapper=1, prg_ram_shift=5)
+        cmds = [
+            # Power-on: PRG RAM disabled -> $6000 and $7000-$7FFF are open bus.
+            "r 6000", "r 7000", "r 7200",
+            # $A001 writes are ignored while $8000 bit 5 is 0.
+            "w A001 F0", "r 7000", "r 7200",
+            # Enable PRG RAM via $8000 bit 5; $A001 is still 0 -> open bus.
+            "w 8000 20", "r 7000", "r 7200",
+            # Enable lower half read+write ($30): $7000 writable, $7200 reads 00, $6000 open bus.
+            "w A001 30", "w 7000 5A", "w 7200 A5", "r 6000", "r 7000", "r 7200", "r 7400",
+            # Switch to lower read-only ($20): writes ignored.
+            "w A001 20", "w 7000 99", "r 7000",
+            # Enable upper half read+write ($C0): $7200 writable, $7000 reads 00.
+            "w A001 C0", "w 7200 3C", "r 7000", "r 7200", "r 7600",
+            # Enable both halves read-only ($A0): both retain their values.
+            "w A001 A0", "w 7000 11", "w 7200 22", "r 7000", "r 7200",
+            # Disabling via $8000 clears $A001 to 0.
+            "w 8000 00", "r 7000", "w 8000 20", "r 7000",
+            # MMC6 uses SharpB IRQ behaviour: latch 0 fires on every clock.
+            "w C000 00", "w C001 00", "w E001 00",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
+            "w E000 00", "w E001 00",
+            *mmc3_pulse_cmds(low_cycles=4), "irq",
+        ]
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, [
+            "--", "--", "--",
+            "--", "--",
+            "--", "--",
+            "--", "5A", "00", "5A",
+            "5A",
+            "00", "3C", "3C",
+            "5A", "3C",
+            "--", "--",
+            "1", "1",
+        ])
+
+    def test_mmc3_cli_board_revision_override_and_submapper_precedence(self):
+        # Small mapper 4 ROM that toggles A12 via $2006 to test zero-reload IRQ:
+        # writes 0 to $0000 after $C001 reload and 0/1 to $0001 after a natural
+        # zero reload (0 = no IRQ, 1 = IRQ), then reports status $00 via --blargg.
+        def build_mmc3_zero_reload_rom(use_nes2=False, submapper=0):
+            code = bytearray()
+            def sta(addr, val):
+                code.extend((0xA9, val, 0x8D, addr & 0xFF, (addr >> 8) & 0xFF))
+            def wait_vbl():
+                # BIT $2002; BPL -5
+                code.extend((0x2C, 0x02, 0x20, 0x10, 0xFB))
+            def toggle_a12():
+                sta(0x2006, 0x00)
+                sta(0x2006, 0x00)
+                sta(0x2006, 0x10)
+                sta(0x2006, 0x00)
+            def irq_flag_to_a():
+                # Clears I with CLI, waits three NOPs, returns 1 if IRQ ran else 0.
+                code.extend((0xA9, 0x00, 0x85, 0x10))        # $10 = 0
+                code.extend((0x58, 0xEA, 0xEA, 0xEA, 0x78))  # CLI; NOP; NOP; NOP; SEI
+                code.extend((0xA5, 0x10))                    # LDA $10
+
+            code.extend((0x78, 0xD8, 0xA2, 0xFF, 0x9A))  # SEI; CLD; LDX #$FF; TXS
+            sta(0x4017, 0x40)                            # disable APU frame IRQ
+            # Wait past PPU warmup so $2006 writes are not ignored.
+            code.extend((0x2C, 0x02, 0x20))              # BIT $2002 (clear stale VBL)
+            wait_vbl()
+            wait_vbl()
+            code.extend((0x2C, 0x02, 0x20))              # reset PPU address latch
+            sta(0xA001, 0x80)                            # enable PRG RAM
+            sta(0x6000, 0x80)
+            sta(0x6001, 0xDE); sta(0x6002, 0xB0); sta(0x6003, 0x61)
+            # Test 1: reload counter to 1, set latch = 0, clock to 0 (IRQ must fire).
+            sta(0xC000, 0x01); sta(0xC001, 0x00); sta(0xE001, 0x00)
+            toggle_a12()                                 # reload to 1
+            sta(0xC000, 0x00)
+            toggle_a12()                                 # dec 1 -> 0 (fires)
+            irq_flag_to_a()
+            code.extend((0xD0, 0x08))                    # BNE +8 (to Test 2)
+            sta(0x6000, 0x03)                            # 5 bytes: fail 03 if Test 1 missed
+            spin1 = 0x8000 + len(code)
+            code.extend((0x4C, spin1 & 0xFF, (spin1 >> 8) & 0xFF))  # 3 bytes
+            # Test 2: natural reload 0 -> 0. SharpB fires (1), Alt does not (0).
+            sta(0xE001, 0x00)
+            toggle_a12()
+            irq_flag_to_a()
+            # Return status 0x02 if natural reload fired (SharpB), 0x01 if clear (Alt).
+            code.extend((0x18, 0x69, 0x01))              # CLC; ADC #1
+            code.extend((0x8D, 0x00, 0x60))              # STA $6000
+            spin = 0x8000 + len(code)
+            code.extend((0x4C, spin & 0xFF, (spin >> 8) & 0xFF))
+
+            # IRQ handler at $8200: set $10 = 1 and disable/ack MMC3 IRQ.
+            irq_addr = 0x8200
+            irq_code = bytes([
+                0x48,                   # PHA
+                0xA9, 0x01, 0x85, 0x10, # $10 = 1
+                0x8D, 0x00, 0xE0,       # STA $E000 (ack + disable)
+                0x68,                   # PLA
+                0x40,                   # RTI
+            ])
+            prg = bytearray(b"\xEA" * 16384)
+            prg[:len(code)] = code
+            prg[0x0200:0x0200 + len(irq_code)] = irq_code
+            prg[0x3FFA] = 0x00; prg[0x3FFB] = 0x80     # NMI
+            prg[0x3FFC] = 0x00; prg[0x3FFD] = 0x80     # RESET
+            prg[0x3FFE] = irq_addr & 0xFF; prg[0x3FFF] = (irq_addr >> 8) & 0xFF
+            if use_nes2:
+                return nes2(prg, mapper=4, submapper=submapper, prg_ram_shift=7)
+            return ines(prg, mapper=4)
+
+        from harness import ratnes
+        ines_path = self.write_rom(build_mmc3_zero_reload_rom(use_nes2=False), "zr_ines.nes")
+        # Default (SharpB) -> status 02
+        d_def = ratnes("run", ines_path, "--blargg", "--cycles", 200000)
+        self.assertTrue(d_def.stdout.startswith(b"status: 02\n"), d_def.stdout)
+        # Explicit sharp-b -> status 02
+        d_b = ratnes("run", ines_path, "--blargg", "--board-revision", "sharp-b", "--cycles", 200000)
+        self.assertTrue(d_b.stdout.startswith(b"status: 02\n"), d_b.stdout)
+        # Explicit alt -> status 01
+        d_alt = ratnes("run", ines_path, "--blargg", "--board-revision", "alt", "--cycles", 200000)
+        self.assertTrue(d_alt.stdout.startswith(b"status: 01\n"), d_alt.stdout)
+        # Invalid revision refused
+        d_bad = ratnes("run", ines_path, "--blargg", "--board-revision", "bogus", "--cycles", 200000)
+        self.assertNotEqual(d_bad.returncode, 0)
+        # NES 2.0 submapper 4 wins over --board-revision sharp-b
+        sub4_path = self.write_rom(build_mmc3_zero_reload_rom(use_nes2=True, submapper=4), "zr_sub4.nes")
+        d_sub4 = ratnes("run", sub4_path, "--blargg", "--board-revision", "sharp-b", "--cycles", 200000)
+        self.assertTrue(d_sub4.stdout.startswith(b"status: 01\n"), d_sub4.stdout)
 
     # ------------------------------------------------------------------
     # Robustness (no crashes / signals on malformed inputs)
