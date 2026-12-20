@@ -9,9 +9,15 @@
 //! - `ram:COND[,COND...][@N]`: frame `f` at whose end every listed RAM
 //!   condition holds (each `COND` in `ratnes search --goal` syntax). Event
 //!   instant is the end of frame `f`.
+//! - `pc=HEX[@N]`: frame `f` in which the CPU fetches an instruction at `HEX`.
+//!   Event instant is the end of frame `f`.
+//! - `last-input`: the last completed frame `f` in which the effective input
+//!   (buttons, reset, or power) changed from the previous executed cycle.
+//!   Event instant is the end of frame `f`.
 //!
 //! `@N` (default `1`) selects the N-th rising edge: the N-th frame where the
 //! event is true after having been false (starting from false before frame 0).
+//! `last-input` does not accept `@N`.
 //!
 //! See `docs/timing.md` for the fixed output format and interval semantics.
 #![dialect(Rust)]
@@ -24,6 +30,8 @@ pub enum EventKind {
     Press(u8),
     PressAny(u8),
     Ram(Vec<Cond>),
+    Pc(u16),
+    LastInput,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -44,6 +52,8 @@ pub struct SplitHit {
     pub frame: u64,
     pub start_master: u64,
     pub end_master: u64,
+    pub start_lag: u64,
+    pub end_lag: u64,
 }
 
 pub struct SplitTracker {
@@ -52,6 +62,8 @@ pub struct SplitTracker {
     seen: Vec<u64>,
     frame_matched: Vec<bool>,
     hits: Vec<Option<SplitHit>>,
+    prev_pads: [u8; 2],
+    prev_reset: bool,
 }
 
 fn split_parts<'a>(text: &'a str, sep: u8) -> Vec<&'a str> {
@@ -172,10 +184,46 @@ fn parse_ram_conds(text: &str) -> Result<Vec<Cond>, String> {
     Ok(conds)
 }
 
-fn parse_occurrence<'a>(event_text: &'a str) -> Result<(&'a str, u64), String> {
+fn parse_pc_addr(text: &str) -> Result<u16, String> {
+    if text.is_empty() {
+        return Err(String::from("empty address in pc= event"));
+    }
+    let addr = match crate::number(text, 16) {
+        Some(v) => v,
+        None => return Err(format!("invalid hex address '{}' in pc= event", text)),
+    };
+    if addr > 0xFFFF {
+        return Err(format!("pc= address '{}' out of range (0000-FFFF)", text));
+    }
+    Ok(addr as u16)
+}
+
+fn parse_event_kind(body: &str, has_occ: bool) -> Result<EventKind, String> {
+    if let Some(buttons) = body.strip_prefix("press:") {
+        Ok(EventKind::Press(parse_press_mask("press:", buttons)?))
+    } else if let Some(buttons) = body.strip_prefix("press-any:") {
+        Ok(EventKind::PressAny(parse_press_mask("press-any:", buttons)?))
+    } else if let Some(cond_text) = body.strip_prefix("ram:") {
+        Ok(EventKind::Ram(parse_ram_conds(cond_text)?))
+    } else if let Some(addr_text) = body.strip_prefix("pc=") {
+        Ok(EventKind::Pc(parse_pc_addr(addr_text)?))
+    } else if body == "last-input" {
+        if has_occ {
+            return Err(String::from("last-input event does not accept '@N'"));
+        }
+        Ok(EventKind::LastInput)
+    } else {
+        Err(format!(
+            "unknown event '{}' (expected press:..., press-any:..., ram:..., pc=... or last-input)",
+            body
+        ))
+    }
+}
+
+fn parse_occurrence<'a>(event_text: &'a str) -> Result<(&'a str, u64, bool), String> {
     let parts = split_parts(event_text, b'@');
     if parts.len() == 1 {
-        return Ok((parts[0], 1));
+        return Ok((parts[0], 1, false));
     }
     if parts.len() != 2 {
         return Err(format!("invalid '@N' suffix in event '{}'", event_text));
@@ -187,7 +235,7 @@ fn parse_occurrence<'a>(event_text: &'a str) -> Result<(&'a str, u64), String> {
     if occ == 0 {
         return Err(format!("occurrence in event '{}' must be >= 1", event_text));
     }
-    Ok((parts[0], occ))
+    Ok((parts[0], occ, true))
 }
 
 pub fn parse_split(text: &str) -> Result<SplitSpec, String> {
@@ -198,17 +246,65 @@ pub fn parse_split(text: &str) -> Result<SplitSpec, String> {
     if !valid_split_name(name) {
         return Err(format!("invalid split name '{}'", name));
     }
-    let (body, occurrence) = parse_occurrence(event_text)?;
-    let kind = if let Some(buttons) = body.strip_prefix("press:") {
-        EventKind::Press(parse_press_mask("press:", buttons)?)
-    } else if let Some(buttons) = body.strip_prefix("press-any:") {
-        EventKind::PressAny(parse_press_mask("press-any:", buttons)?)
-    } else if let Some(cond_text) = body.strip_prefix("ram:") {
-        EventKind::Ram(parse_ram_conds(cond_text)?)
-    } else {
-        return Err(format!("unknown event '{}' (expected press:..., press-any:... or ram:...)", body));
-    };
+    let (body, occurrence, has_occ) = parse_occurrence(event_text)?;
+    let kind = parse_event_kind(body, has_occ)?;
     Ok(SplitSpec { name: name.to_string(), kind, occurrence })
+}
+
+fn trim_ascii(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && (bytes[start] == b' ' || bytes[start] == b'\t' || bytes[start] == b'\r') {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t' || bytes[end - 1] == b'\r') {
+        end -= 1;
+    }
+    &text[start..end]
+}
+
+fn strip_comment(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+            return trim_ascii(&text[..i]);
+        }
+        i += 1;
+    }
+    text
+}
+
+pub fn parse_splits_file(
+    path: &str,
+    text: &str,
+    splits: &mut Vec<SplitSpec>,
+    intervals: &mut Vec<IntervalSpec>,
+) -> Result<(), String> {
+    let lines = split_parts(text, b'\n');
+    let mut i = 0;
+    while i < lines.len() {
+        let line_no = i + 1;
+        let line = strip_comment(trim_ascii(lines[i]));
+        if !line.is_empty() {
+            if line.split_once("=").is_some() {
+                match parse_split(line) {
+                    Ok(s) => splits.push(s),
+                    Err(msg) => return Err(format!("{}:{}: {}", path, line_no, msg)),
+                }
+            } else if line.split_once("..").is_some() {
+                match parse_interval(line) {
+                    Ok(iv) => intervals.push(iv),
+                    Err(msg) => return Err(format!("{}:{}: {}", path, line_no, msg)),
+                }
+            } else {
+                return Err(format!("{}:{}: expected NAME=EVENT or A..B", path, line_no));
+            }
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 pub fn parse_interval(text: &str) -> Result<IntervalSpec, String> {
@@ -275,10 +371,14 @@ fn all_conds_hold(ram: &[u8; 2048], conds: &[Cond]) -> bool {
     true
 }
 
-fn split_instant(spec: &SplitSpec, hit: SplitHit) -> (&'static str, u64, u64) {
+fn split_instant(spec: &SplitSpec, hit: SplitHit) -> (&'static str, u64, u64, u64) {
     match spec.kind {
-        EventKind::Press(_) | EventKind::PressAny(_) => ("start", hit.frame, hit.start_master),
-        EventKind::Ram(_) => ("end", hit.frame + 1, hit.end_master),
+        EventKind::Press(_) | EventKind::PressAny(_) => {
+            ("start", hit.frame, hit.start_master, hit.start_lag)
+        }
+        EventKind::Ram(_) | EventKind::Pc(_) | EventKind::LastInput => {
+            ("end", hit.frame + 1, hit.end_master, hit.end_lag)
+        }
     }
 }
 
@@ -297,44 +397,145 @@ impl SplitTracker {
             hits.push(None);
             i += 1;
         }
-        SplitTracker { specs, prev_true, seen, frame_matched, hits }
+        SplitTracker {
+            specs,
+            prev_true,
+            seen,
+            frame_matched,
+            hits,
+            prev_pads: [0, 0],
+            prev_reset: false,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.specs.is_empty()
     }
 
-    /// Holding all listed buttons on a single controller simultaneously
-    /// for even one executed cycle counts for the whole frame.
-    pub fn on_cycle_input(&mut self, pads: [u8; 2]) {
+    /// True while any `pc=` split has not yet matched; disables the frame fast path.
+    pub fn needs_cycle_fetch(&self) -> bool {
         let mut i = 0;
         while i < self.specs.len() {
-            if !self.frame_matched[i] && self.hits[i].is_none() {
-                self.frame_matched[i] = match self.specs[i].kind {
-                    EventKind::Press(mask) => (pads[0] & mask) == mask,
-                    EventKind::PressAny(mask) => (pads[0] & mask) == mask || (pads[1] & mask) == mask,
-                    EventKind::Ram(_) => false,
-                };
+            if self.hits[i].is_none() {
+                if let EventKind::Pc(_) = self.specs[i].kind {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Holding all listed buttons on a single controller simultaneously
+    /// for even one executed cycle counts for the whole frame. Also records
+    /// whether the effective input (buttons, reset, or power) changed.
+    pub fn on_cycle_input(&mut self, pads: [u8; 2], reset: bool, power: bool) {
+        let changed = power || pads != self.prev_pads || reset != self.prev_reset;
+        if changed {
+            self.prev_pads = pads;
+            self.prev_reset = reset;
+        }
+        let mut i = 0;
+        while i < self.specs.len() {
+            if !self.frame_matched[i] {
+                match self.specs[i].kind {
+                    EventKind::Press(mask) => {
+                        if self.hits[i].is_none() {
+                            self.frame_matched[i] = (pads[0] & mask) == mask;
+                        }
+                    }
+                    EventKind::PressAny(mask) => {
+                        if self.hits[i].is_none() {
+                            self.frame_matched[i] =
+                                (pads[0] & mask) == mask || (pads[1] & mask) == mask;
+                        }
+                    }
+                    EventKind::LastInput => {
+                        if changed {
+                            self.frame_matched[i] = true;
+                        }
+                    }
+                    EventKind::Ram(_) | EventKind::Pc(_) => {}
+                }
             }
             i += 1;
         }
     }
 
-    pub fn on_frame_end(&mut self, frame: u64, start_master: u64, end_master: u64, ram: &[u8; 2048]) {
+    /// Called when the CPU fetches an instruction opcode at `pc`.
+    pub fn on_fetch(&mut self, pc: u16) {
         let mut i = 0;
         while i < self.specs.len() {
-            if self.hits[i].is_none() {
-                let matched = match self.specs[i].kind {
-                    EventKind::Press(_) | EventKind::PressAny(_) => self.frame_matched[i],
-                    EventKind::Ram(ref conds) => all_conds_hold(ram, conds),
-                };
-                if matched && !self.prev_true[i] {
-                    self.seen[i] += 1;
-                    if self.seen[i] == self.specs[i].occurrence {
-                        self.hits[i] = Some(SplitHit { frame, start_master, end_master });
+            if !self.frame_matched[i] && self.hits[i].is_none() {
+                if let EventKind::Pc(target) = self.specs[i].kind {
+                    if pc == target {
+                        self.frame_matched[i] = true;
                     }
                 }
-                self.prev_true[i] = matched;
+            }
+            i += 1;
+        }
+    }
+
+    pub fn on_frame_end(
+        &mut self,
+        frame: u64,
+        start_master: u64,
+        end_master: u64,
+        start_lag: u64,
+        end_lag: u64,
+        ram: &[u8; 2048],
+    ) {
+        let mut i = 0;
+        while i < self.specs.len() {
+            match self.specs[i].kind {
+                EventKind::LastInput => {
+                    if self.frame_matched[i] {
+                        self.hits[i] = Some(SplitHit {
+                            frame,
+                            start_master,
+                            end_master,
+                            start_lag,
+                            end_lag,
+                        });
+                    }
+                }
+                EventKind::Press(_) | EventKind::PressAny(_) | EventKind::Pc(_) => {
+                    if self.hits[i].is_none() {
+                        let matched = self.frame_matched[i];
+                        if matched && !self.prev_true[i] {
+                            self.seen[i] += 1;
+                            if self.seen[i] == self.specs[i].occurrence {
+                                self.hits[i] = Some(SplitHit {
+                                    frame,
+                                    start_master,
+                                    end_master,
+                                    start_lag,
+                                    end_lag,
+                                });
+                            }
+                        }
+                        self.prev_true[i] = matched;
+                    }
+                }
+                EventKind::Ram(ref conds) => {
+                    if self.hits[i].is_none() {
+                        let matched = all_conds_hold(ram, conds);
+                        if matched && !self.prev_true[i] {
+                            self.seen[i] += 1;
+                            if self.seen[i] == self.specs[i].occurrence {
+                                self.hits[i] = Some(SplitHit {
+                                    frame,
+                                    start_master,
+                                    end_master,
+                                    start_lag,
+                                    end_lag,
+                                });
+                            }
+                        }
+                        self.prev_true[i] = matched;
+                    }
+                }
             }
             self.frame_matched[i] = false;
             i += 1;
@@ -364,7 +565,7 @@ impl SplitTracker {
                 Some(h) => h,
                 None => return Err(String::from("ratnes: internal split error\n")),
             };
-            let (at_name, _, event_master) = split_instant(&self.specs[s], hit);
+            let (at_name, _, event_master, _) = split_instant(&self.specs[s], hit);
             let elapsed = movie::time::for_region(event_master, region);
             let formatted = movie::time::format_hms_ms(elapsed);
             out.push_str(&format!(
@@ -408,8 +609,8 @@ impl SplitTracker {
             Some(h) => h,
             None => return Err(format!("ratnes: split '{}' did not occur during the run\n", iv.end_name)),
         };
-        let (s_at, s_boundary, s_master) = split_instant(&self.specs[si], s_hit);
-        let (e_at, e_boundary, e_master) = split_instant(&self.specs[ei], e_hit);
+        let (s_at, s_boundary, s_master, s_lag) = split_instant(&self.specs[si], s_hit);
+        let (e_at, e_boundary, e_master, e_lag) = split_instant(&self.specs[ei], e_hit);
         if e_boundary < s_boundary || e_master < s_master {
             return Err(format!(
                 "ratnes: interval '{}..{}' ends before it starts\n",
@@ -418,10 +619,11 @@ impl SplitTracker {
         }
         let d_frames = e_boundary - s_boundary;
         let d_master = e_master - s_master;
+        let d_lag = e_lag - s_lag;
         let elapsed = movie::time::for_region(d_master, region);
         let formatted = movie::time::format_hms_ms(elapsed);
         Ok(format!(
-            "interval {}..{} from={}:{}@{} to={}:{}@{} frames={} master={} time={} exact={} + {}/{} s\n",
+            "interval {}..{} from={}:{}@{} to={}:{}@{} frames={} master={} time={} exact={} + {}/{} s\ninterval-lag interval={}..{} lag={}\n",
             iv.start_name,
             iv.end_name,
             iv.start_name,
@@ -436,6 +638,9 @@ impl SplitTracker {
             elapsed.seconds,
             elapsed.rem_num,
             elapsed.rem_den,
+            iv.start_name,
+            iv.end_name,
+            d_lag,
         ))
     }
 }

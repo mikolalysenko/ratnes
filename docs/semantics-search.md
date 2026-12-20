@@ -163,6 +163,27 @@ lookup, a frame call using the restored representative and actual pad,
 and a checked destination. The loop invariant keeps those facts true
 after a row's buffer has been released.
 
+### Optional proposal
+
+`guided` and `image::guided` take a sequence of untrusted pad
+bytes in addition to the query. Their postconditions are the same
+as for `solve` and `from_image`. The proposal does not occur in
+`Checked`, `Executed`, `Answer` or `Session`. It can direct the
+producer to record a particular final row first, after the normal
+construction of all earlier rows. The last transition is still
+recorded in its own column. The speculative frame that led to this
+choice is never used by the checker.
+
+For a reported win with `k` moves the checker needs a walk to a
+hit and complete rows at depths strictly below `k - 1`. That
+covers every sequence shorter than `k`. Other parents at depth
+`k - 1` may have no columns. The verifier reads them, releases
+their representatives and checks the complete recorded graph
+exactly as in blind search. Changing the order of discovery in
+an *earlier* layer could invalidate the verifier's slot numbering,
+so a failed probe changes no graph or slot and falls back to the
+ordinary order.
+
 ## From executed frames to the console model
 
 [`ConsoleSound`](../crates/exact/specs/Interface.antt) quantifies over

@@ -1895,7 +1895,12 @@ class LiftCheckTests(unittest.TestCase):
             0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
         ]))
         self.assertNotEqual(run_liftcheck(rom_v05, make_nmi_loop_cert(1, [(0x0013, 0xAA, 0xFF)], wait_for_start=True, init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
-        self.assertAccepted(run_liftcheck(rom_v05, pack_cert(0, [(0x0013, 0xAA, 0xFF)], [all_states_member()], init_member=0, all_states_idx=0, wait_for_start=True)), 0)
+        res_v05_0 = run_liftcheck(rom_v05, pack_cert(0, [(0x0013, 0xAA, 0xFF)], [all_states_member()], init_member=0, all_states_idx=0, wait_for_start=True))
+        self.assertEqual(res_v05_0.returncode, 0, res_v05_0.stderr)
+        line_v05_0 = res_v05_0.stdout.strip()
+        self.assertTrue(line_v05_0.startswith("vacuous 0 "), f"expected 'vacuous 0 ...', got {line_v05_0!r}")
+        for key in ("clock=", "flags=", "goals=", "prg_len=", "prg_sha256="):
+            self.assertIn(key, line_v05_0)
 
         # vsa_repro06 (edge case: RMW LSR $2000 dummy write):
         #   T=2 (from-start) REJECTED; largest accepted bound T=1 (from-start) ACCEPTED!

@@ -18,40 +18,42 @@ hardware behaviour; they are listed separately below each hardware result.
 | 1 | `crates/nes/src/clock.rt` | NTSC `write_at` | `7` | None cited (Mesen model) | `6`: pass | `8`: fail (5 HW; 5 synth) | **pinned one way** (≤ 7) |
 | 1 | `crates/nes/src/clock.rt` | NTSC `lines_at` | `11` | `https://www.nesdev.org/wiki/CPU_interrupts` | `10`: pass | `12`: fail (13 HW; 4 synth) | **pinned one way** (≤ 11) |
 | 2 | `crates/ppu/src/lib.rt` | `MASK_RENDER_DELAY_DOTS` | `2` | `https://www.nesdev.org/wiki/PPU_registers#PPUMASK` | `1`: fail (2 HW; 1 synth) | `3`: pass HW (1 synth) | **pinned one way** (≥ 2) |
-| 2 | `crates/ppu/src/lib.rt` | `V_COPY_DELAY_DOTS` | `3` | `https://www.nesdev.org/wiki/PPU_scrolling#Register_controls` | `2`: fail (1 HW; 2 synth) | `4`: tied by proof | **pinned one way / tied by proof** |
+| 2 | `crates/ppu/src/lib.rt` | `V_COPY_DELAY_DOTS` | `3` | `https://www.nesdev.org/wiki/PPU_scrolling#Register_controls` | `2`: fail (1 HW; 2 synth) | `4`: pass HW (1 synth; proof-blocked in checked build) | **pinned one way** (≥ 3) |
 | 2 | `crates/ppu/src/lib.rt` | `sprite0_hit` pipeline delay | `1` dot | `https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS` | `0`: fail (1 HW; 2 synth) | `2`: fail (3 HW; 3 synth) | **pinned** |
 | 2 | `crates/ppu/src/sprites.rt` | `sprite_overflow` pipeline delay | `1` dot | `https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS`, `PPU_sprite_evaluation` | `0`: fail (1 HW) | `2`: fail (1 HW) | **pinned** |
 | 2 | `crates/ppu/src/lib.rt` | `DEFAULT_LATCH_DECAY_DOTS` | `3_221_590` | `https://www.nesdev.org/wiki/PPU_registers` (`registers.rt`) | `3_221_589`: pass | `3_221_591`: pass | **not pinned** |
-| 2 | `crates/ppu/src/lib.rt` | `PPUDATA_READ_COOLDOWN_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_registers#PPUDATA` | `5`: pass | `7`: tied by proof | **not pinned / tied by proof** |
+| 2 | `crates/ppu/src/lib.rt` | `PPUDATA_READ_COOLDOWN_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_registers#PPUDATA` | `5`: pass, `4`: pass, `3`: fail (1 HW; 1 synth) | `7`: fail (3 HW; proof-blocked in checked build) | **pinned to range** (4..=6) |
 | 2 | `crates/ppu/src/lib.rt` | `out_pipe` video output pipeline | `2` dots | `https://www.nesdev.org/wiki/PPU_rendering` | `1`: fail (1 HW; 2 synth) | `3`: fail (1 HW; 2 synth) | **pinned** |
 | 3 | `crates/ppu/src/lib.rt` | VBL flag set dot | `1` | `https://www.nesdev.org/wiki/PPU_frame_timing` | `0`: fail (9 HW; 3 synth) | `2`: fail (21 HW; 12 synth) | **pinned** |
 | 3 | `crates/ppu/src/lib.rt` | VBL flag set scanline | `241` | `https://www.nesdev.org/wiki/PPU_frame_timing` | `240`: fail (40 HW; 22 synth) | `242`: fail (40 HW; 15 synth) | **pinned** |
 | 3 | `crates/ppu/src/lib.rt` | VBL flag clear dot | `1` | `https://www.nesdev.org/wiki/PPU_frame_timing` | `0`: fail (8 HW; 3 synth) | `2`: fail (7 HW; 3 synth) | **pinned** |
 | 3 | `crates/ppu/src/lib.rt` | VBL flag clear scanline | `261` | `https://www.nesdev.org/wiki/PPU_frame_timing` | `260`: fail (9 HW; 3 synth) | `0` (wrap): fail (10 HW; 3 synth) | **pinned** |
 | 3 | `crates/ppu/src/lib.rt` | `odd_skip_latched` dot | `338` | `https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames` | `337`: fail (2 HW; 1 synth) | `339`: fail (2 HW; 2 synth) | **pinned** |
-| 3 | `crates/ppu/src/timing.rt` | `skip_last_dot` (`dots_per_line - 2`) | `339` | `https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames` | `338`: tied by proof | `340`: fail (12 HW; 4 synth) | **pinned one way / tied by proof** |
-| 3 | `crates/ppu/src/lib.rt` | `copy_horizontal` dot | `257` | `https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline` | `256`: fail (1 HW; 1 synth) | `258`: pass | **pinned one way** (≥ 257) |
+| 3 | `crates/ppu/src/timing.rt` | `skip_last_dot` (`dots_per_line - 2`) | `339` | `https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames` | `338`: fail (4 HW; 2 synth; proof-blocked in checked build) | `340`: fail (12 HW; 4 synth) | **pinned** |
+| 3 | `crates/ppu/src/lib.rt` | `copy_horizontal` dot (visible) | `257` | `https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline` | `256`: fail (2 HW; 1 synth) | `258`: pass HW (1 new synth) | **pinned one way** (≥ 257) |
+| 3 | `crates/ppu/src/lib.rt` | `copy_horizontal` dot (pre-render) | `257` | `https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline` | `256`: fail (1 HW; 1 synth) | `258`: pass HW (1 new synth) | **pinned one way** (≥ 257) |
 | 3 | `crates/ppu/src/lib.rt` | `copy_vertical` start dot | `280` | `https://www.nesdev.org/wiki/PPU_scrolling#During_dots_280_to_304_of_the_pre-render_scanline` | `279`: pass | `281`: pass | **not pinned** |
 | 3 | `crates/ppu/src/lib.rt` | `copy_vertical` end dot | `304` | `https://www.nesdev.org/wiki/PPU_scrolling#During_dots_280_to_304_of_the_pre-render_scanline` | `303`: pass | `305`: pass | **not pinned** |
 | 3 | `crates/ppu/src/lib.rt` | Sprite clear/eval boundary | `64` | `https://www.nesdev.org/wiki/PPU_sprite_evaluation` | `63`: fail (39 HW; 17 synth) | `65`: fail (39 HW; 17 synth) | **pinned** |
 | 4 | `crates/nes/src/dma.rt` | Abort activates pending OAM branch | enabled | `https://www.nesdev.org/wiki/DMA` | disabled: pass | — | **not pinned** |
-| 4 | `crates/nes/src/dma.rt` | `start_dmc_load` odd-cycle delay | `3` | `https://www.nesdev.org/wiki/DMA` | `2`: fail (3 HW) | `4`: pass | **pinned one way** (≥ 3) |
-| 5 | `crates/apu/src/length.rt` | `halt_pending` 1-cycle delay | `1` cycle | `https://www.nesdev.org/wiki/APU_Length_Counter` | `0` (immediate): fail (1 HW) | not run | **pinned one way** (≥ 1) |
+| 4 | `crates/nes/src/dma.rt` | `start_dmc_load` odd-cycle (get) delay | `3` | `https://www.nesdev.org/wiki/DMA` | `2`: fail (3 HW) | `4`: pass | **pinned one way** (≥ 3) |
+| 4 | `crates/nes/src/dma.rt` | `start_dmc_load` even-cycle (put) delay | `2` | `https://www.nesdev.org/wiki/DMA` | `1`: fail (1 HW; 1 synth) | `3`: pass | **pinned one way** (≥ 2) |
+| 5 | `crates/apu/src/length.rt` | `halt_pending` 1-cycle delay | `1` cycle | `https://www.nesdev.org/wiki/APU_Length_Counter` | `0` (immediate): fail (1 HW) | `2` cycles: fail (2 HW) | **pinned** |
 | 5 | `crates/apu/src/length.rt` | `flush_pending` `prev_counter == 0` guard | enabled | `https://www.nesdev.org/wiki/APU_Length_Counter` | removed: fail (1 HW; 1 synth) | — | **pinned** (behaviour) |
-| 5 | `crates/apu/src/frame.rt` | `$4017` write delay (`odd_cycle ? 4 : 3`) | `3`/`4` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `2`/`3`: fail (17 HW; 11 synth) | `4`/`5`: tied by proof | **pinned one way / tied by proof** |
+| 5 | `crates/apu/src/frame.rt` | `$4017` write delay (`odd_cycle ? 4 : 3`) | `3`/`4` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `2`/`3`: fail (17 HW; 11 synth) | `4`/`5`: fail (12 HW; 7 synth; proof-blocked in checked build) | **pinned** |
 | 5 | `crates/apu/src/frame.rt` | NTSC frame counter step 1 | `7457` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `7456`: pass HW (1 synth) | `7458`: pass HW (1 synth) | **not pinned** |
 | PAL | `crates/apu/src/frame.rt` | PAL frame counter step 1 | `8313` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `8312`: pass HW (1 synth) | `8314`: pass HW (1 synth) | **not pinned** |
 | PAL | `crates/apu/src/frame.rt` | PAL frame counter step 2 | `16627` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `16626`: fail (4 HW; 1 synth) | `16628`: fail (4 HW; 1 synth) | **pinned** |
 | PAL | `crates/apu/src/frame.rt` | PAL frame counter step 3 | `24939` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `24938`: pass HW (1 synth) | `24940`: pass HW (1 synth) | **not pinned** |
-| PAL | `crates/apu/src/frame.rt` | PAL frame counter IRQ set 1 | `33252` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `33251`: fail (6 HW; 1 synth) | collides with `33253` | **pinned one way** (≥ 33252) |
-| PAL | `crates/apu/src/frame.rt` | PAL 5-step half-frame | `41565` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `41564`: fail (1 HW; 1 synth) | collides with `41566` | **pinned one way** (≥ 41565) |
+| PAL | `crates/apu/src/frame.rt` | PAL frame counter IRQ set 1 | `33252` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `33251`: fail (6 HW; 1 synth) | `33253` (arm removed): fail (7 HW; 1 synth) | **pinned** |
+| PAL | `crates/apu/src/frame.rt` | PAL 5-step half-frame | `41565` | `https://www.nesdev.org/wiki/APU_Frame_Counter` | `41564`: fail (1 HW; 1 synth) | `41566` (tick moved): fail (1 HW; 1 synth) | **pinned** |
 | PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[0]` | `4` | `https://www.nesdev.org/wiki/APU_Noise` | `3`: pass | `5`: pass | **not pinned** |
 | PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[8]` | `188` | `https://www.nesdev.org/wiki/APU_Noise` | `187`: pass | `189`: pass | **not pinned** |
 | PAL | `crates/apu/src/noise.rt` | `NOISE_PERIOD_PAL[15]` | `3778` | `https://www.nesdev.org/wiki/APU_Noise` | `3777`: pass | `3779`: pass | **not pinned** |
 | PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[0]` | `398` | `https://www.nesdev.org/wiki/APU_DMC` | `397`: pass | `399`: pass | **not pinned** |
 | PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[8]` | `176` | `https://www.nesdev.org/wiki/APU_DMC` | `175`: pass | `177`: pass | **not pinned** |
 | PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[15]` | `50` | `https://www.nesdev.org/wiki/APU_DMC` | `49`: pass HW (1 synth) | `51`: pass HW (1 synth) | **not pinned** |
-| 6 | `crates/ppu/src/lib.rt` | `PPUDATA_READ_DELAY_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_rendering` | `5`: pass HW (1 synth) | `7`: tied by proof | **not pinned / tied by proof** |
+| 6 | `crates/ppu/src/lib.rt` | `PPUDATA_READ_DELAY_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_rendering` | `5`: pass HW (1 synth) | `7`: fail (2 HW; 1 synth; proof-blocked in checked build) | **pinned one way** (≤ 6) |
 | 6 | `crates/nes/src/lib.rt` | `ane_magic` | `0xEE` | `https://www.nesdev.org/wiki/CPU_unofficial_opcodes` | `0xED`: pass | `0xEF`: pass | **not pinned** |
 | 6 | `crates/cart/src/board/axrom.rt` | `Axrom::new` submapper 0 `bus_conflicts` | `false` (`== 2`) | `https://www.nesdev.org/wiki/AxROM` | flipped (`!= 1`): pass HW (1 synth) | — | **not pinned** |
 | 6 | `crates/cart/src/board/cnrom.rt` | `Cnrom::new` submapper 0 `bus_conflicts` | `true` (`!= 1`) | `https://www.nesdev.org/wiki/CNROM` | flipped (`== 2`): pass HW (1 synth) | — | **not pinned** |
@@ -176,30 +178,83 @@ direction(s) to check whether SMB still reaches the ending:
 - Temporary multi-line edits for 2-dot sprite flag pipelines (`sprite0_hit_pending`, `sprite_overflow_pending`) and 3-dot `out_pipe` also updated `crates/ppu/src/state.rt` and were restored byte-for-byte.
 - `run_02_read_at_6.log` hit a transient GitHub API 403 during polling; run `50551729400` was checked directly and returned `completed success`.
 
-## `crates/` comment changes
+## Unproved batched mutation pass (gpin)
 
-No `crates/` files were edited in this branch; recommended updates for maintainers:
+Follow-up mutations run unproved on the shared builder (`tools/builder.sh`, `dev`/`fast` and `*check`
+tools) to resolve previously proof-blocked directions, unrun `UNPINNED` sites, additional DMA delays,
+PAL clock/PPU settings, and CPU interrupt-polling/hijacking/RDY behaviour (issue #17).
 
-- **Remove `UNPINNED` (pinned both ways):** none of the `UNPINNED` constants tested so far are pinned both ways.
-  - Note: `crates/apu/src/length.rt` (`halt_pending` at line 24, `flush_pending` at line 96) now have hardware test coverage (`10.len_halt_timing.nes` fails without the `halt_pending` delay; `11.len_reload_timing.nes` fails without the `prev_counter == 0` guard).
-- **Add `UNPINNED` (not pinned or pinned one way, currently lacking `UNPINNED`):**
-  - `crates/ppu/src/lib.rt`: `PPUDATA_READ_COOLDOWN_DOTS` (currently says "Pinned by `dmc_dma_during_read4/double_2007_read.nes`", but `5` passes all tests and `7` is only tied by proof).
-  - `crates/ppu/src/lib.rt`: `copy_horizontal` dot `257` (`258` passes).
-  - `crates/ppu/src/lib.rt`: `copy_vertical` dots `280–304` (`279`, `281`, `303`, `305` all pass).
-  - `crates/ppu/src/timing.rt`: `skip_last_dot` `339` (`338` is only tied by proof).
-  - `crates/nes/src/dma.rt`: `start_dmc_load` odd-cycle delay `3` (`4` passes).
-  - `crates/apu/src/frame.rt`: `$4017` write delay `3`/`4` (`4`/`5` is only tied by proof).
-  - `crates/apu/src/frame.rt`: NTSC frame counter step 1 `7457` (`7456` and `7458` pass all hardware tests).
-  - `crates/apu/src/frame.rt`: PAL frame counter step 1 `8313` (`8312` and `8314` pass all hardware tests).
-  - `crates/apu/src/frame.rt`: PAL frame counter step 3 `24939` (`24938` and `24940` pass all hardware tests).
-  - `crates/apu/src/frame.rt`: PAL frame counter IRQ set 1 `33252` (pinned one way, ≥ 33252; `33253` collides with the next arm).
-  - `crates/apu/src/frame.rt`: PAL 5-step half-frame `41565` (pinned one way, ≥ 41565; `41566` collides with the next arm).
-  - `crates/apu/src/noise.rt`: `NOISE_PERIOD_PAL` entries `[0]` (`4`), `[8]` (`188`), and `[15]` (`3778`) (`±1` all pass every proof and test; `test_noise_period_tables_ntsc_and_pal` only checks indices 2 and 9).
-  - `crates/apu/src/dmc.rt`: `DMC_RATE_PAL` entries `[0]` (`398`), `[8]` (`176`), and `[15]` (`50`) (`±1` all pass every hardware test; only index 15 is checked by synthetic `test_short_sample_playback_and_rate_tables`).
+### Additional constants and behaviours tested
+
+| Area | File / location | Constant / behaviour | Value | One lower / alt A | One higher / alt B | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| APU | `crates/apu/src/frame.rt` | `FrameCounter::reset` delay (`odd_cycle ? 4 : 3`) | `3`/`4` | `2`/`3`: pass HW & existing synth | `4`/`5`: pass HW & existing synth | **not pinned on HW** (new synth `test_pin_apu.py`) |
+| DMA | `crates/nes/src/dma.rt` | `start_dmc_enable_delay` (`odd_cycle ? 3 : 2`) | `3`/`2` | `2`/`1`: fail (1 AC: `Delta Modulation Channel` `fail L`) | `4`/`3`: pass | **pinned one way** (≥ 3/2) |
+| DMA | `crates/nes/src/dma.rt` | `start_dmc_disable` (`odd_cycle ? 3 : 2`) | `3`/`2` | `2`/`1`: fail (1 AC: `Explicit DMA Abort` `fail 2`) | `4`/`3`: fail (1 AC: `Explicit DMA Abort` `fail 2`) | **pinned** |
+| DMA | `crates/nes/src/dma.rt` | `finish_dmc_read` `dmc_after_load` | `3` | `2`: fail (1 AC: `Implicit DMA Abort` `fail 2`; 2 synth) | `4`: fail (1 AC: `Implicit DMA Abort` `fail 2`; 2 synth) | **pinned** |
+| PAL | `crates/nes/src/clock.rt` | PAL `read_at` | `7` | `6`: pass `pal_apu_tests` | `8`: pass `pal_apu_tests` | **not pinned** |
+| PAL | `crates/nes/src/clock.rt` | PAL `write_at` | `9` | `8`: pass `pal_apu_tests` | `10`: pass `pal_apu_tests` | **not pinned** |
+| PAL | `crates/nes/src/clock.rt` | PAL `lines_at` | `15` | `14`: pass `pal_apu_tests` | `16`: pass `pal_apu_tests` | **not pinned** |
+| PAL | `crates/ppu/src/timing.rt` | PAL `lines_per_frame` / `pre_render_line` | `312` / `311` | `311` / `310`: pass `pal_apu_tests` (2 synth fail) | `313` / `312`: pass `pal_apu_tests` (1 synth fail) | **not pinned on HW** |
+| PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh dot parity `(dot & 1) == 0` | even | odd: pass `test_ppu_regions.py` | — | **not pinned** |
+| PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh excludes dot 0 (`dot >= 1`) | `dot >= 1` | `dot >= 0`: fail `test_ppu_regions.py` | — | **not pinned on HW** |
+| PAL/Dendy | `crates/ppu/src/registers.rt` | `$2002` VBL/NMI suppression width (`dot == 2 \|\| 3`) | 3 dots | `dot == 2` only: fail `test_ppu_regions.py` (2) | — | **not pinned on HW** |
+| PPU | `crates/ppu/src/timing.rt` | `warming_up = false` placement | `finish_frame` | pre-render dot 1 (before rendering check): pass all tested HW & synth | — | **not pinned** |
+| CPU (#17) | `crates/cpu/src/modes.rt` | RTI restores `P` before polling on cycle 6 | enabled | delayed after `poll`: fail (`cpu_interrupts`, `1-cli_latency` `fail 0A`) | — | **pinned** |
+| CPU (#17) | `crates/cpu/src/modes.rt` | PLP polls before restoring `P` (1-instr delay) | enabled | polled after `P`: fail (`cpu_interrupts`, `1-cli_latency` `fail 07`) | — | **pinned** |
+| CPU (#17) | `crates/cpu/src/modes.rt` | Branch step 2 does not poll | enabled | `poll` added on step 2: fail (`5-branch_delays_irq` `fail 01`) | — | **pinned** |
+| CPU (#17) | `crates/cpu/src/modes.rt` | Branch step 3 (page cross) calls `poll_or` | enabled | `poll_or` removed: fail (`5-branch_delays_irq` `fail 01`) | — | **pinned** |
+| CPU (#17) | `crates/cpu/src/interrupts.rt` | Interrupt hijacking check at step 3 | step 3 | disabled / step 2 / step 4: all fail (`2-nmi_and_brk`, `3-nmi_and_irq`) | — | **pinned** |
+| CPU (#17) | `crates/cpu/src/lib.rt` | RDY ignored on write cycles (`!self.pins().write`) | enabled | RDY halts writes: pass `4-irq_and_dma`, `sprdma_and_dmc_dma`, `dma_2007_write`, AccuracyCoin | — | **not pinned** (synth `test_cpu.py::test_sync_and_rdy_drop`) |
+
+### Detailed failures from the unproved pass
+
+- **`apu_halt_pending_d2`** (`crates/apu/src/length.rt`, 2-cycle delay): onscreen: `blargg_apu_2005.07.30/10.len_halt_timing.nes` (`fail $02`), `pal_apu_tests/10.len_halt_timing.nes` (`FAILED: #2`).
+- **`apu_frame_write_4_5`** (`crates/apu/src/frame.rt`, `odd_cycle ? 5 : 4`): blargg (4): `apu_test/rom_singles/4-jitter.nes` (`fail 05`), `5-len_timing.nes` (`fail 03`), `6-irq_flag_timing.nes` (`fail 03`), `cpu_interrupts_v2/rom_singles/3-nmi_and_irq.nes` (`fail 01`); onscreen (8): `blargg_apu_2005.07.30/04.clock_jitter.nes` (`fail $05`), `05.len_timing_mode0.nes` (`fail $03`), `06.len_timing_mode1.nes` (`fail $03`), `07.irq_flag_timing.nes` (`fail $03`), `08.irq_timing.nes` (`fail $03`), `10.len_halt_timing.nes` (`fail $03`), `pal_apu_tests/04.clock_jitter.nes` (`FAILED: #3`), `05.len_timing_mode0.nes` (`FAILED: #3`); synthetic (7): `test_apu.py::FrameCounterTests`.
+- **`apu_pal_33252_to_33253`** (`crates/apu/src/frame.rt`, arm `33252` removed): onscreen (7): `pal_apu_tests/04.clock_jitter.nes` (`FAILED: #3`), `05.len_timing_mode0.nes` (`FAILED: #5`), `06.len_timing_mode1.nes` (`FAILED: #5`), `07.irq_flag_timing.nes` (`FAILED: #3`), `08.irq_timing.nes` (`FAILED: #3`), `10.len_halt_timing.nes` (`FAILED: #5`), `11.len_reload_timing.nes` (`FAILED: #3`); synthetic: `test_pal_4step_exact_timings`.
+- **`apu_pal_41565_to_41566`** (`crates/apu/src/frame.rt`, tick moved to `41566`): onscreen: `pal_apu_tests/06.len_timing_mode1.nes` (`FAILED: #5`); synthetic: `test_pal_5step_exact_timings`.
+- **`ppu_skip_last_dot_338`** (`crates/ppu/src/timing.rt`, `dots_per_line - 3`): blargg: `ppu_vbl_nmi/rom_singles/09-even_odd_frames.nes` (`fail 03`), `10-even_odd_timing.nes` (`fail 02`); onscreen: `vbl_nmi_timing/1.frame_basics.nes` (`FAILED: #.4`), `3.even_odd_frames.nes` (`FAILED #3`); synthetic (2): `test_odd_frame_skip_latched_at_dot_338`, `test_odd_frame_skip_when_rendering_on`.
+- **`ppu_read_delay_7`** (`crates/ppu/src/lib.rt`, `PPUDATA_READ_DELAY_DOTS = 7`): AccuracyCoin (2): `Advanced Background Evaluation / ALE + Read` (`fail 2`), `PPU Misc. / $2007 Stress Test` (`fail 2`); synthetic: `test_ale_read_conflict_fills_buffer_and_holds_latch`.
+- **`ppu_read_cooldown_3` / `7`** (`crates/ppu/src/lib.rt`, `PPUDATA_READ_COOLDOWN_DOTS`): at `3`: onscreen `dmc_dma_during_read4/double_2007_read.nes` (`22 33 44 55 66 | 33 44 55 66 77`), synthetic `test_ppudata_back_to_back_read_cooldown`; at `7`: AccuracyCoin (3): `DMA + $2007 Read` (`fail 3`), `DMA + $2007 Write` (`fail 1`), `APU Register Activation` (`fail 1`). At `4`: passes all tested HW and synthetic tests.
+- **`ppu_copy_horiz_vis_256` / `pre_256`** (`crates/ppu/src/lib.rt`): visible `256` fails `sprite_hit_tests_2005.10.05/10.timing_order.nes` (`FAILED #3`), AccuracyCoin `$2007 Stress Test` (`fail 2`), and `test_scrolled_background_crossing_nametables`. Pre-render `256` fails AccuracyCoin `Advanced Sprite Evaluation / Sprites On Scanline 0` (`fail 2`) and `test_scrolled_background_crossing_nametables`. Both `258` pass all tested HW tests (including AccuracyCoin).
+- **`dma_load_put_1`** (`crates/nes/src/dma.rt`): AccuracyCoin `Implicit DMA Abort` (`fail 2`); synthetic `test_implicit_stop_abort_dropped_on_write_cycle`. `dma_load_put_3` passes all tested HW (including AccuracyCoin) and synthetic tests.
+- **`dma_enable_delay_1_2`**, **`dma_disable_delay_1_2` / `4_3`**, **`dma_after_load_2` / `4`** (`crates/nes/src/dma.rt`): see table above.
+
+### New synthetic pin tests (`tests/test_pin_*.py`)
+
+- `tests/test_pin_apu.py`:
+  - `PalTablePinTests::test_noise_period_table_pal_all_16` (all 16 `NOISE_PERIOD_PAL` entries vs `https://www.nesdev.org/wiki/APU_Noise`). Source check confirmed no file in `pal_apu_tests/source` touches `$400E`.
+  - `PalTablePinTests::test_dmc_rate_table_pal_all_16` (all 16 `DMC_RATE_PAL` entries vs `https://www.nesdev.org/wiki/APU_DMC`). Source check confirmed only `prefix_apu.a` mentions `$4010`.
+  - `FrameCounterResetDelayPinTests::test_frame_counter_reset_delay_both_parities` (`3` even / `4` odd after reset vs `https://www.nesdev.org/wiki/APU_Frame_Counter`).
+- `tests/test_pin_ppu.py`:
+  - `ScrollCopyPinTests::test_copy_horizontal_visible_at_dot_257` and `test_copy_horizontal_prerender_at_dot_257` (exact dot `257`, not `256` or `258`).
+  - `ScrollCopyPinTests::test_copy_vertical_prerender_dots_280_to_304` (exact boundaries `279`, `280`, `304`, `305`).
+
+## `crates/` comment changes applied
+
+Removed `UNPINNED` (now pinned both ways by hardware tests):
+- `crates/apu/src/length.rt`: `halt_pending` 1-cycle delay (`10.len_halt_timing.nes` both ways, plus `pal_apu_tests/10.len_halt_timing.nes`).
+- `crates/apu/src/length.rt`: `flush_pending` `prev_counter == 0` guard (`11.len_reload_timing.nes`).
+- `crates/apu/src/frame.rt`: `$4017` write delay `odd_cycle ? 4 : 3` (`apu_test`, `blargg_apu_2005.07.30`, `pal_apu_tests`, `cpu_interrupts_v2`).
+- `crates/apu/src/frame.rt`: PAL frame counter `33252` (`pal_apu_tests/04-08, 10-11`).
+- `crates/apu/src/frame.rt`: PAL frame counter `41565` (`pal_apu_tests/06.len_timing_mode1.nes`).
+- `crates/ppu/src/timing.rt`: `skip_last_dot` `dots_per_line - 2` (`ppu_vbl_nmi/09-10`, `vbl_nmi_timing/1,3`, plus 12 HW tests at `340`).
+
+Kept `UNPINNED` (with updated evidence and synthetic test citations where NESdev specifies the value):
+- Hardware-variable / analog parameters: `ane_magic`, `DEFAULT_LATCH_DECAY_DOTS`, `MASK_RENDER_DELAY_DOTS`, `PPUDATA_READ_DELAY_DOTS` (range `≤ 6`), `PPUDATA_READ_COOLDOWN_DOTS` (range `4..=6`), `Mmc1::control`, `Mmc1::prg_ram_enabled`.
+- What would pin the remaining `UNPINNED` constants on hardware:
+  - `crates/nes/src/clock.rt` (NTSC `read_at`, `write_at`, `lines_at`; PAL/Dendy offsets): sub-dot PPU/CPU race test ROMs run across all four power-on alignments (`0..3`), plus PAL and Dendy PPU/NMI timing ROMs.
+  - `crates/apu/src/noise.rt`, `crates/apu/src/dmc.rt`: a PAL hardware test ROM that times `$400E` LFSR shifts and `$4010` DMC sample-completion periods.
+  - `crates/apu/src/frame.rt` (`reset` delay, NTSC `7457`, PAL `8313`/`24939`): a hardware ROM measuring envelope/linear-counter quarter-frame transitions directly on those exact cycles (and immediately after `/RST` in 5-step mode).
+  - `crates/cart/src/board/{uxrom,axrom,cnrom}.rt`: NES 2.0 submapper-0 test ROMs writing conflicting values to `$8000-$FFFF`.
+  - `crates/nes/src/dma.rt` (`start_dmc_load` upper bounds, abort activating pending OAM): a test ROM timing a 1-cycle implicit DMC abort that lands on the same PUT cycle as a pending `$4014` OAM DMA write, and verifying exact load DMA halt cycle parity on hardware.
+  - `crates/ppu/src/lib.rt` (`V_COPY_DELAY_DOTS = 4`, `copy_horizontal = 258`, `copy_vertical` `280..=304`): a hardware ROM reading/observing `v` on the exact boundary dots (`257`/`258`, `279`/`280`, `304`/`305`, and 4 dots after `$2006` write 2).
+  - `crates/ppu/src/lib.rt:399`, `crates/ppu/src/registers.rt:148,211,238`, `crates/ppu/src/timing.rt:36,61,63,77,79`: PAL 2C07 and Dendy UA6538 hardware PPU test ROMs covering forced OAM refresh parity/dot-340 edge, `$2004` reads/writes on lines `265..=310`, `$2002` VBL/NMI suppression window width, and frame geometry.
+  - `crates/ppu/src/timing.rt:226` (`warming_up = false`): a hardware test ROM writing `$2000`/`$2001`/`$2005`/`$2006` during scanline 261 of frame 0 right after power-on/reset.
 
 ## Not yet run
 
-- PAL and Dendy rows of `crates/ppu/src/timing.rt`, `crates/ppu/specs/Timing.antt`, and `crates/nes/src/clock.rt`: not run, pending #28.
-- PAL frame counter steps `33253`, `33254`, and `41566` in `crates/apu/src/frame.rt`: upper/lower mutations collide with adjacent match arms or `FrameCounter::cycle_bound`.
-- Remaining PAL APU table entries (`NOISE_PERIOD_PAL` and `DMC_RATE_PAL` other than first `[0]`, middle `[8]`, and last `[15]`).
-- NTSC frame counter steps other than step 1 (`7457`), remaining `crates/nes/src/dma.rt` delays (`enable_delay`, `disable_delay`, `after_load`), CPU interrupt polling constants, and `halt_pending` delay > 1 cycle in `crates/apu/src/length.rt`.
+- Remaining NTSC frame counter steps (`14913`, `22371`, `29828`, `29829`, `29830`, `37281`, `37282`) and PAL steps `33253`, `33254`, `41566`.
+- Dendy rows of `crates/ppu/src/timing.rt` and `crates/nes/src/clock.rt` (no Dendy test ROM in suite; #28).
+- Full `nes-test-roms` suite on the `ppu_warmup_prerender` mutant (only `AccuracyCoin`, `ppu_vbl_nmi/01-03`, `vbl_nmi_timing/1`, and `blargg_ppu_tests_2005.09.15b` were run).
+- `test_cpu.py::test_sync_and_rdy_drop` on the `cpu_rdy_halts_writes` mutant (requires Rattle test compiler).

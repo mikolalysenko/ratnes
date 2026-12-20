@@ -1,0 +1,395 @@
+-- Formal specification of RLFT v2 affine member potentials, watched-word
+-- symbolic overlay (`WordTrack`), and v2 certificate soundness (Theorem R3
+-- with the exact same `GameBoundSafe` and `DmcSilentBound` conclusions as v1).
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Ops use flag_c, flag_z
+from Rattle.lift.specs.Cert use
+    CertStructOk, CostInBound, InputLeavesOk, IsAllStatesMember, MemberMatches,
+    MemberStateMatches, NodeMatches, StateInAbs, goal_holds_spec, next_started,
+    tb_in, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, LEvent, LState, LStep, Pads, StepInstr,
+    StepIrq, StepNmi, l_power_on
+from Rattle.lift.specs.Safety use DmcSilentAt, SafeAt, safe_instr
+from Rattle.lift.types use
+    abs-AbsState as RtAbsState,
+    abs-CostBound as RtCostBound,
+    abs-ExecNode as RtExecNode,
+    abs_step-InputLeaf as RtInputLeaf,
+    cert-CertError as RtCertError,
+    cert-Certificate as RtCert,
+    cert-MemberRec as RtMemberRec,
+    pot-ExecNodeV2 as RtExecNodeV2,
+    pot-PotRec as RtPotRec,
+    pot-StepOutV2 as RtStepOutV2,
+    pot-WordTrack as RtWordTrack
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Result, [], cond, eqb, false, leb, length, ltb, not, true,
+    ⊤, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+from native.List use get_elem?, get_or
+from std.Option use none, some
+
+-- ============================================================================
+-- Watched 8-bit / 16-bit RAM word and affine potential evaluation
+-- ============================================================================
+
+abbrev pub word_val : List ℕ → ℕ → ℕ → ℕ
+word_val ram w_lo w_hi =
+  cond (eqb w_hi 65535)
+    (get_or ram w_lo 0)
+    (get_or ram w_lo 0 + get_or ram w_hi 0 * 256)
+
+abbrev pub word_max : ℕ → ℕ
+word_max w_hi = cond (eqb w_hi 65535) 255 65535
+
+abbrev pub PotValid : RtPotRec → Type 0
+PotValid p =
+  ((p.pot_dir ≡ 0)
+   × (p.pot_div ≡ 0) × (p.w_lo ≡ 0) × (p.w_hi ≡ 0)
+   × (p.w_min ≡ 0) × (p.w_max ≡ 0) × (p.pot_limit ≡ 0))
+  ⊎ (((p.pot_dir ≡ 1) ⊎ (p.pot_dir ≡ 2))
+     × (0 < p.pot_div)
+     × (p.w_lo < 2048)
+     × ((p.w_hi ≡ 65535) ⊎ ((p.w_hi < 2048) × (p.w_hi ≢ p.w_lo)))
+     × (p.w_min ≤ p.w_max)
+     × (p.w_max ≤ word_max p.w_hi))
+
+abbrev pub pot_eval_spec : ℕ → RtPotRec → ℕ → ℕ
+pot_eval_spec base_h p w =
+  cond (eqb p.pot_dir 1)
+    (base_h + (p.pot_limit - w) / p.pot_div)
+    (cond (eqb p.pot_dir 2)
+      (base_h + (w - p.pot_limit) / p.pot_div)
+      base_h)
+
+abbrev pub member_pot_spec : RtMemberRec → RtPotRec → List ℕ → ℕ
+member_pot_spec m p ram = pot_eval_spec m.h p (word_val ram p.w_lo p.w_hi)
+
+abbrev pub pot_ram_in_range : RtPotRec → List ℕ → Type 0
+pot_ram_in_range p ram =
+  p.pot_dir ≢ 0 → (p.w_min ≤ word_val ram p.w_lo p.w_hi) × (word_val ram p.w_lo p.w_hi ≤ p.w_max)
+
+-- ============================================================================
+-- Watched-word symbolic overlay (`WordTrack`)
+-- ============================================================================
+
+abbrev pub WtValid : RtWordTrack → Type 0
+WtValid wt =
+  wt.active ≡ true
+  → (wt.w_lo < 2048)
+    × ((wt.w_hi ≡ 65535) ⊎ ((wt.w_hi < 2048) × (wt.w_hi ≢ wt.w_lo)))
+    × (wt.w_state ≤ 5)
+    × (wt.delta_bias ≤ 131072)
+    × ((wt.w_state ≡ 0) → (wt.w0_min ≤ wt.w0_max)
+       → (65536 ≤ wt.w0_min + wt.delta_bias)
+         × (wt.w0_max + wt.delta_bias ≤ 65536 + word_max wt.w_hi))
+    × (((wt.w_state ≡ 1) ⊎ (wt.w_state ≡ 2) ⊎ (wt.w_state ≡ 3) ⊎ (wt.w_state ≡ 4))
+       → (wt.w_hi < 2048) × (wt.w_hi ≢ wt.w_lo)
+         × ((wt.w0_min ≤ wt.w0_max)
+            → (65536 ≤ wt.w0_min + wt.delta_bias)
+              × (wt.w0_max + wt.delta_bias ≤ 65536 + 65535)))
+
+abbrev pub wt_a_ok : RtWordTrack → ℕ → ℕ → Type 0
+wt_a_ok wt wb a =
+  let lb = wb % 256 in
+  let hb = wb / 256 in
+  (wt.a_tag ≡ 1 → a ≡ lb)
+  × (wt.a_tag ≡ 2 → a ≡ hb)
+  × (wt.a_tag ≡ 3 → a ≡ (lb + wt.a_arg) % 256)
+  × (wt.a_tag ≡ 4 → a ≡ (hb + cond (leb 256 (lb + wt.a_arg)) 1 0) % 256)
+  × (wt.a_tag ≡ 5 → a ≡ (lb + 256 - wt.a_arg) % 256)
+  × (wt.a_tag ≡ 6 → a ≡ (hb + 256 - cond (ltb lb wt.a_arg) 1 0) % 256)
+
+abbrev pub wt_c_ok : RtWordTrack → ℕ → ℕ → Type 0
+wt_c_ok wt wb p =
+  let lb = wb % 256 in
+  let hb = wb / 256 in
+  (wt.c_tag ≡ 1 → flag_c p ≡ leb 256 (lb + wt.c_arg))
+  × (wt.c_tag ≡ 2 → flag_c p ≡ leb wt.c_arg lb)
+  × (wt.c_tag ≡ 3 → (flag_c p ≡ leb wt.c_arg hb) × (flag_z p ≡ eqb hb wt.c_arg))
+  × (wt.c_tag ≡ 4 → (flag_c p ≡ leb wt.c_arg lb) × (flag_z p ≡ eqb lb wt.c_arg))
+  × (wt.c_tag ≡ 5 → (wt.w_hi ≡ 65535) × (flag_z p ≡ eqb lb 0))
+
+abbrev pub wt_word_ok : RtWordTrack → ℕ → List ℕ → Type 0
+wt_word_ok wt w0 ram =
+  let lo_v = get_or ram wt.w_lo 0 in
+  let hi_v = cond (eqb wt.w_hi 65535) 0 (get_or ram wt.w_hi 0) in
+  let wb = (w0 + wt.delta_bias) - 65536 in
+  (wt.w_state ≡ 0
+   → (65536 ≤ w0 + wt.delta_bias)
+     × (word_val ram wt.w_lo wt.w_hi + 65536 ≡ w0 + wt.delta_bias))
+  × (wt.w_state ≡ 1
+     → (65536 ≤ w0 + wt.delta_bias) × (wb ≤ 65535)
+       × (lo_v ≡ (wb % 256 + wt.pending_k) % 256) × (hi_v ≡ wb / 256))
+  × (wt.w_state ≡ 2
+     → (65536 ≤ w0 + wt.delta_bias) × (wb ≤ 65535)
+       × (256 ≤ wb % 256 + wt.pending_k)
+       × (lo_v ≡ (wb % 256 + wt.pending_k) % 256) × (hi_v ≡ wb / 256))
+  × (wt.w_state ≡ 3
+     → (65536 ≤ w0 + wt.delta_bias) × (wb ≤ 65535)
+       × (lo_v ≡ (wb % 256 + 256 - wt.pending_k) % 256) × (hi_v ≡ wb / 256))
+  × (wt.w_state ≡ 4
+     → (65536 ≤ w0 + wt.delta_bias) × (wb ≤ 65535)
+       × (wb % 256 < wt.pending_k)
+       × (lo_v ≡ (wb % 256 + 256 - wt.pending_k) % 256) × (hi_v ≡ wb / 256))
+
+abbrev pub WordTrackMatches : RtWordTrack → ℕ → LState → Type 0
+WordTrackMatches wt w0 st =
+  wt.active ≡ true
+  → (wt.w0_min ≤ w0) × (w0 ≤ wt.w0_max)
+    × wt_word_ok wt w0 st.ram
+    × (wt.w_state < 5 → wt_a_ok wt ((w0 + wt.delta_bias) - 65536) st.regs.a
+                       × wt_c_ok wt ((w0 + wt.delta_bias) - 65536) st.regs.p)
+
+abbrev pub WtSeedSound : RtPotRec → RtWordTrack → Type 0
+WtSeedSound p wt =
+  WtValid wt
+  × (p.pot_dir ≡ 0 → wt.active ≡ false)
+  × (p.pot_dir ≢ 0
+     → (wt.active ≡ true) × (wt.w_lo ≡ p.w_lo) × (wt.w_hi ≡ p.w_hi)
+       × (wt.w0_min ≡ p.w_min) × (wt.w0_max ≡ p.w_max)
+       × ((st : LState) → pot_ram_in_range p st.ram
+          → WordTrackMatches wt (word_val st.ram p.w_lo p.w_hi) st))
+
+abbrev pub WtStepInstrSound :
+  List ℕ → RtAbsState → RtWordTrack → RtAbsState → RtWordTrack → Type 0
+WtStepInstrSound prg cur_st wt next_st res =
+  (res.active ≡ wt.active)
+  × (wt.active ≡ true → (res.w_lo ≡ wt.w_lo) × (res.w_hi ≡ wt.w_hi))
+  × ((st st' : LState) (pads : Pads) (w0 : ℕ)
+     → StateInAbs cur_st st
+     → StateInAbs next_st st'
+     → WordTrackMatches wt w0 st
+     → StepInstr prg st pads st'
+     → WordTrackMatches res w0 st')
+
+abbrev pub WtStepIntSound : RtWordTrack → RtWordTrack → Type 0
+WtStepIntSound wt res =
+  WtValid res
+  × (res.active ≡ wt.active)
+  × (wt.active ≡ true → (res.w_lo ≡ wt.w_lo) × (res.w_hi ≡ wt.w_hi))
+  × ((prg : List ℕ) (st st' : LState) (w0 : ℕ)
+     → WordTrackMatches wt w0 st
+     → (StepNmi prg st st' ⊎ StepIrq prg st st')
+     → WordTrackMatches res w0 st')
+
+abbrev pub WtSubsumes : RtWordTrack → RtWordTrack → Type 0
+WtSubsumes sup sub =
+  (w0 : ℕ) (st : LState) → WordTrackMatches sub w0 st → WordTrackMatches sup w0 st
+
+-- ============================================================================
+-- V2 ExecNode, Potential Transition, Member Matches, Closure, and Acceptance
+-- ============================================================================
+
+abbrev pub NodeV2Matches : RtPotRec → RtExecNodeV2 → ℕ → Bool → LState → ℕ → Type 0
+NodeV2Matches p n w0 started st cost =
+  NodeMatches n.exec started st cost
+  × WordTrackMatches n.wt w0 st
+  × (p.pot_dir ≢ 0 → (n.wt.active ≡ true) × (n.wt.w_lo ≡ p.w_lo) × (n.wt.w_hi ≡ p.w_hi))
+
+abbrev pub NodeV2Subsumes : RtPotRec → RtExecNodeV2 → RtExecNodeV2 → Type 0
+NodeV2Subsumes p sup sub =
+  (w0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+  → NodeV2Matches p sub w0 started st cost
+  → NodeV2Matches p sup w0 started st cost
+
+abbrev pub NodeV2CoversPot : ℕ → RtPotRec → RtExecNodeV2 → Type 0
+NodeV2CoversPot h_src p_src n =
+  (w0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+  → NodeV2Matches p_src n w0 started st cost
+  → pot_eval_spec h_src p_src w0 ≤ cost
+
+abbrev pub PotStepOk :
+  ℕ → RtPotRec → ℕ → RtPotRec → RtWordTrack → RtAbsState → ℕ → ℕ → ℕ → Type 0
+PotStepOk h_src p_src h_tgt p_tgt wt next_st w0_lo w0_hi cost_v =
+  (w0 : ℕ) (st : LState)
+  → StateInAbs next_st st
+  → WordTrackMatches wt w0 st
+  → (p_src.pot_dir ≢ 0 → (wt.active ≡ true) × (wt.w_lo ≡ p_src.w_lo) × (wt.w_hi ≡ p_src.w_hi))
+  → (p_src.pot_dir ≢ 0 → (w0_lo ≤ w0) × (w0 ≤ w0_hi))
+  → pot_ram_in_range p_tgt st.ram
+    × (pot_eval_spec h_src p_src w0 ≤ pot_eval_spec h_tgt p_tgt (word_val st.ram p_tgt.w_lo p_tgt.w_hi) + cost_v)
+
+abbrev pub MemberMatchesV2 : RtCert → List RtPotRec → ℕ → Bool → LState → Type 0
+MemberMatchesV2 cert pots idx started st =
+  (m : RtMemberRec) × (p : RtPotRec)
+  × (get_elem? cert.members idx ≡ some m)
+  × (get_elem? pots idx ≡ some p)
+  × tb_in m.started started
+  × MemberStateMatches cert m st
+  × pot_ram_in_range p st.ram
+
+abbrev pub PotsStructOk : RtCert → List RtPotRec → Type 0
+PotsStructOk cert pots =
+  (length pots ≡ length cert.members)
+  × ((i : ℕ) (m : RtMemberRec) (p : RtPotRec)
+     → get_elem? cert.members i ≡ some m
+     → get_elem? pots i ≡ some p
+     → PotValid p × (m.kind ≡ 0 → p.pot_dir ≡ 0))
+
+abbrev pub InitMemberCoversV2 : List ℕ → RtCert → List RtPotRec → Type 0
+InitMemberCoversV2 prg cert pots =
+  (m : RtMemberRec) × (p : RtPotRec)
+  × (get_elem? cert.members cert.init_member ≡ some m)
+  × (get_elem? pots cert.init_member ≡ some p)
+  × (cert.bound_t ≤ member_pot_spec m p (l_power_on prg).ram)
+  × MemberMatchesV2 cert pots cert.init_member (not cert.wait_for_start) (l_power_on prg)
+
+abbrev pub IsAllStatesMemberV2 : RtCert → List RtPotRec → ℕ → Type 0
+IsAllStatesMemberV2 cert pots idx =
+  IsAllStatesMember cert idx
+  × ((p : RtPotRec) → get_elem? pots idx ≡ some p → p.pot_dir ≡ 0)
+
+abbrev pub MemberSplitValidV2 : RtCert → List RtPotRec → ℕ → Type 0
+MemberSplitValidV2 cert pots i =
+  (m : RtMemberRec) (p : RtPotRec)
+  → get_elem? cert.members i ≡ some m
+  → get_elem? pots i ≡ some p
+  → (i < m.aux0) × (m.aux0 < length cert.members)
+    × (i < m.aux1) × (m.aux1 < length cert.members)
+    × ((c0 c1 : RtMemberRec) (p0 p1 : RtPotRec)
+       → get_elem? cert.members m.aux0 ≡ some c0
+       → get_elem? cert.members m.aux1 ≡ some c1
+       → get_elem? pots m.aux0 ≡ some p0
+       → get_elem? pots m.aux1 ≡ some p1
+       → (ram : List ℕ) → pot_ram_in_range p ram
+       → (member_pot_spec m p ram ≤ member_pot_spec c0 p0 ram)
+         × (member_pot_spec m p ram ≤ member_pot_spec c1 p1 ram))
+    × ((started : Bool) (st : LState)
+       → (length st.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or st.ram k 0 < 256)
+       → MemberMatchesV2 cert pots i started st
+       → MemberMatchesV2 cert pots m.aux0 started st
+         ⊎ MemberMatchesV2 cert pots m.aux1 started st)
+
+abbrev pub NodeV2CoveredByCert :
+  RtCert → List RtPotRec → ℕ → RtPotRec → RtExecNodeV2 → Type 0
+NodeV2CoveredByCert cert pots h_src p_src node =
+  (w0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+  → NodeV2Matches p_src node w0 started st cost
+  → (j : ℕ) × (tm : RtMemberRec) × (tp : RtPotRec)
+    × (get_elem? cert.members j ≡ some tm)
+    × (get_elem? pots j ≡ some tp)
+    × MemberMatchesV2 cert pots j started st
+    × (pot_eval_spec h_src p_src w0 ≤ member_pot_spec tm tp st.ram + cost)
+
+abbrev pub NodeV2Satisfies :
+  List ℕ → RtCert → List RtPotRec → ℕ → RtPotRec → List RtExecNodeV2 → RtExecNodeV2 → Type 0
+NodeV2Satisfies prg cert pots h_src p_src nodes u =
+  (w0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+  → NodeV2Matches p_src u w0 started st cost
+  → let hv = pot_eval_spec h_src p_src w0 in
+    (cost < hv → SafeAt safe_instr prg st)
+    × (cert.require_dmc_silent ≡ true → cost < hv → DmcSilentAt prg st)
+    × (goal_holds_spec cert.goals st.ram ≡ true → hv ≤ cost)
+    × ((ev : LEvent) (st' : LState) → LStep prg st ev st'
+       → (hv ≤ cost + tick_cost started ev)
+         ⊎ ((j : ℕ) × (v : RtExecNodeV2) × (get_elem? nodes j ≡ some v)
+            × NodeV2Matches p_src v w0 (next_started started ev) st' (cost + tick_cost started ev))
+         ⊎ ((j : ℕ) × (tm : RtMemberRec) × (tp : RtPotRec)
+            × (get_elem? cert.members j ≡ some tm)
+            × (get_elem? pots j ≡ some tp)
+            × MemberMatchesV2 cert pots j (next_started started ev) st'
+            × (hv ≤ member_pot_spec tm tp st'.ram + (cost + tick_cost started ev))))
+
+abbrev pub StepAllV2Sound :
+  List ℕ → RtPotRec → RtExecNodeV2 → List RtInputLeaf → Bool
+  → List RtStepOutV2 → Type 0
+StepAllV2Sound prg p_src cur leaves ok outs =
+  ((i : ℕ) (so : RtStepOutV2) → get_elem? outs i ≡ some so
+   → WtValid so.node.wt
+     × (so.node.wt.active ≡ cur.wt.active)
+     × (cur.wt.active ≡ true → (so.node.wt.w_lo ≡ cur.wt.w_lo) × (so.node.wt.w_hi ≡ cur.wt.w_hi))
+     × (so.node.exec.latched ≡ true
+        → ((cur.exec.latched ≡ true) × (so.node.exec.leaf_idx ≡ cur.exec.leaf_idx))
+          ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.exec.leaf_idx ≡ lf.node_idx))))
+  × (ok ≡ true → InputLeavesOk leaves
+     → (w0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+     → NodeV2Matches p_src cur w0 started st cost
+     → SafeAt safe_instr prg st
+       × ((ev : LEvent) (st' : LState)
+          → LStep prg st ev st'
+          → ((i : ℕ) × (so : RtStepOutV2) × (get_elem? outs i ≡ some so)
+             × NodeV2Matches p_src so.node w0 (next_started started ev) st' (cost + tick_cost started ev))
+            ⊎ ((ev ≡ EvTick)
+               × NodeV2Matches p_src cur w0 (next_started started ev) st' (cost + tick_cost started ev))))
+
+abbrev pub CheckSuccV2Sound :
+  RtCert → List RtPotRec → RtMemberRec → RtPotRec → RtExecNodeV2 → RtStepOutV2
+  → List RtExecNodeV2 → List RtExecNodeV2 → Result ⊤ RtCertError → Type 0
+CheckSuccV2Sound cert pots m p_src cur so old new res =
+  (res ≡ Ok tt)
+  → ((i : ℕ) (u : RtExecNodeV2) → get_elem? old i ≡ some u → get_elem? new i ≡ some u)
+    × (length new ≤ cert.max_nodes)
+    × (cert.require_dmc_silent ≡ true → so.node.exec.st.dmc_active ≡ 0)
+    × ((j : ℕ) (u : RtExecNodeV2) → get_elem? new j ≡ some u → get_elem? old j ≡ none
+       → WtValid u.wt
+         × (p_src.pot_dir ≢ 0 → (u.wt.active ≡ true) × (u.wt.w_lo ≡ p_src.w_lo) × (u.wt.w_hi ≡ p_src.w_hi))
+         × (u.exec.latched ≡ true → u.exec.leaf_idx < length cert.input_nodes))
+    × ((w0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+       → NodeV2Matches p_src so.node w0 started st cost
+       → (pot_eval_spec m.h p_src w0 ≤ cost)
+         ⊎ ((j : ℕ) × (v : RtExecNodeV2) × (get_elem? new j ≡ some v)
+            × NodeV2Matches p_src v w0 started st cost)
+         ⊎ ((j : ℕ) × (tm : RtMemberRec) × (tp : RtPotRec)
+            × (get_elem? cert.members j ≡ some tm)
+            × (get_elem? pots j ≡ some tp)
+            × MemberMatchesV2 cert pots j started st
+            × (pot_eval_spec m.h p_src w0 ≤ member_pot_spec tm tp st.ram + cost)))
+
+abbrev pub CheckStepOutsV2Sound :
+  RtCert → List RtPotRec → RtMemberRec → RtPotRec → RtExecNodeV2 → List RtStepOutV2
+  → List RtExecNodeV2 → List RtExecNodeV2 → Result ⊤ RtCertError → Type 0
+CheckStepOutsV2Sound cert pots m p_src cur outs old new res =
+  (res ≡ Ok tt)
+  → ((i : ℕ) (u : RtExecNodeV2) → get_elem? old i ≡ some u → get_elem? new i ≡ some u)
+    × (length new ≤ cert.max_nodes)
+    × ((j : ℕ) (u : RtExecNodeV2) → get_elem? new j ≡ some u → get_elem? old j ≡ none
+       → WtValid u.wt
+         × (p_src.pot_dir ≢ 0 → (u.wt.active ≡ true) × (u.wt.w_lo ≡ p_src.w_lo) × (u.wt.w_hi ≡ p_src.w_hi))
+         × (u.exec.latched ≡ true → u.exec.leaf_idx < length cert.input_nodes))
+    × ((idx : ℕ) (so : RtStepOutV2) → get_elem? outs idx ≡ some so
+       → (w0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+       → NodeV2Matches p_src so.node w0 started st cost
+       → (pot_eval_spec m.h p_src w0 ≤ cost)
+         ⊎ ((j : ℕ) × (v : RtExecNodeV2) × (get_elem? new j ≡ some v)
+            × NodeV2Matches p_src v w0 started st cost)
+         ⊎ ((j : ℕ) × (tm : RtMemberRec) × (tp : RtPotRec)
+            × (get_elem? cert.members j ≡ some tm)
+            × (get_elem? pots j ≡ some tp)
+            × MemberMatchesV2 cert pots j started st
+            × (pot_eval_spec m.h p_src w0 ≤ member_pot_spec tm tp st.ram + cost)))
+    × (cert.require_dmc_silent ≡ true
+       → (idx : ℕ) (so : RtStepOutV2) → get_elem? outs idx ≡ some so
+       → so.node.exec.st.dmc_active ≡ 0)
+
+abbrev pub MemberClosedV2 : List ℕ → RtCert → List RtPotRec → ℕ → Type 0
+MemberClosedV2 prg cert pots i =
+  (m : RtMemberRec) (p : RtPotRec)
+  → get_elem? cert.members i ≡ some m
+  → get_elem? pots i ≡ some p
+  → (nodes : List RtExecNodeV2) × (seed : RtExecNodeV2)
+    × (get_elem? nodes 0 ≡ some seed)
+    × ((started : Bool) (st : LState)
+       → (length st.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or st.ram k 0 < 256)
+       → MemberMatchesV2 cert pots i started st
+       → NodeV2Matches p seed (word_val st.ram p.w_lo p.w_hi) started st 0)
+    × ((j : ℕ) (u : RtExecNodeV2) → get_elem? nodes j ≡ some u
+       → NodeV2Satisfies prg cert pots m.h p nodes u)
+
+abbrev pub MemberOkV2 : List ℕ → RtCert → List RtPotRec → ℕ → Type 0
+MemberOkV2 prg cert pots i =
+  ((m : RtMemberRec) (p : RtPotRec)
+   → get_elem? cert.members i ≡ some m → get_elem? pots i ≡ some p
+   → (m.h ≡ 0) × (p.pot_dir ≡ 0))
+  ⊎ MemberSplitValidV2 cert pots i
+  ⊎ MemberClosedV2 prg cert pots i
+
+abbrev pub CertAcceptedV2 : List ℕ → RtCert → List RtPotRec → ℕ → Type 0
+CertAcceptedV2 prg cert pots T =
+  (T ≡ cert.bound_t)
+  × CertStructOk cert
+  × PotsStructOk cert pots
+  × IsAllStatesMemberV2 cert pots cert.all_states_member
+  × InitMemberCoversV2 prg cert pots
+  × ((i : ℕ) → i < length cert.members → MemberOkV2 prg cert pots i)
