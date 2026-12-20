@@ -61,8 +61,11 @@ It has three kinds of step:
   latch the buttons held at that moment.
 - **tick**: a vertical blank begins; the flag becomes set. A frame of the console contains
   exactly one.
-- **NMI**: when NMI is enabled and the flag is set, and not before the instruction that follows
-  the write that enabled it, push PC and P and jump through the vector.
+- **NMI**: the line to the CPU is "enabled and flag set", and the CPU answers its rising edge:
+  when the line goes from low to high an NMI becomes pending, and a pending NMI is taken
+  between two instructions, not before the instruction that follows the write that raised the
+  line: push PC and P and jump through the vector. One tick can therefore cause a second NMI
+  only if the program lowers and raises the enable bit while the flag is still set.
 
 **Theorem R1.** Every run of the console from power-on, with Reset never pressed, projects to a
 run of L with the same RAM at every instruction boundary and one tick per frame. (If the
@@ -78,10 +81,21 @@ the ports and the DMA (`crates/nes`, proved).
 ### 2. Counting frames in L
 
 A lower bound on ticks is a lower bound on frames. A game whose work is done in its NMI
-handler, as this one's is, does one unit of work per NMI, and each NMI needs its own tick as
-long as every path through the handler reads `$2002` between disabling NMI and enabling it
-again. That condition is checked on every path the certificate covers; it is not assumed.
-Frames on which the handler overruns only add ticks.
+handler, as this one's is, does one unit of work per NMI (a *step*), and each NMI needs its
+own tick as long as every path through the handler reads `$2002` between disabling NMI and
+enabling it again. That condition is checked on every path the certificate covers; it is not
+assumed. Frames on which the handler overruns only add ticks.
+
+The clock counts both ends: the published run holds Start first on frame 40 and satisfies the
+end condition at the end of frame 17,865, which is 17,826 frames. In L that is the number of
+steps from the first step whose controller read sees Start to the step that makes the end
+condition true, both included. Two details keep this a lower bound on the console's count:
+
+- The step that first *sees* Start is no earlier than the frame in which Start is first
+  *held*, so counting from the former never counts too many.
+- A frame of the console can end while a handler that overran is still running. So the end
+  condition is tested not only when a step ends but at every instruction boundary inside it:
+  a step during which the condition may hold at any moment counts as reaching it.
 
 ### 3. The certificate
 
@@ -96,8 +110,11 @@ the frames still needed), such that
 
 1. the states of L at power-on are covered by a member with `h ≥ T`;
 2. every abstract successor of a member `a` is covered by a member `a'` with
-   `h(a) ≤ h(a') + c`, where `c` is 1 if Start has been held and 0 before;
-3. a member that may contain a state satisfying the end condition has `h = 0`;
+   `h(a) ≤ h(a') + c`, where `c` is 1 for the step that first sees Start on either controller
+   and for every step after it, and 0 before (whether Start has been seen is part of the
+   abstract state);
+3. a member from which one step may make the end condition hold, at any instruction boundary
+   of that step, has `h ≤ 1`, and a member that may contain a state satisfying it has `h = 0`;
 4. the set of all states, with `h = 0`, is a member (so that a member with `h ≤ 1` needs no
    further successors).
 
