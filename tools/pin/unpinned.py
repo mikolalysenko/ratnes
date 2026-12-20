@@ -564,15 +564,16 @@ def _replace_span(text: str, start: int, end: int, repl: str) -> str:
     return text[:start] + repl + text[end:]
 
 
-def _int_neighbors(tok: str) -> list[tuple[str, str]]:
-    """Return [(label, formatted_new_tok), ...] for -1 and +1."""
+def _int_neighbors(tok: str, deltas: Sequence[int] = (-1, 1)) -> list[tuple[str, str]]:
+    """Return [(label, formatted_new_tok), ...] for each delta."""
     val, style, digits, underscores = parse_int_literal(tok)
     out: list[tuple[str, str]] = []
-    if val > 0:
-        nv = format_int_literal(val - 1, style, digits, underscores)
+    for d in deltas:
+        nv_int = val + d
+        if nv_int < 0:
+            continue
+        nv = format_int_literal(nv_int, style, digits, underscores)
         out.append((nv, nv))
-    nv = format_int_literal(val + 1, style, digits, underscores)
-    out.append((nv, nv))
     return out
 
 
@@ -582,6 +583,7 @@ def generate_mutants(
     alt_exprs: Sequence[tuple[str, str]] | None = None,
     array_indices: Sequence[int] | None = None,
     all_elements: bool = False,
+    deltas: Sequence[int] = (-1, 1),
 ) -> list[Mutant]:
     """Generate Mutant edits for a single Site."""
     raw = site.code_line
@@ -608,7 +610,7 @@ def generate_mutants(
             return []
         s, e = m.span(2)
         tok = m.group(2)
-        pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok)
+        pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok, deltas)
         for label, repl in pairs:
             mutants.append(Mutant(site, label, site.line, raw, _replace_span(raw, s, e, repl)))
         return mutants
@@ -616,9 +618,14 @@ def generate_mutants(
     if site.kind in ("const_bool", "bool_assign"):
         m = CONST_SCALAR_RE.match(raw) or LET_SCALAR_RE.match(raw) or BOOL_ASSIGN_RE.match(raw)
         if not m:
-            return []
-        s, e = m.span(2)
-        tok = m.group(2)
+            fm = re.search(rf"\b{re.escape(site.constant)}\s*:\s*(true|false)\b", raw)
+            if not fm:
+                return []
+            s, e = fm.span(1)
+            tok = fm.group(1)
+        else:
+            s, e = m.span(2)
+            tok = m.group(2)
         values = list(alts) if alts else ["false" if tok == "true" else "true"]
         for repl in values:
             mutants.append(Mutant(site, repl, site.line, raw, _replace_span(raw, s, e, repl)))
@@ -641,15 +648,12 @@ def generate_mutants(
         else:
             a_val, a_style, a_dig, a_us = parse_int_literal(a_tok)
             b_val, b_style, b_dig, b_us = parse_int_literal(b_tok)
-            if a_val > 0 and b_val > 0:
-                pairs_ab.append((
-                    format_int_literal(a_val - 1, a_style, a_dig, a_us),
-                    format_int_literal(b_val - 1, b_style, b_dig, b_us),
-                ))
-            pairs_ab.append((
-                format_int_literal(a_val + 1, a_style, a_dig, a_us),
-                format_int_literal(b_val + 1, b_style, b_dig, b_us),
-            ))
+            for d in deltas:
+                if a_val + d >= 0 and b_val + d >= 0:
+                    pairs_ab.append((
+                        format_int_literal(a_val + d, a_style, a_dig, a_us),
+                        format_int_literal(b_val + d, b_style, b_dig, b_us),
+                    ))
         for na, nb in pairs_ab:
             # Replace second span first so first span offsets remain valid.
             line_new = _replace_span(raw, s2, e2, nb)
@@ -663,7 +667,7 @@ def generate_mutants(
             return []
         s, e = m.span(1)
         tok = m.group(1)
-        pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok)
+        pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok, deltas)
         for label, repl in pairs:
             mutants.append(Mutant(site, label, site.line, raw, _replace_span(raw, s, e, repl)))
         return mutants
@@ -691,9 +695,9 @@ def generate_mutants(
                 else:
                     raise ValueError(f"range_bounds alt must be LO..=HI, lo=N, or hi=N: {item!r}")
             return mutants
-        for label, repl in _int_neighbors(lo_tok):
+        for label, repl in _int_neighbors(lo_tok, deltas):
             mutants.append(Mutant(site, f"lo={label}", site.line, raw, _replace_span(raw, s1, e1, repl)))
-        for label, repl in _int_neighbors(hi_tok):
+        for label, repl in _int_neighbors(hi_tok, deltas):
             mutants.append(Mutant(site, f"hi={label}", site.line, raw, _replace_span(raw, s2, e2, repl)))
         return mutants
 
@@ -703,7 +707,7 @@ def generate_mutants(
             return []
         s, e = m.span(3)
         tok = m.group(3)
-        pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok)
+        pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok, deltas)
         for label, repl in pairs:
             mutants.append(Mutant(site, label, site.line, raw, _replace_span(raw, s, e, repl)))
         return mutants
@@ -722,7 +726,7 @@ def generate_mutants(
             for repl in values:
                 mutants.append(Mutant(site, repl, site.line, raw, _replace_span(raw, s, e, repl)))
         else:
-            pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok)
+            pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok, deltas)
             for label, repl in pairs:
                 mutants.append(Mutant(site, label, site.line, raw, _replace_span(raw, s, e, repl)))
         return mutants
@@ -748,7 +752,7 @@ def generate_mutants(
             m = matches[elem_idx]
             s, e = m.span(1)
             tok = m.group(1)
-            pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok)
+            pairs = [(a, a) for a in alts] if alts else _int_neighbors(tok, deltas)
             for label, repl in pairs:
                 mutants.append(
                     Mutant(
@@ -827,8 +831,31 @@ def load_manifest(
                     Mutant(site, label, site.line, site.code_line, site.code_line.replace(old, new, 1))
                 )
         else:
+            if "kind" in entry:
+                site = Site(
+                    index=site.index,
+                    file=site.file,
+                    comment_line=site.comment_line,
+                    line=site.line,
+                    constant=site.constant,
+                    value=site.value,
+                    kind=entry["kind"],
+                    code_line=site.code_line,
+                    comment=site.comment,
+                    has_proofs=site.has_proofs,
+                    proof_reasons=site.proof_reasons,
+                    extra_line=site.extra_line,
+                    extra_text=site.extra_text,
+                )
             alts = entry.get("alts")
-            mutants = generate_mutants(site, alts=alts)
+            deltas = tuple(int(d) for d in entry.get("deltas", (-1, 1)))
+            mutants = generate_mutants(
+                site,
+                alts=alts,
+                array_indices=entry.get("array_indices"),
+                all_elements=bool(entry.get("all_elements", False)),
+                deltas=deltas,
+            )
         out.append((site, mutants))
     return out
 
@@ -1122,6 +1149,8 @@ def run_batch(
     rattle_path: str = "/rattle/rattle",
     timeout: int = 300,
     run_baseline: bool = True,
+    json_out: Path | None = None,
+    progress: bool = False,
 ) -> list[MutantResult]:
     """Copy source tree under work_dir, run all mutants in one batch, return results."""
     resolved_root = repo_root.resolve()
@@ -1161,7 +1190,8 @@ def run_batch(
     # Track targets whose compiled binary still reflects a previous mutant's
     # source file after restoration, so switching crates rebuilds them cleanly.
     dirty_targets: set[str] = set()
-    for m in mutants:
+    total = len(mutants)
+    for idx, m in enumerate(mutants, 1):
         t0 = time.monotonic()
         target_path = src_dir / m.site.file
         curr_targets = targets_needing_rebuild(targets, m.site.file) if not build_cmd else list(targets)
@@ -1229,6 +1259,21 @@ def run_batch(
             target_path.write_bytes(orig_bytes[m.site.file])
             if not proof_mode and not build_cmd:
                 dirty_targets.update(curr_targets)
+            if results:
+                last = results[-1]
+                if progress:
+                    print(
+                        f"[{idx}/{total}] {m.site.file}:{m.line} {m.site.constant} {m.label} "
+                        f"-> {last.status} ({last.duration_s:.1f}s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if json_out is not None:
+                    json_out.parent.mkdir(parents=True, exist_ok=True)
+                    json_out.write_text(
+                        json.dumps([r.to_dict() for r in results], indent=2) + "\n",
+                        encoding="utf-8",
+                    )
 
     # Verify original source files were never touched.
     for rel, sha in orig_shas.items():
@@ -1448,6 +1493,7 @@ def cmd_mutate(args: argparse.Namespace) -> int:
     else:
         targets = [t.strip() for t in args.build_targets.split(",") if t.strip()]
 
+    json_out = Path(args.json_out) if args.json_out else None
     try:
         results = run_batch(
             repo_root,
@@ -1462,13 +1508,16 @@ def cmd_mutate(args: argparse.Namespace) -> int:
             rattle_path=args.rattle,
             timeout=args.timeout,
             run_baseline=not args.no_baseline,
+            json_out=json_out,
+            progress=args.progress,
         )
     except Exception as exc:
         print(f"unpinned: {exc}", file=sys.stderr)
         return 2
 
-    if args.json_out:
-        Path(args.json_out).write_text(
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(
             json.dumps([r.to_dict() for r in results], indent=2) + "\n",
             encoding="utf-8",
         )
@@ -1512,6 +1561,7 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--allow-proved", action="store_true", help="allow proof-carrying files and report broken proofs instead of running tests")
     pm.add_argument("--force-unproved", action="store_true", help="explicitly run unproved test builds on proof-carrying files")
     pm.add_argument("--dry-run", action="store_true", help="print mutants without building or testing")
+    pm.add_argument("--progress", action="store_true", help="print per-mutant progress lines to stderr")
     pm.add_argument("--json-out", help="write results JSON to path")
     pm.set_defaults(func=cmd_mutate)
 

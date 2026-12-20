@@ -1043,3 +1043,31 @@ chooses the matching refined state by inspecting the actual flag.
 Both calls must succeed and all newly appended outputs must have valid
 input routing. Tick, interrupt and NMI transitions still use the original
 state. In particular an interrupt can save the unsplit flags to RAM.
+
+### Updating a single successor in place
+
+A v1 execution node holds 2,048 RAM values and 2,048 masks. Copying
+both arrays between intermediate states is costly even when an
+instruction reads only program bytes. The
+[short path](../crates/lift/src/fast.rt) computes a small change to
+the registers, delay and cost, then applies it in place. RAM and
+input routing remain in the node. If strobe is not known low,
+the checker forgets both shift registers just as the bus model does.
+
+The cases cover implied, accumulator and immediate operations in
+PRG, direct jumps back to PRG and relative branches with a known
+direction. A taken branch that crosses a page uses the general
+bus to include the extra access. The fast step requires no pending
+NMI, IRQ masked and DMC
+inactive. A tick must either be impossible at that point or keep the
+state and cost within the current node's bounds.
+The result must have a single set of abstract registers with a known
+PC in PRG. An uncertain case, carry hint with unknown carry, occupied
+destination bucket, stop PC or exhausted run budget goes through the
+general transfer. The checker still tests the goal at every step.
+
+[FastFacts](../crates/lift/proofs/FastFacts.antt) uses the existing
+bus and register proofs to justify the change against every concrete
+step of L, including the event and cost. The straight run still has
+to establish the same closure theorem at its end. The certificate
+format and the v2 step are unchanged.

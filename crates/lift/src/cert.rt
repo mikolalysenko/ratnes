@@ -1252,19 +1252,29 @@ fn reset_worklist(wl: &mut Worklist)
 }
 
 fn is_exact_key(node: &ExecNode) -> bool {
-    node.st.regs.pc_known
-        && node.st.regs.x.mask == 0xFF
-        && node.st.regs.y.mask == 0xFF
-        && node.st.regs.s.mask == 0xFF
+    exact_regs(&node.st.regs)
+}
+
+fn exact_regs(regs: &AbsRegs) -> bool {
+    regs.pc_known
+        && regs.x.mask == 0xFF
+        && regs.y.mask == 0xFF
+        && regs.s.mask == 0xFF
 }
 
 fn exact_bucket_idx(node: &ExecNode) -> usize
     ensures bound { result < 16384 }
 {
-    let mut h: u32 = node.st.regs.pc as u32;
-    h = h.wrapping_mul(31).wrapping_add(node.st.regs.x.val as u32);
-    h = h.wrapping_mul(31).wrapping_add(node.st.regs.y.val as u32);
-    h = h.wrapping_mul(31).wrapping_add(node.st.regs.s.val as u32);
+    exact_regs_idx(node, &node.st.regs)
+}
+
+fn exact_regs_idx(node: &ExecNode, regs: &AbsRegs) -> usize
+    ensures bound { result < 16384 }
+{
+    let mut h: u32 = regs.pc as u32;
+    h = h.wrapping_mul(31).wrapping_add(regs.x.val as u32);
+    h = h.wrapping_mul(31).wrapping_add(regs.y.val as u32);
+    h = h.wrapping_mul(31).wrapping_add(regs.s.val as u32);
     h = h.wrapping_mul(31).wrapping_add(if node.has_nmi { 1 } else { 0 });
     let leaf_tag: u32 = if node.latched { node.leaf_idx.wrapping_add(1) } else { 0 };
     h = h.wrapping_mul(31).wrapping_add(leaf_tag);
@@ -1550,6 +1560,38 @@ fn can_straight_advance(
     true
 }
 
+// Preserve the same stop and worklist decisions on a small result.
+// A change leaves has_nmi and the input leaf unchanged.
+fn straight_change(
+    hints: &[u8], prg: &[u8], cur: &ExecNode, m: MemberRec, wl: &Worklist, fuel: u32,
+) -> Option<crate::fast::Change>
+    requires non_empty { 0 < length prg.now }
+    requires lens { (length wl.now.ex_buckets ≡ 16384) × (length wl.now.wl_buckets ≡ 4096) }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d →
+            (0 < fuel) × specs.fast.One prg.now cur.now d
+    }
+{
+    if fuel == 0 {
+        return None;
+    }
+    let Some(d) = crate::fast::preview(prg, cur, hints) else {
+        return None;
+    };
+    if d.cost.covers_h(m.h) || d.regs.pc == m.stop_pc {
+        return None;
+    }
+    if wl.wl_buckets[(d.regs.pc as usize) % WL_BUCKETS] != NO_BUCKET_NODE {
+        return None;
+    }
+    if exact_regs(&d.regs) {
+        if wl.ex_buckets[exact_regs_idx(cur, &d.regs)] != NO_BUCKET_NODE {
+            return None;
+        }
+    }
+    Some(d)
+}
+
 /// Steps a straight-line run of single-successor, non-stopping instructions
 /// whose target buckets are empty without copying intermediate states into
 /// `wl.nodes` or scanning buckets, then checks the terminal step's outputs.
@@ -1611,16 +1653,21 @@ fn step_straight_run_raw(
                     return Err(CertError::DmcActive);
                 }
             }
-            step_out.clear();
-            if !abs_step_all_with(prg, &cur, leaves, step_out, hints) {
-                return Err(CertError::UnsupportedStep);
-            }
-            if can_straight_advance(cert, m, &cur, step_out, wl, fuel) {
-                cur = step_out[0].node;
+            if let Some(d) = straight_change(hints, prg, &cur, m, wl, fuel) {
+                crate::fast::apply(&mut cur, d);
                 fuel -= 1;
             } else {
-                check_step_outs_raw(cert, ram_bytes, ram_off, ram_count, use_raw, m, &cur, step_out, wl)?;
-                done = true;
+                step_out.clear();
+                if !abs_step_all_with(prg, &cur, leaves, step_out, hints) {
+                    return Err(CertError::UnsupportedStep);
+                }
+                if can_straight_advance(cert, m, &cur, step_out, wl, fuel) {
+                    cur = step_out[0].node;
+                    fuel -= 1;
+                } else {
+                    check_step_outs_raw(cert, ram_bytes, ram_off, ram_count, use_raw, m, &cur, step_out, wl)?;
+                    done = true;
+                }
             }
         }
     }
