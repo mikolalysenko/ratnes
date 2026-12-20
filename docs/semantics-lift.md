@@ -1019,3 +1019,27 @@ the postconditions of both closures. The bound uses the same R3 theorem.
 The time saved depends on load balance, available processors and the
 fraction of the run spent on member work. The second worklist needs more
 memory and thread creation can fail on a constrained host.
+
+### Splitting an unknown carry
+
+An optional RLFT v1 hint keeps two possible values of the CPU carry
+separate through one instruction. For example, if the accumulator
+contains 255, adding zero can yield 255 or 0 depending on carry.
+Joining those results into a bit mask admits every byte. A split can
+prove that a following store never writes 1.
+
+`--carry-at auto` requests splits before ADC and SBC in PRG.
+`--carry-at 8006,803a` selects individual PCs written in hexadecimal.
+The hint works with the raw and packed lower-only commands and one or
+two workers. Without it the normal transfer runs. A split uses fuel
+and may increase time or exhaust the worklist. An address can change
+where the checker keeps precision. It cannot eliminate a possible
+outcome.
+
+For each selected instruction whose carry is unknown,
+[the dispatcher](../crates/lift/src/carry.rt) invokes the same
+instruction step twice. [The proof](../crates/lift/proofs/CarryFacts.antt)
+chooses the matching refined state by inspecting the actual flag.
+Both calls must succeed and all newly appended outputs must have valid
+input routing. Tick, interrupt and NMI transitions still use the original
+state. In particular an interrupt can save the unsplit flags to RAM.

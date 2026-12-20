@@ -11,6 +11,7 @@ from harness import ines, ratnes
 import test_liftcheck as lift
 from test_liftcheck import LIFTCHECK
 from test_search import write_empty_rnm
+from tools.liftcheck.pack import pack
 
 
 # Both ports in high strobe, one byte per A button in RAM.
@@ -222,7 +223,7 @@ class WitnessTests(unittest.TestCase):
 class BracketTests(unittest.TestCase):
     film = bytes(10) + bytes([8, 0, 8, 0])
 
-    def check(self, cert=None, film=None, goal=(0, 2, 1, 1), config=(), image=None, fail=None):
+    def check(self, cert=None, film=None, goal=(0, 2, 1, 1), config=(), image=None, fail=None, pages=None):
         with tempfile.TemporaryDirectory() as tmp:
             rom = Path(tmp) / "one.nes"
             blob = Path(tmp) / "lower.rlft"
@@ -231,6 +232,10 @@ class BracketTests(unittest.TestCase):
             blob.write_bytes(gated_cert() if cert is None else cert)
             pads.write_bytes(self.film if film is None else film)
             args = [LIFTCHECK, "bracket", rom, blob, pads, *map(str, goal), *map(str, config)]
+            if pages is not None:
+                blocks = Path(tmp) / "pages.rblk"
+                blocks.write_bytes(pages)
+                args.extend(["--blocks", blocks])
             p = subprocess.run(args, capture_output=True, text=True, timeout=30)
         if fail is not None:
             status, msg = fail
@@ -261,6 +266,22 @@ class BracketTests(unittest.TestCase):
         self.assertEqual((h["lower"], h["upper"], h["equal"]), ("2", "7", "false"))
         self.assertEqual((r["start"], r["alignment"], r["ane"], r["lxa"], r["reload"]),
                          ("0", "1", "1", "2", "false"))
+
+    def test_packed_pair(self):
+        meta, pages = pack(gated_cert())
+        for cfg in ((), (1, 42, 33, 0)):
+            self.assertEqual(tuple(self.check(config=cfg)),
+                             tuple(self.check(meta, config=cfg, pages=pages)))
+        for bad in (b"", pages[:-1], b"!" + pages[1:]):
+            self.check(meta, pages=bad, fail=(2, "Certificate"))
+        self.check(meta, pages=pages, goal=(0, 2, 1, 0), fail=(4, "Goal"))
+        self.check(meta, pages=pages, film=bytes(16), fail=(3, "NoMatch"))
+        self.check(affine_cert(2), pages=pages, fail=(2, "Certificate"))
+        for cert, reason in ((gated_cert(bound=3), "Certificate"),
+                             (gated_cert(silent=False), "Flags"),
+                             (gated_cert(wait=False), "Flags")):
+            other, blocks = pack(cert)
+            self.check(other, pages=blocks, fail=(2, reason))
 
     def test_affine_counter(self):
         # One interval covers all live counter values. The upper
@@ -375,14 +396,19 @@ class CycleTests(unittest.TestCase):
         self.movie = Path(d.name) / "input.rnm"
         self.cert = Path(d.name) / "file.rlft"
 
-    def check(self, body, target=(16, 1, 17, 1), *, fail=None, cert=None, header=None):
+    def check(self, body, target=(16, 1, 17, 1), *, fail=None, cert=None, header=None, pages=None):
         self.movie.write_text((self.header if header is None else header) + body, encoding="utf-8")
         if cert is not None:
             self.cert.write_bytes(cert)
             args = ["bracket", self.rom, self.cert]
         else:
             args = ["witness", self.rom]
-        p = subprocess.run([LIFTCHECK, *args, self.movie, *map(str, target), "--cycles"],
+        opts = []
+        if pages is not None:
+            blocks = self.cert.with_suffix(".rblk")
+            blocks.write_bytes(pages)
+            opts = ["--blocks", blocks]
+        p = subprocess.run([LIFTCHECK, *args, self.movie, *map(str, target), *opts, "--cycles"],
                            capture_output=True, text=True, timeout=30)
         if fail is not None:
             self.assertEqual(p.returncode, fail[0], (p.stdout, p.stderr))
@@ -475,6 +501,18 @@ class CycleTests(unittest.TestCase):
         self.assertEqual((r["start"], r["last"]), ("0", "6"))
         self.check(game, (0, 2, 1, 0), cert=gated_cert(), fail=(4, "Goal"))
         self.check(game, (0, 2, 1, 1), cert=gated_cert(bound=3), fail=(2, "Certificate"))
+
+    def test_packed_paired_movie(self):
+        self.rom.write_bytes(gated_game())
+        game = self.wait * 5 + "f . ....T... ........\n" * 2
+        goal = (0, 2, 1, 1)
+        meta, pages = pack(gated_cert())
+        self.assertEqual(self.check(game, goal, cert=gated_cert()),
+                         self.check(game, goal, cert=meta, pages=pages))
+        self.check(game, goal, cert=meta, pages=pages[:-1], fail=(2, "Certificate"))
+        self.check(game, goal, cert=meta, pages=b"", fail=(2, "Certificate"))
+        self.check(game, goal, pages=pages, fail=(1, "usage"))
+        self.check(game, (0, 2, 1, 0), cert=meta, pages=pages, fail=(4, "Goal"))
 
     def test_affine_paired_movie(self):
         self.rom.write_bytes(gated_game(5))

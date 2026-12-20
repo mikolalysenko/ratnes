@@ -1303,12 +1303,14 @@ property checked for the lower-bound prefix in L. This flag does
 not report a measurement of every sample channel access in the
 winning movie.
 
-One parsed image supplies the replay and the PRG given to
-`verify_certificate_v2_claim`. It accepts raw RLFT v1 and v2 for
-both pad-pair and RNM brackets. V2 adds checked affine potentials.
-Both formats return the same lower-bound theorem, including the
-claim fields read from the certificate bytes. The `--blocks` option
-is confined to standalone lower-bound checking.
+One parsed image supplies the replay and the PRG used by the
+lower checker. Both pad-pair and RNM brackets accept raw RLFT
+v1 and v2. V2 adds checked affine potentials. For packed v1 put
+the metadata file in the `CERT` position and append `--blocks FILE`
+after any launch settings, before `--cycles` if present. Keep both
+files for reproduction. Packed and raw checks give the same
+lower-bound theorem, including the fields in the metadata. An
+empty or invalid blocks file causes rejection.
 
 The header checks reject a nonstandard
 console type, a nonzero submapper, or ambiguous iNES padding and
@@ -1522,3 +1524,110 @@ when the old proof is built. Dropping it from an existing proof
 requires fresh evidence. Split rows, changed exits and segments
 that run out of room can always be rechecked. This is a proof
 interface. The file checker still checks every row.
+
+### More than one forced tick
+
+[`R1WorkPrice.console`](../crates/lift/proofs/R1WorkPrice.antt)
+uses a count of remaining work in place of a separate mark for
+each forced tick. If `k` is the elapsed age and `w` the required
+work remaining, the extra price after Start is
+
+```
+floor((k + w + 6) / 29787)
+```
+
+Count at most seven grants per window, even if the window is longer.
+A tick can discard at most 29,780 grants of age plus those seven.
+The offset makes the first tick due at 29,781. Counting work without
+allowing for the lost boundary window could make the price drop by
+two on a single tick.
+
+When the extra price is positive, prove that the remaining work
+decreases by at most the counted grants. Leave one unit of the
+window's cost unspent by the base price if it contains a tick.
+At entry, with no extra price outstanding, the base may use the next
+row's total. At a goal prove both base price and remaining work zero.
+As with a single mark, safety and a possible final write still have
+their own checks. The proof needs no assumption that every path
+enters the same intervals or enters one a fixed number of times.
+
+### Buying a stronger bound at a small set of transitions
+
+[`R1Cut.All`](../crates/lift/proofs/R1Cut.antt) records a base
+proof with an explicit graph of possible transitions. Each live
+row must exclude the goal, establish safety and DMC silence, and
+cover every step. This applies even when that row's base price is
+zero. A row where checking stops must be terminal with both price
+and correction zero. A verifier which silently stops at the old
+bound cannot supply this premise automatically.
+
+Write `p, q` for the base prices, `c` for the step cost, and
+`k(i), k(j)` for corrections at the source and destination. If
+`k(i) ≤ k(j)`, the base inequality still suffices. On every
+decrease require
+
+```
+p + (k(i) - k(j)) ≤ c + q
+```
+
+[`improve`](../crates/lift/proofs/R1Cut.antt) returns another
+complete graph proof, so the next correction can use the remaining
+slack. `lower` yields the lifted bound and DMC silence.
+
+One way to find corrections of size `D` is a directed minimum
+cut. Force the start onto the high side and terminals onto the low
+side. An arc whose certified slack is less than `D` cannot cross
+from high to low. Weight the other arcs by the cost of rechecking
+them. For several levels introduce one vertex per threshold per
+row. Membership in a higher level implies every lower level.
+An arc with slack `r` requires that a source at level `x` go to a
+level at least `max(0, x - r)`. Finite capacities between equal
+thresholds can minimize the sum of positive drops. This objective
+differs from counting distinct changed arcs when drops vary.
+
+[`R1Fees`](../crates/lift/proofs/R1Fees.antt) permits a sparse
+representation on a shared graph. Assign each downward arc a
+charge covering the drop, assigning zero to the rest. Prove each
+positive charge fits the base slack for every transition it
+represents. Compute distances from the start using the charges.
+Clip distances to `D`, including unreachable vertices at `D`.
+Subtract each clipped distance from `D` to recover a correction.
+
+The proof uses just three properties of the distance labels.
+The start has label zero, each terminal has label at least `D`,
+and no edge increases the label by more than its charge.
+Uncharged edges are part of this last check. The proof requires
+neither a correct minimum-cut solver nor an optimal correction.
+This interface does not infer any edge coverage from sampled runs.
+
+### Changing the scale of a rounded price
+
+[`R1Scaled`](../crates/lift/proofs/R1Scaled.antt) gives arithmetic
+rules for comparing clipped rational potentials with different
+denominators. The rules are independent of the certificate format.
+All subtractions in the price evaluation truncate at zero.
+
+Suppose the signed numerator is `(a - b) + (p - n) * g` and the
+denominator is `g * d`. Supply nonnegative integers `u, v, r` with
+
+```
+a + g * v = b + g * u + r
+0 ≤ r < g
+```
+
+Then the price equals `max(0, u + p - v - n) / d` with floor
+division. The witness encodes signed floor division of the constant
+term. Rounding a negative constant toward zero could raise the price.
+For parallel terms choose the common reduced slope and use this
+identity on each side. With second constant `w - z`, checking
+`u + z ≤ v + w + k * d` covers every value of `p, n` at cost `k`.
+
+For unequal slopes write the signed numerators as `A` and `C`
+and the positive denominators as `s` and `t`. The sufficient test
+is `A * t - C * s < s + k * s * t`. If the source exceeded the
+allowed floor by one, even the largest possible target remainder
+`t - 1` would force the difference to be at least the right side.
+For affine numerators on a common interval, check both endpoints
+after moving negative terms to the opposite side. The theorem uses
+unbounded naturals. Any implementation must also check that its
+arithmetic fits and that its interval covers every possible value.

@@ -2,7 +2,7 @@
 //! iNES / NES 2.0 cartridge image using the proved checker in `crates/lift`.
 //!
 //! Usage:
-//!   liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--expect-bound N]
+//!   liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-bound N]
 //!       [--expect-clock from-start|from-power-on] [--expect-flags N]
 //!       [--expect-dmc-silent 0|1|true|false] [--expect-goals ADDR&MASK=VAL,...]
 //!       [--expect-prg-len N] [--expect-prg-sha256 64HEX]
@@ -352,6 +352,37 @@ fn parse_u16_int(s: &str) -> Result<u16, String> {
     }
 }
 
+fn carry_sites(s: &str) -> Result<Vec<u8>, String> {
+    let mut flags = Vec::new();
+    if s == "auto" {
+        flags.push(1);
+        return Ok(flags);
+    }
+    while flags.len() < 65536 {
+        flags.push(0);
+    }
+    let data = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    loop {
+        if i == data.len() || data[i] == b',' {
+            if start == i {
+                return Err("empty PC in --carry-at".to_string());
+            }
+            let addr = parse_hex_bytes(&data[start..i], 0xffff)? as usize;
+            if flags[addr] != 0 {
+                return Err("duplicate PC in --carry-at".to_string());
+            }
+            flags[addr] = 1;
+            if i == data.len() {
+                return Ok(flags);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+
 fn parse_bool_flag(s: &str) -> Result<bool, String> {
     if s == "1" || s == "true" {
         Ok(true)
@@ -443,6 +474,7 @@ struct ExpectOpts {
     prg_sha256: Option<String>,
     blocks: Option<String>,
     jobs: Option<u8>,
+    carry: Vec<u8>,
 }
 
 const DUPLICATE_OPT_PREFIX: &str = "duplicate option: ";
@@ -501,6 +533,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         prg_sha256: None,
         blocks: None,
         jobs: None,
+        carry: Vec::new(),
     };
     let mut i: usize = 3;
     while i < args.len() {
@@ -512,6 +545,9 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         if key == "--blocks" {
             check_not_dup(opts.blocks.is_some(), key)?;
             opts.blocks = Some(val.to_string());
+        } else if key == "--carry-at" {
+            check_not_dup(!opts.carry.is_empty(), key)?;
+            opts.carry = carry_sites(val)?;
         } else if key == "--jobs" {
             check_not_dup(opts.jobs.is_some(), key)?;
             if val != "1" && val != "2" {
@@ -698,7 +734,7 @@ fn run(args: &[String]) -> Result<String, String> {
     }
     if args.len() < 3 {
         return Err(
-            "usage: liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
+            "usage: liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
                 .to_string(),
         );
     }
@@ -718,20 +754,24 @@ fn run(args: &[String]) -> Result<String, String> {
         Ok(b) => b,
         Err(e) => return Err(format!("cannot read certificate {}: {}", args[2], e)),
     };
+    let pair = opts.jobs == Some(2);
+    let v1 = cert_bytes.len() >= 6 && cert_bytes[4] == 1 && cert_bytes[5] == 0;
+    let mode = pair || !opts.carry.is_empty();
+    if !v1 && !opts.carry.is_empty() {
+        return Err("--carry-at needs a v1 certificate".to_string());
+    }
     let checked = if let Some(ref path) = opts.blocks {
         let pages = match fs::read(path.as_str()) {
             Ok(b) => b,
             Err(e) => return Err(format!("cannot read blocks {}: {}", path, e)),
         };
-        if opts.jobs == Some(2) {
-            parallel::verify(&rom.prg, &cert_bytes, &pages, false)
+        if mode {
+            parallel::verify(&rom.prg, &cert_bytes, &pages, false, &opts.carry, pair)
         } else {
             lift::cert_packed::verify_packed_claim(&rom.prg, &cert_bytes, &pages)
         }
-    } else if opts.jobs == Some(2) && cert_bytes.len() >= 6
-        && cert_bytes[4] == 1 && cert_bytes[5] == 0
-    {
-        parallel::verify(&rom.prg, &cert_bytes, &cert_bytes, true)
+    } else if mode && v1 {
+        parallel::verify(&rom.prg, &cert_bytes, &cert_bytes, true, &opts.carry, pair)
     } else {
         verify_certificate_v2_claim(&rom.prg, &cert_bytes)
     };
@@ -747,7 +787,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     // Keep lower-only invocations with a ROM named witness or bracket.
     let lower = args.len() == 3 || (args.len() > 3
-        && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs"));
+        && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at"));
     if !lower && args.len() >= 2 && (args[1] == "witness" || args[1] == "bracket") {
         return witness::run(&args);
     }
