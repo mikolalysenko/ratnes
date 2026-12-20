@@ -68,7 +68,7 @@ statecheck:
 liftcheck:
 	mkdir -p $(OUT)
 	$(build) --crate-name liftcheck --output $(OUT)/liftcheck $(library) $(crates) \
-		liftcheck=tools/liftcheck/src/main.rt,core,std,cart,lift
+		liftcheck=tools/liftcheck/src/main.rt,core,std,cart,lift,movie
 
 # Runs the suite against the unproved build. Set RATNES and the five *CHECK
 # variables to test other executables, such as the ones `make check` leaves
