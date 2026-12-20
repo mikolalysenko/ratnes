@@ -1070,6 +1070,179 @@ class PpuAccuracyTests(unittest.TestCase):
         )
         self.assertEqual(out, ["EE", "EE"])
 
+    def test_odd_frame_skip_runs_last_dummy_nt_read_at_0_0(self):
+        # On an NTSC odd frame with rendering enabled, jumping from (261, 339) to
+        # (0, 0) executes the RD half of the 2nd unused nametable fetch at (0, 0)
+        # instead of leaving dot 0 idle.
+        # https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+        chr_buf = bytearray(8192)
+        for i in range(16):
+            chr_buf[i] = 0x11  # CHR $0000..$000F = 0x11
+        ppu = PpuSession(self.tmp.name, chr_data=bytes(chr_buf))
+
+        # Odd frame (frame 1): r 7 at (261, 335) completes at (0, 0) after skip.
+        # Because (0, 0) performs the dummy NT RD, read_buffer gets NT $2002 (0x77)
+        # rather than v & $3FFF = CHR $0002 (0x11).
+        out_odd = ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2000, [0x77] * 16),
+            "w 6 0x00",
+            "w 6 0x00",
+            "w 1 0x08",
+            f"t {FRAME_DOTS}",           # Frame 0 (even) -> (0, 0) frame 1 (odd)
+            f"t {261 * 341 + 335}",      # (261, 335) on odd frame
+            "r 7",                       # ppudata_read_pending = 6 -> finishes at (0, 0)
+            "t 6",                       # 335, 336, 337, 338, 339 (skip!), (0, 0)
+            "pos",
+            "w 1 0x00",
+            "t 3",                       # rendering off
+            "r 7",                       # returns read_buffer filled at (0, 0)
+        )
+        self.assertEqual(out_odd[1], "0 1 2")
+        self.assertEqual(out_odd[2], "77")
+
+        # Even frame (frame 2): dot 340 is NOT skipped, so (0, 0) is idle and a
+        # pending $2007 read completing at (0, 0) reads v & $3FFF = CHR $0002 (0x11).
+        out_even = ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2000, [0x77] * 16),
+            "w 6 0x00",
+            "w 6 0x00",
+            "w 1 0x08",
+            f"t {FRAME_DOTS + ODD_FRAME_DOTS}",  # Frame 0 + Frame 1 -> (0, 0) frame 2 (even)
+            f"t {261 * 341 + 336}",              # (261, 336) on even frame
+            "r 7",                               # finishes at (0, 0) after dot 340 runs
+            "t 6",                               # 336, 337, 338, 339, 340, (0, 0)
+            "pos",
+            "w 1 0x00",
+            "t 3",
+            "r 7",
+        )
+        self.assertEqual(out_even[1], "0 1 3")
+        self.assertEqual(out_even[2], "11")
+
+    def test_2007_during_rendering_no_double_increment_dot16_and_dot256(self):
+        # When a deferred $2007 read completes on dot & 7 == 0 (or dot 256),
+        # the relevant X / Y counter must not be double-incremented.
+        # https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
+        def parse_v(line):
+            for tok in line.split():
+                if tok.startswith("v="):
+                    return int(tok[2:], 16)
+            raise AssertionError(f"missing v= in {line}")
+
+        # Dot 16: horizontal increment coincides with $2007 read completion.
+        out16 = self.ppu.run(
+            "warmup 0",
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x08",
+            f"t {341 + 11}",  # (1, 11): coarse_x=3, fine_y=1
+            "state",
+            "r 7",            # pending=6: finishes on dot 16 (step 0)
+            "t 6",            # dots 11..16
+            "state",
+        )
+        v0 = parse_v(out16[0])
+        v1 = parse_v(out16[2])
+        self.assertEqual((v1 & 0x001F), (v0 & 0x001F) + 1, "coarse X must increment once, not twice")
+        self.assertEqual((v1 >> 12) & 7, ((v0 >> 12) & 7) + 1, "fine Y must increment once")
+
+        # Dot 256: both horizontal and vertical increments coincide with $2007 read.
+        out256 = self.ppu.run(
+            "warmup 0",
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x08",
+            f"t {341 + 251}",  # (1, 251)
+            "state",
+            "r 7",             # pending=6: finishes on dot 256
+            "t 6",             # dots 251..256
+            "state",
+        )
+        vb = parse_v(out256[0])
+        va = parse_v(out256[2])
+        # Coarse X wraps 31 -> 0 with bit 10 flip if needed; check +1 mod 32.
+        self.assertEqual(va & 0x001F, ((vb & 0x001F) + 1) & 0x1F, "dot 256 coarse X must increment once")
+        self.assertEqual((va >> 12) & 7, ((vb >> 12) & 7) + 1, "dot 256 fine Y must increment once")
+
+    def test_tv_bitwise_and_conflict_2007_and_2006(self):
+        # Simultaneous increment of v and copy from t bitwise-ANDs the conflicting
+        # component(s) into BOTH t and v.
+        # https://www.nesdev.org/wiki/Errata#Video
+        def parse_vt(line):
+            vals = {}
+            for tok in line.split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    vals[k] = v
+            return int(vals["v"], 16), int(vals["t"], 16)
+
+        def inc_x(v):
+            if (v & 0x001F) == 31:
+                return (v & ~0x001F) ^ 0x0400
+            return (v + 1) & 0x7FFF
+
+        def inc_y(v):
+            if (v & 0x7000) != 0x7000:
+                return (v + 0x1000) & 0x7FFF
+            v &= ~0x7000
+            y = (v & 0x03E0) >> 5
+            if y == 29:
+                y = 0
+                v ^= 0x0800
+            elif y == 31:
+                y = 0
+            else:
+                y += 1
+            return (v & ~0x03E0) | (y << 5)
+
+        # 1) $2007 read completing on dot 257 (copy_horizontal): horizontal bits $041F conflict.
+        out257 = self.ppu.run(
+            "warmup 0",
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x08",
+            f"t {341 + 252}",  # (1, 252)
+            "w 0 0x01",        # t.nt_x = 1 ($0400)
+            "w 5 0x50",        # t.coarse_x = 0x0A (first scroll write)
+            "w 5 0x00",        # reset w=0
+            "state",
+            "r 7",             # pending=6: finishes on dot 257 (copy_horizontal!)
+            "t 6",             # dots 252..257
+            "state",
+        )
+        v_pre, t_pre = parse_vt(out257[0])
+        v_post, t_post = parse_vt(out257[2])
+        # Dot 256 increments X and Y once; dot 257's $2007 increments X and Y again, conflicting on $041F with t_pre.
+        v_after_256 = inc_y(inc_x(v_pre))
+        v_inc_257 = inc_y(inc_x(v_after_256))
+        exp_h = v_inc_257 & t_pre & 0x041F
+        self.assertEqual(v_post & 0x041F, exp_h)
+        self.assertEqual(t_post & 0x041F, exp_h)
+        self.assertNotEqual(t_post & 0x041F, t_pre & 0x041F, "t horizontal bits must be corrupted by bitwise AND")
+
+        # 2) $2007 read completing on pre-render dot 280 (copy_vertical): vertical bits $7BE0 conflict.
+        out280 = self.ppu.run(
+            "warmup 0",
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x08",
+            f"t {261 * 341 + 275}",  # (261, 275)
+            "w 5 0x00",              # X scroll = 0
+            "w 5 0xAD",              # Y scroll: coarse_y = 0x15, fine_y = 5 -> t vertical = $52A0
+            "state",
+            "r 7",                   # pending=6: finishes on dot 280 (copy_vertical!)
+            "t 6",                   # dots 275..280
+            "state",
+        )
+        v_pre2, t_pre2 = parse_vt(out280[0])
+        v_post2, t_post2 = parse_vt(out280[2])
+        exp_v = inc_y(v_pre2) & t_pre2 & 0x7BE0
+        self.assertEqual(v_post2 & 0x7BE0, exp_v)
+        self.assertEqual(t_post2 & 0x7BE0, exp_v)
+        self.assertNotEqual(t_post2 & 0x7BE0, t_pre2 & 0x7BE0, "t vertical bits must be corrupted by bitwise AND")
+
     def test_2006_3f00_clocks_mmc3_a12(self):
         # With rendering disabled, writing $3F00 to $2006 must drive A12 high on
         # the external PPU address bus, clocking MMC3's IRQ counter when A12 was
@@ -1130,6 +1303,132 @@ class PpuAccuracyTests(unittest.TestCase):
                 f.write(rom)
             res = ratnes("run", path, "--blargg", "--cycles", 200000)
         self.assertEqual(res.returncode, 0, res.stdout.decode(errors="replace") + res.stderr.decode(errors="replace"))
+
+    def test_render_disable_drives_3f00_to_mmc3_a12(self):
+        # Turning rendering off while `v` holds $3F00 must drive $3F00 (A12=1)
+        # onto the external PPU address bus, clocking MMC3's IRQ counter.
+        # https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+        import os
+        import tempfile
+        from harness import ines, ratnes
+
+        code = bytearray()
+        def emit(*bs):
+            code.extend(bs)
+
+        emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)          # SEI; CLD; LDX #$FF; TXS
+        emit(0xA9, 0x40, 0x8D, 0x17, 0x40)          # Disable APU frame IRQ
+        for _ in range(2):
+            emit(0x2C, 0x02, 0x20, 0x10, 0xFB)      # BIT $2002; BPL -5
+        emit(0xA9, 0x80, 0x8D, 0x01, 0xA0)          # Enable PRG RAM
+        emit(0x8D, 0x00, 0x60)                      # $6000 = 0x80 (running)
+        emit(0xA9, 0xDE, 0x8D, 0x01, 0x60)
+        emit(0xA9, 0xB0, 0x8D, 0x02, 0x60)
+        emit(0xA9, 0x61, 0x8D, 0x03, 0x60)
+        emit(0xA9, 0x00, 0x85, 0x00)                # irq_count = 0
+        # BG at $0000, sprites off: A12 stays low throughout rendering.
+        emit(0x8D, 0x00, 0x20)                      # PPUCTRL = $00
+        emit(0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)    # PPUADDR = $0000
+        emit(0xA9, 0x08, 0x8D, 0x01, 0x20)          # PPUMASK = $08 (BG on)
+        # Wait ~2710 CPU cycles (~8130 PPU dots from VBL -> ~scanline 3 dot 80).
+        # Outer loop: Y=9, inner loop: X=59 -> 9 * (59 * 5 + 6) = 2709 cycles.
+        emit(0xA0, 0x09)                            # LDY #$09
+        outer = len(code)
+        emit(0xA2, 0x3B)                            # LDX #$3B
+        inner = len(code)
+        emit(0xCA)                                  # DEX
+        emit(0xD0, (inner - (len(code) + 2)) & 0xFF)  # BNE inner
+        emit(0x88)                                  # DEY
+        emit(0xD0, (outer - (len(code) + 2)) & 0xFF)  # BNE outer
+        # Arm MMC3 IRQ after A12 has been continuously low for many M2 cycles.
+        emit(0xA9, 0x00)
+        emit(0x8D, 0x00, 0xC0)                      # IRQ latch = 0
+        emit(0x8D, 0x01, 0xC0)                      # IRQ reload
+        emit(0x8D, 0x01, 0xE0)                      # Enable IRQ
+        emit(0x58)                                  # CLI
+        # Set v = $3F00 during rendering (delayed t->v; bus stays on NT/AT/$0xxx fetches).
+        emit(0xA9, 0x3F, 0x8D, 0x06, 0x20)          # PPUADDR hi = $3F
+        emit(0xA9, 0x00, 0x8D, 0x06, 0x20)          # PPUADDR lo = $00
+        # Disable rendering: external bus must now expose v ($3Fxx -> A12=1).
+        emit(0x8D, 0x01, 0x20)                      # PPUMASK = $00
+        emit(*([0xEA] * 12))
+        emit(0xA5, 0x00, 0xF0, 0x04)                # LDA $00; BEQ fail
+        emit(0xA9, 0x00, 0xF0, 0x02)                # pass: LDA #$00; BEQ store
+        emit(0xA9, 0x01)                            # fail: LDA #$01
+        emit(0x8D, 0x00, 0x60)                      # store: STA $6000
+        emit(0x4C, 0x00, 0xE0)
+        spin_addr = 0xE000 + len(code) - 3
+        code[-2] = spin_addr & 0xFF
+        code[-1] = (spin_addr >> 8) & 0xFF
+
+        irq_addr = 0xE000 + len(code)
+        emit(0x48, 0xA9, 0x00, 0x8D, 0x00, 0xE0)
+        emit(0xE6, 0x00, 0x68, 0x40)
+
+        prg = bytearray([0xEA] * 32768)
+        prg[0x6000:0x6000 + len(code)] = code
+        prg[0x7FFC:0x7FFE] = bytes([0x00, 0xE0])
+        prg[0x7FFE:0x8000] = bytes([irq_addr & 0xFF, (irq_addr >> 8) & 0xFF])
+        rom = ines(prg, mapper=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mmc3_render_disable_3f00.nes")
+            with open(path, "wb") as f:
+                f.write(rom)
+            res = ratnes("run", path, "--blargg", "--cycles", 200000)
+        self.assertEqual(res.returncode, 0, res.stdout.decode(errors="replace") + res.stderr.decode(errors="replace"))
+
+    def test_bg_attribute_shifters_repeat_latch_bits(self):
+        # The two 8-bit attribute shift registers shift in their 1-bit latches
+        # (not 0) on every dot. With attribute byte $FF (palette 3), skipping
+        # the dot-16 shifter reload lets shift_pat_hi's serial-in 1s emit
+        # palette 3 color 2 (0x2A), not palette 0 color 2 (0x30).
+        # https://www.nesdev.org/wiki/PPU_rendering#Picture_region
+        ppu = PpuSession(self.tmp.name, chr_data=bytes(8192))
+        out = ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x23C0, [0xFF] * 64),
+            *setup_vram_cmds(0x3F00, [
+                0x0F, 0x11, 0x30, 0x26,
+                0x0F, 0x12, 0x22, 0x32,
+                0x0F, 0x13, 0x23, 0x33,
+                0x0F, 0x1A, 0x2A, 0x3A,
+            ]),
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x0A",
+            "t 341",     # Scanline 1, dot 0
+            "t 13",      # Disable across dot 16 load_shifters
+            "w 1 0x00",
+            "t 14",      # Re-enable at dot 27
+            "w 1 0x0A",
+            "t 30",      # Emit past dots 29..40
+            "dump 1 2",
+        )
+        row = [int(out[0][i : i + 3], 16) for i in range(0, len(out[0]), 3)]
+        self.assertIn(0x02A, row, "expected serial-in palette 3 color 2 (0x02A) from repeated attribute latches")
+        self.assertNotIn(0x030, row, "attribute shifters must not shift in 0 (palette 0)")
+
+    def test_unused_nt_fetch_updates_latch_nt(self):
+        # The unused nametable fetches at dots 337..=340 load `bg.latch_nt`.
+        # On scanline 0, dots 329..336 fetch tile 1 from $2001, then dots 337..340
+        # fetch tile 2 from $2002. Suppressing dot 2's NT RD on scanline 1 leaves
+        # pattern fetches at dots 5..8 using the `latch_nt` loaded at dots 337..340.
+        # https://www.nesdev.org/wiki/PPU_rendering
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2001, [0x01, 0x02]),
+            *setup_vram_cmds(0x3F00, [0x0F, 0x11, 0x21, 0x31]),
+            "w 6 0x20",
+            "w 6 0x00",
+            "w 1 0x0A",
+            "t 341",     # (1, 0): scanline 0 dots 337..340 fetched $2002 (tile 2)
+            "w 1 0x00",  # takes effect after dot 1 -> dot 2 NT RD skipped
+            "t 2",       # (1, 2)
+            "w 1 0x0A",  # takes effect after dot 3 -> dots 5..8 fetch PT using latch_nt
+            "t 25",      # emit tile 2 at x=16..23
+            "px 18 1",
+        )
+        self.assertEqual(out[0], "031")
 
 
 if __name__ == "__main__":
