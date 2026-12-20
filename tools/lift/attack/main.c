@@ -9,6 +9,7 @@
 #include "detectors.h"
 #include "lift.h"
 #include "lifted.h"
+#include "novel_driver.h"
 #include "pad.h"
 
 #include <errno.h>
@@ -1712,13 +1713,14 @@ static int cmd_replay(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: lift-attack <baseline|fuzz|beam|replay> ...\n");
+        fprintf(stderr, "usage: lift-attack <baseline|fuzz|beam|replay|novel> ...\n");
         return 2;
     }
     if (strcmp(argv[1], "baseline") == 0) return cmd_baseline(argc - 1, argv + 1);
     if (strcmp(argv[1], "fuzz") == 0)     return cmd_fuzz(argc - 1, argv + 1);
     if (strcmp(argv[1], "beam") == 0)     return cmd_beam(argc - 1, argv + 1);
     if (strcmp(argv[1], "replay") == 0)   return cmd_replay(argc - 1, argv + 1);
+    if (strcmp(argv[1], "novel") == 0)    return cmd_novel(argc - 1, argv + 1);
     fprintf(stderr, "unknown subcommand '%s'\n", argv[1]);
     return 2;
 }
