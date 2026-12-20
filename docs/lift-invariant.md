@@ -6,6 +6,22 @@ in `tests/test_lift_vsa.py`. All tools read any NROM cartridge image at run time
 game-specific tables, physics, or hard-coded addresses; every address below was measured from the
 target image (`Super Mario Bros. (W) [!]`) via the analyser, standalone checker, and console traces.
 
+> **Withdrawn, 2026-12-20: nothing on this page is a checked bound.** A read-only review of
+> `check.c` and the step it shares with the analyser
+> ([#32](https://github.com/mikolalysenko/ratnes/issues/32)) found that the checker accepts
+> false certificates, and every one of its scripts was rerun on a clean build of this folder.
+> The plainest: a hand-built certificate of one node, whose only edge executes no instruction
+> and returns to its own node, is accepted for any program with any bound. Others: the
+> recogniser for jump-table dispatch keeps one target of several; a compare against a table at
+> the top of ROM whose index wraps is evaluated against the wrong memory; a push with a
+> multi-valued stack pointer bypasses the relational budget; an interrupt taken in the reset
+> code's window or in a long handler is not modelled; the dummy reads of indexed modes and the
+> first write of a read-modify-write are missing. Read every "certified" and "checked" below as
+> "accepted by `check`". What the analysis observed about the game (where its code stays in
+> bounds only by facts relating several bytes, and the two overflows that are real) stands as
+> observation; both overflows were confirmed on the console ([lift-attack.md](lift-attack.md)).
+> The repair is in progress, with each of the reviewer's programs as a test.
+
 ## Round 2 in brief
 
 What the second round added, in words; the measurements behind each line are in sections 7 to 9,
