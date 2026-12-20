@@ -6,6 +6,7 @@ polling across oracle policies, and every side condition), and—when the privat
 Super Mario Bros. image and console RAM trace are present—verifies that published
 run 1715 matches all 2,048 bytes of console RAM on every frame.
 """
+import gzip
 import os
 import shutil
 import subprocess
@@ -57,6 +58,13 @@ def parse_ram_dump(stdout):
     raw = bytes.fromhex("".join(hex_lines))
     assert len(raw) == 2048, f"expected 2048 RAM bytes, got {len(raw)}"
     return raw
+
+
+def make_trace_gz(frames):
+    """Build a gzipped ramtrace-1 stream from a sequence of 2,048-byte RAM frames."""
+    raw = b"".join(frames)
+    assert len(raw) == 2048 * len(frames)
+    return gzip.compress(raw)
 
 
 class TestLiftExact(unittest.TestCase):
@@ -115,6 +123,77 @@ class TestLiftExact(unittest.TestCase):
         ram = parse_ram_dump(r.stdout)
         count = ram[0x10] | (ram[0x11] << 8)
         self.assertEqual(count, 300)
+
+    def _counter_rom_and_frames(self, count):
+        """Return (rom_path, pad_path, [ram0, ..., ram_count]) for the simple NMI counter."""
+        nmi = bytes([
+            0xA9, 0x00,       # LDA #$00
+            0x8D, 0x00, 0x20, # STA $2000
+            0xAD, 0x02, 0x20, # LDA $2002
+            0xE6, 0x10,       # INC $10
+            0xD0, 0x02,       # BNE +2
+            0xE6, 0x11,       # INC $11
+            0xA9, 0x80,       # LDA #$80
+            0x8D, 0x00, 0x20, # STA $2000
+            0x40,             # RTI
+        ])
+        rom_path = self.write_file("counter_inc.nes", build_nrom128(STD_RESET, nmi))
+        pad_path = self.write_file("counter_inc.pad", "........\n" * (count + 2))
+        frames = []
+        for s in range(count + 1):
+            r = self.run_exact("run", rom_path, "--steps", str(s), "--dump-ram")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            frames.append(parse_ram_dump(r.stdout))
+        return rom_path, pad_path, frames
+
+    def test_compare_unmatched_final_frame_is_incomplete(self):
+        # Final trace frame never matches the lifted RAM: must be INCOMPLETE, not MATCH or lag.
+        rom_path, pad_path, frames = self._counter_rom_and_frames(3)
+        bad_final = bytearray(frames[3])
+        bad_final[0x10] = 0xFF
+        bad_trace = self.write_file("incomplete.ramtrace.gz", make_trace_gz(frames[:3] + [bytes(bad_final)]))
+        r_bad = self.run_exact("run", rom_path, "--pad", pad_path, "--compare", bad_trace)
+        self.assertNotEqual(r_bad.returncode, 0, r_bad.stdout + r_bad.stderr)
+        self.assertNotIn("status=MATCH", r_bad.stdout)
+        self.assertIn("status=INCOMPLETE", r_bad.stdout)
+        self.assertIn("lag_frames=0", r_bad.stdout)
+        self.assertNotIn("first_lag_frames", r_bad.stdout)
+
+    def test_compare_match_lag_and_truncated(self):
+        rom_path, pad_path, frames = self._counter_rom_and_frames(3)
+
+        # Control: matching trace reports MATCH with 0 lag frames.
+        ok_trace = self.write_file("ok.ramtrace.gz", make_trace_gz(frames))
+        r_ok = self.run_exact("run", rom_path, "--pad", pad_path, "--compare", ok_trace)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("status=MATCH", r_ok.stdout)
+        self.assertIn("lag_frames=0", r_ok.stdout)
+
+        # Control: proved interior lag frame reports MATCH with 1 lag frame.
+        lag_trace = self.write_file("lag.ramtrace.gz", make_trace_gz([frames[0], frames[1], frames[1], frames[2], frames[3]]))
+        r_lag = self.run_exact("run", rom_path, "--pad", pad_path, "--compare", lag_trace)
+        self.assertEqual(r_lag.returncode, 0, r_lag.stdout + r_lag.stderr)
+        self.assertIn("status=MATCH", r_lag.stdout)
+        self.assertIn("lag_frames=1", r_lag.stdout)
+        self.assertIn("first_lag_frames: 2", r_lag.stdout)
+
+        # Interior proved lag followed by unmatched final frame: only the interior lag counts.
+        bad_final = bytearray(frames[3])
+        bad_final[0x10] = 0xFF
+        lag_bad = self.write_file("lag_incomplete.ramtrace.gz", make_trace_gz([frames[0], frames[1], frames[1], frames[2], bytes(bad_final)]))
+        r_lb = self.run_exact("run", rom_path, "--pad", pad_path, "--compare", lag_bad)
+        self.assertNotEqual(r_lb.returncode, 0, r_lb.stdout + r_lb.stderr)
+        self.assertNotIn("status=MATCH", r_lb.stdout)
+        self.assertIn("status=INCOMPLETE", r_lb.stdout)
+        self.assertIn("lag_frames=1", r_lb.stdout)
+        self.assertIn("first_lag_frames: 2", r_lb.stdout)
+
+        # Truncating comparison with --steps before the final frame is also INCOMPLETE.
+        r_trunc = self.run_exact("run", rom_path, "--pad", pad_path, "--compare", ok_trace, "--steps", "2")
+        self.assertNotEqual(r_trunc.returncode, 0, r_trunc.stdout + r_trunc.stderr)
+        self.assertNotIn("status=MATCH", r_trunc.stdout)
+        self.assertIn("status=INCOMPLETE", r_trunc.stdout)
+        self.assertIn("lag_frames=0", r_trunc.stdout)
 
     def test_controller_reads(self):
         # NMI: disable NMI, read $2002, strobe $4016 (1->0), read 8 bits from $4016 -> $20
