@@ -95,6 +95,10 @@ pub enum Board {
     Mmc3(board::mmc3::Mmc3),
     /// Mapper 7: AxROM.
     Axrom(board::axrom::Axrom),
+    /// Mapper 34 (submapper 2 or CHR ROM <= 8 KiB): BNROM.
+    Bnrom(board::bnrom::Bnrom),
+    /// Mapper 34 (submapper 1 or CHR ROM > 8 KiB): NINA-001 / NINA-002.
+    Nina001(board::nina001::Nina001),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -108,6 +112,73 @@ pub struct Cart {
     pub vram: Vec<u8>,
 }
 
+fn build_board(rom: &Rom) -> Result<Board, CartError>
+    ensures sem { result ≡ specs.cart_new_board rom.now }
+{
+    match rom.header.mapper {
+        0 => Ok(Board::Nrom),
+        1 => Ok(Board::Mmc1(board::mmc1::Mmc1::new())),
+        2 => Ok(Board::Uxrom(board::uxrom::Uxrom::new(rom.header.submapper))),
+        3 => Ok(Board::Cnrom(board::cnrom::Cnrom::new(rom.header.submapper))),
+        4 => {
+            // NES 2.0 submappers for mapper 4:
+            // https://www.nesdev.org/wiki/NES_2.0_submappers
+            let rev = if rom.header.nes2 {
+                match rom.header.submapper {
+                    1 => board::mmc3::Mmc3Revision::Mmc6,
+                    4 => board::mmc3::Mmc3Revision::Alt,
+                    _ => board::mmc3::Mmc3Revision::SharpB,
+                }
+            } else {
+                board::mmc3::Mmc3Revision::SharpB
+            };
+            Ok(Board::Mmc3(board::mmc3::Mmc3::with_revision(rev)))
+        }
+        7 => Ok(Board::Axrom(board::axrom::Axrom::new(rom.header.submapper))),
+        34 => {
+            // https://www.nesdev.org/wiki/INES_Mapper_034
+            // https://www.nesdev.org/wiki/NES_2.0_submappers#034:_BNROM_/_NINA-001
+            let is_nina = if rom.header.nes2 && rom.header.submapper == 1 {
+                true
+            } else if rom.header.nes2 && rom.header.submapper == 2 {
+                false
+            } else {
+                rom.chr.len() > 8192
+            };
+            if is_nina {
+                Ok(Board::Nina001(board::nina001::Nina001::new()))
+            } else {
+                Ok(Board::Bnrom(board::bnrom::Bnrom::new()))
+            }
+        }
+        other => Err(CartError::UnsupportedMapper(other)),
+    }
+}
+
+fn ppu_read_chr(cart: &Cart, addr: u16) -> u8
+    ensures sem { result ≡ specs.cart_ppu_read_chr cart.now.board cart.now.rom.chr cart.now.chr_ram addr }
+{
+    match &cart.board {
+        Board::Mmc1(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Cnrom(b) => board::read_chr(&cart.rom.chr, &cart.chr_ram, 8192, b.bank as usize, addr),
+        Board::Mmc3(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Nina001(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        _ => board::read_chr(&cart.rom.chr, &cart.chr_ram, 8192, 0, addr),
+    }
+}
+
+fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+    ensures sem { chr_ram.new ≡ specs.cart_ppu_write_chr board.now chr.now chr_ram.old addr «data» }
+{
+    match board {
+        Board::Mmc1(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Cnrom(b) => board::write_chr(chr, chr_ram, 8192, b.bank as usize, addr, data),
+        Board::Mmc3(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Nina001(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        _ => board::write_chr(chr, chr_ram, 8192, 0, addr, data),
+    }
+}
+
 impl Cart {
     pub fn new(rom: Rom) -> Result<Cart, CartError>
         ensures sem { result ≡ specs.cart_new rom }
@@ -118,27 +189,9 @@ impl Cart {
             ]
         }
     {
-        let board = match rom.header.mapper {
-            0 => Board::Nrom,
-            1 => Board::Mmc1(board::mmc1::Mmc1::new()),
-            2 => Board::Uxrom(board::uxrom::Uxrom::new(rom.header.submapper)),
-            3 => Board::Cnrom(board::cnrom::Cnrom::new(rom.header.submapper)),
-            4 => {
-                // NES 2.0 submappers for mapper 4:
-                // https://www.nesdev.org/wiki/NES_2.0_submappers
-                let rev = if rom.header.nes2 {
-                    match rom.header.submapper {
-                        1 => board::mmc3::Mmc3Revision::Mmc6,
-                        4 => board::mmc3::Mmc3Revision::Alt,
-                        _ => board::mmc3::Mmc3Revision::SharpB,
-                    }
-                } else {
-                    board::mmc3::Mmc3Revision::SharpB
-                };
-                Board::Mmc3(board::mmc3::Mmc3::with_revision(rev))
-            }
-            7 => Board::Axrom(board::axrom::Axrom::new(rom.header.submapper)),
-            other => return Err(CartError::UnsupportedMapper(other)),
+        let board = match build_board(&rom) {
+            Ok(b) => b,
+            Err(e) => return Err(e),
         };
         let mut prg_ram_total = rom.header.prg_ram.saturating_add(rom.header.prg_nvram);
         // A 512-byte trainer loads at $7000-$71FF (offset 0x1000..0x1200 in PRG RAM).
@@ -191,6 +244,8 @@ impl Cart {
             Board::Cnrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Mmc3(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Axrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Bnrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Nina001(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
         }
     }
 
@@ -206,6 +261,8 @@ impl Cart {
             Board::Cnrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
             Board::Mmc3(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Axrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Bnrom(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Nina001(b) => b.cpu_write(&mut self.prg_ram, addr, data),
         }
     }
 
@@ -219,14 +276,7 @@ impl Cart {
         let addr = addr & 0x3FFF;
         self.ppu_addr(addr);
         if addr < 0x2000 {
-            match &self.board {
-                Board::Mmc1(b) => b.ppu_read_chr(&self.rom.chr, &self.chr_ram, addr),
-                Board::Cnrom(b) => {
-                    board::read_chr(&self.rom.chr, &self.chr_ram, 8192, b.bank as usize, addr)
-                }
-                Board::Mmc3(b) => b.ppu_read_chr(&self.rom.chr, &self.chr_ram, addr),
-                _ => board::read_chr(&self.rom.chr, &self.chr_ram, 8192, 0, addr),
-            }
+            ppu_read_chr(self, addr)
         } else if (match self.rom.header.mirroring {
             Mirroring::FourScreen => true,
             _ => false,
@@ -246,14 +296,7 @@ impl Cart {
         let addr = addr & 0x3FFF;
         self.ppu_addr(addr);
         if addr < 0x2000 {
-            match &self.board {
-                Board::Mmc1(b) => b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data),
-                Board::Cnrom(b) => {
-                    board::write_chr(&self.rom.chr, &mut self.chr_ram, 8192, b.bank as usize, addr, data)
-                }
-                Board::Mmc3(b) => b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data),
-                _ => board::write_chr(&self.rom.chr, &mut self.chr_ram, 8192, 0, addr, data),
-            }
+            ppu_write_chr(&self.board, &self.rom.chr, &mut self.chr_ram, addr, data);
         } else if (match self.rom.header.mirroring {
             Mirroring::FourScreen => true,
             _ => false,
