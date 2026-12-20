@@ -1,0 +1,102 @@
+-- Writes to $4016. A PUT updates the internal bit only. When
+-- lowering OUT0 the shift bytes come from the GET input, which may
+-- be the very next cycle's input. Other strokes impose no button
+-- equality. A double write in one RMW is outside this lemma.
+-- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/Standard_controller
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Rattle.cpu.specs.Cycles use Write
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Ports use Boundary, Mask, Stable, pack, release
+from Rattle.lift.specs.Machine use LPorts, Pads, TraceAcc, apply_bus_op, release_oe
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_tick, ports_write
+from Rattle.nes.types use ports-Ports as Ports
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, not, true, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub line : ℕ → Bool
+line v = eqb (bit_and (v % 256) 1) 1
+
+pub bit : (v : ℕ) → not (eqb (bit_and v 1) 0) ≡ line v
+bit v = rw (bit_and-two-pow-sub-one 1 v, bit_and-two-pow-sub-one 1 (v % 256)) grind_qf
+
+abbrev pub bytes : Pads → List ℕ
+bytes b = b.pad0 % 256 ∷ b.pad1 % 256 ∷ []
+
+abbrev pub latch : LPorts → Bool → Pads → LPorts
+latch l b pads =
+    let load = l.strobe || b in
+    record {
+        strobe = b;
+        shift0 = cond load (pads.pad0 % 256) l.shift0;
+        shift1 = cond load (pads.pad1 % 256) l.shift1
+    }
+
+abbrev pub Capture : LPorts → Bool → Bool → List ℕ → List ℕ → Pads → Type 0
+Capture l b get ps forecast pads =
+    l.strobe ≡ true → b ≡ false → cond get ps forecast ≡ bytes pads
+
+-- After releasing any previous read, the shift register and OE
+-- are well defined for the actual and lifted states.
+abbrev update : Ports → Bool → Bool → List ℕ → Ports
+update p b get ps = ports_tick (record p { strobe = b }) get ps
+
+-- If OUT0 remains low and no port is selected, the released value
+-- is precisely the previously observed pair.
+steady : (p : Ports) (l : LPorts) (ps : List ℕ) →
+    p.out_strobe ≡ false → p.oe ≡ 0 → p.shift ≡ pack l →
+    (ports_finish_bus p 0 ps).shift ≡ pack l
+steady p l ps low off old = rw (low, off, old) refl
+
+pub change : (p : Ports) (l : LPorts) (b get : Bool)
+    (ps forecast : List ℕ) (pads : Pads) →
+    Stable p l 0 → Capture l b get ps forecast pads →
+    Boundary (update p b get ps) (not get) forecast (latch l b pads)
+change p l true true ps f pads stable capture =
+    (refl, inr refl, λ impossible. grind only (impossible))
+change p l true false ps f pads stable capture =
+    (refl, inl refl, λ impossible. grind only (impossible))
+change p l false true ps f pads stable capture =
+    (refl, inr refl, λ _.
+        let moved : (update p false true ps).shift ≡ pack (latch l false pads) =
+            elim (cases-bit l.strobe) [
+              inl high ↦ rw (stable.1 ∙ high, high) (capture high refl)
+            | inr low ↦ rw (stable.1 ∙ low, low) (stable.3 low)
+            ] in
+        steady (update p false true ps) (latch l false pads) f refl stable.2 moved)
+change p l false false ps f pads stable capture =
+    (refl, inl refl, λ _. elim (cases-bit l.strobe) [
+        inl high ↦ rw (stable.1 ∙ high, high) (capture high refl)
+      | inr low ↦
+            let moved : p.shift ≡ pack (latch l false pads) = rw low (stable.3 low) in
+            steady (update p false false ps) (latch l false pads) f (stable.1 ∙ low) stable.2 moved
+      ])
+
+abbrev pub physical : Ports → ℕ → Bool → List ℕ → Ports
+physical p v get ps =
+    ports_tick (ports_finish_bus (ports_write p v) 0 ps) get ps
+
+-- Strobe is internal until the end of the cycle. Thus it commutes
+-- with ports_finish_bus, whose choice depends on out_strobe.
+commute : (p : Ports) (v : ℕ) (get : Bool) (ps : List ℕ) →
+    physical p v get ps ≡ update (ports_finish_bus p 0 ps) (line v) get ps
+commute p v get ps =
+    ap (λ b. update (ports_finish_bus p 0 ps) b get ps) (bit v)
+
+pub write : (p : Ports) (a : TraceAcc) (v : ℕ) (get : Bool)
+    (ps forecast : List ℕ) (pads : Pads) →
+    Stable p a.ports a.prev_oe → Mask a.prev_oe →
+    Capture a.ports (line v) get ps forecast pads →
+    let after = apply_bus_op pads a (Write 16406 v) in
+    Boundary (physical p v get ps) (not get) forecast after.ports
+write p a v get ps f pads stable mask capture =
+    let l = release_oe a.ports a.prev_oe 0 pads in
+    let before = release p a.ports a.prev_oe 0 ps pads stable mask (inl refl) in
+    let high : l.strobe ≡ a.ports.strobe = sym before.0 ∙ stable.0 in
+    let chosen : Capture l (line v) get ps f pads =
+        λ up down. capture (sym high ∙ up) down in
+    let proof = change (ports_finish_bus p 0 ps) l (line v) get ps f pads before chosen in
+    subst (λ r. Boundary r (not get) f (latch l (line v) pads)) (sym (commute p v get ps)) proof

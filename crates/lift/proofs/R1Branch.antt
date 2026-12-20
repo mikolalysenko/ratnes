@@ -1,0 +1,78 @@
+-- Branch length is computed before the interrupt poll. A taken
+-- branch needs one extra read and a crossing needs a second. Check
+-- that the bus oracle has no intervening instruction boundary for
+-- each possible length.
+-- https://www.nesdev.org/wiki/CPU_interrupts#Branch_instructions_and_interrupts
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.Bus use cycles_instr_bus, no_fetch_in_tail_oracle, step_core_oracle
+from Rattle.cpu.specs.CycleStep use Core, PhExec, fetch_core
+from Rattle.cpu.specs.Instructions use
+    Instr, MRel, Mem, Op, Regs, branch_page_crossed, branch_tag, branch_target, decode_official,
+    hi8, mode_tag, op_tag, wrap16_add
+from Rattle.cpu.specs.Ops use branch_cond
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1NoEnd use pred
+from RattleGenerated.Prelude use Bool, cond, eqb, false, true, ◌≡◌
+from native.Bool use all_below, of_all_below
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym
+
+abbrev branch : Instr → Bool
+branch k = cond (eqb (mode_tag k.mode k.op) 25)
+    (elim k.mode [ MRel ↦ eqb (branch_tag k.op) (op_tag k.op) | _ ↦ false ]) true
+
+abbrev code : ℕ → Bool
+code d = elim (decode_official d) [ none ↦ true | some k ↦ branch k ]
+
+table : all_below 256 code ≡ true
+table = refl
+
+pub check : (d : ℕ) (k : Instr) → d < 256 → decode_official d ≡ some k → branch k ≡ true
+check d k small dec =
+    let ok = of_all_below 256 code table d small in rw dec at ok
+
+abbrev pub Clear : Regs → Instr → Mem → Type 0
+Clear r k rd = no_fetch_in_tail_oracle (pred (cycles_instr_bus r k rd))
+    1 (step_core_oracle (fetch_core r) (rd 0)).1 rd ≡ true
+
+abbrev rel : Op → Instr
+rel op = record { op = op; mode = MRel }
+
+abbrev start : Regs → Op → Mem → Core
+start r op rd = record (fetch_core r) {
+    opcode = rd 0; mode = 25; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1
+}
+
+pub path : (r : Regs) (op : Op) (rd : Mem) →
+    decode_official (rd 0) ≡ some (rel op) → branch_tag op ≡ op_tag op → Clear r (rel op) rd
+path r op rd dec tag =
+    let c = (step_core_oracle (fetch_core r) (rd 0)).1 in
+    let eq : c ≡ start r op rd = rw dec refl in
+    let pc = wrap16_add r.pc 2 in
+    let fix : wrap16_add (wrap16_add r.pc 1) 1 ≡ pc = omega in
+    let taken = branch_cond (branch_tag op) r.p in
+    let crossed = branch_page_crossed pc (rd 1) in
+    let n = pred (cycles_instr_bus r (rel op) rd) in
+    let test = λ (j : ℕ) (a : Core). no_fetch_in_tail_oracle j 1 a rd ≡ true in
+    let here : test n (start r op rd) = elim (cases-bit taken) [
+        inr skip ↦ rw skip refl
+      | inl go ↦
+        let jump : branch_cond (op_tag op) r.p ≡ true = rw tag at go in
+        elim (cases-bit crossed) [
+            inr same ↦ rw (go, same) (grind_qf only jump)
+          | inl change ↦
+            let page : eqb (hi8 (branch_target pc (rd 1))) (hi8 pc) ≡ false = grind only change in
+            rw (go, change) (grind_qf only (jump, fix, page)) ]
+    ] in
+    subst (test n) (sym eq) here
+
+pub clear : (r : Regs) (k : Instr) (rd : Mem) → rd 0 < 256 →
+    decode_official (rd 0) ≡ some k → eqb (mode_tag k.mode k.op) 25 ≡ true → Clear r k rd
+clear r k rd small dec rel-mode =
+    let ok = check (rd 0) k small dec in
+    let at : k.mode ≡ MRel = grind only (ok, rel-mode) in
+    let tag : branch_tag k.op ≡ op_tag k.op = grind only (ok, rel-mode, at) in
+    let eq : k ≡ rel k.op = ap (λ m. record k { mode = m }) at in
+    let taken = path r k.op rd (subst (λ i. decode_official (rd 0) ≡ some i) eq dec) tag in
+    subst (λ i. Clear r i rd) (sym eq) taken

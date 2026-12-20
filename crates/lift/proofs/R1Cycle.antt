@@ -1,0 +1,113 @@
+-- Assemble a single-cycle accounting fact from the actual bus
+-- transfer, one APU clock and RDY. There is no timing bound in
+-- this interface, even for back-to-back DMC and OAM requests.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.apu.specs.Apu use apu_clock
+from Rattle.apu.specs.Dmc use dmc_clock_timer
+from Rattle.lift.crate.proofs.R1After use call, update
+from Rattle.apu.types use Apu
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Block use Free, request
+from Rattle.lift.crate.proofs.R1Channel use Cycle, result
+from Rattle.lift.crate.proofs.R1Charges use starts
+from Rattle.lift.crate.proofs.R1Contention use Clocked
+from Rattle.lift.crate.proofs.R1Offset use kept
+from Rattle.lift.crate.proofs.R1Oam use credit, finish, left, next as remaining
+from Rattle.lift.crate.proofs.R1Ready use Contract, Given, Official, Rules, WriteSafe, holds, reach
+from Rattle.lift.crate.proofs.R1Reload use Call, Oam, clocked
+from Rattle.lift.specs.R1 use Beat, LegalInput, Open, Point, boundary, next, owner, writing
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner, dma-Dma as Dma
+from RattleGenerated.Prelude use Bool, List, false, not, true, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- d and u are the DMA controller and APU immediately after the
+-- bus transfer. No memory hypothesis is needed for the returned
+-- DMA byte. A CPU write to $4014 may change the OAM reserve.
+pub record Bus (a : Nes) (d : Dma) (u : Apu) (v : ℕ) : Type 0 where
+    pub parity : u.odd_cycle ≡ a.apu.odd_cycle
+    pub oam : (owner a ≡ Owner.Cpu → starts (pins a) ≡ false) →
+        Oam (finish (result a).0 (owner a) v) d
+    pub free : owner a ≡ Owner.Cpu → Free (result a).0 → Free d
+    pub offset : (result a).0.oam_offset < 256 → d.oam_offset < 256
+    pub phase : halted a → d.dmc_phase ≡ (result a).0.dmc_phase
+    pub bits : halted a → u.dmc.bits_remaining ≡ a.apu.dmc.bits_remaining
+
+-- CPU clock contracts are needed only when RDY was low.
+pub record Facts (a z : Nes) : Type 0 where
+    pub offset : a.dma.oam_offset < 256
+    pub official : Official a.cpu
+    pub clock : halted a → (irq : Bool) × (nmi : Bool) × Contract a.cpu z.cpu irq nmi
+    pub d : Dma
+    pub u : Apu
+    pub byte : ℕ
+    pub bus : Bus a d u byte
+    pub parity : z.apu.odd_cycle ≡ not u.odd_cycle
+    pub dmc : z.apu.dmc ≡ dmc_clock_timer u.dmc
+    pub call : Call d z.dma u.dmc (dmc_clock_timer u.dmc)
+
+-- One APU clock can run after a DMC fetch on the very same
+-- cycle. Its pre-clock sample buffer is the one in u.
+pub raw : (a z : Nes) (d : Dma) (u : Apu) (v : ℕ) → Bus a d u v →
+    z.apu ≡ apu_clock u →
+    z.dma ≡ update d u.dmc (apu_clock u).dmc (apu_clock u).odd_cycle →
+    a.dma.oam_offset < 256 → Official a.cpu →
+    (halted a → (irq : Bool) × (nmi : Bool) × Contract a.cpu z.cpu irq nmi) →
+    Facts a z
+raw a z d u v bus apu dma offset ok lines = record {
+    offset = offset; official = ok; clock = lines; d = d; u = u; byte = v;
+    bus = bus; parity = ap (λ t. t.odd_cycle) apu; dmc = ap (λ t. t.dmc) apu;
+    call = rw dma (call d u.dmc (apu_clock u).dmc (apu_clock u).odd_cycle)
+}
+
+pub size : (a z : Nes) → Facts a z → z.dma.oam_offset < 256
+size a z f =
+    let byte = f.bus.offset (kept a.dma (writing (pins a)) a.apu.odd_cycle f.offset) in
+    omega only (byte, f.call.0.0.2)
+
+pub rules : (a z : Nes) → Facts a z → Rules a z
+rules a z f = record {
+    official = f.official; clock = f.clock;
+    after = λ cpu free. request f.d z.dma (f.bus.free cpu free) f.call.0
+}
+
+active : (d : Dma) (o : Owner) (v : ℕ) → (finish d o v).oam_active ≡ d.oam_active
+active d Owner.Cpu v = refl
+active d Owner.HaltRepeat v = refl
+active d (Owner.OamRead _) v = refl
+active d (Owner.OamWrite _) v = refl
+active d (Owner.DmcRead _) v = refl
+
+schedule : (a z : Nes) (f : Facts a z) → halted a →
+    Clocked (result a).0.dmc_phase z.dma.dmc_phase
+        a.apu.dmc.bits_remaining z.apu.dmc.bits_remaining
+schedule a z f hold =
+    let transfer = clocked f.d z.dma f.u.dmc f.call in
+    rw (← f.bus.phase hold, ← f.bus.bits hold, f.dmc) transfer
+
+pub cycle : (a z : Nes) → Facts a z → WriteSafe a → Cycle a z
+cycle a z f safe =
+    let parity = f.parity ∙ ap not f.bus.parity in
+    record {
+        offset = f.offset; byte = f.byte;
+        finish = λ normal. ap (left z.dma) parity ∙ f.call.0.0.1 (not a.apu.odd_cycle)
+            ∙ (f.bus.oam normal).1 (not a.apu.odd_cycle);
+        parity = parity;
+        active = λ hold. f.call.0.0.0 ∙ (f.bus.oam (λ cpu. elim (hold cpu) [ ])).0
+            ∙ active (result a).0 (owner a) f.byte;
+        schedule = schedule a z f;
+        holds = holds a z (rules a z f) safe
+    }
+
+abbrev pub Local : CycleHooks → Point → Type 0
+Local h a = (xs : List Beat) (b : Point) (i : Input) →
+    Open h a xs b → LegalInput i → Facts b.n (next h b i).n
+
+pub every : {h : CycleHooks} {a : Point} → Local h a → boundary a.n.cpu ≡ true →
+    (xs : List Beat) (b : Point) (i : Input) →
+    Open h a xs b → LegalInput i → Cycle b.n (next h b i).n
+every {h} {a} local edge xs b i prefix ok =
+    let rule : Given h a = λ ys c j prior valid. rules c.n (next h c j).n (local ys c j prior valid) in
+    cycle b.n (next h b i).n (local xs b i prefix ok) (reach rule edge prefix)

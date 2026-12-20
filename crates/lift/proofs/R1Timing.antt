@@ -1,0 +1,121 @@
+-- Physical inputs sufficient for both countdown fields of R1Deps.
+-- Use the actual grant list and elapsed cycles in a Window. The
+-- one-bit placement on either side of the operation is shared with
+-- the interrupt and controller proofs.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Beam use
+    Cycles, Source, after-oam, approach, at-source, dist, left, near
+from Rattle.lift.crate.proofs.R1Timer use
+    At, Fits, Timing, accept, check, counted, fits, maintain, nmi, refill, spaced, stays
+from Rattle.lift.specs.Machine use LState, MIN_TICK_GAP, l_power_on
+from Rattle.lift.specs.R1 use
+    Model, Plan, Spaced, TimeLink, Window, cpu_trace, final, log, ops, plan, unit, updated
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Nes
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, false, length, true, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Reserve for grants inside an operation. UNPINNED as a physical
+-- bound. Eight is used only via the explicit span hypotheses below.
+abbrev pub reserve : ℕ
+reserve = 8
+
+abbrev pub at-beam : (Nes → ℕ) → Nes → At
+at-beam credit n = record { dist = dist n.ppu; remaining = credit n }
+
+abbrev pub timer : (Nes → ℕ) → Nes → Bool → ℕ → Bool
+timer credit n active due = fits reserve (at-beam credit n) active due
+
+abbrev pub Installed : Model → (Nes → ℕ) → Type 0
+Installed m credit = (n : Nes) (active : Bool) (due : ℕ) →
+    m.timer n active due ≡ timer credit n active due
+
+pub initial : (m : Model) (credit : Nes → ℕ) (n : Nes) (prg : List ℕ) →
+    Installed m credit → TimeLink m n (l_power_on prg)
+initial m credit n prg link = link n false 0
+
+abbrev pub count : Plan → ℕ
+count p = unit p.early + unit p.late
+
+positive : (p : Plan) → (p.early || p.late) ≡ true → 0 < count p
+positive p any = elim (cases-bit p.early) [
+    inl hit ↦ rw hit omega
+  | inr first ↦
+        let late : p.late ≡ true = grind only (any, first) in
+        rw late omega
+  ]
+
+-- Source latency is sufficient. For an induction it is simpler
+-- to keep only the actual margin in the beam potential.
+abbrev pub Recent : Ppu → Type 0
+Recent q = (p : Ppu) × (elapsed : ℕ) × (ticks : ℕ) × Source p × Cycles p q elapsed ticks × (elapsed ≤ 6986)
+
+abbrev pub Margin : Ppu → Type 0
+Margin q = 61563 ≤ left q
+
+pub sufficient : (q : Ppu) → Recent q → Margin q
+sufficient q src = omega only (at-source src.0 src.3, src.4, src.5)
+
+pub record Physical (credit : Nes → ℕ) (a b : Nes) (s : LState) (p : Plan)
+    (elapsed : ℕ) (xs : List BusOp) (active : Bool) : Type 0 where
+    pub beam : Cycles a.ppu b.ppu elapsed (count p)
+    pub after : p.late ≡ true → (p.early ≡ false) × (nmi p.kind ≡ false)
+    pub left : credit a ≤ 514
+    pub right : credit b ≤ 514
+    pub span : s.dmc_active ≡ false → elapsed ≤ credit a + reserve
+    pub source : active ≡ false → nmi p.kind ≡ true → Margin b.ppu
+    pub paid : active ≡ false → refill p ≡ false → 0 < s.until_tick →
+        elapsed + credit b ≤ counted p.kind xs + credit a
+
+pub timing : (credit : Nes → ℕ) (a b : Nes) (s : LState) (p : Plan)
+    (elapsed : ℕ) (xs : List BusOp) (active : Bool) →
+    Physical credit a b s p elapsed xs active → (active ≡ false → s.dmc_active ≡ false) →
+    Timing reserve (at-beam credit a) (at-beam credit b) elapsed p xs s.dmc_active active s.until_tick
+timing credit a b s p elapsed xs active info sticky =
+    let motion = info.beam in
+    record {
+        order = info.after;
+        near = λ quiet tick.
+            omega only (info.span quiet, near a.ppu b.ppu elapsed (count p) motion (positive p tick));
+        reset = λ quiet event. elim (cases-bit (p.early || p.late)) [
+            inl tick ↦ after-oam a.ppu b.ppu elapsed (count p) (credit b) motion (positive p tick)
+                (omega only (info.left, info.span (sticky quiet))) info.right
+          | inr missed ↦
+                let taken : nmi p.kind ≡ true = grind only (missed, event) in
+                let src = info.source quiet taken in
+                omega only (src, info.right)
+          ];
+        moves = λ _ _. approach a.ppu b.ppu elapsed (count p) motion;
+        pays = info.paid
+    }
+
+abbrev pub Target : {h : CycleHooks} {m : Model} {prg : List ℕ} →
+    (Nes → ℕ) → Window h m prg → Type 0
+Target {h} {m} {prg} credit w =
+    Physical credit w.origin.n (final w).n w.old (plan w)
+        (length (log w)) (ops (log w)) (updated prg w.old (plan w)).dmc_active
+
+pub fields : {h : CycleHooks} {m : Model} {prg : List ℕ} →
+    (credit : Nes → ℕ) (w : Window h m prg) → Installed m credit →
+    Target credit w → ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind →
+    Spaced prg w.old (plan w) × TimeLink m (final w).n (updated prg w.old (plan w))
+fields {h} {m} {prg} credit w link info bus =
+    let a = w.origin.n in
+    let b = (final w).n in
+    let s = w.old in
+    let p = plan w in
+    let t = updated prg s p in
+    let n = length (log w) in
+    let xs = ops (log w) in
+    let x = at-beam credit a in
+    let y = at-beam credit b in
+    let old = check reserve x s (sym (link a s.dmc_active s.until_tick) ∙ w.synced.time) in
+    let facts = timing credit a b s p n xs t.dmc_active info (stays prg s p) in
+    let due = maintain prg s p reserve x y n xs old bus facts in
+    (spaced prg s p reserve x y n xs old facts,
+        link b t.dmc_active t.until_tick ∙ accept reserve y t due)

@@ -1,0 +1,138 @@
+-- A clock implementation can have a restricted domain. To rule
+-- out a faster run it is enough to justify each call made BEFORE
+-- exceeding the proposed budget. A failed safety check already
+-- supplies an L path whose cost rules that prefix out.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.MachineProofs use frames_after_start_true_eq_count_ticks
+from Rattle.lift.crate.proofs.R1Bounds use r1-and-lbound
+from Rattle.lift.crate.proofs.R1Actions use decide
+from Rattle.lift.crate.proofs.R1Calls use
+    CalledClock, Calls, Clock, Step, logged, machine, one, run as sequence
+from Rattle.lift.crate.proofs.R1Clock use budget-grows, one as move
+from Rattle.lift.crate.proofs.R1Flight use Escape, Tracks, boot, look, reject
+from Rattle.lift.crate.proofs.R1Step use Covers, no-input, r1, step
+from Rattle.lift.crate.proofs.R1Wrap use Matches, one as tick, transfer as wrapped
+from Rattle.lift.specs.Machine use GoalPred
+from Rattle.lift.specs.R1 use
+    Check, GameBoundSafe, Good, IsNromPowerOn', Legal, LegalInput, Meter, Model, Point, StackSafe,
+    R1Deps, Window, budget, changed, charge, closed, next, released, reserve, root, unit, victory
+from Rattle.nes.specs.NesCycle use nes_cycle_hooks, nes_cycle_post
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use Bool, List, [], false, not, true, ◌∷◌, ◌≡◌, ◌||◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- These two relations refer to the real executable contract only.
+abbrev pub Raw : Point → List Input → Point → Type 0
+Raw a [] b = a ≡ b
+Raw a (i ∷ xs) b = (z : Nes) × (y : Output) × nes_cycle_post a.n z a.out y i
+    × Raw (logged a i z y) xs b
+
+abbrev pub BoundOnCalls : List ℕ → Nes → GoalPred → ℕ → Bool → Type 0
+BoundOnCalls prg n goal limit wait =
+    IsNromPowerOn' prg n → (o : Output) (xs : List Input) (b : Point) (i : Input)
+    (z : Nes) (y : Output) → Legal xs → LegalInput i →
+    Raw (root n o) xs b → nes_cycle_post b.n z b.out y i →
+    changed b.n z ≡ true → goal z.ram ≡ true → limit ≤ closed (not wait) (logged b i z y).meter
+
+abbrev pub OnDomain : Clock → Model → List ℕ → Type 0
+OnDomain clock m prg =
+    (w : Window (nes_cycle_hooks (machine clock)) m prg) → Good w →
+    (b : Point) (z : Nes) (y : Output) → Matches w.here b →
+    nes_cycle_post b.n z b.out y w.input → CalledClock clock b.n b.out w.input z
+
+-- Both the power-on clock and the Start clock are monotone
+-- along a prefix, including a first Start on the very last cycle.
+abbrev pub price : Bool → Point → Input → ℕ
+price wait a i = budget (not wait) (reserve a.meter i)
+
+pub paid : (wait : Bool) (a : Point) (i : Input) (z : Nes) (y : Output) →
+    changed a.n z ≡ true → price wait a i ≤ closed (not wait) (logged a i z y).meter
+paid false a i z y ends = omega
+paid true a i z y ends = rw ends omega
+
+rise : (wait : Bool) (a : Point) (i : Input) (z : Nes) (y : Output) (j : Input) →
+    price wait a i ≤ price wait (logged a i z y) j
+rise false a i z y j = omega
+rise true a i z y j = budget-grows (reserve a.meter i) (reserve (logged a i z y).meter j)
+    (move a.meter i j (changed a.n z))
+
+pub grows : (wait : Bool) (a : Point) (i : Input) (z : Nes) (y : Output) (xs : List Input)
+    (b : Point) (j : Input) → Raw (logged a i z y) xs b → price wait a i ≤ price wait b j
+grows wait a i z y [] b j same =
+    subst (λ x. price wait a i ≤ price wait x j) same (rise wait a i z y j)
+grows wait a i z y (k ∷ xs) b j path =
+    let c = logged a i z y in
+    omega only (rise wait a i z y k, grows wait c k path.0 path.1 xs b j path.3)
+
+pub allowed : {check : Check} {prg : List ℕ} {limit : ℕ} {g : GoalPred} (wait : Bool) (t : Meter) →
+    GameBoundSafe check prg g limit wait → budget (not wait) t < limit →
+    Escape check prg t → ⊥
+allowed true t game cheap bad = bad.3 ((game bad.0 bad.1 bad.2).1 (omega only (bad.5, cheap)))
+allowed false t game cheap bad =
+    bad.3 ((game bad.0 bad.1 bad.2).1
+        (omega only (bad.4, cheap, frames_after_start_true_eq_count_ticks bad.0)))
+
+pub actual : {clock : Clock} {check : Check} {prg : List ℕ} {n : Nes} {limit : ℕ}
+    (g : GoalPred) (wait : Bool)
+    (d : R1Deps check (nes_cycle_hooks (machine clock)) prg n) →
+    GameBoundSafe check prg g limit wait → OnDomain clock d.model prg →
+    (a b : Point) (i : Input) (z : Nes) (y : Output) →
+    Matches a b → LegalInput i → Tracks check (nes_cycle_hooks (machine clock)) d.model prg a i →
+    price wait b i < limit → nes_cycle_post b.n z b.out y i → Step clock b i z y
+actual {clock} {check} {prg} {n} {limit} g wait d game sound a b i z y exact legal tracked cheap called =
+    let cost : price wait a i < limit =
+        subst (λ t. budget (not wait) (reserve t i) < limit) exact.3 cheap in
+    let exclude = allowed wait (reserve a.meter i) game cost in
+    elim tracked [
+      inl failure ↦ absurd (exclude failure)
+    | inr f ↦
+        let w = look f legal released no-input in
+        elim (decide d w) [
+          inr bad ↦ absurd (exclude (reject f bad))
+        | inl ok ↦ (called, sound w ok b z y exact called) ]
+    ]
+
+-- Work backwards only for the price inequality. The simulation
+-- and validation of the clock proceed in execution order.
+pub prefix : {clock : Clock} {check : Check} {prg : List ℕ} {n : Nes} {limit : ℕ}
+    (g : GoalPred) (wait : Bool)
+    (d : R1Deps check (nes_cycle_hooks (machine clock)) prg n) →
+    GameBoundSafe check prg g limit wait → OnDomain clock d.model prg →
+    (a b : Point) (xs : List Input) (c : Point) (j : Input) (z : Nes) (y : Output) →
+    Matches a b → Covers check (nes_cycle_hooks (machine clock)) d.model prg a →
+    Legal xs → LegalInput j → Raw b xs c → nes_cycle_post c.n z c.out y j →
+    price wait c j < limit → Calls clock b xs c × Step clock c j z y
+prefix {clock} g wait d game sound a b [] c j z y exact inv _ legal same last cheap =
+    let at = subst (Matches a) same exact in
+    (same, actual {clock = clock} g wait d game sound a c j z y at legal (inv j legal) cheap last)
+prefix {clock} {check} {prg} {n} {limit} g wait d game sound a b (i ∷ xs) c j z y exact inv valid legal path last cheap =
+    let h = nes_cycle_hooks (machine clock) in
+    let cost : price wait b i < limit = omega only (grows wait b i path.0 path.1 xs c j path.3, cheap) in
+    let now = inv i valid.0 in
+    let call = actual {clock = clock} g wait d game sound a b i path.0 path.1 exact valid.0 now cost path.2 in
+    let b' = logged b i path.0 path.1 in
+    let ok = tick h a b i b' exact (one clock b i path.0 path.1 call) in
+    let rest = prefix {clock = clock} g wait d game sound (next h a i) b' xs c j z y ok.0
+        (λ k yes. step d a i k valid.0 yes now) valid.1 legal path.3 last cheap in
+    ((path.0, path.1, call, rest.0), rest.1)
+
+pub transfer : {clock : Clock} {check : Check} {prg : List ℕ} {n : Nes} {limit : ℕ}
+    (g : GoalPred) (wait : Bool)
+    (d : R1Deps check (nes_cycle_hooks (machine clock)) prg n) →
+    GameBoundSafe check prg g limit wait → OnDomain clock d.model prg →
+    StackSafe g → BoundOnCalls prg n g limit wait
+transfer {clock} {check} {prg} {n} {limit} g wait d game sound stack on o xs b i z y valid ok run last end goal =
+    let first = root n o in
+    let exact : Matches first first = (refl, refl, rw on.4 refl, refl) in
+    let below : (limit ≤ price wait b i) ⊎ (price wait b i < limit) = omega in
+    elim below [
+      inl high ↦ omega only (high, paid wait b i z y end)
+    | inr low ↦
+        let proof = prefix {clock = clock} g wait d game sound first first xs b i z y exact
+            (λ k yes. inr (boot d on o k yes)) valid ok run last low in
+        let h = nes_cycle_hooks (machine clock) in
+        let model = r1-and-lbound check h prg n g stack limit wait (r1 check h prg n d) game in
+        wrapped h prg n g limit wait model on o xs i b (logged b i z y) valid ok
+            (sequence clock first xs b proof.0) (one clock b i z y proof.1) end goal
+    ]

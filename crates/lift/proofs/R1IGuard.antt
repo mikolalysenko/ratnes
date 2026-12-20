@@ -1,0 +1,90 @@
+-- At an admitted PC the I flag is set. Carry it up to the
+-- final poll on the modes that can change it there. An earlier
+-- update, e.g. the restored P in RTI, may allow IRQ but the
+-- resulting boundary then still has I clear.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use
+    Core, IKNmi, IKReset, PhExec, PhFetch, PhInterrupt, exec_clock
+from Rattle.cpu.specs.Interrupts use IntLatches, poll_or_spec, poll_spec
+from Rattle.cpu.specs.Live use LiveCpu, exec_clock_live, finish_live, is_fetch
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1IMode use early, same
+from Rattle.lift.crate.proofs.R1Select use ExecPhase
+from Rattle.lift.crate.proofs.R1Shadow use last-branch
+from Rattle.lift.crate.proofs.R1Split use exec as by-mode
+from Rattle.lift.crate.proofs.R1Sticky use ExecMode
+from RattleGenerated.Prelude use Bool, eqb, false, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+abbrev pub vector : Core → Bool
+vector c = elim c.int_kind [
+    IKNmi ↦ c.vec_nmi | IKReset ↦ not c.vec_nmi | _ ↦ false ]
+
+abbrev pub gate : Core → Bool
+gate c = elim c.phase [
+    PhInterrupt ↦ not (eqb c.step 0) || not (flag_i c.p) || vector c
+  | _ ↦ true ]
+
+abbrev pub Guard : LiveCpu → Type 0
+Guard a =
+    (gate a.core ≡ true) ×
+    (a.core.phase ≡ PhExec →
+        (early a.core.mode ≡ false → flag_i a.core.p ≡ true)
+        × (eqb a.core.mode 25 ≡ true → eqb a.core.step 1 ≡ false → a.lat.run_irq ≡ false))
+
+pub finish : (c : Core) (l : IntLatches) →
+    (flag_i c.p ≡ true → l.run_irq ≡ false) → Guard (finish_live c l)
+finish c l masked = elim (cases-bit l.run_nmi) [
+    inl nmi ↦ rw nmi (grind, λ bad. absurd (grind only bad))
+  | inr pass ↦ elim (cases-bit l.run_irq) [
+        inl irq ↦ rw (pass, irq) (grind only (masked, irq), λ bad. absurd (grind only bad))
+      | inr fetch ↦ rw (pass, fetch) (refl, λ bad. absurd (grind only bad)) ] ]
+
+pub masked : (a : LiveCpu) (d : ℕ) → Guard a → a.core.phase ≡ PhExec →
+    is_fetch (exec_clock a.core d).phase ≡ true → flag_i (exec_clock a.core d).p ≡ true →
+    flag_i a.core.p ≡ true
+masked a d ok ph end now = elim (cases-bit (early a.core.mode)) [
+    inl changed ↦
+        let eq = same a.core d ph (end ∙ sym changed) in
+        ap flag_i (sym eq) ∙ now
+  | inr late ↦ (ok.1 ph).0 late ]
+
+pub middle : ExecPhase → ExecMode → (a : LiveCpu) (d : ℕ) (l : IntLatches) →
+    Guard a → a.core.phase ≡ PhExec → is_fetch (exec_clock a.core d).phase ≡ false →
+    (eqb a.core.mode 25 ≡ true → l.run_irq ≡ false) →
+    Guard (record { core = exec_clock a.core d; lat = l })
+middle phase mode a d l ok ph busy branch =
+    let u = exec_clock a.core d in
+    let tag = mode a.core d in
+    let rem : u.phase ≡ PhExec = elim (phase a.core d ph) [
+        inl work ↦ work | inr end ↦ absurd (grind only (busy, end)) ] in
+    (rw rem refl, λ _. (λ late.
+        let no : early a.core.mode ≡ false = ap early (sym tag) ∙ late in
+        let eq = same a.core d ph (busy ∙ sym no) in
+        ap flag_i eq ∙ (ok.1 ph).0 no,
+        λ rel _. branch (rw tag at rel)))
+
+pub execute : ExecPhase → ExecMode → (a : LiveCpu) (d : ℕ) →
+    a.core.phase ≡ PhExec → Guard a → Guard (exec_clock_live a.core a.lat d)
+execute phase mode a d ph ok =
+    let c = a.core in let u = exec_clock c d in let l = a.lat in
+    let vote = poll_spec l c.p in
+    let end : is_fetch u.phase ≡ true → Guard (finish_live u vote) = λ done.
+        finish u vote (λ high. grind only (masked a d ok ph done high)) in
+    let start : eqb c.mode 25 ≡ true → vote.run_irq ≡ false = λ br.
+        let disabled = (ok.1 ph).0 (grind only br) in
+        grind only disabled in
+    let voted = (ok.1 ph).1 in
+    by-mode Guard c l d
+        (λ _ _. end)
+        (λ _ _ mid. middle phase mode a d vote ok ph mid start)
+        (λ br late _ _. finish u l (λ _. voted br late))
+        (λ br late _ mid. middle phase mode a d l ok ph mid (λ _. voted br late))
+        (λ br late last.
+            let disabled = (ok.1 ph).0 (grind only br) in
+            finish u (poll_or_spec l c.p) (λ _. grind only (disabled, voted br late)))
+        (λ _. end)
+        (λ plain mid. middle phase mode a d l ok ph mid (λ br. absurd (grind only (br, plain))))

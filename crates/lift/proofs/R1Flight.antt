@@ -1,0 +1,149 @@
+-- The induction invariant. The source may be anywhere inside RESET,
+-- an instruction, an interrupt, or a run of stalls. The L execution
+-- still ends at the last boundary. Reserve no time for an extra cycle.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.cpu.specs.StateCodec use encode_phase_tag
+from Rattle.cpu.types use Cpu, Exec, Fetch, Interrupt, Jammed, Phase
+from Rattle.lift.crate.proofs.R1Clock use
+    Credit, Forward, advance, budget-grows, first-append, from-credit, moved, release, stay
+from Rattle.lift.crate.proofs.R1Ram use interim-ram, one-more, trans, unchanged
+from Rattle.lift.specs.Machine use
+    LEvent, LState, apply_ram_writes, count_ticks, cpu_at_fetch, frames_after_start, l_power_on,
+    regs_of_cpu, run_nil
+from Rattle.lift.specs.R1 use
+    Aligned, Beat, Check, FetchProjection, Good, IsNromPowerOn', LegalInput, Meter, Model,
+    Open, Path, Point, R1Deps, RegLink, SafeAt, SameData, Window, beat, boundary, boundary_at,
+    budget, final, first, fresh, grant, log, more, next, ops, released, reserve, retiring, root, unit
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use Bool, List, [], eqb, false, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Decode via the same byte at offset nine that Machine uses.
+tag-fetch : (p : Phase) → eqb (encode_phase_tag p) 0 ≡ true → p ≡ Fetch
+tag-fetch Fetch _ = refl
+tag-fetch Exec bad = absurd (grind only (bad))
+tag-fetch Interrupt bad = absurd (grind only (bad))
+tag-fetch Jammed bad = absurd (grind only (bad))
+
+pub fetched : (c : Cpu) → cpu_at_fetch c ≡ true → c.phase ≡ Fetch
+fetched c at = tag-fetch c.phase at
+
+pub is-boundary : (c : Cpu) → cpu_at_fetch c ≡ true → boundary c ≡ true
+is-boundary c at = ap (λ p. boundary_at p c.seq.step) (fetched c at)
+
+at-registers : (prg : List ℕ) (c : Cpu) (s : LState) →
+    RegLink prg c s.regs → cpu_at_fetch c ≡ true → s.regs ≡ regs_of_cpu c
+at-registers prg c s link at = elim link [
+    inl ok ↦ ok
+  | inr reset ↦ absurd (grind only (reset.0, fetched c at))
+  ]
+
+pub record Flight (h : CycleHooks) (m : Model) (prg : List ℕ) (a : Point) (i : Input) : Type 0 where
+    pub origin : Point
+    pub past : List Beat
+    pub old : LState
+    pub events : List LEvent
+    pub path : Path prg events old
+    pub synced : Aligned m prg origin.n (first past i) old
+    pub span : Open h origin past a
+    pub between : (origin ≡ a) ⊎ (boundary a.n.cpu ≡ false)
+    pub ram : a.n.ram ≡ apply_ram_writes old.ram (ops past)
+    pub data_ok : SameData old.ram a.n.ram
+    pub paid : Credit events (reserve origin.meter (first past i))
+    pub moved_on : Forward (reserve origin.meter (first past i)) (reserve a.meter i)
+
+-- A decoding or guard failure persists at every longer prefix. It
+-- carries the offending L path and both time bounds.
+abbrev pub Escape : Check → List ℕ → Meter → Type 0
+Escape check prg t =
+    (es : List LEvent) × (s : LState) × Path prg es s × (SafeAt check prg s → ⊥)
+    × (count_ticks es ≤ t.ticks) × (frames_after_start false es ≤ budget false t)
+
+abbrev pub Tracks : Check → CycleHooks → Model → List ℕ → Point → Input → Type 0
+Tracks check h m prg a i = Escape check prg (reserve a.meter i) ⊎ Flight h m prg a i
+
+pub launch : {h : CycleHooks} {m : Model} {prg : List ℕ} {a : Point} {i : Input}
+    (s : LState) (es : List LEvent) → Path prg es s → Aligned m prg a.n i s →
+    Credit es (reserve a.meter i) → Flight h m prg a i
+launch {h} {m} {prg} {a} {i} s es path link paid = record {
+    origin = a; past = []; old = s; events = es; path = path;
+    synced = link; span = fresh; between = inl refl; ram = sym link.ram;
+    data_ok = unchanged s.ram a.n.ram link.ram; paid = paid; moved_on = stay (reserve a.meter i);
+}
+
+pub boot : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) → IsNromPowerOn' prg n →
+    (o : Output) (i : Input) → LegalInput i → Flight h d.model prg (root n o) i
+boot {check} {h} {prg} {n} d start o i ok =
+    let initial = d.initial start i ok in
+    let link : Aligned d.model prg n i (l_power_on prg) = record {
+        usable = initial.0; ram = sym start.3;
+        regs = inr (start.10, start.11, start.12, refl);
+        signals = initial.1; joy = initial.2; time = initial.3;
+    } in
+    launch (l_power_on prg) [] run_nil link (refl, omega, λ bad. grind only (bad))
+
+abbrev pub look : {h : CycleHooks} {m : Model} {prg : List ℕ} {a : Point} {i : Input} →
+    Flight h m prg a i → LegalInput i → (j : Input) → LegalInput j → Window h m prg
+look {h} {m} {prg} {a} {i} f ok j later = record {
+    origin = f.origin; past = f.past; here = a; old = f.old; input = i; future = j;
+    synced = f.synced; flight = f.span; valid = ok; possible = later;
+}
+
+pub extend-escape : {check : Check} {prg : List ℕ} (a b : Meter) →
+    Escape check prg a → Forward a b → Escape check prg b
+extend-escape a b err f = (err.0, err.1, err.2, err.3, omega only (err.4, f.0),
+    omega only (err.5, budget-grows a b f))
+
+pub reject : {check : Check} {h : CycleHooks} {m : Model} {prg : List ℕ} {a : Point} {i : Input}
+    (f : Flight h m prg a i) → (SafeAt check prg f.old → ⊥) → Escape check prg (reserve a.meter i)
+reject {check} {h} {m} {prg} {a} {i} f bad =
+    let t = reserve f.origin.meter (first f.past i) in
+    (f.events, f.old, f.path, bad, omega only (f.paid.0, f.moved_on.0),
+     omega only (from-credit f.events t f.paid, budget-grows t (reserve a.meter i) f.moved_on))
+
+pub suspended : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) {a : Point} {i : Input}
+    (f : Flight h d.model prg a i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
+    let w = look f ok j later in
+    Good w → retiring w ≡ false → Flight h d.model prg (next h a i) j
+suspended {check} {h} {prg} {n} d {a} {i} f ok j later pass wait =
+    let w = look f ok j later in
+    let b = next h a i in
+    let eq = first-append f.past a i j in
+    let forward = advance (reserve f.origin.meter (first f.past i)) (reserve a.meter i)
+        (reserve b.meter j) f.moved_on (moved h a i j) in
+    let edge = interim-ram a.n b.n (d.writes w pass) (d.interim w pass wait f.ram) in
+    record {
+        origin = f.origin; past = log w; old = f.old; events = f.events; path = f.path;
+        synced = subst (λ x. Aligned d.model prg f.origin.n x f.old) (sym eq) f.synced;
+        span = more f.span ok wait; between = inr wait;
+        ram = one-more f.old.ram f.past (beat a i) b.n f.ram (d.writes w pass);
+        data_ok = trans f.old.ram a.n.ram b.n.ram f.data_ok edge;
+        paid = subst (λ x. Credit f.events (reserve f.origin.meter x)) (sym eq) f.paid;
+        moved_on = subst (λ x. Forward (reserve f.origin.meter x) (reserve b.meter j))
+            (sym eq) forward;
+    }
+
+pub fetch : {check : Check} {h : CycleHooks} {m : Model} {prg : List ℕ} (a : Point) →
+    Tracks check h m prg a released → FetchProjection check prg a
+fetch {check} {h} {m} {prg} a tracking at =
+    let paid : budget false (reserve a.meter released) ≡ budget false a.meter =
+        ap (λ b. a.meter.billed + unit b) (release a.meter) in
+    elim tracking [
+      inl err ↦ (err.0, err.1, err.2, omega only (err.5, paid), inr (err.3, err.4))
+    | inr f ↦ elim f.between [
+        inl same ↦
+            let sync = subst (λ u. Aligned m prg u.n (first f.past released) f.old) same f.synced in
+            let regs = at-registers prg a.n.cpu f.old sync.regs at in
+            let time = from-credit f.events (reserve f.origin.meter (first f.past released)) f.paid in
+            let later = budget-grows (reserve f.origin.meter (first f.past released))
+                (reserve a.meter released) f.moved_on in
+            let ticks = f.paid.0 ∙ ap (λ u. u.meter.ticks) same in
+            (f.events, f.old, f.path, omega only (time, later, paid), inl (sync.ram, regs, ticks))
+      | inr between ↦ absurd (grind only (between, is-boundary a.n.cpu at))
+      ]
+    ]

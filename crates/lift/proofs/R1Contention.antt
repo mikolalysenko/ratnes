@@ -1,0 +1,158 @@
+-- Local proof for the stalled branches of dma_step. The update
+-- following a stall may enqueue a new DMC request only on rollover
+-- of the output unit. In particular a sample byte never materializes
+-- on a second GET just because the DMA unit is still halted.
+-- https://www.nesdev.org/wiki/APU_DMC
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Dmc use distance, finish as done, progress, rank, reserve
+from Rattle.lift.crate.proofs.R1Oam use cap, finish, left, next, running, work
+from Rattle.lift.crate.proofs.R1Priority use boost, fuel, launch, meter, serve, stolen
+from Rattle.nes.specs.Dma use dma_step_oam
+from Rattle.nes.types use
+    dma-BusOwner as BusOwner, dma-Dma as Dma, dma-DmcPhase as Phase
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, not, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Pair : Type 0
+Pair = Dma × BusOwner
+
+-- Inputs x and y are the bit counts before and after the APU
+-- clock. p is the scheduler phase returned by arbitration.
+abbrev pub Clocked : Phase → Phase → ℕ → ℕ → Type 0
+Clocked p q x y =
+    (x ≤ y + 1) × ((q ≡ p) ⊎ ((p ≡ Phase.Idle) × (x ≤ 1) × (y ≡ 8)
+        × ((g : Bool) → boost q g ≡ 0)))
+
+pub unchanged : (p q : Phase) (x y : ℕ) (g : Bool) →
+    Clocked p q x y → boost q g ≡ boost p g
+unchanged p q x y g step = elim step.1 [
+    inl same ↦ ap (λ v. boost v g) same
+  | inr roll ↦ rw roll.0 (roll.3 g)
+  ]
+
+abbrev pub Debit : ℕ → Bool → ℕ → Pair → Type 0
+Debit amount g x pair = (v y : ℕ) (q : Phase) → Clocked pair.0.dmc_phase q x y →
+    1 + meter (next pair g v) pair.0.oam_active q (not g) y ≤ amount
+
+abbrev pub Served : ℕ → Bool → ℕ → Pair → Type 0
+Served amount g x pair = (pair.1 ≡ BusOwner.Cpu) ⊎ Debit amount g x pair
+
+-- An inactive OAM can only have zero or 514 units left.
+released : (d : Dma) (o : BusOwner) (g : Bool) (v : ℕ) →
+    d.oam_active ≡ false → next (d, o) g v < 514 → next (d, o) g v ≡ 0
+released d o g v off small =
+    let z = finish d o v in
+    let stop : z.oam_active ≡ false = same d o v ∙ off in
+    let low : left z (not g) < 514 = small in
+    let zero : left z (not g) ≡ 0 = elim (cases-bit z.oam_pending) [
+        inl pending ↦ absurd (omega only (rw (stop, pending) at low))
+      | inr free ↦ rw (stop, free) refl
+      ] in zero
+  where
+    same : (d : Dma) (o : BusOwner) (v : ℕ) → (finish d o v).oam_active ≡ d.oam_active
+    same d BusOwner.Cpu v = refl
+    same d BusOwner.HaltRepeat v = refl
+    same d (BusOwner.OamRead _) v = refl
+    same d (BusOwner.OamWrite _) v = refl
+    same d (BusOwner.DmcRead _) v = refl
+
+oam-phase : (d : Dma) (g : Bool) → (dma_step_oam d g).0.dmc_phase ≡ d.dmc_phase
+oam-phase d true = elim (cases-bit d.oam_have_byte) [
+    inl align ↦ rw align refl
+  | inr get ↦ rw get refl
+  ]
+oam-phase d false = elim (cases-bit d.oam_have_byte) [
+    inl put ↦ rw put refl
+  | inr align ↦ rw align refl
+  ]
+
+-- An active OAM cycle for which a GET was not stolen.
+pub service : (d : Dma) (p : Phase) (g : Bool) (x : ℕ) →
+    d.oam_active ≡ true → d.oam_offset < 256 → boost d.dmc_phase (not g) ≤ boost p g + 2 →
+    Debit (meter (left d g) true p g x) g x (dma_step_oam d g)
+service d p g x active byte enough v y q post =
+    let r = dma_step_oam d g in
+    let actual = unchanged r.0.dmc_phase q x y (not g) post
+        ∙ ap (λ phase. boost phase (not g)) (oam-phase d g) in
+    let paid = running d g v active byte in
+    let max = cap d g in
+    let free : r.0.oam_active ≡ false → next r g v ≡ 0 =
+        λ off. released r.0 r.1 g v off (omega only (paid, max)) in
+    serve (left d g) (next r g v) r.0.oam_active p q g x y
+        (omega only paid) free (omega only (actual, enough))
+
+-- The DMC wins this GET against an active OAM.
+pub steal : (d : Dma) (x : ℕ) → d.oam_active ≡ true →
+    Debit (meter (left d true) true Phase.Read true x) true x
+        (record d { dmc_phase = Phase.Idle }, BusOwner.DmcRead d.dmc_addr)
+steal d x active v y q post =
+    let loss : left d false ≤ left d true + 1 =
+        elim (cases-bit d.oam_have_byte) [
+          inl align ↦ rw (active, align) omega
+        | inr ready ↦ rw (active, ready) omega
+        ] in
+    let off = unchanged Phase.Idle q x y false post in
+    let ok = stolen (left d true) (left d false) q x y loss off in
+    rw active (rw active at ok)
+
+-- Halt for the pending OAM request. A simultaneous DMC halt
+-- can give the new scheduler at most two units of extra work.
+pub begin : (d : Dma) (p : Phase) (g : Bool) (x : ℕ) →
+    d.oam_active ≡ true → boost d.dmc_phase (not g) ≤ 2 →
+    Debit (meter 514 false p g x) g x (d, BusOwner.HaltRepeat)
+begin d p g x active tiny v y q post =
+    let low : left d (not g) ≤ 513 = elim (cases-bit g) [
+        inr put ↦ rw (active, put) omega
+      | inl get ↦ elim (cases-bit d.oam_have_byte) [
+            inl hold ↦ rw (active, get, hold) omega
+          | inr wait ↦ rw (active, get, wait) omega
+          ]
+      ] in
+    let next-ok = unchanged d.dmc_phase q x y (not g) post in
+    let ok = launch (left d (not g)) p q g x y low (omega only (tiny, next-ok)) in
+    rw active (rw active at ok)
+
+-- No OAM operation is active. Through DMC dummy and alignment
+-- cycles the pending OAM flag does not change.
+pub count : (d : Dma) (p : Phase) (g : Bool) (x : ℕ) →
+    d.oam_active ≡ false → (d.dmc_phase ≡ Phase.Idle → ⊥) →
+    0 < distance d.dmc_phase (not g) →
+    1 + distance d.dmc_phase (not g) ≤ distance p g →
+    Debit (meter (left d g) false p g x) g x (d, BusOwner.HaltRepeat)
+count d p g x inactive busy pos earlier v y q post =
+    let same : q ≡ d.dmc_phase = elim post.1 [
+        inl eq ↦ eq
+      | inr again ↦ elim (busy again.0) [ ]
+      ] in
+    let fall = progress (distance p g) (distance d.dmc_phase (not g)) x y earlier post.0 in
+    let small : eqb (distance d.dmc_phase (not g)) 0 ≡ false = grind only pos in
+    let large : eqb (distance p g) 0 ≡ false = grind only earlier in
+    rw (inactive, same, small, large) (omega only fall)
+
+-- The last stolen cycle is either a DMC sample read or a
+-- one-cycle abort. The update after the APU tick may re-request.
+end-rank : (p : Phase) (g : Bool) (x y : ℕ) (q : Phase) →
+    distance p g ≡ 1 → Clocked Phase.Idle q x y →
+    1 + rank q (not g) y ≤ rank p g x
+end-rank p g x y q last post =
+    let request : (q ≡ Phase.Idle) ⊎ ((x ≤ 1) × (y ≡ 8)) =
+        elim post.1 [ inl eq ↦ inl eq | inr again ↦ inr (again.1, again.2) ] in
+    rw last (done q (not g) x y request)
+
+pub finish-read : (d : Dma) (x : ℕ) → d.oam_active ≡ false →
+    Debit (meter (left d true) false Phase.Read true x) true x
+        (record d { dmc_phase = Phase.Idle }, BusOwner.DmcRead d.dmc_addr)
+finish-read d x idle v y q post =
+    let fall = end-rank Phase.Read true x y q refl post in
+    rw idle (omega only fall)
+
+pub finish-abort : (d : Dma) (x : ℕ) → d.oam_active ≡ false →
+    Debit (meter (left d false) false Phase.Abort false x) false x
+        (record d { dmc_phase = Phase.Idle }, BusOwner.HaltRepeat)
+finish-abort d x idle v y q post =
+    let fall = end-rank Phase.Abort false x y q refl post in
+    rw idle (omega only fall)

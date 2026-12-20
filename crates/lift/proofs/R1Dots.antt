@@ -1,0 +1,100 @@
+-- Compose actual dot transitions and register accesses in arbitrary
+-- order. Keep the PPU's u64 counter and the number of tick events
+-- separate until the whole CPU cycle is known to contain at most one.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Beam use
+    Cycles, Motion, Span, access, advances, combine, cycle, join, raw, unique
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Wrap use mod64
+from Rattle.lift.specs.R1 use Point, changed, next, unit
+from Rattle.nes.specs.Clock use dots_in_cycle, frame_dots
+from Rattle.nes.specs.MemoryMap use CycleHooks, core_of
+from Rattle.cart.types use Ntsc
+from Rattle.nes.types use Input
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, eqb, false, not, true, ◌≡◌, ◌⊎◌
+from native.Nat use mod-add-mod
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The unadjusted distance decreases by at least one. Combined
+-- with the adjusted potential, this also bounds a frame from above.
+abbrev pub Pace : Ppu → Ppu → ℕ → ℕ → Type 0
+Pace a b d x = d + raw b ≤ raw a + frame_dots Ntsc * x
+
+pub pace : (p q : Ppu) (x : ℕ) → Motion p q x → Pace p q 1 x
+pace p q x motion = elim motion [
+    inl hit ↦ rw (hit.0, hit.1, hit.2, hit.3, hit.4) omega
+  | inr miss ↦ elim miss.1 [
+        inl step ↦ omega only (miss.0, step)
+      | inr skip ↦ rw (miss.0, skip.0, skip.1, skip.2, skip.3) omega ] ]
+
+abbrev pub Dots : Ppu → Ppu → ℕ → ℕ → Type 0
+Dots a b d x =
+    Span a b d x × (b.vblanks ≡ (a.vblanks + x) % mod64) × Pace a b d x
+
+pub dot : (p q : Ppu) (x : ℕ) → Motion p q x →
+    q.vblanks ≡ (p.vblanks + x) % mod64 → Dots p q 1 x
+dot p q x motion v = (advances p q x motion, v, pace p q x motion)
+
+pub register : (p q : Ppu) → p.vblanks < mod64 →
+    p.scanline ≡ q.scanline → p.dot ≡ q.dot → p.vblanks ≡ q.vblanks →
+    Dots p q 0 0
+register p q bound line offset count = (access p q line offset, omega only (bound, count), rw (line, offset) omega)
+
+pub glue : (p q r : Ppu) (a b x y : ℕ) →
+    Dots p q a x → Dots q r b y → Dots p r (a + b) (x + y)
+glue p q r a b x y old last =
+    let assoc : p.vblanks + x + y ≡ p.vblanks + (x + y) = omega in
+    (join p q r a b x y old.0 last.0,
+        last.1 ∙ ap (λ n. (n + y) % mod64) old.1
+           ∙ mod-add-mod (p.vblanks + x) mod64 y ∙ ap (λ n. n % mod64) assoc,
+     omega only (old.2, last.2))
+
+-- Counter delta used by the console's wrapping subtraction.
+pub delta : (x y t : ℕ) → x < mod64 → t ≤ 1 → y ≡ (x + t) % mod64 →
+    (y + mod64 - x) % mod64 ≡ t
+delta x y t bound small encoded = omega only (bound, small, encoded)
+
+abbrev pub One : CycleHooks → Point → Input → Type 0
+One h a i =
+    let b = next h a i in
+    Cycles a.n.ppu b.n.ppu 1 (unit (changed a.n b.n))
+
+-- No assumption of absolute equality between the PPU vblank count
+-- and the external counter. In particular these may wrap independently.
+pub measure : (h : CycleHooks) (a : Point) (i : Input) (wait ticks : ℕ) →
+    let v = a.n.ppu.vblanks in
+    let q = (next h a i).n.ppu in
+    0 < wait → v < mod64 → Dots a.n.ppu q (dots_in_cycle Ntsc wait) ticks →
+    (h.step_core (core_of a.n) i a.out).3 ≡ (q.vblanks + mod64 - v) % mod64 →
+    One h a i × (unit (changed a.n (next h a i).n) ≡ ticks)
+measure h a i wait ticks pos bounded calls hook =
+    let q = (next h a i).n.ppu in
+    let span = cycle a.n.ppu q wait ticks pos calls.0 in
+    let one = unique a.n.ppu q 1 ticks span omega in
+    let dv = hook ∙ delta a.n.ppu.vblanks q.vblanks ticks bounded one calls.1 in
+    let z = a.n.counters.vblanks in
+    let change : changed a.n (next h a i).n ≡ not (eqb z (z + ticks)) =
+        ap (λ v. not (eqb z (z + v))) dv in
+    let cut : (ticks ≡ 0) ⊎ (ticks ≡ 1) = omega only (one) in
+    let same : unit (changed a.n (next h a i).n) ≡ ticks = elim cut [
+        inl zero ↦
+            let still : changed a.n (next h a i).n ≡ false = grind only (zero, change) in
+            rw (still, zero) refl
+      | inr once ↦
+            let tick : changed a.n (next h a i).n ≡ true = grind only (once, change) in
+            rw (tick, once) refl
+      ] in
+    (subst (Cycles a.n.ppu q 1) (sym same) span, same)
+
+pub beat : (h : CycleHooks) (a : Point) (i : Input) (wait ticks : ℕ) →
+    let v = a.n.ppu.vblanks in
+    let q = (next h a i).n.ppu in
+    0 < wait → v < mod64 → Dots a.n.ppu q (dots_in_cycle Ntsc wait) ticks →
+    (h.step_core (core_of a.n) i a.out).3 ≡ (q.vblanks + mod64 - v) % mod64 →
+    One h a i
+beat h a i wait ticks pos bounded calls hook =
+    (measure h a i wait ticks pos bounded calls hook).0

@@ -1,0 +1,100 @@
+-- Index the bytes passed to Cpu::clock by grant count. The index
+-- counts writes and discarded reads. It never counts a DMA cycle.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from Rattle.cpu.specs.Cycles use BusOp, Read
+from Rattle.cpu.specs.Instructions use Mem
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Hook use body
+from Rattle.lift.crate.proofs.R1Ready use split
+from Rattle.lift.crate.proofs.R1Samples use Seen
+from Rattle.lift.crate.proofs.R1Stream use none, single
+from Rattle.lift.specs.R1 use Beat, grant, ops, owner
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use dma-BusOwner as Owner
+from RattleGenerated.Prelude use List, [], length, ◌∷◌, ◌≡◌
+from native.List use get_or, length-append
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub byte : CpuHooks → Beat → ℕ
+byte ch x = (body ch x.a x.input).2
+
+abbrev pub cons : Owner → ℕ → List ℕ → List ℕ
+cons Owner.Cpu d xs = d ∷ xs
+cons _ d xs = xs
+
+abbrev pub bytes : CpuHooks → List Beat → List ℕ
+bytes ch [] = []
+bytes ch (x ∷ xs) = cons (owner x.a.n) (byte ch x) (bytes ch xs)
+
+abbrev pub rd : CpuHooks → List Beat → Mem
+rd ch xs j = get_or (bytes ch xs) j 0
+
+pub absent : (o : Owner) (d : ℕ) (xs : List ℕ) → (o ≡ Owner.Cpu → ⊥) →
+    cons o d xs ≡ xs
+absent Owner.Cpu _ _ bad = absurd (bad refl)
+absent Owner.HaltRepeat d xs _ = refl
+absent (Owner.OamRead _) d xs _ = refl
+absent (Owner.OamWrite _) d xs _ = refl
+absent (Owner.DmcRead _) d xs _ = refl
+
+pub count : (ch : CpuHooks) (xs : List Beat) → length (bytes ch xs) ≡ length (ops xs)
+count ch [] = refl
+count ch (x ∷ xs) =
+    let n = x.a.n in
+    let rest = count ch xs in
+    elim (split (owner n)) [
+      inl cpu ↦ rw (single n cpu, cpu) (ap suc rest)
+    | inr hold ↦ rw (none (owner n) (pins n) hold, absent (owner n) (byte ch x) (bytes ch xs) hold) rest
+    ]
+
+pub record At (ch : CpuHooks) (xs : List Beat) (j a : ℕ) : Type 0 where
+    pub prior : List Beat
+    pub beat : Beat
+    pub later : List Beat
+    pub path : xs ≡ prior ++ (beat ∷ later)
+    pub index : j ≡ length (ops prior)
+    pub cpu : owner beat.a.n ≡ Owner.Cpu
+    pub read : pins beat.a.n ≡ Read a
+    pub value : rd ch xs j ≡ byte ch beat
+
+first : (ch : CpuHooks) (x : Beat) (xs : List Beat) (a : ℕ) →
+    owner x.a.n ≡ Owner.Cpu → Seen (ops (x ∷ xs)) 0 a → At ch (x ∷ xs) 0 a
+first ch x xs a cpu found =
+    let h : Seen (pins x.a.n ∷ ops xs) 0 a = rw (single x.a.n cpu) at found in
+    record {
+        prior = []; beat = x; later = xs; path = refl; index = refl;
+        cpu = cpu; read = grind only h; value = rw cpu refl
+    }
+
+extend : (ch : CpuHooks) (x : Beat) (xs : List Beat) (a i j : ℕ) →
+    At ch xs j a → i ≡ length (grant x.a.n) + j →
+    rd ch (x ∷ xs) i ≡ rd ch xs j → At ch (x ∷ xs) i a
+extend ch x xs a i j at pos equal = record {
+    prior = x ∷ at.prior; beat = at.beat; later = at.later;
+    path = ap (λ ys. x ∷ ys) at.path;
+    index = pos ∙ ap (λ k. length (grant x.a.n) + k) at.index
+        ∙ sym (length-append (grant x.a.n) (ops at.prior));
+    cpu = at.cpu; read = at.read; value = equal ∙ at.value
+}
+
+pub locate : (ch : CpuHooks) (xs : List Beat) (j a : ℕ) → Seen (ops xs) j a → At ch xs j a
+locate ch [] j a bad = grind only bad
+locate ch (x ∷ xs) zero a found = elim (split (owner x.a.n)) [
+    inl cpu ↦ first ch x xs a cpu found
+  | inr hold ↦
+        let off = none (owner x.a.n) (pins x.a.n) hold in
+        extend ch x xs a 0 0 (locate ch xs 0 a (rw off at found)) (rw off refl)
+            (rw (absent (owner x.a.n) (byte ch x) (bytes ch xs) hold) refl)
+  ]
+locate ch (x ∷ xs) (suc j) a found = elim (split (owner x.a.n)) [
+    inl cpu ↦
+        let on = single x.a.n cpu in
+        extend ch x xs a (suc j) j (locate ch xs j a (rw on at found)) (rw on omega) (rw cpu refl)
+  | inr hold ↦
+        let off = none (owner x.a.n) (pins x.a.n) hold in
+        extend ch x xs a (suc j) (suc j) (locate ch xs (suc j) a (rw off at found)) (rw off omega)
+            (rw (absent (owner x.a.n) (byte ch x) (bytes ch xs) hold) refl)
+  ]

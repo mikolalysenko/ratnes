@@ -1,0 +1,114 @@
+-- A clock fact for arbitrary CPU and DMA traffic. The fetch guards
+-- and the PRG need not be known. The two wrapping counters need not
+-- start at the same value.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/Cycle_reference_chart
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Ntsc
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.R1Beam use Cycles, cycle, left, range, raw, unique
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Divider use Running
+from Rattle.lift.crate.proofs.R1DotStep use Calls, dots
+from Rattle.lift.crate.proofs.R1Dots use Pace, delta
+from Rattle.lift.crate.proofs.R1External use traffic
+from Rattle.lift.crate.proofs.R1Position use Valid as Beam
+from Rattle.lift.crate.proofs.R1Reg use rules
+from Rattle.lift.crate.proofs.R1Slice use access, actor, finish, first, last, third
+from Rattle.lift.crate.proofs.R1Slide use between
+from Rattle.lift.crate.proofs.R1Span use amount
+from Rattle.lift.crate.proofs.R1Sweep use sweep
+from Rattle.lift.crate.proofs.R1Wrap use mod64
+from Rattle.lift.specs.R1 use changed, unit
+from Rattle.nes.specs.Clock use dots_in_cycle, timing_spec
+from Rattle.nes.specs.NesCycle use nes_cycle_body, nes_cycle_post
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use Bool, cond, eqb, false, ltb, not, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Valid : Nes → Type 0
+Valid n = Running n × (n.clock.ppu_wait ≤ 7) × (n.counters.vblanks < mod64)
+
+abbrev pub debit : Nes → ℕ
+debit n = cond (ltb 4 n.clock.ppu_wait) 1 0
+
+abbrev pub count : Nes → ℕ
+count n = dots_in_cycle Ntsc n.clock.ppu_wait
+
+pub rate : (a : Nes) → Valid a → count a + debit a ≡ 3
+rate a live =
+    let w = a.clock.ppu_wait in
+    let early : ltb 12 w ≡ false = grind only live.1 in
+    elim (cases-bit (ltb 4 w)) [
+        inl first ↦ rw (early, first) (grind only (live.1, first))
+      | inr full ↦ rw (early, full) (grind only (live.0.3, full)) ]
+
+abbrev pub Update : Nes → Nes → Type 0
+Update a z =
+    z.counters.vblanks ≡
+        (a.counters.vblanks + (z.ppu.vblanks + mod64 - a.ppu.vblanks) % mod64) % mod64
+
+pub record Step (a z : Nes) : Type 0 where
+    pub valid : Valid z
+    pub full : debit z ≡ 0
+    pub low : Cycles a.ppu z.ppu 1 (unit (changed a z))
+    pub high : Pace a.ppu z.ppu (count a) (unit (changed a z))
+
+pub observe : (a z : Nes) → Valid a → z.region ≡ a.region →
+    Beam z.ppu →
+    0 < z.clock.ppu_wait → z.clock.ppu_wait ≤ 4 →
+    Calls a.ppu z.ppu (count a) → Update a z → Step a z
+observe a z live region ok pos cap calls post =
+    let path = dots live.0.1.0 live.0.2 calls in
+    let t = path.0 in
+    let low = cycle a.ppu z.ppu a.clock.ppu_wait t live.0.3 path.1.0 in
+    let one = unique a.ppu z.ppu 1 t low omega in
+    let dv = delta a.ppu.vblanks z.ppu.vblanks t live.0.2 one path.1.1 in
+    let time : z.counters.vblanks ≡ (a.counters.vblanks + t) % mod64 =
+        post ∙ ap (λ x. (a.counters.vblanks + x) % mod64) dv in
+    let seen : unit (changed a z) ≡ t = elim (cases-bit (changed a z)) [
+        inl tick ↦ rw tick (grind only (tick, live.2, time, one))
+      | inr quiet ↦ rw quiet (grind only (quiet, live.2, time, one)) ] in
+    record {
+        valid = ((region ∙ live.0.0, ok, omega only path.1.1, pos),
+            omega only cap, omega only time);
+        full = grind only cap;
+        low = subst (Cycles a.ppu z.ppu 1) (sym seen) low;
+        high = subst (Pace a.ppu z.ppu (count a)) (sym seen) path.1.2
+    }
+
+pub body : (a z : Nes) (f : Pins) (i : Input) (x : Output) → Valid a → i.reset ≡ false →
+    z.region ≡ (finish a f i x).region → z.ppu ≡ (finish a f i x).ppu →
+    z.clock ≡ (finish a f i x).clock → Update a z → Step a z
+body a z f i x live off reg p c update =
+    let block = sweep rules a f i x live.0.0 live.0.1 in
+    let result = last a f i x off in
+    let kept = traffic (first a f x).0 (actor a f) f.addr f.«data» f.write i in
+    let region = reg ∙ ap (λ n. n.region) result ∙ (between a f i x).1 ∙ kept.2 in
+    let r = (third a f i x).0 in
+    let screen : z.ppu ≡ r.ppu = p ∙ ap (λ n. n.ppu) result in
+    let div : (timing_spec a.region).cpu_div ≡ 12 = rw (live.0.0) refl in
+    let time : z.clock.ppu_wait ≡ r.clock.ppu_wait - 12 =
+        ap (λ w. w.ppu_wait) c ∙ ap (λ n. n.clock.ppu_wait) result
+        ∙ ap (λ d. r.clock.ppu_wait - d) div in
+    let n = amount block in
+    let some : 0 < block.count = omega only (block.end, block.time, live.1) in
+    let small : z.clock.ppu_wait ≤ 4 = omega only (time, block.cap some) in
+    observe a z live region (rw screen block.valid)
+        (omega only (time, block.end)) small (rw (screen, n) block.dots) update
+
+pub step : (a z : Nes) (x y : Output) (i : Input) → Valid a → i.reset ≡ false →
+    nes_cycle_post a z x y i → Step a z
+step a z x y i live off s =
+    let f = s.0 in
+    let b = nes_cycle_body a f f.write i x in
+    let exact = ap (λ w. nes_cycle_body a f w i x) s.3.7 in
+    let reg = ap (λ n. n.region) s.3.0 ∙ ap (λ q. q.0.region) exact in
+    let p : z.ppu ≡ b.0.ppu = ap (λ n. n.ppu) s.3.0 ∙ ap (λ q. q.0.ppu) exact in
+    let c = ap (λ n. n.clock) s.3.0 ∙ ap (λ q. q.0.clock) exact in
+    let time : z.counters.vblanks ≡ (a.counters.vblanks + b.5) % mod64 =
+        s.3.5 ∙ ap (λ q. (a.counters.vblanks + q.5) % mod64) exact in
+    let u : Update a z = time ∙ ap (λ q. (a.counters.vblanks
+        + (q.vblanks + mod64 - a.ppu.vblanks) % mod64) % mod64) (sym p) in
+    body a z f i x live off reg p c u

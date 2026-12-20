@@ -1,0 +1,170 @@
+-- Constructive memory witness. This both rules out vacuity at a valid
+-- ROM PC and separates the volatile oracle from the fixed memory map.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+-- https://www.nesdev.org/wiki/NROM
+-- https://www.nesdev.org/wiki/Standard_controller
+-- https://www.nesdev.org/wiki/Open_bus_behavior
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use nrom_cpu_read
+from Rattle.cart.specs.Cart use cart_cpu_read
+from Rattle.cart.types use Board
+from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, decode_official
+from Rattle.lift.crate.proofs.R1Actions use combine
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.specs.Machine use
+    BytesValid, LState, MemAgrees, Pads, PadsValid, is_joy0, is_joy1, is_prg_addr,
+    is_ram_addr, joy_port_exact, port_shift_val, prg_read, ram_read
+from Rattle.lift.specs.R1 use Check, Joy, Memory, SafeAt
+from Rattle.nes.specs.MemoryMap use read_cart_val, read_joy_val
+from Rattle.nes.specs.Ports use ports_read_port
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use
+    Bool, List, Some, cond, eqb, false, leb, length, ltb, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-le_right, bit_and-zero, bit_and_assoc,
+    bit_or-lt-two-pow, zero-bit_or
+from native.List use get_elem?-eq-get_or, get_or, get_or-eq_default
+from native.Nat use mod-lt
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Loader allocation at $6000 has no effect at $8000 or higher.
+pub prg-hit : (prg extra : List ℕ) (a : ℕ) → 0 < length prg → 32768 ≤ a →
+    nrom_cpu_read prg extra a ≡ Some (prg_read prg a)
+prg-hit prg extra a len hi =
+    let pos : leb 32768 a ≡ true = grind only (hi) in
+    let ok : eqb (length prg) 0 ≡ false = grind only (len) in
+    let ix = mod-lt (a - 32768) len in
+    rw (pos, ok) (get_elem?-eq-get_or prg 0 ix)
+
+pub cart-read : (n : Nes) (a : ℕ) → n.cart.board ≡ Board.Nrom →
+    0 < length n.cart.rom.prg → 32768 ≤ a →
+    read_cart_val n a ≡ prg_read n.cart.rom.prg a
+cart-read n a board len hi =
+    let rom : cart_cpu_read n.cart a ≡ nrom_cpu_read n.cart.rom.prg n.cart.prg_ram a =
+        rw board refl in
+    rw (rom ∙ prg-hit n.cart.rom.prg n.cart.prg_ram a len hi) refl
+
+-- A shared fact about the physical port byte and any suitable byte of
+-- the oracle. Bits 1..4 are zero even in the DMC fallback.
+abbrev pub mix : ℕ → ℕ → ℕ
+mix bus bit = bit_or (bit_and bus 224) (bit_and bit 1)
+
+pub mixed : (bus bit : ℕ) →
+    (mix bus bit < 256) × (bit_and (mix bus bit) 30 ≡ 0)
+    × (bit_and (mix bus bit) 31 ≡ bit_and bit 1)
+mixed bus bit =
+    let high = bit_and bus 224 in
+    let low = bit_and bit 1 in
+    let high-ok : high < 256 = omega only (bit_and-le_right bus 224) in
+    let low-ok : low < 256 = omega only (bit_and-le_right bit 1) in
+    let clear : (k : ℕ) → k < 32 → bit_and 224 k ≡ 0 → bit_and high k ≡ 0 =
+        λ k _ disjoint. bit_and_assoc bus 224 k ∙ ap (bit_and bus) disjoint ∙ bit_and-zero bus in
+    let lower : (k : ℕ) → k < 32 → bit_and 224 k ≡ 0 →
+            bit_and (mix bus bit) k ≡ bit_and low k =
+        λ k small sep. bit_and-bit_or_distrib_right high low k
+          ∙ ap (λ v. bit_or v (bit_and low k)) (clear k small sep) ∙ zero-bit_or (bit_and low k) in
+    (bit_or-lt-two-pow 8 high low high-ok low-ok,
+     lower 30 omega refl ∙ bit_and_assoc bit 1 30 ∙ bit_and-zero bit,
+     lower 31 omega refl ∙ bit_and_assoc bit 1 31)
+
+pub port-read : (n : Nes) (j : ℕ) (ps : List ℕ) →
+    let v = read_joy_val n j ps in
+    (v < 256) × (bit_and v 30 ≡ 0) × (bit_and v 31 ≡ (ports_read_port n.ports j ps).1)
+port-read n j ps = mixed n.bus (get_or (cond n.ports.out_strobe ps n.ports.shift) j 0)
+
+abbrev pub joy-byte : LState → Pads → ℕ → ℕ → ℕ
+joy-byte s pads j raw =
+    mix raw (cond (joy_port_exact s) (port_shift_val s.ports j pads) raw)
+
+abbrev pub oracle : List ℕ → LState → Pads → Mem → Mem
+oracle prg s pads raw a =
+    cond (is_ram_addr a) (ram_read s.ram a)
+    (cond (is_prg_addr a) (prg_read prg a)
+    (cond (is_joy0 a) (joy-byte s pads 0 (raw a))
+    (cond (is_joy1 a) (joy-byte s pads 1 (raw a)) (raw a % 256))))
+
+byte : (xs : List ℕ) (j : ℕ) → BytesValid xs → get_or xs j 0 < 256
+byte xs j valid =
+    let cut : (j < length xs) ⊎ (length xs ≤ j) = omega in
+    elim cut [
+      inl ok ↦ valid j ok
+    | inr end ↦ omega only (get_or-eq_default xs 0 end)
+    ]
+
+pick-byte : (b : Bool) (x y : ℕ) → x < 256 → y < 256 → cond b x y < 256
+pick-byte true x y ok _ = ok
+pick-byte false x y _ ok = ok
+
+joy-valid : (s : LState) (pads : Pads) (j x : ℕ) →
+    let v = joy-byte s pads j x in
+    (v < 256) × (bit_and v 30 ≡ 0)
+    × (joy_port_exact s ≡ true → bit_and v 31 ≡ bit_and (port_shift_val s.ports j pads) 1)
+joy-valid s pads j x =
+    let b = port_shift_val s.ports j pads in
+    let out = mixed x (cond (joy_port_exact s) b x) in
+    (out.0, out.1, λ exact. out.2 ∙ ap (λ t. bit_and (cond t b x) 1) exact)
+
+pub memory : (prg : List ℕ) (s : LState) (pads : Pads) (raw : Mem) →
+    BytesValid prg → BytesValid s.ram → Memory prg s.ram (oracle prg s pads raw)
+memory prg s pads raw rom ram a ok =
+    let tail = pick-byte (is_joy1 a) (joy-byte s pads 1 (raw a)) (raw a % 256)
+        (joy-valid s pads 1 (raw a)).0 omega in
+    let ports = pick-byte (is_joy0 a) (joy-byte s pads 0 (raw a)) _ (joy-valid s pads 0 (raw a)).0 tail in
+    let rest = pick-byte (is_prg_addr a) (prg_read prg a) _
+        (byte prg ((a - 32768) % length prg) rom) ports in
+    let small = pick-byte (is_ram_addr a) (ram_read s.ram a) _ (byte s.ram (a % 2048) ram) rest in
+    (small, λ hit. rw hit refl, λ hit.
+        let lo : is_ram_addr a ≡ false = grind only (hit) in
+        rw (lo, hit) refl)
+
+pub joy : (prg : List ℕ) (s : LState) (pads : Pads) (raw : Mem) →
+    Joy s pads (oracle prg s pads raw)
+joy prg s pads raw a ok =
+    (λ hit. let eq : a ≡ 16406 = grind only (hit) in
+        let out = joy-valid s pads 0 (raw 16406) in
+        rw eq (out.1, out.2),
+     λ hit. let eq : a ≡ 16407 = grind only (hit) in
+        let out = joy-valid s pads 1 (raw 16407) in
+        rw eq (out.1, out.2))
+
+pub agrees : (prg : List ℕ) (s : LState) (pads : Pads) (raw : Mem) →
+    BytesValid prg → BytesValid s.ram → MemAgrees prg s pads (oracle prg s pads raw)
+agrees prg s pads raw rom ram =
+    combine prg s pads (oracle prg s pads raw) (memory prg s pads raw rom ram) (joy prg s pads raw)
+
+-- SafeAt is universal over pad choices and memories. With a PRG PC
+-- and a guard depending on registers, opcode and the fixed cartridge,
+-- it is equivalent to one concrete opcode check. The reverse implication
+-- uses the constructed witness so an empty MemAgrees cannot hide a fault.
+abbrev pub Fixed : Check → Type 0
+Fixed check = (r : Regs) (k : Instr) (a b : Mem) → check r a k ≡ check r b k
+
+abbrev blank : Pads
+blank = record { pad0 = 0; pad1 = 0 }
+
+abbrev zeros : Mem
+zeros _ = 0
+
+abbrev pub AtRom : Check → List ℕ → Regs → Type 0
+AtRom check prg r =
+    (k : Instr) × (decode_official (prg_read prg r.pc) ≡ some k) × (check r zeros k ≡ true)
+
+pub from-rom : (check : Check) → Fixed check → (prg : List ℕ) (s : LState) →
+    s.regs.pc < 65536 → is_prg_addr s.regs.pc ≡ true →
+    AtRom check prg s.regs → SafeAt check prg s
+from-rom check fixed prg s small rom at pads mem valid ok =
+    let byte-at-pc = (ok s.regs.pc small).2 rom in
+    (at.0, ap decode_official byte-at-pc ∙ at.1, fixed s.regs at.0 mem zeros ∙ at.2)
+
+pub to-rom : (check : Check) → Fixed check → (prg : List ℕ) (s : LState) →
+    BytesValid prg → BytesValid s.ram →
+    s.regs.pc < 65536 → is_prg_addr s.regs.pc ≡ true →
+    SafeAt check prg s → AtRom check prg s.regs
+to-rom check fixed prg s bytes ram small rom safe =
+    let mem = oracle prg s blank zeros in
+    let witness = agrees prg s blank zeros bytes ram in
+    let at = safe blank mem (omega, omega) witness in
+    let byte-at-pc = (witness s.regs.pc small).2 rom in
+    (at.0, ap decode_official (sym byte-at-pc) ∙ at.1, fixed s.regs at.0 zeros mem ∙ at.2)

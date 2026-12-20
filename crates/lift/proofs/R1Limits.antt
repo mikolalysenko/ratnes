@@ -1,0 +1,96 @@
+-- There is no intermediate retirement. A retired operation with
+-- any grants ends on a grant. A stalled boundary alone is Idle.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Live use LiveCpu, LiveCycle, live_run
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Cycle use Local
+from Rattle.lift.crate.proofs.R1Forward use end, forward
+from Rattle.lift.crate.proofs.R1Hook use after
+from Rattle.lift.crate.proofs.R1Last use granted-last
+from Rattle.lift.crate.proofs.R1Live use
+    Sequence, Step, apply, cycle, cycles, grant-bit, on, state, stop, stopped, trace
+from Rattle.lift.crate.proofs.R1PadChoice use last, last-append
+from Rattle.lift.crate.proofs.R1Propose use any
+from Rattle.lift.crate.proofs.R1Ready use split
+from Rattle.lift.crate.proofs.R1Stream use none
+from Rattle.lift.specs.R1 use
+    Beat, Model, Point, Window, beat, boundary, final, grant, log, ops, owner, retiring
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, Some, [], false, true, ◌∷◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub ends : List LiveCycle → LiveCpu → Bool
+ends [] st = false
+ends [ cy ] st = grant-bit cy st
+ends (cy ∷ y ∷ rest) st = ends (y ∷ rest) (apply cy st)
+
+abbrev pub Proper : List LiveCycle → LiveCpu → Type 0
+Proper [] _ = true ≡ true
+Proper [ cy ] _ = true ≡ true
+Proper (cy ∷ y ∷ rest) st =
+    let x = apply cy st in
+    (stop x.core ≡ false) × Proper (y ∷ rest) x
+
+abbrev pub Busy : List LiveCycle → LiveCpu → Type 0
+Busy [] _ = true ≡ true
+Busy (cy ∷ rest) st =
+    let x = apply cy st in
+    (stop x.core ≡ false) × Busy rest x
+
+nonempty : {ch : CpuHooks} {a z : Point} {xs : List Beat} →
+    Sequence ch a xs z → (xs ≡ [] → ⊥)
+nonempty (end _) bad = grind only bad
+nonempty (forward _ _ _) bad = grind only bad
+
+cons : (ch : CpuHooks) (x : Beat) (xs : List Beat) (st : LiveCpu) →
+    (xs ≡ [] → ⊥) → (last (x ∷ xs) ≡ last xs)
+    × (ends (cycles ch (x ∷ xs)) st ≡ ends (cycles ch xs) (apply (cycle ch x) st))
+    × (stop (apply (cycle ch x) st).core ≡ false →
+        Proper (cycles ch xs) (apply (cycle ch x) st) → Proper (cycles ch (x ∷ xs)) st)
+cons ch x [] st bad = absurd (bad refl)
+cons ch x (y ∷ xs) st _ = (refl, refl, λ skip h. (skip, h))
+
+pub last-run : {ch : CpuHooks} {a z : Point} {xs : List Beat}
+    (t : Beat) → Sequence ch a xs z → last xs ≡ Some t → owner t.a.n ≡ Owner.Cpu →
+    ends (cycles ch xs) (state a.n.cpu) ≡ true
+last-run {ch} {a} t (end {i = i} step) same cpu =
+    let x : beat a i ≡ t = grind only same in
+    on ch (beat a i) step.call (ap (λ b. owner b.a.n) x ∙ cpu)
+last-run {ch} {a} t (forward {i = i} {xs = xs} step _ path) same cpu =
+    let r = cons ch (beat a i) xs (state a.n.cpu) (nonempty {ch = ch} path) in
+    r.1 ∙ ap (ends (cycles ch xs)) step.clock
+        ∙ last-run {ch = ch} t path (sym r.0 ∙ same) cpu
+
+pub proper : {ch : CpuHooks} {a z : Point} {xs : List Beat} →
+    Sequence ch a xs z → Proper (cycles ch xs) (state a.n.cpu)
+proper (end _) = refl
+proper {ch} {a} (forward {i = i} {xs = xs} step skip path) =
+    let c = (after ch a i).cpu in
+    let f = cons ch (beat a i) xs (state a.n.cpu) (nonempty {ch = ch} path) in
+    f.2 (ap (λ s. stop s.core) step.clock ∙ stopped c c.phase ∙ skip)
+        (subst (Proper (cycles ch xs)) (sym step.clock) (proper {ch = ch} path))
+
+pub open-run : {ch : CpuHooks} {a z : Point} {xs : List Beat} →
+    Sequence ch a xs z → boundary z.n.cpu ≡ false → Busy (cycles ch xs) (state a.n.cpu)
+open-run {ch} {a} {z} (end step) skip =
+    (ap (λ s. stop s.core) step.clock ∙ stopped z.n.cpu z.n.cpu.phase ∙ skip, refl)
+open-run {ch} {a} (forward {i = i} {xs = xs} step skip path) last-low =
+    let c = (after ch a i).cpu in
+    (ap (λ s. stop s.core) step.clock ∙ stopped c c.phase ∙ skip,
+     subst (Busy (cycles ch xs)) (sym step.clock) (open-run {ch = ch} path last-low))
+
+pub closing : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) →
+    Sequence ch w.origin (log w) (final w) →
+    Local (nes_cycle_hooks ch) w.origin → boundary w.origin.n.cpu ≡ true → retiring w ≡ true →
+    any (ops (log w)) ≡ true → ends (cycles ch (log w)) (state w.origin.n.cpu) ≡ true
+closing {ch} w path calls before done some =
+    let t = beat w.here w.input in
+    let same = granted-last w calls before done some in
+    let ok : owner w.here.n ≡ Owner.Cpu = elim (split (owner w.here.n)) [
+        inl go ↦ go
+      | inr hold ↦ absurd (grind only (same, none (owner w.here.n) (pins w.here.n) hold)) ] in
+    last-run {ch = ch} t path (last-append w.past t) ok

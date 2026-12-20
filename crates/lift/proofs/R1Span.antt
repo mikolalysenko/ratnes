@@ -1,0 +1,99 @@
+-- Recover the number and order of Ppu::tick calls from each
+-- fuel-bounded run, without assuming the divider is correct.
+-- https://www.nesdev.org/wiki/Clock_rate
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Ntsc
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1DotStep use Calls, bus, clock, stop
+from Rattle.lift.crate.proofs.R1Position use Rules, Valid, one
+from Rattle.nes.specs.Clock use dots_in_cycle, ppu_div
+from Rattle.nes.specs.NesCycle use run_ppu_loop_spec, run_ppu_spec
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, false, leb, ltb, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub join : {p q z : Ppu} {n k : ℕ} →
+    Calls p q n → Calls q z k → Calls p z (n + k)
+join {p} {z = z} {k = k} stop ys =
+    let base : k ≡ 0 + k = omega in subst (Calls p z) base ys
+join {p} {z = z} {k = k} (clock {n = n} tick xs) ys =
+    let assoc : 1 + (n + k) ≡ 1 + n + k = omega in
+    subst (Calls p z) assoc (clock tick (join xs ys))
+join (bus reg line pos count xs) ys = bus reg line pos count (join xs ys)
+
+pub record Span (p q : Ppu) (w z limit : ℕ) : Type 0 where
+    pub count : ℕ
+    pub dots : Calls p q count
+    pub valid : Valid q
+    pub time : z ≡ w + 4 * count
+    pub end : limit < z
+    pub cap : 0 < count → z ≤ limit + 4
+
+none : (p : Ppu) (w t : ℕ) → Valid p → t < w → Span p p w w t
+none p w t ok last = record {
+    count = 0; dots = stop; valid = ok; time = omega; end = last;
+    cap = λ bad. omega only bad
+}
+
+abbrev run : Ppu → Cart → Video → ℕ → ℕ → ℕ → (Ppu × Cart × Video × ℕ)
+run p c v w t k = run_ppu_loop_spec p c v w 4 t k
+
+pub loop : Rules → (p : Ppu) (c : Cart) (v : Video) (w t k : ℕ) →
+    Valid p → t < w + 4 * k →
+    let r = run p c v w t k in Span p r.0 w r.3 t
+loop rules p c v w t zero ok bound = none p w t ok (omega only bound)
+loop rules p c v w t (suc k) ok bound = elim (cases-bit (leb w t)) [
+    inr stop-now ↦ rw stop-now (none p w t ok (grind only stop-now))
+  | inl inside ↦
+    let s = ppu_tick p c v in
+    let tick = one rules p c v ok in
+    let tail = loop rules s.0 s.1 s.2 (w + 4) t k tick.1 (omega only bound) in
+    let r = run s.0 s.1 s.2 (w + 4) t k in
+    let here : w ≤ t = grind only inside in
+    let cap : r.3 ≤ t + 4 = elim (cases-bit (ltb 0 tail.count)) [
+        inl more ↦ tail.cap (grind only more)
+      | inr last ↦ grind only (last, tail.time, here)
+      ] in
+    rw inside record {
+        count = 1 + tail.count; dots = clock tick.0 tail.dots; valid = tail.valid;
+        time = omega only tail.time; end = tail.end; cap = λ _. cap
+    }
+  ]
+
+pub slice : Rules → (a : Nes) (out : Output) (t : ℕ) →
+    a.region ≡ Ntsc → Valid a.ppu → t ≤ 12 →
+    let z = (run_ppu_spec a t out).0 in
+    Span a.ppu z.ppu a.clock.ppu_wait z.clock.ppu_wait t
+slice rules a out t region ok bound =
+    let div : ppu_div a.region ≡ 4 = rw region refl in
+    rw div (loop rules a.ppu a.cart out.video a.clock.ppu_wait t 5 ok (omega only bound))
+
+pub combine : {p q r : Ppu} {w x z b t : ℕ} →
+    Span p q w x b → Span q r x z t → b ≤ t → Span p r w z t
+combine {p} {q} {r} {w} {x} {z} {b} {t} a c order = record {
+    count = a.count + c.count; dots = join a.dots c.dots; valid = c.valid;
+    time = omega only (a.time, c.time); end = c.end;
+    cap = λ any. elim (cases-bit (ltb 0 c.count)) [
+        inl more ↦ c.cap (grind only more)
+      | inr last ↦
+        let before : 0 < a.count = grind only (any, last) in
+        grind only (a.cap before, order, c.time, last)
+      ]
+}
+
+pub amount : {p q : Ppu} {w z : ℕ} →
+    (s : Span p q w z 12) → dots_in_cycle Ntsc w ≡ s.count
+amount {p} {q} {w} {z} span = elim (cases-bit (ltb 12 w)) [
+    inl late ↦
+        let short : span.count ≡ 0 = elim (cases-bit (ltb 0 span.count)) [
+            inl exists ↦ grind only (late, span.time, span.cap (grind only exists))
+          | inr none ↦ grind only none ] in
+        rw late (sym short)
+  | inr within ↦
+        let positive : 0 < span.count = grind only (within, span.end, span.time) in
+        rw within (omega only (positive, span.end, span.cap positive, span.time))
+  ]

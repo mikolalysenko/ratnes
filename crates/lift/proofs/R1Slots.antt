@@ -1,0 +1,130 @@
+-- Pick the position of a vblank from the actual history. A
+-- status read moves it after the instruction. Otherwise place
+-- it first, including when the controller sample is a forecast.
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Edges use Ordered, Rise, Slice, back, front, plain
+from Rattle.lift.crate.proofs.R1Order use All, Before, Signals
+from Rattle.lift.crate.proofs.R1Separate use Either, Free, free as allowed, split
+from Rattle.lift.crate.proofs.R1Timer use nmi
+from Rattle.lift.crate.proofs.R1Window use Slots
+from Rattle.lift.specs.Machine use is_ppu_status
+from Rattle.lift.specs.R1 use
+    Beat, Kind, Model, Open, Plan, Point, Window, beat, changed, final, fresh, log, more,
+    next, ops, plan, unit
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, not, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub status : List BusOp → Bool
+status [] = false
+status (Read a ∷ xs) = is_ppu_status a || status xs
+status (Write _ _ ∷ xs) = status xs
+
+pub before : (xs : List BusOp) → status xs ≡ false → All Before xs
+before [] _ = tt
+before (Read a ∷ xs) ok = (grind only ok, before xs (grind only ok))
+before (Write _ _ ∷ xs) ok = (tt, before xs ok)
+
+pub absent : (xs : List BusOp) → All Before xs → status xs ≡ false
+absent [] _ = refl
+absent (Read a ∷ xs) ok = grind only (ok.0, absent xs ok.1)
+absent (Write _ _ ∷ xs) ok = absent xs ok.1
+
+pub after : (xs : List BusOp) → Either xs → status xs ≡ true → All Free xs
+after xs sep hit = elim sep [
+    inl off ↦ absurd (grind only (absent xs off, hit))
+  | inr free ↦ free ]
+
+abbrev pub tick : CycleHooks → Beat → Bool
+tick h x = changed x.a.n (next h x.a x.input).n
+
+abbrev pub any : CycleHooks → List Beat → Bool
+any h [] = false
+any h (x ∷ xs) = tick h x || any h xs
+
+pub append : (h : CycleHooks) (xs : List Beat) (y : Beat) →
+    any h (xs ++ [ y ]) ≡ (any h xs || tick h y)
+append h [] y = grind
+append h (x ∷ xs) y = grind only (append h xs y)
+
+abbrev Record : CycleHooks → Point → List Beat → Point → Type 0
+Record h a xs b = (a.meter.ticks ≤ b.meter.ticks)
+    × (any h xs ≡ not (eqb a.meter.ticks b.meter.ticks))
+
+account : (x y : ℕ) (previous now : Bool) →
+    x ≤ y → previous ≡ not (eqb x y) →
+    (x ≤ y + unit now) × ((previous || now) ≡ not (eqb x (y + unit now)))
+account x y prev false order first = (omega, grind only first)
+account x y prev true order first = (omega, grind only order)
+
+more-time : (h : CycleHooks) (a b : Point) (xs : List Beat) (i : Input) →
+    Record h a xs b → Record h a (xs ++ [ beat b i ]) (next h b i)
+more-time h a b xs i prior =
+    let seen = account a.meter.ticks b.meter.ticks (any h xs) (tick h (beat b i)) prior.0 prior.1 in
+    (seen.0, append h xs (beat b i) ∙ seen.1)
+
+prefix : {h : CycleHooks} {a b : Point} {xs : List Beat} →
+    Open h a xs b → Record h a xs b
+prefix fresh = (omega, grind)
+prefix {h} {a} (more {b = b} {xs = xs} {i = i} past _ _) =
+    more-time h a b xs i (prefix past)
+
+abbrev pub later : List Beat → Kind → Bool
+later xs k = not (nmi k) && status (ops xs)
+
+abbrev pub mark : CycleHooks → List Beat → Plan → Plan
+mark h xs p =
+    let happened = any h xs in
+    let last = later xs p.kind in
+    record p { early = happened && not last; late = happened && last }
+
+abbrev pub Auto : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
+Auto {h} w = let p = plan w in
+    (p.early ≡ (mark h (log w) p).early) × (p.late ≡ (mark h (log w) p).late)
+
+pub slots : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Auto w → Slots w.origin (final w) (plan w)
+slots {h} w auto =
+    let time = more-time h w.origin w.here w.past w.input (prefix w.flight) in
+    (grind only (time.1, auto.0, auto.1), λ last. grind only (last, auto.0, auto.1))
+
+pub late : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Auto w → (plan w).late ≡ true → nmi (plan w).kind ≡ false
+late w auto hit = grind only (hit, auto.1)
+
+-- This chronological record makes no assumption about moving
+-- the tick. Derive the required commutation side from the trace.
+pub data Timeline : Signals → List BusOp → Signals → Bool → Type 0 where
+    flat : {a b : Signals} {xs : List BusOp} → Slice a xs b → Timeline a xs b false
+    edge : {a b c d : Signals} {xs ys : List BusOp} →
+        Slice a xs b → Rise b c → Slice c ys d → Timeline a (xs ++ ys) d true
+
+pub ordered : {a b : Signals} {xs : List BusOp} {rise : Bool} →
+    Timeline a xs b rise → Either xs →
+    Ordered a xs b (rise && not (status xs)) (rise && status xs)
+ordered (flat body) sep = plain body
+ordered (edge {xs = xs} {ys = ys} left hit right) sep =
+    elim (cases-bit (status (xs ++ ys))) [
+      inr early ↦ rw early
+        (front left hit right (split Before xs ys (before (xs ++ ys) early)).0)
+    | inl late ↦ rw late
+        (back left hit right (allowed ys (split Free xs ys (after (xs ++ ys) sep late)).1))
+    ]
+
+pub grant : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg)
+    (a b : Signals) → Auto w → nmi (plan w).kind ≡ false → Either (ops (log w)) →
+    Timeline a (ops (log w)) b (any h (log w)) →
+    Ordered a (ops (log w)) b (plan w).early (plan w).late
+grant {h} w a b auto normal sep steps =
+    let xs = ops (log w) in
+    let x = any h (log w) in
+    let pre : (plan w).early ≡ (x && not (status xs)) = grind only (auto.0, normal) in
+    let post : (plan w).late ≡ (x && status xs) = grind only (auto.1, normal) in
+    rw (pre, post) (ordered steps sep)

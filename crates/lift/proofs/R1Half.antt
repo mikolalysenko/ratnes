@@ -1,0 +1,103 @@
+-- An intermediate RMW write is pinned to a granted read of
+-- precisely the same address, even if holds separate other grants.
+-- Use the same fact for RAM observations and for sample DMA.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Action use choose
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1During use Mid
+from Rattle.lift.crate.proofs.R1Echo use Earlier, Echoes, Heard
+from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1Hook use Pin, before, body, clear, done
+from Rattle.lift.crate.proofs.R1Loaded use Bus, Plain, same
+from Rattle.lift.crate.proofs.R1NoLoad use Pins
+from Rattle.lift.crate.proofs.R1Origin use Path, grants, past, ram, split
+from Rattle.lift.crate.proofs.R1Reply use address, returned
+from Rattle.lift.crate.proofs.R1Responses use At, locate, rd
+from Rattle.lift.crate.proofs.R1Stream use none, single
+from Rattle.lift.specs.Machine use is_ram_addr, ram_read
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Open, Point, Transient, boundary, grant, next, ops, owner
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use List, [], false, true, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Interior : CpuHooks → Point → Type 0
+Interior ch a =
+    (xs : List Beat) (b : Point) (i : Input) →
+    Open (nes_cycle_hooks ch) a xs b → LegalInput i →
+    boundary (next (nes_cycle_hooks ch) b i).n.cpu ≡ false →
+    (x v : ℕ) → grant b.n ≡ [ Write x v ] → Mid (rd ch xs) (ops xs) x v
+
+early : {ch : CpuHooks} {a b : Point} {xs : List Beat} {j x : ℕ} →
+    Open (nes_cycle_hooks ch) a xs b → (at : At ch xs j x) →
+    Open (nes_cycle_hooks ch) a at.prior at.beat.a × LegalInput at.beat.input
+early {ch} {a} run at =
+    let h = nes_cycle_hooks ch in
+    split h a [] at.prior at.beat at.later
+        (subst (Path h a []) at.path (past run))
+
+prior : (xs ys : List BusOp) → Plain (xs ++ ys) → Plain xs
+prior [] ys _ = tt
+prior (Read _ ∷ xs) ys all = prior xs ys all
+prior (Write _ _ ∷ xs) ys bad = absurd bad
+
+pub replay : {ch : CpuHooks} {prg : List ℕ} {a b : Point} {xs : List Beat}
+    {j x : ℕ} → Bus ch prg a → Open (nes_cycle_hooks ch) a xs b →
+    Plain (ops xs) → At ch xs j x → is_ram_addr x ≡ true →
+    rd ch xs j % 256 ≡ ram_read b.n.ram x
+replay {ch} {prg} {a} {b} {xs} {j} {x} bus run plain at hit =
+    let t = at.beat in
+    let h = early {ch = ch} run at in
+    let n = before ch t.a in
+    let pin = bus.pin at.prior t.a h.0 in
+    let image = bus.cart at.prior t.a h.0 in
+    let old = returned ch t x pin at.cpu at.read image.0 in
+    let past-reads = prior (ops at.prior) (Read x ∷ ops at.later)
+        (subst Plain (grants at) plain) in
+    let z = ram {ch = ch} bus.pin run ∙ same (ops xs) a.n.ram plain in
+    let r = (done ch t.a t.input pin h.1).initial ∙ ram {ch = ch} bus.pin h.0
+        ∙ same (ops at.prior) a.n.ram past-reads ∙ sym z in
+    let small : rd ch xs j % 256 ≡ rd ch xs j =
+        omega only (at.value, bus.data-byte at.prior t.a t.input h.0 h.1) in
+    small ∙ at.value ∙ (rw hit at old) ∙ ap (λ bs. ram_read bs x) r
+
+pub transient : {ch : CpuHooks} {prg : List ℕ} {a b : Point} {xs : List Beat} {i : Input} →
+    Bus ch prg a → Interior ch a → Open (nes_cycle_hooks ch) a xs b → LegalInput i →
+    boundary (next (nes_cycle_hooks ch) b i).n.cpu ≡ false →
+    (op : BusOp) → grant b.n ≡ [ op ] → Transient b.n.ram op
+transient bus inside run ok moving (Read _) event = tt
+transient {ch} {prg} {a} {b} {xs} {i} bus inside run ok moving (Write x v) event =
+    λ hit. elim (inside xs b i run ok moving x v event) [
+      inl stack ↦ inl (omega only (stack.0, stack.1), omega only (stack.0, stack.1))
+    | inr echo ↦
+        let at = locate ch xs echo.0 x echo.2 in
+        inr (ap (λ d. d % 256) echo.3 ∙ replay {ch = ch} bus run echo.1 at hit)
+    ]
+
+heard : (ch : CpuHooks) (xs : List Beat) (t : Beat) (ys : List Beat) (v : ℕ) →
+    Heard ch t v → Earlier ch (xs ++ (t ∷ ys)) v
+heard ch [] t ys v h = inl h
+heard ch (x ∷ xs) t ys v h = inr (heard ch xs t ys v h)
+
+pub echoes : (ch : CpuHooks) (a : Point) → Pins ch a → Interior ch a → Echoes ch a
+echoes ch a pin inside xs b i run ok moving cpu v write =
+    let event = single b.n cpu ∙ ap (λ op. [ op ]) write in
+    elim (inside xs b i run ok moving 16405 v event) [
+      inl stack ↦ absurd (omega only stack.1)
+    | inr echo ↦
+        let at = locate ch xs echo.0 16405 echo.2 in
+        let t = at.beat in
+        let h = early {ch = ch} run at in
+        let f = ch.pins t.a.n.cpu in
+        let op = selected t.a.n.cpu f (pin at.prior t.a h.0).0 in
+        let r = address f 16405 (op ∙ at.read) in
+        let found : Heard ch t v =
+            (choose (clear t.a.n) f op ∙ at.cpu, r.0, r.1, echo.3 ∙ at.value) in
+        subst (λ ys. Earlier ch ys v) (sym at.path) (heard ch at.prior t at.later v found)
+    ]

@@ -1,0 +1,190 @@
+-- A boundary representation for standard controllers. Project
+-- through the next release of /OE. A falling internal strobe on PUT
+-- uses the forecast input at the next GET. There is no assumption
+-- that pads remain fixed for an instruction, much less a frame.
+-- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/Standard_controller
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.specs.Machine use LPorts, Pads, lports_power_on, release_oe
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_power_on, ports_read_port, ports_tick
+from Rattle.nes.types use Input, Nes, ports-Ports as Ports
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, not, true,
+    ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub pack : LPorts → List ℕ
+pack l = l.shift0 ∷ l.shift1 ∷ []
+
+-- The controller's internal shift bytes are irrelevant while the
+-- strobe is high. The next fall will capture a new button pair.
+abbrev pub Boundary : Ports → Bool → List ℕ → LPorts → Type 0
+Boundary p get ps l =
+    (p.strobe ≡ l.strobe)
+    × ((get ≡ true) ⊎ (p.out_strobe ≡ p.strobe))
+    × (l.strobe ≡ false → (ports_finish_bus p 0 ps).shift ≡ pack l)
+
+abbrev pub Stable : Ports → LPorts → ℕ → Type 0
+Stable p l oe =
+    (p.strobe ≡ l.strobe) × (p.out_strobe ≡ l.strobe)
+    × (p.oe ≡ oe) × (l.strobe ≡ false → p.shift ≡ pack l)
+
+abbrev pub idle : Ports → Bool → List ℕ → Ports
+idle p get ps = ports_tick (ports_finish_bus p 0 ps) get ps
+
+pub initial : (get : Bool) (ps : List ℕ) → Boundary ports_power_on get ps lports_power_on
+initial get ps = (refl, inr refl, λ _. refl)
+
+-- At a ROM fetch or any other neutral cycle, no port line is
+-- asserted and any pending change of OUT0 takes effect.
+pub settle : (p : Ports) (get : Bool) (ps : List ℕ) (l : LPorts) →
+    Boundary p get ps l → Stable (idle p get ps) l 0
+settle p false ps l before =
+    let agree : p.out_strobe ≡ p.strobe = elim before.1 [
+        inl impossible ↦ grind only (impossible)
+      | inr same ↦ same
+      ] in
+    (before.0, agree ∙ before.0, refl, before.2)
+settle p true ps l before =
+    (before.0, before.0, refl,
+     λ low.
+        let down = before.0 ∙ low in
+        elim (cases-bit p.out_strobe) [
+          inl delayed ↦
+            let captured : ps ≡ pack l = rw delayed at (before.2 low) in
+            rw delayed captured
+        | inr stable ↦
+            let shifts = before.2 low in
+            rw (stable, down) (rw stable at shifts)
+        ])
+
+pub read : (p : Ports) (l : LPorts) (prev j : ℕ) (ps : List ℕ) →
+    Stable p l prev → Stable (ports_read_port p j ps).0 l prev
+read p l prev j ps before =
+    (before.0, before.1, before.2,
+        λ low. rw (before.1 ∙ low) (before.3 low))
+
+pub tick : (p : Ports) (l : LPorts) (prev : ℕ) (get : Bool) (ps : List ℕ) →
+    Stable p l prev → Stable (ports_tick p get ps) l prev
+tick p l prev false ps before = before
+tick p l prev true ps before =
+    (before.0, before.0, before.2,
+        λ low. rw (before.1 ∙ low, before.0 ∙ low) (before.3 low))
+
+abbrev pub Mask : ℕ → Type 0
+Mask x = (x ≡ 0) ⊎ ((x ≡ 1) ⊎ (x ≡ 2))
+
+-- At the end of a read the released bits are /OE lines which were
+-- previously asserted and are now deasserted. At most one is active.
+abbrev flags : ℕ → ℕ → Type 0
+flags old new =
+    let released = bit_and old (255 - new) in
+    (not (eqb (bit_and released 1) 0) ≡ (eqb old 1 && not (eqb new 1)))
+    × (not (eqb (bit_and released 2) 0) ≡ (eqb old 2 && not (eqb new 2)))
+
+edges : (a b : ℕ) → Mask a → Mask b → flags a b
+edges a b prev now = elim prev [
+    inl off ↦ elim now [
+        inl none-set ↦ rw (off, none-set) (refl, refl)
+      | inr either ↦ elim either [
+          inl one ↦ rw (off, one) (refl, refl)
+        | inr two ↦ rw (off, two) (refl, refl)
+        ]
+      ]
+  | inr on ↦ elim on [
+      inl first ↦ elim now [
+          inl none-set ↦ rw (first, none-set) (refl, refl)
+        | inr either ↦ elim either [
+            inl one ↦ rw (first, one) (refl, refl)
+          | inr two ↦ rw (first, two) (refl, refl)
+          ]
+        ]
+    | inr second ↦ elim now [
+          inl none-set ↦ rw (second, none-set) (refl, refl)
+        | inr either ↦ elim either [
+            inl one ↦ rw (second, one) (refl, refl)
+          | inr two ↦ rw (second, two) (refl, refl)
+          ]
+        ]
+    ]
+  ]
+
+pub release : (p : Ports) (l : LPorts) (prev new : ℕ) (ps : List ℕ) (pads : Pads) →
+    Stable p l prev → Mask prev → Mask new →
+    Stable (ports_finish_bus p new ps) (release_oe l prev new pads) new
+release p l prev new ps pads before ok valid =
+    let f = edges prev new ok valid in
+    let strobe : (release_oe l prev new pads).strobe ≡ l.strobe =
+        elim (cases-bit l.strobe) [ inl high ↦ rw high refl | inr low ↦ rw low refl ] in
+    (before.0 ∙ sym strobe, before.1 ∙ sym strobe, refl,
+     λ off.
+        let low = sym strobe ∙ off in
+        rw (before.1 ∙ low, before.3 low, before.2, low, f.0, f.1) refl)
+
+-- An L boundary has already accounted for the terminal release.
+pub finish : (p : Ports) (l : LPorts) (prev : ℕ) (get : Bool) (ps : List ℕ) (pads : Pads) →
+    Stable p l prev → Mask prev → Boundary p get ps (release_oe l prev 0 pads)
+finish p l prev get ps pads stable mask =
+    let next = release p l prev 0 ps pads stable mask (inl refl) in
+    (next.0, inr (stable.1 ∙ sym stable.0), next.3)
+
+pub remain : (p : Ports) (l : LPorts) (get : Bool) (ps : List ℕ) →
+    Stable p l 0 → Boundary p get ps l
+remain p l get ps stable =
+    (stable.0, inr (stable.1 ∙ sym stable.0),
+     λ low. rw (stable.1 ∙ low, stable.3 low, stable.2) refl)
+
+-- Boolean version for Model.serial. While DMC/conflicts are
+-- possible, joy_port_exact is false and R1Timer.sticky ensures
+-- that no later exact-port obligation can reappear.
+abbrev same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+abbrev pair : List ℕ → LPorts → Bool
+pair (x ∷ y ∷ []) l = eqb x l.shift0 && eqb y l.shift1
+pair _ _ = false
+
+pair-ok : (xs : List ℕ) (l : LPorts) → pair xs l ≡ true → xs ≡ pack l
+pair-ok [] l ok = grind only (ok)
+pair-ok (x ∷ []) l ok = grind only (ok)
+pair-ok (x ∷ y ∷ []) l ok =
+    let a : x ≡ l.shift0 = grind only (ok) in
+    let b : y ≡ l.shift1 = grind only (ok) in
+    rw (a, b) refl
+pair-ok (x ∷ y ∷ z ∷ xs) l ok = grind only (ok)
+
+pair-is : (xs : List ℕ) (l : LPorts) → xs ≡ pack l → pair xs l ≡ true
+pair-is xs l eq = rw eq grind_qf
+
+abbrev pub serial : Nes → Input → LPorts → Bool → Bool
+serial n i l active =
+    let p = n.ports in
+    active || (same p.strobe l.strobe
+        && (n.apu.odd_cycle || same p.out_strobe p.strobe)
+        && (l.strobe || pair (ports_finish_bus p 0 i.pads).shift l))
+
+pub recover : (n : Nes) (i : Input) (l : LPorts) →
+    serial n i l false ≡ true → Boundary n.ports n.apu.odd_cycle i.pads l
+recover n i l accepted =
+    (grind only (accepted),
+     elim (cases-bit n.apu.odd_cycle) [
+       inl get ↦ inl get | inr put ↦ inr (grind only (accepted, put))
+     ],
+     λ low. pair-ok (ports_finish_bus n.ports 0 i.pads).shift l (grind only (accepted, low)))
+
+pub offer : (n : Nes) (i : Input) (l : LPorts) (active : Bool) →
+    (active ≡ false → Boundary n.ports n.apu.odd_cycle i.pads l) → serial n i l active ≡ true
+offer n i l true bound = refl
+offer n i l false bound =
+    let b = bound refl in
+    let agreement : (n.apu.odd_cycle || same n.ports.out_strobe n.ports.strobe) ≡ true =
+        elim b.1 [ inl get ↦ grind only (get) | inr sync ↦ grind only (sync) ] in
+    let shift = (ports_finish_bus n.ports 0 i.pads).shift in
+    let needed : (l.strobe || pair shift l) ≡ true = elim (cases-bit l.strobe) [
+        inl high ↦ grind only (high)
+      | inr low ↦ grind only (pair-is shift l (b.2 low))
+      ] in
+    grind only (agreement, needed, b.0)

@@ -1,0 +1,173 @@
+-- A potential for the NTSC beam. The gap is derived from local dot
+-- transitions even when cart, rendering, or alignment vary. Merely
+-- allowing a two-dot drop at *arbitrary* positions would not work.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Ntsc
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.specs.Machine use MIN_TICK_GAP
+from Rattle.nes.specs.Clock use dots_in_cycle, dots_to_vblank, frame_dots
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub valid : Ppu → Type 0
+valid p = (p.region ≡ Ntsc) × (p.scanline < 262) × (p.dot < 341)
+
+abbrev pub raw : Ppu → ℕ
+raw p = dots_to_vblank Ntsc p.scanline p.dot
+
+-- A 2-dot advance is possible once, across the end of the previous
+-- frame. Discount that one dot while the pre-render line is ahead.
+-- At the ordinary frame boundary this potential can pause for a dot.
+abbrev pub adjust : ℕ → ℕ
+adjust d = cond (ltb 82182 d) (d - 1) d
+
+abbrev pub left : Ppu → ℕ
+left p = adjust (raw p)
+
+abbrev pub period : ℕ
+period = frame_dots Ntsc - 1
+
+abbrev pub dist : Ppu → ℕ
+dist p = left p / 3 + 1
+
+pub range : (p : Ppu) → left p < period
+range p =
+    let pos = p.scanline * 341 + p.dot in
+    let bound : raw p < frame_dots Ntsc = elim (cases-bit (leb pos 82182)) [
+        inl before ↦ rw before omega
+      | inr after ↦ rw after (grind only (after))
+      ] in
+    elim (cases-bit (ltb 82182 (raw p))) [
+      inl high ↦ rw high (omega only (bound))
+    | inr low ↦ rw low (grind only (low))
+    ]
+
+normal : (x y : ℕ) → y + 1 ≡ x → adjust x ≤ 1 + adjust y
+normal x y advance =
+    elim (cases-bit (ltb 82182 x)) [
+      inl big ↦ rw big (elim (cases-bit (ltb 82182 y)) [
+          inl b ↦ rw b (omega only (advance))
+        | inr s ↦ rw s (omega only (advance))
+        ])
+    | inr small ↦
+        let below : ltb 82182 y ≡ false = grind only (small, advance) in
+        rw (small, below) (omega only (advance))
+    ]
+
+-- A pointwise form of the position disjunction in PpuTickStepHyp.
+-- The caller may specialize it on valid states and may use different
+-- cartridge and video values on successive PPU calls.
+abbrev pub Motion : Ppu → Ppu → ℕ → Type 0
+Motion p q ticks =
+    ((ticks ≡ 1) × (p.scanline ≡ 241) × (p.dot ≡ 1) × (q.scanline ≡ 241) × (q.dot ≡ 2))
+    ⊎ ((ticks ≡ 0) × ((raw q + 1 ≡ raw p)
+        ⊎ ((p.scanline ≡ 261) × (p.dot ≡ 339) × (q.scanline ≡ 0) × (q.dot ≡ 0))))
+
+abbrev pub Span : Ppu → Ppu → ℕ → ℕ → Type 0
+Span p q dots ticks = left p + period * ticks ≤ dots + left q
+
+pub advances : (p q : Ppu) (ticks : ℕ) → Motion p q ticks → Span p q 1 ticks
+advances p q ticks motion = elim motion [
+    inl hit ↦ rw (hit.0, hit.1, hit.2, hit.3, hit.4) omega
+  | inr miss ↦ elim miss.1 [
+      inl step ↦ rw miss.0 (omega only (normal (raw p) (raw q) step))
+    | inr skip ↦ rw (miss.0, skip.0, skip.1, skip.2, skip.3) omega
+    ]
+  ]
+
+pub access : (p q : Ppu) → p.scanline ≡ q.scanline → p.dot ≡ q.dot → Span p q 0 0
+access p q a b = rw (a, b) omega
+
+pub join : (p q z : Ppu) (n m x y : ℕ) → Span p q n x → Span q z m y →
+    Span p z (n + m) (x + y)
+join p q z n m x y first rest = omega only (first, rest)
+
+-- One NTSC CPU cycle includes at most three PPU calls, even
+-- on the first cycle and independent of DMA ownership.
+pub dots : (wait : ℕ) → 0 < wait → dots_in_cycle Ntsc wait ≤ 3
+dots wait pos = elim (cases-bit (ltb 12 wait)) [
+    inl delayed ↦ rw delayed omega
+  | inr on-time ↦ rw on-time (omega only (pos))
+  ]
+
+abbrev pub Cycles : Ppu → Ppu → ℕ → ℕ → Type 0
+Cycles p q elapsed ticks = left p + period * ticks ≤ 3 * elapsed + left q
+
+pub cycle : (p q : Ppu) (wait ticks : ℕ) → 0 < wait →
+    Span p q (dots_in_cycle Ntsc wait) ticks → Cycles p q 1 ticks
+cycle p q wait ticks pos span = omega only (span, dots wait pos)
+
+pub combine : (p q z : Ppu) (n m x y : ℕ) → Cycles p q n x → Cycles q z m y →
+    Cycles p z (n + m) (x + y)
+combine p q z n m x y first rest = omega only (first, rest)
+
+-- Since the potential must pay for an entire short frame per tick,
+-- even changes in rendering, status reads and stolen CPU cycles do
+-- not invalidate any of the following inequalities.
+pub approach : (p q : Ppu) (elapsed ticks : ℕ) → Cycles p q elapsed ticks →
+    dist p ≤ elapsed + dist q
+approach p q elapsed ticks advance = omega only (advance)
+
+pub near : (p q : Ppu) (elapsed ticks : ℕ) → Cycles p q elapsed ticks → 0 < ticks →
+    dist p ≤ elapsed
+near p q elapsed ticks advance hit = omega only (advance, hit, range q)
+
+pub separate : (p q : Ppu) (elapsed ticks : ℕ) → Cycles p q elapsed ticks → 2 ≤ ticks →
+    29780 < elapsed
+separate p q elapsed ticks advance both = omega only (advance, both, range q)
+
+pub unique : (p q : Ppu) (elapsed ticks : ℕ) → Cycles p q elapsed ticks → elapsed ≤ 29780 →
+    ticks ≤ 1
+unique p q elapsed ticks advance short = omega only (advance, short, range q)
+
+-- No universal length bound on a window is postulated here.
+-- A full 514-cycle transfer plus eight granted cycles is one
+-- sufficient case. The inequality states the actual requirement.
+pub after-tick : (p q : Ppu) (elapsed ticks remaining reserve : ℕ) →
+    Cycles p q elapsed ticks → 0 < ticks →
+    elapsed + MIN_TICK_GAP + remaining + reserve ≤ 29781 →
+    MIN_TICK_GAP + remaining + reserve ≤ dist q
+after-tick p q elapsed ticks remaining reserve advance hit short = omega only (advance, hit, short)
+
+pub after-oam : (p q : Ppu) (elapsed ticks remaining : ℕ) →
+    Cycles p q elapsed ticks → 0 < ticks → elapsed ≤ 522 → remaining ≤ 514 →
+    MIN_TICK_GAP + remaining + 8 ≤ dist q
+after-oam p q elapsed ticks remaining advance hit short cap =
+    after-tick p q elapsed ticks remaining 8 advance hit (omega only (short, cap))
+
+-- An NMI can also be triggered by enabling NMI during vblank.
+-- Bound elapsed time from a point in the high interval, including
+-- the latency and the whole entry. This is one sufficient interval,
+-- deliberately including up to (261,1) even at the clearing edge.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub Source : Ppu → Type 0
+Source p =
+    let index = p.scanline * 341 + p.dot in
+    (82182 < index) × (index ≤ 261 * 341 + 1)
+
+pub at-source : (p : Ppu) → Source p → 82521 ≤ left p
+at-source p src =
+    let beyond : leb (p.scanline * 341 + p.dot) 82182 ≡ false = grind only (src.0) in
+    let bound : 82522 ≤ raw p = rw beyond (omega only (src.1)) in
+    let high : ltb 82182 (raw p) ≡ true = grind only (bound) in
+    rw high (omega only (bound))
+
+pub after-source : (p q : Ppu) (elapsed ticks remaining reserve : ℕ) →
+    Source p → Cycles p q elapsed ticks →
+    elapsed + MIN_TICK_GAP + remaining + reserve ≤ 27508 →
+    MIN_TICK_GAP + remaining + reserve ≤ dist q
+after-source p q elapsed ticks remaining reserve src advance short =
+    omega only (at-source p src, advance, short)
+
+-- A concrete sufficient deadline for an NTSC component proof.
+-- UNPINNED as a physical latency assumption. It is an allowance
+-- computed here, not a claim that all entries meet the deadline.
+pub after-nmi : (p q : Ppu) (elapsed ticks remaining : ℕ) →
+    Source p → Cycles p q elapsed ticks → elapsed ≤ 6986 → remaining ≤ 514 →
+    MIN_TICK_GAP + remaining + 8 ≤ dist q
+after-nmi p q elapsed ticks remaining src advance short cap =
+    after-source p q elapsed ticks remaining 8 src advance (omega only (short, cap))

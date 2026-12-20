@@ -1,0 +1,95 @@
+-- Follow a course in the presence of arbitrary stalls. The
+-- read oracle is indexed by bus grants, not CPU clocks. An open
+-- movie can therefore end anywhere, including during DMA.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, suc
+from Rattle.cpu.specs.Bus use step_core_oracle
+from Rattle.cpu.specs.CycleStep use Core, core_clock_official
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.Instructions use Mem, Regs
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Course use
+    Course, Progress, Result, cons, fixed, held, one, take
+from Rattle.lift.crate.proofs.R1Drives use oracle
+from Rattle.lift.crate.proofs.R1Forward use end, forward
+from Rattle.lift.crate.proofs.R1Hook use after
+from Rattle.lift.crate.proofs.R1Indexed use Shift, take as consume
+from Rattle.lift.crate.proofs.R1Live use
+    Sequence, Step, cycle, off, on, state, stop, stopped
+from Rattle.lift.crate.proofs.R1Ready use split
+from Rattle.lift.crate.proofs.R1Responses use absent, byte, bytes, rd
+from Rattle.lift.crate.proofs.R1Shadow use Mirror, active, stalled
+from Rattle.lift.crate.proofs.R1Stream use none, single
+from Rattle.lift.specs.R1 use Beat, Point, beat, core, ops, owner
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use List, [], false, ◌∷◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub wait : (ch : CpuHooks) (b : Point) (i : Input) → Step ch b i → halted b.n →
+    core (after ch b i).cpu ≡ core b.n.cpu
+wait ch b i s hold =
+    let x = beat b i in let cy = cycle ch x in
+    ap (λ z. z.core) (sym s.clock)
+        ∙ stalled (state b.n.cpu) cy.«data» cy.lines (off ch x s.call hold)
+
+pub granted : {read : Mem} {r : Regs} {j : ℕ} {ys : List BusOp}
+    (ch : CpuHooks) (b : Point) (i : Input) →
+    Course read r j (core b.n.cpu) ys → Step ch b i → owner b.n ≡ Owner.Cpu →
+    byte ch (beat b i) ≡ read j → Progress read r j ys (pins b.n) (core (after ch b i).cpu)
+granted {read} {r} {j} ch b i plan s cpu datum =
+    let x = beat b i in let cy = cycle ch x in
+    let c = core b.n.cpu in
+    let t = active (state b.n.cpu) cy.«data» cy.lines (fixed plan) (on ch x s.call cpu) in
+    let eq = ap (step_core_oracle c) (sym datum) ∙ oracle c cy.«data» (s.call.driven cpu) in
+    let result = subst (λ k. Mirror k (core (after ch b i).cpu)) (sym (ap (λ p. p.1) eq))
+        (subst (λ z. Mirror (core_clock_official c cy.«data») z.core) s.clock t) in
+    take (pins b.n) (core (after ch b i).cpu) plan (ap (λ p. p.0) eq) result
+
+pub finish : (ch : CpuHooks) (a : Point) (i : Input) (read : Mem) (r : Regs)
+    (j : ℕ) (ys : List BusOp) → Step ch a i → Course read r j (core a.n.cpu) ys →
+    let x = beat a i in Shift (bytes ch [ x ]) j read →
+    Result (core a.n.cpu) (core (after ch a i).cpu) r (ops [ x ]) ys
+finish ch a i read r j ys s plan align =
+    let x = beat a i in
+    let b = core (after ch a i).cpu in
+    elim (split (owner a.n)) [
+      inl cpu ↦
+        let d = consume (byte ch x) [] j read (rw cpu at align) in
+        let progress = granted ch a i plan s cpu d.0 in
+        rw (single a.n cpu) (one (core a.n.cpu) b (pins a.n) progress)
+    | inr hold ↦ rw (none (owner a.n) (pins a.n) hold)
+        (held b plan (wait ch a i s hold)) ]
+
+pub walk : {ch : CpuHooks} {a z : Point} {xs : List Beat}
+    (read : Mem) (r : Regs) (j : ℕ) (ys : List BusOp) →
+    Sequence ch a xs z → Course read r j (core a.n.cpu) ys →
+    Shift (bytes ch xs) j read → Result (core a.n.cpu) (core z.n.cpu) r (ops xs) ys
+walk {ch} {a} read r j ys (end {i = i} s) plan align = finish ch a i read r j ys s plan align
+walk {ch} {a} {z} read r j ys (forward {i = i} {xs = xs} s busy rest) plan align =
+    let x = beat a i in
+    let b = (after ch a i).cpu in
+    let mid = stopped b b.phase ∙ busy in
+    elim (split (owner a.n)) [
+      inl cpu ↦
+        let d = consume (byte ch x) (bytes ch xs) j read (rw cpu at align) in
+        let progress = granted ch a i plan s cpu d.0 in
+        let tail = progress.1 mid in
+        let more = walk {ch = ch} read r (suc j) tail.0 rest tail.2 d.1 in
+        rw (single a.n cpu)
+            (cons (core a.n.cpu) (core b) (core z.n.cpu) (pins a.n) (ops xs) progress mid more)
+    | inr hold ↦
+        let eq = wait ch a i s hold in
+        let kept = subst (λ c. Course read r j c ys) (sym eq) plan in
+        let shift : Shift (bytes ch xs) j read = rw (absent (owner a.n) (byte ch x) (bytes ch xs) hold) at align in
+        let more = walk {ch = ch} read r j ys rest kept shift in
+        rw (none (owner a.n) (pins a.n) hold)
+            (subst (λ c. Result c (core z.n.cpu) r (ops xs) ys) eq more) ]
+
+pub follow : {ch : CpuHooks} {a z : Point} {xs : List Beat}
+    (r : Regs) (ys : List BusOp) →
+    Sequence ch a xs z → Course (rd ch xs) r 0 (core a.n.cpu) ys →
+    Result (core a.n.cpu) (core z.n.cpu) r (ops xs) ys
+follow {ch} {xs = xs} r ys path plan =
+    walk {ch = ch} (rd ch xs) r 0 ys path plan (λ k. ap (rd ch xs) omega)

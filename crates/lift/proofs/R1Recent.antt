@@ -1,0 +1,99 @@
+-- On a consumed controller read, the tail of the CPU operation
+-- excludes a later read of the same address or a strobe write.
+-- Hence the low bit retained by the window selector comes from
+-- this exact cycle, including for an indirect JMP.
+-- https://www.nesdev.org/wiki/Controller_reading
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1PadChoice use
+    gate, last, narrow, reads, recent, resolve, select, writes
+from Rattle.lift.crate.proofs.R1PortBit use Button
+from Rattle.lift.crate.proofs.R1ReadSlot use After
+from Rattle.lift.crate.proofs.R1Responses use At
+from Rattle.lift.crate.proofs.R1SampleCost use high
+from Rattle.lift.crate.proofs.R1Stream use single
+from Rattle.lift.specs.Machine use LPorts, Pads
+from Rattle.lift.specs.R1 use Beat, grant, ops
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Input
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ⊤, ◌∷◌, ◌≡◌
+from native.List use get_or
+from std.List use ◌++◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+drop : (a : ℕ) (xs ys : List BusOp) → After a (xs ++ ys) → After a ys
+drop a [] ys h = h
+drop a (_ ∷ xs) ys h = drop a xs ys h.1
+
+miss : (a : ℕ) (xs ys : List BusOp) → After a (xs ++ ys) →
+    (reads a xs ≡ false) × (writes xs ≡ false)
+miss a [] ys _ = (refl, refl)
+miss a [ Read b ] ys ok = (grind only ok.0, refl)
+miss a [ Write b v ] ys ok = (refl, ok.0)
+miss a (Read _ ∷ _ ∷ _) ys _ = (refl, refl)
+miss a (Write _ _ ∷ _ ∷ _) ys _ = (refl, refl)
+
+skip : (a j v : ℕ) (ys : List Beat) → After a (ops ys) → recent a j v ys ≡ v
+skip a j v [] _ = refl
+skip a j v (x ∷ xs) ok =
+    let none = miss a (grant x.a.n) (ops xs) ok in
+    rw none.0 (skip a j v xs (drop a (grant x.a.n) (ops xs) ok))
+
+pub value : (a j v : ℕ) (xs : List Beat) (t : Beat) (ys : List Beat) →
+    grant t.a.n ≡ [ Read a ] → After a (ops ys) →
+    recent a j v (xs ++ (t ∷ ys)) ≡ get_or t.input.pads j 0
+value a j v [] t ys at ok =
+    let hit : reads a (grant t.a.n) ≡ true = rw at grind_qf in
+    rw hit (skip a j (get_or t.input.pads j 0) ys ok)
+value a j v (x ∷ xs) t ys at ok = value a j (recent a j v [ x ]) xs t ys at ok
+
+abbrev Clear : Option Beat → Type 0
+Clear None = ⊤
+Clear (Some x) = writes (grant x.a.n) ≡ false
+
+clear : (a : ℕ) (t : Beat) (ys : List Beat) →
+    writes (grant t.a.n) ≡ false → After a (ops ys) → Clear (last (t ∷ ys))
+clear a t [] off _ = off
+clear a t (y ∷ ys) _ ok =
+    clear a y ys (miss a (grant y.a.n) (ops ys) ok).1 (drop a (grant y.a.n) (ops ys) ok)
+
+end : (xs : List Beat) (t : Beat) (ys : List Beat) → last (xs ++ (t ∷ ys)) ≡ last (t ∷ ys)
+end [] t ys = refl
+end [ x ] t ys = refl
+end (x ∷ y ∷ xs) t ys = end (y ∷ xs) t ys
+
+bits : (xs : List Beat) (future : Input) (x : Option Beat) →
+    Clear x → resolve xs future x ≡ narrow xs
+bits xs future None _ = refl
+bits xs future (Some x) clean =
+    let off : gate xs x ≡ false = grind only clean in rw off refl
+
+pub actual : {ch : CpuHooks} {xs : List Beat} {j a : ℕ}
+    (at : At ch xs j a) (future : Input) → After a (ops at.later) →
+    (select xs future ≡ narrow xs)
+    × ((port : ℕ) → recent a port 0 xs ≡ get_or at.beat.input.pads port 0)
+actual {xs = xs} {a = a} at future ok =
+    let t = at.beat in
+    let here = single t.a.n at.cpu ∙ ap (λ o. [ o ]) at.read in
+    let clean = clear a t at.later (rw here refl) ok in
+    let eq = ap last at.path ∙ end at.prior t at.later in
+    (bits xs future (last xs) (subst Clear (sym eq) clean),
+        λ port. ap (recent a port 0) at.path ∙ value a port 0 at.prior t at.later here ok)
+
+pub first : {ch : CpuHooks} {xs : List Beat} {j a : ℕ}
+    (at : At ch xs j a) (future : Input) (l : LPorts) → a ≡ 16406 →
+    After a (ops at.later) → Button at.beat.input.pads l (select xs future) 0
+first {xs = xs} at future l hit ok on =
+    let got = actual at future ok in
+    let bit = (high (get_or at.beat.input.pads 0 0) (recent 16407 1 0 xs)).2 in
+    let v = ap (λ k. recent k 0 0 xs) (sym hit) ∙ got.1 0 in
+    rw (got.0, v, on) (sym bit)
+
+pub second : {ch : CpuHooks} {xs : List Beat} {j a : ℕ}
+    (at : At ch xs j a) (future : Input) (l : LPorts) → a ≡ 16407 →
+    After a (ops at.later) → Button at.beat.input.pads l (select xs future) 1
+second {xs = xs} at future l hit ok on =
+    let got = actual at future ok in
+    let bit = (high (recent 16406 0 0 xs) (get_or at.beat.input.pads 1 0)).3 in
+    let v = ap (λ k. recent k 1 0 xs) (sym hit) ∙ got.1 1 in
+    rw (got.0, v, on) (sym bit)

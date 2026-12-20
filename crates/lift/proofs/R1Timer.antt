@@ -1,0 +1,306 @@
+-- A local invariant for R1Deps.gap and R1Deps.dma. A lower
+-- bound on distance to the next tick is useful only after deducting
+-- unspent OAM prepayment and the time that may be moved to the far
+-- side of an atomic tick. DMC deliberately disables the countdown.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_instr
+from Rattle.cpu.specs.Instructions use Instr, Mem
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Ram use start-acc as init
+from Rattle.lift.specs.Machine use
+    LState, MIN_TICK_GAP, Pads, TraceAcc, apply_bus_op, apply_trace,
+    finish_instr_state, is_oam_dma, tick_state
+from Rattle.lift.specs.R1 use
+    Boot, Idle, Invalid, Kind, Normal, Plan, Spaced, TakeIrq, TakeNmi,
+    after_op, before_op, cpu_trace, execute, updated
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, length, true, ⊤,
+    ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Each write is considered, but even for two writes the machine
+-- pays at most one transfer. Keep this definition on BusOp so the
+-- physical trace equality suffices to translate it.
+abbrev pub oam : Bool → List BusOp → Bool
+oam seen [] = seen
+oam seen (Read _ ∷ rest) = oam seen rest
+oam seen (Write a _ ∷ rest) = oam (seen || is_oam_dma a) rest
+
+pub paid : (p : Pads) (a : TraceAcc) (xs : List BusOp) →
+    (apply_trace p a xs).has_oam_dma ≡ oam a.has_oam_dma xs
+paid p a [] = refl
+paid p a (Read x ∷ xs) = paid p (apply_bus_op p a (Read x)) xs
+paid p a (Write x v ∷ xs) = paid p (apply_bus_op p a (Write x v)) xs
+
+abbrev pub cost : List BusOp → ℕ
+cost xs = length xs + cond (oam false xs) 514 0
+
+abbrev pub counted : Kind → List BusOp → ℕ
+counted (Normal _) xs = cost xs
+counted _ _ = 0
+
+discount : (due : ℕ) (b : Bool) → cond b 0 due ≤ due
+discount due true = omega
+discount due false = omega
+
+pub instruction : (s : LState) (p : Pads) (k : Instr) (m : Mem) (x y : ℕ) →
+    let xs = trace_instr (record { regs = s.regs; mem = m }) k in
+    (finish_instr_state s p m k x y).until_tick ≤ s.until_tick - cost xs
+instruction s p k m x y =
+    let xs = trace_instr (record { regs = s.regs; mem = m }) k in
+    let t = finish_instr_state s p m k x y in
+    rw (← paid p (init s) xs)
+        (discount (s.until_tick - (length xs + cond (apply_trace p (init s) xs).has_oam_dma 514 0))
+            t.dmc_active)
+
+-- The machine resets the timer at tick or NMI entry. On every other
+-- operation, lapsed time can only decrease the current debt.
+abbrev pub nmi : Kind → Bool
+nmi TakeNmi = true
+nmi _ = false
+
+abbrev pub bill : LState → Plan → Kind → ℕ
+bill s p k = counted k (cpu_trace s.regs p k)
+
+pub reduce : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    nmi k ≡ false → (execute prg s p k).until_tick ≤ s.until_tick - bill s p k
+reduce prg s p (Normal k) _ = instruction s p.pads k p.mem p.shift0 p.shift1
+reduce prg s p TakeNmi neg = grind only (neg)
+reduce prg s p TakeIrq _ = omega
+reduce prg s p Idle _ = omega
+reduce prg s p Boot _ = omega
+reduce prg s p Invalid _ = omega
+
+pub capped : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    nmi k ≡ true → (execute prg s p k).until_tick ≤ MIN_TICK_GAP
+capped prg s p (Normal k) pos-flag = grind only (pos-flag)
+capped prg s p TakeNmi _ = discount MIN_TICK_GAP s.dmc_active
+capped prg s p TakeIrq pos-flag = grind only (pos-flag)
+capped prg s p Idle pos-flag = grind only (pos-flag)
+capped prg s p Boot pos-flag = grind only (pos-flag)
+capped prg s p Invalid pos-flag = grind only (pos-flag)
+
+-- Units of dist, remaining and reserve are physical CPU cycles.
+-- dist is a conservative lower bound. remaining is time already
+-- charged by an earlier OAM write. reserve bounds the portion of
+-- the upcoming operation that we may put after the real tick.
+pub record At : Type 0 where
+    pub dist : ℕ
+    pub remaining : ℕ
+
+abbrev pub Safe : ℕ → At → ℕ → Type 0
+Safe reserve a due =
+    (due ≡ 0) ⊎ (due + a.remaining + reserve ≤ a.dist)
+
+abbrev pub Fits : ℕ → At → LState → Type 0
+Fits reserve a s =
+    Safe reserve a s.until_tick × (s.dmc_active ≡ true → s.until_tick ≡ 0)
+
+abbrev pub fits : ℕ → At → Bool → ℕ → Bool
+fits reserve a dmc due =
+    eqb due 0 || (eqb (cond dmc 1 0) 0 && leb (due + a.remaining + reserve) a.dist)
+
+pub check : (reserve : ℕ) (a : At) (s : LState) →
+    fits reserve a s.dmc_active s.until_tick ≡ true → Fits reserve a s
+check reserve a s pos-flag = elim (cases-bit (eqb s.until_tick 0)) [
+    inl ok ↦
+        let zero : s.until_tick ≡ 0 = grind only (ok) in
+        (inl zero, λ _. zero)
+  | inr neg ↦ (inr (grind only (pos-flag, neg)), λ active. grind only (pos-flag, neg, active))
+  ]
+
+pub accept : (reserve : ℕ) (a : At) (s : LState) →
+    Fits reserve a s → fits reserve a s.dmc_active s.until_tick ≡ true
+accept reserve a s safe = elim safe.0 [
+    inl zero ↦ grind only (zero)
+  | inr pays ↦ elim (cases-bit s.dmc_active) [
+      inl active ↦ grind only (safe.1 active)
+    | inr silent ↦ grind only (silent, pays)
+    ]
+  ]
+
+pub soon : (reserve : ℕ) (a : At) (due : ℕ) →
+    Safe reserve a due → a.dist ≤ a.remaining + reserve → due ≡ 0
+soon reserve a due safe bound = elim safe [
+    inl zero ↦ zero | inr paid-in ↦ omega only (bound, paid-in)
+  ]
+
+-- The no-tick inequality needs no global history. Moving one cycle
+-- toward the next tick consumes either one paid cycle or one cycle of
+-- prior credit. Unspent credit may be discarded.
+pub drift : (reserve : ℕ) (a b : At) (elapsed due price next : ℕ) →
+    Safe reserve a due → a.dist ≤ elapsed + b.dist →
+    elapsed + b.remaining ≤ price + a.remaining → next ≤ due - price →
+    Safe reserve b next
+drift reserve a b elapsed due price next safe moved paid-in bound =
+    let cut : (next ≡ 0) ⊎ (0 < next) = omega in
+    elim cut [
+      inl zero ↦ inl zero
+    | inr pos ↦ elim safe [
+        inl zero ↦ inl (omega only (zero, bound))
+      | inr saved ↦ inr (omega only (moved, paid-in, bound, saved, pos))
+      ]
+    ]
+
+pub fresh : (reserve : ℕ) (b : At) (due : ℕ) →
+    due ≤ MIN_TICK_GAP → MIN_TICK_GAP + b.remaining + reserve ≤ b.dist →
+    Safe reserve b due
+fresh reserve b due cap room = inr (omega only (cap, room))
+
+abbrev pub Off : LState → Type 0
+Off s = s.dmc_active ≡ true → s.until_tick ≡ 0
+
+tick-off : (s : LState) → Off (tick_state s)
+tick-off s active = rw active refl
+
+before-off : (s : LState) (p : Plan) → Off s → Off (before_op s p)
+before-off s p silent = elim (cases-bit p.early) [
+    inl hit ↦ rw hit (tick-off s) | inr miss ↦ rw miss silent
+  ]
+
+off : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    Off s → Off (execute prg s p k)
+off prg s p (Normal k) silent active = rw active refl
+off prg s p TakeNmi silent active = rw active refl
+off prg s p TakeIrq silent active = silent active
+off prg s p Boot silent active = silent active
+off prg s p Idle silent active = silent active
+off prg s p Invalid silent active = silent active
+
+pub disabled : (prg : List ℕ) (s : LState) (p : Plan) →
+    Off s → Off (updated prg s p)
+disabled prg s p silent = elim (cases-bit p.late) [
+    inl hit ↦ rw hit (tick-off (after_op prg s p))
+  | inr miss ↦ rw miss (off prg (before_op s p) p p.kind (before-off s p silent))
+  ]
+
+abbrev pub refill : Plan → Bool
+refill p = p.early || p.late || nmi p.kind
+
+-- A local target for beam and DMA proofs. No L run or frame
+-- bound occurs on the physical side. In the silent-DMC domain this
+-- asks how close an actual tick can be and how quickly time elapses
+-- before the next one. An uncharged IRQ cannot use the payment rule.
+pub record Timing (reserve : ℕ) (a b : At) (elapsed : ℕ) (p : Plan)
+    (xs : List BusOp) (was-active now-active : Bool) (due : ℕ) : Type 0 where
+    pub order : p.late ≡ true → (p.early ≡ false) × (nmi p.kind ≡ false)
+    pub near : was-active ≡ false → (p.early || p.late) ≡ true →
+        a.dist ≤ a.remaining + reserve
+    pub reset : now-active ≡ false → refill p ≡ true →
+        MIN_TICK_GAP + b.remaining + reserve ≤ b.dist
+    pub moves : now-active ≡ false → refill p ≡ false → a.dist ≤ elapsed + b.dist
+    -- RESET is already included in l_power_on and begins with zero
+    -- debt. No charge is required while the old countdown is zero.
+    pub pays : now-active ≡ false → refill p ≡ false → 0 < due →
+        elapsed + b.remaining ≤ counted p.kind xs + a.remaining
+
+pub spaced : (prg : List ℕ) (s : LState) (p : Plan) (reserve : ℕ)
+    (a b : At) (elapsed : ℕ) (xs : List BusOp) →
+    Fits reserve a s → Timing reserve a b elapsed p xs s.dmc_active (updated prg s p).dmc_active s.until_tick →
+    Spaced prg s p
+spaced prg s p reserve a b elapsed xs safe time =
+    let due : (p.early || p.late) ≡ true → s.until_tick ≡ 0 =
+        λ event. elim (cases-bit s.dmc_active) [
+          inl active ↦ safe.1 active
+        | inr inactive ↦ soon reserve a s.until_tick safe.0 (time.near inactive event)
+        ] in
+    (λ early. due (grind only (early)),
+     λ late.
+        let old : (before_op s p).until_tick ≡ 0 =
+            rw (time.order late).0 (due (grind only (late))) in
+        let decrease = reduce prg (before_op s p) p p.kind (time.order late).1 in
+        omega only (old, decrease))
+
+-- At (or before) an early tick we have at most MIN_TICK_GAP
+-- outstanding. A following instruction can only reduce that debt.
+rearmed : (prg : List ℕ) (s : LState) (p : Plan) →
+    refill p ≡ true → (updated prg s p).until_tick ≤ MIN_TICK_GAP
+rearmed prg s p event = elim (cases-bit p.late) [
+    inl late ↦ rw late (discount MIN_TICK_GAP (after_op prg s p).dmc_active)
+  | inr first ↦ elim (cases-bit (nmi p.kind)) [
+      inl taken ↦ rw first (capped prg (before_op s p) p p.kind taken)
+    | inr normal ↦
+        let early : p.early ≡ true = grind only (event, first, normal) in
+        let budget : (before_op s p).until_tick ≤ MIN_TICK_GAP =
+            rw early (discount MIN_TICK_GAP s.dmc_active) in
+        let smaller = reduce prg (before_op s p) p p.kind normal in
+        rw first (omega only (budget, smaller))
+    ]
+  ]
+
+unpaid : (prg : List ℕ) (s : LState) (p : Plan) (xs : List BusOp) →
+    refill p ≡ false → xs ≡ cpu_trace s.regs p p.kind →
+    (updated prg s p).until_tick ≤ s.until_tick - counted p.kind xs
+unpaid prg s p xs silent trace =
+    let first : p.early ≡ false = grind only (silent) in
+    let last : p.late ≡ false = grind only (silent) in
+    let normal : nmi p.kind ≡ false = grind only (silent) in
+    rw (last, first, trace) (reduce prg s p p.kind normal)
+
+pub maintain : (prg : List ℕ) (s : LState) (p : Plan) (reserve : ℕ)
+    (a b : At) (elapsed : ℕ) (xs : List BusOp) →
+    Fits reserve a s → xs ≡ cpu_trace s.regs p p.kind →
+    Timing reserve a b elapsed p xs s.dmc_active (updated prg s p).dmc_active s.until_tick →
+    Fits reserve b (updated prg s p)
+maintain prg s p reserve a b elapsed xs safe trace time =
+    let silent = disabled prg s p safe.1 in
+    let due = (updated prg s p).until_tick in
+    (elim (cases-bit (updated prg s p).dmc_active) [
+       inl active ↦ inl (silent active)
+     | inr inactive ↦ elim (cases-bit (refill p)) [
+         inl event ↦ fresh reserve b due (rearmed prg s p event) (time.reset inactive event)
+       | inr steady ↦
+            let smaller = unpaid prg s p xs steady trace in
+            let cut : (s.until_tick ≡ 0) ⊎ (0 < s.until_tick) = omega in
+            elim cut [
+              inl empty ↦ inl (omega only (smaller, empty))
+            | inr pending ↦ drift reserve a b elapsed s.until_tick (counted p.kind xs) due
+                safe.0 (time.moves inactive steady) (time.pays inactive steady pending) smaller
+            ]
+       ]
+     ], silent)
+
+-- Prove that the conservative DMC/conflict flag cannot clear. The
+-- hardware need not still be playing a sample when this bit is set.
+sticky-trace : (p : Pads) (a : TraceAcc) (xs : List BusOp) → a.dmc_active ≡ true →
+    (apply_trace p a xs).dmc_active ≡ true
+sticky-trace p a [] active = active
+sticky-trace p a (Read x ∷ xs) active =
+    sticky-trace p (apply_bus_op p a (Read x)) xs active
+sticky-trace p a (Write x v ∷ xs) active =
+    sticky-trace p (apply_bus_op p a (Write x v)) xs (rw active refl)
+
+sticky-op : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    s.dmc_active ≡ true → (execute prg s p k).dmc_active ≡ true
+sticky-op prg s p (Normal k) active =
+    let xs = trace_instr (record { regs = s.regs; mem = p.mem }) k in
+    let marked = sticky-trace p.pads (init s) xs active in
+    rw marked refl
+sticky-op prg s p TakeNmi active = active
+sticky-op prg s p TakeIrq active = active
+sticky-op prg s p Boot active = active
+sticky-op prg s p Idle active = active
+sticky-op prg s p Invalid active = active
+
+pub sticky : (prg : List ℕ) (s : LState) (p : Plan) →
+    s.dmc_active ≡ true → (updated prg s p).dmc_active ≡ true
+sticky prg s p active =
+    let pre : (before_op s p).dmc_active ≡ true = elim (cases-bit p.early) [
+        inl hit ↦ rw hit active
+      | inr miss ↦ rw miss active
+      ] in
+    let post = sticky-op prg (before_op s p) p p.kind pre in
+    elim (cases-bit p.late) [
+      inl hit ↦ rw hit post
+    | inr miss ↦ rw miss post
+    ]
+
+pub stays : (prg : List ℕ) (s : LState) (p : Plan) →
+    (updated prg s p).dmc_active ≡ false → s.dmc_active ≡ false
+stays prg s p quiet = elim (cases-bit s.dmc_active) [
+    inl active ↦ grind only (quiet, sticky prg s p active)
+  | inr inactive ↦ inactive
+  ]

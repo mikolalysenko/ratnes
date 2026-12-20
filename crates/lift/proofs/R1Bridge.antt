@@ -1,0 +1,141 @@
+-- Plug the per-cycle hypotheses into the five oracle-dependent
+-- obligations of R1. A source is needed for each granted CPU read,
+-- including fetch. This module makes the instruction memory, its
+-- agreement proofs, opcode, trace, and register refinement jointly.
+-- The remaining serial premise is on consumed joypad bits only.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.Bus use exec_instr_bus, exec_irq_bus, exec_nmi_bus, trace_instr_bus
+from Rattle.cpu.specs.Cycles use BusOp, trace_irq, trace_nmi
+from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, decode_official
+from Rattle.cpu.types use Cpu
+from Rattle.lift.crate.proofs.R1Bus use both, irq, nmi
+from Rattle.lift.crate.proofs.R1Read use joy, memory
+from Rattle.lift.crate.proofs.R1Samples use
+    Program, Reads, Seen, Uses, chosen, construct, sample
+from Rattle.lift.crate.proofs.R1View use Low, Ram, Rom, internal, program, view
+from Rattle.lift.specs.Machine use
+    BytesValid, LState, Pads, PadsValid, is_joy0, is_joy1, is_prg_addr, prg_read, regs_of_cpu,
+    is_ram_addr, rom_ram_mem
+from Rattle.lift.specs.R1 use
+    Check, Decodes, Joy, Kind, Memory, Normal, Plan, RegLink, TakeIrq, TakeNmi,
+    cpu_result, cpu_trace
+from Rattle.nes.specs.CpuView use cpu_data_view
+from Rattle.nes.types use Nes, dma-BusOwner as BusOwner
+from RattleGenerated.Prelude use
+    Bool, List, false, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The console need only relate the addressed RAM byte on a RAM
+-- read. Addresses in PRG need no restriction on intervening RAM
+-- (in particular, stack changes before JSR's high-byte fetch).
+pub record Source (prg : List ℕ) (s : LState) (p : Pads) (k : Instr)
+    (rd : Mem) (j a : ℕ) : Type 0 where
+    pub before : Nes
+    pub ps : List ℕ
+    pub byte : rd j < 256
+    pub result : cpu_data_view before BusOwner.Cpu a false ps (rd j)
+    pub ram : Ram before s a
+    pub rom : Rom before prg a
+    pub first : Uses s.regs k.op k.mode rd j → is_joy0 a ≡ true → Low before ps s p 0
+    pub second : Uses s.regs k.op k.mode rd j → is_joy1 a ≡ true → Low before ps s p 1
+
+abbrev pub Sources : List ℕ → LState → Pads → Instr → Mem → List BusOp → Type 0
+Sources prg s p k rd xs = (j a : ℕ) → Seen xs j a → Source prg s p k rd j a
+
+pub reads : (prg : List ℕ) (s : LState) (p : Pads) (k : Instr) (rd : Mem) (xs : List BusOp) →
+    Sources prg s p k rd xs → xs ≡ trace_instr_bus s.regs k rd → Reads prg s p k.op k.mode rd
+reads prg s p k rd xs sources bus j a seen =
+    let src = sources j a (subst (λ trace. Seen trace j a) (sym bus) seen) in
+    let n = src.before in
+    (internal n src.ps s a (rd j) src.result src.ram,
+     program n src.ps prg a (rd j) src.result src.rom,
+     λ used. view n src.ps prg s p a (rd j) src.result src.byte src.ram src.rom
+        (src.first used) (src.second used))
+
+-- These are pure CPU and console facts. No MemAgrees or L execution
+-- appears on the right of the interface.
+pub record Instruction (prg : List ℕ) (s : LState) (p : Pads) (k : Instr)
+    (rd : Mem) (xs : List BusOp) (c : Cpu) : Type 0 where
+    pub pc : Program s.regs
+    pub rom : BytesValid prg
+    pub ram : BytesValid s.ram
+    pub pads : PadsValid p
+    pub operand : rd 1 < 256
+    pub fetch : Seen xs 0 s.regs.pc
+    pub decode : decode_official (rd 0) ≡ some k
+    pub trace : xs ≡ trace_instr_bus s.regs k rd
+    pub registers : regs_of_cpu c ≡ exec_instr_bus s.regs k rd
+    pub sources : Sources prg s p k rd xs
+
+-- The rest of the plan (tick placement, shifts, etc.) is free.
+abbrev pub Install : LState → List ℕ → Plan → Instr → Mem → Plan
+Install s prg p k rd = record p {
+    kind = Normal k;
+    mem = chosen prg s p.pads k.op k.mode rd
+}
+
+pub record Effect (check : Check) (prg : List ℕ) (s : LState)
+    (p : Plan) (xs : List BusOp) (c : Cpu) : Type 0 where
+    pub decode : Decodes check s.regs p.mem p.kind
+    pub memory : Memory prg s.ram p.mem
+    pub pads : PadsValid p.pads × Joy s p.pads p.mem
+    pub bus : xs ≡ cpu_trace s.regs p p.kind
+    pub registers : RegLink prg c (cpu_result prg s.ram s.regs p p.kind)
+
+pub instruction : (check : Check) (prg : List ℕ) (s : LState) (p : Plan)
+    (k : Instr) (rd : Mem) (xs : List BusOp) (c : Cpu) →
+    Instruction prg s p.pads k rd xs c → Effect check prg s (Install s prg p k rd) xs c
+instruction check prg s p k rd xs c facts =
+    let raw = sample s.regs k.op k.mode rd in
+    let m = chosen prg s p.pads k.op k.mode rd in
+    let bytes = memory prg s p.pads raw facts.rom facts.ram in
+    let actual = reads prg s p.pads k rd xs facts.sources facts.trace in
+    let fed = construct prg s p.pads k rd facts.pc facts.operand actual in
+    let same = both s.regs k m rd fed in
+    let loc = s.regs.pc in
+    let in-rom : is_prg_addr loc ≡ true =
+        grind only (facts.pc.0, facts.pc.1) in
+    let loaded = (actual 0 loc (subst (λ ys. Seen ys 0 loc) facts.trace facts.fetch)).1 in-rom in
+    let known = (bytes loc (omega only (facts.pc.1))).2 in-rom in
+    record {
+        decode = ap decode_official (known ∙ sym loaded) ∙ facts.decode;
+        memory = bytes;
+        pads = (facts.pads, joy prg s p.pads raw);
+        bus = facts.trace ∙ same.0;
+        registers = inl (sym same.1 ∙ sym facts.registers)
+    }
+
+-- On interrupt entry the stack may have changed before either
+-- vector read. Only the PRG branch is needed then. The CPU has to
+-- identify the vector it actually used, excluding a hijacked entry.
+abbrev pub Vector : List ℕ → ℕ → ℕ → Type 0
+Vector prg a byte =
+    (n : Nes) × (ps : List ℕ) × cpu_data_view n BusOwner.Cpu a false ps byte × Rom n prg a
+
+pub vector : (prg ram : List ℕ) (a v : ℕ) → is_prg_addr a ≡ true →
+    Vector prg a v → v ≡ rom_ram_mem prg ram a
+vector prg ram a v hi src =
+    let lo : is_ram_addr a ≡ false = grind only (hi) in
+    program src.0 src.1 prg a v src.2 src.3 hi ∙ (rw (lo, hi) refl)
+
+pub take-nmi : (prg : List ℕ) (s : LState) (p : Plan) (rd : Mem) (c : Cpu) →
+    Vector prg 65530 (rd 5) → Vector prg 65531 (rd 6) →
+    regs_of_cpu c ≡ exec_nmi_bus s.regs rd →
+    RegLink prg c (cpu_result prg s.ram s.regs p TakeNmi)
+take-nmi prg s p rd c lo hi cpu =
+    let m = rom_ram_mem prg s.ram in
+    let low = vector prg s.ram 65530 (rd 5) refl lo in
+    let high = vector prg s.ram 65531 (rd 6) refl hi in
+    inl (sym (cpu ∙ nmi s.regs m rd low high))
+
+pub take-irq : (prg : List ℕ) (s : LState) (p : Plan) (rd : Mem) (c : Cpu) →
+    Vector prg 65534 (rd 5) → Vector prg 65535 (rd 6) →
+    regs_of_cpu c ≡ exec_irq_bus s.regs rd →
+    RegLink prg c (cpu_result prg s.ram s.regs p TakeIrq)
+take-irq prg s p rd c lo hi cpu =
+    let m = rom_ram_mem prg s.ram in
+    let low = vector prg s.ram 65534 (rd 5) refl lo in
+    let high = vector prg s.ram 65535 (rd 6) refl hi in
+    inl (sym (cpu ∙ irq s.regs m rd low high))

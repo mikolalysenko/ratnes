@@ -1,0 +1,117 @@
+-- A typed family of candidate launch states for R1. The cartridge
+-- is provided after parsing and board construction. No restriction
+-- that PRG RAM be empty. The actual executable constructor must be
+-- connected to this family by the NES crate.
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+-- https://www.nesdev.org/wiki/APU#Power-up_state
+-- https://www.nesdev.org/wiki/NROM
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.apu.specs use ApuValid, apu_power_on
+from Rattle.cart.types use Board, Cart, Ntsc
+from Rattle.cpu.specs.StateCodec use CpuValid
+from Rattle.cpu.types use Cpu, Interrupt, Reset
+from Rattle.lift.crate.proofs.R1Assemble use Device
+from Rattle.lift.crate.proofs.R1First use Replay, price
+from Rattle.lift.crate.proofs.R1Optimal use Exact, Family, optimal, start
+from Rattle.lift.specs.Machine use BytesValid
+from Rattle.lift.specs.R1 use
+    Check, GameBoundSafe, IsNromPowerOn', ReadyBus, ReadyCart, ReadyCpu, victory
+from Rattle.nes.specs.Clock use clock_power_on, timing_spec
+from Rattle.nes.specs.Dma use dma_power_on
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.specs.Ports use ports_power_on
+from Rattle.nes.types use Nes, Output, PowerOn, RamInit
+from Rattle.ppu.specs.Ppu use ppu_power_on
+from RattleGenerated.Prelude use Bool, List, false, length, true, ◌≡◌
+from native.List use replicate
+from std.Path use ap, refl, subst, sym
+
+pub record Image (prg : List ℕ) : Type 0 where
+    pub cart : Cart
+    pub board : cart.board ≡ Board.Nrom
+    pub region : cart.rom.header.region ≡ Ntsc
+    pub same : cart.rom.prg ≡ prg
+    pub nonempty : 0 < length prg
+    pub program : BytesValid prg
+    pub external : BytesValid cart.prg_ram
+    pub chr : BytesValid cart.rom.chr
+    pub memory : BytesValid cart.chr_ram
+    pub video : BytesValid cart.vram
+    pub trainer : BytesValid cart.rom.trainer
+
+-- Preserve all current power_on parameters other than initial CPU
+-- RAM. Independently allow either phase and arbitrary bus bytes.
+pub record Choice : Type 0 where
+    pub power : PowerOn
+    pub zero : power.ram ≡ RamInit.Fill 0
+    pub phase : power.alignment < 256
+    pub ane : power.ane_magic < 256
+    pub lxa : power.lxa_magic < 256
+    pub get : Bool
+    pub bus : ℕ
+    pub internal : ℕ
+    pub external-byte : bus < 256
+    pub internal-byte : internal < 256
+
+abbrev pub cpu : PowerOn → Cpu
+cpu p = record {
+    a = 0; x = 0; y = 0; s = 0; p = 36; pc = 0;
+    ane_const = p.ane_magic; lxa_const = p.lxa_magic;
+    phase = Interrupt; opcode = 0; seq = record { mode = 0; op = 0; step = 0 };
+    ptr = 0; addr_lo = 0; addr_hi = 0; «data» = 0; crossed = false;
+    int_kind = Reset; vec_nmi = false; nmi_prev = false; nmi_pending = false;
+    irq_line = false; run_nmi = false; run_irq = false;
+    reset_prev = false; rdy_dropped = false
+}
+
+abbrev pub power : {prg : List ℕ} → Image prg → Choice → Nes
+power image c = record {
+    region = Ntsc;
+    clock = clock_power_on (timing_spec Ntsc) c.power.alignment;
+    counters = record { master = 0; cycles = 0; frames = 0; vblanks = 0 };
+    cpu = cpu c.power; ppu = ppu_power_on Ntsc;
+    apu = record (apu_power_on false) { odd_cycle = c.get };
+    cart = image.cart; ram = replicate 2048 0;
+    bus = c.bus; internal_bus = c.internal;
+    ports = ports_power_on;
+    dma = record dma_power_on { unexpected_dmc_reload = c.power.unexpected_dmc_reload };
+    reset_held = false
+}
+
+pub ready-cpu : (c : Choice) → ReadyCpu (cpu c.power)
+ready-cpu c =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+     refl, refl, refl, refl, refl, c.ane, c.lxa)
+
+pub ready-cart : {prg : List ℕ} (image : Image prg) (c : Choice) → ReadyCart (power image c)
+ready-cart image c = (image.external, image.chr, image.memory, image.video, image.trainer)
+
+pub ready-bus : {prg : List ℕ} (image : Image prg) (c : Choice) → ReadyBus (power image c)
+ready-bus image c =
+    (refl, c.external-byte, c.internal-byte, refl, ready-cart image c, refl,
+        (c.power.alignment, c.phase, refl))
+
+pub admitted : {prg : List ℕ} (image : Image prg) (c : Choice) →
+    IsNromPowerOn' prg (power image c)
+admitted image c =
+    (image.nonempty, image.board, image.same, refl, refl, refl, refl, refl,
+     refl, refl, refl, refl, refl, image.program, ready-cpu c, refl, ready-bus image c)
+
+abbrev pub family : {prg : List ℕ} → Image prg → Output → Family Choice
+family image o = record { console = power image; output = λ _. o }
+
+pub actual : {prg : List ℕ} (image : Image prg) (c : Choice) (n : Nes) →
+    n ≡ power image c → IsNromPowerOn' prg n
+actual {prg} image c n made = subst (IsNromPowerOn' prg) (sym made) (admitted image c)
+
+-- One proof covers every permitted choice. Only one configuration
+-- needs to attain its price. The certificate and replay are inputs.
+pub exact : {prg : List ℕ} (image : Image prg) (o : Output) (check : Check)
+    (h : CycleHooks) (d : ℕ) →
+    ((c : Choice) → Device check h prg (power image c)) →
+    GameBoundSafe check prg victory d true →
+    (c : Choice) (r : Replay h (start (family image o) c)) →
+    price r ≤ d → Exact (family image o) h d
+exact {prg} image o check h d device proof c r hi =
+    optimal (family image o) check h prg d (admitted image) device proof c r hi

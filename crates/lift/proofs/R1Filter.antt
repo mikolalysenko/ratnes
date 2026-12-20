@@ -1,0 +1,94 @@
+-- Fail before choosing an operation at an unsafe PC. This applies
+-- even during RESET and NMI because the certificate quantifies over
+-- every pre-threshold lifted boundary, including the initial one.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.cpu.specs.Instructions use Mem, Regs
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.cpu.types use Cpu, Interrupt, Reset
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1PortBus use Outside
+from Rattle.lift.crate.proofs.R1PortProfile use Guard, Required
+from Rattle.lift.crate.proofs.R1Read use memory, oracle
+from Rattle.lift.crate.proofs.R1Record use Case
+from Rattle.lift.crate.proofs.R1Safety use Same, failure, passes, rom, safe, screen
+from Rattle.lift.crate.proofs.R1Samples use Program
+from Rattle.lift.specs.Machine use BytesValid, LState, Pads, PadsValid, regs_of_cpu
+from Rattle.lift.specs.R1 use
+    Boot, Decodes, Good, Idle, Invalid, Kind, Memory, Model, NeedsRead, Normal, Plan,
+    RegLink, TakeIrq, TakeNmi, Window, final, log, ops, plan, retiring
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from RattleGenerated.Prelude use Bool, List, cond, false, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub reject : List ℕ → LState → Pads → Plan
+reject prg s pads = record {
+    kind = Invalid; early = false; late = false; pads = pads;
+    mem = oracle prg s pads (λ _. 0); shift0 = 0; shift1 = 0
+}
+
+abbrev pub Filter : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
+Filter {prg = prg} w = screen prg w.old.regs ≡ false →
+    let p = plan w in let q = reject prg w.old p.pads in
+    (p.kind ≡ Invalid) × (p.mem ≡ q.mem)
+
+pub accepted : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Filter w → Good w → screen prg w.old.regs ≡ true
+accepted {h} {m} {prg} w filter good = elim (cases-bit (screen prg w.old.regs)) [
+    inl ok ↦ ok | inr bad ↦ absurd (good (filter bad).0) ]
+
+abbrev pub Observed : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Kind → Type 0
+Observed {prg = prg} w k = Case safe prg w.old (plan w) k (ops (log w))
+    (final w).n.cpu (retiring w)
+
+pub checked : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Filter w → BytesValid prg → BytesValid w.old.ram → PadsValid (plan w).pads →
+    (screen prg w.old.regs ≡ true → Observed w (plan w).kind) →
+    Observed w (plan w).kind
+checked {h} {m} {prg} w filter image ram pads run =
+    let p = plan w in
+    let raw : Mem = λ _. 0 in
+    let bytes = memory prg w.old p.pads raw image ram in
+    let eq : Same prg (reject prg w.old p.pads).mem = λ a small. (bytes a small).2 in
+    elim (cases-bit (screen prg w.old.regs)) [
+      inl ok ↦ run ok
+    | inr bad ↦
+        let fail = filter bad in
+        let decode : Decodes safe w.old.regs p.mem Invalid =
+            subst (λ f. Decodes safe w.old.regs f Invalid) (sym fail.1)
+                (failure prg w.old.regs (reject prg w.old p.pads).mem bad eq) in
+        let rejected : Observed w Invalid = (raw, fail.1, image, ram, pads, decode) in
+        subst (Observed w) (sym fail.0) rejected
+    ]
+
+pub guard : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    screen prg s.regs ≡ true → Decodes safe s.regs p.mem k →
+    (NeedsRead k → Memory prg s.ram p.mem) → Guard s.regs p.mem k
+guard prg s p (Normal k) ok decoded valid =
+    let yes-guard = passes prg s.regs p.mem k ok (λ a small. (valid tt a small).2) decoded in
+    grind only yes-guard
+guard prg s p Idle ok _ _ = tt
+guard prg s p Boot ok _ _ = tt
+guard prg s p Invalid ok _ _ = tt
+guard prg s p TakeIrq ok _ _ = grind only ((rom prg s.regs ok).0.0)
+guard prg s p TakeNmi ok _ _ = grind only ((rom prg s.regs ok).0.0)
+
+abbrev pub ResetPC : Cpu → Type 0
+ResetPC c = c.phase ≡ Interrupt → c.int_kind ≡ Reset → Outside c.pc
+
+pub outside : (prg : List ℕ) (r : Regs) (c : Cpu) →
+    Program r → RegLink prg c r → ResetPC c → Outside c.pc
+outside prg r c range link start = elim link [
+    inl same ↦
+        let eq : r.pc ≡ c.pc = ap (λ s. s.pc) same in
+        grind only (eq, range.0)
+  | inr reset ↦ start reset.0 reset.1
+  ]
+
+pub required : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    screen prg w.old.regs ≡ true → ResetPC w.origin.n.cpu →
+    Decodes safe w.old.regs (plan w).mem (plan w).kind →
+    (NeedsRead (plan w).kind → Memory prg w.old.ram (plan w).mem) → Required w
+required {h} {m} {prg} w ok start decode valid =
+    (outside prg w.old.regs w.origin.n.cpu (rom prg w.old.regs ok).0 w.synced.regs start,
+        guard prg w.old (plan w) (plan w).kind ok decode valid)

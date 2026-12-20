@@ -1,0 +1,128 @@
+-- Countdown for DMC-only stalls on a CPU read. An output-unit
+-- rollover can immediately request another transfer, but the shifter
+-- then has eight bits. Its next rollover cannot be within four cycles.
+-- No rate table, rate index, or good timer-counter assumption is needed.
+-- https://www.nesdev.org/wiki/APU_DMC
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.apu.specs.Dmc use
+    dmc_clock_output_unit, dmc_clock_timer, dmc_request, dmc_supply
+from Rattle.apu.types use dmc-Dmc as Dmc
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.nes.types use dma-DmcPhase as Phase
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, leb, ltb, true, ⊤, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- A timer tick either leaves the bit count alone, consumes one
+-- bit or reloads the shifter. The latter is the only way the
+-- update after a halted bus cycle can cause a new request.
+abbrev pub Roll : Dmc → Dmc → Type 0
+Roll a b = (a.bits_remaining ≤ 1) × (b.bits_remaining ≡ 8)
+
+abbrev pub Shift : Dmc → Dmc → Type 0
+Shift a b =
+    (a.bits_remaining ≤ b.bits_remaining + 1)
+    × (Roll a b ⊎ ((a.sample_buffer ≡ b.sample_buffer)
+        × (dmc_request a ≡ dmc_request b)))
+
+buffer : (v : Option ℕ) → (v ≡ None) ⊎ ((n : ℕ) × (v ≡ Some n))
+buffer None = inl refl
+buffer (Some n) = inr (n, refl)
+
+output : (a : Dmc) → Shift a (dmc_clock_output_unit a)
+output a =
+    let n = a.bits_remaining in
+    let rem = cond (ltb 0 n) (n - 1) n in
+    let bounds : (n ≤ rem + 1) × (rem ≤ n) = grind in
+    elim (cases-bit (eqb rem 0)) [
+      inr normal ↦ rw normal (bounds.0, inr (refl, refl))
+    | inl load ↦
+        let low : n ≤ 1 = grind only (load, bounds.0) in
+        let bits : (dmc_clock_output_unit a).bits_remaining ≡ 8 =
+            elim (buffer a.sample_buffer) [
+              inl empty ↦ rw (load, empty) refl
+            | inr full ↦ rw (load, full.1) refl
+            ] in
+        (omega only (low, bits), inl (low, bits))
+    ]
+
+pub tick : (a : Dmc) → Shift a (dmc_clock_timer a)
+tick a = elim (cases-bit (eqb a.timer_counter 0)) [
+    inl step ↦
+        let h = output a in
+        rw step (h.0, elim h.1 [
+            inl rolled ↦ inl rolled
+          | inr still ↦ inr still
+          ])
+  | inr idle ↦ rw idle (omega, inr (refl, refl))
+  ]
+
+pub supply : (a : Dmc) (v : ℕ) → (dmc_supply a v).bits_remaining ≡ a.bits_remaining
+supply a v =
+    elim (buffer a.sample_buffer) [
+      inr full ↦ rw full.1 refl
+    | inl empty ↦ elim (cases-bit (eqb a.bytes_remaining 0)) [
+        inl none-left ↦ rw (empty, none-left) refl
+      | inr left ↦ elim (cases-bit (eqb (a.bytes_remaining - 1) 0)) [
+          inr many ↦ rw (empty, left, many) refl
+        | inl last ↦ elim (cases-bit a.loop_flag) [
+            inl loop-on ↦ rw (empty, left, last, loop-on) refl
+          | inr loop-off ↦ rw (empty, left, last, loop-off) refl
+          ]
+        ]
+      ]
+    ]
+
+-- A DMC halt is followed by a dummy, an optional alignment cycle
+-- then the GET. An abort can only halt for its final PUT.
+abbrev pub distance : Phase → Bool → ℕ
+distance Phase.Idle _ = 0
+distance Phase.Abort _ = 1
+distance Phase.Read get = cond get 1 2
+distance Phase.Dummy _ = 3
+distance _ _ = 4
+
+pub max-distance : (p : Phase) (get : Bool) → distance p get ≤ 4
+max-distance Phase.Idle g = omega
+max-distance Phase.Abort g = omega
+max-distance Phase.Delay g = omega
+max-distance Phase.Halt g = omega
+max-distance Phase.HaltNow g = omega
+max-distance Phase.Dummy g = omega
+max-distance Phase.Read g = grind
+
+abbrev pub reserve : ℕ → ℕ → ℕ
+reserve steps bits = steps + cond (leb bits steps) 4 0
+
+-- An idle channel never blocks the CPU by itself.
+abbrev pub rank : Phase → Bool → ℕ → ℕ
+rank p get bits = cond (eqb (distance p get) 0) 0 (reserve (distance p get) bits)
+
+pub bounded : (p : Phase) (g : Bool) (b : ℕ) → rank p g b ≤ 8
+bounded p g b = grind only (max-distance p g)
+
+pub progress : (x y a b : ℕ) → 1 + y ≤ x → a ≤ b + 1 →
+    1 + reserve y b ≤ reserve x a
+progress x y a b less bit =
+    elim (cases-bit (leb b y)) [
+      inl ready ↦
+        let prior : leb a x ≡ true = grind only (less, bit, ready) in
+        rw (ready, prior) (omega only less)
+    | inr later ↦ rw later (grind only less)
+    ]
+
+-- After the final stolen cycle a re-request can only arise on
+-- a rollover. The full four-cycle reserve is sufficient even for
+-- that adversarial case.
+pub finish : (p : Phase) (get : Bool) (a b : ℕ) →
+    (p ≡ Phase.Idle) ⊎ ((a ≤ 1) × (b ≡ 8)) →
+    1 + rank p get b ≤ reserve 1 a
+finish p get a b call = elim call [
+    inl idle ↦ rw idle grind
+  | inr again ↦
+      let small = max-distance p get in
+      let hi : rank p get b ≤ 4 = grind only (again.1, small) in
+      grind only (again.0, hi)
+  ]

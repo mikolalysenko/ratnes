@@ -1,0 +1,106 @@
+-- One deterministic plan for a window, with no lookahead beyond
+-- the next input already provided by the port relation. An unsafe
+-- ROM decode is rejected before classifying the CPU phase.
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, decode_official
+from Rattle.cpu.types use Brk, Cpu, Fetch, IntKind, Interrupt, Irq, Nmi, Reset
+from Rattle.lift.crate.proofs.R1Device use Block, Config
+from Rattle.lift.crate.proofs.R1Filter use Filter, reject
+from Rattle.lift.crate.proofs.R1PadChoice use last, last-append, select
+from Rattle.lift.crate.proofs.R1PortPath use head
+from Rattle.lift.crate.proofs.R1Read use oracle
+from Rattle.lift.crate.proofs.R1Responses use rd
+from Rattle.lift.crate.proofs.R1Rom use check
+from Rattle.lift.crate.proofs.R1Safety use screen
+from Rattle.lift.crate.proofs.R1Samples use chosen
+from Rattle.lift.specs.Machine use LState, Pads, prg_read
+from Rattle.lift.specs.R1 use
+    Beat, Boot, Idle, Invalid, Kind, Normal, Plan, TakeIrq, TakeNmi, beat, boundary, final, log, next,
+    ops, plan, retiring
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, true, ◌&&◌, ◌∷◌, ◌≡◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌
+
+abbrev pub decode : Option Instr → Kind
+decode none = Idle
+decode (some k) = Normal k
+
+abbrev pub begin : List ℕ → Regs → Cpu → Kind
+begin prg r c = elim c.phase [
+    Fetch ↦ decode (decode_official (prg_read prg r.pc))
+  | Interrupt ↦ elim c.int_kind [ Reset ↦ Boot | Nmi ↦ TakeNmi | Irq ↦ TakeIrq | Brk ↦ Idle ]
+  | _ ↦ Idle ]
+
+abbrev pub entry : List ℕ → Regs → List Beat → Kind
+entry prg r [] = Idle
+entry prg r (x ∷ _) = begin prg r x.a.n.cpu
+
+abbrev pub any : List BusOp → Bool
+any [] = false
+any (_ ∷ _) = true
+
+abbrev pub ended : CpuHooks → Option Beat → Bool
+ended ch None = false
+ended ch (Some x) = boundary (next (nes_cycle_hooks ch) x.a x.input).n.cpu
+
+abbrev pub decide : CpuHooks → List ℕ → List Beat → LState → Kind
+decide ch prg xs s =
+    cond (screen prg s.regs)
+        (cond (ended ch (last xs) && any (ops xs)) (entry prg s.regs xs) Idle)
+        Invalid
+
+abbrev pub memory : List ℕ → LState → Pads → Mem → Kind → Mem
+memory prg s p values (Normal k) = chosen prg s p k.op k.mode values
+memory prg s p _ _ = oracle prg s p (λ _. 0)
+
+abbrev pub choose : CpuHooks → List ℕ → List Beat → Input → LState → Pads → Plan
+choose ch prg xs _ s pads =
+    let k = decide ch prg xs s in
+    record {
+        kind = k; early = false; late = false; pads = pads;
+        mem = memory prg s pads (rd ch xs) k; shift0 = 0; shift1 = 0
+    }
+
+abbrev pub Extra : Type 0
+Extra = Nes → LState → Bool
+
+abbrev pub config : CpuHooks → List ℕ → Extra → Config
+config ch prg more = record {
+    extra = λ n s. check prg n.cart && more n s;
+    choose = choose ch prg
+}
+
+abbrev pub Work : CpuHooks → List ℕ → Extra → Type 0
+Work ch prg more = Block ch (config ch prg more) prg
+
+pub filter : (ch : CpuHooks) (prg : List ℕ) (more : Extra) (w : Work ch prg more) → Filter w
+filter ch prg more w fail =
+    let p = plan w in
+    let ps = select (log w) w.future in
+    let k : p.kind ≡ Invalid = rw fail refl in
+    (k, ap (memory prg w.old ps (rd ch (log w))) k)
+
+pub picked : (ch : CpuHooks) (prg : List ℕ) (more : Extra) (w : Work ch prg more) →
+    screen prg w.old.regs ≡ true →
+    (plan w).kind ≡ cond (retiring w && any (ops (log w)))
+        (begin prg w.old.regs w.origin.n.cpu) Idle
+picked ch prg more w ok =
+    let s = w.old in
+    let r = s.regs in
+    let first = head w.input w.flight in
+    let step = beat w.here w.input in
+    let xs = log w in
+    let root : entry prg r xs ≡ begin prg r w.origin.n.cpu = ap (entry prg r) first.1 in
+    let end : ended ch (last xs) ≡ retiring w = ap (ended ch) (last-append w.past step) in
+    let plan-kind : decide ch prg xs s ≡ cond (retiring w && any (ops xs))
+        (begin prg r w.origin.n.cpu) Idle = rw (ok, end, root) refl in
+    plan-kind
+
+pub normal : (ch : CpuHooks) (prg : List ℕ) (more : Extra) (w : Work ch prg more) (k : Instr) →
+    (plan w).kind ≡ Normal k →
+    (plan w).mem ≡ chosen prg w.old (plan w).pads k.op k.mode (rd ch (log w))
+normal ch prg more w k tag = ap (memory prg w.old (plan w).pads (rd ch (log w))) tag

@@ -1,0 +1,147 @@
+-- Construct the L events for one retirement. Only this module needs
+-- to know the constructors of LRun. The CPU oracle and pad constraints
+-- stay separate until an instruction (or an exception) needs both.
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Instructions use Instr, Mem
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, LEvent, LRun, LState, MemAgrees, Pads, PadsValid,
+    StepInstr, apply_ram_writes, finish_instr_state, run_cons, run_nil, tick_state
+from Rattle.lift.specs.R1 use
+    Boot, Check, Complete, Decodes, Good, Idle, Invalid, Joy, Kind, Memory, NeedsRead, Normal,
+    Permitted, Plan, R1Deps, SafeAt, SameData, Spaced, TakeIrq, TakeNmi, Window,
+    after_op, before_op, cpu_trace, execute, plan, updated
+from Rattle.lift.crate.proofs.R1Ram use action-ram, irq-safe, nmi-safe, unchanged
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, [], cond, false, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub combine : (prg : List ℕ) (s : LState) (b : Pads) (mem : Mem) →
+    Memory prg s.ram mem → Joy s b mem → MemAgrees prg s b mem
+combine prg s b mem reads joy a ok =
+    let x = reads a ok in
+    let y = joy a ok in
+    (x.0, x.1, x.2, y.0, y.1)
+
+abbrev pub Readable : List ℕ → LState → Plan → Kind → Type 0
+Readable prg s p k = NeedsRead k → PadsValid p.pads × MemAgrees prg s p.pads p.mem
+
+pub readable : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) (w : Window h d.model prg) →
+    Readable prg w.old (plan w) (plan w).kind
+readable {check} {h} {prg} {n} d w need =
+    let info = d.pads w need in
+    (info.0, combine prg w.old (plan w).pads (plan w).mem (d.memory w need) info.1)
+
+classify : (check : Check) (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    Decodes check s.regs p.mem k → Readable prg s p k →
+    (k ≡ Invalid → ⊥) ⊎ (SafeAt check prg s → ⊥)
+classify check prg s p Idle dec reads = inl (λ bad. grind only (bad))
+classify check prg s p Boot dec reads = inl (λ bad. grind only (bad))
+classify check prg s p TakeNmi dec reads = inl (λ bad. grind only (bad))
+classify check prg s p TakeIrq dec reads = inl (λ bad. grind only (bad))
+classify check prg s p (Normal k) dec reads = inl (λ bad. grind only (bad))
+classify check prg s p Invalid dec reads =
+    let mem = reads tt in
+    inr (λ safe. let k = safe p.pads p.mem mem.0 mem.1 in dec k.0 k.1 k.2)
+
+pub decide : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) (w : Window h d.model prg) →
+    Good w ⊎ (SafeAt check prg w.old → ⊥)
+decide {check} {h} {prg} {n} d w =
+    classify check prg w.old (plan w) (plan w).kind (d.decode w) (readable d w)
+
+abbrev pub at-tick : Bool → List LEvent → List LEvent
+at-tick true es = EvTick ∷ es
+at-tick false es = es
+
+abbrev pub act : Plan → Kind → List LEvent → List LEvent
+act p (Normal _) es = EvInstr p.pads ∷ es
+act p TakeNmi es = EvNmi ∷ es
+act p TakeIrq es = EvIrq ∷ es
+act p _ es = es
+
+abbrev pub chunk : Plan → List LEvent
+chunk p = at-tick p.early (act p p.kind (at-tick p.late []))
+
+start-tick : (prg : List ℕ) (s : LState) (b : Bool) (es : List LEvent) (z : LState) →
+    (b ≡ true → s.until_tick ≡ 0) → LRun prg (cond b (tick_state s) s) es z →
+    LRun prg s (at-tick b es) z
+start-tick prg s true es z ok tail = run_cons (ok refl, refl) tail
+start-tick prg s false es z ok tail = tail
+
+normal : (check : Check) (prg : List ℕ) (s : LState) (p : Plan) (k : Instr) →
+    Decodes check s.regs p.mem (Normal k) → Readable prg s p (Normal k) →
+    StepInstr prg s p.pads (execute prg s p (Normal k))
+normal check prg s p k dec reads =
+    let m = reads tt in
+    (m.0, (p.mem, k, p.shift0, p.shift1, m.1, dec, refl))
+
+-- Ticks leave every field of the pre-instruction memory relation alone.
+action : (check : Check) (prg : List ℕ) (s : LState) (p : Plan) (k : Kind)
+    (es : List LEvent) (z : LState) →
+    Decodes check s.regs p.mem k → Readable prg s p k → Permitted s k →
+    LRun prg (execute prg s p k) es z → LRun prg s (act p k es) z
+action check prg s p (Normal k) es z dec reads ok tail =
+    run_cons (normal check prg s p k dec reads) tail
+action check prg s p TakeNmi es z dec reads ok tail = run_cons (ok.0, ok.1, refl) tail
+action check prg s p TakeIrq es z dec reads ok tail = run_cons (ok, refl) tail
+action check prg s p Idle es z dec reads ok tail = tail
+action check prg s p Boot es z dec reads ok tail = tail
+action check prg s p Invalid es z dec reads ok tail = absurd ok
+
+action-at : (check : Check) (prg : List ℕ) (s : LState) (p : Plan) (b : Bool)
+    (es : List LEvent) (z : LState) →
+    let t = cond b (tick_state s) s in
+    Decodes check s.regs p.mem p.kind → Readable prg s p p.kind → Permitted t p.kind →
+    LRun prg (execute prg t p p.kind) es z → LRun prg t (act p p.kind es) z
+action-at check prg s p true es z = action check prg (tick_state s) p p.kind es z
+action-at check prg s p false es z = action check prg s p p.kind es z
+
+pub realize : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) (w : Window h d.model prg) → Complete w →
+    LRun prg w.old (chunk (plan w)) (updated prg w.old (plan w))
+realize {check} {h} {prg} {n} d w ok =
+    let p = plan w in
+    let z = updated prg w.old p in
+    let gap = d.gap w ok in
+    let tail = start-tick prg (after_op prg w.old p) p.late [] z gap.1 run_nil in
+    let body = action-at check prg w.old p p.early (at-tick p.late []) z
+        (d.decode w) (readable d w) (d.interrupt w ok) tail in
+    start-tick prg w.old p.early (act p p.kind (at-tick p.late [])) z gap.0 body
+
+-- At a completed frame we can construct a *different prefix* ending
+-- before the closing tick. For a normal instruction, replay it without
+-- either tick. The tick cannot have changed MemAgrees or any RAM write.
+-- For an interrupt, stop before entry. Only stack bytes can differ.
+abbrev pub finish-events : Plan → Kind → List LEvent
+finish-events p (Normal _) = [ EvInstr p.pads ]
+finish-events p _ = []
+
+abbrev pub finish-state : List ℕ → LState → Plan → Kind → LState
+finish-state prg s p (Normal k) = execute prg s p (Normal k)
+finish-state prg s p _ = s
+
+pub finish-run : (check : Check) (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    Decodes check s.regs p.mem k → Readable prg s p k →
+    LRun prg s (finish-events p k) (finish-state prg s p k)
+finish-run check prg s p (Normal k) dec reads =
+    run_cons (normal check prg s p k dec reads) run_nil
+finish-run check prg s p Idle dec reads = run_nil
+finish-run check prg s p Boot dec reads = run_nil
+finish-run check prg s p Invalid dec reads = run_nil
+finish-run check prg s p TakeNmi dec reads = run_nil
+finish-run check prg s p TakeIrq dec reads = run_nil
+
+pub finish-ram : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    SameData (finish-state prg s p k).ram (apply_ram_writes s.ram (cpu_trace s.regs p k))
+finish-ram prg s p (Normal k) =
+    unchanged (execute prg s p (Normal k)).ram
+        (apply_ram_writes s.ram (cpu_trace s.regs p (Normal k)))
+        (action-ram prg s p (Normal k))
+finish-ram prg s p TakeNmi = nmi-safe s.ram s.regs
+finish-ram prg s p TakeIrq = irq-safe s.ram s.regs
+finish-ram prg s p Idle = unchanged s.ram s.ram refl
+finish-ram prg s p Boot = unchanged s.ram s.ram refl
+finish-ram prg s p Invalid = unchanged s.ram s.ram refl

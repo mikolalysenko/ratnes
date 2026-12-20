@@ -1,0 +1,146 @@
+-- A block carries zero or one controller sample, with a possible tick
+-- on either side. Only the physical history pays for those ticks.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.MachineProofs use frames_after_start_append, has_start_append
+from Rattle.lift.crate.proofs.R1Actions use act, at-tick, chunk, finish-events
+from Rattle.lift.crate.proofs.R1Clock use Credit, Forward, advance, cases-bit, mono-bit
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, LEvent, Pads, count_ticks, frames_after_start,
+    has_start, start_held
+from Rattle.lift.specs.R1 use
+    Boot, Causal, Idle, Invalid, Kind, Meter, Normal, Plan, TakeIrq, TakeNmi, pulse,
+    pulse-of, unit
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, not, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ticks-append : (xs ys : List LEvent) →
+    count_ticks (xs ++ ys) ≡ count_ticks xs + count_ticks ys
+ticks-append [] ys = omega
+ticks-append (EvTick ∷ xs) ys = omega only (ticks-append xs ys)
+ticks-append (EvInstr _ ∷ xs) ys = ticks-append xs ys
+ticks-append (EvNmi ∷ xs) ys = ticks-append xs ys
+ticks-append (EvIrq ∷ xs) ys = ticks-append xs ys
+
+-- b is the previous Start flag, x the press in this block, e / l the
+-- earlier / later tick. The extra unit for x pays for the *open* frame.
+abbrev price : Bool → Bool → Bool → Bool → ℕ
+price b x e l = unit (e && b) + cond b (unit l) (cond x (1 + unit l) 0)
+
+abbrev Receipt : Bool → Bool → Bool → Bool → List LEvent → Type 0
+Receipt b x e l es =
+    (count_ticks es ≡ unit e + unit l)
+    × (has_start b es ≡ (b || x))
+    × (frames_after_start b es ≡ price b x e l)
+
+quiet : (b t : Bool) → Receipt b false false t (at-tick t [])
+quiet true true = (refl, refl, refl)
+quiet true false = (refl, refl, refl)
+quiet false true = (refl, refl, refl)
+quiet false false = (refl, refl, refl)
+
+button : (p : Pads) (b t x : Bool) → start_held p ≡ x →
+    Receipt b x false t (EvInstr p ∷ at-tick t [])
+button p true true x eq = (refl, refl, refl)
+button p true false x eq = (refl, refl, refl)
+button p false true true eq = (refl, grind_qf (eq), grind_qf (eq))
+button p false true false eq = (refl, grind_qf (eq), grind_qf (eq))
+button p false false true eq = (refl, eq, grind_qf (eq))
+button p false false false eq = (refl, eq, grind_qf (eq))
+
+body : (b : Bool) (p : Plan) (k : Kind) (t : Bool) →
+    Receipt b (pulse-of p k) false t (act p k (at-tick t []))
+body b p (Normal k) t = button p.pads b t (start_held p.pads) refl
+body b p Boot t = quiet b t
+body b p Idle t = quiet b t
+body b p TakeIrq t = quiet b t
+body b p TakeNmi t = quiet b t
+body b p Invalid t = quiet b t
+
+receipt : (b x e t : Bool) (es : List LEvent) → Receipt b x false t es →
+    Receipt b x e t (at-tick e es)
+receipt b x false t es r = r
+receipt true x true t es r = (omega only (r.0), r.1, omega only (r.2))
+receipt false x true t es r = (omega only (r.0), r.1, omega only (r.2))
+
+standard : (b : Bool) (p : Plan) →
+    Receipt b (pulse p) p.early p.late (chunk p)
+standard b p = receipt b (pulse p) p.early p.late
+    (act p p.kind (at-tick p.late [])) (body b p p.kind p.late)
+
+last : (b : Bool) (p : Plan) (k : Kind) →
+    Receipt b (pulse-of p k) false false (finish-events p k)
+last b p (Normal k) = button p.pads b false (start_held p.pads) refl
+last b p Boot = quiet b false
+last b p Idle = quiet b false
+last b p TakeIrq = quiet b false
+last b p TakeNmi = quiet b false
+last b p Invalid = quiet b false
+
+abbrev Funded : Meter → Meter → Bool → Bool → Type 0
+Funded a z x late = x ≡ true → (z.started ≡ true) × (late ≡ true → a.billed < z.billed)
+
+late-cost : (a z : Meter) (l : Bool) → a.billed ≤ z.billed →
+    (l ≡ true → a.billed < z.billed) → a.billed + unit l ≤ z.billed
+late-cost a z false ok f = omega
+late-cost a z true ok f = omega only (f refl)
+
+carry : (a z : Meter) (b x : Bool) → Forward a z →
+    (b ≡ true → a.started ≡ true) → (x ≡ true → z.started ≡ true) →
+    (b || x) ≡ true → z.started ≡ true
+carry a z true x f old press _ = (f.2 (old refl)).0
+carry a z false x f old press eq = press eq
+
+pay : (a z : Meter) (b x e l : Bool) → Forward a z →
+    (b ≡ true → a.started ≡ true) → Funded a z x l →
+    z.ticks ≡ a.ticks + unit e + unit l →
+    a.billed + unit b + price b x e l ≤ z.billed + unit (b || x)
+pay a z true x e l f old funds ticks =
+    let both = f.2 (old refl) in
+    let same : unit (e && true) ≡ unit e = elim (cases-bit e) [
+        inl on ↦ grind_qf (on) | inr off ↦ grind_qf (off) ] in
+    omega only (both.1, ticks, same)
+pay a z false true e l f old funds ticks =
+    let zero-cost : unit (e && false) ≡ 0 = elim (cases-bit e) [
+        inl on ↦ grind_qf (on) | inr off ↦ grind_qf (off) ] in
+    omega only (zero-cost, late-cost a z l f.1 (funds refl).1)
+pay a z false false e l f old funds ticks =
+    let zero-cost : unit (e && false) ≡ 0 = elim (cases-bit e) [
+        inl on ↦ grind_qf (on) | inr off ↦ grind_qf (off) ] in
+    omega only (zero-cost, f.1)
+
+-- Credit is preserved by the actual L events. Billing a speculative
+-- Start is allowed only if it does not buy a tick before a real press.
+pub pay-chunk : (es : List LEvent) (a z : Meter) (p : Plan) → Credit es a → Forward a z →
+    Causal a z p → z.ticks ≡ a.ticks + unit p.early + unit p.late →
+    Credit (es ++ chunk p) z
+pay-chunk es a z p c f funds ticks =
+    let b = has_start false es in
+    let r = standard b p in
+    let clock = frames_after_start_append false es (chunk p) in
+    let ends = has_start_append false es (chunk p) ∙ r.1 in
+    let cost = pay a z b (pulse p) p.early p.late f c.2 funds ticks in
+    let cont = carry a z b (pulse p) f c.2 (λ h. (funds h).0) in
+    (omega only (ticks-append es (chunk p), c.0, r.0, ticks),
+     omega only (clock, c.1, cost, r.2, ap unit ends), λ h. cont (sym ends ∙ h))
+
+last-price : (b x : Bool) → unit b + price b x false false ≡ unit (b || x)
+last-price true x = refl
+last-price false true = refl
+last-price false false = refl
+
+pub pay-last : (es : List LEvent) (a mid z : Meter) (p : Plan) →
+    Credit es a → Forward a mid → Forward mid z → Causal a z p →
+    z.billed ≡ mid.billed + unit z.started →
+    let ys = es ++ finish-events p p.kind in
+    (count_ticks ys ≤ mid.ticks) × (frames_after_start false ys ≤ z.billed)
+pay-last es a mid z p c f g funds charge =
+    let b = has_start false es in
+    let r = last b p p.kind in
+    let clock = frames_after_start_append false es (finish-events p p.kind) in
+    let first = carry a z b (pulse p) (advance a mid z f g) c.2 (λ h. (funds h).0) in
+    let cost = mono-bit (b || pulse p) z.started first in
+    (omega only (ticks-append es (finish-events p p.kind), c.0, f.0, g.0, r.0),
+     omega only (clock, c.1, r.2, last-price b (pulse p), cost, f.1, charge))

@@ -1,0 +1,131 @@
+-- Prove the $4016 guard for *decoded* instructions. In particular,
+-- official absolute-Y and indirect opcodes are never RMW. Check that
+-- against the whole decoder rather than trusting a second opcode table.
+-- https://www.nesdev.org/wiki/Instruction_reference
+-- https://www.nesdev.org/wiki/Controller_reading
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_instr
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbs, MAbx, MAby, MAcc, MBrk, MImm, MImp, MIzx, MIzy, MJmpAbs,
+    MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, Op, Regs, abs_addr, abx_addr, aby_addr, branch_page_crossed,
+    branch_tag, decode_official, is_rmw, is_store, izx_addr, izy_addr, izy_base,
+    push_s, stack_addr, wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Ops use branch_cond
+from Rattle.lift.crate.proofs.R1Bus use dummy
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1PortTail use Single
+from Rattle.lift.crate.proofs.R1Transient use arg, arg2, tail
+from Rattle.lift.specs.Machine use is_joy0
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, not, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.Bool use all_below, of_all_below
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use refl
+
+abbrev pub allowed : Op → Mode → Bool
+allowed op MAby = not (is_rmw op)
+allowed op MIzx = not (is_rmw op)
+allowed op MIzy = not (is_rmw op)
+allowed _ _ = true
+
+abbrev code : ℕ → Bool
+code v = elim (decode_official v) [
+    none ↦ true | some k ↦ allowed k.op k.mode ]
+
+opcodes : all_below 256 code ≡ true
+opcodes = refl
+
+pub decoded : (v : ℕ) (k : Instr) → v < 256 → decode_official v ≡ some k →
+    allowed k.op k.mode ≡ true
+decoded v k small decoder =
+    let ok = of_all_below 256 code opcodes v small in rw decoder at ok
+
+-- The check of the two modes that can actually write twice to
+-- OUT0. This predicate has the same parameters as the safety test.
+abbrev pub twice : Regs → Mem → Op → Mode → Bool
+twice r m op mo =
+    let b1 = m (wrap16_add r.pc 1) in
+    let b2 = m (wrap16_add r.pc 2) in
+    is_rmw op && elim mo [
+      MAbs ↦ eqb (abs_addr b1 b2) 16406
+    | MAbx ↦ eqb (abx_addr b1 b2 r.x) 16406
+    | _ ↦ false
+    ]
+
+abbrev Once : List BusOp → Type 0
+Once [] = ⊤
+Once (Read _ ∷ xs) = Once xs
+Once (Write a _ ∷ xs) = ((xs ≡ []) ⊎ (is_joy0 a ≡ false)) × Once xs
+
+pub single : (xs : List BusOp) → Once xs → Single xs
+single [] _ = tt
+single (Read _ ∷ xs) ok = (inr tt, single xs ok)
+single (Write _ _ ∷ xs) ok = (ok.0, single xs ok.1)
+
+abbrev Pass : List BusOp → Type 0
+Pass xs = Once xs × (xs ≡ [] → ⊥)
+
+last : (r : Regs) (op : Op) (a : ℕ) (m : Mem) →
+    (is_rmw op ≡ true → is_joy0 a ≡ false) → Once (tail r op a m)
+last r op a m ok = elim (cases-bit (is_store op)) [
+    inl store ↦ rw store (inl refl, tt)
+  | inr read ↦ elim (cases-bit (is_rmw op)) [
+        inl rmw ↦ rw (read, rmw) (inr (ok rmw), (inl refl, tt))
+      | inr plain ↦ rw (read, plain) tt
+      ]
+  ]
+
+stack : (s : ℕ) → is_joy0 (stack_addr s) ≡ false
+stack s = grind
+
+pub normal : (r : Regs) (m : Mem) (op : Op) (mo : Mode) →
+    allowed op mo ≡ true → twice r m op mo ≡ false →
+    Pass (trace_instr (record { regs = r; mem = m }) (record { op = op; mode = mo }))
+normal r m op MImp _ _ = (tt, λ bad. grind only bad)
+normal r m op MAcc _ _ = (tt, λ bad. grind only bad)
+normal r m op MImm _ _ = (tt, λ bad. grind only bad)
+normal r m op MZp _ _ =
+    (last r op (zp_addr (arg r m)) m (λ _. grind), λ bad. grind only bad)
+normal r m op MZpx _ _ =
+    (last r op (zpx_addr (arg r m) r.x) m (λ _. grind), λ bad. grind only bad)
+normal r m op MZpy _ _ =
+    (last r op (zpy_addr (arg r m) r.y) m (λ _. grind), λ bad. grind only bad)
+normal r m op MAbs _ safe =
+    (last r op (abs_addr (arg r m) (arg2 r m)) m (λ rmw. grind only (safe, rmw)), λ bad. grind only bad)
+normal r m op MAbx _ safe =
+    let base = abs_addr (arg r m) (arg2 r m) in
+    let ok = last r op (abx_addr (arg r m) (arg2 r m) r.x) m (λ rmw. grind only (safe, rmw)) in
+    (elim (cases-bit (dummy op base r.x)) [ inl hit ↦ rw hit ok | inr miss ↦ rw miss ok ],
+     λ bad. grind only bad)
+normal r m op MAby good _ =
+    let base = abs_addr (arg r m) (arg2 r m) in
+    let ok = last r op (aby_addr (arg r m) (arg2 r m) r.y) m (λ rmw. grind only (good, rmw)) in
+    (elim (cases-bit (dummy op base r.y)) [ inl hit ↦ rw hit ok | inr miss ↦ rw miss ok ],
+     λ bad. grind only bad)
+normal r m op MIzx good _ =
+    (last r op (izx_addr m (arg r m) r.x) m (λ rmw. grind only (good, rmw)), λ bad. grind only bad)
+normal r m op MIzy good _ =
+    let base = izy_base m (arg r m) in
+    let ok = last r op (izy_addr m (arg r m) r.y) m (λ rmw. grind only (good, rmw)) in
+    (elim (cases-bit (dummy op base r.y)) [ inl hit ↦ rw hit ok | inr miss ↦ rw miss ok ],
+     λ bad. grind only bad)
+normal r m op MRel _ _ = elim (cases-bit (branch_cond (branch_tag op) r.p)) [
+    inl take ↦ elim (cases-bit (branch_page_crossed (wrap16_add r.pc 2) (arg r m))) [
+        inl page ↦ rw (take, page) (tt, λ bad. grind only bad)
+      | inr same ↦ rw (take, same) (tt, λ bad. grind only bad)
+      ]
+  | inr skip ↦ rw skip (tt, λ bad. grind only bad)
+  ]
+normal r m op MJmpAbs _ _ = (tt, λ bad. grind only bad)
+normal r m op MJmpInd _ _ = (tt, λ bad. grind only bad)
+normal r m op MJsr _ _ =
+    ((inr (stack r.s), (inr (stack (push_s r.s)), tt)), λ bad. grind only bad)
+normal r m op MRts _ _ = (tt, λ bad. grind only bad)
+normal r m op MRti _ _ = (tt, λ bad. grind only bad)
+normal r m op MPush _ _ = ((inl refl, tt), λ bad. grind only bad)
+normal r m op MPull _ _ = (tt, λ bad. grind only bad)
+normal r m op MBrk _ _ =
+    ((inr (stack r.s), (inr (stack (push_s r.s)), (inr (stack (push_s (push_s r.s))), tt))),
+     λ bad. grind only bad)

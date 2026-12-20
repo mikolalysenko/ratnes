@@ -1,0 +1,112 @@
+-- The controller part of the clock proof. Start is a property of
+-- physical inputs, not what the game observes. High-strobe reads
+-- need only A. The one falling write uses an actual GET sample, on
+-- either the final cycle or its forecast.
+-- https://www.nesdev.org/wiki/Controller_reading
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Clock use at-tick, moved
+from Rattle.lift.crate.proofs.R1Latch use Capture, bytes
+from Rattle.lift.specs.Machine use
+    LPorts, Pads, PadsValid, input_start_held, start_held
+from Rattle.lift.specs.R1 use
+    Beat, Boot, Causal, Idle, Invalid, Kind, LegalInput, Model, Normal,
+    Open, Plan, Point, TakeIrq, TakeNmi, Window, changed, final, fresh, more, next,
+    plan, pulse, pulse-of, reserve, unit
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, false, length, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.Bits use bit_and-le_right, bit_and-zero, bit_and_assoc
+from native.List use get_or
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub pair : Input → Pads
+pair i = record { pad0 = get_or i.pads 0 0; pad1 = get_or i.pads 1 0 }
+
+pub valid : (i : Input) → LegalInput i → PadsValid (pair i)
+valid i legal = (legal.2, legal.3)
+
+shape : (xs : List ℕ) → length xs ≡ 2 → xs ≡ get_or xs 0 0 ∷ get_or xs 1 0 ∷ []
+shape [] len = grind only (len)
+shape (x ∷ []) len = grind only (len)
+shape (x ∷ y ∷ []) len = refl
+shape (x ∷ y ∷ z ∷ xs) len = grind only (len)
+
+pub packed : (i : Input) → LegalInput i → i.pads ≡ bytes (pair i)
+packed i legal =
+    let first : get_or i.pads 0 0 % 256 ≡ get_or i.pads 0 0 = omega only (legal.2) in
+    let second : get_or i.pads 1 0 % 256 ≡ get_or i.pads 1 0 = omega only (legal.3) in
+    rw (first, second) (shape i.pads legal.1)
+
+-- The two A bits may even have been sampled on different cycles.
+abbrev pub just-a : ℕ → ℕ → Pads
+just-a x y = record { pad0 = bit_and x 1; pad1 = bit_and y 1 }
+
+pub high : (x y : ℕ) →
+    PadsValid (just-a x y) × (start_held (just-a x y) ≡ false)
+    × (bit_and (just-a x y).pad0 1 ≡ bit_and x 1)
+    × (bit_and (just-a x y).pad1 1 ≡ bit_and y 1)
+high x y =
+    let a = bit_and_assoc x 1 8 ∙ bit_and-zero x in
+    let b = bit_and_assoc y 1 8 ∙ bit_and-zero y in
+    ((omega only (bit_and-le_right x 1), omega only (bit_and-le_right y 1)),
+     rw (a, b) refl, bit_and_assoc x 1 1, bit_and_assoc y 1 1)
+
+abbrev pub capture : Bool → Input → Input → Pads
+capture get i j = cond get (pair i) (pair j)
+
+pub fall : (get : Bool) (i j : Input) (l : LPorts) (b : Bool) →
+    LegalInput i → LegalInput j →
+    PadsValid (capture get i j) × Capture l b get i.pads j.pads (capture get i j)
+fall true i j l b now later = (valid i now, λ _ _. packed i now)
+fall false i j l b now later = (valid j later, λ _ _. packed j later)
+
+pressed : (p : Plan) (k : Kind) → pulse-of p k ≡ true → start_held p.pads ≡ true
+pressed p (Normal _) h = h
+pressed p TakeNmi h = grind only (h)
+pressed p TakeIrq h = grind only (h)
+pressed p Boot h = grind only (h)
+pressed p Idle h = grind only (h)
+pressed p Invalid h = grind only (h)
+
+-- If the first press is at a GET write, any tick placed after that
+-- press must be on the very same cycle. At a PUT write the forecast
+-- is strictly after every tick inside the operation.
+abbrev pub Choice : {h : CycleHooks} {m : Model} {prg : List ℕ} →
+    Window h m prg → Type 0
+Choice w =
+    let p = plan w in
+    (start_held p.pads ≡ false)
+    ⊎ (((p.pads ≡ pair w.input) × (p.late ≡ true → changed w.here.n (final w).n ≡ true))
+    ⊎ ((p.pads ≡ pair w.future) × (p.late ≡ false)))
+
+paid : {h : CycleHooks} {a b : Point} {xs : List Beat} →
+    Open h a xs b → a.meter.billed ≤ b.meter.billed
+paid fresh = omega
+paid {h} (more {b = b} {i = i} prior legal running) =
+    omega only (paid prior, (moved h b i i).1)
+
+pub sampling : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) → Choice w →
+    Causal w.origin.meter (reserve (final w).meter w.future) (plan w)
+sampling {h} w choice seen =
+    let p = plan w in
+    let start = pressed p p.kind seen in
+    elim choice [
+      inl silent ↦ grind only (silent, start)
+    | inr selected ↦ elim selected [
+        inl now ↦
+            let held : input_start_held w.input ≡ true = ap start_held (sym now.0) ∙ start in
+            let bill : (reserve w.here.meter w.input).started ≡ true = grind only (held) in
+            let grew = (moved h w.here w.input w.future).2 bill in
+            (grew.0, λ late.
+                let tick = at-tick h w.here w.input (now.1 late) in
+                let due : w.here.meter.billed + 1 ≡ (final w).meter.billed =
+                    ap (λ b. w.here.meter.billed + unit b) (sym bill) ∙ tick in
+                omega only (paid w.flight, due))
+      | inr later ↦
+            let held : input_start_held w.future ≡ true = ap start_held (sym later.0) ∙ start in
+            (grind only (held), λ late. grind only (late, later.1))
+      ]
+    ]

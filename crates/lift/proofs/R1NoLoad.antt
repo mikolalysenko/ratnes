@@ -1,0 +1,126 @@
+-- If L's sticky DMC bit is still clear after an operation, the
+-- granted trace contains no enabling write. This conclusion does
+-- not presuppose that all CPU bus data are byte-sized.
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌<◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use Regs, push_s, stack_addr
+from Rattle.lift.crate.proofs.R1Access use Issued
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Hook use Pin, after, quiet
+from Rattle.lift.crate.proofs.R1Oam use Silent
+from Rattle.lift.crate.proofs.R1Sleep use Quiet, silent
+from Rattle.lift.crate.proofs.R1Timer use stays
+from Rattle.lift.crate.proofs.R1Ram use ops-append, start-acc
+from Rattle.lift.crate.proofs.R1Status use Disabled
+from Rattle.lift.specs.Machine use
+    LState, Pads, TraceAcc, apply_bus_op, apply_trace, is_apu_status
+from Rattle.lift.specs.R1 use
+    Beat, Boot, Idle, Invalid, Kind, Normal, Plan, TakeIrq, TakeNmi, after_op, before_op,
+    LegalInput, Model, Open, Point, Window, beat, boundary, cpu_trace, execute,
+    final, fresh, granted, log, more, ops, owner, plan, updated
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, not, true, ⊤, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.Bits use bit_and-le_right, bit_and-mod-two-pow
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Clean : List BusOp → Type 0
+Clean [] = ⊤
+Clean (k ∷ xs) = Disabled k × Clean xs
+
+byte : (v : ℕ) → bit_and (v % 256) 16 ≡ 0 → bit_and v 16 ≡ 0
+byte v off =
+    let low : bit_and v 16 % 256 ≡ 0 = bit_and-mod-two-pow 8 v 16 ∙ off in
+    omega only (low, bit_and-le_right v 16)
+
+pub trace : (pads : Pads) (a : TraceAcc) (xs : List BusOp) →
+    (apply_trace pads a xs).dmc_active ≡ false → (a.dmc_active ≡ false) × Clean xs
+trace pads a [] off = (off, tt)
+trace pads a (Read x ∷ xs) off =
+    let rest = trace pads (apply_bus_op pads a (Read x)) xs off in
+    (rest.0, (tt, rest.1))
+trace pads a (Write x v ∷ xs) off =
+    let rest = trace pads (apply_bus_op pads a (Write x v)) xs off in
+    (grind only rest.0, (λ hit. byte v (grind only (rest.0, hit)), rest.1))
+
+stack : (s : ℕ) → stack_addr s ≡ 16405 → ⊥
+stack s bad = omega only bad
+
+entry : (r : Regs) (p : Plan) → Clean (cpu_trace r p TakeNmi)
+entry r p = (tt, (tt, ((λ hit. absurd (stack r.s hit)),
+    ((λ hit. absurd (stack (push_s r.s) hit)),
+    ((λ hit. absurd (stack (push_s (push_s r.s)) hit)), (tt, (tt, tt)))))))
+
+pub action : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    (execute prg s p k).dmc_active ≡ false → Clean (cpu_trace s.regs p k)
+action prg s p (Normal k) off =
+    let xs = cpu_trace s.regs p (Normal k) in
+    (trace p.pads (start-acc s) xs (grind only off)).1
+action prg s p TakeNmi off = entry s.regs p
+action prg s p TakeIrq off =
+    (tt, (tt, ((λ hit. absurd (stack s.regs.s hit)),
+     ((λ hit. absurd (stack (push_s s.regs.s) hit)),
+     ((λ hit. absurd (stack (push_s (push_s s.regs.s)) hit)), (tt, (tt, tt)))))))
+action prg s p Boot off = (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt)))))))
+action prg s p Idle off = tt
+action prg s p Invalid off = tt
+
+pub result : (prg : List ℕ) (s : LState) (p : Plan) →
+    (updated prg s p).dmc_active ≡ false → Clean (cpu_trace s.regs p p.kind)
+result prg s p off =
+    let eq : (before_op s p).regs ≡ s.regs = elim (cases-bit p.early) [
+        inl early ↦ rw early refl | inr normal ↦ rw normal refl ] in
+    let post : (after_op prg s p).dmc_active ≡ false = elim (cases-bit p.late) [
+        inl late ↦ rw late at off | inr normal ↦ rw normal at off ] in
+    subst (λ r. Clean (cpu_trace r p p.kind)) eq (action prg (before_op s p) p p.kind post)
+
+split : (xs ys : List BusOp) → Clean (xs ++ ys) → Clean xs × Clean ys
+split [] ys ok = (tt, ok)
+split (x ∷ xs) ys ok =
+    let rest = split xs ys ok.1 in ((ok.0, rest.0), rest.1)
+
+last : (o : Owner) (k : BusOp) → Clean (granted o k ++ []) → Issued o k
+last Owner.Cpu k ok = ok.0
+last Owner.HaltRepeat k ok = tt
+last (Owner.OamRead _) k ok = tt
+last (Owner.OamWrite _) k ok = tt
+last (Owner.DmcRead _) k ok = tt
+
+pub part : (xs : List Beat) (b : Point) (i : Input) →
+    Clean (ops (xs ++ [ beat b i ])) →
+    Clean (ops xs) × Issued (owner b.n) (pins b.n)
+part xs b i ok =
+    let ys = [ beat b i ] in
+    let parts = split (ops xs) (ops ys) (subst Clean (ops-append xs ys) ok) in
+    (parts.0, last (owner b.n) (pins b.n) parts.1)
+
+abbrev pub Pins : CpuHooks → Point → Type 0
+Pins ch a = (xs : List Beat) (b : Point) →
+    Open (nes_cycle_hooks ch) a xs b → Pin ch b.n.cpu
+
+pub path : {ch : CpuHooks} {a b : Point} {xs : List Beat} →
+    Pins ch a → Quiet a.n → Open (nes_cycle_hooks ch) a xs b → Clean (ops xs) → Quiet b.n
+path pinned off fresh clean = off
+path {ch} pinned off (more {b = b} {xs = xs} {i = i} prev ok inside) clean =
+    let local = part xs b i clean in
+    quiet ch b i (pinned xs b prev) ok (path {ch = ch} pinned off prev local.0) local.1
+
+-- The sticky flag admits a useful stronger conclusion at retirement.
+-- No special argument about echo writes is needed if the *final* flag
+-- is clear. The CPU trace and the instruction's fold suffice.
+pub retirement : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) →
+    Pins ch w.origin → (w.old.dmc_active ≡ false → Quiet w.origin.n) →
+    ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind →
+    (updated prg w.old (plan w)).dmc_active ≡ false → Quiet (final w).n
+retirement {ch} {m} {prg} w pinned off bus end =
+    let start = off (stays prg w.old (plan w) end) in
+    let all = subst Clean (sym bus) (result prg w.old (plan w) end) in
+    let pieces = part w.past w.here w.input all in
+    let first = path {ch = ch} pinned start w.flight pieces.0 in
+    quiet ch w.here w.input (pinned w.past w.here w.flight) w.valid first pieces.1

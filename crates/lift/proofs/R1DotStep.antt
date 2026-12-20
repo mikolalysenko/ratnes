@@ -1,0 +1,83 @@
+-- Consume the pointwise postcondition of Ppu::tick. Its position
+-- and counter parts come from the same call. No hypothesis about
+-- the action of the tick on out-of-range records is needed.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.cart.types use Ntsc
+from Rattle.lift.crate.proofs.R1Beam use Motion
+from Rattle.lift.crate.proofs.R1Dots use Dots, One, beat, dot, glue, register
+from Rattle.lift.crate.proofs.R1Window use Single
+from Rattle.lift.crate.proofs.R1Wrap use mod64
+from Rattle.lift.specs.R1 use Beat, LegalInput, Open, Point, next
+from Rattle.nes.specs.Clock use dots_in_cycle
+from Rattle.nes.specs.MemoryMap use CycleHooks, core_of
+from Rattle.nes.types use Input
+from Rattle.ppu.specs.Ppu use ppu_tick_step
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use List, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub step : (p q : Ppu) → p.region ≡ Ntsc → p.vblanks < mod64 →
+    ppu_tick_step p q → (q.region ≡ Ntsc) × ((t : ℕ) × Dots p q 1 t)
+step p q ntsc small post =
+    (post.0 ∙ ntsc, elim post.1 [
+      inl hit ↦
+        let line : p.scanline ≡ 241 = rw ntsc at hit.0.0 in
+        let next-line : q.scanline ≡ 241 = rw ntsc at hit.2 in
+        (1, dot p q 1 (inl (refl, line, hit.0.1, next-line, hit.3)) hit.1)
+    | inr miss ↦
+        let count : q.vblanks ≡ (p.vblanks + 0) % mod64 = omega only (miss.1, small) in
+        let motion : Motion p q 0 = elim miss.2 [
+            inl normal ↦ inr (refl, inl (rw ntsc at normal))
+          | inr skip ↦ inr (refl, inr ((rw ntsc at skip.1), skip.2, skip.3, skip.4))
+          ] in
+        (0, dot p q 0 motion count)
+    ])
+
+-- CPU register traffic may split the list of PPU calls at arbitrary
+-- places without moving the beam or introducing a spurious tick.
+pub data Calls : Ppu → Ppu → ℕ → Type 0 where
+    stop : {p : Ppu} → Calls p p 0
+    clock : {p q z : Ppu} {n : ℕ} →
+        ppu_tick_step p q → Calls q z n → Calls p z (1 + n)
+    bus : {p q z : Ppu} {n : ℕ} →
+        q.region ≡ p.region → p.scanline ≡ q.scanline → p.dot ≡ q.dot →
+        p.vblanks ≡ q.vblanks → Calls q z n → Calls p z n
+
+pub dots : {p q : Ppu} {n : ℕ} →
+    p.region ≡ Ntsc → p.vblanks < mod64 → Calls p q n → (t : ℕ) × Dots p q n t
+dots {p} ntsc small stop = (0, register p p small refl refl refl)
+dots {p} {q = z} ntsc small (clock {q = q} {n = n} one rest) =
+    let first = step p q ntsc small one in
+    let later = dots first.0 (omega only (first.1.1.1)) rest in
+    (first.1.0 + later.0, glue p q z 1 n first.1.0 later.0 first.1.1 later.1)
+dots {p} {q = z} ntsc small (bus {q = q} {n = n} reg line pos count rest) =
+    let first = register p q small line pos count in
+    let later = dots (reg ∙ ntsc) (omega only (small, count)) rest in
+    let no-time : 0 + n ≡ n = omega in
+    let no-tick : 0 + later.0 ≡ later.0 = omega in
+    let total = glue p q z 0 n 0 later.0 first later.1 in
+    (later.0, rw (no-time, no-tick) at total)
+
+-- The constructor for one console cycle does not require calculating
+-- the ending beam location, the elapsed count, or whether this is the
+-- unique vblank in a window. All three follow from the component calls.
+abbrev pub Divider : CycleHooks → Point → Input → Type 0
+Divider h a i =
+    let p = a.n.ppu in
+    let q = (next h a i).n.ppu in
+    let wait = a.n.clock.ppu_wait in
+    (p.region ≡ Ntsc) × (p.vblanks < mod64) × (0 < wait)
+    × Calls p q (dots_in_cycle Ntsc wait)
+    × ((h.step_core (core_of a.n) i a.out).3 ≡ (q.vblanks + mod64 - p.vblanks) % mod64)
+
+pub one : (h : CycleHooks) (a : Point) (i : Input) → Divider h a i → One h a i
+one h a i info =
+    let span = dots info.0 info.1 info.3 in
+    beat h a i a.n.clock.ppu_wait span.0 info.2 info.1 span.1 info.4
+
+pub single : (h : CycleHooks) (a : Point) →
+    ((xs : List Beat) (b : Point) (i : Input) →
+        Open h a xs b → LegalInput i → Divider h b i) → Single h a
+single h a calls xs b i flight valid = one h b i (calls xs b i flight valid)

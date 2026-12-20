@@ -1,0 +1,88 @@
+-- Recover a particular pair of abstract pads from the granted
+-- cycles. High-strobe A bits can come from different reads. If
+-- the last grant writes OUT0, sample this GET or the next GET.
+-- A status read forbids moving that sample ahead of a tick.
+-- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1SampleCost use Choice, capture, high, just-a, pair, valid
+from Rattle.lift.crate.proofs.R1Slots use Auto, status
+from Rattle.lift.specs.Machine use Pads, PadsValid, is_joy0, start_held
+from Rattle.lift.specs.R1 use
+    Beat, Model, Window, beat, grant, log, ops, plan
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, not, true, ◌&&◌, ◌∷◌, ◌≡◌
+from native.List use get_or
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+abbrev pub writes : List BusOp → Bool
+writes [ Write a _ ] = is_joy0 a
+writes _ = false
+
+abbrev pub reads : ℕ → List BusOp → Bool
+reads addr [ Read a ] = eqb a addr
+reads _ _ = false
+
+abbrev pub recent : ℕ → ℕ → ℕ → List Beat → ℕ
+recent _ _ prior [] = prior
+recent a j prior (x ∷ xs) =
+    let v = cond (reads a (grant x.a.n)) (get_or x.input.pads j 0) prior in
+    recent a j v xs
+
+abbrev pub narrow : List Beat → Pads
+narrow xs = just-a (recent 16406 0 0 xs) (recent 16407 1 0 xs)
+
+abbrev pub last : List Beat → Option Beat
+last [] = None
+last [ x ] = Some x
+last (x ∷ y ∷ xs) = last (y ∷ xs)
+
+pub last-append : (xs : List Beat) (x : Beat) → last (xs ++ [ x ]) ≡ Some x
+last-append [] x = refl
+last-append [ y ] x = refl
+last-append (y ∷ z ∷ xs) x = last-append (z ∷ xs) x
+
+abbrev pub gate : List Beat → Beat → Bool
+gate xs x = not (status (ops xs)) && writes (grant x.a.n)
+
+abbrev pub resolve : List Beat → Input → Option Beat → Pads
+resolve xs f None = narrow xs
+resolve xs f (Some x) = cond (gate xs x)
+    (capture x.a.n.apu.odd_cycle x.input f) (narrow xs)
+
+abbrev pub select : List Beat → Input → Pads
+select xs f = resolve xs f (last xs)
+
+abbrev pub Selected : {h : CycleHooks} {m : Model} {prg : List ℕ} →
+    Window h m prg → Type 0
+Selected w = (plan w).pads ≡ select (log w) w.future
+
+pub sample : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) → Auto w → Selected w → Choice w × PadsValid (plan w).pads
+sample w auto chosen =
+    let xs = log w in
+    let x = beat w.here w.input in
+    let p = plan w in
+    let here = chosen ∙ ap (resolve xs w.future) (last-append w.past x) in
+    elim (cases-bit (gate xs x)) [
+      inr quiet ↦
+        let bits = high (recent 16406 0 0 xs) (recent 16407 1 0 xs) in
+        let same : p.pads ≡ narrow xs = here ∙ rw quiet refl in
+        (inl (ap start_held same ∙ bits.1), rw same bits.0)
+    | inl write ↦
+        let early : p.late ≡ false = grind only (write, auto.1) in
+        elim (cases-bit w.here.n.apu.odd_cycle) [
+          inl get ↦
+            let same : p.pads ≡ pair w.input = here ∙ rw (write, get) refl in
+            (inr (inl (same, λ bad. grind only (bad, early))), rw same (valid w.input w.valid))
+        | inr put ↦
+            let same : p.pads ≡ pair w.future = here ∙ rw (write, put) refl in
+            (inr (inr (same, early)), rw same (valid w.future w.possible))
+        ]
+    ]

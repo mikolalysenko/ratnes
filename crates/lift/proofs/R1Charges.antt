@@ -1,0 +1,118 @@
+-- Telescope OAM arbitration over a single CPU operation. An OAM
+-- request can be replaced by another write before a single read
+-- ever halts. It is not permissible to add 514 twice for an RMW.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Oam use Silent, left, next, progress
+from Rattle.lift.crate.proofs.R1Timer use cost, oam
+from Rattle.lift.specs.Machine use is_oam_dma
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.types use dma-BusOwner as BusOwner, dma-Dma as Dma
+from RattleGenerated.Prelude use Bool, List, [], cond, false, length, true, ⊤, ◌∷◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub starts : BusOp → Bool
+starts (Read _) = false
+starts (Write a _) = is_oam_dma a
+
+abbrev pub Writes : List BusOp → Type 0
+Writes [] = ⊤
+Writes (Read _ ∷ _) = ⊥
+Writes (Write _ _ ∷ xs) = Writes xs
+
+abbrev pub Final : List BusOp → Type 0
+Final [] = ⊤
+Final (Read _ ∷ xs) = Final xs
+Final (Write a _ ∷ xs) = (is_oam_dma a ≡ true → Writes xs) × Final xs
+
+-- A window of only stalls is possible. After a grant, a stall
+-- belongs to a later read in that same window. This premise is the
+-- place where holding the same pins across an RDY stall matters.
+abbrev pub Block : Bool → List BusOp → Type 0
+Block first [] = first ≡ true
+Block _ (Read _ ∷ _) = ⊤
+Block _ (Write _ _ ∷ _) = ⊥
+
+pub data Trace : Bool → ℕ → ℕ → ℕ → List BusOp → Type 0 where
+    stop : {first : Bool} {x : ℕ} → Trace first x x 0 []
+    stall : {first : Bool} {x y z n : ℕ} {xs : List BusOp} →
+        Block first xs → 1 + y ≤ x → Trace first y z n xs → Trace first x z (1 + n) xs
+    grant : {first : Bool} {x y z n : ℕ} {op : BusOp} {xs : List BusOp} →
+        (starts op ≡ false → y ≤ x) →
+        Trace false y z n xs → Trace first x z (1 + n) (op ∷ xs)
+
+-- Construction of both types of step from the arbitration function.
+-- The console supplies the relationship to the actual post-bus DMA.
+pub spend : (d : Dma) (write get : Bool) (v : ℕ) → Silent d → d.oam_offset < 256 →
+    ((dma_step d write get).1 ≡ BusOwner.Cpu → ⊥) →
+    1 + next (dma_step d write get) get v ≤ left d get
+spend d write get v silent byte other = elim (progress d write get v silent byte) [
+    inl cpu ↦ elim (other cpu.0) [ ]
+  | inr paid ↦ paid
+  ]
+
+pub keep : (d : Dma) (write get : Bool) (v : ℕ) → Silent d → d.oam_offset < 256 →
+    next (dma_step d write get) get v ≤ left d get
+keep d write get v silent byte = elim (progress d write get v silent byte) [
+    inl cpu ↦ omega only (cpu.1)
+  | inr paid ↦ omega only paid
+  ]
+
+deny : (xs : List BusOp) → Writes xs → Block false xs → ⊥
+deny [] safe first = grind only first
+deny (Read _ ∷ _) safe first = safe
+deny (Write _ _ ∷ _) safe first = first
+
+tail : {x z n : ℕ} {xs : List BusOp} →
+    Trace false x z n xs → Writes xs → n ≡ length xs
+tail stop safe = refl
+tail {xs = xs} (stall hold paid after) safe = elim (deny xs safe hold) [ ]
+tail (grant {op = Read _} keep after) safe = elim safe [ ]
+tail (grant {op = Write _ _} keep after) safe = omega only (tail after safe)
+
+-- Bounds on elapsed cycles, and on the ending reserve if no new
+-- OAM transfer was started. No CPU progress assumption across ticks.
+abbrev pub Time : ℕ → ℕ → ℕ → List BusOp → Type 0
+Time x z n xs =
+    (n ≤ length xs + x) × (oam false xs ≡ false → n + z ≤ length xs + x)
+
+sticky : (xs : List BusOp) → oam true xs ≡ true
+sticky [] = refl
+sticky (Read _ ∷ xs) = sticky xs
+sticky (Write _ _ ∷ xs) = sticky xs
+
+pub time : {first : Bool} {x z n : ℕ} {xs : List BusOp} →
+    Trace first x z n xs → Final xs → Time x z n xs
+time stop clean = (omega, λ _. omega)
+time (stall hold paid after) clean =
+    let rest = time after clean in
+    (omega only (paid, rest.0), λ same. omega only (paid, rest.1 same))
+time (grant {op = Read a} keep after) clean =
+    let rest = time after clean in
+    (omega only (keep refl, rest.0), λ same. omega only (keep refl, rest.1 same))
+time (grant {op = Write a v} {xs = xs} keep after) clean =
+    let rest = time after clean.1 in
+    elim (cases-bit (is_oam_dma a)) [
+      inl start ↦
+        let short = tail after (clean.0 start) in
+        (omega only short, λ off.
+            let fixed : oam false (Write a v ∷ xs) ≡ true = rw start (sticky xs) in
+            grind only (fixed, off))
+    | inr other ↦
+        (omega only (keep other, rest.0), λ off.
+            let zero : oam false xs ≡ false = rw other at off in
+            omega only (keep other, rest.1 zero))
+    ]
+
+pub pays : {x z n : ℕ} {xs : List BusOp} →
+    Trace true x z n xs → Final xs → z ≤ 514 →
+    (n ≤ length xs + x) × (n + z ≤ cost xs + x)
+pays {xs = xs} path clean cap =
+    let elapsed = time path clean in
+    (elapsed.0, elim (cases-bit (oam false xs)) [
+        inl paid ↦ rw paid (omega only (elapsed.0, cap))
+      | inr none ↦ rw none (omega only (elapsed.1 none))
+      ])

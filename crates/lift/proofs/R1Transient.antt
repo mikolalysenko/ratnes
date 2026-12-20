@@ -1,0 +1,206 @@
+-- Which writes may be visible before a CPU operation retires?
+-- A partial RMW echoes the old value. Other non-final writes to
+-- internal RAM are pushes (including exception entry). Treat the
+-- last operation separately, even when it is also a write.
+-- https://www.nesdev.org/6502_cpu.txt
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_instr, trace_irq, trace_nmi, trace_reset
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbs, MAbx, MAby, MAcc, MBrk, MImm, MImp, MIzx, MIzy, MJmpAbs,
+    MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, Op, Regs, abs_addr, abx_addr, aby_addr, apply_rmw, branch_page_crossed,
+    branch_tag, hi8, is_rmw, is_store, izx_addr, izy_addr, izy_base, lo8,
+    push_s, stack_addr, store_byte, wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, branch_cond, with_flag
+from Rattle.lift.crate.proofs.R1Bus use dummy
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Clock use first-append
+from Rattle.lift.crate.proofs.R1Ram use one-more
+from Rattle.lift.specs.Machine use LState, apply_ram_writes
+from Rattle.lift.specs.R1 use
+    Aligned, Beat, Boot, Good, Idle, Invalid, Kind, LegalInput, Memory, Model, NeedsRead,
+    Normal, Open, Plan, Point, TakeIrq, TakeNmi, Transient, Window, beat, cpu_trace,
+    final, first, fresh, grant, more, ops, retiring
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input
+from RattleGenerated.Prelude use Bool, List, [], cond, false, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Clean : List ℕ → List BusOp → Type 0
+Clean ram [] = ⊤
+Clean ram (Read _ ∷ rest) = Clean ram rest
+Clean ram (Write a d ∷ rest) =
+    ((rest ≡ []) ⊎ Transient ram (Write a d))
+    × Clean (apply_ram_writes ram [ Write a d ]) rest
+
+pub pop : (ram : List ℕ) (xs : List BusOp) (op next : BusOp) (rest : List BusOp) →
+    Clean ram (xs ++ (op ∷ next ∷ rest)) → Transient (apply_ram_writes ram xs) op
+pop ram [] (Read _) next rest clean = tt
+pop ram [] (Write a d) next rest clean = elim clean.0 [
+    inl last ↦ grind only (last)
+  | inr safe ↦ safe
+  ]
+pop ram (Read _ ∷ xs) op next rest clean = pop ram xs op next rest clean
+pop ram (Write a d ∷ xs) op next rest clean =
+    pop (apply_ram_writes ram [ Write a d ]) xs op next rest clean.1
+
+abbrev pub tail : Regs → Op → ℕ → Mem → List BusOp
+tail r op a m =
+    cond (is_store op) (Write a (store_byte r op) ∷ [])
+        (cond (is_rmw op)
+            (Read a ∷ Write a (m a) ∷ Write a (apply_rmw r op (m a)).1 ∷ [])
+            (Read a ∷ []))
+
+-- An old-value write to a mirrored RAM address is exactly a repeat,
+-- even in page one. The final write is unrestricted.
+pub echo : (prg ram : List ℕ) (m : Mem) (a : ℕ) → Memory prg ram m →
+    Transient ram (Write a (m a))
+echo prg ram m a mem hit =
+    let bound : a < 65536 = grind only (hit) in
+    let read = mem a bound in
+    let small : m a % 256 ≡ m a = omega only (read.0) in
+    inr (small ∙ read.1 hit)
+
+end-ok : (prg ram : List ℕ) (m : Mem) (r : Regs) (op : Op) (a : ℕ) →
+    Memory prg ram m → Clean ram (tail r op a m)
+end-ok prg ram m r op a mem = elim (cases-bit (is_store op)) [
+    inl store ↦ rw store (inl refl, tt)
+  | inr read ↦ elim (cases-bit (is_rmw op)) [
+        inl modify ↦ rw (read, modify) (inr (echo prg ram m a mem), (inl refl, tt))
+      | inr plain ↦ rw (read, plain) tt
+      ]
+  ]
+
+stack : (ram : List ℕ) (s d : ℕ) → Transient ram (Write (stack_addr s) d)
+stack ram s d _ = inl (omega, omega)
+
+abbrev pub arg : Regs → Mem → ℕ
+arg r m = m (wrap16_add r.pc 1)
+
+abbrev pub arg2 : Regs → Mem → ℕ
+arg2 r m = m (wrap16_add r.pc 2)
+
+three : (ram : List ℕ) (s a b d u v : ℕ) →
+    Clean ram (Write (stack_addr s) a ∷ Write (stack_addr (push_s s)) b
+        ∷ Write (stack_addr (push_s (push_s s))) d ∷ Read u ∷ Read v ∷ [])
+three ram s a b d u v =
+    let x = apply_ram_writes ram [ Write (stack_addr s) a ] in
+    let y = apply_ram_writes x [ Write (stack_addr (push_s s)) b ] in
+    (inr (stack ram s a),
+        (inr (stack x (push_s s) b), (inr (stack y (push_s (push_s s)) d), tt)))
+
+pub normal : (prg ram : List ℕ) (m : Mem) (r : Regs) (op : Op) (mo : Mode) →
+    Memory prg ram m →
+    Clean ram (trace_instr (record { regs = r; mem = m }) (record { op = op; mode = mo }))
+normal prg ram m r op MImp mem = tt
+normal prg ram m r op MAcc mem = tt
+normal prg ram m r op MImm mem = tt
+normal prg ram m r op MZp mem = end-ok prg ram m r op (zp_addr (arg r m)) mem
+normal prg ram m r op MZpx mem = end-ok prg ram m r op (zpx_addr (arg r m) r.x) mem
+normal prg ram m r op MZpy mem = end-ok prg ram m r op (zpy_addr (arg r m) r.y) mem
+normal prg ram m r op MAbs mem = end-ok prg ram m r op (abs_addr (arg r m) (arg2 r m)) mem
+normal prg ram m r op MAbx mem =
+    let base = abs_addr (arg r m) (arg2 r m) in
+    let end = end-ok prg ram m r op (abx_addr (arg r m) (arg2 r m) r.x) mem in
+    elim (cases-bit (dummy op base r.x)) [ inl hit ↦ rw hit end | inr miss ↦ rw miss end ]
+normal prg ram m r op MAby mem =
+    let base = abs_addr (arg r m) (arg2 r m) in
+    let end = end-ok prg ram m r op (aby_addr (arg r m) (arg2 r m) r.y) mem in
+    elim (cases-bit (dummy op base r.y)) [ inl hit ↦ rw hit end | inr miss ↦ rw miss end ]
+normal prg ram m r op MIzx mem = end-ok prg ram m r op (izx_addr m (arg r m) r.x) mem
+normal prg ram m r op MIzy mem =
+    let base = izy_base m (arg r m) in
+    let end = end-ok prg ram m r op (izy_addr m (arg r m) r.y) mem in
+    elim (cases-bit (dummy op base r.y)) [ inl hit ↦ rw hit end | inr miss ↦ rw miss end ]
+normal prg ram m r op MRel mem = elim (cases-bit (branch_cond (branch_tag op) r.p)) [
+    inl taken ↦ elim (cases-bit (branch_page_crossed (wrap16_add r.pc 2) (arg r m))) [
+        inl cross ↦ rw (taken, cross) tt
+      | inr same ↦ rw (taken, same) tt
+      ]
+  | inr fall ↦ rw fall tt
+  ]
+normal prg ram m r op MJmpAbs mem = tt
+normal prg ram m r op MJmpInd mem = tt
+normal prg ram m r op MJsr mem =
+    let pc = wrap16_add r.pc 2 in
+    let x = apply_ram_writes ram [ Write (stack_addr r.s) (hi8 pc) ] in
+    (inr (stack ram r.s (hi8 pc)), (inr (stack x (push_s r.s) (lo8 pc)), tt))
+normal prg ram m r op MRts mem = tt
+normal prg ram m r op MRti mem = tt
+normal prg ram m r op MPush mem = (inl refl, tt)
+normal prg ram m r op MPull mem = tt
+normal prg ram m r op MBrk mem =
+    let pc = wrap16_add r.pc 2 in
+    let d = with_flag (with_flag r.p FLAG_U true) FLAG_B true in
+    three ram r.s (hi8 pc) (lo8 pc) d 65534 65535
+
+pub clean : (prg ram : List ℕ) (r : Regs) (p : Plan) (k : Kind) →
+    (NeedsRead k → Memory prg ram p.mem) → Clean ram (cpu_trace r p k)
+clean prg ram r p (Normal k) mem = normal prg ram p.mem r k.op k.mode (mem tt)
+clean prg ram r p TakeNmi mem =
+    three ram r.s (hi8 r.pc) (lo8 r.pc) (with_flag (with_flag r.p FLAG_U true) FLAG_B false) 65530 65531
+clean prg ram r p TakeIrq mem =
+    three ram r.s (hi8 r.pc) (lo8 r.pc) (with_flag (with_flag r.p FLAG_U true) FLAG_B false) 65534 65535
+clean prg ram r p Boot mem = tt
+clean prg ram r p Idle mem = tt
+clean prg ram r p Invalid mem = tt
+
+-- It is enough to account for a strict prefix of the granted-list
+-- trace. The suffix need not be executable from the console state.
+pub prefix : (ram : List ℕ) (xs : List BusOp) (op : BusOp) (ys : List BusOp) →
+    Clean ram ys → (next : BusOp) (rest : List BusOp) →
+    ys ≡ xs ++ (op ∷ next ∷ rest) → Transient (apply_ram_writes ram xs) op
+prefix ram xs op ys clean next rest before =
+    pop ram xs op next rest (subst (Clean ram) before clean)
+
+abbrev pub Writes : CycleHooks → Model → List ℕ → Type 0
+Writes h m prg = (w : Window h m prg) →
+    (final w).n.ram ≡ apply_ram_writes w.here.n.ram (grant w.here.n)
+
+-- Optional stronger pin model covering even rejected instructions.
+-- Reconstruct the preceding windows to get the RAM relation. The
+-- main induction already carries it, even with restricted pins.
+pub current : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    {a b : Point} {xs : List Beat} →
+    Writes h m prg → (s : LState) (i : Input) → LegalInput i →
+    Aligned m prg a.n (first xs i) s → Open h a xs b →
+    b.n.ram ≡ apply_ram_writes s.ram (ops xs)
+current writes s i valid start fresh = sym start.ram
+current {h} {m} {prg} {a} writes s j later start (more {b = b} {xs = xs} {i = i} prior ok running) =
+    let link = subst (λ input. Aligned m prg a.n input s) (first-append xs b i j) start in
+    let prev : Window h m prg = record {
+        origin = a; here = b; past = xs; old = s; input = i; future = j;
+        synced = link; flight = prior; valid = ok; possible = later
+    } in
+    one-more s.ram xs (beat b i) (final prev).n
+        (current writes s i ok link prior) (writes prev)
+
+-- It suffices to exhibit a trace shape with one more grant. No
+-- physical liveness or future input is required to execute its tail.
+pub record Prefix (prg : List ℕ) (s : LState) (xs : List BusOp) (op : BusOp) : Type 0 where
+    pub full : Plan
+    pub next : BusOp
+    pub rest : List BusOp
+    pub reads : NeedsRead full.kind → Memory prg s.ram full.mem
+    pub trace : cpu_trace s.regs full full.kind ≡ xs ++ (op ∷ next ∷ rest)
+
+pub interim-on : {h : CycleHooks} {m : Model} {prg : List ℕ} →
+    (w : Window h m prg) → w.here.n.ram ≡ apply_ram_writes w.old.ram (ops w.past) →
+    (op : BusOp) →
+    Prefix prg w.old (ops w.past) op → Transient w.here.n.ram op
+interim-on {h} {m} {prg} w same op path =
+    let s = w.old in
+    let p = path.full in
+    let safety = clean prg s.ram s.regs p p.kind path.reads in
+    let at-grant = prefix s.ram (ops w.past) op (cpu_trace s.regs p p.kind) safety
+        path.next path.rest path.trace in
+    subst (λ ram. Transient ram op) (sym same) at-grant
+
+pub interim : {h : CycleHooks} {m : Model} {prg : List ℕ} →
+    Writes h m prg → (w : Window h m prg) → (op : BusOp) →
+    Prefix prg w.old (ops w.past) op → Transient w.here.n.ram op
+interim writes w op path =
+    interim-on w (current writes w.old w.input w.valid w.synced w.flight) op path

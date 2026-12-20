@@ -1,0 +1,87 @@
+-- Side conditions for clock determinism. The input byte need
+-- only decode on a granted Fetch. If DMA owns the bus at that
+-- point, the CPU must be stalled on a read.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use
+    PhExec, PhFetch, PhJammed, bus_write, core_pins, is_official_exec, is_official_opcode
+from Rattle.cpu.specs.Instructions use Regs
+from Rattle.cpu.types use Cpu, Fetch, Lines
+from Rattle.lift.crate.proofs.R1Arguments use Call, arguments
+from Rattle.lift.crate.proofs.R1Calls use Clock, machine
+from Rattle.lift.crate.proofs.R1Device use live
+from Rattle.lift.crate.proofs.R1Filter use accepted
+from Rattle.lift.crate.proofs.R1Hardware use local
+from Rattle.lift.crate.proofs.R1Hook use body
+from Rattle.lift.crate.proofs.R1Loaded use Bus
+from Rattle.lift.crate.proofs.R1Opcode use official, read
+from Rattle.lift.crate.proofs.R1Platform use Block, Inputs, extra, start-at
+from Rattle.lift.crate.proofs.R1Propose use config, filter
+from Rattle.lift.crate.proofs.R1Ready use Official, split
+from Rattle.lift.crate.proofs.R1Safety use screen
+from Rattle.lift.crate.proofs.R1System use prepare
+from Rattle.lift.specs.R1 use Beat, Good, LegalInput, Open, Point, RegLink, core, owner
+from Rattle.nes.specs.NesCycle use CpuClockOf, CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, cond, false, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Proper : Cpu → Type 0
+Proper c =
+    (c.reset_prev ≡ false) × ((core c).phase ≡ PhJammed → ⊥)
+    × ((core c).phase ≡ PhExec → is_official_exec c.seq.mode c.seq.op ≡ true)
+
+abbrev pub active : Cpu → Lines → Bool
+active c l = cond l.rdy true (bus_write (core_pins (core c)))
+
+abbrev pub Safe : Cpu → ℕ → Lines → Type 0
+Safe c d l =
+    Proper c × (l.reset ≡ false) × Official c
+    × (active c l ≡ true → (core c).phase ≡ PhFetch → is_official_opcode d ≡ true)
+
+abbrev pub Functional : Clock → Type 0
+Functional clock = (c z : Cpu) (d : ℕ) (l : Lines) →
+    Safe c d l → CpuClockOf c d l z → z ≡ clock c d l
+
+pub owner-cpu : (ch : CpuHooks) (a : Point) (i : Input) → Call ch a i →
+    active a.n.cpu (body ch a i).3 ≡ true → owner a.n ≡ Owner.Cpu
+owner-cpu ch a i call grant = elim (split (owner a.n)) [
+    inl cpu ↦ cpu
+  | inr held ↦
+        let low : active a.n.cpu (body ch a i).3 ≡ false =
+            rw (call.waits held) (call.blocks held) in
+        absurd (grind only (low, grant)) ]
+
+pub safe : (ch : CpuHooks) (prg : List ℕ) (r : Regs) (a b : Point) (xs : List Beat)
+    (i : Input) → RegLink prg a.n.cpu r → screen prg r ≡ true → Bus ch prg a →
+    Open (nes_cycle_hooks ch) a xs b → Call ch b i → Proper b.n.cpu →
+    let t = body ch b i in Safe t.0.cpu t.2 t.3
+safe ch prg r a b xs i link pass bus run call ok =
+    let t = body ch b i in
+    let fetched : active b.n.cpu t.3 ≡ true → (core b.n.cpu).phase ≡ PhFetch →
+        is_official_opcode t.2 ≡ true = λ grant ph.
+        let at : b.n.cpu.phase ≡ Fetch = grind only ph in
+        let cpu = owner-cpu ch b i call grant in
+        official prg r t.2 pass (read ch prg r a b xs i link pass bus run at cpu) in
+    subst (λ c. Safe c t.2 t.3) (sym call.same) (ok, call.reset, call.legal, fetched)
+
+pub unique : (clock : Clock) (prg : List ℕ) (n : Nes) (p : Inputs clock prg n) →
+    Functional clock →
+    ((w : Block clock prg p.well) → screen prg w.old.regs ≡ true → Proper w.here.n.cpu) →
+    (w : Block clock prg p.well) → Good w →
+    (cpu : Cpu) → let t = body (machine clock) w.here w.input in
+    CpuClockOf t.0.cpu t.2 t.3 cpu → cpu ≡ clock t.0.cpu t.2 t.3
+unique clock prg n p law proper w good cpu =
+    let ch = machine clock in
+    let m = extra p.well in
+    let pass = accepted w (filter ch prg m w) good in
+    let h = prepare clock prg m w (start-at clock prg p.well w (p.chip w pass)) in
+    let here = live ch (config ch prg m) prg w in
+    let calls = local ch w.origin h.cpu here.byte in
+    let t = body ch w.here w.input in
+    let now = arguments ch prg w.origin w.here w.past w.input calls here.edge h.bus
+        w.flight w.valid in
+    law t.0.cpu cpu t.2 t.3 (safe ch prg w.old.regs w.origin w.here w.past w.input
+        w.synced.regs pass h.bus w.flight now (proper w pass))

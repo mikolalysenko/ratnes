@@ -1,0 +1,107 @@
+-- A neutral opcode fetch settles the previous window. All earlier
+-- reads except possibly the one adjacent to the consumed read are
+-- neutral too. An adjacent port read can assert OE but cannot have
+-- released either shift register before the consumed byte is sampled.
+-- https://www.nesdev.org/wiki/Controller_reading
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1PortBus use Outside, passive
+from Rattle.lift.crate.proofs.R1PortCycle use Port, port, step
+from Rattle.lift.crate.proofs.R1PortPath use Flow
+from Rattle.lift.crate.proofs.R1Ports use Boundary, Stable, release, settle, tick
+from Rattle.lift.crate.proofs.R1ReadSlot use Before, Quiet, Side
+from Rattle.lift.crate.proofs.R1Ready use pc
+from Rattle.lift.crate.proofs.R1Stream use single
+from Rattle.lift.crate.proofs.R1Wire use capture-read, mask, read-port, select
+from Rattle.lift.specs.Machine use LPorts, Pads, release_oe
+from Rattle.lift.specs.R1 use Beat, beat, boundary, grant, ops, owner
+from Rattle.nes.specs.Ports use ports_finish_bus
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use List, [], false, true, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Settled : Port → LPorts → Type 0
+Settled p l = (oe : ℕ) × Stable p.0 l oe
+
+abbrev Carry : Port → LPorts → List BusOp → Type 0
+Carry p l [] = Settled p l
+Carry p l (_ ∷ _) = Stable p.0 l 0
+
+start : (p : Port) (l : LPorts) (xs : List BusOp) → Stable p.0 l 0 → Carry p l xs
+start p l [] ok = (0, ok)
+start p l (_ ∷ _) ok = ok
+
+-- The previous mask is zero, so neither shift need be advanced.
+read : (p : Port) (l : LPorts) (i : Input) (a : ℕ) →
+    Stable p.0 l 0 → Stable (step p i (Read a)).0 l (select a)
+read p l i a ready =
+    let q = read-port p.0 a i.pads in
+    let h = capture-read p.0 l 0 a i.pads ready in
+    let x = ports_finish_bus q (select a) i.pads in
+    let b : Pads = record { pad0 = 0; pad1 = 0 } in
+    let shifted = release q l 0 (select a) i.pads b h (inl refl) (mask a) in
+    let after : Stable x l (select a) =
+        (h.0, h.1, refl, λ low.
+            let eq : release_oe l 0 (select a) b ≡ l = rw low refl in
+            let saved : Stable x l (select a) =
+                subst (λ t. Stable x t (select a)) eq shifted in
+            saved.3 low) in
+    tick x l (select a) p.1 i.pads after
+
+advance : (p : Port) (l : LPorts) (i : Input) (op : BusOp) (xs : List BusOp) →
+    Stable p.0 l 0 → Before (op ∷ xs) → Carry (step p i op) l xs × Before xs
+advance p l i (Write _ _) xs _ bad = absurd bad
+advance p l i (Read a) [] ok _ = ((select a, read p l i a ok), tt)
+advance p l i (Read a) (x ∷ xs) ok before =
+    let zero : select a ≡ 0 = rw (before.0.0, before.0.1) refl in
+    (subst (Stable (step p i (Read a)).0 l) zero (read p l i a ok), before.1)
+
+walk : (p q : Port) (l : LPorts) (xs : List Beat) (t : Beat) (ys : List Beat) →
+    Flow p (xs ++ (t ∷ ys)) q → Before (ops xs) → Carry p l (ops xs) →
+    Settled (port t.a.n) l
+walk p q l [] t ys flow _ ok = subst (λ u. Settled u l) flow.1 ok
+walk p q l (x ∷ xs) t ys flow before ok =
+    let n = x.a.n in
+    let f = single n flow.0 in
+    let b : Before (pins n ∷ ops xs) = rw f at before in
+    let s : Stable p.0 l 0 = rw f at ok in
+    let u = subst (λ z. Stable z.0 l 0) flow.1 s in
+    let moved = advance (port n) l x.input (pins n) (ops xs) u b in
+    walk (step (port n) x.input (pins n)) q l xs t ys flow.3 moved.1 moved.0
+
+first : (x : Beat) (l : LPorts) →
+    Boundary x.a.n.ports x.a.n.apu.odd_cycle x.input.pads l →
+    boundary x.a.n.cpu ≡ true → Outside x.a.n.cpu.pc →
+    Stable (step (port x.a.n) x.input (pins x.a.n)).0 l 0
+first x l boundary-ok edge away =
+    let n = x.a.n in
+    let neutral : Quiet n.cpu.pc = (grind only away, grind only away) in
+    let same = passive n.ports n.apu.odd_cycle x.input.pads n.cpu.pc neutral.0 neutral.1 in
+    rw (pc n edge, same) (settle n.ports n.apu.odd_cycle x.input.pads l boundary-ok)
+
+tail : (op : BusOp) (xs : List BusOp) → Before (op ∷ xs) → Before xs
+tail (Read _) xs h = h.1
+tail (Write _ _) xs bad = absurd bad
+
+pub prior : (h : Beat) (zs : List Beat) (q : Port) (l : LPorts)
+    (xs : List Beat) (t : Beat) (ys : List Beat) (a : ℕ) →
+    xs ++ (t ∷ ys) ≡ h ∷ zs → Flow (port h.a.n) (xs ++ (t ∷ ys)) q →
+    Boundary h.a.n.ports h.a.n.apu.odd_cycle h.input.pads l →
+    boundary h.a.n.cpu ≡ true → Outside h.a.n.cpu.pc →
+    Before (ops xs) → Side a → pins t.a.n ≡ Read a → Settled (port t.a.n) l
+prior h zs q l [] t ys a path _ _ edge away _ side seen =
+    let same : t ≡ h = grind only path in
+    let op = sym (pc h.a.n edge) ∙ ap (λ y. pins y.a.n) (sym same) ∙ seen in
+    elim side [
+      inl left ↦ absurd (grind only (op, left, away))
+    | inr right ↦ absurd (grind only (op, right, away))
+    ]
+prior h zs q l (x ∷ xs) t ys a path flow ready edge away before _ _ =
+    let same : x ≡ h = grind only path in
+    let p = step (port x.a.n) x.input (pins x.a.n) in
+    let ok : Stable p.0 l 0 = rw same (first h l ready edge away) in
+    let check : Before (pins x.a.n ∷ ops xs) = rw (single x.a.n flow.0) at before in
+    walk p q l xs t ys flow.3 (tail (pins x.a.n) (ops xs) check) (start p l (ops xs) ok)

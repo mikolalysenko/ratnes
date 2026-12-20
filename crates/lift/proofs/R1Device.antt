@@ -1,0 +1,109 @@
+-- Install the actual console bus, divider and DMA. A private
+-- invariant may still be needed for CPU and mapper information
+-- absent from L. It does not have to restate the clock facts.
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.lift.crate.proofs.R1Assemble use Adapter, Device, bound, model
+from Rattle.lift.crate.proofs.R1Hardware use Moment, Schedule, chip, stable
+from Rattle.lift.crate.proofs.R1Health use Live, encode, initial, ready, recover
+from Rattle.lift.crate.proofs.R1Hook use Pin, access, before
+from Rattle.lift.crate.proofs.R1Signals use Source as Signals
+from Rattle.lift.crate.proofs.R1Position use Rules
+from Rattle.lift.crate.proofs.R1Record use Case, facts
+from Rattle.lift.crate.proofs.R1PadChoice use sample, select
+from Rattle.lift.crate.proofs.R1PortProfile use Required, profile
+from Rattle.lift.crate.proofs.R1PortRoute use target as wire
+from Rattle.lift.crate.proofs.R1Slots use mark
+from Rattle.lift.crate.proofs.R1Wrap use WrappedBound
+from Rattle.lift.specs.Machine use LState, Pads, l_power_on
+from Rattle.lift.specs.R1 use
+    Beat, Check, Complete, GameBoundSafe, Good, IsNromPowerOn', Plan, Transient, Window, final,
+    grant, log, ops, plan, retiring, updated, victory
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks, ppu_bus_hooks
+from Rattle.nes.types use Input, Nes
+from RattleGenerated.Prelude use Bool, List, [], false, true, ◌&&◌, ◌∷◌, ◌≡◌
+from std.Path use refl
+
+pub record Config : Type 0 where
+    pub extra : Nes → LState → Bool
+    pub choose : List Beat → Input → LState → Pads → Plan
+
+abbrev pub adapter : CpuHooks → Config → Adapter
+adapter ch a = record {
+    live = λ n s. ready n s && a.extra n s;
+    choose = λ xs i s.
+        let pads = select xs i in
+        mark (nes_cycle_hooks ch) xs (record (a.choose xs i s pads) { pads = pads });
+    bus = ppu_bus_hooks
+}
+
+abbrev pub Block : CpuHooks → Config → List ℕ → Type 0
+Block ch a prg = Window (nes_cycle_hooks ch) (model (adapter ch a)) prg
+
+pub record Parts (check : Check) (ch : CpuHooks) (prg : List ℕ) (n : Nes) : Type 0 where
+    pub config : Config
+    pub ticks : Rules
+    pub start : IsNromPowerOn' prg n → config.extra n (l_power_on prg) ≡ true
+    pub pin : (w : Block ch config prg) → Good w → Pin ch w.here.n.cpu
+    pub prefix : (w : Block ch config prg) → Good w → retiring w ≡ false →
+        (op : BusOp) → grant w.here.n ≡ [ op ] → Transient w.here.n.ram op
+    pub cpu : (w : Block ch config prg) →
+        Case check prg w.old (plan w) (plan w).kind (ops (log w)) (final w).n.cpu (retiring w)
+    pub signals : (w : Block ch config prg) → Complete w → Signals w
+    pub guard : (w : Block ch config prg) → Complete w → Required w
+    pub schedule : (w : Block ch config prg) → Complete w → Schedule {ch = ch} w
+    pub stable : (w : Block ch config prg) → Complete w →
+        config.extra (final w).n (updated prg w.old (plan w)) ≡ true
+
+pub live : (ch : CpuHooks) (a : Config) (prg : List ℕ) (w : Block ch a prg) →
+    Live w.origin.n w.old
+live ch a prg w = recover w.origin.n w.old (grind only w.synced.usable)
+
+pub moment : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Moment {ch = ch} w
+moment {check} {ch} {prg} d w c =
+    let f = facts check prg w.old (plan w) (plan w).kind (ops (log w))
+        (final w).n.cpu (retiring w) (d.cpu w) in
+    chip {ch = ch} w d.ticks (live ch d.config prg w) (refl, refl) (d.schedule w c)
+        (d.signals w c) c f.memory (f.effect c.0 c.1).0
+
+unfoldable pub assemble : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes} →
+    Parts check ch prg n → Device check (nes_cycle_hooks ch) prg n
+assemble {check} {ch} {prg} {n} d =
+    let a = d.config in
+    record {
+        a = adapter ch a;
+        start = λ on.
+            let ok = encode n (l_power_on prg) (initial n prg on) in
+            grind only (ok, d.start on);
+        access = λ w good.
+            let checked = access ch w.here w.input (d.pin w good) w.valid in
+            (before ch w.here, checked.0, checked.1);
+        prefix = d.prefix; cpu = d.cpu;
+        lines = λ w c. (moment d w c).signals;
+        port = λ w c.
+            let f = facts check prg w.old (plan w) (plan w).kind (ops (log w))
+                (final w).n.cpu (retiring w) (d.cpu w) in
+            let bus = (f.effect c.0 c.1).0 in
+            let start = live ch a prg w in
+            let clock = (moment d w c).clock in
+            let code = d.guard w c in
+            let rule = profile w check code f.decode (d.signals w c).2 f.memory bus in
+            wire {ch = ch} w clock (d.schedule w c).cpu.pins start.edge code.0
+                c refl rule.0 rule.1 bus;
+        sample = λ w _. (sample w (refl, refl) refl).0;
+        timing = λ w complete. (moment d w complete).clock;
+        stable = λ w c.
+            let f = facts check prg w.old (plan w) (plan w).kind (ops (log w))
+                (final w).n.cpu (retiring w) (d.cpu w) in
+            let next = stable {ch = ch} w d.ticks (live ch a prg w) (d.schedule w c).cpu
+                c (moment d w c) (f.effect c.0 c.1).0 in
+            let ok = encode (final w).n (updated prg w.old (plan w)) next in
+            grind only (ok, d.stable w c)
+    }
+
+pub console : (check : Check) (ch : CpuHooks) (prg : List ℕ) (n : Nes) (limit : ℕ) →
+    Parts check ch prg n → GameBoundSafe check prg victory limit true →
+    WrappedBound (nes_cycle_hooks ch) prg n victory limit true
+console check ch prg n limit parts =
+    bound check (nes_cycle_hooks ch) prg n limit (assemble parts)

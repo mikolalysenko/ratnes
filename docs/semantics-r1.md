@@ -1,0 +1,939 @@
+# From console cycles to a lower bound on completed frames
+
+[`R1.antt`](../crates/lift/specs/R1.antt) is the composition interface
+for [R1](optimality.md). The target is the NTSC console, one particular
+NROM PRG, zero initial CPU RAM, a clear power-on vblank flag and
+any two standard US NES pad bytes on **every** CPU cycle. Reset must
+stay released. The initial PPU flags and the behaviour of the two
+ports are part of this choice. A console starting with vblank already
+set and a Famicom with expansion inputs both require separate proofs. The certificate starts once at
+`l_power_on prg`. The console proof must cover each admitted power-on
+choice. The PRG RAM allocated by the loader is fine.
+
+**Status.** The hosted prover checked the cycle induction in
+[`R1Step.r1`](../crates/lift/proofs/R1Step.antt) and the transfer through
+counter wrap in [`R1Wrap.wrapped-victory`](../crates/lift/proofs/R1Wrap.antt).
+Both are conditional. [`R1Device`](../crates/lift/proofs/R1Device.antt)
+specializes the construction to `nes_cycle_hooks ch`. This fixes the
+console bus, DMA, divider and PPU calls. The adapter in
+[`R1System`](../crates/lift/proofs/R1System.antt) also fixes the CPU
+pins, the choice of plan and the oracle. Its inputs include the CPU
+clock, local hardware facts and a game certificate. The final step in
+[`R1Conclusion`](../crates/lift/proofs/R1Conclusion.antt) connects
+`check_certificate` to the public console cycle postcondition for both
+clocks and to a matching witness, when one exists.
+The [remaining obligations](#what-still-has-to-hold-on-the-console)
+are explicit. The unrestricted statement for every NROM program has
+concrete counterexamples.
+
+## What a component supplies
+
+A `Point` contains the console, the output passed to the next cycle and a
+meter. A `Beat` remembers the point and the input for one cycle.
+`Open` records a chronological list of beats with no intervening
+retirement. The adapter's domain must put its origin at an instruction
+boundary. A `Window` extends that list by
+one actual `cycle_spec` step. It may be just one stalled read. A boundary
+is a fetch or step zero of an interrupt. A completed instruction can
+dispatch an interrupt directly without ever returning to fetch.
+
+The proposed `Plan` belongs to **one** window. It specifies an idle cycle,
+the reset already accounted for in `l_power_on`, an instruction, NMI, IRQ or
+a failed opcode or instruction check. It supplies an input pair, an oracle and the two
+possible DMC shifts. A tick can precede or follow the atomic operation.
+The choice must work for all components at once. None of the obligations
+may pick a different ordering, oracle, controller sample or instruction.
+
+`Aligned` relates L to the **start** of the open operation. It includes
+RAM equality, a register relation allowing the initial reset, and separate
+relations for CPU/PPU interrupt latches, controller shift registers and DMA
+timing. While the operation is open, the machine is about to perform the
+same atomic action. The hardware may already have performed part of
+the bus trace. `core` projects the CPU sequencer, `core_pins` gives its
+bus request, `owner` uses `dma_step`, and `ops` drops the stolen cycles
+only from the CPU access list. All cycles advance the meter.
+
+`live` takes the physical and lifted states together. A hardware-only
+well-formedness check would leave spurious windows. At RESET step zero,
+L must already hold the registers after reset and a zero countdown.
+Outside RESET, a clear sticky DMC flag must imply physical silence, even
+if the timer is zero. Establish each extra constraint at power-on and
+re-establish it at every retirement. No condition on a future game
+outcome can replace either proof.
+
+### The `R1Deps` fields
+
+The right column names contracts to reuse or extend. Some are in progress
+in the component worktrees. Naming a target does not claim it has landed
+or that it alone proves the field.
+
+| Field | Obligation on a single window | Owner and ingredients |
+|---|---|---|
+| `model` | Choose a joint domain invariant, the three hardware relations and a common plan. No access to the goal or the bound. | `lift` integration with `nes`. Keep the CPU bus oracle indexed by **granted** cycle. |
+| `initial` | Establish the hardware relations before the first RESET cycle. | `nes` power-on, `ports_power_on`, `dma_power_on`, `clock_power_on`, `apu_power_on` and `Cpu::power_on`. The initial RAM and register links follow separately. |
+| `writes` | On a window that passes the instruction guard, one cycle applies exactly the granted CPU RAM write, if any. | `nes`, `cpu_write_below_2000`, `ram_unchanged_on_dma_cycle`, `dma_never_halts_on_write` and `cpu_data_view`. CPU pin agreement is required only on accepted instructions. |
+| `interim` | Given the RAM after earlier grants, a write before retirement changes only stack RAM, writes outside internal RAM or repeats the same RAM byte. | `cpu`, `trace_instr_bus` and `core_pins`, plus `nes` RAM read fidelity. Include the old-value write of a read-modify-write instruction and interrupt pushes. |
+| `decode` | For `Normal k` the opcode decodes to `k`. The guard need not be true. For `Invalid`, no successful decode passing the guard may exist for the chosen memory. | `cpu`, `decode_official` and the actual fetched opcode. |
+| `memory` | The instruction oracle gives bytes, with exact RAM and PRG contents. | `nes` and `cart`, `cpu_read_data_claim`, `cpu_read_below_2000`, `nrom_cpu_rom_invariant`, `nrom_16k_mirroring` and `nrom_32k_direct`. |
+| `pads` | Supply two bytes. Driven port bits 1–4 vanish, and bit 0 matches when `joy_port_exact` holds. | `nes`, `read_joy_val`, `joy_read_latch_bits`, `ports_read_strobe_reloads`. Open bus bits 5–7 stay free. |
+| `bus` | Granted operations equal the CPU trace for this instruction, RESET or interrupt. A stall at Fetch or at interrupt step zero can emit an empty `Idle` trace. | `cpu`, the four results in `GrantedProofs` from `official_with_stalls_eq_exec_instr` through `reset_with_stalls_eq_exec_reset`, with RDY supplied by `nes`. |
+| `registers` | The instruction memory also predicts the architectural registers. NMI and IRQ use `rom_ram_mem` for vector reads. RESET yields the registers already in `l_power_on`. | `cpu`, `exec_instr_bus` and `cpu_nmi_bus_eq_exec_nmi`. The move from the per-cycle oracle to `Mem` requires agreement on consumed bytes. |
+| `interrupt` | NMI is pending and uninhibited when taken. An IRQ must meet L's I-flag guard. | `cpu`, `finish_decision_spec`, `nmi_edge_deferred_to_next_instr`, `sei_plp_delays_irq_mask` and `irq_hijacked_by_nmi`. The latter two show why the unrestricted claim fails. |
+| `ticks` | The number of tick slots equals the number of cycles that changed vblank count, including DMA. | `ppu`, `tick-follows-next-pos`, `ntsc-vbl-to-vbl-normal`, `ntsc-vbl-to-vbl-skip`, `reg-read-keeps-beam` and `reg-write-keeps-beam`. `nes` must bound the duration of a completed window. |
+| `sampling` | A Start chosen for L cannot add a charged frame before the physical press. | `nes`, `ports_write` and `ports_tick`. See the delayed latch below. |
+| `gap` | The corresponding `until_tick` is zero at every actual tick slot. | `nes` clock and DMA with `ppu` beam spacing. Account for stolen cycles and interrupt entry. |
+| `preserves` | Restore the joint domain on retirement. | `nes` and `lift`, NROM invariance, CPU validity and retained PPU and DMA invariants. |
+| `nmi` | Restore the relation for the enable, flag, pending edge and inhibit latch. | `ppu` and `cpu`, `tick-nmi-rise-only-at-241-1`, `reg-write-nmi-rise-only-ctrl`, `read-status-clears-nmi`, `nmi_edge_only` and interrupt polling. |
+| `ports` | Restore the strobe and shift relation. A held /OE line and a rising /OE edge have different effects. | `nes`, `ports_read_port`, `ports_finish_bus`, `ports_contiguous_read_no_shift`, `ports_read_release_shifts` and `ports_tick`. Include any port traffic during DMA. |
+| `dma` | Restore the DMC activity and countdown relation with the beam and outstanding stalls. | `nes`, `dmc_silent_step_preserved`, `dmc_silent_apu_preserved`, `dmc_silent_write_4015_preserved`, OAM and DMC hold results. |
+
+## Delta from `Machine.antt`
+
+1. Replace `prg_ram ≡ []` by a PRG byte invariant. Tie the initial state to
+   the actual power-on CPU, PPU, DMA, APU and clock, including PC and
+   interrupt latches. Restrict hardware coverage to NTSC. Validate both
+   input bytes. The `R1Deps` instance is indexed by the powered-on console.
+2. Count vblank **changes**. Absolute `u64` values can wrap during free
+   waiting. Neither subtraction nor equality with the final count is sound
+   for arbitrary finite histories.
+3. Retain `GameBound` and its cost. For frame-end timing use a prefix of L
+   before charging the closing tick. Observe the console after that cycle,
+   including when it is still executing an instruction. For a general RAM
+   test require `StackSafe`. The end condition in [the category
+   definition](optimality.md) satisfies this internally.
+4. Let the certificate rule out unsupported instructions as well as
+   unofficial opcodes. The current check asks for I set, instruction
+   bytes in PRG ROM, no BRK and no two writes to `$4016`. This checks code
+   placement and status at *every* relevant state, including interrupt
+   targets. No observed trace implies those conditions for the game.
+5. Handle external strobe timing even on those paths. An ordinary store
+   on PUT may not cause a falling edge until the next cycle. A static
+   oracle cannot be assumed to reproduce general stateful I/O.
+
+### Delayed latch
+
+The [port specification](../crates/nes/specs/Ports.antt) separates internal
+strobe and external OUT0. `R1Step.Covers` defers the pad choice by maintaining
+a witness for **each** legal next input at every cycle. At a falling
+write on PUT, use the next cycle's pair. For an endpoint, use a released
+pair. A tick inside that store must come before the speculative input in L.
+No Start can be charged to an earlier closed frame. A read-modify-write
+on `$4016` is a different problem. A one-cycle strobe pulse can disappear,
+and the A bit observed earlier can be unrelated to the later latched byte.
+That instruction needs a checked exclusion or a different L step.
+
+### Why a blanket NROM claim would fail
+
+An NMI can hijack BRK or an IRQ after part of the stack has been written.
+SEI and PLP can accept IRQ using the previous I flag. A JSR executing in
+the stack page can overwrite its own high operand byte, now accounted
+for by `exec_instr`. Repeated IRQ/RTI
+pairs also expose the seven cycles absent from `irq_state.until_tick`.
+These are constraints on what the abstraction must cover or reject.
+See [CPU interrupts](https://www.nesdev.org/wiki/CPU_interrupts),
+[controller reads](https://www.nesdev.org/wiki/Controller_reading) and
+[DMA](https://www.nesdev.org/wiki/DMA).
+
+## What the composition proves
+
+For **each finite prefix** the proof constructs a path in L. Two prefixes
+may have different witnesses. There is no claim of one infinite schedule
+of controller samples, or of a lift in the reverse direction. An L path
+that looks fast can be spurious and needs console replay.
+
+* [`R1Flight`](../crates/lift/proofs/R1Flight.antt) carries a reachable
+  state at the last boundary, the open trace, an exact RAM fold over its
+  granted writes, agreement outside the stack, and cost inequalities.
+  [`R1Ram`](../crates/lift/proofs/R1Ram.antt) proves the RAM and interrupt
+  stack facts. [`R1Actions`](../crates/lift/proofs/R1Actions.antt) constructs
+  the events of a completed operation. A failed guard keeps a reachable
+  violating prefix with a cost bound. The certificate must exclude it.
+* [`R1Clock`](../crates/lift/proofs/R1Clock.antt) counts completed frames,
+  billing the closing cycle if either controller has held Start by then.
+  Forecasting sets a possible Start bit but never adds to the bill.
+  [`R1Price`](../crates/lift/proofs/R1Price.antt) transports the inequalities
+  through a whole operation. The L clock on a started path counts its open
+  frame, so the fetch observation permits that one extra frame.
+* `R1Step.close` keeps the number of ticks in the witness **strictly
+  below** the number of frames completed at the observation. If an instruction commits on
+  the closing cycle, replay just that instruction from the old L state
+  without adding the closing tick. The RAM fold, decode and memory
+  agreement are independent of that tick. This need not preserve all
+  interrupt or PPU effects and the resulting path can stop here. If a
+  partially executed operation or interrupt has changed only the stack,
+  use the earlier prefix. A non-stack write must be accounted for even
+  on the very last cycle.
+* [`R1Bounds`](../crates/lift/proofs/R1Bounds.antt) relates `arrive` to
+  `run_nes_end`, proves `StackSafe victory`, and gives the fetch and
+  frame-end corollaries. `GameBoundSafe official_only` follows from the
+  old `GameBound`. A more restrictive check adds a proof obligation at
+  **all** reachable L states strictly below the threshold, including
+  paths that never reach the goal.
+* `R1Wrap.one` transfers the result to a step with the same core and
+  output and the actual vblank increment reduced modulo 2⁶⁴. For a
+  per-cycle increment below the modulus, the change bit agrees even
+  when the absolute counts diverge. The core still includes the PPU's
+  own counters. [`R1Real`](../crates/lift/proofs/R1Real.antt) uses the public postcondition
+  to get `Wrapped` on the required cycles, subject to uniqueness of the
+  CPU result there.
+
+## Tick spacing and stolen cycles
+
+[`R1Gap`](../crates/lift/proofs/R1Gap.antt) proves the divider identity
+for `cycle_clock_run` starting from any legal phase. Count **all** CPU
+cycles, including RDY stalls. In an interval containing both marked dots,
+`n + 1` is the number of cycles and `n` is the difference of cycle indices.
+The first column below uses more than `frame_dots` minus the possible
+odd-frame skip. The second uses a conservative inclusive 82,521 PPU
+calls from the latest possible high vblank source through the next tick.
+
+| Region in the model | Minimum tick distance | Minimum source distance | Remaining loss allowance |
+|---|---:|---:|---:|
+| NTSC | 29,780 | 27,506 | 6,992 |
+| PAL | 33,247 | 25,787 | 5,273 |
+| Dendy | 35,464 | 27,506 | 6,992 |
+
+Only NTSC is in the theorem's power-on domain. These are implications
+from dot counts in the current model, not independent validation of PAL
+or Dendy hardware. In particular check the Dendy vblank line against
+the [cycle reference chart](https://www.nesdev.org/wiki/Cycle_reference_chart)
+before extending that domain.
+
+L charges the instruction length and prepays up to 514 stolen cycles on
+an OAM write. `Pays` requires elapsed cycles plus the remaining reserve
+to fit inside the charged cycles plus the incoming reserve. This telescopes,
+so an interval starting inside a transfer needs only one initial allowance.
+`source-settles` deducts that 514 and `MIN_TICK_GAP = 20000` to give the
+last column. The loss must cover everything outside the counted interval,
+including delayed NMI entry and placement of the atomic action. No bound
+on that latency has been assumed inside the arithmetic proof.
+
+A physical tick gap alone does **not** prove the countdown. For example,
+IRQ entry consumes seven physical cycles but `irq_state` does not reduce
+`until_tick`. Repeating IRQ and RTI charges just six cycles per thirteen,
+defeating any one-off 514-cycle correction. `irq-loss` checks this arithmetic.
+The safety check requires I in every pre-threshold state. The
+[CPU polling argument](#from-components-to-execution) accounts for the
+delay after instructions that change I.
+When DMC is active L disables the countdown. See [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing)
+and [DMA](https://www.nesdev.org/wiki/DMA).
+
+### What an actual NTSC frame can cost
+
+The arithmetic above is conditional on dot counts.
+[`R1Cadence.step`](../crates/lift/proofs/R1Cadence.antt) instead uses
+the postcondition of `Nes::cycle`. It needs the initial NTSC beam
+and divider ranges and Reset low. It does not assume any CPU
+instruction theorem or particular DMA owner. The proof follows
+[the three PPU intervals](../crates/lift/proofs/R1Sweep.antt), the
+intervening bus operation, the possible sprite status correction
+and both wrapping counters. A CPU cycle consumes three dots, except
+that the initial divider phase may give it only two.
+
+[`R1Rates.first` and `steady`](../crates/lift/proofs/R1Rates.antt)
+apply this to `nes_run_frame_post`. The power-on frame from the
+model's initial position takes 27,395 cycles. Every subsequent
+complete frame takes 29,780 or 29,781, including stolen cycles.
+A change to rendering can alter the odd-frame skip. A status read
+can affect NMI. Neither operation buys an additional dot.
+
+[`R1Length`](../crates/lift/proofs/R1Length.antt) also covers traces
+whose pads change on every cycle. Let `n` be the number of cycles,
+including both endpoints when an interval is specified by indices.
+
+* Any interval containing two vblank changes has at least 29,781
+  cycles. The changes are at least 29,780 cycles apart.
+* Between completed frame boundaries, `k` more complete frames
+  obey `89341 k − 2 ≤ 3 n ≤ 89342 k + 2`. Only the residual dots
+  at the two endpoints cost slack, even over long intervals.
+* From power-on to a win at zero-based frame index `k`,
+  `82183 + 89341 k ≤ 3 n ≤ 82186 + 89342 k`. The first interval
+  starts at scanline 0, dot 0.
+
+Starting at the first **cycle** with Start held is a different
+interval. [`R1Elapsed`](../crates/lift/proofs/R1Elapsed.antt)
+counts that cycle through the last cycle of the winning frame.
+For `d` billed frames the range is
+`89341 d ≤ 3 n + 89340` and `3 n ≤ 89342 d + 3`. In particular,
+the first billed frame can cost just one cycle. Only the first
+inequality can be used with a lower bound in place of an exact
+score. This conversion does not change the category's frame clock.
+
+When **both** pads are held constant on each frame, the first charged
+cycle is at the start of a frame. The shorter initial frame can still
+count. [`R1FrameCost`](../crates/lift/proofs/R1FrameCost.antt) uses the
+same endpoint argument across any free title-screen prefix. For either
+clock [`R1Rank.whole`](../crates/lift/proofs/R1Rank.antt) gives
+`89341 d ≤ 3 n + 7158` and `3 n ≤ 89342 d + 3` on a winning frame movie.
+Here `d` counts completed frames and `n` the corresponding cycles.
+The intervals for `d` and `d + 1` are disjoint when `d < 82180`. So in
+this range, fewer charged frames also implies fewer charged cycles
+among whole-frame movies. This says nothing about ties in frame count
+and gives no license to drop inputs that change within a frame.
+
+## Constructing an instruction oracle
+
+[`R1Read`](../crates/lift/proofs/R1Read.antt) proves the NROM PRG branch of
+the cartridge read even with PRG RAM present. Its `oracle` selects the
+mirrored RAM and ROM bytes, sanitizes both joypad values, and masks
+other values to bytes. `agrees` constructs `MemAgrees` from valid ROM
+and RAM without any assumption about discarded reads. For a PRG PC
+and a check independent of the memory argument, `from-rom` and `to-rom`
+reduce `SafeAt` to a single ROM decode and check. They construct a
+valid witness in the reverse direction to prevent vacuous safety.
+
+The CPU and memory contracts meet in
+[`R1Bridge.instruction`](../crates/lift/proofs/R1Bridge.antt). Given one
+`Instruction` and the same plan for tick order and pad selection, it proves
+five fields of `Effect` together. In particular the memory used for the
+register result is exactly the one used for the bus trace.
+
+1. [`R1View.view`](../crates/lift/proofs/R1View.antt) specializes
+   `cpu_data_view` on a granted CPU read. The prior state supplies the
+   addressed RAM byte, the NROM program, and, for a used controller read,
+   the low bit when exact. The weaker `bus_access_data_claim` permits write
+   data in place of a read. No value is required from a discarded I/O
+   access. The byte itself must fit in eight bits.
+2. [`R1Samples.construct`](../crates/lift/proofs/R1Samples.antt) turns
+   granted reads into a single total memory. The code bytes are in PRG
+   at PCs through `$FFFD`. Stack and zero-page pointer reads are internal.
+   A remaining data read uses its own grant, including the extra grant
+   on page crossing or RMW. Indirect JMP can read **two** volatile bytes.
+   Its two pointer addresses are proved distinct even across page wrap.
+   JSR's high operand is read after the pushes and still lies in PRG.
+3. [`R1Bus.both`](../crates/lift/proofs/R1Bus.antt) proves equality of
+   access lists, registers and grant counts for all 20 addressing modes
+   under these consumed-byte equalities. This retains dummy accesses and
+   doesn't assume their values are repeatable. The interrupt lemmas use
+   the actual vector reads. Interrupt classification and CPU execution
+   on the granted cycles still have to agree with those traces.
+
+[`R1Responses.locate`](../crates/lift/proofs/R1Responses.antt)
+indexes actual `nes_cycle_body` results by grants. The index advances
+on dummy reads and writes. A stall never consumes an index.
+[`R1Reply.returned`](../crates/lift/proofs/R1Reply.antt) obtains the
+read view of that byte after the late sprite-status refresh.
+[`R1Loaded.sources`](../crates/lift/proofs/R1Loaded.antt) recovers the
+RAM before each access from the path, the address and the sequence of
+prior writes. It uses the ROM placement of the instruction to show
+that a RAM read cannot follow a write within the instruction. The
+intermediate fetches use the very same NROM image.
+[`R1Image`](../crates/lift/proofs/R1Image.antt) follows PRG ROM through
+PPU accesses, CPU writes and mapper clocks. It keeps the board and PRG
+bytes even when CHR RAM and VRAM change.
+[`R1ImageCycle.at-bus`](../crates/lift/proofs/R1ImageCycle.antt)
+carries the result across all the cycles up to the chosen access.
+[`R1Rom`](../crates/lift/proofs/R1Rom.antt) establishes the image at
+power-on and keeps it in the domain at successive boundaries. The
+controller proof below supplies the two conditional low-bit equalities.
+[`R1Safety`](../crates/lift/proofs/R1Safety.antt) handles the actual
+read-dependent safety predicate. Both operands of absolute,X lie in
+PRG, so a single decode and safety check on the ROM is sufficient.
+The converse uses a concrete memory witness with legal controller
+bits. [`R1Filter`](../crates/lift/proofs/R1Filter.antt) turns a failed
+check into `Invalid` before consulting the CPU case, including at RESET.
+[`R1Opcode`](../crates/lift/proofs/R1Opcode.antt) recovers the official
+opcode at a **granted** Fetch. A byte supplied by DMA on a held Fetch
+can be unrelated to the opcode. The grant condition is essential.
+
+[`R1Writes`](../crates/lift/proofs/R1Writes.antt) reduces the RAM field
+to the CPU read/write operation under the actual owner plus conservation
+of RAM through the rest of the cycle. It proves the byte invariant through
+arbitrary `apply_ram_writes` traces. In particular an assertion that
+`ram_cycle_frame` holds cannot justify the result alone. That assertion
+allows a write to an unrelated address and allows all writes to be omitted.
+
+## Local timing interface for the console
+
+[`R1Timing.fields`](../crates/lift/proofs/R1Timing.antt) proves `gap` and
+`dma` for a model installing `R1Timing.timer credit`, given `Target` and
+the granted trace. It also supplies the initial timer proof. There is
+no need to assume a bound on the number of uncounted waits over a run.
+
+* [`R1Beam`](../crates/lift/proofs/R1Beam.antt) uses the current NTSC
+  `dots_to_vblank` and subtracts one if it exceeds 82,182. This reserves
+  a possible odd-frame skip in the part of a frame that can still cross
+  the pre-render line. With this adjusted distance `left`, the proved
+  span inequality is `left(before) + 89341 × ticks ≤ dots + left(after)`.
+  It adds across arbitrary sequences of ordinary steps, the skip at
+  `(261,339)`, vblank steps and register accesses preserving the beam.
+  The step disjunction must hold pointwise on reachable PPU states.
+  An unrestricted `PpuTickStepHyp` over all logical records is too strong.
+  For example, line 300 on NTSC is out of range, so the natural-number
+  subtraction in `dots_to_vblank` saturates at both dots 0 and 1.
+* [`R1Dots`](../crates/lift/proofs/R1Dots.antt) composes this with the
+  PPU's wrapping increment, the divider and the console's modular
+  subtraction. Supply one `Dots` fact per cycle and the hook's actual
+  vblank delta. An NTSC cycle starting at positive `ppu_wait` has at
+  most three PPU calls, so it cannot collapse multiple ticks into one.
+* [`R1Timer`](../crates/lift/proofs/R1Timer.antt) uses
+  `dist = floor(left / 3) + 1`, counting the cycle containing the tick.
+  At a boundary either the timer is zero or
+  `until_tick + credit + 8 ≤ dist`. In particular an active DMC flag
+  forces zero, and the flag is proved sticky. The trace fold charges
+  its length plus 514 once if there is any OAM write. If the old timer
+  is positive, a window without a tick or NMI and with DMC still silent
+  must pay its elapsed time and new reserve from that charge and the
+  old reserve. RESET starts at zero and needs no such payment.
+* A sufficient condition for the NMI countdown is a margin of
+  61,563 adjusted PPU dots at the end of entry. One way to get this
+  margin is a high source at most 6,986 CPU cycles earlier, using a
+  local NTSC distance of at least 27,508 at that source minus 20,000,
+  514 and 8. This distance estimate differs from the two-endpoint
+  divider estimate in the table. The proof below establishes the
+  margin directly, without assuming a global latency limit on NMI.
+
+## Connecting the component proofs
+
+[`R1Assemble.assemble`](../crates/lift/proofs/R1Assemble.antt) constructs
+all seventeen fields together. A `Device` supplies the remaining local
+facts, using the same lookup from cycle history to proposed action for
+all of them. Its `bound` theorem composes this adapter through
+`wrapped-victory`. This first interface separates the roles. The
+concrete adapter below discharges several of the fields together.
+
+| Input to `Device` | Local statement |
+|---|---|
+| `a` | Choose a joint domain, the common plan and the PPU bus hooks. The adapter installs the concrete signal, serial, OAM reserve and timer relations. |
+| `start`, `stable` | Establish the domain at power-on and preserve it on every completed action. This includes the silent-DMC implication and the RESET conditions. |
+| `access` | Exhibit the actual pre-bus RAM and `OnBus` using the current owner and pins while the plan is accepted. A CPU read or write and a DMA cycle have different cases. |
+| `prefix` | A grant before retirement changes only the stack page or writes the old value back to internal RAM. Reads impose no condition. |
+| `cpu` | Classify the current block as in [`R1Record.Case`](../crates/lift/proofs/R1Record.antt). For a normal instruction, supply the CPU bus result and read sources. For RESET or interrupt entry, identify the vector actually fetched. For `Invalid`, give a failing decode or check on a sanitized memory. |
+| `lines` | Give the chronological signal events and poll described below, or the service-entry facts. |
+| `port`, `sample` | Match the serial operations and select the controller pair used for this action. |
+| `timing` | Supply the one-cycle observations and slot, entry and silence conditions in [`R1Channel.Chip`](../crates/lift/proofs/R1Channel.antt). `measured` derives the duration budget from these and the CPU trace. [`R1Window.tick-fields`](../crates/lift/proofs/R1Window.antt) sums the per-cycle inequalities, proves at most one tick for a window of at most 29,780 cycles, and shares that result with the timer proof. |
+
+[`R1Transient.interim-on`](../crates/lift/proofs/R1Transient.antt)
+derives the interim RAM condition from a strict prefix of a static-memory trace and the RAM equality
+already carried by the cycle induction. It checks all addressing modes,
+both interrupt traces and RESET. A non-final RMW write is an echo even
+at a mirror. A stack push can change only the physical stack page.
+A completed instruction can write arbitrary internal RAM.
+
+Two details matter for instantiation.
+
+* `Open` by itself permits a continuation after an unsupported fetch.
+  [`R1ExactPins`](../crates/lift/proofs/R1ExactPins.antt) uses
+  `cpu_pins_exact` to recover even unofficial write data. It also
+  handles the pushed values that appear on the data pins during the
+  suppressed writes of RESET. A read needs no equality of write data.
+  The simulation still requires a safety failure in the preceding L
+  state to reject an instruction. Exact pins alone do not establish
+  its architectural effects.
+* A program executing JSR at `$0980` with S equal to `$82` can overwrite
+  its own high operand via the mirror at `$0182`. A flat memory updated
+  at `$0182` misses that alias. `official_only` is an interface comparison
+  with the old theorem. It cannot justify the required executable
+  refinement for all official programs.
+
+## Controller and interrupt observations
+
+[`R1Ports`](../crates/lift/proofs/R1Ports.antt) relates the controller
+state through the release of the current output-enable lines. At low
+strobe the resulting shift bytes must agree. At high strobe a new latch
+will replace them. [`R1Latch`](../crates/lift/proofs/R1Latch.antt)
+handles falling strobe on either parity.
+[`R1Wire`](../crates/lift/proofs/R1Wire.antt) follows the actual held
+masks through a series of grants, possibly ending in a strobe write.
+[`R1Serial.ports`](../crates/lift/proofs/R1Serial.antt) uses a neutral
+first fetch to settle the prior mask or delayed latch. For silent DMC
+it requires this sequence, or only neutral cycles for an idle block,
+RESET or interrupt. In particular an OAM page of `$40` needs the
+console's address-conflict rule as well as an account of the stalled
+CPU address. See [DMA](https://www.nesdev.org/wiki/DMA).
+
+[`R1PortBit`](../crates/lift/proofs/R1PortBit.antt) isolates what
+a consumed read needs. While strobe is high the A bit may come from
+that cycle. At low strobe, prove the addressed port hasn't been released
+earlier in this operation. Release of the other port is allowed.
+[`R1Coverage`](../crates/lift/proofs/R1Coverage.antt) checks where
+a read consumed by the CPU can occur in each mode. A preceding
+controller read can be contiguous with it, including the dummy read
+of a non-crossing indexed operation. The only relevant earlier read
+is then the one still holding the line. A later read of that same
+port or a strobe write is excluded. [`R1ReadSlot`](../crates/lift/proofs/R1ReadSlot.antt)
+and [`R1PortRead`](../crates/lift/proofs/R1PortRead.antt) apply the
+physical shift rule to that prefix. [`R1Recent`](../crates/lift/proofs/R1Recent.antt)
+finds the corresponding sample on a high strobe.
+[`R1Buttons.buttons`](../crates/lift/proofs/R1Buttons.antt) discharges
+the two bit conditions for the CPU read oracle. When L allows arbitrary
+reads after DMC activation it imposes no exact bit condition.
+[`R1SampleCost.sampling`](../crates/lift/proofs/R1SampleCost.antt)
+proves the cost condition for a choice without Start, a current sample
+whose late tick is on that same cycle, or a forecast with no late tick.
+[`R1PadChoice.select`](../crates/lift/proofs/R1PadChoice.antt)
+uses the last granted read of each pad for A, unless the final grant is
+a strobe write and the trace contains no status read. Then it uses
+the full current or following pair according to APU parity.
+[`R1Separate`](../crates/lift/proofs/R1Separate.antt) checks all
+addressing modes, including page-crossing dummy reads, to show that
+a status read and a control or strobe write cannot both occur on the
+admitted instruction trace. [`R1Slots.mark`](../crates/lift/proofs/R1Slots.antt)
+puts a tick after a status-reading instruction and before an ordinary
+instruction otherwise. No frame-long stability of either pad is assumed.
+
+[`R1Edges`](../crates/lift/proofs/R1Edges.antt) includes an unsampled
+PPU edge, a pending or selected CPU interrupt and the transfer to step
+zero of NMI entry in the physical obligation to serve. The relation
+allows an ignored enable during PPU warmup. When only L is enabled,
+a high hardware flag requires a pending possibility in L. Serving a
+real NMI requires agreement about that enable. For a control write
+ignored at warmup, the chronological proof must in particular exclude
+an outstanding hardware edge.
+[`R1Lines`](../crates/lift/proofs/R1Lines.antt) checks the Boolean
+form of this relation and its power-on case.
+
+[`R1Order`](../crates/lift/proofs/R1Order.antt) proves two ways to
+move a tick to a boundary. Move it earlier across a prefix with no
+status reads, or later across a suffix with no control writes.
+[`R1Poll`](../crates/lift/proofs/R1Poll.antt) shows why a pending
+decision before the final grant rules out L's last-write inhibit.
+[`R1Nmi.fields`](../crates/lift/proofs/R1Nmi.antt) uses these results
+to prove permission to take an interrupt and restoration of the line
+relation. [`R1Platform.history`](../crates/lift/proofs/R1Platform.antt)
+assembles the order of PPU events and CPU decisions from individual
+samples and the last CPU decision. Read suppression at the vblank
+boundary cannot be inferred from the tick count alone.
+
+## Component contracts for the duration bound
+
+[`R1Record.Case`](../crates/lift/proofs/R1Record.antt) uses the CPU
+oracle results `exec_instr_bus`, `exec_reset_bus`, `exec_nmi_bus` and
+`exec_irq_bus`. The CPU proofs in `GrantedProofs` supply their
+counterparts on lists of granted cycles. To apply them to a real window
+one must still identify that list and the read bytes, show its initial
+core, and show when the operation finishes. A pending interrupt or
+sampling delay can matter even when an architectural register does not
+change.
+
+[`R1DotStep`](../crates/lift/proofs/R1DotStep.antt) consumes the public
+`ppu_tick_step` postcondition. Each dot on NTSC gives a beam step and
+the corresponding modular counter update. `Calls` allows intervening
+register accesses that preserve the beam and vblank count.
+[`R1Span`](../crates/lift/proofs/R1Span.antt) counts the actual
+`run_ppu_loop_spec` calls. [`R1Sweep`](../crates/lift/proofs/R1Sweep.antt)
+joins the three slices through the bus access and status refresh.
+[`R1Divider`](../crates/lift/proofs/R1Divider.antt) derives the next
+positive divider phase, call count and modular delta for `R1Dots.beat`,
+including a skipped dot. The pointwise PPU contracts need only apply
+to valid scanlines and dots. Their range is carried through the loops.
+[`R1Reg.rules`](../crates/lift/proofs/R1Reg.antt) supplies those contracts
+from the PPU's exported proofs.
+
+[`R1Oam`](../crates/lift/proofs/R1Oam.antt) gives an explicit reserve.
+With the DMC scheduler silent, an outstanding OAM request starts with
+514 units. While active let `n = 256 − oam_offset`. A GET has `2n`
+units, a PUT with the byte in hand has `2n − 1`, and a PUT still needing
+the byte has `2n + 1`. Completion clears the reserve. `progress` checks
+the arbitration step, parity flip and OAM read latch. A CPU grant
+retains the reserve before its write. Each stolen cycle spends at least
+one unit. An alignment that needs one fewer cycle can discard a unit.
+
+[`R1GrantShape`](../crates/lift/proofs/R1GrantShape.antt) proves at most
+eight grants in the selected trace. After any write to `$4014` only
+writes remain. A read-modify-write can replace the request with another
+write, but cannot service a transfer in between. This last fact needs
+RDY to hold a read across stalls. [`R1Charges`](../crates/lift/proofs/R1Charges.antt)
+names that requirement `Block` and proves two inequalities, where `n` is
+the physical duration, `g` the number of CPU grants, and `x,z` the old
+and new reserve.
+
+```text
+n ≤ g + x
+n + z ≤ g + x + (514 if the trace writes $4014, else 0)
+```
+
+[`R1Arbitration.path`](../crates/lift/proofs/R1Arbitration.antt)
+builds this trace by induction on an open operation and its final cycle.
+Each stall must preserve whether the CPU is at a boundary and must leave
+a read on the pins. An instruction starting with a pending OAM transfer
+thus takes at most 522 cycles while the DMC scheduler stays silent.
+[`R1Prepay.budget`](../crates/lift/proofs/R1Prepay.antt) uses these
+inequalities to build `Budget`. Its `TimerReady`
+requires `until_tick = 0` on RESET and on uncharged IRQ entry. An
+adapter excluding IRQ entry can discharge the latter by contradiction.
+
+### Active sample DMA
+
+The other branch needs a bound even if the DMC and OAM requests overlap.
+[`R1Channel.timing`](../crates/lift/proofs/R1Channel.antt) proves it
+without assuming a sample rate, a minimum request interval, or a bound
+on the number of requests. The calculation uses two facts.
+
+* Without OAM service the phase of a DMC transfer has at most four
+  steps left. Charge four more units if the output shifter could roll
+  over before it finishes. An immediate replacement request requires
+  a rollover to eight bits. [`R1Dmc`](../crates/lift/proofs/R1Dmc.antt)
+  checks the shifter, timer and byte supply. [`R1Reload`](../crates/lift/proofs/R1Reload.antt)
+  checks the effects of reload, abort and empty-buffer scheduling.
+* During OAM service use three units per remaining OAM cycle, eight
+  units for a possible DMC suffix and up to four units for a stolen
+  GET. A DMC read can delay OAM by one cycle. The four-unit allowance
+  pays for that increase and the current cycle. The preceding stages
+  accumulate the allowance while continuing OAM service.
+
+[`R1Trigger`](../crates/lift/proofs/R1Trigger.antt),
+[`R1Contention`](../crates/lift/proofs/R1Contention.antt) and
+[`R1Arbiter`](../crates/lift/proofs/R1Arbiter.antt) apply the argument
+to the seven phases of `dma_step`. The potential is at most 1,558 and
+each stall spends at least one. Even allowing a complete refill on
+every grant, [`R1Stalls.duration`](../crates/lift/proofs/R1Stalls.antt)
+gives `1,558 + 8 × (1,558 + 1) = 14,030` CPU cycles, less than the
+NTSC frame gap. This is a conservative proof bound on the model.
+
+[`R1Latency.span`](../crates/lift/proofs/R1Latency.antt) gives the
+stronger bound used at interrupt entry. While OAM has work left, a
+grant cannot refill the entire rank unless it triggers another transfer.
+The first `$4014` write begins a suffix of consecutive writes. No
+stalls can interrupt that suffix, even for the two writes of an RMW.
+Each earlier grant needs at most 16 extra units. With the grant itself this costs at most `8 × 17`
+beyond the initial rank. A completed window therefore lasts at most
+1,694 cycles. A window without grants subtracts its entire length from
+the rank. Repeated stalls cannot each start a new 1,694-cycle wait.
+
+[`R1Age`](../crates/lift/proofs/R1Age.antt) maintains a quantitative
+invariant when an NMI is owed. There must be at least three dots per
+unit of outstanding DMA rank and 72,000 more dots before the next
+tick, or 66,000 more if service has been selected. A tick or a high
+vblank flag refreshes the bound using the beam position. With neither,
+[`R1AgePoll`](../crates/lift/proofs/R1AgePoll.antt) needs a local CPU
+fact. If an ordinary instruction starts and ends with an edge owed,
+it must advance from no selection to selection. Idle cycles preserve
+the decision while spending the DMA rank. At NMI entry the inequality
+leaves at least `66000 − 3 × 136 = 65592` dots after the operation.
+No tick can occur during that entry and the 61,563-dot condition
+follows. The proof places no bound on the duration of the handler.
+
+[`R1Hook`](../crates/lift/proofs/R1Hook.antt) projects the actual
+`nes_cycle_body` calls, including the OAM offset, transfer and parity
+equations. On stalls [`R1Ready`](../crates/lift/proofs/R1Ready.antt)
+uses `cpu_clock_rdy_refines` and the pinned read to keep the same
+CPU core. [`R1After`](../crates/lift/proofs/R1After.antt) and
+[`R1Tail`](../crates/lift/proofs/R1Tail.antt) account for the APU
+timer and the actual request scheduling. [`R1NoLoad`](../crates/lift/proofs/R1NoLoad.antt)
+restores the physical silence invariant if the updated DMC bit is
+clear. For the stronger interior property, [`R1Echo`](../crates/lift/proofs/R1Echo.antt)
+needs evidence that any earlier write to `$4015` was the echoed
+status read of an RMW. [`R1Half`](../crates/lift/proofs/R1Half.antt)
+builds that evidence and the RAM observation from the same strict
+prefix condition. It locates the earlier granted read of that address,
+with any intervening stalls. [`R1EchoShape`](../crates/lift/proofs/R1EchoShape.antt)
+checks the possible shapes of the complete oracle trace in each mode.
+The echoed status read cannot set bit 4 while silent. A final grant
+may still enable DMC.
+
+## From a lower bound to exact optimality
+
+[`R1Movie`](../crates/lift/proofs/R1Movie.antt) proves the inclusive
+clock on a wrapped trace. A prefix without Start costs zero. Otherwise
+`Begins` records the first cycle with Start held on either port, using
+the number of ticks **before** that cycle as the start frame. If the
+price is positive, it equals the index of the last completed frame
+minus the start index plus one. This includes Start on the very cycle
+that ends a frame. [`R1First`](../crates/lift/proofs/R1First.antt)
+trims a successful replay to its earliest victorious frame end without
+increasing that price.
+
+[`R1Optimal.optimal`](../crates/lift/proofs/R1Optimal.antt) takes a
+family of starting configurations, a `Device` and a launch proof for
+each, one `GameBoundSafe` certificate at price `d`, and a single
+physical winning replay of price at most `d`. It concludes `Exact`.
+Every winning replay in that family costs at least `d`, and one reaches
+its first victory at exactly `d`. A replay with no Start is included,
+even for `d = 0`. The no-earlier-victory assertion is transferred to
+the specification so it cannot depend on a particular choice of the
+wrapped counters.
+
+[`R1Power`](../crates/lift/proofs/R1Power.antt) constructs one such
+family for a fixed parsed NTSC NROM image. It permits PRG RAM and
+keeps CPU RAM filled with zero. `Choice` includes the power-on record,
+the initial DMA parity and both bus bytes. `admitted` proves the
+launch predicate for this mathematical constructor.
+[`R1Startup.ready`](../crates/lift/proofs/R1Startup.antt) obtains it
+from the `Nes::power_on` success contract given the settings, the
+full CPU reset state, the board and ROM identity, and cartridge byte
+ranges. [`R1Cartridge.launch`](../crates/lift/proofs/R1Cartridge.antt)
+derives the cartridge facts from a zero-filled mapper-zero construction
+with the optional trainer copied into PRG RAM. Its lengths are arbitrary.
+[`R1Parsed`](../crates/lift/proofs/R1Parsed.antt) starts one step
+earlier at the [image parser](../crates/cart/src/ines.rt).
+Given an actual list of bytes and a successful parse, `Layout`
+identifies the exact PRG, CHR and optional trainer slices. In
+particular the PRG starts after the 16-byte header and any trainer.
+`admitted` obtains the nonempty PRG and all three byte bounds from
+the image, leaving the NTSC region and power settings explicit.
+
+The status flags alone do not imply RESET step zero. Connecting both
+constructors to the returned console and covering the desired launch
+choices are separate obligations. Neither an attaining movie nor a lower-bound
+certificate for the full game is supplied by these theorems.
+
+## What still has to hold on the console
+
+The high-level entry point is
+[`R1Conclusion.checked`](../crates/lift/proofs/R1Conclusion.antt).
+Take a nonempty program, an actual typed certificate `c`, the bound
+`d` returned by [`check_certificate`](../crates/lift/src/cert.rt)
+and a console satisfying `IsNromPowerOn'`. Three conditions matter.
+
+1. [`Clause`](../crates/lift/proofs/R1Goals.antt) is the first
+   conjunct of that checker's success guarantee. It fixes the PRG, goal,
+   clock and bound. It does not require a separate claim of DMC silence.
+   `R1Conclusion.accepted` derives it from `CertAccepted` too. A success
+   message from a file reader needs its own link from the bytes to this
+   **same** certificate. A bound for unspecified goals would be useless.
+   [`R1Post.Check`](../crates/lift/proofs/R1Post.antt) spells out the
+   entire postcondition of the typed checker, including its conditional
+   DMC claim. `Accepted` requires that postcondition at `Ok d`, checks
+   the clock against the requested one and applies the goal test below.
+2. [`covers`](../crates/lift/proofs/R1GoalCover.antt) checks that victory
+   implies every masked comparison in `c.goals`. The checked goal may be
+   easier to meet. A stricter goal could miss the fastest win. For other
+   games [`R1Checked.console`](../crates/lift/proofs/R1Checked.antt)
+   handles a list of comparisons on CPU RAM outside the stack. This
+   limitation is needed for observations in the middle of an instruction.
+3. [`Chips`](../crates/lift/proofs/R1Components.antt) is one record of
+   hardware properties shared by **all** programs and launch choices.
+   Its fields appear below. No field supposes a bound or the existence
+   of a lifted trajectory. The conclusion is conditional on this record.
+
+The price of a victory is measured on the cycle that closes its frame.
+[`R1PriceAt`](../crates/lift/proofs/R1PriceAt.antt) uses the strict
+inequality in `CloseProjection`. L may need the final instruction's RAM
+write but need never include the tick closing that frame.
+
+| Clock in the certificate | Price used in `Bound` | Completed-frame consequence of threshold `d` |
+|---|---|---|
+| `wait_for_start = false` | Number of vblank changes **before** the closing cycle, the zero-based frame index | At least `d + 1` completed frames from power-on. A threshold of 26 would exclude victories at indices 0 through 25. |
+| `wait_for_start = true` | Number of frames from first Start through victory, inclusive. Zero if Start has never been held. | At least `d` billed frames. Start on the last cycle counts. There is no extra frame. |
+
+The example illustrates the implication. Instantiating it for the game
+still requires all three conditions. [`R1Minimum.optimal`](../crates/lift/proofs/R1Minimum.antt)
+and `R1Conclusion.exact` combine the matching lower bound with one
+winning trace of price at most `d`. They give a prefix of that very
+trace whose **first** victory has price `d`, and a universal lower bound
+for every winning trace over the specified launch family. A witness must
+supply actual console step postconditions. A trace satisfying a loose
+specification alone could give a spurious upper bound.
+
+### Component obligations
+
+| Field | Meaning |
+|---|---|
+| `law` | The CPU function follows `live_step_official` when Reset is low and the previous reset bit is clear. A low Reset leaves that bit clear. |
+| `unique` | The public CPU postcondition selects that function under [`R1Admit.Safe`](../crates/lift/proofs/R1Admit.antt). Only a **granted** Fetch must decode. |
+| `phase`, `tags` | An Exec clock either stays in Exec or returns to Fetch, preserving the recorded addressing mode and operation. |
+| `library` | The CPU oracle runs yield [`courses`](../crates/lift/proofs/R1Course.antt) from the real boundary core. [RESET and NMI](../crates/lift/proofs/R1Vectors.antt) take seven grants. [`R1Canonical`](../crates/lift/proofs/R1Canonical.antt) and [`R1Rebase`](../crates/lift/proofs/R1Rebase.antt) reduce ordinary instructions to the CPU oracle theorem, absence of an early Fetch, and one-step congruence for stale sequencer fields. |
+| `cpu`, `bus` | [`R1Widths`](../crates/lift/proofs/R1Widths.antt) needs predicates closed by individual chip and bus calls that justify the widths of registers and data. An arbitrary mathematical natural is not necessarily a byte. |
+
+[`R1Ppu.warm`](../crates/lift/proofs/R1Ppu.antt) now supplies the
+warm-up facts directly from the PPU crate. A dot cannot start warm-up,
+and register reads and writes preserve its status.
+
+### From components to execution
+
+[`R1Following.walk`](../crates/lift/proofs/R1Following.antt) follows
+a CPU oracle through the actual grants. A held read may sample the
+lines but consumes no oracle slot. At each grant before the last,
+[`R1Shadow`](../crates/lift/proofs/R1Shadow.antt) obtains equality of
+the entire CPU core. At retirement a poll can dispatch straight into
+an interrupt. The proof compares the boundary bit and the architectural
+registers there. [`R1Witness`](../crates/lift/proofs/R1Witness.antt)
+handles both strict prefixes and retirement. DMA need never release the
+CPU for this argument to apply to a finite movie.
+
+[`R1IGuard`](../crates/lift/proofs/R1IGuard.antt) handles the delayed
+poll of the I flag. An admitted Fetch has I set. In modes that can
+change P on the last clock, the earlier clocks leave P alone. In modes
+that can update it earlier, the last clock leaves P alone. In particular
+RTI can poll with the restored I clear. A resulting IRQ then still has
+I clear at the next boundary, which the certificate's safety test must
+exclude if the bound has yet to be reached. A taken branch can reuse
+the decision made at step one. This is why checking just the output P
+or just the final IRQ line would be insufficient.
+
+[`R1Unified.inputs`](../crates/lift/proofs/R1Unified.antt) supplies
+the following lower-level interface from these arguments. The older
+[`R1Real.real`](../crates/lift/proofs/R1Real.antt) uses that interface
+directly. Its conclusion
+[`BoundOnCalls`](../crates/lift/proofs/R1Sublevel.antt) quantifies over
+traces of the public `nes_cycle_post` relation. Each input is a pair
+of legal controller bytes with reset released. It tests the goal on
+every final cycle that changes the vblank count. The two settings of
+`wait` select power-on time or inclusive Start time. A goal must be
+unchanged by writes confined to stack RAM.
+
+The trace carries no assumption about a future win or the instructions
+that a run will execute. [`R1Sublevel`](../crates/lift/proofs/R1Sublevel.antt)
+first supposes a cheaper win. Every prefix through its last input is then
+still below the threshold, even if Start first occurs on the winning
+cycle. The certificate supplies the safety check at each aligned state.
+This makes it possible to apply the CPU contract **only at safe windows**.
+The modulus in the counter update does not change which input was the
+last of a frame.
+
+[`R1Real.agreed`](../crates/lift/proofs/R1Real.antt) uses the pointwise
+console postcondition to recover the CPU pins, write flag and clock
+argument. Absolute counters cannot steer those arguments. The extra
+condition `Unique` says that `CpuClockOf` selects the result of the
+specified clock on such calls. [`R1Admit.unique`](../crates/lift/proofs/R1Admit.antt)
+reduces this to a CPU function law on active official opcodes and a
+CPU phase invariant. The byte during a stalled fetch can be arbitrary.
+On a grant [`R1Opcode`](../crates/lift/proofs/R1Opcode.antt) obtains the
+opcode from the checked address and the real PRG. A conditional CPU
+postcondition by itself does not imply uniqueness.
+
+[`R1Platform.Inputs`](../crates/lift/proofs/R1Platform.antt) describes the
+local properties needed at this lower level. `well` is a predicate on the hardware
+alone. It must hold at power-on and at the next boundary. The adapter
+installs the extra RESET restrictions and checks the phase, DMA, beam
+and line relations separately. The local obligations are as follows.
+
+* `Signals` supplies an official execution phase, byte ranges and the
+  RDY response on held reads. [`R1Arguments`](../crates/lift/proofs/R1Arguments.antt)
+  recovers the CPU call on each cycle. [`R1Drives`](../crates/lift/proofs/R1Drives.antt)
+  shows that a granted write drives its own value, so an oracle
+  returning the bus value on that slot agrees with the CPU.
+* `Running` supplies the trace and final registers at a retiring
+  grant. `Interior` deals separately with the effects already visible
+  before retirement. [`R1Forward`](../crates/lift/proofs/R1Forward.antt)
+  gives the ordered calls with no earlier retirement.
+  [`R1Prefix`](../crates/lift/proofs/R1Prefix.antt) derives the interior
+  requirement when every open trace is a strict prefix of its oracle
+  trace. A result only about completed operations would miss a goal
+  reached mid-instruction.
+* `Samples` rules out a pending edge during warmup and identifies
+  what the CPU samples. [`R1LineCycle`](../crates/lift/proofs/R1LineCycle.antt)
+  and [`R1Chrono`](../crates/lift/proofs/R1Chrono.antt) put the physical
+  line changes, controller and status accesses and CPU samples in
+  chronological order. `CpuEnd` and `Poll` cover the last decision,
+  service and the progress of an earlier pending interrupt. A grant
+  must not return the CPU to RESET.
+
+An accepted certificate for L becomes a bound on console calls only
+after the corresponding launch and component obligations are met.
+
+## Using a movie with one input per frame
+
+To compare a frame movie with a lower bound over **cycle** inputs,
+expand just that movie. Keep all the inputs in the lower bound.
+[`R1FrameBound.console`](../crates/lift/proofs/R1FrameBound.antt)
+uses the first winning frame and checks the two conventions in the
+table above. The witness hypothesis
+[`Host`](../crates/lift/proofs/R1LagTrace.antt) has one
+[`nes_run_frame_post`](../crates/nes/specs/NesCycle.antt) for
+each call. Its input list ends at the first winning frame. The output
+buffer at each call is arbitrary. The next call starts with the
+returned console, clearing only `ports.polled` for lag accounting,
+as `ratnes run` does. Every command supplies two legal pad bytes and
+keeps Reset low. There is no intervening power command.
+
+* [`LagBus`](../crates/lift/proofs/R1LagBus.antt),
+  [`LagCycle`](../crates/lift/proofs/R1LagCycle.antt) and
+  [`LagPost`](../crates/lift/proofs/R1LagPost.antt) transfer those
+  calls to a continuous trace. Clearing the polled flag does not
+  change the shift register, the data read by the CPU or the lines.
+  The supplied output buffer may change the output stream. The
+  terminal console agrees up to the lag flag.
+* [`FrameWalk`](../crates/lift/proofs/R1FrameWalk.antt) and
+  [`FrameTrace`](../crates/lift/proofs/R1FrameTrace.antt)
+  expand each command by the **actual** number of CPU cycles in
+  that call. No earlier cycle changed the vblank count. Applying
+  the same Start input throughout a frame bills that frame at most
+  once. The result [`Won`](../crates/lift/proofs/R1FrameEnd.antt)
+  retains the expanded inputs, evidence of every cycle, the first
+  victory and the exact score.
+* `Optimal.lower` quantifies over every launch in
+  `IsNromPowerOn'` for that PRG and every legal cycle input trace.
+  `Optimal.same` supplies a movie of that price on the specific
+  witnessed launch for **any** initial output buffer.
+
+These are logical implications from call receipts. Host parsing,
+detecting a victory in a particular movie file and obtaining those
+receipts are separate obligations. A terminal RAM dump alone is
+insufficient.
+
+A second issue arises if one searches for an upper bound by solving
+the logical relation without running the emulator. A weak postcondition
+can permit *more* than the actual CPU would do. This is conservative
+for a lower bound but can suggest a spurious win.
+[`R1FrameBound.unique`](../crates/lift/proofs/R1FrameBound.antt)
+adds [`Guarded`](../crates/lift/proofs/R1Sure.antt) on the proposed
+witness itself. Each pre-clock state, byte and line vector must meet
+`R1Admit.Safe`, including on the final cycle. Under this sufficient
+test, **every** trace of the public postconditions from that starting
+point with those cycle inputs agrees on the state before the final
+cycle, the final state and output, and the absence of an earlier
+victory. The compared trace does not have to pass the test separately.
+The lower bound still covers all the allowed inputs.
+
+[`R1Watched.exact`](../crates/lift/proofs/R1Watched.antt) reduces
+that extra witness test to [`Watch`](../crates/lift/proofs/R1Watch.antt)
+on successive pairs of states. If the old CPU is in Fetch, use
+`dma_step` with the old DMA state, read direction and old APU parity.
+If it grants that read to the CPU, the new `internal_bus` must be a byte
+and an official opcode. [`R1FetchData`](../crates/lift/proofs/R1FetchData.antt)
+identifies that byte even after the late sprite status correction.
+The rule puts no opcode restriction on bytes fetched by the DMA unit.
+The mode and reset guards are propagated from power-on. This proof
+does not itself log the cycles of a particular run.
+
+[`R1FrameBound.inclusive`](../crates/lift/proofs/R1FrameBound.antt)
+also gives a direct reading in frame units. Write the movie as a
+Start-free prefix, one frame holding Start and a suffix of `g` more
+frames ending in the first win. For a Start-clock certificate of
+threshold `d` the conclusion is `d ≤ 1 + g`. By `no-start` a winning
+movie with no press at all forces `d = 0`.
+
+### Replaying whole frames
+
+[`R1Replay.verified`](../crates/lift/proofs/R1Replay.antt) uses
+the fetched-byte check directly on the original frame receipts.
+It combines `Optimal` with a guarantee about **every** replay at
+the same launch and with the same list of frame commands. The replay
+may have a different initial output buffer at each call. The only
+change to the console between calls is the same clearing of the lag
+bit. The second run need not already be known to win or to pass
+the monitor.
+
+[`R1Matched.frame`](../crates/lift/proofs/R1Matched.antt) proves
+that the two runs cannot disagree even about when a frame ends.
+At the first disagreement one call would both change and preserve
+the same vblank count. By induction on the movie, `Forced` fixes
+the list of pairs of the cycle count and the full console after
+each frame, **before** any clearing of the lag bit. The RAM at every
+frame end is therefore fixed, including the first win. This is a
+statement about executions satisfying the call contracts. It does
+not assert that a particular binary or file produced the witness.
+
+### Checking the witness at the threshold
+
+An accepted certificate can save work even for a replay. Suppose its
+threshold `d` is positive, the clock matches, and the candidate movie
+costs at most `d` billed frames from Start or `d + 1` completed frames
+from power-on. [`R1LastFrame.optimal`](../crates/lift/proofs/R1LastFrame.antt)
+then needs the opcode test on **only the final frame**. The other
+inputs still require frame receipts.
+
+* Before that frame the price used by the certificate is strictly less
+  than `d`. From power-on, there is at least one more frame to complete.
+  On the Start clock, every remaining frame after a press counts. The
+  price is zero while awaiting the first press. This last case explains
+  the positive threshold.
+* A failed instruction check on such a prefix would violate the
+  certificate's safety guarantee. For a granted Fetch the real bus
+  therefore supplies a byte that decodes as an official opcode.
+  [`R1CertifiedFetch`](../crates/lift/proofs/R1CertifiedFetch.antt)
+  obtains that byte from the PRG and the executable cycle's reported
+  bus. [`R1Backed`](../crates/lift/proofs/R1Backed.antt) uses it on
+  successive cycles. [`R1CertifiedFrame`](../crates/lift/proofs/R1CertifiedFrame.antt)
+  carries the result across held inputs and lag accounting.
+* At price `d` the certificate may cease checking instructions.
+  `Last` supplies the missing tests through the winning tick.
+  With this condition the conclusion fixes every frame of a replay,
+  including the number of cycles and first victory.
+
+The guard on the last frame is sufficient. For an upper bound based
+on a real invocation, `R1FrameBound.console` already takes all the
+frame receipts directly. Determinism across *other* executions of
+the postcondition is a stronger result.

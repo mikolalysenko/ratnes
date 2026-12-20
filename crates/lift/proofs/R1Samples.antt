@@ -1,0 +1,254 @@
+-- Construct the static memory for trace_instr/exec_instr directly
+-- from the *granted* reads of an instruction with code in fixed PRG.
+-- Only selected volatile reads need to agree with joypad bit 0.
+-- https://www.nesdev.org/wiki/CPU_addressing_modes
+-- https://www.nesdev.org/wiki/Errata
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Bus use trace_instr_bus, unfixed_addr_bus
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbs, MAbx, MAby, MAcc, MBrk, MImm, MImp, MIzx, MIzy, MJmpAbs,
+    MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, Op, Regs, abs_addr, abx_addr, aby_addr, apply_rmw, is_rmw, is_store,
+    branch_page_crossed, branch_tag, izx_ptr, page_crossed, pull_s, stack_addr, store_byte, u16_of, wrap16_add,
+    zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Ops use branch_cond
+from Rattle.lift.crate.proofs.R1Bus use Feeds, carry, data-byte, dummy, high-byte
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Read use oracle
+from Rattle.lift.crate.proofs.R1View use Fits, value
+from Rattle.lift.specs.Machine use
+    LState, Pads, is_prg_addr, is_ram_addr, prg_read, ram_read
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- For at most one volatile data byte, use a constant raw memory.
+-- Indirect JMP uses two different pointer addresses, even at $xxFF.
+abbrev pub slot : Regs → Op → Mode → Mem → ℕ
+slot r op MAbs rd = 3
+slot r op MAbx rd = cond (dummy op (abs_addr (rd 1) (rd 2)) r.x) 4 3
+slot r op MAby rd = cond (dummy op (abs_addr (rd 1) (rd 2)) r.y) 4 3
+slot r op MIzx rd = 5
+slot r op MIzy rd = cond (dummy op (u16_of (rd 2) (rd 3)) r.y) 5 4
+slot _ _ _ _ = 0
+
+abbrev ptr-lo : Mem → ℕ
+ptr-lo rd = u16_of (rd 1) (rd 2)
+
+abbrev ptr-hi : Mem → ℕ
+ptr-hi rd = u16_of ((rd 1 + 1) % 256) (rd 2)
+
+pub distinct : (rd : Mem) → eqb (ptr-hi rd) (ptr-lo rd) ≡ false
+distinct rd =
+    let neq : (ptr-hi rd ≡ ptr-lo rd → ⊥) = λ eq. omega only (eq) in
+    grind only (neq)
+
+abbrev pub sample : Regs → Op → Mode → Mem → Mem
+sample r op MJmpInd rd a = cond (eqb a (ptr-lo rd)) (rd 3) (rd 4)
+sample r op mo rd _ = rd (slot r op mo rd)
+
+abbrev pub chosen : List ℕ → LState → Pads → Op → Mode → Mem → Mem
+chosen prg s p op mo rd = oracle prg s p (sample s.regs op mo rd)
+
+-- Which, if any, read requires data from the volatile part? For a
+-- store the selected data slot is a Write and needs no read premise.
+abbrev pub Uses : Regs → Op → Mode → Mem → ℕ → Type 0
+Uses r op MJmpInd rd j = (j ≡ 3) ⊎ (j ≡ 4)
+Uses r op mo rd j = j ≡ slot r op mo rd
+
+abbrev pub Seen : List BusOp → ℕ → ℕ → Type 0
+Seen trace j a = get_elem? trace j ≡ some (Read a)
+
+-- No constraint on discarded I/O. The first two facts can simply
+-- use the pre-instruction RAM and ROM, because there is no read of
+-- mutable internal RAM following a visible write except the JSR
+-- operand, which is in PRG for this theorem.
+abbrev pub Reads : List ℕ → LState → Pads → Op → Mode → Mem → Type 0
+Reads prg s p op mo rd =
+    let k : Instr = record { op = op; mode = mo } in
+    (j a : ℕ) → Seen (trace_instr_bus s.regs k rd) j a →
+    (is_ram_addr a ≡ true → rd j ≡ ram_read s.ram a)
+    × (is_prg_addr a ≡ true → rd j ≡ prg_read prg a)
+    × (Uses s.regs op mo rd j → Fits prg s p a (rd j))
+
+abbrev pub Program : Regs → Type 0
+Program r = (32768 ≤ r.pc) × (r.pc < 65534)
+
+abbrev stream : LState → Op → Mode → Mem → List BusOp
+stream s op mo rd = trace_instr_bus s.regs (record { op = op; mode = mo }) rd
+
+-- Bundle the fixed parameters once. Only the exposed read cycle and
+-- address differ between the uses of the following three facts.
+pub record Supply (s : LState) (op : Op) (mo : Mode) (rd m : Mem) : Type 0 where
+    pub ram : (j a : ℕ) → Seen (stream s op mo rd) j a → a < 8192 → rd j ≡ m a
+    pub rom : (j a : ℕ) → Seen (stream s op mo rd) j a → 32768 ≤ a → a < 65536 → rd j ≡ m a
+    pub io : (j a : ℕ) → Seen (stream s op mo rd) j a →
+        Uses s.regs op mo rd j → sample s.regs op mo rd a ≡ rd j → rd j ≡ m a
+
+pub supply : (prg : List ℕ) (s : LState) (p : Pads) (op : Op) (mo : Mode) (rd : Mem) →
+    Reads prg s p op mo rd → Supply s op mo rd (chosen prg s p op mo rd)
+supply prg s p op mo rd read = record {
+    ram = λ j a seen lt.
+        let hit : is_ram_addr a ≡ true = grind only (lt) in
+        (read j a seen).0 hit ∙ (rw hit refl);
+    rom = λ j a seen lo hi.
+        let skip : is_ram_addr a ≡ false = grind only (lo) in
+        let hit : is_prg_addr a ≡ true = grind only (lo, hi) in
+        (read j a seen).1 hit ∙ (rw (skip, hit) refl);
+    io = λ j a seen use-slot raw.
+        value prg s p (sample s.regs op mo rd) a (rd j) ((read j a seen).2 use-slot) raw;
+}
+
+abbrev pc1 : LState → ℕ
+pc1 s = wrap16_add s.regs.pc 1
+
+abbrev pc2 : LState → ℕ
+pc2 s = wrap16_add s.regs.pc 2
+
+first : {s : LState} {op : Op} {mo : Mode} {rd m : Mem} →
+    Program s.regs → Supply s op mo rd m → Seen (stream s op mo rd) 1 (pc1 s) →
+    rd 1 ≡ m (pc1 s)
+first {s} bounds supply-at read =
+    supply-at.rom 1 (pc1 s) read (omega only (bounds.0, bounds.1)) omega
+
+second : {s : LState} {op : Op} {mo : Mode} {rd m : Mem} →
+    Program s.regs → Supply s op mo rd m → Seen (stream s op mo rd) 2 (pc2 s) →
+    rd 2 ≡ m (pc2 s)
+second {s} bounds supply-at read =
+    supply-at.rom 2 (pc2 s) read (omega only (bounds.0, bounds.1)) omega
+
+-- All three effective-address tails start with a read unless this
+-- really is a store. A discarded dummy is present only when selected.
+abbrev tail : Regs → Op → ℕ → ℕ → List BusOp
+tail r op a v =
+    cond (is_store op) (Write a (store_byte r op) ∷ [])
+      (cond (is_rmw op)
+        (Read a ∷ Write a v ∷ Write a (apply_rmw r op v).1 ∷ [])
+        (Read a ∷ []))
+
+head : (r : Regs) (op : Op) (a v : ℕ) →
+    is_store op ≡ false → Seen (tail r op a v) 0 a
+head r op a v neg = elim (cases-bit (is_rmw op)) [
+    inl rmw ↦ rw (neg, rmw) refl
+  | inr plain ↦ rw (neg, plain) refl
+  ]
+
+abbrev plus-dummy : Regs → Op → ℕ → ℕ → ℕ → ℕ → Bool → List BusOp
+plus-dummy r op a u x y b = cond b (Read u ∷ tail r op a y) (tail r op a x)
+
+at-index : (r : Regs) (op : Op) (a u x y : ℕ) (b : Bool) → is_store op ≡ false →
+    Seen (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2)
+         ∷ plus-dummy r op a u x y b) (cond b 4 3) a
+at-index r op a u x y true neg = head r op a y neg
+at-index r op a u x y false neg = head r op a x neg
+
+at-indirect : (r : Regs) (op : Op) (a u x y ptr : ℕ) (b : Bool) → is_store op ≡ false →
+    Seen (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+         ∷ plus-dummy r op a u x y b) (cond b 5 4) a
+at-indirect r op a u x y ptr true neg = head r op a y neg
+at-indirect r op a u x y ptr false neg = head r op a x neg
+
+rel-operand : (s : LState) (op : Op) (rd : Mem) → Seen (stream s op MRel rd) 1 (pc1 s)
+rel-operand s op rd = elim (cases-bit (branch_cond (branch_tag op) s.regs.p)) [
+    inl pos-flag ↦ elim (cases-bit (branch_page_crossed (pc2 s) (rd 1))) [
+        inl crossed ↦ rw (pos-flag, crossed) refl
+      | inr same ↦ rw (pos-flag, same) refl
+      ]
+  | inr neg ↦ rw neg refl
+  ]
+
+-- Every use of supply.io below is at a cycle which is actually a
+-- Read of the required address. Absolute indexed and (zp),Y choose
+-- the later slot on carry or RMW. Stores choose no data at all.
+pub feeds : (s : LState) (op : Op) (mo : Mode) (rd m : Mem) →
+    Program s.regs → rd 1 < 256 → Supply s op mo rd m → Feeds s.regs op mo m rd
+feeds s op MImp rd m ok byte d = tt
+feeds s op MAcc rd m ok byte d = tt
+feeds s op MImm rd m ok byte d = first ok d refl
+feeds s op MZp rd m ok byte d =
+    let x = first ok d refl in
+    let a = zp_addr (rd 1) in
+    (x, λ neg. rw (← x) (d.ram 2 a (head s.regs op a (rd 2) neg) omega))
+feeds s op MZpx rd m ok byte d =
+    let x = first ok d refl in
+    let a = zpx_addr (rd 1) s.regs.x in
+    (x, λ neg. rw (← x) (d.ram 3 a (head s.regs op a (rd 3) neg) omega))
+feeds s op MZpy rd m ok byte d =
+    let x = first ok d refl in
+    let a = zpy_addr (rd 1) s.regs.y in
+    (x, λ neg. rw (← x) (d.ram 3 a (head s.regs op a (rd 3) neg) omega))
+feeds s op MAbs rd m ok byte d =
+    let x = first ok d refl in
+    let y = second ok d refl in
+    let a = abs_addr (rd 1) (rd 2) in
+    (x, y, λ neg. rw (← x, ← y) (d.io 3 a (head s.regs op a (rd 3) neg) refl refl))
+feeds s op MAbx rd m ok byte d =
+    let x = first ok d refl in
+    let y = second ok d refl in
+    let base = abs_addr (rd 1) (rd 2) in
+    let i = s.regs.x in
+    let a = abx_addr (rd 1) (rd 2) i in
+    let read = at-index s.regs op a (unfixed_addr_bus base i) (rd 3) (rd 4) (dummy op base i) in
+    (x, y, λ neg. rw (← x, ← y) (d.io (slot s.regs op MAbx rd) a (read neg) refl refl))
+feeds s op MAby rd m ok byte d =
+    let x = first ok d refl in
+    let y = second ok d refl in
+    let base = abs_addr (rd 1) (rd 2) in
+    let i = s.regs.y in
+    let a = aby_addr (rd 1) (rd 2) i in
+    let read = at-index s.regs op a (unfixed_addr_bus base i) (rd 3) (rd 4) (dummy op base i) in
+    (x, y, λ neg. rw (← x, ← y) (d.io (slot s.regs op MAby rd) a (read neg) refl refl))
+feeds s op MIzx rd m ok byte d =
+    let x = first ok d refl in
+    let ptr = izx_ptr (rd 1) s.regs.x in
+    let lo = d.ram 3 ptr refl omega in
+    let hi = d.ram 4 ((ptr + 1) % 256) refl omega in
+    let a = u16_of (rd 3) (rd 4) in
+    (x, rw (← x) lo, rw (← x) hi, λ neg. rw (← x, ← lo, ← hi)
+        (d.io 5 a (head s.regs op a (rd 5) neg) refl refl))
+feeds s op MIzy rd m ok byte d =
+    let x = first ok d refl in
+    let wrap : rd 1 % 256 ≡ rd 1 = omega only (byte) in
+    let lo = d.ram 2 (rd 1) refl (omega only (byte)) ∙ ap m (sym wrap) in
+    let hi = d.ram 3 ((rd 1 + 1) % 256) refl omega in
+    let i = s.regs.y in
+    let base = u16_of (rd 2) (rd 3) in
+    let a = u16_of ((rd 2 + i) % 256) ((rd 3 + cond (page_crossed base i) 1 0) % 256) in
+    let read = at-indirect s.regs op a (unfixed_addr_bus base i) (rd 4) (rd 5) (rd 1) (dummy op base i) in
+    (x, rw (← x) lo, rw (← x) hi, λ neg. rw (← x, ← lo, ← hi)
+        (d.io (slot s.regs op MIzy rd) a (read neg) refl refl ∙ ap m (carry (rd 2) (rd 3) i)))
+feeds s op MRel rd m ok byte d = first ok d (rel-operand s op rd)
+feeds s op MJmpAbs rd m ok byte d = (first ok d refl, second ok d refl)
+feeds s op MJmpInd rd m ok byte d =
+    let x = first ok d refl in
+    let y = second ok d refl in
+    let hit : eqb (ptr-lo rd) (ptr-lo rd) ≡ true = grind_qf in
+    (x, y,
+     rw (← x, ← y) (d.io 3 (ptr-lo rd) refl (inl refl) (rw hit refl)),
+     rw (← x, ← y) (d.io 4 (ptr-hi rd) refl (inr refl) (rw (distinct rd) refl)))
+feeds s op MJsr rd m ok byte d =
+    let upper = d.rom 5 (pc2 s) refl (omega only (ok.0, ok.1)) omega in
+    (first ok d refl, upper ∙ sym (high-byte s.regs m ok.0 ok.1))
+feeds s op MRts rd m ok byte d =
+    let sp = pull_s s.regs.s in
+    (d.ram 3 (stack_addr sp) refl omega,
+     d.ram 4 (stack_addr (pull_s sp)) refl omega)
+feeds s op MRti rd m ok byte d =
+    let sp = pull_s s.regs.s in
+    (d.ram 3 (stack_addr sp) refl omega,
+     d.ram 4 (stack_addr (pull_s sp)) refl omega,
+     d.ram 5 (stack_addr (pull_s (pull_s sp))) refl omega)
+feeds s op MPush rd m ok byte d = tt
+feeds s op MPull rd m ok byte d = d.ram 3 (stack_addr (pull_s s.regs.s)) refl omega
+feeds s op MBrk rd m ok byte d = (d.rom 5 65534 refl omega omega, d.rom 6 65535 refl omega omega)
+
+pub construct : (prg : List ℕ) (s : LState) (p : Pads) (k : Instr) (rd : Mem) →
+    Program s.regs → rd 1 < 256 → Reads prg s p k.op k.mode rd →
+    Feeds s.regs k.op k.mode (chosen prg s p k.op k.mode rd) rd
+construct prg s p k rd ok byte read =
+    feeds s k.op k.mode rd (chosen prg s p k.op k.mode rd)
+        ok byte (supply prg s p k.op k.mode rd read)

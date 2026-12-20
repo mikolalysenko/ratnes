@@ -1,0 +1,98 @@
+-- Tighter than the duration bound needed for frame separation.
+-- A grant other than $4014 can refill the DMC part of the reserve.
+-- It cannot replace all remaining OAM time. Even active DMC plus
+-- OAM therefore leaves a long margin between NMI and the next tick.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.lift.crate.proofs.R1Arbitration use Estimate, Pay, paid, pins
+from Rattle.lift.crate.proofs.R1Block use served
+from Rattle.lift.crate.proofs.R1Channel use Cycle, reduce, result
+from Rattle.lift.crate.proofs.R1Charges use Final, starts, time
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Dmc use bounded
+from Rattle.lift.crate.proofs.R1GrantShape use shape
+from Rattle.lift.crate.proofs.R1Oam use credit, left, next as future
+from Rattle.lift.crate.proofs.R1Priority use bound, fuel, meter, small, weight
+from Rattle.lift.crate.proofs.R1Trigger use prior
+from Rattle.lift.specs.R1 use
+    Beat, Complete, LegalInput, Model, Open, Point, Window, cpu_trace, final,
+    log, next, ops, owner, plan, writing
+from Rattle.nes.specs.Dma use dma_advance_dmc_trigger, dma_step
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner, dma-Dma as Dma, dma-DmcPhase as Phase
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, length, not, true, ◌∷◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+band : (n : ℕ) (active : Bool) (p : Phase) (get : Bool) (bits : ℕ) →
+    (3 * n ≤ meter n active p get bits) × (meter n active p get bits ≤ 3 * n + 16)
+band n true p g b = (omega, omega only (small p g))
+band n false p g b = elim (cases-bit (eqb n 0)) [
+    inl empty ↦ rw empty (omega, omega only (bounded p g b))
+  | inr busy ↦ rw busy (omega, omega only (bounded p g b))
+  ]
+
+range : (d : Dma) (g : Bool) (b : ℕ) →
+    (3 * left d g ≤ fuel d g b) × (fuel d g b ≤ 3 * left d g + 16)
+range d g b = band (left d g) d.oam_active d.dmc_phase g b
+
+byte : (d : Dma) (o : Owner) (v : ℕ) (g : Bool) →
+    o ≡ Owner.Cpu → future (d, o) g v ≡ left d (not g)
+byte d o v g cpu = rw cpu refl
+
+pub refill : (a z : Nes) → Cycle a z → owner a ≡ Owner.Cpu →
+    starts (pins a) ≡ false → weight z ≤ weight a + 16
+refill a z info cpu off =
+    let g = a.apu.odd_cycle in
+    let b = a.apu.dmc.bits_remaining in
+    let d = dma_advance_dmc_trigger a.dma g in
+    let r = result a in
+    let before = (prior a.dma g b).1 in
+    let same : credit z ≡ left d g =
+        info.finish (λ _. off) ∙ byte r.0 r.1 info.byte g cpu
+        ∙ (served a.dma (writing (pins a)) g cpu).1 in
+    let lower = (range d g b).0 in
+    let upper = (range z.dma z.apu.odd_cycle z.apu.dmc.bits_remaining).1 in
+    omega only (before, same, lower, upper)
+
+abbrev pub allowance : Estimate
+allowance a ys = weight a + 16 * length ys
+
+pub pay : (a z : Nes) → Cycle a z → Pay allowance a z
+pay a z info = record {
+    grant = λ cpu ys off. omega only (refill a z info cpu off);
+    stall = λ halt ys. omega only (reduce a z info halt);
+    holds = info.holds
+}
+
+abbrev pub Every : CycleHooks → Point → Type 0
+Every h a = (xs : List Beat) (b : Point) (i : Input) →
+    Open h a xs b → LegalInput i → Cycle b.n (next h b i).n
+
+pub span : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) → Every h w.origin → Complete w →
+    ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind →
+    (length (log w) ≤ weight w.origin.n + 136) × (length (log w) ≤ 1694)
+span {h} w chip complete bus =
+    let trace = paid allowance w (λ xs b i prev ok.
+        pay b.n (next h b i).n (chip xs b i prev ok)) complete.1 in
+    let size = shape w.old.regs (plan w) (plan w).kind in
+    let short = (time trace (subst Final (sym bus) size.0)).0 in
+    let local : length (log w) ≤ weight w.origin.n + 136 =
+        omega only (short, ap length bus, size.1) in
+    (local, omega only (local, bound w.origin.n))
+
+-- Even an arbitrarily long chain of idle windows cannot keep
+-- the CPU waiting on RDY after exhausting the original rank.
+pub waiting : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) → Every h w.origin → Complete w →
+    ops (log w) ≡ [] → length (log w) + weight (final w).n ≤ weight w.origin.n
+waiting {h} w chip complete none =
+    let trace = paid allowance w (λ xs b i prev ok.
+        pay b.n (next h b i).n (chip xs b i prev ok)) complete.1 in
+    let safe = subst Final (sym none) tt in
+    let rest = (time trace safe).1 (rw none refl) in
+    omega only (rest, ap length none)

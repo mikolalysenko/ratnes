@@ -1,0 +1,117 @@
+-- On this path the CPU clock function projects to the official
+-- sequencer. Even an arbitrary byte does not put that sequencer
+-- into an unofficial mode. The separate agreement with Cpu::clock
+-- on an actual grant still requires the ROM fetch to be official.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed,
+    core_clock_official, exec_clock, int_clock, is_official_exec, official_pins_ok
+from Rattle.cpu.specs.Instructions use Instr, decode_official, mode_tag, op_tag
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, poll_or_spec, poll_spec
+from Rattle.cpu.specs.Live use LiveCpu, exec_clock_live, finish_live, int_clock_live, live_step_granted, live_step_official
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Select use ExecPhase
+from Rattle.lift.crate.proofs.R1Split use exec, service, step, tick, tick-at
+from RattleGenerated.Prelude use Bool, eqb, false, true, ◌&&◌, ◌≡◌
+from native.Bool use all_below, of_all_below
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use refl
+
+abbrev pub Tags : Type 0
+Tags = (c : Core) (d : ℕ) →
+    ((exec_clock c d).mode ≡ c.mode) × ((exec_clock c d).op ≡ c.op)
+
+abbrev pub allowed : CpuPhase → ℕ → ℕ → Bool
+allowed PhExec m o = official_pins_ok m o && is_official_exec m o
+allowed PhJammed _ _ = false
+allowed _ m o = official_pins_ok m o
+
+abbrev pub good : Core → Bool
+good c = allowed c.phase c.mode c.op
+
+abbrev pub Ok : LiveCpu → Type 0
+Ok a = good a.core ≡ true
+
+abbrev code : ℕ → Bool
+code d = elim (decode_official d) [
+    none ↦ true
+  | some i ↦
+        let m = mode_tag i.mode i.op in
+        let o = op_tag i.op in
+        official_pins_ok m o && (elim (eqb m 33) [ true ↦ true | false ↦ is_official_exec m o ]) ]
+
+table : all_below 256 code ≡ true
+table = refl
+
+pub decoded : (d : ℕ) (i : Instr) → d < 256 → decode_official d ≡ some i →
+    let m = mode_tag i.mode i.op in let o = op_tag i.op in
+    official_pins_ok m o && (elim (eqb m 33) [ true ↦ true | false ↦ is_official_exec m o ]) ≡ true
+decoded d i small hit =
+    let yes = of_all_below 256 code table d small in rw hit at yes
+
+pub pins : (c : Core) → good c ≡ true → official_pins_ok c.mode c.op ≡ true
+pins c ok = grind only ok
+
+pub fetch : (c : Core) (d : ℕ) → c.phase ≡ PhFetch →
+    good c ≡ true → d < 256 → good (core_clock_official c d) ≡ true
+fetch c d ph ok small = elim (decode_official d) as
+    (λ k. decode_official d ≡ k → good (core_clock_official c d) ≡ true) [
+      none ↦ λ miss. rw (ph, miss) (pins c ok)
+    | some i ↦ λ hit.
+        let pass = decoded d i small hit in
+        elim (cases-bit (eqb (mode_tag i.mode i.op) 33)) [
+          inl brk ↦ rw (ph, hit, brk) (grind only (brk, pass))
+        | inr run ↦ rw (ph, hit, run) (grind only (run, pass)) ] ] refl
+
+pub finish : (c : Core) (l : IntLatches) → good c ≡ true → Ok (finish_live c l)
+finish c l ok = elim (cases-bit l.run_nmi) [
+    inl nmi ↦ rw nmi (pins c ok)
+  | inr pass ↦ elim (cases-bit l.run_irq) [
+        inl irq ↦ rw (pass, irq) (pins c ok)
+      | inr fetch ↦ rw (pass, fetch) (pins c ok) ] ]
+
+pub ordinary : ExecPhase → Tags → (a : LiveCpu) (d : ℕ) → a.core.phase ≡ PhExec →
+    Ok a → Ok (exec_clock_live a.core a.lat d)
+ordinary phase tags a d ph ok =
+    let c = a.core in
+    let u = exec_clock c d in
+    let l = a.lat in
+    let same = tags c d in
+    let legal : allowed PhExec c.mode c.op ≡ true = rw ph at ok in
+    let valid : good u ≡ true = elim (phase c d ph) [
+        inl keep ↦ rw (keep, same.0, same.1) legal
+      | inr next ↦ rw (next, same.0, same.1) (pins c ok) ] in
+    let end = finish u (poll_spec l c.p) valid in
+    exec Ok c l d (λ _ _ _. end) (λ _ _ _. valid) (λ _ _ _ _. finish u l valid)
+        (λ _ _ _ _. valid) (λ _ _ _. finish u (poll_or_spec l c.p) valid)
+        (λ _ _. end) (λ _ _. valid)
+
+pub entry : (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    a.core.phase ≡ PhInterrupt → Ok a → Ok (int_clock_live a.core a.lat d t)
+entry a d t ph ok =
+    let c = a.core in
+    let valid : good (int_clock c d) ≡ true = grind only (ph, pins c ok) in
+    service Ok c a.lat d t (λ _. valid) (λ _ _. valid) (λ _ _. valid)
+
+pub granted : ExecPhase → Tags → (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    Ok a → (a.core.phase ≡ PhFetch → d < 256) → Ok (tick a d t a.core.phase)
+granted phase tags a d t ok small =
+    let at = tick-at Ok a d t in
+    elim a.core.phase as (λ ph. a.core.phase ≡ ph → Ok (tick a d t a.core.phase)) [
+        PhFetch ↦ λ h. at PhFetch h (fetch a.core d h ok (small h))
+      | PhExec ↦ λ h. at PhExec h (ordinary phase tags a d h ok)
+      | PhInterrupt ↦ λ h. at PhInterrupt h (entry a d t h ok)
+      | PhJammed ↦ λ h. at PhJammed h ok ] refl
+
+pub valid-step : ExecPhase → Tags → (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    Ok a → (live_step_granted a.core t ≡ true → a.core.phase ≡ PhFetch → d < 256) →
+    Ok (live_step_official a d t)
+valid-step phase tags a d t ok small =
+    step Ok a d t (λ _. ok) (λ go. granted phase tags a d t ok (small go))
+
+pub remains : ExecPhase → Tags → (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    Ok a → d < 256 → Ok (live_step_official a d t)
+remains phase tags a d t ok small =
+    valid-step phase tags a d t ok (λ _ _. small)

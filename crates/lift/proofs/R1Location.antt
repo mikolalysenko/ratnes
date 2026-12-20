@@ -1,0 +1,91 @@
+-- The only portion of an NTSC frame where vblank can be high.
+-- Include pre-render dot 1 at its input, exclude its output.
+-- A suppressed tick and a status read may shorten this interval.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Ntsc, Region
+from Rattle.lift.crate.proofs.R1Beam use Source
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.specs.Theorems use PpuNmiSemantics
+from Rattle.ppu.specs.Timing use lines_for, next_pos, region_timing
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub located : Ppu → Bool
+located p =
+    let x = p.scanline * 341 + p.dot in
+    not p.vblank || (ltb 82182 x && leb x 89002)
+
+pub high : (p : Ppu) → located p ≡ true → p.vblank ≡ true → Source p
+high p good on = (grind only (good, on), grind only (good, on))
+
+abbrev pub Drop : Ppu → Ppu → Type 0
+Drop p q = q.vblank ≡ true → p.vblank ≡ true
+
+pub keep : (p q : Ppu) → q.scanline ≡ p.scanline → q.dot ≡ p.dot →
+    Drop p q → located p ≡ true → located q ≡ true
+keep p q y x flag ok = grind only (y, x, flag, ok)
+
+abbrev inside : ℕ × ℕ × Bool → Type 0
+inside next = (82182 < next.0 * 341 + next.1) × (next.0 * 341 + next.1 ≤ 89002)
+
+-- In this interval, neither the frame wrap nor the skipped
+-- dot can occur. Handle a normal end of scanline explicitly.
+pub forward : (y x : ℕ) (odd skip : Bool) → x < 341 →
+    82182 ≤ y * 341 + x → y * 341 + x < 89002 →
+    inside (next_pos Ntsc y x odd skip)
+forward y x odd skip dot start end =
+    let nd = (x + 1) % 65536 in
+    let nl = (y + 1) % 65536 in
+    let real : (true && odd && eqb y 261 && eqb x 339 && skip) ≡ false = grind only end in
+    elim (cases-bit (leb 341 nd)) [
+      inl roll ↦
+        let stays : leb 262 nl ≡ false = grind only (roll, dot, end) in
+        rw (real, roll, stays)
+            (grind only (roll, dot, start, end), grind only (roll, dot, end))
+    | inr more ↦ rw (real, more)
+        (omega only (dot, start), omega only (dot, end))
+    ]
+
+abbrev Set : ℕ → ℕ → Bool → Bool → Bool
+Set y x flag suppress =
+    cond (eqb y 261 && eqb x 1) false
+        (cond (eqb y 241 && eqb x 1) (cond (not suppress) true flag) flag)
+
+pub prior : (p : Ppu) → located p ≡ true → p.dot < 341 →
+    Set p.scanline p.dot p.vblank p.suppress_vbl ≡ true →
+    (82182 ≤ p.scanline * 341 + p.dot) × (p.scanline * 341 + p.dot < 89002)
+prior p loc dot on =
+    let start : (p.vblank || (eqb p.scanline 241 && eqb p.dot 1)) ≡ true = grind only on in
+    let end : (eqb p.scanline 261 && eqb p.dot 1) ≡ false = grind only on in
+    (grind only (loc, start), grind only (loc, start, dot, end))
+
+abbrev update : Ppu → Region → Bool
+update p r =
+    let t = region_timing r in
+    cond (eqb p.scanline t.pre_render_line && eqb p.dot 1) false
+        (cond (eqb p.scanline t.vblank_start_line && eqb p.dot 1)
+            (cond (not p.suppress_vbl) true p.vblank) p.vblank)
+
+pub step : PpuNmiSemantics → (p : Ppu) (c : Cart) (v : Video) (skip : Bool) →
+    p.region ≡ Ntsc → p.scanline < lines_for p.region → p.dot < 341 → located p ≡ true →
+    let q = (ppu_tick p c v).0 in
+    (q.scanline, q.dot, q.odd_frame) ≡ next_pos Ntsc p.scanline p.dot p.odd_frame skip →
+    located q ≡ true
+step law p c v skip region line dot ok position =
+    let q = (ppu_tick p c v).0 in
+    let flag : q.vblank ≡ Set p.scanline p.dot p.vblank p.suppress_vbl =
+        (law.3 p c v line dot).1 ∙ ap (update p) region in
+    elim (cases-bit q.vblank) [
+      inr off ↦ rw off refl
+    | inl on ↦
+        let bounds = prior p ok dot (sym flag ∙ on) in
+        let next = subst inside (sym position)
+            (forward p.scanline p.dot p.odd_frame skip dot bounds.0 bounds.1) in
+        grind only (next.0, next.1)
+    ]

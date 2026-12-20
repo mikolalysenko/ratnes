@@ -1,0 +1,170 @@
+-- Local edge accounting for a CPU operation. Physical observations
+-- record the actual source-enable and flag and any NMI that still
+-- needs service. A read clearing the flag, warmup ignoring control
+-- writes, and suppressed edges are all allowed.
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.types use Cpu, Interrupt, Nmi
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Order use After, All, Before, Below, Signals, after, before, fold, op, tick
+from Rattle.lift.specs.Machine use is_ppu_ctrl, is_ppu_status
+from Rattle.nes.types use Nes
+from Rattle.ppu.specs.Ppu use ppu_nmi
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, not, true,
+    ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub dispatch : Cpu → Bool
+dispatch c = elim c.phase [
+    Interrupt ↦ elim c.int_kind [ Nmi ↦ eqb c.seq.step 0 | _ ↦ false ]
+  | _ ↦ false
+  ]
+
+abbrev pub enabled : Ppu → Bool
+enabled p = not (eqb (bit_and p.ctrl 128) 0)
+
+-- Include an edge already present at the PPU output but not yet
+-- sampled. At dispatch finish_instruction clears the pending bit.
+abbrev pub owed : Cpu → Ppu → Bool
+owed c p = c.nmi_pending || c.run_nmi || dispatch c || (ppu_nmi p && not c.nmi_prev)
+
+abbrev pub observe : Cpu → Ppu → Signals
+observe c p = record { enable = enabled p; flag = p.vblank; pending = owed c p }
+
+abbrev pub physical : Nes → Signals
+physical n = observe n.cpu n.ppu
+
+-- An ignored enable during warmup can leave L enabled but hardware
+-- disabled. In that case, while the real flag is high, L must retain
+-- the possibility of service. A subsequent real enable might not
+-- look like a new enable in L. Conversely, a real service rules out
+-- this mismatch, so NMI entry can consume the pending bit.
+abbrev pub Covers : Signals → Signals → Type 0
+Covers a s =
+    (a.enable ≡ true → s.enable ≡ true)
+    × (a.flag ≡ true → s.flag ≡ true)
+    × (a.pending ≡ true → s.pending ≡ true)
+    × (s.enable ≡ true → a.enable ≡ false → a.flag ≡ true → s.pending ≡ true)
+    × (a.pending ≡ true → s.enable ≡ true → a.enable ≡ true)
+
+pub weaken : (a s t : Signals) → Covers a s → Below s t → Covers a t
+weaken a s t prior order =
+    (λ on. sym order.0 ∙ prior.0 on, λ v. order.1 (prior.1 v), λ e. order.2 (prior.2 e),
+     λ on off v. order.2 (prior.3 (order.0 ∙ on) off v),
+     λ e on. prior.4 e (order.0 ∙ on))
+
+abbrev pub Quiet : Signals → Signals → Type 0
+Quiet a b =
+    (b.enable ≡ a.enable)
+    × (b.flag ≡ true → a.flag ≡ true)
+    × (b.pending ≡ true → a.pending ≡ true)
+
+pub quiet : (a b s : Signals) → Covers a s → Quiet a b → Covers b s
+quiet a b s prior step =
+    (λ on. prior.0 (sym step.0 ∙ on), λ v. prior.1 (step.1 v), λ e. prior.2 (step.2 e),
+     λ on off v. prior.3 on (sym step.0 ∙ off) (step.1 v),
+     λ e on. step.0 ∙ prior.4 (step.2 e) on)
+
+abbrev pub Rise : Signals → Signals → Type 0
+Rise a b =
+    (b.enable ≡ a.enable)
+    × (b.pending ≡ true → (a.pending || a.enable) ≡ true)
+
+pub rise : (a b s : Signals) → Covers a s → Rise a b → Covers b (tick s)
+rise a b s prior step =
+    (λ on. prior.0 (sym step.0 ∙ on), λ _. refl,
+     λ e. grind only (step.1 e, prior.0, prior.2),
+     λ on off v. grind only (on),
+     λ e on. step.0 ∙ (grind only (step.1 e, on, prior.4)))
+
+-- Facts about ONE physical access. The caller can split PPU
+-- dots before and after the bus transfer. For status reads, a flag
+-- set by a *later* dot belongs to a separate Rise transition.
+abbrev pub Transfer : Signals → Signals → BusOp → Type 0
+Transfer a b (Read addr) =
+    Quiet a b × (is_ppu_status addr ≡ true → b.flag ≡ false)
+Transfer a b (Write addr v) =
+    let ctrl = is_ppu_ctrl addr in
+    let bit = leb 128 (v % 256) in
+    (ctrl ≡ false → b.enable ≡ a.enable)
+    × (ctrl ≡ true → (b.enable ≡ bit) ⊎
+        ((a.enable ≡ false) × (b.enable ≡ false) × (b.pending ≡ false)))
+    × (b.flag ≡ true → a.flag ≡ true)
+    × (b.pending ≡ true → (a.pending || (ctrl && not a.enable && bit && a.flag)) ≡ true)
+
+pub transfer : (a b s : Signals) (x : BusOp) →
+    Covers a s → Transfer a b x → Covers b (op s x)
+transfer a b s (Read addr) prior step =
+    let lower = quiet a b s prior step.0 in
+    (lower.0, λ v. grind only (v, lower.1 v, step.1), lower.2, lower.3, lower.4)
+transfer a b s (Write addr v) prior step =
+    elim (cases-bit (is_ppu_ctrl addr)) [
+      inr other ↦
+        let lower = quiet a b s prior
+            (step.0 other, step.2, λ e. grind only (step.3 e, other)) in
+        (λ e. rw other (lower.0 e), lower.1,
+         λ e. grind only (lower.2 e),
+         λ on off flag. grind only (other, on, off, flag, lower.3),
+         λ e on. lower.4 e (rw other at on))
+    | inl ctrl ↦
+        let fires : b.pending ≡ true → (op s (Write addr v)).pending ≡ true =
+            λ e. grind only (step.3 e, ctrl, prior.1, prior.2, prior.3) in
+        elim (step.1 ctrl) [
+          inl accepted ↦
+            (λ on. grind only (ctrl, accepted, on), λ flag. prior.1 (step.2 flag), fires,
+             λ on off flag. grind only (ctrl, accepted, on, off),
+             λ e on. grind only (ctrl, accepted, on))
+        | inr ignored ↦
+            (λ on. grind only (ignored.1, on), λ flag. prior.1 (step.2 flag), fires,
+             λ on off flag. grind only (ctrl, ignored.0, on, step.2 flag,
+                prior.1 (step.2 flag), prior.3),
+             λ e on. grind only (ignored.2, e))
+        ]
+    ]
+
+-- Slices between ticks. Silent DMA and CPU stalls may occur anywhere.
+pub data Slice : Signals → List BusOp → Signals → Type 0 where
+    stop : {a : Signals} → Slice a [] a
+    stall : {a b c : Signals} {xs : List BusOp} → Quiet a b → Slice b xs c → Slice a xs c
+    access : {a b c : Signals} {x : BusOp} {xs : List BusOp} →
+        Transfer a b x → Slice b xs c → Slice a (x ∷ xs) c
+
+pub simulate : {a b : Signals} {xs : List BusOp} (s : Signals) →
+    Covers a s → Slice a xs b → Covers b (fold s xs)
+simulate s prior stop = prior
+simulate {a} s prior (stall {b = mid} step rest) = simulate s (quiet a mid s prior step) rest
+simulate {a} s prior (access {b = mid} {x = x} step rest) =
+    simulate (op s x) (transfer a mid s x prior step) rest
+
+-- One actual ordering of grants and the PPU call raising the
+-- vblank counter. The direction of the move is explicit.
+pub data Ordered : Signals → List BusOp → Signals → Bool → Bool → Type 0 where
+    plain : {a b : Signals} {xs : List BusOp} → Slice a xs b → Ordered a xs b false false
+    front : {a b c d : Signals} {xs ys : List BusOp} →
+        Slice a xs b → Rise b c → Slice c ys d → All Before xs → Ordered a (xs ++ ys) d true false
+    back : {a b c d : Signals} {xs ys : List BusOp} →
+        Slice a xs b → Rise b c → Slice c ys d → All After ys → Ordered a (xs ++ ys) d false true
+
+abbrev pub choose : Bool → Signals → Signals
+choose b s = cond b (tick s) s
+
+pub place : {a d : Signals} {xs : List BusOp} {early late : Bool}
+    (s : Signals) → Covers a s → Ordered a xs d early late →
+    Covers d (choose late (fold (choose early s) xs))
+place s prior (plain body) = simulate s prior body
+place {a} {d} s prior (front {b = b} {c = c} {xs = xs} {ys = ys} left hit right safe) =
+    let mid = fold s xs in
+    let at-flag = rise b c mid (simulate s prior left) hit in
+    let run = simulate (tick mid) at-flag right in
+    weaken d (fold (tick mid) ys) (fold (tick s) (xs ++ ys)) run (before s xs ys safe)
+place {a} {d} s prior (back {b = b} {c = c} {xs = xs} {ys = ys} left hit right safe) =
+    let mid = fold s xs in
+    let at-flag = rise b c mid (simulate s prior left) hit in
+    let run = simulate (tick mid) at-flag right in
+    weaken d (fold (tick mid) ys) (tick (fold s (xs ++ ys))) run (after s xs ys safe)

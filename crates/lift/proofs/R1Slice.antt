@@ -1,0 +1,91 @@
+-- Name the three PPU slices in the existing cycle specification.
+-- No separate cycle function. All projections below must typecheck
+-- on nes_cycle_body itself.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌, ◌^◌
+from Rattle.apu.specs.Apu use apu_clock
+from Rattle.cart.specs.Cart use cart_cpu_clock
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.R1After use update
+from Rattle.lift.crate.proofs.R1Tail use end-clock, scheduled
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
+from Rattle.nes.specs.Dma use dma_reset, dma_step
+from Rattle.nes.specs.NesCycle use
+    nes_cycle_body, perform_bus_access_spec, refresh_status_sprites_spec, run_ppu_spec
+from Rattle.nes.specs.Ports use ports_tick
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, cond, false, not, true, ◌&&◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌
+
+abbrev pub actor : Nes → Pins → Owner
+actor a f = (dma_step a.dma f.write a.apu.odd_cycle).1
+
+abbrev pub instant : Nes → Pins → ℕ
+instant a f =
+    let t = timing_spec a.region in
+    let w : Bool = elim (actor a f) [
+        Owner.Cpu ↦ f.write | Owner.OamWrite _ ↦ true | _ ↦ false ] in
+    cond w t.write_at t.read_at
+
+abbrev pub first : Nes → Pins → Output → (Nes × Output)
+first a f o = run_ppu_spec
+    (record a { dma = (dma_step a.dma f.write a.apu.odd_cycle).0 }) (instant a f) o
+
+abbrev pub access : Nes → Pins → Input → Output → (Nes × ℕ)
+access a f i o =
+    perform_bus_access_spec (first a f o).0 (actor a f) f.addr f.«data» f.write i
+
+abbrev pub second : Nes → Pins → Input → Output → (Nes × Output)
+second a f i o =
+    run_ppu_spec (access a f i o).0 (timing_spec a.region).lines_at (first a f o).1
+
+abbrev pub updated : Nes → Owner → ℕ → Bool → (Nes × ℕ)
+updated n k v see = cond see (refresh_status_sprites_spec n k v) (n, v)
+
+abbrev pub lines : Nes → Pins → Input → Output → (Nes × ℕ)
+lines a f i o =
+    updated (second a f i o).0 (actor a f) (access a f i o).1
+        (is_ppu_status_read_spec (actor a f) f.write f.addr)
+
+abbrev pub third : Nes → Pins → Input → Output → (Nes × Output)
+third a f i o =
+    run_ppu_spec (lines a f i o).0 (timing_spec a.region).cpu_div (second a f i o).1
+
+abbrev pub advance : Nes → ℕ → Nes
+advance n div = record n {
+    clock = record n.clock { ppu_wait = n.clock.ppu_wait - div };
+    counters = record n.counters {
+        master = (n.counters.master + div) % 2 ^ 64;
+        cycles = (n.counters.cycles + 1) % 2 ^ 64
+    }
+}
+
+abbrev pub late : Nes → Pins → Input → Output → Nes
+late a f i o = advance (third a f i o).0 (timing_spec a.region).cpu_div
+
+abbrev pub finish : Nes → Pins → Input → Output → Nes
+finish a f i o = (nes_cycle_body a f f.write i o).0
+
+-- This is all that remains after the third PPU run, with no Reset.
+abbrev pub tail : Nes → List ℕ → Nes
+tail n ps =
+    let v = apu_clock n.apu in
+    record n {
+        cart = cart_cpu_clock n.cart;
+        reset_held = false;
+        ports = ports_tick n.ports n.apu.odd_cycle ps;
+        apu = v;
+        dma = update n.dma n.apu.dmc v.dmc v.odd_cycle
+    }
+
+abbrev pub settle : Nes → Nes
+settle n = record n { reset_held = false; cart = cart_cpu_clock n.cart }
+
+pub last : (a : Nes) (f : Pins) (i : Input) (o : Output) → i.reset ≡ false →
+    finish a f i o ≡ tail (late a f i o) i.pads
+last a f i o off =
+    let n = late a f i o in
+    let pre : finish a f i o ≡ settle (scheduled n i.pads) = rw off refl in
+    pre ∙ ap settle (end-clock n i.pads)

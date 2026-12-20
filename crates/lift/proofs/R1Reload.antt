@@ -1,0 +1,107 @@
+-- All three DMC scheduling operations that can follow an APU
+-- clock. They neither create a pending OAM request nor consume it.
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.apu.specs.Dmc use dmc_clock_timer, dmc_request
+from Rattle.apu.types use dmc-Dmc as Dmc
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Contention use Clocked
+from Rattle.lift.crate.proofs.R1Dmc use Roll, tick
+from Rattle.lift.crate.proofs.R1Oam use left
+from Rattle.lift.crate.proofs.R1Priority use boost
+from Rattle.nes.specs.Dma use
+    dma_note_dmc_output_empty, dma_start_dmc_abort, dma_start_dmc_reload, dmc_phase_eq
+from Rattle.nes.types use dma-Dma as Dma, dma-DmcPhase as Phase
+from RattleGenerated.Prelude use
+    Bool, eqb, false, ltb, not, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Oam : Dma → Dma → Type 0
+Oam d e = (e.oam_active ≡ d.oam_active) × ((g : Bool) → left e g ≡ left d g)
+    × (e.oam_offset ≡ d.oam_offset)
+
+abbrev pub Request : Dma → Dma → Type 0
+Request d e =
+    Oam d e × ((e.dmc_phase ≡ d.dmc_phase)
+        ⊎ ((d.dmc_phase ≡ Phase.Idle) × ((g : Bool) → boost e.dmc_phase g ≡ 0)))
+
+pub still : (d : Dma) → Request d d
+still d = ((refl, λ _. refl, refl), inl refl)
+
+idle : (p : Phase) → dmc_phase_eq p Phase.Idle ≡ true → p ≡ Phase.Idle
+idle Phase.Idle eq = refl
+idle Phase.Abort eq = grind only eq
+idle Phase.Dummy eq = grind only eq
+idle Phase.Read eq = grind only eq
+idle Phase.Halt eq = grind only eq
+idle Phase.HaltNow eq = grind only eq
+idle Phase.Delay eq = grind only eq
+
+pub reload : (d : Dma) (a : ℕ) → Request d (dma_start_dmc_reload d a)
+reload d a = elim (cases-bit (dmc_phase_eq d.dmc_phase Phase.Idle)) [
+    inr busy ↦ rw busy (still d)
+  | inl accepted ↦
+        let ok = idle d.dmc_phase accepted in
+        elim (cases-bit (ltb 0 d.dmc_enable_delay)) [
+          inr now ↦ rw (accepted, now) ((refl, λ _. refl, refl), inr (ok, λ _. refl))
+        | inl later ↦ rw (accepted, later) ((refl, λ _. refl, refl), inr (ok, λ _. refl))
+        ]
+  ]
+
+pub abort : (d : Dma) → Request d (dma_start_dmc_abort d)
+abort d = elim (cases-bit (dmc_phase_eq d.dmc_phase Phase.Idle)) [
+    inr busy ↦ rw busy (still d)
+  | inl accepted ↦ rw accepted ((refl, λ _. refl, refl), inr (idle d.dmc_phase accepted, λ _. refl))
+  ]
+
+pub empty : (d : Dma) (get active : Bool) → Request d (dma_note_dmc_output_empty d get active)
+empty d get active =
+    let scheduled = not (dmc_phase_eq d.dmc_phase Phase.Idle) || get in
+    let again = eqb d.dmc_after_load 3 && d.unexpected_dmc_reload in
+    let halt = eqb d.dmc_after_load 1 && not active in
+    elim (cases-bit scheduled) [
+      inl busy ↦ rw busy (still d)
+    | inr free ↦
+        let ok = idle d.dmc_phase (grind only free) in
+        elim (cases-bit again) [
+          inl early ↦ rw (free, early) ((refl, λ _. refl, refl), inr (ok, λ _. refl))
+        | inr other ↦ elim (cases-bit halt) [
+              inl late ↦ rw (free, other, late) ((refl, λ _. refl, refl), inr (ok, λ _. refl))
+            | inr silent ↦ rw (free, other, silent) (still d)
+            ]
+        ]
+    ]
+
+-- These are precisely the observations inspected on a CPU stall
+-- by update_dmc_after_apu. A new request needs a changed buffer
+-- or request, or the explicit output-reloaded test.
+abbrev pub Stable : Dmc → Dmc → Type 0
+Stable a b =
+    (a.sample_buffer ≡ b.sample_buffer) × (dmc_request a ≡ dmc_request b)
+    × (a.bits_remaining ≡ 1 → b.bits_remaining ≡ 8 → ⊥)
+
+abbrev pub Call : Dma → Dma → Dmc → Dmc → Type 0
+Call d e a b = Request d e × (Stable a b → e.dmc_phase ≡ d.dmc_phase)
+
+pub clocked : (d e : Dma) (a : Dmc) → Call d e a (dmc_clock_timer a) →
+    Clocked d.dmc_phase e.dmc_phase a.bits_remaining (dmc_clock_timer a).bits_remaining
+clocked d e a call =
+    let b = dmc_clock_timer a in
+    let step = tick a in
+    let renew : (e.dmc_phase ≡ d.dmc_phase) ⊎ Roll a b = elim step.1 [
+        inl roll ↦ inr roll
+      | inr unchanged ↦
+          let test = eqb a.bits_remaining 1 && eqb b.bits_remaining 8 in
+          elim (cases-bit test) [
+            inl hit ↦ inr (grind only hit, grind only hit)
+          | inr miss ↦ inl (call.1 (unchanged.0, unchanged.1, λ lo hi. grind only (miss, lo, hi)))
+          ]
+      ] in
+    (step.0, elim renew [
+        inl same ↦ inl same
+      | inr roll ↦ elim call.0.1 [
+            inl same ↦ inl same
+          | inr changed ↦ inr (changed.0, roll.0, roll.1, changed.1)
+          ]
+      ])

@@ -1,0 +1,117 @@
+-- Only the CPU oracle is consulted to choose the complete trace.
+-- It needs no device memory outside the finite observed prefix.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.Bus use exec_instr_bus, exec_nmi_bus, exec_reset_bus, trace_instr_bus
+from Rattle.cpu.specs.CycleStep use
+    Core, IKNmi, IKReset, PhFetch, PhInterrupt, core_regs
+from Rattle.cpu.specs.Cycles use BusOp, trace_nmi, trace_reset
+from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, decode_official, mode_tag
+from Rattle.cpu.types use Cpu, Fetch, Interrupt, Nmi, Reset
+from Rattle.lift.crate.proofs.R1Course use Course
+from Rattle.lift.crate.proofs.R1Dispatch use Result, Retired, Start
+from Rattle.lift.crate.proofs.R1During use Shape
+from Rattle.lift.crate.proofs.R1EchoShape use nmi as nmi-shape, reset as reset-shape, shape
+from Rattle.lift.crate.proofs.R1Opcode use fetch as linked
+from Rattle.lift.crate.proofs.R1Ordinary use admit
+from Rattle.lift.crate.proofs.R1Propose use begin
+from Rattle.lift.crate.proofs.R1Safety use rom, screen
+from Rattle.lift.specs.Machine use power_on_raw_regs, prg_read, regs_of_cpu
+from Rattle.lift.specs.R1 use Boot, Normal, RegLink, TakeNmi, boundary, core
+from RattleGenerated.Prelude use List, eqb, false, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Width : Regs → Type 0
+Width r = (r.x < 256) × (r.y < 256) × (r.s < 256) × (r.p < 256) × (r.pc < 65536)
+
+abbrev pub Bytes : Mem → Type 0
+Bytes rd = (j : ℕ) → rd j < 256
+
+pub record Library : Type 0 where
+    pub normal : (c : Core) (r : Regs) (k : Instr) (rd : Mem) →
+        c.phase ≡ PhFetch → r ≡ core_regs c → Width r → Bytes rd →
+        decode_official (rd 0) ≡ some k → eqb (mode_tag k.mode k.op) 33 ≡ false →
+        Course rd (exec_instr_bus r k rd) 0 c (trace_instr_bus r k rd)
+    pub nmi : (c : Core) (r : Regs) (rd : Mem) →
+        c.phase ≡ PhInterrupt → c.step ≡ 0 → c.int_kind ≡ IKNmi → c.vec_nmi ≡ true →
+        r ≡ core_regs c → Width r → Course rd (exec_nmi_bus r rd) 0 c (trace_nmi r)
+    pub reset : (c : Core) (rd : Mem) →
+        c.phase ≡ PhInterrupt → c.step ≡ 0 → c.int_kind ≡ IKReset → c.vec_nmi ≡ false →
+        core_regs c ≡ power_on_raw_regs →
+        Course rd (exec_reset_bus power_on_raw_regs rd) 0 c (trace_reset power_on_raw_regs)
+
+abbrev pub Selected : Cpu → Type 0
+Selected c = c.phase ≡ Interrupt →
+    ((c.int_kind ≡ Reset) × (c.vec_nmi ≡ false)) ⊎ ((c.int_kind ≡ Nmi) × (c.vec_nmi ≡ true))
+
+pub record Opened (prg : List ℕ) (r : Regs) (a : Cpu) : Type 0 where
+    pub link : RegLink prg a r
+    pub pass : screen prg r ≡ true
+    pub edge : boundary a ≡ true
+    pub fits : Width (regs_of_cpu a)
+    pub mode : Selected a
+    pub boot : a.phase ≡ Interrupt → a.int_kind ≡ Reset → regs_of_cpu a ≡ power_on_raw_regs
+
+pub record Recipe (prg : List ℕ) (r : Regs) (a : Cpu) (rd : Mem) : Type 0 where
+    pub out : Regs
+    pub trace : List BusOp
+    pub path : Course rd out 0 (core a) trace
+    pub safe : Shape rd trace
+    pub finish : (z : Cpu) → regs_of_cpu z ≡ out → Retired prg r a rd trace z
+
+pub normal : (lib : Library) (prg : List ℕ) (r : Regs) (a : Cpu) (rd : Mem) →
+    Opened prg r a → Bytes rd → a.phase ≡ Fetch → rd 0 ≡ prg_read prg r.pc →
+    Recipe prg r a rd
+normal lib prg r a rd h bytes ph code =
+    let link = linked prg r a h.link ph in
+    let decode = admit prg r h.pass in
+    let k = decode.0 in
+    let tag : begin prg r a ≡ Normal k = rw (ph, decode.1) refl in
+    let ops = trace_instr_bus r k rd in
+    record {
+        out = exec_instr_bus r k rd; trace = ops;
+        path = lib.normal (core a) r k rd (rw ph refl) link (subst Width (sym link) h.fits)
+            bytes (ap decode_official code ∙ decode.1) decode.2;
+        safe = shape r k.op k.mode rd;
+        finish = λ z result. subst (Result prg r a rd ops z) (sym tag) (decode.1, refl, result)
+    }
+
+pub interrupt : (lib : Library) (prg : List ℕ) (r : Regs) (a : Cpu) (rd : Mem) →
+    Opened prg r a → a.phase ≡ Interrupt → Recipe prg r a rd
+interrupt lib prg r a rd h ph =
+    let c = core a in
+    let at : c.phase ≡ PhInterrupt = rw ph refl in
+    let zero : c.step ≡ 0 = grind only (ph, h.edge) in
+    elim (h.mode ph) [
+        inl boot ↦
+            let raw = power_on_raw_regs in
+            let tag : begin prg r a ≡ Boot = rw (ph, boot.0) refl in
+            record {
+                out = exec_reset_bus raw rd; trace = trace_reset raw;
+                path = lib.reset c rd at zero (rw boot.0 refl) boot.1 (h.boot ph boot.0);
+                safe = reset-shape raw rd;
+                finish = λ z result. subst (Result prg r a rd (trace_reset raw) z) (sym tag)
+                    (ph, boot.0, refl, result)
+            }
+      | inr nmi ↦
+            let reg : r ≡ regs_of_cpu a = elim h.link [
+                inl same ↦ same | inr reset ↦ absurd (grind only (reset.1, nmi.0)) ] in
+            let tag : begin prg r a ≡ TakeNmi = rw (ph, nmi.0) refl in
+            record {
+                out = exec_nmi_bus r rd; trace = trace_nmi r;
+                path = lib.nmi c r rd at zero (rw nmi.0 refl) nmi.1 reg (subst Width (sym reg) h.fits);
+                safe = nmi-shape r rd;
+                finish = λ z result. subst (Result prg r a rd (trace_nmi r) z) (sym tag) (refl, result)
+            }
+    ]
+
+pub make : (lib : Library) (prg : List ℕ) (r : Regs) (a : Cpu) (rd : Mem) →
+    Opened prg r a → Bytes rd → (a.phase ≡ Fetch → rd 0 ≡ prg_read prg r.pc) →
+    Recipe prg r a rd
+make lib prg r a rd h bytes code =
+    let possibilities : (a.phase ≡ Fetch) ⊎ (a.phase ≡ Interrupt) = grind only h.edge in
+    elim possibilities [
+        inl ph ↦ normal lib prg r a rd h bytes ph (code ph)
+      | inr ph ↦ interrupt lib prg r a rd h ph ]

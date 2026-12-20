@@ -1,0 +1,201 @@
+-- On a safe instruction, status reads and control writes are
+-- mutually exclusive, including mirrors and uncorrected indexed
+-- dummy reads. This supplies a legal side of a tick for any split.
+-- https://www.nesdev.org/wiki/CPU_addressing_modes
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Bus use unfixed_addr_bus
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_instr
+from Rattle.cpu.specs.Instructions use
+    MAbs, MAbx, MAby, MAcc, MBrk, MImm, MImp, MIzx, MIzy, MJmpAbs,
+    MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, Op, Regs, abs_addr, abx_addr, aby_addr, branch_page_crossed,
+    branch_tag, is_rmw, is_store, izx_addr, izx_ptr, izy_addr, izy_base, push_s, stack_addr,
+    wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Ops use branch_cond
+from Rattle.lift.crate.proofs.R1Bus use dummy
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Order use After, All, Before
+from Rattle.lift.crate.proofs.R1Transient use arg, arg2, tail
+from Rattle.lift.specs.Machine use is_joy0, is_ppu_ctrl, is_ppu_status
+from Rattle.lift.specs.R1 use
+    Boot, Idle, Invalid, Kind, Memory, Normal, Plan, TakeIrq, TakeNmi, cpu_trace
+from RattleGenerated.Prelude use Bool, List, [], cond, false, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Preserve the timing of any falling strobe as well. A late tick
+-- is needed only after a status read, when neither control register
+-- can have been written during this instruction.
+abbrev pub sensitive : ℕ → Bool
+sensitive a = is_ppu_ctrl a || is_joy0 a
+
+abbrev pub Free : BusOp → Type 0
+Free (Read _) = ⊤
+Free (Write a _) = sensitive a ≡ false
+
+abbrev pub Either : List BusOp → Type 0
+Either xs = All Before xs ⊎ All Free xs
+
+pub free : (xs : List BusOp) → All Free xs → All After xs
+free [] _ = tt
+free (Read _ ∷ xs) safe = (tt, free xs safe.1)
+free (Write x v ∷ xs) safe = (grind only safe.0, free xs safe.1)
+
+pub different : (a : ℕ) → sensitive a ≡ true → bit_and a 7 ≡ 2 → ⊥
+different a hit two = elim (cases-bit (is_joy0 a)) [
+    inl pad ↦
+        let exact : a ≡ 16406 = grind only pad in
+        let impossible : bit_and 16406 7 ≡ 2 = rw exact at two in
+        grind only impossible
+  | inr other ↦ grind only (hit, two, other)
+  ]
+
+pub low : (a x : ℕ) →
+    bit_and (unfixed_addr_bus a x) 7 ≡ bit_and (wrap16_add a (x % 256)) 7
+low a x = bit_and-two-pow-sub-one 3 (unfixed_addr_bus a x)
+    ∙ (let low-bits : unfixed_addr_bus a x % 8 ≡ wrap16_add a (x % 256) % 8 = omega in low-bits)
+    ∙ sym (bit_and-two-pow-sub-one 3 (wrap16_add a (x % 256)))
+
+abbrev pub Code : Regs → Mem → Type 0
+Code r m = (32768 ≤ r.pc) × (r.pc ≤ 65533) × (arg r m < 256)
+
+safe : (a : ℕ) (xs : List BusOp) → is_ppu_status a ≡ false →
+    Either xs → Either (Read a ∷ xs)
+safe a xs ok rest = elim rest [
+    inl no-status ↦ inl (ok, no-status)
+  | inr no-control ↦ inr (tt, no-control)
+  ]
+
+first : (r : Regs) (m : Mem) (xs : List BusOp) → Code r m → Either xs →
+    Either (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ xs)
+first r m xs ok rest =
+    safe r.pc (Read (wrap16_add r.pc 1) ∷ xs) (grind only ok.0)
+        (safe (wrap16_add r.pc 1) xs (grind only (ok.0, ok.1)) rest)
+
+second : (r : Regs) (m : Mem) (xs : List BusOp) → Code r m → Either xs →
+    Either (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2) ∷ xs)
+second r m xs ok rest = first r m (Read (wrap16_add r.pc 2) ∷ xs) ok
+    (safe (wrap16_add r.pc 2) xs (grind only (ok.0, ok.1)) rest)
+
+pub control : (r : Regs) (op : Op) (m : Mem) (a : ℕ) →
+    sensitive a ≡ true → All Before (tail r op a m)
+control r op m a hit =
+    let not-status : is_ppu_status a ≡ false = grind only (different a hit) in
+    elim (cases-bit (is_store op)) [
+      inl store ↦ rw store (tt, tt)
+    | inr read ↦ elim (cases-bit (is_rmw op)) [
+          inl modify ↦ rw (read, modify) (not-status, (tt, (tt, tt)))
+        | inr plain ↦ rw (read, plain) (not-status, tt)
+        ]
+    ]
+
+pub other : (r : Regs) (op : Op) (m : Mem) (a : ℕ) →
+    sensitive a ≡ false → All Free (tail r op a m)
+other r op m a off = elim (cases-bit (is_store op)) [
+    inl store ↦ rw store (off, tt)
+  | inr read ↦ elim (cases-bit (is_rmw op)) [
+        inl modify ↦ rw (read, modify) (tt, (off, (off, tt)))
+      | inr plain ↦ rw (read, plain) (tt, tt)
+      ]
+  ]
+
+single : (r : Regs) (op : Op) (m : Mem) (a : ℕ) → Either (tail r op a m)
+single r op m a = elim (cases-bit (sensitive a)) [
+    inl ctrl ↦ inl (control r op m a ctrl) | inr off ↦ inr (other r op m a off) ]
+
+indexed : (r : Regs) (op : Op) (m : Mem) (a x : ℕ) →
+    let e = wrap16_add a (x % 256) in
+    let xs = tail r op e m in Either (cond (dummy op a x) (Read (unfixed_addr_bus a x) ∷ xs) xs)
+indexed r op m a x =
+    let e = wrap16_add a (x % 256) in
+    elim (cases-bit (dummy op a x)) [
+      inr plain ↦ rw plain (single r op m e)
+    | inl extra ↦ elim (cases-bit (sensitive e)) [
+          inl ctrl ↦ rw extra (inl (grind only (different e ctrl, low a x), control r op m e ctrl))
+        | inr off ↦ rw extra (inr (tt, other r op m e off))
+        ]
+    ]
+
+page-zero : (a : ℕ) (xs : List BusOp) → a < 256 → Either xs → Either (Read a ∷ xs)
+page-zero a xs small = safe a xs (grind only small)
+
+stack : (s : ℕ) → sensitive (stack_addr s) ≡ false
+stack s = grind
+
+pub normal : (r : Regs) (m : Mem) (op : Op) (mo : Mode) →
+    Code r m → Either (trace_instr (record { regs = r; mem = m }) (record { op = op; mode = mo }))
+normal r m op MImp ok = inr (tt, (tt, tt))
+normal r m op MAcc ok = inr (tt, (tt, tt))
+normal r m op MImm ok = inr (tt, (tt, tt))
+normal r m op MZp ok = first r m _ ok (single r op m (zp_addr (arg r m)))
+normal r m op MZpx ok =
+    let a = zp_addr (arg r m) in
+    let e = zpx_addr (arg r m) r.x in
+    let xs = tail r op e m in
+    first r m (Read a ∷ xs) ok (page-zero a xs omega (single r op m e))
+normal r m op MZpy ok =
+    let a = zp_addr (arg r m) in
+    let e = zpy_addr (arg r m) r.y in
+    let xs = tail r op e m in
+    first r m (Read a ∷ xs) ok (page-zero a xs omega (single r op m e))
+normal r m op MAbs ok = second r m _ ok (single r op m (abs_addr (arg r m) (arg2 r m)))
+normal r m op MAbx ok = second r m _ ok (indexed r op m (abs_addr (arg r m) (arg2 r m)) r.x)
+normal r m op MAby ok = second r m _ ok (indexed r op m (abs_addr (arg r m) (arg2 r m)) r.y)
+normal r m op MIzx ok =
+    let u = arg r m in
+    let ptr = izx_ptr u r.x in
+    let hi = (ptr + 1) % 256 in
+    let e = izx_addr m u r.x in
+    let xs = tail r op e m in
+    first r m (Read u ∷ Read ptr ∷ Read hi ∷ xs) ok
+        (page-zero u (Read ptr ∷ Read hi ∷ xs) ok.2
+         (page-zero ptr (Read hi ∷ xs) omega (page-zero hi xs omega (single r op m e))))
+normal r m op MIzy ok =
+    let u = arg r m in
+    let hi = (u + 1) % 256 in
+    let base = izy_base m u in
+    let t = tail r op (izy_addr m u r.y) m in
+    let xs = cond (dummy op base r.y) (Read (unfixed_addr_bus base r.y) ∷ t) t in
+    first r m (Read u ∷ Read hi ∷ xs) ok
+        (page-zero u (Read hi ∷ xs) ok.2
+            (page-zero hi xs omega (indexed r op m base r.y)))
+normal r m op MRel ok = elim (cases-bit (branch_cond (branch_tag op) r.p)) [
+    inl take ↦ elim (cases-bit (branch_page_crossed (wrap16_add r.pc 2) (arg r m))) [
+        inl page ↦ rw (take, page) (inr (tt, (tt, (tt, (tt, tt)))))
+      | inr same ↦ rw (take, same) (inr (tt, (tt, (tt, tt))))
+      ]
+  | inr skip ↦ rw skip (inr (tt, (tt, tt)))
+  ]
+normal r m op MJmpAbs ok = inr (tt, (tt, (tt, tt)))
+normal r m op MJmpInd ok = inr (tt, (tt, (tt, (tt, (tt, tt)))))
+normal r m op MJsr ok = inr (tt, (tt, (tt, (stack r.s, (stack (push_s r.s), (tt, tt))))))
+normal r m op MRts ok = inr (tt, (tt, (tt, (tt, (tt, (tt, tt))))))
+normal r m op MRti ok = inr (tt, (tt, (tt, (tt, (tt, (tt, tt))))))
+normal r m op MPush ok = inr (tt, (tt, (stack r.s, tt)))
+normal r m op MPull ok = inr (tt, (tt, (tt, (tt, tt))))
+normal r m op MBrk ok = inr (tt, (tt, (stack r.s,
+    (stack (push_s r.s), (stack (push_s (push_s r.s)), (tt, (tt, tt)))))))
+
+pub separate : (prg ram : List ℕ) (r : Regs) (p : Plan) (k : Kind) →
+    32768 ≤ r.pc → r.pc ≤ 65533 → Memory prg ram p.mem → Either (cpu_trace r p k)
+separate prg ram r p (Normal k) lo hi mem =
+    normal r p.mem k.op k.mode (lo, hi, (mem (wrap16_add r.pc 1) omega).0)
+separate prg ram r p TakeNmi _ _ _ = inr (tt, (tt, (stack r.s,
+    (stack (push_s r.s), (stack (push_s (push_s r.s)), (tt, (tt, tt)))))))
+separate prg ram r p TakeIrq _ _ _ = inr (tt, (tt, (stack r.s,
+    (stack (push_s r.s), (stack (push_s (push_s r.s)), (tt, (tt, tt)))))))
+separate prg ram r p Boot _ _ _ = inr (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt)))))))
+separate prg ram r p Idle _ _ _ = inr tt
+separate prg ram r p Invalid _ _ _ = inr tt
+
+pub split : (f : BusOp → Type 0) (xs ys : List BusOp) → All f (xs ++ ys) → All f xs × All f ys
+split f [] ys ok = (tt, ok)
+split f (x ∷ xs) ys ok =
+    let parts = split f xs ys ok.1 in ((ok.0, parts.0), parts.1)
+
+pub sides : (xs ys : List BusOp) → Either (xs ++ ys) → All Before xs ⊎ All After ys
+sides xs ys ok = elim ok [
+    inl left ↦ inl (split Before xs ys left).0 | inr right ↦ inr (free ys (split Free xs ys right).1) ]

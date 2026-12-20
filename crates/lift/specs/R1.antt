@@ -1,0 +1,528 @@
+-- Theorem R1. A concrete clock counts events, even through u64 rollover.
+-- At Fetch we report the open frame as well. At a frame end the verdict
+-- must be witnessed at or before the closing tick without that extra frame.
+-- See docs/semantics-r1.md for the component obligations.
+from Prim.Native.Nat use ℕ
+from Rattle.apu.specs use apu_power_on
+from Rattle.cart.types use Board, Ntsc, Region
+from Rattle.cpu.specs.CycleStep use
+    Core, IKBrk, IKIrq, IKNmi, IKReset, PhExec, PhFetch, PhInterrupt, PhJammed, core_pins
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_instr, trace_irq, trace_nmi, trace_reset
+from Rattle.cpu.specs.Instructions use
+    Instr, Mem, Regs, decode_official, exec_instr, exec_irq, exec_nmi
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.cpu.types use Brk, Cpu, Exec, Fetch, Interrupt, Irq, Jammed, Nmi, Phase, Reset
+from Rattle.lift.specs.Machine use
+    BytesValid, EvInstr, EvIrq, EvNmi, EvTick, GameBound, GoalPred, LEvent, LPorts, LRun, LState,
+    MemAgrees, OfficialAt, Pads, PadsValid, apply_ram_writes, count_ticks, cpu_at_fetch,
+    finish_instr_state, frames_after_start, has_start, input_start_held, irq_state,
+    is_joy0, is_joy1, is_prg_addr, is_ram_addr, joy_port_exact, l_power_on, nmi_state,
+    port_shift_val, power_on_raw_regs, prg_read, ram_read, regs_of_cpu, rom_ram_mem,
+    run_nes_end, start_held, tick_state
+from Rattle.nes.specs.Clock use clock_power_on, timing_spec
+from Rattle.nes.specs.Dma use dma_power_on, dma_step
+from Rattle.nes.specs.MemoryMap use CycleHooks, cycle_spec
+from Rattle.nes.specs.Ports use ports_power_on
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as BusOwner, ports-Ports as Ports
+from Rattle.ppu.specs.Ppu use ppu_power_on
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, None, [], bit_and, cond, eqb, false, length, not, true, ⊤,
+    ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌||◌
+from native.List use get_or, replicate
+from std.List use ◌++◌
+from std.Option use none, some
+
+-- These are necessary power-on facts. R1Deps is indexed by the actual
+-- powered-on machine. Its initial hardware facts must also be proved.
+-- NROM boards can have PRG RAM, independently of the PRG ROM.
+-- https://www.nesdev.org/wiki/NROM
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+abbrev pub ReadyCpu : Cpu → Type 0
+ReadyCpu c =
+    (c.vec_nmi ≡ false) × (c.nmi_pending ≡ false) × (c.nmi_prev ≡ false)
+    × (c.irq_line ≡ false) × (c.run_nmi ≡ false) × (c.run_irq ≡ false)
+    × (c.reset_prev ≡ false) × (c.rdy_dropped ≡ false)
+    × (c.seq.mode ≡ 0) × (c.seq.op ≡ 0) × (c.opcode ≡ 0)
+    × (c.ptr ≡ 0) × (c.addr_lo ≡ 0) × (c.addr_hi ≡ 0)
+    × (c.«data» ≡ 0) × (c.crossed ≡ false)
+    × (c.ane_const < 256) × (c.lxa_const < 256)
+
+-- The executable PPU constructor fixes more than the beam, e.g.
+-- all sprite RAM bytes and the initial $2007 buffer. A general
+-- AnTT Ppu does not even have to represent byte-sized values.
+abbrev pub ReadyPpu : Ppu → Type 0
+ReadyPpu p = p ≡ ppu_power_on Ntsc
+
+abbrev pub ReadyCart : Nes → Type 0
+ReadyCart n =
+    BytesValid n.cart.prg_ram × BytesValid n.cart.rom.chr
+    × BytesValid n.cart.chr_ram × BytesValid n.cart.vram
+    × BytesValid n.cart.rom.trainer
+
+-- https://www.nesdev.org/wiki/APU#Power-up_state
+-- https://www.nesdev.org/wiki/Open_bus_behavior
+-- https://www.nesdev.org/wiki/DMA
+-- Allow either CPU/APU parity and any initial open bus bytes.
+
+abbrev pub ReadyBus : Nes → Type 0
+ReadyBus n =
+    (n.region ≡ Ntsc) × (n.bus < 256) × (n.internal_bus < 256)
+    × (n.apu ≡ record (apu_power_on false) { odd_cycle = n.apu.odd_cycle })
+    × ReadyCart n
+    × (n.dma ≡ record dma_power_on { unexpected_dmc_reload = n.dma.unexpected_dmc_reload })
+    × ((phase : ℕ) × (phase < 256) × (n.clock ≡ clock_power_on (timing_spec Ntsc) phase))
+
+abbrev pub IsNromPowerOn' : List ℕ → Nes → Type 0
+IsNromPowerOn' prg n =
+    (0 < length prg) × (n.cart.board ≡ Board.Nrom) × (n.cart.rom.prg ≡ prg)
+    × (n.ram ≡ replicate 2048 0) × (n.counters.vblanks ≡ 0)
+    × (n.ppu.ctrl ≡ 0) × (n.ppu.vblank ≡ false) × (n.ports ≡ ports_power_on)
+    × (n.reset_held ≡ false) × (regs_of_cpu n.cpu ≡ power_on_raw_regs)
+    × (n.cpu.phase ≡ Interrupt) × (n.cpu.int_kind ≡ Reset) × (n.cpu.seq.step ≡ 0)
+    × BytesValid prg × ReadyCpu n.cpu × ReadyPpu n.ppu × ReadyBus n
+
+-- Logical Rattle lists also admit inputs no pair of u8s could encode.
+abbrev pub LegalInput : Input → Type 0
+LegalInput i = (i.reset ≡ false) × (length i.pads ≡ 2)
+    × (get_or i.pads 0 0 < 256) × (get_or i.pads 1 0 < 256)
+
+abbrev pub Legal : List Input → Type 0
+Legal [] = ⊤
+Legal (i ∷ xs) = LegalInput i × Legal xs
+
+abbrev pub unit : Bool → ℕ
+unit true = 1
+unit false = 0
+
+-- ticks and billed count COMPLETED frames. started includes the open one.
+pub record Meter : Type 0 where
+    pub ticks : ℕ
+    pub billed : ℕ
+    pub started : Bool
+
+abbrev pub zero_meter : Meter
+zero_meter = record { ticks = 0; billed = 0; started = false }
+
+abbrev pub changed : Nes → Nes → Bool
+changed a b = not (eqb a.counters.vblanks b.counters.vblanks)
+
+abbrev pub charge : Meter → Bool → Bool → Meter
+charge m press tick =
+    let b = m.started || press in
+    record { ticks = m.ticks + unit tick; billed = m.billed + unit (tick && b); started = b }
+
+pub record Point : Type 0 where
+    pub n : Nes
+    pub out : Output
+    pub meter : Meter
+
+abbrev pub root : Nes → Output → Point
+root n out = record { n = n; out = out; meter = zero_meter }
+
+abbrev pub next : CycleHooks → Point → Input → Point
+next h a i =
+    let b = cycle_spec h a.n i a.out in
+    record { n = b.0; out = b.1;
+             meter = charge a.meter (input_start_held i) (changed a.n b.0) }
+
+abbrev pub arrive : CycleHooks → Point → List Input → Point
+arrive h a [] = a
+arrive h a (i ∷ xs) = arrive h (next h a i) xs
+
+-- The fetch statement uses the L convention, where the open frame
+-- contributes one as soon as Start has been held. This remains distinct
+-- from the completed-frame amount used in the last-cycle theorem.
+abbrev pub budget : Bool → Meter → ℕ
+budget true t = t.ticks
+budget false t = t.billed + unit t.started
+
+abbrev pub closed : Bool → Meter → ℕ
+closed true t = t.ticks
+closed false t = t.billed
+
+-- Stack insensitivity does not permit changing other bytes or dropping
+-- arbitrary prefixes. get_or also handles the raw list model of RAM.
+abbrev pub Outside : ℕ → Type 0
+Outside i = (i < 256) ⊎ (512 ≤ i)
+
+abbrev pub SameData : List ℕ → List ℕ → Type 0
+SameData a b = (i : ℕ) → i < 2048 → Outside i → get_or a i 0 ≡ get_or b i 0
+
+abbrev pub StackSafe : GoalPred → Type 0
+StackSafe g = (a b : List ℕ) → SameData a b → g a ≡ g b
+
+-- docs/optimality.md, world index seven and operating mode two.
+abbrev pub operating : ℕ × ℕ
+operating = (1904, 2)
+
+abbrev pub world : ℕ × ℕ
+world = (1887, 7)
+
+abbrev pub matches : (ℕ × ℕ) → GoalPred
+matches test ram = eqb (get_or ram test.0 0) test.1
+
+abbrev pub victory : GoalPred
+victory ram = matches operating ram && matches world ram
+
+abbrev pub Path : List ℕ → List LEvent → LState → Type 0
+Path prg es s = LRun prg (l_power_on prg) es s
+
+-- A restriction is an obligation of a certificate, never an assumption
+-- about paths in the game. Any failure must be exposed at an L prefix.
+abbrev pub Check : Type 0
+Check = Regs → Mem → Instr → Bool
+
+abbrev pub official_only : Check
+official_only _ _ _ = true
+
+abbrev pub SafeAt : Check → List ℕ → LState → Type 0
+SafeAt check prg s =
+    (pads : Pads) (mem : Mem) → PadsValid pads → MemAgrees prg s pads mem →
+    (k : Instr) × (decode_official (mem s.regs.pc) ≡ some k) × (check s.regs mem k ≡ true)
+
+abbrev pub GameBoundSafe : Check → List ℕ → GoalPred → ℕ → Bool → Type 0
+GameBoundSafe check prg g d wait =
+    (es : List LEvent) (s : LState) → Path prg es s →
+    (g s.ram ≡ true → d ≤ frames_after_start (not wait) es)
+    × (frames_after_start (not wait) es < d → SafeAt check prg s)
+
+abbrev pub FetchProjection : Check → List ℕ → Point → Type 0
+FetchProjection check prg a = cpu_at_fetch a.n.cpu ≡ true →
+    (es : List LEvent) × (s : LState) × Path prg es s
+    × (frames_after_start false es ≤ budget false a.meter)
+    × (((s.ram ≡ a.n.ram) × (s.regs ≡ regs_of_cpu a.n.cpu) × (count_ticks es ≡ a.meter.ticks))
+       ⊎ ((SafeAt check prg s → ⊥) × (count_ticks es ≤ a.meter.ticks)))
+
+-- At a closing tick we only need a prefix. For an unfinished operation
+-- the stack may already contain part of a return address. The prefix
+-- omits the closing tick even when the final CPU write wins the game.
+abbrev pub CloseProjection : Check → List ℕ → Point → Type 0
+CloseProjection check prg a =
+    (es : List LEvent) × (s : LState) × Path prg es s
+    × (count_ticks es < a.meter.ticks)
+    × (frames_after_start false es ≤ a.meter.billed)
+    × (SameData s.ram a.n.ram ⊎ (SafeAt check prg s → ⊥))
+
+abbrev pub R1Statement' : Check → CycleHooks → List ℕ → Nes → Type 0
+R1Statement' check h prg n =
+    IsNromPowerOn' prg n → (o : Output) (xs : List Input) → Legal xs →
+    let a = arrive h (root n o) xs in
+    FetchProjection check prg a
+    × ((i : Input) → LegalInput i → changed a.n (next h a i).n ≡ true →
+       CloseProjection check prg (next h a i))
+
+abbrev pub ConsoleFetchBound : CycleHooks → List ℕ → Nes → GoalPred → ℕ → Bool → Type 0
+ConsoleFetchBound h prg n g limit wait =
+    IsNromPowerOn' prg n → (o : Output) (xs : List Input) → Legal xs →
+    let a = arrive h (root n o) xs in
+    cpu_at_fetch (run_nes_end h n o xs).0.cpu ≡ true →
+    g (run_nes_end h n o xs).0.ram ≡ true → limit ≤ budget (not wait) a.meter
+
+-- The last input is the cycle ending the frame. Quantifying over every
+-- such prefix implies the result for the first winning frame as well.
+abbrev pub ConsoleGameBound' : CycleHooks → List ℕ → Nes → GoalPred → ℕ → Bool → Type 0
+ConsoleGameBound' h prg n g limit wait =
+    IsNromPowerOn' prg n → (o : Output) (xs : List Input) (i : Input) →
+    Legal xs → LegalInput i →
+    let a = arrive h (root n o) xs in
+    let before = run_nes_end h n o xs in
+    let after = cycle_spec h before.0 i before.1 in
+    changed before.0 after.0 ≡ true → g after.0.ram ≡ true →
+    limit ≤ closed (not wait) (next h a i).meter
+
+-- Microsteps. The chronological bus log includes stolen cycles, while
+-- grant filters it down to the CPU's own instruction trace. core_pins
+-- and dma_step are the components' public, executable specifications.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/CPU_interrupts
+pub record Beat : Type 0 where
+    pub a : Point
+    pub input : Input
+
+abbrev pub beat : Point → Input → Beat
+beat a i = record { a = a; input = i }
+
+-- A low $4016 write on PUT may sample only on the following GET.
+-- The inductive invariant will quantify over every possible next input.
+-- A forecast grants no ticks or billed frames and cannot change the
+-- console. Select the released input at any actual observation endpoint.
+-- https://www.nesdev.org/wiki/Controller_reading
+abbrev pub released : Input
+released = record { pads = 0 ∷ 0 ∷ []; reset = false }
+
+abbrev pub reserve : Meter → Input → Meter
+reserve t i = record t { started = t.started || input_start_held i }
+
+abbrev pub first : List Beat → Input → Input
+first [] i = i
+first (x ∷ xs) i = x.input
+
+abbrev pub boundary_at : Phase → ℕ → Bool
+boundary_at Fetch step = true
+boundary_at Interrupt step = eqb step 0
+boundary_at _ step = false
+
+abbrev pub boundary : Cpu → Bool
+boundary c = boundary_at c.phase c.seq.step
+
+-- Keep the physical CPU phase, interrupt kind and sequencer visible.
+-- The constants used by unofficial opcodes are not part of Core.
+abbrev pub core : Cpu → Core
+core c = record {
+    a = c.a; x = c.x; y = c.y; s = c.s; p = c.p; pc = c.pc;
+    phase = elim c.phase [
+        Fetch ↦ PhFetch | Exec ↦ PhExec | Interrupt ↦ PhInterrupt | Jammed ↦ PhJammed ];
+    opcode = c.opcode; mode = c.seq.mode; op = c.seq.op; step = c.seq.step;
+    ptr = c.ptr; addr_lo = c.addr_lo; addr_hi = c.addr_hi; bus_data = c.«data»;
+    crossed = c.crossed;
+    int_kind = elim c.int_kind [
+        Reset ↦ IKReset | Nmi ↦ IKNmi | Irq ↦ IKIrq | Brk ↦ IKBrk ];
+    vec_nmi = c.vec_nmi;
+}
+
+abbrev pub writing : BusOp → Bool
+writing (Read _) = false
+writing (Write _ _) = true
+
+abbrev pub owner : Nes → BusOwner
+owner n = (dma_step n.dma (writing (core_pins (core n.cpu))) n.apu.odd_cycle).1
+
+abbrev pub granted : BusOwner → BusOp → List BusOp
+granted BusOwner.Cpu op = [ op ]
+granted _ _ = []
+
+abbrev pub grant : Nes → List BusOp
+grant n = granted (owner n) (core_pins (core n.cpu))
+
+abbrev pub ops : List Beat → List BusOp
+ops [] = []
+ops (x ∷ xs) = grant x.a.n ++ ops xs
+
+-- A suspended instruction is a trace from the last synchronization
+-- point with no intermediate retirement. Reset starts at step zero.
+pub data Open (h : CycleHooks) : Point → List Beat → Point → Type 0 where
+    fresh : {a : Point} → Open h a [] a
+    more : {a b : Point} {xs : List Beat} {i : Input} →
+        Open h a xs b → LegalInput i → boundary (next h b i).n.cpu ≡ false →
+        Open h a (xs ++ [ beat b i ]) (next h b i)
+
+-- No architectural change at a blocked fetch or across the initial
+-- RESET in L, whose power-on state already includes RESET.
+pub data Kind : Type 0 where
+    Idle Boot TakeNmi TakeIrq Invalid : Kind
+    Normal : Instr → Kind
+
+-- A proposed serialization of just one operation. Tick placement may
+-- depend on the whole block. It is not fixed at opcode fetch.
+pub record Plan : Type 0 where
+    pub kind : Kind
+    pub early : Bool
+    pub late : Bool
+    pub pads : Pads
+    pub mem : Mem
+    pub shift0 : ℕ
+    pub shift1 : ℕ
+
+-- Local invariants can mention the physical latches omitted by L.
+-- No field receives a game goal, a clock budget or any L run.
+pub record Model : Type 0 where
+    -- Cross-component constraints at the boundary. Examples include
+    -- RESET implies post-reset L registers and zero timer, and a
+    -- clear sticky DMC bit implies a silent physical DMC.
+    pub live : Nes → LState → Bool
+    pub lines : Cpu → Ppu → Bool → Bool → Bool → Bool → Bool
+    pub serial : Nes → Input → LPorts → Bool → Bool
+    pub timer : Nes → Bool → ℕ → Bool
+    pub choose : List Beat → Input → LState → Plan
+
+abbrev pub LineLink : Model → Nes → LState → Type 0
+LineLink m n s =
+    m.lines n.cpu n.ppu s.nmi_enabled s.vblank s.nmi_pending s.nmi_inhibit ≡ true
+
+abbrev pub SerialLink : Model → Nes → Input → LState → Type 0
+SerialLink m n i s = m.serial n i s.ports s.dmc_active ≡ true
+
+abbrev pub TimeLink : Model → Nes → LState → Type 0
+TimeLink m n s = m.timer n s.dmc_active s.until_tick ≡ true
+
+abbrev pub RegLink : List ℕ → Cpu → Regs → Type 0
+RegLink prg c r =
+    (r ≡ regs_of_cpu c) ⊎
+    ((c.phase ≡ Interrupt) × (c.int_kind ≡ Reset) × (c.seq.step ≡ 0)
+      × (r ≡ (l_power_on prg).regs))
+
+pub record Aligned (m : Model) (prg : List ℕ) (n : Nes) (i : Input) (s : LState) : Type 0 where
+    pub usable : m.live n s ≡ true
+    pub ram : s.ram ≡ n.ram
+    pub regs : RegLink prg n.cpu s.regs
+    pub signals : LineLink m n s
+    pub joy : SerialLink m n i s
+    pub time : TimeLink m n s
+
+-- A window ends on the next physical cycle, which need not finish
+-- the operation. The old L state belongs to the *first* cycle.
+pub record Window (h : CycleHooks) (m : Model) (prg : List ℕ) : Type 0 where
+    pub origin : Point
+    pub here : Point
+    pub past : List Beat
+    pub old : LState
+    pub input : Input
+    pub future : Input
+    pub synced : Aligned m prg origin.n (first past input) old
+    pub flight : Open h origin past here
+    pub valid : LegalInput input
+    pub possible : LegalInput future
+
+abbrev pub log : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → List Beat
+log w = w.past ++ [ beat w.here w.input ]
+
+abbrev pub plan : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Plan
+plan {h} {m} {prg} w = m.choose (log w) w.future w.old
+
+abbrev pub final : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Point
+final {h} {m} {prg} w = next h w.here w.input
+
+abbrev pub retiring : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Bool
+retiring w = boundary (final w).n.cpu
+
+-- A closing cycle inside a CPU operation may update stack RAM or
+-- repeat a byte unchanged (old-value write of a read-modify-write).
+abbrev pub Transient : List ℕ → BusOp → Type 0
+Transient ram (Read _) = ⊤
+Transient ram (Write a d) = is_ram_addr a ≡ true →
+    ((256 ≤ a % 2048) × (a % 2048 < 512)) ⊎ (d % 256 ≡ ram_read ram a)
+
+-- Local CPU facts for the bus adapter. The Mem used by the current L
+-- must reproduce the register result and access sequence of the real
+-- (potentially stateful) bus oracle. It need not reproduce discarded reads.
+abbrev pub before_op : LState → Plan → LState
+before_op s p = cond p.early (tick_state s) s
+
+abbrev pub execute : List ℕ → LState → Plan → Kind → LState
+execute prg s p (Normal k) = finish_instr_state s p.pads p.mem k p.shift0 p.shift1
+execute prg s p TakeNmi = nmi_state prg s
+execute prg s p TakeIrq = irq_state prg s
+execute prg s p _ = s
+
+abbrev pub after_op : List ℕ → LState → Plan → LState
+after_op prg s p = execute prg (before_op s p) p p.kind
+
+abbrev pub updated : List ℕ → LState → Plan → LState
+updated prg s p =
+    let z = after_op prg s p in
+    cond p.late (tick_state z) z
+
+abbrev pub cpu_trace : Regs → Plan → Kind → List BusOp
+cpu_trace r p (Normal k) = trace_instr (record { regs = r; mem = p.mem }) k
+cpu_trace r p TakeNmi = trace_nmi r
+cpu_trace r p TakeIrq = trace_irq r
+cpu_trace r p Boot = trace_reset power_on_raw_regs
+cpu_trace r p _ = []
+
+abbrev pub cpu_result : List ℕ → List ℕ → Regs → Plan → Kind → Regs
+cpu_result prg ram r p (Normal k) = (exec_instr (record { regs = r; mem = p.mem }) k).regs
+cpu_result prg ram r p TakeNmi =
+    (exec_nmi (record { regs = r; mem = rom_ram_mem prg ram })).regs
+cpu_result prg ram r p TakeIrq =
+    (exec_irq (record { regs = r; mem = rom_ram_mem prg ram })).regs
+cpu_result prg ram r p _ = r
+
+abbrev pub Decodes : Check → Regs → Mem → Kind → Type 0
+Decodes check r mem (Normal k) = decode_official (mem r.pc) ≡ some k
+Decodes check r mem Invalid =
+    (k : Instr) → decode_official (mem r.pc) ≡ some k → check r mem k ≡ true → ⊥
+Decodes check r mem _ = ⊤
+
+abbrev pub NeedsRead : Kind → Type 0
+NeedsRead (Normal _) = ⊤
+NeedsRead Invalid = ⊤
+NeedsRead _ = ⊥
+
+abbrev pub Permitted : LState → Kind → Type 0
+Permitted s TakeNmi = (s.nmi_pending ≡ true) × (s.nmi_inhibit ≡ false)
+Permitted s TakeIrq = flag_i s.regs.p ≡ false
+Permitted s Invalid = ⊥
+Permitted s _ = ⊤
+
+abbrev pub pulse-of : Plan → Kind → Bool
+pulse-of p (Normal _) = start_held p.pads
+pulse-of p _ = false
+
+abbrev pub pulse : Plan → Bool
+pulse p = pulse-of p p.kind
+
+-- This is the address-by-address portion of MemAgrees. The two joypad
+-- conditions are supplied separately, since they depend on serial timing.
+abbrev pub Memory : List ℕ → List ℕ → Mem → Type 0
+Memory prg ram mem =
+    (a : ℕ) → a < 65536 →
+    (mem a < 256) × (is_ram_addr a ≡ true → mem a ≡ ram_read ram a)
+    × (is_prg_addr a ≡ true → mem a ≡ prg_read prg a)
+
+abbrev pub Joy : LState → Pads → Mem → Type 0
+Joy s pads mem =
+    (a : ℕ) → a < 65536 →
+    (is_joy0 a ≡ true → (bit_and (mem a) 30 ≡ 0)
+        × (joy_port_exact s ≡ true → bit_and (mem a) 31 ≡ bit_and (port_shift_val s.ports 0 pads) 1))
+    × (is_joy1 a ≡ true → (bit_and (mem a) 30 ≡ 0)
+        × (joy_port_exact s ≡ true → bit_and (mem a) 31 ≡ bit_and (port_shift_val s.ports 1 pads) 1))
+
+-- A Start attached to the operation must have been held by its end.
+-- If followed by a tick it must already have been held by that tick.
+-- Earlier, unobserved pulses are perfectly legal.
+abbrev pub Causal : Meter → Meter → Plan → Type 0
+Causal a b p = pulse p ≡ true →
+    (b.started ≡ true) × (p.late ≡ true → a.billed < b.billed)
+
+abbrev pub Spaced : List ℕ → LState → Plan → Type 0
+Spaced prg s p =
+    (p.early ≡ true → s.until_tick ≡ 0)
+    × (p.late ≡ true → (after_op prg s p).until_tick ≡ 0)
+
+abbrev pub Good : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
+Good w = ((plan w).kind ≡ Invalid → ⊥)
+
+abbrev pub Complete : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
+Complete w = Good w × (retiring w ≡ true)
+
+-- One set of component obligations for a concrete powered-on console.
+-- No field asserts reachability in L, any lower bound, closure over an
+-- arbitrary input list, or the existence of a path projecting a window.
+pub record R1Deps (check : Check) (h : CycleHooks) (prg : List ℕ) (n : Nes) : Type 0 where
+    pub model : Model
+    pub initial : IsNromPowerOn' prg n → (i : Input) → LegalInput i →
+        (model.live n (l_power_on prg) ≡ true) × LineLink model n (l_power_on prg)
+        × SerialLink model n i (l_power_on prg) × TimeLink model n (l_power_on prg)
+    pub writes : (w : Window h model prg) → Good w →
+        (final w).n.ram ≡ apply_ram_writes w.here.n.ram (grant w.here.n)
+    pub interim : (w : Window h model prg) → Good w → retiring w ≡ false →
+        w.here.n.ram ≡ apply_ram_writes w.old.ram (ops w.past) →
+        (op : BusOp) → grant w.here.n ≡ [ op ] → Transient w.here.n.ram op
+    pub decode : (w : Window h model prg) →
+        Decodes check w.old.regs (plan w).mem (plan w).kind
+    pub memory : (w : Window h model prg) → NeedsRead (plan w).kind →
+        Memory prg w.old.ram (plan w).mem
+    pub pads : (w : Window h model prg) → NeedsRead (plan w).kind →
+        PadsValid (plan w).pads × Joy w.old (plan w).pads (plan w).mem
+    pub bus : (w : Window h model prg) → Complete w →
+        ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind
+    pub registers : (w : Window h model prg) → Complete w →
+        RegLink prg (final w).n.cpu
+            (cpu_result prg w.old.ram w.old.regs (plan w) (plan w).kind)
+    pub interrupt : (w : Window h model prg) → Complete w →
+        Permitted (before_op w.old (plan w)) (plan w).kind
+    pub ticks : (w : Window h model prg) → Complete w →
+        (final w).meter.ticks ≡ w.origin.meter.ticks + unit (plan w).early + unit (plan w).late
+    pub sampling : (w : Window h model prg) → Complete w →
+        Causal w.origin.meter (reserve (final w).meter w.future) (plan w)
+    pub gap : (w : Window h model prg) → Complete w → Spaced prg w.old (plan w)
+    pub preserves : (w : Window h model prg) → Complete w →
+        model.live (final w).n (updated prg w.old (plan w)) ≡ true
+    pub nmi : (w : Window h model prg) → Complete w →
+        LineLink model (final w).n (updated prg w.old (plan w))
+    pub ports : (w : Window h model prg) → Complete w →
+        SerialLink model (final w).n w.future (updated prg w.old (plan w))
+    pub dma : (w : Window h model prg) → Complete w →
+        TimeLink model (final w).n (updated prg w.old (plan w))

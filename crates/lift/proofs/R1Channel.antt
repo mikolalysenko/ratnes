@@ -1,0 +1,108 @@
+-- Discharge a whole-window duration bound using one-cycle bus
+-- and signal observations. No restriction on the DMC rate or on
+-- the spacing of individual requests is part of the interface.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.lift.crate.proofs.R1Arbiter use arbiter
+from Rattle.lift.crate.proofs.R1Arbitration use Rule, halted, path, pins
+from Rattle.lift.crate.proofs.R1Charges use starts
+from Rattle.lift.crate.proofs.R1Contention use Clocked, Pair
+from Rattle.lift.crate.proofs.R1DotStep use Divider, single
+from Rattle.lift.crate.proofs.R1Duration use Budget
+from Rattle.lift.crate.proofs.R1Oam use Silent, credit, next as remaining
+from Rattle.lift.crate.proofs.R1Prepay use Local, TimerReady, budget
+from Rattle.lift.crate.proofs.R1Priority use fuel, meter, weight
+from Rattle.lift.crate.proofs.R1Stalls use Progress, duration
+from Rattle.lift.crate.proofs.R1Timer use nmi
+from Rattle.lift.crate.proofs.R1Timing use Margin
+from Rattle.lift.crate.proofs.R1Window use Slots
+from Rattle.lift.specs.R1 use
+    Beat, Complete, LegalInput, Model, Open, Point, Window, boundary, cpu_trace, final,
+    grant, granted, log, next, ops, owner, plan, retiring, updated, writing
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as BusOwner
+from RattleGenerated.Prelude use Bool, List, [], false, length, not, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub result : Nes → Pair
+result a = dma_step a.dma (writing (pins a)) a.apu.odd_cycle
+
+pub record Cycle (a z : Nes) : Type 0 where
+    pub offset : a.dma.oam_offset < 256
+    pub byte : ℕ
+    pub finish : (owner a ≡ BusOwner.Cpu → starts (pins a) ≡ false) →
+        credit z ≡ remaining (result a) a.apu.odd_cycle byte
+    pub parity : z.apu.odd_cycle ≡ not a.apu.odd_cycle
+    pub active : halted a → z.dma.oam_active ≡ (result a).0.oam_active
+    pub schedule : halted a → Clocked (result a).0.dmc_phase z.dma.dmc_phase
+        a.apu.dmc.bits_remaining z.apu.dmc.bits_remaining
+    pub holds : halted a →
+        (boundary a.cpu ≡ boundary z.cpu) × (writing (pins z) ≡ false)
+
+pub quiet : (a z : Nes) → Cycle a z → Silent a.dma → Rule a z
+quiet a z info silent = record {
+    quiet = silent; offset = info.offset; byte = info.byte;
+    finish = info.finish; holds = info.holds
+}
+
+-- On a stall the actual remaining credit equals the arbitration
+-- projection. Isolate parity here so we do not need to rewrite
+-- inside left z.dma z.apu.odd_cycle a second time.
+pub reduce : (a z : Nes) → Cycle a z → halted a →
+    1 + weight z ≤ weight a
+reduce a z info hold =
+    let p = result a in
+    let g = a.apu.odd_cycle in
+    let x = a.apu.dmc.bits_remaining in
+    let y = z.apu.dmc.bits_remaining in
+    let q = z.dma.dmc_phase in
+    let eq : weight z ≡ meter (remaining p g info.byte) p.0.oam_active q (not g) y =
+        ap (λ c. meter c z.dma.oam_active q z.apu.odd_cycle y)
+           (info.finish (λ cpu. elim (hold cpu) [ ]))
+        ∙ ap (λ b. meter (remaining p g info.byte) b q z.apu.odd_cycle y) (info.active hold)
+        ∙ ap (λ f. meter (remaining p g info.byte) p.0.oam_active q f y) info.parity in
+    elim (arbiter a.dma (writing (pins a)) g x info.offset) [
+      inl cpu ↦ elim (hold cpu) [ ]
+    | inr debit ↦ rw eq (debit info.byte y q (info.schedule hold))
+    ]
+
+no-grant : (a : Nes) → grant a ≡ [] → halted a
+no-grant a empty cpu =
+    let none : granted BusOwner.Cpu (pins a) ≡ [] = rw cpu at empty in
+    grind only none
+
+-- This premise can be proved by an invariant over the prefixes of
+-- one CPU operation. A CPU write with DMC enable can be the last
+-- cycle of that operation, so silence refers to the pre-state.
+pub record Chip {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) : Type 0 where
+    pub cycle : (xs : List Beat) (b : Point) (i : Input) →
+        Open h w.origin xs b → LegalInput i → Cycle b.n (next h b i).n
+    pub dots : (xs : List Beat) (b : Point) (i : Input) →
+        Open h w.origin xs b → LegalInput i → Divider h b i
+    pub silent : w.old.dmc_active ≡ false →
+        (xs : List Beat) (b : Point) → Open h w.origin xs b → Silent b.n.dma
+    pub order : Slots w.origin (final w) (plan w)
+    pub late : (plan w).late ≡ true → nmi (plan w).kind ≡ false
+    pub source : (updated prg w.old (plan w)).dmc_active ≡ false →
+        nmi (plan w).kind ≡ true → Margin (final w).n.ppu
+    pub ready : TimerReady (plan w).kind w.old.until_tick
+
+pub timing : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) → Chip w → Complete w →
+    ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind → Budget credit w
+timing {h} w chip complete bus =
+    let rule : Progress h w.origin = λ xs b i prior ok halt.
+        reduce b.n (next h b i).n (chip.cycle xs b i prior ok) (no-grant b.n halt) in
+    let facts : Local w = record {
+        dots = single h w.origin chip.dots;
+        active = λ _. omega only (duration w rule bus);
+        order = chip.order; late = chip.late; source = chip.source; ready = chip.ready;
+        silent = λ off. path w (λ xs b i prior ok.
+            quiet b.n (next h b i).n (chip.cycle xs b i prior ok) (chip.silent off xs b prior))
+            complete.1
+    } in
+    budget w facts bus

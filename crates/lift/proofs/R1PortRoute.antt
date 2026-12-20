@@ -1,0 +1,144 @@
+-- Discharge R1Serial.Route from the physical port updates. A
+-- stalled fetch remains at its boundary. Other silent windows
+-- execute all grants consecutively, including interrupt entry.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/Controller_reading
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Channel use Chip
+from Rattle.lift.crate.proofs.R1Hook use after
+from Rattle.lift.crate.proofs.R1NoLoad use Pins
+from Rattle.lift.crate.proofs.R1Order use All
+from Rattle.lift.crate.proofs.R1PadChoice use Selected, last
+from Rattle.lift.crate.proofs.R1PortBus use Outside, ordinary, passive
+from Rattle.lift.crate.proofs.R1PortCycle use Port, port, repeated, stay, step
+from Rattle.lift.crate.proofs.R1PortEnd use Matches, matches, suffix
+from Rattle.lift.crate.proofs.R1PortPath use Flow, head, path
+from Rattle.lift.crate.proofs.R1PortTail use Single, Trail, apply, wire
+from Rattle.lift.crate.proofs.R1Ready use pc
+from Rattle.lift.crate.proofs.R1Separate use Either
+from Rattle.lift.crate.proofs.R1Serial use Calm, Rest, Route, Target, done, quiet
+from Rattle.lift.crate.proofs.R1Stream use All as Grants, Pause, classify, none, single
+from Rattle.lift.crate.proofs.R1Timer use stays
+from Rattle.lift.specs.Machine use is_joy0, is_joy1
+from Rattle.lift.specs.R1 use
+    Beat, Boot, Complete, Idle, Invalid, Kind, Model, Normal, Plan, TakeIrq, TakeNmi, Window,
+    beat, boundary, cpu_trace, final, first, fresh, log, ops, owner, plan, updated
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes
+from RattleGenerated.Prelude use Bool, List, [], false, not, true, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Neutral : BusOp → Type 0
+Neutral (Read a) = (is_joy0 a ≡ false) × (is_joy1 a ≡ false)
+Neutral (Write a _) = is_joy0 a ≡ false
+
+abbrev pub Legal : Kind → List BusOp → Type 0
+Legal (Normal _) xs = Single xs × (xs ≡ [] → ⊥)
+Legal _ xs = All Neutral xs
+
+abbrev pub Quiet : Port → Port → Type 0
+Quiet p q = Calm p.0 p.1 q.0 q.1
+
+neutral : (p : Port) (i : Input) (op : BusOp) → Neutral op → step p i op ≡ stay p i
+neutral p i (Read a) ok =
+    ap (λ q. (q, not p.1)) (passive p.0 p.1 i.pads a ok.0 ok.1)
+neutral p i (Write a v) ok =
+    ap (λ q. (q, not p.1)) (ordinary p.0 p.1 i.pads (Write a v) ok)
+
+pub calm : (p q : Port) (xs : List Beat) → Flow p xs q → All Neutral (ops xs) → Quiet p q
+calm p q [] flow legal = rw flow done
+calm p q (x ∷ xs) flow legal =
+    let issued = single x.a.n flow.0 in
+    let op = pins x.a.n in
+    let ok : All Neutral (op ∷ ops xs) = rw issued at legal in
+    let tail = calm (apply x op) q xs flow.3 ok.1 in
+    let same = neutral (port x.a.n) x.input op ok.0 in
+    rw flow.1 (quiet x.input.pads (subst (λ z. Quiet z q) same tail))
+
+abbrev Tail : Port → Port → Input → Input → Plan → Kind → List Beat → Type 0
+Tail p q i f b (Normal _) xs = Trail b.pads f (stay p i) (ops xs) q
+Tail p q i f b _ xs = Quiet (stay p i) q
+
+pub follow : (p q : Port) (i f : Input) (b : Plan) (k : Kind) (a : ℕ) (xs : List Beat) →
+    Flow (stay p i) xs q → Legal k (Read a ∷ ops xs) → Matches (last xs) f b.pads →
+    Tail p q i f b k xs
+follow p q i f b (Normal _) a xs flow safe sample =
+    wire b.pads f (stay p i) q xs flow safe.0.1 sample
+follow p q i f b Boot a xs flow safe _ = calm (stay p i) q xs flow safe.1
+follow p q i f b TakeNmi a xs flow safe _ = calm (stay p i) q xs flow safe.1
+follow p q i f b TakeIrq a xs flow safe _ = calm (stay p i) q xs flow safe.1
+follow p q i f b Idle a xs flow safe _ = calm (stay p i) q xs flow safe.1
+follow p q i f b Invalid a xs flow safe _ = calm (stay p i) q xs flow safe.1
+
+mount : (n z : Nes) (i f : Input) (p : Plan) (k : Kind) (a : ℕ) (xs : List Beat) →
+    Neutral (Read a) → Tail (port n) (port z) i f p k xs →
+    Route n z i f p k (Read a ∷ ops xs)
+mount n z i f p (Normal _) a xs ok trail = (a, ops xs, refl, ok.0, ok.1, trail)
+mount n z i f p Idle a xs ok trail = trail
+mount n z i f p Boot a xs ok trail = trail
+mount n z i f p TakeNmi a xs ok trail = trail
+mount n z i f p TakeIrq a xs ok trail = trail
+mount n z i f p Invalid a xs ok trail = trail
+
+pub routed : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) → boundary w.origin.n.cpu ≡ true → Outside w.origin.n.cpu.pc →
+    Flow (port w.origin.n) (log w) (port (final w).n) → Legal (plan w).kind (ops (log w)) →
+    Matches (last (log w)) w.future (plan w).pads →
+    Route w.origin.n (final w).n (first w.past w.input) w.future
+        (plan w) (plan w).kind (ops (log w))
+routed w edge away flow legal sample =
+    let n = w.origin.n in
+    let z = (final w).n in
+    let p = plan w in
+    let i = first w.past w.input in
+    let x = beat w.origin i in
+    let start = head w.input w.flight in
+    let xs = start.0 in
+    let stream : Flow (port n) (x ∷ xs) (port z) = rw start.1 at flow in
+    let addr = pc n edge in
+    let cpu = single n stream.0 ∙ ap (λ op. [ op ]) addr in
+    let eq : ops (log w) ≡ Read n.cpu.pc ∷ ops xs = rw (start.1, cpu) refl in
+    let ok : Neutral (Read n.cpu.pc) = (grind only away, grind only away) in
+    let same = ap (step (port n) i) addr ∙ neutral (port n) i (Read n.cpu.pc) ok in
+    let next = subst (λ r. Flow r xs (port z)) same stream.3 in
+    let last-ok = suffix x xs w.future p.pads (subst (λ zs. Matches (last zs) w.future p.pads) start.1 sample) in
+    let tail = follow (port n) (port z) i w.future p p.kind n.cpu.pc xs
+        next (subst (Legal p.kind) eq legal) last-ok in
+    subst (Route n z i w.future p p.kind) (sym eq) (mount n z i w.future p p.kind n.cpu.pc xs ok tail)
+
+stall : (n z : Nes) (i f : Input) (p : Plan) (k : Kind) →
+    Legal k [] → port z ≡ stay (port n) i → Route n z i f p k []
+stall n z i f p (Normal _) bad held = absurd (bad.1 refl)
+stall n z i f p Idle legal held = subst (Quiet (stay (port n) i)) (sym held) done
+stall n z i f p Boot legal held = subst (Quiet (stay (port n) i)) (sym held) done
+stall n z i f p TakeNmi legal held = subst (Quiet (stay (port n) i)) (sym held) done
+stall n z i f p TakeIrq legal held = subst (Quiet (stay (port n) i)) (sym held) done
+stall n z i f p Invalid legal held = subst (Quiet (stay (port n) i)) (sym held) done
+
+pub target : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) → Chip w → Pins ch w.origin →
+    boundary w.origin.n.cpu ≡ true → Outside w.origin.n.cpu.pc → Complete w →
+    Selected w → Either (ops (log w)) → Legal (plan w).kind (ops (log w)) →
+    ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind → Target w
+target {ch} {m} {prg} w chip pin edge away complete chosen sep safe bus off =
+    let start = stays prg w.old (plan w) off in
+    elim (classify w chip edge complete start bus) [
+      inr full ↦ routed w edge away (path {ch = ch} w pin full) safe (matches w chosen sep)
+    | inl pause ↦
+        let n = w.origin.n in
+        let z = (final w).n in
+        let p = plan w in
+        let none-issued = none (owner n) (pins n) pause.0 in
+        let eq : ops (log w) ≡ [] = rw (pause.2, pause.1, none-issued) refl in
+        let same : port z ≡ stay (port n) w.input =
+            ap (λ a. port (after ch a w.input)) pause.1
+                ∙ repeated ch w.origin w.input (pin [] w.origin fresh) w.valid (pc n edge) away in
+        let idle = stall n z w.input w.future p p.kind (subst (Legal p.kind) eq safe) same in
+        let begin = subst (λ xs. Route n z (first xs w.input) w.future p p.kind []) (sym pause.2) idle in
+        subst (Route n z (first w.past w.input) w.future p p.kind) (sym eq) begin
+    ]

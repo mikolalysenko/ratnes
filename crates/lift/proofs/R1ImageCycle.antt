@@ -1,0 +1,95 @@
+-- Transport the same immutable program through the whole cycle.
+-- An NROM CPU write can change PRG RAM, so the statement compares
+-- only the board tag and the program bytes, even for DMA.
+-- https://www.nesdev.org/wiki/NROM
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.cart.types use Board, Cart
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.R1Action use checked
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1Hook use Pin, after, before, clear
+from Rattle.lift.crate.proofs.R1Image use Keeps, cpu-clock, extend, identity, ppu-tick
+from Rattle.lift.crate.proofs.R1NoLoad use Pins as Routed
+from Rattle.lift.crate.proofs.R1Ready use op
+from Rattle.lift.crate.proofs.R1Slice use
+    access, actor, finish, first, instant, last, late, lines, second, tail, third, updated
+from Rattle.lift.specs.R1 use Beat, LegalInput, Open, Point, fresh, more
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks, run_ppu_loop_spec, run_ppu_spec
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, false, leb, length, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+loop : (p : Ppu) (c : Cart) (v : Video) (w d t k : ℕ) →
+    Keeps c (run_ppu_loop_spec p c v w d t k).1
+loop p c v w d t zero = identity c
+loop p c v w d t (suc k) = elim (cases-bit (leb w t)) [
+    inr stop ↦ rw stop (identity c)
+  | inl run ↦
+    let s = ppu_tick p c v in
+    let z = run_ppu_loop_spec s.0 s.1 s.2 (w + d) d t k in
+    rw run (extend c s.1 z.1 (ppu-tick p c v) (loop s.0 s.1 s.2 (w + d) d t k))
+  ]
+
+slice : (n : Nes) (o : Output) (t : ℕ) → Keeps n.cart (run_ppu_spec n t o).0.cart
+slice n o t = loop n.ppu n.cart o.video n.clock.ppu_wait (ppu_div n.region) t 5
+
+pre : (a : Nes) (f : Pins) (o : Output) → Keeps a.cart (first a f o).0.cart
+pre a f o =
+    let n = record a { dma = (dma_step a.dma f.write a.apu.odd_cycle).0 } in
+    slice n o (instant a f)
+
+sample : (n : Nes) (k : Owner) (v : ℕ) (test : Bool) → Keeps n.cart (updated n k v test).0.cart
+sample n k v false = identity n.cart
+sample n k v true = identity n.cart
+
+pub cycle : (a : Nes) (f : Pins) (i : Input) (o : Output) →
+    op f ≡ pins a → f.«data» < 256 → i.reset ≡ false → Keeps a.cart (finish a f i o).cart
+cycle a f i o exact byte off =
+    let t = timing_spec a.region in
+    let x = (first a f o).0 in
+    let y = (access a f i o).0 in
+    let u = (second a f i o).0 in
+    let v = (lines a f i o).0 in
+    let z = late a f i o in
+    let a1 = extend a.cart x.cart y.cart (pre a f o) (checked a f i o exact byte).base.5 in
+    let a2 = extend a.cart y.cart u.cart a1 (slice y (first a f o).1 t.lines_at) in
+    let s = sample u (actor a f) (access a f i o).1
+        (is_ppu_status_read_spec (actor a f) f.write f.addr) in
+    let a3 = extend a.cart u.cart v.cart a2 s in
+    let a4 = extend a.cart v.cart z.cart a3 (slice v (second a f i o).1 t.cpu_div) in
+    subst (λ n. Keeps a.cart n.cart) (sym (last a f i o off))
+        (extend a.cart z.cart (tail z i.pads).cart a4 (cpu-clock z.cart))
+
+pub step : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i →
+    Keeps b.n.cart (after ch b i).cart
+step ch b i pin legal =
+    let f = ch.pins b.n.cpu in
+    cycle (clear b.n) f i b.out (selected b.n.cpu f pin.0) pin.1 legal.0
+
+pub path : {ch : CpuHooks} {a b : Point} {xs : List Beat} →
+    Routed ch a → Open (nes_cycle_hooks ch) a xs b → Keeps a.n.cart b.n.cart
+path {a = a} pin fresh = identity a.n.cart
+path {ch} {a} {b = z} pin (more {b = b} {xs = xs} {i = i} run ok _) =
+    extend a.n.cart b.n.cart z.n.cart (path {ch = ch} pin run) (step ch b i (pin xs b run) ok)
+
+abbrev pub Image : List ℕ → Cart → Type 0
+Image prg c = (c.board ≡ Board.Nrom) × (0 < length c.rom.prg) × (c.rom.prg ≡ prg)
+
+pub carry : {prg : List ℕ} (c z : Cart) → Image prg c → Keeps c z → Image prg z
+carry c z h fixed =
+    let p = fixed h.0 in (p.0, rw p.1 h.1, p.1 ∙ h.2)
+
+pub at-bus : {ch : CpuHooks} {a : Point} {prg : List ℕ} →
+    Routed ch a → Image prg a.n.cart → (xs : List Beat) (b : Point) →
+    Open (nes_cycle_hooks ch) a xs b → Image prg (before ch b).cart
+at-bus {ch} {a} pin image xs b run =
+    let mid = carry a.n.cart b.n.cart image (path {ch = ch} pin run) in
+    carry b.n.cart (before ch b).cart mid (pre (clear b.n) (ch.pins b.n.cpu) b.out)

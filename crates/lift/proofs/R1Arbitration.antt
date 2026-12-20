@@ -1,0 +1,162 @@
+-- Recover the hypotheses of the OAM time bound by considering one
+-- bus operation at a time. No progress assumption is needed for a
+-- CPU held at Fetch. A stalled interior operation must remain a read
+-- up to the next grant, even if the address on the pins changes.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.CycleStep use core_pins
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Charges use
+    Block, Trace, grant as issued, keep, spend, stall, starts, stop
+from Rattle.lift.crate.proofs.R1Oam use Silent, credit, next as remaining
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Model, Open, Point, Window, beat, boundary, core, final, fresh, grant,
+    granted, log, more, next, ops, owner, retiring, writing
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as BusOwner
+from RattleGenerated.Prelude use
+    Bool, List, [], false, length, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub pins : Nes → BusOp
+pins n = core_pins (core n.cpu)
+
+abbrev pub halted : Nes → Type 0
+halted n = owner n ≡ BusOwner.Cpu → ⊥
+
+-- The only fields affected by the bus that enter the potential are
+-- parity, OAM active/pending, offset and byte-valid. A CPU write to
+-- $4014 can replace the transfer and needs no postcondition here.
+pub record Rule (a z : Nes) : Type 0 where
+    pub quiet : Silent a.dma
+    pub offset : a.dma.oam_offset < 256
+    pub byte : ℕ
+    pub finish : (owner a ≡ BusOwner.Cpu → starts (pins a) ≡ false) →
+        credit z ≡ remaining (dma_step a.dma (writing (pins a)) a.apu.odd_cycle)
+                            a.apu.odd_cycle byte
+    pub holds : halted a →
+        (boundary a.cpu ≡ boundary z.cpu) × (writing (pins z) ≡ false)
+
+owner-case : (o : BusOwner) (op : BusOp) →
+    ((o ≡ BusOwner.Cpu) × (granted o op ≡ [ op ]))
+    ⊎ ((o ≡ BusOwner.Cpu → ⊥) × (granted o op ≡ []))
+owner-case BusOwner.Cpu op = inl (refl, refl)
+owner-case BusOwner.HaltRepeat op = inr (λ x. grind only x, refl)
+owner-case (BusOwner.OamRead _) op = inr (λ x. grind only x, refl)
+owner-case (BusOwner.OamWrite _) op = inr (λ x. grind only x, refl)
+owner-case (BusOwner.DmcRead _) op = inr (λ x. grind only x, refl)
+
+abbrev Result : Bool → ℕ → ℕ → ℕ → BusOp → List BusOp → Type 0
+Result first x z n op xs =
+    Trace first x z n xs × (writing op ≡ false → Block first xs)
+
+-- If the suffix starts at a boundary it can be empty. In the middle
+-- of an operation there has to be another CPU grant before retirement.
+abbrev pub Estimate : Type 0
+Estimate = Nes → List BusOp → ℕ
+
+-- The reserve can include an allowance for each future grant.
+-- The rule for a page write still permits replacement of the
+-- reserve because only writes can remain in the operation.
+pub record Pay (f : Estimate) (a z : Nes) : Type 0 where
+    pub grant : owner a ≡ BusOwner.Cpu → (ys : List BusOp) →
+        starts (pins a) ≡ false → f z ys ≤ f a (pins a ∷ ys)
+    pub stall : halted a → (ys : List BusOp) → 1 + f z ys ≤ f a ys
+    pub holds : halted a → (boundary a.cpu ≡ boundary z.cpu) × (writing (pins z) ≡ false)
+
+abbrev Chain : Estimate → Point → List Beat → Point → Type 0
+Chain f a xs b =
+    (first : Bool) → (boundary a.n.cpu ≡ true → first ≡ true) →
+    Result first (f a.n (ops xs)) (f b.n []) (length xs) (pins a.n) (ops xs)
+
+read : (first : Bool) (op : BusOp) (xs : List BusOp) →
+    writing op ≡ false → Block first (op ∷ xs)
+read first (Read _) xs _ = tt
+read first (Write _ _) xs off = grind only off
+
+cpu : (a z : Nes) (step : Rule a z) → starts (pins a) ≡ false → credit z ≤ credit a
+cpu a z step off =
+    let after = step.finish (λ _. off) in
+    let before = keep a.dma (writing (pins a)) a.apu.odd_cycle step.byte step.quiet step.offset in
+    omega only (after, before)
+
+dma : (a z : Nes) (step : Rule a z) → halted a → 1 + credit z ≤ credit a
+dma a z step wait =
+    let after = step.finish (λ got. elim (wait got) [ ]) in
+    let before = spend a.dma (writing (pins a)) a.apu.odd_cycle step.byte step.quiet step.offset wait in
+    omega only (after, before)
+
+extend : (f : Estimate) (a z b : Point) (i : Input) (xs : List Beat) →
+    Pay f a.n z.n → Chain f z xs b →
+    Trace false (f z.n (ops xs)) (f b.n []) (length xs) (ops xs) →
+    Chain f a (beat a i ∷ xs) b
+extend f a z b i xs step tail trace first initial =
+    let op = pins a.n in
+    let len : length (beat a i ∷ xs) ≡ 1 + length xs = omega in
+    let goal : List BusOp → Type 0 = λ ys.
+        Result first (f a.n ys) (f b.n []) (1 + length xs) op ys in
+    let out : goal (grant a.n ++ ops xs) = elim (owner-case (owner a.n) op) [
+        inl got ↦
+            let eq : grant a.n ++ ops xs ≡ op ∷ ops xs = ap (λ ys. ys ++ ops xs) got.1 in
+            subst goal (sym eq) (issued (step.grant got.0 (ops xs)) trace, read first op (ops xs))
+      | inr held ↦
+            let eq : grant a.n ++ ops xs ≡ ops xs = ap (λ ys. ys ++ ops xs) held.1 in
+            let same = step.holds held.0 in
+            let rest = tail first (λ done. initial (same.0 ∙ done)) in
+            let block = rest.1 same.1 in
+            subst goal (sym eq) (stall block (step.stall held.0 (ops xs)) rest.0, λ _. block)
+      ] in
+    rw len out
+
+-- Turn the snoc-indexed Open prefix around once, prepending each
+-- recorded cycle to a suffix that already ends at a retirement.
+join : (xs : List Beat) (x : Beat) (ys : List Beat) →
+    (xs ++ [ x ]) ++ ys ≡ xs ++ (x ∷ ys)
+join [] x ys = refl
+join (a ∷ xs) x ys = ap (λ rest. a ∷ rest) (join xs x ys)
+
+abbrev pub Rules : CycleHooks → Point → Type 0
+Rules h a = (xs : List Beat) (b : Point) (i : Input) →
+    Open h a xs b → LegalInput i → Rule b.n (next h b i).n
+
+abbrev pub Payments : Estimate → CycleHooks → Point → Type 0
+Payments f h a = (xs : List Beat) (b : Point) (i : Input) →
+    Open h a xs b → LegalInput i → Pay f b.n (next h b i).n
+
+prefix : {h : CycleHooks} {a z : Point} {xs : List Beat} (f : Estimate) →
+    Payments f h a → Open h a xs z → (b : Point) (ys : List Beat) →
+    Chain f z ys b → Chain f a (xs ++ ys) b
+prefix f rules fresh b ys tail = tail
+prefix {h} {a} {z} f rules (more {b = c} {xs = xs} {i = i} old valid inside) b ys tail =
+    let step = rules xs c i old valid in
+    let rest = (tail false (λ hit. grind only (inside, hit))).0 in
+    let longer = extend f c z b i ys step tail rest in
+    subst (λ zs. Chain f a zs b) (sym (join xs (beat c i) ys))
+        (prefix f rules old b (beat c i ∷ ys) longer)
+
+pub paid : {h : CycleHooks} {m : Model} {prg : List ℕ} (f : Estimate)
+    (w : Window h m prg) → Payments f h w.origin → retiring w ≡ true →
+    Trace true (f w.origin.n (ops (log w))) (f (final w).n []) (length (log w)) (ops (log w))
+paid f w rules done =
+    let b = final w in
+    let empty : Chain f b [] b = λ first h. (stop, λ _. h done) in
+    let last = extend f w.here b b w.input []
+        (rules w.past w.here w.input w.flight w.valid) empty stop in
+    let all = prefix f rules w.flight b [ beat w.here w.input ] last in
+    (all true (λ _. refl)).0
+
+pub path : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) → Rules h w.origin → retiring w ≡ true →
+    Trace true (credit w.origin.n) (credit (final w).n) (length (log w)) (ops (log w))
+path {h} w rules done =
+    paid (λ n _. credit n) w (λ xs b i past ok.
+        let z = (next h b i).n in
+        let step = rules xs b i past ok in
+        record {
+            grant = λ _ _. cpu b.n z step;
+            stall = λ hold _. dma b.n z step hold;
+            holds = step.holds
+        }) done

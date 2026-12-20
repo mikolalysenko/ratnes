@@ -1,0 +1,179 @@
+-- The RAM part of the forward simulation. No abstract write, no
+-- instruction-wide agreement assumption and no game-specific memory mask.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.CycleStep use core_pins
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_irq, trace_nmi
+from Rattle.cpu.specs.Instructions use Instr, Regs, hi8, lo8, push_s, stack_addr
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, with_flag
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.specs.Machine use
+    LState, Pads, TraceAcc, apply_bus_op, apply_ram_writes, apply_trace,
+    finish_instr_state, is_ram_addr, ram_read, tick_state
+from Rattle.lift.specs.R1 use
+    Beat, Boot, Idle, Invalid, Kind, Normal, Outside, Plan, SameData, TakeIrq, TakeNmi,
+    Transient, after_op, beat, before_op, core, cpu_result, cpu_trace, execute, grant,
+    granted, ops, owner, updated
+from Rattle.nes.types use Nes, dma-BusOwner as BusOwner
+from RattleGenerated.Prelude use Bool, List, [], cond, false, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_or, get_or-set-ne, set, set-get_or
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub unchanged : (a b : List ℕ) → a ≡ b → SameData a b
+unchanged a b e i _ _ = ap (λ ram. get_or ram i 0) e
+
+pub trans : (a b c : List ℕ) → SameData a b → SameData b c → SameData a c
+trans a b c x y i ok out = x i ok out ∙ y i ok out
+
+outside-ne : (i j : ℕ) → Outside i → 256 ≤ j → j < 512 → j ≡ i → ⊥
+outside-ne i j out lo hi eq = elim out [
+    inl left ↦ omega only (left, lo, eq)
+  | inr right ↦ omega only (right, hi, eq)
+  ]
+
+pub stack-write : (ram : List ℕ) (i x : ℕ) → 256 ≤ i → i < 512 →
+    SameData ram (set ram i x)
+stack-write ram i x lo hi j _ out =
+    sym (get_or-set-ne ram i j x 0 (outside-ne j i out lo hi))
+
+one-write : (ram : List ℕ) (a d : ℕ) (hit : Bool) →
+    (hit ≡ true → ((256 ≤ a % 2048) × (a % 2048 < 512)) ⊎ (d % 256 ≡ ram_read ram a)) →
+    SameData ram (cond hit (set ram (a % 2048) (d % 256)) ram)
+one-write ram a d false info = unchanged ram ram refl
+one-write ram a d true info = elim (info refl) [
+    inl sp ↦ stack-write ram (a % 2048) (d % 256) sp.0 sp.1
+  | inr echo ↦ unchanged ram (set ram (a % 2048) (d % 256))
+        (sym (ap (λ v. set ram (a % 2048) v) echo ∙ set-get_or ram (a % 2048) 0))
+  ]
+
+one-op : (ram : List ℕ) (op : BusOp) → Transient ram op → SameData ram (apply_ram_writes ram [ op ])
+one-op ram (Read _) ok = unchanged ram ram refl
+one-op ram (Write a d) ok = one-write ram a d (is_ram_addr a) ok
+
+grant-shape : (o : BusOwner) (op : BusOp) →
+    (granted o op ≡ []) ⊎ (granted o op ≡ [ op ])
+grant-shape BusOwner.Cpu op = inr refl
+grant-shape BusOwner.HaltRepeat op = inl refl
+grant-shape (BusOwner.OamRead _) op = inl refl
+grant-shape (BusOwner.OamWrite _) op = inl refl
+grant-shape (BusOwner.DmcRead _) op = inl refl
+
+pub interim-ram : (a b : Nes) → b.ram ≡ apply_ram_writes a.ram (grant a) →
+    ((op : BusOp) → grant a ≡ [ op ] → Transient a.ram op) → SameData a.ram b.ram
+interim-ram a b writes info =
+    let op = core_pins (core a.cpu) in
+    elim (grant-shape (owner a) op) [
+      inl no-grant ↦ unchanged a.ram b.ram (sym (writes ∙ ap (apply_ram_writes a.ram) no-grant))
+    | inr cpu ↦ subst (SameData a.ram) (sym (writes ∙ ap (apply_ram_writes a.ram) cpu))
+        (one-op a.ram op (info op cpu))
+    ]
+
+pub ops-append : (xs ys : List Beat) → ops (xs ++ ys) ≡ ops xs ++ ops ys
+ops-append [] ys = refl
+ops-append (x ∷ xs) ys = ap (λ t. grant x.a.n ++ t) (ops-append xs ys)
+    ∙ sym (append_assoc (grant x.a.n) (ops xs) (ops ys))
+
+write-append : (ram : List ℕ) (xs ys : List BusOp) →
+    apply_ram_writes ram (xs ++ ys) ≡ apply_ram_writes (apply_ram_writes ram xs) ys
+write-append ram [] ys = refl
+write-append ram (Read a ∷ xs) ys = write-append ram xs ys
+write-append ram (Write a d ∷ xs) ys =
+    write-append (apply_ram_writes ram [ Write a d ]) xs ys
+
+pub one-more : (ram : List ℕ) (xs : List Beat) (x : Beat) (b : Nes) →
+    x.a.n.ram ≡ apply_ram_writes ram (ops xs) →
+    b.ram ≡ apply_ram_writes x.a.n.ram (grant x.a.n) →
+    b.ram ≡ apply_ram_writes ram (ops (xs ++ [ x ]))
+one-more ram xs x b prev now =
+    now ∙ ap (λ r. apply_ram_writes r (grant x.a.n)) prev
+    ∙ ap (apply_ram_writes (apply_ram_writes ram (ops xs))) (sym (append-nil (grant x.a.n)))
+    ∙ sym (write-append ram (ops xs) (ops [ x ]))
+    ∙ ap (apply_ram_writes ram) (sym (ops-append xs [ x ]))
+
+-- Connect L's general trace fold to the write-only fold. This is what
+-- allows the bus and CPU owners to avoid stating a RAM theorem about L.
+pub trace-ram : (pads : Pads) (a : TraceAcc) (xs : List BusOp) →
+    (apply_trace pads a xs).ram ≡ apply_ram_writes a.ram xs
+trace-ram pads a [] = refl
+trace-ram pads a (Read addr ∷ xs) =
+    trace-ram pads (apply_bus_op pads a (Read addr)) xs
+trace-ram pads a (Write addr v ∷ xs) =
+    trace-ram pads (apply_bus_op pads a (Write addr v)) xs
+
+abbrev pub start-acc : LState → TraceAcc
+start-acc s = record {
+    ram = s.ram; nmi_enabled = s.nmi_enabled; vblank = s.vblank; nmi_pending = s.nmi_pending;
+    ports = s.ports; dmc_active = s.dmc_active; prev_oe = 0; has_oam_dma = false;
+}
+
+pub action-ram : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    (execute prg s p k).ram ≡ apply_ram_writes s.ram (cpu_trace s.regs p k)
+action-ram prg s p (Normal k) = trace-ram p.pads (start-acc s) (cpu_trace s.regs p (Normal k))
+action-ram prg s p TakeNmi = refl
+action-ram prg s p TakeIrq = refl
+action-ram prg s p Idle = refl
+action-ram prg s p Boot = refl
+action-ram prg s p Invalid = refl
+
+action-regs : (prg : List ℕ) (s : LState) (p : Plan) (k : Kind) →
+    (execute prg s p k).regs ≡ cpu_result prg s.ram s.regs p k
+action-regs prg s p (Normal k) = refl
+action-regs prg s p TakeNmi = refl
+action-regs prg s p TakeIrq = refl
+action-regs prg s p Idle = refl
+action-regs prg s p Boot = refl
+action-regs prg s p Invalid = refl
+
+pub tick-data : (s : LState) (b : Bool) →
+    ((cond b (tick_state s) s).ram ≡ s.ram) × ((cond b (tick_state s) s).regs ≡ s.regs)
+tick-data s true = (refl, refl)
+tick-data s false = (refl, refl)
+
+pub update-ram : (prg : List ℕ) (s : LState) (p : Plan) →
+    (updated prg s p).ram ≡ apply_ram_writes s.ram (cpu_trace s.regs p p.kind)
+update-ram prg s p =
+    let pre = tick-data s p.early in
+    let z = before_op s p in
+    (tick-data (after_op prg s p) p.late).0 ∙ action-ram prg z p p.kind
+    ∙ ap (λ r. apply_ram_writes r (cpu_trace z.regs p p.kind)) pre.0
+    ∙ ap (λ r. apply_ram_writes s.ram (cpu_trace r p p.kind)) pre.1
+
+pub update-regs : (prg : List ℕ) (s : LState) (p : Plan) →
+    (updated prg s p).regs ≡ cpu_result prg s.ram s.regs p p.kind
+update-regs prg s p =
+    let pre = tick-data s p.early in
+    let z = before_op s p in
+    (tick-data (after_op prg s p) p.late).1 ∙ action-regs prg z p p.kind
+    ∙ ap (λ r. cpu_result prg r z.regs p p.kind) pre.0
+    ∙ ap (λ r. cpu_result prg s.ram r p p.kind) pre.1
+
+-- The finish witness can stop before an entire interrupt, including
+-- one whose vector depends on an edge in the closing cycle.
+abbrev push-ram : List ℕ → ℕ → ℕ → List ℕ
+push-ram ram s d = apply_ram_writes ram [ Write (stack_addr s) d ]
+
+push-safe : (ram : List ℕ) (s d : ℕ) → SameData ram (push-ram ram s d)
+push-safe ram s d =
+    one-op ram (Write (stack_addr s) d) (λ _. inl (omega, omega))
+
+abbrev pushes : List ℕ → Regs → List ℕ
+pushes ram r =
+    let a = push-ram ram r.s (hi8 r.pc) in
+    let b = push-ram a (push_s r.s) (lo8 r.pc) in
+    push-ram b (push_s (push_s r.s)) (with_flag (with_flag r.p FLAG_U true) FLAG_B false)
+
+three-safe : (ram : List ℕ) (r : Regs) → SameData ram (pushes ram r)
+three-safe ram r =
+    let a = push-ram ram r.s (hi8 r.pc) in
+    let b = push-ram a (push_s r.s) (lo8 r.pc) in
+    let d = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    trans ram b (pushes ram r)
+        (trans ram a b (push-safe ram r.s (hi8 r.pc)) (push-safe a (push_s r.s) (lo8 r.pc)))
+        (push-safe b (push_s (push_s r.s)) d)
+
+pub nmi-safe : (ram : List ℕ) (r : Regs) → SameData ram (apply_ram_writes ram (trace_nmi r))
+nmi-safe ram r = three-safe ram r
+
+pub irq-safe : (ram : List ℕ) (r : Regs) → SameData ram (apply_ram_writes ram (trace_irq r))
+irq-safe ram r = three-safe ram r

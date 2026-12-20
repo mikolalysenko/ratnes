@@ -1,0 +1,129 @@
+-- Remaining prepaid time on a DMC-silent transfer. The reserve
+-- is a potential, so it may deliberately overestimate the cost
+-- on the parity needing only 513. A repeated write replaces this
+-- reservation. It cannot be charged as a second 514-cycle transfer.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.nes.specs.Dma use
+    dma_advance_dmc_trigger, dma_finish_oam_read, dma_power_on, dma_record_bus,
+    dma_start_oam, dma_step, dma_step_oam, dma_step_unhalted
+from Rattle.nes.types use
+    Nes, dma-BusOwner as BusOwner, dma-Dma as Dma, dma-DmcPhase as DmcPhase
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, not, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub work : ℕ → Bool → Bool → ℕ
+work off byte get =
+    let full = 2 * (256 - off) in
+    cond get full (cond byte (full - 1) (full + 1))
+
+abbrev pub left : Dma → Bool → ℕ
+left d get =
+    cond d.oam_active (work d.oam_offset d.oam_have_byte get)
+        (cond d.oam_pending 514 0)
+
+abbrev pub credit : Nes → ℕ
+credit n = left n.dma n.apu.odd_cycle
+
+pub fresh : (d : Dma) (page : ℕ) (get : Bool) → left (dma_start_oam d page) get ≡ 514
+fresh d page get = refl
+
+pub recorded : (d : Dma) (a : ℕ) (write get : Bool) →
+    left (dma_record_bus d a write) get ≡ left d get
+recorded d a write get = refl
+
+bound : (off : ℕ) (byte get : Bool) → work off byte get ≤ 513
+bound off byte true = omega
+bound off true false = omega
+bound off false false = omega
+
+pub cap : (d : Dma) (get : Bool) → left d get ≤ 514
+cap d get = elim (cases-bit d.oam_active) [
+    inl run ↦ rw run (omega only (bound d.oam_offset d.oam_have_byte get))
+  | inr idle ↦ elim (cases-bit d.oam_pending) [
+        inl requested ↦ rw (idle, requested) omega
+      | inr free ↦ rw (idle, free) omega
+      ]
+  ]
+
+-- The address and returned byte affect the latch, not the remaining
+-- time. Include the finish operation even on the first real read.
+abbrev pub finish : Dma → BusOwner → ℕ → Dma
+finish d (BusOwner.OamRead _) byte = dma_finish_oam_read d byte
+finish d _ _ = d
+
+abbrev pub next : Dma × BusOwner → Bool → ℕ → ℕ
+next pair get byte = left (finish pair.0 pair.1 byte) (not get)
+
+-- Always include the wraparound write that clears active and pending.
+put : (d : Dma) (x : ℕ) → d.oam_active ≡ true → d.oam_have_byte ≡ true →
+    d.oam_offset < 256 →
+    1 + next (dma_step_oam d false) false x ≡ work d.oam_offset true false
+put d x active have small =
+    let done = eqb ((d.oam_offset + 1) % 256) 0 in
+    elim (cases-bit done) [
+      inl complete ↦
+        let last : d.oam_offset ≡ 255 = grind only (complete, small) in
+        rw (have, complete, last) refl
+    | inr more ↦
+        let next-off : (d.oam_offset + 1) % 256 ≡ d.oam_offset + 1 = grind only (more, small) in
+        rw (have, more, active) (omega only (small, next-off))
+    ]
+
+pub running : (d : Dma) (get : Bool) (x : ℕ) →
+    d.oam_active ≡ true → d.oam_offset < 256 →
+    1 + next (dma_step_oam d get) get x ≡ left d get
+running d false x active small = elim (cases-bit d.oam_have_byte) [
+    inl ready ↦ put d x active ready small ∙ (rw (active, ready) refl)
+  | inr align ↦ rw (align, active) omega
+  ]
+running d true x active small = elim (cases-bit d.oam_have_byte) [
+    inl align ↦ rw (align, active) (omega only (small))
+  | inr load ↦ rw (load, active) (omega only (small))
+  ]
+
+abbrev pub Silent : Dma → Type 0
+Silent d =
+    (d.dmc_phase ≡ DmcPhase.Idle) × (d.dmc_enable_delay ≡ 0)
+    × (d.dmc_disable_delay ≡ 0) × (d.dmc_after_load ≡ 0)
+
+-- A CPU grant leaves the reserve unchanged through arbitration,
+-- before a possible CPU write. A stolen cycle pays for itself.
+abbrev pub Progress : Dma → Bool → ℕ → Dma × BusOwner → Type 0
+Progress d get byte pair =
+    ((pair.1 ≡ BusOwner.Cpu) × (next pair get byte ≡ left d get))
+    ⊎ (1 + next pair get byte ≤ left d get)
+
+active-progress : (d : Dma) (get : Bool) (x : ℕ) → d.oam_active ≡ true → d.oam_offset < 256 →
+    Progress d get x (dma_step_oam d get)
+active-progress d get x active small = inr (omega only (running d get x active small))
+
+inactive-progress : (d : Dma) (write get : Bool) (x : ℕ) →
+    d.dmc_phase ≡ DmcPhase.Idle → d.oam_active ≡ false →
+    Progress d get x (dma_step_unhalted d write)
+inactive-progress d write get x phase idle = elim (cases-bit d.oam_pending) [
+    inr clear ↦ inl (rw (phase, idle, clear) refl, rw (phase, idle, clear) refl)
+  | inl want ↦ elim (cases-bit write) [
+        inl store ↦ inl (rw (phase, idle, want, store) refl, rw (phase, idle, want, store) refl)
+      | inr read ↦ inr (rw (phase, idle, want, read)
+            (omega only (bound d.oam_offset false (not get))))
+      ]
+  ]
+
+pub progress : (d : Dma) (write get : Bool) (x : ℕ) → Silent d → d.oam_offset < 256 →
+    Progress d get x (dma_step d write get)
+progress d write get x quiet small =
+    let step : dma_advance_dmc_trigger d get ≡ d =
+        rw (quiet.0, quiet.1, quiet.2, quiet.3) refl in
+    elim (cases-bit d.oam_active) [
+      inl run ↦
+        let choose : dma_step d write get ≡ dma_step_oam d get = rw (step, quiet.0, run) refl in
+        subst (Progress d get x) (sym choose) (active-progress d get x run small)
+    | inr idle ↦
+        let choose : dma_step d write get ≡ dma_step_unhalted d write =
+            rw (step, quiet.0, idle) refl in
+        subst (Progress d get x) (sym choose) (inactive-progress d write get x quiet.0 idle)
+    ]

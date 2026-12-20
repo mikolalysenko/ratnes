@@ -1,0 +1,118 @@
+-- Per-read interface of the console. A granted, consumed CPU read
+-- supplies one candidate byte. The address-class tests below are the
+-- ones in nes.specs.CpuView.cpu_data_view. Unspecified I/O can be any
+-- byte, and only bit 0 of a port requires a serial timing argument.
+-- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/CPU_memory_map
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Board
+from Rattle.cpu.specs.Instructions use Mem, decode_official
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Read use joy-byte, mix, oracle, port-read
+from Rattle.lift.specs.Machine use
+    LState, Pads, is_joy0, is_joy1, is_prg_addr, is_ram_addr, joy_port_exact,
+    port_shift_val, prg_read, ram_read
+from Rattle.nes.specs.CpuView use cpu_data_view
+from Rattle.nes.specs.MemoryMap use read_joy_val
+from Rattle.nes.specs.Ports use ports_read_port
+from Rattle.nes.types use Nes, dma-BusOwner as BusOwner
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, length, ltb, true, ◌≡◌, ◌⊎◌
+from native.Bits use
+    bit_and-bit_or_distrib_left, bit_and-two-pow-sub-one, bit_or-zero
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Port : LState → Pads → ℕ → ℕ → Type 0
+Port s p j v =
+    (bit_and v 30 ≡ 0)
+    × (joy_port_exact s ≡ true → bit_and v 31 ≡ bit_and (port_shift_val s.ports j p) 1)
+
+abbrev pub Fits : List ℕ → LState → Pads → ℕ → ℕ → Type 0
+Fits prg s p a v =
+    (v < 256) × (is_ram_addr a ≡ true → v ≡ ram_read s.ram a)
+    × (is_prg_addr a ≡ true → v ≡ prg_read prg a)
+    × (is_joy0 a ≡ true → Port s p 0 v) × (is_joy1 a ≡ true → Port s p 1 v)
+
+-- A concrete CPU byte already satisfying the constraints is fixed
+-- by the totalization of the instruction oracle.
+keep : (s : LState) (p : Pads) (j v : ℕ) → v < 256 → Port s p j v →
+    joy-byte s p j v ≡ v
+keep s p j v ok valid =
+    let b = port_shift_val s.ports j p in
+    let low : bit_and (cond (joy_port_exact s) b v) 1 ≡ bit_and v 31 =
+        elim (cases-bit (joy_port_exact s)) [
+          inl exact ↦ rw exact (sym (valid.1 exact))
+        | inr loose ↦ rw loose (sym (bit_and-bit_or_distrib_left v 1 30
+            ∙ ap (bit_or (bit_and v 1)) valid.0 ∙ bit_or-zero (bit_and v 1)))
+        ] in
+    ap (bit_or (bit_and v 224)) low ∙ sym (bit_and-bit_or_distrib_left v 224 31)
+      ∙ bit_and-two-pow-sub-one 8 v ∙ (omega only (ok))
+
+pub value : (prg : List ℕ) (s : LState) (p : Pads) (raw : Mem) (a v : ℕ) →
+    Fits prg s p a v → raw a ≡ v → v ≡ oracle prg s p raw a
+value prg s p raw a v valid hit = elim (cases-bit (is_ram_addr a)) [
+    inl ram ↦ rw ram (valid.1 ram)
+  | inr ext ↦ elim (cases-bit (is_prg_addr a)) [
+      inl rom ↦ rw (ext, rom) (valid.2 rom)
+    | inr io ↦ elim (cases-bit (is_joy0 a)) [
+        inl one ↦ rw (ext, io, one, hit) (sym (keep s p 0 v valid.0 (valid.3 one)))
+      | inr other ↦ elim (cases-bit (is_joy1 a)) [
+          inl two ↦ rw (ext, io, other, two, hit) (sym (keep s p 1 v valid.0 (valid.4 two)))
+        | inr any ↦ rw (ext, io, other, any, hit) (omega only (valid.0))
+        ]
+      ]
+    ]
+  ]
+
+abbrev pub Low : Nes → List ℕ → LState → Pads → ℕ → Type 0
+Low n actual s p j = joy_port_exact s ≡ true →
+    (ports_read_port n.ports j actual).1 ≡ bit_and (port_shift_val s.ports j p) 1
+
+port : (n : Nes) (ps : List ℕ) (s : LState) (p : Pads) (j v : ℕ) →
+    v ≡ read_joy_val n j ps → Low n ps s p j → Port s p j v
+port n ps s p j v same low =
+    let read = port-read n j ps in
+    (ap (λ d. bit_and d 30) same ∙ read.1,
+     λ exact. ap (λ d. bit_and d 31) same ∙ read.2 ∙ low exact)
+
+abbrev pub Ram : Nes → LState → ℕ → Type 0
+Ram n s a = is_ram_addr a ≡ true → ram_read n.ram a ≡ ram_read s.ram a
+
+abbrev pub Rom : Nes → List ℕ → ℕ → Type 0
+Rom n prg a = is_prg_addr a ≡ true → (n.cart.board ≡ Board.Nrom)
+    × (0 < length n.cart.rom.prg) × (n.cart.rom.prg ≡ prg)
+
+pub internal : (n : Nes) (ps : List ℕ) (s : LState) (a v : ℕ) →
+    cpu_data_view n BusOwner.Cpu a false ps v → Ram n s a →
+    is_ram_addr a ≡ true → v ≡ ram_read s.ram a
+internal n ps s a v read ram hit = (rw hit at read) ∙ ram hit
+
+pub program : (n : Nes) (ps prg : List ℕ) (a v : ℕ) →
+    cpu_data_view n BusOwner.Cpu a false ps v → Rom n prg a →
+    is_prg_addr a ≡ true → v ≡ prg_read prg a
+program n ps prg a v read rom hit =
+    let cart = rom hit in
+    let lo : ltb a 8192 ≡ false = grind only (hit) in
+    let p0 : eqb a 16406 ≡ false = grind only (hit) in
+    let p1 : eqb a 16407 ≡ false = grind only (hit) in
+    let hi : leb 32768 a ≡ true = grind only (hit) in
+    (rw (lo, p0, p1, hi, cart.0) at read) cart.1 ∙ ap (λ xs. prg_read xs a) cart.2
+
+-- Use cpu_data_view, which is conditional on CPU ownership and the
+-- read/write pin. bus_access_data_claim alone also permits write data.
+pub view : (n : Nes) (ps : List ℕ) (prg : List ℕ) (s : LState) (p : Pads) (a v : ℕ) →
+    cpu_data_view n BusOwner.Cpu a false ps v → v < 256 →
+    Ram n s a → Rom n prg a →
+    (is_joy0 a ≡ true → Low n ps s p 0) → (is_joy1 a ≡ true → Low n ps s p 1) →
+    Fits prg s p a v
+view n ps prg s p a v read ok ram rom first second =
+    (ok,
+     internal n ps s a v read ram, program n ps prg a v read rom,
+     λ hit.
+        let lo : ltb a 8192 ≡ false = grind only (hit) in
+        port n ps s p 0 v (rw (lo, hit) at read) (first hit),
+     λ hit.
+        let lo : ltb a 8192 ≡ false = grind only (hit) in
+        let p0 : eqb a 16406 ≡ false = grind only (hit) in
+        port n ps s p 1 v (rw (lo, p0, hit) at read) (second hit))

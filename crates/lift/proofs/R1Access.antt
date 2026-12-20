@@ -1,0 +1,139 @@
+-- Read or write by the actual owner after the first PPU slice.
+-- No postcondition about a possible RAM change substitutes for the
+-- address, data and direction of this particular access.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Channel use result
+from Rattle.lift.crate.proofs.R1Cycle use Bus
+from Rattle.lift.crate.proofs.R1DmaBus use access
+from Rattle.lift.crate.proofs.R1External use Base, oam, read, sample, write
+from Rattle.lift.crate.proofs.R1Image use ppu-write
+from Rattle.lift.crate.proofs.R1Warm use write as warm-write
+from Rattle.lift.crate.proofs.R1Oam use Silent
+from Rattle.lift.crate.proofs.R1Ready use op
+from Rattle.lift.crate.proofs.R1Reg use write as reg-out
+from Rattle.lift.crate.proofs.R1Sleep use Quiet, cpu as cpu-keeps, empty, pair, silent, step
+from Rattle.lift.crate.proofs.R1Status use Disabled
+from Rattle.lift.crate.proofs.R1Transfer use cpu-access, dma, record-dma
+from Rattle.lift.crate.proofs.R1Writes use OnBus
+from Rattle.lift.specs.R1 use owner, writing
+from Rattle.nes.specs.Dma use dma_record_bus
+from Rattle.nes.specs.NesCycle use
+    perform_bus_access_spec, ppu_bus_hooks, read_cpu_spec, read_dma_bus_spec
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, cond, false, true, ⊤, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Issued : Owner → BusOp → Type 0
+Issued Owner.Cpu k = Disabled k
+Issued _ k = ⊤
+
+abbrev pub Setup : Nes → Nes → Type 0
+Setup a p = (p.dma ≡ (result a).0) × (p.apu ≡ a.apu)
+
+pub record Checked (a p z : Nes) (i : Input) (o : Owner) (k : BusOp) : Type 0 where
+    pub base : Base p z
+    pub access : OnBus ppu_bus_hooks p i.pads o k z.ram
+    pub timing : (v : ℕ) × Bus a z.dma z.apu v
+    pub quiet : Quiet a → Issued o k → Quiet z
+
+prior : (a p : Nes) → Setup a p → Quiet a → Quiet p
+prior a p start ok =
+    let sched = step a.dma (writing (pins a)) a.apu.odd_cycle (silent a ok) in
+    rw (start.0, start.1) (pair (result a).0 a.apu.dmc sched.0 (empty a ok))
+
+wire : (a p : Nes) (i : Input) (x : ℕ) (k : BusOp) →
+    Setup a p → owner a ≡ Owner.Cpu → k ≡ pins a →
+    let r = access ppu_bus_hooks p k i.pads in
+    Bus a (dma_record_bus r.dma x (writing k)) r.apu 0
+wire a p i x k start grant same = rw same
+    (cpu-access ppu_bus_hooks a p i.pads x 0 grant start.0 (ap (λ u. u.odd_cycle) start.1))
+
+abbrev kind : ℕ → ℕ → Bool → BusOp
+kind x v w = cond w (Write x v) (Read x)
+
+pub cpu : (a p : Nes) (i : Input) (x v : ℕ) (w : Bool) →
+    Setup a p → owner a ≡ Owner.Cpu → kind x v w ≡ pins a → v < 256 →
+    Checked a p (perform_bus_access_spec p Owner.Cpu x v w i).0 i Owner.Cpu (kind x v w)
+cpu a p i x v true start grant same byte = record {
+    base = write p x v i; access = (byte, refl);
+    timing = (0, wire a p i x (Write x v) start grant same);
+    quiet = λ ok. cpu-keeps ppu_bus_hooks p (Write x v) i.pads (prior a p start ok)
+}
+cpu a p i x v false start grant same byte = record {
+    base = (read p x i).0; access = refl;
+    timing = (0, wire a p i x (Read x) start grant same);
+    quiet = λ ok. cpu-keeps ppu_bus_hooks p (Read x) i.pads (prior a p start ok)
+}
+
+-- The two DMA read paths record an effective address. Arbitration
+-- does not need that address to be the CPU address or the source.
+recorded : (a p t : Nes) (o : Owner) (x v : ℕ) →
+    Setup a p → owner a ≡ o → halted a → t.dma ≡ p.dma →
+    t.apu.odd_cycle ≡ p.apu.odd_cycle →
+    t.apu.dmc.bits_remaining ≡ p.apu.dmc.bits_remaining →
+    Bus a (record-dma t.dma o x v) t.apu v
+recorded a p t o x v start same hold d u b =
+    let parity = u ∙ ap (λ m. m.odd_cycle) start.1 in
+    let bits = b ∙ ap (λ m. m.dmc.bits_remaining) start.1 in
+    let schedule = dma a t.apu x v hold parity bits in
+    let eq = ap (λ e. record-dma e o x v) (d ∙ start.0)
+        ∙ ap (λ f. record-dma (result a).0 f x v) (sym same) in
+    subst (λ e. Bus a e t.apu v) (sym eq) schedule
+
+kept : (a p z : Nes) → Setup a p → z.dma ≡ p.dma → z.apu.dmc ≡ p.apu.dmc →
+    Quiet a → Quiet z
+kept a p z start d u ok = rw (d, u) (prior a p start ok)
+
+abbrev output : Nes → Input → Owner → Pins → Nes
+output p i o f = (perform_bus_access_spec p o f.addr f.«data» f.write i).0
+
+pub issue : (a p : Nes) (i : Input) (o : Owner) (f : Pins) →
+    Setup a p → owner a ≡ o → op f ≡ pins a → f.«data» < 256 →
+    Checked a p (output p i o f) i o (op f)
+issue a p i Owner.Cpu f start same pin byte =
+    cpu a p i f.addr f.«data» f.write start same pin byte
+issue a p i Owner.HaltRepeat f start same _ _ =
+    let t = (read_cpu_spec p f.addr i).0 in
+    let old = read p f.addr i in
+    let hold : halted a = λ got. grind only (same, got) in
+    record {
+        base = old.0; access = old.1;
+        timing = (0, recorded a p t Owner.HaltRepeat f.addr 0 start same hold old.2 old.3
+            (ap (λ d. d.bits_remaining) old.4));
+        quiet = λ ok _. kept a p t start old.2 old.4 ok
+    }
+issue a p i (Owner.OamRead x) f start same _ _ =
+    let t = read_dma_bus_spec p x f.addr i false in
+    let old = oam p x f.addr i in
+    let hold : halted a = λ got. grind only (same, got) in
+    record {
+        base = old.0; access = old.1;
+        timing = (t.1, recorded a p t.0 (Owner.OamRead x) t.3 t.1 start same hold old.2 old.3
+            (ap (λ d. d.bits_remaining) old.4));
+        quiet = λ ok _. kept a p t.0 start old.2 old.4 ok
+    }
+issue a p i (Owner.OamWrite v) f start same _ _ =
+    let hold : halted a = λ got. grind only (same, got) in
+    record {
+        base = (refl, refl, refl, reg-out p.ppu 4 v p.cart,
+            (λ law on. sym (law.2 p.ppu 4 v p.cart).0 ∙ on), ppu-write p.ppu 4 v p.cart,
+            warm-write p.ppu 4 v p.cart); access = refl;
+        timing = (v, recorded a p p (Owner.OamWrite v) 8196 v start same hold refl refl refl);
+        quiet = λ ok _. prior a p start ok
+    }
+issue a p i (Owner.DmcRead x) f start same _ _ =
+    let t = read_dma_bus_spec p x f.addr i true in
+    let old = sample p x f.addr i in
+    let hold : halted a = λ got. grind only (same, got) in
+    record {
+        base = old.0; access = old.1;
+        timing = (t.1, recorded a p t.0 (Owner.DmcRead x) t.3 t.1 start same hold old.2 old.3 old.4);
+        quiet = λ ok _.
+            let none = step a.dma (writing (pins a)) a.apu.odd_cycle (silent a ok) in
+            absurd (none.1 x same)
+    }

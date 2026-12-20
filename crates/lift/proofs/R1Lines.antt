@@ -1,0 +1,87 @@
+-- The selected line relation at a synchronization point. One bit
+-- of over-approximation is needed during warmup. A separate bit
+-- delays an enable on the last write until the next instruction.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.types use Cpu
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Edges use Covers, dispatch, observe, physical
+from Rattle.lift.crate.proofs.R1Order use Signals, state
+from Rattle.lift.specs.Machine use LState, l_power_on
+from Rattle.lift.specs.R1 use
+    IsNromPowerOn', LineLink, Model, Permitted, Plan, TakeNmi, before_op
+from Rattle.nes.types use Nes
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, false, not, true, ◌&&◌, ◌≡◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub accepts : Signals → Signals → Bool → Bool → Bool
+accepts a s chosen inhibit =
+    (not a.enable || s.enable)
+    && (not a.flag || s.flag)
+    && (not a.pending || s.pending)
+    && (not s.enable || a.enable || not a.flag || s.pending)
+    && (not a.pending || not s.enable || a.enable)
+    && (not chosen || not inhibit)
+
+abbrev pub OK : Signals → Signals → Bool → Bool → Type 0
+OK a s chosen inhibit =
+    Covers a s × (chosen ≡ true → inhibit ≡ false)
+
+pub recover : (a s : Signals) (chosen inhibit : Bool) →
+    accepts a s chosen inhibit ≡ true → OK a s chosen inhibit
+recover a s chosen inhibit eq =
+    ((λ e. grind only (eq, e), λ v. grind only (eq, v), λ h. grind only (eq, h),
+      λ on off flag. grind only (eq, on, off, flag), λ e on. grind only (eq, e, on)),
+     λ pick. grind only (eq, pick))
+
+pub encode : (a s : Signals) (chosen inhibit : Bool) →
+    OK a s chosen inhibit → accepts a s chosen inhibit ≡ true
+encode a s chosen inhibit proof =
+    grind only (proof.0.0, proof.0.1, proof.0.2, proof.0.3, proof.0.4, proof.1)
+
+abbrev pub lines : Cpu → Ppu → Bool → Bool → Bool → Bool → Bool
+lines c p en v pending blocked =
+    accepts (observe c p) (record { enable = en; flag = v; pending = pending }) (dispatch c) blocked
+
+abbrev pub Installed : Model → Type 0
+Installed m = (n : Nes) (s : LState) →
+    m.lines n.cpu n.ppu s.nmi_enabled s.vblank s.nmi_pending s.nmi_inhibit
+      ≡ lines n.cpu n.ppu s.nmi_enabled s.vblank s.nmi_pending s.nmi_inhibit
+
+abbrev pub Link : Nes → LState → Type 0
+Link n s = OK (physical n) (state s) (dispatch n.cpu) s.nmi_inhibit
+
+pub enter : (m : Model) (n : Nes) (s : LState) → Installed m → LineLink m n s → Link n s
+enter m n s install link =
+    recover (physical n) (state s) (dispatch n.cpu) s.nmi_inhibit (sym (install n s) ∙ link)
+
+pub leave : (m : Model) (n : Nes) (s : LState) → Installed m → Link n s → LineLink m n s
+leave m n s install proof =
+    install n s ∙ encode (physical n) (state s) (dispatch n.cpu) s.nmi_inhibit proof
+
+pub initial : (m : Model) (n : Nes) (prg : List ℕ) →
+    Installed m → IsNromPowerOn' prg n → LineLink m n (l_power_on prg)
+initial m n prg install start =
+    let off : (physical n).enable ≡ false = rw start.5 refl in
+    let flag : (physical n).flag ≡ false = start.6 in
+    let chosen : dispatch n.cpu ≡ false = rw (start.10, start.11) refl in
+    let silent : (physical n).pending ≡ false =
+        rw (start.14.1, start.14.4, chosen, start.6) refl in
+    install n (l_power_on prg) ∙ (grind only (off, flag, silent, chosen))
+
+pub dispatched : (n : Nes) → dispatch n.cpu ≡ true → (physical n).pending ≡ true
+dispatched n taken = grind only (taken)
+
+pub permitted : (n : Nes) (s : LState) (p : Plan) →
+    Link n s → dispatch n.cpu ≡ true → Permitted (before_op s p) TakeNmi
+permitted n s p prior chosen =
+    let pending = prior.0.2 (dispatched n chosen) in
+    let ready = prior.1 chosen in
+    elim (cases-bit p.early) [
+      inl hit ↦ rw hit (grind only (pending), ready)
+    | inr miss ↦ rw miss (pending, ready)
+    ]

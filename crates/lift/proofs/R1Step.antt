@@ -1,0 +1,187 @@
+-- A CPU-cycle simulation from the component hypotheses. The two
+-- observations share the same case split and bus evidence.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.lift.crate.proofs.MachineProofs use lrun_append
+from Rattle.lift.crate.proofs.R1Bounds use r1-victory
+from Rattle.lift.crate.proofs.R1Actions use
+    chunk, decide, finish-events, finish-ram, finish-run, finish-state, readable, realize
+from Rattle.lift.crate.proofs.R1Clock use
+    Credit, Forward, advance, at-tick, budget-grows, cases-bit, from-credit, moved, release
+from Rattle.lift.crate.proofs.R1Flight use
+    Escape, Flight, Tracks, boot, extend-escape, fetch, launch, look, reject, suspended
+from Rattle.lift.crate.proofs.R1Price use pay-chunk, pay-last
+from Rattle.lift.crate.proofs.R1Ram use interim-ram, one-more, trans, unchanged, update-ram, update-regs
+from Rattle.lift.specs.Machine use
+    LState, apply_ram_writes, count_ticks, frames_after_start, l_power_on
+from Rattle.lift.specs.R1 use
+    Aligned, Check, CloseProjection, Complete, ConsoleGameBound', GameBoundSafe, Good,
+    IsNromPowerOn', Legal, LegalInput, Meter,
+    Model, Path, Point, R1Deps, R1Statement', RegLink, SameData, Window, arrive, beat,
+    changed, cpu_trace, final, first, log, next, ops, plan, released, reserve, retiring,
+    root, unit, updated, victory
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use Bool, List, [], false, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Compose the entire physical RAM trace via the per-cycle write theorem.
+-- The resulting equality is not a field of R1Deps.
+bus-ram : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) (w : Window h d.model prg) → Complete w →
+    w.here.n.ram ≡ apply_ram_writes w.old.ram (ops w.past) →
+    (final w).n.ram ≡ apply_ram_writes w.old.ram (cpu_trace w.old.regs (plan w) (plan w).kind)
+bus-ram d w c prev =
+    one-more w.old.ram w.past (beat w.here w.input) (final w).n prev (d.writes w c.0)
+    ∙ ap (apply_ram_writes w.old.ram) (d.bus w c)
+
+link : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) (w : Window h d.model prg) → Complete w →
+    w.here.n.ram ≡ apply_ram_writes w.old.ram (ops w.past) →
+    Aligned d.model prg (final w).n w.future (updated prg w.old (plan w))
+link {check} {h} {prg} {n} d w c prev =
+    record {
+        usable = d.preserves w c;
+        ram = update-ram prg w.old (plan w) ∙ sym (bus-ram d w c prev);
+        regs = subst (RegLink prg (final w).n.cpu) (sym (update-regs prg w.old (plan w)))
+            (d.registers w c);
+        signals = d.nmi w c;
+        joy = d.ports w c;
+        time = d.dma w c;
+    }
+
+commit : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) {a : Point} {i : Input}
+    (f : Flight h d.model prg a i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
+    Complete (look f ok j later) → Flight h d.model prg (next h a i) j
+commit {check} {h} {prg} {n} d {a} {i} f ok j later c =
+    let w = look f ok j later in
+    let x = reserve f.origin.meter (first f.past i) in
+    let y = reserve a.meter i in
+    let z = reserve (final w).meter j in
+    let go = advance x y z f.moved_on (moved h a i j) in
+    let paid = pay-chunk f.events x z (plan w) f.paid go (d.sampling w c) (d.ticks w c) in
+    launch (updated prg w.old (plan w)) (f.events ++ chunk (plan w))
+        (lrun_append f.path (realize d w c)) (link d w c f.ram) paid
+
+pub step : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) (a : Point) (i j : Input) → LegalInput i → LegalInput j →
+    Tracks check h d.model prg a i → Tracks check h d.model prg (next h a i) j
+step {check} {h} {prg} {n} d a i j ok later tracking =
+    let x = reserve a.meter i in
+    let y = reserve (next h a i).meter j in
+    let skip = extend-escape {check = check} {prg = prg} x y in
+    elim tracking [
+      inl err ↦ inl (skip err (moved h a i j))
+    | inr f ↦
+        let w = look f ok j later in
+        elim (decide d w) [
+          inr bad ↦ inl (skip (reject f bad) (moved h a i j))
+        | inl pass ↦ elim (cases-bit (retiring w)) [
+            inl done ↦ inr (commit d f ok j later (pass, done))
+          | inr wait ↦ inr (suspended d f ok j later pass wait)
+          ]
+        ]
+    ]
+
+-- The induction hypothesis allows *each* possible next input. Specialize
+-- it to the real one on extension, and to released pads for observation.
+abbrev pub Covers : Check → CycleHooks → Model → List ℕ → Point → Type 0
+Covers check h m prg a = (i : Input) → LegalInput i → Tracks check h m prg a i
+
+pub walk : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) (a : Point) (xs : List Input) →
+    Covers check h d.model prg a → Legal xs →
+    Covers check h d.model prg (arrive h a xs)
+walk d a [] inv ok = inv
+walk {check} {h} {prg} {n} d a (i ∷ xs) inv ok =
+    walk d (next h a i) xs (λ j later. step d a i j ok.0 later (inv i ok.0)) ok.1
+
+pub no-input : LegalInput released
+no-input = (refl, refl, omega, omega)
+
+pub ending : (h : CycleHooks) (a : Point) (i : Input) →
+    changed a.n (next h a i).n ≡ true → (next h a i).meter.ticks ≡ a.meter.ticks + 1
+ending h a i tick = ap (λ b. a.meter.ticks + unit b) tick
+
+-- At this observation, the last input is real and there is no need
+-- to preselect a new pair for a later latch.
+escape-finish : {check : Check} {prg : List ℕ} (h : CycleHooks) (a : Point) (i : Input) →
+    changed a.n (next h a i).n ≡ true → Escape check prg (reserve a.meter i) →
+    CloseProjection check prg (next h a i)
+escape-finish h a i tick err =
+    (err.0, err.1, err.2, omega only (err.4, ending h a i tick),
+     omega only (err.5, at-tick h a i tick), inr err.3)
+
+unfinished : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) {a : Point} {i : Input}
+    (f : Flight h d.model prg a i) (ok : LegalInput i) →
+    let w = look f ok released no-input in
+    changed a.n (next h a i).n ≡ true → Good w → retiring w ≡ false →
+    CloseProjection check prg (next h a i)
+unfinished {check} {h} {prg} {n} d {a} {i} f ok tick pass wait =
+    let w = look f ok released no-input in
+    let writes = interim-ram a.n (next h a i).n (d.writes w pass) (d.interim w pass wait f.ram) in
+    let t = reserve f.origin.meter (first f.past i) in
+    let time = from-credit f.events t f.paid in
+    let limit = budget-grows t (reserve a.meter i) f.moved_on in
+    (f.events, f.old, f.path, omega only (f.paid.0, f.moved_on.0, ending h a i tick),
+        omega only (time, limit, at-tick h a i tick),
+        inl (trans f.old.ram a.n.ram (next h a i).n.ram f.data_ok writes))
+
+finished : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) {a : Point} {i : Input}
+    (f : Flight h d.model prg a i) (ok : LegalInput i) →
+    changed a.n (next h a i).n ≡ true → Complete (look f ok released no-input) →
+    CloseProjection check prg (next h a i)
+finished {check} {h} {prg} {n} d {a} {i} f ok tick c =
+    let w = look f ok released no-input in
+    let p = plan w in
+    let x = reserve f.origin.meter (first f.past i) in
+    let y = reserve a.meter i in
+    let z = reserve (final w).meter released in
+    let eq : z.billed ≡ y.billed + unit z.started = sym (at-tick h a i tick)
+        ∙ ap (λ b. y.billed + unit b) (sym (release (final w).meter)) in
+    let cost = pay-last f.events x y z p f.paid f.moved_on (moved h a i released)
+        (d.sampling w c) eq in
+    let tail = finish-run check prg f.old p p.kind (d.decode w) (readable d w) in
+    let s = finish-state prg f.old p p.kind in
+    let same = subst (SameData s.ram) (sym (bus-ram d w c f.ram))
+        (finish-ram prg f.old p p.kind) in
+    (f.events ++ finish-events p p.kind, s, lrun_append f.path tail,
+        omega only (cost.0, ending h a i tick), cost.1, inl same)
+
+pub close : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    (d : R1Deps check h prg n) (a : Point) (i : Input) → LegalInput i →
+    Tracks check h d.model prg a i → changed a.n (next h a i).n ≡ true →
+    CloseProjection check prg (next h a i)
+close {check} {h} {prg} {n} d a i ok state tick =
+    elim state [
+      inl err ↦ escape-finish h a i tick err
+    | inr f ↦
+        let w = look f ok released no-input in
+        elim (decide d w) [
+          inr bad ↦ escape-finish h a i tick (reject f bad)
+        | inl pass ↦ elim (cases-bit (retiring w)) [
+            inl done ↦ finished d f ok tick (pass, done)
+          | inr wait ↦ unfinished d f ok tick pass wait
+          ]
+        ]
+    ]
+
+pub r1 : (check : Check) (h : CycleHooks) (prg : List ℕ) (n : Nes) →
+    R1Deps check h prg n → R1Statement' check h prg n
+r1 check h prg n d init o xs legal =
+    let base : Covers check h d.model prg (root n o) = λ i ok. inr (boot d init o i ok) in
+    let inv = walk d (root n o) xs base legal in
+    let a = arrive h (root n o) xs in
+    (fetch a (inv released no-input), λ i ok. close d a i ok (inv i ok))
+
+-- Final statement for the two non-stack victory bytes at a completed
+-- frame. There is no additional prefix, alignment, or Start hypothesis.
+pub victory-bound : (check : Check) (h : CycleHooks) (prg : List ℕ) (n : Nes) (limit : ℕ) →
+    R1Deps check h prg n → GameBoundSafe check prg victory limit true →
+    ConsoleGameBound' h prg n victory limit true
+victory-bound check h prg n limit d bound =
+    r1-victory check h prg n limit (r1 check h prg n d) bound

@@ -1,0 +1,165 @@
+-- One CPU clock cannot invent a pending NMI or dispatch on an
+-- edge sampled at the end of that same cycle. A stall can keep
+-- an existing dispatch at the boundary.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset,
+    PhExec, PhFetch, PhInterrupt, PhJammed, bus_write, core_clock_official, core_pins,
+    exec_clock, int_clock
+from Rattle.cpu.specs.Instructions use decode_official, mode_tag
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, finish_decision_spec, hijack_spec, poll_or_spec, poll_spec,
+    sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, exec_clock_live, finish_live, int_clock_live, is_fetch, live_step_granted,
+    live_step_official
+from Rattle.cpu.types use Brk, Cpu, Exec, Fetch, IntKind, Interrupt, Irq, Jammed, Nmi, Phase, Reset
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Edges use dispatch
+from Rattle.lift.crate.proofs.R1Initial use reset
+from Rattle.lift.crate.proofs.R1LineCycle use Captured, latch
+from Rattle.lift.crate.proofs.R1Live use state, stop, stopped
+from Rattle.lift.crate.proofs.R1Split use
+    exec as by-mode, service as by-step, step as by-grant, tick, tick-at
+from Rattle.lift.specs.R1 use boundary, core
+from RattleGenerated.Prelude use Bool, cond, eqb, false, not, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub nmi : Core → Bool
+nmi c = elim c.phase [
+    PhInterrupt ↦ elim c.int_kind [ IKNmi ↦ eqb c.step 0 | _ ↦ false ]
+  | _ ↦ false ]
+
+abbrev pub boot : Core → Bool
+boot c = elim c.phase [
+    PhInterrupt ↦ elim c.int_kind [ IKReset ↦ eqb c.step 0 | _ ↦ false ]
+  | _ ↦ false ]
+
+abbrev pub owes : LiveCpu → Bool
+owes s = s.lat.nmi_pending || s.lat.run_nmi || nmi s.core
+
+abbrev pub signal : IntLatches → LinesState → Bool
+signal l t = t.nmi && not l.nmi_prev
+
+abbrev pub Source : LiveCpu → LiveCpu → LinesState → Type 0
+Source a z t = (z.lat.nmi_prev ≡ t.nmi)
+    × (owes z ≡ true → (owes a || signal a.lat t) ≡ true)
+
+abbrev pub Granted : LiveCpu → LiveCpu → LinesState → Type 0
+Granted a z t = Source a z t × (boot z.core ≡ false)
+    × (nmi z.core ≡ true → owes a ≡ true)
+
+abbrev pub Ordinary : Core → Type 0
+Ordinary c = (nmi c ≡ false) × (boot c ≡ false)
+
+abbrev pub Polled : LiveCpu → LiveCpu → Type 0
+Polled a b =
+    (b.lat.nmi_prev ≡ a.lat.nmi_prev)
+    × (owes b ≡ true → owes a ≡ true) × (boot b.core ≡ false)
+
+pub update : (a b : LiveCpu) (t : LinesState) → Polled a b →
+    Granted a (record b { lat = sample_lines_spec b.lat t }) t
+update a b t p =
+    ((refl, λ due. grind only (due, p.0, p.1)), p.2, λ tick. p.1 (grind only tick))
+
+pub same : (a : LiveCpu) (c : Core) → Ordinary c →
+    Polled a (record a { core = c })
+same a c plain = (refl, λ owed. grind only (plain.0, owed), plain.1)
+
+pub finish : (a : LiveCpu) (c : Core) (l : IntLatches) →
+    l.nmi_prev ≡ a.lat.nmi_prev →
+    (l.nmi_pending ≡ true → owes a ≡ true) →
+    (l.run_nmi ≡ true → owes a ≡ true) → Polled a (finish_live c l)
+finish a c l prev pending run = elim (cases-bit l.run_nmi) [
+    inl picked ↦ rw picked (prev, λ _. run picked, refl)
+  | inr passed ↦ elim (cases-bit l.run_irq) [
+        inl irq ↦ rw (passed, irq) (prev, λ tick. pending (grind only tick), refl)
+      | inr free ↦ rw (passed, free) (prev, λ tick. pending (grind only tick), refl) ]
+  ]
+
+abbrev pub ExecPhase : Type 0
+ExecPhase = (c : Core) (d : ℕ) → c.phase ≡ PhExec →
+    ((exec_clock c d).phase ≡ PhExec) ⊎ ((exec_clock c d).phase ≡ PhFetch)
+
+pub exec : ExecPhase → (a : LiveCpu) (d : ℕ) → a.core.phase ≡ PhExec →
+    Polled a (exec_clock_live a.core a.lat d)
+exec phase a d run =
+    let c = a.core in
+    let u = exec_clock c d in
+    let l = a.lat in
+    let plain : Ordinary u = elim (phase c d run) [
+        inl busy ↦ rw busy (refl, refl) | inr end ↦ rw end (refl, refl) ] in
+    let p = poll_spec l c.p in
+    let old = finish a u l refl (λ v. grind only v) (λ v. grind only v) in
+    let first = finish a u p refl (λ v. grind only v) (λ v. grind only v) in
+    let second = finish a u (poll_or_spec l c.p) refl (λ v. grind only v) (λ v. grind only v) in
+    let early : Polled a (record { core = u; lat = p }) =
+        (refl, λ v. grind only (plain.0, v), plain.1) in
+    let quiet = same a u plain in
+    by-mode (Polled a) c l d
+        (λ _ _ _. first) (λ _ _ _. early) (λ _ _ _ _. old) (λ _ _ _ _. quiet)
+        (λ _ _ _. second) (λ _ _. first) (λ _ _. quiet)
+
+pub fetch : (c : Core) (d : ℕ) → c.phase ≡ PhFetch → Ordinary (core_clock_official c d)
+fetch c d ph = elim (decode_official d) as
+    (λ k. decode_official d ≡ k → Ordinary (core_clock_official c d)) [
+      none ↦ λ miss. rw (ph, miss) (refl, refl)
+    | some i ↦ λ hit. elim (cases-bit (eqb (mode_tag i.mode i.op) 33)) [
+          inl brk ↦ rw (ph, hit, brk) (refl, refl)
+        | inr ok ↦ rw (ph, hit, ok) (refl, refl) ] ] refl
+
+pub entry : (c : Core) (d : ℕ) → c.phase ≡ PhInterrupt → Ordinary (int_clock c d)
+entry c d ph = elim c.int_kind as
+    (λ k. c.int_kind ≡ k → Ordinary (int_clock c d)) [
+      IKReset ↦ λ k. (grind only (ph, k), grind only (ph, k))
+    | IKNmi ↦ λ k. (grind only (ph, k), grind only (ph, k))
+    | IKIrq ↦ λ k. (grind only (ph, k), grind only (ph, k))
+    | IKBrk ↦ λ k. (grind only (ph, k), grind only (ph, k))
+    ] refl
+
+pub interrupt : (a : LiveCpu) (d : ℕ) (t : LinesState) → a.core.phase ≡ PhInterrupt →
+    Granted a (int_clock_live a.core a.lat d t) t
+interrupt a d t ph =
+    let c = a.core in
+    let fresh = int_clock c d in
+    let plain = entry c d ph in
+    let lat = sample_lines_spec a.lat t in
+    let ho = hijack_spec c.int_kind c.vec_nmi lat.nmi_pending in
+    let kept : ho.nmi_pending ≡ true → lat.nmi_pending ≡ true = λ v. grind only v in
+    by-step (λ z. Granted a z t) c a.lat d t
+        (λ _. ((refl, λ due. grind only (due, plain.0, kept)), plain.1,
+            λ hit. grind only (hit, plain.0)))
+        (λ _ _. ((refl, λ due. grind only (due, plain.0)), plain.1,
+            λ hit. grind only (hit, plain.0)))
+        (λ _ _. update a (record a { core = fresh }) t (same a fresh plain))
+
+pub running : ExecPhase → (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    Granted a (tick a d t a.core.phase) t
+running phase a d t =
+    let P = λ (s : LiveCpu). Granted a s t in
+    let at = tick-at P a d t in
+    elim a.core.phase as (λ ph. a.core.phase ≡ ph → P (tick a d t a.core.phase)) [
+          PhFetch ↦ λ h.
+            let v = record a { core = core_clock_official a.core d } in
+            at PhFetch h (update a v t (same a v.core (fetch a.core d h)))
+        | PhExec ↦ λ h. at PhExec h (update a (exec_clock_live a.core a.lat d) t (exec phase a d h))
+        | PhInterrupt ↦ λ h. at PhInterrupt h (interrupt a d t h)
+        | PhJammed ↦ λ h.
+            let idle : Ordinary a.core = rw h (refl, refl) in
+            at PhJammed h (update a a t (same a a.core idle))
+        ] refl
+
+pub granted : ExecPhase → (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    live_step_granted a.core t ≡ true → Granted a (live_step_official a d t) t
+granted phase a d t go =
+    by-grant (λ z. Granted a z t) a d t (λ hold. absurd (grind only (hold, go)))
+        (λ _. running phase a d t)
+
+pub captured : ExecPhase → (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    Source a (live_step_official a d t) t
+captured phase a d t =
+    by-grant (λ z. Source a z t) a d t (λ _. (refl, λ due. grind only due))
+        (λ _. (running phase a d t).0)

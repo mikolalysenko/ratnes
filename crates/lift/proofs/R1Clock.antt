@@ -1,0 +1,112 @@
+-- Physical accounting, independent of CPU/PPU timing assumptions.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.specs.Machine use
+    LEvent, count_ticks, frames_after_start, has_start, input_start_held
+from Rattle.lift.specs.R1 use
+    Beat, Meter, Point, beat, budget, changed, charge, first, next, released, reserve, unit, zero_meter
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes
+from RattleGenerated.Prelude use
+    Bool, List, [], false, not, true, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub cases-bit : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+cases-bit true = inl refl
+cases-bit false = inr refl
+
+-- Once started, every new tick is charged. Use sums so this also
+-- describes a run whose physical counter rolled over.
+abbrev pub Forward : Meter → Meter → Type 0
+Forward t u =
+    (t.ticks ≤ u.ticks) × (t.billed ≤ u.billed)
+    × (t.started ≡ true → (u.started ≡ true) × (t.billed + u.ticks ≡ u.billed + t.ticks))
+
+pub stay : (t : Meter) → Forward t t
+stay t = (omega, omega, λ b. (b, refl))
+
+pub advance : (t u v : Meter) → Forward t u → Forward u v → Forward t v
+advance t u v tu uv =
+    (omega only (tu.0, uv.0), omega only (tu.1, uv.1), λ b.
+        let x = tu.2 b in
+        let y = uv.2 x.0 in
+        (y.0, omega only (x.1, y.1)))
+
+-- A future input can account for a pending latch. It never contributes
+-- a billable frame before the cycle actually arrives.
+pub one : (t : Meter) (i j : Input) (v : Bool) →
+    Forward (reserve t i) (reserve (charge t (input_start_held i) v) j)
+one t i j true =
+    let a = t.started || input_start_held i in
+    (omega, omega, λ b.
+        let paid : unit a ≡ 1 = ap unit b in
+        (grind_qf (b), omega only (paid)))
+one t i j false = (omega, omega, λ b. (grind_qf (b), omega))
+
+pub moved : (h : CycleHooks) (a : Point) (i j : Input) →
+    Forward (reserve a.meter i) (reserve (next h a i).meter j)
+moved h a i j = one a.meter i j (changed a.n (next h a i).n)
+
+pub first-append : (xs : List Beat) (a : Point) (i j : Input) →
+    first (xs ++ [ beat a i ]) j ≡ first xs i
+first-append [] a i j = refl
+first-append (x ∷ xs) a i j = refl
+
+pub release : (t : Meter) → (reserve t released).started ≡ t.started
+release t = elim (cases-bit t.started) [
+    inl on ↦ grind_qf (on) | inr off ↦ grind_qf (off) ]
+
+pub at-tick : (h : CycleHooks) (a : Point) (i : Input) →
+    changed a.n (next h a i).n ≡ true →
+    budget false (reserve a.meter i) ≡ (next h a i).meter.billed
+at-tick h a i tick =
+    let b = reserve a.meter i in
+    ap (λ t. (charge a.meter (input_start_held i) t).billed) (sym tick)
+
+-- If the last forecast is released, even a Start in the final cycle
+-- itself has already been counted by a closing tick.
+pub last-press : (h : CycleHooks) (a : Point) (i : Input) →
+    changed a.n (next h a i).n ≡ true →
+    (reserve (next h a i).meter released).started ≡ true →
+    (next h a i).meter.billed ≡ a.meter.billed + 1
+last-press h a i tick press =
+    let same = sym (release (next h a i).meter) ∙ press in
+    sym (at-tick h a i tick) ∙ ap (λ b. a.meter.billed + unit b) same
+
+-- A stronger invariant than just comparing the two costs. A lost Start
+-- pulse can save one frame in a later segment as well.
+abbrev pub Credit : List LEvent → Meter → Type 0
+Credit es t =
+    (count_ticks es ≡ t.ticks)
+    × (frames_after_start false es ≤ t.billed + unit (has_start false es))
+    × (has_start false es ≡ true → t.started ≡ true)
+
+pub mono-bit : (a b : Bool) → (a ≡ true → b ≡ true) → unit a ≤ unit b
+mono-bit true b f = omega only (ap unit (f refl))
+mono-bit false b f = omega
+
+pub from-credit : (es : List LEvent) (t : Meter) → Credit es t →
+    frames_after_start false es ≤ budget false t
+from-credit es t c =
+    omega only (c.1, mono-bit (has_start false es) t.started c.2)
+
+pub budget-grows : (t u : Meter) → Forward t u → budget false t ≤ budget false u
+budget-grows t u step =
+    omega only (step.1, mono-bit t.started u.started (λ b. (step.2 b).0))
+
+-- Regression checks for the inclusive clock, including an unobserved
+-- single-cycle press, a simultaneous first press and tick, and free waiting.
+pub first-before-end : (charge (charge zero_meter true false) false true).billed ≡ 1
+first-before-end = refl
+
+pub first-at-end : (charge zero_meter true true).billed ≡ 1
+first-at-end = refl
+
+pub free-wait : (t : Meter) → t.started ≡ false →
+    (charge t false true).billed ≡ t.billed
+free-wait t idle = grind_qf (idle)
+
+pub example : (charge (record { ticks = 17865; billed = 17825; started = true })
+    false true).billed ≡ 17826
+example = refl

@@ -1,0 +1,89 @@
+-- A final-cycle write of PPUCTRL can generate an NMI edge, but it
+-- cannot make this very instruction dispatch NMI immediately. The
+-- input from CPU polling is only that a chosen NMI was already owed
+-- before the last access (the decision may have been even earlier).
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Edges use Covers, Quiet, Rise, Transfer, dispatch, physical
+from Rattle.lift.crate.proofs.R1Order use After, All, Signals
+from Rattle.lift.specs.Machine use is_ppu_ctrl, last_enables_nmi
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, [], false, not, true, ◌&&◌, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- last_enables_nmi can only be true for a single final enable
+-- with no earlier write to control (including mirrors).
+pub only-final : (xs : List BusOp) (last : BusOp) →
+    last_enables_nmi (xs ++ [ last ]) ≡ true → All After xs
+only-final [] last hit = tt
+only-final (Read a ∷ []) last hit = (tt, tt)
+only-final (Read a ∷ x ∷ xs) last hit = (tt, only-final (x ∷ xs) last hit)
+only-final (Write a v ∷ []) last hit =
+    (grind only (hit), tt)
+only-final (Write a v ∷ x ∷ xs) last hit =
+    let no-write : is_ppu_ctrl a ≡ false = grind only (hit) in
+    (no-write, only-final (x ∷ xs) last (rw no-write at hit))
+
+-- Carry every granted access before the CPU's final decision, and
+-- allow arbitrary PPU ticks and silent or stalled cycles in between.
+pub data Prefix : Signals → List BusOp → Signals → Type 0 where
+    empty : {a : Signals} → Prefix a [] a
+    silent : {a b c : Signals} {xs : List BusOp} →
+        Quiet a b → Prefix b xs c → Prefix a xs c
+    clock : {a b c : Signals} {xs : List BusOp} →
+        Rise a b → Prefix b xs c → Prefix a xs c
+    action : {a b c : Signals} {xs : List BusOp} {x : BusOp} →
+        Transfer a b x → Prefix b xs c → Prefix a (x ∷ xs) c
+
+abbrev pub Clear : Signals → Type 0
+Clear s = (s.enable ≡ false) × (s.pending ≡ false)
+
+silent-clear : (a b : Signals) → Clear a → Quiet a b → Clear b
+silent-clear a b off step =
+    (step.0 ∙ off.0, grind only (step.2, off.1))
+
+op-clear : (a b : Signals) (x : BusOp) → Clear a → Transfer a b x → After x → Clear b
+op-clear a b (Read addr) off step quiet = silent-clear a b off step.0
+op-clear a b (Write addr v) off step quiet =
+    (step.0 quiet ∙ off.0, grind only (step.3, off.1, quiet))
+
+pub preserve : {a b : Signals} {xs : List BusOp} →
+    Prefix a xs b → All After xs → Clear a → Clear b
+preserve empty safe off = off
+preserve {a} (silent {b = mid} step rest) safe off =
+    preserve rest safe (silent-clear a mid off step)
+preserve (clock edge rest) safe off =
+    preserve rest safe (edge.0 ∙ off.0, grind only (edge.1, off.0, off.1))
+preserve {a} (action {b = mid} {x = x} step rest) safe off =
+    preserve rest safe.1 (op-clear a mid x off step safe.0)
+
+-- The observation's pending bit includes the CPU run_nmi latch,
+-- a previously sampled edge and an unsampled high level. No early
+-- polling point has to be invented on a same-page taken branch.
+abbrev pub Decision : Nes → Nes → List BusOp → Type 0
+Decision a b xs = dispatch b.cpu ≡ true →
+    (pre : List BusOp) × (last : BusOp) × (at-poll : Signals)
+    × (xs ≡ pre ++ [ last ]) × Prefix (physical a) pre at-poll × (at-poll.pending ≡ true)
+
+abbrev pub inhibit : Signals → List BusOp → Bool
+inhibit s xs = not s.pending && not s.enable && last_enables_nmi xs
+
+pub delay : (a b : Nes) (xs : List BusOp) (s : Signals) →
+    Covers (physical a) s → Decision a b xs → dispatch b.cpu ≡ true → inhibit s xs ≡ false
+delay a b xs s before cpu taken =
+    let polled = cpu taken in
+    elim (cases-bit (inhibit s xs)) [
+      inr ok ↦ ok
+    | inl holds ↦
+        let hit : last_enables_nmi xs ≡ true = grind only (holds) in
+        let absent : Clear (physical a) =
+            (grind only (holds, before.0), grind only (holds, before.2)) in
+        let earlier = only-final polled.0 polled.1 (rw polled.3 at hit) in
+        let off = preserve polled.4 earlier absent in
+        grind only (polled.5, off.1)
+    ]

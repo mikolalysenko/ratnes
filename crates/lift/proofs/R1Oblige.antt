@@ -1,0 +1,87 @@
+-- Transport the early-latch proof through the actual bus. No
+-- restriction on the later NMI samples or number of stalls.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use PhFetch
+from Rattle.cpu.specs.Instructions use Regs
+from Rattle.cpu.types use Fetch
+from Rattle.lift.crate.proofs.R1Edges use dispatch, physical
+from Rattle.lift.crate.proofs.R1Forward use Gives
+from Rattle.lift.crate.proofs.R1Hook use after
+from Rattle.lift.crate.proofs.R1Live use Step, cycle, off, on, state, stop, stopped
+from Rattle.lift.crate.proofs.R1Loaded use Bus
+from Rattle.lift.crate.proofs.R1Mark use both
+from Rattle.lift.crate.proofs.R1Ordinary use fetch
+from Rattle.lift.crate.proofs.R1Ready use split
+from Rattle.lift.crate.proofs.R1Safety use screen
+from Rattle.lift.crate.proofs.R1Select use ExecPhase, nmi
+from Rattle.lift.crate.proofs.R1Sticky use Decoded, ExecMode, Waiting, grant, stall
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Model, Open, Point, RegLink, Window, beat, boundary, core, final,
+    fresh, more, next, owner, retiring
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use List, false, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Active : Point → Type 0
+Active b = Waiting (state b.n.cpu)
+
+pub start : (a : Point) → a.n.cpu.phase ≡ Fetch →
+    a.n.cpu.run_nmi ≡ false → a.n.ppu.vblank ≡ false → (physical a.n).pending ≡ true → Active a
+start a ph free low due =
+    let clear : dispatch a.n.cpu ≡ false = rw ph refl in
+    (grind only (free, low, clear, due), inl (rw ph refl))
+
+pub record Track (ch : CpuHooks) (a : Point) : Type 0 where
+    pub phase : ExecPhase
+    pub mode : ExecMode
+    pub calls : Gives (nes_cycle_hooks ch) (Step ch) a
+    pub code : (xs : List Beat) (b : Point) (i : Input) →
+        Open (nes_cycle_hooks ch) a xs b → owner b.n ≡ Owner.Cpu →
+        (core b.n.cpu).phase ≡ PhFetch → Decoded (cycle ch (beat b i)).«data»
+
+pub track : (ch : CpuHooks) (prg : List ℕ) (r : Regs) (a : Point) →
+    ExecPhase → ExecMode → Gives (nes_cycle_hooks ch) (Step ch) a →
+    RegLink prg a.n.cpu r → screen prg r ≡ true → Bus ch prg a → Track ch a
+track ch prg r a phase mode calls link pass bus = record {
+    phase = phase; mode = mode; calls = calls;
+    code = λ xs b i. fetch ch prg r a b xs i link pass bus
+}
+
+pub one : {ch : CpuHooks} {a : Point} (t : Track ch a) (xs : List Beat) (b : Point) (i : Input) →
+    Open (nes_cycle_hooks ch) a xs b → LegalInput i → Active b →
+    let z = next (nes_cycle_hooks ch) b i in
+    (boundary z.n.cpu ≡ false → Active z)
+    × (owner b.n ≡ Owner.Cpu → boundary z.n.cpu ≡ true → dispatch z.n.cpu ≡ true)
+one {ch} t xs b i path ok pending =
+    let x = beat b i in
+    let cy = cycle ch x in
+    let z = (after ch b i).cpu in
+    let local = t.calls xs b i path ok in
+    let same = local.clock in
+    let edge = ap (λ a. stop a.core) same ∙ stopped z z.phase in
+    elim (split (owner b.n)) [
+      inl go ↦
+        let result = grant t.phase t.mode (state b.n.cpu) cy.«data» cy.lines
+            (on ch x local.call go) pending (t.code xs b i path go) in
+        (λ skip. subst Waiting same (result.0 (edge ∙ skip)),
+         λ _ done. sym (both z z.phase).0 ∙ sym (ap (λ a. nmi a.core) same) ∙ result.1 (edge ∙ done))
+    | inr hold ↦
+        let wait = stall (state b.n.cpu) cy.«data» cy.lines (off ch x local.call hold) pending in
+        (λ _. subst Waiting same wait, λ go. absurd (hold go))
+    ]
+
+pub prior : {ch : CpuHooks} {a b : Point} {xs : List Beat} →
+    Track ch a → Active a → Open (nes_cycle_hooks ch) a xs b → Active b
+prior _ initial fresh = initial
+prior {ch} t initial (more {b = b} {xs = xs} {i = i} path ok skip) =
+    (one {ch = ch} t xs b i path ok (prior {ch = ch} t initial path)).0 skip
+
+pub finish : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) → Track ch w.origin → Active w.origin →
+    owner w.here.n ≡ Owner.Cpu → retiring w ≡ true → dispatch (final w).n.cpu ≡ true
+finish {ch} w t initial =
+    (one {ch = ch} t w.past w.here w.input w.flight w.valid
+        (prior {ch = ch} t initial w.flight)).1

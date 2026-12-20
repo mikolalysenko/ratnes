@@ -1,0 +1,129 @@
+-- Reducing the DMC delay counters may cancel a pending request
+-- or bring a halt forward. Neither can increase either potential.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Dmc use rank
+from Rattle.lift.crate.proofs.R1Oam use left
+from Rattle.lift.crate.proofs.R1Priority use boost, fuel, meter
+from Rattle.nes.specs.Dma use dma_advance_dmc_trigger, dmc_phase_eq
+from Rattle.nes.types use dma-Dma as Dma, dma-DmcPhase as Phase
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, ltb, not, true, ◌&&◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Collect just enough information for both the halt and OAM cases.
+abbrev pub Prior : Dma → Dma → Bool → ℕ → Type 0
+Prior d e g b = (e.oam_offset ≡ d.oam_offset) × (fuel e g b ≤ fuel d g b)
+    × (e.oam_active ≡ d.oam_active) × (boost e.dmc_phase true ≡ boost d.dmc_phase true)
+
+join : (d e f : Dma) (g : Bool) (b : ℕ) →
+    Prior d e g b → Prior e f g b → Prior d f g b
+join d e f g b de ef = (ef.0 ∙ de.0, omega only (de.1, ef.1), ef.2 ∙ de.2, ef.3 ∙ de.3)
+
+delay : (p : Phase) → dmc_phase_eq p Phase.Delay ≡ true → p ≡ Phase.Delay
+delay Phase.Idle eq = grind only eq
+delay Phase.Delay eq = refl
+delay Phase.Halt eq = grind only eq
+delay Phase.HaltNow eq = grind only eq
+delay Phase.Dummy eq = grind only eq
+delay Phase.Read eq = grind only eq
+delay Phase.Abort eq = grind only eq
+
+halt : (p : Phase) → dmc_phase_eq p Phase.Halt ≡ true → p ≡ Phase.Halt
+halt Phase.Idle eq = grind only eq
+halt Phase.Delay eq = grind only eq
+halt Phase.Halt eq = refl
+halt Phase.HaltNow eq = grind only eq
+halt Phase.Dummy eq = grind only eq
+halt Phase.Read eq = grind only eq
+halt Phase.Abort eq = grind only eq
+
+abbrev after-load : Dma → Dma
+after-load d = cond (ltb 0 d.dmc_after_load)
+    (record d { dmc_after_load = (d.dmc_after_load + 255) % 256 }) d
+
+abbrev enable : Dma → Dma
+enable d = cond (ltb 0 d.dmc_enable_delay)
+    (record d { dmc_enable_delay = (d.dmc_enable_delay + 255) % 256 }) d
+
+abbrev disable : Dma → Dma
+disable d = cond (ltb 0 d.dmc_disable_delay)
+    (let dd = (d.dmc_disable_delay + 255) % 256 in
+     cond (eqb dd 0 && dmc_phase_eq d.dmc_phase Phase.Delay)
+       (record d { dmc_disable_delay = dd; dmc_phase = Phase.Idle; dmc_delay = 0 })
+       (record d { dmc_disable_delay = dd })) d
+
+abbrev countdown : Dma → Dma
+countdown d = cond (dmc_phase_eq d.dmc_phase Phase.Delay)
+    (let dl = cond (ltb 0 d.dmc_delay) ((d.dmc_delay + 255) % 256) d.dmc_delay in
+     cond (eqb dl 0)
+       (record d { dmc_delay = dl; dmc_phase = Phase.Halt })
+       (record d { dmc_delay = dl })) d
+
+abbrev trigger : Dma → Bool → Dma
+trigger d g = cond (dmc_phase_eq d.dmc_phase Phase.Halt)
+    (cond (cond d.dmc_wait_get g (not g)) (record d { dmc_phase = Phase.HaltNow }) d) d
+
+load-ok : (d : Dma) (g : Bool) (b : ℕ) → Prior d (after-load d) g b
+load-ok d g b = elim (cases-bit (ltb 0 d.dmc_after_load)) [
+    inl dec ↦ rw dec (refl, omega, refl, refl)
+  | inr stay ↦ rw stay (refl, omega, refl, refl)
+  ]
+
+enable-ok : (d : Dma) (g : Bool) (b : ℕ) → Prior d (enable d) g b
+enable-ok d g b = elim (cases-bit (ltb 0 d.dmc_enable_delay)) [
+    inl dec ↦ rw dec (refl, omega, refl, refl)
+  | inr stay ↦ rw stay (refl, omega, refl, refl)
+  ]
+
+canceled : (n b : ℕ) (active g : Bool) →
+    meter n active Phase.Idle g b ≤ meter n active Phase.Delay g b
+canceled n b true g = omega
+canceled n b false g = omega
+
+disable-ok : (d : Dma) (g : Bool) (b : ℕ) → Prior d (disable d) g b
+disable-ok d g b =
+    let dd = (d.dmc_disable_delay + 255) % 256 in
+    let pending = dmc_phase_eq d.dmc_phase Phase.Delay in
+    elim (cases-bit (ltb 0 d.dmc_disable_delay)) [
+      inr stay ↦ rw stay (refl, omega, refl, refl)
+    | inl dec ↦ elim (cases-bit (eqb dd 0 && pending)) [
+        inr no-cancel ↦ rw (dec, no-cancel) (refl, omega, refl, refl)
+      | inl cancel ↦
+          let phase = delay d.dmc_phase (grind only cancel) in
+          rw (dec, cancel, phase) (refl, canceled (left d g) b d.oam_active g, refl, refl)
+      ]
+    ]
+
+count-ok : (d : Dma) (g : Bool) (b : ℕ) → Prior d (countdown d) g b
+count-ok d g b =
+    let dl = cond (ltb 0 d.dmc_delay) ((d.dmc_delay + 255) % 256) d.dmc_delay in
+    elim (cases-bit (dmc_phase_eq d.dmc_phase Phase.Delay)) [
+      inr stay ↦ rw stay (refl, omega, refl, refl)
+    | inl dec ↦ elim (cases-bit (eqb dl 0)) [
+        inr later ↦ rw (dec, later) (refl, omega, refl, refl)
+      | inl now ↦ rw (dec, now, delay d.dmc_phase dec) (refl, omega, refl, refl)
+      ]
+    ]
+
+trigger-ok : (d : Dma) (g : Bool) (b : ℕ) → Prior d (trigger d g) g b
+trigger-ok d g b = elim (cases-bit (dmc_phase_eq d.dmc_phase Phase.Halt)) [
+    inr stay ↦ rw stay (refl, omega, refl, refl)
+  | inl ready ↦ elim (cases-bit (cond d.dmc_wait_get g (not g))) [
+      inr later ↦ rw (ready, later) (refl, omega, refl, refl)
+    | inl now ↦ rw (ready, now, halt d.dmc_phase ready) (refl, omega, refl, refl)
+    ]
+  ]
+
+pub prior : (d : Dma) (g : Bool) (b : ℕ) → Prior d (dma_advance_dmc_trigger d g) g b
+prior d g b =
+    let d0 = after-load d in
+    let d1 = enable d0 in
+    let d2 = disable d1 in
+    let d3 = countdown d2 in
+    let a = join d d0 d1 g b (load-ok d g b) (enable-ok d0 g b) in
+    let c = join d d1 d2 g b a (disable-ok d1 g b) in
+    let e = join d d2 d3 g b c (count-ok d2 g b) in
+    join d d3 (trigger d3 g) g b e (trigger-ok d3 g b)

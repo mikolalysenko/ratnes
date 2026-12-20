@@ -1,0 +1,300 @@
+-- Specialize the bus-oracle CPU results to one L instruction. No
+-- equality for dummy reads (including joypad reads), no immutability
+-- of I/O, no relation between successive discarded or unused bytes.
+-- Addresses and cycle indices are those of cpu.specs.Bus. Both
+-- traces still include every discarded access for side effects.
+-- https://www.nesdev.org/6502_cpu.txt
+-- https://www.nesdev.org/wiki/CPU_addressing_modes
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Bus use
+    cycles_instr_bus, exec_instr_bus, exec_irq_bus, exec_nmi_bus, trace_instr_bus, unfixed_addr_bus
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, cycles_instr, trace_instr
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbs, MAbx, MAby, MAcc, MBrk, MImm, MImp, MIzx, MIzy, MJmpAbs,
+    MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, Op, Regs, State, abs_addr, abx_addr, aby_addr, apply_read, apply_rmw,
+    branch_tag, branch_target, exec_instr, exec_irq, exec_nmi, hi8, is_rmw, is_store,
+    izx_addr, izx_ptr, izy_addr, izy_base, lo8, mem_write, page_crossed, pull_s,
+    push_s, stack_addr, store_byte, u16_of, wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, branch_cond, with_flag
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, length, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub dummy : Op → ℕ → ℕ → Bool
+dummy op base i =
+    cond (is_store op) true (cond (is_rmw op) true (page_crossed base i))
+
+abbrev pub data-byte : Op → Mem → (ℕ → ℕ) → ℕ → ℕ → Type 0
+data-byte op m rd e t = is_store op ≡ false → rd t ≡ m e
+
+abbrev pub jsr-high : Regs → Mem → ℕ
+jsr-high r m =
+    let ret = wrap16_add r.pc 2 in
+    let m1 = mem_write m (stack_addr r.s) (hi8 ret) in
+    mem_write m1 (stack_addr (push_s r.s)) (lo8 ret) ret
+
+-- rd is indexed by CPU grants (fetch at 0), not console cycles. The
+-- opcode itself is checked separately against decode_official.
+abbrev pub Feeds : Regs → Op → Mode → Mem → (ℕ → ℕ) → Type 0
+Feeds r op mode m rd =
+    let x = m (wrap16_add r.pc 1) in
+    let y = m (wrap16_add r.pc 2) in
+    let s1 = pull_s r.s in
+    let s2 = pull_s s1 in
+    let s3 = pull_s s2 in
+    let ptr = izx_ptr x r.x in
+    let datum = data-byte op m rd in
+    elim mode [
+      MImp ↦ ⊤
+    | MAcc ↦ ⊤
+    | MImm ↦ rd 1 ≡ x
+    | MZp ↦ (rd 1 ≡ x) × datum (zp_addr x) 2
+    | MZpx ↦ (rd 1 ≡ x) × datum (zpx_addr x r.x) 3
+    | MZpy ↦ (rd 1 ≡ x) × datum (zpy_addr x r.y) 3
+    | MAbs ↦ (rd 1 ≡ x) × (rd 2 ≡ y) × datum (abs_addr x y) 3
+    | MAbx ↦ (rd 1 ≡ x) × (rd 2 ≡ y)
+        × datum (abx_addr x y r.x) (cond (dummy op (abs_addr x y) r.x) 4 3)
+    | MAby ↦ (rd 1 ≡ x) × (rd 2 ≡ y)
+        × datum (aby_addr x y r.y) (cond (dummy op (abs_addr x y) r.y) 4 3)
+    | MIzx ↦ (rd 1 ≡ x) × (rd 3 ≡ m ptr) × (rd 4 ≡ m ((ptr + 1) % 256))
+        × datum (izx_addr m x r.x) 5
+    | MIzy ↦ (rd 1 ≡ x) × (rd 2 ≡ m (x % 256)) × (rd 3 ≡ m ((x + 1) % 256))
+        × datum (izy_addr m x r.y) (cond (dummy op (izy_base m x) r.y) 5 4)
+    | MRel ↦ rd 1 ≡ x
+    | MJmpAbs ↦ (rd 1 ≡ x) × (rd 2 ≡ y)
+    | MJmpInd ↦ (rd 1 ≡ x) × (rd 2 ≡ y)
+        × (rd 3 ≡ m (u16_of x y)) × (rd 4 ≡ m (u16_of ((x + 1) % 256) y))
+    | MJsr ↦ (rd 1 ≡ x) × (rd 5 ≡ jsr-high r m)
+    | MRts ↦ (rd 3 ≡ m (stack_addr s1)) × (rd 4 ≡ m (stack_addr s2))
+    | MRti ↦ (rd 3 ≡ m (stack_addr s1)) × (rd 4 ≡ m (stack_addr s2))
+        × (rd 5 ≡ m (stack_addr s3))
+    | MPush ↦ ⊤
+    | MPull ↦ rd 3 ≡ m (stack_addr s1)
+    | MBrk ↦ (rd 5 ≡ m 65534) × (rd 6 ≡ m 65535)
+    ]
+
+-- The tail is the same on either machine when the one consumed
+-- effective-address byte agrees. Stores consume no such byte.
+abbrev accesses : Regs → Op → ℕ → Bool → ℕ → List BusOp
+accesses r op e st v =
+    cond st (Write e (store_byte r op) ∷ [])
+        (cond (is_rmw op)
+            (Read e ∷ Write e v ∷ Write e (apply_rmw r op v).1 ∷ [])
+            (Read e ∷ []))
+
+tail : (r : Regs) (op : Op) (e : ℕ) (st : Bool) (v w : ℕ) →
+    (st ≡ false → v ≡ w) → accesses r op e st v ≡ accesses r op e st w
+tail r op e true _ _ _ = refl
+tail r op e false v w h = ap (accesses r op e false) (h refl)
+
+indexed : (r : Regs) (op : Op) (e unfixed : ℕ) (rd : ℕ → ℕ)
+    (t u v : ℕ) (b : Bool) →
+    (is_store op ≡ false → rd (cond b u t) ≡ v) →
+    let acc = accesses r op e (is_store op) in
+    cond b (Read unfixed ∷ acc (rd u)) (acc (rd t))
+      ≡ cond b (Read unfixed ∷ acc v) (acc v)
+indexed r op e a rd t u v false h = tail r op e (is_store op) (rd t) v h
+indexed r op e a rd t u v true h =
+    ap (λ xs. Read a ∷ xs) (tail r op e (is_store op) (rd u) v h)
+
+-- cpu.specs.Bus constructs the high byte with a conditional
+-- carry. cpu.specs.Instructions uses addition modulo 65536.
+pub carry : (x y i : ℕ) →
+    u16_of ((x + i) % 256) ((y + cond (page_crossed (u16_of x y) i) 1 0) % 256)
+        ≡ wrap16_add (u16_of x y) (i % 256)
+carry x y i = elim (cases-bit (page_crossed (u16_of x y) i)) [
+    inl crossed ↦ rw crossed (grind_qf only (crossed))
+  | inr same ↦ rw same (grind_qf only (same))
+  ]
+
+abbrev inst : Op → Mode → Instr
+inst op mo = record { op = op; mode = mo }
+
+abbrev start : Regs → Mem → State
+start r m = record { regs = r; mem = m }
+
+abbrev arg : Regs → Mem → ℕ
+arg r m = m (wrap16_add r.pc 1)
+
+abbrev arg2 : Regs → Mem → ℕ
+arg2 r m = m (wrap16_add r.pc 2)
+
+pub bus : (r : Regs) (op : Op) (mo : Mode) (m : Mem) (rd : ℕ → ℕ) →
+    Feeds r op mo m rd → trace_instr_bus r (inst op mo) rd ≡ trace_instr (start r m) (inst op mo)
+bus r op MImp m rd h = refl
+bus r op MAcc m rd h = refl
+bus r op MImm m rd h = refl
+bus r op MZp m rd h =
+    let e = zp_addr (arg r m) in
+    rw h.0 (ap (λ xs. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ xs)
+        (tail r op e (is_store op) (rd 2) (m e) h.1))
+bus r op MZpx m rd h =
+    let x = arg r m in
+    let e = zpx_addr x r.x in
+    rw h.0 (ap (λ xs. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (zp_addr x) ∷ xs)
+        (tail r op e (is_store op) (rd 3) (m e) h.1))
+bus r op MZpy m rd h =
+    let x = arg r m in
+    let e = zpy_addr x r.y in
+    rw h.0 (ap (λ xs. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (zp_addr x) ∷ xs)
+        (tail r op e (is_store op) (rd 3) (m e) h.1))
+bus r op MAbs m rd h =
+    let e = abs_addr (arg r m) (arg2 r m) in
+    rw (h.0, h.1) (ap (λ xs. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2) ∷ xs)
+        (tail r op e (is_store op) (rd 3) (m e) h.2))
+bus r op MAbx m rd h =
+    let e = abx_addr (arg r m) (arg2 r m) r.x in
+    let base = abs_addr (arg r m) (arg2 r m) in
+    rw (h.0, h.1) (ap (λ xs. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2) ∷ xs)
+        (indexed r op e (unfixed_addr_bus base r.x) rd 3 4 (m e) (dummy op base r.x) h.2))
+bus r op MAby m rd h =
+    let e = aby_addr (arg r m) (arg2 r m) r.y in
+    let base = abs_addr (arg r m) (arg2 r m) in
+    rw (h.0, h.1) (ap (λ xs. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2) ∷ xs)
+        (indexed r op e (unfixed_addr_bus base r.y) rd 3 4 (m e) (dummy op base r.y) h.2))
+bus r op MIzx m rd h =
+    let x = arg r m in
+    let ptr = izx_ptr x r.x in
+    let e = izx_addr m x r.x in
+    rw (h.0, h.1, h.2)
+        (ap (λ xs. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read x ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ xs)
+            (tail r op e (is_store op) (rd 5) (m e) h.3))
+bus r op MIzy m rd h =
+    let x = arg r m in
+    let e = izy_addr m x r.y in
+    let base = izy_base m x in
+    let addr = carry (rd 2) (rd 3) r.y in
+    rw (addr, h.0, h.1, h.2)
+        (ap (λ xs. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read x ∷ Read ((x + 1) % 256) ∷ xs)
+            (indexed r op e (unfixed_addr_bus base r.y) rd 4 5 (m e) (dummy op base r.y) h.3))
+bus r op MRel m rd h = rw h refl
+bus r op MJmpAbs m rd h = refl
+bus r op MJmpInd m rd h = rw (h.0, h.1) refl
+bus r op MJsr m rd h = refl
+bus r op MRts m rd h = rw (h.0, h.1) refl
+bus r op MRti m rd h = refl
+bus r op MPush m rd h = refl
+bus r op MPull m rd h = refl
+bus r op MBrk m rd h = refl
+
+-- Split just the two predicates used in apply_mem_op. The lifted
+-- implementation also updates a private memory, ignored here.
+end-state : (r : Regs) (op : Op) (m : Mem) (e v : ℕ) (st rmw : Bool) →
+    (st ≡ false → v ≡ m e) →
+    let a = apply_rmw r op (m e) in
+    let s : State = cond st (start r (mem_write m e (store_byte r op)))
+        (cond rmw (start a.0 (mem_write m e a.1)) (start (apply_read r op (m e)) m)) in
+    cond st r (cond rmw (apply_rmw r op v).0 (apply_read r op v)) ≡ s.regs
+end-state r op m e v true b _ = refl
+end-state r op m e v false true h = ap (λ x. (apply_rmw r op x).0) (h refl)
+end-state r op m e v false false h = ap (apply_read r op) (h refl)
+
+branch : (r : Regs) (b : Bool) (dst fall : ℕ) →
+    cond b (record r { pc = dst }) (record r { pc = fall }) ≡ record r { pc = cond b dst fall }
+branch r true dst fall = refl
+branch r false dst fall = refl
+
+-- Stack writes, even with stack wrap, leave any ROM byte untouched.
+pub away : (m : Mem) (s d a : ℕ) → 32768 ≤ a →
+    mem_write m (stack_addr s) d a ≡ m a
+away m s d a high =
+    let ne : eqb a (stack_addr s) ≡ false = grind only (high) in
+    rw ne refl
+
+pub high-byte : (r : Regs) (m : Mem) → 32768 ≤ r.pc → r.pc < 65534 →
+    jsr-high r m ≡ m (wrap16_add r.pc 2)
+high-byte r m lo hi =
+    let ret = wrap16_add r.pc 2 in
+    let ok : 32768 ≤ ret = omega in
+    let m1 = mem_write m (stack_addr r.s) (hi8 ret) in
+    away m1 (push_s r.s) (lo8 ret) ret ok ∙ away m r.s (hi8 ret) ret ok
+
+abbrev pushed : Regs → Mem → ℕ → Bool → Mem
+pushed r m ret b =
+    let m1 = mem_write m (stack_addr r.s) (hi8 ret) in
+    let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 ret) in
+    let flags = with_flag (with_flag r.p FLAG_U true) FLAG_B b in
+    mem_write m2 (stack_addr (push_s (push_s r.s))) flags
+
+vector : (r : Regs) (m : Mem) (ret : ℕ) (b : Bool) (a : ℕ) → 32768 ≤ a →
+    pushed r m ret b a ≡ m a
+vector r m ret b a ok =
+    let m1 = mem_write m (stack_addr r.s) (hi8 ret) in
+    let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 ret) in
+    let flags = with_flag (with_flag r.p FLAG_U true) FLAG_B b in
+    away m2 (push_s (push_s r.s)) flags a ok ∙ away m1 (push_s r.s) (lo8 ret) a ok
+      ∙ away m r.s (hi8 ret) a ok
+
+pub registers : (r : Regs) (op : Op) (mo : Mode) (m : Mem) (rd : ℕ → ℕ) →
+    Feeds r op mo m rd → exec_instr_bus r (inst op mo) rd ≡ (exec_instr (start r m) (inst op mo)).regs
+registers r op MImp m rd h = refl
+registers r op MAcc m rd h = refl
+registers r op MImm m rd h = rw h refl
+registers r op MZp m rd h =
+    end-state (record r { pc = wrap16_add r.pc 2 }) op m (zp_addr (arg r m)) (rd 2)
+        (is_store op) (is_rmw op) h.1
+registers r op MZpx m rd h =
+    end-state (record r { pc = wrap16_add r.pc 2 }) op m (zpx_addr (arg r m) r.x) (rd 3)
+        (is_store op) (is_rmw op) h.1
+registers r op MZpy m rd h =
+    end-state (record r { pc = wrap16_add r.pc 2 }) op m (zpy_addr (arg r m) r.y) (rd 3)
+        (is_store op) (is_rmw op) h.1
+registers r op MAbs m rd h =
+    end-state (record r { pc = wrap16_add r.pc 3 }) op m (abs_addr (arg r m) (arg2 r m)) (rd 3)
+        (is_store op) (is_rmw op) h.2
+registers r op MAbx m rd h =
+    let base = abs_addr (arg r m) (arg2 r m) in
+    let e = abx_addr (arg r m) (arg2 r m) r.x in
+    rw (h.0, h.1) (end-state (record r { pc = wrap16_add r.pc 3 }) op m e
+        (rd (cond (dummy op base r.x) 4 3)) (is_store op) (is_rmw op) h.2)
+registers r op MAby m rd h =
+    let base = abs_addr (arg r m) (arg2 r m) in
+    let e = aby_addr (arg r m) (arg2 r m) r.y in
+    rw (h.0, h.1) (end-state (record r { pc = wrap16_add r.pc 3 }) op m e
+        (rd (cond (dummy op base r.y) 4 3)) (is_store op) (is_rmw op) h.2)
+registers r op MIzx m rd h =
+    end-state (record r { pc = wrap16_add r.pc 2 }) op m (izx_addr m (arg r m) r.x) (rd 5)
+        (is_store op) (is_rmw op) h.3
+registers r op MIzy m rd h =
+    let base = izy_base m (arg r m) in
+    let e = izy_addr m (arg r m) r.y in
+    rw (h.1, h.2) (end-state (record r { pc = wrap16_add r.pc 2 }) op m e
+        (rd (cond (dummy op base r.y) 5 4)) (is_store op) (is_rmw op) h.3)
+registers r op MRel m rd h =
+    let fall = wrap16_add r.pc 2 in
+    rw h (branch r (branch_cond (branch_tag op) r.p) (branch_target fall (arg r m)) fall)
+registers r op MJmpAbs m rd h = rw (h.0, h.1) refl
+registers r op MJmpInd m rd h = rw (h.2, h.3) refl
+registers r op MJsr m rd h = rw (h.0, h.1) refl
+registers r op MRts m rd h = rw (h.0, h.1) refl
+registers r op MRti m rd h = rw (h.0, h.1, h.2) refl
+registers r op MPush m rd h = refl
+registers r op MPull m rd h = rw h refl
+registers r op MBrk m rd h =
+    let v = vector r m (wrap16_add r.pc 2) true in
+    rw (h.0 ∙ sym (v 65534 omega), h.1 ∙ sym (v 65535 omega)) refl
+
+pub both : (r : Regs) (k : Instr) (m : Mem) (rd : ℕ → ℕ) →
+    Feeds r k.op k.mode m rd →
+    (trace_instr_bus r k rd ≡ trace_instr (start r m) k)
+    × (exec_instr_bus r k rd ≡ (exec_instr (start r m) k).regs)
+    × (cycles_instr_bus r k rd ≡ cycles_instr (start r m) k)
+both r k m rd h =
+    let t = bus r k.op k.mode m rd h in
+    (t, registers r k.op k.mode m rd h, ap length t)
+
+-- Interrupt vector values from the two public CPU oracle results.
+pub nmi : (r : Regs) (m : Mem) (rd : ℕ → ℕ) → rd 5 ≡ m 65530 → rd 6 ≡ m 65531 →
+    exec_nmi_bus r rd ≡ (exec_nmi (start r m)).regs
+nmi r m rd lo hi =
+    let v = vector r m r.pc false in
+    rw (lo ∙ sym (v 65530 omega), hi ∙ sym (v 65531 omega)) refl
+
+pub irq : (r : Regs) (m : Mem) (rd : ℕ → ℕ) → rd 5 ≡ m 65534 → rd 6 ≡ m 65535 →
+    exec_irq_bus r rd ≡ (exec_irq (start r m)).regs
+irq r m rd lo hi =
+    let v = vector r m r.pc false in
+    rw (lo ∙ sym (v 65534 omega), hi ∙ sym (v 65535 omega)) refl

@@ -1,0 +1,92 @@
+-- An edge already pending at opcode fetch reaches the first poll
+-- even through RDY holds. A taken branch need not poll at step 2,
+-- so remember the decision at step 1 until then.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use
+    Core, PhExec, PhFetch, bus_write, core_clock_official, core_pins, exec_clock
+from Rattle.cpu.specs.Instructions use Instr, decode_official, mode_tag
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, poll_or_spec, poll_spec, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, exec_clock_live, finish_live, is_fetch, live_step_granted, live_step_official
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Live use stop
+from Rattle.lift.crate.proofs.R1Select use ExecPhase, nmi
+from Rattle.lift.crate.proofs.R1Split use exec as by-mode, step as by-grant, tick-at
+from RattleGenerated.Prelude use Bool, eqb, false, not, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub ExecMode : Type 0
+ExecMode = (c : Core) (d : ℕ) → (exec_clock c d).mode ≡ c.mode
+
+abbrev pub Decoded : ℕ → Type 0
+Decoded d = (k : Instr) × (decode_official d ≡ some k) × (eqb (mode_tag k.mode k.op) 33 ≡ false)
+
+abbrev pub Waiting : LiveCpu → Type 0
+Waiting a = (a.lat.nmi_pending ≡ true) × ((a.core.phase ≡ PhFetch)
+    ⊎ ((a.core.phase ≡ PhExec) ×
+        (eqb a.core.mode 25 ≡ true → eqb a.core.step 1 ≡ false → a.lat.run_nmi ≡ true)))
+
+abbrev pub Outcome : LiveCpu → Type 0
+Outcome z = (stop z.core ≡ false → Waiting z) × (stop z.core ≡ true → nmi z.core ≡ true)
+
+pub sample : (a : LiveCpu) (t : LinesState) → Waiting a →
+    Waiting (record a { lat = sample_lines_spec a.lat t })
+sample a t h = (grind only h.0, h.1)
+
+pub done : (c : Core) (lat : IntLatches) → lat.run_nmi ≡ true → Outcome (finish_live c lat)
+done c lat run = rw run (λ bad. absurd (grind only bad), λ _. refl)
+
+pub mid : (c : Core) (lat : IntLatches) → c.phase ≡ PhExec → lat.nmi_pending ≡ true →
+    (eqb c.mode 25 ≡ true → lat.run_nmi ≡ true) → Outcome (record { core = c; lat = lat })
+mid c lat exec due run =
+    (λ _. (due, inr (exec, λ branch _. run branch)), λ bad. absurd (grind only (bad, exec)))
+
+pub exec : ExecPhase → ExecMode → (a : LiveCpu) (d : ℕ) →
+    a.core.phase ≡ PhExec → a.lat.nmi_pending ≡ true →
+    (eqb a.core.mode 25 ≡ true → eqb a.core.step 1 ≡ false → a.lat.run_nmi ≡ true) →
+    Outcome (exec_clock_live a.core a.lat d)
+exec phase mode a d at due polled =
+    let c = a.core in
+    let u = exec_clock c d in
+    let l = a.lat in
+    let p = poll_spec l c.p in
+    let active : is_fetch u.phase ≡ false → u.phase ≡ PhExec = λ busy.
+        elim (phase c d at) [ inl go ↦ go | inr end ↦ absurd (grind only (busy, end)) ] in
+    by-mode Outcome c l d
+        (λ _ _ _. done u p due)
+        (λ _ _ busy. mid u p (active busy) due (λ _. due))
+        (λ branch later _ _. done u l (polled branch later))
+        (λ branch later _ busy. mid u l (active busy) due (λ _. polled branch later))
+        (λ _ _ _. done u (poll_or_spec l c.p) (rw due refl))
+        (λ _ _. done u p due)
+        (λ normal busy. mid u l (active busy) due (λ bad. absurd (grind only (bad, mode c d, normal))))
+
+pub fetch : (a : LiveCpu) (d : ℕ) → a.core.phase ≡ PhFetch → a.lat.nmi_pending ≡ true →
+    Decoded d → Outcome (record a { core = core_clock_official a.core d })
+fetch a d ph due known = rw (ph, known.1, known.2)
+    (λ _. (due, inr (refl, λ _ bad. absurd (grind only bad))), λ bad. absurd (grind only bad))
+
+pub update : (a : LiveCpu) (t : LinesState) → Outcome a →
+    Outcome (record a { lat = sample_lines_spec a.lat t })
+update a t h = (λ busy. sample a t (h.0 busy), h.1)
+
+pub grant : ExecPhase → ExecMode → (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    live_step_granted a.core t ≡ true → Waiting a → (a.core.phase ≡ PhFetch → Decoded d) →
+    Outcome (live_step_official a d t)
+grant phase mode a d t go wait decoded =
+    by-grant Outcome a d t (λ bad. absurd (grind only (bad, go))) (λ _.
+        elim wait.1 [
+          inl ph ↦ tick-at Outcome a d t PhFetch ph
+            (update (record a { core = core_clock_official a.core d }) t (fetch a d ph wait.0 (decoded ph)))
+        | inr run ↦ tick-at Outcome a d t PhExec run.0
+            (update (exec_clock_live a.core a.lat d) t (exec phase mode a d run.0 wait.0 run.1))
+        ])
+
+pub stall : (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    live_step_granted a.core t ≡ false → Waiting a → Waiting (live_step_official a d t)
+stall a d t held wait =
+    by-grant Waiting a d t (λ _. sample a t wait) (λ bad. absurd (grind only (bad, held)))

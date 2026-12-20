@@ -1,0 +1,100 @@
+-- Apply the live entry proof to all CPU calls in order. A DMA
+-- halt is kept even when it contributes no grant to the CPU trace.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use CpuIntKind, IKNmi, PhFetch
+from Rattle.lift.crate.proofs.R1Age use Flat
+from Rattle.lift.crate.proofs.R1Edges use dispatch, physical
+from Rattle.lift.crate.proofs.R1Entry use Finish, Inside, step
+from Rattle.lift.crate.proofs.R1Forward use Gives
+from Rattle.lift.crate.proofs.R1Hook use after, body
+from Rattle.lift.crate.proofs.R1LineCycle use Sampled
+from Rattle.lift.crate.proofs.R1Live use Step, cycle, on, state, stop, stopped
+from Rattle.lift.crate.proofs.R1Mark use both
+from Rattle.lift.crate.proofs.R1Order use After, All
+from Rattle.lift.crate.proofs.R1Probe use Level
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Separate use split
+from Rattle.lift.crate.proofs.R1Slots use Auto, any, append
+from Rattle.lift.specs.R1 use
+    Beat, Model, Open, Point, Window, beat, boundary, changed, final, fresh, grant, log, more,
+    next, ops, owner, plan, retiring
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use List, [], false, true, ◌∷◌, ◌≡◌
+from std.List use append-nil, ◌++◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Local : CpuHooks → Point → Input → Type 0
+Local ch b i = Step ch b i × Sampled ch b i
+
+abbrev pub Quiet : CpuHooks → CpuIntKind → List Beat → Type 0
+Quiet ch k xs = k ≡ IKNmi → (any (nes_cycle_hooks ch) xs ≡ false) × All After (ops xs)
+
+abbrev pub Serving : CpuIntKind → Point → Type 0
+Serving k b = Inside k (state b.n.cpu) b.n.ppu
+
+abbrev pub Served : CpuIntKind → Point → Type 0
+Served k b = Finish k (state b.n.cpu) b.n.ppu
+
+pub part : (ch : CpuHooks) (k : CpuIntKind) (xs : List Beat) (b : Point) (i : Input) →
+    Local ch b i → Quiet ch k (xs ++ [ beat b i ]) → Quiet ch k xs
+    × (k ≡ IKNmi → Level b.n.ppu (body ch b i).3.nmi (after ch b i).ppu)
+part ch k xs b i local quiet =
+    let h = nes_cycle_hooks ch in
+    let x = beat b i in
+    let eq : ops (xs ++ [ x ]) ≡ ops xs ++ grant b.n =
+        ops-append xs [ x ] ∙ ap (λ ys. ops xs ++ ys) (append-nil (grant b.n)) in
+    let pieces = λ (due : k ≡ IKNmi).
+        split After (ops xs) (grant b.n) (subst (All After) eq (quiet due).1) in
+    (λ due. (grind only ((quiet due).0, append h xs x), (pieces due).0),
+     λ due. local.1 (grind only ((quiet due).0, append h xs x)) (pieces due).1)
+
+pub one : (ch : CpuHooks) (k : CpuIntKind) (b : Point) (i : Input) →
+    Local ch b i → Serving k b →
+    (k ≡ IKNmi → Level b.n.ppu (body ch b i).3.nmi (after ch b i).ppu) →
+    let z = next (nes_cycle_hooks ch) b i in
+    (boundary z.n.cpu ≡ false → Serving k z)
+    × (owner b.n ≡ Owner.Cpu → boundary z.n.cpu ≡ true → Served k z)
+one ch k b i local serving level =
+    let x = beat b i in
+    let cy = cycle ch x in
+    let z = after ch b i in
+    let run = step k (state b.n.cpu) cy.«data» cy.lines b.n.ppu z.ppu serving level in
+    let same = local.0.clock in
+    let bound = ap (λ a. stop a.core) same ∙ stopped z.cpu z.cpu.phase in
+    (λ skip. subst (λ s. Inside k s z.ppu) same (run.0 (bound ∙ skip)),
+     λ cpu done. subst (λ s. Finish k s z.ppu) same
+        (run.1 (on ch x local.0.call cpu) (bound ∙ done)))
+
+pub prior : {ch : CpuHooks} {k : CpuIntKind} {a b : Point} {xs : List Beat} →
+    Gives (nes_cycle_hooks ch) (Local ch) a → Serving k a →
+    Open (nes_cycle_hooks ch) a xs b → Quiet ch k xs → Serving k b
+prior calls initial fresh _ = initial
+prior {ch} {k} calls initial (more {b = b} {xs = xs} {i = i} path ok skip) quiet =
+    let signals = calls xs b i path ok in
+    let proof = part ch k xs b i signals quiet in
+    let started = prior {ch = ch} {k = k} calls initial path proof.0 in
+    (one ch k b i signals started proof.1).0 skip
+
+pub finish : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) (k : CpuIntKind) →
+    Gives (nes_cycle_hooks ch) (Local ch) w.origin → Serving k w.origin →
+    Auto w → (k ≡ IKNmi → Flat (plan w) × All After (ops (log w))) →
+    owner w.here.n ≡ Owner.Cpu → retiring w ≡ true → Served k (final w)
+finish {ch} w k calls initial auto quiet cpu done =
+    let signals = calls w.past w.here w.input w.flight w.valid in
+    let keep : Quiet ch k (log w) = λ due.
+        let a = quiet due in
+        (grind only (a.0.0, a.0.1, auto.0, auto.1), a.1) in
+    let proof = part ch k w.past w.here w.input signals keep in
+    let started = prior {ch = ch} {k = k} calls initial w.flight proof.0 in
+    (one ch k w.here w.input signals started proof.1).1 cpu done
+
+pub off : (k : CpuIntKind) (z : Point) → Served k z → dispatch z.n.cpu ≡ false
+off k z end = grind only ((both z.n.cpu z.n.cpu.phase).0, end.0)
+
+pub paid : (z : Point) → Served IKNmi z → (physical z.n).pending ≡ false
+paid z end =
+    let quiet = end.1 refl in
+    grind only (off IKNmi z end, quiet.0.0, quiet.0.1, quiet.1)

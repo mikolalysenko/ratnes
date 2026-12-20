@@ -1,0 +1,89 @@
+-- Finish clears the poll result on every dispatch and normal
+-- return to fetch. RDY may hold a boundary, in which case it
+-- preserves the old result.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use
+    Core, PhExec, PhFetch, PhInterrupt, PhJammed, bus_write, core_pins, exec_clock, int_clock
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, poll_or_spec, poll_spec, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, exec_clock_live, finish_live, int_clock_live, is_fetch, live_step_official
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Entry use shape
+from Rattle.lift.crate.proofs.R1Forward use Gives
+from Rattle.lift.crate.proofs.R1Hook use after
+from Rattle.lift.crate.proofs.R1Last use first
+from Rattle.lift.crate.proofs.R1Live use Step, cycle, state, stop, stopped
+from Rattle.lift.crate.proofs.R1Select use ExecPhase
+from Rattle.lift.crate.proofs.R1Split use
+    exec as by-mode, service as by-step, step as by-grant, tick, tick-at
+from Rattle.lift.specs.R1 use Model, Window, beat, boundary, final, retiring
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from RattleGenerated.Prelude use List, eqb, false, not, true, ◌&&◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Clear : LiveCpu → Type 0
+Clear s = stop s.core ≡ true → s.lat.run_nmi ≡ false
+
+pub finish : (c : Core) (l : IntLatches) → Clear (finish_live c l)
+finish c l = elim (cases-bit l.run_nmi) [
+    inl hit ↦ rw hit (λ _. refl)
+  | inr miss ↦ elim (cases-bit l.run_irq) [
+        inl irq ↦ rw (miss, irq) (λ _. refl)
+      | inr fetch ↦ rw (miss, fetch) (λ _. refl) ] ]
+
+pub exec : ExecPhase → (c : Core) (d : ℕ) (l : IntLatches) →
+    c.phase ≡ PhExec → Clear (exec_clock_live c l d)
+exec phase c d l at =
+    let u = exec_clock c d in
+    let p = poll_spec l c.p in
+    let stay : is_fetch u.phase ≡ false → stop u ≡ true → ⊥ = λ mid edge.
+        elim (phase c d at) [
+          inl running ↦ grind only (running, edge) | inr end ↦ grind only (end, mid) ] in
+    by-mode Clear c l d
+        (λ _ _ _. finish u p) (λ _ _ mid edge. absurd (stay mid edge))
+        (λ _ _ _ _. finish u l) (λ _ _ _ mid edge. absurd (stay mid edge))
+        (λ _ _ _. finish u (poll_or_spec l c.p)) (λ _ _. finish u p)
+        (λ _ mid edge. absurd (stay mid edge))
+
+pub service : (c : Core) (d : ℕ) (l : IntLatches) (t : LinesState) →
+    c.phase ≡ PhInterrupt → Clear (int_clock_live c l d t)
+service c d l t at =
+    let u = int_clock c d in
+    by-step Clear c l d t
+        (λ third.
+            let next : u.step ≡ 4 = grind only third in
+            let ph : u.phase ≡ PhInterrupt = grind only (at, third) in
+            λ edge. absurd (grind only (edge, ph, next)))
+        (λ _ _ _. refl)
+        (λ other mid.
+            let busy = (shape c d at other).2 mid in
+            λ edge. absurd (grind only (edge, busy.0, busy.1)))
+
+pub kept : ExecPhase → (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    Clear a → Clear (live_step_official a d t)
+kept phase a d t old =
+    let c = a.core in
+    let at = tick-at Clear a d t in
+    by-grant Clear a d t (λ _. old) (λ _.
+        elim c.phase as (λ ph. c.phase ≡ ph → Clear (tick a d t c.phase)) [
+          PhFetch ↦ λ hit. at PhFetch hit (λ _. old (rw hit refl))
+        | PhExec ↦ λ hit. at PhExec hit (exec phase c d a.lat hit)
+        | PhInterrupt ↦ λ hit. at PhInterrupt hit (service c d a.lat t hit)
+        | PhJammed ↦ λ hit. at PhJammed hit old
+        ] refl)
+
+pub clean : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) → ExecPhase →
+    Gives (nes_cycle_hooks ch) (Step ch) w.origin → w.origin.n.cpu.run_nmi ≡ false →
+    retiring w ≡ true → (final w).n.cpu.run_nmi ≡ false
+clean {ch} w phase calls prior done =
+    let c = w.here.n.cpu in
+    let z = (final w).n.cpu in
+    let cy = cycle ch (beat w.here w.input) in
+    let old : Clear (state c) = λ edge.
+        let same = (first w.flight (sym (stopped c c.phase) ∙ edge)).0 in
+        ap (λ b. b.n.cpu.run_nmi) same ∙ prior in
+    let agree = (calls w.past w.here w.input w.flight w.valid).clock in
+    subst Clear agree (kept phase (state c) cy.«data» cy.lines old) (stopped z z.phase ∙ done)

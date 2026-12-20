@@ -1,0 +1,117 @@
+-- Real bus data at an indexed grant. Before an internal RAM read
+-- there can be no writes in a ROM instruction. ROM reads are valid
+-- even after stack pushes. Two bit-0 conditions remain for the pads.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cart.types use Board
+from Rattle.cpu.specs.Bus use trace_instr_bus
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use Instr
+from Rattle.lift.crate.proofs.R1Bridge use Source, Sources, Vector
+from Rattle.lift.crate.proofs.R1Hook use Pin, before, body, done
+from Rattle.lift.crate.proofs.R1NoLoad use Pins
+from Rattle.lift.crate.proofs.R1Origin use grants, point, ram
+from Rattle.lift.crate.proofs.R1RawShape use Fixed, Ordered, shape
+from Rattle.lift.crate.proofs.R1Reply use returned
+from Rattle.lift.crate.proofs.R1Responses use At, byte, locate, rd
+from Rattle.lift.crate.proofs.R1Samples use Program, Seen, Uses
+from Rattle.lift.crate.proofs.R1View use Low, Ram, Rom
+from Rattle.lift.specs.Machine use
+    apply_ram_writes, is_joy0, is_joy1, is_ram_addr, ram_read
+from Rattle.lift.specs.R1 use Beat, LegalInput, Model, Open, Point, Window, log, ops, plan
+from Rattle.nes.specs.CpuView use cpu_data_view
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use List, [], false, length, true, ⊤, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Plain : List BusOp → Type 0
+Plain [] = ⊤
+Plain (Read _ ∷ xs) = Plain xs
+Plain (Write _ _ ∷ xs) = ⊥
+
+later : (xs : List BusOp) (a : ℕ) (ys : List BusOp) →
+    Fixed (xs ++ (Read a ∷ ys)) → a < 32768 → ⊥
+later [] a ys fixed small = omega only (fixed.0, small)
+later (Write _ _ ∷ xs) a ys fixed small = later xs a ys fixed small
+later (Read _ ∷ xs) a ys fixed small = later xs a ys fixed.1 small
+
+pub plain : (xs : List BusOp) (a : ℕ) (ys : List BusOp) →
+    Ordered (xs ++ (Read a ∷ ys)) → a < 32768 → Plain xs
+plain [] a ys order small = tt
+plain (Read _ ∷ xs) a ys order small = plain xs a ys order small
+plain (Write _ _ ∷ xs) a ys order small = later xs a ys order small
+
+pub same : (xs : List BusOp) (mem : List ℕ) → Plain xs → apply_ram_writes mem xs ≡ mem
+same [] mem _ = refl
+same (Read _ ∷ xs) mem ok = same xs mem ok
+same (Write _ _ ∷ xs) mem bad = absurd bad
+
+pub record Bus (ch : CpuHooks) (prg : List ℕ) (a : Point) : Type 0 where
+    pub pin : Pins ch a
+    pub cart : (xs : List Beat) (b : Point) → Open (nes_cycle_hooks ch) a xs b →
+        let c = (before ch b).cart in
+        (c.board ≡ Board.Nrom) × (0 < length c.rom.prg) × (c.rom.prg ≡ prg)
+    pub data-byte : (xs : List Beat) (b : Point) (i : Input) →
+        Open (nes_cycle_hooks ch) a xs b → LegalInput i → (body ch b i).2 < 256
+
+abbrev pub Buttons : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) (k : Instr) → Type 0
+Buttons {ch} w k = (j a : ℕ) (at : At ch (log w) j a) →
+    Uses w.old.regs k.op k.mode (rd ch (log w)) j →
+    let n = before ch at.beat.a in let ps = at.beat.input.pads in
+    (is_joy0 a ≡ true → Low n ps w.old (plan w).pads 0)
+    × (is_joy1 a ≡ true → Low n ps w.old (plan w).pads 1)
+
+pub internal : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) (j a : ℕ) (at : At ch (log w) j a) →
+    Pins ch w.origin → Ordered (ops (log w)) → Ram (before ch at.beat.a) w.old a
+internal {ch} w j a at pin order hit =
+    let here = point {ch = ch} w j a at in
+    let x = at.beat in
+    let n = before ch x.a in
+    let match-ram : n.ram ≡ x.a.n.ram =
+        (done ch x.a x.input (pin at.prior x.a here.0) here.1).initial in
+    let ok = plain (ops at.prior) a (ops at.later) (subst Ordered (grants at) order)
+        (grind only hit) in
+    let link = match-ram ∙ ram {ch = ch} pin here.0 ∙ same (ops at.prior) w.origin.n.ram ok
+        ∙ sym w.synced.ram in
+    ap (λ bytes. ram_read bytes a) link
+
+pub vector : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) (j a : ℕ) →
+    Bus ch prg w.origin → Seen (ops (log w)) j a → Vector prg a (rd ch (log w) j)
+vector {ch} w j a bus read =
+    let pos = locate ch (log w) j a read in
+    let here = point {ch = ch} w j a pos in
+    let x = pos.beat in
+    let cart = bus.cart pos.prior x.a here.0 in
+    let val = returned ch x a (bus.pin pos.prior x.a here.0) pos.cpu pos.read cart.0 in
+    let n = before ch x.a in
+    (n, x.input.pads, subst (cpu_data_view n Owner.Cpu a false x.input.pads)
+        (sym pos.value) val, λ _. cart)
+
+pub sources : {ch : CpuHooks} {m : Model} {prg : List ℕ}
+    (w : Window (nes_cycle_hooks ch) m prg) (k : Instr) →
+    Bus ch prg w.origin → Program w.old.regs → Buttons {ch = ch} w k →
+    ops (log w) ≡ trace_instr_bus w.old.regs k (rd ch (log w)) →
+    Sources prg w.old (plan w).pads k (rd ch (log w)) (ops (log w))
+sources {ch} w k bus pc buttons trace j a read =
+    let pos = locate ch (log w) j a read in
+    let here = point {ch = ch} w j a pos in
+    let x = pos.beat in
+    let n = before ch x.a in
+    let cart = bus.cart pos.prior x.a here.0 in
+    let val = returned ch x a (bus.pin pos.prior x.a here.0) pos.cpu pos.read cart.0 in
+    let order = subst Ordered (sym trace)
+        (shape w.old.regs k.op k.mode (rd ch (log w)) pc).1 in
+    record {
+        before = n; ps = x.input.pads;
+        byte = omega only (pos.value, bus.data-byte pos.prior x.a x.input here.0 here.1);
+        result = subst (cpu_data_view n Owner.Cpu a false x.input.pads) (sym pos.value) val;
+        ram = internal {ch = ch} w j a pos bus.pin order;
+        rom = λ _. cart;
+        first = λ used. (buttons j a pos used).0;
+        second = λ used. (buttons j a pos used).1
+    }

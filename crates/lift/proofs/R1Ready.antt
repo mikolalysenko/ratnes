@@ -1,0 +1,162 @@
+-- Contract boundary between Cpu::pins, Cpu::clock and the DMA arbiter.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuPhase, PhFetch, PhExec, PhInterrupt, PhJammed, bus_addr, bus_data, bus_write,
+    core_pins, cpu_clock_rdy_refines, cpu_clock_rdy_refines_elim, cpu_pins_exact,
+    cpu_pins_exact_elim, cpu_pins_refines, cpu_pins_refines_elim, official_pins_ok
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.types use Cpu, Exec, Fetch, Interrupt, Jammed, Phase, Pins
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Block use Free, granted, write
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Open, Point, boundary, boundary_at, core, fresh, more, next, owner, writing
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, cond, eqb, false, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+abbrev pub Official : Cpu → Type 0
+Official c = official_pins_ok c.seq.mode c.seq.op ≡ true
+
+abbrev pub op : Pins → BusOp
+op p = cond p.write (Write p.addr p.«data») (Read p.addr)
+
+pub bit : (x : BusOp) → bus_write x ≡ writing x
+bit (Read _) = refl
+bit (Write _ _) = refl
+
+rebuild : (p : Pins) (x : BusOp) →
+    p.addr ≡ bus_addr x → p.write ≡ bus_write x → (p.write ≡ true → p.«data» ≡ bus_data x) →
+    op p ≡ x
+rebuild p (Read a) addr off _ = rw (off, addr) refl
+rebuild p (Write a v) addr on byte = rw (on, addr, byte on) refl
+
+pub selected : (a : Nes) (p : Pins) → Official a.cpu →
+    cpu_pins_refines (core a.cpu) p.addr p.«data» p.write → op p ≡ pins a
+selected a p ok contract =
+    let bus = cpu_pins_refines_elim (core a.cpu) p.addr p.«data» p.write contract ok in
+    rebuild p (pins a) bus.0 bus.1 bus.2
+
+pub arbitration : (a : Nes) (p : Pins) →
+    cpu_pins_exact (core a.cpu) p.addr p.«data» p.write →
+    (p.write ≡ writing (pins a)) × ((dma_step a.dma p.write a.apu.odd_cycle).1 ≡ owner a)
+arbitration a p contract =
+    let bus = cpu_pins_exact_elim (core a.cpu) p.addr p.«data» p.write contract in
+    let w = bus.2 ∙ bit (pins a) in
+    (w, ap (λ b. (dma_step a.dma b a.apu.odd_cycle).1) w)
+
+abbrev begin : CpuPhase → ℕ → Bool
+begin PhFetch _ = true
+begin PhInterrupt s = eqb s 0
+begin _ _ = false
+
+phase : (p : Phase) (s : ℕ) →
+    let ph : CpuPhase = elim p [ Fetch ↦ PhFetch | Exec ↦ PhExec | Interrupt ↦ PhInterrupt | Jammed ↦ PhJammed ] in
+    boundary_at p s ≡ begin ph s
+phase Fetch s = refl
+phase Exec s = refl
+phase Interrupt s = refl
+phase Jammed s = refl
+
+pub same-boundary : (a z : Cpu) → core z ≡ core a → boundary a ≡ boundary z
+same-boundary a z eq = phase a.phase a.seq.step
+    ∙ ap (λ c. begin c.phase c.step) (sym eq) ∙ sym (phase z.phase z.seq.step)
+
+abbrev pub WriteSafe : Nes → Type 0
+WriteSafe a = writing (pins a) ≡ true → Free a.dma
+
+pub read : (a : Nes) → WriteSafe a → halted a → writing (pins a) ≡ false
+read a safe hold = elim (cases-bit (writing (pins a))) [
+    inl on ↦
+        let grant = write a.dma a.apu.odd_cycle (safe on) in
+        elim (hold (rw on grant)) [ ]
+  | inr off ↦ off
+  ]
+
+abbrev pub Contract : Cpu → Cpu → Bool → Bool → Type 0
+Contract a z irq nmi = cpu_clock_rdy_refines (core a) (core z) false false irq nmi
+    a.reset_prev a.nmi_prev a.nmi_pending a.irq_line a.run_nmi a.run_irq
+    z.reset_prev z.nmi_prev z.nmi_pending z.irq_line z.run_nmi z.run_irq
+
+pub blocked : (a z : Nes) (irq nmi : Bool) →
+    Official a.cpu → WriteSafe a → halted a → Contract a.cpu z.cpu irq nmi →
+    (core z.cpu ≡ core a.cpu) × (boundary a.cpu ≡ boundary z.cpu) × (writing (pins z) ≡ false)
+blocked a z irq nmi ok safe hold contract =
+    let c = a.cpu in
+    let d = z.cpu in
+    let off = read a safe hold in
+    let fact = cpu_clock_rdy_refines_elim (core c) (core d) false false irq nmi
+        c.reset_prev c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+        d.reset_prev d.nmi_prev d.nmi_pending d.irq_line d.run_nmi d.run_irq
+        contract (refl, refl, ok, bit (pins a) ∙ off) in
+    (fact.0, same-boundary c d fact.0, ap (λ x. writing (core_pins x)) fact.0 ∙ off)
+
+pub split : (o : Owner) → (o ≡ Owner.Cpu) ⊎ (o ≡ Owner.Cpu → ⊥)
+split Owner.Cpu = inl refl
+split Owner.HaltRepeat = inr (λ e. grind only e)
+split (Owner.OamRead _) = inr (λ e. grind only e)
+split (Owner.OamWrite _) = inr (λ e. grind only e)
+split (Owner.DmcRead _) = inr (λ e. grind only e)
+
+-- At a synchronization point even an outstanding DMA may be
+-- arbitrated. The CPU presents a read at Fetch and entry step zero.
+begin-read : (c : Core) (p : CpuPhase) → begin p c.step ≡ true →
+    writing (core_pins (record c { phase = p })) ≡ false
+begin-read c PhFetch _ = refl
+begin-read c PhInterrupt edge = rw (edge) refl
+begin-read c PhExec bad = grind only bad
+begin-read c PhJammed bad = grind only bad
+
+pub initial : (a : Nes) → boundary a.cpu ≡ true → WriteSafe a
+initial a edge on =
+    let c = core a.cpu in
+    let off = begin-read c c.phase (sym (phase a.cpu.phase a.cpu.seq.step) ∙ edge) in
+    absurd (grind only (off, on))
+
+pub record Rules (a z : Nes) : Type 0 where
+    pub official : Official a.cpu
+    pub clock : halted a → (irq : Bool) × (nmi : Bool) × Contract a.cpu z.cpu irq nmi
+    pub after : owner a ≡ Owner.Cpu →
+        Free (dma_step a.dma (writing (pins a)) a.apu.odd_cycle).0 → Free z.dma
+
+pub holds : (a z : Nes) → Rules a z → WriteSafe a → halted a →
+    (boundary a.cpu ≡ boundary z.cpu) × (writing (pins z) ≡ false)
+holds a z rules safe halt =
+    let line = rules.clock halt in
+    let kept = blocked a z line.0 line.1 rules.official safe halt line.2 in
+    (kept.1, kept.2)
+
+pub step : (a z : Nes) → Rules a z → WriteSafe a → WriteSafe z
+step a z rules safe on = elim (split (owner a)) [
+    inl cpu ↦ rules.after cpu (granted a.dma (writing (pins a)) a.apu.odd_cycle cpu)
+  | inr hold ↦ absurd (grind only (on, (holds a z rules safe hold).1))
+  ]
+
+abbrev pub Given : CycleHooks → Point → Type 0
+Given h a = (xs : List Beat) (b : Point) (i : Input) →
+    Open h a xs b → LegalInput i → Rules b.n (next h b i).n
+
+pub reach : {h : CycleHooks} {a b : Point} {xs : List Beat} →
+    Given h a → boundary a.n.cpu ≡ true → Open h a xs b → WriteSafe b.n
+reach {a = a} rules edge fresh = initial a.n edge
+reach {h} {a} {b} rules edge (more {b = c} {xs = xs} {i = i} past ok _) =
+    step c.n b.n (rules xs c i past ok) (reach rules edge past)
+
+-- The address matters for a halt repeat. On every supported
+-- boundary both phases put the PC itself on the address pins.
+begin-pc : (c : Core) (p : CpuPhase) → begin p c.step ≡ true →
+    core_pins (record c { phase = p }) ≡ Read c.pc
+begin-pc c PhFetch _ = refl
+begin-pc c PhInterrupt edge = rw edge refl
+begin-pc c PhExec bad = grind only bad
+begin-pc c PhJammed bad = grind only bad
+
+pub pc : (n : Nes) → boundary n.cpu ≡ true → pins n ≡ Read n.cpu.pc
+pc n edge =
+    let c = core n.cpu in
+    begin-pc c c.phase (sym (phase n.cpu.phase n.cpu.seq.step) ∙ edge)

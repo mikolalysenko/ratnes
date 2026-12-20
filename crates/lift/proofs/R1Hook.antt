@@ -1,0 +1,109 @@
+-- The actual cycle instance, leaving Cpu::pins and Cpu::clock
+-- at their contract boundary. All other components are fixed.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.lift.crate.proofs.R1Access use Issued
+from Rattle.lift.crate.proofs.R1Action use Done, choose, processed
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Cycle use Facts
+from Rattle.lift.crate.proofs.R1ExactPins use Exact, selected
+from Rattle.lift.crate.proofs.R1Ready use Contract, Official
+from Rattle.lift.crate.proofs.R1Sleep use Quiet
+from Rattle.lift.crate.proofs.R1Slice use actor, finish, first
+from Rattle.lift.crate.proofs.R1Writes use OnBus, writes
+from Rattle.lift.specs.Machine use apply_ram_writes
+from Rattle.lift.specs.R1 use LegalInput, Point, grant, next, owner
+from Rattle.nes.specs.MemoryMap use core_of, with_counters
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_body, nes_cycle_hooks, ppu_bus_hooks
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, false, true, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub clear : Nes → Nes
+clear a = with_counters (core_of a) (record { master = 0; cycles = 0; frames = 0; vblanks = 0 })
+
+abbrev pub before : CpuHooks → Point → Nes
+before ch b = (first (clear b.n) (ch.pins b.n.cpu) b.out).0
+
+abbrev pub body : CpuHooks → Point → Input → (Nes × Output × ℕ × Lines × ℕ × ℕ)
+body ch b i =
+    let f = ch.pins b.n.cpu in
+    nes_cycle_body (clear b.n) f f.write i b.out
+
+abbrev pub after : CpuHooks → Point → Input → Nes
+after ch b i = (next (nes_cycle_hooks ch) b i).n
+
+abbrev pub Pin : CpuHooks → Cpu → Type 0
+Pin ch c = Exact c (ch.pins c) × ((ch.pins c).«data» < 256)
+
+pub done : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i →
+    Done (clear b.n) (before ch b) (body ch b i).0 i
+done ch b i pin ok =
+    let f = ch.pins b.n.cpu in
+    processed (clear b.n) f i b.out (selected b.n.cpu f pin.0) pin.1 ok.0
+
+pub access : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i →
+    (before ch b).ram ≡ b.n.ram
+    × OnBus ppu_bus_hooks (before ch b) i.pads (owner b.n) (pins b.n) (after ch b i).ram
+access ch b i pin ok =
+    let f = done ch b i pin ok in (f.initial, f.access)
+
+pub memory : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i →
+    (after ch b i).ram ≡ apply_ram_writes b.n.ram (grant b.n)
+memory ch b i pin ok =
+    let a = access ch b i pin ok in
+    writes ppu_bus_hooks b.n (before ch b) (after ch b i) i.pads a.0 a.1
+
+pub quiet : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i →
+    Quiet b.n → Issued (owner b.n) (pins b.n) → Quiet (after ch b i)
+quiet ch b i pin ok = (done ch b i pin ok).quiet
+
+abbrev pub ready : Owner → Bool
+ready k = elim k [ Owner.Cpu ↦ true | _ ↦ false ]
+
+waits : (k : Owner) → (k ≡ Owner.Cpu → ⊥) → ready k ≡ false
+waits Owner.Cpu bad = absurd (bad refl)
+waits Owner.HaltRepeat _ = refl
+waits (Owner.OamRead _) _ = refl
+waits (Owner.OamWrite _) _ = refl
+waits (Owner.DmcRead _) _ = refl
+
+pub held : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu →
+    halted b.n → (body ch b i).3.rdy ≡ false
+held ch b i pin blocked =
+    let f = ch.pins b.n.cpu in
+    let same = choose (clear b.n) f (selected b.n.cpu f pin.0) in
+    ap ready same ∙ waits (owner b.n) blocked
+
+abbrev pub Rdy : CpuHooks → Cpu → ℕ → Lines → Type 0
+Rdy ch c d l = l.reset ≡ false → l.rdy ≡ false →
+    Contract c (ch.clock c d l) l.irq l.nmi
+
+-- The counter-free console hook starts with all four bookkeeping
+-- counters zero. Facts uses none of them. Transport its record index
+-- explicitly to retain the original state in the conclusion.
+restore : (a z : Nes) → Facts (clear a) z → Facts a z
+restore a z f = record {
+    offset = f.offset; official = f.official; clock = f.clock;
+    d = f.d; u = f.u; byte = f.byte;
+    bus = record {
+        parity = f.bus.parity; oam = f.bus.oam; free = f.bus.free;
+        phase = f.bus.phase; bits = f.bus.bits; offset = f.bus.offset
+    };
+    parity = f.parity; dmc = f.dmc; call = f.call
+}
+
+pub facts : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i →
+    b.n.dma.oam_offset < 256 → Official b.n.cpu →
+    Rdy ch (body ch b i).0.cpu (body ch b i).2 (body ch b i).3 →
+    Facts b.n (after ch b i)
+facts ch b i pin ok small official step =
+    let t = body ch b i in
+    let f = done ch b i pin ok in
+    let z = after ch b i in
+    restore b.n z (f.timing z refl refl small official (λ hold.
+        (t.3.irq, t.3.nmi,
+         subst (λ c. Contract c z.cpu t.3.irq t.3.nmi) f.cpu
+            (step ok.0 (held ch b i pin hold)))))

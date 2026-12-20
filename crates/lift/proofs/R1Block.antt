@@ -1,0 +1,167 @@
+-- A fresh CPU write cannot be held off by either scheduler.
+-- Already active DMA is different. The interrupted cycle is then
+-- a read and holds its pins until the next CPU grant.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Priority use boost
+from Rattle.lift.crate.proofs.R1Oam use left
+from Rattle.lift.crate.proofs.R1Reload use Request
+from Rattle.lift.crate.proofs.R1Trigger use prior
+from Rattle.nes.specs.Dma use
+    dma_advance_dmc_trigger, dma_record_bus, dma_start_dmc_load, dma_start_oam,
+    dma_step, dma_step_oam, dmc_phase_eq
+from Rattle.nes.types use dma-BusOwner as Owner, dma-Dma as Dma, dma-DmcPhase as Phase
+from RattleGenerated.Prelude use Bool, cond, false, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- An armed halt or pending OAM can wait for a read.
+abbrev pub Free : Dma → Type 0
+Free d = (d.oam_active ≡ false) × (boost d.dmc_phase true ≡ 0)
+
+pub trigger : (d : Dma) (g : Bool) → Free d → Free (dma_advance_dmc_trigger d g)
+trigger d g free =
+    let e = prior d g 0 in
+    (e.2 ∙ free.0, e.3 ∙ free.1)
+
+pub request : (d e : Dma) → Free d → Request d e → Free e
+request d e ok call =
+    (call.0.0 ∙ ok.0, elim call.1 [
+        inl same ↦ ap (λ p. boost p true) same ∙ ok.1
+      | inr changed ↦ changed.1 true
+    ])
+
+pub start : (d : Dma) (page : ℕ) → Free d → Free (dma_start_oam d page)
+start d page ok = (refl, ok.1)
+
+pub load : (d : Dma) (addr : ℕ) (g : Bool) → Free d → Free (dma_start_dmc_load d addr g)
+load d addr g ok = elim (cases-bit (dmc_phase_eq d.dmc_phase Phase.Idle)) [
+    inl off ↦ rw off (ok.0, refl)
+  | inr on ↦ rw on ok
+  ]
+
+pub bus : (d : Dma) (addr : ℕ) (w : Bool) → Free d → Free (dma_record_bus d addr w)
+bus d addr w ok = ok
+
+can-write : (p : Phase) → boost p true ≡ 0 →
+    (dmc_phase_eq p Phase.Dummy ≡ false) × (dmc_phase_eq p Phase.Read ≡ false)
+can-write Phase.Idle _ = (refl, refl)
+can-write Phase.Abort _ = (refl, refl)
+can-write Phase.Delay _ = (refl, refl)
+can-write Phase.Halt _ = (refl, refl)
+can-write Phase.HaltNow _ = (refl, refl)
+can-write Phase.Dummy zero = absurd (grind only zero)
+can-write Phase.Read zero = absurd (grind only zero)
+
+pub write : (a : Dma) (g : Bool) → Free a → (dma_step a true g).1 ≡ Owner.Cpu
+write a g ok =
+    let d = dma_advance_dmc_trigger a g in
+    let f = trigger a g ok in
+    let phase = can-write d.dmc_phase f.1 in
+    let abort = dmc_phase_eq d.dmc_phase Phase.Abort && not g in
+    let clause = (not (dmc_phase_eq d.dmc_phase Phase.HaltNow) && not (d.oam_pending && not false)) || true in
+    elim (cases-bit abort) [
+      inl aborting ↦ rw (aborting, f.0) refl
+    | inr live ↦
+        let holds-true : clause ≡ true = grind in
+        rw (live, f.0, phase.0, phase.1, holds-true) refl
+    ]
+
+free-phase : (p : Phase) → dmc_phase_eq p Phase.Dummy ≡ false →
+    dmc_phase_eq p Phase.Read ≡ false → boost p true ≡ 0
+free-phase Phase.Idle _ _ = refl
+free-phase Phase.Abort _ _ = refl
+free-phase Phase.Delay _ _ = refl
+free-phase Phase.Halt _ _ = refl
+free-phase Phase.HaltNow _ _ = refl
+free-phase Phase.Dummy bad _ = grind only bad
+free-phase Phase.Read _ bad = grind only bad
+
+no-oam : (d : Dma) (g : Bool) → (dma_step_oam d g).1 ≡ Owner.Cpu → ⊥
+no-oam d true wrong = elim (cases-bit d.oam_have_byte) [
+    inl holds-true ↦ grind only (rw holds-true at wrong)
+  | inr holds-false ↦ grind only (rw holds-false at wrong)
+  ]
+no-oam d false wrong = elim (cases-bit d.oam_have_byte) [
+    inl holds-true ↦ grind only (rw holds-true at wrong)
+  | inr holds-false ↦ grind only (rw holds-false at wrong)
+  ]
+
+no-service : (d : Dma) (g : Bool) →
+    (cond d.oam_active (dma_step_oam d g) (d, Owner.HaltRepeat)).1 ≡ Owner.Cpu → ⊥
+no-service d g cpu = elim (cases-bit d.oam_active) [
+    inl run ↦ no-oam (record d { oam_active = true }) g (rw run at cpu)
+  | inr pause ↦ grind only (rw pause at cpu)
+  ]
+
+-- Independent of the old CPU pins, a CPU grant implies that the
+-- arbitration result is free before any memory-mapped register write.
+pub served : (a : Dma) (w g : Bool) → (dma_step a w g).1 ≡ Owner.Cpu →
+    Free (dma_step a w g).0 ×
+    (left (dma_step a w g).0 (not g) ≡ left (dma_advance_dmc_trigger a g) g)
+served a w g cpu =
+    let d = dma_advance_dmc_trigger a g in
+    let abort = dmc_phase_eq d.dmc_phase Phase.Abort && not g in
+    let held = d.oam_active || dmc_phase_eq d.dmc_phase Phase.Dummy || dmc_phase_eq d.dmc_phase Phase.Read in
+    let take = (not (dmc_phase_eq d.dmc_phase Phase.HaltNow) && not (d.oam_pending && not d.oam_active)) || w in
+    let halt = dmc_phase_eq d.dmc_phase Phase.HaltNow in
+    let read = dmc_phase_eq d.dmc_phase Phase.Read && g in
+    elim (cases-bit abort) [
+      inl edge ↦ elim (cases-bit d.oam_active) [
+        inl busy ↦ absurd (no-oam (record d { dmc_phase = Phase.Idle; oam_active = true }) g (rw (edge, busy) at cpu))
+      | inr idle ↦ elim (cases-bit w) [
+          inl holds-true ↦ rw (edge, idle, holds-true) ((refl, refl), refl)
+        | inr holds-false ↦ elim (cases-bit d.oam_pending) [
+            inl pending ↦ absurd (grind only (rw (edge, idle, holds-false, pending) at cpu))
+          | inr rest ↦ absurd (grind only (rw (edge, idle, holds-false, rest) at cpu))
+          ]
+        ]
+      ]
+    | inr live ↦ elim (cases-bit held) [
+        inr free ↦ elim (cases-bit take) [
+          inl grant ↦
+            let off : d.oam_active ≡ false = grind only free in
+            let clear : Free d =
+                (off, free-phase d.dmc_phase (grind only free) (grind only free)) in
+            rw (live, free, grant) (clear, rw off refl)
+        | inr stall ↦ absurd (grind only (rw (live, free, stall) at cpu))
+        ]
+      | inl busy ↦ elim (cases-bit halt) [
+          inl now ↦ elim (cases-bit d.oam_active) [
+            inl running ↦ absurd (no-oam (record d { dmc_phase = Phase.Dummy; oam_active = true }) g
+                (rw (live, busy, now, running) at cpu))
+          | inr stopped ↦ absurd (grind only (rw (live, busy, now, stopped) at cpu))
+          ]
+        | inr later ↦ elim (cases-bit read) [
+            inl get ↦ absurd (grind only (rw (live, busy, later, get) at cpu))
+          | inr put ↦
+              let e = cond (dmc_phase_eq d.dmc_phase Phase.Dummy) (record d { dmc_phase = Phase.Read }) d in
+              absurd (no-service e g (rw (live, busy, later, put) at cpu))
+          ]
+        ]
+      ]
+    ]
+
+pub granted : (a : Dma) (w g : Bool) → (dma_step a w g).1 ≡ Owner.Cpu →
+    Free (dma_step a w g).0
+granted a w g cpu = (served a w g cpu).0
+
+-- A read that actually gets through cannot leave an unpaid
+-- OAM reservation from before the grant. It may still start
+-- a future transfer by a later CPU write.
+pub drained : (d : Dma) (g : Bool) → (d.dmc_phase ≡ Phase.Idle) →
+    (d.dmc_enable_delay ≡ 0) → (d.dmc_disable_delay ≡ 0) → (d.dmc_after_load ≡ 0) →
+    (dma_step d false g).1 ≡ Owner.Cpu →
+    (d.oam_active ≡ false) × (d.oam_pending ≡ false)
+drained d g phase enable disable after cpu =
+    let same : dma_advance_dmc_trigger d g ≡ d = rw (phase, enable, disable, after) refl in
+    elim (cases-bit d.oam_active) [
+      inl active ↦
+        let flow : dma_step d false g ≡ dma_step_oam d g = rw (same, phase, active) refl in
+        absurd (no-oam d g (sym (ap (λ pair. pair.1) flow) ∙ cpu))
+    | inr idle ↦ elim (cases-bit d.oam_pending) [
+          inl request ↦ absurd (grind only (rw (same, phase, idle, request) at cpu))
+        | inr none ↦ (idle, none)
+        ]
+    ]

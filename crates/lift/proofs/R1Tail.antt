@@ -1,0 +1,92 @@
+-- Isolate the last DMA update of Nes::cycle. Account for writes,
+-- loads, aborts and same-cycle replacement requests using the exact
+-- APU presented to this call, after all possible bus conflicts.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ
+from Rattle.apu.specs.Apu use apu_clock, apu_dmc_request
+from Rattle.apu.specs.Dmc use dmc_request
+from Rattle.apu.types use Apu
+from Rattle.lift.crate.proofs.R1After use choose, full, update
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.nes.specs.NesCycle use
+    opt_is_none, opt_is_some, update_dmc_after_apu_spec
+from Rattle.nes.specs.Ports use ports_tick
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, not, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+buffer : (v : Option ℕ) → (v ≡ None) ⊎ ((x : ℕ) × (v ≡ Some x))
+buffer None = inl refl
+buffer (Some x) = inr (x, refl)
+
+none : (v : Option ℕ) → opt_is_none v ≡ not (full v)
+none None = refl
+none (Some _) = refl
+
+some : (v : Option ℕ) → opt_is_some v ≡ full v
+some None = refl
+some (Some _) = refl
+
+-- Prove a record equality before projecting the individual fields.
+pub project : (n : Nes) (p : Option ℕ) (has : Bool) (bits : ℕ) →
+    let d = n.dma in
+    let m = n.apu.dmc in
+    let loss = has && opt_is_none m.sample_buffer in
+    let flip = eqb bits 1 && eqb m.bits_remaining 8 in
+    update_dmc_after_apu_spec n p has bits
+        ≡ record n { dma = choose d m n.apu.odd_cycle loss flip p (apu_dmc_request n.apu) }
+project n None has bits =
+    let d = n.dma in
+    let loss = has && opt_is_none n.apu.dmc.sample_buffer in
+    elim (buffer (apu_dmc_request n.apu)) [
+      inr yes-fetch ↦ elim (cases-bit (not (eqb d.dmc_after_load 3) || d.unexpected_dmc_reload)) [
+          inl enable ↦ rw (yes-fetch.1, enable) refl
+        | inr suppress ↦ rw (yes-fetch.1, suppress) refl
+        ]
+    | inl no-fetch ↦ elim (cases-bit (loss && not (eqb d.dmc_disable_delay 0))) [
+          inl disable ↦ elim (cases-bit (eqb d.dmc_disable_delay 1)) [
+              inl last ↦ rw (no-fetch, disable, last) refl
+            | inr delay ↦ rw (no-fetch, disable, delay) refl
+            ]
+        | inr running ↦ elim (cases-bit loss) [
+              inl empty ↦ rw (no-fetch, running, empty) refl
+            | inr still ↦ rw (no-fetch, running, still) refl
+            ]
+        ]
+    ]
+project n (Some x) has bits =
+    let flip = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+    elim (cases-bit (flip && not n.dma.unexpected_dmc_reload)) [
+      inl reload ↦ elim (buffer (apu_dmc_request n.apu)) [
+          inl empty ↦ rw (reload, empty) refl
+        | inr fetch ↦ rw (fetch.1, reload) refl
+        ]
+    | inr wait ↦ elim (buffer (apu_dmc_request n.apu)) [
+          inl empty ↦ rw (wait, empty) refl
+        | inr fetch ↦ rw (fetch.1, wait) refl
+        ]
+    ]
+
+abbrev pub clock : Nes → List ℕ → Nes
+clock n pads =
+    record n {
+        ports = ports_tick n.ports n.apu.odd_cycle pads;
+        apu = apu_clock n.apu
+    }
+
+abbrev pub scheduled : Nes → List ℕ → Nes
+scheduled n pads =
+    update_dmc_after_apu_spec (clock n pads)
+        (apu_dmc_request n.apu) (opt_is_some n.apu.dmc.sample_buffer) n.apu.dmc.bits_remaining
+
+pub end-clock : (n : Nes) (pads : List ℕ) →
+    let v = apu_clock n.apu in
+    scheduled n pads ≡ record (clock n pads) { dma = update n.dma n.apu.dmc v.dmc v.odd_cycle }
+end-clock n pads =
+    let x = n.apu.dmc in
+    let y = (apu_clock n.apu).dmc in
+    let post = project (clock n pads) (dmc_request x) (opt_is_some x.sample_buffer) x.bits_remaining in
+    post ∙ rw (some x.sample_buffer, none y.sample_buffer) refl

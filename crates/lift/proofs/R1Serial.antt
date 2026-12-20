@@ -1,0 +1,125 @@
+-- Recover R1Deps.ports for a concrete, executable boundary relation.
+-- A neutral first read resolves any /OE release or delayed OUT0 edge.
+-- The rest of an ordinary instruction is R1Wire's port trace. For
+-- a stalled ROM fetch, RESET or interrupt, every cycle is neutral.
+-- https://www.nesdev.org/wiki/Controller_reading
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read
+from Rattle.cpu.specs.Instructions use Instr
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Ports use
+    Boundary, Stable, idle, initial, offer, recover, remain, serial, settle
+from Rattle.lift.crate.proofs.R1Ram use start-acc
+from Rattle.lift.crate.proofs.R1Timer use stays
+from Rattle.lift.crate.proofs.R1Wire use Wire, granted
+from Rattle.lift.specs.Machine use
+    LPorts, LState, Pads, TraceAcc, apply_trace, is_joy0, is_joy1, l_power_on, release_oe
+from Rattle.lift.specs.R1 use
+    Boot, Idle, Invalid, Kind, Model, Normal, Plan, SerialLink, TakeIrq, TakeNmi,
+    Window, after_op, before_op, cpu_trace, execute, final, first, log, ops, plan, updated
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.specs.Ports use ports_power_on
+from Rattle.nes.types use Input, Nes, ports-Ports as Ports
+from RattleGenerated.Prelude use Bool, List, [], false, not, true, ◌∷◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Installed : Model → Type 0
+Installed m = (n : Nes) (i : Input) (l : LPorts) (active : Bool) →
+    m.serial n i l active ≡ serial n i l active
+
+pub initial-link : (m : Model) (prg : List ℕ) (n : Nes) (i : Input) →
+    Installed m → n.ports ≡ ports_power_on → SerialLink m n i (l_power_on prg)
+initial-link m prg n i install boot =
+    let l = (l_power_on prg).ports in
+    install n i l false ∙ offer n i l false
+        (λ _. rw boot (initial n.apu.odd_cycle i.pads))
+
+pub data Calm : Ports → Bool → Ports → Bool → Type 0 where
+    done : {p : Ports} {g : Bool} → Calm p g p g
+    quiet : {p q : Ports} {g u : Bool} → (ps : List ℕ) →
+        Calm (idle p g ps) (not g) q u → Calm p g q u
+
+pub passive : {p q : Ports} {g u : Bool} (l : LPorts) →
+    Stable p l 0 → Calm p g q u → Stable q l 0
+passive l prior done = prior
+passive {p} {g = g} l prior (quiet ps rest) =
+    passive l (settle p g ps l (remain p l g ps prior)) rest
+
+abbrev pub Rest : Nes → Nes → Input → Type 0
+Rest a b i =
+    Calm (idle a.ports a.apu.odd_cycle i.pads) (not a.apu.odd_cycle)
+         b.ports b.apu.odd_cycle
+
+abbrev pub Route : Nes → Nes → Input → Input → Plan → Kind → List BusOp → Type 0
+Route a b i f p (Normal _) xs =
+    (addr : ℕ) × (rest : List BusOp) × (xs ≡ Read addr ∷ rest)
+    × (is_joy0 addr ≡ false) × (is_joy1 addr ≡ false)
+    × Wire p.pads f.pads (idle a.ports a.apu.odd_cycle i.pads) (not a.apu.odd_cycle)
+        rest b.ports b.apu.odd_cycle
+Route a b i _ _ _ _ = Rest a b i
+
+restored : (a b : Nes) (i f : Input) (l : LPorts) →
+    Boundary a.ports a.apu.odd_cycle i.pads l → Rest a b i →
+    Boundary b.ports b.apu.odd_cycle f.pads l
+restored a b i f l start route =
+    let s = settle a.ports a.apu.odd_cycle i.pads l start in
+    remain b.ports l b.apu.odd_cycle f.pads (passive l s route)
+
+abbrev end-ports : LState → Pads → List BusOp → LPorts
+end-ports s pads xs =
+    let t = apply_trace pads (start-acc s) xs in
+    release_oe t.ports t.prev_oe 0 pads
+
+project : (a b : Nes) (i f : Input) (prg : List ℕ) (s : LState) (p : Plan)
+    (k : Kind) (xs : List BusOp) →
+    Boundary a.ports a.apu.odd_cycle i.pads s.ports →
+    Route a b i f p k xs → xs ≡ cpu_trace s.regs p k → (execute prg s p k).dmc_active ≡ false →
+    Boundary b.ports b.apu.odd_cycle f.pads (execute prg s p k).ports
+project a b i f prg s p (Normal k) xs start route bus exact =
+    let same : (execute prg s p (Normal k)).ports ≡ end-ports s p.pads xs =
+        rw (exact, bus) refl in
+    let path = granted a.ports b.ports a.apu.odd_cycle b.apu.odd_cycle i.pads f.pads p.pads
+        (start-acc s) route.0 route.1 start refl route.3 route.4 route.5 in
+    subst (Boundary b.ports b.apu.odd_cycle f.pads)
+        (sym (same ∙ ap (end-ports s p.pads) route.2)) path
+project a b i f prg s p Idle xs start route bus exact = restored a b i f s.ports start route
+project a b i f prg s p Boot xs start route bus exact = restored a b i f s.ports start route
+project a b i f prg s p TakeNmi xs start route bus exact = restored a b i f s.ports start route
+project a b i f prg s p TakeIrq xs start route bus exact = restored a b i f s.ports start route
+project a b i f prg s p Invalid xs start route bus exact = restored a b i f s.ports start route
+
+abbrev pub Target : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
+Target {h} {m} {prg} w =
+    (updated prg w.old (plan w)).dmc_active ≡ false →
+    Route w.origin.n (final w).n (first w.past w.input) w.future
+        (plan w) (plan w).kind (ops (log w))
+
+pub ports : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Installed m → Target w → ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind →
+    SerialLink m (final w).n w.future (updated prg w.old (plan w))
+ports {h} {m} {prg} w install target bus =
+    let a = w.origin.n in
+    let b = (final w).n in
+    let i = first w.past w.input in
+    let f = w.future in
+    let p = plan w in
+    let s = w.old in
+    let t = before_op s p in
+    let z = updated prg s p in
+    let first-port : t.ports ≡ s.ports =
+        elim (cases-bit p.early) [ inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    let first-cpu : t.regs ≡ s.regs =
+        elim (cases-bit p.early) [ inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    let last-port : z.ports ≡ (after_op prg s p).ports =
+        elim (cases-bit p.late) [ inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    let last-dmc : z.dmc_active ≡ (after_op prg s p).dmc_active =
+        elim (cases-bit p.late) [ inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    let pre = sym (install a i s.ports s.dmc_active) ∙ w.synced.joy in
+    install b f z.ports z.dmc_active ∙ offer b f z.ports z.dmc_active (λ exact.
+        let old = recover a i s.ports (rw (stays prg s p exact) at pre) in
+        let next = project a b i f prg t p p.kind (ops (log w))
+            (subst (Boundary a.ports a.apu.odd_cycle i.pads) (sym first-port) old)
+            (target exact) (bus ∙ ap (λ r. cpu_trace r p p.kind) (sym first-cpu))
+            (sym last-dmc ∙ exact) in
+        subst (Boundary b.ports b.apu.odd_cycle f.pads) (sym last-port) next)

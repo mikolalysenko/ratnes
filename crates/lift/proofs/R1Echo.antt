@@ -1,0 +1,105 @@
+-- Intermediate $4015 writes may occur even if the sticky bit
+-- in the lifted machine has not been set. Check the actual byte
+-- returned earlier in this operation. The CPU side only has to
+-- connect an echo to some earlier read, never prove DMC silence.
+-- https://www.nesdev.org/wiki/APU#Status_($4015)
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ, bit_and
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Access use Issued
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Hook use before, body, clear, quiet
+from Rattle.lift.crate.proofs.R1NoLoad use Pins
+from Rattle.lift.crate.proofs.R1Oam use Silent
+from Rattle.lift.crate.proofs.R1Sleep use Quiet, empty, silent
+from Rattle.lift.crate.proofs.R1Slice use actor, second, updated
+from Rattle.lift.crate.proofs.R1Status use Disabled, read
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Open, Point, beat, boundary, fresh, more, next, owner
+from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
+from Rattle.nes.specs.MemoryMap use read_4015_val
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks, perform_bus_access_spec
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, [], false, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Heard : CpuHooks → Beat → ℕ → Type 0
+Heard ch x v =
+    let f = ch.pins x.a.n.cpu in
+    (actor (clear x.a.n) f ≡ Owner.Cpu) × (f.write ≡ false) × (f.addr ≡ 16405)
+    × (v ≡ (body ch x.a x.input).2)
+
+abbrev pub Earlier : CpuHooks → List Beat → ℕ → Type 0
+Earlier ch [] v = ⊥
+Earlier ch (x ∷ xs) v = Heard ch x v ⊎ Earlier ch xs v
+
+response : (p z : Nes) (i : Input) (o : Owner) (x d : ℕ) (w : Bool) →
+    o ≡ Owner.Cpu → w ≡ false → x ≡ 16405 →
+    let v = (perform_bus_access_spec p o x d w i).1 in
+    (updated z o v (is_ppu_status_read_spec o w x)).1 ≡ read_4015_val p
+response p z i o x d w grant load addr = rw (grant, load, addr) refl
+
+pub returned : (ch : CpuHooks) (x : Beat) (v : ℕ) →
+    Heard ch x v → v ≡ read_4015_val (before ch x.a)
+returned ch x v h =
+    let f = ch.pins x.a.n.cpu in
+    let n = clear x.a.n in
+    let q = (second n f x.input x.a.out).0 in
+    h.3 ∙ response (before ch x.a) q x.input (actor n f)
+        f.addr f.«data» f.write h.0 h.1 h.2
+
+abbrev Clear : CpuHooks → List Beat → Type 0
+Clear ch xs = (v : ℕ) → Earlier ch xs v → bit_and v 16 ≡ 0
+
+part : (ch : CpuHooks) (xs : List Beat) (x : Beat) (v : ℕ) →
+    Earlier ch (xs ++ [ x ]) v → Earlier ch xs v ⊎ Heard ch x v
+part ch [] x v heard = elim heard [
+    inl last ↦ inr last | inr bad ↦ elim bad [ ] ]
+part ch (y ∷ ys) x v heard = elim heard [
+    inl first ↦ inl (inl first)
+  | inr rest ↦ elim (part ch ys x v rest) [
+        inl before-x ↦ inl (inr before-x) | inr last ↦ inr last ]
+  ]
+
+extend : (ch : CpuHooks) (xs : List Beat) (x : Beat) →
+    Clear ch xs → Quiet x.a.n → Clear ch (xs ++ [ x ])
+extend ch xs x clean off v heard = elim (part ch xs x v heard) [
+    inl old ↦ clean v old
+  | inr hit ↦ ap (λ n. bit_and n 16) (returned ch x v hit)
+        ∙ read (before ch x.a) (empty x.a.n off).0
+  ]
+
+abbrev pub Echoes : CpuHooks → Point → Type 0
+Echoes ch a =
+    (xs : List Beat) (b : Point) (i : Input) →
+    Open (nes_cycle_hooks ch) a xs b → LegalInput i →
+    boundary (next (nes_cycle_hooks ch) b i).n.cpu ≡ false →
+    owner b.n ≡ Owner.Cpu → (v : ℕ) → pins b.n ≡ Write 16405 v →
+    Earlier ch xs v
+
+access : (ch : CpuHooks) (xs : List Beat) (o : Owner) (k : BusOp) →
+    Clear ch xs → (o ≡ Owner.Cpu → (v : ℕ) → k ≡ Write 16405 v → Earlier ch xs v) →
+    Issued o k
+access ch xs Owner.Cpu (Read _) clear echo = tt
+access ch xs Owner.Cpu (Write a v) clean echo = λ hit.
+    clean v (echo refl v (ap (λ x. Write x v) hit))
+access ch xs Owner.HaltRepeat k clear echo = tt
+access ch xs (Owner.OamRead _) k clear echo = tt
+access ch xs (Owner.OamWrite _) k clear echo = tt
+access ch xs (Owner.DmcRead _) k clear echo = tt
+
+pub prefix : {ch : CpuHooks} {a b : Point} {xs : List Beat} →
+    Pins ch a → Echoes ch a → Quiet a.n → Open (nes_cycle_hooks ch) a xs b →
+    Quiet b.n × Clear ch xs
+prefix pin echo off fresh = (off, λ v bad. elim bad [ ])
+prefix {ch} pin echo off (more {b = b} {xs = xs} {i = i} past ok inside) =
+    let prev = prefix {ch = ch} pin echo off past in
+    let no-load = access ch xs (owner b.n) (pins b.n) prev.1 (echo xs b i past ok inside) in
+    (quiet ch b i (pin xs b past) ok prev.0 no-load,
+     extend ch xs (beat b i) prev.1 prev.0)
+
+pub interior : (ch : CpuHooks) (a : Point) → Pins ch a → Echoes ch a → Quiet a.n →
+    (xs : List Beat) (b : Point) → Open (nes_cycle_hooks ch) a xs b → Silent b.n.dma
+interior ch a pin echo off xs b past = silent b.n (prefix {ch = ch} pin echo off past).0

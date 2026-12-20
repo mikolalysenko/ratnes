@@ -1,0 +1,158 @@
+-- Project a granted bus trace through the real port operations.
+-- Ordinary accesses can have unrelated input bytes. There is one
+-- optional final strobe write, with its own real GET sample.
+-- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Latch use bytes, line, physical, write
+from Rattle.lift.crate.proofs.R1Ports use
+    Boundary, Mask, Stable, finish, idle, pack, read, release, settle, tick
+from Rattle.lift.specs.Machine use
+    LPorts, Pads, TraceAcc, apply_bus_op, apply_trace, is_joy0, is_joy1, release_oe
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_read_port, ports_tick
+from Rattle.nes.types use ports-Ports as Ports
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, not, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub select : ℕ → ℕ
+select a = cond (is_joy0 a) 1 (cond (is_joy1 a) 2 0)
+
+pub mask : (a : ℕ) → Mask (select a)
+mask a = elim (cases-bit (is_joy0 a)) [
+    inl left ↦ inr (inl (rw left refl))
+  | inr other ↦ elim (cases-bit (is_joy1 a)) [
+      inl right ↦ inr (inr (rw (other, right) refl))
+    | inr neither ↦ inl (rw (other, neither) refl)
+    ]
+  ]
+
+abbrev pub read-port : Ports → ℕ → List ℕ → Ports
+read-port p a ps =
+    cond (is_joy0 a) (ports_read_port p 0 ps).0
+        (cond (is_joy1 a) (ports_read_port p 1 ps).0 p)
+
+pub capture-read : (p : Ports) (l : LPorts) (prev a : ℕ) (ps : List ℕ) →
+    Stable p l prev → Stable (read-port p a ps) l prev
+capture-read p l prev a ps before = elim (cases-bit (is_joy0 a)) [
+    inl left ↦ rw left (read p l prev 0 ps before)
+  | inr other ↦ elim (cases-bit (is_joy1 a)) [
+      inl right ↦ rw (other, right) (read p l prev 1 ps before)
+    | inr neither ↦ rw (other, neither) before
+    ]
+  ]
+
+abbrev pub plain : Ports → Bool → List ℕ → BusOp → Ports
+plain p get ps (Read a) =
+    ports_tick (ports_finish_bus (read-port p a ps) (select a) ps) get ps
+plain p get ps (Write _ _) = idle p get ps
+
+abbrev pub Ordinary : BusOp → Type 0
+Ordinary (Read _) = ⊤
+Ordinary (Write a _) = is_joy0 a ≡ false
+
+abbrev pub Track : Ports → TraceAcc → Type 0
+Track p t = Stable p t.ports t.prev_oe × Mask t.prev_oe
+
+pub advance : (p : Ports) (get : Bool) (ps : List ℕ) (t : TraceAcc) (b : Pads) (op : BusOp) →
+    Track p t → Ordinary op → Track (plain p get ps op) (apply_bus_op b t op)
+advance p get ps t b (Read a) before ordinary =
+    let r = read-port p a ps in
+    let l = release_oe t.ports t.prev_oe (select a) b in
+    let stable = capture-read p t.ports t.prev_oe a ps before.0 in
+    let shifted = release r t.ports t.prev_oe (select a) ps b stable before.1 (mask a) in
+    (tick (ports_finish_bus r (select a) ps) l (select a) get ps shifted, mask a)
+advance p get ps t b (Write a v) before ordinary =
+    let l = release_oe t.ports t.prev_oe 0 b in
+    let shifted = release p t.ports t.prev_oe 0 ps b before.0 before.1 (inl refl) in
+    let after = tick (ports_finish_bus p 0 ps) l 0 get ps shifted in
+    (rw ordinary after, inl refl)
+
+-- Starting a granted instruction requires a neutral access before
+-- any port access. The opcode fetch from PRG has exactly this shape.
+pub neutral : (p : Ports) (get : Bool) (ps : List ℕ) (t : TraceAcc) (b : Pads) (a : ℕ) →
+    Boundary p get ps t.ports → t.prev_oe ≡ 0 →
+    is_joy0 a ≡ false → is_joy1 a ≡ false →
+    Track (idle p get ps) (apply_bus_op b t (Read a))
+neutral p get ps t b a before prev left right =
+    let stable = settle p get ps t.ports before in
+    let l = release_oe t.ports 0 0 b in
+    let same : l.strobe ≡ t.ports.strobe = elim (cases-bit t.ports.strobe) [
+        inl high ↦ rw high refl | inr low ↦ rw low refl ] in
+    let shifted : Stable (idle p get ps) l 0 =
+        (stable.0 ∙ sym same, stable.1 ∙ sym same, stable.2,
+         λ down.
+            let low = sym same ∙ down in
+            rw low (stable.3 low)) in
+    rw (left, right, prev) (shifted, inl refl)
+
+-- Compare a stabilized terminal write with finish_instr_state's
+-- last release. No second shift is permitted at this cut.
+pub released : (p : Ports) (get : Bool) (f : List ℕ) (l : LPorts) (pads : Pads) →
+    Boundary p get f l → Boundary p get f (release_oe l 0 0 pads)
+released p get f l pads before =
+    let sync : (release_oe l 0 0 pads).strobe ≡ l.strobe =
+        elim (cases-bit l.strobe) [ inl high ↦ rw high refl | inr low ↦ rw low refl ] in
+    (before.0 ∙ sym sync, before.1, λ down.
+        let low = sym sync ∙ down in
+        rw low (before.2 low))
+
+-- A bus path after the fetch. This describes the port behavior of
+-- actual cycles, with no need for the L trace accumulator. A quiet
+-- gap between grants is allowed with neither OE line asserted.
+pub data Wire (pads : Pads) (f : List ℕ) :
+    Ports → Bool → List BusOp → Ports → Bool → Type 0 where
+    end : {p : Ports} {get : Bool} → Wire pads f p get [] p get
+    action : {p q : Ports} {get last : Bool} {xs : List BusOp} {op : BusOp} →
+        (ps : List ℕ) → Ordinary op →
+        Wire pads f (plain p get ps op) (not get) xs q last →
+        Wire pads f p get (op ∷ xs) q last
+    halt : {p q : Ports} {get last : Bool} {xs : List BusOp} →
+        (ps : List ℕ) → p.oe ≡ 0 →
+        Wire pads f (idle p get ps) (not get) xs q last →
+        Wire pads f p get xs q last
+    fall : {p : Ports} {get : Bool} {v : ℕ} →
+        (ps : List ℕ) →
+        (p.strobe ≡ true → line v ≡ false → cond get ps f ≡ bytes pads) →
+        Wire pads f p get [ Write 16406 v ] (physical p v get ps) (not get)
+
+pause : (p : Ports) (get : Bool) (ps : List ℕ) (t : TraceAcc) →
+    Track p t → p.oe ≡ 0 → Track (idle p get ps) t
+pause p get ps t before off =
+    let old = before.0 in
+    let prev = sym off ∙ old.2 in
+    let stable : Stable (ports_finish_bus p 0 ps) t.ports t.prev_oe =
+        (old.0, old.1, prev,
+            λ low. rw (old.1 ∙ low, old.3 low, off) refl) in
+    (tick (ports_finish_bus p 0 ps) t.ports t.prev_oe get ps stable, before.1)
+
+pub follow : {b : Pads} {f : List ℕ} {p q : Ports} {get last : Bool} {xs : List BusOp} →
+    (t : TraceAcc) → Track p t → Wire b f p get xs q last →
+    let acc = apply_trace b t xs in
+    Boundary q last f (release_oe acc.ports acc.prev_oe 0 b)
+follow {b} {f} {p} {get = get} t before end =
+    finish p t.ports t.prev_oe get f b before.0 before.1
+follow {b} {f} {p} {get = get} t before (action {op = op} ps ok tail) =
+    follow (apply_bus_op b t op) (advance p get ps t b op before ok) tail
+follow {b} {f} {p} {get = get} t before (halt ps off tail) =
+    follow t (pause p get ps t before off) tail
+follow {b} {f} {p} {get = get} t before (fall {v = v} ps capture) =
+    let updated = apply_bus_op b t (Write 16406 v) in
+    let data-in = write p t v get ps f b before.0 before.1
+        (λ up down. capture (before.0.0 ∙ up) down) in
+    released (physical p v get ps) (not get) f updated.ports b data-in
+
+-- Give a full trace including its first read. This is useful even
+-- when the first cycle pays off a pending latch from the last window.
+pub granted : (p q : Ports) (get last : Bool) (ps f : List ℕ)
+    (b : Pads) (t : TraceAcc) (a : ℕ) (xs : List BusOp) →
+    Boundary p get ps t.ports → t.prev_oe ≡ 0 →
+    is_joy0 a ≡ false → is_joy1 a ≡ false →
+    Wire b f (idle p get ps) (not get) xs q last →
+    let acc = apply_trace b t (Read a ∷ xs) in
+    Boundary q last f (release_oe acc.ports acc.prev_oe 0 b)
+granted p q get last ps f b t a xs start prev left right trail =
+    follow (apply_bus_op b t (Read a)) (neutral p get ps t b a start prev left right) trail

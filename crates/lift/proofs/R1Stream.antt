@@ -1,0 +1,116 @@
+-- When DMC is off, a held boundary is its own one-cycle
+-- window. After an admitted read the OAM credit must be zero.
+-- The time proof then bounds cycles by the number of grants,
+-- even across two consecutive $4014 writes. Hence every cycle
+-- of an actual instruction or entry is a grant.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read
+from Rattle.lift.crate.proofs.R1Arbitration use Rules, halted, path, pins
+from Rattle.lift.crate.proofs.R1Block use drained
+from Rattle.lift.crate.proofs.R1Channel use Chip, quiet
+from Rattle.lift.crate.proofs.R1Charges use Final, time
+from Rattle.lift.crate.proofs.R1GrantShape use shape
+from Rattle.lift.crate.proofs.R1Latency use Every
+from Rattle.lift.crate.proofs.R1Oam use Silent, credit
+from Rattle.lift.crate.proofs.R1Ready use pc, split
+from Rattle.lift.specs.R1 use
+    Beat, Complete, LegalInput, Model, Open, Point, Window, beat, boundary, cpu_trace,
+    final, fresh, grant, granted, log, more, next, ops, owner, plan, retiring, writing
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use
+    Bool, List, [], false, length, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub empty : (n : Nes) → boundary n.cpu ≡ true → Silent n.dma →
+    owner n ≡ Owner.Cpu → credit n ≡ 0
+empty n edge off granted =
+    let cpu : (dma_step n.dma false n.apu.odd_cycle).1 ≡ Owner.Cpu =
+        rw (pc n edge) at granted in
+    let clear = drained n.dma n.apu.odd_cycle off.0 off.1 off.2 off.3 cpu in
+    rw (clear.0, clear.1) refl
+
+-- No part of a held fetch or held entry can be left outstanding
+-- across the next synchronization point.
+pub held : {h : CycleHooks} {a z : Point} {xs : List Beat} →
+    Rules h a → boundary a.n.cpu ≡ true → halted a.n →
+    Open h a xs z → (z ≡ a) × (xs ≡ [])
+held rules edge hold fresh = (refl, refl)
+held {h} {a} {z} rules edge hold (more {b = b} {xs = xs} {i = i} prev ok inside) =
+    let same = held rules edge hold prev in
+    let pause = (rules xs b i prev ok).holds (subst (λ s. halted s.n) (sym same.0) hold) in
+    let before = ap (λ s. boundary s.n.cpu) same.0 ∙ edge in
+    absurd (grind only (before, pause.0, inside))
+
+abbrev pub All : List Beat → Type 0
+All [] = ⊤
+All (x ∷ xs) = (owner x.a.n ≡ Owner.Cpu) × All xs
+
+pub single : (n : Nes) → owner n ≡ Owner.Cpu → grant n ≡ [ pins n ]
+single n cpu = rw cpu refl
+
+pub none : (k : Owner) (op : BusOp) → (k ≡ Owner.Cpu → ⊥) → granted k op ≡ []
+none Owner.Cpu op bad = absurd (bad refl)
+none Owner.HaltRepeat op _ = refl
+none (Owner.DmcRead _) op _ = refl
+none (Owner.OamRead _) op _ = refl
+none (Owner.OamWrite _) op _ = refl
+
+pub grants : (xs : List Beat) →
+    (length (ops xs) ≤ length xs) × (length xs ≤ length (ops xs) → All xs)
+grants [] = (omega, λ _. tt)
+grants (x ∷ xs) =
+    let tail = grants xs in
+    elim (split (owner x.a.n)) [
+      inl cpu ↦ rw (single x.a.n cpu)
+        (omega only tail.0, λ h. (cpu, tail.1 (omega only h)))
+    | inr halt ↦ rw (none (owner x.a.n) (pins x.a.n) halt)
+        (omega only tail.0, λ h. absurd (omega only (h, tail.0)))
+    ]
+
+abbrev pub Pause : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
+Pause w = halted w.origin.n × (w.here ≡ w.origin) × (w.past ≡ [])
+
+pub classify : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Chip w → boundary w.origin.n.cpu ≡ true → Complete w → w.old.dmc_active ≡ false →
+    ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind →
+    (Pause w) ⊎ All (log w)
+classify {h} w chip edge done off bus =
+    let rules : Rules h w.origin = λ xs b i prev ok.
+        quiet b.n (next h b i).n (chip.cycle xs b i prev ok) (chip.silent off xs b prev) in
+    elim (split (owner w.origin.n)) [
+      inr hold ↦ let same = held rules edge hold w.flight in inl (hold, same.0, same.1)
+    | inl cpu ↦
+        let zero = empty w.origin.n edge (chip.silent off [] w.origin fresh) cpu in
+        let final = (shape w.old.regs (plan w) (plan w).kind).0 in
+        let bounded = time (path w rules done.1) (subst Final (sym bus) final) in
+        inr ((grants (log w)).1 (omega only (zero, bounded.0)))
+    ]
+
+-- This earlier form is useful while constructing the instruction
+-- memory itself. No premise about the returned controller bits,
+-- the chosen memory, or any future cycle enters the argument.
+pub flowing : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Every h w.origin → boundary w.origin.n.cpu ≡ true →
+    ((xs : List Beat) (b : Point) → Open h w.origin xs b → Silent b.n.dma) →
+    retiring w ≡ true → Final (ops (log w)) → (ops (log w) ≡ [] → ⊥) → All (log w)
+flowing {h} w local edge silence done ending nonempty =
+    let rules : Rules h w.origin = λ xs b i prev ok.
+        quiet b.n (next h b i).n (local xs b i prev ok) (silence xs b prev) in
+    elim (split (owner w.origin.n)) [
+      inr hold ↦
+        let same = held rules edge hold w.flight in
+        let empty-grant = none (owner w.origin.n) (pins w.origin.n) hold in
+        let none-issued : ops (log w) ≡ [] =
+            rw (same.0, same.1, empty-grant) refl in
+        absurd (nonempty none-issued)
+    | inl cpu ↦
+        let zero = empty w.origin.n edge (silence [] w.origin fresh) cpu in
+        let bounded = time (path w rules done) ending in
+        (grants (log w)).1 (omega only (zero, bounded.0))
+    ]

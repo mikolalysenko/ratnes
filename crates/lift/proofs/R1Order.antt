@@ -1,0 +1,133 @@
+-- Moving a vblank into one of L's two tick slots. A status read
+-- can remove the flag. A control write can create a pending edge.
+-- Prove the direction of simulation instead of commuting effects
+-- that need not be equal.
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.specs.Machine use
+    LState, Pads, TraceAcc, apply_bus_op, apply_trace, is_ppu_ctrl,
+    is_ppu_status, tick_state
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, leb, not, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.List use ◌++◌
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- enabled agrees exactly between two serializations in L. Flags
+-- and pending bits only have to be present in the chosen one.
+pub record Signals : Type 0 where
+    pub enable : Bool
+    pub flag : Bool
+    pub pending : Bool
+
+abbrev pub state : LState → Signals
+state s = record { enable = s.nmi_enabled; flag = s.vblank; pending = s.nmi_pending }
+
+abbrev pub pins : TraceAcc → Signals
+pins t = record { enable = t.nmi_enabled; flag = t.vblank; pending = t.nmi_pending }
+
+abbrev pub tick : Signals → Signals
+tick s = record s { flag = true; pending = s.pending || s.enable }
+
+abbrev pub op : Signals → BusOp → Signals
+op s (Read a) = record s { flag = cond (is_ppu_status a) false s.flag }
+op s (Write a v) =
+    let on = leb 128 (v % 256) in
+    let ctrl = is_ppu_ctrl a in
+    record s {
+        enable = cond ctrl on s.enable;
+        pending = s.pending || (ctrl && not s.enable && on && s.flag)
+    }
+
+abbrev pub fold : Signals → List BusOp → Signals
+fold s [] = s
+fold s (x ∷ xs) = fold (op s x) xs
+
+pub clock : (s : LState) → state (tick_state s) ≡ tick (state s)
+clock s = refl
+
+pub access : (b : Pads) (t : TraceAcc) (x : BusOp) → pins (apply_bus_op b t x) ≡ op (pins t) x
+access b t (Read _) = refl
+access b t (Write _ _) = refl
+
+pub trace : (b : Pads) (t : TraceAcc) (xs : List BusOp) →
+    pins (apply_trace b t xs) ≡ fold (pins t) xs
+trace b t [] = refl
+trace b t (x ∷ xs) =
+    trace b (apply_bus_op b t x) xs ∙ ap (λ s. fold s xs) (access b t x)
+
+pub append : (s : Signals) (xs ys : List BusOp) →
+    fold s (xs ++ ys) ≡ fold (fold s xs) ys
+append s [] ys = refl
+append s (x ∷ xs) ys = append (op s x) xs ys
+
+abbrev pub Below : Signals → Signals → Type 0
+Below s t = (s.enable ≡ t.enable)
+    × (s.flag ≡ true → t.flag ≡ true)
+    × (s.pending ≡ true → t.pending ≡ true)
+
+pub same : (s : Signals) → Below s s
+same s = (refl, λ h. h, λ h. h)
+
+pub trans : (a b c : Signals) → Below a b → Below b c → Below a c
+trans a b c u v = (u.0 ∙ v.0, λ high. v.1 (u.1 high), λ latched. v.2 (u.2 latched))
+
+pub move : (s t : Signals) (x : BusOp) → Below s t → Below (op s x) (op t x)
+move s t (Read a) lower =
+    (lower.0, λ hit. grind only (hit, lower.1), lower.2)
+move s t (Write a v) lower =
+    (rw lower.0 refl, lower.1, λ hit. grind only (hit, lower.0, lower.1, lower.2))
+
+pub monotone : (s t : Signals) (xs : List BusOp) → Below s t → Below (fold s xs) (fold t xs)
+monotone s t [] lower = lower
+monotone s t (x ∷ xs) lower = monotone (op s x) (op t x) xs (move s t x lower)
+
+abbrev pub Before : BusOp → Type 0
+Before (Read a) = is_ppu_status a ≡ false
+Before (Write _ _) = ⊤
+
+abbrev pub After : BusOp → Type 0
+After (Read _) = ⊤
+After (Write a _) = is_ppu_ctrl a ≡ false
+
+abbrev pub All : (BusOp → Type 0) → List BusOp → Type 0
+All f [] = ⊤
+All f (x ∷ xs) = f x × All f xs
+
+-- Cross a control write toward the start. L may gain a pending
+-- edge here if the write disabled NMI just before the real tick.
+pre : (s : Signals) (x : BusOp) → Before x → Below (tick (op s x)) (op (tick s) x)
+pre s (Read a) allowed = (refl, λ _. rw allowed refl, λ hit. hit)
+pre s (Write a v) allowed = (refl, λ _. refl, λ hit. grind only (hit))
+
+-- Cross a status read toward the end. L may keep the flag high
+-- even if the actual processor just cleared it.
+post : (s : Signals) (x : BusOp) → After x → Below (op (tick s) x) (tick (op s x))
+post s (Read a) allowed = (refl, λ _. refl, λ hit. hit)
+post s (Write a v) allowed = (refl, λ _. refl, λ hit. grind only (hit, allowed))
+
+pub early : (s : Signals) (xs : List BusOp) → All Before xs →
+    Below (tick (fold s xs)) (fold (tick s) xs)
+early s [] allowed = same (tick s)
+early s (x ∷ xs) allowed =
+    trans (tick (fold (op s x) xs)) (fold (tick (op s x)) xs) (fold (op (tick s) x) xs)
+      (early (op s x) xs allowed.1)
+      (monotone (tick (op s x)) (op (tick s) x) xs (pre s x allowed.0))
+
+pub late : (s : Signals) (xs : List BusOp) → All After xs →
+    Below (fold (tick s) xs) (tick (fold s xs))
+late s [] allowed = same (tick s)
+late s (x ∷ xs) allowed =
+    trans (fold (op (tick s) x) xs) (fold (tick (op s x)) xs) (tick (fold (op s x) xs))
+      (monotone (op (tick s) x) (tick (op s x)) xs (post s x allowed.0))
+      (late (op s x) xs allowed.1)
+
+pub before : (s : Signals) (xs ys : List BusOp) → All Before xs →
+    Below (fold (tick (fold s xs)) ys) (fold (tick s) (xs ++ ys))
+before s xs ys safe =
+    rw (append (tick s) xs ys) (monotone (tick (fold s xs)) (fold (tick s) xs) ys (early s xs safe))
+
+pub after : (s : Signals) (xs ys : List BusOp) → All After ys →
+    Below (fold (tick (fold s xs)) ys) (tick (fold s (xs ++ ys)))
+after s xs ys safe = rw (append s xs ys) (late (fold s xs) ys safe)

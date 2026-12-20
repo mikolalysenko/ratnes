@@ -1,0 +1,105 @@
+-- Eliminate just the control decision of a CPU call. Rewriting
+-- the bit across every copy of a Core would also rewrite the
+-- conditions inside exec_clock and int_clock.
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed, bus_write,
+    core_clock_official, core_pins, exec_clock, int_clock
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, hijack_spec, poll_or_spec, poll_spec, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, exec_clock_live, finish_live, int_clock_live, is_fetch, live_step_granted,
+    live_step_official
+from RattleGenerated.Prelude use Bool, cond, eqb, false, not, true, ◌&&◌, ◌≡◌
+from std.Path use ap, refl, subst, sym
+
+abbrev pub Test : Type 1
+Test = LiveCpu → Type 0
+
+pub choose : (P : Test) (b : Bool) (x y : LiveCpu) →
+    (b ≡ true → P x) → (b ≡ false → P y) → P (cond b x y)
+choose P true x y hit _ = hit refl
+choose P false x y _ miss = miss refl
+
+abbrev pub sampled : LiveCpu → LinesState → LiveCpu
+sampled a t = record a { lat = sample_lines_spec a.lat t }
+
+abbrev pub tick : LiveCpu → ℕ → LinesState → CpuPhase → LiveCpu
+tick a d t ph = elim ph [
+    PhFetch ↦ sampled (record a { core = core_clock_official a.core d }) t
+  | PhExec ↦ sampled (exec_clock_live a.core a.lat d) t
+  | PhInterrupt ↦ int_clock_live a.core a.lat d t
+  | PhJammed ↦ sampled a t ]
+
+pub step : (P : Test) (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    (live_step_granted a.core t ≡ false → P (sampled a t)) →
+    (live_step_granted a.core t ≡ true → P (tick a d t a.core.phase)) →
+    P (live_step_official a d t)
+step P a d t hold go =
+    let wait = not t.rdy && not (bus_write (core_pins a.core)) in
+    choose P wait (sampled a t) (tick a d t a.core.phase)
+        (λ stop. hold (grind only stop)) (λ run. go (grind only run))
+
+pub tick-at : (P : Test) (a : LiveCpu) (d : ℕ) (t : LinesState) (ph : CpuPhase) →
+    a.core.phase ≡ ph → P (tick a d t ph) → P (tick a d t a.core.phase)
+tick-at P a d t ph at = subst (λ v. P (tick a d t v)) (sym at)
+
+pub exec : (P : Test) (c : Core) (l : IntLatches) (d : ℕ) →
+    let u = exec_clock c d in
+    let p = poll_spec l c.p in
+    (eqb c.mode 25 ≡ true → eqb c.step 1 ≡ true → is_fetch u.phase ≡ true → P (finish_live u p)) →
+    (eqb c.mode 25 ≡ true → eqb c.step 1 ≡ true → is_fetch u.phase ≡ false →
+        P (record { core = u; lat = p })) →
+    (eqb c.mode 25 ≡ true → eqb c.step 1 ≡ false → eqb c.step 2 ≡ true →
+        is_fetch u.phase ≡ true → P (finish_live u l)) →
+    (eqb c.mode 25 ≡ true → eqb c.step 1 ≡ false → eqb c.step 2 ≡ true →
+        is_fetch u.phase ≡ false → P (record { core = u; lat = l })) →
+    (eqb c.mode 25 ≡ true → eqb c.step 1 ≡ false → eqb c.step 2 ≡ false →
+        P (finish_live u (poll_or_spec l c.p))) →
+    (eqb c.mode 25 ≡ false → is_fetch u.phase ≡ true → P (finish_live u p)) →
+    (eqb c.mode 25 ≡ false → is_fetch u.phase ≡ false → P (record { core = u; lat = l })) →
+    P (exec_clock_live c l d)
+exec P c l d one first two second last done mid =
+    let u = exec_clock c d in
+    let p = poll_spec l c.p in
+    let e = is_fetch u.phase in
+    let held : LiveCpu = record { core = u; lat = l } in
+    let voted : LiveCpu = record { core = u; lat = p } in
+    let f = finish_live u p in
+    let g = finish_live u l in
+    let h = finish_live u (poll_or_spec l c.p) in
+    let a = cond e f voted in
+    let b = cond e g held in
+    let j = eqb c.step 1 in
+    let k = eqb c.step 2 in
+    choose P (eqb c.mode 25) (cond j a (cond k b h)) (cond e f held)
+        (λ br. choose P j a (cond k b h)
+            (λ start. choose P e f voted (one br start) (first br start))
+            (λ late. choose P k b h
+                (λ pass. choose P e g held (two br late pass) (second br late pass))
+                (last br late)))
+        (λ plain. choose P e f held (done plain) (mid plain))
+
+abbrev pub redirect : Core → IntLatches → ℕ → LinesState → LiveCpu
+redirect c l d t =
+    let u = int_clock c d in
+    let v = sample_lines_spec l t in
+    let r = hijack_spec c.int_kind c.vec_nmi v.nmi_pending in
+    record { core = record u { vec_nmi = r.vec_nmi }; lat = record v { nmi_pending = r.nmi_pending } }
+
+pub service : (P : Test) (c : Core) (l : IntLatches) (d : ℕ) (t : LinesState) →
+    let u = int_clock c d in
+    let v = sample_lines_spec l t in
+    (eqb c.step 3 ≡ true → P (redirect c l d t)) →
+    (eqb c.step 3 ≡ false → is_fetch u.phase ≡ true →
+        P (record { core = u; lat = record v { run_nmi = false; run_irq = false } })) →
+    (eqb c.step 3 ≡ false → is_fetch u.phase ≡ false → P (record { core = u; lat = v })) →
+    P (int_clock_live c l d t)
+service P c l d t third end next =
+    let u = int_clock c d in
+    let v = sample_lines_spec l t in
+    let finish : LiveCpu = record { core = u; lat = record v { run_nmi = false; run_irq = false } } in
+    let mid : LiveCpu = record { core = u; lat = v } in
+    let b = is_fetch u.phase in
+    choose P (eqb c.step 3) (redirect c l d t) (cond b finish mid) third
+        (λ other. choose P b finish mid (end other) (next other))

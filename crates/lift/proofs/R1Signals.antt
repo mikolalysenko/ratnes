@@ -1,0 +1,90 @@
+-- A chronological trace is sufficient. The adapter chooses the
+-- slots and supplies the legal commutation side for each tick.
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.lift.crate.proofs.R1Age use Flat
+from Rattle.lift.crate.proofs.R1Edges use dispatch, physical
+from Rattle.lift.crate.proofs.R1Nmi use Events, Target
+from Rattle.lift.crate.proofs.R1Poll use Decision
+from Rattle.lift.crate.proofs.R1Separate use Either, separate
+from Rattle.lift.crate.proofs.R1Slots use Auto, Timeline, any, ordered, status
+from Rattle.lift.crate.proofs.R1Timer use nmi
+from Rattle.lift.specs.R1 use
+    Boot, Idle, Invalid, Kind, Memory, Model, NeedsRead, Normal, Plan, TakeIrq, TakeNmi,
+    Window, cpu_trace, final, log, ops, plan
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, false, true, ◌&&◌, ◌≡◌, not
+from std.Path use refl, subst, sym
+
+-- The CPU recognizes service, and the level after service
+-- follows from a separate bus argument *given* no tick.
+-- The timer has to prove that no tick is possible here.
+abbrev pub Entry : Nes → Nes → Plan → Type 0
+Entry a b p =
+    (dispatch a.cpu ≡ true) × (Flat p →
+        ((physical b).enable ≡ (physical a).enable)
+        × ((physical b).flag ≡ true → (physical a).flag ≡ true)
+        × ((physical b).pending ≡ false))
+
+abbrev pub Observe : Nes → Nes → Plan → Kind → List BusOp → Bool → Type 0
+Observe a b p (Normal _) xs rising =
+    Timeline (physical a) xs (physical b) rising × Decision a b xs
+Observe a b p TakeNmi xs rising = Entry a b p
+Observe a b p k xs rising = Events a b p k xs
+
+abbrev pub Source : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
+Source {h} w =
+    Observe w.origin.n (final w).n (plan w) (plan w).kind (ops (log w)) (any h (log w))
+    × ((plan w).kind ≡ TakeIrq → w.old.regs.p ≡ w.origin.n.cpu.p)
+    × (NeedsRead (plan w).kind → (32768 ≤ w.old.regs.pc) × (w.old.regs.pc ≤ 65533))
+
+pub chosen : (a b : Nes) (p : Plan) (k : Kind) (xs : List BusOp) (rise : Bool) →
+    Observe a b p k xs rise → nmi k ≡ true → dispatch a.cpu ≡ true
+chosen a b p TakeNmi xs rise seen _ = seen.0
+chosen a b p Boot xs rise _ bad = grind only bad
+chosen a b p Idle xs rise _ bad = grind only bad
+chosen a b p TakeIrq xs rise _ bad = grind only bad
+chosen a b p (Normal _) xs rise _ bad = grind only bad
+chosen a b p Invalid xs rise _ bad = grind only bad
+
+pub service : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) → Source w → nmi (plan w).kind ≡ true → dispatch w.origin.n.cpu ≡ true
+service {h} w info = chosen w.origin.n (final w).n (plan w) (plan w).kind
+    (ops (log w)) (any h (log w)) info.0
+
+events : {h : CycleHooks} {m : Model} {prg : List ℕ}
+    (w : Window h m prg) (k : Kind) → Auto w → (plan w).kind ≡ k →
+    Observe w.origin.n (final w).n (plan w) k (ops (log w)) (any h (log w)) →
+    (NeedsRead k → Either (ops (log w))) → (nmi k ≡ true → Flat (plan w)) →
+    Events w.origin.n (final w).n (plan w) k (ops (log w))
+events {h} w (Normal k) auto kind source sep _ =
+    let seen = any h (log w) in
+    let clear : nmi (plan w).kind ≡ false = rw kind refl in
+    let pre : (plan w).early ≡ (seen && not (status (ops (log w)))) =
+        grind only (auto.0, clear) in
+    let post : (plan w).late ≡ (seen && status (ops (log w))) =
+        grind only (auto.1, clear) in
+    (rw (pre, post) (ordered source.0 (sep tt)), source.1)
+events w Boot _ _ source _ _ = source
+events w TakeNmi _ _ source _ early =
+    let flat = early refl in
+    let step = source.1 flat in
+    (source.0, flat.0, flat.1, step.0, step.1, step.2)
+events w TakeIrq _ _ source _ _ = source
+events w Idle _ _ source _ _ = source
+events w Invalid _ _ source _ _ = source
+
+pub target : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Auto w → Source w → (nmi (plan w).kind ≡ true → Flat (plan w)) →
+    (NeedsRead (plan w).kind → Memory prg w.old.ram (plan w).mem) →
+    ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind → Target w
+target {h} {m} {prg} w auto source early mem bus =
+    let p = plan w in
+    let sep : NeedsRead p.kind → Either (ops (log w)) = λ needs.
+        let range = source.2 needs in
+        subst Either (sym bus) (separate prg w.old.ram w.old.regs p p.kind
+            range.0 range.1 (mem needs)) in
+    (events w p.kind auto refl source.0 sep early, source.1)

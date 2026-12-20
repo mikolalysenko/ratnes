@@ -1,0 +1,124 @@
+-- The live CPU and the bus oracle see the same byte on every
+-- grant. Before an instruction ends they have the very same core.
+-- At its end live dispatch can replace Fetch by an interrupt, but
+-- cannot change the retiring registers.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use
+    Core, IKReset, PhExec, PhFetch, PhInterrupt, PhJammed,
+    core_clock_official, core_regs, exec_clock, int_clock
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, hijack_spec, poll_or_spec, poll_spec, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, exec_clock_live, finish_live, int_clock_live, is_fetch, live_step_granted,
+    live_step_official
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Live use stop
+from Rattle.lift.crate.proofs.R1Split use
+    exec as by-mode, redirect, service, step as by-grant, tick, tick-at
+from RattleGenerated.Prelude use eqb, false, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Mirror : Core → Core → Type 0
+Mirror u z =
+    (stop z ≡ stop u) × (core_regs z ≡ core_regs u) × (stop u ≡ false → z ≡ u)
+
+pub same : (c : Core) → Mirror c c
+same c = (refl, refl, λ _. refl)
+
+pub finish : (c : Core) (l : IntLatches) → is_fetch c.phase ≡ true →
+    Mirror c (finish_live c l).core
+finish c l done =
+    let end : true ≡ stop c = grind only done in
+    let bad : stop c ≡ false → ⊥ = λ x. grind only (end, x) in
+    elim (cases-bit l.run_nmi) [
+        inl nmi ↦ rw nmi (end, refl, λ miss. absurd (bad miss))
+      | inr pass ↦ elim (cases-bit l.run_irq) [
+            inl irq ↦ rw (pass, irq) (end, refl, λ miss. absurd (bad miss))
+          | inr free ↦ rw (pass, free) (end, refl, λ miss. absurd (bad miss)) ] ]
+
+pub last-branch : (c : Core) (d : ℕ) → eqb c.mode 25 ≡ true →
+    eqb c.step 1 ≡ false → eqb c.step 2 ≡ false → is_fetch (exec_clock c d).phase ≡ true
+last-branch c d branch late last =
+    let mode : c.mode ≡ 25 = grind only branch in
+    rw (mode, late, last) refl
+
+pub execute : (c : Core) (l : IntLatches) (d : ℕ) →
+    Mirror (exec_clock c d) (exec_clock_live c l d).core
+execute c l d =
+    let u = exec_clock c d in
+    let end = finish u (poll_spec l c.p) in
+    by-mode (λ z. Mirror u z.core) c l d (λ _ _. end) (λ _ _ _. same u)
+        (λ _ _ _. finish u l) (λ _ _ _ _. same u)
+        (λ br late last. finish u (poll_or_spec l c.p) (last-branch c d br late last))
+        (λ _. end) (λ _ _. same u)
+
+-- For RESET the vector cannot be hijacked. For an NMI entry the
+-- NMI vector has already been selected. Do not use this rule for
+-- an IRQ or BRK with the IRQ vector.
+abbrev pub Fixed : Core → Type 0
+Fixed c = c.phase ≡ PhInterrupt → (c.int_kind ≡ IKReset) ⊎ (c.vec_nmi ≡ true)
+
+pub vector : (c : Core) (l : IntLatches) (d : ℕ) (t : LinesState) →
+    (c.int_kind ≡ IKReset) ⊎ (c.vec_nmi ≡ true) → (redirect c l d t).core ≡ int_clock c d
+vector c l d t safe =
+    let u = int_clock c d in
+    let v = sample_lines_spec l t in
+    let same : u.vec_nmi ≡ c.vec_nmi = grind in
+    let eq : (hijack_spec c.int_kind c.vec_nmi v.nmi_pending).vec_nmi ≡ u.vec_nmi =
+        grind only (safe, same) in
+    ap (λ b. record u { vec_nmi = b }) eq
+
+pub entry : (a : LiveCpu) (d : ℕ) (t : LinesState) →
+    (a.core.int_kind ≡ IKReset) ⊎ (a.core.vec_nmi ≡ true) →
+    Mirror (int_clock a.core d) (int_clock_live a.core a.lat d t).core
+entry a d t safe =
+    let u = int_clock a.core d in
+    let eq = vector a.core a.lat d t safe in
+    service (λ z. Mirror u z.core) a.core a.lat d t
+        (λ _. subst (Mirror u) (sym eq) (same u)) (λ _ _. same u) (λ _ _. same u)
+
+-- Transport the selector independently of the data passed to the
+-- micro-operation. A rewrite of every occurrence of the phase
+-- would also modify the record passed to exec_clock.
+pub exec-step : (c : Core) (d : ℕ) → c.phase ≡ PhExec →
+    core_clock_official c d ≡ exec_clock c d
+exec-step c d ph =
+    ap (λ p. core_clock_official (record c { phase = p }) d) ph
+    ∙ ap (λ p. exec_clock (record c { phase = p }) d) (sym ph)
+
+pub int-step : (c : Core) (d : ℕ) → c.phase ≡ PhInterrupt →
+    core_clock_official c d ≡ int_clock c d
+int-step c d ph =
+    ap (λ p. core_clock_official (record c { phase = p }) d) ph
+    ∙ ap (λ p. int_clock (record c { phase = p }) d) (sym ph)
+
+pub jam-step : (c : Core) (d : ℕ) → c.phase ≡ PhJammed → core_clock_official c d ≡ c
+jam-step c d ph =
+    ap (λ p. core_clock_official (record c { phase = p }) d) ph
+    ∙ ap (λ p. record c { phase = p }) (sym ph)
+
+pub grant : (a : LiveCpu) (d : ℕ) (t : LinesState) → Fixed a.core →
+    Mirror (core_clock_official a.core d) (tick a d t a.core.phase).core
+grant a d t valid =
+    let c = a.core in
+    let P = λ (z : LiveCpu). Mirror (core_clock_official c d) z.core in
+    let at = tick-at P a d t in
+    elim c.phase as (λ ph. c.phase ≡ ph → P (tick a d t c.phase)) [
+        PhFetch ↦ λ ph. at PhFetch ph (same (core_clock_official c d))
+      | PhExec ↦ λ ph. at PhExec ph (rw (exec-step c d ph) (execute c a.lat d))
+      | PhInterrupt ↦ λ ph. at PhInterrupt ph (rw (int-step c d ph) (entry a d t (valid ph)))
+      | PhJammed ↦ λ ph. at PhJammed ph (rw (jam-step c d ph) (same c)) ] refl
+
+pub active : (a : LiveCpu) (d : ℕ) (t : LinesState) → Fixed a.core →
+    live_step_granted a.core t ≡ true →
+    Mirror (core_clock_official a.core d) (live_step_official a d t).core
+active a d t valid go =
+    by-grant (λ z. Mirror (core_clock_official a.core d) z.core) a d t
+        (λ hold. absurd (grind only (go, hold))) (λ _. grant a d t valid)
+
+pub stalled : (a : LiveCpu) (d : ℕ) (t : LinesState) → live_step_granted a.core t ≡ false →
+    (live_step_official a d t).core ≡ a.core
+stalled a d t hold =
+    by-grant (λ z. z.core ≡ a.core) a d t (λ _. refl) (λ go. absurd (grind only (go, hold)))

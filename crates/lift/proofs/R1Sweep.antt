@@ -1,0 +1,86 @@
+-- Run all three slices of the NTSC console divider. The owner
+-- can split the PPU calls at either bus instant. Sampling sprite
+-- status may alter the latch but never consumes a dot.
+-- https://www.nesdev.org/wiki/Clock_rate
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Ntsc
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.R1External use traffic
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1DotStep use Calls, bus, stop
+from Rattle.lift.crate.proofs.R1Location use Drop
+from Rattle.lift.crate.proofs.R1Position use Rules, Valid
+from Rattle.lift.crate.proofs.R1Reg use Still, valid
+from Rattle.lift.crate.proofs.R1Slice use
+    access, actor, first, instant, lines, second, third, updated
+from Rattle.lift.crate.proofs.R1Span use Span, combine, join, slice
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, cond, false, true, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Slice : Nes → Nes → ℕ → Type 0
+Slice a b t = Span a.ppu b.ppu a.clock.ppu_wait b.clock.ppu_wait t
+
+end : (p q z : Ppu) (n : ℕ) → Calls p q n → Still q z → Calls p z n
+end p q z n calls still =
+    let no-dots : Calls q z 0 = bus (ap (λ r. r.0) still)
+        (sym (ap (λ r. r.1) still)) (sym (ap (λ r. r.2) still))
+        (sym (ap (λ r. r.3) still)) stop in
+    let plus : n + 0 ≡ n = omega in
+    subst (Calls p z) plus (join calls no-dots)
+
+insert : (a b z : Nes) (t : ℕ) → Slice a b t → z.clock ≡ b.clock → Still b.ppu z.ppu →
+    Drop b.ppu z.ppu → Slice a z t
+insert a b z t before clk kept drop =
+    let w = ap (λ c. c.ppu_wait) clk in
+    record {
+        count = before.count; dots = end a.ppu b.ppu z.ppu before.count before.dots kept;
+        valid = valid b.ppu z.ppu kept drop before.valid;
+        time = w ∙ before.time; end = rw w before.end; cap = λ pos. rw w (before.cap pos)
+    }
+
+limit : (a : Nes) (f : Pins) → a.region ≡ Ntsc → instant a f ≤ 11
+limit a f region =
+    let store : Bool = elim (actor a f) [
+        Owner.Cpu ↦ f.write | Owner.OamWrite _ ↦ true | _ ↦ false ] in
+    elim (cases-bit store) [
+      inl write ↦ rw (write, region) omega | inr read ↦ rw (read, region) omega ]
+
+sample : (n : Nes) (k : Owner) (v : ℕ) (test : Bool) →
+    let z = (updated n k v test).0 in
+    (z.region ≡ n.region) × (z.clock ≡ n.clock) × Still n.ppu z.ppu × Drop n.ppu z.ppu
+sample n k v false = (refl, refl, refl, λ v. v)
+sample n k v true = (refl, refl, refl, λ v. v)
+
+pub sweep : Rules → (a : Nes) (f : Pins) (i : Input) (o : Output) →
+    a.region ≡ Ntsc → Valid a.ppu →
+    Slice a (third a f i o).0 12
+sweep rules a f i o region ok =
+    let t = timing_spec a.region in
+    let n = record a { dma = (dma_step a.dma f.write a.apu.odd_cycle).0 } in
+    let x = (first a f o).0 in
+    let y = (access a f i o).0 in
+    let u = (second a f i o).0 in
+    let v = (lines a f i o).0 in
+    let access-time = limit a f region in
+    let lines-at : t.lines_at ≡ 11 = rw region refl in
+    let end-at : t.cpu_div ≡ 12 = rw region refl in
+    let a1 = slice rules n o (instant a f) region ok (omega only access-time) in
+    let taken = traffic x (actor a f) f.addr f.«data» f.write i in
+    let a2 = insert a x y (instant a f) a1 taken.1 taken.3 (taken.4 rules.flags) in
+    let mid = taken.2 ∙ region in
+    let b1 = slice rules y (first a f o).1 t.lines_at mid a2.valid (omega only lines-at) in
+    let s = sample u (actor a f) (access a f i o).1
+        (is_ppu_status_read_spec (actor a f) f.write f.addr) in
+    let b2 = insert y u v t.lines_at b1 s.1 s.2 s.3 in
+    let c = slice rules v (second a f i o).1 t.cpu_div (s.0 ∙ mid) b2.valid (omega only end-at) in
+    let past = combine a2 b2 (omega only (access-time, lines-at)) in
+    let total = combine past c (omega only (lines-at, end-at)) in
+    subst (Slice a (third a f i o).0) end-at total

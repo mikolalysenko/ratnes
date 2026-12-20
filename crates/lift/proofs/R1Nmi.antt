@@ -1,0 +1,175 @@
+-- Discharge the two NMI fields from local line observations,
+-- CPU polling and an actual ordering of grants and PPU dots.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.Instructions use Instr
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Edges use Covers, Ordered, choose, dispatch, physical, place
+from Rattle.lift.crate.proofs.R1Lines use Installed, Link, dispatched, enter, leave, permitted
+from Rattle.lift.crate.proofs.R1Order use Signals, fold, state, trace
+from Rattle.lift.crate.proofs.R1Poll use Decision, delay, inhibit
+from Rattle.lift.crate.proofs.R1Ram use start-acc
+from Rattle.lift.specs.Machine use LState, nmi_state, tick_state
+from Rattle.lift.specs.R1 use
+    Boot, Idle, Invalid, Kind, LineLink, Model, Normal, Permitted, Plan, TakeIrq,
+    TakeNmi, Window, after_op, before_op, cpu_trace, execute, final, log, ops, plan, updated
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, [], cond, false, true, ⊤, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- NMI consumes the latched edge. During its ROM reads and stack
+-- pushes no new control write or tick can occur in the stated case.
+abbrev pub Served : Nes → Nes → Plan → Type 0
+Served a b p =
+    (dispatch a.cpu ≡ true) × (p.early ≡ false) × (p.late ≡ false)
+    × ((physical b).enable ≡ (physical a).enable)
+    × ((physical b).flag ≡ true → (physical a).flag ≡ true)
+    × ((physical b).pending ≡ false)
+
+pub service : (prg : List ℕ) (s : LState) (a b : Nes) (p : Plan) →
+    Link a s → Served a b p → Link b (nmi_state prg s)
+service prg s a b p old entry =
+    let raised = dispatched a entry.0 in
+    let sync = old.0.4 raised in
+    ((λ on. old.0.0 (sym entry.3 ∙ on),
+      λ high. old.0.1 (entry.4 high),
+      λ edge. grind only (edge, entry.5),
+      λ on off flag. grind only (on, off, entry.3, sync),
+      λ edge on. grind only (edge, entry.5)), λ _. refl)
+
+-- Controller, RAM, and DMC effects do not change the three line
+-- projections. Before/after tick placement is the same one as for
+-- timestamps and the execution constructed in R1Actions.
+abbrev pub done : List ℕ → LState → Plan → Kind → LState
+done prg s p k =
+    let t = execute prg (before_op s p) p k in
+    cond p.late (tick_state t) t
+
+abbrev pub ordered : LState → Plan → List BusOp → Signals
+ordered s p xs = choose p.late (fold (choose p.early (state s)) xs)
+
+finish-state : (p : Plan) (t : LState) →
+    state (cond p.late (tick_state t) t) ≡ choose p.late (state t)
+finish-state p t = elim (cases-bit p.late) [ inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ]
+
+finish-block : (p : Plan) (t : LState) →
+    (cond p.late (tick_state t) t).nmi_inhibit ≡ t.nmi_inhibit
+finish-block p t = elim (cases-bit p.late) [ inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ]
+
+start-state : (s : LState) (p : Plan) →
+    state (before_op s p) ≡ choose p.early (state s)
+start-state s p = elim (cases-bit p.early) [ inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ]
+
+normal : (prg : List ℕ) (s : LState) (p : Plan) (k : Instr) →
+    let xs = cpu_trace s.regs p (Normal k) in
+    (state (done prg s p (Normal k)) ≡ ordered s p xs)
+    × ((done prg s p (Normal k)).nmi_inhibit ≡ inhibit (choose p.early (state s)) xs)
+normal prg s p k =
+    let t = before_op s p in
+    let z = execute prg t p (Normal k) in
+    let same : t.regs ≡ s.regs = elim (cases-bit p.early) [
+        inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    let xs = cpu_trace t.regs p (Normal k) in
+    let ys = cpu_trace s.regs p (Normal k) in
+    let ops-eq = ap (λ r. cpu_trace r p (Normal k)) same in
+    let begin = start-state s p in
+    let summary : state z ≡ fold (choose p.early (state s)) ys =
+        trace p.pads (start-acc t) xs ∙ ap (λ a. fold a xs) begin
+            ∙ ap (fold (choose p.early (state s))) ops-eq in
+    (finish-state p z ∙ ap (choose p.late) summary,
+        finish-block p z ∙ ap (λ a. inhibit a xs) begin
+            ∙ ap (inhibit (choose p.early (state s))) ops-eq)
+
+-- A tick can add pending service but cannot make an already-pending
+-- instruction look like an unlatched final-cycle enable.
+postpone : (s : Signals) (xs : List BusOp) (early : Bool) →
+    inhibit s xs ≡ false → inhibit (choose early s) xs ≡ false
+postpone s xs false prior = prior
+postpone s xs true prior = grind only (prior)
+
+pub instruction : (a b : Nes) (prg : List ℕ) (s : LState) (p : Plan) (k : Instr)
+    (xs : List BusOp) → Link a s → xs ≡ cpu_trace s.regs p (Normal k) →
+    Ordered (physical a) xs (physical b) p.early p.late → Decision a b xs →
+    Link b (done prg s p (Normal k))
+instruction a b prg s p k xs prior bus order cpu =
+    let facts = normal prg s p k in
+    let outcome = place (state s) prior.0 order in
+    let path = facts.0 ∙ ap (ordered s p) (sym bus) in
+    let edge = facts.1 ∙ ap (inhibit (choose p.early (state s))) (sym bus) in
+    (subst (Covers (physical b)) (sym path) outcome,
+     λ selected. edge ∙ postpone (state s) xs p.early (delay a b xs (state s) prior.0 cpu selected))
+
+abbrev pub Neutral : Nes → Nes → Plan → Type 0
+Neutral a b p = Ordered (physical a) [] (physical b) p.early p.late
+
+passive : (a b : Nes) (s : LState) (p : Plan) (t : LState) →
+    Link a s → Neutral a b p → state t ≡ state (before_op s p) →
+    Covers (physical b) (state (cond p.late (tick_state t) t))
+passive a b s p t prior order same =
+    let eq = finish-state p t ∙ ap (choose p.late) (same ∙ start-state s p) in
+    subst (Covers (physical b)) (sym eq) (place (state s) prior.0 order)
+
+waiting : (a b : Nes) (prg : List ℕ) (s : LState) (p : Plan) →
+    Link a s → Neutral a b p → (dispatch b.cpu ≡ true → dispatch a.cpu ≡ true) →
+    Link b (done prg s p Idle)
+waiting a b prg s p prior order stalled =
+    let t = before_op s p in
+    let keep : t.nmi_inhibit ≡ s.nmi_inhibit = elim (cases-bit p.early) [
+        inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    (passive a b s p t prior order refl,
+        λ chosen. finish-block p t ∙ keep ∙ prior.1 (stalled chosen))
+
+-- If IRQ can never be dispatched, its branch is unneeded. Otherwise
+-- require the I-flag guard explicitly. Mask delay and hijacking are
+-- not justified for arbitrary programs by these theorems.
+abbrev pub Events : Nes → Nes → Plan → Kind → List BusOp → Type 0
+Events a b p (Normal _) xs =
+    Ordered (physical a) xs (physical b) p.early p.late × Decision a b xs
+Events a b p Idle xs = Neutral a b p × (dispatch b.cpu ≡ true → dispatch a.cpu ≡ true)
+Events a b p Boot xs = Neutral a b p × (dispatch b.cpu ≡ false)
+Events a b p TakeNmi xs = Served a b p
+Events a b p TakeIrq xs = Neutral a b p × (flag_i a.cpu.p ≡ false)
+Events a b p Invalid xs = ⊥
+
+pub link : (prg : List ℕ) (s : LState) (a b : Nes) (p : Plan) (k : Kind) (xs : List BusOp) →
+    Link a s → xs ≡ cpu_trace s.regs p k → Events a b p k xs →
+    (k ≡ TakeIrq → s.regs.p ≡ a.cpu.p) →
+    Permitted (before_op s p) k × Link b (done prg s p k)
+link prg s a b p (Normal k) xs prior bus events reg =
+    (tt, instruction a b prg s p k xs prior bus events.0 events.1)
+link prg s a b p Idle xs prior bus events reg =
+    (tt, waiting a b prg s p prior events.0 events.1)
+link prg s a b p Boot xs prior bus events reg =
+    (tt, (passive a b s p (before_op s p) prior events.0 refl,
+        λ taken. grind only (events.1, taken)))
+link prg s a b p TakeNmi xs prior bus events reg =
+    (permitted a s p prior events.0, rw (events.2, events.1) (service prg s a b p prior events))
+link prg s a b p TakeIrq xs prior bus events reg =
+    let t = before_op s p in
+    let pre : t.regs.p ≡ s.regs.p = elim (cases-bit p.early) [
+        inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    let z = execute prg t p TakeIrq in
+    (ap flag_i (pre ∙ reg refl) ∙ events.1,
+        (passive a b s p z prior events.0 refl, λ _. finish-block p z))
+link prg s a b p Invalid xs prior bus events reg = elim events [ ]
+
+abbrev pub Target : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
+Target w =
+    Events w.origin.n (final w).n (plan w) (plan w).kind (ops (log w))
+    × ((plan w).kind ≡ TakeIrq → w.old.regs.p ≡ w.origin.n.cpu.p)
+
+pub fields : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Installed m → Target w → ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind →
+    Permitted (before_op w.old (plan w)) (plan w).kind × LineLink m (final w).n (updated prg w.old (plan w))
+fields {h} {m} {prg} w install target bus =
+    let a = w.origin.n in
+    let b = (final w).n in
+    let s = w.old in
+    let p = plan w in
+    let prior = enter m a s install w.synced.signals in
+    let next = link prg s a b p p.kind (ops (log w)) prior bus target.0 target.1 in
+    (next.0, leave m b (updated prg s p) install next.1)

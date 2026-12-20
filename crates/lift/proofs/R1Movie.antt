@@ -1,0 +1,108 @@
+-- Reconstruct the first actual Start cycle and its frame index
+-- from a wrapped replay. This clock is independent of the choice of
+-- L events and whether the program ever sampled that Start press.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Clock use Forward, advance, cases-bit, stay
+from Rattle.lift.crate.proofs.R1Wrap use Physical, Wrapped
+from Rattle.lift.specs.Machine use input_start_held
+from Rattle.lift.specs.R1 use
+    Meter, Point, changed, charge, root, unit
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use
+    Bool, List, [], false, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub snoc : (h : CycleHooks) (a : Point) (xs : List Input) (b : Point) (i : Input) (c : Point) →
+    Physical h a xs b → Wrapped h b i c → Physical h a (xs ++ [ i ]) c
+snoc h a [] b i c path last = (c, subst (λ p. Wrapped h p i c) (sym path) last, refl)
+snoc h a (x ∷ xs) b i c path last =
+    (path.0, path.1, snoc h path.0 xs b i c path.2 last)
+
+step : (t : Meter) (start tick : Bool) → Forward t (charge t start tick)
+step t start false = (omega, omega, λ held. (grind only (held), omega))
+step t start true =
+    (omega, omega, λ held.
+        let enrolled : (t.started || start) ≡ true = grind only (held) in
+        (enrolled, omega only (ap unit enrolled)))
+
+pub grows : (h : CycleHooks) (a : Point) (i : Input) (b : Point) →
+    Wrapped h a i b → Forward a.meter b.meter
+grows h a i b run =
+    subst (Forward a.meter) (sym run.4) (step a.meter (input_start_held i) (changed a.n b.n))
+
+pub later : (h : CycleHooks) (a : Point) (xs : List Input) (b : Point) →
+    Physical h a xs b → Forward a.meter b.meter
+later h a [] b path = subst (λ p. Forward a.meter p.meter) path (stay a.meter)
+later h a (i ∷ xs) b path =
+    advance a.meter path.0.meter b.meter (grows h a i path.0 path.1) (later h path.0 xs b path.2)
+
+-- No claim about elapsed wall time or the numerical u64 counters.
+-- The index is the count of earlier vblank *changes*. Frame zero
+-- starts at power-on. A press on the closing cycle counts that frame.
+abbrev pub Free : List Input → Type 0
+Free [] = ⊤
+Free (i ∷ xs) = (input_start_held i ≡ false) × Free xs
+
+pub data Begins (h : CycleHooks) : Point → List Input → ℕ → Type 0 where
+    now : {a : Point} {i : Input} {xs : List Input} →
+        input_start_held i ≡ true → Begins h a (i ∷ xs) a.meter.ticks
+    skip : {a b : Point} {i : Input} {xs : List Input} {t : ℕ} →
+        input_start_held i ≡ false → Wrapped h a i b → Begins h b xs t → Begins h a (i ∷ xs) t
+
+abbrev pub Score : CycleHooks → Point → List Input → Point → Type 0
+Score h a xs b =
+    (Free xs × (b.meter.started ≡ false) × (b.meter.billed ≡ 0))
+    ⊎ ((t : ℕ) × Begins h a xs t × (b.meter.started ≡ true)
+        × (t + b.meter.billed ≡ b.meter.ticks))
+
+tick-amount : (tick held : Bool) → held ≡ true → unit (tick && held) ≡ unit tick
+tick-amount true held yes-flag = ap unit yes-flag
+tick-amount false held yes-flag = refl
+
+free-amount : (tick held : Bool) → held ≡ false → unit (tick && held) ≡ 0
+free-amount true held low = ap unit low
+free-amount false held low = refl
+
+pub score : (h : CycleHooks) (a : Point) (xs : List Input) (b : Point) →
+    a.meter.started ≡ false → a.meter.billed ≡ 0 → Physical h a xs b → Score h a xs b
+score h a [] b off zero path =
+    inl (tt, ap (λ p. p.meter.started) (sym path) ∙ off,
+        ap (λ p. p.meter.billed) (sym path) ∙ zero)
+score h a (i ∷ xs) b off zero path =
+    let c = path.0 in
+    let tick = changed a.n c.n in
+    let press = input_start_held i in
+    let held = a.meter.started || press in
+    let same : c.meter.started ≡ held = ap (λ m. m.started) path.1.4 in
+    let clocks = ap (λ m. m.ticks) path.1.4 in
+    let price = ap (λ m. m.billed) path.1.4 in
+    elim (cases-bit press) [
+      inl first ↦
+        let hit : held ≡ true = grind only (first) in
+        let cost = tick-amount tick held hit in
+        let grow = (later h c xs b path.2).2 (same ∙ hit) in
+        inr (a.meter.ticks, now first, grow.0, omega only (cost, grow.1, zero, clocks, price))
+    | inr quiet ↦
+        let low : held ≡ false = grind only (off, quiet) in
+        let free = free-amount tick held low in
+        let rest = score h c xs b (same ∙ low) (omega only (free, price, zero)) path.2 in
+        elim rest [
+          inl no-start ↦ inl ((quiet, no-start.0), no-start.1, no-start.2)
+        | inr some-start ↦
+            inr (some-start.0, skip quiet path.1 some-start.1, some-start.2, some-start.3)
+        ]
+    ]
+
+-- Express the positive billed amount exactly as the inclusive
+-- difference of frame indices, even if input first arrives on a tick.
+pub inclusive : (h : CycleHooks) (n : Nes) (o : Output) (xs : List Input) (b : Point) →
+    Physical h (root n o) xs b → 0 < b.meter.billed →
+    (t : ℕ) × Begins h (root n o) xs t × (t ≤ b.meter.ticks - 1)
+    × (b.meter.billed ≡ b.meter.ticks - 1 - t + 1)
+inclusive h n o xs b path pos = elim (score h (root n o) xs b refl refl path) [
+    inl none-held ↦ absurd (omega only (pos, none-held.2))
+  | inr held ↦ (held.0, held.1, omega only (held.3, pos), omega only (held.3, pos))
+  ]

@@ -1,0 +1,104 @@
+-- The certificate's concrete check has a read-dependent clause.
+-- PC and both operand bytes are in ROM on success. Consequently
+-- one fixed ROM evaluation suffices even for absolute,X.
+-- https://www.nesdev.org/wiki/Instruction_reference
+-- https://www.nesdev.org/wiki/Controller_reading
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Instructions use
+    Instr, MBrk, Mem, Mode, Regs, decode_official, wrap16_add
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1PortCheck use twice
+from Rattle.lift.crate.proofs.R1Read use agrees, oracle
+from Rattle.lift.crate.proofs.R1Samples use Program
+from Rattle.lift.specs.Machine use
+    BytesValid, LState, MemAgrees, Pads, is_prg_addr, prg_read
+from Rattle.lift.specs.R1 use Check, Decodes, Invalid, Memory, SafeAt
+from RattleGenerated.Prelude use
+    Bool, List, Option, false, leb, not, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev brk : Mode → Bool
+brk m = elim m [ MBrk ↦ true | _ ↦ false ]
+
+-- Definitionally the same guard as Safety.safe_instr on the
+-- certificate branch. The eventual glue can use refl to check it.
+abbrev pub safe : Check
+safe r m k = leb 32768 r.pc && leb r.pc 65533 && flag_i r.p &&
+    not (brk k.mode) && not (twice r m k.op k.mode)
+
+abbrev pub accept : Regs → Mem → Option Instr → Bool
+accept r m none = false
+accept r m (some k) = safe r m k
+
+abbrev pub screen : List ℕ → Regs → Bool
+screen prg r = accept r (prg_read prg) (decode_official (prg_read prg r.pc))
+
+pub pc : (r : Regs) (m : Mem) (d : Option Instr) →
+    accept r m d ≡ true → Program r × (flag_i r.p ≡ true)
+pc r m none bad = grind only bad
+pc r m (some k) ok = ((grind only ok, grind only ok), grind only ok)
+
+pub rom : (prg : List ℕ) (r : Regs) →
+    screen prg r ≡ true → Program r × (flag_i r.p ≡ true)
+rom prg r = pc r (prg_read prg) (decode_official (prg_read prg r.pc))
+
+abbrev pub Same : List ℕ → Mem → Type 0
+Same prg m = (a : ℕ) → a < 65536 → is_prg_addr a ≡ true → m a ≡ prg_read prg a
+
+pub opcode : (prg : List ℕ) (r : Regs) (m : Mem) → Program r → Same prg m →
+    decode_official (m r.pc) ≡ decode_official (prg_read prg r.pc)
+opcode prg r m range eq = ap decode_official
+    (eq r.pc (omega only range.1) (grind only (range.0, range.1)))
+
+pub same : (prg : List ℕ) (r : Regs) (m : Mem) (k : Instr) →
+    Program r → Same prg m → safe r m k ≡ safe r (prg_read prg) k
+same prg r m k range eq =
+    let one = eq (wrap16_add r.pc 1) (omega only range.1) (grind only (range.0, range.1)) in
+    let two = eq (wrap16_add r.pc 2) (omega only range.1) (grind only (range.0, range.1)) in
+    rw (one, two) refl
+
+pub passes : (prg : List ℕ) (r : Regs) (m : Mem) (k : Instr) →
+    screen prg r ≡ true → Same prg m → decode_official (m r.pc) ≡ some k →
+    safe r m k ≡ true
+passes prg r m k ok agree code =
+    let range = (rom prg r ok).0 in
+    let found = sym (opcode prg r m range agree) ∙ code in
+    let proof : safe r (prg_read prg) k ≡ true = rw found at ok in
+    same prg r m k range agree ∙ proof
+
+pub failure : (prg : List ℕ) (r : Regs) (m : Mem) →
+    screen prg r ≡ false → Same prg m → Decodes safe r m Invalid
+failure prg r m bad agree k code good =
+    let range = (pc r m (some k) good).0 in
+    let found = sym (opcode prg r m range agree) ∙ code in
+    let rejected : safe r (prg_read prg) k ≡ false = rw found at bad in
+    let allowed = same prg r m k range agree ∙ rejected in
+    grind only (allowed, good)
+
+witness : (r : Regs) (m : Mem) (d : Option Instr) → accept r m d ≡ true →
+    (k : Instr) × (d ≡ some k)
+witness r m none bad = grind only bad
+witness r m (some k) _ = (k, refl)
+
+pub sufficient : (prg : List ℕ) (s : LState) → screen prg s.regs ≡ true → SafeAt safe prg s
+sufficient prg s ok pads m valid memory =
+    let r = s.regs in
+    let eq : Same prg m = λ a small. (memory a small).2 in
+    let ins = witness r (prg_read prg) (decode_official (prg_read prg r.pc)) ok in
+    let decoded = opcode prg r m (rom prg r ok).0 eq ∙ ins.1 in
+    (ins.0, decoded, passes prg r m ins.0 ok eq decoded)
+
+pub necessary : (prg : List ℕ) (s : LState) →
+    BytesValid prg → BytesValid s.ram → SafeAt safe prg s → screen prg s.regs ≡ true
+necessary prg s image ram verify =
+    let p : Pads = record { pad0 = 0; pad1 = 0 } in
+    let m = oracle prg s p (λ _. 0) in
+    let memory = agrees prg s p (λ _. 0) image ram in
+    let k = verify p m (omega, omega) memory in
+    elim (cases-bit (screen prg s.regs)) [
+      inl good ↦ good
+    | inr bad ↦ absurd (failure prg s.regs m bad (λ a small. (memory a small).2) k.0 k.1 k.2)
+    ]

@@ -1,0 +1,138 @@
+-- Interpret the public executable contract directly. The extra
+-- CPU premise concerns just the two endpoint CPUs, the lines and
+-- the returned byte of each actual call. Neither the output buffer
+-- nor the host counters need a separate fidelity assumption.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌≤◌
+from Rattle.cpu.specs.CycleStep use
+    bus_addr, bus_write, core_pins, core_pins_data_exact, cpu_pins_exact_elim
+from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.lift.crate.proofs.R1Device use Parts, console
+from Rattle.lift.crate.proofs.R1Wrap use Physical, Wrapped, WrappedBound, mod64
+from Rattle.lift.specs.Machine use GoalPred, input_start_held
+from Rattle.lift.specs.R1 use
+    Check, GameBoundSafe, IsNromPowerOn', Legal, LegalInput, Point, changed, charge, closed, root, victory
+from Rattle.nes.specs.Clock use cpu_div
+from Rattle.nes.specs.Facts use nes_cycle_post_to_step_core
+from Rattle.nes.specs.MemoryMap use core_of, with_counters
+from Rattle.nes.specs.NesCycle use
+    CpuHooks, CpuPinsOf, cpu_core_of, nes_cycle_body, nes_cycle_hooks, nes_cycle_post
+from Rattle.nes.types use Counters, Input, Nes, Output
+from RattleGenerated.Prelude use Bool, List, [], false, true, ◌∷◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The exact pin contract chooses a single address, data byte and
+-- direction even on suppressed writes. The CPU clock contract is
+-- conditional. The witness still has to agree with that function.
+abbrev pub Clock : Type 0
+Clock = Cpu → ℕ → Lines → Cpu
+
+abbrev pub select : Cpu → Pins
+select c =
+    let u = cpu_core_of c in
+    let p = core_pins u in
+    record { addr = bus_addr p; «data» = core_pins_data_exact u; write = bus_write p }
+
+abbrev pub machine : Clock → CpuHooks
+machine clock = record { pins = select; clock = clock }
+
+abbrev pub CalledClock : Clock → Nes → Output → Input → Nes → Type 0
+CalledClock clock a x i z =
+    let f = select a.cpu in let b = nes_cycle_body a f f.write i x in
+    z.cpu ≡ clock b.0.cpu b.2 b.3
+
+equal : (p q : Pins) →
+    p.addr ≡ q.addr → p.«data» ≡ q.«data» → p.write ≡ q.write → p ≡ q
+equal _ _ a d w = rw (a, d, w) refl
+
+pub exact : (c : Cpu) (p : Pins) → CpuPinsOf c p → p ≡ select c
+exact c p spec =
+    let e = cpu_pins_exact_elim (cpu_core_of c) p.addr p.«data» p.write spec.1 in
+    equal p (select c) e.0 e.1 e.2
+
+abbrev pub logged : Point → Input → Nes → Output → Point
+logged a i z y = record {
+    n = z; out = y; meter = charge a.meter (input_start_held i) (changed a.n z)
+}
+
+abbrev pub Step : Clock → Point → Input → Nes → Output → Type 0
+Step clock a i z y = nes_cycle_post a.n z a.out y i × CalledClock clock a.n a.out i z
+
+-- The exact next state in the executable convention, wrapping
+-- each counter independently. Its output is in the Wrapped part.
+abbrev pub actual : Clock → Point → Input → Nes
+actual clock a i =
+    let r = (nes_cycle_hooks (machine clock)).step_core (core_of a.n) i a.out in
+    let c = a.n.counters in
+    with_counters r.0 (record {
+        master = (c.master + cpu_div a.n.region) % mod64;
+        cycles = (c.cycles + 1) % mod64;
+        frames = (c.frames + r.2) % mod64;
+        vblanks = (c.vblanks + r.3) % mod64
+    })
+
+counters : (a b : Counters) → a.master ≡ b.master → a.cycles ≡ b.cycles →
+    a.frames ≡ b.frames → a.vblanks ≡ b.vblanks → a ≡ b
+counters a b master cycles frames ticks =
+    let made : a ≡ record {
+        master = a.master; cycles = a.cycles; frames = a.frames; vblanks = a.vblanks
+    } = refl in
+    made ∙ rw (master, cycles, frames, ticks) refl
+
+abbrev pub Edge : Clock → Point → Input → Nes → Output → Type 0
+Edge clock a i z y = Wrapped (nes_cycle_hooks (machine clock)) a i (logged a i z y)
+
+pub receipt : (clock : Clock) (a : Point) (i : Input) (z : Nes) (y : Output) →
+    Step clock a i z y → Edge clock a i z y × (z ≡ actual clock a i)
+receipt clock a i z y raw =
+    let s = raw.0 in
+    let f = select a.n.cpu in
+    let same = exact a.n.cpu s.0 s.3.6 in
+    let drive = s.3.7 ∙ ap (λ p. p.write) same in
+    let tick : Pins → Bool → Cpu = λ p w.
+        let b = nes_cycle_body a.n p w i a.out in clock b.0.cpu b.2 b.3 in
+    let cpu : z.cpu ≡ s.2 = ap (λ cs. cs.cpu) s.3.0 in
+    let pick = ap (λ p. tick p s.1) same ∙ ap (tick f) drive in
+    let pins = subst (CpuPinsOf a.n.cpu) same s.3.6 in
+    let step = nes_cycle_post_to_step_core (machine clock) a.n z a.out y i s
+        pins (sym cpu ∙ raw.1 ∙ sym pick) in
+    let r = (nes_cycle_hooks (machine clock)).step_core (core_of a.n) i a.out in
+    let ctr : z.counters ≡ (actual clock a i).counters =
+        counters z.counters (actual clock a i).counters step.4 step.5 step.6 step.2 in
+    let same-state : z ≡ actual clock a i = ap (λ u. with_counters u z.counters) step.0
+        ∙ ap (with_counters r.0) ctr in
+    ((step.0, step.1, step.2, step.3, refl), same-state)
+
+pub one : (clock : Clock) (a : Point) (i : Input) (z : Nes) (y : Output) →
+    Step clock a i z y → Edge clock a i z y
+one clock a i z y raw = (receipt clock a i z y raw).0
+
+abbrev pub Calls : Clock → Point → List Input → Point → Type 0
+Calls clock a [] b = a ≡ b
+Calls clock a (i ∷ xs) b =
+    (z : Nes) × (y : Output) × Step clock a i z y × Calls clock (logged a i z y) xs b
+
+pub run : (clock : Clock) (a : Point) (xs : List Input) (b : Point) →
+    Calls clock a xs b → Physical (nes_cycle_hooks (machine clock)) a xs b
+run clock a [] b same = same
+run clock a (i ∷ xs) b calls =
+    let c = logged a i calls.0 calls.1 in
+    (c, one clock a i calls.0 calls.1 calls.2, run clock c xs b calls.3)
+
+abbrev pub Bound : Clock → List ℕ → Nes → GoalPred → ℕ → Type 0
+Bound clock prg n goal limit =
+    IsNromPowerOn' prg n → (o : Output) (xs : List Input) (b : Point) (i : Input)
+    (z : Nes) (y : Output) → Legal xs → LegalInput i →
+    Calls clock (root n o) xs b → Step clock b i z y →
+    changed b.n z ≡ true → goal z.ram ≡ true → limit ≤ closed false (logged b i z y).meter
+
+pub transfer : (clock : Clock) (prg : List ℕ) (n : Nes) (g : GoalPred) (d : ℕ) →
+    WrappedBound (nes_cycle_hooks (machine clock)) prg n g d true → Bound clock prg n g d
+transfer clock prg n g d wrapped on o xs b i z y legal ok calls last =
+    wrapped on o xs i b (logged b i z y) legal ok (run clock (root n o) xs b calls)
+        (one clock b i z y last)
+
+pub bound : (check : Check) (clock : Clock) (prg : List ℕ) (n : Nes) (d : ℕ) →
+    Parts check (machine clock) prg n → GameBoundSafe check prg victory d true →
+    Bound clock prg n victory d
+bound check clock prg n d parts safe =
+    transfer clock prg n victory d (console check (machine clock) prg n d parts safe)

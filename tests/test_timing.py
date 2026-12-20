@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from harness import ines, ratnes
+from test_host import make_rnm
 
 NTSC_HZ = Fraction(236_250_000, 11)
 PAL_HZ = Fraction(212_813_700, 8)
@@ -281,6 +282,42 @@ class Timing(unittest.TestCase):
         iv_rr = intervals["ram_start..ram_done"]
         self.assertEqual(iv_rr["frames"], 7)
         self.assertEqual(iv_rr["master"], splits["ram_done"]["end_master"] - splits["ram_start"]["end_master"])
+
+    def test_ntsc_first_and_later_frame_cycles(self):
+        # From scanline zero to the first vblank, then full frames.
+        # The last program runs the DMC in loop mode and requests OAM
+        # DMA repeatedly. The counters include the stolen CPU cycles.
+        # https://www.nesdev.org/wiki/PPU_frame_timing
+        # https://www.nesdev.org/wiki/DMA
+        programs = {
+            "blank": "4c 00 80",
+            "draw": "a9 18 8d 01 20 4c 00 80",
+            "dma": ("a9 4f 8d 10 40 a9 01 8d 13 40 a9 10 8d 15 40 "
+                    "a9 18 8d 01 20 a9 02 8d 14 40 4c 0f 80"),
+        }
+        for name, program in programs.items():
+            code = bytes.fromhex(program)
+            prg = bytearray([0xEA]) * 16384
+            prg[:len(code)] = code
+            prg[-6:] = bytes([0, 128]) * 3
+            image = ines(prg)
+            rom = self._save(name + ".nes", image)
+            lengths = set()
+            for phase in (0, 1, 2, 3, 255):
+                with self.subTest(program=name, alignment=phase):
+                    commands = make_rnm(image, ["f . ........ -"] * 12, alignment=phase)
+                    movie = self._save(name + ".rnm", commands)
+                    r = ratnes("run", rom, "--movie", movie, "--hash-every", 1)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    cycles = [int(s) for s in re.findall(
+                        rb"^hash frame=\d+ cycles=(\d+)", r.stdout, re.M)]
+                    self.assertEqual(len(cycles), 12)
+                    self.assertEqual(cycles[0], 27395)
+                    lengths.update(b - a for a, b in zip(cycles, cycles[1:]))
+                    for k, n in enumerate(cycles):
+                        self.assertLessEqual(82183 + 89341 * k, 3 * n)
+                        self.assertLessEqual(3 * n, 82186 + 89342 * k)
+            self.assertEqual(lengths, {29780, 29781})
 
     def test_ntsc_vs_pal_frame_duration(self):
         # 12 frames; Start on frame 3, Select on frame 8 -> 5 frames between presses.

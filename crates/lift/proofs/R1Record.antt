@@ -1,0 +1,106 @@
+-- The common record presented by the CPU and bus adapter for a
+-- window. Waiting on an unfinished instruction needs no fabricated
+-- future bus data. An unsupported fetch needs only a failing oracle.
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Bus use exec_irq_bus, exec_nmi_bus, exec_reset_bus
+from Rattle.cpu.specs.Cycles use BusOp, trace_irq, trace_nmi, trace_reset
+from Rattle.cpu.specs.Instructions use Mem
+from Rattle.cpu.types use Cpu
+from Rattle.lift.crate.proofs.R1Bridge use
+    Instruction, Vector, instruction, take-irq, take-nmi, vector
+from Rattle.lift.crate.proofs.R1Read use joy, memory, oracle
+from Rattle.lift.crate.proofs.R1Samples use chosen
+from Rattle.lift.specs.Machine use
+    BytesValid, LState, PadsValid, l_power_on, power_on_raw_regs, regs_of_cpu
+from Rattle.lift.specs.R1 use
+    Boot, Check, Decodes, Idle, Invalid, Joy, Kind, Memory, NeedsRead, Normal, Plan,
+    RegLink, TakeIrq, TakeNmi, cpu_result, cpu_trace
+from RattleGenerated.Prelude use Bool, List, [], true, ⊤, ◌≡◌
+from native.List use replicate
+from std.Logic use inl
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The discarded accesses can read power-on RAM. Only the two vector
+-- reads enter the public CPU oracle result.
+pub boot : (prg : List ℕ) (s : LState) (rd : Mem) (c : Cpu) →
+    s.regs ≡ (l_power_on prg).regs →
+    Vector prg 65532 (rd 5) → Vector prg 65533 (rd 6) →
+    regs_of_cpu c ≡ exec_reset_bus power_on_raw_regs rd → RegLink prg c s.regs
+boot prg s rd c start lo hi cpu =
+    let ram = replicate 2048 0 in
+    let low = vector prg ram 65532 (rd 5) refl lo in
+    let high = vector prg ram 65533 (rd 6) refl hi in
+    let same : exec_reset_bus power_on_raw_regs rd ≡ (l_power_on prg).regs =
+        rw (low, high) refl in
+    inl (start ∙ sym (cpu ∙ same))
+
+-- For a non-retiring window select Idle or Invalid. If the CPU is
+-- stalled exactly at a boundary, prove that no grant was issued and
+-- that its registers still correspond to the same lifted registers.
+abbrev pub Case : Check → List ℕ → LState → Plan → Kind → List BusOp → Cpu → Bool → Type 0
+Case check prg s p (Normal k) xs c done =
+    (rd : Mem) × (p.mem ≡ chosen prg s p.pads k.op k.mode rd)
+    × Instruction prg s p.pads k rd xs c
+Case check prg s p Invalid xs c done =
+    (raw : Mem) × (p.mem ≡ oracle prg s p.pads raw)
+    × BytesValid prg × BytesValid s.ram × PadsValid p.pads
+    × Decodes check s.regs p.mem Invalid
+Case check prg s p Idle xs c done =
+    done ≡ true → (xs ≡ []) × RegLink prg c s.regs
+Case check prg s p Boot xs c done =
+    (rd : Mem) × (s.regs ≡ (l_power_on prg).regs) × (xs ≡ trace_reset power_on_raw_regs)
+    × Vector prg 65532 (rd 5) × Vector prg 65533 (rd 6)
+    × (regs_of_cpu c ≡ exec_reset_bus power_on_raw_regs rd)
+Case check prg s p TakeNmi xs c done =
+    (rd : Mem) × (xs ≡ trace_nmi s.regs)
+    × Vector prg 65530 (rd 5) × Vector prg 65531 (rd 6)
+    × (regs_of_cpu c ≡ exec_nmi_bus s.regs rd)
+Case check prg s p TakeIrq xs c done =
+    (rd : Mem) × (xs ≡ trace_irq s.regs)
+    × Vector prg 65534 (rd 5) × Vector prg 65535 (rd 6)
+    × (regs_of_cpu c ≡ exec_irq_bus s.regs rd)
+
+pub record Facts (check : Check) (prg : List ℕ) (s : LState)
+    (p : Plan) (k : Kind) (xs : List BusOp) (c : Cpu) (done : Bool) : Type 0 where
+    pub decode : Decodes check s.regs p.mem k
+    pub memory : NeedsRead k → Memory prg s.ram p.mem
+    pub pads : NeedsRead k → PadsValid p.pads × Joy s p.pads p.mem
+    pub effect : (k ≡ Invalid → ⊥) → done ≡ true →
+        (xs ≡ cpu_trace s.regs p k) × RegLink prg c (cpu_result prg s.ram s.regs p k)
+
+pub facts : (check : Check) (prg : List ℕ) (s : LState) (p : Plan)
+    (k : Kind) (xs : List BusOp) (c : Cpu) (done : Bool) →
+    Case check prg s p k xs c done → Facts check prg s p k xs c done
+facts check prg s p (Normal k) xs c done info =
+    let out = instruction check prg s p k info.0 xs c info.2 in
+    let same = info.1 in
+    record {
+        decode = rw same out.decode;
+        memory = λ _. rw same out.memory;
+        pads = λ _. rw same out.pads;
+        effect = λ _ _. rw same (out.bus, out.registers)
+    }
+facts check prg s p Invalid xs c done info = record {
+    decode = info.5;
+    memory = λ _. rw info.1 (memory prg s p.pads info.0 info.2 info.3);
+    pads = λ _. (info.4, rw info.1 (joy prg s p.pads info.0));
+    effect = λ good _. elim (good refl) [ ]
+}
+facts check prg s p Idle xs c done info = record {
+    decode = tt; memory = λ x. elim x [ ]; pads = λ x. elim x [ ];
+    effect = λ _ yes-flag. info yes-flag
+}
+facts check prg s p Boot xs c done info = record {
+    decode = tt; memory = λ x. elim x [ ]; pads = λ x. elim x [ ];
+    effect = λ _ _. (info.2, boot prg s info.0 c info.1 info.3 info.4 info.5)
+}
+facts check prg s p TakeNmi xs c done info = record {
+    decode = tt; memory = λ x. elim x [ ]; pads = λ x. elim x [ ];
+    effect = λ _ _. (info.1, take-nmi prg s p info.0 c info.2 info.3 info.4)
+}
+facts check prg s p TakeIrq xs c done info = record {
+    decode = tt; memory = λ x. elim x [ ]; pads = λ x. elim x [ ];
+    effect = λ _ _. (info.1, take-irq prg s p info.0 c info.2 info.3 info.4)
+}

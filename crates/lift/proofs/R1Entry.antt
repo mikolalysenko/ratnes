@@ -1,0 +1,108 @@
+-- During NMI entry, step 3 clears the old pending bit (including
+-- a newly sampled edge). With a nonincreasing line it cannot be set
+-- again in the rest of this entry. The live branch for RESET also
+-- returns to Fetch but need not have cleared the pending bit.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, IKNmi, PhFetch, PhInterrupt, bus_write, core_pins, int_clock
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, hijack_spec, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, int_clock_live, is_fetch, live_step_granted, live_step_official
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Live use stop
+from Rattle.lift.crate.proofs.R1Probe use Level
+from Rattle.lift.crate.proofs.R1Split use redirect, service, step as by-grant, tick-at
+from Rattle.ppu.specs.Ppu use ppu_nmi
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, not, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym, ◌∙◌
+
+abbrev pub Clear : IntLatches → Ppu → Type 0
+Clear l p = (l.nmi_pending ≡ false) × (ppu_nmi p ≡ true → l.nmi_prev ≡ true)
+
+abbrev pub Inside : CpuIntKind → LiveCpu → Ppu → Type 0
+Inside k a p =
+    (a.core.phase ≡ PhInterrupt) × (a.core.int_kind ≡ k)
+    × (k ≡ IKNmi → 3 < a.core.step → Clear a.lat p)
+
+abbrev pub Finish : CpuIntKind → LiveCpu → Ppu → Type 0
+Finish k z q =
+    (z.core.phase ≡ PhFetch) × (k ≡ IKNmi → Clear z.lat q × (z.lat.run_nmi ≡ false))
+
+abbrev pub Move : CpuIntKind → LiveCpu → Ppu → Type 0
+Move k z q = (stop z.core ≡ false → Inside k z q) × (stop z.core ≡ true → Finish k z q)
+
+pub clear : (l : IntLatches) (t : LinesState) (p q : Ppu) →
+    Clear l p → Level p t.nmi q → Clear (sample_lines_spec l t) q
+clear l t p q old level = (grind only (old.0, old.1, level.0), level.1)
+
+abbrev pub Shape : Core → Core → Type 0
+Shape c z = (z.int_kind ≡ c.int_kind)
+    × (is_fetch z.phase ≡ true → (z.phase ≡ PhFetch) × (3 < c.step))
+    × (is_fetch z.phase ≡ false →
+        (z.phase ≡ PhInterrupt) × (eqb z.step 0 ≡ false)
+        × (3 < z.step → 3 < c.step))
+
+pub shape : (c : Core) (d : ℕ) → c.phase ≡ PhInterrupt → eqb c.step 3 ≡ false →
+    Shape c (int_clock c d)
+shape c d ph other =
+    let cases : (eqb c.step 0 ≡ true) ⊎ (eqb c.step 1 ≡ true) ⊎
+        (eqb c.step 2 ≡ true) ⊎ (3 < c.step) = grind only other in
+    (grind only (ph, other),
+     λ fetch. (grind only (ph, other, fetch), grind only (ph, other, fetch, cases)),
+     λ waiting. (grind only (ph, other, waiting), grind only (ph, other, waiting),
+        λ next. grind only (ph, other, waiting, next, cases)))
+
+pub hijack : (k : CpuIntKind) (a : LiveCpu) (d : ℕ) (t : LinesState) (p q : Ppu) →
+    Inside k a p → (k ≡ IKNmi → Level p t.nmi q) → eqb a.core.step 3 ≡ true →
+    Move k (redirect a.core a.lat d t) q
+hijack k a d t p q before level third =
+    let c = a.core in
+    let u = int_clock c d in
+    let l = sample_lines_spec a.lat t in
+    let h = hijack_spec c.int_kind c.vec_nmi l.nmi_pending in
+    let step : u.step ≡ 4 = grind only third in
+    let ph : u.phase ≡ PhInterrupt = grind only (before.0, third) in
+    let kind : u.int_kind ≡ k = grind only (before.1, third) in
+    let off : k ≡ IKNmi → h.nmi_pending ≡ false = λ selected.
+        rw (before.1 ∙ selected) grind in
+    (λ _. (ph, kind, λ selected _. (off selected, (level selected).1)),
+     λ done. absurd (grind only (done, ph, step)))
+
+pub next : (k : CpuIntKind) (a : LiveCpu) (d : ℕ) (t : LinesState) (p q : Ppu) →
+    Inside k a p → (k ≡ IKNmi → Level p t.nmi q) → Move k (int_clock_live a.core a.lat d t) q
+next k a d t p q before level =
+    let c = a.core in
+    let clean : k ≡ IKNmi → 3 < c.step → Clear (sample_lines_spec a.lat t) q =
+        λ selected past. clear a.lat t p q (before.2 selected past) (level selected) in
+    service (λ z. Move k z q) c a.lat d t (hijack k a d t p q before level)
+        (λ other done.
+            let end = (shape c d before.0 other).1 done in
+            (λ bad. absurd (grind only (end.0, bad)),
+             λ _. (end.0, λ selected. (clean selected end.1, refl))))
+        (λ other waiting.
+            let f = shape c d before.0 other in
+            let mid = f.2 waiting in
+            (λ _. (mid.0, f.0 ∙ before.1, λ selected late. clean selected (mid.2 late)),
+             λ bad. absurd (grind only (mid.0, mid.1, bad))))
+
+pub step : (k : CpuIntKind) (a : LiveCpu) (d : ℕ) (t : LinesState) (p q : Ppu) →
+    Inside k a p → (k ≡ IKNmi → Level p t.nmi q) →
+    let z = live_step_official a d t in
+    (stop z.core ≡ false → Inside k z q)
+    × (live_step_granted a.core t ≡ true → stop z.core ≡ true → Finish k z q)
+step k a d t p q before level =
+    let P = λ (z : LiveCpu).
+        (stop z.core ≡ false → Inside k z q)
+        × (live_step_granted a.core t ≡ true → stop z.core ≡ true → Finish k z q) in
+    by-grant P a d t
+        (λ stall.
+            (λ _. (before.0, before.1, λ selected past.
+                clear a.lat t p q (before.2 selected past) (level selected)),
+             λ go. absurd (grind only (stall, go))))
+        (λ _.
+            let m = next k a d t p q before level in
+            tick-at P a d t PhInterrupt before.0 (m.0, λ _. m.1))

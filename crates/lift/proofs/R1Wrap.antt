@@ -1,0 +1,121 @@
+-- Transfer from the unbounded host counters in cycle_spec to finite
+-- executions whose counters wrap. Only the core, output, and vblank
+-- *event* must agree. The numerical vblank counts need never be equal.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.lift.crate.proofs.R1Bounds use erase
+from Rattle.lift.crate.proofs.R1Step use victory-bound
+from Rattle.lift.specs.Machine use GoalPred, input_start_held, run_nes_end
+from Rattle.lift.specs.R1 use
+    Check, ConsoleGameBound', GameBoundSafe, IsNromPowerOn', Legal, LegalInput, Point,
+    R1Deps, arrive, changed, charge, closed, next, root, victory
+from Rattle.nes.specs.MemoryMap use CycleHooks, core_of, cycle_spec
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, not, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.Nat use mod-add-mod
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub mod64 : ℕ
+mod64 = 2 ^ 64
+
+-- A rise by d in the mathematical model must not be a multiple of
+-- the modulus unless d is zero. The concrete hook returns a remainder.
+pub event : (x d : ℕ) → d < mod64 →
+    eqb x (x + d) ≡ eqb (x % mod64) ((x + d) % mod64)
+event x d small =
+    let choices : (d ≡ 0) ⊎ (0 < d) = omega in
+    elim choices [
+      inl zero ↦
+        let a : eqb x (x + d) ≡ true = grind only (zero) in
+        let b : eqb (x % mod64) ((x + d) % mod64) ≡ true = grind only (zero) in
+        a ∙ sym b
+    | inr pos ↦
+        let a : eqb x (x + d) ≡ false = grind only (pos) in
+        let diff : (x % mod64 ≡ (x % mod64 + d) % mod64 → ⊥) =
+            λ collision. omega only (small, pos, collision) in
+        let b : eqb (x % mod64) ((x % mod64 + d) % mod64) ≡ false = grind only (diff) in
+        a ∙ sym b ∙ ap (eqb (x % mod64)) (mod-add-mod x mod64 d)
+    ]
+
+-- Regression for the unique tick on which saturated subtraction
+-- would charge zero. The meter counts the event in both models.
+pub rollover : not (eqb (mod64 - 1) (((mod64 - 1) + 1) % mod64)) ≡ true
+rollover = refl
+
+abbrev pub Matches : Point → Point → Type 0
+Matches a b =
+    (core_of b.n ≡ core_of a.n) × (b.out ≡ a.out)
+    × (b.n.counters.vblanks ≡ a.n.counters.vblanks % mod64)
+    × (b.meter ≡ a.meter)
+
+-- Local postcondition required of the actual console call. The
+-- measured meter is external, and is advanced from the actual input
+-- and whether the actual counter CHANGED in this call.
+abbrev pub Wrapped : CycleHooks → Point → Input → Point → Type 0
+Wrapped h b i c =
+    let r = h.step_core (core_of b.n) i b.out in
+    (core_of c.n ≡ r.0) × (c.out ≡ r.1)
+    × (c.n.counters.vblanks ≡ (b.n.counters.vblanks + r.3) % mod64)
+    × (r.3 < mod64)
+    × (c.meter ≡ charge b.meter (input_start_held i) (changed b.n c.n))
+
+abbrev pub Physical : CycleHooks → Point → List Input → Point → Type 0
+Physical h a [] b = a ≡ b
+Physical h a (i ∷ xs) b = (c : Point) × Wrapped h a i c × Physical h c xs b
+
+pub one : (h : CycleHooks) (a b : Point) (i : Input) (c : Point) →
+    Matches a b → Wrapped h b i c →
+    Matches (next h a i) c × (changed a.n (next h a i).n ≡ changed b.n c.n)
+one h a b i c eq raw =
+    let r = h.step_core (core_of a.n) i a.out in
+    let u = h.step_core (core_of b.n) i b.out in
+    let step = ap (λ core. h.step_core core i b.out) eq.0
+        ∙ ap (λ out. h.step_core (core_of a.n) i out) eq.1 in
+    let dv = ap (λ z. z.3) step in
+    let x = a.n.counters.vblanks in
+    let next-v : c.n.counters.vblanks ≡ (x + r.3) % mod64 =
+        raw.2 ∙ ap (λ old. (old + u.3) % mod64) eq.2
+        ∙ mod-add-mod x mod64 u.3 ∙ ap (λ d. (x + d) % mod64) dv in
+    let small = subst (λ d. d < mod64) dv raw.3 in
+    let tick : changed a.n (next h a i).n ≡ changed b.n c.n =
+        ap not (event x r.3 small
+            ∙ ap (λ old. eqb old ((x + r.3) % mod64)) (sym eq.2)
+            ∙ ap (eqb b.n.counters.vblanks) (sym next-v)) in
+    let paid = raw.4 ∙ ap (λ m. charge m (input_start_held i) (changed b.n c.n)) eq.3
+        ∙ ap (charge a.meter (input_start_held i)) (sym tick) in
+    ((raw.0 ∙ ap (λ z. z.0) step, raw.1 ∙ ap (λ z. z.1) step, next-v, paid), tick)
+
+pub many : (h : CycleHooks) (a b : Point) (xs : List Input) (z : Point) →
+    Matches a b → Physical h b xs z → Matches (arrive h a xs) z
+many h a b [] z eq same = subst (Matches a) same eq
+many h a b (i ∷ xs) z eq trace =
+    many h (next h a i) trace.0 xs z (one h a b i trace.0 eq trace.1).0 trace.2
+
+abbrev pub WrappedBound : CycleHooks → List ℕ → Nes → GoalPred → ℕ → Bool → Type 0
+WrappedBound h prg n g limit wait =
+    IsNromPowerOn' prg n → (o : Output) (xs : List Input) (i : Input) (b c : Point) →
+    Legal xs → LegalInput i → Physical h (root n o) xs b → Wrapped h b i c →
+    changed b.n c.n ≡ true → g c.n.ram ≡ true → limit ≤ closed (not wait) c.meter
+
+pub transfer : (h : CycleHooks) (prg : List ℕ) (n : Nes) (g : GoalPred) (limit : ℕ) (wait : Bool) →
+    ConsoleGameBound' h prg n g limit wait → WrappedBound h prg n g limit wait
+transfer h prg n g limit wait bound init o xs i b c legal ok trace end tick goal =
+    let first = root n o in
+    let zero : n.counters.vblanks ≡ n.counters.vblanks % mod64 = rw init.4 refl in
+    let same = many h first first xs b (refl, refl, zero, refl) trace in
+    let a = arrive h first xs in
+    let last = one h a b i c same end in
+    let e = erase h first xs in
+    let win : g (next h a i).n.ram ≡ true =
+        ap (λ core. g core.ram) (sym last.0.0) ∙ goal in
+    let done = bound init o xs i legal ok
+        (subst (λ p. changed p.0 (cycle_spec h p.0 i p.1).0 ≡ true) e (last.1 ∙ tick))
+        (subst (λ p. g (cycle_spec h p.0 i p.1).0.ram ≡ true) e win) in
+    subst (λ m. limit ≤ closed (not wait) m) (sym last.0.3) done
+
+pub wrapped-victory : (check : Check) (h : CycleHooks) (prg : List ℕ) (n : Nes) (limit : ℕ) →
+    R1Deps check h prg n → GameBoundSafe check prg victory limit true →
+    WrappedBound h prg n victory limit true
+wrapped-victory check h prg n limit d bound =
+    transfer h prg n victory limit true (victory-bound check h prg n limit d bound)
