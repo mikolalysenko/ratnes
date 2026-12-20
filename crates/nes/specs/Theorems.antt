@@ -27,13 +27,14 @@ from Rattle.nes.specs.Ports use
 from Rattle.nes.types use
     Input, Nes, Output, dma-BusOwner as BusOwner, dma-Dma as Dma, dma-DmcPhase as DmcPhase,
     ports-Ports as Ports
-from Rattle.ppu.specs.Ppu use ppu_power_on, ppu_tick
+from Rattle.ppu.specs.Ppu use keeps_board, ppu_power_on, ppu_tick, ppu_tick_step
+from Rattle.ppu.specs.Timing use lines_for
 from Rattle.ppu.types use Ppu, Video
 from RattleGenerated.Prelude use
     Bool, List, None, bit_and, bit_or, cond, eqb, false, not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌,
     ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌||◌
 from native.List use get_or, length, replicate, set
-from std.List use map
+from std.List use [], map, ◌∷◌
 
 -- Clock theorems --
 
@@ -371,43 +372,48 @@ DmcSilentWrite4015Preserved =
 
 -- Fact 4 (lifting theorem): one tick per frame and per-region minimum CPU cycles per frame.
 
--- Hypothesis about `Ppu::tick` (not yet exported in `crates/ppu`):
--- Each tick either runs at `(241, 1)` (raising `vblanks` by 1 mod 2^64 and moving to
--- `(241, 2)`), or leaves `vblanks` unchanged and lowers `dots_to_vblank` by 1
--- (or by 2 on NTSC odd-frame skip from `(261, 339)` to `(0, 0)`).
-abbrev pub PpuTickStepHyp : (Ppu → Ppu) → Type 0
-PpuTickStepHyp step =
-  (p : Ppu) →
-  let p' = step p in
-  (p'.region ≡ p.region)
-  × ((((p.scanline ≡ 241) × (p.dot ≡ 1))
-      × (p'.vblanks ≡ (p.vblanks + 1) % 2 ^ 64)
-      × (p'.scanline ≡ 241) × (p'.dot ≡ 2))
-     ⊎ ((((p.scanline ≡ 241) × (p.dot ≡ 1)) → ⊥)
-        × (p'.vblanks ≡ p.vblanks)
-        × ((dots_to_vblank p.region p'.scanline p'.dot + 1
-            ≡ dots_to_vblank p.region p.scanline p.dot)
-           ⊎ ((p.region ≡ Ntsc) × (p.scanline ≡ 261) × (p.dot ≡ 339)
-              × (p'.scanline ≡ 0) × (p'.dot ≡ 0)
-              × (dots_to_vblank p.region p'.scanline p'.dot + 2
-                 ≡ dots_to_vblank p.region p.scanline p.dot)))))
+-- Beam-position validity invariant (matches `Ppu`'s `scanline_ok` and `dot_ok` ghosts).
+abbrev pub PpuBeamValid : Ppu → Type 0
+PpuBeamValid p = (p.scanline < lines_for p.region) × (p.dot < 341)
+
+-- Pointwise beam-valid step contract for actual `ppu_tick p c vid`
+-- (matches `Ppu::tick`'s `ensures step` in `crates/ppu/src/lib.rt`, plus preservation of
+-- `PpuBeamValid`). Replaces the old abstract `PpuTickStepHyp`, which was false on
+-- invalid positions such as NTSC `(300, 0)`.
+-- Proved in `crates/ppu/proofs/Theorems.antt` (`ppu-tick-step`), not yet re-exported
+-- from `crates/ppu/specs/`.
+abbrev pub PpuTickStepValid : Type 0
+PpuTickStepValid =
+  (p : Ppu) (c : Cart) (vid : Video)
+  → PpuBeamValid p
+  → let p' = (ppu_tick p c vid).0 in
+    ppu_tick_step p p' × PpuBeamValid p'
+
+-- Kept as a legacy name referencing `ppu_tick_step` with beam validity.
+abbrev pub PpuTickStepHyp : Type 0
+PpuTickStepHyp = PpuTickStepValid
 
 -- Iterates a PPU dot transition function `k` times.
 abbrev pub iter_ppu : (Ppu → Ppu) → ℕ → Ppu → Ppu
 iter_ppu _ zero p = p
 iter_ppu step (suc k) p = iter_ppu step k (step p)
 
--- Under `PpuTickStepHyp`, if we start `d` dots from `(241, 1)` (`dots_to_vblank p = d`)
--- and at most `skips` odd-frame skips can occur with `k + skips ≤ d`, then `k` ticks
--- never hit `(241, 1)` and leave `vblanks` unchanged.
--- For NTSC, `skips = 1`; for PAL and Dendy, `skips = 0`.
+-- Iterates actual `ppu_tick` over a trace of per-dot `(Cart, Video)` arguments.
+abbrev pub iter_ppu_cv : List (Cart × Video) → Ppu → Ppu
+iter_ppu_cv [] p = p
+iter_ppu_cv (cv ∷ rest) p = iter_ppu_cv rest (ppu_tick p cv.0 cv.1).0
+
+-- Under `PpuTickStepValid` and `PpuBeamValid`, on PAL and Dendy (vblank start line 241,
+-- no odd-frame skip), running `length cvs ≤ dots_to_vblank p` dots leaves `vblanks`
+-- unchanged.
 abbrev pub PpuNoVblankBeforeDots : Type 0
 PpuNoVblankBeforeDots =
-  (step : Ppu → Ppu) → PpuTickStepHyp step
-  → (k : ℕ) (p : Ppu)
+  PpuTickStepValid
+  → (cvs : List (Cart × Video)) (p : Ppu)
+  → PpuBeamValid p
   → (p.region ≡ Pal) ⊎ (p.region ≡ Dendy)
-  → k ≤ dots_to_vblank p.region p.scanline p.dot
-  → (iter_ppu step k p).vblanks ≡ p.vblanks
+  → length cvs ≤ dots_to_vblank p.region p.scanline p.dot
+  → (iter_ppu_cv cvs p).vblanks ≡ p.vblanks
 
 -- Per-region clock-divider cycle bounds between consecutive `(241, 1)` vblank starts:
 -- NTSC: 29,779 cycles run 89,337 dots < 89,338 (min dots left after a cycle that ticked
@@ -662,22 +668,32 @@ NtscMinCyclesPerFrameWithDma =
   → (cycle_clock_run Ntsc w (cpu_cycles + dma_cycles) ≡ (89337, w))
     × (89337 < frame_dots Ntsc - 4)
 
-abbrev pub NtscPreRenderStepHyp : (Ppu → Ppu) → Type 0
-NtscPreRenderStepHyp step =
-  (p : Ppu) → p.region ≡ Ntsc →
-  let p' = step p in
-  (p'.region ≡ Ntsc)
-  × ((((p.scanline ≡ 261) × (p.dot ≡ 1)) → ⊥)
-     → (dots_to_prerender p'.scanline p'.dot + 1 ≡ dots_to_prerender p.scanline p.dot)
-       ⊎ ((p.scanline ≡ 261) × (p.dot ≡ 339) × (p'.scanline ≡ 0) × (p'.dot ≡ 0)
-          × (dots_to_prerender p'.scanline p'.dot + 2 ≡ dots_to_prerender p.scanline p.dot)))
+-- Pointwise beam-valid NTSC pre-render step contract for actual `ppu_tick p c vid`.
+-- Replaces the old abstract `NtscPreRenderStepHyp` which lacked `PpuBeamValid`.
+abbrev pub NtscPreRenderStepValid : Type 0
+NtscPreRenderStepValid =
+  (p : Ppu) (c : Cart) (vid : Video)
+  → p.region ≡ Ntsc
+  → PpuBeamValid p
+  → let p' = (ppu_tick p c vid).0 in
+    (p'.region ≡ Ntsc)
+    × PpuBeamValid p'
+    × ((((p.scanline ≡ 261) × (p.dot ≡ 1)) → ⊥)
+       → (dots_to_prerender p'.scanline p'.dot + 1 ≡ dots_to_prerender p.scanline p.dot)
+         ⊎ ((p.scanline ≡ 261) × (p.dot ≡ 339) × (p'.scanline ≡ 0) × (p'.dot ≡ 0)
+            × (dots_to_prerender p'.scanline p'.dot + 2 ≡ dots_to_prerender p.scanline p.dot)))
+
+abbrev pub NtscPreRenderStepHyp : Type 0
+NtscPreRenderStepHyp = NtscPreRenderStepValid
 
 abbrev pub NtscNoPrerenderBeforeDots : Type 0
 NtscNoPrerenderBeforeDots =
-  (step : Ppu → Ppu) → NtscPreRenderStepHyp step
-  → (k : ℕ) (p : Ppu) → p.region ≡ Ntsc
-  → k + 1 < dots_to_prerender p.scanline p.dot
-  → 0 < dots_to_prerender (iter_ppu step k p).scanline (iter_ppu step k p).dot
+  NtscPreRenderStepValid
+  → (cvs : List (Cart × Video)) (p : Ppu)
+  → p.region ≡ Ntsc
+  → PpuBeamValid p
+  → length cvs + 1 < dots_to_prerender p.scanline p.dot
+  → 0 < dots_to_prerender (iter_ppu_cv cvs p).scanline (iter_ppu_cv cvs p).dot
 
 abbrev pub NtscMinCyclesPerPrerender : Type 0
 NtscMinCyclesPerPrerender =
@@ -706,6 +722,20 @@ ConsolePreservesPortsOe =
   (p : Ports) (new_oe : ℕ) (pads : List ℕ)
   → new_oe ≤ 3
   → (ports_finish_bus p new_oe pads).oe ≤ 3
+
+-- Discharged directly for `Board.Nrom` from `cart_cpu_clock`'s definition:
+-- requires no cross-crate hypothesis at all (`cart_cpu_clock` leaves non-MMC1/MMC3
+-- boards unchanged; note `CartClockKeepsBoard` itself is false for MMC1/MMC3).
+abbrev pub ConsolePreservesNromBoardDirect : Type 0
+ConsolePreservesNromBoardDirect =
+  (c : Cart) → c.board ≡ Board.Nrom → (cart_cpu_clock c).board ≡ Board.Nrom
+
+-- Board invariance matching `crates/ppu/specs/Theorems.antt` (`PpuTickKeepsBoard`):
+-- allows MMC3 internal A12 counter updates while keeping non-MMC3 boards (incl. NROM)
+-- literally equal.
+abbrev pub PpuTickKeepsBoardSpec : Type 0
+PpuTickKeepsBoardSpec =
+  (p : Ppu) (c : Cart) (v : Video) → keeps_board c (ppu_tick p c v).1
 
 abbrev pub ConsolePreservesNromBoard : Type 0
 ConsolePreservesNromBoard =
