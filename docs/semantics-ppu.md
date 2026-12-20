@@ -838,3 +838,97 @@ On the Rust side (`crates/ppu/src/state.rt`), with no `requires` on `save`,
 - Pre-merge: `RATNES_PROVE_LINES=4000 tools/prove.sh --test codec-ppu` printed
   `proved and tested: every goal and every test of try/codec-ppu at fdc6df978d1bf239acd358d7ac9c4ffc61d1a2b2`.
 - Post-merge verification is recorded in the final run on this branch.
+
+## Exported proofs (`sem-ppu6`)
+
+Item 0 resolved the Round 5 merge failures in `crates/nes/proofs/Lib.antt` by proving
+`reg_read_keeps_frame`, `reg_write_keeps_frame`, `reg_read_keeps_region`,
+`reg_write_keeps_region`, and `reg_write_keeps_frame_and_region` in
+[crates/ppu/specs/Facts.antt](../crates/ppu/specs/Facts.antt) (re-exported in
+[crates/ppu/specs/Lib.antt](../crates/ppu/specs/Lib.antt)) and replacing the bodies of
+`reg_read_keeps_frame` and `reg_write_keeps_frame` in `crates/nes/proofs/Lib.antt` with
+one-line calls (deleting the obsolete helpers `refresh_age_steps_keeps_frame`,
+`reg_refresh_latch_keeps_frame`, and `reg_inc_v_keeps_frame`). Item 0 snapshot:
+`6350b1428f5951b698c15b8924c9fedf4933c14d` (`proved and tested`).
+
+Item 1 exported all requested proof terms as `pub` definitions with bodies in
+[crates/ppu/specs/Facts.antt](../crates/ppu/specs/Facts.antt) (and re-exported from
+[crates/ppu/specs/Lib.antt](../crates/ppu/specs/Lib.antt); `ppu_tick_step` is re-exported from
+`Lib.antt` as `ppu_tick_step_proof` to avoid colliding with the relation `Ppu.ppu_tick_step`,
+while keeping its name `ppu_tick_step` inside `Rattle.ppu.specs.Facts`). All 27 exports were
+verified from outside via a temporary scratch import block in `crates/nes/proofs/Theorems.antt`
+(since removed) at snapshot `edf4ad75c9798eabdec75d3a562279516a4a1720` (`proved`).
+
+Note on `RegReadKeepsBeam` / `RegWriteKeepsBeam`: both gained the final conjunct
+`× (p.vblanks ≡ ppu.vblanks)` in [crates/ppu/specs/Theorems.antt](../crates/ppu/specs/Theorems.antt),
+with existing conjuncts kept first and in order.
+
+Note on `c.rom.prg`: `cart_ppu_addr` only updates `c.board` and `cart_ppu_write_cart` only
+updates `c.board`, `c.chr_ram`, and `c.vram` (`crates/cart/specs/Cart.antt`), so a companion
+lemma proving that `ppu_tick`, `reg_read`, and `reg_write` preserve `c.rom.prg` (or all of
+`c.rom`) would be cheap to add beside `ppu_*_keeps_board` (even simpler, since no `Board.Mmc3`
+case split is needed).
+
+## `PpuNmiSemantics` critique and replacement proposal
+
+`PpuNmiSemantics` (`crates/ppu/specs/Theorems.antt`) is exported unchanged as
+`Rattle.ppu.specs.Facts.ppu_nmi_semantics` so existing consumers continue to typecheck.
+Auditing its four conjuncts against hardware:
+
+1. **`ppu_reset` conjunct — false of real hardware.** States that `ppu_reset` preserves beam
+   position and `vblank`, clears `ctrl`/`suppress_nmi`/`suppress_vbl`, and leaves `ppu_nmi =
+   false`. Real consoles differ: on NES-001 (`FrontLoader`) reset restarts the beam at `(0, 0)`,
+   and on Famicom / NES-101 (`Ignored`) reset does not reach the PPU at all. `ppu_reset_for`
+   and `ResetForWiring` model both wirings.
+2. **`reg_read` conjunct — model-only latches and fixed alignment-0 window.** `suppress_nmi`
+   and `suppress_vbl` are model-internal latches rather than separate PPU registers, and the
+   hard-coded dots `1..3` / dot `1` suppression window is measured only on NTSC at alignment 0
+   (PAL/Dendy window width is `UNPINNED`).
+3. **`reg_write` conjunct — model-only latches and late warm-up end.** `suppress_nmi` and
+   `suppress_vbl` are model-only. `p.ctrl ≡ cond (eqb (bit_and reg 7) 0 && not ppu.warming_up)
+   byte ppu.ctrl` is accurate with respect to the model's `warming_up` field, but `warming_up`
+   currently clears at frame wrap (`finish_frame_ppu`) rather than at pre-render dot 1
+   (`https://www.nesdev.org/wiki/PPU_power_up_state`, marked `UNPINNED`).
+4. **`ppu_tick` conjunct — model-only latches.** The `suppress_nmi`/`suppress_vbl` updates
+   describe internal latches. The `vblank` update describes the model's
+   `(vblank_start_line, 1)` set and `(pre_render_line, 1)` clear (note Dendy's
+   `vblank_start_line` is still `241` rather than `291`, issue #27).
+
+The R1 proof's owner confirmed (`ppu-findings.md`, 2026-12-20 04:40 EST) that it uses **none**
+of the reset clause and **none** of the exact suppression-window conjuncts, so all three
+doubtful conjuncts can be dropped from what R1 depends on without loss.
+
+**Proposed replacement** (keep the five standalone lemmas already exported in
+`crates/ppu/specs/Facts.antt`, none of whose proofs depend on `ppu_reset` or the exact
+suppression-window width):
+
+- `reg_read_keeps_vblank_false` and `reg_write_keeps_vblank_false` (a register read/write never
+  raises `vblank`).
+- `tick_vblank_high_prev_or_start` (if `vblank` is high after a dot, it was high before or this
+  dot is `(vblank_start_line, 1)`).
+- `tick_prerender_dot1_clears_vblank` (`vblank` is clear after `(pre_render_line, 1)`).
+- `reg_write_ctrl_or_warmup` (a write to `$2000` either stores `byte` into `ctrl` with
+  `warming_up = false`, or leaves `ctrl` unchanged with `warming_up = true`).
+- `reg_read_keeps_nmi_false`, `tick_nmi_rise_only_at_vbl_start`, and
+  `reg_write_nmi_rise_only_ctrl_enable` (NMI output rises only at `(vblank_start_line, 1)` or
+  on a non-warmup `$2000` write setting bit 7).
+
+## Desired console contract for power-on flags and reset wiring
+
+When `crates/nes` wires `power_on_vblank`, `power_on_sprite_overflow`, and `reset_wiring`
+through `PowerOn` (using `Ppu::power_on_with_flags` and `Ppu::reset_for` from
+`crates/ppu/src/lib.rt`), the PPU side would want the console's contracts to state:
+
+1. On `Nes::power_on(rom, region, init)`:
+   - `result.ppu ≡ ppu_power_on_flags region init.power_on_vblank init.power_on_sprite_overflow`
+     (in particular `result.ppu.power_on_vblank ≡ init.power_on_vblank`,
+     `result.ppu.vblank ≡ init.power_on_vblank`,
+     `result.ppu.power_on_sprite_overflow ≡ init.power_on_sprite_overflow`, and
+     `result.ppu.sprite_overflow ≡ init.power_on_sprite_overflow`).
+2. On `Nes::reset(wiring)` (or using `self.reset_wiring` stored on `Nes`/`PowerOn`):
+   - `self.new.ppu ≡ ppu_reset_for wiring self.old.ppu` (so `FrontLoader` restarts the PPU at
+     `(0, 0)` preserving `vblank` and `vblanks`, while `Ignored` leaves `self.ppu` completely
+     unchanged).
+3. Defaults in `PowerOn::default()` remain `power_on_vblank: false`,
+   `power_on_sprite_overflow: false`, and `reset_wiring: ResetWiring::FrontLoader` (or explicit
+   per console model) so existing tests keep their current behavior.
