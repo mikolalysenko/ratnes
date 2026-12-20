@@ -361,9 +361,10 @@ and independent of fork order, with no search over the member table.
   `EvTick` and `EvNmi` when `!dmc_active`).
 - While `min_until_tick > 0`, `EvTick` is disabled (proving a short preamble or
   handler cannot be interrupted by a nested NMI).
-- On a backward branch returning to an already-visited `pc` with unchanged
-  `(A, X, Y, S, RAM)` (such as `BIT $2002; BPL/BVS/BVC -` or idle `JMP self`),
-  the worklist widens `min_until_tick := 0` and joins `vblank` / status flags.
+- On a backward branch returning to an already-visited `pc` in a state that is
+  identical in every field except `min_until_tick` (such as `BIT $2002;
+  BPL/BVS/BVC -` or idle `JMP self`), the worklist sets `min_until_tick := 0`.
+  It joins nothing else.
   Once `min_until_tick == 0`, the abstract step explores both the no-tick path
   and the `EvTick` path (`vblank := true`, `min_until_tick := 20000`, and `+1`
   frame cost when `started == true`). Because the widened node subsumes every
@@ -529,13 +530,20 @@ A reader who trusts only `crates/lift/specs/Machine.antt`, `Safety.antt`
 (`LRun`, `frames_after_start`, `SafeAt`, `safe_instr`, `GameBoundSafe`,
 `DmcSilentBound`), `goal_holds_spec`, and the Rattle compiler needs to inspect
 nothing inside the checker or abstract interpreter: whenever
-`check_certificate(prg, cert)` returns `Ok(t)` (or `verify_certificate_bytes`
-returns `Ok(t)`), every run of **L** from `l_power_on prg` that reaches a RAM
-state satisfying `cert.goals` takes at least `t` frames, and every state before
-`t` frames satisfies `SafeAt safe_instr` (official opcode, `PC ∈ $8000..$FFFD`,
-`I = 1`, not `BRK`, not RMW targeting `$4016`), plus `DmcSilentAt` when
-`cert.require_dmc_silent` is set. Combined with Theorem R1 (consuming
-`GameBoundSafe safe_instr`), acceptance implies the console lower bound.
+`check_certificate(prg, cert)` returns `Ok(t)`, every run of **L** from
+`l_power_on prg` that reaches a RAM state satisfying `cert.goals` takes at least
+`t` frames, and every state before `t` frames satisfies `SafeAt safe_instr`
+(official opcode, `PC ∈ $8000..$FFFD`, `I = 1`, not `BRK`, not RMW targeting
+`$4016`), plus `DmcSilentAt` before `t` frames when `cert.require_dmc_silent` is
+set. Combined with Theorem R1 (consuming `GameBoundSafe safe_instr`), acceptance
+implies the console lower bound.
+
+That is a statement about the parsed `cert`. The contract of
+`verify_certificate_bytes` says only that *some* certificate has the property:
+nothing proved ties its goals, its clock or its flag to the bytes of the file,
+and `liftcheck` prints only `accepted t`. Until that is closed (below), a
+reader of `accepted t` has to decode the file's header to know which goal,
+which clock and which flag were checked.
 
 ## 7. The checker on a real game, and what limits it
 
@@ -557,7 +565,8 @@ generator that wrote them and its notes stay outside the repository.
      26 false` and `DmcSilentBound prg 26 false`: for every run of **L** from
      power-on with RAM zero and both controllers arbitrary, the end condition
      does not hold within 26 steps of power-on, every state before step 26
-     passes `SafeAt safe_instr`, and no step enables the DMC channel.
+     passes `SafeAt safe_instr`, and no step before step 26 enables the DMC
+     channel.
    - This is **not** the theorem's clock. It counts from power-on, where the
      theorem counts from the first step on which Start is held, and it stops
      where the title screen begins. It shows the proved checker working on the
@@ -614,3 +623,41 @@ No mutation check was run in this round.
    emit 1,500 to 2,000 records, which is hundreds of megabytes at a hundred
    thousand members. Tables stored as differences from a base would be about
    ten times smaller.
+
+### Open findings of an independent review
+
+A read-only review of this crate at the snapshot above found no way to make the
+checker accept a bound that is false of L for the goal in the certificate: an
+empty member or goal list, a bound above the initial member's counter and an
+initial member that already has Start held are all rejected; L can get stuck at
+an unofficial opcode, but the safety clause rules that out before the bound;
+and the safety check rejects each of the six programs on which the unguarded
+statement was false. What it found open, none of it fixed yet:
+
+1. **The file is not tied to the theorem** (above): the parser has no contract,
+   so the bytes-level statement is about some certificate, and the tool prints
+   neither the goal nor the clock nor the flag nor which program it read.
+2. **Goal lists may contradict themselves** (two records for one byte), which
+   makes a goal that never holds and a bound that is true and says nothing. The
+   structure check should require ascending addresses.
+3. **The tool accepts images it should refuse**: a region other than NTSC, a
+   program that is not 16 or 32 KiB, a trainer, and headers whose mapper number
+   only looks like zero.
+4. **Two clocks, two conventions.** With `wait_for_start = false` the count is
+   the number of frame ticks so far (zero during the first frame). With
+   `wait_for_start = true` it is one from the instruction on which Start is
+   first held and grows by one at each later tick, so a state inside the frame
+   at whose end the goal first holds has the count of
+   [optimality.md](optimality.md), and a state after that frame's tick has one
+   more. The theorem is stated for every reachable state, so the bound is sound
+   either way; the convention has to be stated wherever a number is quoted.
+5. **Power-on.** L starts with the vertical-blank flag clear and reads
+   controller bits 1 to 4 as zero. A console that powers on with the flag set,
+   or with other hardware on the controller port, is outside the statement
+   until R1's power-on condition says so.
+6. **No progress lemma is stated** (a safe state has a step for every input);
+   it follows from what is proved but is not a named theorem.
+7. **Tests**: nothing exercises a certificate with both header flags set, the
+   rejection of unknown versions, flags or reserved bytes, or the masked read
+   through a zero-page pointer with a known base.
+
