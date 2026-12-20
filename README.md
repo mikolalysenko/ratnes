@@ -31,7 +31,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 | **SingleStepTests `nes6502`** | **2,560,000 / 2,560,000** (`100%`) | Every bus cycle of all 256 opcodes ([test_cpu.py](tests/test_cpu.py)) |
 | **`nestest` golden log** | **8,991 / 8,991** (`100%`) | Official + unofficial opcodes, flags & exact cycle counts |
 | **TASVideos NESAccuracyTests** | **141 / 156** (`95.9%` of 147 judged) | Ahead of FCEUX (`84`), QuickNES (`108`), Nintendulator (`133`), MyNes (`137`); [docs/comparison.md](docs/comparison.md) |
-| **Hardware verdict test ROMs** | **178 / 194** judged (`110` blargg · `63` onscreen · `5` picture) | `12` additional ROMs need unsupported mappers ([tests/expected](tests/expected)) |
+| **Hardware verdict test ROMs** | **178 / 193** judged (`110` blargg · `63` onscreen · `5` picture) | `12` additional ROMs need unsupported mappers ([tests/expected](tests/expected)) |
 | **SMB TASVideos sweep** | **8 / 8** runs `< 60k` frames, **0 leads** | Exact agreement with Mesen 2.1.1, Nestopia 2.0.0 & FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)) |
 | **Commercial ROM sweep** | **120 / 120** booted, **0 errors** | First batch of 1,583 ROMs across mappers 0, 1, 2, 3, 4, 7; 0 refused or stuck |
 
