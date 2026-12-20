@@ -453,13 +453,23 @@ Outside the proved crate is the **unproved host CLI wrapper**:
   non-NTSC (`region != Region::Ntsc`; accepts NTSC and NES 2.0 multi-region,
   refuses PAL and Dendy), 512-byte trainers, PRG sizes other than `16384` or
   `32768` bytes, non-standard console types in byte 7, non-zero NES 2.0
-  submappers, and dirty/archaic iNES headers whose mapper number is doubtful;
-  calls `verify_certificate_claim(&rom.prg, &cert_bytes)`; enforces any
-  caller-supplied `--expect-bound`, `--expect-clock`, `--expect-flags`,
-  `--expect-dmc-silent`, `--expect-goals`, `--expect-prg-len`, or
-  `--expect-prg-sha256` flags; and prints the full verified claim on one line:
-  `accepted <T> clock=<from-start|from-power-on> flags=0x<04X>(wait_for_start=<0|1>,require_dmc_silent=<0|1>) goals=<ADDR&MASK=VAL,...> prg_len=<N> prg_sha256=<64hex>`
-  (or `rejected: <reason>` on stderr with exit code 1).
+  submappers, dirty/archaic iNES 1.0 headers (bytes 7 bits 3–2, byte 9, or
+  bytes 10–15 non-zero, per https://www.nesdev.org/wiki/INES), non-zero NES 2.0
+  reserved bytes 12 (bits 7–2) or 13, miscellaneous ROMs in byte 14, non-standard
+  expansion devices in byte 15 (only `0` unspecified or `1` standard
+  NES/Famicom controllers accepted, per https://www.nesdev.org/wiki/NES_2.0),
+  and trailing bytes beyond header + trainer + PRG + CHR (leaving `cart::parse`
+  permissive for emulator replay); calls `verify_certificate_claim(&rom.prg, &cert_bytes)`;
+  refuses goals in the 6502 stack page (`$0100-$01FF`, since console frame ends
+  can fall between the two writes of a `JSR`, outside Theorem R1's `StackSafe`
+  domain); enforces any caller-supplied `--expect-bound` (refusing `0` as
+  vacuous), `--expect-clock`, `--expect-flags`, `--expect-dmc-silent`,
+  `--expect-goals`, `--expect-prg-len`, or `--expect-prg-sha256` flags (rejecting
+  repeated `--expect-*` flags with exit code 2 and naming the flag); and prints
+  the full verified claim on one line:
+  `<accepted|vacuous> <T> clock=<from-start|from-power-on> flags=0x<04X>(wait_for_start=<0|1>,require_dmc_silent=<0|1>) goals=<ADDR&MASK=VAL,...> prg_len=<N> prg_sha256=<64hex>`
+  (`vacuous` instead of `accepted` when `T == 0`, with exit code 0; or
+  `rejected: <reason>` on stderr with exit code 1, or 2 for repeated `--expect-*`).
 
 ### Safety Specification (`crates/lift/specs/Safety.antt`) and Theorem R3 (Verbatim Statements)
 
