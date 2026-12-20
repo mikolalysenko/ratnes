@@ -7,17 +7,71 @@ at run time and contains no game-specific addresses, tables, names, or physics r
 target-specific inputs, parameter files, address lists, and outputs live under the private
 work folder (`~/.cache/ratnes/work/lift/abs/`); binaries build into `build/lift-abs/`.
 
-Every certified bound reported below was checked independently by `lift_abs_check`;
-uncertified numbers are labelled as measurements.
+**Withdrawn, 2026-12-20: nothing on this page is a certified bound.** Read every "certified",
+"proved" and "checked" below as "accepted by `lift_abs_check`", and the next section for why
+that is not enough.
+
+## The checker is unsound (review, 2026-12-20)
+
+A read-only review of `step.c` and `cert_check.c`
+([#32](https://github.com/mikolalysenko/ratnes/issues/32)) built thirteen small synthetic
+NROM programs on which `lift_abs_check` prints `CERT_OK` for a statement that is false.
+Each was rerun at intake on a clean build of this folder, with the same output.
+
+Shown by a concrete run that the step given unknown inputs does not cover (the run reaches
+the goal, executes `BRK`, clears I, or returns with NMI disabled):
+
+1. **Pruning ignores relations.** A path is dropped when a recorded state covers its
+   registers and memory, but the recorded path was explored under relations between a
+   register and a byte of RAM that the dropped path does not satisfy. What only the dropped
+   path can do is lost, unsafe instructions included.
+2. **A pull with an unknown stack pointer reads too few addresses**: the count is taken
+   before the increment that can widen the set.
+3. **A read through an indexed address stops early** once the joined value is fully unknown
+   and skips the register side effects of the addresses it did not visit.
+4. **A write that only may hit `$2000`** is taken as having enabled NMI.
+
+Accepted by the checker, and false by the reviewer's reading of **L** (each is being checked
+against the proved definition in `crates/lift/specs`):
+
+5. A controller is assumed to hold one value for a whole step; with two strobes in a step,
+   Start can be held for the first and released for the second.
+6. A read-modify-write performs one write; the hardware and L write the old value first,
+   which matters for `$2000` and the other registers.
+7. An interrupt taken after the reset code enables NMI and before it reaches its idle loop
+   is not modelled; the step counts those instructions and the checker ignores the count.
+   **On the game's own image that window is two instructions long.** Nor is an interrupt
+   taken inside the handler before the handler disables NMI.
+8. The dummy reads of indexed addressing modes are not performed, so their side effects on
+   the controller ports and the PPU registers are missed.
+9. `$2007` is answered from the image's CHR ROM; L returns an arbitrary byte there, so a
+   certificate that leans on such a read is about a machine that is not L. The model of
+   those reads also has errors of its own (`$2000` between two `$2006` writes, `$4014`).
+10. A goal that already holds at power-on, before the reset code's first write, is not seen.
+11. The verdict line does not name the goal, the clock or the RAM fill, which are read from
+    the certificate and not checked against anything.
+
+The checker links the generator's whole step (`step.c`, the domain, the decoder, the image
+loader). It re-derives the generator's search and its labels, nothing else, so calling it
+independent was wrong. Its tests never ran the checker on an unsafe or a give-up step, and
+the opcode tests never had an unknown stack pointer or a register address.
+
+**What this does and does not say.** It does not show that the 156 below is false. It shows
+that nothing certifies it: the tool that accepted it accepts false statements. The repair is
+in progress, with each program above as a test built from bytes and a differential test
+(every concrete input covered by the unknown-input step); the old certificate will then be
+checked again and the verdict recorded here. Bounds on the game are to be claimed from the
+proved checker in `crates/lift` ([semantics-lift.md](semantics-lift.md)), whose step is proved
+against L.
 
 ## Summary in brief
 
 What the abstract interpreter has proved and measured so far, in words; every address and
 per-game breakdown is kept in the private work folder.
 
-- **First independently checked lower bound on the theorem's own clock: 156 steps.** From
+- **Withdrawn (see above): a 156-step certificate on the theorem's own clock.** From
   power-on with all internal RAM zeroed, both controllers free on every step, and no Reset,
-  `lift_abs_check` accepts a 221,639-member certificate proving that every run of **L**
+  `lift_abs_check` accepts a 221,639-member certificate stating that every run of **L**
   reaching the end condition of [docs/optimality.md](optimality.md) takes at least **156**
   steps counted from the first step on which Start is held on either controller (that step
   included), and that before the bound is reached every step satisfies Theorem R1's safety
