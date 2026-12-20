@@ -111,6 +111,10 @@ pub enum Board {
     Vrc24(board::vrc24::Vrc24),
     /// Mapper 69: Sunsoft FME-7 / 5A / 5B (without 5B expansion audio).
     Fme7(board::fme7::Fme7),
+    /// Mapper 0 with 48 KiB PRG ROM: NROM-368 (`$4800-$FFFF`, first 2048 bytes ignored).
+    Nrom368,
+    /// Mappers 9 (MMC2 / PxROM) and 10 (MMC4 / FxROM).
+    Mmc24(board::mmc24::Mmc24),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -128,7 +132,13 @@ fn build_board(rom: &Rom) -> Result<Board, CartError>
     ensures sem { result ≡ specs.cart_new_board rom.now }
 {
     match rom.header.mapper {
-        0 => Ok(Board::Nrom),
+        0 => {
+            if rom.prg.len() == 49152 {
+                Ok(Board::Nrom368)
+            } else {
+                Ok(Board::Nrom)
+            }
+        }
         1 => Ok(Board::Mmc1(board::mmc1::Mmc1::new())),
         2 => Ok(Board::Uxrom(board::uxrom::Uxrom::new(rom.header.submapper))),
         3 => Ok(Board::Cnrom(board::cnrom::Cnrom::new(rom.header.submapper))),
@@ -147,6 +157,8 @@ fn build_board(rom: &Rom) -> Result<Board, CartError>
             Ok(Board::Mmc3(board::mmc3::Mmc3::with_revision(rev)))
         }
         7 => Ok(Board::Axrom(board::axrom::Axrom::new(rom.header.submapper))),
+        9 => Ok(Board::Mmc24(board::mmc24::Mmc24::new(false))),
+        10 => Ok(Board::Mmc24(board::mmc24::Mmc24::new(true))),
         11 => Ok(Board::ColorDreams(board::colordreams::ColorDreams::new(rom.header.submapper))),
         13 => Ok(Board::Cprom(board::cprom::Cprom::new())),
         21 | 22 | 23 | 25 => Ok(Board::Vrc24(board::vrc24::Vrc24::new(
@@ -209,6 +221,7 @@ fn ppu_read_chr(cart: &Cart, addr: u16) -> u8
         Board::Cprom(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Vrc24(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Fme7(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc24(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         _ => board::read_chr(&cart.rom.chr, &cart.chr_ram, 8192, 0, addr),
     }
 }
@@ -226,6 +239,7 @@ fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], addr: u16, data:
         Board::Cprom(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Vrc24(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Fme7(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc24(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         _ => board::write_chr(chr, chr_ram, 8192, 0, addr, data),
     }
 }
@@ -304,6 +318,8 @@ impl Cart {
             Board::Camerica(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Vrc24(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Fme7(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Nrom368 => board::nrom::cpu_read_368(&self.rom.prg, addr),
+            Board::Mmc24(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
         }
     }
 
@@ -327,6 +343,8 @@ impl Cart {
             Board::Camerica(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Vrc24(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Fme7(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Nrom368 => {}
+            Board::Mmc24(b) => b.cpu_write(&mut self.prg_ram, addr, data),
         }
     }
 
@@ -334,12 +352,12 @@ impl Cart {
     /// which the board decides how to map.
     pub fn ppu_read(&mut self, addr: u16, ciram: &[u8; 2048]) -> u8
         ensures sem_val { result ≡ specs.cart_ppu_read_val self.old addr ciram.now }
-        ensures sem_state { self.new ≡ specs.cart_ppu_addr self.old (bit_and addr 16383) }
+        ensures sem_state { self.new ≡ specs.cart_ppu_read_state self.old (bit_and addr 16383) }
         ensures keeps_rom { self.new.rom ≡ self.old.rom }
     {
         let addr = addr & 0x3FFF;
         self.ppu_addr(addr);
-        if addr < 0x2000 {
+        let val = if addr < 0x2000 {
             ppu_read_chr(self, addr)
         } else if (match self.rom.header.mirroring {
             Mirroring::FourScreen => true,
@@ -348,7 +366,11 @@ impl Cart {
             self.vram[(addr as usize) & 0x0FFF]
         } else {
             ciram[board::ciram_index(self.arrangement(), addr)]
+        };
+        if let Board::Mmc24(b) = &mut self.board {
+            b.ppu_read_latch(addr);
         }
+        val
     }
 
     /// The PPU writes `data` to `addr` ($0000-$3EFF).
@@ -425,6 +447,7 @@ impl Cart {
             Board::Camerica(b) => b.arrangement(self.rom.header.mirroring),
             Board::Vrc24(b) => b.arrangement(),
             Board::Fme7(b) => b.arrangement(),
+            Board::Mmc24(b) => b.arrangement(),
             _ => match self.rom.header.mirroring {
                 Mirroring::Horizontal => Arrangement::Horizontal,
                 Mirroring::Vertical => Arrangement::Vertical,
