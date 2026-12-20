@@ -66,7 +66,9 @@ echo "prove.sh: pushed $commit to $kind/$name; waiting for the hosted job" >&2
 find_run() {
     id=
     for _ in $(seq "$1"); do
-        id=$(gh api "repos/{owner}/{repo}/actions/runs?head_sha=$commit&per_page=1" \
+        # Ask for check.yml's runs only: a cmp-ci branch also starts the
+        # comparison workflow, whose result says nothing about the proofs.
+        id=$(gh api "repos/{owner}/{repo}/actions/workflows/check.yml/runs?head_sha=$commit&per_page=1" \
             --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)
         [[ -n $id ]] && return 0
         sleep 10
