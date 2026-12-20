@@ -126,7 +126,9 @@ pub struct Counters {
 }
 
 impl Counters {
-    pub fn zero() -> Counters {
+    pub fn zero() -> Counters
+        ensures sem { result ≡ record { master = 0; cycles = 0; frames = 0; vblanks = 0 } }
+    {
         Counters { master: 0, cycles: 0, frames: 0, vblanks: 0 }
     }
 }
@@ -158,7 +160,31 @@ pub struct Nes {
 
 impl Nes {
     /// The machine as power is applied with `rom` in the slot.
-    pub fn power_on(rom: Rom, config: PowerOn) -> Result<Nes, CartError> {
+    pub fn power_on(rom: Rom, config: PowerOn) -> Result<Nes, CartError>
+        ensures ok_state {
+            elim result [
+                Ok nes ↦
+                    (nes.region ≡ rom.header.region)
+                    × (nes.clock ≡ specs.clock_power_on (specs.timing_spec rom.header.region) config.alignment)
+                    × (specs.ppu_div rom.header.region ≤ nes.clock.ppu_wait)
+                    × (nes.clock.ppu_wait ≤ specs.ppu_div rom.header.region * 2 - 1)
+                    × (nes.counters ≡ record { master = 0; cycles = 0; frames = 0; vblanks = 0 })
+                    × (nes.ppu ≡ specs.ppu_power_on rom.header.region)
+                    × (nes.apu ≡ specs.apu_power_on (specs.is_pal rom.header.region))
+                    × (nes.ports ≡ specs.ports_power_on)
+                    × (nes.dma ≡ record specs.dma_power_on { unexpected_dmc_reload = config.unexpected_dmc_reload })
+                    × (nes.bus ≡ 0)
+                    × (nes.internal_bus ≡ 0)
+                    × (nes.reset_held ≡ false)
+                    × (nes.cpu.ane_const ≡ config.ane_magic)
+                    × (nes.cpu.lxa_const ≡ config.lxa_magic)
+                    × (bit_and nes.cpu.p 48 ≡ 32)
+                    × (length nes.ram ≡ 2048)
+                    × (specs.is_ram_fill_zero config.ram ≡ true → nes.ram ≡ specs.zero_ram)
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
         let region = rom.header.region;
         let cart = match Cart::new(rom) {
             Ok(cart) => cart,
@@ -167,8 +193,10 @@ impl Nes {
         let mut ram = [0u8; 2048];
         match config.ram {
             RamInit::Fill(value) => {
-                for byte in ram.iter_mut() {
-                    *byte = value;
+                if value != 0 {
+                    for byte in ram.iter_mut() {
+                        *byte = value;
+                    }
                 }
             }
             RamInit::Stripes => {
@@ -182,13 +210,17 @@ impl Nes {
         cpu.lxa_const = config.lxa_magic;
         let mut dma = Dma::power_on();
         dma.unexpected_dmc_reload = config.unexpected_dmc_reload;
+        let pal = match region {
+            Region::Pal => true,
+            _ => false,
+        };
         Ok(Nes {
             region,
             clock: Clock::power_on(clock::timing(region), config.alignment),
             counters: Counters::zero(),
             cpu,
             ppu: Ppu::power_on(region),
-            apu: Apu::power_on(region == Region::Pal),
+            apu: Apu::power_on(pal),
             cart,
             ram,
             bus: 0,
@@ -230,6 +262,7 @@ impl Nes {
         ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }
         ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }
         ensures ram_frame { specs.ram_cycle_frame self.old self.new }
+        ensures cycle_sem { specs.nes_cycle_post self.old self.new out.old out.new input }
         ensures master_advances { self.new.counters.master ≡ (self.old.counters.master + specs.cpu_div self.old.region) % 2 ^ 64 }
         ensures cycles_advances { self.new.counters.cycles ≡ (self.old.counters.cycles + 1) % 2 ^ 64 }
         ensures reset_held_is { self.new.reset_held ≡ input.reset }
@@ -328,6 +361,7 @@ impl Nes {
         ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }
         ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }
         ensures next_frame { ¬ (self.new.counters.vblanks ≡ self.old.counters.vblanks) }
+        ensures exec_sem { specs.nes_run_frame_post self.old self.new out.old out.new input }
     {
         let frame = self.frames();
         while self.frames() == frame {
@@ -375,6 +409,7 @@ impl Nes {
                → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot
                   < specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot))
         }
+        ensures sem { (self.new, out.new) ≡ specs.run_ppu_spec self.old until out.old }
     {
         let step = clock::timing(self.region).ppu_div;
         let frames_before = self.ppu.frame;
@@ -409,6 +444,7 @@ impl Nes {
             × (self.new.cart.rom ≡ self.old.cart.rom)
             × (self.new.ram ≡ self.old.ram)
         }
+        ensures sem { self.new ≡ specs.update_dmc_after_apu_spec self.old dmc_before buf_before bits_before }
     {
         let buf_emptied = buf_before && self.apu.dmc.sample_buffer.is_none();
         let output_reloaded = bits_before == 1 && self.apu.dmc.bits_remaining == 8;
@@ -463,6 +499,7 @@ impl Nes {
             × (self.new.cart.rom ≡ self.old.cart.rom)
             × (self.new.ram ≡ self.old.ram)
         }
+        ensures sem { (self.new, result) ≡ specs.refresh_status_sprites_spec self.old owner «data» }
     {
         let mut spr_bits = 0u8;
         if self.ppu.sprite0_hit { spr_bits |= 0x40; }
@@ -505,6 +542,7 @@ impl Nes {
         }
         ensures ram_frame { specs.ram_bus_frame owner cpu_addr cpu_data self.old.ram self.new.ram }
         ensures cpu_data { specs.bus_access_data_claim self.old owner cpu_addr cpu_data input.pads result }
+        ensures sem { (cw2 : Bool) × ((self.new, result) ≡ specs.perform_bus_access_spec self.old owner cpu_addr cpu_data cw2 input) }
     {
         let mut new_oe = 0u8;
         let val = match owner {
@@ -570,6 +608,7 @@ impl Nes {
         ensures map_ram { (addr < 8192) → ((result ≡ specs.read_ram_val self.old addr) × (self.new ≡ self.old)) }
         ensures map_open_bus { (16384 ≤ addr) × (addr < 16416) → ((result ≡ self.old.bus) × (self.new ≡ self.old)) }
         ensures map_cart { (16416 ≤ addr) → ((result ≡ specs.read_cart_val self.old addr) × (self.new ≡ self.old)) }
+        ensures sem { (self.new, result) ≡ specs.read_external_spec self.old addr }
     {
         if addr < 0x2000 {
             self.ram[ram_index(addr)]
@@ -611,6 +650,7 @@ impl Nes {
         }
         ensures map_cart { (16416 ≤ addr) → ((result.0 ≡ specs.read_cart_val self.old addr) × (result.1 ≡ 0) × (self.new ≡ specs.read_cart_nes self.old addr)) }
         ensures cpu_data { specs.cpu_read_data_claim self.old addr input.pads result.0 }
+        ensures sem { (self.new, result.0, result.1) ≡ specs.read_cpu_spec self.old addr input }
     {
         if addr == 0x4015 {
             // $4015 is internal to the 2A03 and never drives the external bus;
@@ -655,6 +695,7 @@ impl Nes {
             × (self.new.cart.rom ≡ self.old.cart.rom)
             × (self.new.ram ≡ self.old.ram)
         }
+        ensures sem { (self.new, result.0, result.1, result.2) ≡ specs.read_dma_bus_spec self.old dma_addr cpu_addr input is_dmc }
     {
         let ext = self.read_external(dma_addr);
         let apu_active = cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
@@ -709,6 +750,7 @@ impl Nes {
         ensures map_apu { (16384 ≤ addr) × (addr < 16408) × (¬ (addr ≡ 16404)) × (¬ (addr ≡ 16405)) × (¬ (addr ≡ 16406)) → (self.new ≡ specs.write_apu_nes self.old addr «data») }
         ensures map_open_bus { (16408 ≤ addr) × (addr < 16416) → (self.new ≡ specs.write_open_bus_nes self.old «data») }
         ensures map_cart { (16416 ≤ addr) → (self.new ≡ specs.write_cart_nes self.old addr «data») }
+        ensures sem { self.new ≡ specs.write_spec self.old addr «data» input }
     {
         self.bus = data;
         self.internal_bus = data;

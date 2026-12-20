@@ -29,6 +29,17 @@ not a fact about the game.
 | Region | NTSC | The PAL and Dendy tables are not pinned by any test, and one row is known wrong ([#27](https://github.com/mikolalysenko/ratnes/issues/27)). |
 | Other power-on parameters | Every value of `PowerOn` other than `ram` | The bound must hold on every console. |
 
+**`PowerOn` does not yet hold everything consoles differ on at power-on**, so today the
+last row covers fewer consoles than it reads. Missing from it: the PPU's vertical-blank
+and sprite-overflow flags (undefined on hardware, often set; clear here) and nametable
+RAM ([#30](https://github.com/mikolalysenko/ratnes/issues/30)), and the parity of the
+first CPU cycle against the APU ([#14](https://github.com/mikolalysenko/ratnes/issues/14)).
+The first of these cannot be assumed harmless: the usual reset idiom waits twice for
+vertical blank before using the PPU, and with the flag already set the first wait ends
+at once, a frame early. Whether that changes anything the clock measures in this game
+has not been examined. The proof of R1 also fixes these values for now. Each has to
+become a parameter that R1 quantifies over, or be shown not to change the bound.
+
 ## What the theorem trusts
 
 - The bytes of the cartridge image, by hash.
@@ -237,9 +248,9 @@ counters were not driven out of range in any step.
 | Upper bound | 17,826 frames, by replaying the published run |
 | Component contracts for R1 | On `main`, proved: the CPU's instruction theorem over a bus with side effects, its pins exact for every opcode, when it polls for interrupts and when an NMI takes over a vector, and a stalled run equal to its granted cycles; what changes RAM and what the CPU reads, on `Nes::cycle`; when the PPU's flag and NMI output change, that a tick moves the beam one dot, and the dots from the pre-render line to the next vertical blank. Not yet: a contract on the console's power-on, and the executable CPU's run while interrupt lines change |
 | R1 | Restated after review (above). The composition is proved by induction over CPU cycles from seventeen component hypotheses, including a frame that ends inside an instruction and the delayed controller strobe; a further theorem carries the bound to a console whose frame counter wraps at 2^64, under one more per-cycle contract on the executable (its core and output follow the model, its counter is the model's modulo 2^64). Checked on the hosted job, on a branch, not yet on `main`. A further layer builds the seventeen from fixed controller, line and timing relations and local hypotheses about each device. An independent review of the statement found one hypothesis false as first written (fixed) and the power-on predicate both too loose (no byte bounds) and too tight (it fixed the APU's parity and the open-bus bytes); the second is being reworked. No concrete safety check is defined yet: that is the certificate's part. No instance of the hypotheses for the executable console exists, so R1 is conditional |
-| L in Rattle | Specified, with its basic lemmas proved; interpreter, abstract step and checker in progress |
+| L in Rattle | Specified, with its basic lemmas proved. On a branch and not yet on `main`: an interpreter of L, a bit-level abstract step and a certificate checker, with R3 proved on the executable checker for the old safety condition (official opcodes only). Two of its proofs broke when the CPU specification's `JSR` was corrected and are being repaired, and R3 is being restated for the safety check that R1 consumes |
 | Exact lifted interpreter | Matches the console's RAM on every step of twenty runs (1,030,359 steps) |
-| Abstract interpreter | Certificates for the title screen from power-on and for the last room, checked by an independent C checker; no whole-game invariant yet (above) |
+| Abstract interpreter | Two prototypes in C, neither with a proved checker. The first: certificates for the title screen from power-on and for the last room, checked by an independent C checker. The second ([lift-abstract.md](lift-abstract.md)): a step over known and unknown bits that agrees with the exact interpreter on all 17,845 steps of the published run and showed no unsound step in 39.6 million random cases, with a certificate, accepted by its own separate checker, that the title screen cannot be left in fewer than 27 steps from power-on whatever both controllers do (steps counted from power-on, which is not the clock above); once the player has control its states multiply between two and four and a half times a step. No whole-game invariant yet (above) |
 | Potential | Withdrawn for now: 16,945 frames was what its candidate facts would give, and an attack found two of them false ([lift-attack.md](lift-attack.md)); to be restated and attacked again |
 | Exact search on the console | A pixel in the first level needs six frames over eight moves; the verdict is conditional on a hypothesis that also covers the producer's output, not only the console (#29); the checker is being rebuilt to replay every edge |
 | Attack on the lifted machine | 5.1×10⁸ steps from the start state with both controllers free: no faster input and no control-flow anomaly observed; two RAM-corrupting overflows are reachable. Observations, not proofs; the exact safety check was not among the detectors yet |
