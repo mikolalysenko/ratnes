@@ -246,11 +246,11 @@ def parse_hash_line(line):
 
 
 def make_rnm(rom_bytes, frames, extra_headers=None, ram="fill:00", alignment=0, events=None,
-             port0="gamepad", port1="none", port2="none"):
+             port0="gamepad", port1="none", port2="none", region="ntsc"):
     lines = [
         "rnm 1",
         f"rom-sha256 {hashlib.sha256(rom_bytes).hexdigest()}",
-        "region ntsc",
+        f"region {region}",
         f"power-on.ram {ram}",
         f"power-on.alignment {alignment}",
         f"port0 {port0}",
@@ -263,6 +263,32 @@ def make_rnm(rom_bytes, frames, extra_headers=None, ram="fill:00", alignment=0, 
     if events:
         lines.extend(events)
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def region_counter_rom(ines_byte9=0, nes2_byte12=None):
+    """Counts loop iterations between vblank 1 and vblank 2 into 16-bit $00/$01.
+    NTSC (~29781 cycles), PAL (~33248 cycles), and Dendy (~35464 cycles) produce
+    strictly increasing, well-separated counts."""
+    code = bytearray()
+    code.extend((0x78,))             # SEI
+    code.extend((0x2C, 0x02, 0x20))  # BIT $2002 (clear stale vblank)
+    wait_vbl(code)                   # align to vblank 1
+    code.extend((0xA9, 0x00, 0x85, 0x00, 0x85, 0x01))  # clear $00/$01
+    count_addr = 0x8000 + len(code)
+    code.extend((0xE6, 0x00))        # INC $00
+    code.extend((0xD0, 0x02))        # BNE no_hi
+    code.extend((0xE6, 0x01))        # INC $01
+    code.extend((0x2C, 0x02, 0x20))  # no_hi: BIT $2002
+    rel = count_addr - (0x8000 + len(code) + 2)
+    code.extend((0x10, rel & 0xFF))  # BPL count
+    spin(code)
+    rom = bytearray(make_rom(code))
+    if nes2_byte12 is not None:
+        rom[7] = (rom[7] & 0xF3) | 0x08
+        rom[12] = nes2_byte12
+    else:
+        rom[9] = ines_byte9
+    return bytes(rom)
 
 
 def two_reads_rom():
@@ -1094,6 +1120,139 @@ class HostTests(unittest.TestCase):
         self.assertEqual(kv["master"], "1758204")
         self.assertEqual(kv["time"], "0:00:00.081")
         self.assertEqual(kv["exact"], "0 + 76747/937500 s")
+
+    def _run_region_count(self, rom_path, *extra):
+        done = ratnes("run", rom_path, "--frames", 3, "--peek", "0000,0001", *extra)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        p = parse_peeks(done.stdout)
+        return p["0000"] | (p["0001"] << 8)
+
+    def test_region_cli_override_and_header_defaults(self):
+        untagged = self.write("untagged.nes", region_counter_rom(ines_byte9=0))
+        pal_hdr = self.write("pal_hdr.nes", region_counter_rom(ines_byte9=1))
+        dendy_hdr = self.write("dendy_hdr.nes", region_counter_rom(nes2_byte12=3))
+
+        c_default = self._run_region_count(untagged)
+        c_ntsc = self._run_region_count(untagged, "--region", "ntsc")
+        c_pal = self._run_region_count(untagged, "--region", "pal")
+        c_dendy = self._run_region_count(untagged, "--region", "dendy")
+        self.assertEqual(c_default, c_ntsc)
+        self.assertLess(c_ntsc, c_pal)
+        self.assertLess(c_pal, c_dendy)
+
+        # Default follows clean iNES 1.0 PAL header and NES 2.0 Dendy header.
+        self.assertEqual(self._run_region_count(pal_hdr), c_pal)
+        self.assertEqual(self._run_region_count(dendy_hdr), c_dendy)
+
+        # Unknown region name refused on run and pipe.
+        bad_run = ratnes("run", untagged, "--frames", 1, "--region", "mars")
+        self.assertNotEqual(bad_run.returncode, 0)
+        self.assertIn(b"mars", bad_run.stderr)
+
+        bad_pipe = ratnes("pipe", untagged, "--region", "mars")
+        self.assertNotEqual(bad_pipe.returncode, 0)
+        self.assertIn(b"mars", bad_pipe.stderr)
+
+        # `ratnes info` still prints what the ROM header says.
+        info = ratnes("info", untagged)
+        self.assertEqual(info.returncode, 0, info.stderr)
+        self.assertIn(b"ntsc", info.stdout.lower())
+
+        # `ratnes pipe --region pal` greets as pal and keeps pal across power cycle.
+        import subprocess
+        from harness import RATNES
+        mov = self.write(
+            "pwr_pal.rnm",
+            make_rnm(
+                self.read("untagged.nes"),
+                ["f . ........ -", "f p ........ -"],
+                region="pal",
+            ),
+        )
+        p = subprocess.run(
+            [RATNES, "pipe", untagged, "--region", "pal", "--movie", mov],
+            input=b"step_movie\nstep_movie\ntime\nquit\n",
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        first_line = p.stdout.splitlines()[0].decode()
+        self.assertEqual(first_line, "ok ratnes-pipe 1 pal 256 240 48000")
+        # Power-cycled frame 0 runs at PAL master clock (scanline 241 * 341 * 5 = 410905,
+        # CPU-cycle aligned to div 16 -> 410928; NTSC frame 0 would be ~328728).
+        time_line = [l.decode() for l in p.stdout.splitlines() if l.startswith(b"ok time ")][0]
+        master = int(time_line.split()[4])
+        self.assertGreater(master, 400_000)
+        self.assertEqual(master % 16, 0)
+
+    def test_movie_region_precedence_refusal_and_record_roundtrip(self):
+        untagged_bytes = region_counter_rom(ines_byte9=0)
+        ntsc_nes2_bytes = region_counter_rom(nes2_byte12=0)
+        multi_nes2_bytes = region_counter_rom(nes2_byte12=2)
+        pal_ines_bytes = region_counter_rom(ines_byte9=1)
+
+        untagged = self.write("u.nes", untagged_bytes)
+        ntsc_nes2 = self.write("n2_ntsc.nes", ntsc_nes2_bytes)
+        multi_nes2 = self.write("n2_multi.nes", multi_nes2_bytes)
+        pal_ines = self.write("pal_i.nes", pal_ines_bytes)
+
+        c_ntsc = self._run_region_count(untagged, "--region", "ntsc")
+        c_pal = self._run_region_count(untagged, "--region", "pal")
+
+        # 1. PAL movie on untagged iNES 1.0 runs as PAL and --record writes `region pal`.
+        mov_pal_u = self.write("pal_u.rnm", make_rnm(untagged_bytes, ["f . ........ -"] * 3, region="pal"))
+        rec_pal = os.path.join(self.dir.name, "rec_pal.rnm")
+        d1 = ratnes("run", untagged, "--movie", mov_pal_u, "--peek", "0000,0001", "--record", rec_pal)
+        self.assertEqual(d1.returncode, 0, d1.stderr)
+        p1 = parse_peeks(d1.stdout)
+        self.assertEqual(p1["0000"] | (p1["0001"] << 8), c_pal)
+        self.assertEqual(parse_kv(ratnes("movie", "info", rec_pal).stdout)["region"], "pal")
+        # Replay recorded movie keeps PAL.
+        d2 = ratnes("run", untagged, "--movie", rec_pal, "--peek", "0000,0001")
+        self.assertEqual(d2.returncode, 0, d2.stderr)
+        self.assertEqual(d1.stdout, d2.stdout)
+
+        # 2. PAL movie on NES 2.0 multi-region image runs as PAL.
+        mov_pal_m = self.write("pal_m.rnm", make_rnm(multi_nes2_bytes, ["f . ........ -"] * 3, region="pal"))
+        dm = ratnes("run", multi_nes2, "--movie", mov_pal_m, "--peek", "0000,0001")
+        self.assertEqual(dm.returncode, 0, dm.stderr)
+        pm = parse_peeks(dm.stdout)
+        self.assertEqual(pm["0000"] | (pm["0001"] << 8), c_pal)
+
+        # 3. PAL movie on NES 2.0 image explicitly tagged NTSC is refused (even with --force).
+        mov_pal_n = self.write("pal_n.rnm", make_rnm(ntsc_nes2_bytes, ["f . ........ -"] * 3, region="pal"))
+        for extra in ((), ("--force",)):
+            refused = ratnes("run", ntsc_nes2, "--movie", mov_pal_n, *extra)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, b"")
+            err_lines = refused.stderr.decode("utf-8").splitlines()
+            self.assertEqual(len(err_lines), 1, err_lines)
+            self.assertIn("pal", err_lines[0])
+            self.assertIn("ntsc", err_lines[0])
+
+        # Passing --region resolves the mismatch, and --record writes the region actually run.
+        rec_ovr = os.path.join(self.dir.name, "rec_ovr.rnm")
+        ovr_pal = ratnes("run", ntsc_nes2, "--movie", mov_pal_n, "--region", "pal", "--peek", "0000,0001")
+        self.assertEqual(ovr_pal.returncode, 0, ovr_pal.stderr)
+        pp = parse_peeks(ovr_pal.stdout)
+        self.assertEqual(pp["0000"] | (pp["0001"] << 8), c_pal)
+
+        ovr_ntsc = ratnes("run", ntsc_nes2, "--movie", mov_pal_n, "--region", "ntsc",
+                          "--peek", "0000,0001", "--record", rec_ovr)
+        self.assertEqual(ovr_ntsc.returncode, 0, ovr_ntsc.stderr)
+        pn = parse_peeks(ovr_ntsc.stdout)
+        self.assertEqual(pn["0000"] | (pn["0001"] << 8), c_ntsc)
+        self.assertEqual(parse_kv(ratnes("movie", "info", rec_ovr).stdout)["region"], "ntsc")
+
+        # 4. NTSC movie on clean iNES 1.0 image tagged PAL is refused without --region.
+        mov_ntsc_p = self.write("ntsc_p.rnm", make_rnm(pal_ines_bytes, ["f . ........ -"] * 3, region="ntsc"))
+        ref2 = ratnes("run", pal_ines, "--movie", mov_ntsc_p)
+        self.assertNotEqual(ref2.returncode, 0)
+        self.assertEqual(ref2.stdout, b"")
+        err2 = ref2.stderr.decode("utf-8").splitlines()
+        self.assertEqual(len(err2), 1, err2)
+        self.assertIn("ntsc", err2[0])
+        self.assertIn("pal", err2[0])
 
     def test_host_screen_classifier(self):
         self.assertEqual(host_screen.classify_screen(0, b"....$01....\n"), "pass")

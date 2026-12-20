@@ -39,8 +39,10 @@ These rules exist so that the code can later be proved correct. They are not sty
 - **No IO and no host state in `crates/`.** No files, clocks, randomness or environment. Only
   `src/` and `tools/` do IO.
 - **Enums, not traits, for variants** (boards, addressing modes, operations). No `dyn`.
-- **Small functions.** Keep each under about 60 lines and each `match` under about 40 arms. Split a
-  big dispatch into groups that call helpers. A 256-arm `match` in one function is not acceptable.
+- **Small functions.** Keep each body under about 60 lines and each `match` under about 40 arms.
+  Split a big dispatch into groups that call helpers. A 256-arm `match` in one function is not
+  acceptable. A contract's clauses do not count towards the length; write them one term to a line
+  and never join lines to get under a limit.
 - **Plain control flow.** `for`, `while`, `if`, `match` with plain arms. No match guards, no
   closures that capture `&mut`, no iterator chains in the machine's logic.
 - **No hidden hardware constants.** If real consoles differ on something, it is a parameter

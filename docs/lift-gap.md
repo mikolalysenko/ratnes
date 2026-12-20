@@ -318,6 +318,15 @@ The winning counterexample pad files (`attack_s23415_k28_d84.step.pad` and
 Each statement is a *candidate* invariant supported by all 9 traces and surviving every attack
 above:
 
+> **Update, 2026-12-20: F1 and F3 are false as stated.** A fuzzing campaign over the lifted
+> machine found a state in which the screen advances 4 pixels in one active-play step, and 16
+> in five, while the player stands still on a springboard; the console reproduces it at the
+> same frame ([lift-attack.md](lift-attack.md), mechanism 6). The level table of Section 3 is
+> assembled from F3, so until F3 is restated (the springboard excluded, or progress measured
+> by the player and not by the screen) and attacked again, that table is not a lower bound
+> even conditionally. The same campaign shows the page counter is not monotonic in the looping
+> castles.
+
 - **F1 (1-step screen advance):** In every step from a state with `$0770 == 1, $0772 == 3`
   staying in the same area, `scr = $071A:$071C` changes by at most **`+3`** when `$0704 == 0`
   (land) and at most **`+2`** when `$0704 == 1` (underwater). *Evidence:* 159,741 scrolling

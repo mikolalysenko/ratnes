@@ -9,6 +9,7 @@
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
 from Rattle.cpu.specs.Ops use FLAG_I, flag_bit
 from Rattle.cpu.specs.CycleStep use CpuIntKind, CpuPhase, IKIrq, IKNmi, IKReset, PhFetch, PhInterrupt
 
@@ -138,3 +139,101 @@ poll_before_p_update lat p_old _p_new = poll_spec lat p_old
 
 abbrev pub poll_after_p_update : IntLatches → ℕ → ℕ → IntLatches
 poll_after_p_update lat _p_old p_new = poll_spec lat p_new
+
+-- Code-tied predicates for `src/interrupts.rt`, `src/modes.rt`, and `src/lib.rt`.
+-- Kept `unfoldable` so downstream crates (e.g. `crates/nes`) do not get these
+-- expanded into unrelated proof contexts.
+
+-- 4(a): Which value of I the poll in an instruction's final cycle sees.
+-- - `CLI` (mode 0, op 53), `SEI` (mode 0, op 57), `PLP` (mode 32, op 61, step 3):
+--   poll runs BEFORE updating `P` -> sees `p_old` (1-instruction delay).
+-- - `RTI` (mode 30, step 5): `P` was already restored on step 3 (cycle 4) ->
+--   poll sees `p_old` (the restored stack value, immediate effect).
+-- https://www.nesdev.org/wiki/CPU_interrupts#Delayed_IRQ_response_after_CLI,_SEI,_and_PLP
+unfoldable pub poll_decision_eq :
+    IntLatches → ℕ → CpuIntKind → Bool
+    → CpuPhase → CpuIntKind → Bool → Bool → Bool → Bool → Type 0
+poll_decision_eq lat p ik0 vec0 ph1 ik1 vec1 np1 rn1 ri1 =
+    let dec = finish_decision_spec (poll_spec lat p) ik0 vec0 in
+    (ph1 ≡ dec.phase) × (ik1 ≡ dec.int_kind) × (vec1 ≡ dec.vec_nmi)
+    × (np1 ≡ dec.latches.nmi_pending) × (rn1 ≡ dec.latches.run_nmi) × (ri1 ≡ dec.latches.run_irq)
+
+pub poll_decision_eq_elim :
+    (lat : IntLatches) (p : ℕ) (ik0 : CpuIntKind) (vec0 : Bool)
+    (ph1 : CpuPhase) (ik1 : CpuIntKind) (vec1 np1 rn1 ri1 : Bool)
+    → poll_decision_eq lat p ik0 vec0 ph1 ik1 vec1 np1 rn1 ri1
+    → let dec = finish_decision_spec (poll_spec lat p) ik0 vec0 in
+      (ph1 ≡ dec.phase) × (ik1 ≡ dec.int_kind) × (vec1 ≡ dec.vec_nmi)
+      × (np1 ≡ dec.latches.nmi_pending) × (rn1 ≡ dec.latches.run_nmi) × (ri1 ≡ dec.latches.run_irq)
+unfolding poll_decision_eq
+poll_decision_eq_elim _ _ _ _ _ _ _ _ _ _ h = h
+
+-- 4(b): Interrupt hijacking rule tied to `interrupts::int_clock`.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- - Steps 0, 1, 2 (cycles 1–3): `sample_lines` latches NMI edges; `vec_nmi` is unchanged.
+-- - Step 3 (end of cycle 4, after pushing PCL and before pushing P on cycle 5):
+--   if `kind ≠ IKReset` and `nmi_pending` (including an edge on cycle 4),
+--   `vec_nmi` becomes `true`, `nmi_pending` clears, and `int_kind` stays unchanged
+--   (so cycle 5 still pushes `B = 1` for `BRK` and `B = 0` for `IRQ`).
+-- - Steps ≥ 4 (cycles 5–7): `vec_nmi` is unchanged; late NMI edges stay pending.
+unfoldable pub hijack_step_ok :
+    ℕ → CpuIntKind → Bool → IntLatches → LinesState → Bool → Bool → Type 0
+hijack_step_ok step ik vec0 lat lines vec1 np1 =
+    let lat1 = sample_lines_spec lat lines in
+    cond (eqb step 3)
+        (let ho = hijack_spec ik vec0 lat1.nmi_pending in
+         (vec1 ≡ ho.vec_nmi) × (np1 ≡ ho.nmi_pending))
+        ((vec1 ≡ vec0) × (np1 ≡ lat1.nmi_pending))
+
+pub hijack_step_ok_elim :
+    (step : ℕ) (ik : CpuIntKind) (vec0 : Bool) (lat : IntLatches) (lines : LinesState)
+    (vec1 np1 : Bool)
+    → hijack_step_ok step ik vec0 lat lines vec1 np1
+    → let lat1 = sample_lines_spec lat lines in
+      cond (eqb step 3)
+          (let ho = hijack_spec ik vec0 lat1.nmi_pending in
+           (vec1 ≡ ho.vec_nmi) × (np1 ≡ ho.nmi_pending))
+          ((vec1 ≡ vec0) × (np1 ≡ lat1.nmi_pending))
+unfolding hijack_step_ok
+hijack_step_ok_elim _ _ _ _ _ _ _ h = h
+
+-- 4(c): Taken branch without page cross does NOT poll on step 2 (cycle 3).
+-- Uses `finish_decision_spec` directly on the prior step-1 latches.
+-- https://www.nesdev.org/wiki/CPU_interrupts#Branch_instructions_and_interrupts
+unfoldable pub rel_no_poll_eq :
+    IntLatches → CpuIntKind → Bool
+    → CpuPhase → CpuIntKind → Bool → Bool → Bool → Bool → Type 0
+rel_no_poll_eq lat ik0 vec0 ph1 ik1 vec1 np1 rn1 ri1 =
+    let dec = finish_decision_spec lat ik0 vec0 in
+    (ph1 ≡ dec.phase) × (ik1 ≡ dec.int_kind) × (vec1 ≡ dec.vec_nmi)
+    × (np1 ≡ dec.latches.nmi_pending) × (rn1 ≡ dec.latches.run_nmi) × (ri1 ≡ dec.latches.run_irq)
+
+pub rel_no_poll_eq_elim :
+    (lat : IntLatches) (ik0 : CpuIntKind) (vec0 : Bool)
+    (ph1 : CpuPhase) (ik1 : CpuIntKind) (vec1 np1 rn1 ri1 : Bool)
+    → rel_no_poll_eq lat ik0 vec0 ph1 ik1 vec1 np1 rn1 ri1
+    → let dec = finish_decision_spec lat ik0 vec0 in
+      (ph1 ≡ dec.phase) × (ik1 ≡ dec.int_kind) × (vec1 ≡ dec.vec_nmi)
+      × (np1 ≡ dec.latches.nmi_pending) × (rn1 ≡ dec.latches.run_nmi) × (ri1 ≡ dec.latches.run_irq)
+unfolding rel_no_poll_eq
+rel_no_poll_eq_elim _ _ _ _ _ _ _ _ _ h = h
+
+-- Variant of `poll_decision_eq` / `rel_no_poll_eq` after end-of-cycle `sample_lines`
+-- (used on `Cpu::clock`, which runs `sample_lines` immediately after `exec_clock`).
+unfoldable pub poll_clock_decision_eq :
+    IntLatches → LinesState → ℕ → CpuIntKind → Bool
+    → CpuPhase → CpuIntKind → Bool → Bool → Bool → Bool → Type 0
+poll_clock_decision_eq lat lines p ik0 vec0 ph1 ik1 vec1 np1 rn1 ri1 =
+    let dec = finish_decision_spec (poll_spec lat p) ik0 vec0 in
+    let lat1 = sample_lines_spec dec.latches lines in
+    (ph1 ≡ dec.phase) × (ik1 ≡ dec.int_kind) × (vec1 ≡ dec.vec_nmi)
+    × (np1 ≡ lat1.nmi_pending) × (rn1 ≡ lat1.run_nmi) × (ri1 ≡ lat1.run_irq)
+
+unfoldable pub rel_no_poll_clock_eq :
+    IntLatches → LinesState → CpuIntKind → Bool
+    → CpuPhase → CpuIntKind → Bool → Bool → Bool → Bool → Type 0
+rel_no_poll_clock_eq lat lines ik0 vec0 ph1 ik1 vec1 np1 rn1 ri1 =
+    let dec = finish_decision_spec lat ik0 vec0 in
+    let lat1 = sample_lines_spec dec.latches lines in
+    (ph1 ≡ dec.phase) × (ik1 ≡ dec.int_kind) × (vec1 ≡ dec.vec_nmi)
+    × (np1 ≡ lat1.nmi_pending) × (rn1 ≡ lat1.run_nmi) × (ri1 ≡ lat1.run_irq)

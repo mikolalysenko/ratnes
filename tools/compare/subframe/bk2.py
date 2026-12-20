@@ -63,7 +63,7 @@ RNSF_FLAG_RAM_STRIPES = 0x02
 RNSF_FLAG_HAS_EVENTS = 0x04
 
 RNST_MAGIC = b"RNST"
-RNST_VERSION = 6
+RNST_VERSION = 7  # nes::FORMAT_VERSION; the CONS section's layout below is unchanged since 6
 RNST_RAM_OFFSET_IN_CONS = 1 + 8 + 32  # region(1) + ppu_wait(8) + 4*u64 counters(32)
 
 
@@ -440,7 +440,7 @@ def patch_ratnes_savestate_ram(
     ppu_dot: Optional[int] = None,
     apu_odd_cycle: Optional[bool] = None,
 ) -> bytes:
-    """Patches internal RAM and optional power-on PPU dot / APU parity in an RNST v6 savestate."""
+    """Patches internal RAM and optional power-on PPU dot / APU parity in an RNST savestate."""
     if ram_2048 is not None and len(ram_2048) != 2048:
         raise ValueError(f"Expected 2048 RAM bytes, got {len(ram_2048)}")
     if len(state_bytes) < 14 or state_bytes[:4] != RNST_MAGIC:

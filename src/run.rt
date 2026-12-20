@@ -72,6 +72,8 @@ pub struct Options {
     pub save_key: Option<String>,
     /// Write a sorted coverage report of exercised hardware behaviours.
     pub coverage: Option<String>,
+    /// Override console region (`ntsc`, `pal`, or `dendy`).
+    pub region: Option<String>,
     /// Override MMC3-family board revision when the ROM header has no NES 2.0
     /// submapper (`sharp-b`, `alt`, or `mmc6`; default `sharp-b`).
     pub board_revision: Option<String>,
@@ -102,6 +104,7 @@ impl Options {
             save_state: None,
             save_key: None,
             coverage: None,
+            region: None,
             board_revision: None,
         }
     }
@@ -197,10 +200,24 @@ pub fn run(options: &Options) -> ExitCode {
         Some(m) => to_nes_power_on(m.header.power_on),
         None => PowerOn::default(),
     };
+    let region_override = match parse_region_arg(options.region.as_deref()) {
+        Ok(r) => r,
+        Err(()) => return ExitCode::FAILURE,
+    };
     let revision_override = match parse_board_revision(options.board_revision.as_deref()) {
         Ok(rev) => rev,
         Err(()) => return ExitCode::FAILURE,
     };
+    let movie_region = match &loaded_movie {
+        Some(m) => Some(m.header.region),
+        None => None,
+    };
+    let effective_region = match resolve_region(region_override, movie_region, &image, &rom) {
+        Ok(r) => r,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    let mut rom = rom;
+    rom.header.region = effective_region;
 
     let mut nes = match Nes::power_on(rom, power_on) {
         Ok(nes) => nes,
@@ -225,12 +242,92 @@ pub fn run(options: &Options) -> ExitCode {
         &mut out,
         &image,
         power_on,
+        effective_region,
         revision_override,
         loaded_movie.as_ref(),
         options,
         split_specs,
         interval_specs,
     )
+}
+
+pub(crate) fn parse_region_arg(name: Option<&str>) -> Result<Option<Region>, ()> {
+    match name {
+        None => Ok(None),
+        Some("ntsc") => Ok(Some(Region::Ntsc)),
+        Some("pal") => Ok(Some(Region::Pal)),
+        Some("dendy") => Ok(Some(Region::Dendy)),
+        Some(other) => {
+            crate::say(&format!(
+                "ratnes: unknown --region '{}' (expected ntsc, pal, or dendy)\n",
+                other
+            ));
+            Err(())
+        }
+    }
+}
+
+fn from_movie_region(region: movie::Region) -> Region {
+    match region {
+        movie::Region::Ntsc => Region::Ntsc,
+        movie::Region::Pal => Region::Pal,
+        movie::Region::Dendy => Region::Dendy,
+    }
+}
+
+fn region_name(region: Region) -> &'static str {
+    match region {
+        Region::Ntsc => "ntsc",
+        Region::Pal => "pal",
+        Region::Dendy => "dendy",
+    }
+}
+
+/// Returns the region explicitly stated by a ROM header, or `None` when the
+/// header does not commit to one region (untagged or dirty iNES 1.0, or
+/// NES 2.0 multi-region `byte12 & 3 == 2`).
+fn declared_rom_region(image: &[u8], rom: &Rom) -> Option<Region> {
+    if rom.header.nes2 {
+        if image.len() >= 13 && (image[12] & 0x03) == 2 {
+            None
+        } else {
+            Some(rom.header.region)
+        }
+    } else if rom.header.region == Region::Pal {
+        // Clean iNES 1.0 with byte 9 bit 0 set explicitly states PAL;
+        // byte 9 = 0 and archaic/dirty headers do not state a region.
+        Some(Region::Pal)
+    } else {
+        None
+    }
+}
+
+/// Resolves the console region from `--region`, movie `region`, and ROM header.
+/// Precedence: CLI `--region` > explicit movie vs ROM match check > ROM default.
+pub(crate) fn resolve_region(
+    cli: Option<Region>,
+    movie_reg: Option<movie::Region>,
+    image: &[u8],
+    rom: &Rom,
+) -> Result<Region, ()> {
+    if let Some(r) = cli {
+        return Ok(r);
+    }
+    if let Some(mr) = movie_reg {
+        let m_reg = from_movie_region(mr);
+        if let Some(h_reg) = declared_rom_region(image, rom) {
+            if h_reg != m_reg {
+                crate::say(&format!(
+                    "ratnes: movie region '{}' does not match ROM header region '{}'; pass --region to override\n",
+                    region_name(m_reg),
+                    region_name(h_reg),
+                ));
+                return Err(());
+            }
+        }
+        return Ok(m_reg);
+    }
+    Ok(rom.header.region)
 }
 
 fn parse_board_revision(name: Option<&str>) -> Result<Option<Mmc3Revision>, ()> {
@@ -493,6 +590,7 @@ fn apply_cycle_events(
     out: &mut Output,
     image: &[u8],
     power_on: PowerOn,
+    region: Region,
     revision_override: Option<Mmc3Revision>,
     state: &mut RunState,
     options: &Options,
@@ -500,7 +598,7 @@ fn apply_cycle_events(
     while *event_idx < events.len() && events[*event_idx].cycle == state.total_cycles {
         let ev = events[*event_idx];
         if ev.power {
-            if !power_cycle(nes, out, image, power_on, revision_override, options.wav.is_some()) {
+            if !power_cycle(nes, out, image, power_on, region, revision_override, options.wav.is_some()) {
                 return false;
             }
             if let Some(ref mut cov) = state.coverage {
@@ -617,6 +715,7 @@ fn run_normal(
     out: &mut Output,
     image: &[u8],
     power_on: PowerOn,
+    region: Region,
     revision_override: Option<Mmc3Revision>,
     loaded_movie: Option<&Movie>,
     options: &Options,
@@ -658,7 +757,7 @@ fn run_normal(
         if !in_frame {
             if !pure_event_movie {
                 if state.completed_frames > 0 && cur_frame.power {
-                    if !power_cycle(nes, out, image, power_on, revision_override, options.wav.is_some()) {
+                    if !power_cycle(nes, out, image, power_on, region, revision_override, options.wav.is_some()) {
                         return ExitCode::FAILURE;
                     }
                     if let Some(ref mut cov) = state.coverage {
@@ -678,7 +777,7 @@ fn run_normal(
                 continue;
             }
         }
-        if !apply_cycle_events(events, &mut event_idx, &mut active_input, nes, out, image, power_on, revision_override, &mut state, options) {
+        if !apply_cycle_events(events, &mut event_idx, &mut active_input, nes, out, image, power_on, region, revision_override, &mut state, options) {
             return ExitCode::FAILURE;
         }
         let prev_frame = nes.frames();
@@ -751,16 +850,18 @@ fn power_cycle(
     out: &mut Output,
     image: &[u8],
     power_on: PowerOn,
+    region: Region,
     revision_override: Option<Mmc3Revision>,
     want_audio: bool,
 ) -> bool {
-    let rom = match cart::parse(image) {
+    let mut rom = match cart::parse(image) {
         Ok(r) => r,
         Err(_) => {
             crate::say("ratnes: failed to re-parse ROM during power cycle\n");
             return false;
         }
     };
+    rom.header.region = region;
     *nes = match Nes::power_on(rom, power_on) {
         Ok(n) => n,
         Err(_) => {
