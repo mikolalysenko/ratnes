@@ -1631,3 +1631,77 @@ For affine numerators on a common interval, check both endpoints
 after moving negative terms to the opposite side. The theorem uses
 unbounded naturals. Any implementation must also check that its
 arithmetic fits and that its interval covers every possible value.
+
+### Arbitrary predictions and exact uniform repairs
+
+[`R1Repair`](../crates/lift/proofs/R1Repair.antt) takes a proposed
+correction `H` and lower and upper limits `L, U` on each vertex.
+Both limits must satisfy the same edge rule as a correction. For
+example, on a graph with nonnegative residual costs, a required
+start price `D` and zero terminal prices, use
+
+```
+L(i) = max(0, D - dist(start, i))
+U(i) = min(D, dist(i, terminals))
+A(i) = min over j of (dist(i, j) + H(j))
+```
+
+An unreachable destination has infinite distance. Compute `A`
+by a reverse shortest-path search seeded with the predictions.
+The empty path is available, so `A(i) ≤ H(i)`. Given a tolerance
+`d`, check at every vertex
+
+```
+L ≤ U       L ≤ H + d       H ≤ U + d       H ≤ A + 2*d
+```
+
+Then `clamp(A + d, L, U)` is a feasible correction within `d` of
+every prediction. For sufficiency, any `A ≤ H` obeying the edge
+rule works. If each `A(i)` comes with an attaining path, these
+tests are also necessary. A single path can therefore disprove a
+proposed tolerance. The graph must cover all transitions to give
+a game bound. An empirical graph only measures the fit of a formula.
+
+### Replacing a row during an interrupt
+
+Keep the saved clear bit separate from the effective permission to
+charge an interrupt. [`R1ArmCover`](../crates/lift/proofs/R1ArmCover.antt)
+uses `armed = seen_clear && !inside`, where `inside` identifies a
+protected handler prefix. A replacement row claiming protection
+must receive a protected state. Its effective permission can only
+decrease unless the new balance is known to be zero. For instance,
+forgetting protection while retaining a set clear bit would turn
+permission on. If Start has occurred and the vertical blank flag
+is still set, that would add a unit of credit for free.
+
+[`R1Quiet`](../crates/lift/proofs/R1Quiet.antt) tracks a lower bound
+on time to the next tick together with the absence of a pending
+NMI. The pending bit is clear on NMI entry. A positive time bound
+excludes a tick. Masking IRQ and excluding writes that enable NMI
+let the checker advance through a protected instruction when its
+elapsed-time bound is verified. A status read clears the flag.
+Rearming then requires the pending bit to be clear as well. These
+are local obligations for a proposed shorter clock representation.
+The executable checker still checks its existing event rules.
+
+### Which features can predict a price
+
+[`R1Features`](../crates/lift/proofs/R1Features.antt) gives
+complementary witnesses for a fixed graph. Link every grouped
+row to a vertex for its feature key in both directions, each link
+costing the allowed error `d`. Keep every original edge at its
+residual cost. For a requested start correction `D`, an augmented
+path from start to terminal with original cost `c` and `n` switches
+between rows of the same key forces `D ≤ c + 2*n*d`. A cheaper
+path rules out every predictor on these keys at that tolerance.
+A single switch can identify two rows a proposed formula must
+distinguish. Several switches can expose losses even if no pair
+of price intervals is disjoint.
+
+In the other direction, supply distances obeying all original
+edges and both directions of every added link. Start distance
+zero and terminal distances at least `D` suffice. Subtracting
+the distances from `D`, truncated at zero, gives a feasible
+correction on rows and a predictor on keys. This is a test of
+a specific graph and band of prices. It gives no impossibility
+claim for a finer machine model or a different base potential.
