@@ -1,0 +1,340 @@
+"""Shared formats and helpers for tools/compare (stdlib only).
+
+Implements the shared definitions for pad files (.pad), RAM traces
+(.ramtrace.gz + .ramtrace.json), ROM spec loading (.nes, ZIP:member, or
+single-.nes .zip), and default environment-variable paths.
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import zipfile
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+RAM_SIZE = 2048
+RAMTRACE_FORMAT = "ramtrace-1"
+
+# RLDUTSBA order matches the shared .pad format and crates/movie/src/lib.rt.
+PAD_CHARS = "RLDUTSBA"
+PAD_BITS = (0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01)
+
+# Default locations (all use ~ or env vars; never hardcode a home directory).
+DEFAULT_REF_MESEN = "~/.cache/ratnes/ref/mesen-2.1.1/Mesen.app/Contents/MacOS/Mesen"
+DEFAULT_REF_MAME = "mame"
+DEFAULT_GAMES_ZIPS = "~/.cache/ratnes/games/nes-zips"
+DEFAULT_GAMES_INDEX = "~/.cache/ratnes/games/index.tsv"
+DEFAULT_CORPUS = "~/.cache/ratnes/work/harness"
+
+
+def env_path(var: str, default: str) -> str:
+    return os.path.expanduser(os.environ.get(var, default))
+
+
+@dataclass(frozen=True)
+class PadFrame:
+    pad0: int
+    pad1: int
+    reset: bool = False
+
+    def format_line(self, include_pad1: bool = False) -> str:
+        s = format_pad_byte(self.pad0)
+        if include_pad1 or self.pad1:
+            s += "|" + format_pad_byte(self.pad1)
+        if self.reset:
+            s += " reset"
+        return s
+
+
+@dataclass
+class PadFile:
+    headers: Dict[str, str]
+    frames: List[PadFrame]
+
+    def has_pad1(self) -> bool:
+        return any(f.pad1 != 0 for f in self.frames)
+
+
+def parse_pad_byte(field: str, line_no: int = 0) -> int:
+    if len(field) != 8:
+        where = f"line {line_no}: " if line_no else ""
+        raise ValueError(f"{where}pad field must be 8 chars (RLDUTSBA), got {field!r}")
+    val = 0
+    for i, ch in enumerate(field):
+        if ch == PAD_CHARS[i]:
+            val |= PAD_BITS[i]
+        elif ch != ".":
+            where = f"line {line_no}: " if line_no else ""
+            raise ValueError(
+                f"{where}invalid char {ch!r} at position {i} in pad field {field!r}"
+            )
+    return val
+
+
+def format_pad_byte(val: int) -> str:
+    return "".join(
+        PAD_CHARS[i] if (val & PAD_BITS[i]) else "." for i in range(8)
+    )
+
+
+def parse_pad_text(text: str) -> PadFile:
+    headers: Dict[str, str] = {}
+    frames: List[PadFrame] = []
+    in_frames = False
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        if raw_line.startswith("#"):
+            if in_frames:
+                raise ValueError(f"line {line_no}: header comment after frame data")
+            body = raw_line[1:].strip()
+            if ":" in body:
+                key, val = body.split(":", 1)
+                headers[key.strip()] = val.strip()
+            elif body:
+                headers[body] = ""
+            continue
+        if raw_line == "":
+            # Allow trailing blank line only if no frame follows? Reject blank lines cleanly.
+            raise ValueError(f"line {line_no}: unexpected blank line in pad file")
+        in_frames = True
+        reset = False
+        body = raw_line
+        if body.endswith(" reset"):
+            reset = True
+            body = body[:-6]
+        if "|" in body:
+            parts = body.split("|")
+            if len(parts) != 2:
+                raise ValueError(f"line {line_no}: expected at most one '|' in {raw_line!r}")
+            pad0 = parse_pad_byte(parts[0], line_no)
+            pad1 = parse_pad_byte(parts[1], line_no)
+        else:
+            pad0 = parse_pad_byte(body, line_no)
+            pad1 = 0
+        frames.append(PadFrame(pad0=pad0, pad1=pad1, reset=reset))
+    return PadFile(headers=headers, frames=frames)
+
+
+def read_pad_file(path: str) -> Tuple[PadFile, str]:
+    """Read a .pad file and return (PadFile, sha1_hex_of_file_bytes)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    sha1 = hashlib.sha1(data).hexdigest()
+    text = data.decode("utf-8")
+    return parse_pad_text(text), sha1
+
+
+def write_pad_file(path: str, pad: PadFile, include_pad1: Optional[bool] = None) -> str:
+    """Write a .pad file and return its file SHA-1 hex digest."""
+    if include_pad1 is None:
+        include_pad1 = pad.has_pad1()
+    lines: List[str] = []
+    for k, v in pad.headers.items():
+        if v == "":
+            lines.append(f"# {k}")
+        else:
+            lines.append(f"# {k}: {v}")
+    for fr in pad.frames:
+        lines.append(fr.format_line(include_pad1=include_pad1))
+    data = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    return hashlib.sha1(data).hexdigest()
+
+
+def load_rom_spec(spec: str) -> Tuple[bytes, str, str]:
+    """Load a ROM from a .nes path, ZIP:member spec, or single-.nes .zip path.
+
+    Returns (rom_bytes, display_name, sha1_hex_of_file_bytes).
+    """
+    if ".zip:" in spec.lower() and not os.path.exists(spec):
+        sep = spec.lower().rfind(".zip:") + 4
+        zip_path = spec[:sep]
+        member = spec[sep + 1 :]
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            data = zf.read(member)
+        return data, member, hashlib.sha1(data).hexdigest()
+
+    if spec.lower().endswith(".zip"):
+        with zipfile.ZipFile(spec, "r") as zf:
+            nes_members = [
+                n for n in zf.namelist()
+                if n.lower().endswith(".nes") and not n.endswith("/")
+            ]
+            if len(nes_members) != 1:
+                raise ValueError(
+                    f"zip {spec!r} must contain exactly 1 .nes member, found {len(nes_members)}: {nes_members}"
+                )
+            member = nes_members[0]
+            data = zf.read(member)
+        return data, member, hashlib.sha1(data).hexdigest()
+
+    with open(spec, "rb") as f:
+        data = f.read()
+    return data, os.path.basename(spec), hashlib.sha1(data).hexdigest()
+
+
+def rom_header_region(rom_bytes: bytes) -> str:
+    """Best-effort region from iNES / NES 2.0 header bytes (ntsc, pal, dendy)."""
+    if len(rom_bytes) < 16 or rom_bytes[:4] != b"NES\x1a":
+        return "ntsc"
+    is_nes2 = (rom_bytes[7] & 0x0C) == 0x08
+    if is_nes2:
+        mode = rom_bytes[12] & 0x03
+        if mode == 1:
+            return "pal"
+        if mode == 3:
+            return "dendy"
+        return "ntsc"
+    if (rom_bytes[9] & 0x01) or (rom_bytes[10] & 0x03) == 2:
+        return "pal"
+    return "ntsc"
+
+
+def parse_ram_init(spec: str) -> Tuple[str, Optional[int]]:
+    """Parse --ram spec: 'fill:XX' or 'stripes' (also 'zero'/'ones' aliases)."""
+    low = spec.lower()
+    if low in ("zero", "zeros", "allzeros"):
+        return "fill", 0x00
+    if low in ("ones", "allones"):
+        return "fill", 0xFF
+    if low == "stripes":
+        return "stripes", None
+    if low.startswith("fill:"):
+        hx = low[5:]
+        if len(hx) != 2:
+            raise ValueError(f"invalid --ram fill byte: {spec!r}")
+        return "fill", int(hx, 16)
+    raise ValueError(f"invalid --ram spec: {spec!r} (expected fill:XX or stripes)")
+
+
+def sha1_bytes(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()
+
+
+def sha1_file(path: str) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def trace_paths(prefix_or_gz: str) -> Tuple[str, str]:
+    """Normalize a trace path prefix or .ramtrace.gz path to (gz_path, json_path)."""
+    if prefix_or_gz.endswith(".ramtrace.gz"):
+        base = prefix_or_gz[: -len(".ramtrace.gz")]
+    elif prefix_or_gz.endswith(".ramtrace.json"):
+        base = prefix_or_gz[: -len(".ramtrace.json")]
+    else:
+        base = prefix_or_gz
+    return base + ".ramtrace.gz", base + ".ramtrace.json"
+
+
+def write_ramtrace(
+    out_prefix: str,
+    raw_frames: bytes,
+    metadata: dict,
+) -> Tuple[str, str]:
+    """Write NAME.ramtrace.gz and NAME.ramtrace.json from raw N*2048 bytes."""
+    if len(raw_frames) % RAM_SIZE != 0:
+        raise ValueError(
+            f"RAM trace byte length {len(raw_frames)} is not a multiple of {RAM_SIZE}"
+        )
+    frames = len(raw_frames) // RAM_SIZE
+    gz_path, json_path = trace_paths(out_prefix)
+    parent = os.path.dirname(os.path.abspath(gz_path))
+    os.makedirs(parent, exist_ok=True)
+    with gzip.open(gz_path, "wb", compresslevel=6) as gz:
+        gz.write(raw_frames)
+    doc = {
+        "format": RAMTRACE_FORMAT,
+        "emulator": metadata["emulator"],
+        "version": metadata["version"],
+        "rom_sha1_file": metadata["rom_sha1_file"],
+        "pad_sha1": metadata["pad_sha1"],
+        "frames": frames,
+        "sample_point": metadata["sample_point"],
+        "input_offset": metadata["input_offset"],
+        "power_on": metadata["power_on"],
+        "settings": metadata["settings"],
+    }
+    for k, v in metadata.items():
+        if k not in doc:
+            doc[k] = v
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, sort_keys=True)
+        f.write("\n")
+    return gz_path, json_path
+
+
+def read_ramtrace(path: str) -> Tuple[bytes, dict]:
+    """Read (raw_bytes, metadata_dict) from a .ramtrace.gz or prefix."""
+    gz_path, json_path = trace_paths(path)
+    with gzip.open(gz_path, "rb") as gz:
+        raw = gz.read()
+    if len(raw) % RAM_SIZE != 0:
+        raise ValueError(
+            f"{gz_path}: length {len(raw)} is not a multiple of {RAM_SIZE}"
+        )
+    meta: dict = {}
+    if os.path.exists(json_path):
+        with open(json_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    return raw, meta
+
+
+def fm2_to_pad(fm2_text: str, source: str = "", rom_sha1_file: str = "") -> PadFile:
+    """Convert an FCEUX FM2 text movie to a PadFile (dropping frame 0 per spec).
+
+    Per shared definitions: FM2 frame k is ratnes frame k-1, so the first FM2
+    input line (the power-on lead frame) is dropped.
+    """
+    region = "ntsc"
+    saw_pal = False
+    saw_dendy = False
+    frames: List[PadFrame] = []
+    dropped = False
+    for line_no, line in enumerate(fm2_text.splitlines(), start=1):
+        if line == "":
+            continue
+        if line.startswith("|"):
+            parts = line.split("|")
+            if len(parts) != 6 or parts[0] != "" or parts[5] != "":
+                raise ValueError(f"FM2 line {line_no}: bad input line {line!r}")
+            cmd = int(parts[1])
+            p0_s = parts[2].replace(" ", ".")
+            p1_s = parts[3].replace(" ", ".") if parts[3] else "........"
+            pad0 = parse_pad_byte(p0_s, line_no)
+            pad1 = parse_pad_byte(p1_s, line_no)
+            reset = bool(cmd & 0x01)
+            if not dropped:
+                dropped = True
+                if pad0 != 0 or pad1 != 0:
+                    raise ValueError(
+                        f"FM2 line {line_no}: first frame has buttons pressed"
+                    )
+                continue
+            frames.append(PadFrame(pad0=pad0, pad1=pad1, reset=reset))
+        else:
+            if line.startswith("palFlag "):
+                saw_pal = line.split(" ", 1)[1].strip() == "1"
+            elif line.startswith("dendy "):
+                saw_dendy = line.split(" ", 1)[1].strip() == "1"
+    if saw_dendy:
+        region = "dendy"
+    elif saw_pal:
+        region = "pal"
+    headers: Dict[str, str] = {}
+    if rom_sha1_file:
+        headers["rom_sha1_file"] = rom_sha1_file
+    if source:
+        headers["source"] = source
+    headers["region"] = region
+    headers["frames"] = str(len(frames))
+    return PadFile(headers=headers, frames=frames)

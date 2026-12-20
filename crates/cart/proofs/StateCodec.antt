@@ -1,0 +1,286 @@
+-- Round-trip and key-injectivity theorems for the cartridge savestate codec.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.crate.proofs.Codec use
+    bind-encode-bool, bind-encode-u32, bind-encode-u8, decode-bind-ok, decode-encode-u32,
+    decode-encode-u8, head-eq-of-append
+from Rattle.cart.specs.Codec use decode_bind, encode_bool, encode_u32, encode_u8
+from Rattle.cart.specs.StateCodec use
+    AxromValid, BoardValid, CartMutableValid, Mmc1Valid, Mmc3Valid, board_tag, cart_get_u32,
+    decode_axrom, decode_board, decode_board_raw, decode_cart_body, decode_cnrom,
+    decode_fixed_bytes, decode_mmc1, decode_mmc3, decode_ram, decode_revision, decode_uxrom,
+    encode_axrom, encode_board, encode_cart, encode_cnrom, encode_key, encode_mmc1, encode_mmc3,
+    encode_ram, encode_revision, encode_uxrom, same_board
+from Rattle.cart.types use
+    Alt, Axrom, Board, Cart, Cnrom, InvalidBool, LengthMismatch, Mmc1, Mmc3, Nrom, Rom, SharpB,
+    Uxrom, board-axrom-Axrom, board-cnrom-Cnrom, board-mmc1-Mmc1, board-mmc3-Mmc3,
+    board-mmc3-Mmc3Revision, board-uxrom-Uxrom, state-CartStateError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use drop, drop-append_of_le, length, take, take-append_of_le, take-length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, append-nil, append_assoc, ◌++◌, ◌∷◌, []
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Reusable list/RAM helpers ----
+
+drop-length-nil : (l : List ℕ) → drop (length l) l ≡ []
+drop-length-nil [] = refl
+drop-length-nil (_ ∷ l') = drop-length-nil l'
+
+pub decode-fixed-bytes-append :
+  (n : ℕ) (xs rest : List ℕ) →
+  length xs ≡ n →
+  decode_fixed_bytes n (xs ++ rest) ≡ Ok (xs, rest)
+decode-fixed-bytes-append n xs rest hlen =
+  let hle : n ≤ length xs = omega hlen in
+  let ht : take n (xs ++ rest) ≡ xs =
+    take-append_of_le n xs rest hle
+    ∙ ap (λ m. take m xs) (sym hlen)
+    ∙ take-length xs in
+  let hd : drop n (xs ++ rest) ≡ rest =
+    drop-append_of_le n xs rest hle
+    ∙ ap (λ ys. ys ++ rest) (ap (λ m. drop m xs) (sym hlen) ∙ drop-length-nil xs) in
+  grind (native.List.lengths, hlen, ht, hd)
+
+pub bind-encode-fixed-bytes :
+  {B : Type 0} (n : ℕ)
+  (k : List ℕ → List ℕ → Result (B × List ℕ) state-CartStateError)
+  (xs rest : List ℕ) →
+  length xs ≡ n →
+  decode_bind (decode_fixed_bytes n) k (xs ++ rest) ≡ k xs rest
+bind-encode-fixed-bytes n k xs rest hlen =
+  decode-bind-ok (decode_fixed_bytes n) k (xs ++ rest) rest xs
+    (decode-fixed-bytes-append n xs rest hlen)
+
+pub decode-encode-ram :
+  (ram rest : List ℕ) →
+  length ram < 2 ^ 32 →
+  decode_ram (length ram) (encode_ram ram ++ rest) ≡ Ok (ram, rest)
+decode-encode-ram ram rest hlt =
+  let hmod : length ram % (2 ^ 32) ≡ length ram = mod-eq_of_lt hlt in
+  let h_eq : encode_ram ram ++ rest ≡ encode_u32 (length ram) ++ (ram ++ rest) =
+    ap (λ n. encode_u32 n ++ ram ++ rest) hmod ∙ append_assoc (encode_u32 (length ram)) ram rest in
+  ap (decode_ram (length ram)) h_eq
+  ∙ bind-encode-u32 state-CartStateError.Truncated
+      (λ saved_len r. cond (not (eqb saved_len (length ram))) (Err LengthMismatch) (decode_fixed_bytes (length ram) r))
+      (length ram) (ram ++ rest) hlt
+  ∙ grind (decode-fixed-bytes-append (length ram) ram rest refl)
+
+pub bind-encode-ram :
+  {B : Type 0} (k : List ℕ → List ℕ → Result (B × List ℕ) state-CartStateError)
+  (ram rest : List ℕ) →
+  length ram < 2 ^ 32 →
+  decode_bind (decode_ram (length ram)) k (encode_ram ram ++ rest) ≡ k ram rest
+bind-encode-ram k ram rest hlt =
+  decode-bind-ok (decode_ram (length ram)) k (encode_ram ram ++ rest) rest ram
+    (decode-encode-ram ram rest hlt)
+
+-- ---- Revision codec ----
+
+pub decode-encode-revision :
+  (r : board-mmc3-Mmc3Revision) (rest : List ℕ) →
+  decode_revision (encode_revision r ++ rest) ≡ Ok (r, rest)
+decode-encode-revision SharpB _ = refl
+decode-encode-revision Alt _ = refl
+
+pub bind-encode-revision :
+  {B : Type 0} (k : board-mmc3-Mmc3Revision → List ℕ → Result (B × List ℕ) state-CartStateError)
+  (r : board-mmc3-Mmc3Revision) (rest : List ℕ) →
+  decode_bind decode_revision k (encode_revision r ++ rest) ≡ k r rest
+bind-encode-revision k SharpB rest = refl
+bind-encode-revision k Alt rest = refl
+
+-- ---- Per-board round-trip lemmas ----
+
+pub decode-encode-mmc1 :
+  (b : board-mmc1-Mmc1) (rest : List ℕ) →
+  Mmc1Valid b →
+  decode_mmc1 (encode_mmc1 b ++ rest) ≡ Ok (b, rest)
+decode-encode-mmc1 b rest (hs, hc, hctl, hc0, hc1, hp, hw) =
+  simp (append_assoc, bind-encode-u8 state-CartStateError.Truncated)
+    (grind only (hs, hc, hctl, hc0, hc1, hp, hw))
+
+pub decode-encode-uxrom :
+  (b : board-uxrom-Uxrom) (rest : List ℕ) →
+  decode_uxrom (encode_uxrom b ++ rest) ≡ Ok (b, rest)
+decode-encode-uxrom b rest =
+  simp (append_assoc, bind-encode-u8 state-CartStateError.Truncated, bind-encode-bool state-CartStateError.Truncated InvalidBool) refl
+
+pub decode-encode-cnrom :
+  (b : board-cnrom-Cnrom) (rest : List ℕ) →
+  decode_cnrom (encode_cnrom b ++ rest) ≡ Ok (b, rest)
+decode-encode-cnrom b rest =
+  simp (append_assoc, bind-encode-u8 state-CartStateError.Truncated, bind-encode-bool state-CartStateError.Truncated InvalidBool) refl
+
+pub decode-encode-mmc3 :
+  (b : board-mmc3-Mmc3) (rest : List ℕ) →
+  Mmc3Valid b →
+  decode_mmc3 (encode_mmc3 b ++ rest) ≡ Ok (b, rest)
+decode-encode-mmc3 b rest (hregs, ha12) =
+  simp (append_assoc,
+        bind-encode-u8 state-CartStateError.Truncated,
+        bind-encode-fixed-bytes 8 _ b.regs _ hregs,
+        bind-encode-bool state-CartStateError.Truncated InvalidBool,
+        bind-encode-revision _ b.revision _)
+    (grind only (ha12))
+
+pub decode-encode-axrom :
+  (b : board-axrom-Axrom) (rest : List ℕ) →
+  AxromValid b →
+  decode_axrom (encode_axrom b ++ rest) ≡ Ok (b, rest)
+decode-encode-axrom b rest hprg =
+  simp (append_assoc, bind-encode-u8 state-CartStateError.Truncated, bind-encode-bool state-CartStateError.Truncated InvalidBool)
+    (grind only (hprg))
+
+pub decode-encode-board-raw :
+  (b : Board) (rest : List ℕ) →
+  BoardValid b →
+  decode_board_raw (encode_board b ++ rest) ≡ Ok (b, rest)
+decode-encode-board-raw Nrom rest _ = refl
+decode-encode-board-raw (Mmc1 b) rest hb =
+  decode-bind-ok decode_mmc1 (λ b' r. Ok (Mmc1 b', r)) (encode_mmc1 b ++ rest) rest b (decode-encode-mmc1 b rest hb)
+decode-encode-board-raw (Uxrom b) rest _ =
+  decode-bind-ok decode_uxrom (λ b' r. Ok (Uxrom b', r)) (encode_uxrom b ++ rest) rest b (decode-encode-uxrom b rest)
+decode-encode-board-raw (Cnrom b) rest _ =
+  decode-bind-ok decode_cnrom (λ b' r. Ok (Cnrom b', r)) (encode_cnrom b ++ rest) rest b (decode-encode-cnrom b rest)
+decode-encode-board-raw (Mmc3 b) rest hb =
+  decode-bind-ok decode_mmc3 (λ b' r. Ok (Mmc3 b', r)) (encode_mmc3 b ++ rest) rest b (decode-encode-mmc3 b rest hb)
+decode-encode-board-raw (Axrom b) rest hb =
+  decode-bind-ok decode_axrom (λ b' r. Ok (Axrom b', r)) (encode_axrom b ++ rest) rest b (decode-encode-axrom b rest hb)
+
+same-board-refl : (b : Board) → same_board b b ≡ true
+same-board-refl Nrom = refl
+same-board-refl (Mmc1 _) = refl
+same-board-refl (Uxrom _) = refl
+same-board-refl (Cnrom _) = refl
+same-board-refl (Mmc3 _) = refl
+same-board-refl (Axrom _) = refl
+
+pub decode-encode-board :
+  (b : Board) (rest : List ℕ) →
+  BoardValid b →
+  decode_board b (encode_board b ++ rest) ≡ Ok (b, rest)
+decode-encode-board b rest hb =
+  decode-bind-ok decode_board_raw _ (encode_board b ++ rest) rest b (decode-encode-board-raw b rest hb)
+  ∙ grind only (same-board-refl b)
+
+pub bind-encode-board :
+  {B : Type 0} (expected : Board)
+  (k : Board → List ℕ → Result (B × List ℕ) state-CartStateError)
+  (b : Board) (rest : List ℕ) →
+  same_board expected b ≡ true →
+  BoardValid b →
+  decode_bind (decode_board expected) k (encode_board b ++ rest) ≡ k b rest
+bind-encode-board expected k b rest hsame hb =
+  decode-bind-ok (decode_board expected) k (encode_board b ++ rest) rest b
+    (decode-bind-ok decode_board_raw _ (encode_board b ++ rest) rest b (decode-encode-board-raw b rest hb)
+     ∙ grind only (hsame))
+
+-- ---- Whole-cartridge round-trip theorems ----
+
+abbrev cart_tail : Cart → List ℕ → List ℕ
+cart_tail c rest = encode_ram c.prg_ram ++ (encode_ram c.chr_ram ++ (encode_ram c.vram ++ rest))
+
+encode-cart-cons : (c : Cart) (rest : List ℕ) → encode_cart c ++ rest ≡ encode_board c.board ++ cart_tail c rest
+encode-cart-cons _ _ = simp (append_assoc) refl
+
+pub decode-encode-cart :
+  (t_rom : Rom) (t_board : Board) (c : Cart) (rest : List ℕ) →
+  same_board t_board c.board ≡ true →
+  CartMutableValid c →
+  decode_cart_body t_rom t_board (length c.prg_ram) (length c.chr_ram) (length c.vram)
+    (encode_cart c ++ rest)
+  ≡ Ok (record c { rom = t_rom }, rest)
+decode-encode-cart t_rom t_board c rest hsame (hb, hp, hc, hv) =
+  let e_v = encode_ram c.vram ++ rest in
+  let e_c = encode_ram c.chr_ram ++ e_v in
+  let e_p = encode_ram c.prg_ram ++ e_c in
+  ap (decode_cart_body t_rom t_board (length c.prg_ram) (length c.chr_ram) (length c.vram))
+     (encode-cart-cons c rest)
+  ∙ bind-encode-board t_board _ c.board e_p hsame hb
+  ∙ bind-encode-ram _ c.prg_ram e_c hp
+  ∙ bind-encode-ram _ c.chr_ram e_v hc
+  ∙ bind-encode-ram _ c.vram rest hv
+
+pub decode-encode-cart-same-rom :
+  (c : Cart) →
+  CartMutableValid c →
+  decode_cart_body c.rom c.board (length c.prg_ram) (length c.chr_ram) (length c.vram)
+    (encode_cart c)
+  ≡ Ok (c, [])
+decode-encode-cart-same-rom c hv =
+  ap (decode_cart_body c.rom c.board (length c.prg_ram) (length c.chr_ram) (length c.vram))
+     (sym (append-nil (encode_cart c)))
+  ∙ decode-encode-cart c.rom c.board c [] (same-board-refl c.board) hv
+
+-- ---- Prefix injectivity and key injectivity ----
+
+pub encode-board-prefix-inj :
+  (a b : Board) (ra rb : List ℕ) →
+  BoardValid a → BoardValid b →
+  encode_board a ++ ra ≡ encode_board b ++ rb →
+  (a ≡ b) × (ra ≡ rb)
+encode-board-prefix-inj a b ra rb ha hb eq =
+  let dec_eq : Ok (a, ra) ≡ Ok (b, rb) =
+    sym (decode-encode-board-raw a ra ha)
+    ∙ ap decode_board_raw eq
+    ∙ decode-encode-board-raw b rb hb in
+  (grind only (dec_eq), grind only (dec_eq))
+
+pub encode-ram-prefix-inj :
+  (a b ra rb : List ℕ) →
+  length a < 2 ^ 32 → length b < 2 ^ 32 →
+  encode_ram a ++ ra ≡ encode_ram b ++ rb →
+  (a ≡ b) × (ra ≡ rb)
+encode-ram-prefix-inj a b ra rb ha hb eq =
+  let eq_a : encode_ram a ++ ra ≡ encode_u32 (length a) ++ (a ++ ra) =
+    ap (λ n. encode_u32 n ++ a ++ ra) (mod-eq_of_lt ha)
+    ∙ append_assoc (encode_u32 (length a)) a ra in
+  let eq_b : encode_ram b ++ rb ≡ encode_u32 (length b) ++ (b ++ rb) =
+    ap (λ n. encode_u32 n ++ b ++ rb) (mod-eq_of_lt hb)
+    ∙ append_assoc (encode_u32 (length b)) b rb in
+  let len_eq_res : Ok (length a, a ++ ra) ≡ Ok (length b, b ++ rb) =
+    sym (decode-encode-u32 state-CartStateError.Truncated (length a) (a ++ ra) ha)
+    ∙ ap cart_get_u32 (sym eq_a ∙ eq ∙ eq_b)
+    ∙ decode-encode-u32 state-CartStateError.Truncated (length b) (b ++ rb) hb in
+  let len_eq : length a ≡ length b = grind only (len_eq_res) in
+  let dec_eq : Ok (a, ra) ≡ Ok (b, rb) =
+    sym (decode-encode-ram a ra ha)
+    ∙ ap (decode_ram (length a)) eq
+    ∙ ap (λ n. decode_ram n (encode_ram b ++ rb)) len_eq
+    ∙ decode-encode-ram b rb hb in
+  (grind only (dec_eq), grind only (dec_eq))
+
+-- `encode_key` is identical to `encode_cart` and omits only the immutable `rom`.
+-- Equal keys imply identical mutable state (`board`, `prg_ram`, `chr_ram`, `vram`).
+pub key-injective-mutable :
+  (a b : Cart) →
+  CartMutableValid a → CartMutableValid b →
+  encode_key a ≡ encode_key b →
+  (a.board ≡ b.board) × (a.prg_ram ≡ b.prg_ram) × (a.chr_ram ≡ b.chr_ram) × (a.vram ≡ b.vram)
+key-injective-mutable a b (hba, hpa, hca, hva) (hbb, hpb, hcb, hvb) eq =
+  let e_v_a = encode_ram a.vram ++ [] in
+  let e_v_b = encode_ram b.vram ++ [] in
+  let e_c_a = encode_ram a.chr_ram ++ e_v_a in
+  let e_c_b = encode_ram b.chr_ram ++ e_v_b in
+  let norm_eq : encode_board a.board ++ cart_tail a [] ≡ encode_board b.board ++ cart_tail b [] =
+    sym (encode-cart-cons a [])
+    ∙ ap (λ xs. xs ++ []) eq
+    ∙ encode-cart-cons b [] in
+  let (board_eq, tail1) = encode-board-prefix-inj a.board b.board (cart_tail a []) (cart_tail b []) hba hbb norm_eq in
+  let (prg_eq, tail2) = encode-ram-prefix-inj a.prg_ram b.prg_ram e_c_a e_c_b hpa hpb tail1 in
+  let (chr_eq, tail3) = encode-ram-prefix-inj a.chr_ram b.chr_ram e_v_a e_v_b hca hcb tail2 in
+  let (vram_eq, _) = encode-ram-prefix-inj a.vram b.vram [] [] hva hvb tail3 in
+  (board_eq, prg_eq, chr_eq, vram_eq)
+
+pub key-injective-same-rom :
+  (a b : Cart) →
+  CartMutableValid a → CartMutableValid b →
+  a.rom ≡ b.rom →
+  encode_key a ≡ encode_key b →
+  a ≡ b
+key-injective-same-rom a b ha hb hrom eq =
+  let (hbd, hprg, hchr, hvram) = key-injective-mutable a b ha hb eq in
+  grind only (hrom, hbd, hprg, hchr, hvram)

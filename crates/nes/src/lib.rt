@@ -213,6 +213,7 @@ impl Nes {
     /// the same stretch of the master clock. This is the step function.
     pub fn cycle(&mut self, input: Input, out: &mut Output)
         ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }
+        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }
         ensures master_advances { self.new.counters.master ≡ (self.old.counters.master + specs.cpu_div self.old.region) % 2 ^ 64 }
         ensures cycles_advances { self.new.counters.cycles ≡ (self.old.counters.cycles + 1) % 2 ^ 64 }
         ensures wait_step {
@@ -239,11 +240,19 @@ impl Nes {
             _ => false,
         };
         let at = if is_write { timing.write_at } else { timing.read_at };
+        let status_read = is_ppu_status_read(owner, pins.write, pins.addr);
         self.run_ppu(at, out);
-        let data = self.perform_bus_access(owner, pins.addr, pins.data, input);
+        let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input);
         // The CPU samples the lines that the PPU and the cartridge drive
         // before the cycle's last master clocks: see `Timing::lines_at`.
         self.run_ppu(timing.lines_at, out);
+        // On a $2002 read, the 2C02 latches VBL when M2 rises (`read_at`),
+        // while sprite 0 hit and sprite overflow are unlatched and reflect
+        // their state as M2 falls late in the cycle (`lines_at`).
+        // https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+        if status_read {
+            data = self.refresh_status_sprites(owner, data);
+        }
         let nmi = self.ppu.nmi();
         let cart_irq = self.cart.irq();
         self.run_ppu(timing.cpu_div, out);
@@ -314,7 +323,9 @@ impl Nes {
     }
 
     /// Cycles until the next frame begins. Derived, never primitive.
-    pub fn run_frame(&mut self, input: Input, out: &mut Output) {
+    pub fn run_frame(&mut self, input: Input, out: &mut Output)
+        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }
+    {
         let frame = self.frames();
         while self.frames() == frame {
             self.cycle(input, out);
@@ -332,6 +343,11 @@ impl Nes {
         ensures keeps_counters {
             (self.new.counters.master ≡ self.old.counters.master)
             × (self.new.counters.cycles ≡ self.old.counters.cycles)
+        }
+        ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }
+        ensures counters_delta {
+            (self.new.counters.frames ≡ (self.old.counters.frames + (self.new.ppu.frame + 2 ^ 64 - self.old.ppu.frame) % 2 ^ 64) % 2 ^ 64)
+            × (self.new.counters.vblanks ≡ (self.old.counters.vblanks + (self.new.ppu.vblanks + 2 ^ 64 - self.old.ppu.vblanks) % 2 ^ 64) % 2 ^ 64)
         }
         ensures past_until { until < self.new.clock.ppu_wait }
         ensures wait_mono { self.old.clock.ppu_wait ≤ self.new.clock.ppu_wait }
@@ -367,6 +383,41 @@ impl Nes {
             self.counters.vblanks.wrapping_add(self.ppu.vblanks.wrapping_sub(vblanks_before));
     }
 
+    /// Re-samples unlatched sprite 0 hit and sprite overflow flags at M2
+    /// falling edge (end of cycle) for a $2002 read started at `read_at`.
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+    fn refresh_status_sprites(&mut self, owner: BusOwner, data: u8) -> u8
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+        }
+    {
+        let mut spr_bits = 0u8;
+        if self.ppu.sprite0_hit { spr_bits |= 0x40; }
+        if self.ppu.sprite_overflow { spr_bits |= 0x20; }
+        let updated = (data & !0x60) | spr_bits;
+        self.bus = (self.bus & !0x60) | spr_bits;
+        self.ppu.io_latch = (self.ppu.io_latch & !0x60) | spr_bits;
+        self.ppu.latch_age[5] = 0;
+        self.ppu.latch_age[6] = 0;
+        match owner {
+            BusOwner::Cpu => {
+                self.internal_bus = (self.internal_bus & !0x60) | spr_bits;
+            }
+            BusOwner::OamRead(_) => {
+                self.dma.oam_latch = (self.dma.oam_latch & !0x60) | spr_bits;
+            }
+            _ => {}
+        }
+        updated
+    }
+
     /// Performs the single bus access chosen by the DMA unit for this cycle.
     /// https://www.nesdev.org/wiki/DMA
     fn perform_bus_access(
@@ -384,6 +435,7 @@ impl Nes {
             × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
             × (self.new.ppu.dot ≡ self.old.ppu.dot)
             × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
         }
     {
         let mut new_oe = 0u8;
@@ -444,7 +496,11 @@ impl Nes {
             × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
             × (self.new.ppu.dot ≡ self.old.ppu.dot)
             × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
         }
+        ensures map_ram { (addr < 8192) → ((result ≡ specs.read_ram_val self.old addr) × (self.new ≡ self.old)) }
+        ensures map_open_bus { (16384 ≤ addr) × (addr < 16416) → ((result ≡ self.old.bus) × (self.new ≡ self.old)) }
+        ensures map_cart { (16416 ≤ addr) → ((result ≡ specs.read_cart_val self.old addr) × (self.new ≡ self.old)) }
     {
         if addr < 0x2000 {
             self.ram[ram_index(addr)]
@@ -473,7 +529,17 @@ impl Nes {
             × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
             × (self.new.ppu.dot ≡ self.old.ppu.dot)
             × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
         }
+        ensures map_ram { (addr < 8192) → ((result.0 ≡ specs.read_ram_val self.old addr) × (result.1 ≡ 0) × (self.new ≡ specs.read_ram_nes self.old addr)) }
+        ensures map_4015 { (addr ≡ 16405) → ((result.0 ≡ specs.read_4015_val self.old) × (result.1 ≡ 0) × (self.new ≡ specs.read_4015_nes self.old)) }
+        ensures map_4016 { (addr ≡ 16406) → ((result.0 ≡ specs.read_joy_val self.old 0 input.pads) × (result.1 ≡ 1) × (self.new ≡ specs.read_joy_nes self.old 0 input.pads)) }
+        ensures map_4017 { (addr ≡ 16407) → ((result.0 ≡ specs.read_joy_val self.old 1 input.pads) × (result.1 ≡ 2) × (self.new ≡ specs.read_joy_nes self.old 1 input.pads)) }
+        ensures map_open_bus {
+            (16384 ≤ addr) × (addr < 16416) × (¬ (addr ≡ 16405)) × (¬ (addr ≡ 16406)) × (¬ (addr ≡ 16407))
+            → ((result.0 ≡ self.old.bus) × (result.1 ≡ 0) × (self.new ≡ self.old))
+        }
+        ensures map_cart { (16416 ≤ addr) → ((result.0 ≡ specs.read_cart_val self.old addr) × (result.1 ≡ 0) × (self.new ≡ specs.read_cart_nes self.old addr)) }
     {
         if addr == 0x4015 {
             // $4015 is internal to the 2A03 and never drives the external bus;
@@ -515,6 +581,7 @@ impl Nes {
             × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
             × (self.new.ppu.dot ≡ self.old.ppu.dot)
             × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
         }
     {
         let ext = self.read_external(dma_addr);
@@ -560,7 +627,15 @@ impl Nes {
             × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
             × (self.new.ppu.dot ≡ self.old.ppu.dot)
             × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
         }
+        ensures map_ram { (addr < 8192) → (self.new ≡ specs.write_ram_nes self.old addr «data») }
+        ensures map_oam_dma { (addr ≡ 16404) → (self.new ≡ specs.write_oam_dma_nes self.old «data») }
+        ensures map_4016 { (addr ≡ 16406) → (self.new ≡ specs.write_4016_nes self.old «data») }
+        ensures map_4015 { (addr ≡ 16405) → (self.new ≡ specs.write_4015_nes self.old «data») }
+        ensures map_apu { (16384 ≤ addr) × (addr < 16408) × (¬ (addr ≡ 16404)) × (¬ (addr ≡ 16405)) × (¬ (addr ≡ 16406)) → (self.new ≡ specs.write_apu_nes self.old addr «data») }
+        ensures map_open_bus { (16408 ≤ addr) × (addr < 16416) → (self.new ≡ specs.write_open_bus_nes self.old «data») }
+        ensures map_cart { (16416 ≤ addr) → (self.new ≡ specs.write_cart_nes self.old addr «data») }
     {
         self.bus = data;
         self.internal_bus = data;
@@ -594,4 +669,20 @@ impl Nes {
             self.cart.cpu_write(addr, data);
         }
     }
+}
+
+fn is_ppu_status_read(owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool {
+    let addr = match owner {
+        BusOwner::Cpu => {
+            if cpu_write {
+                return false;
+            }
+            cpu_addr
+        }
+        BusOwner::HaltRepeat => cpu_addr,
+        BusOwner::OamRead(a) => a,
+        BusOwner::DmcRead(a) => a,
+        BusOwner::OamWrite(_) => return false,
+    };
+    addr >= 0x2000 && addr < 0x4000 && (addr & 7) == 2
 }

@@ -19,7 +19,7 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 - [ ] Every behaviour of the machine that the game exercises during that run is pinned by a
       hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: what is
       left is the exact timing of `$2002`'s flags and four constants marked `UNPINNED`.
-- [ ] AccuracyCoin passes whole: 139 of 147 today (#18).
+- [ ] AccuracyCoin passes whole: 146 of 147 today; Implicit DMA Abort is left (#18).
 - [ ] No constant on the game's path is marked `UNPINNED`.
 - [x] Movies record and replay; a run's time is exact, from the master clock.
 - [x] The time between two events (first Start press, the axe in 8-4) is a command:
@@ -59,7 +59,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 69 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 93 | 0 |
 | `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 81 | 0 |
-| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 70 | 0 |
+| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 74 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 30 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
@@ -72,10 +72,11 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 
 | Crate | Specified and proved | Not yet |
 |---|---|---|
-| `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit | The savestate codec (in progress) |
-| `crates/cart` | 54 of 69 functions: every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers ([semantics-cart.md](semantics-cart.md)) | The savestate codec |
-| `crates/cpu` | In progress | |
-| `crates/ppu`, `crates/nes` | Not started | |
+| `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding; the loader's ranges as invariants of every reachable state | |
+| `crates/cart` | Every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers; `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | `Cart::new` (which board a header selects); the codec theorems assume each RAM is under 2^32 bytes |
+| `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
+| `crates/nes` | The clock (divider table, dots per CPU cycle, the access instants), the controller ports, the DMA unit (all 18 methods), and the memory map for RAM, open bus, the cartridge, the APU's registers, the ports and `$4014` ([semantics-nes.md](semantics-nes.md)) | `cycle` as a whole: it needs the CPU's cycle model and the PPU's specification first; the PPU's registers are a parameter of the memory map |
+| `crates/ppu` | Not started | |
 
 The first theorem stated against a specification
 ([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the
@@ -103,6 +104,12 @@ Some other functional facts are proved as well:
 | `Ppu::tick` | Each dot either raises the count of vertical blanks by one or brings the next one closer, by a distance defined in [`crates/ppu/specs`](../crates/ppu/specs/Lib.antt) that is always less than a frame. The proof that `run_frame` returns rests on it |
 | `Nes::cycle` | The master clock advances by exactly the region's CPU divider and the cycle count by one; each cycle either starts a new vertical blank or does not move away from it |
 | `Nes::run_frame` | It returns: its loop's measure is the distance to the next vertical blank |
+| `Nes::cycle`, `Nes::run_frame` | The cartridge's ROM bytes are unchanged: a game cannot rewrite itself |
+| The memory map | A write below `$2000` changes the one byte of RAM at the address modulo 2048, and the bus latch, and no other byte of RAM; a read there returns that byte ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
+| The codecs of the APU and the cartridge | Decoding what `save` wrote gives back the same state; two states with equal keys are equal, for a cartridge given the same ROM ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt), [`crates/cart/proofs/StateCodec.antt`](../crates/cart/proofs/StateCodec.antt)). For the APU this holds of every state the program can reach, with no hypothesis; for the cartridge it assumes each RAM is under 2^32 bytes |
+| The clock | NTSC and Dendy run exactly three PPU dots per CPU cycle in steady state, PAL sixteen every five cycles; the power-on alignment shifts every dot by a constant ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
+| The controller ports | The buttons reach the machine only through reads of `$4016` and `$4017`: every other read and every write gives the same result whatever is held |
+| OAM DMA | With no DMC DMA in the way, it takes 513 or 514 cycles and copies the 256 bytes of the page written to `$4014`, in order |
 | NROM cartridges | No sequence of CPU or PPU accesses changes the board, the ROM, or what a later read of PRG or CHR ROM returns ([`crates/cart/proofs/Theorems.antt`](../crates/cart/proofs/Theorems.antt)). Super Mario Bros. is one |
 | `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
@@ -131,7 +138,7 @@ except the last, which says so.
 | blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | 13 of 18: scanline timing fails in both suites (sub-test 12), and three ROMs test the other chip revision, which cannot pass together with the default one |
 | blargg `pal_apu_tests` | The APU on a PAL console | 3 of 10: the ROMs carry no region flag and run as NTSC (#13) |
 | Other ROMs that report only on screen or by sound (104 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
-| AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **139 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) and #18 lists the rest |
+| AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **146 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) and #18 lists the rest |
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
 The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)

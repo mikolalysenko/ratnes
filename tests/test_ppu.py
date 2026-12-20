@@ -423,6 +423,7 @@ class PpuRegisterTests(unittest.TestCase):
             "t 10",  # inside visible scanline 0
             "state",
             "r 7",
+            "t 6",   # finish 6-dot $2007 read state machine (which increments v)
             "state",
         )
         # Before: v has coarse X = 1, fine Y = 0.
@@ -660,11 +661,14 @@ class PpuSpriteFlagTests(unittest.TestCase):
             # Advance to scanline 11, dot 41 (just before pixel x=40 runs).
             f"t {11 * 341 + 41}",
             "state",
-            "t 1",  # runs dot 41 (pixel x=40) -> sets s0=1
+            "t 1",  # runs dot 41 (pixel x=40) -> latches sprite0_hit_pending
+            "state",
+            "t 1",  # runs dot 42 -> sprite0_hit visible (1-dot pipeline delay)
             "state",
         )
         self.assertIn("s0=0", out[0])
-        self.assertIn("s0=1", out[1])
+        self.assertIn("s0=0", out[1])
+        self.assertIn("s0=1", out[2])
 
     def test_sprite0_hit_suppressed_at_x255_and_left_edge(self):
         nt0 = [1] * 960 + [0] * 64
@@ -693,13 +697,13 @@ class PpuSpriteFlagTests(unittest.TestCase):
         self.assertIn("s0=0", out2[0])
         self.assertIn("s0=0", out2[1])
 
-        # Case 3: x=0..7 with both left enables on -> hit at x=0!
+        # Case 3: x=0..7 with both left enables on -> hit at x=0 (visible 1 dot later)!
         out3 = self.ppu.run(
             "warmup 0",
             *setup_vram_cmds(0x2000, nt0),
             *setup_oam_cmds([(10, 1, 0x00, 0)]),
             "w 1 0x1E",
-            f"t {11 * 341 + 2}",  # just ran dot 1 (x=0)
+            f"t {11 * 341 + 3}",  # ran dot 1 (x=0) and dot 2 (pipeline delay)
             "state",
         )
         self.assertIn("s0=1", out3[0])
@@ -780,9 +784,9 @@ class PpuAccuracyTests(unittest.TestCase):
             "w 6 0x00",
             "w 1 0x0A",
             "t 341",     # Scanline 1, dot 0 (rendering active)
-            "t 10",      # Scanline 1, dot 10 -> write disable at dot 10, effective after dot 14 (skips dot 16 load!)
+            "t 13",      # Scanline 1, dot 13 -> write disable at dot 13, effective after dot 14 (skips dot 16 load!)
             "w 1 0x00",
-            "t 14",      # Scanline 1, dot 24 -> write enable at dot 24, effective after dot 28
+            "t 14",      # Scanline 1, dot 27 -> write enable at dot 27, effective after dot 28
             "w 1 0x0A",
             "t 30",      # Emit past dots 29..40; shifted-in 1s from shift_pat_hi emit palette color 2 (0x30)
             "dump 1 2",
@@ -871,11 +875,11 @@ class PpuAccuracyTests(unittest.TestCase):
             "warmup 0",
             *setup_oam_cmds(oam),
             "w 1 0x18",
-            f"t {7 * 341 + 264}",  # write disable at dot 264 -> takes effect after dot 268
+            f"t {7 * 341 + 267}",  # write disable at dot 267 -> takes effect after dot 268 (2-dot delay)
             "w 1 0x00",
-            "t 18",                # dot 282 -> write enable takes effect after dot 286
+            "t 18",                # dot 285 -> write enable takes effect after dot 286
             "w 1 0x18",
-            "t 42",                # dot 324
+            "t 39",                # dot 324
             "r 4",
         )
         self.assertEqual(out_mis[0], "06")
@@ -890,8 +894,8 @@ class PpuAccuracyTests(unittest.TestCase):
             "warmup 0",
             *setup_oam_cmds(oam),
             "w 1 0x10",
-            "t 10",      # rendering becomes active after dot 5 (oam2_addr increments on dots 6, 8, 10 -> 3)
-            "w 1 0x00",  # effective after dot 15 (oam2_addr increments on dots 12, 14 -> 5)
+            "t 10",      # rendering becomes active after dot 1 (oam2_addr increments on dots 2, 4, 6, 8, 10 -> 5)
+            "w 1 0x00",  # effective after dot 11 (2-dot delay)
             "t 10",
             "oam 40",    # row 5 byte 0 before re-enable: still FF
             f"t {260 * 341}",

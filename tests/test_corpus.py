@@ -1,0 +1,291 @@
+"""Tests for the corpus movie converter (tools/compare/corpus/movies.py)."""
+import base64
+import hashlib
+import io
+import json
+import os
+import sys
+import unittest
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CORPUS_DIR = os.path.join(ROOT, "tools", "compare", "corpus")
+if CORPUS_DIR not in sys.path:
+    sys.path.insert(0, CORPUS_DIR)
+
+import movies  # noqa: E402
+
+
+def make_fm2(extra_headers=None, frames=None, rom_bytes=b"test rom body"):
+    md5_b64 = base64.b64encode(hashlib.md5(rom_bytes).digest()).decode("ascii")
+    lines = [
+        "version 3",
+        "emuVersion 22020",
+        "rerecordCount 12",
+        "palFlag 0",
+        "romFilename Example (U).nes",
+        f"romChecksum base64:{md5_b64}",
+        "guid 452DE2C3-EF43-2FA9-77AC-0677FC51543B",
+        "fourscore 0",
+        "port0 1",
+        "port1 0",
+        "port2 0",
+        "FDS 0",
+    ]
+    if extra_headers:
+        lines.extend(extra_headers)
+    if frames is None:
+        frames = [
+            "|0|........||| ",
+            "|0|R......A|||",
+            "|1|.L..T...|||",
+            "|0|RLDUTSBA|||",
+        ]
+    lines.extend(frames)
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def make_bk2(
+    headers=None,
+    logkey="LogKey:#Reset|Power|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|",
+    frames=None,
+    sync_settings=None,
+    extra_files=None,
+):
+    buf = io.BytesIO()
+    hdr = {
+        "MovieVersion": "BizHawk v2.9.1",
+        "Platform": "NES",
+        "Core": "NesHawk",
+        "GameName": "Example (USA)",
+        "SHA1": "0123456789abcdef0123456789abcdef01234567",
+    }
+    if headers:
+        hdr.update(headers)
+    if frames is None:
+        frames = [
+            "|..|........|",
+            "|..|...R...A|",
+            "|r.|U...T...|",
+            "|..|UDLRTSBA|",
+        ]
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Header.txt", "\n".join(f"{k} {v}" for k, v in hdr.items()) + "\n")
+        zf.writestr("Input Log.txt", "[Input]\n" + logkey + "\n" + "\n".join(frames) + "\n[/Input]\n")
+        if sync_settings is not None:
+            zf.writestr("SyncSettings.json", json.dumps(sync_settings))
+        if extra_files:
+            for name, content in extra_files.items():
+                zf.writestr(name, content)
+    return buf.getvalue()
+
+
+class TestFM2Converter(unittest.TestCase):
+    def test_basic_fm2_drops_first_frame_and_formats_pad(self):
+        raw = make_fm2()
+        res = movies.convert_fm2(raw, source="tasvideos:1")
+        self.assertEqual(res.format, "fm2")
+        self.assertEqual(res.region, "ntsc")
+        self.assertEqual(res.raw_frame_count, 4)
+        self.assertEqual(res.dropped_leading_frames, 1)
+        self.assertEqual(res.rom_md5, hashlib.md5(b"test rom body").hexdigest())
+        self.assertEqual(res.pad_lines, ["R......A", ".L..T... reset", "RLDUTSBA"])
+        self.assertEqual(res.soft_reset_frames, [1])
+        self.assertIn("soft_reset", res.issues)
+        self.assertTrue(res.convertible_cleanly)
+
+        pad = movies.format_pad(res, rom_sha1_file="deadbeef")
+        self.assertIn("# rom_sha1_file: deadbeef", pad)
+        self.assertIn("# source: tasvideos:1", pad)
+        self.assertIn("# region: ntsc", pad)
+        self.assertIn("# frames: 3", pad)
+        self.assertIn("# dropped_leading_frames: 1", pad)
+        self.assertTrue(pad.endswith("RLDUTSBA\n"))
+
+    def test_fm2_two_player_and_non_canonical_letters(self):
+        raw = make_fm2(
+            extra_headers=["port1 1"],
+            frames=[
+                "|0|........|........||",
+                "|0|x......z|..y...q.||",
+            ],
+        )
+        res = movies.convert_fm2(raw)
+        self.assertTrue(res.has_p2)
+        self.assertEqual(res.pad_lines, ["R......A|..D...B."])
+
+    def test_fm2_binary_input_log(self):
+        header = (
+            "version 3\nemuVersion 22020\nromFilename Bin.nes\n"
+            "fourscore 0\nport0 1\nport1 1\nport2 0\nbinary 1\n|"
+        ).encode("utf-8")
+        # Frame 0 (dropped): 0, 0, 0
+        # Frame 1: cmd=1 (soft reset), p1=R(128)|A(1)=129, p2=T(8)|B(2)=10
+        body = bytes([0, 0, 0, 1, 129, 10])
+        res = movies.convert_fm2(header + body)
+        self.assertEqual(res.pad_lines, ["R......A|....T.B. reset"])
+        self.assertEqual(res.soft_reset_frames, [0])
+
+    def test_fm2_reports_unrepresentable_features(self):
+        # Savestate + PAL + FDS + Zapper + fourscore + power cycle
+        cases = [
+            (["savestate 0x0102"], ["|0|........|||"], "starts_from_savestate"),
+            (["palFlag 1"], ["|0|........|||"], "pal"),
+            (["FDS 1"], ["|0|........|||"], "fds"),
+            (["port0 2"], ["|0|010 020 1 0 0|||"], "zapper"),
+            (["fourscore 1"], ["|0|........|........|........|........||"], "four_players"),
+            ([], ["|0|........|||", "|2|........|||"], "power_cycle"),
+            ([], ["|0|........|||", "|4|........|||"], "fds"),
+            ([], ["|0|........|||", "|16|........|||"], "vs_system"),
+        ]
+        for extra, frames, expected_issue in cases:
+            with self.subTest(issue=expected_issue):
+                res = movies.convert_fm2(make_fm2(extra_headers=extra, frames=frames))
+                self.assertIn(expected_issue, res.issues)
+                self.assertFalse(res.convertible_cleanly)
+
+    def test_fm2_respects_length_header(self):
+        raw = make_fm2(
+            extra_headers=["length 2"],
+            frames=[
+                "|0|........|||",
+                "|0|R.......|||",
+                "|0|.......A|||",
+                "|0|..D.....|||",
+            ],
+        )
+        res = movies.convert_fm2(raw)
+        self.assertEqual(res.raw_frame_count, 2)
+        self.assertEqual(res.pad_lines, ["R......."])
+
+
+class TestBK2Converter(unittest.TestCase):
+    def test_basic_bk2_maps_logkey_to_rldutsba(self):
+        raw = make_bk2()
+        res = movies.convert_bk2(raw, source="tasvideos:2")
+        self.assertEqual(res.format, "bk2")
+        self.assertEqual(res.rom_sha1, "0123456789abcdef0123456789abcdef01234567")
+        self.assertEqual(res.raw_frame_count, 4)
+        self.assertEqual(res.dropped_leading_frames, 0)
+        self.assertEqual(
+            res.pad_lines,
+            ["........", "R......A", "...UT... reset", "RLDUTSBA"],
+        )
+        self.assertEqual(res.soft_reset_frames, [2])
+        self.assertTrue(res.convertible_cleanly)
+
+    def test_bk2_two_player_and_power_cycle(self):
+        logkey = (
+            "LogKey:#Reset|Power|"
+            "#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|"
+            "#P2 Up|P2 Down|P2 Left|P2 Right|P2 Start|P2 Select|P2 B|P2 A|"
+        )
+        frames = [
+            "|..|........|........|",
+            "|.P|.......A|..L...B.|",
+        ]
+        res = movies.convert_bk2(make_bk2(logkey=logkey, frames=frames))
+        self.assertTrue(res.has_p2)
+        self.assertEqual(res.pad_lines, ["........|........", ".......A|.L....B."])
+        self.assertIn("power_cycle", res.issues)
+        self.assertEqual(res.power_cycle_frames, [1])
+        self.assertFalse(res.convertible_cleanly)
+
+    def test_bk2_corestate_detected_even_when_header_false(self):
+        raw = make_bk2(
+            headers={"StartsFromSavestate": "false"},
+            extra_files={"CoreState": b"\x00\x01\x02"},
+        )
+        res = movies.convert_bk2(raw)
+        self.assertIn("starts_from_savestate", res.issues)
+        self.assertFalse(res.convertible_cleanly)
+
+    def test_bk2_saveram_fds_pal_zapper_fourscore(self):
+        # SaveRam
+        r1 = movies.convert_bk2(make_bk2(extra_files={"SaveRam": b"\x00"}))
+        self.assertIn("starts_from_saveram", r1.issues)
+        self.assertFalse(r1.convertible_cleanly)
+        # FDS
+        r2 = movies.convert_bk2(make_bk2(headers={"Platform": "FDS"}))
+        self.assertIn("fds", r2.issues)
+        self.assertFalse(r2.convertible_cleanly)
+        # PAL via SyncSettings
+        r3 = movies.convert_bk2(make_bk2(sync_settings={"RegionOverride": "PAL"}))
+        self.assertEqual(r3.region, "pal")
+        self.assertIn("pal", r3.issues)
+        self.assertFalse(r3.convertible_cleanly)
+        # Zapper in LogKey
+        r4 = movies.convert_bk2(
+            make_bk2(
+                logkey="LogKey:#Reset|Power|#P1 Zapper X|P1 Zapper Y|P1 Fire|",
+                frames=["|..|  100,   50,1|"],
+            )
+        )
+        self.assertIn("zapper", r4.issues)
+        self.assertIn("analog_input", r4.issues)
+        self.assertFalse(r4.convertible_cleanly)
+        # Four players
+        r5 = movies.convert_bk2(
+            make_bk2(
+                logkey="LogKey:#Reset|Power|#P1 A|#P2 A|#P3 A|#P4 A|",
+                frames=["|..|.|.|.|.|"],
+            )
+        )
+        self.assertIn("four_players", r5.issues)
+        self.assertFalse(r5.convertible_cleanly)
+
+    def test_bk2_subneshawk_reset_cycle_and_empty_sync_settings(self):
+        logkey = (
+            "LogKey:#Reset Cycle|Power|Reset|"
+            "#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|"
+            "#P2 Up|P2 Down|P2 Left|P2 Right|P2 Start|P2 Select|P2 B|P2 A|"
+        )
+        frames = [
+            "|    0,..|........|........|",
+            "|    0,..|........|.......A|",
+            "|  123,.r|...R....|........|",
+        ]
+        raw = make_bk2(
+            headers={"Core": "SubNESHawk"},
+            logkey=logkey,
+            frames=frames,
+            extra_files={"SyncSettings.json": b"   "},
+        )
+        res = movies.convert_bk2(raw)
+        self.assertEqual(
+            res.pad_lines,
+            ["........|........", "........|.......A", "R.......|........ reset"],
+        )
+        self.assertIn("subframe_input", res.issues)
+        self.assertNotIn("power_cycle", res.issues)
+        self.assertNotIn("analog_input", res.issues)
+        self.assertNotIn("unparseable_sync_settings", res.issues)
+        self.assertEqual(res.soft_reset_frames, [2])
+        self.assertFalse(res.convertible_cleanly)
+
+    def test_bk2_hash_type_detection(self):
+        r_md5 = movies.convert_bk2(make_bk2(headers={"SHA1": "0123456789abcdef0123456789abcdef"}))
+        self.assertEqual(r_md5.rom_md5, "0123456789abcdef0123456789abcdef")
+        self.assertIsNone(r_md5.rom_sha1)
+        r_crc = movies.convert_bk2(make_bk2(headers={"SHA1": "deadbeef"}))
+        self.assertEqual(r_crc.rom_crc32, "deadbeef")
+
+
+class TestZipAndLegacy(unittest.TestCase):
+    def test_zip_wrapping_fm2(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("run.fm2", make_fm2())
+        res = movies.convert_bytes(buf.getvalue(), "archive.zip")
+        self.assertEqual(res.format, "fm2")
+        self.assertEqual(len(res.pad_lines), 3)
+
+    def test_legacy_formats_skipped(self):
+        for ext in (".fcm", ".fmv", ".vmv", ".bkm"):
+            with self.subTest(ext=ext):
+                with self.assertRaises(movies.UnsupportedFormatError):
+                    movies.convert_bytes(b"legacy", "old" + ext)
+
+
+if __name__ == "__main__":
+    unittest.main()
