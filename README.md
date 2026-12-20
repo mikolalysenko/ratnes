@@ -15,13 +15,15 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 **Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs with a verdict on supported boards, 192 of 193 pass (`145 / 156` on TASVideos NESAccuracyTests, `98.6%` of 147 judged), and **all 147 of 147 AccuracyCoin tests pass**; [each outcome is recorded](tests/expected) and may only improve, and [how other emulators score on the same tests](docs/comparison.md) is set beside it. All 8 *Super Mario Bros.* TASVideos publications under 60,000 frames replay with zero leads across Mesen 2.1.1, Nestopia 2.0.0 and FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)); TASVideos #1715 (`17,868` frames) matches Mesen 2.1.1 bit-for-bit across all 36,593,664 RAM bytes and takes `17,826` frames (`0:04:56.611`) from Start to the axe by [the project's clock](docs/timing.md). The program writes pictures, sound, movies, savestates and exact run times, can be [watched and played in a browser](tools/play), and can search input sequences exhaustively a few frames deep or heuristically further. Six cartridge boards are written.
 
-**Proved.** Every function of all nine machine crates (`802` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`66` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `76,966` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Proved.** Every function of all nine machine crates (`802` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + `Cart::new` + codec + NROM immutability), PPU (`63/63` machine functions + `20` theorem groups covering frame lengths, VBlank/NMI timing, warm-up lock, and ROM invariance), CPU (official ops/flags, 256-entry decode, exact bus pins for all 256 opcodes, codec, core ranges), movie `.rnm`/FM2 round-trips, console clock/DMA/ports/memory map (`66` theorems) and `cycle_sem`/`exec_sem`, exact search (`SeenTable` + full-state edge-replaying BFS checker + prefix replay), and the lifted-machine certificate checker (`crates/lift`, Theorem `R3`) are specified and proved in `76,966` lines of AnTT with zero axioms and zero `unsafe`; binding `Cpu::clock` into `Nes::cycle`, discharging Theorem `R1`'s 17 component hypotheses, and scaling `liftcheck` onto the theorem's Start clock are next. [Claims](docs/properties.md) and [optimality.md](docs/optimality.md) have the full status, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Progress & Data at a Glance
 
 ![ratnes verification and hardware accuracy dashboard](docs/media/progress-dashboard.svg)
 
-![Super Mario Bros. lower-bound gap, BFS frontier growth, key anatomy, and stage splits](docs/media/smb-lower-bound.svg)
+![ratnes formal proof architecture and verification progress](docs/media/proof-architecture.svg)
+
+![Super Mario Bros. optimality progress, potential, attack campaign, BFS frontier, and stage splits](docs/media/smb-lower-bound.svg)
 
 ### Verification & Hardware Accuracy
 
@@ -37,20 +39,20 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `281` commits (`155,376` total lines: `31,303` Rattle `.rt`, `76,966` AnTT specs & proofs, `32,894` Python tests & comparison harness, `14,213` docs):
+Built across `282` commits (`155,405` total lines: `31,303` Rattle `.rt`, `76,966` AnTT specs & proofs, `32,894` Python tests & comparison harness, `14,242` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `crates/apu` | 1,924 | 1,567 | 674 | 91 (`0`) | **100%** (65 methods + unconditional codec + 55/101 `ObsEq`) |
-| `crates/cart` | 1,822 | 2,315 | 1,619 | 74 (`0`) | **100%** (6 boards + codec + NROM immutability) |
-| `crates/cpu` | 5,085 | 4,700 | 12,569 | 85 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**; the run over several cycles with live interrupt lines in progress |
-| `crates/exact` | 1,117 | 880 | 2,769 | 65 (`0`) | Verified BFS search & certificate checker ([semantics-search.md](docs/semantics-search.md)) |
-| `crates/lift` | 4,987 | 2,406 | 9,589 | 195 (`0`) | The lifted machine L, its abstract step, and a certificate checker proved to give a lower bound in L under R1's safety check ([semantics-lift.md](docs/semantics-lift.md)) |
-| `crates/nes` | 1,987 | 5,355 | 2,166 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map; contracts on `cycle` and `run_frame`; `66` exported theorems |
+| `crates/cart` | 1,822 | 2,315 | 1,619 | 74 (`0`) | **100%** (6 boards + `Cart::new` + codec + NROM immutability) |
+| `crates/cpu` | 5,085 | 4,700 | 12,569 | 85 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**, core ranges; multi-cycle live-lines step in progress |
+| `crates/exact` | 1,117 | 880 | 2,769 | 65 (`0`) | Verified BFS search, edge-replaying checker, prefix replay & input reduction ([semantics-search.md](docs/semantics-search.md)) |
+| `crates/lift` | 4,987 | 2,406 | 9,589 | 195 (`0`) | Lifted machine **L**, bit-level abstract step (masked indexed RAM writes + straight-line runs), and **proved Theorem `R3` checker** ([semantics-lift.md](docs/semantics-lift.md)) |
+| `crates/nes` | 1,987 | 5,355 | 2,166 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map; `cycle_sem`, `exec_sem`, NROM range preservation; `66` exported theorems |
 | `crates/search` | 723 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,840 | 2,292 | 10,228 | 98 (`0`) | Total parsers (`.rnm`, FM2), **both formats' round trips proved**, SHA-256/MD5, reduced rational clock |
-| `crates/ppu` | 2,870 | 7,509 | 7,738 | 89 (`0`) | Total + VBlank distance measure (`run_frame` termination); functional spec in progress |
-| **Total (`crates/`)** | **23,355** | **27,024** | **49,939** | **802 (`0`)** | `+ 6,027` host `src/*.rt`, `1,921` `tools/*.rt`, `3` tool proof lines |
+| `crates/ppu` | 2,870 | 7,509 | 7,738 | 89 (`0`) | **63/63** machine fns specified + **20** theorem groups (VBlank/NMI/ROM/warmup; [semantics-ppu.md](docs/semantics-ppu.md)); `state.rt` codec total |
+| **Total (`crates/`)** | **23,355** | **27,024** | **49,939** | **802 (`0`)** | `+ 6,027` host `src/*.rt`, `1,921` `tools/*.rt`, `3` tool proof lines *(+ `33.6k` untrusted C measurement/attack tools in `tools/lift/`)* |
 
 ## Live Gameplay & Proof Debug Overlays
 
@@ -104,11 +106,14 @@ A selection of proved, search-established, and target statements over `ratnes`'s
 | **NROM immutability** | `∀ ops, ∀ a ≥ $8000, prg_read(run(c, ops), a) ≡ prg_read(c, a)` (SMB cannot rewrite its code) | **Proved** ([Theorems.antt](crates/cart/proofs/Theorems.antt)) |
 | **APU non-interference** | `ObsEq(a, b) ⇒ irq/dmc/$4015` identical forever (**55 of 101** sound fields invisible to CPU) | **Proved** on APU ([Observability.antt](crates/apu/proofs/Observability.antt)); console lift open |
 | **Controller & DMA isolation** | Buttons enter only via `$4016/$4017`; OAM DMA takes strictly `513/514` cycles; counters never steer | **Proved** ([Theorems.antt](crates/nes/proofs/Theorems.antt)) |
-| **Exact dedup & codecs** | `SeenTable` compares full keys; APU (unconditional), cart & CPU codecs round-trip with injective keys | **Proved** ([TableFunctional.antt](crates/search/proofs/TableFunctional.antt), `StateCodec.antt`) |
+| **PPU frame, VBlank & NMI** | NTSC `89,342`/`89,341`-dot frames; VBlank rises strictly at `(241, 1)`; NMI rise/fall & warm-up lock; ROM/board invariance | **Proved** (`63/63` machine fns, `20` theorem groups; [semantics-ppu.md](docs/semantics-ppu.md)) |
+| **Exact dedup & codecs** | `SeenTable` compares full keys; APU (unconditional), cart & CPU codecs and `.rnm`/FM2 movies round-trip | **Proved** ([TableFunctional.antt](crates/search/proofs/TableFunctional.antt), `StateCodec.antt`, `crates/movie/proofs/`) |
+| **Certificate checker (`R3`)** | `check_certificate(prg, cert) = Ok(T) ⇒ GameBoundSafe(safe_instr, L, T)` (+ `DmcSilentBound`) | **Proved on `main`** ([semantics-lift.md](docs/semantics-lift.md)); `26` steps accepted on power-on clock (dev build); `0` yet on Start clock |
+| **Lifted machine (`R1`)** | Every Reset-free NTSC console run projects to **L** (`≤` console ticks) or fails `safe_instr` | **Proved conditionally** (`17` component hypotheses + `2^64` wrap on CI branch; discharging open; [optimality.md](docs/optimality.md)) |
 | **Local lower bound (+1 px)** | From the single state after #1715's first 195 frames, no path shorter than six reaches `$006D:$0086 ≥ $0029` over `-,R,RB,RA,RBA,A,B,L` held one frame each on pad 1 with pad 2 released and Reset off. Check only the root and each frame end, requiring `$000E ≠ $0B` throughout those checks including the goal. | **Search-established**, conditional on one CPU clock function on every checker cycle. The [host supplied the root](docs/search.md#what-the-first-search-shows). |
-| **Full-run upper bound** | `∃ u_1715` from `press-any:T` (f40) to `Victory` (f17,865) in `17,826` frames (`4:56.611`) | **Replay-verified** ([docs/timing.md](docs/timing.md)) |
-| **State-key bisimulation** | `key(s₁) ≡ key(s₂) ⇒ ∀ u*, key(run(s₁, u*)) ≡ key(run(s₂, u*))` | **Target** (awaits CPU cycles + PPU spec) |
-| **Lifted `L` (`R1`) & checker (`R3`)** | Project `Nes::cycle` to instruction machine `L`; check finite abstract lower-bound certificate `h` | **Target** ([docs/optimality.md](docs/optimality.md), [docs/mario-proofs.md](docs/mario-proofs.md)) |
+| **Full-run upper bound** | `∃ u_1715` from `press-any:T` (f40) to `Victory` (f17,865) in `17,826` frames (`17,809` L-steps, `4:56.611`) | **Replay-verified** ([docs/timing.md](docs/timing.md)) |
+| **Potential & attack campaign** | `16,398`-step executable potential survives `1.0×10⁹` transitions; `3.99×10⁹` attack steps (`0` R1 safety violations, `0` faster runs, `6` console-confirmed anomalies) | **Measured (not proved)** ([lift-gap.md](docs/lift-gap.md), [lift-attack.md](docs/lift-attack.md)); earlier untrusted C checkers (`156`/`173`) withdrawn ([#32](https://github.com/mikolalysenko/ratnes/issues/32)) |
+| **State-key bisimulation** | `key(s₁) ≡ key(s₂) ⇒ ∀ u*, key(run(s₁, u*)) ≡ key(run(s₂, u*))` | **Target** (awaits binding `Cpu::clock` into `Nes::cycle`) |
 | **Global optimality (`T*`)** | `∃ u*` reaching victory in `T*` ∧ `∀ u` reaching victory, `elapsed(u) ≥ T*` | **Ultimate goal** |
 
 ## Building

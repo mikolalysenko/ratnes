@@ -36,10 +36,11 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 Verified:
 
 - [x] `cycle` is total: for every state, every cartridge and every input it returns and does
-      not panic, and `run_frame` returns (#10). All eight crates are proved total with no
+      not panic, and `run_frame` returns (#10). All nine crates are proved total with no
       exemption.
 - [ ] Equal state keys give equal futures, as a theorem and not only as a test.
-- [ ] `cycle` computes a written specification of the console (#11).
+- [ ] `cycle` computes a written specification of the console (#11). (`cycle_sem` and `exec_sem`
+      are proved up to `Cpu::clock` in `crates/nes`; binding the executable CPU step is open.)
 
 What no proof will give: that the specification matches a real console. That stays tested,
 which is why the first list is as long as the second.
@@ -64,7 +65,8 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 89 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 74 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
-| `crates/exact` | Exact breadth-first search and its certificate checker | 65 | 0 |
+| `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 65 | 0 |
+| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, and RLFT v1 certificate checker | 195 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
@@ -77,10 +79,13 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 | Crate | Specified and proved | Not yet |
 |---|---|---|
 | `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding; the loader's ranges as invariants of every reachable state | |
-| `crates/cart` | Every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers; `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | `Cart::new` (which board a header selects); the codec theorems assume each RAM is under 2^32 bytes |
-| `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes; `save`, `key` and `load` against a written encoding, with round-trip and key injectivity ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
-| `crates/nes` | The clock (divider table, dots per CPU cycle, the access instants), the controller ports, the DMA unit (all 18 methods), and the memory map for RAM, open bus, the cartridge, the APU's registers, the ports and `$4014` ([semantics-nes.md](semantics-nes.md)) | `cycle` as a whole: it needs the CPU's cycle model and the PPU's specification first; the PPU's registers are a parameter of the memory map |
-| `crates/ppu` | Not started | |
+| `crates/cart` | Every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers, `Cart::new` (board selection and ROM preservation); `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | The codec theorems assume each RAM is under 2^32 bytes |
+| `crates/cpu` | Arithmetic and flags of every official operation, proved against the code's bit tricks; decode tables for all 256 opcodes; `save`, `key` and `load` with round-trip and key injectivity; bus pins exact for all 256 opcodes; interrupt polling, vector hijacking, stalled-run grant equivalence, and core range preservation ([semantics-cpu.md](semantics-cpu.md)) | Multi-cycle execution of `Cpu::clock` while interrupt lines change; unofficial opcodes |
+| `crates/ppu` | All 63/63 non-codec machine functions (`palette`, `timing`, `background`, `sprites`, `registers`, `Ppu::tick`/reset/NMI/pixel output); 20 proved theorem groups (NTSC 89,342/89,341-dot frames, PAL/Dendy 106,392-dot frames, VBlank set only at `(241, 1)`, NMI rise/fall, warm-up lock, board & ROM invariance, pre-render-to-VBL bounds; [semantics-ppu.md](semantics-ppu.md)) | `crates/ppu/src/state.rt` (savestate codec; proved total with buffer-bounds contracts, no `ensures sem`) |
+| `crates/nes` | The clock, controller ports, DMA unit (all 18 methods), memory map; `cycle_sem`, `exec_sem`, `ok_state`, and NROM cycle range preservation; 66 exported console theorems ([semantics-nes.md](semantics-nes.md)) | Binding the executable `Cpu::clock` into `cycle_sem` (pins and next CPU step are still unconstrained there) |
+| `crates/movie` | `.rnm` and FM2 parsers and writers proved equal to written codecs, with exact `.rnm` and FM2 round-trip theorems ([semantics-movie.md](semantics-movie.md)) | SHA-256, MD5, and the time formatter are total and tested only |
+| `crates/exact` | Verified single-frame exhaustive BFS solver and full-state edge-replaying certificate checker (`6` postconditions), proved movie-prefix replay, and per-cycle input reduction ([semantics-search.md](semantics-search.md)) | `Clocked` hypothesis tying each replayed CPU step to one deterministic clock function |
+| `crates/lift` | Lifted machine **L** and proved interpreter; bit-level abstract step (including masked indexed RAM writes and straight-line run stepping); Theorem R3 proved on executable `check_certificate` (`GameBoundSafe` + `DmcSilentBound`; [semantics-lift.md](semantics-lift.md)) | Discharging Theorem R1's 17 component hypotheses (proved conditionally on branch, not yet on `main`); parser byte-to-certificate contract (`verify_certificate_bytes`) |
 
 The first theorem stated against a specification
 ([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the
