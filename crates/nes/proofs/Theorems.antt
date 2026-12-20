@@ -5,7 +5,9 @@ from Rattle.cart.types use Dendy, Ntsc, Pal
 from Rattle.nes.specs.Clock use
     clock_power_on, cycle_clock_run, dot_offsets_from, dots_in_cycle, next_wait, ppu_div,
     timing_spec
-from Rattle.nes.specs.Dma use dma_finish_oam_read, dma_start_oam, dma_step, page_bytes, run_dma_cycles
+from Rattle.nes.specs.Dma use
+    dma_advance_dmc_trigger, dma_finish_oam_read, dma_start_oam, dma_step, page_bytes,
+    run_dma_cycles
 from Rattle.nes.specs.MemoryMap use
     PpuReg, Ram, core_of, cpu_read_spec, cpu_write_spec, cycle_spec,
     decode_cpu_read, decode_cpu_write, same_except_counters
@@ -142,19 +144,41 @@ abbrev double : ℕ → ℕ
 double zero = zero
 double (suc k) = suc (suc (double k))
 
+abbrev dec_after_load : Dma → Dma
+dec_after_load d =
+  record d {
+    dmc_after_load = cond (ltb 0 d.dmc_after_load) ((d.dmc_after_load + 255) % 256) d.dmc_after_load;
+  }
+
+advance_idle :
+  (d : Dma) (is_get : Bool)
+  → d.dmc_phase ≡ DmcPhase.Idle → d.dmc_enable_delay ≡ 0 → d.dmc_disable_delay ≡ 0
+  → dma_advance_dmc_trigger d is_get ≡ dec_after_load d
+advance_idle d is_get hd hed hdd = go (ltb 0 d.dmc_after_load) refl
+  where
+    go : (b : Bool) → ltb 0 d.dmc_after_load ≡ b
+      → dma_advance_dmc_trigger d is_get
+        ≡ record d {
+            dmc_after_load = cond b ((d.dmc_after_load + 255) % 256) d.dmc_after_load;
+          }
+    go true hb = rw (hb, hd, hed, hdd) refl
+    go false hb = rw (hb, hd, hed, hdd) refl
+
 oam_step_get :
   (d : Dma) → d.oam_active ≡ true → d.oam_have_byte ≡ false
   → d.dmc_phase ≡ DmcPhase.Idle → d.dmc_enable_delay ≡ 0 → d.dmc_disable_delay ≡ 0
-  → dma_step d false true ≡ (d, BusOwner.OamRead (bit_or (d.oam_page * 256) d.oam_offset))
+  → dma_step d false true
+    ≡ (dec_after_load d, BusOwner.OamRead (bit_or (d.oam_page * 256) d.oam_offset))
 oam_step_get d ha hh hd hed hdd =
-  rw (ha, hh, hd, hed, hdd) refl
+  let hadv = advance_idle d true hd hed hdd in
+  rw (hadv, ha, hh, hd) refl
 
 oam_step_put :
   (d : Dma) (next_off : ℕ) → d.oam_active ≡ true → d.oam_have_byte ≡ true
   → d.dmc_phase ≡ DmcPhase.Idle → d.dmc_enable_delay ≡ 0 → d.dmc_disable_delay ≡ 0
   → (d.oam_offset + 1) % 256 ≡ next_off
   → dma_step d false false
-    ≡ ( record d {
+    ≡ ( record (dec_after_load d) {
           oam_have_byte = false;
           oam_offset = next_off;
           oam_active = cond (eqb next_off 0) false true;
@@ -163,14 +187,15 @@ oam_step_put :
       , BusOwner.OamWrite d.oam_latch
       )
 oam_step_put d next_off ha hh hd hed hdd hmod =
-  rw (ha, hh, hd, hed, hdd, hmod) refl
+  let hadv = advance_idle d false hd hed hdd in
+  rw (hadv, ha, hh, hd, hmod) refl
 
 step_dma_oam_read :
-  (d : Dma) (addr : ℕ) (mem : ℕ → ℕ) (m : ℕ)
-  → dma_step d false true ≡ (d, BusOwner.OamRead addr)
+  (d d_next : Dma) (addr : ℕ) (mem : ℕ → ℕ) (m : ℕ)
+  → dma_step d false true ≡ (d_next, BusOwner.OamRead addr)
   → run_dma_cycles d mem true (suc m)
-    ≡ run_dma_cycles (dma_finish_oam_read d (mem addr)) mem false m
-step_dma_oam_read d addr mem m hget =
+    ≡ run_dma_cycles (dma_finish_oam_read d_next (mem addr)) mem false m
+step_dma_oam_read d d_next addr mem m hget =
   ap (λ r.
     let step : Dma × List ℕ = elim r.1 [
       BusOwner.OamRead a ↦ (dma_finish_oam_read r.0 (mem a), [])
@@ -232,16 +257,17 @@ oam_run_pairs :
 oam_run_pairs _ _ _ zero _ _ _ hk _ _ _ _ _ _ _ _ = absurd (omega hk)
 oam_run_pairs d page offset (suc zero) mem _ hsum _ hp ho ha hpnd hh hd hed hdd =
   let hoff : offset ≡ 255 = omega hsum in
-  let hget : dma_step d false true ≡ (d, BusOwner.OamRead (bit_or (page * 256) offset)) =
+  let d_get = dec_after_load d in
+  let hget : dma_step d false true ≡ (d_get, BusOwner.OamRead (bit_or (page * 256) offset)) =
     oam_step_get d ha hh hd hed hdd
-    ∙ ap (λ p. (d, BusOwner.OamRead (bit_or (p * 256) d.oam_offset))) hp
-    ∙ ap (λ o. (d, BusOwner.OamRead (bit_or (page * 256) o))) ho in
-  let d_mid = dma_finish_oam_read d (mem (bit_or (page * 256) offset)) in
+    ∙ ap (λ p. (d_get, BusOwner.OamRead (bit_or (p * 256) d.oam_offset))) hp
+    ∙ ap (λ o. (d_get, BusOwner.OamRead (bit_or (page * 256) o))) ho in
+  let d_mid = dma_finish_oam_read d_get (mem (bit_or (page * 256) offset)) in
   let hmod : (d_mid.oam_offset + 1) % 256 ≡ 0 = ap (λ o. (o + 1) % 256) (ho ∙ hoff) in
   let hput = oam_step_put d_mid 0 ha refl hd hed hdd hmod in
   let hrun =
-    step_dma_oam_read d (bit_or (page * 256) offset) mem 1 hget
-    ∙ step_dma_oam_write d_mid (record d_mid { oam_have_byte = false; oam_offset = 0; oam_active = false; oam_pending = false }) (mem (bit_or (page * 256) offset)) mem 0 hput in
+    step_dma_oam_read d d_get (bit_or (page * 256) offset) mem 1 hget
+    ∙ step_dma_oam_write d_mid (record (dec_after_load d_mid) { oam_have_byte = false; oam_offset = 0; oam_active = false; oam_pending = false }) (mem (bit_or (page * 256) offset)) mem 0 hput in
   ( ap (λ r. r.0.oam_active) hrun
   , ap (λ r. r.0.oam_pending) hrun
   , ap (λ r. r.0.oam_offset) hrun
@@ -251,21 +277,22 @@ oam_run_pairs d page offset (suc (suc k')) mem hpage hsum _ hp ho ha hpnd hh hd 
   let hlt : offset + 1 < 256 = omega hsum in
   let hmod0 : (offset + 1) % 256 ≡ offset + 1 = mod-eq_of_lt hlt in
   let hne : eqb (offset + 1) 0 ≡ false = grind in
-  let hget : dma_step d false true ≡ (d, BusOwner.OamRead (bit_or (page * 256) offset)) =
+  let d_get = dec_after_load d in
+  let hget : dma_step d false true ≡ (d_get, BusOwner.OamRead (bit_or (page * 256) offset)) =
     oam_step_get d ha hh hd hed hdd
-    ∙ ap (λ p. (d, BusOwner.OamRead (bit_or (p * 256) d.oam_offset))) hp
-    ∙ ap (λ o. (d, BusOwner.OamRead (bit_or (page * 256) o))) ho in
-  let d_mid = dma_finish_oam_read d (mem (bit_or (page * 256) offset)) in
+    ∙ ap (λ p. (d_get, BusOwner.OamRead (bit_or (p * 256) d.oam_offset))) hp
+    ∙ ap (λ o. (d_get, BusOwner.OamRead (bit_or (page * 256) o))) ho in
+  let d_mid = dma_finish_oam_read d_get (mem (bit_or (page * 256) offset)) in
   let hmod : (d_mid.oam_offset + 1) % 256 ≡ offset + 1 = ap (λ o. (o + 1) % 256) ho ∙ hmod0 in
   let hput = oam_step_put d_mid (offset + 1) ha refl hd hed hdd hmod in
-  let d_next : Dma = record d_mid {
+  let d_next : Dma = record (dec_after_load d_mid) {
     oam_have_byte = false;
     oam_offset = offset + 1;
     oam_active = true;
     oam_pending = true;
   } in
   let hput_rhs :
-    ( record d_mid {
+    ( record (dec_after_load d_mid) {
         oam_have_byte = false;
         oam_offset = offset + 1;
         oam_active = cond (eqb (offset + 1) 0) false true;
@@ -278,7 +305,7 @@ oam_run_pairs d page offset (suc (suc k')) mem hpage hsum _ hp ho ha hpnd hh hd 
   let ih = oam_run_pairs d_next page (offset + 1) (suc k') mem
     hpage (omega hsum) omega hp refl refl refl refl hd hed hdd in
   let hstep =
-    step_dma_oam_read d (bit_or (page * 256) offset) mem (suc (double (suc k'))) hget
+    step_dma_oam_read d d_get (bit_or (page * 256) offset) mem (suc (double (suc k'))) hget
     ∙ step_dma_oam_write d_mid d_next (mem (bit_or (page * 256) offset)) mem (double (suc k')) hput' in
   ( ap (λ r. r.0.oam_active) hstep ∙ ih.0
   , ap (λ r. r.0.oam_pending) hstep ∙ ih.1
@@ -296,9 +323,10 @@ oam_step_halt :
   → d.dmc_enable_delay ≡ 0
   → d.dmc_disable_delay ≡ 0
   → dma_step (dma_start_oam d page) false odd
-    ≡ (record (dma_start_oam d page) { oam_active = true }, BusOwner.HaltRepeat)
+    ≡ (record (dec_after_load (dma_start_oam d page)) { oam_active = true }, BusOwner.HaltRepeat)
 oam_step_halt d page odd _ hd hed hdd =
-  rw (hd, hed, hdd) refl
+  let hadv = advance_idle (dma_start_oam d page) odd hd hed hdd in
+  rw (hadv, hd) refl
 
 oam_step_align :
   (d : Dma)
@@ -307,13 +335,14 @@ oam_step_align :
   → d.dmc_phase ≡ DmcPhase.Idle
   → d.dmc_enable_delay ≡ 0
   → d.dmc_disable_delay ≡ 0
-  → dma_step d false false ≡ (d, BusOwner.HaltRepeat)
+  → dma_step d false false ≡ (dec_after_load d, BusOwner.HaltRepeat)
 oam_step_align d ha hh hd hed hdd =
-  rw (ha, hh, hd, hed, hdd) refl
+  let hadv = advance_idle d false hd hed hdd in
+  rw (hadv, ha, hh, hd) refl
 
 pub oam_dma_put_513 : OamDmaPut513
 oam_dma_put_513 d page mem hpage hact hd hed hdd =
-  let d1 : Dma = record (dma_start_oam d page) { oam_active = true } in
+  let d1 : Dma = record (dec_after_load (dma_start_oam d page)) { oam_active = true } in
   let hhalt = oam_step_halt d page false hact hd hed hdd in
   let ih = oam_run_pairs d1 page 0 256 mem hpage omega omega refl refl refl refl refl hd hed hdd in
   let h513 : run_dma_cycles (dma_start_oam d page) mem false 513
@@ -328,15 +357,16 @@ oam_dma_put_513 d page mem hpage hact hd hed hdd =
 
 pub oam_dma_get_514 : OamDmaGet514
 oam_dma_get_514 d page mem hpage hact hd hed hdd =
-  let d1 : Dma = record (dma_start_oam d page) { oam_active = true } in
+  let d1 : Dma = record (dec_after_load (dma_start_oam d page)) { oam_active = true } in
+  let d2 : Dma = dec_after_load d1 in
   let hhalt = oam_step_halt d page true hact hd hed hdd in
   let halign = oam_step_align d1 refl refl hd hed hdd in
-  let ih = oam_run_pairs d1 page 0 256 mem hpage omega omega refl refl refl refl refl hd hed hdd in
+  let ih = oam_run_pairs d2 page 0 256 mem hpage omega omega refl refl refl refl refl hd hed hdd in
   let h514 : run_dma_cycles (dma_start_oam d page) mem true 514
-    ≡ run_dma_cycles d1 mem true (double 256) =
+    ≡ run_dma_cycles d2 mem true (double 256) =
     step_dma_halt_repeat (dma_start_oam d page) d1 mem true 513 hhalt
-    ∙ step_dma_halt_repeat d1 d1 mem false 512 halign
-    ∙ ap (λ n. run_dma_cycles d1 mem true n) (sym double_256_eq_512) in
+    ∙ step_dma_halt_repeat d1 d2 mem false 512 halign
+    ∙ ap (λ n. run_dma_cycles d2 mem true n) (sym double_256_eq_512) in
   ( ap (λ r. r.0.oam_active) h514 ∙ ih.0
   , ap (λ r. r.0.oam_pending) h514 ∙ ih.1
   , ap (λ r. r.0.oam_offset) h514 ∙ ih.2
