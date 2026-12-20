@@ -78,9 +78,14 @@ class ConsoleDmaTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         rows = _parse_trace(done.stdout)
         by_pc = {row["pc"]: row["cyc"] for row in rows}
-        # Subtract the 4 cycles of STA $4014 itself.
-        dma_a = (by_pc[0x8005] - by_pc[0x8002]) - 4
-        dma_b = (by_pc[0x800B] - by_pc[0x8008]) - 4
+        # The trace has one line per instruction, at the cycle its opcode
+        # fetch was first attempted. The DMA holds the fetch of the NOP that
+        # follows each STA $4014, so it shows as extra cycles between that
+        # NOP and the instruction after it: subtract the NOP's own 2.
+        self.assertEqual(by_pc[0x8005] - by_pc[0x8002], 4)
+        self.assertEqual(by_pc[0x800B] - by_pc[0x8008], 4)
+        dma_a = (by_pc[0x8006] - by_pc[0x8005]) - 2
+        dma_b = (by_pc[0x800C] - by_pc[0x800B]) - 2
         self.assertEqual(sorted([dma_a, dma_b]), [513, 514])
 
     def test_oam_dma_transfers_all_256_bytes(self):
@@ -336,6 +341,158 @@ class ConsoleDmaTests(unittest.TestCase):
             self.fail("missing peek 0000")
 
         self.assertEqual(sorted([run_dec(False), run_dec(True)]), ["00", "01"])
+
+    def _run_movie_trace(self, rom_bytes, movie_extra, cycles):
+        rom_path = self.rom(rom_bytes)
+        movie_lines = [
+            "rnm 1",
+            "region ntsc",
+            "power-on.ram fill:00",
+            "power-on.alignment 0",
+            *movie_extra,
+            "port0 gamepad",
+            "port1 none",
+            "port2 none",
+            "f . ........ -",
+        ]
+        movie_path = os.path.join(self.dir.name, "test.rnm")
+        with open(movie_path, "w", encoding="ascii") as out:
+            out.write("\n".join(movie_lines) + "\n")
+        done = ratnes(
+            "run", rom_path, "--movie", movie_path, "--trace", "--cycles", cycles,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return _parse_trace(done.stdout)
+
+    def test_implicit_stop_unexpected_reload_parameter(self):
+        # https://www.nesdev.org/wiki/DMA
+        # https://www.nesdev.org/wiki/APU_DMC
+        # When a 1-byte non-looping sample's output unit empties in the same
+        # APU cycle as a load DMA, post-mid-1990 RP2A03G/H (unexpected-dmc-reload 1)
+        # performs an extra 4-cycle reload DMA; earlier chips (0) perform none.
+        def build_rom(nops_before):
+            code = bytearray([
+                0xA9, 0x0F,          # LDA #$0F (rate 54, non-looping)
+                0x8D, 0x10, 0x40,    # STA $4010
+                0xA9, 0x00,          # LDA #$00 ($C000, 1 byte)
+                0x8D, 0x12, 0x40,    # STA $4012
+                0x8D, 0x13, 0x40,    # STA $4013
+                0xA9, 0x10,          # LDA #$10 (start 1st 1-byte sample)
+                0x8D, 0x15, 0x40,    # STA $4015
+                0xA2, 0xC8,          # LDX #$C8 (~1000 cycles, past 1st rollover)
+                0xCA,                # DEX
+                0xD0, 0xFD,          # BNE -3
+            ])
+            code.extend([0xEA] * nops_before)
+            sta2_pc = 0x8000 + len(code)
+            code.extend([0x8D, 0x15, 0x40])  # STA $4015 (2nd load DMA)
+            code.extend([0xEA] * 10)
+            end_pc = 0x8000 + len(code)
+            code.extend([0xEA])
+            return _stub_rom(code), sta2_pc, end_pc
+
+        # Scan a few 2-cycle NOP steps to find the exact rollover window where
+        # DmcRead lands on the same APU cycle as output-unit rollover.
+        deltas_on = {}
+        deltas_off = {}
+        for nops in range(70, 96):
+            rom_bytes, sta2_pc, end_pc = build_rom(nops)
+            on_rows = {r["pc"]: r["cyc"] for r in self._run_movie_trace(rom_bytes, [], 1500)}
+            off_rows = {
+                r["pc"]: r["cyc"]
+                for r in self._run_movie_trace(
+                    rom_bytes, ["power-on.unexpected-dmc-reload 0"], 1500,
+                )
+            }
+            deltas_on[nops] = on_rows[end_pc] - on_rows[sta2_pc]
+            deltas_off[nops] = off_rows[end_pc] - off_rows[sta2_pc]
+
+        diffs = {n: deltas_on[n] - deltas_off[n] for n in deltas_on}
+        # At the same-APU-cycle rollover (dmc_after_load == 3), post-1990 steals
+        # 4 extra cycles compared to pre-1990.
+        self.assertIn(4, diffs.values(), f"expected +4 diff in {diffs}")
+        # At the previous-APU-cycle rollover (dmc_after_load == 1), both chips
+        # perform the 1-cycle implicit-stop abort (+1 above baseline load cost).
+        base = min(deltas_off.values())
+        self.assertIn(base + 1, deltas_off.values(), f"expected +1 abort in {deltas_off}")
+
+    def test_implicit_stop_abort_dropped_on_write_cycle(self):
+        # https://www.nesdev.org/wiki/DMA
+        # Unlike a regular DMA, a 1-cycle implicit-stop abort that falls on a
+        # CPU write cycle (JSR stack push) is dropped instead of delayed.
+        def measure(use_jsr):
+            results = []
+            for nops in range(70, 96):
+                code = bytearray([
+                    0xA9, 0x0F,          # LDA #$0F
+                    0x8D, 0x10, 0x40,    # STA $4010
+                    0xA9, 0x00,          # LDA #$00
+                    0x8D, 0x12, 0x40,    # STA $4012
+                    0x8D, 0x13, 0x40,    # STA $4013
+                    0xA9, 0x10,          # LDA #$10
+                    0x8D, 0x15, 0x40,    # STA $4015
+                    0xA2, 0xC8,          # LDX #$C8
+                    0xCA,                # DEX
+                    0xD0, 0xFD,          # BNE -3
+                ])
+                code.extend([0xEA] * nops)
+                sta2_pc = 0x8000 + len(code)
+                code.extend([0x8D, 0x15, 0x40])  # STA $4015
+                if use_jsr:
+                    target = 0x8000 + len(code) + 4
+                    code.extend([0x20, target & 0xFF, (target >> 8) & 0xFF, 0xEA])
+                    end_pc = target
+                else:
+                    code.extend([0xEA, 0xEA, 0xEA])
+                    end_pc = 0x8000 + len(code)
+                code.extend([0xEA])
+                rows = {r["pc"]: r["cyc"] for r in self._run_movie_trace(_stub_rom(code), [], 1500)}
+                results.append(rows[end_pc] - rows[sta2_pc])
+            return results
+
+        nop_deltas = measure(False)
+        jsr_deltas = measure(True)
+        self.assertIn(min(nop_deltas) + 1, nop_deltas, f"expected +1 abort in {nop_deltas}")
+        self.assertNotIn(min(jsr_deltas) + 1, jsr_deltas, f"abort should drop on JSR write in {jsr_deltas}")
+
+    def test_dmc_disable_on_delayed_load_halt_does_not_cancel(self):
+        # https://www.nesdev.org/wiki/DMA
+        # STX $4015 (X=$10) followed immediately by STA $4015 (A=$00) lands the
+        # disable write on the pending load DMA's halt cycle (GET+4), delaying
+        # the halt by 1 cycle without cancelling the load DMA.
+        def run_case(flip_parity, disable_after):
+            code = bytearray([
+                0xA9, 0x0F,          # LDA #$0F
+                0x8D, 0x10, 0x40,    # STA $4010
+                0xA9, 0x00,          # LDA #$00
+                0x8D, 0x12, 0x40,    # STA $4012
+                0x8D, 0x13, 0x40,    # STA $4013
+                0xA2, 0x10,          # LDX #$10
+            ])
+            if flip_parity:
+                code.extend([0xA5, 0x00])  # LDA $00 (3 cycles -> flips parity)
+            stx_pc = 0x8000 + len(code)
+            code.extend([0x8E, 0x15, 0x40])  # STX $4015 (enable DMC load DMA)
+            if disable_after:
+                code.extend([0x8D, 0x15, 0x40])  # STA $4015 (disable DMC 4 cycles later)
+            else:
+                code.extend([0xEA, 0xEA])        # NOP; NOP (4 cycles, no disable)
+            code.extend([0xEA] * 6)
+            end_pc = 0x8000 + len(code)
+            code.extend([0xEA])
+            done = ratnes("run", self.rom(_stub_rom(code)), "--trace", "--cycles", 500)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            by_pc = {r["pc"]: r["cyc"] for r in _parse_trace(done.stdout)}
+            return by_pc[end_pc] - by_pc[stx_pc]
+
+        # Expected instruction time without DMA is 4 + 4 + 12 = 20 cycles.
+        # Even with STA $4015 = $00 right after STX $4015 = $10, the load DMA
+        # still runs (stealing 3 or 4 cycles -> 23 or 24 total).
+        for flip in (False, True):
+            with_disable = run_case(flip, True)
+            without_disable = run_case(flip, False)
+            self.assertIn(with_disable, (23, 24), f"flip={flip} with_disable={with_disable}")
+            self.assertIn(without_disable, (23, 24), f"flip={flip} without_disable={without_disable}")
 
 
 if __name__ == "__main__":

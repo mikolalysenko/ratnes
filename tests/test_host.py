@@ -128,6 +128,17 @@ def always_poll_rom():
     return make_rom(code)
 
 
+def oam_dma_rom():
+    """Starts an OAM DMA, then spins: the fetch after the write to $4014 is
+    held for 513 or 514 cycles."""
+    code = bytearray()
+    code.extend((0x78, 0xD8))
+    code.extend((0xA9, 0x02, 0x8D, 0x14, 0x40))  # LDA #$02; STA $4014
+    code.extend((0xA2, 0x55))                    # LDX #$55
+    spin(code)
+    return make_rom(code)
+
+
 def pulse_tone_rom():
     """Enables pulse 1 at constant volume 15, period 200, then spins."""
     code = bytearray()
@@ -521,6 +532,27 @@ class HostTests(unittest.TestCase):
         for bad in ("0800", "FFFF", "0770,0800", "", "zzzz", "0770,"):
             d = ratnes("run", rom_path, "--cycles", 10, "--peek", bad)
             self.assertNotEqual(d.returncode, 0, f"--peek {bad!r} should be refused")
+
+    def test_trace_has_one_line_per_instruction_across_a_dma(self):
+        # The fetch that follows a write to $4014 is held for the 513 or 514
+        # cycles of the OAM DMA: it is one instruction, and one trace line.
+        rom_path = self.write("dma.nes", oam_dma_rom())
+        done = ratnes("run", rom_path, "--cycles", 700, "--trace")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = [l for l in done.stdout.decode().splitlines() if " CYC:" in l]
+        pcs = [l.split()[0] for l in lines]
+        cycles = [int(l.rsplit("CYC:", 1)[1]) for l in lines]
+        # SEI, CLD, LDA #, STA $4014, LDX #, then the spin loop.
+        self.assertEqual(pcs[:5], ["8000", "8001", "8002", "8004", "8007"])
+        self.assertEqual(pcs.count("8007"), 1)
+        # The DMA is charged to the instruction after the write.
+        self.assertIn(cycles[5] - cycles[4], (2 + 513, 2 + 514))
+        # No two lines in a row are for the same cycle count apart by one
+        # with the same program counter: that was the stall being repeated.
+        for a, b in zip(lines, lines[1:]):
+            pa, pb = a.split()[0], b.split()[0]
+            ca, cb = int(a.rsplit("CYC:", 1)[1]), int(b.rsplit("CYC:", 1)[1])
+            self.assertFalse(pa == pb and cb - ca == 1, (a, b))
 
     def test_lag_frames_and_exact_time(self):
         idle_rom = self.write("idle.nes", make_rom(b"\x4C\x00\x80"))

@@ -43,6 +43,26 @@ pub enum DmcPhase {
     Abort,
 }
 
+fn phase_tag(p: DmcPhase) -> u8
+    ensures sem { result ≡ specs.dmc_phase_tag p }
+{
+    match p {
+        DmcPhase::Idle => 0,
+        DmcPhase::Delay => 1,
+        DmcPhase::Halt => 2,
+        DmcPhase::HaltNow => 3,
+        DmcPhase::Dummy => 4,
+        DmcPhase::Read => 5,
+        DmcPhase::Abort => 6,
+    }
+}
+
+fn phase_eq(a: DmcPhase, b: DmcPhase) -> bool
+    ensures sem { result ≡ specs.dmc_phase_eq a b }
+{
+    phase_tag(a) == phase_tag(b)
+}
+
 /// Plain-data state of the 2A03 DMA unit.
 /// Get/put cadence comes from `apu.odd_cycle`: odd (`odd_cycle`) is a get
 /// cycle, even (`!odd_cycle`) is a put cycle (pinned by
@@ -73,21 +93,30 @@ pub struct Dma {
     /// (full reload still runs).
     /// https://www.nesdev.org/wiki/DMA
     pub dmc_disable_delay: u8,
-    /// Set when the DMC output unit reloads while a load DMA is halted on the
-    /// same cycle, so completion of the load DMA triggers a reload (or 1-cycle
-    /// implicit abort if non-looping).
+    /// Cycles remaining in the post-load-DMA window (3 on the cycle after a
+    /// load `DmcRead`, down to 1 on the 3rd cycle after it), used to detect
+    /// implicit-stop unexpected reload (same APU cycle) and implicit-stop
+    /// 1-cycle abort (previous APU cycle).
     /// https://www.nesdev.org/wiki/DMA
-    pub dmc_reload_after_load: bool,
+    pub dmc_after_load: u8,
+    /// Chip revision parameter (from `PowerOn`): whether an implicit stop in
+    /// the same APU cycle as a load DMA triggers an unexpected 4-cycle reload
+    /// DMA (post-mid-1990 RP2A03G/H = true; earlier revisions = false).
+    /// https://www.nesdev.org/wiki/DMA
+    pub unexpected_dmc_reload: bool,
 
     /// Address of the previous cycle's read, if it was a read, for 2A03
     /// contiguous joypad read deduplication ($4016/$4017).
     pub prev_read: Option<u16>,
     ghost dmc_enable_delay_ok: { dmc_enable_delay ≤ 3 },
     ghost dmc_disable_delay_ok: { dmc_disable_delay ≤ 3 },
+    ghost dmc_after_load_ok: { dmc_after_load ≤ 3 },
 }
 
 impl Dma {
-    pub fn power_on() -> Dma {
+    pub fn power_on() -> Dma
+        ensures sem { result ≡ specs.dma_power_on }
+    {
         Dma {
             oam_page: 0,
             oam_offset: 0,
@@ -101,12 +130,15 @@ impl Dma {
             dmc_wait_get: false,
             dmc_enable_delay: 0,
             dmc_disable_delay: 0,
-            dmc_reload_after_load: false,
+            dmc_after_load: 0,
+            unexpected_dmc_reload: true,
             prev_read: None,
         }
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.dma_reset self.old }
+    {
         self.oam_pending = false;
         self.oam_active = false;
         self.oam_have_byte = false;
@@ -114,14 +146,16 @@ impl Dma {
         self.dmc_delay = 0;
         self.dmc_enable_delay = 0;
         self.dmc_disable_delay = 0;
-        self.dmc_reload_after_load = false;
+        self.dmc_after_load = 0;
         self.prev_read = None;
     }
 
     /// Starts an OAM DMA transfer triggered by a write to `$4014`.
     /// The halt attempt begins on the following CPU cycle.
     /// https://www.nesdev.org/wiki/DMA
-    pub fn start_oam(&mut self, page: u8) {
+    pub fn start_oam(&mut self, page: u8)
+        ensures sem { self.new ≡ specs.dma_start_oam self.old page }
+    {
         self.oam_page = page;
         self.oam_offset = 0;
         self.oam_pending = true;
@@ -134,8 +168,10 @@ impl Dma {
     /// 2nd following APU cycle (3 cycles after a get write, 2 after a put write,
     /// wait until get cycle).
     /// https://www.nesdev.org/wiki/DMA
-    pub fn start_dmc_load(&mut self, addr: u16, odd_cycle: bool) {
-        if self.dmc_phase != DmcPhase::Idle {
+    pub fn start_dmc_load(&mut self, addr: u16, odd_cycle: bool)
+        ensures sem { self.new ≡ specs.dma_start_dmc_load self.old addr odd_cycle }
+    {
+        if !phase_eq(self.dmc_phase, DmcPhase::Idle) {
             return;
         }
         self.dmc_addr = addr;
@@ -149,52 +185,69 @@ impl Dma {
     /// buffer is not empty, so a reload firing within the next 2/3 cycles
     /// waits for the delay and aligns to a GET cycle.
     /// https://www.nesdev.org/wiki/DMA
-    pub fn start_dmc_enable_delay(&mut self, odd_cycle: bool) {
+    pub fn start_dmc_enable_delay(&mut self, odd_cycle: bool)
+        ensures sem { self.new ≡ specs.dma_start_dmc_enable_delay self.old odd_cycle }
+    {
         self.dmc_enable_delay = if odd_cycle { 3 } else { 2 };
     }
 
     /// Schedules the $4015 disable delay when clearing bit 4 of $4015.
     /// https://www.nesdev.org/wiki/DMA
-    pub fn start_dmc_disable(&mut self, odd_cycle: bool) {
+    pub fn start_dmc_disable(&mut self, odd_cycle: bool)
+        ensures sem { self.new ≡ specs.dma_start_dmc_disable self.old odd_cycle }
+    {
         self.dmc_disable_delay = if odd_cycle { 3 } else { 2 };
         self.dmc_enable_delay = 0;
     }
 
     /// Schedules a 1-cycle aborted DMC halt on the next PUT cycle.
     /// https://www.nesdev.org/wiki/DMA
-    pub fn start_dmc_abort(&mut self) {
-        if self.dmc_phase == DmcPhase::Idle {
+    pub fn start_dmc_abort(&mut self)
+        ensures sem { self.new ≡ specs.dma_start_dmc_abort self.old }
+    {
+        if phase_eq(self.dmc_phase, DmcPhase::Idle) {
             self.dmc_phase = DmcPhase::Abort;
             self.dmc_delay = 0;
             self.dmc_wait_get = false;
         }
     }
 
-    /// Records that the DMC output unit rolled over while a load DMA was
-    /// halted (post-mid-1990 2A03 implicit-abort behavior).
+    /// Called on a cycle where the DMC output unit is about to empty a full
+    /// sample buffer (`timer_counter == 0 && bits_remaining == 1 &&
+    /// sample_buffer.is_some()`). Models the two implicit-stop hardware bugs:
+    /// - Same APU cycle as a load DMA (`dmc_after_load == 3`): post-mid-1990
+    ///   RP2A03G/H chips perform an unexpected 4-cycle reload DMA re-reading
+    ///   the same address; earlier chips do not.
+    /// - Previous APU cycle (`dmc_after_load == 1`): for a non-looping sample,
+    ///   after two CPU cycles the DMA halts for one cycle and aborts.
     /// https://www.nesdev.org/wiki/DMA
-    pub fn note_reload_during_load(&mut self) {
-        if self.dmc_phase == DmcPhase::Dummy && self.dmc_wait_get {
-            self.dmc_reload_after_load = true;
+    /// https://www.nesdev.org/wiki/APU_DMC
+    pub fn note_dmc_output_empty(&mut self, odd_cycle: bool, dmc_active: bool)
+        ensures sem { self.new ≡ specs.dma_note_dmc_output_empty self.old odd_cycle dmc_active }
+    {
+        if !phase_eq(self.dmc_phase, DmcPhase::Idle) || odd_cycle {
+            return;
+        }
+        if self.dmc_after_load == 3 && self.unexpected_dmc_reload {
+            self.dmc_phase = DmcPhase::Halt;
+            self.dmc_delay = 0;
+            self.dmc_wait_get = false;
+        } else if self.dmc_after_load == 1 && !dmc_active {
+            self.dmc_phase = DmcPhase::Abort;
+            self.dmc_delay = 0;
+            self.dmc_wait_get = false;
         }
     }
 
-    /// Finishes a DMC sample read: if the output unit rolled over during the
-    /// preceding load DMA halt, immediately schedules either a full reload
-    /// (when looping) or a 1-cycle implicit abort (when non-looping).
+    /// Finishes a DMC sample read: when the completed transfer was a load DMA
+    /// (`dmc_wait_get == true`), opens the 3-cycle post-load window for
+    /// implicit-stop unexpected reload / abort detection.
     /// https://www.nesdev.org/wiki/DMA
-    pub fn finish_dmc_read(&mut self, dmc_active: bool) {
-        if self.dmc_reload_after_load {
-            self.dmc_reload_after_load = false;
-            if dmc_active {
-                self.dmc_phase = DmcPhase::Halt;
-                self.dmc_delay = 0;
-                self.dmc_wait_get = false;
-            } else {
-                self.dmc_phase = DmcPhase::Abort;
-                self.dmc_delay = 0;
-                self.dmc_wait_get = false;
-            }
+    pub fn finish_dmc_read(&mut self)
+        ensures sem { self.new ≡ specs.dma_finish_dmc_read self.old }
+    {
+        if self.dmc_wait_get {
+            self.dmc_after_load = 3;
         }
     }
 
@@ -202,8 +255,10 @@ impl Dma {
     /// sample buffer. Reload DMAs attempt to halt on a put cycle, unless a
     /// recent $4015 enable write is still pending.
     /// https://www.nesdev.org/wiki/DMA
-    pub fn start_dmc_reload(&mut self, addr: u16) {
-        if self.dmc_phase != DmcPhase::Idle {
+    pub fn start_dmc_reload(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.dma_start_dmc_reload self.old addr }
+    {
+        if !phase_eq(self.dmc_phase, DmcPhase::Idle) {
             return;
         }
         self.dmc_addr = addr;
@@ -218,35 +273,31 @@ impl Dma {
         }
     }
 
-    /// Cancels a pending DMC DMA before it has begun halting (e.g. `$4015 = 0`).
-    pub fn cancel_dmc(&mut self) {
-        if self.dmc_phase == DmcPhase::Delay
-            || self.dmc_phase == DmcPhase::Halt
-            || self.dmc_phase == DmcPhase::HaltNow
-        {
-            self.dmc_phase = DmcPhase::Idle;
-            self.dmc_delay = 0;
-        }
-    }
-
     /// Stores the byte fetched by `BusOwner::OamRead`.
-    pub fn finish_oam_read(&mut self, data: u8) {
+    pub fn finish_oam_read(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.dma_finish_oam_read self.old «data» }
+    {
         self.oam_latch = data;
         self.oam_have_byte = true;
     }
 
-    fn advance_dmc_trigger(&mut self, is_get: bool) {
+    fn advance_dmc_trigger(&mut self, is_get: bool)
+        ensures sem { self.new ≡ specs.dma_advance_dmc_trigger self.old is_get }
+    {
+        if self.dmc_after_load > 0 {
+            self.dmc_after_load = self.dmc_after_load.wrapping_sub(1);
+        }
         if self.dmc_enable_delay > 0 {
             self.dmc_enable_delay = self.dmc_enable_delay.wrapping_sub(1);
         }
         if self.dmc_disable_delay > 0 {
             self.dmc_disable_delay = self.dmc_disable_delay.wrapping_sub(1);
-            if self.dmc_disable_delay == 0 && self.dmc_phase == DmcPhase::Delay {
+            if self.dmc_disable_delay == 0 && phase_eq(self.dmc_phase, DmcPhase::Delay) {
                 self.dmc_phase = DmcPhase::Idle;
                 self.dmc_delay = 0;
             }
         }
-        if self.dmc_phase == DmcPhase::Delay {
+        if phase_eq(self.dmc_phase, DmcPhase::Delay) {
             if self.dmc_delay > 0 {
                 self.dmc_delay = self.dmc_delay.wrapping_sub(1);
             }
@@ -254,7 +305,7 @@ impl Dma {
                 self.dmc_phase = DmcPhase::Halt;
             }
         }
-        if self.dmc_phase == DmcPhase::Halt {
+        if phase_eq(self.dmc_phase, DmcPhase::Halt) {
             let target_ok = if self.dmc_wait_get { is_get } else { !is_get };
             if target_ok {
                 self.dmc_phase = DmcPhase::HaltNow;
@@ -264,24 +315,36 @@ impl Dma {
 
     /// Decides who drives the bus on the current CPU cycle.
     /// `cpu_write` is `self.cpu.pins().write`.
-    /// `odd_cycle` is `self.apu.odd_cycle` (false = get, true = put).
+    /// `odd_cycle` is `self.apu.odd_cycle` (true = get, false = put).
     /// https://www.nesdev.org/wiki/DMA
-    pub fn step(&mut self, cpu_write: bool, odd_cycle: bool) -> BusOwner {
+    pub fn step(&mut self, cpu_write: bool, odd_cycle: bool) -> BusOwner
+        ensures sem { (self.new, result) ≡ specs.dma_step self.old cpu_write odd_cycle }
+    {
         let is_get = odd_cycle;
         self.advance_dmc_trigger(is_get);
 
-        if self.dmc_phase == DmcPhase::Abort && !is_get {
+        if phase_eq(self.dmc_phase, DmcPhase::Abort) && !is_get {
             self.dmc_phase = DmcPhase::Idle;
             if cpu_write {
                 // Aborted 1-cycle DMAs are dropped rather than delayed on writes.
                 // https://www.nesdev.org/wiki/DMA
                 return if self.oam_active { self.step_oam(is_get) } else { BusOwner::Cpu };
             }
-            return if self.oam_active { self.step_oam(is_get) } else { BusOwner::HaltRepeat };
+            if self.oam_active {
+                return self.step_oam(is_get);
+            }
+            // UNPINNED: when a 1-cycle abort halts the CPU on a PUT cycle while
+            // an OAM DMA is pending, activate OAM on the same halt cycle so it
+            // is not delayed by an extra cycle (https://www.nesdev.org/wiki/DMA).
+            if self.oam_pending {
+                self.oam_active = true;
+                self.oam_have_byte = false;
+            }
+            return BusOwner::HaltRepeat;
         }
 
         let already_halted =
-            self.oam_active || self.dmc_phase == DmcPhase::Dummy || self.dmc_phase == DmcPhase::Read;
+            self.oam_active || phase_eq(self.dmc_phase, DmcPhase::Dummy) || phase_eq(self.dmc_phase, DmcPhase::Read);
 
         if !already_halted {
             return self.step_unhalted(cpu_write);
@@ -289,13 +352,13 @@ impl Dma {
 
         // DMC is already past the trigger while OAM holds the CPU: advance it
         // directly to Dummy on this cycle without re-halting.
-        let dmc_started_now = self.dmc_phase == DmcPhase::HaltNow;
+        let dmc_started_now = phase_eq(self.dmc_phase, DmcPhase::HaltNow);
         if dmc_started_now {
             self.dmc_phase = DmcPhase::Dummy;
-        } else if self.dmc_phase == DmcPhase::Read && is_get {
+        } else if phase_eq(self.dmc_phase, DmcPhase::Read) && is_get {
             self.dmc_phase = DmcPhase::Idle;
             return BusOwner::DmcRead(self.dmc_addr);
-        } else if self.dmc_phase == DmcPhase::Dummy {
+        } else if phase_eq(self.dmc_phase, DmcPhase::Dummy) {
             self.dmc_phase = DmcPhase::Read;
         }
 
@@ -306,8 +369,10 @@ impl Dma {
         BusOwner::HaltRepeat
     }
 
-    fn step_unhalted(&mut self, cpu_write: bool) -> BusOwner {
-        let want_dmc = self.dmc_phase == DmcPhase::HaltNow;
+    fn step_unhalted(&mut self, cpu_write: bool) -> BusOwner
+        ensures sem { (self.new, result) ≡ specs.dma_step_unhalted self.old cpu_write }
+    {
+        let want_dmc = phase_eq(self.dmc_phase, DmcPhase::HaltNow);
         let want_oam = self.oam_pending && !self.oam_active;
         if (!want_dmc && !want_oam) || cpu_write {
             return BusOwner::Cpu;
@@ -322,7 +387,9 @@ impl Dma {
         BusOwner::HaltRepeat
     }
 
-    fn step_oam(&mut self, is_get: bool) -> BusOwner {
+    fn step_oam(&mut self, is_get: bool) -> BusOwner
+        ensures sem { (self.new, result) ≡ specs.dma_step_oam self.old is_get }
+    {
         if is_get && !self.oam_have_byte {
             let addr = ((self.oam_page as u16) << 8) | (self.oam_offset as u16);
             return BusOwner::OamRead(addr);
@@ -343,15 +410,22 @@ impl Dma {
     /// Returns whether `addr` is a joypad read repeating the immediately
     /// preceding cycle's read address (single /OE pulse on 2A03).
     /// https://www.nesdev.org/wiki/DMA
-    pub fn is_repeated_joy_read(&self, addr: u16) -> bool {
+    pub fn is_repeated_joy_read(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.dma_is_repeated_joy_read self.now addr }
+    {
         if addr != 0x4016 && addr != 0x4017 {
             return false;
         }
-        self.prev_read == Some(addr)
+        match self.prev_read {
+            Some(prev) => prev == addr,
+            None => false,
+        }
     }
 
     /// Records the access that occurred on the bus this cycle.
-    pub fn record_bus(&mut self, addr: u16, is_write: bool) {
+    pub fn record_bus(&mut self, addr: u16, is_write: bool)
+        ensures sem { self.new ≡ specs.dma_record_bus self.old addr is_write }
+    {
         if is_write {
             self.prev_read = None;
         } else {

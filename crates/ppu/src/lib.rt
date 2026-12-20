@@ -37,6 +37,13 @@ pub const DEFAULT_LATCH_DECAY_DOTS: u64 = 3_221_590;
 /// the CPU's and the PPU's clocks; AccuracyCoin's $2007 Stress Test still fails.
 pub const PPUDATA_READ_DELAY_DOTS: u8 = 6;
 
+/// Cooldown in dots after a non-rendering $2007 read during which a second
+/// consecutive read (e.g. indexed dummy + real read) is ignored without
+/// refilling `read_buffer` or incrementing `v`.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUDATA
+/// Pinned by dmc_dma_during_read4/double_2007_read.nes.
+pub const PPUDATA_READ_COOLDOWN_DOTS: u8 = 6;
+
 /// Delay in dots before a PPUMASK ($2001) write to bits 3-4 takes effect on
 /// rendering. Hardware varies between 2 and 5 dots depending on revision and
 /// clock alignment.
@@ -123,6 +130,13 @@ pub struct Ppu {
     pub bus_data: u8,
     /// Countdown for the 3-dot $2007 read state machine during rendering (0..=3).
     pub ppudata_read_pending: u8,
+    /// Cooldown in dots after a non-rendering $2007 read (0..=6).
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUDATA
+    pub ppudata_read_cooldown: u8,
+    /// Two-dot video output pipeline holding muxed palette indices (0..=31)
+    /// before grayscale/emphasis are applied at the DAC stage.
+    /// https://www.nesdev.org/wiki/PPU_rendering
+    pub out_pipe: [u8; 2],
     /// Armed when rendering is disabled during visible OAM2 clear/fetch;
     /// applied on dot 1 of a rendering scanline.
     /// https://www.nesdev.org/wiki/PPU_errata
@@ -162,6 +176,7 @@ pub struct Ppu {
     ghost mask_delay_ok: { mask_delay ≤ 5 },
     ghost v_copy_delay_ok: { v_copy_delay ≤ 3 },
     ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 6 },
+    ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 6 },
 }
 
 impl Ppu {
@@ -200,6 +215,8 @@ impl Ppu {
             addr_latch: 0,
             bus_data: 0,
             ppudata_read_pending: 0,
+            ppudata_read_cooldown: 0,
+            out_pipe: [0u8; 2],
             oam_corrupt_pending: false,
             io_latch: 0,
             latch_age: [0u64; 8],
@@ -237,6 +254,8 @@ impl Ppu {
         self.addr_latch = 0;
         self.bus_data = 0;
         self.ppudata_read_pending = 0;
+        self.ppudata_read_cooldown = 0;
+        self.out_pipe = [0u8; 2];
         self.oam_corrupt_pending = false;
         self.odd_frame = false;
         self.odd_skip_latched = false;
@@ -274,6 +293,10 @@ impl Ppu {
         let dot = self.dot;
 
         registers::tick_decay(self);
+
+        if self.ppudata_read_cooldown > 0 {
+            self.ppudata_read_cooldown -= 1;
+        }
 
         if self.sprite0_hit_pending {
             self.sprite0_hit = true;
@@ -337,6 +360,8 @@ impl Ppu {
                 self.read_buffer = val;
                 self.bus_data = val;
                 self.ppudata_read_pending = 0;
+        self.ppudata_read_cooldown = 0;
+        self.out_pipe = [0u8; 2];
                 timing::increment_x(self);
                 timing::increment_y(self);
             }
@@ -414,14 +439,21 @@ impl Ppu {
                     timing::increment_y(self);
                 }
             }
-        } else if dot >= 257 && dot <= 320 && rendering {
-            self.oam_addr = 0;
-            // Latch the first garbage NT ALE using pre-copy `v`, then copy
-            // horizontal bits so dot 258 reads (new_hi | old_lo).
-            // https://www.nesdev.org/wiki/PPU_rendering
-            sprites::fetch_step(self, dot, cart);
+        } else if dot >= 257 && dot <= 320 {
             if dot == 257 {
-                timing::copy_horizontal(self);
+                self.flush_pixel(self.scanline, 254, video);
+            } else if dot == 258 {
+                self.flush_pixel(self.scanline, 255, video);
+            }
+            if rendering {
+                self.oam_addr = 0;
+                // Latch the first garbage NT ALE using pre-copy `v`, then copy
+                // horizontal bits so dot 258 reads (new_hi | old_lo).
+                // https://www.nesdev.org/wiki/PPU_rendering
+                sprites::fetch_step(self, dot, cart);
+                if dot == 257 {
+                    timing::copy_horizontal(self);
+                }
             }
         } else if dot >= 321 && dot <= 336 && rendering {
             background::shift(self);
@@ -553,7 +585,23 @@ impl Ppu {
             }
         };
 
-        let color = palette::read_color(&self.palette, pal_addr, self.mask);
+        let delayed = self.out_pipe[0];
+        self.out_pipe[0] = self.out_pipe[1];
+        self.out_pipe[1] = (pal_addr & 0x1F) as u8;
+        if x >= 2 {
+            let color = palette::read_color(&self.palette, (delayed & 0x1F) as u16, self.mask);
+            let at = (y as usize) * WIDTH + ((x - 2) as usize);
+            video.pixels[at] = palette::pack_pixel(color, self.mask);
+        }
+    }
+
+    fn flush_pixel(&mut self, y: u16, x: u16, video: &mut Video)
+        requires { y < 240 × x < 256 }
+        ensures keeps_pos { (self.new.region ≡ self.old.region) × (self.new.scanline ≡ self.old.scanline) × (self.new.dot ≡ self.old.dot) × (self.new.vblanks ≡ self.old.vblanks) }
+    {
+        let delayed = self.out_pipe[0];
+        self.out_pipe[0] = self.out_pipe[1];
+        let color = palette::read_color(&self.palette, (delayed & 0x1F) as u16, self.mask);
         let at = (y as usize) * WIDTH + (x as usize);
         video.pixels[at] = palette::pack_pixel(color, self.mask);
     }

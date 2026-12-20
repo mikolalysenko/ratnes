@@ -1004,3 +1004,230 @@ def build_p14_v_copy_delay():
     emit_done(a)
     emit_sync_vbl_sub(a)
     return a.build_nrom(reset_label="reset", chr_data=_make_probe_chr())
+
+
+def build_p16_smb_sprite0_poll():
+    """Probe 16: SMB-style sprite 0 split polling loop and alignment sensitivity.
+
+    Sprite 0 is a single opaque pixel at (x=24, y=31) over solid opaque BG row 4
+    (enabled from scanline 1 dot 0 with v=0, so row 4 renders on scanlines 33..40;
+    use row 3 -> scanlines 25..32, overlapping y=31!).
+    Tests:
+      $0300..$0306 (7 bytes): `BIT $2002; BVC` loop iteration count starting at
+        7 consecutive 1-cycle offsets (0..6) from a fixed post-VBL anchor.
+      $0310..$0316 (7 bytes): `BIT $2002; BVS` wait-for-clear iteration count on
+        pre-render dot 1 for the same 7 starting phases.
+      $0320..$0323 (4 bytes): alignment-sensitive `$2002 & $40` reads at 4
+        consecutive 1-cycle offsets after a fixed reset delay (NO sync_vbl).
+    """
+    a = Asm(0xC000)
+    a.label("reset")
+    emit_reset_preamble(a, skip_warmup=True)
+
+    def bg_fn(asm):
+        # Row 3 ($2060) renders on scanlines 25..32 when rendering turns on at scanline 1 with v=0.
+        emit_fill_row(asm, 3, 0, 32, 1)
+
+    emit_fill_palette_and_nt(a, bg_tiles_fn=bg_fn, sprite0=(30, 8, 0x00, 24))
+
+    # Part D FIRST (no sync_vbl): raw reset-relative alignment probe!
+    # Wait one VBL with BIT $2002; BPL, then test 4 consecutive 1-cycle offsets.
+    for i in range(4):
+        a.bit_abs(PPUSTATUS)
+        a.label(f"p16d_vb_{i}")
+        a.bit_abs(PPUSTATUS)
+        a.bpl(f"p16d_vb_{i}")
+        a.delay_y(2500, f"p16d_on_{i}")
+        a.lda_imm(0x00)
+        a.sta_abs(PPUADDR)
+        a.sta_abs(PPUADDR)
+        a.lda_imm(0x1E)
+        a.sta_abs(PPUMASK)
+        # (241,2)->(31,25) = 5918.33 cycles; elapsed ~2516 -> wait 3392 + i cycles
+        # (shift earlier so the transition lands inside i = 0..3).
+        a.delay_y(3392 + i, f"p16d_w_{i}")
+        a.lda_abs(PPUSTATUS)
+        a.and_imm(0x40)
+        a.sta_abs(OUT_BASE + 0x20 + i)
+        a.lda_imm(0x00)
+        a.sta_abs(PPUMASK)
+
+    # Parts A & B: call sync_vbl ONCE, then step with EXACT 3-frame strides
+    # (3 * 89,342 dots = 89,342 CPU cycles EXACTLY = 0.00 dots drift!).
+    # Both poll loops are 9 cycles/iter and padded to exactly 111 cycles total,
+    # using a single page-aligned subroutine so no branch can ever cross a page.
+    a.jsr("sync_vbl")
+    a.delay_y(2500 - 8, "p16a_init")  # RTS of sync_vbl already elapsed 8 cycles
+    for phase in range(9):
+        a.lda_imm(0x00)
+        a.sta_abs(PPUADDR)
+        a.sta_abs(PPUADDR)
+        a.lda_imm(0x1E)
+        a.sta_abs(PPUMASK)
+        a.delay_y(5918 - 45 - 2500 - 16 + phase - 8, f"p16a_w_{phase}")
+        a.ldx_imm(phase)
+        a.jsr("p16a_poll_sub")
+        a.lda_imm(0x00)
+        a.sta_abs(PPUMASK)
+        # Elapsed from T_0: 16 + (3349+phase) + 2 + 127 + 6 = 3500 + phase.
+        a.delay_xy(89342 - 3500 - phase, f"p16a_nxt_{phase}")
+
+    for phase in range(7):
+        a.lda_imm(0x00)
+        a.sta_abs(PPUADDR)
+        a.sta_abs(PPUADDR)
+        a.lda_imm(0x1E)
+        a.sta_abs(PPUMASK)
+        a.delay_y(6000, f"p16b_vis_{phase}")
+        a.lda_imm(0x00)
+        a.sta_abs(PPUMASK)
+        a.delay_xy(29509 - 6022 + phase - 8, f"p16b_w_{phase}")
+        a.ldx_imm(phase)
+        a.jsr("p16b_poll_sub")
+        if phase < 6:
+            a.delay_xy(89342 - (29509 + phase - 8 + 2 + 127), f"p16b_nxt_{phase}")
+
+    emit_done(a)
+
+    # Page-aligned poll subroutines: input X = output index.
+    # Clobbers A, X, Y. Takes EXACTLY 111 cycles from entry to before RTS.
+    a.align(64)
+    a.label("p16a_poll_sub")
+    a.ldy_imm(0x00)                  # 2
+    a.label("p16a_s_loop")
+    a.iny()                          # 2
+    a.bit_abs(PPUSTATUS)             # 4
+    a.bvc("p16a_s_loop", same_page=True)  # 3 / 2  -> 9*Y - 1
+    a.tya()                          # 2
+    a.sta_abx(OUT_BASE)              # 5
+    a.label("p16a_s_pad")
+    a.nop()                          # 2
+    a.iny()                          # 2
+    a.cpy_imm(12)                    # 2
+    a.bcc("p16a_s_pad", same_page=True)   # 3 / 2  -> 9*(12-Y) - 1
+    a.rts()                          # 6  (total inside sub: 2 + 9*12 + 2 + 5 - 2 = 115 -> 111 + 4!)
+
+    a.label("p16b_poll_sub")
+    a.ldy_imm(0x00)
+    a.label("p16b_s_loop")
+    a.iny()
+    a.bit_abs(PPUSTATUS)
+    a.bvs("p16b_s_loop", same_page=True)
+    a.tya()
+    a.sta_abx(OUT_BASE + 0x10)
+    a.label("p16b_s_pad")
+    a.nop()
+    a.iny()
+    a.cpy_imm(12)
+    a.bcc("p16b_s_pad", same_page=True)
+    a.rts()
+
+    emit_sync_vbl_sub(a)
+    return a.build_nrom(reset_label="reset", chr_data=_make_probe_chr())
+
+
+def build_p17_mid_2000_nt():
+    """Probe 17: Mid-rendering $2000 nametable select write near horizontal copy (dot 257).
+
+    Uses vertical mirroring (flags6=1): NT0 ($2000) is transparent, NT1 ($2400)
+    has solid opaque tile 1 on row 5 ($24A0). Sprite 0 is a single pixel at
+    (x=16, y=41). Sweeps `STA $2000 = $01` one PPU dot at a time across 20 dots
+    centered on scanline 40 dot 257 (where horizontal bits copy t -> v), then
+    reads `$2002 & $40` on scanline 41 after x=16.
+
+    Output:
+      $0300..$0313 (20 bytes): $2002 & $40 (40 = NT1 took effect on line 41; 00 = NT0).
+    """
+    a = Asm(0xC000)
+    a.label("reset")
+    emit_reset_preamble(a)
+
+    def bg_fn(asm):
+        # Clear NT1 ($2400) then fill row 5 ($24A0) with solid tile 1.
+        asm.lda_imm(0x24)
+        asm.sta_abs(PPUADDR)
+        asm.lda_imm(0x00)
+        asm.sta_abs(PPUADDR)
+        asm.ldx_imm(0x04)
+        asm.ldy_imm(0x00)
+        asm.label("__clr_nt1")
+        asm.sta_abs(PPUDATA)
+        asm.iny()
+        asm.bne("__clr_nt1")
+        asm.dex()
+        asm.bne("__clr_nt1")
+        addr = 0x2400 + 5 * 32
+        asm.lda_imm((addr >> 8) & 0xFF)
+        asm.sta_abs(PPUADDR)
+        asm.lda_imm(addr & 0xFF)
+        asm.sta_abs(PPUADDR)
+        asm.lda_imm(1)
+        for _ in range(32):
+            asm.sta_abs(PPUDATA)
+
+    emit_fill_palette_and_nt(a, bg_tiles_fn=bg_fn, sprite0=(40, 8, 0x00, 16))
+    a.jsr("sync_vbl")
+    # T_sync = (241, 2).
+    # (241, 2) -> (40, 257) = 7159 + 40*341 + 257 = 21056 dots = 7018.67 cycles.
+    # Start sweep 19 dots earlier (7012 cycles) so the dot-257 transition is centered.
+    a.ldx_imm(0x00)
+    a.delay_y(2500 - 10, "p17_init")
+    a.label("p17_loop")
+    a.lda_imm(0x00)
+    a.sta_abs(PPUCTRL)       # NT0
+    a.sta_abs(PPUADDR)
+    a.sta_abs(PPUADDR)
+    a.lda_imm(0x1E)
+    a.sta_abs(PPUMASK)
+    # Elapsed = 18 cycles. Target STA $2000 completes at T_sync + 7012.
+    a.delay_y(7012 - 2500 - 18 - 6, "p17_to_w")
+    a.lda_imm(0x01)          # select NT1
+    a.sta_abs(PPUCTRL)
+    # Wait past scanline 41 pixel 16 (~100 dots later -> +60 cycles = 180 dots).
+    a.delay_y(60, "p17_wait")
+    a.lda_abs(PPUSTATUS)
+    a.and_imm(0x40)
+    a.sta_abx(OUT_BASE)
+    a.lda_imm(0x00)
+    a.sta_abs(PPUMASK)
+    a.sta_abs(PPUCTRL)
+    a.inx()
+    a.cpx_imm(20)
+    a.beq("p17_done")
+    used = 18 + (7012 - 2500 - 24) + 6 + 60 + 4 + 2 + 5 + 2 + 4 + 4 + 2 + 2 + 2
+    a.delay_y(29781 - used - 3, "p17_step")
+    a.jmp("p17_loop")
+
+    a.label("p17_done")
+    emit_done(a)
+    emit_sync_vbl_sub(a)
+    return a.build_nrom(reset_label="reset", chr_data=_make_probe_chr(), flags6=1)
+
+
+def build_p18_io_latch_decay():
+    """Probe 18: PPU I/O latch decay duration (UNPINNED DEFAULT_LATCH_DECAY_DOTS).
+
+    https://www.nesdev.org/wiki/PPU_registers
+    Writes $FF to $2003 (populates io_latch without refreshing again), then
+    reads write-only $2000 after 0, 15, 30, 35, 37, 40, and 60 frames (~0, 250,
+    500, 583, 617, 667, and 1000 ms on NTSC).
+
+    Output:
+      $0300..$0306 (7 bytes): $2000 open-bus value at each cumulative frame mark.
+    """
+    a = Asm(0xC000)
+    a.label("reset")
+    emit_reset_preamble(a, skip_warmup=True)
+    # Seed io_latch with $FF via $2003.
+    a.lda_imm(0xFF)
+    a.sta_abs(OAMADDR)
+    # Cumulative frame marks: 0, 3, 6, 10, 14, 18, 24, 30, 36, 42, 60.
+    deltas = [0, 3, 3, 4, 4, 4, 6, 6, 6, 6, 18]
+    for idx, d in enumerate(deltas):
+        if d > 0:
+            # 1 NTSC frame (rendering off) = 29,781 cycles (exact wait avoids $2002 reads!).
+            a.delay_xy(d * 29781, f"p18_d_{idx}")
+        a.lda_abs(PPUCTRL)
+        a.sta_abs(OUT_BASE + idx)
+    emit_done(a)
+    return a.build_nrom(reset_label="reset")

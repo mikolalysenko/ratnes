@@ -176,6 +176,10 @@ def run_trace(
             proc.kill()
             proc.wait()
             raise
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
 
     elapsed = round(time.monotonic() - t0, 3)
     power_on = {
