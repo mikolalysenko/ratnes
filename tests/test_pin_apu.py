@@ -12,11 +12,17 @@ import unittest
 from harness import APUCHECK
 
 # https://www.nesdev.org/wiki/APU_Noise
+NOISE_PERIOD_NTSC = [
+    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
+]
 NOISE_PERIOD_PAL = [
     4, 8, 14, 30, 60, 88, 118, 148, 188, 236, 354, 472, 708, 944, 1890, 3778,
 ]
 
 # https://www.nesdev.org/wiki/APU_DMC
+DMC_RATE_NTSC = [
+    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
+]
 DMC_RATE_PAL = [
     398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118, 98, 78, 66, 50,
 ]
@@ -59,12 +65,10 @@ def _parse_trace(lines):
 
 
 class PalTablePinTests(unittest.TestCase):
-    def test_noise_period_table_pal_all_16(self):
-        # Verify every PAL noise rate index $0..$F produces LFSR shifts at the
-        # exact CPU-cycle period listed on https://www.nesdev.org/wiki/APU_Noise.
-        # On each rate index, checking 20 full periods and also checking one
-        # cycle before the first shift catches both -1 and +1 errors.
-        for idx, period in enumerate(NOISE_PERIOD_PAL):
+    def _check_noise_table(self, table, pal):
+        # Verify every noise rate index $0..$F produces LFSR shifts at the exact
+        # CPU-cycle period listed on https://www.nesdev.org/wiki/APU_Noise.
+        for idx, period in enumerate(table):
             with self.subTest(index=idx, period=period):
                 cmds = [
                     "w 4015 08",
@@ -72,16 +76,10 @@ class PalTablePinTests(unittest.TestCase):
                     f"w 400E {idx:02X}",
                     "w 400F 08",
                     "c 1",        # flush length; shifts LFSR once since timer starts at 0
+                    f"trace {20 * period}",
                 ]
-                # Check just before each shift (period - 1) and right at each shift.
-                # LFSR after 1 step from 1 is 0x4000 (bit 0 = 0 -> vol 15).
-                # Step 15 -> first transition where bit 0 becomes 1? Simpler: check
-                # exact transitions via trace over 20 * period cycles.
-                cmds.append(f"trace {20 * period}")
-                out = _run_apu(cmds, pal=True)
+                out = _run_apu(cmds, pal=pal)
                 events = _parse_trace(out)
-                # Verify every observed transition aligns to an exact multiple of `period`
-                # and matches the expected 15-bit LFSR sequence (mode 0).
                 shift = _lfsr_step(1, mode=False)  # after initial `c 1`
                 prev_vol = 0 if (shift & 1) else 15
                 expected_events = []
@@ -89,18 +87,15 @@ class PalTablePinTests(unittest.TestCase):
                     shift = _lfsr_step(shift, mode=False)
                     vol = 0 if (shift & 1) else 15
                     if vol != prev_vol:
-                        # Cycle count is 1 (initial `c 1`) + step * period
                         expected_events.append((1 + step * period, vol))
                         prev_vol = vol
                 got_events = [(cyc, lv[3]) for cyc, lv in events]
                 self.assertEqual(got_events, expected_events)
 
-    def test_dmc_rate_table_pal_all_16(self):
-        # Verify every PAL DMC rate index $0..$F shifts sample bits at the exact
+    def _check_dmc_table(self, table, pal):
+        # Verify every DMC rate index $0..$F shifts sample bits at the exact
         # CPU-cycle period listed on https://www.nesdev.org/wiki/APU_DMC.
-        # Byte $55 alternates bits (1, 0, 1, 0, 1, 0, 1, 0) so every single
-        # bit shift changes output_level by +/-2.
-        for idx, period in enumerate(DMC_RATE_PAL):
+        for idx, period in enumerate(table):
             with self.subTest(index=idx, period=period):
                 cmds = [
                     "w 4011 40",  # output_level = 64
@@ -111,15 +106,55 @@ class PalTablePinTests(unittest.TestCase):
                     "supply 55",
                     f"trace {17 * period}",
                 ]
-                out = _run_apu(cmds, pal=True)
+                out = _run_apu(cmds, pal=pal)
                 events = _parse_trace(out)
                 levels = [lv[4] for _, lv in events]
                 self.assertEqual(levels, [66, 64, 66, 64, 66, 64, 66, 64])
                 for i in range(1, len(events)):
                     self.assertEqual(events[i][0] - events[i - 1][0], period)
 
+    def test_noise_period_table_pal_all_16(self):
+        self._check_noise_table(NOISE_PERIOD_PAL, pal=True)
+
+    def test_noise_period_table_ntsc_all_16(self):
+        self._check_noise_table(NOISE_PERIOD_NTSC, pal=False)
+
+    def test_dmc_rate_table_pal_all_16(self):
+        self._check_dmc_table(DMC_RATE_PAL, pal=True)
+
+    def test_dmc_rate_table_ntsc_all_16(self):
+        self._check_dmc_table(DMC_RATE_NTSC, pal=False)
+
 
 class FrameCounterResetDelayPinTests(unittest.TestCase):
+    def _check_5step_wrap(self, pal, q5, wrap):
+        # https://www.nesdev.org/wiki/APU_Frame_Counter
+        # After a full 5-step sequence wraps at `wrap` (37282 NTSC / 41566 PAL),
+        # load length=2 right before the wrap and verify the second sequence's
+        # half-frame tick expires it on exact cycle `wrap + q5` (not ±1 or ±2).
+        cmds = [
+            "w 4017 80",
+            "c 3",              # enter 5-step mode at cycle 0
+            "w 4015 01",
+            "w 4000 10",        # halt=0
+            f"c {q5}",          # first sequence q5 just fired
+            "w 4003 18",        # reload length=2 (flushed on next cycle)
+            f"c {wrap - q5}",   # reach wrap boundary (cycle -> 0)
+            f"c {q5 - 1}",      # 1 cycle before 2nd q5 (length 1)
+            "r",
+            "c 1",              # exact 2nd q5 (length 1 -> 0)
+            "r",
+        ]
+        out = _run_apu(cmds, pal=pal)
+        self.assertEqual(out[0], "01")
+        self.assertEqual(out[1], "00")
+
+    def test_ntsc_5step_wrap_at_37282(self):
+        self._check_5step_wrap(pal=False, q5=37281, wrap=37282)
+
+    def test_pal_5step_wrap_at_41566(self):
+        self._check_5step_wrap(pal=True, q5=41565, wrap=41566)
+
     def test_frame_counter_reset_delay_both_parities(self):
         # https://www.nesdev.org/wiki/APU_Frame_Counter
         # On reset in 5-step mode, the pending rewrite takes effect 3 CPU cycles
