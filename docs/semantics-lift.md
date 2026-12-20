@@ -696,23 +696,23 @@ Measurements below compare round 4 against the round 5 **proof-checked**
      instruction strictly before `152` enables the DMC channel.
    - Conditional on Theorem R1 (NTSC only, standard US NES controllers, power-on
      `vblank = false`).
+4. **Latest `from-start` run** (`main` `6354c58d`, hosted run `50652512381`,
+   same flags, goals, and program checks): `accepted 155 clock=from-start`
+   (`577 s`, peak `782 MiB` on the shared builder; certificate is private and
+   not named or hashed here).
 
 ### What limits it
 
-1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.** Even with
-   straight-line stepping, exact+wild buckets, and zero-copy RAM tables (which
-   bring the 152-frame file down to ~2 minutes and ~721 MiB), each abstract
-   instruction step still copies the 4 KiB abstract RAM arrays across `AbsBus`
-   and `StepOut` and allocates small temporary `Vec`s in `abs_ops`. Replacing
-   `AbsBus`/`StepOut` RAM arrays with a small `RamDelta` applied in place along
-   straight-line runs would remove most of the remaining runtime.
+1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.**
+   Even with straight-line stepping, exact+wild buckets, and zero-copy RAM
+   tables (152-frame file: ~2 min, ~721 MiB), each step still copies 4 KiB
+   across `AbsBus`/`StepOut` and allocates temporary `Vec`s in `abs_ops`.
+   An in-place `RamDelta` removes most remaining cost.
 2. **Removing the 3× sprite-rotation phase multiplier in the generator.**
-   Masked indexed RAM writes are now proved and preserve the byte just beyond
-   the sprite table under a two-bit alignment mask, but collapsing the three
-   phases of the routine that rotates the order of the sprites in the generator
-   also requires cutting its sprite-table update loop so unknown-phase carries
-   do not branch exponentially. Doing so would cut the demonstration member and
-   step counts roughly in thirds.
+   Masked indexed RAM writes preserve the byte beyond the sprite table under
+   a two-bit mask, but collapsing the three sprite-rotation phases also needs
+   a cut inside the table-update loop so unknown-phase carries do not branch
+   exponentially. That would cut demo members and steps roughly in thirds.
 3. **No relation between bytes, and no arithmetic modulo a constant.** Closing
    the demonstration still needs four explicit phases of a frame counter modulo
    four and a split on one more of its bits, and a loop that counts down a table

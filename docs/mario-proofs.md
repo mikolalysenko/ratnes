@@ -121,8 +121,8 @@ $$\text{verify\_certificate\_bytes}(\text{prg}, \text{bytes}) \equiv \text{Ok}(T
 
 ### B. Established & Measured on *Super Mario Bros.* Today
 
-**Statement 7 — First Machine-Checked Full-Console Lower Bound (`≥ 152` Frames from Start) (`Proved` in `R1Console` + CI-checked `liftcheck`: [semantics-lift.md](semantics-lift.md), [semantics-r1.md](semantics-r1.md))**
-Using the hosted job's **proof-checked `liftcheck` binary** (`ratnes-checked`, run `50640968824`, SHA-256 `a7e40786…dc16`) on the real *Super Mario Bros.* NTSC NROM image with `wait_for_start = true` (the theorem's `from-start` clock) and `require_dmc_silent = true`, `liftcheck` returned **`accepted 152`** in **`225.059 s`** (`738,192 KiB` peak RAM) on a `507,781,968`-byte RLFT v1 certificate (`107,287` members, `125,315,836` `RamRec` entries, SHA-256 `b3c4e4a0…aad6`). By `verify_certificate_claim` and `R1Console.lower` (no `Chips` premise), this establishes that for every Reset-free NTSC run from power-on RAM zero (`vblank = false`, standard US NES controllers) with **arbitrary 256-byte inputs on both controllers on every CPU cycle**, the game cannot reach World 8 victory in fewer than **152 frames from the first Start press** — closing the entire startup, title screen, 12-phase demonstration loop, return to title, and World 1-1 loading stretch. (On the `from-power-on` clock, the `26`-tick boot certificate also checks in `1.252 s` on the proof-checked binary.)
+**Statement 7 — Machine-Checked Full-Console Lower Bound (`≥ 155` Frames from Start) (`Proved` in `R1Console` + CI-checked `liftcheck`: [semantics-lift.md](semantics-lift.md), [semantics-r1.md](semantics-r1.md))**
+Using the hosted job's **proof-checked `liftcheck` binary** (`main` `6354c58d`, hosted run `50652512381`) on the real *Super Mario Bros.* NTSC NROM image with the same flags, goals, and program checks as the earlier `152`-frame run (`wait_for_start = true`, `require_dmc_silent = true`), `liftcheck` returned **`accepted 155 clock=from-start`** in **`577 s`** (`782 MiB` peak RAM on the shared builder; the certificate itself is private and not named or hashed here). By `verify_certificate_claim` and `R1Console.lower` (no `Chips` premise), this establishes that for every Reset-free NTSC run from power-on RAM zero (`vblank = false`, standard US NES controllers) with **arbitrary 256-byte inputs on both controllers on every CPU cycle**, the game cannot reach World 8 victory in fewer than **155 frames from the first Start press** — extending past the earlier `152`-frame startup, title, demonstration, and loading bound (`225.059 s`, `738,192 KiB`, run `50640968824`). (On the `from-power-on` clock, the `26`-tick boot certificate also checks in `1.252 s` on the proof-checked binary.)
 
 **Statement 8 — Exhaustive Local Lower Bound (`+1 px` in World 1-1) (`Search-established`, no CPU premise: [search.md](search.md), [semantics-search.md](semantics-search.md))**
 Let $s_{195}$ be the state after 195 prefix frames of TASVideos #1715 (World 1-1 standstill
@@ -198,13 +198,13 @@ $$\Delta f_{\text{stage}} \;\ge\; \Delta f_{\text{phys}} + \big((\phi_0 - \Delta
 *(In `8-4`, touching the axe enters victory mode directly without waiting for the 21-frame bus;
 pipes within a level also bypass the 21-step wait.)*
 
-**Target 14 — Scaling from `T = 152` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
+**Target 14 — Scaling from `T = 155` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
 The reduction pipeline itself is now **proved and discharged on `main`**:
 
 - **Theorem R1 (`R1Console.lower` & `R1Console.exact` — `Proved` on `main`, zero `Chips` premise):**
   discharged from `crates/{cpu,ppu,cart,nes}` contracts; remaining scope to widen is `PowerOn` `vblank` / sprite-overflow flags (`#30`) and nametable RAM.
 - **Theorem R3 (`verify_certificate_claim` / `liftcheck` — `Proved` on `main`, byte-level parser contract closed):**
-  already verified **`T = 152` frames on the `from-start` clock** on the real SMB ROM using the hosted job's proof-checked binary (`225 s`, `738 MiB`). Remaining work for play-phase certificates (`16,398+ → T*`): add indirect-Y RAM range writes (~40–60 lines of proof), in-place `RamDelta` straight-line updates, and encode the `1.0B`-tested potential and relational counter domains as RLFT members.
+  already verified **`T = 155` frames on the `from-start` clock** on the real SMB ROM using the hosted job's proof-checked binary (`577 s`, `782 MiB`, run `50652512381`). Remaining work for play-phase certificates (`16,398+ → T*`): add indirect-Y RAM range writes (~40–60 lines of proof), in-place `RamDelta` straight-line updates, and encode the `1.0B`-tested potential and relational counter domains as RLFT members.
 
 **Target 15 — Global Optimality of *Super Mario Bros.* (`Ultimate Goal`)**
 In AnTT-style notation over the completed console specification:
@@ -297,12 +297,12 @@ flowchart BT
         R["crates/exact Direct.Answer (NO CPU premise) ✓"]
     end
 
-    subgraph Game["Layer 3 · Discharged R1, Verified R3 (T=152) & Potential"]
+    subgraph Game["Layer 3 · Discharged R1, Verified R3 (T=155) & Potential"]
         G1["+1px W1-1 local bound (6f, CI binary, no CPU hyp) ✓"]
         G2["Theorem R1: R1Console.lower / .exact ✓\n(Discharged on main; NO Chips premise!)"]
-        G4["Theorem R3: liftcheck Round 5 ✓\n(CI binary ACCEPTED T=152 from-start in 225s!)"]
+        G4["Theorem R3: liftcheck Round 5 ✓\n(CI binary ACCEPTED T=155 from-start in 577s!)"]
         G3["Play-Phase Potential & Attacks (Measured)\n16,398 potential · 3.99B attack steps"]
-        Certificate["Full-game RLFT play certificate\n(152 → 16,398+ → T*)"]
+        Certificate["Full-game RLFT play certificate\n(155 → 16,398+ → T*)"]
         U1["Upper Bound Witness\nTAS #1715: 17,826f / 17,809 L-steps ✓"]
     end
 

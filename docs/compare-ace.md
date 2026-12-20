@@ -16,13 +16,13 @@ no hardware fact on its own; hardware behaviour is cited to the NESdev wiki and 
 
 Before reading the movie, [docs/optimality.md](optimality.md) assumed that 6012M *"resets the
 console in the middle of frames to corrupt memory"*. Inspecting all 5,788,209 input records of
-`6012_onehundredthcoin-smb-ace.bk2` and its companion verification movie
-`SMB1_BadApple_SMB3Setup.bk2` shows something different:
+`6012_onehundredthcoin-smb-ace.bk2` and its companion SMB3 setup verification
+movie shows something different:
 
 - **`6012_onehundredthcoin-smb-ace.bk2` contains zero `Power` presses, zero `Reset` presses, and
   zero non-zero `Reset Cycle` values.**
 - Instead, the console-verified run is a **two-cartridge hot-swap**:
-  1. On hardware (verified separately in `SMB1_BadApple_SMB3Setup.bk2`, 47 vertical blanks / 3,320
+  1. On hardware (verified separately in the companion SMB3 setup movie, 47 vertical blanks / 3,320
      SubNESHawk records on *Super Mario Bros. 3 (U) (PRG1) [!]*, SHA-1
      `6BD518E85EB46A4252AF07910F61036E84B020D1`, also with zero soft resets), SMB3 subframe
      controller ACE writes a small 6502 loader and SMB1 warm-boot markers into the NES's 2 KiB
@@ -307,7 +307,7 @@ VBlank/strobe dot), `ratnes` replays **all 5,788,209 / 5,788,209 records** to co
 | Last frame of movie input | **Frame 17,588** | Record 5,788,209 (`523,778,658` cycles, `0:04:52.650`) |
 | First frame at whose end the end condition holds | **Frame 17,608** | 20 zero-input frames after movie end (`524,372,673` cycles, `0:04:52.982`) |
 | **Elapsed frames on project clock (both ends included)** | **17,577 frames** | `17,608 - 32 + 1` (SMB1 phase only); **249 frames faster** than published warps run 1715M (`17,826` frames) |
-| Including SMB3 setup + cart hot-swap (`8991S`) | **~17,656 frames** | +47 vblanks in `SMB1_BadApple_SMB3Setup.bk2` + hot-swap (~71 frames faster than 1715M from power-on) |
+| Including SMB3 setup + cart hot-swap (`8991S`) | **~17,656 frames** | +47 vblanks in the companion SMB3 setup movie + hot-swap (~71 frames faster than 1715M from power-on) |
 
 ### What this means for `docs/optimality.md`
 
