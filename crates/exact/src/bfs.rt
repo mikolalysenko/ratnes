@@ -1,8 +1,9 @@
-//! Layer-by-layer producer. Two layers of saves and one layer of keys are
-//! resident. No ROM or snapshot is retained in the graph of observations.
+//! Layer-by-layer producer. The audit book owns both live frontiers.
+//! The seen table suggests merges. Only the checker can accept them.
 #![dialect(Rust)]
 
-use nes::{Input, Nes, Output};
+use nes::{Nes, Output};
+use crate::audit::{self, Book};
 use search::{hash128, table::SeenTable, tree::SearchTree};
 use crate::{Edge, End, Query, Row, Verdict};
 use crate::rules::{Class, classify};
@@ -16,7 +17,6 @@ pub struct Stats {
 }
 
 struct Saved {
-    bytes: Vec<u8>,
     id: usize,
 }
 
@@ -28,19 +28,17 @@ struct Work {
     next: Vec<Saved>,
 }
 
-fn snapshot(nes: &Nes, id: usize) -> Saved
+fn snapshot(id: usize) -> Saved
     ensures number { result.id ≡ id }
 {
-    let mut bytes = Vec::new();
-    nes.save(&mut bytes);
-    Saved { bytes, id }
+    Saved { id }
 }
 
 /// An index in this layer's table names the same slot in the next frontier.
 /// The table always compares the full key on hash hits.
 fn live(
     nes: &Nes, q: &Query, parent: usize, pad: u8, work: &mut Work,
-    rows: &mut Vec<Row>, stats: &mut Stats,
+    size: usize, stats: &mut Stats,
 ) -> Result<End, Verdict>
     ensures link { specs.Linked work.new result }
 {
@@ -57,11 +55,10 @@ fn live(
             return Err(Verdict::StateLimit(stats.depth));
         }
         let id = work.tree.push(parent, pad);
-        if id != rows.len() {
+        if id != size {
             return Err(Verdict::InvalidEvidence);
         }
-        rows.push(Row { depth: stats.depth, edges: Vec::new() });
-        work.next.push(Saved { bytes: work.key.clone(), id });
+        work.next.push(snapshot(id));
     } else {
         stats.duplicates = stats.duplicates.saturating_add(1);
     }
@@ -76,49 +73,64 @@ fn live(
 /// Output is write-only with respect to machine state.
 fn step(
     nes: &mut Nes, q: &Query, parent: &Saved, pad: u8, work: &mut Work,
-    rows: &mut Vec<Row>, stats: &mut Stats,
+    rows: &mut Vec<Row>, stats: &mut Stats, root: &Nes, book: &mut Book,
 ) -> Result<Edge, Verdict>
+    requires prior { specs.Audited root.now q.now rows.old book.old }
+    ensures valid { specs.Audited root.now q.now rows.new book.new }
     ensures tagged { specs.Tagged nes.new.ram q.now work.new pad result }
 {
-    if nes.restore(&parent.bytes).is_err() {
-        return Err(Verdict::RestoreFailed(stats.depth));
-    }
-    nes.run_frame(Input { pads: [pad, 0], reset: false }, &mut work.out);
+    let call = match audit::advance(root, book, parent.id, pad, nes, &mut work.out) {
+        Some(c) => c,
+        None => return Err(Verdict::RestoreFailed(stats.depth)),
+    };
     stats.expanded = stats.expanded.saturating_add(1);
-    match classify(&nes.ram, &q.goals, &q.avoids) {
+    let to = match classify(&nes.ram, &q.goals, &q.avoids) {
         Class::Avoid => {
             stats.avoided = stats.avoided.saturating_add(1);
-            Ok(Edge { pad, to: End::Cut })
+            End::Cut
         }
-        Class::Win => Ok(Edge { pad, to: End::Hit }),
-        Class::Live => match live(nes, q, parent.id, pad, work, rows, stats) {
-            Ok(to) => Ok(Edge { pad, to }),
-            Err(v) => Err(v),
+        Class::Win => End::Hit,
+        Class::Live => match live(nes, q, parent.id, pad, work, rows.len(), stats) {
+            Ok(t) => t,
+            Err(v) => return Err(v),
         },
+    };
+    let edge = Edge { pad, to };
+    if !audit::accept(root, q, book, rows, parent.id, edge, nes, call) {
+        return Err(Verdict::InvalidEvidence);
     }
+    if let End::Next(id) = to {
+        if id == rows.len() {
+            audit::blank(root, q, book, rows, stats.depth);
+        }
+    }
+    if !audit::append(root, q, book, rows, parent.id, edge) {
+        return Err(Verdict::InvalidEvidence);
+    }
+    Ok(edge)
 }
 
 fn expand(
     nes: &mut Nes, q: &Query, parent: &Saved, work: &mut Work,
-    rows: &mut Vec<Row>, stats: &mut Stats,
-) -> Option<Verdict> {
+    rows: &mut Vec<Row>, stats: &mut Stats, root: &Nes, book: &mut Book,
+) -> Option<Verdict>
+    requires prior { specs.Audited root.now q.now rows.old book.old }
+    ensures valid { specs.Audited root.now q.now rows.new book.new }
+{
     let mut j = 0;
     while j < q.moves.len() {
         let pad = q.moves[j];
-        let edge = match step(nes, q, parent, pad, work, rows, stats) {
+        let edge = match step(nes, q, parent, pad, work, rows, stats, root, book) {
             Err(v) => return Some(v),
             Ok(t) => t,
         };
-        if parent.id >= rows.len() {
-            return Some(Verdict::InvalidEvidence);
-        }
-        rows[parent.id].edges.push(edge);
         if let End::Hit = edge.to {
             let id = work.tree.push(parent.id, pad);
             return Some(Verdict::Found(work.tree.path(id)));
         }
         j += 1;
     }
+    audit::discard(root, q, rows, book, parent.id);
     None
 }
 
@@ -146,6 +158,7 @@ fn parent(rows: &[Row], moves: &[u8], hint: &[u8]) -> Option<usize> {
 // leaves the producer's arena and slot order untouched.
 fn preferred(
     nes: &mut Nes, q: &Query, rows: &[Row], cur: &[Saved], hint: &[u8],
+    root: &Nes, book: &Book,
 ) -> Option<usize> {
     if cur.is_empty() || hint.is_empty() {
         return None;
@@ -162,11 +175,13 @@ fn preferred(
         return None;
     }
     let i = id - cur[0].id;
-    if i >= cur.len() || cur[i].id != id || nes.restore(&cur[i].bytes).is_err() {
+    if i >= cur.len() || cur[i].id != id {
         return None;
     }
     let mut out = Output::new();
-    nes.run_frame(Input { pads: [pad, 0], reset: false }, &mut out);
+    if audit::advance(root, book, id, pad, nes, &mut out).is_none() {
+        return None;
+    }
     match classify(&nes.ram, &q.goals, &q.avoids) {
         Class::Win => Some(i),
         _ => None,
@@ -175,16 +190,19 @@ fn preferred(
 
 fn layer(
     nes: &mut Nes, q: &Query, cur: &[Saved], work: &mut Work,
-    rows: &mut Vec<Row>, stats: &mut Stats, hint: &[u8],
-) -> Option<Verdict> {
+    rows: &mut Vec<Row>, stats: &mut Stats, hint: &[u8], root: &Nes, book: &mut Book,
+) -> Option<Verdict>
+    requires prior { specs.Audited root.now q.now rows.old book.old }
+    ensures valid { specs.Audited root.now q.now rows.new book.new }
+{
     work.next.clear();
     work.seen.clear();
     if stats.depth == hint.len() as u64 {
-        if let Some(i) = preferred(nes, q, rows, cur, hint) {
+        if let Some(i) = preferred(nes, q, rows, cur, hint, root, book) {
             if i < cur.len() {
                 // Record a normal row, with every column up to the hit.
                 // A disagreement must not create an out-of-order frontier.
-                return match expand(nes, q, &cur[i], work, rows, stats) {
+                return match expand(nes, q, &cur[i], work, rows, stats, root, book) {
                     Some(v) => Some(v),
                     None => Some(Verdict::InvalidEvidence),
                 };
@@ -193,7 +211,7 @@ fn layer(
     }
     let mut i = 0;
     while i < cur.len() {
-        if let Some(v) = expand(nes, q, &cur[i], work, rows, stats) {
+        if let Some(v) = expand(nes, q, &cur[i], work, rows, stats, root, book) {
             return Some(v);
         }
         i += 1;
@@ -203,9 +221,13 @@ fn layer(
 
 pub fn generate(
     nes: &mut Nes, q: &Query, rows: &mut Vec<Row>, log: &mut Vec<Stats>, hint: &[u8],
-) -> Verdict {
+    root: &Nes, book: &mut Book,
+) -> Verdict
+    requires prior { specs.Audited root.now q.now rows.old book.old }
+    ensures valid { specs.Audited root.now q.now rows.new book.new }
+{
     if let Class::Live = classify(&nes.ram, &q.goals, &q.avoids) {
-        rows.push(Row { depth: 0, edges: Vec::new() });
+        audit::blank(root, q, book, rows, 0);
     } else {
         // The checker resolves the root directly from the original RAM.
         return Verdict::InvalidEvidence;
@@ -214,12 +236,12 @@ pub fn generate(
         seen: SeenTable::new(), key: Vec::new(), tree: SearchTree::new(),
         out: Output::new(), next: Vec::new(),
     };
-    let mut cur = vec![snapshot(nes, 0)];
+    let mut cur = vec![snapshot(0)];
     let mut d: u64 = 0;
     while d < q.depth && !cur.is_empty() {
         d += 1;
         let mut s = Stats { depth: d, states: 0, expanded: 0, duplicates: 0, avoided: 0 };
-        let stop = layer(nes, q, &cur, &mut work, rows, &mut s, hint);
+        let stop = layer(nes, q, &cur, &mut work, rows, &mut s, hint, root, book);
         s.states = work.next.len();
         log.push(s);
         if let Some(v) = stop {
