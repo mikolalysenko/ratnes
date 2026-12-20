@@ -17,7 +17,7 @@ from Rattle.ppu.specs.Sprites use
     spr_copy_oam_row0, spr_eval_step, spr_fetch_step, spr_new, spr_sample_pixel, spr_shift_all
 from Rattle.ppu.specs.Timing use
     advance_dot_ppu, advance_dot_video, copy_horizontal, copy_vertical,
-    dots_to_vblank, increment_x, increment_y, region_timing
+    dots_to_vblank, increment_x, increment_y, increment_y_v, region_timing
 from Rattle.ppu.types use FrontLoader, Ignored, Ppu, ResetWiring, Video, timing-RegionTiming as RegionTiming
 from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ⊤, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.List use get_or, replicate, set
@@ -225,6 +225,25 @@ ppu_flush_pixel ppu y x vid =
   let at = y * 256 + x in
   (ppu1, record vid { pixels = set vid.pixels at pixel })
 
+-- Simultaneous vertical increment ($2007) and pre-render dots 280..=304 vertical
+-- copy from `t`: bitwise-AND vertical component ($7BE0) into both `v` and `t`.
+-- https://www.nesdev.org/wiki/Errata#Video
+abbrev pub conflict_vertical : Ppu → Ppu
+conflict_vertical ppu =
+  let vert = bit_and (bit_and ppu.v ppu.t) 31712 in
+  record ppu {
+    v = bit_or (bit_and ppu.v 1055) vert;
+    t = bit_or (bit_and ppu.t 1055) vert;
+  }
+
+abbrev pub apply_copy_vertical : Bool → Ppu → Ppu
+apply_copy_vertical r7 ppu =
+  let vert = bit_and (bit_and ppu.v ppu.t) 31712 in
+  record ppu {
+    v = cond r7 (bit_or (bit_and ppu.v 1055) vert) (bit_or (bit_and ppu.v 33823) (bit_and ppu.t 31712));
+    t = cond r7 (bit_or (bit_and ppu.t 1055) vert) ppu.t;
+  }
+
 -- Completes a deferred `$2007` read state machine at dot 0 (or on render disable).
 abbrev pub finish_pending_ppudata_read : Ppu → Cart → (Ppu × Cart)
 finish_pending_ppudata_read ppu c =
@@ -235,7 +254,12 @@ finish_pending_ppudata_read ppu c =
   (increment_y (increment_x ppu1), c1)
 
 -- Applies a delayed PPUMASK ($2001) rendering-enable transition.
+-- When rendering turns off, drives the low 14 bits of `v` (including
+-- `$3F00-$3FFF`) onto the external PPU address bus without pulsing ALE
+-- (so `addr_latch` is preserved).
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+-- https://www.nesdev.org/wiki/PPU_pinout
 abbrev pub ppu_apply_mask_active : Ppu → ℕ → ℕ → RegionTiming → Cart → (Ppu × Cart)
 ppu_apply_mask_active ppu line dot t c =
   let was = ppu.rendering_active in
@@ -249,9 +273,10 @@ ppu_apply_mask_active ppu line dot t c =
      let p2 = cond (ltb 0 p1.v_copy_delay)
        (record p1 { v = p1.t; v_copy_delay = 0 })
        p1 in
-     cond (ltb 0 p2.ppudata_read_pending)
+     let r = cond (ltb 0 p2.ppudata_read_pending)
        (finish_pending_ppudata_read p2 c)
-       (p2, c))
+       (p2, c) in
+     (r.0, cart_ppu_addr r.1 (bit_and r.0.v 16383)))
     (p0, c)
 
 -- Dot-0/dot-1 preamble of `ppu_tick_visible` (kept non-`abbrev` to avoid
@@ -283,7 +308,7 @@ ppu_tick_visible_rest rendering dot p2 c1 =
   cond rendering
     (let f = bg_fetch_step (bg_shift p2) dot c1 in
      let p3 = cond (leb dot 64) (spr_clear_step f.0 dot) (spr_eval_step f.0 dot) in
-     let p4 = cond (eqb dot 256) (increment_y p3) p3 in
+     let p4 = record p3 { v = cond (eqb dot 256 && not (eqb p2.ppudata_read_pending 1)) (increment_y_v p3.v) p3.v } in
      (p4, f.1))
     (p2, c1)
 
@@ -412,13 +437,14 @@ ppu_tick_pre_render ppu dot c =
         let p4 = cond (eqb dot 64 || eqb dot 256)
           (record p3 { spr = record p3.spr { oam2_addr = 0 } })
           p3 in
-        let p5 = cond (eqb dot 256) (increment_y p4) p4 in
+        let p5 = record p4 { v = cond (eqb dot 256 && not (eqb p2.ppudata_read_pending 1)) (increment_y_v p4.v) p4.v } in
         (p5, f.1))
      (cond (leb 257 dot && leb dot 320)
-       (let p3 = record p2 { oam_addr = 0 } in
+       (let r7 = eqb p2.ppudata_read_pending 1 in
+        let p3 = record p2 { oam_addr = 0 } in
         let f = spr_fetch_step p3 dot c1 in
         let p4 = cond (eqb dot 257) (copy_horizontal f.0) f.0 in
-        let p5 = cond (leb 280 dot && leb dot 304) (copy_vertical p4) p4 in
+        let p5 = cond (leb 280 dot && leb dot 304) (apply_copy_vertical r7 p4) p4 in
         (p5, f.1))
        (ppu_tick_pre_render_prefetch p2 dot c1)))
 
