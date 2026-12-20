@@ -23,7 +23,7 @@ not a fact about the game.
 | Cartridge | The NROM image that TASVideos lists as `Super Mario Bros. (W) [!]` (the SHA-1 is in `tools/compare/corpus/smb_runs.json`) | Other revisions and regions are other games. |
 | Power-on RAM | All `$00` | The game's reset routine skips clearing the top of memory when it finds a signature byte and six valid score digits there, and the top of memory holds the flags the title screen consults: with one byte set, B chooses the world; with another, A+Start begins in whatever world that byte names, on the very first press (measured, [docs/lift.md](lift.md)). Worse, a published console-verified run ([TASVideos 6012M](https://tasvideos.org/6012M)) starts this cartridge with RAM left over from another game and executes data as code; replayed here it meets the end condition in 17,577 frames on this clock ([docs/compare-ace.md](compare-ace.md)). It presses no button the theorem forbids. It is this row that excludes it. |
 | Reset button | Never pressed, one power-on | Reset keeps RAM, so with it the warm-start path of the reset routine is reachable and the row above stops meaning anything. With Reset allowed the question is a different one. |
-| Controllers | Both ports, any of the 256 button combinations at any time, including Left+Right | A standard pad cannot press opposite directions; the port can carry them. The game also polls the second controller. |
+| Controllers | Both ports, any of the 256 button combinations at any time, including Left+Right; nothing else on the ports (bits 1 to 4 of a port read are zero) | A standard pad cannot press opposite directions; the port can carry them. The game also polls the second controller. Expansion hardware that drives the other bits is outside the statement. |
 | Clock start | The first frame in which Start is held on either controller, on any CPU cycle of it, whether or not the program reads the port | Waiting at the title screen is free, so the state of the game when Start is pressed (its random numbers, its timers) is chosen by the player. Frames are the movie's own: frame 0 runs from power-on to the first vertical blank. |
 | Clock end | The first frame at whose end `$0770 == 2` and `$075F == 7`; both ends count (`end − start + 1`) | The mode the game enters when the axe in 8-4 is touched. The frame can end in the middle of an instruction; the test is on RAM as it is then. |
 | Region | NTSC | The PAL and Dendy tables are not pinned by any test, and one row is known wrong ([#27](https://github.com/mikolalysenko/ratnes/issues/27)). |
@@ -31,7 +31,8 @@ not a fact about the game.
 
 **`PowerOn` does not yet hold everything consoles differ on at power-on**, so today the
 last row covers fewer consoles than it reads. Missing from it: the PPU's vertical-blank
-and sprite-overflow flags (undefined on hardware, often set; clear here) and nametable
+and sprite-overflow flags (undefined on hardware, often set; clear here: the PPU now takes
+both as parameters, the console does not pass them yet) and nametable
 RAM ([#30](https://github.com/mikolalysenko/ratnes/issues/30)), and the parity of the
 first CPU cycle against the APU ([#14](https://github.com/mikolalysenko/ratnes/issues/14)).
 The first of these cannot be assumed harmless: the usual reset idiom waits twice for
