@@ -1024,3 +1024,128 @@ implication. The member proof uses `CertAccepted`, which is stronger
 than merely reading a successful bound from the typed checker.
 These theorems specify what a producer and checker need to show.
 They do not assert that a covering table has been constructed.
+
+## Checking a winning movie and a lower bound together
+
+The `liftcheck` front end accepts decimal arguments. The independent
+replay command is useful while a lower-bound certificate is still
+being constructed.
+
+```sh
+liftcheck witness ROM PADS ADDR VALUE ADDR VALUE [ALIGN ANE LXA RELOAD]
+liftcheck bracket ROM CERT PADS ADDR VALUE ADDR VALUE [ALIGN ANE LXA RELOAD]
+```
+
+`PADS` is a binary stream with two bytes per frame, controller 1
+first. The bits from low to high are A, B, Select, Start, Up, Down,
+Left, Right. There is no header or command byte. Use the frames
+*after* importing a movie. For the published FM2, drop its leading
+button-free row once, as the normal importer does. The Reset marker
+on that row does not reach the console. Reject later power, Reset
+or other commands during conversion. The checker sees only the resulting bytes. It cannot
+attest to the conversion, the name of a source movie or a particular
+file on disk.
+
+The launch uses NTSC NROM, RAM filled with zero and the usual console
+initialization. The optional four values select alignment, the ANE
+and LXA constants and unexpected DMC reload (0 or 1). They default
+to 0, 238, 255 and 1. Neither controller can issue Reset. Both
+bytes are applied throughout the frame. The test is equality at two
+CPU RAM offsets in 0 through 2047 at the first vblank count change
+of each frame. Both conditions must hold at the same boundary.
+For the objective in [optimality.md](optimality.md) the four goal
+arguments are `1904 2 1887 7`.
+
+- `frames` counts calls through the first matching frame, inclusive.
+  `last` is its zero-based index. A whole-frame suffix is ignored.
+  An odd number of input bytes is always an error.
+- `start` is the zero-based index of the first frame holding Start
+  on either pad up through the win, even if the program never reads
+  the button. A press on the winning frame costs one. Absent such
+  a press the result is `start=none billed=0`.
+- `billed` includes both the first press and the winning frame.
+  `cycles_mod64` counts all CPU cycles **from power-on**, modulo
+  2^64. It includes any free wait. Subtracting frame indices alone
+  would omit the final paid frame.
+
+### What the bracket means
+
+Both numbers use the inclusive first-Start clock. Strict mode
+requires **no trainer and a certificate requiring DMC silence**,
+plus a PRG of exactly 16 or 32 KiB. The typed R1 lower theorem
+itself has neither of the two extra restrictions. Silence is a
+property checked for the lower-bound prefix in L. This flag does
+not report a measurement of every sample channel access in the
+winning movie.
+
+One parsed image supplies the replay and the PRG given to
+`verify_certificate_claim`. The header checks reject a nonstandard
+console type, a nonzero submapper, or ambiguous iNES padding and
+format bits. As in the lower checker, the model uses NTSC timing
+for the NES 2.0 multi-region code. The returned byte vector supplies the reported
+program length and SHA-256. That digest identifies the PRG only.
+Keep the full image, input bytes, certificate, launch settings and
+binary version for reproduction. The two requested equalities must
+imply **every** checked goal record. A masked comparison on the same
+byte is allowed when the requested value implies it. An extra
+unrelated comparison is refused even when the movie happens to
+satisfy it. A checked record in the stack page is refused because
+a frame can end between a stack write and instruction retirement.
+A replay alone may inspect that page.
+
+| Exit | Meaning for `bracket` |
+|---:|---|
+| 0 | Both checks passed. `equal=true` reports matching prices. |
+| 1 | Usage, file, image, profile, data length or consistency error |
+| 2 | Bad flags or certificate refused |
+| 3 | No matching frame in the movie |
+| 4 | Certificate comparisons do not cover the requested goal |
+| 5 | CPU guard failed during replay |
+
+In [the synthetic example](../tests/test_witness.py), a trainer-free
+counter and a DMC-silent certificate give `lower=2 upper=2`.
+Five initial frames are free. Pressing Start on the unused second
+controller during the first frame makes the same checked interval
+`lower=2 upper=7` under those same restrictions. This shows why the
+movie and the certificate have to agree on the clock. No result
+for a commercial game follows from this test.
+
+### Proof boundary
+
+[The binary checker](../crates/lift/src/witness.rt) returns
+[`Verified` or `Paired`](../crates/lift/specs/Witness.antt). The latter
+ties a successful typed check, both required flag bytes, the parsed
+program, the requested tests, the launch and the movie together.
+[`Launch.unique`](../crates/nes/specs/Launch.antt) fixes the entire
+starting console from the parsed image and zero-fill settings using
+both constructor contracts. This includes the board, initial bus
+bytes, CPU/APU parity and counters. The lower bound still covers
+additional initial states.
+[The claim checker](../crates/lift/src/cert.rt) ties the threshold,
+flags, clock, DMC setting, optional PRG length and all goal records
+to their locations in the certificate.
+[`R1Strict.decoded`](../crates/lift/proofs/R1Strict.antt) gives a
+statement directly about the decoded fields, including the implication
+from the requested RAM comparisons to every file goal, the safe bound
+and DMC silence through that bound. The theorem does not require a
+unique proof encoding. The host argument parsing, file handling,
+formatting, exit codes and use of the digest are outside this
+theorem.
+
+[`R1Joint.lower`](../crates/lift/proofs/R1Joint.antt) applies to
+every allowed initial state for this PRG, including competitors
+changing both pads within a frame. [`R1Interval.checked`](../crates/lift/proofs/R1Interval.antt)
+supplies a matching execution at the upper price. `ordered` shows
+that the prices are consistent. `tight` concludes minimality when
+the prices agree. The replay needs a passing CPU check at each
+step. Competitors need no such monitor.
+
+For the specific victory test, `R1Joint.together` also provides
+[`R1Upper.Upper`](../crates/lift/proofs/R1Upper.antt), including the
+first win, the forced frame reports and both timing conventions.
+[`R1CycleCount.stamp`](../crates/lift/proofs/R1CycleCount.antt) ties
+the counter to the expanded input list. `exact` uses the NTSC
+timing bounds to rule out wrap up to 600,000,000,000,000 frames.
+All conclusions refer to the formal console and the specified
+RAM predicate. Identifying that predicate with the intended game
+finish and checking the hardware model are separate obligations.

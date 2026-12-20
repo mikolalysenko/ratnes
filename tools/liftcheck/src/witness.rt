@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+// Arguments are decimal. Echo both comparisons and the launch
+// choices alongside the result, including the inclusive Start clock.
+use std::fs;
+use std::process::ExitCode;
+use lift::witness::{Boot, Receipt, Reject, Target, bracket, verify};
+use movie::sha256::{sha256, to_hex};
+use crate::parse_u32_dec;
+
+fn limited(s: &str, max: u32) -> Result<u32, String> {
+    let n = parse_u32_dec(s, 0xFFFF_FFFF)?;
+    if n > max {
+        return Err(format!("expected 0 through {}, got {}", max, s));
+    }
+    Ok(n)
+}
+
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(format!("cannot read {}: {}", path, e)),
+    }
+}
+
+fn describe(b: Boot, g: Target, r: Receipt) -> String {
+    let first = if r.billed == 0 {
+        "none".to_string()
+    } else {
+        format!("{}", r.frames - r.billed)
+    };
+    format!(
+        "witness frames={} last={} start={} billed={} cycles_mod64={} ram[{}]={} ram[{}]={} alignment={} ane={} lxa={} reload={}",
+        r.frames, r.frames - 1, first, r.billed, r.cycles,
+        g.left, g.x, g.right, g.y, b.alignment, b.ane, b.lxa, b.reload
+    )
+}
+
+fn options(args: &[String], j: usize) -> Result<(Target, Boot), String> {
+    let g = Target {
+        left: limited(&args[j], 2047)? as u16,
+        x: limited(&args[j + 1], 255)? as u8,
+        right: limited(&args[j + 2], 2047)? as u16,
+        y: limited(&args[j + 3], 255)? as u8,
+    };
+    let b = if args.len() == j + 8 {
+        Boot {
+            alignment: limited(&args[j + 4], 255)? as u8,
+            ane: limited(&args[j + 5], 255)? as u8,
+            lxa: limited(&args[j + 6], 255)? as u8,
+            reload: limited(&args[j + 7], 1)? == 1,
+        }
+    } else {
+        // Match nes::PowerOn::default. Report the selected values.
+        Boot { alignment: 0, ane: 0xee, lxa: 0xff, reload: true }
+    };
+    Ok((g, b))
+}
+
+fn replay(args: &[String]) -> Result<String, String> {
+    if args.len() != 8 && args.len() != 12 {
+        return Err("usage: liftcheck witness ROM PADS ADDR VALUE ADDR VALUE [ALIGN ANE LXA RELOAD]".to_string());
+    }
+    let (g, b) = options(args, 4)?;
+    let image = read(&args[2])?;
+    let raw = read(&args[3])?;
+    match verify(&image, &raw, b, g) {
+        Ok(r) => Ok(describe(b, g, r)),
+        Err(e) => Err(format!("witness {:?}", e)),
+    }
+}
+
+fn status(e: Reject) -> u8 {
+    match e {
+        Reject::Certificate | Reject::Flags => 2,
+        Reject::NoMatch => 3,
+        Reject::Goal => 4,
+        Reject::Unchecked => 5,
+        _ => 1,
+    }
+}
+
+fn pair(args: &[String]) -> Result<(u8, String), String> {
+    if args.len() != 9 && args.len() != 13 {
+        return Err("usage: liftcheck bracket ROM CERT PADS ADDR VALUE ADDR VALUE [ALIGN ANE LXA RELOAD]".to_string());
+    }
+    let (g, b) = options(args, 5)?;
+    let image = read(&args[2])?;
+    let blob = read(&args[3])?;
+    let raw = read(&args[4])?;
+    let r = match bracket(&image, &blob, &raw, b, g) {
+        Ok(r) => r,
+        Err(e) => return Ok((status(e), format!("bracket {:?}", e))),
+    };
+    let d = r.lower as usize;
+    if d > r.upper.billed {
+        return Err("inconsistent lower bound and winning movie".to_string());
+    }
+    let digest = to_hex(&sha256(&r.prg));
+    let note = describe(b, g, r.upper);
+    Ok((0, format!(
+        "bracket lower={} upper={} equal={} clock=first-start-inclusive wait_for_start=true require_dmc_silent=true trainer=false region=NTSC mapper=0 ram_fill=0 prg_len={} prg_sha256={}\n{}",
+        d, r.upper.billed, d == r.upper.billed, r.prg.len(), digest, note
+    )))
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    let result = if args[1] == "bracket" {
+        pair(args)
+    } else {
+        match replay(args) {
+            Ok(msg) => Ok((0, msg)),
+            Err(e) => Err(e),
+        }
+    };
+    match result {
+        Ok((code, msg)) => {
+            if code == 0 {
+                println!("{}", msg);
+            } else {
+                eprintln!("rejected: {}", msg);
+            }
+            ExitCode::from(code)
+        }
+        Err(msg) => {
+            eprintln!("rejected: {}", msg);
+            ExitCode::from(1)
+        }
+    }
+}

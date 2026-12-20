@@ -78,10 +78,14 @@ contract in `crates/ppu/proofs/Lib.antt` now state it through `(region_timing r)
 (and `pre_render_line` likewise). `crates/ppu/src/timing.rt:38` matches:
 `result.vblank_start_line ≡ (specs.region_timing region).vblank_start_line`.
 
-Values are **unchanged today** (`241` / `82182` for NTSC, PAL, and Dendy). Fixing Dendy
-(issue #27: 51 post-render lines, so vertical blank starts on line `291`) is now a change of
-one number in `crates/ppu/src/timing.rt` and one number in `crates/ppu/specs/Timing.antt`,
-with no theorem statement moving.
+`vblank_start_line` is `241` on NTSC and PAL (`vblank_start_pos = 82,182`), and **`291`** on
+Dendy (`vblank_start_pos = 99,232`; 240 visible lines, 51 post-render lines `240..=290`, 20
+vertical blank lines `291..=310`, 1 pre-render line `311`; issue #27,
+[Cycle_reference_chart](https://www.nesdev.org/wiki/Cycle_reference_chart),
+[PPU_frame_timing](https://www.nesdev.org/wiki/PPU_frame_timing)). All PPU theorem statements
+already quantify through `(region_timing r).vblank_start_line`, so moving Dendy to `291`
+required no theorem-statement change (`DendyPreRenderToVbl` evaluates to `291 * 341 + 341 =
+99,572` dots). Pinned by `tests/test_ppu_regions.py` and `tests/test_region_timing.py`.
 
 ## Theorems stated in `specs/Theorems.antt` and proved in `proofs/Theorems.antt`
 
@@ -239,7 +243,7 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
     - NTSC skip (`odd = true, skip_latched = true`): **82,521** dots (`339 + 241 * 341 + 1`).
     - NTSC normal (`odd = false` or `skip_latched = false`): **82,522** dots (`340 + 241 * 341 + 1`).
     - PAL: **82,522** dots (`340 + 241 * 341 + 1`).
-    - Dendy: **`vbl * 341 + 341`** dots (**82,522** today; **99,572** once Dendy moves to line `291`).
+    - Dendy: **`vbl * 341 + 341`** dots (**99,572** with `vbl = 291`).
 
 ## R1 field-by-field coverage (`ticks` and `nmi`)
 
@@ -423,6 +427,29 @@ is **not** changed here (Dendy line `291` is #27, tracked separately).
   only checks an early frame-0 write is ignored).
 - **Action:** Left unchanged on all regions (no behaviour change on NTSC) and marked `UNPINNED`
   in `crates/ppu/src/timing.rt:204`.
+
+### Step 6: Dendy vertical blank start line (`291`, issue #27) and undecided items (`UNPINNED`)
+
+- **Dendy `vblank_start_line = 291`:** Changed the Dendy row in `crates/ppu/src/timing.rt` and
+  `crates/ppu/specs/Timing.antt` from `241` to `291` (240 visible lines, 51 post-render lines,
+  20 vblank lines, 1 pre-render line;
+  [Cycle_reference_chart](https://www.nesdev.org/wiki/Cycle_reference_chart),
+  [PPU_frame_timing](https://www.nesdev.org/wiki/PPU_frame_timing)). Updated
+  `tests/test_ppu_regions.py` (suppression on line 291, negative check on line 241, per-region
+  vblank dot lengths: 6,820 NTSC, 23,870 PAL, 6,820 Dendy) and added
+  `tests/test_region_timing.py` (per-region first-vblank/first-NMI CPU cycles and VBL flag
+  duration in CPU cycles).
+- **Undecided PPU items from #28 (kept `UNPINNED`):**
+  1. **PAL/Dendy `$2002` suppression window width:** assumed to match NTSC's 3-dot window
+     (dot 1 suppresses VBL and NMI; dots 2–3 suppress NMI). Marked `UNPINNED` in
+     `crates/ppu/src/timing.rt` and `crates/ppu/specs/Timing.antt`.
+  2. **Mid-screen OAM corruption on the 2C07 (PAL):** assumed to follow the 2C02 rule in
+     `apply_mask_active` (disabling rendering during visible dots `1..=64` or `257..=320` arms
+     `oam_corrupt_pending`), while the pre-render dot-0 `OAMADDR >= 8` row-0 copy is disabled
+     on PAL (`!t.forced_oam_refresh`). Marked `UNPINNED`.
+  3. **Sprite row comparator on pre-render line `311` (PAL/Dendy):** `sprites::fetch_step`
+     computes `eff_line = ppu.scanline & 0xFF`, wrapping line `311` to `55` (mirroring NTSC
+     `261 & 0xFF = 5`). Marked `UNPINNED`.
 
 ### Step 5: The three failing pictures (investigation only; no code change)
 
@@ -928,8 +955,8 @@ Auditing its four conjuncts against hardware:
    (`https://www.nesdev.org/wiki/PPU_power_up_state`, marked `UNPINNED`).
 4. **`ppu_tick` conjunct — model-only latches.** The `suppress_nmi`/`suppress_vbl` updates
    describe internal latches. The `vblank` update describes the model's
-   `(vblank_start_line, 1)` set and `(pre_render_line, 1)` clear (note Dendy's
-   `vblank_start_line` is still `241` rather than `291`, issue #27).
+   `(vblank_start_line, 1)` set and `(pre_render_line, 1)` clear (`241` on NTSC/PAL, `291` on
+   Dendy).
 
 The R1 proof's owner confirmed (`ppu-findings.md`, 2026-12-20 04:40 EST) that it uses **none**
 of the reset clause and **none** of the exact suppression-window conjuncts, so all three
