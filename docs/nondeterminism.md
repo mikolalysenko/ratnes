@@ -55,7 +55,7 @@ Parameters of single chips sit beside the chip's other state and are set by its 
 
 | Field | What varies on hardware | Default |
 |---|---|---|
-| `Ppu::power_on_oam`, `Ppu::power_on_palette` | Sprite and palette memory at power-on | All zero |
+| `Ppu::power_on_oam`, `Ppu::power_on_palette` | Sprite and palette memory at power-on (unchanged on reset; [`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state)). Palette presets are defined in [`crates/ppu/src/palette.rt`](../crates/ppu/src/palette.rt) (`PowerOnPalette`) and selected via `ratnes run --power-on-palette NAME`: `zero` (all zeros, default, keeps default power-on state bit-identical) or `blargg-nes` (the 32-byte table measured on blargg's NTSC NES, from `blargg_ppu_tests_2005.09.15b/source/power_up_palette.asm` and `readme.txt`: *"Reports whether initial values in palette at power-up match those that my NES has. These values are probably unique to my NES."*). Note: `.rnm` movie headers do not yet carry this field. | All zero (`zero`) |
 | `Ppu::power_on_vblank`, `Ppu::power_on_sprite_overflow` | Initial `$2002` vertical-blank (bit 7) and sprite-overflow (bit 5) flags at power-on; undefined on hardware and often set ([`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state)). Set via `Ppu::power_on_with_flags`; not yet exposed on `nes::PowerOn`. | `false`, `false` |
 | `Ppu::latch_decay_dots` | How long an undriven bit of the PPU's I/O latch holds its value | About 600 ms (UNPINNED) |
 | `Ppu::warmup_enabled` | Whether the PPU ignores some register writes until the end of its first frame, which depends on the chip revision | Yes |

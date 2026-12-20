@@ -500,6 +500,86 @@ class PipeTests(unittest.TestCase):
                 loaded = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(loaded["ok"])
                 self.assertEqual(loaded["frame"], 1)
+
+            # Audio streaming, Gamepad API presence, and numbered savestate slots (0-9).
+            self.assertIn("AudioContext", html)
+            self.assertIn("getGamepads", html)
+            self.assertIn("slotBar", html)
+            self.assertNotIn("Video only", html)
+
+            # Save slot 2 at frame 1, advance with audio to frame 4, save slot 7.
+            save2 = urllib.request.Request(
+                base + "/api/save",
+                data=json.dumps({"slot": 2}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(save2, timeout=10) as resp:
+                s2 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(s2["ok"])
+                self.assertEqual(s2["slot"], 2)
+                self.assertTrue(s2["slots"][2])
+
+            audio_bytes_total = 0
+            for expected_frame in (2, 3, 4):
+                step_audio = urllib.request.Request(
+                    base + "/api/step",
+                    data=json.dumps({"pad0": 0, "pad1": 0, "audio": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(step_audio, timeout=10) as resp:
+                    payload = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    vl = int(resp.headers["X-Ratnes-Video-Len"])
+                    al = int(resp.headers["X-Ratnes-Audio-Len"])
+                    sr = int(resp.headers["X-Ratnes-Sample-Rate"])
+                    self.assertEqual(vl, VIDEO_BYTES)
+                    self.assertEqual(sr, info["sampleRate"])
+                    self.assertGreater(al, 0)
+                    self.assertEqual(al % 2, 0)
+                    self.assertEqual(len(payload), vl + al)
+                    self.assertEqual(int(resp.headers["X-Ratnes-Frame"]), expected_frame)
+                    audio_bytes_total += al
+            self.assertGreater(audio_bytes_total, 0)
+
+            save7 = urllib.request.Request(
+                base + "/api/save",
+                data=json.dumps({"slot": 7}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(save7, timeout=10) as resp:
+                s7 = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(s7["slot"], 7)
+                self.assertTrue(s7["slots"][2])
+                self.assertTrue(s7["slots"][7])
+
+            # Load slot 2 -> frame 1; load slot 7 -> frame 4.
+            for slot, want_frame in ((2, 1), (7, 4)):
+                lreq = urllib.request.Request(
+                    base + "/api/load",
+                    data=json.dumps({"slot": slot}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(lreq, timeout=10) as resp:
+                    ld = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(ld["ok"])
+                    self.assertEqual(ld["slot"], slot)
+                    self.assertEqual(ld["frame"], want_frame)
+
+            # Out-of-range slot is rejected with HTTP 400.
+            bad_slot = urllib.request.Request(
+                base + "/api/save",
+                data=json.dumps({"slot": 10}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_slot, timeout=10)
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
         finally:
             proc.terminate()
             try:

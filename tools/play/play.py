@@ -39,6 +39,10 @@ class RatnesPipe:
         )
         self.lock = threading.Lock()
         self.state_file = state_file
+        self.slot_files = [
+            state_file if i == 0 else f"{state_file}.slot{i}"
+            for i in range(10)
+        ]
         self.frame = 0
         self.cycles = 0
         self.movie_cursor = 0
@@ -108,6 +112,10 @@ class RatnesPipe:
             self.movie_cursor = int(parts[2])
             self.movie_total = int(parts[3])
 
+    def slots_status(self):
+        with self.lock:
+            return [os.path.exists(p) for p in self.slot_files]
+
     def info(self):
         with self.lock:
             return {
@@ -119,6 +127,7 @@ class RatnesPipe:
                 "frame": self.frame,
                 "cycles": self.cycles,
                 "movie": {"cursor": self.movie_cursor, "total": self.movie_total},
+                "slots": [os.path.exists(p) for p in self.slot_files],
             }
 
     def step(self, pad0=0, pad1=0, use_movie=False):
@@ -140,12 +149,11 @@ class RatnesPipe:
             video_len = int(parts[3])
             audio_len = int(parts[4])
             video = self._read_exact(video_len)
-            if audio_len:
-                self._read_exact(audio_len)
+            audio = self._read_exact(audio_len) if audio_len else b""
             self._read_trailer()
             if use_movie:
                 self.movie_cursor += 1
-            return (video, self.frame, self.cycles, self.movie_cursor, self.movie_total), None
+            return (video, audio, self.frame, self.cycles, self.movie_cursor, self.movie_total), None
 
     def reset(self):
         with self.lock:
@@ -158,25 +166,54 @@ class RatnesPipe:
             self.cycles = int(parts[3])
             return {"ok": True, "frame": self.frame, "cycles": self.cycles}, None
 
-    def save_state(self):
+    def _slot_path(self, slot):
+        try:
+            idx = int(slot)
+        except (TypeError, ValueError):
+            return None, None
+        if not (0 <= idx < len(self.slot_files)):
+            return None, None
+        return idx, self.slot_files[idx]
+
+    def save_state(self, slot=0):
+        idx, path = self._slot_path(slot)
+        if path is None:
+            return None, "slot must be 0-9"
         with self.lock:
-            self._send(f"save {self.state_file}")
+            self._send(f"save {path}")
             line = self._readline()
             if line.startswith("err "):
                 return None, line[4:]
             parts = line.split(" ")
-            return {"ok": True, "bytes": int(parts[2]), "path": self.state_file}, None
+            return {
+                "ok": True,
+                "slot": idx,
+                "frame": self.frame,
+                "cycles": self.cycles,
+                "bytes": int(parts[2]),
+                "path": path,
+                "slots": [os.path.exists(p) for p in self.slot_files],
+            }, None
 
-    def load_state(self):
+    def load_state(self, slot=0):
+        idx, path = self._slot_path(slot)
+        if path is None:
+            return None, "slot must be 0-9"
         with self.lock:
-            self._send(f"load {self.state_file}")
+            self._send(f"load {path}")
             line = self._readline()
             if line.startswith("err "):
                 return None, line[4:]
             parts = line.split(" ")
             self.frame = int(parts[2])
             self.cycles = int(parts[3])
-            return {"ok": True, "frame": self.frame, "cycles": self.cycles}, None
+            return {
+                "ok": True,
+                "slot": idx,
+                "frame": self.frame,
+                "cycles": self.cycles,
+                "slots": [os.path.exists(p) for p in self.slot_files],
+            }, None
 
     def close(self):
         if self.proc.poll() is None:
@@ -251,25 +288,32 @@ def make_handler(pipe, html_bytes):
                         code = 409 if err == "end of movie" else 400
                         self._write_json(code, {"error": err})
                         return
-                    video, frame, cycles, mc, mt = result
+                    video, audio, frame, cycles, mc, mt = result
+                    want_audio = bool(body.get("audio", False))
+                    payload = video + audio if want_audio else video
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(len(video)))
+                    self.send_header("Content-Length", str(len(payload)))
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("X-Ratnes-Frame", str(frame))
                     self.send_header("X-Ratnes-Cycles", str(cycles))
+                    self.send_header("X-Ratnes-Video-Len", str(len(video)))
+                    self.send_header("X-Ratnes-Audio-Len", str(len(audio)))
+                    self.send_header("X-Ratnes-Sample-Rate", str(pipe.sample_rate))
                     self.send_header("X-Ratnes-Movie-Cursor", str(mc))
                     self.send_header("X-Ratnes-Movie-Total", str(mt))
                     self.end_headers()
-                    self.wfile.write(video)
+                    self.wfile.write(payload)
                 elif path == "/api/reset":
                     data, err = pipe.reset()
                     self._write_json(200 if err is None else 400, data or {"error": err})
                 elif path == "/api/save":
-                    data, err = pipe.save_state()
+                    body = self._read_json_body()
+                    data, err = pipe.save_state(slot=body.get("slot", 0))
                     self._write_json(200 if err is None else 400, data or {"error": err})
                 elif path == "/api/load":
-                    data, err = pipe.load_state()
+                    body = self._read_json_body()
+                    data, err = pipe.load_state(slot=body.get("slot", 0))
                     self._write_json(200 if err is None else 400, data or {"error": err})
                 else:
                     self._write_json(404, {"error": "not found"})

@@ -62,13 +62,21 @@ Then open `http://127.0.0.1:8080/` in your local browser.
 | `Shift` | Select |
 | `Space` | Pause / Resume |
 | `.` | Single-step 1 frame |
+| `M` | Mute / Unmute Web Audio |
+| `0`–`9` | Select savestate slot `0`–`9` (`Shift+0..9` saves directly) |
+| `S` / `L` | Save / Load selected savestate slot |
 
+Standard browser gamepads are also polled via the Gamepad API (merged with keyboard input).
 Buttons on the page also provide Pause/Resume, Step, Play/Stop Movie (when `--movie` is loaded),
-Reset (1-frame soft reset), Save State, Load State, and integer zoom (1x–4x).
+Reset (1-frame soft reset), Mute/Unmute, Save State, Load State, numbered slot buttons `0`–`9`,
+and integer zoom (1x–4x).
 
-## Not included
+Sound streams 48 kHz mono 16-bit PCM samples from `ratnes pipe` through `play.py` to the Web Audio
+API in `index.html`. Click or press any key once to unlock audio playback in the browser.
 
-- **Sound**: `ratnes pipe` returns 48 kHz mono PCM samples on each `step`, but `play.py` currently
-  discards audio and shows video only.
-- **Second controller**: only controller 1 is mapped to the keyboard.
-- **Save slot browser**: Save/Load uses a single server-side file (`--state`).
+## Notes
+
+- **Second controller**: only controller 1 is mapped to the keyboard; a second connected gamepad
+  drives controller 2.
+- **Save slots**: slot `0` uses `--state` (or a temporary file); slots `1`–`9` use
+  `<state>.slot1` through `<state>.slot9`.
