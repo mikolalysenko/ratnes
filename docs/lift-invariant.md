@@ -251,7 +251,7 @@ stores abstract RAM as content-addressed chunks of 32 × 64 bytes (the 173-step 
 certificate (`bound_n`, the goal clauses, the idle edges), and an optional section for the two
 relational domains.
 
-The proved checker is `crates/lift` on its own branch, with its own format; this is how the
+The proved checker is `crates/lift`, with its own format; this is how the
 two relate, measured against section 3 of [optimality.md](optimality.md).
 
 1. **Counter and potential.** That section labels each member with a lower bound `h` on the
