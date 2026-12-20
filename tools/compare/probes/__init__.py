@@ -193,6 +193,37 @@ PROBES = [
         ],
         "builder": apu_probes.build_p15_irq_clear_parity,
     },
+    {
+        "name": "p16_smb_sprite0_poll",
+        "title": "SMB-style sprite 0 split polling loop and alignment sensitivity",
+        "docs": [
+            "https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits",
+            "https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS",
+        ],
+        "frames": 200,
+        "ranges": [
+            ("set_iter", 0x0300, 9),
+            ("clr_iter", 0x0310, 7),
+            ("align", 0x0320, 4),
+        ],
+        "builder": ppu_probes.build_p16_smb_sprite0_poll,
+    },
+    {
+        "name": "p17_mid_2000_nt",
+        "title": "Mid-rendering $2000 nametable select write near horizontal copy (dot 257)",
+        "docs": ["https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline"],
+        "frames": 120,
+        "ranges": [("hit", 0x0300, 20)],
+        "builder": ppu_probes.build_p17_mid_2000_nt,
+    },
+    {
+        "name": "p18_io_latch_decay",
+        "title": "PPU I/O latch decay duration (~0..1000 ms)",
+        "docs": ["https://www.nesdev.org/wiki/PPU_registers"],
+        "frames": 120,
+        "ranges": [("latch", 0x0300, 11)],
+        "builder": ppu_probes.build_p18_io_latch_decay,
+    },
 ]
 
 PROBES_BY_NAME = {p["name"]: p for p in PROBES}

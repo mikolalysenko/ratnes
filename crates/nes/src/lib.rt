@@ -43,6 +43,11 @@ pub struct PowerOn {
     pub ane_magic: u8,
     /// The same for LXA ($AB).
     pub lxa_magic: u8,
+    /// Whether an implicit DMC stop in the same APU cycle as a load DMA
+    /// triggers an unexpected 4-cycle reload DMA (post-mid-1990 RP2A03G/H =
+    /// true; earlier revisions = false).
+    /// https://www.nesdev.org/wiki/DMA
+    pub unexpected_dmc_reload: bool,
 }
 
 impl PowerOn {
@@ -51,7 +56,15 @@ impl PowerOn {
         // passes; with $EE, the value in the recorded per-cycle traces, it
         // fails. ane_magic: UNPINNED on a console (no test ROM runs ANE); $EE
         // is the value in the traces.
-        PowerOn { ram: RamInit::Fill(0), alignment: 0, ane_magic: 0xEE, lxa_magic: 0xFF }
+        // unexpected_dmc_reload: true matches post-mid-1990 RP2A03G/H chips
+        // (AccuracyCoin Implicit Abort Behavior 1).
+        PowerOn {
+            ram: RamInit::Fill(0),
+            alignment: 0,
+            ane_magic: 0xEE,
+            lxa_magic: 0xFF,
+            unexpected_dmc_reload: true,
+        }
     }
 }
 
@@ -167,6 +180,8 @@ impl Nes {
         let mut cpu = Cpu::power_on();
         cpu.ane_const = config.ane_magic;
         cpu.lxa_const = config.lxa_magic;
+        let mut dma = Dma::power_on();
+        dma.unexpected_dmc_reload = config.unexpected_dmc_reload;
         Ok(Nes {
             region,
             clock: Clock::power_on(clock::timing(region), config.alignment),
@@ -179,7 +194,7 @@ impl Nes {
             bus: 0,
             internal_bus: 0,
             ports: Ports::power_on(),
-            dma: Dma::power_on(),
+            dma,
             reset_held: false,
         })
     }
@@ -269,28 +284,9 @@ impl Nes {
         let dmc_before = self.apu.dmc_request();
         let buf_before = self.apu.dmc.sample_buffer.is_some();
         let bits_before = self.apu.dmc.bits_remaining;
-        let active_before = self.apu.dmc.is_active();
         self.ports.tick(self.apu.odd_cycle, input.pads);
         self.apu.clock();
-        let buf_emptied = buf_before && self.apu.dmc.sample_buffer.is_none();
-        if dmc_before.is_none() {
-            if let Some(dmc_addr) = self.apu.dmc_request() {
-                self.dma.start_dmc_reload(dmc_addr);
-            } else if buf_emptied && self.dma.dmc_disable_delay > 0 {
-                // Explicit abort window: disabling DMC 2-3 cycles before the
-                // halt produces a 1-cycle abort; disabling 1 cycle before lets
-                // the full reload DMA run.
-                // https://www.nesdev.org/wiki/DMA
-                if self.dma.dmc_disable_delay == 1 {
-                    self.dma.start_dmc_abort();
-                } else {
-                    self.dma.start_dmc_reload(self.apu.dmc.current_address);
-                }
-            }
-        }
-        if active_before && bits_before == 1 && self.apu.dmc.bits_remaining == 8 {
-            self.dma.note_reload_during_load();
-        }
+        self.update_dmc_after_apu(dmc_before, buf_before, bits_before);
         self.cart.cpu_clock();
         if out.want_audio {
             out.audio.push(self.apu.levels());
@@ -381,6 +377,64 @@ impl Nes {
             self.counters.frames.wrapping_add(self.ppu.frame.wrapping_sub(frames_before));
         self.counters.vblanks =
             self.counters.vblanks.wrapping_add(self.ppu.vblanks.wrapping_sub(vblanks_before));
+    }
+
+    /// Advances DMC reload/abort scheduling after `self.apu.clock()`.
+    /// https://www.nesdev.org/wiki/DMA
+    /// https://www.nesdev.org/wiki/APU_DMC
+    fn update_dmc_after_apu(
+        &mut self,
+        dmc_before: Option<u16>,
+        buf_before: bool,
+        bits_before: u8,
+    )
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+        }
+    {
+        let buf_emptied = buf_before && self.apu.dmc.sample_buffer.is_none();
+        let output_reloaded = bits_before == 1 && self.apu.dmc.bits_remaining == 8;
+        if dmc_before.is_none() {
+            if let Some(dmc_addr) = self.apu.dmc_request() {
+                // On pre-mid-1990 chips (`!unexpected_dmc_reload`), an output
+                // unit rollover in the same APU cycle as a load DMA
+                // (`dmc_after_load == 3` at cycle end) triggers no reload DMA.
+                if self.dma.dmc_after_load != 3 || self.dma.unexpected_dmc_reload {
+                    self.dma.start_dmc_reload(dmc_addr);
+                }
+            } else if buf_emptied && self.dma.dmc_disable_delay > 0 {
+                // Explicit abort window: disabling DMC 2-3 cycles before the
+                // halt produces a 1-cycle abort; disabling 1 cycle before lets
+                // the full reload DMA run.
+                if self.dma.dmc_disable_delay == 1 {
+                    self.dma.start_dmc_abort();
+                } else {
+                    self.dma.start_dmc_reload(self.apu.dmc.current_address);
+                }
+            } else if buf_emptied {
+                // Implicit-stop window:
+                // - dmc_after_load == 3 (same APU cycle as load DmcRead):
+                //   post-mid-1990 RP2A03G/H triggers an unexpected 4-cycle
+                //   reload DMA re-reading the same address; earlier chips none.
+                // - dmc_after_load == 1 (previous APU cycle, 2 CPU cycles after
+                //   load DmcRead): 1-cycle abort on the next PUT cycle.
+                self.dma.note_dmc_output_empty(self.apu.odd_cycle, self.apu.dmc.is_active());
+            }
+        } else if output_reloaded && !self.dma.unexpected_dmc_reload {
+            if let Some(dmc_addr) = self.apu.dmc_request() {
+                // On pre-mid-1990 chips, if an earlier reload was suppressed
+                // during a load DMA, the next output unit rollover re-requests
+                // the pending sample byte.
+                self.dma.start_dmc_reload(dmc_addr);
+            }
+        }
     }
 
     /// Re-samples unlatched sprite 0 hit and sprite overflow flags at M2
@@ -475,7 +529,7 @@ impl Nes {
             BusOwner::DmcRead(addr) => {
                 let (v, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, true);
                 new_oe = oe;
-                self.dma.finish_dmc_read(self.apu.dmc.is_active());
+                self.dma.finish_dmc_read();
                 self.dma.record_bus(bus_addr, false);
                 v
             }
@@ -532,6 +586,9 @@ impl Nes {
             × (self.new.cart.rom ≡ self.old.cart.rom)
         }
         ensures map_ram { (addr < 8192) → ((result.0 ≡ specs.read_ram_val self.old addr) × (result.1 ≡ 0) × (self.new ≡ specs.read_ram_nes self.old addr)) }
+        ensures map_4015 { (addr ≡ 16405) → ((result.0 ≡ specs.read_4015_val self.old) × (result.1 ≡ 0) × (self.new ≡ specs.read_4015_nes self.old)) }
+        ensures map_4016 { (addr ≡ 16406) → ((result.0 ≡ specs.read_joy_val self.old 0 input.pads) × (result.1 ≡ 1) × (self.new ≡ specs.read_joy_nes self.old 0 input.pads)) }
+        ensures map_4017 { (addr ≡ 16407) → ((result.0 ≡ specs.read_joy_val self.old 1 input.pads) × (result.1 ≡ 2) × (self.new ≡ specs.read_joy_nes self.old 1 input.pads)) }
         ensures map_open_bus {
             (16384 ≤ addr) × (addr < 16416) × (¬ (addr ≡ 16405)) × (¬ (addr ≡ 16406)) × (¬ (addr ≡ 16407))
             → ((result.0 ≡ self.old.bus) × (result.1 ≡ 0) × (self.new ≡ self.old))
@@ -627,6 +684,10 @@ impl Nes {
             × (self.new.cart.rom ≡ self.old.cart.rom)
         }
         ensures map_ram { (addr < 8192) → (self.new ≡ specs.write_ram_nes self.old addr «data») }
+        ensures map_oam_dma { (addr ≡ 16404) → (self.new ≡ specs.write_oam_dma_nes self.old «data») }
+        ensures map_4016 { (addr ≡ 16406) → (self.new ≡ specs.write_4016_nes self.old «data») }
+        ensures map_4015 { (addr ≡ 16405) → (self.new ≡ specs.write_4015_nes self.old «data») }
+        ensures map_apu { (16384 ≤ addr) × (addr < 16408) × (¬ (addr ≡ 16404)) × (¬ (addr ≡ 16405)) × (¬ (addr ≡ 16406)) → (self.new ≡ specs.write_apu_nes self.old addr «data») }
         ensures map_open_bus { (16408 ≤ addr) × (addr < 16416) → (self.new ≡ specs.write_open_bus_nes self.old «data») }
         ensures map_cart { (16416 ≤ addr) → (self.new ≡ specs.write_cart_nes self.old addr «data») }
     {

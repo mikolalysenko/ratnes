@@ -39,12 +39,15 @@ git add -A
 git fetch -q origin main
 base=origin/main
 
-bad=$(git diff --cached --numstat "$base" | awk '$1 == "-" { print $3 }')
+# Only what the tree adds or changes: a branch that is behind origin/main sees
+# main's newer binary files as deletions, which publish nothing. Renames are
+# not paired up, so a renamed file counts as added.
+bad=$(git diff --cached --numstat --no-renames --diff-filter=d "$base" | awk '$1 == "-" { print $3 }')
 [[ -z $bad ]] || { echo "prove.sh: refusing to publish binary files:" >&2; echo "$bad" >&2; exit 2; }
-bad=$(git diff --cached --name-only --diff-filter=AM "$base" | grep -E -i '\.(nes|fds|unf|unif|zip|7z|fm2|sav|bin)$' || true)
+bad=$(git diff --cached --name-only --no-renames --diff-filter=d "$base" | grep -E -i '\.(nes|fds|unf|unif|zip|7z|fm2|sav|bin)$' || true)
 [[ -z $bad ]] || { echo "prove.sh: refusing to publish these files:" >&2; echo "$bad" >&2; exit 2; }
 # The corpus manifests are JSON text listing published runs; they may be larger.
-big=$(git diff --cached --name-only --diff-filter=AM "$base" | while IFS= read -r f; do
+big=$(git diff --cached --name-only --no-renames --diff-filter=d "$base" | while IFS= read -r f; do
     [[ $f =~ ^tools/compare/corpus/[a-z_]+\.json$ ]] && continue
     [[ -f $f && $(wc -c < "$f") -gt 400000 ]] && echo "$f"; done || true)
 [[ -z $big ]] || { echo "prove.sh: refusing to publish files over 400 kB:" >&2; echo "$big" >&2; exit 2; }
@@ -57,26 +60,31 @@ unset GIT_INDEX_FILE
 git push -q -f origin "$commit:refs/heads/$kind/$name"
 echo "prove.sh: pushed $commit to $kind/$name; waiting for the hosted job" >&2
 
+# Each question to GitHub below is one API request, and a failed one (the
+# hourly quota is shared by every proof attempt in flight) is asked again
+# later instead of ending the wait.
 find_run() {
     id=
     for _ in $(seq "$1"); do
-        id=$(gh run list --commit "$commit" --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)
+        id=$(gh api "repos/{owner}/{repo}/actions/runs?head_sha=$commit&per_page=1" \
+            --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)
         [[ -n $id ]] && return 0
-        sleep 5
+        sleep 10
     done
     return 1
 }
 # A push starts no run when the files it changes are all ones the workflow
 # ignores, which is the case for a snapshot of a tree that is already
 # committed. Then the run is asked for by name.
-if ! find_run 12; then
-    gh workflow run check.yml --ref "$kind/$name" >&2
-    find_run 36 || { echo "prove.sh: no hosted run appeared for $commit" >&2; exit 3; }
+if ! find_run 6; then
+    gh workflow run check.yml --ref "$kind/$name" >&2 || true
+    find_run 30 || { echo "prove.sh: no hosted run appeared for $commit (GitHub's API may be over quota: wait ten minutes and run this again)" >&2; exit 3; }
 fi
 while :; do
-    state=$(gh run view "$id" --json status,conclusion --jq '.status + " " + (.conclusion // "")')
+    state=$(gh api "repos/{owner}/{repo}/actions/runs/$id" \
+        --jq '.status + " " + (.conclusion // "")' 2>/dev/null || true)
     [[ $state == completed* ]] && break
-    sleep 20
+    sleep 30
 done
 if [[ $state == "completed success" ]]; then
     if [[ $kind == try ]]; then
@@ -89,6 +97,12 @@ fi
 echo "failed ($state). The failing step's log ends:"
 # Bazel's progress lines are dropped: what is left is the compiler's account of
 # each goal it could not prove, which says what is known and how to answer it.
-gh run view "$id" --log-failed | cut -f3- | sed -E 's/^[0-9T:.-]+Z //' |
+log=
+for _ in 1 2 3 4 5 6; do
+    log=$(gh run view "$id" --log-failed 2>/dev/null) && [[ -n $log ]] && break
+    sleep 60
+done
+[[ -n $log ]] || { echo "prove.sh: the run failed and its log could not be fetched (GitHub's API may be over quota: gh run view $id --log-failed)" >&2; exit 4; }
+printf '%s\n' "$log" | cut -f3- | sed -E 's/^[0-9T:.-]+Z //' |
     grep -v -E '^\[[0-9,]+ / [0-9,]+\]|^INFO: |^Loading:|^Analyzing:' | tail -n "${RATNES_PROVE_LINES:-300}"
 exit 1
