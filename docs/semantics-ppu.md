@@ -20,7 +20,9 @@ no `BUILD.bazel` changes were needed.
 | `crates/ppu/specs/Sprites.antt` | `spr_new`, `spr_inc_oam2_addr`, `spr_clear_step`, `spr_eval_step`, `sprite_height`/`sprite_height_nat`, `spr_in_range`, `spr_eval_step_normal`, `spr_eval_step_full`, `spr_fetch_step`, `spr_load_slot`, `sprite_pattern_addr`, `reverse_bits`/`reverse_bits_steps`, `spr_apply_counting_reset`/`spr_counting_reset_steps`, `spr_sample_pixel`/`spr_sample_steps`, `spr_shift_all`/`spr_shift_one`/`spr_shift_steps`, `spr_apply_oam_corruption`/`spr_corrupt_steps` | [PPU sprite evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation), [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPU errata](https://www.nesdev.org/wiki/PPU_errata) |
 | `crates/ppu/specs/Registers.antt` | `decay_steps`, `reg_tick_decay`, `refresh_age_steps`, `reg_refresh_latch`, `in_render_line`, `reg_read_status`, `reg_read_oam_data`, `reg_write_oam_data`, `reg_write_scroll`, `reg_write_addr`, `reg_read_data`, `reg_write_data`, `reg_inc_v_after_data`, `reg_read`, `reg_write` | [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [VBL Flag Timing](https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing), [PPU power up state](https://www.nesdev.org/wiki/PPU_power_up_state) |
 | `crates/ppu/specs/Ppu.antt` | `video_new`, `ppu_power_on`, `ppu_reset`, `ppu_nmi`, `ppu_emit_pixel`, `ppu_flush_pixel`, `finish_pending_ppudata_read`, `ppu_apply_mask_active`, `ppu_tick_visible_d0`, `ppu_tick_visible_rest`, `ppu_tick_visible_1_256`, `ppu_tick_visible_else`, `ppu_tick_visible`, `ppu_tick_pre_render`, `ppu_tick` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [NMI](https://www.nesdev.org/wiki/NMI) |
-| `crates/ppu/specs/Theorems.antt` | `step_pos`, `PpuOp`/`apply_op_ppu`, and the 20 theorem groups proved in `crates/ppu/proofs/Theorems.antt` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [NMI](https://www.nesdev.org/wiki/NMI) |
+| `crates/ppu/specs/Theorems.antt` | `step_pos`, `PpuOp`/`apply_op_ppu`, and the 20+ theorem groups proved in `crates/ppu/proofs/Theorems.antt` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [NMI](https://www.nesdev.org/wiki/NMI) |
+| `crates/ppu/specs/Codec.antt`, `StateCodec.antt` | Primitive little-endian byte codecs and full/key savestate codec specs (`encode_ppu`, `encode_key`, `decode_ppu`, `decode_key_into`, `PpuValid`, `PpuKeyValid`, `KeyEq`) | [savestate-format.md](savestate-format.md) |
+| `crates/ppu/specs/Facts.antt`, `Range.antt` | Exported PPU proof terms and beam/range helpers consumed by `crates/nes` and `crates/lift` | — |
 | `crates/ppu/specs/Lib.antt` | Root module re-exporting all submodules and definitions | — |
 
 Cartridge nametable/CHR reads and writes reuse `Rattle.cart.specs.Cart` directly
@@ -29,20 +31,22 @@ PPU semantics compose with the cartridge specification without duplicating mirro
 
 ### Coverage
 
-All **63 / 63** non-codec functions in `crates/ppu` carry `ensures sem` (or `sem_ppu` /
-`sem_video`) clauses tied to `specs.*`. The crate is `#![total]` with **0** `#[partial]`
-annotations, **0** axioms, and **0** behaviour changes in `crates/ppu/src/`.
+All **90 / 90** functions in `crates/ppu` are formally specified and proved exact:
+all **71 / 71** machine functions carry `ensures sem` (or `sem_ppu` / `sem_video`),
+and all **19 / 19** savestate codec functions in `crates/ppu/src/state.rt` carry
+`ensures codec` (plus `valid` / `roundtrip` on `save` and `valid` / `key_injective`
+on `key`). The crate is `#![total]` with **0** `#[partial]` annotations and **0** axioms.
 
 | File | Semantic `ensures` / Total | Notes |
 |---|---:|---|
 | `crates/ppu/src/palette.rt` | 4 / 4 | `mirror_index`, `read_color`, `pack_pixel`, `backdrop_index` |
 | `crates/ppu/src/timing.rt` | 7 / 7 | `region_timing`, `increment_x`, `increment_y`, `copy_horizontal`, `copy_vertical`, `advance_dot`, `finish_frame` (`advance_dot` and `finish_frame` carry both `sem_ppu` and `sem_video`) |
 | `crates/ppu/src/background.rt` | 11 / 11 | `BgState::new`, `shift`, `load_shifters`, `bus_ale`, `bus_read`, `fetch_step`, `unused_nt_fetch`, `sample_pixel`, `nt_addr`, `at_addr`, `pt_addr` |
-| `crates/ppu/src/sprites.rt` | 16 / 16 | `SpriteState::new`, `inc_oam2_addr`, `clear_step`, `eval_step`, `sprite_height`, `in_range`, `eval_step_normal`, `eval_step_full`, `fetch_step`, `load_slot`, `sprite_pattern_addr`, `reverse_bits`, `apply_counting_reset`, `sample_pixel`, `shift_all`, `apply_oam_corruption` |
+| `crates/ppu/src/sprites.rt` | 17 / 17 | `SpriteState::new`, `inc_oam2_addr`, `clear_step`, `eval_step`, `sprite_height`, `in_range`, `eval_step_normal`, `eval_step_full`, `fetch_step`, `load_slot`, `sprite_pattern_addr`, `reverse_bits`, `apply_counting_reset`, `sample_pixel`, `shift_all`, `apply_oam_corruption`, `copy_oam_row0` |
 | `crates/ppu/src/registers.rt` | 12 / 12 | `tick_decay`, `refresh_latch`, `read`, `write`, `read_status`, `read_oam_data`, `write_oam_data`, `write_scroll`, `write_addr`, `read_data`, `write_data`, `increment_v_after_data_access` |
-| `crates/ppu/src/lib.rt` | 13 / 13 | `Video::new`, `Ppu::power_on`, `Ppu::reset`, `Ppu::rendering_enabled`, `Ppu::tick`, `Ppu::apply_mask_active`, `Ppu::read`, `Ppu::write`, `Ppu::nmi`, `Ppu::tick_visible`, `Ppu::tick_pre_render`, `Ppu::emit_pixel`, `Ppu::flush_pixel` |
-| `crates/ppu/src/state.rt` | 0 / 19 | Savestate codec; stays proved `#[total]` with buffer-position bounds contracts |
-| **Total** | **63 / 82** | **All 63 machine functions specified** |
+| `crates/ppu/src/lib.rt` | 20 / 20 | `Video::new`, `Ppu::power_on`, `power_on_with_flags`, `reset`, `reset_for`, `rendering_enabled`, `tick`, `conflict_vertical`, `apply_mask_active`, `read`, `write`, `nmi`, `tick_visible`, `tick_pre_render_d0`, `tick_pre_render_prefetch`, `tick_pre_render`, `emit_pixel`, `flush_pixel`, `is_border_pixel`, `gate_pipe_pixel` |
+| `crates/ppu/src/state.rt` | 19 / 19 | `ensures codec` on all 19 savestate/key codec functions, plus `valid`/`roundtrip` on `save` and `valid`/`key_injective` on `key` (see "Savestate codec" below) |
+| **Total** | **90 / 90** | **All 71 machine functions and all 19 codec functions specified** |
 
 ## Scope completed
 
@@ -65,8 +69,9 @@ annotations, **0** axioms, and **0** behaviour changes in `crates/ppu/src/`.
    bit reversal/counting reset/OAM corruption, sprite sampling/shifting, sprite 0 hit arming,
    pixel mux, and the two-dot DAC output pipeline (`out_pipe` and `flush_pixel` at dots 257–258).
 
-Stopped only at `crates/ppu/src/state.rt` (savestate serialization/deserialization), which is
-proved total with bounds-preservation contracts but intentionally has no `ensures sem`.
+5. **Savestate codec.** All 19 functions of `crates/ppu/src/state.rt` are specified in
+   `crates/ppu/specs/StateCodec.antt` and proved exact with unconditional round-trip and key
+   injectivity (see "Savestate codec" below).
 
 ## Region-generic framing (`vblank_start_line`)
 
@@ -768,8 +773,9 @@ The canonical little-endian savestate and search-key codec for `crates/ppu`
 ### Field audit and invariants
 
 Every field of `Ppu`, `BgState`, and `SpriteState` is carried by `save`, `load`,
-and `key` (except the 4 fields intentionally omitted from `key` below),
-including `ppudata_read_cooldown` and `out_pipe: [u8; 2]`.
+and `key` (except the 6 fields intentionally omitted from `key` below),
+including `power_on_vblank`, `power_on_sprite_overflow`, `oam_prerender_copy`,
+`ppudata_read_cooldown`, and `out_pipe: [u8; 2]`.
 
 Two mismatches between `Ppu`'s `ghost` invariants in
 [crates/ppu/src/lib.rt](../crates/ppu/src/lib.rt) and the checks enforced by
@@ -786,7 +792,7 @@ Two mismatches between `Ppu`'s `ghost` invariants in
 ### What `key` omits and why
 
 `encode_common include_full p` writes the exact same bytes for `save` (`true`)
-and `key` (`false`) except for four fields:
+and `key` (`false`) except for six fields:
 
 | Field | Size | Why omitted from `key` |
 |---|---|---|
@@ -794,9 +800,11 @@ and `key` (`false`) except for four fields:
 | `vblanks` | 8 B (`u64` LE) | Monotonic vblank counter; never read by `Ppu::tick` or register logic |
 | `power_on_oam` | 256 B | Copied once into `oam` during `Ppu::power_on`; never read again, not even on reset |
 | `power_on_palette` | 32 B | Copied once into `palette` during `Ppu::power_on`; never read again, not even on reset |
+| `power_on_vblank` | 1 B (`bool`) | Applied once to `vblank` during `Ppu::power_on_with_flags`; never read again, not even on reset |
+| `power_on_sprite_overflow` | 1 B (`bool`) | Applied once to `sprite_overflow` during `Ppu::power_on_with_flags`; never read again, not even on reset |
 
-`latch_decay_dots` and `warmup_enabled` are **kept** in `key` because
-`tick_decay` and `Ppu::reset` still read them.
+`latch_decay_dots`, `warmup_enabled`, and `oam_prerender_copy` are **kept** in
+`key` because `tick_decay`, `Ppu::reset`, and pre-render dot 0 still read them.
 
 ### Validity predicates and theorems
 
@@ -821,6 +829,8 @@ In `crates/ppu/specs/StateCodec.antt`:
     vblanks = a.vblanks;
     power_on_oam = a.power_on_oam;
     power_on_palette = a.power_on_palette;
+    power_on_vblank = a.power_on_vblank;
+    power_on_sprite_overflow = a.power_on_sprite_overflow;
   } ≡ a
   ```
 
@@ -828,9 +838,9 @@ Proved in `crates/ppu/proofs/StateCodec.antt`:
 
 - `decode-encode-ppu : (p : Ppu) (rest : List ℕ) → PpuValid p → decode_ppu p.region (encode_ppu p ++ rest) ≡ Ok (p, rest)`
 - `decode-encode-ppu-exact : (p : Ppu) → PpuValid p → decode_ppu p.region (encode_ppu p) ≡ Ok (p, [])`
-- `decode-key-into-encode-key : (tmpl p : Ppu) (rest : List ℕ) → PpuKeyValid p → decode_key_into tmpl (encode_key p ++ rest) ≡ Ok (record p { frame = tmpl.frame; vblanks = tmpl.vblanks; power_on_oam = tmpl.power_on_oam; power_on_palette = tmpl.power_on_palette }, rest)`
+- `decode-key-into-encode-key : (tmpl p : Ppu) (rest : List ℕ) → PpuKeyValid p → decode_key_into tmpl (encode_key p ++ rest) ≡ Ok (record p { frame = tmpl.frame; vblanks = tmpl.vblanks; power_on_oam = tmpl.power_on_oam; power_on_palette = tmpl.power_on_palette; power_on_vblank = tmpl.power_on_vblank; power_on_sprite_overflow = tmpl.power_on_sprite_overflow }, rest)`
 - `key-injective : (a b : Ppu) → PpuKeyValid a → PpuKeyValid b → encode_key a ≡ encode_key b → KeyEq a b`
-- `key-injective-full`: equal keys plus equal `frame`, `vblanks`, `power_on_oam`, and `power_on_palette` imply `a ≡ b`.
+- `key-injective-full`: equal keys plus equal `frame`, `vblanks`, `power_on_oam`, `power_on_palette`, `power_on_vblank`, and `power_on_sprite_overflow` imply `a ≡ b`.
 
 On the Rust side (`crates/ppu/src/state.rt`), with no `requires` on `save`,
 `key`, or `load`:
@@ -1173,3 +1183,41 @@ Moving `$2001` bits 1–2 gating from `background::sample_pixel` / `sprites::sam
   2C02 trace pins the exact tap point for `$2001` bits 1–4 and sprite X counter behavior during
   forced blanking, or (b) `out_pipe` is widened to carry separate BG and sprite candidates so
   gating bits 1–4 at pipe exit does not hide behind-BG sprites.
+
+## PPU review audit & completion (`ppu30`, issue #30)
+
+Verified every finding of issue #30 against the NESdev wiki and added `tests/test_ppu30.py`
+pinning Items 1, 9, 8, 6, 12, and 5 (plus supplementary checks for already-fixed Findings 4, 7,
+and 13):
+
+- **Finding 6 (9th DRAM byte of pre-render dot-0 row-0 copy):** Per
+  [PPU_OAM](https://www.nesdev.org/wiki/PPU_OAM) (32 rows × 9 bytes: 8 bytes of OAM1 + 1 byte of
+  OAM2) and [Errata#Video](https://www.nesdev.org/wiki/Errata#Video), the pre-render dot-0
+  `OAMADDR >= 8` row-0 copy overwrites all 9 bytes of row 0. Updated `sprites::copy_oam_row0`
+  (`crates/ppu/src/sprites.rt`), `spr_copy_oam_row0` (`crates/ppu/specs/Sprites.antt`), and
+  `spr_copy_oam_row0_keeps_valid` (`crates/ppu/specs/Range.antt`) to also copy
+  `secondary_oam[0] = secondary_oam[oam_addr >> 3]`. Pinned by
+  `test_prerender_dot0_oamaddr_ge_8_copies_9th_byte_secondary_oam` in `tests/test_ppu30.py`
+  (failed before: `['EE', 'EE'] != ['63', '63']`; passes after on NTSC and Dendy, unchanged on
+  PAL and when `OAMADDR < 8`).
+- **Finding 1 (Eighth sprite on a scanline):** Confirmed fixed (`3dba894`); added 8x16 and
+  full-console OAM DMA PNG tests in `tests/test_ppu30.py`.
+- **Finding 9 (`$2004` write during rendering):** Confirmed from `AccuracyCoin.asm` (`Address
+  $2004 behavior` subtest A: sets `OAMADDR = 1`, writes `$2004` on pre-render dot 321, reads
+  `OAM[4]`) that real 2C02G hardware clears the low 2 bits (`(oam_addr + 4) & 0xFC`). Kept
+  unchanged and pinned across all 4 low-bit alignments on visible and pre-render scanlines in
+  `tests/test_ppu30.py`.
+- **Finding 8 (`$2004` reads on pre-render line):** Confirmed fixed (`7ca8b3a`); added `UNPINNED`
+  comment in `crates/ppu/src/registers.rt` for pre-render dots `0..=256`, and pinned dots
+  `257..=340`, scanline `0` dot `0` (normal and odd-frame-skipped), rendering-off, and PAL/Dendy
+  in `tests/test_ppu30.py`.
+- **Finding 12 (Odd-frame skip last dummy NT fetch):** Confirmed fixed (`1cff00c`); pinned
+  `bg.latch_nt` update at `(0, 0)` after an odd-frame skip in `tests/test_ppu30.py`.
+- **Finding 5 (`$2007` pending on render-disable):** Confirmed stray `out_pipe` and
+  `ppudata_read_cooldown` clears were already removed (`7ca8b3a`); marked the remaining immediate
+  flush in `Ppu::apply_mask_active` (`crates/ppu/src/lib.rt`) `UNPINNED` (no NESdev page pins
+  mid-`$2007`-read render disable), and pinned preservation of `out_pipe` and
+  `ppudata_read_cooldown` in `tests/test_ppu30.py`.
+- **Skipped (touch lower-bound / R1 dependencies in `crates/nes` and `crates/lift`):** Findings
+  2 (console reset wiring), 3 (warm-up end instant), 10 (`$2002` race at VBlank / `nes::PowerOn`
+  flags), and 11 (`MASK_RENDER_DELAY_DOTS` and live-mask clipping/sprite-0 hit).

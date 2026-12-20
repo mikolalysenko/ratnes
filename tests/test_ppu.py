@@ -1430,6 +1430,198 @@ class PpuAccuracyTests(unittest.TestCase):
         )
         self.assertEqual(out[0], "031")
 
+    def _run_ppucheck_args(self, extra_args, *commands):
+        import subprocess
+        from harness import PPUCHECK
+
+        script = "\n".join(commands) + "\n"
+        done = subprocess.run(
+            [PPUCHECK, self.ppu.rom_path, "--region", "ntsc", *extra_args],
+            input=script.encode("ascii"),
+            capture_output=True,
+            timeout=60,
+        )
+        if done.returncode != 0:
+            raise AssertionError(
+                f"ppucheck failed ({done.returncode}): {done.stderr.decode(errors='replace')}"
+            )
+        return done.stdout.decode("ascii").splitlines()
+
+    def test_power_on_with_flags_and_2002_read_on_vbl_set_dot(self):
+        # PPUSTATUS bit 7 (vblank) and bit 5 (sprite overflow) are undefined at
+        # power-on and often set. Reading $2002 on the VBL set dot (241, 1)
+        # suppresses the upcoming VBL set and NMI, but still returns bit 7 set
+        # when vblank was already true from power-on.
+        # https://www.nesdev.org/wiki/PPU_power_up_state
+        # https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+        out_both = self._run_ppucheck_args(
+            ["--power-on-vblank", "--power-on-sprite-overflow"],
+            "state",
+            "r 2",
+            "state",
+        )
+        self.assertIn("vbl=1", out_both[0])
+        self.assertIn("ovf=1", out_both[0])
+        self.assertEqual(out_both[1], "A0")
+        self.assertIn("vbl=0", out_both[2])
+        self.assertIn("ovf=1", out_both[2])
+
+        # With power_on_vblank=true and NMI enabled, reading $2002 at (241, 1)
+        # before the tick runs returns bit 7 set (0x80), clears vblank, and
+        # suppresses the dot-1 VBL set and NMI.
+        out_vbl_dot = self._run_ppucheck_args(
+            ["--power-on-vblank"],
+            "warmup 0",
+            "w 0 0x80",
+            f"t {241 * 341 + 1}",  # now at (241, 1), before tick runs
+            "pos",
+            "state",
+            "nmi",
+            "r 2",                 # returns 80 (pre-existing vblank), arms suppress_vbl & suppress_nmi
+            "state",
+            "t 1",                 # runs (241, 1): suppress_vbl prevents re-setting vblank
+            "state",
+            "nmi",
+        )
+        self.assertEqual(out_vbl_dot[0], "241 1 0")
+        self.assertIn("vbl=1", out_vbl_dot[1])
+        self.assertEqual(out_vbl_dot[2], "1")
+        self.assertEqual(out_vbl_dot[3], "80")
+        self.assertIn("vbl=0", out_vbl_dot[4])
+        self.assertIn("svbl=1", out_vbl_dot[4])
+        self.assertIn("snmi=1", out_vbl_dot[4])
+        self.assertIn("vbl=0", out_vbl_dot[5])
+        self.assertIn("svbl=0", out_vbl_dot[5])
+        self.assertIn("snmi=1", out_vbl_dot[5])
+        self.assertEqual(out_vbl_dot[6], "0")
+
+        # Stdin `power_on VBL OVF` command exercises the same constructor.
+        out_cmd = self.ppu.run("power_on 1 1", "state", "r 2")
+        self.assertIn("vbl=1", out_cmd[0])
+        self.assertIn("ovf=1", out_cmd[0])
+        self.assertEqual(out_cmd[1], "A0")
+
+    def test_reset_for_front_loader_vs_ignored(self):
+        # On a front-loading NES-001 (`ResetWiring::FrontLoader`), reset restarts
+        # the PPU at (0, 0), clears registers/scroll/odd_frame, re-arms warm-up,
+        # and keeps vblank unchanged. On a Famicom / NES-101 top-loader
+        # (`ResetWiring::Ignored`), reset does not reach the PPU at all.
+        # https://www.nesdev.org/wiki/PPU_power_up_state
+        setup = [
+            f"t {FRAME_DOTS}",        # complete frame 0 warm-up -> (0, 0) frame 1 (odd), warm=0
+            "w 0 0x83",               # NMI on, NT 3
+            "w 6 0x23",
+            "w 6 0x45",               # v = 0x2345, t = 0x2345, w = 0
+            "w 5 0x7D",               # fine_x = 5, w = 1, t = 0x234F
+            f"t {245 * 341 + 100}",   # inside vblank on odd frame 1: (245, 100)
+            "pos",
+            "state",
+            "nmi",
+        ]
+
+        out_front = self.ppu.run(
+            *setup,
+            "reset_for front",
+            "pos",
+            "state",
+            "nmi",
+            "w 5 0x77",               # ignored because warm-up was re-armed
+            "state",
+        )
+        self.assertEqual(out_front[0], "245 100 1")
+        self.assertIn("v=2345", out_front[1])
+        self.assertIn("t=234F", out_front[1])
+        self.assertIn("x=5 w=1", out_front[1])
+        self.assertIn("vbl=1", out_front[1])
+        self.assertIn("odd=1", out_front[1])
+        self.assertIn("warm=0", out_front[1])
+        self.assertEqual(out_front[2], "1")
+        # After FrontLoader reset: beam at (0, 0), vbl and v preserved, regs/t/x/w/odd cleared, warm=1.
+        self.assertEqual(out_front[3], "0 0 1")
+        self.assertIn("v=2345", out_front[4])
+        self.assertIn("t=0000", out_front[4])
+        self.assertIn("x=0 w=0", out_front[4])
+        self.assertIn("vbl=1", out_front[4])
+        self.assertIn("odd=0", out_front[4])
+        self.assertIn("warm=1", out_front[4])
+        self.assertEqual(out_front[5], "0")
+        self.assertIn("t=0000", out_front[6])
+        self.assertIn("w=0", out_front[6])
+
+        out_ignored = self.ppu.run(
+            *setup,
+            "reset_for ignored",
+            "pos",
+            "state",
+            "nmi",
+            "w 5 0x5E",               # still accepts writes with w=1 (Y scroll)
+            "state",
+        )
+        self.assertEqual(out_ignored[3], out_ignored[0])
+        self.assertEqual(out_ignored[4], out_ignored[1])
+        self.assertEqual(out_ignored[5], "1")
+        self.assertIn("w=0", out_ignored[6])
+        self.assertIn("warm=0", out_ignored[6])
+
+    def test_oam_prerender_copy_disabled_via_flag_and_command(self):
+        # On early 2C02 revisions (letterless/A/B/D) and RGB PPUs, leaving
+        # OAMADDR >= 8 at pre-render dot 0 does not copy row (OAMADDR & $F8)
+        # over row 0 (`oam_prerender_copy = false`).
+        # https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+        # https://www.nesdev.org/wiki/Errata#Video
+        oam = [
+            (0xAA, 0xBB, 0x00, 0xDD),
+            (0x11, 0x22, 0x00, 0x33),
+            (0x44, 0x55, 0x00, 0x66),
+            (0x77, 0x88, 0x00, 0x99),
+            (0x42, 0x53, 0x01, 0x77),  # offset 0x10 (row 2)
+        ]
+        cmds = [
+            "warmup 0",
+            *setup_oam_cmds(oam),
+            "w 1 0x10",
+            f"t {261 * 341 - 1}",
+            "w 3 0x10",
+            "t 2",
+            "oam 0",
+            "oam 1",
+            "oam 2",
+            "oam 3",
+        ]
+
+        # CLI flag `--oam-prerender-copy 0` disables the copy on NTSC.
+        out_flag = self._run_ppucheck_args(["--oam-prerender-copy", "0"], *cmds)
+        self.assertEqual(out_flag, ["AA", "BB", "00", "DD"])
+
+        # Stdin command `oam_prerender_copy 0` disables the copy on NTSC.
+        out_cmd = self.ppu.run("oam_prerender_copy 0", *cmds)
+        self.assertEqual(out_cmd, ["AA", "BB", "00", "DD"])
+
+        # Conversely, enabling `oam_prerender_copy 1` on PAL performs the copy.
+        import subprocess
+        from harness import PPUCHECK
+
+        pal_cmds = [
+            "warmup 0",
+            *setup_oam_cmds(oam),
+            "w 1 0x10",
+            f"t {311 * 341 - 1}",
+            "w 3 0x10",
+            "t 2",
+            "oam 0",
+            "oam 1",
+            "oam 2",
+            "oam 3",
+        ]
+        done = subprocess.run(
+            [PPUCHECK, self.ppu.rom_path, "--region", "pal", "--oam-prerender-copy", "1"],
+            input=("\n".join(pal_cmds) + "\n").encode("ascii"),
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr.decode(errors="replace"))
+        self.assertEqual(done.stdout.decode("ascii").splitlines(), ["42", "53", "01", "77"])
+
 
 if __name__ == "__main__":
     unittest.main()
