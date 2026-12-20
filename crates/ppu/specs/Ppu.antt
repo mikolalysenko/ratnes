@@ -17,7 +17,7 @@ from Rattle.ppu.specs.Sprites use
     spr_copy_oam_row0, spr_eval_step, spr_fetch_step, spr_new, spr_sample_pixel, spr_shift_all
 from Rattle.ppu.specs.Timing use
     advance_dot_ppu, advance_dot_video, copy_horizontal, copy_vertical,
-    dots_to_vblank, increment_x, increment_y, increment_y_v, region_timing
+    dots_to_vblank, increment_x, increment_x_v, increment_y, increment_y_v, region_timing
 from Rattle.ppu.types use FrontLoader, Ignored, Ppu, ResetWiring, Video, timing-RegionTiming as RegionTiming
 from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ⊤, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.List use get_or, replicate, set
@@ -253,6 +253,17 @@ finish_pending_ppudata_read ppu c =
   let ppu1 = record ppu { read_buffer = val; bus_data = val; ppudata_read_pending = 0 } in
   (increment_y (increment_x ppu1), c1)
 
+-- Advances a deferred `$2007` read (1..=6) or write increment (7..=12) on dot 0.
+abbrev pub step_pending_ppudata_d0 : Ppu → Cart → (Ppu × Cart)
+step_pending_ppudata_d0 ppu c =
+  cond (eqb ppu.ppudata_read_pending 1)
+    (finish_pending_ppudata_read ppu c)
+    (let is_w = eqb ppu.ppudata_read_pending 7 in
+     let pend = cond is_w 0
+       (cond (ltb 1 ppu.ppudata_read_pending) (ppu.ppudata_read_pending - 1) ppu.ppudata_read_pending) in
+     let v1 = cond is_w (increment_y_v (increment_x_v ppu.v)) ppu.v in
+     (record ppu { ppudata_read_pending = pend; v = v1 }, c))
+
 -- Applies a delayed PPUMASK ($2001) rendering-enable transition.
 -- When rendering turns off, drives the low 14 bits of `v` (including
 -- `$3F00-$3FFF`) onto the external PPU address bus without pulsing ALE
@@ -273,9 +284,12 @@ ppu_apply_mask_active ppu line dot t c =
      let p2 = cond (ltb 0 p1.v_copy_delay)
        (record p1 { v = p1.t; v_copy_delay = 0 })
        p1 in
-     let r = cond (ltb 0 p2.ppudata_read_pending)
+     let r = cond (ltb 0 p2.ppudata_read_pending && leb p2.ppudata_read_pending 6)
        (finish_pending_ppudata_read p2 c)
-       (p2, c) in
+       (let is_w = ltb 6 p2.ppudata_read_pending in
+        let pend = cond is_w 0 p2.ppudata_read_pending in
+        let v1 = cond is_w (increment_y_v (increment_x_v p2.v)) p2.v in
+        (record p2 { ppudata_read_pending = pend; v = v1 }, c)) in
      (r.0, cart_ppu_addr r.1 (bit_and r.0.v 16383)))
     (p0, c)
 
@@ -293,13 +307,7 @@ ppu_tick_visible_d0 ppu dot c =
   cond (eqb dot 0 && rendering)
     (cond (eqb p0.scanline 0 && p0.spr.counting_reset_pending)
       (bg_unused_nt_fetch p0 340 c)
-      (cond (ltb 0 p0.ppudata_read_pending)
-        (let pend = p0.ppudata_read_pending - 1 in
-         let p_d = record p0 { ppudata_read_pending = pend } in
-         cond (eqb pend 0)
-           (finish_pending_ppudata_read p_d c)
-           (p_d, c))
-        (p0, c)))
+      (step_pending_ppudata_d0 p0 c))
     (p0, c)
 
 -- Dots 1..=256 rendering step (non-`abbrev` to keep conversion small).
@@ -308,7 +316,8 @@ ppu_tick_visible_rest rendering dot p2 c1 =
   cond rendering
     (let f = bg_fetch_step (bg_shift p2) dot c1 in
      let p3 = cond (leb dot 64) (spr_clear_step f.0 dot) (spr_eval_step f.0 dot) in
-     let p4 = record p3 { v = cond (eqb dot 256 && not (eqb p2.ppudata_read_pending 1)) (increment_y_v p3.v) p3.v } in
+     let r7 = eqb p2.ppudata_read_pending 1 || eqb p2.ppudata_read_pending 7 in
+     let p4 = record p3 { v = cond (eqb dot 256 && not r7) (increment_y_v p3.v) p3.v } in
      (p4, f.1))
     (p2, c1)
 
@@ -373,13 +382,7 @@ ppu_tick_pre_render_d0 p1 dot c =
     (let p_row = cond (p1.oam_prerender_copy && leb 8 p1.oam_addr)
        (spr_copy_oam_row0 p1)
        p1 in
-     cond (ltb 0 p_row.ppudata_read_pending)
-       (let pend = p_row.ppudata_read_pending - 1 in
-        let p_d = record p_row { ppudata_read_pending = pend } in
-        cond (eqb pend 0)
-          (finish_pending_ppudata_read p_d c)
-          (p_d, c))
-       (p_row, c))
+     step_pending_ppudata_d0 p_row c)
     (p1, c)
 
 -- Dots 321..=340 of `ppu_tick_pre_render` (first two BG tiles, unused NT
@@ -441,10 +444,11 @@ ppu_tick_pre_render ppu dot c =
         let p4 = cond (eqb dot 64 || eqb dot 256)
           (record p3 { spr = record p3.spr { oam2_addr = 0 } })
           p3 in
-        let p5 = record p4 { v = cond (eqb dot 256 && not (eqb p2.ppudata_read_pending 1)) (increment_y_v p4.v) p4.v } in
+        let r7 = eqb p2.ppudata_read_pending 1 || eqb p2.ppudata_read_pending 7 in
+        let p5 = record p4 { v = cond (eqb dot 256 && not r7) (increment_y_v p4.v) p4.v } in
         (p5, f.1))
      (cond (leb 257 dot && leb dot 320)
-       (let r7 = eqb p2.ppudata_read_pending 1 in
+       (let r7 = eqb p2.ppudata_read_pending 1 || eqb p2.ppudata_read_pending 7 in
         let p3 = record p2 { oam_addr = 0 } in
         let f = spr_fetch_step p3 dot c1 in
         let p4 = cond (eqb dot 257) (copy_horizontal f.0) f.0 in
