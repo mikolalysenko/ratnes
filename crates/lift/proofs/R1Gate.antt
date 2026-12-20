@@ -1,0 +1,80 @@
+-- Project the interrupt guards onto three cases. Ticks may stutter
+-- at every cut. A disabled input alone cannot rule out an old edge.
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Order use Signals, fold, op, state, trace
+from Rattle.lift.crate.proofs.R1Ram use start-acc
+from Rattle.lift.specs.Machine use
+    LState, Pads, StepInstr, StepNmi, StepTick, cpu_trace_instr, is_ppu_ctrl, last_enables_nmi
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, leb, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub data Gate : Type 0 where
+    Closed : Gate
+    Delay : Gate
+    Open : Gate
+
+abbrev pub Idle : Signals → Type 0
+Idle a = (a.pending ≡ false) × (a.enable ≡ false)
+
+abbrev pub Holds : Gate → LState → Type 0
+Holds Closed s = Idle (state s)
+Holds Delay s = s.nmi_inhibit ≡ true
+Holds Open s = ⊤
+
+abbrev pub high : BusOp → Bool
+high (Read _) = false
+high (Write a v) = is_ppu_ctrl a && leb 128 (v % 256)
+
+abbrev pub any-high : List BusOp → Bool
+any-high [] = false
+any-high (x ∷ xs) = high x || any-high xs
+
+abbrev pub update : Gate → List BusOp → Gate
+update Closed xs = cond (last_enables_nmi xs) Delay (cond (any-high xs) Open Closed)
+update Delay xs = Open
+update Open xs = Open
+
+pub quiet : (a : Signals) (x : BusOp) → Idle a → high x ≡ false → Idle (op a x)
+quiet a (Read _) off low-bit = off
+quiet a (Write _ _) off low-bit =
+    (grind only (off.0, low-bit), grind only (off.1, low-bit))
+
+pub keeps : (a : Signals) (xs : List BusOp) → Idle a → any-high xs ≡ false → Idle (fold a xs)
+keeps a [] off low-bit = off
+keeps a (x ∷ xs) off low-bit =
+    keeps (op a x) xs (quiet a x off (grind only low-bit)) (grind only low-bit)
+
+pub tick : (q : Gate) (s z : LState) → Holds q s → StepTick s z → Holds q z
+tick Closed s z off st =
+    (grind only (st.1, off.0, off.1), grind only (st.1, off.1))
+tick Delay s z armed st = grind only (st.1, armed)
+tick Open s z _ _ = tt
+
+pub nmi : (prg : List ℕ) (q : Gate) (s z : LState) → Holds q s → StepNmi prg s z → q ≡ Open
+nmi prg Closed s z off st = absurd (grind only (off.0, st.0))
+nmi prg Delay s z armed st = absurd (grind only (armed, st.1))
+nmi prg Open s z _ _ = refl
+
+pub advance : (prg : List ℕ) (q : Gate) (s : LState) (p : Pads) (z : LState) →
+    Holds q s → (ok : StepInstr prg s p z) →
+    Holds (update q (cpu_trace_instr s.regs ok.1.0 ok.1.1)) z
+advance prg Open s p z _ ok = tt
+advance prg Delay s p z _ ok = tt
+advance prg Closed s p z off ok =
+    let w = ok.1 in
+    let xs = cpu_trace_instr s.regs w.0 w.1 in
+    let eq : state z ≡ fold (state s) xs = ap state w.6 ∙ trace p (start-acc s) xs in
+    elim (cases-bit (last_enables_nmi xs)) [
+        inl last ↦
+            let armed : z.nmi_inhibit ≡ true = grind only (w.6, off.0, off.1, last) in
+            rw last armed
+      | inr early ↦ elim (cases-bit (any-high xs)) [
+            inl pulse ↦ rw (early, pulse) tt
+          | inr none ↦
+            let low : Idle (state z) = subst Idle (sym eq) (keeps (state s) xs off none) in
+            rw (early, none) low ]
+    ]
