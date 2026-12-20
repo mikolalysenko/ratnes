@@ -208,16 +208,30 @@ def _build_synthetic_rom():
 class LiftGapSyntheticTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        need_c("zlib.h")
+        need_c()
         cls.tmpdir = tempfile.mkdtemp(prefix="ratnes_gap_test_")
         cls.bin_path = os.path.join(cls.tmpdir, "lift-gap")
+        probe = os.path.join(cls.tmpdir, "probe_z.c")
+        with open(probe, "w") as f:
+            f.write("#include <zlib.h>\nint main(void) { return 0; }\n")
+        has_zlib = subprocess.run(
+            ["cc", "-fsyntax-only", probe], capture_output=True
+        ).returncode == 0
+        cflags = ["-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", "-std=c11"]
+        libs = ["-lm", "-pthread"]
+        if has_zlib:
+            libs.insert(0, "-lz")
+        else:
+            cflags.append("-DGAP_NO_ZLIB")
         subprocess.check_call(
             [
-                "cc", "-O2", "-std=c11",
+                "cc", *cflags,
                 os.path.join(GAP_DIR, "lifted.c"),
                 os.path.join(GAP_DIR, "io.c"),
+                os.path.join(GAP_DIR, "phi.c"),
+                os.path.join(GAP_DIR, "phi_check.c"),
                 os.path.join(GAP_DIR, "main.c"),
-                "-lz", "-pthread",
+                *libs,
                 "-o", cls.bin_path,
             ]
         )
@@ -415,6 +429,150 @@ class LiftGapSyntheticTest(unittest.TestCase):
         self.assertEqual(int(rows[0]["p1_distinct"]), 3)
         for r in rows[1:]:
             self.assertEqual(int(r["p1_distinct"]), 1)
+
+    def test_phi_eval_and_check_sound(self):
+        # Construct an exact, sound potential for the synthetic NROM image:
+        #   - Mode 3 ($10==3): victory (phi = 0)
+        #   - Mode 2 ($10==2): pos $12:$13 advances at most +3/step (vmax=48 in 1/16 px/step) to 30
+        #   - Mode 1 ($10==1): loading timer $14 decrements on 5-step grid $11 wraps -> Mode 2
+        #   - Mode 0 ($10==0): title screen -> at best grid phase (g==1), 1 Start + 6 load + 10 play = 17
+        phi_path = os.path.join(self.tmpdir, "synth_sound.phi")
+        with open(phi_path, "w") as f:
+            f.write(
+                "[machine]\n"
+                "end 0010 $FF 3\n"
+                "pos_px 0012 0013\n"
+                "grid 0011 5\n"
+                "dispatch 0010\n"
+                "\n"
+                "node Mode3\n"
+                "  when_eq 0010 3\n"
+                "  edge END const 0\n"
+                "\n"
+                "node Mode2\n"
+                "  when_eq 0010 2\n"
+                "  entry_px 0\n"
+                "  edge END pos_fwd 30 48 0 0\n"
+                "\n"
+                "node Mode1\n"
+                "  when_eq 0010 1\n"
+                "  entry_g 4\n"
+                "  edge Mode2 timer 0014 1 0 grid\n"
+                "\n"
+                "node Mode0\n"
+                "  when_eq 0010 0\n"
+                "  edge Mode2 const 7\n"
+            )
+        # 1) phi-eval on the synthetic run: (a) and (b) hold with 0 violations, phi_start == 17
+        eval_out = subprocess.check_output(
+            [
+                self.bin_path, "phi-eval", self.rom_path,
+                "--phi", phi_path,
+                "--pad", self.pad_path,
+                "--start-bit", "0x08",
+            ],
+            text=True,
+        )
+        self.assertIn("phi_start=17", eval_out)
+        self.assertIn("end_viols=0", eval_out)
+        self.assertIn("step_viols=0", eval_out)
+
+        # 2) phi-check with all256 + beam + random walks: 0 violations
+        pads_dir = os.path.join(self.tmpdir, "pads_sound")
+        os.makedirs(pads_dir, exist_ok=True)
+        shutil.copy(self.pad_path, os.path.join(pads_dir, "run.step.pad"))
+        chk_out = subprocess.check_output(
+            [
+                self.bin_path, "phi-check", self.rom_path,
+                "--phi", phi_path,
+                "--pads", pads_dir,
+                "--threads", "2",
+                "--seed-stride", "1",
+                "--all256", "25",
+                "--beam-starts", "10",
+                "--beam-width", "8",
+                "--beam-horizon", "8",
+                "--walks", "200",
+                "--walk-len", "32",
+            ],
+            text=True,
+        )
+        self.assertIn("end_viols=0", chk_out)
+        self.assertIn("step_viols=0", chk_out)
+        self.assertIn("classes=0", chk_out)
+
+    def test_phi_check_detects_violation_and_write_pc(self):
+        # Intentionally over-optimistic potential: claims max speed is +2/step (vmax=32) instead of +3/step.
+        # Right+B (+3/step) violates phi(s) <= 1 + phi(s') and must report the exact write PC to $0013.
+        bad_phi = os.path.join(self.tmpdir, "synth_bad.phi")
+        with open(bad_phi, "w") as f:
+            f.write(
+                "[machine]\n"
+                "end 0010 $FF 3\n"
+                "pos_px 0012 0013\n"
+                "grid 0011 5\n"
+                "dispatch 0010\n"
+                "\n"
+                "node Mode3\n"
+                "  when_eq 0010 3\n"
+                "  edge END const 0\n"
+                "\n"
+                "node Mode2\n"
+                "  when_eq 0010 2\n"
+                "  entry_px 0\n"
+                "  edge END pos_fwd 30 32 0 0\n"
+                "\n"
+                "node Mode1\n"
+                "  when_eq 0010 1\n"
+                "  edge Mode2 timer 0014 1 0 grid\n"
+                "\n"
+                "node Mode0\n"
+                "  when_eq 0010 0\n"
+                "  edge Mode2 const 7\n"
+            )
+        pads_dir = os.path.join(self.tmpdir, "pads_bad")
+        os.makedirs(pads_dir, exist_ok=True)
+        shutil.copy(self.pad_path, os.path.join(pads_dir, "run.step.pad"))
+        proc = subprocess.run(
+            [
+                self.bin_path, "phi-check", self.rom_path,
+                "--phi", bad_phi,
+                "--pads", pads_dir,
+                "--threads", "1",
+                "--all256", "0",
+                "--beam-starts", "0",
+                "--walks", "0",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("end_viols=0", proc.stdout)
+        self.assertNotIn("step_viols=0", proc.stdout)
+        expected_pc = f"{self.labels['write_pos_lo_inc']:04X}->0013"
+        self.assertIn(expected_pc, proc.stdout)
+
+    def test_private_phi_eval_smoke(self):
+        rom = os.path.expanduser(
+            os.environ.get("RATNES_SMB_ROM", "~/.cache/ratnes/work/lift/rom/smb.nes")
+        )
+        work = os.path.expanduser(
+            os.environ.get("RATNES_LIFT_WORK", "~/.cache/ratnes/work/lift")
+        )
+        step_pad = os.path.join(work, "exact", "step_pads", "1715.step.pad")
+        phi_file = os.path.join(work, "gap", "smb_s5.phi")
+        if not (os.path.exists(rom) and os.path.exists(step_pad) and os.path.exists(phi_file)):
+            self.skipTest("private ROM, 1715.step.pad, or smb_s5.phi absent")
+        out = subprocess.check_output(
+            [
+                self.bin_path, "phi-eval", rom,
+                "--phi", phi_file,
+                "--pad", step_pad,
+            ],
+            text=True,
+        )
+        self.assertIn("end_viols=0", out)
+        self.assertIn("step_viols=0", out)
 
 
 if __name__ == "__main__":
