@@ -1,0 +1,206 @@
+"""Tests for MMC1 (mapper 1) review findings (issue #23):
+- item 9: consecutive-cycle write filter triggered by prior cartridge writes
+  outside $8000-$FFFF ($6000-$7FFF PRG RAM, even when disabled, and $4020-$5FFF)
+  https://www.nesdev.org/wiki/MMC1#Consecutive-cycle_writes
+- item 1: SOROM (16 KiB PRG RAM, bit 3), SZROM (16 KiB PRG RAM + large CHR, bit 4),
+  SUROM (512 KiB PRG ROM, bit 4 as A18), and SXROM (32 KiB PRG RAM, bits 2-3 +
+  512 KiB PRG ROM, bit 4 as A18)
+  https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM
+  https://www.nesdev.org/wiki/MMC1#SZROM
+"""
+import os
+import tempfile
+import unittest
+
+from cart_helpers import byte_at, nes2, run_cartcheck, tagged_banks
+
+
+def mmc1_write_cmds(addr, value):
+    """Shift a 5-bit `value` into MMC1 at `addr`, spaced by 2 CPU cycles."""
+    lines = []
+    for bit in range(5):
+        lines.append(f"w {addr:04X} {(value >> bit) & 1:02X}")
+        lines.append("clk 2")
+    return lines
+
+
+class Mmc1BoardTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def write_rom(self, image, name="mmc1.nes"):
+        path = os.path.join(self.dir.name, name)
+        with open(path, "wb") as out:
+            out.write(image)
+        return path
+
+    def check_cmds(self, image, cmds, name="mmc1.nes"):
+        path = self.write_rom(image, name)
+        if isinstance(cmds, list):
+            cmds = "\n".join(cmds) + "\n"
+        done = run_cartcheck(path, cmds)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.decode("ascii").splitlines()
+
+    def test_consecutive_write_after_non_rom_write_is_ignored(self):
+        # Prior write to $6000 (PRG RAM enabled), $6000 (PRG RAM disabled), or
+        # $4020 (expansion area) must trigger the consecutive-cycle write filter
+        # on the next cycle's serial write to $8000-$FFFF, while bit 7 reset
+        # must still take effect.
+        prg = tagged_banks(8, 16384)
+        img = nes2(prg, mapper=1, prg_ram_shift=7)  # 8 KiB PRG RAM
+        cmds = []
+        # 1) Write to $6000 (RAM enabled) -> next cycle write to $E000 ignored.
+        #    If ignored properly, the 5 accepted bits shift in bank 5 (0b00101).
+        cmds += ["w 6000 AA", "clk 1", "w E000 01", "clk 2"]  # ignored
+        cmds += mmc1_write_cmds(0xE000, 0x05)
+        cmds.append("r 8000")
+        # 2) Write to $4020 -> next cycle write to $E000 ignored.
+        cmds += ["w 4020 00", "clk 1", "w E000 01", "clk 2"]  # ignored
+        cmds += mmc1_write_cmds(0xE000, 0x03)
+        cmds.append("r 8000")
+        # 3) Write to $6000 -> next cycle write $80 to $8000 resets shift reg
+        #    and sets PRG mode 3 (even though consecutive).
+        cmds += mmc1_write_cmds(0x8000, 0x08)  # PRG mode 2 (bank 0 at $8000)
+        cmds.append("r 8000")
+        cmds += ["w 6000 BB", "clk 1", "w 8000 80", "clk 2"]  # reset still fires
+        cmds += ["r 8000", "r C000"]
+        # 4) Write to $6000 when PRG RAM is disabled (bit 4 of $E000 = 1) still
+        #    filters the following cycle's write to $E000.
+        cmds += mmc1_write_cmds(0xE000, 0x12)  # bank 2, RAM disabled
+        cmds += ["w 6000 CC", "clk 1", "w E000 01", "clk 2"]  # ignored
+        cmds += mmc1_write_cmds(0xE000, 0x04)  # bank 4, RAM enabled
+        cmds.append("r 8000")
+        # 5) Normal spacing after $6000 (clk 2) is accepted.
+        cmds += ["w 6000 DD", "clk 2"]
+        cmds += mmc1_write_cmds(0xE000, 0x06)
+        cmds.append("r 8000")
+
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, [
+            f"{byte_at(5, 0):02X}",
+            f"{byte_at(3, 0):02X}",
+            f"{byte_at(0, 0):02X}",
+            f"{byte_at(3, 0):02X}",
+            f"{byte_at(7, 0):02X}",
+            f"{byte_at(4, 0):02X}",
+            f"{byte_at(6, 0):02X}",
+        ])
+
+    def test_sorom_16k_prg_ram_bit3(self):
+        # SOROM: 16 KiB PRG RAM (shift 8), 8 KiB CHR RAM (shift 7).
+        # Bit 3 (0x08) of CHR bank 0 selects the 8 KiB PRG RAM bank.
+        prg = tagged_banks(16, 16384)
+        img = nes2(prg, mapper=1, prg_ram_shift=8, chr_ram_shift=7)
+        cmds = []
+        cmds += mmc1_write_cmds(0xA000, 0x00)  # RAM bank 0
+        cmds += ["w 6000 11", "r 6000", "clk 2"]
+        cmds += mmc1_write_cmds(0xA000, 0x08)  # RAM bank 1 (bit 3)
+        cmds += ["r 6000", "w 6000 22", "r 6000", "clk 2"]
+        cmds += mmc1_write_cmds(0xA000, 0x00)  # back to RAM bank 0
+        cmds += ["r 6000"]
+        # Other bits (bit 2, bit 4) must not switch banks on SOROM.
+        cmds += mmc1_write_cmds(0xA000, 0x04)
+        cmds += ["r 6000"]
+        cmds += mmc1_write_cmds(0xA000, 0x10)
+        cmds += ["r 6000"]
+        cmds += mmc1_write_cmds(0xA000, 0x0C)  # bit 3 | bit 2 -> RAM bank 1
+        cmds += ["r 6000"]
+
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, ["11", "00", "22", "11", "11", "11", "22"])
+
+    def test_szrom_16k_prg_ram_bit4_with_large_chr(self):
+        # SZROM: 16 KiB PRG RAM (shift 8) + 64 KiB CHR ROM (> 8 KiB).
+        # Bit 4 (0x10) of CHR bank 0 selects the 8 KiB PRG RAM bank;
+        # bit 3 selects CHR ROM instead.
+        prg = tagged_banks(16, 16384)
+        chr_data = tagged_banks(16, 4096, seed=31)
+        img = nes2(prg, chr_data, mapper=1, prg_ram_shift=8)
+        cmds = []
+        cmds += mmc1_write_cmds(0x8000, 0x1E)  # 4K CHR, PRG mode 3
+        cmds += mmc1_write_cmds(0xA000, 0x00)  # CHR bank 0, RAM bank 0
+        cmds += ["w 6000 AA", "pr 0000", "clk 2"]
+        cmds += mmc1_write_cmds(0xA000, 0x08)  # CHR bank 8, still RAM bank 0
+        cmds += ["r 6000", "pr 0000"]
+        cmds += mmc1_write_cmds(0xA000, 0x10)  # CHR bank 0 (wrapped mod 16), RAM bank 1
+        cmds += ["r 6000", "w 6000 BB", "pr 0000", "clk 2"]
+        cmds += mmc1_write_cmds(0xA000, 0x00)  # back to RAM bank 0
+        cmds += ["r 6000"]
+
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, [
+            f"{byte_at(0, 0, seed=31):02X}",
+            "AA",
+            f"{byte_at(8, 0, seed=31):02X}",
+            "00",
+            f"{byte_at(0, 0, seed=31):02X}",
+            "AA",
+        ])
+
+    def test_surom_512k_prg_all_modes(self):
+        # SUROM: 512 KiB PRG ROM (32 * 16 KiB banks), 8 KiB PRG RAM, 8 KiB CHR RAM.
+        # Bit 4 (0x10) of CHR bank 0 drives PRG-ROM A18 (outer 256 KiB half).
+        prg = tagged_banks(32, 16384)
+        img = nes2(prg, mapper=1, prg_ram_shift=7, chr_ram_shift=7)
+        cmds = []
+        # PRG mode 3 (fix last bank of selected 256 KiB half at $C000):
+        cmds += mmc1_write_cmds(0x8000, 0x0C)
+        cmds += mmc1_write_cmds(0xE000, 0x02)
+        cmds += mmc1_write_cmds(0xA000, 0x00)  # outer = 0 -> banks 2, 15
+        cmds += ["r 8000", "r C000"]
+        cmds += mmc1_write_cmds(0xA000, 0x10)  # outer = 16 -> banks 18, 31
+        cmds += ["r 8000", "r C000"]
+        # PRG mode 2 (fix first bank of selected 256 KiB half at $8000):
+        cmds += mmc1_write_cmds(0x8000, 0x08)
+        cmds += mmc1_write_cmds(0xA000, 0x00)  # outer = 0 -> banks 0, 2
+        cmds += ["r 8000", "r C000"]
+        cmds += mmc1_write_cmds(0xA000, 0x10)  # outer = 16 -> banks 16, 18
+        cmds += ["r 8000", "r C000"]
+        # PRG mode 0 (32 KiB switching):
+        cmds += mmc1_write_cmds(0x8000, 0x00)
+        cmds += mmc1_write_cmds(0xE000, 0x05)  # 32K bank 2 within outer half (4, 5 / 20, 21)
+        cmds += mmc1_write_cmds(0xA000, 0x00)
+        cmds += ["r 8000", "r C000"]
+        cmds += mmc1_write_cmds(0xA000, 0x10)
+        cmds += ["r 8000", "r C000"]
+
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, [
+            f"{byte_at(2, 0):02X}", f"{byte_at(15, 0):02X}",
+            f"{byte_at(18, 0):02X}", f"{byte_at(31, 0):02X}",
+            f"{byte_at(0, 0):02X}", f"{byte_at(2, 0):02X}",
+            f"{byte_at(16, 0):02X}", f"{byte_at(18, 0):02X}",
+            f"{byte_at(4, 0):02X}", f"{byte_at(5, 0):02X}",
+            f"{byte_at(20, 0):02X}", f"{byte_at(21, 0):02X}",
+        ])
+
+    def test_sxrom_32k_prg_ram_and_512k_prg(self):
+        # SXROM: 512 KiB PRG ROM + 32 KiB PRG RAM (shift 9) + 8 KiB CHR RAM.
+        # Bit 2 = PRG-RAM A13, Bit 3 = PRG-RAM A14, Bit 4 = PRG-ROM A18.
+        prg = tagged_banks(32, 16384)
+        img = nes2(prg, mapper=1, prg_ram_shift=9, chr_ram_shift=7)
+        cmds = []
+        # Write unique bytes to all four 8 KiB PRG RAM banks.
+        for ram_bank, val in ((0, 0xA0), (1, 0xB1), (2, 0xC2), (3, 0xD3)):
+            cmds += mmc1_write_cmds(0xA000, ram_bank << 2)
+            cmds += [f"w 6000 {val:02X}", "clk 2"]
+        # Read them back in reverse order.
+        for ram_bank in (3, 2, 1, 0):
+            cmds += mmc1_write_cmds(0xA000, ram_bank << 2)
+            cmds.append("r 6000")
+        # Set bit 4 (PRG-ROM A18) together with RAM bank 2 (bit 3): value = 0x18.
+        cmds += mmc1_write_cmds(0xE000, 0x03)
+        cmds += mmc1_write_cmds(0xA000, 0x18)
+        cmds += ["r 6000", "r 8000", "r C000"]
+
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, [
+            "D3", "C2", "B1", "A0",
+            "C2", f"{byte_at(19, 0):02X}", f"{byte_at(31, 0):02X}",
+        ])
+
+
+if __name__ == "__main__":
+    unittest.main()
