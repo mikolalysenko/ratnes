@@ -354,6 +354,67 @@ All official operations (`norm_p`, `set_flag`, `set_nz`, `ADC`, `SBC`, `ORA`, `A
   - `modes-{zp,zpi,abs,abi,izx,izy}_{r,w,rmw}-returns-clause-live`
 - **Static bridge note:** R1 already defines `R1Bus.both` on its own side; this crate keeps
   `exec_instr_bus_eq_exec_instr_mem` and `*_with_stalls_eq_exec_*` without adding a third bridge.
+- **Full live-line suite proved and tested (`sem-cpu7` item 0, snapshot `20479c438cbfdc6de577cc15af1916a4c53bae9c`):**
+  [`proofs/LiveProofs.antt`](../crates/cpu/proofs/LiveProofs.antt) proves:
+  - Lockstep & RDY: `run_impl_live_refines_live_run`, `cpu_rdy_stall_live_ok`, `cpu_rdy_write_live_ok`.
+  - Stream/latch helpers: `lat_after_cycles_append`, `lat_after_cycles_nmi_irq`, `live_run_append`,
+    `live_run_raw_append`, `live_run_stalls_then_granted`, `exec_clock_live_preserves_reset_prev`,
+    `int_clock_live_preserves_reset_prev`, `live_run_exec_core`, `core_clock_fetch_eq`.
+  - Official non-branch instructions (all 18 modes, 142 opcodes): `official_nonbranch_live_ok`,
+    `cli_sei_plp_poll_old_i_live`, `rti_poll_restored_i_live`.
+  - Relative branches (all 8 opcodes): `rel_live_ok`, `rel_taken_same_page_live_ok`,
+    `rel_taken_cross_page_live_ok`.
+  - Interrupt & BRK 7-cycle sequences (with step-3 hijacking): `int_live_pre_hijack`,
+    `int_live_post_hijack`, `nmi_live_ok`, `irq_live_ok`, `reset_live_ok`, `brk_live_ok`.
+  - IRQ-masked corollary: `live_run_irq_irrel`.
+
+## Round 7 (`sem-cpu7`) status
+
+- **Item 0 (proved and tested, snapshot `20479c438cbfdc6de577cc15af1916a4c53bae9c`):**
+  Recorded in `sem-cpu7-item0.txt`.
+- **Item 1 (`specs/` exports, `RattleContracts` green in `af1cd13a`):**
+  Moved all live-line theorems and their dependencies into `crates/cpu/specs/` (re-exported via
+  `crates/cpu/specs/Lib.antt`): `CycleFacts.antt`, `RefinementFacts.antt`, `BusFacts.antt`,
+  `InterimFacts.antt`, and `LiveFacts.antt` (including `official_nonbranch_live_ok`,
+  `cli_sei_plp_poll_old_i_live`, `rti_poll_restored_i_live`, `rel_live_ok`,
+  `rel_taken_same_page_live_ok`, `rel_taken_cross_page_live_ok`, `nmi_live_ok`, `irq_live_ok`,
+  `reset_live_ok`, `brk_live_ok`, `int_live_pre_hijack`, `int_live_post_hijack`,
+  `live_run_irq_irrel`, `live_run_append`, `live_run_raw_append`, `live_run_stalls_then_granted`,
+  `run_impl_live_refines_live_run`, `cpu_rdy_stall_live_ok`, `cpu_rdy_write_live_ok`).
+  - **Vacuity fix:** in both `specs/LiveFacts.antt` and `proofs/LiveProofs.antt`,
+    `official_nonbranch_live_ok`'s hypothesis was changed from
+    `no_fetch_in_tail_oracle n 0 (fetch_core r) rd ≡ true` (always `false` for `n ≥ 1`, because
+    cycle 0 is `PhFetch`) to
+    `no_fetch_in_tail_oracle (pred_nat n) 1 (step_core_oracle (fetch_core r) (rd 0)).1 rd ≡ true`.
+  - **Not yet run:** the cross-crate check from `crates/nes/proofs/Theorems.antt` (blocked behind
+    `BoundaryFacts.antt`'s `RattleContracts` step before the cutoff).
+- **Item 2 (`specs/ClockFn.antt`, `RattleContracts` green in `af1cd13a`):**
+  Defines `cpu_pins_fn`, `cpu_pins_eq_fn`, `cpu_clock_fn`, `cpu_clock_fn_abs_live`,
+  `next_rdy_dropped`, `cpu_clock_held`, `cpu_clock_held_elim`, `cpu_clock_extra`,
+  `cpu_clock_extra_elim`, `cpu_eq_of_parts`, `cpu_clock_eq_fn` (zero opcode /
+  `is_official_exec` / `official_pins_ok` / `¬ PhJammed` guard on held reads), and
+  `cpu_clock_eq_fn_of_rdy_refines`.
+  - New named `ensures` clauses added on `Cpu::clock` in `src/lib.rt`: `held`, `extra`
+    (existing clauses unchanged). Unconditional `ensures extra` added on `ops.rt` (4 fns),
+    `interrupts.rt` (2 fns), and `modes.rt` (26 fns). Proofs are in `proofs/ExtraContracts.antt`.
+  - **Not yet checked on hosted job:** `RattleTheorem` for `ExtraContracts.antt` and `src/*.rt`
+    clauses, and the Item 2 mutation test (blocked behind `BoundaryFacts.antt`'s
+    `RattleContracts` step before the cutoff).
+- **Item 3 (`specs/BoundaryFacts.antt`, in progress — 2 `_` motives left in `af1cd13a`):**
+  - Passed `RattleContracts` in `af1cd13a`: Part 1 (`need_*`, `exec_latches_eq`, `int_latches_eq`
+    covering all steps outside `0..5`, `live_core_eq`, `fetch_boundary_equiv`,
+    `int_boundary_equiv`, `live_core_eq_boundary`, `live_core_eq_pins`, `live_core_eq_granted`,
+    `exec_core_eq`, `finish_live_congr`, `exec_clock_live_congr`, `live_core_eq_step`,
+    `live_run_congr`, `live_run_raw_congr`, `count_granted_live_congr`, `ends_granted_congr`,
+    `granted_rd_match_congr`, `transport_fetch_live`, `transport_int_live`), `is_boundary*`,
+    `live_run_oracle_congr`, `live_run_zero_grants_core`, `all_writes_transient_of_proper_prefix`,
+    `int_boundary_count_ok`, `int_open_prefix_writes_stack`, `open_prefix_writes_transient`,
+    `nonbranch_no_fetch_ok`, and Part 3 (`accepted_boundary*`, `nonbranch_next_not_irq_ok`,
+    `nmi_next_not_irq_ok`, `reset_next_not_irq_ok`, `live_run_ops_irq_irrel`,
+    `live_run_accepted_ops_irq_irrel`).
+  - **Edited after `af1cd13a` (unverified on hosted job):** replaced the final two `_` motives
+    in `count_granted_of_boundary_window` (line 1792) and `open_prefix_oracle_split` (line 2011)
+    with explicit `G`. Brackets verified (`unclosed=0 bad=0`), `tests/test_rules.py` 6/6 OK.
 
 ## Savestate codec (`crates/cpu/src/state.rt`, GitHub issue #11)
 
