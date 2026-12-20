@@ -72,8 +72,9 @@ moves. Neither a state cap nor failed replay is evidence of exhaustion.
 [`crates/search`](../crates/search/src/table.rt) keeps the data structures
 independent of the emulator. [`crates/exact`](../crates/exact/src/bfs.rt)
 uses `search`, `nes` and the component codecs. It contains no IO. The
-producer stores two layers of snapshots, one layer of lookup keys,
-a predecessor tree and a graph.
+producer keeps one layer of lookup keys, frontier IDs, a predecessor
+tree and a graph. The checker owns the console representatives for
+the two active layers.
 No ROM or snapshot is embedded in that graph. A row number denotes a node
 and the row records its depth. Edge `j` stores the actual pad byte in column
 `j` and one outcome, `Cut`, `Hit` or `Next(id)`.
@@ -102,14 +103,17 @@ and the row records its depth. Edge `j` stores the actual pad byte in column
    is needed. [`Soundness.antt`](../crates/exact/proofs/Soundness.antt)
    excludes a shorter win by induction on the hypothetical input list,
    and constructs a winning execution along the stored walk.
-4. [`review`](../crates/exact/src/audit.rt) starts a separate pass with
-   the root. For **each recorded edge**, it copies a representative,
-   calls `watch::frame` on the labelled move and classifies the resulting RAM.
-   A `Cut` requires an avoided state, a `Hit` a winning state and a `Next`
-   a live state equal to the target. The first reference to a new node
-   must use the next available number. The checker keeps its own copy of
-   that endpoint. It accepts no producer save, representative, table
-   or hash as evidence.
+4. [`advance`](../crates/exact/src/audit.rt) obtains a representative
+   from the checker's own slots and calls `watch::frame` on the labelled
+   move. [`FromSlot`](../crates/exact/specs/Online.antt) binds the call
+   to the source ID, pad and result. The producer can inspect this result
+   and propose a target. `accept` checks the proposal against the **same**
+   frame call. A `Cut` requires an avoided state, a `Hit` a winning state
+   and a `Next` a live state equal to the target. The first reference to
+   a new node must use the next available number. The checker keeps its
+   own copy of that endpoint. No hash, table index or saved byte string
+   establishes an edge. For an external graph, `audit::review` still
+   re-executes every edge in a separate pass.
 5. [`replay`](../crates/exact/src/check.rt) executes the winning list on the
    original console without restoring a snapshot, merging keys or using
    the graph. It rejects an avoided prefix, an earlier win and a final
@@ -160,8 +164,13 @@ cannot substitute for this check.
 rows and columns have been checked. Appending a slot or releasing
 its buffer preserves all earlier stamps. Each accepted edge has a source
 lookup, a frame call using the restored representative and actual pad,
-and a checked destination. The loop invariant keeps those facts true
-after a row's buffer has been released.
+and a checked destination. The producer maintains `Audited` for every intermediate graph.
+Appending an empty row introduces no edge obligation. Appending to an
+existing row requires a `Witnessed` proof for that row and edge. New
+slots and calls preserve all previous evidence, including the stamps
+of released rows. At the end, `finish` seals the evidence and checks
+every clock flag. Only the structural checker decides whether the
+recorded edges suffice for a bound.
 
 ### Optional proposal
 
@@ -177,9 +186,8 @@ choice is never used by the checker.
 For a reported win with `k` moves the checker needs a walk to a
 hit and complete rows at depths strictly below `k - 1`. That
 covers every sequence shorter than `k`. Other parents at depth
-`k - 1` may have no columns. The verifier reads them, releases
-their representatives and checks the complete recorded graph
-exactly as in blind search. Changing the order of discovery in
+`k - 1` may have no columns. The structural checker still checks the
+complete recorded graph. Changing the order of discovery in
 an *earlier* layer could invalidate the verifier's slot numbering,
 so a failed probe changes no graph or slot and falls back to the
 ordinary order.
