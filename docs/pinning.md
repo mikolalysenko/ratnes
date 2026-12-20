@@ -317,3 +317,81 @@ Kept `UNPINNED` (with updated evidence and synthetic test citations where NESdev
 - Dendy rows of `crates/ppu/src/timing.rt` (updated to `vblank_start_line = 291` on `origin/main`) and `crates/nes/src/clock.rt` (no Dendy test ROM in suite; #28).
 - New `UNPINNED` sites on `origin/main`: `crates/cart/src/board/bnrom.rt`, `crates/cart/src/board/nina001.rt`, and PAL 2A07 `crates/nes/src/lib.rt` (`575`, `695`).
 - `test_cpu.py::test_sync_and_rdy_drop` on the `cpu_rdy_halts_writes` mutant (requires Rattle test compiler).
+
+## Repeatable mutation tool (`tools/pin/unpinned.py`)
+
+`tools/pin/unpinned.py` automates listing the remaining `UNPINNED` sites under `crates/` and
+running batched mutation checks headless in a single builder invocation without modifying the
+source tree:
+
+```sh
+# List every UNPINNED site (file, line, constant, current value, kind, proof status)
+python3 -B tools/pin/unpinned.py list
+python3 -B tools/pin/unpinned.py list --crate apu --crate ppu --json
+
+# Dry-run mutant generation (±1, pair ±1, range bounds, bool flip, array elements)
+python3 -B tools/pin/unpinned.py mutate --force-unproved --dry-run \
+    --select crates/apu/src/frame.rt:79 --select crates/ppu/src/lib.rt:33
+
+# Explicit target/alternatives when the UNPINNED comment sits on a struct field or prose line
+python3 -B tools/pin/unpinned.py mutate --force-unproved --dry-run \
+    --target crates/nes/src/clock.rt:61:read_at=4,6
+
+# Run a batch on the shared builder (mutates only a copy under /work/unpin)
+RATNES_TIMEOUT=300 tools/builder.sh run python3 -B tools/pin/unpinned.py mutate \
+    --force-unproved \
+    --select crates/apu/src/frame.rt:79 \
+    --select crates/apu/src/frame.rt:164 \
+    --select crates/apu/src/frame.rt:223 \
+    --select crates/ppu/src/lib.rt:33 \
+    --select crates/ppu/src/lib.rt:598 \
+    --tests tests/test_pin_apu.py tests/test_apu.py tests/test_pin_ppu.py
+```
+
+Key behaviours (covered by `tests/test_pin_tool.py` on a synthetic tree, no builder required):
+
+- **Source tree untouched.** Copies the tree into `--work` (default `/work/unpin` inside the
+  sandbox, else a temp directory), refuses a `--work` path inside the source tree, restores
+  each mutated file from the original bytes after each mutant, and checks SHA-256 hashes of
+  the source files at the end.
+- **Proof guard.** Detects files carrying proofs (`ensures`, `requires`, `ghost`, `invariant`,
+  `#[total]`, `#![total]`, `.antt` files, or crates with `#![total]` / `proofs/*.antt`) and
+  refuses to mutate them by default.
+  - Pass `--allow-proved` to run the prover (`--prover-cmd`, or `bazel build //crates/<crate>`
+    when `bazel` is available) and report which proof goals each mutant breaks **instead of**
+    running tests.
+  - Pass `--force-unproved` to explicitly run an unproved test batch against mutants (matching
+    the unproved pass above).
+- **Minimal rebuilds without stale binaries.** Infers build targets from `--tests` (`apucheck`,
+  `ppucheck`, `cpucheck`, `cartcheck`, `statecheck`, `liftcheck`, `dev`) and tracks
+  `dirty_targets` across crate switches so a restored crate's executable is rebuilt before the
+  next mutant runs. Grouping same-crate selectors minimizes rebuilds.
+- **Documented alternatives.** Use `--alts`, `--alt-expr OLD=>NEW`, `--array-indices`,
+  `--all-elements`, or `--manifest path.json` for non-`±1` mutations.
+- **Note on synthetic vs hardware tests.** Passing `tests/test_pin_*.py` or unit tests in
+  `tests/` kills mutants synthetically; only hardware test ROMs remove an `UNPINNED` mark.
+
+### Demonstration run (five real constants, synthetic tests)
+
+Ran headless via `tools/builder.sh run` (command above, `RATNES_TIMEOUT=300`):
+
+```text
+File:Line                    Constant                  Mutant     Status    Killed By / Detail                                                                        Time
+---------------------------  ------------------------  ---------  --------  ----------------------------------------------------------------------------------------  ----
+crates/apu/src/frame.rt:79   self.pending_delay        3/2        KILLED    test_pin_apu.FrameCounterResetDelayPinTests.test_frame_counter_reset_delay_both_parities  0.6s
+crates/apu/src/frame.rt:79   self.pending_delay        5/4        KILLED    test_pin_apu.FrameCounterResetDelayPinTests.test_frame_counter_reset_delay_both_parities  0.6s
+crates/apu/src/frame.rt:164  arm_7457                  7456       KILLED    test_apu.FrameCounterTests.test_ntsc_4step_exact_timings                                  0.6s
+crates/apu/src/frame.rt:164  arm_7457                  7458       KILLED    test_apu.FrameCounterTests.test_ntsc_4step_exact_timings                                  0.6s
+crates/apu/src/frame.rt:223  arm_8313                  8312       KILLED    test_apu.FrameCounterTests.test_pal_4step_exact_timings                                   0.7s
+crates/apu/src/frame.rt:223  arm_8313                  8314       KILLED    test_apu.FrameCounterTests.test_pal_4step_exact_timings                                   0.6s
+crates/ppu/src/lib.rt:33     DEFAULT_LATCH_DECAY_DOTS  3_221_589  SURVIVED  -                                                                                         1.2s
+crates/ppu/src/lib.rt:33     DEFAULT_LATCH_DECAY_DOTS  3_221_591  SURVIVED  -                                                                                         0.7s
+crates/ppu/src/lib.rt:598    dot                       256        KILLED    test_pin_ppu.ScrollCopyPinTests.test_copy_horizontal_visible_at_dot_257                   0.6s
+crates/ppu/src/lib.rt:598    dot                       258        KILLED    test_pin_ppu.ScrollCopyPinTests.test_copy_horizontal_visible_at_dot_257                   0.6s
+
+Summary (10 mutant(s)): KILLED=8, SURVIVED=2
+```
+
+Notice the `1.2s` on the first PPU mutant (`DEFAULT_LATCH_DECAY_DOTS = 3_221_589`): switching
+from `apu` to `ppu` rebuilt clean `apucheck` alongside the mutated `ppucheck` before running
+tests.
