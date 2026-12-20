@@ -6,9 +6,19 @@
 #   nes-test-roms/      test ROMs written against real consoles (blargg and others)
 #   65x02/nes6502/v1/   SingleStepTests: every bus cycle of every 6502 opcode (MIT)
 #   AccuracyCoin/       one ROM of over a hundred tests of CPU, PPU and APU details (MIT)
+#   holy-mapperel/      cartridge PCB/mapper tests for NROM, MMC1, UxROM, CNROM, MMC3, AxROM, etc. (Zlib)
+#   Famicom-Tests/      Heemin's SAX addressing-mode test (DBPL v1.1)
 set -euo pipefail
 dest=${1:-roms}
 mkdir -p "$dest"
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
 
 fetch() { # NAME URL COMMIT [SPARSE-PATH ...]
     local name=$1 url=$2 commit=$3
@@ -30,7 +40,47 @@ fetch() { # NAME URL COMMIT [SPARSE-PATH ...]
     echo "$name: fetched $commit"
 }
 
+fetch_7z() { # NAME URL SHA256
+    local name=$1 url=$2 want=$3
+    local dir=$dest/$name
+    local stamp=$dir/.sha256
+    if [[ -f $stamp && $(cat "$stamp") == "$want" ]]; then
+        echo "$name: already at $want"
+        return
+    fi
+    local tmp
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' RETURN
+    local arc=$tmp/archive.7z
+    curl -fsSL "$url" -o "$arc"
+    local got
+    got=$(sha256_file "$arc")
+    if [[ $got != "$want" ]]; then
+        echo "$name: SHA-256 mismatch: got $got, want $want" >&2
+        exit 1
+    fi
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    if command -v 7z >/dev/null 2>&1; then
+        7z x -y -o"$dir" "$arc" >/dev/null
+    elif command -v 7za >/dev/null 2>&1; then
+        7za x -y -o"$dir" "$arc" >/dev/null
+    elif command -v bsdtar >/dev/null 2>&1; then
+        bsdtar -xf "$arc" -C "$dir"
+    else
+        echo "$name: need 7z, 7za, or bsdtar to extract $arc" >&2
+        exit 1
+    fi
+    printf '%s\n' "$want" > "$stamp"
+    echo "$name: fetched $want"
+}
+
 fetch nes-test-roms https://github.com/christopherpow/nes-test-roms 95d8f621ae55cee0d09b91519a8989ae0e64753b
 fetch 65x02 https://github.com/SingleStepTests/65x02 2f6980a2d95757486c7bee24355c360e40e2a224 '/nes6502/v1/*' /LICENSE
 fetch AccuracyCoin https://github.com/100thCoin/AccuracyCoin df7b38b3cdd68c6af34c898960e18c58094d6a39 \
     /AccuracyCoin.nes /AccuracyCoin.asm /README.md /LICENSE
+fetch_7z holy-mapperel \
+    https://github.com/pinobatch/holy-mapperel/releases/download/v0.02/holy-mapperel-bin-0.02.7z \
+    70f85671e21f293599baebb662faeb06a4c04e9c9ceb283d96d4197f09e4ce7a
+fetch Famicom-Tests https://github.com/HeeminTV/Famicom-Tests e4c11fdd102f765320daef2a7ec412d39b81bac3 \
+    '/saxtest/*' /LICENSE.md

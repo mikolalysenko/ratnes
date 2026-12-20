@@ -1,0 +1,123 @@
+-- An open certificate segment can be checked at a high price once.
+-- Reuse its stepped entries at lower prices, with a fresh proof for
+-- every exit. No assumption of reachability of a sampled frontier.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.CertProofs use r3_certificate_implies_game_bound_safe
+from Rattle.lift.specs.Cert use
+    CertAccepted, CertStructOk, InitMemberCovers, IsAllStatesMember,
+    MemberClosed, MemberMatches, MemberOk, NodeSatisfies, MemberStateMatches,
+    goal_holds_spec, next_started, tb_in
+from Rattle.lift.specs.Machine use LState
+from Rattle.lift.specs.Safety use DmcSilentBound, GameBoundSafe, safe_instr
+from Rattle.lift.types use
+    abs-ExecNode as Node, cert-Certificate as Cert, cert-MemberRec as Entry
+from RattleGenerated.Prelude use Bool, List, Some, length, true, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.Logic use inl, inr
+from std.Path use refl, subst, ◌∙◌
+
+-- A transition to an old entry that costs at most the discount
+-- needs no successor. Every other transition must still be paid
+-- for in the new certificate, with the same actual state and bit.
+pub record Cover (old new : Cert) (discount : ℕ) : Type 0 where
+    pub goal : (ram : List ℕ) → goal_holds_spec new.goals ram ≡ true →
+        goal_holds_spec old.goals ram ≡ true
+    pub dmc : new.require_dmc_silent ≡ true → old.require_dmc_silent ≡ true
+    pub exits : (k : ℕ) (m : Entry) (b : Bool) (s : LState) →
+        get_elem? old.members k ≡ Some m → MemberMatches old k b s →
+        (m.h ≤ discount) ⊎
+        ((j : ℕ) × (v : Entry) × (get_elem? new.members j ≡ Some v)
+            × MemberMatches new j b s × (m.h ≤ v.h + discount))
+
+pub translate : {prg : List ℕ} {old new : Cert} {discount h price : ℕ}
+    {ns : List Node} {u : Node} →
+    Cover old new discount → price + discount ≤ h →
+    NodeSatisfies prg old h ns u → NodeSatisfies prg new price ns u
+translate {discount = discount} cover budget prior b s cost hit =
+    let (safe, silent, goal, next) = prior b s cost hit in
+    (λ lt. safe (omega only (lt, budget)),
+     λ live lt. silent (cover.dmc live) (omega only (lt, budget)),
+     λ win. omega only (budget, goal (cover.goal s.ram win)),
+     λ e z step. elim (next e z step) [
+        inl paid ↦ inl (omega only (paid, budget))
+      | inr progress ↦ elim progress [
+          inl internal ↦ inr (inl internal)
+        | inr (k, m, at-k, member, enough) ↦
+            elim (cover.exits k m (next_started b e) z at-k member) [
+              inl small ↦ inl (omega only (enough, small, budget))
+            | inr (j, v, at-j, matched, credit) ↦
+                inr (inr (j, v, at-j, matched, omega only (budget, enough, credit)))
+            ]
+        ]
+    ])
+
+-- Only the reused source needs closure in the old table. All its
+-- concrete new starts must be legal old starts. The exit map can
+-- use a completely different numbering and different RAM slices.
+pub record Reuse (prg : List ℕ) (new : Cert) (i : ℕ) : Type 0 where
+    pub old : Cert
+    pub discount : ℕ
+    pub cover : Cover old new discount
+    pub index : ℕ
+    pub source : Entry
+    pub found : get_elem? old.members index ≡ Some source
+    pub checked : MemberClosed prg old index
+    pub budget : (m : Entry) → get_elem? new.members i ≡ Some m → m.h + discount ≤ source.h
+    pub starts : (b : Bool) (s : LState) → MemberMatches new i b s → MemberMatches old index b s
+
+pub closed : {prg : List ℕ} {c : Cert} {i : ℕ} → Reuse prg c i → MemberClosed prg c i
+closed use-row m at-i =
+    let (nodes, seed, at-zero, begin, all) = use-row.checked use-row.source use-row.found in
+    (nodes, seed, at-zero,
+        λ b s valid mem. begin b s valid (use-row.starts b s mem),
+        λ j u at-j. translate {u = u} use-row.cover (use-row.budget m at-i) (all j u at-j))
+
+abbrev pub Complete : List ℕ → Cert → Type 0
+Complete prg c = (i : ℕ) → i < length c.members → MemberOk prg c i ⊎ Reuse prg c i
+
+pub splice : (prg : List ℕ) (c : Cert) → Complete prg c →
+    (i : ℕ) → i < length c.members → MemberOk prg c i
+splice prg c all i lt = elim (all i lt) [
+    inl checked ↦ checked
+  | inr reused ↦ inr (inr (closed reused))
+]
+
+pub sound : (prg : List ℕ) (c : Cert) → CertStructOk c →
+    IsAllStatesMember c c.all_states_member → InitMemberCovers prg c → Complete prg c →
+    GameBoundSafe safe_instr prg (goal_holds_spec c.goals) c.bound_t c.wait_for_start
+    × (c.require_dmc_silent ≡ true → DmcSilentBound prg c.bound_t c.wait_for_start)
+sound prg c valid zero init all =
+    let cert : CertAccepted prg c c.bound_t = (refl, valid, zero, init, splice prg c all) in
+    r3_certificate_implies_game_bound_safe prg c c.bound_t cert
+
+-- A sufficient correspondence test. Routing, proof kind, price
+-- and slice offset may change. The entire RAM slice and every
+-- constraint on the current machine must survive relocation.
+abbrev pub as-entry : Entry → Entry → Entry
+as-entry m v = record m {
+    h = v.h; kind = v.kind; stop_pc = v.stop_pc; split_bit = v.split_bit;
+    ram_start = v.ram_start; default_target_len = v.default_target_len;
+    aux0 = v.aux0; aux1 = v.aux1
+}
+
+pub record Layout (a b : Cert) (i j : ℕ) (m v : Entry) : Type 0 where
+    pub first : get_elem? a.members i ≡ Some m
+    pub second : get_elem? b.members j ≡ Some v
+    pub shape : as-entry m v ≡ v
+    pub slice : (k : ℕ) → k < m.ram_len →
+        get_elem? a.ram_entries (m.ram_start + k) ≡ get_elem? b.ram_entries (v.ram_start + k)
+
+pub relocate : {a b : Cert} {i j : ℕ} {m v : Entry} →
+    Layout a b i j m v → (started : Bool) (s : LState) →
+    MemberMatches a i started s → MemberMatches b j started s
+relocate {a} {b} {i} {j} {m} {v} layout started s h =
+    let same : h.0 ≡ m = grind only (h.1, layout.first) in
+    let accepts = λ (c : Cert) (row : Entry).
+        tb_in row.started started × MemberStateMatches c row s in
+    let prior : accepts a m = subst (accepts a) same (h.2, h.3) in
+    let r = prior.1 in
+    let here : accepts b (as-entry m v) =
+        (prior.0, (r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12,
+         r.13, r.14, λ k x lt pos. r.15 k x lt (layout.slice k lt ∙ pos))) in
+    let now = subst (accepts b) layout.shape here in
+    (v, layout.second, now.0, now.1)

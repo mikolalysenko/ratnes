@@ -1,0 +1,121 @@
+-- Recover the price of repeatedly forced ticks from a single
+-- function of remaining work and elapsed grants. No route count
+-- and no list of previously visited intervals is needed.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Actions use Readable, chunk, finish-events, finish-state
+from Rattle.lift.crate.proofs.R1AgePlan use Domain, Local, calls
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Density use Allowed, Edge, age, work
+from Rattle.lift.crate.proofs.R1Potential use frames
+from Rattle.lift.crate.proofs.R1Price use paid-window
+from Rattle.lift.crate.proofs.R1Safety use safe
+from Rattle.lift.crate.proofs.R1Sublevel use BoundOnCalls
+from Rattle.lift.specs.Machine use GoalPred, LState, frames_after_start, has_start, l_power_on
+from Rattle.lift.specs.R1 use Decodes, Plan, SafeAt, StackSafe, unit, updated
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, not, true, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use refl
+
+-- Count at most seven grants of any one window. This is a choice
+-- of accounting rule. Longer windows remain legal. At a tick the
+-- age resets, losing at most 29780 old grants plus seven here.
+abbrev pub weight : LState → Plan → ℕ
+weight s p = work s p - (work s p - 7)
+
+pub record Row : Type 0 where
+    pub base : ℕ
+    pub left : ℕ
+    pub owed : ℕ
+
+abbrev pub total : Row → ℕ
+total x = x.base + x.owed
+
+-- After Start, owed = floor((age + remaining + 6) / 29787).
+-- The offset makes the first tick due at exactly 29781 grants.
+abbrev pub Ready : ℕ → Bool → Row → Type 0
+Ready k b x =
+    Allowed k × (0 < x.owed → b ≡ true)
+    × (29787 * x.owed ≤ k + x.left + 6)
+    × (b ≡ true → k + x.left + 6 < 29787 * (x.owed + 1))
+
+pub finish : (k : ℕ) (b : Bool) (x : Row) →
+    Ready k b x → x.left ≡ 0 → x.owed ≡ 0
+finish k b x ready empty = omega only (ready.0, ready.2, empty)
+
+abbrev pub toll : Plan → ℕ
+toll p = unit (p.early || p.late)
+
+-- A reset loses at most one unit. No tick means no loss.
+pub drop : (k : ℕ) (b : Bool) (x y : Row) (s : LState) (p : Plan) →
+    Ready k b x → Ready (age k s p) (has_start b (chunk p)) y →
+    0 < x.owed → x.left ≤ weight s p + y.left → x.owed ≤ toll p + y.owed
+drop k b x y s p before after pos step =
+    let began : has_start b (chunk p) ≡ true = rw (before.1 pos) (paid-window p).0 in
+    let limit = after.3 began in
+    elim (cases-bit (p.early || p.late)) [
+        inl tick ↦
+            let spent : toll p ≡ 1 = rw tick refl in
+            omega only (before.0, before.2, step, spent, rw tick at limit)
+      | inr dry ↦ omega only (before.2, step, rw dry at limit) ]
+
+-- The base may borrow against a new interval when entering it.
+-- Once owed is positive, a local check of the work inequality
+-- and the residual frame budget replaces the quotient comparison.
+abbrev pub Charge : Bool → Row → Row → LState → Plan → Type 0
+Charge b x y s p =
+    ((x.owed ≡ 0) × (x.base ≤ frames_after_start b (chunk p) + total y))
+    ⊎ ((0 < x.owed) × (x.left ≤ weight s p + y.left)
+        × (x.base + toll p ≤ frames_after_start b (chunk p) + y.base))
+
+pub price : (k : ℕ) (b : Bool) (x y : Row) (s : LState) (p : Plan) →
+    Ready k b x → Ready (age k s p) (has_start b (chunk p)) y →
+    Charge b x y s p → total x ≤ frames_after_start b (chunk p) + total y
+price k b x y s p before after how = elim how [
+    inl start ↦ omega only (start.0, start.1)
+  | inr busy ↦ omega only (drop k b x y s p before after busy.0 busy.1, busy.2) ]
+
+abbrev pub Rows : Type 1
+Rows = ℕ → Bool → LState → Row → Type 0
+
+abbrev pub live : Rows → Domain
+live rows k b s h = (x : Row) × rows k b s x × Ready k b x × (h ≡ total x)
+
+pub record Checks (prg : List ℕ) (g : GoalPred) (rows : Rows) : Type 0 where
+    pub goal : (k : ℕ) (b : Bool) (s : LState) (x : Row) → rows k b s x → Ready k b x →
+        g s.ram ≡ true → (x.base ≡ 0) × (x.left ≡ 0)
+    pub legal : (k : ℕ) (b : Bool) (s : LState) (x : Row) → rows k b s x → Ready k b x →
+        0 < total x → SafeAt safe prg s
+    pub step : (k : ℕ) (b : Bool) (s : LState) (x : Row) → rows k b s x → Ready k b x →
+        0 < total x → (p : Plan) → Edge safe prg s p → Allowed (age k s p) →
+        (total x ≤ frames_after_start b (chunk p))
+        ⊎ ((y : Row) × rows (age k s p) (has_start b (chunk p)) (updated prg s p) y
+            × Ready (age k s p) (has_start b (chunk p)) y × Charge b x y s p)
+    pub last : (k : ℕ) (b : Bool) (s : LState) (x : Row) → rows k b s x → Ready k b x →
+        0 < total x → (p : Plan) → Decodes safe s.regs p.mem p.kind → Readable prg s p p.kind →
+        g (finish-state prg s p p.kind).ram ≡ true →
+        total x ≤ frames_after_start b (finish-events p p.kind)
+
+pub plan : {prg : List ℕ} {g : GoalPred} {rows : Rows} →
+    Checks prg g rows → Local safe prg g frames (live rows)
+plan table = record {
+    goal = λ k b s h r hit.
+        let done = table.goal k b s r.0 r.1 r.2 hit in
+        omega only (r.3, done.0, finish k b r.0 r.2 done.1);
+    legal = λ k b s h r pos. table.legal k b s r.0 r.1 r.2 (omega only (pos, r.3));
+    step = λ k b s h r pos p e cap.
+        elim (table.step k b s r.0 r.1 r.2 (omega only (pos, r.3)) p e cap) [
+            inl paid ↦ inl (omega only (r.3, paid))
+          | inr w ↦ inr (total w.0, (w.0, w.1, w.2, refl),
+                omega only (r.3, price k b r.0 w.0 s p r.2 w.2 w.3)) ];
+    last = λ k b s h r pos p dec reads hit.
+        let done = table.last k b s r.0 r.1 r.2 (omega only (pos, r.3)) p dec reads hit in
+        omega only (r.3, done)
+}
+
+pub console : {prg : List ℕ} {g : GoalPred} {rows : Rows} →
+    Checks prg g rows → (wait : Bool) (x : Row) →
+    rows 0 (not wait) (l_power_on prg) x → Ready 0 (not wait) x →
+    StackSafe g → (n : Nes) → BoundOnCalls prg n g (total x + unit (not wait)) wait
+console table wait x start ready =
+    calls (plan table) wait (total x) (total x) (x, start, ready, refl) (λ n cheap. cheap)
