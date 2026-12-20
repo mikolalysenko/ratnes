@@ -1,0 +1,404 @@
+-- Top-level 2C02 PPU semantics: power-on, reset, NMI, register I/O, pixel
+-- emission, and per-dot `tick`.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+-- - https://www.nesdev.org/wiki/PPU_registers
+-- - https://www.nesdev.org/wiki/PPU_rendering
+-- - https://www.nesdev.org/wiki/PPU_power_up_state
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.types use Board, Cart, Ntsc, Region
+from Rattle.ppu.specs.Background use bg_fetch_step, bg_new, bg_sample_pixel, bg_shift, bg_unused_nt_fetch
+from Rattle.ppu.specs.Palette use backdrop_index, pack_pixel, read_color
+from Rattle.ppu.specs.Registers use reg_tick_decay
+from Rattle.ppu.specs.Sprites use
+    spr_apply_counting_reset, spr_apply_oam_corruption, spr_clear_step,
+    spr_eval_step, spr_fetch_step, spr_new, spr_sample_pixel, spr_shift_all
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, advance_dot_video, copy_horizontal, copy_vertical,
+    dots_to_vblank, increment_x, increment_y, region_timing
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ⊤, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.List use get_or, replicate, set
+
+abbrev pub video_new : Video
+video_new = record {
+  pixels = replicate 61440 0;
+  frames = 0;
+}
+
+-- Power-on state of the 2C02/2C07 PPU.
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+abbrev pub ppu_power_on : Region → Ppu
+ppu_power_on r = record {
+  region = r;
+  scanline = 0;
+  dot = 0;
+  frame = 0;
+  vblanks = 0;
+  ciram = replicate 2048 0;
+  oam = replicate 256 0;
+  palette = replicate 32 0;
+  latch_decay_dots = 3221590;
+  power_on_oam = replicate 256 0;
+  power_on_palette = replicate 32 0;
+  warmup_enabled = true;
+  ctrl = 0;
+  mask = 0;
+  rendering_active = false;
+  mask_next_active = false;
+  mask_delay = 0;
+  v_copy_delay = 0;
+  oam_addr = 0;
+  v = 0;
+  t = 0;
+  fine_x = 0;
+  w = false;
+  read_buffer = 0;
+  addr_latch = 0;
+  bus_data = 0;
+  ppudata_read_pending = 0;
+  ppudata_read_cooldown = 0;
+  out_pipe = replicate 2 0;
+  oam_corrupt_pending = false;
+  io_latch = 0;
+  latch_age = replicate 8 0;
+  vblank = false;
+  sprite0_hit = false;
+  sprite_overflow = false;
+  sprite0_hit_pending = false;
+  sprite_overflow_pending = false;
+  suppress_vbl = false;
+  suppress_nmi = false;
+  odd_frame = false;
+  odd_skip_latched = false;
+  warming_up = true;
+  bg = bg_new;
+  spr = spr_new;
+}
+
+-- Reset line asserted.
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+abbrev pub ppu_reset : Ppu → Ppu
+ppu_reset ppu = record ppu {
+  ctrl = 0;
+  mask = 0;
+  rendering_active = false;
+  mask_next_active = false;
+  mask_delay = 0;
+  v_copy_delay = 0;
+  fine_x = 0;
+  w = false;
+  t = bit_and ppu.t 32768;
+  read_buffer = 0;
+  addr_latch = 0;
+  bus_data = 0;
+  ppudata_read_pending = 0;
+  ppudata_read_cooldown = 0;
+  out_pipe = replicate 2 0;
+  oam_corrupt_pending = false;
+  odd_frame = false;
+  odd_skip_latched = false;
+  warming_up = ppu.warmup_enabled;
+  sprite0_hit_pending = false;
+  sprite_overflow_pending = false;
+  suppress_vbl = false;
+  suppress_nmi = false;
+}
+
+-- NMI output level: `vblank && (ctrl & $80 != 0) && !suppress_nmi`.
+-- https://www.nesdev.org/wiki/NMI
+abbrev pub ppu_nmi : Ppu → Bool
+ppu_nmi ppu =
+  (ppu.vblank && not (eqb (bit_and ppu.ctrl 128) 0)) && not ppu.suppress_nmi
+
+-- Emits one visible pixel `(x, y)` into `video`, updates sprite X counters
+-- and shifters, and arms `sprite0_hit_pending` on an eligible sprite-0 hit.
+-- https://www.nesdev.org/wiki/PPU_rendering
+-- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+abbrev pub ppu_emit_pixel : Ppu → ℕ → ℕ → Video → (Ppu × Video)
+ppu_emit_pixel ppu y x vid =
+  let rendering = ppu.rendering_active in
+  let spr : (ℕ × ℕ × Bool × Bool) = cond rendering (spr_sample_pixel ppu x) (0, 0, false, false) in
+  let ppu1 = spr_shift_all ppu rendering in
+  let pair : (Ppu × ℕ) = cond (not rendering)
+    (ppu1, backdrop_index ppu1.v false)
+    (let bg = bg_sample_pixel ppu1 x in
+     let hit_ok =
+       not (eqb bg.0 0)
+         && not (eqb spr.0 0)
+         && spr.3
+         && ltb x 255
+         && (leb 8 x || eqb (bit_and ppu1.mask 6) 6) in
+     let ppu2 = cond hit_ok (record ppu1 { sprite0_hit_pending = true }) ppu1 in
+     let pal = cond (eqb bg.0 0 && eqb spr.0 0)
+       0
+       (cond (not (eqb bg.0 0) && (eqb spr.0 0 || spr.2))
+         (bit_or ((bg.1 * 4) % 65536) bg.0)
+         (bit_or (bit_or 16 ((spr.1 * 4) % 65536)) spr.0)) in
+     (ppu2, pal)) in
+  let delayed = get_or pair.0.out_pipe 0 0 in
+  let ppu3 = record pair.0 {
+    out_pipe = set (set pair.0.out_pipe 0 (get_or pair.0.out_pipe 1 0)) 1 (bit_and pair.1 31);
+  } in
+  let vid1 = cond (leb 2 x)
+    (let color = read_color ppu3.palette (bit_and delayed 31) ppu3.mask in
+     let at = y * 256 + (x - 2) in
+     record vid { pixels = set vid.pixels at (pack_pixel color ppu3.mask) })
+    vid in
+  (ppu3, vid1)
+
+-- Flushes one delayed palette index from the two-dot output pipeline and
+-- applies greyscale/emphasis at the DAC stage.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub ppu_flush_pixel : Ppu → ℕ → ℕ → Video → (Ppu × Video)
+ppu_flush_pixel ppu y x vid =
+  let delayed = get_or ppu.out_pipe 0 0 in
+  let ppu1 = record ppu {
+    out_pipe = set ppu.out_pipe 0 (get_or ppu.out_pipe 1 0);
+  } in
+  let color = read_color ppu1.palette (bit_and delayed 31) ppu1.mask in
+  let at = y * 256 + x in
+  (ppu1, record vid { pixels = set vid.pixels at (pack_pixel color ppu1.mask) })
+
+-- Completes a deferred `$2007` read state machine at dot 0 (or on render disable).
+abbrev pub finish_pending_ppudata_read : Ppu → Cart → (Ppu × Cart)
+finish_pending_ppudata_read ppu c =
+  let addr = bit_and ppu.v 16383 in
+  let fa = cond (leb 16128 addr) (bit_and addr 12287) addr in
+  let val = cart_ppu_read_val c fa ppu.ciram in
+  let c1 = cart_ppu_addr c (bit_and fa 16383) in
+  let ppu1 = record ppu { read_buffer = val; bus_data = val; ppudata_read_pending = 0 } in
+  (increment_y (increment_x ppu1), c1)
+
+-- Applies a delayed PPUMASK ($2001) rendering-enable transition.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub ppu_apply_mask_active : Ppu → ℕ → ℕ → RegionTiming → Cart → (Ppu × Cart)
+ppu_apply_mask_active ppu line dot t c =
+  let was = ppu.rendering_active in
+  let now_r = ppu.mask_next_active in
+  let p0 = record ppu { rendering_active = now_r } in
+  cond (was && not now_r)
+    (let in_vis = ltb line t.visible_lines in
+     let p1 = cond (in_vis && ((leb 1 dot && leb dot 64) || (leb 257 dot && leb dot 320)))
+       (record p0 { oam_corrupt_pending = true })
+       p0 in
+     let p2 = cond (ltb 0 p1.v_copy_delay)
+       (record p1 { v = p1.t; v_copy_delay = 0 })
+       p1 in
+     cond (ltb 0 p2.ppudata_read_pending)
+       (let r = finish_pending_ppudata_read p2 c in
+        (record r.0 { ppudata_read_cooldown = 0; out_pipe = replicate 2 0 }, r.1))
+       (p2, c))
+    (p0, c)
+
+-- Dot-0/dot-1 preamble of `ppu_tick_visible` (kept non-`abbrev` to avoid
+-- exponential substitution of `p0`/`r_d0` into the five dot-range branches).
+unfoldable pub ppu_tick_visible_d0 : Ppu → ℕ → Cart → (Ppu × Cart)
+ppu_tick_visible_d0 ppu dot c =
+  let rendering = ppu.rendering_active in
+  let p0 = cond (eqb dot 1 && rendering && ppu.oam_corrupt_pending)
+    (spr_apply_oam_corruption ppu)
+    ppu in
+  cond (eqb dot 0 && rendering && ltb 0 p0.ppudata_read_pending)
+    (let pend = p0.ppudata_read_pending - 1 in
+     let p_d = record p0 { ppudata_read_pending = pend } in
+     cond (eqb pend 0)
+       (finish_pending_ppudata_read p_d c)
+       (p_d, c))
+    (p0, c)
+
+-- Dots 1..=256 rendering step (non-`abbrev` to keep conversion small).
+unfoldable pub ppu_tick_visible_rest : Bool → ℕ → Ppu → Cart → (Ppu × Cart)
+ppu_tick_visible_rest rendering dot p2 c1 =
+  cond rendering
+    (let f = bg_fetch_step (bg_shift p2) dot c1 in
+     let p3 = cond (leb dot 64) (spr_clear_step f.0 dot) (spr_eval_step f.0 dot) in
+     let p4 = cond (eqb dot 256) (increment_y p3) p3 in
+     (p4, f.1))
+    (p2, c1)
+
+-- Dots 1..=256 of `ppu_tick_visible` (non-`abbrev` to keep conversion small).
+unfoldable pub ppu_tick_visible_1_256 : Bool → ℕ → Ppu → Cart → Video → (Ppu × Cart × Video)
+ppu_tick_visible_1_256 rendering dot p1 c1 vid =
+  let em = ppu_emit_pixel p1 p1.scanline (dot - 1) vid in
+  let p2 = cond (eqb dot 1 && em.0.spr.counting_reset_pending)
+    (spr_apply_counting_reset em.0)
+    em.0 in
+  let r = ppu_tick_visible_rest rendering dot p2 c1 in
+  (r.0, r.1, em.1)
+
+-- Dots 257..=340 and dot 0 of `ppu_tick_visible` (non-`abbrev` to keep conversion small).
+unfoldable pub ppu_tick_visible_else : Bool → ℕ → Ppu → Cart → Video → (Ppu × Cart × Video)
+ppu_tick_visible_else rendering dot p1 c1 vid =
+  cond (leb 257 dot && leb dot 320)
+    (let f1 : (Ppu × Video) = cond (eqb dot 257)
+       (ppu_flush_pixel p1 p1.scanline 254 vid)
+       (cond (eqb dot 258)
+         (ppu_flush_pixel p1 p1.scanline 255 vid)
+         (p1, vid)) in
+     cond rendering
+       (let p2 = record f1.0 { oam_addr = 0 } in
+        let f = spr_fetch_step p2 dot c1 in
+        let p3 = cond (eqb dot 257) (copy_horizontal f.0) f.0 in
+        (p3, f.1, f1.1))
+       (f1.0, c1, f1.1))
+  (cond (leb 321 dot && leb dot 336 && rendering)
+    (let f = bg_fetch_step (bg_shift p1) dot c1 in
+     let latched = get_or f.0.spr.secondary_oam (bit_and f.0.spr.oam2_addr 31) 0 in
+     (record f.0 { spr = record f.0.spr { oam_read_latch = latched } }, f.1, vid))
+  (cond (leb 337 dot && leb dot 340 && rendering)
+    (let f = bg_unused_nt_fetch p1 dot c1 in
+     let latched = get_or f.0.spr.secondary_oam (bit_and f.0.spr.oam2_addr 31) 0 in
+     let p2 = record f.0 { spr = record f.0.spr { oam_read_latch = latched } } in
+     let p3 = cond (eqb dot 339)
+       (record p2 { spr = record p2.spr { oam2_overflow = false; counting_reset_pending = true } })
+       (cond (eqb dot 340 && p2.spr.counting_reset_pending)
+         (spr_apply_counting_reset p2)
+         p2) in
+     (p3, f.1, vid))
+    (p1, c1, vid)))
+
+-- One dot of a visible scanline (0..239).
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub ppu_tick_visible : Ppu → ℕ → Cart → Video → (Ppu × Cart × Video)
+ppu_tick_visible ppu dot c vid =
+  let rendering = ppu.rendering_active in
+  let r_d0 : (Ppu × Cart) = ppu_tick_visible_d0 ppu dot c in
+  cond (leb 1 dot && leb dot 256)
+    (ppu_tick_visible_1_256 rendering dot r_d0.0 r_d0.1 vid)
+    (ppu_tick_visible_else rendering dot r_d0.0 r_d0.1 vid)
+
+-- One dot of the pre-render scanline (261 NTSC, 311 PAL/Dendy).
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+abbrev pub ppu_tick_pre_render : Ppu → ℕ → Cart → (Ppu × Cart)
+ppu_tick_pre_render ppu dot c =
+  let p0 = cond (eqb dot 1)
+    (let cleared = record ppu {
+       vblank = false;
+       sprite0_hit = false;
+       sprite_overflow = false;
+       sprite0_hit_pending = false;
+       sprite_overflow_pending = false;
+       suppress_vbl = false;
+       suppress_nmi = false;
+     } in
+     cond (cleared.rendering_active && cleared.oam_corrupt_pending)
+       (spr_apply_oam_corruption cleared)
+       cleared)
+    ppu in
+  let p1 = cond (eqb dot 338)
+    (record p0 { odd_skip_latched = not (eqb (bit_and p0.mask 24) 0) })
+    p0 in
+  cond (not p1.rendering_active)
+    (p1, c)
+    (let r_d0 : (Ppu × Cart) = cond (eqb dot 0 && ltb 0 p1.ppudata_read_pending)
+       (let pend = p1.ppudata_read_pending - 1 in
+        let p_d = record p1 { ppudata_read_pending = pend } in
+        cond (eqb pend 0)
+          (finish_pending_ppudata_read p_d c)
+          (p_d, c))
+       (p1, c) in
+     let p2 = r_d0.0 in
+     let c1 = r_d0.1 in
+     cond (leb 1 dot && leb dot 256)
+       (let f = bg_fetch_step (bg_shift p2) dot c1 in
+        let p3 = cond (eqb dot 63 || eqb dot 255)
+          (record f.0 { spr = record f.0.spr { oam2_overflow = false } })
+          f.0 in
+        let p4 = cond (eqb dot 64 || eqb dot 256)
+          (record p3 { spr = record p3.spr { oam2_addr = 0 } })
+          p3 in
+        let p5 = cond (eqb dot 256) (increment_y p4) p4 in
+        (p5, f.1))
+     (cond (leb 257 dot && leb dot 320)
+       (let p3 = record p2 { oam_addr = 0 } in
+        let f = spr_fetch_step p3 dot c1 in
+        let p4 = cond (eqb dot 257) (copy_horizontal f.0) f.0 in
+        let p5 = cond (leb 280 dot && leb dot 304) (copy_vertical p4) p4 in
+        (p5, f.1))
+     (cond (leb 321 dot && leb dot 336)
+       (bg_fetch_step (bg_shift p2) dot c1)
+     (cond (leb 337 dot && leb dot 340)
+       (let f = bg_unused_nt_fetch p2 dot c1 in
+        let p3 = cond (eqb dot 339)
+          (record f.0 { spr = record f.0.spr { oam2_overflow = false; counting_reset_pending = true } })
+          (cond (eqb dot 340 && f.0.spr.counting_reset_pending)
+            (spr_apply_counting_reset f.0)
+            f.0) in
+        (p3, f.1))
+       (p2, c1)))))
+
+-- Complete single-dot transition of the PPU.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+abbrev pub ppu_tick : Ppu → Cart → Video → (Ppu × Cart × Video)
+ppu_tick ppu c vid =
+  let t = region_timing ppu.region in
+  let line = ppu.scanline in
+  let dot = ppu.dot in
+  let p0_d = reg_tick_decay ppu in
+  let p0 = cond (ltb 0 p0_d.ppudata_read_cooldown)
+    (record p0_d { ppudata_read_cooldown = p0_d.ppudata_read_cooldown - 1 })
+    p0_d in
+  let p1 = cond p0.sprite0_hit_pending
+    (record p0 { sprite0_hit = true; sprite0_hit_pending = false })
+    p0 in
+  let p2 = cond p1.sprite_overflow_pending
+    (record p1 { sprite_overflow = true; sprite_overflow_pending = false })
+    p1 in
+  let p3 = cond (ltb 0 p2.v_copy_delay)
+    (let vd = p2.v_copy_delay - 1 in
+     cond (eqb vd 0)
+       (record p2 { v_copy_delay = 0; v = p2.t })
+       (record p2 { v_copy_delay = vd }))
+    p2 in
+  let mid : (Ppu × Cart × Video) = cond (ltb line t.visible_lines)
+    (ppu_tick_visible p3 dot c vid)
+    (cond (eqb line t.pre_render_line)
+      (let r = ppu_tick_pre_render p3 dot c in (r.0, r.1, vid))
+      (cond (eqb line t.vblank_start_line && eqb dot 1)
+        (record p3 {
+          vblanks = (p3.vblanks + 1) % 18446744073709551616;
+          vblank = cond (not p3.suppress_vbl) true p3.vblank;
+          suppress_vbl = false;
+        }, c, vid)
+        (p3, c, vid))) in
+  let after_mask : (Ppu × Cart) = cond (ltb 0 mid.0.mask_delay)
+    (let md = mid.0.mask_delay - 1 in
+     let pm = record mid.0 { mask_delay = md } in
+     cond (eqb md 0)
+       (ppu_apply_mask_active pm line dot t mid.1)
+       (pm, mid.1))
+    (mid.0, mid.1) in
+  (advance_dot_ppu after_mask.0 t, after_mask.1, advance_dot_video after_mask.0 t mid.2)
+
+-- Cartridge board invariance for PPU operations: non-MMC3 boards (including
+-- NROM) are completely unchanged; MMC3 may update its internal A12 counter
+-- state while remaining `Board.Mmc3`.
+abbrev pub keeps_board : Cart → Cart → Type 0
+keeps_board c0 c1 =
+  elim c0.board [
+    Board.Mmc3 _ ↦ elim c1.board [ Board.Mmc3 _ ↦ ⊤ | _ ↦ ⊥ ]
+    | other ↦ c1.board ≡ other
+  ]
+
+-- Exact single-dot step relation matching `crates/nes`'s `PpuTickStepHyp`,
+-- parameterized by `(region_timing p.region).vblank_start_line` and
+-- `(region_timing p.region).pre_render_line`.
+abbrev pub ppu_tick_step : Ppu → Ppu → Type 0
+ppu_tick_step p p' =
+  let t = region_timing p.region in
+  let vbl = t.vblank_start_line in
+  (p'.region ≡ p.region)
+  × ((((p.scanline ≡ vbl) × (p.dot ≡ 1))
+      × (p'.vblanks ≡ (p.vblanks + 1) % 2 ^ 64)
+      × (p'.scanline ≡ vbl) × (p'.dot ≡ 2))
+     ⊎ ((((p.scanline ≡ vbl) × (p.dot ≡ 1)) → ⊥)
+        × (p'.vblanks ≡ p.vblanks)
+        × ((dots_to_vblank p.region p'.scanline p'.dot + 1
+            ≡ dots_to_vblank p.region p.scanline p.dot)
+           ⊎ ((p.region ≡ Ntsc) × (p.scanline ≡ t.pre_render_line) × (p.dot ≡ 339)
+              × (p'.scanline ≡ 0) × (p'.dot ≡ 0)
+              × (dots_to_vblank p.region p'.scanline p'.dot + 2
+                 ≡ dots_to_vblank p.region p.scanline p.dot)))))

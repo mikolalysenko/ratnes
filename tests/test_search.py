@@ -1,9 +1,10 @@
-"""Tests for `ratnes search` and `crates/search` (`SeenTable`, `SearchTree`, `beam`).
+"""Tests for `ratnes search`, `crates/search` and `crates/exact`.
 
 Uses tiny hand-assembled NROM games built in memory with constant-cycle NMI
 logic (for `grid.nes`) so that moves the game treats alike produce
 byte-identical `Nes::key`s.
 """
+import itertools
 import os
 import re
 import shutil
@@ -42,8 +43,8 @@ def find_rattle_toolchain():
     return None, None
 
 
-def run_beam_unit_driver(tmp_dir):
-    """Compiles and runs a standalone Rattle driver against `crates/search`."""
+def run_beam_unit_driver(tmp_dir, profile=None):
+    """Run the synthetic checks or profile an explicitly supplied ROM and movie."""
     exe, libs = find_rattle_toolchain()
     if exe is None:
         return None
@@ -56,6 +57,223 @@ def run_beam_unit_driver(tmp_dir):
 
 use std::process::ExitCode;
 use search::beam::{Order, best_score, select};
+use search::table::SeenTable;
+use exact::{Edge, End, Query, Row, Verdict};
+use exact::rules::{CmpOp, Cond};
+use exact::check::{certify, replay};
+use exact::inputs::{Sample, count, index, input, sample, started};
+use nes::{Input, Nes, Output, PowerOn};
+
+fn rejects(q: &Query, rows: &[Row], v: Verdict) -> bool {
+    match certify(&[0; 2048], q, rows, v) {
+        Verdict::InvalidEvidence => true,
+        _ => false,
+    }
+}
+
+fn certificate_checks() -> bool {
+    // Synthetic graph. This tests the verifier's structural checks. We
+    // make no claim that these edges are real NES transitions.
+    let q = Query {
+        moves: vec![1, 2],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0], value: 1 }],
+        avoids: vec![Cond { op: CmpOp::Eq, addrs: vec![0], value: 2 }],
+        depth: 2, max_states: 2,
+    };
+    let cut = Edge { pad: 2, to: End::Cut };
+    let hit = Edge { pad: 1, to: End::Hit };
+    let next = Edge { pad: 1, to: End::Next(1) };
+    let mut rows = vec![
+        Row { depth: 0, edges: vec![next, cut] },
+        Row { depth: 1, edges: vec![hit] },
+    ];
+    let mut ok = match certify(&[0; 2048], &q, &rows, Verdict::Found(vec![1, 1])) {
+        Verdict::Found(w) => w == vec![1, 1],
+        _ => false,
+    };
+    ok &= rejects(&q, &rows, Verdict::Exhausted);
+    ok &= rejects(&q, &rows, Verdict::Found(vec![]));
+    ok &= rejects(&q, &rows, Verdict::Found(vec![1])); // live target
+    ok &= rejects(&q, &rows, Verdict::Found(vec![2, 1])); // follows a cut
+    ok &= rejects(&q, &rows, Verdict::Found(vec![1, 9])); // illegal move
+    ok &= rejects(&q, &rows, Verdict::Found(vec![1, 1, 1])); // past depth
+    rows[0].edges[1].to = End::Hit;
+    ok &= rejects(&q, &rows, Verdict::Found(vec![1, 1])); // earlier hit
+    rows[0].edges[1] = cut;
+    rows[1].edges[0].to = End::Cut;
+    ok &= rejects(&q, &rows, Verdict::Exhausted); // missing column
+    rows[1].edges.push(cut);
+    ok &= match certify(&[0; 2048], &q, &rows, Verdict::Exhausted) {
+        Verdict::Exhausted => true,
+        _ => false,
+    };
+    rows[1].edges[1].pad = 1;
+    ok &= rejects(&q, &rows, Verdict::Exhausted); // wrong label
+    rows[1].edges[1] = cut;
+    rows[1].depth = 2;
+    ok &= rejects(&q, &rows, Verdict::Exhausted); // skipped layer
+    rows[0].edges[0].to = End::Next(usize::MAX);
+    ok &= rejects(&q, &rows, Verdict::Exhausted); // dangling reference
+    ok && rejects(&q, &[], Verdict::Exhausted)
+}
+
+fn collision_indices() -> bool {
+    // Force the same hash for every key, including after a table resize.
+    let mut t = SeenTable::new();
+    let mut i = 0;
+    while i < 40 {
+        let (fresh, slot) = t.intern_with_hash(&[7, i as u8], (0, 0));
+        if !fresh || slot != i {
+            return false;
+        }
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        let (fresh, slot) = t.intern_with_hash(&[7, i as u8], (0, 0));
+        if fresh || slot != i {
+            return false;
+        }
+    }
+    t.len() == 40
+}
+
+fn replay_checks() -> bool {
+    let file = std::env::args().skip(1).next().unwrap();
+    let rom = cart::parse(&std::fs::read(&file).unwrap()).unwrap();
+    let mut start = Nes::power_on(rom, PowerOn::default()).unwrap();
+    let mut out = Output::new();
+    for _ in 0..3 {
+        start.run_frame(Input::none(), &mut out);
+    }
+    let mut q = Query {
+        moves: vec![128, 32, 16],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![16], value: 3 }],
+        avoids: vec![],
+        depth: 4, max_states: 100,
+    };
+    let mut ok = replay(&mut start.clone(), &q, &[128, 128]);
+    ok &= !replay(&mut start.clone(), &q, &[128]); // fails to win
+    ok &= !replay(&mut start.clone(), &q, &[128, 128, 16]); // wins too early
+    q.avoids.push(Cond { op: CmpOp::Eq, addrs: vec![18], value: 1 });
+    ok &= !replay(&mut start.clone(), &q, &[128, 128]); // avoided prefix
+    let report = exact::solve(start, &q);
+    match report.verdict {
+        Verdict::Found(path) => ok && path == vec![32, 128, 128]
+            && report.replay_ram[16] == 3 && report.replay_ram[18] == 0,
+        _ => false,
+    }
+}
+
+fn alphabet_checks() -> bool {
+    let mut ok = count(Sample::Latch, false) == 65536 && count(Sample::Latch, true) == 65536;
+    ok &= count(Sample::Silent, false) == 2 && count(Sample::Silent, true) == 1;
+    ok &= count(Sample::FirstA, false) == 4 && count(Sample::SecondA, true) == 2;
+    ok &= sample(true, false, 1) == Sample::Latch; // a simultaneous read cannot hide a latch
+    for n in 0..65536u32 {
+        let x = [(n % 256) as u8, (n / 256) as u8];
+        for k in [Sample::Silent, Sample::FirstA, Sample::SecondA, Sample::Latch] {
+            for paid in [false, true] {
+                let j = index(k, paid, x);
+                let y = input(k, paid, j);
+                if j as u32 >= count(k, paid) || started(paid, x) != started(paid, y) {
+                    return false;
+                }
+                ok &= match k {
+                    Sample::Silent => true,
+                    Sample::FirstA => x[0] & 1 == y[0] & 1,
+                    Sample::SecondA => x[1] & 1 == y[1] & 1,
+                    Sample::Latch => x == y,
+                };
+            }
+        }
+    }
+    ok
+}
+
+fn cycle_checks() -> bool {
+    let file = std::env::args().skip(2).next().unwrap();
+    let rom = cart::parse(&std::fs::read(&file).unwrap()).unwrap();
+    let mut a = Nes::power_on(rom, PowerOn::default()).unwrap();
+    let mut b = a.clone();
+    let mut source = Output::new();
+    let mut reduced = Output::new();
+    let mut probe = Output::new();
+    let mut paid = false;
+    let mut seen: u8 = 0;
+    for n in 0..2048u32 {
+        let mut x = [(n * 37) as u8, (n * 55 + 1) as u8];
+        if n < 201 {
+            x[0] &= 247;
+            x[1] &= 247;
+        }
+        if n == 201 { x[1] |= 8; }
+        let mut trial = b.clone();
+        trial.cycle(Input::none(), &mut probe);
+        let k = sample(b.ports.out_strobe, trial.ports.out_strobe, trial.ports.oe);
+        seen |= match k {
+            Sample::Silent => 1, Sample::FirstA => 2, Sample::SecondA => 4, Sample::Latch => 8,
+        };
+        let y = input(k, paid, index(k, paid, x));
+        a.cycle(Input { pads: x, reset: false }, &mut source);
+        b.cycle(Input { pads: y, reset: false }, &mut reduced);
+        if started(paid, y) != (n >= 201) { return false; }
+        paid = started(paid, x);
+        // The only permitted difference is in the registers while OUT0 is high.
+        let mut check = b.clone();
+        if check.ports.out_strobe { check.ports.shift = a.ports.shift; }
+        if a != check { return false; }
+    }
+    seen == 15
+}
+
+// Optional observation experiment. The tests never require a game image.
+fn profile(rom_path: &str, movie_path: &str) -> ExitCode {
+    let rom = cart::parse(&std::fs::read(rom_path).unwrap()).unwrap();
+    let m = movie::fm2::parse(&std::fs::read(movie_path).unwrap()).unwrap();
+    let mut a = Nes::power_on(rom, PowerOn::default()).unwrap();
+    let mut b = a.clone();
+    let mut source = Output::new();
+    let mut reduced = Output::new();
+    let mut probe = Output::new();
+    let mut paid = false;
+    for i in 0..600usize {
+        if i >= m.frames.len() { break; }
+        let f = m.frames[i];
+        if f.power || f.reset || f.extra_commands != 0 { return ExitCode::from(2); }
+        let mut latches = 0;
+        let mut direct = 0;
+        let mut first = 0;
+        let mut second = 0;
+        let frame = a.frames();
+        let cycle = a.counters.cycles;
+        while a.frames() == frame {
+            let kind = if b.ports.out_strobe {
+                let mut trial = b.clone();
+                trial.cycle(Input::none(), &mut probe);
+                sample(true, trial.ports.out_strobe, trial.ports.oe)
+            } else { Sample::Silent };
+            let y = input(kind, paid, index(kind, paid, f.pads));
+            a.cycle(Input { pads: f.pads, reset: false }, &mut source);
+            b.cycle(Input { pads: y, reset: false }, &mut reduced);
+            if started(paid, f.pads) != started(paid, y) { return ExitCode::from(3); }
+            paid = started(paid, y);
+            match kind {
+                Sample::Silent => {}
+                Sample::Latch => latches += 1,
+                _ => direct += 1,
+            }
+            if a.ports.oe == 1 { first += 1; }
+            if a.ports.oe == 2 { second += 1; }
+        }
+        let mut check = b.clone();
+        if check.ports.out_strobe { check.ports.shift = a.ports.shift; }
+        if a != check { return ExitCode::from(4); }
+        println!("{} {} {} {} {} {} {}", i, a.counters.cycles - cycle,
+                 latches, direct, first, second, paid);
+    }
+    ExitCode::SUCCESS
+}
 
 fn check(got: &[usize], want: &[usize], label: &str) -> bool {
     if got != want {
@@ -74,7 +292,13 @@ fn check_opt(got: Option<u64>, want: Option<u64>, label: &str) -> bool {
 }
 
 fn main() -> ExitCode {
-    let mut ok = true;
+    let mut args = std::env::args().skip(1);
+    let name = args.next().unwrap();
+    if name == "--profile" {
+        return profile(&args.next().unwrap(), &args.next().unwrap());
+    }
+    let mut ok = collision_indices() && certificate_checks() && replay_checks();
+    ok &= alphabet_checks() && cycle_checks();
     let s1 = [10u64, 50, 30, 40, 20];
     ok &= check(&select(&s1, 3, Order::Max), &[1, 2, 3], "max best 3");
     ok &= check(&select(&s1, 2, Order::Min), &[0, 4], "min best 2");
@@ -119,16 +343,37 @@ fn main() -> ExitCode {
         f"global={libs}/global/src/lib.rt,core",
         f"alloc={libs}/alloc/src/lib.rt,core,global",
         f"std={libs}/std/src/lib.rt,core,access,alloc,global,heap,os",
+        f"cart={ROOT}/crates/cart/src/lib.rt,core,std",
+        f"cpu={ROOT}/crates/cpu/src/lib.rt,core,std",
+        f"ppu={ROOT}/crates/ppu/src/lib.rt,core,std,cart",
+        f"apu={ROOT}/crates/apu/src/lib.rt,core,std",
+        f"nes={ROOT}/crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu",
+        f"movie={ROOT}/crates/movie/src/lib.rt,core,std",
         f"search={ROOT}/crates/search/src/lib.rt,core,std",
-        f"beamcheck={src},core,std,search",
+        f"exact={ROOT}/crates/exact/src/lib.rt,core,std,nes,search",
+        f"beamcheck={src},core,std,search,exact,cart,nes,movie",
     ]
     build = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if build.returncode != 0:
         raise AssertionError(f"beamcheck build failed:\n{build.stdout}\n{build.stderr}")
-    return subprocess.run([out], capture_output=True, text=True, timeout=60)
+    if profile is not None:
+        return subprocess.run([out, "--profile", *profile],
+                              capture_output=True, text=True, timeout=60)
+    # Read both pads while OUT0 is high, transfer page $40 via DMA, then
+    # latch and perform two low reads. Repeat several times in 2048 cycles.
+    prg = bytearray(16384)
+    code = bytes.fromhex("a901 8d1640 ad1640 ad1740 a940 8d1440 "
+                         "a900 8d1640 ad1640 ad1740 4c0080")
+    prg[:len(code)] = code
+    prg[-6:] = bytes.fromhex("0080 0080 0080")
+    machine = os.path.join(tmp_dir, "both-pads.nes")
+    with open(machine, "wb") as f:
+        f.write(harness.ines(prg, mapper=0))
+    return subprocess.run([out, os.path.join(tmp_dir, "grid.nes"), machine],
+                          capture_output=True, text=True, timeout=60)
 
 
-def build_grid_game():
+def build_grid_game(port=0):
     """Tiny 5x2 grid game (x in 0..4 at $10, y in 0..1 at $11, dead at $12).
 
     Start: (x=1, y=0, dead=0).
@@ -166,12 +411,13 @@ def build_grid_game():
     nmi = bytearray()
     nmi.extend([0x48, 0x98, 0x48])                  # PHA; TYA; PHA
 
-    # Strobe and read 8 bits of controller 1 into $00 (R=7..A=0)
+    # Strobe via $4016, then read either controller into $00 (R=7..A=0).
+    # https://www.nesdev.org/wiki/Standard_controller
     nmi.extend([0xA9, 0x01, 0x8D, 0x16, 0x40])      # STA $4016 (strobe 1)
     nmi.extend([0xA9, 0x00, 0x8D, 0x16, 0x40])      # STA $4016 (strobe 0)
     nmi.extend([0xA0, 0x08])                        # LDY #8
-    # read_loop: LDA $4016 (4); LSR A (2); ROR $00 (5); DEY (2); BNE -10 (3/2)
-    nmi.extend([0xAD, 0x16, 0x40, 0x4A, 0x66, 0x00, 0x88, 0xD0, 0xF7])
+    # read_loop: LDA port (4), LSR A (2), ROR $00 (5), DEY (2), BNE -9 (3/2)
+    nmi.extend([0xAD, 0x16 + port, 0x40, 0x4A, 0x66, 0x00, 0x88, 0xD0, 0xF7])
 
     # Helper: fixed-cycle 10-cycle conditional 2-byte zp op after flag test
     def emit_fixed_op(op_bytes):
@@ -418,6 +664,157 @@ class SearchTests(unittest.TestCase):
         r_out = replay.stdout.decode("utf-8")
         self.assertIn("peek 0010=03\n", r_out)
         self.assertIn("peek 0011=00\n", r_out)
+
+    def test_witness_long_button_list(self):
+        # A move's position in the argument string need not fit in one byte.
+        for flags in ([], ["--beam", 2, "--score", "0010"]):
+            with self.subTest(flags=flags):
+                path = os.path.join(self.tmp.name, "many.rnm")
+                proc = harness.ratnes(
+                    "search", self.rom, "--start-movie", self.start_movie,
+                    "--buttons", "-," * 255 + "-", "--buttons", "R",
+                    "--goal", "eq:0010:02", "--max-depth", 1,
+                    "--write-movie", path, *flags,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(b"moves R\n", proc.stdout)
+                replay = harness.ratnes("run", self.rom, "--movie", path, "--peek", "0010")
+                self.assertEqual(replay.returncode, 0, replay.stderr)
+                self.assertIn(b"peek 0010=02\n", replay.stdout)
+
+    def test_witness_keeps_second_controller_prefix(self):
+        # Only pad 2 moves this grid. Pad 1 search starts at an already won root.
+        rom = os.path.join(self.tmp.name, "pad2.nes")
+        with open(rom, "wb") as f:
+            f.write(build_grid_game(port=1))
+        start = os.path.join(self.tmp.name, "pad2.rnm")
+        with open(start, "w", encoding="utf-8") as f:
+            f.write("rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\n"
+                    "port0 gamepad\nport1 gamepad\nport2 none\n")
+            f.write("f . ........ ........\n" * 3 + "f . ........ R.......\n")
+        path = os.path.join(self.tmp.name, "pad2-out.rnm")
+        proc = harness.ratnes(
+            "search", rom, "--start-movie", start, "--buttons", "-",
+            "--goal", "eq:0010:02", "--max-depth", 0, "--write-movie", path,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(b"found depth 0 moves\n", proc.stdout)
+        replay = harness.ratnes("run", rom, "--movie", path, "--peek", "0010")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertIn(b"peek 0010=02\n", replay.stdout)
+
+    def test_witness_power_before_flagged_frame(self):
+        start = os.path.join(self.tmp.name, "power.rnm")
+        write_empty_rnm(start)
+        with open(start, "a", encoding="utf-8") as f:
+            f.write("f p ........ -\n" + "f . ........ -\n" * 2)
+        path = os.path.join(self.tmp.name, "power-out.rnm")
+        proc = harness.ratnes(
+            "search", self.rom, "--start-movie", start, "--buttons", "R",
+            "--goal", "eq:0010:02", "--max-depth", 1, "--write-movie", path,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn(b"found depth 1 moves R\n", proc.stdout)
+        replay = harness.ratnes("run", self.rom, "--movie", path, "--peek", "0010")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertIn(b"peek 0010=02\n", replay.stdout)
+
+    def test_exact_refuses_unreplayable_prefix(self):
+        path = os.path.join(self.tmp.name, "prefix.rnm")
+        header = ("rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\n"
+                  "port0 gamepad\nport1 none\nport2 none\n")
+        frame = "f . ........ -\n"
+        event = "e 0 . R....... ........\n"
+        common = ("search", self.rom, "--start-movie", path, "--buttons", "-",
+                  "--goal", "eq:0010:00", "--max-depth", 0)
+        for text in [
+            event, frame + event, "savestate abc\n" + frame,
+            "fraw 0 - - -\n", "f +04 ........ -\n", "microphone 1\n" + frame,
+        ]:
+            with self.subTest(prefix=text):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(header + text)
+                proc = harness.ratnes(*common)
+                self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+                self.assertIn(b"no verdict", proc.stderr)
+                self.assertNotIn(b"found depth", proc.stdout)
+                self.assertNotIn(b"none within", proc.stdout)
+        # An explicitly empty prefix takes the power-on parameters alone.
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(header + "savestate abc\n" + frame + event)
+        witness = os.path.join(self.tmp.name, "empty.rnm")
+        proc = harness.ratnes(*common, "--start-frames", 0, "--write-movie", witness)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        with open(witness, encoding="utf-8") as f:
+            self.assertNotIn("savestate", f.read())
+        # Unsupported input past the requested prefix cannot affect the root.
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(header + frame + "f +04 ........ -\ne 100000 . R....... ........\n")
+        proc = harness.ratnes(*common, "--start-frames", 1)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_exact_root_and_empty_frontier(self):
+        common = ("search", self.rom, "--start-movie", self.start_movie, "--buttons", "R")
+        for depth, goal, avoid, expected in [
+            (0, "eq:0010:01", "eq:0010:02", b"found depth 0 moves\n"),
+            (0, "eq:0010:02", "eq:0010:03", b"none within depth 0\n"),
+            (4, "eq:0010:01", "eq:0010:01", b"none within depth 4\n"),
+            # Every outgoing edge is cut. Even the largest depth can be
+            # discharged by this one-row certificate. Avoid wins the tie.
+            (2**64 - 1, "eq:0010:02", "eq:0010:02", b"none within depth 18446744073709551615\n"),
+        ]:
+            with self.subTest(depth=depth, goal=goal):
+                proc = harness.ratnes(*common, "--max-depth", depth, "--goal", goal, "--avoid", avoid)
+                self.assertEqual(proc.returncode, int(expected.startswith(b"none")), proc.stderr + proc.stdout)
+                self.assertIn(expected, proc.stdout)
+                self.assertNotIn(b"no verdict", proc.stderr)
+
+    def test_exact_cap_counts_distinct_states(self):
+        proc = harness.ratnes(
+            "search", self.rom, "--start-movie", self.start_movie,
+            "--buttons", "R,RR,R", "--goal", "eq:0010:04", "--max-depth", 1, "--max-states", 1,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn(b"depth 1 states 1 expanded 3 duplicates 2 avoided 0\n", proc.stdout)
+        self.assertIn(b"none within depth 1\n", proc.stdout)
+
+    def test_exact_against_every_short_movie(self):
+        # Independent of save/restore, keys and the predecessor tree: start a
+        # new console for every word, including every proper prefix.
+        inputs = {"-": "........", "R": "R.......", "D": "..D....."}
+        words = {}
+        path = os.path.join(self.tmp.name, "word.rnm")
+        for depth in range(3):
+            for word in itertools.product(inputs, repeat=depth):
+                write_empty_rnm(path)
+                with open(path, "a", encoding="utf-8") as f:
+                    for move in word:
+                        f.write(f"f . {inputs[move]} -\n")
+                replay = harness.ratnes("run", self.rom, "--movie", path, "--peek", "0010,0011,0012")
+                self.assertEqual(replay.returncode, 0, replay.stderr)
+                values = re.findall(rb"peek 001[012]=([0-9A-Fa-f]{2})", replay.stdout)
+                self.assertEqual(len(values), 3, replay.stdout)
+                x, y, trap = (int(value, 16) for value in values)
+                words[word] = (x * 256 + y, trap)
+        for safe in (False, True):
+            for target in (0x100, 0x101, 0x200, 0x201, 0x300, 0x301):
+                with self.subTest(safe=safe, target=target):
+                    candidates = [word for word, (pos, _) in words.items() if pos == target
+                                  and (not safe or all(words[word[:i]][1] == 0 for i in range(len(word) + 1)))]
+                    proc = harness.ratnes(
+                        "search", self.rom, "--start-movie", self.start_movie,
+                        "--buttons", ",".join(inputs), "--max-depth", 2,
+                        "--goal", f"ge:0010+0011:{target:X}", "--goal", f"le:0010+0011:{target:X}",
+                        *(["--avoid", "ne:0012:00"] if safe else []),
+                    )
+                    if not candidates:
+                        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+                        self.assertIn(b"none within depth 2\n", proc.stdout)
+                    else:
+                        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                        best = candidates[0]
+                        moves = " " + ",".join(best) if best else ""
+                        self.assertIn(f"found depth {len(best)} moves{moves}\n".encode(), proc.stdout)
 
     def test_avoid_trap_finds_longer_path_and_deduplicates(self):
         out_movie = os.path.join(self.tmp.name, "safe.rnm")

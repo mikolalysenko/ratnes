@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`6`** (`nes::FORMAT_VERSION`).
+Format version: **`7`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `7`: added `Mmc3Revision::Mmc6` (`2`) and `mmc6_ram_protect` (`<= 15`) to MMC3 in `CART`.
 - Version `6`: replaced `dma.dmc_reload_after_load` with `dma.dmc_after_load` (`<= 3`) and
   `dma.unexpected_dmc_reload` (`bool`) in `CONS`; added `ppudata_read_cooldown` (`<= 6`) and
   `out_pipe` (`[u8; 2]`, each `<= 31`) in `PPU\0`.
@@ -40,8 +41,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `6` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `6` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `7` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `7` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -131,22 +132,10 @@ Owner: `crates/ppu/src/state.rt`.
 5. `latch_decay_dots`: `u64`
 6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`
 7. `warmup_enabled`: `bool`
-8. Registers: `ctrl`, `mask`, `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `io_latch`, `latch_age` (`[u64; 8]`)
+8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown` (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u8; 2]`, each `<= 31`), `oam_corrupt_pending` (`bool`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)
-11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `eval_n` (`< 64`), `eval_m` (`<= 3`), `eval_found` (`<= 8`), `eval_copying` (`<= 3`), `eval_overflow_check` (`bool`), `eval_overflow_skip` (`<= 3`), `eval_done` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`)
-
-Added in version 3, all in both `save` and `key` (their order among the fields above is the
-order in `crates/ppu/src/state.rt`, which is authoritative):
-
-- With the registers: `rendering_active`, `mask_next_active` (`bool`), `mask_delay`
-  (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `addr_latch`,
-  `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown`
-  (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u8; 2]`, each `<= 31`), `oam_corrupt_pending`
-  (`bool`).
-- With the sprites: `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`),
-  `eval_oam1_overflow`, `eval_oam2_full`, `eval_done_mode` (`bool`), `active` (`[bool; 8]`),
-  `counting_reset_pending` (`bool`).
+11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_oam1_overflow` (`bool`), `eval_oam2_full` (`bool`), `eval_done_mode` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`)
 
 ### `APU\0` (2A03 Audio Processing Unit)
 
@@ -173,7 +162,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `1`: MMC1 (mapper 1) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`)
    - `2`: UxROM (mapper 2) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `3`: CNROM (mapper 3) — `bank` (`u8`), `bus_conflicts` (`bool`)
-   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`)
+   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`), `mmc6_ram_protect` (`<= 15`)
    - `5`: AxROM (mapper 7) — `prg_bank` (`<= 7`), `nametable_high` (`bool`), `bus_conflicts` (`bool`)
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes

@@ -73,6 +73,28 @@ ROM_FRAMES = {
     "read_joy3/thorough_test.nes": 600,
 }
 
+# Per-ROM extra CLI flags for plain iNES 1.0 ROMs that specifically test an
+# alternate hardware revision or TV system (see docs/test-roms.md).
+ROM_ARGS = {
+    # Tests Sharp MMC3A / NEC MMC3 ("alt") zero-reload IRQ behaviour.
+    "mmc3_irq_tests/5.MMC3_rev_A.nes": ("--board-revision", "alt"),
+    # PAL APU timing tests carry untagged iNES 1.0 headers.
+    "pal_apu_tests/01.len_ctr.nes": ("--region", "pal"),
+    "pal_apu_tests/02.len_table.nes": ("--region", "pal"),
+    "pal_apu_tests/03.irq_flag.nes": ("--region", "pal"),
+    "pal_apu_tests/04.clock_jitter.nes": ("--region", "pal"),
+    "pal_apu_tests/05.len_timing_mode0.nes": ("--region", "pal"),
+    "pal_apu_tests/06.len_timing_mode1.nes": ("--region", "pal"),
+    "pal_apu_tests/07.irq_flag_timing.nes": ("--region", "pal"),
+    "pal_apu_tests/08.irq_timing.nes": ("--region", "pal"),
+    "pal_apu_tests/10.len_halt_timing.nes": ("--region", "pal"),
+    "pal_apu_tests/11.len_reload_timing.nes": ("--region", "pal"),
+}
+
+
+def args_for(rel):
+    return list(ROM_ARGS.get(rel, ()))
+
 # Per-ROM valid CRC-32 outputs documented in each test's assembly source
 # (multiple CRCs are allowed where CPU-PPU alignment changes the output).
 EXPECTED_CRCS = {
@@ -340,7 +362,7 @@ def run_rom(path, frames, wall_timeout=DEFAULT_WALL_TIMEOUT, rel=None):
             "frames": sum(len(s) for s in sequences),
         }
 
-    args = [ratnes_bin(), "run", path, "--frames", str(frames), "--screen"]
+    args = [ratnes_bin(), "run", path, "--frames", str(frames), "--screen", *args_for(rel)]
     try:
         done = subprocess.run(args, capture_output=True, timeout=wall_timeout)
         elapsed = time.monotonic() - t0

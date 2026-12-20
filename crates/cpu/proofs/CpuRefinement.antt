@@ -1,0 +1,396 @@
+-- Concrete instantiation of the bus-oracle and pure-memory refinement
+-- theorems on `crates/cpu`'s own types (`Cpu`, `Pins`, `Lines`) and proved
+-- contracts (`cpu_pins_refines`, `cpu_clock_refines`, `cpu_clock_rdy_refines`,
+-- `cpu_clock_nmi_edge_refines`).
+--
+-- Also provides:
+-- - `official_impl_eq_exec_instr_closed`: memory-form theorem with NO
+--   `official_for_n` premise and NO `MJsr` non-aliasing premise.
+-- - `cpu_rdy_stall_repeats_read`: RDY low on a read cycle leaves `Core`
+--   unchanged and repeats the exact same read access.
+-- - `cpu_nmi_edge_exec_deferred` / `cpu_nmi_pending_survives_fetch`:
+--   code-contract corollaries proving an NMI rising edge during the last
+--   cycle of an instruction is latched across the next instruction's fetch
+--   and NOT taken before it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use
+    Brk, Cpu, Exec, Fetch, IntKind, Interrupt, Irq, Jammed, Lines, Nmi, Phase, Pins, Reset
+from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, State, decode_official, exec_instr, mem_write
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, cycles_instr, trace_instr
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset,
+    PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_addr, bus_data, bus_write, core_pins,
+    cpu_clock_nmi_edge_refines, cpu_clock_nmi_edge_refines_exec_elim,
+    cpu_clock_nmi_edge_refines_fetch_elim, cpu_clock_rdy_refines,
+    cpu_clock_rdy_refines_elim, cpu_clock_refines, cpu_clock_refines_elim,
+    cpu_pins_refines, cpu_pins_refines_elim,
+    exec_clock, fetch_core, int_core, is_official_exec, is_official_opcode,
+    mk_core, official_pins_ok, step_sys
+from Rattle.cpu.specs.Refinement use
+    ImplRefinesClock, ImplRefinesInstr, ImplRefinesPins, PinOut, official_for_n,
+    run_impl_cycles, step_impl
+from Rattle.cpu.specs.Bus use
+    BoundedMem, BusInstrOk, BusModel, oracle_of_impl, run_impl_bus, step_core_oracle,
+    step_impl_bus
+from Rattle.cpu.crate.proofs.BusProofs use
+    IrqBusOk, NmiBusOk, ResetBusOk,
+    irq_impl_bus_eq_exec_irq, nmi_impl_bus_eq_exec_nmi,
+    official_impl_bus_eq_exec_instr, oracle_cycles_ok, reset_impl_bus_eq_exec_reset
+from Rattle.cpu.crate.proofs.RefinementProofs use
+    official_impl_eq_exec_instr
+
+-- ---------------------------------------------------------------------------
+-- Concrete abstraction for `crates/cpu/src/lib.rt::Cpu`
+-- ---------------------------------------------------------------------------
+
+pub ph_of_cpu : Phase → CpuPhase
+ph_of_cpu Fetch = PhFetch
+ph_of_cpu Exec = PhExec
+ph_of_cpu Interrupt = PhInterrupt
+ph_of_cpu Jammed = PhJammed
+
+pub ik_of_cpu : IntKind → CpuIntKind
+ik_of_cpu Reset = IKReset
+ik_of_cpu Nmi = IKNmi
+ik_of_cpu Irq = IKIrq
+ik_of_cpu Brk = IKBrk
+
+pub abs_cpu : Cpu → Core
+abs_cpu c = mk_core
+    c.a c.x c.y c.s c.p c.pc (ph_of_cpu c.phase) c.opcode c.seq.mode c.seq.op c.seq.step
+    c.ptr c.addr_lo c.addr_hi c.data c.crossed (ik_of_cpu c.int_kind) c.vec_nmi
+
+pub pin_out_of_pins : Pins → PinOut
+pin_out_of_pins p = record { addr = p.addr; pin_data = p.data; write = p.write }
+
+unfoldable pub cpu_quiet_latches : Cpu → Type 0
+cpu_quiet_latches c =
+    (c.reset_prev ≡ false) × (c.rdy_dropped ≡ false)
+    × (c.nmi_pending ≡ false) × (c.irq_line ≡ false)
+    × (c.run_nmi ≡ false) × (c.run_irq ≡ false)
+
+pub cpu_quiet_lines : Lines
+cpu_quiet_lines = record { rdy = true; reset = false; irq = false; nmi = false }
+
+-- Convert `Cpu::pins`'s proved contract (`cpu_pins_refines`) to `ImplRefinesPins`.
+pub cpu_pins_contract_refines : (pins_fn : Cpu → Pins)
+    → ((c : Cpu) → let p = pins_fn c in cpu_pins_refines (abs_cpu c) p.addr p.data p.write)
+    → ImplRefinesPins abs_cpu (λ c. pin_out_of_pins (pins_fn c))
+unfolding pin_out_of_pins
+cpu_pins_contract_refines pins_fn hp c ok =
+    cpu_pins_refines_elim (abs_cpu c) (pins_fn c).addr (pins_fn c).data (pins_fn c).write (hp c) ok
+
+-- Convert `Cpu::clock`'s proved contract (`cpu_clock_refines`) at quiet lines
+-- to `ImplRefinesClock`.
+pub cpu_clock_contract_refines : (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → ImplRefinesClock abs_cpu cpu_quiet_latches (λ c d. clock_fn c d cpu_quiet_lines)
+unfolding cpu_quiet_lines cpu_quiet_latches
+cpu_clock_contract_refines clock_fn hc c d hq hnj hex hoff =
+    let c' = clock_fn c d cpu_quiet_lines in
+    let h = cpu_clock_refines_elim (abs_cpu c) (abs_cpu c') d true false false false
+              c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+              c'.reset_prev c'.rdy_dropped c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq
+              (hc c d cpu_quiet_lines)
+              (refl, refl, refl, refl, hq.0, hq.1, hq.2, hq.3, hq.4, hq.5, hnj, hex, hoff) in
+    (h.0, (h.1, h.2, h.3, h.4, h.5, h.6), h.7)
+
+-- ---------------------------------------------------------------------------
+-- Concrete `Cpu` instantiations (bus-oracle instructions, 7-cycle NMI,
+-- RDY stall, and NMI edge deferral)
+-- ---------------------------------------------------------------------------
+
+-- Official instruction theorem instantiated on concrete `Cpu`, `Pins`, `Lines`,
+-- and `Cpu::pins`/`Cpu::clock`'s proved contracts against ANY stateful `BusModel B`.
+pub cpu_official_bus_eq_exec_instr
+    : {B : Type 0} → (bm : BusModel B)
+      (pins_fn : Cpu → Pins) (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) → let p = pins_fn c in cpu_pins_refines (abs_cpu c) p.addr p.data p.write)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → (c : Cpu) (b : B) (r : Regs) (instr : Instr)
+    → abs_cpu c ≡ fetch_core r
+    → cpu_quiet_latches c
+    → r.x < 256 → r.y < 256 → r.pc < 65536
+    → decode_official (oracle_of_impl bm (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines) c b 0) ≡ some instr
+    → BusInstrOk abs_cpu cpu_quiet_latches bm (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines) c b r instr
+cpu_official_bus_eq_exec_instr bm pins_fn clock_fn hp hc =
+    official_impl_bus_eq_exec_instr abs_cpu cpu_quiet_latches bm
+      (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines)
+      (cpu_pins_contract_refines pins_fn hp)
+      (cpu_clock_contract_refines clock_fn hc)
+
+-- 7-cycle NMI entry instantiated on concrete `Cpu`, `Pins`, `Lines`, and
+-- `Cpu::pins`/`Cpu::clock`'s proved contracts against ANY stateful `BusModel B`.
+pub cpu_nmi_bus_eq_exec_nmi
+    : {B : Type 0} → (bm : BusModel B)
+      (pins_fn : Cpu → Pins) (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) → let p = pins_fn c in cpu_pins_refines (abs_cpu c) p.addr p.data p.write)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → (c : Cpu) (b : B) (r : Regs)
+    → abs_cpu c ≡ int_core IKNmi true r
+    → cpu_quiet_latches c
+    → r.s < 256 → r.p < 256 → r.pc < 65536
+    → NmiBusOk abs_cpu cpu_quiet_latches bm (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines) c b r
+cpu_nmi_bus_eq_exec_nmi bm pins_fn clock_fn hp hc =
+    nmi_impl_bus_eq_exec_nmi abs_cpu cpu_quiet_latches bm
+      (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines)
+      (cpu_pins_contract_refines pins_fn hp)
+      (cpu_clock_contract_refines clock_fn hc)
+
+-- 7-cycle IRQ entry instantiated on concrete `Cpu`, `Pins`, `Lines`, and
+-- `Cpu::pins`/`Cpu::clock`'s proved contracts against ANY stateful `BusModel B`.
+pub cpu_irq_bus_eq_exec_irq
+    : {B : Type 0} → (bm : BusModel B)
+      (pins_fn : Cpu → Pins) (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) → let p = pins_fn c in cpu_pins_refines (abs_cpu c) p.addr p.data p.write)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → (c : Cpu) (b : B) (r : Regs)
+    → abs_cpu c ≡ int_core IKIrq false r
+    → cpu_quiet_latches c
+    → r.s < 256 → r.p < 256 → r.pc < 65536
+    → IrqBusOk abs_cpu cpu_quiet_latches bm (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines) c b r
+cpu_irq_bus_eq_exec_irq bm pins_fn clock_fn hp hc =
+    irq_impl_bus_eq_exec_irq abs_cpu cpu_quiet_latches bm
+      (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines)
+      (cpu_pins_contract_refines pins_fn hp)
+      (cpu_clock_contract_refines clock_fn hc)
+
+-- 7-cycle RESET sequence instantiated on concrete `Cpu`, `Pins`, `Lines`, and
+-- `Cpu::pins`/`Cpu::clock`'s proved contracts against ANY stateful `BusModel B`.
+pub cpu_reset_bus_eq_exec_reset
+    : {B : Type 0} → (bm : BusModel B)
+      (pins_fn : Cpu → Pins) (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) → let p = pins_fn c in cpu_pins_refines (abs_cpu c) p.addr p.data p.write)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → (c : Cpu) (b : B) (r : Regs)
+    → abs_cpu c ≡ int_core IKReset false r
+    → cpu_quiet_latches c
+    → r.s < 256 → r.p < 256 → r.pc < 65536
+    → ResetBusOk abs_cpu cpu_quiet_latches bm (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines) c b r
+cpu_reset_bus_eq_exec_reset bm pins_fn clock_fn hp hc =
+    reset_impl_bus_eq_exec_reset abs_cpu cpu_quiet_latches bm
+      (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines)
+      (cpu_pins_contract_refines pins_fn hp)
+      (cpu_clock_contract_refines clock_fn hc)
+
+-- RDY read-stall corollary on concrete `Cpu`:
+-- while `rdy = false`, `reset = false` on a read cycle, `Core` is unchanged
+-- and `pins_fn` repeats the exact same read address with `write = false`.
+pub cpu_rdy_stall_repeats_read
+    : (pins_fn : Cpu → Pins) (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) → let p = pins_fn c in cpu_pins_refines (abs_cpu c) p.addr p.data p.write)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_rdy_refines (abs_cpu c) (abs_cpu c') l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.nmi_prev c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → (c : Cpu) (d : ℕ) (l : Lines)
+    → l.rdy ≡ false → l.reset ≡ false
+    → official_pins_ok (abs_cpu c).mode (abs_cpu c).op ≡ true
+    → bus_write (core_pins (abs_cpu c)) ≡ false
+    → let c' = clock_fn c d l in
+      (abs_cpu c' ≡ abs_cpu c)
+      × ((pins_fn c').addr ≡ (pins_fn c).addr)
+      × ((pins_fn c').write ≡ false)
+      × (c'.nmi_pending ≡ cond (l.nmi && not c.nmi_prev) true c.nmi_pending)
+      × (c'.nmi_prev ≡ l.nmi)
+      × (c'.run_nmi ≡ c.run_nmi)
+      × (c'.run_irq ≡ c.run_irq)
+cpu_rdy_stall_repeats_read pins_fn clock_fn hp hr c d l hrdy hreset hpok hnw =
+    let c' = clock_fn c d l in
+    let hst = cpu_clock_rdy_refines_elim (abs_cpu c) (abs_cpu c') l.rdy l.reset l.irq l.nmi
+                c.reset_prev c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+                c'.reset_prev c'.nmi_prev c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq
+                (hr c d l) (hrdy, hreset, hpok, hnw) in
+    let hpok' : official_pins_ok (abs_cpu c').mode (abs_cpu c').op ≡ true =
+      subst (λ k. official_pins_ok k.mode k.op ≡ true) (sym hst.0) hpok in
+    let hp0 = cpu_pins_refines_elim (abs_cpu c) (pins_fn c).addr (pins_fn c).data (pins_fn c).write (hp c) hpok in
+    let hp1 = cpu_pins_refines_elim (abs_cpu c') (pins_fn c').addr (pins_fn c').data (pins_fn c').write (hp c') hpok' in
+    let ha_eq : (pins_fn c').addr ≡ (pins_fn c).addr =
+      hp1.0 ∙ ap (λ k. bus_addr (core_pins k)) hst.0 ∙ sym hp0.0 in
+    let hw_eq : (pins_fn c').write ≡ false =
+      hp1.1 ∙ ap (λ k. bus_write (core_pins k)) hst.0 ∙ hnw in
+    (hst.0, ha_eq, hw_eq, hst.2, hst.3, hst.5, hst.6)
+
+-- NMI edge deferral on concrete `Cpu`:
+-- during a `PhExec` cycle with no prior pending interrupt, `exec_clock` runs
+-- before `sample_lines`, so a rising NMI edge finishes the instruction into
+-- `PhFetch` while setting `nmi_pending = true`.
+pub cpu_nmi_edge_exec_deferred
+    : (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_nmi_edge_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.rdy_dropped c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_prev c'.nmi_pending c'.run_nmi c'.run_irq)
+    → (c : Cpu) (d : ℕ) (l : Lines)
+    → l.rdy ≡ true → l.reset ≡ false → l.irq ≡ false
+    → c.rdy_dropped ≡ false → c.nmi_pending ≡ false → c.irq_line ≡ false
+    → c.run_nmi ≡ false → c.run_irq ≡ false
+    → (abs_cpu c).phase ≡ PhExec
+    → is_official_exec (abs_cpu c).mode (abs_cpu c).op ≡ true
+    → let c' = clock_fn c d l in
+      (abs_cpu c' ≡ exec_clock (abs_cpu c) d)
+      × (c'.nmi_pending ≡ (l.nmi && not c.nmi_prev))
+      × (c'.nmi_prev ≡ l.nmi)
+      × (c'.run_nmi ≡ false)
+      × (c'.run_irq ≡ false)
+cpu_nmi_edge_exec_deferred clock_fn hn c d l hrdy hreset hirq hrd hnp hil hrn hri hph hex =
+    let c' = clock_fn c d l in
+    let h = cpu_clock_nmi_edge_refines_exec_elim (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+              c.rdy_dropped c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+              c'.reset_prev c'.rdy_dropped c'.nmi_prev c'.nmi_pending c'.run_nmi c'.run_irq
+              (hn c d l) (hrdy, hreset, hirq, hrd, hnp, hil, hrn, hri, hph, hex) in
+    (h.0, h.3, h.4, h.5, h.6)
+
+-- Latched NMI persists across the next instruction's opcode fetch regardless of `l.nmi`.
+pub cpu_nmi_pending_survives_fetch
+    : (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_nmi_edge_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.rdy_dropped c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_prev c'.nmi_pending c'.run_nmi c'.run_irq)
+    → (c : Cpu) (d : ℕ) (l : Lines)
+    → l.rdy ≡ true → l.reset ≡ false → l.irq ≡ false
+    → c.nmi_pending ≡ true → (abs_cpu c).phase ≡ PhFetch
+    → let c' = clock_fn c d l in
+      (c'.nmi_pending ≡ true) × (c'.nmi_prev ≡ l.nmi) × (c'.reset_prev ≡ false)
+cpu_nmi_pending_survives_fetch clock_fn hn c d l hrdy hreset hirq hnp hph =
+    let c' = clock_fn c d l in
+    cpu_clock_nmi_edge_refines_fetch_elim (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+      c.rdy_dropped c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+      c'.reset_prev c'.rdy_dropped c'.nmi_prev c'.nmi_pending c'.run_nmi c'.run_irq
+      (hn c d l) (hrdy, hreset, hirq, hnp, hph)
+
+-- ---------------------------------------------------------------------------
+-- Pure-memory specialization of `BusModel` (Task 2a corollary)
+-- ---------------------------------------------------------------------------
+
+-- `mem_write` preserves byte boundedness for every written value.
+pub mem_write_lt : (m : Mem) (addr val : ℕ)
+    → ((a : ℕ) → m a < 256)
+    → (a : ℕ) → mem_write m addr val a < 256
+mem_write_lt m addr val hm a =
+    let hmod : val % 256 < 256 = omega in
+    let h : (b : Bool) → cond b (val % 256) (m a) < 256 =
+      λ b. elim b as (λ bv. cond bv (val % 256) (m a) < 256) [ | true ↦ hmod | false ↦ hm a ] in
+    h (eqb a addr)
+
+-- `BoundedMem` as a `BusModel`: reads return `m a` without changing memory;
+-- writes apply `mem_write`.
+pub mem_bus_model : BusModel BoundedMem
+mem_bus_model = record {
+  read = λ bm addr. (bm.mem addr, bm);
+  write = λ bm addr val. record {
+    mem = mem_write bm.mem addr val;
+    bound = mem_write_lt bm.mem addr val bm.bound;
+  };
+  read_lt = λ bm addr. bm.bound addr;
+}
+
+-- `step_impl_bus` on `mem_bus_model` agrees definitionally with `step_impl`.
+pub step_impl_bus_mem_eq : {S : Type 0}
+    (pins : S → PinOut) (clock : S → ℕ → S) (s : S) (bm : BoundedMem)
+    → let sb = step_impl_bus mem_bus_model pins clock s bm in
+      let sm = step_impl pins clock s bm.mem in
+      (sb.0 ≡ sm.0) × (sb.1.0 ≡ sm.1.0) × (sb.1.1.mem ≡ sm.1.1)
+unfolding mem_bus_model
+step_impl_bus_mem_eq {S = S} pins clock s bm =
+    let p = pins s in
+    let go : (w : Bool) →
+        let sb = cond {A = BusOp × (S × BoundedMem)} w
+            (Write p.addr p.pin_data, (clock s p.pin_data, record { mem = mem_write bm.mem p.addr p.pin_data; bound = mem_write_lt bm.mem p.addr p.pin_data bm.bound }))
+            (Read p.addr, (clock s (bm.mem p.addr), bm)) in
+        let sm = cond {A = BusOp × (S × Mem)} w
+            (Write p.addr p.pin_data, (clock s p.pin_data, mem_write bm.mem p.addr p.pin_data))
+            (Read p.addr, (clock s (bm.mem p.addr), bm.mem)) in
+        (sb.0 ≡ sm.0) × (sb.1.0 ≡ sm.1.0) × (sb.1.1.mem ≡ sm.1.1) =
+      λ w. elim w as (λ wv.
+        let sb = cond {A = BusOp × (S × BoundedMem)} wv
+            (Write p.addr p.pin_data, (clock s p.pin_data, record { mem = mem_write bm.mem p.addr p.pin_data; bound = mem_write_lt bm.mem p.addr p.pin_data bm.bound }))
+            (Read p.addr, (clock s (bm.mem p.addr), bm)) in
+        let sm = cond {A = BusOp × (S × Mem)} wv
+            (Write p.addr p.pin_data, (clock s p.pin_data, mem_write bm.mem p.addr p.pin_data))
+            (Read p.addr, (clock s (bm.mem p.addr), bm.mem)) in
+        (sb.0 ≡ sm.0) × (sb.1.0 ≡ sm.1.0) × (sb.1.1.mem ≡ sm.1.1))
+        [ | true ↦ (refl, refl, refl) | false ↦ (refl, refl, refl) ] in
+    go p.write
+
+-- `run_impl_bus` on `mem_bus_model` produces the exact same trace, CPU state,
+-- and final memory as `run_impl_cycles`.
+pub run_impl_bus_mem_eq : {S : Type 0}
+    (pins : S → PinOut) (clock : S → ℕ → S) (n : ℕ) (s : S) (bm : BoundedMem)
+    → let sb = run_impl_bus mem_bus_model pins clock n s bm in
+      let sm = run_impl_cycles pins clock n s bm.mem in
+      (sb.0 ≡ sm.0) × (sb.1.0 ≡ sm.1.0) × (sb.1.1.mem ≡ sm.1.1)
+run_impl_bus_mem_eq {S = S} pins clock zero s bm = (refl, refl, refl)
+run_impl_bus_mem_eq {S = S} pins clock (suc n) s bm =
+    let s1 = step_impl_bus mem_bus_model pins clock s bm in
+    let ih = run_impl_bus_mem_eq pins clock n s1.1.0 s1.1.1 in
+    let h1 = step_impl_bus_mem_eq pins clock s bm in
+    let hmem : s1.1.1.mem ≡ (step_impl pins clock s bm.mem).1.1 = h1.2 in
+    let hc : s1.1.0 ≡ (step_impl pins clock s bm.mem).1.0 = h1.1 in
+    let hpair : ◌≡◌ {A = S × Mem} (s1.1.0, s1.1.1.mem)
+        ((step_impl pins clock s bm.mem).1.0, (step_impl pins clock s bm.mem).1.1) =
+      subst (λ a. ◌≡◌ {A = S × Mem} (s1.1.0, s1.1.1.mem) (a, (step_impl pins clock s bm.mem).1.1)) hc
+        (ap (λ mm. (s1.1.0, mm)) hmem) in
+    (ap (λ x. x ∷ (run_impl_bus mem_bus_model pins clock n s1.1.0 s1.1.1).0) h1.0
+     ∙ ap (λ xs. (step_impl pins clock s bm.mem).0 ∷ xs) ih.0
+     ∙ ap (λ (t : S × Mem). (step_impl pins clock s bm.mem).0 ∷ (run_impl_cycles pins clock n t.0 t.1).0) hpair,
+     ih.1 ∙ ap (λ (t : S × Mem). (run_impl_cycles pins clock n t.0 t.1).1.0) hpair,
+     ih.2 ∙ ap (λ (t : S × Mem). (run_impl_cycles pins clock n t.0 t.1).1.1) hpair)
+
+-- Concrete `Cpu` pure-memory instruction theorem (keeps existing
+-- `RefinementProofs.official_impl_eq_exec_instr` name and statement, now
+-- without the `MJsr` non-aliasing premise).
+pub cpu_official_mem_eq_exec_instr
+    : (pins_fn : Cpu → Pins) (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) → let p = pins_fn c in cpu_pins_refines (abs_cpu c) p.addr p.data p.write)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → (c : Cpu) (r : Regs) (m : Mem) (instr : Instr)
+    → abs_cpu c ≡ fetch_core r
+    → cpu_quiet_latches c
+    → r.a < 256 → r.x < 256 → r.y < 256 → r.s < 256 → r.p < 256 → r.pc < 65536
+    → ((a : ℕ) → m a < 256)
+    → decode_official (m r.pc) ≡ some instr
+    → let st : State = record { regs = r; mem = m } in
+      official_for_n (cycles_instr st instr) (fetch_core r) m
+    → ImplRefinesInstr abs_cpu cpu_quiet_latches
+        (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines) c r m instr
+cpu_official_mem_eq_exec_instr pins_fn clock_fn hp hc =
+    official_impl_eq_exec_instr abs_cpu cpu_quiet_latches
+      (λ s. pin_out_of_pins (pins_fn s)) (λ s d. clock_fn s d cpu_quiet_lines)
+      (cpu_pins_contract_refines pins_fn hp)
+      (cpu_clock_contract_refines clock_fn hc)

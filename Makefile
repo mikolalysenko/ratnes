@@ -30,13 +30,14 @@ crates := cart=crates/cart/src/lib.rt,core,std \
           nes=crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu \
           movie=crates/movie/src/lib.rt,core,std \
           search=crates/search/src/lib.rt,core,std \
-          lift=crates/lift/src/lib.rt,core,std,cart,cpu,ppu,nes
+          exact=crates/exact/src/lib.rt,core,std,nes,search \
+          lift=crates/lift/src/lib.rt,core,std,cart,cpu,ppu,apu,nes
 
 fast: flags = -O3 --whole-program
 dev fast:
 	mkdir -p $(OUT)
 	$(build) --crate-name ratnes --output $(OUT)/ratnes-$@ $(library) $(crates) \
-		ratnes=src/main.rt,core,std,cart,nes,movie,search
+		ratnes=src/main.rt,core,std,cart,nes,movie,search,exact
 
 # The harnesses that tests drive: see each one's first lines under tools.
 cpucheck:

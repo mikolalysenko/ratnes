@@ -1,8 +1,11 @@
 # Exhaustive Breadth-First Search (`ratnes search`)
 
-`ratnes search` finds a shortest per-frame controller-1 input sequence from a
-fixed start state to a goal condition, or proves none exists within the
-searched depth.
+`ratnes search` starts from a fixed console state and looks for a sequence
+of controller-1 inputs that satisfies a RAM test. Its default mode checks
+a graph of all shorter admissible paths and replays a proposed winner from
+the original start. Its [theorem and assumptions](semantics-search.md) cover
+one frame per move. A beam search can supply a candidate movie. It gives
+no lower bound.
 
 ## Command
 
@@ -17,18 +20,31 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 | Option | Meaning |
 |---|---|
 | `ROM` | Path to the iNES / NES 2.0 ROM image. |
-| `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. ROM hashes are verified. |
+| `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Any supplied ROM hashes are verified. |
 | `--start-frames N` | Number of frames of `--start-movie` to play before starting the search (defaults to the entire movie). `0` starts at power-on. |
 | `--buttons SET[,SET...]` | Allowed controller-1 button sets, one held for each frame. Each `SET` is `-` (no buttons) or characters from `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A). Controller 2 is released. |
 | `--goal COND` | Repeatable. A state is a goal when **every** `--goal` condition holds (and no `--avoid` condition holds). |
 | `--avoid COND` | Repeatable. A state where **any** `--avoid` condition holds is discarded and never expanded. |
-| `--max-depth D` | Maximum number of move frames to search. |
+| `--max-depth D` | Maximum number of moves. A move normally lasts one frame. |
 | `--max-states N` | Maximum number of distinct states permitted in a single frontier layer (default `20000`). In beam mode, this limit still applies **before** selection. If adding a state would exceed `N`, the search stops immediately (exit code `2`). |
 | `--beam N` | Enable heuristic beam search: after each layer is built and deduplicated, keep only the `N` states with the best score and drop the rest. Requires `--score`; `N` must be `>= 1`. Without `--beam`, the exhaustive mode is unchanged. |
 | `--score ADDR[+ADDR...]` | Score expression for `--beam`: 1 to 8 hexadecimal console RAM addresses (`0000`–`07FF`), combined **most significant byte first** as an unsigned `u64`. Larger is better unless `--score-min` is given. Required with `--beam` and refused without it. |
 | `--score-min` | With `--beam --score`, prefer smaller scores instead of larger ones. Refused without `--beam`. |
 | `--hold K` | Hold each move for `K` consecutive frames (default `1`, works in both exhaustive and beam modes; `K` must be `>= 1`). Goal and avoid conditions are checked after every frame of the `K`; reaching a goal part-way counts with the frames actually used. |
 | `--write-movie OUT.rnm` | When a goal is found, write a `.rnm` file containing the start prefix followed by the winning frame sequence (every frame actually run), replayable with `ratnes run ROM --movie OUT.rnm`. |
+
+The start movie can supply both pads, reset and power. Power takes effect
+before its frame. If `N` exceeds the frame count, the rest is played with
+both pads released. The root is the state **after** that prefix, including
+its precise clock phase. Avoid rules apply from there onward.
+
+Search supports frame inputs on standard pads. It refuses raw input in
+the prefix, unsupported commands, savestate starts and unsupported devices.
+It also refuses a whole movie with cycle events. With an explicit prefix it
+can ignore events from the first unplayed cycle onward unless a power command
+in the prefix makes the cycle numbering ambiguous. Explicit `--start-frames 0`
+uses power-on parameters alone. A written witness retains all played pad
+bytes including pad 2, then releases pad 2 during the search suffix.
 
 ### Condition syntax
 
@@ -42,47 +58,56 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 
 Example: `ge:006D+0086:0050` holds when `(ram[0x006D] << 8) | ram[0x0086] >= 0x0050`.
 
-## Algorithm and Soundness
+## How the search checks its answer
 
-The search expands layer by layer (breadth-first):
+For `--hold 1` without `--beam`, `src/search.rt` passes the starting console
+and a query to [`exact::solve`](../crates/exact/src/lib.rt). The cartridge
+is part of that console.
 
-- Layer `0` is the root state (after playing `--start-frames` frames of
-  `--start-movie`).
-- Layer `d` holds every distinct non-avoided state reachable from layer `d - 1`
-  in one frame (`Nes::run_frame`) using one move from `--buttons`.
-- States are expanded by storing their canonical savestate bytes in a flat
-  layer arena and restoring them in place with `Nes::restore` (the ROM image is
-  never copied).
-- **Exact deduplication within a layer:** Two states in the same layer are
-  treated as identical **only** when their full `Nes::key` byte slices are
-  equal. `search::hash128` (`MurmurHash3_x64_128`) is used only to pick a
-  candidate bucket in `search::table::SeenTable`; every hash hit compares the
-  full key bytes. Hash collisions never merge distinct states.
-- **No cross-layer deduplication (yet):** This version deduplicates only within
-  each layer `d`, clearing the seen table before starting layer `d + 1`. That
-  is always sound for BFS shortest-path search: deduplicating within a layer
-  can only collapse two states reached at the exact same depth `d` that have
-  identical future behaviour forever (`docs/savestate-format.md`). Not
-  deduplicating across layers means states that cycle back to an earlier layer
-  (e.g. pressing Left then Right, or standing still across identical frames)
-  are re-expanded at deeper depths, costing extra memory and time in exchange
-  for a simpler, smaller seen table.
-- **No lossy pruning (exhaustive mode):** Without `--beam`, the search never
-  drops a state to save memory. If a layer would exceed `--max-states`, it
-  stops and reports exit code `2`.
-- **Beam selection (`--beam N`):** Implemented in `crates/search/src/beam.rt`
-  (`beam::select` and `beam::best_score`). After layer `d` is built and
-  deduplicated (still subject to `--max-states`), `beam::select` keeps the `N`
-  states with the best score (`Order::Max`, or `Order::Min` with `--score-min`).
-  Ties keep the state that was found first (smaller index), so runs are
-  reproducible. Kept states remain in found order.
-- **Move holding (`--hold K`):** Each transition holds its move for up to `K`
-  frames, checking `--avoid` and then `--goal` after every frame. If `--avoid`
-  holds on frame `h`, the transition is discarded without stepping further. If
-  `--goal` holds on frame `h < K`, the goal counts with `(d - 1) * K + h`
-  frames; the remaining transitions in layer `d` are still checked for fewer
-  than `h` frames (without adding to the next layer) so the shortest frame count
-  within layer `d` is reported.
+1. Test the root. Avoid takes precedence over goal, here and at every later
+   frame boundary. An avoided root rules out every path. An admissible goal
+   at the root wins with an empty list of moves.
+2. Expand live states breadth first. Each move holds `[pad, 0]` until the
+   next vertical blank, without reset. The producer keeps two frontiers of
+   savestates. It restores in place and stores one representative per full
+   `Nes::key` in each new layer. The 128-bit hash selects candidates. Every
+   hit compares the entire byte string, even after resizing the table.
+   A duplicate points to its representative. Clearing the table at the next
+   layer lets a later return to an earlier state be expanded again.
+3. Record the pad byte and outcome for each expanded edge. An independent
+   [checker](../crates/exact/src/check.rt) requires the root and a correctly
+   labelled edge for each allowed move at every row below the cutoff. Each
+   such edge must be avoided or lead to a row at the next depth. For
+   `none` the cutoff is the requested depth. For `found` it is the winning
+   length minus one, and a legal graph walk must end at a goal. The final
+   layer of a successful search can therefore be partial.
+4. Replay a winner from the original console without using any savestates or
+   search keys. Check every proper prefix is live and the final state wins.
+   The report includes its final RAM. A failed check gives no verdict.
+
+Keeping the graph and predecessor tree costs space across **all** layers.
+`--max-states` caps distinct live states per new frontier. It does not bound
+total memory. Exceeding it stops the search immediately. No unvisited move
+is counted as a loss.
+
+The hosted proof establishes the graph checks and the conditional conclusion
+for the console's [cycle specification](../crates/nes/specs/MemoryMap.antt).
+It still needs faithful recorded transitions and equivalent futures for equal
+keys. A checked negative result concerns this one start, this move alphabet
+and these avoid rules. Neither the starting movie parser nor the full NES
+hardware model is certified by the search proof.
+
+### Beam and longer holds
+
+These modes use the host search. With `--beam N`, after generating a layer
+and enforcing the state cap, [`beam::select`](../crates/search/src/beam.rt)
+retains the best `N` scores. Ties favor the earlier entry. Selected entries
+stay in discovery order.
+
+With `--hold K` the search tests avoid and goal after **each** frame.
+A hit on frame `h` of move `d` takes `(d - 1) * K + h` frames. Other moves
+in that layer are still tried for up to `h - 1` frames to find a shorter
+finish. The one-frame theorem does not cover this mode.
 
 ## Output Format and Exit Codes
 
@@ -120,58 +145,37 @@ Verdict lines and exit codes:
 | Beam | No goal within depth limit | `not found within depth D` | `1` |
 | Either | Layer limit reached | `stopped at depth d: layer exceeds N states` | `2` |
 
-Exit code `3` means the search itself failed (a state it saved did not load): a bug to report,
-with no verdict.
+Exit code `3` means **no verdict**. Check stderr for an unsupported prefix,
+a failed restore or inconsistent evidence. Invalid arguments and input or
+output errors can also exit with `1`. Check for an explicit verdict line.
+A beam miss says nothing about the existence of an admissible solution.
+The summary counts frames expanded by search, excluding setup and replay.
 
-After `found` or `none` in exhaustive mode with `--hold 1`, `ratnes search` prints a fixed scope statement:
+## Worked example
 
-> Every sequence of the given moves shorter than depth D was tried from this start state.
-> This claim holds only for ratnes's model of the console (see docs/properties.md)
-> and these moves (one per frame, controller 1 only), and says nothing about other start states.
-
-With `--hold K` (`K > 1`) in exhaustive mode, the statement specifies that only sequences of moves held `K` frames each were tried (and that a goal reached part-way through a step counts with the frames actually used).
-
-After `found` in beam mode, `ratnes search` prints:
-
-> This movie reaches the goal, which replaying it confirms.
-> Because beam search discarded states after each layer, a faster run may exist
-> and nothing is shown about shorter sequences.
-
-After `not found` in beam mode, `ratnes search` prints:
-
-> Beam search discarded states after each layer, so not finding a goal shows nothing either way:
-> a solution may still exist within depth D.
-
-The exhaustive mode's paragraphs are never printed in beam mode, and beam mode's paragraphs are never printed in exhaustive mode.
-
-## Worked Example
-
-Suppose a small test game moves a player byte at `$0010` from `0x05` rightward
-with `R` (+1 per frame) or leftward with `L` (-1 per frame), sets `$0011 = 1`
-when touching a trap at `0x07`, and wins at `0x09`:
+[`test_avoid_trap_finds_longer_path_and_deduplicates`](../tests/test_search.py)
+builds a small grid in memory. After three blank prefix frames the player
+is at (1, 0). Moving right twice reaches (3, 0) through the trap at (2, 0).
+Avoiding the trap requires a detour through the lower row.
 
 ```sh
-ratnes search game.nes --start-movie start.rnm --start-frames 2 \
-    --buttons -,R,L,B \
-    --goal eq:0010:09 \
-    --avoid eq:0011:01 \
-    --max-depth 10 \
-    --write-movie win.rnm
+ratnes search grid.nes --start-movie start.rnm --start-frames 3 \
+    --buttons -,B,R,L,D,U \
+    --goal eq:0010:03 --goal eq:0011:00 --avoid eq:0012:01 \
+    --max-depth 6 --write-movie safe.rnm
+ratnes run grid.nes --movie safe.rnm --peek 0010,0011,0012
 ```
 
-- Layer 1 expands `-`, `R`, `L`, `B` from `x=05`. Because `B` does nothing, it
-  produces the exact same `Nes::key` as `-`, so layer 1 reports `duplicates 1`
-  and keeps only 3 states (`05`, `06`, `04`).
-- The winning movie `win.rnm` contains the 2 prefix frames followed by the
-  shortest winning move sequence, and can be verified with:
-  ```sh
-  ratnes run game.nes --movie win.rnm --peek 0010,0011
-  ```
+The first layer reports `states 3 expanded 6 duplicates 2 avoided 1`.
+The verdict is `found depth 4 moves D,R,R,U`. Replaying all seven frames
+yields `03`, `00`, `00`. Omitting the avoid rule yields `R,R` in two moves.
 
 ## What the first search shows
 
-Super Mario Bros., from the frame before the published run's first input, with the eight moves
-`-,R,RB,RA,RBA,A,B,L` and death avoided:
+The initial Super Mario Bros. experiment used 195 prefix frames of TASVideos
+#1715, ending at horizontal coordinate `$0028`. It searched the eight moves
+`-,R,RB,RA,RBA,A,B,L` with `--avoid eq:000E:0B` and goal `ge:006D+0086:0029`.
+These are its recorded layer sizes.
 
 | Depth | Distinct states | Growth |
 |---:|---:|---:|
@@ -181,12 +185,40 @@ Super Mario Bros., from the frame before the published run's first input, with t
 | 4 | 1,404 | 5.2 |
 | 5 | 6,217 | 4.4 |
 
-No sequence of fewer than 6 of these moves takes Mario one pixel to the right, and the published
-run also takes 6. Twelve pixels is out of reach: the layer after depth 5 passes 20,000 states.
-The builder expands about 200 states a second, which is the speed of the emulator: a state costs
-one frame.
+The new search reproduced these five layers. It found and replayed
+`R,R,R,RB,R,R` at depth six. The final layer was partial. The run expanded
+28,186 transitions in 283 seconds on the development build. Under the
+assumptions above, this rules out a one-pixel advance in fewer than six
+of these moves. Holding `RB` for six frames is another witness. The earlier
+search for a more distant target ran past the 20,000-state layer cap at
+depth six.
 
-Why do the layers grow? Comparing the keys of the states in a layer, part by part:
+To repeat with the private game fixtures available, after `tools/builder.sh dev` run
+
+```sh
+RATNES_TIMEOUT=600 tools/builder.sh run env RATNES=/work/build/ratnes-dev PYTHONPATH=tests python3 -B -m unittest -v games_search.SmbSearch.test_search_beats_or_matches_published_run
+```
+
+**The move alphabet matters even here.** The published movie also takes
+six frames to cross the pixel, but begins this segment with `RL`, outside
+the eight moves. A shorter test with the new search checks the three-byte
+coordinate `006D+0086+0400`, including the fractional part. A dot below
+separates whole pixels and 256ths, both in hex.
+
+| Inputs from the same root | After four frames | After six frames |
+|---|---|---|
+| Published `RL,RA,R,R,R,R` | `0028.A0` | `0029.60` |
+| Hold `RB` | `0028.80` | `0029.10` |
+| Hold `R` | `0028.60` | `0028.D0` |
+
+With goal `ge:006D+0086+0400:0028A0`, the eight-move search exhausted
+depth four, reproducing the first four layer sizes above. Allowing
+`--buttons RL,RA,R` found `RL,RA,RL,RL` at depth four. The written
+movie replayed to `0028.A0`. The equal whole-pixel times do not imply
+that the best fractional positions agree.
+
+The earlier experiment also counted how many keys would remain under
+several projections.
 
 | Distinct at depth | 2 | 3 |
 |---|---:|---:|
@@ -195,25 +227,21 @@ Why do the layers grow? Comparing the keys of the states in a layer, part by par
 | RAM, CPU, data bus and cartridge only | 47 | 269 |
 | RAM only | 47 | 267 |
 
-So the states differ in the game's own memory, not in the machine around it. The machine does
-add differences that a game never sees (the phase of the sound channels, how long ago each bit
-of the PPU's bus was driven, which of three cycles of the game's idle loop the NMI interrupts),
-and pressing B alone takes twenty frames to wash out. But removing all of that would merge 4
-states of 271. The game remembers what was pressed, where Mario is to a 256th of a pixel, how
-fast he moves and a handful of timers, and different input gives different values of those.
+Even retaining only RAM leaves 267 of 271 states distinct at depth three.
+Discarding the rest of the console would also need a proof that it cannot
+change future RAM observations. The counts alone say nothing about that.
 
-What follows from that:
+## Can the full game be searched exactly?
 
-- **Exact search is the sound baseline and will not reach the end of a level.** It answers
-  questions a few frames deep, exhaustively, and it is the reference that anything faster has
-  to agree with.
-- **A fastest run needs two bounds that meet.** An upper bound is a movie: however it was
-  found (by a person, by beam search, by guessing), replaying it proves that the time is
-  achievable. A lower bound is a claim about every input sequence, and for a whole level that
-  takes reasoning about the game rather than enumeration: an invariant such as a limit on
-  Mario's speed, proved to hold for every state the game can reach, bounds how soon any run can
-  arrive. That is the use of the formal semantics that this project is built for.
-- **Equal keys are not the only sound way to merge.** Two states can be merged when one can be
-  shown never to do worse than the other, or when they differ only in state that can be shown
-  not to reach the goal. Both are theorems about a game and neither exists yet.
+A short fixed-start search can certify a local bound given the console
+assumptions. This experiment gives little reason to expect full-state BFS
+to finish a level. The [two-port reduction](semantics-search.md) below the
+frame scale can remove irrelevant cycle inputs, but a single latch can still
+introduce 65,536 distinct pad pairs.
 
+For a global optimum, a replay supplies an upper bound. A lower bound needs
+coverage of every permitted start, wait and controller schedule. One route
+is a [checked certificate](optimality.md) covering sets of states, with
+exact search for small windows where the abstraction loses precision.
+Proving progress limits or dominance between states could reduce the work.
+Each reduction needs its own proof before it can exclude a faster run.

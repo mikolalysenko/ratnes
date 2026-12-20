@@ -4,8 +4,22 @@
 > nothing and removes no `UNPINNED` mark. Disagreements are leads; hardware test ROMs and hardware
 > documentation settle who is right.
 
-This document summarizes the multi-emulator sweep produced by `tools/compare/sweep/` on current
-`main` (post-`acc8`, AccuracyCoin 146 of 147). Raw traces are deleted immediately after each
+> **Partly stale.** When this sweep ran, Mesen 2.1.1 was choosing input devices from its game
+> database and from NES 2.0 headers whatever port types it was given, so a game that shipped
+> with a paddle or a four-player adapter was compared with different hardware attached. At
+> least two of the commercial leads below are that and nothing else (they vanish with
+> `--nes.autoConfigureInput=false`, which `tools/compare` now always passes).
+>
+> **Each of the eleven leads has since been taken down to its first different instruction**
+> in [compare-leads.md](compare-leads.md), against Mesen only. One was a defect here (the
+> MMC6 RAM enables, read as MMC3's; fixed since, with a synthetic test, and not yet re-run
+> against that trace). Two came from the input device Mesen attached, three from when a
+> reset or the first input was applied by the harness, and five move with the power-on
+> clock alignment, which no source fixes ([issue #14](https://github.com/mikolalysenko/ratnes/issues/14)).
+> Read the lead counts below as what the sweep printed, not as eleven defects.
+
+This document summarizes the multi-emulator sweep produced by `tools/compare/sweep/` on
+`main` as it was after `acc8` (AccuracyCoin 146 of 147). Raw traces are deleted immediately after each
 comparison; only compact per-run JSON summaries and 5-frame diff windows are retained under
 `~/.cache/ratnes/work/harness/sweep/`.
 
