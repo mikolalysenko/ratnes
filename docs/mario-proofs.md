@@ -1,7 +1,8 @@
 # Formal Statements About Super Mario Bros. & Proof Visualizations
 
 This note connects the formally verified emulator (`crates/*/specs/`, `crates/*/proofs/`)
-to the end goal stated in [properties.md](properties.md#where-this-is-going-and-the-gate-before-it):
+to the end goal stated in [properties.md](properties.md#where-this-is-going-and-the-gate-before-it)
+and the certificate-based reduction plan in [optimality.md](optimality.md):
 finding and proving the fastest possible completion of *Super Mario Bros.* (World, NROM, NTSC).
 
 Every statement below is tagged with its exact status:
@@ -56,7 +57,7 @@ Console RAM observables used by the game (verified against the 17,868-frame trac
 
 ### A. Already Proved on the Machine
 
-**Theorem 1 — Well-Defined Execution (`Proved`: all 7 crates, 523 functions, 0 `#[partial]`)**
+**Theorem 1 — Well-Defined Execution (`Proved`: all 7 crates, 527 functions, 0 `#[partial]`)**
 For every console state $s$, cartridge, and input sequence $\vec{u} \in \text{Input}^*$:
 
 $$\forall\, s : \text{Nes},\ \forall\, \vec{u} : \text{Input}^*,\quad \text{run}(s, \vec{u})\downarrow$$
@@ -99,9 +100,8 @@ invariants can quotient them away with zero soundness loss.
 - *Counters do not steer (`CountersDoNotSteer`):* host frame/cycle/master counters never
   affect the machine's next state or outputs.
 
-**Theorem 5 — Search Deduplication Exactness (`Proved`: `crates/search/proofs/TableFunctional.antt`)**
-`SeenTable::insert` compares full canonical byte keys on every hash hit; a MurmurHash3
-collision can never merge two distinct machine keys.
+**Theorem 5 — Search Deduplication & State-Codec Exactness (`Proved`: `crates/{search,apu,cart,cpu}/proofs/`)**
+`SeenTable::insert` compares full canonical byte keys on every hash hit (`crates/search/proofs/TableFunctional.antt`); a MurmurHash3 collision can never merge two distinct machine keys. The savestate codecs (`save`, `key`, `load`) of the APU (unconditional on every reachable state), cartridge, and CPU are proved to round-trip with injective keys.
 
 ---
 
@@ -160,14 +160,21 @@ $$\Delta f_{\text{stage}} \;\ge\; \Delta f_{\text{phys}} + \big((\phi_0 - \Delta
 
 *(In `8-4`, touching the axe sets `OperMode = 2` directly without waiting for the 21-frame bus.)*
 
-**Target 11 — Sound Dominance Preorder (`Target` — Collapsing Exponential Search)**
-A relation $s_1 \preceq s_2$ is *sound for optimality* if:
+**Target 11 — Lifted Machine `L` & Proved Certificate Checker (`Target`: [optimality.md](optimality.md))**
+Rather than hand-proving Mario's game logic directly in AnTT, [optimality.md](optimality.md)
+factors the full-game lower bound into two machine-checked reductions:
 
-$$s_1 \preceq s_2 \;\implies\; \forall\, \vec{u},\ \text{Victory}(\text{run}(s_1, \vec{u})) \implies \exists\, \vec{v},\ |\vec{v}| \le |\vec{u}| \;\wedge\; \text{Victory}(\text{run}(s_2, \vec{v}))$$
+- **Theorem R1 (Lifted machine `L`):** every Reset-free console run projects to an
+  instruction-level over-approximation `L` (CPU regs, 2 KiB RAM, immutable NROM, two PPU NMI
+  bits, controller shift registers; non-RAM/ROM/port reads are oracle) with one tick per frame.
+- **Theorem R3 (Certificate checker):** an untrusted search produces a finite set of abstract
+  states of `L` (known/interval/unknown RAM bytes) labelled with lower bounds `h`; a small
+  proved Rattle checker checks that `power_on` is covered with `h ≥ T`, every abstract
+  successor satisfies `h(a) ≤ h(a') + c`, victory states have `h = 0`, and `⊤` has `h = 0`.
 
-Pure BFS hits `>20,000` states at depth 6 because `267 / 271` states at depth 3 differ in
-SMB's own 2 KiB RAM ([search.md](search.md)). Proved dominance rules let a verified search
-prune strictly worse states without weakening the lower bound.
+Equivalently, any sound dominance preorder $s_1 \preceq s_2$ or invariant envelope (Targets 9–10)
+can be used by the untrusted search to keep the certificate compact without ever entering the
+trusted computing base.
 
 **Target 12 — Global Optimality of *Super Mario Bros.* (`Ultimate Goal`)**
 In AnTT-style notation over the completed console specification:
@@ -244,11 +251,11 @@ for interactive proof-guided search.
 ```mermaid
 flowchart BT
     subgraph Silicon["Layer 1 · Chip Totality & Specs (crates/)"]
-        T1["All 7 Crates Total\n523 fns · 0 #[partial] ✓"]
-        T2["APU Spec + 55/101 ObsEq ✓"]
-        T3["Cart Spec + NROM Immutable ✓"]
+        T1["All 7 Crates Total\n527 fns · 0 #[partial] ✓"]
+        T2["APU Spec + Codec + 55/101 ObsEq ✓"]
+        T3["Cart Spec + Codec + NROM Immutable ✓"]
         T4["Search SeenTable Exact ✓"]
-        T5["CPU Ops & Decode ✓\n(cycle-step in progress)"]
+        T5["CPU Ops, Decode & Codec ✓\n(cycle-step in progress)"]
         T6["PPU Total ✓\n(functional spec next)"]
     end
 
@@ -260,9 +267,9 @@ flowchart BT
 
     subgraph Game["Layer 3 · Super Mario Bros. Invariants & Search"]
         G1["+1px Local Lower Bound\n≥ 6f (ratnes search) ✓"]
-        G2["Physics Envelope Invariant\nvx ≤ +40 + Wall-Eject Split"]
-        G3["21-Frame Bus Quantization\n$077F mod 21"]
-        G4["Sound Dominance Merging\ns1 ⪯ s2 + ObsEq Quotient"]
+        G2["Theorem R1: Lifted Machine L\n(instruction-level over-approx)"]
+        G3["Abstract Certificate Search\n(speed, 21f bus, coarse states)"]
+        G4["Theorem R3: Proved Checker\n(h(a) ≤ h(a') + c in Rattle)"]
         U1["Upper Bound Witness\nTAS #1715: 17,826f (4:56.611) ✓"]
     end
 
@@ -272,8 +279,8 @@ flowchart BT
     C2 --> C3
     T4 & C3 --> G1
     T3 & C2 --> G2
-    C2 --> G3
-    T2 & C3 & G2 --> G4
-    G1 & G2 & G3 & G4 --> Star
+    G2 --> G3
+    G2 & G3 --> G4
+    G1 & G4 --> Star
     U1 --> Star
 ```
