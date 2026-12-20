@@ -16,7 +16,7 @@ automatically.
 | [specs/Text.antt](../crates/movie/specs/Text.antt) | Reusable ASCII byte constants, `split_once_byte`, `split_lines_spec`, `split_spaces_exact_spec`, decimal `decode_u64`/`u32`/`u8` (reusing `core`'s `Decimal.of_natural`), lowercase/case-insensitive hex, `"0"`/`"1"` booleans, and 8-character `RLDUTSBA` gamepad encoding |
 | [specs/Base64.antt](../crates/movie/specs/Base64.antt) | RFC 4648 Section 3.5 & 4 `encode_b64`, `decode_b64`, `decode_b64_char`, and `.rnm` `fraw` field wrappers `encode_b64_field`/`decode_b64_field` (with UTF-8 check) |
 | [specs/Input.antt](../crates/movie/specs/Input.antt) | `command_bits_spec`, `raw_ports_for_spec`, `empty_frame`, `frame_at`, `FrameInput`, `frame_input`, and `frame_presses` |
-| [specs/Rnm.antt](../crates/movie/specs/Rnm.antt) | Complete `.rnm` version 1 encoder (`encode_movie : Movie → List ℕ`), decoder (`decode_movie : List ℕ → Option Movie`), and validity predicate (`MovieValid : Movie → Type 0`) |
+| [specs/Rnm.antt](../crates/movie/specs/Rnm.antt) | Complete `.rnm` version 1 encoder (`encode_movie : Movie → List ℕ`), decoder (`decode_movie : List ℕ → Option Movie`), modular `RnmSeen = List (List ℕ)` / `decode_power_on_field` / `is_power_on_key` / `mk_rnm_seen`, and validity predicate (`MovieValid : Movie → Type 0`) |
 | [specs/Fm2.antt](../crates/movie/specs/Fm2.antt) | FCEUX FM2 export/import subset (`fm2_encode`, `fm2_decode`), lossy projection (`fm2_project`), and validity predicate (`Fm2Valid`) |
 | [specs/Lib.antt](../crates/movie/specs/Lib.antt) | Re-exports every definition into `specs.NAME` |
 
@@ -58,6 +58,7 @@ automatically.
 |---|---|---|
 | [proofs/Base64.antt](../crates/movie/proofs/Base64.antt) | `decode-encode-b64` | `(bs : List ℕ) → bytes_below 256 bs → decode_b64 (encode_b64 bs) ≡ Ok bs` |
 | [proofs/Base64.antt](../crates/movie/proofs/Base64.antt) | `decode-encode-b64-field` | `(bs : List ℕ) → bytes_below 256 bs → is_utf8 bs ≡ true → decode_b64_field (encode_b64_field bs) ≡ Some bs` |
+| [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `decode-power-on-step` | Self-contained round-trip for `encode_power_on` (isolated so adding a `PowerOn` field only adds one `decode-po-*-step` call) |
 | [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `decode-encode-movie` | `(m : Movie) → MovieValid m → decode_movie (encode_movie m) ≡ Some m` |
 | [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `parse-deterministic` | `decode_movie bs ≡ Some m1 → decode_movie bs ≡ Some m2 → m1 ≡ m2` |
 | [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `same-movie-same-replay` | Equal decoded `Movie`s yield identical `frame_input`, `frame_presses`, `events`, `header.power_on`, and `header.region` |
@@ -82,10 +83,12 @@ evaluating to empty input, matching `src/run.rt::frame_for`).
 - **Header**: `version < 2^32`, `emu_version` (if present) `< 2^32`,
   `rerecord_count < 2^64`, `rom_sha256` is 32 bytes (`< 256`), `rom_md5` is
   16 bytes (`< 256`), `power_on.alignment`/`ane_magic`/`lxa_magic`/fill byte
-  `< 256`, `length ports ≡ 2`, `Other(id)` device IDs `< 2^32`, text fields
-  (`rom_filename`, `savestate`, `comments`, `subtitles[i].text`, `extras[i].value`)
-  are valid UTF-8 without LF/CR/NUL, `guid` (if present) is non-empty and
-  clean, and `extras[i].key` is non-empty valid UTF-8 without space/LF/CR/NUL.
+  `< 256` (`power_on.unexpected_dmc_reload` is a boolean, default `true`,
+  omitted when `true` and written as `0` when `false`), `length ports ≡ 2`,
+  `Other(id)` device IDs `< 2^32`, text fields (`rom_filename`, `savestate`,
+  `comments`, `subtitles[i].text`, `extras[i].value`) are valid UTF-8 without
+  LF/CR/NUL, `guid` (if present) is non-empty and clean, and `extras[i].key`
+  is non-empty valid UTF-8 without space/LF/CR/NUL.
 - **Raw ports**: `raw_ports` indices are strictly increasing, each `< length frames`,
   and each port string is valid UTF-8 bytes `< 256`.
 - **Frames**: each frame has 2 pad bytes `< 256`, `extra_commands < 256` with
@@ -102,18 +105,96 @@ import:
 
 - **Lost**:
   1. `header.rom_sha256` → `None`
-  2. `header.power_on` (`ram`, `alignment`, `ane_magic`, `lxa_magic`) →
-     `default_power_on` (`Fill(0)`, alignment `0`, `ane_magic = 0xEE`,
-     `lxa_magic = 0xFF`)
+  2. `header.power_on` (`ram`, `alignment`, `ane_magic`, `lxa_magic`,
+     `unexpected_dmc_reload`) → `default_power_on` (`Fill(0)`, alignment `0`,
+     `ane_magic = 0xEE`, `lxa_magic = 0xFF`, `unexpected_dmc_reload = true`)
   3. `events` (`Vec<CycleEvent>`) → `[]`
   4. `header.ports` when `header.fourscore == true` →
      `[PortDevice::Gamepad, PortDevice::None]` (because FM2 omits `port0` and
      `port1` lines when `fourscore 1` is written)
 - **Preserved** (for `Fm2Valid m`, which additionally requires `version == 3`,
-  no `|`/`\n`/`\r`/`\0` in raw port strings, no `extras` key colliding with a
-  known FM2 header key or starting with tab/`|`, and `raw_ports` present iff
-  `Fm2NeedsRaw h` holds): every other header field, every frame's `pads`,
-  `reset`, `power`, `extra_commands`, and every raw port frame.
+  `PortDevice::Other(id)` with `5 ≤ id < 2^32`, `ExpansionDevice::Other(id)`
+  with `1 ≤ id < 2^32`, no `|`/`\n`/`\r`/`\0` in raw port strings, no `extras`
+  key colliding with a known FM2 header key or starting with tab/`|`, and
+  `raw_ports` present iff `Fm2NeedsRaw h` holds — with each raw port field
+  compatible with `fm2_decode_port` when `fourscore == false`: `Gamepad`
+  decodes to `Some 0`, `None` is empty, and expansion `None` has empty
+  `port2`): every other header field, every frame's `pads`, `reset`, `power`,
+  `extra_commands`, and every raw port frame.
+
+## State of the proofs
+
+Updated after every hosted `tools/prove.sh codec-movie` run.
+
+### Accepted by hosted job (snapshot `cc423b2c`, **proved**, 0 errors)
+
+Every goal of `//crates/movie:movie` and all downstream targets proved at
+snapshot `cc423b2c3c94918fb0ccab7b1a175d872ec5c72b` (exit code 0, 0 axioms,
+0 `#[partial]`):
+
+- **Specs** (`crates/movie/specs/`): `Text.antt`, `Base64.antt`, `Input.antt`,
+  `Rnm.antt`, `Fm2.antt`, `Lib.antt`.
+- **Source contracts** (`crates/movie/src/`): `lib.rt`, `time.rt`, `md5.rt`,
+  `sha256.rt`, `base64.rt`, `fm2.rt`, `rnm.rt`.
+- **Proof modules** (`crates/movie/proofs/`): `Time.antt`, `Text.antt`,
+  `Base64.antt`, `Helpers.antt`, `Invariants.antt`, `Lib.antt`, `Rnm.antt`,
+  `Fm2.antt`.
+- **Key theorems**: `decode-encode-b64`, `decode-encode-b64-field`,
+  `decode-power-on-step`, `encode-header-reassoc`, `decode-encode-header-p1`,
+  `decode-encode-header-p2`, `decode-encode-header`, `decode-encode-frames`,
+  `decode-encode-events`, `decode-encode-movie`, `parse-deterministic`,
+  `same-movie-same-replay`, `fm2-decode-encode-header`,
+  `fm2-decode-lead-frame`, `fm2_decode_encode_frames`, `fm2-decode-encode`.
+
+### Failing (0)
+
+None.
+
+### Mutation check (snapshot `26fa0efb`, **rejected** as expected)
+
+- **Mutation**: commented out the `power-on.unexpected-dmc-reload` write block
+  in `crates/movie/src/rnm.rt` (`write_power_on`, lines 308–313).
+- **Result**: `tools/prove.sh codec-movie` exited 1 (`//crates/movie:movie`
+  failed at `crates/movie/proofs/Lib.antt:487:38`:
+  `known.if-lxa_magic-ne255` has no field `out` because the final field write
+  was removed from `write_power_on`'s postcondition proof).
+- **Restored**: `crates/movie/src/rnm.rt` restored to its proved contents and
+  checked with `git diff crates/movie/src/rnm.rt`.
+
+### Final run (snapshot `6dbe60b2`, **proved and tested**)
+
+`tools/prove.sh --test codec-movie` exited 0 (8m53s):
+
+`proved and tested: every goal and every test of try/codec-movie at 6dbe60b2ce084090b0faf71676618569aa91075d`
+
+## Adding a `PowerOn` field (cost for issue #14)
+
+`RnmSeen` is a list of seen key byte strings (`List (List ℕ)`) and power-on
+header decoding is factored into `decode_power_on_field` and `is_power_on_key`
+so that adding a new optional `PowerOn` field (for example, PPU dot at reset or
+APU parity at power-on) is a local change and does not touch sibling header
+branches in `specs/Rnm.antt` or `proofs/Rnm.antt`:
+
+1. **`crates/movie/src/lib.rt` & `rnm.rt`**: add the field to `PowerOn`,
+   `PowerOn::default`, `Seen`, `Seen::new`, `write_power_on`, and one
+   `else if` branch in `parse_header_line`.
+2. **`crates/movie/specs/Rnm.antt`**: add the default constant and field to
+   `default_power_on`, one line to `encode_power_on`, one branch to
+   `decode_power_on_field`, one disjunct to `is_power_on_key`, and one
+   parameter/`seen_cons` line to `mk_rnm_seen`.
+3. **`crates/movie/proofs/Invariants.antt`**: pass the new `now.seen.<field>`
+   argument to `mk_rnm_seen` in `rnm-parse.loop-idx`.
+4. **`crates/movie/proofs/Lib.antt`**: extend the `seen_has_eq_field` and
+   `rnm_mk_seen_equiv_at` tuples by one entry, pass the new field to
+   `mk_rnm_seen` call sites, and add one `inl w` branch in
+   `rnm-parse_header_line-returns-clause-sem` (and one `false` conjunct in
+   `rnm_header_line_fallthrough`).
+5. **`crates/movie/proofs/Rnm.antt`**: add one `decode-po-*-step` call in
+   `decode-power-on-step` (and one `seen_has ... ≡ false` parameter), plus the
+   field's `not_po` line in `decode-encode-header`.
+6. **`crates/movie/proofs/Fm2.antt`**: no proof change is needed for the
+   projection because `fm2_project_header` resets `power_on` to
+   `default_power_on` directly.
 
 ## Justified source changes
 
