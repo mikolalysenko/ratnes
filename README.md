@@ -39,7 +39,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `330` commits (`217,853` total lines: `37,786` Rattle `.rt`, `122,897` AnTT specs & proofs, `40,698` Python tests & comparison harness, `16,472` docs):
+Built across `333` commits (`218,018` total lines: `37,803` Rattle `.rt`, `122,897` AnTT specs & proofs, `40,793` Python tests & comparison harness, `16,525` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -48,11 +48,11 @@ Built across `330` commits (`217,853` total lines: `37,786` Rattle `.rt`, `122,8
 | `crates/cpu` | 5,424 | 16,617 | 12,759 | 89 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**, **`CPU7/8` clock fn**, `monitor.rt`, core ranges |
 | `crates/exact` | 1,409 | 1,029 | 3,272 | 79 (`0`) | Verified BFS search, edge-replaying checker, prefix inspect, and **`Direct.Answer` (no CPU premise)** ([semantics-search.md](docs/semantics-search.md)) |
 | `crates/lift` | 7,934 | 3,578 | 38,827 | 283 (`0`) | **Theorem `R1` discharged (`R1Console.lower`/`.exact`, no `Chips` premise)** + **Theorem `R3` Round 5** (`verify_certificate_claim`, **CI accepted `155f`**; [semantics-r1.md](docs/semantics-r1.md), [semantics-lift.md](docs/semantics-lift.md)) |
-| `crates/nes` | 2,108 | 5,881 | 2,267 | 80 (`0`) | **`NES9` devices/power-on**, clock, DMA (`513/514`), ports & bus; `cycle_sem`, `exec_sem`, `watch::frame`; `66` exported theorems |
+| `crates/nes` | 2,117 | 5,881 | 2,267 | 80 (`0`) | **`NES9` devices/power-on**, clock, DMA (`513/514`), ports & bus; `cycle_sem`, `exec_sem`, `watch::frame`; `66` exported theorems |
 | `crates/search` | 723 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,840 | 2,292 | 10,228 | 98 (`0`) | Total parsers (`.rnm`, FM2), **both formats' round trips proved**, SHA-256/MD5, reduced rational clock |
-| `crates/ppu` | 2,968 | 7,646 | 7,771 | 90 (`0`) | **63/63** machine fns specified + **20** theorem groups (VBlank/NMI/warmup + all-board ROM invariance; [semantics-ppu.md](docs/semantics-ppu.md)); `state.rt` codec total |
-| **Total (`crates/`)** | **28,763** | **42,707** | **80,187** | **987 (`0`)** | `+ 6,385` host `src/*.rt`, `2,638` `tools/*.rt`, `3` tool proof lines *(+ `33.6k` untrusted C measurement/attack tools in `tools/lift/`)* |
+| `crates/ppu` | 2,976 | 7,646 | 7,771 | 90 (`0`) | **63/63** machine fns specified + **20** theorem groups (VBlank/NMI/warmup + all-board ROM invariance; [semantics-ppu.md](docs/semantics-ppu.md)); `state.rt` codec total |
+| **Total (`crates/`)** | **28,780** | **42,707** | **80,187** | **987 (`0`)** | `+ 6,385` host `src/*.rt`, `2,638` `tools/*.rt`, `3` tool proof lines *(+ `33.6k` untrusted C measurement/attack tools in `tools/lift/`)* |
 
 ## Live Gameplay & Proof Debug Overlays
 
