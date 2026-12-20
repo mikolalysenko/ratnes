@@ -15,6 +15,7 @@ import zlib
 from harness import ines, need, ratnes
 import host_screen
 import screen_pictures
+import audio_checks
 
 
 # Matches 2C02G_wiki.pal entry $12 (0x4B30FF) from src/png.rt.
@@ -1755,6 +1756,7 @@ class ScreenList(unittest.TestCase):
     def test_screen_file_accounts_for_every_unjudged_rom(self):
         onscreen = {rel for rel, _ in host_screen.load_expected()}
         pictures = {rel for rel, _, _ in screen_pictures.load_expected()}
+        audio = {rel for rel, _, _ in audio_checks.load_expected()}
         screen_path = host_screen.SCREEN_LIST_PATH
         with open(screen_path, encoding="utf-8") as source:
             lines = [raw.rstrip("\n") for raw in source if raw.strip()]
@@ -1765,15 +1767,15 @@ class ScreenList(unittest.TestCase):
             with self.subTest(rom=rel):
                 self.assertNotIn(rel, seen, f"{rel}: duplicate entry in screen.txt")
                 seen.add(rel)
-                if rel in onscreen or rel in pictures:
-                    self.assertFalse(sep, f"{rel}: judged in onscreen.txt or pictures.txt, so it needs no reason here")
+                if rel in onscreen or rel in pictures or rel in audio:
+                    self.assertFalse(sep, f"{rel}: judged in onscreen.txt, pictures.txt, or audio.txt, so it needs no reason here")
                 else:
                     self.assertTrue(
                         sep and comment.startswith("# ") and len(comment) > 2,
                         f"{rel}: unjudged ROM in screen.txt must have a '\\t# reason' comment",
                     )
-        for rel in sorted(onscreen | pictures):
-            self.assertIn(rel, seen, f"{rel}: judged from its screen, so screen.txt must list it")
+        for rel in sorted(onscreen | pictures | audio):
+            self.assertIn(rel, seen, f"{rel}: judged from its screen or audio, so screen.txt must list it")
 
 
 HOLY_MAPPEREL_EXPECTED = os.path.join(
