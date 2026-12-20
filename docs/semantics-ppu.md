@@ -869,6 +869,43 @@ lemma proving that `ppu_tick`, `reg_read`, and `reg_write` preserve `c.rom.prg` 
 `c.rom`) would be cheap to add beside `ppu_*_keeps_board` (even simpler, since no `Board.Mmc3`
 case split is needed).
 
+### Added in `sem-ppu7`
+
+Exported from [crates/ppu/specs/Facts.antt](../crates/ppu/specs/Facts.antt) and re-exported in
+[crates/ppu/specs/Lib.antt](../crates/ppu/specs/Lib.antt) with no source-file changes:
+
+- Warm-up flag facts (Item 0, outside-import checked from `crates/nes/proofs/Theorems.antt` at
+  `2f408d109511ee10d20fa430a51519e592d9095b`, gate snapshot
+  `a43c73dbfe0906946428f5cb519c4dd079822ab0`):
+  ```antt
+  tick_warming_only_if_was :
+    (p : Ppu) (c : Cart) (v : Video) →
+    (ppu_tick p c v).0.warming_up ≡ true →
+    p.warming_up ≡ true
+
+  reg_read_keeps_warming :
+    (p : Ppu) (reg : ℕ) (c : Cart) →
+    (reg_read p reg c).0.warming_up ≡ p.warming_up
+
+  reg_write_keeps_warming :
+    (p : Ppu) (reg byte : ℕ) (c : Cart) →
+    (reg_write p reg byte c).0.warming_up ≡ p.warming_up
+  ```
+- Cartridge ROM preservation (Item 1):
+  ```antt
+  ppu_tick_keeps_rom :
+    (p : Ppu) (c : Cart) (v : Video) →
+    (ppu_tick p c v).1.rom ≡ c.rom
+
+  reg_read_keeps_rom :
+    (p : Ppu) (reg : ℕ) (c : Cart) →
+    (reg_read p reg c).1.rom ≡ c.rom
+
+  reg_write_keeps_rom :
+    (p : Ppu) (reg byte : ℕ) (c : Cart) →
+    (reg_write p reg byte c).1.rom ≡ c.rom
+  ```
+
 ## `PpuNmiSemantics` critique and replacement proposal
 
 `PpuNmiSemantics` (`crates/ppu/specs/Theorems.antt`) is exported unchanged as
