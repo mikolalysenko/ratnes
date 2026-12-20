@@ -39,9 +39,106 @@ jobs:
         with:
           path: ${{ runner.temp }}/rattle-cache
           key: rattle-3237c1496-f33002fb-linux-v1
+      # The CPU depends only on std. Tie reusable results to its exact
+      # tree (paths and contents), build settings, pinned tools and OS.
+      - name: Identify CPU proof inputs
+        id: cpu_input
+        working-directory: ratnes
+        shell: bash
+        run: |
+          inputs=$(git ls-tree HEAD -- .bazelversion .bazelrc BUILD.bazel MODULE.bazel MODULE.bazel.lock crates/cpu tools/rattle-source.sh tools/preview-toolchain.sh | sha256sum)
+          echo "key=trial-ratnes-cpu-ubuntu2404-x64-v2-${inputs%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cpu
+        with:
+          path: ${{ runner.temp }}/cpu-cache
+          key: ${{ steps.cpu_input.outputs.key }}
+          lookup-only: false
+      # Bazel can fetch earlier outputs lazily. Keep one disk_cache for all
+      # targets. Trial only. Save on a miss and restore on a hit.
+      - name: Stage the CPU cache delta
+        if: github.ref == 'refs/heads/try/cachecpu'
+        working-directory: ratnes
+        env:
+          SEED: ${{ steps.cpu.outputs.cache-hit != 'true' }}
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import os, shutil, subprocess
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          cache, delta = root / "rattle-cache", root / "cpu-cache"
+
+          def files(folder):
+              return {p.relative_to(folder) for p in folder.rglob("*")
+                      if not p.is_symlink() and p.is_file()}
+
+          def copy(source, target, entries):
+              added = 0
+              for key in entries:
+                  path = target / key
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  try:
+                      dest = path.open("xb")
+                  except FileExistsError:
+                      continue
+                  with dest, (source / key).open("rb") as src:
+                      shutil.copyfileobj(src, dest)
+                  added += 1
+              print("CPU cache entries added", added, "of", len(entries), flush=True)
+
+          seed = os.environ["SEED"] == "true"
+          if seed:
+              before = files(cache)
+          else:
+              copy(delta, cache, files(delta))
+          subprocess.run(["bazel", "build", "--jobs=2", f"--disk_cache={cache}", "//crates/cpu"], check=True)
+          if seed:
+              copy(cache, delta, files(cache) - before)
+          PY
       - name: Verify and optimize ratnes
         working-directory: ratnes
-        run: bazel build --jobs=2 --keep_going --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratnes //crates/lift //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck //tools/statecheck //tools/liftcheck
+        run: |
+          cache="$RUNNER_TEMP/rattle-cache"
+          bazel build --profile="$RUNNER_TEMP/trace.json.gz" --jobs=2 --keep_going --disk_cache="$cache" //:ratnes //crates/lift //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck //tools/statecheck //tools/liftcheck
+          cd "$RUNNER_TEMP"
+          python3 -B - <<'PY'
+          # Print aggregate timings only. Omit paths, command lines and process environment.
+          import collections
+          import gzip
+          import json
+          import re
+
+          buckets = collections.defaultdict(list)
+          phases = collections.defaultdict(list)
+          modes = collections.defaultdict(list)
+          seen = set()
+          def summarize(key, values, n):
+              for label, ds in sorted(values.items(), key=lambda kv: sum(kv[1]), reverse=True)[:n]:
+                  print(key, label, "count", len(ds), "total", round(sum(ds), 2), "max", round(max(ds), 2))
+
+          with gzip.open("trace.json.gz", "rt", encoding="utf-8") as fp:
+              events = json.load(fp)["traceEvents"]
+          for e in events:
+              if "dur" not in e:
+                  continue
+              cat = e.get("cat", "other")
+              if re.fullmatch(r"[a-zA-Z0-9_ .:-]{1,52}", cat):
+                  modes[cat].append(e["dur"] / 1e6)
+              name = e.get("name", "")
+              step = re.search(r"(Checking the [A-Za-z-]+ of|Building|Compiling|Linking) ((?:@+rattle[+~.a-zA-Z0-9_-]*)?//[A-Za-z0-9_./:-]+)", name)
+              if re.fullmatch(r"[a-zA-Z0-9_ .:-]{1,60}", name):
+                  phases[name].append(e["dur"] / 1e6)
+              if step:
+                  key = (e.get("ts"), e["dur"], step[0])
+                  if key not in seen:
+                      seen.add(key)
+                      buckets[step[0]].append(e["dur"] / 1e6)
+          print("Profile wall times in seconds, inclusive, intervals may overlap")
+          summarize("category", modes, 26)
+          summarize("phase", phases, 15)
+          summarize("action", buckets, 25)
+          PY
       # A proof/NAME branch is a proof attempt (tools/prove.sh): it stops after
       # the step above. Behaviour is tested when the work reaches main.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -81,3 +178,9 @@ jobs:
           name: ratnes-checked
           path: ratnes/ratnes-linux-x86_64.tar.gz
           retention-days: 7
+      # Trial. Save only after the whole suite passes.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/try/cachecpu' && steps.cpu.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/cpu-cache
+          key: ${{ steps.cpu_input.outputs.key }}
