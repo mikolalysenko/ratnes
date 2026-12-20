@@ -14,7 +14,7 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
     [--region ntsc|pal|dendy] [--board-revision NAME] \
     --buttons SET[,SET...] --goal COND [--goal COND ...] [--avoid COND ...] \
     --max-depth D [--max-states N] \
-    [--beam N --score ADDR[+ADDR...] [--score-min]] [--hold K] \
+    [--beam N --score ADDR[+ADDR...] [--score-min]] [--hold K] [--hint SET[,SET...]] \
     [--write-movie OUT.rnm]
 ```
 
@@ -33,6 +33,7 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 | `--beam N` | Enable heuristic beam search: after each layer is built and deduplicated, keep only the `N` states with the best score and drop the rest. Requires `--score`; `N` must be `>= 1`. Without `--beam`, the exhaustive mode is unchanged. |
 | `--score ADDR[+ADDR...]` | Score expression for `--beam`: 1 to 8 hexadecimal console RAM addresses (`0000`–`07FF`), combined **most significant byte first** as an unsigned `u64`. Larger is better unless `--score-min` is given. Required with `--beam` and refused without it. |
 | `--score-min` | With `--beam --score`, prefer smaller scores instead of larger ones. Refused without `--beam`. |
+| `--hint SET[,SET...]` | Try the proposed final step first at its depth. Requires one-frame exact search. See [trying a proposed route](#trying-a-proposed-route). |
 | `--hold K` | Hold each move for `K` consecutive frames (default `1`, works in both exhaustive and beam modes; `K` must be `>= 1`). Goal and avoid conditions are checked after every frame of the `K`; reaching a goal part-way counts with the frames actually used. |
 | `--write-movie OUT.rnm` | Write the prefix and all winning frames with the effective region. Replay with `ratnes run ROM --movie OUT.rnm`. Repeat the same `--board-revision` and any `--region` needed to override a conflicting ROM header. |
 
@@ -69,9 +70,18 @@ Example: `ge:0010+0011:0050` holds when `(ram[0x0010] << 8) | ram[0x0011] >= 0x0
 
 ## How the search checks its answer
 
-For `--hold 1` without `--beam`, `src/search.rt` passes the starting console
-and a query to [`exact::solve`](../crates/exact/src/lib.rt). The cartridge
-is part of that console.
+For `--hold 1` without `--beam`, the CLI prints which inputs
+the proof starts from. With zero-filled CPU RAM, no explicit board
+override and no cycle events it uses
+[`exact::from_image`](../crates/exact/src/image.rt). That call
+parses the image, selects the supplied region, powers on the console,
+replays the supplied movie commands and searches the resulting state.
+A power command in the prefix restores that same console.
+
+In other configurations the host supplies the configured console
+to [`prefix::inspect`](../crates/exact/src/prefix.rt). Both paths use
+[`exact::solve`](../crates/exact/src/lib.rt) at the end of the
+prefix. The cartridge is part of the console.
 
 1. Test the root. Avoid takes precedence over goal, here and at every later
    frame boundary. An avoided root rules out every path. An admissible goal
@@ -123,12 +133,36 @@ edges, including losing moves. Read the clock line with the verdict.
   on those calls separately.
 
 [The prefix proof](semantics-search.md#from-a-movie-prefix-to-the-root)
-uses that same clock and starts from the configured boot state, decoded
-commands and frame count supplied by the host. No correctness assumption
+uses that same clock. **Boot checked from image bytes** means the
+[image proof](semantics-search.md#from-image-bytes-to-a-search-verdict)
+also fixes the boot state from the image and settings. The host chooses
+the region, settings, decoded commands, count and query in either case.
+No correctness assumption
 about the whole-console codec or the search table is needed.
 A bad producer can still prevent a verdict. A checked negative result concerns
 this one start, move alphabet and set of avoid rules. Correct movie loading
 and hardware fidelity are separate obligations.
+
+### Trying a proposed route
+
+For one-frame exact search, `--hint R,R` proposes two Right presses.
+The hint is a sequence of moves from `--buttons`. Each pad byte must be
+allowed. The flag cannot be combined with beam search or a longer hold.
+
+Suppose the proposal has length `k`. The search still expands all
+shorter layers, including every edge into depth `k - 1`. A shorter win
+wins immediately. At depth `k`, it follows the stored edges for the first
+`k - 1` inputs, then tries one speculative frame from the corresponding
+state. This probe contributes no evidence and is excluded from the
+`expanded` column. On a miss the search continues in the usual order.
+
+On a hit the search expands that parent first, recording its ordinary
+columns through the first winning move. Its path can differ from the
+hint when two prefixes reach the same state or several moves win at
+once. The checker still requires complete coverage at every shorter
+depth, verifies the winning path against the allowed moves and replays
+every stored edge. A bad proposal cannot change the rules or supply
+a missing edge. The state cap and all replay checks still apply.
 
 ### Beam and longer holds
 

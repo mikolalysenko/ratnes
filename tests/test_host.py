@@ -1450,6 +1450,38 @@ class PictureMatrix(unittest.TestCase):
                 got = res["outcome"]
                 self.assertEqual(got, want, f"{rel}: expected {want!r}, got {got!r}")
 
+    def test_nmi_sync_pal_finding(self):
+        # nmi_sync/readme.txt & demo_pal.s: reference sprite lines at y=119 (x=82)
+        # and y=123 (x=84) bound the allowed left edge of the monochrome line at
+        # y=121 (farthest left x=82, farthest right x=84). On --region pal, ratnes
+        # draws y=121 at x=83 on even frames (120, 122) and x=81 on odd frames
+        # (121, 123) — 1 pixel left of the upper reference line.
+        # Pinned here because tests/screen_pictures.py does not yet accept
+        # extra CLI args (--region pal) or define check_nmi_sync_pal.
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        if only and not any("nmi_sync/demo_pal.nes".startswith(part) for part in only):
+            self.skipTest("excluded by RATNES_BLARGG_ONLY")
+        path = need(self, "nes-test-roms", "nmi_sync", "demo_pal.nes")
+        with tempfile.TemporaryDirectory() as td:
+            pattern = os.path.join(td, "f_%d.png")
+            done = ratnes(
+                "run", path, "--region", "pal", "--frames", 123,
+                "--png", pattern, "--png-every", 1,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            got = {}
+            for fr in (120, 121, 122, 123):
+                with open(os.path.join(td, f"f_{fr}.png"), "rb") as source:
+                    w, _h, rows = screen_pictures.decode_png(source.read())
+                top_xs = [x for x in range(w) if rows[119][x] != screen_pictures.BLACK]
+                mid_xs = [x for x in range(w) if rows[121][x] != screen_pictures.BLACK]
+                bot_xs = [x for x in range(w) if rows[123][x] != screen_pictures.BLACK]
+                self.assertTrue(top_xs and mid_xs and bot_xs, f"frame {fr} missing expected lines")
+                self.assertEqual(top_xs[0], 82, f"frame {fr} y=119 reference edge")
+                self.assertEqual(bot_xs[0], 84, f"frame {fr} y=123 reference edge")
+                got[fr] = mid_xs[0]
+            self.assertEqual(got, {120: 83, 121: 81, 122: 83, 123: 81})
+
 
 class ScreenList(unittest.TestCase):
     def test_screen_file_accounts_for_every_unjudged_rom(self):

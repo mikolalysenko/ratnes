@@ -87,7 +87,7 @@ def observed_search(tmp_dir):
     shutil.copytree(Path(ROOT) / "src", host)
     file = host / "search.rt"
     code = file.read_text(encoding="utf-8")
-    start = "    if opts.beam.is_none() && opts.hold == 1 {"
+    start = "    for s in &report.layers {"
     candidate = "let path_moves = tree.path(goal_node);"
     if code.count(start) != 1 or code.count(candidate) != 1:
         raise AssertionError("search root or held-path handoff moved")
@@ -986,7 +986,9 @@ class SearchTests(unittest.TestCase):
         self.assertIn("cannot affect the next core state or vblank timing", stdout)
         self.assertIn("bound assumes every CPU step", stdout)
         self.assertIn("agrees with the same CPU clock function on its data and lines", stdout)
-        self.assertIn("host supplies the boot state, movie commands and prefix length", stdout)
+        self.assertIn("Boot checked from image bytes, selected region and zero-fill settings.", stdout)
+        self.assertIn("The host supplies the movie commands and prefix length.", stdout)
+        self.assertNotIn("host supplies the boot state", stdout)
         self.assertIn("Prefix replay and the search must agree on the same CPU clock", stdout)
         self.assertIn("Rules: --goal eq:0010:03 --goal eq:0011:00", stdout)
         self.assertNotIn("beam search", stdout.lower())
@@ -1077,6 +1079,8 @@ class SearchTests(unittest.TestCase):
                                         "--write-movie", out)
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
                 self.assertIn(b"--board-revision mmc6", result.stdout)
+                self.assertIn(b"host supplies the boot state, movie commands and prefix length", result.stdout)
+                self.assertNotIn(b"Boot checked from image", result.stdout)
                 self.assertEqual(count_rnm_frames(out), max(1, prefix))
                 replay = ["run", rom, "--movie", out, "--peek", "0010"]
                 hit = harness.ratnes(*replay, "--board-revision", "mmc6")
@@ -1111,13 +1115,29 @@ class SearchTests(unittest.TestCase):
             idle = "f . ........ ........\n"
             both = "f . R....... .......A\n"
             # Compare all bytes, including counters and the polled flag.
-            for commands, count in [(idle * 3 + both + "f p ........ .......A\n" + idle * 2, 7),
-                                    (idle * 3 + both, 7), (idle * 3 + "f r ........ R.......\n", 5),
-                                    (idle * 3 + both * 2, 3)]:
-                with self.subTest(frames=count, commands=commands):
-                    movie.write_text(header + commands, encoding="utf-8")
+            movies = [(idle * 3 + both + "f p ........ .......A\n" + idle * 2, 7),
+                      (idle * 3 + both, 7), (idle * 3 + "f r ........ R.......\n", 5),
+                      (idle * 3 + both * 2, 3)]
+            # Exercise the old host boot and the checked image call with
+            # the same commands. Also change the region before power-on.
+            cases = [(fill, "ntsc", commands, count)
+                     for fill in ("fill:05", "fill:00") for commands, count in movies]
+            cases += [("fill:00", "pal", idle * 2 + both, 4),
+                      ("fill:00", "dendy", movies[0][0], 7),
+                      ("fill:00", "ntsc", both, 0),
+                      ("stripes", "ntsc", both, 0)]
+            for fill, region, commands, count in cases:
+                with self.subTest(ram=fill, region=region, frames=count, commands=commands):
+                    settings = header.replace("fill:05", fill).replace("ntsc", region)
+                    movie.write_text(settings + commands, encoding="utf-8")
                     state = folder / "run.bin"
-                    run = harness.ratnes("run", self.rom, "--movie", movie, "--frames", count,
+                    reference = movie
+                    if count == 0:
+                        # run --frames 0 plays to EOF. Search must stop at boot
+                        # even when the supplied movie still has commands.
+                        reference = folder / "empty.rnm"
+                        reference.write_text(settings, encoding="utf-8")
+                    run = harness.ratnes("run", self.rom, "--movie", reference, "--frames", count,
                                          "--save-state", state)
                     self.assertEqual(run.returncode, 0, run.stderr)
                     result = subprocess.run(
@@ -1126,6 +1146,8 @@ class SearchTests(unittest.TestCase):
                          "--goal", "ge:0010:00"],
                         cwd=tmp, capture_output=True, timeout=60)
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    self.assertEqual(b"Boot checked from image" in result.stdout, fill == "fill:00")
+                    self.assertEqual(b"host supplies the boot state" in result.stdout, fill != "fill:00")
                     root = folder / "root.bin"
                     self.assertEqual(root.read_bytes(), state.read_bytes())
                     root.unlink()
@@ -1254,6 +1276,68 @@ class SearchTests(unittest.TestCase):
                 self.assertIn(expected, proc.stdout)
                 self.assertNotIn(b"no verdict", proc.stderr)
 
+    def test_hint_keeps_all_shorter_layers(self):
+        common = ("search", self.rom, "--start-movie", self.start_movie,
+                  "--buttons", "-,B,R,L,D,U", "--goal", "eq:0010:03", "--goal", "eq:0011:00")
+        def search(*args, depth=2, status=0):
+            p = harness.ratnes(*common, "--max-depth", depth, *args)
+            self.assertEqual(p.returncode, status, p.stdout + p.stderr)
+            if status in (0, 1):
+                self.assertIn(b"CPU clock checked on the prefix and every replayed edge.", p.stdout)
+            return p.stdout
+
+        blind = search()
+        guided = search("--hint", "R,R")
+        self.assertIn(b"found depth 2 moves R,R", guided)
+        self.assertIn(b"Every sequence of the given moves shorter than depth 2 was tried", guided)
+        def layers(out):
+            return [line for line in out.splitlines() if line.startswith(b"depth ")]
+        self.assertEqual(layers(blind)[:1], layers(guided)[:1])
+        self.assertEqual(len(layers(guided)), 2)
+        self.assertIn(b"expanded 6 ", layers(guided)[0])
+        self.assertIn(b"expanded 3 ", layers(guided)[1])
+        a = int(re.search(rb"expanded (\d+)", layers(blind)[1])[1])
+        self.assertGreater(a, 3)
+        # One actual pad may have multiple spellings. A losing hint,
+        # premature end or overlong proposal cannot replace the search.
+        self.assertEqual(search("--hint", "RR,R"), guided)
+        baseline = search(depth=3)
+        for hint in ("R", "R,-", "-,R", "R,R,R"):
+            with self.subTest(hint=hint):
+                self.assertEqual(search("--hint", hint, depth=3), baseline)
+        self.assertEqual(search("--hint", "R,R", depth=1, status=1), search(depth=1, status=1))
+        # A cap on an earlier depth still prevents a minimum claim.
+        limited = search("--hint", "R,R", "--max-states", 1, status=2)
+        self.assertIn(b"stopped at depth 1", limited)
+        self.assertNotIn(b"found depth", limited)
+        # The hinted path goes through a forbidden intermediate state.
+        safe = ("--avoid", "eq:0012:01")
+        self.assertEqual(search(*safe, "--hint", "R,R", depth=2, status=1),
+                         search(*safe, depth=2, status=1))
+        # Two distinct routes can merge. Every earlier edge is checked
+        # before the last hinted parent is used.
+        out = os.path.join(self.tmp.name, "guided.rnm")
+        answer = search(*safe, "--hint", "D,R,R,U", "--write-movie", out, depth=5)
+        self.assertIn(b"found depth 4 moves D,R,R,U", answer)
+        self.assertEqual(layers(answer)[:-1], layers(search(*safe, depth=5))[:-1])
+        replay = harness.ratnes("run", self.rom, "--movie", out, "--peek", "0010,0011,0012")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        for value in (b"0010=03", b"0011=00", b"0012=00"):
+            self.assertIn(value, replay.stdout)
+
+    def test_hint_rejects_alphabet_and_mode_changes(self):
+        common = ("search", self.rom, "--start-movie", self.start_movie,
+                  "--buttons", "-,R", "--goal", "eq:0010:03", "--max-depth", 3)
+        for flags in [("--hint", "D"), ("--hint", "RB"), ("--hint", "R,R", "--hint", "R"),
+                      ("--hint", "R", "--hold", 2), ("--hint", "R", "--beam", 2, "--score", "0010"),
+                      ("--hint", ""), ("--hint", "R,"), ("--hint", "X")]:
+            with self.subTest(flags=flags):
+                proc = harness.ratnes(*common, *flags)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(b"found depth", proc.stdout)
+                self.assertNotIn(b"none within", proc.stdout)
+                self.assertNotIn(b"CPU clock checked", proc.stdout)
+
     def test_exact_cap_counts_distinct_states(self):
         proc = harness.ratnes(
             "search", self.rom, "--start-movie", self.start_movie,
@@ -1286,18 +1370,29 @@ class SearchTests(unittest.TestCase):
                 with self.subTest(safe=safe, target=target):
                     candidates = [word for word, (pos, _) in words.items() if pos == target
                                   and (not safe or all(words[word[:i]][1] == 0 for i in range(len(word) + 1)))]
-                    proc = harness.ratnes(
+                    args = (
                         "search", self.rom, "--start-movie", self.start_movie,
                         "--buttons", ",".join(inputs), "--max-depth", 2,
                         "--goal", f"ge:0010+0011:{target:X}", "--goal", f"le:0010+0011:{target:X}",
                         *(["--avoid", "ne:0012:00"] if safe else []),
                     )
+                    proc = harness.ratnes(*args)
+                    # Choose a different candidate where the shortest
+                    # path is tied, and a bad route for negative cases.
+                    proposal = candidates[-1] if candidates and candidates[-1] else ("R", "R")
+                    guided = harness.ratnes(*args, "--hint", ",".join(proposal))
+                    self.assertEqual(guided.returncode, proc.returncode, guided.stdout + guided.stderr)
                     if not candidates:
+                        self.assertIn(b"none within depth 2\n", guided.stdout)
                         self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
                         self.assertIn(b"none within depth 2\n", proc.stdout)
                     else:
                         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
                         best = candidates[0]
+                        allowed = [word for word in candidates if len(word) == len(best)]
+                        answers = [b"found depth %d moves%s\n" % (
+                            len(word), (" " + ",".join(word) if word else "").encode()) for word in allowed]
+                        self.assertTrue(any(answer in guided.stdout for answer in answers), guided.stdout)
                         moves = " " + ",".join(best) if best else ""
                         self.assertIn(f"found depth {len(best)} moves{moves}\n".encode(), proc.stdout)
 

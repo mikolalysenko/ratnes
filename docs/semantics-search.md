@@ -163,6 +163,27 @@ lookup, a frame call using the restored representative and actual pad,
 and a checked destination. The loop invariant keeps those facts true
 after a row's buffer has been released.
 
+### Optional proposal
+
+`guided` and `image::guided` take a sequence of untrusted pad
+bytes in addition to the query. Their postconditions are the same
+as for `solve` and `from_image`. The proposal does not occur in
+`Checked`, `Executed`, `Answer` or `Session`. It can direct the
+producer to record a particular final row first, after the normal
+construction of all earlier rows. The last transition is still
+recorded in its own column. The speculative frame that led to this
+choice is never used by the checker.
+
+For a reported win with `k` moves the checker needs a walk to a
+hit and complete rows at depths strictly below `k - 1`. That
+covers every sequence shorter than `k`. Other parents at depth
+`k - 1` may have no columns. The verifier reads them, releases
+their representatives and checks the complete recorded graph
+exactly as in blind search. Changing the order of discovery in
+an *earlier* layer could invalidate the verifier's slot numbering,
+so a failed probe changes no graph or slot and falls back to the
+ordinary order.
+
 ## From executed frames to the console model
 
 [`ConsoleSound`](../crates/exact/specs/Interface.antt) quantifies over
@@ -289,10 +310,12 @@ the prefix and `Answer` for **every** possible endpoint of that prefix.
 A missing execution therefore cannot make the lower bound true by
 default. Goal and avoid tests start at the endpoint.
 
-Image and movie parsing, header and board selection, construction of
-`boot`, translation to commands, the count, the query and the host call
-sites remain outside this theorem. So does serialization of the output
-movie. The [CLI tests](../tests/test_search.py) compare saved states
+`Start.answer` takes the constructed boot as input. The
+[image entry point](#from-image-bytes-to-a-search-verdict) below
+also covers image parsing and construction of `boot`. Movie parsing,
+region selection, translation to commands, the count, the query, the
+host call sites and output movie serialization are external inputs
+or operations in both cases. The [CLI tests](../tests/test_search.py) compare saved states
 against `ratnes run` on short movies including power, Reset, truncation
 and neutral padding. They also replay a witness on an ambiguous mapper 4
 image where the result depends on `--board-revision`.
@@ -360,6 +383,38 @@ and all such executions reach the same console state.
 The two `direct` clauses use the same flags as `verified`. They do
 not broaden the suffix alphabet, relax avoidance, or supply a
 bound after a state limit.
+
+### From image bytes to a search verdict
+
+[`from_image`](../crates/exact/src/image.rt) takes image bytes, a
+region, zero-fill power settings, a list of decoded prefix commands,
+a count and a query. It returns the prefix state, the prefix receipts
+and the search report together. On success, its
+[`Session` contract](../crates/exact/specs/Image.antt) binds the
+constructor, prefix, graph, replay and final RAM clauses to the same
+intermediate state. A rejected image, board or memory setting supplies
+no result.
+
+* `Source` applies `parse_rom` to those bytes, changes just the
+  region in the header and uses both success clauses of
+  `Nes::power_on`. [`Launch.unique`](../crates/nes/specs/Launch.antt)
+  gives a unique console, including board memory and counters.
+* `joined` uses a passing clock monitor on the prefix and on the
+  recorded edges. For **every** constructor result there is a forced
+  prefix replay, from any output buffers. Every competing replay
+  under the public frame contract reaches that exact root. The
+  search answer holds at every such endpoint.
+* A found path is shortest under the query. An exhausted result
+  excludes admitted paths through the requested depth. Limits and
+  failures still give no bound. The goal and avoid checks start
+  only **after** the fixed prefix.
+
+The CLI uses this path when CPU RAM starts at zero, the movie has no
+cycle events and no board override is requested. A nonzero fill,
+stripes, explicit revision or a file with cycle events takes the
+host-boot path. An event inside the selected prefix is still refused.
+The image theorem does not interpret filenames or movie syntax and
+does not decide which region the caller should use.
 
 ## Controller timing
 
