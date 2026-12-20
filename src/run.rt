@@ -72,6 +72,8 @@ pub struct Options {
     pub save_state: Option<String>,
     /// Write the state's key at the end of the run: its identity for search.
     pub save_key: Option<String>,
+    /// Load at start and write at exit the cartridge's battery-backed RAM (.sav).
+    pub save_ram: Option<String>,
     /// Write a sorted coverage report of exercised hardware behaviours.
     pub coverage: Option<String>,
     /// Override console region (`ntsc`, `pal`, or `dendy`).
@@ -79,6 +81,8 @@ pub struct Options {
     /// Override MMC3-family board revision when the ROM header has no NES 2.0
     /// submapper (`sharp-b`, `alt`, or `mmc6`; default `sharp-b`).
     pub board_revision: Option<String>,
+    /// Override power-on palette RAM preset (`zero` or `blargg-nes`; default `zero`).
+    pub power_on_palette: Option<String>,
 }
 
 impl Options {
@@ -106,9 +110,11 @@ impl Options {
             split_files: Vec::new(),
             save_state: None,
             save_key: None,
+            save_ram: None,
             coverage: None,
             region: None,
             board_revision: None,
+            power_on_palette: None,
         }
     }
 }
@@ -234,6 +240,10 @@ pub fn run(options: &Options) -> ExitCode {
         Ok(rev) => rev,
         Err(()) => return ExitCode::FAILURE,
     };
+    let palette_override = match parse_power_on_palette(options.power_on_palette.as_deref()) {
+        Ok(p) => p,
+        Err(()) => return ExitCode::FAILURE,
+    };
     let movie_region = match &loaded_movie {
         Some(m) => Some(m.header.region),
         None => None,
@@ -257,6 +267,16 @@ pub fn run(options: &Options) -> ExitCode {
         }
     };
     apply_board_revision(&mut nes, revision_override);
+    apply_power_on_palette(&mut nes, palette_override);
+    if let Some(ref path) = options.save_ram {
+        if options.blargg {
+            crate::say("ratnes: --save-ram cannot be used with --blargg\n");
+            return ExitCode::FAILURE;
+        }
+        if load_save_ram(path, &mut nes).is_err() {
+            return ExitCode::FAILURE;
+        }
+    }
 
     let mut out = Output::new();
     out.want_audio = options.wav.is_some();
@@ -270,6 +290,7 @@ pub fn run(options: &Options) -> ExitCode {
         power_on,
         effective_region,
         revision_override,
+        palette_override,
         loaded_movie.as_ref(),
         options,
         split_specs,
@@ -379,6 +400,27 @@ pub(crate) fn apply_board_revision(nes: &mut Nes, revision_override: Option<Mmc3
     }
     if let Some(rev) = revision_override {
         nes.cart.set_mmc3_revision(rev);
+    }
+}
+
+pub(crate) fn parse_power_on_palette(name: Option<&str>) -> Result<Option<u8>, ()> {
+    match name {
+        None => Ok(None),
+        Some("zero") => Ok(Some(0)),
+        Some("blargg-nes") => Ok(Some(1)),
+        Some(other) => {
+            crate::say(&format!(
+                "ratnes: unknown --power-on-palette '{}' (expected zero or blargg-nes)\n",
+                other
+            ));
+            Err(())
+        }
+    }
+}
+
+pub(crate) fn apply_power_on_palette(nes: &mut Nes, palette_override: Option<u8>) {
+    if let Some(id) = palette_override {
+        let _ = nes.ppu.set_power_on_palette_by_id(id);
     }
 }
 
@@ -623,13 +665,14 @@ fn apply_cycle_events(
     power_on: PowerOn,
     region: Region,
     revision_override: Option<Mmc3Revision>,
+    palette_override: Option<u8>,
     state: &mut RunState,
     options: &Options,
 ) -> bool {
     while *event_idx < events.len() && events[*event_idx].cycle == state.total_cycles {
         let ev = events[*event_idx];
         if ev.power {
-            if !power_cycle(nes, out, image, power_on, region, revision_override, options.wav.is_some()) {
+            if !power_cycle(nes, out, image, power_on, region, revision_override, palette_override, options.wav.is_some(), options.save_ram.is_some()) {
                 return false;
             }
             state.held_at_fetch = false;
@@ -756,6 +799,7 @@ fn run_normal(
     power_on: PowerOn,
     region: Region,
     revision_override: Option<Mmc3Revision>,
+    palette_override: Option<u8>,
     loaded_movie: Option<&Movie>,
     options: &Options,
     split_specs: Vec<crate::events::SplitSpec>,
@@ -799,7 +843,7 @@ fn run_normal(
             pending_power = false;
             if !pure_event_movie {
                 if state.completed_frames > 0 && cur_frame.power {
-                    if !power_cycle(nes, out, image, power_on, region, revision_override, options.wav.is_some()) {
+                    if !power_cycle(nes, out, image, power_on, region, revision_override, palette_override, options.wav.is_some(), options.save_ram.is_some()) {
                         return ExitCode::FAILURE;
                     }
                     state.held_at_fetch = false;
@@ -823,7 +867,7 @@ fn run_normal(
                 continue;
             }
         }
-        if !apply_cycle_events(events, &mut event_idx, &mut active_input, &mut pending_power, nes, out, image, power_on, region, revision_override, &mut state, options) {
+        if !apply_cycle_events(events, &mut event_idx, &mut active_input, &mut pending_power, nes, out, image, power_on, region, revision_override, palette_override, &mut state, options) {
             return ExitCode::FAILURE;
         }
         let prev_frame = nes.frames();
@@ -895,6 +939,110 @@ fn step_one_cycle(
     true
 }
 
+pub(crate) fn nvram_lengths(nes: &Nes) -> (usize, usize) {
+    let h = &nes.cart.rom.header;
+    let prg_len = if h.prg_nvram < nes.cart.prg_ram.len() {
+        h.prg_nvram
+    } else {
+        nes.cart.prg_ram.len()
+    };
+    let chr_len = if h.chr_nvram < nes.cart.chr_ram.len() {
+        h.chr_nvram
+    } else {
+        nes.cart.chr_ram.len()
+    };
+    (prg_len, chr_len)
+}
+
+pub(crate) fn snapshot_nvram(nes: &Nes) -> (Vec<u8>, Vec<u8>) {
+    let (prg_len, chr_len) = nvram_lengths(nes);
+    let mut prg: Vec<u8> = Vec::with_capacity(prg_len);
+    let mut i = 0;
+    while i < prg_len {
+        prg.push(nes.cart.prg_ram[i]);
+        i += 1;
+    }
+    let mut chr: Vec<u8> = Vec::with_capacity(chr_len);
+    let mut j = 0;
+    while j < chr_len {
+        chr.push(nes.cart.chr_ram[j]);
+        j += 1;
+    }
+    (prg, chr)
+}
+
+pub(crate) fn restore_nvram(nes: &mut Nes, prg: &[u8], chr: &[u8]) {
+    let mut i = 0;
+    while i < prg.len() && i < nes.cart.prg_ram.len() {
+        nes.cart.prg_ram[i] = prg[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < chr.len() && j < nes.cart.chr_ram.len() {
+        nes.cart.chr_ram[j] = chr[j];
+        j += 1;
+    }
+}
+
+/// Loads battery-backed PRG/CHR NVRAM from `path` (if it exists) into `nes`.
+/// https://www.nesdev.org/wiki/INES
+/// https://www.nesdev.org/wiki/NES_2.0#PRG-RAM_Area
+pub(crate) fn load_save_ram(path: &str, nes: &mut Nes) -> Result<(), ()> {
+    let (prg_len, chr_len) = nvram_lengths(nes);
+    let expected = prg_len.saturating_add(chr_len);
+    if expected == 0 {
+        crate::say("ratnes: ROM has no battery-backed RAM\n");
+        return Err(());
+    }
+    match std::fs::exists(path) {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(_) => {
+            crate::say(&format!("ratnes: cannot access save RAM file '{}'\n", path));
+            return Err(());
+        }
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say(&format!("ratnes: cannot read save RAM file '{}'\n", path));
+            return Err(());
+        }
+    };
+    if bytes.len() != expected {
+        crate::say(&format!(
+            "ratnes: save RAM file '{}' has length {} (expected {})\n",
+            path,
+            bytes.len(),
+            expected,
+        ));
+        return Err(());
+    }
+    restore_nvram(nes, &bytes[..prg_len], &bytes[prg_len..]);
+    Ok(())
+}
+
+/// Writes battery-backed PRG/CHR NVRAM from `nes` to `path`.
+pub(crate) fn write_save_ram(path: &str, nes: &Nes) -> bool {
+    let (prg_len, chr_len) = nvram_lengths(nes);
+    let mut bytes: Vec<u8> = Vec::with_capacity(prg_len.saturating_add(chr_len));
+    let mut i = 0;
+    while i < prg_len {
+        bytes.push(nes.cart.prg_ram[i]);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < chr_len {
+        bytes.push(nes.cart.chr_ram[j]);
+        j += 1;
+    }
+    if std::fs::write(path, bytes).is_err() {
+        crate::say(&format!("ratnes: cannot write save RAM file '{}'\n", path));
+        return false;
+    }
+    true
+}
+
 fn power_cycle(
     nes: &mut Nes,
     out: &mut Output,
@@ -902,8 +1050,15 @@ fn power_cycle(
     power_on: PowerOn,
     region: Region,
     revision_override: Option<Mmc3Revision>,
+    palette_override: Option<u8>,
     want_audio: bool,
+    keep_nvram: bool,
 ) -> bool {
+    let (saved_prg, saved_chr) = if keep_nvram {
+        snapshot_nvram(nes)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut rom = match cart::parse(image) {
         Ok(r) => r,
         Err(_) => {
@@ -920,6 +1075,10 @@ fn power_cycle(
         }
     };
     apply_board_revision(nes, revision_override);
+    apply_power_on_palette(nes, palette_override);
+    if keep_nvram {
+        restore_nvram(nes, &saved_prg, &saved_chr);
+    }
     *out = Output::new();
     out.want_audio = want_audio;
     true
@@ -1033,6 +1192,11 @@ fn write_state_files(options: &Options, nes: &Nes) -> bool {
         nes.key(&mut bytes);
         if std::fs::write(path, bytes).is_err() {
             crate::say("ratnes: cannot write key file\n");
+            return false;
+        }
+    }
+    if let Some(ref path) = options.save_ram {
+        if !write_save_ram(path, nes) {
             return false;
         }
     }

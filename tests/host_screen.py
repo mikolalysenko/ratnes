@@ -78,6 +78,9 @@ ROM_FRAMES = {
 ROM_ARGS = {
     # Tests Sharp MMC3A / NEC MMC3 ("alt") zero-reload IRQ behaviour.
     "mmc3_irq_tests/5.MMC3_rev_A.nes": ("--board-revision", "alt"),
+    # Checks power-on palette RAM against values measured on blargg's NTSC NES
+    # (unique to that console; see docs/nondeterminism.md).
+    "blargg_ppu_tests_2005.09.15b/power_up_palette.nes": ("--power-on-palette", "blargg-nes"),
     # PAL APU timing tests carry untagged iNES 1.0 headers.
     "pal_apu_tests/01.len_ctr.nes": ("--region", "pal"),
     "pal_apu_tests/02.len_table.nes": ("--region", "pal"),
