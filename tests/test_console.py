@@ -78,9 +78,14 @@ class ConsoleDmaTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         rows = _parse_trace(done.stdout)
         by_pc = {row["pc"]: row["cyc"] for row in rows}
-        # Subtract the 4 cycles of STA $4014 itself.
-        dma_a = (by_pc[0x8005] - by_pc[0x8002]) - 4
-        dma_b = (by_pc[0x800B] - by_pc[0x8008]) - 4
+        # The trace has one line per instruction, at the cycle its opcode
+        # fetch was first attempted. The DMA holds the fetch of the NOP that
+        # follows each STA $4014, so it shows as extra cycles between that
+        # NOP and the instruction after it: subtract the NOP's own 2.
+        self.assertEqual(by_pc[0x8005] - by_pc[0x8002], 4)
+        self.assertEqual(by_pc[0x800B] - by_pc[0x8008], 4)
+        dma_a = (by_pc[0x8006] - by_pc[0x8005]) - 2
+        dma_b = (by_pc[0x800C] - by_pc[0x800B]) - 2
         self.assertEqual(sorted([dma_a, dma_b]), [513, 514])
 
     def test_oam_dma_transfers_all_256_bytes(self):

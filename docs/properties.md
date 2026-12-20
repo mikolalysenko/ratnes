@@ -59,7 +59,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 69 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 93 | 0 |
 | `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 81 | 0 |
-| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 70 | 0 |
+| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 74 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 30 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
@@ -72,7 +72,7 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 
 | Crate | Specified and proved | Not yet |
 |---|---|---|
-| `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding | That every reachable state is inside the ranges the loader accepts |
+| `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding; the loader's ranges as invariants of every reachable state | |
 | `crates/cart` | Every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers; `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | `Cart::new` (which board a header selects); the codec theorems assume each RAM is under 2^32 bytes |
 | `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
 | `crates/nes` | The clock (divider table, dots per CPU cycle, the access instants), the controller ports, the DMA unit (all 18 methods), and the memory map for RAM, open bus, the cartridge, the APU's registers, the ports and `$4014` ([semantics-nes.md](semantics-nes.md)) | `cycle` as a whole: it needs the CPU's cycle model and the PPU's specification first; the PPU's registers are a parameter of the memory map |
@@ -106,7 +106,7 @@ Some other functional facts are proved as well:
 | `Nes::run_frame` | It returns: its loop's measure is the distance to the next vertical blank |
 | `Nes::cycle`, `Nes::run_frame` | The cartridge's ROM bytes are unchanged: a game cannot rewrite itself |
 | The memory map | A write below `$2000` changes the one byte of RAM at the address modulo 2048, and the bus latch, and no other byte of RAM; a read there returns that byte ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
-| The codecs of the APU and the cartridge | Decoding what `save` wrote gives back the same state; two states with equal keys are equal, for a cartridge given the same ROM ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt), [`crates/cart/proofs/StateCodec.antt`](../crates/cart/proofs/StateCodec.antt)). Both assume the state is inside the ranges the loader accepts |
+| The codecs of the APU and the cartridge | Decoding what `save` wrote gives back the same state; two states with equal keys are equal, for a cartridge given the same ROM ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt), [`crates/cart/proofs/StateCodec.antt`](../crates/cart/proofs/StateCodec.antt)). For the APU this holds of every state the program can reach, with no hypothesis; for the cartridge it assumes each RAM is under 2^32 bytes |
 | The clock | NTSC and Dendy run exactly three PPU dots per CPU cycle in steady state, PAL sixteen every five cycles; the power-on alignment shifts every dot by a constant ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
 | The controller ports | The buttons reach the machine only through reads of `$4016` and `$4017`: every other read and every write gives the same result whatever is held |
 | OAM DMA | With no DMC DMA in the way, it takes 513 or 514 cycles and copies the 256 bytes of the page written to `$4014`, in order |
