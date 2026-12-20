@@ -2,13 +2,14 @@
 
 [`R1.antt`](../crates/lift/specs/R1.antt) is the composition interface
 for [R1](optimality.md). The target is the NTSC console, one particular
-NROM PRG, zero initial CPU RAM, a clear power-on vblank flag and
-any two standard US NES pad bytes on **every** CPU cycle. Reset must
-stay released. The initial PPU flags and the behaviour of the two
-ports are part of this choice. A console starting with vblank already
-set and a Famicom with expansion inputs both require separate proofs. The certificate starts once at
-`l_power_on prg`. The console proof must cover each admitted power-on
-choice. The PRG RAM allocated by the loader is fine.
+NROM PRG, zero initial CPU RAM and any two standard US NES pad
+bytes on **every** CPU cycle. Reset must stay released. Both initial
+PPU status flags, all 2,048 nametable bytes, all 256 sprite bytes
+and all 32 palette bytes can vary independently.
+A Famicom with expansion inputs would need a different port proof.
+The certificate starts once at `l_power_on prg`. The console proof
+must cover each admitted power-on choice. The PRG RAM allocated by
+the loader is fine.
 
 **Status.** The hosted prover checked the cycle induction in
 [`R1Step.r1`](../crates/lift/proofs/R1Step.antt) and the transfer through
@@ -596,8 +597,9 @@ the rank. Repeated stalls cannot each start a new 1,694-cycle wait.
 [`R1Age`](../crates/lift/proofs/R1Age.antt) maintains a quantitative
 invariant when an NMI is owed. There must be at least three dots per
 unit of outstanding DMA rank and 72,000 more dots before the next
-tick, or 66,000 more if service has been selected. A tick or a high
-vblank flag refreshes the bound using the beam position. With neither,
+tick, or 66,000 more if service has been selected. A tick or a vblank
+flag exposed to interrupts refreshes the bound using the beam position.
+With neither,
 [`R1AgePoll`](../crates/lift/proofs/R1AgePoll.antt) needs a local CPU
 fact. If an ordinary instruction starts and ends with an edge owed,
 it must advance from no selection to selection. Idle cycles preserve
@@ -672,6 +674,55 @@ RAM. Alignment and both unstable instruction constants can be any
 byte. [`R1Loader`](../crates/lift/proofs/R1Loader.antt) uses the
 actual cartridge constructor. The configured CPU equality covers the
 sequencer and latches as well as the processor status flags.
+
+### Varying the initial PPU state
+
+The lower bound quantifies over all four choices of the initial
+vblank and sprite-overflow bits. Independently, any byte values
+can be present in the 2 KiB of internal nametable RAM (CIRAM), the
+256 bytes of primary sprite memory (OAM) and the 32 bytes of palette
+memory. The power-on copies of OAM and the palette match the initial
+contents. The bound holds even with a full byte per palette entry.
+[`R1Power.choose`](../crates/lift/proofs/R1Power.antt) makes these
+choices on top of any allowed launch. It preserves the zero fill of
+**CPU** RAM. The two bus bytes and initial CPU/APU parity were already
+free. [`R1Choices.span`](../crates/lift/proofs/R1Choices.antt) puts the
+winning movie and all these alternatives on the same parsed cartridge.
+It identifies one concrete launch for the replay, with the constructor's
+clear flags and zeroed memories. Every winning alternative must
+cost at least as many frames as the certificate requires.
+
+A program can finish its first wait on `$2002` a frame earlier with
+the flag set. Two runs from different initial flags need not agree
+on any input schedule. L already allows an arbitrary byte at a PPU
+register read, including `$2002`, `$2004` and `$2007`. The subtle case is the
+NMI edge that might be created by writing `$2000` while vblank is high.
+
+[`R1InitialFlag.signal`](../crates/lift/proofs/R1InitialFlag.antt)
+tracks which high vblank flags L must cover. During
+[PPU warm-up](https://www.nesdev.org/wiki/PPU_power_up_state),
+before the tick at line 241 dot 1, a disabled interrupt source
+cannot be enabled by writing `$2000`. Only in that case can a high
+flag be omitted from this part of the simulation. The CPU continues
+to read the actual PPU. A high NMI output always requires the exposed
+flag. Neither a register operation nor a dot without a tick can
+introduce it. In particular [`tick_warming_before_vblank`](../crates/ppu/specs/Facts.antt)
+covers even the last dot of every earlier scanline. If the raw
+flag is still high at the tick, L can now account for it. This
+argument survives counter wrap and does not fix the exact end of
+warm-up on hardware.
+
+[The launch test](../tests/test_nes.py) reads both status flags
+twice before the first tick, then reads the first nametable byte
+through the buffered data port. It also checks OAM and the six
+palette bits during forced blanking. Both parities, all four flag
+settings and two choices for each of the three memories give
+64 launches. [The timing test](../tests/test_timing.py)
+checks the first 242 scanlines, including the transition into
+vblank and a control run with warm-up disabled. These are tests
+of the emulator. The theorem relies on its register and tick
+contracts. It leaves other PPU fields, including the read buffer,
+beam position and warm-up options, at their constructor values.
 
 ## What still has to hold on the console
 
