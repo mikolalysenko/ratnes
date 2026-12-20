@@ -1,0 +1,207 @@
+-- Per-region frame geometry, scrolling address updates, and dot advancement.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+-- - https://www.nesdev.org/wiki/PPU_scrolling
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.cart.types use Dendy, Ntsc, Pal, Region
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, bit_xor, cond, eqb, false, leb, ltb, not, true, ◌&&◌
+
+-- Scanlines per frame by television region.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+abbrev pub lines_for : Region → ℕ
+lines_for Ntsc = 262
+lines_for Pal = 312
+lines_for Dendy = 312
+
+-- Dots (PPU cycles) per scanline on all regions.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+abbrev pub dots_per_line : ℕ
+dots_per_line = 341
+
+-- Scanline where vertical blank starts on dot 1.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Vertical_Blank
+abbrev pub vblank_start_line : ℕ
+vblank_start_line = 241
+
+-- Linear dot index of `(241, 1)` within a frame: `241 * 341 + 1 = 82182`.
+abbrev pub vblank_start_pos : ℕ
+vblank_start_pos = 82182
+
+-- Total dots in a non-skipped frame for `region`.
+-- NTSC: 262 * 341 = 89342; PAL/Dendy: 312 * 341 = 106392.
+abbrev pub frame_dots : Region → ℕ
+frame_dots r = lines_for r * 341
+
+-- Number of `Ppu::tick` calls from `(line, dot)` until the call at `(241, 1)`
+-- that increments `Ppu::vblanks`. At `(241, 1)` this is `0`; that call raises
+-- `vblanks` by 1 (mod 2^64) and moves to `(241, 2)` where the count is
+-- `frame_dots r - 1`. On NTSC odd-frame skip `(261, 339) -> (0, 0)` it drops by 2.
+abbrev pub dots_to_vblank : Region → ℕ → ℕ → ℕ
+dots_to_vblank r line dot =
+  cond (leb (line * 341 + dot) 82182)
+    (82182 - (line * 341 + dot))
+    (frame_dots r - (line * 341 + dot) + 82182)
+
+-- Frame geometry record for each television region.
+-- NTSC is pinned; PAL and Dendy match the NESdev wiki clock tables (UNPINNED).
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+abbrev pub region_timing : Region → RegionTiming
+region_timing Ntsc = record {
+  dots_per_line = 341;
+  visible_lines = 240;
+  post_render_line = 240;
+  vblank_start_line = 241;
+  vblank_end_line = 260;
+  pre_render_line = 261;
+  lines_per_frame = 262;
+  odd_frame_skip = true;
+  vblank_suppress_enabled = true;
+}
+region_timing Pal = record {
+  dots_per_line = 341;
+  visible_lines = 240;
+  post_render_line = 240;
+  vblank_start_line = 241;
+  vblank_end_line = 310;
+  pre_render_line = 311;
+  lines_per_frame = 312;
+  odd_frame_skip = false;
+  vblank_suppress_enabled = false;
+}
+region_timing Dendy = record {
+  dots_per_line = 341;
+  visible_lines = 240;
+  post_render_line = 240;
+  vblank_start_line = 241;
+  vblank_end_line = 310;
+  pre_render_line = 311;
+  lines_per_frame = 312;
+  odd_frame_skip = false;
+  vblank_suppress_enabled = false;
+}
+
+-- 15-bit mask constants used in loopy register updates:
+--   !0x001F (u16) = 65504     !0x041F (u16) = 64480
+--   !0x7000 (u16) = 36863     !0x03E0 (u16) = 64543
+--   !0x7BE0 (u16) = 33823
+
+-- Increments coarse X in `v` (bits 0..4), wrapping 31 -> 0 and flipping
+-- horizontal nametable bit 10.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Coarse_X_increment
+abbrev pub increment_x_v : ℕ → ℕ
+increment_x_v v =
+  cond (eqb (bit_and v 31) 31)
+    (bit_xor (bit_and v 65504) 1024)
+    (bit_and ((v + 1) % 65536) 32767)
+
+abbrev pub increment_x : Ppu → Ppu
+increment_x ppu = record ppu { v = increment_x_v ppu.v }
+
+-- Increments fine Y (bits 12..14) in `v`, carrying into coarse Y (bits 5..9).
+-- When coarse Y is 29 it wraps to 0 and flips vertical nametable bit 11;
+-- when coarse Y is 31 it wraps to 0 without flipping bit 11.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Y_increment
+abbrev pub increment_y_v : ℕ → ℕ
+increment_y_v v =
+  cond (not (eqb (bit_and v 28672) 28672))
+    (bit_and ((v + 4096) % 65536) 32767)
+    (let cleared = bit_and v 36863 in
+     let y = bit_and cleared 992 / 32 in
+     let y2 = cond (eqb y 29) 0 (cond (eqb y 31) 0 ((y + 1) % 65536)) in
+     let nt = cond (eqb y 29) (bit_xor cleared 2048) cleared in
+     bit_or (bit_and nt 64543) ((y2 * 32) % 65536))
+
+abbrev pub increment_y : Ppu → Ppu
+increment_y ppu = record ppu { v = increment_y_v ppu.v }
+
+-- Copies horizontal scroll bits (coarse X and horizontal nametable, mask $041F)
+-- from `t` to `v`.
+-- https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+abbrev pub copy_horizontal : Ppu → Ppu
+copy_horizontal ppu =
+  record ppu { v = bit_or (bit_and ppu.v 64480) (bit_and ppu.t 1055) }
+
+-- Copies vertical scroll bits (fine Y, coarse Y, vertical nametable, mask $7BE0)
+-- from `t` to `v`.
+-- https://www.nesdev.org/wiki/PPU_scrolling#During_dots_280_to_304_of_the_pre-render_scanline
+abbrev pub copy_vertical : Ppu → Ppu
+copy_vertical ppu =
+  record ppu { v = bit_or (bit_and ppu.v 33823) (bit_and ppu.t 31712) }
+
+-- Predicate: whether the NTSC odd-frame skip from (pre_render, 339) directly
+-- to (0, 0) fires on this dot.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+abbrev pub skip_last_dot : RegionTiming → Ppu → Bool
+skip_last_dot t ppu =
+  t.odd_frame_skip
+    && ppu.odd_frame
+    && eqb ppu.scanline t.pre_render_line
+    && eqb ppu.dot (t.dots_per_line - 2)
+    && ppu.odd_skip_latched
+
+-- Pure successor of `(scanline, dot, odd_frame)` for one dot.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+abbrev pub next_pos : Region → ℕ → ℕ → Bool → Bool → (ℕ × ℕ × Bool)
+next_pos r line dot odd skip_latched =
+  let t = region_timing r in
+  let do_skip =
+    t.odd_frame_skip
+      && odd
+      && eqb line t.pre_render_line
+      && eqb dot (t.dots_per_line - 2)
+      && skip_latched in
+  cond do_skip
+    (0, 0, not odd)
+    (let nd = (dot + 1) % 65536 in
+     cond (leb t.dots_per_line nd)
+       (let nl = (line + 1) % 65536 in
+        cond (leb t.lines_per_frame nl)
+          (0, 0, not odd)
+          (nl, 0, odd))
+       (line, nd, odd))
+
+-- Frame wrap update: resets `(scanline, dot)` to `(0, 0)`, increments `frame`
+-- and `video.frames`, toggles `odd_frame`, clears `odd_skip_latched` and
+-- `warming_up`.
+abbrev pub finish_frame_ppu : Ppu → Ppu
+finish_frame_ppu ppu = record ppu {
+  scanline = 0;
+  dot = 0;
+  frame = (ppu.frame + 1) % 18446744073709551616;
+  odd_frame = not ppu.odd_frame;
+  odd_skip_latched = false;
+  warming_up = false;
+}
+
+abbrev pub finish_frame_video : Video → Video
+finish_frame_video vid = record vid {
+  frames = (vid.frames + 1) % 4294967296;
+}
+
+-- Advances `(scanline, dot)` and frame latches after running the current dot.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+abbrev pub advance_dot_ppu : Ppu → RegionTiming → Ppu
+advance_dot_ppu ppu t =
+  cond (skip_last_dot t ppu)
+    (finish_frame_ppu ppu)
+    (let nd = (ppu.dot + 1) % 65536 in
+     cond (leb t.dots_per_line nd)
+       (let nl = (ppu.scanline + 1) % 65536 in
+        cond (leb t.lines_per_frame nl)
+          (finish_frame_ppu ppu)
+          (record ppu { dot = 0; scanline = nl }))
+       (record ppu { dot = nd }))
+
+abbrev pub advance_dot_video : Ppu → RegionTiming → Video → Video
+advance_dot_video ppu t vid =
+  cond (skip_last_dot t ppu)
+    (finish_frame_video vid)
+    (let nd = (ppu.dot + 1) % 65536 in
+     cond (leb t.dots_per_line nd)
+       (let nl = (ppu.scanline + 1) % 65536 in
+        cond (leb t.lines_per_frame nl)
+          (finish_frame_video vid)
+          vid)
+       vid)
