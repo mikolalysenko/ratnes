@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -15,6 +16,7 @@ if COMPARE_DIR not in sys.path:
 
 import common  # noqa: E402
 import diff as trace_diff  # noqa: E402
+import mesen_trace  # noqa: E402
 import ratnes_trace  # noqa: E402
 
 SWEEP_DIR = os.path.join(COMPARE_DIR, "sweep")
@@ -22,6 +24,7 @@ if SWEEP_DIR not in sys.path:
     sys.path.insert(0, SWEEP_DIR)
 
 import compare_multi  # noqa: E402
+import published  # noqa: E402
 
 from harness import RATNES, ines  # noqa: E402
 
@@ -416,6 +419,73 @@ class TestCopiedVerdicts(unittest.TestCase):
                 if seen != want:
                     stale.append(f"{name}:{number} {cols[0]}: {seen} != {want}")
         self.assertEqual(stale, [])
+
+class TestMesenTraceTimeout(unittest.TestCase):
+    def test_run_trace_passes_mesen_timeout_flag(self):
+        rom = ines(b"\xEA")
+        with tempfile.TemporaryDirectory() as tmp:
+            rom_path = os.path.join(tmp, "demo.nes")
+            with open(rom_path, "wb") as f:
+                f.write(rom)
+            pad_path = os.path.join(tmp, "demo.pad")
+            common.write_pad_file(
+                pad_path,
+                common.PadFile(headers={}, frames=[common.PadFrame(0, 0)] * 3),
+            )
+            out_prefix = os.path.join(tmp, "demo.mesen")
+            captured = {}
+
+            def fake_run(cmd, env=None, capture_output=False, text=False, timeout=None):
+                captured["cmd"] = list(cmd)
+                captured["timeout"] = timeout
+                with open(env["RATNES_TRACE_OUT"], "wb") as f:
+                    f.write(b"\x00" * (3 * common.RAM_SIZE))
+                with open(env["RATNES_TRACE_LOG"], "w", encoding="utf-8") as f:
+                    f.write("region=Ntsc\nfirst_sample_scanline=241\nfirst_sample_dot=0\n")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(mesen_trace.subprocess, "run", side_effect=fake_run):
+                mesen_trace.run_trace(
+                    mesen_bin="/fake/Mesen",
+                    rom_spec=rom_path,
+                    pad_path=pad_path,
+                    out_prefix=out_prefix,
+                    timeout=600,
+                )
+
+            self.assertEqual(captured["cmd"][:3], ["/fake/Mesen", "--testrunner", "--timeout=600"])
+            self.assertEqual(captured["timeout"], 630)
+
+
+class TestPublishedPlan(unittest.TestCase):
+    def test_build_group_plan_resolves_hard_cases_by_game_name_and_new_mappers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus_dir = os.path.join(tmp, "corpus")
+            zips_dir = os.path.join(tmp, "zips")
+            pad_dir = os.path.join(corpus_dir, "pads", "hard_cases")
+            os.makedirs(pad_dir)
+            os.makedirs(zips_dir)
+
+            zip_path = os.path.join(zips_dir, "demo.zip")
+            with open(zip_path, "wb") as f:
+                f.write(b"PK\x05\x06" + b"\x00" * 18)
+
+            common.write_pad_file(
+                os.path.join(pad_dir, "9999.pad"),
+                common.PadFile(headers={"region": "ntsc"}, frames=[common.PadFrame(0, 0)] * 5),
+            )
+            with open(os.path.join(corpus_dir, "matches.json"), "w", encoding="utf-8") as f:
+                json.dump({"hard_cases:Demo Game": {"zip": "demo.zip", "mapper": 69}}, f)
+            with open(os.path.join(corpus_dir, "hard_cases_runs.json"), "w", encoding="utf-8") as f:
+                json.dump({"runs": [{"id": 9999, "game_name": "Demo Game", "title": "Demo"}]}, f)
+
+            with mock.patch.dict(os.environ, {"RATNES_CORPUS": corpus_dir}):
+                plan = published.build_group_plan("hard_cases", corpus_dir, zips_dir)
+
+            self.assertEqual(len(plan), 1)
+            self.assertNotIn("skip_reason", plan[0])
+            self.assertEqual(plan[0]["mapper"], 69)
+            self.assertEqual(plan[0]["local_rom"], zip_path)
 
 
 if __name__ == "__main__":
