@@ -212,36 +212,36 @@ identical first splits at frame 40 on this movie.
 
 ### Level-entry detection
 
-The four bytes used by [tests/games_timing.py](../tests/games_timing.py) are:
-- World number (0-based: `00` = World 1, `03` = World 4, `07` = World 8).
-- Displayed level number (0-based). The internal area index is **not** used
-  because it advances a second time inside `1-2` and `4-2` (`360` frames after
-  the pipe-intro overworld area) when Mario enters the underground area.
-- Game mode (`01` = gameplay, `02` = victory).
-- Mode task (`00` = area load/init, `03` = active gameplay).
+- `$075F`: world number (0-based: `00` = World 1, `03` = World 4, `07` = World 8).
+- `$075C`: displayed level number (0-based). `$0760` (internal area index) is
+  **not** used because it advances a second time inside `1-2` and `4-2` (`360`
+  frames after the pipe-intro overworld area) when Mario enters the underground
+  area.
+- `$0770`: `OperMode` (`01` = gameplay, `02` = victory).
+- `$0772`: `OperMode_Task` (`00` = area load/init, `03` = active gameplay).
   `00` is used rather than `03` because during the warp-pipe transitions in
-  `1-2` and `4-2`, SMB updates the world and level bytes **48 frames before**
-  the mode task resets to `00` to load the destination world:
-  - Using active gameplay (`03`): `4-1` triggers at frame `3764` (vs. `3812`
-    with `00`) and `8-1` triggers at frame `7721` (vs. `7769` with `00`).
-  - For every non-warp transition (`1-2`, `4-2`, `8-2`, `8-3`, `8-4`), active
-    gameplay starts exactly `164` frames after load/init (`1-1` takes `152`
-    frames from frame `40` to frame `192`).
+  `1-2` and `4-2`, SMB updates `$075F`/`$075C` **48 frames before** `$0772`
+  resets to `00` to load the destination world:
+  - Using `0772=03`: `4-1` triggers at frame `3764` (vs. `3812` with `0772=00`)
+    and `8-1` triggers at frame `7721` (vs. `7769` with `0772=00`).
+  - For every non-warp transition (`1-2`, `4-2`, `8-2`, `8-3`, `8-4`), `0772=03`
+    occurs exactly `164` frames after `0772=00` (`1-1` takes `152` frames from
+    frame `40` to frame `192`).
 
 ### Measured splits
 
 | Split | Event | At | Frame | Start master | End master | Time since power-on | Exact (s) |
 |---|---|---|---:|---:|---:|---|---|
 | `start` | `press-any:T` | start | 40 | 14,266,068 | 14,623,440 | `0:00:00.664` | `0 + 13077229/19687500` |
-| `1-1` | `ram:` world 0, level 0, mode 1, task 0 | end | 40 | 14,266,068 | 14,623,440 | `0:00:00.680` | `0 + 670241/984375` |
-| `1-2` | `ram:` world 0, level 1, mode 1, task 0 | end | 1942 | 693,976,344 | 694,333,704 | `0:00:32.328` | `32 + 3236281/9843750` |
-| `4-1` | `ram:` world 3, level 0, mode 1, task 0 | end | 3812 | 1,362,250,860 | 1,362,608,232 | `0:01:03.444` | `63 + 4372523/9843750` |
-| `4-2` | `ram:` world 3, level 1, mode 1, task 0 | end | 6040 | 2,158,462,356 | 2,158,819,728 | `0:01:40.516` | `100 + 2542021/4921875` |
-| `8-1` | `ram:` world 7, level 0, mode 1, task 0 | end | 7769 | 2,776,348,320 | 2,776,705,692 | `0:02:09.285` | `129 + 5626051/19687500` |
-| `8-2` | `ram:` world 7, level 1, mode 1, task 0 | end | 10811 | 3,863,455,740 | 3,863,813,112 | `0:02:59.902` | `179 + 2961031/3281250` |
-| `8-3` | `ram:` world 7, level 2, mode 1, task 0 | end | 12954 | 4,629,291,132 | 4,629,648,492 | `0:03:35.560` | `215 + 525331/937500` |
-| `8-4` | `ram:` world 7, level 3, mode 1, task 0 | end | 15055 | 5,380,117,140 | 5,380,474,512 | `0:04:10.519` | `250 + 365237/703125` |
-| `end` | end condition of [optimality.md](optimality.md) | end | 17865 | 6,384,315,852 | 6,384,673,224 | `0:04:57.275` | `297 + 904937/3281250` |
+| `1-1` | `ram:eq:075F:00,eq:075C:00,eq:0770:01,eq:0772:00` | end | 40 | 14,266,068 | 14,623,440 | `0:00:00.680` | `0 + 670241/984375` |
+| `1-2` | `ram:eq:075F:00,eq:075C:01,eq:0770:01,eq:0772:00` | end | 1942 | 693,976,344 | 694,333,704 | `0:00:32.328` | `32 + 3236281/9843750` |
+| `4-1` | `ram:eq:075F:03,eq:075C:00,eq:0770:01,eq:0772:00` | end | 3812 | 1,362,250,860 | 1,362,608,232 | `0:01:03.444` | `63 + 4372523/9843750` |
+| `4-2` | `ram:eq:075F:03,eq:075C:01,eq:0770:01,eq:0772:00` | end | 6040 | 2,158,462,356 | 2,158,819,728 | `0:01:40.516` | `100 + 2542021/4921875` |
+| `8-1` | `ram:eq:075F:07,eq:075C:00,eq:0770:01,eq:0772:00` | end | 7769 | 2,776,348,320 | 2,776,705,692 | `0:02:09.285` | `129 + 5626051/19687500` |
+| `8-2` | `ram:eq:075F:07,eq:075C:01,eq:0770:01,eq:0772:00` | end | 10811 | 3,863,455,740 | 3,863,813,112 | `0:02:59.902` | `179 + 2961031/3281250` |
+| `8-3` | `ram:eq:075F:07,eq:075C:02,eq:0770:01,eq:0772:00` | end | 12954 | 4,629,291,132 | 4,629,648,492 | `0:03:35.560` | `215 + 525331/937500` |
+| `8-4` | `ram:eq:075F:07,eq:075C:03,eq:0770:01,eq:0772:00` | end | 15055 | 5,380,117,140 | 5,380,474,512 | `0:04:10.519` | `250 + 365237/703125` |
+| `end` | `ram:eq:0770:02,eq:075F:07` | end | 17865 | 6,384,315,852 | 6,384,673,224 | `0:04:57.275` | `297 + 904937/3281250` |
 
 ### Interval `start..end`
 
