@@ -39,7 +39,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `322` commits (`210,935` total lines: `35,684` Rattle `.rt`, `118,704` AnTT specs & proofs, `40,212` Python tests & comparison harness, `16,335` docs):
+Built across `324` commits (`210,935` total lines: `35,684` Rattle `.rt`, `118,704` AnTT specs & proofs, `40,212` Python tests & comparison harness, `16,335` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
