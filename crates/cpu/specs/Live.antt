@@ -1,0 +1,260 @@
+-- Live-line single-cycle and multi-cycle semantics of the executable 6502 CPU.
+--
+-- Extends `specs.CycleStep` from quiet control lines to arbitrary `RDY`, `NMI`,
+-- and `IRQ` inputs on every cycle (`reset = false`, `reset_prev = false`).
+-- Matches `Cpu::pins()` and `Cpu::clock()` in `crates/cpu/src/lib.rt`,
+-- `modes::exec_clock` in `crates/cpu/src/modes.rt`, and `interrupts::int_clock`
+-- in `crates/cpu/src/interrupts.rt`.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+-- - https://www.nesdev.org/wiki/CPU_power_up_state
+-- - https://www.nesdev.org/6502_cpu.txt
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_write, core_clock_official, core_pins, exec_clock, int_clock,
+    is_official_exec, is_official_opcode
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, finish_decision_spec, hijack_spec,
+    poll_or_spec, poll_spec, sample_lines_spec
+
+-- Live CPU state: architectural + sequencer `Core` paired with interrupt latches.
+pub record LiveCpu : Type 0 where
+  pub core : Core
+  pub lat : IntLatches
+
+-- One external cycle input: data bus byte returned on read (ignored on write)
+-- and the control lines sampled on that cycle.
+pub record LiveCycle : Type 0 where
+  pub «data» : ℕ
+  pub lines : LinesState
+
+abbrev pub is_fetch : CpuPhase → Bool
+is_fetch PhFetch = true
+is_fetch _ = false
+
+-- Apply `finish_instruction` using `lat` without polling.
+abbrev pub finish_live : Core → IntLatches → LiveCpu
+finish_live c lat =
+    let dec = finish_decision_spec lat c.int_kind c.vec_nmi in
+    record {
+      core = record c {
+        phase = dec.phase;
+        int_kind = dec.int_kind;
+        vec_nmi = dec.vec_nmi;
+        step = 0;
+      };
+      lat = dec.latches;
+    }
+
+-- Single-cycle `modes::exec_clock` with live interrupt latches (before the
+-- end-of-cycle `sample_lines` call in `Cpu::clock`).
+--
+-- For all 19 non-branch modes, `poll(cpu)` runs on the instruction's final
+-- cycle (where `(exec_clock c d).phase ≡ PhFetch`) and always reads `c.p`:
+-- - `CLI`, `SEI`, `PLP`: `poll` runs BEFORE updating `P` (1-instruction delay).
+-- - `RTI`: `P` was already restored on step 3 (cycle 4), so `c.p` is the
+--   restored stack value (immediate effect).
+-- For `MRel` (`mode = 25`):
+-- - step 1: `poll`, then `finish_instruction` only if not taken.
+-- - step 2: NO poll; `finish_instruction` if same page.
+-- - step ≥ 3: `poll_or`, then `finish_instruction`.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub exec_clock_live : Core → IntLatches → ℕ → LiveCpu
+exec_clock_live c lat d =
+    let c1 = exec_clock c d in
+    cond (eqb c.mode 25)
+        (cond (eqb c.step 1)
+            (let lat1 = poll_spec lat c.p in
+             cond (is_fetch c1.phase) (finish_live c1 lat1) (record { core = c1; lat = lat1 }))
+        (cond (eqb c.step 2)
+            (cond (is_fetch c1.phase) (finish_live c1 lat) (record { core = c1; lat = lat }))
+        (finish_live c1 (poll_or_spec lat c.p))))
+        (cond (is_fetch c1.phase)
+            (finish_live c1 (poll_spec lat c.p))
+            (record { core = c1; lat = lat }))
+
+-- Single-cycle `interrupts::int_clock` with live `lines` (includes end-of-cycle
+-- `sample_lines`, step-3 hijacking, and clearing `run_nmi`/`run_irq` on step 6).
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub int_clock_live : Core → IntLatches → ℕ → LinesState → LiveCpu
+int_clock_live c lat d lines =
+    let c1 = int_clock c d in
+    let lat1 = sample_lines_spec lat lines in
+    cond (eqb c.step 3)
+        (let ho = hijack_spec c.int_kind c.vec_nmi lat1.nmi_pending in
+         record {
+           core = record c1 { vec_nmi = ho.vec_nmi };
+           lat = record lat1 { nmi_pending = ho.nmi_pending };
+         })
+        (cond (is_fetch c1.phase)
+            (record {
+              core = c1;
+              lat = record lat1 { run_nmi = false; run_irq = false };
+            })
+            (record { core = c1; lat = lat1 }))
+
+-- Whether the CPU is granted a bus step on this cycle (RDY high, or write cycle).
+-- https://www.nesdev.org/6502_cpu.txt
+abbrev pub live_step_granted : Core → LinesState → Bool
+live_step_granted c lines = cond lines.rdy true (bus_write (core_pins c))
+
+-- Single-cycle `Cpu::clock` with arbitrary `rdy`, `nmi`, `irq` and `reset = false`.
+abbrev pub live_step_official : LiveCpu → ℕ → LinesState → LiveCpu
+live_step_official st d lines =
+    cond (not lines.rdy && not (bus_write (core_pins st.core)))
+        (record { core = st.core; lat = sample_lines_spec st.lat lines })
+        (elim st.core.phase [
+          | PhFetch ↦
+              record {
+                core = core_clock_official st.core d;
+                lat = sample_lines_spec st.lat lines;
+              }
+          | PhExec ↦
+              let m = exec_clock_live st.core st.lat d in
+              record { core = m.core; lat = sample_lines_spec m.lat lines }
+          | PhInterrupt ↦
+              int_clock_live st.core st.lat d lines
+          | PhJammed ↦
+              record { core = st.core; lat = sample_lines_spec st.lat lines }
+        ])
+
+-- Multi-cycle runner emitting ONLY granted bus accesses (matching R1 `ops (log w)`).
+abbrev pub live_run : List LiveCycle → LiveCpu → List BusOp × LiveCpu
+live_run [] st = ([], st)
+live_run (cy ∷ rest) st =
+    let st1 = live_step_official st cy.«data» cy.lines in
+    let tail = live_run rest st1 in
+    cond (live_step_granted st.core cy.lines)
+        (core_pins st.core ∷ tail.0, tail.1)
+        tail
+
+-- Multi-cycle runner emitting EVERY cycle's bus access (stalled reads repeat).
+abbrev pub live_run_raw : List LiveCycle → LiveCpu → List BusOp × LiveCpu
+live_run_raw [] st = ([], st)
+live_run_raw (cy ∷ rest) st =
+    let st1 = live_step_official st cy.«data» cy.lines in
+    let tail = live_run_raw rest st1 in
+    (core_pins st.core ∷ tail.0, tail.1)
+
+-- Closed-form evolution of the NMI edge detector `(nmi_pending, nmi_prev)`.
+abbrev pub nmi_latch_after : Bool → Bool → List LiveCycle → Bool × Bool
+nmi_latch_after pend prev [] = (pend, prev)
+nmi_latch_after pend prev (cy ∷ rest) =
+    let pend1 = cond (cy.lines.nmi && not prev) true pend in
+    nmi_latch_after pend1 cy.lines.nmi rest
+
+-- Closed-form evolution of the sampled `irq_line`.
+abbrev pub irq_line_after : Bool → List LiveCycle → Bool
+irq_line_after cur [] = cur
+irq_line_after _ (cy ∷ rest) = irq_line_after cy.lines.irq rest
+
+-- Next boundary `(phase, int_kind, vec_nmi)` chosen by `finish_decision_spec`
+-- given the latches and `P` at the poll cycle.
+abbrev pub boundary_from_lat : IntLatches → CpuIntKind → Bool → CpuPhase × CpuIntKind × Bool
+boundary_from_lat lat ik0 vec0 =
+    let dec = finish_decision_spec lat ik0 vec0 in
+    (dec.phase, dec.int_kind, dec.vec_nmi)
+
+-- ---------------------------------------------------------------------------
+-- Opaque `ensures live` wrapper predicates for `src/modes.rt`,
+-- `src/interrupts.rt`, and `src/lib.rt` (prevent context flooding downstream).
+-- ---------------------------------------------------------------------------
+
+unfoldable pub live_exec_ok :
+    Core → IntLatches → Core → IntLatches → ℕ → Bool → Bool → Type 0
+live_exec_ok c0 lat0 c1 lat1 d rp0 rp1 =
+    (c0.phase ≡ PhExec × is_official_exec c0.mode c0.op ≡ true) →
+    let res = exec_clock_live c0 lat0 d in
+    (c1 ≡ res.core)
+    × (lat1.nmi_prev ≡ res.lat.nmi_prev)
+    × (lat1.nmi_pending ≡ res.lat.nmi_pending)
+    × (lat1.irq_line ≡ res.lat.irq_line)
+    × (lat1.run_nmi ≡ res.lat.run_nmi)
+    × (lat1.run_irq ≡ res.lat.run_irq)
+    × (rp1 ≡ rp0)
+
+pub live_exec_ok_elim :
+    (c0 : Core) (lat0 : IntLatches) (c1 : Core) (lat1 : IntLatches)
+    (d : ℕ) (rp0 rp1 : Bool)
+    → live_exec_ok c0 lat0 c1 lat1 d rp0 rp1
+    → (c0.phase ≡ PhExec × is_official_exec c0.mode c0.op ≡ true)
+    → let res = exec_clock_live c0 lat0 d in
+      (c1 ≡ res.core)
+      × (lat1.nmi_prev ≡ res.lat.nmi_prev)
+      × (lat1.nmi_pending ≡ res.lat.nmi_pending)
+      × (lat1.irq_line ≡ res.lat.irq_line)
+      × (lat1.run_nmi ≡ res.lat.run_nmi)
+      × (lat1.run_irq ≡ res.lat.run_irq)
+      × (rp1 ≡ rp0)
+unfolding live_exec_ok
+live_exec_ok_elim _ _ _ _ _ _ _ h ok = h ok
+
+unfoldable pub live_int_ok :
+    Core → IntLatches → Core → IntLatches → ℕ → LinesState → Bool → Bool → Type 0
+live_int_ok c0 lat0 c1 lat1 d lines rp0 rp1 =
+    (c0.phase ≡ PhInterrupt) →
+    let res = int_clock_live c0 lat0 d lines in
+    (c1 ≡ res.core)
+    × (lat1.nmi_prev ≡ res.lat.nmi_prev)
+    × (lat1.nmi_pending ≡ res.lat.nmi_pending)
+    × (lat1.irq_line ≡ res.lat.irq_line)
+    × (lat1.run_nmi ≡ res.lat.run_nmi)
+    × (lat1.run_irq ≡ res.lat.run_irq)
+    × (rp1 ≡ rp0)
+
+pub live_int_ok_elim :
+    (c0 : Core) (lat0 : IntLatches) (c1 : Core) (lat1 : IntLatches)
+    (d : ℕ) (lines : LinesState) (rp0 rp1 : Bool)
+    → live_int_ok c0 lat0 c1 lat1 d lines rp0 rp1
+    → (c0.phase ≡ PhInterrupt)
+    → let res = int_clock_live c0 lat0 d lines in
+      (c1 ≡ res.core)
+      × (lat1.nmi_prev ≡ res.lat.nmi_prev)
+      × (lat1.nmi_pending ≡ res.lat.nmi_pending)
+      × (lat1.irq_line ≡ res.lat.irq_line)
+      × (lat1.run_nmi ≡ res.lat.run_nmi)
+      × (lat1.run_irq ≡ res.lat.run_irq)
+      × (rp1 ≡ rp0)
+unfolding live_int_ok
+live_int_ok_elim _ _ _ _ _ _ _ _ h ok = h ok
+
+-- One-cycle live-line refinement contract for `Cpu::clock`.
+-- Note: does NOT require `old.rdy_dropped ≡ false` because official stores
+-- (`STA`, `STX`, `STY`) ignore and clear `rdy_dropped` even after a stalled
+-- dummy read on `ABX_W`, `ABY_W`, or `IZY_W`.
+unfoldable pub cpu_clock_live_refines :
+    Core → IntLatches → Core → IntLatches → ℕ → LinesState → Type 0
+cpu_clock_live_refines c0 lat0 c1 lat1 d lines =
+    (lines.reset ≡ false
+        × lat0.reset_prev ≡ false
+        × ¬ (c0.phase ≡ PhJammed)
+        × (c0.phase ≡ PhExec → is_official_exec c0.mode c0.op ≡ true)
+        × (c0.phase ≡ PhFetch → is_official_opcode d ≡ true)) →
+    let res = live_step_official (record { core = c0; lat = lat0 }) d lines in
+    (c1 ≡ res.core)
+    × (lat1 ≡ res.lat)
+    × (c1.phase ≡ PhExec → is_official_exec c1.mode c1.op ≡ true)
+
+pub cpu_clock_live_refines_elim :
+    (c0 : Core) (lat0 : IntLatches) (c1 : Core) (lat1 : IntLatches)
+    (d : ℕ) (lines : LinesState)
+    → cpu_clock_live_refines c0 lat0 c1 lat1 d lines
+    → (lines.reset ≡ false
+        × lat0.reset_prev ≡ false
+        × ¬ (c0.phase ≡ PhJammed)
+        × (c0.phase ≡ PhExec → is_official_exec c0.mode c0.op ≡ true)
+        × (c0.phase ≡ PhFetch → is_official_opcode d ≡ true))
+    → let res = live_step_official (record { core = c0; lat = lat0 }) d lines in
+      (c1 ≡ res.core)
+      × (lat1 ≡ res.lat)
+      × (c1.phase ≡ PhExec → is_official_exec c1.mode c1.op ≡ true)
+unfolding cpu_clock_live_refines
+cpu_clock_live_refines_elim _ _ _ _ _ _ h ok = h ok
