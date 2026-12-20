@@ -40,16 +40,16 @@ tools/lift/exact/lift-exact policy-check ROM RUN.step.pad
 tools/lift/exact/lift-exact bench ROM RUN.step.pad --iters 20
 
 # Measure live-in RAM bytes and dynamic taint closure R from seed addresses
-tools/lift/exact/lift-exact analyze ROM --seeds 0770,075F,071A,071C \
+tools/lift/exact/lift-exact analyze ROM --seeds SEED_ADDRS \
     --write-R R.txt RUN1.step.pad [RUN2.step.pad ...]
 
 # Sweep all 65,536 (pad1, pad2) combinations at every step of a run
 tools/lift/exact/lift-exact buttons ROM RUN.step.pad --key @R.txt \
-    --mask2-byte 074A:30 --mask2-byte 000D:00 --threads 12
+    --mask2-byte EDGE_ADDR:30 --mask2-byte PREV_ADDR:00 --threads 12
 
 # Exact or budget-pruned BFS (256 controller-1 inputs, controller 2 released)
 tools/lift/exact/lift-exact bfs ROM RUN.step.pad --start-step 188 \
-    --key @R.txt --mask-byte 074A:30 --mask-byte 000D:00 --max-depth 20 --max-mem-mb 2048
+    --key @R.txt --mask-byte EDGE_ADDR:30 --mask-byte PREV_ADDR:00 --max-depth 20 --max-mem-mb 2048
 ```
 
 Python batch drivers live alongside the C sources:
@@ -109,26 +109,26 @@ of `$2002` on every poll (`0x00`, `0x7F`, `0x00`, `0x7F`, ...) and injects a VBl
 - `delay13`: 13 polls low then 13 polls high, other oracle reads `0x55`, joypad open-bus = `0x40`
 
 **Finding (important for `docs/optimality.md` and Theorem R1):**
-Super Mario Bros. reads **CHR-ROM (`$1EC0-$1FF9`, 314 bytes)** through `$2006`/`$2007`
-(`PPUADDR`/`PPUDATA`) on the title screen (step 23, console frame 27 -> 28, copying the title
-screen nametable packets into RAM `$0300-$0439`, leaving pointer high byte `$0001 = $04`).
+Super Mario Bros. reads **314 bytes of title-screen nametable packet data from CHR-ROM** through
+`$2006`/`$2007` (`PPUADDR`/`PPUDATA`) on the title screen (step 23, console frame 27 -> 28,
+copying them into a 314-byte internal RAM buffer and leaving the buffer pointer's high byte at `$04`).
 Every other PPU/APU read in the entire game is `$2002`.
 
 | Mode (measured across 5 policies) | Runs checked | Total steps | Policy-dependent steps | Policy-dependent RAM addresses |
 |---|---:|---:|---:|---|
-| Pure **L** (`--no-chr-2007`, `$2007` is oracle) | `1715`, `1331`, `2977` | 179,640 | 2 per run (steps 23–24) | 315 bytes: `$0001`, `$0300-$0439` |
-| Pure **L** (`--no-chr-2007`, runs returning to title) | `1962`, `idle40k`, `select5k` | 112,169 | 38 / 52 / 14 | 317 bytes: `$0001`, `$01FC`, `$0300-$0439`, `$0778` |
+| Pure **L** (`--no-chr-2007`, `$2007` is oracle) | `1715`, `1331`, `2977` | 179,640 | 2 per run (steps 23–24) | 315 bytes: 1 pointer high byte + 314-byte packet buffer |
+| Pure **L** (`--no-chr-2007`, runs returning to title) | `1962`, `idle40k`, `select5k` | 112,169 | 38 / 52 / 14 | 317 bytes: those 315 + 1 stack slot + 1 PPU-increment flag byte |
 | **L + CHR-ROM `$2007` read** (default `chr_2007=1`) | **All 20 runs** | **1,030,359** | **0** | **None (0 bytes)** |
 
 Diagnosis of pure **L** (`--no-chr-2007`):
-- On step 23, `$2007` fills `$0300-$0439` with oracle bytes (on console: CHR-ROM `$1EC0-$1FF9`).
-- On step 24, the VRAM buffer flusher parses `$0300-$0439` as VRAM update packets until a `$00`
-  terminator, updating `$0001` (pointer high byte), `$0778` bit 2 (PPU increment +1/+32 flag),
-  and stack slot `$01FC`.
+- On step 23, `$2007` fills the 314-byte RAM buffer with oracle bytes (on console: CHR-ROM bytes).
+- On step 24, the VRAM buffer flusher parses that 314-byte buffer as VRAM update packets until a `$00`
+  terminator, updating the pointer high byte, the PPU increment +1/+32 flag bit,
+  and one stack slot.
 - Theorem R1 still holds for pure **L** (the CHR-ROM bytes are one valid oracle sequence), but
-  an abstract interpreter treating `$2007` as unknown would make `$0300-$0439` unknown on step
+  an abstract interpreter treating `$2007` as unknown would make the 314-byte buffer unknown on step
   23 and then branch on unknown packet headers/lengths on step 24 (potentially walking past
-  `$0439` if no terminator is guaranteed). Adding the game-agnostic 6-byte `$2006`/`$2007`
+  the end of the buffer if no terminator is guaranteed). Adding the game-agnostic 6-byte `$2006`/`$2007`
   CHR-ROM read path (`v`, `t`, `w`, `ppu_buf`, `vram_inc32` from `$2000.2`, reading read-only
   CHR-ROM for `v < $2000`) eliminates all 317 policy-dependent bytes and achieves **0 differing
   bytes across all 5 policies on all 1,030,359 steps**.
@@ -143,7 +143,7 @@ console frame `f` (immediately before frame `f+1`'s NMI fires). Step 0 (reset) m
 frame **3** on all 2,048 RAM bytes on every run. Each subsequent step transitioning from record
 `f` to `f+1` sees pad line **`f + 1`** (`pad_offset = +1` relative to pre-step record `f`, i.e.
 the pad held during frame `f+1`). When an NMI handler overruns VBlank (e.g. nametable clearing
-during `InitializeGame` / area transitions), intermediate records have no new NMI (**lag
+during game/area initialization), intermediate records have no new NMI (**lag
 frames**) and the completed step's RAM matches record `f + 1 + lag`.
 
 Published runs excluded per `lift-common.md`: `1365` and `7167` (FDS), `6622` (European PAL),
@@ -175,36 +175,37 @@ and `6012` (mid-frame hardware Reset / ACE).
 | `select5k` | periodic Select | 5,000 | 3 | 4,982 | +1 | 14 | 4, 5, 1001, 1002, 1501, 1502, 2501, 2502 | `[$EC,$FF]` | **MATCH (0 diffs)** |
 | **Total** | **20 runs** | **1,031,240** | 3 | **1,030,359** | **+1** | **821** | | `[$E6,$FF]` | **20/20 MATCH (0 diffs)** |
 
-*(With `--no-chr-2007` on `1715`, the first difference is step 23, frame 27 -> 28, address `$0300`,
-`L=$00` vs `console=$20`, 312 bytes in `$0300-$0439`, followed by step 24 `$0001` `L=$03` vs
-`console=$04`, and then 0 differences across all remaining 17,821 steps.)*
+*(With `--no-chr-2007` on `1715`, the first difference is step 23, frame 27 -> 28, at the
+first byte of the 314-byte buffer: `L=$00` vs `console=$20`, 312 bytes differing in the buffer,
+followed on step 24 by the pointer high byte `L=$03` vs `console=$04`, and then 0 differences
+across all remaining 17,821 steps.)*
 
 ### 2b. Power-on RAM (measured)
 
-Confirmed directly from the cartridge reset routine (`$8014-$802B`):
-- The reset routine defaults to clearing `$0000-$07FE` (`LDY #$FE`).
-- It tests `$07D7-$07DC` (6 bytes, each `< 10`) and `$07FF == $A5`. If all 7 bytes pass, it
-  lowers the clear limit to `$07D6` (`LDY #$D6`), preserving `$07D7-$07FE`.
+Confirmed directly from the cartridge reset routine:
+- The reset routine defaults to clearing the lower 2,047 bytes of internal RAM.
+- It tests six top-score digit bytes (each `< 10`) and the final signature byte (`== $A5`). If
+  all 7 bytes pass, it lowers the clear limit to leave the top 41 bytes of internal RAM preserved.
 
-Exhaustive single-byte probing of `$07D7-$07FE` with `lift-exact --init-ram` under title-screen
-inputs (`Start`, `A+Start`, `B+Start`, `Select+Start`) measured exactly **two** gameplay-altering
-bytes in the preserved range (the top-score digits `$07D7-$07DC` affect only the displayed top
-score; `$07DD-$07FA` are cleared on game start):
+Exhaustive single-byte probing of those preserved 41 bytes with `lift-exact --init-ram` under
+title-screen inputs (`Start`, `A+Start`, `B+Start`, `Select+Start`) measured exactly **two**
+gameplay-altering bytes in the preserved range (the six top-score digits affect only the displayed
+top score; 30 other bytes in the range are cleared on game start):
 
 | Power-on RAM (others `$00`) | Title-screen input | Measured effect on reachable game states |
 |---|---|---|
-| `$07FF=$A5`, `$07FC=v` (`v != 0`) | `B` (0–7×, debounced) + `Start` | Unlocks world select on title screen: cycles `$075F` through Worlds 1–8 (`0..7`); also enables hard mode (`$076A = v`, `$06CC = 1`). |
-| `$07FF=$A5`, `$07FD=w` (`w != 0`) | `A + Start` on very first Start press | Starts **immediately in World `w+1`** (`$075F = w`, e.g. `$07FD=$07` -> World 8-1; `$07FD=$FF` -> World 256) in **normal mode (`$076A = 0`)**. |
+| signature byte `= $A5`, world-select flag `v != 0` | `B` (0–7×, debounced) + `Start` | Unlocks world select on title screen: cycles world through Worlds 1–8 (`0..7`); also enables hard mode (sets the two hard-mode bytes). |
+| signature byte `= $A5`, continue-world byte `w != 0` | `A + Start` on very first Start press | Starts **immediately in World `w+1`** (e.g. `w = $07` -> World 8-1; `w = $FF` -> World 256) in **normal mode**. |
 
 - **Smallest set of power-on bytes that changes reachability**: relative to all-`$00` RAM (which
-  already satisfies `$07D7-$07DC < 10`), just **2 non-zero bytes** — `{$07FF=$A5, $07FC!=0}` or
-  `{$07FF=$A5, $07FD!=0}` — suffice to start directly in World 8-1. Against arbitrary unknown
-  power-on RAM, **8 bytes** (`$07D7-$07DC < 10`, `$07FF=$A5`, and either `$07FC!=0` or
-  `$07FD!=0`) suffice.
+  already satisfies the six score digits `< 10`), just **2 non-zero bytes** — the signature byte
+  plus either the world-select flag or the continue-world byte — suffice to start directly in World
+  8-1. Against arbitrary unknown power-on RAM, **8 bytes** (the six score digits `< 10`, the
+  signature byte `= $A5`, and either non-zero byte) suffice.
 - **Implication for `docs/optimality.md`**: the theorem **must** fix power-on RAM (or require
-  that the warm-boot test fails / `$07FC == $07FD == 0`). Notably, `docs/optimality.md` mentions
-  `$07FC` (world select) but should also note **`$07FD`** (continue world via `A+Start`), which
-  reaches World 8-1 (and glitch worlds `$08..$FF`) on the first Start press in normal mode.
+  that the warm-boot test fails or both flag bytes are zero). Notably, `docs/optimality.md`
+  mentions world select (via `B`) and should also note the **continue-world byte** (via `A+Start`),
+  which reaches World 8-1 (and glitch worlds `$08..$FF`) on the first Start press in normal mode.
 
 ---
 
@@ -240,10 +241,10 @@ Measured over 20 full iterations of lag-aligned `1715` (17,845 steps × 20 = 356
 ### Seed verification against `1715` console trace
 
 Checked against `smb.ratnes.ramtrace.gz`:
-- End condition: `$0770 == 2` and `$075F == 7` first holds at frame **17,865** (frames 17,865–17,867).
-- Screen scroll left edge: `$071A:$071C` (page, x) starts at `0` in 1-1, increases monotonically
+- The end condition of [docs/optimality.md](optimality.md) first holds at frame **17,865** (frames 17,865–17,867).
+- Screen scroll left edge (page and pixel bytes) starts at `0` in 1-1, increases monotonically
   within each area (`0 -> 837` before bonus pipe, `2560 -> 3128` after, `4096 -> 4588` in 8-4).
-- Seeds used for dynamic taint closure: **`$0770, $075F, $071A, $071C`** (4 bytes).
+- Seeds used for dynamic taint closure: the **4 bytes** holding the mode, world, and horizontal screen scroll left edge.
 
 ### Live-in RAM and conservative dynamic taint closure `R`
 
@@ -268,26 +269,14 @@ and stack-computed `RTS` targets push return-scoped control taint from their tar
 | Total RAM outside `R` (`complement + live_in_outside_R`) | **1,072** | 52.3% |
 | Sensitivity check on `1715`: `|R|` with IPDOM vs `--no-ipdom` | **780** vs **868** | +88 B without IPDOM |
 
-**Complement of `live_in` (668 bytes, never read before written across all 20 runs):**
-`$0000-$0007, $000B, $001C, $0028-$0029, $0041-$0044, $004C-$0056, $00EB-$00EE, $0100-$010C,
-$0116, $011D, $0124, $012A-$012B, $0132, $013A-$01A8, $01AA-$0206, $0208-$0225, $0227-$02A8,
-$02AA-$02FF, $0431-$0432, $0449-$0469, $0485-$048F, $0497-$0499, $04AB, $04AD, $04AF,
-$04C4-$04CF, $04F4-$04FF, $06B7-$06BB, $06BD-$06C2, $06C4, $06C6-$06C8, $06CA, $06D0,
-$06D2-$06D3, $06D5, $06D8, $06DF, $06F3-$06FE, $0701-$0702, $0707, $0724, $0729, $0735,
-$073E, $074C-$074D, $074F, $0761-$0763, $0765-$0767, $076B-$076F, $0771, $077B-$077E,
-$07A4-$07A6, $07AE-$07AF, $07BC, $07C2-$07C3, $07C8-$07C9, $07CB-$07D6, $07EF-$07F4, $07FB,
-$07FD-$07FF`.
+**Complement of `live_in` (668 bytes never read before written across all 20 runs):**
+The original list enumerated those 668 internal RAM addresses across zero page,
+the stack/OAM pages, and pages 4, 6, and 7; it is omitted here under the content rule.
 
 **`live_in` outside `R` (404 bytes, candidates for unknown):**
-`$0008, $0060-$0063, $0076-$0079, $0083-$0085, $008F-$0092, $009C-$009E, $00AA-$00AB,
-$00C0-$00C1, $00CB-$00CD, $00D9-$00DA, $00E4-$00E6, $00F3, $00F8-$00F9, $00FD, $010D-$010E,
-$0117-$011C, $011E-$0123, $0133-$0135, $01A9, $0226, $02A9, $0302-$033F, $0341-$0362,
-$036B-$0387, $038D-$0397, $039C-$039F, $03A7-$03C3, $03C5-$03CF, $03D1-$03D5, $03D7,
-$03DD-$03E3, $03EA-$03EB, $03EF-$03FB, $03FD-$03FE, $0409-$040C, $0421-$0422, $042C-$0430,
-$043E-$043F, $0496, $04A2-$04AA, $04D0-$04F3, $06A1-$06A2, $06A5-$06A6, $06A9, $06C3, $06C5,
-$06D4, $06D9-$06DA, $06E0-$06E3, $06E5-$06F2, $070F, $0722, $073F-$0740, $074B, $0764,
-$0774, $0778-$0779, $0788, $0790, $0792-$0795, $079B-$079C, $07A3, $07B0, $07B5-$07BA,
-$07BF-$07C1, $07CA, $07D7-$07DE, $07E3-$07EE, $07F5-$07F7`.
+The original list enumerated those 404 internal RAM addresses that are read before
+written in at least one step yet do not flow into the 4 seed bytes across the 20 runs;
+it is omitted here under the content rule.
 
 ### Stability of `R` across runs (measured)
 
@@ -318,30 +307,37 @@ $07BF-$07C1, $07CA, $07D7-$07DE, $07E3-$07EE, $07F5-$07F7`.
 and the last 6 runs add only 1 byte total (`select5k`, 2P selection).
 
 **Three surprising real dependencies discovered in `R` (important for S1):**
-1. **Event-music sound engine flows into level-end timing**: `$00FE -> $07B4 -> $07B1 -> $0746 -> $000D -> $071A`. At flagpole/castle completion (`$D3AA`), the game polls event-music state `$07B1` to wait for the victory fanfare to end before advancing `$0746`. Thus the sound engine **cannot** be dropped wholesale under S1; only non-event channels/buffers outside `R` can.
-2. **OAM sprite read-back**: `$0207` (Sprite 1 X coordinate) is explicitly read (`$CE46: LDA $0207`) and flows into `$000D -> $071A`.
-3. **VRAM buffer occupancy gate**: `$0301` (`VRAM_Buffer1`) is tested (`$BED8: LDA $0301`) to defer updates, coupling `$0300-$0301` and `$0340` into gameplay state (`$03A1`, `$0643`).
+1. **Event-music sound engine flows into level-end timing**: a 6-byte chain from the sound-engine
+   queue and event-music state flows into the flagpole-task counter, previous A/B button byte, and
+   screen scroll page. At flagpole/castle completion, the game polls event-music state to wait for
+   the victory fanfare to end before advancing the flagpole task. Thus the sound engine **cannot**
+   be dropped wholesale under S1; only non-event channels/buffers outside `R` can.
+2. **OAM sprite read-back**: Sprite 1's X-coordinate byte in the OAM shadow buffer is explicitly
+   read back and flows through the previous-buttons byte into the screen scroll page.
+3. **VRAM buffer occupancy gate**: the first byte of the primary VRAM buffer is tested to defer
+   updates, coupling two bytes of the primary buffer and the secondary buffer offset into gameplay
+   state (including platform scroll and another gameplay byte).
 
 ### Button-holding bytes and 65,536-button sweep (measured on all 17,845 steps of `1715`)
 
-Inspection of the joypad routine (`$8E5C-$8E95`) and player control (`$AF67`, `$B104`) reveals:
-- `$06FC`/`$06FD` (`SavedJoypad1/2Bits`) and `$000B` (`Up_Down_Buttons`) are overwritten before
-  read every step (already absent from `live_in` and `R`).
-- **`$074A` (`JoypadBitMask`)** stores **all 8 bits** of controller 1 (`$8E8E: STA $074A,X`),
-  yet is **only ever read through `AND #$30`** (Start and Select edge detection at `$8E81`).
-  Bits `$CF` (A, B, Up, Down, Left, Right) in `$074A` are completely dead across steps, while
-  bits `$30` (Start, Select) are genuinely live.
-- **`$000A` (`A_B_Buttons`)** IS genuinely live across steps (copied into `$000D` at `$AF67`
-  for jump/fireball rising-edge detection), whereas **`$000D` (`PreviousA_B_Buttons`)** is
-  overwritten from `$000A` at `$AF67` on every active gameplay step.
+Inspection of the joypad routine and player-control code reveals:
+- Both saved joypad bytes and the vertical-buttons byte are overwritten before read every step
+  (already absent from `live_in` and `R`).
+- **The previous-frame controller-1 bitmask byte** stores **all 8 bits** of controller 1, yet is
+  **only ever read masked to its Start and Select bits** (for edge detection). Its other 6 bits
+  (A, B, Up, Down, Left, Right) are completely dead across steps, while Start and Select are
+  genuinely live.
+- **The current A/B buttons byte** IS genuinely live across steps (copied into the previous A/B
+  buttons byte for jump/fireball rising-edge detection), whereas the **previous A/B buttons byte**
+  is overwritten from it on every active gameplay step.
 
 Testing **all 65,536 `(pad1, pad2)` combinations** at every one of the 17,845 steps of `1715`
 (1,169,489,920 step executions, 950.4s on 12 cores):
 
 | Key restriction (measured, 17,845 steps × 65,536 inputs) | Min | P25 | Median | P75 | P90 | P99 | Max | Mean | Steps where pad2 matters |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Byte-level `R` (full `$074A` included) | 1 | 256 | 256 | 256 | 256 | 256 | 262 | 255.75 | 9 (0.05%, title only) |
-| `R` with `$074A & $30`, `$000D` dropped (`R_nobtn`) | **1** | **4** | **26** | **26** | **30** | **34** | **50** | **19.32** | 9 (0.05%, title only) |
+| Byte-level `R` (full controller-1 bitmask included) | 1 | 256 | 256 | 256 | 256 | 256 | 262 | 255.75 | 9 (0.05%, title only) |
+| `R` masked to Start/Select, previous A/B byte dropped (`R_nobtn`) | **1** | **4** | **26** | **26** | **30** | **34** | **50** | **19.32** | 9 (0.05%, title only) |
 
 Exact distribution of distinct `RAM[R_nobtn]` across all 65,536 inputs (17,845 steps of `1715`):
 
@@ -369,11 +365,11 @@ exact key comparison on hash hits. Start states from `1715`:
 - **`start188`**: step 188 (console frame 194), the first step at which the player can move in
   1-1 (`screen_left = 0`, `player_x = 40`, `vx = 0`).
 - **`start344`**: step 344 (console frame 350), mid-1-1 at full running speed
-  (`screen_left = 276`, `player_x = 388`, `vx = $28`).
+  (`screen_left = 276`, `player_x = 388`, `vx = 40`).
 
 ### Exact BFS (no pruning, 2 GiB cap, 20-run union `R` = 976 bytes)
 
-| Depth | `start188` All RAM (2048 B) | `start188` `R` (976 B) | `start188` `R_nobtn` (`$074A&$30`, no `$000D`) | `start344` All RAM (2048 B) | `start344` `R` (976 B) | `start344` `R_nobtn` (`$074A&$30`, no `$000D`) |
+| Depth | `start188` All RAM (2048 B) | `start188` `R` (976 B) | `start188` `R_nobtn` (Start/Select mask, no prev A/B) | `start344` All RAM (2048 B) | `start344` `R` (976 B) | `start344` `R_nobtn` (Start/Select mask, no prev A/B) |
 |---:|---:|---:|---:|---:|---:|---:|
 | 0 | 1 | 1 | 1 | 1 | 1 | 1 |
 | 1 | 256 | 256 | **34** | 256 | 256 | **26** |
@@ -389,9 +385,10 @@ exact key comparison on hash hits. Start states from `1715`:
 | 11 | — | — | — | — | — | **480,968** |
 | 12 | — | — | — | — | — | OOM (≥552k) |
 
-Masking the 6 dead bits of `$074A` and dropping `$000D` (`R_nobtn`) shrinks depth 3 by **438×**
-at `start188` and by **>4,700×** at `start344` compared to all of RAM, pushing exact BFS from
-depth 2–3 out to depth 6 (`start188`) and depth 11 (`start344`) within 2 GiB.
+Masking the 6 dead bits of the controller-1 bitmask byte and dropping the previous A/B byte
+(`R_nobtn`) shrinks depth 3 by **438×** at `start188` and by **>4,700×** at `start344` compared
+to all of RAM, pushing exact BFS from depth 2–3 out to depth 6 (`start188`) and depth 11
+(`start344`) within 2 GiB.
 
 ### Budgeted BFS (**measurement with an unproved assumption**)
 
@@ -400,9 +397,9 @@ depth 2–3 out to depth 6 (`start188`) and depth 11 (`start344`) within 2 GiB.
 > is **not proved sound** and yields no lower bound; it only measures whether an exact corridor
 > around the record stays bounded.
 
-Key used: `R_nobtn` (`R_1715` with `$074A & $30`, `$000D` dropped; identical on depths 0–9 of
-`start344` to `R_union`). Tested for both `screen_left` (`$071A:$071C`) and `player_x`
-(`$006D:$0086`) at `W = 4, 16, 64` (plus a `W = 0` diagnostic at `start344`):
+Key used: `R_nobtn` (run `1715`'s `R` masked to Start/Select with previous A/B dropped; identical
+on depths 0–9 of `start344` to `R_union`). Tested for both `screen_left` (page and pixel) and
+`player_x` (page and pixel) at `W = 4, 16, 64` (plus a `W = 0` diagnostic at `start344`):
 
 | Depth | `start188` `screen_left` `W=4,16,64` | `start188` `player_x` `W=4` | `start344` `screen_left` / `player_x` `W=4` | `start344` `screen_left` / `player_x` `W=16` | `start344` `screen_left` / `player_x` `W=64` | `start344` `player_x` `W=0` (diagnostic) |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -441,8 +438,9 @@ jump/duck/facing state, subpixel velocity, and enemy/block states still vary exp
 
 ### Theorem statement and L (R1)
 1. **Power-on RAM must stay fixed** (Section 2b): leaving power-on RAM arbitrary admits starting
-   in World 8-1 on the very first Start press via **`$07FD`** (`A+Start`, normal mode, not yet
-   noted in `docs/optimality.md`) as well as via **`$07FC`** (`B` + `Start`, hard mode).
+   in World 8-1 on the very first Start press via the **continue-world byte** (`A+Start`, normal
+   mode, not yet noted in `docs/optimality.md`) as well as via the **world-select flag** (`B` +
+   `Start`, hard mode).
 2. **`$2006`/`$2007` CHR-ROM read** (Section 1 & 2): pure **L** satisfies R1 because CHR-ROM
    bytes are one valid oracle sequence, but SMB reads 314 bytes of CHR-ROM via `$2007` on step
    23 and parses them as VRAM packets on step 24. Adding the 6-byte `$2006`/`$2007` CHR-ROM
@@ -451,16 +449,16 @@ jump/duck/facing state, subpixel velocity, and enemy/block states still vary exp
 3. **Side conditions of R1 & frame counting**: all 7 side conditions hold on all 1,030,359
    steps across 20 runs (`SP in [$E6, $FF]`, zero unofficial opcodes, zero RAM jumps, `$2002`
    always read between disabling and enabling NMI, NMI enabled only on the last write before
-   `RTI`, zero writes to `$2000` in the `$8057` idle loop).
+   `RTI`, zero writes to `$2000` in the ROM idle loop).
 
 ### Simplifications table (S1–S7)
 
 | # | Simplification in `docs/optimality.md` | What our measurements show |
 |---|---|---|
-| **S1** | Unknown state not read by play | **Confirmed in part, with real caveats.** 1,072 of 2,048 RAM bytes (52.3%: 668 never live-in + 404 live-in outside `R`) do not flow to end/scroll across 20 runs, and 0 CPU registers are live-in. **Caveat:** the sound engine's event-music state (`$00FE`, `$07B1`, `$07B4`), OAM byte `$0207`, and VRAM-buffer gates (`$0300-$0301`, `$0340`) **do** genuinely flow to play and cannot be made unknown wholesale. |
-| **S2** | Unknown ignored input | **Strongly confirmed, requires bit-level `$074A`.** Masking `$074A`'s 6 dead bits (`$074A & $30`) and dropping `$000D` collapses 65,536 two-controller inputs to **median 26, mean 19.32, max 50** distinct `RAM[R]` outcomes (and 4 on 34% of steps); controller 2 has zero effect after Start is pressed. Without bit-masking `$074A`, branching stays stuck at 256. |
-| **S3** | RNG factored out | Still needed; `$07A7-$07AD` is in `R` (7 bytes) and steps every frame. |
-| **S4** | 21-frame rule (`$077F`) | Confirmed in trace (`$077F` counts `20 -> 0` every 21 steps; level transitions align to reloads). |
+| **S1** | Unknown state not read by play | **Confirmed in part, with real caveats.** 1,072 of 2,048 RAM bytes (52.3%: 668 never live-in + 404 live-in outside `R`) do not flow to end/scroll across 20 runs, and 0 CPU registers are live-in. **Caveat:** the sound engine's event-music state (3 bytes), Sprite 1's OAM X byte, and 3 VRAM-buffer gate bytes **do** genuinely flow to play and cannot be made unknown wholesale. |
+| **S2** | Unknown ignored input | **Strongly confirmed, requires bit-level masking.** Masking the controller-1 bitmask byte's 6 dead bits and dropping the previous A/B byte collapses 65,536 two-controller inputs to **median 26, mean 19.32, max 50** distinct `RAM[R]` outcomes (and 4 on 34% of steps); controller 2 has zero effect after Start is pressed. Without bit-masking that byte, branching stays stuck at 256. |
+| **S3** | RNG factored out | Still needed; the 7-byte PRNG shift register is in `R` and steps every frame. |
+| **S4** | 21-frame rule | Confirmed in trace (the interval countdown cycles `20 -> 0` every 21 steps; level transitions align to reloads). |
 | **S5** | Coarse abstract states with bounded progress | **Mandatory.** Exact state enumeration fails even inside a 4-pixel corridor around the record (Section 5). Merging states over Y, subpixel velocity, animation, and enemy positions via coarse abstract invariants is required to span a level. |
-| **S6** | Per-level route graph | Confirmed: every area transition in all 18 runs is a clean reset of `screen_left` / `player_x` via `mode=1, task=0..3` aligned to lag frames. |
+| **S6** | Per-level route graph | Confirmed: every area transition in all 18 runs is a clean reset of `screen_left` / `player_x` via gameplay mode with task `0..3` aligned to lag frames. |
 | **S7** | Exact corridor around fastest runs | **Refuted as a standalone exact enumeration.** Even with an unproved `W = 4` pixel budget around `1715`, exact states exceed 647k (>2 GiB) in 12 frames. S7 only works if combined with aggressive abstraction/merging (S5) inside the corridor. |

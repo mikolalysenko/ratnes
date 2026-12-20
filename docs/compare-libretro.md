@@ -111,8 +111,8 @@ friends, so `host.c` registers video/audio/input callbacks *after*
 
 ## Calibration on `smb-warps-happylee.pad` (17,867 frames)
 
-Swept `--input-offset` over `-2..+2` (target ending: `$0770 == 2` and
-`$075F == 7`, world 8-4). Non-listed offsets in `-2..+2` failed in World 1-1.
+Swept `--input-offset` over `-2..+2` (target: the end condition of
+[docs/optimality.md](optimality.md)). Non-listed offsets in `-2..+2` failed in World 1-1.
 
 | Emulator | Default `--input-offset` | Runtime (17,867 f) | Ending frame | World/level transitions `(frame, mode, world-level)` |
 | --- | ---: | ---: | ---: | --- |
@@ -128,11 +128,11 @@ Swept `--input-offset` over `-2..+2` (target ending: `$0770 == 2` and
 | --- | ---: | ---: | ---: | --- | --- | ---: |
 | **Mesen 0.9.9** | `0` | 17,867 / 17,867 | 0 | none | — | 0 |
 | **FCEUmm** | `+1` | 17,866 / 17,866 | 0 | none | — | 0 |
-| **Nestopia 2.0.0** | `0` | 17,866 / 17,867 | 1 | `41` (`1`) | `$022C`: `F8` vs `00`; `$0230`: `F8` vs `00` | 0 |
+| **Nestopia 2.0.0** | `0` | 17,866 / 17,867 | 1 | `41` (`1`) | 2 OAM bytes: `F8` vs `00` | 0 |
 | **QuickNES** | `0`\* | 0 / 17,867 | 17,867 | `0` (`600`) | all 2,048 bytes (`00` vs `FF` fill) | 17,867 (uninitialized RAM) |
 
-\* For QuickNES aligned at its movie offset (`shift = -1`), **both**
-`$0750-$077F` (frames `42..17864`) and the entire zero-page `$0000-$00FF`
+\* For QuickNES aligned at its movie offset (`shift = -1`), **both** the
+48-byte game-state slice (frames `42..17864`) and the entire zero-page `$0000-$00FF`
 (frames `45..17864`) have **0 differing frames** across the entire run. All
 17,867 raw frame diffs come from QuickNES's hardcoded dirty `0xFF` RAM fill
 persisting in untouched bytes.
@@ -179,7 +179,7 @@ The disagreements across these five references fall cleanly into four classes:
 1. **Power-on RAM fill (`QuickNES`):** QuickNES hardcodes dirty `0xFF` RAM
    (e.g., `$0223` stays `FF` on every Blargg ROM, and untouched bytes differ on
    all 17,867 frames of SMB). It still agrees identically on SMB's active
-   zero-page (`$0000-$00FF`) and game-state slice (`$0750-$077F`).
+   zero-page (`$0000-$00FF`) and the 48-byte game-state slice.
 2. **Startup VBlank spin count (`$0200` / `$021F` / `$0224`):** on 6 of 10
    Blargg ROMs, the only byte separating FCEUmm (`0x0A`) and QuickNES (`0x15`)
    from Mesen 2 / Mesen 0.9.9 / Nestopia (`0x16`) is a single startup timing
@@ -188,7 +188,7 @@ The disagreements across these five references fall cleanly into four classes:
    "disagreeing from frame 1" even when the game/test logic is identical.
 3. **Transient frame-boundary / sampling blips (even Mesen 2 vs Mesen 0.9.9):**
    - On SMB, Nestopia differs on exactly **1** of 17,867 frames (`f=41`,
-     `$022C`/`$0230`: `F8` vs `00`, matching again at `f=42`).
+     two OAM bytes: `F8` vs `00`, matching again at `f=42`).
    - Even **Mesen 2.1.1 vs Mesen 0.9.9** differed transiently on **5 of 10**
      Blargg ROMs (`1-instr_timing`, `cpu_dummy_writes_oam`, `01-vbl_basics`,
      `ppu_open_bus`, `test_ppu_read_buffer`) before converging to exact

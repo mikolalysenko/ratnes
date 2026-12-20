@@ -65,7 +65,7 @@ bytes including pad 2, then releases pad 2 during the search suffix.
   side effects.
 - `VALUE`: unsigned hexadecimal integer (`u64`).
 
-Example: `ge:006D+0086:0050` holds when `(ram[0x006D] << 8) | ram[0x0086] >= 0x0050`.
+Example: `ge:0010+0011:0050` holds when `(ram[0x0010] << 8) | ram[0x0011] >= 0x0050`.
 
 ## How the search checks its answer
 
@@ -220,8 +220,8 @@ The Super Mario Bros. experiment starts at one state, after 195 frames
 of TASVideos #1715, at horizontal coordinate `$0028`. Each move holds
 one of `-,R,RB,RA,RBA,A,B,L` for a whole frame on controller 1 with
 controller 2 released and Reset off. Test only at the root and frame
-ends. The rule `--avoid eq:000E:0B` requires `$000E ≠ $0B` at **every**
-such boundary, including the root and the goal `ge:006D+0086:0029`.
+ends. The rule requires the player state byte not to hold the dying value at **every**
+such boundary, including the root and the goal (horizontal coordinate at least `$0029`).
 The first five complete layers contain the following states.
 
 | Depth | Distinct states | Growth |
@@ -273,7 +273,7 @@ RATNES_TIMEOUT=1200 tools/builder.sh run env RATNES=/work/build/ratnes-dev PYTHO
 **The move alphabet matters even here.** The published movie also takes
 six frames to cross the pixel, but begins this segment with `RL`, outside
 the eight moves. A shorter test with the new search checks the three-byte
-coordinate `006D+0086+0400`, including the fractional part. A dot below
+horizontal coordinate (page, pixel, and fractional subpixel). A dot below
 separates whole pixels and 256ths, both in hex.
 
 | Inputs from the same root | After four frames | After six frames |
@@ -282,7 +282,7 @@ separates whole pixels and 256ths, both in hex.
 | Hold `RB` | `0028.80` | `0029.10` |
 | Hold `R` | `0028.60` | `0028.D0` |
 
-With goal `ge:006D+0086+0400:0028A0`, the eight-move search exhausted
+With the goal set to reach at least `0028.A0`, the eight-move search exhausted
 depth four, reproducing the first four layer sizes above. Allowing
 `--buttons RL,RA,R` found `RL,RA,RL,RL` at depth four. The written
 movie replayed to `0028.A0`. The equal whole-pixel times do not imply

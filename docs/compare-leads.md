@@ -23,17 +23,17 @@ starting at power-on. RAM was traced separately through each reported difference
 
 | Title | f / r | bytes | window | n | First split after constant-offset alignment |
 |---|---:|---:|---:|---:|---|
-| Arkanoid | 4 / 4 | 1 | 7 | 19,056 | `$8021 LDA $2002`, `00 / 80` |
-| Final Fantasy II, #4521 | 4 / 4 | 1 | 8 | 26,099 | `$C04E` after `$4014`, Mesen one CPU cycle earlier at `$DC30` |
-| Final Fantasy III, #4523 | 4 / 4 | 1 | 8 | 7,826 | `$FF57 BIT $2002`, N clear / set |
-| Rollerblade Racer, #4211 | 4 / 4 | 3 | 8 | 25,543 | Mesen takes NMI at `$FD58` while ratnes executes `$EE7F` |
-| A Nightmare on Elm Street | 5 / 5 | 5 | 8 | 16,337 | `$801F LDY $2002`, `00 / 80` |
-| 720 Degrees | 8 / 8 | 5 | 10 | 52,296 | `$C106` after `$4014`, Mesen one CPU cycle later at `$C108` |
-| StarTropics | 15 / 15 | 72 | 17 | 25,351 | Mesen takes NMI at `$FFAD` while ratnes executes `$E5BE` |
-| Mega Man 3 | 18 / 18 | 1 | 20 | 53,495 | Mesen takes NMI at `$C000` while ratnes executes `$FEB5` |
-| DuckTales | 299 / 300 | 95 | 7 | 7,827 | `$FEEE LDA $2002`, `00 / 80` |
-| 3-D WorldRunner | 312 / 312 | 110 | 26 | 181,626 | Mesen takes NMI at `$FFC0` while ratnes executes `$FEEC` |
-| Marble Madness, #4349 | 3,756 / 3,759 | 11 | 9 | 7,827 | `$8209 LDA $2002`, `00 / 80` |
+| Arkanoid | 4 / 4 | 1 | 7 | 19,056 | load from `$2002`, `00 / 80` |
+| Final Fantasy II, #4521 | 4 / 4 | 1 | 8 | 26,099 | instruction after `$4014` write, Mesen one CPU cycle earlier |
+| Final Fantasy III, #4523 | 4 / 4 | 1 | 8 | 7,826 | test of `$2002`, N clear / set |
+| Rollerblade Racer, #4211 | 4 / 4 | 3 | 8 | 25,543 | Mesen takes NMI one instruction earlier |
+| A Nightmare on Elm Street | 5 / 5 | 5 | 8 | 16,337 | load from `$2002`, `00 / 80` |
+| 720 Degrees | 8 / 8 | 5 | 10 | 52,296 | instruction after `$4014` write, Mesen one CPU cycle later |
+| StarTropics | 15 / 15 | 72 | 17 | 25,351 | Mesen takes NMI one instruction earlier |
+| Mega Man 3 | 18 / 18 | 1 | 20 | 53,495 | Mesen takes NMI one instruction earlier |
+| DuckTales | 299 / 300 | 95 | 7 | 7,827 | load from `$2002`, `00 / 80` |
+| 3-D WorldRunner | 312 / 312 | 110 | 26 | 181,626 | Mesen takes NMI one instruction earlier |
+| Marble Madness, #4349 | 3,756 / 3,759 | 11 | 9 | 7,827 | load from `$2002`, `00 / 80` |
 
 For `BIT` the following P register exposes N. There is no basis here for inferring
 the entire byte from the ratnes log. In the four NMI rows ratnes enters the same
@@ -93,24 +93,25 @@ justifies changing a timing constant or removing an `UNPINNED` mark.
 ### StarTropics
 
 The image specifies NES 2.0 submapper 004:1. At 21/7 and 21/8 the initial NMI
-disagreement goes away. At index 26,474, `$81DA LDA $7167` returns `$71 / $00`.
-Both PCs are at 9:327 at 21/8. The difference survives the four ratnes divider
-alignments and the 19/8 and 20/8 probes. The 72 RAM differences survive too.
+disagreement goes away. At index 26,474, a load from a battery-RAM address in
+`$7000–$71FF` returns high-byte open bus / `$00`. Both PCs are at 9:327 at 21/8.
+The difference survives the four ratnes divider alignments and the 19/8 and 20/8
+probes. The 72 RAM differences survive too.
 
-The code writes bank select values with bit 5 set, writes `$30` to `$A001` at
-`$E065`, then selects `$66` at `$8000` just before the read. Under
+The code writes bank select values with bit 5 set, writes `$30` to `$A001` (MMC6
+RAM protect), then writes `$66` to `$8000` just before the read. Under
 [MMC6](https://www.nesdev.org/wiki/MMC6) this enables the lower 512-byte bank
 for reads and writes. At the baseline commit `mmc3.rt` uses the
 [MMC3](https://www.nesdev.org/wiki/MMC3) bit 7 test. It therefore disables
-the RAM, exposing the high operand byte `$71` on the bus. **Mesen's mapped read
+the RAM, exposing the high operand byte on the bus. **Mesen's mapped read
 is supported** for this board. Zero is contingent on RAM contents. A regression
 should write a distinctive byte, exercise the two enables separately and check
 the mirrors, so the test cannot pass just because the memory started at zero.
 
 ### Two different input devices
 
-**Arkanoid.** At 21/8 the first split moves to 44,594, `$8C09 LDA $4017`,
-`$40 / $50`. D4 accounts for the `$10` in `$0008`. The image specifies expansion
+**Arkanoid.** At 21/8 the first split moves to 44,594, a load from `$4017` returning
+`$40 / $50`. D4 accounts for the `$10` difference in one zero-page byte. The image specifies expansion
 device `$0F`, the [NES Arkanoid Vaus](https://www.nesdev.org/wiki/NES_2.0).
 At the original 25/7, disabling auto-configuration alone removes the difference
 at frame 4. All eight non-stack samples agree. At 19/8 with two standard pads
@@ -118,10 +119,9 @@ the common instruction prefix is 78,177 records, ending with the ratnes stream.
 [Standard controller wiring](https://www.nesdev.org/wiki/Controller_reading)
 supports ratnes for the specified pads. A run with a Vaus answers a different question.
 
-**A Nightmare on Elm Street.** At 21/8, split 41,934 is `$82EE LDA $4016,X` with
-X = 1, returning `$41 / $40`. After `STX $4016` with X = 1 then 0 at `$8299` and
-`$829D`, this is the ninth read from `$4017`. The first 24 observed D0 bits in
-Mesen, in read order, were
+**A Nightmare on Elm Street.** At 21/8, split 41,934 is an indexed read from `$4017`
+returning `$41 / $40`. After strobing `$4016` high then low, this is the ninth read
+from `$4017`. The first 24 observed D0 bits in Mesen, in read order, were
 
 | Devices | First eight | Next eight | Last eight |
 |---|---|---|---|
@@ -136,12 +136,12 @@ common prefix reaches the end of the ratnes trace at 73,418 instructions.
 
 ### Reset and input placement
 
-**Final Fantasy II and III.** Both inputs request reset at frame 4. In II,
-`$C04B STA $4014` precedes the one-cycle drift. In III the first `BIT` sees
+**Final Fantasy II and III.** Both inputs request reset at frame 4. In II, a
+write to `$4014` precedes the one-cycle drift. In III the first `$2002` test sees
 different VBL flags. At 19/8 with equal input offsets, the streams instead split at
-35,840 and 34,487, respectively. Ratnes fetches `$FE2E` and `$FF48` at CPU count
-116,745. Mesen still executes at `$0100` in each case. Check the reset event
-before blaming either mapper.
+35,840 and 34,487, respectively. Ratnes is already fetching inside the reset vector
+area at CPU count 116,745 while Mesen still executes on the stack page `$0100` in
+each case. Check the reset event before blaming either mapper.
 
 At 25/7, standard pads, zero offsets, frame 4 differs by one non-stack byte in
 each case. Removing just the reset from both inputs reduces both counts to zero.
@@ -167,11 +167,11 @@ in the movie, or to change MMC3 for this observation.
 
 | Title | Controlled rerun at equal frame and input indices, two standard pads | What remains open |
 |---|---|---|
-| 720 Degrees | At 21/8 the `$C103 STA $4014` drift disappears, leaving an NMI split at 60,909 (`$C372`). Ratnes alignment 2 or 3 with 18/8 matches all 86,429 records and all 12 RAM samples including stack. | At ratnes alignment 0, 16/8 and 17/8 also match all 12 RAM samples but split on `$C114 LDA $2002` at 32,664. RAM agreement alone misses this. Neither phase is established. |
-| Mega Man 3 | At 21/7 the NMI split becomes DMA drift, at 21/8 an interrupt split at 89,729. At 19/8 all 222,867 records and 22 complete RAM samples match, including `$007C` at frame 18. | The first split changes with phase. No isolated MMC3 IRQ defect in this experiment. |
+| 720 Degrees | At 21/8 the `$4014` write drift disappears, leaving an NMI split at 60,909. Ratnes alignment 2 or 3 with 18/8 matches all 86,429 records and all 12 RAM samples including stack. | At ratnes alignment 0, 16/8 and 17/8 also match all 12 RAM samples but split on a `$2002` read at 32,664. RAM agreement alone misses this. Neither phase is established. |
+| Mega Man 3 | At 21/7 the NMI split becomes DMA drift, at 21/8 an interrupt split at 89,729. At 19/8 all 222,867 records and 22 complete RAM samples match, including the differing zero-page byte at frame 18. | The first split changes with phase. No isolated MMC3 IRQ defect in this experiment. |
 | DuckTales | At 19/8 the 61,941-record common prefix ends with the ratnes stream. All 304 same-index non-stack samples agree, 293 including stack. | The sweep used a +1 shift. Even at 19/8 that shift produces **42** differences. At baseline the same-index count was 91. Start is on frame 300. No UxROM conclusion. |
 | 3-D WorldRunner | At 19/8 all 241,101 records and all 316 complete RAM samples match, including frame 312. | Delaying Start by one frame at 25/7 leaves **one** difference at 312. That is a distinct intervention. No UxROM conclusion. |
-| Marble Madness | At 19/8 all 84,332 records in the nine-frame window and 3,761 of 3,763 non-stack samples agree. Only `$0014` differs at 1,548 and 3,142, `07 / 08`. Frame 3,756 matches. | The old comparison combines input offset −1 and RAM shift +3. Removing both alone at 25/7 leaves 842 differences at 3,756. The startup trace cannot identify the first cause of a difference thousands of frames later. |
+| Marble Madness | At 19/8 all 84,332 records in the nine-frame window and 3,761 of 3,763 non-stack samples agree. Only one zero-page byte differs at 1,548 and 3,142, `07 / 08`. Frame 3,756 matches. | The old comparison combines input offset −1 and RAM shift +3. Removing both alone at 25/7 leaves 842 differences at 3,756. The startup trace cannot identify the first cause of a difference thousands of frames later. |
 
 For all five, NESdev supports a dependence on sampling phase or DMA alignment.
 **The evidence does not uniquely select a machine.** The 720 Degrees control is

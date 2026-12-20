@@ -39,7 +39,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `301` commits (`201,841` total lines: `33,535` Rattle `.rt`, `116,650` AnTT specs & proofs, `35,770` Python tests & comparison harness, `15,886` docs):
+Built across `301` commits (`201,842` total lines: `33,535` Rattle `.rt`, `116,650` AnTT specs & proofs, `35,770` Python tests & comparison harness, `15,887` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -63,11 +63,11 @@ Each clip below overlays live `ratnes` RAM telemetry, hardware-proof indicators,
 ![Exhaustive BFS lower bound on World 1-1 frames 194-200](docs/media/smb-1-1-bound.gif)
 
 From the single state after 195 frames of TASVideos #1715, the sequence
-`R,R,R,RB,R,R` reaches `X = $006D:$0086 = $0029` from `$0028` in six
+`R,R,R,RB,R,R` reaches horizontal coordinate `$0029` from `$0028` in six
 frames on replay. The search allows only `-,R,RB,RA,RBA,A,B,L`, each
 held on controller 1 for a whole frame, with controller 2 released and
-Reset off. Test RAM only at the root and each frame end. Require
-`$000E ≠ $0B` at every one of those boundaries, including the goal.
+Reset off. Test RAM only at the root and each frame end. Require the
+player state byte not to hold the dying value at every one of those boundaries, including the goal.
 
 **No shorter sequence in that search reaches `X ≥ $0029`**, assuming
 each CPU step in the [checker](docs/semantics-search.md) agrees with
@@ -88,13 +88,13 @@ prefix outside that theorem.
 
 ![Live physics envelope, Sprite-0 split, 21-frame rule dial, and 2 KiB RAM heatmap on World 1-1](docs/media/smb-1-1-physics.gif)
 
-Visualizes where formal console and game properties touch live gameplay: the horizontal speed ceiling (`$0057 ≤ +40`, i.e. `2.5 px/frame`) projecting a 20-frame forward reachability cone ahead of Mario, PPU scanline 31's Sprite-0 split (`$2002`), the 21-frame-rule bus countdown (`$077F`), and a live `64×32` heatmap of all 2,048 internal RAM bytes alongside proved hardware invariants (`NROM` ROM immutability, `55/101` APU fields masked by `ObsEq`, `3` PPU dots/cycle, and `513/514`-cycle OAM DMA).
+Visualizes where formal console and game properties touch live gameplay: the horizontal speed ceiling (`≤ +40`, i.e. `2.5 px/frame`) projecting a 20-frame forward reachability cone ahead of Mario, PPU scanline 31's Sprite-0 split (`$2002`), the 21-frame-rule bus countdown, and a live `64×32` heatmap of all 2,048 internal RAM bytes alongside proved hardware invariants (`NROM` ROM immutability, `55/101` APU fields masked by `ObsEq`, `3` PPU dots/cycle, and `513/514`-cycle OAM DMA).
 
 ### 3. Upper-Bound Certificate (`17,826 frames` · World 8-4 Bowser's Axe)
 
 ![World 8-4 Bowser's Axe victory predicate and exact master clock](docs/media/smb-8-4-axe.gif)
 
-Tracks the victory predicate (`ram[$075F] = 0x07 ∧ ram[$075C] = 0x03 ∧ ram[$0770] = 0x02`) firing at frame `17,865` on `ratnes`'s exact master clock: **`17,826 frames`** from first Start press to the axe = **`296 + 12,039,893 / 19,687,500 s`** (`0:04:56.611`, `6,370,407,156` master ticks; [docs/timing.md](docs/timing.md)).
+Tracks the end condition of [docs/optimality.md](docs/optimality.md) firing at frame `17,865` on `ratnes`'s exact master clock: **`17,826 frames`** from first Start press to the axe = **`296 + 12,039,893 / 19,687,500 s`** (`0:04:56.611`, `6,370,407,156` master ticks; [docs/timing.md](docs/timing.md)).
 
 ## Formal Statements About *Super Mario Bros.*
 
@@ -110,7 +110,7 @@ A selection of proved, search-established, and target statements over `ratnes`'s
 | **Exact dedup & codecs** | `SeenTable` compares full keys; APU (unconditional), cart & CPU codecs and `.rnm`/FM2 movies round-trip | **Proved** ([TableFunctional.antt](crates/search/proofs/TableFunctional.antt), `StateCodec.antt`, `crates/movie/proofs/`) |
 | **Lifted machine (`R1`)** | Every Reset-free NTSC console run projects to **L** (`≤` console ticks) or fails `safe_instr` | **Proved & discharged on `main`** (`R1Console.lower`/`.exact`, **no `Chips` premise**; scope: NTSC NROM, `vblank=false`, US NES pads; [semantics-r1.md](docs/semantics-r1.md)) |
 | **Certificate checker (`R3`) & `152f` bound** | `verify_certificate_bytes(prg, bytes) = Ok(T) ⇒ GameBoundSafe(L, T)` + `R1Console.lower` | **Proved on `main`** ([semantics-lift.md](docs/semantics-lift.md)): CI proof-checked `liftcheck` (`a7e40786`) **accepted `152` frames (`from-start`)** on real SMB in `225 s` (`738 MiB`) |
-| **Local lower bound (+1 px)** | From the single state after #1715's first 195 frames, no path shorter than six reaches `$006D:$0086 ≥ $0029` over `-,R,RB,RA,RBA,A,B,L` held one frame each on pad 1 with pad 2 released and Reset off. Check only the root and each frame end, requiring `$000E ≠ $0B` throughout those checks including the goal. | **Search-established (no CPU premise)** via `Direct.Answer` & sequencer monitor (`CI run 50644058349`, `15,902` states, `365 s`). The [host supplied the root](docs/search.md#what-the-first-search-shows). |
+| **Local lower bound (+1 px)** | From the single state after #1715's first 195 frames, no path shorter than six reaches horizontal coordinate `≥ $0029` over `-,R,RB,RA,RBA,A,B,L` held one frame each on pad 1 with pad 2 released and Reset off. Check only the root and each frame end, requiring the player state byte not to hold the dying value throughout those checks including the goal. | **Search-established (no CPU premise)** via `Direct.Answer` & sequencer monitor (`CI run 50644058349`, `15,902` states, `365 s`). The [host supplied the root](docs/search.md#what-the-first-search-shows). |
 | **Full-run upper bound** | `∃ u_1715` from `press-any:T` (f40) to `Victory` (f17,865) in `17,826` frames (`17,809` L-steps, `4:56.611`) | **Replay-verified** ([docs/timing.md](docs/timing.md)) |
 | **Potential & attack campaign** | `16,398`-step executable potential survives `1.0×10⁹` transitions; `3.99×10⁹` attack steps (`0` R1 safety violations, `0` faster runs, `6` console-confirmed anomalies) | **Measured (not proved)** ([lift-gap.md](docs/lift-gap.md), [lift-attack.md](docs/lift-attack.md)); earlier untrusted C checkers (`156`/`173`) withdrawn ([#32](https://github.com/mikolalysenko/ratnes/issues/32)), all 26 attacks pinned in `test_liftcheck.py` |
 | **State-key bisimulation** | `key(s₁) ≡ key(s₂) ⇒ ∀ u*, key(run(s₁, u*)) ≡ key(run(s₂, u*))` | **Target** (optional search pruning; `R1`/`R3` and `Direct.Answer` do not depend on it) |

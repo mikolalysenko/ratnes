@@ -39,19 +39,19 @@ run(s, u :: us)        = run(step_F(s, u), us)
 Console RAM observables used by the game (verified against the 17,868-frame trace in
 [timing.md](timing.md) and [mario-coverage.md](mario-coverage.md)):
 
-| Observable | RAM address(es) | Meaning in *Super Mario Bros.* |
+| Observable | Representation | Meaning in *Super Mario Bros.* |
 | --- | --- | --- |
-| `World(s)` | `$075F` | 0-based world (`0x00` = World 1, `0x03` = World 4, `0x07` = World 8) |
-| `Stage(s)` | `$075C` | 0-based displayed stage (`0x00`–`0x03`) |
-| `OperMode(s)` | `$0770` | `0x00` title, `0x01` gameplay, `0x02` victory |
-| `OperTask(s)` | `$0772` | `0x00` area load/init, `0x03` active gameplay |
-| `Alive(s)` | `$000E ≠ 0x0B` | `Player_State` is not dying (`0x0B`) |
-| `X(s)` | `($006D << 8) \| $0086` | 16-bit horizontal pixel coordinate |
-| `X_sub(s)` | `($006D << 16) \| ($0086 << 8) \| $0400` | 16.8 fixed-point horizontal position (`1/256` px) |
-| `Vx(s)` | `signed8($0057)` | Signed horizontal velocity (`vx / 16` px/frame) |
-| `Rule(s)` | `$077F` | `IntervalTimerControl`: 21-frame-rule countdown (`20 → 0 → 20`) |
+| `World(s)` | 1 RAM byte | 0-based world (0 = World 1, 3 = World 4, 7 = World 8) |
+| `Stage(s)` | 1 RAM byte | 0-based displayed stage (`0`–`3`) |
+| `Mode(s)` | 1 RAM byte | `0` title, `1` gameplay, `2` victory |
+| `Task(s)` | 1 RAM byte | `0` area load/init, `3` active gameplay |
+| `Alive(s)` | 1 RAM byte | Player state is not the dying value |
+| `X(s)` | 2 RAM bytes | 16-bit horizontal pixel coordinate (page, pixel) |
+| `X_sub(s)` | 3 RAM bytes | 16.8 fixed-point horizontal position (`1/256` px) |
+| `Vx(s)` | 1 signed RAM byte | Signed horizontal velocity (`vx / 16` px/frame) |
+| `Rule(s)` | 1 RAM byte | 21-frame-rule interval countdown (`20 → 0 → 20`) |
 | `Start(u)` | Either pad holds bit 3 for at least one executed cycle of the frame | `press-any:T`. With pad 2 released this equals the controller 1 split `press:T`. |
-| `Victory(s)` | `OperMode(s) = 0x02 ∧ World(s) = 0x07` | Bowser's axe hit in World 8-4 |
+| `Victory(s)` | End condition of [optimality.md](optimality.md) | Bowser's axe hit in World 8-4 |
 
 ---
 
@@ -129,8 +129,9 @@ Let $s_{195}$ be the state after 195 prefix frames of TASVideos #1715 (World 1-1
 at `X = 0x0028 = 40 px`) and $\Sigma_8 = \{\texttt{-}, \texttt{R}, \texttt{RB}, \texttt{RA}, \texttt{RBA}, \texttt{A}, \texttt{B}, \texttt{L}\}$.
 Each move holds the chosen byte on controller 1 for one whole frame.
 Controller 2 is released and Reset is off. Observe only the root and frame
-ends. `AllAlive` requires `$000E ≠ $0B` at **every** such boundary, including
-the root and the final state (`--avoid eq:000E:0B`).
+ends. `AllAlive` requires the player state byte not to hold the dying value
+at **every** such boundary, including the root and the final state. This restricts the paths
+covered by the bound. It is no claim that all paths stay alive.
 
 With `crates/cpu/src/monitor.rt` and `nes::watch::frame`, `Direct.Answer` in `crates/exact`
 quantifies over arbitrary raw `nes_run_frame_post` competitors with **no CPU premise**
@@ -140,7 +141,7 @@ distinct states at depths 1 through 5 (`15,902` total states, `28,186` edges), g
 
 $$\forall\, \vec{u} \in \Sigma_8^*,\quad |\vec{u}| < 6 \;\wedge\; \text{AllAlive}(s_{195}, \vec{u}) \implies X(\text{run}(s_{195}, \vec{u})) < \texttt{0x0029}$$
 
-The separate replay of `R,R,R,RB,R,R` reaches `$006D:$0086 = $0029` at depth 6.
+The separate replay of `R,R,R,RB,R,R` reaches horizontal coordinate `$0029` at depth 6.
 
 **Statement 9 — Replay-Verified Upper Bound (`Replay-verified`: [timing.md](timing.md))**
 The movie $\vec{u}_{1715}$ (TASVideos #1715, 17,867 frames) satisfies:
@@ -172,15 +173,15 @@ recorded edge, so it needs no correctness assumption on the producer's
 key, hash function or table.
 
 **Target 12 — Horizontal Speed Envelope & Collision Case-Split (`Target` — SMB Physics)**
-Across active gameplay (`OperMode = 1 ∧ OperTask = 3`), every frame transition $s \to s'$
+Across active gameplay (`Mode = 1 ∧ Task = 3`), every frame transition $s \to s'$
 satisfies one of three exhaustive cases:
 
 1. *Normal physics step:* $-40 \le \text{Vx}(s') \le +40$ and
    $X_{\text{sub}}(s') - X_{\text{sub}}(s) \le \texttt{0x0280}$ (`2.50` px/frame).
 2. *Collision wall-ejection / springboard / vine edge cases:* SMB's collision, springboard scroll,
-   and vine routines can jump `$0086` or scroll `+4 px` on a single step (confirmed by the
+   and vine routines can jump horizontal position or scroll `+4 px` on a single step (confirmed by the
    `3.99B`-step attack campaign), so any sound progress measure must be amortized or case-split.
-3. *Area/pipe transition:* `OperTask` leaves `0x03` and resets `$006D/$0086` to a destination entry.
+3. *Area/pipe transition:* the mode task leaves active gameplay and resets the horizontal position to a destination entry.
 
 *Why the case split matters:* a naive speed bound `ΔX ≤ 2.5 px/f` is **false** (directly
 falsified in World 3-1 and on wall-clips). Encoding the sound potential (`lift-gap.md`) as
@@ -194,7 +195,7 @@ frame-rule bus:
 
 $$\Delta f_{\text{stage}} \;\ge\; \Delta f_{\text{phys}} + \big((\phi_0 - \Delta f_{\text{phys}}) \bmod 21\big)$$
 
-*(In `8-4`, touching the axe sets `OperMode = 2` directly without waiting for the 21-frame bus;
+*(In `8-4`, touching the axe enters victory mode directly without waiting for the 21-frame bus;
 pipes within a level also bypass the 21-step wait.)*
 
 **Target 14 — Scaling from `T = 152` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
@@ -232,9 +233,9 @@ for interactive proof-guided search.
 
 | Recording | What is overlaid on live gameplay | Proof interaction shown |
 | --- | --- | --- |
-| [smb-1-1-bound.gif](media/smb-1-1-bound.gif) | 6× pixel loupe on `X = 0x0028 → 0x0029`, subpixel accumulator `$0400`, live BFS layer counts (`8 → 6,217`) | Exhaustive lower bound (`≥ 6f` for `+1 px`) colliding with the `>20k` frontier cap |
-| [smb-1-1-physics.gif](media/smb-1-1-physics.gif) | Max-speed forward cone (`vx ≤ +40`), Sprite-0 scanline `31`, 21-frame bus dial (`$077F`), live `64×32` 2 KiB RAM heatmap | How physics invariants, hardware proofs (`ObsEq`, `NROM`, `DMA`), and RAM activity meet on every frame |
-| [smb-8-4-axe.gif](media/smb-8-4-axe.gif) | Axe hitbox goal predicate (`$0770 = 0x02 ∧ $075F = 0x07`), exact master-clock counter, 8-stage warp profile | Concrete upper-bound witness (`17,826 frames` / `6,370,407,156` master ticks) |
+| [smb-1-1-bound.gif](media/smb-1-1-bound.gif) | 6× pixel loupe on `X = 0x0028 → 0x0029`, subpixel accumulator, live BFS layer counts (`8 → 6,217`) | Exhaustive lower bound (`≥ 6f` for `+1 px`) colliding with the `>20k` frontier cap |
+| [smb-1-1-physics.gif](media/smb-1-1-physics.gif) | Max-speed forward cone (`vx ≤ +40`), Sprite-0 scanline `31`, 21-frame bus dial, live `64×32` 2 KiB RAM heatmap | How physics invariants, hardware proofs (`ObsEq`, `NROM`, `DMA`), and RAM activity meet on every frame |
+| [smb-8-4-axe.gif](media/smb-8-4-axe.gif) | Axe hitbox end condition ([optimality.md](optimality.md)), exact master-clock counter, 8-stage warp profile | Concrete upper-bound witness (`17,826 frames` / `6,370,407,156` master ticks) |
 
 ### Six Ways to Visualize Proof Structure on a Running Game
 
@@ -248,7 +249,7 @@ for interactive proof-guided search.
 2. **2 KiB RAM & 13 KiB State-Key Proof Heatmap (Observability & Taint View)**
    Render internal RAM (`$0000–$07FF`) as a `64×32` byte grid beside a chip-state strip,
    color-coded by proof role:
-   - **Emerald** — variables appearing in the goal or invariant predicate (`$0057`, `$006D`, `$0086`, `$0400`, `$077F`, `$0770`, `$075F`).
+   - **Emerald** — variables appearing in the goal or invariant predicate (velocity, horizontal page/pixel/subpixel, frame-rule countdown, mode, and world).
    - **Amber / Cyan** — hot bytes mutating this frame / causally reachable from `$4016` inputs.
    - **Masked / Dim** — state **proved irrelevant** by non-interference theorems (`55 / 101` APU fields via `Observability.antt`, host counters via `CountersDoNotSteer`, and 40 KiB immutable NROM).
    Watching the masked region grow as new non-interference theorems land makes state-space
@@ -262,7 +263,7 @@ for interactive proof-guided search.
    or a frontier survivor.
 
 4. **21-Frame-Rule Phase Wheel & Time-to-Bus Waterfall**
-   Pair the spinning `$077F` (`20 → 0`) phase wheel with a stage-by-stage bar chart comparing
+   Pair the spinning interval-timer (`20 → 0`) phase wheel with a stage-by-stage bar chart comparing
    each stage's **continuous physics lower bound** against its **bus-quantized lower bound**
    (highlighting the `0..20` waiting frames at the flagpole/pipe bus). This immediately shows
    which stages have slack inside a frame rule versus which are tight to the single frame.

@@ -153,10 +153,10 @@ frame 0, `|1|........|........||`). Its `romChecksum` MD5
 (`sha1` of file `33d23c2f2cfa4c9efec87f7bc1321ce3ce6c89bd`, mapper 0, 32 KiB
 PRG / 8 KiB CHR).
 
-- **Mesen 2.1.1 (`--input-offset 0`, 34.50 s):** reaches the ending
-  (`$0770 == 2` and `$075F == 7`, world 8-4) at frame **17865** (2 ending
+- **Mesen 2.1.1 (`--input-offset 0`, 34.50 s):** reaches the end condition of
+  [docs/optimality.md](optimality.md) at frame **17865** (2 ending
   frames captured: 17865 and 17866). Recorded transitions
-  `(frame, mode $0770, world $075F+1, level $075C+1)`:
+  `(frame, mode, world, level)`:
   `(0, 0, 1, 1) -> (40, 1, 1, 1) -> (1942, 1, 1, 2) -> (3764, 1, 4, 1) -> (6040, 1, 4, 2) -> (7721, 1, 8, 1) -> (10811, 1, 8, 2) -> (12954, 1, 8, 3) -> (15055, 1, 8, 4) -> (17865, 2, 8, 4)`.
   Saved as `~/.cache/ratnes/work/mame/traces/mesen_smb_off0.ramtrace.gz` and
   `.ramtrace.json`.
@@ -164,8 +164,8 @@ PRG / 8 KiB CHR).
   interfered with port 0 input delivery in `--testrunner` mode, so the temporary
   Mesen tracer sets port 0 only via `emu.setInput(e, 0, 0)`.)
 - **MAME 0.289:** pending `mame` installation. Once available, sweep
-  `--input-offset` over `-2..+2` and record the offset reaching `$0770 == 2`
-  and `$075F == 7`.
+  `--input-offset` over `-2..+2` and record the offset reaching the end condition
+  of [docs/optimality.md](optimality.md).
 
 ## Survey of other reference systems
 
@@ -297,6 +297,6 @@ MAME is already installed:
    and `read_u8` timing, and update the results table above.
 3. Run `tools/compare/mame/trace.py` on `~/.cache/ratnes/work/mame/roms/smb.nes`
    with `~/.cache/ratnes/work/mame/smb-warps-happylee.pad` across
-   `--input-offset` values `-2..+2`, confirm which offset reaches `$0770 == 2`
-   and `$075F == 7`, compare against `mesen_smb_off0.ramtrace.gz`, and record
+   `--input-offset` values `-2..+2`, confirm which offset reaches the end condition
+   of [docs/optimality.md](optimality.md), compare against `mesen_smb_off0.ramtrace.gz`, and record
    that default in `trace.py` and this document.
