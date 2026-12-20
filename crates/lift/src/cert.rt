@@ -13,6 +13,7 @@ use crate::state::power_on;
 
 pub const CERT_VERSION: u16 = 1;
 pub const FLAG_WAIT_FOR_START: u16 = 1;
+pub const FLAG_REQUIRE_DMC_SILENT: u16 = 2;
 pub const MAX_NODES_LIMIT: u32 = 1_048_576;
 pub const NO_INPUT_TREE: u32 = 0xFFFF_FFFF;
 
@@ -88,6 +89,7 @@ pub struct MemberRec {
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
 pub struct Certificate {
     pub wait_for_start: bool,
+    pub require_dmc_silent: bool,
     pub bound_t: u32,
     pub init_member: u32,
     pub all_states_member: u32,
@@ -118,6 +120,7 @@ pub enum CertError {
     BadAllStates,
     BadInitMember,
     GoalViolation,
+    DmcActive,
     UnsupportedStep,
     OutOfFuel,
     UncoveredSuccessor,
@@ -151,7 +154,7 @@ fn check_abs_byte(b: AbsByte, allow_partial: bool) -> Result<(), CertError> {
     Ok(())
 }
 
-fn parse_header(bytes: &[u8]) -> Result<(bool, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), CertError>
+fn parse_header(bytes: &[u8]) -> Result<(u16, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), CertError>
     ensures ok {
         (v : _) → result ≡ Ok v
         → 64 + v.6 * 4 + v.7 * 56 + v.8 * 4 + v.9 * 16 + v.10 * 4 ≡ length bytes.now
@@ -167,7 +170,7 @@ fn parse_header(bytes: &[u8]) -> Result<(bool, u32, u32, u32, u32, u32, u32, u32
         return Err(CertError::BadVersion);
     }
     let flags = read_u16(bytes, 6);
-    if (flags & !FLAG_WAIT_FOR_START) != 0 {
+    if (flags & !(FLAG_WAIT_FOR_START | FLAG_REQUIRE_DMC_SILENT)) != 0 {
         return Err(CertError::BadFlags);
     }
     let mut r: usize = 48;
@@ -198,7 +201,7 @@ fn parse_header(bytes: &[u8]) -> Result<(bool, u32, u32, u32, u32, u32, u32, u32
         return Err(CertError::BadLength);
     }
     Ok((
-        (flags & FLAG_WAIT_FOR_START) != 0,
+        flags,
         bound_t,
         init_member,
         all_states_member,
@@ -313,7 +316,7 @@ fn parse_input_nodes(bytes: &[u8], off: usize, count: usize) -> Result<Vec<Input
 
 /// Parses an RLFT v1 binary certificate and validates structural fields.
 pub fn parse_certificate(bytes: &[u8], allow_partial_masks: bool) -> Result<Certificate, CertError> {
-    let (wait_for_start, bound_t, init_member, all_states_member, max_nodes, prg_len,
+    let (flags, bound_t, init_member, all_states_member, max_nodes, prg_len,
          gc, mc, rc, ic, tc) = parse_header(bytes)?;
     let g_off = HEADER_BYTES;
     let m_off = g_off + (gc as usize) * GOAL_BYTES;
@@ -336,7 +339,8 @@ pub fn parse_certificate(bytes: &[u8], allow_partial_masks: bool) -> Result<Cert
         ti += 1;
     }
     let cert = Certificate {
-        wait_for_start,
+        wait_for_start: (flags & FLAG_WAIT_FOR_START) != 0,
+        require_dmc_silent: (flags & FLAG_REQUIRE_DMC_SILENT) != 0,
         bound_t,
         init_member,
         all_states_member,
@@ -871,28 +875,63 @@ fn check_member_split(cert: &Certificate, i: usize) -> Result<(), CertError>
     }
 }
 
-fn find_subsuming(nodes: &[ExecNode], target: &ExecNode) -> bool
+const PC_BUCKETS: usize = 4096;
+const NO_BUCKET_NODE: u32 = 0xFFFF_FFFF;
+
+fn init_pc_buckets() -> Vec<u32>
+    ensures len_eq { length result ≡ 4096 }
+{
+    let mut b: Vec<u32> = Vec::new();
+    let mut k: usize = 0;
+    while k < PC_BUCKETS {
+        b.push(NO_BUCKET_NODE);
+        k += 1;
+    }
+    b
+}
+
+fn find_subsuming(
+    nodes: &[ExecNode],
+    buckets: &[u32],
+    next: &[u32],
+    target: &ExecNode,
+) -> bool
+    requires lens { (length buckets.now ≡ 4096) × (length next.now ≡ length nodes.now) }
     ensures sem { result ≡ true → specs.NodeInListSubsumed nodes.now target.now }
 {
-    let mut j: usize = 0;
-    while j < nodes.len() {
+    let h = (target.st.regs.pc as usize) % PC_BUCKETS;
+    let mut cur = buckets[h];
+    let mut fuel = nodes.len();
+    while fuel > 0 && cur != NO_BUCKET_NODE && (cur as usize) < nodes.len() {
+        let j = cur as usize;
         if nodes[j].subsumes(target) {
             return true;
         }
-        j += 1;
+        cur = next[j];
+        fuel -= 1;
     }
     false
 }
 
-fn find_loop_partner(nodes: &[ExecNode], target: &ExecNode) -> Option<usize>
+fn find_loop_partner(
+    nodes: &[ExecNode],
+    buckets: &[u32],
+    next: &[u32],
+    target: &ExecNode,
+) -> Option<usize>
+    requires lens { (length buckets.now ≡ 4096) × (length next.now ≡ length nodes.now) }
     ensures sem { (idx : ℕ) → result ≡ Some idx → idx < length nodes.now }
 {
-    let mut j: usize = 0;
-    while j < nodes.len() {
+    let h = (target.st.regs.pc as usize) % PC_BUCKETS;
+    let mut cur = buckets[h];
+    let mut fuel = nodes.len();
+    while fuel > 0 && cur != NO_BUCKET_NODE && (cur as usize) < nodes.len() {
+        let j = cur as usize;
         if target.same_loop_core(&nodes[j]) {
             return Some(j);
         }
-        j += 1;
+        cur = next[j];
+        fuel -= 1;
     }
     None
 }
@@ -903,15 +942,24 @@ fn check_successor(
     cur: &ExecNode,
     so: &StepOut,
     nodes: &mut Vec<ExecNode>,
+    buckets: &mut Vec<u32>,
+    next: &mut Vec<u32>,
 ) -> Result<(), CertError>
     requires valid { specs.CertStructOk cert.now }
     requires cap { length nodes.old ≤ cert.now.max_nodes }
+    requires lens { (length buckets.old ≡ 4096) × (length next.old ≡ length nodes.old) }
     requires m_valid {
         (m.aux1 + m.default_target_len ≤ length cert.now.targets)
         × (so.now.node.latched ≡ true → so.now.node.leaf_idx < length cert.now.input_nodes)
     }
     ensures sem { specs.CheckSuccSound cert.now m cur.now so.now nodes.old nodes.new result }
+    ensures out_lens { (length buckets.new ≡ 4096) × (length next.new ≡ length nodes.new) }
 {
+    if cert.require_dmc_silent {
+        if so.node.st.dmc_active != TB_FALSE {
+            return Err(CertError::DmcActive);
+        }
+    }
     if so.node.cost.covers_h(m.h) {
         return Ok(());
     }
@@ -930,19 +978,23 @@ fn check_successor(
         }
         return Err(CertError::UncoveredSuccessor);
     }
-    if find_subsuming(nodes, &so.node) {
+    if find_subsuming(nodes, buckets, next, &so.node) {
         return Ok(());
     }
-    let to_push = match find_loop_partner(nodes, &so.node) {
+    let to_push = match find_loop_partner(nodes, buckets, next, &so.node) {
         Some(_) => so.node.widen_tick(),
         None => so.node,
     };
-    if find_subsuming(nodes, &to_push) {
+    if find_subsuming(nodes, buckets, next, &to_push) {
         return Ok(());
     }
     if nodes.len() >= (cert.max_nodes as usize) {
         return Err(CertError::OutOfFuel);
     }
+    let idx = nodes.len() as u32;
+    let h = (to_push.st.regs.pc as usize) % PC_BUCKETS;
+    next.push(buckets[h]);
+    buckets[h] = idx;
     nodes.push(to_push);
     Ok(())
 }
@@ -965,6 +1017,11 @@ fn check_member_stepped(prg: &[u8], cert: &Certificate, i: usize) -> Result<(), 
         leaf_idx: 0,
     };
     let mut nodes: Vec<ExecNode> = Vec::new();
+    let mut buckets = init_pc_buckets();
+    let mut next: Vec<u32> = Vec::new();
+    let seed_h = (seed.st.regs.pc as usize) % PC_BUCKETS;
+    next.push(buckets[seed_h]);
+    buckets[seed_h] = 0;
     nodes.push(seed);
     let mut head: usize = 0;
     while head < nodes.len() {
@@ -973,13 +1030,18 @@ fn check_member_stepped(prg: &[u8], cert: &Certificate, i: usize) -> Result<(), 
             if goal_may_hold(&cert.goals, &cur.st) {
                 return Err(CertError::GoalViolation);
             }
+            if cert.require_dmc_silent {
+                if cur.st.dmc_active != TB_FALSE {
+                    return Err(CertError::DmcActive);
+                }
+            }
             let mut step_out: Vec<StepOut> = Vec::new();
             if !abs_step_all(prg, &cur, &leaves, &mut step_out) {
                 return Err(CertError::UnsupportedStep);
             }
             let mut k: usize = 0;
             while k < step_out.len() {
-                check_successor(cert, m, &cur, &step_out[k], &mut nodes)?;
+                check_successor(cert, m, &cur, &step_out[k], &mut nodes, &mut buckets, &mut next)?;
                 k += 1;
             }
         }
@@ -991,12 +1053,15 @@ fn check_member_stepped(prg: &[u8], cert: &Certificate, i: usize) -> Result<(), 
 /// Checks a parsed RLFT v1 certificate against NROM PRG ROM `prg`.
 ///
 /// **Theorem R3**: if `check_certificate(prg, cert)` returns `Ok(bound_t)`,
-/// then `GameBound prg (goal_holds_spec cert.goals) bound_t cert.wait_for_start`
-/// holds for every run of **L** from power-on.
+/// then `GameBoundSafe safe_instr prg (goal_holds_spec cert.goals) bound_t cert.wait_for_start`
+/// holds for every run of **L** from power-on (and if `cert.require_dmc_silent`,
+/// `DmcSilentBound prg bound_t cert.wait_for_start` also holds).
 pub fn check_certificate(prg: &[u8], cert: &Certificate) -> Result<u32, CertError>
     ensures r3 {
         (t : ℕ) → result ≡ Ok t
-        → specs.GameBound prg.now (specs.goal_holds_spec cert.now.goals) t cert.now.wait_for_start
+        → specs.GameBoundSafe specs.safe_instr prg.now (specs.goal_holds_spec cert.now.goals) t cert.now.wait_for_start
+          × (cert.now.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now t cert.now.wait_for_start)
     }
 {
     if prg.is_empty() {
@@ -1028,7 +1093,9 @@ pub fn verify_certificate_bytes(prg: &[u8], bytes: &[u8]) -> Result<u32, CertErr
     ensures r3 {
         (t : ℕ) → result ≡ Ok t
         → (cert : types.cert-Certificate)
-          × specs.GameBound prg.now (specs.goal_holds_spec cert.goals) t cert.wait_for_start
+          × specs.GameBoundSafe specs.safe_instr prg.now (specs.goal_holds_spec cert.goals) t cert.wait_for_start
+          × (cert.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now t cert.wait_for_start)
     }
 {
     let cert = parse_certificate(bytes, true)?;

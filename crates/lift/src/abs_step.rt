@@ -155,6 +155,102 @@ fn emit_instr_out(
     }
 }
 
+/// Emits finished instruction successor nodes after 1 or 2 arbitrary bus reads.
+fn emit_instr_out_any(
+    cur: &ExecNode,
+    acc: AbsBus,
+    regs_list: &[AbsRegs],
+    out: &mut Vec<StepOut>,
+)
+    requires small_cycles { acc.cycles + 2 < 16 }
+    requires valid_oe { acc.prev_oe ≡ 0 }
+    ensures sem { specs.EmitInstrOutAnySound cur.now acc regs_list.now out.old out.new }
+{
+    let mut i: usize = 0;
+    while i < regs_list.len() {
+        let base_st = acc.finish_after_any_reads(&cur.st, regs_list[i], 2);
+        out.push(StepOut {
+            node: ExecNode {
+                st: base_st,
+                cost: cur.cost.after_instr(),
+                has_nmi: cur.has_nmi,
+                latched: cur.latched,
+                leaf_idx: cur.leaf_idx,
+            },
+            is_nmi: false,
+            is_rti: false,
+        });
+        i += 1;
+    }
+}
+
+/// Joins `st.ram_at(base + k)` across all bytes `k` in `0..256` matching `idx`.
+fn abs_read_ram_masked(st: &AbsState, base: u16, idx: AbsByte) -> AbsByte
+    requires in_ram { base + 256 ≤ 8192 }
+    ensures sem { specs.AbsReadRamMaskedSound st.now base idx result }
+{
+    let mut any = false;
+    let mut acc = AbsByte::unknown();
+    let mut k: u16 = 0;
+    while k < 256 {
+        let kb = k as u8;
+        if (kb & idx.mask) == idx.val {
+            let b = st.ram_at(base + k);
+            if !any {
+                acc = b;
+                any = true;
+            } else {
+                acc = acc.join(b);
+            }
+        }
+        k += 1;
+    }
+    acc
+}
+
+/// Applies a read-only RAM access at `base + idx` for non-exact `idx` (`base < $1F00`),
+/// joining only RAM slots consistent with `idx`'s known-bit mask.
+fn abs_apply_ram_read_masked(
+    cur: &ExecNode,
+    mut acc: AbsBus,
+    r: AbsRegs,
+    op: u8,
+    base: u16,
+    idx: AbsByte,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+)
+    requires small_cycles { acc.cycles < 14 }
+    requires valid_oe { acc.prev_oe ≡ 0 }
+    requires in_ram { base + 256 ≤ 8192 }
+    requires read_only { (specs.is_store_tag op ≡ false) × (specs.is_rmw_tag op ≡ false) }
+    ensures sem { specs.AbsApplyRamReadMaskedSound cur.now acc r op base idx leaves.now out.old out.new }
+{
+    acc.read_pure();
+    let val = abs_read_ram_masked(&cur.st, base, idx);
+    let mut regs_out: Vec<AbsRegs> = Vec::new();
+    abs_ops::abs_apply_read(r, op, val, &mut regs_out);
+    emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+}
+
+/// Applies a read-only access at an arbitrary unknown 16-bit address (1 or 2 reads).
+fn abs_apply_any_read(
+    cur: &ExecNode,
+    acc: AbsBus,
+    r: AbsRegs,
+    op: u8,
+    out: &mut Vec<StepOut>,
+)
+    requires small_cycles { acc.cycles + 2 < 16 }
+    requires valid_oe { acc.prev_oe ≡ 0 }
+    requires read_only { (specs.is_store_tag op ≡ false) × (specs.is_rmw_tag op ≡ false) }
+    ensures sem { specs.AbsApplyAnyReadSound cur.now acc r op out.old out.new }
+{
+    let mut regs_out: Vec<AbsRegs> = Vec::new();
+    abs_ops::abs_apply_read(r, op, AbsByte::unknown(), &mut regs_out);
+    emit_instr_out_any(cur, acc, &regs_out, out);
+}
+
 /// Applies a read/write/RMW operation at a known effective address `eff`.
 fn abs_apply_mem_known(
     prg: &[u8],
@@ -364,7 +460,11 @@ fn abs_step_abs_modes(
         true
     } else if acc.prev_oe == 0 && base < 0x1F00 {
         acc.read_pure();
-        abs_apply_mem_range(cur, acc, r, op, base, 256, false, leaves, out);
+        if !ops::is_store(op) && !ops::is_rmw(op) {
+            abs_apply_ram_read_masked(cur, acc, r, op, base, idx, leaves, out);
+        } else {
+            abs_apply_mem_range(cur, acc, r, op, base, 256, false, leaves, out);
+        }
         true
     } else if acc.prev_oe == 0 && base >= 0x8000 && base <= 0xFEFF {
         acc.read_pure();
@@ -414,25 +514,40 @@ fn abs_step_ind_modes(
         acc.read(b1_next as u16);
         let lo = cur.st.ram_at(b1 as u16);
         let hi = cur.st.ram_at(b1_next as u16);
-        if !lo.is_exact() || !hi.is_exact() { return false; }
-        let base = u16_of(lo.val, hi.val);
-        if cur.st.regs.y.is_exact() {
-            let yv = cur.st.regs.y.val;
-            if ops::is_store(op) || ops::is_rmw(op) || page_crossed(lo.val, yv) {
-                acc.read(unfixed_addr(lo.val, hi.val, yv));
+        if !lo.is_exact() || !hi.is_exact() {
+            if !ops::is_store(op) && !ops::is_rmw(op) && acc.prev_oe == 0 {
+                abs_apply_any_read(cur, acc, r, op, out);
+                true
+            } else {
+                false
             }
-            abs_apply_mem_known(prg, cur, acc, r, op, base.wrapping_add(yv as u16), leaves, out);
-            true
-        } else if base < 0x1F00 {
-            acc.read_pure();
-            abs_apply_mem_range(cur, acc, r, op, base, 256, false, leaves, out);
-            true
-        } else if base >= 0x8000 && base <= 0xFEFF {
-            acc.read_pure();
-            abs_apply_mem_range(cur, acc, r, op, 0, 0, true, leaves, out);
-            true
         } else {
-            false
+            let base = u16_of(lo.val, hi.val);
+            if cur.st.regs.y.is_exact() {
+                let yv = cur.st.regs.y.val;
+                if ops::is_store(op) || ops::is_rmw(op) || page_crossed(lo.val, yv) {
+                    acc.read(unfixed_addr(lo.val, hi.val, yv));
+                }
+                abs_apply_mem_known(prg, cur, acc, r, op, base.wrapping_add(yv as u16), leaves, out);
+                true
+            } else if base < 0x1F00 {
+                acc.read_pure();
+                if !ops::is_store(op) && !ops::is_rmw(op) {
+                    abs_apply_ram_read_masked(cur, acc, r, op, base, cur.st.regs.y, leaves, out);
+                } else {
+                    abs_apply_mem_range(cur, acc, r, op, base, 256, false, leaves, out);
+                }
+                true
+            } else if base >= 0x8000 && base <= 0xFEFF {
+                acc.read_pure();
+                abs_apply_mem_range(cur, acc, r, op, 0, 0, true, leaves, out);
+                true
+            } else if !ops::is_store(op) && !ops::is_rmw(op) && acc.prev_oe == 0 {
+                abs_apply_any_read(cur, acc, r, op, out);
+                true
+            } else {
+                false
+            }
         }
     }
 }
@@ -531,6 +646,21 @@ fn abs_step_rts_rti(
     }
 }
 
+fn jsr_b2_after(pc2: u16, sp0: u16, sp1: u16, b2: u8) -> u8
+    ensures sem {
+        (m : specs.Mem) → m pc2 ≡ b2
+        → specs.mem_write (specs.mem_write m sp0 ((pc2 / 256) % 256)) sp1 (pc2 % 256) pc2 ≡ result
+    }
+{
+    if pc2 == sp1 {
+        (pc2 % 256) as u8
+    } else if pc2 == sp0 {
+        (pc2 >> 8) as u8
+    } else {
+        b2
+    }
+}
+
 fn abs_step_ctrl_modes(
     prg: &[u8],
     cur: &ExecNode,
@@ -577,12 +707,15 @@ fn abs_step_ctrl_modes(
         if !r.s.is_exact() { return false; }
         let s0 = r.s.val;
         let s1 = s0.wrapping_sub(1);
-        acc.read(stack_addr(s0));
-        acc.write(stack_addr(s0), AbsByte::exact((pc2 >> 8) as u8));
-        acc.write(stack_addr(s1), AbsByte::exact((pc2 % 256) as u8));
+        let sp0 = stack_addr(s0);
+        let sp1 = stack_addr(s1);
+        let b2_after = jsr_b2_after(pc2, sp0, sp1, b2);
+        acc.read(sp0);
+        acc.write(sp0, AbsByte::exact((pc2 >> 8) as u8));
+        acc.write(sp1, AbsByte::exact((pc2 % 256) as u8));
         acc.read(pc2);
         r.s = AbsByte::exact(s0.wrapping_sub(2));
-        r.pc = u16_of(b1, b2);
+        r.pc = u16_of(b1, b2_after);
         let regs_list = [r];
         emit_instr_out(cur, acc, &regs_list, leaves, false, out);
         true
@@ -648,9 +781,59 @@ fn abs_step_stack_brk(
     }
 }
 
+/// Checks the four `safe_instr` conditions from `crates/lift/specs/Safety.antt`:
+/// 1. `PC ∈ 0x8000..=0xFFFD` (opcode and both operand bytes in cartridge PRG ROM)
+/// 2. `I` flag (bit 2 of `P`) is known set (`1`)
+/// 3. instruction is not `BRK`
+/// 4. instruction is not a read-modify-write whose effective address can equal `0x4016`
+///    (absolute or absolute,X with `X` included).
+pub fn abs_safe_instr(prg: &[u8], st: &AbsState, mode: u8) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true
+        → (s : specs.LState) (pads : specs.Pads) (m : specs.Mem) (k : specs.Instr)
+        → specs.StateInAbs st.now s → specs.PadsValid pads → specs.MemAgrees prg.now s pads m
+        → specs.mode_tag k.mode k.op ≡ mode
+        → specs.safe_instr s.regs m k ≡ true
+    }
+{
+    if !st.regs.pc_known {
+        return false;
+    }
+    let pc = st.regs.pc;
+    if pc < 0x8000 {
+        return false;
+    }
+    if pc > 0xFFFD {
+        return false;
+    }
+    if st.regs.p.bit_known(2) != TB_TRUE {
+        return false;
+    }
+    if mode == decode::MODE_BRK {
+        return false;
+    }
+    let b1 = prg_read(prg, pc + 1);
+    let b2 = prg_read(prg, pc + 2);
+    let base = u16_of(b1, b2);
+    if mode == decode::MODE_ABS_RMW {
+        if base == 0x4016 {
+            return false;
+        }
+    } else if mode == decode::MODE_ABX_RMW {
+        let diff = 0x4016u16.wrapping_sub(base);
+        if diff < 256 {
+            if (diff & (st.regs.x.mask as u16)) == (st.regs.x.val as u16) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Abstract instruction step covering every concrete `StepInstr` out of `cur`.
-/// Returns `false` if `OfficialAt` cannot be guaranteed or the step cannot be
-/// over-approximated without losing control flow.
+/// Returns `false` if `SafeAt safe_instr` cannot be guaranteed or the step
+/// cannot be over-approximated without losing control flow.
 pub fn abs_step_instr(
     prg: &[u8],
     cur: &ExecNode,
@@ -669,6 +852,9 @@ pub fn abs_step_instr(
     let Some((mode, op)) = decode::decode_official(opcode) else {
         return false;
     };
+    if !abs_safe_instr(prg, &cur.st, mode) {
+        return false;
+    }
     if mode <= decode::MODE_IMM {
         abs_step_imp_imm(prg, cur, mode, op, leaves, out)
     } else if mode <= decode::MODE_ZPY_W {

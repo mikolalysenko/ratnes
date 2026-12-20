@@ -192,9 +192,14 @@ or after pushing the return address to the stack are:
 - `step_ctrl_modes` (`MODE_JSR` arm) in [`crates/lift/src/step.rt`](../crates/lift/src/step.rt),
 - the `MJsr` arm of `step-step_ctrl_modes-returns-clause-sem` in
   [`crates/lift/proofs/StepProofs.antt`](../crates/lift/proofs/StepProofs.antt),
-- `abs_step_ctrl_modes` (`MODE_JSR` arm) in [`crates/lift/src/abs_step.rt`](../crates/lift/src/abs_step.rt), and
-- the `MJsr` arm of `abs_step-abs_step_ctrl_modes-returns-clause-sem` in
+- `jsr_b2_after` and `abs_step_ctrl_modes` (`MODE_JSR` arm) in
+  [`crates/lift/src/abs_step.rt`](../crates/lift/src/abs_step.rt), and
+- `abs_step-jsr_b2_after-returns-clause-sem` and the `MJsr` arm of
+  `abs_step-abs_step_ctrl_modes-returns-clause-sem` in
   [`crates/lift/proofs/AbsStepProofs.antt`](../crates/lift/proofs/AbsStepProofs.antt).
+
+All four have been updated to match the corrected `crates/cpu/specs/Instructions.antt`
+semantics (reading `pc + 2` from post-push memory `mem_write (mem_write m sp0 hi) sp1 lo`).
 
 ## 5. Binary Certificate Format (`RLFT` v1 — Stable)
 
@@ -237,7 +242,7 @@ Total byte length must equal `64 + 4*G + 56*M + 4*R + 16*I + 4*E` exactly.
 |---:|---:|---|---|---|
 | 0 | 4 | `[u8; 4]` | `magic` | ASCII `"RLFT"` (`52 4C 46 54`). |
 | 4 | 2 | `u16` | `version` | Must be `1`. |
-| 6 | 2 | `u16` | `flags` | Bit 0: `wait_for_start` (`1` = count from first Start press; `0` = count all ticks from power-on). Bits 1–15 must be `0`. |
+| 6 | 2 | `u16` | `flags` | Bit 0 (`1`): `wait_for_start` (`1` = count from first Start press; `0` = count all ticks from power-on). Bit 1 (`2`): `require_dmc_silent` (`1` = enforce `DmcSilentBound`, i.e., `dmc_active` stays `false` and no reachable instruction before the bound writes `$4015` bit 4 = 1). Bits 2–15 must be `0`. |
 | 8 | 4 | `u32` | `bound_t` | Claimed lower bound **T** (frames). |
 | 12 | 4 | `u32` | `init_member` | Member index (`< member_count`) covering `(not wait_for_start, l_power_on prg)` with `h ≥ bound_t`. |
 | 16 | 4 | `u32` | `all_states_member` | Member index (`< member_count`) of the `AllStates` member (`h == 0`, `kind == KIND_ZERO`, all fields unconstrained, `ram_len == 0`). |
@@ -410,11 +415,80 @@ Every module in `crates/lift/src/` is `#![total]`, plain data, zero IO, zero
   `liftcheck <rom.nes> <cert.rlft>` printing `accepted <T>` or
   `rejected: <reason>`.
 
-### Theorem R3 (Verbatim Statements)
+### Safety Specification (`crates/lift/specs/Safety.antt`) and Theorem R3 (Verbatim Statements)
+
+To compose directly with Theorem R1 on the NTSC console (`crates/lift/specs/R1.antt`),
+[`crates/lift/specs/Safety.antt`](../crates/lift/specs/Safety.antt) defines:
+
+```antt
+abbrev pub Path : List ℕ → List LEvent → LState → Type 0
+Path prg es s = LRun prg (l_power_on prg) es s
+
+-- A restriction is an obligation of a certificate, never an assumption
+-- about paths in the game. Any failure must be exposed at an L prefix.
+abbrev pub Check : Type 0
+Check = Regs → Mem → Instr → Bool
+
+abbrev pub official_only : Check
+official_only _ _ _ = true
+
+abbrev pub SafeAt : Check → List ℕ → LState → Type 0
+SafeAt check prg s =
+    (pads : Pads) (mem : Mem) → PadsValid pads → MemAgrees prg s pads mem →
+    (k : Instr) × (decode_official (mem s.regs.pc) ≡ some k) × (check s.regs mem k ≡ true)
+
+abbrev pub GameBoundSafe : Check → List ℕ → GoalPred → ℕ → Bool → Type 0
+GameBoundSafe check prg g d wait =
+    (es : List LEvent) (s : LState) → Path prg es s →
+    (g s.ram ≡ true → d ≤ frames_after_start (not wait) es)
+    × (frames_after_start (not wait) es < d → SafeAt check prg s)
+
+abbrev pub safe_instr : Check
+safe_instr r m k =
+  leb 32768 r.pc
+  && leb r.pc 65533
+  && flag_i r.p
+  && not (is_brk_mode k.mode)
+  && not (is_rmw_4016 r m k)
+
+abbrev pub DmcSilentAt : List ℕ → LState → Type 0
+DmcSilentAt prg s =
+  (s.dmc_active ≡ false)
+  × ((pads : Pads) (s' : LState) → StepInstr prg s pads s' → s'.dmc_active ≡ false)
+
+abbrev pub DmcSilentBound : List ℕ → ℕ → Bool → Type 0
+DmcSilentBound prg d wait =
+  (es : List LEvent) (s : LState) → Path prg es s
+  → frames_after_start (not wait) es < d
+  → DmcSilentAt prg s
+```
+
+Because `AbsState` tracks all 2,048 RAM bytes (including the stack page `$0100-$01FF`)
+at bit precision `(val, mask)`, NMI entry (`push_interrupt_stack`) records bit 2 (`I = 1`)
+on the pushed stack status byte, and `RTI` / `PLP` restore bit 2 directly from that
+stack byte; any path on which `I` becomes `0` or unknown is rejected at the very next
+instruction by `abs_safe_instr`.
 
 In [`crates/lift/proofs/CertProofs.antt`](../crates/lift/proofs/CertProofs.antt):
 
 ```antt
+pub r3_certificate_implies_game_bound_safe :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → GameBoundSafe safe_instr prg (goal_holds_spec cert.goals) T cert.wait_for_start
+    × (cert.require_dmc_silent ≡ true → DmcSilentBound prg T cert.wait_for_start)
+
+pub r3_safe_from_start :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → cert.wait_for_start ≡ true
+  → GameBoundSafe safe_instr prg (goal_holds_spec cert.goals) T true
+
+pub game_bound_safe_implies_game_bound :
+  (check : Check) (prg : List ℕ) (g : GoalPred) (T : ℕ) (wait : Bool)
+  → GameBoundSafe check prg g T wait
+  → GameBound prg g T wait
+
 pub r3_certificate_implies_game_bound :
   (prg : List ℕ) (cert : RtCert) (T : ℕ)
   → CertAccepted prg cert T
@@ -430,29 +504,113 @@ pub r3_from_start :
 Directly on the executable Rattle checker in
 [`crates/lift/src/cert.rt`](../crates/lift/src/cert.rt) (discharged in
 [`crates/lift/proofs/CertCheckProofs.antt`](../crates/lift/proofs/CertCheckProofs.antt)
-via `r3_certificate_implies_game_bound`):
+via `r3_certificate_implies_game_bound_safe`):
 
 ```rust
 pub fn check_certificate(prg: &[u8], cert: &Certificate) -> Result<u32, CertError>
     ensures r3 {
         (t : ℕ) → result ≡ Ok t
-        → specs.GameBound prg.now (specs.goal_holds_spec cert.now.goals) t cert.now.wait_for_start
+        → specs.GameBoundSafe specs.safe_instr prg.now (specs.goal_holds_spec cert.now.goals) t cert.now.wait_for_start
+          × (cert.now.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now t cert.now.wait_for_start)
     }
 
 pub fn verify_certificate_bytes(prg: &[u8], bytes: &[u8]) -> Result<u32, CertError>
     ensures r3 {
         (t : ℕ) → result ≡ Ok t
         → (cert : types.cert-Certificate)
-          × specs.GameBound prg.now (specs.goal_holds_spec cert.goals) t cert.wait_for_start
+          × specs.GameBoundSafe specs.safe_instr prg.now (specs.goal_holds_spec cert.goals) t cert.wait_for_start
+          × (cert.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now t cert.wait_for_start)
     }
 ```
 
-A reader who trusts only `crates/lift/specs/Machine.antt` (`LRun`,
-`frames_after_start`, `GameBound`), `goal_holds_spec`, and the Rattle compiler
-needs to inspect nothing inside the checker or abstract interpreter: whenever
+A reader who trusts only `crates/lift/specs/Machine.antt`, `Safety.antt`
+(`LRun`, `frames_after_start`, `SafeAt`, `safe_instr`, `GameBoundSafe`,
+`DmcSilentBound`), `goal_holds_spec`, and the Rattle compiler needs to inspect
+nothing inside the checker or abstract interpreter: whenever
 `check_certificate(prg, cert)` returns `Ok(t)` (or `verify_certificate_bytes`
 returns `Ok(t)`), every run of **L** from `l_power_on prg` that reaches a RAM
-state satisfying `cert.goals` takes at least `t` frames, and executes only
-official opcodes before `t` frames elapse. Combined with
-`r1_and_lbound_implies_console_bound` (`MachineProofs.antt`) and Theorem R1
-(to be proved in `crates/nes`), acceptance implies `ConsoleGameBound`.
+state satisfying `cert.goals` takes at least `t` frames, and every state before
+`t` frames satisfies `SafeAt safe_instr` (official opcode, `PC ∈ $8000..$FFFD`,
+`I = 1`, not `BRK`, not RMW targeting `$4016`), plus `DmcSilentAt` when
+`cert.require_dmc_silent` is set. Combined with Theorem R1 (consuming
+`GameBoundSafe safe_instr`), acceptance implies the console lower bound.
+
+## 7. The checker on a real game, and what limits it
+
+The checker was run on a private cartridge image of the game of
+[optimality.md](optimality.md) (never in the repository), with that page's end
+condition as the goal and both controllers free on every step from power-on. The
+executable was `/work/build/liftcheck`, built by `tools/builder.sh liftcheck
+'flags=-O3 --whole-program'`: the same sources whose proofs the hosted job
+checks, but compiled by the build that checks no proof. Certificates, the
+generator that wrote them and its notes stay outside the repository.
+
+### Certificates the checker accepted
+
+1. **From power-on, on the power-on clock** (`wait_for_start = false`,
+   `require_dmc_silent = true`): `accepted 26`.
+   - 32 members, 62,428 `RamRec` entries, no input nodes, 34 targets, 251,712
+     bytes; 480,297 worklist nodes; 34.982 s; peak 245,260 KiB.
+   - By Theorem R3 this is `GameBoundSafe safe_instr prg (goal_holds_spec goals)
+     26 false` and `DmcSilentBound prg 26 false`: for every run of **L** from
+     power-on with RAM zero and both controllers arbitrary, the end condition
+     does not hold within 26 steps of power-on, every state before step 26
+     passes `SafeAt safe_instr`, and no step enables the DMC channel.
+   - This is **not** the theorem's clock. It counts from power-on, where the
+     theorem counts from the first step on which Start is held, and it stops
+     where the title screen begins. It shows the proved checker working on the
+     real program from its real starting state, not a bound on play.
+   - For the console it is conditional on Theorem R1.
+2. **A throughput measurement**: a certificate for a 100-step stretch of the
+   game's demonstration, with bound zero (`accepted 0`), made only to time the
+   checker: 351 members, 712,099 `RamRec` entries, 2,869,424 bytes, 516,482
+   worklist nodes, 1.778 s, peak 51,600 KiB.
+
+### The theorem's clock: not reached
+
+Any bound of one step or more with `wait_for_start = true` has to close
+everything the game can do before Start is pressed (start-up, the title screen,
+the demonstration, and the return from the demonstration to the title screen)
+and then follow the loading of the first level, about 152 steps, before play
+begins.
+
+An untrusted generator closed start-up (33 members), the title screen (10,105
+members) and all twelve phases of the demonstration (66,407 members; 76,545 in
+all) and then ran out of time, in the return from the demonstration and the
+loading stretch. **No certificate with a nonzero bound on the theorem's clock
+has been accepted by this checker.**
+
+Three additions to the checker were made and proved for this: a read through a
+zero-page pointer whose value is unknown (`abs_apply_any_read`), a read of RAM
+with a partly known index that joins only the bytes the index can reach
+(`abs_apply_ram_read_masked`), and a worklist looked up by `PC % 4096`.
+
+No mutation check was run in this round.
+
+### What limits it
+
+1. **Indexed writes are coarse** (`abs_apply_mem_range`). A store through an
+   index that is not fully known widens all 256 bytes from its base, even when
+   some bits of the index are known. The game rotates the order of its sprites
+   through such a store, and a byte just beyond what the store can really reach
+   has to stay exact, so the generator must follow that rotation's three phases
+   exactly, which triples the members for the title screen and the
+   demonstration. A masked indexed write, the counterpart of the masked read,
+   would remove the factor of three.
+2. **Each worklist step copies a whole abstract state** (4 KiB) and scans one
+   bucket. In the loops that clear RAM at start-up every iteration falls in the
+   same bucket: 480 thousand nodes take 35 s (about 13.7 thousand a second),
+   against 516 thousand in 1.8 s (about 290 thousand a second) in the
+   demonstration. Stepping a straight run of single-successor instructions
+   without storing the states between would remove most of that.
+3. **No relation between bytes, and no arithmetic modulo a constant.** Closing
+   the demonstration needs four explicit phases of a frame counter modulo four
+   and a split on one more of its bits, and a loop that counts down a table of
+   timers of unknown value needs alternating cut points to avoid 2^36 branches.
+4. **The format repeats RAM tables.** RLFT v1 shares a table only between
+   members whose tables are identical; members that differ in a few bytes each
+   emit 1,500 to 2,000 records, which is hundreds of megabytes at a hundred
+   thousand members. Tables stored as differences from a base would be about
+   ten times smaller.

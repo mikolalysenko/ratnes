@@ -107,6 +107,7 @@ def pack_cert(
     init_member=0,
     all_states_idx=None,
     wait_for_start=False,
+    require_dmc_silent=False,
     max_nodes=4096,
     input_nodes=(),
     extra_targets=(),
@@ -167,7 +168,7 @@ def pack_cert(
             aux1,
             0,
         )
-    flags = 1 if wait_for_start else 0
+    flags = (1 if wait_for_start else 0) | (2 if require_dmc_silent else 0)
     header = struct.pack(
         "<4sHHIIIIIIIIII16s",
         b"RLFT",
@@ -247,6 +248,19 @@ def run_liftcheck(rom_bytes, cert_bytes):
             f.write(cert_bytes)
         return subprocess.run(
             [LIFTCHECK, rom_path, cert_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+
+def run_liftcheck_concrete(rom_bytes, steps):
+    with tempfile.TemporaryDirectory() as td:
+        rom_path = os.path.join(td, "test.nes")
+        with open(rom_path, "wb") as f:
+            f.write(rom_bytes)
+        return subprocess.run(
+            [LIFTCHECK, "run", rom_path, str(steps)],
             capture_output=True,
             text=True,
             timeout=30,
@@ -896,6 +910,259 @@ class LiftCheckTests(unittest.TestCase):
         res_bad = run_liftcheck(rom, cert_bad)
         self.assertNotEqual(res_bad.returncode, 0)
         self.assertIn("split", res_bad.stderr.lower())
+
+    def test_jsr_executing_from_stack_page(self):
+        """Item 0: JSR executing in $0100..$01FF reads pc+2 AFTER pushing return address."""
+        def stack_jsr_rom(s_init):
+            reset = bytes([
+                0xA9, 0x20,              # LDA #$20 (JSR opcode)
+                0x8D, 0x80, 0x01,        # STA $0180
+                0xA9, 0x50,              # LDA #$50 (lo target)
+                0x8D, 0x81, 0x01,        # STA $0181
+                0xA9, 0x80,              # LDA #$80 (original hi target)
+                0x8D, 0x82, 0x01,        # STA $0182
+                0xA2, s_init,            # LDX #s_init
+                0x9A,                    # TXS
+                0x4C, 0x80, 0x01,        # JMP $0180
+            ])
+            return make_rom(reset, bytes([0x40]))
+
+        # S=$82: JSR at $0180 pushes hi($0182)=$01 to $0182 and lo($0182)=$82 to $0181,
+        # then reads $0182 -> $01 (not $80), jumping to $0150 with S=$80.
+        res_sp0 = run_liftcheck_concrete(stack_jsr_rom(0x82), 10)
+        self.assertEqual(res_sp0.returncode, 0, res_sp0.stderr)
+        self.assertIn("pc=0150 s=80", res_sp0.stdout)
+
+        # S=$83: JSR at $0180 pushes $01 to $0183 and $82 to $0182,
+        # then reads $0182 -> $82 (not $80), jumping to $8250 with S=$81.
+        res_sp1 = run_liftcheck_concrete(stack_jsr_rom(0x83), 10)
+        self.assertEqual(res_sp1.returncode, 0, res_sp1.stderr)
+        self.assertIn("pc=8250 s=81", res_sp1.stdout)
+
+    def test_safety_check_rejections_and_rti_acceptance(self):
+        """Item 1: rejects PC leaving ROM (JMP ind), CLI, PLP(I=0), BRK, INC $4016, INC $4000,X; accepts RTI."""
+        goals = [(0x0001, 0x01, 0xFF)]
+        cert_h1 = pack_cert(
+            1,
+            goals,
+            [power_on_member(h=1, targets=[1]), all_states_member()],
+        )
+
+        # 1. PC leaves ROM via JMP ($0010) -> $0200 (official NOP at $0200 in RAM).
+        rom_jmp_ram = make_rom(
+            bytes([
+                0xA9, 0x00, 0x85, 0x10,        # LDA #$00; STA $10
+                0xA9, 0x02, 0x85, 0x11,        # LDA #$02; STA $11
+                0xA9, 0xEA, 0x8D, 0x00, 0x02,  # LDA #$EA; STA $0200 (NOP)
+                0x6C, 0x10, 0x00,              # JMP ($0010) -> $0200
+            ]),
+            bytes([0x40]),
+        )
+        res = run_liftcheck(rom_jmp_ram, cert_h1)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsafe", res.stderr.lower())
+
+        # 2. CLI clears I flag.
+        rom_cli = make_rom(
+            bytes([0x58, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x4C, 0x06, 0x80]),
+            bytes([0x40]),
+        )
+        res = run_liftcheck(rom_cli, cert_h1)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsafe", res.stderr.lower())
+
+        # 3. PLP pulls a byte with I clear ($20); compare with PLP of $24 (accepted).
+        rom_plp_bad = make_rom(
+            bytes([
+                0xA9, 0x20, 0x48, 0x28,        # LDA #$20; PHA; PLP (I=0)
+                0xA9, 0x80, 0x8D, 0x00, 0x20,
+                0x4C, 0x09, 0x80,
+            ]),
+            bytes([0x40]),
+        )
+        res = run_liftcheck(rom_plp_bad, cert_h1)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsafe", res.stderr.lower())
+
+        rom_plp_ok = make_rom(
+            bytes([
+                0xA9, 0x24, 0x48, 0x28,        # LDA #$24; PHA; PLP (I=1)
+                0xA9, 0x80, 0x8D, 0x00, 0x20,
+                0x4C, 0x09, 0x80,
+            ]),
+            bytes([0x40]),
+        )
+        res = run_liftcheck(rom_plp_ok, cert_h1)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "accepted 1")
+
+        # 4. BRK instruction.
+        rom_brk = make_rom(bytes([0x00, 0xEA, 0x4C, 0x02, 0x80]), bytes([0x40]))
+        res = run_liftcheck(rom_brk, cert_h1)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsafe", res.stderr.lower())
+
+        # 5a. INC $4016 (absolute RMW targeting $4016).
+        rom_inc_4016 = make_rom(
+            bytes([0xEE, 0x16, 0x40, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x4C, 0x08, 0x80]),
+            bytes([0x40]),
+        )
+        res = run_liftcheck(rom_inc_4016, cert_h1)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsafe", res.stderr.lower())
+
+        # 5b. INC $4000,X with X=$16 (effective address $4016) rejected; X=$00 accepted.
+        rom_inc_abx_bad = make_rom(
+            bytes([0xA2, 0x16, 0xFE, 0x00, 0x40, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x4C, 0x0A, 0x80]),
+            bytes([0x40]),
+        )
+        res = run_liftcheck(rom_inc_abx_bad, cert_h1)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsafe", res.stderr.lower())
+
+        rom_inc_abx_ok = make_rom(
+            bytes([0xA2, 0x00, 0xFE, 0x00, 0x40, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x4C, 0x0A, 0x80]),
+            bytes([0x40]),
+        )
+        res = run_liftcheck(rom_inc_abx_ok, cert_h1)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "accepted 1")
+
+        # 6. Passing through RTI: accepted when stack P byte has I=1, rejected if stack P loses I=1.
+        rom_rti = counter_rom(n=2)
+        m_rti_ok = nmi_entry_member(h=1, count_val=0, targets=[2])
+        m_rti_ok["p"] = (0x04, 0x04)
+        m_rti_ok["ram"] = [
+            (0x0000, 0x00, 0xFF),
+            (0x0001, 0x00, 0xFF),
+            (0x01FD, 0x04, 0x04),  # only bit 2 (I=1) constrained on stack!
+            (0x01FE, 0x09, 0xFF),
+            (0x01FF, 0x80, 0xFF),
+        ]
+        res = run_liftcheck(rom_rti, pack_cert(2, goals, [power_on_member(h=2, targets=[1]), m_rti_ok, all_states_member()]))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "accepted 2")
+
+        m_rti_no_stack_i = dict(m_rti_ok)
+        m_rti_no_stack_i["ram"] = [
+            (0x0000, 0x00, 0xFF),
+            (0x0001, 0x00, 0xFF),
+            # $01FD unconstrained -> RTI pulls unknown I flag -> rejected!
+            (0x01FE, 0x09, 0xFF),
+            (0x01FF, 0x80, 0xFF),
+        ]
+        res = run_liftcheck(rom_rti, pack_cert(2, goals, [power_on_member(h=2, targets=[1]), m_rti_no_stack_i, all_states_member()]))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsafe", res.stderr.lower())
+
+    def test_require_dmc_silent_flag(self):
+        """Item 1.4: FLAG_REQUIRE_DMC_SILENT accepts $4015 bit-4=0 writes and rejects bit-4=1 writes."""
+        goals = [(0x0001, 0x01, 0xFF)]
+        # ROM writing #$0F to $4015 (DMC bit 4 = 0): accepted with require_dmc_silent=True.
+        rom_silent = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xA9, 0x0F, 0x8D, 0x15, 0x40,  # STA $4015 with #$0F (DMC off)
+                0xA9, 0x80, 0x8D, 0x00, 0x20,
+                0x4C, 0x0E, 0x80,
+            ]),
+            bytes([0xE6, 0x00, 0xA5, 0x00, 0xC9, 0x02, 0xD0, 0x04, 0xA9, 0x01, 0x85, 0x01, 0x40]),
+        )
+        m_nmi = nmi_entry_member(h=1, count_val=0, targets=[2], idle_pc=0x800E)
+        m_nmi["p"] = (0x04, 0x04)
+        m_nmi["ram"] = [
+            (0x0000, 0x00, 0xFF), (0x0001, 0x00, 0xFF),
+            (0x01FD, 0x04, 0x04), (0x01FE, 0x0E, 0xFF), (0x01FF, 0x80, 0xFF),
+        ]
+        cert_silent = pack_cert(
+            2, goals,
+            [power_on_member(h=2, targets=[1]), m_nmi, all_states_member()],
+            require_dmc_silent=True,
+        )
+        res_ok = run_liftcheck(rom_silent, cert_silent)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(res_ok.stdout.strip(), "accepted 2")
+
+        # ROM writing #$10 to $4015 (DMC bit 4 = 1): rejected with require_dmc_silent=True.
+        rom_dmc = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xA9, 0x10, 0x8D, 0x15, 0x40,  # STA $4015 with #$10 (DMC ON!)
+                0xA9, 0x80, 0x8D, 0x00, 0x20,
+                0x4C, 0x0E, 0x80,
+            ]),
+            bytes([0xE6, 0x00, 0xA5, 0x00, 0xC9, 0x02, 0xD0, 0x04, 0xA9, 0x01, 0x85, 0x01, 0x40]),
+        )
+        m_nmi_any = dict(m_nmi)
+        m_nmi_any["dmc_active"] = TB_ANY
+        m_nmi_any["min_until_tick"] = 0
+        cert_dmc_req = pack_cert(
+            1, goals,
+            [power_on_member(h=1, targets=[1]), all_states_member()],
+            require_dmc_silent=True,
+        )
+        res_rej = run_liftcheck(rom_dmc, cert_dmc_req)
+        self.assertNotEqual(res_rej.returncode, 0)
+        self.assertIn("dmc", res_rej.stderr.lower())
+
+        # Same ROM accepted when require_dmc_silent=False (for h=1).
+        cert_dmc_noreq = pack_cert(
+            1, goals,
+            [power_on_member(h=1, targets=[1]), all_states_member()],
+            require_dmc_silent=False,
+        )
+        res_allow = run_liftcheck(rom_dmc, cert_dmc_noreq)
+        self.assertEqual(res_allow.returncode, 0, res_allow.stderr)
+        self.assertEqual(res_allow.stdout.strip(), "accepted 1")
+
+    def test_unknown_izy_and_masked_ram_read(self):
+        """Read-only LDA ($00),Y with unknown ZP pointer and LDA $0400,Y masked RAM read."""
+        goals = [(0x0005, 0x01, 0xFF)]
+        # 1. Read-only LDA ($00),Y where $00:$01 came from oracle $2007 (unknown pointer!).
+        #    Must soundly return unknown A without failing UnsupportedStep, and not set goal $0005.
+        rom_izy = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xAD, 0x07, 0x20, 0x85, 0x00,  # LDA $2007; STA $00 (unknown)
+                0xAD, 0x07, 0x20, 0x85, 0x01,  # LDA $2007; STA $01 (unknown)
+                0xA0, 0x00,                    # LDY #$00
+                0xB1, 0x00,                    # LDA ($00),Y (unknown ZP pointer, read-only!)
+                0xA9, 0x80, 0x8D, 0x00, 0x20,  # enable NMI
+                0x4C, 0x17, 0x80,              # JMP $8017
+            ]),
+            bytes([0x40]),
+        )
+        m0 = power_on_member(h=1, targets=[1])
+        m0["ram"] = [(0x0005, 0x00, 0xFF)] + [(0x0400 + k, 0x00, 0xFF) for k in range(16)]
+        cert_izy = pack_cert(
+            1, goals,
+            [m0, all_states_member()],
+            require_dmc_silent=True,
+        )
+        res = run_liftcheck(rom_izy, cert_izy)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "accepted 1")
+
+        # 2. Read-only LDA $0400,Y with Y = ($2007 & #$0F) (0..15, mask $F0) when $0400..$040F == 0,
+        #    while $0410 == 1! Masked RAM read must prove A == 0 so BNE to setting goal $0005 is NOT taken!
+        rom_masked = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xA9, 0x01, 0x8D, 0x10, 0x04,  # LDA #$01; STA $0410 (outside 0..15!)
+                0xAD, 0x07, 0x20,              # LDA $2007 (unknown)
+                0x29, 0x0F,                    # AND #$0F  -> 00/F0
+                0xA8,                          # TAY       -> Y in 0..15
+                0xB9, 0x00, 0x04,              # LDA $0400,Y (all 16 slots are 0!)
+                0xF0, 0x04,                    # BEQ +4 (always taken!)
+                0xA9, 0x01, 0x85, 0x05,        # unreachable: STA $05 (goal!)
+                0xA9, 0x80, 0x8D, 0x00, 0x20,  # enable NMI
+                0x4C, 0x1D, 0x80,              # JMP $801D
+            ]),
+            bytes([0x40]),
+        )
+        res2 = run_liftcheck(rom_masked, cert_izy)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(res2.stdout.strip(), "accepted 1")
 
 
 if __name__ == "__main__":
