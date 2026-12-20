@@ -390,9 +390,11 @@ Every module in `crates/lift/src/` is `#![total]`, plain data, zero IO, zero
   `set_bit_tb`/`is_zero_tb`/`set_nz_abs`, join, and subsumption).
 - [`crates/lift/src/abs_bus.rt`](../crates/lift/src/abs_bus.rt): sound bit-level
   abstract bus accumulator (`AbsBus`: `init`, `read`, `read_pure`, `write`,
-  `write_ram_range`, `write_rom_noop`, `finish`) tracking RAM, PPUCTRL/PPUSTATUS
-  flags, NMI edge/inhibit, `$4016`/`$4017` strobe and bit-level shifts
-  (`shift_right_hi`), `$4015` DMC, `$4014` OAM DMA cycles, and `min_until_tick`.
+  `write_ram_masked`, `write_ram_range`, `write_rom_noop`, `finish`) tracking
+  RAM (including masked indexed stores that widen only slots matching an
+  index's `(val, mask)`), PPUCTRL/PPUSTATUS flags, NMI edge/inhibit,
+  `$4016`/`$4017` strobe and bit-level shifts (`shift_right_hi`), `$4015` DMC,
+  `$4014` OAM DMA cycles, and `min_until_tick`.
 - [`crates/lift/src/abs_ops.rt`](../crates/lift/src/abs_ops.rt): sound
   non-forking bit-level transfer functions for all 151 official 6502 opcodes
   (`abs_add8` 8-bit ripple-carry unifying `ADC`/`SBC`/`CMP`/`CPX`/`CPY`/`INC`/
@@ -402,15 +404,19 @@ Every module in `crates/lift/src/` is `#![total]`, plain data, zero IO, zero
 - [`crates/lift/src/abs_step.rt`](../crates/lift/src/abs_step.rt): sound
   bit-level abstract single-step relation (`abs_step_all`) covering `EvInstr`,
   `EvTick`, `EvNmi`, and `EvIrq`: non-forking `$4016`/`$4017` reads (bit 0 from
-  shift register, bits 1–4 known 0, bits 5–7 unknown), branch-flag refinement on
-  both arms of conditional branches, and partial-mask `InputLeaf` splitting on
-  clean `$4016` strobe latches.
+  shift register, bits 1–4 known 0, bits 5–7 unknown), masked indexed RAM reads,
+  stores, and read-modify-write instructions (`abs_read_ram_masked`,
+  `abs_apply_ram_masked`) for both zero-page indexed and absolute indexed modes,
+  branch-flag refinement on both arms of conditional branches, and partial-mask
+  `InputLeaf` splitting on clean `$4016` strobe latches.
 - [`crates/lift/src/cert.rt`](../crates/lift/src/cert.rt): RLFT v1 parser
   (`parse_certificate`), structural validator, per-member verifier (linear in the
-  certificate: one bounded worklist run per stepped member plus `O(1)` slice
-  lookup per successor, no search; supports partial-mask constraints and
-  `KIND_SPLIT` on RAM bits, register bits, and `TriBool` fields),
-  `check_certificate`, and `verify_certificate_bytes`.
+  certificate: one bounded worklist run per stepped member with straight-line
+  run compression via `can_skip_second`, `can_straight_advance`,
+  `step_straight_run`, and `check_step_outs`, plus `O(1)` slice lookup per
+  successor, no search; supports partial-mask constraints and `KIND_SPLIT` on
+  RAM bits, register bits, and `TriBool` fields), `check_certificate`, and
+  `verify_certificate_bytes`.
 - [`tools/liftcheck/src/main.rt`](../tools/liftcheck/src/main.rt): CLI executable
   `liftcheck <rom.nes> <cert.rlft>` printing `accepted <T>` or
   `rejected: <reason>`.
@@ -552,7 +558,8 @@ generator that wrote them and its notes stay outside the repository.
 1. **From power-on, on the power-on clock** (`wait_for_start = false`,
    `require_dmc_silent = true`): `accepted 26`.
    - 32 members, 62,428 `RamRec` entries, no input nodes, 34 targets, 251,712
-     bytes; 480,297 worklist nodes; 34.982 s; peak 245,260 KiB.
+     bytes; 25.350 s and peak 236,184 KiB with straight-line stepping (down from
+     34.982 s and 245,260 KiB before it).
    - By Theorem R3 this is `GameBoundSafe safe_instr prg (goal_holds_spec goals)
      26 false` and `DmcSilentBound prg 26 false`: for every run of **L** from
      power-on with RAM zero and both controllers arbitrary, the end condition
@@ -565,10 +572,10 @@ generator that wrote them and its notes stay outside the repository.
    - For the console it is conditional on Theorem R1.
 2. **A throughput measurement**: a certificate for a 100-step stretch of the
    game's demonstration, with bound zero (`accepted 0`), made only to time the
-   checker: 351 members, 712,099 `RamRec` entries, 2,869,424 bytes, 516,482
-   worklist nodes, 1.778 s, peak 51,600 KiB.
+   checker: 351 members, 712,099 `RamRec` entries, 2,869,424 bytes, 476,522
+   worklist nodes, 2.176 s, peak 50,328 KiB.
 
-### The theorem's clock: not reached
+### The theorem's clock: generated and locally verified, not yet checked within ten minutes
 
 Any bound of one step or more with `wait_for_start = true` has to close
 everything the game can do before Start is pressed (start-up, the title screen,
@@ -576,41 +583,66 @@ the demonstration, and the return from the demonstration to the title screen)
 and then follow the loading of the first level, about 152 steps, before play
 begins.
 
-An untrusted generator closed start-up (33 members), the title screen (10,105
-members) and all twelve phases of the demonstration (66,407 members; 76,545 in
-all) and then ran out of time, in the return from the demonstration and the
-loading stretch. **No certificate with a nonzero bound on the theorem's clock
-has been accepted by this checker.**
+An untrusted generator (kept outside the repository) closed the entire pre-Start
+cycle (start-up, the title screen including its initial warm-up frames, all
+twelve phases of the demonstration, and the return from the demonstration back
+to the title screen) together with the full loading stretch to `T = 152`,
+writing RLFT v1 certificates for `T = 1` (85,142 members, 117,370,554 `RamRec`
+entries, 474,672,140 bytes; 25.0 million worklist nodes, ~158 million total
+abstract instruction steps) and `T = 152` (107,287 members, 125,315,836 `RamRec`
+entries, 507,781,968 bytes; 26.3 million worklist nodes, ~199 million total
+abstract instruction steps), both passing the generator's parallel C re-checker
+with zero failures. **No certificate with a nonzero bound on the theorem's clock
+has yet been accepted by `liftcheck` within the ten-minute command budget.**
 
-Three additions to the checker were made and proved for this: a read through a
-zero-page pointer whose value is unknown (`abs_apply_any_read`), a read of RAM
-with a partly known index that joins only the bytes the index can reach
-(`abs_apply_ram_read_masked`), and a worklist looked up by `PC % 4096`.
+Two checker additions were made and proved in this round (on top of the earlier
+unknown-pointer read, masked RAM read, and `PC % 4096` bucket indexing):
 
-No mutation check was run in this round.
+1. **Masked indexed RAM writes** (`AbsBus::write_ram_masked`,
+   `abs_apply_ram_masked`): zero-page indexed and absolute indexed RAM stores
+   and read-modify-write instructions widen only RAM addresses consistent with
+   the index byte's known-bit mask `(val, mask)` rather than an entire 256-byte
+   range.
+2. **Straight-line stepping** (`step_straight_run`, `can_straight_advance`,
+   `can_skip_second`, `check_step_outs`): advances through chains of
+   single-successor (or two-successor where the second successor is subsumed by
+   the current node, such as an already-subsumed tick transition) non-stopping
+   instructions without copying intermediate states into the worklist or
+   scanning buckets.
+
+All four safety/soundness mutation checks owed from the previous round (dropping
+the I-flag check in `abs_safe_instr`, dropping the indexed-by-X controller-port
+read-modify-write check in `abs_safe_instr`, skipping the post-step DMC-silent
+check in `check_successor`, and making `jsr_b2_after` return `b2`
+unconditionally) were run against `tools/prove.sh cert`, failed to prove on the
+expected goals, and were restored.
 
 ### What limits it
 
-1. **Indexed writes are coarse** (`abs_apply_mem_range`). A store through an
-   index that is not fully known widens all 256 bytes from its base, even when
-   some bits of the index are known. The game rotates the order of its sprites
-   through such a store, and a byte just beyond what the store can really reach
-   has to stay exact, so the generator must follow that rotation's three phases
-   exactly, which triples the members for the title screen and the
-   demonstration. A masked indexed write, the counterpart of the masked read,
-   would remove the factor of three.
-2. **Each worklist step copies a whole abstract state** (4 KiB) and scans one
-   bucket. In the loops that clear RAM at start-up every iteration falls in the
-   same bucket: 480 thousand nodes take 35 s (about 13.7 thousand a second),
-   against 516 thousand in 1.8 s (about 290 thousand a second) in the
-   demonstration. Stepping a straight run of single-successor instructions
-   without storing the states between would remove most of that.
+1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.** Although
+   straight-line stepping cut worklist nodes by roughly 5× on the full-game
+   certificates, each abstract instruction step still copies the full 4 KiB
+   abstract RAM arrays several times across `AbsBus::init`, `AbsBus::finish`,
+   and `StepOut`, capping throughput on the builder at ~230–250 thousand
+   abstract instruction steps per second. At ~158–199 million total steps across
+   85–107 thousand members, a single-threaded `liftcheck` run exceeds ten
+   minutes (and placing a ~500 MiB input file on `/tmp`'s `tmpfs` inside the
+   1,500 MiB sandbox cgroup exhausts RAM; placing it on disk in `/work` fits in
+   memory). Mutating RAM in place along straight-line runs (or storing a small
+   write log in `AbsBus` instead of a full RAM copy) would remove this bottleneck.
+2. **Removing the 3× sprite-rotation phase multiplier in the generator.**
+   Masked indexed RAM writes are now proved and preserve the byte just beyond
+   the sprite table under a two-bit alignment mask, but collapsing the three
+   phases of the routine that rotates the order of the sprites in the generator
+   also requires cutting its sprite-table update loop so unknown-phase carries
+   do not branch exponentially. Doing so would cut the demonstration member and
+   step counts roughly in thirds.
 3. **No relation between bytes, and no arithmetic modulo a constant.** Closing
-   the demonstration needs four explicit phases of a frame counter modulo four
-   and a split on one more of its bits, and a loop that counts down a table of
-   timers of unknown value needs alternating cut points to avoid 2^36 branches.
+   the demonstration still needs four explicit phases of a frame counter modulo
+   four and a split on one more of its bits, and a loop that counts down a table
+   of timers of unknown value needs alternating cut points to avoid 2^36 branches.
 4. **The format repeats RAM tables.** RLFT v1 shares a table only between
    members whose tables are identical; members that differ in a few bytes each
-   emit 1,500 to 2,000 records, which is hundreds of megabytes at a hundred
-   thousand members. Tables stored as differences from a base would be about
-   ten times smaller.
+   emit 1,500 to 2,000 records, which is ~500 MiB at ~100 thousand members.
+   Tables stored as differences from a base (a future v2 format, keeping v1
+   accepted) would be roughly an order of magnitude smaller.

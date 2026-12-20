@@ -184,10 +184,13 @@ fn emit_instr_out_any(
     }
 }
 
-/// Joins `st.ram_at(base + k)` across all bytes `k` in `0..256` matching `idx`.
-fn abs_read_ram_masked(st: &AbsState, base: u16, idx: AbsByte) -> AbsByte
-    requires in_ram { base + 256 ≤ 8192 }
-    ensures sem { specs.AbsReadRamMaskedSound st.now base idx result }
+/// Joins `st.ram_at(addr)` across all offsets `k` in `0..256` matching `idx`
+/// (`addr = (base + k) & 0xFF` when `zp_wrap`, else `base + k`).
+fn abs_read_ram_masked(st: &AbsState, base: u16, idx: AbsByte, zp_wrap: bool) -> AbsByte
+    requires in_ram {
+        (zp_wrap ≡ true → base < 256) × (zp_wrap ≡ false → base + 256 ≤ 8192)
+    }
+    ensures sem { specs.AbsReadRamMaskedSound st.now base idx zp_wrap result }
 {
     let mut any = false;
     let mut acc = AbsByte::unknown();
@@ -195,7 +198,12 @@ fn abs_read_ram_masked(st: &AbsState, base: u16, idx: AbsByte) -> AbsByte
     while k < 256 {
         let kb = k as u8;
         if (kb & idx.mask) == idx.val {
-            let b = st.ram_at(base + k);
+            let addr = if zp_wrap {
+                ((base as u8).wrapping_add(kb)) as u16
+            } else {
+                base + k
+            };
+            let b = st.ram_at(addr);
             if !any {
                 acc = b;
                 any = true;
@@ -208,29 +216,46 @@ fn abs_read_ram_masked(st: &AbsState, base: u16, idx: AbsByte) -> AbsByte
     acc
 }
 
-/// Applies a read-only RAM access at `base + idx` for non-exact `idx` (`base < $1F00`),
-/// joining only RAM slots consistent with `idx`'s known-bit mask.
-fn abs_apply_ram_read_masked(
+/// Applies a read, store, or RMW RAM access at `base + idx` (or `(base + idx) & 0xFF`
+/// when `zp_wrap`), touching only RAM slots consistent with `idx`'s known-bit mask.
+fn abs_apply_ram_masked(
     cur: &ExecNode,
     mut acc: AbsBus,
     r: AbsRegs,
     op: u8,
     base: u16,
     idx: AbsByte,
+    zp_wrap: bool,
     leaves: &[InputLeaf],
     out: &mut Vec<StepOut>,
 )
-    requires small_cycles { acc.cycles < 14 }
-    requires valid_oe { acc.prev_oe ≡ 0 }
-    requires in_ram { base + 256 ≤ 8192 }
-    requires read_only { (specs.is_store_tag op ≡ false) × (specs.is_rmw_tag op ≡ false) }
-    ensures sem { specs.AbsApplyRamReadMaskedSound cur.now acc r op base idx leaves.now out.old out.new }
+    requires small_cycles { acc.cycles < 12 }
+    requires valid_oe { acc.prev_oe ≤ 2 }
+    requires in_ram {
+        (zp_wrap ≡ true → base < 256) × (zp_wrap ≡ false → base + 256 ≤ 8192)
+    }
+    ensures sem { specs.AbsApplyRamMaskedSound cur.now acc r op base idx zp_wrap leaves.now out.old out.new }
 {
-    acc.read_pure();
-    let val = abs_read_ram_masked(&cur.st, base, idx);
-    let mut regs_out: Vec<AbsRegs> = Vec::new();
-    abs_ops::abs_apply_read(r, op, val, &mut regs_out);
-    emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+    if ops::is_store(op) {
+        let v = abs_ops::abs_store_byte(r, op);
+        acc.write_ram_masked(base, idx, v, zp_wrap);
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+    } else if ops::is_rmw(op) {
+        let old_v = abs_read_ram_masked(&cur.st, base, idx, zp_wrap);
+        acc.read_pure();
+        let mut regs_out: Vec<AbsRegs> = Vec::new();
+        let new_v = abs_ops::abs_apply_rmw(r, op, old_v, &mut regs_out);
+        acc.write_ram_masked(base, idx, old_v, zp_wrap);
+        acc.write_ram_masked(base, idx, new_v, zp_wrap);
+        emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+    } else {
+        acc.read_pure();
+        let val = abs_read_ram_masked(&cur.st, base, idx, zp_wrap);
+        let mut regs_out: Vec<AbsRegs> = Vec::new();
+        abs_ops::abs_apply_read(r, op, val, &mut regs_out);
+        emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+    }
 }
 
 /// Applies a read-only access at an arbitrary unknown 16-bit address (1 or 2 reads).
@@ -414,7 +439,7 @@ fn abs_step_zp_modes(
             let eff = b1.wrapping_add(idx.val) as u16;
             abs_apply_mem_known(prg, cur, acc, r, op, eff, leaves, out);
         } else {
-            abs_apply_mem_range(cur, acc, r, op, 0, 256, false, leaves, out);
+            abs_apply_ram_masked(cur, acc, r, op, b1 as u16, idx, true, leaves, out);
         }
         true
     }
@@ -460,11 +485,7 @@ fn abs_step_abs_modes(
         true
     } else if acc.prev_oe == 0 && base < 0x1F00 {
         acc.read_pure();
-        if !ops::is_store(op) && !ops::is_rmw(op) {
-            abs_apply_ram_read_masked(cur, acc, r, op, base, idx, leaves, out);
-        } else {
-            abs_apply_mem_range(cur, acc, r, op, base, 256, false, leaves, out);
-        }
+        abs_apply_ram_masked(cur, acc, r, op, base, idx, false, leaves, out);
         true
     } else if acc.prev_oe == 0 && base >= 0x8000 && base <= 0xFEFF {
         acc.read_pure();
@@ -532,11 +553,7 @@ fn abs_step_ind_modes(
                 true
             } else if base < 0x1F00 {
                 acc.read_pure();
-                if !ops::is_store(op) && !ops::is_rmw(op) {
-                    abs_apply_ram_read_masked(cur, acc, r, op, base, cur.st.regs.y, leaves, out);
-                } else {
-                    abs_apply_mem_range(cur, acc, r, op, base, 256, false, leaves, out);
-                }
+                abs_apply_ram_masked(cur, acc, r, op, base, cur.st.regs.y, false, leaves, out);
                 true
             } else if base >= 0x8000 && base <= 0xFEFF {
                 acc.read_pure();

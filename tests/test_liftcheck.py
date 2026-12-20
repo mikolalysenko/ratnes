@@ -1164,6 +1164,79 @@ class LiftCheckTests(unittest.TestCase):
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertEqual(res2.stdout.strip(), "accepted 1")
 
+    def test_masked_indexed_writes_and_straight_line_stepping(self):
+        goals = [(0x0005, 0x01, 0xFF)]
+        # 1. Masked indexed writes: STA $0400,Y (Y in 0..3) leaves $0404 intact,
+        #    and STA $10,X (X in 0..1) leaves $12 intact!
+        rom_mwr = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xA9, 0x5A, 0x8D, 0x04, 0x04,  # $8004: LDA #$5A; STA $0404
+                0xA9, 0x77, 0x85, 0x12,        # $8009: LDA #$77; STA $12
+                0xAD, 0x07, 0x20, 0x29, 0x03,  # $800D: LDA $2007; AND #$03
+                0xA8,                          # $8012: TAY (Y in 0..3)
+                0xA9, 0x99, 0x99, 0x00, 0x04,  # $8013: LDA #$99; STA $0400,Y
+                0xAD, 0x07, 0x20, 0x29, 0x01,  # $8018: LDA $2007; AND #$01
+                0xAA,                          # $801D: TAX (X in 0..1)
+                0xA9, 0x88, 0x95, 0x10,        # $801E: LDA #$88; STA $10,X
+                0xAD, 0x04, 0x04, 0xC9, 0x5A,  # $8022: LDA $0404; CMP #$5A
+                0xD0, 0x06,                    # $8027: BNE +6 -> $802F (unreachable)
+                0xA5, 0x12, 0xC9, 0x77,        # $8029: LDA $12; CMP #$77
+                0xF0, 0x04,                    # $802D: BEQ +4 -> $8033 (always taken)
+                0xA9, 0x01, 0x85, 0x05,        # $802F: unreachable: STA $05 (goal!)
+                0xA9, 0x80, 0x8D, 0x00, 0x20,  # $8033: enable NMI
+                0x4C, 0x38, 0x80,              # $8038: JMP $8038
+            ]),
+            bytes([0x40]),
+        )
+        m0 = power_on_member(h=1, targets=[1])
+        m0["ram"] = [(0x0005, 0x00, 0xFF)]
+        cert_mwr = pack_cert(1, goals, [m0, all_states_member()], require_dmc_silent=True)
+        res = run_liftcheck(rom_mwr, cert_mwr)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "accepted 1")
+
+        # 2. Straight-line stepping: 256-iteration RAM-clear loop (~775 instructions)
+        #    inside an NMI handler (min_until_tick=20000) closes with max_nodes=32
+        #    because single-successor steps are not stored.
+        rom_loop = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xA9, 0x80, 0x8D, 0x00, 0x20,  # $8004: enable NMI
+                0x4C, 0x09, 0x80,              # $8009: JMP $8009
+            ]),
+            bytes([
+                0xA2, 0x00, 0xA9, 0x00,        # $8040: LDX #$00; LDA #$00
+                0x9D, 0x00, 0x03,              # $8044: STA $0300,X
+                0xE8,                          # $8047: INX
+                0xD0, 0xFA,                    # $8048: BNE $8044 (256 iters!)
+                0x40,                          # $804A: RTI
+            ]),
+        )
+        m_nmi_loop = member_rec(
+            h=1, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+            s=(0xFC, 0xFF), p=(0x04, 0x04),
+            nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            min_until_tick=20000,
+            ram=[
+                (0x0005, 0x00, 0xFF),
+                (0x01FD, 0x04, 0x04),
+                (0x01FE, 0x09, 0xFF),
+                (0x01FF, 0x80, 0xFF),
+            ],
+            default_targets=[2],
+        )
+        m0_loop = power_on_member(h=2, targets=[1])
+        m0_loop["ram"] = [(0x0005, 0x00, 0xFF)]
+        cert_loop = pack_cert(
+            2, goals, [m0_loop, m_nmi_loop, all_states_member()],
+            max_nodes=32, require_dmc_silent=True,
+        )
+        res2 = run_liftcheck(rom_loop, cert_loop)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(res2.stdout.strip(), "accepted 2")
+
 
 if __name__ == "__main__":
     unittest.main()
