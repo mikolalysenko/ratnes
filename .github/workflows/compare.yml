@@ -65,3 +65,107 @@ jobs:
             ${{ runner.temp }}/compare-public.actual.txt
             ${{ runner.temp }}/compare-public.json
           retention-days: 7
+      - name: Compare ratnes against Mesen 2.1.1 on public ROMs
+        working-directory: ratnes
+        timeout-minutes: 25
+        env:
+          MESEN2_URL: https://github.com/SourMesen/Mesen2/releases/download/2.1.1/Mesen_2.1.1_Linux_x64.zip
+          MESEN2_SHA256: 7a9947575cc198209f743fef83fb2b702b786ea705506bdf3f2aea01ab7c1ce9
+        run: |
+          set -euo pipefail
+          mesen_dir="$RUNNER_TEMP/mesen2"
+          mesen_zip="$RUNNER_TEMP/Mesen_2.1.1_Linux_x64.zip"
+          rm -rf "$mesen_dir" "$mesen_zip"
+          mkdir -p "$mesen_dir"
+          curl -fL --retry 3 -o "$mesen_zip" "$MESEN2_URL"
+          echo "$MESEN2_SHA256  $mesen_zip" | sha256sum -c -
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libsdl2-2.0-0 unzip
+          unzip -q -o "$mesen_zip" -d "$mesen_dir"
+          chmod +x "$mesen_dir/Mesen"
+          printf '{}\n' > "$mesen_dir/settings.json"
+          ls -la "$mesen_dir"
+          ldd "$mesen_dir/Mesen" || true
+          echo "=== locale ==="
+          locale || true
+          locale -a || true
+          env | sort | grep -iE '^(LANG|LC_|XDG_|DISPLAY|WAYLAND)' || true
+          run_mesen2() {
+            python3 -B tools/compare/public/mesen2.py \
+              --mesen "$mesen_dir/Mesen" \
+              --mesen-sha256 "$MESEN2_SHA256" \
+              --roms "$RUNNER_TEMP/roms" \
+              --expected-public tests/expected/compare-public.txt \
+              --table-out "$RUNNER_TEMP/compare-mesen2.txt" \
+              --summary "$RUNNER_TEMP/compare-mesen2.summary.md" \
+              --json-out "$RUNNER_TEMP/compare-mesen2.json" \
+              "$@"
+          }
+          if run_mesen2; then
+            cat "$RUNNER_TEMP/compare-mesen2.summary.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "=== initial run failed; running startup diagnostics ==="
+          ls -la "$mesen_dir" || true
+          ls -la "$HOME/.config/Mesen2" || true
+          for f in "$mesen_dir"/*.so "$mesen_dir"/*/*.so; do
+            [ -e "$f" ] && echo "--- ldd $f ---" && ldd "$f" || true
+          done
+          sudo apt-get install -y --no-install-recommends gdb xvfb locales || true
+          if ! locale -a | grep -qi '^en_US\.utf'; then
+            sudo locale-gen en_US.UTF-8 || true
+          fi
+          echo "=== probe: LC_ALL=C LANG=C ==="
+          if LC_ALL=C LANG=C run_mesen2; then
+            cat "$RUNNER_TEMP/compare-mesen2.summary.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "=== probe: LC_ALL=C.UTF-8 LANG=C.UTF-8 ==="
+          if LC_ALL=C.UTF-8 LANG=C.UTF-8 run_mesen2; then
+            cat "$RUNNER_TEMP/compare-mesen2.summary.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "=== probe: LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 ==="
+          if LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 run_mesen2; then
+            cat "$RUNNER_TEMP/compare-mesen2.summary.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "=== probe: --xvfb LC_ALL=C.UTF-8 ==="
+          if LC_ALL=C.UTF-8 LANG=C.UTF-8 run_mesen2 --xvfb; then
+            cat "$RUNNER_TEMP/compare-mesen2.summary.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "=== probe: gdb backtrace ==="
+          diag_dir="$RUNNER_TEMP/mesen2-diag"
+          mkdir -p "$diag_dir"
+          python3 -c '
+          import sys; sys.path.insert(0, "tests"); import test_host
+          open(sys.argv[1], "wb").write(test_host.solid_color_rom(1))
+          ' "$diag_dir/smoke.nes"
+          echo "=== probe: bare --testrunner (no lua, no switches) ==="
+          timeout 15 "$mesen_dir/Mesen" --testrunner --timeout=5 "$diag_dir/smoke.nes" || echo "bare rc=$?"
+          echo "=== probe: bare --testrunner with LC_ALL=C.UTF-8 ==="
+          timeout 15 env LC_ALL=C.UTF-8 LANG=C.UTF-8 "$mesen_dir/Mesen" --testrunner --timeout=5 "$diag_dir/smoke.nes" || echo "bare_utf8 rc=$?"
+          echo "=== probe: bare --testrunner with unset LANG/LC_ALL ==="
+          timeout 15 env -u LANG -u LC_ALL "$mesen_dir/Mesen" --testrunner --timeout=5 "$diag_dir/smoke.nes" || echo "bare_unset rc=$?"
+          echo "=== gdb ==="
+          RATNES_TRACE_FRAMES=5 RATNES_TRACE_LOG="$diag_dir/smoke.log" \
+            gdb -batch -ex "set pagination off" -ex "run" -ex "bt full" -ex "thread apply all bt" \
+            --args "$mesen_dir/Mesen" --testrunner --timeout=10 "$PWD/tools/compare/mesen/public_dump.lua" "$diag_dir/smoke.nes" || true
+          echo "=== diag log ==="
+          cat "$diag_dir/smoke.log" || true
+          echo "=== ldd extracted libs ==="
+          find "$mesen_dir" -maxdepth 3 -type f -ls || true
+          echo "=== dmesg/coredump hint ==="
+          LD_DEBUG=libs timeout 10 "$mesen_dir/Mesen" --testrunner --timeout=5 "$diag_dir/smoke.nes" 2>&1 | tail -n 80 || true
+          exit 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: compare-mesen2-results
+          path: |
+            ${{ runner.temp }}/compare-mesen2.txt
+            ${{ runner.temp }}/compare-mesen2.json
+            ${{ runner.temp }}/compare-mesen2.summary.md
+          if-no-files-found: warn
+          retention-days: 7
