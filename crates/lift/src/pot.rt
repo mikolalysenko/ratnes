@@ -1,0 +1,1190 @@
+//! RLFT v2 affine member potentials and watched-word symbolic overlay (`WordTrack`).
+//!
+//! `WordTrack` runs beside `abs_step` without modifying `AbsState` or `abs_step.rt`:
+//! for any member carrying a `POT_UP` or `POT_DOWN` potential on an 8-bit or
+//! 16-bit RAM word `(w_lo, w_hi)`, it tracks a sound interval `[w0_min, w0_max]`
+//! for the entry value `w0` and the exact symbolic offset `W_cur - w0 = delta_bias - 65536`
+//! across 6502 loads, 8/16-bit additions/subtractions, stores, increments/decrements,
+//! comparisons, and conditional branches.
+//!
+//! Hardware references:
+//! - https://www.nesdev.org/obelisk-6502-guide/reference.html
+//! - https://www.nesdev.org/6502_cpu.txt
+#![dialect(Rust)]
+
+use crate::abs::{AbsState, CostBound, ExecNode, TB_FALSE, TB_TRUE};
+use crate::decode;
+use crate::ops;
+use crate::state::prg_read;
+
+ghost { from native.List use get_or, set };
+
+pub const POT_CONST: u8 = 0;
+pub const POT_UP: u8 = 1;
+pub const POT_DOWN: u8 = 2;
+
+pub const WORD_8BIT: u16 = 0xFFFF;
+pub const DELTA_BIAS_ZERO: u32 = 65536;
+
+pub const WS_SYNC: u8 = 0;
+pub const WS_LO_ADD: u8 = 1;
+pub const WS_NEED_INC: u8 = 2;
+pub const WS_LO_SUB: u8 = 3;
+pub const WS_NEED_DEC: u8 = 4;
+pub const WS_LOST: u8 = 5;
+
+pub const AT_NONE: u8 = 0;
+pub const AT_LO: u8 = 1;
+pub const AT_HI: u8 = 2;
+pub const AT_LO_ADD: u8 = 3;
+pub const AT_HI_CARRY: u8 = 4;
+pub const AT_LO_SUB: u8 = 5;
+pub const AT_HI_BORROW: u8 = 6;
+
+pub const CT_NONE: u8 = 0;
+pub const CT_ADD: u8 = 1;
+pub const CT_SUB: u8 = 2;
+pub const CT_CMP_HI: u8 = 3;
+pub const CT_CMP_LO: u8 = 4;
+pub const CT_Z_ZERO: u8 = 5;
+
+/// Per-member affine potential specification in RLFT v2 (16 bytes on disk).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PotRec {
+    pub pot_dir: u8,
+    pub pot_div: u16,
+    pub w_lo: u16,
+    pub w_hi: u16,
+    pub w_min: u16,
+    pub w_max: u16,
+    pub pot_limit: u32,
+}
+
+/// Symbolic overlay tracking one watched 8-bit or 16-bit RAM word `(w_lo, w_hi)`
+/// relative to its concrete entry value `w0`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WordTrack {
+    pub active: bool,
+    pub w_lo: u16,
+    pub w_hi: u16,
+    pub w0_min: u16,
+    pub w0_max: u16,
+    pub w_state: u8,
+    pub delta_bias: u32,
+    pub pending_k: u8,
+    pub a_tag: u8,
+    pub a_arg: u8,
+    pub c_tag: u8,
+    pub c_arg: u8,
+}
+
+/// One worklist node of the RLFT v2 checker: base `ExecNode` plus `WordTrack`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExecNodeV2 {
+    pub exec: ExecNode,
+    pub wt: WordTrack,
+}
+
+/// One successor produced by `step_all_v2`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StepOutV2 {
+    pub node: ExecNodeV2,
+    pub is_nmi: bool,
+    pub is_rti: bool,
+}
+
+pub fn pot_const() -> PotRec
+    ensures sem {
+        result ≡ record {
+            pot_dir = 0; pot_div = 0; w_lo = 0; w_hi = 0;
+            w_min = 0; w_max = 0; pot_limit = 0;
+        }
+    }
+{
+    PotRec {
+        pot_dir: POT_CONST,
+        pot_div: 0,
+        w_lo: 0,
+        w_hi: 0,
+        w_min: 0,
+        w_max: 0,
+        pot_limit: 0,
+    }
+}
+
+pub fn pot_eq(a: PotRec, b: PotRec) -> bool
+    ensures sem { result ≡ true → a ≡ b }
+{
+    a.pot_dir == b.pot_dir
+        && a.pot_div == b.pot_div
+        && a.w_lo == b.w_lo
+        && a.w_hi == b.w_hi
+        && a.w_min == b.w_min
+        && a.w_max == b.w_max
+        && a.pot_limit == b.pot_limit
+}
+
+pub fn word_max_u16(w_hi: u16) -> u16
+    ensures sem { result ≡ specs.word_max w_hi }
+{
+    if w_hi == WORD_8BIT { 255 } else { 65535 }
+}
+
+pub fn pot_eval(base_h: u32, p: PotRec, w: u16) -> u64
+    requires valid { specs.PotValid p }
+    ensures sem { result ≡ specs.pot_eval_spec base_h p w }
+    ensures bound { result ≤ 8_589_934_592 }
+{
+    let b = base_h as u64;
+    if p.pot_dir == POT_UP {
+        let num: u64 = if p.pot_limit > (w as u32) {
+            (p.pot_limit - (w as u32)) as u64
+        } else {
+            0
+        };
+        b + (num / (p.pot_div as u64))
+    } else if p.pot_dir == POT_DOWN {
+        let num: u64 = if (w as u32) > p.pot_limit {
+            ((w as u32) - p.pot_limit) as u64
+        } else {
+            0
+        };
+        b + (num / (p.pot_div as u64))
+    } else {
+        b
+    }
+}
+
+pub fn pot_max_on_range(base_h: u32, p: PotRec, lo: u16, hi: u16) -> u64
+    requires valid { specs.PotValid p }
+    ensures sem { (w : ℕ) → lo ≤ w → w ≤ hi → specs.pot_eval_spec base_h p w ≤ result }
+    ensures const_eq { p.pot_dir ≡ 0 → result ≡ base_h }
+    ensures bound { result ≤ 8_589_934_592 }
+{
+    if p.pot_dir == POT_UP {
+        pot_eval(base_h, p, lo)
+    } else if p.pot_dir == POT_DOWN {
+        pot_eval(base_h, p, hi)
+    } else {
+        base_h as u64
+    }
+}
+
+pub fn pot_min_on_range(base_h: u32, p: PotRec, lo: u16, hi: u16) -> u64
+    requires valid { specs.PotValid p }
+    ensures sem { (w : ℕ) → lo ≤ w → w ≤ hi → result ≤ specs.pot_eval_spec base_h p w }
+    ensures const_eq { p.pot_dir ≡ 0 → result ≡ base_h }
+    ensures bound { result ≤ 8_589_934_592 }
+{
+    if p.pot_dir == POT_UP {
+        pot_eval(base_h, p, hi)
+    } else if p.pot_dir == POT_DOWN {
+        pot_eval(base_h, p, lo)
+    } else {
+        base_h as u64
+    }
+}
+
+pub fn abs_word_range(st: &AbsState, w_lo: u16, w_hi: u16) -> (u16, u16)
+    requires valid { (w_lo < 2048) × ((w_hi ≡ 65535) ⊎ ((w_hi < 2048) × (w_hi ≢ w_lo))) }
+    ensures sem {
+        (cst : specs.LState) → specs.StateInAbs st.now cst
+        → (result.0 ≤ specs.word_val cst.ram w_lo w_hi)
+          × (specs.word_val cst.ram w_lo w_hi ≤ result.1)
+    }
+{
+    let lo_v = st.ram_val[w_lo as usize];
+    let lo_m = st.ram_mask[w_lo as usize];
+    let lo_min = lo_v as u16;
+    let lo_max = (lo_v | (!lo_m)) as u16;
+    if w_hi == WORD_8BIT {
+        (lo_min, lo_max)
+    } else {
+        let hi_v = st.ram_val[w_hi as usize];
+        let hi_m = st.ram_mask[w_hi as usize];
+        let hi_min = hi_v as u16;
+        let hi_max = (hi_v | (!hi_m)) as u16;
+        (lo_min + hi_min * 256, lo_max + hi_max * 256)
+    }
+}
+
+pub fn wt_inactive() -> WordTrack
+    ensures sem { result.active ≡ false }
+{
+    WordTrack {
+        active: false,
+        w_lo: 0,
+        w_hi: 0,
+        w0_min: 0,
+        w0_max: 0,
+        w_state: WS_LOST,
+        delta_bias: DELTA_BIAS_ZERO,
+        pending_k: 0,
+        a_tag: AT_NONE,
+        a_arg: 0,
+        c_tag: CT_NONE,
+        c_arg: 0,
+    }
+}
+
+pub fn wt_seed(p: PotRec) -> WordTrack
+    requires valid { specs.PotValid p }
+    ensures sem { specs.WtSeedSound p result }
+{
+    if p.pot_dir == POT_CONST {
+        wt_inactive()
+    } else {
+        WordTrack {
+            active: true,
+            w_lo: p.w_lo,
+            w_hi: p.w_hi,
+            w0_min: p.w_min,
+            w0_max: p.w_max,
+            w_state: WS_SYNC,
+            delta_bias: DELTA_BIAS_ZERO,
+            pending_k: 0,
+            a_tag: AT_NONE,
+            a_arg: 0,
+            c_tag: CT_NONE,
+            c_arg: 0,
+        }
+    }
+}
+
+pub fn wt_is_dead(wt: &WordTrack) -> bool
+    ensures sem {
+        (result ≡ true → (wt.now.active ≡ true) × (wt.now.w0_max < wt.now.w0_min))
+        × (result ≡ false → wt.now.active ≡ true → wt.now.w0_min ≤ wt.now.w0_max)
+    }
+{
+    wt.active && wt.w0_min > wt.w0_max
+}
+
+fn wt_clear_tags(wt: WordTrack) -> WordTrack
+    ensures sem { result ≡ record wt { a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0; } }
+{
+    let mut r = wt;
+    r.a_tag = AT_NONE;
+    r.a_arg = 0;
+    r.c_tag = CT_NONE;
+    r.c_arg = 0;
+    r
+}
+
+fn wt_lost(wt: WordTrack) -> WordTrack
+    ensures sem {
+        result ≡ record wt {
+            w_state = 5; delta_bias = 65536; pending_k = 0;
+            a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0;
+        }
+    }
+{
+    let mut r = wt;
+    r.w_state = WS_LOST;
+    r.delta_bias = DELTA_BIAS_ZERO;
+    r.pending_k = 0;
+    r.a_tag = AT_NONE;
+    r.a_arg = 0;
+    r.c_tag = CT_NONE;
+    r.c_arg = 0;
+    r
+}
+
+fn wt_dead(wt: WordTrack) -> WordTrack
+    ensures sem {
+        result ≡ record wt {
+            w0_min = 1; w0_max = 0; w_state = 5; delta_bias = 65536; pending_k = 0;
+            a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0;
+        }
+    }
+{
+    let mut r = wt;
+    r.w0_min = 1;
+    r.w0_max = 0;
+    r.w_state = WS_LOST;
+    r.delta_bias = DELTA_BIAS_ZERO;
+    r.pending_k = 0;
+    r.a_tag = AT_NONE;
+    r.a_arg = 0;
+    r.c_tag = CT_NONE;
+    r.c_arg = 0;
+    r
+}
+
+fn wt_sync(wt: WordTrack, new_bias: u32, c_tag: u8) -> WordTrack
+    ensures sem {
+        result ≡ record wt {
+            w_state = 0; delta_bias = new_bias; pending_k = 0;
+            a_tag = 0; a_arg = 0; c_tag = c_tag; c_arg = 0;
+        }
+    }
+{
+    let mut r = wt;
+    r.w_state = WS_SYNC;
+    r.delta_bias = new_bias;
+    r.pending_k = 0;
+    r.a_tag = AT_NONE;
+    r.a_arg = 0;
+    r.c_tag = c_tag;
+    r.c_arg = 0;
+    r
+}
+
+pub fn wt_subsumes(sup: &WordTrack, sub: &WordTrack) -> bool
+    ensures sem {
+        result ≡ true
+        → specs.WtSubsumes sup.now sub.now
+          × (sup.now.active ≡ sub.now.active)
+          × (sup.now.active ≡ true → (sup.now.w_lo ≡ sub.now.w_lo) × (sup.now.w_hi ≡ sub.now.w_hi))
+    }
+{
+    if sup.active != sub.active {
+        return false;
+    }
+    if !sup.active {
+        return true;
+    }
+    if sub.w_lo != sup.w_lo || sub.w_hi != sup.w_hi {
+        return false;
+    }
+    if sub.w0_min > sub.w0_max {
+        return true;
+    }
+    if sup.w0_min > sub.w0_min || sub.w0_max > sup.w0_max {
+        return false;
+    }
+    if sup.w_state == WS_LOST {
+        return true;
+    }
+    if sup.w_state != sub.w_state
+        || sup.delta_bias != sub.delta_bias
+        || sup.pending_k != sub.pending_k
+    {
+        return false;
+    }
+    let a_ok = sup.a_tag == AT_NONE || (sup.a_tag == sub.a_tag && sup.a_arg == sub.a_arg);
+    let c_ok = sup.c_tag == CT_NONE || (sup.c_tag == sub.c_tag && sup.c_arg == sub.c_arg);
+    a_ok && c_ok
+}
+
+fn wt_read_exact(prg: &[u8], st: &AbsState, addr: u16) -> Option<u8>
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.ReadExactCodeSound prg.now st.now addr result }
+{
+    if addr >= 0x8000 {
+        Some(prg_read(prg, addr))
+    } else if addr < 0x2000 {
+        let b = st.ram_at(addr);
+        if b.is_exact() { Some(b.val) } else { None }
+    } else {
+        None
+    }
+}
+
+fn wt_narrow_ge(wt: WordTrack, min_w1: u32) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) × (wt.w_state ≡ 0) × (min_w1 ≤ 65536) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.WordTrackMatches wt w0 st
+        → min_w1 ≤ specs.word_val st.ram wt.w_lo wt.w_hi
+        → specs.WordTrackMatches result w0 st
+    }
+{
+    if wt.w0_min > wt.w0_max {
+        return wt_dead(wt);
+    }
+    let need = min_w1 + DELTA_BIAS_ZERO;
+    if need <= wt.delta_bias {
+        return wt;
+    }
+    let req_w0 = need - wt.delta_bias;
+    if req_w0 > (wt.w0_max as u32) {
+        return wt_dead(wt);
+    }
+    let mut r = wt;
+    if (req_w0 as u16) > wt.w0_min {
+        r.w0_min = req_w0 as u16;
+    }
+    r
+}
+
+fn wt_narrow_le(wt: WordTrack, max_w1: u32) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) × (wt.w_state ≡ 0) × (max_w1 ≤ 65536) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.WordTrackMatches wt w0 st
+        → specs.word_val st.ram wt.w_lo wt.w_hi ≤ max_w1
+        → specs.WordTrackMatches result w0 st
+    }
+{
+    if wt.w0_min > wt.w0_max {
+        return wt_dead(wt);
+    }
+    let cap = max_w1 + DELTA_BIAS_ZERO;
+    if cap < wt.delta_bias {
+        return wt_dead(wt);
+    }
+    let lim_w0 = cap - wt.delta_bias;
+    if lim_w0 < (wt.w0_min as u32) {
+        return wt_dead(wt);
+    }
+    let mut r = wt;
+    if lim_w0 < (wt.w0_max as u32) {
+        r.w0_max = lim_w0 as u16;
+    }
+    r
+}
+
+fn wt_narrow_cmp_hi(wt: WordTrack, c: u8, op: u8, taken: bool) -> WordTrack
+    requires ok {
+        specs.WtValid wt × (wt.active ≡ true) × (wt.w_state ≡ 0)
+        × (wt.c_tag ≡ 3) × (wt.c_arg ≡ c)
+    }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.WordTrackMatches wt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ true)) ⊎ ((op ≡ 68) × (taken ≡ false)) → specs.flag_z st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ false)) ⊎ ((op ≡ 68) × (taken ≡ true)) → specs.flag_z st.regs.p ≡ false)
+        → specs.WordTrackMatches result w0 st
+    }
+{
+    if wt.w0_min > wt.w0_max {
+        return wt_dead(wt);
+    }
+    let c256 = (c as u32) * 256;
+    if (op == decode::OP_BCC && taken) || (op == decode::OP_BCS && !taken) {
+        if c == 0 { wt_dead(wt) } else { wt_narrow_le(wt, c256 - 1) }
+    } else if (op == decode::OP_BCC && !taken) || (op == decode::OP_BCS && taken) {
+        wt_narrow_ge(wt, c256)
+    } else if (op == decode::OP_BEQ && taken) || (op == decode::OP_BNE && !taken) {
+        let wt1 = wt_narrow_ge(wt, c256);
+        if wt1.w_state == WS_SYNC { wt_narrow_le(wt1, c256 + 255) } else { wt1 }
+    } else if (op == decode::OP_BEQ && !taken) || (op == decode::OP_BNE && taken) {
+        let lo_w = (wt.w0_min as u32) + wt.delta_bias - DELTA_BIAS_ZERO;
+        let hi_w = (wt.w0_max as u32) + wt.delta_bias - DELTA_BIAS_ZERO;
+        if lo_w >= c256 {
+            wt_narrow_ge(wt, c256 + 256)
+        } else if hi_w <= c256 + 255 {
+            if c == 0 { wt_dead(wt) } else { wt_narrow_le(wt, c256 - 1) }
+        } else {
+            wt
+        }
+    } else {
+        wt
+    }
+}
+
+fn wt_narrow_cmp_lo(wt: WordTrack, c: u8, op: u8, taken: bool) -> WordTrack
+    requires ok {
+        specs.WtValid wt × (wt.active ≡ true) × (wt.w_state ≡ 0)
+        × (wt.c_tag ≡ 4) × (wt.c_arg ≡ c)
+    }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.WordTrackMatches wt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ true)) ⊎ ((op ≡ 68) × (taken ≡ false)) → specs.flag_z st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ false)) ⊎ ((op ≡ 68) × (taken ≡ true)) → specs.flag_z st.regs.p ≡ false)
+        → specs.WordTrackMatches result w0 st
+    }
+{
+    if wt.w0_min > wt.w0_max {
+        return wt_dead(wt);
+    }
+    let lo_w = (wt.w0_min as u32) + wt.delta_bias - DELTA_BIAS_ZERO;
+    let hi_w = (wt.w0_max as u32) + wt.delta_bias - DELTA_BIAS_ZERO;
+    if (lo_w / 256) != (hi_w / 256) {
+        return wt;
+    }
+    let target = (lo_w / 256) * 256 + (c as u32);
+    if (op == decode::OP_BCC && taken) || (op == decode::OP_BCS && !taken) {
+        if target == 0 { wt_dead(wt) } else { wt_narrow_le(wt, target - 1) }
+    } else if (op == decode::OP_BCC && !taken) || (op == decode::OP_BCS && taken) {
+        wt_narrow_ge(wt, target)
+    } else if (op == decode::OP_BEQ && taken) || (op == decode::OP_BNE && !taken) {
+        let wt1 = wt_narrow_ge(wt, target);
+        if wt1.w_state == WS_SYNC { wt_narrow_le(wt1, target) } else { wt1 }
+    } else if (op == decode::OP_BEQ && !taken) || (op == decode::OP_BNE && taken) {
+        if lo_w >= target {
+            wt_narrow_ge(wt, target + 1)
+        } else if hi_w <= target {
+            if target == 0 { wt_dead(wt) } else { wt_narrow_le(wt, target - 1) }
+        } else {
+            wt
+        }
+    } else {
+        wt
+    }
+}
+
+fn wt_step_branch_carry(wt: WordTrack, op: u8, taken: bool) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.WordTrackMatches wt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → specs.WordTrackMatches result w0 st
+    }
+{
+    if wt.w0_min > wt.w0_max {
+        return wt_dead(wt);
+    }
+    let c_false = (op == decode::OP_BCC && taken) || (op == decode::OP_BCS && !taken);
+    let c_true = (op == decode::OP_BCC && !taken) || (op == decode::OP_BCS && taken);
+    if wt.w_state == WS_LO_ADD && wt.c_tag == CT_ADD && wt.c_arg == wt.pending_k {
+        if c_false {
+            let k = wt.pending_k as u32;
+            if (wt.w0_max as u32) + wt.delta_bias + k <= DELTA_BIAS_ZERO + 65535 {
+                return wt_sync(wt, wt.delta_bias + k, CT_NONE);
+            }
+            return wt_lost(wt);
+        } else if c_true {
+            let mut r = wt_clear_tags(wt);
+            r.w_state = WS_NEED_INC;
+            return r;
+        }
+    } else if wt.w_state == WS_LO_SUB && wt.c_tag == CT_SUB && wt.c_arg == wt.pending_k {
+        if c_true {
+            let k = wt.pending_k as u32;
+            if (wt.w0_min as u32) + wt.delta_bias >= DELTA_BIAS_ZERO + k {
+                return wt_sync(wt, wt.delta_bias - k, CT_NONE);
+            }
+            return wt_lost(wt);
+        } else if c_false {
+            let mut r = wt_clear_tags(wt);
+            r.w_state = WS_NEED_DEC;
+            return r;
+        }
+    }
+    wt
+}
+
+fn wt_step_branch(wt: WordTrack, op: u8, taken: bool) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.WordTrackMatches wt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ true)) ⊎ ((op ≡ 68) × (taken ≡ false)) → specs.flag_z st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ false)) ⊎ ((op ≡ 68) × (taken ≡ true)) → specs.flag_z st.regs.p ≡ false)
+        → specs.WordTrackMatches result w0 st
+    }
+{
+    if wt.w_state == WS_LO_ADD || wt.w_state == WS_LO_SUB {
+        return wt_step_branch_carry(wt, op, taken);
+    }
+    if wt.w_state == WS_SYNC {
+        if wt.c_tag == CT_CMP_HI {
+            return wt_narrow_cmp_hi(wt, wt.c_arg, op, taken);
+        }
+        if wt.c_tag == CT_CMP_LO {
+            return wt_narrow_cmp_lo(wt, wt.c_arg, op, taken);
+        }
+        if wt.c_tag == CT_Z_ZERO {
+            if (op == decode::OP_BEQ && taken) || (op == decode::OP_BNE && !taken) {
+                return wt_narrow_le(wt, 0);
+            }
+            if (op == decode::OP_BEQ && !taken) || (op == decode::OP_BNE && taken) {
+                return wt_narrow_ge(wt, 1);
+            }
+        }
+    }
+    wt
+}
+
+fn wt_step_alu_imm_or_mem(
+    cur_st: &AbsState,
+    wt: WordTrack,
+    op: u8,
+    val_opt: Option<u8>,
+) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) (v : ℕ)
+        → specs.StateInAbs cur_st.now st
+        → specs.WordTrackMatches wt w0 st
+        → ((k : ℕ) → val_opt ≡ Some k → v ≡ k)
+        → v < 256
+        → let r1 = specs.apply_read_tag st.regs op v in
+          specs.WordTrackMatches result w0 (record st { regs = r1; })
+    }
+{
+    let k = match val_opt {
+        Some(v) => v,
+        None => return wt_clear_tags(wt),
+    };
+    let mut r = wt;
+    if op == decode::OP_ADC {
+        if wt.w_state == WS_SYNC && wt.a_tag == AT_LO && cur_st.regs.p.bit_known(0) == TB_FALSE {
+            r.a_tag = AT_LO_ADD;
+            r.a_arg = k;
+            r.c_tag = CT_ADD;
+            r.c_arg = k;
+            return r;
+        }
+        if wt.w_state == WS_LO_ADD && wt.a_tag == AT_HI && wt.c_tag == CT_ADD && k == 0 {
+            r.a_tag = AT_HI_CARRY;
+            r.a_arg = wt.c_arg;
+            r.c_tag = CT_NONE;
+            r.c_arg = 0;
+            return r;
+        }
+    } else if op == decode::OP_SBC {
+        if wt.w_state == WS_SYNC && wt.a_tag == AT_LO && cur_st.regs.p.bit_known(0) == TB_TRUE {
+            r.a_tag = AT_LO_SUB;
+            r.a_arg = k;
+            r.c_tag = CT_SUB;
+            r.c_arg = k;
+            return r;
+        }
+        if wt.w_state == WS_LO_SUB && wt.a_tag == AT_HI && wt.c_tag == CT_SUB && k == 0 {
+            r.a_tag = AT_HI_BORROW;
+            r.a_arg = wt.c_arg;
+            r.c_tag = CT_NONE;
+            r.c_arg = 0;
+            return r;
+        }
+    } else if op == decode::OP_CMP && wt.w_state == WS_SYNC {
+        if wt.a_tag == AT_HI {
+            r.c_tag = CT_CMP_HI;
+            r.c_arg = k;
+            return r;
+        }
+        if wt.a_tag == AT_LO {
+            r.c_tag = CT_CMP_LO;
+            r.c_arg = k;
+            return r;
+        }
+    }
+    wt_clear_tags(wt)
+}
+
+fn wt_step_lda_addr(wt: WordTrack, eff: u16) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) (v : ℕ)
+        → specs.WordTrackMatches wt w0 st
+        → get_or st.ram wt.w_lo 0 < 256
+        → (eff < 8192 → v ≡ get_or st.ram (eff % 2048) 0)
+        → v < 256
+        → let r1 = specs.apply_read_tag st.regs 10 v in
+          specs.WordTrackMatches result w0 (record st { regs = r1; })
+    }
+{
+    if eff < 0x2000 {
+        let raddr = eff % 2048;
+        let mut r = wt;
+        if raddr == wt.w_lo && wt.w_state == WS_SYNC {
+            r.a_tag = AT_LO;
+            r.a_arg = 0;
+            r.c_tag = if wt.w_hi == WORD_8BIT { CT_Z_ZERO } else { CT_NONE };
+            r.c_arg = 0;
+            return r;
+        }
+        if wt.w_hi < 2048 && raddr == wt.w_hi {
+            if wt.w_state == WS_SYNC {
+                r.a_tag = AT_HI;
+                r.a_arg = 0;
+                r.c_tag = CT_NONE;
+                r.c_arg = 0;
+                return r;
+            }
+            if (wt.w_state == WS_LO_ADD && wt.c_tag == CT_ADD)
+                || (wt.w_state == WS_LO_SUB && wt.c_tag == CT_SUB)
+            {
+                r.a_tag = AT_HI;
+                r.a_arg = 0;
+                return r;
+            }
+        }
+    }
+    wt_clear_tags(wt)
+}
+
+fn wt_step_sta_word(wt: WordTrack, eff: u16) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.WordTrackMatches wt w0 st
+        → length st.ram ≡ 2048
+        → get_or st.ram wt.w_lo 0 < 256
+        → st.regs.a < 256
+        → let ram1 = cond (specs.is_ram_addr eff) (set st.ram (eff % 2048) st.regs.a) st.ram in
+          specs.WordTrackMatches result w0 (record st { ram = ram1; })
+    }
+{
+    if wt.w0_min > wt.w0_max {
+        return wt_dead(wt);
+    }
+    if eff >= 0x2000 {
+        return wt;
+    }
+    let raddr = eff % 2048;
+    if raddr != wt.w_lo && (wt.w_hi == WORD_8BIT || raddr != wt.w_hi) {
+        return wt;
+    }
+    if raddr == wt.w_lo && wt.w_state == WS_SYNC {
+        if wt.a_tag == AT_LO_ADD {
+            let k = wt.a_arg as u32;
+            if wt.w_hi == WORD_8BIT {
+                if (wt.w0_max as u32) + wt.delta_bias + k <= DELTA_BIAS_ZERO + 255 {
+                    return wt_sync(wt, wt.delta_bias + k, CT_NONE);
+                }
+            } else {
+                let mut r = wt;
+                r.w_state = WS_LO_ADD;
+                r.pending_k = wt.a_arg;
+                r.a_tag = AT_NONE;
+                r.a_arg = 0;
+                return r;
+            }
+        } else if wt.a_tag == AT_LO_SUB {
+            let k = wt.a_arg as u32;
+            if wt.w_hi == WORD_8BIT {
+                if (wt.w0_min as u32) + wt.delta_bias >= DELTA_BIAS_ZERO + k {
+                    return wt_sync(wt, wt.delta_bias - k, CT_NONE);
+                }
+            } else {
+                let mut r = wt;
+                r.w_state = WS_LO_SUB;
+                r.pending_k = wt.a_arg;
+                r.a_tag = AT_NONE;
+                r.a_arg = 0;
+                return r;
+            }
+        }
+    } else if wt.w_hi < 2048 && raddr == wt.w_hi {
+        let k = wt.pending_k as u32;
+        if wt.w_state == WS_LO_ADD && wt.a_tag == AT_HI_CARRY && wt.a_arg == wt.pending_k {
+            if (wt.w0_max as u32) + wt.delta_bias + k <= DELTA_BIAS_ZERO + 65535 {
+                return wt_sync(wt, wt.delta_bias + k, CT_NONE);
+            }
+        } else if wt.w_state == WS_LO_SUB && wt.a_tag == AT_HI_BORROW && wt.a_arg == wt.pending_k {
+            if (wt.w0_min as u32) + wt.delta_bias >= DELTA_BIAS_ZERO + k {
+                return wt_sync(wt, wt.delta_bias - k, CT_NONE);
+            }
+        }
+    }
+    wt_lost(wt)
+}
+
+fn wt_step_rmw_word(wt: WordTrack, op: u8, eff: u16) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) (v : ℕ)
+        → specs.WordTrackMatches wt w0 st
+        → length st.ram ≡ 2048
+        → (eff < 8192 → v ≡ get_or st.ram (eff % 2048) 0)
+        → v < 256
+        → let out = specs.apply_rmw_tag st.regs op v in
+          let ram1 = cond (specs.is_ram_addr eff) (set st.ram (eff % 2048) (out.1 % 256)) st.ram in
+          specs.WordTrackMatches result w0 (record st { regs = out.0; ram = ram1; })
+    }
+{
+    if wt.w0_min > wt.w0_max {
+        return wt_dead(wt);
+    }
+    if eff >= 0x2000 {
+        return wt_clear_tags(wt);
+    }
+    let raddr = eff % 2048;
+    if raddr != wt.w_lo && (wt.w_hi == WORD_8BIT || raddr != wt.w_hi) {
+        return wt_clear_tags(wt);
+    }
+    if wt.w_hi == WORD_8BIT && raddr == wt.w_lo && wt.w_state == WS_SYNC {
+        if op == decode::OP_INC && (wt.w0_max as u32) + wt.delta_bias + 1 <= DELTA_BIAS_ZERO + 255 {
+            return wt_sync(wt, wt.delta_bias + 1, CT_Z_ZERO);
+        }
+        if op == decode::OP_DEC && (wt.w0_min as u32) + wt.delta_bias >= DELTA_BIAS_ZERO + 1 {
+            return wt_sync(wt, wt.delta_bias - 1, CT_Z_ZERO);
+        }
+    } else if wt.w_hi < 2048 && raddr == wt.w_hi {
+        let k = wt.pending_k as u32;
+        if op == decode::OP_INC && wt.w_state == WS_NEED_INC {
+            if (wt.w0_max as u32) + wt.delta_bias + k <= DELTA_BIAS_ZERO + 65535 {
+                return wt_sync(wt, wt.delta_bias + k, CT_NONE);
+            }
+        } else if op == decode::OP_DEC && wt.w_state == WS_NEED_DEC {
+            if (wt.w0_min as u32) + wt.delta_bias >= DELTA_BIAS_ZERO + k {
+                return wt_sync(wt, wt.delta_bias - k, CT_NONE);
+            }
+        }
+    }
+    wt_lost(wt)
+}
+
+fn wt_non_stack(wt: WordTrack) -> bool
+    ensures sem {
+        result ≡ true
+        → ((wt.w_lo < 256) ⊎ (512 ≤ wt.w_lo))
+          × ((wt.w_hi ≡ 65535) ⊎ (wt.w_hi < 256) ⊎ (512 ≤ wt.w_hi))
+    }
+{
+    let lo_ok = wt.w_lo < 0x0100 || wt.w_lo >= 0x0200;
+    let hi_ok = wt.w_hi == WORD_8BIT || wt.w_hi < 0x0100 || wt.w_hi >= 0x0200;
+    lo_ok && hi_ok
+}
+
+pub fn wt_step_interrupt(wt: WordTrack) -> WordTrack
+    requires wt_ok { specs.WtValid wt }
+    ensures sem { specs.WtStepIntSound wt result }
+{
+    if !wt.active || wt.w_state == WS_LOST {
+        return wt;
+    }
+    if wt_non_stack(wt) {
+        wt_clear_tags(wt)
+    } else {
+        wt_lost(wt)
+    }
+}
+
+fn wt_is_read_only_mode(mode: u8) -> bool
+    ensures sem {
+        result ≡ true
+        → (mode ≡ 0) ⊎ (mode ≡ 1) ⊎ (mode ≡ 2) ⊎ (mode ≡ 5) ⊎ (mode ≡ 8)
+          ⊎ (mode ≡ 10) ⊎ (mode ≡ 13) ⊎ (mode ≡ 16) ⊎ (mode ≡ 19) ⊎ (mode ≡ 22)
+          ⊎ (mode ≡ 25) ⊎ (mode ≡ 26) ⊎ (mode ≡ 27) ⊎ (mode ≡ 29) ⊎ (mode ≡ 30) ⊎ (mode ≡ 32)
+    }
+{
+    mode == decode::MODE_IMP
+        || mode == decode::MODE_IMM
+        || mode == decode::MODE_ZP_R
+        || mode == decode::MODE_ZPX_R
+        || mode == decode::MODE_ZPY_R
+        || mode == decode::MODE_ABS_R
+        || mode == decode::MODE_ABX_R
+        || mode == decode::MODE_ABY_R
+        || mode == decode::MODE_IZX_R
+        || mode == decode::MODE_IZY_R
+        || mode == decode::MODE_REL
+        || mode == decode::MODE_JMP_ABS
+        || mode == decode::MODE_JMP_IND
+        || mode == decode::MODE_RTS
+        || mode == decode::MODE_RTI
+        || mode == decode::MODE_PULL
+}
+
+fn wt_step_direct_write(
+    prg: &[u8],
+    cur_st: &AbsState,
+    wt: WordTrack,
+    mode: u8,
+    op: u8,
+    pc: u16,
+) -> WordTrack
+    requires non_empty { 0 < length prg.now }
+    requires ok {
+        specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5)
+        × (cur_st.now.regs.pc_known ≡ true) × (cur_st.now.regs.pc ≡ pc)
+        × ((mode ≡ 3) ⊎ (mode ≡ 4) ⊎ (mode ≡ 11) ⊎ (mode ≡ 12))
+    }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (st st' : specs.LState) (pads : specs.Pads) (m : specs.Mem)
+        (instr : specs.Instr) (ds0 ds1 w0 : ℕ)
+        → specs.StateInAbs cur_st.now st
+        → specs.WordTrackMatches wt w0 st
+        → specs.MemAgrees prg.now st pads m
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → st' ≡ specs.finish_instr_state st pads m instr ds0 ds1
+        → specs.WordTrackMatches result w0 st'
+    }
+{
+    let b1 = match wt_read_exact(prg, cur_st, pc.wrapping_add(1)) {
+        Some(v) => v,
+        None => return wt_lost(wt),
+    };
+    let eff: u16 = if mode == decode::MODE_ZP_W || mode == decode::MODE_ZP_RMW {
+        b1 as u16
+    } else {
+        let b2 = match wt_read_exact(prg, cur_st, pc.wrapping_add(2)) {
+            Some(v) => v,
+            None => return wt_lost(wt),
+        };
+        (b1 as u16) + ((b2 as u16) << 8)
+    };
+    if mode == decode::MODE_ZP_W || mode == decode::MODE_ABS_W {
+        if op == decode::OP_STA {
+            wt_step_sta_word(wt, eff)
+        } else if eff >= 0x2000 {
+            wt_clear_tags(wt)
+        } else {
+            let raddr = eff % 2048;
+            if raddr != wt.w_lo && (wt.w_hi == WORD_8BIT || raddr != wt.w_hi) {
+                wt_clear_tags(wt)
+            } else {
+                wt_lost(wt)
+            }
+        }
+    } else {
+        wt_step_rmw_word(wt, op, eff)
+    }
+}
+
+fn wt_step_read_mode(
+    prg: &[u8],
+    cur_st: &AbsState,
+    wt: WordTrack,
+    mode: u8,
+    op: u8,
+    pc: u16,
+    next_st: &AbsState,
+) -> WordTrack
+    requires non_empty { 0 < length prg.now }
+    requires ok {
+        specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5)
+        × (cur_st.now.regs.pc_known ≡ true) × (cur_st.now.regs.pc ≡ pc)
+        × ((mode ≡ 0) ⊎ (mode ≡ 1) ⊎ (mode ≡ 2) ⊎ (mode ≡ 5) ⊎ (mode ≡ 8)
+           ⊎ (mode ≡ 10) ⊎ (mode ≡ 13) ⊎ (mode ≡ 16) ⊎ (mode ≡ 19) ⊎ (mode ≡ 22)
+           ⊎ (mode ≡ 25) ⊎ (mode ≡ 26) ⊎ (mode ≡ 27) ⊎ (mode ≡ 29) ⊎ (mode ≡ 30) ⊎ (mode ≡ 32))
+    }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (st st' : specs.LState) (pads : specs.Pads) (m : specs.Mem)
+        (instr : specs.Instr) (ds0 ds1 w0 : ℕ)
+        → specs.StateInAbs cur_st.now st
+        → specs.StateInAbs next_st.now st'
+        → specs.WordTrackMatches wt w0 st
+        → specs.MemAgrees prg.now st pads m
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → specs.no_zpy_rmw instr
+        → st' ≡ specs.finish_instr_state st pads m instr ds0 ds1
+        → specs.WordTrackMatches result w0 st'
+    }
+{
+    if mode == decode::MODE_IMP {
+        if op == decode::OP_CLC || op == decode::OP_SEC || op == decode::OP_NOP {
+            let mut r = wt;
+            r.c_tag = CT_NONE;
+            r.c_arg = 0;
+            return r;
+        }
+        return wt_clear_tags(wt);
+    }
+    if mode == decode::MODE_REL {
+        let b1 = match wt_read_exact(prg, cur_st, pc.wrapping_add(1)) {
+            Some(v) => v,
+            None => return wt,
+        };
+        let fall = pc.wrapping_add(2);
+        let targ = ops::branch_target(fall, b1);
+        if targ != fall && next_st.regs.pc_known {
+            if next_st.regs.pc == targ {
+                return wt_step_branch(wt, op, true);
+            }
+            if next_st.regs.pc == fall {
+                return wt_step_branch(wt, op, false);
+            }
+        }
+        return wt;
+    }
+    if mode == decode::MODE_IMM {
+        let b1 = wt_read_exact(prg, cur_st, pc.wrapping_add(1));
+        return wt_step_alu_imm_or_mem(cur_st, wt, op, b1);
+    }
+    if mode == decode::MODE_ZP_R || mode == decode::MODE_ABS_R {
+        let b1 = match wt_read_exact(prg, cur_st, pc.wrapping_add(1)) {
+            Some(v) => v,
+            None => return wt_clear_tags(wt),
+        };
+        let eff: u16 = if mode == decode::MODE_ZP_R {
+            b1 as u16
+        } else {
+            let b2 = match wt_read_exact(prg, cur_st, pc.wrapping_add(2)) {
+                Some(v) => v,
+                None => return wt_clear_tags(wt),
+            };
+            (b1 as u16) + ((b2 as u16) << 8)
+        };
+        if op == decode::OP_LDA {
+            return wt_step_lda_addr(wt, eff);
+        }
+        let val_opt = wt_read_exact(prg, cur_st, eff);
+        return wt_step_alu_imm_or_mem(cur_st, wt, op, val_opt);
+    }
+    wt_clear_tags(wt)
+}
+
+/// Soundly updates `WordTrack` across one `EvInstr` step from `cur_st` to `next_st`.
+pub fn wt_step_instr(
+    prg: &[u8],
+    cur_st: &AbsState,
+    wt: WordTrack,
+    next_st: &AbsState,
+) -> WordTrack
+    requires non_empty { 0 < length prg.now }
+    requires wt_ok { specs.WtValid wt }
+    ensures sem { specs.WtStepInstrSound prg.now cur_st.now wt next_st.now result }
+    ensures valid_out { specs.WtValid result }
+{
+    if !wt.active || wt.w_state == WS_LOST {
+        return wt;
+    }
+    if wt.w0_min > wt.w0_max {
+        return wt_dead(wt);
+    }
+    if !cur_st.regs.pc_known {
+        return wt_lost(wt);
+    }
+    let pc = cur_st.regs.pc;
+    let op_b = match wt_read_exact(prg, cur_st, pc) {
+        Some(v) => v,
+        None => return wt_lost(wt),
+    };
+    let (mode, op) = match decode::decode_official(op_b) {
+        Some(pair) => pair,
+        None => return wt_lost(wt),
+    };
+    if wt_is_read_only_mode(mode) {
+        return wt_step_read_mode(prg, cur_st, wt, mode, op, pc, next_st);
+    }
+    if mode == decode::MODE_JSR || mode == decode::MODE_PUSH || mode == decode::MODE_BRK {
+        return if wt_non_stack(wt) { wt_clear_tags(wt) } else { wt_lost(wt) };
+    }
+    if mode == decode::MODE_ZP_W
+        || mode == decode::MODE_ZP_RMW
+        || mode == decode::MODE_ABS_W
+        || mode == decode::MODE_ABS_RMW
+    {
+        return wt_step_direct_write(prg, cur_st, wt, mode, op, pc);
+    }
+    if mode == decode::MODE_ABX_W || mode == decode::MODE_ABY_W {
+        if let Some(b2) = wt_read_exact(prg, cur_st, pc.wrapping_add(2)) {
+            if b2 >= 0x20 && b2 < 0xFF {
+                return wt_clear_tags(wt);
+            }
+        }
+    }
+    wt_lost(wt)
+}
+
+fn cost_covers_u64(cost: CostBound, h: u64) -> bool
+    ensures sem {
+        result ≡ true
+        → ((cost.has_cf ≡ true → h ≤ cost.cf) × (cost.has_ct ≡ true → h ≤ cost.ct))
+    }
+{
+    let f_ok = !cost.has_cf || h <= (cost.cf as u64);
+    let t_ok = !cost.has_ct || h <= (cost.ct as u64);
+    f_ok && t_ok
+}
+
+pub fn node_v2_covers_pot(h_src: u32, p_src: PotRec, node: &ExecNodeV2) -> bool
+    requires valid { specs.PotValid p_src }
+    ensures sem { result ≡ true → specs.NodeV2CoversPot h_src p_src node.now }
+{
+    if wt_is_dead(&node.wt) {
+        return true;
+    }
+    let max_h = if p_src.pot_dir == POT_CONST {
+        h_src as u64
+    } else if node.wt.active {
+        pot_max_on_range(h_src, p_src, node.wt.w0_min, node.wt.w0_max)
+    } else {
+        pot_max_on_range(h_src, p_src, p_src.w_min, p_src.w_max)
+    };
+    cost_covers_u64(node.exec.cost, max_h)
+}
+
+/// Checks whether transitioning from `(h_src, p_src)` on sub-interval
+/// `[w0_lo, w0_hi]` into `(h_tgt, p_tgt)` at `next_st` with concrete cost
+/// `>= cost_v` preserves target word range and potential inequality.
+pub fn pot_step_ok(
+    h_src: u32,
+    p_src: PotRec,
+    h_tgt: u32,
+    p_tgt: PotRec,
+    wt: WordTrack,
+    next_st: &AbsState,
+    w0_lo: u16,
+    w0_hi: u16,
+    cost_v: u32,
+) -> bool
+    requires valid { specs.PotValid p_src × specs.PotValid p_tgt × specs.WtValid wt }
+    ensures sem {
+        result ≡ true
+        → specs.PotStepOk h_src p_src h_tgt p_tgt wt next_st.now w0_lo w0_hi cost_v
+    }
+{
+    if p_src.pot_dir != POT_CONST && w0_lo > w0_hi {
+        return true;
+    }
+    let same_sync = p_src.pot_dir != POT_CONST
+        && p_tgt.pot_dir != POT_CONST
+        && wt.active
+        && wt.w_state == WS_SYNC
+        && wt.w_lo == p_tgt.w_lo
+        && wt.w_hi == p_tgt.w_hi
+        && (w0_lo as u32) + wt.delta_bias >= DELTA_BIAS_ZERO
+        && (w0_hi as u32) + wt.delta_bias <= DELTA_BIAS_ZERO + (word_max_u16(p_tgt.w_hi) as u32);
+    let (w1_lo, w1_hi): (u16, u16) = if p_tgt.pot_dir == POT_CONST {
+        (0, 0)
+    } else if same_sync {
+        let a = ((w0_lo as u32) + wt.delta_bias - DELTA_BIAS_ZERO) as u16;
+        let b = ((w0_hi as u32) + wt.delta_bias - DELTA_BIAS_ZERO) as u16;
+        if a < p_tgt.w_min || b > p_tgt.w_max {
+            return false;
+        }
+        (a, b)
+    } else {
+        let (a, b) = abs_word_range(next_st, p_tgt.w_lo, p_tgt.w_hi);
+        if a < p_tgt.w_min || b > p_tgt.w_max {
+            return false;
+        }
+        (a, b)
+    };
+    if same_sync && p_src.pot_dir == p_tgt.pot_dir && p_src.pot_div == p_tgt.pot_div {
+        let hs = h_src as u64;
+        let ht_c = (h_tgt as u64) + (cost_v as u64);
+        if hs <= ht_c {
+            let slack = ht_c - hs;
+            let d = p_src.pot_div as u64;
+            if p_src.pot_dir == POT_UP {
+                let lhs = (p_src.pot_limit as u64) + (wt.delta_bias as u64);
+                let rhs = (p_tgt.pot_limit as u64) + (DELTA_BIAS_ZERO as u64) + slack * d;
+                if lhs <= rhs {
+                    return true;
+                }
+            } else {
+                let lhs = (p_tgt.pot_limit as u64) + (DELTA_BIAS_ZERO as u64);
+                let rhs = (p_src.pot_limit as u64) + (wt.delta_bias as u64) + slack * d;
+                if lhs <= rhs {
+                    return true;
+                }
+            }
+        }
+    }
+    let src_max = pot_max_on_range(h_src, p_src, w0_lo, w0_hi);
+    let tgt_min = pot_min_on_range(h_tgt, p_tgt, w1_lo, w1_hi);
+    src_max <= tgt_min + (cost_v as u64)
+}
