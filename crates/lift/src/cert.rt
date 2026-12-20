@@ -11,6 +11,9 @@ use crate::abs::{
 use crate::abs_step::{InputLeaf, StepOut, abs_step_all};
 use crate::state::power_on;
 
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
 pub const CERT_VERSION: u16 = 1;
 pub const FLAG_WAIT_FOR_START: u16 = 1;
 pub const FLAG_REQUIRE_DMC_SILENT: u16 = 2;
@@ -102,6 +105,18 @@ pub struct Certificate {
     pub targets: Vec<u32>,
 }
 
+/// Verified claim extracted from RLFT v1 certificate bytes and proved by
+/// `verify_certificate_claim`.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct VerifiedClaim {
+    pub bound_t: u32,
+    pub flags: u16,
+    pub wait_for_start: bool,
+    pub require_dmc_silent: bool,
+    pub prg_len: u32,
+    pub goals: Vec<GoalRec>,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CertError {
     BadMagic,
@@ -131,17 +146,19 @@ pub enum CertError {
 
 fn read_u16(b: &[u8], off: usize) -> u16
     requires in_bounds { off + 2 ≤ length b.now }
+    ensures sem { result ≡ specs.decode_u16_le b.now off }
 {
-    (b[off] as u16) | ((b[off + 1] as u16) << 8)
+    (b[off] as u16) + ((b[off + 1] as u16) * 256)
 }
 
 fn read_u32(b: &[u8], off: usize) -> u32
     requires in_bounds { off + 4 ≤ length b.now }
+    ensures sem { result ≡ specs.decode_u32_le b.now off }
 {
     (b[off] as u32)
-        | ((b[off + 1] as u32) << 8)
-        | ((b[off + 2] as u32) << 16)
-        | ((b[off + 3] as u32) << 24)
+        + ((b[off + 1] as u32) * 256)
+        + ((b[off + 2] as u32) * 65536)
+        + ((b[off + 3] as u32) * 16_777_216)
 }
 
 fn check_abs_byte(b: AbsByte, allow_partial: bool) -> Result<(), CertError> {
@@ -157,7 +174,13 @@ fn check_abs_byte(b: AbsByte, allow_partial: bool) -> Result<(), CertError> {
 fn parse_header(bytes: &[u8]) -> Result<(u16, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), CertError>
     ensures ok {
         (v : _) → result ≡ Ok v
-        → 64 + v.6 * 4 + v.7 * 56 + v.8 * 4 + v.9 * 16 + v.10 * 4 ≡ length bytes.now
+        → (64 + v.6 * 4 + v.7 * 56 + v.8 * 4 + v.9 * 16 + v.10 * 4 ≡ length bytes.now)
+          × (specs.cert_bytes_version bytes.now ≡ 1)
+          × (v.0 ≡ specs.cert_bytes_flags bytes.now)
+          × (bit_and v.0 (65535 - 3) ≡ 0)
+          × (v.1 ≡ specs.cert_bytes_bound_t bytes.now)
+          × (v.5 ≡ specs.cert_bytes_prg_len bytes.now)
+          × (v.6 ≡ specs.cert_bytes_goal_count bytes.now)
     }
 {
     if bytes.len() < HEADER_BYTES {
@@ -263,6 +286,10 @@ fn parse_member_rec(bytes: &[u8], off: usize, allow_partial: bool) -> Result<Mem
 
 fn parse_goals(bytes: &[u8], off: usize, count: usize) -> Result<Vec<GoalRec>, CertError>
     requires in_bounds { off + count * 4 ≤ length bytes.now }
+    ensures sem {
+        (gs : List types.cert-GoalRec) → result ≡ Ok gs
+        → gs ≡ specs.decode_goals_spec bytes.now off count
+    }
 {
     let mut out: Vec<GoalRec> = Vec::new();
     let mut i: usize = 0;
@@ -270,6 +297,9 @@ fn parse_goals(bytes: &[u8], off: usize, count: usize) -> Result<Vec<GoalRec>, C
         let p = off + i * GOAL_BYTES;
         let g = GoalRec { addr: read_u16(bytes, p), val: bytes[p + 2], mask: bytes[p + 3] };
         if g.addr >= 2048 || g.mask == 0 || (g.val & !g.mask) != 0 {
+            return Err(CertError::BadBounds);
+        }
+        if i > 0 && out[i - 1].addr >= g.addr {
             return Err(CertError::BadBounds);
         }
         out.push(g);
@@ -294,6 +324,22 @@ fn parse_ram_entries(bytes: &[u8], off: usize, count: usize, allow_partial: bool
     Ok(out)
 }
 
+fn validate_raw_ram_entries(bytes: &[u8], off: usize, count: usize, allow_partial: bool) -> Result<(), CertError>
+    requires in_bounds { off + count * 4 ≤ length bytes.now }
+{
+    let mut i: usize = 0;
+    while i < count {
+        let p = off + i * RAM_BYTES;
+        let addr = read_u16(bytes, p);
+        let val = bytes[p + 2];
+        let mask = bytes[p + 3];
+        if addr >= 2048 || mask == 0 { return Err(CertError::BadBounds); }
+        check_abs_byte(AbsByte { val, mask }, allow_partial)?;
+        i += 1;
+    }
+    Ok(())
+}
+
 fn parse_input_nodes(bytes: &[u8], off: usize, count: usize) -> Result<Vec<InputNodeRec>, CertError>
     requires in_bounds { off + count * 16 ≤ length bytes.now }
 {
@@ -314,8 +360,22 @@ fn parse_input_nodes(bytes: &[u8], off: usize, count: usize) -> Result<Vec<Input
     Ok(out)
 }
 
-/// Parses an RLFT v1 binary certificate and validates structural fields.
-pub fn parse_certificate(bytes: &[u8], allow_partial_masks: bool) -> Result<Certificate, CertError> {
+fn parse_cert_tables(
+    bytes: &[u8],
+    allow_partial_masks: bool,
+    materialize_ram: bool,
+) -> Result<(Certificate, u16, usize, usize), CertError>
+    ensures sem {
+        (res : _) → result ≡ Ok res
+        → (res.0.bound_t ≡ specs.cert_bytes_bound_t bytes.now)
+          × (res.1 ≡ specs.cert_bytes_flags bytes.now)
+          × (res.0.wait_for_start ≡ specs.cert_bytes_wait_for_start bytes.now)
+          × (res.0.require_dmc_silent ≡ specs.cert_bytes_require_dmc_silent bytes.now)
+          × (res.0.prg_len ≡ specs.cert_bytes_prg_len bytes.now)
+          × (res.0.goals ≡ specs.cert_bytes_goals bytes.now)
+          × (res.2 + res.3 * 4 ≤ length bytes.now)
+    }
+{
     let (flags, bound_t, init_member, all_states_member, max_nodes, prg_len,
          gc, mc, rc, ic, tc) = parse_header(bytes)?;
     let g_off = HEADER_BYTES;
@@ -330,7 +390,12 @@ pub fn parse_certificate(bytes: &[u8], allow_partial_masks: bool) -> Result<Cert
         members.push(parse_member_rec(bytes, m_off + mi * MEMBER_BYTES, allow_partial_masks)?);
         mi += 1;
     }
-    let ram_entries = parse_ram_entries(bytes, r_off, rc as usize, allow_partial_masks)?;
+    let ram_entries = if materialize_ram {
+        parse_ram_entries(bytes, r_off, rc as usize, allow_partial_masks)?
+    } else {
+        validate_raw_ram_entries(bytes, r_off, rc as usize, allow_partial_masks)?;
+        Vec::new()
+    };
     let input_nodes = parse_input_nodes(bytes, i_off, ic as usize)?;
     let mut targets: Vec<u32> = Vec::new();
     let mut ti: usize = 0;
@@ -352,13 +417,86 @@ pub fn parse_certificate(bytes: &[u8], allow_partial_masks: bool) -> Result<Cert
         input_nodes,
         targets,
     };
+    Ok((cert, flags, r_off, rc as usize))
+}
+
+/// Parses an RLFT v1 binary certificate and validates structural fields.
+pub fn parse_certificate(bytes: &[u8], allow_partial_masks: bool) -> Result<Certificate, CertError>
+    ensures sem {
+        (cert : types.cert-Certificate) → result ≡ Ok cert
+        → (cert.bound_t ≡ specs.cert_bytes_bound_t bytes.now)
+          × (cert.wait_for_start ≡ specs.cert_bytes_wait_for_start bytes.now)
+          × (cert.require_dmc_silent ≡ specs.cert_bytes_require_dmc_silent bytes.now)
+          × (cert.prg_len ≡ specs.cert_bytes_prg_len bytes.now)
+          × (cert.goals ≡ specs.cert_bytes_goals bytes.now)
+    }
+{
+    let (cert, _, _, _) = parse_cert_tables(bytes, allow_partial_masks, true)?;
     validate_structure(&cert, allow_partial_masks)?;
     Ok(cert)
 }
 
-fn validate_member_struct(cert: &Certificate, i: usize, allow_partial: bool) -> Result<(), CertError>
+fn ram_entries_len(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+) -> usize
+    ensures sem {
+        result ≡ length (specs.effective_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+    }
+{
+    if use_raw {
+        ram_count
+    } else {
+        cert.ram_entries.len()
+    }
+}
+
+fn ram_entry_at(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    idx: usize,
+) -> RamRec
+    requires in_bounds {
+        (use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now)
+        × (idx < length (specs.effective_ram cert.now ram_bytes.now ram_off ram_count use_raw))
+    }
+    ensures sem {
+        get_elem? (specs.effective_ram cert.now ram_bytes.now ram_off ram_count use_raw) idx ≡ some result
+    }
+{
+    if use_raw {
+        let p = ram_off + idx * RAM_BYTES;
+        RamRec {
+            addr: read_u16(ram_bytes, p),
+            val: ram_bytes[p + 2],
+            mask: ram_bytes[p + 3],
+        }
+    } else {
+        cert.ram_entries[idx]
+    }
+}
+
+fn validate_member_struct_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    i: usize,
+    allow_partial: bool,
+) -> Result<(), CertError>
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires in_bounds { i < length cert.now.members }
-    ensures sem { result ≡ Ok tt → specs.MemberStructOk cert.now i }
+    ensures sem {
+        result ≡ Ok tt
+        → specs.MemberStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) i
+    }
 {
     let m = cert.members[i];
     if !tb_is_valid(m.started) || !tb_is_valid(m.nmi_enabled) || !tb_is_valid(m.vblank)
@@ -367,18 +505,21 @@ fn validate_member_struct(cert: &Certificate, i: usize, allow_partial: bool) -> 
     {
         return Err(CertError::BadTriBool);
     }
-    if (m.ram_start as u64) + (m.ram_len as u64) > (cert.ram_entries.len() as u64) || m.ram_len > 2048 {
+    let rlen = ram_entries_len(cert, ram_bytes, ram_off, ram_count, use_raw);
+    if (m.ram_start as u64) + (m.ram_len as u64) > (rlen as u64) || m.ram_len > 2048 {
         return Err(CertError::BadBounds);
     }
+    let mut prev_addr: u16 = 0;
     let mut k: usize = 0;
     while k < (m.ram_len as usize) {
-        let r = cert.ram_entries[(m.ram_start as usize) + k];
+        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, (m.ram_start as usize) + k);
         if r.addr >= 2048 || r.mask == 0 || (r.val & !r.mask) != 0 {
             return Err(CertError::BadBounds);
         }
-        if k > 0 && cert.ram_entries[(m.ram_start as usize) + k - 1].addr >= r.addr {
+        if k > 0 && prev_addr >= r.addr {
             return Err(CertError::UnsortedRam);
         }
+        prev_addr = r.addr;
         k += 1;
     }
     if m.kind == KIND_ZERO {
@@ -413,10 +554,19 @@ fn validate_member_struct(cert: &Certificate, i: usize, allow_partial: bool) -> 
     Ok(())
 }
 
-/// Validates every structural invariant on a `Certificate` (bounds, sorted RAM,
-/// acyclic `InputNodeRec` DAG, valid `TargetRec` indices).
-pub fn validate_structure(cert: &Certificate, allow_partial: bool) -> Result<(), CertError>
-    ensures sem { result ≡ Ok tt → specs.CertStructOk cert.now }
+fn validate_structure_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    allow_partial: bool,
+) -> Result<(), CertError>
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    ensures sem {
+        result ≡ Ok tt
+        → specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+    }
 {
     if cert.max_nodes == 0 || cert.max_nodes > MAX_NODES_LIMIT
         || cert.goals.is_empty() || cert.members.is_empty()
@@ -431,11 +581,14 @@ pub fn validate_structure(cert: &Certificate, allow_partial: bool) -> Result<(),
         if gr.addr >= 2048 || gr.mask == 0 || (gr.val & !gr.mask) != 0 {
             return Err(CertError::BadBounds);
         }
+        if g > 0 && cert.goals[g - 1].addr >= gr.addr {
+            return Err(CertError::BadBounds);
+        }
         g += 1;
     }
     let mut i: usize = 0;
     while i < cert.members.len() {
-        validate_member_struct(cert, i, allow_partial)?;
+        validate_member_struct_raw(cert, ram_bytes, ram_off, ram_count, use_raw, i, allow_partial)?;
         i += 1;
     }
     let mut n: usize = 0;
@@ -469,11 +622,31 @@ pub fn validate_structure(cert: &Certificate, allow_partial: bool) -> Result<(),
     Ok(())
 }
 
+/// Validates every structural invariant on a `Certificate` (bounds, sorted goals
+/// and RAM, acyclic `InputNodeRec` DAG, valid `TargetRec` indices).
+pub fn validate_structure(cert: &Certificate, allow_partial: bool) -> Result<(), CertError>
+    ensures sem { result ≡ Ok tt → specs.CertStructOk cert.now }
+{
+    let empty: [u8; 0] = [];
+    validate_structure_raw(cert, &empty, 0, 0, false, allow_partial)
+}
+
 /// Checks Condition 4: `cert.members[cert.all_states_member]` covers every state
 /// with `h == 0`.
-fn check_all_states_member(cert: &Certificate) -> Result<(), CertError>
+fn check_all_states_member_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+) -> Result<(), CertError>
     requires valid_idx { cert.now.all_states_member < length cert.now.members }
-    ensures sem { result ≡ Ok tt → specs.IsAllStatesMember cert.now cert.now.all_states_member }
+    ensures sem {
+        result ≡ Ok tt
+        → specs.IsAllStatesMember
+            (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+            cert.now.all_states_member
+    }
 {
     let m = cert.members[cert.all_states_member as usize];
     let ok = m.h == 0
@@ -498,17 +671,31 @@ fn check_all_states_member(cert: &Certificate) -> Result<(), CertError>
     if ok { Ok(()) } else { Err(CertError::BadAllStates) }
 }
 
-/// Reconstructs the dense `AbsState` of member `idx`.
-pub fn member_to_abs_state(cert: &Certificate, idx: usize) -> AbsState
-    requires valid { specs.CertStructOk cert.now × (idx < length cert.now.members) }
-    ensures sem { specs.MemberToAbsSound cert.now idx result }
+/// Reconstructs the dense `AbsState` of member `idx` using either raw RAM bytes
+/// or `cert.ram_entries`.
+fn member_to_abs_state_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    idx: usize,
+) -> AbsState
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+        × (idx < length cert.now.members)
+    }
+    ensures sem {
+        specs.MemberToAbsSound (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) idx result
+    }
 {
     let m = cert.members[idx];
     let mut ram_val = [0u8; 2048];
     let mut ram_mask = [0u8; 2048];
     let mut k: usize = 0;
     while k < (m.ram_len as usize) {
-        let r = cert.ram_entries[(m.ram_start as usize) + k];
+        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, (m.ram_start as usize) + k);
         ram_val[r.addr as usize] = r.val;
         ram_mask[r.addr as usize] = r.mask;
         k += 1;
@@ -537,10 +724,34 @@ pub fn member_to_abs_state(cert: &Certificate, idx: usize) -> AbsState
     }
 }
 
-/// Checks whether member `idx` subsumes `st` in `O(m.ram_len)` time.
-fn member_subsumes_state(cert: &Certificate, idx: usize, st: &AbsState) -> bool
+/// Reconstructs the dense `AbsState` of member `idx`.
+pub fn member_to_abs_state(cert: &Certificate, idx: usize) -> AbsState
     requires valid { specs.CertStructOk cert.now × (idx < length cert.now.members) }
-    ensures sem { result ≡ true → specs.MemberSubsumesAbs cert.now idx st.now }
+    ensures sem { specs.MemberToAbsSound cert.now idx result }
+{
+    let empty: [u8; 0] = [];
+    member_to_abs_state_raw(cert, &empty, 0, 0, false, idx)
+}
+
+/// Checks whether member `idx` subsumes `st` in `O(m.ram_len)` time.
+fn member_subsumes_state_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    idx: usize,
+    st: &AbsState,
+) -> bool
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+        × (idx < length cert.now.members)
+    }
+    ensures sem {
+        result ≡ true
+        → specs.MemberSubsumesAbs (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) idx st.now
+    }
 {
     let m = cert.members[idx];
     if !m.a.subsumes(st.regs.a)
@@ -566,7 +777,7 @@ fn member_subsumes_state(cert: &Certificate, idx: usize, st: &AbsState) -> bool
     }
     let mut k: usize = 0;
     while k < (m.ram_len as usize) {
-        let r = cert.ram_entries[(m.ram_start as usize) + k];
+        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, (m.ram_start as usize) + k);
         let sup_b = AbsByte { val: r.val, mask: r.mask };
         let sub_b = AbsByte { val: st.ram_val[r.addr as usize], mask: st.ram_mask[r.addr as usize] };
         if !sup_b.subsumes(sub_b) {
@@ -579,10 +790,23 @@ fn member_subsumes_state(cert: &Certificate, idx: usize, st: &AbsState) -> bool
 
 /// Checks Condition 1: `cert.init_member` covers `(not wait_for_start, power_on(prg))`
 /// with `bound_t <= h`.
-fn check_init_member(prg: &[u8], cert: &Certificate) -> Result<(), CertError>
+fn check_init_member_raw(
+    prg: &[u8],
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+) -> Result<(), CertError>
     requires non_empty { 0 < length prg.now }
-    requires valid { specs.CertStructOk cert.now }
-    ensures sem { result ≡ Ok tt → specs.InitMemberCovers prg.now cert.now }
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+    }
+    ensures sem {
+        result ≡ Ok tt
+        → specs.InitMemberCovers prg.now (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+    }
 {
     let idx = cert.init_member as usize;
     let m = cert.members[idx];
@@ -594,7 +818,7 @@ fn check_init_member(prg: &[u8], cert: &Certificate) -> Result<(), CertError>
         return Err(CertError::BadInitMember);
     }
     let st0 = power_on(prg);
-    let abs_m = member_to_abs_state(cert, idx);
+    let abs_m = member_to_abs_state_raw(cert, ram_bytes, ram_off, ram_count, use_raw, idx);
     if !abs_m.contains_concrete(&st0) {
         return Err(CertError::BadInitMember);
     }
@@ -621,10 +845,20 @@ pub fn goal_may_hold(goals: &[GoalRec], st: &AbsState) -> bool
 
 /// Expands the `InputNodeRec` DAG rooted at `root` into a complete partition
 /// of all 65,536 `(pad0, pad1)` pairs.
-pub fn expand_input_leaves(cert: &Certificate, root: u32) -> Result<Vec<InputLeaf>, CertError>
-    requires valid { specs.CertStructOk cert.now }
+fn expand_input_leaves_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    root: u32,
+) -> Result<Vec<InputLeaf>, CertError>
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+    }
     ensures sem {
-        (v : List types.abs_step-InputLeaf) → result ≡ Ok v → specs.InputLeavesComplete cert.now root v
+        (v : List types.abs_step-InputLeaf) → result ≡ Ok v
+        → specs.InputLeavesComplete (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) root v
     }
 {
     let mut leaves: Vec<InputLeaf> = Vec::new();
@@ -674,9 +908,36 @@ pub fn expand_input_leaves(cert: &Certificate, root: u32) -> Result<Vec<InputLea
     Ok(leaves)
 }
 
-fn check_target_slice(cert: &Certificate, start: u32, len: u16, h_src: u32, node: &ExecNode) -> bool
-    requires valid { specs.CertStructOk cert.now × (start + len ≤ length cert.now.targets) }
-    ensures sem { result ≡ true → specs.NodeCoveredByCert cert.now h_src node.now }
+pub fn expand_input_leaves(cert: &Certificate, root: u32) -> Result<Vec<InputLeaf>, CertError>
+    requires valid { specs.CertStructOk cert.now }
+    ensures sem {
+        (v : List types.abs_step-InputLeaf) → result ≡ Ok v → specs.InputLeavesComplete cert.now root v
+    }
+{
+    let empty: [u8; 0] = [];
+    expand_input_leaves_raw(cert, &empty, 0, 0, false, root)
+}
+
+fn check_target_slice_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    start: u32,
+    len: u16,
+    h_src: u32,
+    node: &ExecNode,
+) -> bool
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+        × (start + len ≤ length cert.now.targets)
+    }
+    ensures sem {
+        result ≡ true
+        → specs.NodeCoveredByCert (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) h_src node.now
+    }
 {
     let mut cf_ok = !node.cost.has_cf;
     let mut ct_ok = !node.cost.has_ct;
@@ -690,7 +951,7 @@ fn check_target_slice(cert: &Certificate, start: u32, len: u16, h_src: u32, node
         let need_ct = !ct_ok
             && tb_contains(tm.started, true)
             && (h_src as u64) <= (tm.h as u64) + (node.cost.ct as u64);
-        if (need_cf || need_ct) && member_subsumes_state(cert, tidx, &node.st) {
+        if (need_cf || need_ct) && member_subsumes_state_raw(cert, ram_bytes, ram_off, ram_count, use_raw, tidx, &node.st) {
             if need_cf { cf_ok = true; }
             if need_ct { ct_ok = true; }
             if cf_ok && ct_ok { return true; }
@@ -780,12 +1041,25 @@ fn set_split_byte(st: &mut AbsState, sel: u16, b: AbsByte)
     }
 }
 
-fn check_tribool_split(cert: &Certificate, i: usize, st_base: AbsState) -> Result<(), CertError>
+fn check_tribool_split_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    i: usize,
+    st_base: AbsState,
+) -> Result<(), CertError>
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid {
-        specs.CertStructOk cert.now × (i < length cert.now.members)
-        × specs.MemberToAbsSound cert.now i st_base
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+        × (i < length cert.now.members)
+        × specs.MemberToAbsSound (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) i st_base
     }
-    ensures sem { result ≡ Ok tt → specs.MemberSplitValid cert.now i }
+    ensures sem {
+        result ≡ Ok tt
+        → specs.MemberSplitValid (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) i
+    }
 {
     let m = cert.members[i];
     if m.kind != KIND_SPLIT {
@@ -805,17 +1079,32 @@ fn check_tribool_split(cert: &Certificate, i: usize, st_base: AbsState) -> Resul
     {
         return Err(CertError::BadSplit);
     }
-    let ok0 = tb_subsumes(cert.members[c0].started, s0) && member_subsumes_state(cert, c0, &st0);
-    let ok1 = tb_subsumes(cert.members[c1].started, s1) && member_subsumes_state(cert, c1, &st1);
+    let ok0 = tb_subsumes(cert.members[c0].started, s0)
+        && member_subsumes_state_raw(cert, ram_bytes, ram_off, ram_count, use_raw, c0, &st0);
+    let ok1 = tb_subsumes(cert.members[c1].started, s1)
+        && member_subsumes_state_raw(cert, ram_bytes, ram_off, ram_count, use_raw, c1, &st1);
     if ok0 && ok1 { Ok(()) } else { Err(CertError::BadSplit) }
 }
 
-fn check_byte_bit_split(cert: &Certificate, i: usize, st_base: AbsState) -> Result<(), CertError>
+fn check_byte_bit_split_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    i: usize,
+    st_base: AbsState,
+) -> Result<(), CertError>
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid {
-        specs.CertStructOk cert.now × (i < length cert.now.members)
-        × specs.MemberToAbsSound cert.now i st_base
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+        × (i < length cert.now.members)
+        × specs.MemberToAbsSound (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) i st_base
     }
-    ensures sem { result ≡ Ok tt → specs.MemberSplitValid cert.now i }
+    ensures sem {
+        result ≡ Ok tt
+        → specs.MemberSplitValid (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) i
+    }
 {
     let m = cert.members[i];
     if m.kind != KIND_SPLIT {
@@ -845,7 +1134,7 @@ fn check_byte_bit_split(cert: &Certificate, i: usize, st_base: AbsState) -> Resu
         if !tb_subsumes(cert.members[c0].started, m.started) {
             return Err(CertError::BadSplit);
         }
-        if !member_subsumes_state(cert, c0, &st0) {
+        if !member_subsumes_state_raw(cert, ram_bytes, ram_off, ram_count, use_raw, c0, &st0) {
             return Err(CertError::BadSplit);
         }
     }
@@ -855,52 +1144,183 @@ fn check_byte_bit_split(cert: &Certificate, i: usize, st_base: AbsState) -> Resu
         if !tb_subsumes(cert.members[c1].started, m.started) {
             return Err(CertError::BadSplit);
         }
-        if !member_subsumes_state(cert, c1, &st1) {
+        if !member_subsumes_state_raw(cert, ram_bytes, ram_off, ram_count, use_raw, c1, &st1) {
             return Err(CertError::BadSplit);
         }
     }
     Ok(())
 }
 
-fn check_member_split(cert: &Certificate, i: usize) -> Result<(), CertError>
-    requires valid { specs.CertStructOk cert.now × (i < length cert.now.members) }
-    ensures sem { result ≡ Ok tt → specs.MemberSplitValid cert.now i }
+fn check_member_split_raw(
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    i: usize,
+) -> Result<(), CertError>
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+        × (i < length cert.now.members)
+    }
+    ensures sem {
+        result ≡ Ok tt
+        → specs.MemberSplitValid (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) i
+    }
 {
     let m = cert.members[i];
-    let st_base = member_to_abs_state(cert, i);
+    let st_base = member_to_abs_state_raw(cert, ram_bytes, ram_off, ram_count, use_raw, i);
     if m.stop_pc >= 0x2000 {
-        check_tribool_split(cert, i, st_base)
+        check_tribool_split_raw(cert, ram_bytes, ram_off, ram_count, use_raw, i, st_base)
     } else {
-        check_byte_bit_split(cert, i, st_base)
+        check_byte_bit_split_raw(cert, ram_bytes, ram_off, ram_count, use_raw, i, st_base)
     }
 }
 
-const PC_BUCKETS: usize = 4096;
+const EX_BUCKETS: usize = 16384;
+const WL_BUCKETS: usize = 4096;
 const NO_BUCKET_NODE: u32 = 0xFFFF_FFFF;
 
-fn init_pc_buckets() -> Vec<u32>
-    ensures len_eq { length result ≡ 4096 }
+#[derive(Clone, Debug, Drop)]
+struct Worklist {
+    nodes: Vec<ExecNode>,
+    next: Vec<u32>,
+    ex_buckets: Vec<u32>,
+    wl_buckets: Vec<u32>,
+    used_ex: Vec<u32>,
+    used_wl: Vec<u32>,
+}
+
+fn init_buckets(n: usize) -> Vec<u32>
+    ensures len_eq { length result ≡ n }
 {
     let mut b: Vec<u32> = Vec::new();
     let mut k: usize = 0;
-    while k < PC_BUCKETS {
+    while k < n {
         b.push(NO_BUCKET_NODE);
         k += 1;
     }
     b
 }
 
-fn find_subsuming(
+fn new_worklist() -> Worklist
+    ensures lens {
+        (length result.ex_buckets ≡ 16384)
+        × (length result.wl_buckets ≡ 4096)
+        × (length result.next ≡ length result.nodes)
+    }
+{
+    Worklist {
+        nodes: Vec::new(),
+        next: Vec::new(),
+        ex_buckets: init_buckets(EX_BUCKETS),
+        wl_buckets: init_buckets(WL_BUCKETS),
+        used_ex: Vec::new(),
+        used_wl: Vec::new(),
+    }
+}
+
+fn reset_bucket_table(buckets: &mut Vec<u32>, used: &mut Vec<u32>, expected_len: usize)
+    requires len_eq { length buckets.old ≡ expected_len }
+    ensures len_eq { length buckets.new ≡ expected_len }
+{
+    let mut k: usize = 0;
+    while k < used.len() {
+        let idx = used[k] as usize;
+        if idx < buckets.len() {
+            buckets[idx] = NO_BUCKET_NODE;
+        }
+        k += 1;
+    }
+    used.clear();
+}
+
+fn reset_worklist(wl: &mut Worklist)
+    requires lens { (length wl.old.ex_buckets ≡ 16384) × (length wl.old.wl_buckets ≡ 4096) }
+    ensures empty {
+        (wl.new.nodes ≡ [])
+        × (wl.new.next ≡ [])
+        × (length wl.new.ex_buckets ≡ 16384)
+        × (length wl.new.wl_buckets ≡ 4096)
+    }
+{
+    reset_bucket_table(&mut wl.ex_buckets, &mut wl.used_ex, EX_BUCKETS);
+    reset_bucket_table(&mut wl.wl_buckets, &mut wl.used_wl, WL_BUCKETS);
+    wl.nodes.clear();
+    wl.next.clear();
+}
+
+fn is_exact_key(node: &ExecNode) -> bool {
+    node.st.regs.pc_known
+        && node.st.regs.x.mask == 0xFF
+        && node.st.regs.y.mask == 0xFF
+        && node.st.regs.s.mask == 0xFF
+}
+
+fn exact_bucket_idx(node: &ExecNode) -> usize
+    ensures bound { result < 16384 }
+{
+    let mut h: u32 = node.st.regs.pc as u32;
+    h = h.wrapping_mul(31).wrapping_add(node.st.regs.x.val as u32);
+    h = h.wrapping_mul(31).wrapping_add(node.st.regs.y.val as u32);
+    h = h.wrapping_mul(31).wrapping_add(node.st.regs.s.val as u32);
+    h = h.wrapping_mul(31).wrapping_add(if node.has_nmi { 1 } else { 0 });
+    let leaf_tag: u32 = if node.latched { node.leaf_idx.wrapping_add(1) } else { 0 };
+    h = h.wrapping_mul(31).wrapping_add(leaf_tag);
+    ((h ^ (h >> 14)) as usize) % EX_BUCKETS
+}
+
+fn wild_bucket_idx(node: &ExecNode) -> usize
+    ensures bound { result < 4096 }
+{
+    (node.st.regs.pc as usize) % WL_BUCKETS
+}
+
+fn push_worklist_node(wl: &mut Worklist, node: ExecNode)
+    requires lens {
+        (length wl.old.ex_buckets ≡ 16384)
+        × (length wl.old.wl_buckets ≡ 4096)
+        × (length wl.old.next ≡ length wl.old.nodes)
+    }
+    ensures sem {
+        (wl.new.nodes ≡ wl.old.nodes ++ [ node ])
+        × (length wl.new.ex_buckets ≡ 16384)
+        × (length wl.new.wl_buckets ≡ 4096)
+        × (length wl.new.next ≡ length wl.new.nodes)
+    }
+{
+    let idx = wl.nodes.len() as u32;
+    if is_exact_key(&node) {
+        let h = exact_bucket_idx(&node);
+        let prev = wl.ex_buckets[h];
+        if prev == NO_BUCKET_NODE {
+            wl.used_ex.push(h as u32);
+        }
+        wl.next.push(prev);
+        wl.ex_buckets[h] = idx;
+    } else {
+        let h = wild_bucket_idx(&node);
+        let prev = wl.wl_buckets[h];
+        if prev == NO_BUCKET_NODE {
+            wl.used_wl.push(h as u32);
+        }
+        wl.next.push(prev);
+        wl.wl_buckets[h] = idx;
+    }
+    wl.nodes.push(node);
+}
+
+fn find_subsuming_chain(
     nodes: &[ExecNode],
-    buckets: &[u32],
     next: &[u32],
+    start: u32,
     target: &ExecNode,
 ) -> bool
-    requires lens { (length buckets.now ≡ 4096) × (length next.now ≡ length nodes.now) }
+    requires lens { length next.now ≡ length nodes.now }
     ensures sem { result ≡ true → specs.NodeInListSubsumed nodes.now target.now }
 {
-    let h = (target.st.regs.pc as usize) % PC_BUCKETS;
-    let mut cur = buckets[h];
+    let mut cur = start;
     let mut fuel = nodes.len();
     while fuel > 0 && cur != NO_BUCKET_NODE && (cur as usize) < nodes.len() {
         let j = cur as usize;
@@ -913,47 +1333,87 @@ fn find_subsuming(
     false
 }
 
-fn find_loop_partner(
-    nodes: &[ExecNode],
-    buckets: &[u32],
-    next: &[u32],
-    target: &ExecNode,
-) -> Option<usize>
-    requires lens { (length buckets.now ≡ 4096) × (length next.now ≡ length nodes.now) }
-    ensures sem { (idx : ℕ) → result ≡ Some idx → idx < length nodes.now }
+fn find_subsuming(wl: &Worklist, target: &ExecNode) -> bool
+    requires lens {
+        (length wl.now.ex_buckets ≡ 16384)
+        × (length wl.now.wl_buckets ≡ 4096)
+        × (length wl.now.next ≡ length wl.now.nodes)
+    }
+    ensures sem { result ≡ true → specs.NodeInListSubsumed wl.now.nodes target.now }
 {
-    let h = (target.st.regs.pc as usize) % PC_BUCKETS;
-    let mut cur = buckets[h];
-    let mut fuel = nodes.len();
-    while fuel > 0 && cur != NO_BUCKET_NODE && (cur as usize) < nodes.len() {
+    let wh = wild_bucket_idx(target);
+    if find_subsuming_chain(&wl.nodes, &wl.next, wl.wl_buckets[wh], target) {
+        return true;
+    }
+    if is_exact_key(target) {
+        let eh = exact_bucket_idx(target);
+        if find_subsuming_chain(&wl.nodes, &wl.next, wl.ex_buckets[eh], target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_loop_partner(wl: &Worklist, target: &ExecNode) -> Option<usize>
+    requires lens {
+        (length wl.now.ex_buckets ≡ 16384)
+        × (length wl.now.wl_buckets ≡ 4096)
+        × (length wl.now.next ≡ length wl.now.nodes)
+    }
+    ensures sem { (idx : ℕ) → result ≡ Some idx → idx < length wl.now.nodes }
+{
+    let mut cur = if is_exact_key(target) {
+        wl.ex_buckets[exact_bucket_idx(target)]
+    } else {
+        wl.wl_buckets[wild_bucket_idx(target)]
+    };
+    let mut fuel = wl.nodes.len();
+    while fuel > 0 && cur != NO_BUCKET_NODE && (cur as usize) < wl.nodes.len() {
         let j = cur as usize;
-        if target.same_loop_core(&nodes[j]) {
+        if target.same_loop_core(&wl.nodes[j]) {
             return Some(j);
         }
-        cur = next[j];
+        cur = wl.next[j];
         fuel -= 1;
     }
     None
 }
 
-fn check_successor(
+fn check_successor_raw(
     cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
     m: MemberRec,
     cur: &ExecNode,
     so: &StepOut,
-    nodes: &mut Vec<ExecNode>,
-    buckets: &mut Vec<u32>,
-    next: &mut Vec<u32>,
+    wl: &mut Worklist,
 ) -> Result<(), CertError>
-    requires valid { specs.CertStructOk cert.now }
-    requires cap { length nodes.old ≤ cert.now.max_nodes }
-    requires lens { (length buckets.old ≡ 4096) × (length next.old ≡ length nodes.old) }
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+    }
+    requires cap { length wl.old.nodes ≤ cert.now.max_nodes }
+    requires lens {
+        (length wl.old.ex_buckets ≡ 16384)
+        × (length wl.old.wl_buckets ≡ 4096)
+        × (length wl.old.next ≡ length wl.old.nodes)
+    }
     requires m_valid {
         (m.aux1 + m.default_target_len ≤ length cert.now.targets)
         × (so.now.node.latched ≡ true → so.now.node.leaf_idx < length cert.now.input_nodes)
     }
-    ensures sem { specs.CheckSuccSound cert.now m cur.now so.now nodes.old nodes.new result }
-    ensures out_lens { (length buckets.new ≡ 4096) × (length next.new ≡ length nodes.new) }
+    ensures sem {
+        specs.CheckSuccSound
+            (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+            m cur.now so.now wl.old.nodes wl.new.nodes result
+    }
+    ensures out_lens {
+        (length wl.new.ex_buckets ≡ 16384)
+        × (length wl.new.wl_buckets ≡ 4096)
+        × (length wl.new.next ≡ length wl.new.nodes)
+    }
 {
     if cert.require_dmc_silent {
         if so.node.st.dmc_active != TB_FALSE {
@@ -973,49 +1433,68 @@ fn check_successor(
         } else {
             (m.aux1, m.default_target_len)
         };
-        if check_target_slice(cert, ts, tl, m.h, &so.node) {
+        if check_target_slice_raw(cert, ram_bytes, ram_off, ram_count, use_raw, ts, tl, m.h, &so.node) {
             return Ok(());
         }
         return Err(CertError::UncoveredSuccessor);
     }
-    if find_subsuming(nodes, buckets, next, &so.node) {
+    if find_subsuming(wl, &so.node) {
         return Ok(());
     }
-    let to_push = match find_loop_partner(nodes, buckets, next, &so.node) {
-        Some(_) => so.node.widen_tick(),
-        None => so.node,
-    };
-    if find_subsuming(nodes, buckets, next, &to_push) {
-        return Ok(());
+    let mut to_push = so.node;
+    if so.node.st.min_until_tick > 0 {
+        let has_lp = match find_loop_partner(wl, &so.node) {
+            Some(_) => true,
+            None => false,
+        };
+        if has_lp {
+            to_push = so.node.widen_tick();
+            if find_subsuming(wl, &to_push) {
+                return Ok(());
+            }
+        }
     }
-    if nodes.len() >= (cert.max_nodes as usize) {
+    if wl.nodes.len() >= (cert.max_nodes as usize) {
         return Err(CertError::OutOfFuel);
     }
-    let idx = nodes.len() as u32;
-    let h = (to_push.st.regs.pc as usize) % PC_BUCKETS;
-    next.push(buckets[h]);
-    buckets[h] = idx;
-    nodes.push(to_push);
+    push_worklist_node(wl, to_push);
     Ok(())
 }
 
 const MAX_STRAIGHT_RUN: u32 = 4096;
 
-fn check_step_outs(
+fn check_step_outs_raw(
     cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
     m: MemberRec,
     cur: &ExecNode,
     step_out: &[StepOut],
-    nodes: &mut Vec<ExecNode>,
-    buckets: &mut Vec<u32>,
-    next: &mut Vec<u32>,
+    wl: &mut Worklist,
 ) -> Result<(), CertError>
-    requires valid { specs.CertStructOk cert.now }
-    requires cap { length nodes.old ≤ cert.now.max_nodes }
-    requires lens { (length buckets.old ≡ 4096) × (length next.old ≡ length nodes.old) }
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+    }
+    requires cap { length wl.old.nodes ≤ cert.now.max_nodes }
+    requires lens {
+        (length wl.old.ex_buckets ≡ 16384)
+        × (length wl.old.wl_buckets ≡ 4096)
+        × (length wl.old.next ≡ length wl.old.nodes)
+    }
     requires m_valid { m.aux1 + m.default_target_len ≤ length cert.now.targets }
-    ensures sem { specs.CheckStepOutsSound cert.now m cur.now step_out.now nodes.old nodes.new result }
-    ensures out_lens { (length buckets.new ≡ 4096) × (length next.new ≡ length nodes.new) }
+    ensures sem {
+        specs.CheckStepOutsSound
+            (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+            m cur.now step_out.now wl.old.nodes wl.new.nodes result
+    }
+    ensures out_lens {
+        (length wl.new.ex_buckets ≡ 16384)
+        × (length wl.new.wl_buckets ≡ 4096)
+        × (length wl.new.next ≡ length wl.new.nodes)
+    }
 {
     let mut k: usize = 0;
     while k < step_out.len() {
@@ -1025,29 +1504,10 @@ fn check_step_outs(
                 return Err(CertError::BadInputTree);
             }
         }
-        check_successor(cert, m, cur, so, nodes, buckets, next)?;
+        check_successor_raw(cert, ram_bytes, ram_off, ram_count, use_raw, m, cur, so, wl)?;
         k += 1;
     }
     Ok(())
-}
-
-fn can_skip_second(
-    cert: &Certificate,
-    cur: &ExecNode,
-    so1: &StepOut,
-) -> bool
-    ensures sem {
-        result ≡ true
-        → specs.NodeSubsumes cur.now so1.now.node
-          × (cert.now.require_dmc_silent ≡ true → so1.now.node.st.dmc_active ≡ 0)
-    }
-{
-    if cert.require_dmc_silent {
-        if so1.node.st.dmc_active != TB_FALSE {
-            return false;
-        }
-    }
-    cur.subsumes(&so1.node)
 }
 
 fn can_straight_advance(
@@ -1055,17 +1515,13 @@ fn can_straight_advance(
     m: MemberRec,
     cur: &ExecNode,
     step_out: &[StepOut],
-    buckets: &[u32],
+    wl: &Worklist,
     fuel: u32,
 ) -> bool
-    requires lens { length buckets.now ≡ 4096 }
+    requires lens { (length wl.now.ex_buckets ≡ 16384) × (length wl.now.wl_buckets ≡ 4096) }
     ensures sem { specs.CanStraightAdvanceOk cert.now cur.now step_out.now fuel result }
 {
-    let n = step_out.len();
-    if n == 0 {
-        return false;
-    }
-    if n > 2 {
+    if step_out.len() != 1 {
         return false;
     }
     if fuel == 0 {
@@ -1083,12 +1539,11 @@ fn can_straight_advance(
     if is_stop_out(m, cur, so) {
         return false;
     }
-    let h = (so.node.st.regs.pc as usize) % PC_BUCKETS;
-    if buckets[h] != NO_BUCKET_NODE {
+    if wl.wl_buckets[wild_bucket_idx(&so.node)] != NO_BUCKET_NODE {
         return false;
     }
-    if n == 2 {
-        if !can_skip_second(cert, cur, &step_out[1]) {
+    if is_exact_key(&so.node) {
+        if wl.ex_buckets[exact_bucket_idx(&so.node)] != NO_BUCKET_NODE {
             return false;
         }
     }
@@ -1096,32 +1551,51 @@ fn can_straight_advance(
 }
 
 /// Steps a straight-line run of single-successor, non-stopping instructions
-/// whose target PCs have empty buckets without copying intermediate states
-/// into `nodes` or scanning buckets, then checks the terminal step's outputs.
-fn step_straight_run(
+/// whose target buckets are empty without copying intermediate states into
+/// `wl.nodes` or scanning buckets, then checks the terminal step's outputs.
+fn step_straight_run_raw(
     prg: &[u8],
     cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
     m: MemberRec,
     leaves: &[InputLeaf],
     start: ExecNode,
-    nodes: &mut Vec<ExecNode>,
-    buckets: &mut Vec<u32>,
-    next: &mut Vec<u32>,
+    step_out: &mut Vec<StepOut>,
+    wl: &mut Worklist,
 ) -> Result<(), CertError>
     requires non_empty { 0 < length prg.now }
-    requires valid { specs.CertStructOk cert.now }
-    requires cap { length nodes.old ≤ cert.now.max_nodes }
-    requires lens { (length buckets.old ≡ 4096) × (length next.old ≡ length nodes.old) }
-    requires leaves_ok { specs.InputLeavesComplete cert.now m.aux0 leaves.now }
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+    }
+    requires cap { length wl.old.nodes ≤ cert.now.max_nodes }
+    requires lens {
+        (length wl.old.ex_buckets ≡ 16384)
+        × (length wl.old.wl_buckets ≡ 4096)
+        × (length wl.old.next ≡ length wl.old.nodes)
+    }
+    requires leaves_ok {
+        specs.InputLeavesComplete (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) m.aux0 leaves.now
+    }
     requires m_valid {
         (m.aux1 + m.default_target_len ≤ length cert.now.targets)
         × (start.latched ≡ true → start.leaf_idx < length cert.now.input_nodes)
     }
-    ensures sem { specs.StraightRunClosed prg.now cert.now m start nodes.old nodes.new result }
-    ensures out_lens { (length buckets.new ≡ 4096) × (length next.new ≡ length nodes.new) }
+    ensures sem {
+        specs.StraightRunClosed prg.now
+            (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+            m start wl.old.nodes wl.new.nodes result
+    }
+    ensures out_lens {
+        (length wl.new.ex_buckets ≡ 16384)
+        × (length wl.new.wl_buckets ≡ 4096)
+        × (length wl.new.next ≡ length wl.new.nodes)
+    }
 {
     let mut cur = start;
-    let mut step_out: Vec<StepOut> = Vec::new();
     let mut fuel: u32 = MAX_STRAIGHT_RUN;
     let mut done = false;
     while !done {
@@ -1137,14 +1611,14 @@ fn step_straight_run(
                 }
             }
             step_out.clear();
-            if !abs_step_all(prg, &cur, leaves, &mut step_out) {
+            if !abs_step_all(prg, &cur, leaves, step_out) {
                 return Err(CertError::UnsupportedStep);
             }
-            if can_straight_advance(cert, m, &cur, &step_out, buckets, fuel) {
+            if can_straight_advance(cert, m, &cur, step_out, wl, fuel) {
                 cur = step_out[0].node;
                 fuel -= 1;
             } else {
-                check_step_outs(cert, m, &cur, &step_out, nodes, buckets, next)?;
+                check_step_outs_raw(cert, ram_bytes, ram_off, ram_count, use_raw, m, &cur, step_out, wl)?;
                 done = true;
             }
         }
@@ -1152,37 +1626,96 @@ fn step_straight_run(
     Ok(())
 }
 
-fn check_member_stepped(prg: &[u8], cert: &Certificate, i: usize) -> Result<(), CertError>
+fn check_member_stepped_raw(
+    prg: &[u8],
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+    i: usize,
+    step_out: &mut Vec<StepOut>,
+    wl: &mut Worklist,
+) -> Result<(), CertError>
     requires non_empty { 0 < length prg.now }
-    requires valid { specs.CertStructOk cert.now × (i < length cert.now.members) }
-    ensures sem { result ≡ Ok tt → specs.MemberClosed prg.now cert.now i }
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw)
+        × (i < length cert.now.members)
+    }
+    requires lens { (length wl.old.ex_buckets ≡ 16384) × (length wl.old.wl_buckets ≡ 4096) }
+    ensures sem {
+        result ≡ Ok tt
+        → specs.MemberClosed prg.now (specs.with_ram cert.now ram_bytes.now ram_off ram_count use_raw) i
+    }
+    ensures out_lens {
+        (length wl.new.ex_buckets ≡ 16384) × (length wl.new.wl_buckets ≡ 4096)
+    }
 {
     let m = cert.members[i];
     if m.kind != KIND_UNTIL_NMI && m.kind != KIND_UNTIL_RTI && m.kind != KIND_UNTIL_PC {
         return Err(CertError::BadKind);
     }
-    let leaves = expand_input_leaves(cert, m.aux0)?;
+    let leaves = expand_input_leaves_raw(cert, ram_bytes, ram_off, ram_count, use_raw, m.aux0)?;
     let seed = ExecNode {
-        st: member_to_abs_state(cert, i),
+        st: member_to_abs_state_raw(cert, ram_bytes, ram_off, ram_count, use_raw, i),
         cost: CostBound::seed(m.started),
         has_nmi: false,
         latched: false,
         leaf_idx: 0,
     };
-    let mut nodes: Vec<ExecNode> = Vec::new();
-    let mut buckets = init_pc_buckets();
-    let mut next: Vec<u32> = Vec::new();
-    let seed_h = (seed.st.regs.pc as usize) % PC_BUCKETS;
-    next.push(buckets[seed_h]);
-    buckets[seed_h] = 0;
-    nodes.push(seed);
+    reset_worklist(wl);
+    push_worklist_node(wl, seed);
     let mut head: usize = 0;
-    while head < nodes.len() {
-        let cur = nodes[head];
-        step_straight_run(prg, cert, m, &leaves, cur, &mut nodes, &mut buckets, &mut next)?;
+    while head < wl.nodes.len() {
+        let cur = wl.nodes[head];
+        step_straight_run_raw(prg, cert, ram_bytes, ram_off, ram_count, use_raw, m, &leaves, cur, step_out, wl)?;
         head += 1;
     }
     Ok(())
+}
+
+fn check_certificate_core(
+    prg: &[u8],
+    cert: &Certificate,
+    ram_bytes: &[u8],
+    ram_off: usize,
+    ram_count: usize,
+    use_raw: bool,
+) -> Result<u32, CertError>
+    requires raw_ok { use_raw ≡ true → ram_off + ram_count * 4 ≤ length ram_bytes.now }
+    ensures r3 {
+        (t : ℕ) → result ≡ Ok t
+        → (t ≡ cert.now.bound_t)
+          × specs.GameBoundSafe specs.safe_instr prg.now (specs.goal_holds_spec cert.now.goals) t cert.now.wait_for_start
+          × (cert.now.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now t cert.now.wait_for_start)
+    }
+{
+    if prg.is_empty() {
+        return Err(CertError::EmptyPrg);
+    }
+    if cert.prg_len != 0 && (cert.prg_len as usize) != prg.len() {
+        return Err(CertError::PrgLengthMismatch);
+    }
+    validate_structure_raw(cert, ram_bytes, ram_off, ram_count, use_raw, true)?;
+    check_all_states_member_raw(cert, ram_bytes, ram_off, ram_count, use_raw)?;
+    check_init_member_raw(prg, cert, ram_bytes, ram_off, ram_count, use_raw)?;
+    let mut wl = new_worklist();
+    let mut step_out: Vec<StepOut> = Vec::new();
+    let mut i: usize = 0;
+    while i < cert.members.len() {
+        let kind = cert.members[i].kind;
+        if kind == KIND_ZERO {
+            // h == 0: vacuously closed.
+        } else if kind == KIND_SPLIT {
+            check_member_split_raw(cert, ram_bytes, ram_off, ram_count, use_raw, i)?;
+        } else {
+            check_member_stepped_raw(prg, cert, ram_bytes, ram_off, ram_count, use_raw, i, &mut step_out, &mut wl)?;
+        }
+        i += 1;
+    }
+    Ok(cert.bound_t)
 }
 
 /// Checks a parsed RLFT v1 certificate against NROM PRG ROM `prg`.
@@ -1199,40 +1732,55 @@ pub fn check_certificate(prg: &[u8], cert: &Certificate) -> Result<u32, CertErro
              → specs.DmcSilentBound prg.now t cert.now.wait_for_start)
     }
 {
-    if prg.is_empty() {
-        return Err(CertError::EmptyPrg);
-    }
-    if cert.prg_len != 0 && (cert.prg_len as usize) != prg.len() {
-        return Err(CertError::PrgLengthMismatch);
-    }
-    validate_structure(cert, true)?;
-    check_all_states_member(cert)?;
-    check_init_member(prg, cert)?;
-    let mut i: usize = 0;
-    while i < cert.members.len() {
-        let kind = cert.members[i].kind;
-        if kind == KIND_ZERO {
-            // h == 0: vacuously closed.
-        } else if kind == KIND_SPLIT {
-            check_member_split(cert, i)?;
-        } else {
-            check_member_stepped(prg, cert, i)?;
-        }
-        i += 1;
-    }
-    Ok(cert.bound_t)
+    let empty: [u8; 0] = [];
+    check_certificate_core(prg, cert, &empty, 0, 0, false)
 }
 
-/// Parses and checks raw RLFT v1 certificate bytes against `prg`.
+/// Parses and checks raw RLFT v1 certificate bytes against `prg` without
+/// duplicating the RAM table, returning the verified claim tied to `bytes`.
+pub fn verify_certificate_claim(prg: &[u8], bytes: &[u8]) -> Result<VerifiedClaim, CertError>
+    ensures r3 {
+        (cl : types.cert-VerifiedClaim) → result ≡ Ok cl
+        → (cl.bound_t ≡ specs.cert_bytes_bound_t bytes.now)
+          × (cl.flags ≡ specs.cert_bytes_flags bytes.now)
+          × (cl.wait_for_start ≡ specs.cert_bytes_wait_for_start bytes.now)
+          × (cl.require_dmc_silent ≡ specs.cert_bytes_require_dmc_silent bytes.now)
+          × (cl.prg_len ≡ specs.cert_bytes_prg_len bytes.now)
+          × (cl.goals ≡ specs.cert_bytes_goals bytes.now)
+          × specs.GameBoundSafe specs.safe_instr prg.now
+              (specs.goal_holds_spec cl.goals)
+              cl.bound_t
+              cl.wait_for_start
+          × (cl.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now cl.bound_t cl.wait_for_start)
+    }
+{
+    let (cert, flags, r_off, rc) = parse_cert_tables(bytes, true, false)?;
+    let t = check_certificate_core(prg, &cert, bytes, r_off, rc, true)?;
+    Ok(VerifiedClaim {
+        bound_t: t,
+        flags,
+        wait_for_start: cert.wait_for_start,
+        require_dmc_silent: cert.require_dmc_silent,
+        prg_len: cert.prg_len,
+        goals: cert.goals,
+    })
+}
+
+/// Parses and checks raw RLFT v1 certificate bytes against `prg`, tying the
+/// bound, goal list, clock convention, and DMC flag directly to `bytes`.
 pub fn verify_certificate_bytes(prg: &[u8], bytes: &[u8]) -> Result<u32, CertError>
     ensures r3 {
         (t : ℕ) → result ≡ Ok t
-        → (cert : types.cert-Certificate)
-          × specs.GameBoundSafe specs.safe_instr prg.now (specs.goal_holds_spec cert.goals) t cert.wait_for_start
-          × (cert.require_dmc_silent ≡ true
-             → specs.DmcSilentBound prg.now t cert.wait_for_start)
+        → (t ≡ specs.cert_bytes_bound_t bytes.now)
+          × specs.GameBoundSafe specs.safe_instr prg.now
+              (specs.goal_holds_spec (specs.cert_bytes_goals bytes.now))
+              t
+              (specs.cert_bytes_wait_for_start bytes.now)
+          × (specs.cert_bytes_require_dmc_silent bytes.now ≡ true
+             → specs.DmcSilentBound prg.now t (specs.cert_bytes_wait_for_start bytes.now))
     }
 {
-    let cert = parse_certificate(bytes, true)?;
-    check_certificate(prg, &cert)
+    let cl = verify_certificate_claim(prg, bytes)?;
+    Ok(cl.bound_t)
 }

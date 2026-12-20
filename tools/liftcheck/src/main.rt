@@ -1,8 +1,15 @@
-//! liftcheck: verifies an RLFT v1 lower-bound certificate against an NROM iNES
-//! cartridge image using the proved checker in `crates/lift`.
+//! liftcheck: verifies an RLFT v1 lower-bound certificate against an NROM NTSC
+//! iNES / NES 2.0 cartridge image using the proved checker in `crates/lift`.
 //!
-//! Usage: liftcheck <rom.nes> <cert.rlft>
-//! Prints `accepted <T>` on stdout (exit 0) or `rejected: <reason>` on stderr (exit 1).
+//! Usage:
+//!   liftcheck <rom.nes> <cert.rlft> [--expect-bound N]
+//!       [--expect-clock from-start|from-power-on] [--expect-flags N]
+//!       [--expect-dmc-silent 0|1|true|false] [--expect-goals ADDR&MASK=VAL,...]
+//!       [--expect-prg-len N] [--expect-prg-sha256 64HEX]
+//!   liftcheck run <rom.nes> <steps>
+//!
+//! On success prints a single line with the verified claim (exit 0);
+//! on failure prints `rejected: <reason>` on stderr (exit 1).
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
@@ -10,8 +17,121 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use cart::parse;
-use lift::{CertError, Oracle, Pads, power_on, step_instr, verify_certificate_bytes};
+use cart::{Region, Rom, parse};
+use lift::{
+    CertError, GoalRec, Oracle, Pads, VerifiedClaim, power_on, step_instr,
+    verify_certificate_claim,
+};
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    let mut i: usize = 0;
+    while i < 16 {
+        let b = [block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]];
+        w[i] = u32::from_be_bytes(b);
+        i += 1;
+    }
+    while i < 64 {
+        let x = w[i - 15];
+        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let y = w[i - 2];
+        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        i += 1;
+    }
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+    let mut r: usize = 0;
+    while r < 64 {
+        let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(SHA256_K[r]).wrapping_add(w[r]);
+        let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = big_s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+        r += 1;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let len = data.len();
+    let mut pos: usize = 0;
+    while len - pos >= 64 {
+        let mut block = [0u8; 64];
+        let mut i: usize = 0;
+        while i < 64 {
+            block[i] = data[pos + i];
+            i += 1;
+        }
+        sha256_compress(&mut state, &block);
+        pos += 64;
+    }
+    let mut tail = [0u8; 64];
+    let mut rem: usize = 0;
+    while pos < len {
+        tail[rem] = data[pos];
+        rem += 1;
+        pos += 1;
+    }
+    tail[rem] = 0x80;
+    rem += 1;
+    if rem > 56 {
+        sha256_compress(&mut state, &tail);
+        tail = [0u8; 64];
+    }
+    let bit_len = (len as u64).wrapping_mul(8);
+    let len_bytes = bit_len.to_be_bytes();
+    let mut j: usize = 0;
+    while j < 8 {
+        tail[56 + j] = len_bytes[j];
+        j += 1;
+    }
+    sha256_compress(&mut state, &tail);
+    let mut out = String::new();
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push_str(&format!("{:08x}", state[k]));
+        k += 1;
+    }
+    out
+}
 
 fn err_reason(err: CertError) -> &'static str {
     match err {
@@ -41,8 +161,70 @@ fn err_reason(err: CertError) -> &'static str {
     }
 }
 
-fn parse_u32_dec(s: &str) -> Result<u32, String> {
-    let b = s.as_bytes();
+/// Validates that a ROM image is a clean NTSC NROM (mapper 0, submapper 0, no
+/// trainer, 16 KiB or 32 KiB PRG, standard console, clean iNES / NES 2.0 header).
+fn validate_nrom_ntsc_rom(rom_bytes: &[u8], rom: &Rom) -> Result<(), String> {
+    if rom.header.mapper != 0 {
+        return Err(format!("mapper {} is not NROM (0)", rom.header.mapper));
+    }
+    if rom.header.region != Region::Ntsc {
+        return Err(format!("region {:?} is not NTSC", rom.header.region));
+    }
+    if rom.header.trainer {
+        return Err("512-byte trainer is not supported".to_string());
+    }
+    if rom.prg.len() != 16384 && rom.prg.len() != 32768 {
+        return Err(format!(
+            "PRG ROM length {} is not NROM (expected 16384 or 32768)",
+            rom.prg.len()
+        ));
+    }
+    if rom_bytes.len() < 16 {
+        return Err("ROM header too short".to_string());
+    }
+    let flags7 = rom_bytes[7];
+    if (flags7 & 0x03) != 0 {
+        return Err(format!(
+            "non-standard console type in header byte 7 (0x{:02X})",
+            flags7
+        ));
+    }
+    if rom.header.nes2 {
+        if rom.header.submapper != 0 {
+            return Err(format!(
+                "non-zero NES 2.0 submapper {} for NROM",
+                rom.header.submapper
+            ));
+        }
+    } else {
+        let clean = (flags7 & 0x0C) == 0
+            && rom_bytes[12] == 0
+            && rom_bytes[13] == 0
+            && rom_bytes[14] == 0
+            && rom_bytes[15] == 0;
+        if !clean {
+            return Err(
+                "dirty or archaic iNES header (bytes 7/12-15); mapper number is doubtful"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= b'0' && c <= b'9' {
+        Some(c - b'0')
+    } else if c >= b'a' && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else if c >= b'A' && c <= b'F' {
+        Some(c - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn parse_u32_dec_bytes(b: &[u8], max_val: u64) -> Result<u32, String> {
     if b.is_empty() {
         return Err("empty integer".to_string());
     }
@@ -51,15 +233,284 @@ fn parse_u32_dec(s: &str) -> Result<u32, String> {
     while i < b.len() {
         let c = b[i];
         if c < b'0' || c > b'9' {
-            return Err(format!("bad integer: {}", s));
+            return Err("invalid decimal integer".to_string());
         }
         acc = acc.wrapping_mul(10).wrapping_add((c - b'0') as u64);
-        if acc > 10_000_000 {
-            return Err(format!("integer too large: {}", s));
+        if acc > max_val {
+            return Err("integer out of range".to_string());
         }
         i += 1;
     }
     Ok(acc as u32)
+}
+
+fn parse_u32_dec(s: &str, max_val: u64) -> Result<u32, String> {
+    parse_u32_dec_bytes(s.as_bytes(), max_val)
+}
+
+fn parse_hex_bytes(b: &[u8], max_val: u32) -> Result<u32, String> {
+    let mut i: usize = 0;
+    if b.len() >= 2 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X') {
+        i = 2;
+    }
+    if i >= b.len() {
+        return Err("empty hex integer".to_string());
+    }
+    let mut acc: u64 = 0;
+    while i < b.len() {
+        let d = match hex_nibble(b[i]) {
+            Some(v) => v as u64,
+            None => return Err("invalid hex digit".to_string()),
+        };
+        acc = (acc << 4) | d;
+        if acc > (max_val as u64) {
+            return Err("hex integer out of range".to_string());
+        }
+        i += 1;
+    }
+    Ok(acc as u32)
+}
+
+fn parse_u16_int(s: &str) -> Result<u16, String> {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X') {
+        let v = parse_hex_bytes(b, 0xFFFF)?;
+        Ok(v as u16)
+    } else {
+        let v = parse_u32_dec_bytes(b, 0xFFFF)?;
+        Ok(v as u16)
+    }
+}
+
+fn parse_bool_flag(s: &str) -> Result<bool, String> {
+    if s == "1" || s == "true" {
+        Ok(true)
+    } else if s == "0" || s == "false" {
+        Ok(false)
+    } else {
+        Err(format!("invalid boolean flag (expected 0|1|true|false): {}", s))
+    }
+}
+
+fn parse_clock_flag(s: &str) -> Result<bool, String> {
+    if s == "from-start" {
+        Ok(true)
+    } else if s == "from-power-on" {
+        Ok(false)
+    } else {
+        Err(format!(
+            "invalid clock convention (expected from-start|from-power-on): {}",
+            s
+        ))
+    }
+}
+
+fn parse_one_goal(b: &[u8]) -> Result<GoalRec, String> {
+    let mut amp: usize = b.len();
+    let mut eq: usize = b.len();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == b'&' && amp == b.len() {
+            amp = i;
+        } else if b[i] == b'=' && eq == b.len() {
+            eq = i;
+        }
+        i += 1;
+    }
+    if amp == b.len() || eq == b.len() || amp >= eq {
+        return Err("bad goal entry (expected ADDR&MASK=VAL in hex)".to_string());
+    }
+    let addr = parse_hex_bytes(&b[0..amp], 0xFFFF)? as u16;
+    let mask = parse_hex_bytes(&b[amp + 1..eq], 0xFF)? as u8;
+    let val = parse_hex_bytes(&b[eq + 1..b.len()], 0xFF)? as u8;
+    Ok(GoalRec { addr, val, mask })
+}
+
+fn parse_goals_arg(s: &str) -> Result<Vec<GoalRec>, String> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return Err("empty --expect-goals value".to_string());
+    }
+    let mut out: Vec<GoalRec> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= b.len() {
+        if i == b.len() || b[i] == b',' {
+            out.push(parse_one_goal(&b[start..i])?);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_sha256_arg(s: &str) -> Result<String, String> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return Err(format!("--expect-prg-sha256 must be 64 hex chars (got {})", b.len()));
+    }
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < 64 {
+        let d = match hex_nibble(b[i]) {
+            Some(v) => v,
+            None => return Err("invalid hex character in --expect-prg-sha256".to_string()),
+        };
+        out.push_str(&format!("{:x}", d));
+        i += 1;
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Drop)]
+struct ExpectOpts {
+    bound_t: Option<u32>,
+    wait_for_start: Option<bool>,
+    flags: Option<u16>,
+    require_dmc_silent: Option<bool>,
+    goals: Option<Vec<GoalRec>>,
+    prg_len: Option<usize>,
+    prg_sha256: Option<String>,
+}
+
+fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
+    let mut opts = ExpectOpts {
+        bound_t: None,
+        wait_for_start: None,
+        flags: None,
+        require_dmc_silent: None,
+        goals: None,
+        prg_len: None,
+        prg_sha256: None,
+    };
+    let mut i: usize = 3;
+    while i < args.len() {
+        if i + 1 >= args.len() {
+            return Err(format!("missing value for option {}", args[i]));
+        }
+        let key = args[i].as_str();
+        let val = args[i + 1].as_str();
+        if key == "--expect-bound" {
+            opts.bound_t = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
+        } else if key == "--expect-clock" {
+            opts.wait_for_start = Some(parse_clock_flag(val)?);
+        } else if key == "--expect-flags" {
+            opts.flags = Some(parse_u16_int(val)?);
+        } else if key == "--expect-dmc-silent" {
+            opts.require_dmc_silent = Some(parse_bool_flag(val)?);
+        } else if key == "--expect-goals" {
+            opts.goals = Some(parse_goals_arg(val)?);
+        } else if key == "--expect-prg-len" {
+            opts.prg_len = Some(parse_u32_dec(val, 0xFFFF_FFFF)? as usize);
+        } else if key == "--expect-prg-sha256" {
+            opts.prg_sha256 = Some(parse_sha256_arg(val)?);
+        } else {
+            return Err(format!("unknown option: {}", key));
+        }
+        i += 2;
+    }
+    Ok(opts)
+}
+
+fn format_goals(goals: &[GoalRec]) -> String {
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < goals.len() {
+        if i > 0 {
+            out.push_str(",");
+        }
+        let g = goals[i];
+        out.push_str(&format!("{:04X}&{:02X}={:02X}", g.addr, g.mask, g.val));
+        i += 1;
+    }
+    out
+}
+
+fn goals_eq(a: &[GoalRec], b: &[GoalRec]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_expect_opts(
+    opts: &ExpectOpts,
+    cl: &VerifiedClaim,
+    prg_len: usize,
+    prg_sha: &str,
+) -> Result<(), String> {
+    if let Some(exp) = opts.bound_t {
+        if cl.bound_t != exp {
+            return Err(format!("expected bound {} but certificate proved {}", exp, cl.bound_t));
+        }
+    }
+    if let Some(exp) = opts.wait_for_start {
+        if cl.wait_for_start != exp {
+            return Err("certificate clock convention differs from --expect-clock".to_string());
+        }
+    }
+    if let Some(exp) = opts.flags {
+        if cl.flags != exp {
+            return Err(format!(
+                "expected flags 0x{:04X} but certificate has 0x{:04X}",
+                exp, cl.flags
+            ));
+        }
+    }
+    if let Some(exp) = opts.require_dmc_silent {
+        if cl.require_dmc_silent != exp {
+            return Err(
+                "certificate require_dmc_silent flag differs from --expect-dmc-silent".to_string(),
+            );
+        }
+    }
+    if let Some(ref exp) = opts.goals {
+        if !goals_eq(&cl.goals, exp) {
+            return Err(format!(
+                "expected goals {} but certificate proved {}",
+                format_goals(exp),
+                format_goals(&cl.goals)
+            ));
+        }
+    }
+    if let Some(exp) = opts.prg_len {
+        if prg_len != exp {
+            return Err(format!("expected prg_len {} but ROM has {}", exp, prg_len));
+        }
+    }
+    if let Some(ref exp) = opts.prg_sha256 {
+        if prg_sha != exp.as_str() {
+            return Err(format!(
+                "expected prg_sha256 {} but ROM has {}",
+                exp, prg_sha
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn format_claim(cl: &VerifiedClaim, prg_len: usize, prg_sha: &str) -> String {
+    let clock_str = if cl.wait_for_start { "from-start" } else { "from-power-on" };
+    let wfs: u8 = if cl.wait_for_start { 1 } else { 0 };
+    let dmc: u8 = if cl.require_dmc_silent { 1 } else { 0 };
+    format!(
+        "accepted {} clock={} flags=0x{:04X}(wait_for_start={},require_dmc_silent={}) goals={} prg_len={} prg_sha256={}",
+        cl.bound_t,
+        clock_str,
+        cl.flags,
+        wfs,
+        dmc,
+        format_goals(&cl.goals),
+        prg_len,
+        prg_sha
+    )
 }
 
 fn run_concrete(rom_path: &str, steps_str: &str) -> Result<String, String> {
@@ -71,13 +522,8 @@ fn run_concrete(rom_path: &str, steps_str: &str) -> Result<String, String> {
         Ok(r) => r,
         Err(e) => return Err(format!("bad rom {}: {:?}", rom_path, e)),
     };
-    if rom.header.mapper != 0 {
-        return Err(format!("mapper {} is not NROM (0)", rom.header.mapper));
-    }
-    if rom.prg.is_empty() {
-        return Err("empty PRG ROM".to_string());
-    }
-    let steps = parse_u32_dec(steps_str)?;
+    validate_nrom_ntsc_rom(&rom_bytes, &rom)?;
+    let steps = parse_u32_dec(steps_str, 10_000_000)?;
     let mut st = power_on(&rom.prg);
     let pads = Pads { pad0: 0, pad1: 0 };
     let oracle = Oracle {
@@ -105,9 +551,13 @@ fn run(args: &[String]) -> Result<String, String> {
     if args.len() == 4 && args[1] == "run" {
         return run_concrete(&args[2], &args[3]);
     }
-    if args.len() != 3 {
-        return Err("usage: liftcheck <rom.nes> <cert.rlft> | liftcheck run <rom.nes> <steps>".to_string());
+    if args.len() < 3 {
+        return Err(
+            "usage: liftcheck <rom.nes> <cert.rlft> [--expect-* ...] | liftcheck run <rom.nes> <steps>"
+                .to_string(),
+        );
     }
+    let opts = parse_expect_opts(args)?;
     let rom_bytes = match fs::read(&args[1]) {
         Ok(b) => b,
         Err(e) => return Err(format!("cannot read rom {}: {}", args[1], e)),
@@ -116,17 +566,19 @@ fn run(args: &[String]) -> Result<String, String> {
         Ok(r) => r,
         Err(e) => return Err(format!("bad rom {}: {:?}", args[1], e)),
     };
-    if rom.header.mapper != 0 {
-        return Err(format!("mapper {} is not NROM (0)", rom.header.mapper));
-    }
+    validate_nrom_ntsc_rom(&rom_bytes, &rom)?;
+    let prg_sha = sha256_hex(&rom.prg);
+    let prg_len = rom.prg.len();
     let cert_bytes = match fs::read(&args[2]) {
         Ok(b) => b,
         Err(e) => return Err(format!("cannot read certificate {}: {}", args[2], e)),
     };
-    match verify_certificate_bytes(&rom.prg, &cert_bytes) {
-        Ok(t) => Ok(format!("accepted {}", t)),
-        Err(e) => Err(err_reason(e).to_string()),
-    }
+    let claim = match verify_certificate_claim(&rom.prg, &cert_bytes) {
+        Ok(c) => c,
+        Err(e) => return Err(err_reason(e).to_string()),
+    };
+    check_expect_opts(&opts, &claim, prg_len, &prg_sha)?;
+    Ok(format_claim(&claim, prg_len, &prg_sha))
 }
 
 fn main() -> ExitCode {

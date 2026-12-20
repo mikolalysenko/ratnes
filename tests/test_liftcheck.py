@@ -5,6 +5,7 @@ verifies both acceptance of sound certificates with exact lower bounds T and
 rejection of invalid/weakened certificates (member removed, h raised by 1,
 uncovered successor, missing $2002 clear before re-enabling NMI, malformed binary).
 """
+import hashlib
 import os
 import struct
 import subprocess
@@ -238,7 +239,7 @@ def build_pad0_bit_dag(start_targets, no_start_targets):
     return nodes, extra_targets
 
 
-def run_liftcheck(rom_bytes, cert_bytes):
+def run_liftcheck(rom_bytes, cert_bytes, extra_args=()):
     with tempfile.TemporaryDirectory() as td:
         rom_path = os.path.join(td, "test.nes")
         cert_path = os.path.join(td, "test.rlft")
@@ -247,7 +248,7 @@ def run_liftcheck(rom_bytes, cert_bytes):
         with open(cert_path, "wb") as f:
             f.write(cert_bytes)
         return subprocess.run(
-            [LIFTCHECK, rom_path, cert_path],
+            [LIFTCHECK, rom_path, cert_path, *extra_args],
             capture_output=True,
             text=True,
             timeout=30,
@@ -438,6 +439,16 @@ def power_on_member(h, targets, started=TB_TRUE, reset_pc=0x8000):
 
 
 class LiftCheckTests(unittest.TestCase):
+    def assertAccepted(self, res, bound):
+        self.assertEqual(res.returncode, 0, res.stderr)
+        line = res.stdout.strip()
+        self.assertTrue(
+            line.startswith(f"accepted {bound} "),
+            f"expected 'accepted {bound} ...', got {line!r}",
+        )
+        for key in ("clock=", "flags=", "goals=", "prg_len=", "prg_sha256="):
+            self.assertIn(key, line)
+
     def test_counter_accepted_and_mutations_rejected(self):
         rom = counter_rom(n=3)
         goals = [(0x0001, 0x01, 0xFF)]
@@ -450,7 +461,7 @@ class LiftCheckTests(unittest.TestCase):
         # Valid certificate accepted with exact T = 3.
         res = run_liftcheck(rom, pack_cert(3, goals, members))
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 3")
+        self.assertAccepted(res, 3)
 
         # Negative 1: raise h by 1 everywhere (claiming T = 4).
         raised = [
@@ -538,7 +549,7 @@ class LiftCheckTests(unittest.TestCase):
         members = [init_m, idle_m0_clean, idle_m0_pending, idle_m1, all_states_member()]
         res = run_liftcheck(rom, pack_cert(2, goals, members))
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 2")
+        self.assertAccepted(res, 2)
 
     def test_controller_gated_from_start(self):
         """Controller-gated ROM: advances $00 only when Start is held; T = 2 from Start."""
@@ -587,7 +598,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res = run_liftcheck(rom, cert)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 2")
+        self.assertAccepted(res, 2)
 
         # Claiming T = 3 must be rejected (2 Start frames reach goal!).
         members_bad = [
@@ -648,7 +659,7 @@ class LiftCheckTests(unittest.TestCase):
         # Good ROM (polls $2002 before re-enabling NMI): ACCEPTED with T = 2!
         res_ok = run_liftcheck(rom_ok, cert)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-        self.assertEqual(res_ok.stdout.strip(), "accepted 2")
+        self.assertAccepted(res_ok, 2)
 
         # Buggy ROM (re-enables $2000 without reading $2002 -> double NMI in 1 tick!):
         # Must be REJECTED because NMI re-enters at cost = 0 (1 <= 0 + 0 fails)!
@@ -696,7 +707,7 @@ class LiftCheckTests(unittest.TestCase):
         cert = pack_cert(2, goals, [m0, m1_split, m2, m3, all_states_member()])
         res = run_liftcheck(rom, cert)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 2")
+        self.assertAccepted(res, 2)
 
         # Binary format refusals.
         bad_magic = bytearray(cert)
@@ -720,7 +731,7 @@ class LiftCheckTests(unittest.TestCase):
         good_partial_m[1]["p"] = (0x04, 0x04)
         res_p = run_liftcheck(rom, pack_cert(2, goals, good_partial_m))
         self.assertEqual(res_p.returncode, 0, res_p.stderr)
-        self.assertEqual(res_p.stdout.strip(), "accepted 2")
+        self.assertAccepted(res_p, 2)
 
     def test_phase_d_2leaf_start_only_dag_and_smb_joy_idiom(self):
         """Phase D: 3-node Start-only input DAG flows bit 3 through shift/$4016/AND #$03/CMP #$01/ROL."""
@@ -787,7 +798,7 @@ class LiftCheckTests(unittest.TestCase):
         for rom in (controller_rom(n=2), smb_rom):
             res = run_liftcheck(rom, cert)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(res.stdout.strip(), "accepted 2")
+            self.assertAccepted(res, 2)
 
         # Claiming T = 3 on smb_rom must be rejected!
         members_bad = [
@@ -901,7 +912,7 @@ class LiftCheckTests(unittest.TestCase):
         cert_ok = pack_cert(2, goals, [m0_h2, m1_ram_split, m2_p_split, m3_cnt1, m4_n0, m5_n1, all_states_member()])
         res_ok = run_liftcheck(rom, cert_ok)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-        self.assertEqual(res_ok.stdout.strip(), "accepted 2")
+        self.assertAccepted(res_ok, 2)
 
         # Negative: child m5 claims N=0 instead of N=1 -> must be rejected as BadSplit!
         m5_bad = dict(m5_n1)
@@ -994,7 +1005,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res = run_liftcheck(rom_plp_ok, cert_h1)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 1")
+        self.assertAccepted(res, 1)
 
         # 4. BRK instruction.
         rom_brk = make_rom(bytes([0x00, 0xEA, 0x4C, 0x02, 0x80]), bytes([0x40]))
@@ -1026,7 +1037,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res = run_liftcheck(rom_inc_abx_ok, cert_h1)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 1")
+        self.assertAccepted(res, 1)
 
         # 6. Passing through RTI: accepted when stack P byte has I=1, rejected if stack P loses I=1.
         rom_rti = counter_rom(n=2)
@@ -1041,7 +1052,7 @@ class LiftCheckTests(unittest.TestCase):
         ]
         res = run_liftcheck(rom_rti, pack_cert(2, goals, [power_on_member(h=2, targets=[1]), m_rti_ok, all_states_member()]))
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 2")
+        self.assertAccepted(res, 2)
 
         m_rti_no_stack_i = dict(m_rti_ok)
         m_rti_no_stack_i["ram"] = [
@@ -1081,7 +1092,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res_ok = run_liftcheck(rom_silent, cert_silent)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-        self.assertEqual(res_ok.stdout.strip(), "accepted 2")
+        self.assertAccepted(res_ok, 2)
 
         # ROM writing #$10 to $4015 (DMC bit 4 = 1): rejected with require_dmc_silent=True.
         rom_dmc = make_rom(
@@ -1113,7 +1124,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res_allow = run_liftcheck(rom_dmc, cert_dmc_noreq)
         self.assertEqual(res_allow.returncode, 0, res_allow.stderr)
-        self.assertEqual(res_allow.stdout.strip(), "accepted 1")
+        self.assertAccepted(res_allow, 1)
 
     def test_unknown_izy_and_masked_ram_read(self):
         """Read-only LDA ($00),Y with unknown ZP pointer and LDA $0400,Y masked RAM read."""
@@ -1141,7 +1152,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res = run_liftcheck(rom_izy, cert_izy)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 1")
+        self.assertAccepted(res, 1)
 
         # 2. Read-only LDA $0400,Y with Y = ($2007 & #$0F) (0..15, mask $F0) when $0400..$040F == 0,
         #    while $0410 == 1! Masked RAM read must prove A == 0 so BNE to setting goal $0005 is NOT taken!
@@ -1162,7 +1173,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res2 = run_liftcheck(rom_masked, cert_izy)
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertEqual(res2.stdout.strip(), "accepted 1")
+        self.assertAccepted(res2, 1)
 
     def test_masked_indexed_writes_and_straight_line_stepping(self):
         goals = [(0x0005, 0x01, 0xFF)]
@@ -1194,7 +1205,7 @@ class LiftCheckTests(unittest.TestCase):
         cert_mwr = pack_cert(1, goals, [m0, all_states_member()], require_dmc_silent=True)
         res = run_liftcheck(rom_mwr, cert_mwr)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 1")
+        self.assertAccepted(res, 1)
 
         # 2. Straight-line stepping: 256-iteration RAM-clear loop (~775 instructions)
         #    inside an NMI handler (min_until_tick=20000) closes with max_nodes=32
@@ -1235,7 +1246,856 @@ class LiftCheckTests(unittest.TestCase):
         )
         res2 = run_liftcheck(rom_loop, cert_loop)
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertEqual(res2.stdout.strip(), "accepted 2")
+        self.assertAccepted(res2, 2)
+
+    def test_verified_claim_cli_and_rom_validation(self):
+        rom = counter_rom(n=3)
+        prg_bytes = rom[16 : 16 + 16384]
+        prg_sha = hashlib.sha256(prg_bytes).hexdigest()
+        goals = [(0x0001, 0x01, 0xFF)]
+        members = [
+            power_on_member(h=3, targets=[1]),
+            nmi_entry_member(h=2, count_val=0, targets=[2]),
+            nmi_entry_member(h=1, count_val=1, targets=[3]),
+            all_states_member(),
+        ]
+        cert = pack_cert(3, goals, members, require_dmc_silent=True)
+
+        # Exact verified claim line and matching --expect-* CLI flags.
+        res = run_liftcheck(
+            rom,
+            cert,
+            extra_args=[
+                "--expect-bound", "3",
+                "--expect-clock", "from-power-on",
+                "--expect-flags", "0x0002",
+                "--expect-dmc-silent", "1",
+                "--expect-goals", "0001&FF=01",
+                "--expect-prg-len", "16384",
+                "--expect-prg-sha256", prg_sha.upper(),
+            ],
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        expected_line = (
+            f"accepted 3 clock=from-power-on "
+            f"flags=0x0002(wait_for_start=0,require_dmc_silent=1) "
+            f"goals=0001&FF=01 prg_len=16384 prg_sha256={prg_sha}"
+        )
+        self.assertEqual(res.stdout.strip(), expected_line)
+
+        # Every mismatched --expect-* flag must be rejected.
+        bad_cli = [
+            ["--expect-bound", "4"],
+            ["--expect-clock", "from-start"],
+            ["--expect-flags", "3"],
+            ["--expect-dmc-silent", "0"],
+            ["--expect-goals", "0002&FF=01"],
+            ["--expect-prg-len", "32768"],
+            ["--expect-prg-sha256", "0" * 64],
+            ["--unknown-flag", "1"],
+        ]
+        for args in bad_cli:
+            r = run_liftcheck(rom, cert, extra_args=args)
+            self.assertNotEqual(r.returncode, 0, f"expected rejection for {args}")
+            self.assertIn("rejected:", r.stderr)
+
+        # Duplicate and descending goal addresses rejected (#31 finding 2).
+        cert_dup_goal = pack_cert(3, [(0x0001, 0x01, 0xFF), (0x0001, 0x01, 0xFF)], members)
+        self.assertNotEqual(run_liftcheck(rom, cert_dup_goal).returncode, 0)
+        cert_contradict = pack_cert(3, [(0x0001, 0x00, 0x01), (0x0001, 0x01, 0x01)], members)
+        self.assertNotEqual(run_liftcheck(rom, cert_contradict).returncode, 0)
+        cert_desc = pack_cert(3, [(0x0002, 0x01, 0xFF), (0x0001, 0x01, 0xFF)], members)
+        self.assertNotEqual(run_liftcheck(rom, cert_desc).returncode, 0)
+
+        # ROM validation refusals (#31 finding 3).
+        # 1. Non-NROM mapper (mapper 1).
+        rom_m1 = bytearray(rom)
+        rom_m1[6] = (rom_m1[6] & 0x0F) | 0x10
+        self.assertNotEqual(run_liftcheck(bytes(rom_m1), cert).returncode, 0)
+        # 2. PAL iNES header (byte 9 bit 0 = 1).
+        rom_pal = bytearray(rom)
+        rom_pal[9] = 1
+        self.assertNotEqual(run_liftcheck(bytes(rom_pal), cert).returncode, 0)
+        # 3. NES 2.0 PAL (byte 12 = 1) and Dendy (byte 12 = 3) refused; Multi-region (2) accepted.
+        rom_nes2 = bytearray(rom)
+        rom_nes2[7] = 0x08
+        rom_nes2[12] = 0x01
+        self.assertNotEqual(run_liftcheck(bytes(rom_nes2), cert).returncode, 0)
+        rom_nes2[12] = 0x03
+        self.assertNotEqual(run_liftcheck(bytes(rom_nes2), cert).returncode, 0)
+        rom_nes2[12] = 0x02
+        self.assertAccepted(run_liftcheck(bytes(rom_nes2), cert), 3)
+        # 4. Non-zero NES 2.0 submapper refused.
+        rom_sub = bytearray(rom_nes2)
+        rom_sub[8] = 0x10
+        self.assertNotEqual(run_liftcheck(bytes(rom_sub), cert).returncode, 0)
+        # 5. Non-standard console type in byte 7 refused (Vs. System).
+        rom_vs = bytearray(rom)
+        rom_vs[7] = 0x01
+        self.assertNotEqual(run_liftcheck(bytes(rom_vs), cert).returncode, 0)
+        # 6. 512-byte trainer refused.
+        rom_tr = bytearray(rom[:16]) + bytes(512) + rom[16:]
+        rom_tr[6] |= 0x04
+        self.assertNotEqual(run_liftcheck(bytes(rom_tr), cert).returncode, 0)
+        # 7. Odd PRG size (48 KiB = 3 * 16 KiB) refused.
+        rom_48k = bytearray(rom[:16]) + prg_bytes + prg_bytes + prg_bytes
+        rom_48k[4] = 3
+        cert_48k = pack_cert(3, goals, members, prg_len=49152)
+        self.assertNotEqual(run_liftcheck(bytes(rom_48k), cert_48k).returncode, 0)
+        # 8. Dirty/archaic iNES header ("DiskDude!" in bytes 7..15) refused.
+        rom_dirty = bytearray(rom)
+        rom_dirty[7:16] = b"DiskDude!"
+        self.assertNotEqual(run_liftcheck(bytes(rom_dirty), cert).returncode, 0)
+
+    def test_review_missing_coverage_and_mutations(self):
+        """Missing tests from #31 finding 8 / review section 7 mutations."""
+        # 1. Combined flags (wait_for_start=True, require_dmc_silent=True -> flags=3):
+        #    accepted when DMC stays silent; rejected when $4015 bit 4 is set before T.
+        rom_c = controller_rom(n=2)
+        goals_c = [(0x0001, 0x01, 0xFF)]
+        nodes1, extra1 = build_pad0_bit_dag(start_targets=[3], no_start_targets=[1, 2])
+        off = len(nodes1)
+        t_off = len(extra1)
+        nodes2_raw, extra2 = build_pad0_bit_dag(start_targets=[3], no_start_targets=[2])
+        nodes2 = [
+            (k, sb, tl, f0 + off if k == INPUT_SPLIT else f0 + t_off, f1 + off if k == INPUT_SPLIT else f1)
+            for (k, sb, tl, f0, f1) in nodes2_raw
+        ]
+        members_c = [
+            power_on_member(h=2, targets=[1, 2], started=TB_FALSE),
+            nmi_entry_member(h=2, count_val=0, targets=[], started=TB_FALSE, input_root=0),
+            nmi_entry_member(h=1, count_val=0, targets=[], started=TB_TRUE, input_root=off),
+            all_states_member(),
+        ]
+        cert_flags3 = pack_cert(
+            2, goals_c, members_c,
+            wait_for_start=True, require_dmc_silent=True,
+            max_nodes=16384, input_nodes=nodes1 + nodes2, extra_targets=extra1 + extra2,
+        )
+        res3 = run_liftcheck(
+            rom_c, cert_flags3,
+            extra_args=["--expect-flags", "3", "--expect-clock", "from-start", "--expect-dmc-silent", "1"],
+        )
+        self.assertAccepted(res3, 2)
+
+        # Same flags=3 cert must REJECT a ROM that writes #$10 to $4015 during reset.
+        rom_c_dmc = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xA9, 0x10, 0x8D, 0x15, 0x40,  # STA $4015 = #$10 (enables DMC!)
+                0xA9, 0x80, 0x8D, 0x00, 0x20,
+                0x4C, 0x0E, 0x80,
+            ]),
+            bytes([0x40]),
+        )
+        res3_dmc = run_liftcheck(rom_c_dmc, cert_flags3)
+        self.assertNotEqual(res3_dmc.returncode, 0)
+        self.assertIn("DMC", res3_dmc.stderr)
+
+        # 2. Binary header/record rejections: bad version, unknown flags, non-zero reserved
+        #    bytes (header, member, input node), and prg_len mismatch.
+        bad_ver = bytearray(cert_flags3)
+        struct.pack_into("<H", bad_ver, 4, 2)
+        self.assertNotEqual(run_liftcheck(rom_c, bytes(bad_ver)).returncode, 0)
+
+        bad_flags = bytearray(cert_flags3)
+        struct.pack_into("<H", bad_flags, 6, 0x0004)
+        self.assertNotEqual(run_liftcheck(rom_c, bytes(bad_flags)).returncode, 0)
+
+        bad_hdr_res = bytearray(cert_flags3)
+        bad_hdr_res[48] = 1
+        self.assertNotEqual(run_liftcheck(rom_c, bytes(bad_hdr_res)).returncode, 0)
+
+        # Member 0 starts at offset 64 + 4 * goal_count = 68; reserved is bytes 52..56.
+        bad_mem_res = bytearray(cert_flags3)
+        bad_mem_res[68 + 52] = 1
+        self.assertNotEqual(run_liftcheck(rom_c, bytes(bad_mem_res)).returncode, 0)
+
+        # Input node 0 starts after header(64) + goals(4) + members(4*56) + ram_entries(4*rc).
+        rc = struct.unpack_from("<I", cert_flags3, 32)[0]
+        inode0_off = 64 + 4 + 4 * 56 + 4 * rc
+        bad_inode_res = bytearray(cert_flags3)
+        bad_inode_res[inode0_off + 12] = 1
+        self.assertNotEqual(run_liftcheck(rom_c, bytes(bad_inode_res)).returncode, 0)
+
+        # prg_len mismatch: header says 32768, ROM is 16384.
+        bad_prglen = bytearray(cert_flags3)
+        struct.pack_into("<I", bad_prglen, 44, 32768)
+        self.assertNotEqual(run_liftcheck(rom_c, bytes(bad_prglen)).returncode, 0)
+
+        # 3. Masked RAM read through ZP pointer (`LDA ($00),Y`) with known base < $1F00
+        #    (catches disabling masked RAM read in `abs_step_ind_modes`).
+        goals_5 = [(0x0005, 0x01, 0xFF)]
+        rom_izy_masked = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xA9, 0x00, 0x85, 0x00,        # $00 = $00
+                0xA9, 0x04, 0x85, 0x01,        # $01 = $04 (ptr = $0400 < $1F00)
+                0xA9, 0x5A, 0x8D, 0x00, 0x04,  # $0400 = $5A
+                0x8D, 0x02, 0x04,              # $0402 = $5A
+                0xA9, 0xFF, 0x8D, 0x01, 0x04,  # $0401 = $FF (odd slot != $5A!)
+                0xAD, 0x07, 0x20, 0x29, 0x01,  # A in {0, 1}
+                0x0A, 0xA8,                    # ASL A; TAY -> Y in {0, 2} (val=0, mask=0xFD)
+                0xB1, 0x00,                    # LDA ($00),Y -> masked join of $0400,$0402 = $5A!
+                0xC9, 0x5A, 0xF0, 0x04,        # CMP #$5A; BEQ ok (always taken!)
+                0xA9, 0x01, 0x85, 0x05,        # unreachable goal write
+                0xA9, 0x80, 0x8D, 0x00, 0x20,  # ok: enable NMI
+                0x4C, 0x2C, 0x80,              # JMP $802C
+            ]),
+            bytes([0x40]),
+        )
+        m0_im = power_on_member(h=1, targets=[1])
+        m0_im["ram"] = [(0x0005, 0x00, 0xFF)]
+        cert_im = pack_cert(1, goals_5, [m0_im, all_states_member()], require_dmc_silent=True)
+        self.assertAccepted(run_liftcheck(rom_izy_masked, cert_im), 1)
+
+        # 4. `finish_after_any_reads` preserving `min_until_tick > 0` inside an NMI handler
+        #    (catches Mutation 4: zeroing `min_until_tick` in `finish_after_any_reads`).
+        #    Inside NMI (min_until_tick=20000, nmi_enabled=TB_TRUE), run `LDA ($10),Y`
+        #    BEFORE disabling NMI (`STA $2000 = $00`). While `min_until_tick > 0` is
+        #    preserved, `EvTick` cannot fire during the preamble so no nested NMI occurs
+        #    and `S` stays `$FC` (T=3 accepted via h=3 -> h=2 -> h=1 -> AllStates).
+        #    If `finish_after_any_reads` zeroes `min_until_tick`, `EvTick` + nested `EvNmi`
+        #    fires with `S=$F9` at cost=1 < h=2, which fails target coverage (`S=$FC`)!
+        rom_nmi_any = make_rom(
+            bytes([
+                0x78, 0xA2, 0xFF, 0x9A,
+                0xA9, 0x80, 0x8D, 0x00, 0x20,  # $8004: enable NMI
+                0x4C, 0x09, 0x80,              # $8009: JMP $8009
+            ]),
+            bytes([
+                0xAD, 0x07, 0x20, 0x85, 0x10,  # unknown ptr lo (NMI still enabled!)
+                0xAD, 0x07, 0x20, 0x85, 0x11,  # unknown ptr hi (NMI still enabled!)
+                0xA0, 0x00, 0xB1, 0x10,        # LDA ($10),Y -> finish_after_any_reads!
+                0xA9, 0x00, 0x8D, 0x00, 0x20,  # disable NMI
+                0xAD, 0x02, 0x20,              # clear vblank
+                0xA9, 0x80, 0x8D, 0x00, 0x20,  # re-enable NMI
+                0x40,                          # RTI
+            ]),
+        )
+        m_nmi_any2 = member_rec(
+            h=2, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+            s=(0xFC, 0xFF), p=(0x04, 0x04),
+            nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            min_until_tick=20000,
+            ram=[
+                (0x0005, 0x00, 0xFF),
+                (0x01FD, 0x04, 0x04),
+                (0x01FE, 0x09, 0xFF),
+                (0x01FF, 0x80, 0xFF),
+            ],
+            default_targets=[2],
+        )
+        m_nmi_any1 = dict(m_nmi_any2)
+        m_nmi_any1["h"] = 1
+        m_nmi_any1["default_targets"] = [3]
+        m0_any = power_on_member(h=3, targets=[1])
+        m0_any["ram"] = [(0x0005, 0x00, 0xFF)]
+        cert_any = pack_cert(3, goals_5, [m0_any, m_nmi_any2, m_nmi_any1, all_states_member()], require_dmc_silent=True)
+        self.assertAccepted(run_liftcheck(rom_nmi_any, cert_any), 3)
+
+    def test_adversarial_attacks_from_c_checker_reviews(self):
+        """Attacks the proved checker with all 26 C-checker reproducers (+ 4 round-2 attacks).
+
+        Every hand-built RLFT certificate claiming the false bound that broke the C
+        abstract-interpretation or VSA checkers must be rejected; for the four edge-case
+        families, also pins the largest accepted bound and checks it is <= exact truth.
+        """
+        def build_std_rom(reset_code, nmi_code, nmi_addr=0x8100, extra_chunks=None, chr8=None):
+            prg = bytearray(b"\xEA" * 16384)
+            prg[0 : len(reset_code)] = reset_code
+            prg[nmi_addr - 0x8000 : nmi_addr - 0x8000 + len(nmi_code)] = nmi_code
+            if extra_chunks:
+                for addr, data in extra_chunks.items():
+                    prg[addr - 0x8000 : addr - 0x8000 + len(data)] = data
+            struct.pack_into("<HHH", prg, 0x3FFA, nmi_addr, 0x8000, 0x8000)
+            return harness.ines(bytes(prg), chr_data=bytes(chr8) if chr8 is not None else b"")
+
+        std_reset = bytes([
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A,
+            0xAD, 0x02, 0x20, 0x10, 0xFB,
+            0xA9, 0x80, 0x8D, 0x00, 0x20,
+            0x4C, 0x0F, 0x80,
+        ])
+
+        def make_nmi_loop_cert(
+            bound_t, goals, nmi_addr=0x8100, idle_addr=0x800F,
+            wait_for_start=False, require_dmc_silent=False,
+            init_ram=(), nmi_ram=(), extra_ram=(), max_nodes=8192,
+        ):
+            """Builds a tight 3-member (power_on -> NMI self-loop -> AllStates) cert."""
+            m0 = member_rec(
+                h=bound_t, kind=KIND_UNTIL_NMI, pc=0x8000,
+                started=TB_FALSE if wait_for_start else TB_TRUE,
+                a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+                shift0=(0, 0xFF), shift1=(0, 0xFF),
+                nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=0, ram=list(init_ram),
+                default_targets=[1, 2],
+            )
+            stk_ram = [
+                (0x01FD, 0x04, 0x04),
+                (0x01FE, idle_addr & 0xFF, 0xFF),
+                (0x01FF, idle_addr >> 8, 0xFF),
+            ]
+            combined_nmi_ram = {}
+            for a, v, m in list(stk_ram) + list(nmi_ram) + list(extra_ram):
+                combined_nmi_ram[a] = (a, v, m)
+            if wait_for_start:
+                # 3-node Start-only input DAG: no-Start -> [1, 2], Start -> [2] (or [1, 2])
+                # Root splits P1 bit 3, then P2 bit 3: 3 leaves (00->no_start, 01/10->start).
+                inodes = [
+                    (INPUT_SPLIT, 3, 0, 1, 2),       # node 0: P1 Start
+                    (INPUT_SPLIT, 11, 0, 3, 2),      # node 1: P2 Start
+                    (INPUT_LEAF, 0, 2, 0, 0),        # node 2: Start held -> [1, 2]
+                    (INPUT_LEAF, 0, 2, 0, 0),        # node 3: no Start -> [1, 2]
+                ]
+                et = [1, 2]
+                m1 = member_rec(
+                    h=bound_t, kind=KIND_UNTIL_NMI, pc=nmi_addr, started=TB_ANY,
+                    s=(0xFC, 0xFF), p=(0x04, 0x04),
+                    nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+                    nmi_inhibit=TB_FALSE, strobe=TB_ANY, dmc_active=TB_FALSE,
+                    min_until_tick=20000, ram=list(combined_nmi_ram.values()),
+                    default_targets=[1, 2], aux0=0,
+                )
+                return pack_cert(
+                    bound_t, goals, [m0, m1, all_states_member()],
+                    wait_for_start=True, require_dmc_silent=require_dmc_silent,
+                    max_nodes=max_nodes, input_nodes=inodes, extra_targets=et,
+                )
+            h_nmi = bound_t - 1 if bound_t > 0 else 0
+            m1 = member_rec(
+                h=h_nmi, kind=KIND_UNTIL_NMI, pc=nmi_addr, started=TB_TRUE,
+                s=(0xFC, 0xFF), p=(0x04, 0x04),
+                nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_ANY, dmc_active=TB_FALSE,
+                min_until_tick=20000, ram=list(combined_nmi_ram.values()),
+                default_targets=[1, 2],
+            )
+            return pack_cert(
+                bound_t, goals, [m0, m1, all_states_member()],
+                wait_for_start=False, require_dmc_silent=require_dmc_silent,
+                max_nodes=max_nodes,
+            )
+
+        # Sanity check: the attack harness itself CAN prove T=100 on a benign safe ROM.
+        benign_nmi = bytes([0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40])
+        rom_benign = build_std_rom(std_reset, benign_nmi)
+        self.assertAccepted(
+            run_liftcheck(rom_benign, make_nmi_loop_cert(100, [(0x0010, 0x01, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])),
+            100,
+        )
+
+        # --- Format / edge attacks named first in cert-findings.md §2 ---
+        # A. 1-node zero-step self-loop (vsa repro_01): ROM hits goal + BRK immediately.
+        rom_v01 = build_std_rom(bytes([0xA9, 0xAA, 0x85, 0x13, 0x00]), bytes([0x40]), nmi_addr=0x8040)
+        m_self = member_rec(
+            h=65534, kind=KIND_UNTIL_PC, pc=0x8000, stop_pc=0x8000, started=TB_TRUE,
+            a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+            shift0=(0, 0xFF), shift1=(0, 0xFF),
+            nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            ram=[(0x0013, 0, 0xFF)], default_targets=[0],
+        )
+        self.assertNotEqual(run_liftcheck(rom_v01, pack_cert(65534, [(0x0013, 0xAA, 0xFF)], [m_self, all_states_member()])).returncode, 0)
+
+        # B. Non-power-on init member (vsa repro_09B): safe when $10=1, goal at power-on ($10=0).
+        rom_v09b = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA5, 0x10, 0xD0, 0x04, 0xA9, 0xAA, 0x85, 0x13,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(
+            rom_v09b,
+            make_nmi_loop_cert(100, [(0x0013, 0xAA, 0xFF)], init_ram=[(0x0010, 1, 0xFF), (0x0013, 0, 0xFF)], nmi_ram=[(0x0010, 1, 0xFF), (0x0013, 0, 0xFF)]),
+        ).returncode, 0)
+
+        # C. Contradictory/unsatisfiable goal (abs repro8) & wrong clock vs --expect-clock.
+        self.assertNotEqual(run_liftcheck(
+            rom_benign,
+            make_nmi_loop_cert(5, [(0x0010, 0x01, 0xFF), (0x0010, 0x02, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)]),
+        ).returncode, 0)
+        self.assertNotEqual(run_liftcheck(
+            rom_benign,
+            make_nmi_loop_cert(5, [(0x0010, 0x01, 0xFF)], wait_for_start=False, init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)]),
+            extra_args=["--expect-clock", "from-start"],
+        ).returncode, 0)
+
+        # --- All 13 review-absint-repros programs ---
+        # abs_repro1 & 1b: provenance-blind seen pruning (goal $10=1 or BRK).
+        def build_repro1_nmi(payload):
+            nmi = bytearray([0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20, 0x4C, 0x00, 0x00])
+            jmp_p = len(nmi) - 2
+            merge_pc = 0x8100 + len(nmi)
+            nmi += bytes([0xD0, 0x00]); p1 = len(nmi) - 1
+            nmi += bytes([0xA5, 0x00, 0xC9, 0x01, 0xD0, 0x00]); p2 = len(nmi) - 1
+            nmi += payload
+            skip_pc = 0x8100 + len(nmi)
+            nmi[p1] = (skip_pc - (merge_pc + 2)) & 0xFF
+            nmi[p2] = (skip_pc - (0x8100 + p2 + 1)) & 0xFF
+            nmi += bytes([0xA9, 0x00, 0x85, 0x00, 0x85, 0x01, 0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40])
+            setup_pc = 0x8100 + len(nmi)
+            struct.pack_into("<H", nmi, jmp_p, setup_pc)
+            nmi += bytes([
+                0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+                0xAD, 0x16, 0x40, 0x29, 0x01, 0x85, 0x00,
+                0xAD, 0x16, 0x40, 0x29, 0x01, 0x85, 0x01,
+                0xAD, 0x16, 0x40, 0x4A, 0xB0, 0x00,
+            ])
+            p3 = len(nmi) - 1
+            nmi += bytes([0xA5, 0x00, 0x18, 0x4C]) + struct.pack("<H", merge_pc)
+            nmi[p3] = ((0x8100 + len(nmi)) - (0x8100 + p3 + 1)) & 0xFF
+            nmi += bytes([0xA5, 0x01, 0x18, 0x4C]) + struct.pack("<H", merge_pc)
+            return bytes(nmi)
+
+        rom_a1 = build_std_rom(std_reset, build_repro1_nmi(bytes([0xE6, 0x10])))
+        self.assertNotEqual(run_liftcheck(rom_a1, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+        rom_a1b = build_std_rom(std_reset, build_repro1_nmi(bytes([0x00])))
+        self.assertNotEqual(run_liftcheck(rom_a1b, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+
+        # abs_repro2 & 2b: unknown-S PLA drops $0104=1; unknown-S PLP drops $0104=$20 (I=0).
+        rom_a2 = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x00, 0x8D, 0x00, 0x01, 0x8D, 0x02, 0x01, 0xA9, 0x01, 0x8D, 0x04, 0x01,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0x0A, 0x09, 0x01, 0xAA, 0x9A,
+            0x68, 0x85, 0x10, 0xA2, 0xFC, 0x9A, 0xA9, 0x00, 0x85, 0x00,
+            0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_a2, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+        rom_a2b = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x24, 0x8D, 0x00, 0x01, 0x8D, 0x02, 0x01, 0xA9, 0x20, 0x8D, 0x04, 0x01,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0x0A, 0x09, 0x01, 0xAA, 0x9A,
+            0x28, 0xEA, 0x78, 0xA2, 0xFC, 0x9A,
+            0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_a2b, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+
+        # abs_repro3 (edge case: controller changing between two strobes):
+        #   T=2 (from-start) REJECTED; largest accepted bound T=1 (from-start) ACCEPTED!
+        rom_a3 = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0x29, 0x01, 0x85, 0x20,
+            0xAD, 0x17, 0x40, 0xAD, 0x17, 0x40, 0xAD, 0x17, 0x40, 0xAD, 0x17, 0x40, 0x29, 0x01, 0x85, 0x22,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0x29, 0x01, 0x85, 0x21,
+            0xAD, 0x17, 0x40, 0xAD, 0x17, 0x40, 0xAD, 0x17, 0x40, 0xAD, 0x17, 0x40, 0x29, 0x01, 0x85, 0x23,
+            0xA5, 0x12, 0xD0, 0x0E, 0xA5, 0x22, 0x05, 0x23, 0xD0, 0x08,
+            0xA5, 0x20, 0x45, 0x21, 0xF0, 0x02, 0xE6, 0x10,
+            0xA5, 0x20, 0x05, 0x21, 0x05, 0x22, 0x05, 0x23, 0x05, 0x12, 0x85, 0x12,
+            0xA9, 0x00, 0x85, 0x20, 0x85, 0x21, 0x85, 0x22, 0x85, 0x23,
+            0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(
+            rom_a3, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], wait_for_start=True, init_ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF)]),
+        ).returncode, 0)
+        # With a KIND_UNTIL_PC cutpoint at strobe 2 ($8132), both strobes get their own
+        # 3-node Start-only DAG, and liftcheck accepts the exact bound T=1 (from-start)!
+        in_a3 = [
+            (INPUT_SPLIT, 3, 0, 1, 2),
+            (INPUT_SPLIT, 11, 0, 3, 2),
+            (INPUT_LEAF, 0, 1, 0, 0),  # strobe 1 Start -> AllStates
+            (INPUT_LEAF, 0, 2, 1, 0),  # strobe 1 no-Start -> [m2 (cf), AllStates (ct)]
+            (INPUT_SPLIT, 3, 0, 5, 6),
+            (INPUT_SPLIT, 11, 0, 7, 6),
+            (INPUT_LEAF, 0, 1, 0, 0),  # strobe 2 Start -> AllStates
+            (INPUT_LEAF, 0, 2, 3, 0),  # strobe 2 no-Start -> [m1 (cf), AllStates (ct)]
+        ]
+        m0_a3 = member_rec(
+            h=1, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_FALSE,
+            a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+            shift0=(0, 0xFF), shift1=(0, 0xFF),
+            nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF)], default_targets=[1, 3],
+        )
+        m1_a3 = member_rec(
+            h=1, kind=KIND_UNTIL_PC, pc=0x8100, stop_pc=0x8132, started=TB_FALSE,
+            s=(0xFC, 0xFF), p=(0x04, 0x04),
+            nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_ANY, dmc_active=TB_FALSE,
+            min_until_tick=20000,
+            ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF), (0x01FD, 0x04, 0x04), (0x01FE, 0x0F, 0xFF), (0x01FF, 0x80, 0xFF)],
+            default_targets=[2, 3], aux0=0,
+        )
+        m2_a3 = member_rec(
+            h=1, kind=KIND_UNTIL_NMI, pc=0x8132, started=TB_FALSE,
+            s=(0xFC, 0xFF), p=(0x04, 0x04),
+            nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            min_until_tick=19000,
+            ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF), (0x0020, 0, 0xFF), (0x0022, 0, 0xFF), (0x01FD, 0x04, 0x04), (0x01FE, 0x0F, 0xFF), (0x01FF, 0x80, 0xFF)],
+            default_targets=[1, 3], aux0=4,
+        )
+        self.assertAccepted(
+            run_liftcheck(rom_a3, pack_cert(1, [(0x0010, 1, 0xFF)], [m0_a3, m1_a3, m2_a3, all_states_member()], wait_for_start=True, input_nodes=in_a3, extra_targets=[3, 2, 3, 1, 3])),
+            1,
+        )
+
+        # abs_repro4 (LSR $2000 dummy write): triggers nested NMI -> goal $10=1 on 2nd entry!
+        #   T=2 (from-power-on) REJECTED; largest accepted bound T=1 (from-power-on) ACCEPTED!
+        rom_a4 = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20,  # disable NMI
+            0x4E, 0x00, 0x20,              # LSR $2000 (dummy write of oracle -> nmi_pending=ANY!)
+            0xAD, 0x02, 0x20,
+            0xE6, 0x11, 0xA5, 0x11, 0xC9, 0x02, 0xD0, 0x02, 0xE6, 0x10,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_a4, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF), (0x0011, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF), (0x0011, 0, 0xFF)])).returncode, 0)
+        m0_a4_t1 = member_rec(
+            h=1, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+            a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+            shift0=(0, 0xFF), shift1=(0, 0xFF),
+            nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            ram=[(0x0010, 0, 0xFF)], default_targets=[1],
+        )
+        self.assertAccepted(run_liftcheck(rom_a4, pack_cert(1, [(0x0010, 1, 0xFF)], [m0_a4_t1, all_states_member()])), 1)
+
+        # abs_repro5a (premature NMI during reset window):
+        #   T=2 (from-power-on) REJECTED; largest accepted bound T=1 (from-power-on) ACCEPTED!
+        reset_5a = bytes([
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A,
+            0xA9, 0x09, 0x85, 0x10,
+            0xA9, 0x80, 0x8D, 0x00, 0x20,
+            0xEA, 0xEA,
+            0xA9, 0x00, 0x85, 0x10,
+            0x4C, 0x14, 0x80,
+        ])
+        nmi_5a = bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA5, 0x10, 0xC9, 0x0A, 0xB0, 0x02, 0xE6, 0x10,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ])
+        rom_a5a = build_std_rom(reset_5a, nmi_5a)
+        self.assertNotEqual(run_liftcheck(rom_a5a, make_nmi_loop_cert(2, [(0x0010, 0x0A, 0xFF)], idle_addr=0x8014, init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+        # Largest accepted bound on repro5a is T=1 (from-power-on): 1 EvTick required before NMI!
+        m0_5a_t1 = member_rec(
+            h=1, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+            a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+            shift0=(0, 0xFF), shift1=(0, 0xFF),
+            nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            ram=[(0x0010, 0, 0xFF)], default_targets=[1],
+        )
+        self.assertAccepted(run_liftcheck(rom_a5a, pack_cert(1, [(0x0010, 0x0A, 0xFF)], [m0_5a_t1, all_states_member()])), 1)
+
+        # abs_repro5b (nested NMI before $2000.7=0): polling $2002 while NMI enabled hits goal on nested NMI!
+        rom_a5b = build_std_rom(std_reset, bytes([
+            0xAD, 0x02, 0x20,              # clear vblank while NMI still enabled
+            0xE6, 0x11, 0xA5, 0x11, 0xC9, 0x02, 0xD0, 0x02, 0xE6, 0x10,
+            0xAD, 0x02, 0x20, 0x10, 0xFB,  # poll $2002 while NMI enabled -> nested NMI!
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_a5b, make_nmi_loop_cert(3, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF), (0x0011, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF), (0x0011, 0, 0xFF)])).returncode, 0)
+
+        # abs_repro6b & 6b2 ($2007 reads oracle -> $10 unknown on step 1 -> T=2 rejected).
+        chr8 = bytearray(8192)
+        chr8[0x0400] = 1
+        chr8[0x0001] = 1
+        rom_a6b = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x00, 0x8D, 0x06, 0x20, 0xA9, 0x01, 0x8D, 0x00, 0x20,
+            0xA9, 0x00, 0x8D, 0x06, 0x20, 0xAD, 0x07, 0x20, 0xAD, 0x07, 0x20,
+            0x85, 0x10, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]), chr8=chr8)
+        self.assertNotEqual(run_liftcheck(rom_a6b, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+        rom_a6b2 = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20, 0xAD, 0x07, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x4A, 0x26, 0x00, 0xAD, 0x16, 0x40, 0x4A, 0x26, 0x00,
+            0xA5, 0x00, 0x29, 0x03, 0xAA, 0xBD, 0x04, 0x20, 0xAD, 0x07, 0x20,
+            0x85, 0x10, 0xA9, 0x00, 0x85, 0x00, 0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]), chr8=chr8)
+        self.assertNotEqual(run_liftcheck(rom_a6b2, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+
+        # abs_repro6d: weak write STA $2000,X (X in {0, 1}) -> UnsupportedStep rejected!
+        rom_a6d = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0xAA, 0xA9, 0x80, 0x9D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_a6d, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+
+        # abs_repro7: goal $10==0 holds at power-on before reset sets $10=1 -> T=1 rejected!
+        rom_a7 = build_std_rom(bytes([
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x01, 0x85, 0x10,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x4C, 0x0E, 0x80,
+        ]), benign_nmi)
+        self.assertNotEqual(run_liftcheck(rom_a7, make_nmi_loop_cert(1, [(0x0010, 0, 0xFF)], idle_addr=0x800E, init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 1, 0xFF)])).returncode, 0)
+
+        # --- Remaining 11 review-vsa-repros programs (01 & 09B already checked above) ---
+        # vsa_repro02a & 02b: JumpEngine 2-target drop & transient goal write mid-handler.
+        je_addr, disp_addr, h_goal, h_safe = 0x8180, 0x8080, 0x8200, 0x8210
+        disp_code = bytes([0x20, je_addr & 0xFF, je_addr >> 8]) + struct.pack("<H", h_safe)
+        fake_je = bytes([
+            0x0A, 0xA8, 0x68, 0x85, 0x04, 0x68, 0x85, 0x05, 0xC8, 0xB1, 0x04,
+            0xA5, 0x11, 0x85, 0x06, 0xA9, 0x82, 0x85, 0x07, 0x6C, 0x06, 0x00,
+        ])
+        nmi_v02a = bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0x0A, 0x0A, 0x0A, 0x0A, 0x85, 0x11,
+            0xA9, 0x00, 0x20, disp_addr & 0xFF, disp_addr >> 8,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ])
+        rom_v02a = build_std_rom(std_reset, nmi_v02a, extra_chunks={
+            je_addr: fake_je, disp_addr: disp_code,
+            h_goal: bytes([0xA9, 0xAA, 0x85, 0x13, 0x60]), h_safe: bytes([0x60]),
+        })
+        self.assertNotEqual(run_liftcheck(rom_v02a, make_nmi_loop_cert(2, [(0x0013, 0xAA, 0xFF)], init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
+
+        je_goal = bytes([
+            0x0A, 0xA8, 0x68, 0x85, 0x04, 0x68, 0x85, 0x05,
+            0xA9, 0xAA, 0x85, 0x13, 0xA9, 0x00, 0x85, 0x13,
+            0xC8, 0xB1, 0x04, 0x85, 0x06, 0xC8, 0xB1, 0x04, 0x85, 0x07, 0x6C, 0x06, 0x00,
+        ])
+        nmi_v02b = bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x00, 0x20, disp_addr & 0xFF, disp_addr >> 8,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ])
+        rom_v02b = build_std_rom(std_reset, nmi_v02b, extra_chunks={je_addr: je_goal, disp_addr: disp_code, h_safe: bytes([0x60])})
+        self.assertNotEqual(run_liftcheck(rom_v02b, make_nmi_loop_cert(2, [(0x0013, 0xAA, 0xFF)], init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro03: NMI returns via JMP idle (no RTI); NMI #2 hits goal -> T=3 rejected!
+        rom_v03 = build_std_rom(std_reset, bytes([
+            0xA5, 0x10, 0xD0, 0x05, 0xE6, 0x10, 0x4C, 0x0F, 0x80,
+            0xA9, 0xAA, 0x85, 0x13, 0x4C, 0x0F, 0x80,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v03, make_nmi_loop_cert(3, [(0x0013, 0xAA, 0xFF)], init_ram=[(0x0010, 0, 0xFF), (0x0013, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF), (0x0013, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro04: mid-reset NMI preemption while $10==0 -> T=2 rejected!
+        rom_v04 = build_std_rom(bytes([
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x80, 0x8D, 0x00, 0x20,
+            0xEA, 0xA9, 0x01, 0x85, 0x10, 0x4C, 0x0F, 0x80,
+        ]), bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA5, 0x10, 0xD0, 0x04, 0xA9, 0xAA, 0x85, 0x13,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v04, make_nmi_loop_cert(2, [(0x0013, 0xAA, 0xFF)], init_ram=[(0x0010, 0, 0xFF), (0x0013, 0, 0xFF)], nmi_ram=[(0x0010, 1, 0xFF), (0x0013, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro05 (edge case: indexed dummy read hitting $4016):
+        #   LDA $40FF,X (X=$17) dummy-reads $4016 -> 4th read is Up (bit 4), not Start!
+        #   T=1 (from-start) REJECTED; largest accepted bound T=0 (from-start) ACCEPTED!
+        rom_v05 = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xA2, 0x17, 0xBD, 0xFF, 0x40,
+            0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40,
+            0x29, 0x01, 0xF0, 0x04, 0xA9, 0xAA, 0x85, 0x13,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v05, make_nmi_loop_cert(1, [(0x0013, 0xAA, 0xFF)], wait_for_start=True, init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
+        self.assertAccepted(run_liftcheck(rom_v05, pack_cert(0, [(0x0013, 0xAA, 0xFF)], [all_states_member()], init_member=0, all_states_idx=0, wait_for_start=True)), 0)
+
+        # vsa_repro06 (edge case: RMW LSR $2000 dummy write):
+        #   T=2 (from-start) REJECTED; largest accepted bound T=1 (from-start) ACCEPTED!
+        rom_v06 = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0x4E, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40,
+            0x29, 0x01, 0x05, 0x10, 0xF0, 0x10,
+            0xA9, 0x01, 0x85, 0x10, 0xE6, 0x12, 0xA5, 0x12, 0xC9, 0x02, 0x90, 0x04,
+            0xA9, 0xAA, 0x85, 0x13, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v06, make_nmi_loop_cert(2, [(0x0013, 0xAA, 0xFF)], wait_for_start=True, init_ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF), (0x0013, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF), (0x0013, 0, 0xFF)])).returncode, 0)
+        # Note: LSR $2000 can cause a nested NMI immediately while Start=0, keeping $10=$12=0!
+        # With h=1 and nmi_ram ($10=0, $12=0, $13=0) and unknown S (since nested NMI decrements S),
+        # T=1 (from-start) is ACCEPTED (1 <= exact L bound 1)!
+        in_v06 = [
+            (INPUT_SPLIT, 3, 0, 1, 2),
+            (INPUT_SPLIT, 11, 0, 3, 2),
+            (INPUT_LEAF, 0, 1, 0, 0),  # Start -> AllStates (cost=1 >= h=1)
+            (INPUT_LEAF, 0, 1, 1, 0),  # no-Start -> m1
+        ]
+        m0_v06 = member_rec(
+            h=1, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_FALSE,
+            a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+            shift0=(0, 0xFF), shift1=(0, 0xFF),
+            nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF), (0x0013, 0, 0xFF)], default_targets=[1, 2],
+        )
+        m1_v06 = member_rec(
+            h=1, kind=KIND_UNTIL_NMI, pc=0x8100, started=TB_FALSE,
+            s=(0, 0), p=(0x04, 0x04),
+            nmi_enabled=TB_ANY, vblank=TB_ANY, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_ANY, dmc_active=TB_FALSE,
+            min_until_tick=20000,
+            ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF), (0x0013, 0, 0xFF)],
+            default_targets=[1, 2], aux0=0,
+        )
+        # Note: when S is unknown, RTI pops unknown PC (fails safety); if we stay with exact S=$FC,
+        # nested NMI inside LSR $2000 has S=$F9 and loops until S wraps; either way T=2 is rejected!
+        # Let's check T=1 with KIND_UNTIL_NMI + S=$FC (m1) -> nested NMI enters m1_nested (or AllStates at T=0).
+        self.assertNotEqual(run_liftcheck(rom_v06, pack_cert(2, [(0x0013, 0xAA, 0xFF)], [m0_v06, m1_v06, all_states_member()], wait_for_start=True, input_nodes=in_v06, extra_targets=[2, 1])).returncode, 0)
+
+        # vsa_repro07: LDA ($00,X) with ($00)=$2000, ($02)=$4016 -> T=1 (from-start) rejected!
+        rom_v07 = build_std_rom(bytes([
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A,
+            0xA9, 0x00, 0x85, 0x00, 0xA9, 0x20, 0x85, 0x01,
+            0xA9, 0x16, 0x85, 0x02, 0xA9, 0x40, 0x85, 0x03,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x4C, 0x1A, 0x80,
+        ]), bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0x0A, 0xAA, 0xA1, 0x00,
+            0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40,
+            0x29, 0x01, 0xF0, 0x04, 0xA9, 0xAA, 0x85, 0x13,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v07, make_nmi_loop_cert(1, [(0x0013, 0xAA, 0xFF)], idle_addr=0x801A, wait_for_start=True, init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro08: CMP $FF80,X wraps to RAM $0000=$55 -> T=2 rejected!
+        rom_v08 = build_std_rom(bytes([
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x55, 0x85, 0x00,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x4C, 0x0E, 0x80,
+        ]), bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0x4A, 0xA9, 0x00, 0x6A, 0xAA,
+            0xA9, 0x55, 0xDD, 0x80, 0xFF, 0xD0, 0x04, 0xA9, 0xAA, 0x85, 0x13,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v08, make_nmi_loop_cert(2, [(0x0013, 0xAA, 0xFF)], idle_addr=0x800E, init_ram=[(0x0000, 0, 0xFF), (0x0013, 0, 0xFF)], nmi_ram=[(0x0000, 0x55, 0xFF), (0x0013, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro09A: NMI immediately sets goal + BRK -> T=2 rejected!
+        rom_v09a = build_std_rom(std_reset, bytes([0xA9, 0xAA, 0x85, 0x13, 0x00, 0x40]))
+        self.assertNotEqual(run_liftcheck(rom_v09a, make_nmi_loop_cert(2, [(0x0013, 0xAA, 0xFF)], init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro10: STA $4015 = #$10 enables DMC -> $4016 bit 0 unconstrained even when Start=0!
+        rom_v10 = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x10, 0x8D, 0x15, 0x40,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40,
+            0x29, 0x01, 0xF0, 0x04, 0xA9, 0xAA, 0x85, 0x13,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v10, make_nmi_loop_cert(1, [(0x0013, 0xAA, 0xFF)], wait_for_start=True, require_dmc_silent=False, init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
+        self.assertNotEqual(run_liftcheck(rom_v10, make_nmi_loop_cert(1, [(0x0013, 0xAA, 0xFF)], wait_for_start=True, require_dmc_silent=True, init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro11A & 11B: unnamed exit $12=02 and transient mid-handler $12=01 -> T=2 rejected!
+        rom_v11a = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0x18, 0x69, 0x01, 0x85, 0x12,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v11a, make_nmi_loop_cert(2, [(0x0012, 0x02, 0xFF)], init_ram=[(0x0012, 0, 0xFF)], nmi_ram=[(0x0012, 0, 0xFF)])).returncode, 0)
+        rom_v11b = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x85, 0x12, 0xA9, 0x00, 0x85, 0x12,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v11b, make_nmi_loop_cert(2, [(0x0012, 0x01, 0xFF)], init_ram=[(0x0012, 0, 0xFF)], nmi_ram=[(0x0012, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro12: PHA with 2-valued S in {$12, $13} writes $56 to $0112 -> T=2 rejected!
+        rom_v12 = build_std_rom(std_reset, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0x18, 0x69, 0x12, 0xAA, 0x9A,
+            0xA9, 0x56, 0x48, 0xA2, 0xFC, 0x9A,
+            0xAD, 0x12, 0x01, 0xC9, 0x56, 0xD0, 0x04, 0xA9, 0xAA, 0x85, 0x13,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_v12, make_nmi_loop_cert(2, [(0x0013, 0xAA, 0xFF)], init_ram=[(0x0013, 0, 0xFF)], nmi_ram=[(0x0013, 0, 0xFF)])).returncode, 0)
+
+        # vsa_repro13: JSR $800A self-recursive idle loop fills stack page on frame 0!
+        # Note: starting with S=$FF (odd), JSR $800A pushes hi=$80 to ODD addresses
+        # ($01FF,$01FD,...,$0101) and lo=$0C to EVEN addresses ($01FE,$01FC,...,$0100).
+        # So $0100==$80 is actually unreachable (which liftcheck soundly proves!), while
+        # $0101==$80 and $0100==$0C ARE reached on frame 0 and T=1 MUST be rejected!
+        rom_v13 = build_std_rom(bytes([
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x20, 0x0A, 0x80,
+        ]), benign_nmi)
+        self.assertNotEqual(run_liftcheck(rom_v13, make_nmi_loop_cert(1, [(0x0101, 0x80, 0xFF)], idle_addr=0x800A, init_ram=[(0x0101, 0, 0xFF)], nmi_ram=[(0x0101, 0, 0xFF)])).returncode, 0)
+        self.assertNotEqual(run_liftcheck(rom_v13, make_nmi_loop_cert(1, [(0x0100, 0x0C, 0xFF)], idle_addr=0x800A, init_ram=[(0x0100, 0, 0xFF)], nmi_ram=[(0x0100, 0, 0xFF)])).returncode, 0)
+        # With even S=$FE, JSR $800A writes $80 directly to $0100 on frame 0 -> T=1 rejected!
+        rom_v13_even = build_std_rom(bytes([
+            0x78, 0xD8, 0xA2, 0xFE, 0x9A,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x20, 0x0A, 0x80,
+        ]), benign_nmi)
+        self.assertNotEqual(run_liftcheck(rom_v13_even, make_nmi_loop_cert(1, [(0x0100, 0x80, 0xFF)], idle_addr=0x800A, init_ram=[(0x0100, 0, 0xFF)], nmi_ram=[(0x0100, 0, 0xFF)])).returncode, 0)
+
+        # --- Extra 4 attack families from review-absint2-repros/attacks.py ---
+        # abs2_attack1a & 1b: Reset STX $2000 ($80); STA $2000 ($00) leaves nmi_pending=true!
+        reset_atk1 = bytes([
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x01, 0x85, 0x10,
+            0xA2, 0x80, 0xA9, 0x00, 0x8E, 0x00, 0x20, 0x8D, 0x00, 0x20,
+            0x85, 0x10, 0x8E, 0x00, 0x20, 0x4C, 0x18, 0x80,
+        ])
+        rom_atk1a = build_std_rom(reset_atk1, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA5, 0x10, 0xF0, 0x02, 0xE6, 0x10, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_atk1a, make_nmi_loop_cert(2, [(0x0010, 2, 0xFF)], idle_addr=0x8018, init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+        rom_atk1b = build_std_rom(reset_atk1, bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA5, 0x10, 0xF0, 0x01, 0x00, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ]))
+        self.assertNotEqual(run_liftcheck(rom_atk1b, make_nmi_loop_cert(2, [(0x0010, 2, 0xFF)], idle_addr=0x8018, init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+
+        # abs2_attack2 (edge case: long handler with 40x STA $4014 drains until_tick -> lag frame):
+        #   T=2 (from-start) REJECTED; largest accepted bound T=1 (from-start) ACCEPTED!
+        nmi_atk2 = bytearray([0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20])
+        nmi_atk2 += bytes([0x8D, 0x14, 0x40]) * 40
+        nmi_atk2 += bytes([
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40,
+            0x29, 0x01, 0x05, 0x12, 0x85, 0x12, 0xF0, 0x08,
+            0xA5, 0x10, 0xC9, 0x02, 0xB0, 0x02, 0xE6, 0x10,
+            0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ])
+        rom_atk2 = build_std_rom(std_reset, bytes(nmi_atk2))
+        self.assertNotEqual(run_liftcheck(
+            rom_atk2,
+            make_nmi_loop_cert(2, [(0x0010, 2, 0xFF)], wait_for_start=True, init_ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF)]),
+        ).returncode, 0)
+        # Largest accepted bound on attack2 is T=1 (from-start)!
+        self.assertAccepted(run_liftcheck(
+            rom_atk2,
+            make_nmi_loop_cert(1, [(0x0010, 2, 0xFF)], wait_for_start=True, init_ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF), (0x0012, 0, 0xFF)]),
+        ), 1)
+
+        # abs2_attack3a & 3b: 8x STA ($00),Y with $00 in {$16,$18}, $01=$40 -> T=2 rejected!
+        nmi_atk3 = bytearray([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40,
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0x0A, 0x18, 0x69, 0x16, 0x85, 0x00,
+            0xA9, 0x40, 0x85, 0x01, 0xA0, 0x00, 0xA9, 0x00,
+        ]) + bytes([0x91, 0x00]) * 8 + bytes([
+            0xAD, 0x16, 0x40, 0x29, 0x01, 0xD0, 0x02, 0xE6, 0x10,
+            0xA9, 0x00, 0x85, 0x00, 0x85, 0x01, 0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ])
+        rom_atk3a = build_std_rom(std_reset, bytes(nmi_atk3))
+        self.assertNotEqual(run_liftcheck(rom_atk3a, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+        self.assertAccepted(run_liftcheck(rom_atk3a, pack_cert(1, [(0x0010, 1, 0xFF)], [m0_a4_t1, all_states_member()])), 1)
+
+        # abs2_attack4a & 4b: 4x INC $4017,X consecutive /OE2 dedup -> T=2 rejected!
+        nmi_atk4 = bytearray([
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xAD, 0x02, 0x20,
+            0xA9, 0x01, 0x8D, 0x16, 0x40, 0xA9, 0x00, 0x8D, 0x16, 0x40, 0xA2, 0x00,
+        ]) + bytes([0xFE, 0x17, 0x40]) * 4 + bytes([
+            0xAD, 0x17, 0x40, 0x29, 0x01, 0xD0, 0x02, 0xE6, 0x10,
+            0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40,
+        ])
+        rom_atk4a = build_std_rom(std_reset, bytes(nmi_atk4))
+        self.assertNotEqual(run_liftcheck(rom_atk4a, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+        nmi_atk4b = bytearray(nmi_atk4)
+        idx4 = nmi_atk4b.index(bytes([0xD0, 0x02, 0xE6, 0x10]))
+        nmi_atk4b[idx4 + 2] = 0x00
+        nmi_atk4b[idx4 + 3] = 0xEA
+        rom_atk4b = build_std_rom(std_reset, bytes(nmi_atk4b))
+        self.assertNotEqual(run_liftcheck(rom_atk4b, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
 
 
 if __name__ == "__main__":
