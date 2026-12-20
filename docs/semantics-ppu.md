@@ -453,6 +453,196 @@ is **not** changed here (Dendy line `291` is #27, tracked separately).
     or OAM DMA parity). Also note `test1` toggles `$2001` between `$1E` and `$16`, keeping bit 4
     (sprites) set, so `rendering_active` stays `true` and `mask_delay` is not even involved.
 
+## NTSC specification review (`sem-ppu5`)
+
+Follow-up from the NTSC review (`report-review-ppu.md`, issue #30). Finding **1.1** (slot 7 / 8th
+sprite on a line) was already fixed on `main` (`3dba8949`).
+
+### Step 1: BG/sprite enable gating at `out_pipe` exit (`scanline` pictures)
+
+- **Hypothesis (from finding 1.11):** BG and sprite enable bits (`$2001` bits 3–4) gate pixels
+  where they **leave** `out_pipe`, not where they enter (keeping sprite-0 hit using the live
+  `$2001` bits at sample time, and skipping the gate when `!rendering_active` so backdrop
+  override in `full_palette` is unaffected).
+- **Result:** **Stood.** On the full `tools/builder.sh test` suite (296 tests), **294 / 296**
+  passed and the **only** two failures were `scanline-a1/scanline.nes` and
+  `scanline/scanline.nes` flipping from `fail` to `pass`.
+- **Implemented:** Added `gate_pipe_pixel` in `crates/ppu/src/lib.rt` and
+  `crates/ppu/specs/Ppu.antt` (re-exported in `specs/Lib.antt`), used in `emit_pixel` and
+  `flush_pixel`. Updated `tests/expected/pictures.txt` (both `scanline` lines) and
+  `docs/test-roms.md`.
+- **Approximation noted:** With a 5-bit `out_pipe`, a BG pixel that obscured a behind-BG sprite
+  blanks to backdrop `0` rather than exposing the sprite if BG is turned off before it leaves
+  the pipe. Left-column clipping bits (`$2001` bits 1–2) were not moved to pipe exit because no
+  test required it.
+- **Proof check:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu5` ->
+  `proved: every goal of proof/sem-ppu5 at 20a6aa48aeae558f56c975ced02dd3cfbcafd6fe`.
+
+### Step 2: Stray clear lines in `apply_mask_active` (finding 1.5)
+
+- **Finding:** When disabling rendering while `ppudata_read_pending > 0`, `apply_mask_active`
+  zeroed `ppudata_read_cooldown` and `out_pipe` (two video pixels). Nothing in
+  [PPU_registers](https://www.nesdev.org/wiki/PPU_registers) or
+  [PPU_rendering](https://www.nesdev.org/wiki/PPU_rendering) supports this.
+- **Test:** Removed both lines from `crates/ppu/src/lib.rt` and `crates/ppu/specs/Ppu.antt`
+  and ran the full `tools/builder.sh test` suite: **`Ran 296 tests in 357.488s / OK (skipped=4)`**.
+  No test needed them, so they stay removed.
+- **Proof check:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu5` ->
+  `proved: every goal of proof/sem-ppu5 at d1ab3b0735bb09666072d275b91101bebb91795b`.
+
+### Step 3: Power-on flags and `reg_read_status` (finding 1.10 & §5)
+
+- **Wiki confirmation:** [PPU_power_up_state](https://www.nesdev.org/wiki/PPU_power_up_state)
+  documents PPUSTATUS at power-on as undefined (`+0+x xxxx`, often set), and
+  [PPU_frame_timing#VBL_Flag_Timing](https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing)
+  describes reading `$2002` one dot before VBL is set suppressing the upcoming set (it does not
+  mask out a flag that was already `true`).
+- **Implemented:**
+  - Added `pub power_on_vblank: bool` and `pub power_on_sprite_overflow: bool` to `Ppu`
+    (`crates/ppu/src/lib.rt`), with `Ppu::power_on_with_flags(region, vblank, sprite_overflow)`
+    and `Ppu::power_on(region)` delegating with `(false, false)`.
+  - Mirrored in `crates/ppu/specs/Ppu.antt` (`ppu_power_on_flags`, `ppu_power_on`) and
+    exported in `crates/ppu/specs/Lib.antt`.
+  - Carried both flags through `state.rt`, `specs/StateCodec.antt`, `proofs/StateCodec.antt`,
+    and `proofs/Lib.antt` inside `include_full` only (same pattern as `power_on_oam` and
+    `power_on_palette`), leaving `encode_key`, `PpuKeyValid`, and `key-injective` unchanged.
+  - Removed `vbl = false;` at `(vblank_start_line, 1)` from `read_status`
+    (`crates/ppu/src/registers.rt`) and `reg_read_status` (`crates/ppu/specs/Registers.antt`).
+    Reading on dot 1 now returns the pre-existing `ppu.vblank`, clears `vblank`, and sets
+    `suppress_vbl` / `suppress_nmi`.
+  - Restated `ReadStatusBits` to `bit_and res 128 ≡ cond ppu.vblank 128 0` (and noted it covers
+    the PPU read instant before `crates/nes`'s M2-fall sprite-flag refresh). Added and proved
+    `PowerOnFlagsSet`.
+  - Added the row to `docs/nondeterminism.md`.
+- **Unowned follow-ups needed:**
+  - `crates/nes/src/lib.rt`: add `power_on_vblank: bool` and `power_on_sprite_overflow: bool`
+    (default `false`) to `PowerOn`, and at line 190 call
+    `Ppu::power_on_with_flags(region, config.power_on_vblank, config.power_on_sprite_overflow)`.
+  - `tools/ppucheck/src/main.rt`: no CLI flag exposes `power_on_with_flags`, so this step is
+    verified formally via `PowerOnFlagsSet` and `ReadStatusBits` rather than a `test_ppu.py`
+    subprocess test.
+  - `docs/savestate-format.md`: note the two new `bool`s after `power_on_palette` in the full
+    PPU savestate section (key format unchanged).
+- **Proof check:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu5` ->
+  `proved: every goal of proof/sem-ppu5 at 044dbd17e709727cec415895f397a2b5d6b3fbd9`.
+
+### Step 4: Reset wiring parameter (finding 1.2)
+
+- **Wiki confirmation:** [PPU_power_up_state](https://www.nesdev.org/wiki/PPU_power_up_state)
+  states that on a front-loading NES-001 *"The PPU comes out of power and reset at the top of
+  the picture"* and *"The VBL flag (PPUSTATUS bit 7) is random at power, and unchanged by
+  reset"*, whereas on the Famicom / NES-101 top-loader reset does not reach the PPU at all.
+- **Implemented (no new field in `Ppu`):**
+  - Added `pub enum ResetWiring { FrontLoader, Ignored }` and `Ppu::reset_for(&mut self, wiring)`
+    in `crates/ppu/src/lib.rt`, mirrored as `ppu_reset_for` in `crates/ppu/specs/Ppu.antt`
+    (exported in `specs/Lib.antt`).
+  - `FrontLoader` calls `self.reset()` and sets `scanline = 0, dot = 0` (keeping `vblank` and
+    `vblanks`). `Ignored` is a no-op.
+  - Legacy `Ppu::reset` is kept unchanged because `crates/nes/src/lib.rt:299` calls it inside
+    `Nes::cycle`, whose `ensures progress` clause requires `dots_to_vblank` not to increase.
+  - Added and proved `ResetForWiring` in `specs/Theorems.antt` / `proofs/Theorems.antt` and
+    updated the comment on `ResetKeepsBeamAndVblank` (plus all other §2 comments in
+    `specs/Theorems.antt`).
+- **Unowned follow-ups needed:**
+  - `crates/nes/src/lib.rt`: add `reset_wiring: ResetWiring` to `PowerOn` / `Nes`, call
+    `self.ppu.reset_for(self.reset_wiring)` at line 299, and relax `Nes::cycle`'s
+    `ensures progress` clause when `input.reset && !self.reset_held` (for `FrontLoader`).
+  - `tools/ppucheck/src/main.rt`: add a `reset_for` command if subprocess testing is desired
+    (currently verified formally by `ResetForWiring`).
+- **Proof check:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu5` ->
+  `proved: every goal of proof/sem-ppu5 at 8db2dad3eb0ae25fdaffbcba33566163ea9576ea`.
+
+### Step 5: Remaining review findings (`1.4`, `1.6`, `1.8`, open differences, and §2 comments)
+
+#### Implemented and tested
+
+- **1.4 External PPU address bus / MMC3 A12 on `$3F00–$3FFF`:**
+  - Confirmed against [PPU_rendering#PPU_address_bus_contents](https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents)
+    (*"During VBlank and when rendering is disabled, the value on the PPU address bus is the
+    current value of the v register"*), [PPU_registers#Reading_palette_RAM](https://www.nesdev.org/wiki/PPU_registers#Reading_palette_RAM),
+    and [MMC3](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics).
+  - Removed the `bus < 0x3F00` guard in `write_addr` and `increment_v_after_data_access`
+    (`registers.rt`, `Registers.antt`), and removed the `addr & 0x2FFF` mask in `read_data`,
+    `apply_mask_active`, `tick_visible`, and `tick_pre_render` (`finish_pending_ppudata_read`),
+    so A12 stays high on `$3F00–$3FFF` while `cart.ppu_read` continues to mirror `$3000–$3FFF`
+    to CIRAM via `addr & 0x0FFF`.
+  - Test: `tests/test_ppu.py::PpuAccuracyTests::test_2006_3f00_clocks_mmc3_a12` (synthetic
+    MMC3 ROM disabling APU frame IRQ, pulling A12 low with `$0000`, then writing `$2006 = $3F00`
+    and confirming the MMC3 IRQ fires).
+- **1.6 Unconditional pre-render dot-0 `OAMADDR >= 8` row-0 copy (non-PAL):**
+  - Confirmed against [PPU_registers#OAMADDR_precautions](https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions)
+    (*"if OAMADDR is not less than eight when rendering starts, the eight bytes starting at
+    `OAMADDR & 0xF8` are copied to the first eight bytes of OAM"*; *"in the 2C03, 2C04, 2C05,
+    and 2C07, OAMADDR works as intended"*) and [Errata#Video](https://www.nesdev.org/wiki/Errata#Video)
+    (2C02C/E/G/H).
+  - Added `sprites::copy_oam_row0` (`spr_copy_oam_row0` in `Sprites.antt`), called in
+    `tick_pre_render` at dot 0 when rendering is enabled, `!t.forced_oam_refresh` (excludes
+    PAL 2C07, whose forced OAM refresh leaves `oam_addr` nonzero at pre-render dot 0), and
+    `oam_addr >= 8`.
+  - Tests: `tests/test_ppu.py::PpuAccuracyTests::test_prerender_dot0_oamaddr_ge_8_copies_row0`
+    (NTSC copies row 2 at `0x10` over row 0) and
+    `tests/test_ppu_regions.py::BorderTests::test_pal_prerender_dot0_does_not_copy_oam_row0`
+    (PAL leaves row 0 unchanged).
+- **1.8 `$2004` reads on pre-render dots `257..=340` and `oam_read_latch` on dots `321..=340`:**
+  - Confirmed against [PPU_rendering#Pre-render_scanline_(-1_or_261)](https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261))
+    and [PPU_sprite_evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation) (*"Cycles
+    321-340+0: Background render pipeline initialization. Read the first byte in secondary OAM"*).
+  - `read_oam_data` (`registers.rt`, `Registers.antt`) now returns `secondary_oam[oam2_addr & 31]`
+    during pre-render dots `257..=340` with rendering enabled (dots `0..=256` remain unchanged
+    because `clear_step`/`eval_step` do not run on the pre-render line). `tick_pre_render`
+    (`lib.rt`, `Ppu.antt`) now refreshes `spr.oam_read_latch` on dots `321..=340`.
+  - Test: `tests/test_ppu.py::PpuAccuracyTests::test_2004_prerender_fetch_and_scanline0_dot0_latch`.
+
+#### Open differences (behaviour unchanged)
+
+- **1.7 `$2007` double-increment and `t`/`v` bus conflict:**
+  When a deferred `$2007` read completes on `dot & 7 == 0`, `bg_bus_read` increments coarse X/Y
+  and `bg_fetch_step` / `tick_visible` also increment X (and Y at dot 256); simultaneous `t -> v`
+  and `v` increments apply sequentially instead of bitwise-ANDing both `t` and `v`; `$2007`
+  writes during rendering do not collide with the rendering bus.
+  ([PPU_scrolling#$2007_reads_and_writes](https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes),
+  [Errata#Video](https://www.nesdev.org/wiki/Errata#Video),
+  [PPU_registers#PPUDATA](https://www.nesdev.org/wiki/PPU_registers#PPUDATA))
+- **1.9 `$2004` write during rendering clears low 2 bits of `oam_addr`:**
+  `reg_write_oam_data` computes `(oam_addr + 4) & 0xFC` instead of preserving `oam_addr & 3`
+  (pinned to `& 0xFC` by `tests/test_ppu.py:394`).
+  ([PPU_registers#OAMDATA](https://www.nesdev.org/wiki/PPU_registers#OAMDATA))
+- **1.11 `MASK_RENDER_DELAY_DOTS = 2` and live `ppu.mask`:**
+  Hardware rendering-toggle delay varies 2–5 dots by revision/alignment (wiki: ~3–4 dots;
+  marked `UNPINNED` in `lib.rt`). BG/sprite enable gating moved to `out_pipe` exit in Step 1,
+  while left-column clipping (`$2001` bits 1–2) and sprite-0 hit still read live `ppu.mask`.
+  ([PPU_registers#Rendering_control](https://www.nesdev.org/wiki/PPU_registers#Rendering_control))
+- **1.12 Odd-frame skip drops RD half of 2nd unused NT fetch at `(0, 0)`:**
+  After jumping `(261, 339) -> (0, 0)`, dot 0 does not execute `bg_bus_read` for the skipped
+  dummy nametable fetch.
+  ([PPU_frame_timing#Even/Odd_Frames](https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames))
+- **1.13 Attribute shift registers shift in `0` and select quadrant at dot 4:**
+  `shift_at_lo`/`shift_at_hi` shift in `0` instead of repeating the 1-bit attribute latches, and
+  `bg_fetch_step` step 4 muxes the attribute quadrant at dot 4 rather than dot 8.
+  ([PPU_rendering#Picture_region](https://www.nesdev.org/wiki/PPU_rendering#Picture_region))
+- **1.14 `bg_unused_nt_fetch` and dot-0 bus address:**
+  Unused NT fetches discard the read byte instead of loading `bg.latch_nt`, and dot 0 does not
+  drive `pt_addr` onto the bus.
+  ([PPU_rendering#Cycle_0](https://www.nesdev.org/wiki/PPU_rendering#Cycle_0))
+- **1.15 Out-of-range sprite row clamp and non-rendering `v_copy_delay`:**
+  `sprite_pattern_addr` clamps out-of-range rows to `0` instead of `(line - y) & 0x0F`, and
+  outside rendering `reg_write_addr` copies `t -> v` immediately instead of after 1–1.5 dots.
+  ([PPU_scrolling#Register_controls](https://www.nesdev.org/wiki/PPU_scrolling#Register_controls))
+
+#### `UNPINNED` constants (§5)
+
+`DEFAULT_LATCH_DECAY_DOTS` (`3_221_590`), `PPUDATA_READ_DELAY_DOTS` (`6`),
+`PPUDATA_READ_COOLDOWN_DOTS` (`6`, newly marked `UNPINNED`), `MASK_RENDER_DELAY_DOTS` (`2`),
+and `V_COPY_DELAY_DOTS` (`3`) in `crates/ppu/src/lib.rt` all carry `UNPINNED` comments.
+
+#### Theorem comments (§2)
+
+Updated comments in `crates/ppu/specs/Theorems.antt` for `NtscFrameNormal`, `NtscFrameSkip`,
+`VblankSetOnlyAt241_1`, `NmiCondition`, `VblankRiseOnlyAtTick241_1`, `RegWriteNmiRiseOnlyCtrl`,
+`TickFollowsNextPos`, `NtscVblToVblNormal`, `NtscVblToVblSkip`, `ReadStatusBits`,
+`PpuTickKeepsBoard`/`Read`/`Write`, `PpuNmiSemantics`, `ResetKeepsBeamAndVblank` (with new
+`ResetForWiring`), `WriteWarmupKeepsCtrlAndNmi`, and `NtscPreRenderToVblNormal`/`Skip`.
+
 ## Verification (`sem-ppu3`)
 
 - **`//crates/ppu:ppu` proofs:**

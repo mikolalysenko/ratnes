@@ -8,7 +8,7 @@ from Rattle.ppu.specs.Background use bg_bus_ale, bg_bus_read, bg_fetch_step, bg_
 from Rattle.ppu.specs.Palette use mirror_index, read_color
 from Rattle.ppu.specs.Ppu use
     finish_pending_ppudata_read, keeps_board, ppu_apply_mask_active, ppu_emit_pixel,
-    ppu_flush_pixel, ppu_nmi, ppu_reset, ppu_tick, ppu_tick_idle, ppu_tick_pre_render,
+    ppu_flush_pixel, ppu_nmi, ppu_power_on_flags, ppu_reset, ppu_reset_for, ppu_tick, ppu_tick_idle, ppu_tick_pre_render,
     ppu_tick_step, ppu_tick_visible, ppu_tick_visible_1_256, ppu_tick_visible_d0,
     ppu_tick_visible_else, ppu_tick_visible_rest
 from Rattle.ppu.specs.Registers use
@@ -17,18 +17,18 @@ from Rattle.ppu.specs.Registers use
     reg_write, reg_write_addr, reg_write_data, reg_write_oam_data, reg_write_scroll
 from Rattle.ppu.specs.Sprites use
     spr_apply_counting_reset, spr_apply_oam_corruption, spr_clear_step,
-    spr_corrupt_steps, spr_counting_reset_steps, spr_eval_step, spr_eval_step_full,
+    spr_copy_oam_row0, spr_corrupt_steps, spr_counting_reset_steps, spr_eval_step, spr_eval_step_full,
     spr_eval_step_normal, spr_fetch_step, spr_in_range, spr_inc_oam2_addr, spr_load_slot,
     spr_sample_pixel, spr_shift_all, spr_shift_one, spr_shift_steps, sprite_pattern_addr
 from Rattle.ppu.specs.Theorems use
     DendyFrameLength, DendyPreRenderToVbl, DendyVblToVbl, NmiCondition,
     NtscFrameNormal, NtscFrameSkip, NtscPreRenderToVblNormal, NtscPreRenderToVblSkip,
     NtscVblToVblNormal, NtscVblToVblSkip, OpRead, OpTick, OpWrite, PalFrameLength,
-    PalPreRenderToVbl, PalVblToVbl, PpuNmiSemantics, PpuReadKeepsBoard,
+    PalPreRenderToVbl, PalVblToVbl, PowerOnFlagsSet, PpuNmiSemantics, PpuReadKeepsBoard,
     PpuTickKeepsBoard, PpuTickStep, PpuWriteKeepsBoard, ReadStatusBits,
     ReadStatusClears, ReadStatusClearsNmi, RegReadKeepsBeam, RegReadKeepsNmiFalse,
     RegReadKeepsVblankFalse, RegWriteKeepsBeam, RegWriteKeepsVblankFalse,
-    RegWriteNmiRiseOnlyCtrl, ResetKeepsBeamAndVblank, TickFollowsNextPos,
+    RegWriteNmiRiseOnlyCtrl, ResetForWiring, ResetKeepsBeamAndVblank, TickFollowsNextPos,
     TickNmiRiseOnlyAt241_1, TickPreRenderDot1ClearsNmi, VblankRiseOnlyAtTick241_1,
     VblankSetOnlyAt241_1, VblankSuppressedAt241_1, WriteCtrlClearBit7ClearsNmi,
     WriteWarmupKeepsCtrlAndNmi, step_pos
@@ -36,7 +36,7 @@ from Rattle.ppu.specs.Timing use
     advance_dot_ppu, copy_horizontal, copy_vertical, dots_to_vblank, finish_frame_ppu,
     frame_dots, increment_x, increment_y, lines_for, next_pos, region_timing,
     skip_last_dot, vblank_start_line, vblank_start_pos
-from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from Rattle.ppu.types use FrontLoader, Ignored, Ppu, Video, timing-RegionTiming as RegionTiming
 from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ⊤, ◌&&◌, ◌||◌
 from native.Bits use bit_and-bit_or_distrib_right, bit_and-eq-zero, bit_and-le_right, bit_and-two-pow-sub-one, bit_and-zero, bit_and_comm, bit_and_self, bit_or-zero, zero-bit_or
 from native.List use get_or, length, set
@@ -544,9 +544,9 @@ emit-keeps-vbl ppu y x vid =
   let ppu1 = spr_shift_all ppu rendering in
   let m1 : ppu1.vblank ≡ ppu.vblank = shift-all-keeps-vbl 8 0 ppu rendering in
   cond-eq (not rendering) _ _ (λ (r : Ppu × ℕ). r.0.vblank) ppu.vblank m1
-    (let spr = cond rendering (spr_sample_pixel ppu x) (0, 0, false, false) in
-     let bg = bg_sample_pixel ppu1 x in
-     let hit_ok = not (eqb bg.0 0) && not (eqb spr.0 0) && spr.3 && ltb x 255 && (leb 8 x || eqb (bit_and ppu1.mask 6) 6) in
+    (let spr = cond rendering (spr_sample_pixel (record ppu { mask = bit_or ppu.mask 16 }) x) (0, 0, false, false) in
+     let bg = bg_sample_pixel (record ppu1 { mask = bit_or ppu1.mask 8 }) x in
+     let hit_ok = not (eqb (bit_and ppu1.mask 8) 0) && not (eqb (bit_and ppu1.mask 16) 0) && not (eqb bg.0 0) && not (eqb spr.0 0) && spr.3 && ltb x 255 && (leb 8 x || eqb (bit_and ppu1.mask 6) 6) in
      cond-eq hit_ok _ _ (λ (p : Ppu). p.vblank) ppu.vblank m1 m1)
 
 flush-pixel-keeps-vbl :
@@ -664,14 +664,25 @@ tick-pre-render-keeps-vbl ppu dot c hv =
   let m1 : p1.vblank ≡ false =
     cond-eq (eqb dot 338) _ _ (λ (p : Ppu). p.vblank) false m0 m0 in
   cond-eq (not p1.rendering_active) _ _ (λ (r : Ppu × Cart). r.0.vblank) false m1
-    (let r_d0 : (Ppu × Cart) = cond (eqb dot 0 && ltb 0 p1.ppudata_read_pending)
-       (let pend = p1.ppudata_read_pending - 1 in
-        let p_d = record p1 { ppudata_read_pending = pend } in
-        cond (eqb pend 0) (finish_pending_ppudata_read p_d c) (p_d, c))
+    (let r_d0 : (Ppu × Cart) = cond (eqb dot 0)
+       (let t = region_timing p1.region in
+        let p_row = cond (not t.forced_oam_refresh && leb 8 p1.oam_addr)
+          (spr_copy_oam_row0 p1) p1 in
+        cond (ltb 0 p_row.ppudata_read_pending)
+          (let pend = p_row.ppudata_read_pending - 1 in
+           let p_d = record p_row { ppudata_read_pending = pend } in
+           cond (eqb pend 0) (finish_pending_ppudata_read p_d c) (p_d, c))
+          (p_row, c))
        (p1, c) in
      let m2 : r_d0.0.vblank ≡ false =
-       cond-eq (eqb dot 0 && ltb 0 p1.ppudata_read_pending) _ _ (λ (r : Ppu × Cart). r.0.vblank) false
-         (cond-eq (eqb (p1.ppudata_read_pending - 1) 0) _ _ (λ (r : Ppu × Cart). r.0.vblank) false m1 m1) m1 in
+       cond-eq (eqb dot 0) _ _ (λ (r : Ppu × Cart). r.0.vblank) false
+         (let t = region_timing p1.region in
+          let p_row = cond (not t.forced_oam_refresh && leb 8 p1.oam_addr) (spr_copy_oam_row0 p1) p1 in
+          let m_row : p_row.vblank ≡ false =
+            cond-eq (not t.forced_oam_refresh && leb 8 p1.oam_addr) _ _ (λ (p : Ppu). p.vblank) false m1 m1 in
+          cond-eq (ltb 0 p_row.ppudata_read_pending) _ _ (λ (r : Ppu × Cart). r.0.vblank) false
+            (cond-eq (eqb (p_row.ppudata_read_pending - 1) 0) _ _ (λ (r : Ppu × Cart). r.0.vblank) false m_row m_row) m_row)
+         m1 in
      let p2 = r_d0.0 in
      let c1 = r_d0.1 in
      cond-eq (leb 1 dot && leb dot 256) _ _ (λ (r : Ppu × Cart). r.0.vblank) false
@@ -690,13 +701,17 @@ tick-pre-render-keeps-vbl ppu dot c hv =
           let m4 : p4.vblank ≡ false = cond-eq (eqb dot 257) _ _ (λ (p : Ppu). p.vblank) false mf mf in
           cond-eq (leb 280 dot && leb dot 304) _ _ (λ (p : Ppu). p.vblank) false m4 m4)
          (cond-eq (leb 321 dot && leb dot 336) _ _ (λ (r : Ppu × Cart). r.0.vblank) false
-           (bg-fetch-keeps-vbl (bg_shift p2) dot c1 ∙ m2)
+           (let f = bg_fetch_step (bg_shift p2) dot c1 in
+            let latched = get_or f.0.spr.secondary_oam (bit_and f.0.spr.oam2_addr 31) 0 in
+            bg-fetch-keeps-vbl (bg_shift p2) dot c1 ∙ m2)
            (cond-eq (leb 337 dot && leb dot 340) _ _ (λ (r : Ppu × Cart). r.0.vblank) false
              (let f = bg_unused_nt_fetch p2 dot c1 in
-              let mf : f.0.vblank ≡ false = bg-unused-keeps-vbl p2 dot c1 ∙ m2 in
+              let latched = get_or f.0.spr.secondary_oam (bit_and f.0.spr.oam2_addr 31) 0 in
+              let p2l = record f.0 { spr = record f.0.spr { oam_read_latch = latched } } in
+              let mf : p2l.vblank ≡ false = bg-unused-keeps-vbl p2 dot c1 ∙ m2 in
               cond-eq (eqb dot 339) _ _ (λ (p : Ppu). p.vblank) false mf
-                (cond-eq (eqb dot 340 && f.0.spr.counting_reset_pending) _ _ (λ (p : Ppu). p.vblank) false
-                  (counting-reset-keeps-vbl 8 0 f.0 ∙ mf) mf))
+                (cond-eq (eqb dot 340 && p2l.spr.counting_reset_pending) _ _ (λ (p : Ppu). p.vblank) false
+                  (counting-reset-keeps-vbl 8 0 p2l ∙ mf) mf))
              m2))))
 
 rt-vis-lt-vbl : (r : Region) → (region_timing r).visible_lines < (region_timing r).vblank_start_line
@@ -1000,18 +1015,17 @@ reg-refresh-latch-core ppu val mask =
 reg-inc-v-core :
   (ppu : Ppu) (c : Cart) → CoreFields ppu (reg_inc_v_after_data ppu c).0
 reg-inc-v-core ppu c =
-  let step = cond (not (eqb (bit_and ppu.ctrl 4) 0)) 32 1 in
-  let v1 = bit_and ((ppu.v + step) % 65536) 32767 in
-  let bus = bit_and v1 16383 in
   cond-p (in_render_line ppu && ppu.rendering_active) _ _ (λ (r : Ppu × Cart). CoreFields ppu r.0)
     (core-refl ppu)
-    (cond-p (ltb bus 16128) _ _ (λ (r : Ppu × Cart). CoreFields ppu r.0) (core-refl ppu) (core-refl ppu))
+    (core-refl ppu)
 
 reg-read-oam-core :
   (ppu : Ppu) → CoreFields ppu (reg_read_oam_data ppu).0
 reg-read-oam-core ppu =
   let t = region_timing ppu.region in
-  let in_vis_rend = ltb ppu.scanline t.visible_lines && ppu.rendering_active in
+  let in_vis = ltb ppu.scanline t.visible_lines in
+  let in_pre_fetch = eqb ppu.scanline t.pre_render_line && leb 257 ppu.dot && leb ppu.dot 340 in
+  let in_vis_rend = (in_vis || in_pre_fetch) && ppu.rendering_active in
   let oam_byte =
     let raw = get_or ppu.oam ppu.oam_addr 0 in
     cond (eqb (bit_and ppu.oam_addr 3) 2) (bit_and raw 227) raw in
@@ -1043,9 +1057,8 @@ reg-read-data-core ppu c =
         let ret = bit_or (bit_and ppu.io_latch 192) color in
         cond rendering
           (record ppu { ppudata_read_pending = 6 }, c, ret, 63)
-          (let fa = bit_and addr 12287 in
-           let val = cart_ppu_read_val c fa ppu.ciram in
-           let c1 = cart_ppu_addr c (bit_and fa 16383) in
+          (let val = cart_ppu_read_val c addr ppu.ciram in
+           let c1 = cart_ppu_addr c (bit_and addr 16383) in
            (record ppu { read_buffer = val; bus_data = val }, c1, ret, 63)))
        (let prev = ppu.read_buffer in
         cond rendering
@@ -1108,10 +1121,9 @@ reg-write-addr-core ppu byte c =
   cond-p ppu.warming_up _ _ (λ (r : Ppu × Cart). CoreFields ppu r.0) (core-refl ppu)
     (cond-p (not ppu.w) _ _ (λ (r : Ppu × Cart). CoreFields ppu r.0) (core-refl ppu)
       (let t1 = bit_or (bit_and ppu.t 65280) byte in
-       let bus = bit_and t1 16383 in
        cond-p (in_render_line ppu && ppu.rendering_active) _ _ (λ (r : Ppu × Cart). CoreFields ppu r.0)
          (core-refl ppu)
-         (cond-p (ltb bus 16128) _ _ (λ (r : Ppu × Cart). CoreFields ppu r.0) (core-refl ppu) (core-refl ppu))))
+         (core-refl ppu)))
 
 reg-write-data-core :
   (ppu : Ppu) (byte : ℕ) (c : Cart) → CoreFields ppu (reg_write_data ppu byte c).0
@@ -1501,9 +1513,9 @@ emit-core ppu y x vid =
   let ppu1 = spr_shift_all ppu rendering in
   let h1 : CoreFields ppu ppu1 = spr-shift-steps-core 8 0 ppu rendering in
   cond-p (not rendering) _ _ (λ (r : Ppu × ℕ). CoreFields ppu r.0) h1
-    (let spr = cond rendering (spr_sample_pixel ppu x) (0, 0, false, false) in
-     let bg = bg_sample_pixel ppu1 x in
-     let hit_ok = not (eqb bg.0 0) && not (eqb spr.0 0) && spr.3 && ltb x 255 && (leb 8 x || eqb (bit_and ppu1.mask 6) 6) in
+    (let spr = cond rendering (spr_sample_pixel (record ppu { mask = bit_or ppu.mask 16 }) x) (0, 0, false, false) in
+     let bg = bg_sample_pixel (record ppu1 { mask = bit_or ppu1.mask 8 }) x in
+     let hit_ok = not (eqb (bit_and ppu1.mask 8) 0) && not (eqb (bit_and ppu1.mask 16) 0) && not (eqb bg.0 0) && not (eqb spr.0 0) && spr.3 && ltb x 255 && (leb 8 x || eqb (bit_and ppu1.mask 6) 6) in
      cond-p hit_ok _ _ (CoreFields ppu) h1 h1)
 
 tick-visible-d0-core : (ppu : Ppu) (dot : ℕ) (c : Cart) → CoreFields ppu (ppu_tick_visible_d0 ppu dot c).0
@@ -1701,14 +1713,25 @@ tick-pre-render-eq ppu dot c =
            h0.6 ∙ sym (ap (λ b. cond b (not (eqb (bit_and ppu.mask 24) 0)) ppu.odd_skip_latched) e338),
            h0.7, h0.8, h0.9, h0.10)) in
   cond-p (not p1.rendering_active) _ _ (λ (q : Ppu × Cart). PreRenderEq ppu dot q.0) h1
-    (let r_d0 : (Ppu × Cart) = cond (eqb dot 0 && ltb 0 p1.ppudata_read_pending)
-       (let pend = p1.ppudata_read_pending - 1 in
-        let p_d = record p1 { ppudata_read_pending = pend } in
-        cond (eqb pend 0) (finish_pending_ppudata_read p_d c) (p_d, c))
+    (let r_d0 : (Ppu × Cart) = cond (eqb dot 0)
+       (let t = region_timing p1.region in
+        let p_row = cond (not t.forced_oam_refresh && leb 8 p1.oam_addr)
+          (spr_copy_oam_row0 p1) p1 in
+        cond (ltb 0 p_row.ppudata_read_pending)
+          (let pend = p_row.ppudata_read_pending - 1 in
+           let p_d = record p_row { ppudata_read_pending = pend } in
+           cond (eqb pend 0) (finish_pending_ppudata_read p_d c) (p_d, c))
+          (p_row, c))
        (p1, c) in
      let h2 : PreRenderEq ppu dot r_d0.0 =
-       cond-p (eqb dot 0 && ltb 0 p1.ppudata_read_pending) _ _ (λ (q : Ppu × Cart). PreRenderEq ppu dot q.0)
-         (cond-p (eqb (p1.ppudata_read_pending - 1) 0) _ _ (λ (q : Ppu × Cart). PreRenderEq ppu dot q.0) h1 h1) h1 in
+       cond-p (eqb dot 0) _ _ (λ (q : Ppu × Cart). PreRenderEq ppu dot q.0)
+         (let t = region_timing p1.region in
+          let p_row = cond (not t.forced_oam_refresh && leb 8 p1.oam_addr) (spr_copy_oam_row0 p1) p1 in
+          let h_row : PreRenderEq ppu dot p_row =
+            cond-p (not t.forced_oam_refresh && leb 8 p1.oam_addr) _ _ (PreRenderEq ppu dot) h1 h1 in
+          cond-p (ltb 0 p_row.ppudata_read_pending) _ _ (λ (q : Ppu × Cart). PreRenderEq ppu dot q.0)
+            (cond-p (eqb (p_row.ppudata_read_pending - 1) 0) _ _ (λ (q : Ppu × Cart). PreRenderEq ppu dot q.0) h_row h_row) h_row)
+         h1 in
      let p2 = r_d0.0 in
      let c1 = r_d0.1 in
      cond-p (leb 1 dot && leb dot 256) _ _ (λ (q : Ppu × Cart). PreRenderEq ppu dot q.0)
@@ -1730,10 +1753,12 @@ tick-pre-render-eq ppu dot c =
            (pre-render-trans h2 (bg-fetch-core (bg_shift p2) dot c1))
            (cond-p (leb 337 dot && leb dot 340) _ _ (λ (q : Ppu × Cart). PreRenderEq ppu dot q.0)
              (let f = bg_unused_nt_fetch p2 dot c1 in
-              let hf : PreRenderEq ppu dot f.0 = pre-render-trans h2 (bg-unused-core p2 dot c1) in
+              let latched = get_or f.0.spr.secondary_oam (bit_and f.0.spr.oam2_addr 31) 0 in
+              let p2l = record f.0 { spr = record f.0.spr { oam_read_latch = latched } } in
+              let hf : PreRenderEq ppu dot p2l = pre-render-trans h2 (bg-unused-core p2 dot c1) in
               cond-p (eqb dot 339) _ _ (PreRenderEq ppu dot) hf
-                (cond-p (eqb dot 340 && f.0.spr.counting_reset_pending) _ _ (PreRenderEq ppu dot)
-                  (pre-render-trans hf (spr-counting-reset-steps-core 8 0 f.0)) hf))
+                (cond-p (eqb dot 340 && p2l.spr.counting_reset_pending) _ _ (PreRenderEq ppu dot)
+                  (pre-render-trans hf (spr-counting-reset-steps-core 8 0 p2l)) hf))
              h2))))
 
 -- Shared helper for `ppu_tick`: steps `p0d -> p0 -> p1 -> p2 -> p3` preserve CoreFields.
@@ -2335,6 +2360,9 @@ read-status-bits ppu =
   let ppu1 = cond at_dot1
     (record ppu { suppress_vbl = true; suppress_nmi = true })
     (cond at_dot23 (record ppu { suppress_nmi = true }) ppu) in
+  let h_vb : ppu1.vblank ≡ ppu.vblank =
+    cond-eq at_dot1 _ _ (λ (p : Ppu). p.vblank) ppu.vblank refl
+      (cond-eq at_dot23 _ _ (λ (p : Ppu). p.vblank) ppu.vblank refl refl) in
   let h_io : ppu1.io_latch ≡ ppu.io_latch =
     cond-eq at_dot1 _ _ (λ (p : Ppu). p.io_latch) ppu.io_latch refl
       (cond-eq at_dot23 _ _ (λ (p : Ppu). p.io_latch) ppu.io_latch refl refl) in
@@ -2344,24 +2372,33 @@ read-status-bits ppu =
   let h_so : ppu1.sprite_overflow ≡ ppu.sprite_overflow =
     cond-eq at_dot1 _ _ (λ (p : Ppu). p.sprite_overflow) ppu.sprite_overflow refl
       (cond-eq at_dot23 _ _ (λ (p : Ppu). p.sprite_overflow) ppu.sprite_overflow refl refl) in
-  let vbl_bit = cond at_dot1 false ppu.vblank in
   let lo = bit_and ppu.io_latch 31 in
-  let s1 = cond vbl_bit (bit_or lo 128) lo in
+  let s1 = cond ppu.vblank (bit_or lo 128) lo in
   let s2 = cond ppu.sprite0_hit (bit_or s1 64) s1 in
   let s3 = cond ppu.sprite_overflow (bit_or s2 32) s2 in
   let e_res : (reg_read_status ppu).1 ≡ s3 =
     let e_s0 : bit_and ppu1.io_latch 31 ≡ lo = ap (λ x. bit_and x 31) h_io in
-    let e_s1 : cond vbl_bit (bit_or (bit_and ppu1.io_latch 31) 128) (bit_and ppu1.io_latch 31) ≡ s1 =
-      ap (λ x. cond vbl_bit (bit_or x 128) x) e_s0 in
-    let e_s2 : cond ppu1.sprite0_hit (bit_or (cond vbl_bit (bit_or (bit_and ppu1.io_latch 31) 128) (bit_and ppu1.io_latch 31)) 64)
-        (cond vbl_bit (bit_or (bit_and ppu1.io_latch 31) 128) (bit_and ppu1.io_latch 31)) ≡ s2 =
+    let e_s1 : cond ppu1.vblank (bit_or (bit_and ppu1.io_latch 31) 128) (bit_and ppu1.io_latch 31) ≡ s1 =
+      λ i. cond (h_vb i) (bit_or (e_s0 i) 128) (e_s0 i) in
+    let e_s2 : cond ppu1.sprite0_hit (bit_or (cond ppu1.vblank (bit_or (bit_and ppu1.io_latch 31) 128) (bit_and ppu1.io_latch 31)) 64)
+        (cond ppu1.vblank (bit_or (bit_and ppu1.io_latch 31) 128) (bit_and ppu1.io_latch 31)) ≡ s2 =
       λ i. cond (h_s0 i) (bit_or (e_s1 i) 64) (e_s1 i) in
     λ i. cond (h_so i) (bit_or (e_s2 i) 32) (e_s2 i) in
-  subst (λ v. (bit_and v 128 ≡ cond vbl_bit 128 0)
+  subst (λ v. (bit_and v 128 ≡ cond ppu.vblank 128 0)
     × (bit_and v 64 ≡ cond ppu.sprite0_hit 64 0)
     × (bit_and v 32 ≡ cond ppu.sprite_overflow 32 0)
     × (bit_and v 31 ≡ lo)) (sym e_res)
-    (status-bits-aux vbl_bit ppu.sprite0_hit ppu.sprite_overflow lo (omega (bit_and-le_right ppu.io_latch 31)))
+    (status-bits-aux ppu.vblank ppu.sprite0_hit ppu.sprite_overflow lo (omega (bit_and-le_right ppu.io_latch 31)))
+
+pub power-on-flags-set : PowerOnFlagsSet
+power-on-flags-set r init_vbl init_ovf =
+  let p = ppu_power_on_flags r init_vbl init_ovf in
+  (refl, refl, refl, refl, (read-status-bits p).0, (read-status-clears p).0)
+
+pub reset-for-wiring : ResetForWiring
+reset-for-wiring =
+  (λ ppu. (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, grind),
+   λ ppu. refl)
 
 -- ============================================================================
 -- 15. Cartridge board invariance (`PpuTickKeepsBoard` / `Read` / `Write`)
@@ -2535,15 +2572,24 @@ tick-pre-render-keeps-board ppu dot c =
   let p1 = cond (eqb dot 338) (record p0 { odd_skip_latched = not (eqb (bit_and p0.mask 24) 0) }) p0 in
   cond-p (not p1.rendering_active) _ _ (λ (q : Ppu × Cart). keeps_board c q.1)
     (keeps-board-refl c)
-    (let r_d0 : (Ppu × Cart) = cond (eqb dot 0 && ltb 0 p1.ppudata_read_pending)
-       (let pend = p1.ppudata_read_pending - 1 in
-        let p_d = record p1 { ppudata_read_pending = pend } in
-        cond (eqb pend 0) (finish_pending_ppudata_read p_d c) (p_d, c))
+    (let r_d0 : (Ppu × Cart) = cond (eqb dot 0)
+       (let t = region_timing p1.region in
+        let p_row = cond (not t.forced_oam_refresh && leb 8 p1.oam_addr)
+          (spr_copy_oam_row0 p1) p1 in
+        cond (ltb 0 p_row.ppudata_read_pending)
+          (let pend = p_row.ppudata_read_pending - 1 in
+           let p_d = record p_row { ppudata_read_pending = pend } in
+           cond (eqb pend 0) (finish_pending_ppudata_read p_d c) (p_d, c))
+          (p_row, c))
        (p1, c) in
      let h0 : keeps_board c r_d0.1 =
-       cond-p (eqb dot 0 && ltb 0 p1.ppudata_read_pending) _ _ (λ (q : Ppu × Cart). keeps_board c q.1)
-         (cond-p (eqb (p1.ppudata_read_pending - 1) 0) _ _ (λ (q : Ppu × Cart). keeps_board c q.1)
-           (cart-ppu-addr-keeps-board c _) (keeps-board-refl c))
+       cond-p (eqb dot 0) _ _ (λ (q : Ppu × Cart). keeps_board c q.1)
+         (let t = region_timing p1.region in
+          let p_row = cond (not t.forced_oam_refresh && leb 8 p1.oam_addr) (spr_copy_oam_row0 p1) p1 in
+          cond-p (ltb 0 p_row.ppudata_read_pending) _ _ (λ (q : Ppu × Cart). keeps_board c q.1)
+            (cond-p (eqb (p_row.ppudata_read_pending - 1) 0) _ _ (λ (q : Ppu × Cart). keeps_board c q.1)
+              (cart-ppu-addr-keeps-board c _) (keeps-board-refl c))
+            (keeps-board-refl c))
          (keeps-board-refl c) in
      cond-p (leb 1 dot && leb dot 256) _ _ (λ (q : Ppu × Cart). keeps_board c q.1)
        (keeps-board-trans c r_d0.1 (bg_fetch_step (bg_shift r_d0.0) dot r_d0.1).1 h0 (bg-fetch-keeps-board (bg_shift r_d0.0) dot r_d0.1))
@@ -2605,8 +2651,7 @@ reg-inc-v-keeps-board ppu c =
   let bus = bit_and v1 16383 in
   cond-p (in_render_line ppu && ppu.rendering_active) _ _ (λ (r : Ppu × Cart). keeps_board c r.1)
     (keeps-board-refl c)
-    (cond-p (ltb bus 16128) _ _ (λ (r : Ppu × Cart). keeps_board c r.1)
-      (cart-ppu-addr-keeps-board c bus) (keeps-board-refl c))
+    (cart-ppu-addr-keeps-board c bus)
 
 reg-read-data-keeps-board : (ppu : Ppu) (c : Cart) → keeps_board c (reg_read_data ppu c).1
 reg-read-data-keeps-board ppu c =
@@ -2620,9 +2665,8 @@ reg-read-data-keeps-board ppu c =
         let ret = bit_or (bit_and ppu.io_latch 192) color in
         cond rendering
           (record ppu { ppudata_read_pending = 6 }, c, ret, 63)
-          (let fa = bit_and addr 12287 in
-           let val = cart_ppu_read_val c fa ppu.ciram in
-           let c1 = cart_ppu_addr c (bit_and fa 16383) in
+          (let val = cart_ppu_read_val c addr ppu.ciram in
+           let c1 = cart_ppu_addr c (bit_and addr 16383) in
            (record ppu { read_buffer = val; bus_data = val }, c1, ret, 63)))
        (let prev = ppu.read_buffer in
         cond rendering
@@ -2653,8 +2697,7 @@ reg-write-addr-keeps-board ppu byte c =
        let bus = bit_and t1 16383 in
        cond-p (in_render_line ppu && ppu.rendering_active) _ _ (λ (r : Ppu × Cart). keeps_board c r.1)
          (keeps-board-refl c)
-         (cond-p (ltb bus 16128) _ _ (λ (r : Ppu × Cart). keeps_board c r.1)
-           (cart-ppu-addr-keeps-board c bus) (keeps-board-refl c))))
+         (cart-ppu-addr-keeps-board c bus)))
 
 reg-write-data-keeps-board : (ppu : Ppu) (byte : ℕ) (c : Cart) → keeps_board c (reg_write_data ppu byte c).1
 reg-write-data-keeps-board ppu byte c =
@@ -3004,9 +3047,8 @@ reg-read-nmi-fields ppu reg c =
                       let ret = bit_or (bit_and ppu.io_latch 192) color in
                       cond rendering
                         (record ppu { ppudata_read_pending = 6 }, c, ret, 63)
-                        (let fa = bit_and addr 12287 in
-                         let val = cart_ppu_read_val c fa ppu.ciram in
-                         let c1 = cart_ppu_addr c (bit_and fa 16383) in
+                        (let val = cart_ppu_read_val c addr ppu.ciram in
+                         let c1 = cart_ppu_addr c (bit_and addr 16383) in
                          (record ppu { read_buffer = val; bus_data = val }, c1, ret, 63)))
                      (let prev = ppu.read_buffer in
                       cond rendering
@@ -3022,8 +3064,7 @@ reg-read-nmi-fields ppu reg c =
                    let hi : inc.0.suppress_vbl ≡ ppu.suppress_vbl =
                      cond-eq (not rendering) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl
                        (cond-eq (in_render_line pair.0 && pair.0.rendering_active) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl
-                         hp (cond-eq (ltb (bit_and (bit_and ((pair.0.v + cond (not (eqb (bit_and pair.0.ctrl 4) 0)) 32 1) % 65536) 32767) 16383) 16128) _ _
-                           (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl hp hp))
+                         hp hp)
                        hp in
                    reg-refresh-latch-keeps-sup-vbl inc.0 pair.2 pair.3 ∙ hi) in
               (ap (λ (q : Ppu). q.ctrl) eq_rd ∙ h.6,
@@ -3077,8 +3118,7 @@ reg-write-body-sup-vbl ppu p1 r byte c h1 =
             (cond-eq (eqb r 6) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl
               (cond-eq p1.warming_up _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl h1
                 (cond-eq (not p1.w) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl h1
-                  (cond-eq (in_render_line p1 && p1.rendering_active) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl h1
-                    (cond-eq (ltb (bit_and (bit_or (bit_and p1.t 65280) byte) 16383) 16128) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl h1 h1))))
+                  (cond-eq (in_render_line p1 && p1.rendering_active) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl h1 h1)))
               (cond-eq (eqb r 7) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl
                 (let addr = bit_and p1.v 16383 in
                  let mid : (Ppu × Cart) = cond (leb 16128 addr)
@@ -3086,9 +3126,7 @@ reg-write-body-sup-vbl ppu p1 r byte c h1 =
                    (record p1 { ciram = cart_ppu_write_ciram c addr byte p1.ciram }, cart_ppu_write_cart c addr byte) in
                  let hm : mid.0.suppress_vbl ≡ ppu.suppress_vbl =
                    cond-eq (leb 16128 addr) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl h1 h1 in
-                 cond-eq (in_render_line mid.0 && mid.0.rendering_active) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl hm
-                   (cond-eq (ltb (bit_and (bit_and ((mid.0.v + cond (not (eqb (bit_and mid.0.ctrl 4) 0)) 32 1) % 65536) 32767) 16383) 16128) _ _
-                     (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl hm hm))
+                 cond-eq (in_render_line mid.0 && mid.0.rendering_active) _ _ (λ (q : Ppu × Cart). q.0.suppress_vbl) ppu.suppress_vbl hm hm)
                 h1))))))
 
 reg-write-nmi-fields :

@@ -44,6 +44,7 @@ pub const PPUDATA_READ_DELAY_DOTS: u8 = 6;
 /// refilling `read_buffer` or incrementing `v`.
 /// https://www.nesdev.org/wiki/PPU_registers#PPUDATA
 /// Pinned by dmc_dma_during_read4/double_2007_read.nes.
+/// UNPINNED: exact cooldown depends on CPU-PPU clock alignment.
 pub const PPUDATA_READ_COOLDOWN_DOTS: u8 = 6;
 
 /// Delay in dots before a PPUMASK ($2001) write to bits 3-4 takes effect on
@@ -78,6 +79,17 @@ impl Video {
     }
 }
 
+/// How the console's `/RST` line is wired to the PPU.
+/// https://www.nesdev.org/wiki/PPU_power_up_state
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResetWiring {
+    /// NES-001 front-loader: reset restarts the PPU at `(0, 0)` and clears
+    /// its registers while preserving `vblank` and `vblanks`.
+    FrontLoader,
+    /// Famicom / NES-101 top-loader: reset does not reach the PPU.
+    Ignored,
+}
+
 /// Every latch of the PPU, and the console's nametable RAM that hangs off it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Ppu {
@@ -103,6 +115,14 @@ pub struct Ppu {
     pub power_on_oam: [u8; 256],
     /// Palette bytes copied into `palette` at `power_on` (default all zero).
     pub power_on_palette: [u8; 32],
+    /// Initial value of the vertical-blank flag (`$2002` bit 7) at `power_on`.
+    /// Undefined on hardware and often set; default `false`.
+    /// https://www.nesdev.org/wiki/PPU_power_up_state
+    pub power_on_vblank: bool,
+    /// Initial value of the sprite-overflow flag (`$2002` bit 5) at `power_on`.
+    /// Undefined on hardware and often set; default `false`.
+    /// https://www.nesdev.org/wiki/PPU_power_up_state
+    pub power_on_sprite_overflow: bool,
     /// Whether $2000/$2001/$2005/$2006 ignore writes until the end of the
     /// first frame after power-on or reset (2C02G behaviour).
     pub warmup_enabled: bool,
@@ -187,6 +207,20 @@ impl Ppu {
         ensures { result.region ≡ region }
         ensures sem { result ≡ specs.ppu_power_on region }
     {
+        Ppu::power_on_with_flags(region, false, false)
+    }
+
+    /// Powers on the PPU with explicit initial values for the undefined
+    /// vertical-blank (`$2002` bit 7) and sprite-overflow (`$2002` bit 5) flags.
+    /// https://www.nesdev.org/wiki/PPU_power_up_state
+    pub fn power_on_with_flags(
+        region: Region,
+        power_on_vblank: bool,
+        power_on_sprite_overflow: bool,
+    ) -> Ppu
+        ensures { result.region ≡ region }
+        ensures sem { result ≡ specs.ppu_power_on_flags region power_on_vblank power_on_sprite_overflow }
+    {
         let power_on_oam = [0u8; 256];
         let power_on_palette = [0u8; 32];
         let warmup_enabled = true;
@@ -202,6 +236,8 @@ impl Ppu {
             latch_decay_dots: DEFAULT_LATCH_DECAY_DOTS,
             power_on_oam,
             power_on_palette,
+            power_on_vblank,
+            power_on_sprite_overflow,
             warmup_enabled,
             ctrl: 0,
             mask: 0,
@@ -223,9 +259,9 @@ impl Ppu {
             oam_corrupt_pending: false,
             io_latch: 0,
             latch_age: [0u64; 8],
-            vblank: false,
+            vblank: power_on_vblank,
             sprite0_hit: false,
-            sprite_overflow: false,
+            sprite_overflow: power_on_sprite_overflow,
             sprite0_hit_pending: false,
             sprite_overflow_pending: false,
             suppress_vbl: false,
@@ -267,6 +303,21 @@ impl Ppu {
         self.sprite_overflow_pending = false;
         self.suppress_vbl = false;
         self.suppress_nmi = false;
+    }
+
+    /// Reset line asserted, parameterized by console reset wiring.
+    /// Reference: https://www.nesdev.org/wiki/PPU_power_up_state
+    pub fn reset_for(&mut self, wiring: ResetWiring)
+        ensures sem { self.new ≡ specs.ppu_reset_for wiring self.old }
+    {
+        match wiring {
+            ResetWiring::FrontLoader => {
+                self.reset();
+                self.scanline = 0;
+                self.dot = 0;
+            }
+            ResetWiring::Ignored => {}
+        }
     }
 
     /// True when either background or sprite rendering is currently active
@@ -366,13 +417,10 @@ impl Ppu {
             }
             if self.ppudata_read_pending > 0 {
                 let addr = self.v & 0x3FFF;
-                let fetch_addr = if addr >= 0x3F00 { addr & 0x2FFF } else { addr };
-                let val = cart.ppu_read(fetch_addr, &self.ciram);
+                let val = cart.ppu_read(addr, &self.ciram);
                 self.read_buffer = val;
                 self.bus_data = val;
                 self.ppudata_read_pending = 0;
-        self.ppudata_read_cooldown = 0;
-        self.out_pipe = [0u8; 2];
                 timing::increment_x(self);
                 timing::increment_y(self);
             }
@@ -424,8 +472,7 @@ impl Ppu {
             self.ppudata_read_pending -= 1;
             if self.ppudata_read_pending == 0 {
                 let addr = self.v & 0x3FFF;
-                let fetch_addr = if addr >= 0x3F00 { addr & 0x2FFF } else { addr };
-                let val = cart.ppu_read(fetch_addr, &self.ciram);
+                let val = cart.ppu_read(addr, &self.ciram);
                 self.read_buffer = val;
                 self.bus_data = val;
                 timing::increment_x(self);
@@ -512,16 +559,23 @@ impl Ppu {
         if !self.rendering_enabled() {
             return;
         }
-        if dot == 0 && self.ppudata_read_pending > 0 {
-            self.ppudata_read_pending -= 1;
-            if self.ppudata_read_pending == 0 {
-                let addr = self.v & 0x3FFF;
-                let fetch_addr = if addr >= 0x3F00 { addr & 0x2FFF } else { addr };
-                let val = cart.ppu_read(fetch_addr, &self.ciram);
-                self.read_buffer = val;
-                self.bus_data = val;
-                timing::increment_x(self);
-                timing::increment_y(self);
+        if dot == 0 {
+            let t = timing::region_timing(self.region);
+            // 2C07 (PAL) does not exhibit the OAMADDR >= 8 row-copy bug.
+            // https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+            if !t.forced_oam_refresh && self.oam_addr >= 8 {
+                sprites::copy_oam_row0(self);
+            }
+            if self.ppudata_read_pending > 0 {
+                self.ppudata_read_pending -= 1;
+                if self.ppudata_read_pending == 0 {
+                    let addr = self.v & 0x3FFF;
+                    let val = cart.ppu_read(addr, &self.ciram);
+                    self.read_buffer = val;
+                    self.bus_data = val;
+                    timing::increment_x(self);
+                    timing::increment_y(self);
+                }
             }
         }
 
@@ -549,8 +603,12 @@ impl Ppu {
         } else if dot >= 321 && dot <= 336 {
             background::shift(self);
             background::fetch_step(self, dot, cart);
+            // https://www.nesdev.org/wiki/PPU_sprite_evaluation
+            self.spr.oam_read_latch = self.spr.secondary_oam[(self.spr.oam2_addr & 0x1F) as usize];
         } else if dot >= 337 && dot <= 340 {
             background::unused_nt_fetch(self, dot, cart);
+            // https://www.nesdev.org/wiki/PPU_sprite_evaluation
+            self.spr.oam_read_latch = self.spr.secondary_oam[(self.spr.oam2_addr & 0x1F) as usize];
             if dot == 339 {
                 self.spr.oam2_overflow = false;
                 self.spr.counting_reset_pending = true;
@@ -567,7 +625,11 @@ impl Ppu {
     {
         let rendering = self.rendering_enabled();
         let (spr_pix, spr_pal, spr_behind, spr_zero) = if rendering {
-            sprites::sample_pixel(self, x)
+            let saved_mask = self.mask;
+            self.mask = saved_mask | 0x10;
+            let s = sprites::sample_pixel(self, x);
+            self.mask = saved_mask;
+            s
         } else {
             (0, 0, false, false)
         };
@@ -578,9 +640,12 @@ impl Ppu {
         let pal_addr = if !rendering {
             palette::backdrop_index(self.v, false)
         } else {
+            let saved_mask = self.mask;
+            self.mask = saved_mask | 0x08;
             let (bg_pix, bg_pal) = background::sample_pixel(self, x);
+            self.mask = saved_mask;
 
-            if bg_pix != 0 && spr_pix != 0 && spr_zero && x < 255 {
+            if (saved_mask & 0x08) != 0 && (saved_mask & 0x10) != 0 && bg_pix != 0 && spr_pix != 0 && spr_zero && x < 255 {
                 let left_ok = x >= 8 || ((self.mask & 0x06) == 0x06);
                 if left_ok {
                     // 1-dot pipeline delay before visibility in $2002, pinned
@@ -606,7 +671,8 @@ impl Ppu {
             let pixel = if is_border_pixel(self.region, y, out_x) {
                 0x000F
             } else {
-                let color = palette::read_color(&self.palette, (delayed & 0x1F) as u16, self.mask);
+                let idx = gate_pipe_pixel(self.rendering_active, delayed, self.mask);
+                let color = palette::read_color(&self.palette, idx, self.mask);
                 palette::pack_pixel(color, self.mask)
             };
             let at = (y as usize) * WIDTH + (out_x as usize);
@@ -624,11 +690,35 @@ impl Ppu {
         let pixel = if is_border_pixel(self.region, y, x) {
             0x000F
         } else {
-            let color = palette::read_color(&self.palette, (delayed & 0x1F) as u16, self.mask);
+            let idx = gate_pipe_pixel(self.rendering_active, delayed, self.mask);
+            let color = palette::read_color(&self.palette, idx, self.mask);
             palette::pack_pixel(color, self.mask)
         };
         let at = (y as usize) * WIDTH + (x as usize);
         video.pixels[at] = pixel;
+    }
+}
+
+/// Gates BG/sprite enable bits (`$2001` bits 3-4) where a pixel leaves `out_pipe`
+/// while rendering is active (leaving backdrop-override entries untouched when
+/// rendering is off). Pinned by `scanline/scanline.nes` and `scanline-a1/scanline.nes`.
+/// Approximation: with a 5-bit `out_pipe`, a BG pixel obscuring a behind-BG sprite
+/// blanks to backdrop 0 rather than exposing the sprite.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+/// https://www.nesdev.org/wiki/PPU_rendering
+fn gate_pipe_pixel(rendering: bool, delayed: u8, mask: u8) -> u16
+    ensures { result < 32 }
+    ensures sem { result ≡ specs.gate_pipe_pixel rendering delayed mask }
+{
+    let d = (delayed & 0x1F) as u16;
+    if !rendering {
+        d
+    } else if (d & 0x10) != 0 && (mask & 0x10) == 0 {
+        0
+    } else if (d & 0x10) == 0 && (d & 0x03) != 0 && (mask & 0x08) == 0 {
+        0
+    } else {
+        d
     }
 }
 
