@@ -342,12 +342,12 @@ fn board_checks(n: &Nes) -> bool {
         let mut b = a.clone();
         ok &= equal(&a, &b);
         match &mut b.cart.board {
-            cart::Board::Nrom => b.cart.prg_ram.push(1),
             cart::Board::Mmc1(c) => c.write_cooldown ^= 1,
             cart::Board::Uxrom(c) => c.bus_conflicts = !c.bus_conflicts,
             cart::Board::Cnrom(c) => c.bank ^= 1,
             cart::Board::Mmc3(c) => c.regs[7] ^= 1,
             cart::Board::Axrom(c) => c.nametable_high = !c.nametable_high,
+            _ => b.cart.prg_ram.push(1),
         }
         ok &= !equal(&a, &b);
     }
