@@ -20,8 +20,13 @@ conventions.
   decoder (`BusTarget`, `decode_external`, `decode_cpu_read`, `decode_cpu_write`), concrete
   helpers for RAM, open bus, cartridge, APU (`$4000-$4013`, `$4015`, `$4017`), controller ports
   (`$4016`/`$4017`), and OAM DMA (`$4014`), `cpu_read_spec` / `cpu_write_spec` parameterized only
-  over `PpuBusHooks`, and the counter-free cycle factoring (`CoreState`, `core_of`,
-  `with_counters`, `same_except_counters`, `cycle_spec`).
+  over `PpuBusHooks`, the counter-free cycle factoring (`CoreState`, `core_of`, `with_counters`,
+  `same_except_counters`, `cycle_spec`), and the RAM frame predicates (`ram_write_frame`,
+  `ram_bus_frame`, `ram_cycle_frame`).
+- [`crates/nes/specs/CpuView.antt`](../crates/nes/specs/CpuView.antt): what `Nes::cycle`
+  passes to `Cpu::clock` (`nrom_prg_byte`, `cpu_read_data_claim`, `bus_access_data_claim`,
+  `cpu_data_view`, `is_ppu_status_read_spec`, `cpu_rdy_view`, `ppu_nmi_view`, `cpu_irq_view`,
+  `cpu_lines_view`).
 - [`crates/nes/specs/Theorems.antt`](../crates/nes/specs/Theorems.antt): statements of all
   console theorems.
 - [`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt): proofs of those
@@ -30,7 +35,9 @@ conventions.
   and decreasing measures for `state-get_u64`, `state-load_console`, `impl-Nes-run_ppu`, and
   `impl-Nes-run_frame`.
 - [`crates/nes/proofs/Lib.antt`](../crates/nes/proofs/Lib.antt): `default_tactic = auto` plus
-  `impl-Nes-run_ppu-loop-self-preserved` and `impl-Nes-read_external-returns-clause-map_ram`.
+  `impl-Nes-run_ppu-loop-self-preserved`, `impl-Nes-read_external-returns-clause-map_ram`,
+  `impl-Nes-cycle-returns-clause-ram_frame`, `impl-Nes-read_cpu-returns-clause-cpu_data`, and
+  `ports-impl-Ports-finish_bus-returns-clause-sem`.
 
 ## Specified and proved on the implementation (`.rt`)
 
@@ -89,19 +96,116 @@ Only `$2000-$3FFF` (the PPU registers) remains parameterized (`PpuBusHooks`):
 
 ### `Nes::cycle` and `Nes::run_frame`
 
-`Nes::cycle` guarantees (with no precondition): `keeps_region`, `keeps_rom`, `master_advances`,
-`cycles_advances`, `wait_step`, and `progress`. After `perform_bus_access` and advancing the
-PPU to `lines_at`, on a `$2002` read (`is_ppu_status_read`) `Nes::cycle` calls
+`Nes::cycle` guarantees (with no precondition): `keeps_region`, `keeps_rom`, `ram_frame`,
+`master_advances`, `cycles_advances`, `reset_held_is`, `wait_step`, and `progress`. After
+`perform_bus_access` and advancing the PPU to `lines_at`, on a `$2002` read
+(`is_ppu_status_read`, proved against `specs.is_ppu_status_read_spec`) `Nes::cycle` calls
 `refresh_status_sprites` to patch bits 6–5 (sprite 0 hit and sprite overflow) of the returned
 data byte, `bus`, `ppu.io_latch` (resetting `latch_age[5..=6]`), and `internal_bus` /
 `dma.oam_latch` with the flags as they stand at `lines_at`. `cpu_read_spec` models the bus
 read itself (at `read_at`) and leaves this late-cycle `$2002` sprite-flag patch to the future
 step-level `cycle` specification. `Nes::run_frame` is total for every `Nes` state and ensures
-`keeps_rom`.
+`keeps_region`, `keeps_rom`, and `next_frame` (`self.new.counters.vblanks ≢ self.old.counters.vblanks`).
+
+## Lifting-theorem facts (issue #25, reduction R1 in [optimality.md](optimality.md))
+
+Five console-side facts are proved for R1 without modifying `crates/ppu`, `crates/apu`,
+`crates/cart`, or `crates/cpu`. Where another crate does not yet export a fact needed by a
+composition, it is stated explicitly as a hypothesis below.
+
+1. **RAM changes only when the CPU writes it.**
+   - Proved directly on `Nes::write` (`ram_write_frame`), `Nes::perform_bus_access`
+     (`ram_bus_frame`), and `Nes::cycle` (`ram_cycle_frame`), with `keeps_ram` on `run_ppu`,
+     `update_dmc_after_apu`, `refresh_status_sprites`, `read_external`, `read_cpu`, and
+     `read_dma_bus`.
+   - On any `Nes::cycle`, either `self.new.ram ≡ self.old.ram`, or there exist `addr < 8192`
+     and `byte < 256` such that `(dma_step old.dma true old.apu.odd_cycle).1 ≡ BusOwner.Cpu`
+     and `self.new.ram ≡ set old.ram (addr % 2048) byte`.
+   - Companion theorems in `Theorems.antt`: `DmaCpuOwnerImpliesWriteCpuOwner` and
+     `RamUnchangedOnDmaCycle` (no OAM read, OAM write, DMC read, or DMA halt cycle ever
+     changes RAM, whatever the cartridge does).
+   - *Hypothesis on `crates/cpu`*: `Cpu::pins` has no determinism `ensures` contract yet, so
+     `Nes::cycle` cannot equate its own `pins.write` with `perform_bus_access`'s second
+     `self.cpu.pins().write` call and instead proves `ram_cycle_frame` existentially over
+     `(addr, byte)` with `is_write = true`.
+
+2. **What the CPU is given (`crates/nes/specs/CpuView.antt`).**
+   - `cpu_read_data_claim` (proved on `Nes::read_cpu` and as `bus_access_data_claim` on
+     `Nes::perform_bus_access`):
+     - `< $2000`: internal 2 KiB RAM byte (`addr % 2048`).
+     - `>= $8000` on `Board::Nrom` (non-empty PRG): `nrom_prg_byte prg addr =
+       get_or prg ((addr - 32768) % length prg) 0` (`Nrom16kMirroring` proves `$C000-$FFFF`
+       mirrors `$8000-$BFFF` for 16 KiB images; `Nrom32kDirect` proves direct indexing for
+       32 KiB images).
+     - `$4016` / `$4017`: `read_joy_val nes port pads`; `JoyReadLatchBits` proves bits 7–5
+       (`0xE0 = 224`) come from `nes.bus` (preserved across `run_ppu` by `keeps_bus`), bits
+       4–1 (`0x1E = 30`) are 0, and bit 0 comes from `ports_read_port` (preserved across
+       `run_ppu` by `keeps_ports`).
+     - Everywhere else (`$2000-$3FFF`, `$4000-$4015`, `$4018-$7FFF`, non-NROM `$8000+`): no
+       claim (`⊤`).
+   - `StatusReadFalseOnCpuViewAddrs` proves `is_ppu_status_read_spec` is `false` on every
+     claimed address, so `refresh_status_sprites` never alters those reads.
+   - `cpu_rdy_view` matches `lines.rdy` in `Nes::cycle` (now computed by `match owner {
+     BusOwner::Cpu => true, _ => false }`).
+   - `ppu_nmi_view` matches `Ppu::nmi()`'s `ensures` formula sampled at `timing.lines_at`.
+   - `cpu_irq_view` combines `apu_irq` (sampled before `apu.clock()`) and `cart_irq`
+     (sampled at `timing.lines_at`; `NromCartIrqFalse` proves it is always `false` on NROM).
+   - *Hypotheses on other crates*: `PpuTickKeepsBoard` (`crates/ppu` exports
+     `cart.new.rom ≡ cart.old.rom` but not `cart.new.board ≡ cart.old.board`); `PpuNmiSemantics`
+     (`crates/ppu` exports `Ppu::nmi`'s formula over `vblank`/`ctrl`/`suppress_nmi` but not how
+     `tick`/`read`/`write`/`reset` update them); `CpuPinsPure` (same reason as Fact 1).
+
+3. **CPU-visible cycle kinds and DMA hold bounds.**
+   - With `input.reset = false`, `Nes::cycle` advances `counters.cycles` by 1 mod `2^64` and
+     sets `reset_held = false`.
+   - `DmaCycleTwoKinds`: every cycle is either CPU-owned (`rdy = true`) or held (`rdy = false`,
+     `owner ≠ Cpu`), and while held RAM is unchanged (by Fact 1).
+   - `DmaNeverHaltsOnWrite`: when `oam_active = false` and `dmc_phase` is not `Dummy` or
+     `Read`, `dma_step` never halts a CPU write cycle.
+   - Hold bounds: OAM DMA takes 513 (PUT) or 514 (GET) cycles when no DMC DMA intervenes
+     (`OamDmaPut513`, `OamDmaGet514`); DMC DMA finishes in 3 cycles for load (`DmcLoadHold3`),
+     4 cycles for reload (`DmcReloadHold4`), and 1 cycle for abort (`DmcAbortHold1`).
+   - Silent DMC (`DmcSilent`): `DmcSilentStepPreserved`, `DmcSilentApuPreserved`, and
+     `DmcSilentWrite4015Preserved` prove that if the DMC starts silent and no write to `$4015`
+     sets bit 4 (`byte & 0x10 == 0`), no DMC DMA ever starts or runs.
+
+4. **One tick per frame and per-region minimum CPU cycles.**
+   - `Nes::run_frame` exits on the first cycle after which `counters.vblanks` changes
+     (`next_frame`).
+   - *Hypothesis on `crates/ppu` (`PpuTickStepHyp`)*: `Ppu::tick` raises `vblanks` by 1 mod
+     `2^64` and moves to `(241, 2)` iff `(scanline, dot) = (241, 1)`, and otherwise leaves
+     `vblanks` unchanged and lowers `dots_to_vblank` by 1 (or by 2 on NTSC odd-frame skip
+     `(261, 339) -> (0, 0)`).
+   - Under `PpuTickStepHyp`, `PpuNoVblankBeforeDots` proves that on PAL and Dendy, `k ≤
+     dots_to_vblank` ticks cannot hit `(241, 1)`.
+   - Exact per-region clock-divider lower bounds on CPU cycles between consecutive `(241, 1)`
+     vblank starts (accounting for post-vblank dots in the previous cycle and NTSC's odd-frame
+     skip):
+     - **NTSC (`NtscMinCyclesPerFrame`)**: **29,780** cycles (`29,779` run `89,337 < 89,338` dots).
+     - **PAL (`PalMinCyclesPerFrame`)**: **33,247** cycles (for every `1 ≤ w ≤ 5`, `33,246` run
+       strictly fewer than `frame_dots Pal - dots_in_cycle Pal w` dots).
+     - **Dendy (`DendyMinCyclesPerFrame`)**: **35,464** cycles (`35,463` run `106,389` dots,
+       reaching `(241, 1)` without yet ticking it).
+
+5. **Power-on parameters other than `ram`.**
+   - `ane_magic` and `lxa_magic` are copied only to `cpu.ane_const` / `cpu.lxa_const`.
+     `MagicConstsIgnoredByCpuRead` and `MagicConstsIgnoredByCpuWrite` prove they never enter
+     `cpu_read_spec` or `cpu_write_spec`'s RAM; in `crates/cpu`, only unofficial opcodes `$8B`
+     and `$AB` read them.
+   - `unexpected_dmc_reload` is copied only to `dma.unexpected_dmc_reload`.
+     `UnexpectedDmcReloadIgnoredWhenSilent` proves that under `DmcSilent` it never affects
+     `dma_note_dmc_output_empty` or `dma_step` (and `update_dmc_after_apu` is a no-op when
+     `dmc_request = None` and `buf_before = false`).
+   - `alignment` sets only `clock.ppu_wait`. `AlignmentIgnoredByRamAndPortsAndNrom` proves it
+     never enters RAM reads, joypad reads, NROM PRG reads, or `cpu_rdy_view`; it can reach RAM
+     only indirectly through oracle reads (`$2000-$3FFF`, PPU NMI timing, or mapper/APU timing).
+   - Nothing found in `crates/nes` contradicts R1's treatment of oracle reads as arbitrary.
+     (The late-cycle `$2002` `refresh_status_sprites` patch is inside the oracle region
+     `$2000-$3FFF`, and `unexpected_dmc_reload` only shifts cycle timing when DMC is active.)
 
 ## Theorems in `crates/nes/specs/Theorems.antt`
 
-All 19 theorems are stated and proved in `crates/nes/proofs/Theorems.antt`:
+All 42 theorems (plus helper definitions `DmcSilent`, `PpuTickStepHyp`, and `iter_ppu`) are stated and proved in `crates/nes/proofs/Theorems.antt`:
 
 ### Clock
 - `NtscSteadyThreeDots`: for `1 ≤ w ≤ 4`, `dots_in_cycle Ntsc w ≡ 3` and `next_wait Ntsc w ≡ w`.

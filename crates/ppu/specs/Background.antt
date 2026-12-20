@@ -1,0 +1,170 @@
+-- Background tile fetch pipeline, PPU bus ALE/RD latches, and 16-bit shifters.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering
+-- - https://www.nesdev.org/wiki/PPU_scrolling
+-- - https://www.nesdev.org/wiki/PPU_pinout
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Timing use increment_x, increment_y
+from Rattle.ppu.types use Ppu, background-BgState as BgState
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, ltb, not, ◌&&◌
+
+-- Power-on state of the background fetch latches and shift registers.
+abbrev pub bg_new : BgState
+bg_new = record {
+  latch_nt = 0;
+  latch_at = 0;
+  latch_lo = 0;
+  latch_hi = 0;
+  shift_pat_lo = 0;
+  shift_pat_hi = 0;
+  shift_at_lo = 0;
+  shift_at_hi = 0;
+}
+
+-- Nametable fetch address for scroll register `v`: `$2000 | (v & $0FFF)`.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+abbrev pub nt_addr : ℕ → ℕ
+nt_addr v = bit_or 8192 (bit_and v 4095)
+
+-- Attribute table fetch address for scroll register `v`:
+-- `$23C0 | (v & $0C00) | ((v >> 4) & $38) | ((v >> 2) & $07)`.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+abbrev pub at_addr : ℕ → ℕ
+at_addr v =
+  bit_or (bit_or (bit_or 9152 (bit_and v 3072)) (bit_and (v / 16) 56)) (bit_and (v / 4) 7)
+
+-- Low bitplane pattern-table fetch address for the latched nametable tile.
+-- Bit 4 of PPUCTRL ($2000) selects pattern table $0000 or $1000.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub pt_addr : Ppu → ℕ
+pt_addr ppu =
+  let table = cond (not (eqb (bit_and ppu.ctrl 16) 0)) 4096 0 in
+  let fine_y = bit_and (ppu.v / 4096) 7 in
+  bit_or (bit_or table ((ppu.bg.latch_nt * 16) % 65536)) fine_y
+
+-- Shifts all four background shift registers left by 1 pixel.
+-- On the 2C02, `shift_pat_hi` shifts in 1 while the other three shift in 0.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub bg_shift : Ppu → Ppu
+bg_shift ppu = record ppu {
+  bg = record ppu.bg {
+    shift_pat_lo = (ppu.bg.shift_pat_lo * 2) % 65536;
+    shift_pat_hi = bit_or ((ppu.bg.shift_pat_hi * 2) % 65536) 1;
+    shift_at_lo = (ppu.bg.shift_at_lo * 2) % 65536;
+    shift_at_hi = (ppu.bg.shift_at_hi * 2) % 65536;
+  };
+}
+
+-- Loads the latched tile bytes into the low 8 bits of the four shifters.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub bg_load_shifters : Ppu → Ppu
+bg_load_shifters ppu =
+  let at_lo = cond (not (eqb (bit_and ppu.bg.latch_at 1) 0)) 255 0 in
+  let at_hi = cond (not (eqb (bit_and ppu.bg.latch_at 2) 0)) 255 0 in
+  record ppu {
+    bg = record ppu.bg {
+      shift_pat_lo = bit_or (bit_and ppu.bg.shift_pat_lo 65280) ppu.bg.latch_lo;
+      shift_pat_hi = bit_or (bit_and ppu.bg.shift_pat_hi 65280) ppu.bg.latch_hi;
+      shift_at_lo = bit_or (bit_and ppu.bg.shift_at_lo 65280) at_lo;
+      shift_at_hi = bit_or (bit_and ppu.bg.shift_at_hi 65280) at_hi;
+    };
+  }
+
+-- Drives a 14-bit address onto the PPU bus and latches A0..A7 into the
+-- external 74LS373 octal latch (ALE dot). When `ppudata_read_pending == 1`,
+-- models the ALE+RD conflict: reads `(a & $3F00) | bus_data`, updates
+-- `addr_latch`/`bus_data`/`read_buffer`, and advances coarse X and Y.
+-- https://www.nesdev.org/wiki/PPU_pinout
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub bg_bus_ale : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_bus_ale ppu addr c =
+  let a = bit_and addr 16383 in
+  cond (eqb ppu.ppudata_read_pending 1)
+    (let conflict_addr = bit_or (bit_and a 16128) ppu.bus_data in
+     let c1 = cart_ppu_addr c conflict_addr in
+     let val = cart_ppu_read_val c1 conflict_addr ppu.ciram in
+     let c2 = cart_ppu_addr c1 (bit_and conflict_addr 16383) in
+     let ppu1 = record ppu {
+       ppudata_read_pending = 0;
+       addr_latch = ppu.bus_data;
+       bus_data = val;
+       read_buffer = val;
+     } in
+     (increment_y (increment_x ppu1), c2))
+    (let pend = cond (ltb 1 ppu.ppudata_read_pending) (ppu.ppudata_read_pending - 1) ppu.ppudata_read_pending in
+     let c1 = cart_ppu_addr c a in
+     (record ppu { ppudata_read_pending = pend; addr_latch = bit_and a 255 }, c1))
+
+-- Reads from the PPU bus using upper bits of `addr` and latched low byte
+-- `addr_latch` (RD dot). When `ppudata_read_pending == 1`, also updates
+-- `read_buffer` and advances coarse X and Y.
+-- https://www.nesdev.org/wiki/PPU_pinout
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub bg_bus_read : Ppu → ℕ → Cart → (Ppu × Cart × ℕ)
+bg_bus_read ppu addr c =
+  let eff_addr = bit_or (bit_and addr 16128) ppu.addr_latch in
+  let val = cart_ppu_read_val c eff_addr ppu.ciram in
+  let c1 = cart_ppu_addr c (bit_and eff_addr 16383) in
+  cond (eqb ppu.ppudata_read_pending 1)
+    (let ppu1 = record ppu { bus_data = val; ppudata_read_pending = 0; read_buffer = val } in
+     (increment_y (increment_x ppu1), c1, val))
+    (let pend = cond (ltb 1 ppu.ppudata_read_pending) (ppu.ppudata_read_pending - 1) ppu.ppudata_read_pending in
+     (record ppu { bus_data = val; ppudata_read_pending = pend }, c1, val))
+
+-- Runs one step of the 8-dot background fetch cycle (dots 1..=256, 321..=336).
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub bg_fetch_step : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_fetch_step ppu dot c =
+  let step = bit_and dot 7 in
+  cond (eqb step 1)
+    (bg_bus_ale ppu (nt_addr ppu.v) c)
+  (cond (eqb step 2)
+    (let r = bg_bus_read ppu (nt_addr ppu.v) c in
+     (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+  (cond (eqb step 3)
+    (bg_bus_ale ppu (at_addr ppu.v) c)
+  (cond (eqb step 4)
+    (let r = bg_bus_read ppu (at_addr ppu.v) c in
+     let sh = bit_or (bit_and (r.0.v / 16) 4) (bit_and r.0.v 2) in
+     let at = bit_and (r.2 / 2 ^ sh) 3 in
+     (record r.0 { bg = record r.0.bg { latch_at = at } }, r.1))
+  (cond (eqb step 5)
+    (bg_bus_ale ppu (pt_addr ppu) c)
+  (cond (eqb step 6)
+    (let r = bg_bus_read ppu (pt_addr ppu) c in
+     (record r.0 { bg = record r.0.bg { latch_lo = r.2 } }, r.1))
+  (cond (eqb step 7)
+    (let a = bit_and ((pt_addr ppu + 8) % 65536) 16383 in
+     bg_bus_ale ppu a c)
+    (let a = bit_and ((pt_addr ppu + 8) % 65536) 16383 in
+     let r = bg_bus_read ppu a c in
+     let ppu1 = record r.0 { bg = record r.0.bg { latch_hi = r.2 } } in
+     (increment_x (bg_load_shifters ppu1), r.1))))))))
+
+-- Runs the two unused nametable fetches at dots 337..=340.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub bg_unused_nt_fetch : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_unused_nt_fetch ppu dot c =
+  let a = nt_addr ppu.v in
+  cond (eqb (bit_and dot 1) 1)
+    (bg_bus_ale ppu a c)
+    (let r = bg_bus_read ppu a c in (r.0, r.1))
+
+-- Samples the current background pixel `(pattern, palette)` using `fine_x`,
+-- respecting PPUMASK bit 3 (show BG) and bit 1 (left-8 BG clipping).
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub bg_sample_pixel : Ppu → ℕ → (ℕ × ℕ)
+bg_sample_pixel ppu x =
+  cond (eqb (bit_and ppu.mask 8) 0)
+    (0, 0)
+    (cond (ltb x 8 && eqb (bit_and ppu.mask 2) 0)
+      (0, 0)
+      (let mux = 15 - bit_and ppu.fine_x 7 in
+       let p0 = bit_and (ppu.bg.shift_pat_lo / 2 ^ mux) 1 in
+       let p1 = bit_and (ppu.bg.shift_pat_hi / 2 ^ mux) 1 in
+       let a0 = bit_and (ppu.bg.shift_at_lo / 2 ^ mux) 1 in
+       let a1 = bit_and (ppu.bg.shift_at_hi / 2 ^ mux) 1 in
+       (bit_or ((p1 * 2) % 256) p0, bit_or ((a1 * 2) % 256) a0)))

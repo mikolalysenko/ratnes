@@ -1,0 +1,152 @@
+-- One selected pair per frame with a monotone inclusive Start clock.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.exact.crate.proofs.Choices use bool-cases
+from Rattle.exact.crate.proofs.TwoPorts use simulate
+from Rattle.exact.specs.Console use Quiet
+from Rattle.exact.specs.Held use
+    EndOfFrame, FitsPair, Held, NoEarlier, Runs, Silent, Single, boundaries,
+    expand, held-cost, raw-cost, repeat, seen
+from Rattle.exact.specs.Sampling use Pads, State, Wiring, advance, run
+from Rattle.exact.specs.Sparse use Agrees, Legal, Lines, Together, Valid, paid, probe
+from Rattle.exact.types use inputs-Sample as Sample
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, inl, inr, refl, true, ◌∷◌, ◌≡◌, ◌↔◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+forever : (xs : List Pads) → seen true xs ≡ true
+forever [] = refl
+forever (_ ∷ xs) = forever xs
+
+delay : (x p : Pads) (xs : List Pads) → NoEarlier p xs → NoEarlier p (x ∷ xs)
+delay x p xs ok b got =
+    elim (bool-cases (paid b x)) [
+      inl raised ↦ subst (λ c. seen c xs ≡ true) (sym raised) (forever xs)
+    | inr off-bit ↦
+        let off : b ≡ false = elim (bool-cases b) [
+          inl on ↦ absurd (grind only (on, off-bit))
+        | inr off ↦ off
+        ] in
+        subst (λ c. seen c xs ≡ true) (off ∙ sym off-bit) (ok b got)
+    ]
+
+arbitrary : (h : CycleHooks) (s : State) (xs : List Pads) (p : Pads) →
+    Silent h s xs → FitsPair h s xs p
+arbitrary h s [] p ok = tt
+arbitrary h s (x ∷ xs) p ok =
+    (subst (λ m. Agrees m x p) (sym ok.0) tt,
+     arbitrary h (advance h s x) xs p ok.1)
+
+-- Before the sole latch use its eventual value, even across low reads
+-- of the previous frame's input. With no latch choose both pads released.
+pub select : (h : CycleHooks) (s : State) (xs : List Pads) → Legal xs → Single h s xs →
+    (p : Pads) × Valid p × FitsPair h s xs p × NoEarlier p xs
+select h s [] legal one =
+    ((0, 0), (omega, omega), tt, λ b ok. elim (bool-cases b) [
+       inl raised ↦ raised
+     | inr off-bit ↦ absurd (grind only (off-bit, ok))
+    ])
+select h s (x ∷ xs) legal one =
+    elim one [
+      inl low ↦
+        let a = select h (advance h s x) xs legal.1 low.1 in
+        (a.0, a.1, (subst (λ m. Agrees m x a.0) (sym low.0) tt, a.2),
+         delay x a.0 xs a.3)
+    | inr latch ↦
+        (x, legal.0, (subst (λ m. Agrees m x x) (sym latch.0) refl,
+          arbitrary h (advance h s x) xs x latch.1),
+         λ b ok. subst (λ c. seen c xs ≡ true) (sym ok) (forever xs))
+    ]
+
+flip : (s t : State) → Together s t → Together t s
+flip s t eq =
+    (sym eq.0, (sym eq.1.0, sym eq.1.1, sym eq.1.2, sym eq.1.3,
+        λ lo. sym (eq.1.4 (eq.1.1 ∙ lo))))
+
+reverse : (m : Sample) (x y : Pads) → Agrees m x y → Agrees m y x
+reverse Sample.Silent x y ok = ok
+reverse Sample.FirstA x y ok = sym ok
+reverse Sample.SecondA x y ok = sym ok
+reverse Sample.Latch x y ok = sym ok
+
+sync : (s t a u : State) → Together s t → Together a u → Quiet s.0 a.0 ↔ Quiet t.0 u.0
+sync s t a u before after =
+    let m = ap (λ z. z.0.counters.vblanks) before.0 in
+    let n = ap (λ z. z.0.counters.vblanks) after.0 in
+    (λ e. sym m ∙ e ∙ n, λ e. m ∙ e ∙ sym n)
+
+step : (h : CycleHooks) (w : Wiring h) → Lines w → (s t : State) (x p : Pads) →
+    Together s t → Agrees (probe h s) x p → Together (advance h s x) (advance h t p)
+step h w lines s t x p eq agree =
+    flip (advance h t p) (advance h s x)
+        (simulate h w lines t s p x (flip s t eq) (reverse (probe h s) x p agree))
+
+pub frame : (h : CycleHooks) (w : Wiring h) → Lines w →
+    (s t : State) (xs : List Pads) (p : Pads) →
+    Together s t → FitsPair h s xs p → EndOfFrame h s xs →
+    EndOfFrame h t (repeat p xs) × Together (run h s xs) (run h t (repeat p xs))
+frame h w lines s t [] p eq ok bad = absurd bad
+frame h w lines s t [ x ] p eq ok end =
+    let post = step h w lines s t x p eq ok.0 in
+    let both = sync s t (advance h s x) (advance h t p) eq post in
+    (λ quiet. end (both.1 quiet), post)
+frame h w lines s t (x ∷ y ∷ xs) p eq ok end =
+    let a = advance h s x in
+    let u = advance h t p in
+    let post = step h w lines s t x p eq ok.0 in
+    let both = sync s t a u eq post in
+    let tail = frame h w lines a u (y ∷ xs) p post ok.1 end.1 in
+    ((both.0 end.0, tail.0), tail.1)
+
+-- If the replay's clock is already running, so is the original clock.
+abbrev Later : Bool → Bool → Type 0
+Later b c = c ≡ true → b ≡ true
+
+charge : (b c : Bool) (p : Pads) (xs : List Pads) →
+    Later b c → NoEarlier p xs → Later (seen b xs) (paid c p)
+charge b c p xs rel marked now =
+    elim (bool-cases c) [
+      inl on ↦ subst (λ d. seen d xs ≡ true) (sym (rel on)) (forever xs)
+    | inr off ↦ elim (bool-cases b) [
+        inl raised ↦ subst (λ d. seen d xs ≡ true) (sym raised) (forever xs)
+      | inr off-bit ↦ marked b (subst (λ d. paid d p ≡ true) (off ∙ sym off-bit) now)
+      ]
+    ]
+
+price : (b c : Bool) → Later b c → cond c 1 0 ≤ cond b 1 0
+price true true rel = omega
+price true false rel = omega
+price false true rel = absurd (grind only (rel refl))
+price false false rel = omega
+
+pub hold : (h : CycleHooks) (w : Wiring h) → Lines w →
+    (s t : State) (b c : Bool) (fs : List (List Pads)) →
+    Together s t → Later b c → Runs h s fs →
+    (ps : List Pads) × Held h t fs ps × (held-cost c ps ≤ raw-cost b fs)
+    × (boundaries h s fs ≡ boundaries h t (expand fs ps))
+hold h w lines s t b c [] eq rel valid =
+    ([], tt, omega, ap (λ u. [ u.0.ram ]) eq.0)
+hold h w lines s t b c (xs ∷ fs) eq rel valid =
+    let a = select h s xs valid.0 valid.2 in
+    let p = a.0 in
+    let f = frame h w lines s t xs p eq a.2 valid.1 in
+    let later = charge b c p xs rel a.3 in
+    let tail = hold h w lines (run h s xs) (run h t (repeat p xs))
+        (seen b xs) (paid c p) fs f.1 later valid.3 in
+    let money = price (seen b xs) (paid c p) later in
+    let ram = ap (λ u. u.0.ram) eq.0 in
+    (p ∷ tail.0, (a.1, f.0, tail.1), omega only (money, tail.2),
+     ap (λ r. r ∷ boundaries h (run h s xs) fs) ram ∙ ap (λ rs. t.0.ram ∷ rs) tail.3)
+
+-- The held-pair bound must cover wins even if no Start is observed
+-- (then its cost is zero). This avoids assuming the game needs Start.
+pub lower-bound : (h : CycleHooks) (w : Wiring h) → Lines w →
+    (s : State) (test : List (List ℕ) → Type 0) (d : ℕ) →
+    ((fs : List (List Pads)) (ps : List Pads) → Held h s fs ps →
+     test (boundaries h s (expand fs ps)) → d ≤ held-cost false ps) →
+    (fs : List (List Pads)) → Runs h s fs → test (boundaries h s fs) → d ≤ raw-cost false fs
+lower-bound h w lines s test d bound fs valid win =
+    let eq : Together s s = (refl, (refl, refl, refl, refl, λ _. refl)) in
+    let a = hold h w lines s s false false fs eq (λ x. x) valid in
+    let min = bound fs a.0 a.1 (subst test a.3 win) in
+    omega only (a.2, min)
