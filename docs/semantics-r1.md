@@ -1858,3 +1858,50 @@ The `remember` update takes the previous bit, membership before and
 after the step, and the new observation. If two histories reach the
 same state with different bits, both must have covered successors.
 The plan permits any ghost update that satisfies these obligations.
+
+### Paying for lag without spending an NMI twice
+
+[R1Surplus](../crates/lift/proofs/R1Surplus.antt) uses the same
+armed bit, balance and allowed edges as R1Armed. The price available
+on a step is the billed cost plus the old balance minus the new
+balance. The equality in `exact` makes the intermediate balances
+cancel over a path. The available price covers the old charge.
+
+After Start, a tick pays at least one frame if the balance stays
+constant or decreases. A tick that creates a new reservation pays
+zero now. This matters in a long interval with NMI disabled. One can
+prove that a tick must occur, keep the balance at zero through the
+interval, then rearm at a state allowed by R1Armed. The step
+obligations still cover ticks at every allowed position, including
+ticks after the last status read. The result alone does not show that
+any particular game has a forced lag frame.
+
+The `combine` lemma connects this rule to R1WorkPrice. Divide
+the net price of an instruction window between the handler estimate
+and a surplus. If work is owed on entry, prove the work step and
+pay its tick toll from the surplus. If no work is owed yet, the
+handler estimate can use newly established work in the successor.
+In both cases the effective price is the sum of handler price and
+owed work, minus the outstanding reservation, truncated at zero.
+
+### Choosing between two prices
+
+[R1TwoPrices](../crates/lift/proofs/R1TwoPrices.antt) assigns each
+row a lower price and an optional nonnegative increment. The path
+carries one bit selecting the price. Given a current price `h` and a
+step of cost `c`, take the lower successor price if it is at least
+`h - c`. Otherwise take the higher one. The step fails if even the
+higher price is insufficient.
+
+The `least` lemma compares this update to any other choice on the
+same sequence of rows. If the initial greedy price is no larger, it
+remains no larger after each successful competing step. In particular,
+on a fixed sequence starting at the same price, keeping separate
+histories for more expensive choices cannot help.
+
+This argument is about prices. Two machine states with the same
+prices can still have different continuations. The table has to
+cover each selected bit on the actual successor, and the next-step
+proof covers every allowed event. A terminal state must have price
+zero. These obligations also apply when a control variable or a
+timer has been omitted from the price formula.
