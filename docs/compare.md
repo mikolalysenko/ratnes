@@ -284,12 +284,16 @@ runs `tools/compare/public/run.py` across every fetched test ROM (including `Acc
 its menu Start press), every probe ROM in `tools/compare/probes`, and the synthetic ROMs built
 with `tests/harness.py`.
 
-The recorded classification table lives at `tests/expected/compare-public.txt`, recording two
-measures per ROM and core: the whole-run verdict (`identical`, `blips`, `differs`, `unsupported`,
-or `error`) and the final-state check over the last 30 aligned frames (`ok`, or `diff:<N>` with
-the differing byte count in the final frame). The job summary shows the 5×5 pairwise agreement
-matrix across `ratnes`, `nestopia`, `fceumm`, `quicknes`, and `mesen`, plus the ROMs where
-`ratnes` stands alone. No commercial ROM or movie of one ever runs in CI.
+The recorded classification table lives at `tests/expected/compare-public.txt`, recording:
+- whole-run verdict per core (`identical`, `blips`, `differs`, `unsupported`, or `error`),
+- final-state check over the last 30 aligned frames (`ok`, or `diff:<N>` with the differing byte count in the final frame), and
+- each core's own test-ROM verdict (`v:<core>=...`, from `$6000` WRAM / `SAVE_RAM`, nametable fallback, or AccuracyCoin RAM) read by importing the suite's own parsers (`blargg_matrix.py`, `host_screen.py`, `accuracycoin_matrix.py`).
+
+The job summary shows the 5×5 pairwise agreement matrix across `ratnes`, `nestopia`, `fceumm`,
+`quicknes`, and `mesen`, the per-emulator pass table by suite (including AccuracyCoin's 147
+sub-tests), the tests `ratnes` fails that a reference passes (and vice versa), core memory-API
+exposure, and the ROMs where `ratnes` stands alone. No commercial ROM or movie of one ever runs
+in CI.
 
 When the workflow goes red after a deliberate change, inspect the diff, then run
 `tools/compare/public/accept.sh [RUN_ID]` (default: latest completed `compare.yml` run on

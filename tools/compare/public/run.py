@@ -38,6 +38,8 @@ for p in (str(ROOT), str(ROOT / "tools" / "compare"), str(ROOT / "tests")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import accuracycoin_matrix  # noqa: E402
+import blargg_matrix  # noqa: E402
 import common  # noqa: E402
 import diff as trace_diff  # noqa: E402
 import host_screen  # noqa: E402
@@ -147,6 +149,82 @@ def _final_state_check(
 
 def _final_token(final_ok: bool, last_bytes: int) -> str:
     return "ok" if final_ok else f"diff:{last_bytes}"
+
+
+def _ciram_to_screen_bytes(ciram: bytes) -> bytes:
+    """Format the first 30x32 nametable identically to src/run.rt::print_screen."""
+    lines: List[str] = []
+    for row in range(30):
+        base = row * 32
+        lines.append(
+            "".join(chr(c) if 0x20 <= c <= 0x7E else "." for c in ciram[base : base + 32])
+        )
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _judge_blargg_wram(wram: bytes) -> Optional[Tuple[str, str]]:
+    """Read blargg's $6000 protocol using blargg_matrix.parse_outcome."""
+    if len(wram) < 4 or wram[1:4] != b"\xde\xb0\x61":
+        return None
+    status = wram[0]
+    body = wram[4:].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    if status == 0x00:
+        rc, stdout = 0, f"status: 00\n{body}\n"
+    elif status < 0x80:
+        rc, stdout = 1, f"status: {status:02X}\n{body}\n"
+    else:
+        rc, stdout = 2, f"status: timeout\n{body}\n"
+    return blargg_matrix.parse_outcome(rc, stdout.encode("utf-8"))
+
+
+def _judge_ciram_screen(ciram: bytes, rel_ntr: Optional[str]) -> Tuple[str, str]:
+    """Read a nametable verdict using host_screen.classify_screen."""
+    outcome = host_screen.classify_screen(0, _ciram_to_screen_bytes(ciram), rel=rel_ntr)
+    if outcome.startswith("error "):
+        return "unreadable", outcome
+    return outcome, ""
+
+
+def _short_verdict(outcome: str) -> str:
+    if outcome == "-" or outcome == "":
+        return "-"
+    if outcome == "pass" or outcome.startswith("pass "):
+        return "pass"
+    if outcome.startswith("fail"):
+        return "fail"
+    for tok in ("timeout", "unsupported", "unreadable", "unfinished", "crash", "error"):
+        if outcome == tok or outcome.startswith(tok + " "):
+            return tok
+    return outcome
+
+
+def _rnm_lines_to_pad(lines: List[str]) -> common.PadFile:
+    """Convert host_screen.movie_lines_for() entries ('f . RLDUTSBA -') into a PadFile."""
+    frames: List[common.PadFrame] = []
+    for raw in lines:
+        parts = raw.split()
+        pad0 = common.parse_pad_byte(parts[2])
+        reset = len(parts) > 3 and parts[3] == "r"
+        frames.append(common.PadFrame(pad0=pad0, pad1=0, reset=reset))
+    return common.PadFile(
+        headers={"source": "host_screen-movie", "frames": str(len(frames))},
+        frames=frames,
+    )
+
+
+def _load_suite_judgments() -> Dict[str, Dict[str, str]]:
+    """Load exact ratnes verdicts from blargg.txt, onscreen.txt, accuracycoin.txt."""
+    blargg: Dict[str, str] = {}
+    for rel, outcome in blargg_matrix.load_expected():
+        if outcome == "pass" or outcome.startswith("fail ") or outcome in ("timeout", "crash"):
+            blargg["nes-test-roms/" + rel] = outcome
+    onscreen: Dict[str, str] = {}
+    for rel, outcome in host_screen.load_expected():
+        onscreen["nes-test-roms/" + rel] = outcome
+    ac: Dict[str, str] = {}
+    for key, outcome in accuracycoin_matrix.load_expected():
+        ac[key] = outcome
+    return {"blargg": blargg, "onscreen": onscreen, "accuracycoin": ac}
 
 
 def _load_expected_verdicts() -> Dict[str, str]:
@@ -310,7 +388,7 @@ def _build_fetched_jobs(roms_root: Path, min_frames: int, verdicts: Dict[str, st
         for rom_path in sorted(ntr.rglob("*.nes")):
             rel_ntr = rom_path.relative_to(ntr).as_posix()
             rel = "nes-test-roms/" + rel_ntr
-            pad_kind = "hold_b" if rel_ntr == "cpu_timing_test6/cpu_timing_test.nes" else "zero"
+            pad_kind = "cpu_timing_test6" if rel_ntr == "cpu_timing_test6/cpu_timing_test.nes" else "zero"
             jobs.append({
                 "id": rel,
                 "rom": str(rom_path),
@@ -338,6 +416,11 @@ def _ensure_pad(pad_dir: Path, pad_kind: str, frames: int) -> str:
             pf = _make_zero_pad(frames)
         elif pad_kind == "hold_b":
             pf = _make_hold_pad(frames, 0x02)
+        elif pad_kind == "cpu_timing_test6":
+            seqs = host_screen.movie_lines_for("cpu_timing_test6/cpu_timing_test.nes")
+            pf = _rnm_lines_to_pad(seqs[0])
+            while len(pf.frames) < frames:
+                pf.frames.append(common.PadFrame(0, 0, False))
         elif pad_kind == "sweep":
             pf = _make_button_sweep_pad(frames)
         elif pad_kind == "accuracycoin":
@@ -365,6 +448,134 @@ def _is_unsupported_error(msg: str) -> bool:
     )
 
 
+def _judge_interactive_onscreen(
+    core: str,
+    rom_path: str,
+    rel_ntr: str,
+    libretro_dir: str,
+    pins: dict,
+    jdir: Path,
+    wall_timeout: float,
+) -> dict:
+    """Run host_screen.movie_lines_for() sequences on a libretro core to judge onscreen ROMs."""
+    seqs = host_screen.movie_lines_for(rel_ntr) or []
+    off = int(pins[core].get("default_input_offset", 0))
+    outcomes: List[str] = []
+    reasons: List[str] = []
+    source = "none"
+    for idx, seq in enumerate(seqs):
+        pf = _rnm_lines_to_pad(seq)
+        pad_path = jdir / f"int_{core}_{idx}.pad"
+        common.write_pad_file(str(pad_path), pf, include_pad1=True)
+        prefix = str(jdir / f"int_{core}_{idx}")
+        vram_path = jdir / f"int_{core}_{idx}.vram"
+        if vram_path.exists():
+            vram_path.unlink()
+        cmd = [
+            sys.executable,
+            str(LIBRETRO_TRACE),
+            "--core",
+            core,
+            rom_path,
+            str(pad_path),
+            "-o",
+            prefix,
+            "--frames",
+            str(len(seq)),
+            "--input-offset",
+            str(off),
+            "--libretro-dir",
+            libretro_dir,
+            "--vram-out",
+            str(vram_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=wall_timeout
+            )
+        except Exception as exc:
+            return {"outcome": "error", "short": "error", "source": "none", "reason": str(exc)[:160]}
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            st = "unsupported" if _is_unsupported_error(err) else "error"
+            return {"outcome": st, "short": st, "source": "none", "reason": err[:160]}
+        _, meta = common.read_ramtrace(prefix)
+        mem = meta.get("memory", {})
+        if not vram_path.is_file():
+            return {
+                "outcome": "unreadable",
+                "short": "unreadable",
+                "source": "none",
+                "reason": "no video_ram or nametable memory_map exposed",
+            }
+        source = f"vram:{mem.get('vram_source', 'unknown')}"
+        o, r = _judge_ciram_screen(vram_path.read_bytes(), rel_ntr)
+        outcomes.append(o)
+        if r:
+            reasons.append(r)
+
+    if all(o == "pass" for o in outcomes):
+        final = "pass"
+    elif all(o == "unreadable" for o in outcomes):
+        final = "unreadable"
+    else:
+        non_pass = [
+            f"p{i + 1}: {o}" for i, o in enumerate(outcomes) if o != "pass"
+        ] if len(outcomes) > 1 else [outcomes[0]]
+        final = "; ".join(non_pass)
+        if len(outcomes) > 1 and not final.startswith(("fail ", "crash", "error ", "unreadable")):
+            final = f"fail {final}"
+    res = {"outcome": final, "short": _short_verdict(final), "source": source}
+    if reasons:
+        res["reason"] = "; ".join(reasons)[:200]
+    return res
+
+
+def _judge_accuracycoin_ram(raw: bytes, tests: List[dict]) -> dict:
+    """Decode all AccuracyCoin sub-tests from final 2048 bytes of internal RAM."""
+    if len(raw) < common.RAM_SIZE:
+        return {"outcome": "unreadable", "short": "unreadable", "source": "ram", "reason": "short trace"}
+    last = raw[-common.RAM_SIZE :]
+    ram = {a: last[a] for a in range(common.RAM_SIZE)}
+    finish_err = accuracycoin_matrix.check_finished(ram, len(tests))
+    per_test: Dict[str, str] = {}
+    decode_errs: List[str] = []
+    passed = 0
+    failed = 0
+    for t in tests:
+        try:
+            val = accuracycoin_matrix.decode_result(ram[t["addr"]])
+            per_test[t["key"]] = val
+            if val == "pass":
+                passed += 1
+            elif val.startswith("fail "):
+                failed += 1
+        except ValueError as exc:
+            per_test[t["key"]] = "unreadable"
+            decode_errs.append(f"{t['key']}: {exc}")
+    if finish_err is not None:
+        return {
+            "outcome": "unfinished",
+            "short": "unfinished",
+            "source": "ram",
+            "passed": passed,
+            "failed": failed,
+            "total": len(tests),
+            "reason": finish_err[:200],
+            "per_test": per_test,
+        }
+    return {
+        "outcome": f"{passed}/{len(tests)} pass",
+        "short": f"{passed}/{len(tests)}",
+        "source": "ram",
+        "passed": passed,
+        "failed": failed,
+        "total": len(tests),
+        "decode_errors": decode_errs[:16],
+        "per_test": per_test,
+    }
+
+
 def _run_job(
     job: dict,
     ratnes_bin: str,
@@ -373,6 +584,8 @@ def _run_job(
     pad_dir: Path,
     traces_dir: Path,
     wall_timeout: float,
+    judgments: Dict[str, Dict[str, str]],
+    ac_tests: Optional[List[dict]],
 ) -> dict:
     job_id = job["id"]
     rom_path = job["rom"]
@@ -381,6 +594,23 @@ def _run_job(
     safe = job_id.replace("/", "__").removesuffix(".nes")
     jdir = traces_dir / safe
     jdir.mkdir(parents=True, exist_ok=True)
+
+    rel_ntr = job_id[len("nes-test-roms/") :] if job_id.startswith("nes-test-roms/") else None
+    is_blargg = job_id in judgments["blargg"]
+    is_onscreen = job_id in judgments["onscreen"]
+    is_ac = job_id == "AccuracyCoin/AccuracyCoin.nes"
+    if is_blargg:
+        suite = "blargg"
+        ratnes_verdict = judgments["blargg"][job_id]
+    elif is_onscreen:
+        suite = "onscreen"
+        ratnes_verdict = judgments["onscreen"][job_id]
+    elif is_ac:
+        suite = "accuracycoin"
+        ratnes_verdict = job["verdict"]
+    else:
+        suite = "other"
+        ratnes_verdict = job["verdict"]
 
     # 1. Run ratnes first.
     ratnes_prefix = str(jdir / "ratnes")
@@ -400,12 +630,18 @@ def _run_job(
         status = "unsupported" if _is_unsupported_error(msg) else "error"
         return {
             "id": job_id,
+            "suite": suite,
             "verdict": job["verdict"],
+            "ratnes_verdict": ratnes_verdict,
             "frames": frames,
             "ratnes": status,
             "ratnes_error": msg[:200],
             "cores": {c: status for c in CORES},
             "finals": {c: "-" for c in CORES},
+            "core_verdicts": {
+                c: {"outcome": status, "short": status, "source": "none"} for c in CORES
+            },
+            "memory": {},
             "alone": "n/a",
             "alone_final": "n/a",
             "alone_all4": "n/a",
@@ -421,8 +657,16 @@ def _run_job(
     core_verdicts: Dict[str, str] = {}
     core_finals: Dict[str, str] = {}
     core_details: Dict[str, dict] = {}
+    core_rom_verdicts: Dict[str, dict] = {}
+    core_memory: Dict[str, dict] = {}
+    ac_per_emu: Dict[str, dict] = {}
+    if is_ac and ac_tests:
+        ac_per_emu["ratnes"] = _judge_accuracycoin_ram(ratnes_raw, ac_tests)
+
     for core in CORES:
         prefix = str(jdir / core)
+        wram_path = jdir / f"{core}.wram"
+        vram_path = jdir / f"{core}.vram"
         off = int(pins[core].get("default_input_offset", 0))
         cmd = [
             sys.executable,
@@ -440,6 +684,10 @@ def _run_job(
             "--libretro-dir",
             libretro_dir,
         ]
+        if is_blargg:
+            cmd.extend(["--wram-out", str(wram_path), "--vram-out", str(vram_path), "--blargg-reset"])
+        elif is_onscreen:
+            cmd.extend(["--vram-out", str(vram_path)])
         try:
             proc = subprocess.run(
                 cmd,
@@ -454,13 +702,82 @@ def _run_job(
                 core_verdicts[core] = st
                 core_finals[core] = "-"
                 core_details[core] = {"error": err[:200]}
+                core_rom_verdicts[core] = {"outcome": st, "short": st, "source": "none"}
                 continue
             raw, meta = common.read_ramtrace(prefix)
             all_traces[core] = (raw, meta, prefix)
+            mem = meta.get("memory", {})
+            core_memory[core] = mem
+            if is_blargg:
+                b_res = _judge_blargg_wram(wram_path.read_bytes()) if wram_path.is_file() else None
+                if b_res is not None:
+                    out_s, _ = b_res
+                    core_rom_verdicts[core] = {
+                        "outcome": out_s,
+                        "short": _short_verdict(out_s),
+                        "source": f"wram:{mem.get('wram_source', 'unknown')}",
+                    }
+                elif vram_path.is_file():
+                    out_s, reason = _judge_ciram_screen(vram_path.read_bytes(), None)
+                    entry = {
+                        "outcome": out_s,
+                        "short": _short_verdict(out_s),
+                        "source": f"vram:{mem.get('vram_source', 'unknown')}",
+                    }
+                    if reason:
+                        entry["reason"] = reason[:200]
+                    core_rom_verdicts[core] = entry
+                else:
+                    core_rom_verdicts[core] = {
+                        "outcome": "unreadable",
+                        "short": "unreadable",
+                        "source": "none",
+                        "reason": "no save_ram/wram signature or nametable exposed",
+                    }
+            elif is_onscreen and rel_ntr is not None:
+                if rel_ntr in ("read_joy3/test_buttons.nes", "other/nestest.nes"):
+                    core_rom_verdicts[core] = _judge_interactive_onscreen(
+                        core, rom_path, rel_ntr, libretro_dir, pins, jdir, wall_timeout
+                    )
+                elif vram_path.is_file():
+                    out_s, reason = _judge_ciram_screen(vram_path.read_bytes(), rel_ntr)
+                    entry = {
+                        "outcome": out_s,
+                        "short": _short_verdict(out_s),
+                        "source": f"vram:{mem.get('vram_source', 'unknown')}",
+                    }
+                    if reason:
+                        entry["reason"] = reason[:200]
+                    core_rom_verdicts[core] = entry
+                else:
+                    core_rom_verdicts[core] = {
+                        "outcome": "unreadable",
+                        "short": "unreadable",
+                        "source": "none",
+                        "reason": "no video_ram or nametable memory_map exposed",
+                    }
+            elif is_ac and ac_tests:
+                ac_res = _judge_accuracycoin_ram(raw, ac_tests)
+                ac_per_emu[core] = ac_res
+                core_rom_verdicts[core] = {
+                    "outcome": ac_res["outcome"],
+                    "short": ac_res["short"],
+                    "source": "ram",
+                }
+                if "reason" in ac_res:
+                    core_rom_verdicts[core]["reason"] = ac_res["reason"]
+            else:
+                core_rom_verdicts[core] = {"outcome": "-", "short": "-", "source": "none"}
         except Exception as exc:
             core_verdicts[core] = "error"
             core_finals[core] = "-"
             core_details[core] = {"error": str(exc)[:200]}
+            core_rom_verdicts[core] = {
+                "outcome": "error",
+                "short": "error",
+                "source": "none",
+                "reason": str(exc)[:200],
+            }
 
     # 3. Full 5x5 pairwise comparisons among all emulators that ran.
     pairs: Dict[str, dict] = {}
@@ -541,13 +858,17 @@ def _run_job(
     except OSError:
         pass
 
-    return {
+    row_out = {
         "id": job_id,
+        "suite": suite,
         "verdict": job["verdict"],
+        "ratnes_verdict": ratnes_verdict,
         "frames": frames,
         "ratnes": "ok",
         "cores": core_verdicts,
         "finals": core_finals,
+        "core_verdicts": core_rom_verdicts,
+        "memory": core_memory,
         "alone": alone_run,
         "alone_final": alone_final,
         "alone_all4": alone_all4_run,
@@ -555,6 +876,9 @@ def _run_job(
         "pairs": pairs,
         "details": core_details,
     }
+    if ac_per_emu:
+        row_out["accuracycoin"] = ac_per_emu
+    return row_out
 
 
 def _format_expected_line(row: dict) -> str:
@@ -562,6 +886,9 @@ def _format_expected_line(row: dict) -> str:
     for core in CORES:
         cols.append(f"{core}={row['cores'][core]}/{row['finals'][core]}")
     cols.append(f"alone={row['alone']}/{row['alone_final']}")
+    for core in CORES:
+        cv = row.get("core_verdicts", {}).get(core, {})
+        cols.append(f"v:{core}={cv.get('short', '-')}")
     return "\t".join(cols)
 
 
@@ -616,7 +943,136 @@ def _render_matrix_md(matrix: Dict[str, dict], metric: str, title: str) -> List[
     return lines
 
 
-def _format_summary_md(rows: List[dict], matrix: Dict[str, dict]) -> str:
+def _compute_suite_report(rows: List[dict], judgments: Dict[str, Dict[str, str]]) -> dict:
+    memory_summary: Dict[str, Dict[str, int]] = {
+        c: {"runs": 0, "save_ram_gt0": 0, "mmap_wram_8k": 0, "video_ram_gt0": 0, "mmap_nt_ge2k": 0}
+        for c in CORES
+    }
+    suites = ("blargg", "onscreen")
+    suite_scores: Dict[str, Dict[str, Dict[str, int]]] = {
+        s: {
+            e: {"total": 0, "pass": 0, "fail": 0, "timeout": 0, "unreadable": 0, "error": 0, "unsupported": 0}
+            for e in ALL_EMUS
+        }
+        for s in suites
+    }
+    ratnes_fails_ref_passes: List[dict] = []
+    ratnes_passes_ref_fails: List[dict] = []
+    ac_report: Optional[dict] = None
+
+    for r in rows:
+        for c, mem in r.get("memory", {}).items():
+            ms = memory_summary[c]
+            ms["runs"] += 1
+            if mem.get("save_ram_size", 0) > 0:
+                ms["save_ram_gt0"] += 1
+            if mem.get("mmap_wram_size", 0) == 8192:
+                ms["mmap_wram_8k"] += 1
+            if mem.get("video_ram_size", 0) > 0:
+                ms["video_ram_gt0"] += 1
+            if mem.get("mmap_nt_size", 0) >= 2048:
+                ms["mmap_nt_ge2k"] += 1
+
+        s = r.get("suite")
+        if s in suites:
+            rv = _short_verdict(r.get("ratnes_verdict", ""))
+            sd_r = suite_scores[s]["ratnes"]
+            sd_r["total"] += 1
+            sd_r[rv if rv in sd_r else "error"] += 1
+            ref_pass: List[str] = []
+            ref_fail: List[str] = []
+            for c in CORES:
+                cv = r.get("core_verdicts", {}).get(c, {})
+                sv = cv.get("short", "unreadable")
+                sd = suite_scores[s][c]
+                sd["total"] += 1
+                sd[sv if sv in sd else "error"] += 1
+                if sv == "pass":
+                    ref_pass.append(c)
+                elif sv in ("fail", "timeout", "crash"):
+                    ref_fail.append(c)
+            if rv in ("fail", "timeout", "crash") and ref_pass:
+                ratnes_fails_ref_passes.append({
+                    "suite": s,
+                    "id": r["id"],
+                    "ratnes": r.get("ratnes_verdict", rv),
+                    "refs_pass": ref_pass,
+                    "refs_fail": ref_fail,
+                    "count": len(ref_pass),
+                })
+            if rv == "pass" and ref_fail:
+                ratnes_passes_ref_fails.append({
+                    "suite": s,
+                    "id": r["id"],
+                    "ratnes": "pass",
+                    "refs_fail": ref_fail,
+                    "refs_pass": ref_pass,
+                    "count": len(ref_fail),
+                })
+
+        if r.get("suite") == "accuracycoin" and "accuracycoin" in r:
+            ac_data = r["accuracycoin"]
+            ac_expected = judgments.get("accuracycoin", {})
+            per_emu_summary = {}
+            for e in ALL_EMUS:
+                ed = ac_data.get(e)
+                if ed is None:
+                    per_emu_summary[e] = {"status": "missing"}
+                else:
+                    per_emu_summary[e] = {
+                        k: v for k, v in ed.items() if k != "per_test"
+                    }
+            test_keys = sorted(ac_expected.keys()) or sorted(
+                next((d.get("per_test", {}) for d in ac_data.values() if d.get("per_test")), {}).keys()
+            )
+            for key in test_keys:
+                rv = ac_expected.get(key) or ac_data.get("ratnes", {}).get("per_test", {}).get(key, "unknown")
+                ref_pass = []
+                ref_fail = []
+                for c in CORES:
+                    cd = ac_data.get(c, {})
+                    if cd.get("short") == "unfinished" or "per_test" not in cd:
+                        continue
+                    cv = cd["per_test"].get(key)
+                    if cv == "pass":
+                        ref_pass.append(c)
+                    elif cv and cv.startswith("fail"):
+                        ref_fail.append(c)
+                if rv.startswith("fail") and ref_pass:
+                    ratnes_fails_ref_passes.append({
+                        "suite": "accuracycoin",
+                        "id": f"AccuracyCoin / {key}",
+                        "ratnes": rv,
+                        "refs_pass": ref_pass,
+                        "refs_fail": ref_fail,
+                        "count": len(ref_pass),
+                    })
+                if rv == "pass" and ref_fail:
+                    ratnes_passes_ref_fails.append({
+                        "suite": "accuracycoin",
+                        "id": f"AccuracyCoin / {key}",
+                        "ratnes": "pass",
+                        "refs_fail": ref_fail,
+                        "refs_pass": ref_pass,
+                        "count": len(ref_fail),
+                    })
+            ac_report = {
+                "summary": per_emu_summary,
+                "per_test": {e: ac_data[e].get("per_test", {}) for e in ALL_EMUS if e in ac_data},
+            }
+
+    ratnes_fails_ref_passes.sort(key=lambda x: (-x["count"], x["suite"], x["id"]))
+    ratnes_passes_ref_fails.sort(key=lambda x: (-x["count"], x["suite"], x["id"]))
+    return {
+        "memory_summary": memory_summary,
+        "suite_scores": suite_scores,
+        "accuracycoin": ac_report,
+        "ratnes_fails_ref_passes": ratnes_fails_ref_passes,
+        "ratnes_passes_ref_fails": ratnes_passes_ref_fails,
+    }
+
+
+def _format_summary_md(rows: List[dict], matrix: Dict[str, dict], report: dict) -> str:
     total = len(rows)
     agree_all_run = 0
     agree_zero_run = 0
@@ -696,6 +1152,67 @@ def _format_summary_md(rows: List[dict], matrix: Dict[str, dict]) -> str:
     lines.extend(_render_matrix_md(matrix, "final_agree", "5x5 matrix: final state agrees (last 30 frames identical)"))
     lines.extend(_render_matrix_md(matrix, "run_agree", "5x5 matrix: whole run agrees (`identical` or `blips`)"))
 
+    lines.extend(["### Per-emulator test-ROM verdicts (measured here)", ""])
+    lines.append("| Emulator | `blargg.txt` pass | `onscreen.txt` pass | `AccuracyCoin` pass |")
+    lines.append("| --- | ---: | ---: | ---: |")
+    ac_sum = (report.get("accuracycoin") or {}).get("summary", {})
+    for e in ALL_EMUS:
+        bs = report["suite_scores"]["blargg"][e]
+        os_ = report["suite_scores"]["onscreen"][e]
+        acd = ac_sum.get(e, {})
+        if acd.get("short") == "unfinished":
+            ac_cell = f"unfinished ({acd.get('passed', 0)}/{acd.get('total', '?')} so far)"
+        elif "passed" in acd and "total" in acd:
+            ac_cell = f"{acd['passed']}/{acd['total']}"
+        else:
+            ac_cell = acd.get("status", "n/a")
+        lines.append(
+            f"| `{e}` | {bs['pass']}/{bs['total']} (fail {bs['fail']}, to {bs['timeout']}, unr {bs['unreadable']}) "
+            f"| {os_['pass']}/{os_['total']} (fail {os_['fail']}, unr {os_['unreadable']}) | {ac_cell} |"
+        )
+    lines.append("")
+
+    lines.extend(["### Core memory API exposure (libretro)", ""])
+    lines.append("| Core | runs | `SAVE_RAM` > 0 | `SET_MEMORY_MAPS` `$6000-$7FFF` (8K) | `VIDEO_RAM` > 0 | `SET_MEMORY_MAPS` nametable (>=2K) |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+    for c in CORES:
+        ms = report["memory_summary"][c]
+        lines.append(
+            f"| `{c}` | {ms['runs']} | {ms['save_ram_gt0']} | {ms['mmap_wram_8k']} "
+            f"| {ms['video_ram_gt0']} | {ms['mmap_nt_ge2k']} |"
+        )
+    lines.append("")
+
+    lines.extend(["### Tests ratnes fails that a reference passes (accuracy work list)", ""])
+    rf_list = report["ratnes_fails_ref_passes"]
+    if rf_list:
+        lines.append("| Suite | Test | `ratnes` | Passing refs | Failing refs |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for item in rf_list:
+            lines.append(
+                f"| `{item['suite']}` | `{item['id']}` | `{item['ratnes']}` | "
+                f"{item['count']}: {', '.join(item['refs_pass'])} | "
+                f"{', '.join(item['refs_fail']) if item['refs_fail'] else '-'} |"
+            )
+    else:
+        lines.append("None.")
+    lines.append("")
+
+    lines.extend(["### Tests ratnes passes that a reference fails", ""])
+    rp_list = report["ratnes_passes_ref_fails"]
+    if rp_list:
+        lines.append("| Suite | Test | Failing refs | Passing refs |")
+        lines.append("| --- | --- | --- | --- |")
+        for item in rp_list:
+            lines.append(
+                f"| `{item['suite']}` | `{item['id']}` | "
+                f"{item['count']}: {', '.join(item['refs_fail'])} | "
+                f"{', '.join(item['refs_pass']) if item['refs_pass'] else '-'} |"
+            )
+    else:
+        lines.append("None.")
+    lines.append("")
+
     lines.extend(["### ROMs where ratnes stands alone (final 30 frames, `$00`-RAM cores agree)", ""])
     if alone_final_rows:
         lines.append("| ROM | `tests/expected` | frames | `nestopia` | `fceumm` | `quicknes` | `mesen` |")
@@ -754,6 +1271,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     pins = json.loads(PINS_PATH.read_text(encoding="utf-8"))
     verdicts = _load_expected_verdicts()
+    judgments = _load_suite_judgments()
+    ac_asm_path = Path(os.path.expanduser(args.roms)) / "AccuracyCoin" / "AccuracyCoin.asm"
+    ac_tests: Optional[List[dict]] = None
+    if ac_asm_path.is_file():
+        ac_tests = accuracycoin_matrix.parse_tests(str(ac_asm_path))
 
     temp_ctx = None
     if args.work:
@@ -796,6 +1318,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     pad_dir,
                     traces_dir,
                     args.timeout,
+                    judgments,
+                    ac_tests,
                 ): job["id"]
                 for job in jobs
             }
@@ -809,8 +1333,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         rows.sort(key=lambda r: r["id"])
         matrix = _compute_matrix(rows)
+        report = _compute_suite_report(rows, judgments)
         output_text = "\n".join(_format_expected_line(r) for r in rows) + "\n"
-        summary_md = _format_summary_md(rows, matrix)
+        summary_md = _format_summary_md(rows, matrix, report)
 
         if args.actual_out:
             Path(os.path.expanduser(args.actual_out)).write_text(output_text, encoding="utf-8")
@@ -822,6 +1347,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     {
                         "rows": rows,
                         "matrix": matrix,
+                        "memory_summary": report["memory_summary"],
+                        "suite_scores": report["suite_scores"],
+                        "accuracycoin": report["accuracycoin"],
+                        "ratnes_fails_ref_passes": report["ratnes_fails_ref_passes"],
+                        "ratnes_passes_ref_fails": report["ratnes_passes_ref_fails"],
                         "total_frames": total_frames,
                         "elapsed_seconds": round(time.monotonic() - t0, 2),
                     },
