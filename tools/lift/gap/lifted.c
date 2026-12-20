@@ -682,6 +682,413 @@ GapError gap_step(const GapRom *rom, GapState *st, uint8_t pad1, uint8_t pad2,
     return GAP_ERR_STEP_LIMIT;
 }
 
+static uint8_t fast_io_read(const GapRom *rom, GapState *st, uint16_t addr,
+                            uint8_t pad0, uint8_t pad1, uint32_t *poll2002) {
+    if (addr < 0x4000u) {
+        uint8_t reg = (uint8_t)(addr & 7u);
+        if (reg == 2u) {
+            uint8_t v = (st->vblank ? 0x80u : 0x00u) | ((*poll2002 & 1u) ? 0x7Fu : 0x00u);
+            (*poll2002)++;
+            st->vblank = 0;
+            st->ppu_w = 0;
+            return v;
+        }
+        if (reg == 7u) {
+            uint16_t vaddr = st->ppu_v & 0x3FFFu;
+            uint8_t ret = st->ppu_buf;
+            st->ppu_buf = (vaddr < 0x2000u) ? rom->chr[vaddr] : 0x00u;
+            if (vaddr >= 0x3F00u) ret = 0x00u;
+            st->ppu_v = (uint16_t)((st->ppu_v + (st->vram_inc32 ? 32u : 1u)) & 0x3FFFu);
+            return ret;
+        }
+        return 0x00u;
+    }
+    if (addr == 0x4016u) {
+        if (st->strobe) return (uint8_t)(pad0 & 1u);
+        uint8_t bit = (uint8_t)(st->shift[0] & 1u);
+        st->shift[0] = (uint8_t)((st->shift[0] >> 1) | 0x80u);
+        return bit;
+    }
+    if (addr == 0x4017u) {
+        if (st->strobe) return (uint8_t)(pad1 & 1u);
+        uint8_t bit = (uint8_t)(st->shift[1] & 1u);
+        st->shift[1] = (uint8_t)((st->shift[1] >> 1) | 0x80u);
+        return bit;
+    }
+    return 0x00u;
+}
+
+static void fast_io_write(GapState *st, uint16_t addr, uint8_t val, uint8_t pad0, uint8_t pad1) {
+    if (addr < 0x4000u) {
+        uint8_t reg = (uint8_t)(addr & 7u);
+        if (reg == 0u) {
+            st->nmi_enabled = (val & 0x80u) ? 1u : 0u;
+            st->vram_inc32 = (val & 0x04u) ? 1u : 0u;
+        } else if (reg == 5u) {
+            st->ppu_w ^= 1u;
+        } else if (reg == 6u) {
+            if (st->ppu_w == 0u) {
+                st->ppu_t = (uint16_t)((st->ppu_t & 0x00FFu) | ((uint16_t)(val & 0x3Fu) << 8));
+                st->ppu_w = 1u;
+            } else {
+                st->ppu_t = (uint16_t)((st->ppu_t & 0xFF00u) | val);
+                st->ppu_v = st->ppu_t;
+                st->ppu_w = 0u;
+            }
+        } else if (reg == 7u) {
+            st->ppu_v = (uint16_t)((st->ppu_v + (st->vram_inc32 ? 32u : 1u)) & 0x3FFFu);
+        }
+        return;
+    }
+    if (addr == 0x4016u) {
+        uint8_t ns = val & 1u;
+        if (ns || st->strobe) {
+            st->shift[0] = pad0;
+            st->shift[1] = pad1;
+        }
+        st->strobe = ns;
+    }
+}
+
+static inline uint8_t fast_rd(const GapRom *rom, GapState *st, uint8_t *ram, const uint8_t *prg,
+                              uint16_t a, uint8_t pad1, uint8_t pad2, uint32_t *poll2002) {
+    if (a < 0x2000u) return ram[a & 0x7FFu];
+    if (a >= 0x8000u) return prg[a & 0x7FFFu];
+    return fast_io_read(rom, st, a, pad1, pad2, poll2002);
+}
+
+static inline uint16_t fast_f16(const uint8_t *prg, uint16_t *pc) {
+    uint8_t lo = prg[((*pc)++) & 0x7FFFu];
+    uint8_t hi = prg[((*pc)++) & 0x7FFFu];
+    return (uint16_t)(lo | ((uint16_t)hi << 8));
+}
+
+static inline uint16_t fast_izx(const uint8_t *ram, const uint8_t *prg, uint16_t *pc, uint8_t x) {
+    uint8_t zp = (uint8_t)(prg[((*pc)++) & 0x7FFFu] + x);
+    return (uint16_t)(ram[zp] | ((uint16_t)ram[(uint8_t)(zp + 1u)] << 8));
+}
+
+static inline uint16_t fast_izy(const uint8_t *ram, const uint8_t *prg, uint16_t *pc, uint8_t y) {
+    uint8_t zp = prg[((*pc)++) & 0x7FFFu];
+    return (uint16_t)(((uint16_t)(ram[zp] | ((uint16_t)ram[(uint8_t)(zp + 1u)] << 8))) + y);
+}
+
+#define FAST_RD(a_expr) fast_rd(rom, st, ram, prg, (a_expr), pad1, pad2, &poll2002)
+
+#define FAST_WR(a_expr, v_expr) do { \
+    uint16_t _a = (a_expr); \
+    uint8_t _v = (v_expr); \
+    if (_a < 0x2000u) ram[_a & 0x7FFu] = _v; \
+    else if (_a < 0x8000u) fast_io_write(st, _a, _v, pad1, pad2); \
+} while (0)
+
+#define FAST_F8()  prg[(pc++) & 0x7FFFu]
+#define FAST_F16() fast_f16(prg, &pc)
+#define FAST_PUSH(v) do { ram[0x100u | s] = (v); s = (uint8_t)(s - 1u); } while (0)
+#define FAST_PULL()  (s = (uint8_t)(s + 1u), ram[0x100u | s])
+#define FAST_ZN(v)   do { uint8_t _z = (v); p = (uint8_t)((p & ~(FLAG_Z | FLAG_N)) | (_z == 0u ? FLAG_Z : 0u) | (_z & 0x80u)); } while (0)
+#define FAST_ADC(v_expr) do { \
+    uint8_t _v = (v_expr); \
+    uint16_t _sum = (uint16_t)a + (uint16_t)_v + (uint16_t)(p & FLAG_C); \
+    uint8_t _res = (uint8_t)_sum; \
+    uint8_t _ovf = (uint8_t)((~(a ^ _v) & (a ^ _res) & 0x80u) ? FLAG_V : 0u); \
+    p = (uint8_t)((p & ~(FLAG_C | FLAG_V)) | (_sum > 0xFFu ? FLAG_C : 0u) | _ovf); \
+    a = _res; \
+    FAST_ZN(_res); \
+} while (0)
+#define FAST_CMP(reg, v_expr) do { \
+    uint8_t _r = (reg), _v = (v_expr); \
+    p = (uint8_t)((p & ~FLAG_C) | (_r >= _v ? FLAG_C : 0u)); \
+    FAST_ZN((uint8_t)(_r - _v)); \
+} while (0)
+#define FAST_BR(cond) do { \
+    int8_t _off = (int8_t)FAST_F8(); \
+    if (cond) pc = (uint16_t)(pc + (int16_t)_off); \
+} while (0)
+#define FAST_IZX() fast_izx(ram, prg, &pc, x)
+#define FAST_IZY() fast_izy(ram, prg, &pc, y)
+
 GapError gap_step_fast(const GapRom *rom, GapState *st, uint8_t pad1, uint8_t pad2) {
-    return gap_step(rom, st, pad1, pad2, NULL, 500000u);
+    if (!st->nmi_enabled) return GAP_ERR_NO_NMI;
+
+    uint8_t *ram = st->ram;
+    const uint8_t *prg = rom->prg;
+    uint8_t a = st->a, x = st->x, y = st->y, s = st->s, p = st->p;
+    uint16_t pc = st->pc;
+    uint32_t poll2002 = 0;
+
+    /* Tick + NMI entry */
+    st->vblank = 1u;
+    FAST_PUSH((uint8_t)(pc >> 8));
+    FAST_PUSH((uint8_t)(pc & 0xFFu));
+    FAST_PUSH((uint8_t)((p & ~FLAG_B) | FLAG_U));
+    p |= FLAG_I;
+    pc = (uint16_t)(prg[0x7FFAu] | ((uint16_t)prg[0x7FFBu] << 8));
+
+    for (uint32_t i = 0; i < 500000u; i++) {
+        if (__builtin_expect(pc < 0x8000u, 0)) {
+            st->a = a; st->x = x; st->y = y; st->s = s; st->p = p; st->pc = pc;
+            return GAP_ERR_PC_RANGE;
+        }
+        uint8_t op = prg[(pc++) & 0x7FFFu];
+        uint16_t addr;
+        uint8_t v, tmp;
+
+        switch (op) {
+            /* LDA */
+            case 0xA9: a = FAST_F8(); FAST_ZN(a); break;
+            case 0xA5: a = ram[FAST_F8()]; FAST_ZN(a); break;
+            case 0xB5: a = ram[(uint8_t)(FAST_F8() + x)]; FAST_ZN(a); break;
+            case 0xAD: a = FAST_RD(FAST_F16()); FAST_ZN(a); break;
+            case 0xBD: a = FAST_RD((uint16_t)(FAST_F16() + x)); FAST_ZN(a); break;
+            case 0xB9: a = FAST_RD((uint16_t)(FAST_F16() + y)); FAST_ZN(a); break;
+            case 0xA1: a = FAST_RD(FAST_IZX()); FAST_ZN(a); break;
+            case 0xB1: a = FAST_RD(FAST_IZY()); FAST_ZN(a); break;
+
+            /* LDX */
+            case 0xA2: x = FAST_F8(); FAST_ZN(x); break;
+            case 0xA6: x = ram[FAST_F8()]; FAST_ZN(x); break;
+            case 0xB6: x = ram[(uint8_t)(FAST_F8() + y)]; FAST_ZN(x); break;
+            case 0xAE: x = FAST_RD(FAST_F16()); FAST_ZN(x); break;
+            case 0xBE: x = FAST_RD((uint16_t)(FAST_F16() + y)); FAST_ZN(x); break;
+
+            /* LDY */
+            case 0xA0: y = FAST_F8(); FAST_ZN(y); break;
+            case 0xA4: y = ram[FAST_F8()]; FAST_ZN(y); break;
+            case 0xB4: y = ram[(uint8_t)(FAST_F8() + x)]; FAST_ZN(y); break;
+            case 0xAC: y = FAST_RD(FAST_F16()); FAST_ZN(y); break;
+            case 0xBC: y = FAST_RD((uint16_t)(FAST_F16() + x)); FAST_ZN(y); break;
+
+            /* STA */
+            case 0x85: ram[FAST_F8()] = a; break;
+            case 0x95: ram[(uint8_t)(FAST_F8() + x)] = a; break;
+            case 0x8D: FAST_WR(FAST_F16(), a); break;
+            case 0x9D: FAST_WR((uint16_t)(FAST_F16() + x), a); break;
+            case 0x99: FAST_WR((uint16_t)(FAST_F16() + y), a); break;
+            case 0x81: FAST_WR(FAST_IZX(), a); break;
+            case 0x91: FAST_WR(FAST_IZY(), a); break;
+
+            /* STX */
+            case 0x86: ram[FAST_F8()] = x; break;
+            case 0x96: ram[(uint8_t)(FAST_F8() + y)] = x; break;
+            case 0x8E: FAST_WR(FAST_F16(), x); break;
+
+            /* STY */
+            case 0x84: ram[FAST_F8()] = y; break;
+            case 0x94: ram[(uint8_t)(FAST_F8() + x)] = y; break;
+            case 0x8C: FAST_WR(FAST_F16(), y); break;
+
+            /* Transfers */
+            case 0xAA: x = a; FAST_ZN(x); break;
+            case 0xA8: y = a; FAST_ZN(y); break;
+            case 0x8A: a = x; FAST_ZN(a); break;
+            case 0x98: a = y; FAST_ZN(a); break;
+            case 0xBA: x = s; FAST_ZN(x); break;
+            case 0x9A: s = x; break;
+
+            /* Stack */
+            case 0x48: FAST_PUSH(a); break;
+            case 0x08: FAST_PUSH((uint8_t)(p | FLAG_B | FLAG_U)); break;
+            case 0x68: a = FAST_PULL(); FAST_ZN(a); break;
+            case 0x28: p = (uint8_t)((FAST_PULL() & ~FLAG_B) | FLAG_U); break;
+
+            /* AND */
+            case 0x29: a &= FAST_F8(); FAST_ZN(a); break;
+            case 0x25: a &= ram[FAST_F8()]; FAST_ZN(a); break;
+            case 0x35: a &= ram[(uint8_t)(FAST_F8() + x)]; FAST_ZN(a); break;
+            case 0x2D: a &= FAST_RD(FAST_F16()); FAST_ZN(a); break;
+            case 0x3D: a &= FAST_RD((uint16_t)(FAST_F16() + x)); FAST_ZN(a); break;
+            case 0x39: a &= FAST_RD((uint16_t)(FAST_F16() + y)); FAST_ZN(a); break;
+            case 0x21: a &= FAST_RD(FAST_IZX()); FAST_ZN(a); break;
+            case 0x31: a &= FAST_RD(FAST_IZY()); FAST_ZN(a); break;
+
+            /* ORA */
+            case 0x09: a |= FAST_F8(); FAST_ZN(a); break;
+            case 0x05: a |= ram[FAST_F8()]; FAST_ZN(a); break;
+            case 0x15: a |= ram[(uint8_t)(FAST_F8() + x)]; FAST_ZN(a); break;
+            case 0x0D: a |= FAST_RD(FAST_F16()); FAST_ZN(a); break;
+            case 0x1D: a |= FAST_RD((uint16_t)(FAST_F16() + x)); FAST_ZN(a); break;
+            case 0x19: a |= FAST_RD((uint16_t)(FAST_F16() + y)); FAST_ZN(a); break;
+            case 0x01: a |= FAST_RD(FAST_IZX()); FAST_ZN(a); break;
+            case 0x11: a |= FAST_RD(FAST_IZY()); FAST_ZN(a); break;
+
+            /* EOR */
+            case 0x49: a ^= FAST_F8(); FAST_ZN(a); break;
+            case 0x45: a ^= ram[FAST_F8()]; FAST_ZN(a); break;
+            case 0x55: a ^= ram[(uint8_t)(FAST_F8() + x)]; FAST_ZN(a); break;
+            case 0x4D: a ^= FAST_RD(FAST_F16()); FAST_ZN(a); break;
+            case 0x5D: a ^= FAST_RD((uint16_t)(FAST_F16() + x)); FAST_ZN(a); break;
+            case 0x59: a ^= FAST_RD((uint16_t)(FAST_F16() + y)); FAST_ZN(a); break;
+            case 0x41: a ^= FAST_RD(FAST_IZX()); FAST_ZN(a); break;
+            case 0x51: a ^= FAST_RD(FAST_IZY()); FAST_ZN(a); break;
+
+            /* BIT */
+            case 0x24:
+                v = ram[FAST_F8()];
+                p = (uint8_t)((p & ~(FLAG_Z | FLAG_V | FLAG_N)) | ((a & v) == 0u ? FLAG_Z : 0u) | (v & 0xC0u));
+                break;
+            case 0x2C:
+                v = FAST_RD(FAST_F16());
+                p = (uint8_t)((p & ~(FLAG_Z | FLAG_V | FLAG_N)) | ((a & v) == 0u ? FLAG_Z : 0u) | (v & 0xC0u));
+                break;
+
+            /* ADC */
+            case 0x69: FAST_ADC(FAST_F8()); break;
+            case 0x65: FAST_ADC(ram[FAST_F8()]); break;
+            case 0x75: FAST_ADC(ram[(uint8_t)(FAST_F8() + x)]); break;
+            case 0x6D: FAST_ADC(FAST_RD(FAST_F16())); break;
+            case 0x7D: FAST_ADC(FAST_RD((uint16_t)(FAST_F16() + x))); break;
+            case 0x79: FAST_ADC(FAST_RD((uint16_t)(FAST_F16() + y))); break;
+            case 0x61: FAST_ADC(FAST_RD(FAST_IZX())); break;
+            case 0x71: FAST_ADC(FAST_RD(FAST_IZY())); break;
+
+            /* SBC */
+            case 0xE9: FAST_ADC((uint8_t)(FAST_F8() ^ 0xFFu)); break;
+            case 0xE5: FAST_ADC((uint8_t)(ram[FAST_F8()] ^ 0xFFu)); break;
+            case 0xF5: FAST_ADC((uint8_t)(ram[(uint8_t)(FAST_F8() + x)] ^ 0xFFu)); break;
+            case 0xED: FAST_ADC((uint8_t)(FAST_RD(FAST_F16()) ^ 0xFFu)); break;
+            case 0xFD: FAST_ADC((uint8_t)(FAST_RD((uint16_t)(FAST_F16() + x)) ^ 0xFFu)); break;
+            case 0xF9: FAST_ADC((uint8_t)(FAST_RD((uint16_t)(FAST_F16() + y)) ^ 0xFFu)); break;
+            case 0xE1: FAST_ADC((uint8_t)(FAST_RD(FAST_IZX()) ^ 0xFFu)); break;
+            case 0xF1: FAST_ADC((uint8_t)(FAST_RD(FAST_IZY()) ^ 0xFFu)); break;
+
+            /* CMP */
+            case 0xC9: FAST_CMP(a, FAST_F8()); break;
+            case 0xC5: FAST_CMP(a, ram[FAST_F8()]); break;
+            case 0xD5: FAST_CMP(a, ram[(uint8_t)(FAST_F8() + x)]); break;
+            case 0xCD: FAST_CMP(a, FAST_RD(FAST_F16())); break;
+            case 0xDD: FAST_CMP(a, FAST_RD((uint16_t)(FAST_F16() + x))); break;
+            case 0xD9: FAST_CMP(a, FAST_RD((uint16_t)(FAST_F16() + y))); break;
+            case 0xC1: FAST_CMP(a, FAST_RD(FAST_IZX())); break;
+            case 0xD1: FAST_CMP(a, FAST_RD(FAST_IZY())); break;
+
+            /* CPX */
+            case 0xE0: FAST_CMP(x, FAST_F8()); break;
+            case 0xE4: FAST_CMP(x, ram[FAST_F8()]); break;
+            case 0xEC: FAST_CMP(x, FAST_RD(FAST_F16())); break;
+
+            /* CPY */
+            case 0xC0: FAST_CMP(y, FAST_F8()); break;
+            case 0xC4: FAST_CMP(y, ram[FAST_F8()]); break;
+            case 0xCC: FAST_CMP(y, FAST_RD(FAST_F16())); break;
+
+            /* INC / DEC / INX / DEX / INY / DEY */
+            case 0xE6: addr = FAST_F8(); v = (uint8_t)(ram[addr] + 1u); ram[addr] = v; FAST_ZN(v); break;
+            case 0xF6: addr = (uint8_t)(FAST_F8() + x); v = (uint8_t)(ram[addr] + 1u); ram[addr] = v; FAST_ZN(v); break;
+            case 0xEE: addr = FAST_F16(); v = (uint8_t)(FAST_RD(addr) + 1u); FAST_WR(addr, v); FAST_ZN(v); break;
+            case 0xFE: addr = (uint16_t)(FAST_F16() + x); v = (uint8_t)(FAST_RD(addr) + 1u); FAST_WR(addr, v); FAST_ZN(v); break;
+
+            case 0xC6: addr = FAST_F8(); v = (uint8_t)(ram[addr] - 1u); ram[addr] = v; FAST_ZN(v); break;
+            case 0xD6: addr = (uint8_t)(FAST_F8() + x); v = (uint8_t)(ram[addr] - 1u); ram[addr] = v; FAST_ZN(v); break;
+            case 0xCE: addr = FAST_F16(); v = (uint8_t)(FAST_RD(addr) - 1u); FAST_WR(addr, v); FAST_ZN(v); break;
+            case 0xDE: addr = (uint16_t)(FAST_F16() + x); v = (uint8_t)(FAST_RD(addr) - 1u); FAST_WR(addr, v); FAST_ZN(v); break;
+
+            case 0xE8: x = (uint8_t)(x + 1u); FAST_ZN(x); break;
+            case 0xCA: x = (uint8_t)(x - 1u); FAST_ZN(x); break;
+            case 0xC8: y = (uint8_t)(y + 1u); FAST_ZN(y); break;
+            case 0x88: y = (uint8_t)(y - 1u); FAST_ZN(y); break;
+
+            /* ASL */
+            case 0x0A: p = (uint8_t)((p & ~FLAG_C) | ((a >> 7) & 1u)); a = (uint8_t)(a << 1); FAST_ZN(a); break;
+            case 0x06: addr = FAST_F8(); v = ram[addr]; p = (uint8_t)((p & ~FLAG_C) | ((v >> 7) & 1u)); v = (uint8_t)(v << 1); ram[addr] = v; FAST_ZN(v); break;
+            case 0x16: addr = (uint8_t)(FAST_F8() + x); v = ram[addr]; p = (uint8_t)((p & ~FLAG_C) | ((v >> 7) & 1u)); v = (uint8_t)(v << 1); ram[addr] = v; FAST_ZN(v); break;
+            case 0x0E: addr = FAST_F16(); goto f_asl;
+            case 0x1E: addr = (uint16_t)(FAST_F16() + x);
+            f_asl:
+                v = FAST_RD(addr); p = (uint8_t)((p & ~FLAG_C) | ((v >> 7) & 1u)); v = (uint8_t)(v << 1); FAST_WR(addr, v); FAST_ZN(v); break;
+
+            /* LSR */
+            case 0x4A: p = (uint8_t)((p & ~FLAG_C) | (a & 1u)); a >>= 1; FAST_ZN(a); break;
+            case 0x46: addr = FAST_F8(); v = ram[addr]; p = (uint8_t)((p & ~FLAG_C) | (v & 1u)); v >>= 1; ram[addr] = v; FAST_ZN(v); break;
+            case 0x56: addr = (uint8_t)(FAST_F8() + x); v = ram[addr]; p = (uint8_t)((p & ~FLAG_C) | (v & 1u)); v >>= 1; ram[addr] = v; FAST_ZN(v); break;
+            case 0x4E: addr = FAST_F16(); goto f_lsr;
+            case 0x5E: addr = (uint16_t)(FAST_F16() + x);
+            f_lsr:
+                v = FAST_RD(addr); p = (uint8_t)((p & ~FLAG_C) | (v & 1u)); v >>= 1; FAST_WR(addr, v); FAST_ZN(v); break;
+
+            /* ROL */
+            case 0x2A: tmp = p & FLAG_C; p = (uint8_t)((p & ~FLAG_C) | ((a >> 7) & 1u)); a = (uint8_t)((a << 1) | tmp); FAST_ZN(a); break;
+            case 0x26: addr = FAST_F8(); v = ram[addr]; tmp = p & FLAG_C; p = (uint8_t)((p & ~FLAG_C) | ((v >> 7) & 1u)); v = (uint8_t)((v << 1) | tmp); ram[addr] = v; FAST_ZN(v); break;
+            case 0x36: addr = (uint8_t)(FAST_F8() + x); v = ram[addr]; tmp = p & FLAG_C; p = (uint8_t)((p & ~FLAG_C) | ((v >> 7) & 1u)); v = (uint8_t)((v << 1) | tmp); ram[addr] = v; FAST_ZN(v); break;
+            case 0x2E: addr = FAST_F16(); goto f_rol;
+            case 0x3E: addr = (uint16_t)(FAST_F16() + x);
+            f_rol:
+                v = FAST_RD(addr); tmp = p & FLAG_C; p = (uint8_t)((p & ~FLAG_C) | ((v >> 7) & 1u)); v = (uint8_t)((v << 1) | tmp); FAST_WR(addr, v); FAST_ZN(v); break;
+
+            /* ROR */
+            case 0x6A: tmp = (uint8_t)((p & FLAG_C) << 7); p = (uint8_t)((p & ~FLAG_C) | (a & 1u)); a = (uint8_t)((a >> 1) | tmp); FAST_ZN(a); break;
+            case 0x66: addr = FAST_F8(); v = ram[addr]; tmp = (uint8_t)((p & FLAG_C) << 7); p = (uint8_t)((p & ~FLAG_C) | (v & 1u)); v = (uint8_t)((v >> 1) | tmp); ram[addr] = v; FAST_ZN(v); break;
+            case 0x76: addr = (uint8_t)(FAST_F8() + x); v = ram[addr]; tmp = (uint8_t)((p & FLAG_C) << 7); p = (uint8_t)((p & ~FLAG_C) | (v & 1u)); v = (uint8_t)((v >> 1) | tmp); ram[addr] = v; FAST_ZN(v); break;
+            case 0x6E: addr = FAST_F16(); goto f_ror;
+            case 0x7E: addr = (uint16_t)(FAST_F16() + x);
+            f_ror:
+                v = FAST_RD(addr); tmp = (uint8_t)((p & FLAG_C) << 7); p = (uint8_t)((p & ~FLAG_C) | (v & 1u)); v = (uint8_t)((v >> 1) | tmp); FAST_WR(addr, v); FAST_ZN(v); break;
+
+            /* Branches */
+            case 0x10: FAST_BR((p & FLAG_N) == 0u); break;
+            case 0x30: FAST_BR((p & FLAG_N) != 0u); break;
+            case 0x50: FAST_BR((p & FLAG_V) == 0u); break;
+            case 0x70: FAST_BR((p & FLAG_V) != 0u); break;
+            case 0x90: FAST_BR((p & FLAG_C) == 0u); break;
+            case 0xB0: FAST_BR((p & FLAG_C) != 0u); break;
+            case 0xD0: FAST_BR((p & FLAG_Z) == 0u); break;
+            case 0xF0: FAST_BR((p & FLAG_Z) != 0u); break;
+
+            /* Jumps & Calls */
+            case 0x4C: pc = FAST_F16(); break;
+            case 0x6C: {
+                uint16_t ptr = FAST_F16();
+                uint16_t hi_ptr = (uint16_t)((ptr & 0xFF00u) | ((ptr + 1u) & 0x00FFu));
+                pc = (uint16_t)(FAST_RD(ptr) | ((uint16_t)FAST_RD(hi_ptr) << 8));
+                break;
+            }
+            case 0x20: {
+                uint16_t target = FAST_F16();
+                uint16_t ret = (uint16_t)(pc - 1u);
+                FAST_PUSH((uint8_t)(ret >> 8));
+                FAST_PUSH((uint8_t)(ret & 0xFFu));
+                pc = target;
+                break;
+            }
+            case 0x60: {
+                uint8_t lo = FAST_PULL();
+                uint8_t hi = FAST_PULL();
+                pc = (uint16_t)(((uint16_t)(lo | ((uint16_t)hi << 8))) + 1u);
+                break;
+            }
+            case 0x40: {
+                p = (uint8_t)((FAST_PULL() & ~FLAG_B) | FLAG_U);
+                uint8_t lo = FAST_PULL();
+                uint8_t hi = FAST_PULL();
+                pc = (uint16_t)(lo | ((uint16_t)hi << 8));
+                st->a = a; st->x = x; st->y = y; st->s = s; st->p = p; st->pc = pc;
+                return (pc == st->idle_pc) ? GAP_OK : GAP_ERR_BAD_RTI;
+            }
+            case 0x00: {
+                pc = (uint16_t)(pc + 1u);
+                FAST_PUSH((uint8_t)(pc >> 8));
+                FAST_PUSH((uint8_t)(pc & 0xFFu));
+                FAST_PUSH((uint8_t)(p | FLAG_B | FLAG_U));
+                p |= FLAG_I;
+                pc = (uint16_t)(prg[0x7FFEu] | ((uint16_t)prg[0x7FFFu] << 8));
+                break;
+            }
+
+            /* Flags & NOP */
+            case 0x18: p &= (uint8_t)~FLAG_C; break;
+            case 0x38: p |= FLAG_C; break;
+            case 0x58: p &= (uint8_t)~FLAG_I; break;
+            case 0x78: p |= FLAG_I; break;
+            case 0xB8: p &= (uint8_t)~FLAG_V; break;
+            case 0xD8: p &= (uint8_t)~FLAG_D; break;
+            case 0xF8: p |= FLAG_D; break;
+            case 0xEA: break;
+
+            default:
+                st->a = a; st->x = x; st->y = y; st->s = s; st->p = p; st->pc = pc;
+                return GAP_ERR_UNOFFICIAL;
+        }
+    }
+    st->a = a; st->x = x; st->y = y; st->s = s; st->p = p; st->pc = pc;
+    return GAP_ERR_STEP_LIMIT;
 }

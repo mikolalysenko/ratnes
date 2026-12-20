@@ -98,8 +98,11 @@ static uint8_t l_read(LState *st, const NromRom *rom, uint16_t addr) {
         if (!(st->port_strobe & 1u)) {
             st->port_shift[port] = (uint8_t)((st->port_shift[port] >> 1) | 0x80u);
         }
-        /* Upper bits 5..7 are open bus in hardware; bit 1..4 are 0 for std pad.
-           In L, controller read returns bit 0 (or with arbitrary upper bits). */
+        /* Upper bits 5..7 are open bus in hardware; bits 1..4 are 0 for std pad
+           (matching crates/nes/specs/MemoryMap.antt read_joy_val). */
+        if (st->use_rng_oracle) {
+            return (uint8_t)((xorshift64_byte(&st->rng_state) & 0xE0u) | bit);
+        }
         return bit;
     }
     /* Other I/O or unmapped: oracle */
@@ -466,57 +469,103 @@ static uint8_t sample_val(Val v, uint64_t *rng) {
 static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samples, uint64_t seed) {
     FILE *f = fopen(cert_path, "rb");
     if (!f) { fprintf(stderr, "Cannot open cert: %s\n", cert_path); return 1; }
-    uint8_t magic[CERT_MAGIC_LEN];
     CertHeader hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    if (fread(magic, 1, CERT_MAGIC_LEN, f) != CERT_MAGIC_LEN ||
-        memcmp(magic, CERT_MAGIC, CERT_MAGIC_LEN) != 0 ||
-        !cert_r_u64(f, &hdr.rom_hash) ||
-        !cert_r_u16(f, &hdr.idle_pc) ||
-        !cert_r_u8(f, &hdr.init_kind) ||
-        !cert_r_u8(f, &hdr.n_scope) || hdr.n_scope > CERT_MAX_SCOPE ||
-        !cert_r_u32(f, &hdr.n_nodes) ||
-        !cert_r_u32(f, &hdr.init_node_id) ||
-        !cert_r_u32(f, &hdr.n_idle_edges) ||
-        !cert_r_u32(f, &hdr.n_body_edges)) {
+    if (!cert_read_header(f, &hdr)) {
         fprintf(stderr, "Bad cert header\n"); fclose(f); return 1;
-    }
-    for (int s = 0; s < hdr.n_scope; s++) {
-        if (!cert_r_u16(f, &hdr.scope[s].addr) ||
-            !cert_r_u8(f, &hdr.scope[s].val) ||
-            !cert_r_u8(f, &hdr.scope[s].is_neq)) {
-            fclose(f); return 1;
-        }
     }
     if (hdr.init_kind == CERT_INIT_IDLE_RAM) {
         uint8_t dummy[2048];
         if (fread(dummy, 1, 2048, f) != 2048) { fclose(f); return 1; }
     }
+    if (hdr.n_ram_chunks == 0) { fclose(f); return 1; }
 
-    AbsState *idle_all = (AbsState *)calloc(hdr.n_nodes, sizeof(AbsState));
-    bool     *idle_in  = (bool *)calloc(hdr.n_nodes, sizeof(bool));
+    /* Read deduplicated 64-byte RAM chunks */
+    uint8_t **cpages = NULL;
+    uint32_t  n_cpages = 0, cap_cpages = 0, c_used = 0;
+    const uint32_t PAGE_SZ = 16u * 1024u * 1024u;
+    uint32_t *c_page = (uint32_t *)malloc(hdr.n_ram_chunks * sizeof(uint32_t));
+    uint32_t *c_off  = (uint32_t *)malloc(hdr.n_ram_chunks * sizeof(uint32_t));
+    uint16_t *c_len  = (uint16_t *)malloc(hdr.n_ram_chunks * sizeof(uint16_t));
+    for (uint32_t ci = 0; ci < hdr.n_ram_chunks; ci++) {
+        uint16_t len = 0;
+        if (!cert_r_u16(f, &len) || len == 0u || len > CERT_CHUNK_PACK_MAX) {
+            for (uint32_t p = 0; p < n_cpages; p++) free(cpages[p]);
+            free(cpages); free(c_page); free(c_off); free(c_len); fclose(f); return 1;
+        }
+        if (n_cpages == 0 || c_used + len > PAGE_SZ) {
+            if (n_cpages == cap_cpages) {
+                cap_cpages = cap_cpages ? cap_cpages * 2u : 16u;
+                cpages = (uint8_t **)realloc(cpages, cap_cpages * sizeof(uint8_t *));
+            }
+            cpages[n_cpages++] = (uint8_t *)malloc(PAGE_SZ);
+            c_used = 0u;
+        }
+        uint32_t pi = n_cpages - 1u;
+        if (fread(cpages[pi] + c_used, 1, len, f) != len) {
+            for (uint32_t p = 0; p < n_cpages; p++) free(cpages[p]);
+            free(cpages); free(c_page); free(c_off); free(c_len); fclose(f); return 1;
+        }
+        c_page[ci] = pi; c_off[ci] = c_used; c_len[ci] = len;
+        c_used += len;
+    }
+
+    uint32_t  cap_idle = 256u;
+    AbsState *idle_all = (AbsState *)malloc(cap_idle * sizeof(AbsState));
+    bool     *idle_in  = (bool *)malloc(cap_idle * sizeof(bool));
     uint32_t  n_idle_all = 0;
-    uint32_t *in_idx = (uint32_t *)malloc(hdr.n_nodes * sizeof(uint32_t));
+    uint32_t *in_idx = (uint32_t *)malloc(cap_idle * sizeof(uint32_t));
     uint32_t  n_in = 0;
+    uint8_t   meta_buf[CERT_META_PACK_MAX];
 
     for (uint32_t i = 0; i < hdr.n_nodes; i++) {
-        uint16_t pc; uint8_t is_idle, flags;
-        AbsState st;
-        if (!cert_r_u16(f, &pc) || !cert_r_u8(f, &is_idle) || !cert_r_u8(f, &flags) ||
-            !cert_read_state(f, &st)) {
+        uint16_t pc, mlen; uint8_t is_idle, flags;
+        uint32_t cids[CERT_RAM_CHUNKS];
+        bool ok = cert_r_u16(f, &pc) && cert_r_u8(f, &is_idle) && cert_r_u8(f, &flags);
+        for (uint32_t c = 0; ok && c < CERT_RAM_CHUNKS; c++) ok = cert_r_u32(f, &cids[c]);
+        if (ok) ok = cert_r_u16(f, &mlen);
+        if (!ok || mlen == 0u || mlen > CERT_META_PACK_MAX) {
+            for (uint32_t p = 0; p < n_cpages; p++) free(cpages[p]);
+            free(cpages); free(c_page); free(c_off); free(c_len);
             fclose(f); free(idle_all); free(idle_in); free(in_idx); return 1;
         }
-        if (is_idle) {
-            idle_all[n_idle_all] = st;
-            bool exits = (hdr.n_scope > 0 && cert_state_exits_scope(&st, hdr.n_scope, hdr.scope));
-            idle_in[n_idle_all] = !exits;
-            if (!exits) in_idx[n_in++] = n_idle_all;
-            n_idle_all++;
+        if (!is_idle) {
+            if (fseek(f, (long)mlen, SEEK_CUR) != 0) {
+                for (uint32_t p = 0; p < n_cpages; p++) free(cpages[p]);
+                free(cpages); free(c_page); free(c_off); free(c_len);
+                fclose(f); free(idle_all); free(idle_in); free(in_idx); return 1;
+            }
+            continue;
         }
+        AbsState st;
+        bool uok = (fread(meta_buf, 1, mlen, f) == mlen) && cert_unpack_meta(meta_buf, mlen, &st);
+        for (uint32_t c = 0; uok && c < CERT_RAM_CHUNKS; c++) {
+            if (cids[c] >= hdr.n_ram_chunks) { uok = false; break; }
+            uok = cert_unpack_chunk(cpages[c_page[cids[c]]] + c_off[cids[c]], c_len[cids[c]],
+                                    &st.ram[c * CERT_CHUNK_BYTES]);
+        }
+        if (!uok) {
+            for (uint32_t p = 0; p < n_cpages; p++) free(cpages[p]);
+            free(cpages); free(c_page); free(c_off); free(c_len);
+            fclose(f); free(idle_all); free(idle_in); free(in_idx); return 1;
+        }
+        if (n_idle_all == cap_idle) {
+            cap_idle *= 2u;
+            idle_all = (AbsState *)realloc(idle_all, cap_idle * sizeof(AbsState));
+            idle_in  = (bool *)realloc(idle_in, cap_idle * sizeof(bool));
+            in_idx   = (uint32_t *)realloc(in_idx, cap_idle * sizeof(uint32_t));
+        }
+        idle_all[n_idle_all] = st;
+        bool exits = (hdr.n_scope > 0 && cert_state_exits_scope(&st, hdr.n_scope, hdr.scope));
+        bool sat = (hdr.bound_n > 0 && st.ghost_tick >= hdr.bound_n);
+        idle_in[n_idle_all] = (!exits && !sat);
+        if (!exits && !sat) in_idx[n_in++] = n_idle_all;
+        n_idle_all++;
     }
+    for (uint32_t p = 0; p < n_cpages; p++) free(cpages[p]);
+    free(cpages); free(c_page); free(c_off); free(c_len);
     fclose(f);
     if (n_in == 0) {
-        fprintf(stderr, "No in-scope idle partitions in cert\n");
+        fprintf(stderr, "No in-scope non-saturated idle partitions in cert\n");
         free(idle_all); free(idle_in); free(in_idx); return 1;
     }
 
@@ -545,6 +594,39 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
         }
         st.p = cpu6502_norm_p(p);
         for (int a = 0; a < 2048; a++) st.ram[a] = sample_val(as->ram[a], &rng);
+        /* Enforce RelDiff and RelBudget membership in gamma(as) when sampling */
+        for (int ri = 0; ri < as->rel_diff_n; ri++) {
+            uint16_t a = as->rel_diff_a[ri], b = as->rel_diff_b[ri];
+            if (!val_has(as->rel_diff[ri], (uint8_t)(st.ram[a] - st.ram[b]))) {
+                Val cand = val_meet(as->ram[a], val_add_mod(val_const(st.ram[b]), as->rel_diff[ri]));
+                if (!val_is_bot(cand)) st.ram[a] = sample_val(cand, &rng);
+            }
+        }
+        for (int ri = 0; ri < as->rel_bud_n; ri++) {
+            if (as->rel_bud_sum[ri] >= 255u) continue;
+            uint16_t ctr = as->rel_bud_ctr[ri], lo = as->rel_bud_lo[ri], hi = as->rel_bud_hi[ri];
+            uint8_t w1 = as->rel_bud_w1[ri], w2 = as->rel_bud_w2[ri];
+            if (st.ram[ctr] > as->rel_bud_sum[ri]) {
+                Val cc = val_meet(as->ram[ctr], val_range(0, as->rel_bud_sum[ri]));
+                if (!val_is_bot(cc)) st.ram[ctr] = sample_val(cc, &rng);
+            }
+            int budget = (int)as->rel_bud_sum[ri] - (int)st.ram[ctr];
+            if (budget < 0) budget = 0;
+            Val non_w = val_top();
+            val_clr(&non_w, w1);
+            val_clr(&non_w, w2);
+            int cur_w = 0;
+            for (uint16_t a = lo; a <= hi; a++) {
+                if (st.ram[a] == w1 || st.ram[a] == w2) {
+                    if (cur_w < budget) {
+                        cur_w++;
+                    } else {
+                        Val alt = val_meet(as->ram[a], non_w);
+                        if (!val_is_bot(alt)) st.ram[a] = sample_val(alt, &rng);
+                    }
+                }
+            }
+        }
         st.nmi_enabled = true;
         st.in_reset = false;
         st.side_cond_ok = true;
@@ -553,25 +635,64 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
 
         uint8_t pad1 = xorshift64_byte(&rng);
         uint8_t pad2 = xorshift64_byte(&rng);
+        if (hdr.bound_n > 0 && as->ghost_tick == GHOST_PRE_START) {
+            /* Balance 50/50 between Start-not-held and Start-held on PRE_START */
+            if (k & 1) {
+                pad1 &= (uint8_t)~0x08u;
+                pad2 &= (uint8_t)~0x08u;
+            } else if (!((pad1 | pad2) & 0x08u)) {
+                pad1 |= 0x08u;
+            }
+        }
+        uint16_t next_g = GHOST_NONE;
+        if (hdr.bound_n > 0) {
+            if (as->ghost_tick == GHOST_PRE_START) {
+                next_g = (((pad1 | pad2) & 0x08u) != 0) ? 1u : GHOST_PRE_START;
+            } else {
+                next_g = (as->ghost_tick < hdr.bound_n) ? (uint16_t)(as->ghost_tick + 1u) : hdr.bound_n;
+            }
+        }
         if (!l_run_nmi(&st, rom, hdr.idle_pc, pad1, pad2, 2000000ULL)) {
             if (failed < 5) {
-                fprintf(stderr, "SAMPLE_FAIL[%d]: NMI failed (pc=$%04X illegal=%d side=%d)\n",
-                        k, st.pc, st.illegal_op, st.side_cond_ok);
+                fprintf(stderr, "SAMPLE_FAIL[%d]: NMI failed (pc=$%04X illegal=%d side=%d g=%u)\n",
+                        k, st.pc, st.illegal_op, st.side_cond_ok, as->ghost_tick);
+            }
+            failed++;
+            continue;
+        }
+        if (hdr.bound_n > 0 && next_g < hdr.bound_n &&
+            cert_ram_matches_goal(st.ram, hdr.n_goal, hdr.goal)) {
+            if (failed < 5) {
+                fprintf(stderr, "SAMPLE_FAIL[%d]: goal matched at next_g=%u < bound_n=%u\n",
+                        k, next_g, hdr.bound_n);
             }
             failed++;
             continue;
         }
 
-        /* Check post-state is covered by at least one idle partition in I */
+        /* Check post-state is covered by at least one idle partition in I with ghost <= next_g */
         bool covered = false;
         bool cov_in = false;
         for (uint32_t j = 0; j < n_idle_all; j++) {
             const AbsState *t = &idle_all[j];
+            if (hdr.bound_n > 0 && t->ghost_tick > next_g) continue;
             if (!val_has(t->a, st.a) || !val_has(t->x, st.x) ||
                 !val_has(t->y, st.y) || !val_has(t->s, st.s)) continue;
             bool ok = true;
             for (int a = 0; a < 2048; a++) {
                 if (!val_has(t->ram[a], st.ram[a])) { ok = false; break; }
+            }
+            for (int ri = 0; ok && ri < t->rel_diff_n; ri++) {
+                uint8_t d = (uint8_t)(st.ram[t->rel_diff_a[ri]] - st.ram[t->rel_diff_b[ri]]);
+                if (!val_has(t->rel_diff[ri], d)) ok = false;
+            }
+            for (int ri = 0; ok && ri < t->rel_bud_n; ri++) {
+                if (t->rel_bud_sum[ri] >= 255u) continue;
+                int sum = (int)st.ram[t->rel_bud_ctr[ri]];
+                for (uint16_t a = t->rel_bud_lo[ri]; a <= t->rel_bud_hi[ri]; a++) {
+                    if (st.ram[a] == t->rel_bud_w1[ri] || st.ram[a] == t->rel_bud_w2[ri]) sum++;
+                }
+                if (sum > (int)t->rel_bud_sum[ri]) ok = false;
             }
             if (ok) { covered = true; cov_in = idle_in[j]; break; }
         }
@@ -580,8 +701,8 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
             if (cov_in) stayed++; else exited++;
         } else {
             if (failed < 5) {
-                fprintf(stderr, "SAMPLE_FAIL[%d]: post-state outside I (pad1=%02X pad2=%02X)\n",
-                        k, pad1, pad2);
+                fprintf(stderr, "SAMPLE_FAIL[%d]: post-state outside I (g=%u->%u pad1=%02X pad2=%02X)\n",
+                        k, as->ghost_tick, next_g, pad1, pad2);
             }
             failed++;
         }
