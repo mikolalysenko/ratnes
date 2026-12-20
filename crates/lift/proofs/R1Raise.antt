@@ -1,0 +1,118 @@
+-- Raising the price of a completed segment is sound only if its
+-- old checker did not have to stop on budget exhaustion. Inspect
+-- the two minimum costs of each node, not all concrete costs.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Frontier use small
+from Rattle.lift.crate.proofs.R1Reuse use Layout, relocate
+from Rattle.lift.specs.Cert use
+    MemberClosed, MemberMatches, NodeMatches, NodeSatisfies,
+    goal_holds_spec, next_started, tick_cost
+from Rattle.lift.specs.Machine use LState
+from Rattle.lift.types use
+    abs-ExecNode as Node, cert-Certificate as Cert, cert-MemberRec as Entry
+from RattleGenerated.Prelude use Bool, List, Some, false, true, length, ◌≡◌
+from native.List use get_elem?, get_or
+from std.Logic use inl, inr
+from std.Path use refl
+
+-- A present lane must still cost strictly less than the old
+-- threshold even after the most expensive possible next event.
+abbrev pub Room : ℕ → Node → Type 0
+Room h u =
+    (u.cost.has_cf ≡ true → u.cost.cf + 1 < h)
+    × (u.cost.has_ct ≡ true → u.cost.ct + 1 < h)
+
+pub floor : (h : ℕ) (u : Node) (b : Bool) (s : LState) (c : ℕ) →
+    Room h u → NodeMatches u b s c →
+    (d : ℕ) × (d ≤ c) × (d + 1 < h) × NodeMatches u b s d
+floor h u false s c room hit =
+    let at = hit.1.0 refl in
+    (u.cost.cf, at.1, room.0 at.0,
+        (hit.0, (λ _. (at.0, omega), λ bad. absurd (grind only bad))))
+floor h u true s c room hit =
+    let at = hit.1.1 refl in
+    (u.cost.ct, at.1, room.1 at.0,
+        (hit.0, (λ bad. absurd (grind only bad), λ _. (at.0, omega))))
+
+pub more : (v : Node) (b : Bool) (s : LState) (c d : ℕ) →
+    NodeMatches v b s c → c ≤ d → NodeMatches v b s d
+more v b s c d hit le =
+    (hit.0, (λ eq. ((hit.1.0 eq).0, omega only (le, (hit.1.0 eq).1)),
+             λ eq. ((hit.1.1 eq).0, omega only (le, (hit.1.1 eq).1))))
+
+-- Use an old table local to the segment. Entries not used for
+-- discharge can be omitted, or given price zero, when producing
+-- the original node proofs. Row numbering need not be preserved.
+-- It must preserve the program, strengthen the safety checks we
+-- rely on and fund every possible nonzero exit by the same delta.
+pub record Exits (old new : Cert) (h price : ℕ) : Type 0 where
+    pub goal : (ram : List ℕ) → goal_holds_spec new.goals ram ≡ true →
+        goal_holds_spec old.goals ram ≡ true
+    pub dmc : new.require_dmc_silent ≡ true → old.require_dmc_silent ≡ true
+    pub cover : (k : ℕ) (m : Entry) (b : Bool) (s : LState) →
+        get_elem? old.members k ≡ Some m → MemberMatches old k b s → 0 < m.h →
+        (j : ℕ) × (v : Entry) × (get_elem? new.members j ≡ Some v)
+            × MemberMatches new j b s × (price + m.h ≤ h + v.h)
+
+pub raise : {prg : List ℕ} {old new : Cert} {h price : ℕ} {ns : List Node} {u : Node} →
+    Exits old new h price → Room h u → NodeSatisfies prg old h ns u →
+    NodeSatisfies prg new price ns u
+raise {h = h} {u = u} exits room prior b s c hit =
+    let (d, le, low, exact) = floor h u b s c room hit in
+    let (safe, silent, goal, next) = prior b s d exact in
+    (λ _. safe (omega only low),
+     λ live _. silent (exits.dmc live) (omega only low),
+     λ win. absurd (omega only (goal (exits.goal s.ram win), low)),
+     λ e z step.
+        let early : d + tick_cost b e < h = omega only (low, small b e) in
+        elim (next e z step) [
+            inl paid ↦ absurd (omega only (paid, early))
+          | inr progress ↦ elim progress [
+                inl (j, v, at, matched) ↦ inr (inl (j, v, at,
+                    more v (next_started b e) z (d + tick_cost b e) (c + tick_cost b e)
+                        matched (omega only le)))
+              | inr (k, m, at-k, member, enough) ↦
+                let w = exits.cover k m (next_started b e) z at-k member
+                    (omega only (enough, early)) in
+                inr (inr (w.0, w.1, w.2, w.3, omega only (w.4, enough, le))) ]
+        ])
+
+-- The producer can retain evidence of the old worklist. Ordinary
+-- MemberClosed alone would omit precisely the information needed
+-- to exclude the early stop. Split members can be rechecked.
+pub record Open (prg : List ℕ) (old : Cert) (i : ℕ) (h : ℕ) : Type 0 where
+    pub nodes : List Node
+    pub seed : Node
+    pub first : get_elem? nodes 0 ≡ Some seed
+    pub begin : (b : Bool) (s : LState) →
+        (length s.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or s.ram k 0 < 256) →
+        MemberMatches old i b s → NodeMatches seed b s 0
+    pub all : (j : ℕ) (u : Node) → get_elem? nodes j ≡ Some u →
+        Room h u × NodeSatisfies prg old h nodes u
+
+pub extend : {prg : List ℕ} {old new : Cert} {i j h : ℕ} →
+    Open prg old i h →
+    ((b : Bool) (s : LState) → MemberMatches new j b s → MemberMatches old i b s) →
+    ((m : Entry) → get_elem? new.members j ≡ Some m → Exits old new h m.h) →
+    MemberClosed prg new j
+extend segment starts exits m at =
+    (segment.nodes, segment.seed, segment.first,
+        λ b s valid hit. segment.begin b s valid (starts b s hit),
+        λ k u found. raise {u = u} (exits m at)
+            (segment.all k u found).0 (segment.all k u found).1)
+
+-- A testable sufficient condition for each exit, independent of
+-- the concrete state. Identical rows may relocate their RAM spans
+-- and use different routes to discharge the next obligations.
+pub mapped : {old new : Cert} {h price : ℕ} →
+    new.goals ≡ old.goals → new.require_dmc_silent ≡ old.require_dmc_silent →
+    ((k : ℕ) (m : Entry) → get_elem? old.members k ≡ Some m → 0 < m.h →
+        (j : ℕ) × (v : Entry) × Layout old new k j m v × (price + m.h ≤ h + v.h)) →
+    Exits old new h price
+mapped {old} {new} goals silent link = record {
+    goal = λ ram hit. rw goals at hit;
+    dmc = λ live. rw silent at live;
+    cover = λ k m b s at hit pos.
+        let (j, v, move, ok) = link k m at pos in
+        (j, v, move.second, relocate move b s hit, ok)
+}

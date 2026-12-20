@@ -1,0 +1,74 @@
+-- A refinement of the lifted machine. An edge represents one
+-- completed instruction window, with either placement of a tick.
+-- Tick-free windows consume a finite budget of physical bus grants.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.MachineProofs use lrun_append
+from Rattle.lift.crate.proofs.R1Actions use Readable, chunk, finish-events, finish-state, finish-run
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.specs.Machine use GoalPred, LEvent, LRun, LState, frames_after_start, l_power_on, run_nil
+from Rattle.lift.specs.R1 use
+    Check, Decodes, GameBoundSafe, Permitted, Plan, SafeAt, Spaced, before_op, cpu_trace, updated
+from RattleGenerated.Prelude use Bool, List, [], cond, false, length, not, true, ◌≡◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl
+
+-- Discard both boundary windows, even if most of their cycles
+-- belong to the gap. Ignore stalled cycles. Both choices weaken
+-- the filter in the safe direction.
+abbrev pub work : LState → Plan → ℕ
+work s p = length (cpu_trace s.regs p p.kind)
+
+abbrev pub age : ℕ → LState → Plan → ℕ
+age k s p = cond (p.early || p.late) 0 (k + work s p)
+
+abbrev pub Allowed : ℕ → Type 0
+Allowed n = 3 * n ≤ 89342
+
+pub tick : (k : ℕ) (s : LState) (p : Plan) → Allowed (age k s p) →
+    29781 ≤ k + work s p → (p.early || p.late) ≡ true
+tick k s p limited long = elim (cases-bit (p.early || p.late)) [
+    inl hit ↦ hit
+  | inr absent ↦ absurd (omega only (rw absent at limited, long)) ]
+
+pub record Edge (check : Check) (prg : List ℕ) (s : LState) (p : Plan) : Type 0 where
+    pub decoded : Decodes check s.regs p.mem p.kind
+    pub reads : Readable prg s p p.kind
+    pub allowed : Permitted (before_op s p) p.kind
+    pub timer : Spaced prg s p
+    pub run : LRun prg s (chunk p) (updated prg s p)
+
+pub data Path (check : Check) (prg : List ℕ) : ℕ → List LEvent → LState → Type 0 where
+    power : Path check prg 0 [] (l_power_on prg)
+    retire : {k : ℕ} {es : List LEvent} {s : LState} (p : Plan) →
+        Path check prg k es s → Edge check prg s p → Allowed (age k s p) →
+        Path check prg (age k s p) (es ++ chunk p) (updated prg s p)
+
+pub forget : {check : Check} {prg : List ℕ} {k : ℕ} {es : List LEvent} {s : LState} →
+    Path check prg k es s → LRun prg (l_power_on prg) es s
+forget power = run_nil
+forget (retire p past edge _) = lrun_append (forget past) edge.run
+
+-- A final observation may end on the very cycle that completes
+-- a write. Include the last instruction without the closing tick
+-- and without imposing the age cap on this partial observation.
+pub record Bound (check : Check) (prg : List ℕ) (g : GoalPred) (d : ℕ) (wait : Bool) : Type 0 where
+    pub safe : (k : ℕ) (es : List LEvent) (s : LState) → Path check prg k es s →
+        frames_after_start (not wait) es < d → SafeAt check prg s
+    pub goal : (k : ℕ) (es : List LEvent) (s : LState) → Path check prg k es s →
+        g s.ram ≡ true → d ≤ frames_after_start (not wait) es
+    pub last : (k : ℕ) (es : List LEvent) (s : LState) → Path check prg k es s →
+        (p : Plan) → Decodes check s.regs p.mem p.kind → Readable prg s p p.kind →
+        g (finish-state prg s p p.kind).ram ≡ true →
+        d ≤ frames_after_start (not wait) (es ++ finish-events p p.kind)
+
+pub relax : (check : Check) (prg : List ℕ) (g : GoalPred) (d : ℕ) (wait : Bool) →
+    GameBoundSafe check prg g d wait → Bound check prg g d wait
+relax check prg g d wait game = record {
+    safe = λ k es s path. (game es s (forget path)).1;
+    goal = λ k es s path. (game es s (forget path)).0;
+    last = λ k es s path p dec reads.
+        (game (es ++ finish-events p p.kind) (finish-state prg s p p.kind)
+            (lrun_append (forget path) (finish-run check prg s p p.kind dec reads))).0
+}
