@@ -1,0 +1,179 @@
+//! A checked alternate layout for the RAM records in RLFT v1.
+//! No expansion, host state or trust in a compressor. See docs/semantics-lift.md.
+#![dialect(Rust)]
+
+use crate::cert::{
+    Certificate, CertError, RamRec, VerifiedClaim,
+    check_certificate_core, parse_cert_tables, read_u16, read_u32,
+};
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+// Preserve the raw path in cert.rt. Its other path used to serve
+// only typed certificates, for which count is always zero.
+enum Source {
+    Typed,
+    Blocks32,
+}
+
+fn source(count: usize) -> Source
+    ensures kind { result ≡ specs.blocks.source count }
+{
+    if count == 0 { Source::Typed } else { Source::Blocks32 }
+}
+
+pub(crate) fn len(cert: &Certificate, pages: &[u8], count: usize) -> usize
+    ensures value { result ≡ length (specs.blocks.table cert.now pages.now count) }
+{
+    let mode = source(count);
+    match mode {
+        Source::Typed => cert.ram_entries.len(),
+        Source::Blocks32 => count,
+    }
+}
+
+// This mask cannot pass validation of a member that uses this slot.
+// The accessor is total even on a non-validated sidecar.
+fn absent() -> RamRec
+    ensures value { result ≡ specs.blocks.absent }
+{
+    RamRec { addr: 0, val: 0, mask: 0 }
+}
+
+fn fetch(pages: &[u8], offset: usize) -> RamRec
+    requires bounded { offset + 4 < 18446744073709551616 }
+    ensures value { result ≡ specs.blocks.record_at pages.now offset }
+{
+    if offset + 4 > pages.len() {
+        return absent();
+    }
+    RamRec {
+        addr: read_u16(pages, offset),
+        val: pages[offset + 2],
+        mask: pages[offset + 3],
+    }
+}
+
+fn lookup(pages: &[u8], count: usize, idx: usize) -> RamRec
+    ensures value { result ≡ specs.blocks.lookup pages.now count idx }
+{
+    if count > 4_294_967_296 || idx >= 4_294_967_296 {
+        return absent();
+    }
+    let p = 16 + (idx / 32) * 4;
+    if p + 4 > pages.len() {
+        return absent();
+    }
+    let id = read_u32(pages, p) as usize;
+    let base = 16 + (count / 32) * 4;
+    fetch(pages, base + id * 128 + (idx % 32) * 4)
+}
+
+pub(crate) fn read(cert: &Certificate, pages: &[u8], count: usize, idx: usize) -> RamRec
+    requires bounded { idx < length (specs.blocks.table cert.now pages.now count) }
+    ensures value { get_elem? (specs.blocks.table cert.now pages.now count) idx ≡ some result }
+{
+    let mode = source(count);
+    match mode {
+        Source::Typed => cert.ram_entries[idx],
+        Source::Blocks32 => lookup(pages, count, idx),
+    }
+}
+
+fn directory(pages: &[u8], n: usize, size: u32) -> Result<(), CertError>
+    requires bounded { 16 + n * 4 ≤ length pages.now }
+{
+    let mut i = 0;
+    while i < n {
+        if read_u32(pages, 16 + i * 4) >= size {
+            return Err(CertError::BadBounds);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn dictionary(pages: &[u8], start: usize, n: usize) -> Result<(), CertError>
+    requires bounded { start + n * 4 ≤ length pages.now }
+{
+    let mut i = 0;
+    while i < n {
+        let p = start + i * 4;
+        let addr = read_u16(pages, p);
+        let v = pages[p + 2];
+        let mask = pages[p + 3];
+        if addr >= 2048 || (mask == 0 && (addr != 0 || v != 0)) {
+            return Err(CertError::BadBounds);
+        }
+        if (v & !mask) != 0 {
+            return Err(CertError::NonCanonicalByte);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn validate(pages: &[u8]) -> Result<usize, CertError> {
+    if pages.len() < 16 {
+        return Err(CertError::BadLength);
+    }
+    if read_u32(pages, 0) != 0x4B4C4252 { // RBLK
+        return Err(CertError::BadMagic);
+    }
+    if read_u16(pages, 4) != 1 || pages[6] != 5 {
+        return Err(CertError::BadVersion);
+    }
+    if pages[7] != 0 {
+        return Err(CertError::BadReserved);
+    }
+    let n = read_u32(pages, 8) as usize;
+    let size = read_u32(pages, 12);
+    if n == 0 || n > 134_217_728 || size == 0 || (size as usize) > n {
+        return Err(CertError::BadCount);
+    }
+    let start = 16 + n * 4;
+    let records = (size as usize) * 32;
+    if start + records * 4 != pages.len() {
+        return Err(CertError::BadLength);
+    }
+    directory(pages, n, size)?;
+    dictionary(pages, start, records)?;
+    Ok(n * 32)
+}
+
+/// The threshold, goals and flags come from RLFT metadata. Even a
+/// malicious choice of pages has to pass the same R3 checker.
+pub fn verify_packed_claim(
+    prg: &[u8], bytes: &[u8], pages: &[u8],
+) -> Result<VerifiedClaim, CertError>
+    ensures r3 {
+        (cl : types.cert-VerifiedClaim) → result ≡ Ok cl
+        → (cl.bound_t ≡ specs.cert_bytes_bound_t bytes.now)
+          × (cl.flags ≡ specs.cert_bytes_flags bytes.now)
+          × (cl.wait_for_start ≡ specs.cert_bytes_wait_for_start bytes.now)
+          × (cl.require_dmc_silent ≡ specs.cert_bytes_require_dmc_silent bytes.now)
+          × (cl.prg_len ≡ specs.cert_bytes_prg_len bytes.now)
+          × (cl.goals ≡ specs.cert_bytes_goals bytes.now)
+          × specs.GameBoundSafe specs.safe_instr prg.now
+              (specs.goal_holds_spec cl.goals)
+              cl.bound_t
+              cl.wait_for_start
+          × (cl.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now cl.bound_t cl.wait_for_start)
+    }
+{
+    let (cert, flags, _, rc) = parse_cert_tables(bytes, true, false)?;
+    if rc != 0 {
+        return Err(CertError::BadCount);
+    }
+    let count = validate(pages)?;
+    let t = check_certificate_core(prg, &cert, pages, 0, count, false)?;
+    Ok(VerifiedClaim {
+        bound_t: t,
+        flags,
+        wait_for_start: cert.wait_for_start,
+        require_dmc_silent: cert.require_dmc_silent,
+        prg_len: cert.prg_len,
+        goals: cert.goals,
+    })
+}

@@ -291,18 +291,179 @@ def default_ratnes_bin():
     return "ratnes"
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Play a ROM in a browser via `ratnes pipe`.")
-    parser.add_argument("rom", help="Path to an iNES or NES 2.0 ROM image")
-    parser.add_argument("--ratnes", default=default_ratnes_bin(), help="Path to ratnes executable")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080; 0 for free port)")
-    parser.add_argument("--movie", help="Optional .fm2 or .rnm movie to play")
-    parser.add_argument("--force", action="store_true", help="Ignore movie ROM hash mismatch")
-    parser.add_argument("--record", help="Optional .rnm output path for recording")
-    parser.add_argument("--state", help="Savestate file path for Save/Load buttons")
-    args = parser.parse_args(argv)
+def run_tk_player(args):
+    """Run the reference tkinter front end backed by `ratnes serve`."""
+    import tkinter as tk
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import serve_client
 
+    client = serve_client.ServeClient(
+        args.ratnes,
+        args.rom,
+        region=args.region,
+        movie_out=args.movie_out,
+    )
+    lut = serve_client.build_rgb_lut(client.hello.region)
+    wav_sink = serve_client.WavSink(args.wav, client.hello.sample_rate) if args.wav else None
+    scale = max(1, min(6, int(args.scale)))
+
+    root = tk.Tk()
+    root.title(f"ratnes - {os.path.basename(args.rom)}")
+
+    held = set()
+    state = {
+        "paused": False,
+        "step_once": False,
+        "reset": False,
+        "power": False,
+        "frame": 0,
+        "status": "recording" if args.movie_out else "running",
+        "photo": None,
+        "closed": False,
+    }
+
+    key_to_btn = {
+        "x": serve_client.BTN_A,
+        "z": serve_client.BTN_B,
+        "return": serve_client.BTN_START,
+        "shift_l": serve_client.BTN_SELECT,
+        "shift_r": serve_client.BTN_SELECT,
+        "up": serve_client.BTN_UP,
+        "down": serve_client.BTN_DOWN,
+        "left": serve_client.BTN_LEFT,
+        "right": serve_client.BTN_RIGHT,
+    }
+
+    def pad0_bits():
+        mask = 0
+        for name, bit in key_to_btn.items():
+            if name in held:
+                mask |= bit
+        return mask
+
+    label = tk.Label(root, bg="black")
+    label.pack()
+
+    bar = tk.Frame(root)
+    bar.pack(fill=tk.X)
+    status_var = tk.StringVar(value=f"frame 0 | {state['status']}")
+
+    def refresh_status(note=None):
+        mode = "paused" if state["paused"] else "running"
+        rec = " | REC" if args.movie_out else ""
+        extra = f" | {note}" if note else ""
+        status_var.set(f"frame {state['frame']} | {mode}{rec}{extra}")
+
+    def save_slot(slot):
+        try:
+            client.save(slot)
+            refresh_status(f"saved slot {slot + 1}")
+        except serve_client.ServeError as exc:
+            refresh_status(f"save error: {exc}")
+
+    def load_slot(slot):
+        try:
+            ack = client.load(slot)
+            refresh_status(f"loaded slot {slot + 1} ({ack.state_len} B)")
+        except serve_client.ServeError as exc:
+            refresh_status(f"load error: {exc}")
+
+    def toggle_pause():
+        state["paused"] = not state["paused"]
+        refresh_status()
+
+    def step_once():
+        state["paused"] = True
+        state["step_once"] = True
+
+    tk.Button(bar, text="Pause/Play", command=toggle_pause).pack(side=tk.LEFT)
+    tk.Button(bar, text="Step", command=step_once).pack(side=tk.LEFT)
+    for slot in range(serve_client.SLOT_COUNT):
+        tk.Button(bar, text=f"S{slot + 1}", command=lambda s=slot: save_slot(s)).pack(side=tk.LEFT)
+        tk.Button(bar, text=f"L{slot + 1}", command=lambda s=slot: load_slot(s)).pack(side=tk.LEFT)
+    tk.Label(bar, textvariable=status_var).pack(side=tk.RIGHT, padx=6)
+
+    def shutdown():
+        if state["closed"]:
+            return
+        state["closed"] = True
+        try:
+            client.quit()
+        except Exception:
+            pass
+        client.close()
+        if wav_sink is not None:
+            wav_sink.close()
+        root.destroy()
+
+    def on_key_press(event):
+        sym = event.keysym.lower()
+        if sym in key_to_btn:
+            held.add(sym)
+        elif sym == "space":
+            toggle_pause()
+        elif sym in ("period", "f"):
+            step_once()
+        elif sym == "r":
+            state["reset"] = True
+        elif sym == "p":
+            state["power"] = True
+        elif sym in ("1", "2", "3", "4"):
+            slot = int(sym) - 1
+            if event.state & 0x0001 or event.state & 0x0004:
+                save_slot(slot)
+            else:
+                load_slot(slot)
+        elif sym in ("f1", "f2", "f3", "f4"):
+            save_slot(int(sym[1:]) - 1)
+        elif sym in ("q", "escape"):
+            shutdown()
+
+    def on_key_release(event):
+        held.discard(event.keysym.lower())
+
+    root.bind("<KeyPress>", on_key_press)
+    root.bind("<KeyRelease>", on_key_release)
+    root.protocol("WM_DELETE_WINDOW", shutdown)
+
+    frame_ms = 20 if client.hello.region in ("pal", "dendy") else 16
+
+    def tick():
+        if state["closed"]:
+            return
+        if not state["paused"] or state["step_once"]:
+            state["step_once"] = False
+            reset = state["reset"]
+            power = state["power"]
+            state["reset"] = False
+            state["power"] = False
+            try:
+                fdata = client.step(pad0_bits(), 0, reset=reset, power=power)
+            except serve_client.ServeError as exc:
+                refresh_status(f"error: {exc}")
+                state["paused"] = True
+            else:
+                state["frame"] = fdata.frame_index
+                if wav_sink is not None:
+                    wav_sink.write(fdata.audio)
+                ppm = serve_client.frame_to_ppm(
+                    fdata.video, lut, client.hello.width, client.hello.height
+                )
+                photo = tk.PhotoImage(data=ppm)
+                if scale > 1:
+                    photo = photo.zoom(scale, scale)
+                state["photo"] = photo
+                label.configure(image=photo)
+                refresh_status()
+        root.after(frame_ms, tick)
+
+    root.after(0, tick)
+    root.mainloop()
+    return 0
+
+
+def run_browser_player(args):
     with open(INDEX_HTML, "rb") as f:
         html_bytes = f.read()
 
@@ -320,7 +481,9 @@ def main(argv=None):
         record=args.record,
         state_file=state_file,
     )
-    server = http.server.ThreadingHTTPServer((args.host, args.port), make_handler(pipe, html_bytes))
+    host_arg = args.host if args.host is not None else "127.0.0.1"
+    port_arg = args.port if args.port is not None else 8080
+    server = http.server.ThreadingHTTPServer((host_arg, port_arg), make_handler(pipe, html_bytes))
     host, port = server.server_address
     print(f"ratnes play: http://{host}:{port}/", flush=True)
 
@@ -338,6 +501,38 @@ def main(argv=None):
         if tmp_dir is not None:
             tmp_dir.cleanup()
     return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Play a ROM via `ratnes serve` (tkinter) or `ratnes pipe` (browser)."
+    )
+    parser.add_argument("rom", help="Path to an iNES or NES 2.0 ROM image")
+    parser.add_argument("--ratnes", default=default_ratnes_bin(), help="Path to ratnes executable")
+    parser.add_argument("--tk", action="store_true", help="Use the tkinter front end (`ratnes serve`)")
+    parser.add_argument("--region", choices=("ntsc", "pal", "dendy"), help="Console region (serve mode)")
+    parser.add_argument("--movie-out", help="Record session to a native .rnm movie (serve mode)")
+    parser.add_argument("--wav", help="Write captured 48 kHz mono PCM samples to a WAV file (serve mode)")
+    parser.add_argument("--scale", type=int, default=2, help="Integer display zoom for tkinter mode (default: 2)")
+    # Browser viewer options (`ratnes pipe`, kept for compatibility with tests/test_pipe.py).
+    parser.add_argument("--host", default=None, help="Bind address for browser mode (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="HTTP port for browser mode (0 for free port)")
+    parser.add_argument("--movie", help="Optional .fm2 or .rnm movie to play (browser mode)")
+    parser.add_argument("--force", action="store_true", help="Ignore movie ROM hash mismatch (browser mode)")
+    parser.add_argument("--record", help="Optional .rnm output path for recording (browser mode)")
+    parser.add_argument("--state", help="Savestate file path for Save/Load buttons (browser mode)")
+    args = parser.parse_args(argv)
+
+    browser_requested = (
+        args.host is not None
+        or args.port is not None
+        or args.state is not None
+        or args.movie is not None
+        or args.record is not None
+    )
+    if args.tk or not browser_requested:
+        return run_tk_player(args)
+    return run_browser_player(args)
 
 
 if __name__ == "__main__":
