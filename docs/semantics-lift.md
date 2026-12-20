@@ -696,23 +696,23 @@ Measurements below compare round 4 against the round 5 **proof-checked**
      instruction strictly before `152` enables the DMC channel.
    - Conditional on Theorem R1 (NTSC only, standard US NES controllers, power-on
      `vblank = false`).
-4. **Latest `from-start` run** (`main` `6354c58d`, hosted run `50652512381`,
-   same flags, goals, and program checks): `accepted 155 clock=from-start`
-   (`577 s`, peak `782 MiB` on the shared builder; certificate is private and
-   not named or hashed here).
 
 ### What limits it
 
-1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.**
-   Even with straight-line stepping, exact+wild buckets, and zero-copy RAM
-   tables (152-frame file: ~2 min, ~721 MiB), each step still copies 4 KiB
-   across `AbsBus`/`StepOut` and allocates temporary `Vec`s in `abs_ops`.
-   An in-place `RamDelta` removes most remaining cost.
+1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.** Even with
+   straight-line stepping, exact+wild buckets, and zero-copy RAM tables (which
+   bring the 152-frame file down to ~2 minutes and ~721 MiB), each abstract
+   instruction step still copies the 4 KiB abstract RAM arrays across `AbsBus`
+   and `StepOut` and allocates small temporary `Vec`s in `abs_ops`. Replacing
+   `AbsBus`/`StepOut` RAM arrays with a small `RamDelta` applied in place along
+   straight-line runs would remove most of the remaining runtime.
 2. **Removing the 3× sprite-rotation phase multiplier in the generator.**
-   Masked indexed RAM writes preserve the byte beyond the sprite table under
-   a two-bit mask, but collapsing the three sprite-rotation phases also needs
-   a cut inside the table-update loop so unknown-phase carries do not branch
-   exponentially. That would cut demo members and steps roughly in thirds.
+   Masked indexed RAM writes are now proved and preserve the byte just beyond
+   the sprite table under a two-bit alignment mask, but collapsing the three
+   phases of the routine that rotates the order of the sprites in the generator
+   also requires cutting its sprite-table update loop so unknown-phase carries
+   do not branch exponentially. Doing so would cut the demonstration member and
+   step counts roughly in thirds.
 3. **No relation between bytes, and no arithmetic modulo a constant.** Closing
    the demonstration still needs four explicit phases of a frame counter modulo
    four and a split on one more of its bits, and a loop that counts down a table
@@ -774,3 +774,48 @@ contributing 11 baseline nodes and multi-frame `h = 2 → h = 1` closure):
 | 4. Multi-channel timer loop (`LDX #3; DEC $50,X; BNE; ... DEX; BPL`) | **Yes** | 1 member (50 nodes for 4 channels, `O(2^k)`) or 5 members (`KIND_UNTIL_PC` per channel, ≤ 11 nodes/member, linear `O(k)`). | None (`KIND_UNTIL_PC` at loop head eliminates exponential branching). |
 | 5. Multi-slot object loop + indirect jump table (5 slots × 4-entry `JMP ($0006)`) | **Yes via cutpoint + `KIND_SPLIT`** (no with 1 member) | 36 members (`1` entry + `5 × (3` splits `+ 4` leaves`)`, ≤ 11 nodes/leaf, linear `O(slots × entries)`). | Masked ROM table read + bounded multi-target `JMP (ind)` (~80–120 lines of proof) to avoid per-slot `KIND_SPLIT`. |
 
+
+### Optional block storage for RAM records
+
+In a large proof many members can agree on most of their RAM constraints.
+The following commands store those constraints once per distinct group of
+32 records. Use a directory outside the source tree for the input and output.
+
+```sh
+python3 tools/liftcheck/pack.py INPUT.rlft META.rlft PAGES.rblk
+liftcheck ROM META.rlft --blocks PAGES.rblk --expect-bound T
+```
+
+All of the usual `--expect-*` comparisons still apply. Check the intended
+clock, flags, goals and program too. The converter requires new output
+paths. It is an untrusted producer and never establishes a bound.
+
+`META.rlft` has the v1 layout, with zero physical RAM records. Member
+`ram_start` and `ram_len` address a **virtual** table. `PAGES.rblk`
+contains the following fields in little-endian order.
+
+| Offset | Contents |
+| --- | --- |
+| 0 | Four bytes `RBLK` |
+| 4 | `u16` version 1, `u8` block shift 5, `u8` reserved zero |
+| 8 | `u32` number `n` of virtual blocks, between 1 and 2^27 inclusive |
+| 12 | `u32` number `k` of stored blocks, between 1 and `n` inclusive |
+| 16 | `n` block IDs as `u32`, each less than `k` |
+| `16 + 4n` | Exactly `k` blocks of 32 consecutive four-byte RAM records each |
+
+For a record at index `i`, look up the block ID at `i / 32` and read
+slot `i % 32` of that block. Members can cross block boundaries or
+share a virtual range. The writer starts each distinct nonempty input
+slice in a fresh virtual block and fills unused slots with four zero
+bytes. A dictionary entry must be a valid RAM record or this padding.
+A member referencing padding fails validation because its mask is zero.
+Every referenced slice still has to be in range and strictly sorted.
+
+[The checker](../crates/lift/src/cert_packed.rt) uses the same
+`check_certificate_core` and R3 guarantee. The specification expands
+the requested slots into one logical list. The executable reads them
+by index and does not allocate that list. A verdict binds the metadata
+and the actual program to the checked claim. It says nothing about
+equivalence to a separate original file. Unused or overlapping input
+records need not be preserved. The number of proof obligations and the
+cost of checking abstract steps may stay large even when the files shrink.
