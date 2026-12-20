@@ -453,11 +453,13 @@ is **not** changed here (Dendy line `291` is #27, tracked separately).
 
 ### Step 5: The three failing pictures (investigation only; no code change)
 
-- **`blargg_ppu_tests_2005.09.15b/power_up_palette.nes` (`fail $02`):**
+- **`blargg_ppu_tests_2005.09.15b/power_up_palette.nes` (`fail $02` by default; `pass` with `--power-on-palette blargg-nes`):**
   Blargg's `readme.txt` explicitly says: *"Reports whether initial values in palette at
   power-up match those that my NES has. These values are probably unique to my NES. 1) Palette
-  matches, 2) Palette differs from table."* `ratnes` intentionally defaults
-  `Ppu::power_on_palette` to all zeros (`docs/nondeterminism.md`). Not a PPU bug.
+  matches, 2) Palette differs from table."* `ratnes` keeps `Ppu::power_on_palette` defaulted to
+  all zeros (`zero`) so the default power-on state stays bit-identical, and exposes the
+  `blargg-nes` preset (`crates/ppu/src/palette.rt`) via `ratnes run --power-on-palette blargg-nes`
+  (`docs/nondeterminism.md`). Not a PPU bug.
 - **`scanline/scanline.nes` and `scanline-a1/scanline.nes` (`fail frame 120: 0 err px; frame 121: 10 err px`):**
   All 10 error pixels on frame 121 are white pixels in **`test1`** (`y = 53, 59, 65, 67, 77,
   83, 89, 91`, toggling `$2001` bit 3), all at **`x = 200..201`** (the left edge of the first
