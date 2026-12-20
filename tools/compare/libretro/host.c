@@ -5,7 +5,7 @@
  * Usage:
  *   host CORE.dylib ROM.nes PAD OUT.ram [--input-offset D] [--frames N]
  *        [--opt KEY=VAL]... [--sysdir DIR] [--savedir DIR] [--meta OUT.json]
- *        [--quiet]
+ *        [--wram-out OUT.bin] [--vram-out OUT.bin] [--blargg-reset] [--quiet]
  *
  * Pass "-" for PAD when running with no input movie.
  */
@@ -37,7 +37,9 @@
 #define RETRO_DEVICE_ID_JOYPAD_A      8
 #define RETRO_DEVICE_ID_JOYPAD_MASK   256
 
+#define RETRO_MEMORY_SAVE_RAM   0
 #define RETRO_MEMORY_SYSTEM_RAM 2
+#define RETRO_MEMORY_VIDEO_RAM  3
 
 #define RETRO_ENVIRONMENT_SET_ROTATION               1
 #define RETRO_ENVIRONMENT_GET_OVERSCAN               2
@@ -57,7 +59,8 @@
 #define RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY         31
 #define RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO         32
 #define RETRO_ENVIRONMENT_SET_CONTROLLER_INFO        35
-#define RETRO_ENVIRONMENT_SET_MEMORY_MAPS            36
+#define RETRO_ENVIRONMENT_EXPERIMENTAL 0x10000
+#define RETRO_ENVIRONMENT_SET_MEMORY_MAPS            (36 | RETRO_ENVIRONMENT_EXPERIMENTAL)
 #define RETRO_ENVIRONMENT_SET_GEOMETRY               37
 #define RETRO_ENVIRONMENT_GET_LANGUAGE               39
 #define RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS   42
@@ -169,6 +172,22 @@ struct retro_core_options_v2_intl {
     struct retro_core_options_v2 *local;
 };
 
+struct retro_memory_descriptor {
+    uint64_t flags;
+    void *ptr;
+    size_t offset;
+    size_t start;
+    size_t select;
+    size_t disconnect;
+    size_t len;
+    const char *addrspace;
+};
+
+struct retro_memory_map {
+    const struct retro_memory_descriptor *descriptors;
+    unsigned num_descriptors;
+};
+
 typedef void (*retro_log_printf_t)(int level, const char *fmt, ...);
 struct retro_log_callback {
     retro_log_printf_t log;
@@ -214,6 +233,9 @@ static int g_overscan_queried = 0;
 static double g_fps = 0.0;
 static double g_sample_rate = 0.0;
 
+static struct retro_memory_descriptor *g_mem_descs = NULL;
+static size_t g_mem_descs_len = 0;
+
 static char *xstrdup(const char *s) {
     if (!s) return NULL;
     size_t n = strlen(s) + 1;
@@ -221,6 +243,75 @@ static char *xstrdup(const char *s) {
     if (!p) { perror("malloc"); exit(2); }
     memcpy(p, s, n);
     return p;
+}
+
+static void clear_mem_descs(void) {
+    for (size_t i = 0; i < g_mem_descs_len; i++) {
+        free((void *)g_mem_descs[i].addrspace);
+    }
+    free(g_mem_descs);
+    g_mem_descs = NULL;
+    g_mem_descs_len = 0;
+}
+
+static void save_mem_descs(const struct retro_memory_map *mm) {
+    clear_mem_descs();
+    if (!mm || !mm->descriptors || mm->num_descriptors == 0) return;
+    g_mem_descs = (struct retro_memory_descriptor *)calloc(
+        mm->num_descriptors, sizeof(struct retro_memory_descriptor));
+    if (!g_mem_descs) { perror("calloc"); exit(2); }
+    g_mem_descs_len = mm->num_descriptors;
+    for (size_t i = 0; i < g_mem_descs_len; i++) {
+        g_mem_descs[i] = mm->descriptors[i];
+        g_mem_descs[i].addrspace = mm->descriptors[i].addrspace
+            ? xstrdup(mm->descriptors[i].addrspace)
+            : NULL;
+    }
+}
+
+static const struct retro_memory_descriptor *find_cpu_desc(size_t addr) {
+    const size_t ppu_bit = (size_t)1 << 31;
+    for (size_t i = 0; i < g_mem_descs_len; i++) {
+        const struct retro_memory_descriptor *d = &g_mem_descs[i];
+        if (!d->ptr || d->len == 0) continue;
+        if (d->start & ppu_bit) continue;
+        if (d->addrspace && d->addrspace[0] != '\0' && strcmp(d->addrspace, "CPU") != 0) {
+            continue;
+        }
+        if (d->select == 0) {
+            if (addr >= d->start && addr < d->start + d->len) return d;
+        } else if (((addr ^ d->start) & d->select) == 0) {
+            size_t rel = (addr - d->start) & ~d->disconnect;
+            if (rel < d->len) return d;
+        }
+    }
+    return NULL;
+}
+
+static size_t read_mmap_wram(uint8_t out[8192]) {
+    size_t found = 0;
+    memset(out, 0, 8192);
+    for (size_t off = 0; off < 8192; off++) {
+        size_t addr = 0x6000 + off;
+        const struct retro_memory_descriptor *d = find_cpu_desc(addr);
+        if (!d) continue;
+        size_t rel = (d->select == 0) ? (addr - d->start) : ((addr - d->start) & ~d->disconnect);
+        if (rel >= d->len) continue;
+        out[off] = ((const uint8_t *)d->ptr)[d->offset + rel];
+        found++;
+    }
+    return found;
+}
+
+static const struct retro_memory_descriptor *find_nt_desc(void) {
+    for (size_t i = 0; i < g_mem_descs_len; i++) {
+        const struct retro_memory_descriptor *d = &g_mem_descs[i];
+        if (!d->ptr || d->len == 0 || !d->addrspace) continue;
+        if (strcmp(d->addrspace, "NTARAM") == 0 || strcmp(d->addrspace, "PPUNTA") == 0) {
+            return d;
+        }
+    }
+    return NULL;
 }
 
 static var_entry_t *find_or_add_var(const char *key) {
@@ -380,13 +471,15 @@ static bool env_cb(unsigned cmd, void *data) {
     case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
         *(bool *)data = false;
         return true;
+    case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
+        save_mem_descs((const struct retro_memory_map *)data);
+        return true;
     case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
     case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
     case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
     case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
     case RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS:
     case RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS:
-    case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
     case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY:
     case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK:
     case RETRO_ENVIRONMENT_SET_GEOMETRY:
@@ -530,7 +623,10 @@ static void write_json_str(FILE *fp, const char *s) {
 
 static void write_meta_json(const char *path, const struct retro_system_info *sys,
                             const uint8_t init_ram[16], size_t frames, int input_offset,
-                            size_t ram_size) {
+                            size_t ram_size, size_t save_ram_size, size_t video_ram_size,
+                            size_t mmap_wram_size, size_t mmap_nt_size,
+                            const char *wram_source, const char *vram_source,
+                            const char *mmap_nt_space) {
     FILE *fp = fopen(path, "wb");
     if (!fp) {
         fprintf(stderr, "error: cannot open meta output %s\n", path);
@@ -547,6 +643,16 @@ static void write_meta_json(const char *path, const struct retro_system_info *sy
     fprintf(fp, ",\n  \"supports_bitmask\": %s", g_supports_bitmask ? "true" : "false");
     fprintf(fp, ",\n  \"overscan_queried\": %s", g_overscan_queried ? "true" : "false");
     fprintf(fp, ",\n  \"system_ram_size\": %zu", ram_size);
+    fprintf(fp, ",\n  \"save_ram_size\": %zu", save_ram_size);
+    fprintf(fp, ",\n  \"video_ram_size\": %zu", video_ram_size);
+    fprintf(fp, ",\n  \"mmap_wram_size\": %zu", mmap_wram_size);
+    fprintf(fp, ",\n  \"mmap_nt_size\": %zu", mmap_nt_size);
+    fputs(",\n  \"wram_source\": ", fp);
+    write_json_str(fp, wram_source);
+    fputs(",\n  \"vram_source\": ", fp);
+    write_json_str(fp, vram_source);
+    fputs(",\n  \"mmap_nt_space\": ", fp);
+    write_json_str(fp, mmap_nt_space);
     fprintf(fp, ",\n  \"frames\": %zu", frames);
     fprintf(fp, ",\n  \"input_offset\": %d", input_offset);
     fputs(",\n  \"power_on_ram_first16\": \"", fp);
@@ -592,7 +698,8 @@ static void usage(void) {
     fprintf(stderr,
         "usage: host CORE.dylib ROM.nes PAD OUT.ram [--input-offset D] [--frames N]\n"
         "            [--opt KEY=VAL]... [--sysdir DIR] [--savedir DIR]\n"
-        "            [--meta OUT.json] [--quiet]\n");
+        "            [--meta OUT.json] [--wram-out OUT.bin] [--vram-out OUT.bin]\n"
+        "            [--blargg-reset] [--quiet]\n");
 }
 
 int main(int argc, char **argv) {
@@ -607,6 +714,9 @@ int main(int argc, char **argv) {
     int input_offset = 0;
     long req_frames = -1;
     const char *meta_path = NULL;
+    const char *wram_out_path = NULL;
+    const char *vram_out_path = NULL;
+    bool blargg_reset = false;
 
     for (int i = 5; i < argc; i++) {
         if (strcmp(argv[i], "--input-offset") == 0 && i + 1 < argc) {
@@ -619,6 +729,12 @@ int main(int argc, char **argv) {
             g_savedir = argv[++i];
         } else if (strcmp(argv[i], "--meta") == 0 && i + 1 < argc) {
             meta_path = argv[++i];
+        } else if (strcmp(argv[i], "--wram-out") == 0 && i + 1 < argc) {
+            wram_out_path = argv[++i];
+        } else if (strcmp(argv[i], "--vram-out") == 0 && i + 1 < argc) {
+            vram_out_path = argv[++i];
+        } else if (strcmp(argv[i], "--blargg-reset") == 0) {
+            blargg_reset = true;
         } else if (strcmp(argv[i], "--opt") == 0 && i + 1 < argc) {
             char *kv = xstrdup(argv[++i]);
             char *eq = strchr(kv, '=');
@@ -738,6 +854,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* Blargg $6000 = $81 reset-request state: 0=idle, 1=waiting, 2=cooldown */
+    int reset_state = 0;
+    int reset_wait = 0;
+
     for (size_t f = 0; f < frames; f++) {
         long pad_idx = (long)f - (long)input_offset;
         if (pad_idx >= 0 && (size_t)pad_idx < g_pad_len) {
@@ -751,6 +871,31 @@ int main(int argc, char **argv) {
             g_cur_pad[1] = 0;
         }
         p_run();
+        if (blargg_reset) {
+            uint8_t bbuf[8192];
+            const uint8_t *bp = NULL;
+            if (read_mmap_wram(bbuf) == 0x2000) {
+                bp = bbuf;
+            } else {
+                const uint8_t *sr = (const uint8_t *)p_mem_data(RETRO_MEMORY_SAVE_RAM);
+                if (sr && p_mem_size(RETRO_MEMORY_SAVE_RAM) >= 4) bp = sr;
+            }
+            bool sig = bp && bp[1] == 0xDE && bp[2] == 0xB0 && bp[3] == 0x61;
+            uint8_t st = sig ? bp[0] : 0xFF;
+            if (reset_state == 0 && sig && st == 0x81) {
+                reset_state = 1;
+                reset_wait = 7; /* >100 ms at 60 Hz, matching blargg's protocol */
+            } else if (reset_state == 1) {
+                if (reset_wait <= 0) {
+                    p_reset();
+                    reset_state = 2;
+                } else {
+                    reset_wait--;
+                }
+            } else if (reset_state == 2 && (!sig || st != 0x81)) {
+                reset_state = 0;
+            }
+        }
         /* Re-query in case a core reallocates or banks RAM pointers (unlikely for NES). */
         ram = (const uint8_t *)p_mem_data(RETRO_MEMORY_SYSTEM_RAM);
         if (fwrite(ram, 1, 2048, out) != 2048) {
@@ -763,10 +908,85 @@ int main(int argc, char **argv) {
     }
     fclose(out);
 
-    if (meta_path) {
-        write_meta_json(meta_path, &sys_info, init_ram, frames, input_offset, ram_size);
+    const uint8_t *save_ram = (const uint8_t *)p_mem_data(RETRO_MEMORY_SAVE_RAM);
+    size_t save_ram_size = p_mem_size(RETRO_MEMORY_SAVE_RAM);
+    const uint8_t *video_ram = (const uint8_t *)p_mem_data(RETRO_MEMORY_VIDEO_RAM);
+    size_t video_ram_size = p_mem_size(RETRO_MEMORY_VIDEO_RAM);
+
+    uint8_t wram_buf[8192];
+    size_t mmap_wram_size = read_mmap_wram(wram_buf);
+    const char *wram_source = "none";
+    const uint8_t *wram_to_write = NULL;
+    size_t wram_write_len = 0;
+    if (mmap_wram_size == 0x2000) {
+        wram_source = "memory_map";
+        wram_to_write = wram_buf;
+        wram_write_len = 0x2000;
+    } else if (save_ram && save_ram_size >= 0x2000) {
+        wram_source = "save_ram";
+        wram_to_write = save_ram;
+        wram_write_len = 0x2000;
     }
 
+    const struct retro_memory_descriptor *nt_desc = find_nt_desc();
+    size_t mmap_nt_size = nt_desc ? nt_desc->len : 0;
+    const char *mmap_nt_space = (nt_desc && nt_desc->addrspace) ? nt_desc->addrspace : NULL;
+    const char *vram_source = "none";
+    const uint8_t *vram_to_write = NULL;
+    size_t vram_write_len = 0;
+    if (video_ram && video_ram_size >= 2048) {
+        vram_source = "video_ram";
+        vram_to_write = video_ram;
+        vram_write_len = 2048;
+    } else if (nt_desc && nt_desc->ptr && nt_desc->len >= 2048) {
+        vram_source = "memory_map";
+        vram_to_write = ((const uint8_t *)nt_desc->ptr) + nt_desc->offset;
+        vram_write_len = 2048;
+    }
+
+    if (wram_out_path && wram_to_write && wram_write_len > 0) {
+        FILE *wfp = fopen(wram_out_path, "wb");
+        if (!wfp) {
+            fprintf(stderr, "error: cannot open wram output %s\n", wram_out_path);
+            p_unload_game();
+            p_deinit();
+            return 1;
+        }
+        if (fwrite(wram_to_write, 1, wram_write_len, wfp) != wram_write_len) {
+            fprintf(stderr, "error: short write to %s\n", wram_out_path);
+            fclose(wfp);
+            p_unload_game();
+            p_deinit();
+            return 1;
+        }
+        fclose(wfp);
+    }
+
+    if (vram_out_path && vram_to_write && vram_write_len > 0) {
+        FILE *vfp = fopen(vram_out_path, "wb");
+        if (!vfp) {
+            fprintf(stderr, "error: cannot open vram output %s\n", vram_out_path);
+            p_unload_game();
+            p_deinit();
+            return 1;
+        }
+        if (fwrite(vram_to_write, 1, vram_write_len, vfp) != vram_write_len) {
+            fprintf(stderr, "error: short write to %s\n", vram_out_path);
+            fclose(vfp);
+            p_unload_game();
+            p_deinit();
+            return 1;
+        }
+        fclose(vfp);
+    }
+
+    if (meta_path) {
+        write_meta_json(meta_path, &sys_info, init_ram, frames, input_offset, ram_size,
+                        save_ram_size, video_ram_size, mmap_wram_size, mmap_nt_size,
+                        wram_source, vram_source, mmap_nt_space);
+    }
+
+    clear_mem_descs();
     p_unload_game();
     p_deinit();
     dlclose(lib);

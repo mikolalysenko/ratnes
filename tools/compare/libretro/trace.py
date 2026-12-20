@@ -109,6 +109,21 @@ def main() -> int:
         help="Path to compiled host binary (defaults to <libretro-dir>/host)",
     )
     parser.add_argument(
+        "--wram-out",
+        default=None,
+        help="Optional output path for final $6000-$7FFF WRAM/save RAM (8192 bytes, if exposed)",
+    )
+    parser.add_argument(
+        "--vram-out",
+        default=None,
+        help="Optional output path for final 2048-byte nametable RAM (if exposed)",
+    )
+    parser.add_argument(
+        "--blargg-reset",
+        action="store_true",
+        help="Honor blargg's $6000=$81 reset request via retro_reset() after ~7 frames",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Print host stderr (env callbacks and core option answers)",
@@ -196,6 +211,16 @@ def main() -> int:
         ]
         for k, v in opts.items():
             cmd.extend(["--opt", f"{k}={v}"])
+        if args.wram_out:
+            wram_path = Path(os.path.expanduser(args.wram_out))
+            wram_path.parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--wram-out", str(wram_path)])
+        if args.vram_out:
+            vram_path = Path(os.path.expanduser(args.vram_out))
+            vram_path.parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--vram-out", str(vram_path)])
+        if args.blargg_reset:
+            cmd.append("--blargg-reset")
         if not args.verbose:
             cmd.append("--quiet")
 
@@ -239,6 +264,15 @@ def main() -> int:
             "settings": {
                 "options_requested": opts,
                 "variables_queried": host_meta.get("variables_queried", {}),
+            },
+            "memory": {
+                "save_ram_size": host_meta.get("save_ram_size", 0),
+                "video_ram_size": host_meta.get("video_ram_size", 0),
+                "mmap_wram_size": host_meta.get("mmap_wram_size", 0),
+                "mmap_nt_size": host_meta.get("mmap_nt_size", 0),
+                "wram_source": host_meta.get("wram_source", "none"),
+                "vram_source": host_meta.get("vram_source", "none"),
+                "mmap_nt_space": host_meta.get("mmap_nt_space"),
             },
         }
         trace_json.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

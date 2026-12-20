@@ -49,6 +49,53 @@ Notes:
   `scrolltest/scroll`, `tvpassfail/tv`, `PaddleTest3/PaddleTest`, and `full_nes_palette`, though
   `ratnes` passes `full_palette/full_palette.nes`).
 
+### Measured here (CI run `50557343641`, libretro cores)
+
+Versions differ from the TASVideos page above, so the numbers are not directly
+identical to that page's figures (full breakdown and core memory-API notes in
+[compare-libretro.md](compare-libretro.md)). All four cores were run with
+`tools/compare/libretro/host.c` using the suite's own verdict parsers:
+
+| Emulator (measured build) | Version on TASVideos | `blargg.txt` (114) | `onscreen.txt` (72) | `AccuracyCoin` (147) |
+| --- | --- | ---: | ---: | ---: |
+| **Nestopia** (`2.0.0 d071ee0`) | `1.53.1` (156/156, 100%) | **97/114** (0 fail, 17 unr) | **65/72** (7 fail: PAL APU in NTSC) | **147/147** |
+| **FCEUmm** (`fb919fb`) | FCEUX `r2085` (75–84/156) | **60/114** (53 fail, 1 unr) | **32/72** (40 fail) | unfinished (`$0037=0`) |
+| **QuickNES** (`26bb785`) | unknown (108/156, 69.23%) | **5/114** (3 fail, 1 to, 105 unr) | 0/72 (72 unr) | unfinished (`$0037=0`) |
+| **Mesen** (`0.9.9 db07fcf`) | unknown (156/156, 100%) | **102/114** (0 fail, 12 unr) | 0/72 (72 unr) | **109/147** (38 fail) |
+| **ratnes** (`tests/expected/`) | — | **110/114** (4 fail) | **62/72** (10 fail) | **146/147** (1 fail) |
+
+Where our measurement differs from (or cannot check) the TASVideos claims:
+- **Nestopia (`2.0.0 d071ee0` vs `1.53.1`):** passes **every** readable NTSC
+  Blargg and onscreen ROM (passing all 7 `ratnes` NTSC ROM failures:
+  `double_2007_read`, `5.MMC3_rev_A`, both `4-scanline_timing` ROMs, `6-MMC6`,
+  `6-MMC3_alt`, and `power_up_palette`, plus `AccuracyCoin` `147/147`). The 7
+  `onscreen.txt` fails are `pal_apu_tests/{04,05,06,07,08,10,11}` (run in NTSC
+  mode because their headers lack a PAL flag; `ratnes` and `fceumm` fail them
+  identically). The 17 `unreadable` Blargg ROMs reflect missing `$6000` mapping
+  on NROM and shifted/custom CHR fonts or reset-request screens.
+- **FCEUmm (`fb919fb` vs FCEUX `r2085`):** different lineage build/version;
+  fails all 7 `ratnes` NTSC ROM failures (`double_2007_read`, `5.MMC3_rev_A`
+  `#2`, both `4-scanline_timing` `02`, `6-MMC6` `02`, `6-MMC3_alt` `02`, and
+  `power_up_palette` `$02`), matching TASVideos' `FCEUX r2085` fails where
+  listed, and fails 93 of 185 readable ROMs across `blargg.txt` + `onscreen.txt` (including all
+  `mmc3_test*`, `mmc3_irq_tests`, `vbl_nmi_timing`, and 10 of 11
+  `ppu_vbl_nmi`). Unlike TASVideos' `r2085` note for `exram/mmc5exram`, our
+  harness marks it `unsupported` across all cores.
+- **QuickNES (`26bb785` vs unstated version):** exposes `$6000` WRAM only on
+  the 9 MMC1 multi-test ROMs: passes `instr_misc`,
+  `instr_test-v3/{all_instrs,official_only}`, and
+  `instr_test-v5/{all_instrs,official_only}`; **fails**
+  `apu_test/apu_test.nes` (`01`), `cpu_interrupts_v2/cpu_interrupts.nes` (`01`),
+  and `ppu_vbl_nmi/ppu_vbl_nmi.nes` (`01`); **times out** on
+  `instr_timing/instr_timing.nes` (1,500f). All other 105 Blargg ROMs and all
+  72 onscreen ROMs are `unreadable`.
+- **Mesen (`0.9.9 db07fcf` vs unstated TASVideos version):** passes all **102**
+  readable Blargg ROMs (`0` fail), cannot read the 12 `mmc3_test*` ROMs (MMC3
+  leaves `$6000` disabled under `All 0s` without `$A001`) or the 72
+  `onscreen.txt` ROMs (no nametable exposure), and differs sharply from modern
+  Mesen on AccuracyCoin (**109/147**, failing 38 sub-tests; list in
+  [compare-libretro.md](compare-libretro.md)).
+
 ### Tests where published tables say another emulator passes and `ratnes` does not
 
 Every non-pass among the 147 matched rows in `tests/expected/{blargg,onscreen,pictures}.txt`
