@@ -205,7 +205,7 @@ PAL clock/PPU settings, and CPU interrupt-polling/hijacking/RDY behaviour (issue
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh dot parity `(dot & 1) == 0` | even | odd: pass `test_ppu_regions.py` | — | **not pinned** |
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh excludes dot 0 (`dot >= 1`) | `dot >= 1` | `dot >= 0`: fail `test_ppu_regions.py` | — | **not pinned on HW** |
 | PAL/Dendy | `crates/ppu/src/registers.rt` | `$2002` VBL/NMI suppression width (`dot == 2 \|\| 3`) | 3 dots | `dot == 2` only: fail `test_ppu_regions.py` (2) | — | **not pinned on HW** |
-| PPU | `crates/ppu/src/timing.rt` | `warming_up = false` placement | `finish_frame` | pre-render dot 1 (before rendering check): pass all tested HW & synth | — | **not pinned** |
+| PPU | `crates/ppu/src/lib.rt` | `warming_up = false` placement | pre-render dot 1 (moved from `finish_frame`) | `finish_frame` vs pre-render dot 1: pass all tested HW ROMs (synth `tests/test_warmup.py` pins pre-render dot 1) | — | **not pinned on HW** |
 | CPU (#17) | `crates/cpu/src/modes.rt` | RTI restores `P` before polling on cycle 6 | enabled | delayed after `poll`: fail (`cpu_interrupts`, `1-cli_latency` `fail 0A`) | — | **pinned** |
 | CPU (#17) | `crates/cpu/src/modes.rt` | PLP polls before restoring `P` (1-instr delay) | enabled | polled after `P`: fail (`cpu_interrupts`, `1-cli_latency` `fail 07`) | — | **pinned** |
 | CPU (#17) | `crates/cpu/src/modes.rt` | Branch step 2 does not poll | enabled | `poll` added on step 2: fail (`5-branch_delays_irq` `fail 01`) | — | **pinned** |
@@ -276,7 +276,7 @@ between dot 2 and dot 3:
 | PPU | `crates/ppu/src/lib.rt` | `copy_horizontal` visible `257` | `256`: fail (2 HW); `258`: pass HW/pics; `259`: fail (AC `$2007 Stress Test`) | **pinned to range** (`257..=258`) |
 | PPU | `crates/ppu/src/lib.rt` | `copy_horizontal` pre-render `257` | `256`/off: fail (AC `Sprites On Scanline 0`); `258`, `259`, `270`: pass AC/pics | **pinned one way** (≥ 257) |
 | PPU | `crates/ppu/src/lib.rt` | `copy_vertical` `280..=304` | off: fail (`01.basics`, `09.timing_basics`, AC); `282..=302`, `285..=300`, `295..=304`, `280..=290`: pass HW/pics | **not pinned on HW** (synth `test_pin_ppu.py`) |
-| PPU | `crates/ppu/src/timing.rt` | `warming_up = false` at `finish_frame` | pre-render dot 1: pass AC, full `ppu_vbl_nmi`, `vbl_nmi_timing`, `blargg_ppu_tests_2005.09.15b`, `sprite_hit_tests`, `sprite_overflow_tests`, `oam_read`, `oam_stress`, `ppu_open_bus`, `ppu_read_buffer`, `nmi_sync`, `scanline`, `scanline-a1` | **not pinned** |
+| PPU | `crates/ppu/src/lib.rt` | `warming_up = false` at pre-render dot 1 (moved from `timing.rt::finish_frame`) | `finish_frame` vs pre-render dot 1: pass AC, full `ppu_vbl_nmi`, `vbl_nmi_timing`, `blargg_ppu_tests_2005.09.15b`, `sprite_hit_tests`, `sprite_overflow_tests`, `oam_read`, `oam_stress`, `ppu_open_bus`, `ppu_read_buffer`, `nmi_sync`, `scanline`, `scanline-a1` (synth `tests/test_warmup.py` pins exact dot 1 on NTSC/PAL/Dendy) | **not pinned on HW** |
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh bounds (`265..=310`, `dot >= 1`, incl. `340`) | `266`, `309`, `339`, `dot >= 0` all fail `test_ppu_regions.py`; parity passes `test_ppu_regions.py` | **not pinned on HW** |
 | Cart | `crates/cart/src/board/mmc1.rt` | `control = 0x0C` | `0x08` and `0x00` both fail `test_cart.py` (`mmc1_consecutive_write_and_bit7_reset`, `mmc1_shift_register_modes_mirroring_and_ram`) | **not pinned on HW** |
 | APU | `crates/apu/src/frame.rt` | NTSC `14913` | `14912` / `14914`: both fail 5 HW (`5-len_timing`, `05,06,10,11`) + synth | **pinned** |
@@ -309,11 +309,124 @@ Kept `UNPINNED` (with updated evidence and synthetic test citations where NESdev
   - `crates/nes/src/dma.rt` (`start_dmc_load` upper bounds, abort activating pending OAM): a test ROM timing a 1-cycle implicit DMC abort that lands on the same PUT cycle as a pending `$4014` OAM DMA write, and verifying exact load DMA halt cycle parity on hardware.
   - `crates/ppu/src/lib.rt` (`V_COPY_DELAY_DOTS = 4`, `copy_horizontal = 258`, `copy_vertical` `280..=304`): a hardware ROM reading/observing `v` on the exact boundary dots (`257`/`258`, `279`/`280`, `304`/`305`, and 4 dots after `$2006` write 2).
   - `crates/ppu/src/lib.rt:399`, `crates/ppu/src/registers.rt:148,211,238`, `crates/ppu/src/timing.rt:36,61,63,77,79`: PAL 2C07 and Dendy UA6538 hardware PPU test ROMs covering forced OAM refresh parity/dot-340 edge, `$2004` reads/writes on lines `265..=310`, `$2002` VBL/NMI suppression window width, and frame geometry.
-  - `crates/ppu/src/timing.rt:226` (`warming_up = false`): a hardware test ROM writing `$2000`/`$2001`/`$2005`/`$2006` during scanline 261 of frame 0 right after power-on/reset.
+  - `crates/ppu/src/lib.rt` (`warming_up = false` in `tick_pre_render` dot 1; moved from `timing.rt::finish_frame` in lane `warmup`): a hardware test ROM writing `$2000`/`$2001`/`$2005`/`$2006` at pre-render dot 0 vs dot 1 of frame 0 right after power-on/reset (currently pinned only by synthetic `tests/test_warmup.py`; `AccuracyCoin`'s `TEST_PPUResetFlag` only tests an early write right after reset, not the pre-render edge).
+
+## Round 3 findings (PAL 2A07 DMA, new boards, PAL steps `33253`/`33254`/`41566`, Dendy)
+
+### 1. PAL 2A07 DMA suppression (`crates/nes/src/lib.rt`) and new board defaults
+
+- **PAL 2A07 `HaltRepeat` suppression (`crates/nes/src/lib.rt:575`)**:
+  - New synthetic test `tests/test_pin_pal_dma.py`:
+    - `test_dmc_halt_repeat_does_not_clear_2002_vbl_on_pal` (NTSC loses VBL on `HaltRepeat`; PAL always reads `$80`).
+    - `test_dmc_dma_does_not_double_clock_4016_on_pal` (NTSC observes extra `/OE` clock on read 8; PAL always reads `0`).
+  - Both fail when `suppress` is mutated to `false` (`PAL must never clear VBL on HaltRepeat: [0, 128, ...]`; `PAL must not double-clock $4016: [0, 0, 0, 0, 1, 0, 0, 0]`). Kept `UNPINNED` because the exact 2A07 dummy-read mechanism is undocumented on NESdev.
+- **PAL 2A07 `read_dma_bus` (`lib.rt:702`) & `is_ppu_status_read` (`lib.rt:836`)**: kept `UNPINNED`; not isolated by `test_pin_pal_dma.py` (would need a DMA read from `$xx15/$xx16/$xx17` overlapping `cpu_addr` in `$4000..=$401F`, and a `HaltRepeat` over `$2002` overlapping a sprite-0-hit rising edge respectively).
+- **PPU `registers.rt:295`** (second `$2006` write outside rendering): immediate copy vs hardware's alignment-dependent 1–1.5 dot delay; kept `UNPINNED`.
+- **New board power-on defaults (`0` -> `1` mutation against existing `tests/test_board_*.py`)**: all remain `UNPINNED` because NESdev documents power-on state as undefined on hardware (and `vrc24.rt:73` microwire upper 7 bits return `0` due to `Cart::cpu_read` returning `Option<u8>`):
+  - Caught by existing tests: `bnrom` (`test_bnrom_prg_switching_bus_conflicts_and_wrapping`), `gxrom` (`test_gxrom_prg_chr_switching_bus_conflicts_and_state`), `nina001` (`test_nina001_prg_chr_switching_and_ram_overlap`), `camerica` (`test_camerica_prg_switching_no_bus_conflicts_and_mirroring`).
+  - Not caught (tests write registers before reading): `colordreams`, `cprom`, `vrc24`, `fme7`.
+
+### 2. PAL frame-counter steps `33253`, `33254`, and `41566` (`crates/apu/src/frame.rt`)
+
+All three are now **pinned both ways** by `pal_apu_tests` (run unproved with arm shifts):
+
+| Step | Moved earlier | Moved later | Verdict |
+| --- | --- | --- | --- |
+| `33253` | `33252`: fail `pal_apu_tests/05.len_timing_mode0.nes` (`FAILED: #4`) + `test_pal_4step_exact_timings` | `33254`: fail `pal_apu_tests/05.len_timing_mode0.nes` (`FAILED: #5`) + `test_pal_4step_exact_timings` | **pinned** |
+| `33254` | `33253`: fail `pal_apu_tests/05.len_timing_mode0.nes` (`FAILED: #6`), `07.irq_flag_timing.nes` (`FAILED: #4`) + `test_pal_4step_exact_timings` | `33255`: fail `pal_apu_tests/05.len_timing_mode0.nes` (`FAILED: #7`) + `test_pal_4step_exact_timings` | **pinned** |
+| `41566` | `41565`: fail `pal_apu_tests/06.len_timing_mode1.nes` (`FAILED: #6`) | `41567`: fail `pal_apu_tests/06.len_timing_mode1.nes` (`FAILED: #7`) | **pinned** |
+
+Together with earlier runs (`16627`, `33252`, `41565`), every PAL frame-counter step except `8313` and `24939` is pinned both ways by `pal_apu_tests`.
+
+### 3. Dendy test ROM survey and checks
+
+- No standalone automated pass/fail Dendy test ROM repository was found on GitHub or NESdev forums (unlike `pal_apu_tests` for PAL). Public references point to:
+  - **`240pee/240pee-bnrom.nes`** (Damian Yerrick's 240p Test Suite, which includes a TV-system check reporting NTSC/PAL/Dendy), **already fetched** inside `nes-test-roms` by `tools/fetch-test-roms.sh` (so no change to `tools/fetch-test-roms.sh` was needed). Now boots cleanly (`rc=0`) on `--region ntsc`, `--region pal`, and `--region dendy` (reaches menu/warning screen without controller input).
+  - Existing NTSC test ROMs run by Eugene.S on real Dendy hardware (`oam_read`, `oam_stress`, and `thefox`'s OAM decay test).
+- Existing suite ROMs run with `--region dendy`:
+  - **Pass**: `oam_read/oam_read.nes`, `oam_stress/oam_stress.nes`, `apu_test/rom_singles/1-len_ctr.nes`, `apu_test/rom_singles/5-len_timing.nes`, `cpu_interrupts_v2/rom_singles/1-cli_latency.nes`, `sprite_hit_tests_2005.10.05/01.basics.nes`.
+  - **Fail as expected** (hardcoded NTSC VBL line `241` vs Dendy `291` / frame length): `ppu_vbl_nmi/rom_singles/01-vbl_basics.nes` (`fail 02`), `02-vbl_set_time.nes` (`fail 01`), `05-nmi_timing.nes` (`fail 01`), `06-suppression.nes` (`fail 01`), `09-even_odd_frames.nes` (`fail 02`), `sprite_hit_tests_2005.10.05/09.timing_basics.nes` (`FAILED #3`).
 
 ## Not yet run
 
-- PAL frame counter steps `33253`, `33254`, and `41566` (`crates/apu/src/frame.rt`).
-- Dendy rows of `crates/ppu/src/timing.rt` (updated to `vblank_start_line = 291` on `origin/main`) and `crates/nes/src/clock.rt` (no Dendy test ROM in suite; #28).
-- New `UNPINNED` sites on `origin/main`: `crates/cart/src/board/bnrom.rt`, `crates/cart/src/board/nina001.rt`, and PAL 2A07 `crates/nes/src/lib.rt` (`575`, `695`).
 - `test_cpu.py::test_sync_and_rdy_drop` on the `cpu_rdy_halts_writes` mutant (requires Rattle test compiler).
+- Isolated tests for PAL 2A07 `read_dma_bus` (`crates/nes/src/lib.rt:702`) and `is_ppu_status_read` (`crates/nes/src/lib.rt:836`).
+- Automated menu navigation into `240pee`'s timing screen to read the displayed `NTSC`/`PAL`/`Dendy` string.
+
+## Repeatable mutation tool (`tools/pin/unpinned.py`)
+
+`tools/pin/unpinned.py` automates listing the remaining `UNPINNED` sites under `crates/` and
+running batched mutation checks headless in a single builder invocation without modifying the
+source tree:
+
+```sh
+# List every UNPINNED site (file, line, constant, current value, kind, proof status)
+python3 -B tools/pin/unpinned.py list
+python3 -B tools/pin/unpinned.py list --crate apu --crate ppu --json
+
+# Dry-run mutant generation (±1, pair ±1, range bounds, bool flip, array elements)
+python3 -B tools/pin/unpinned.py mutate --force-unproved --dry-run \
+    --select crates/apu/src/frame.rt:79 --select crates/ppu/src/lib.rt:33
+
+# Explicit target/alternatives when the UNPINNED comment sits on a struct field or prose line
+python3 -B tools/pin/unpinned.py mutate --force-unproved --dry-run \
+    --target crates/nes/src/clock.rt:61:read_at=4,6
+
+# Run a batch on the shared builder (mutates only a copy under /work/unpin)
+RATNES_TIMEOUT=300 tools/builder.sh run python3 -B tools/pin/unpinned.py mutate \
+    --force-unproved \
+    --select crates/apu/src/frame.rt:79 \
+    --select crates/apu/src/frame.rt:164 \
+    --select crates/apu/src/frame.rt:223 \
+    --select crates/ppu/src/lib.rt:33 \
+    --select crates/ppu/src/lib.rt:598 \
+    --tests tests/test_pin_apu.py tests/test_apu.py tests/test_pin_ppu.py
+```
+
+Key behaviours (covered by `tests/test_pin_tool.py` on a synthetic tree, no builder required):
+
+- **Source tree untouched.** Copies the tree into `--work` (default `/work/unpin` inside the
+  sandbox, else a temp directory), refuses a `--work` path inside the source tree, restores
+  each mutated file from the original bytes after each mutant, and checks SHA-256 hashes of
+  the source files at the end.
+- **Proof guard.** Detects files carrying proofs (`ensures`, `requires`, `ghost`, `invariant`,
+  `#[total]`, `#![total]`, `.antt` files, or crates with `#![total]` / `proofs/*.antt`) and
+  refuses to mutate them by default.
+  - Pass `--allow-proved` to run the prover (`--prover-cmd`, or `bazel build //crates/<crate>`
+    when `bazel` is available) and report which proof goals each mutant breaks **instead of**
+    running tests.
+  - Pass `--force-unproved` to explicitly run an unproved test batch against mutants (matching
+    the unproved pass above).
+- **Minimal rebuilds without stale binaries.** Infers build targets from `--tests` (`apucheck`,
+  `ppucheck`, `cpucheck`, `cartcheck`, `statecheck`, `liftcheck`, `dev`) and tracks
+  `dirty_targets` across crate switches so a restored crate's executable is rebuilt before the
+  next mutant runs. Grouping same-crate selectors minimizes rebuilds.
+- **Documented alternatives.** Use `--alts`, `--alt-expr OLD=>NEW`, `--array-indices`,
+  `--all-elements`, or `--manifest path.json` for non-`±1` mutations.
+- **Note on synthetic vs hardware tests.** Passing `tests/test_pin_*.py` or unit tests in
+  `tests/` kills mutants synthetically; only hardware test ROMs remove an `UNPINNED` mark.
+
+### Demonstration run (five real constants, synthetic tests)
+
+Ran headless via `tools/builder.sh run` (command above, `RATNES_TIMEOUT=300`):
+
+```text
+File:Line                    Constant                  Mutant     Status    Killed By / Detail                                                                        Time
+---------------------------  ------------------------  ---------  --------  ----------------------------------------------------------------------------------------  ----
+crates/apu/src/frame.rt:79   self.pending_delay        3/2        KILLED    test_pin_apu.FrameCounterResetDelayPinTests.test_frame_counter_reset_delay_both_parities  0.6s
+crates/apu/src/frame.rt:79   self.pending_delay        5/4        KILLED    test_pin_apu.FrameCounterResetDelayPinTests.test_frame_counter_reset_delay_both_parities  0.6s
+crates/apu/src/frame.rt:164  arm_7457                  7456       KILLED    test_apu.FrameCounterTests.test_ntsc_4step_exact_timings                                  0.6s
+crates/apu/src/frame.rt:164  arm_7457                  7458       KILLED    test_apu.FrameCounterTests.test_ntsc_4step_exact_timings                                  0.6s
+crates/apu/src/frame.rt:223  arm_8313                  8312       KILLED    test_apu.FrameCounterTests.test_pal_4step_exact_timings                                   0.7s
+crates/apu/src/frame.rt:223  arm_8313                  8314       KILLED    test_apu.FrameCounterTests.test_pal_4step_exact_timings                                   0.6s
+crates/ppu/src/lib.rt:33     DEFAULT_LATCH_DECAY_DOTS  3_221_589  SURVIVED  -                                                                                         1.2s
+crates/ppu/src/lib.rt:33     DEFAULT_LATCH_DECAY_DOTS  3_221_591  SURVIVED  -                                                                                         0.7s
+crates/ppu/src/lib.rt:598    dot                       256        KILLED    test_pin_ppu.ScrollCopyPinTests.test_copy_horizontal_visible_at_dot_257                   0.6s
+crates/ppu/src/lib.rt:598    dot                       258        KILLED    test_pin_ppu.ScrollCopyPinTests.test_copy_horizontal_visible_at_dot_257                   0.6s
+
+Summary (10 mutant(s)): KILLED=8, SURVIVED=2
+```
+
+Notice the `1.2s` on the first PPU mutant (`DEFAULT_LATCH_DECAY_DOTS = 3_221_589`): switching
+from `apu` to `ppu` rebuilt clean `apucheck` alongside the mutated `ppucheck` before running
+tests.
