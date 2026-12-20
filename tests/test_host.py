@@ -1370,6 +1370,32 @@ class HostTests(unittest.TestCase):
         self.assertTrue(
             host_screen.classify_screen(0, nt_bad.encode(), rel="other/nestest.nes").startswith("fail ")
         )
+        # holy-mapperel 6-bit ASCII screen output.
+        hm_ok = (
+            b"  000 ....                      \n"
+            b"  32. ... ...                   \n"
+            b"  8. ... ... ..                 \n"
+            b"  ........ .... ......: 0000    \n"
+        )
+        self.assertEqual(host_screen.classify_holy_mapperel(0, hm_ok), "pass")
+        hm_hex_fail = (
+            b"  001 . ... (...)               \n"
+            b"  8. ... ... .. + .......       \n"
+            b"  ........ .... ......: 400.    \n"
+        )
+        self.assertEqual(
+            host_screen.classify_holy_mapperel(0, hm_hex_fail),
+            "fail code=400. hdr=001 . ... (...)",
+        )
+        hm_prob = (
+            b"  004 . ... (...)               \n"
+            b"  8. ... ... .......            \n"
+            b"  ........ .... ......: 0000    \n"
+        )
+        self.assertEqual(
+            host_screen.classify_holy_mapperel(0, hm_prob),
+            "fail code=0000 problems=8. ... ... ....... hdr=004 . ... (...)",
+        )
 
 
 class OnscreenMatrix(unittest.TestCase):
@@ -1506,6 +1532,101 @@ class ScreenList(unittest.TestCase):
                     )
         for rel in sorted(onscreen | pictures):
             self.assertIn(rel, seen, f"{rel}: judged from its screen, so screen.txt must list it")
+
+
+HOLY_MAPPEREL_EXPECTED = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "expected", "holy_mapperel.txt"
+)
+FAMICOM_TESTS_EXPECTED = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "expected", "famicom_tests.txt"
+)
+
+
+class HolyMapperelMatrix(unittest.TestCase):
+    def test_holy_mapperel_file_is_sorted_and_well_formed(self):
+        entries = host_screen.load_expected(HOLY_MAPPEREL_EXPECTED)
+        self.assertEqual(len(entries), 40)
+        rels = [rel for rel, _ in entries]
+        self.assertEqual(rels, sorted(rels), "tests/expected/holy_mapperel.txt must be sorted")
+        for rel, outcome in entries:
+            with self.subTest(rom=rel):
+                self.assertTrue(
+                    outcome in ("pass", "unsupported", "crash") or outcome.startswith("fail "),
+                    f"{rel}: unexpected outcome {outcome!r}",
+                )
+
+    def test_holy_mapperel_outcomes_match_expected(self):
+        entries = host_screen.load_expected(HOLY_MAPPEREL_EXPECTED)
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        if only:
+            entries = [e for e in entries if any(("holy-mapperel/" + e[0]).startswith(p) for p in only)]
+        jobs = [(rel, need(self, "holy-mapperel", *rel.split("/")), want) for rel, want in entries]
+
+        def run_one(job):
+            rel, path, want = job
+            if want == "unsupported":
+                done = ratnes("run", path, "--blargg", "--cycles", 10000)
+                text = done.stdout.decode("utf-8", errors="replace")
+                got = "unsupported" if done.returncode == 3 and "status: unsupported" in text else f"error rc={done.returncode} out={text!r}"
+                return rel, want, got
+            done = ratnes("run", path, "--frames", 1200, "--screen")
+            got = host_screen.classify_holy_mapperel(done.returncode, done.stdout, done.stderr)
+            return rel, want, got
+
+        workers = min(2, os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(run_one, jobs))
+
+        for rel, want, got in results:
+            with self.subTest(rom=rel):
+                self.assertEqual(got, want, f"holy-mapperel/{rel}: expected {want!r}, got {got!r}")
+
+
+class FamicomTestsMatrix(unittest.TestCase):
+    def test_famicom_tests_file_is_sorted_and_well_formed(self):
+        entries = host_screen.load_expected(FAMICOM_TESTS_EXPECTED)
+        self.assertTrue(entries)
+        rels = [rel for rel, _ in entries]
+        self.assertEqual(rels, sorted(rels), "tests/expected/famicom_tests.txt must be sorted")
+
+    def test_saxtest_outcomes_match_expected(self):
+        # HeeminTV/Famicom-Tests/saxtest/saxtest.asm: custom tile font, so judge via PNG.
+        # Writes `write_OK` (2 glyphs at cols 19-20, x=152..167) or `write_FAILED`
+        # (6 glyphs at cols 19-24, x=152..199) at rows 13, 15, 17, 19.
+        entries = dict(host_screen.load_expected(FAMICOM_TESTS_EXPECTED))
+        rel = "saxtest/saxtest.nes"
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        if only and not any(("Famicom-Tests/" + rel).startswith(p) for p in only):
+            self.skipTest("excluded by RATNES_BLARGG_ONLY")
+        want = entries[rel]
+        path = need(self, "Famicom-Tests", *rel.split("/"))
+        with tempfile.TemporaryDirectory() as td:
+            png_path = os.path.join(td, "sax.png")
+            done = ratnes("run", path, "--frames", 30, "--png", png_path)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            with open(png_path, "rb") as source:
+                _w, _h, rows = screen_pictures.decode_png(source.read())
+        tests = (
+            ("SAX (zp,X)", 13),
+            ("SAX zp", 15),
+            ("SAX abs", 17),
+            ("SAX zp,Y", 19),
+        )
+        failed = []
+        for label, row in tests:
+            y0, y1 = row * 8, row * 8 + 8
+            has_verdict = any(
+                rows[y][x] != screen_pictures.BLACK for y in range(y0, y1) for x in range(152, 168)
+            )
+            has_tail = any(
+                rows[y][x] != screen_pictures.BLACK for y in range(y0, y1) for x in range(168, 200)
+            )
+            if not has_verdict:
+                failed.append(f"{label}:blank")
+            elif has_tail:
+                failed.append(f"{label}:FAILED")
+        got = "pass" if not failed else "fail " + ", ".join(failed)
+        self.assertEqual(got, want, f"Famicom-Tests/{rel}: expected {want!r}, got {got!r}")
 
 
 if __name__ == "__main__":

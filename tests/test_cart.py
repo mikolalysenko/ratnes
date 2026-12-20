@@ -593,6 +593,48 @@ class CartTests(unittest.TestCase):
             f"{byte_at(7, 0):02X}",
         ])
 
+    def test_mmc1_surom_512k_outer_bank(self):
+        # 512 KiB PRG (SUROM / SXROM): chr_bank0 bit 4 ($A000-$BFFF) drives PRG A18
+        # across all PRG banking modes, including the fixed bank.
+        # https://www.nesdev.org/wiki/MMC1
+        # https://www.nesdev.org/wiki/SxROM
+        prg = tagged_banks(32, 16384)
+        img = nes2(prg, mapper=1, chr_ram_shift=7)
+        cmds = []
+        # Default power-on control 0x0C (PRG mode 3), chr_bank0 = 0 (lower 256 KiB half).
+        cmds += mmc1_write_cmds(0xE000, 3)
+        cmds += ["r 8000", "r C000"]  # banks 3, 15
+        # Set chr_bank0 bit 4 (0x10): switches outer bank to upper 256 KiB half.
+        cmds += mmc1_write_cmds(0xA000, 0x10)
+        cmds += ["r 8000", "r C000"]  # banks 19, 31
+        # PRG mode 2 (fix first 16 KiB of active 256 KiB half at $8000, switch $C000).
+        cmds += mmc1_write_cmds(0x8000, 0x08)
+        cmds += ["r 8000", "r C000"]  # banks 16, 19
+        cmds += mmc1_write_cmds(0xA000, 0x00)
+        cmds += ["r 8000", "r C000"]  # banks 0, 3
+        # PRG mode 0 (32 KiB switching) with prg_bank = 4 (32 KiB bank 2 -> 16K 4/5 or 20/21).
+        cmds += mmc1_write_cmds(0x8000, 0x00)
+        cmds += mmc1_write_cmds(0xE000, 4)
+        cmds += ["r 8000", "r C000"]  # banks 4, 5
+        cmds += mmc1_write_cmds(0xA000, 0x10)
+        cmds += ["r 8000", "r C000"]  # banks 20, 21
+
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, [
+            f"{byte_at(3, 0):02X}",
+            f"{byte_at(15, 0):02X}",
+            f"{byte_at(19, 0):02X}",
+            f"{byte_at(31, 0):02X}",
+            f"{byte_at(16, 0):02X}",
+            f"{byte_at(19, 0):02X}",
+            f"{byte_at(0, 0):02X}",
+            f"{byte_at(3, 0):02X}",
+            f"{byte_at(4, 0):02X}",
+            f"{byte_at(5, 0):02X}",
+            f"{byte_at(20, 0):02X}",
+            f"{byte_at(21, 0):02X}",
+        ])
+
     # ------------------------------------------------------------------
     # MMC3 (mapper 4)
     # ------------------------------------------------------------------
