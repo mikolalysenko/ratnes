@@ -969,3 +969,57 @@ through `PowerOn` (using `Ppu::power_on_with_flags` and `Ppu::reset_for` from
 3. Defaults in `PowerOn::default()` remain `power_on_vblank: false`,
    `power_on_sprite_overflow: false`, and `reset_wiring: ResetWiring::FrontLoader` (or explicit
    per console model) so existing tests keep their current behavior.
+
+## PPU review follow-up (`ppu8`, issue #30)
+
+Status of each item from issue #30 reviewed and addressed in `crates/ppu` (excluding
+findings 3, 10, and NTSC line 241 dot 1):
+
+1. **Finding 5 (`$2007` pending on render-disable):** Already removed on `main`; `apply_mask_active`
+   no longer clears `out_pipe` or `ppudata_read_cooldown`.
+2. **Finding 9 (`$2004` write during rendering):** **Refuted by hardware test.** Removing the
+   low-2-bit clear (`& 0xFC`) in `reg_write_oam_data` caused AccuracyCoin
+   `PPU Misc. / Address $2004 behavior` to fail with `fail A`. Kept `(oam_addr + 4) & 0xFC`
+   and updated comments in `crates/ppu/src/registers.rt` and `crates/ppu/specs/Registers.antt`.
+3. **Finding 8 (`$2004` pre-render reads and dots 321–340 latch):** Already fixed on `main` and
+   pinned by `test_2004_prerender_fetch_and_scanline0_dot0_latch`.
+4. **Finding 6 (Pre-render OAM row copy when `OAMADDR >= 8`):** Parameterized via
+   `Ppu::oam_prerender_copy: bool` (`crates/ppu/src/lib.rt`, `specs/Ppu.antt`, `state.rt`,
+   `specs/StateCodec.antt`, `docs/nondeterminism.md`), defaulting at power-on to
+   `!region_timing(region).forced_oam_refresh` (`true` on NTSC 2C02C/E/G/H & Dendy UA6538,
+   `false` on PAL 2C07; toggleable to `false` for early 2C02 letterless/A/B/D and RGB PPUs).
+   Proved via `OamPrerenderCopyParam` in `specs/Theorems.antt` / `proofs/Theorems.antt`.
+   Exposing it through `crates/nes::PowerOn` / `--board-revision` and updating
+   `docs/savestate-format.md` requires follow-up edits outside `crates/ppu`.
+5. **Finding 12 (Odd-frame skip dummy NT fetch):** On NTSC `(261, 339) -> (0, 0)`,
+   `tick_visible` (`ppu_tick_visible_d0`) now runs the RD half of the 2nd unused nametable
+   fetch (`background::unused_nt_fetch(self, 340, cart)`) at `(0, 0)`, pinned by
+   `test_odd_frame_skip_runs_last_dummy_nt_read_at_0_0`.
+6. **Finding 2 (Reset wiring parameter):** `ResetWiring { FrontLoader, Ignored }`,
+   `Ppu::reset_for`, `ppu_reset_for`, and `ResetForWiring` were already present in `crates/ppu`
+   and are now documented in `docs/nondeterminism.md`. Legacy `Ppu::reset` and
+   `ResetKeepsBeamAndVblank` remain intact for `crates/nes` until `Nes::reset` switches to
+   `Ppu::reset_for`.
+7. **Finding 7 (`$2007` during rendering):**
+   - Suppressed duplicate coarse-X increment (`background::fetch_step` arm `0`) and duplicate Y
+     increment (`tick_visible` / `tick_pre_render` dot `256`) when `ppudata_read_pending == 1`
+     already incremented both on that dot (`test_2007_during_rendering_no_double_increment_dot16_and_dot256`).
+   - Added bitwise-AND `t`/`v` conflict when a `$2007` read coincides with `copy_horizontal` at
+     dot `257` (inside `sprites::fetch_step` arm `0`) or `copy_vertical` at pre-render dots
+     `280..=304` (`conflict_vertical` / `apply_copy_vertical`), pinned by
+     `test_tv_bitwise_and_conflict_2007_and_2006`.
+   - The `$2006` `v_copy_delay == 1` conflict case in `ppu_tick` is blocked on unowned
+     `crates/nes/specs/Facts.antt`, which duplicates `ppu_tick_indep_video` instead of calling
+     `Rattle.ppu.specs.Facts.ppu_tick_indep_video`.
+8. **Finding 4 (Palette addresses on cartridge bus):** `$2006`/`$2007` `$3F00–$3FFF` bus
+   visibility was already on `main` (`test_2006_3f00_clocks_mmc3_a12`). Added bus drive
+   (`cart.ppu_addr(self.v & 0x3FFF)`) when rendering disables in `apply_mask_active`, keeping
+   `keeps_board` and `keeps_rom` unchanged, pinned by `test_render_disable_drives_3f00_to_mmc3_a12`.
+9. **Finding 13 (Lower items):**
+   - Attribute shift registers now repeat bit 0 (the 1-bit attribute latch) in `background::shift`
+     / `bg_shift`, pinned by `test_bg_attribute_shifters_repeat_latch_bits`.
+   - `background::unused_nt_fetch` / `bg_unused_nt_fetch` now updates `bg.latch_nt`, pinned by
+     `test_unused_nt_fetch_updates_latch_nt`.
+   - Empty sprite slot pattern row clamping is left unchanged (not definite on NESdev).
+   - Immediate `t -> v` outside rendering on `$2006` write 2 is left unchanged and marked
+     `UNPINNED` in `crates/ppu/src/registers.rt` (hardware delay is 1–1.5 alignment-dependent dots).

@@ -134,6 +134,13 @@ pub struct Ppu {
     /// Whether $2000/$2001/$2005/$2006 ignore writes until the end of the
     /// first frame after power-on or reset (2C02G behaviour).
     pub warmup_enabled: bool,
+    /// Whether rendering starting on pre-render dot 0 with `oam_addr >= 8`
+    /// copies the 8-byte row at `oam_addr & 0xF8` into `oam[0..8]`.
+    /// True on 2C02C/E/G/H (NTSC) and UA6538 (Dendy); false on 2C07 (PAL) and
+    /// earlier 2C02 letterless/A/B/D revisions (and RGB 2C03/2C04/2C05).
+    /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+    /// https://www.nesdev.org/wiki/Errata#Video
+    pub oam_prerender_copy: bool,
 
     // Register state and internal latches.
     pub ctrl: u8,
@@ -232,6 +239,7 @@ impl Ppu {
         let power_on_oam = [0u8; 256];
         let power_on_palette = [0u8; 32];
         let warmup_enabled = true;
+        let oam_prerender_copy = !timing::region_timing(region).forced_oam_refresh;
         Ppu {
             region,
             scanline: 0,
@@ -247,6 +255,7 @@ impl Ppu {
             power_on_vblank,
             power_on_sprite_overflow,
             warmup_enabled,
+            oam_prerender_copy,
             ctrl: 0,
             mask: 0,
             rendering_active: false,
@@ -411,6 +420,24 @@ impl Ppu {
         timing::advance_dot(self, &t, video);
     }
 
+    /// Resolves simultaneous `$2007` vertical increment and pre-render dots
+    /// 280..=304 vertical copy from `t`: both `v` and `t` receive their vertical
+    /// bits bitwise-ANDed.
+    /// https://www.nesdev.org/wiki/Errata#Video
+    fn conflict_vertical(&mut self)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
+        }
+        ensures sem { self.new ≡ specs.conflict_vertical self.old }
+    {
+        let vert = self.v & self.t & 0x7BE0;
+        self.v = (self.v & 0x041F) | vert;
+        self.t = (self.t & 0x041F) | vert;
+    }
+
     fn apply_mask_active(&mut self, line: u16, dot: u16, t: &timing::RegionTiming, cart: &mut Cart)
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
@@ -442,6 +469,12 @@ impl Ppu {
                 timing::increment_x(self);
                 timing::increment_y(self);
             }
+            // When rendering is disabled, the PPU drives the low 14 bits of `v`
+            // (including $3F00-$3FFF, so A12 goes directly to the cartridge)
+            // without pulsing ALE (so the external 74LS373 `addr_latch` holds).
+            // https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+            // https://www.nesdev.org/wiki/PPU_pinout
+            cart.ppu_addr(self.v & 0x3FFF);
         }
     }
 
@@ -501,15 +534,22 @@ impl Ppu {
             sprites::apply_oam_corruption(self);
         }
 
-        if dot == 0 && rendering && self.ppudata_read_pending > 0 {
-            self.ppudata_read_pending -= 1;
-            if self.ppudata_read_pending == 0 {
-                let addr = self.v & 0x3FFF;
-                let val = cart.ppu_read(addr, &self.ciram);
-                self.read_buffer = val;
-                self.bus_data = val;
-                timing::increment_x(self);
-                timing::increment_y(self);
+        if dot == 0 && rendering {
+            if self.scanline == 0 && self.spr.counting_reset_pending {
+                // Odd-frame skip jumped (261, 339) -> (0, 0): perform the RD
+                // half of the 2nd unused nametable fetch here.
+                // https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+                background::unused_nt_fetch(self, 340, cart);
+            } else if self.ppudata_read_pending > 0 {
+                self.ppudata_read_pending -= 1;
+                if self.ppudata_read_pending == 0 {
+                    let addr = self.v & 0x3FFF;
+                    let val = cart.ppu_read(addr, &self.ciram);
+                    self.read_buffer = val;
+                    self.bus_data = val;
+                    timing::increment_x(self);
+                    timing::increment_y(self);
+                }
             }
         }
 
@@ -521,6 +561,7 @@ impl Ppu {
                 sprites::apply_counting_reset(self);
             }
             if rendering {
+                let r7_inc = self.ppudata_read_pending == 1;
                 background::shift(self);
                 background::fetch_step(self, dot, cart);
                 if dot <= 64 {
@@ -528,7 +569,9 @@ impl Ppu {
                 } else {
                     sprites::eval_step(self, dot);
                 }
-                if dot == 256 {
+                // Do not double-increment Y when a deferred $2007 read already incremented it.
+                // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
+                if dot == 256 && !r7_inc {
                     timing::increment_y(self);
                 }
             }
@@ -577,10 +620,11 @@ impl Ppu {
         ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_pre_render_d0 self.old dot cart.old }
     {
         if dot == 0 {
-            let t = timing::region_timing(self.region);
-            // 2C07 (PAL) does not exhibit the OAMADDR >= 8 row-copy bug.
+            // On 2C02C/E/G/H (and UA6538), `oam_prerender_copy` is true; on PAL 2C07
+            // and early 2C02 revisions (letterless/A/B/D), it is false.
             // https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
-            if !t.forced_oam_refresh && self.oam_addr >= 8 {
+            // https://www.nesdev.org/wiki/Errata#Video
+            if self.oam_prerender_copy && self.oam_addr >= 8 {
                 sprites::copy_oam_row0(self);
             }
             if self.ppudata_read_pending > 0 {
@@ -661,6 +705,7 @@ impl Ppu {
         self.tick_pre_render_d0(dot, cart);
 
         if dot >= 1 && dot <= 256 {
+            let r7_inc = self.ppudata_read_pending == 1;
             background::shift(self);
             background::fetch_step(self, dot, cart);
             if dot == 63 || dot == 255 {
@@ -669,10 +714,13 @@ impl Ppu {
             if dot == 64 || dot == 256 {
                 self.spr.oam2_addr = 0;
             }
-            if dot == 256 {
+            // Do not double-increment Y when a deferred $2007 read already incremented it.
+            // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
+            if dot == 256 && !r7_inc {
                 timing::increment_y(self);
             }
         } else if dot >= 257 && dot <= 320 {
+            let r7_inc = self.ppudata_read_pending == 1;
             self.oam_addr = 0;
             sprites::fetch_step(self, dot, cart);
             // UNPINNED: pinned one way only (>= 257) in `docs/pinning.md` (258 passes).
@@ -681,7 +729,11 @@ impl Ppu {
             }
             // UNPINNED: `docs/pinning.md` found 279, 281, 303, and 305 all pass every test.
             if dot >= 280 && dot <= 304 {
-                timing::copy_vertical(self);
+                if r7_inc {
+                    self.conflict_vertical();
+                } else {
+                    timing::copy_vertical(self);
+                }
             }
         } else {
             self.tick_pre_render_prefetch(dot, cart);
