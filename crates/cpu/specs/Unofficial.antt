@@ -1,0 +1,837 @@
+-- Formal specification of Batch 1 unofficial NMOS 6502 opcodes (Ricoh 2A03):
+--   LAX (6 modes), SAX (4 modes), SLO (7 modes), RLA (7 modes), SRE (7 modes),
+--   RRA (7 modes), DCP (7 modes), ISC/ISB (7 modes) — 52 opcodes total.
+--
+-- Built on `specs.Ops`, `specs.Instructions`, `specs.Cycles`, `specs.CycleStep`,
+-- `specs.Refinement`, and `specs.Bus` without modifying any official-opcode
+-- definitions or types used by `crates/nes` or `crates/lift`.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+-- - https://www.nesdev.org/wiki/Programming_with_unofficial_opcodes
+-- - https://www.nesdev.org/6502_cpu.txt
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from Rattle.cpu.specs.Ops use
+    dcp_p, dcp_value, flag_c, isc_a, isc_p, isc_value, lax_p,
+    rla_a, rla_p, rla_value, rra_a, rra_p, rra_value, sax_value,
+    slo_a, slo_p, slo_value, sre_a, sre_p, sre_value
+from Rattle.cpu.specs.Instructions use
+    MAbx, MAbs, MAby, MIzx, MIzy, MZp, MZpx, MZpy, Mem, Mode, Regs, State,
+    abs_addr, abx_addr, aby_addr, izx_addr, izx_ptr, izy_addr, izy_base,
+    mem_write, page_crossed, u16_of, wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_addr, bus_data, bus_write, core_pins, core_regs, finish_spec,
+    int_clock, store_val_spec
+from Rattle.cpu.specs.Refinement use PinOut, run_impl_cycles
+from Rattle.cpu.specs.Bus use BusModel, oracle_of_impl, run_impl_bus, unfixed_addr_bus
+
+-- ---------------------------------------------------------------------------
+-- Layer 2: Unofficial operations, decode table, and architectural semantics
+-- https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+-- ---------------------------------------------------------------------------
+
+pub data UnoffOp : Type 0 where
+  ULax USax USlo URla USre URra UDcp UIsc : UnoffOp
+
+pub record UnoffInstr : Type 0 where
+  pub op : UnoffOp
+  pub mode : Mode
+
+abbrev mk_u : UnoffOp → Mode → Option UnoffInstr
+mk_u op mode = some (record { op = op; mode = mode })
+
+-- Even RMW rows (0, 2, 4, 6, C, E): (d,X)=+3, d=+7, a=+F
+abbrev decode_rmw_even : UnoffOp → ℕ → Option UnoffInstr
+decode_rmw_even op lo =
+    cond (eqb lo 3) (mk_u op MIzx)
+    (cond (eqb lo 7) (mk_u op MZp)
+    (cond (eqb lo 15) (mk_u op MAbs) none))
+
+-- Odd RMW rows (1, 3, 5, 7, D, F): (d),Y=+3, d,X=+7, a,Y=+B, a,X=+F
+abbrev decode_rmw_odd : UnoffOp → ℕ → Option UnoffInstr
+decode_rmw_odd op lo =
+    cond (eqb lo 3) (mk_u op MIzy)
+    (cond (eqb lo 7) (mk_u op MZpx)
+    (cond (eqb lo 11) (mk_u op MAby)
+    (cond (eqb lo 15) (mk_u op MAbx) none)))
+
+-- Row 8: SAX (d,X)=$83, SAX d=$87, SAX a=$8F
+abbrev decode_unoff_row8 : ℕ → Option UnoffInstr
+decode_unoff_row8 lo =
+    cond (eqb lo 3) (mk_u USax MIzx)
+    (cond (eqb lo 7) (mk_u USax MZp)
+    (cond (eqb lo 15) (mk_u USax MAbs) none))
+
+-- Row 9: SAX d,Y=$97
+abbrev decode_unoff_row9 : ℕ → Option UnoffInstr
+decode_unoff_row9 lo =
+    cond (eqb lo 7) (mk_u USax MZpy) none
+
+-- Row A: LAX (d,X)=$A3, LAX d=$A7, LAX a=$AF
+-- Note: $AB (LXA/ATX immediate) is unstable and excluded from stable LAX.
+abbrev decode_unoff_rowA : ℕ → Option UnoffInstr
+decode_unoff_rowA lo =
+    cond (eqb lo 3) (mk_u ULax MIzx)
+    (cond (eqb lo 7) (mk_u ULax MZp)
+    (cond (eqb lo 15) (mk_u ULax MAbs) none))
+
+-- Row B: LAX (d),Y=$B3, LAX d,Y=$B7, LAX a,Y=$BF
+abbrev decode_unoff_rowB : ℕ → Option UnoffInstr
+decode_unoff_rowB lo =
+    cond (eqb lo 3) (mk_u ULax MIzy)
+    (cond (eqb lo 7) (mk_u ULax MZpy)
+    (cond (eqb lo 15) (mk_u ULax MAby) none))
+
+-- Decode the specified batch of 52 unofficial opcodes; all other bytes map to `none`.
+abbrev pub decode_unofficial : ℕ → Option UnoffInstr
+decode_unofficial opcode =
+    let hi = (opcode / 16) % 16 in
+    let lo = opcode % 16 in
+    cond (eqb hi 0) (decode_rmw_even USlo lo)
+    (cond (eqb hi 1) (decode_rmw_odd USlo lo)
+    (cond (eqb hi 2) (decode_rmw_even URla lo)
+    (cond (eqb hi 3) (decode_rmw_odd URla lo)
+    (cond (eqb hi 4) (decode_rmw_even USre lo)
+    (cond (eqb hi 5) (decode_rmw_odd USre lo)
+    (cond (eqb hi 6) (decode_rmw_even URra lo)
+    (cond (eqb hi 7) (decode_rmw_odd URra lo)
+    (cond (eqb hi 8) (decode_unoff_row8 lo)
+    (cond (eqb hi 9) (decode_unoff_row9 lo)
+    (cond (eqb hi 10) (decode_unoff_rowA lo)
+    (cond (eqb hi 11) (decode_unoff_rowB lo)
+    (cond (eqb hi 12) (decode_rmw_even UDcp lo)
+    (cond (eqb hi 13) (decode_rmw_odd UDcp lo)
+    (cond (eqb hi 14) (decode_rmw_even UIsc lo)
+    (cond (eqb hi 15) (decode_rmw_odd UIsc lo) none)))))))))))))))
+
+abbrev pub is_unoff_opcode : ℕ → Bool
+is_unoff_opcode op =
+    elim (decode_unofficial op) [
+      | some _ ↦ true
+      | none ↦ false
+    ]
+
+abbrev pub is_unoff_store : UnoffOp → Bool
+is_unoff_store op = elim op [
+  | USax ↦ true
+  | _ ↦ false
+]
+
+abbrev pub is_unoff_rmw : UnoffOp → Bool
+is_unoff_rmw op = elim op [
+  | USlo ↦ true
+  | URla ↦ true
+  | USre ↦ true
+  | URra ↦ true
+  | UDcp ↦ true
+  | UIsc ↦ true
+  | _ ↦ false
+]
+
+abbrev pub apply_unoff_read : Regs → UnoffOp → ℕ → Regs
+apply_unoff_read r op val = elim op [
+  | ULax ↦ record r { a = val; x = val; p = lax_p r.p val }
+  | _ ↦ r
+]
+
+abbrev pub unoff_store_byte : Regs → UnoffOp → ℕ
+unoff_store_byte r op = elim op [
+  | USax ↦ sax_value r.a r.x
+  | _ ↦ 0
+]
+
+abbrev pub apply_unoff_rmw : Regs → UnoffOp → ℕ → Regs × ℕ
+apply_unoff_rmw r op val = elim op [
+  | USlo ↦ (record r { a = slo_a r.a val; p = slo_p r.p r.a val }, slo_value val)
+  | URla ↦ (record r { a = rla_a r.a val (flag_c r.p); p = rla_p r.p r.a val (flag_c r.p) }, rla_value val (flag_c r.p))
+  | USre ↦ (record r { a = sre_a r.a val; p = sre_p r.p r.a val }, sre_value val)
+  | URra ↦ (record r { a = rra_a r.a val (flag_c r.p); p = rra_p r.p r.a val (flag_c r.p) }, rra_value val (flag_c r.p))
+  | UDcp ↦ (record r { p = dcp_p r.p r.a val }, dcp_value val)
+  | UIsc ↦ (record r { a = isc_a r.a val (flag_c r.p); p = isc_p r.p r.a val (flag_c r.p) }, isc_value val)
+  | _ ↦ (r, val)
+]
+
+abbrev apply_unoff_mem_op : State → UnoffOp → ℕ → State
+apply_unoff_mem_op st op addr =
+    cond (is_unoff_store op)
+        (record st { mem = mem_write st.mem addr (unoff_store_byte st.regs op) })
+        (cond (is_unoff_rmw op)
+            (let out = apply_unoff_rmw st.regs op (st.mem addr) in
+             record { regs = out.0; mem = mem_write st.mem addr out.1 })
+            (record st { regs = apply_unoff_read st.regs op (st.mem addr) }))
+
+-- Execute a decoded unofficial instruction starting at `st.regs.pc`.
+abbrev pub exec_unoff_instr : State → UnoffInstr → State
+exec_unoff_instr st instr =
+    let r = st.regs in
+    let m = st.mem in
+    let b1 = m (wrap16_add r.pc 1) in
+    let b2 = m (wrap16_add r.pc 2) in
+    elim instr.mode [
+      | MZp ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_unoff_mem_op st1 instr.op (zp_addr b1)
+      | MZpx ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_unoff_mem_op st1 instr.op (zpx_addr b1 r.x)
+      | MZpy ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_unoff_mem_op st1 instr.op (zpy_addr b1 r.y)
+      | MAbs ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 3 } } in
+          apply_unoff_mem_op st1 instr.op (abs_addr b1 b2)
+      | MAbx ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 3 } } in
+          apply_unoff_mem_op st1 instr.op (abx_addr b1 b2 r.x)
+      | MAby ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 3 } } in
+          apply_unoff_mem_op st1 instr.op (aby_addr b1 b2 r.y)
+      | MIzx ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_unoff_mem_op st1 instr.op (izx_addr m b1 r.x)
+      | MIzy ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 2 } } in
+          apply_unoff_mem_op st1 instr.op (izy_addr m b1 r.y)
+      | _ ↦ st
+    ]
+
+abbrev pub step_unofficial : State → Option State
+step_unofficial st =
+    elim (decode_unofficial (st.mem st.regs.pc)) [
+      | some instr ↦ some (exec_unoff_instr st instr)
+      | none ↦ none
+    ]
+
+-- Numeric decode tag mappings matching `crates/cpu/src/decode.rt`.
+abbrev pub unoff_op_tag : UnoffOp → ℕ
+unoff_op_tag op = elim op [
+  | ULax ↦ 13
+  | USax ↦ 36
+  | USlo ↦ 27
+  | URla ↦ 28
+  | USre ↦ 29
+  | URra ↦ 30
+  | UDcp ↦ 31
+  | UIsc ↦ 32
+]
+
+abbrev unoff_rwm_offset : UnoffOp → ℕ
+unoff_rwm_offset op = cond (is_unoff_store op) 1 (cond (is_unoff_rmw op) 2 0)
+
+abbrev pub unoff_mode_tag : Mode → UnoffOp → ℕ
+unoff_mode_tag mode op = elim mode [
+  | MZp ↦ 2 + unoff_rwm_offset op
+  | MZpx ↦ 5 + unoff_rwm_offset op
+  | MZpy ↦ 8 + unoff_rwm_offset op
+  | MAbs ↦ 10 + unoff_rwm_offset op
+  | MAbx ↦ 13 + unoff_rwm_offset op
+  | MAby ↦ 16 + unoff_rwm_offset op
+  | MIzx ↦ 19 + unoff_rwm_offset op
+  | MIzy ↦ 22 + unoff_rwm_offset op
+  | _ ↦ 0
+]
+
+abbrev pub unoff_mode_ok : ℕ → ℕ → Bool
+unoff_mode_ok opcode mode =
+    elim (decode_unofficial opcode) [
+      | some instr ↦ eqb mode (unoff_mode_tag instr.mode instr.op)
+      | none ↦ true
+    ]
+
+abbrev pub unoff_op_ok : ℕ → ℕ → Bool
+unoff_op_ok opcode op =
+    elim (decode_unofficial opcode) [
+      | some instr ↦ eqb op (unoff_op_tag instr.op)
+      | none ↦ true
+    ]
+
+-- ---------------------------------------------------------------------------
+-- Layer 3 (pure memory): cycle-by-cycle bus trace for unofficial opcodes
+-- https://www.nesdev.org/6502_cpu.txt
+-- ---------------------------------------------------------------------------
+
+abbrev unoff_access_tail : State → UnoffOp → ℕ → List BusOp
+unoff_access_tail st op eff =
+    cond (is_unoff_store op)
+        (Write eff (unoff_store_byte st.regs op) ∷ [])
+        (cond (is_unoff_rmw op)
+            (let old_val = st.mem eff in
+             let new_val = (apply_unoff_rmw st.regs op old_val).1 in
+             Read eff ∷ Write eff old_val ∷ Write eff new_val ∷ [])
+            (Read eff ∷ []))
+
+abbrev pub trace_unoff_instr : State → UnoffInstr → List BusOp
+trace_unoff_instr st instr =
+    let r = st.regs in
+    let m = st.mem in
+    let pc0 = r.pc in
+    let pc1 = wrap16_add pc0 1 in
+    let pc2 = wrap16_add pc0 2 in
+    let b1 = m pc1 in
+    let b2 = m pc2 in
+    elim instr.mode [
+      | MZp ↦ Read pc0 ∷ Read pc1 ∷ unoff_access_tail st instr.op (zp_addr b1)
+      | MZpx ↦ Read pc0 ∷ Read pc1 ∷ Read (zp_addr b1) ∷ unoff_access_tail st instr.op (zpx_addr b1 r.x)
+      | MZpy ↦ Read pc0 ∷ Read pc1 ∷ Read (zp_addr b1) ∷ unoff_access_tail st instr.op (zpy_addr b1 r.y)
+      | MAbs ↦ Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ unoff_access_tail st instr.op (abs_addr b1 b2)
+      | MAbx ↦
+          let base = abs_addr b1 b2 in
+          let eff = abx_addr b1 b2 r.x in
+          let unfixed = unfixed_addr_bus base r.x in
+          let tail = unoff_access_tail st instr.op eff in
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed base r.x)) in
+          Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ cond need_dummy (Read unfixed ∷ tail) tail
+      | MAby ↦
+          let base = abs_addr b1 b2 in
+          let eff = aby_addr b1 b2 r.y in
+          let unfixed = unfixed_addr_bus base r.y in
+          let tail = unoff_access_tail st instr.op eff in
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed base r.y)) in
+          Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ cond need_dummy (Read unfixed ∷ tail) tail
+      | MIzx ↦
+          let ptr = izx_ptr b1 r.x in
+          let eff = izx_addr m b1 r.x in
+          Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+            ∷ unoff_access_tail st instr.op eff
+      | MIzy ↦
+          let base = izy_base m b1 in
+          let eff = izy_addr m b1 r.y in
+          let unfixed = unfixed_addr_bus base r.y in
+          let tail = unoff_access_tail st instr.op eff in
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed base r.y)) in
+          Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256)
+            ∷ cond need_dummy (Read unfixed ∷ tail) tail
+      | _ ↦ []
+    ]
+
+abbrev pub trace_unofficial : State → Option (List BusOp)
+trace_unofficial st =
+    elim (decode_unofficial (st.mem st.regs.pc)) [
+      | some instr ↦ some (trace_unoff_instr st instr)
+      | none ↦ none
+    ]
+
+abbrev pub cycles_unoff_instr : State → UnoffInstr → ℕ
+cycles_unoff_instr st instr = length (trace_unoff_instr st instr)
+
+-- ---------------------------------------------------------------------------
+-- Layer 3 (stateful bus oracle): traces and register transitions
+-- ---------------------------------------------------------------------------
+
+abbrev pub unoff_access_tail_bus : Regs → UnoffOp → ℕ → ℕ → (ℕ → ℕ) → List BusOp
+unoff_access_tail_bus r op eff k rd =
+    cond (is_unoff_store op)
+        (Write eff (unoff_store_byte r op) ∷ [])
+        (cond (is_unoff_rmw op)
+            (let old_val = rd k in
+             let new_val = (apply_unoff_rmw r op old_val).1 in
+             Read eff ∷ Write eff old_val ∷ Write eff new_val ∷ [])
+            (Read eff ∷ []))
+
+abbrev unoff_exec_tail_bus : Regs → UnoffOp → ℕ → (ℕ → ℕ) → Regs
+unoff_exec_tail_bus r op k rd =
+    cond (is_unoff_store op) r
+        (cond (is_unoff_rmw op) (apply_unoff_rmw r op (rd k)).0
+            (apply_unoff_read r op (rd k)))
+
+abbrev pub trace_unoff_instr_bus : Regs → UnoffInstr → (ℕ → ℕ) → List BusOp
+trace_unoff_instr_bus r instr rd =
+    let pc0 = r.pc in
+    let pc1 = wrap16_add pc0 1 in
+    let pc2 = wrap16_add pc0 2 in
+    let b1 = rd 1 in
+    let b2 = rd 2 in
+    elim instr.mode [
+      | MZp ↦ Read pc0 ∷ Read pc1 ∷ unoff_access_tail_bus r instr.op (zp_addr b1) 2 rd
+      | MZpx ↦ Read pc0 ∷ Read pc1 ∷ Read (zp_addr b1) ∷ unoff_access_tail_bus r instr.op (zpx_addr b1 r.x) 3 rd
+      | MZpy ↦ Read pc0 ∷ Read pc1 ∷ Read (zp_addr b1) ∷ unoff_access_tail_bus r instr.op (zpy_addr b1 r.y) 3 rd
+      | MAbs ↦ Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ unoff_access_tail_bus r instr.op (abs_addr b1 b2) 3 rd
+      | MAbx ↦
+          let base = abs_addr b1 b2 in
+          let eff = abx_addr b1 b2 r.x in
+          let unfixed = unfixed_addr_bus base r.x in
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed base r.x)) in
+          Read pc0 ∷ Read pc1 ∷ Read pc2
+            ∷ cond need_dummy (Read unfixed ∷ unoff_access_tail_bus r instr.op eff 4 rd)
+                              (unoff_access_tail_bus r instr.op eff 3 rd)
+      | MAby ↦
+          let base = abs_addr b1 b2 in
+          let eff = aby_addr b1 b2 r.y in
+          let unfixed = unfixed_addr_bus base r.y in
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed base r.y)) in
+          Read pc0 ∷ Read pc1 ∷ Read pc2
+            ∷ cond need_dummy (Read unfixed ∷ unoff_access_tail_bus r instr.op eff 4 rd)
+                              (unoff_access_tail_bus r instr.op eff 3 rd)
+      | MIzx ↦
+          let ptr = (b1 + r.x) % 256 in
+          let eff = u16_of (rd 3) (rd 4) in
+          Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+            ∷ unoff_access_tail_bus r instr.op eff 5 rd
+      | MIzy ↦
+          let lo = rd 2 in
+          let hi = rd 3 in
+          let base = u16_of lo hi in
+          let eff = u16_of ((lo + r.y) % 256) ((hi + cond (page_crossed base r.y) 1 0) % 256) in
+          let unfixed = unfixed_addr_bus base r.y in
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed base r.y)) in
+          Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256)
+            ∷ cond need_dummy (Read unfixed ∷ unoff_access_tail_bus r instr.op eff 5 rd)
+                              (unoff_access_tail_bus r instr.op eff 4 rd)
+      | _ ↦ []
+    ]
+
+abbrev pub exec_unoff_instr_bus : Regs → UnoffInstr → (ℕ → ℕ) → Regs
+exec_unoff_instr_bus r instr rd =
+    let pc0 = r.pc in
+    let pc2 = wrap16_add pc0 2 in
+    let pc3 = wrap16_add pc0 3 in
+    let b1 = rd 1 in
+    let b2 = rd 2 in
+    elim instr.mode [
+      | MZp ↦ unoff_exec_tail_bus (record r { pc = pc2 }) instr.op 2 rd
+      | MZpx ↦ unoff_exec_tail_bus (record r { pc = pc2 }) instr.op 3 rd
+      | MZpy ↦ unoff_exec_tail_bus (record r { pc = pc2 }) instr.op 3 rd
+      | MAbs ↦ unoff_exec_tail_bus (record r { pc = pc3 }) instr.op 3 rd
+      | MAbx ↦
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed (abs_addr b1 b2) r.x)) in
+          unoff_exec_tail_bus (record r { pc = pc3 }) instr.op (cond need_dummy 4 3) rd
+      | MAby ↦
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed (abs_addr b1 b2) r.y)) in
+          unoff_exec_tail_bus (record r { pc = pc3 }) instr.op (cond need_dummy 4 3) rd
+      | MIzx ↦ unoff_exec_tail_bus (record r { pc = pc2 }) instr.op 5 rd
+      | MIzy ↦
+          let base = u16_of (rd 2) (rd 3) in
+          let need_dummy = cond (is_unoff_store instr.op) true
+              (cond (is_unoff_rmw instr.op) true (page_crossed base r.y)) in
+          unoff_exec_tail_bus (record r { pc = pc2 }) instr.op (cond need_dummy 5 4) rd
+      | _ ↦ r
+    ]
+
+abbrev pub cycles_unoff_instr_bus : Regs → UnoffInstr → (ℕ → ℕ) → ℕ
+cycles_unoff_instr_bus r instr rd = length (trace_unoff_instr_bus r instr rd)
+
+-- ---------------------------------------------------------------------------
+-- Layer 3 (pin-level transition model for unofficial opcodes)
+-- Reuses `CycleStep.Core` and `CycleStep.core_pins` (already exact for all 256).
+-- ---------------------------------------------------------------------------
+
+abbrev pub is_unoff_read_op : ℕ → Bool
+is_unoff_read_op op = eqb op 13
+
+abbrev pub is_unoff_store_op : ℕ → Bool
+is_unoff_store_op op = eqb op 36
+
+abbrev pub is_unoff_rmw_op : ℕ → Bool
+is_unoff_rmw_op op =
+    eqb op 27 || eqb op 28 || eqb op 29 || eqb op 30 || eqb op 31 || eqb op 32
+
+abbrev pub is_unoff_read_mode : ℕ → Bool
+is_unoff_read_mode m =
+    eqb m 2 || eqb m 8 || eqb m 10 || eqb m 16 || eqb m 19 || eqb m 22
+
+abbrev pub is_unoff_store_mode : ℕ → Bool
+is_unoff_store_mode m =
+    eqb m 3 || eqb m 9 || eqb m 11 || eqb m 20
+
+abbrev pub is_unoff_rmw_mode : ℕ → Bool
+is_unoff_rmw_mode m =
+    eqb m 4 || eqb m 7 || eqb m 12 || eqb m 15 || eqb m 18 || eqb m 21 || eqb m 24
+
+abbrev pub is_unoff_exec : ℕ → ℕ → Bool
+is_unoff_exec m op =
+    cond (is_unoff_read_mode m) (is_unoff_read_op op)
+    (cond (is_unoff_store_mode m) (is_unoff_store_op op)
+    (cond (is_unoff_rmw_mode m) (is_unoff_rmw_op op) false))
+
+abbrev pub exec_read_unoff_spec : Core → ℕ → Core
+exec_read_unoff_spec c val =
+    cond (eqb c.op 13) (record c { a = val; x = val; p = lax_p c.p val }) c
+
+abbrev pub exec_rmw_unoff_spec : Core → ℕ → Core × ℕ
+exec_rmw_unoff_spec c val =
+    let op = c.op in
+    let fc = flag_c c.p in
+    cond (eqb op 27) (record c { a = slo_a c.a val; p = slo_p c.p c.a val }, slo_value val)
+    (cond (eqb op 28) (record c { a = rla_a c.a val fc; p = rla_p c.p c.a val fc }, rla_value val fc)
+    (cond (eqb op 29) (record c { a = sre_a c.a val; p = sre_p c.p c.a val }, sre_value val)
+    (cond (eqb op 30) (record c { a = rra_a c.a val fc; p = rra_p c.p c.a val fc }, rra_value val fc)
+    (cond (eqb op 31) (record c { p = dcp_p c.p c.a val }, dcp_value val)
+    (cond (eqb op 32) (record c { a = isc_a c.a val fc; p = isc_p c.p c.a val fc }, isc_value val)
+    (c, val))))))
+
+abbrev zpi_idx_u : Core → ℕ
+zpi_idx_u c = cond (eqb c.mode 8 || eqb c.mode 9) c.y c.x
+
+abbrev abi_idx_u : Core → ℕ
+abi_idx_u c = cond (eqb c.mode 16 || eqb c.mode 17 || eqb c.mode 18) c.y c.x
+
+abbrev pub exec_clock_zp_unoff : Core → ℕ → Core
+exec_clock_zp_unoff c d =
+    let m = c.mode in
+    cond (eqb m 2)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (finish_spec (exec_read_unoff_spec c d)))
+    (cond (eqb m 3)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (finish_spec c))
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { bus_data = d; step = 3 })
+        (cond (eqb c.step 3) (let o = exec_rmw_unoff_spec c c.bus_data in record o.0 { bus_data = o.1; step = 4 })
+        (finish_spec c)))))
+
+abbrev pub exec_clock_zpi_unoff : Core → ℕ → Core
+exec_clock_zpi_unoff c d =
+    let m = c.mode in
+    cond (eqb m 5 || eqb m 8)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = (c.addr_lo + zpi_idx_u c) % 256; step = 3 })
+        (finish_spec (exec_read_unoff_spec c d))))
+    (cond (eqb m 6 || eqb m 9)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = (c.addr_lo + zpi_idx_u c) % 256; step = 3 })
+        (finish_spec c)))
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = (c.addr_lo + c.x) % 256; step = 3 })
+        (cond (eqb c.step 3) (record c { bus_data = d; step = 4 })
+        (cond (eqb c.step 4) (let o = exec_rmw_unoff_spec c c.bus_data in record o.0 { bus_data = o.1; step = 5 })
+        (finish_spec c))))))
+
+abbrev pub exec_clock_abs_unoff : Core → ℕ → Core
+exec_clock_abs_unoff c d =
+    let m = c.mode in
+    cond (eqb m 10)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_hi = d; pc = wrap16_add c.pc 1; step = 3 })
+        (finish_spec (exec_read_unoff_spec c d))))
+    (cond (eqb m 11)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_hi = d; pc = wrap16_add c.pc 1; step = 3 })
+        (finish_spec c)))
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_hi = d; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3) (record c { bus_data = d; step = 4 })
+        (cond (eqb c.step 4) (let o = exec_rmw_unoff_spec c c.bus_data in record o.0 { bus_data = o.1; step = 5 })
+        (finish_spec c))))))
+
+abbrev pub exec_clock_abi_unoff : Core → ℕ → Core
+exec_clock_abi_unoff c d =
+    let m = c.mode in
+    let idx = abi_idx_u c in
+    let sum = c.addr_lo + idx in
+    cond (eqb m 13 || eqb m 16)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3)
+            (cond c.crossed (record c { addr_hi = (c.addr_hi + 1) % 256; step = 4 })
+                (finish_spec (exec_read_unoff_spec c d)))
+        (finish_spec (exec_read_unoff_spec c d)))))
+    (cond (eqb m 14 || eqb m 17)
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3)
+            (record c {
+              bus_data = store_val_spec c;
+              addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi;
+              step = 4;
+            })
+        (finish_spec c))))
+        (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; pc = wrap16_add c.pc 1; step = 3 })
+        (cond (eqb c.step 3)
+            (record c { addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi; step = 4 })
+        (cond (eqb c.step 4) (record c { bus_data = d; step = 5 })
+        (cond (eqb c.step 5) (let o = exec_rmw_unoff_spec c c.bus_data in record o.0 { bus_data = o.1; step = 6 })
+        (finish_spec c)))))))
+
+abbrev pub exec_clock_izx_unoff : Core → ℕ → Core
+exec_clock_izx_unoff c d =
+    let m = c.mode in
+    cond (eqb m 19)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { ptr = (c.ptr + c.x) % 256; step = 3 })
+        (cond (eqb c.step 3) (record c { addr_lo = d; step = 4 })
+        (cond (eqb c.step 4) (record c { addr_hi = d; step = 5 })
+        (finish_spec (exec_read_unoff_spec c d))))))
+    (cond (eqb m 20)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { ptr = (c.ptr + c.x) % 256; step = 3 })
+        (cond (eqb c.step 3) (record c { addr_lo = d; step = 4 })
+        (cond (eqb c.step 4) (record c { addr_hi = d; step = 5 })
+        (finish_spec c)))))
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { ptr = (c.ptr + c.x) % 256; step = 3 })
+        (cond (eqb c.step 3) (record c { addr_lo = d; step = 4 })
+        (cond (eqb c.step 4) (record c { addr_hi = d; step = 5 })
+        (cond (eqb c.step 5) (record c { bus_data = d; step = 6 })
+        (cond (eqb c.step 6) (let o = exec_rmw_unoff_spec c c.bus_data in record o.0 { bus_data = o.1; step = 7 })
+        (finish_spec c))))))))
+
+abbrev pub exec_clock_izy_unoff : Core → ℕ → Core
+exec_clock_izy_unoff c d =
+    let m = c.mode in
+    let sum = c.addr_lo + c.y in
+    cond (eqb m 22)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = d; step = 3 })
+        (cond (eqb c.step 3)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; step = 4 })
+        (cond (eqb c.step 4)
+            (cond c.crossed (record c { addr_hi = (c.addr_hi + 1) % 256; step = 5 })
+                (finish_spec (exec_read_unoff_spec c d)))
+        (finish_spec (exec_read_unoff_spec c d))))))
+    (cond (eqb m 23)
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = d; step = 3 })
+        (cond (eqb c.step 3)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; step = 4 })
+        (cond (eqb c.step 4)
+            (record c {
+              bus_data = store_val_spec c;
+              addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi;
+              step = 5;
+            })
+        (finish_spec c)))))
+        (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+        (cond (eqb c.step 2) (record c { addr_lo = d; step = 3 })
+        (cond (eqb c.step 3)
+            (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; step = 4 })
+        (cond (eqb c.step 4)
+            (record c { addr_hi = cond c.crossed ((c.addr_hi + 1) % 256) c.addr_hi; step = 5 })
+        (cond (eqb c.step 5) (record c { bus_data = d; step = 6 })
+        (cond (eqb c.step 6) (let o = exec_rmw_unoff_spec c c.bus_data in record o.0 { bus_data = o.1; step = 7 })
+        (finish_spec c))))))))
+
+abbrev pub exec_clock_unoff : Core → ℕ → Core
+exec_clock_unoff c d =
+    let m = c.mode in
+    cond (eqb m 2 || eqb m 3 || eqb m 4) (exec_clock_zp_unoff c d)
+    (cond (eqb m 5 || eqb m 6 || eqb m 7 || eqb m 8 || eqb m 9) (exec_clock_zpi_unoff c d)
+    (cond (eqb m 10 || eqb m 11 || eqb m 12) (exec_clock_abs_unoff c d)
+    (cond (eqb m 13 || eqb m 14 || eqb m 15 || eqb m 16 || eqb m 17 || eqb m 18) (exec_clock_abi_unoff c d)
+    (cond (eqb m 19 || eqb m 20 || eqb m 21) (exec_clock_izx_unoff c d)
+    (cond (eqb m 22 || eqb m 23 || eqb m 24) (exec_clock_izy_unoff c d)
+    c)))))
+
+-- Single-cycle clock step when `opcode` is decoded by `decode_unofficial`.
+abbrev pub core_clock_unoff : Core → ℕ → Core
+core_clock_unoff c d = elim c.phase [
+  | PhFetch ↦
+      elim (decode_unofficial d) [
+        | some instr ↦
+            record c {
+              opcode = d;
+              mode = unoff_mode_tag instr.mode instr.op;
+              op = unoff_op_tag instr.op;
+              pc = wrap16_add c.pc 1;
+              step = 1;
+              phase = PhExec;
+            }
+        | none ↦ c
+      ]
+  | PhExec ↦ exec_clock_unoff c d
+  | PhInterrupt ↦ int_clock c d
+  | PhJammed ↦ c
+]
+
+-- ---------------------------------------------------------------------------
+-- Multi-cycle system steppers (pure memory & bus oracle)
+-- ---------------------------------------------------------------------------
+
+abbrev pub step_sys_unoff : Core → Mem → BusOp × (Core × Mem)
+step_sys_unoff c m =
+    elim (core_pins c) [
+      | Read addr ↦ (Read addr, (core_clock_unoff c (m addr), m))
+      | Write addr val ↦ (Write addr val, (core_clock_unoff c val, mem_write m addr val))
+    ]
+
+abbrev pub run_cycles_unoff : ℕ → Core → Mem → List BusOp × (Core × Mem)
+run_cycles_unoff zero c m = ([], (c, m))
+run_cycles_unoff (suc n) c m =
+    let s1 = step_sys_unoff c m in
+    let rest = run_cycles_unoff n s1.1.0 s1.1.1 in
+    (s1.0 ∷ rest.0, rest.1)
+
+abbrev pub unoff_for_n : ℕ → Core → Mem → Type 0
+unoff_for_n zero _ _ = true ≡ true
+unoff_for_n (suc n) c m =
+    (c.phase ≡ PhFetch → is_unoff_opcode (m c.pc) ≡ true)
+    × unoff_for_n n (step_sys_unoff c m).1.0 (step_sys_unoff c m).1.1
+
+abbrev pub no_fetch_in_tail_unoff : ℕ → Core → Mem → Bool
+no_fetch_in_tail_unoff zero _ _ = true
+no_fetch_in_tail_unoff (suc n) c m =
+    let ok : Bool = elim c.phase [ | PhFetch ↦ false | _ ↦ true ] in
+    ok && no_fetch_in_tail_unoff n (step_sys_unoff c m).1.0 (step_sys_unoff c m).1.1
+
+abbrev pub step_core_oracle_unoff : Core → ℕ → BusOp × Core
+step_core_oracle_unoff c d_read =
+    elim (core_pins c) [
+      | Read addr ↦ (Read addr, core_clock_unoff c d_read)
+      | Write addr val ↦ (Write addr val, core_clock_unoff c val)
+    ]
+
+abbrev pub run_core_oracle_unoff : ℕ → ℕ → Core → (ℕ → ℕ) → List BusOp × Core
+run_core_oracle_unoff zero _ c _ = ([], c)
+run_core_oracle_unoff (suc n) k c rd =
+    let s1 = step_core_oracle_unoff c (rd k) in
+    let rest = run_core_oracle_unoff n (suc k) s1.1 rd in
+    (s1.0 ∷ rest.0, rest.1)
+
+abbrev pub unoff_for_n_oracle : ℕ → ℕ → Core → (ℕ → ℕ) → Type 0
+unoff_for_n_oracle zero _ _ _ = true ≡ true
+unoff_for_n_oracle (suc n) k c rd =
+    (c.phase ≡ PhFetch → is_unoff_opcode (rd k) ≡ true)
+    × unoff_for_n_oracle n (suc k) (step_core_oracle_unoff c (rd k)).1 rd
+
+abbrev pub no_fetch_in_tail_unoff_oracle : ℕ → ℕ → Core → (ℕ → ℕ) → Bool
+no_fetch_in_tail_unoff_oracle zero _ _ _ = true
+no_fetch_in_tail_unoff_oracle (suc n) k c rd =
+    let ok : Bool = elim c.phase [ | PhFetch ↦ false | _ ↦ true ] in
+    ok && no_fetch_in_tail_unoff_oracle n (suc k) (step_core_oracle_unoff c (rd k)).1 rd
+
+-- ---------------------------------------------------------------------------
+-- Refinement predicates & opaque `ensures unoff` contract wrappers
+-- ---------------------------------------------------------------------------
+
+-- Unconditional single-cycle pin refinement (follows directly from `cpu_pins_exact`).
+abbrev pub ImplRefinesPinsExact : {S : Type 0} → (S → Core) → (S → PinOut) → Type 0
+ImplRefinesPinsExact {S = S} abs pins =
+    (s : S) →
+    let p = pins s in
+    let bus = core_pins (abs s) in
+    (p.addr ≡ bus_addr bus)
+    × (p.write ≡ bus_write bus)
+    × (p.write ≡ true → p.pin_data ≡ bus_data bus)
+
+-- Single-cycle clock refinement for the specified batch of unofficial opcodes.
+abbrev pub ImplRefinesClockUnoff : {S : Type 0}
+    → (S → Core) → (S → Type 0) → (S → ℕ → S) → Type 0
+ImplRefinesClockUnoff {S = S} abs quiet_latches clock =
+    (s : S) (d : ℕ)
+    → quiet_latches s
+    → ((abs s).phase ≡ PhJammed → ⊥)
+    → ((abs s).phase ≡ PhExec → is_unoff_exec (abs s).mode (abs s).op ≡ true)
+    → ((abs s).phase ≡ PhFetch → is_unoff_opcode d ≡ true)
+    → let s' = clock s d in
+      (abs s' ≡ core_clock_unoff (abs s) d)
+      × quiet_latches s'
+      × ((abs s').phase ≡ PhExec → is_unoff_exec (abs s').mode (abs s').op ≡ true)
+
+-- Pure-memory end-to-end instruction refinement predicate (mirror of `ImplRefinesInstr`).
+abbrev pub ImplRefinesUnoffInstr : {S : Type 0}
+    → (S → Core) → (S → Type 0) → (S → PinOut) → (S → ℕ → S)
+      → S → Regs → Mem → UnoffInstr → Type 0
+ImplRefinesUnoffInstr abs quiet_latches pins clock s r m instr =
+    let st : State = record { regs = r; mem = m } in
+    let out = run_impl_cycles pins clock (cycles_unoff_instr st instr) s m in
+    (out.0 ≡ trace_unoff_instr st instr)
+    × ((abs out.1.0).phase ≡ PhFetch)
+    × (core_regs (abs out.1.0) ≡ (exec_unoff_instr st instr).regs)
+    × (out.1.1 ≡ (exec_unoff_instr st instr).mem)
+    × quiet_latches out.1.0
+
+-- Bus-oracle end-to-end instruction refinement record (mirror of `BusInstrOk`).
+pub record UnoffBusInstrOk {S B : Type 0} (abs : S → Core) (quiet : S → Type 0)
+    (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S)
+    (s : S) (b : B) (r : Regs) (instr : UnoffInstr) : Type 0 where
+  pub trace_eq :
+    let rd = oracle_of_impl bm pins clock s b in
+    (run_impl_bus bm pins clock (cycles_unoff_instr_bus r instr rd) s b).0
+      ≡ trace_unoff_instr_bus r instr rd
+  pub phase_eq :
+    let rd = oracle_of_impl bm pins clock s b in
+    (abs (run_impl_bus bm pins clock (cycles_unoff_instr_bus r instr rd) s b).1.0).phase ≡ PhFetch
+  pub regs_eq :
+    let rd = oracle_of_impl bm pins clock s b in
+    core_regs (abs (run_impl_bus bm pins clock (cycles_unoff_instr_bus r instr rd) s b).1.0)
+      ≡ exec_unoff_instr_bus r instr rd
+  pub quiet_ok :
+    let rd = oracle_of_impl bm pins clock s b in
+    quiet (run_impl_bus bm pins clock (cycles_unoff_instr_bus r instr rd) s b).1.0
+
+-- Opaque `ensures unoff` contract for `modes::exec_clock` and its per-mode helpers.
+unfoldable pub exec_clock_unoff_ok :
+    Core → Core → ℕ
+    → Bool → Bool → Bool → Bool → Bool → Bool
+    → Bool → Bool → Bool → Bool → Bool → Bool → Type 0
+exec_clock_unoff_ok c0 c1 d
+    o_rp o_rd o_np o_il o_rn o_ri
+    n_rp n_rd n_np n_il n_rn n_ri =
+    (is_unoff_exec c0.mode c0.op ≡ true
+        × c0.phase ≡ PhExec
+        × o_rd ≡ false
+        × o_np ≡ false × o_il ≡ false
+        × o_rn ≡ false × o_ri ≡ false) →
+    (c1 ≡ exec_clock_unoff c0 d)
+    × (n_rp ≡ o_rp) × (n_rd ≡ false)
+    × (n_np ≡ false) × (n_il ≡ false)
+    × (n_rn ≡ false) × (n_ri ≡ false)
+
+pub exec_clock_unoff_ok_elim :
+    (c0 c1 : Core) (d : ℕ)
+    (o1 o2 o3 o4 o5 o6 n1 n2 n3 n4 n5 n6 : Bool)
+    → exec_clock_unoff_ok c0 c1 d o1 o2 o3 o4 o5 o6 n1 n2 n3 n4 n5 n6
+    → (is_unoff_exec c0.mode c0.op ≡ true
+        × c0.phase ≡ PhExec
+        × o2 ≡ false × o3 ≡ false × o4 ≡ false × o5 ≡ false × o6 ≡ false)
+    → (c1 ≡ exec_clock_unoff c0 d)
+      × (n1 ≡ o1) × (n2 ≡ false) × (n3 ≡ false) × (n4 ≡ false) × (n5 ≡ false) × (n6 ≡ false)
+unfolding exec_clock_unoff_ok
+exec_clock_unoff_ok_elim _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h ok = h ok
+
+-- Opaque `ensures unoff` contract for `Cpu::clock` (`crates/cpu/src/lib.rt`).
+unfoldable pub cpu_clock_unoff_refines :
+    Core → Core → ℕ → Bool → Bool → Bool → Bool
+    → Bool → Bool → Bool → Bool → Bool → Bool
+    → Bool → Bool → Bool → Bool → Bool → Bool → Type 0
+cpu_clock_unoff_refines c0 c1 d
+    rdy reset irq nmi
+    o_rp o_rd o_np o_il o_rn o_ri
+    n_rp n_rd n_np n_il n_rn n_ri =
+    (rdy ≡ true × reset ≡ false × irq ≡ false × nmi ≡ false
+        × o_rp ≡ false × o_rd ≡ false
+        × o_np ≡ false × o_il ≡ false
+        × o_rn ≡ false × o_ri ≡ false
+        × ¬ (c0.phase ≡ PhJammed)
+        × (c0.phase ≡ PhExec → is_unoff_exec c0.mode c0.op ≡ true)
+        × (c0.phase ≡ PhFetch → is_unoff_opcode d ≡ true)) →
+    (c1 ≡ core_clock_unoff c0 d)
+    × (n_rp ≡ false) × (n_rd ≡ false)
+    × (n_np ≡ false) × (n_il ≡ false)
+    × (n_rn ≡ false) × (n_ri ≡ false)
+    × (c1.phase ≡ PhExec → is_unoff_exec c1.mode c1.op ≡ true)
+
+pub cpu_clock_unoff_refines_elim :
+    (c0 c1 : Core) (d : ℕ) (rdy reset irq nmi : Bool)
+    (o1 o2 o3 o4 o5 o6 n1 n2 n3 n4 n5 n6 : Bool)
+    → cpu_clock_unoff_refines c0 c1 d rdy reset irq nmi o1 o2 o3 o4 o5 o6 n1 n2 n3 n4 n5 n6
+    → (rdy ≡ true × reset ≡ false × irq ≡ false × nmi ≡ false
+        × o1 ≡ false × o2 ≡ false × o3 ≡ false × o4 ≡ false × o5 ≡ false × o6 ≡ false
+        × ¬ (c0.phase ≡ PhJammed)
+        × (c0.phase ≡ PhExec → is_unoff_exec c0.mode c0.op ≡ true)
+        × (c0.phase ≡ PhFetch → is_unoff_opcode d ≡ true))
+    → (c1 ≡ core_clock_unoff c0 d)
+      × (n1 ≡ false) × (n2 ≡ false) × (n3 ≡ false) × (n4 ≡ false) × (n5 ≡ false) × (n6 ≡ false)
+      × (c1.phase ≡ PhExec → is_unoff_exec c1.mode c1.op ≡ true)
+unfolding cpu_clock_unoff_refines
+cpu_clock_unoff_refines_elim _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h ok = h ok
