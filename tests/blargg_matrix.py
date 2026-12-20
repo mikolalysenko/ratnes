@@ -36,6 +36,19 @@ DEFAULT_SCREEN_CYCLES = 20_000_000
 # outcome: what is recorded must not depend on how busy the machine is.
 DEFAULT_WALL_TIMEOUT = 900
 
+# Per-ROM extra CLI flags for plain iNES 1.0 ROMs that specifically test an
+# alternate hardware revision (see docs/test-roms.md).
+ROM_ARGS = {
+    # Tests the "alt" zero-reload IRQ behaviour (Sharp MMC3A / NEC MMC3);
+    # misnamed "6-MMC6" in mmc3_test and renamed to 6-MMC3_alt in mmc3_test_2.
+    "mmc3_test/6-MMC6.nes": ("--board-revision", "alt"),
+    "mmc3_test_2/rom_singles/6-MMC3_alt.nes": ("--board-revision", "alt"),
+}
+
+
+def args_for(rel):
+    return list(ROM_ARGS.get(rel, ()))
+
 
 def ratnes_bin():
     return os.environ.get("RATNES", "build/ratnes-dev")
@@ -92,9 +105,9 @@ def parse_outcome(returncode, stdout, stderr=b""):
     return f"error rc={returncode} header={first!r}", body
 
 
-def run_rom(path, cycles=DEFAULT_CYCLES, wall_timeout=DEFAULT_WALL_TIMEOUT):
+def run_rom(path, cycles=DEFAULT_CYCLES, wall_timeout=DEFAULT_WALL_TIMEOUT, extra_args=()):
     """Run one ROM via `ratnes run --blargg` and return a result dict."""
-    args = [ratnes_bin(), "run", path, "--blargg", "--cycles", str(cycles)]
+    args = [ratnes_bin(), "run", path, "--blargg", "--cycles", str(cycles), *extra_args]
     t0 = time.monotonic()
     try:
         done = subprocess.run(args, capture_output=True, timeout=wall_timeout)
@@ -254,13 +267,13 @@ def write_results(results, expected_path=EXPECTED_PATH, screen_path=SCREEN_PATH,
         out.write("\n".join(screen_lines) + ("\n" if screen_lines else ""))
 
 
-def run_listed(path, cycles, on_screen):
+def run_listed(path, cycles, on_screen, extra_args=()):
     """Runs one ROM, briefly first if it is already known to report on screen."""
     if on_screen and cycles > DEFAULT_SCREEN_CYCLES:
-        first = run_rom(path, DEFAULT_SCREEN_CYCLES)
+        first = run_rom(path, DEFAULT_SCREEN_CYCLES, extra_args=extra_args)
         if first["outcome"] == "no-signature":
             return first
-    return run_rom(path, cycles)
+    return run_rom(path, cycles, extra_args=extra_args)
 
 
 def run_all(base, cycles, jobs, only=None, screen=()):
@@ -272,7 +285,13 @@ def run_all(base, cycles, jobs, only=None, screen=()):
     t0 = time.monotonic()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         future_to_rel = {
-            pool.submit(run_listed, os.path.join(base, rel), cycles, rel in screen): rel
+            pool.submit(
+                run_listed,
+                os.path.join(base, rel),
+                cycles,
+                rel in screen,
+                args_for(rel),
+            ): rel
             for rel in rels
         }
         done_count = 0

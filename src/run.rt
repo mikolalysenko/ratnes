@@ -8,7 +8,7 @@
 //! (61,440 little-endian `u16` values, each masked with `0x01FF`, 122,880 bytes).
 #![dialect(Rust)]
 
-use cart::{CartError, Region, Rom};
+use cart::{CartError, Mmc3Revision, Region, Rom};
 use movie::{ExpansionDevice, Frame, Movie, PortDevice};
 use nes::{Input, Nes, Output, PowerOn, RamInit};
 use std::process::ExitCode;
@@ -72,6 +72,9 @@ pub struct Options {
     pub save_key: Option<String>,
     /// Write a sorted coverage report of exercised hardware behaviours.
     pub coverage: Option<String>,
+    /// Override MMC3-family board revision when the ROM header has no NES 2.0
+    /// submapper (`sharp-b`, `alt`, or `mmc6`; default `sharp-b`).
+    pub board_revision: Option<String>,
 }
 
 impl Options {
@@ -99,6 +102,7 @@ impl Options {
             save_state: None,
             save_key: None,
             coverage: None,
+            board_revision: None,
         }
     }
 }
@@ -192,6 +196,11 @@ pub fn run(options: &Options) -> ExitCode {
         Some(m) => to_nes_power_on(m.header.power_on),
         None => PowerOn::default(),
     };
+    let revision_override = match parse_board_revision(options.board_revision.as_deref()) {
+        Ok(rev) => rev,
+        Err(()) => return ExitCode::FAILURE,
+    };
+
     let mut nes = match Nes::power_on(rom, power_on) {
         Ok(nes) => nes,
         Err(CartError::UnsupportedMapper(_)) => {
@@ -203,6 +212,7 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    apply_board_revision(&mut nes, revision_override);
 
     let mut out = Output::new();
     out.want_audio = options.wav.is_some();
@@ -214,11 +224,38 @@ pub fn run(options: &Options) -> ExitCode {
         &mut out,
         &image,
         power_on,
+        revision_override,
         loaded_movie.as_ref(),
         options,
         split_specs,
         interval_specs,
     )
+}
+
+fn parse_board_revision(name: Option<&str>) -> Result<Option<Mmc3Revision>, ()> {
+    match name {
+        None => Ok(None),
+        Some("sharp-b") => Ok(Some(Mmc3Revision::SharpB)),
+        Some("alt") => Ok(Some(Mmc3Revision::Alt)),
+        Some("mmc6") => Ok(Some(Mmc3Revision::Mmc6)),
+        Some(other) => {
+            crate::say(&format!(
+                "ratnes: unknown --board-revision '{}' (expected sharp-b, alt, or mmc6)\n",
+                other
+            ));
+            Err(())
+        }
+    }
+}
+
+fn apply_board_revision(nes: &mut Nes, revision_override: Option<Mmc3Revision>) {
+    // A NES 2.0 header with an explicit submapper takes precedence over the CLI override.
+    if nes.cart.rom.header.nes2 && nes.cart.rom.header.submapper != 0 {
+        return;
+    }
+    if let Some(rev) = revision_override {
+        nes.cart.set_mmc3_revision(rev);
+    }
 }
 
 fn validate_options(options: &Options) -> bool {
@@ -381,6 +418,7 @@ fn run_normal(
     out: &mut Output,
     image: &[u8],
     power_on: PowerOn,
+    revision_override: Option<Mmc3Revision>,
     loaded_movie: Option<&Movie>,
     options: &Options,
     split_specs: Vec<crate::events::SplitSpec>,
@@ -463,7 +501,7 @@ fn run_normal(
             }
             cur_frame = frame_for(loaded_movie, state.completed_frames);
             if cur_frame.power {
-                if !power_cycle(nes, out, image, power_on, options.wav.is_some()) {
+                if !power_cycle(nes, out, image, power_on, revision_override, options.wav.is_some()) {
                     return ExitCode::FAILURE;
                 }
                 if let Some(ref mut cov) = state.coverage {
@@ -530,6 +568,7 @@ fn power_cycle(
     out: &mut Output,
     image: &[u8],
     power_on: PowerOn,
+    revision_override: Option<Mmc3Revision>,
     want_audio: bool,
 ) -> bool {
     let rom = match cart::parse(image) {
@@ -546,6 +585,7 @@ fn power_cycle(
             return false;
         }
     };
+    apply_board_revision(nes, revision_override);
     *out = Output::new();
     out.want_audio = want_audio;
     true
