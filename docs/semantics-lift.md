@@ -1054,8 +1054,11 @@ the registers, delay and cost, then applies it in place. RAM and
 input routing remain in the node. If strobe is not known low,
 the checker forgets both shift registers just as the bus model does.
 
-The first cases cover implied, accumulator and immediate operations
-in PRG. The step requires no pending NMI, IRQ masked and DMC
+The cases cover implied, accumulator and immediate operations in
+PRG, direct jumps back to PRG and relative branches with a known
+direction. A taken branch that crosses a page uses the general
+bus to include the extra access. The fast step requires no pending
+NMI, IRQ masked and DMC
 inactive. A tick must either be impossible at that point or keep the
 state and cost within the current node's bounds.
 The result must have a single set of abstract registers with a known

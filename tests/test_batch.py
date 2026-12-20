@@ -199,3 +199,28 @@ class StraightTests(unittest.TestCase):
         # When strobe can be high, a precise shift register is unjustified.
         for shift, val in (("shift0", 0xAA), ("shift1", 0x55)):
             self.check_step(False, b"\xa9\x05\xea", {**post, shift: (val, 255)}, source=src)
+
+    def test_branches_and_jumps(self):
+        # Two taken branches and an absolute jump skip three loads.
+        chain = bytes.fromhex("a9 00 f0 02 a9 77 a2 02 d0 02 a2 88 4c 51 80 a2 35 ea")
+        # DEX takes the backwards branch twice and falls through once.
+        loop = bytes.fromhex("a2 03 ca d0 fd 8a ea")
+        # A taken branch at $80fd crosses a page into $8101.
+        across = b"\x4c\xfd\x80" + b"\xea" * (0xFD - 0x43) + b"\xd0\x02\xa9\x07\xea"
+        for code, x, cycles in ((chain, 2, 15), (loop, 0, 20), (across, 0, 9)):
+            with self.subTest(cycles=cycles):
+                want = dict(x=(x, 255), a=(0, 255))
+                self.check_step(True, code, want, elapsed=cycles)
+                self.check_step(False, code, want, elapsed=cycles - 1)
+                self.check_step(False, code, {**want, "a": (7, 255)}, elapsed=cycles)
+        # A jump into RAM still has an unsafe next instruction.
+        self.check_step(False, bytes.fromhex("4c 00 00 ea"), {}, elapsed=5)
+
+    def test_unknown_branch_keeps_both_paths(self):
+        # BEQ may skip LDA #7. Neither singleton covers both successors.
+        code = bytes.fromhex("f0 02 a9 07 ea")
+        src = dict(p=(4, 4))
+        self.check_step(True, code, dict(a=(0, 248)), source=src, elapsed=6)
+        for a in (0, 7):
+            with self.subTest(a=a):
+                self.check_step(False, code, dict(a=(a, 255)), source=src, elapsed=6)
