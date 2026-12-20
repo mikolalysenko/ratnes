@@ -132,22 +132,10 @@ Owner: `crates/ppu/src/state.rt`.
 5. `latch_decay_dots`: `u64`
 6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`
 7. `warmup_enabled`: `bool`
-8. Registers: `ctrl`, `mask`, `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `io_latch`, `latch_age` (`[u64; 8]`)
+8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown` (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u8; 2]`, each `<= 31`), `oam_corrupt_pending` (`bool`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)
-11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `eval_n` (`< 64`), `eval_m` (`<= 3`), `eval_found` (`<= 8`), `eval_copying` (`<= 3`), `eval_overflow_check` (`bool`), `eval_overflow_skip` (`<= 3`), `eval_done` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`)
-
-Added in version 3, all in both `save` and `key` (their order among the fields above is the
-order in `crates/ppu/src/state.rt`, which is authoritative):
-
-- With the registers: `rendering_active`, `mask_next_active` (`bool`), `mask_delay`
-  (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `addr_latch`,
-  `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown`
-  (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u8; 2]`, each `<= 31`), `oam_corrupt_pending`
-  (`bool`).
-- With the sprites: `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`),
-  `eval_oam1_overflow`, `eval_oam2_full`, `eval_done_mode` (`bool`), `active` (`[bool; 8]`),
-  `counting_reset_pending` (`bool`).
+11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_oam1_overflow` (`bool`), `eval_oam2_full` (`bool`), `eval_done_mode` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`)
 
 ### `APU\0` (2A03 Audio Processing Unit)
 

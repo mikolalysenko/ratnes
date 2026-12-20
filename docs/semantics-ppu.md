@@ -416,3 +416,125 @@ what `crates/ppu` proves for the PPU-dependent obligations and what remains in
   - `crates/ppu/src/registers.rt:252` (`registers-read_data`, `goal returns-clause-sem, line 301`):
     `(ppu.new, cart.new, result) ≡ specs.reg_read_data ppu.old cart.old`.
   Restored immediately.
+
+## Savestate codec
+
+The canonical little-endian savestate and search-key codec for `crates/ppu`
+([crates/ppu/src/state.rt](../crates/ppu/src/state.rt), GitHub issues #11 and
+#25) is formally specified and proved exact. The wire format is documented in
+[savestate-format.md](savestate-format.md) (format version `7`).
+
+### Files
+
+| File | Role |
+|---|---|
+| [crates/ppu/specs/Codec.antt](../crates/ppu/specs/Codec.antt) | Reusable primitive byte-codec specs (copied verbatim from `crates/apu/specs/Codec.antt`) |
+| [crates/ppu/proofs/Codec.antt](../crates/ppu/proofs/Codec.antt) | Reusable round-trip and injectivity lemmas (copied verbatim from `crates/apu/proofs/Codec.antt`, import path changed to `Rattle.ppu.specs.Codec`) |
+| [crates/ppu/specs/StateCodec.antt](../crates/ppu/specs/StateCodec.antt) | Encoding/decoding specs for `BgState`, `SpriteState`, `Ppu`, `PpuValid`, `PpuKeyValid`, `KeyEq`, `encode_ppu`, `encode_key`, `decode_ppu`, `decode_key_into` |
+| [crates/ppu/proofs/StateCodec.antt](../crates/ppu/proofs/StateCodec.antt) | Round-trip (`decode-encode-ppu`, `decode-encode-ppu-exact`), template key round-trip (`decode-key-into-encode-key`), key injectivity (`key-injective`, `key-injective-full`), and reusable codec/loop helper lemmas |
+| [crates/ppu/src/state.rt](../crates/ppu/src/state.rt) | `ensures codec` on all 19 codec functions, plus `ensures valid` and `ensures roundtrip` on `save`, and `ensures valid` and `ensures key_injective` on `key` (zero `requires` on `save`, `key`, `load`) |
+| [crates/ppu/proofs/Lib.antt](../crates/ppu/proofs/Lib.antt) | Discharges the codec goals for `state.rt` and the three `Ppu` invariant goals affected by tightening `mask_delay_ok` and adding `out_pipe_ok` |
+| [crates/ppu/proofs/Invariants.antt](../crates/ppu/proofs/Invariants.antt) | Strengthened loop invariants for the 6 `state-*` loop functions (`state-get_u64`, `state-get_bytes`, `state-save_spr`, `state-load_spr`, `state-write_common`, `state-load_regs_and_flags`) |
+
+### Field audit and invariants
+
+Every field of `Ppu`, `BgState`, and `SpriteState` is carried by `save`, `load`,
+and `key` (except the 4 fields intentionally omitted from `key` below),
+including `ppudata_read_cooldown` and `out_pipe: [u8; 2]`.
+
+Two mismatches between `Ppu`'s `ghost` invariants in
+[crates/ppu/src/lib.rt](../crates/ppu/src/lib.rt) and the checks enforced by
+`state::load` were found and fixed:
+
+1. **`Ppu::mask_delay_ok` was too weak.** It stated `mask_delay ≤ 5`, while
+   `MASK_RENDER_DELAY_DOTS` is `2` and `state::load` rejects `mask_delay > 2`.
+   Tightened to `mask_delay ≤ 2`.
+2. **`Ppu::out_pipe` had no `ghost` invariant.** `state::load` rejects
+   `out_pipe[0] > 31 || out_pipe[1] > 31`. Added
+   `ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 31) × (get_or out_pipe 1 0 ≤ 31) }`
+   (with `ghost { from native.List use get_or };`).
+
+### What `key` omits and why
+
+`encode_common include_full p` writes the exact same bytes for `save` (`true`)
+and `key` (`false`) except for four fields:
+
+| Field | Size | Why omitted from `key` |
+|---|---|---|
+| `frame` | 8 B (`u64` LE) | Monotonic frame counter; never read by `Ppu::tick` or register logic |
+| `vblanks` | 8 B (`u64` LE) | Monotonic vblank counter; never read by `Ppu::tick` or register logic |
+| `power_on_oam` | 256 B | Copied once into `oam` during `Ppu::power_on`; never read again, not even on reset |
+| `power_on_palette` | 32 B | Copied once into `palette` during `Ppu::power_on`; never read again, not even on reset |
+
+`latch_decay_dots` and `warmup_enabled` are **kept** in `key` because
+`tick_decay` and `Ppu::reset` still read them.
+
+### Validity predicates and theorems
+
+In `crates/ppu/specs/StateCodec.antt`:
+
+- `BgValid bg`: `latch_at ≤ 3` and the four 16-bit shifter fields `< 2^16`.
+- `SprValid spr`: `secondary_oam` length `32`, `oam2_addr ≤ 31`,
+  `eval_copy_step ≤ 3`, `fetch_addr_lo < 2^16`, and the six 8-element arrays
+  have length `8`.
+- `PpuKeyValid p`: `scanline < ppu_lines_for p.region`, `dot < 341`,
+  `ciram`/`oam`/`palette` lengths (`2048`/`256`/`32`), `latch_decay_dots < 2^64`,
+  `mask_delay ≤ 2`, `v_copy_delay ≤ 3`, `v ≤ 32767`, `t ≤ 32767`,
+  `fine_x ≤ 7`, `ppudata_read_pending ≤ 6`, `ppudata_read_cooldown ≤ 6`,
+  `out_pipe` length `2` with both entries `≤ 31`, `latch_age` length `8` with
+  all entries `< 2^64`, `BgValid p.bg`, and `SprValid p.spr`.
+- `PpuValid p`: `PpuKeyValid p` together with `frame < 2^64`, `vblanks < 2^64`,
+  `length power_on_oam ≡ 256`, and `length power_on_palette ≡ 32`.
+- `KeyEq a b`:
+  ```antt
+  record b {
+    frame = a.frame;
+    vblanks = a.vblanks;
+    power_on_oam = a.power_on_oam;
+    power_on_palette = a.power_on_palette;
+  } ≡ a
+  ```
+
+Proved in `crates/ppu/proofs/StateCodec.antt`:
+
+- `decode-encode-ppu : (p : Ppu) (rest : List ℕ) → PpuValid p → decode_ppu p.region (encode_ppu p ++ rest) ≡ Ok (p, rest)`
+- `decode-encode-ppu-exact : (p : Ppu) → PpuValid p → decode_ppu p.region (encode_ppu p) ≡ Ok (p, [])`
+- `decode-key-into-encode-key : (tmpl p : Ppu) (rest : List ℕ) → PpuKeyValid p → decode_key_into tmpl (encode_key p ++ rest) ≡ Ok (record p { frame = tmpl.frame; vblanks = tmpl.vblanks; power_on_oam = tmpl.power_on_oam; power_on_palette = tmpl.power_on_palette }, rest)`
+- `key-injective : (a b : Ppu) → PpuKeyValid a → PpuKeyValid b → encode_key a ≡ encode_key b → KeyEq a b`
+- `key-injective-full`: equal keys plus equal `frame`, `vblanks`, `power_on_oam`, and `power_on_palette` imply `a ≡ b`.
+
+On the Rust side (`crates/ppu/src/state.rt`), with no `requires` on `save`,
+`key`, or `load`:
+
+- `save(ppu, out)`:
+  - `ensures codec { out.new ≡ out.old ++ specs.encode_ppu ppu.now }`
+  - `ensures valid { specs.PpuValid ppu.now }`
+  - `ensures roundtrip { specs.decode_ppu ppu.now.region (specs.encode_ppu ppu.now) ≡ Ok (ppu.now, []) }`
+- `key(ppu, out)`:
+  - `ensures codec { out.new ≡ out.old ++ specs.encode_key ppu.now }`
+  - `ensures valid { specs.PpuKeyValid ppu.now }`
+  - `ensures key_injective { (other : types.Ppu) → specs.PpuKeyValid other → specs.encode_key ppu.now ≡ specs.encode_key other → specs.KeyEq ppu.now other }`
+- `load(data, expect_region)`:
+  - on `Ok (ppu, n)`: `n ≤ length data`, `decode_ppu expect_region data ≡ Ok (ppu, drop n data)`, and `PpuValid ppu`.
+  - on `Err e`: `decode_ppu expect_region data ≡ Err e`.
+
+### Mutation checks
+
+- **Drop one field from `save`** (commented out
+  `out.push(ppu.ppudata_read_cooldown);` in `write_common` in
+  `crates/ppu/src/state.rt`): rejected in `//crates/ppu:ppu` at
+  `state-write_common-loop-i-init` (missing `borrow-push-15`) and
+  `state-write_common-returns-clause-codec` (missing `push-15`). Reverted.
+- **Swap two adjacent fields in the spec** (swapped
+  `encode_u8 p.ppudata_read_pending` and `encode_u8 p.ppudata_read_cooldown`
+  in `encode_regs_and_flags` in `crates/ppu/specs/StateCodec.antt`): rejected
+  in `//crates/ppu:ppu` at `decode-encode-regs-and-flags` and
+  `state-write_common-returns-clause-codec`
+  (`ppudata_read_cooldown ∷ ppudata_read_pending` vs
+  `ppudata_read_pending ∷ ppudata_read_cooldown`). Reverted.
+
+### Verification
+
+- Pre-merge: `RATNES_PROVE_LINES=4000 tools/prove.sh --test codec-ppu` printed
+  `proved and tested: every goal and every test of try/codec-ppu at fdc6df978d1bf239acd358d7ac9c4ffc61d1a2b2`.
+- Post-merge verification is recorded in the final run on this branch.
