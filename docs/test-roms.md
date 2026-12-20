@@ -114,7 +114,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `cpu_reset` | CPU state & RAM after reset | `$6000` RAM protocol | 2 | 2 | 0 | 0 | 0 |
 | `cpu_timing_test6` | Cycle timing for official + unofficial ops | `--screen` + `.rnm` movie holding `B` | 1 | 1 | 0 | 0 | 0 |
 | `dmc_dma_during_read4` | DMC DMA conflicts on `$2007`/`$4016` | `--screen` text / documented CRC | 5 | 5 | 0 | 0 | 0 |
-| `dmc_tests` | DMC waveform/status oscilloscope tests | Audio marker beep only | 4 | 0 | 0 | 0 | 4 |
+| `dmc_tests` | DMC waveform/status oscilloscope tests | `--wav` waveform & bit-count checks (`audio.txt`) | 4 | 4 | 0 | 0 | 0 |
 | `dpcmletterbox` | DPCM IRQ top/bottom letterbox split | `--png` solid `#626262` bands, frames 120–122 | 1 | 1 | 0 | 0 | 0 |
 | `exram` | MMC5 expansion RAM | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
 | `full_palette` | Full NTSC palette & emphasis grid | `--png` (`>=180` rows, `>=200` RGB colors) | 3 | 3 | 0 | 0 | 0 |
@@ -156,7 +156,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `tvpassfail` | NTSC composite crosstalk & aspect ratio | Human eye / NTSC composite decoding | 1 | 0 | 0 | 0 | 1 |
 | `vaus-test` | Arkanoid Vaus controller test | Requires paddle peripheral | 1 | 0 | 0 | 0 | 1 |
 | `vbl_nmi_timing` | VBL/NMI timing & even/odd frames | `--screen` text verdict | 7 | 7 | 0 | 0 | 0 |
-| `volume_tests` | APU nonlinear channel balance | Interactive; compare vs recordings | 1 | 0 | 0 | 0 | 1 |
+| `volume_tests` | APU nonlinear channel balance | `--wav` nonlinear mixer ratios (`audio.txt`, presses `A`) | 1 | 1 | 0 | 0 | 0 |
 | `window5` | Color-window raster demo (NTSC & PAL) | Visual demo; PAL header claims NTSC | 2 | 0 | 0 | 0 | 2 |
 
 ## Notes on picture checks and limitations
@@ -176,15 +176,20 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
   `nmi_sync/demo_pal.nes` has a documented picture rule and a pinned 1-px-early
   odd-frame finding in `tests/test_host.py` (awaiting `tests/screen_pictures.py`);
   the remaining five are unjudged because they have no documented pass/fail rule.
+- **Audio checks (`tests/audio_checks.py`, `tests/expected/audio.txt`):**
+  - `dmc_tests/*.nes`: no README/source ships in `nes-test-roms/dmc_tests`;
+    rules come from disassembling the 16 KiB ROMs (`$E0C0-$E154`, sample `$E040`
+    = `$55`, rate 0 = 428 cycles/bit) and `https://www.nesdev.org/wiki/APU_DMC`.
+  - `volume_tests/volumes.nes`: `volume_tests/README.txt` and `src/sound.s`
+    specify 12 tones × 3 `$4011` levels (`0`, `48`, `96`); checked as
+    DC/gain-invariant peak-to-peak ratios against
+    `https://www.nesdev.org/wiki/APU_Mixer` (skipping the first frame of each
+    square/noise block where `sound.s` clears bit 4 of `$4004`/`$400C`).
 - **Unjudged ROMs with documented output not yet runnable:**
   - `nrom368/test1.nes`: `nrom368/test1.c` expects shifted-ASCII (`ASCII - $20`)
     text starting with `HELLO, WORLD!` in nametable 0, but the 48 KiB PRG image
     uses NROM-368 (`$4800-$FFFF`), which `crates/cart/src/board/nrom.rt` does
     not yet support (renders a blank screen).
-  - `volume_tests/volumes.nes`: `volume_tests/README.txt` specifies 12 tones
-    repeated with `$4011` held at `0`, `48`, and `96` (tone 12 reaching `+30`
-    above each level), but asks users to compare relative volumes against
-    reference `.ogg` recordings rather than defining a numeric pass/fail threshold.
   - `other/blargg_litewall-9.nes`: verified identical SHA-256 (`d6ef2a72c283`)
     to `blargg_litewall/blargg_litewall-9.nes`.
 - **`blargg_matrix.py` / `tools/matrix.sh`:** `tests/blargg_matrix.py` preserves
