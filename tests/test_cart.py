@@ -244,6 +244,85 @@ class CartTests(unittest.TestCase):
         out = self.check_cmds(img, ["r 7000", "r 7001", "r 71FF", "r 6FFF"])
         self.assertEqual(out, [f"{trainer[0]:02X}", f"{trainer[1]:02X}", f"{trainer[511]:02X}", "00"])
 
+    def test_trainer_fallback_expands_prg_ram_to_8k(self):
+        trainer = bytes([(i * 11 + 5) & 0xFF for i in range(512)])
+        prg = tagged_banks(1, 16384)
+        # prg_ram_shift=0 (0 bytes) and prg_ram_shift=6 (4096 bytes, < 0x1200)
+        # both trigger the 8 KiB fallback.
+        for shift in (0, 6, 7):
+            with self.subTest(prg_ram_shift=shift):
+                img = nes2(prg, mapper=0, trainer=trainer, prg_ram_shift=shift)
+                out = self.check_cmds(img, [
+                    "r 6000", "r 6FFF", "r 7000", "r 7001", "r 71FF", "r 7200", "r 7FFF",
+                    # Prove PRG RAM does not wrap at 4 KiB (0x1000).
+                    "w 6000 AA", "w 61FF BB", "w 6200 CC",
+                    "r 6000", "r 7000", "r 71FF", "r 7200",
+                ])
+                self.assertEqual(out, [
+                    "00", "00",
+                    f"{trainer[0]:02X}", f"{trainer[1]:02X}", f"{trainer[511]:02X}",
+                    "00", "00",
+                    "AA", f"{trainer[0]:02X}", f"{trainer[511]:02X}", "00",
+                ])
+
+    def test_ines_default_prg_ram_present_and_zero_init(self):
+        img = ines(tagged_banks(1, 16384), mapper=0, flags6=0x00)
+        out = self.check_cmds(img, [
+            "r 6000", "r 7FFF",
+            "w 6000 5A", "w 7FFF A5",
+            "r 6000", "r 7FFF",
+        ])
+        self.assertEqual(out, ["00", "00", "5A", "A5"])
+
+    def test_four_screen_vram_zero_init_mirror_and_override(self):
+        prg = tagged_banks(2, 16384)
+        # mirroring=1 with four_screen=True: four-screen must win and start zeroed.
+        img = nes2(prg, mapper=0, mirroring=1, prg_ram_shift=7, chr_ram_shift=7, four_screen=True)
+        out = self.check_cmds(img, [
+            "r 6000", "pr 0000",
+            "pr 2000", "pr 2400", "pr 2800", "pr 2C00",
+            "pw 2000 11", "pw 2400 22", "pw 2800 33", "pw 2C00 44",
+            "pr 2000", "pr 2400", "pr 2800", "pr 2C00",
+            # $3000-$3EFF mirrors $2000-$2EFF via `addr & 0x0FFF`.
+            "pr 3000", "pr 3400", "pr 3800", "pr 3C00",
+        ])
+        self.assertEqual(out, [
+            "00", "00",
+            "00", "00", "00", "00",
+            "11", "22", "33", "44",
+            "11", "22", "33", "44",
+        ])
+
+        # AxROM single-screen register writes must not override four-screen VRAM.
+        ax_img = nes2(tagged_banks(2, 32768), mapper=7, chr_ram_shift=7, four_screen=True)
+        ax_out = self.check_cmds(ax_img, [
+            "pw 2000 1A", "pw 2400 2B", "pw 2800 3C", "pw 2C00 4D",
+            "w 8000 10",
+            "pr 2000", "pr 2400", "pr 2800", "pr 2C00",
+        ])
+        self.assertEqual(ax_out, ["1A", "2B", "3C", "4D"])
+
+    def test_unsupported_and_supported_mappers(self):
+        prg = tagged_banks(1, 16384)
+        for mapper in (5, 6, 8, 255):
+            with self.subTest(fmt="ines", mapper=mapper):
+                flags6 = (mapper & 0x0F) << 4
+                header = bytes([0x4E, 0x45, 0x53, 0x1A, 1, 0, flags6, mapper & 0xF0]) + bytes(8)
+                done = run_cartcheck(self.write_rom(header + prg, f"ines_m{mapper}.nes"), "r 8000\n")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"unsupported mapper {mapper}".encode("ascii"), done.stderr)
+        for mapper in (5, 6, 8, 0x5AB):
+            with self.subTest(fmt="nes2", mapper=mapper):
+                img = nes2(prg, mapper=mapper)
+                done = run_cartcheck(self.write_rom(img, f"nes2_m{mapper}.nes"), "r 8000\n")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"unsupported mapper {mapper}".encode("ascii"), done.stderr)
+        for mapper in (0, 1, 2, 3, 4, 7):
+            with self.subTest(supported=mapper):
+                img = nes2(tagged_banks(2, 16384), mapper=mapper)
+                done = run_cartcheck(self.write_rom(img, f"ok_m{mapper}.nes"), "irq\n")
+                self.assertEqual(done.returncode, 0, done.stderr)
+
     # ------------------------------------------------------------------
     # NROM (mapper 0)
     # ------------------------------------------------------------------
