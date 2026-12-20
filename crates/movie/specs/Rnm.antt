@@ -1,0 +1,985 @@
+-- Formal specification of the native `.rnm` version 1 movie format.
+-- Prose reference: docs/movie-format.md
+--
+-- Defines:
+-- - `encode_movie : Movie → List ℕ` (canonical byte serialization matching `rnm::write`)
+-- - `decode_movie : List ℕ → Option Movie` (acceptance and decoded value matching `rnm::parse`)
+-- - `MovieValid : Movie → Type 0` (precondition under which `decode_movie (encode_movie m) ≡ Some m`)
+
+from Prim.Native.Nat use ℕ, bit_and, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.movie.specs.Base64 use decode_b64_field, encode_b64_field
+from Rattle.movie.specs.Input use cmd_power, cmd_reset, command_bits_spec, raw_ports_for_spec
+from Rattle.movie.specs.Text use
+    byte_cr, byte_lf, byte_nul, byte_plus, byte_space, bytes_below, bytes_eq_b,
+    contains_byte_spec, decode_bool_str, decode_hex_byte, decode_hex_bytes, decode_pad_strict,
+    decode_u32, decode_u64, decode_u8, encode_decimal, encode_hex_byte, encode_hex_bytes,
+    encode_pad, key_clean_b, line_clean_b, split_first_space_spec, split_lines_spec,
+    split_spaces_exact_spec, strip_prefix_bytes
+from Rattle.movie.types use
+    CycleEvent, ExpansionDevice, ExtraHeader, Frame, Header, Movie, PortDevice, PowerOn, RamInit,
+    RawPortFrame, Region, Subtitle
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, not, true, ◌&&◌, ◌++◌,
+    ◌∷◌, ◌||◌, ◌≢◌
+from native.List use get_or, set
+from std.Path use ◌≡◌
+
+-- ---- Defaults ----
+
+abbrev pub default_ane_magic : ℕ
+default_ane_magic = 238
+
+abbrev pub default_lxa_magic : ℕ
+default_lxa_magic = 255
+
+abbrev pub default_unexpected_dmc_reload : Bool
+default_unexpected_dmc_reload = true
+
+abbrev pub default_power_on : PowerOn
+default_power_on =
+  record {
+    ram = RamInit.Fill 0;
+    alignment = 0;
+    ane_magic = default_ane_magic;
+    lxa_magic = default_lxa_magic;
+    unexpected_dmc_reload = default_unexpected_dmc_reload;
+  }
+
+abbrev pub default_header : Header
+default_header =
+  record {
+    version = 3;
+    emu_version = None;
+    guid = None;
+    rom_filename = None;
+    rom_sha256 = None;
+    rom_md5 = None;
+    region = Region.Ntsc;
+    rerecord_count = 0;
+    power_on = default_power_on;
+    ports = [ PortDevice.Gamepad, PortDevice.None ];
+    expansion = ExpansionDevice.None;
+    fourscore = false;
+    microphone = false;
+    fds = false;
+    new_ppu = false;
+    comments = [];
+    subtitles = [];
+    savestate = None;
+    extras = [];
+  }
+
+abbrev pub empty_movie : Movie
+empty_movie =
+  record { header = default_header; frames = []; events = []; raw_ports = []; }
+
+-- ---- Small ASCII word literals ----
+
+-- "rnm 1\n"
+abbrev pub rnm_magic_line : List ℕ
+rnm_magic_line = [ 114, 110, 109, 32, 49 ]
+
+abbrev pub rnm_magic_bytes : List ℕ
+rnm_magic_bytes = [ 114, 110, 109, 32, 49, 10 ]
+
+-- ---- Encoders ----
+
+abbrev pub encode_region : Region → List ℕ
+encode_region Region.Ntsc = [ 110, 116, 115, 99 ]           -- "ntsc"
+encode_region Region.Pal = [ 112, 97, 108 ]                 -- "pal"
+encode_region Region.Dendy = [ 100, 101, 110, 100, 121 ]    -- "dendy"
+
+abbrev pub encode_ram_init : RamInit → List ℕ
+encode_ram_init (RamInit.Fill v) = [ 102, 105, 108, 108, 58 ] ++ encode_hex_byte v   -- "fill:XX"
+encode_ram_init RamInit.Stripes = [ 115, 116, 114, 105, 112, 101, 115 ]              -- "stripes"
+
+abbrev pub encode_port_device : PortDevice → List ℕ
+encode_port_device PortDevice.None = [ 110, 111, 110, 101 ]                          -- "none"
+encode_port_device PortDevice.Gamepad = [ 103, 97, 109, 101, 112, 97, 100 ]          -- "gamepad"
+encode_port_device PortDevice.Zapper = [ 122, 97, 112, 112, 101, 114 ]               -- "zapper"
+encode_port_device PortDevice.PowerPad = [ 112, 111, 119, 101, 114, 112, 97, 100 ]   -- "powerpad"
+encode_port_device PortDevice.Arkanoid = [ 97, 114, 107, 97, 110, 111, 105, 100 ]    -- "arkanoid"
+encode_port_device (PortDevice.Other id) = [ 111, 116, 104, 101, 114, 58 ] ++ encode_decimal id
+
+abbrev pub encode_expansion_device : ExpansionDevice → List ℕ
+encode_expansion_device ExpansionDevice.None = [ 110, 111, 110, 101 ]                -- "none"
+encode_expansion_device (ExpansionDevice.Other id) = [ 111, 116, 104, 101, 114, 58 ] ++ encode_decimal id
+
+abbrev pub bool_eq : Bool → Bool → Bool
+bool_eq true true = true
+bool_eq false false = true
+bool_eq _ _ = false
+
+abbrev pub encode_po_hex : List ℕ → ℕ → ℕ → List ℕ
+encode_po_hex prefix val default_val =
+  cond (eqb val default_val) [] (prefix ++ encode_hex_byte val ++ [ 10 ])
+
+abbrev pub encode_po_bool : List ℕ → Bool → Bool → List ℕ
+encode_po_bool prefix val default_val =
+  cond (bool_eq val default_val) [] (prefix ++ [ cond val 49 48, 10 ])
+
+abbrev pub encode_power_on : PowerOn → List ℕ
+encode_power_on po =
+  [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109, 32 ] ++ encode_ram_init po.ram ++ [ 10 ]
+  ++ [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116, 32 ]
+     ++ encode_decimal po.alignment ++ [ 10 ]
+  ++ encode_po_hex [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99, 32 ] po.ane_magic default_ane_magic
+  ++ encode_po_hex [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99, 32 ] po.lxa_magic default_lxa_magic
+  ++ encode_po_bool [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100, 32 ] po.unexpected_dmc_reload default_unexpected_dmc_reload
+
+abbrev pub encode_opt_line : List ℕ → Option (List ℕ) → List ℕ
+encode_opt_line _ None = []
+encode_opt_line prefix (Some v) = prefix ++ v ++ [ 10 ]
+
+abbrev pub encode_flag_line : List ℕ → Bool → List ℕ
+encode_flag_line _ false = []
+encode_flag_line line true = line
+
+abbrev pub encode_comments : List (List ℕ) → List ℕ
+encode_comments [] = []
+encode_comments (c ∷ cs) = [ 99, 111, 109, 109, 101, 110, 116, 32 ] ++ c ++ [ 10 ] ++ encode_comments cs
+
+abbrev pub encode_subtitles : List Subtitle → List ℕ
+encode_subtitles [] = []
+encode_subtitles (s ∷ ss) =
+  [ 115, 117, 98, 116, 105, 116, 108, 101, 32 ]
+    ++ encode_decimal s.frame ++ [ 32 ] ++ s.text ++ [ 10 ]
+    ++ encode_subtitles ss
+
+abbrev pub encode_extras : List ExtraHeader → List ℕ
+encode_extras [] = []
+encode_extras (ex ∷ exs) =
+  cond (eqb (length ex.value) 0)
+    ([ 101, 120, 116, 114, 97, 32 ] ++ ex.key ++ [ 10 ])
+    ([ 101, 120, 116, 114, 97, 32 ] ++ ex.key ++ [ 32 ] ++ ex.value ++ [ 10 ])
+    ++ encode_extras exs
+
+abbrev pub encode_opt_u32 : Option ℕ → Option (List ℕ)
+encode_opt_u32 None = None
+encode_opt_u32 (Some v) = Some (encode_decimal v)
+
+abbrev pub encode_opt_hex : Option (List ℕ) → Option (List ℕ)
+encode_opt_hex None = None
+encode_opt_hex (Some d) = Some (encode_hex_bytes d)
+
+abbrev pub encode_header : Header → List ℕ
+encode_header h =
+  encode_opt_line [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54, 32 ] (encode_opt_hex h.rom_sha256)
+  ++ encode_opt_line [ 114, 111, 109, 45, 109, 100, 53, 32 ] (encode_opt_hex h.rom_md5)
+  ++ encode_opt_line [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename
+  ++ [ 114, 101, 103, 105, 111, 110, 32 ] ++ encode_region h.region ++ [ 10 ]
+  ++ encode_power_on h.power_on
+  ++ [ 112, 111, 114, 116, 48, 32 ] ++ encode_port_device (get_or h.ports 0 PortDevice.None) ++ [ 10 ]
+  ++ [ 112, 111, 114, 116, 49, 32 ] ++ encode_port_device (get_or h.ports 1 PortDevice.None) ++ [ 10 ]
+  ++ [ 112, 111, 114, 116, 50, 32 ] ++ encode_expansion_device h.expansion ++ [ 10 ]
+  ++ [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal h.version ++ [ 10 ]
+  ++ encode_opt_line [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110, 32 ] (encode_opt_u32 h.emu_version)
+  ++ encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid
+  ++ [ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ]
+  ++ encode_flag_line [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, 49, 10 ] h.fourscore
+  ++ encode_flag_line [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] h.microphone
+  ++ encode_flag_line [ 102, 100, 115, 32, 49, 10 ] h.fds
+  ++ encode_flag_line [ 110, 101, 119, 45, 112, 112, 117, 32, 49, 10 ] h.new_ppu
+  ++ encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate
+  ++ encode_comments h.comments
+  ++ encode_subtitles h.subtitles
+  ++ encode_extras h.extras
+
+abbrev pub encode_flags : Bool → Bool → ℕ → List ℕ
+encode_flags reset power extra =
+  let raw = cond reset [ 114 ] [] ++ cond power [ 112 ] [] ++ cond (eqb extra 0) [] (byte_plus ∷ encode_hex_byte extra) in
+  cond (eqb (length raw) 0) [ 46 ] raw
+
+abbrev pub encode_rnm_port : PortDevice → ℕ → Bool → List ℕ
+encode_rnm_port _ pad true = encode_pad pad
+encode_rnm_port PortDevice.Gamepad pad false = encode_pad pad
+encode_rnm_port _ _ false = [ 45 ]
+
+abbrev pub encode_frame_line : Header → List RawPortFrame → ℕ → Frame → List ℕ
+encode_frame_line h raws idx f =
+  elim (raw_ports_for_spec raws idx) [
+    Some raw ↦
+      [ 102, 114, 97, 119, 32 ]
+        ++ encode_decimal (command_bits_spec f)
+        ++ [ 32 ] ++ encode_b64_field raw.port0
+        ++ [ 32 ] ++ encode_b64_field raw.port1
+        ++ [ 32 ] ++ encode_b64_field raw.port2
+        ++ [ 10 ]
+  | None ↦
+      [ 102, 32 ]
+        ++ encode_flags f.reset f.power f.extra_commands
+        ++ [ 32 ] ++ encode_rnm_port (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore
+        ++ [ 32 ] ++ encode_rnm_port (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore
+        ++ [ 10 ]
+  ]
+
+abbrev pub encode_frames : Header → List RawPortFrame → ℕ → List Frame → List ℕ
+encode_frames _ _ _ [] = []
+encode_frames h raws idx (f ∷ fs) =
+  encode_frame_line h raws idx f ++ encode_frames h raws (idx + 1) fs
+
+abbrev pub encode_event_line : CycleEvent → List ℕ
+encode_event_line ev =
+  [ 101, 32 ]
+    ++ encode_decimal ev.cycle
+    ++ [ 32 ] ++ encode_flags ev.reset ev.power 0
+    ++ [ 32 ] ++ encode_pad (get_or ev.pads 0 0)
+    ++ [ 32 ] ++ encode_pad (get_or ev.pads 1 0)
+    ++ [ 10 ]
+
+abbrev pub encode_events : List CycleEvent → List ℕ
+encode_events [] = []
+encode_events (ev ∷ evs) = encode_event_line ev ++ encode_events evs
+
+-- Canonical `.rnm` version 1 byte encoding of `m`.
+abbrev pub encode_movie : Movie → List ℕ
+encode_movie m =
+  rnm_magic_bytes
+    ++ encode_header m.header
+    ++ encode_frames m.header m.raw_ports 0 m.frames
+    ++ encode_events m.events
+
+-- ---- Field decoders ----
+
+abbrev pub decode_region : List ℕ → Option Region
+decode_region bs =
+  cond (bytes_eq_b bs [ 110, 116, 115, 99 ]) (Some Region.Ntsc)
+  (cond (bytes_eq_b bs [ 112, 97, 108 ]) (Some Region.Pal)
+  (cond (bytes_eq_b bs [ 100, 101, 110, 100, 121 ]) (Some Region.Dendy)
+  None))
+
+abbrev pub decode_ram_init : List ℕ → Option RamInit
+decode_ram_init bs =
+  cond (bytes_eq_b bs [ 115, 116, 114, 105, 112, 101, 115 ])
+    (Some RamInit.Stripes)
+    (elim (strip_prefix_bytes [ 102, 105, 108, 108, 58 ] bs) [
+      Some hex ↦ elim (decode_hex_byte hex) [
+        Some v ↦ Some (RamInit.Fill v)
+      | None ↦ None
+      ]
+    | None ↦ None
+    ])
+
+abbrev pub decode_port_device : List ℕ → Option PortDevice
+decode_port_device bs =
+  cond (bytes_eq_b bs [ 110, 111, 110, 101 ]) (Some PortDevice.None)
+  (cond (bytes_eq_b bs [ 103, 97, 109, 101, 112, 97, 100 ]) (Some PortDevice.Gamepad)
+  (cond (bytes_eq_b bs [ 122, 97, 112, 112, 101, 114 ]) (Some PortDevice.Zapper)
+  (cond (bytes_eq_b bs [ 112, 111, 119, 101, 114, 112, 97, 100 ]) (Some PortDevice.PowerPad)
+  (cond (bytes_eq_b bs [ 97, 114, 107, 97, 110, 111, 105, 100 ]) (Some PortDevice.Arkanoid)
+    (elim (strip_prefix_bytes [ 111, 116, 104, 101, 114, 58 ] bs) [
+      Some num ↦ elim (decode_u32 num) [
+        Some id ↦ Some (PortDevice.Other id)
+      | None ↦ None
+      ]
+    | None ↦ None
+    ])))))
+
+abbrev pub decode_expansion_device : List ℕ → Option ExpansionDevice
+decode_expansion_device bs =
+  cond (bytes_eq_b bs [ 110, 111, 110, 101 ])
+    (Some ExpansionDevice.None)
+    (elim (strip_prefix_bytes [ 111, 116, 104, 101, 114, 58 ] bs) [
+      Some num ↦ elim (decode_u32 num) [
+        Some id ↦ Some (ExpansionDevice.Other id)
+      | None ↦ None
+      ]
+    | None ↦ None
+    ])
+
+abbrev pub decode_flags : Bool → List ℕ → Option (Bool × Bool × ℕ)
+decode_flags _ [] = None
+decode_flags allow_extra bs =
+  cond (bytes_eq_b bs [ 46 ])
+    (Some (false, false, 0))
+    (let (reset, r1) : Bool × List ℕ = elim (strip_prefix_bytes [ 114 ] bs) [ Some a ↦ (true, a) | None ↦ (false, bs) ] in
+     let (power, r2) : Bool × List ℕ = elim (strip_prefix_bytes [ 112 ] r1) [ Some a ↦ (true, a) | None ↦ (false, r1) ] in
+     cond (eqb (length r2) 0)
+       (Some (reset, power, 0))
+       (elim (strip_prefix_bytes [ byte_plus ] r2) [
+         None ↦ None
+       | Some hex ↦
+           cond (not allow_extra)
+             None
+             (elim (decode_hex_byte hex) [
+               None ↦ None
+             | Some b ↦
+                 cond (eqb b 0 || not (eqb (bit_and b 3) 0))
+                   None
+                   (Some (reset, power, b))
+             ])
+       ]))
+
+abbrev pub decode_rnm_frame_pad : PortDevice → Bool → List ℕ → Option ℕ
+decode_rnm_frame_pad _ true bs = decode_pad_strict bs
+decode_rnm_frame_pad PortDevice.Gamepad false bs = decode_pad_strict bs
+decode_rnm_frame_pad _ false bs = cond (bytes_eq_b bs [ 45 ]) (Some 0) None
+
+abbrev pub decode_rnm_subtitle : List ℕ → Option Subtitle
+decode_rnm_subtitle val =
+  let (fstr, text) = split_first_space_spec val in
+  elim (decode_u64 fstr) [
+    Some frame ↦ Some (record { frame = frame; text = text; })
+  | None ↦ None
+  ]
+
+-- ---- Decoder state and line-by-line parser ----
+
+-- Seen header keys tracked as a list of key byte strings so adding a new
+-- optional header field (e.g. a `PowerOn` field) never touches sibling branches.
+abbrev pub RnmSeen : Type 0
+RnmSeen = List (List ℕ)
+
+abbrev pub empty_seen : RnmSeen
+empty_seen = []
+
+abbrev pub seen_has : RnmSeen → List ℕ → Bool
+seen_has [] _ = false
+seen_has (k ∷ ks) key = bytes_eq_b k key || seen_has ks key
+
+abbrev pub seen_mark : RnmSeen → List ℕ → RnmSeen
+seen_mark s key = key ∷ s
+
+abbrev pub seen_cons : Bool → List ℕ → RnmSeen → RnmSeen
+seen_cons true key s = key ∷ s
+seen_cons false _ s = s
+
+abbrev pub seen_required : RnmSeen → Bool
+seen_required s =
+  seen_has s [ 114, 101, 103, 105, 111, 110 ]                                                             -- "region"
+  && seen_has s [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ]                               -- "power-on.ram"
+  && seen_has s [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ] -- "power-on.alignment"
+  && seen_has s [ 112, 111, 114, 116, 48 ]                                                                -- "port0"
+  && seen_has s [ 112, 111, 114, 116, 49 ]                                                                -- "port1"
+  && seen_has s [ 112, 111, 114, 116, 50 ]                                                                -- "port2"
+
+pub record RnmState : Type 0 where
+  pub movie : Movie
+  pub seen : RnmSeen
+  pub section : ℕ
+  pub last_cycle : ℕ
+  pub have_event : Bool
+
+abbrev pub init_rnm_state : RnmState
+init_rnm_state =
+  record {
+    movie = empty_movie;
+    seen = empty_seen;
+    section = 0;
+    last_cycle = 0;
+    have_event = false;
+  }
+
+abbrev pub with_header : RnmState → Header → RnmSeen → RnmState
+with_header st h s =
+  record {
+    movie = record {
+      header = h; frames = st.movie.frames; events = st.movie.events; raw_ports = st.movie.raw_ports;
+    };
+    seen = s; section = st.section; last_cycle = st.last_cycle; have_event = st.have_event;
+  }
+
+abbrev pub set_power_on : Header → PowerOn → Header
+set_power_on h po =
+  record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = po; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+  }
+
+abbrev pub set_header_ports : Header → List PortDevice → Header
+set_header_ports h ps =
+  record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = ps; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+  }
+
+abbrev pub decode_rnm_header_meta : RnmState → List ℕ → List ℕ → Option RnmState
+decode_rnm_header_meta st key val =
+  let h = st.movie.header in
+  let s = st.seen in
+  cond (bytes_eq_b key [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110 ])
+    (cond (seen_has s key) None
+      (elim (decode_u32 val) [ None ↦ None | Some v ↦
+        Some (with_header st
+          (record {
+            version = v; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110 ])
+    (cond (seen_has s key) None
+      (elim (decode_u32 val) [ None ↦ None | Some v ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = Some v; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 103, 117, 105, 100 ])
+    (cond (seen_has s key || eqb (length val) 0) None
+      (Some (with_header st
+        (record {
+          version = h.version; emu_version = h.emu_version; guid = Some val; rom_filename = h.rom_filename;
+          rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+          power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+          microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+          subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+        })
+        (seen_mark s key))))
+  (cond (bytes_eq_b key [ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116 ])
+    (cond (seen_has s key) None
+      (elim (decode_u64 val) [ None ↦ None | Some v ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = v;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 102, 111, 117, 114, 115, 99, 111, 114, 101 ])
+    (cond (seen_has s key) None
+      (elim (decode_bool_str val) [ None ↦ None | Some b ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = b;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101 ])
+    (cond (seen_has s key) None
+      (elim (decode_bool_str val) [ None ↦ None | Some b ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = b; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 102, 100, 115 ])
+    (cond (seen_has s key) None
+      (elim (decode_bool_str val) [ None ↦ None | Some b ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = b; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 110, 101, 119, 45, 112, 112, 117 ])
+    (cond (seen_has s key) None
+      (elim (decode_bool_str val) [ None ↦ None | Some b ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = b; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 115, 97, 118, 101, 115, 116, 97, 116, 101 ])
+    (cond (seen_has s key) None
+      (Some (with_header st
+        (record {
+          version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+          rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+          power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+          microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+          subtitles = h.subtitles; savestate = Some val; extras = h.extras;
+        })
+        (seen_mark s key))))
+  (cond (bytes_eq_b key [ 99, 111, 109, 109, 101, 110, 116 ])
+    (Some (with_header st
+      (record {
+        version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+        rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+        power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+        microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments ++ [ val ];
+        subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+      }) s))
+  (cond (bytes_eq_b key [ 115, 117, 98, 116, 105, 116, 108, 101 ])
+    (elim (decode_rnm_subtitle val) [ None ↦ None | Some sub ↦
+      Some (with_header st
+        (record {
+          version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+          rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+          power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+          microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+          subtitles = h.subtitles ++ [ sub ]; savestate = h.savestate; extras = h.extras;
+        }) s)
+    ])
+  (cond (bytes_eq_b key [ 101, 120, 116, 114, 97 ])
+    (let (ex_key, ex_val) = split_first_space_spec val in
+     cond (eqb (length ex_key) 0) None
+       (Some (with_header st
+         (record {
+           version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+           rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+           power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+           microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+           subtitles = h.subtitles; savestate = h.savestate;
+           extras = h.extras ++ [ record { key = ex_key; value = ex_val; } ];
+         }) s)))
+  None)))))))))))
+
+abbrev pub decode_power_on_field : PowerOn → List ℕ → List ℕ → Option PowerOn
+decode_power_on_field po key val =
+  cond (bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ])
+    (elim (decode_ram_init val) [ None ↦ None | Some rm ↦
+      Some (record {
+        ram = rm; alignment = po.alignment; ane_magic = po.ane_magic; lxa_magic = po.lxa_magic;
+        unexpected_dmc_reload = po.unexpected_dmc_reload;
+      })
+    ])
+  (cond (bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ])
+    (elim (decode_u8 val) [ None ↦ None | Some al ↦
+      Some (record {
+        ram = po.ram; alignment = al; ane_magic = po.ane_magic; lxa_magic = po.lxa_magic;
+        unexpected_dmc_reload = po.unexpected_dmc_reload;
+      })
+    ])
+  (cond (bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99 ])
+    (elim (decode_hex_byte val) [ None ↦ None | Some m ↦
+      Some (record {
+        ram = po.ram; alignment = po.alignment; ane_magic = m; lxa_magic = po.lxa_magic;
+        unexpected_dmc_reload = po.unexpected_dmc_reload;
+      })
+    ])
+  (cond (bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99 ])
+    (elim (decode_hex_byte val) [ None ↦ None | Some m ↦
+      Some (record {
+        ram = po.ram; alignment = po.alignment; ane_magic = po.ane_magic; lxa_magic = m;
+        unexpected_dmc_reload = po.unexpected_dmc_reload;
+      })
+    ])
+  (cond (bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100 ])
+    (elim (decode_bool_str val) [ None ↦ None | Some b ↦
+      Some (record {
+        ram = po.ram; alignment = po.alignment; ane_magic = po.ane_magic; lxa_magic = po.lxa_magic;
+        unexpected_dmc_reload = b;
+      })
+    ])
+  None))))
+
+abbrev pub is_power_on_key : List ℕ → Bool
+is_power_on_key key =
+  bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ]
+  || bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ]
+  || bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99 ]
+  || bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99 ]
+  || bytes_eq_b key [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100 ]
+
+abbrev pub decode_rnm_header_line : RnmState → List ℕ → List ℕ → Option RnmState
+decode_rnm_header_line st key val =
+  let h = st.movie.header in
+  let s = st.seen in
+  cond (bytes_eq_b key [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54 ])
+    (cond (seen_has s key) None
+      (elim (decode_hex_bytes 32 val) [ None ↦ None | Some d ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = Some d; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 114, 111, 109, 45, 109, 100, 53 ])
+    (cond (seen_has s key) None
+      (elim (decode_hex_bytes 16 val) [ None ↦ None | Some d ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = Some d; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101 ])
+    (cond (seen_has s key) None
+      (Some (with_header st
+        (record {
+          version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = Some val;
+          rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+          power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+          microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+          subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+        })
+        (seen_mark s key))))
+  (cond (bytes_eq_b key [ 114, 101, 103, 105, 111, 110 ])
+    (cond (seen_has s key) None
+      (elim (decode_region val) [ None ↦ None | Some r ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = r; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (cond (is_power_on_key key)
+    (cond (seen_has s key) None
+      (elim (decode_power_on_field h.power_on key val) [ None ↦ None | Some po2 ↦
+        Some (with_header st (set_power_on h po2) (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 112, 111, 114, 116, 48 ])
+    (cond (seen_has s key) None
+      (elim (decode_port_device val) [ None ↦ None | Some p ↦
+        Some (with_header st
+          (set_header_ports h (set h.ports 0 p))
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 112, 111, 114, 116, 49 ])
+    (cond (seen_has s key) None
+      (elim (decode_port_device val) [ None ↦ None | Some p ↦
+        Some (with_header st
+          (set_header_ports h (set h.ports 1 p))
+          (seen_mark s key))
+      ]))
+  (cond (bytes_eq_b key [ 112, 111, 114, 116, 50 ])
+    (cond (seen_has s key) None
+      (elim (decode_expansion_device val) [ None ↦ None | Some e ↦
+        Some (with_header st
+          (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = e; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+          })
+          (seen_mark s key))
+      ]))
+  (decode_rnm_header_meta st key val))))))))
+
+abbrev pub decode_rnm_frame_line : Movie → List ℕ → Option Movie
+decode_rnm_frame_line m rest =
+  elim (split_spaces_exact_spec 3 rest) [
+    None ↦ None
+  | Some parts ↦
+      elim (decode_flags true (get_or parts 0 [])) [ None ↦ None | Some fl ↦
+      elim (decode_rnm_frame_pad (get_or m.header.ports 0 PortDevice.None) m.header.fourscore (get_or parts 1 [])) [ None ↦ None | Some p0 ↦
+      elim (decode_rnm_frame_pad (get_or m.header.ports 1 PortDevice.None) m.header.fourscore (get_or parts 2 [])) [ None ↦ None | Some p1 ↦
+        let f : Frame = record { pads = [ p0, p1 ]; reset = fl.0; power = fl.1; extra_commands = fl.2; } in
+        Some (record { header = m.header; frames = m.frames ++ [ f ]; events = m.events; raw_ports = m.raw_ports; })
+      ] ] ]
+  ]
+
+abbrev pub decode_rnm_fraw_line : Movie → List ℕ → Option Movie
+decode_rnm_fraw_line m rest =
+  elim (split_spaces_exact_spec 4 rest) [
+    None ↦ None
+  | Some parts ↦
+      elim (decode_u8 (get_or parts 0 [])) [ None ↦ None | Some cmd ↦
+      elim (decode_b64_field (get_or parts 1 [])) [ None ↦ None | Some p0 ↦
+      elim (decode_b64_field (get_or parts 2 [])) [ None ↦ None | Some p1 ↦
+      elim (decode_b64_field (get_or parts 3 [])) [ None ↦ None | Some p2 ↦
+        let idx = length m.frames in
+        let f : Frame = record {
+          pads = [ 0, 0 ];
+          reset = not (eqb (bit_and cmd cmd_reset) 0);
+          power = not (eqb (bit_and cmd cmd_power) 0);
+          extra_commands = bit_and cmd 252;
+        } in
+        let raw : RawPortFrame = record { frame = idx; port0 = p0; port1 = p1; port2 = p2; } in
+        Some (record {
+          header = m.header;
+          frames = m.frames ++ [ f ];
+          events = m.events;
+          raw_ports = m.raw_ports ++ [ raw ];
+        })
+      ] ] ] ]
+  ]
+
+abbrev pub decode_rnm_event_line : List ℕ → Option CycleEvent
+decode_rnm_event_line rest =
+  elim (split_spaces_exact_spec 4 rest) [
+    None ↦ None
+  | Some parts ↦
+      elim (decode_u64 (get_or parts 0 [])) [ None ↦ None | Some cycle ↦
+      elim (decode_flags false (get_or parts 1 [])) [ None ↦ None | Some fl ↦
+      elim (decode_pad_strict (get_or parts 2 [])) [ None ↦ None | Some p0 ↦
+      elim (decode_pad_strict (get_or parts 3 [])) [ None ↦ None | Some p1 ↦
+        Some (record { cycle = cycle; pads = [ p0, p1 ]; reset = fl.0; power = fl.1; })
+      ] ] ] ]
+  ]
+
+abbrev pub decode_rnm_step : RnmState → List ℕ → Option RnmState
+decode_rnm_step st line =
+  cond (contains_byte_spec byte_cr line || eqb (length line) 0)
+    None
+    (let (key, rest) = split_first_space_spec line in
+     cond (bytes_eq_b key [ 102 ])
+       (cond (eqb st.section 2) None
+         (cond (eqb st.section 0 && not (seen_required st.seen)) None
+           (elim (decode_rnm_frame_line st.movie rest) [ None ↦ None | Some m ↦
+             Some (record { movie = m; seen = st.seen; section = 1; last_cycle = st.last_cycle; have_event = st.have_event; })
+           ])))
+     (cond (bytes_eq_b key [ 102, 114, 97, 119 ])
+       (cond (eqb st.section 2) None
+         (cond (eqb st.section 0 && not (seen_required st.seen)) None
+           (elim (decode_rnm_fraw_line st.movie rest) [ None ↦ None | Some m ↦
+             Some (record { movie = m; seen = st.seen; section = 1; last_cycle = st.last_cycle; have_event = st.have_event; })
+           ])))
+     (cond (bytes_eq_b key [ 101 ])
+       (cond (eqb st.section 0 && not (seen_required st.seen)) None
+         (elim (decode_rnm_event_line rest) [ None ↦ None | Some ev ↦
+           cond (st.have_event && ltb ev.cycle st.last_cycle) None
+             (let m : Movie = record {
+               header = st.movie.header; frames = st.movie.frames;
+               events = st.movie.events ++ [ ev ]; raw_ports = st.movie.raw_ports;
+             } in
+             Some (record { movie = m; seen = st.seen; section = 2; last_cycle = ev.cycle; have_event = true; }))
+         ]))
+     (cond (not (eqb st.section 0)) None
+       (decode_rnm_header_line st key rest)))))
+
+abbrev pub decode_rnm_lines : RnmState → List (List ℕ) → Option Movie
+decode_rnm_lines st [] =
+  cond (eqb st.section 0 && not (seen_required st.seen)) None (Some st.movie)
+decode_rnm_lines st (line ∷ rest) =
+  elim (decode_rnm_step st line) [
+    Some st2 ↦ decode_rnm_lines st2 rest
+  | None ↦ None
+  ]
+
+-- Complete `.rnm` version 1 decoder: accepts `bytes` iff `rnm::parse` accepts it,
+-- and returns the exact `Movie` value `rnm::parse` produces.
+abbrev pub decode_movie : List ℕ → Option Movie
+decode_movie [] = None
+decode_movie bs =
+  cond (contains_byte_spec byte_nul bs || not (is_utf8 bs))
+    None
+    (elim (split_lines_spec bs) [
+      [] ↦ None
+    | first ∷ rest ↦
+        cond (contains_byte_spec byte_cr first || not (bytes_eq_b first rnm_magic_line))
+          None
+          (decode_rnm_lines init_rnm_state rest)
+    ])
+
+-- ---- Validity predicate for `.rnm` round-trip ----
+
+abbrev pub LineTextValid : List ℕ → Type 0
+LineTextValid s = (is_utf8 s ≡ true) × (line_clean_b s ≡ true)
+
+abbrev pub KeyTextValid : List ℕ → Type 0
+KeyTextValid s = (is_utf8 s ≡ true) × (key_clean_b s ≡ true)
+
+abbrev pub OptLineValid : Option (List ℕ) → Type 0
+OptLineValid None = Unit {0}
+OptLineValid (Some s) = LineTextValid s
+
+abbrev pub OptNonEmptyLineValid : Option (List ℕ) → Type 0
+OptNonEmptyLineValid None = Unit {0}
+OptNonEmptyLineValid (Some s) = LineTextValid s × (s ≢ [])
+
+abbrev pub CommentsValid : List (List ℕ) → Type 0
+CommentsValid [] = Unit {0}
+CommentsValid (c ∷ cs) = LineTextValid c × CommentsValid cs
+
+abbrev pub SubtitlesValid : List Subtitle → Type 0
+SubtitlesValid [] = Unit {0}
+SubtitlesValid (sub ∷ ss) = (sub.frame < 2 ^ 64) × LineTextValid sub.text × SubtitlesValid ss
+
+abbrev pub ExtrasValid : List ExtraHeader → Type 0
+ExtrasValid [] = Unit {0}
+ExtrasValid (ex ∷ exs) = KeyTextValid ex.key × LineTextValid ex.value × ExtrasValid exs
+
+abbrev pub OptBytesValid : ℕ → Option (List ℕ) → Type 0
+OptBytesValid _ None = Unit {0}
+OptBytesValid n (Some d) = (length d ≡ n) × bytes_below 256 d
+
+abbrev pub RamInitValid : RamInit → Type 0
+RamInitValid (RamInit.Fill v) = v < 256
+RamInitValid RamInit.Stripes = Unit {0}
+
+abbrev pub PortDeviceValid : PortDevice → Type 0
+PortDeviceValid (PortDevice.Other id) = id < 2 ^ 32
+PortDeviceValid _ = Unit {0}
+
+abbrev pub ExpansionDeviceValid : ExpansionDevice → Type 0
+ExpansionDeviceValid (ExpansionDevice.Other id) = id < 2 ^ 32
+ExpansionDeviceValid _ = Unit {0}
+
+abbrev pub HeaderValid : Header → Type 0
+HeaderValid h =
+  (h.version < 2 ^ 32)
+  × elim h.emu_version [ None ↦ Unit {0} | Some v ↦ v < 2 ^ 32 ]
+  × OptNonEmptyLineValid h.guid
+  × OptLineValid h.rom_filename
+  × OptBytesValid 32 h.rom_sha256
+  × OptBytesValid 16 h.rom_md5
+  × (h.rerecord_count < 2 ^ 64)
+  × RamInitValid h.power_on.ram
+  × (h.power_on.alignment < 256)
+  × (h.power_on.ane_magic < 256)
+  × (h.power_on.lxa_magic < 256)
+  × (length h.ports ≡ 2)
+  × PortDeviceValid (get_or h.ports 0 PortDevice.None)
+  × PortDeviceValid (get_or h.ports 1 PortDevice.None)
+  × ExpansionDeviceValid h.expansion
+  × CommentsValid h.comments
+  × SubtitlesValid h.subtitles
+  × OptLineValid h.savestate
+  × ExtrasValid h.extras
+
+abbrev pub RawPortValid : ℕ → RawPortFrame → Type 0
+RawPortValid frames_len r =
+  (r.frame < frames_len)
+  × (is_utf8 r.port0 ≡ true)
+  × (is_utf8 r.port1 ≡ true)
+  × (is_utf8 r.port2 ≡ true)
+  × bytes_below 256 r.port0
+  × bytes_below 256 r.port1
+  × bytes_below 256 r.port2
+
+abbrev pub RawPortsSortedFrom : ℕ → List RawPortFrame → Type 0
+RawPortsSortedFrom _ [] = Unit {0}
+RawPortsSortedFrom min_idx (r ∷ rs) = (min_idx ≤ r.frame) × RawPortsSortedFrom (r.frame + 1) rs
+
+abbrev pub AllRawValid : ℕ → List RawPortFrame → Type 0
+AllRawValid _ [] = Unit {0}
+AllRawValid frames_len (r ∷ rs) = RawPortValid frames_len r × AllRawValid frames_len rs
+
+abbrev pub RawPortsValid : ℕ → List RawPortFrame → Type 0
+RawPortsValid frames_len raws =
+  RawPortsSortedFrom 0 raws × AllRawValid frames_len raws
+
+abbrev pub PortPadOk : PortDevice → Bool → ℕ → Type 0
+PortPadOk _ true _ = Unit {0}
+PortPadOk PortDevice.Gamepad false _ = Unit {0}
+PortPadOk _ false pad = pad ≡ 0
+
+abbrev pub FrameValid : Header → List RawPortFrame → ℕ → Frame → Type 0
+FrameValid h raws idx f =
+  (length f.pads ≡ 2)
+  × (get_or f.pads 0 0 < 256)
+  × (get_or f.pads 1 0 < 256)
+  × (f.extra_commands < 256)
+  × (bit_and f.extra_commands 3 ≡ 0)
+  × elim (raw_ports_for_spec raws idx) [
+      Some _ ↦ f.pads ≡ [ 0, 0 ]
+    | None ↦
+        PortPadOk (get_or h.ports 0 PortDevice.None) h.fourscore (get_or f.pads 0 0)
+        × PortPadOk (get_or h.ports 1 PortDevice.None) h.fourscore (get_or f.pads 1 0)
+    ]
+
+abbrev pub FramesValid : Header → List RawPortFrame → ℕ → List Frame → Type 0
+FramesValid _ _ _ [] = Unit {0}
+FramesValid h raws idx (f ∷ fs) =
+  FrameValid h raws idx f × FramesValid h raws (idx + 1) fs
+
+abbrev pub EventsValidFrom : Option ℕ → List CycleEvent → Type 0
+EventsValidFrom _ [] = Unit {0}
+EventsValidFrom prev (ev ∷ evs) =
+  (ev.cycle < 2 ^ 64)
+  × (length ev.pads ≡ 2)
+  × (get_or ev.pads 0 0 < 256)
+  × (get_or ev.pads 1 0 < 256)
+  × elim prev [ None ↦ Unit {0} | Some c ↦ c ≤ ev.cycle ]
+  × EventsValidFrom (Some ev.cycle) evs
+
+abbrev pub EventsValid : List CycleEvent → Type 0
+EventsValid = EventsValidFrom None
+
+-- Complete validity predicate for `.rnm` round-tripping.
+abbrev pub MovieValid : Movie → Type 0
+MovieValid m =
+  HeaderValid m.header
+  × RawPortsValid (length m.frames) m.raw_ports
+  × FramesValid m.header m.raw_ports 0 m.frames
+  × EventsValid m.events
+
+-- Thin helpers used by `ensures sem` on `rnm.rt` header parsing and `rnm-parse` loop invariants.
+-- Adding a new `PowerOn` field adds one parameter and one `seen_cons` line here.
+abbrev pub mk_rnm_seen :
+  Bool → Bool → Bool → Bool → Bool → Bool →
+  Bool → Bool → Bool → Bool → Bool → Bool →
+  Bool → Bool → Bool → Bool → Bool → Bool →
+  Bool → Bool → Bool → RnmSeen
+mk_rnm_seen
+  region ram alignment ane_magic lxa_magic unexpected_dmc_reload
+  port0 port1 port2 rom_sha256 rom_md5 rom_filename
+  fm2_version emu_version guid rerecord_count fourscore microphone
+  fds new_ppu savestate =
+  seen_cons region [ 114, 101, 103, 105, 111, 110 ]
+  (seen_cons ram [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 114, 97, 109 ]
+  (seen_cons alignment [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116 ]
+  (seen_cons ane_magic [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 97, 110, 101, 45, 109, 97, 103, 105, 99 ]
+  (seen_cons lxa_magic [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 108, 120, 97, 45, 109, 97, 103, 105, 99 ]
+  (seen_cons unexpected_dmc_reload [ 112, 111, 119, 101, 114, 45, 111, 110, 46, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 100, 109, 99, 45, 114, 101, 108, 111, 97, 100 ]
+  (seen_cons port0 [ 112, 111, 114, 116, 48 ]
+  (seen_cons port1 [ 112, 111, 114, 116, 49 ]
+  (seen_cons port2 [ 112, 111, 114, 116, 50 ]
+  (seen_cons rom_sha256 [ 114, 111, 109, 45, 115, 104, 97, 50, 53, 54 ]
+  (seen_cons rom_md5 [ 114, 111, 109, 45, 109, 100, 53 ]
+  (seen_cons rom_filename [ 114, 111, 109, 45, 102, 105, 108, 101, 110, 97, 109, 101 ]
+  (seen_cons fm2_version [ 102, 109, 50, 45, 118, 101, 114, 115, 105, 111, 110 ]
+  (seen_cons emu_version [ 101, 109, 117, 45, 118, 101, 114, 115, 105, 111, 110 ]
+  (seen_cons guid [ 103, 117, 105, 100 ]
+  (seen_cons rerecord_count [ 114, 101, 114, 101, 99, 111, 114, 100, 45, 99, 111, 117, 110, 116 ]
+  (seen_cons fourscore [ 102, 111, 117, 114, 115, 99, 111, 114, 101 ]
+  (seen_cons microphone [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101 ]
+  (seen_cons fds [ 102, 100, 115 ]
+  (seen_cons new_ppu [ 110, 101, 119, 45, 112, 112, 117 ]
+  (seen_cons savestate [ 115, 97, 118, 101, 115, 116, 97, 116, 101 ]
+  empty_seen))))))))))))))))))))
+
+abbrev pub mk_rnm_header_state : Header → RnmSeen → RnmState
+mk_rnm_header_state h s =
+  record {
+    movie = record { header = h; frames = []; events = []; raw_ports = []; };
+    seen = s; section = 0; last_cycle = 0; have_event = false;
+  }
+
+abbrev pub seen_equiv_spec : RnmSeen → RnmSeen → Type 0
+seen_equiv_spec s1 s2 = (q : List ℕ) → seen_has s1 q ≡ seen_has s2 q
+
+abbrev pub rnm_header_step_ok : Header → RnmSeen → List ℕ → List ℕ → Header → RnmSeen → Type 0
+rnm_header_step_ok h_old s_old key val h_new s_new =
+  (st2 : RnmState)
+  × (decode_rnm_header_line (mk_rnm_header_state h_old s_old) key val ≡ Some st2)
+  × (st2.movie.header ≡ h_new)
+  × seen_equiv_spec st2.seen s_new
+
+abbrev pub rnm_meta_step_ok : Header → RnmSeen → List ℕ → List ℕ → Header → RnmSeen → Type 0
+rnm_meta_step_ok h_old s_old key val h_new s_new =
+  (st2 : RnmState)
+  × (decode_rnm_header_meta (mk_rnm_header_state h_old s_old) key val ≡ Some st2)
+  × (st2.movie.header ≡ h_new)
+  × seen_equiv_spec st2.seen s_new
