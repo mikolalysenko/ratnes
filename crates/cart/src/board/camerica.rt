@@ -1,0 +1,101 @@
+//! Camerica / Codemasters (iNES mapper 71, BF9093 / BF9097):
+//! 16 KiB switchable PRG ROM bank at $8000-$BFFF via writes to $C000-$FFFF
+//! (`xxxx PPPP`), last 16 KiB fixed at $C000-$FFFF, 8 KiB CHR RAM, no bus conflicts.
+//!
+//! Mirroring variants:
+//! - NES 2.0 submapper 1 (BF9097 / Fire Hawk): mapper-controlled 1-screen
+//!   mirroring via bit 4 (`xxxM xxxx`) of writes to $8000-$9FFF.
+//! - NES 2.0 submapper 0 (BF9093): hardwired H/V mirroring; $8000-$9FFF ignored.
+//! - Plain iNES 1.0 (`!nes2`): begins with header H/V mirroring; writes to
+//!   $8000-$8FFF are ignored (Micro Machines / Ultimate Stuntman) while a write
+//!   to $9000-$9FFF enables 1-screen mirroring (Fire Hawk compatibility).
+//!
+//! - https://www.nesdev.org/wiki/INES_Mapper_071
+//! - https://www.nesdev.org/wiki/NES_2.0_submappers#071:_Codemasters
+#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset, last_bank, read_prg_ram, write_prg_ram};
+use crate::Mirroring;
+
+const BANK_SIZE: usize = 16384;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Camerica {
+    /// Bits 3..0 of `$C000-$FFFF` write: 16 KiB PRG ROM bank at $8000-$BFFF (`0..=15`).
+    /// UNPINNED: power-on bank value is undefined on BF909x hardware; defaults to 0.
+    pub prg_bank: u8,
+    /// When true, mapper drives 1-screen mirroring from `nametable_high`.
+    pub single_screen: bool,
+    /// Bit 4 of `$8000-$9FFF` write (Fire Hawk / BF9097): false = lower, true = upper.
+    pub nametable_high: bool,
+    /// When true (plain iNES 1.0), writes to `$9000-$9FFF` activate single-screen mode.
+    pub fire_hawk_compat: bool,
+    ghost prg_bank_ok: { prg_bank ≤ 15 },
+}
+
+impl Camerica {
+    /// UNPINNED: power-on bank and nametable page values default to 0 / lower.
+    pub fn new(nes2: bool, submapper: u8) -> Camerica
+        ensures sem { result ≡ specs.camerica_new nes2 submapper }
+    {
+        let single_screen = nes2 && submapper == 1;
+        let fire_hawk_compat = !nes2;
+        Camerica { prg_bank: 0, single_screen, nametable_high: false, fire_hawk_compat }
+    }
+
+    pub fn arrangement(&self, header_mirroring: Mirroring) -> Arrangement
+        ensures sem { result ≡ specs.camerica_arrangement self.now header_mirroring }
+    {
+        if self.single_screen {
+            if self.nametable_high {
+                Arrangement::SingleUpper
+            } else {
+                Arrangement::SingleLower
+            }
+        } else {
+            match header_mirroring {
+                Mirroring::Horizontal => Arrangement::Horizontal,
+                Mirroring::Vertical => Arrangement::Vertical,
+                Mirroring::FourScreen => Arrangement::FourScreen,
+            }
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.camerica_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                return None;
+            }
+            let bank = if addr < 0xC000 {
+                self.prg_bank as usize
+            } else {
+                last_bank(prg.len(), BANK_SIZE)
+            };
+            Some(prg[bank_offset(prg.len(), BANK_SIZE, bank, addr)])
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.camerica_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.camerica_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0xC000 {
+            self.prg_bank = data & 0x0F;
+        } else if addr >= 0x8000 && addr < 0xA000 {
+            if self.single_screen {
+                self.nametable_high = (data & 0x10) != 0;
+            } else if self.fire_hawk_compat && addr >= 0x9000 {
+                self.single_screen = true;
+                self.nametable_high = (data & 0x10) != 0;
+            }
+        } else if addr >= 0x6000 && addr < 0x8000 {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+}
