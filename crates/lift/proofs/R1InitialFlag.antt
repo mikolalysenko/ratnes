@@ -1,0 +1,98 @@
+-- A high power-on status bit is observable by the CPU. Do not
+-- erase it. L can already return either bit for a status read.
+-- Its flag tracks the possibility of interrupt service instead.
+-- Before the first rise, exclude a flag only when the source is
+-- disabled and a control write cannot enable it.
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Ntsc
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.ppu.specs.Facts use
+    reg_read_keeps_beam, reg_read_keeps_warming, reg_write_keeps_beam,
+    reg_write_keeps_warming, tick_follows_next_pos, tick_warming_before_vblank
+from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_tick
+from Rattle.ppu.specs.Registers use reg_read, reg_write
+from Rattle.ppu.specs.Theorems use PpuNmiSemantics
+from Rattle.ppu.specs.Timing use lines_for, next_pos, region_timing
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Use the beam, not a counter or the current frame number. No
+-- assumption on the duration of free waiting or on counter wrap.
+abbrev pub signal : Ppu → Bool
+signal p = p.vblank && (ltb 82182 (p.scanline * 341 + p.dot)
+    || not p.warming_up || not (eqb (bit_and p.ctrl 128) 0))
+
+pub low : (p : Ppu) → signal p ≡ false → ppu_nmi p ≡ false
+low p h = grind only h
+
+abbrev pub Drop : Ppu → Ppu → Type 0
+Drop p q = signal q ≡ true → signal p ≡ true
+
+-- Register accesses cannot introduce exposure. A write may raise
+-- the output once warm-up ends, when signal already includes VBL.
+pub read : PpuNmiSemantics → (p : Ppu) (r : ℕ) (c : Cart) → Drop p (reg_read p r c).0
+read law p r c on =
+    let beam = reg_read_keeps_beam p r c in
+    let f = law.1 p r c in
+    grind only (on, beam.1, beam.2, f.0, f.1, reg_read_keeps_warming p r c)
+
+pub write : PpuNmiSemantics → (p : Ppu) (r d : ℕ) (c : Cart) → Drop p (reg_write p r d c).0
+write law p r d c on =
+    let beam = reg_write_keeps_beam p r d c in
+    let f = law.2 p r d c in
+    grind only (on, beam.1, beam.2, f.0, f.3, reg_write_keeps_warming p r d c)
+
+abbrev Early : ℕ × ℕ × Bool → Type 0
+Early next = next.0 * 341 + next.1 ≤ 82182
+
+advance : (y x : ℕ) (odd skip : Bool) → x < 341 → y * 341 + x < 82182 →
+    Early (next_pos Ntsc y x odd skip)
+advance y x odd skip dot before =
+    let nd = (x + 1) % 65536 in
+    let nl = (y + 1) % 65536 in
+    let ordinary : (true && odd && eqb y 261 && eqb x 339 && skip) ≡ false = grind only before in
+    elim (cases-bit (leb 341 nd)) [
+        inl end ↦
+            let same : leb 262 nl ≡ false = grind only before in
+            rw (ordinary, end, same) (grind only (before, end, dot))
+      | inr inside ↦ rw (ordinary, inside) (omega only (before, dot))
+    ]
+
+early : (p : Ppu) (c : Cart) (v : Video) → p.region ≡ Ntsc →
+    p.scanline < lines_for p.region → p.dot < 341 → p.scanline * 341 + p.dot < 82182 →
+    let q = (ppu_tick p c v).0 in q.scanline * 341 + q.dot ≤ 82182
+early p c v region line dot before =
+    let skip = cond (eqb p.scanline 261 && eqb p.dot 338)
+        (not (eqb (bit_and p.mask 24) 0)) p.odd_skip_latched in
+    let q = (ppu_tick p c v).0 in
+    let position : (q.scanline, q.dot, q.odd_frame)
+            ≡ next_pos Ntsc p.scanline p.dot p.odd_frame skip =
+        tick_follows_next_pos p c v line dot ∙ ap (λ r. next_pos r p.scanline p.dot p.odd_frame
+            (cond (eqb p.scanline (region_timing r).pre_render_line && eqb p.dot 338)
+                (not (eqb (bit_and p.mask 24) 0)) p.odd_skip_latched)) region in
+    subst Early (sym position) (advance p.scanline p.dot p.odd_frame skip dot before)
+
+-- Even an actual flag which started high and stayed high can
+-- first become exposed only on a real vblank tick.
+pub quiet : PpuNmiSemantics → (p : Ppu) (c : Cart) (v : Video) → p.region ≡ Ntsc →
+    p.scanline < lines_for p.region → p.dot < 341 →
+    ¬ ((p.scanline ≡ 241) × (p.dot ≡ 1)) → Drop p (ppu_tick p c v).0
+quiet law p c v region line dot miss on =
+    let f = law.3 p c v line dot in
+    let off : (eqb p.scanline (region_timing p.region).vblank_start_line && eqb p.dot 1)
+            ≡ false = rw region (grind only miss) in
+    let raw : p.vblank ≡ true = grind only (on, f.1, off) in
+    elim (cases-bit (ltb 82182 (p.scanline * 341 + p.dot))) [
+        inl after ↦ grind only (after, raw)
+      | inr not-yet ↦
+        let before : p.scanline * 341 + p.dot < 82182 = grind only (not-yet, dot, miss) in
+        let pos = early p c v region line dot before in
+        let keep = tick_warming_before_vblank p c v region (omega only before) dot in
+        grind only (on, pos, f.0, keep, raw)
+    ]
