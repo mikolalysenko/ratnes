@@ -65,13 +65,22 @@ bytes including pad 2, then releases pad 2 during the search suffix.
   side effects.
 - `VALUE`: unsigned hexadecimal integer (`u64`).
 
-Example: `ge:0010+0011:0050` holds when `(ram[0x0010] << 8) | ram[0x0011] >= 0x0050`.
+Example: `ge:006D+0086:0050` holds when `(ram[0x006D] << 8) | ram[0x0086] >= 0x0050`.
 
 ## How the search checks its answer
 
-For `--hold 1` without `--beam`, `src/search.rt` passes the starting console
-and a query to [`exact::solve`](../crates/exact/src/lib.rt). The cartridge
-is part of that console.
+For `--hold 1` without `--beam`, the CLI prints which inputs
+the proof starts from. With zero-filled CPU RAM, no explicit board
+override and no cycle events it uses
+[`exact::from_image`](../crates/exact/src/image.rt). That call
+parses the image, selects the supplied region, powers on the console,
+replays the supplied movie commands and searches the resulting state.
+A power command in the prefix restores that same console.
+
+In other configurations the host supplies the configured console
+to [`prefix::inspect`](../crates/exact/src/prefix.rt). Both paths use
+[`exact::solve`](../crates/exact/src/lib.rt) at the end of the
+prefix. The cartridge is part of the console.
 
 1. Test the root. Avoid takes precedence over goal, here and at every later
    frame boundary. An avoided root rules out every path. An admissible goal
@@ -123,8 +132,11 @@ edges, including losing moves. Read the clock line with the verdict.
   on those calls separately.
 
 [The prefix proof](semantics-search.md#from-a-movie-prefix-to-the-root)
-uses that same clock and starts from the configured boot state, decoded
-commands and frame count supplied by the host. No correctness assumption
+uses that same clock. **Boot checked from image bytes** means the
+[image proof](semantics-search.md#from-image-bytes-to-a-search-verdict)
+also fixes the boot state from the image and settings. The host chooses
+the region, settings, decoded commands, count and query in either case.
+No correctness assumption
 about the whole-console codec or the search table is needed.
 A bad producer can still prevent a verdict. A checked negative result concerns
 this one start, move alphabet and set of avoid rules. Correct movie loading
@@ -220,8 +232,8 @@ The Super Mario Bros. experiment starts at one state, after 195 frames
 of TASVideos #1715, at horizontal coordinate `$0028`. Each move holds
 one of `-,R,RB,RA,RBA,A,B,L` for a whole frame on controller 1 with
 controller 2 released and Reset off. Test only at the root and frame
-ends. The rule requires the player state byte not to hold the dying value at **every**
-such boundary, including the root and the goal (horizontal coordinate at least `$0029`).
+ends. The rule `--avoid eq:000E:0B` requires `$000E ≠ $0B` at **every**
+such boundary, including the root and the goal `ge:006D+0086:0029`.
 The first five complete layers contain the following states.
 
 | Depth | Distinct states | Growth |
@@ -273,7 +285,7 @@ RATNES_TIMEOUT=1200 tools/builder.sh run env RATNES=/work/build/ratnes-dev PYTHO
 **The move alphabet matters even here.** The published movie also takes
 six frames to cross the pixel, but begins this segment with `RL`, outside
 the eight moves. A shorter test with the new search checks the three-byte
-horizontal coordinate (page, pixel, and fractional subpixel). A dot below
+coordinate `006D+0086+0400`, including the fractional part. A dot below
 separates whole pixels and 256ths, both in hex.
 
 | Inputs from the same root | After four frames | After six frames |
@@ -282,7 +294,7 @@ separates whole pixels and 256ths, both in hex.
 | Hold `RB` | `0028.80` | `0029.10` |
 | Hold `R` | `0028.60` | `0028.D0` |
 
-With the goal set to reach at least `0028.A0`, the eight-move search exhausted
+With goal `ge:006D+0086+0400:0028A0`, the eight-move search exhausted
 depth four, reproducing the first four layer sizes above. Allowing
 `--buttons RL,RA,R` found `RL,RA,RL,RL` at depth four. The written
 movie replayed to `0028.A0`. The equal whole-pixel times do not imply
