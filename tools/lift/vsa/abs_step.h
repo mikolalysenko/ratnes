@@ -86,17 +86,39 @@ typedef struct {
     int8_t   cmp_rhs_rom_idx_reg; /* REG_X or REG_Y, or -1 */
     int16_t  cmp_rhs_rom_idx_ram; /* RAM alias of cmp_rhs_rom_idx_reg, or -1 */
     uint16_t cmp_rhs_rom_base;    /* ROM base >= $8000 */
+    /* Indirect ($zp),Y RAM element alias & guard (for RelBudget conservation) */
+    int8_t   izy_alias_reg;       /* REG_A/X/Y, or -1 */
+    uint8_t  izy_alias_zp;
+    uint16_t izy_alias_lo;
+    uint16_t izy_alias_hi;
+    int16_t  izy_alias_y_ram;     /* concrete RAM holding Y at load time, or -1 */
+    int16_t  izy_guard_zp;        /* >= 0 when guarded, -1 otherwise */
+    uint16_t izy_guard_lo;
+    uint16_t izy_guard_hi;
+    int16_t  izy_guard_y_ram;
+    bool     izy_guard_y_live;
+    Val      izy_guard_val;
 } Provenance;
 
 /* Paired 16-bit pointer set for zero-page indirect addressing ($zp),Y. */
 #define MAX_PTR16_SLOTS 8
 #define MAX_PTR16_VALS  64
 
+/* Minimal generic relational extensions (obstacles #2 and #3):
+ *  - RelDiff:   (ram[a] - ram[b]) mod 256 in rel_diff[i]  (2-byte modular difference)
+ *  - RelBudget: ram[ctr] + count_{k in [lo..hi]}(ram[k] in {w1,w2}) <= rel_bud_sum[i]
+ */
+#define MAX_REL_DIFF   4
+#define MAX_REL_BUDGET 2
+
 typedef struct {
     uint8_t  zp;                     /* zero-page address (ptr is zp, zp+1) */
     uint8_t  count;                  /* 0 = inactive/top; 1..MAX_PTR16_VALS = exact set */
     uint16_t addrs[MAX_PTR16_VALS];  /* sorted unique 16-bit base addresses */
 } Ptr16Slot;
+
+#define GHOST_PRE_START 0u
+#define GHOST_NONE      0xFFFFu
 
 typedef struct {
     Val      a, x, y, s;
@@ -113,10 +135,38 @@ typedef struct {
     uint8_t  nmi_disabled;
     uint8_t  vbl_cleared;
     uint8_t  in_reset;
+    /* Controller port shift-register tracking (NESdev / crates/nes/specs/Ports.antt):
+     *   port_strobe:  0 = strobe low, 1 = strobe high, 2 = unknown (top)
+     *   port_bit[p]:  0..7 = exact next serial bit index (0=A,1=B,2=Select,3=Start,..),
+     *                 8 = post-8th read, 255 = unknown (top)
+     *   start_mode:   0 = Start NOT held on either port during this handler,
+     *                 1 = arbitrary controller input (top)
+     *   ghost_tick:   GHOST_NONE (0xFFFF) when unbounded,
+     *                 GHOST_PRE_START (0) before first Start-held step,
+     *                 1..N = lower bound on elapsed ticks since first Start-held step
+     *                 (concretization: concrete_tick >= ghost_tick).
+     */
+    uint8_t  port_strobe;
+    uint8_t  port_bit[2];
+    uint8_t  start_mode;
+    uint16_t ghost_tick;
     Provenance prov;
     /* Optional paired 16-bit pointer tracking for selected ZP pairs */
     uint8_t   ptr16_n;
     Ptr16Slot ptr16[MAX_PTR16_SLOTS];
+    /* Optional generic 2-byte modular difference invariants: (ram[a] - ram[b]) mod 256 */
+    uint8_t   rel_diff_n;
+    uint16_t  rel_diff_a[MAX_REL_DIFF];
+    uint16_t  rel_diff_b[MAX_REL_DIFF];
+    Val       rel_diff[MAX_REL_DIFF];
+    /* Optional generic linear resource conservation: ram[ctr] + count([lo..hi] in {w1,w2}) <= sum */
+    uint8_t   rel_bud_n;
+    uint16_t  rel_bud_ctr[MAX_REL_BUDGET];
+    uint16_t  rel_bud_lo[MAX_REL_BUDGET];
+    uint16_t  rel_bud_hi[MAX_REL_BUDGET];
+    uint8_t   rel_bud_w1[MAX_REL_BUDGET];
+    uint8_t   rel_bud_w2[MAX_REL_BUDGET];
+    uint8_t   rel_bud_sum[MAX_REL_BUDGET]; /* 255 = top / unconstrained */
 } AbsState;
 
 /* Diagnostic / instrumentation flags emitted by a single abstract step. */
@@ -190,12 +240,28 @@ static inline void prov_clear(Provenance *p) {
     p->cmp_rhs_rom_idx_reg = -1;
     p->cmp_rhs_rom_idx_ram = -1;
     p->cmp_rhs_rom_base = 0;
+    p->izy_alias_reg = -1;
+    p->izy_alias_zp = 0;
+    p->izy_alias_lo = 0;
+    p->izy_alias_hi = 0;
+    p->izy_alias_y_ram = -1;
+    p->izy_guard_zp = -1;
+    p->izy_guard_lo = 0;
+    p->izy_guard_hi = 0;
+    p->izy_guard_y_ram = -1;
+    p->izy_guard_y_live = false;
+    p->izy_guard_val = val_top();
 }
 
 static inline void abs_init_bot(AbsState *st) {
     memset(st, 0, sizeof(*st));
     st->nmi_disabled = 1;
     st->vbl_cleared = 1;
+    st->port_strobe = 2;
+    st->port_bit[0] = 255;
+    st->port_bit[1] = 255;
+    st->start_mode = 1;
+    st->ghost_tick = GHOST_NONE;
     prov_clear(&st->prov);
 }
 
@@ -213,6 +279,11 @@ static inline void abs_init_power_on(AbsState *st) {
     st->nmi_disabled = 0;
     st->vbl_cleared = 0;
     st->in_reset = 1;
+    st->port_strobe = 2;
+    st->port_bit[0] = 255;
+    st->port_bit[1] = 255;
+    st->start_mode = 1;
+    st->ghost_tick = GHOST_NONE;
     prov_clear(&st->prov);
 }
 
@@ -385,6 +456,23 @@ static inline void prov_join(Provenance *dst, const Provenance *src) {
     } else if (dst->cmp_rhs_rom_idx_ram != src->cmp_rhs_rom_idx_ram) {
         dst->cmp_rhs_rom_idx_ram = -1;
     }
+    if (dst->izy_alias_reg != src->izy_alias_reg ||
+        dst->izy_alias_zp != src->izy_alias_zp ||
+        dst->izy_alias_lo != src->izy_alias_lo ||
+        dst->izy_alias_hi != src->izy_alias_hi ||
+        dst->izy_alias_y_ram != src->izy_alias_y_ram) {
+        dst->izy_alias_reg = -1;
+    }
+    if (dst->izy_guard_zp != src->izy_guard_zp ||
+        dst->izy_guard_lo != src->izy_guard_lo ||
+        dst->izy_guard_hi != src->izy_guard_hi ||
+        dst->izy_guard_y_live != src->izy_guard_y_live) {
+        dst->izy_guard_zp = -1;
+        dst->izy_guard_y_live = false;
+    } else if (dst->izy_guard_zp >= 0) {
+        dst->izy_guard_val = val_join(dst->izy_guard_val, src->izy_guard_val);
+        if (dst->izy_guard_y_ram != src->izy_guard_y_ram) dst->izy_guard_y_ram = -1;
+    }
 }
 
 static inline bool prov_subset(const Provenance *a, const Provenance *b) {
@@ -453,6 +541,21 @@ static inline bool prov_subset(const Provenance *a, const Provenance *b) {
         if (b->cmp_rhs_rom_idx_ram != -1 && a->cmp_rhs_rom_idx_ram != b->cmp_rhs_rom_idx_ram)
             return false;
     }
+    if (b->izy_alias_reg != -1) {
+        if (a->izy_alias_reg != b->izy_alias_reg ||
+            a->izy_alias_zp != b->izy_alias_zp ||
+            a->izy_alias_lo != b->izy_alias_lo ||
+            a->izy_alias_hi != b->izy_alias_hi ||
+            a->izy_alias_y_ram != b->izy_alias_y_ram) return false;
+    }
+    if (b->izy_guard_zp >= 0) {
+        if (a->izy_guard_zp != b->izy_guard_zp ||
+            a->izy_guard_lo != b->izy_guard_lo ||
+            a->izy_guard_hi != b->izy_guard_hi ||
+            a->izy_guard_y_live != b->izy_guard_y_live ||
+            !val_subset(a->izy_guard_val, b->izy_guard_val)) return false;
+        if (b->izy_guard_y_ram != -1 && a->izy_guard_y_ram != b->izy_guard_y_ram) return false;
+    }
     return true;
 }
 
@@ -491,10 +594,27 @@ static inline bool abs_join(AbsState *dst, const AbsState *src) {
     uint8_t ndis = (uint8_t)(dst->nmi_disabled & src->nmi_disabled);
     uint8_t vclr = (uint8_t)(dst->vbl_cleared & src->vbl_cleared);
     uint8_t inr  = (uint8_t)(dst->in_reset | src->in_reset);
+    uint8_t nstr = (dst->port_strobe == src->port_strobe) ? dst->port_strobe : 2u;
+    uint8_t npb0 = (dst->port_bit[0] == src->port_bit[0]) ? dst->port_bit[0] : 255u;
+    uint8_t npb1 = (dst->port_bit[1] == src->port_bit[1]) ? dst->port_bit[1] : 255u;
+    uint8_t nsm  = (uint8_t)(dst->start_mode | src->start_mode);
+    uint16_t ngh = dst->ghost_tick;
+    if (dst->ghost_tick != src->ghost_tick) {
+        if (dst->ghost_tick == GHOST_NONE || src->ghost_tick == GHOST_NONE)
+            ngh = GHOST_NONE;
+        else
+            ngh = (dst->ghost_tick < src->ghost_tick) ? dst->ghost_tick : src->ghost_tick;
+    }
     if (nen != dst->nmi_en || ndis != dst->nmi_disabled ||
-        vclr != dst->vbl_cleared || inr != dst->in_reset) {
+        vclr != dst->vbl_cleared || inr != dst->in_reset ||
+        nstr != dst->port_strobe || npb0 != dst->port_bit[0] ||
+        npb1 != dst->port_bit[1] || nsm != dst->start_mode ||
+        ngh != dst->ghost_tick) {
         dst->nmi_en = nen; dst->nmi_disabled = ndis;
         dst->vbl_cleared = vclr; dst->in_reset = inr;
+        dst->port_strobe = nstr;
+        dst->port_bit[0] = npb0; dst->port_bit[1] = npb1;
+        dst->start_mode = nsm; dst->ghost_tick = ngh;
         changed = true;
     }
     Provenance old_prov = dst->prov;
@@ -521,6 +641,37 @@ static inline bool abs_join(AbsState *dst, const AbsState *src) {
             }
         }
     }
+    /* Join RelDiff & RelBudget */
+    if (dst->rel_diff_n == src->rel_diff_n) {
+        for (int i = 0; i < dst->rel_diff_n; i++) {
+            if (dst->rel_diff_a[i] == src->rel_diff_a[i] &&
+                dst->rel_diff_b[i] == src->rel_diff_b[i]) {
+                Val nd = val_join(dst->rel_diff[i], src->rel_diff[i]);
+                if (!val_eq(nd, dst->rel_diff[i])) { dst->rel_diff[i] = nd; changed = true; }
+            } else if (!val_is_top(dst->rel_diff[i])) {
+                dst->rel_diff[i] = val_top(); changed = true;
+            }
+        }
+    } else if (dst->rel_diff_n != 0) {
+        dst->rel_diff_n = 0; changed = true;
+    }
+    if (dst->rel_bud_n == src->rel_bud_n) {
+        for (int i = 0; i < dst->rel_bud_n; i++) {
+            if (dst->rel_bud_ctr[i] == src->rel_bud_ctr[i] &&
+                dst->rel_bud_lo[i] == src->rel_bud_lo[i] &&
+                dst->rel_bud_hi[i] == src->rel_bud_hi[i] &&
+                dst->rel_bud_w1[i] == src->rel_bud_w1[i] &&
+                dst->rel_bud_w2[i] == src->rel_bud_w2[i]) {
+                uint8_t ns = (dst->rel_bud_sum[i] > src->rel_bud_sum[i])
+                             ? dst->rel_bud_sum[i] : src->rel_bud_sum[i];
+                if (ns != dst->rel_bud_sum[i]) { dst->rel_bud_sum[i] = ns; changed = true; }
+            } else if (dst->rel_bud_sum[i] != 255u) {
+                dst->rel_bud_sum[i] = 255u; changed = true;
+            }
+        }
+    } else if (dst->rel_bud_n != 0) {
+        dst->rel_bud_n = 0; changed = true;
+    }
     return changed;
 }
 
@@ -538,10 +689,37 @@ static inline bool abs_subset(const AbsState *a, const AbsState *b) {
     if (b->nmi_disabled && !a->nmi_disabled) return false;
     if (b->vbl_cleared && !a->vbl_cleared) return false;
     if (a->in_reset && !b->in_reset) return false;
+    if (b->port_strobe != 2u && a->port_strobe != b->port_strobe) return false;
+    if (b->port_bit[0] != 255u && a->port_bit[0] != b->port_bit[0]) return false;
+    if (b->port_bit[1] != 255u && a->port_bit[1] != b->port_bit[1]) return false;
+    if (a->start_mode && !b->start_mode) return false;
+    if (a->ghost_tick == GHOST_NONE || b->ghost_tick == GHOST_NONE) {
+        if (a->ghost_tick != b->ghost_tick) return false;
+    } else {
+        /* γ(g) = {concrete >= g}: γ(a.g) ⊆ γ(b.g) iff a.g >= b.g */
+        if (a->ghost_tick < b->ghost_tick) return false;
+    }
     if (!prov_subset(&a->prov, &b->prov)) return false;
     for (int i = 0; i < b->ptr16_n; i++) {
         const Ptr16Slot *sa = ptr16_find_const(a, b->ptr16[i].zp);
         if (!sa || !ptr16_slot_subset(sa, &b->ptr16[i])) return false;
+    }
+    for (int i = 0; i < b->rel_diff_n; i++) {
+        if (val_is_top(b->rel_diff[i])) continue;
+        if (i >= a->rel_diff_n ||
+            a->rel_diff_a[i] != b->rel_diff_a[i] ||
+            a->rel_diff_b[i] != b->rel_diff_b[i] ||
+            !val_subset(a->rel_diff[i], b->rel_diff[i])) return false;
+    }
+    for (int i = 0; i < b->rel_bud_n; i++) {
+        if (b->rel_bud_sum[i] == 255u) continue;
+        if (i >= a->rel_bud_n ||
+            a->rel_bud_ctr[i] != b->rel_bud_ctr[i] ||
+            a->rel_bud_lo[i] != b->rel_bud_lo[i] ||
+            a->rel_bud_hi[i] != b->rel_bud_hi[i] ||
+            a->rel_bud_w1[i] != b->rel_bud_w1[i] ||
+            a->rel_bud_w2[i] != b->rel_bud_w2[i] ||
+            a->rel_bud_sum[i] > b->rel_bud_sum[i]) return false;
     }
     return true;
 }
@@ -570,6 +748,13 @@ static inline void prov_kill_reg(Provenance *p, int reg) {
     if (p->cmp_rhs_rom_idx_reg == reg) {
         p->cmp_rhs_rom_idx_reg = -1;
         p->cmp_rhs_rom_idx_ram = -1;
+    }
+    if (p->izy_alias_reg == reg || reg == REG_Y) {
+        p->izy_alias_reg = -1;
+    }
+    if (reg == REG_Y && p->izy_guard_zp >= 0) {
+        p->izy_guard_y_live = false;
+        if (p->izy_guard_y_ram == -1) p->izy_guard_zp = -1;
     }
 }
 
@@ -611,6 +796,25 @@ static inline void prov_kill_ram(Provenance *p, uint16_t ram_addr) {
         uint16_t b = p->idx_guard_base;
         if (p->idx_guard_zp ? (a < 256) : (((uint16_t)a - (b & 0x07FFu)) & 0x07FFu) < 256u) {
             p->idx_guard_reg = -1;
+        }
+    }
+    if (p->izy_alias_reg != -1) {
+        uint16_t u = (uint16_t)a;
+        if (u == p->izy_alias_zp || u == (uint8_t)(p->izy_alias_zp + 1u) ||
+            a == p->izy_alias_y_ram ||
+            (u >= p->izy_alias_lo && u <= p->izy_alias_hi)) {
+            p->izy_alias_reg = -1;
+        }
+    }
+    if (p->izy_guard_zp >= 0) {
+        uint16_t u = (uint16_t)a;
+        if (u == (uint16_t)p->izy_guard_zp || u == (uint8_t)(p->izy_guard_zp + 1u) ||
+            (u >= p->izy_guard_lo && u <= p->izy_guard_hi)) {
+            p->izy_guard_zp = -1;
+            p->izy_guard_y_live = false;
+        } else if (a == p->izy_guard_y_ram) {
+            p->izy_guard_y_ram = -1;
+            if (!p->izy_guard_y_live) p->izy_guard_zp = -1;
         }
     }
 }
@@ -662,6 +866,21 @@ static inline Val *abs_reg_ptr(AbsState *st, int reg) {
     return &st->y;
 }
 
+/* Standard NES controller byte sets (https://www.nesdev.org/wiki/Standard_controller,
+ * matching crates/nes/specs/MemoryMap.antt read_joy_val):
+ * bits 5..7 = open bus (arbitrary), bits 1..4 = 0, bit 0 = serial pad bit. */
+static inline Val val_joy_bit0_0(void) {
+    Val v = { { 0x0000000100000001ULL, 0x0000000100000001ULL,
+                0x0000000100000001ULL, 0x0000000100000001ULL } };
+    return v;
+}
+
+static inline Val val_joy_bit0_any(void) {
+    Val v = { { 0x0000000300000003ULL, 0x0000000300000003ULL,
+                0x0000000300000003ULL, 0x0000000300000003ULL } };
+    return v;
+}
+
 /* Concrete single-address read in L */
 static inline Val abs_read_addr(AbsState *st, const NromRom *rom, uint16_t addr,
                                 bool is_single_addr, StepDiag *diag) {
@@ -687,15 +906,250 @@ static inline Val abs_read_addr(AbsState *st, const NromRom *rom, uint16_t addr,
         diag->oracle_read = true;
         diag->oracle_addr = addr;
     }
-    /* Non-RAM/ROM reads (PPU, APU, controllers, open bus) return arbitrary byte */
+    if (addr == 0x4016u || addr == 0x4017u) {
+        int p = (int)(addr - 0x4016u);
+        uint8_t cur_bit = 255u;
+        if (st->port_strobe == 1u) {
+            st->port_bit[p] = 0u;
+            cur_bit = 0u;
+        } else if (st->port_strobe == 0u && is_single_addr) {
+            cur_bit = st->port_bit[p];
+            if (cur_bit < 8u) st->port_bit[p] = (uint8_t)(cur_bit + 1u);
+        } else {
+            st->port_bit[p] = 255u;
+            cur_bit = 255u;
+        }
+        if (st->start_mode == 0u) {
+            /* Start (bit 3 in serial order: A=0,B=1,Select=2,Start=3) MUST be 0 */
+            if (st->port_strobe == 0u && is_single_addr && cur_bit == 3u) {
+                return val_joy_bit0_0();
+            }
+            return val_joy_bit0_any();
+        }
+        return val_top();
+    }
+    /* Non-RAM/ROM reads (PPU, APU, open bus) return arbitrary byte */
     return val_top();
 }
 
-/* Concrete single-address write in L */
-static inline void abs_write_addr(AbsState *st, uint16_t addr, Val v,
-                                  bool strong, StepDiag *diag) {
+/* Compute exact [lo..hi] RAM bounds for ($zp),Y if all possible targets lie in RAM (< $2000). */
+static inline bool abs_izy_ram_bounds(const AbsState *st, uint8_t zp,
+                                      uint16_t *lo_out, uint16_t *hi_out) {
+    Val yv = st->y;
+    if (val_is_bot(yv)) return false;
+    uint16_t lo = 0xFFFFu, hi = 0;
+    const Ptr16Slot *ps = ptr16_find_const(st, zp);
+    if (ps && ps->count > 0) {
+        for (int pi = 0; pi < ps->count; pi++) {
+            uint16_t base = ps->addrs[pi];
+            for (int iy = 0; iy < 4; iy++) {
+                uint64_t my = yv.w[iy];
+                while (my) {
+                    int by = __builtin_ctzll(my); my &= my - 1;
+                    uint16_t a = (uint16_t)(base + (uint8_t)((iy << 6) | by));
+                    if (a >= 0x2000u) return false;
+                    uint16_t r = a & 0x07FFu;
+                    if (r < lo) lo = r;
+                    if (r > hi) hi = r;
+                }
+            }
+        }
+        *lo_out = lo; *hi_out = hi;
+        return lo <= hi;
+    }
+    Val vlo = st->ram[zp], vhi = st->ram[(uint8_t)(zp + 1u)];
+    if (val_is_bot(vlo) || val_is_bot(vhi)) return false;
+    if (val_max(vhi) >= 0x1Fu) return false; /* hi+carry could reach >= $2000 */
+    uint8_t ymin = val_min(yv), ymax = val_max(yv);
+    uint8_t lmin = val_min(vlo), lmax = val_max(vlo);
+    for (int ih = 0; ih < 4; ih++) {
+        uint64_t mh = vhi.w[ih];
+        while (mh) {
+            int bh = __builtin_ctzll(mh); mh &= mh - 1;
+            uint16_t h = (uint16_t)((ih << 6) | bh);
+            uint16_t a_min = (uint16_t)((h << 8) + lmin + ymin);
+            uint16_t a_max = (uint16_t)((h << 8) + lmax + ymax);
+            if (a_max >= 0x2000u) return false;
+            /* Conservative exact range within 2 KiB RAM mirror */
+            if ((a_min & 0xF800u) != (a_max & 0xF800u)) {
+                lo = 0; hi = 0x07FFu;
+            } else {
+                uint16_t r0 = a_min & 0x07FFu, r1 = a_max & 0x07FFu;
+                if (r0 < lo) lo = r0;
+                if (r1 > hi) hi = r1;
+            }
+        }
+    }
+    *lo_out = lo; *hi_out = hi;
+    return lo <= hi;
+}
+
+static inline Val abs_rel_watch_mask(uint8_t w1, uint8_t w2) {
+    Val m = val_bot();
+    val_set(&m, w1);
+    val_set(&m, w2);
+    return m;
+}
+
+/* Initialize RelDiff and RelBudget values soundly from current st->ram. */
+static inline void abs_rel_init_values(AbsState *st) {
+    for (int i = 0; i < st->rel_diff_n; i++) {
+        uint16_t a = st->rel_diff_a[i] & 0x07FFu;
+        uint16_t b = st->rel_diff_b[i] & 0x07FFu;
+        st->rel_diff_a[i] = a;
+        st->rel_diff_b[i] = b;
+        st->rel_diff[i] = val_sub_mod(st->ram[a], st->ram[b]);
+    }
+    for (int i = 0; i < st->rel_bud_n; i++) {
+        uint16_t ctr = st->rel_bud_ctr[i] & 0x07FFu;
+        uint16_t lo  = st->rel_bud_lo[i] & 0x07FFu;
+        uint16_t hi  = st->rel_bud_hi[i] & 0x07FFu;
+        st->rel_bud_ctr[i] = ctr;
+        st->rel_bud_lo[i] = lo;
+        st->rel_bud_hi[i] = hi;
+        if (val_is_bot(st->ram[ctr]) || lo > hi || (ctr >= lo && ctr <= hi)) {
+            st->rel_bud_sum[i] = 255u;
+            continue;
+        }
+        int sum = (int)val_max(st->ram[ctr]);
+        uint8_t w1 = st->rel_bud_w1[i], w2 = st->rel_bud_w2[i];
+        for (uint16_t k = lo; k <= hi && sum < 255; k++) {
+            if (val_has(st->ram[k], w1) || val_has(st->ram[k], w2)) sum++;
+        }
+        st->rel_bud_sum[i] = (sum < 255) ? (uint8_t)sum : 255u;
+    }
+}
+
+/* Sound reduction of RAM and relational invariants; returns false iff state becomes bottom. */
+static inline bool abs_reduce_rel(AbsState *st) {
+    for (int i = 0; i < st->rel_diff_n; i++) {
+        uint16_t a = st->rel_diff_a[i], b = st->rel_diff_b[i];
+        Val ra = st->ram[a], rb = st->ram[b], rd = st->rel_diff[i];
+        Val na = val_meet(ra, val_add_mod(rb, rd));
+        if (val_is_bot(na)) return false;
+        Val nb = val_meet(rb, val_sub_mod(na, rd));
+        if (val_is_bot(nb)) return false;
+        Val nd = val_meet(rd, val_sub_mod(na, nb));
+        if (val_is_bot(nd)) return false;
+        st->ram[a] = na;
+        st->ram[b] = nb;
+        st->rel_diff[i] = nd;
+        /* Keep any register aliased to a or b tightened too */
+        for (int r = 0; r < 3; r++) {
+            if (st->prov.reg_alias[r] == (int16_t)a) {
+                Val *rp = abs_reg_ptr(st, r);
+                *rp = val_meet(*rp, val_rotl(na, st->prov.reg_alias_off[r]));
+                if (val_is_bot(*rp)) return false;
+            } else if (st->prov.reg_alias[r] == (int16_t)b) {
+                Val *rp = abs_reg_ptr(st, r);
+                *rp = val_meet(*rp, val_rotl(nb, st->prov.reg_alias_off[r]));
+                if (val_is_bot(*rp)) return false;
+            }
+        }
+    }
+    for (int i = 0; i < st->rel_bud_n; i++) {
+        uint8_t sum = st->rel_bud_sum[i];
+        if (sum >= 255u) continue;
+        uint16_t ctr = st->rel_bud_ctr[i];
+        uint16_t lo  = st->rel_bud_lo[i], hi = st->rel_bud_hi[i];
+        Val wmask = abs_rel_watch_mask(st->rel_bud_w1[i], st->rel_bud_w2[i]);
+        /* Count concrete cells guaranteed to hold a watched value */
+        int must_cnt = 0;
+        if (st->prov.izy_guard_zp >= 0 && st->prov.izy_guard_y_live &&
+            st->prov.izy_guard_lo >= lo && st->prov.izy_guard_hi <= hi &&
+            !val_is_bot(st->prov.izy_guard_val) &&
+            val_subset(st->prov.izy_guard_val, wmask)) {
+            must_cnt = 1;
+        }
+        if (must_cnt == 0 && st->prov.idx_guard_reg != -1 &&
+            !val_is_bot(st->prov.idx_guard_val) &&
+            val_subset(st->prov.idx_guard_val, wmask)) {
+            Val idxv = *abs_reg_ptr(st, st->prov.idx_guard_reg);
+            if (!val_is_bot(idxv)) {
+                bool all_in = true;
+                for (int w = 0; w < 4 && all_in; w++) {
+                    uint64_t m = idxv.w[w];
+                    while (m) {
+                        int b = __builtin_ctzll(m); m &= m - 1;
+                        uint8_t iv = (uint8_t)((w << 6) | b);
+                        uint16_t a = st->prov.idx_guard_zp
+                                     ? (uint8_t)(st->prov.idx_guard_base + iv)
+                                     : (uint16_t)(st->prov.idx_guard_base + iv);
+                        if (a >= 0x2000u || (a & 0x07FFu) < lo || (a & 0x07FFu) > hi) {
+                            all_in = false; break;
+                        }
+                    }
+                }
+                if (all_in) must_cnt = 1;
+            }
+        }
+        if (must_cnt == 0) {
+            /* Also check concrete cells refined by nz_ram / cmp_lhs_ram / reg_alias */
+            int16_t cands[5] = {
+                st->prov.nz_ram, st->prov.cmp_lhs_ram,
+                st->prov.reg_alias[0], st->prov.reg_alias[1], st->prov.reg_alias[2]
+            };
+            for (int c = 0; c < 5; c++) {
+                if (cands[c] >= (int16_t)lo && cands[c] <= (int16_t)hi &&
+                    !val_is_bot(st->ram[cands[c]]) &&
+                    val_subset(st->ram[cands[c]], wmask)) {
+                    must_cnt = 1; break;
+                }
+            }
+        }
+        if (must_cnt > (int)sum) return false;
+        uint8_t max_ctr = (uint8_t)((int)sum - must_cnt);
+        st->ram[ctr] = val_meet(st->ram[ctr], val_range(0, max_ctr));
+        if (val_is_bot(st->ram[ctr])) return false;
+        for (int r = 0; r < 3; r++) {
+            if (st->prov.reg_alias[r] == (int16_t)ctr) {
+                Val *rp = abs_reg_ptr(st, r);
+                *rp = val_meet(*rp, val_rotl(st->ram[ctr], st->prov.reg_alias_off[r]));
+                if (val_is_bot(*rp)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Sound per-instruction RelBudget update after a multi-address weak write. */
+static inline void abs_rel_budget_after_weak(AbsState *st,
+                                             const bool touched_ctr[MAX_REL_BUDGET],
+                                             const bool touched_reg[MAX_REL_BUDGET],
+                                             const bool all_in_reg[MAX_REL_BUDGET],
+                                             const bool used_guard[MAX_REL_BUDGET],
+                                             Val v,
+                                             const Val old_ctr[MAX_REL_BUDGET]) {
+    for (int i = 0; i < st->rel_bud_n; i++) {
+        if (st->rel_bud_sum[i] >= 255u) continue;
+        bool new_can_w = val_has(v, st->rel_bud_w1[i]) || val_has(v, st->rel_bud_w2[i]);
+        if (touched_ctr[i]) {
+            if (val_is_bot(v) || val_is_bot(old_ctr[i])) {
+                st->rel_bud_sum[i] = 255u;
+            } else {
+                int delta = (int)val_max(v) - (int)val_min(old_ctr[i]);
+                if (delta < 0) delta = 0;
+                int extra = (touched_reg[i] && new_can_w) ? 1 : 0;
+                int ns = (int)st->rel_bud_sum[i] + delta + extra;
+                st->rel_bud_sum[i] = (ns < 255) ? (uint8_t)ns : 255u;
+            }
+        } else if (touched_reg[i]) {
+            if (all_in_reg[i] && used_guard[i] && !new_can_w) {
+                if (st->rel_bud_sum[i] > 0u) st->rel_bud_sum[i]--;
+            } else if (new_can_w) {
+                if (st->rel_bud_sum[i] < 254u) st->rel_bud_sum[i]++;
+                else st->rel_bud_sum[i] = 255u;
+            }
+        }
+    }
+}
+
+/* Concrete single-address write in L (rel_delta: +1 for concrete INC, -1 for DEC, 0 otherwise) */
+static inline void abs_write_addr_ex(AbsState *st, uint16_t addr, Val v,
+                                     bool strong, int rel_delta, StepDiag *diag) {
     if (addr < 0x2000u) {
         uint16_t r = addr & 0x07FFu;
+        Val old_r = st->ram[r];
         if (diag) {
             if (!diag->ram_written) { diag->ram_written = true; diag->write_min = diag->write_max = r; }
             else { if (r < diag->write_min) diag->write_min = r; if (r > diag->write_max) diag->write_max = r; }
@@ -706,11 +1160,96 @@ static inline void abs_write_addr(AbsState *st, uint16_t addr, Val v,
         } else {
             st->ram[r] = val_join(st->ram[r], v);
         }
+        /* Update RelDiff invariants */
+        for (int i = 0; i < st->rel_diff_n; i++) {
+            uint16_t a = st->rel_diff_a[i], b = st->rel_diff_b[i];
+            if (r != a && r != b) continue;
+            if (strong && rel_delta != 0 && a != b) {
+                if (r == a) {
+                    st->rel_diff[i] = (rel_delta > 0) ? val_rotl(st->rel_diff[i], 1)
+                                                      : val_rotr(st->rel_diff[i], 1);
+                } else {
+                    st->rel_diff[i] = (rel_delta > 0) ? val_rotr(st->rel_diff[i], 1)
+                                                      : val_rotl(st->rel_diff[i], 1);
+                }
+            } else if (strong) {
+                st->rel_diff[i] = val_sub_mod(st->ram[a], st->ram[b]);
+            } else {
+                st->rel_diff[i] = val_join(st->rel_diff[i], val_sub_mod(st->ram[a], st->ram[b]));
+            }
+        }
+        /* Update RelBudget invariants for concrete strong writes (weak writes handled once per instr) */
+        if (strong) {
+            for (int i = 0; i < st->rel_bud_n; i++) {
+                if (st->rel_bud_sum[i] >= 255u) continue;
+                uint16_t ctr = st->rel_bud_ctr[i];
+                uint16_t lo = st->rel_bud_lo[i], hi = st->rel_bud_hi[i];
+                if (r == ctr) {
+                    if (rel_delta > 0) {
+                        if (!val_has(old_r, 255u) && st->rel_bud_sum[i] < 254u) st->rel_bud_sum[i]++;
+                        else st->rel_bud_sum[i] = 255u;
+                    } else if (rel_delta < 0) {
+                        if (!val_has(old_r, 0u) && st->rel_bud_sum[i] > 0u) st->rel_bud_sum[i]--;
+                        else if (val_has(old_r, 0u)) st->rel_bud_sum[i] = 255u;
+                    } else {
+                        if (val_is_bot(v) || val_is_bot(old_r)) {
+                            st->rel_bud_sum[i] = 255u;
+                        } else {
+                            int delta = (int)val_max(v) - (int)val_min(old_r);
+                            if (delta > 0) {
+                                int ns = (int)st->rel_bud_sum[i] + delta;
+                                st->rel_bud_sum[i] = (ns < 255) ? (uint8_t)ns : 255u;
+                            }
+                        }
+                    }
+                } else if (r >= lo && r <= hi) {
+                    Val wmask = abs_rel_watch_mask(st->rel_bud_w1[i], st->rel_bud_w2[i]);
+                    bool old_in_w = !val_is_bot(old_r) && val_subset(old_r, wmask);
+                    bool new_can_w = val_has(v, st->rel_bud_w1[i]) || val_has(v, st->rel_bud_w2[i]);
+                    if (old_in_w && !new_can_w) {
+                        if (st->rel_bud_sum[i] > 0u) st->rel_bud_sum[i]--;
+                    } else if (new_can_w && !old_in_w) {
+                        if (st->rel_bud_sum[i] < 254u) st->rel_bud_sum[i]++;
+                        else st->rel_bud_sum[i] = 255u;
+                    }
+                }
+            }
+        }
         prov_kill_ram(&st->prov, r);
         if (r < 256u) {
             ptr16_invalidate_zp(st, (uint8_t)r);
             /* If both zp and zp+1 are now singletons, or zp-1 and zp are singletons,
                we don't even need ptr16 for singletons, only for multi-valued sets. */
+        }
+        return;
+    }
+    if (addr == 0x4016u) {
+        /* $4016 controller strobe write: bit 0 controls latch/shift */
+        bool b0_can0 = (((v.w[0] | v.w[1] | v.w[2] | v.w[3]) & 0x5555555555555555ULL) != 0);
+        bool b0_can1 = (((v.w[0] | v.w[1] | v.w[2] | v.w[3]) & 0xAAAAAAAAAAAAAAAAULL) != 0);
+        if (strong) {
+            if (b0_can1 && !b0_can0) {
+                st->port_strobe = 1u;
+                st->port_bit[0] = 0u;
+                st->port_bit[1] = 0u;
+            } else if (b0_can0 && !b0_can1) {
+                if (st->port_strobe == 1u) {
+                    st->port_bit[0] = 0u;
+                    st->port_bit[1] = 0u;
+                } else if (st->port_strobe == 2u) {
+                    if (st->port_bit[0] != 0u) st->port_bit[0] = 255u;
+                    if (st->port_bit[1] != 0u) st->port_bit[1] = 255u;
+                }
+                st->port_strobe = 0u;
+            } else {
+                st->port_strobe = 2u;
+                st->port_bit[0] = 255u;
+                st->port_bit[1] = 255u;
+            }
+        } else {
+            st->port_strobe = 2u;
+            st->port_bit[0] = 255u;
+            st->port_bit[1] = 255u;
         }
         return;
     }
@@ -751,6 +1290,11 @@ static inline void abs_write_addr(AbsState *st, uint16_t addr, Val v,
             }
         }
     }
+}
+
+static inline void abs_write_addr(AbsState *st, uint16_t addr, Val v,
+                                  bool strong, StepDiag *diag) {
+    abs_write_addr_ex(st, addr, v, strong, 0, diag);
 }
 
 /* Stack push / pull */
@@ -817,6 +1361,26 @@ static inline void abs_nmi_entry(const AbsState *in, uint16_t idle_pc, AbsState 
     abs_push(out, pv, diag);
     abs_set_flag(out, FLAG_I, false, true);
     prov_clear(&out->prov);
+}
+
+static inline void abs_nmi_entry_ghost(const AbsState *in, uint16_t idle_pc,
+                                       uint8_t start_mode, uint16_t next_ghost,
+                                       AbsState *out, StepDiag *diag) {
+    abs_nmi_entry(in, idle_pc, out, diag);
+    out->port_strobe = 2u;
+    out->port_bit[0] = 255u;
+    out->port_bit[1] = 255u;
+    out->start_mode = start_mode;
+    out->ghost_tick = next_ghost;
+}
+
+static inline void abs_normalize_idle(AbsState *st) {
+    st->in_reset = 0;
+    st->port_strobe = 2u;
+    st->port_bit[0] = 255u;
+    st->port_bit[1] = 255u;
+    st->start_mode = 1u;
+    prov_clear(&st->prov);
 }
 
 static inline uint8_t rom_apply_transform(uint8_t b, int8_t shift, uint8_t mask) {
@@ -1006,6 +1570,18 @@ static inline bool abs_refine_branch(AbsState *st, const NromRom *rom, OpKind br
                 p->idx_guard_val = new_lhs;
             }
         }
+        if (p->izy_alias_reg == p->cmp_reg) {
+            if (p->izy_guard_zp == (int16_t)p->izy_alias_zp && p->izy_guard_y_live) {
+                p->izy_guard_val = val_meet(p->izy_guard_val, new_lhs);
+            } else {
+                p->izy_guard_zp = (int16_t)p->izy_alias_zp;
+                p->izy_guard_lo = p->izy_alias_lo;
+                p->izy_guard_hi = p->izy_alias_hi;
+                p->izy_guard_y_ram = p->izy_alias_y_ram;
+                p->izy_guard_y_live = true;
+                p->izy_guard_val = new_lhs;
+            }
+        }
         if (p->cmp_rhs_ram != -1) {
             for (int j = 0; j < 4; j++) {
                 uint64_t mr = rhs.w[j];
@@ -1089,7 +1665,7 @@ static inline bool abs_refine_branch(AbsState *st, const NromRom *rom, OpKind br
             abs_set_flag(st, FLAG_Z, (st->p_can0 & FLAG_Z) && z0, (st->p_can1 & FLAG_Z) && z1);
             abs_set_flag(st, FLAG_N, (st->p_can0 & FLAG_N) && n0, (st->p_can1 & FLAG_N) && n1);
         }
-        return true;
+        return abs_reduce_rel(st);
     }
 
     /* 2. Refinement from N/Z reflecting a register or concrete RAM byte */
@@ -1122,6 +1698,18 @@ static inline bool abs_refine_branch(AbsState *st, const NromRom *rom, OpKind br
                     p->idx_guard_base = p->idx_alias_base;
                     p->idx_guard_zp = p->idx_alias_zp;
                     p->idx_guard_val = *r;
+                }
+            }
+            if (p->izy_alias_reg == p->nz_reg) {
+                if (p->izy_guard_zp == (int16_t)p->izy_alias_zp && p->izy_guard_y_live) {
+                    p->izy_guard_val = val_meet(p->izy_guard_val, *r);
+                } else {
+                    p->izy_guard_zp = (int16_t)p->izy_alias_zp;
+                    p->izy_guard_lo = p->izy_alias_lo;
+                    p->izy_guard_hi = p->izy_alias_hi;
+                    p->izy_guard_y_ram = p->izy_alias_y_ram;
+                    p->izy_guard_y_live = true;
+                    p->izy_guard_val = *r;
                 }
             }
         }
@@ -1209,7 +1797,7 @@ static inline bool abs_refine_branch(AbsState *st, const NromRom *rom, OpKind br
         }
     }
 
-    return true;
+    return abs_reduce_rel(st);
 }
 
 typedef void (*StepEmitFn)(uint16_t next_pc, const AbsState *next_st, void *ctx);
@@ -1301,7 +1889,12 @@ static inline Val abs_mem_read(AbsState *st, const NromRom *rom, AddrMode mode,
                     Val v = abs_read_addr(st, rom, a, false, diag);
                     if (use_guard) v = val_meet(v, st->prov.idx_guard_val);
                     r = val_join(r, v);
-                    if (val_is_top(r) && !diag) return r;
+                    if (val_is_top(r) && !diag) {
+                        if (base <= 0x4017u && (uint32_t)base + 255u >= 0x4016u) {
+                            st->port_bit[0] = 255u; st->port_bit[1] = 255u;
+                        }
+                        return r;
+                    }
                 }
             }
             return r;
@@ -1344,10 +1937,10 @@ static inline Val abs_mem_read(AbsState *st, const NromRom *rom, AddrMode mode,
             bool has_ram_read = false;
             bool has_io_read = false;
             /* Collect unique 16-bit target pages to stay fast even when lo/hi/y are large */
-            uint8_t lo_count = (uint8_t)val_count(lo);
-            uint8_t hi_count = (uint8_t)val_count(hi);
-            uint8_t y_count  = (uint8_t)val_count(yv);
-            if ((uint32_t)lo_count * (uint32_t)hi_count * (uint32_t)y_count <= 4096u) {
+            uint32_t lo_count = (uint32_t)val_count(lo);
+            uint32_t hi_count = (uint32_t)val_count(hi);
+            uint32_t y_count  = (uint32_t)val_count(yv);
+            if (lo_count * hi_count * y_count <= 16u) {
                 for (int ih = 0; ih < 4; ih++) {
                     uint64_t mh = hi.w[ih];
                     while (mh) {
@@ -1375,18 +1968,20 @@ static inline Val abs_mem_read(AbsState *st, const NromRom *rom, AddrMode mode,
             }
             /* Exact split of (lo + y) into no-carry (l+y < 256) and carry (l+y >= 256) */
             Val sum_noc = val_bot(), sum_car = val_bot();
+            Val sm = (y_count <= lo_count) ? yv : lo;
+            Val bg = (y_count <= lo_count) ? lo : yv;
             for (int iy = 0; iy < 4; iy++) {
-                uint64_t my = yv.w[iy];
+                uint64_t my = sm.w[iy];
                 while (my) {
                     int by = __builtin_ctzll(my); my &= my - 1;
                     uint8_t y = (uint8_t)((iy << 6) | by);
                     if (y == 0) {
-                        sum_noc = val_join(sum_noc, lo);
+                        sum_noc = val_join(sum_noc, bg);
                     } else {
-                        Val lo_noc = val_meet(lo, val_range(0, (uint8_t)(255u - y)));
-                        Val lo_car = val_meet(lo, val_range((uint8_t)(256u - y), 255u));
-                        if (!val_is_bot(lo_noc)) sum_noc = val_join(sum_noc, val_rotl(lo_noc, y));
-                        if (!val_is_bot(lo_car)) sum_car = val_join(sum_car, val_rotl(lo_car, y));
+                        Val bg_noc = val_meet(bg, val_range(0, (uint8_t)(255u - y)));
+                        Val bg_car = val_meet(bg, val_range((uint8_t)(256u - y), 255u));
+                        if (!val_is_bot(bg_noc)) sum_noc = val_join(sum_noc, val_rotl(bg_noc, y));
+                        if (!val_is_bot(bg_car)) sum_car = val_join(sum_car, val_rotl(bg_car, y));
                     }
                 }
             }
@@ -1401,6 +1996,7 @@ static inline Val abs_mem_read(AbsState *st, const NromRom *rom, AddrMode mode,
                         uint8_t hp = (uint8_t)(h + c);
                         if (hp >= 0x20u && hp < 0x80u) {
                             has_io_read = true;
+                            if (hp == 0x40u) { st->port_bit[0] = 255u; st->port_bit[1] = 255u; }
                             if (diag) { diag->oracle_read = true; diag->oracle_addr = (uint16_t)((uint16_t)hp << 8); }
                             return val_top();
                         }
@@ -1441,6 +2037,7 @@ static inline Val abs_mem_read(AbsState *st, const NromRom *rom, AddrMode mode,
                             int bh = __builtin_ctzll(mh); mh &= mh - 1;
                             uint8_t h = (uint8_t)((ih << 6) | bh);
                             if (h >= 0x20u && h < 0x80u) {
+                                if (h == 0x40u) { st->port_bit[0] = 255u; st->port_bit[1] = 255u; }
                                 if (diag) { diag->oracle_read = true; diag->oracle_addr = (uint16_t)((uint16_t)h << 8); }
                                 return val_top();
                             }
@@ -1516,10 +2113,51 @@ static inline void abs_after_concrete_store(AbsState *st, uint16_t ram_addr, int
     }
 }
 
+static inline void abs_rel_weak_track(const AbsState *st, uint16_t addr,
+                                      bool touched_ctr[MAX_REL_BUDGET],
+                                      bool touched_reg[MAX_REL_BUDGET],
+                                      bool all_in_reg[MAX_REL_BUDGET]) {
+    if (st->rel_bud_n == 0) return;
+    if (addr >= 0x2000u) {
+        for (int i = 0; i < st->rel_bud_n; i++) all_in_reg[i] = false;
+        return;
+    }
+    uint16_t r = addr & 0x07FFu;
+    for (int i = 0; i < st->rel_bud_n; i++) {
+        if (r == st->rel_bud_ctr[i]) { touched_ctr[i] = true; all_in_reg[i] = false; }
+        if (r >= st->rel_bud_lo[i] && r <= st->rel_bud_hi[i]) touched_reg[i] = true;
+        else all_in_reg[i] = false;
+    }
+}
+
 /* Write to memory for STA/STX/STY */
 static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_t b2,
                                  Val v, int src_reg, StepDiag *diag) {
     Provenance before = st->prov;
+    bool touched_ctr[MAX_REL_BUDGET] = { false, false };
+    bool touched_reg[MAX_REL_BUDGET] = { false, false };
+    bool all_in_reg[MAX_REL_BUDGET]  = { true, true };
+    bool used_guard[MAX_REL_BUDGET]  = { false, false };
+    Val  old_ctr[MAX_REL_BUDGET];
+    bool did_weak = false;
+    for (int i = 0; i < st->rel_bud_n; i++) {
+        old_ctr[i] = st->ram[st->rel_bud_ctr[i]];
+        Val wmask = abs_rel_watch_mask(st->rel_bud_w1[i], st->rel_bud_w2[i]);
+        if (mode == AM_IZY && before.izy_guard_zp == (int16_t)b1 &&
+            before.izy_guard_y_live && !val_is_bot(before.izy_guard_val) &&
+            val_subset(before.izy_guard_val, wmask) &&
+            before.izy_guard_lo >= st->rel_bud_lo[i] &&
+            before.izy_guard_hi <= st->rel_bud_hi[i]) {
+            used_guard[i] = true;
+        } else if ((mode == AM_ZPX || mode == AM_ZPY || mode == AM_ABX || mode == AM_ABY) &&
+                   before.idx_guard_reg == ((mode == AM_ZPX || mode == AM_ABX) ? REG_X : REG_Y) &&
+                   before.idx_guard_zp == (mode == AM_ZPX || mode == AM_ZPY) &&
+                   before.idx_guard_base == ((mode == AM_ZPX || mode == AM_ZPY) ? b1 : (uint16_t)(b1 | ((uint16_t)b2 << 8))) &&
+                   !val_is_bot(before.idx_guard_val) &&
+                   val_subset(before.idx_guard_val, wmask)) {
+            used_guard[i] = true;
+        }
+    }
     switch (mode) {
         case AM_ZP:
             check_stack_write(st, b1, diag);
@@ -1541,12 +2179,14 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                 abs_write_addr(st, a, v, true, diag);
                 abs_after_concrete_store(st, a, src_reg, &before);
             } else {
+                did_weak = true;
                 if (val_count(idx) == 256 && diag && !st->in_reset) diag->unbounded_write = true;
                 for (int i = 0; i < 4; i++) {
                     uint64_t m = idx.w[i];
                     while (m) {
                         int b = __builtin_ctzll(m); m &= m - 1;
                         uint8_t a = (uint8_t)(b1 + (uint8_t)((i << 6) | b));
+                        abs_rel_weak_track(st, a, touched_ctr, touched_reg, all_in_reg);
                         abs_write_addr(st, a, v, false, diag);
                     }
                 }
@@ -1563,12 +2203,14 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                 abs_write_addr(st, a, v, true, diag);
                 if (a < 0x2000u) abs_after_concrete_store(st, a, src_reg, &before);
             } else {
+                did_weak = true;
                 for (int i = 0; i < 4; i++) {
                     uint64_t m = idx.w[i];
                     while (m) {
                         int b = __builtin_ctzll(m); m &= m - 1;
                         uint16_t a = (uint16_t)(base + (uint8_t)((i << 6) | b));
                         check_stack_write(st, a, diag);
+                        abs_rel_weak_track(st, a, touched_ctr, touched_reg, all_in_reg);
                         abs_write_addr(st, a, v, false, diag);
                     }
                 }
@@ -1590,6 +2232,7 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                     }
                     break;
                 }
+                did_weak = true;
                 for (int pi = 0; pi < ps->count; pi++) {
                     uint16_t base = ps->addrs[pi];
                     for (int iy = 0; iy < 4; iy++) {
@@ -1598,6 +2241,7 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                             int by = __builtin_ctzll(my); my &= my - 1;
                             uint16_t a = (uint16_t)(base + (uint8_t)((iy << 6) | by));
                             check_stack_write(st, a, diag);
+                            abs_rel_weak_track(st, a, touched_ctr, touched_reg, all_in_reg);
                             abs_write_addr(st, a, v, false, diag);
                         }
                     }
@@ -1617,6 +2261,7 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                 }
                 break;
             }
+            did_weak = true;
             if (val_count(hi) > 4 && diag && !st->in_reset) {
                 diag->unbounded_write = true;
             }
@@ -1646,6 +2291,7 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                         Val slo = (c == 0) ? sum_noc : sum_car;
                         if (val_is_bot(slo)) continue;
                         uint8_t hp = (uint8_t)(h + c);
+                        if (hp == 0x40u) { st->port_strobe = 2u; st->port_bit[0] = 255u; st->port_bit[1] = 255u; }
                         if (hp >= 0x40u) continue;
                         for (int il = 0; il < 4; il++) {
                             uint64_t ml = slo.w[il];
@@ -1653,6 +2299,7 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                                 int bl = __builtin_ctzll(ml); ml &= ml - 1;
                                 uint16_t a = (uint16_t)(((uint16_t)hp << 8) | (uint8_t)((il << 6) | bl));
                                 check_stack_write(st, a, diag);
+                                abs_rel_weak_track(st, a, touched_ctr, touched_reg, all_in_reg);
                                 abs_write_addr(st, a, v, false, diag);
                             }
                         }
@@ -1680,12 +2327,14 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                             st->prov.reg_alias_off[src_reg] = 0;
                         }
                     } else {
+                        did_weak = true;
                         if (val_count(hi) > 4 && diag && !st->in_reset) diag->unbounded_write = true;
                         for (int ih = 0; ih < 4; ih++) {
                             uint64_t mh = hi.w[ih];
                             while (mh) {
                                 int bh = __builtin_ctzll(mh); mh &= mh - 1;
                                 uint8_t h = (uint8_t)((ih << 6) | bh);
+                                if (h == 0x40u) { st->port_strobe = 2u; st->port_bit[0] = 255u; st->port_bit[1] = 255u; }
                                 if (h >= 0x40u) continue;
                                 for (int il = 0; il < 4; il++) {
                                     uint64_t ml = lo.w[il];
@@ -1693,6 +2342,7 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
                                         int bl = __builtin_ctzll(ml); ml &= ml - 1;
                                         uint16_t a = (uint16_t)(((uint16_t)h << 8) | (uint8_t)((il << 6) | bl));
                                         check_stack_write(st, a, diag);
+                                        abs_rel_weak_track(st, a, touched_ctr, touched_reg, all_in_reg);
                                         abs_write_addr(st, a, v, false, diag);
                                     }
                                 }
@@ -1705,6 +2355,9 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
         }
         default:
             break;
+    }
+    if (did_weak && st->rel_bud_n > 0) {
+        abs_rel_budget_after_weak(st, touched_ctr, touched_reg, all_in_reg, used_guard, v, old_ctr);
     }
 }
 
@@ -1916,10 +2569,13 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
             Provenance saved_rom = st.prov;
             Val opv = abs_mem_read(&st, rom, inf.mode, b1, b2, diag, &cram,
                                    &is_idx, &ireg, &ibase, &izp);
+            bool restore_izy = (reg == REG_Y && cram != -1 &&
+                                st.prov.izy_guard_zp >= 0 && cram == st.prov.izy_guard_y_ram);
             *abs_reg_ptr(&st, reg) = opv;
             abs_set_nz(&st, opv);
             prov_kill_reg(&st.prov, reg);
             prov_kill_flags_nz(&st.prov);
+            if (restore_izy) st.prov.izy_guard_y_live = true;
             st.prov.reg_alias[reg] = cram;
             st.prov.reg_alias_off[reg] = 0;
             st.prov.nz_reg = (int8_t)reg;
@@ -1929,6 +2585,17 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                 st.prov.idx_alias_reg = ireg;
                 st.prov.idx_alias_base = ibase;
                 st.prov.idx_alias_zp = izp;
+            }
+            if (inf.mode == AM_IZY && reg != REG_Y && st.rel_bud_n > 0) {
+                uint16_t ilo = 0, ihi = 0;
+                if (abs_izy_ram_bounds(&st, b1, &ilo, &ihi)) {
+                    st.prov.izy_alias_reg = (int8_t)reg;
+                    st.prov.izy_alias_zp = b1;
+                    st.prov.izy_alias_lo = ilo;
+                    st.prov.izy_alias_hi = ihi;
+                    st.prov.izy_alias_y_ram = (st.prov.reg_alias_off[REG_Y] == 0)
+                                              ? st.prov.reg_alias[REG_Y] : -1;
+                }
             }
             /* Track indexed ROM reads for backward index refinement */
             if (inf.mode == AM_IZY && reg != REG_Y) {
@@ -2030,8 +2697,9 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                     uint16_t a = is_zp ? (uint8_t)(base + xc) : (uint16_t)(base + xc);
                     Val oldv = abs_read_addr(&st, rom, a, true, diag);
                     Val newv = abs_rmw_val(inf.op, oldv, cin0, cin1, &c0, &c1, &sets_c);
+                    int rdelta = (inf.op == OP_INC) ? 1 : ((inf.op == OP_DEC) ? -1 : 0);
                     check_stack_write(&st, a, diag);
-                    abs_write_addr(&st, a, newv, true, diag);
+                    abs_write_addr_ex(&st, a, newv, true, rdelta, diag);
                     if (sets_c) abs_set_flag(&st, FLAG_C, c0, c1);
                     abs_set_nz(&st, newv);
                     prov_kill_flags_nz(&st.prov);
@@ -2043,6 +2711,17 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                                       st.prov.idx_guard_zp == is_zp &&
                                       st.prov.idx_guard_base == base);
                     Val guard = st.prov.idx_guard_val;
+                    bool touched_ctr[MAX_REL_BUDGET] = { false, false };
+                    bool touched_reg[MAX_REL_BUDGET] = { false, false };
+                    bool all_in_reg[MAX_REL_BUDGET]  = { true, true };
+                    bool used_g[MAX_REL_BUDGET]      = { false, false };
+                    Val  old_ctr[MAX_REL_BUDGET];
+                    for (int bi = 0; bi < st.rel_bud_n; bi++) {
+                        old_ctr[bi] = st.ram[st.rel_bud_ctr[bi]];
+                        Val wmask = abs_rel_watch_mask(st.rel_bud_w1[bi], st.rel_bud_w2[bi]);
+                        if (use_guard && !val_is_bot(guard) && val_subset(guard, wmask))
+                            used_g[bi] = true;
+                    }
                     bool acc_c0 = false, acc_c1 = false;
                     Val acc_res = val_bot();
                     for (int i = 0; i < 4; i++) {
@@ -2059,10 +2738,14 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                             if (sets_c) { acc_c0 |= lc0; acc_c1 |= lc1; }
                             acc_res = val_join(acc_res, newv);
                             check_stack_write(&st, a, diag);
+                            abs_rel_weak_track(&st, a, touched_ctr, touched_reg, all_in_reg);
                             abs_write_addr(&st, a, newv, false, diag);
                         }
                     }
                     if (val_is_bot(acc_res)) return; /* infeasible under guard */
+                    if (st.rel_bud_n > 0) {
+                        abs_rel_budget_after_weak(&st, touched_ctr, touched_reg, all_in_reg, used_g, acc_res, old_ctr);
+                    }
                     if (sets_c) abs_set_flag(&st, FLAG_C, acc_c0, acc_c1);
                     abs_set_nz(&st, acc_res);
                     prov_kill_flags_nz(&st.prov);

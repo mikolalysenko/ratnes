@@ -4,6 +4,8 @@
  * Pad bit order: RLDUTSBA -> 0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01.
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "io.h"
 #include "lifted.h"
 
@@ -11,7 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef GAP_NO_ZLIB
 #include <zlib.h>
+#else
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int parse_pad_token(const char *s, size_t len, uint8_t *out) {
     if (len < 8) return -1;
@@ -105,17 +113,18 @@ void gap_pad_free(GapPadMovie *m) {
 
 int gap_ramtrace_load(const char *path, uint8_t **data_out, size_t *frames_out,
                       char *err, size_t errlen) {
-    gzFile gz = gzopen(path, "rb");
-    if (!gz) {
-        if (err) snprintf(err, errlen, "cannot open trace '%s'", path);
-        return -1;
-    }
     size_t cap = 16 * 1024 * 1024;
     size_t len = 0;
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
-        gzclose(gz);
         if (err) snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+#ifndef GAP_NO_ZLIB
+    gzFile gz = gzopen(path, "rb");
+    if (!gz) {
+        free(buf);
+        if (err) snprintf(err, errlen, "cannot open trace '%s'", path);
         return -1;
     }
     for (;;) {
@@ -143,6 +152,62 @@ int gap_ramtrace_load(const char *path, uint8_t **data_out, size_t *frames_out,
         len += (size_t)n;
     }
     gzclose(gz);
+#else
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        free(buf);
+        if (err) snprintf(err, errlen, "pipe failed");
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        free(buf);
+        if (err) snprintf(err, errlen, "fork failed");
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        execlp("gzip", "gzip", "-dc", path, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    for (;;) {
+        if (len + 65536 > cap) {
+            cap *= 2;
+            uint8_t *nb = (uint8_t *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                close(pfd[0]);
+                waitpid(pid, NULL, 0);
+                if (err) snprintf(err, errlen, "out of memory");
+                return -1;
+            }
+            buf = nb;
+        }
+        ssize_t n = read(pfd[0], buf + len, cap - len);
+        if (n < 0) {
+            free(buf);
+            close(pfd[0]);
+            waitpid(pid, NULL, 0);
+            if (err) snprintf(err, errlen, "read error");
+            return -1;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    close(pfd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        free(buf);
+        if (err) snprintf(err, errlen, "gzip -dc failed on '%s'", path);
+        return -1;
+    }
+#endif
     if (len % GAP_RAM_SIZE != 0) {
         if (err) snprintf(err, errlen, "trace length %zu not multiple of %d", len, GAP_RAM_SIZE);
         free(buf);

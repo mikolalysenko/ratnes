@@ -15,6 +15,7 @@
 
 #include "io.h"
 #include "lifted.h"
+#include "phi_check.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -1510,7 +1511,7 @@ static int cmd_input_diff(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: lift-gap <verify|decisions|input-diff|writes|windows|attack|title-sweep> ...\n");
+        fprintf(stderr, "usage: lift-gap <verify|decisions|input-diff|writes|windows|attack|title-sweep|phi-eval|phi-check> ...\n");
         return 2;
     }
     if (strcmp(argv[1], "verify") == 0) return cmd_verify(argc - 2, argv + 2);
@@ -1520,6 +1521,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "windows") == 0) return cmd_windows(argc - 2, argv + 2);
     if (strcmp(argv[1], "attack") == 0) return cmd_attack(argc - 2, argv + 2);
     if (strcmp(argv[1], "title-sweep") == 0) return cmd_title_sweep(argc - 2, argv + 2);
+    if (strcmp(argv[1], "phi-eval") == 0) return cmd_phi_eval(argc - 2, argv + 2);
+    if (strcmp(argv[1], "phi-check") == 0) return cmd_phi_check(argc - 2, argv + 2);
     fprintf(stderr, "unknown subcommand '%s'\n", argv[1]);
     return 2;
 }
