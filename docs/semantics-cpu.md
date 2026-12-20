@@ -241,3 +241,65 @@ All official operations (`norm_p`, `set_flag`, `set_nz`, `ADC`, `SBC`, `ORA`, `A
      contract rather than only the model-level `specs/Interrupts.antt` + `proofs/InterruptProofs.antt`.
   3. Unofficial opcodes (105 opcode bytes; Super Mario Bros. executes 110 official opcodes and no
      unofficial one).
+
+## Savestate codec (`crates/cpu/src/state.rt`, GitHub issue #11)
+
+All **13 / 13** functions in [`crates/cpu/src/state.rt`](../crates/cpu/src/state.rt) are
+specified against [`crates/cpu/specs/StateCodec.antt`](../crates/cpu/specs/StateCodec.antt)
+(with the reusable primitive layer copied verbatim from `crates/apu` into
+[`crates/cpu/specs/Codec.antt`](../crates/cpu/specs/Codec.antt) and
+[`crates/cpu/proofs/Codec.antt`](../crates/cpu/proofs/Codec.antt)) and proved in
+[`crates/cpu/proofs/StateCodec.antt`](../crates/cpu/proofs/StateCodec.antt) and
+[`crates/cpu/proofs/Lib.antt`](../crates/cpu/proofs/Lib.antt), with zero axioms, zero
+`#[partial]`, no `BUILD.bazel` changes, and no runtime behaviour changes.
+
+### What `key` leaves out
+
+`encode_key` is identical to `encode_cpu`: **`key` omits zero fields.** Every register and
+latch in `Cpu` feeds back into future execution, including `ane_const` and `lxa_const`
+(read by unofficial opcodes `$8B` and `$AB`; see [savestate-format.md](savestate-format.md)).
+
+### Validity invariants vs. loader checks
+
+| Check in `state::load` | Type invariant / contract status |
+|---|---|
+| `mode ≤ 34`, `op ≤ 75`, `step ≤ 7` | Already enforced as `ghost` invariants on private `Seq` (`valid_mode`, `valid_op`, `valid_step`), preserved unconditionally across every `Cpu` method. |
+| `pc < 2 ^ 16` | Guaranteed unconditionally by `pc: u16` (`known.ranges.cpu-pc`). |
+| `(p & 0x30) == 0x20` | **Blocked as a `pub ghost` field on `Cpu`**: `tools/cpucheck/src/main.rt:214` writes `cpu.p = norm_p(case.init_p)` directly with its own uncontracted `norm_p`, so adding `pub ghost valid_p` on `Cpu` fails `//tools/cpucheck:cpucheck`'s theorem check (outside the files owned by this pass). Inside `crates/cpu`, `Cpu::power_on`, `ops::norm_p`, `ops::set_flag`, and `state::load` all establish/preserve `(p & 0x30) == 0x20`, and `modes::rti_clock` / `modes::pull_clock` assign `norm_p(data)`. |
+| Cross-field phase coherence | `load` validates per-field bounds only (matching [savestate-format.md](savestate-format.md)). Unreachable combinations such as `Phase::Exec` with `mode == MODE_BRK`/`MODE_JAM`, `Phase::Fetch` with `step != 0`, `Phase::Exec` with `step == 0`, `Phase::Interrupt` with `step == 7`, or `Phase::Jammed` with `step ∈ {0, 6, 7}` pass `load`, but cannot panic because `crates/cpu` is `#![total]`. They were left as documented rather than tightening `load`. |
+
+### Theorems proved
+
+1. **Method contracts in [`crates/cpu/src/state.rt`](../crates/cpu/src/state.rt)** (13 / 13 functions):
+   - All private `put_*`, `get_*`, `encode_*`, `decode_*` helpers carry `ensures codec` clauses
+     (`decode_step` for stateful readers).
+   - `save(cpu, out)` (no `requires`, so `crates/nes/src/state.rt` needs no change):
+     - `ensures codec`: `out.new ≡ out.old ++ specs.encode_cpu cpu.now`
+     - `ensures roundtrip`: `bit_and cpu.now.p 0x30 ≡ 0x20 → specs.decode_cpu (specs.encode_cpu cpu.now) ≡ Ok (cpu.now, [])`
+   - `key(cpu, out)` (no `requires`):
+     - `ensures codec`: `out.new ≡ out.old ++ specs.encode_key cpu.now`
+     - `ensures key_injective`: `(other : types.Cpu) → bit_and cpu.now.p 0x30 ≡ 0x20 → specs.CpuValid other → specs.encode_key cpu.now ≡ specs.encode_key other → cpu.now ≡ other`
+   - `load(data)` (no `requires`):
+     ```antt
+     elim result [
+       Ok pair ↦
+         (pair.1 ≤ length «data».now)
+         × (specs.decode_cpu «data».now ≡ Ok (pair.0, drop pair.1 «data».now))
+         × specs.CpuValid pair.0
+     | Err e ↦ specs.decode_cpu «data».now ≡ Err e
+     ]
+     ```
+2. **Pure AnTT theorems in [`crates/cpu/proofs/StateCodec.antt`](../crates/cpu/proofs/StateCodec.antt)**:
+   - `decode-encode-phase`, `bind-encode-phase`, `decode-encode-int-kind`, `bind-encode-int-kind`
+   - `decode-encode-cpu : (c : Cpu) (rest : List ℕ) → CpuValid c → decode_cpu (encode_cpu c ++ rest) ≡ Ok (c, rest)`
+   - `decode-encode-cpu-exact : (c : Cpu) → CpuValid c → decode_cpu (encode_cpu c) ≡ Ok (c, [])`
+   - `key-injective : (a b : Cpu) → CpuValid a → CpuValid b → encode_key a ≡ encode_key b → a ≡ b`
+3. **Loader totality on arbitrary bytes**: `state::load` is `#[total]` with no `requires`,
+   so for any `data: &[u8]` it returns either `Err e` matching `decode_cpu` or `Ok (cpu, pos)`
+   with `pos ≤ length data` and `CpuValid cpu` (including `(cpu.p & 0x30) == 0x20`, `Seq`'s
+   three `ghost` invariants, and `pc < 2 ^ 16`).
+
+### Verification
+
+- `RATNES_PROVE_LINES=3000 tools/prove.sh codec-cpu`:
+  `proved: every goal of proof/codec-cpu at bac66fad948ed60ac3efb0925c86eee9a7ae023b`

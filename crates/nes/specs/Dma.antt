@@ -44,7 +44,8 @@ dma_power_on = record {
   dmc_wait_get = false;
   dmc_enable_delay = 0;
   dmc_disable_delay = 0;
-  dmc_reload_after_load = false;
+  dmc_after_load = 0;
+  unexpected_dmc_reload = true;
   prev_read = None;
 }
 
@@ -57,7 +58,7 @@ dma_reset d = record d {
   dmc_delay = 0;
   dmc_enable_delay = 0;
   dmc_disable_delay = 0;
-  dmc_reload_after_load = false;
+  dmc_after_load = 0;
   prev_read = None;
 }
 
@@ -102,21 +103,28 @@ dma_start_dmc_abort d =
     })
     d
 
-abbrev pub dma_note_reload_during_load : Dma → Dma
-dma_note_reload_during_load d =
-  cond (dmc_phase_eq d.dmc_phase DmcPhase.Dummy && d.dmc_wait_get)
-    (record d { dmc_reload_after_load = true })
+abbrev pub dma_note_dmc_output_empty : Dma → Bool → Bool → Dma
+dma_note_dmc_output_empty d odd_cycle dmc_active =
+  cond (not (dmc_phase_eq d.dmc_phase DmcPhase.Idle) || odd_cycle)
     d
+    (cond (eqb d.dmc_after_load 3 && d.unexpected_dmc_reload)
+      (record d {
+        dmc_phase = DmcPhase.Halt;
+        dmc_delay = 0;
+        dmc_wait_get = false;
+      })
+      (cond (eqb d.dmc_after_load 1 && not dmc_active)
+        (record d {
+          dmc_phase = DmcPhase.Abort;
+          dmc_delay = 0;
+          dmc_wait_get = false;
+        })
+        d))
 
-abbrev pub dma_finish_dmc_read : Dma → Bool → Dma
-dma_finish_dmc_read d dmc_active =
-  cond d.dmc_reload_after_load
-    (record d {
-      dmc_reload_after_load = false;
-      dmc_phase = cond dmc_active DmcPhase.Halt DmcPhase.Abort;
-      dmc_delay = 0;
-      dmc_wait_get = false;
-    })
+abbrev pub dma_finish_dmc_read : Dma → Dma
+dma_finish_dmc_read d =
+  cond d.dmc_wait_get
+    (record d { dmc_after_load = 3 })
     d
 
 abbrev pub dma_start_dmc_reload : Dma → ℕ → Dma
@@ -137,23 +145,18 @@ dma_start_dmc_reload d addr =
       }))
     d
 
-abbrev pub dma_cancel_dmc : Dma → Dma
-dma_cancel_dmc d =
-  cond (dmc_phase_eq d.dmc_phase DmcPhase.Delay
-        || dmc_phase_eq d.dmc_phase DmcPhase.Halt
-        || dmc_phase_eq d.dmc_phase DmcPhase.HaltNow)
-    (record d { dmc_phase = DmcPhase.Idle; dmc_delay = 0 })
-    d
-
 abbrev pub dma_finish_oam_read : Dma → ℕ → Dma
 dma_finish_oam_read d byte =
   record d { oam_latch = byte; oam_have_byte = true }
 
 abbrev pub dma_advance_dmc_trigger : Dma → Bool → Dma
 dma_advance_dmc_trigger d is_get =
-  let d1 = cond (ltb 0 d.dmc_enable_delay)
-    (record d { dmc_enable_delay = (d.dmc_enable_delay + 255) % 256 })
+  let d0 = cond (ltb 0 d.dmc_after_load)
+    (record d { dmc_after_load = (d.dmc_after_load + 255) % 256 })
     d in
+  let d1 = cond (ltb 0 d0.dmc_enable_delay)
+    (record d0 { dmc_enable_delay = (d0.dmc_enable_delay + 255) % 256 })
+    d0 in
   let d2 = cond (ltb 0 d1.dmc_disable_delay)
     (let dd = (d1.dmc_disable_delay + 255) % 256 in
      cond (eqb dd 0 && dmc_phase_eq d1.dmc_phase DmcPhase.Delay)
@@ -207,7 +210,11 @@ dma_step d cpu_write odd_cycle =
     (let d2 = record d1 { dmc_phase = DmcPhase.Idle } in
      cond d2.oam_active
        (dma_step_oam d2 is_get)
-       (d2, cond cpu_write BusOwner.Cpu BusOwner.HaltRepeat))
+       (cond cpu_write
+         (d2, BusOwner.Cpu)
+         (cond d2.oam_pending
+           (record d2 { oam_active = true; oam_have_byte = false }, BusOwner.HaltRepeat)
+           (d2, BusOwner.HaltRepeat))))
     (let already_halted = d1.oam_active
        || dmc_phase_eq d1.dmc_phase DmcPhase.Dummy
        || dmc_phase_eq d1.dmc_phase DmcPhase.Read in
