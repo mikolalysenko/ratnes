@@ -39,7 +39,9 @@ git add -A
 git fetch -q origin main
 base=origin/main
 
-bad=$(git diff --cached --numstat "$base" | awk '$1 == "-" { print $3 }')
+# Only what the tree adds or changes: a branch that is behind origin/main sees
+# main's newer binary files as deletions, which publish nothing.
+bad=$(git diff --cached --numstat --diff-filter=AM "$base" | awk '$1 == "-" { print $3 }')
 [[ -z $bad ]] || { echo "prove.sh: refusing to publish binary files:" >&2; echo "$bad" >&2; exit 2; }
 bad=$(git diff --cached --name-only --diff-filter=AM "$base" | grep -E -i '\.(nes|fds|unf|unif|zip|7z|fm2|sav|bin)$' || true)
 [[ -z $bad ]] || { echo "prove.sh: refusing to publish these files:" >&2; echo "$bad" >&2; exit 2; }
