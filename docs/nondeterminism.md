@@ -20,7 +20,7 @@ Parameters of single chips sit beside the chip's other state and are set by its 
 | `Ppu::power_on_oam`, `Ppu::power_on_palette` | Sprite and palette memory at power-on | All zero |
 | `Ppu::latch_decay_dots` | How long an undriven bit of the PPU's I/O latch holds its value | About 600 ms (UNPINNED) |
 | `Ppu::warmup_enabled` | Whether the PPU ignores some register writes until the end of its first frame, which depends on the chip revision | Yes |
-| MMC3's revision (`crates/cart/src/board/mmc3.rt`) | Whether the IRQ counter fires when it is reloaded with zero | The later Sharp behaviour |
+| `Mmc3::revision` (`crates/cart/src/board/mmc3.rt`) | Which MMC3-family chip is on the board: Sharp MMC3B/C (`sharp-b`, IRQ on every reload to 0), Sharp MMC3A / NEC MMC3 (`alt`, IRQ only on non-zero → 0 or `$C001` reload), or Nintendo MMC6 (`mmc6`, 1 KiB internal RAM protection + Sharp IRQ). Chosen from the NES 2.0 submapper (1 = `mmc6`, 4 = `alt`, otherwise `sharp-b`) when declared, or via `ratnes run --board-revision NAME` (`sharp-b`, `alt`, `mmc6`). Note: `.rnm` movie headers do not yet carry this field. | `sharp-b` (the later Sharp behaviour) |
 
 To add one: add the field with a default that matches the commonest console, add a row here with a
 link to the evidence, and never read host state (time, randomness, the environment) to fill it.
