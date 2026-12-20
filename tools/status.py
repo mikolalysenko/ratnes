@@ -22,17 +22,15 @@ Counting rules (matching tests/test_rules.py and README.md commit c9f2d4c):
 - Expectation verdicts (`tests/expected/{blargg,onscreen,pictures,accuracycoin}.txt`):
   first whitespace-separated token in column 2 (`pass`, `fail`, `unsupported`,
   `unreadable`). Judged = `pass + fail`.
-- TASVideos NESAccuracyTests (156 rows): `docs/comparison.md` does NOT include
-  the full 156-row detail table (neither at HEAD nor in git history). It names
-  the 6 current non-pass rows, 2 former non-pass rows that now pass, and 9
-  unmatched rows, and gives the detail-table category totals:
+- TASVideos NESAccuracyTests (156 rows): fetched verbatim from
+  https://tasvideos.org/EmulatorResources/NESAccuracyTests (page last edited
+  2026-09-15 16:13:49 UTC by carmiker; fetched 2026-12-20). All 156 rows live
+  in `TASVIDEOS_ROWS` as `(category, row_name, targets, unmatched_reason)`,
+  where `targets` is a tuple of `(expected_file, rom_path)` pairs or `None`.
+  Rule for multi-ROM rows: a row counts as `pass` only if every listed ROM
+  passes (otherwise `fail` if any fails, `unsupported` if any is unsupported,
+  or `unmatched` if any is missing/unreadable). Detail-table category sizes:
   APU (40), CPU (50), Mapper (13), PPU/graphics (47), Misc (3), Demos (3).
-  All 13 Mapper rows are explicitly enumerated below and checked live. For the
-  other five categories, the explicitly named rows are checked live against
-  `tests/expected/` and the remaining unnamed passing rows use the baseline
-  counts implied by `docs/comparison.md` (marked in `TASVIDEOS_UNNAMED_PASS`).
-  See the comment on `TASVIDEOS_ROWS` for the two unmatched rows whose Misc vs
-  PPU placement is not stated in `docs/comparison.md`.
 """
 
 import os
@@ -69,60 +67,194 @@ PROPERTY_SUITE_GROUPS = {
     "pal_apu": ("pal_apu_tests",),
 }
 
-# TASVideos NESAccuracyTests detail-table categories (total = 156).
+# TASVideos NESAccuracyTests detail-table categories and sizes (total = 156).
 TASVIDEOS_CATEGORIES = ("apu", "cpu", "mapper", "ppu", "misc", "demo")
-
-# Explicitly named rows from docs/comparison.md (plus the 9 remaining Mapper
-# rows so all 13 Mapper rows are tracked live against tests/expected/).
-# Each entry: (row_name, category, expected_file_or_None, rom_path_or_None, unmatched_reason)
-TASVIDEOS_ROWS = [
-    # APU (40 total: 1 named live + 5 unmatched + 34 unnamed baseline pass)
-    ("dmc_dma_during_read4/double_2007_read", "apu", "onscreen.txt", "dmc_dma_during_read4/double_2007_read.nes", None),
-    ("dmc_tests/buffer_retained", "apu", None, None, "audio waveform capture test (no automated verdict)"),
-    ("dmc_tests/latency", "apu", None, None, "audio waveform capture test (no automated verdict)"),
-    ("dmc_tests/status_irq", "apu", None, None, "audio waveform capture test (no automated verdict)"),
-    ("dmc_tests/status", "apu", None, None, "audio waveform capture test (no automated verdict)"),
-    ("volume_tests/volumes", "apu", None, None, "interactive channel-balance test (no automated verdict)"),
-    # Mapper (13 total: all 13 tracked live, 0 unnamed)
-    ("exram/mmc5exram", "mapper", "blargg.txt", "exram/mmc5exram.nes", None),
-    ("mmc3_irq_tests/1.Clocking", "mapper", "onscreen.txt", "mmc3_irq_tests/1.Clocking.nes", None),
-    ("mmc3_irq_tests/2.Details", "mapper", "onscreen.txt", "mmc3_irq_tests/2.Details.nes", None),
-    ("mmc3_irq_tests/3.A12_clocking", "mapper", "onscreen.txt", "mmc3_irq_tests/3.A12_clocking.nes", None),
-    ("mmc3_irq_tests/4.Scanline_timing", "mapper", "onscreen.txt", "mmc3_irq_tests/4.Scanline_timing.nes", None),
-    ("mmc3_irq_tests/5.MMC3_rev_A", "mapper", "onscreen.txt", "mmc3_irq_tests/5.MMC3_rev_A.nes", None),
-    ("mmc3_irq_tests/6.MMC3_rev_B", "mapper", "onscreen.txt", "mmc3_irq_tests/6.MMC3_rev_B.nes", None),
-    ("mmc3_test/1-clocking", "mapper", "blargg.txt", "mmc3_test/1-clocking.nes", None),
-    ("mmc3_test/2-details", "mapper", "blargg.txt", "mmc3_test/2-details.nes", None),
-    ("mmc3_test/3-A12_clocking", "mapper", "blargg.txt", "mmc3_test/3-A12_clocking.nes", None),
-    ("mmc3_test/4-scanline_timing", "mapper", "blargg.txt", "mmc3_test/4-scanline_timing.nes", None),
-    ("mmc3_test/5-MMC3", "mapper", "blargg.txt", "mmc3_test/5-MMC3.nes", None),
-    ("mmc3_test/6-MMC6", "mapper", "blargg.txt", "mmc3_test/6-MMC6.nes", None),
-    # PPU/graphics (47 detail total: 2 named live + 3 unmatched + 42 unnamed baseline pass)
-    ("blargg_ppu_tests_2005.09.15b/power_up_palette", "ppu", "onscreen.txt", "blargg_ppu_tests_2005.09.15b/power_up_palette.nes", None),
-    ("scanline/scanline", "ppu", "pictures.txt", "scanline/scanline.nes", None),
-    ("scrolltest/scroll", "ppu", None, None, "interactive MMC1 split-screen scroll demo"),
-    ("full_nes_palette", "ppu", None, None, "not matched (ratnes passes full_palette/full_palette.nes)"),
-    # NOTE: docs/comparison.md does not state which of tvpassfail/tv and
-    # PaddleTest3/PaddleTest sits in PPU (47) vs Misc (3); tvpassfail/tv is
-    # placed in PPU and PaddleTest3/PaddleTest in Misc by subject matter.
-    ("tvpassfail/tv", "ppu", None, None, "requires human eye / NTSC composite decoding"),
-    # Miscellaneous (3 detail total: 1 unmatched + 2 unnamed baseline pass)
-    ("PaddleTest3/PaddleTest", "misc", None, None, "requires Arkanoid Vaus paddle peripheral"),
-    # Demos (3 total: 1 named live + 2 unnamed baseline pass)
-    ("nmi_sync/demo_ntsc", "demo", "pictures.txt", "nmi_sync/demo_ntsc.nes", None),
-]
-
-# Unnamed passing rows implied by docs/comparison.md's summary row (pre-MMC3 fix:
-# apu=35, cpu=50, mapper=9, ppu=42, misc=2, demo=3) and detail-table totals
-# (apu=40, cpu=50, mapper=13, ppu=47, misc=3, demo=3).
-TASVIDEOS_UNNAMED_PASS = {
-    "apu": 34,
-    "cpu": 50,
-    "mapper": 0,
-    "ppu": 42,
-    "misc": 2,
-    "demo": 2,
+TASVIDEOS_CATEGORY_LABELS = {
+    "apu": "APU tests",
+    "cpu": "CPU tests",
+    "mapper": "Mapper-specific tests",
+    "ppu": "PPU/graphics tests",
+    "misc": "Miscellaneous tests",
+    "demo": "Demos that require accuracy",
 }
+TASVIDEOS_CATEGORY_SIZES = {
+    "apu": 40,
+    "cpu": 50,
+    "mapper": 13,
+    "ppu": 47,
+    "misc": 3,
+    "demo": 3,
+}
+
+# All 156 rows from https://tasvideos.org/EmulatorResources/NESAccuracyTests
+# (detail table, page last edited 2026-09-15, fetched 2026-12-20).
+# Each entry: (category, row_name, targets_or_None, unmatched_reason)
+# where targets is a tuple of (expected_file, rom_path) pairs.
+# Rule: if a row maps to multiple ROMs, it passes only if every ROM passes.
+TASVIDEOS_ROWS = [
+    # APU tests
+    ('apu', 'apu_mixer/dmc', (('blargg.txt', 'apu_mixer/dmc.nes'),), None),
+    ('apu', 'apu_mixer/noise', (('blargg.txt', 'apu_mixer/noise.nes'),), None),
+    ('apu', 'apu_mixer/square', (('blargg.txt', 'apu_mixer/square.nes'),), None),
+    ('apu', 'apu_mixer/triangle', (('blargg.txt', 'apu_mixer/triangle.nes'),), None),
+    ('apu', 'apu_reset/4015_cleared', (('blargg.txt', 'apu_reset/4015_cleared.nes'),), None),
+    ('apu', 'apu_reset/4017_timing', (('blargg.txt', 'apu_reset/4017_timing.nes'),), None),
+    ('apu', 'apu_reset/4017_written', (('blargg.txt', 'apu_reset/4017_written.nes'),), None),
+    ('apu', 'apu_reset/irq_flag_cleared', (('blargg.txt', 'apu_reset/irq_flag_cleared.nes'),), None),
+    ('apu', 'apu_reset/len_ctrs_enabled', (('blargg.txt', 'apu_reset/len_ctrs_enabled.nes'),), None),
+    ('apu', 'apu_reset/works_immediately', (('blargg.txt', 'apu_reset/works_immediately.nes'),), None),
+    ('apu', 'apu_test/rom_singles/1-len_ctr', (('blargg.txt', 'apu_test/rom_singles/1-len_ctr.nes'),), None),
+    ('apu', 'apu_test/rom_singles/2-len_table', (('blargg.txt', 'apu_test/rom_singles/2-len_table.nes'),), None),
+    ('apu', 'apu_test/rom_singles/3-irq_flag', (('blargg.txt', 'apu_test/rom_singles/3-irq_flag.nes'),), None),
+    ('apu', 'apu_test/rom_singles/4-jitter', (('blargg.txt', 'apu_test/rom_singles/4-jitter.nes'),), None),
+    ('apu', 'apu_test/rom_singles/5-len_timing', (('blargg.txt', 'apu_test/rom_singles/5-len_timing.nes'),), None),
+    ('apu', 'apu_test/rom_singles/6-irq_flag_timing', (('blargg.txt', 'apu_test/rom_singles/6-irq_flag_timing.nes'),), None),
+    ('apu', 'apu_test/rom_singles/7-dmc_basics', (('blargg.txt', 'apu_test/rom_singles/7-dmc_basics.nes'),), None),
+    ('apu', 'apu_test/rom_singles/8-dmc_rates', (('blargg.txt', 'apu_test/rom_singles/8-dmc_rates.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/01.len_ctr', (('onscreen.txt', 'blargg_apu_2005.07.30/01.len_ctr.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/02.len_table', (('onscreen.txt', 'blargg_apu_2005.07.30/02.len_table.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/03.irq_flag', (('onscreen.txt', 'blargg_apu_2005.07.30/03.irq_flag.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/04.clock_jitter', (('onscreen.txt', 'blargg_apu_2005.07.30/04.clock_jitter.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/05.len_timing_mode0', (('onscreen.txt', 'blargg_apu_2005.07.30/05.len_timing_mode0.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/06.len_timing_mode1', (('onscreen.txt', 'blargg_apu_2005.07.30/06.len_timing_mode1.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/07.irq_flag_timing', (('onscreen.txt', 'blargg_apu_2005.07.30/07.irq_flag_timing.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/08.irq_timing', (('onscreen.txt', 'blargg_apu_2005.07.30/08.irq_timing.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/09.reset_timing', (('onscreen.txt', 'blargg_apu_2005.07.30/09.reset_timing.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/10.len_halt_timing', (('onscreen.txt', 'blargg_apu_2005.07.30/10.len_halt_timing.nes'),), None),
+    ('apu', 'blargg_apu_2005.07.30/11.len_reload_timing', (('onscreen.txt', 'blargg_apu_2005.07.30/11.len_reload_timing.nes'),), None),
+    ('apu', 'dmc_dma_during_read4/dma_2007_read', (('onscreen.txt', 'dmc_dma_during_read4/dma_2007_read.nes'),), None),
+    ('apu', 'dmc_dma_during_read4/dma_2007_write', (('onscreen.txt', 'dmc_dma_during_read4/dma_2007_write.nes'),), None),
+    ('apu', 'dmc_dma_during_read4/dma_4016_read', (('onscreen.txt', 'dmc_dma_during_read4/dma_4016_read.nes'),), None),
+    ('apu', 'dmc_dma_during_read4/double_2007_read', (('onscreen.txt', 'dmc_dma_during_read4/double_2007_read.nes'),), None),
+    ('apu', 'dmc_dma_during_read4/read_write_2007', (('onscreen.txt', 'dmc_dma_during_read4/read_write_2007.nes'),), None),
+    ('apu', 'dmc_tests/buffer_retained', None, 'audio waveform capture test (marker beep only, no automated verdict)'),
+    ('apu', 'dmc_tests/latency', None, 'audio waveform capture test (marker beep only, no automated verdict)'),
+    ('apu', 'dmc_tests/status_irq', None, 'audio waveform capture test (marker beep only, no automated verdict)'),
+    ('apu', 'dmc_tests/status', None, 'audio waveform capture test (marker beep only, no automated verdict)'),
+    ('apu', 'dpcmletterbox/dpcmletterbox', (('pictures.txt', 'dpcmletterbox/dpcmletterbox.nes'),), None),
+    ('apu', 'volume_tests/volumes', None, 'judged by ear/analyzer (interactive APU channel-balance tone sequence)'),
+    # CPU tests
+    ('cpu', 'blargg_nes_cpu_test5/cpu', (('onscreen.txt', 'blargg_nes_cpu_test5/cpu.nes'),), None),
+    ('cpu', 'blargg_nes_cpu_test5/official', (('onscreen.txt', 'blargg_nes_cpu_test5/official.nes'),), None),
+    ('cpu', 'branch_timing_tests/1.Branch_Basics', (('onscreen.txt', 'branch_timing_tests/1.Branch_Basics.nes'),), None),
+    ('cpu', 'branch_timing_tests/2.Backward_Branch', (('onscreen.txt', 'branch_timing_tests/2.Backward_Branch.nes'),), None),
+    ('cpu', 'branch_timing_tests/3.Forward_Branch', (('onscreen.txt', 'branch_timing_tests/3.Forward_Branch.nes'),), None),
+    ('cpu', 'cpu_dummy_reads/cpu_dummy_reads', (('onscreen.txt', 'cpu_dummy_reads/cpu_dummy_reads.nes'),), None),
+    ('cpu', 'cpu_dummy_writes/cpu_dummy_writes_oam', (('blargg.txt', 'cpu_dummy_writes/cpu_dummy_writes_oam.nes'),), None),
+    ('cpu', 'cpu_dummy_writes/cpu_dummy_writes_ppumem', (('blargg.txt', 'cpu_dummy_writes/cpu_dummy_writes_ppumem.nes'),), None),
+    ('cpu', 'cpu_exec_space/test_cpu_exec_space_apu', (('blargg.txt', 'cpu_exec_space/test_cpu_exec_space_apu.nes'),), None),
+    ('cpu', 'cpu_exec_space/test_cpu_exec_space_ppuio', (('blargg.txt', 'cpu_exec_space/test_cpu_exec_space_ppuio.nes'),), None),
+    ('cpu', 'cpu_interrupts_v2/cpu_interrupts', (('blargg.txt', 'cpu_interrupts_v2/cpu_interrupts.nes'),), None),
+    ('cpu', 'cpu_interrupts_v2/rom_singles/1-cli_latency', (('blargg.txt', 'cpu_interrupts_v2/rom_singles/1-cli_latency.nes'),), None),
+    ('cpu', 'cpu_interrupts_v2/rom_singles/2-nmi_and_brk', (('blargg.txt', 'cpu_interrupts_v2/rom_singles/2-nmi_and_brk.nes'),), None),
+    ('cpu', 'cpu_interrupts_v2/rom_singles/3-nmi_and_irq', (('blargg.txt', 'cpu_interrupts_v2/rom_singles/3-nmi_and_irq.nes'),), None),
+    ('cpu', 'cpu_interrupts_v2/rom_singles/4-irq_and_dma', (('blargg.txt', 'cpu_interrupts_v2/rom_singles/4-irq_and_dma.nes'),), None),
+    ('cpu', 'cpu_interrupts_v2/rom_singles/5-branch_delays_irq', (('blargg.txt', 'cpu_interrupts_v2/rom_singles/5-branch_delays_irq.nes'),), None),
+    ('cpu', 'cpu_reset/ram_after_reset', (('blargg.txt', 'cpu_reset/ram_after_reset.nes'),), None),
+    ('cpu', 'cpu_reset/registers', (('blargg.txt', 'cpu_reset/registers.nes'),), None),
+    ('cpu', 'cpu_timing_test6/cpu_timing_test', (('onscreen.txt', 'cpu_timing_test6/cpu_timing_test.nes'),), None),
+    ('cpu', 'instr_misc/instr_misc', (('blargg.txt', 'instr_misc/instr_misc.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/01-implied', (('blargg.txt', 'instr_test-v3/rom_singles/01-implied.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/02-immediate', (('blargg.txt', 'instr_test-v3/rom_singles/02-immediate.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/03-zero_page', (('blargg.txt', 'instr_test-v3/rom_singles/03-zero_page.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/04-zp_xy', (('blargg.txt', 'instr_test-v3/rom_singles/04-zp_xy.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/05-absolute', (('blargg.txt', 'instr_test-v3/rom_singles/05-absolute.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/06-abs_xy', (('blargg.txt', 'instr_test-v3/rom_singles/06-abs_xy.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/07-ind_x', (('blargg.txt', 'instr_test-v3/rom_singles/07-ind_x.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/08-ind_y', (('blargg.txt', 'instr_test-v3/rom_singles/08-ind_y.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/09-branches', (('blargg.txt', 'instr_test-v3/rom_singles/09-branches.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/10-stack', (('blargg.txt', 'instr_test-v3/rom_singles/10-stack.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/11-jmp_jsr', (('blargg.txt', 'instr_test-v3/rom_singles/11-jmp_jsr.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/12-rts', (('blargg.txt', 'instr_test-v3/rom_singles/12-rts.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/13-rti', (('blargg.txt', 'instr_test-v3/rom_singles/13-rti.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/14-brk', (('blargg.txt', 'instr_test-v3/rom_singles/14-brk.nes'),), None),
+    ('cpu', 'instr_test-v3/rom_singles/15-special', (('blargg.txt', 'instr_test-v3/rom_singles/15-special.nes'),), None),
+    ('cpu', 'instr_test-v3/all_instrs', (('blargg.txt', 'instr_test-v3/all_instrs.nes'),), None),
+    ('cpu', 'instr_test-v3/official_only', (('blargg.txt', 'instr_test-v3/official_only.nes'),), None),
+    ('cpu', 'instr_timing/instr_timing', (('blargg.txt', 'instr_timing/instr_timing.nes'),), None),
+    ('cpu', 'other/nestest', (('onscreen.txt', 'other/nestest.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/01-implied', (('blargg.txt', 'nes_instr_test/rom_singles/01-implied.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/02-immediate', (('blargg.txt', 'nes_instr_test/rom_singles/02-immediate.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/03-zero_page', (('blargg.txt', 'nes_instr_test/rom_singles/03-zero_page.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/04-zp_xy', (('blargg.txt', 'nes_instr_test/rom_singles/04-zp_xy.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/05-absolute', (('blargg.txt', 'nes_instr_test/rom_singles/05-absolute.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/06-abs_xy', (('blargg.txt', 'nes_instr_test/rom_singles/06-abs_xy.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/07-ind_x', (('blargg.txt', 'nes_instr_test/rom_singles/07-ind_x.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/08-ind_y', (('blargg.txt', 'nes_instr_test/rom_singles/08-ind_y.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/09-branches', (('blargg.txt', 'nes_instr_test/rom_singles/09-branches.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/10-stack', (('blargg.txt', 'nes_instr_test/rom_singles/10-stack.nes'),), None),
+    ('cpu', 'nes_instr_test/rom_singles/11-special', (('blargg.txt', 'nes_instr_test/rom_singles/11-special.nes'),), None),
+    # Mapper-specific tests
+    ('mapper', 'exram/mmc5exram', (('blargg.txt', 'exram/mmc5exram.nes'),), None),
+    ('mapper', 'mmc3_irq_tests/1.Clocking', (('onscreen.txt', 'mmc3_irq_tests/1.Clocking.nes'),), None),
+    ('mapper', 'mmc3_irq_tests/2.Details', (('onscreen.txt', 'mmc3_irq_tests/2.Details.nes'),), None),
+    ('mapper', 'mmc3_irq_tests/3.A12_clocking', (('onscreen.txt', 'mmc3_irq_tests/3.A12_clocking.nes'),), None),
+    ('mapper', 'mmc3_irq_tests/4.Scanline_timing', (('onscreen.txt', 'mmc3_irq_tests/4.Scanline_timing.nes'),), None),
+    ('mapper', 'mmc3_irq_tests/5.MMC3_rev_A', (('onscreen.txt', 'mmc3_irq_tests/5.MMC3_rev_A.nes'),), None),
+    ('mapper', 'mmc3_irq_tests/6.MMC3_rev_B', (('onscreen.txt', 'mmc3_irq_tests/6.MMC3_rev_B.nes'),), None),
+    ('mapper', 'mmc3_test/1-clocking', (('blargg.txt', 'mmc3_test/1-clocking.nes'),), None),
+    ('mapper', 'mmc3_test/2-details', (('blargg.txt', 'mmc3_test/2-details.nes'),), None),
+    ('mapper', 'mmc3_test/3-A12_clocking', (('blargg.txt', 'mmc3_test/3-A12_clocking.nes'),), None),
+    ('mapper', 'mmc3_test/4-scanline_timing', (('blargg.txt', 'mmc3_test/4-scanline_timing.nes'),), None),
+    ('mapper', 'mmc3_test/5-MMC3', (('blargg.txt', 'mmc3_test/5-MMC3.nes'),), None),
+    ('mapper', 'mmc3_test/6-MMC6', (('blargg.txt', 'mmc3_test/6-MMC6.nes'),), None),
+    # PPU/graphics tests
+    ('ppu', 'blargg_ppu_tests_2005.09.15b/palette_ram', (('onscreen.txt', 'blargg_ppu_tests_2005.09.15b/palette_ram.nes'),), None),
+    ('ppu', 'blargg_ppu_tests_2005.09.15b/power_up_palette', (('onscreen.txt', 'blargg_ppu_tests_2005.09.15b/power_up_palette.nes'),), None),
+    ('ppu', 'blargg_ppu_tests_2005.09.15b/sprite_ram', (('onscreen.txt', 'blargg_ppu_tests_2005.09.15b/sprite_ram.nes'),), None),
+    ('ppu', 'blargg_ppu_tests_2005.09.15b/vbl_clear_time', (('onscreen.txt', 'blargg_ppu_tests_2005.09.15b/vbl_clear_time.nes'),), None),
+    ('ppu', 'blargg_ppu_tests_2005.09.15b/vram_access', (('onscreen.txt', 'blargg_ppu_tests_2005.09.15b/vram_access.nes'),), None),
+    ('ppu', 'nmi_sync/demo_ntsc', (('pictures.txt', 'nmi_sync/demo_ntsc.nes'),), None),
+    ('ppu', 'oam_read/oam_read', (('blargg.txt', 'oam_read/oam_read.nes'),), None),
+    ('ppu', 'oam_stress/oam_stress', (('blargg.txt', 'oam_stress/oam_stress.nes'),), None),
+    ('ppu', 'ppu_open_bus/ppu_open_bus', (('blargg.txt', 'ppu_open_bus/ppu_open_bus.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/01-vbl_basics', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/01-vbl_basics.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/02-vbl_set_time', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/02-vbl_set_time.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/03-vbl_clear_time', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/03-vbl_clear_time.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/04-nmi_control', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/04-nmi_control.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/05-nmi_timing', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/05-nmi_timing.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/06-suppression', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/06-suppression.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/07-nmi_on_timing', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/07-nmi_on_timing.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/08-nmi_off_timing', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/08-nmi_off_timing.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/09-even_odd_frames', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/09-even_odd_frames.nes'),), None),
+    ('ppu', 'ppu_vbl_nmi/rom_singles/10-even_odd_timing', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/10-even_odd_timing.nes'),), None),
+    ('ppu', 'scanline/scanline', (('pictures.txt', 'scanline/scanline.nes'),), None),
+    ('ppu', 'scrolltest/scroll', None, 'interactive MMC1 split-screen scrolling demo (human eye)'),
+    ('ppu', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma_512', (('blargg.txt', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma_512.nes'),), None),
+    ('ppu', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma', (('blargg.txt', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/01.basics', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/01.basics.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/02.alignment', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/02.alignment.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/03.corners', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/03.corners.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/04.flip', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/04.flip.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/05.left_clip', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/05.left_clip.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/06.right_edge', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/06.right_edge.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/07.screen_bottom', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/07.screen_bottom.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/08.double_height', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/08.double_height.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/09.timing_basics', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/09.timing_basics.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/10.timing_order', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/10.timing_order.nes'),), None),
+    ('ppu', 'sprite_hit_tests_2005.10.05/11.edge_timing', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/11.edge_timing.nes'),), None),
+    ('ppu', 'sprite_overflow_tests/1.Basics', (('onscreen.txt', 'sprite_overflow_tests/1.Basics.nes'),), None),
+    ('ppu', 'sprite_overflow_tests/2.Details', (('onscreen.txt', 'sprite_overflow_tests/2.Details.nes'),), None),
+    ('ppu', 'sprite_overflow_tests/3.Timing', (('onscreen.txt', 'sprite_overflow_tests/3.Timing.nes'),), None),
+    ('ppu', 'sprite_overflow_tests/4.Obscure', (('onscreen.txt', 'sprite_overflow_tests/4.Obscure.nes'),), None),
+    ('ppu', 'sprite_overflow_tests/5.Emulator', (('onscreen.txt', 'sprite_overflow_tests/5.Emulator.nes'),), None),
+    ('ppu', 'tvpassfail/tv', None, 'requires human eye / NTSC composite decoding'),
+    ('ppu', 'vbl_nmi_timing/1.frame_basics', (('onscreen.txt', 'vbl_nmi_timing/1.frame_basics.nes'),), None),
+    ('ppu', 'vbl_nmi_timing/2.vbl_timing', (('onscreen.txt', 'vbl_nmi_timing/2.vbl_timing.nes'),), None),
+    ('ppu', 'vbl_nmi_timing/3.even_odd_frames', (('onscreen.txt', 'vbl_nmi_timing/3.even_odd_frames.nes'),), None),
+    ('ppu', 'vbl_nmi_timing/4.vbl_clear_timing', (('onscreen.txt', 'vbl_nmi_timing/4.vbl_clear_timing.nes'),), None),
+    ('ppu', 'vbl_nmi_timing/5.nmi_suppression', (('onscreen.txt', 'vbl_nmi_timing/5.nmi_suppression.nes'),), None),
+    ('ppu', 'vbl_nmi_timing/6.nmi_disable', (('onscreen.txt', 'vbl_nmi_timing/6.nmi_disable.nes'),), None),
+    ('ppu', 'vbl_nmi_timing/7.nmi_timing', (('onscreen.txt', 'vbl_nmi_timing/7.nmi_timing.nes'),), None),
+    # Miscellaneous tests
+    ('misc', 'PaddleTest3/PaddleTest', None, 'requires Arkanoid Vaus paddle peripheral'),
+    ('misc', 'read_joy3/test_buttons', (('onscreen.txt', 'read_joy3/test_buttons.nes'),), None),
+    ('misc', 'read_joy3/thorough_test', (('onscreen.txt', 'read_joy3/thorough_test.nes'),), None),
+    # Demos that require accuracy
+    ('demo', 'full_palette/flowing_palette', (('pictures.txt', 'full_palette/flowing_palette.nes'),), None),
+    ('demo', 'full_palette/full_palette_smooth', (('pictures.txt', 'full_palette/full_palette_smooth.nes'),), None),
+    ('demo', 'full_nes_palette', None, 'not in test collection (separate Dropbox ROM; not equated to full_palette/full_palette.nes)'),
+]
 
 
 def read_text(path):
@@ -290,24 +422,31 @@ def count_screen_file(path):
     return {"total": total, "unjudged": unjudged, "bare": bare}
 
 
-def compute_tasvideos(expected_by_file, rows=TASVIDEOS_ROWS, unnamed_pass=TASVIDEOS_UNNAMED_PASS):
+def classify_tasvideos_row(expected_by_file, targets):
+    """Classify one TASVideos row from its mapped (expected_file, rom_path) pairs.
+
+    A multi-ROM row counts as `pass` only if every listed ROM passes.
+    """
+    if not targets:
+        return "unmatched"
+    verdicts = [expected_by_file.get(exp_file, {}).get(rom_path) for exp_file, rom_path in targets]
+    if all(v == "pass" for v in verdicts):
+        return "pass"
+    if any(v == "fail" for v in verdicts):
+        return "fail"
+    if any(v == "unsupported" for v in verdicts):
+        return "unsupported"
+    return "unmatched"
+
+
+def compute_tasvideos(expected_by_file, rows=TASVIDEOS_ROWS):
     cats = {
-        c: {"pass": unnamed_pass.get(c, 0), "fail": 0, "unsupported": 0, "unmatched": 0}
+        c: {"pass": 0, "fail": 0, "unsupported": 0, "unmatched": 0}
         for c in TASVIDEOS_CATEGORIES
     }
-    for _name, cat, exp_file, rom_path, _reason in rows:
-        if exp_file is None:
-            cats[cat]["unmatched"] += 1
-            continue
-        verdict = expected_by_file.get(exp_file, {}).get(rom_path)
-        if verdict == "pass":
-            cats[cat]["pass"] += 1
-        elif verdict == "fail":
-            cats[cat]["fail"] += 1
-        elif verdict == "unsupported":
-            cats[cat]["unsupported"] += 1
-        else:
-            cats[cat]["unmatched"] += 1
+    for cat, _name, targets, _reason in rows:
+        outcome = classify_tasvideos_row(expected_by_file, targets)
+        cats[cat][outcome] += 1
     totals = {"pass": 0, "fail": 0, "unsupported": 0, "unmatched": 0}
     for cat in TASVIDEOS_CATEGORIES:
         d = cats[cat]
@@ -318,6 +457,32 @@ def compute_tasvideos(expected_by_file, rows=TASVIDEOS_ROWS, unnamed_pass=TASVID
     totals["judged"] = totals["pass"] + totals["fail"]
     totals["total"] = totals["matched"] + totals["unmatched"]
     return cats, totals
+
+
+def format_tasvideos_details(root=ROOT, rows=TASVIDEOS_ROWS):
+    """Render the collapsed row-by-row Markdown block for docs/comparison.md."""
+    exp_dir = os.path.join(root, "tests", "expected")
+    expected_by_file = {
+        suite + ".txt": load_expected(os.path.join(exp_dir, suite + ".txt"))
+        for suite in EXPECTED_SUITES
+    }
+    lines = [
+        "<details>",
+        "<summary>Row-by-row TASVideos mapping (156 rows, generated by <code>tools/status.py --tasvideos-md</code>)</summary>",
+        "",
+        "| Category | TASVideos row | Outcome | Source / reason |",
+        "| --- | --- | --- | --- |",
+    ]
+    for cat, name, targets, reason in rows:
+        outcome = classify_tasvideos_row(expected_by_file, targets)
+        if targets:
+            src = ", ".join(f"`{ef}:{rp}`" for ef, rp in targets)
+        else:
+            src = reason or "unmatched"
+        lines.append(f"| {TASVIDEOS_CATEGORY_LABELS[cat]} | `{name}` | `{outcome}` | {src} |")
+    lines.append("")
+    lines.append("</details>")
+    return "\n".join(lines)
 
 
 def collect_crate_stats(crates_dir):
@@ -552,12 +717,12 @@ def check_comparison(issues, root, m):
     rel = "docs/comparison.md"
     text = read_text(os.path.join(root, rel))
     exp_cats = " | ".join(
-        f"**{m[f'tasvideos.{c}.pass']}**" + ("*" if c in ("ppu", "misc") else "")
+        f"**{m[f'tasvideos.{c}.pass']}**" + ("*" if c in ("ppu", "misc", "demo") else "")
         for c in TASVIDEOS_CATEGORIES
     )
     check_regex(
         issues, rel, text, "ratnes TASVideos categories",
-        r"\| \*\*ratnes\*\* .*? \| (\*\*\d+\*\* \| \*\*\d+\*\* \| \*\*\d+\*\* \| \*\*\d+\*\*?\*? \| \*\*\d+\*\*?\*? \| \*\*\d+\*\*) \|",
+        r"\| \*\*ratnes\*\* .*? \| (\*\*\d+\*\* \| \*\*\d+\*\* \| \*\*\d+\*\* \| \*\*\d+\*\*?\*? \| \*\*\d+\*\*?\*? \| \*\*\d+\*\*?\*?) \|",
         exp_cats,
     )
     check_regex(
@@ -573,8 +738,21 @@ def check_comparison(issues, root, m):
     )
     check_regex(
         issues, rel, text, "ratnes breakdown",
-        r"In `ratnes`, (\*\*\d+ pass\*\*, \*\*\d+ fail\*\*, \*\*\d+ is unsupported\*\*)",
-        f"**{m['tasvideos.total.pass']} pass**, **{m['tasvideos.total.fail']} fail**, **{m['tasvideos.total.unsupported']} is unsupported**",
+        r"In `ratnes`, (\*\*\d+ pass\*\*).*?(\*\*\d+ fail\*\*).*?(\*\*\d+ is unsupported\*\*)",
+        f"**{m['tasvideos.total.pass']} pass**",
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    check_regex(
+        issues, rel, text, "ratnes fail count",
+        r"In `ratnes`, \*\*\d+ pass\*\*.*?(\*\*\d+ fail\*\*)",
+        f"**{m['tasvideos.total.fail']} fail**",
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    check_regex(
+        issues, rel, text, "ratnes unsupported count",
+        r"In `ratnes`, \*\*\d+ pass\*\*.*?\*\*\d+ fail\*\*.*?(\*\*\d+ is unsupported\*\*)",
+        f"**{m['tasvideos.total.unsupported']} is unsupported**",
+        flags=re.MULTILINE | re.DOTALL,
     )
     check_regex(
         issues, rel, text, "ratnes unmatched",
@@ -601,6 +779,9 @@ def check_comparison(issues, root, m):
         r"- \*\*Pass:\*\* \*\*(\d+ / \d+)\*\*",
         f"{m['expected.accuracycoin.pass']} / {m['expected.accuracycoin.total']}",
     )
+    expected_block = format_tasvideos_details(root)
+    if expected_block not in text:
+        issues.append(f"{rel}: TASVideos row-by-row <details> block: missing or differs from tools/status.py --tasvideos-md")
 
 
 def check_properties(issues, root, m):
@@ -709,8 +890,11 @@ def main(argv):
             return 1
         print("OK: all four pages match the tree")
         return 0
+    if args == ["--tasvideos-md"]:
+        print(format_tasvideos_details(ROOT))
+        return 0
     if args:
-        sys.stderr.write("usage: tools/status.py [--check]\n")
+        sys.stderr.write("usage: tools/status.py [--check | --tasvideos-md]\n")
         return 2
     metrics = collect_metrics(ROOT)
     for key, value in metrics.items():

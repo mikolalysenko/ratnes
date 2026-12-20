@@ -130,25 +130,53 @@ class StatusCountingFunctions(unittest.TestCase):
             self.assertEqual(info["ensures_sem"], 1)
             self.assertEqual(info["unpinned"], 1)
 
+    def test_tasvideos_table_integrity(self):
+        self.assertEqual(len(status.TASVIDEOS_ROWS), 156)
+        counts = {c: 0 for c in status.TASVIDEOS_CATEGORIES}
+        seen_names = set()
+        expected_by_file = {
+            suite + ".txt": status.load_expected(os.path.join(ROOT, "tests", "expected", suite + ".txt"))
+            for suite in status.EXPECTED_SUITES
+        }
+        for cat, name, targets, reason in status.TASVIDEOS_ROWS:
+            self.assertIn(cat, counts)
+            counts[cat] += 1
+            self.assertNotIn((cat, name), seen_names, f"duplicate row: {name}")
+            seen_names.add((cat, name))
+            if targets is None:
+                self.assertTrue(reason, f"unmatched row missing reason: {name}")
+            else:
+                self.assertTrue(targets, f"matched row has empty targets: {name}")
+                for exp_file, rom_path in targets:
+                    self.assertIn(exp_file, expected_by_file, f"unknown expected file: {exp_file}")
+                    self.assertIn(
+                        rom_path,
+                        expected_by_file[exp_file],
+                        f"{name}: {rom_path} missing from tests/expected/{exp_file}",
+                    )
+        self.assertEqual(counts, status.TASVIDEOS_CATEGORY_SIZES)
+
     def test_tasvideos_computation_on_synthetic_expected(self):
         rows = [
-            ("r1", "mapper", "blargg.txt", "m1.nes", None),
-            ("r2", "mapper", "blargg.txt", "m2.nes", None),
-            ("r3", "mapper", "blargg.txt", "m3.nes", None),
-            ("r4", "ppu", None, None, "no verdict"),
+            ("mapper", "r1", (("blargg.txt", "m1.nes"),), None),
+            ("mapper", "r2", (("blargg.txt", "m2.nes"),), None),
+            ("mapper", "r3", (("blargg.txt", "m3.nes"),), None),
+            ("mapper", "r_multi_pass", (("blargg.txt", "m1.nes"), ("blargg.txt", "m4.nes")), None),
+            ("mapper", "r_multi_fail", (("blargg.txt", "m1.nes"), ("blargg.txt", "m2.nes")), None),
+            ("ppu", "r4", None, "no verdict"),
         ]
         expected = {
             "blargg.txt": {
                 "m1.nes": "pass",
                 "m2.nes": "fail",
                 "m3.nes": "unsupported",
+                "m4.nes": "pass",
             }
         }
-        unnamed = {"apu": 0, "cpu": 0, "mapper": 1, "ppu": 0, "misc": 0, "demo": 0}
-        cats, tot = status.compute_tasvideos(expected, rows=rows, unnamed_pass=unnamed)
-        self.assertEqual(cats["mapper"], {"pass": 2, "fail": 1, "unsupported": 1, "unmatched": 0, "total": 4})
+        cats, tot = status.compute_tasvideos(expected, rows=rows)
+        self.assertEqual(cats["mapper"], {"pass": 2, "fail": 2, "unsupported": 1, "unmatched": 0, "total": 5})
         self.assertEqual(cats["ppu"], {"pass": 0, "fail": 0, "unsupported": 0, "unmatched": 1, "total": 1})
-        self.assertEqual(tot, {"pass": 2, "fail": 1, "unsupported": 1, "unmatched": 1, "matched": 4, "judged": 3, "total": 5})
+        self.assertEqual(tot, {"pass": 2, "fail": 2, "unsupported": 1, "unmatched": 1, "matched": 5, "judged": 4, "total": 6})
 
     def test_collect_crate_stats_and_axioms(self):
         with tempfile.TemporaryDirectory() as tmp:
