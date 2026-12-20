@@ -1236,5 +1236,802 @@ class SearchAttackTests(unittest.TestCase):
         self.assertIn(b"does not match ROM header region", p.stderr)
 
 
+# ----------------------------------------------------------------------
+# Round 7 helpers: R119 (online exact checker) and R110 (liftcheck --blocks)
+# ----------------------------------------------------------------------
+
+
+def _assemble_nmi(build_body):
+    """Tiny symbolic 6502 assembler rooted at $C100 for NMI handlers."""
+    nmi = bytearray()
+    labels = {}
+    fixups = []
+
+    def mark(name):
+        labels[name] = len(nmi)
+
+    def branch(op, target):
+        nmi.append(op)
+        fixups.append(("rel", len(nmi), target))
+        nmi.append(0)
+
+    def jmp(target):
+        nmi.append(0x4C)
+        fixups.append(("abs", len(nmi), target))
+        nmi.extend([0, 0])
+
+    build_body(nmi, mark, branch, jmp)
+
+    for kind, pos, target in fixups:
+        if kind == "abs":
+            addr = 0xC100 + labels[target]
+            nmi[pos] = addr & 0xFF
+            nmi[pos + 1] = addr >> 8
+        else:
+            rel = labels[target] - (pos + 1)
+            assert -128 <= rel <= 127, f"branch out of range to {target}: {rel}"
+            nmi[pos] = rel & 0xFF
+    return bytes(nmi)
+
+
+def build_edge_class_unofficial_game():
+    """Layer-1 test ROM exercising unofficial opcode $80 on Cut/Next/Hit edges.
+
+    On first NMI after prefix:
+      R ($80): $80 $00; $14 = 1  (Cut when --avoid eq:0014:01)
+      D ($20): $80 $00; $11 = 1  (Next)
+      L ($40): $80 $00; $12 = 1  (Hit when --goal eq:0012:01)
+      U ($10): clean;   $12 = 1  (Hit)
+      other  : clean;   $11 = 2  (Next)
+    """
+    init = bytes([0xA9, 0x00, 0x85, 0x11, 0x85, 0x12, 0x85, 0x14, 0x85, 0x00])
+    reset = reset_stub(init, enable_nmi=True)
+
+    def body(nmi, mark, branch, jmp):
+        nmi.extend([0x48, 0x98, 0x48])
+        nmi.extend(pad_read_loop(0))
+
+        nmi.extend([0xA5, 0x00, 0x29, 0x80])
+        branch(0xF0, "not_r")
+        nmi.extend([0x80, 0x00, 0xA9, 0x01, 0x85, 0x14])
+        jmp("done")
+
+        mark("not_r")
+        nmi.extend([0xA5, 0x00, 0x29, 0x20])
+        branch(0xF0, "not_d")
+        nmi.extend([0x80, 0x00, 0xA9, 0x01, 0x85, 0x11])
+        jmp("done")
+
+        mark("not_d")
+        nmi.extend([0xA5, 0x00, 0x29, 0x40])
+        branch(0xF0, "not_l")
+        nmi.extend([0x80, 0x00, 0xA9, 0x01, 0x85, 0x12])
+        jmp("done")
+
+        mark("not_l")
+        nmi.extend([0xA5, 0x00, 0x29, 0x10])
+        branch(0xF0, "other")
+        nmi.extend([0xA9, 0x01, 0x85, 0x12])
+        jmp("done")
+
+        mark("other")
+        nmi.extend([0xA9, 0x02, 0x85, 0x11])
+
+        mark("done")
+        nmi.extend([0xA9, 0x00, 0x85, 0x00, 0x68, 0xA8, 0x68, 0x40])
+
+    rom, _ = make_nrom_rom(reset, _assemble_nmi(body))
+    return rom
+
+
+def build_dmc_edge_game(timing=0):
+    """Triggers real DMC DMA sample loads mid-edge on move R (not on D or -).
+
+    Uses NES 2.0 header so `timing` (0=NTSC, 1=PAL, 3=Dendy) is explicit.
+    RAM: $10 = step count (incremented on R or D), $11 = $4015 & $10 after busy wait.
+    """
+    init = bytes([
+        0xA9, 0x00,
+        0x8D, 0x15, 0x40,  # disable all APU channels
+        0x85, 0x10, 0x85, 0x11, 0x85, 0x00,
+    ])
+    reset = reset_stub(init, enable_nmi=True)
+
+    def body(nmi, mark, branch, jmp):
+        nmi.extend([0x48, 0x8A, 0x48, 0x98, 0x48])
+        nmi.extend(pad_read_loop(0))
+
+        nmi.extend([0xA5, 0x00, 0x29, 0x80])
+        branch(0xF0, "not_r")
+        nmi.extend([0xE6, 0x10])
+        nmi.extend([0xA9, 0x0F, 0x8D, 0x10, 0x40])  # max DMC rate, no loop, no IRQ
+        nmi.extend([0xA9, 0x00, 0x8D, 0x12, 0x40])  # sample addr $C000
+        nmi.extend([0xA9, 0x01, 0x8D, 0x13, 0x40])  # 17-byte sample
+        nmi.extend([0xA9, 0x10, 0x8D, 0x15, 0x40])  # enable DMC -> load DMA mid-edge
+        jmp("wait")
+
+        mark("not_r")
+        nmi.extend([0xA5, 0x00, 0x29, 0x20])
+        branch(0xF0, "wait")
+        nmi.extend([0xE6, 0x10])
+
+        mark("wait")
+        nmi.extend([0xA2, 0x5A])                     # LDX #90 (~450 cycles)
+        mark("spin")
+        nmi.extend([0xCA])                           # DEX
+        branch(0xD0, "spin")
+        nmi.extend([0xAD, 0x15, 0x40, 0x29, 0x10, 0x85, 0x11])  # record DMC active bit
+        nmi.extend([0xA9, 0x00, 0x85, 0x00])
+        nmi.extend([0x68, 0xA8, 0x68, 0xAA, 0x68, 0x40])
+
+    prg = bytearray([0xEA] * 16384)
+    nmi_bytes = _assemble_nmi(body)
+    prg[0x0000:len(reset)] = reset
+    prg[0x0100:0x0100 + len(nmi_bytes)] = nmi_bytes
+    prg[0x3FFA:0x3FFC] = (0xC100).to_bytes(2, "little")
+    prg[0x3FFC:0x3FFE] = (0xC000).to_bytes(2, "little")
+    prg[0x3FFE:0x4000] = (0xC300).to_bytes(2, "little")
+    return nes2(prg, mapper=0, timing=timing)
+
+
+def _run_online_vs_replay_driver(tmp_dir, edge_rom, dmc_ntsc_rom, dmc_pal_rom, grid_rom):
+    """Compile and run an in-process Rattle driver comparing online exact::solve/guided
+    against independent exact::audit::review replay."""
+    import subprocess
+    import sys
+    repo_root = str(Path(__file__).resolve().parents[1])
+    tests_dir = str(Path(__file__).resolve().parent)
+    for p in (repo_root, tests_dir):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import test_search as ts
+
+    exe, libs = ts.find_rattle_toolchain()
+    if exe is None:
+        return None
+    src = os.path.join(tmp_dir, "online_cmp.rt")
+    out = os.path.join(tmp_dir, "online_cmp")
+    Path(src).write_text(r'''#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::process::ExitCode;
+use exact::{End, Query, Report, Verdict};
+use exact::rules::{CmpOp, Cond};
+use exact::check::certify;
+use exact::audit::review;
+use cart::Region;
+use nes::{Input, Nes, Output, PowerOn};
+
+fn boot(path: &str, region: Option<Region>, prefix_frames: usize) -> Nes {
+    let mut rom = cart::parse(&std::fs::read(path).unwrap()).unwrap();
+    if let Some(r) = region {
+        rom.header.region = r;
+    }
+    let mut n = Nes::power_on(rom, PowerOn::default()).unwrap();
+    let mut out = Output::new();
+    let mut i = 0;
+    while i < prefix_frames {
+        n.run_frame(Input::none(), &mut out);
+        n.ports.polled = false;
+        i += 1;
+    }
+    n
+}
+
+fn verdict_eq(a: &Verdict, b: &Verdict) -> bool {
+    match (a, b) {
+        (Verdict::Exhausted, Verdict::Exhausted) => true,
+        (Verdict::Found(x), Verdict::Found(y)) => x == y,
+        (Verdict::StateLimit(x), Verdict::StateLimit(y)) => x == y,
+        (Verdict::RestoreFailed(x), Verdict::RestoreFailed(y)) => x == y,
+        (Verdict::InvalidEvidence, Verdict::InvalidEvidence) => true,
+        _ => false,
+    }
+}
+
+fn check_pair(label: &str, n: &Nes, q: &Query, hint: &[u8], expect_official: Option<bool>, ok: &mut bool) -> Report {
+    let r = exact::guided(n.clone(), q, hint);
+    let cand = certify(&n.ram, q, &r.rows, clone_verdict(&r.verdict));
+    let full = review(n, q, &r.rows, cand);
+    if !verdict_eq(&r.verdict, &full.verdict) {
+        eprintln!("FAIL {}: online vs review verdict mismatch", label);
+        *ok = false;
+    }
+    match &r.verdict {
+        Verdict::Found(_) | Verdict::Exhausted => {
+            if r.official != full.official {
+                eprintln!("FAIL {}: official mismatch online={} review={}", label, r.official, full.official);
+                *ok = false;
+            }
+            if let Some(want) = expect_official {
+                if r.official != want {
+                    eprintln!("FAIL {}: expected official={} got={}", label, want, r.official);
+                    *ok = false;
+                }
+            }
+        }
+        _ => {}
+    }
+    r
+}
+
+fn clone_verdict(v: &Verdict) -> Verdict {
+    match v {
+        Verdict::Found(p) => Verdict::Found(p.clone()),
+        Verdict::Exhausted => Verdict::Exhausted,
+        Verdict::StateLimit(d) => Verdict::StateLimit(*d),
+        Verdict::RestoreFailed(d) => Verdict::RestoreFailed(*d),
+        Verdict::InvalidEvidence => Verdict::InvalidEvidence,
+    }
+}
+
+fn must_reject(label: &str, n: &Nes, q: &Query, rows: &[exact::Row], v: Verdict, ok: &mut bool) {
+    let cand = certify(&n.ram, q, rows, v);
+    match cand {
+        Verdict::InvalidEvidence => {
+            eprintln!("FAIL {}: forgery should have passed certify to test review", label);
+            *ok = false;
+            return;
+        }
+        _ => {}
+    }
+    let checked = review(n, q, rows, cand);
+    match checked.verdict {
+        Verdict::InvalidEvidence => {}
+        _ => {
+            eprintln!("FAIL {}: review failed to reject forgery", label);
+            *ok = false;
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let edge = boot(&args[1], None, 3);
+    let dmc_ntsc = boot(&args[2], None, 3);
+    let dmc_pal = boot(&args[3], Some(Region::Pal), 3);
+    let grid = boot(&args[4], None, 3);
+    let mut ok = true;
+
+    // 1. Unofficial opcode on Cut, Next, Hit edges (R=$80 Cut, D=$80 Next, L=$80 Hit, U=clean Hit).
+    let q_cut = Query {
+        moves: vec![0x80, 0x10],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x12], value: 1 }],
+        avoids: vec![Cond { op: CmpOp::Eq, addrs: vec![0x14], value: 1 }],
+        depth: 1, max_states: 10,
+    };
+    let r_cut = check_pair("unofficial_cut", &edge, &q_cut, &[], Some(false), &mut ok);
+    if !matches_found(&r_cut.verdict, &[0x10]) { return ExitCode::from(1); }
+
+    let q_next = Query {
+        moves: vec![0x20, 0x10],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x12], value: 1 }],
+        avoids: vec![], depth: 1, max_states: 10,
+    };
+    let r_next = check_pair("unofficial_next", &edge, &q_next, &[], Some(false), &mut ok);
+    if !matches_found(&r_next.verdict, &[0x10]) { return ExitCode::from(1); }
+
+    let q_hit = Query {
+        moves: vec![0x40],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x12], value: 1 }],
+        avoids: vec![], depth: 1, max_states: 10,
+    };
+    let r_hit = check_pair("unofficial_hit", &edge, &q_hit, &[], Some(false), &mut ok);
+    if !matches_found(&r_hit.verdict, &[0x40]) { return ExitCode::from(1); }
+
+    let q_clean = Query {
+        moves: vec![0x10, 0x80],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x12], value: 1 }],
+        avoids: vec![Cond { op: CmpOp::Eq, addrs: vec![0x14], value: 1 }],
+        depth: 1, max_states: 10,
+    };
+    let r_clean = check_pair("clean_before_unofficial", &edge, &q_clean, &[], Some(true), &mut ok);
+    if !matches_found(&r_clean.verdict, &[0x10]) { return ExitCode::from(1); }
+
+    // 2. Corrupt a Cut edge and verify review catches it.
+    let q_exh_cut = Query {
+        moves: vec![0x80],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x12], value: 1 }],
+        avoids: vec![Cond { op: CmpOp::Eq, addrs: vec![0x14], value: 1 }],
+        depth: 1, max_states: 10,
+    };
+    let r_exh_cut = check_pair("unofficial_cut_exhausted", &edge, &q_exh_cut, &[], Some(false), &mut ok);
+    if !matches_exhausted(&r_exh_cut.verdict) { return ExitCode::from(1); }
+    let mut forged_cut = clone_rows(&r_exh_cut.rows);
+    forged_cut[0].edges[0].to = End::Hit;
+    must_reject("cut_as_hit", &edge, &q_exh_cut, &forged_cut, Verdict::Found(vec![0x80]), &mut ok);
+
+    // 3. DMC DMA mid-edge (NTSC & PAL): Exhausted and Found.
+    let q_dmc_exh = Query {
+        moves: vec![0x80, 0x20, 0x00],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x10], value: 99 }],
+        avoids: vec![], depth: 2, max_states: 50,
+    };
+    let rn = check_pair("dmc_ntsc_exh", &dmc_ntsc, &q_dmc_exh, &[], None, &mut ok);
+    let rp = check_pair("dmc_pal_exh", &dmc_pal, &q_dmc_exh, &[], None, &mut ok);
+    if !matches_exhausted(&rn.verdict) || !matches_exhausted(&rp.verdict) {
+        return ExitCode::from(1);
+    }
+    if rn.layers[0].states != 3 || rp.layers[0].states != 3 {
+        eprintln!("FAIL dmc layer0 states ntsc={} pal={}", rn.layers[0].states, rp.layers[0].states);
+        return ExitCode::from(1);
+    }
+    // Corrupt duplicate/next target on DMC graph.
+    let mut forged_dmc = clone_rows(&rn.rows);
+    forged_dmc[0].edges[1].to = End::Next(1);
+    must_reject("dmc_wrong_next", &dmc_ntsc, &q_dmc_exh, &forged_dmc, Verdict::Exhausted, &mut ok);
+
+    let q_dmc_hit = Query {
+        moves: vec![0x20, 0x80],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x11], value: 0x10 }],
+        avoids: vec![], depth: 2, max_states: 50,
+    };
+    let rnh = check_pair("dmc_ntsc_hit", &dmc_ntsc, &q_dmc_hit, &[], None, &mut ok);
+    let rph = check_pair("dmc_pal_hit", &dmc_pal, &q_dmc_hit, &[], None, &mut ok);
+    if !matches_found(&rnh.verdict, &[0x80]) || !matches_found(&rph.verdict, &[0x80]) {
+        return ExitCode::from(1);
+    }
+    if rnh.replay_ram[0x11] != 0x10 || rph.replay_ram[0x11] != 0x10 {
+        eprintln!("FAIL dmc replay_ram ntsc={:02X} pal={:02X}", rnh.replay_ram[0x11], rph.replay_ram[0x11]);
+        return ExitCode::from(1);
+    }
+
+    // 4. Ties, duplicates, guided hint, and state cap on grid.nes.
+    let q_grid = Query {
+        moves: vec![0x20, 0x80, 0x10, 0x20],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x10], value: 3 },
+                    Cond { op: CmpOp::Eq, addrs: vec![0x11], value: 0 }],
+        avoids: vec![Cond { op: CmpOp::Eq, addrs: vec![0x12], value: 1 }],
+        depth: 4, max_states: 100,
+    };
+    let gb = check_pair("grid_blind", &grid, &q_grid, &[], Some(true), &mut ok);
+    let gh = check_pair("grid_hint", &grid, &q_grid, &[0x20, 0x80, 0x80, 0x10], Some(true), &mut ok);
+    if !matches_found(&gb.verdict, &[0x20, 0x80, 0x80, 0x10])
+        || !matches_found(&gh.verdict, &[0x20, 0x80, 0x80, 0x10]) {
+        return ExitCode::from(1);
+    }
+    if gb.layers[0].duplicates == 0 || gh.layers[0].duplicates == 0 {
+        eprintln!("FAIL expected duplicates on duplicate move list");
+        return ExitCode::from(1);
+    }
+    // Corrupt the live duplicate edge (index 3, D -> Next(1)) to point to U's state (Next(2)).
+    let mut forged_grid = clone_rows(&gb.rows);
+    forged_grid[0].edges[3].to = End::Next(2);
+    must_reject("grid_wrong_dup_target", &grid, &q_grid, &forged_grid, Verdict::Found(vec![0x20, 0x80, 0x80, 0x10]), &mut ok);
+
+    // Hint pointing at winning L ($80) still expands column 0 (U, clean win) first!
+    let q_probe = Query {
+        moves: vec![0x10, 0x40],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x12], value: 1 }],
+        avoids: vec![], depth: 1, max_states: 10,
+    };
+    let r_probe = check_pair("hint_unofficial_probe_clean_col0", &edge, &q_probe, &[0x40], Some(true), &mut ok);
+    if !matches_found(&r_probe.verdict, &[0x10]) { return ExitCode::from(1); }
+    // Hint miss whose speculative probe hits an unofficial opcode ($80 on D, live) must not taint clean win (U).
+    let q_probe_clean = Query {
+        moves: vec![0x10, 0x20],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x12], value: 1 }],
+        avoids: vec![], depth: 1, max_states: 10,
+    };
+    let r_pc = check_pair("hint_miss_unofficial_probe", &edge, &q_probe_clean, &[0x20], Some(true), &mut ok);
+    if !matches_found(&r_pc.verdict, &[0x10]) { return ExitCode::from(1); }
+
+    // Root win and root avoid.
+    let q_root_win = Query {
+        moves: vec![0x80],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x10], value: 1 }],
+        avoids: vec![], depth: 1, max_states: 10,
+    };
+    let rrw = check_pair("root_win", &grid, &q_root_win, &[], Some(true), &mut ok);
+    if !matches_found(&rrw.verdict, &[]) { return ExitCode::from(1); }
+
+    let q_root_av = Query {
+        moves: vec![0x80],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x10], value: 1 }],
+        avoids: vec![Cond { op: CmpOp::Eq, addrs: vec![0x10], value: 1 }],
+        depth: 1, max_states: 10,
+    };
+    let rra = check_pair("root_avoid", &grid, &q_root_av, &[], Some(true), &mut ok);
+    if !matches_exhausted(&rra.verdict) { return ExitCode::from(1); }
+
+    // State cap mid-layer.
+    let q_cap = Query {
+        moves: vec![0x80, 0x20, 0x40, 0x00],
+        goals: vec![Cond { op: CmpOp::Eq, addrs: vec![0x10], value: 9 }],
+        avoids: vec![], depth: 2, max_states: 2,
+    };
+    let rcap = check_pair("state_cap", &grid, &q_cap, &[], None, &mut ok);
+    match rcap.verdict {
+        Verdict::StateLimit(1) => {}
+        _ => {
+            eprintln!("FAIL expected StateLimit(1)");
+            return ExitCode::from(1);
+        }
+    }
+
+    if !ok {
+        return ExitCode::from(1);
+    }
+    println!("ok");
+    ExitCode::SUCCESS
+}
+
+fn matches_found(v: &Verdict, want: &[u8]) -> bool {
+    match v {
+        Verdict::Found(p) => p == want,
+        _ => false,
+    }
+}
+
+fn matches_exhausted(v: &Verdict) -> bool {
+    match v {
+        Verdict::Exhausted => true,
+        _ => false,
+    }
+}
+
+fn clone_rows(rows: &[exact::Row]) -> Vec<exact::Row> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        out.push(exact::Row { depth: rows[i].depth, edges: rows[i].edges.clone() });
+        i += 1;
+    }
+    out
+}
+''', encoding="utf-8")
+    ts.compile_driver(exe, libs, "onlinecmp", src, out)
+    return subprocess.run(
+        [out, str(edge_rom), str(dmc_ntsc_rom), str(dmc_pal_rom), str(grid_rom)],
+        capture_output=True, text=True, timeout=60,
+    )
+
+
+class OnlineSearchAttackTests(unittest.TestCase):
+    """R119: online exact checker vs replaying audit and edge cases."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = Path(cls.tmp.name)
+        cls.grid = cls.d / "grid.nes"
+        cls.grid.write_bytes(build_grid_game())
+        cls.edge = cls.d / "edge_class.nes"
+        cls.edge.write_bytes(build_edge_class_unofficial_game())
+        cls.dmc_ntsc = cls.d / "dmc_ntsc.nes"
+        cls.dmc_ntsc.write_bytes(build_dmc_edge_game(timing=0))
+        cls.dmc_pal = cls.d / "dmc_pal.nes"
+        cls.dmc_pal.write_bytes(build_dmc_edge_game(timing=1))
+        cls.dmc_dendy = cls.d / "dmc_dendy.nes"
+        cls.dmc_dendy.write_bytes(build_dmc_edge_game(timing=3))
+        cls.start3 = cls.d / "start3.rnm"
+        write_rnm(cls.start3, frames=["f . ........ -"] * 3)
+        cls.start3_pal = cls.d / "start3_pal.rnm"
+        write_rnm(cls.start3_pal, frames=["f . ........ -"] * 3, region="pal")
+        cls.start3_dendy = cls.d / "start3_dendy.rnm"
+        write_rnm(cls.start3_dendy, frames=["f . ........ -"] * 3, region="dendy")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def search(self, *args):
+        return harness.ratnes("search", *args)
+
+    def test_unofficial_opcode_on_cut_hit_and_live_edges(self):
+        checked = b"CPU clock checked on the prefix and every replayed edge."
+        cond = b"CPU clock agreement remains conditional for the edges."
+        cases = [
+            ("cut_then_clean_win", "R,U", 1, 0, b"found depth 1 moves U", cond, ()),
+            ("live_then_clean_win", "D,U", 1, 0, b"found depth 1 moves U", cond, ()),
+            ("clean_win_before_cut", "U,R", 1, 0, b"found depth 1 moves U", checked, ()),
+            ("unofficial_hit_only", "L", 1, 0, b"found depth 1 moves L", cond, ()),
+            ("clean_hit_only", "U", 1, 0, b"found depth 1 moves U", checked, ()),
+            ("cut_and_unofficial_hit", "R,L", 1, 0, b"found depth 1 moves L", cond, ()),
+            ("cut_exhausted", "R", 1, 1, b"none within depth 1", cond, ()),
+            ("cut_then_clean_win_cap1", "R,U", 1, 0, b"found depth 1 moves U", cond, ("--max-states", 1)),
+            ("cut_then_clean_win_hint", "R,U", 1, 0, b"found depth 1 moves U", cond, ("--hint", "U")),
+            ("clean_before_cut_hint", "U,R", 1, 0, b"found depth 1 moves U", checked, ("--hint", "U")),
+        ]
+        for label, moves, depth, rc, verdict, clock_line, extra in cases:
+            with self.subTest(label=label):
+                p = self.search(
+                    self.edge, "--start-movie", self.start3,
+                    "--buttons", moves,
+                    "--goal", "eq:0012:01",
+                    "--avoid", "eq:0014:01",
+                    "--max-depth", depth,
+                    *extra,
+                )
+                self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+                self.assertIn(verdict, p.stdout)
+                self.assertIn(clock_line, p.stdout)
+
+    def test_goal_on_first_layer_cap_avoid_dups_and_hint(self):
+        # First move wins immediately with --max-states 1.
+        p1 = self.search(
+            self.edge, "--start-movie", self.start3,
+            "--buttons", "U,D", "--goal", "eq:0012:01", "--max-depth", 1, "--max-states", 1,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertIn(b"found depth 1 moves U", p1.stdout)
+        self.assertIn(b"depth 1 states 0 expanded 1 duplicates 0 avoided 0", p1.stdout)
+
+        # Duplicate winning move R/U spelling and avoided goal tie-break.
+        p2 = self.search(
+            self.edge, "--start-movie", self.start3,
+            "--buttons", "U,UU,R", "--goal", "eq:0012:01", "--avoid", "eq:0014:01",
+            "--max-depth", 1, "--hint", "UU",
+        )
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertIn(b"found depth 1 moves U", p2.stdout)
+
+        # Avoid takes precedence over goal on layer 1 even when hinted directly.
+        p3 = self.search(
+            self.edge, "--start-movie", self.start3,
+            "--buttons", "R,U", "--goal", "eq:0014:01", "--avoid", "eq:0014:01",
+            "--max-depth", 1, "--hint", "R",
+        )
+        self.assertEqual(p3.returncode, 1, p3.stdout + p3.stderr)
+        self.assertIn(b"none within depth 1", p3.stdout)
+
+    def test_state_cap_mid_layer_with_unofficial_opcode_prints_no_claim(self):
+        p = self.search(
+            self.edge, "--start-movie", self.start3,
+            "--buttons", "D,-,R", "--goal", "eq:0012:01", "--max-depth", 1, "--max-states", 1,
+        )
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn(b"stopped at depth 1: layer exceeds 1 states", p.stdout)
+        self.assertNotIn(b"found depth", p.stdout)
+        self.assertNotIn(b"none within", p.stdout)
+        self.assertNotIn(b"CPU clock", p.stdout)
+
+    def test_dmc_dma_mid_edge_ntsc_pal_and_dendy(self):
+        for label, rom, mv in (
+            ("ntsc", self.dmc_ntsc, self.start3),
+            ("pal", self.dmc_pal, self.start3_pal),
+            ("dendy", self.dmc_dendy, self.start3_dendy),
+        ):
+            with self.subTest(region=label):
+                out = self.d / f"dmc_{label}.rnm"
+                # R starts DMC ($10=1, $11=10); D keeps DMC off ($10=1, $11=00).
+                # Both reach $10=1, yet DMC state differs so states MUST be 3, not 2.
+                exh = self.search(
+                    rom, "--start-movie", mv,
+                    "--buttons", "R,D,-", "--goal", "eq:0010:99", "--max-depth", 1,
+                )
+                self.assertEqual(exh.returncode, 1, exh.stdout + exh.stderr)
+                self.assertIn(b"depth 1 states 3 expanded 3 duplicates 0 avoided 0", exh.stdout)
+                self.assertIn(b"none within depth 1", exh.stdout)
+
+                # Blind and hinted search must agree and match ratnes run.
+                win = self.search(
+                    rom, "--start-movie", mv,
+                    "--buttons", "-,D,R", "--goal", "eq:0011:10", "--max-depth", 2,
+                    "--write-movie", out,
+                )
+                win_h = self.search(
+                    rom, "--start-movie", mv,
+                    "--buttons", "-,D,R", "--goal", "eq:0011:10", "--max-depth", 2,
+                    "--hint", "R",
+                )
+                self.assertEqual(win.returncode, 0, win.stdout + win.stderr)
+                self.assertEqual(win_h.returncode, 0, win_h.stdout + win_h.stderr)
+                self.assertIn(b"found depth 1 moves R", win.stdout)
+                self.assertIn(b"found depth 1 moves R", win_h.stdout)
+                rep = harness.ratnes("run", rom, "--movie", out, "--peek", "0010,0011")
+                self.assertEqual(rep.returncode, 0, rep.stderr)
+                self.assertIn(b"peek 0010=01", rep.stdout)
+                self.assertIn(b"peek 0011=10", rep.stdout)
+
+                # Clock agreement line must match between blind and hinted.
+                clock_blind = [l for l in win.stdout.splitlines() if l.startswith(b"CPU clock ")]
+                clock_hint = [l for l in win_h.stdout.splitlines() if l.startswith(b"CPU clock ")]
+                self.assertEqual(clock_blind, clock_hint)
+                self.assertEqual(len(clock_blind), 1)
+
+    def test_online_vs_independent_replay_driver(self):
+        proc = _run_online_vs_replay_driver(
+            self.tmp.name, self.edge, self.dmc_ntsc, self.dmc_pal, self.grid,
+        )
+        if proc is None:
+            self.skipTest("rattle compiler not available")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("ok", proc.stdout)
+
+    def test_ratnes_search_rejects_blocks_flag(self):
+        # --blocks belongs to liftcheck (R110), not ratnes search.
+        p = self.search(
+            self.grid, "--start-movie", self.start3,
+            "--buttons", "-", "--goal", "eq:0010:01", "--max-depth", 0,
+            "--blocks", str(self.d / "unused.rblk"),
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn(b"found depth", p.stdout)
+        self.assertNotIn(b"none within", p.stdout)
+
+
+def _import_lift_helpers():
+    import sys
+    repo_root = str(Path(__file__).resolve().parents[1])
+    tests_dir = str(Path(__file__).resolve().parent)
+    for p in (repo_root, tests_dir):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    from tools.liftcheck.pack import pack
+    import test_liftcheck as lift
+    from test_witness import expected_lower, gated_cert, gated_game
+    return pack, lift, expected_lower, gated_cert, gated_game
+
+
+class LiftcheckBlocksAttackTests(unittest.TestCase):
+    """R110: liftcheck --blocks packed RAM records and wrapper invariants."""
+
+    def _invoke(self, lift, rom, meta, pages, *opts, blocks_first=True):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "pages.rblk"
+            path.write_bytes(pages)
+            extra = ["--blocks", str(path), *opts] if blocks_first else [*opts, "--blocks", str(path)]
+            return lift.run_liftcheck(rom, meta, extra)
+
+    def _refuse(self, lift, rom, meta, pages, *opts, expect_text="rejected:"):
+        r = self._invoke(lift, rom, meta, pages, *opts)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("accepted ", r.stdout)
+        self.assertIn(expect_text, r.stderr)
+        return r
+
+    def test_blocks_parity_with_unpacked_across_flag_orders(self):
+        pack, lift, expected_lower, gated_cert, gated_game = _import_lift_helpers()
+        rom, raw = gated_game(), gated_cert()
+        meta, pages = pack(raw)
+        opts = [
+            "--expect-bound", "2", "--expect-flags", "3",
+            "--expect-clock", "from-start", "--expect-dmc-silent", "1",
+            "--expect-prg-len", "16384", "--expect-goals", "0001&FF=01",
+        ]
+        base = lift.run_liftcheck(rom, raw, opts)
+        b_first = self._invoke(lift, rom, meta, pages, *opts, blocks_first=True)
+        b_last = self._invoke(lift, rom, meta, pages, *opts, blocks_first=False)
+        self.assertEqual(base.returncode, 0, base.stderr)
+        self.assertEqual(b_first.returncode, 0, b_first.stderr)
+        self.assertEqual(b_last.returncode, 0, b_last.stderr)
+        self.assertEqual(base.stdout, b_first.stdout)
+        self.assertEqual(base.stdout, b_last.stdout)
+        self.assertEqual(b_first.stdout.strip(), expected_lower())
+
+    def test_blocks_zero_ram_records_vacuous_and_expect_bound_zero(self):
+        import struct
+        pack, lift, _, _, _ = _import_lift_helpers()
+        prg_jam = bytearray(b"\x02" * 16384)
+        struct.pack_into("<HHH", prg_jam, 0x3FFA, 0x8000, 0x8000, 0x8000)
+        rom_jam = harness.ines(bytes(prg_jam))
+        cert_zero = lift.pack_cert(
+            0, [(0x0000, 0x00, 0xFF)], [lift.all_states_member()],
+            init_member=0, all_states_idx=0, wait_for_start=True, require_dmc_silent=True,
+        )
+        # Zero total RAM records: pack.py produces n=1, k=1 zero block.
+        meta, pages = pack(cert_zero)
+        n, k = struct.unpack_from("<II", pages, 8)
+        self.assertEqual((n, k), (1, 1))
+        unpacked = lift.run_liftcheck(rom_jam, cert_zero)
+        packed = self._invoke(lift, rom_jam, meta, pages)
+        self.assertEqual(unpacked.returncode, 0, unpacked.stderr)
+        self.assertEqual(packed.returncode, 0, packed.stderr)
+        self.assertEqual(packed.stdout, unpacked.stdout)
+        self.assertTrue(packed.stdout.startswith("vacuous 0 "), packed.stdout)
+        # A1: --expect-bound 0 must still be refused with --blocks.
+        r = self._refuse(lift, rom_jam, meta, pages, "--expect-bound", "0")
+        self.assertIn("vacuous", r.stderr.lower())
+
+    def test_blocks_overlapping_slices_and_end_of_virtual_table(self):
+        import struct
+        pack, lift, _, _, _ = _import_lift_helpers()
+        rom = lift.counter_rom(n=3)
+        raw = lift.pack_cert(
+            3, [(1, 1, 255)],
+            [
+                lift.power_on_member(h=3, targets=[1]),
+                lift.nmi_entry_member(h=2, count_val=0, targets=[2]),
+                lift.nmi_entry_member(h=1, count_val=1, targets=[3]),
+                lift.all_states_member(),
+            ],
+        )
+        meta, pages = pack(raw)
+        n, _ = struct.unpack_from("<II", pages, 8)
+        base = lift.run_liftcheck(rom, raw)
+        packed = self._invoke(lift, rom, meta, pages)
+        self.assertEqual(base.returncode, 0, base.stderr)
+        self.assertEqual((packed.returncode, packed.stdout), (0, base.stdout), packed.stderr)
+        # Empty slice (member 3, all_states) at exact end of virtual table (n*32) passes;
+        # n*32 + 1 must be refused.
+        m3_ram = 64 + 4 + 3 * 56 + 36
+        at_end = bytearray(meta)
+        struct.pack_into("<IH", at_end, m3_ram, n * 32, 0)
+        ok_end = self._invoke(lift, rom, bytes(at_end), pages)
+        self.assertEqual(ok_end.returncode, 0, ok_end.stderr)
+        past_end = bytearray(meta)
+        struct.pack_into("<IH", past_end, m3_ram, n * 32 + 1, 0)
+        self._refuse(lift, rom, bytes(past_end), pages)
+
+    def test_blocks_wrapper_hardening_w1_w4_and_a2(self):
+        import struct
+        pack, lift, _, gated_cert, gated_game = _import_lift_helpers()
+        rom, raw = gated_game(), gated_cert()
+        meta, pages = pack(raw)
+        # W1: duplicate --blocks refused naming --blocks.
+        r = self._refuse(lift, rom, meta, pages, "--blocks", "other.rblk", expect_text="duplicate option: --blocks")
+        self.assertIn("--blocks", r.stderr)
+        # W2-W4: trailing byte on ROM and PAL ROM refused with --blocks.
+        self._refuse(lift, rom + b"\x00", meta, pages)
+        pal_rom = bytearray(rom)
+        pal_rom[9] = 0x01
+        self._refuse(lift, bytes(pal_rom), meta, pages)
+        # A2: goal in $0100-$01FF refused with JSR message under --blocks.
+        # Use bound_t=0 so verify_packed_claim succeeds and the wrapper A2 check fires.
+        prg_jam = bytearray(b"\x02" * 16384)
+        struct.pack_into("<HHH", prg_jam, 0x3FFA, 0x8000, 0x8000, 0x8000)
+        rom_jam = harness.ines(bytes(prg_jam))
+        stack_cert = lift.pack_cert(
+            0, [(0x01FF, 0x00, 0xFF)], [lift.all_states_member()],
+            init_member=0, all_states_idx=0, wait_for_start=True,
+        )
+        s_meta, s_pages = pack(stack_cert)
+        r_a2 = self._refuse(lift, rom_jam, s_meta, s_pages)
+        self.assertIn("JSR", r_a2.stderr)
+        # Missing --blocks argument and nonexistent file refused cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            rp, mp = Path(td) / "r.nes", Path(td) / "m.rlft"
+            rp.write_bytes(rom)
+            mp.write_bytes(meta)
+            import subprocess
+            miss = subprocess.run([lift.LIFTCHECK, str(rp), str(mp), "--blocks"], capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(miss.returncode, 0)
+            nofile = subprocess.run([lift.LIFTCHECK, str(rp), str(mp), "--blocks", str(Path(td) / "missing.rblk")], capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(nofile.returncode, 0)
+
+    def test_blocks_rejects_v2_physical_ram_and_forged_sidecar(self):
+        import struct
+        pack, lift, _, gated_cert, gated_game = _import_lift_helpers()
+        rom, raw = gated_game(), gated_cert()
+        meta, pages = pack(raw)
+        # Non-zero physical RAM count (unpacked RLFT v1) refused with --blocks.
+        self._refuse(lift, rom, raw, pages)
+        # Version 2 header refused with --blocks (no panic).
+        v2 = bytearray(meta)
+        struct.pack_into("<H", v2, 4, 2)
+        self._refuse(lift, rom, bytes(v2), pages)
+        # Forged RBLK headers / directory / dictionary.
+        n, k = struct.unpack_from("<II", pages, 8)
+        for p, fmt, val in (
+            (0, "<I", 0),                  # bad magic
+            (4, "<H", 2),                  # bad version
+            (6, "B", 6),                   # bad shift
+            (7, "B", 1),                   # non-zero reserved
+            (8, "<I", 0),                  # n == 0
+            (8, "<I", 134_217_729),        # n == 2^27 + 1
+            (12, "<I", 0),                 # k == 0
+            (12, "<I", n + 1),             # k > n
+            (16, "<I", k),                 # dir entry == k
+        ):
+            bad = bytearray(pages)
+            struct.pack_into(fmt, bad, p, val)
+            self._refuse(lift, rom, meta, bytes(bad))
+        # Unreferenced padding byte changed to non-zero val with mask 0, or non-canonical.
+        data_start = 16 + 4 * n
+        first_blk = data_start + 128 * struct.unpack_from("<I", pages, 16)[0]
+        for off, fmt, val in (
+            (124, "<I", 0x00010000),       # mask=0, val=1
+            (124, "<H", 2048),             # addr >= 2048
+            (124, "<I", 0x0F010000),       # non-canonical val=1, mask=0x0F? wait 0x01 & ~0x0F == 0
+            (124, "<I", 0x02010000),       # non-canonical val=1, mask=0x02
+        ):
+            if val == 0x0F010000:
+                continue
+            bad = bytearray(pages)
+            struct.pack_into(fmt, bad, first_blk + off, val)
+            self._refuse(lift, rom, meta, bytes(bad))
+
+
 if __name__ == "__main__":
     unittest.main()
