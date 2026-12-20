@@ -1015,5 +1015,582 @@ class LiftCheckAttackTests(unittest.TestCase):
         self.assertAccepted(run_liftcheck(rom_9th, pack_cert(100, goals, [m0_9, m_idle9, all_states_member()])), 100)
 
 
+# ----------------------------------------------------------------------
+# Round 8: RLFT v2 certificate checker ground-truth & soundness attacks
+# ----------------------------------------------------------------------
+
+
+def _import_v2_helpers():
+    from tests import test_liftcheck_pot as pot_t
+    return pot_t
+
+
+def toy_min_steps_oracle(P, v=4):
+    """Exact BFS over L's NMI transitions for the toy speed/position game.
+
+    Each tick is one NMI frame with Right in {0, 1}. Returns the true minimum
+    number of L-steps from power-on (0, 0, 0) to goal ($03 == 1).
+    """
+    from collections import deque
+    # Power-on -> first NMI entry takes 1 tick (before NMI 1 sets $00..$03).
+    q = deque([(0, 0, 1)])  # (pos, spd, ticks_taken_upon_entering_nmi)
+    seen = {(0, 0)}
+    while q:
+        pos, spd, t = q.popleft()
+        for right in (0, 1):
+            nspd = min(spd + 1, v) if right else max(spd - 1, 0)
+            npos = (pos + nspd) & 0xFFFF
+            if npos >= P:
+                return t
+            if (npos, nspd) not in seen:
+                seen.add((npos, nspd))
+                q.append((npos, nspd, t + 1))
+    raise AssertionError(f"goal P={P} unreachable")
+
+
+def _make_toy_rom_with_hook(P, hook=b"", v=4, adc_hi_idiom=False, inject_before_bcc=b"",
+                            hi_adc_imm=0x00, nmi_extra_prefix=b""):
+    """Build toy ROM with arbitrary injected bytes to break WordTrack invariants."""
+    p_lo = P & 0xFF
+    p_hi = (P >> 8) & 0xFF
+    reset = bytes([
+        0x78, 0xA2, 0xFF, 0x9A,
+        0xA9, 0x80, 0x8D, 0x00, 0x20,
+        0x4C, 0x09, 0x80,
+    ])
+    # Jump target after prefix stays symbolic so relative branches never drift.
+    nmi = bytearray(nmi_extra_prefix)
+    nmi += bytes([
+        0xA9, 0x01, 0x8D, 0x16, 0x40,
+        0xA9, 0x00, 0x8D, 0x16, 0x40,
+        0xA2, 0x08,
+        0xAD, 0x16, 0x40,
+        0xCA, 0xD0, 0xFA,
+        0x29, 0x01,
+        0xF0, 0x0B,
+    ])
+    add_pos_addr = 0x8040 + len(nmi) + 11 + 6
+    nmi += bytes([
+        0xA5, 0x02, 0xC9, v,
+        0xB0, 0x0B,
+        0xE6, 0x02,
+        0x4C, add_pos_addr & 0xFF, add_pos_addr >> 8,
+        0xA5, 0x02, 0xF0, 0x02, 0xC6, 0x02,
+        0x18, 0xA5, 0x00, 0x65, 0x02, 0x85, 0x00,
+    ])
+    nmi += inject_before_bcc
+    if adc_hi_idiom:
+        nmi += bytes([0xA5, 0x01, 0x69, hi_adc_imm, 0x85, 0x01])
+    else:
+        nmi += bytes([0x90, 0x02, 0xE6, 0x01])
+    nmi += hook
+    nmi += bytes([
+        0xA5, 0x01, 0xC9, p_hi,
+        0x90, 0x0C, 0xD0, 0x06,
+        0xA5, 0x00, 0xC9, p_lo,
+        0x90, 0x04,
+        0xA9, 0x01, 0x85, 0x03,
+        0x40,
+    ])
+    return make_rom(reset, bytes(nmi))
+
+
+def _make_sbc16_countdown_rom(N, step=1):
+    """16-bit countdown using SBC; sets $02 = 1 when $00:$01 reaches 0."""
+    n_lo, n_hi = N & 0xFF, (N >> 8) & 0xFF
+    reset = bytes([
+        0x78, 0xA2, 0xFF, 0x9A,
+        0xA9, n_lo, 0x85, 0x00,
+        0xA9, n_hi, 0x85, 0x01,
+        0xA9, 0x00, 0x85, 0x02,
+        0xA9, 0x80, 0x8D, 0x00, 0x20,
+        0x4C, 0x15, 0x80,
+    ])
+    nmi = bytes([
+        0x38,                    # SEC
+        0xA5, 0x00,              # LDA $00
+        0xE9, step,              # SBC #step
+        0x85, 0x00,              # STA $00
+        0xA5, 0x01,              # LDA $01
+        0xE9, 0x00,              # SBC #$00
+        0x85, 0x01,              # STA $01
+        0xA5, 0x01,              # LDA $01 (reload AT_HI after STA $01)
+        0xC9, 0x00,              # CMP #$00 (hi byte)
+        0xD0, 0x0A,              # BNE done
+        0xA5, 0x00,              # LDA $00
+        0xC9, 0x00,              # CMP #$00 (lo byte)
+        0xD0, 0x04,              # BNE done
+        0xA9, 0x01,              # LDA #$01
+        0x85, 0x02,              # STA $02
+        0x40,                    # RTI
+    ])
+    return make_rom(reset, nmi)
+
+
+def _make_countdown_mut_rom(N, body_bytes):
+    reset = bytes([
+        0x78, 0xA2, 0xFF, 0x9A,
+        0xA9, N, 0x85, 0x00,
+        0xA9, 0x80, 0x8D, 0x00, 0x20,
+        0x4C, 0x0D, 0x80,
+    ])
+    nmi = bytes(body_bytes) + bytes([
+        0xD0, 0x04,
+        0xA9, 0x01, 0x85, 0x01,
+        0x40,
+    ])
+    return make_rom(reset, nmi)
+
+
+def _split_toy_v2_parts(P, child0_pot=None, child1_pot=None, child0_h=0, child1_h=0,
+                        split_bit=0, child0_bit=0, child1_bit=1, bound_override=None):
+    """Build a valid 10-member RLFT v2 cert splitting member 1 (speed=0) on $00 bit 0."""
+    pt = _import_v2_helpers()
+    t_exact = toy_min_steps_oracle(P, v=4)
+    bound_t = t_exact if bound_override is None else bound_override
+
+    def nmi_m(h, spd, targets, extra_ram=()):
+        ram = sorted(list(extra_ram) + [
+            (0x0002, spd, 0xFF),
+            (0x0003, 0x00, 0xFF),
+            (0x01FD, 0xA4, 0xFF),
+            (0x01FE, 0x09, 0xFF),
+            (0x01FF, 0x80, 0xFF),
+        ])
+        return member_rec(
+            h=h, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+            s=(0xFC, 0xFF), p=(0xA4, 0xFF),
+            nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            min_until_tick=20000, ram=ram, default_targets=targets,
+        )
+
+    m1_parent = member_rec(
+        h=0, kind=KIND_SPLIT, pc=0x8040, stop_pc=0x0000, started=TB_TRUE,
+        s=(0xFC, 0xFF), p=(0xA4, 0xFF),
+        nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+        nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+        min_until_tick=20000,
+        ram=[
+            (0x0002, 0, 0xFF),
+            (0x0003, 0x00, 0xFF),
+            (0x01FD, 0xA4, 0xFF),
+            (0x01FE, 0x09, 0xFF),
+            (0x01FF, 0x80, 0xFF),
+        ],
+        split_bit=split_bit, aux0=8, aux1=9,
+    )
+    p1 = pt.pot_up(0, 1, 0, P - 4, P + 5, 4)
+    members = [
+        member_rec(
+            h=bound_t, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+            a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+            nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+            nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+            min_until_tick=0, ram=[(0, 0, 0xFF), (1, 0, 0xFF), (2, 0, 0xFF), (3, 0, 0xFF)],
+            default_targets=[1],
+        ),
+        m1_parent,                                                     # 1: split
+        nmi_m(1, 0, [2, 7]),                                           # 2
+        nmi_m(0, 1, [1, 2, 4]),                                        # 3
+        nmi_m(0, 2, [3, 5, 7]),                                        # 4
+        nmi_m(0, 3, [4, 6]),                                           # 5
+        nmi_m(0, 4, [5, 6]),                                           # 6
+        all_states_member(),                                           # 7
+        nmi_m(child0_h, 0, [1, 3], extra_ram=[(0x0000, child0_bit, 1)]),  # 8
+        nmi_m(child1_h, 0, [1, 3], extra_ram=[(0x0000, child1_bit, 1)]),  # 9
+    ]
+    pots = [
+        pt.pot_const(),
+        p1,
+        pt.pot_up(0, 1, P - 3, P - 2, 0, 1),
+        pt.pot_up(0, 1, 0, P - 3, P + 2, 4),
+        pt.pot_up(0, 1, 0, P - 1, P, 4),
+        pt.pot_up(0, 1, 0, P - 1, P - 1, 4),
+        pt.pot_up(0, 1, 0, P - 1, P - 1, 4),
+        pt.pot_const(),
+        p1 if child0_pot is None else child0_pot,
+        p1 if child1_pot is None else child1_pot,
+    ]
+    return pt.pack_cert_v2(bound_t, [(0x0003, 0x01, 0xFF)], members, pots, all_states_idx=7), bound_t
+
+
+class LiftCheckV2AttackTests(unittest.TestCase):
+    """Round 8 soundness attacks against RLFT v2 (`cert_v2.rt`, `pot.rt`)."""
+
+    def assertRejected(self, res, msg=""):
+        self.assertNotEqual(res.returncode, 0, f"FALSELY ACCEPTED ({msg}): stdout={res.stdout!r}")
+        self.assertNotIn("accepted ", res.stdout, f"FALSELY ACCEPTED ({msg}): stdout={res.stdout!r}")
+
+    def assertAccepted(self, res, bound):
+        self.assertEqual(res.returncode, 0, res.stderr)
+        line = res.stdout.strip()
+        self.assertTrue(line.startswith(f"accepted {bound} "), f"expected 'accepted {bound} ...', got {line!r}")
+
+    # 1. Ground-truth oracle vs accepted bound and off-by-one boundary rejections.
+    def test_v2_oracle_exact_bounds_and_off_by_one_rejected(self):
+        pt = _import_v2_helpers()
+        for P in (10, 15, 16, 17, 20, 40, 255, 256, 257, 400):
+            with self.subTest(P=P):
+                t_true = toy_min_steps_oracle(P, v=4)
+                rom = pt.make_toy_rom(P, v=4)
+                cert, bound_t = pt.build_toy_v2_cert(P)
+                self.assertEqual(bound_t, t_true, f"oracle mismatch at P={P}: {t_true} vs {bound_t}")
+                self.assertAccepted(run_liftcheck(rom, cert), t_true)
+                # Off-by-one bound_t = t_true + 1 must always be rejected.
+                bad, _ = pt.build_toy_v2_cert(P, bound_override=t_true + 1)
+                self.assertRejected(run_liftcheck(rom, bad), f"P={P} T+1")
+
+    def test_v2_boundary_potentials_limit_div_range_and_wrap(self):
+        pt = _import_v2_helpers()
+        P = 400
+        t_true = toy_min_steps_oracle(P, v=4)
+        rom = pt.make_toy_rom(P, v=4)
+        good_cert, _ = pt.build_toy_v2_cert(P)
+        self.assertAccepted(run_liftcheck(rom, good_cert), t_true)
+
+        # Off-by-one pot_limit (+1..+4) on every member while raising bound_t by 1.
+        for ld in (1, 2, 3, 4):
+            bad, _ = pt.build_toy_v2_cert(P, bound_override=t_true + 1, limit_delta=ld)
+            self.assertRejected(run_liftcheck(rom, bad), f"limit_delta={ld}, T+1")
+
+        # Mutate individual member PotRecs: limit +1, div -1, div +1, w_min/w_max gaps.
+        def mut_pot(member_idx, pot_tuple, bound=None):
+            # PotRec table is last 8 * 16 bytes.
+            buf = bytearray(good_cert)
+            off = len(buf) - (8 - member_idx) * 16
+            d, div, wl, wh, wmin, wmax, lim = pot_tuple
+            struct.pack_into("<BBHHHHHI", buf, off, d, 0, div, wl, wh, wmin, wmax, lim)
+            if bound is not None:
+                struct.pack_into("<I", buf, 8, bound)
+            return bytes(buf)
+
+        # Member 1: w_max + 1 (P-3), pot_limit + 1, pot_div 3, pot_div 0.
+        self.assertRejected(run_liftcheck(rom, mut_pot(1, pt.pot_up(0, 1, 0, P - 3, P + 5, 4))), "m1 w_max+1")
+        self.assertRejected(run_liftcheck(rom, mut_pot(1, pt.pot_up(0, 1, 0, P - 4, P + 6, 4))), "m1 lim+1")
+        self.assertRejected(run_liftcheck(rom, mut_pot(1, pt.pot_up(0, 1, 0, P - 4, P + 5, 3))), "m1 div=3")
+        self.assertRejected(run_liftcheck(rom, mut_pot(1, pt.pot_up(0, 1, 0, P - 4, P + 5, 0))), "m1 div=0")
+        self.assertRejected(run_liftcheck(rom, mut_pot(1, pt.pot_up(0, 1, 1, P - 4, P + 5, 4))), "m1 w_min=1 gap")
+        # Member 2: leave a reachable gap at P-3 (rejected); shrinking out unreachable (P-2, 0) stays accepted.
+        self.assertRejected(run_liftcheck(rom, mut_pot(2, pt.pot_up(0, 1, P - 2, P - 2, 0, 1))), "m2 gap at P-3")
+        self.assertAccepted(run_liftcheck(rom, mut_pot(2, pt.pot_up(0, 1, P - 3, P - 3, 0, 1))), t_true)
+        # Member 3 (speed 1): shrinking w_max to P-4 leaves reachable (P-3, 1) uncovered.
+        self.assertRejected(run_liftcheck(rom, mut_pot(3, pt.pot_up(0, 1, 0, P - 4, P + 2, 4))), "m3 gap at P-3")
+        # Member 6 (speed 4): pot_limit + 1 breaks self-loop potential inequality.
+        self.assertRejected(run_liftcheck(rom, mut_pot(6, pt.pot_up(0, 1, 0, P - 1, P, 4))), "m6 lim+1")
+        self.assertRejected(run_liftcheck(rom, mut_pot(6, pt.pot_up(0, 1, 0, P - 1, P - 1, 3))), "m6 div=3")
+        # AllStates (member 7) carrying non-CONST PotRec must be rejected.
+        self.assertRejected(run_liftcheck(rom, mut_pot(7, pt.pot_up(0, 1, 0, 10, 10, 1))), "AllStates non-const")
+        # Init member (member 0) with w_min != 0 on POT_UP must be rejected.
+        self.assertRejected(run_liftcheck(rom, mut_pot(0, pt.pot_up(0, 1, 1, 10, 10, 1))), "init w_min!=0")
+
+        # POT_DOWN off-by-one on countdown timer.
+        N = 20
+        rom_cd = pt.make_countdown_rom(N)
+        m_cd = [
+            member_rec(
+                h=N, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+                a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+                nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=0, ram=[(0, 0, 0xFF), (1, 0, 0xFF)], default_targets=[1],
+            ),
+            member_rec(
+                h=0, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+                s=(0xFC, 0xFF), p=(0xA4, 0xFF),
+                nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=20000,
+                ram=[(1, 0, 0xFF), (0x01FD, 0xA4, 0xFF), (0x01FE, 0x0D, 0xFF), (0x01FF, 0x80, 0xFF)],
+                default_targets=[1],
+            ),
+            all_states_member(),
+        ]
+        # pot_limit = 0 instead of 1 gives h = N at entry, claiming N+1 (false!).
+        m_cd_bad = [dict(m_cd[0], h=N + 1), m_cd[1], m_cd[2]]
+        self.assertRejected(
+            run_liftcheck(rom_cd, pt.pack_cert_v2(
+                N + 1, [(1, 1, 0xFF)], m_cd_bad,
+                [pt.pot_const(), pt.pot_down(0, pt.WORD_8BIT, 1, N, 0, 1), pt.pot_const()],
+            )),
+            "POT_DOWN pot_limit=0 claiming N+1",
+        )
+
+    def test_v2_wordtrack_write_and_aliasing_attacks_rejected(self):
+        pt = _import_v2_helpers()
+        P = 400
+        cert, _ = pt.build_toy_v2_cert(P)
+        # Each hook drastically reduces the true minimum below T_oracle(400) = 102.
+        hooks = [
+            ("zp_x_clobber_hi", bytes([0xA2, 0x01, 0xA9, 0xFF, 0x95, 0x00])),              # STA $00,X
+            ("abs_x_clobber_hi", bytes([0xA2, 0x01, 0xA9, 0xFF, 0x9D, 0x00, 0x00])),       # STA $0000,X
+            ("abs_y_wrap_clobber_hi", bytes([0xA0, 0x02, 0xA9, 0xFF, 0x99, 0xFF, 0xFF])),  # STA $FFFF,Y -> $0001
+            ("izy_clobber_hi", bytes([0xA9, 0x01, 0x85, 0x10, 0xA9, 0x00, 0x85, 0x11,
+                                      0xA0, 0x00, 0xA9, 0xFF, 0x91, 0x10])),               # STA ($10),Y -> $01
+            ("rmw_asl_hi", bytes([0x06, 0x01])),                                           # ASL $01
+            ("rmw_rol_hi", bytes([0x26, 0x01])),                                           # ROL $01
+            ("mirror_sta_0801", bytes([0xA9, 0xFF, 0x8D, 0x01, 0x08])),                    # STA $0801 (mirror of $01)
+            ("stx_hi", bytes([0xA2, 0xFF, 0x86, 0x01])),                                   # STX $01
+            ("sty_hi", bytes([0xA0, 0xFF, 0x84, 0x01])),                                   # STY $01
+            ("sta_1000_mirror_lo", bytes([0xA9, 0xFF, 0x8D, 0x00, 0x10])),                 # STA $1000 (mirror of $00)
+        ]
+        for label, hook in hooks:
+            with self.subTest(hook=label):
+                rom = _make_toy_rom_with_hook(P, hook=hook)
+                self.assertRejected(run_liftcheck(rom, cert), label)
+
+        # SEC injected right before BCC forces carry=1 so pos_hi increments every frame (true min = 2).
+        rom_sec = _make_toy_rom_with_hook(P, inject_before_bcc=bytes([0x38]))
+        self.assertRejected(run_liftcheck(rom_sec, cert), "SEC before BCC")
+
+        # ADC #$01 on pos_hi instead of ADC #$00 adds 256 per frame (true min = 2).
+        rom_adc1 = _make_toy_rom_with_hook(P, adc_hi_idiom=True, hi_adc_imm=0x01)
+        self.assertRejected(run_liftcheck(rom_adc1, cert), "ADC #$01 on pos_hi")
+
+        # Countdown ROM replacing DEC $00 with ASL $00 or immediate goal write.
+        N = 200
+        rom_cd = pt.make_countdown_rom(N)
+        m_cd = [
+            member_rec(
+                h=N, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+                a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+                nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=0, ram=[(0, 0, 0xFF), (1, 0, 0xFF)], default_targets=[1],
+            ),
+            member_rec(
+                h=0, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+                s=(0xFC, 0xFF), p=(0xA4, 0xFF),
+                nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=20000,
+                ram=[(1, 0, 0xFF), (0x01FD, 0xA4, 0xFF), (0x01FE, 0x0D, 0xFF), (0x01FF, 0x80, 0xFF)],
+                default_targets=[1],
+            ),
+            all_states_member(),
+        ]
+        cd_cert = pt.pack_cert_v2(
+            N, [(1, 1, 0xFF)], m_cd,
+            [pt.pot_const(), pt.pot_down(0, pt.WORD_8BIT, 1, N, 1, 1), pt.pot_const()],
+        )
+        self.assertAccepted(run_liftcheck(rom_cd, cd_cert), N)
+        self.assertRejected(run_liftcheck(_make_countdown_mut_rom(N, [0x06, 0x00]), cd_cert), "countdown ASL $00")
+        self.assertRejected(run_liftcheck(_make_countdown_mut_rom(N, [0xE6, 0x00]), cd_cert), "countdown INC $00")
+
+    def test_v2_kind_split_disagreements_rejected(self):
+        pt = _import_v2_helpers()
+        P = 400
+        rom = pt.make_toy_rom(P, v=4)
+        valid_split, t_true = _split_toy_v2_parts(P)
+        self.assertAccepted(run_liftcheck(rom, valid_split), t_true)
+
+        p1 = pt.pot_up(0, 1, 0, P - 4, P + 5, 4)
+        bad_cases = [
+            ("c0_diff_limit", dict(child0_pot=pt.pot_up(0, 1, 0, P - 4, P + 6, 4))),
+            ("c1_diff_limit", dict(child1_pot=pt.pot_up(0, 1, 0, P - 4, P + 4, 4))),
+            ("c0_diff_div", dict(child0_pot=pt.pot_up(0, 1, 0, P - 4, P + 5, 3))),
+            ("c0_diff_wmax", dict(child0_pot=pt.pot_up(0, 1, 0, P - 5, P + 5, 4))),
+            ("c0_const", dict(child0_pot=pt.pot_const())),
+            ("c1_diff_word", dict(child1_pot=pt.pot_up(2, 1, 0, P - 4, P + 5, 4))),
+            ("same_split_bit_value", dict(child1_bit=0)),
+            ("split_bit_8", dict(split_bit=8)),
+            ("c0_higher_h", dict(child0_h=1)),
+        ]
+        for label, kwargs in bad_cases:
+            with self.subTest(case=label):
+                cert, _ = _split_toy_v2_parts(P, **kwargs)
+                self.assertRejected(run_liftcheck(rom, cert), label)
+
+    def test_v2_missing_target_and_unlisted_edge_rejected(self):
+        pt = _import_v2_helpers()
+        P = 400
+        rom = pt.make_toy_rom(P, v=4)
+        good_cert, _ = pt.build_toy_v2_cert(P)
+        # Target table for build_toy_v2_cert:
+        #   m0: [1] (idx 0)
+        #   m1: [1, 3] (idx 1, 2)  <-- drop target 3 (Right-held edge!)
+        # Header: gc=1, mc=8, rc=34, ic=0, tc=14.
+        gc, mc, rc, ic, tc = struct.unpack_from("<5I", good_cert, 24)
+        t_off = 64 + 4 * gc + 56 * mc + 4 * rc + 16 * ic
+        # Rewrite m1's default_targets len from 2 to 1 (drops the unlisted Right-held edge -> m3).
+        m1_off = 64 + 4 * gc + 56 * 1
+        bad_drop_edge = bytearray(good_cert)
+        struct.pack_into("<H", bad_drop_edge, m1_off + 42, 1)
+        self.assertRejected(run_liftcheck(rom, bytes(bad_drop_edge)), "m1 drops target m3")
+        # Rewrite m4's default_targets to point away from m7 (AllStates).
+        bad_tgt = bytearray(good_cert)
+        # Verify m1 target [1, 3] -> [1, 1] leaves Right-held edge uncovered.
+        struct.pack_into("<I", bad_tgt, t_off + 2 * 4, 1)
+        self.assertRejected(run_liftcheck(rom, bytes(bad_tgt)), "m1 target 3 replaced with 1")
+
+    def test_v2_dmc_and_nmi_timing_edges(self):
+        pt = _import_v2_helpers()
+        P = 400
+        t_true = toy_min_steps_oracle(P, v=4)
+        # DMC activated mid-NMI with require_dmc_silent=True must be rejected.
+        rom_dmc = _make_toy_rom_with_hook(P, hook=bytes([0xA9, 0x10, 0x8D, 0x15, 0x40]))
+        cert, _ = pt.build_toy_v2_cert(P)
+        cert_dmc = bytearray(cert)
+        struct.pack_into("<H", cert_dmc, 6, 2)  # FLAG_REQUIRE_DMC_SILENT
+        self.assertRejected(run_liftcheck(rom_dmc, bytes(cert_dmc)), "DMC active with flag")
+
+        # Stack-page watched word ($01FD) under NMI must lose tracking and reject.
+        reset_s = bytes([
+            0x78, 0xA2, 0xFF, 0x9A,
+            0xA9, 0x10, 0x8D, 0xFD, 0x01,
+            0xA9, 0x80, 0x8D, 0x00, 0x20,
+            0x4C, 0x0E, 0x80,
+        ])
+        nmi_s = bytes([0xC6, 0xFD, 0x01, 0xD0, 0x04, 0xA9, 0x01, 0x85, 0x01, 0x40])
+        rom_s = make_rom(reset_s, nmi_s)
+        ms = [
+            member_rec(
+                h=16, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+                a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+                nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=0, ram=[(1, 0, 0xFF)], default_targets=[1],
+            ),
+            member_rec(
+                h=0, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+                s=(0xFC, 0xFF), p=(0xA4, 0xFF),
+                nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=20000, ram=[(1, 0, 0xFF)], default_targets=[1],
+            ),
+            all_states_member(),
+        ]
+        self.assertRejected(
+            run_liftcheck(rom_s, pt.pack_cert_v2(
+                16, [(1, 1, 0xFF)], ms,
+                [pt.pot_const(), pt.pot_down(0x01FD, pt.WORD_8BIT, 1, 16, 1, 1), pt.pot_const()],
+            )),
+            "stack-page watched word $01FD",
+        )
+
+    def test_v2_sbc16_countdown_oracle_and_forgery(self):
+        pt = _import_v2_helpers()
+        N = 300
+        rom_ok = _make_sbc16_countdown_rom(N, step=1)
+        rom_fast = _make_sbc16_countdown_rom(N, step=2)  # true min = 150, not 300!
+        members = [
+            member_rec(
+                h=N, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+                a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+                nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=0, ram=[(0, 0, 0xFF), (1, 0, 0xFF), (2, 0, 0xFF)],
+                default_targets=[1],
+            ),
+            member_rec(
+                h=0, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+                s=(0xFC, 0xFF), p=(0xA4, 0xFF),
+                nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=20000,
+                ram=[(2, 0, 0xFF), (0x01FD, 0xA4, 0xFF), (0x01FE, 0x15, 0xFF), (0x01FF, 0x80, 0xFF)],
+                default_targets=[1],
+            ),
+            all_states_member(),
+        ]
+        pots = [pt.pot_const(), pt.pot_down(0, 1, 1, N, 1, 1), pt.pot_const()]
+        cert_ok = pt.pack_cert_v2(N, [(2, 1, 0xFF)], members, pots)
+        self.assertAccepted(run_liftcheck(rom_ok, cert_ok), N)
+        # Claiming N + 1 must be rejected.
+        bad_h = [dict(members[0], h=N + 1), members[1], members[2]]
+        self.assertRejected(run_liftcheck(rom_ok, pt.pack_cert_v2(N + 1, [(2, 1, 0xFF)], bad_h, pots)), "sbc16 N+1")
+        # Claiming N on step=2 ROM (true min 150) must be rejected.
+        self.assertRejected(run_liftcheck(rom_fast, cert_ok), "sbc16 step=2 claiming N=300")
+
+    def test_v2_header_body_confusion_truncation_overlength_and_dups(self):
+        pt = _import_v2_helpers()
+        P = 400
+        rom = pt.make_toy_rom(P, v=4)
+        good_v2, t_true = pt.build_toy_v2_cert(P)
+        gc, mc, rc, ic, tc = struct.unpack_from("<5I", good_v2, 24)
+        v1_body_len = len(good_v2) - mc * 16
+
+        # v2 header + v1 body (missing pot table).
+        self.assertRejected(run_liftcheck(rom, good_v2[:v1_body_len]), "v2 header + v1 body")
+        # v1 header + v2 body (extra pot bytes forwarded to v1 checker).
+        v1_hdr_v2_body = bytearray(good_v2)
+        struct.pack_into("<H", v1_hdr_v2_body, 4, 1)
+        self.assertRejected(run_liftcheck(rom, bytes(v1_hdr_v2_body)), "v1 header + v2 body")
+        # Truncations and trailing bytes.
+        for label, blob in (
+            ("trunc_1", good_v2[:-1]),
+            ("trunc_16", good_v2[:-16]),
+            ("trunc_hdr", good_v2[:32]),
+            ("over_1", good_v2 + b"\x00"),
+            ("over_16", good_v2 + b"\x00" * 16),
+            ("ver_0", good_v2[:4] + b"\x00\x00" + good_v2[6:]),
+            ("ver_3", good_v2[:4] + b"\x03\x00" + good_v2[6:]),
+            ("bad_flags", good_v2[:6] + b"\x04\x00" + good_v2[8:]),
+            ("bad_reserved", good_v2[:48] + b"\x01" + good_v2[49:]),
+            ("bad_prg_len", good_v2[:44] + struct.pack("<I", 32768) + good_v2[48:]),
+            ("zero_goals", good_v2[:24] + struct.pack("<I", 0) + good_v2[28:]),
+            ("zero_members", good_v2[:28] + struct.pack("<I", 0) + good_v2[32:]),
+            ("zero_max_nodes", good_v2[:20] + struct.pack("<I", 0) + good_v2[24:]),
+        ):
+            with self.subTest(case=label):
+                self.assertRejected(run_liftcheck(rom, blob), label)
+
+        # Duplicate identical member (valid at t_true, still rejects t_true + 1).
+        dup_ok, _ = _split_toy_v2_parts(P)  # exercises extra valid members
+        self.assertAccepted(run_liftcheck(rom, dup_ok), t_true)
+        dup_bad, _ = _split_toy_v2_parts(P, bound_override=t_true + 1)
+        self.assertRejected(run_liftcheck(rom, dup_bad), "split T+1")
+
+    def test_v2_sbc_clear_carry_u32_limit_and_oob_indices(self):
+        pt = _import_v2_helpers()
+        N = 300
+        # Replacing SEC with CLC before SBC #$01 subtracts 2 per frame (true min = 150, not 300).
+        rom_clc = bytearray(_make_sbc16_countdown_rom(N, step=1))
+        # iNES header (16) + NMI at offset 0x40: first byte is SEC (0x38) -> CLC (0x18).
+        self.assertEqual(rom_clc[16 + 0x40], 0x38)
+        rom_clc[16 + 0x40] = 0x18
+        members = [
+            member_rec(
+                h=N, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+                a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+                nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=0, ram=[(0, 0, 0xFF), (1, 0, 0xFF), (2, 0, 0xFF)],
+                default_targets=[1],
+            ),
+            member_rec(
+                h=0, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+                s=(0xFC, 0xFF), p=(0xA4, 0xFF),
+                nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+                nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                min_until_tick=20000,
+                ram=[(2, 0, 0xFF), (0x01FD, 0xA4, 0xFF), (0x01FE, 0x15, 0xFF), (0x01FF, 0x80, 0xFF)],
+                default_targets=[1],
+            ),
+            all_states_member(),
+        ]
+        pots = [pt.pot_const(), pt.pot_down(0, 1, 1, N, 1, 1), pt.pot_const()]
+        cert_cd = pt.pack_cert_v2(N, [(2, 1, 0xFF)], members, pots)
+        self.assertRejected(run_liftcheck(bytes(rom_clc), cert_cd), "SBC with CLC instead of SEC")
+
+        # Huge pot_limit = 0xFFFFFFFF, pot_div = 65535 on toy ROM must be rejected.
+        P = 400
+        rom = pt.make_toy_rom(P, v=4)
+        good_v2, _ = pt.build_toy_v2_cert(P)
+        huge = bytearray(good_v2)
+        p1_off = len(huge) - 7 * 16
+        struct.pack_into("<BBHHHHHI", huge, p1_off, pt.POT_UP, 0, 65535, 0, 1, 0, P - 4, 0xFFFFFFFF)
+        struct.pack_into("<I", huge, 8, 65536)
+        self.assertRejected(run_liftcheck(rom, bytes(huge)), "u32::MAX pot_limit")
+
+        # Out-of-bounds init_member and all_states_member rejected.
+        bad_init = bytearray(good_v2)
+        struct.pack_into("<I", bad_init, 12, 8)
+        self.assertRejected(run_liftcheck(rom, bytes(bad_init)), "oob init_member")
+        bad_as = bytearray(good_v2)
+        struct.pack_into("<I", bad_as, 16, 8)
+        self.assertRejected(run_liftcheck(rom, bytes(bad_as)), "oob all_states_member")
+
+
 if __name__ == "__main__":
     unittest.main()
