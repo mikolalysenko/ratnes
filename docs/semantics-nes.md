@@ -7,23 +7,6 @@ directly on the Rattle implementation versus in `specs/`/`proofs/`, and what rem
 See [design.md](design.md) for the machine model and [proving.md](proving.md) for proof
 conventions.
 
-## Modeled console revision
-
-With default settings (`region = ntsc`, `PowerOn::default()`), `crates/nes` models a
-**front-loading NES-001** with a **post-mid-1990 RP2A03G** CPU (same DMC implicit-stop behaviour
-as RP2A03H), an **RP2C02G** PPU, two standard 4021 controllers on `$4016`/`$4017`, and an empty
-expansion port. See [nondeterminism.md](nondeterminism.md#modeled-console-revision) for the exact
-evidence in the code, how `PowerOn` parameters select across revisions/power-up states, and which
-chip-level options (`ResetWiring::FrontLoader`, `Ppu::power_on_vblank` /
-`power_on_sprite_overflow`, `Ppu::oam_prerender_copy`, `Apu::swapped_duty`) are not yet wired into
-`nes::PowerOn`.
-
-Hardware sources for console variants:
-[`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout),
-[`Controller_reading`](https://www.nesdev.org/wiki/Controller_reading),
-[`DMA#Register_conflicts`](https://www.nesdev.org/wiki/DMA#Register_conflicts),
-[`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state).
-
 ## Files
 
 - [`crates/nes/specs/Clock.antt`](../crates/nes/specs/Clock.antt): `cpu_div`, `ppu_div`,
@@ -288,15 +271,12 @@ All 42 theorems (plus helper definitions `DmcSilent`, `PpuTickStepHyp`, and `ite
 - `DendySteadyThreeDots`: for `1 ≤ w ≤ 5`, `dots_in_cycle Dendy w ≡ 3` and `next_wait Dendy w ≡ w`.
 - `AlignmentShiftsDotOffsets`: `dot_offsets_from (w + s) step (lim + s) fuel ≡ map (λ x. x + s) (dot_offsets_from w step lim fuel)`.
 - `AlignmentShiftsPowerOn`: power-on `alignment` shifts the `k`-th dot completion master clock by `alignment % ppu_div r`.
-- `TimingInstantsOrdered`: for every region, `read_at < write_at < lines_at < cpu_div`. **Model
-  property, not a hardware claim** (see [Qualifications](#qualifications-on-model-theorems) below).
+- `TimingInstantsOrdered`: for every region, `read_at < write_at < lines_at < cpu_div`.
 
 ### Controller ports
 - `PortsReadStrobeReloads`: when `out_strobe ≡ true`, reading reloads `shift = pads` and returns `pads[port] & 1`.
 - `PortsReadReleaseShifts`: when `out_strobe ≡ false` and `oe ≡ 0`, reading and releasing `port` returns `shift[port] & 1` and shifts `(shift[port] / 2) | 128`.
-- `PortsContiguousReadNoShift`: holding `/OE` low across contiguous reads does not shift
-  `shift`. **NES-001 / AV Famicom model only** (see
-  [Qualifications](#qualifications-on-model-theorems) below).
+- `PortsContiguousReadNoShift`: holding `/OE` low across contiguous reads does not shift `shift`.
 - `PadsOnlyViaPortsRead`: `cpu_read_spec` ignores `pads` at every address except `$4016` and `$4017`.
 - `PadsOnlyViaPortsWrite`: `cpu_write_spec` ignores `pads` at every address (including `$4016`).
 
@@ -311,87 +291,6 @@ All 42 theorems (plus helper definitions `DmcSilent`, `PpuTickStepHyp`, and `ite
 - `CpuWriteBelow2000PreservesOtherRam`: every index `i ≠ addr % 2048` is unchanged.
 - `CpuReadBelow2000`: reading below `$2000` returns `(ram[addr % 2048], 0)` and updates only `bus`.
 - `CountersDoNotSteer`: over `cycle_spec`, two consoles equal except in `counters` remain equal except in `counters` and produce identical output.
-
-### Qualifications on model theorems
-
-Two theorems in `crates/nes/specs/Theorems.antt` are true of ratnes's model rather than of every
-NES/Famicom hardware variant:
-
-- **`TimingInstantsOrdered`** ([`Theorems.antt:76-80`](../crates/nes/specs/Theorems.antt)):
-  - *What it assumes:* the sub-cycle constants in `timing_spec`
-    ([`Clock.antt:37-65`](../crates/nes/specs/Clock.antt)), which follow Mesen's sub-cycle layout
-    (NTSC `5, 7, 11, 12`; PAL `7, 9, 15, 16`; Dendy `6, 8, 14, 15`).
-  - *Why it is not a hardware requirement:* on the 2A03
-    ([`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout)), every CPU cycle is either a read
-    (`R/W` high) or a write (`R/W` low), never both, so hardware defines no ordering between
-    `read_at` and `write_at`. In [`pinning.md`](pinning.md), NTSC `read_at = 5` is **not pinned**
-    (`4` and `6` both pass), NTSC `write_at = 7` and `lines_at = 11` are **pinned one way**
-    (`≤ 7`, `≤ 11`), and PAL/Dendy sub-cycle instants are all `UNPINNED`.
-  - *Proved vs assumed:* proved unconditionally in
-    [`Facts.antt:138-141`](../crates/nes/specs/Facts.antt) (`(omega, omega, omega)` on the
-    literal table entries). It is not assumed as a hardware axiom by downstream crates.
-- **`PortsContiguousReadNoShift`**
-  ([`Theorems.antt:108-115`](../crates/nes/specs/Theorems.antt)):
-  - *What it assumes:* `out_strobe = false`, `oe` already holding the same port bit (`1` for
-    `$4016`, `2` for `$4017`), `length p.shift = 2`, and two standard 4021 controllers wired with
-    **NES-001 / AV Famicom** `/OE` rising-edge clocking and 2A03 contiguous-read `/OE` hold
-    ([`Controller_reading`](https://www.nesdev.org/wiki/Controller_reading),
-    [`DMA#Register_conflicts`](https://www.nesdev.org/wiki/DMA#Register_conflicts)).
-  - *Where it does not hold:* original RF Famicom, Twin Famicom, and Famicom Titler clock the
-    controller shift register on every read cycle rather than holding `/OE` low across contiguous
-    reads. (On PAL RP2A07, the DMA extra-read conflict itself is suppressed.)
-  - *Proved vs assumed:* proved unconditionally in
-    [`Facts.antt:164-170`](../crates/nes/specs/Facts.antt) directly from `ports_read_port` and
-    `ports_finish_bus` in [`Ports.antt`](../crates/nes/specs/Ports.antt). Downstream, R1's `ports`
-    requirement ([`Machine.antt:623`](../crates/lift/specs/Machine.antt),
-    [semantics-r1.md](semantics-r1.md)) relies on it under the NES-001 standard-controller
-    assumption documented in [semantics-lift.md](semantics-lift.md).
-
-## DMA corner cases (issue #24)
-
-Hardware references: [`DMA`](https://www.nesdev.org/wiki/DMA),
-[`DMA#Bugs`](https://www.nesdev.org/wiki/DMA#Bugs),
-[`DMA#Register_conflicts`](https://www.nesdev.org/wiki/DMA#Register_conflicts),
-[`APU_DMC`](https://www.nesdev.org/wiki/APU_DMC).
-
-| Corner case (issue #24) | What the code does | What NESdev says | Test pinning status |
-|---|---|---|---|
-| **Finding 1:** Implicit-stop DMC DMA abort / unexpected reload | `Dma::finish_dmc_read` sets `dmc_after_load = 3` after a load `DmcRead` (`dma.rt:249-256`). In `update_dmc_after_apu` (`lib.rt:441-496`) and `note_dmc_output_empty` (`dma.rt:228-243`): when `dmc_after_load == 3` (same APU cycle) and `unexpected_dmc_reload == true`, schedules a 4-cycle reload DMA (`Halt`, `dmc_wait_get = false`); when `false`, performs 0 extra cycles (and re-requests pending sample byte on next rollover if `dmc_before.is_some()`). When `dmc_after_load == 1` (previous APU cycle) and `!dmc_active`, schedules 1-cycle `Abort` on next PUT cycle (dropped if CPU writes). | Matches `DMA#Bugs`: post-mid-1990 RP2A03G/H performs an unexpected 4-cycle reload DMA on same-APU-cycle implicit stop (earlier revisions do not); previous-APU-cycle implicit stop performs a 1-cycle abort on the next PUT cycle, dropped on a CPU write cycle. | **Pinned.** `tests/test_console.py::test_implicit_stop_unexpected_reload_parameter`, `test_implicit_stop_abort_dropped_on_write_cycle`, AccuracyCoin `Implicit DMA Abort` (147/147 pass). `dmc_after_load = 3` is pinned both ways in [`pinning.md`](pinning.md). |
-| **Finding 4:** `Abort` vs pending OAM DMA on PUT cycle | In `Dma::step` (`dma.rt:323-347`, `Dma.antt:205-218`), on a PUT cycle (`!is_get`) with `dmc_phase == Abort`, `dmc_phase` clears to `Idle`. On `cpu_write == true` and `!oam_active`, returns `BusOwner::Cpu` (leaving `oam_pending` set to retry next cycle). On `cpu_write == false`, `!oam_active`, and `oam_pending == true`, the **current** code sets `oam_active = true; oam_have_byte = false;` and returns `HaltRepeat` (sharing the halt cycle rather than delaying OAM by 1 cycle). *(Note: the original issue #24 body described an earlier revision, `ee2947e`, that omitted this `oam_pending` activation.)* | On the 2A03 (`DMA`), DMA units can only halt the CPU on read cycles and share the halt cycle when both are active/pending (they overlap rather than serializing an extra halt cycle). | **None (marked `UNPINNED`).** [`pinning.md`](pinning.md) records that disabling the `if self.oam_pending` branch passes every hardware and synthetic test. |
-| **Finding 5:** `$4015` disable on a GET cycle 1 cycle before a delayed load DMA hits `Halt` | `Dma::start_dmc_disable` (`dma.rt:199-204`) sets `dmc_disable_delay = odd_cycle ? 3 : 2` and clears `dmc_enable_delay`. `advance_dmc_trigger` (`dma.rt:296-302`, `Dma.antt:162`) decrements `dmc_disable_delay` first and cancels only when `dmc_disable_delay == 0 && dmc_phase == DmcPhase::Delay`. Once `dmc_delay` reaches `0` and enters `Halt` (or `HaltNow`/`Dummy`/`Read`), an expiring `dmc_disable_delay` does **not** cancel it (see trace below). | `DMA` / `DMA#Bugs` document that explicit `$4015` disable acts with internal APU-cycle delay and can trigger a 1-cycle abort or let a reload run when close to a halt. The wiki summary reviewed does not give a worked example confirming or refuting cancelling a delayed load DMA specifically when disable is written on GET 1 cycle before `Delay -> Halt`. | **None for the `t=2` case.** `tests/test_console.py::test_dmc_disable_on_delayed_load_halt_does_not_cancel` records the current behaviour for `STX $4015; STA $4015`, where `STA` writes 4 cycles later (`t=4` GET or stalled to `t=6`), **not** at `t=2` (1 cycle before `Delay -> Halt`). `start_dmc_disable`'s `3`/`2` delay itself is pinned both ways by AccuracyCoin `Explicit DMA Abort` ([`pinning.md`](pinning.md)). |
-| **Finding 6:** Dead `dma_cancel_dmc` | Removed from `crates/nes/src/dma.rt` and `crates/nes/specs/Dma.antt`. | N/A | N/A |
-| **Section 5, item 1:** `read_dma_bus` `$4015` conflict on `DmcRead` | In `Nes::read_dma_bus` (`lib.rt:730-742`), when `!pal`, `cpu_addr ∈ $4000..=$401F`, `dma_addr & $1F == $15`, and `is_dmc == true`, the code calls `apu.read_status()` (clearing frame IRQ), sets `self.bus = ext`, calls `apu.dmc_supply(ext)`, and returns `(ext, 0, 0x4015)`. For `OamRead` (`is_dmc == false`), it returns `apu_val | (ext & 0x20)`. | As flagged in issue #24, `DMA#Register_conflicts` states the 2A03 reads from `$4015` internally and ignores the external DMA value; supplying `ext` to `apu.dmc_supply(ext)` and `self.bus` needs verification against the wiki/hardware. | **None for `is_dmc` + `$4015`.** `test_oam_dma_page_40_does_not_clear_frame_irq` runs with `cpu_addr` in `$8000`; `tests/test_region_dma.py` tests `HaltRepeat` on `$4015` and `DmcRead($C017)` cross-clocking `$4016`, not `DmcRead` hitting `$4015` while `cpu_addr ∈ $4000..=$401F`. |
-| **PAL 2A07 DMA register conflicts** | Suppressed on PAL `HaltRepeat` for `$2000..=$401F` (`lib.rt:581-590`, `is_ppu_status_read` at `lib.rt:834-844`) and gated on `!pal` in `read_dma_bus` (`lib.rt:726-728`). | 2A07 does not repeat reads of `$2002`/`$2007`/`$4015`/`$4016`/`$4017` during DMA halt cycles or cross-clock joypads on low-5-bit matches; dummy-read mechanism is unknown. | **Outcome pinned** by [`tests/test_region_dma.py`](../tests/test_region_dma.py); **mechanism `UNPINNED`**. |
-| **DMC delay constants** (`start_dmc_load`, `start_dmc_enable_delay`, `start_dmc_disable`) | `odd_cycle ? 3 : 2` for all three (`dma.rt:183, 194, 202`). | Load halts on GET of the 2nd following APU cycle; enable/disable windows track APU cycle parity. | `start_dmc_load`: **pinned one way** (`≥ 3`/`≥ 2`). `start_dmc_enable_delay`: **pinned one way** (`≥ 3`/`≥ 2`, AccuracyCoin `Delta Modulation Channel`). `start_dmc_disable`: **pinned both ways** (AccuracyCoin `Explicit DMA Abort`). See [`pinning.md`](pinning.md). |
-
-#### Trace of Finding 5 (`advance_dmc_trigger` and `test_dmc_disable_on_delayed_load_halt_does_not_cancel`)
-
-Starting from `STX $4015` (`$10`) at `t = 0`:
-
-- **GET parity (`t = 0` is GET, `odd_cycle = true`):** `start_dmc_load` sets `Delay`, `dmc_delay = 3`,
-  `dmc_wait_get = true`. `t = 1` (PUT): `delay 3 → 2`. `t = 2` (GET): `delay 2 → 1`. `t = 3` (PUT):
-  `delay 1 → 0`, `Delay → Halt`. `t = 4` (GET): `Halt → HaltNow`.
-  - If `$4015 = $00` writes at **`t = 2` (GET, 1 cycle before `Delay → Halt`)**: `disable_delay = 3`,
-    which decrements at `t = 3` (`2`, phase `Halt`), `t = 4` (`1`, phase `HaltNow`/`Dummy`), and
-    reaches `0` at `t = 5` (phase `Dummy` or `HaltNow`), where `phase == Delay` is false — **not
-    cancelled**.
-  - If `$4015 = $00` writes at **`t = 4` (GET, as in `STX $4015; STA $4015`)**: `cpu_write = true`
-    prevents halting on `t = 4`, `disable_delay = 3` is set, the CPU halts at `t = 5` (PUT,
-    `Dummy`), aligns at `t = 7` (PUT, `Read`, where `disable_delay` reaches `0` and fails
-    `phase == Delay`), and executes `DmcRead` at `t = 8` (4 stolen cycles → 24 total).
-  - By contrast, consecutive writes (`t = 0` GET `$10`, `t = 1` PUT `$00`) set `disable_delay = 2`,
-    which decrements to `0` at `t = 3` *before* `dmc_delay` is decremented in `advance_dmc_trigger`,
-    so `phase == Delay` holds and the load DMA **is** cancelled.
-- **PUT parity (`t = 0` is PUT, `odd_cycle = false`):** `start_dmc_load` sets `Delay`, `dmc_delay = 2`.
-  In `STX $4015; STA $4015`, the CPU halts at `t = 3` (GET, `STA` operand high byte), executes
-  `DmcRead` at `t = 5` (GET), and `STA $4015` does not write until `t = 6` (3 stolen cycles → 23
-  total), after the load DMA has already finished.
-
-Other remaining items from issue #24 (outside DMA): `cycle_spec` in
-[`MemoryMap.antt:299-306`](../crates/nes/specs/MemoryMap.antt) still uses unbounded `ℕ` `+`
-instead of `% 2 ^ 64` (unlike `Nes::cycle` and `nes_cycle_post`); cartridge bus visibility outside
-`$4020-$FFFF` (Finding 7), `OUT1`/`OUT2` latches (Finding 8), expansion input bits `D1`–`D4`, and
-reset pin 6-M2-clock timing remain unmodeled.
 
 ## Status of `cycle_spec` instance and R1 field mapping
 
@@ -559,15 +458,17 @@ with `run_frame` on both acceptance and rejection.
   read_at=7, write_at=9, lines_at=15)` and Dendy `(cpu_div=15, ppu_div=5, read_at=6,
   write_at=8, lines_at=14)` following the NTSC/Mesen sub-cycle layout. Neither is pinned by
   hardware tests.
-- **PAL 2A07 DMC DMA register conflicts (`UNPINNED` mechanism, #28 item 5):**
+- **PAL 2A07 DMC DMA register conflicts (`UNPINNED`, #28 item 5 & undecided list):**
   [DMA#Register_conflicts](https://www.nesdev.org/wiki/DMA#Register_conflicts) documents that
   the 2A07 fixes the 2A03's repeated reads of `$4016`/`$4017`, `$2007`, `$2002`, and `$4015`
   during DMC DMA and does not clock the other joypad on low 5-bit address matches, while the
-  exact dummy-read mechanism is not understood. As described in
-  [PAL 2A07 DMA register conflict suppression](#pal-2a07-dma-register-conflict-suppression-unpinned-mechanism)
-  above, PAL suppression is now implemented in `crates/nes` and `crates/exact/proofs/` and
-  pinned at the outcome level by [`tests/test_region_dma.py`](../tests/test_region_dma.py); the
-  unknown hardware dummy-read mechanism remains `UNPINNED`.
+  exact dummy-read mechanism is not understood. `crates/nes` currently keeps the 2A03
+  `HaltRepeat` and `read_dma_bus` behaviour in all regions (`UNPINNED`) because
+  `crates/exact/proofs/{BusPort,CpuPort,DmaPort,Wiring}.antt` currently prove region-independent
+  2A03 bus-port behaviour (`op Owner.HaltRepeat a _ _ = read a`, `op (Owner.DmcRead x) a _ _ =
+  dma x a`, 3-argument `is_ppu_status_read_spec`) for all `n : Nes`. Suppressing PAL DMC DMA
+  conflicts requires updating those four proof files in `crates/exact/proofs/` alongside
+  `crates/nes`.
 - **Dendy clone `swapped_duty` on `PowerOn`:** `Apu::swapped_duty` and
   `Apu::power_on_with_swapped_duty` are implemented and proved in `crates/apu` (see
   [semantics-apu.md](semantics-apu.md)); exposing a `swapped_duty` field on `nes::PowerOn`

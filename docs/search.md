@@ -86,13 +86,13 @@ prefix. The cartridge is part of the console.
 1. Test the root. Avoid takes precedence over goal, here and at every later
    frame boundary. An avoided root rules out every path. An admissible goal
    at the root wins with an empty list of moves.
-2. Expand live states breadth first. Each move holds `[pad, 0]` until the
-   next vertical blank, without reset. The producer keeps two frontiers of
-   savestates. It restores in place and stores one representative per full
-   `Nes::save` byte string in each new layer, including all counters. The 128-bit hash selects candidates. Every
-   hit compares the entire byte string, even after resizing the table.
-   A duplicate points to its representative. Clearing the table at the next
-   layer lets a later return to an earlier state be expanded again.
+2. Expand live states breadth first. For each edge, the
+   [checker](../crates/exact/src/audit.rt) copies its own representative
+   and runs one frame with `[pad, 0]` and reset off. The producer proposes
+   a target ID using the full `Nes::save` bytes as the key, counters
+   included. A 128-bit hash selects candidates. Every hit compares the
+   entire byte string. Clearing the table at the next layer lets the
+   search expand a later return to an earlier state again.
 3. Record the pad byte and outcome for each expanded edge. An independent
    [checker](../crates/exact/src/check.rt) requires the root and a correctly
    labelled edge for each allowed move at every row below the cutoff. Each
@@ -100,11 +100,13 @@ prefix. The cartridge is part of the console.
    `none` the cutoff is the requested depth. For `found` it is the winning
    length minus one, and a legal graph walk must end at a goal. The final
    layer of a successful search can therefore be partial.
-4. [Re-execute every recorded edge](../crates/exact/src/audit.rt) starting
-   from the checker's own in-memory copies. Validate its avoid, goal or live
-   outcome. Compare every field of a live target with its representative,
-   including when the producer called it a duplicate. Each copy shares
-   the fixed root ROM and is released after that row's last check.
+4. Check each avoid, goal or live outcome **before** adding the edge.
+   The checker compares every field of a live target with its
+   representative, even on a duplicate. It stores copies for the
+   current and next frontiers, omitting the fixed root ROM. Once a
+   row is complete its copy can be released. This shares one checked
+   frame per edge between construction and validation. External graphs
+   can still be checked separately with `audit::review`.
 5. Replay a winner from the original console without using any savestates or
    search keys. Check every proper prefix is live and the final state wins.
    The report includes its final RAM. A failed check gives no verdict.
@@ -199,9 +201,9 @@ depth 12 states 800 kept 64 best 0000A3 expanded 512 duplicates 3 avoided 1
 - `states`: distinct non-avoided, non-goal states found in layer `d` (before beam selection).
 - `kept` (beam mode only): states retained after beam selection (at most `N`).
 - `best` (beam mode only): best score among the deduplicated states of layer `d`, formatted as uppercase hexadecimal zero-padded to `2 * byte_count` digits (or `-` when `states` is `0`).
-- `expanded`: frames stepped while producing layer `d`. The independent
-  edge check runs the same number again for a conclusive exact verdict.
-  This excludes the prefix and the further replay of a winner.
+- `expanded` counts recorded frame transitions in layer `d` for a
+  conclusive exact search. This excludes the prefix, the optional
+  one-frame hint probe and the fresh replay of a winner.
 - `duplicates`: non-avoided, non-goal transitions matching an entry already
   in layer `d`. Exact mode uses the complete save. The two host modes use
   the smaller `Nes::key`.
@@ -269,8 +271,9 @@ The first five complete layers contain the following states.
 The search reproduced these five layers. It found and replayed
 `R,R,R,RB,R,R` at depth six. The final layer was partial. The run expanded
 28,186 transitions and retained 15,902 distinct states over the layers.
-Checking every edge from a live console state raised the development
-build's search time from 283.19 seconds to 535.81 seconds (1.89×).
+In the earlier two-pass implementation, independently replaying every
+edge raised the development build's search time from 283.19 seconds to
+535.81 seconds (1.89×).
 A repeat after integrating the console contracts took 535.56 seconds
 with the same layers and witness. Those development runs used 137,996
 and 137,920 KiB respectively. Times vary with builder load.
