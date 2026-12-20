@@ -12,48 +12,61 @@ and `tests/test_accuracycoin.py`.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `tests/expected/blargg.txt` (`$6000` RAM protocol) | 127 | 114 | 0 | 13 | 0 |
 | `tests/expected/onscreen.txt` (`--screen` text) | 72 | 71 | 1 | 0 | 0 |
-| `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 7 | 5 | 2 | 0 | 0 |
+| `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 7 | 7 | 0 | 0 | 0 |
 | `tests/expected/screen.txt` (unjudged entries) | 84 | 0 | 0 | 0 | 84 |
-| **nes-test-roms total** | **290** | **190** | **3** | **13** | **84** |
+| **nes-test-roms total** | **290** | **192** | **1** | **13** | **84** |
 | `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 147 | 0 | 0 | 0 |
+| `tests/expected/holy_mapperel.txt` (`holy-mapperel` v0.02) | 40 | 20 | 4 | 16 | 0 |
+| `tests/expected/famicom_tests.txt` (`Famicom-Tests/saxtest`) | 1 | 1 | 0 | 0 | 0 |
 
 Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 163 of them.
 The 79 that `onscreen.txt` or `pictures.txt` judges are bare paths there; the 84 that nothing
 judges each carry a reason after a tab. `tools/matrix.sh` rewrites the file and keeps the
 reasons.
 
-## Known failures from the 104 previously unjudged ROMs
+## Findings from previously unjudged ROMs
 
 Of the 104 ROMs that previously had no verdict recorded:
 
-- **13** moved to `tests/expected/onscreen.txt` (12 pass, 1 fail).
-- **7** moved to `tests/expected/pictures.txt` (4 pass, 3 fail).
+- **13** moved to `tests/expected/onscreen.txt` (all 13 now pass).
+- **7** moved to `tests/expected/pictures.txt` (all 7 now pass).
 - **84** remain in `tests/expected/screen.txt` with a comment explaining why
-  they are not automatically judged (unsupported board variant, PAL ROM whose
-  iNES 1.0 header claims NTSC, peripheral required, audio waveform/ear test,
-  interactive utility/game, or undocumented visual demo).
+  they are not automatically judged (unsupported board variant, peripheral
+  required, audio waveform/ear test, interactive utility/game, undocumented
+  visual demo, or awaiting a `tests/screen_pictures.py` check).
 
-### Emulator failures found
+### Emulator findings
 
-1. **`dmc_dma_during_read4/double_2007_read.nes`** (`onscreen.txt`):
-   - Output: `22 33 44 55 66 | 33 44 55 66 77 | D84F6815` on all four
-     `power-on.alignment` values (`0..3`).
-   - Source (`source/double_2007_read.s`) allows only `85CFD627`, `F018C287`,
-     `440EF923`, or `E52F41A5` depending on CPU-PPU alignment.
-   - Indicates ratnes advances the `$2007` read buffer on both consecutive reads
-     of `LDA $20F7,X` (`X=$10`) rather than reproducing the hardware
-     double-read suppression/glitch.
+1. **`nmi_sync/demo_pal.nes`** (`screen.txt`; finding pinned in `tests/test_host.py`):
+   - `demo_pal.nes` carries an untagged iNES 1.0 header (region bit 0 / NTSC)
+     but targets PAL (`init_nmi_sync_pal` in `demo_pal.s`). Run with `--region pal`.
+   - Per `nmi_sync/readme.txt` and `demo_pal.s`, the upper reference sprite line
+     at `y=119` starts at `x=82` ("the farthest left it can ever be after
+     reset") and the lower reference line at `y=123` starts at `x=84` ("the
+     farthest right it can be"). The monochrome-mode line at `y=121` (loop delay
+     `N = 13010` cycles; `(13010 * 16 - 1444) / 5 = 41343.2`, i.e., `y=121, x=82`)
+     must start within `x=82..84`.
+   - On frames 120–123 with `--region pal`, ratnes places `y=119` at `x=82` and
+     `y=123` at `x=84`, but draws `y=121` starting at `x=83` on even frames
+     (120, 122) and `x=81` on odd frames (121, 123) for `power-on.alignment`
+     0–2 (`x=82` / `x=81` for alignment 3) — the 2-dot odd/even jitter matches
+     PAL's 1.6-dot half-cycle shift, but odd frames start **1 pixel left** of
+     the `x=82` upper reference line. (`crates/nes/src/clock.rt` marks PAL
+     `write_at: 9` and `lines_at: 15` as `UNPINNED`.)
+   - Still listed in `tests/expected/screen.txt` because `tests/screen_pictures.py`
+     does not yet pass `--region pal` or define `check_nmi_sync_pal`; the current
+     `{120: 83, 121: 81, 122: 83, 123: 81}` output is pinned by
+     `PictureMatrix.test_nmi_sync_pal_finding` in `tests/test_host.py`.
 
-2. **`nmi_sync/demo_ntsc.nes`** (`pictures.txt`):
-   - Per `nmi_sync/readme.txt` and `demo_ntsc.s`, the reference sprite lines at
-     `y=119` and `y=123` start at `x=80`, and the middle monochrome-mode line
-     (`y=121`) must start at `x=80..81` (1-pixel flash).
-   - On frames 120–123, ratnes places the reference lines at `x=80` but draws
-     `y=121` starting at `x=82..83` (at `alignment=0,1`) and `x=83..84` (at
-     `alignment=2,3`): consistently 1-pixel stable, but shifted 2–3 dots right
-     of the reference.
+2. **`dmc_dma_during_read4/double_2007_read.nes`** (`onscreen.txt`; **now passes**):
+   - Previously produced `D84F6815`; now matches one of the documented CRCs
+     (`85CFD627`, `F018C287`, `440EF923`, or `E52F41A5`) in `source/double_2007_read.s`.
 
-3. **`scanline/scanline.nes` and `scanline-a1/scanline.nes`** (`pictures.txt`; **now pass**):
+3. **`nmi_sync/demo_ntsc.nes`** (`pictures.txt`; **now passes**):
+   - Previously shifted 2–3 dots right of the `x=80` reference lines; `y=121`
+     now aligns within `x=80..81` on frames 120–123.
+
+4. **`scanline/scanline.nes` and `scanline-a1/scanline.nes`** (`pictures.txt`; **now pass**):
    - Per `scanline/scanline.asm` ("Stars Below Denote Errors"), `x=192..255, y=48..239`
      remains solid backdrop `#626262` on both frames 120 (even) and 121 (odd) after gating
      `$2001` BG/sprite enable bits where pixels leave `out_pipe` (`gate_pipe_pixel` in
@@ -102,7 +115,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `cpu_interrupts_v2` | NMI, IRQ, BRK, CLI latency & overlap | `$6000` RAM protocol | 6 | 6 | 0 | 0 | 0 |
 | `cpu_reset` | CPU state & RAM after reset | `$6000` RAM protocol | 2 | 2 | 0 | 0 | 0 |
 | `cpu_timing_test6` | Cycle timing for official + unofficial ops | `--screen` + `.rnm` movie holding `B` | 1 | 1 | 0 | 0 | 0 |
-| `dmc_dma_during_read4` | DMC DMA conflicts on `$2007`/`$4016` | `--screen` text / documented CRC | 5 | 4 | 1 | 0 | 0 |
+| `dmc_dma_during_read4` | DMC DMA conflicts on `$2007`/`$4016` | `--screen` text / documented CRC | 5 | 5 | 0 | 0 | 0 |
 | `dmc_tests` | DMC waveform/status oscilloscope tests | Audio marker beep only | 4 | 0 | 0 | 0 | 4 |
 | `dpcmletterbox` | DPCM IRQ top/bottom letterbox split | `--png` solid `#626262` bands, frames 120–122 | 1 | 1 | 0 | 0 | 0 |
 | `exram` | MMC5 expansion RAM | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
@@ -119,7 +132,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `mmc5test_v2` | MMC5 features (v2) | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
 | `nes15-1.0.0` | Fifteen Puzzle (NTSC & PAL) | Interactive game; PAL header claims NTSC | 2 | 0 | 0 | 0 | 2 |
 | `nes_instr_test` | 6502 instruction suite | `$6000` RAM protocol | 11 | 11 | 0 | 0 | 0 |
-| `nmi_sync` | Cycle-exact NMI sync (NTSC & PAL) | `--png` line edge (`demo_pal` header is NTSC) | 2 | 0 | 1 | 0 | 1 |
+| `nmi_sync` | Cycle-exact NMI sync (NTSC & PAL) | `--png` line edge (`demo_pal` needs `--region pal` & `screen_pictures.py`) | 2 | 1 | 0 | 0 | 1 |
 | `nrom368` | NROM-368 (48 KiB PRG at `$4800-$FFFF`) | Unsupported board variant / visual banner | 2 | 0 | 0 | 0 | 2 |
 | `ny2011` | New Year 2011 demo | Visual/music demo | 1 | 0 | 0 | 0 | 1 |
 | `oam_read` | OAM `$2004` reads | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
@@ -130,8 +143,8 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `ppu_read_buffer` | PPU `$2007` read buffer | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
 | `ppu_vbl_nmi` | VBL flag, NMI timing & suppression | `$6000` RAM protocol | 11 | 11 | 0 | 0 | 0 |
 | `read_joy3` | DMC-safe joypad reading & button test | `--screen` text / `.rnm` button sequence | 4 | 4 | 0 | 0 | 0 |
-| `scanline` | Mid-scanline `$2001`/`$2000`/`$2005`/`$2006` | `--png` error star column, frames 120 & 121 | 1 | 0 | 1 | 0 | 0 |
-| `scanline-a1` | Identical binary to `scanline/scanline.nes` | `--png` error star column, frames 120 & 121 | 1 | 0 | 1 | 0 | 0 |
+| `scanline` | Mid-scanline `$2001`/`$2000`/`$2005`/`$2006` | `--png` error star column, frames 120 & 121 | 1 | 1 | 0 | 0 | 0 |
+| `scanline-a1` | Identical binary to `scanline/scanline.nes` | `--png` error star column, frames 120 & 121 | 1 | 1 | 0 | 0 | 0 |
 | `scrolltest` | MMC1 split-screen scroll demo | Visual demo | 1 | 0 | 0 | 0 | 1 |
 | `soundtest` | Interactive APU register sandbox | Human ear | 1 | 0 | 0 | 0 | 1 |
 | `sprdma_and_dmc_dma` | OAM DMA + DMC DMA overlap timing | `$6000` RAM protocol | 2 | 2 | 0 | 0 | 0 |
@@ -160,10 +173,80 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 - **PAL ROMs with NTSC headers:** `nes15-1.0.0/nes15-PAL.nes`,
   `nmi_sync/demo_pal.nes`, `other/logo (E).nes`, `other/window2_pal.nes`,
   `other/window_old_pal.nes`, and `window5/colorwin_pal.nes` carry iNES 1.0
-  headers with region bit 0 (NTSC). `pal_apu_tests/` now runs with
-  `--region pal` in `tests/host_screen.py`; these remaining ROMs are still
-  unjudged in `screen.txt`.
-- **`blargg_matrix.py` / `tools/matrix.sh`:** `blargg_matrix.py` (outside this
-  change's file scope) writes bare paths to `tests/expected/screen.txt` when
-  run via `tools/matrix.sh`, which would drop the comment column and re-add
-  moved ROMs if run without updating `blargg_matrix.py`.
+  headers with region bit 0 (NTSC). `ratnes run` now supports `--region pal`.
+  `pal_apu_tests/` runs with `--region pal` in `tests/host_screen.py`;
+  `nmi_sync/demo_pal.nes` has a documented picture rule and a pinned 1-px-early
+  odd-frame finding in `tests/test_host.py` (awaiting `tests/screen_pictures.py`);
+  the remaining five are unjudged because they have no documented pass/fail rule.
+- **Unjudged ROMs with documented output not yet runnable:**
+  - `nrom368/test1.nes`: `nrom368/test1.c` expects shifted-ASCII (`ASCII - $20`)
+    text starting with `HELLO, WORLD!` in nametable 0, but the 48 KiB PRG image
+    uses NROM-368 (`$4800-$FFFF`), which `crates/cart/src/board/nrom.rt` does
+    not yet support (renders a blank screen).
+  - `volume_tests/volumes.nes`: `volume_tests/README.txt` specifies 12 tones
+    repeated with `$4011` held at `0`, `48`, and `96` (tone 12 reaching `+30`
+    above each level), but asks users to compare relative volumes against
+    reference `.ogg` recordings rather than defining a numeric pass/fail threshold.
+  - `other/blargg_litewall-9.nes`: verified identical SHA-256 (`d6ef2a72c283`)
+    to `blargg_litewall/blargg_litewall-9.nes`.
+- **`blargg_matrix.py` / `tools/matrix.sh`:** `tests/blargg_matrix.py` preserves
+  the reason comments in `tests/expected/screen.txt` via `load_screen_reasons`.
+
+## Additional fetched suites (`tools/fetch-test-roms.sh`)
+
+Both `.github/workflows/check.yml` and `.github/workflows/compare.yml` call
+`tools/fetch-test-roms.sh`, so only small (< 50 MB), freely licensed suites with
+documented machine-checkable verdicts were added:
+
+- **`holy-mapperel` v0.02** (`pinobatch/holy-mapperel`, Zlib, 18 KB `.7z`,
+  SHA-256 `70f85671e21f293599baebb662faeb06a4c04e9c9ceb283d96d4197f09e4ce7a`;
+  repo HEAD `4e48b59432b5f1d3c011ac830e40ddf7ed5bbc61`): 40 ROMs testing mapper
+  bank switching, PRG-RAM, CHR-RAM, mirroring, WRAM protection, and MMC3 IRQ.
+  Judged in `tests/test_host.py` (`HolyMapperelMatrix`) using
+  `host_screen.classify_holy_mapperel` on `--frames 1200 --screen` (6-bit ASCII
+  output) for supported mappers (0, 1, 2, 3, 4, 7) and `--blargg --cycles 10000`
+  (`status: unsupported`, exit 3) for unsupported mappers (9, 10, 11, 28, 34, 66,
+  69, 78.3, 118, 180). Results in `tests/expected/holy_mapperel.txt`: **20 pass,
+  4 fail, 16 unsupported**.
+  - **Finding — 512 KiB MMC1 (SUROM/SXROM) fails `code=0300`:**
+    `M1_P512K_CR8K_S32K.nes`, `M1_P512K_CR8K_S8K.nes`, `M1_P512K_S32K.nes`, and
+    `M1_P512K_S8K.nes` all report `fail code=0300` (`MAPTEST_PRGWIN1 | MAPTEST_PRGWIN2`,
+    both PRG windows failed in `mmc1_test_one_prg_window`). `crates/cart/src/board/mmc1.rt`
+    computes PRG bank offsets from `self.prg_bank & 0x0F` only and does not route
+    `chr_bank0` bit 4 (`$A000-$BFFF`) to PRG A18 on 512 KiB MMC1 boards
+    (https://www.nesdev.org/wiki/MMC1#SUROM).
+- **`Famicom-Tests/saxtest`** (`HeeminTV/Famicom-Tests`, DBPL v1.1, sparse checkout
+  at commit `e4c11fdd102f765320daef2a7ec412d39b81bac3`, ~5 KB fetched): tests all
+  four addressing modes of unofficial `SAX` (`($E0,X)`, `zp`, `abs`, `zp,Y`).
+  Judged in `tests/test_host.py` (`FamicomTestsMatrix`) via `--frames 30 --png`
+  because `saxtest.asm` uses a custom tile map; checks that verdict text renders
+  at cols 19–20 (`x=152..167`) and that cols 21–24 (`x=168..199`) stay black
+  (`OK`, not `FAILED`) on rows 13, 15, 17, 19. Result in
+  `tests/expected/famicom_tests.txt`: **1 pass**. (The other two ROMs in that repo
+  target mapper 19 / Namco 163, which is unsupported, and are excluded via sparse
+  checkout.)
+
+## Candidate suite survey (NESdev `Emulator_tests` and GitHub)
+
+All three previously pinned repositories in `tools/fetch-test-roms.sh` remain at
+their current upstream HEADs (`christopherpow/nes-test-roms` `95d8f621ae55`,
+`SingleStepTests/65x02` `2f6980a2d957`, `100thCoin/AccuracyCoin` `df7b38b3cdd6`).
+
+| Candidate | License | Pinned commit / release | Size | In `nes-test-roms`? | Machine-checkable verdict? | Status |
+| --- | --- | --- | ---: | --- | --- | --- |
+| `pinobatch/holy-mapperel` | Zlib | `v0.02` (`70f85671e21f...`, repo `4e48b59432b5`) | 18 KB | No | Yes (on-screen 4-digit hex code + `OK`/`PROBLEM`) | **Added** (40 ROMs: 20 pass, 4 fail, 16 unsupported) |
+| `HeeminTV/Famicom-Tests` (`saxtest`) | DBPL v1.1 | `e4c11fdd102f765320daef2a7ec412d39b81bac3` | 21 KB (5 KB sparse) | No | Yes (`saxtest.nes`: `OK`/`FAILED` for 4 `SAX` modes) | **Added** (1 ROM: 1 pass; 2 N163 ROMs excluded) |
+| `bbbradsmith/nes-audio-tests` | Permissive (`readme.md`) | `99ef107f3f3ffe19f72937507ca0820a4f5c34cd` | 263 KB | No | No (audio waveform surveys, DAC sweeps, hotswap tests) | Not added |
+| `xram64/nes-tests` | MIT | `c871f6fe06b5f00b305e977c50f0d16e1bd444dd` | 16 KB | No | No (APU players and melody loops) | Not added |
+| `100thCoin/NES-UninitializedRAMViewer` | MIT | `2ade07c2740f22469e3217ce2948aff4ca21b4e4` | 44 KB | No | No (interactive RAM/VRAM viewer) | Not added |
+| `100thCoin/NES-INC2007Alignment` | None specified | `52d6c686512eb67c96866df729e18351d7615cdc` | 102 KB | No | Yes (console alignment matrix + `RMW2007Test.nes`) | Not added (no license) |
+| `100thCoin/NES-PaletteCorruption` | None specified | `a3a94067be3c685961ef1a3426c03a00fd4624d5` | 12 KB | No | No (interactive visual tool) | Not added (no license) |
+| `100thCoin/NES-RMW2007` | None specified | `eb4e76d689470ad472f94ea79885e16bd0e6d7f4` | 41 KB | No | Source only (no prebuilt `.nes`) | Not added (no license / source only) |
+| `teaguecl/nes_tengen_rambo1_research` | MIT | `19f06123a05d8d8e183a13dec31d9b6ef19f3554` | 12.8 MB | No | Mapper 64 (RAMBO-1, unsupported) | Not added |
+| `pinobatch/little-things-nes` | Mixed / no top-level license | `4fc6ee98a064e5f331245217501602a5816a7c64` | 2.5 MB | Partial concepts | Source only (needs `cc65` + Pillow) | Not added |
+| `pinobatch/allpads-nes` | Zlib | `e70cc84369b326300e4dc11077597565dd715e6a` | 85 KB | No | No (interactive controller display) | Not added |
+| `pinobatch/zap-ruder` | NOASSERTION | release `ruder.nes` | 113 KB | No | No (Zapper peripheral required) | Not added |
+| `calcwatch/nestests` | MIT | `8182e4e6583ecb290bea8e7fca474e7f2b3ebefc` | 45 KB | No | Source only; Family BASIC keyboard / MMC5 (unsupported) | Not added |
+| `nesdev-org/MesenTests` | None specified | `30d3fef97a1014b0f6b5c7e760e33d4481bb68a1` | 46.6 MB | Duplicates (`.mtp`) | Not ROMs (MesenCE `.mtp` recordings) | Not added |
+| `TakuikaNinja/FDS-*` | Mixed / none | various | < 200 KB | No | FDS (unsupported) | Not added |
+| Older blargg APU (`test_apu_2`, `test_apu_env`, `test_apu_sweep`, `test_apu_timers`, `test_tri_lin_ctr`, `square_timer_div2`) | Freeware (parodius) | — (URLs 404) | — | No | Yes (historical) | Not added (dead URLs) |
