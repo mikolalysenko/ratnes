@@ -37,7 +37,9 @@ is a fixed parameter of the transition relation. Mutable state is `LState`:
 At power-on (`l_power_on prg`), RAM is all `$00` (`replicate 2048 0`), CPU
 registers are `(exec_reset cpu0).regs` from `power_on_raw_regs` (`A=X=Y=0`,
 `S=$FD`, `P=$24` with `U=1, I=1`, `PC=prg[$FFFC..$FFFD]`), all PPU/NMI/DMC
-booleans are `false`, `ports` is `lports_power_on`, and `until_tick = 0`.
+booleans are `false` (including `vblank = false`, matching `Ppu::power_on`;
+consoles powering on with VBlank set are outside the statement until #30 is
+resolved), `ports` is `lports_power_on`, and `until_tick = 0`.
 
 ### Memory agreement and the controller bit-1 decision (`MemAgrees`)
 
@@ -47,7 +49,9 @@ In `crates/nes/specs/MemoryMap.antt` (`read_joy_val`) and `Ports.antt`:
 read_joy_val nes port pads = (nes.bus & 0xE0) | (ports_read_port ...).1
 ```
 
-On an NES with two standard controllers (74HC368 inverting buffers;
+On a standard US NES-001 console with two standard controllers (74HC368
+inverting buffers and `/OE` deduplication; Famicom expansion controllers and
+microphones are outside this scope;
 https://www.nesdev.org/wiki/Standard_controller,
 https://www.nesdev.org/wiki/Open_bus_behavior):
 
@@ -103,14 +107,24 @@ arbitrary byte `< 256` (the oracle).
 - `count_ticks evs` counts `EvTick` events in `evs`.
 - `has_start s evs` tracks whether Start (`START_MASK = 8`, bit 3 of either pad)
   has been held by the end of `evs`.
-- `frames_after_start started evs`:
-  - With `started = false` (`wait_for_start = true`, the default of
-    [optimality.md](optimality.md)): returns `(f_end + 1) - f_start` (frames
-    from the first frame in which Start is held through the final frame,
-    inclusive, matching [timing.md](timing.md); `0` if Start is never held).
-  - With `started = true` (`wait_for_start = false`): identically equal to
-    `count_ticks evs` (`frames_after_start_true_eq_count_ticks`).
-  - Exactly additive over run concatenation (`frames_after_start_append`).
+- `frames_after_start started evs` defines **two distinct clock conventions**
+  (whichever convention applies must be stated next to every quoted bound):
+  - **`from-start` (`wait_for_start = true`, `started = false`, the theorem's
+    clock of [optimality.md](optimality.md))**: stays `0` across all ticks
+    before the first `EvInstr` holding Start, adds `+1` on that first
+    Start-holding `EvInstr`, and adds `+1` on every `EvTick` thereafter. On a
+    run prefix ending strictly inside frame `f_end` **before** its closing
+    `EvTick` `#(f_end + 1)`, this equals `(f_end + 1) - f_start` (matching
+    [timing.md](timing.md) and Theorem R1's pre-closing-tick projection); on a
+    run ending **after** `EvTick` `#(f_end + 1)`, it equals `f_end - f_start + 2`
+    (`+1`).
+  - **`from-power-on` (`wait_for_start = false`, `started = true`)**: 0-based
+    count identically equal to `count_ticks evs`
+    (`frames_after_start_true_eq_count_ticks`): `0` during frame 0 (before
+    `EvTick` #1) and `k` during frame `k` (between `EvTick` `#k` and `#(k + 1)`),
+    so a bound `T` excludes ticks `0 .. T - 1`.
+  - Both clocks are strictly additive over run concatenation
+    (`frames_after_start_append`).
 
 `GameBound prg goal T wait_for_start` (`GameBoundFromStart` specializes to
 `wait_for_start = true`) states that for every `LRun prg (l_power_on prg) evs st`:
@@ -121,14 +135,18 @@ arbitrary byte `< 256` (the oracle).
 
 ## 3. Theorem R1 statement (`R1Statement`, `NesProjectsToL`, `ConsoleGameBound`)
 
+> **Status:** All console-level conclusions remain **conditional on discharging
+> Theorem R1**, which is NTSC-only and owned separately (`crates/lift/specs/Machine.antt`
+> still carries the legacy statement-only `OfficialAt` section pending the R1
+> owner's merge; see #31).
+
 Stated in [`crates/lift/specs/Machine.antt`](../crates/lift/specs/Machine.antt)
 against `CycleHooks` and `cycle_spec` from `crates/nes/specs/MemoryMap.antt`,
 `ports_power_on` from `crates/nes/specs/Ports.antt`, `Board.Nrom` from
 `crates/cart/types`, and `encode_cpu` from `crates/cpu/specs/StateCodec.antt`.
 
 `R1Statement h` states that for every NROM PRG image `prg`, every power-on
-console state `nes0` satisfying `IsNromPowerOn prg nes0` (all-zero RAM; all
-other `PowerOn` parameters universally quantified), every `out0 : Output`, and
+console state `nes0` satisfying `IsNromPowerOn prg nes0`, every `out0 : Output`, and
 every reset-free cycle input sequence `inputs` (`AllNoReset inputs`), whenever
 `nes_end = (run_nes_end h nes0 out0 inputs).0` is at an instruction boundary
 (`cpu_at_fetch nes_end.cpu ≡ true`), either:
@@ -177,6 +195,12 @@ An executable instruction-level interpreter of **L** in plain `#![total]` Rattle
   (`step-step_instr-returns-clause-sem`) to satisfy both:
   - `Some(next) => step_instr_spec prg st pads oracle next × StepInstr prg st pads next`
   - `None => decode_official (oracle_mem prg st pads oracle st.regs.pc) ≡ none`
+- **Progress lemma (`safe_state_progress`, `safe_instr_progress`)** in
+  [`crates/lift/proofs/InterpProofs.antt`](../crates/lift/proofs/InterpProofs.antt):
+  proves that for any non-empty valid `prg`, valid state `st` (`LStateValid st`),
+  `SafeAt safe_instr prg st`, and any `PadsValid pads`, there exists `st'` with
+  `StepInstr prg st pads st'` — establishing directly that **L** cannot get
+  stuck before the certified bound `T` elapses.
 
 ### Localization of `crates/cpu/specs` dependencies (`JSR` read ordering)
 
@@ -259,10 +283,12 @@ Total byte length must equal `64 + 4*G + 56*M + 4*R + 16*I + 4*E` exactly.
 
 Conjunction of RAM bit-mask constraints defining the concrete goal predicate:
 `goal_holds(goals, ram) ⇔ ∀ g ∈ goals, (ram[g.addr] & g.mask) == g.val`.
+Entries must have **strictly ascending `addr`** (rejecting duplicate or
+contradictory constraints on the same RAM byte).
 
 | Offset | Size | Type | Field | Meaning |
 |---:|---:|---|---|---|
-| 0 | 2 | `u16` | `addr` | Internal RAM offset (`0 ..= 2047`). |
+| 0 | 2 | `u16` | `addr` | Internal RAM offset (`0 ..= 2047`), strictly ascending across `GoalRec[]`. |
 | 2 | 1 | `u8` | `val` | Required masked bit values (`(val & !mask) == 0`). |
 | 3 | 1 | `u8` | `mask` | Bit mask (`mask != 0`; `0xFF` for exact byte match). |
 
@@ -404,27 +430,40 @@ Every module in `crates/lift/src/` is `#![total]`, plain data, zero IO, zero
   `abs_refine_branch`).
 - [`crates/lift/src/abs_step.rt`](../crates/lift/src/abs_step.rt): sound
   bit-level abstract single-step relation (`abs_step_all`) covering `EvInstr`,
-  `EvTick`, `EvNmi`, and `EvIrq`: non-forking `$4016`/`$4017` reads (bit 0 from
+  `EvTick` (skipping self-subsumed tick transitions via `tick_self_subsumed`),
+  `EvNmi`, and `EvIrq`: non-forking `$4016`/`$4017` reads (bit 0 from
   shift register, bits 1–4 known 0, bits 5–7 unknown), masked indexed RAM reads,
   stores, and read-modify-write instructions (`abs_read_ram_masked`,
   `abs_apply_ram_masked`) for both zero-page indexed and absolute indexed modes,
   branch-flag refinement on both arms of conditional branches, and partial-mask
   `InputLeaf` splitting on clean `$4016` strobe latches.
 - [`crates/lift/src/cert.rt`](../crates/lift/src/cert.rt): RLFT v1 parser
-  (`parse_certificate`), structural validator, per-member verifier (linear in the
-  certificate: one bounded worklist run per stepped member with straight-line
-  run compression via `can_skip_second`, `can_straight_advance`,
-  `step_straight_run`, and `check_step_outs`, plus `O(1)` slice lookup per
-  successor, no search; supports partial-mask constraints and `KIND_SPLIT` on
-  RAM bits, register bits, and `TriBool` fields), `check_certificate`, and
-  `verify_certificate_bytes`.
-- [`tools/liftcheck/src/main.rt`](../tools/liftcheck/src/main.rt): CLI executable
-  `liftcheck <rom.nes> <cert.rlft>` printing `accepted <T>` or
-  `rejected: <reason>`.
+  (`parse_certificate`, `parse_cert_tables` with functional byte-decoding
+  contracts), structural validator (enforcing strictly ascending goal and RAM
+  addresses), zero-copy raw RAM table reader over `&bytes`, reusable exact+wild
+  worklist (`EX_BUCKETS = 16384` keyed on `(pc, x, y, s, has_nmi, latched, leaf_idx)`
+  plus `WL_BUCKETS = 4096` keyed on `pc`), straight-line run compression
+  (`step_straight_run_raw`, `can_straight_advance`, `check_step_outs_raw`),
+  `check_certificate`, `verify_certificate_claim`, and `verify_certificate_bytes`.
+
+Outside the proved crate is the **unproved host CLI wrapper**:
+
+- [`tools/liftcheck/src/main.rt`](../tools/liftcheck/src/main.rt): parses an
+  iNES / NES 2.0 ROM image via `cart::parse`, refuses non-NROM (`mapper != 0`),
+  non-NTSC (`region != Region::Ntsc`; accepts NTSC and NES 2.0 multi-region,
+  refuses PAL and Dendy), 512-byte trainers, PRG sizes other than `16384` or
+  `32768` bytes, non-standard console types in byte 7, non-zero NES 2.0
+  submappers, and dirty/archaic iNES headers whose mapper number is doubtful;
+  calls `verify_certificate_claim(&rom.prg, &cert_bytes)`; enforces any
+  caller-supplied `--expect-bound`, `--expect-clock`, `--expect-flags`,
+  `--expect-dmc-silent`, `--expect-goals`, `--expect-prg-len`, or
+  `--expect-prg-sha256` flags; and prints the full verified claim on one line:
+  `accepted <T> clock=<from-start|from-power-on> flags=0x<04X>(wait_for_start=<0|1>,require_dmc_silent=<0|1>) goals=<ADDR&MASK=VAL,...> prg_len=<N> prg_sha256=<64hex>`
+  (or `rejected: <reason>` on stderr with exit code 1).
 
 ### Safety Specification (`crates/lift/specs/Safety.antt`) and Theorem R3 (Verbatim Statements)
 
-To compose directly with Theorem R1 on the NTSC console (`crates/lift/specs/R1.antt`),
+To compose directly with Theorem R1 on the NTSC console,
 [`crates/lift/specs/Safety.antt`](../crates/lift/specs/Safety.antt) defines:
 
 ```antt
@@ -522,123 +561,136 @@ pub fn check_certificate(prg: &[u8], cert: &Certificate) -> Result<u32, CertErro
              → specs.DmcSilentBound prg.now t cert.now.wait_for_start)
     }
 
+pub fn verify_certificate_claim(prg: &[u8], bytes: &[u8]) -> Result<VerifiedClaim, CertError>
+    ensures r3 {
+        (cl : types.cert-VerifiedClaim) → result ≡ Ok cl
+        → (cl.bound_t ≡ specs.cert_bytes_bound_t bytes.now)
+          × (cl.flags ≡ specs.cert_bytes_flags bytes.now)
+          × (cl.wait_for_start ≡ specs.cert_bytes_wait_for_start bytes.now)
+          × (cl.require_dmc_silent ≡ specs.cert_bytes_require_dmc_silent bytes.now)
+          × (cl.prg_len ≡ specs.cert_bytes_prg_len bytes.now)
+          × (cl.goals ≡ specs.cert_bytes_goals bytes.now)
+          × specs.GameBoundSafe specs.safe_instr prg.now
+              (specs.goal_holds_spec cl.goals)
+              cl.bound_t
+              cl.wait_for_start
+          × (cl.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now cl.bound_t cl.wait_for_start)
+    }
+
 pub fn verify_certificate_bytes(prg: &[u8], bytes: &[u8]) -> Result<u32, CertError>
     ensures r3 {
         (t : ℕ) → result ≡ Ok t
-        → (cert : types.cert-Certificate)
-          × specs.GameBoundSafe specs.safe_instr prg.now (specs.goal_holds_spec cert.goals) t cert.wait_for_start
-          × (cert.require_dmc_silent ≡ true
-             → specs.DmcSilentBound prg.now t cert.wait_for_start)
+        → (t ≡ specs.cert_bytes_bound_t bytes.now)
+          × specs.GameBoundSafe specs.safe_instr prg.now
+              (specs.goal_holds_spec (specs.cert_bytes_goals bytes.now))
+              t
+              (specs.cert_bytes_wait_for_start bytes.now)
+          × (specs.cert_bytes_require_dmc_silent bytes.now ≡ true
+             → specs.DmcSilentBound prg.now t (specs.cert_bytes_wait_for_start bytes.now))
     }
 ```
 
-A reader who trusts only `crates/lift/specs/Machine.antt`, `Safety.antt`
-(`LRun`, `frames_after_start`, `SafeAt`, `safe_instr`, `GameBoundSafe`,
-`DmcSilentBound`), `goal_holds_spec`, and the Rattle compiler needs to inspect
-nothing inside the checker or abstract interpreter: whenever
-`check_certificate(prg, cert)` returns `Ok(t)`, every run of **L** from
-`l_power_on prg` that reaches a RAM state satisfying `cert.goals` takes at least
-`t` frames, and every state before `t` frames satisfies `SafeAt safe_instr`
-(official opcode, `PC ∈ $8000..$FFFD`, `I = 1`, not `BRK`, not RMW targeting
-`$4016`), plus `DmcSilentAt` before `t` frames when `cert.require_dmc_silent` is
-set. Combined with Theorem R1 (consuming `GameBoundSafe safe_instr`), acceptance
-implies the console lower bound.
-
-That is a statement about the parsed `cert`. The contract of
-`verify_certificate_bytes` says only that *some* certificate has the property:
-nothing proved ties its goals, its clock or its flag to the bytes of the file,
-and `liftcheck` prints only `accepted t`. Until that is closed (below), a
-reader of `accepted t` has to decode the file's header to know which goal,
-which clock and which flag were checked.
+**Trusted specification base:** a reader who trusts
+`crates/cpu/specs/{Instructions,Cycles,Ops}.antt`,
+`crates/lift/specs/{Machine,Safety,Cert}.antt` (`LRun`, `frames_after_start`,
+`SafeAt`, `safe_instr`, `GameBoundSafe`, `DmcSilentBound`, `goal_holds_spec`,
+`cert_bytes_*`), the Rattle compiler, and the small unproved host CLI wrapper
+`tools/liftcheck/src/main.rt` needs to inspect nothing inside the parser,
+abstract interpreter, or worklist checker: whenever
+`verify_certificate_claim(prg, bytes)` returns `Ok(cl)` (or
+`verify_certificate_bytes(prg, bytes)` returns `Ok(t)`), the returned bound,
+flags, clock convention, PRG length, and goal list are proved equal to the
+little-endian fields decoded directly from `bytes`, every run of **L** from
+`l_power_on prg` reaching `cl.goals` takes at least `cl.bound_t` frames under
+that clock convention, every state strictly before `cl.bound_t` satisfies
+`SafeAt safe_instr` (and `DmcSilentAt` when `cl.require_dmc_silent` is set),
+and by `safe_instr_progress` no safe state before `cl.bound_t` can get stuck.
+Console-level conclusions remain conditional on discharging Theorem R1 (NTSC
+only, standard US NES controllers, power-on `vblank = false`).
 
 ## 7. The checker on a real game, and what limits it
 
-The checker was run on a private cartridge image of the game of
+The checker was run on a private NTSC NROM cartridge image of the game of
 [optimality.md](optimality.md) (never in the repository), with that page's end
-condition as the goal and both controllers free on every step from power-on. The
-executable was `/work/build/liftcheck`, built by `tools/builder.sh liftcheck
-'flags=-O3 --whole-program'`: the same sources whose proofs the hosted job
-checks, but compiled by the build that checks no proof. Certificates, the
-generator that wrote them and its notes stay outside the repository.
+condition as the goal and both controllers free on every step from power-on.
+Certificates, the generator that wrote them and its notes stay outside the
+repository.
+
+### Speed and memory improvements (round 5)
+
+Three proved changes in `crates/lift/src/{abs_step,cert}.rt` removed the two
+main bottlenecks of round 4 (worklist bucket scanning and duplicating the
+501 MiB `RamRec` table):
+
+1. **Zero-copy raw RAM table access** (`ram_entries_len`, `ram_entry_at`,
+   `*_raw`): reads `RamRec` entries directly from the input byte slice `&bytes`
+   via `decode_ram_table_spec`, eliminating the ~501–768 MiB `Vec<RamRec>`
+   allocation while leaving `check_certificate`'s public signature and contract
+   unchanged.
+2. **Exact+wild worklist bucketing with dirty-list reuse** (`Worklist`,
+   `EX_BUCKETS = 16384`, `WL_BUCKETS = 4096`): indexes nodes with known `pc`
+   and exact `x, y, s` by `(pc, x, y, s, has_nmi, latched, leaf_idx)`, falling
+   back to a `pc`-keyed wild table only for non-exact nodes, and reuses the
+   worklist across members via dirty-bucket lists (cutting subsumption and
+   loop-partner bucket hops by ~400×).
+3. **Skipping self-subsumed `EvTick` transitions** (`tick_self_subsumed` in
+   `abs_step_all`), skipping `find_loop_partner` when `min_until_tick == 0`,
+   and skipping the redundant second `find_subsuming` when no loop partner was
+   found.
+
+Because round 5 enforces strictly ascending goal addresses (#31 finding 2), the
+pre-round-5 certificates (`boot26.rlft`, `demo100.rlft`, and the 152-frame
+certificate `a77696b5…a07e`) — whose two distinct goal records were serialized in
+descending address order — are now rejected (`BadBounds`). Sorting those two
+4-byte goal records in ascending address order (and updating the private
+generator) produces byte-identical RLFT v1 files with the same members, RAM
+entries, and meaning.
+
+| Certificate | Clock convention & flags | Bound `T` | Before (round 4) | After (round 5) |
+|---|---|---:|---|---|
+| Boot (`251,712` B; 32 members, 62,428 RAM) | `from-power-on` (0-based ticks; `flags=0x0002`, `wait_for_start=0`, `require_dmc_silent=1`) | `26` ticks (excludes ticks `0..25`) | `25.350 s`, peak `236,184 KiB` (`-O3` unproved) | `0.826 s`, peak `236,076 KiB` (`-O3` unproved; pending checked run) |
+| Demo throughput (`2,869,424` B; 351 members, 712,099 RAM) | `from-power-on` (0-based ticks; `flags=0x0002`, `wait_for_start=0`, `require_dmc_silent=1`) | `0` ticks | `2.176 s`, peak `50,328 KiB` (`-O3` unproved) | `0.775 s`, peak `11,228 KiB` (`-O3` unproved; pending checked run) |
+| Pre-Start + loading (`507,781,968` B; 107,287 members, 125,315,836 RAM) | `from-start` (1-based theorem clock of `optimality.md`; `flags=0x0003`, `wait_for_start=1`, `require_dmc_silent=1`) | `152` frames (before closing tick) | `1,250 s`, `>1.2 GiB` peak (checked `d183e014`) | `128.023 s`, peak `737,944 KiB` (`-O3` unproved; pending checked run) |
 
 ### Certificates the checker accepted
 
-1. **From power-on, on the power-on clock** (`wait_for_start = false`,
-   `require_dmc_silent = true`): `accepted 26`.
-   - 32 members, 62,428 `RamRec` entries, no input nodes, 34 targets, 251,712
-     bytes; 25.350 s and peak 236,184 KiB with straight-line stepping (down from
-     34.982 s and 245,260 KiB before it).
+1. **From power-on, on the `from-power-on` clock** (0-based `count_ticks`,
+   `wait_for_start = false`, `require_dmc_silent = true`): `accepted 26`.
    - By Theorem R3 this is `GameBoundSafe safe_instr prg (goal_holds_spec goals)
      26 false` and `DmcSilentBound prg 26 false`: for every run of **L** from
      power-on with RAM zero and both controllers arbitrary, the end condition
-     does not hold within 26 steps of power-on, every state before step 26
-     passes `SafeAt safe_instr`, and no step before step 26 enables the DMC
-     channel.
-   - This is **not** the theorem's clock. It counts from power-on, where the
-     theorem counts from the first step on which Start is held, and it stops
-     where the title screen begins. It shows the proved checker working on the
-     real program from its real starting state, not a bound on play.
-   - For the console it is conditional on Theorem R1.
-2. **A throughput measurement**: a certificate for a 100-step stretch of the
-   game's demonstration, with bound zero (`accepted 0`), made only to time the
-   checker: 351 members, 712,099 `RamRec` entries, 2,869,424 bytes, 476,522
-   worklist nodes, 2.176 s, peak 50,328 KiB.
-
-### The theorem's clock: generated and locally verified, not yet checked within ten minutes
-
-Any bound of one step or more with `wait_for_start = true` has to close
-everything the game can do before Start is pressed (start-up, the title screen,
-the demonstration, and the return from the demonstration to the title screen)
-and then follow the loading of the first level, about 152 steps, before play
-begins.
-
-An untrusted generator (kept outside the repository) closed the entire pre-Start
-cycle (start-up, the title screen including its initial warm-up frames, all
-twelve phases of the demonstration, and the return from the demonstration back
-to the title screen) together with the full loading stretch to `T = 152`,
-writing RLFT v1 certificates for `T = 1` (85,142 members, 117,370,554 `RamRec`
-entries, 474,672,140 bytes; 25.0 million worklist nodes, ~158 million total
-abstract instruction steps) and `T = 152` (107,287 members, 125,315,836 `RamRec`
-entries, 507,781,968 bytes; 26.3 million worklist nodes, ~199 million total
-abstract instruction steps), both passing the generator's parallel C re-checker
-with zero failures. **No certificate with a nonzero bound on the theorem's clock
-has yet been accepted by `liftcheck` within the ten-minute command budget.**
-
-Two checker additions were made and proved in this round (on top of the earlier
-unknown-pointer read, masked RAM read, and `PC % 4096` bucket indexing):
-
-1. **Masked indexed RAM writes** (`AbsBus::write_ram_masked`,
-   `abs_apply_ram_masked`): zero-page indexed and absolute indexed RAM stores
-   and read-modify-write instructions widen only RAM addresses consistent with
-   the index byte's known-bit mask `(val, mask)` rather than an entire 256-byte
-   range.
-2. **Straight-line stepping** (`step_straight_run`, `can_straight_advance`,
-   `can_skip_second`, `check_step_outs`): advances through chains of
-   single-successor (or two-successor where the second successor is subsumed by
-   the current node, such as an already-subsumed tick transition) non-stopping
-   instructions without copying intermediate states into the worklist or
-   scanning buckets.
-
-All four safety/soundness mutation checks owed from the previous round (dropping
-the I-flag check in `abs_safe_instr`, dropping the indexed-by-X controller-port
-read-modify-write check in `abs_safe_instr`, skipping the post-step DMC-silent
-check in `check_successor`, and making `jsr_b2_after` return `b2`
-unconditionally) were run against `tools/prove.sh cert`, failed to prove on the
-expected goals, and were restored.
+     does not hold during ticks `0..25` (before tick 26), every state strictly
+     before tick 26 passes `SafeAt safe_instr`, and no step strictly before tick
+     26 enables the DMC channel.
+   - This is **not** the theorem's clock (`from-start`); it stops where the
+     title screen begins, and console-level conclusions are conditional on
+     Theorem R1 (NTSC only).
+2. **A throughput measurement** (`from-power-on` clock, `wait_for_start = false`,
+   `require_dmc_silent = true`): `accepted 0` over a 100-frame stretch of the
+   game's demonstration.
+3. **Full pre-Start cycle + level loading on the theorem's `from-start` clock**
+   (1-based from the first Start-holding instruction before the closing tick,
+   `wait_for_start = true`, `require_dmc_silent = true`): `accepted 152`
+   (107,287 members, 125,315,836 `RamRec` entries, 507,781,968 bytes).
+   - By Theorem R3 this proves `GameBoundSafe safe_instr prg (goal_holds_spec goals)
+     152 true` and `DmcSilentBound prg 152 true`: for every run of **L** from
+     power-on with both controllers arbitrary, the end condition cannot hold
+     with `frames_after_start false es < 152`, every reachable state with
+     `frames_after_start false es < 152` satisfies `SafeAt safe_instr`, and no
+     instruction strictly before `152` enables the DMC channel.
+   - Conditional on Theorem R1 (NTSC only, standard US NES controllers, power-on
+     `vblank = false`).
 
 ### What limits it
 
-1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.** Although
-   straight-line stepping cut worklist nodes by roughly 5× on the full-game
-   certificates, each abstract instruction step still copies the full 4 KiB
-   abstract RAM arrays several times across `AbsBus::init`, `AbsBus::finish`,
-   and `StepOut`, capping throughput on the builder at ~230–250 thousand
-   abstract instruction steps per second. At ~158–199 million total steps across
-   85–107 thousand members, a single-threaded `liftcheck` run exceeds ten
-   minutes (and placing a ~500 MiB input file on `/tmp`'s `tmpfs` inside the
-   1,500 MiB sandbox cgroup exhausts RAM; placing it on disk in `/work` fits in
-   memory). Mutating RAM in place along straight-line runs (or storing a small
-   write log in `AbsBus` instead of a full RAM copy) would remove this bottleneck.
+1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.** Even with
+   straight-line stepping, exact+wild buckets, and zero-copy RAM tables (which
+   bring the 152-frame file down to ~2 minutes and ~721 MiB), each abstract
+   instruction step still copies the 4 KiB abstract RAM arrays across `AbsBus`
+   and `StepOut` and allocates small temporary `Vec`s in `abs_ops`. Replacing
+   `AbsBus`/`StepOut` RAM arrays with a small `RamDelta` applied in place along
+   straight-line runs would remove most of the remaining runtime.
 2. **Removing the 3× sprite-rotation phase multiplier in the generator.**
    Masked indexed RAM writes are now proved and preserve the byte just beyond
    the sprite table under a two-bit alignment mask, but collapsing the three
@@ -656,40 +708,38 @@ expected goals, and were restored.
    Tables stored as differences from a base (a future v2 format, keeping v1
    accepted) would be roughly an order of magnitude smaller.
 
-### Open findings of an independent review
+### Status of independent review findings (#31) and adversarial tests (#32)
 
-A read-only review of this crate at the snapshot above found no way to make the
-checker accept a bound that is false of L for the goal in the certificate: an
-empty member or goal list, a bound above the initial member's counter and an
-initial member that already has Start held are all rejected; L can get stuck at
-an unofficial opcode, but the safety clause rules that out before the bound;
-and the safety check rejects each of the six programs on which the unguarded
-statement was false. What it found open, none of it fixed yet:
+Of the seven findings from the independent review (#31):
 
-1. **The file is not tied to the theorem** (above): the parser has no contract,
-   so the bytes-level statement is about some certificate, and the tool prints
-   neither the goal nor the clock nor the flag nor which program it read.
-2. **Goal lists may contradict themselves** (two records for one byte), which
-   makes a goal that never holds and a bound that is true and says nothing. The
-   structure check should require ascending addresses.
-3. **The tool accepts images it should refuse**: a region other than NTSC, a
-   program that is not 16 or 32 KiB, a trainer, and headers whose mapper number
-   only looks like zero.
-4. **Two clocks, two conventions.** With `wait_for_start = false` the count is
-   the number of frame ticks so far (zero during the first frame). With
-   `wait_for_start = true` it is one from the instruction on which Start is
-   first held and grows by one at each later tick, so a state inside the frame
-   at whose end the goal first holds has the count of
-   [optimality.md](optimality.md), and a state after that frame's tick has one
-   more. The theorem is stated for every reachable state, so the bound is sound
-   either way; the convention has to be stated wherever a number is quoted.
-5. **Power-on.** L starts with the vertical-blank flag clear and reads
-   controller bits 1 to 4 as zero. A console that powers on with the flag set,
-   or with other hardware on the controller port, is outside the statement
-   until R1's power-on condition says so.
-6. **No progress lemma is stated** (a safe state has a step for every input);
-   it follows from what is proved but is not a named theorem.
-7. **Tests**: nothing exercises a certificate with both header flags set, the
-   rejection of unknown versions, flags or reserved bytes, or the masked read
-   through a zero-page pointer with a known base.
+1. **Tying the file to the theorem (closed):** `parse_header`, `parse_goals`,
+   `parse_cert_tables`, `verify_certificate_claim`, and `verify_certificate_bytes`
+   now prove equality of the bound, flags, clock mode, DMC flag, PRG length,
+   and goals to pure byte decoders over `bytes`; `liftcheck` prints the full
+   verified claim (including PRG length and SHA-256) and refuses mismatches
+   against `--expect-*` flags.
+2. **Ascending goal addresses (closed):** `parse_goals` and
+   `validate_structure_raw` require strictly ascending `GoalRec.addr`, rejecting
+   duplicate or contradictory constraints on the same byte.
+3. **ROM header refusals in `tools/liftcheck` (closed):** `validate_nrom_ntsc_rom`
+   refuses non-NROM mappers, PAL/Dendy regions, trainers, PRG sizes other than
+   16 or 32 KiB, non-standard console types, non-zero NES 2.0 submappers, and
+   dirty/archaic iNES headers.
+4. **Two clock conventions (closed):** documented in Section 2 and stated beside
+   every quoted number in Section 7.
+5. **Power-on `vblank` and US NES controller scope (still open / scoped):**
+   `l_power_on` fixes `vblank = false` (#30) and `MemAgrees` assumes standard US
+   NES-001 controllers (stated in Section 1 and Section 6).
+6. **Named progress lemma (closed):** `safe_state_progress` and
+   `safe_instr_progress` are proved in `crates/lift/proofs/InterpProofs.antt`.
+7. **Missing tests, review mutations, and adversarial C-checker attacks (closed):**
+   `tests/test_liftcheck.py` now pins `flags = 3` (accepted and DMC-violation
+   rejected), bad version, unknown flags, non-zero reserved bytes, `prg_len`
+   mismatch, masked `LDA ($00),Y` with known base `< $1F00`,
+   `finish_after_any_reads` preserving `min_until_tick` inside an NMI handler,
+   all 26 synthetic reproducers from the C abstract-interpretation and VSA
+   reviews (#32) plus 4 round-2 attacks, and the exact largest accepted bounds on
+   the four edge-case families (reset/handler preemption, mid-handler controller
+   change between strobes, RMW hitting `$2000`, and indexed dummy read hitting
+   `$4016`).
 
