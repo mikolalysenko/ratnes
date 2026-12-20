@@ -434,7 +434,8 @@ class TestLiftVSA(unittest.TestCase):
             self.assertIn("CERT_FAIL", rm.stderr)
 
     def test_synthetic_rel_diff_staircase(self):
-        # Models SMB StaircaseObject ($9AB7) + ChkLrgObjLength ($9BAC):
+        # A counter decremented with no test for zero, safe only because it moves in step with
+        # a second byte:
         #   $21 = length counter ($FF when idle; initialized to 1..8 when <0; decremented each step)
         #   $20 = staircase height index (initialized to 9 when $21 < 0; decremented before JumpEngine)
         # JumpEngine table has 9 valid entries (0..8) and $0000 at index 9..255 (underflow to $FF fails!).
@@ -493,7 +494,8 @@ class TestLiftVSA(unittest.TestCase):
         self.assertIn("SAMPLE_OK", rs.stdout)
 
     def test_synthetic_rel_budget_vine(self):
-        # Models SMB BlockBumpedChk ($BD0D..$BD4A) -> Setup_Vine ($B91E):
+        # A counter incremented with no upper test, safe only because each watched cell is
+        # consumed once:
         #   Buffer $50..$57 initially holds one watched tile ($56) at $53; counter $30=0.
         #   NMI picks arbitrary Y in 0..7, reads ($06),Y; if == $56, restores Y from $02,
         #   replaces ($06),Y with $23, dispatches JumpEngine on $30 (only entry 0 valid!), and INC $30.
@@ -558,23 +560,35 @@ class TestLiftVSA(unittest.TestCase):
         self.assertEqual(rs.returncode, 0, rs.stderr + rs.stdout)
         self.assertIn("SAMPLE_OK", rs.stdout)
 
-    def test_private_smb_reset_and_title_cert(self):
+    def test_private_image_reset_and_title_cert(self):
+        # Runs only where a private cartridge image and its parameter file are present. The
+        # parameters (what the reset run must print, and the analyser's partition and scope
+        # rules) belong to that image, so they are read from a file outside the repository:
+        # first line "expect: TEXT", then one command-line argument per line.
         rom = os.path.expanduser(
             os.environ.get("RATNES_SMB_ROM", "~/.cache/ratnes/work/lift/rom/smb.nes")
         )
+        args_file = os.path.expanduser(
+            os.environ.get("RATNES_VSA_TITLE_ARGS", "~/.cache/ratnes/work/lift/vsa/title.args")
+        )
         if not os.path.isfile(rom):
             self.skipTest("private ROM absent (set RATNES_SMB_ROM)")
+        if not os.path.isfile(args_file):
+            self.skipTest("private parameter file absent (set RATNES_VSA_TITLE_ARGS)")
+        with open(args_file) as f:
+            lines = [l.rstrip("\n") for l in f if l.strip()]
+        self.assertTrue(lines and lines[0].startswith("expect: "), "bad parameter file")
+        expect = lines[0][len("expect: "):]
+        extra = lines[1:]
         r_rst = subprocess.run([self.bins["exact"], "reset", rom], capture_output=True, text=True, timeout=30)
         self.assertEqual(r_rst.returncode, 0, r_rst.stderr + r_rst.stdout)
-        self.assertIn("idle_pc=$8057", r_rst.stdout)
+        self.assertIn(expect, r_rst.stdout)
 
-        cert = os.path.join(self.bin_dir, "smb_title_test.cert")
+        cert = os.path.join(self.bin_dir, "title_test.cert")
         r1 = subprocess.run(
             [
                 self.bins["vsa"], rom,
-                "--partition", "0770,0772,073C,071E,06E0,0773,071F",
-                "--scope", "0770=00,0772!03",
-                "--spec-x", "40",
+                *extra,
                 "--max-nodes", "131072",
                 "--stop-on-error",
                 "--write-cert", cert,

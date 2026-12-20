@@ -566,7 +566,7 @@ static int test_rel_diff_exhaustive(void) {
         }
     }
 
-    /* Non-singleton staircase lockstep precision check:
+    /* Two counters in lockstep, neither a singleton:
      * ram[$20] in {0..8}, ram[$21] in {$FF, 0..7}, (ram[$20] - ram[$21]) mod 256 in {1..8}.
      * Execute: LDA $21; BPL cont (taken -> ram[$21] >= 0); DEC $20 -> MUST stay in [0..7], NO $FF! */
     rom.prg[0] = 0xA5; rom.prg[1] = 0x21; /* LDA $21 */
@@ -639,7 +639,7 @@ static int test_rel_diff_exhaustive(void) {
 static int test_rel_budget_exhaustive(void) {
     NromRom rom;
     memset(&rom, 0xEA, sizeof(rom));
-    /* Sequence modeling SMB BlockBumpedChk -> Setup_Vine:
+    /* A read, compare, overwrite and increment through (zp),Y, as a budget must follow it:
      *   $8000: LDA ($06),Y    (B1 06)
      *   $8002: CMP #$56       (C9 56)
      *   $8004: BNE $8010      (D0 0A)
