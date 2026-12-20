@@ -11,7 +11,7 @@ no lower bound.
 
 ```sh
 ratnes search ROM --start-movie FILE [--start-frames N] \
-    [--region ntsc|pal|dendy] [--board-revision NAME] \
+    [--region ntsc|pal|dendy] [--board-revision NAME] [--power-on-palette zero|blargg-nes] \
     --buttons SET[,SET...] --goal COND [--goal COND ...] [--avoid COND ...] \
     --max-depth D [--max-states N] \
     [--beam N --score ADDR[+ADDR...] [--score-min]] [--hold K] [--hint SET[,SET...]] \
@@ -23,6 +23,7 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 | `ROM` | Path to the iNES / NES 2.0 ROM image. |
 | `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Any supplied ROM hashes are verified. |
 | `--board-revision NAME` | Use `sharp-b`, `alt` or `mmc6` for an ambiguous mapper 4 image, as in `run`. An explicit NES 2.0 submapper takes precedence. |
+| `--power-on-palette NAME` | Use `zero` (default) or `blargg-nes` for initial PPU palette RAM, overriding the start movie's `power-on.palette` header; written to `--write-movie`. |
 | `--start-frames N` | Number of frames of `--start-movie` to play before starting the search (defaults to the entire movie). `0` starts at power-on. |
 | `--region ntsc\|pal\|dendy` | Same rule as `run`. This option overrides the movie and ROM. Otherwise the movie selects the region and a conflicting explicit ROM region is an error. |
 | `--buttons SET[,SET...]` | Allowed controller-1 button sets, one held for each frame. Each `SET` is `-` (no buttons) or characters from `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A). Controller 2 is released. |

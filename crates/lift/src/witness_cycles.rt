@@ -1,0 +1,301 @@
+//! Check an RNM movie with native cycle-stamped events.
+//! See docs/movie-format.md and https://www.nesdev.org/wiki/Standard_controller
+#![dialect(Rust)]
+
+use movie::{CycleEvent, ExpansionDevice, Frame, Movie, PortDevice, PowerOnPalette, RamInit, Region};
+use nes::{Input, Nes, Output};
+use crate::witness::{
+    Boot, Bracket, Receipt, Reject, Target, active, certified, clean, launch, matches, profile,
+};
+
+#[derive(Clone, Copy)]
+pub struct Clock {
+    pub elapsed: u64,
+    pub frames: usize,
+    pub billed: usize,
+    pub begun: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Cursor {
+    pub event: usize,
+    pub boundary: bool,
+    pub input: Input,
+}
+
+#[derive(Clone, Copy)]
+pub struct Timed {
+    pub boot: Boot,
+    pub stamp: Receipt,
+}
+
+pub struct Combined {
+    pub boot: Boot,
+    pub pair: Bracket,
+}
+
+fn normal_frames(frames: &[Frame]) -> bool
+    ensures allowed { result ≡ true → specs.ticks.Frames frames.now (length frames.now) }
+{
+    let mut i = 0;
+    while i < frames.len() {
+        let f = frames[i];
+        if f.reset || f.power || f.extra_commands != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn normal_events(events: &[CycleEvent]) -> bool
+    ensures allowed { result ≡ true → specs.ticks.Events events.now (length events.now) }
+{
+    let mut i = 0;
+    while i < events.len() {
+        let e = events[i];
+        if e.reset || e.power {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn standard(port: PortDevice) -> bool
+    ensures ok { result ≡ true → specs.ticks.Standard port }
+{
+    match port {
+        PortDevice::Gamepad | PortDevice::None => true,
+        _ => false,
+    }
+}
+
+fn compatible(m: &Movie) -> bool
+    ensures ok { result ≡ true → specs.ticks.Header m.now }
+{
+    match m.header.region {
+        Region::Ntsc => (),
+        _ => return false,
+    }
+    match m.header.power_on.ram {
+        RamInit::Fill(v) => {
+            if v != 0 {
+                return false;
+            }
+        }
+        RamInit::Stripes => return false,
+    }
+    match m.header.power_on.palette {
+        PowerOnPalette::Zero => (),
+        PowerOnPalette::BlarggNes => return false,
+    }
+    match m.header.expansion {
+        ExpansionDevice::None => (),
+        _ => return false,
+    }
+    let p = standard(m.header.ports[0]);
+    let q = standard(m.header.ports[1]);
+    p && q && !m.header.fourscore && !m.header.microphone && !m.header.fds
+        && m.header.savestate.is_none() && m.raw_ports.is_empty()
+}
+
+fn decode(raw: &[u8]) -> Result<Movie, Reject>
+    ensures file { elim result [ Ok m ↦ specs.ticks.Decoded raw.now m | Err _ ↦ ⊤ ] }
+{
+    let m = match movie::rnm::parse(raw) {
+        Ok(m) => m,
+        Err(_) => return Err(Reject::Movie),
+    };
+    if !compatible(&m) {
+        return Err(Reject::Profile);
+    }
+    if !normal_frames(&m.frames) {
+        return Err(Reject::Command);
+    }
+    if !normal_events(&m.events) {
+        return Err(Reject::Command);
+    }
+    Ok(m)
+}
+
+fn settings(m: &Movie) -> Boot
+    ensures same { result ≡ specs.ticks.boot m.now }
+{
+    let p = m.header.power_on;
+    Boot { alignment: p.alignment, ane: p.ane_magic, lxa: p.lxa_magic, reload: p.unexpected_dmc_reload }
+}
+
+// First event not due on this exact CPU cycle. All changes with
+// equal timestamps are consumed. Only the last drives the pads.
+fn seek(events: &[CycleEvent], first: usize, now: u64) -> usize
+    requires valid { first ≤ length events.now }
+    ensures stop { specs.ticks.Group events.now first now result }
+{
+    let mut j = first;
+    while j < events.len() {
+        let e = events[j];
+        if e.cycle != now {
+            return j;
+        }
+        j += 1;
+    }
+    j
+}
+
+fn available(m: &Movie, c: Cursor, t: Clock) -> bool
+    ensures value { result ≡ specs.ticks.live m.now c t }
+{
+    if m.frames.is_empty() {
+        c.event < m.events.len()
+    } else {
+        t.frames < m.frames.len()
+    }
+}
+
+// Each populated frame supplies a new input before events. A movie
+// without frame records holds the previous event across frame ends.
+fn select(m: &Movie, c: Cursor, t: Clock, last: usize) -> Input
+    requires inside { last ≤ length m.now.events }
+    requires live { specs.ticks.live m.now c t ≡ true }
+    ensures selected { result ≡ specs.ticks.chosen m.now c t last }
+    ensures valid { specs.ticks.Legal result }
+{
+    if c.event < last {
+        let e = m.events[last - 1];
+        return Input { pads: e.pads, reset: false };
+    }
+    if c.boundary && !m.frames.is_empty() {
+        let f = m.frames[t.frames];
+        return Input { pads: f.pads, reset: false };
+    }
+    Input { pads: c.input.pads, reset: false }
+}
+
+fn bill(t: Clock, i: Input, tick: bool) -> Clock
+    requires ordered { specs.ticks.Order t }
+    requires room { t.elapsed < 18446744073709551615 }
+    ensures next { result ≡ specs.ticks.advance t i tick }
+    ensures sane { specs.ticks.Order result }
+{
+    let begun = active(t.begun, i);
+    let mut frames = t.frames;
+    let mut billed = t.billed;
+    if tick {
+        frames += 1;
+        if begun {
+            billed += 1;
+        }
+    }
+    Clock { elapsed: t.elapsed + 1, frames, billed, begun }
+}
+
+fn boundary(n: &mut Nes, tick: bool)
+    ensures next { n.new ≡ specs.ticks.resume n.old tick }
+{
+    if tick {
+        n.ports.polled = false;
+    }
+}
+
+fn play(mut n: Nes, m: &Movie, g: Target) -> Result<Receipt, Reject>
+    requires fits { specs.witness.Fits g }
+    ensures play { (r : types.witness-Receipt) → result ≡ Ok r → specs.ticks.Played m.now g n r }
+{
+    let mut out = Output::new();
+    let mut c = Cursor { event: 0, boundary: true, input: Input { pads: [0, 0], reset: false } };
+    let mut t = Clock { elapsed: 0, frames: 0, billed: 0, begun: false };
+    while t.elapsed < u64::MAX {
+        if !available(m, c, t) {
+            return Err(Reject::NoMatch);
+        }
+        let last = seek(&m.events, c.event, t.elapsed);
+        let i = select(m, c, t, last);
+        let before = n.frames();
+        if !nes::watch::cycle(&mut n, i, &mut out) {
+            return Err(Reject::Unchecked);
+        }
+        let tick = before != n.frames();
+        let next = bill(t, i, tick);
+        let hit = matches(g, &n);
+        if tick && hit {
+            return Ok(Receipt { frames: next.frames, billed: next.billed, cycles: next.elapsed });
+        }
+        boundary(&mut n, tick);
+        c = Cursor { event: last, boundary: tick, input: i };
+        t = next;
+    }
+    Err(Reject::Limit)
+}
+
+pub fn verify(image: &[u8], raw: &[u8], g: Target) -> Result<Timed, Reject>
+    ensures verified {
+        (r : types.witness_cycles-Timed) → result ≡ Ok r →
+            specs.ticks.Verified image.now raw.now g r.boot r.stamp
+    }
+{
+    if g.left >= 2048 || g.right >= 2048 {
+        return Err(Reject::Address);
+    }
+    let m = match decode(raw) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let boot = settings(&m);
+    let n = match launch(image, boot) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    let stamp = match play(n, &m, g) {
+        Ok(r) => r,
+        Err(e) => return Err(e),
+    };
+    Ok(Timed { boot, stamp })
+}
+
+pub fn bracket(image: &[u8], blob: &[u8], raw: &[u8], g: Target) -> Result<Combined, Reject>
+    ensures paired {
+        (r : types.witness_cycles-Combined) → result ≡ Ok r →
+            specs.ticks.Paired image.now blob.now raw.now g r.boot r.pair
+    }
+{
+    bracket_with(image, blob, raw, g, false, blob)
+}
+
+/// With packed metadata, check the shared blocks without expanding
+/// them. The claim still names the exact bytes in the RLFT header.
+pub fn bracket_with(
+    image: &[u8], blob: &[u8], raw: &[u8], g: Target,
+    packed: bool, pages: &[u8],
+) -> Result<Combined, Reject>
+    ensures paired {
+        (r : types.witness_cycles-Combined) → result ≡ Ok r →
+            specs.ticks.Paired image.now blob.now raw.now g r.boot r.pair
+    }
+{
+    if g.left >= 2048 || g.right >= 2048 {
+        return Err(Reject::Address);
+    }
+    let m = match decode(raw) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let boot = settings(&m);
+    let n = match launch(image, boot) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    if !profile(&n) || !clean(image, n.cart.rom.header.nes2) {
+        return Err(Reject::Profile);
+    }
+    let prg = n.cart.rom.prg.clone();
+    let lower = match certified(&prg, blob, g, packed, pages) {
+        Ok(d) => d,
+        Err(e) => return Err(e),
+    };
+    let upper = match play(n, &m, g) {
+        Ok(r) => r,
+        Err(e) => return Err(e),
+    };
+    Ok(Combined { boot, pair: Bracket { lower, upper, prg } })
+}
