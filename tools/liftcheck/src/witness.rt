@@ -3,7 +3,7 @@
 // choices alongside the result, including the inclusive Start clock.
 use std::fs;
 use std::process::ExitCode;
-use lift::witness::{Boot, Receipt, Reject, Target, bracket, verify};
+use lift::witness::{Boot, Bracket, Receipt, Reject, Target, bracket, verify};
 use movie::sha256::{sha256, to_hex};
 use crate::parse_u32_dec;
 
@@ -91,6 +91,10 @@ fn pair(args: &[String]) -> Result<(u8, String), String> {
         Ok(r) => r,
         Err(e) => return Ok((status(e), format!("bracket {:?}", e))),
     };
+    interval(b, g, r, "")
+}
+
+fn interval(b: Boot, g: Target, r: Bracket, source: &str) -> Result<(u8, String), String> {
     let d = r.lower as usize;
     if d > r.upper.billed {
         return Err("inconsistent lower bound and winning movie".to_string());
@@ -98,13 +102,76 @@ fn pair(args: &[String]) -> Result<(u8, String), String> {
     let digest = to_hex(&sha256(&r.prg));
     let note = describe(b, g, r.upper);
     Ok((0, format!(
-        "bracket lower={} upper={} equal={} clock=first-start-inclusive wait_for_start=true require_dmc_silent=true trainer=false region=NTSC mapper=0 ram_fill=0 prg_len={} prg_sha256={}\n{}",
-        d, r.upper.billed, d == r.upper.billed, r.prg.len(), digest, note
+        "bracket lower={} upper={} equal={} clock=first-start-inclusive wait_for_start=true require_dmc_silent=true trainer=false region=NTSC mapper=0 ram_fill=0 prg_len={} prg_sha256={}\n{}{}",
+        d, r.upper.billed, d == r.upper.billed, r.prg.len(), digest, note, source
     )))
 }
 
+// The RNM decoder is checked again inside the proof. These host
+// checks mirror run's optional file-identification checks.
+fn identify(image: &[u8], raw: &[u8]) -> Result<(), String> {
+    let m = match movie::rnm::parse(raw) {
+        Ok(m) => m,
+        Err(_) => return Err("invalid RNM movie".to_string()),
+    };
+    if let Some(expected) = m.header.rom_sha256 {
+        if sha256(image) != expected {
+            return Err("ROM SHA-256 mismatch".to_string());
+        }
+    }
+    if let Some(expected) = m.header.rom_md5 {
+        let rom = match cart::parse(image) {
+            Ok(rom) => rom,
+            Err(_) => return Err("invalid ROM image".to_string()),
+        };
+        let mut bytes = rom.prg;
+        bytes.extend_from_slice(&rom.chr);
+        if movie::md5::md5(&bytes) != expected {
+            return Err("ROM MD5 mismatch".to_string());
+        }
+    }
+    for h in &m.header.extras {
+        if h.key.as_str() != "binary" || h.value.as_str() != "0" {
+            return Err("unsupported movie extension".to_string());
+        }
+    }
+    for e in &m.events {
+        if (e.pads[0] != 0 && m.header.ports[0] == movie::PortDevice::None)
+            || (e.pads[1] != 0 && m.header.ports[1] == movie::PortDevice::None) {
+            return Err("cycle event on unplugged controller".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn timed(args: &[String], paired: bool) -> Result<(u8, String), String> {
+    let j = if paired { 5 } else { 4 };
+    if args.len() != j + 5 {
+        return Err("usage: liftcheck witness ROM MOVIE.rnm ADDR VALUE ADDR VALUE --cycles\n\
+                    or: liftcheck bracket ROM CERT MOVIE.rnm ADDR VALUE ADDR VALUE --cycles".to_string());
+    }
+    let (g, _) = options(args, j)?;
+    let image = read(&args[2])?;
+    let raw = read(&args[j - 1])?;
+    identify(&image, &raw)?;
+    if paired {
+        let blob = read(&args[3])?;
+        match lift::witness_cycles::bracket(&image, &blob, &raw, g) {
+            Ok(v) => interval(v.boot, g, v.pair, " source=rnm-cycles"),
+            Err(e) => Ok((status(e), format!("bracket {:?}", e))),
+        }
+    } else {
+        match lift::witness_cycles::verify(&image, &raw, g) {
+            Ok(v) => Ok((0, format!("{} source=rnm-cycles", describe(v.boot, g, v.stamp)))),
+            Err(e) => Ok((status(e), format!("witness {:?}", e))),
+        }
+    }
+}
+
 pub fn run(args: &[String]) -> ExitCode {
-    let result = if args[1] == "bracket" {
+    let result = if args[args.len() - 1] == "--cycles" {
+        timed(args, args[1] == "bracket")
+    } else if args[1] == "bracket" {
         pair(args)
     } else {
         match replay(args) {

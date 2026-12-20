@@ -9,6 +9,8 @@ use super::{Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, write_c
 
 const PRG_32K: usize = 32768;
 const PRG_16K: usize = 16384;
+const PRG_256K: usize = 262144;
+const PRG_RAM_8K: usize = 8192;
 const CHR_8K: usize = 8192;
 const CHR_4K: usize = 4096;
 
@@ -28,9 +30,9 @@ pub struct Mmc1 {
     /// $E000-$FFFF: PRG bank (bits 3..0) and PRG RAM disable (bit 4, MMC1B/C).
     pub prg_bank: u8,
     /// Remaining CPU cycles during which a write to $8000-$FFFF counts as
-    /// consecutive to the previous write (set to 2 on each write, decremented
-    /// by `cpu_clock()`). Replaces an absolute cycle count so idle time leaves
-    /// no trace in the state.
+    /// consecutive to the previous cartridge write (set to 2 on each write,
+    /// decremented by `cpu_clock()`). Replaces an absolute cycle count so idle
+    /// time leaves no trace in the state.
     pub write_cooldown: u8,
     ghost shift_ok: { shift ≤ 31 },
     ghost count_ok: { count ≤ 4 },
@@ -83,8 +85,55 @@ impl Mmc1 {
         }
     }
 
+    /// Byte offset inside PRG RAM for `$6000-$7FFF`.
+    /// - `< 16 KiB`: mirrors across the buffer length.
+    /// - `16 KiB` with `large_chr` (SZROM): `chr_bank0` bit 4 selects the 8 KiB bank.
+    /// - `16 KiB` without `large_chr` (SOROM): `chr_bank0` bit 3 selects the 8 KiB bank.
+    /// - `>= 32 KiB` (SXROM): `chr_bank0` bit 2 = A13, bit 3 = A14.
+    /// UNPINNED: in 4 KiB CHR mode, PPU-driven switching between `chr_bank0` and
+    /// `chr_bank1` is not modelled; games are required to keep the upper bits equal.
+    /// https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM
+    /// https://www.nesdev.org/wiki/MMC1#SZROM
+    fn prg_ram_offset(&self, prg_ram_len: usize, large_chr: bool, addr: u16) -> usize
+        requires non_zero { 0 < prg_ram_len }
+        requires in_range { 24576 ≤ addr }
+        ensures inside { result < prg_ram_len }
+        ensures sem { result ≡ specs.mmc1_prg_ram_offset self.now prg_ram_len large_chr addr }
+    {
+        if prg_ram_len < 16384 {
+            (addr as usize - 0x6000) % prg_ram_len
+        } else if prg_ram_len >= 32768 {
+            let bank = ((self.chr_bank0 >> 2) & 0x03) as usize;
+            bank_offset(prg_ram_len, PRG_RAM_8K, bank, addr)
+        } else if large_chr {
+            let bank = ((self.chr_bank0 >> 4) & 0x01) as usize;
+            bank_offset(prg_ram_len, PRG_RAM_8K, bank, addr)
+        } else {
+            let bank = ((self.chr_bank0 >> 3) & 0x01) as usize;
+            bank_offset(prg_ram_len, PRG_RAM_8K, bank, addr)
+        }
+    }
+
     pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
         ensures sem { result ≡ specs.mmc1_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        self.cpu_read_with_chr(prg, prg_ram, false, addr)
+    }
+
+    /// Reads CPU space `$4020-$FFFF`, using `large_chr` (`chr_len > 8 KiB`) to
+    /// distinguish SZROM (bit 4) from SOROM (bit 3) when PRG RAM is 16 KiB.
+    /// When PRG ROM exceeds 256 KiB (SUROM/SXROM), `chr_bank0` bit 4 drives
+    /// PRG-ROM A18.
+    /// https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM
+    /// https://www.nesdev.org/wiki/MMC1#SZROM
+    pub fn cpu_read_with_chr(
+        &self,
+        prg: &[u8],
+        prg_ram: &[u8],
+        large_chr: bool,
+        addr: u16,
+    ) -> Option<u8>
+        ensures sem { result ≡ specs.mmc1_cpu_read_with_chr self.now prg.now prg_ram.now large_chr addr }
     {
         if addr >= 0x8000 {
             if prg.is_empty() {
@@ -92,14 +141,22 @@ impl Mmc1 {
             }
             let prg_mode = (self.control >> 2) & 0x03;
             let bank_reg = (self.prg_bank & 0x0F) as usize;
+            let large_prg = prg.len() > PRG_256K;
+            let outer = if large_prg {
+                (self.chr_bank0 & 0x10) as usize
+            } else {
+                0
+            };
             let at = if prg_mode <= 1 {
-                bank_offset(prg.len(), PRG_32K, bank_reg >> 1, addr)
+                bank_offset(prg.len(), PRG_32K, (outer | bank_reg) >> 1, addr)
             } else if prg_mode == 2 {
-                let bank = if addr < 0xC000 { 0 } else { bank_reg };
+                let bank = if addr < 0xC000 { outer } else { outer | bank_reg };
                 bank_offset(prg.len(), PRG_16K, bank, addr)
             } else {
                 let bank = if addr < 0xC000 {
-                    bank_reg
+                    outer | bank_reg
+                } else if large_prg {
+                    outer | 0x0F
                 } else {
                     last_bank(prg.len(), PRG_16K)
                 };
@@ -107,7 +164,11 @@ impl Mmc1 {
             };
             Some(prg[at])
         } else if addr >= 0x6000 && self.prg_ram_enabled() {
-            read_prg_ram(prg_ram, addr)
+            if prg_ram.is_empty() {
+                None
+            } else {
+                Some(prg_ram[self.prg_ram_offset(prg_ram.len(), large_chr, addr)])
+            }
         } else {
             None
         }
@@ -117,14 +178,31 @@ impl Mmc1 {
         ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
         ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram self.old prg_ram.old addr «data» }
     {
-        if addr >= 0x8000 {
-            // MMC1 ignores bit 0 shifts on consecutive CPU write cycles (such as
-            // the second write of a 6502 RMW instruction), while bit 7 reset always
-            // takes effect.
-            // https://www.nesdev.org/wiki/MMC1#Load_register
-            let consecutive = self.write_cooldown > 0;
-            self.write_cooldown = 2;
+        self.cpu_write_with_chr(prg_ram, false, addr, data);
+    }
 
+    /// Writes CPU space `$4020-$FFFF`, using `large_chr` (`chr_len > 8 KiB`) to
+    /// distinguish SZROM (bit 4) from SOROM (bit 3) when PRG RAM is 16 KiB.
+    pub fn cpu_write_with_chr(
+        &mut self,
+        prg_ram: &mut [u8],
+        large_chr: bool,
+        addr: u16,
+        data: u8,
+    )
+        ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram_with_chr self.old prg_ram.old large_chr addr «data» }
+    {
+        // MMC1 is believed to ignore all consecutive write cycles after the
+        // first even if that first write does not target the serial port, while
+        // bit 7 reset always takes effect.
+        // UNPINNED: writes to $0000-$401F do not reach `Cart::cpu_write`
+        // because `crates/nes/src/lib.rt` only forwards `addr >= 0x4020`.
+        // https://www.nesdev.org/wiki/MMC1#Consecutive-cycle_writes
+        let consecutive = self.write_cooldown > 0;
+        self.write_cooldown = 2;
+
+        if addr >= 0x8000 {
             if (data & 0x80) != 0 {
                 self.shift = 0;
                 self.count = 0;
@@ -149,8 +227,9 @@ impl Mmc1 {
                 self.shift = next;
                 self.count += 1;
             }
-        } else if addr >= 0x6000 && self.prg_ram_enabled() {
-            write_prg_ram(prg_ram, addr, data);
+        } else if addr >= 0x6000 && self.prg_ram_enabled() && !prg_ram.is_empty() {
+            let at = self.prg_ram_offset(prg_ram.len(), large_chr, addr);
+            prg_ram[at] = data;
         }
     }
 

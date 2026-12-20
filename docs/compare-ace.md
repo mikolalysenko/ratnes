@@ -16,13 +16,13 @@ no hardware fact on its own; hardware behaviour is cited to the NESdev wiki and 
 
 Before reading the movie, [docs/optimality.md](optimality.md) assumed that 6012M *"resets the
 console in the middle of frames to corrupt memory"*. Inspecting all 5,788,209 input records of
-`6012_onehundredthcoin-smb-ace.bk2` and its companion SMB3 setup verification
-movie shows something different:
+`6012_onehundredthcoin-smb-ace.bk2` and its companion verification movie
+`SMB1_BadApple_SMB3Setup.bk2` shows something different:
 
 - **`6012_onehundredthcoin-smb-ace.bk2` contains zero `Power` presses, zero `Reset` presses, and
   zero non-zero `Reset Cycle` values.**
 - Instead, the console-verified run is a **two-cartridge hot-swap**:
-  1. On hardware (verified separately in the companion SMB3 setup movie, 47 vertical blanks / 3,320
+  1. On hardware (verified separately in `SMB1_BadApple_SMB3Setup.bk2`, 47 vertical blanks / 3,320
      SubNESHawk records on *Super Mario Bros. 3 (U) (PRG1) [!]*, SHA-1
      `6BD518E85EB46A4252AF07910F61036E84B020D1`, also with zero soft resets), SMB3 subframe
      controller ACE writes a small 6502 loader and SMB1 warm-boot markers into the NES's 2 KiB
@@ -41,11 +41,9 @@ The 417 non-zero bytes in `Core.bin`'s 2 KiB RAM carry three payloads that SMB1 
 
 | RAM range | Contents | Purpose in SMB1 |
 |---|---|---|
-| Warm-boot signature & score bytes | signature `$A5` with 6 valid score digits (`$00`) | SMB1 warm-boot signature; makes the reset routine skip clearing the top 41 bytes of internal RAM |
-| Continue-world byte | `$16` | World-select / continue world (`World 'N'`, 0-indexed world 22) unlocked on the title screen |
-| 62-byte stack-page loader | controller-read helper and setup loop | Initial ACE bootloader executed once SMB1 jumps into RAM |
-
-This loader sits in the upper stack page, which the reset routine preserves during a warm boot.
+| `$07FF` | `$A5` (with `$07D7..$07DC = $00`) | SMB1 warm-boot signature; makes the reset routine skip clearing `$07D7..$07FF` |
+| `$07FD` | `$16` | World-select / continue world (`World 'N'`, 0-indexed world 22) unlocked on the title screen |
+| `$016B..$01A8` | 62-byte 6502 loader (`ReadController` at `$016B`, `Setup` loop at `$0181`) | Initial ACE bootloader executed once SMB1 jumps into RAM |
 
 ---
 
@@ -115,46 +113,46 @@ Source citations below are to [TASEmulators/BizHawk](https://github.com/TASEmula
 ## 3. Step-by-step account of what 6012M does to the machine
 
 1. **Title screen & World `'N'` entry (frames 0–193, records 0–379):**
-   SMB1 boots from `Core.bin`'s RAM, sees the warm-boot signature and valid score digits, and keeps
-   the continue-world byte set to world 22. On **frame 32** (record 58), `Start + A` is held on controller 1. SMB1 enters
-   game mode in World `'N'` (world index 22, level index 0) on frame 33. Normal
-   gameplay uses 2 records per frame (one strobe during NMI's joypad read, one VBlank record).
+   SMB1 boots from `Core.bin`'s RAM, sees `$07FF == $A5` and valid score digits, and keeps
+   `$07FD == $16`. On **frame 32** (record 58), `Start + A` is held on controller 1. SMB1 enters
+   game mode (`$0770 = $01`) in World `'N'` (`$075F = $16`, `$075C = $00`) on frame 33. Normal
+   gameplay uses 2 records per frame (one strobe during NMI's `ReadJoypads`, one VBlank record).
 2. **World N-1 & N-2 glitch setup (frames 193–4389, records 379–8770):**
    In World N-1, Mario collects a Fire Flower and performs a flagpole glitch into World N-2
-   (frame 2315, level index 1), an underground castle-style area containing Bowser. On frame 4389,
-   Mario kills Bowser with fireballs in a state that spawns a corrupted enemy ID (`$C9`, a
-   fireball/Bowser-death interaction that increments the game's mode-task byte to `$04`,
+   (frame 2315, `$075C = $01`), an underground castle-style area containing Bowser. On frame 4389,
+   Mario kills Bowser with fireballs in a state that spawns corrupted enemy object `$C9` (a
+   fireball/Bowser-death interaction that increments SMB1's `OperMode_Task` `$0772` to `$04`,
    beyond the valid jump table range).
 3. **Control-flow hijack into RAM (frame 4390, records 8771–8925):**
-   Jumping through the out-of-bounds task entry sends the CPU to an unmapped open-bus address
-   in `$4020–$5FFF`. The data bus holds the high byte `$53` (open bus,
+   Jumping through the out-of-bounds task entry sends the CPU to unmapped open-bus address
+   `$53AE`. The data bus holds the high byte `$53` (open bus,
    [Open bus behavior](https://www.nesdev.org/wiki/Open_bus_behavior)), which the 6502 executes as
    the unofficial instruction `SRE ($53),Y` (`$53`, shift right and EOR memory). The open-bus
-   slide reaches `$40` (`RTI`), popping a crafted address from the stack into the mirrored
-   stack page (a mirror of `$0100–$01FF`), where the SMB3 payload placed its setup loop. Frame 4390
+   slide reaches `$40` (`RTI`), popping a crafted address from the stack into mirrored internal
+   RAM at **`$1181`** (mirror of `$0181`), where the SMB3 payload placed `Setup`. Frame 4390
    immediately begins subframe controller reads (155 records in one frame).
-4. **Stage 2 loader (frames 4390–4399, records 8926–10,133):**
-   The setup loop in stack RAM calls its controller-read helper in a tight loop — strobing `$4016` roughly
-   every 170 CPU cycles (~150–175 times per frame) — to stream the stage-2 setup and then the entire
-   video playback loop and lookup tables into 1,251 contiguous bytes of internal RAM (overwriting SMB1's
-   level/mode state bytes with code and table data). At frame 4399 (record 10,133), the
-   CPU enters the video loop inside internal RAM with NMI disabled.
+4. **Stage 2 loader (`BadAppleSetup`, frames 4390–4399, records 8926–10,133):**
+   `Setup` at `$0181` calls `ReadController` (`$016B`) in a tight loop — strobing `$4016` roughly
+   every 170 CPU cycles (~150–175 times per frame) — to stream `BadAppleSetup` and then the entire
+   `BadAppleLoop` engine and lookup tables into `$0300..$07E2` (overwriting SMB1's game state
+   bytes `$075C..$0772` with code/table bytes `E8 20 07 B5`). At frame 4399 (record 10,133), the
+   CPU enters `BadAppleLoop` at `$0307` with NMI disabled.
 5. **The *Bad Apple!!* payload (frames 4400–17,424, records 10,134–5,783,575):**
-   For 13,025 consecutive frames (~3.5 minutes), the video loop streams arbitrary video tiles and
+   For 13,025 consecutive frames (~3.5 minutes), `BadAppleLoop` streams arbitrary video tiles and
    25.2 kHz 7-bit PCM audio (`$4011` DMC DAC) directly from controller 1 using ~444 subframe
    strobes per frame (~5.78 million strobes total), double-buffering the two nametables. Because
-   NMI is disabled, each frame synchronizes to VBlank by polling `$2002` and inserts
-   author-precomputed 1-cycle branch timing nudges so the `$2002` read
+   NMI is disabled, each frame synchronizes to VBlank by polling `$2002` (`VBLoop: LDA $2002; BPL
+   VBLoop`) and inserts author-precomputed 1-cycle `BNE #0` timing nudges so the `$2002` read
    never lands on scanline 241, dot 0 (which would suppress the VBlank flag).
-6. **Restoration & SMB1 ending (frames 17,425–17,608, records 5,783,576–5,788,209):**
-   After the video finishes, the video loop jumps back to the stack-page setup loop to stream a post-video
-   routine (frames 17,425–17,433). It displays a spoofed `WORLD 8-4` black transition screen
+6. **Restoration & SMB1 ending (`PostVideo`, frames 17,425–17,608, records 5,783,576–5,788,209):**
+   After the video finishes, `BadAppleLoop` jumps back to `Setup` (`$0181`) to stream `PostVideo`
+   (frames 17,425–17,433). `PostVideo` displays a spoofed `WORLD 8-4` black transition screen
    (frames 17,434–17,573), writes the World 8-4 castle nametable, palette, OAM, and full SMB1
-   RAM state (world 7, level 1, gameplay mode, active task, score `9999990`, time
-   `399`) into memory, re-enables NMI, and jumps to SMB1's ROM idle loop at frame
+   RAM state (`$075F = $07`, `$075C = $01`, `$0770 = $01`, `$0772 = $03`, score `9999990`, time
+   `399`) into memory, re-enables NMI, and executes `JMP $8057` (SMB1's idle loop) at frame
    17,588 — the final record of the movie (5,788,209/5,788,209, `CycleCount = 523,778,658`, exact
    NTSC time `0:04:52.650`). With zero input after the movie ends, Mario falls onto the World 8-4
-   axe, entering the end condition of [docs/optimality.md](optimality.md) at **frame 17,608** and displaying
+   axe, entering victory mode (`$0770 = $02`, `$075F = $07`) at **frame 17,608** and displaying
    `THANK YOU MARIO!` beside Princess Toadstool.
 
 ---
@@ -203,28 +201,28 @@ changes, `ratnes` stays in exact lockstep with the movie through the entire SMB1
 segment, the open-bus hijack into RAM, the entire Stage 2 loader, and the first frame of *Bad
 Apple!!*:
 
-| Frame | Record | CPU cycles | PC region | Mode state (world/level/mode/task) | Event |
+| Frame | Record | CPU cycles | PC | `$075F $075C $0770 $0772` | Event |
 |---:|---:|---:|---|---|---|
-| 32 | 58 | 954,016 | ROM idle loop | `00 00 00 00` | First `Start` press (`Start + A`) on title screen |
-| 33 | 60 | 983,796 | ROM idle loop | `16 00 01 00` | Enters World `'N'` (world index 22) |
-| 193 | 379 | 5,748,686 | ROM idle loop | `16 00 01 03` | World N-1 gameplay begins |
-| 2,315 | 4,623 | 68,940,393 | ROM idle loop | `16 01 01 03` | World N-2 after flagpole glitch |
-| 4,389 | 8,770 | 130,704,242 | ROM idle loop | `16 01 01 04` | Bowser fireball kill -> corrupted object -> task byte = `$04` |
-| 4,390 | 8,925 | 130,734,022 | stack RAM | `16 01 01 04` | **PC leaves ROM -> open bus -> `SRE` -> `RTI` -> mirrored stack RAM** (155 subframe records) |
-| 4,391–4,398 | 8,926–10,126 | 130,972,268 | stack RAM | overwritten | Stage-2 loader streams the video playback loop into internal RAM |
-| 4,399 | 10,133 | 131,002,048 | internal RAM | overwritten | Enters the video playback loop |
-| 4,400 | 10,142 | 131,031,828 | internal RAM | overwritten | First *Bad Apple!!* frame completes cleanly (9 records) |
-| **4,401** | **10,143** | **131,061,607** | **internal RAM** | **overwritten** | **First divergence:** `$2002` VBlank poll hits the suppression race |
+| 32 | 58 | 954,016 | `$8057` | `00 00 00 00` | First `Start` press (`Start + A`) on title screen |
+| 33 | 60 | 983,796 | `$8057` | `16 00 01 00` | Enters World `'N'` (`$075F = $16`) |
+| 193 | 379 | 5,748,686 | `$8057` | `16 00 01 03` | World N-1 gameplay begins |
+| 2,315 | 4,623 | 68,940,393 | `$8057` | `16 01 01 03` | World N-2 after flagpole glitch |
+| 4,389 | 8,770 | 130,704,242 | `$8057` | `16 01 01 04` | Bowser fireball kill -> Object `$C9` -> `$0772 = $04` |
+| 4,390 | 8,925 | 130,734,022 | `$0183` | `16 01 01 04` | **PC leaves ROM -> open bus `$53AE` -> `SRE ($53),Y` -> `RTI` -> RAM `$1181`** (155 subframe records) |
+| 4,391–4,398 | 8,926–10,126 | 130,972,268 | `$0177` | `20 E8 07 B5` | `BadAppleSetup` loads `BadAppleLoop` into `$0300..$07E2` |
+| 4,399 | 10,133 | 131,002,048 | `$0307` | `20 E8 07 B5` | Enters `BadAppleLoop` (`$0307`) |
+| 4,400 | 10,142 | 131,031,828 | `$0308` | `20 E8 07 B5` | First *Bad Apple!!* frame completes cleanly (9 records) |
+| **4,401** | **10,143** | **131,061,607** | **`$030A`** | **`20 E8 07 B5`** | **First divergence:** `VBLoop` (`LDA $2002; BPL`) hits the `$2002` VBlank suppression race |
 
 **Cause of the first divergence (frame 4401):**
-The video loop polls `$2002` with NMI disabled. At `init_ppu_dot = 0`, `ratnes` reaches VBlank 1
+`BadAppleLoop` polls `$2002` with NMI disabled. At `init_ppu_dot = 0`, `ratnes` reaches VBlank 1
 after `82,182` dots (`PPU:(0,21)` at `CYC:7`), whereas BizHawk's `start_up_offset = 4` reaches
-VBlank 1 after `82,177` dots — **5 dots earlier**. That 5-dot phase difference shifts the loop's
-`$2002` read onto scanline 241, dot 0 on frame 4401, where reading `$2002` returns bit 7 = 0 and
+VBlank 1 after `82,177` dots — **5 dots earlier**. That 5-dot phase difference shifts `VBLoop`'s
+`LDA $2002` onto scanline 241, dot 0 on frame 4401, where reading `$2002` returns bit 7 = 0 and
 suppresses the VBlank flag for the entire frame
 ([PPU registers — VBL race](https://www.nesdev.org/wiki/PPU_registers#VBL_flag_timing)).
-The loop spins for an extra frame (1 record consumed, 0 strobes), desynchronizing the byte stream
-on frame 4402 and crashing into the NMI vector `$FFFA` by frame 4404.
+`VBLoop` spins for an extra frame (1 record consumed, 0 strobes), desynchronizing the byte stream
+on frame 4402 and crashing into `$FFFA` by frame 4404.
 
 **Hardware verdict:** Nothing settles the power-on CPU/PPU dot offset between `ratnes` and
 BizHawk. Neither [PPU power up state](https://www.nesdev.org/wiki/PPU_power_up_state) nor
@@ -233,13 +231,13 @@ when the CPU leaves reset; real consoles vary across power cycles and chips.
 [docs/nondeterminism.md](nondeterminism.md) and [docs/compare-trace.md](compare-trace.md) already
 identify this startup dot offset as an unparameterized `PowerOn` gap (`--alignment` only shifts
 the sub-dot divider phase by 0..3 master clocks, i.e., `< 1` dot: `alignment=1` hits the same
-frame-4401 race, while `alignment=2,3` shifts SMB1's boot `$2002` wait by a full frame so
+frame-4401 race, while `alignment=2,3` shifts SMB1's boot `BIT $2002` spin by a full frame so
 frame 32 misses the title screen).
 
 **Independent cross-check (Mesen 2.1.1 & real hardware):**
 Running the same converted stream in local Mesen 2.1.1 (whose power-on `PPU:(0,25)` at `CYC:7` is
 1 dot from BizHawk's VBlank 1) likewise syncs through frame 4405 and hits the exact same `$2002`
-VBlank suppression race at **frame 4406** (inside the playback loop, `sl = -1, dot = 0`). In submission
+VBlank suppression race at **frame 4406** (`PC = $0306`, `sl = -1, dot = 0`). In submission
 `8991S`, the author reports that real-hardware console verification hit this exact PPU-phase
 `$2002` race about 10 seconds into playback before adding phase-tuning adjustments.
 
@@ -250,20 +248,20 @@ BizHawk) **eliminates every single `$2002` VBlank race across all 13,025 frames 
 (frames 4400–17,424; 5,783,442 subframe controller strobes; 518.9 million CPU cycles).
 
 Two residual ~2-CPU-cycle VBlank/strobe boundary mismatches remain, both inside the
-unsynchronized stack-page controller-read loops (where the loader does not poll `$2002`, so
+unsynchronized `Setup` (`$0181`) `ReadController` loops (where `Setup` does not poll `$2002`, so
 VBlank falls arbitrarily inside a tight strobe loop):
 
-1. **Frame 4396 (record 9729, inside stack-page loader):** VBlank 4396 falls ~2 CPU cycles after the
-   `$4016` write, swapping 1 byte out of 1,177 loaded into internal RAM: the high byte
-   of an instruction reading `$4016` inside one of the interlace routines becomes `$00` instead of `$40`.
-   Frames 4400–4518 only use the other interlace mode and run cleanly; frame 4519 is the first
-   frame using that mode, where the misdirected zero-page read corrupts memory and jumps to a
-   `JAM` opcode in internal RAM, halting the CPU.
-2. **Frame 17,427 (record 5,784,021, inside stack-page loader):** In BizHawk, the `$4016` write for record
-   `5,784,021` (a byte inside the post-video sprite lookup table) lands on the exact VBlank dot
+1. **Frame 4396 (record 9729, `PC = $0177`):** VBlank 4396 falls ~2 CPU cycles after `STA $4016`
+   (`$0173`), swapping 1 byte out of 1,177 loaded into `$0300..$07FF`: **`$0502`** (the high byte
+   of `EOR $4016` inside `InterlaceMode3`) becomes `$00` instead of `$40`. Frames 4400–4518 only
+   use `InterlaceMode4` and run cleanly; frame 4519 is the first `InterlaceMode3` frame (`X =
+   $6B`), where `EOR $0016` corrupts zero page and jumps to `$07DD` (`$72` = `JAM`), halting at
+   `PC = $07DE`.
+2. **Frame 17,427 (record 5,784,021, `PC = $0173`):** In BizHawk, `STA $4016` for record
+   `5,784,021` (byte `$40` inside `PostVideo`'s `OAMLookUpTable`) lands on the exact VBlank dot
    (`sl = 240, dot = 340`), so `SubNESHawk` merges strobe + VBlank into one record; in `ratnes`,
-   VBlank 17,427 arrives ~2 CPU cycles earlier, consuming `5,784,021` on VBlank
-   before the `$4016` write and shifting the post-video jump target into zero page.
+   VBlank 17,427 arrives ~2 CPU cycles earlier (`PC = $0173`), consuming `5,784,021` on VBlank
+   before `STA $4016` and shifting `PostVideo`'s `JMP $0300` to `JMP $0024`.
 
 Both 2-cycle shifts arise from tiny cumulative CPU/PPU timing differences between `ratnes`'s
 cycle-accurate GET/PUT `$4016` strobe timing (`ports.out_strobe` updates on GET->PUT,
@@ -274,24 +272,25 @@ write-cycle `controller_was_latched` latch (`NES.Core.cs:848-854`), plus `NES.Co
 
 ### C. Diagnostic continuation through the end of the movie
 
-Applying those two targeted 1-byte / 1-record boundary diagnostics at frames 4399 (restoring the
-swapped high byte to `$40`) and 17,427 (repeating record `5,784,021` once across the merged
-VBlank/strobe dot), `ratnes` replays **all 5,788,209 / 5,788,209 records** to completion:
+Applying those two targeted 1-byte / 1-record boundary diagnostics at frames 4399 (`$0502 = $40`)
+and 17,427 (repeating record `5,784,021` once across the merged VBlank/strobe dot), `ratnes`
+replays **all 5,788,209 / 5,788,209 records** to completion:
 
 - **End of movie (frame 17,588):**
   - Records consumed: `5,788,209 / 5,788,209`.
   - CPU cycles: `523,778,658` (exact match to `Header.txt`'s `CycleCount 523778658`!).
   - Master clocks: `6,285,343,896` -> NTSC time **`0:04:52.650`** (matches TASVideos' published
     `4:52.651` within 1 ms).
-  - CPU PC: back inside SMB1's ROM idle loop after the post-video routine jumped there.
-  - Game mode bytes: World 8, area 8-4, gameplay mode, game engine active.
+  - CPU PC: `$8058` (back inside SMB1's ROM idle loop after `PostVideo` executed `JMP $8057`).
+  - Game mode bytes: `$075F = $07` (World 8), `$075C = $01` (area 8-4), `$0770 = $01` (playing),
+    `$0772 = $03` (game engine active).
 - **Axe touch / Victory mode (frame 17,608, 20 zero-input post-frames later):**
-  - First frame at whose end **the end condition of [docs/optimality.md](optimality.md)** holds.
+  - First frame at whose end **`$0770 == $02` and `$075F == $07`** holds.
   - CPU cycles: `524,372,673`; master clocks: `6,292,472,076`; NTSC time **`0:04:52.982`**.
   - Picture at frame 17,608: World 8-4 castle bridge over lava with the axe already cleared,
     chain on the right ledge, HUD reading `MARIO 9999990`, coin `0x00`, `WORLD 8-4`, `TIME 399`.
 - **Ending screen (frame 17,940, after 352 post-frames):**
-  - Victory mode, victory-message task, World 8.
+  - `$0770 = $02`, `$0772 = $02` (victory message state), `$075F = $07`.
   - Picture at frame 17,940: World 8-4 castle room with `THANK YOU MARIO!` centered above Small
     Mario standing beside Princess Toadstool, HUD reading `MARIO 9999990`, `WORLD 8-4`, `TIME 399`.
 
@@ -305,9 +304,9 @@ VBlank/strobe dot), `ratnes` replays **all 5,788,209 / 5,788,209 records** to co
 |---|---:|---|
 | First frame with `Start` held on either controller | **Frame 32** | Record 58 (`Start + A` on P1) |
 | Last frame of movie input | **Frame 17,588** | Record 5,788,209 (`523,778,658` cycles, `0:04:52.650`) |
-| First frame at whose end the end condition holds | **Frame 17,608** | 20 zero-input frames after movie end (`524,372,673` cycles, `0:04:52.982`) |
+| First frame at whose end `$0770 == 2` and `$075F == 7` | **Frame 17,608** | 20 zero-input frames after movie end (`524,372,673` cycles, `0:04:52.982`) |
 | **Elapsed frames on project clock (both ends included)** | **17,577 frames** | `17,608 - 32 + 1` (SMB1 phase only); **249 frames faster** than published warps run 1715M (`17,826` frames) |
-| Including SMB3 setup + cart hot-swap (`8991S`) | **~17,656 frames** | +47 vblanks in the companion SMB3 setup movie + hot-swap (~71 frames faster than 1715M from power-on) |
+| Including SMB3 setup + cart hot-swap (`8991S`) | **~17,656 frames** | +47 vblanks in `SMB1_BadApple_SMB3Setup.bk2` + hot-swap (~71 frames faster than 1715M from power-on) |
 
 ### What this means for `docs/optimality.md`
 
@@ -316,9 +315,9 @@ VBlank/strobe dot), `ratnes` replays **all 5,788,209 / 5,788,209 records** to co
    during SMB1, 6012M executes from cycle 0 without a single Reset press.
 2. **What actually rules out 6012M in `docs/optimality.md` is `Power-on RAM = All $00` (and
    secondarily the frame-level controller model).**
-   - Without the 417 non-zero RAM bytes planted by the SMB3 hot-swap (the warm-boot signature,
-     continue-world byte, and the 62-byte stack-page loader), SMB1 never enters World `'N'`, never
-     spawns the corrupted enemy object, and has no bootloader in the stack page.
+   - Without the 417 non-zero RAM bytes planted by the SMB3 hot-swap (`$07FF = $A5`, `$07FD = $16`,
+     and the `$016B..$01A8` loader), SMB1 never enters World `'N'`, never spawns Object `$C9`, and
+     has no code at `$0181`.
    - Furthermore, the lifted machine **L** in `docs/optimality.md` models `$4016` strobes with
      arbitrary controller input on every strobe (so **L** already over-approximates subframe
      inputs!). Therefore, keeping `Power-on RAM = All $00` is essential for Theorem R1/R3 to
@@ -326,15 +325,15 @@ VBlank/strobe dot), `ratnes` replays **all 5,788,209 / 5,788,209 records** to co
      that 6012M uses a cross-cartridge hot-swap + pre-populated RAM rather than mid-frame Reset
      inside SMB1.
 3. **Sensible end condition for ACE runs:**
-   The end condition of [docs/optimality.md](optimality.md) is easy for arbitrary code to game:
-   during *Bad Apple!!* (frames 4393–17,585), ACE overwrites the game's mode/world bytes with
-   arbitrary table bytes, and a minimal ACE payload could write those two bytes directly on
+   `docs/optimality.md`'s `$0770 == 2 && $075F == 7` condition is easy for arbitrary code to game:
+   during *Bad Apple!!* (frames 4393–17,585), ACE overwrites `$075C..$0772` with arbitrary table
+   bytes, and a minimal ACE payload could write `LDA #$02; STA $0770; LDA #$07; STA $075F` on
    frame 4390 (over 13,000 frames earlier) without ever showing an ending screen. 6012M only
-   triggers the end condition legitimately after restoring SMB1 and letting Mario touch
+   triggers `$0770 == 2 && $075F == 7` legitimately after restoring SMB1 and letting Mario touch
    the 8-4 axe (frame 17,608). For an ACE category, a sensible end condition requires either:
    - **Observable-output end condition:** reaching the genuine victory picture (e.g. `THANK YOU
      MARIO!` + Princess Toadstool nametable/sprite state, or returning execution to SMB1 ROM with
-     NMI enabled and letting ROM code itself transition the game into victory mode on the 8-4
+     NMI enabled and letting ROM code itself perform the `$0770: 1 -> 2` transition on the 8-4
      axe), rather than an arbitrary RAM write while PC is in RAM; or
    - **Input-end / hardware-observed convention** (TASVideos' rule): the final input after which
      the game reaches the genuine ending screen with no further controller input (frame 17,588
@@ -357,9 +356,9 @@ VBlank/strobe dot), `ratnes` replays **all 5,788,209 / 5,788,209 records** to co
 | Power-on APU GET/PUT (`odd_cycle`) parity | [APU](https://www.nesdev.org/wiki/APU) | **UNPINNED** (arbitrary on hardware; not yet a `PowerOn` field; `docs/nondeterminism.md`) |
 | `$2002` VBlank flag suppression on scanline 241, dot 0 | [PPU registers](https://www.nesdev.org/wiki/PPU_registers#VBL_flag_timing) | Pinned (`ppu_vbl_nmi/06-suppression.nes`, `vbl_nmi_timing/5.nmi_suppression.nes`, AccuracyCoin `NMI Suppression`) |
 | Odd-frame skipped dot with rendering enabled | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing) | Pinned (`ppu_vbl_nmi/09-even_odd_frames.nes`, `10-even_odd_timing.nes`) |
-| Open-bus instruction fetch at unmapped `$4020..$5FFF` returning the high byte | [Open bus behavior](https://www.nesdev.org/wiki/Open_bus_behavior) | Pinned for data reads (`AccuracyCoin / CPU Behavior / Open Bus`, `tests/test_coverage.py`); **execution from open bus (`PC` in unmapped `$4020..$5FFF`) is UNPINNED** by a dedicated test |
+| Open-bus instruction fetch at unmapped `$53AE` returning `$53` | [Open bus behavior](https://www.nesdev.org/wiki/Open_bus_behavior) | Pinned for data reads (`AccuracyCoin / CPU Behavior / Open Bus`, `tests/test_coverage.py`); **execution from open bus (`PC` in unmapped `$4020..$5FFF`) is UNPINNED** by a dedicated test |
 | Unofficial opcode `$53` (`SRE ($53),Y`) | [CPU unofficial opcodes](https://www.nesdev.org/wiki/CPU_unofficial_opcodes) | Pinned (`AccuracyCoin / Unofficial Instructions: SRE / $53 SRE indirect,Y`) |
-| Executing instructions from mirrored internal RAM (`$1000..$1FFF` -> `$0000..$07FF`) | [CPU memory map](https://www.nesdev.org/wiki/CPU_memory_map) | **UNPINNED** by a dedicated test (RAM mirroring on data reads/writes is exercised; executing code via `$1000..$1FFF` mirrors is not directly tested) |
+| Executing instructions from mirrored internal RAM (`$1181` -> `$0181`) | [CPU memory map](https://www.nesdev.org/wiki/CPU_memory_map) | **UNPINNED** by a dedicated test (RAM mirroring on data reads/writes is exercised; executing code via `$1000..$1FFF` mirrors is not directly tested) |
 | Controller `$4016` OUT0 strobing on GET->PUT parity and multiple strobes per frame | [Standard controller](https://www.nesdev.org/wiki/Standard_controller) | Pinned (`AccuracyCoin / Controller Strobing`, `Controller Clocking`, `tests/test_console.py::test_controller_strobe_depends_on_get_put_parity`, `tests/test_subframe.py`) |
 | `$4016` upper 3 bits open bus (`0x40` from `$4016` high byte) | [Standard controller](https://www.nesdev.org/wiki/Standard_controller) | Pinned (`AccuracyCoin / CPU Behavior / Open Bus`; `docs/nondeterminism.md` notes upper-3-bit open bus is fixed to common console) |
 | `$4011` 7-bit DMC DAC direct writes at ~25 kHz | [APU DMC](https://www.nesdev.org/wiki/APU_DMC) | Pinned for register level (`tests/test_apu.py`); ultrasonic 25 kHz DAC audio fidelity is **UNPINNED** |
