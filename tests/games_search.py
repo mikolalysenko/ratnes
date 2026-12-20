@@ -61,6 +61,12 @@ class SmbSearch(unittest.TestCase):
         return rom, fm2
 
     def test_search_beats_or_matches_published_run(self):
+        self.compare_with_run()
+
+    def test_search_with_hint(self):
+        self.compare_with_run("R,R,R,RB,R,R")
+
+    def compare_with_run(self, hint=None):
         rom, fm2 = self.need_games()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -88,6 +94,7 @@ class SmbSearch(unittest.TestCase):
             "--avoid", "eq:000E:0B",
             "--max-depth", MAX_DEPTH,
             "--max-states", MAX_STATES,
+            *(("--hint", hint) if hint else ()),
             "--write-movie", movie,
             timeout=1150,
         )
@@ -135,6 +142,8 @@ class SmbSearch(unittest.TestCase):
                 total_states += int(lm.group(1))
                 total_expanded += int(lm.group(2))
         self.assertEqual(layers[:5], [8, 48, 271, 1404, 6217])
+        self.assertEqual(search_moves, "R,R,R,RB,R,R")
+        self.assertEqual(total_expanded, 13858 if hint else 28186)
 
         # Replay the published run from START_FRAMES to find when it reaches TARGET_VAL.
         pub_frames = None

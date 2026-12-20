@@ -122,12 +122,75 @@ fn expand(
     None
 }
 
+// A proposal can change which *final* parent we try first. Reconstruct
+// it from recorded columns so a node merged under a different path still
+// works. The query and every earlier layer stay exactly as in blind BFS.
+fn parent(rows: &[Row], moves: &[u8], hint: &[u8]) -> Option<usize> {
+    let mut id = 0;
+    let mut i = 0;
+    while i < hint.len() {
+        if i + 1 == hint.len() {
+            return Some(id);
+        }
+        id = match crate::check::arc(rows, moves, id, hint[i]) {
+            Some(End::Next(k)) => k,
+            _ => return None,
+        };
+        i += 1;
+    }
+    None
+}
+
+// The one-frame probe is speculative. Never use it as an edge, a
+// verdict, or a reason to drop a shorter path. A miss is cheap and
+// leaves the producer's arena and slot order untouched.
+fn preferred(
+    nes: &mut Nes, q: &Query, rows: &[Row], cur: &[Saved], hint: &[u8],
+) -> Option<usize> {
+    if cur.is_empty() || hint.is_empty() {
+        return None;
+    }
+    let pad = hint[hint.len() - 1];
+    if !q.moves.contains(&pad) {
+        return None;
+    }
+    let id = match parent(rows, &q.moves, hint) {
+        Some(id) => id,
+        None => return None,
+    };
+    if id < cur[0].id {
+        return None;
+    }
+    let i = id - cur[0].id;
+    if i >= cur.len() || cur[i].id != id || nes.restore(&cur[i].bytes).is_err() {
+        return None;
+    }
+    let mut out = Output::new();
+    nes.run_frame(Input { pads: [pad, 0], reset: false }, &mut out);
+    match classify(&nes.ram, &q.goals, &q.avoids) {
+        Class::Win => Some(i),
+        _ => None,
+    }
+}
+
 fn layer(
     nes: &mut Nes, q: &Query, cur: &[Saved], work: &mut Work,
-    rows: &mut Vec<Row>, stats: &mut Stats,
+    rows: &mut Vec<Row>, stats: &mut Stats, hint: &[u8],
 ) -> Option<Verdict> {
     work.next.clear();
     work.seen.clear();
+    if stats.depth == hint.len() as u64 {
+        if let Some(i) = preferred(nes, q, rows, cur, hint) {
+            if i < cur.len() {
+                // Record a normal row, with every column up to the hit.
+                // A disagreement must not create an out-of-order frontier.
+                return match expand(nes, q, &cur[i], work, rows, stats) {
+                    Some(v) => Some(v),
+                    None => Some(Verdict::InvalidEvidence),
+                };
+            }
+        }
+    }
     let mut i = 0;
     while i < cur.len() {
         if let Some(v) = expand(nes, q, &cur[i], work, rows, stats) {
@@ -139,7 +202,7 @@ fn layer(
 }
 
 pub fn generate(
-    nes: &mut Nes, q: &Query, rows: &mut Vec<Row>, log: &mut Vec<Stats>,
+    nes: &mut Nes, q: &Query, rows: &mut Vec<Row>, log: &mut Vec<Stats>, hint: &[u8],
 ) -> Verdict {
     if let Class::Live = classify(&nes.ram, &q.goals, &q.avoids) {
         rows.push(Row { depth: 0, edges: Vec::new() });
@@ -156,7 +219,7 @@ pub fn generate(
     while d < q.depth && !cur.is_empty() {
         d += 1;
         let mut s = Stats { depth: d, states: 0, expanded: 0, duplicates: 0, avoided: 0 };
-        let stop = layer(nes, q, &cur, &mut work, rows, &mut s);
+        let stop = layer(nes, q, &cur, &mut work, rows, &mut s, hint);
         s.states = work.next.len();
         log.push(s);
         if let Some(v) = stop {
