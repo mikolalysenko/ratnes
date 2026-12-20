@@ -219,7 +219,7 @@ TASVIDEOS_ROWS = [
     ('ppu', 'ppu_vbl_nmi/rom_singles/09-even_odd_frames', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/09-even_odd_frames.nes'),), None),
     ('ppu', 'ppu_vbl_nmi/rom_singles/10-even_odd_timing', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/10-even_odd_timing.nes'),), None),
     ('ppu', 'scanline/scanline', (('pictures.txt', 'scanline/scanline.nes'),), None),
-    ('ppu', 'scrolltest/scroll', None, 'interactive MMC1 split-screen scrolling demo (human eye)'),
+    ('ppu', 'scrolltest/scroll', (('pictures.txt', 'scrolltest/scroll.nes'),), None),
     ('ppu', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma_512', (('blargg.txt', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma_512.nes'),), None),
     ('ppu', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma', (('blargg.txt', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes'),), None),
     ('ppu', 'sprite_hit_tests_2005.10.05/01.basics', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/01.basics.nes'),), None),

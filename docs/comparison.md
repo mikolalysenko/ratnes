@@ -35,7 +35,7 @@ page; entries marked *unknown* have no version stated in the page text or cell n
 | Nestopia | `1.53.1` (stated in page prose) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | Mesen | unknown (not stated on page) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | BizHawk | `2.3` (in detail header `Bizhawk (2.3)`) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
-| **ratnes** (`tests/expected/*.txt`) | working tree (row-by-row match below) | **35** | **50** | **12** | **44*** | **2*** | **2*** | **145 / 156** | 92.9% (98.6% of 147 judged) |
+| **ratnes** (`tests/expected/*.txt`) | working tree (row-by-row match below) | **35** | **50** | **12** | **44*** | **2*** | **2*** | **145 / 156** | 92.9% (98.0% of 148 judged) |
 
 Notes:
 - All published emulator scores above were re-checked against the fetched page on **2026-12-20**
@@ -48,10 +48,10 @@ Notes:
   PPU/graphics (47), Miscellaneous (3), Demos (3), which differs slightly from the summary table's
   `ppu=45, misc=5`. In `ratnes`, **145 pass** (computed row by row from `tools/status.py`:
   `nmi_sync/demo_ntsc` is in PPU, and `full_palette/flowing_palette`,
-  `full_palette/full_palette_smooth`, and `full_nes_palette` are in Demos), **1 fail**,
-  **1 is unsupported** (`exram/mmc5exram`), and **9 are not matched/unjudged** in
+  `full_palette/full_palette_smooth`, and `full_nes_palette` are in Demos), **2 fail**,
+  **1 is unsupported** (`exram/mmc5exram`), and **8 are not matched/unjudged** in
   `tests/expected/` (`dmc_tests/buffer_retained`, `dmc_tests/latency`, `dmc_tests/status_irq`,
-  `dmc_tests/status`, `volume_tests/volumes`, `scrolltest/scroll`, `tvpassfail/tv`,
+  `dmc_tests/status`, `volume_tests/volumes`, `tvpassfail/tv`,
   `PaddleTest3/PaddleTest`, and `full_nes_palette`, a separate ROM not equated to
   `full_palette/full_palette.nes`).
 
@@ -183,7 +183,7 @@ Notes:
 | PPU/graphics tests | `ppu_vbl_nmi/rom_singles/09-even_odd_frames` | `pass` | `blargg.txt:ppu_vbl_nmi/rom_singles/09-even_odd_frames.nes` |
 | PPU/graphics tests | `ppu_vbl_nmi/rom_singles/10-even_odd_timing` | `pass` | `blargg.txt:ppu_vbl_nmi/rom_singles/10-even_odd_timing.nes` |
 | PPU/graphics tests | `scanline/scanline` | `pass` | `pictures.txt:scanline/scanline.nes` |
-| PPU/graphics tests | `scrolltest/scroll` | `unmatched` | interactive MMC1 split-screen scrolling demo (human eye) |
+| PPU/graphics tests | `scrolltest/scroll` | `fail` | `pictures.txt:scrolltest/scroll.nes` |
 | PPU/graphics tests | `sprdma_and_dmc_dma/sprdma_and_dmc_dma_512` | `pass` | `blargg.txt:sprdma_and_dmc_dma/sprdma_and_dmc_dma_512.nes` |
 | PPU/graphics tests | `sprdma_and_dmc_dma/sprdma_and_dmc_dma` | `pass` | `blargg.txt:sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes` |
 | PPU/graphics tests | `sprite_hit_tests_2005.10.05/01.basics` | `pass` | `onscreen.txt:sprite_hit_tests_2005.10.05/01.basics.nes` |
