@@ -1,0 +1,708 @@
+-- Byte-range validity predicate and preservation lemmas for the NES console.
+--
+-- Contains no monotonic counters (`counters`), no video/audio output, no CPU
+-- state (`cpu`), no clock divider state, and no frame/vblank/cycle count from
+-- PPU or APU.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.apu.specs use
+    apu_clock, apu_dmc_request, apu_dmc_supply, apu_power_on, apu_read_status, apu_reset, apu_write
+from Rattle.apu.specs.Dmc use dmc_is_active
+from Rattle.apu.specs.Range use
+    ApuByteValid, apu_clock_keeps_valid, apu_dmc_supply_keeps_valid, apu_power_on_valid,
+    apu_read_status_keeps_valid, apu_read_status_lt, apu_reset_keeps_valid,
+    apu_write_keeps_valid
+from Rattle.cart.specs.Cart use cart_cpu_clock, cart_cpu_read, cart_cpu_write
+from Rattle.cart.specs.Range use
+    ByteList, CartByteValid, byte_list_replicate, byte_list_set,
+    cart_cpu_clock_nrom_keeps_board, cart_cpu_clock_nrom_keeps_valid,
+    cart_cpu_read_nrom_lt, cart_cpu_write_nrom_keeps_board,
+    cart_cpu_write_nrom_keeps_valid
+from Rattle.cart.types use Board, Cart, Region
+from Rattle.cpu.types use Pins
+from Rattle.nes.specs.Clock use is_pal, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
+from Rattle.nes.specs.Dma use
+    dma_advance_dmc_trigger, dma_finish_dmc_read, dma_finish_oam_read,
+    dma_note_dmc_output_empty, dma_power_on, dma_record_bus, dma_reset,
+    dma_start_dmc_abort, dma_start_dmc_disable, dma_start_dmc_enable_delay,
+    dma_start_dmc_load, dma_start_dmc_reload, dma_start_oam, dma_step,
+    dma_step_oam, dma_step_unhalted, dmc_phase_eq
+from Rattle.nes.specs.MemoryMap use
+    ApuReg, ApuStatus, BusTarget, CartSpace, JoyPort, OamDma, OpenBus, PpuReg, Ram,
+    decode_cpu_read, decode_cpu_write, decode_external, dma_on_4015_write,
+    read_4015_nes, read_4015_val, read_cart_nes, read_cart_val, read_joy_nes, read_joy_val,
+    read_ram_nes, read_ram_val, write_4015_nes, write_4016_nes, write_apu_nes, write_cart_nes,
+    write_oam_dma_nes, write_open_bus_nes, write_ram_nes
+from Rattle.nes.specs.NesCycle use
+    nes_cycle_body, opt_is_none, opt_is_some, perform_bus_access_spec, read_cpu_spec, read_dma_bus_spec,
+    read_external_spec, refresh_status_sprites_spec, run_ppu_loop_spec,
+    run_ppu_spec, update_dmc_after_apu_spec, write_spec, zero_ram
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_read_port, ports_tick
+from Rattle.nes.types use
+    Input, Nes, Output, dma-BusOwner as BusOwner, dma-Dma as Dma,
+    dma-DmcPhase as DmcPhase
+from Rattle.ppu.specs.Ppu use ppu_power_on, ppu_reset, ppu_tick
+from Rattle.ppu.specs.Range use
+    PpuByteValid, ppu_power_on_valid, ppu_reset_keeps_valid,
+    ppu_tick_nrom_keeps_valid, reg_read_nrom_keeps_valid, reg_read_nrom_lt,
+    reg_write_nrom_keeps_valid
+from Rattle.ppu.specs.Registers use reg_read, reg_write
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb,
+    ltb, not, refl, true, ⊤, ◌&&◌, ◌≡◌, ◌||◌
+from native.Bits use bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow
+from native.List use replicate
+from std.Path use sym, ◌∙◌
+
+-- ---- Validity predicate ----
+
+-- Byte-valid console state. Excludes `counters`, `cpu`, `clock`, `region`,
+-- `reset_held`, video/audio output, and all absolute frame/vblank/cycle counts.
+-- `internal_bus` is included as part of the byte-valid bus state even though
+-- `read_4015_val` masks it with 32.
+abbrev pub NesByteValid : Nes → Type 0
+NesByteValid n =
+  (n.bus < 256)
+  × (n.internal_bus < 256)
+  × ByteList n.ram
+  × (n.dma.oam_latch < 256)
+  × PpuByteValid n.ppu
+  × ApuByteValid n.apu
+  × CartByteValid n.cart
+
+abbrev pub NesNromValid : Nes → Type 0
+NesNromValid n = NesByteValid n × (n.cart.board ≡ Board.Nrom)
+
+abbrev Lt256 : ℕ → Type 0
+Lt256 x = x < 256
+
+abbrev OamLatchOk : Dma → Type 0
+OamLatchOk d = d.oam_latch < 256
+
+abbrev dma_owner_ok : BusOwner → Type 0
+dma_owner_ok (BusOwner.OamWrite b) = b < 256
+dma_owner_ok _ = ⊤
+
+abbrev DmaStepOk : Dma × BusOwner → Type 0
+DmaStepOk r = (r.0.oam_latch < 256) × dma_owner_ok r.1
+
+abbrev ReadDmaOk : Nes × ℕ × ℕ × ℕ → Type 0
+ReadDmaOk r = NesByteValid r.0 × (r.0.cart.board ≡ Board.Nrom) × (r.1 < 256)
+
+abbrev NesByteOk : Nes × ℕ → Type 0
+NesByteOk q = NesByteValid q.0 × (q.0.cart.board ≡ Board.Nrom) × (q.1 < 256)
+
+abbrev PpuLoopOk : Ppu × Cart × Video × ℕ → Type 0
+PpuLoopOk q = PpuByteValid q.0 × CartByteValid q.1 × (q.1.board ≡ Board.Nrom)
+
+-- ---- Local helpers ----
+
+cond-p : {A : Type 0} (b : Bool) (x y : A) (P : A → Type 0) → P x → P y → P (cond b x y)
+cond-p true _ _ _ px _ = px
+cond-p false _ _ _ _ py = py
+
+bit_and_lt_left : (a b n : ℕ) → a < n → bit_and a b < n
+bit_and_lt_left a b _ ha = omega (bit_and-le_left a b)
+
+bit_and_lt_right : (a b n : ℕ) → b < n → bit_and a b < n
+bit_and_lt_right a b _ hb = omega (bit_and-le_right a b)
+
+bit_or_lt_256 : (a b : ℕ) → a < 256 → b < 256 → bit_or a b < 256
+bit_or_lt_256 = bit_or-lt-two-pow 8
+
+refresh_mask_159_lt : (x spr_bits : ℕ) → spr_bits < 256 → bit_or (bit_and x 159) spr_bits < 256
+refresh_mask_159_lt x spr_bits hspr =
+  bit_or_lt_256 _ _ (bit_and_lt_right x 159 256 omega) hspr
+
+-- ---- Leaves ----
+
+pub read_ram_val_lt : (n : Nes) (addr : ℕ) → NesByteValid n → read_ram_val n addr < 256
+read_ram_val_lt n addr hn = hn.2 (addr % 2048)
+
+pub read_cart_val_nrom_lt :
+  (n : Nes) (addr : ℕ) → NesByteValid n → n.cart.board ≡ Board.Nrom → read_cart_val n addr < 256
+read_cart_val_nrom_lt n addr hn hb = go (cart_cpu_read n.cart addr) refl
+  where
+    go : (o : Option ℕ) → cart_cpu_read n.cart addr ≡ o →
+      elim o [ Some v ↦ v | None ↦ n.bus ] < 256
+    go (Some v) heq = cart_cpu_read_nrom_lt n.cart addr v hn.6 hb heq
+    go None _ = hn.0
+
+pub read_4015_val_lt : (n : Nes) → NesByteValid n → read_4015_val n < 256
+read_4015_val_lt n hn =
+  bit_or_lt_256 _ _
+    (apu_read_status_lt n.apu hn.5)
+    (bit_and_lt_right n.internal_bus 32 256 omega)
+
+pub read_joy_val_lt :
+  (n : Nes) (port : ℕ) (pads : List ℕ) → NesByteValid n → read_joy_val n port pads < 256
+read_joy_val_lt n port pads _ =
+  bit_or_lt_256 _ _
+    (bit_and_lt_right n.bus 224 256 omega)
+    (bit_and_lt_right _ 1 256 omega)
+
+-- ---- DMA `oam_latch` preservation ----
+
+dma_advance_keeps_oam_latch :
+  (d : Dma) (is_get : Bool) → d.oam_latch < 256 → (dma_advance_dmc_trigger d is_get).oam_latch < 256
+dma_advance_keeps_oam_latch d is_get h =
+  let d0 = cond (ltb 0 d.dmc_after_load) (record d { dmc_after_load = (d.dmc_after_load + 255) % 256 }) d in
+  let h0 : d0.oam_latch < 256 = cond-p (ltb 0 d.dmc_after_load) _ _ OamLatchOk h h in
+  let d1 = cond (ltb 0 d0.dmc_enable_delay) (record d0 { dmc_enable_delay = (d0.dmc_enable_delay + 255) % 256 }) d0 in
+  let h1 : d1.oam_latch < 256 = cond-p (ltb 0 d0.dmc_enable_delay) _ _ OamLatchOk h0 h0 in
+  let d2 = cond (ltb 0 d1.dmc_disable_delay)
+    (let dd = (d1.dmc_disable_delay + 255) % 256 in
+     cond (eqb dd 0 && dmc_phase_eq d1.dmc_phase DmcPhase.Delay)
+       (record d1 { dmc_disable_delay = dd; dmc_phase = DmcPhase.Idle; dmc_delay = 0 })
+       (record d1 { dmc_disable_delay = dd })) d1 in
+  let h2 : d2.oam_latch < 256 =
+    cond-p (ltb 0 d1.dmc_disable_delay) _ _ OamLatchOk
+      (cond-p _ _ _ OamLatchOk h1 h1) h1 in
+  let d3 = cond (dmc_phase_eq d2.dmc_phase DmcPhase.Delay)
+    (let dl = cond (ltb 0 d2.dmc_delay) ((d2.dmc_delay + 255) % 256) d2.dmc_delay in
+     cond (eqb dl 0)
+       (record d2 { dmc_delay = dl; dmc_phase = DmcPhase.Halt })
+       (record d2 { dmc_delay = dl })) d2 in
+  let h3 : d3.oam_latch < 256 =
+    cond-p (dmc_phase_eq d2.dmc_phase DmcPhase.Delay) _ _ OamLatchOk
+      (cond-p _ _ _ OamLatchOk h2 h2) h2 in
+  cond-p (dmc_phase_eq d3.dmc_phase DmcPhase.Halt) _ _ OamLatchOk
+    (cond-p (cond d3.dmc_wait_get is_get (not is_get)) _ _ OamLatchOk h3 h3)
+    h3
+
+dma_step_unhalted_keeps_oam_latch :
+  (d : Dma) (cw : Bool) → d.oam_latch < 256 →
+  let r = dma_step_unhalted d cw in (r.0.oam_latch < 256) × dma_owner_ok r.1
+dma_step_unhalted_keeps_oam_latch d cw h =
+  cond-p _ _ _ DmaStepOk (h, tt) (h, tt)
+
+dma_step_oam_keeps_oam_latch :
+  (d : Dma) (is_get : Bool) → d.oam_latch < 256 →
+  let r = dma_step_oam d is_get in (r.0.oam_latch < 256) × dma_owner_ok r.1
+dma_step_oam_keeps_oam_latch d is_get h =
+  cond-p (is_get && not d.oam_have_byte) _ _ DmaStepOk
+    (h, tt)
+    (cond-p (not is_get && d.oam_have_byte) _ _ DmaStepOk
+      (h, h)
+      (h, tt))
+
+pub dma_step_keeps_oam_latch :
+  (d : Dma) (cw odd : Bool) → d.oam_latch < 256 →
+  let r = dma_step d cw odd in (r.0.oam_latch < 256) × dma_owner_ok r.1
+dma_step_keeps_oam_latch d cw odd h =
+  let d1 = dma_advance_dmc_trigger d odd in
+  let h1 : d1.oam_latch < 256 = dma_advance_keeps_oam_latch d odd h in
+  let already = d1.oam_active
+    || dmc_phase_eq d1.dmc_phase DmcPhase.Dummy
+    || dmc_phase_eq d1.dmc_phase DmcPhase.Read in
+  cond-p (dmc_phase_eq d1.dmc_phase DmcPhase.Abort && not odd) _ _
+    DmaStepOk
+    (cond-p d1.oam_active _ _ DmaStepOk
+      (dma_step_oam_keeps_oam_latch _ odd h1)
+      (cond-p cw _ _ DmaStepOk
+        (h1, tt)
+        (cond-p d1.oam_pending _ _ DmaStepOk
+          (h1, tt)
+          (h1, tt))))
+    (cond-p (not already) _ _ DmaStepOk
+      (dma_step_unhalted_keeps_oam_latch d1 cw h1)
+      (cond-p (dmc_phase_eq d1.dmc_phase DmcPhase.HaltNow) _ _
+        DmaStepOk
+        (cond-p d1.oam_active _ _ DmaStepOk
+          (dma_step_oam_keeps_oam_latch _ odd h1)
+          (h1, tt))
+        (cond-p (dmc_phase_eq d1.dmc_phase DmcPhase.Read && odd) _ _
+          DmaStepOk
+          (h1, tt)
+          (let d2 = cond (dmc_phase_eq d1.dmc_phase DmcPhase.Dummy) (record d1 { dmc_phase = DmcPhase.Read }) d1 in
+           let h2 : d2.oam_latch < 256 = cond-p _ _ _ OamLatchOk h1 h1 in
+           cond-p d2.oam_active _ _ DmaStepOk
+             (dma_step_oam_keeps_oam_latch d2 odd h2)
+             (h2, tt)))))
+
+dma_start_oam_keeps_oam_latch : (d : Dma) (p : ℕ) → d.oam_latch < 256 → (dma_start_oam d p).oam_latch < 256
+dma_start_oam_keeps_oam_latch _ _ h = h
+
+dma_start_dmc_load_keeps_oam_latch : (d : Dma) (a : ℕ) (odd : Bool) → d.oam_latch < 256 → (dma_start_dmc_load d a odd).oam_latch < 256
+dma_start_dmc_load_keeps_oam_latch d a odd h = cond-p _ _ _ OamLatchOk h h
+
+dma_start_dmc_enable_delay_keeps_oam_latch : (d : Dma) (odd : Bool) → d.oam_latch < 256 → (dma_start_dmc_enable_delay d odd).oam_latch < 256
+dma_start_dmc_enable_delay_keeps_oam_latch _ _ h = h
+
+dma_start_dmc_disable_keeps_oam_latch : (d : Dma) (odd : Bool) → d.oam_latch < 256 → (dma_start_dmc_disable d odd).oam_latch < 256
+dma_start_dmc_disable_keeps_oam_latch _ _ h = h
+
+dma_start_dmc_abort_keeps_oam_latch : (d : Dma) → d.oam_latch < 256 → (dma_start_dmc_abort d).oam_latch < 256
+dma_start_dmc_abort_keeps_oam_latch d h = cond-p _ _ _ OamLatchOk h h
+
+dma_start_dmc_reload_keeps_oam_latch : (d : Dma) (a : ℕ) → d.oam_latch < 256 → (dma_start_dmc_reload d a).oam_latch < 256
+dma_start_dmc_reload_keeps_oam_latch d a h =
+  cond-p _ _ _ OamLatchOk
+    (cond-p (ltb 0 d.dmc_enable_delay) _ _ OamLatchOk h h)
+    h
+
+dma_note_dmc_output_empty_keeps_oam_latch : (d : Dma) (odd act : Bool) → d.oam_latch < 256 → (dma_note_dmc_output_empty d odd act).oam_latch < 256
+dma_note_dmc_output_empty_keeps_oam_latch d odd act h =
+  cond-p _ _ _ OamLatchOk h
+    (cond-p _ _ _ OamLatchOk h
+      (cond-p _ _ _ OamLatchOk h h))
+
+dma_finish_dmc_read_keeps_oam_latch : (d : Dma) → d.oam_latch < 256 → (dma_finish_dmc_read d).oam_latch < 256
+dma_finish_dmc_read_keeps_oam_latch d h = cond-p d.dmc_wait_get _ _ OamLatchOk h h
+
+dma_reset_keeps_oam_latch : (d : Dma) → d.oam_latch < 256 → (dma_reset d).oam_latch < 256
+dma_reset_keeps_oam_latch _ h = h
+
+-- ---- Bus read/write helpers ----
+
+read_external_spec_nrom_valid :
+  (n : Nes) (addr : ℕ) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom →
+  let r = read_external_spec n addr in
+  NesByteValid r.0 × (r.0.cart.board ≡ Board.Nrom) × (r.1 < 256)
+read_external_spec_nrom_valid n addr hn hb = go (decode_external addr)
+  where
+    go : (t : BusTarget) →
+      let r : (Nes × ℕ) = elim t [
+        Ram _ ↦ (n, read_ram_val n addr)
+        | PpuReg reg ↦ let rp = reg_read n.ppu reg n.cart in (record n { ppu = rp.0; cart = rp.1 }, rp.2)
+        | OpenBus ↦ (n, n.bus)
+        | CartSpace a ↦ (n, read_cart_val n a)
+        | _ ↦ (n, n.bus)
+      ] in
+      NesByteValid r.0 × (r.0.cart.board ≡ Board.Nrom) × (r.1 < 256)
+    go (Ram _) = (hn, hb, read_ram_val_lt n addr hn)
+    go (PpuReg reg) =
+      let rp = reg_read_nrom_keeps_valid n.ppu reg n.cart hn.4 hn.6 hb in
+      let hlt = reg_read_nrom_lt n.ppu reg n.cart hn.4 hn.6 hb in
+      ((hn.0, hn.1, hn.2, hn.3, rp.0, hn.5, rp.1), rp.2, hlt)
+    go OpenBus = (hn, hb, hn.0)
+    go (CartSpace a) = (hn, hb, read_cart_val_nrom_lt n a hn hb)
+    go ApuStatus = (hn, hb, hn.0)
+    go OamDma = (hn, hb, hn.0)
+    go (JoyPort _) = (hn, hb, hn.0)
+    go (ApuReg _) = (hn, hb, hn.0)
+
+pub read_external_spec_nrom_lt :
+  (n : Nes) (addr : ℕ) → NesByteValid n → n.cart.board ≡ Board.Nrom →
+  (read_external_spec n addr).1 < 256
+read_external_spec_nrom_lt n addr hn hb = (read_external_spec_nrom_valid n addr hn hb).2
+
+pub read_external_spec_nrom_keeps_valid :
+  (n : Nes) (addr : ℕ) → NesByteValid n → n.cart.board ≡ Board.Nrom →
+  NesNromValid (read_external_spec n addr).0
+read_external_spec_nrom_keeps_valid n addr hn hb =
+  let r = read_external_spec_nrom_valid n addr hn hb in (r.0, r.1)
+
+read_cpu_spec_nrom_valid :
+  (n : Nes) (addr : ℕ) (input : Input) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom →
+  let r = read_cpu_spec n addr input in
+  NesByteValid r.0 × (r.0.cart.board ≡ Board.Nrom) × (r.1 < 256)
+read_cpu_spec_nrom_valid n addr input hn hb = go (decode_cpu_read addr)
+  where
+    go : (t : BusTarget) →
+      let r : (Nes × ℕ × ℕ) = elim t [
+        Ram _ ↦ (read_ram_nes n addr, read_ram_val n addr, 0)
+        | PpuReg reg ↦
+          let rp = reg_read n.ppu reg n.cart in
+          (record n { ppu = rp.0; cart = rp.1; bus = rp.2 }, rp.2, 0)
+        | ApuStatus ↦ (read_4015_nes n, read_4015_val n, 0)
+        | JoyPort port ↦ (read_joy_nes n port input.pads, read_joy_val n port input.pads, cond (eqb port 0) 1 2)
+        | CartSpace a ↦ (read_cart_nes n a, read_cart_val n a, 0)
+        | _ ↦ (n, n.bus, 0)
+      ] in
+      NesByteValid r.0 × (r.0.cart.board ≡ Board.Nrom) × (r.1 < 256)
+    go (Ram _) =
+      let hv = read_ram_val_lt n addr hn in
+      ((hv, hn.1, hn.2, hn.3, hn.4, hn.5, hn.6), hb, hv)
+    go (PpuReg reg) =
+      let rp = reg_read_nrom_keeps_valid n.ppu reg n.cart hn.4 hn.6 hb in
+      let hlt = reg_read_nrom_lt n.ppu reg n.cart hn.4 hn.6 hb in
+      ((hlt, hn.1, hn.2, hn.3, rp.0, hn.5, rp.1), rp.2, hlt)
+    go ApuStatus =
+      let hv = read_4015_val_lt n hn in
+      ((hn.0, hn.1, hn.2, hn.3, hn.4, apu_read_status_keeps_valid n.apu hn.5, hn.6), hb, hv)
+    go (JoyPort port) =
+      let hv = read_joy_val_lt n port input.pads hn in
+      ((hv, hn.1, hn.2, hn.3, hn.4, hn.5, hn.6), hb, hv)
+    go (CartSpace a) =
+      let hv = read_cart_val_nrom_lt n a hn hb in
+      ((hv, hn.1, hn.2, hn.3, hn.4, hn.5, hn.6), hb, hv)
+    go OamDma = (hn, hb, hn.0)
+    go (ApuReg _) = (hn, hb, hn.0)
+    go OpenBus = (hn, hb, hn.0)
+
+pub read_cpu_spec_nrom_lt :
+  (n : Nes) (addr : ℕ) (input : Input) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom →
+  (read_cpu_spec n addr input).1 < 256
+read_cpu_spec_nrom_lt n addr input hn hb = (read_cpu_spec_nrom_valid n addr input hn hb).2
+
+pub read_cpu_spec_nrom_keeps_valid :
+  (n : Nes) (addr : ℕ) (input : Input) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom →
+  NesNromValid (read_cpu_spec n addr input).0
+read_cpu_spec_nrom_keeps_valid n addr input hn hb =
+  let r = read_cpu_spec_nrom_valid n addr input hn hb in (r.0, r.1)
+
+read_dma_bus_spec_nrom_valid :
+  (n : Nes) (dma_addr cpu_addr : ℕ) (input : Input) (is_dmc : Bool) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom →
+  let r = read_dma_bus_spec n dma_addr cpu_addr input is_dmc in
+  NesByteValid r.0 × (r.0.cart.board ≡ Board.Nrom) × (r.1 < 256)
+read_dma_bus_spec_nrom_valid n dma_addr cpu_addr input is_dmc hn hb =
+  let re = read_external_spec n dma_addr in
+  let hre = read_external_spec_nrom_valid n dma_addr hn hb in
+  let n1 = re.0 in
+  let h1 = hre.0 in
+  let ext = re.1 in
+  let hext : ext < 256 = hre.2 in
+  let apu_active = leb 16384 cpu_addr && leb cpu_addr 16415 in
+  let reg = bit_and dma_addr 31 in
+  let ra = apu_read_status n1.apu in
+  let hra_v = apu_read_status_lt n1.apu h1.5 in
+  let hra_s = apu_read_status_keeps_valid n1.apu h1.5 in
+  let val21 = bit_or ra.1 (bit_and ext 32) in
+  let hval21 : val21 < 256 = bit_or_lt_256 _ _ hra_v (bit_and_lt_right ext 32 256 omega) in
+  let rp = ports_read_port n1.ports (reg - 22) input.pads in
+  let val22 = bit_or (bit_and ext 224) rp.1 in
+  let hval22 : val22 < 256 = bit_or_lt_256 _ _ (bit_and_lt_right ext 224 256 omega) (bit_and_lt_right _ 1 256 omega) in
+  let h_next_apu = cond-p is_dmc _ _ ApuByteValid (apu_dmc_supply_keeps_valid n1.apu ext h1.5 hext) h1.5 in
+  cond-p (apu_active && eqb reg 21) _ _
+    ReadDmaOk
+    (cond-p is_dmc _ _
+      ReadDmaOk
+      ((hext, h1.1, h1.2, h1.3, h1.4, apu_dmc_supply_keeps_valid ra.0 ext hra_s hext, h1.6), hre.1, hext)
+      ((hval21, h1.1, h1.2, h1.3, h1.4, hra_s, h1.6), hre.1, hval21))
+    (cond-p (apu_active && (eqb reg 22 || eqb reg 23)) _ _
+      ReadDmaOk
+      ((hval22, h1.1, h1.2, h1.3, h1.4, h_next_apu, h1.6), hre.1, hval22)
+      ((hext, h1.1, h1.2, h1.3, h1.4, h_next_apu, h1.6), hre.1, hext))
+
+dma_on_4015_write_keeps_oam_latch :
+  (d : Dma) (active_before : Bool) (before after : Option ℕ) (byte : ℕ) (odd : Bool) →
+  d.oam_latch < 256 →
+  (dma_on_4015_write d active_before before after byte odd).oam_latch < 256
+dma_on_4015_write_keeps_oam_latch d active_before None (Some a) _ odd h =
+  dma_start_dmc_load_keeps_oam_latch d a odd h
+dma_on_4015_write_keeps_oam_latch d _ None None _ odd h =
+  cond-p _ _ _ OamLatchOk
+    (dma_start_dmc_enable_delay_keeps_oam_latch d odd h)
+    (cond-p _ _ _ OamLatchOk
+      (dma_start_dmc_disable_keeps_oam_latch d odd h)
+      h)
+dma_on_4015_write_keeps_oam_latch d _ (Some _) None _ odd h =
+  dma_start_dmc_disable_keeps_oam_latch d odd h
+dma_on_4015_write_keeps_oam_latch _ _ (Some _) (Some _) _ _ h = h
+
+pub write_spec_nrom_keeps_valid :
+  (n : Nes) (addr byte : ℕ) (input : Input) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom → byte < 256 →
+  NesNromValid (write_spec n addr byte input)
+write_spec_nrom_keeps_valid n addr byte input hn hb hbyte = go (decode_cpu_write addr)
+  where
+    go : (t : BusTarget) →
+      NesNromValid (elim t [
+        Ram _ ↦ write_ram_nes n addr byte
+        | PpuReg reg ↦
+          let rp = reg_write n.ppu reg byte n.cart in
+          record n { bus = byte; internal_bus = byte; ppu = rp.0; cart = rp.1 }
+        | OamDma ↦ write_oam_dma_nes n byte
+        | JoyPort _ ↦ write_4016_nes n byte
+        | ApuStatus ↦ write_4015_nes n byte
+        | ApuReg a ↦ write_apu_nes n a byte
+        | CartSpace a ↦ write_cart_nes n a byte
+        | OpenBus ↦ write_open_bus_nes n byte
+      ])
+    go (Ram _) = ((hbyte, hbyte, byte_list_set n.ram (addr % 2048) byte hn.2 hbyte, hn.3, hn.4, hn.5, hn.6), hb)
+    go (PpuReg reg) =
+      let rp = reg_write_nrom_keeps_valid n.ppu reg byte n.cart hn.4 hn.6 hb hbyte in
+      ((hbyte, hbyte, hn.2, hn.3, rp.0, hn.5, rp.1), rp.2)
+    go OamDma =
+      ((hbyte, hbyte, hn.2, dma_start_oam_keeps_oam_latch n.dma byte hn.3, hn.4, hn.5, hn.6), hb)
+    go (JoyPort _) =
+      ((hbyte, hbyte, hn.2, hn.3, hn.4, hn.5, hn.6), hb)
+    go ApuStatus =
+      let ha = apu_write_keeps_valid n.apu 16405 byte hn.5 hbyte in
+      let hd = dma_on_4015_write_keeps_oam_latch n.dma _ _ _ byte n.apu.odd_cycle hn.3 in
+      ((hbyte, hbyte, hn.2, hd, hn.4, ha, hn.6), hb)
+    go (ApuReg a) =
+      ((hbyte, hbyte, hn.2, hn.3, hn.4, apu_write_keeps_valid n.apu a byte hn.5 hbyte, hn.6), hb)
+    go (CartSpace a) =
+      ((hbyte, hbyte, hn.2, hn.3, hn.4, hn.5,
+        cart_cpu_write_nrom_keeps_valid n.cart a byte hn.6 hb hbyte),
+       cart_cpu_write_nrom_keeps_board n.cart a byte hb)
+    go OpenBus =
+      ((hbyte, hbyte, hn.2, hn.3, hn.4, hn.5, hn.6), hb)
+
+-- ---- Cycle sub-step helpers ----
+
+pub run_ppu_loop_spec_nrom_keeps_valid :
+  (p : Ppu) (c : Cart) (vid : Video) (wait step until fuel : ℕ) →
+  PpuByteValid p → CartByteValid c → c.board ≡ Board.Nrom →
+  let r = run_ppu_loop_spec p c vid wait step until fuel in
+  PpuByteValid r.0 × CartByteValid r.1 × (r.1.board ≡ Board.Nrom)
+run_ppu_loop_spec_nrom_keeps_valid _ _ _ _ _ _ zero hp hc hb = (hp, hc, hb)
+run_ppu_loop_spec_nrom_keeps_valid p c vid wait step until (suc fuel) hp hc hb =
+  let r = ppu_tick p c vid in
+  let hr = ppu_tick_nrom_keeps_valid p c vid hp hc hb in
+  cond-p (leb wait until) _ _
+    PpuLoopOk
+    (run_ppu_loop_spec_nrom_keeps_valid r.0 r.1 r.2 (wait + step) step until fuel hr.0 hr.1 hr.2)
+    (hp, hc, hb)
+
+pub run_ppu_spec_nrom_keeps_valid :
+  (n : Nes) (until : ℕ) (out : Output) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom →
+  NesNromValid (run_ppu_spec n until out).0
+run_ppu_spec_nrom_keeps_valid n until out hn hb =
+  let r = run_ppu_loop_spec_nrom_keeps_valid n.ppu n.cart out.video n.clock.ppu_wait
+    (ppu_div n.region) until 5 hn.4 hn.6 hb in
+  ((hn.0, hn.1, hn.2, hn.3, r.0, hn.5, r.1), r.2)
+
+pub refresh_status_sprites_spec_lt :
+  (n : Nes) (owner : BusOwner) (byte : ℕ) →
+  (refresh_status_sprites_spec n owner byte).1 < 256
+refresh_status_sprites_spec_lt n _ byte =
+  let spr_bits = bit_or (cond n.ppu.sprite0_hit 64 0) (cond n.ppu.sprite_overflow 32 0) in
+  let hspr : spr_bits < 256 =
+    bit_or_lt_256 _ _
+      (cond-p n.ppu.sprite0_hit 64 0 Lt256 omega omega)
+      (cond-p n.ppu.sprite_overflow 32 0 Lt256 omega omega) in
+  refresh_mask_159_lt byte spr_bits hspr
+
+pub refresh_status_sprites_spec_keeps_valid :
+  (n : Nes) (owner : BusOwner) (byte : ℕ) →
+  NesByteValid n → NesByteValid (refresh_status_sprites_spec n owner byte).0
+refresh_status_sprites_spec_keeps_valid n owner _ hn =
+  let spr_bits = bit_or (cond n.ppu.sprite0_hit 64 0) (cond n.ppu.sprite_overflow 32 0) in
+  let hspr : spr_bits < 256 =
+    bit_or_lt_256 _ _
+      (cond-p n.ppu.sprite0_hit 64 0 Lt256 omega omega)
+      (cond-p n.ppu.sprite_overflow 32 0 Lt256 omega omega) in
+  let hbus = refresh_mask_159_lt n.bus spr_bits hspr in
+  let hio = refresh_mask_159_lt n.ppu.io_latch spr_bits hspr in
+  let hibus = go_ibus owner spr_bits hspr in
+  let hoaml = go_oaml owner spr_bits hspr in
+  (hbus, hibus, hn.2, hoaml, (hio, hn.4.1, hn.4.2, hn.4.3, hn.4.4, hn.4.5), hn.5, hn.6)
+  where
+    go_ibus : (o : BusOwner) (sb : ℕ) → sb < 256 →
+      elim o [ BusOwner.Cpu ↦ bit_or (bit_and n.internal_bus 159) sb | _ ↦ n.internal_bus ] < 256
+    go_ibus BusOwner.Cpu sb hsb = refresh_mask_159_lt n.internal_bus sb hsb
+    go_ibus BusOwner.HaltRepeat _ _ = hn.1
+    go_ibus (BusOwner.OamRead _) _ _ = hn.1
+    go_ibus (BusOwner.OamWrite _) _ _ = hn.1
+    go_ibus (BusOwner.DmcRead _) _ _ = hn.1
+    go_oaml : (o : BusOwner) (sb : ℕ) → sb < 256 →
+      elim o [ BusOwner.OamRead _ ↦ bit_or (bit_and n.dma.oam_latch 159) sb | _ ↦ n.dma.oam_latch ] < 256
+    go_oaml (BusOwner.OamRead _) sb hsb = refresh_mask_159_lt n.dma.oam_latch sb hsb
+    go_oaml BusOwner.Cpu _ _ = hn.3
+    go_oaml BusOwner.HaltRepeat _ _ = hn.3
+    go_oaml (BusOwner.OamWrite _) _ _ = hn.3
+    go_oaml (BusOwner.DmcRead _) _ _ = hn.3
+
+pub perform_bus_access_spec_nrom_valid :
+  (n : Nes) (owner : BusOwner) (cpu_addr cpu_data : ℕ) (cpu_write : Bool) (input : Input) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom → cpu_data < 256 → dma_owner_ok owner →
+  let r = perform_bus_access_spec n owner cpu_addr cpu_data cpu_write input in
+  NesByteValid r.0 × (r.0.cart.board ≡ Board.Nrom) × (r.1 < 256)
+perform_bus_access_spec_nrom_valid n owner cpu_addr cpu_data cpu_write input hn hb hdata hown =
+  go owner hown
+  where
+    go : (o : BusOwner) → dma_owner_ok o →
+      let r = perform_bus_access_spec n o cpu_addr cpu_data cpu_write input in
+      NesByteValid r.0 × (r.0.cart.board ≡ Board.Nrom) × (r.1 < 256)
+    go BusOwner.Cpu _ =
+      cond-p cpu_write _ _
+        (λ (res : Nes × ℕ × ℕ). NesByteValid (record res.0 { ports = ports_finish_bus res.0.ports res.1 input.pads }) × (res.0.cart.board ≡ Board.Nrom) × (res.2 < 256))
+        (let hw = write_spec_nrom_keeps_valid n cpu_addr cpu_data input hn hb hdata in
+         ((hw.0.0, hw.0.1, hw.0.2, hw.0.3, hw.0.4, hw.0.5, hw.0.6), hw.1, hdata))
+        (let hr = read_cpu_spec_nrom_valid n cpu_addr input hn hb in
+         ((hr.0.0, hr.2, hr.0.2, hr.0.3, hr.0.4, hr.0.5, hr.0.6), hr.1, hr.2))
+    go BusOwner.HaltRepeat _ =
+      let hr = read_cpu_spec_nrom_valid n cpu_addr input hn hb in
+      (hr.0, hr.1, hr.2)
+    go (BusOwner.OamRead addr) _ =
+      let hr = read_dma_bus_spec_nrom_valid n addr cpu_addr input false hn hb in
+      ((hr.0.0, hr.0.1, hr.0.2, hr.2, hr.0.4, hr.0.5, hr.0.6), hr.1, hr.2)
+    go (BusOwner.OamWrite byte) hbyte =
+      let rp = reg_write_nrom_keeps_valid n.ppu 4 byte n.cart hn.4 hn.6 hb hbyte in
+      ((hbyte, hn.1, hn.2, hn.3, rp.0, hn.5, rp.1), rp.2, hbyte)
+    go (BusOwner.DmcRead addr) _ =
+      let hr = read_dma_bus_spec_nrom_valid n addr cpu_addr input true hn hb in
+      ((hr.0.0, hr.0.1, hr.0.2, dma_finish_dmc_read_keeps_oam_latch hr.0.dma hr.0.3,
+        hr.0.4, hr.0.5, hr.0.6), hr.1, hr.2)
+
+pub update_dmc_after_apu_spec_keeps_valid :
+  (n : Nes) (dmc_before : Option ℕ) (buf_before : Bool) (bits_before : ℕ) →
+  NesByteValid n → n.cart.board ≡ Board.Nrom →
+  NesNromValid (update_dmc_after_apu_spec n dmc_before buf_before bits_before)
+update_dmc_after_apu_spec_keeps_valid n dmc_before buf_before bits_before hn hb =
+  go dmc_before (apu_dmc_request n.apu)
+  where
+    P : Nes → Type 0
+    P x = NesNromValid x
+    base : NesNromValid n
+    base = (hn, hb)
+    mk_dma : (d : Dma) → d.oam_latch < 256 → NesNromValid (record n { dma = d })
+    mk_dma _ hd = ((hn.0, hn.1, hn.2, hd, hn.4, hn.5, hn.6), hb)
+    go : (db dn : Option ℕ) →
+      let buf_emptied = buf_before && opt_is_none n.apu.dmc.sample_buffer in
+      let output_reloaded = eqb bits_before 1 && eqb n.apu.dmc.bits_remaining 8 in
+      NesNromValid (elim db [
+        None ↦ elim dn [
+          Some dmc_addr ↦
+            cond (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload)
+              (record n { dma = dma_start_dmc_reload n.dma dmc_addr })
+              n
+          | None ↦
+            cond (buf_emptied && not (eqb n.dma.dmc_disable_delay 0))
+              (cond (eqb n.dma.dmc_disable_delay 1)
+                (record n { dma = dma_start_dmc_abort n.dma })
+                (record n { dma = dma_start_dmc_reload n.dma n.apu.dmc.current_address }))
+              (cond buf_emptied
+                (record n {
+                  dma = dma_note_dmc_output_empty n.dma n.apu.odd_cycle (dmc_is_active n.apu.dmc);
+                })
+                n)
+        ]
+        | Some _ ↦
+          cond (output_reloaded && not n.dma.unexpected_dmc_reload)
+            (elim dn [
+              Some dmc_addr ↦ record n { dma = dma_start_dmc_reload n.dma dmc_addr }
+              | None ↦ n
+            ])
+            n
+      ])
+    go None (Some dmc_addr) =
+      cond-p _ _ _ P (mk_dma _ (dma_start_dmc_reload_keeps_oam_latch n.dma dmc_addr hn.3)) base
+    go None None =
+      cond-p _ _ _ P
+        (cond-p (eqb n.dma.dmc_disable_delay 1) _ _ P
+          (mk_dma _ (dma_start_dmc_abort_keeps_oam_latch n.dma hn.3))
+          (mk_dma _ (dma_start_dmc_reload_keeps_oam_latch n.dma n.apu.dmc.current_address hn.3)))
+        (cond-p _ _ _ P
+          (mk_dma _ (dma_note_dmc_output_empty_keeps_oam_latch n.dma _ _ hn.3))
+          base)
+    go (Some _) (Some dmc_addr) =
+      cond-p _ _ _ P (mk_dma _ (dma_start_dmc_reload_keeps_oam_latch n.dma dmc_addr hn.3)) base
+    go (Some _) None =
+      cond-p _ _ _ P base base
+
+-- ---- Item 3: `nes_cycle_body` ----
+
+nes_cycle_body_valid :
+  (old : Nes) (pins1 : Pins) (cw2 : Bool) (input : Input) (out : Output) →
+  NesByteValid old →
+  old.cart.board ≡ Board.Nrom →
+  pins1.«data» < 256 →
+  let b = nes_cycle_body old pins1 cw2 input out in
+  NesByteValid b.0 × (b.2 < 256)
+nes_cycle_body_valid old pins1 cw2 input out hold hb hdata =
+  let t = timing_spec old.region in
+  let d_step = dma_step old.dma pins1.write old.apu.odd_cycle in
+  let hd = dma_step_keeps_oam_latch old.dma pins1.write old.apu.odd_cycle hold.3 in
+  let n0 = record old { dma = d_step.0 } in
+  let hn0 : NesByteValid n0 = (hold.0, hold.1, hold.2, hd.0, hold.4, hold.5, hold.6) in
+  let is_write : Bool = elim d_step.1 [
+    BusOwner.Cpu ↦ pins1.write
+    | BusOwner.OamWrite _ ↦ true
+    | _ ↦ false
+  ] in
+  let at = cond is_write t.write_at t.read_at in
+  let status_read = is_ppu_status_read_spec d_step.1 pins1.write pins1.addr in
+  let r1 = run_ppu_spec n0 at out in
+  let h1 = run_ppu_spec_nrom_keeps_valid n0 at out hn0 hb in
+  let r2 = perform_bus_access_spec r1.0 d_step.1 pins1.addr pins1.«data» cw2 input in
+  let h2 = perform_bus_access_spec_nrom_valid r1.0 d_step.1 pins1.addr pins1.«data» cw2 input h1.0 h1.1 hdata hd.1 in
+  let r3 = run_ppu_spec r2.0 t.lines_at r1.1 in
+  let h3 = run_ppu_spec_nrom_keeps_valid r2.0 t.lines_at r1.1 h2.0 h2.1 in
+  let r4 : (Nes × ℕ) = cond status_read (refresh_status_sprites_spec r3.0 d_step.1 r2.1) (r3.0, r2.1) in
+  let h4 : NesByteValid r4.0 × (r4.0.cart.board ≡ Board.Nrom) × (r4.1 < 256) =
+    cond-p status_read _ _ NesByteOk
+      (refresh_status_sprites_spec_keeps_valid r3.0 d_step.1 r2.1 h3.0, h3.1,
+       refresh_status_sprites_spec_lt r3.0 d_step.1 r2.1)
+      (h3.0, h3.1, h2.2) in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let h5 = run_ppu_spec_nrom_keeps_valid r4.0 t.cpu_div r3.1 h4.0 h4.1 in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let dmc_before = apu_dmc_request n6.apu in
+  let buf_before = opt_is_some n6.apu.dmc.sample_buffer in
+  let bits_before = n6.apu.dmc.bits_remaining in
+  let p_ticked = ports_tick n6.ports n6.apu.odd_cycle input.pads in
+  let a_clocked = apu_clock n6.apu in
+  let hn6' : NesByteValid (record n6 { ports = p_ticked; apu = a_clocked }) =
+    (h5.0.0, h5.0.1, h5.0.2, h5.0.3, h5.0.4, apu_clock_keeps_valid n6.apu h5.0.5, h5.0.6) in
+  let n7 = update_dmc_after_apu_spec (record n6 { ports = p_ticked; apu = a_clocked })
+    dmc_before buf_before bits_before in
+  let h7 = update_dmc_after_apu_spec_keeps_valid (record n6 { ports = p_ticked; apu = a_clocked })
+    dmc_before buf_before bits_before hn6' h5.1 in
+  let do_reset = input.reset && not n7.reset_held in
+  let hppu8 = cond-p do_reset _ _ PpuByteValid (ppu_reset_keeps_valid n7.ppu h7.0.4) h7.0.4 in
+  let hapu8 = cond-p do_reset _ _ ApuByteValid (apu_reset_keeps_valid n7.apu h7.0.5) h7.0.5 in
+  let hdma8 = cond-p do_reset _ _ OamLatchOk (dma_reset_keeps_oam_latch n7.dma h7.0.3) h7.0.3 in
+  let hcart8 = cart_cpu_clock_nrom_keeps_valid n7.cart h7.0.6 h7.1 in
+  ((h7.0.0, h7.0.1, h7.0.2, hdma8, hppu8, hapu8, hcart8), h4.2)
+
+pub nes_cycle_body_data_lt :
+  (old : Nes) (pins1 : Pins) (cw2 : Bool) (input : Input) (out : Output) →
+  NesByteValid old →
+  old.cart.board ≡ Board.Nrom →
+  pins1.«data» < 256 →
+  (nes_cycle_body old pins1 cw2 input out).2 < 256
+nes_cycle_body_data_lt old pins1 cw2 input out hold hb hdata =
+  (nes_cycle_body_valid old pins1 cw2 input out hold hb hdata).1
+
+pub nes_cycle_body_keeps_valid :
+  (old : Nes) (pins1 : Pins) (cw2 : Bool) (input : Input) (out : Output) →
+  NesByteValid old →
+  old.cart.board ≡ Board.Nrom →
+  pins1.«data» < 256 →
+  NesByteValid (nes_cycle_body old pins1 cw2 input out).0
+nes_cycle_body_keeps_valid old pins1 cw2 input out hold hb hdata =
+  (nes_cycle_body_valid old pins1 cw2 input out hold hb hdata).0
+
+-- ---- Item 4: Power-on ----
+
+pub nes_power_on_ram_byte_valid :
+  (n : Nes) (r : Region) (unexpected_dmc_reload : Bool) (fill_byte : ℕ) →
+  fill_byte < 256 →
+  n.bus ≡ 0 →
+  n.internal_bus ≡ 0 →
+  n.ram ≡ replicate 2048 fill_byte →
+  n.dma ≡ record dma_power_on { unexpected_dmc_reload = unexpected_dmc_reload } →
+  n.ppu ≡ ppu_power_on r →
+  n.apu ≡ apu_power_on (is_pal r) →
+  CartByteValid n.cart →
+  NesByteValid n
+nes_power_on_ram_byte_valid n r unexpected_dmc_reload fill_byte hfill hbus hibus hram hdma hppu hapu hcart =
+  (rw hbus omega,
+   rw hibus omega,
+   rw hram (byte_list_replicate 2048 fill_byte hfill),
+   rw hdma omega,
+   rw hppu (ppu_power_on_valid r),
+   rw hapu (apu_power_on_valid (is_pal r)),
+   hcart)
+
+pub nes_power_on_valid :
+  (n : Nes) (r : Region) (unexpected_dmc_reload : Bool) →
+  n.bus ≡ 0 →
+  n.internal_bus ≡ 0 →
+  n.ram ≡ zero_ram →
+  n.dma ≡ record dma_power_on { unexpected_dmc_reload = unexpected_dmc_reload } →
+  n.ppu ≡ ppu_power_on r →
+  n.apu ≡ apu_power_on (is_pal r) →
+  CartByteValid n.cart →
+  NesByteValid n
+nes_power_on_valid n r unexpected_dmc_reload =
+  nes_power_on_ram_byte_valid n r unexpected_dmc_reload 0 omega
