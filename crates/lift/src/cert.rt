@@ -999,6 +999,159 @@ fn check_successor(
     Ok(())
 }
 
+const MAX_STRAIGHT_RUN: u32 = 4096;
+
+fn check_step_outs(
+    cert: &Certificate,
+    m: MemberRec,
+    cur: &ExecNode,
+    step_out: &[StepOut],
+    nodes: &mut Vec<ExecNode>,
+    buckets: &mut Vec<u32>,
+    next: &mut Vec<u32>,
+) -> Result<(), CertError>
+    requires valid { specs.CertStructOk cert.now }
+    requires cap { length nodes.old ≤ cert.now.max_nodes }
+    requires lens { (length buckets.old ≡ 4096) × (length next.old ≡ length nodes.old) }
+    requires m_valid { m.aux1 + m.default_target_len ≤ length cert.now.targets }
+    ensures sem { specs.CheckStepOutsSound cert.now m cur.now step_out.now nodes.old nodes.new result }
+    ensures out_lens { (length buckets.new ≡ 4096) × (length next.new ≡ length nodes.new) }
+{
+    let mut k: usize = 0;
+    while k < step_out.len() {
+        let so = &step_out[k];
+        if so.node.latched {
+            if (so.node.leaf_idx as usize) >= cert.input_nodes.len() {
+                return Err(CertError::BadInputTree);
+            }
+        }
+        check_successor(cert, m, cur, so, nodes, buckets, next)?;
+        k += 1;
+    }
+    Ok(())
+}
+
+fn can_skip_second(
+    cert: &Certificate,
+    cur: &ExecNode,
+    so1: &StepOut,
+) -> bool
+    ensures sem {
+        result ≡ true
+        → specs.NodeSubsumes cur.now so1.now.node
+          × (cert.now.require_dmc_silent ≡ true → so1.now.node.st.dmc_active ≡ 0)
+    }
+{
+    if cert.require_dmc_silent {
+        if so1.node.st.dmc_active != TB_FALSE {
+            return false;
+        }
+    }
+    cur.subsumes(&so1.node)
+}
+
+fn can_straight_advance(
+    cert: &Certificate,
+    m: MemberRec,
+    cur: &ExecNode,
+    step_out: &[StepOut],
+    buckets: &[u32],
+    fuel: u32,
+) -> bool
+    requires lens { length buckets.now ≡ 4096 }
+    ensures sem { specs.CanStraightAdvanceOk cert.now cur.now step_out.now fuel result }
+{
+    let n = step_out.len();
+    if n == 0 {
+        return false;
+    }
+    if n > 2 {
+        return false;
+    }
+    if fuel == 0 {
+        return false;
+    }
+    let so = &step_out[0];
+    if cert.require_dmc_silent {
+        if so.node.st.dmc_active != TB_FALSE {
+            return false;
+        }
+    }
+    if so.node.cost.covers_h(m.h) {
+        return false;
+    }
+    if is_stop_out(m, cur, so) {
+        return false;
+    }
+    let h = (so.node.st.regs.pc as usize) % PC_BUCKETS;
+    if buckets[h] != NO_BUCKET_NODE {
+        return false;
+    }
+    if n == 2 {
+        if !can_skip_second(cert, cur, &step_out[1]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Steps a straight-line run of single-successor, non-stopping instructions
+/// whose target PCs have empty buckets without copying intermediate states
+/// into `nodes` or scanning buckets, then checks the terminal step's outputs.
+fn step_straight_run(
+    prg: &[u8],
+    cert: &Certificate,
+    m: MemberRec,
+    leaves: &[InputLeaf],
+    start: ExecNode,
+    nodes: &mut Vec<ExecNode>,
+    buckets: &mut Vec<u32>,
+    next: &mut Vec<u32>,
+) -> Result<(), CertError>
+    requires non_empty { 0 < length prg.now }
+    requires valid { specs.CertStructOk cert.now }
+    requires cap { length nodes.old ≤ cert.now.max_nodes }
+    requires lens { (length buckets.old ≡ 4096) × (length next.old ≡ length nodes.old) }
+    requires leaves_ok { specs.InputLeavesComplete cert.now m.aux0 leaves.now }
+    requires m_valid {
+        (m.aux1 + m.default_target_len ≤ length cert.now.targets)
+        × (start.latched ≡ true → start.leaf_idx < length cert.now.input_nodes)
+    }
+    ensures sem { specs.StraightRunClosed prg.now cert.now m start nodes.old nodes.new result }
+    ensures out_lens { (length buckets.new ≡ 4096) × (length next.new ≡ length nodes.new) }
+{
+    let mut cur = start;
+    let mut step_out: Vec<StepOut> = Vec::new();
+    let mut fuel: u32 = MAX_STRAIGHT_RUN;
+    let mut done = false;
+    while !done {
+        if cur.cost.covers_h(m.h) {
+            done = true;
+        } else {
+            if goal_may_hold(&cert.goals, &cur.st) {
+                return Err(CertError::GoalViolation);
+            }
+            if cert.require_dmc_silent {
+                if cur.st.dmc_active != TB_FALSE {
+                    return Err(CertError::DmcActive);
+                }
+            }
+            step_out.clear();
+            if !abs_step_all(prg, &cur, leaves, &mut step_out) {
+                return Err(CertError::UnsupportedStep);
+            }
+            if can_straight_advance(cert, m, &cur, &step_out, buckets, fuel) {
+                cur = step_out[0].node;
+                fuel -= 1;
+            } else {
+                check_step_outs(cert, m, &cur, &step_out, nodes, buckets, next)?;
+                done = true;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_member_stepped(prg: &[u8], cert: &Certificate, i: usize) -> Result<(), CertError>
     requires non_empty { 0 < length prg.now }
     requires valid { specs.CertStructOk cert.now × (i < length cert.now.members) }
@@ -1026,25 +1179,7 @@ fn check_member_stepped(prg: &[u8], cert: &Certificate, i: usize) -> Result<(), 
     let mut head: usize = 0;
     while head < nodes.len() {
         let cur = nodes[head];
-        if !cur.cost.covers_h(m.h) {
-            if goal_may_hold(&cert.goals, &cur.st) {
-                return Err(CertError::GoalViolation);
-            }
-            if cert.require_dmc_silent {
-                if cur.st.dmc_active != TB_FALSE {
-                    return Err(CertError::DmcActive);
-                }
-            }
-            let mut step_out: Vec<StepOut> = Vec::new();
-            if !abs_step_all(prg, &cur, &leaves, &mut step_out) {
-                return Err(CertError::UnsupportedStep);
-            }
-            let mut k: usize = 0;
-            while k < step_out.len() {
-                check_successor(cert, m, &cur, &step_out[k], &mut nodes, &mut buckets, &mut next)?;
-                k += 1;
-            }
-        }
+        step_straight_run(prg, cert, m, &leaves, cur, &mut nodes, &mut buckets, &mut next)?;
         head += 1;
     }
     Ok(())
