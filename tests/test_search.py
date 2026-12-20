@@ -11,8 +11,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 import harness
+from cart_helpers import nes2
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -41,6 +43,70 @@ def find_rattle_toolchain():
         if os.path.isfile(exe) and os.path.isdir(lib):
             return exe, lib
     return None, None
+
+
+def compile_driver(exe, libs, name, src, out):
+    """Build only in the test sandbox. The driver's assertions are runtime checks."""
+    cmd = [
+        exe, "build", "--unproved",
+        "--library-crates", "core,os,access,heap,global,alloc,std",
+        "--crate-name", name,
+        "--output", out,
+        f"core={libs}/core/src/lib.rt",
+        f"os={libs}/os/src/lib.rt,core",
+        f"access={libs}/access/src/lib.rt,core,os",
+        f"heap={libs}/heap/src/lib.rt,core,access,os",
+        f"global={libs}/global/src/lib.rt,core",
+        f"alloc={libs}/alloc/src/lib.rt,core,global",
+        f"std={libs}/std/src/lib.rt,core,access,alloc,global,heap,os",
+        f"cart={ROOT}/crates/cart/src/lib.rt,core,std",
+        f"cpu={ROOT}/crates/cpu/src/lib.rt,core,std",
+        f"ppu={ROOT}/crates/ppu/src/lib.rt,core,std,cart",
+        f"apu={ROOT}/crates/apu/src/lib.rt,core,std",
+        f"nes={ROOT}/crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu",
+        f"movie={ROOT}/crates/movie/src/lib.rt,core,std",
+        f"search={ROOT}/crates/search/src/lib.rt,core,std",
+        f"exact={ROOT}/crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,search",
+        f"{name}={src},core,std,search,exact,cart,nes,movie",
+    ]
+    build = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if build.returncode != 0:
+        raise AssertionError(f"{name} build failed:\n{build.stdout}\n{build.stderr}")
+
+
+def observed_search(tmp_dir):
+    """Expose search's actual root and supply a false held-path candidate.
+
+    Only the test's temporary copy is changed. A losing move of the right
+    length and alphabet must pass the shape checks and fail replay.
+    """
+    exe, libs = find_rattle_toolchain()
+    if exe is None:
+        return None
+    host = Path(tmp_dir) / "src"
+    shutil.copytree(Path(ROOT) / "src", host)
+    file = host / "search.rt"
+    code = file.read_text(encoding="utf-8")
+    start = "    if opts.beam.is_none() && opts.hold == 1 {"
+    candidate = "let path_moves = tree.path(goal_node);"
+    if code.count(start) != 1 or code.count(candidate) != 1:
+        raise AssertionError("search root or held-path handoff moved")
+    code = code.replace(start, """
+    let mut root_bytes = Vec::new();
+    nes.save(&mut root_bytes);
+    if std::fs::write("root.bin", &root_bytes).is_err() {
+        return ExitCode::FAILURE;
+    }
+""" + start)
+    code = code.replace(candidate, """
+            let mut path_moves = tree.path(goal_node);
+            if !path_moves.is_empty() {
+                path_moves[0] = 0;
+            }""")
+    file.write_text(code, encoding="utf-8")
+    out = Path(tmp_dir) / "observed"
+    compile_driver(exe, libs, "ratnes", host / "main.rt", out)
+    return out
 
 
 def run_beam_unit_driver(tmp_dir, profile=None):
@@ -566,31 +632,7 @@ fn main() -> ExitCode {
 }
 '''
         )
-    cmd = [
-        exe, "build", "--unproved",
-        "--library-crates", "core,os,access,heap,global,alloc,std",
-        "--crate-name", "beamcheck",
-        "--output", out,
-        f"core={libs}/core/src/lib.rt",
-        f"os={libs}/os/src/lib.rt,core",
-        f"access={libs}/access/src/lib.rt,core,os",
-        f"heap={libs}/heap/src/lib.rt,core,access,os",
-        f"global={libs}/global/src/lib.rt,core",
-        f"alloc={libs}/alloc/src/lib.rt,core,global",
-        f"std={libs}/std/src/lib.rt,core,access,alloc,global,heap,os",
-        f"cart={ROOT}/crates/cart/src/lib.rt,core,std",
-        f"cpu={ROOT}/crates/cpu/src/lib.rt,core,std",
-        f"ppu={ROOT}/crates/ppu/src/lib.rt,core,std,cart",
-        f"apu={ROOT}/crates/apu/src/lib.rt,core,std",
-        f"nes={ROOT}/crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu",
-        f"movie={ROOT}/crates/movie/src/lib.rt,core,std",
-        f"search={ROOT}/crates/search/src/lib.rt,core,std",
-        f"exact={ROOT}/crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,search",
-        f"beamcheck={src},core,std,search,exact,cart,nes,movie",
-    ]
-    build = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if build.returncode != 0:
-        raise AssertionError(f"beamcheck build failed:\n{build.stdout}\n{build.stderr}")
+    compile_driver(exe, libs, "beamcheck", src, out)
     if profile is not None:
         return subprocess.run([out, "--profile", *profile],
                               capture_output=True, text=True, timeout=60)
@@ -900,6 +942,8 @@ class SearchTests(unittest.TestCase):
         self.assertIn("cannot affect the next core state or vblank timing", stdout)
         self.assertIn("bound assumes every CPU step", stdout)
         self.assertIn("agrees with the same CPU clock function on its data and lines", stdout)
+        self.assertIn("host supplies the boot state, movie commands and prefix length", stdout)
+        self.assertIn("Prefix replay and the search must agree on the same CPU clock", stdout)
         self.assertIn("Rules: --goal eq:0010:03 --goal eq:0011:00", stdout)
         self.assertNotIn("beam search", stdout.lower())
 
@@ -962,6 +1006,98 @@ class SearchTests(unittest.TestCase):
         replay = harness.ratnes("run", self.rom, "--movie", path, "--peek", "0010")
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertIn(b"peek 0010=02\n", replay.stdout)
+
+    def test_witness_board_revision_at_boot_and_power(self):
+        # MMC6 enables the lower 512 bytes at $7000 with these writes.
+        # Sharp B instead disables PRG RAM on the same write to $A001.
+        # https://www.nesdev.org/wiki/MMC6
+        # https://www.nesdev.org/wiki/MMC3
+        prg = bytearray(32768)
+        code = bytes.fromhex("78 a920 8d0080 a930 8d01a0 a95a 8d0070 "
+                             "ad0070 8510 4c15e0")
+        prg[-8192:-8192+len(code)] = code
+        prg[-6:] = bytes.fromhex("00e0 00e0 00e0")
+        rom = Path(self.tmp.name) / "board.nes"
+        rom.write_bytes(harness.ines(prg, mapper=4))
+        movie = Path(self.tmp.name) / "board.rnm"
+        write_empty_rnm(movie, frames=1)
+        with movie.open("a", encoding="utf-8") as f:
+            f.write("f p ........ -\n")
+        common = ["--start-movie", movie, "--buttons", "-", "--goal", "eq:0010:5A",
+                  "--max-depth", 1]
+        for prefix in (0, 2):
+            with self.subTest(prefix=prefix):
+                out = Path(self.tmp.name) / f"board-{prefix}.rnm"
+                args = [*common, "--start-frames", prefix]
+                result = harness.ratnes("search", rom, *args, "--board-revision", "mmc6",
+                                        "--write-movie", out)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIn(b"--board-revision mmc6", result.stdout)
+                self.assertEqual(count_rnm_frames(out), max(1, prefix))
+                replay = ["run", rom, "--movie", out, "--peek", "0010"]
+                hit = harness.ratnes(*replay, "--board-revision", "mmc6")
+                self.assertEqual(hit.returncode, 0, hit.stderr)
+                self.assertIn(b"peek 0010=5A\n", hit.stdout)
+                miss = harness.ratnes(*replay)
+                self.assertEqual(miss.returncode, 0, miss.stderr)
+                self.assertNotIn(b"peek 0010=5A\n", miss.stdout)
+                self.assertIn(b"peek 0010=", miss.stdout)
+                for revision in ("sharp-b", "alt"):
+                    no = harness.ratnes("search", rom, *args, "--board-revision", revision)
+                    self.assertEqual(no.returncode, 1, no.stderr + no.stdout)
+                    self.assertIn(b"none within depth 1", no.stdout)
+        bad = harness.ratnes("search", rom, *common, "--board-revision", "unknown")
+        self.assertEqual(bad.returncode, 1, bad.stderr)
+        self.assertIn(b"unknown --board-revision", bad.stderr)
+        # An explicit submapper takes precedence over the override on every boot.
+        rom.write_bytes(nes2(prg, mapper=4, submapper=1, prg_ram_shift=5))
+        cmd = harness.ratnes("search", rom, *common, "--board-revision", "alt")
+        self.assertEqual(cmd.returncode, 0, cmd.stderr + cmd.stdout)
+        self.assertIn(b"found depth 0 moves", cmd.stdout)
+
+    def test_exact_prefix_roots_and_held_replay_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            search = observed_search(tmp)
+            if search is None:
+                self.skipTest("rattle compiler not available")
+            folder = Path(tmp)
+            movie = folder / "commands.rnm"
+            header = ("rnm 1\nregion ntsc\npower-on.ram fill:05\npower-on.alignment 1\n"
+                      "port0 gamepad\nport1 gamepad\nport2 none\n")
+            idle = "f . ........ ........\n"
+            both = "f . R....... .......A\n"
+            # Compare all bytes, including counters and the polled flag.
+            for commands, count in [(idle * 3 + both + "f p ........ .......A\n" + idle * 2, 7),
+                                    (idle * 3 + both, 7), (idle * 3 + "f r ........ R.......\n", 5),
+                                    (idle * 3 + both * 2, 3)]:
+                with self.subTest(frames=count, commands=commands):
+                    movie.write_text(header + commands, encoding="utf-8")
+                    state = folder / "run.bin"
+                    run = harness.ratnes("run", self.rom, "--movie", movie, "--frames", count,
+                                         "--save-state", state)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    result = subprocess.run(
+                        [search, "search", self.rom, "--start-movie", movie,
+                         "--start-frames", str(count), "--buttons", "-", "--max-depth", "0",
+                         "--goal", "ge:0010:00"],
+                        cwd=tmp, capture_output=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    root = folder / "root.bin"
+                    self.assertEqual(root.read_bytes(), state.read_bytes())
+                    root.unlink()
+                    state.unlink()
+            out = folder / "must-not-exist.rnm"
+            for mode in (["--hold", "2"], ["--beam", "1", "--score", "0010"]):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        [search, "search", self.rom, "--start-movie", self.start_movie,
+                         "--buttons", "-,R", "--goal", "eq:0010:02", "--max-depth", "1",
+                         "--write-movie", out, *mode],
+                        cwd=tmp, capture_output=True, timeout=60)
+                    self.assertEqual(result.returncode, 3, result.stderr + result.stdout)
+                    self.assertIn(b"winning path failed replay, no verdict", result.stderr)
+                    self.assertNotIn(b"found depth", result.stdout)
+                    self.assertFalse(out.exists())
 
     def test_exact_refuses_unreplayable_prefix(self):
         path = os.path.join(self.tmp.name, "prefix.rnm")

@@ -32,12 +32,13 @@ def _game_files():
     return os.path.join(games_dir, ROM_NAME), os.path.join(games_dir, FM2_NAME)
 
 
-def _peek_pos(rom, fm2, frame_count):
+def _peek_pos(rom, fm2, frame_count, *, save=None):
     done = ratnes(
         "run", rom,
         "--movie", fm2,
         "--frames", frame_count,
         "--peek", "006D,0086,000E",
+        *(["--save-state", save] if save is not None else []),
         timeout=300,
     )
     if done.returncode != 0:
@@ -64,10 +65,13 @@ class SmbSearch(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         movie = os.path.join(tmp.name, "first-pixel.rnm")
+        source = os.path.join(tmp.name, "published.bin")
+        replay = os.path.join(tmp.name, "witness.bin")
 
         # The optimality clock can also start on pad 2. On #1715
         # its first split must agree with the pad-1-only split.
         clocks = ratnes("run", rom, "--movie", fm2, "--frames", START_FRAMES,
+                        "--save-state", source,
                         "--split", "first=press:T", "--split", "either=press-any:T")
         self.assertEqual(clocks.returncode, 0, clocks.stderr)
         splits = dict(re.findall(rb"^split (\w+) (.*)$", clocks.stdout, re.MULTILINE))
@@ -100,6 +104,7 @@ class SmbSearch(unittest.TestCase):
         search_moves = m.group(2)
         self.assertIn("Rules: --goal ge:006D+0086:0029 --avoid eq:000E:0B", stdout)
         self.assertIn("replays every recorded edge", stdout)
+        self.assertIn("Prefix replay and the search must agree on the same CPU clock", stdout)
         self.assertIn("Controller 2 is released and Reset is off", stdout)
         self.assertEqual(len(search_moves.split(",")), search_depth)
         self.assertLessEqual(set(search_moves.split(",")), set(BUTTONS.split(",")))
@@ -107,11 +112,16 @@ class SmbSearch(unittest.TestCase):
         # Check the actual output file through the independent host replay
         # path, including the root and the goal in the avoid condition.
         for d in range(search_depth + 1):
-            x, status = _peek_pos(rom, movie, START_FRAMES + d)
+            x, status = _peek_pos(rom, movie, START_FRAMES + d, save=replay if d == 0 else None)
             self.assertNotEqual(status, 0x0B, d)
             self.assertEqual(x >= TARGET_VAL, d == search_depth, d)
             if d == 0:
                 self.assertEqual(x, 0x28)
+                # The emitted RNM must preserve the entire published root.
+                with open(source, "rb") as src, open(replay, "rb") as dst:
+                    original = src.read()
+                    self.assertTrue(original)
+                    self.assertTrue(original == dst.read(), "prefix state changed on RNM replay")
 
         total_states = 0
         total_expanded = 0
