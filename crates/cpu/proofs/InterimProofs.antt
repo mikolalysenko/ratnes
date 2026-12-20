@@ -1,0 +1,197 @@
+-- R1 `interim`: every write before an instruction or interrupt sequence retires
+-- is either to the stack page ($0100..$01FF) or a read-modify-write dummy
+-- write-back of the exact byte that the immediately preceding cycle read from
+-- the same address.
+--
+-- Proved for all 151 official opcodes (all 20 modes of `trace_instr_bus`) and
+-- for `trace_nmi`, `trace_irq`, and `trace_reset`.
+--
+-- Sources:
+-- - https://www.nesdev.org/6502_cpu.txt
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from Rattle.cpu.specs.Ops use branch_cond
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Op, Regs, abs_addr, abx_addr, aby_addr, apply_rmw, branch_page_crossed,
+    branch_tag, branch_target, hi8, is_rmw, is_store, lo8, page_crossed,
+    push_s, stack_addr, store_byte, u16_of, wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_irq, trace_nmi, trace_reset
+from Rattle.cpu.specs.Bus use
+    access_tail_bus, is_stack_addr, nonfinal_writes_transient, trace_instr_bus, unfixed_addr_bus
+
+-- Every hardware stack address `$0100 + (s % 256)` lies in `$0100..$01FF`.
+pub stack_addr_is_stack : (s : ℕ) → is_stack_addr (stack_addr s)
+stack_addr_is_stack s = (omega, omega)
+
+-- Stack addresses also satisfy R1's internal-RAM stack predicate `(256 ≤ a % 2048 < 512)`.
+pub stack_addr_mod_2048 : (a : ℕ) → is_stack_addr a → (256 ≤ a % 2048) × (a % 2048 < 512)
+stack_addr_mod_2048 a h = (omega, omega)
+
+-- For `access_tail_bus`:
+-- - store: `Write eff v ∷ []` (final cycle only -> trivial)
+-- - read:  `Read eff ∷ []`    (no writes -> trivial)
+-- - RMW:   `Read eff ∷ Write eff (rd k) ∷ Write eff new ∷ []`
+--          (the only non-final write immediately echoes `(eff, rd k)`).
+tail_case_interim : (s rw : Bool) (prev : Option (ℕ × ℕ))
+    (eff sv nv : ℕ) (k : ℕ) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient prev k rd
+        (cond s (Write eff sv ∷ [])
+          (cond rw (Read eff ∷ Write eff (rd k) ∷ Write eff nv ∷ [])
+                   (Read eff ∷ [])))
+tail_case_interim true _ _ _ _ _ _ _ = refl
+tail_case_interim false true _ _ _ _ _ _ = (inr refl, refl)
+tail_case_interim false false _ _ _ _ _ _ = refl
+
+pub interim_access_tail_ok : (prev : Option (ℕ × ℕ)) (r : Regs) (op : Op)
+    (eff k : ℕ) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient prev k rd (access_tail_bus r op eff k rd)
+interim_access_tail_ok prev r op eff k rd =
+    tail_case_interim (is_store op) (is_rmw op) prev eff (store_byte r op) (apply_rmw r op (rd k)).1 k rd
+
+-- Prepending a `Read` before `access_tail_bus` preserves `nonfinal_writes_transient`
+-- (since `access_tail_bus` is always non-empty).
+read_tail_case_interim : (s rw : Bool) (a : ℕ) (prev : Option (ℕ × ℕ))
+    (eff sv nv : ℕ) (k : ℕ) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient prev k rd
+        (Read a ∷ cond s (Write eff sv ∷ [])
+          (cond rw (Read eff ∷ Write eff (rd (suc k)) ∷ Write eff nv ∷ [])
+                   (Read eff ∷ [])))
+read_tail_case_interim true _ _ _ _ _ _ _ _ = refl
+read_tail_case_interim false true _ _ _ _ _ _ _ = (inr refl, refl)
+read_tail_case_interim false false _ _ _ _ _ _ _ = refl
+
+read_before_tail_interim : (a : ℕ) (prev : Option (ℕ × ℕ)) (r : Regs) (op : Op)
+    (eff k : ℕ) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient prev k rd (Read a ∷ access_tail_bus r op eff (suc k) rd)
+read_before_tail_interim a prev r op eff k rd =
+    read_tail_case_interim (is_store op) (is_rmw op) a prev eff (store_byte r op) (apply_rmw r op (rd (suc k))).1 k rd
+
+cond_dummy_interim : (need : Bool) (prev : Option (ℕ × ℕ)) (r : Regs) (op : Op)
+    (unfixed eff k : ℕ) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient prev k rd
+        (cond need (Read unfixed ∷ access_tail_bus r op eff (suc k) rd)
+                   (access_tail_bus r op eff k rd))
+cond_dummy_interim true prev r op unfixed eff k rd =
+    read_before_tail_interim unfixed prev r op eff k rd
+cond_dummy_interim false prev r op _ eff k rd =
+    interim_access_tail_ok prev r op eff k rd
+
+-- Wrapper that prepends a `Read` before a `cond need (Read unfixed ∷ tail) tail`
+-- (since both branches are non-empty, `nonfinal_writes_transient` reduces past `Read a`).
+read_before_cond_dummy : (need : Bool) (a : ℕ) (prev : Option (ℕ × ℕ)) (r : Regs) (op : Op)
+    (unfixed eff k : ℕ) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient prev k rd
+        (Read a ∷ cond need (Read unfixed ∷ access_tail_bus r op eff (suc (suc k)) rd)
+                            (access_tail_bus r op eff (suc k) rd))
+read_before_cond_dummy true a prev r op unfixed eff k rd =
+    read_before_tail_interim unfixed (some (a, rd k)) r op eff (suc k) rd
+read_before_cond_dummy false a prev r op _ eff k rd =
+    read_before_tail_interim a prev r op eff k rd
+
+rel_case_interim : (t c : Bool) (pc0 pc1 pc2 unf : ℕ) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient none 0 rd
+        (cond t
+          (cond c
+            (Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read unf ∷ [])
+            (Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ []))
+          (Read pc0 ∷ Read pc1 ∷ []))
+rel_case_interim true true _ _ _ _ _ = refl
+rel_case_interim true false _ _ _ _ _ = refl
+rel_case_interim false _ _ _ _ _ _ = refl
+
+-- All 20 official modes (covering all 151 official NMOS 6502 opcodes).
+pub interim_instr_bus_ok : (r : Regs) (instr : Instr) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient none 0 rd (trace_instr_bus r instr rd)
+interim_instr_bus_ok _ (record { op = _; mode = MImp }) _ = refl
+interim_instr_bus_ok _ (record { op = _; mode = MAcc }) _ = refl
+interim_instr_bus_ok _ (record { op = _; mode = MImm }) _ = refl
+interim_instr_bus_ok r (record { op = op; mode = MZp }) rd =
+    let pc1 = wrap16_add r.pc 1 in
+    read_before_tail_interim pc1 (some (r.pc, rd 0)) r op (zp_addr (rd 1)) 1 rd
+interim_instr_bus_ok r (record { op = op; mode = MZpx }) rd =
+    let b1 = rd 1 in
+    read_before_tail_interim (zp_addr b1) (some (wrap16_add r.pc 1, rd 1)) r op (zpx_addr b1 r.x) 2 rd
+interim_instr_bus_ok r (record { op = op; mode = MZpy }) rd =
+    let b1 = rd 1 in
+    read_before_tail_interim (zp_addr b1) (some (wrap16_add r.pc 1, rd 1)) r op (zpy_addr b1 r.y) 2 rd
+interim_instr_bus_ok r (record { op = op; mode = MAbs }) rd =
+    let b1 = rd 1 in
+    let b2 = rd 2 in
+    read_before_tail_interim (wrap16_add r.pc 2) (some (wrap16_add r.pc 1, rd 1)) r op (abs_addr b1 b2) 2 rd
+interim_instr_bus_ok r (record { op = op; mode = MAbx }) rd =
+    let b1 = rd 1 in
+    let b2 = rd 2 in
+    let base = abs_addr b1 b2 in
+    let eff = abx_addr b1 b2 r.x in
+    let unfixed = unfixed_addr_bus base r.x in
+    let need = cond (is_store op) true (cond (is_rmw op) true (page_crossed base r.x)) in
+    read_before_cond_dummy need (wrap16_add r.pc 2) (some (wrap16_add r.pc 1, rd 1)) r op unfixed eff 2 rd
+interim_instr_bus_ok r (record { op = op; mode = MAby }) rd =
+    let b1 = rd 1 in
+    let b2 = rd 2 in
+    let base = abs_addr b1 b2 in
+    let eff = aby_addr b1 b2 r.y in
+    let unfixed = unfixed_addr_bus base r.y in
+    let need = cond (is_store op) true (cond (is_rmw op) true (page_crossed base r.y)) in
+    read_before_cond_dummy need (wrap16_add r.pc 2) (some (wrap16_add r.pc 1, rd 1)) r op unfixed eff 2 rd
+interim_instr_bus_ok r (record { op = op; mode = MIzx }) rd =
+    let b1 = rd 1 in
+    let ptr = (b1 + r.x) % 256 in
+    let eff = u16_of (rd 3) (rd 4) in
+    read_before_tail_interim ((ptr + 1) % 256) (some (ptr, rd 3)) r op eff 4 rd
+interim_instr_bus_ok r (record { op = op; mode = MIzy }) rd =
+    let lo = rd 2 in
+    let hi = rd 3 in
+    let base = u16_of lo hi in
+    let eff = u16_of ((lo + r.y) % 256) ((hi + cond (page_crossed base r.y) 1 0) % 256) in
+    let unfixed = unfixed_addr_bus base r.y in
+    let need = cond (is_store op) true (cond (is_rmw op) true (page_crossed base r.y)) in
+    read_before_cond_dummy need ((rd 1 + 1) % 256) (some (rd 1, rd 2)) r op unfixed eff 3 rd
+interim_instr_bus_ok r (record { op = op; mode = MRel }) rd =
+    let pc0 = r.pc in
+    let pc1 = wrap16_add pc0 1 in
+    let pc2 = wrap16_add pc0 2 in
+    let b1 = rd 1 in
+    let target = branch_target pc2 b1 in
+    let unfixed = u16_of (lo8 target) (hi8 pc2) in
+    rel_case_interim (branch_cond (branch_tag op) r.p) (branch_page_crossed pc2 b1) pc0 pc1 pc2 unfixed rd
+interim_instr_bus_ok _ (record { op = _; mode = MJmpAbs }) _ = refl
+interim_instr_bus_ok _ (record { op = _; mode = MJmpInd }) _ = refl
+interim_instr_bus_ok r (record { op = _; mode = MJsr }) _ =
+    (inl (stack_addr_is_stack r.s),
+     (inl (stack_addr_is_stack (push_s r.s)), refl))
+interim_instr_bus_ok _ (record { op = _; mode = MRts }) _ = refl
+interim_instr_bus_ok _ (record { op = _; mode = MRti }) _ = refl
+interim_instr_bus_ok _ (record { op = _; mode = MPush }) _ = refl
+interim_instr_bus_ok _ (record { op = _; mode = MPull }) _ = refl
+interim_instr_bus_ok r (record { op = _; mode = MBrk }) _ =
+    (inl (stack_addr_is_stack r.s),
+     (inl (stack_addr_is_stack (push_s r.s)),
+      (inl (stack_addr_is_stack (push_s (push_s r.s))), refl)))
+
+-- Hardware interrupt and reset sequences (7 cycles each).
+pub interim_nmi_ok : (r : Regs) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient none 0 rd (trace_nmi r)
+interim_nmi_ok r _ =
+    (inl (stack_addr_is_stack r.s),
+     (inl (stack_addr_is_stack (push_s r.s)),
+      (inl (stack_addr_is_stack (push_s (push_s r.s))), refl)))
+
+pub interim_irq_ok : (r : Regs) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient none 0 rd (trace_irq r)
+interim_irq_ok r _ =
+    (inl (stack_addr_is_stack r.s),
+     (inl (stack_addr_is_stack (push_s r.s)),
+      (inl (stack_addr_is_stack (push_s (push_s r.s))), refl)))
+
+pub interim_reset_ok : (r : Regs) (rd : ℕ → ℕ)
+    → nonfinal_writes_transient none 0 rd (trace_reset r)
+interim_reset_ok _ _ = refl
