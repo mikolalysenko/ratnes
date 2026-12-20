@@ -221,7 +221,7 @@ composition, it is stated explicitly as a hypothesis below.
      - **PAL (`PalMinCyclesPerFrame`)**: **33,247** cycles (for every `1 ≤ w ≤ 5`, `33,246` run
        strictly fewer than `frame_dots Pal - dots_in_cycle Pal w` dots).
      - **Dendy (`DendyMinCyclesPerFrame`)**: **35,464** cycles (`35,463` run `106,389` dots,
-       reaching `(241, 1)` without yet ticking it).
+       reaching `(291, 1)` without yet ticking it).
 
 5. **Power-on parameters other than `ram`.**
    - `ane_magic` and `lxa_magic` are copied only to `cpu.ane_const` / `cpu.lxa_const`.
@@ -382,3 +382,73 @@ positions 7, 8 and 9, after its original seven components. These
 are the hypotheses used by `ClockFn.cpu_clock_eq_fn`. A held fetch
 can see a DMA byte that would be an unofficial instruction if
 executed. The guard on the byte applies only to a granted fetch.
+
+### Observing the CPU clock
+
+[`nes::watch::frame`](../crates/nes/src/watch.rt) is an opt-in
+observer. It calls the same `Nes::cycle` and stops at the first
+change to the vblank counter, even if the guard has failed.
+[`Walk`](../crates/nes/specs/Walk.antt) records the unfinished
+prefix or the first complete frame. Its two conclusions give an
+execution unconditionally and a monitored execution on success.
+The observer adds no fields to the console or its savestate.
+
+On each cycle the observer checks that Reset is low, the previous
+Reset latch is clear and the CPU satisfies the
+[sequencer guard](semantics-cpu.md#checking-the-sequencer).
+On a possible fetch it steps a copy of the DMA unit with the
+current parity and a read. For a fetch the pin contract guarantees
+this direction. Only if the CPU owns this cycle is the returned
+internal bus interpreted as an opcode.
+
+[`WatchData.retain`](../crates/nes/specs/WatchData.antt) ties that
+byte to the actual data argument of `Cpu::clock`, including the
+late sprite bits on a PPUSTATUS read. It also identifies the
+pre-clock CPU through all the intervening bus and device updates.
+[`WatchStep.checked`](../crates/nes/specs/WatchStep.antt) then uses
+`cpu_pins_eq_fn` and `cpu_clock_eq_fn` on the cycle receipt.
+[`Watch.Checks`](../crates/nes/specs/Watch.antt) retains the
+fetch observation and that clock equality at every step. Its
+`Determinate` component also covers **any** cycle satisfying the
+contract from the same console, input and output buffers. This
+allows a second replay to use its own witnesses for each call.
+[`SameFrame`](../crates/exact/proofs/SameFrame.antt) extends the
+argument to different initial output buffers for a whole frame.
+
+[`WatchTests`](../tests/test_nes.py) exercises all 256 opcode bytes
+on the final cycle, the same jam opcode before and after a DMA stall,
+an unofficial instruction that finishes before the boundary, Reset
+and a program using both controllers and both DMA engines. It
+compares the entire returned console and the audio and video buffers
+with `run_frame` on both acceptance and rejection.
+
+## PAL and Dendy timing & DMA notes (`region2`)
+
+- **Dendy vertical blank start line (`291`, issue #27):** Updated `ppu_no_vblank_before_dots`
+  in [`crates/nes/specs/Facts.antt`](../crates/nes/specs/Facts.antt) to split on
+  `region_timing p.region` (`241` for PAL, `291` for Dendy) instead of assuming `241` for both.
+  Pinned at the console level by [`tests/test_region_timing.py`](../tests/test_region_timing.py)
+  (first-vblank and first-NMI CPU cycles after power-on, and CPU cycles from VBL rising to
+  pre-render clearing: 20 lines / ~2,273 cycles NTSC, 70 lines / ~7,459 cycles PAL, 20 lines /
+  ~2,273 cycles Dendy).
+- **Sub-cycle instants for PAL and Dendy (`UNPINNED`, #28 undecided list):**
+  [`crates/nes/src/clock.rt`](../crates/nes/src/clock.rt) assumes PAL `(cpu_div=16, ppu_div=5,
+  read_at=7, write_at=9, lines_at=15)` and Dendy `(cpu_div=15, ppu_div=5, read_at=6,
+  write_at=8, lines_at=14)` following the NTSC/Mesen sub-cycle layout. Neither is pinned by
+  hardware tests.
+- **PAL 2A07 DMC DMA register conflicts (`UNPINNED`, #28 item 5 & undecided list):**
+  [DMA#Register_conflicts](https://www.nesdev.org/wiki/DMA#Register_conflicts) documents that
+  the 2A07 fixes the 2A03's repeated reads of `$4016`/`$4017`, `$2007`, `$2002`, and `$4015`
+  during DMC DMA and does not clock the other joypad on low 5-bit address matches, while the
+  exact dummy-read mechanism is not understood. `crates/nes` currently keeps the 2A03
+  `HaltRepeat` and `read_dma_bus` behaviour in all regions (`UNPINNED`) because
+  `crates/exact/proofs/{BusPort,CpuPort,DmaPort,Wiring}.antt` currently prove region-independent
+  2A03 bus-port behaviour (`op Owner.HaltRepeat a _ _ = read a`, `op (Owner.DmcRead x) a _ _ =
+  dma x a`, 3-argument `is_ppu_status_read_spec`) for all `n : Nes`. Suppressing PAL DMC DMA
+  conflicts requires updating those four proof files in `crates/exact/proofs/` alongside
+  `crates/nes`.
+- **Dendy clone `swapped_duty` on `PowerOn`:** `Apu::swapped_duty` and
+  `Apu::power_on_with_swapped_duty` are implemented and proved in `crates/apu` (see
+  [semantics-apu.md](semantics-apu.md)); exposing a `swapped_duty` field on `nes::PowerOn`
+  also requires updating the struct literals in `src/run.rt:502` and
+  `tools/statecheck/src/main.rt:156`.

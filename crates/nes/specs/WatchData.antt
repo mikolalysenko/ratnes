@@ -1,0 +1,188 @@
+-- Relate the exposed internal data bus to the byte delivered to
+-- the CPU. In particular a PPUSTATUS read refreshes sprite bits
+-- between the read and the CPU clock. A DMA read need not agree.
+-- https://www.nesdev.org/wiki/Open_bus_behavior
+-- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, bit_and, ◌+◌, ◌-◌, ◌%◌, ◌^◌
+from Rattle.apu.specs use apu_clock, apu_dmc_request
+from Rattle.cpu.types use Pins
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.NesCycle use
+    nes_cycle_body, opt_is_none, opt_is_some, perform_bus_access_spec,
+    read_cpu_spec, read_dma_bus_spec, read_external_spec,
+    refresh_status_sprites_spec, run_ppu_spec, update_dmc_after_apu_spec, write_spec
+from Rattle.nes.specs.Ports use ports_tick
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, leb, ltb, not, true, ◌≡◌, ◌⊎◌, ◌&&◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, ◌∙◌
+
+cases-bit : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+cases-bit true = inl refl
+cases-bit false = inr refl
+
+external : (a : Nes) (x : ℕ) → (read_external_spec a x).0.cpu ≡ a.cpu
+external a x = elim (cases-bit (ltb x 8192)) [
+    inl ram ↦ rw ram refl
+  | inr r ↦ elim (cases-bit (ltb x 16384)) [
+      inl ppu ↦ rw (r, ppu) refl
+    | inr p ↦ elim (cases-bit (ltb x 16416)) [
+        inl open-bus ↦ rw (r, p, open-bus) refl
+      | inr cart ↦ rw (r, p, cart) refl
+      ]
+    ]
+  ]
+
+read : (a : Nes) (x : ℕ) (i : Input) → (read_cpu_spec a x i).0.cpu ≡ a.cpu
+read a x i = elim (cases-bit (eqb x 16405)) [
+    inl status ↦ rw status refl
+  | inr s ↦ elim (cases-bit (eqb x 16406)) [
+      inl pad ↦ rw (s, pad) refl
+    | inr p ↦ elim (cases-bit (eqb x 16407)) [
+        inl pad ↦ rw (s, p, pad) refl
+      | inr q ↦ elim (cases-bit (ltb x 8192)) [
+          inl ram ↦ rw (s, p, q, ram) refl
+        | inr r ↦ elim (cases-bit (ltb x 16384)) [
+            inl ppu ↦ rw (s, p, q, r, ppu) refl
+          | inr d ↦ elim (cases-bit (ltb x 16416)) [
+              inl open-bus ↦ rw (s, p, q, r, d, open-bus) refl
+            | inr cart ↦ rw (s, p, q, r, d, cart) refl
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+write : (a : Nes) (x v : ℕ) (i : Input) → (write_spec a x v i).cpu ≡ a.cpu
+write a x v i = elim (cases-bit (ltb x 8192)) [
+    inl ram ↦ rw ram refl
+  | inr r ↦ elim (cases-bit (ltb x 16384)) [
+      inl ppu ↦ rw (r, ppu) refl
+    | inr p ↦ elim (cases-bit (eqb x 16404)) [
+        inl oam ↦ rw (r, p, oam) refl
+      | inr o ↦ elim (cases-bit (eqb x 16406)) [
+          inl pad ↦ rw (r, p, o, pad) refl
+        | inr j ↦ elim (cases-bit (eqb x 16405)) [
+            inl status ↦ rw (r, p, o, j, status) refl
+          | inr d ↦ elim (cases-bit (ltb x 16408)) [
+              inl reg ↦ rw (r, p, o, j, d, reg) refl
+            | inr k ↦ elim (cases-bit (leb 16416 x)) [
+                inl cart ↦ rw (r, p, o, j, d, k, cart) refl
+              | inr open-bus ↦ rw (r, p, o, j, d, k, open-bus) refl
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+dma : (a : Nes) (x y : ℕ) (i : Input) (dmc : Bool) →
+    (read_dma_bus_spec a x y i dmc).0.cpu ≡ a.cpu
+dma a x y i dmc =
+    let active = leb 16384 y && leb y 16415 in
+    let reg = bit_and x 31 in
+    let old = external a x in
+    elim (cases-bit (active && eqb reg 21)) [
+      inl status ↦ elim (cases-bit dmc) [
+          inl t ↦ rw (status, t) old
+        | inr f ↦ rw (status, f) old ]
+    | inr s ↦ elim (cases-bit (active && (eqb reg 22 || eqb reg 23))) [
+        inl pad ↦ rw (s, pad) old
+      | inr bus ↦ rw (s, bus) old
+      ]
+    ]
+
+access : (a : Nes) (k : Owner) (x d : ℕ) (w : Bool) (i : Input) →
+    let r = perform_bus_access_spec a k x d w i in (r.0.cpu ≡ a.cpu)
+        × (k ≡ Owner.Cpu → w ≡ false → r.0.internal_bus ≡ r.1)
+access a Owner.Cpu x d false i = (read a x i, λ _ _. refl)
+access a Owner.Cpu x d true i = (write a x d i, λ _ bad. absurd (grind only bad))
+access a Owner.HaltRepeat x d w i = (read a x i, λ bad. absurd (grind only bad))
+access a (Owner.OamRead b) x d w i = (dma a b x i false, λ bad. absurd (grind only bad))
+access a (Owner.DmcRead b) x d w i = (dma a b x i true, λ bad. absurd (grind only bad))
+access a (Owner.OamWrite _) x d w i = (refl, λ bad. absurd (grind only bad))
+
+abbrev refresh : Nes → Owner → ℕ → Bool → (Nes × ℕ)
+refresh n k d see = cond see (refresh_status_sprites_spec n k d) (n, d)
+
+refreshes : (n : Nes) (k : Owner) (d : ℕ) (see : Bool) →
+    let z = refresh n k d see in (z.0.cpu ≡ n.cpu)
+        × (k ≡ Owner.Cpu → n.internal_bus ≡ d → z.0.internal_bus ≡ z.1)
+refreshes n k d false = (refl, λ _ h. h)
+refreshes n k d true = (refl, λ own h. rw (own, h) refl)
+
+buffer : (v : Option ℕ) → (v ≡ None) ⊎ ((x : ℕ) × (v ≡ Some x))
+buffer None = inl refl
+buffer (Some x) = inr (x, refl)
+
+schedule : (n : Nes) (p : Option ℕ) (has : Bool) (bits : ℕ) →
+    let z = update_dmc_after_apu_spec n p has bits in
+    (z.cpu ≡ n.cpu) × (z.internal_bus ≡ n.internal_bus)
+schedule n None has bits =
+    let d = n.dma in
+    let loss = has && opt_is_none n.apu.dmc.sample_buffer in
+    elim (buffer (apu_dmc_request n.apu)) [
+      inr yes-fetch ↦ elim (cases-bit (not (eqb d.dmc_after_load 3) || d.unexpected_dmc_reload)) [
+          inl enable ↦ rw (yes-fetch.1, enable) (refl, refl)
+        | inr suppress ↦ rw (yes-fetch.1, suppress) (refl, refl)
+        ]
+    | inl no-fetch ↦ elim (cases-bit (loss && not (eqb d.dmc_disable_delay 0))) [
+          inl disable ↦ elim (cases-bit (eqb d.dmc_disable_delay 1)) [
+              inl last ↦ rw (no-fetch, disable, last) (refl, refl)
+            | inr delay ↦ rw (no-fetch, disable, delay) (refl, refl)
+            ]
+        | inr running ↦ elim (cases-bit loss) [
+              inl empty ↦ rw (no-fetch, running, empty) (refl, refl)
+            | inr still ↦ rw (no-fetch, running, still) (refl, refl)
+            ]
+        ]
+    ]
+schedule n (Some x) has bits =
+    let flip = eqb bits 1 && eqb n.apu.dmc.bits_remaining 8 in
+    elim (cases-bit (flip && not n.dma.unexpected_dmc_reload)) [
+      inl reload ↦ elim (buffer (apu_dmc_request n.apu)) [
+          inl empty ↦ rw (reload, empty) (refl, refl)
+        | inr fetch ↦ rw (fetch.1, reload) (refl, refl)
+        ]
+    | inr wait ↦ elim (buffer (apu_dmc_request n.apu)) [
+          inl empty ↦ rw (wait, empty) (refl, refl)
+        | inr fetch ↦ rw (fetch.1, wait) (refl, refl)
+        ]
+    ]
+
+abbrev pub owner : Nes → Pins → Owner
+owner a f = (dma_step a.dma f.write a.apu.odd_cycle).1
+
+-- Use the same sequence of three PPU slices as nes_cycle_body.
+pub retain : (a : Nes) (f : Pins) (i : Input) (o : Output) →
+    let b = nes_cycle_body a f f.write i o in (b.0.cpu ≡ a.cpu)
+        × (owner a f ≡ Owner.Cpu → f.write ≡ false → b.0.internal_bus ≡ b.2)
+retain a f i o =
+    let k = owner a f in
+    let t = timing_spec a.region in
+    let w : Bool = elim k [ Owner.Cpu ↦ f.write | Owner.OamWrite _ ↦ true | _ ↦ false ] in
+    let n = record a { dma = (dma_step a.dma f.write a.apu.odd_cycle).0 } in
+    let r = run_ppu_spec n (cond w t.write_at t.read_at) o in
+    let v = perform_bus_access_spec r.0 k f.addr f.«data» f.write i in
+    let s = run_ppu_spec v.0 t.lines_at r.1 in
+    let see = is_ppu_status_read_spec k f.write f.addr in
+    let b = refresh s.0 k v.1 see in
+    let z = (run_ppu_spec b.0 t.cpu_div s.1).0 in
+    let q = record z {
+        clock = record z.clock { ppu_wait = z.clock.ppu_wait - t.cpu_div };
+        counters = record z.counters {
+            master = (z.counters.master + t.cpu_div) % 2 ^ 64;
+            cycles = (z.counters.cycles + 1) % 2 ^ 64
+        };
+        ports = ports_tick z.ports z.apu.odd_cycle i.pads; apu = apu_clock z.apu
+    } in
+    let h = access r.0 k f.addr f.«data» f.write i in
+    let m = refreshes s.0 k v.1 see in
+    let last = schedule q (apu_dmc_request z.apu)
+        (opt_is_some z.apu.dmc.sample_buffer) z.apu.dmc.bits_remaining in
+    (last.0 ∙ m.0 ∙ h.0, λ owned off. last.1 ∙ m.1 owned (h.1 owned off))

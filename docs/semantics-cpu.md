@@ -487,3 +487,20 @@ latch in `Cpu` feeds back into future execution, including `ane_const` and `lxa_
 
 - `RATNES_PROVE_LINES=3000 tools/prove.sh codec-cpu`:
   `proved: every goal of proof/codec-cpu at bac66fad948ed60ac3efb0925c86eee9a7ae023b`
+
+### Checking the sequencer
+
+[`cpu::monitor`](../crates/cpu/src/monitor.rt) provides two tests
+for consumers of `cpu_clock_eq_fn`. `supported` checks the previous
+Reset latch, excludes a jammed CPU and, in execution phase, requires
+`is_official_exec` on the live mode and operation. This catches a
+bad initial sequencer even if the call begins partway through an
+instruction. The caller still checks the Reset input.
+
+`official` tests the opcode delivered on a granted fetch. Its table
+is checked against `is_official_opcode` at all 256 indices in
+[`MonitorProofs`](../crates/cpu/proofs/MonitorProofs.antt).
+Testing only mode and operation after decode is insufficient.
+For example, different NOP bytes may decode to the same operation.
+A successful check establishes this clock contract. It makes no
+claim of hardware validation for an unofficial opcode.

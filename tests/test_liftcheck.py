@@ -1451,10 +1451,12 @@ class LiftCheckTests(unittest.TestCase):
 
         # 4. `finish_after_any_reads` preserving `min_until_tick > 0` inside an NMI handler
         #    (catches Mutation 4: zeroing `min_until_tick` in `finish_after_any_reads`).
-        #    Inside NMI (min_until_tick=20000): disable NMI, LDA $2002 (clears vblank),
-        #    read unknown ($00),Y, increment $00, if $00==2 set goal $05=1, re-enable NMI
-        #    WITHOUT another $2002 read, RTI. Only works for T=2 if min_until_tick stays > 0
-        #    across LDA ($00),Y so no EvTick fires between LDA $2002 and STA $2000!
+        #    Inside NMI (min_until_tick=20000, nmi_enabled=TB_TRUE), run `LDA ($10),Y`
+        #    BEFORE disabling NMI (`STA $2000 = $00`). While `min_until_tick > 0` is
+        #    preserved, `EvTick` cannot fire during the preamble so no nested NMI occurs
+        #    and `S` stays `$FC` (T=3 accepted via h=3 -> h=2 -> h=1 -> AllStates).
+        #    If `finish_after_any_reads` zeroes `min_until_tick`, `EvTick` + nested `EvNmi`
+        #    fires with `S=$F9` at cost=1 < h=2, which fails target coverage (`S=$FC`)!
         rom_nmi_any = make_rom(
             bytes([
                 0x78, 0xA2, 0xFF, 0x9A,
@@ -1462,26 +1464,22 @@ class LiftCheckTests(unittest.TestCase):
                 0x4C, 0x09, 0x80,              # $8009: JMP $8009
             ]),
             bytes([
-                0xA9, 0x00, 0x8D, 0x00, 0x20,  # disable NMI
-                0xAD, 0x02, 0x20,              # clear vblank (vblank = false)
-                0xAD, 0x07, 0x20, 0x85, 0x10,  # unknown ptr lo
-                0xAD, 0x07, 0x20, 0x85, 0x11,  # unknown ptr hi
+                0xAD, 0x07, 0x20, 0x85, 0x10,  # unknown ptr lo (NMI still enabled!)
+                0xAD, 0x07, 0x20, 0x85, 0x11,  # unknown ptr hi (NMI still enabled!)
                 0xA0, 0x00, 0xB1, 0x10,        # LDA ($10),Y -> finish_after_any_reads!
-                0xE6, 0x00,                    # INC $00
-                0xA5, 0x00, 0xC9, 0x02, 0xD0, 0x04,
-                0xA9, 0x01, 0x85, 0x05,        # goal if $00 == 2
-                0xA9, 0x80, 0x8D, 0x00, 0x20,  # re-enable NMI (requires vblank STILL false!)
+                0xA9, 0x00, 0x8D, 0x00, 0x20,  # disable NMI
+                0xAD, 0x02, 0x20,              # clear vblank
+                0xA9, 0x80, 0x8D, 0x00, 0x20,  # re-enable NMI
                 0x40,                          # RTI
             ]),
         )
-        m_nmi_any = member_rec(
-            h=1, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+        m_nmi_any2 = member_rec(
+            h=2, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
             s=(0xFC, 0xFF), p=(0x04, 0x04),
             nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
             nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
             min_until_tick=20000,
             ram=[
-                (0x0000, 0x00, 0xFF),
                 (0x0005, 0x00, 0xFF),
                 (0x01FD, 0x04, 0x04),
                 (0x01FE, 0x09, 0xFF),
@@ -1489,10 +1487,13 @@ class LiftCheckTests(unittest.TestCase):
             ],
             default_targets=[2],
         )
-        m0_any = power_on_member(h=2, targets=[1])
-        m0_any["ram"] = [(0x0000, 0x00, 0xFF), (0x0005, 0x00, 0xFF)]
-        cert_any = pack_cert(2, goals_5, [m0_any, m_nmi_any, all_states_member()], require_dmc_silent=True)
-        self.assertAccepted(run_liftcheck(rom_nmi_any, cert_any), 2)
+        m_nmi_any1 = dict(m_nmi_any2)
+        m_nmi_any1["h"] = 1
+        m_nmi_any1["default_targets"] = [3]
+        m0_any = power_on_member(h=3, targets=[1])
+        m0_any["ram"] = [(0x0005, 0x00, 0xFF)]
+        cert_any = pack_cert(3, goals_5, [m0_any, m_nmi_any2, m_nmi_any1, all_states_member()], require_dmc_silent=True)
+        self.assertAccepted(run_liftcheck(rom_nmi_any, cert_any), 3)
 
     def test_adversarial_attacks_from_c_checker_reviews(self):
         """Attacks the proved checker with all 26 C-checker reproducers (+ 4 round-2 attacks).
