@@ -29,6 +29,17 @@ not a fact about the game.
 | Region | NTSC | The PAL and Dendy tables are not pinned by any test, and one row is known wrong ([#27](https://github.com/mikolalysenko/ratnes/issues/27)). |
 | Other power-on parameters | Every value of `PowerOn` other than `ram` | The bound must hold on every console. |
 
+**`PowerOn` does not yet hold everything consoles differ on at power-on**, so today the
+last row covers fewer consoles than it reads. Missing from it: the PPU's vertical-blank
+and sprite-overflow flags (undefined on hardware, often set; clear here) and nametable
+RAM ([#30](https://github.com/mikolalysenko/ratnes/issues/30)), and the parity of the
+first CPU cycle against the APU ([#14](https://github.com/mikolalysenko/ratnes/issues/14)).
+The first of these cannot be assumed harmless: the usual reset idiom waits twice for
+vertical blank before using the PPU, and with the flag already set the first wait ends
+at once, a frame early. Whether that changes anything the clock measures in this game
+has not been examined. The proof of R1 also fixes these values for now. Each has to
+become a parameter that R1 quantifies over, or be shown not to change the bound.
+
 ## What the theorem trusts
 
 - The bytes of the cartridge image, by hash.
