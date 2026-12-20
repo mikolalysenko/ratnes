@@ -13,6 +13,8 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | 3 | 0, 1 (none), 2 (AND) | CNROM | 16 or 32 KiB fixed | 8 KiB switchable | Header | Submapper 2 only (`UNPINNED` default off for sub 0) | No | `UNPINNED` (`bank = 0`) | [CNROM](https://www.nesdev.org/wiki/CNROM) |
 | 4 | 0 (SharpB), 1 (MMC6), 4 (Alt) | MMC3 / MMC6 | Two 8 KiB switchable + two fixed | Two 2 KiB + four 1 KiB | Dynamic (H/V) | No | Yes (PPU A12 rising edge) | `UNPINNED` (regs 0; MMC6 RAM disabled) | CLI `--board-revision` overrides iNES 1.0; [MMC3](https://www.nesdev.org/wiki/MMC3), [MMC6](https://www.nesdev.org/wiki/MMC6) |
 | 7 | 0, 1 (none), 2 (AND) | AxROM | 32 KiB switchable | 8 KiB fixed | Dynamic (1-screen) | Submapper 2 only | No | `UNPINNED` (`prg_bank = 0`, lower NT) | [AxROM](https://www.nesdev.org/wiki/AxROM) |
+| 9 | — | MMC2 (PxROM) | 8 KiB `$8000` + fixed last three 8 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Latch 0 triggers only on `$0FD8`/`$0FE8`; latch 1 on `$1FD8-$1FDF`/`$1FE8-$1FEF`; [MMC2](https://www.nesdev.org/wiki/MMC2) |
+| 10 | — | MMC4 (FxROM) | 16 KiB `$8000` + fixed last 16 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Both latches trigger on full 8-byte ranges (`$xFD8-$xFDF`/`$xFE8-$xFEF`); [MMC4](https://www.nesdev.org/wiki/MMC4) |
 | 11 | 0, 1 (none), 2 (AND) | Color Dreams / Wisdom Tree | 32 KiB switchable (bits 1..0) | 8 KiB switchable (bits 7..4) | Header | Submapper 2 only (74HC377 has none on most boards) | No | `UNPINNED` (`prg_bank = 0, chr_bank = 0`) | [Color Dreams](https://www.nesdev.org/wiki/Color_Dreams) |
 | 13 | — | CPROM | 32 KiB fixed | 4 KiB fixed bank 0 + 4 KiB switchable bank 0..3 | Header | Yes (AND) | No | `UNPINNED` (`chr_bank = 0`) | Plain iNES 1.0 gets 16 KiB CHR RAM; [CPROM](https://www.nesdev.org/wiki/CPROM) |
 | 21 | 0 (4a\|4c), 1 (VRC4a), 2 (VRC4c) | Konami VRC4 | Two 8 KiB switchable (with swap mode) + two fixed | Eight 1 KiB (9-bit split lo/hi) | Dynamic (4-way) | No | Yes (CPU cycle / scanline 114-114-113 prescaler) | `UNPINNED` (regs 0; iNES 1.0 enables WRAM) | [VRC2 and VRC4](https://www.nesdev.org/wiki/VRC2_and_VRC4), [VRC IRQ](https://www.nesdev.org/wiki/VRC_IRQ) |
@@ -41,5 +43,6 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
 
 ## Not yet supported
 
-- **PPU-fetch-watching boards** (MMC2 / mapper 9, MMC4 / mapper 10, MMC5 / mapper 5): require PPU read/fetch address notifications rather than just `ppu_addr` A12 edges.
-- **Expansion audio** (Sunsoft 5B `$C000-$FFFF`, VRC6, VRC7, Namco 163, FDS): audio mixing hooks are not yet wired between `crates/cart` and `crates/apu`.
+- **NROM-368 (mapper 0, 48 KiB PRG)**: deferred as a saved patch (`nrom368.diff`) pending the `crates/lift` owner's decision on `R1Loader.{constructed, ready, initial}`, which currently assume any mapper-0 ROM yields `Board.Nrom`.
+- **MMC5 (mapper 5)**: requires PPU fetch context (BG vs 8x16 sprite, nametable vs attribute fetch, tile coordinates) for ExRAM extended attributes, fill mode, and vertical split-screen, in addition to the post-read hook and `keeps_board` widening added for MMC2/MMC4.
+- **Expansion audio** (Sunsoft 5B `$C000-$FFFF`, VRC6, VRC7, Namco 163, FDS, MMC5 pulse/PCM): audio mixing hooks are not yet wired between `crates/cart` and `crates/apu`.
