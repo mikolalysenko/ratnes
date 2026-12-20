@@ -1,0 +1,374 @@
+-- R1 `decode`, `bus`, and `registers`:
+--   1. Granted-cycle execution (`run_with_stalls`) with RDY-stalled read cycles
+--      interleaved between granted CPU cycles, proved equal to
+--      `run_core_oracle (count_granted gs) j c rd` where `rd` is indexed by
+--      GRANTED cycles (matching `R1.antt`'s `ops (log w)`).
+--   2. Concrete single-cycle `Cpu::clock` dispatch combining
+--      `cpu_clock_refines` (granted, `rdy = true`), `cpu_clock_rdy_refines`
+--      (stalled read, `rdy = false, write = false`), and
+--      `cpu_clock_rdy_write_refines` (granted write, `rdy = false, write = true`).
+--   3. Bridge lemmas from per-cycle bus oracle (`trace_instr_bus`,
+--      `exec_instr_bus`, `exec_nmi_bus`, `exec_irq_bus`, `exec_reset_bus`) to
+--      static `Mem` (`trace_instr`, `exec_instr`, `exec_nmi`, `exec_irq`,
+--      `exec_reset`), including `jsr_pc_high_safe_non_alias` discharging
+--      `MJsr` stack-page non-aliasing under R1's `pc ∈ $8000..$FFFD` check.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/DMA
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+-- - https://www.nesdev.org/6502_cpu.txt
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, branch_cond, with_flag
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, OPlp, Op, Regs, State,
+    abs_addr, abx_addr, aby_addr, branch_page_crossed, branch_tag,
+    decode_official, exec_instr, exec_irq, exec_nmi, exec_reset,
+    hi8, is_rmw, is_store, izx_addr, izx_ptr, izy_addr, izy_base,
+    lo8, mem_write, page_crossed, pull_s, push_s, stack_addr,
+    u16_of, wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Cycles use
+    BusOp, trace_instr, trace_irq, trace_nmi, trace_reset
+from Rattle.cpu.specs.CycleStep use
+    Core, IKIrq, IKNmi, IKReset, PhExec, PhFetch, PhJammed,
+    bus_write, core_clock_official, core_pins, core_regs,
+    cpu_clock_rdy_refines, cpu_clock_rdy_refines_elim,
+    cpu_clock_rdy_write_refines, cpu_clock_rdy_write_refines_elim,
+    cpu_clock_refines, cpu_clock_refines_elim,
+    fetch_core, int_core, is_official_exec, is_official_opcode, official_pins_ok
+from Rattle.cpu.specs.Bus use
+    cycles_instr_bus, exec_instr_bus, exec_irq_bus, exec_nmi_bus, exec_reset_bus,
+    official_for_n_oracle, run_core_oracle, step_core_oracle,
+    trace_instr_bus, unfixed_addr_bus
+from Rattle.cpu.crate.proofs.BusProofs use
+    irq_oracle_cycles_ok, nmi_oracle_cycles_ok, oracle_cycles_ok, reset_oracle_cycles_ok
+from Rattle.cpu.crate.proofs.CpuRefinement use abs_cpu, cpu_quiet_latches
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Granted-cycle execution with RDY read stalls in between
+-- ---------------------------------------------------------------------------
+
+-- Number of granted (`true`) CPU cycles in a chronological schedule.
+abbrev pub count_granted : List Bool → ℕ
+count_granted [] = 0
+count_granted (false ∷ gs) = count_granted gs
+count_granted (true ∷ gs) = suc (count_granted gs)
+
+-- Step `Core` through a schedule `gs : List Bool` where `false` is a
+-- RDY-stalled read cycle (emits no granted bus op, leaves `Core` unchanged)
+-- and `true` is a granted cycle consuming `rd j` (indexed by GRANTED cycle `j`).
+abbrev pub run_with_stalls : List Bool → ℕ → Core → (ℕ → ℕ) → List BusOp × Core
+run_with_stalls [] _ c _ = ([], c)
+run_with_stalls (false ∷ gs) j c rd = run_with_stalls gs j c rd
+run_with_stalls (true ∷ gs) j c rd =
+    let s1 = step_core_oracle c (rd j) in
+    let rest = run_with_stalls gs (suc j) s1.1 rd in
+    (s1.0 ∷ rest.0, rest.1)
+
+-- Filtering out stalled read cycles yields `run_core_oracle` over the granted count.
+pub run_with_stalls_eq_run_core_oracle :
+    (gs : List Bool) (j : ℕ) (c : Core) (rd : ℕ → ℕ)
+    → run_with_stalls gs j c rd ≡ run_core_oracle (count_granted gs) j c rd
+run_with_stalls_eq_run_core_oracle [] _ _ _ = refl
+run_with_stalls_eq_run_core_oracle (false ∷ gs) j c rd =
+    run_with_stalls_eq_run_core_oracle gs j c rd
+run_with_stalls_eq_run_core_oracle (true ∷ gs) j c rd =
+    let s1 = step_core_oracle c (rd j) in
+    let ih = run_with_stalls_eq_run_core_oracle gs (suc j) s1.1 rd in
+    ap (λ r. (s1.0 ∷ r.0, r.1)) ih
+
+-- Concrete single-cycle `Cpu::clock` contract combining RDY stall (read),
+-- RDY-ignored advance (write), and normal granted cycle (`rdy = true`).
+pub cpu_clock_granted_or_stalled :
+    (clock_fn : Cpu → ℕ → Lines → Cpu)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.rdy_dropped c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_rdy_refines (abs_cpu c) (abs_cpu c') l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+          c'.reset_prev c'.nmi_prev c'.nmi_pending c'.irq_line c'.run_nmi c'.run_irq)
+    → ((c : Cpu) (d : ℕ) (l : Lines) →
+        let c' = clock_fn c d l in
+        cpu_clock_rdy_write_refines (abs_cpu c) (abs_cpu c') d l.rdy l.reset l.irq l.nmi
+          c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq)
+    → (c : Cpu) (d : ℕ) (rdy : Bool)
+    → let l : Lines = record { rdy = rdy; reset = false; irq = false; nmi = false } in
+      let c' = clock_fn c d l in
+      cpu_quiet_latches c
+      → ¬ ((abs_cpu c).phase ≡ PhJammed)
+      → ((abs_cpu c).phase ≡ PhExec → is_official_exec (abs_cpu c).mode (abs_cpu c).op ≡ true)
+      → ((abs_cpu c).phase ≡ PhFetch → is_official_opcode d ≡ true)
+      → official_pins_ok (abs_cpu c).mode (abs_cpu c).op ≡ true
+      → cond (cond rdy true (bus_write (core_pins (abs_cpu c))))
+          (abs_cpu c' ≡ core_clock_official (abs_cpu c) d)
+          (abs_cpu c' ≡ abs_cpu c)
+unfolding cpu_quiet_latches
+cpu_clock_granted_or_stalled clock_fn hc hr hw c d true hq hnj hex hoff _ =
+    let l : Lines = record { rdy = true; reset = false; irq = false; nmi = false } in
+    (cpu_clock_refines_elim (abs_cpu c) (abs_cpu (clock_fn c d l)) d true false false false
+      c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+      (clock_fn c d l).reset_prev (clock_fn c d l).rdy_dropped (clock_fn c d l).nmi_pending
+      (clock_fn c d l).irq_line (clock_fn c d l).run_nmi (clock_fn c d l).run_irq
+      (hc c d l)
+      (refl, refl, refl, refl, hq.0, hq.1, hq.2, hq.3, hq.4, hq.5, hnj, hex, hoff)).0
+cpu_clock_granted_or_stalled clock_fn _ hr hw c d false hq hnj hex hoff hpok =
+    let l : Lines = record { rdy = false; reset = false; irq = false; nmi = false } in
+    let go : (w : Bool) → bus_write (core_pins (abs_cpu c)) ≡ w
+        → cond w (abs_cpu (clock_fn c d l) ≡ core_clock_official (abs_cpu c) d)
+                 (abs_cpu (clock_fn c d l) ≡ abs_cpu c) =
+      λ w hw_eq. elim w as (λ wv.
+        bus_write (core_pins (abs_cpu c)) ≡ wv
+        → cond wv (abs_cpu (clock_fn c d l) ≡ core_clock_official (abs_cpu c) d)
+                  (abs_cpu (clock_fn c d l) ≡ abs_cpu c)) [
+        | true ↦ λ hwt.
+            cpu_clock_rdy_write_refines_elim (abs_cpu c) (abs_cpu (clock_fn c d l))
+              d false false false false
+              c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+              (hw c d l)
+              (refl, refl, refl, refl, hq.0, hq.1, hq.2, hq.3, hq.4, hq.5, hnj, hex, hoff, hwt)
+        | false ↦ λ hwf.
+            (cpu_clock_rdy_refines_elim (abs_cpu c) (abs_cpu (clock_fn c d l))
+              false false false false
+              c.reset_prev c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+              (clock_fn c d l).reset_prev (clock_fn c d l).nmi_prev (clock_fn c d l).nmi_pending
+              (clock_fn c d l).irq_line (clock_fn c d l).run_nmi (clock_fn c d l).run_irq
+              (hr c d l) (refl, refl, hpok, hwf)).0
+      ] hw_eq in
+    go (bus_write (core_pins (abs_cpu c))) refl
+
+-- Granted-cycle corollaries for all 151 official opcodes and NMI/IRQ/RESET.
+pub official_with_stalls_eq_exec_instr :
+    (gs : List Bool) (r : Regs) (rd : ℕ → ℕ) (instr : Instr)
+    → r.x < 256 → r.y < 256 → r.pc < 65536
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some instr
+    → count_granted gs ≡ cycles_instr_bus r instr rd
+    → let out = run_with_stalls gs 0 (fetch_core r) rd in
+      (out.0 ≡ trace_instr_bus r instr rd)
+      × (out.1.phase ≡ PhFetch)
+      × (core_regs out.1 ≡ exec_instr_bus r instr rd)
+      × official_for_n_oracle (count_granted gs) 0 (fetch_core r) rd
+official_with_stalls_eq_exec_instr gs r rd instr hx hy hpc hrd hdec hlen =
+    let heq = run_with_stalls_eq_run_core_oracle gs 0 (fetch_core r) rd in
+    let hc = oracle_cycles_ok r rd instr hx hy hpc hrd hdec in
+    let hcore = heq ∙ ap (λ n. run_core_oracle n 0 (fetch_core r) rd) hlen in
+    (ap (λ p. p.0) hcore ∙ hc.0,
+     ap (λ p. p.1.phase) hcore ∙ hc.1,
+     ap (λ p. core_regs p.1) hcore ∙ hc.2,
+     subst (λ n. official_for_n_oracle n 0 (fetch_core r) rd) (sym hlen) hc.3)
+
+pub nmi_with_stalls_eq_exec_nmi :
+    (gs : List Bool) (r : Regs) (rd : ℕ → ℕ)
+    → r.s < 256 → r.p < 256 → r.pc < 65536
+    → count_granted gs ≡ 7
+    → let out = run_with_stalls gs 0 (int_core IKNmi true r) rd in
+      (out.0 ≡ trace_nmi r) × (out.1.phase ≡ PhFetch) × (core_regs out.1 ≡ exec_nmi_bus r rd)
+nmi_with_stalls_eq_exec_nmi gs r rd hs hp hpc hlen =
+    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKNmi true r) rd
+                ∙ ap (λ n. run_core_oracle n 0 (int_core IKNmi true r) rd) hlen in
+    let hc = nmi_oracle_cycles_ok r rd hs hp hpc in
+    (ap (λ p. p.0) hcore ∙ hc.0, ap (λ p. p.1.phase) hcore ∙ hc.1, ap (λ p. core_regs p.1) hcore ∙ hc.2)
+
+pub irq_with_stalls_eq_exec_irq :
+    (gs : List Bool) (r : Regs) (rd : ℕ → ℕ)
+    → r.s < 256 → r.p < 256 → r.pc < 65536
+    → count_granted gs ≡ 7
+    → let out = run_with_stalls gs 0 (int_core IKIrq false r) rd in
+      (out.0 ≡ trace_irq r) × (out.1.phase ≡ PhFetch) × (core_regs out.1 ≡ exec_irq_bus r rd)
+irq_with_stalls_eq_exec_irq gs r rd hs hp hpc hlen =
+    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKIrq false r) rd
+                ∙ ap (λ n. run_core_oracle n 0 (int_core IKIrq false r) rd) hlen in
+    let hc = irq_oracle_cycles_ok r rd hs hp hpc in
+    (ap (λ p. p.0) hcore ∙ hc.0, ap (λ p. p.1.phase) hcore ∙ hc.1, ap (λ p. core_regs p.1) hcore ∙ hc.2)
+
+pub reset_with_stalls_eq_exec_reset :
+    (gs : List Bool) (r : Regs) (rd : ℕ → ℕ)
+    → r.s < 256 → r.p < 256 → r.pc < 65536
+    → count_granted gs ≡ 7
+    → let out = run_with_stalls gs 0 (int_core IKReset false r) rd in
+      (out.0 ≡ trace_reset r) × (out.1.phase ≡ PhFetch) × (core_regs out.1 ≡ exec_reset_bus r rd)
+reset_with_stalls_eq_exec_reset gs r rd hs hp hpc hlen =
+    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKReset false r) rd
+                ∙ ap (λ n. run_core_oracle n 0 (int_core IKReset false r) rd) hlen in
+    let hc = reset_oracle_cycles_ok r rd hs hp hpc in
+    (ap (λ p. p.0) hcore ∙ hc.0, ap (λ p. p.1.phase) hcore ∙ hc.1, ap (λ p. core_regs p.1) hcore ∙ hc.2)
+
+-- ---------------------------------------------------------------------------
+-- Part 2: Bridge from per-cycle bus oracle to static `Mem` (R1 `registers`/`bus`)
+-- ---------------------------------------------------------------------------
+
+-- Under R1's safety check `pc ∈ $8000..$FFFD`, `pc + 2 ∈ $8002..$FFFF`, so
+-- `JSR`'s cycle-6 high-byte fetch never aliases the stack page `$0100..$01FF`.
+pub jsr_pc_high_safe_non_alias : (pc s : ℕ)
+    → 32768 ≤ pc → pc ≤ 65533
+    → (wrap16_add pc 2 ≡ stack_addr s → ⊥)
+      × (wrap16_add pc 2 ≡ stack_addr (push_s s) → ⊥)
+jsr_pc_high_safe_non_alias pc s hlo hhi =
+    (λ h. omega, λ h. omega)
+
+-- Stack-page writes never alias the vector addresses `$FFFA..$FFFF`.
+pub mem_write_stack_ne_vec : (m : Mem) (s val vec : ℕ)
+    → 65530 ≤ vec
+    → mem_write m (stack_addr s) val vec ≡ m vec
+mem_write_stack_ne_vec m s val vec hvec =
+    let hne : eqb vec (stack_addr s) ≡ false = grind_qf hvec in
+    ap (λ b. cond b (val % 256) (m vec)) hne
+
+-- NMI / IRQ / RESET vector-read bridges (`rd 5..6` agree with `m` at vector).
+pub exec_nmi_bus_eq_exec_nmi : (r : Regs) (m : Mem) (rd : ℕ → ℕ)
+    → rd 5 ≡ m 65530 → rd 6 ≡ m 65531
+    → exec_nmi_bus r rd ≡ (exec_nmi (record { regs = r; mem = m })).regs
+exec_nmi_bus_eq_exec_nmi r m rd h5 h6 =
+    let ret = r.pc in
+    let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    let m1 = mem_write m (stack_addr r.s) (hi8 ret) in
+    let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 ret) in
+    let m3 = mem_write m2 (stack_addr (push_s (push_s r.s))) p_push in
+    let hlo : m3 65530 ≡ m 65530 =
+      mem_write_stack_ne_vec m2 (push_s (push_s r.s)) p_push 65530 omega
+      ∙ mem_write_stack_ne_vec m1 (push_s r.s) (lo8 ret) 65530 omega
+      ∙ mem_write_stack_ne_vec m r.s (hi8 ret) 65530 omega in
+    let hhi : m3 65531 ≡ m 65531 =
+      mem_write_stack_ne_vec m2 (push_s (push_s r.s)) p_push 65531 omega
+      ∙ mem_write_stack_ne_vec m1 (push_s r.s) (lo8 ret) 65531 omega
+      ∙ mem_write_stack_ne_vec m r.s (hi8 ret) 65531 omega in
+    grind_qf (h5, h6, hlo, hhi)
+
+pub exec_irq_bus_eq_exec_irq : (r : Regs) (m : Mem) (rd : ℕ → ℕ)
+    → rd 5 ≡ m 65534 → rd 6 ≡ m 65535
+    → exec_irq_bus r rd ≡ (exec_irq (record { regs = r; mem = m })).regs
+exec_irq_bus_eq_exec_irq r m rd h5 h6 =
+    let ret = r.pc in
+    let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    let m1 = mem_write m (stack_addr r.s) (hi8 ret) in
+    let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 ret) in
+    let m3 = mem_write m2 (stack_addr (push_s (push_s r.s))) p_push in
+    let hlo : m3 65534 ≡ m 65534 =
+      mem_write_stack_ne_vec m2 (push_s (push_s r.s)) p_push 65534 omega
+      ∙ mem_write_stack_ne_vec m1 (push_s r.s) (lo8 ret) 65534 omega
+      ∙ mem_write_stack_ne_vec m r.s (hi8 ret) 65534 omega in
+    let hhi : m3 65535 ≡ m 65535 =
+      mem_write_stack_ne_vec m2 (push_s (push_s r.s)) p_push 65535 omega
+      ∙ mem_write_stack_ne_vec m1 (push_s r.s) (lo8 ret) 65535 omega
+      ∙ mem_write_stack_ne_vec m r.s (hi8 ret) 65535 omega in
+    grind_qf (h5, h6, hlo, hhi)
+
+pub exec_reset_bus_eq_exec_reset : (r : Regs) (m : Mem) (rd : ℕ → ℕ)
+    → rd 5 ≡ m 65532 → rd 6 ≡ m 65533
+    → exec_reset_bus r rd ≡ (exec_reset (record { regs = r; mem = m })).regs
+exec_reset_bus_eq_exec_reset r m rd h5 h6 =
+    grind_qf (h5, h6)
+
+-- Oracle-to-`Mem` read agreement predicate for an instruction:
+-- every read cycle in `trace_instr_bus` returns the byte stored at that
+-- address in static `m` (for `MJsr`, `rd 5` equals `m pc2`, which equals
+-- post-push `m2 pc2` when `pc2` does not alias the stack page).
+abbrev pub oracle_agrees_with_mem : Regs → Instr → Mem → (ℕ → ℕ) → Type 0
+oracle_agrees_with_mem r instr m rd =
+    let pc1 = wrap16_add r.pc 1 in
+    let pc2 = wrap16_add r.pc 2 in
+    let b1 = m pc1 in
+    let b2 = m pc2 in
+    elim instr.mode [
+      | MImp ↦ true ≡ true
+      | MAcc ↦ true ≡ true
+      | MImm ↦ rd 1 ≡ b1
+      | MZp ↦ (rd 1 ≡ b1) × (rd 2 ≡ m (zp_addr b1))
+      | MZpx ↦ (rd 1 ≡ b1) × (rd 3 ≡ m (zpx_addr b1 r.x))
+      | MZpy ↦ (rd 1 ≡ b1) × (rd 3 ≡ m (zpy_addr b1 r.y))
+      | MAbs ↦ (rd 1 ≡ b1) × (rd 2 ≡ b2) × (rd 3 ≡ m (abs_addr b1 b2))
+      | MAbx ↦
+          let base = abs_addr b1 b2 in
+          let eff = abx_addr b1 b2 r.x in
+          let need = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed base r.x)) in
+          (rd 1 ≡ b1) × (rd 2 ≡ b2) × (rd (cond need 4 3) ≡ m eff)
+      | MAby ↦
+          let base = abs_addr b1 b2 in
+          let eff = aby_addr b1 b2 r.y in
+          let need = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed base r.y)) in
+          (rd 1 ≡ b1) × (rd 2 ≡ b2) × (rd (cond need 4 3) ≡ m eff)
+      | MIzx ↦ (rd 1 ≡ b1) × (rd 3 ≡ m (izx_ptr b1 r.x)) × (rd 4 ≡ m ((izx_ptr b1 r.x + 1) % 256))
+               × (rd 5 ≡ m (izx_addr m b1 r.x))
+      | MIzy ↦
+          let base = izy_base m b1 in
+          let eff = izy_addr m b1 r.y in
+          let need = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed base r.y)) in
+          (rd 1 ≡ b1) × (rd 2 ≡ m (b1 % 256)) × (rd 3 ≡ m ((b1 + 1) % 256))
+            × (rd (cond need 5 4) ≡ m eff)
+      | MRel ↦ rd 1 ≡ b1
+      | MJmpAbs ↦ (rd 1 ≡ b1) × (rd 2 ≡ b2)
+      | MJmpInd ↦ (rd 1 ≡ b1) × (rd 2 ≡ b2)
+                  × (rd 3 ≡ m (u16_of b1 b2)) × (rd 4 ≡ m (u16_of ((b1 + 1) % 256) b2))
+      | MJsr ↦ (rd 1 ≡ b1)
+               × (rd 5 ≡ m pc2)
+               × (pc2 ≡ stack_addr r.s → ⊥)
+               × (pc2 ≡ stack_addr (push_s r.s) → ⊥)
+      | MRts ↦ (rd 3 ≡ m (stack_addr (pull_s r.s))) × (rd 4 ≡ m (stack_addr (pull_s (pull_s r.s))))
+      | MRti ↦ (rd 3 ≡ m (stack_addr (pull_s r.s)))
+               × (rd 4 ≡ m (stack_addr (pull_s (pull_s r.s))))
+               × (rd 5 ≡ m (stack_addr (pull_s (pull_s (pull_s r.s)))))
+      | MPush ↦ true ≡ true
+      | MPull ↦ rd 3 ≡ m (stack_addr (pull_s r.s))
+      | MBrk ↦ (rd 5 ≡ m 65534) × (rd 6 ≡ m 65535)
+    ]
+
+-- Bridge theorem: when `rd` agrees with static `m` on the instruction's reads,
+-- `exec_instr_bus` computes the exact same registers as Layer 2's `exec_instr`.
+-- Note: for `MJsr`, the two non-aliasing premises hold automatically under
+-- R1's safety check `32768 ≤ r.pc ≤ 65533` via `jsr_pc_high_safe_non_alias`.
+-- Counterexample when `oracle_agrees_with_mem` fails: reading `$4016` twice
+-- or RMW on `$4016` yields reads that no static `Mem` can reproduce.
+pub exec_instr_bus_eq_exec_instr_mem :
+    (r : Regs) (instr : Instr) (m : Mem) (rd : ℕ → ℕ)
+    → oracle_agrees_with_mem r instr m rd
+    → exec_instr_bus r instr rd ≡ (exec_instr (record { regs = r; mem = m }) instr).regs
+exec_instr_bus_eq_exec_instr_mem r (record { op = _; mode = MImp }) _ _ _ = refl
+exec_instr_bus_eq_exec_instr_mem r (record { op = _; mode = MAcc }) _ _ _ = refl
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MImm }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MZp }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MZpx }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MZpy }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MAbs }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MAbx }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MAby }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MIzx }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MIzy }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MRel }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MJmpAbs }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MJmpInd }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MJsr }) m rd h =
+    let pc2 = wrap16_add r.pc 2 in
+    let hna1 : eqb pc2 (stack_addr r.s) ≡ false = grind_qf only h.2 in
+    let hna2 : eqb pc2 (stack_addr (push_s r.s)) ≡ false = grind_qf only h.3 in
+    grind_qf only (h.0, h.1, hna1, hna2)
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MRts }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MRti }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MPush }) _ _ _ = refl
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MPull }) m rd h = grind_qf only h
+exec_instr_bus_eq_exec_instr_mem r (record { op = op; mode = MBrk }) m rd h =
+    let pc2 = wrap16_add r.pc 2 in
+    let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B true in
+    let m1 = mem_write m (stack_addr r.s) (hi8 pc2) in
+    let m2 = mem_write m1 (stack_addr (push_s r.s)) (lo8 pc2) in
+    let m3 = mem_write m2 (stack_addr (push_s (push_s r.s))) p_push in
+    let hlo : m3 65534 ≡ m 65534 =
+      mem_write_stack_ne_vec m2 (push_s (push_s r.s)) p_push 65534 omega
+      ∙ mem_write_stack_ne_vec m1 (push_s r.s) (lo8 pc2) 65534 omega
+      ∙ mem_write_stack_ne_vec m r.s (hi8 pc2) 65534 omega in
+    let hhi : m3 65535 ≡ m 65535 =
+      mem_write_stack_ne_vec m2 (push_s (push_s r.s)) p_push 65535 omega
+      ∙ mem_write_stack_ne_vec m1 (push_s r.s) (lo8 pc2) 65535 omega
+      ∙ mem_write_stack_ne_vec m r.s (hi8 pc2) 65535 omega in
+    grind_qf only (h.0, h.1, hlo, hhi)

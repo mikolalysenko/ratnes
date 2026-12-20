@@ -174,7 +174,7 @@ Outside the emulator, `tools/compare/subframe/` contains:
 
 - `bk2.py`: parses BizHawk `.bk2`/`.bk2.zip` files, decompresses `Core.bin` via Python's
   `zstandard` (or `zstd` CLI) to extract the 2 KiB RAM, converts movies into a compact binary
-  `RNSF` format (`bk2.py convert`), formats pipe commands, and patches `ratnes` `RNST` v6
+  `RNSF` format (`bk2.py convert`), formats pipe commands, and patches `ratnes` `RNST`
   savestates with `Core.bin`'s RAM (plus optional diagnostic PPU dot / APU parity offsets).
 - `replay.py`: drives `ratnes pipe` from `.rnsf`/`.bk2` with a hard frame budget (default
   `vblankCount + 1200` / `18,500`), an automatic desync detector (stops after `N` consecutive

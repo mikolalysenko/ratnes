@@ -11,10 +11,12 @@
 -- - https://www.nesdev.org/6502_cpu.txt
 -- - https://www.nesdev.org/wiki/CPU_interrupts
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
 from std.Path use ◌≡◌
 from Rattle.cpu.specs.Ops use FLAG_B, FLAG_I, FLAG_U, branch_cond, norm_p, set_nz_p, with_flag
 from Rattle.cpu.specs.Instructions use
@@ -114,7 +116,7 @@ no_fetch_in_tail_oracle (suc n) k c rd =
 abbrev pub unfixed_addr_bus : ℕ → ℕ → ℕ
 unfixed_addr_bus base idx = u16_of ((lo8 base + idx) % 256) (hi8 base)
 
-abbrev access_tail_bus : Regs → Op → ℕ → ℕ → (ℕ → ℕ) → List BusOp
+abbrev pub access_tail_bus : Regs → Op → ℕ → ℕ → (ℕ → ℕ) → List BusOp
 access_tail_bus r op eff k rd =
     cond (is_store op)
         (Write eff (store_byte r op) ∷ [])
@@ -288,6 +290,25 @@ exec_nmi_bus r rd =
       pc = u16_of (rd 5) (rd 6);
     }
 
+-- 7-cycle IRQ result over a bus read oracle (`rd 5` = $FFFE, `rd 6` = $FFFF).
+abbrev pub exec_irq_bus : Regs → (ℕ → ℕ) → Regs
+exec_irq_bus r rd =
+    record r {
+      s = push_s (push_s (push_s r.s));
+      p = with_flag r.p FLAG_I true;
+      pc = u16_of (rd 5) (rd 6);
+    }
+
+-- 7-cycle RESET result over a bus read oracle (`rd 5` = $FFFC, `rd 6` = $FFFD).
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+abbrev pub exec_reset_bus : Regs → (ℕ → ℕ) → Regs
+exec_reset_bus r rd =
+    record r {
+      s = push_s (push_s (push_s r.s));
+      p = with_flag r.p FLAG_I true;
+      pc = u16_of (rd 5) (rd 6);
+    }
+
 -- End-to-end bus-oracle instruction refinement record (no `official_for_n`
 -- premise and no `MJsr` non-aliasing premise).
 pub record BusInstrOk {S B : Type 0} (abs : S → Core) (quiet : S → Type 0)
@@ -307,3 +328,29 @@ pub record BusInstrOk {S B : Type 0} (abs : S → Core) (quiet : S → Type 0)
   pub quiet_ok :
     let rd = oracle_of_impl bm pins clock s b in
     quiet (run_impl_bus bm pins clock (cycles_instr_bus r instr rd) s b).1.0
+
+-- ---------------------------------------------------------------------------
+-- R1 `interim`: non-final writes before an instruction or interrupt retires
+-- ---------------------------------------------------------------------------
+
+-- The 6502 hardware stack page ($0100..$01FF).
+abbrev pub is_stack_addr : ℕ → Type 0
+is_stack_addr a = (256 ≤ a) × (a < 256)
+
+-- Every write EXCEPT the last cycle's in `ops` is either:
+--   1. to the stack page ($0100..$01FF), or
+--   2. a read-modify-write dummy write-back of the exact byte (`rd (k - 1)`)
+--      that the immediately preceding cycle read from the same address.
+abbrev pub nonfinal_writes_transient : Option (ℕ × ℕ) → ℕ → (ℕ → ℕ) → List BusOp → Type 0
+nonfinal_writes_transient _ _ _ [] = true ≡ true
+nonfinal_writes_transient prev k rd (op ∷ rest) =
+    elim rest [
+      | [] ↦ true ≡ true
+      | _ ∷ _ ↦
+          elim op [
+            | Read a ↦ nonfinal_writes_transient (some (a, rd k)) (suc k) rd rest
+            | Write a d ↦
+                (is_stack_addr a ⊎ (prev ≡ some (a, d)))
+                × nonfinal_writes_transient none (suc k) rd rest
+          ]
+    ]
