@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use cart::CartError;
 use exact::{Query, Verdict};
+use exact::rules::{CmpOp, Cond};
 use movie::{ExpansionDevice, Frame, Movie, PortDevice};
 use nes::{Input, Nes, Output};
 use search::table::SeenTable;
@@ -114,6 +115,13 @@ fn replayable(m: &Movie, count: usize, whole: bool) -> bool {
         return true;
     }
     let h = &m.header;
+    // Match moviecmd's replay rule. Unknown extensions can change the
+    // meaning of inputs and would make the written witness unreadable.
+    for extra in &h.extras {
+        if extra.key.as_str() != "binary" || extra.value.as_str() != "0" {
+            return false;
+        }
+    }
     if h.savestate.is_some() || h.fourscore || h.microphone || h.fds
         || h.expansion != ExpansionDevice::None
         || !standard(h.ports[0]) || !standard(h.ports[1]) {
@@ -141,16 +149,11 @@ fn replayable(m: &Movie, count: usize, whole: bool) -> bool {
 
 fn build_start_state(
     image: &[u8],
+    rom: cart::Rom,
     start_movie: &Movie,
     start_frames: usize,
 ) -> Result<(Nes, Output), ()> {
-    let rom = match cart::parse(image) {
-        Ok(r) => r,
-        Err(_) => {
-            crate::say("ratnes: not a ROM image that ratnes can read\n");
-            return Err(());
-        }
-    };
+    let region = rom.header.region;
     let po = crate::run::to_nes_power_on(start_movie.header.power_on);
     let mut nes = match Nes::power_on(rom, po) {
         Ok(n) => n,
@@ -169,10 +172,11 @@ fn build_start_state(
         };
         // run.rt applies a power command before the frame that carries it.
         if fr.power {
-            let r2 = match cart::parse(image) {
+            let mut r2 = match cart::parse(image) {
                 Ok(r) => r,
                 Err(_) => return Err(()),
             };
+            r2.header.region = region;
             nes = match Nes::power_on(r2, po) {
                 Ok(n) => n,
                 Err(_) => return Err(()),
@@ -353,8 +357,10 @@ fn write_solution_movie(
 ) -> bool {
     let mut m = Movie::new();
     m.header = start_movie.header.clone();
+    m.header.region = crate::run::to_movie_region(nes.region);
     if start_frames == 0 {
         m.header.savestate = None;
+        m.header.extras.clear();
         m.header.fourscore = false;
         m.header.microphone = false;
         m.header.fds = false;
@@ -405,6 +411,26 @@ fn write_solution_movie(
     true
 }
 
+fn print_rules(flag: &str, rules: &[Cond]) {
+    for rule in rules {
+        let op = match rule.op {
+            CmpOp::Eq => "eq",
+            CmpOp::Ne => "ne",
+            CmpOp::Ge => "ge",
+            CmpOp::Le => "le",
+        };
+        let mut addrs = String::new();
+        for addr in &rule.addrs {
+            if !addrs.is_empty() {
+                addrs.push('+');
+            }
+            addrs.push_str(&format!("{:04X}", *addr));
+        }
+        let value = format_score(rule.value, rule.addrs.len());
+        crate::print(&format!(" {} {}:{}:{}", flag, op, addrs, value));
+    }
+}
+
 fn print_claim(found: bool, depth: u64, opts: &Options) {
     if opts.beam.is_some() {
         if found {
@@ -430,10 +456,17 @@ fn print_claim(found: bool, depth: u64, opts: &Options) {
         };
         crate::print(&scope);
         crate::print(
-            "A prefix is discarded as soon as any avoid rule holds, including at the start.\n\
-             The checked search assumes faithful frame transitions and equal futures for equal keys\n\
-             in ratnes's model (docs/semantics-search.md). Only controller 1 changes, once per frame.\n",
+            "The checker replays every recorded edge. Controller 1 holds one move for a whole frame.\n\
+             Controller 2 is released and Reset is off. Test RAM only at the root and each frame end,\n\
+             including the goal. Any avoid match at those boundaries disqualifies the path.\n\
+             The proof checks the first vblank change and shows that prior output\n\
+             cannot affect the next core state or vblank timing. The bound assumes every CPU step\n\
+             agrees with the same CPU clock function on its data and lines (docs/semantics-search.md).\n\
+             Rules:",
         );
+        print_rules("--goal", &opts.goals);
+        print_rules("--avoid", &opts.avoids);
+        crate::print("\n");
     } else {
         let scope = if found {
             format!(
@@ -456,11 +489,19 @@ fn print_claim(found: bool, depth: u64, opts: &Options) {
     }
 }
 
-fn print_not_found(depth: u64, opts: &Options) -> ExitCode {
+fn print_not_found(depth: u64, opts: &Options, avoided: bool) -> ExitCode {
     if opts.beam.is_some() {
         crate::print(&format!("not found within depth {}\n", depth));
+    } else if opts.hold > 1 {
+        crate::print(&format!("none within depth {} (hold {}, unproved)\n", depth, opts.hold));
     } else {
         crate::print(&format!("none within depth {}\n", depth));
+    }
+    if avoided {
+        crate::print("Root avoided. Every path fails at the starting boundary, including the empty path.\nRules:");
+        print_rules("--avoid", &opts.avoids);
+        crate::print("\n");
+        return ExitCode::from(1);
     }
     print_claim(false, depth, opts);
     ExitCode::from(1)
@@ -524,7 +565,7 @@ pub fn command(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let rom = match cart::parse(&image) {
+    let mut rom = match cart::parse(&image) {
         Ok(r) => r,
         Err(_) => {
             crate::say("ratnes: not a ROM image that ratnes can read\n");
@@ -535,6 +576,14 @@ pub fn command(args: &[String]) -> ExitCode {
         Ok(m) => m,
         Err(()) => return ExitCode::FAILURE,
     };
+    let cli = match crate::run::parse_region_arg(opts.region.as_deref()) {
+        Ok(r) => r,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    rom.header.region = match crate::run::resolve_region(cli, Some(start_movie.header.region), &image, &rom) {
+        Ok(r) => r,
+        Err(()) => return ExitCode::FAILURE,
+    };
     let start_frames = match opts.start_frames {
         Some(n) => n as usize,
         None => start_movie.frames.len(),
@@ -543,7 +592,7 @@ pub fn command(args: &[String]) -> ExitCode {
         crate::say("ratnes: search: unsupported input or initial state in movie prefix; no verdict\n");
         return ExitCode::from(3);
     }
-    let (mut nes, mut out) = match build_start_state(&image, &start_movie, start_frames) {
+    let (mut nes, mut out) = match build_start_state(&image, rom, &start_movie, start_frames) {
         Ok(pair) => pair,
         Err(()) => return ExitCode::FAILURE,
     };
@@ -557,7 +606,7 @@ pub fn command(args: &[String]) -> ExitCode {
         return run_exact(&nes, &image, &start_movie, start_frames, &opts);
     }
     if is_avoided(&nes.ram, &opts.avoids) {
-        return print_not_found(0, &opts);
+        return print_not_found(opts.max_depth.unwrap_or(0), &opts, true);
     }
     if is_goal(&nes.ram, &opts.goals) {
         return finish_found(0, 0, &[], &image, &nes, &start_movie, start_frames, &opts);
@@ -592,7 +641,7 @@ fn run_exact(
         Verdict::Found(path) => finish_found(
             path.len() as u64, 1, &path, image, nes, start_movie, start_frames, opts,
         ),
-        Verdict::Exhausted => print_not_found(q.depth, opts),
+        Verdict::Exhausted => print_not_found(q.depth, opts, is_avoided(&nes.ram, &opts.avoids)),
         Verdict::StateLimit(d) => {
             crate::print(&format!("stopped at depth {}: layer exceeds {} states\n", d, q.max_states));
             ExitCode::from(2)
@@ -608,6 +657,40 @@ fn run_exact(
     }
 }
 
+// The host modes use snapshots, a predecessor tree and possibly pruning.
+// Recheck the chosen path without any of those, including a partial hold.
+fn replay_held(mut n: Nes, opts: &Options, path: &[u8], last: u64) -> bool {
+    if path.is_empty() || last == 0 || last > opts.hold || is_avoided(&n.ram, &opts.avoids)
+        || is_goal(&n.ram, &opts.goals) {
+        return false;
+    }
+    let mut out = Output::new();
+    let mut j = 0;
+    while j < path.len() {
+        let mut allowed = false;
+        for mv in &opts.moves {
+            if mv.bits == path[j] {
+                allowed = true;
+            }
+        }
+        if !allowed {
+            return false;
+        }
+        let input = Input { pads: [path[j], 0], reset: false };
+        j += 1;
+        let mut left = if j == path.len() { last } else { opts.hold };
+        while left > 0 {
+            n.run_frame(input, &mut out);
+            left -= 1;
+            if is_avoided(&n.ram, &opts.avoids)
+                || is_goal(&n.ram, &opts.goals) != (j == path.len() && left == 0) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn run_bfs(
     nes: &mut Nes,
     out: &mut Output,
@@ -617,6 +700,7 @@ fn run_bfs(
     opts: &Options,
 ) -> ExitCode {
     let max_depth = opts.max_depth.unwrap_or(0);
+    let root = nes.clone();
     let mut save_buf: Vec<u8> = Vec::new();
     let mut key_buf: Vec<u8> = Vec::new();
     nes.save(&mut save_buf);
@@ -648,6 +732,10 @@ fn run_bfs(
         print_layer_stats(depth, &stats, opts);
         if let Some(goal_node) = stats.found_node {
             let path_moves = tree.path(goal_node);
+            if path_moves.len() as u64 != depth || !replay_held(root, opts, &path_moves, stats.found_hold) {
+                crate::say("ratnes: search: winning path failed replay, no verdict\n");
+                return ExitCode::from(3);
+            }
             return finish_found(
                 depth, stats.found_hold, &path_moves, image, nes, start_movie, start_frames, opts,
             );
@@ -659,5 +747,5 @@ fn run_bfs(
         depth += 1;
     }
 
-    print_not_found(max_depth, opts)
+    print_not_found(max_depth, opts, false)
 }
