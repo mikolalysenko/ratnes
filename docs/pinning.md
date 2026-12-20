@@ -205,7 +205,7 @@ PAL clock/PPU settings, and CPU interrupt-polling/hijacking/RDY behaviour (issue
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh dot parity `(dot & 1) == 0` | even | odd: pass `test_ppu_regions.py` | — | **not pinned** |
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh excludes dot 0 (`dot >= 1`) | `dot >= 1` | `dot >= 0`: fail `test_ppu_regions.py` | — | **not pinned on HW** |
 | PAL/Dendy | `crates/ppu/src/registers.rt` | `$2002` VBL/NMI suppression width (`dot == 2 \|\| 3`) | 3 dots | `dot == 2` only: fail `test_ppu_regions.py` (2) | — | **not pinned on HW** |
-| PPU | `crates/ppu/src/timing.rt` | `warming_up = false` placement | `finish_frame` | pre-render dot 1 (before rendering check): pass all tested HW & synth | — | **not pinned** |
+| PPU | `crates/ppu/src/lib.rt` | `warming_up = false` placement | pre-render dot 1 (moved from `finish_frame`) | `finish_frame` vs pre-render dot 1: pass all tested HW ROMs (synth `tests/test_warmup.py` pins pre-render dot 1) | — | **not pinned on HW** |
 | CPU (#17) | `crates/cpu/src/modes.rt` | RTI restores `P` before polling on cycle 6 | enabled | delayed after `poll`: fail (`cpu_interrupts`, `1-cli_latency` `fail 0A`) | — | **pinned** |
 | CPU (#17) | `crates/cpu/src/modes.rt` | PLP polls before restoring `P` (1-instr delay) | enabled | polled after `P`: fail (`cpu_interrupts`, `1-cli_latency` `fail 07`) | — | **pinned** |
 | CPU (#17) | `crates/cpu/src/modes.rt` | Branch step 2 does not poll | enabled | `poll` added on step 2: fail (`5-branch_delays_irq` `fail 01`) | — | **pinned** |
@@ -276,7 +276,7 @@ between dot 2 and dot 3:
 | PPU | `crates/ppu/src/lib.rt` | `copy_horizontal` visible `257` | `256`: fail (2 HW); `258`: pass HW/pics; `259`: fail (AC `$2007 Stress Test`) | **pinned to range** (`257..=258`) |
 | PPU | `crates/ppu/src/lib.rt` | `copy_horizontal` pre-render `257` | `256`/off: fail (AC `Sprites On Scanline 0`); `258`, `259`, `270`: pass AC/pics | **pinned one way** (≥ 257) |
 | PPU | `crates/ppu/src/lib.rt` | `copy_vertical` `280..=304` | off: fail (`01.basics`, `09.timing_basics`, AC); `282..=302`, `285..=300`, `295..=304`, `280..=290`: pass HW/pics | **not pinned on HW** (synth `test_pin_ppu.py`) |
-| PPU | `crates/ppu/src/timing.rt` | `warming_up = false` at `finish_frame` | pre-render dot 1: pass AC, full `ppu_vbl_nmi`, `vbl_nmi_timing`, `blargg_ppu_tests_2005.09.15b`, `sprite_hit_tests`, `sprite_overflow_tests`, `oam_read`, `oam_stress`, `ppu_open_bus`, `ppu_read_buffer`, `nmi_sync`, `scanline`, `scanline-a1` | **not pinned** |
+| PPU | `crates/ppu/src/lib.rt` | `warming_up = false` at pre-render dot 1 (moved from `timing.rt::finish_frame`) | `finish_frame` vs pre-render dot 1: pass AC, full `ppu_vbl_nmi`, `vbl_nmi_timing`, `blargg_ppu_tests_2005.09.15b`, `sprite_hit_tests`, `sprite_overflow_tests`, `oam_read`, `oam_stress`, `ppu_open_bus`, `ppu_read_buffer`, `nmi_sync`, `scanline`, `scanline-a1` (synth `tests/test_warmup.py` pins exact dot 1 on NTSC/PAL/Dendy) | **not pinned on HW** |
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh bounds (`265..=310`, `dot >= 1`, incl. `340`) | `266`, `309`, `339`, `dot >= 0` all fail `test_ppu_regions.py`; parity passes `test_ppu_regions.py` | **not pinned on HW** |
 | Cart | `crates/cart/src/board/mmc1.rt` | `control = 0x0C` | `0x08` and `0x00` both fail `test_cart.py` (`mmc1_consecutive_write_and_bit7_reset`, `mmc1_shift_register_modes_mirroring_and_ram`) | **not pinned on HW** |
 | APU | `crates/apu/src/frame.rt` | NTSC `14913` | `14912` / `14914`: both fail 5 HW (`5-len_timing`, `05,06,10,11`) + synth | **pinned** |
@@ -309,7 +309,7 @@ Kept `UNPINNED` (with updated evidence and synthetic test citations where NESdev
   - `crates/nes/src/dma.rt` (`start_dmc_load` upper bounds, abort activating pending OAM): a test ROM timing a 1-cycle implicit DMC abort that lands on the same PUT cycle as a pending `$4014` OAM DMA write, and verifying exact load DMA halt cycle parity on hardware.
   - `crates/ppu/src/lib.rt` (`V_COPY_DELAY_DOTS = 4`, `copy_horizontal = 258`, `copy_vertical` `280..=304`): a hardware ROM reading/observing `v` on the exact boundary dots (`257`/`258`, `279`/`280`, `304`/`305`, and 4 dots after `$2006` write 2).
   - `crates/ppu/src/lib.rt:399`, `crates/ppu/src/registers.rt:148,211,238`, `crates/ppu/src/timing.rt:36,61,63,77,79`: PAL 2C07 and Dendy UA6538 hardware PPU test ROMs covering forced OAM refresh parity/dot-340 edge, `$2004` reads/writes on lines `265..=310`, `$2002` VBL/NMI suppression window width, and frame geometry.
-  - `crates/ppu/src/timing.rt:226` (`warming_up = false`): a hardware test ROM writing `$2000`/`$2001`/`$2005`/`$2006` during scanline 261 of frame 0 right after power-on/reset.
+  - `crates/ppu/src/lib.rt` (`warming_up = false` in `tick_pre_render` dot 1; moved from `timing.rt::finish_frame` in lane `warmup`): a hardware test ROM writing `$2000`/`$2001`/`$2005`/`$2006` at pre-render dot 0 vs dot 1 of frame 0 right after power-on/reset (currently pinned only by synthetic `tests/test_warmup.py`; `AccuracyCoin`'s `TEST_PPUResetFlag` only tests an early write right after reset, not the pre-render edge).
 
 ## Round 3 findings (PAL 2A07 DMA, new boards, PAL steps `33253`/`33254`/`41566`, Dendy)
 
