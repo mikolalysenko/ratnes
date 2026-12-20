@@ -8,7 +8,7 @@ BAZEL ?= bazel
 all: check
 
 check:
-	$(BAZEL) build //:ratnes //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck //tools/statecheck
+	$(BAZEL) build //:ratnes //crates/lift //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck //tools/statecheck
 
 libs := $(RATTLE)/library
 library := core=$(libs)/core/src/lib.rt \
@@ -29,7 +29,8 @@ crates := cart=crates/cart/src/lib.rt,core,std \
           apu=crates/apu/src/lib.rt,core,std \
           nes=crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu \
           movie=crates/movie/src/lib.rt,core,std \
-          search=crates/search/src/lib.rt,core,std
+          search=crates/search/src/lib.rt,core,std \
+          lift=crates/lift/src/lib.rt,core,std,cart,cpu,ppu,nes
 
 fast: flags = -O3 --whole-program
 dev fast:
