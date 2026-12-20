@@ -35,11 +35,11 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 | **TASVideos NESAccuracyTests** | **145 / 156** (`98.6%` of 147 judged) | Ahead of FCEUX (`84`), QuickNES (`108`), Nintendulator (`133`), MyNes (`137`); [docs/comparison.md](docs/comparison.md) |
 | **Hardware verdict test ROMs** | **192 / 193** judged (`114` blargg · `71` onscreen · `7` picture) | `6` additional ROMs need unsupported mappers, `1` unreadable ([tests/expected](tests/expected)) |
 | **SMB TASVideos sweep** | **8 / 8** runs `< 60k` frames, **0 leads** | Exact agreement with Mesen 2.1.1, Nestopia 2.0.0 & FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)) |
-| **Commercial ROM sweep** | **120 / 120** booted, **0 errors** | First batch of 1,583 ROMs across mappers 0, 1, 2, 3, 4, 7; 0 refused or stuck |
+| **Commercial ROM sweep** | **1,697 / 1,702** booted, **1** refused, **0** crashes | All 16 supported mappers (`119 / 119` on newly added boards); `4` stuck, `0` SIGILL/timeouts ([docs/compare-sweep.md](docs/compare-sweep.md)) |
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `322` commits (`210,935` total lines: `35,684` Rattle `.rt`, `118,704` AnTT specs & proofs, `40,212` Python tests & comparison harness, `16,335` docs):
+Built across `322` commits (`211,653` total lines: `35,684` Rattle `.rt`, `118,704` AnTT specs & proofs, `40,849` Python tests & comparison harness, `16,416` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
