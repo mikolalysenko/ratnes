@@ -76,6 +76,18 @@ def _check_header_support(headers: Dict[str, str], member_names: Sequence[str]) 
         raise Bk2Error(f"unsupported platform '{platform}' (only NES is supported)")
 
     core = headers.get("Core", "").strip()
+    if core.upper() == "SUBNESHAWK":
+        # BizHawk SubNESHawk.IEmulator.cs (FrameAdvance/DoFrame) and NES.Core.cs
+        # (ResetControllerDefinition/do_single_step/strobe_joyport): every line is
+        # one subframe ending on either a $4016.0 strobe falling edge or VBlank
+        # with no marker, and 'Reset Cycle' counts PPU steps from VBlank/SoftReset.
+        raise Bk2Error(
+            "unsupported core 'SubNESHawk': input lines are poll-based subframes "
+            "(ending on either a $4016.0 strobe falling edge or VBlank, with no "
+            "boundary marker in Input Log.txt) and 'Reset Cycle' is a frame-relative "
+            "PPU-step offset rather than a power-on CPU cycle; .rnm cannot represent "
+            "this without running the core"
+        )
     if core and core.upper() not in ALLOWED_CORES:
         raise Bk2Error(
             f"unsupported core '{core}' (only NesHawk and QuickNES are supported)"
@@ -97,13 +109,13 @@ def _check_header_support(headers: Dict[str, str], member_names: Sequence[str]) 
             raise Bk2Error(f"SaveRAM-anchored movie member '{base}' is not supported")
 
 
-def _parse_sync_settings(raw: str) -> Tuple[Optional[str], Optional[str]]:
-    """Return `(region, ram_init)` extracted from `SyncSettings.json`.
+def _parse_sync_settings(raw: str) -> Tuple[Optional[str], Optional[str], Optional[dict]]:
+    """Return `(region, ram_init, controls)` extracted from `SyncSettings.json`.
 
     Refuses invalid JSON and unsupported controller/peripheral configurations.
     """
     if not raw.strip():
-        return None, None
+        return None, None, None
     try:
         cfg = json.loads(raw)
     except Exception as exc:
@@ -120,7 +132,8 @@ def _parse_sync_settings(raw: str) -> Tuple[Optional[str], Optional[str]]:
 
     region = _extract_sync_region(inner)
     ram_init = _extract_sync_ram(inner)
-    return region, ram_init
+    controls = inner.get("Controls") if isinstance(inner.get("Controls"), dict) else None
+    return region, ram_init, controls
 
 
 def _check_sync_controllers(obj: dict) -> None:
@@ -283,29 +296,94 @@ def _parse_logkey_groups(logkey_line: str) -> Tuple[List[List[Tuple[str, str]]],
     return groups, has_p1, has_p2
 
 
+def _infer_default_neshawk_logkey(
+    headers: Dict[str, str],
+    controls: Optional[dict],
+) -> Optional[Tuple[List[List[Tuple[str, str]]], bool, bool]]:
+    """Infer BizHawk's default NesHawk `ControllerDefinition` layout when `LogKey:` is empty.
+
+    Matches `Bk2Controller.cs` (which keeps the core's default `ControllerDefinition`
+    when `logKey` is empty), `NES.Core.cs` (`Power`, `Reset`), and `NESControllers.cs`
+    (`Up, Down, Left, Right, Start, Select, B, A`).
+    """
+    core = headers.get("Core", "").strip().upper()
+    if core not in ("", "NESHAWK"):
+        return None
+    if not isinstance(controls, dict):
+        return None
+    if controls.get("Famicom") is True:
+        return None
+    exp = str(controls.get("FamicomExpPort", "") or "").strip().lower()
+    if exp not in ("", "unpluggedfam"):
+        return None
+
+    left = str(controls.get("NesLeftPort", "") or "").strip().lower()
+    right = str(controls.get("NesRightPort", "") or "").strip().lower()
+    if left not in ("controllernes", "unpluggednes") or right not in (
+        "controllernes",
+        "unpluggednes",
+    ):
+        return None
+
+    pad_order = ("U", "D", "L", "R", "T", "S", "B", "A")
+    groups: List[List[Tuple[str, str]]] = [[("power", ""), ("reset", "")]]
+    has_p1 = left == "controllernes"
+    has_p2 = right == "controllernes"
+    if has_p1:
+        groups.append([("p1", b) for b in pad_order])
+    if has_p2:
+        groups.append([("p2", b) for b in pad_order])
+    return groups, has_p1, has_p2
+
+
 def _classify_column(name: str) -> Tuple[str, str]:
     low = name.lower()
     if low == "reset":
         return ("reset", "")
     if low == "power":
         return ("power", "")
+    if low == "reset cycle":
+        raise Bk2Error(
+            f"unsupported LogKey column '{name}': SubNESHawk 'Reset Cycle' is a "
+            "frame-relative PPU-step offset (0..500000, reset on VBlank and soft "
+            "reset), not a power-on CPU cycle; .rnm cannot represent it statically"
+        )
     if low.startswith("p1 "):
         btn = BUTTON_NAMES.get(low[3:].strip())
         if btn is None:
+            if not name.isascii():
+                raise Bk2Error(
+                    f"unsupported localized LogKey column '{name}' "
+                    "(upstream BizHawk uses English names: Power, Reset, Up, Down, "
+                    "Left, Right, Start, Select, B, A)"
+                )
             raise Bk2Error(f"unsupported controller 1 input '{name}'")
         return ("p1", btn)
     if low.startswith("p2 "):
         btn = BUTTON_NAMES.get(low[3:].strip())
         if btn is None:
+            if not name.isascii():
+                raise Bk2Error(
+                    f"unsupported localized LogKey column '{name}' "
+                    "(upstream BizHawk uses English names: Power, Reset, Up, Down, "
+                    "Left, Right, Start, Select, B, A)"
+                )
             raise Bk2Error(f"unsupported controller 2 input '{name}'")
         return ("p2", btn)
+    if not name.isascii():
+        raise Bk2Error(
+            f"unsupported localized LogKey column '{name}' "
+            "(upstream BizHawk uses English names: Power, Reset, Up, Down, "
+            "Left, Right, Start, Select, B, A)"
+        )
     raise Bk2Error(f"unsupported LogKey column '{name}'")
 
 
 def _parse_input_log(
     text: str,
-) -> Tuple[List[Tuple[bool, bool, str, str]], bool, bool]:
-    """Parse BK2 `Input Log.txt` into `(frames, has_p1, has_p2)`.
+    default_layout: Optional[Tuple[List[List[Tuple[str, str]]], bool, bool]] = None,
+) -> Tuple[List[Tuple[bool, bool, str, str]], bool, bool, bool]:
+    """Parse BK2 `Input Log.txt` into `(frames, has_p1, has_p2, inferred_logkey)`.
 
     Each frame tuple is `(reset, power, pad0, pad1)`.
     """
@@ -315,6 +393,7 @@ def _parse_input_log(
     groups: List[List[Tuple[str, str]]] = []
     has_p1 = False
     has_p2 = False
+    inferred_logkey = False
     frames: List[Tuple[bool, bool, str, str]] = []
 
     for lineno, raw in enumerate(text.splitlines(), 1):
@@ -334,7 +413,16 @@ def _parse_input_log(
             if logkey is not None:
                 raise Bk2Error(f"Input Log.txt:{lineno}: duplicate LogKey line")
             logkey = line
-            groups, has_p1, has_p2 = _parse_logkey_groups(logkey)
+            if line[len("LogKey:"):].strip() == "":
+                if default_layout is None:
+                    raise Bk2Error(
+                        "LogKey defines no input columns and default controller layout "
+                        "could not be inferred from Core/SyncSettings.json"
+                    )
+                groups, has_p1, has_p2 = default_layout
+                inferred_logkey = True
+            else:
+                groups, has_p1, has_p2 = _parse_logkey_groups(logkey)
             continue
         if line.startswith("|"):
             if logkey is None:
@@ -345,7 +433,7 @@ def _parse_input_log(
 
     if logkey is None:
         raise Bk2Error("Input Log.txt is missing a LogKey line")
-    return frames, has_p1, has_p2
+    return frames, has_p1, has_p2, inferred_logkey
 
 
 def _parse_frame_line(
@@ -363,9 +451,14 @@ def _parse_frame_line(
             f"Input Log.txt:{lineno}: analog/subframe comma input is not supported"
         )
     segments = inner.split("|")
+    # BizHawk Bk2Controller.SetFromMnemonic skips consecutive '|' delimiters and
+    # stops after reading the groups defined in LogKey, ignoring trailing empty '|'.
+    while len(segments) > len(groups) and segments[-1] == "":
+        segments.pop()
     if len(segments) != len(groups):
         raise Bk2Error(
-            f"Input Log.txt:{lineno}: expected {len(groups)} input groups, found {len(segments)}"
+            f"Input Log.txt:{lineno}: expected {len(groups)} input groups "
+            f"(from LogKey), found {len(segments)} in '{line}'"
         )
 
     p1 = {c: False for c in PAD_ORDER}
@@ -437,12 +530,13 @@ def convert_bk2_bytes(
 
         sync_region: Optional[str] = None
         sync_ram: Optional[str] = None
+        sync_controls: Optional[dict] = None
         if "syncsettings.json" in lower_map:
             try:
                 ss_text = zf.read(lower_map["syncsettings.json"]).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise Bk2Error(f"SyncSettings.json is not valid UTF-8: {exc}") from exc
-            sync_region, sync_ram = _parse_sync_settings(ss_text)
+            sync_region, sync_ram, sync_controls = _parse_sync_settings(ss_text)
 
         if "input log.txt" not in lower_map:
             raise Bk2Error("archive is missing Input Log.txt")
@@ -453,8 +547,11 @@ def convert_bk2_bytes(
 
         eff_region = _resolve_region(region, headers, sync_region)
         eff_ram = ram_norm if ram_norm is not None else (sync_ram or "fill:00")
+        default_layout = _infer_default_neshawk_logkey(headers, sync_controls)
 
-        frames, has_p1, has_p2 = _parse_input_log(input_text)
+        frames, has_p1, has_p2, inferred_logkey = _parse_input_log(
+            input_text, default_layout=default_layout
+        )
 
     return _format_rnm(
         headers=headers,
@@ -465,6 +562,7 @@ def convert_bk2_bytes(
         has_p2=has_p2,
         frames=frames,
         rom_bytes=rom_bytes,
+        inferred_logkey=inferred_logkey,
     )
 
 
@@ -478,6 +576,7 @@ def _format_rnm(
     has_p2: bool,
     frames: Sequence[Tuple[bool, bool, str, str]],
     rom_bytes: Optional[bytes],
+    inferred_logkey: bool = False,
 ) -> str:
     lines: List[str] = ["rnm 1"]
     if rom_bytes is not None:
@@ -505,6 +604,8 @@ def _format_rnm(
         val = _clean_text(headers.get(key, ""))
         if val:
             lines.append(f"comment bk2 {key} {val}")
+    if inferred_logkey:
+        lines.append("comment bk2 note empty LogKey; inferred default NesHawk layout")
 
     for reset, power, pad0, pad1 in frames:
         flags = ("r" if reset else "") + ("p" if power else "")
