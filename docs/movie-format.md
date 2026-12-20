@@ -329,3 +329,50 @@ to our frame `k - 1`.
 **Known gap:** a reset in the middle of an FM2 also costs FCEUX two dead
 frames (`ppudead = 2`). Mid-movie reset offset handling is neither implemented
 nor tested.
+
+## BK2 import (BizHawk)
+
+BizHawk's `.bk2` format is a zip archive containing `Header.txt`,
+`Input Log.txt`, and optional metadata such as `SyncSettings.json`
+([BK2Format](https://tasvideos.org/Bizhawk/BK2Format)). Import is handled
+outside the verified crates by the untrusted host converter
+`tools/movie/bk2_to_rnm.py` (Python standard library only, using `zipfile`):
+
+```sh
+python3 tools/movie/bk2_to_rnm.py INPUT.bk2 -o OUTPUT.rnm \
+    [--region ntsc|pal|dendy] [--ram fill:XX|stripes] \
+    [--alignment N] [--rom PATH]
+```
+
+Replay the resulting `.rnm` with `ratnes run ROM --movie OUTPUT.rnm` (pass
+`--rom ROM` during conversion to emit `rom-sha256` for automatic verification).
+
+- **Input mapping:** Columns are read by name from the `LogKey:` line in
+  `Input Log.txt`. Both standard controllers (`P1` and `P2`, buttons
+  `Up`, `Down`, `Left`, `Right`, `Start`, `Select`, `B`, `A`) are normalized
+  to `RLDUTSBA`. A controller port absent from `LogKey:` is emitted as `none`
+  with `-` in frame lines. `Reset` maps to frame flag `r` and `Power` maps to
+  frame flag `p` (`rp` when both are set). Unlike FM2, no leading frame is
+  dropped by default.
+- **Region:** Resolved from `--region`, then `Header.txt` (`PAL 1`/`true`) and
+  `SyncSettings.json` (`RegionOverride` / `Region`, mapping `NTSC`/`1`,
+  `PAL`/`2`, `Dendy`/`3`; `Auto`/`0` falls through). Conflicting explicit
+  header and sync-settings regions are refused unless `--region` overrides.
+  Defaults to `ntsc` when unspecified.
+- **Power-on RAM:** Defaults to `fill:00` (matching `PowerOn::default()`), or
+  maps `SyncSettings.json` uniform `InitialWRamStatePattern` / repeating
+  `00 00 00 00 FF FF FF FF` stripes (`RamState` values are also mapped when
+  unambiguous). Override with `--ram` and `--alignment`.
+- **ROM hashes:** BizHawk's `Header.txt` `SHA1`/`MD5`/`CRC32` values are
+  preserved as `comment bk2 ...` lines rather than `rom-md5`, because `ratnes`
+  compares `rom-md5` against PRG+CHR without the iNES header whereas BizHawk
+  hashes the whole image. Pass `--rom PATH` to emit `rom-sha256`.
+- **Refusals (non-zero exit with a message on stderr):** Non-NES platforms
+  (including `FDS`), cores other than `NesHawk`/`QuickNES` (including
+  `SubNESHawk`), savestate- or SaveRAM-anchored archives
+  (`StartsFromSavestate`/`StartsFromSaveRam`, `CoreState*`, `Core.bin`,
+  `Greenzone`, `SaveRam*`), Four Score, Zapper or other peripherals, `P3`/`P4`
+  or non-NES controller columns (including `Reset Cycle`, `FDS`, `Coin`, or
+  other systems' buttons), analog/comma-separated input, duplicate or unknown
+  `LogKey:` columns, malformed frame lines, and invalid `SyncSettings.json` or
+  unsupported `InitialWRamStatePattern`.

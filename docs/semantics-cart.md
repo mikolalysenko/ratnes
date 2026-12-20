@@ -14,7 +14,7 @@ were needed.
 | File | Contents | NESdev sources |
 |---|---|---|
 | `crates/cart/specs/Addressing.antt` | `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index` | Mirroring, CPU memory map, PPU memory map |
-| `crates/cart/specs/Boards.antt` | NROM (mapper 0), UxROM (mapper 2), CNROM (mapper 3), AxROM (mapper 7), MMC1 (mapper 1), MMC3 (mapper 4) | NROM, UxROM, CNROM, AxROM, MMC1, MMC3, NES 2.0 submappers |
+| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), AxROM (7), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69, without 5B sound), Camerica (71) | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
 | `crates/cart/specs/Ines.antt` | `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines_header`, `parse_nes2_header`, `parse_rom`, `declared_sizes` | iNES, NES 2.0 |
 | `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_cpu_read`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
 | `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` and `crates/cart/specs/Facts.antt` | NROM, Mirroring, iNES, NES 2.0 |
@@ -23,22 +23,21 @@ were needed.
 
 ### Coverage
 
-- **Total functions in `crates/cart`**: 69 (`#![total]`, 0 `#[partial]`)
-- **With semantic/codec `ensures` clauses tied to `specs.*`**: **68**
-  - `crates/cart/src/board.rt`: 8 / 9 (`bank_offset`, `last_bank`, `second_last_bank`,
-    `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`)
-  - `crates/cart/src/board/nrom.rt`: 2 / 2
-  - `crates/cart/src/board/uxrom.rt`: 3 / 3
-  - `crates/cart/src/board/cnrom.rt`: 3 / 3
-  - `crates/cart/src/board/axrom.rt`: 4 / 4
-  - `crates/cart/src/board/mmc1.rt`: 8 / 8
-  - `crates/cart/src/board/mmc3.rt`: 12 / 12
-  - `crates/cart/src/ines.rt`: 6 / 6
-  - `crates/cart/src/lib.rt`: 9 / 9 (`new`, `cpu_read`, `cpu_write`, `ppu_read`, `ppu_write`,
-    `ppu_addr`, `cpu_clock`, `irq`, `arrangement`)
-  - `crates/cart/src/state.rt`: 13 / 13 (canonical savestate codec; see below)
-- **Without a semantic/codec `ensures` clause**: **1**
-  - `crates/cart/src/board.rt:name` (human-readable mapper name string)
+All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every function in
+`crates/cart/src/` except `board::name` (human-readable mapper name string) and
+`Cart::set_mmc3_revision` carries a semantic or codec `ensures` clause tied to `specs.*`:
+
+- `crates/cart/src/board.rt`: `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`,
+  `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`
+- `crates/cart/src/board/*.rt`: all 14 boards (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
+  `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`, `fme7`;
+  see [docs/boards.md](boards.md))
+- `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
+  `parse_nes2`, `parse`
+- `crates/cart/src/lib.rt`: `build_board`, `sat_add_usize`, `initial_chr_ram_len`,
+  `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, cpu_read, cpu_write, ppu_read, ppu_write,
+  ppu_addr, cpu_clock, irq, arrangement}`
+- `crates/cart/src/state.rt`: canonical savestate codec for all 14 board variants (tags 0..=13)
 
 ### Hardware notes and differences from literal code
 

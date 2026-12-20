@@ -1,0 +1,30 @@
+# Supported Cartridge Boards (`crates/cart`)
+
+All cartridge boards live under `crates/cart/src/board/`, have functional specifications in
+`crates/cart/specs/Boards.antt` and `crates/cart/specs/Cart.antt`, byte-range lemmas in
+`crates/cart/specs/Range.antt`, and canonical savestate codecs in `crates/cart/src/state.rt` /
+`crates/cart/specs/StateCodec.antt`.
+
+| Mapper | Submappers | Board / Chip | PRG Banking | CHR Banking | Mirroring | Bus Conflicts | IRQ | Power-On State | Notes / NESdev Reference |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | — | NROM | 16 or 32 KiB fixed | 8 KiB fixed | Header | No | No | Fixed | [NROM](https://www.nesdev.org/wiki/NROM) |
+| 1 | — | MMC1 (SxROM) | 16/32 KiB switchable | 4/8 KiB switchable | Dynamic (4-way) | No | No | `control = 0x0C` (fix last PRG bank), `UNPINNED` bank regs | Consecutive-write filter via `cpu_clock`; [MMC1](https://www.nesdev.org/wiki/MMC1) |
+| 2 | 0, 1 (none), 2 (AND) | UxROM | 16 KiB `$8000` + fixed last `$C000` | 8 KiB fixed | Header | Submapper 2 only (`UNPINNED` default off for sub 0) | No | `UNPINNED` (`bank = 0`) | [UxROM](https://www.nesdev.org/wiki/UxROM) |
+| 3 | 0, 1 (none), 2 (AND) | CNROM | 16 or 32 KiB fixed | 8 KiB switchable | Header | Submapper 2 only (`UNPINNED` default off for sub 0) | No | `UNPINNED` (`bank = 0`) | [CNROM](https://www.nesdev.org/wiki/CNROM) |
+| 4 | 0 (SharpB), 1 (MMC6), 4 (Alt) | MMC3 / MMC6 | Two 8 KiB switchable + two fixed | Two 2 KiB + four 1 KiB | Dynamic (H/V) | No | Yes (PPU A12 rising edge) | `UNPINNED` (regs 0; MMC6 RAM disabled) | CLI `--board-revision` overrides iNES 1.0; [MMC3](https://www.nesdev.org/wiki/MMC3), [MMC6](https://www.nesdev.org/wiki/MMC6) |
+| 7 | 0, 1 (none), 2 (AND) | AxROM | 32 KiB switchable | 8 KiB fixed | Dynamic (1-screen) | Submapper 2 only | No | `UNPINNED` (`prg_bank = 0`, lower NT) | [AxROM](https://www.nesdev.org/wiki/AxROM) |
+| 11 | 0, 1 (none), 2 (AND) | Color Dreams / Wisdom Tree | 32 KiB switchable (bits 1..0) | 8 KiB switchable (bits 7..4) | Header | Submapper 2 only (74HC377 has none on most boards) | No | `UNPINNED` (`prg_bank = 0, chr_bank = 0`) | [Color Dreams](https://www.nesdev.org/wiki/Color_Dreams) |
+| 13 | — | CPROM | 32 KiB fixed | 4 KiB fixed bank 0 + 4 KiB switchable bank 0..3 | Header | Yes (AND) | No | `UNPINNED` (`chr_bank = 0`) | Plain iNES 1.0 gets 16 KiB CHR RAM; [CPROM](https://www.nesdev.org/wiki/CPROM) |
+| 21 | 0 (4a\|4c), 1 (VRC4a), 2 (VRC4c) | Konami VRC4 | Two 8 KiB switchable (with swap mode) + two fixed | Eight 1 KiB (9-bit split lo/hi) | Dynamic (4-way) | No | Yes (CPU cycle / scanline 114-114-113 prescaler) | `UNPINNED` (regs 0; iNES 1.0 enables WRAM) | [VRC2 and VRC4](https://www.nesdev.org/wiki/VRC2_and_VRC4), [VRC IRQ](https://www.nesdev.org/wiki/VRC_IRQ) |
+| 22 | — | Konami VRC2a | Two 8 KiB switchable + two fixed | Eight 1 KiB (8-bit split, right-shifted by 1) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0) | 1-bit microwire latch at `$6000-$6FFF` when PRG RAM absent; [VRC2 and VRC4](https://www.nesdev.org/wiki/VRC2_and_VRC4) |
+| 23 | 0 (4f\|4e), 1 (VRC4f), 2 (VRC4e), 3 (VRC2b) | Konami VRC2b / VRC4e / VRC4f | Two 8 KiB switchable (+ VRC4 swap) + two fixed | Eight 1 KiB (8-bit VRC2 / 9-bit VRC4) | Dynamic (H/V on VRC2; 4-way on VRC4) | No | VRC4 variants only | `UNPINNED` (regs 0; iNES 1.0 enables WRAM) | [VRC2 and VRC4](https://www.nesdev.org/wiki/VRC2_and_VRC4) |
+| 25 | 0 (4b\|4d), 1 (VRC4b), 2 (VRC4d), 3 (VRC2c) | Konami VRC2c / VRC4b / VRC4d | Two 8 KiB switchable (+ VRC4 swap) + two fixed | Eight 1 KiB (8-bit VRC2 / 9-bit VRC4) | Dynamic (H/V on VRC2; 4-way on VRC4) | No | VRC4 variants only | `UNPINNED` (regs 0; iNES 1.0 enables WRAM) | [VRC2 and VRC4](https://www.nesdev.org/wiki/VRC2_and_VRC4) |
+| 34 | 0 (heuristic), 1 (NINA-001), 2 (BNROM) | BNROM / NINA-001 | 32 KiB switchable | BNROM: 8 KiB fixed; NINA-001: two 4 KiB | Header | BNROM: Yes (AND); NINA-001: No | No | `UNPINNED` (banks 0) | Submapper 0 selects NINA-001 iff CHR ROM > 8 KiB; [INES Mapper 034](https://www.nesdev.org/wiki/INES_Mapper_034) |
+| 66 | — | GxROM (GNROM / MHROM) | 32 KiB switchable (bits 5..4) | 8 KiB switchable (bits 1..0) | Header | Yes (AND) | No | `UNPINNED` (`prg_bank = 0, chr_bank = 0`) | [GxROM](https://www.nesdev.org/wiki/GxROM) |
+| 69 | — | Sunsoft FME-7 / 5A / 5B | Three 8 KiB (`$8000-$DFFF`) + fixed last (`$E000`) + ROM/banked RAM (`$6000`) | Eight 1 KiB | Dynamic (4-way) | No | Yes (16-bit CPU-cycle down-counter) | `UNPINNED` (regs 0; `$E000` fixed last) | **Without Sunsoft 5B expansion sound** (`$C000-$FFFF` writes ignored); [Sunsoft FME-7](https://www.nesdev.org/wiki/Sunsoft_FME-7) |
+| 71 | 0 (BF9093 + Fire Hawk heuristic), 1 (BF9097 1-screen) | Camerica / Codemasters | 16 KiB `$8000` (`$C000-$FFFF` write) + fixed last `$C000` | 8 KiB fixed | Header, or dynamic 1-screen (submapper 1 / Fire Hawk `$9000-$9FFF` write) | No | No | `UNPINNED` (`prg_bank = 0`) | [INES Mapper 071](https://www.nesdev.org/wiki/INES_Mapper_071) |
+
+## Not yet supported
+
+- **PPU-fetch-watching boards** (MMC2 / mapper 9, MMC4 / mapper 10, MMC5 / mapper 5): require PPU read/fetch address notifications rather than just `ppu_addr` A12 edges.
+- **Expansion audio** (Sunsoft 5B `$C000-$FFFF`, VRC6, VRC7, Namco 163, FDS): audio mixing hooks are not yet wired between `crates/cart` and `crates/apu`.
