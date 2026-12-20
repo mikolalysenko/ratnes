@@ -671,36 +671,36 @@ Measurements below compare round 4 against the round 5 **proof-checked**
 
 ### Certificates the checker accepted
 
-1. **From power-on, on the `from-power-on` clock** (0-based `count_ticks`,
-   `wait_for_start = false`, `require_dmc_silent = true`): `accepted 26`.
-   - By Theorem R3 this is `GameBoundSafe safe_instr prg (goal_holds_spec goals)
-     26 false` and `DmcSilentBound prg 26 false`: for every run of **L** from
-     power-on with RAM zero and both controllers arbitrary, the end condition
-     does not hold during ticks `0..25` (before tick 26), every state strictly
-     before tick 26 passes `SafeAt safe_instr`, and no step strictly before tick
-     26 enables the DMC channel.
-   - This is **not** the theorem's clock (`from-start`); it stops where the
-     title screen begins, and console-level conclusions are conditional on
-     Theorem R1 (NTSC only).
-2. **A throughput measurement** (`from-power-on` clock, `wait_for_start = false`,
-   `require_dmc_silent = true`): `accepted 0` over a 100-frame stretch of the
-   game's demonstration.
-3. **Full pre-Start cycle + level loading on the theorem's `from-start` clock**
-   (1-based from the first Start-holding instruction before the closing tick,
-   `wait_for_start = true`, `require_dmc_silent = true`): `accepted 152`
-   (107,287 members, 125,315,836 `RamRec` entries, 507,781,968 bytes).
-   - By Theorem R3 this proves `GameBoundSafe safe_instr prg (goal_holds_spec goals)
-     152 true` and `DmcSilentBound prg 152 true`: for every run of **L** from
-     power-on with both controllers arbitrary, the end condition cannot hold
-     with `frames_after_start false es < 152`, every reachable state with
-     `frames_after_start false es < 152` satisfies `SafeAt safe_instr`, and no
-     instruction strictly before `152` enables the DMC channel.
-   - Carried to the console by `R1Console.lower` and `R1Choices.span` (NTSC NROM,
-     US NES pads, CPU RAM `$00`, every `Picture`).
+1. **From power-on, on the `from-power-on` clock** (0-based `count_ticks`, `wait_for_start = false`, `require_dmc_silent = true`): `accepted 26`.
+   - By Theorem R3 this is `GameBoundSafe safe_instr prg (goal_holds_spec goals) 26 false` and `DmcSilentBound prg 26 false`: for every run of **L** from power-on with RAM zero and both controllers arbitrary, the end condition does not hold during ticks `0..25` (before tick 26), every state strictly before tick 26 passes `SafeAt safe_instr`, and no step strictly before tick 26 enables the DMC channel.
+   - This is **not** the theorem's clock (`from-start`); it stops where the title screen begins, and console-level conclusions are conditional on Theorem R1 (NTSC only).
+2. **A throughput measurement** (`from-power-on` clock, `wait_for_start = false`, `require_dmc_silent = true`): `accepted 0` over a 100-frame stretch of the game's demonstration.
+3. **Full pre-Start cycle + level loading on the theorem's `from-start` clock** (1-based from the first Start-holding instruction before the closing tick, `wait_for_start = true`, `require_dmc_silent = true`): `accepted 152` (107,287 members, 125,315,836 `RamRec` entries, 507,781,968 bytes).
+   - By Theorem R3 this proves `GameBoundSafe safe_instr prg (goal_holds_spec goals) 152 true` and `DmcSilentBound prg 152 true`: for every run of **L** from power-on with both controllers arbitrary, the end condition cannot hold with `frames_after_start false es < 152`, every reachable state with `frames_after_start false es < 152` satisfies `SafeAt safe_instr`, and no instruction strictly before `152` enables the DMC channel.
+   - Carried to the console by `R1Console.lower` and `R1Choices.span` (NTSC NROM, US NES pads, CPU RAM `$00`, every `Picture`).
 4. **Earlier `from-start` run** (`main` `6354c58d`, hosted run `50652512381`, same flags, goals, and program checks): `accepted 155 clock=from-start` (`577 s`, peak `782 MiB` on the shared builder).
 5. **Earlier `from-start` bracket `[157, 17826]`** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): raw `671,056,904` B (`166,994` members; `417.1 s`, `900,884 KiB`; Start `40`, last `17,865`, `532,056,102` cycles; both decoders agree); packed `--blocks`: `339.2 s`, `286,356 KiB`.
 6. **Latest `from-start` lower bound: `158` frames (packed form)** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): `liftcheck --blocks` (every `--expect-*` check, `wait_for_start`, `require_dmc_silent`, same goals and PRG identity) **accepted `158`** via the proved packed reader on `main` (`1,446.8 s`, `439,700 KiB` peak).
    Packed certificate: `56,548,192` B (`15,414,188` meta + `41,134,004` blocks), reconstructing the raw certificate exactly (`917,268,116` B, SHA-256 `7f79cd10…`; gap `17,668` to `17,826`). Using the same binary on that reconstructed raw certificate, the **raw `[158, 17826]` bracket was accepted** on the first-Start-inclusive clock (`wait_for_start`, `require_dmc_silent`; `1,705.8 s`, `1,280,148 KiB` peak; witness `17,866` frames: Start `40`, last `17,865`, billed `17,826`, `532,056,102` CPU cycles; both controller decoders agree on all `17,867` pairs).
+
+**Indicative checker performance** (proof-checked binaries from carry split mode R138b `6d93121`, in-place step R148 `6c6f1cf`, and the earlier `O` = `17d11a6` / run `50661436034`; R155 / BG `fff024f` later extended in-place to jumps and known branches). All runs are two-worker (`--jobs 2`) unless marked. Because these come from adjacent runs on a shared builder, treat them as **indicative**; compare each improvement against the same plain baseline and **never multiply them together**. In-place adds no robust gain on top of carry folding.
+
+| Run | Certificate | Binary | Time | Peak RSS | vs. plain baseline |
+|---|---:|---|---:|---:|---|
+| packed bracket R142 | 158 | R138b | 1,508.2 s | 439,880 KiB | — (bracket) |
+| raw bracket, serial | 158 | O | 1,705.8 s | 1,280,148 KiB | — (bracket) |
+| plain paired R151 | 157 | R138b | 268.5 s | 504,904 KiB | baseline (157) |
+| in-place paired R153 | 157 | R148 | 189.1 s | 504,908 KiB | `−79.4 s` (`−29.6%`) vs. R151 |
+| folded R141 | 157 | R138b | 158.5 s | 500,808 KiB | `−110.0 s` (`−41.0%`) vs. R151 |
+| folded and in-place R158 | 157 | R148 | 206.6 s | 500,812 KiB | `−61.9 s` (`−23.1%`) vs. R151 (`+48.1 s` vs. R141) |
+| plain paired R149 | 158 | R138b | 1,016.8 s | 808,980 KiB | baseline (158) |
+| in-place paired R154 | 158 | R148 | 882.3 s | 808,988 KiB | `−134.5 s` (`−13.2%`) vs. R149 |
+| folded R143 | 158 | R138b | 752.0 s | 797,588 KiB | `−264.8 s` (`−26.0%`) vs. R149 |
+| folded R159 | 158 | R148 | 748.8 s | 797,516 KiB | `−268.0 s` (`−26.4%`) vs. R149 (`−3.2 s` vs. R143) |
+
+- **Packed bracket R142.** Both controller decoders agree on 17,867 pairs, and the result is `[158, 17826]`, `equal=false`.
+- **Folded R141.** Folding removes the carry rows: 146,825 rows, with 15,255 reachable carry rows removed by 2,340 parent rewrites.
+- **Folded R143.** For 158: 190,359 entries against 258,107, and 48,372,456 packed bytes against 56,548,192.
 
 ### What limits it
 
