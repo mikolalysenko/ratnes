@@ -134,6 +134,13 @@ pub struct Ppu {
     /// Whether $2000/$2001/$2005/$2006 ignore writes until the end of the
     /// first frame after power-on or reset (2C02G behaviour).
     pub warmup_enabled: bool,
+    /// Whether rendering starting on pre-render dot 0 with `oam_addr >= 8`
+    /// copies the 8-byte row at `oam_addr & 0xF8` into `oam[0..8]`.
+    /// True on 2C02C/E/G/H (NTSC) and UA6538 (Dendy); false on 2C07 (PAL) and
+    /// earlier 2C02 letterless/A/B/D revisions (and RGB 2C03/2C04/2C05).
+    /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+    /// https://www.nesdev.org/wiki/Errata#Video
+    pub oam_prerender_copy: bool,
 
     // Register state and internal latches.
     pub ctrl: u8,
@@ -232,6 +239,7 @@ impl Ppu {
         let power_on_oam = [0u8; 256];
         let power_on_palette = [0u8; 32];
         let warmup_enabled = true;
+        let oam_prerender_copy = !timing::region_timing(region).forced_oam_refresh;
         Ppu {
             region,
             scanline: 0,
@@ -247,6 +255,7 @@ impl Ppu {
             power_on_vblank,
             power_on_sprite_overflow,
             warmup_enabled,
+            oam_prerender_copy,
             ctrl: 0,
             mask: 0,
             rendering_active: false,
@@ -501,15 +510,22 @@ impl Ppu {
             sprites::apply_oam_corruption(self);
         }
 
-        if dot == 0 && rendering && self.ppudata_read_pending > 0 {
-            self.ppudata_read_pending -= 1;
-            if self.ppudata_read_pending == 0 {
-                let addr = self.v & 0x3FFF;
-                let val = cart.ppu_read(addr, &self.ciram);
-                self.read_buffer = val;
-                self.bus_data = val;
-                timing::increment_x(self);
-                timing::increment_y(self);
+        if dot == 0 && rendering {
+            if self.scanline == 0 && self.spr.counting_reset_pending {
+                // Odd-frame skip jumped (261, 339) -> (0, 0): perform the RD
+                // half of the 2nd unused nametable fetch here.
+                // https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+                background::unused_nt_fetch(self, 340, cart);
+            } else if self.ppudata_read_pending > 0 {
+                self.ppudata_read_pending -= 1;
+                if self.ppudata_read_pending == 0 {
+                    let addr = self.v & 0x3FFF;
+                    let val = cart.ppu_read(addr, &self.ciram);
+                    self.read_buffer = val;
+                    self.bus_data = val;
+                    timing::increment_x(self);
+                    timing::increment_y(self);
+                }
             }
         }
 
@@ -577,10 +593,11 @@ impl Ppu {
         ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_pre_render_d0 self.old dot cart.old }
     {
         if dot == 0 {
-            let t = timing::region_timing(self.region);
-            // 2C07 (PAL) does not exhibit the OAMADDR >= 8 row-copy bug.
+            // On 2C02C/E/G/H (and UA6538), `oam_prerender_copy` is true; on PAL 2C07
+            // and early 2C02 revisions (letterless/A/B/D), it is false.
             // https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
-            if !t.forced_oam_refresh && self.oam_addr >= 8 {
+            // https://www.nesdev.org/wiki/Errata#Video
+            if self.oam_prerender_copy && self.oam_addr >= 8 {
                 sprites::copy_oam_row0(self);
             }
             if self.ppudata_read_pending > 0 {
