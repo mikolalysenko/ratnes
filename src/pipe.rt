@@ -1,7 +1,8 @@
 //! `ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm]`:
 //! interactive line-and-binary protocol over stdin/stdout (docs/pipe-protocol.md).
 //!
-//! Every frame step calls `Nes::run_frame`; this module adds no machine behaviour.
+//! Frame steps call `Nes::run_frame` and cycle/subframe steps call `Nes::cycle`;
+//! this module adds no machine behaviour.
 #![dialect(Rust)]
 
 use cart::{CartError, Region, Rom};
@@ -18,10 +19,12 @@ const VIDEO_BYTES: usize = PIXEL_COUNT * 2;
 const PALETTE_ENTRIES: usize = 512;
 const PALETTE_BYTES: usize = PALETTE_ENTRIES * 3;
 const MAX_LINE_BYTES: usize = 4096;
+const MAX_SUBFRAME_PAIRS: usize = 1000;
 const RAM_SIZE: usize = 2048;
 
 struct Options {
     rom: String,
+    region: Option<String>,
     movie: Option<String>,
     force: bool,
     record: Option<String>,
@@ -46,7 +49,7 @@ pub fn command(args: &[String]) -> ExitCode {
     let options = match parse_args(args) {
         Some(opts) => opts,
         None => {
-            crate::say("usage: ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm]\n");
+            crate::say("usage: ratnes pipe ROM [--region ntsc|pal|dendy] [--movie FILE] [--force] [--record FILE.rnm]\n");
             return ExitCode::FAILURE;
         }
     };
@@ -64,18 +67,20 @@ pub fn command(args: &[String]) -> ExitCode {
 }
 
 fn parse_args(args: &[String]) -> Option<Options> {
-    let mut opts = Options { rom: String::new(), movie: None, force: false, record: None };
+    let mut opts = Options { rom: String::new(), region: None, movie: None, force: false, record: None };
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--force" {
             opts.force = true;
-        } else if arg == "--movie" || arg == "--record" {
+        } else if arg == "--region" || arg == "--movie" || arg == "--record" {
             i += 1;
             if i >= args.len() {
                 return None;
             }
-            if arg == "--movie" {
+            if arg == "--region" {
+                opts.region = Some(args[i].clone());
+            } else if arg == "--movie" {
                 opts.movie = Some(args[i].clone());
             } else {
                 opts.record = Some(args[i].clone());
@@ -113,6 +118,20 @@ fn init_session(options: &Options) -> Option<Session> {
         Some(m) => crate::run::to_nes_power_on(m.header.power_on),
         None => PowerOn::default(),
     };
+    let region_override = match crate::run::parse_region_arg(options.region.as_deref()) {
+        Ok(r) => r,
+        Err(()) => return None,
+    };
+    let movie_region = match &loaded_movie {
+        Some(m) => Some(m.header.region),
+        None => None,
+    };
+    let effective_region = match crate::run::resolve_region(region_override, movie_region, &image, &rom) {
+        Ok(r) => r,
+        Err(()) => return None,
+    };
+    let mut rom = rom;
+    rom.header.region = effective_region;
     let nes = match Nes::power_on(rom, power_on) {
         Ok(n) => n,
         Err(CartError::UnsupportedMapper(_)) => {
@@ -282,8 +301,14 @@ fn dispatch<W: Write>(s: &mut Session, line: &str, out: &mut W) -> io::Result<()
         cmd_step(s, &parts, out)
     } else if cmd == "step_n" {
         cmd_step_n(s, &parts, out)
+    } else if cmd == "step_cycles" {
+        cmd_step_cycles(s, &parts, out)
+    } else if cmd == "step_subframe" {
+        cmd_step_subframe(s, &parts, out)
     } else if cmd == "step_movie" {
         cmd_step_movie(s, &parts, out)
+    } else if cmd == "ppu" {
+        cmd_ppu(s, &parts, out)
     } else if cmd == "movie" {
         cmd_movie(s, &parts, out)
     } else if cmd == "palette" {
@@ -441,6 +466,129 @@ fn cmd_step_n<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Res
         i += 1;
     }
     write_ok(out, &format!("stepped {} {} {}", count, s.nes.frames(), s.nes.counters.cycles))
+}
+
+fn cmd_step_cycles<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 4 && parts.len() != 5 {
+        return write_err(out, "usage: step_cycles <count> <pad0> <pad1> [reset]");
+    }
+    let count = match crate::number(parts[1], 10) {
+        Some(v) => v,
+        None => return write_err(out, "invalid cycle count"),
+    };
+    let pad0 = match parse_hex_byte(parts[2]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pad0 byte"),
+    };
+    let pad1 = match parse_hex_byte(parts[3]) {
+        Some(v) => v,
+        None => return write_err(out, "invalid pad1 byte"),
+    };
+    let reset = if parts.len() == 5 {
+        if parts[4] == "reset" {
+            true
+        } else {
+            return write_err(out, "expected reset");
+        }
+    } else {
+        false
+    };
+    let input = Input { pads: [pad0, pad1], reset };
+    s.out.want_audio = false;
+    s.out.audio.clear();
+    let mut i: u64 = 0;
+    while i < count {
+        s.nes.cycle(input, &mut s.out);
+        i += 1;
+    }
+    write_ok(
+        out,
+        &format!(
+            "cycles {} {} {} {} {}",
+            count,
+            s.nes.frames(),
+            s.nes.counters.cycles,
+            s.nes.ppu.scanline,
+            s.nes.ppu.dot,
+        ),
+    )
+}
+
+fn cmd_step_subframe<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 2 {
+        return write_err(out, "usage: step_subframe <hex_pairs>");
+    }
+    let pairs = match parse_hex_pairs(parts[1]) {
+        Some(p) => p,
+        None => return write_err(out, "invalid hex pairs"),
+    };
+    s.out.want_audio = false;
+    s.out.audio.clear();
+    let mut consumed: usize = 0;
+    let mut hit_vblank = false;
+    let mut stepped_cycles: u64 = 0;
+    while consumed < pairs.len() && !hit_vblank {
+        let input = Input { pads: pairs[consumed], reset: false };
+        let vbl_before = s.nes.frames();
+        let mut extra_vbl_rec = false;
+        loop {
+            let strobe_before = s.nes.ports.strobe;
+            let out_before = s.nes.ports.out_strobe;
+            s.nes.cycle(input, &mut s.out);
+            stepped_cycles = stepped_cycles.wrapping_add(1);
+            let vbl_now = s.nes.frames() != vbl_before;
+            let out_fell = out_before && !s.nes.ports.out_strobe;
+            if vbl_now {
+                hit_vblank = true;
+                // If $4016.0 fell on the previous PUT cycle and OUT0 fell on
+                // this GET cycle together with VBlank, the strobe ended the
+                // previous record and this VBlank ends the next record.
+                if out_fell && !strobe_before {
+                    extra_vbl_rec = true;
+                }
+                break;
+            }
+            if out_fell {
+                break;
+            }
+        }
+        consumed += 1;
+        if extra_vbl_rec && consumed < pairs.len() {
+            consumed += 1;
+        }
+    }
+    let vbl_flag: u8 = if hit_vblank { 1 } else { 0 };
+    write_ok(
+        out,
+        &format!(
+            "subframe {} {} {} {} {} {} {} {:04X}",
+            consumed,
+            vbl_flag,
+            stepped_cycles,
+            s.nes.frames(),
+            s.nes.counters.cycles,
+            s.nes.ppu.scanline,
+            s.nes.ppu.dot,
+            s.nes.cpu.pc,
+        ),
+    )
+}
+
+fn cmd_ppu<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 1 {
+        return write_err(out, "usage: ppu");
+    }
+    write_ok(
+        out,
+        &format!(
+            "ppu {} {} {} {} {:04X}",
+            s.nes.ppu.scanline,
+            s.nes.ppu.dot,
+            s.nes.frames(),
+            s.nes.counters.cycles,
+            s.nes.cpu.pc,
+        ),
+    )
 }
 
 fn cmd_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
@@ -616,10 +764,12 @@ fn cmd_quit<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Resul
 }
 
 fn power_cycle(s: &mut Session) -> bool {
-    let rom = match cart::parse(&s.image) {
+    let region = s.nes.region;
+    let mut rom = match cart::parse(&s.image) {
         Ok(r) => r,
         Err(_) => return false,
     };
+    rom.header.region = region;
     s.nes = match Nes::power_on(rom, s.power_on) {
         Ok(n) => n,
         Err(_) => return false,
@@ -654,6 +804,40 @@ fn flush_recording(s: &mut Session) -> bool {
     }
     s.record_path = None;
     true
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn parse_hex_pairs(text: &str) -> Option<Vec<[u8; 2]>> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || (bytes.len() % 4) != 0 {
+        return None;
+    }
+    let count = bytes.len() / 4;
+    if count > MAX_SUBFRAME_PAIRS {
+        return None;
+    }
+    let mut pairs: Vec<[u8; 2]> = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < bytes.len() {
+        let h0 = hex_nibble(bytes[i])?;
+        let l0 = hex_nibble(bytes[i + 1])?;
+        let h1 = hex_nibble(bytes[i + 2])?;
+        let l1 = hex_nibble(bytes[i + 3])?;
+        pairs.push([(h0 << 4) | l0, (h1 << 4) | l1]);
+        i += 4;
+    }
+    Some(pairs)
 }
 
 fn parse_hex_byte(text: &str) -> Option<u8> {

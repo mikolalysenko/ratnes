@@ -35,7 +35,7 @@ page; entries marked *unknown* have no version stated in the page text or cell n
 | Nestopia | `1.53.1` (stated in page prose) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | Mesen | unknown (not stated on page) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | BizHawk | `2.3` (in detail header `Bizhawk (2.3)`) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
-| **ratnes** (`tests/expected/*.txt`) | working tree (detail-table match below) | **35** | **50** | **9** | **42*** | **2*** | **3** | **141 / 156** | 90.4% (95.9% of 147 judged) |
+| **ratnes** (`tests/expected/*.txt`) | working tree (detail-table match below) | **35** | **50** | **12** | **42*** | **2*** | **3** | **144 / 156** | 92.3% (98.0% of 147 judged) |
 
 Notes:
 - `**` on NES (+PowerPak) is quoted from the page: *"denotes emulators that haven't been
@@ -43,7 +43,7 @@ Notes:
   and some APU tests because its menu alters power-on palette/APU state before launching a ROM.
 - `*` The TASVideos detail table groups its 156 rows as APU (40), CPU (50), Mapper-specific (13),
   PPU/graphics (47), Miscellaneous (3), Demos (3), which differs slightly from the summary table's
-  `ppu=45, misc=5`. In `ratnes`, **141 pass**, **5 fail**, **1 is unsupported** (`exram/mmc5exram`),
+  `ppu=45, misc=5`. In `ratnes`, **144 pass**, **2 fail**, **1 is unsupported** (`exram/mmc5exram`),
   and **9 are not matched/unjudged** in `tests/expected/` (`dmc_tests/buffer_retained`,
   `dmc_tests/latency`, `dmc_tests/status_irq`, `dmc_tests/status`, `volume_tests/volumes`,
   `scrolltest/scroll`, `tvpassfail/tv`, `PaddleTest3/PaddleTest`, and `full_nes_palette`, though
@@ -62,19 +62,20 @@ identical to that page's figures (full breakdown and core memory-API notes in
 | **FCEUmm** (`fb919fb`) | FCEUX `r2085` (75–84/156) | **60/114** (53 fail, 1 unr) | **32/72** (40 fail) | unfinished (`$0037=0`) |
 | **QuickNES** (`26bb785`) | unknown (108/156, 69.23%) | **5/114** (3 fail, 1 to, 105 unr) | 0/72 (72 unr) | unfinished (`$0037=0`) |
 | **Mesen** (`0.9.9 db07fcf`) | unknown (156/156, 100%) | **102/114** (0 fail, 12 unr) | 0/72 (72 unr) | **109/147** (38 fail) |
-| **ratnes** (`tests/expected/`) | — | **110/114** (4 fail) | **63/72** (9 fail) | **147/147** |
+| **ratnes** (`tests/expected/`) | — | **114/114** (0 fail) | **71/72** (1 fail) | **147/147** |
 
 Where our measurement differs from (or cannot check) the TASVideos claims:
 - **Nestopia (`2.0.0 d071ee0` vs `1.53.1`):** passes **every** readable NTSC
-  Blargg and onscreen ROM (passing all 6 `ratnes` NTSC ROM failures:
-  `5.MMC3_rev_A`, both `4-scanline_timing` ROMs, `6-MMC6`,
-  `6-MMC3_alt`, and `power_up_palette`, plus `AccuracyCoin` `147/147`). The 7
+  Blargg and onscreen ROM (passing all 6 NTSC ROMs that failed in `ratnes` at
+  that run: `5.MMC3_rev_A`, both `4-scanline_timing` ROMs, `6-MMC6`,
+  `6-MMC3_alt`, and `power_up_palette`, plus `AccuracyCoin` `147/147`; of those
+  6, only `power_up_palette` still fails in `ratnes`). The 7
   `onscreen.txt` fails are `pal_apu_tests/{04,05,06,07,08,10,11}` (run in NTSC
-  mode because their headers lack a PAL flag; `ratnes` and `fceumm` fail them
-  identically). The 17 `unreadable` Blargg ROMs reflect missing `$6000` mapping
+  mode because their headers lack a PAL flag; `ratnes` now runs them with
+  `--region pal` and passes all 10, while `fceumm` fails them in NTSC mode). The 17 `unreadable` Blargg ROMs reflect missing `$6000` mapping
   on NROM and shifted/custom CHR fonts or reset-request screens.
 - **FCEUmm (`fb919fb` vs FCEUX `r2085`):** different lineage build/version;
-  fails all 6 `ratnes` NTSC ROM failures (`5.MMC3_rev_A`
+  fails all 6 NTSC ROMs that failed in `ratnes` at that run (`5.MMC3_rev_A`
   `#2`, both `4-scanline_timing` `02`, `6-MMC6` `02`, `6-MMC3_alt` `02`, and
   `power_up_palette` `$02`), matching TASVideos' `FCEUX r2085` fails where
   listed, and fails 93 of 185 readable ROMs across `blargg.txt` + `onscreen.txt` (including all
@@ -100,26 +101,23 @@ Where our measurement differs from (or cannot check) the TASVideos claims:
 
 Every non-pass among the 147 matched rows in `tests/expected/{blargg,onscreen,pictures}.txt`
 is listed below with verbatim cell text from TASVideos (page last edited 2026-09-15).
-(`dmc_dma_during_read4/double_2007_read` and `nmi_sync/demo_ntsc` now **pass**.)
+(`dmc_dma_during_read4/double_2007_read`, `nmi_sync/demo_ntsc`,
+`mmc3_irq_tests/5.MMC3_rev_A`, `mmc3_test/4-scanline_timing`, and
+`mmc3_test/6-MMC6` now **pass**.)
 
 | Test ROM | `ratnes` result | FCEUX (old / new, `r2085`) | BizHawk (`2.3`) | Mesen | Nestopia (`1.53.1`) | Nintendulator | puNES | NES (+PowerPak) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `exram/mmc5exram` | `unsupported` (MMC5 not implemented) | **Pass** / **Pass** | **Pass** | **Pass** | **Pass** | **Pass** (0.9.70) | **Pass** | **Pass** |
-| `mmc3_irq_tests/5.MMC3_rev_A` | `fail MMC3 IRQ COUNTER REVISION A \| FAILED #3` | Fail / Fail (#2) | **Pass** | **Pass** | **Pass** | **Pass** (0.9.75b) | **Pass** | Fail |
-| `mmc3_test/4-scanline_timing` | `fail 0C` | Fail / Fail (#9) | **Pass** | **Pass** | **Pass** | **Pass** (0.9.70) | **Pass** | **Pass** |
-| `mmc3_test/6-MMC6` | `fail 03` | Fail / Fail (#2) | **Pass** | **Pass** | **Pass** | **Pass** (0.9.75b) | **Pass** | Fail (#2) |
 | `blargg_ppu_tests_2005.09.15b/power_up_palette` | `fail $02` | Fail / Fail ($02) | **Pass** | **Pass** | **Pass** | Fail (0.9.70) | Fail ($02) | Fail (powerpak?) |
 | `scanline/scanline` | `fail frame 120: 0 err px; frame 121: 10 err px in star column` | **Pass** / **Pass** | Fail | **Pass** | **Pass** | Fail? (0.9.70) [1] | Fail | Test |
 
 Additional `ratnes` failures not present as separate rows in the TASVideos table:
-- `mmc3_test_2/4-scanline_timing.nes` (`fail 0C`) and `mmc3_test_2/6-MMC3_alt.nes` (`fail 02`) — same MMC3 scanline / Rev A vs Rev B class as `mmc3_test`.
-- `pal_apu_tests/` — 7 PAL timing failures (`04`, `05`, `06`, `07`, `08`, `10`, `11`).
 - `scanline-a1/scanline.nes` — byte-identical duplicate of `scanline/scanline.nes`.
+(`mmc3_test_2/4-scanline_timing.nes`, `mmc3_test_2/6-MMC3_alt.nes`, and all 10 `pal_apu_tests/` ROMs now **pass**.)
 
 Where to look in reference emulator source (leads only; hardware tests settle who is right):
 1. `scanline/scanline`: Mesen / Nestopia odd-frame mid-scanline timing (note Mesen shows the same error pixels on one frame in four).
-2. `4-scanline_timing`, `5.MMC3_rev_A`, `6-MMC6`: MMC3 scanline counter timing and revision selection (Rev A vs Rev B / MMC6).
-3. `power_up_palette`: note TASVideos explicitly remarks this varies across NES revisions and tests one canonical power-up palette.
+2. `power_up_palette`: note TASVideos explicitly remarks this varies across NES revisions and tests one canonical power-up palette.
 
 ## 2. AccuracyCoin (147 sub-tests)
 

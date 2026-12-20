@@ -328,5 +328,53 @@ class TestCompareMulti(unittest.TestCase):
         self.assertFalse(compare_multi.ram_changes_after_frame2(flat))
 
 
+class TestRomHeaderRegion(unittest.TestCase):
+    def _hdr(self, b7=0, b9=0, b10=0, b12=0, b13=0, b14=0, b15=0):
+        buf = bytearray(16)
+        buf[0:4] = b"NES\x1a"
+        buf[4] = 1
+        buf[7] = b7
+        buf[9] = b9
+        buf[10] = b10
+        buf[12] = b12
+        buf[13] = b13
+        buf[14] = b14
+        buf[15] = b15
+        return bytes(buf)
+
+    def test_matches_cart_ines_parser(self):
+        # Short / non-iNES headers default to ntsc.
+        self.assertEqual(common.rom_header_region(b""), "ntsc")
+        self.assertEqual(common.rom_header_region(b"NES\x1a" + b"\x00" * 11), "ntsc")
+        self.assertEqual(common.rom_header_region(b"UNIF" + b"\x00" * 12), "ntsc")
+
+        # Clean iNES 1.0: byte 9 bit 0 selects ntsc/pal; byte 10 is ignored.
+        self.assertEqual(common.rom_header_region(self._hdr(b9=0)), "ntsc")
+        self.assertEqual(common.rom_header_region(self._hdr(b9=1)), "pal")
+        self.assertEqual(common.rom_header_region(self._hdr(b9=3)), "pal")
+        self.assertEqual(common.rom_header_region(self._hdr(b9=2)), "ntsc")
+        self.assertEqual(common.rom_header_region(self._hdr(b9=0, b10=2)), "ntsc")
+
+        # Dirty/archaic iNES 1.0 ignores bytes 7..15 (even if byte 9 bit 0 is set).
+        diskdude = bytearray(b"NES\x1a\x01\x00\x00DiskDude!")
+        diskdude[9] = 0x01
+        self.assertEqual(common.rom_header_region(bytes(diskdude)), "ntsc")
+        for b7 in (0x04, 0x0C):
+            self.assertEqual(common.rom_header_region(self._hdr(b7=b7, b9=1)), "ntsc")
+        for idx in (12, 13, 14, 15):
+            kwargs = {"b9": 1, f"b{idx}": 1}
+            self.assertEqual(common.rom_header_region(self._hdr(**kwargs)), "ntsc")
+
+        # NES 2.0: byte 12 bits 1..0 (0=ntsc, 1=pal, 2=multi->ntsc, 3=dendy).
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=0)), "ntsc")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=1)), "pal")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=2)), "ntsc")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=3)), "dendy")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=0xFD)), "pal")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=0xFF)), "dendy")
+        # NES 2.0 ignores iNES 1.0 byte 9.
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b9=1, b12=0)), "ntsc")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,7 @@ or `Auto` from the ROM header, and `nes.ramPowerOnState` set to `AllZeros` or `A
 --nes.enableDmcSampleDuplicationGlitch=false
 --nes.enableCpuTestMode=false
 --nes.disableGameGenieBusConflicts=false
+--nes.autoConfigureInput=false
 --nes.port1.type=NesController
 --nes.port2.type=NesController
 --nes.expPort.type=None
