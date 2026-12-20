@@ -74,13 +74,7 @@ hardware behaviour; they are listed separately below each hardware result.
   - synthetic: `probe:p01_vbl_set`, `probe:p02_vbl_clear`, `probe:p03_sprite0_hit`, `probe:p05_nmi_enable_delay`
 - **`MASK_RENDER_DELAY_DOTS`** (`crates/ppu/src/lib.rt`):
   - At `1`: AccuracyCoin: `Advanced Background Evaluation / BG Serial In` (`fail 2`), `Advanced Sprite Evaluation / Frozen OAM2 Increment` (`fail 2`); synthetic: `probe:p04_ppumask_off`
-  - At `2` (current `main`, unproved builder check `mask30`): AccuracyCoin 147/147 pass, `scanline/scanline.nes` pass, `scanline-a1/scanline.nes` pass, `nmi_sync/demo_ntsc.nes` pass, `sprite_hit_tests_2005.10.05/05.left_clip.nes` pass; `probe:p04_ppumask_off` = `[00, 40×14, 00, 40×8]`, `probe:p04_ppumask_on` = `[5E×24]`
-  - At `3`: hardware tests all pass (AccuracyCoin 147/147, `scanline/scanline.nes`, `scanline-a1/scanline.nes`, `nmi_sync/demo_ntsc.nes`, `05.left_clip.nes`); `probe:p04_ppumask_off` = `[00, 40×13, 00×2, 40×8]`, `probe:p04_ppumask_on` = `[5E×24]`
-  - At `4` (unproved builder check `mask30`): AccuracyCoin 2 fail: `Advanced Background Evaluation / BG Serial In` (`fail 2`), `Advanced Sprite Evaluation / Misaligned OAM2 Address` (`fail 4`); `probe:p04_ppumask_off` = `[00, 40×12, 00×3, 40×8]`; `scanline`, `scanline-a1`, `demo_ntsc`, `05.left_clip.nes` still pass
-  - At `5` (unproved builder check `mask30`): AccuracyCoin 5 fail: `Advanced Background Evaluation / BG Serial In` (`fail 2`), `Advanced Sprite Evaluation / Frozen OAM2 Increment` (`fail 3`), `Advanced Sprite Evaluation / Misaligned OAM2 Address` (`fail 4`), `Advanced Sprite Evaluation / Stale Sprite Shift Regs` (`fail 5`), `PPU Misc. / $2007 Stress Test` (`fail 2`); `probe:p04_ppumask_off` = `[00, 40×11, 00×4, 40×8]`; `scanline`, `scanline-a1`, `demo_ntsc`, `05.left_clip.nes` still pass
-  - Note (`mask30`): `probe:p04_ppumask_off` does **not** directly pin `MASK_RENDER_DELAY_DOTS`; its moving zero run `[00, 40×(16−d), 00×(d−1), 40×8]` comes from cross-frame carryover of stale BG/sprite-0 shift registers (see `docs/semantics-ppu.md` section *PPUMASK delay and left-column clipping (`mask30`, issue #30 task 2)*).
-- **Left-column clipping (`$2001` bits 1–2) at `out_pipe` exit** (`crates/ppu/src/lib.rt`, unproved builder check `mask30`):
-  - Moving bits 1–2 gating from `sample_pixel` (pipe entry) to `gate_pipe_pixel` (pipe exit, keeping live `(self.mask & 0x06) == 0x06` for sprite-0 hit) passes AccuracyCoin 147/147, `scanline/scanline.nes`, `scanline-a1/scanline.nes`, `nmi_sync/demo_ntsc.nes`, and `sprite_hit_tests_2005.10.05/05.left_clip.nes`. **Not pinned** by existing hardware tests (and with a 5-bit `out_pipe`, would hide behind-BG sprites when `PPUMASK = $1C` at `x < 8`).
+  - At `3`: hardware tests all pass; synthetic: `probe:p04_ppumask_off`
 - **`V_COPY_DELAY_DOTS`** (`crates/ppu/src/lib.rt`):
   - At `2`: AccuracyCoin: `Advanced Background Evaluation / Hybrid Addresses` (`fail 2`); synthetic: `test_hybrid_address_nt_fetch_uses_new_high_and_old_low`, `probe:p14_v_copy_delay`
   - At `4`: tied by proof to `Ppu::v_copy_delay_ok: { v_copy_delay ≤ 3 }` (`registers-write_addr`, `state-load_regs_and_flags`)
@@ -165,7 +159,7 @@ direction(s) to check whether SMB still reaches the ending:
 - `crates/nes/src/clock.rt` NTSC `read_at` (`5`): check `4` and `6`
 - `crates/nes/src/clock.rt` NTSC `write_at` (`7`): check `6`
 - `crates/nes/src/clock.rt` NTSC `lines_at` (`11`): check `10`
-- `crates/ppu/src/lib.rt` `MASK_RENDER_DELAY_DOTS` (`2`, pinned to `2..=3` by AccuracyCoin under `write_at = 7`): check `3`
+- `crates/ppu/src/lib.rt` `MASK_RENDER_DELAY_DOTS` (`2`): check `3`
 - `crates/ppu/src/lib.rt` `DEFAULT_LATCH_DECAY_DOTS` (`3_221_590`): check `3_221_589` and `3_221_591`
 - `crates/ppu/src/lib.rt` `PPUDATA_READ_COOLDOWN_DOTS` (`6`): check `5`
 - `crates/ppu/src/lib.rt` `copy_horizontal` dot (`257`): check `258`

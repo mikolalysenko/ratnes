@@ -140,6 +140,29 @@ class CartTests(unittest.TestCase):
         self.assertEqual(info["prg_ram"], "8192")
         self.assertEqual(info["region"], "ntsc")
 
+    def test_nes2_size_check_falls_back_to_ines(self):
+        # https://www.nesdev.org/wiki/INES#Variant_comparison
+        # If byte 7 & $0C == $08, but the NES 2.0 size including byte 9 exceeds
+        # the actual image length, treat the image as archaic iNES instead of
+        # failing with Truncated.
+        prg = tagged_banks(1, 16384)
+        header = bytes([
+            0x4E, 0x45, 0x53, 0x1A,
+            1, 0,
+            0x10,  # mapper 1 low nibble, horizontal
+            0x28,  # & 0x0C == 0x08 (looks like NES 2.0), upper nibble 2 ignored on fallback
+            0,
+            0x01,  # NES 2.0 PRG MSB = 1 -> 257 * 16 KiB > image length
+            0, 0, 0, 0, 0, 0,
+        ])
+        done = info_cmd(self.write_rom(header + prg, "ines_fallback.nes"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        info = dict(parse_info(done.stdout))
+        self.assertEqual(info["format"], "ines")
+        self.assertEqual(info["mapper"], "1")
+        self.assertEqual(info["prg_rom"], "16384")
+        self.assertEqual(info["chr_rom"], "0")
+
     def test_info_nes2_all_fields(self):
         prg = tagged_banks(1, 16384)
         chr_data = tagged_banks(1, 8192)
@@ -539,10 +562,12 @@ class CartTests(unittest.TestCase):
         # CHR0 = 5 -> ignores bit 0 -> 8K bank 2 (4K banks 4 and 5)
         cmds += mmc1_write_cmds(0xA000, 5)
         cmds += ["r 8000", "r C000", "pr 0000", "pr 1000"]
-        # Disable PRG RAM (bit 4 of PRG bank register)
-        cmds += ["w 6000 77", "r 6000"]
+        # Disable PRG RAM (bit 4 of PRG bank register). Advance 2 cycles after
+        # PRG RAM writes because `cartcheck`'s `r` does not clock M2 and MMC1
+        # filters consecutive writes after any cartridge write (issue #23 #9).
+        cmds += ["w 6000 77", "r 6000", "clk 2"]
         cmds += mmc1_write_cmds(0xE000, 0x10)
-        cmds += ["r 6000", "w 6000 88"]
+        cmds += ["r 6000", "w 6000 88", "clk 2"]
         cmds += mmc1_write_cmds(0xE000, 0x00)
         cmds += ["r 6000"]
 
