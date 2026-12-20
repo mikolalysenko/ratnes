@@ -87,7 +87,7 @@ def observed_search(tmp_dir):
     shutil.copytree(Path(ROOT) / "src", host)
     file = host / "search.rt"
     code = file.read_text(encoding="utf-8")
-    start = "    if opts.beam.is_none() && opts.hold == 1 {"
+    start = "    for s in &report.layers {"
     candidate = "let path_moves = tree.path(goal_node);"
     if code.count(start) != 1 or code.count(candidate) != 1:
         raise AssertionError("search root or held-path handoff moved")
@@ -986,7 +986,9 @@ class SearchTests(unittest.TestCase):
         self.assertIn("cannot affect the next core state or vblank timing", stdout)
         self.assertIn("bound assumes every CPU step", stdout)
         self.assertIn("agrees with the same CPU clock function on its data and lines", stdout)
-        self.assertIn("host supplies the boot state, movie commands and prefix length", stdout)
+        self.assertIn("Boot checked from image bytes, selected region and zero-fill settings.", stdout)
+        self.assertIn("The host supplies the movie commands and prefix length.", stdout)
+        self.assertNotIn("host supplies the boot state", stdout)
         self.assertIn("Prefix replay and the search must agree on the same CPU clock", stdout)
         self.assertIn("Rules: --goal eq:0010:03 --goal eq:0011:00", stdout)
         self.assertNotIn("beam search", stdout.lower())
@@ -1077,6 +1079,8 @@ class SearchTests(unittest.TestCase):
                                         "--write-movie", out)
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
                 self.assertIn(b"--board-revision mmc6", result.stdout)
+                self.assertIn(b"host supplies the boot state, movie commands and prefix length", result.stdout)
+                self.assertNotIn(b"Boot checked from image", result.stdout)
                 self.assertEqual(count_rnm_frames(out), max(1, prefix))
                 replay = ["run", rom, "--movie", out, "--peek", "0010"]
                 hit = harness.ratnes(*replay, "--board-revision", "mmc6")
@@ -1111,13 +1115,29 @@ class SearchTests(unittest.TestCase):
             idle = "f . ........ ........\n"
             both = "f . R....... .......A\n"
             # Compare all bytes, including counters and the polled flag.
-            for commands, count in [(idle * 3 + both + "f p ........ .......A\n" + idle * 2, 7),
-                                    (idle * 3 + both, 7), (idle * 3 + "f r ........ R.......\n", 5),
-                                    (idle * 3 + both * 2, 3)]:
-                with self.subTest(frames=count, commands=commands):
-                    movie.write_text(header + commands, encoding="utf-8")
+            movies = [(idle * 3 + both + "f p ........ .......A\n" + idle * 2, 7),
+                      (idle * 3 + both, 7), (idle * 3 + "f r ........ R.......\n", 5),
+                      (idle * 3 + both * 2, 3)]
+            # Exercise the old host boot and the checked image call with
+            # the same commands. Also change the region before power-on.
+            cases = [(fill, "ntsc", commands, count)
+                     for fill in ("fill:05", "fill:00") for commands, count in movies]
+            cases += [("fill:00", "pal", idle * 2 + both, 4),
+                      ("fill:00", "dendy", movies[0][0], 7),
+                      ("fill:00", "ntsc", both, 0),
+                      ("stripes", "ntsc", both, 0)]
+            for fill, region, commands, count in cases:
+                with self.subTest(ram=fill, region=region, frames=count, commands=commands):
+                    settings = header.replace("fill:05", fill).replace("ntsc", region)
+                    movie.write_text(settings + commands, encoding="utf-8")
                     state = folder / "run.bin"
-                    run = harness.ratnes("run", self.rom, "--movie", movie, "--frames", count,
+                    reference = movie
+                    if count == 0:
+                        # run --frames 0 plays to EOF. Search must stop at boot
+                        # even when the supplied movie still has commands.
+                        reference = folder / "empty.rnm"
+                        reference.write_text(settings, encoding="utf-8")
+                    run = harness.ratnes("run", self.rom, "--movie", reference, "--frames", count,
                                          "--save-state", state)
                     self.assertEqual(run.returncode, 0, run.stderr)
                     result = subprocess.run(
@@ -1126,6 +1146,8 @@ class SearchTests(unittest.TestCase):
                          "--goal", "ge:0010:00"],
                         cwd=tmp, capture_output=True, timeout=60)
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    self.assertEqual(b"Boot checked from image" in result.stdout, fill == "fill:00")
+                    self.assertEqual(b"host supplies the boot state" in result.stdout, fill != "fill:00")
                     root = folder / "root.bin"
                     self.assertEqual(root.read_bytes(), state.read_bytes())
                     root.unlink()

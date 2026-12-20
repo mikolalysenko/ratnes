@@ -60,7 +60,7 @@ Out of 22 converted `.pad` files:
   `#2977` (94,369), `#3648` (71,519), `#3665` (67,157), `#3728` (67,116), `#4313` (71,437),
   `#6012` (5,788,209 — also `starts_from_savestate,subframe_input`), `#6555` (65,123).
 
-| Pub | Branch / note | Frames | Offsets (`M/N/F/R`) | Refs agree (non-stack) | Lead | Ending (mode/world/area) |
+| Pub | Branch / note | Frames | Offsets (`M/N/F/R`) | Refs agree (non-stack) | Lead | Ending (`$0770=02, $075F=07, $0760=03`) |
 |---:|---|---:|---|---:|---|---|
 | `#1330` | warps (FCEUX 2.0.2) | 17,868 | `-1/-1/0/0` (rechecked at `0/0/+1`) | `17,866/17,867` at `0/0/+1` | none at `0/0/+1`\* | Yes: all 4 reach `02/07/03` at `17,866` (`17,867` FCEUmm) |
 | `#1332` | warps, walkathon | 24,471 | `0/0/+1/0` | `24,469/24,470` | none | Yes: all 4 reach `02/07/03` at `24,469` (`24,470` FCEUmm) |
@@ -86,21 +86,21 @@ All **21 unique runnable runs** completed (4 skipped: `#4065` and `#4135` are ma
 | Pub | Game | M | Frames | Offsets (`M/N/F/R`) | Refs agree | Lead | Classification |
 |---:|---|---:|---:|---|---:|---|---|
 | `#1834` | Wizardry III: Legacy of Llylgamyn | 4 | 772 | `0/0/+1/0` | `3/771` | none | noise floor (`soft_reset`) |
-| `#2601` | Mega Man | 2 | 1,929 | `-1/-1/0/0` | `1,927/1,928` | `f=8` (12b) | offset mismatch (3 zero-page bytes `08/00`; `0/0/+1`: `594/599`) |
-| `#3050` | Super Mario Bros. 3 | 4 | 29,822 | `-2/-2/-1/0` | `29,791/29,821` | `f=11` (5b) | offset mismatch (4 zero-page bytes `10/00`) |
+| `#2601` | Mega Man | 2 | 1,929 | `-1/-1/0/0` | `1,927/1,928` | `f=8` (12b) | offset mismatch (`$0014/$0016/$0018=08/00`; `0/0/+1`: `594/599`) |
+| `#3050` | Super Mario Bros. 3 | 4 | 29,822 | `-2/-2/-1/0` | `29,791/29,821` | `f=11` (5b) | offset mismatch (`$0017/$0018/$00F5/$00F7=10/00`) |
 | `#3135` | Cosmo Police: Galivan | 1 | 11,031 | `-1/-1/-1/0` | `7/11,030` | `f=50` (144b) | noise floor (`soft_reset`) |
 | `#3528` | Battletoads | 7 | 3,345 | `-1/-1/0/0` | `9/3,344` | `f=2344` (670b) | noise floor (refs disagree at `f=4/14`) |
-| `#3930` | Shadowgate | 4 | 15,451 | `-2/-2/-1/0` | `14,591/15,450` | `f=251` (2b) | offset mismatch (2 zero-page bytes `80/00, 10/00`) |
-| `#4032` | Super Mario Bros. 3 | 4 | 2,201 | `+1/+1/+2/0` | `2,194/2,200` | `f=11` (2b) | offset mismatch (2 zero-page bytes `80/00`; `0/0/+1`: `599/599`) |
+| `#3930` | Shadowgate | 4 | 15,451 | `-2/-2/-1/0` | `14,591/15,450` | `f=251` (2b) | offset mismatch (`$00F5=80/00, $00F7=10/00`) |
+| `#4032` | Super Mario Bros. 3 | 4 | 2,201 | `+1/+1/+2/0` | `2,194/2,200` | `f=11` (2b) | offset mismatch (`$00F6/$00F8=80/00`; `0/0/+1`: `599/599`) |
 | `#4468` | Final Fantasy | 1 | 5,798 | `-2/0/+1/0` | `2/5,796` | none | noise floor (`soft_reset`) |
-| `#4521` | Final Fantasy II | 1 | 16,759 | `0/-2/-2/0` | `6/16,756` | **`f=4` (1b)** | **real 3v1 lead** (1 zero-page byte `00/88`, see §5) |
-| `#4523` | Final Fantasy III | 4 | 21,315 | `+2/-2/-2/0` | `10/21,312` | **`f=4` (1b)** | **real 3v1 lead** (1 zero-page byte `9E/81`, see §5) |
+| `#4521` | Final Fantasy II | 1 | 16,759 | `0/-2/-2/0` | `6/16,756` | **`f=4` (1b)** | **real 3v1 lead** (`$00FF=00/88`, see §5) |
+| `#4523` | Final Fantasy III | 4 | 21,315 | `+2/-2/-2/0` | `10/21,312` | **`f=4` (1b)** | **real 3v1 lead** (`$0081=9E/81`, see §5) |
 | `#4546` | Hokuto no Ken 3 | 1 | 4,523 | `+1/-2/-1/0` | `12/4,522` | `f=3` (1b) | noise floor (`0/0/+1`: `22/599` refs agree) |
 | `#4554` | Super Mario Bros. 3 | 4 | 617 | `0/0/+1/0` | `616/616` | none | clean (`subframe_input`) |
 | `#4567` | Super Mario Bros. 3 | 4 | 126 | `0/0/+1/0` | `125/125` | none | clean (`subframe_input`) |
 | `#5273` | Dragon Warrior | 3 | 28,092 | `0/0/+1/0` | `4/28,091` | none | noise floor (`subframe_input`) |
 | `#5765` | SWAT | 2 | 2,041 | `+1/-1/0/0` | `2,030/2,039` | none | clean (`subframe_input`) |
-| `#5780` | Kaettekita! Gunjin Shougi | 1 | 1,881 | `-1/-1/0/0` | `1,873/1,880` | `f=8` (3b) | offset mismatch (3 zero-page bytes `80/00`; `0/0/+1`: `596/599`) |
+| `#5780` | Kaettekita! Gunjin Shougi | 1 | 1,881 | `-1/-1/0/0` | `1,873/1,880` | `f=8` (3b) | offset mismatch (`$0026/$00F5/$00F7=80/00`; `0/0/+1`: `596/599`) |
 | `#6260` | Wizardry | 1 | 3,012 | `-1/-1/-2/0` | `0/3,010` | none | noise floor (`subframe_input,soft_reset`) |
 | `#6389` | Kirby's Adventure | 4 | 2,044 | `-2/0/+1/0` | `2/2,042` | none | noise floor (`soft_reset`) |
 | `#6460` | Hokuto no Ken 4 | 1 | 26,114 | `-1/-2/-1/0` | `16/26,113` | none | noise floor |
@@ -116,8 +116,8 @@ resumable passes using `tools/compare/sweep/published.py hard_cases`).
 | Pub | Game | M | Frames | Offsets (`M/N/F/R`) | Refs agree | Lead | Classification |
 |---:|---|---:|---:|---|---:|---|---|
 | `#1915` | Indiana Jones and the Last Crusade (Taito) | 1 | 10,670 | `-1/-1/-2/0` | `1,678/10,666` | none | clean (`dropped_frame_power_cycle`) |
-| `#3421` | Adventures of Lolo 2 | 4 | 7,212 | `+1/+1/+2/0` | `7,042/7,211` | `f=304` (3b) | offset mismatch (2 zero-page bytes `10/00`) |
-| `#4211` | Rollerblade Racer | 4 | 15,308 | `-1/-1/0/0` | `138/15,307` | **`f=4` (3b)** | **real 3v1 lead** (3 zero-page bytes, see §5) |
+| `#3421` | Adventures of Lolo 2 | 4 | 7,212 | `+1/+1/+2/0` | `7,042/7,211` | `f=304` (3b) | offset mismatch (`$0008/$000A=10/00`) |
+| `#4211` | Rollerblade Racer | 4 | 15,308 | `-1/-1/0/0` | `138/15,307` | **`f=4` (3b)** | **real 3v1 lead** (`$0025/$0026/$0027`, see §5) |
 | `#4349` | Marble Madness | 7 | 9,739 | `-1/-1/0/0` | `4,241/9,736` | **`f=3756` (11b)** | **real 3v1 lead** (1 frame behind refs, see §5) |
 | `#4850` | Balloon Fight | 0 | 8,794 | `-2/-2/-1/0` | `8,789/8,793` | `f=16` (47b) | offset mismatch (Start timing) |
 | `#4890` | Spot: The Video Game | 1 | 1,547 | `+1/0/+1/0` | `555/1,546` | none | clean |
@@ -159,69 +159,69 @@ total**).
 All byte transitions show `ratnes / mesen / fceumm / nestopia` at aligned frame index.
 
 1. **`Arkanoid (USA)`** (mapper 3, `docs/compare.md` commercial batch; `refs_agree = 599/599`)
-   - Frame `4`, 1 byte (`n600 = 595`): one zero-page byte is `0x00` vs `0x10` in all three
-     references (stays `0x00` vs `0x10` on frames 4–6).
+   - Frame `4`, 1 byte (`n600 = 595`): `$0008 = 0x00` vs `0x10` in all three references (stays
+     `0x00` vs `0x10` on frames 4–6).
    - Suspect: CNROM startup / bus-conflict or power-on vblank timing (`crates/cart/src/board/cnrom.rt`
      `UNPINNED` submapper 0 default; `crates/nes/src/clock.rt` `UNPINNED` access/NMI timing).
 
 2. **`Final Fantasy II`** (mapper 1, extreme `#4521`; `refs_agree = 6/16,756`)
-   - Frame `4`, 1 byte (`n600 = 2`): the game's PPUCTRL (`$2000`) shadow byte in zero page is
-     `0x88, 0x88, 0x00, 0x88` on frames 2–5 in `ratnes` vs `0x88, 0x88, 0x88, 0x88` in all three references.
+   - Frame `4`, 1 byte (`n600 = 2`): `$00FF` (PPUCTRL `$2000` shadow) is `0x88, 0x88, 0x00, 0x88`
+     on frames 2–5 in `ratnes` vs `0x88, 0x88, 0x88, 0x88` in all three references.
    - Suspect: `crates/cart/src/board/mmc1.rt` (`UNPINNED` power-on control register) or
      `crates/nes/src/clock.rt` (`UNPINNED`).
 
 3. **`Final Fantasy III`** (mapper 4, extreme `#4523`; `refs_agree = 10/21,312`)
-   - Frame `4`, 1 byte (`n600 = 6`): one zero-page byte transitions `0x00, 0x9E, 0x9E, 0x00, 0x9E`
-     on frames 2–6 in `ratnes` vs `0x00, 0x9E, 0x81, 0x8E, 0x96` in all three references.
+   - Frame `4`, 1 byte (`n600 = 6`): `$0081` transitions `0x00, 0x9E, 0x9E, 0x00, 0x9E` on frames
+     2–6 in `ratnes` vs `0x00, 0x9E, 0x81, 0x8E, 0x96` in all three references.
    - Suspect: MMC3 startup/PRG-RAM or scanline-counter timing (`crates/cart/src/board/mmc3.rt`
      `UNPINNED`; `mmc3_test_2/4-scanline_timing.nes` `fail 0C` in `tests/expected/blargg.txt`).
 
 4. **`Rollerblade Racer`** (mapper 4, hard case `#4211`; `refs_agree = 138/15,307`)
-   - Frame `4`, 3 bytes (`n600 = 134`): two zero-page bytes read `0x00/0x10` and a third reads
-     `0xFE/0x30`. `ratnes` is 1 frame behind all three references on frames 3–6 (`0x30` arrives at `f=5` instead of
+   - Frame `4`, 3 bytes (`n600 = 134`): `$0025/$0026 = 0x00/0x10`, `$0027 = 0xFE/0x30`. `ratnes`
+     is 1 frame behind all three references on frames 3–6 (`0x30` arrives at `f=5` instead of
      `f=4`).
    - Game note: sprite-only status bar with background disabled (`docs/corpus.md`).
    - Suspect: `crates/cart/src/board/mmc3.rt` (`mmc3_test_2/4-scanline_timing.nes` `fail 0C`) or
      `crates/nes/src/clock.rt` (`UNPINNED`).
 
 5. **`A Nightmare on Elm Street (USA)`** (mapper 7, commercial batch; `refs_agree = 573/599`)
-   - Frame `5`, 5 bytes (`n600 = 568`): five zero-page bytes read `0xFF/0x00`, `0xFF/0x00`,
-     `0xFF/0x10`, `0xFF/0x20`, and `0x00/0x30`. Persists identically on frames 5–7.
+   - Frame `5`, 5 bytes (`n600 = 568`): `$00DF=0xFF/0x00`, `$00E0=0xFF/0x00`, `$00E3=0xFF/0x10`,
+     `$00E4=0xFF/0x20`, `$00E5=0x00/0x30`. Persists identically on frames 5–7.
    - Suspect: AxROM submapper default (`crates/cart/src/board/axrom.rt` `UNPINNED`),
      controller/open-bus bits, or `Ppu::latch_decay_dots` (`UNPINNED`).
 
 6. **`720 Degrees (USA)`** (mapper 1, commercial batch; `refs_agree = 290/598`)
-   - Frame `8`, 5 bytes (`n600 = 12`): two zero-page bytes read `0x06/0xFF`, and three others read
-     `0x90/0x00`, `0x08/0x00`, and `0x20/0xA0`. `ratnes` runs **1 frame behind** all three references
+   - Frame `8`, 5 bytes (`n600 = 12`): `$001A/$001B=0x06/0xFF`, `$0029=0x90/0x00`,
+     `$002A=0x08/0x00`, `$002B=0x20/0xA0`. `ratnes` runs **1 frame behind** all three references
      (at `f=9` `ratnes` matches the refs' `f=8`).
    - Suspect: `crates/cart/src/board/mmc1.rt` (`UNPINNED` power-on control register) or
      `crates/nes/src/clock.rt` (`UNPINNED`).
 
 7. **`StarTropics (USA)`** (mapper 4 / MMC6, commercial batch; `refs_agree = 589/599`)
-   - Frame `15`, 72 bytes (`n600 = 584`): one zero-page byte reads `0x60/0x80`, and an 8-byte
-     zero-page run is zero in `ratnes` vs populated (`0x60, 0xD0, 0x80, 0xD0, ...`) in all three references.
+   - Frame `15`, 72 bytes (`n600 = 584`): `$0034=0x60/0x80`, `$00A6..$00AD` zero in `ratnes` vs
+     populated (`0x60, 0xD0, 0x80, 0xD0, ...`) in all three references.
    - Suspect: **MMC6 WRAM protection** — directly matches `mmc3_test/6-MMC6.nes` `fail 03` in
      `tests/expected/blargg.txt`.
 
 8. **`Mega Man 3 (USA)`** (mapper 4, commercial batch; `refs_agree = 54/599`)
-   - Frame `18`, 1 byte (`n600 = 34`): one zero-page byte reads `0xBE/0xBC` (steps
-     `BD, BB, BE, BA, BD` vs `BB, B9, BC, B7, BB` on frames 16–20).
+   - Frame `18`, 1 byte (`n600 = 34`): `$007C = 0xBE/0xBC` (steps `BD, BB, BE, BA, BD` vs
+     `BB, B9, BC, B7, BB` on frames 16–20).
    - Suspect: MMC3 IRQ timing (`mmc3_test_2/4-scanline_timing.nes` `fail 0C`) or
      `crates/nes/src/clock.rt` (`UNPINNED`).
 
 9. **`DuckTales (USA)`** (mapper 2, commercial batch; `refs_agree = 595/599`)
-   - Frame `299`, 95 bytes (`n600 = 296`): two zero-page bytes are cleared 1 frame early (`f=299` in
-     `ratnes` vs `f=300` in all three refs); the next two remain `0xC9/0x95` vs `0x23/0x8E`.
+   - Frame `299`, 95 bytes (`n600 = 296`): `$0000/$0001` cleared 1 frame early (`f=299` in `ratnes`
+     vs `f=300` in all three refs); `$0002/$0003` remain `0xC9/0x95` vs `0x23/0x8E`.
    - Suspect: `crates/cart/src/board/uxrom.rt` (`UNPINNED` submapper 0) or
      `crates/nes/src/clock.rt` (`UNPINNED`).
 
 10. **`3-D WorldRunner (USA)`** (mapper 2, commercial batch; `refs_agree = 582/599`)
     - Frame `312`, 110 bytes (`n600 = 286`): after the frame-300 Start press, `ratnes` is **1 frame
-      behind** all three references (`f=313` in `ratnes` equals `f=312` in all three refs on
-      the four reported zero-page bytes: `0x08`, `0x7E`, `0xFF`, `0x01`).
+      behind** all three references (`f=313` in `ratnes` equals `f=312` in all three refs:
+      `$0020=0x08, $0022=0x7E, $002E=0xFF, $002F=0x01`).
     - Suspect: `crates/nes/src/clock.rt` (`UNPINNED` access/NMI sample timing) or
       `crates/cart/src/board/uxrom.rt` (`UNPINNED`).
 
 *(11th verified lead, beyond top 10: **`Marble Madness`**, mapper 7, hard case `#4349`,
 `refs_agree = 4,241/9,736`, frame `3756`, 11 bytes — `ratnes` is 1 frame behind all three
-references: `f=3757` matches `f=3756` on the four reported zero-page bytes: `0x88`, `0x00`, `0x09`, `0x0B`.)*
+references: `f=3757` matches `f=3756` on `$0001=0x88, $0003=0x00, $000F=0x09, $0014=0x0B`.)*
