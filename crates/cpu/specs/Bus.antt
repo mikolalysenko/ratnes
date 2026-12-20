@@ -1,0 +1,309 @@
+-- Bus-oracle instruction semantics: generalizes the pure-memory refinement
+-- (`specs/Refinement.antt`) to an arbitrary stateful bus where reads need not
+-- return what was last written (e.g. PPU `$2002`, controllers `$4016/$4017`,
+-- APU `$4015`, mapper registers) and may have arbitrary side effects.
+--
+-- The instruction emits exactly the accesses of `trace_instr_bus` in order,
+-- and the resulting registers depend only on the registers before and on the
+-- bytes returned by the read cycles (`rd : ℕ → ℕ`, indexed by cycle offset).
+--
+-- Sources:
+-- - https://www.nesdev.org/6502_cpu.txt
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_I, FLAG_U, branch_cond, norm_p, set_nz_p, with_flag
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, OPhp, OPlp, Op, Regs,
+    abs_addr, abx_addr, aby_addr, apply_imp, apply_read, apply_rmw,
+    branch_page_crossed, branch_tag, branch_target, hi8, is_rmw, is_store,
+    lo8, mem_write, page_crossed, pull_s, push_s, stack_addr, store_byte,
+    u16_of, wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.CycleStep use
+    Core, PhExec, PhFetch, core_clock_official, core_pins, core_regs,
+    is_official_opcode
+from Rattle.cpu.specs.Refinement use PinOut
+
+-- ---------------------------------------------------------------------------
+-- Stateful bus abstraction and per-cycle read oracle
+-- ---------------------------------------------------------------------------
+
+-- Any stateful bus (including the full NES console bus): reads return a byte
+-- `< 256` and a new bus state; writes update the bus state.
+pub record BusModel (B : Type 0) : Type 0 where
+  pub read : B → ℕ → ℕ × B
+  pub write : B → ℕ → ℕ → B
+  pub read_lt : (b : B) (addr : ℕ) → (read b addr).0 < 256
+
+-- Bounded memory `(Mem, ∀ a, m a < 256)` used to specialize `BusModel` to `Mem`.
+pub record BoundedMem : Type 0 where
+  pub mem : Mem
+  pub bound : (a : ℕ) → mem a < 256
+
+-- One system bus cycle driven by `(pins, clock)` against a stateful bus `bm`.
+abbrev pub step_impl_bus : {S B : Type 0}
+    → BusModel B → (S → PinOut) → (S → ℕ → S) → S → B → BusOp × (S × B)
+step_impl_bus bm pins clock s b =
+    let p = pins s in
+    cond p.write
+        (Write p.addr p.pin_data, (clock s p.pin_data, bm.write b p.addr p.pin_data))
+        (let rb = bm.read b p.addr in (Read p.addr, (clock s rb.0, rb.1)))
+
+abbrev pub run_impl_bus : {S B : Type 0}
+    → BusModel B → (S → PinOut) → (S → ℕ → S) → ℕ → S → B → List BusOp × (S × B)
+run_impl_bus _ _ _ zero s b = ([], (s, b))
+run_impl_bus bm pins clock (suc n) s b =
+    let s1 = step_impl_bus bm pins clock s b in
+    let rest = run_impl_bus bm pins clock n s1.1.0 s1.1.1 in
+    (s1.0 ∷ rest.0, rest.1)
+
+-- State of `(S, B)` after `k` cycles.
+abbrev pub bus_after : {S B : Type 0}
+    → BusModel B → (S → PinOut) → (S → ℕ → S) → ℕ → S → B → S × B
+bus_after _ _ _ zero s b = (s, b)
+bus_after bm pins clock (suc k) s b =
+    let s1 = (step_impl_bus bm pins clock s b).1 in
+    bus_after bm pins clock k s1.0 s1.1
+
+-- Concrete read-response oracle: byte read on cycle `k` (`0` on write cycles).
+abbrev pub oracle_of_impl : {S B : Type 0}
+    → BusModel B → (S → PinOut) → (S → ℕ → S) → S → B → ℕ → ℕ
+oracle_of_impl bm pins clock s b k =
+    let sb = bus_after bm pins clock k s b in
+    let p = pins sb.0 in
+    cond p.write 0 (bm.read sb.1 p.addr).0
+
+-- Step the AnTT cycle model using a per-cycle read oracle `rd : ℕ → ℕ`.
+abbrev pub step_core_oracle : Core → ℕ → BusOp × Core
+step_core_oracle c d_read =
+    elim (core_pins c) [
+      | Read addr ↦ (Read addr, core_clock_official c d_read)
+      | Write addr val ↦ (Write addr val, core_clock_official c val)
+    ]
+
+abbrev pub run_core_oracle : ℕ → ℕ → Core → (ℕ → ℕ) → List BusOp × Core
+run_core_oracle zero _ c _ = ([], c)
+run_core_oracle (suc n) k c rd =
+    let s1 = step_core_oracle c (rd k) in
+    let rest = run_core_oracle n (suc k) s1.1 rd in
+    (s1.0 ∷ rest.0, rest.1)
+
+abbrev pub official_for_n_oracle : ℕ → ℕ → Core → (ℕ → ℕ) → Type 0
+official_for_n_oracle zero _ _ _ = true ≡ true
+official_for_n_oracle (suc n) k c rd =
+    (c.phase ≡ PhFetch → is_official_opcode (rd k) ≡ true)
+    × official_for_n_oracle n (suc k) (step_core_oracle c (rd k)).1 rd
+
+abbrev pub no_fetch_in_tail_oracle : ℕ → ℕ → Core → (ℕ → ℕ) → Bool
+no_fetch_in_tail_oracle zero _ _ _ = true
+no_fetch_in_tail_oracle (suc n) k c rd =
+    let ok : Bool = elim c.phase [ | PhFetch ↦ false | _ ↦ true ] in
+    ok && no_fetch_in_tail_oracle n (suc k) (step_core_oracle c (rd k)).1 rd
+
+-- ---------------------------------------------------------------------------
+-- Bus-oracle instruction trace and register transition (Layer 2 + Layer 3)
+-- ---------------------------------------------------------------------------
+
+abbrev unfixed_addr_bus : ℕ → ℕ → ℕ
+unfixed_addr_bus base idx = u16_of ((lo8 base + idx) % 256) (hi8 base)
+
+abbrev access_tail_bus : Regs → Op → ℕ → ℕ → (ℕ → ℕ) → List BusOp
+access_tail_bus r op eff k rd =
+    cond (is_store op)
+        (Write eff (store_byte r op) ∷ [])
+        (cond (is_rmw op)
+            (let old_val = rd k in
+             let new_val = (apply_rmw r op old_val).1 in
+             Read eff ∷ Write eff old_val ∷ Write eff new_val ∷ [])
+            (Read eff ∷ []))
+
+abbrev exec_tail_bus : Regs → Op → ℕ → (ℕ → ℕ) → Regs
+exec_tail_bus r op k rd =
+    cond (is_store op) r
+        (cond (is_rmw op) (apply_rmw r op (rd k)).0
+            (apply_read r op (rd k)))
+
+abbrev pub trace_instr_bus : Regs → Instr → (ℕ → ℕ) → List BusOp
+trace_instr_bus r instr rd =
+    let pc0 = r.pc in
+    let pc1 = wrap16_add pc0 1 in
+    let pc2 = wrap16_add pc0 2 in
+    let b1 = rd 1 in
+    let b2 = rd 2 in
+    elim instr.mode [
+      | MImp ↦ Read pc0 ∷ Read pc1 ∷ []
+      | MAcc ↦ Read pc0 ∷ Read pc1 ∷ []
+      | MImm ↦ Read pc0 ∷ Read pc1 ∷ []
+      | MZp ↦ Read pc0 ∷ Read pc1 ∷ access_tail_bus r instr.op (zp_addr b1) 2 rd
+      | MZpx ↦ Read pc0 ∷ Read pc1 ∷ Read (zp_addr b1) ∷ access_tail_bus r instr.op (zpx_addr b1 r.x) 3 rd
+      | MZpy ↦ Read pc0 ∷ Read pc1 ∷ Read (zp_addr b1) ∷ access_tail_bus r instr.op (zpy_addr b1 r.y) 3 rd
+      | MAbs ↦ Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ access_tail_bus r instr.op (abs_addr b1 b2) 3 rd
+      | MAbx ↦
+          let base = abs_addr b1 b2 in
+          let eff = abx_addr b1 b2 r.x in
+          let unfixed = unfixed_addr_bus base r.x in
+          let need_dummy = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed base r.x)) in
+          Read pc0 ∷ Read pc1 ∷ Read pc2
+            ∷ cond need_dummy (Read unfixed ∷ access_tail_bus r instr.op eff 4 rd)
+                              (access_tail_bus r instr.op eff 3 rd)
+      | MAby ↦
+          let base = abs_addr b1 b2 in
+          let eff = aby_addr b1 b2 r.y in
+          let unfixed = unfixed_addr_bus base r.y in
+          let need_dummy = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed base r.y)) in
+          Read pc0 ∷ Read pc1 ∷ Read pc2
+            ∷ cond need_dummy (Read unfixed ∷ access_tail_bus r instr.op eff 4 rd)
+                              (access_tail_bus r instr.op eff 3 rd)
+      | MIzx ↦
+          let ptr = (b1 + r.x) % 256 in
+          let eff = u16_of (rd 3) (rd 4) in
+          Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ptr ∷ Read ((ptr + 1) % 256)
+            ∷ access_tail_bus r instr.op eff 5 rd
+      | MIzy ↦
+          let lo = rd 2 in
+          let hi = rd 3 in
+          let base = u16_of lo hi in
+          let eff = u16_of ((lo + r.y) % 256) ((hi + cond (page_crossed base r.y) 1 0) % 256) in
+          let unfixed = unfixed_addr_bus base r.y in
+          let need_dummy = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed base r.y)) in
+          Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256)
+            ∷ cond need_dummy (Read unfixed ∷ access_tail_bus r instr.op eff 5 rd)
+                              (access_tail_bus r instr.op eff 4 rd)
+      | MRel ↦
+          let taken = branch_cond (branch_tag instr.op) r.p in
+          let target = branch_target pc2 b1 in
+          let crossed = branch_page_crossed pc2 b1 in
+          let unfixed = u16_of (lo8 target) (hi8 pc2) in
+          cond taken
+              (cond crossed
+                  (Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ [])
+                  (Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ []))
+              (Read pc0 ∷ Read pc1 ∷ [])
+      | MJmpAbs ↦ Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ []
+      | MJmpInd ↦
+          let p0 = u16_of b1 b2 in
+          let p1 = u16_of ((b1 + 1) % 256) b2 in
+          Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read p0 ∷ Read p1 ∷ []
+      | MJsr ↦
+          Read pc0 ∷ Read pc1 ∷ Read (stack_addr r.s)
+            ∷ Write (stack_addr r.s) (hi8 pc2)
+            ∷ Write (stack_addr (push_s r.s)) (lo8 pc2)
+            ∷ Read pc2 ∷ []
+      | MRts ↦
+          let s1 = pull_s r.s in
+          let s2 = pull_s s1 in
+          let ret = u16_of (rd 3) (rd 4) in
+          Read pc0 ∷ Read pc1 ∷ Read (stack_addr r.s)
+            ∷ Read (stack_addr s1) ∷ Read (stack_addr s2) ∷ Read ret ∷ []
+      | MRti ↦
+          let s1 = pull_s r.s in
+          let s2 = pull_s s1 in
+          let s3 = pull_s s2 in
+          Read pc0 ∷ Read pc1 ∷ Read (stack_addr r.s)
+            ∷ Read (stack_addr s1) ∷ Read (stack_addr s2) ∷ Read (stack_addr s3) ∷ []
+      | MPush ↦
+          let val : ℕ = elim instr.op [
+            | OPhp ↦ with_flag (with_flag r.p FLAG_U true) FLAG_B true
+            | _ ↦ r.a
+          ] in
+          Read pc0 ∷ Read pc1 ∷ Write (stack_addr r.s) val ∷ []
+      | MPull ↦
+          Read pc0 ∷ Read pc1 ∷ Read (stack_addr r.s) ∷ Read (stack_addr (pull_s r.s)) ∷ []
+      | MBrk ↦
+          let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B true in
+          Read pc0 ∷ Read pc1
+            ∷ Write (stack_addr r.s) (hi8 pc2)
+            ∷ Write (stack_addr (push_s r.s)) (lo8 pc2)
+            ∷ Write (stack_addr (push_s (push_s r.s))) p_push
+            ∷ Read 65534 ∷ Read 65535 ∷ []
+    ]
+
+abbrev pub exec_instr_bus : Regs → Instr → (ℕ → ℕ) → Regs
+exec_instr_bus r instr rd =
+    let pc0 = r.pc in
+    let pc1 = wrap16_add pc0 1 in
+    let pc2 = wrap16_add pc0 2 in
+    let pc3 = wrap16_add pc0 3 in
+    let b1 = rd 1 in
+    let b2 = rd 2 in
+    elim instr.mode [
+      | MImp ↦ apply_imp (record r { pc = pc1 }) instr.op
+      | MAcc ↦ apply_imp (record r { pc = pc1 }) instr.op
+      | MImm ↦ apply_read (record r { pc = pc2 }) instr.op b1
+      | MZp ↦ exec_tail_bus (record r { pc = pc2 }) instr.op 2 rd
+      | MZpx ↦ exec_tail_bus (record r { pc = pc2 }) instr.op 3 rd
+      | MZpy ↦ exec_tail_bus (record r { pc = pc2 }) instr.op 3 rd
+      | MAbs ↦ exec_tail_bus (record r { pc = pc3 }) instr.op 3 rd
+      | MAbx ↦
+          let need_dummy = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed (abs_addr b1 b2) r.x)) in
+          exec_tail_bus (record r { pc = pc3 }) instr.op (cond need_dummy 4 3) rd
+      | MAby ↦
+          let need_dummy = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed (abs_addr b1 b2) r.y)) in
+          exec_tail_bus (record r { pc = pc3 }) instr.op (cond need_dummy 4 3) rd
+      | MIzx ↦ exec_tail_bus (record r { pc = pc2 }) instr.op 5 rd
+      | MIzy ↦
+          let base = u16_of (rd 2) (rd 3) in
+          let need_dummy = cond (is_store instr.op) true (cond (is_rmw instr.op) true (page_crossed base r.y)) in
+          exec_tail_bus (record r { pc = pc2 }) instr.op (cond need_dummy 5 4) rd
+      | MRel ↦
+          let taken = branch_cond (branch_tag instr.op) r.p in
+          cond taken (record r { pc = branch_target pc2 b1 }) (record r { pc = pc2 })
+      | MJmpAbs ↦ record r { pc = u16_of b1 b2 }
+      | MJmpInd ↦ record r { pc = u16_of (rd 3) (rd 4) }
+      | MJsr ↦ record r { s = push_s (push_s r.s); pc = u16_of b1 (rd 5) }
+      | MRts ↦ record r { s = pull_s (pull_s r.s); pc = wrap16_add (u16_of (rd 3) (rd 4)) 1 }
+      | MRti ↦ record r { s = pull_s (pull_s (pull_s r.s)); p = norm_p (rd 3); pc = u16_of (rd 4) (rd 5) }
+      | MPush ↦ record r { s = push_s r.s; pc = pc1 }
+      | MPull ↦
+          let s1 = pull_s r.s in
+          let v = rd 3 in
+          elim instr.op [
+            | OPlp ↦ record r { s = s1; p = norm_p v; pc = pc1 }
+            | _ ↦ record r { s = s1; a = v; p = set_nz_p r.p v; pc = pc1 }
+          ]
+      | MBrk ↦
+          record r {
+            s = push_s (push_s (push_s r.s));
+            p = with_flag r.p FLAG_I true;
+            pc = u16_of (rd 5) (rd 6);
+          }
+    ]
+
+abbrev pub cycles_instr_bus : Regs → Instr → (ℕ → ℕ) → ℕ
+cycles_instr_bus r instr rd = length (trace_instr_bus r instr rd)
+
+-- 7-cycle NMI result over a bus read oracle (`rd 5` = $FFFA, `rd 6` = $FFFB).
+abbrev pub exec_nmi_bus : Regs → (ℕ → ℕ) → Regs
+exec_nmi_bus r rd =
+    record r {
+      s = push_s (push_s (push_s r.s));
+      p = with_flag r.p FLAG_I true;
+      pc = u16_of (rd 5) (rd 6);
+    }
+
+-- End-to-end bus-oracle instruction refinement record (no `official_for_n`
+-- premise and no `MJsr` non-aliasing premise).
+pub record BusInstrOk {S B : Type 0} (abs : S → Core) (quiet : S → Type 0)
+    (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S)
+    (s : S) (b : B) (r : Regs) (instr : Instr) : Type 0 where
+  pub trace_eq :
+    let rd = oracle_of_impl bm pins clock s b in
+    (run_impl_bus bm pins clock (cycles_instr_bus r instr rd) s b).0
+      ≡ trace_instr_bus r instr rd
+  pub phase_eq :
+    let rd = oracle_of_impl bm pins clock s b in
+    (abs (run_impl_bus bm pins clock (cycles_instr_bus r instr rd) s b).1.0).phase ≡ PhFetch
+  pub regs_eq :
+    let rd = oracle_of_impl bm pins clock s b in
+    core_regs (abs (run_impl_bus bm pins clock (cycles_instr_bus r instr rd) s b).1.0)
+      ≡ exec_instr_bus r instr rd
+  pub quiet_ok :
+    let rd = oracle_of_impl bm pins clock s b in
+    quiet (run_impl_bus bm pins clock (cycles_instr_bus r instr rd) s b).1.0

@@ -1,0 +1,1620 @@
+-- Bus-oracle instruction refinement proofs:
+--   1. `run_impl_bus_refines_run_core_oracle`: any `(pins, clock)` satisfying
+--      `Cpu::pins` and `Cpu::clock`'s proved contracts steps in exact lockstep
+--      with `specs.Bus.run_core_oracle` against ANY stateful `BusModel B`
+--      (reads need not return what was last written).
+--   2. `oracle_cycles_ok`: for all 151 official opcodes (all 20 modes),
+--      `run_core_oracle` emits `trace_instr_bus`, ends in `PhFetch` with
+--      `exec_instr_bus` registers, AND satisfies `official_for_n_oracle`
+--      (discharging `official_for_n` automatically, with NO `MJsr`
+--      non-aliasing precondition).
+--   3. `official_impl_bus_eq_exec_instr`: combines (1) and (2) for any
+--      stateful bus.
+--   4. `nmi_oracle_cycles_ok` and `nmi_impl_bus_eq_exec_nmi`: 7-cycle NMI
+--      entry over any stateful bus.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from RattleIntegers.Integer use modulo, pos, ◌+ℤ◌
+from native.Bool use all_below, eqb, leb, of_all_below
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, branch_cond, norm_p, set_nz_p, with_flag
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, OBrk, OPhp, OPlp, Op, Regs,
+    abs_addr, abx_addr, aby_addr, apply_imp, apply_read, apply_rmw,
+    branch_page_crossed, branch_tag, branch_target, decode_official, hi8,
+    is_rmw, is_store, lo8, mode_tag, op_tag, page_crossed, pull_s, push_s,
+    stack_addr, store_byte, u16_of, wrap16_add, zp_addr, zpx_addr, zpy_addr
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_nmi
+from Rattle.cpu.specs.CycleStep use
+    Core, IKBrk, IKNmi, PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_addr, bus_data, bus_write, core_clock_official, core_pins, core_regs,
+    exec_imp_spec, exec_read_spec, exec_rmw_spec, fetch_core, int_core,
+    is_official_exec, is_official_opcode, official_pins_ok, store_val_spec
+from Rattle.cpu.specs.Refinement use ImplRefinesClock, ImplRefinesPins, PinOut
+from Rattle.cpu.specs.Bus use
+    BusInstrOk, BusModel, bus_after, cycles_instr_bus, exec_instr_bus, exec_nmi_bus,
+    no_fetch_in_tail_oracle, official_for_n_oracle, oracle_of_impl,
+    run_core_oracle, run_impl_bus, step_core_oracle, step_impl_bus,
+    trace_instr_bus, unfixed_addr_bus
+from Rattle.cpu.crate.proofs.CycleProofs use
+    all_branch_tags_ok, all_brk_op_ok, all_no_zpy_rmw, apply_rmw_only_p,
+    check_branch_tag, check_brk_op, decode_brk_is_zero, decode_zpy_not_rmw,
+    exec_imp_at, exec_read_at, exec_rmw_at, hi8_u16_of, lo8_u16_of,
+    modulo_lt_65536, pull_op_eq, push_op_eq, store_val_at, u16_of_lo_hi,
+    wrap16_add_1_1, wrap16_add_1_2, wrap16_add_2_1
+from Rattle.cpu.crate.proofs.RefinementProofs use
+    bus_read_fetch_addr, bus_write_not_fetch, phase_not_jammed_fetch,
+    step_preserves_not_jammed, step_preserves_pins_ok
+
+-- ---------------------------------------------------------------------------
+-- Part 1: Generic single-step and multi-cycle lockstep refinement on `BusModel`
+-- ---------------------------------------------------------------------------
+
+run_core_oracle_suc : (n k : ℕ) (c : Core) (rd : ℕ → ℕ)
+    → run_core_oracle n (suc k) c rd ≡ run_core_oracle n k c (λ i. rd (suc i))
+run_core_oracle_suc zero _ _ _ = refl
+run_core_oracle_suc (suc n) k c rd =
+    let s1 = step_core_oracle c (rd (suc k)) in
+    ap (λ rest. (s1.0 ∷ rest.0, rest.1)) (run_core_oracle_suc n (suc k) s1.1 rd)
+
+official_for_n_oracle_suc : (n k : ℕ) (c : Core) (rd : ℕ → ℕ)
+    → official_for_n_oracle n (suc k) c rd
+    → official_for_n_oracle n k c (λ i. rd (suc i))
+official_for_n_oracle_suc zero _ _ _ _ = refl
+official_for_n_oracle_suc (suc n) k c rd h =
+    let s1 = step_core_oracle c (rd (suc k)) in
+    (h.0, official_for_n_oracle_suc n (suc k) s1.1 rd h.1)
+
+pub record BusStepOk {S B : Type 0} (abs : S → Core) (quiet : S → Type 0)
+    (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S) (s : S) (b : B) : Type 0 where
+  pub bus_eq : (step_impl_bus bm pins clock s b).0
+               ≡ (step_core_oracle (abs s) (oracle_of_impl bm pins clock s b 0)).0
+  pub core_eq : abs (step_impl_bus bm pins clock s b).1.0
+                ≡ (step_core_oracle (abs s) (oracle_of_impl bm pins clock s b 0)).1
+  pub quiet_ok : quiet (step_impl_bus bm pins clock s b).1.0
+  pub exec_ok : (abs (step_impl_bus bm pins clock s b).1.0).phase ≡ PhExec
+                → is_official_exec (abs (step_impl_bus bm pins clock s b).1.0).mode
+                                   (abs (step_impl_bus bm pins clock s b).1.0).op ≡ true
+  pub nj_ok : (abs (step_impl_bus bm pins clock s b).1.0).phase ≡ PhJammed → ⊥
+  pub pins_ok : official_pins_ok (abs (step_impl_bus bm pins clock s b).1.0).mode
+                                 (abs (step_impl_bus bm pins clock s b).1.0).op ≡ true
+
+step_impl_bus_one : {S B : Type 0}
+    (abs : S → Core) (quiet : S → Type 0) (bm : BusModel B)
+    (pins : S → PinOut) (clock : S → ℕ → S)
+    → ImplRefinesPins abs pins
+    → ImplRefinesClock abs quiet clock
+    → (s : S) (b : B) (bus : BusOp)
+    → core_pins (abs s) ≡ bus
+    → quiet s
+    → ((abs s).phase ≡ PhJammed → ⊥)
+    → ((abs s).phase ≡ PhExec → is_official_exec (abs s).mode (abs s).op ≡ true)
+    → official_pins_ok (abs s).mode (abs s).op ≡ true
+    → ((abs s).phase ≡ PhFetch → is_official_opcode (oracle_of_impl bm pins clock s b 0) ≡ true)
+    → BusStepOk abs quiet bm pins clock s b
+step_impl_bus_one abs quiet bm pins clock hpins hclock s b (Read addr) hbus hq hnj hex hpok hoff =
+    let hp = hpins s hpok in
+    let hnw : (pins s).write ≡ false = hp.1 ∙ ap bus_write hbus in
+    let ha : (pins s).addr ≡ addr = hp.0 ∙ ap bus_addr hbus in
+    let hrd : oracle_of_impl bm pins clock s b 0 ≡ (bm.read b (pins s).addr).0 = grind_qf only hnw in
+    let hoff_r : (abs s).phase ≡ PhFetch → is_official_opcode (bm.read b (pins s).addr).0 ≡ true =
+      λ hf. subst (λ v. is_official_opcode v ≡ true) hrd (hoff hf) in
+    let hc = hclock s (bm.read b (pins s).addr).0 hq hnj hex hoff_r in
+    let hnj' = step_preserves_not_jammed (abs s) (bm.read b (pins s).addr).0 hnj hoff_r in
+    let hpok' = step_preserves_pins_ok (abs s) (bm.read b (pins s).addr).0 hnj hex hpok hoff_r in
+    record {
+      bus_eq = grind_qf only (hbus, hnw, ha);
+      core_eq = grind_qf only (hbus, hnw, hrd, hc.0);
+      quiet_ok = grind_qf only (hbus, hnw, hc.1);
+      exec_ok = grind_qf only (hbus, hnw, hc.2);
+      nj_ok = grind_qf only (hbus, hnw, hc.0, hnj');
+      pins_ok = grind_qf only (hbus, hnw, hc.0, hpok');
+    }
+step_impl_bus_one abs quiet bm pins clock hpins hclock s b (Write addr val) hbus hq hnj hex hpok hoff =
+    let hp = hpins s hpok in
+    let hw : (pins s).write ≡ true = hp.1 ∙ ap bus_write hbus in
+    let ha : (pins s).addr ≡ addr = hp.0 ∙ ap bus_addr hbus in
+    let hd : (pins s).pin_data ≡ val = hp.2 hw ∙ ap bus_data hbus in
+    let hoff_v : (abs s).phase ≡ PhFetch → is_official_opcode val ≡ true =
+      λ hf. grind_qf only (bus_write_not_fetch (abs s) addr val hbus hf) in
+    let hc = hclock s val hq hnj hex hoff_v in
+    let hnj' = step_preserves_not_jammed (abs s) val hnj hoff_v in
+    let hpok' = step_preserves_pins_ok (abs s) val hnj hex hpok hoff_v in
+    record {
+      bus_eq = grind_qf only (hbus, hw, ha, hd);
+      core_eq = grind_qf only (hbus, hw, hd, hc.0);
+      quiet_ok = grind_qf only (hbus, hw, hd, hc.1);
+      exec_ok = grind_qf only (hbus, hw, hd, hc.2);
+      nj_ok = grind_qf only (hbus, hw, hd, hc.0, hnj');
+      pins_ok = grind_qf only (hbus, hw, hd, hc.0, hpok');
+    }
+
+pub record BusRunOk {S B : Type 0} (abs : S → Core) (quiet : S → Type 0)
+    (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S) (n : ℕ) (s : S) (b : B) : Type 0 where
+  pub trace_eq :
+    (run_impl_bus bm pins clock n s b).0
+      ≡ (run_core_oracle n 0 (abs s) (oracle_of_impl bm pins clock s b)).0
+  pub core_eq :
+    abs (run_impl_bus bm pins clock n s b).1.0
+      ≡ (run_core_oracle n 0 (abs s) (oracle_of_impl bm pins clock s b)).1
+  pub quiet_ok : quiet (run_impl_bus bm pins clock n s b).1.0
+
+pub run_impl_bus_refines_run_core_oracle
+    : {S B : Type 0} → (abs : S → Core) (quiet : S → Type 0)
+      (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S)
+    → ImplRefinesPins abs pins
+    → ImplRefinesClock abs quiet clock
+    → (n : ℕ) (s : S) (b : B)
+    → quiet s
+    → ((abs s).phase ≡ PhJammed → ⊥)
+    → ((abs s).phase ≡ PhExec → is_official_exec (abs s).mode (abs s).op ≡ true)
+    → official_pins_ok (abs s).mode (abs s).op ≡ true
+    → official_for_n_oracle n 0 (abs s) (oracle_of_impl bm pins clock s b)
+    → BusRunOk abs quiet bm pins clock n s b
+run_impl_bus_refines_run_core_oracle abs quiet bm pins clock hpins hclock zero s b hq _ _ _ _ =
+    record { trace_eq = refl; core_eq = refl; quiet_ok = hq }
+run_impl_bus_refines_run_core_oracle abs quiet bm pins clock hpins hclock (suc n) s b hq hnj hex hpok hoff =
+    let rd = oracle_of_impl bm pins clock s b in
+    let h1 = step_impl_bus_one abs quiet bm pins clock hpins hclock s b (core_pins (abs s)) refl hq hnj hex hpok hoff.0 in
+    let si = step_impl_bus bm pins clock s b in
+    let ss = step_core_oracle (abs s) (rd 0) in
+    let rd_tail : ℕ → ℕ = λ i. rd (suc i) in
+    let hoff_shift : official_for_n_oracle n 0 ss.1 rd_tail =
+      official_for_n_oracle_suc n 0 ss.1 rd hoff.1 in
+    let hoff_rest : official_for_n_oracle n 0 (abs si.1.0) rd_tail =
+      subst (λ c. official_for_n_oracle n 0 c rd_tail) (sym h1.core_eq) hoff_shift in
+    let ih = run_impl_bus_refines_run_core_oracle abs quiet bm pins clock hpins hclock n
+                si.1.0 si.1.1 h1.quiet_ok h1.nj_ok h1.exec_ok h1.pins_ok hoff_rest in
+    let hshift = run_core_oracle_suc n 0 ss.1 rd in
+    record {
+      trace_eq =
+        ap (λ x. x ∷ (run_impl_bus bm pins clock n si.1.0 si.1.1).0) h1.bus_eq
+        ∙ ap (λ xs. ss.0 ∷ xs) ih.trace_eq
+        ∙ ap (λ c. ss.0 ∷ (run_core_oracle n 0 c rd_tail).0) h1.core_eq
+        ∙ ap (λ p. ss.0 ∷ p.0) (sym hshift);
+      core_eq =
+        ih.core_eq
+        ∙ ap (λ c. (run_core_oracle n 0 c rd_tail).1) h1.core_eq
+        ∙ ap (λ p. p.1) (sym hshift);
+      quiet_ok = ih.quiet_ok;
+    }
+
+pub no_fetch_to_official_for_n_oracle : (n k : ℕ) (c : Core) (rd : ℕ → ℕ)
+    → no_fetch_in_tail_oracle n k c rd ≡ true
+    → official_for_n_oracle n k c rd
+no_fetch_to_official_for_n_oracle zero _ _ _ _ = refl
+no_fetch_to_official_for_n_oracle (suc n) k c rd h =
+    let hnow : (c.phase ≡ PhFetch → is_official_opcode (rd k) ≡ true) =
+      λ hf. grind_qf only (h, hf) in
+    let hrest : no_fetch_in_tail_oracle n (suc k) (step_core_oracle c (rd k)).1 rd ≡ true =
+      grind_qf only h in
+    (hnow, no_fetch_to_official_for_n_oracle n (suc k) (step_core_oracle c (rd k)).1 rd hrest)
+
+-- ---------------------------------------------------------------------------
+-- Part 2: Bus-oracle cycle theorems for all 20 official modes (151 opcodes)
+-- ---------------------------------------------------------------------------
+
+abbrev OracleCycleOk : Regs → Instr → (ℕ → ℕ) → Type 0
+OracleCycleOk r instr rd =
+    let n = cycles_instr_bus r instr rd in
+    let out = run_core_oracle n 0 (fetch_core r) rd in
+    (out.0 ≡ trace_instr_bus r instr rd)
+    × (out.1.phase ≡ PhFetch)
+    × (core_regs out.1 ≡ exec_instr_bus r instr rd)
+    × official_for_n_oracle n 0 (fetch_core r) rd
+
+oracle_cycle_ok_of : (r : Regs) (instr : Instr) (rd : ℕ → ℕ)
+    (n : ℕ) (tr : List BusOp) (regs' : Regs)
+    → cycles_instr_bus r instr rd ≡ n
+    → trace_instr_bus r instr rd ≡ tr
+    → exec_instr_bus r instr rd ≡ regs'
+    → (run_core_oracle n 0 (fetch_core r) rd).0 ≡ tr
+    → (run_core_oracle n 0 (fetch_core r) rd).1.phase ≡ PhFetch
+    → core_regs (run_core_oracle n 0 (fetch_core r) rd).1 ≡ regs'
+    → official_for_n_oracle n 0 (fetch_core r) rd
+    → OracleCycleOk r instr rd
+oracle_cycle_ok_of r instr rd n tr regs' hn htr hreg h0 h1 h2 h3 =
+    subst (λ m.
+        (run_core_oracle m 0 (fetch_core r) rd).0 ≡ trace_instr_bus r instr rd
+        × (run_core_oracle m 0 (fetch_core r) rd).1.phase ≡ PhFetch
+        × core_regs (run_core_oracle m 0 (fetch_core r) rd).1 ≡ exec_instr_bus r instr rd
+        × official_for_n_oracle m 0 (fetch_core r) rd)
+      (sym hn)
+      (h0 ∙ sym htr, h1, h2 ∙ sym hreg, h3)
+
+fetch_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (instr : Instr)
+    → decode_official (rd 0) ≡ some instr
+    → (eqb (mode_tag instr.mode instr.op) 33 ≡ false)
+    → step_core_oracle (fetch_core r) (rd 0)
+      ≡ (Read r.pc,
+         record (fetch_core r) {
+           opcode = rd 0;
+           mode = mode_tag instr.mode instr.op;
+           op = op_tag instr.op;
+           pc = wrap16_add r.pc 1;
+           phase = PhExec;
+           step = 1;
+         })
+fetch_oracle_ok r rd instr hdec hnot33 =
+    grind_qf only (hdec, hnot33)
+
+oracle_decode_is_official : (op : ℕ) (instr : Instr)
+    → decode_official op ≡ some instr → is_official_opcode op ≡ true
+oracle_decode_is_official op instr hdec = grind_qf only hdec
+
+-- Utility: `no_fetch_in_tail_oracle` peel for 1 step.
+nft_cons : (n k : ℕ) (c : Core) (rd : ℕ → ℕ) (hnow : elim c.phase [ | PhFetch ↦ false | _ ↦ true ] ≡ true)
+    → no_fetch_in_tail_oracle n (suc k) (step_core_oracle c (rd k)).1 rd ≡ true
+    → no_fetch_in_tail_oracle (suc n) k c rd ≡ true
+nft_cons n k c rd hnow hrest =
+    grind_qf only (hnow, hrest)
+
+--IMP (mode 0) & ACC (mode 0)
+imp_acc_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op) (mode : Mode)
+    → (mode ≡ MImp ⊎ mode ≡ MAcc)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = mode })
+    → OracleCycleOk r (record { op = op; mode = mode }) rd
+imp_acc_oracle_ok r rd op mode hm hdec =
+    let hmt : mode_tag mode op ≡ 0 = elim hm [ | inl h ↦ subst (λ m. mode_tag m op ≡ 0) (sym h) refl | inr h ↦ subst (λ m. mode_tag m op ≡ 0) (sym h) refl ] in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = mode }) hdec (grind_qf only hmt) in
+    let step_tag : (tag : ℕ) →
+        let c1 = record (fetch_core r) { opcode = rd 0; mode = 0; op = tag; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+        let out = run_core_oracle 1 1 c1 rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_imp_spec c1))
+        × (no_fetch_in_tail_oracle 1 1 c1 rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 0; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep : step_core_oracle (fetch_core r) (rd 0) ≡ (Read r.pc, c1) =
+      hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let himp = exec_imp_at op c1 in
+    let htr : trace_instr_bus r (record { op = op; mode = mode }) rd ≡ Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ [] =
+      elim hm [ | inl h ↦ subst (λ m. trace_instr_bus r (record { op = op; mode = m }) rd ≡ _) (sym h) refl | inr h ↦ subst (λ m. trace_instr_bus r (record { op = op; mode = m }) rd ≡ _) (sym h) refl ] in
+    let hreg : exec_instr_bus r (record { op = op; mode = mode }) rd ≡ apply_imp (record r { pc = wrap16_add r.pc 1 }) op =
+      elim hm [ | inl h ↦ subst (λ m. exec_instr_bus r (record { op = op; mode = m }) rd ≡ _) (sym h) refl | inr h ↦ subst (λ m. exec_instr_bus r (record { op = op; mode = m }) rd ≡ _) (sym h) refl ] in
+    let hn : cycles_instr_bus r (record { op = op; mode = mode }) rd ≡ 2 =
+      elim hm [ | inl h ↦ subst (λ m. cycles_instr_bus r (record { op = op; mode = m }) rd ≡ 2) (sym h) refl | inr h ↦ subst (λ m. cycles_instr_bus r (record { op = op; mode = m }) rd ≡ 2) (sym h) refl ] in
+    oracle_cycle_ok_of r (record { op = op; mode = mode }) rd 2
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ [])
+      (apply_imp (record r { pc = wrap16_add r.pc 1 }) op)
+      hn htr hreg
+      (ap (λ s. s.0 ∷ (run_core_oracle 1 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 1 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 1 1 s.1 rd).1) hstep ∙ ht.2 ∙ himp)
+      (λ _ . oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 1 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 1 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+-- IMM (mode 1)
+imm_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MImm })
+    → OracleCycleOk r (record { op = op; mode = MImm }) rd
+imm_oracle_ok r rd op hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MImm }) hdec refl in
+    let step_tag : (tag : ℕ) →
+        let c1 = record (fetch_core r) { opcode = rd 0; mode = 1; op = tag; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+        let out = run_core_oracle 1 1 c1 rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1 }) (rd 1)))
+        × (no_fetch_in_tail_oracle 1 1 c1 rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 1; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let c2 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1 } in
+    let hread = exec_read_at op c2 (rd 1) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 1)) (wrap16_add_1_1 r.pc) in
+    oracle_cycle_ok_of r (record { op = op; mode = MImm }) rd 2
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 2 }) op (rd 1))
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 1 1 s.1 rd).0) hf ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 1 1 s.1 rd).1.phase) hf ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 1 1 s.1 rd).1) hf ∙ ht.2 ∙ hread)
+      (λ _ . oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 1 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 1 1 s.1 rd ≡ true) (sym hf) ht.3))
+
+-- Helper for R/W/RMW zero-page family (mode 2/3/4)
+zp_class_oracle_ok : (s w : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ w
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MZp })
+    → OracleCycleOk r (record { op = op; mode = MZp }) rd
+zp_class_oracle_ok true _ r rd op hs hw hrd hdec =
+    let hmt : mode_tag MZp op ≡ 3 = grind_qf only hs in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MZp }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 3; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep : step_core_oracle (fetch_core r) (rd 0) ≡ (Read r.pc, c1) =
+      hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let heff : zp_addr (rd 1) ≡ rd 1 = grind_qf only (hrd 1) in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 2 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Write (rd 1) (store_val_spec (record c1 { op = tag; addr_lo = rd 1; pc = wrap16_add (wrap16_add r.pc 1) 1; step = 2 })) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 2 })
+        × (no_fetch_in_tail_oracle 2 1 ct rd ≡ true) =
+      λ tag. (refl, refl, ap (λ p. record r { pc = p }) (wrap16_add_1_1 r.pc), refl) in
+    let ht = step_tag (op_tag op) in
+    let hval : store_val_spec (record c1 { op = op_tag op; addr_lo = rd 1; pc = wrap16_add (wrap16_add r.pc 1) 1; step = 2 }) ≡ store_byte r op =
+      store_val_at op _ in
+    oracle_cycle_ok_of r (record { op = op; mode = MZp }) rd 3
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Write (rd 1) (store_byte r op) ∷ [])
+      (record r { pc = wrap16_add r.pc 2 })
+      (grind_qf only hs) (grind_qf only (hs, heff)) (grind_qf only hs)
+      (ap (λ s. s.0 ∷ (run_core_oracle 2 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) (ht.0 ∙ ap (λ v. Read (wrap16_add r.pc 1) ∷ Write (rd 1) v ∷ []) hval))
+      (ap (λ s. (run_core_oracle 2 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 2 1 s.1 rd).1) hstep ∙ ht.2)
+      (λ _ . oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 2 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 2 1 s.1 rd ≡ true) (sym hstep) ht.3))
+zp_class_oracle_ok false true r rd op hs hw hrd hdec =
+    let hmt : mode_tag MZp op ≡ 4 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MZp }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 4; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep : step_core_oracle (fetch_core r) (rd 0) ≡ (Read r.pc, c1) =
+      hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let pc2 = wrap16_add r.pc 2 in
+    let eff = rd 1 in
+    let heff : zp_addr (rd 1) ≡ rd 1 = grind_qf only (hrd 1) in
+    let old_v = rd 2 in
+    let ar = apply_rmw (record r { pc = pc2 }) op old_v in
+    let step_tag : (tag p_new v_new : ℕ)
+        → (exec_rmw_spec (record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = rd 1; bus_data = old_v; step = 3 }) old_v
+           ≡ (record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = rd 1; bus_data = old_v; p = p_new; step = 3 }, v_new))
+        → let ct = record c1 { op = tag } in
+          let out = run_core_oracle 4 1 ct rd in
+          (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read eff ∷ Write eff old_v ∷ Write eff v_new ∷ [])
+          × (out.1.phase ≡ PhFetch)
+          × (core_regs out.1 ≡ record r { pc = pc2; p = p_new })
+          × (no_fetch_in_tail_oracle 4 1 ct rd ≡ true) =
+      λ tag p_new v_new hr.
+        let c3 = record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = rd 1; bus_data = old_v; step = 3 } in
+        let c4 = record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = rd 1; bus_data = v_new; p = p_new; step = 4 } in
+        let hs3 : step_core_oracle c3 (rd 3) ≡ (Write eff old_v, c4) =
+          ap (λ p. (Write eff old_v, record p.0 { bus_data = p.1; step = 4 })) hr in
+        (ap (λ s. Read (wrap16_add r.pc 1) ∷ Read eff ∷ s.0 ∷ (run_core_oracle 1 4 s.1 rd).0) hs3,
+         ap (λ s. (run_core_oracle 1 4 s.1 rd).1.phase) hs3,
+         ap (λ s. core_regs (run_core_oracle 1 4 s.1 rd).1) hs3 ∙ ap (λ p. record r { pc = p; p = p_new }) (wrap16_add_1_1 r.pc),
+         ap (λ s. no_fetch_in_tail_oracle 1 4 s.1 rd) hs3) in
+    let c3 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = rd 1; bus_data = old_v; step = 3 } in
+    let hr = exec_rmw_at op c3 old_v in
+    let hp_only = apply_rmw_only_p (record r { pc = pc2 }) op old_v in
+    let ht = step_tag (op_tag op) ar.0.p ar.1 (hr ∙ ap (λ q. (record c3 { p = q.p }, ar.1)) (sym hp_only)) in
+    oracle_cycle_ok_of r (record { op = op; mode = MZp }) rd 5
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read eff ∷ Write eff old_v ∷ Write eff ar.1 ∷ [])
+      ar.0
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, heff)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 4 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 4 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 4 1 s.1 rd).1) hstep ∙ ht.2 ∙ sym hp_only)
+      (λ _ . oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 4 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 4 1 s.1 rd ≡ true) (sym hstep) ht.3))
+zp_class_oracle_ok false false r rd op hs hw hrd hdec =
+    let hmt : mode_tag MZp op ≡ 2 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MZp }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 2; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep : step_core_oracle (fetch_core r) (rd 0) ≡ (Read r.pc, c1) =
+      hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let eff = rd 1 in
+    let heff : zp_addr (rd 1) ≡ rd 1 = grind_qf only (hrd 1) in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 2 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read eff ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = rd 1; step = 2 }) (rd 2)))
+        × (no_fetch_in_tail_oracle 2 1 ct rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    let c2 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = rd 1; step = 2 } in
+    let hread = exec_read_at op c2 (rd 2) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 2)) (wrap16_add_1_1 r.pc) in
+    oracle_cycle_ok_of r (record { op = op; mode = MZp }) rd 3
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read eff ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 2 }) op (rd 2))
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, heff)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 2 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 2 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 2 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _ . oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 2 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 2 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+zp_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MZp })
+    → OracleCycleOk r (record { op = op; mode = MZp }) rd
+zp_oracle_ok r rd op hrd hdec = zp_class_oracle_ok (is_store op) (is_rmw op) r rd op refl refl hrd hdec
+
+-- Small arithmetic helpers for bus-oracle modes.
+oracle_of_impl_lt : {S B : Type 0} (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S)
+    (s : S) (b : B) (k : ℕ)
+    → oracle_of_impl bm pins clock s b k < 256
+oracle_of_impl_lt bm pins clock s b k =
+    let sb = bus_after bm pins clock k s b in
+    let p = pins sb.0 in
+    elim p.write as (λ w. cond w 0 (bm.read sb.1 p.addr).0 < 256) [
+      | true ↦ grind_qf
+      | false ↦ bm.read_lt sb.1 p.addr
+    ]
+
+page_cross_u16 : (lo hi idx : ℕ) → lo < 256 → hi < 256 → page_crossed (u16_of lo hi) idx ≡ leb 256 (lo + idx)
+page_cross_u16 lo hi idx hlo hhi =
+    ap (λ x. leb 256 (x + idx)) (lo8_u16_of lo hi hlo hhi)
+
+unfixed_u16 : (lo hi idx : ℕ) → lo < 256 → hi < 256
+    → unfixed_addr_bus (u16_of lo hi) idx ≡ u16_of ((lo + idx) % 256) hi
+unfixed_u16 lo hi idx hlo hhi =
+    ap (λ x. u16_of ((x + idx) % 256) (hi8 (u16_of lo hi))) (lo8_u16_of lo hi hlo hhi)
+    ∙ ap (λ y. u16_of ((lo + idx) % 256) y) (hi8_u16_of lo hi hlo hhi)
+
+-- ZPX (modes 5/6/7)
+zpx_class_oracle_ok : (s w : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ w
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MZpx })
+    → OracleCycleOk r (record { op = op; mode = MZpx }) rd
+zpx_class_oracle_ok true _ r rd op hs hw hrd hdec =
+    let hmt : mode_tag MZpx op ≡ 6 = grind_qf only hs in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MZpx }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 6; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let eff = (rd 1 + r.x) % 256 in
+    let hzp : zp_addr (rd 1) ≡ rd 1 = grind_qf only (hrd 1) in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 3 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Write eff (store_val_spec (record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = eff; step = 3 })) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 2 })
+        × (no_fetch_in_tail_oracle 3 1 ct rd ≡ true) =
+      λ tag. (refl, refl, ap (λ p. record r { pc = p }) (wrap16_add_1_1 r.pc), refl) in
+    let ht = step_tag (op_tag op) in
+    let hval = store_val_at op (record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = eff; step = 3 }) in
+    oracle_cycle_ok_of r (record { op = op; mode = MZpx }) rd 4
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Write eff (store_byte r op) ∷ [])
+      (record r { pc = wrap16_add r.pc 2 })
+      (grind_qf only hs) (grind_qf only (hs, hzp)) (grind_qf only hs)
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) (ht.0 ∙ ap (λ v. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Write eff v ∷ []) hval))
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hstep ∙ ht.2)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hstep) ht.3))
+zpx_class_oracle_ok false true r rd op hs hw hrd hdec =
+    let hmt : mode_tag MZpx op ≡ 7 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MZpx }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 7; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let eff = (rd 1 + r.x) % 256 in
+    let hzp : zp_addr (rd 1) ≡ rd 1 = grind_qf only (hrd 1) in
+    let pc2 = wrap16_add r.pc 2 in
+    let old_v = rd 3 in
+    let ar = apply_rmw (record r { pc = pc2 }) op old_v in
+    let c4 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = eff; bus_data = old_v; step = 4 } in
+    let step_tag : (tag p_new v_new : ℕ)
+        → (exec_rmw_spec (record c4 { op = tag }) old_v ≡ (record c4 { op = tag; p = p_new }, v_new))
+        → let ct = record c1 { op = tag } in
+          let out = run_core_oracle 5 1 ct rd in
+          (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read eff ∷ Write eff old_v ∷ Write eff v_new ∷ [])
+          × (out.1.phase ≡ PhFetch)
+          × (core_regs out.1 ≡ record r { pc = pc2; p = p_new })
+          × (no_fetch_in_tail_oracle 5 1 ct rd ≡ true) =
+      λ tag p_new v_new hr.
+        let hs4 = ap (λ p. (Write eff old_v, record p.0 { bus_data = p.1; step = 5 })) hr in
+        (ap (λ s. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read eff ∷ s.0 ∷ (run_core_oracle 1 5 s.1 rd).0) hs4,
+         ap (λ s. (run_core_oracle 1 5 s.1 rd).1.phase) hs4,
+         ap (λ s. core_regs (run_core_oracle 1 5 s.1 rd).1) hs4 ∙ ap (λ p. record r { pc = p; p = p_new }) (wrap16_add_1_1 r.pc),
+         ap (λ s. no_fetch_in_tail_oracle 1 5 s.1 rd) hs4) in
+    let hr = exec_rmw_at op c4 old_v in
+    let hp_only = apply_rmw_only_p (record r { pc = pc2 }) op old_v in
+    let ht = step_tag (op_tag op) ar.0.p ar.1 (hr ∙ ap (λ q. (record c4 { p = q.p }, ar.1)) (sym hp_only)) in
+    oracle_cycle_ok_of r (record { op = op; mode = MZpx }) rd 6
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read eff ∷ Write eff old_v ∷ Write eff ar.1 ∷ [])
+      ar.0
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, hzp)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hstep ∙ ht.2 ∙ sym hp_only)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hstep) ht.3))
+zpx_class_oracle_ok false false r rd op hs hw hrd hdec =
+    let hmt : mode_tag MZpx op ≡ 5 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MZpx }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 5; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let eff = (rd 1 + r.x) % 256 in
+    let hzp : zp_addr (rd 1) ≡ rd 1 = grind_qf only (hrd 1) in
+    let c3 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = eff; step = 3 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 3 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read eff ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c3 { op = tag }) (rd 3)))
+        × (no_fetch_in_tail_oracle 3 1 ct rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    let hread = exec_read_at op c3 (rd 3) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 3)) (wrap16_add_1_1 r.pc) in
+    oracle_cycle_ok_of r (record { op = op; mode = MZpx }) rd 4
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read eff ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 2 }) op (rd 3))
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, hzp)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+zpx_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MZpx })
+    → OracleCycleOk r (record { op = op; mode = MZpx }) rd
+zpx_oracle_ok r rd op hrd hdec = zpx_class_oracle_ok (is_store op) (is_rmw op) r rd op refl refl hrd hdec
+
+-- ZPY (modes 8/9; no official RMW opcodes)
+zpy_class_oracle_ok : (s : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ false
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MZpy })
+    → OracleCycleOk r (record { op = op; mode = MZpy }) rd
+zpy_class_oracle_ok true r rd op hs hw hrd hdec =
+    let hmt : mode_tag MZpy op ≡ 9 = grind_qf only hs in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MZpy }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 9; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let eff = (rd 1 + r.y) % 256 in
+    let hzp : zp_addr (rd 1) ≡ rd 1 = grind_qf only (hrd 1) in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 3 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Write eff (store_val_spec (record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = eff; step = 3 })) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 2 })
+        × (no_fetch_in_tail_oracle 3 1 ct rd ≡ true) =
+      λ tag. (refl, refl, ap (λ p. record r { pc = p }) (wrap16_add_1_1 r.pc), refl) in
+    let ht = step_tag (op_tag op) in
+    let hval = store_val_at op (record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = eff; step = 3 }) in
+    oracle_cycle_ok_of r (record { op = op; mode = MZpy }) rd 4
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Write eff (store_byte r op) ∷ [])
+      (record r { pc = wrap16_add r.pc 2 })
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, hzp)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) (ht.0 ∙ ap (λ v. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Write eff v ∷ []) hval))
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hstep ∙ ht.2)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hstep) ht.3))
+zpy_class_oracle_ok false r rd op hs hw hrd hdec =
+    let hmt : mode_tag MZpy op ≡ 8 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MZpy }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 8; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let eff = (rd 1 + r.y) % 256 in
+    let hzp : zp_addr (rd 1) ≡ rd 1 = grind_qf only (hrd 1) in
+    let c3 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; addr_lo = eff; step = 3 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 3 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read eff ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c3 { op = tag }) (rd 3)))
+        × (no_fetch_in_tail_oracle 3 1 ct rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    let hread = exec_read_at op c3 (rd 3) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 3)) (wrap16_add_1_1 r.pc) in
+    oracle_cycle_ok_of r (record { op = op; mode = MZpy }) rd 4
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read eff ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 2 }) op (rd 3))
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, hzp)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+zpy_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MZpy })
+    → OracleCycleOk r (record { op = op; mode = MZpy }) rd
+zpy_oracle_ok r rd op hrd hdec =
+    zpy_class_oracle_ok (is_store op) r rd op refl (decode_zpy_not_rmw (rd 0) op (hrd 0) hdec) hrd hdec
+
+-- ABS (modes 10/11/12)
+abs_class_oracle_ok : (s w : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ w
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MAbs })
+    → OracleCycleOk r (record { op = op; mode = MAbs }) rd
+abs_class_oracle_ok true _ r rd op hs hw hrd hdec =
+    let hmt : mode_tag MAbs op ≡ 11 = grind_qf only hs in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MAbs }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 11; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let pc1 = wrap16_add r.pc 1 in
+    let pc2 = wrap16_add pc1 1 in
+    let pc3 = wrap16_add pc2 1 in
+    let eff = u16_of (rd 1) (rd 2) in
+    let hpc2 : pc2 ≡ wrap16_add r.pc 2 = wrap16_add_1_1 r.pc in
+    let hpc3 : pc3 ≡ wrap16_add r.pc 3 = ap (λ p. wrap16_add p 1) hpc2 ∙ wrap16_add_2_1 r.pc in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 3 1 ct rd in
+        (out.0 ≡ Read pc1 ∷ Read pc2 ∷ Write eff (store_val_spec (record c1 { op = tag; pc = pc3; addr_lo = rd 1; addr_hi = rd 2; step = 3 })) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 3 })
+        × (no_fetch_in_tail_oracle 3 1 ct rd ≡ true) =
+      λ tag. (refl, refl, ap (λ p. record r { pc = p }) hpc3, refl) in
+    let ht = step_tag (op_tag op) in
+    let hval = store_val_at op (record c1 { pc = pc3; addr_lo = rd 1; addr_hi = rd 2; step = 3 }) in
+    oracle_cycle_ok_of r (record { op = op; mode = MAbs }) rd 4
+      (Read r.pc ∷ Read pc1 ∷ Read (wrap16_add r.pc 2) ∷ Write eff (store_byte r op) ∷ [])
+      (record r { pc = wrap16_add r.pc 3 })
+      (grind_qf only hs) (grind_qf only (hs, hpc2)) (grind_qf only hs)
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hstep
+       ∙ ap (λ xs. Read r.pc ∷ xs) (ht.0 ∙ ap (λ v. Read pc1 ∷ Read pc2 ∷ Write eff v ∷ []) hval)
+       ∙ ap (λ p. Read r.pc ∷ Read pc1 ∷ Read p ∷ Write eff (store_byte r op) ∷ []) hpc2)
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hstep ∙ ht.2)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hstep) ht.3))
+abs_class_oracle_ok false true r rd op hs hw hrd hdec =
+    let hmt : mode_tag MAbs op ≡ 12 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MAbs }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 12; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let pc1 = wrap16_add r.pc 1 in
+    let pc2 = wrap16_add pc1 1 in
+    let pc3 = wrap16_add pc2 1 in
+    let eff = u16_of (rd 1) (rd 2) in
+    let hpc2 : pc2 ≡ wrap16_add r.pc 2 = wrap16_add_1_1 r.pc in
+    let hpc3 : pc3 ≡ wrap16_add r.pc 3 = ap (λ p. wrap16_add p 1) hpc2 ∙ wrap16_add_2_1 r.pc in
+    let old_v = rd 3 in
+    let ar = apply_rmw (record r { pc = wrap16_add r.pc 3 }) op old_v in
+    let c4 = record c1 { pc = pc3; addr_lo = rd 1; addr_hi = rd 2; bus_data = old_v; step = 4 } in
+    let step_tag : (tag p_new v_new : ℕ)
+        → (exec_rmw_spec (record c4 { op = tag }) old_v ≡ (record c4 { op = tag; p = p_new }, v_new))
+        → let ct = record c1 { op = tag } in
+          let out = run_core_oracle 5 1 ct rd in
+          (out.0 ≡ Read pc1 ∷ Read pc2 ∷ Read eff ∷ Write eff old_v ∷ Write eff v_new ∷ [])
+          × (out.1.phase ≡ PhFetch)
+          × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 3; p = p_new })
+          × (no_fetch_in_tail_oracle 5 1 ct rd ≡ true) =
+      λ tag p_new v_new hr.
+        let hs4 = ap (λ p. (Write eff old_v, record p.0 { bus_data = p.1; step = 5 })) hr in
+        (ap (λ s. Read pc1 ∷ Read pc2 ∷ Read eff ∷ s.0 ∷ (run_core_oracle 1 5 s.1 rd).0) hs4,
+         ap (λ s. (run_core_oracle 1 5 s.1 rd).1.phase) hs4,
+         ap (λ s. core_regs (run_core_oracle 1 5 s.1 rd).1) hs4 ∙ ap (λ p. record r { pc = p; p = p_new }) hpc3,
+         ap (λ s. no_fetch_in_tail_oracle 1 5 s.1 rd) hs4) in
+    let hr = exec_rmw_at op c4 old_v in
+    let hp_only = apply_rmw_only_p (record r { pc = wrap16_add r.pc 3 }) op old_v in
+    let ht = step_tag (op_tag op) ar.0.p ar.1 (hr ∙ ap (λ q. (record c4 { p = q.p }, ar.1)) (sym hp_only)) in
+    oracle_cycle_ok_of r (record { op = op; mode = MAbs }) rd 6
+      (Read r.pc ∷ Read pc1 ∷ Read (wrap16_add r.pc 2) ∷ Read eff ∷ Write eff old_v ∷ Write eff ar.1 ∷ [])
+      ar.0
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, hpc2)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hstep
+       ∙ ap (λ xs. Read r.pc ∷ xs) ht.0
+       ∙ ap (λ p. Read r.pc ∷ Read pc1 ∷ Read p ∷ Read eff ∷ Write eff old_v ∷ Write eff ar.1 ∷ []) hpc2)
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hstep ∙ ht.2 ∙ sym hp_only)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hstep) ht.3))
+abs_class_oracle_ok false false r rd op hs hw hrd hdec =
+    let hmt : mode_tag MAbs op ≡ 10 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MAbs }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 10; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let pc1 = wrap16_add r.pc 1 in
+    let pc2 = wrap16_add pc1 1 in
+    let pc3 = wrap16_add pc2 1 in
+    let eff = u16_of (rd 1) (rd 2) in
+    let hpc2 : pc2 ≡ wrap16_add r.pc 2 = wrap16_add_1_1 r.pc in
+    let hpc3 : pc3 ≡ wrap16_add r.pc 3 = ap (λ p. wrap16_add p 1) hpc2 ∙ wrap16_add_2_1 r.pc in
+    let c3 = record c1 { pc = pc3; addr_lo = rd 1; addr_hi = rd 2; step = 3 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 3 1 ct rd in
+        (out.0 ≡ Read pc1 ∷ Read pc2 ∷ Read eff ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c3 { op = tag }) (rd 3)))
+        × (no_fetch_in_tail_oracle 3 1 ct rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    let hread = exec_read_at op c3 (rd 3) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 3)) hpc3 in
+    oracle_cycle_ok_of r (record { op = op; mode = MAbs }) rd 4
+      (Read r.pc ∷ Read pc1 ∷ Read (wrap16_add r.pc 2) ∷ Read eff ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 3 }) op (rd 3))
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, hpc2)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hstep
+       ∙ ap (λ xs. Read r.pc ∷ xs) ht.0
+       ∙ ap (λ p. Read r.pc ∷ Read pc1 ∷ Read p ∷ Read eff ∷ []) hpc2)
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+abs_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MAbs })
+    → OracleCycleOk r (record { op = op; mode = MAbs }) rd
+abs_oracle_ok r rd op hrd hdec = abs_class_oracle_ok (is_store op) (is_rmw op) r rd op refl refl hrd hdec
+
+-- Shared helper for ABX (base=13, idx=r.x) and ABY (base=16, idx=r.y).
+abi_read_oracle_ok : (base_m : ℕ) (idx : ℕ) (cr : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op) (mode : Mode)
+    → mode_tag mode op ≡ base_m
+    → is_store op ≡ false → is_rmw op ≡ false
+    → (cr ≡ leb 256 (rd 1 + idx))
+    → ((k : ℕ) → rd k < 256)
+    → (eqb base_m 13 || eqb base_m 16 ≡ true)
+    → (idx ≡ cond (eqb base_m 16) r.y r.x)
+    → (eff_addr : ℕ)
+    → (eff_addr ≡ u16_of ((rd 1 + idx) % 256) (cond cr ((rd 2 + 1) % 256) (rd 2)))
+    → (trace_instr_bus r (record { op = op; mode = mode }) rd
+       ≡ Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2)
+           ∷ cond cr (Read (u16_of ((rd 1 + idx) % 256) (rd 2)) ∷ Read eff_addr ∷ []) (Read eff_addr ∷ []))
+    → (exec_instr_bus r (record { op = op; mode = mode }) rd
+       ≡ apply_read (record r { pc = wrap16_add r.pc 3 }) op (cond cr (rd 4) (rd 3)))
+    → decode_official (rd 0) ≡ some (record { op = op; mode = mode })
+    → OracleCycleOk r (record { op = op; mode = mode }) rd
+abi_read_oracle_ok base_m idx false r rd op mode hmt hs hw hcr hrd hb hidx eff heff htr hreg hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = mode }) hdec (grind_qf only (hmt, hb)) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = base_m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let pc1 = wrap16_add r.pc 1 in
+    let pc2 = wrap16_add pc1 1 in
+    let pc3 = wrap16_add pc2 1 in
+    let hpc2 : pc2 ≡ wrap16_add r.pc 2 = wrap16_add_1_1 r.pc in
+    let hpc3 : pc3 ≡ wrap16_add r.pc 3 = ap (λ p. wrap16_add p 1) hpc2 ∙ wrap16_add_2_1 r.pc in
+    let unfixed = u16_of ((rd 1 + idx) % 256) (rd 2) in
+    let heff_u : eff ≡ unfixed = heff in
+    let c3 = record c1 { pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = rd 2; crossed = false; step = 3 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 3 1 ct rd in
+        (out.0 ≡ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c3 { op = tag }) (rd 3)))
+        × (no_fetch_in_tail_oracle 3 1 ct rd ≡ true) =
+      λ tag.
+        let s3 = record c1 { op = tag; pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = rd 2; crossed = leb 256 (rd 1 + idx); step = 3 } in
+        let s3f = record c1 { op = tag; pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = rd 2; crossed = false; step = 3 } in
+        let h_eq : s3 ≡ s3f = ap (λ cb. record c1 { op = tag; pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = rd 2; crossed = cb; step = 3 }) (sym hcr) in
+        let h_is : (run_core_oracle 2 1 (record c1 { op = tag }) rd).1 ≡ s3 = grind_qf only (hb, hidx) in
+        let h_s3 : (run_core_oracle 2 1 (record c1 { op = tag }) rd).1 ≡ s3f = h_is ∙ h_eq in
+        (ap (λ x. Read pc1 ∷ Read pc2 ∷ (run_core_oracle 1 3 x rd).0) h_s3,
+         ap (λ x. (run_core_oracle 1 3 x rd).1.phase) h_s3,
+         ap (λ x. core_regs (run_core_oracle 1 3 x rd).1) h_s3,
+         ap (λ x. no_fetch_in_tail_oracle 1 3 x rd) h_s3) in
+    let ht = step_tag (op_tag op) in
+    let hread = exec_read_at op c3 (rd 3) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 3)) hpc3 in
+    oracle_cycle_ok_of r (record { op = op; mode = mode }) rd 4
+      (Read r.pc ∷ Read pc1 ∷ Read (wrap16_add r.pc 2) ∷ Read eff ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 3 }) op (rd 3))
+      (ap length htr) htr hreg
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hstep
+       ∙ ap (λ xs. Read r.pc ∷ xs) ht.0
+       ∙ ap (λ p. Read r.pc ∷ Read pc1 ∷ Read p ∷ Read unfixed ∷ []) hpc2
+       ∙ ap (λ e. Read r.pc ∷ Read pc1 ∷ Read (wrap16_add r.pc 2) ∷ Read e ∷ []) (sym heff_u))
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hstep) ht.3))
+abi_read_oracle_ok base_m idx true r rd op mode hmt hs hw hcr hrd hb hidx eff heff htr hreg hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = mode }) hdec (grind_qf only (hmt, hb)) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = base_m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let pc1 = wrap16_add r.pc 1 in
+    let pc2 = wrap16_add pc1 1 in
+    let pc3 = wrap16_add pc2 1 in
+    let hpc2 : pc2 ≡ wrap16_add r.pc 2 = wrap16_add_1_1 r.pc in
+    let hpc3 : pc3 ≡ wrap16_add r.pc 3 = ap (λ p. wrap16_add p 1) hpc2 ∙ wrap16_add_2_1 r.pc in
+    let unfixed = u16_of ((rd 1 + idx) % 256) (rd 2) in
+    let c4 = record c1 { pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = (rd 2 + 1) % 256; crossed = true; step = 4 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 4 1 ct rd in
+        (out.0 ≡ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Read eff ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c4 { op = tag }) (rd 4)))
+        × (no_fetch_in_tail_oracle 4 1 ct rd ≡ true) =
+      λ tag.
+        let s3 = record c1 { op = tag; pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = rd 2; crossed = leb 256 (rd 1 + idx); step = 3 } in
+        let s3t = record c1 { op = tag; pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = rd 2; crossed = true; step = 3 } in
+        let h_s3 : (run_core_oracle 2 1 (record c1 { op = tag }) rd).1 ≡ s3t =
+          (grind_qf only (hb, hidx) : _ ≡ s3)
+          ∙ ap (λ cb. record c1 { op = tag; pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = rd 2; crossed = cb; step = 3 }) (sym hcr) in
+        (ap (λ x. Read pc1 ∷ Read pc2 ∷ (run_core_oracle 2 3 x rd).0) h_s3
+         ∙ ap (λ e. Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Read e ∷ []) (sym heff),
+         ap (λ x. (run_core_oracle 2 3 x rd).1.phase) h_s3,
+         ap (λ x. core_regs (run_core_oracle 2 3 x rd).1) h_s3,
+         ap (λ x. no_fetch_in_tail_oracle 2 3 x rd) h_s3) in
+    let ht = step_tag (op_tag op) in
+    let hread = exec_read_at op c4 (rd 4) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 4)) hpc3 in
+    oracle_cycle_ok_of r (record { op = op; mode = mode }) rd 5
+      (Read r.pc ∷ Read pc1 ∷ Read (wrap16_add r.pc 2) ∷ Read unfixed ∷ Read eff ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 3 }) op (rd 4))
+      (ap length htr) htr hreg
+      (ap (λ s. s.0 ∷ (run_core_oracle 4 1 s.1 rd).0) hstep
+       ∙ ap (λ xs. Read r.pc ∷ xs) ht.0
+       ∙ ap (λ p. Read r.pc ∷ Read pc1 ∷ Read p ∷ Read unfixed ∷ Read eff ∷ []) hpc2)
+      (ap (λ s. (run_core_oracle 4 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 4 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 4 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 4 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+abi_write_oracle_ok : (base_m : ℕ) (idx : ℕ) (r : Regs) (rd : ℕ → ℕ) (op : Op) (mode : Mode)
+    → mode_tag mode op ≡ base_m + 1
+    → is_store op ≡ true
+    → ((k : ℕ) → rd k < 256)
+    → (eqb base_m 13 || eqb base_m 16 ≡ true)
+    → (idx ≡ cond (eqb base_m 16) r.y r.x)
+    → (eff_addr : ℕ)
+    → (eff_addr ≡ u16_of ((rd 1 + idx) % 256) (cond (leb 256 (rd 1 + idx)) ((rd 2 + 1) % 256) (rd 2)))
+    → (trace_instr_bus r (record { op = op; mode = mode }) rd
+       ≡ Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2)
+           ∷ Read (u16_of ((rd 1 + idx) % 256) (rd 2)) ∷ Write eff_addr (store_byte r op) ∷ [])
+    → (exec_instr_bus r (record { op = op; mode = mode }) rd ≡ record r { pc = wrap16_add r.pc 3 })
+    → decode_official (rd 0) ≡ some (record { op = op; mode = mode })
+    → OracleCycleOk r (record { op = op; mode = mode }) rd
+abi_write_oracle_ok base_m idx r rd op mode hmt hs hrd hb hidx eff heff htr hreg hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = mode }) hdec (grind_qf only (hmt, hb)) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = base_m + 1; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let pc1 = wrap16_add r.pc 1 in
+    let pc2 = wrap16_add pc1 1 in
+    let pc3 = wrap16_add pc2 1 in
+    let hpc2 : pc2 ≡ wrap16_add r.pc 2 = wrap16_add_1_1 r.pc in
+    let hpc3 : pc3 ≡ wrap16_add r.pc 3 = ap (λ p. wrap16_add p 1) hpc2 ∙ wrap16_add_2_1 r.pc in
+    let unfixed = u16_of ((rd 1 + idx) % 256) (rd 2) in
+    let c4 = record c1 { pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = cond (leb 256 (rd 1 + idx)) ((rd 2 + 1) % 256) (rd 2); crossed = leb 256 (rd 1 + idx); step = 4 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 4 1 ct rd in
+        (out.0 ≡ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Write eff (store_val_spec (record c4 { op = tag })) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 3 })
+        × (no_fetch_in_tail_oracle 4 1 ct rd ≡ true) =
+      λ tag.
+        (grind_qf only (hb, hidx, heff),
+         grind_qf only (hb, hidx),
+         grind_qf only (hb, hidx, hpc3),
+         grind_qf only (hb, hidx)) in
+    let ht = step_tag (op_tag op) in
+    let hval = store_val_at op c4 in
+    oracle_cycle_ok_of r (record { op = op; mode = mode }) rd 5
+      (Read r.pc ∷ Read pc1 ∷ Read (wrap16_add r.pc 2) ∷ Read unfixed ∷ Write eff (store_byte r op) ∷ [])
+      (record r { pc = wrap16_add r.pc 3 })
+      (ap length htr) htr hreg
+      (ap (λ s. s.0 ∷ (run_core_oracle 4 1 s.1 rd).0) hstep
+       ∙ ap (λ xs. Read r.pc ∷ xs) (ht.0 ∙ ap (λ v. Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Write eff v ∷ []) hval)
+       ∙ ap (λ p. Read r.pc ∷ Read pc1 ∷ Read p ∷ Read unfixed ∷ Write eff (store_byte r op) ∷ []) hpc2)
+      (ap (λ s. (run_core_oracle 4 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 4 1 s.1 rd).1) hstep ∙ ht.2)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 4 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 4 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+abi_rmw_oracle_ok : (base_m : ℕ) (idx : ℕ) (r : Regs) (rd : ℕ → ℕ) (op : Op) (mode : Mode)
+    → mode_tag mode op ≡ base_m + 2
+    → is_store op ≡ false → is_rmw op ≡ true
+    → ((k : ℕ) → rd k < 256)
+    → (eqb base_m 13 || eqb base_m 16 ≡ true)
+    → (idx ≡ cond (eqb base_m 16) r.y r.x)
+    → (eff_addr : ℕ)
+    → (eff_addr ≡ u16_of ((rd 1 + idx) % 256) (cond (leb 256 (rd 1 + idx)) ((rd 2 + 1) % 256) (rd 2)))
+    → (trace_instr_bus r (record { op = op; mode = mode }) rd
+       ≡ Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2)
+           ∷ Read (u16_of ((rd 1 + idx) % 256) (rd 2)) ∷ Read eff_addr
+           ∷ Write eff_addr (rd 4) ∷ Write eff_addr (apply_rmw (record r { pc = wrap16_add r.pc 3 }) op (rd 4)).1 ∷ [])
+    → (exec_instr_bus r (record { op = op; mode = mode }) rd ≡ (apply_rmw (record r { pc = wrap16_add r.pc 3 }) op (rd 4)).0)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = mode })
+    → OracleCycleOk r (record { op = op; mode = mode }) rd
+abi_rmw_oracle_ok base_m idx r rd op mode hmt hs hw hrd hb hidx eff heff htr hreg hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = mode }) hdec (grind_qf only (hmt, hb)) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = base_m + 2; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let pc1 = wrap16_add r.pc 1 in
+    let pc2 = wrap16_add pc1 1 in
+    let pc3 = wrap16_add pc2 1 in
+    let hpc2 : pc2 ≡ wrap16_add r.pc 2 = wrap16_add_1_1 r.pc in
+    let hpc3 : pc3 ≡ wrap16_add r.pc 3 = ap (λ p. wrap16_add p 1) hpc2 ∙ wrap16_add_2_1 r.pc in
+    let unfixed = u16_of ((rd 1 + idx) % 256) (rd 2) in
+    let old_v = rd 4 in
+    let ar = apply_rmw (record r { pc = wrap16_add r.pc 3 }) op old_v in
+    let c5 = record c1 { pc = pc3; addr_lo = (rd 1 + idx) % 256; addr_hi = cond (leb 256 (rd 1 + idx)) ((rd 2 + 1) % 256) (rd 2); crossed = leb 256 (rd 1 + idx); bus_data = old_v; step = 5 } in
+    let step_tag : (tag p_new v_new : ℕ)
+        → (exec_rmw_spec (record c5 { op = tag }) old_v ≡ (record c5 { op = tag; p = p_new }, v_new))
+        → let ct = record c1 { op = tag } in
+          let out = run_core_oracle 6 1 ct rd in
+          (out.0 ≡ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Read eff ∷ Write eff old_v ∷ Write eff v_new ∷ [])
+          × (out.1.phase ≡ PhFetch)
+          × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 3; p = p_new })
+          × (no_fetch_in_tail_oracle 6 1 ct rd ≡ true) =
+      λ tag p_new v_new hr.
+        let hs5 = ap (λ p. (Write eff old_v, record p.0 { bus_data = p.1; step = 6 })) hr in
+        let s1 = step_core_oracle ct (rd 1) in
+        let s2 = step_core_oracle s1.1 (rd 2) in
+        let s3 = step_core_oracle s2.1 (rd 3) in
+        let s4 = step_core_oracle s3.1 (rd 4) in
+        let h_s5 : s4.1 ≡ record c5 { op = tag } = grind_qf only (hb, hidx) in
+        let h_tr4 : (s1.0 ∷ s2.0 ∷ s3.0 ∷ s4.0 ∷ []) ≡ (Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Read eff ∷ []) = grind_qf only (hb, hidx, heff) in
+        let hn_step5 : no_fetch_in_tail_oracle 2 5 (record c5 { op = tag }) rd ≡ true =
+          ap (λ s. no_fetch_in_tail_oracle 1 6 s.1 rd) hs5 in
+        let h_nf4 : elim ct.phase [ | PhFetch ↦ false | _ ↦ true ] && (elim s1.1.phase [ | PhFetch ↦ false | _ ↦ true ] && (elim s2.1.phase [ | PhFetch ↦ false | _ ↦ true ] && (elim s3.1.phase [ | PhFetch ↦ false | _ ↦ true ] && no_fetch_in_tail_oracle 2 5 (record c5 { op = tag }) rd))) ≡ true =
+          grind_qf only (hb, hidx, hn_step5) in
+        (ap (λ x. s1.0 ∷ s2.0 ∷ s3.0 ∷ s4.0 ∷ (run_core_oracle 2 5 x rd).0) h_s5
+         ∙ ap (λ s. s1.0 ∷ s2.0 ∷ s3.0 ∷ s4.0 ∷ s.0 ∷ (run_core_oracle 1 6 s.1 rd).0) hs5
+         ∙ grind_qf only h_tr4,
+         ap (λ x. (run_core_oracle 2 5 x rd).1.phase) h_s5 ∙ ap (λ s. (run_core_oracle 1 6 s.1 rd).1.phase) hs5,
+         ap (λ x. core_regs (run_core_oracle 2 5 x rd).1) h_s5 ∙ ap (λ s. core_regs (run_core_oracle 1 6 s.1 rd).1) hs5 ∙ ap (λ p. record r { pc = p; p = p_new }) hpc3,
+         subst (λ x. elim ct.phase [ | PhFetch ↦ false | _ ↦ true ] && (elim s1.1.phase [ | PhFetch ↦ false | _ ↦ true ] && (elim s2.1.phase [ | PhFetch ↦ false | _ ↦ true ] && (elim s3.1.phase [ | PhFetch ↦ false | _ ↦ true ] && no_fetch_in_tail_oracle 2 5 x rd))) ≡ true) (sym h_s5) h_nf4) in
+    let hr = exec_rmw_at op c5 old_v in
+    let hp_only = apply_rmw_only_p (record r { pc = wrap16_add r.pc 3 }) op old_v in
+    let ht = step_tag (op_tag op) ar.0.p ar.1 (hr ∙ ap (λ q. (record c5 { p = q.p }, ar.1)) (sym hp_only)) in
+    oracle_cycle_ok_of r (record { op = op; mode = mode }) rd 7
+      (Read r.pc ∷ Read pc1 ∷ Read (wrap16_add r.pc 2) ∷ Read unfixed ∷ Read eff ∷ Write eff old_v ∷ Write eff ar.1 ∷ [])
+      ar.0
+      (ap length htr) htr hreg
+      (ap (λ s. s.0 ∷ (run_core_oracle 6 1 s.1 rd).0) hstep
+       ∙ ap (λ xs. Read r.pc ∷ xs) ht.0
+       ∙ ap (λ p. Read r.pc ∷ Read pc1 ∷ Read p ∷ Read unfixed ∷ Read eff ∷ Write eff old_v ∷ Write eff ar.1 ∷ []) hpc2)
+      (ap (λ s. (run_core_oracle 6 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 6 1 s.1 rd).1) hstep ∙ ht.2 ∙ sym hp_only)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 6 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 6 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+abx_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → r.x < 256 → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MAbx })
+    → OracleCycleOk r (record { op = op; mode = MAbx }) rd
+abx_oracle_ok r rd op hx hrd hdec =
+    let eff = u16_of ((rd 1 + r.x) % 256) (cond (leb 256 (rd 1 + r.x)) ((rd 2 + 1) % 256) (rd 2)) in
+    let hpc : page_crossed (abs_addr (rd 1) (rd 2)) r.x ≡ leb 256 (rd 1 + r.x) = page_cross_u16 (rd 1) (rd 2) r.x (hrd 1) (hrd 2) in
+    let hunf : unfixed_addr_bus (abs_addr (rd 1) (rd 2)) r.x ≡ u16_of ((rd 1 + r.x) % 256) (rd 2) = unfixed_u16 (rd 1) (rd 2) r.x (hrd 1) (hrd 2) in
+    let heff : abx_addr (rd 1) (rd 2) r.x ≡ eff = grind_qf only (hrd 1, hrd 2, hx) in
+    let aux : (s w : Bool) → is_store op ≡ s → is_rmw op ≡ w → OracleCycleOk r (record { op = op; mode = MAbx }) rd =
+      λ s w hs hw. elim s as (λ sb. is_store op ≡ sb → OracleCycleOk r (record { op = op; mode = MAbx }) rd) [
+        | true ↦ λ hs'. abi_write_oracle_ok 13 r.x r rd op MAbx (grind_qf only hs') hs' hrd refl refl eff refl (grind_qf only (hs', hpc, hunf, heff)) (grind_qf only hs') hdec
+        | false ↦ λ hs'. elim w as (λ wb. is_rmw op ≡ wb → OracleCycleOk r (record { op = op; mode = MAbx }) rd) [
+            | true ↦ λ hw'. abi_rmw_oracle_ok 13 r.x r rd op MAbx (grind_qf only (hs', hw')) hs' hw' hrd refl refl eff refl (grind_qf only (hs', hw', hpc, hunf, heff)) (grind_qf only (hs', hw')) hdec
+            | false ↦ λ hw'. abi_read_oracle_ok 13 r.x (leb 256 (rd 1 + r.x)) r rd op MAbx (grind_qf only (hs', hw')) hs' hw' refl hrd refl refl eff refl (grind_qf only (hs', hw', hpc, hunf, heff)) (grind_qf only (hs', hw', hpc)) hdec
+          ] hw
+      ] hs in
+    aux (is_store op) (is_rmw op) refl refl
+
+aby_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → r.y < 256 → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MAby })
+    → OracleCycleOk r (record { op = op; mode = MAby }) rd
+aby_oracle_ok r rd op hy hrd hdec =
+    let eff = u16_of ((rd 1 + r.y) % 256) (cond (leb 256 (rd 1 + r.y)) ((rd 2 + 1) % 256) (rd 2)) in
+    let hpc : page_crossed (abs_addr (rd 1) (rd 2)) r.y ≡ leb 256 (rd 1 + r.y) = page_cross_u16 (rd 1) (rd 2) r.y (hrd 1) (hrd 2) in
+    let hunf : unfixed_addr_bus (abs_addr (rd 1) (rd 2)) r.y ≡ u16_of ((rd 1 + r.y) % 256) (rd 2) = unfixed_u16 (rd 1) (rd 2) r.y (hrd 1) (hrd 2) in
+    let heff : aby_addr (rd 1) (rd 2) r.y ≡ eff = grind_qf only (hrd 1, hrd 2, hy) in
+    let aux : (s w : Bool) → is_store op ≡ s → is_rmw op ≡ w → OracleCycleOk r (record { op = op; mode = MAby }) rd =
+      λ s w hs hw. elim s as (λ sb. is_store op ≡ sb → OracleCycleOk r (record { op = op; mode = MAby }) rd) [
+        | true ↦ λ hs'. abi_write_oracle_ok 16 r.y r rd op MAby (grind_qf only hs') hs' hrd refl refl eff refl (grind_qf only (hs', hpc, hunf, heff)) (grind_qf only hs') hdec
+        | false ↦ λ hs'. elim w as (λ wb. is_rmw op ≡ wb → OracleCycleOk r (record { op = op; mode = MAby }) rd) [
+            | true ↦ λ hw'. abi_rmw_oracle_ok 16 r.y r rd op MAby (grind_qf only (hs', hw')) hs' hw' hrd refl refl eff refl (grind_qf only (hs', hw', hpc, hunf, heff)) (grind_qf only (hs', hw')) hdec
+            | false ↦ λ hw'. abi_read_oracle_ok 16 r.y (leb 256 (rd 1 + r.y)) r rd op MAby (grind_qf only (hs', hw')) hs' hw' refl hrd refl refl eff refl (grind_qf only (hs', hw', hpc, hunf, heff)) (grind_qf only (hs', hw', hpc)) hdec
+          ] hw
+      ] hs in
+    aux (is_store op) (is_rmw op) refl refl
+
+-- IZX (modes 19/20/21)
+izx_class_oracle_ok : (s w : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ w
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MIzx })
+    → OracleCycleOk r (record { op = op; mode = MIzx }) rd
+izx_class_oracle_ok true _ r rd op hs hw hrd hdec =
+    let hmt : mode_tag MIzx op ≡ 20 = grind_qf only hs in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MIzx }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 20; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let ptr = (rd 1 + r.x) % 256 in
+    let eff = u16_of (rd 3) (rd 4) in
+    let c5 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = ptr; addr_lo = rd 3; addr_hi = rd 4; step = 5 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 5 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Write eff (store_val_spec (record c5 { op = tag })) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 2 })
+        × (no_fetch_in_tail_oracle 5 1 ct rd ≡ true) =
+      λ tag. (refl, refl, ap (λ p. record r { pc = p }) (wrap16_add_1_1 r.pc), refl) in
+    let ht = step_tag (op_tag op) in
+    let hval = store_val_at op c5 in
+    oracle_cycle_ok_of r (record { op = op; mode = MIzx }) rd 6
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Write eff (store_byte r op) ∷ [])
+      (record r { pc = wrap16_add r.pc 2 })
+      (grind_qf only hs) (grind_qf only hs) (grind_qf only hs)
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) (ht.0 ∙ ap (λ v. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Write eff v ∷ []) hval))
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hstep ∙ ht.2)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hstep) ht.3))
+izx_class_oracle_ok false true r rd op hs hw hrd hdec =
+    let hmt : mode_tag MIzx op ≡ 21 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MIzx }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 21; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let ptr = (rd 1 + r.x) % 256 in
+    let eff = u16_of (rd 3) (rd 4) in
+    let old_v = rd 5 in
+    let ar = apply_rmw (record r { pc = wrap16_add r.pc 2 }) op old_v in
+    let c6 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = ptr; addr_lo = rd 3; addr_hi = rd 4; bus_data = old_v; step = 6 } in
+    let step_tag : (tag p_new v_new : ℕ)
+        → (exec_rmw_spec (record c6 { op = tag }) old_v ≡ (record c6 { op = tag; p = p_new }, v_new))
+        → let ct = record c1 { op = tag } in
+          let out = run_core_oracle 7 1 ct rd in
+          (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Read eff ∷ Write eff old_v ∷ Write eff v_new ∷ [])
+          × (out.1.phase ≡ PhFetch)
+          × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 2; p = p_new })
+          × (no_fetch_in_tail_oracle 7 1 ct rd ≡ true) =
+      λ tag p_new v_new hr.
+        let hs6 = ap (λ p. (Write eff old_v, record p.0 { bus_data = p.1; step = 7 })) hr in
+        (ap (λ s. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Read eff ∷ s.0 ∷ (run_core_oracle 1 7 s.1 rd).0) hs6,
+         ap (λ s. (run_core_oracle 1 7 s.1 rd).1.phase) hs6,
+         ap (λ s. core_regs (run_core_oracle 1 7 s.1 rd).1) hs6 ∙ ap (λ p. record r { pc = p; p = p_new }) (wrap16_add_1_1 r.pc),
+         ap (λ s. no_fetch_in_tail_oracle 1 7 s.1 rd) hs6) in
+    let hr = exec_rmw_at op c6 old_v in
+    let hp_only = apply_rmw_only_p (record r { pc = wrap16_add r.pc 2 }) op old_v in
+    let ht = step_tag (op_tag op) ar.0.p ar.1 (hr ∙ ap (λ q. (record c6 { p = q.p }, ar.1)) (sym hp_only)) in
+    oracle_cycle_ok_of r (record { op = op; mode = MIzx }) rd 8
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Read eff ∷ Write eff old_v ∷ Write eff ar.1 ∷ [])
+      ar.0
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 7 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 7 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 7 1 s.1 rd).1) hstep ∙ ht.2 ∙ sym hp_only)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 7 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 7 1 s.1 rd ≡ true) (sym hstep) ht.3))
+izx_class_oracle_ok false false r rd op hs hw hrd hdec =
+    let hmt : mode_tag MIzx op ≡ 19 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MIzx }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 19; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let ptr = (rd 1 + r.x) % 256 in
+    let eff = u16_of (rd 3) (rd 4) in
+    let c5 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = ptr; addr_lo = rd 3; addr_hi = rd 4; step = 5 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 5 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Read eff ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c5 { op = tag }) (rd 5)))
+        × (no_fetch_in_tail_oracle 5 1 ct rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    let hread = exec_read_at op c5 (rd 5) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 5)) (wrap16_add_1_1 r.pc) in
+    oracle_cycle_ok_of r (record { op = op; mode = MIzx }) rd 6
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ptr ∷ Read ((ptr + 1) % 256) ∷ Read eff ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 2 }) op (rd 5))
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+izx_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MIzx })
+    → OracleCycleOk r (record { op = op; mode = MIzx }) rd
+izx_oracle_ok r rd op hrd hdec = izx_class_oracle_ok (is_store op) (is_rmw op) r rd op refl refl hrd hdec
+
+-- IZY (modes 22/23/24)
+izy_read_oracle_ok : (cr : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → is_store op ≡ false → is_rmw op ≡ false
+    → (cr ≡ leb 256 (rd 2 + r.y))
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MIzy })
+    → OracleCycleOk r (record { op = op; mode = MIzy }) rd
+izy_read_oracle_ok false r rd op hs hw hcr hrd hdec =
+    let hmt : mode_tag MIzy op ≡ 22 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MIzy }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 22; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let unfixed = u16_of ((rd 2 + r.y) % 256) (rd 3) in
+    let hpc : page_crossed (u16_of (rd 2) (rd 3)) r.y ≡ false = page_cross_u16 (rd 2) (rd 3) r.y (hrd 2) (hrd 3) ∙ sym hcr in
+    let hunf : unfixed_addr_bus (u16_of (rd 2) (rd 3)) r.y ≡ unfixed = unfixed_u16 (rd 2) (rd 3) r.y (hrd 2) (hrd 3) in
+    let c4 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = rd 3; crossed = false; step = 4 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 4 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c4 { op = tag }) (rd 4)))
+        × (no_fetch_in_tail_oracle 4 1 ct rd ≡ true) =
+      λ tag.
+        let s4 = record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = rd 3; crossed = leb 256 (rd 2 + r.y); step = 4 } in
+        let h_s4 : s4 ≡ record c4 { op = tag } = ap (λ cb. record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = rd 3; crossed = cb; step = 4 }) (sym hcr) in
+        (ap (λ x. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ (run_core_oracle 1 4 x rd).0) h_s4,
+         ap (λ x. (run_core_oracle 1 4 x rd).1.phase) h_s4,
+         ap (λ x. core_regs (run_core_oracle 1 4 x rd).1) h_s4,
+         ap (λ x. no_fetch_in_tail_oracle 1 4 x rd) h_s4) in
+    let ht = step_tag (op_tag op) in
+    let hread = exec_read_at op c4 (rd 4) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 4)) (wrap16_add_1_1 r.pc) in
+    oracle_cycle_ok_of r (record { op = op; mode = MIzy }) rd 5
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 2 }) op (rd 4))
+      (grind_qf only (hs, hw, hpc)) (grind_qf only (hs, hw, hpc, hunf)) (grind_qf only (hs, hw, hpc))
+      (ap (λ s. s.0 ∷ (run_core_oracle 4 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 4 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 4 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 4 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 4 1 s.1 rd ≡ true) (sym hstep) ht.3))
+izy_read_oracle_ok true r rd op hs hw hcr hrd hdec =
+    let hmt : mode_tag MIzy op ≡ 22 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MIzy }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 22; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let unfixed = u16_of ((rd 2 + r.y) % 256) (rd 3) in
+    let eff = u16_of ((rd 2 + r.y) % 256) ((rd 3 + 1) % 256) in
+    let hpc : page_crossed (u16_of (rd 2) (rd 3)) r.y ≡ true = page_cross_u16 (rd 2) (rd 3) r.y (hrd 2) (hrd 3) ∙ sym hcr in
+    let hunf : unfixed_addr_bus (u16_of (rd 2) (rd 3)) r.y ≡ unfixed = unfixed_u16 (rd 2) (rd 3) r.y (hrd 2) (hrd 3) in
+    let c5 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = (rd 3 + 1) % 256; crossed = true; step = 5 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 5 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ Read eff ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ core_regs (exec_read_spec (record c5 { op = tag }) (rd 5)))
+        × (no_fetch_in_tail_oracle 5 1 ct rd ≡ true) =
+      λ tag.
+        let s4 = record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = rd 3; crossed = leb 256 (rd 2 + r.y); step = 4 } in
+        let s4t = record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = rd 3; crossed = true; step = 4 } in
+        let h_s4 : s4 ≡ s4t = ap (λ cb. record c1 { op = tag; pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = rd 3; crossed = cb; step = 4 }) (sym hcr) in
+        (ap (λ x. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ (run_core_oracle 2 4 x rd).0) h_s4,
+         ap (λ x. (run_core_oracle 2 4 x rd).1.phase) h_s4,
+         ap (λ x. core_regs (run_core_oracle 2 4 x rd).1) h_s4,
+         ap (λ x. no_fetch_in_tail_oracle 2 4 x rd) h_s4) in
+    let ht = step_tag (op_tag op) in
+    let hread = exec_read_at op c5 (rd 5) ∙ ap (λ p. apply_read (record r { pc = p }) op (rd 5)) (wrap16_add_1_1 r.pc) in
+    oracle_cycle_ok_of r (record { op = op; mode = MIzy }) rd 6
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ Read eff ∷ [])
+      (apply_read (record r { pc = wrap16_add r.pc 2 }) op (rd 5))
+      (grind_qf only (hs, hw, hpc)) (grind_qf only (hs, hw, hpc, hunf)) (grind_qf only (hs, hw, hpc))
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hstep ∙ ht.2 ∙ hread)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hstep) ht.3))
+
+izy_class_oracle_ok : (s w : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → is_store op ≡ s → is_rmw op ≡ w
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MIzy })
+    → OracleCycleOk r (record { op = op; mode = MIzy }) rd
+izy_class_oracle_ok true _ r rd op hs hw hrd hdec =
+    let hmt : mode_tag MIzy op ≡ 23 = grind_qf only hs in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MIzy }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 23; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let unfixed = u16_of ((rd 2 + r.y) % 256) (rd 3) in
+    let eff = u16_of ((rd 2 + r.y) % 256) (cond (leb 256 (rd 2 + r.y)) ((rd 3 + 1) % 256) (rd 3)) in
+    let hpc : page_crossed (u16_of (rd 2) (rd 3)) r.y ≡ leb 256 (rd 2 + r.y) = page_cross_u16 (rd 2) (rd 3) r.y (hrd 2) (hrd 3) in
+    let hunf : unfixed_addr_bus (u16_of (rd 2) (rd 3)) r.y ≡ unfixed = unfixed_u16 (rd 2) (rd 3) r.y (hrd 2) (hrd 3) in
+    let c5 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = cond (leb 256 (rd 2 + r.y)) ((rd 3 + 1) % 256) (rd 3); crossed = leb 256 (rd 2 + r.y); step = 5 } in
+    let step_tag : (tag : ℕ) →
+        let ct = record c1 { op = tag } in
+        let out = run_core_oracle 5 1 ct rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ Write eff (store_val_spec (record c5 { op = tag })) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 2 })
+        × (no_fetch_in_tail_oracle 5 1 ct rd ≡ true) =
+      λ tag. (refl, refl, ap (λ p. record r { pc = p }) (wrap16_add_1_1 r.pc), refl) in
+    let ht = step_tag (op_tag op) in
+    let hval = store_val_at op c5 in
+    oracle_cycle_ok_of r (record { op = op; mode = MIzy }) rd 6
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ Write eff (store_byte r op) ∷ [])
+      (record r { pc = wrap16_add r.pc 2 })
+      (grind_qf only hs) (grind_qf only (hs, hpc, hunf)) (grind_qf only hs)
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) (ht.0 ∙ ap (λ v. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ Write eff v ∷ []) hval))
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hstep ∙ ht.2)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hstep) ht.3))
+izy_class_oracle_ok false true r rd op hs hw hrd hdec =
+    let hmt : mode_tag MIzy op ≡ 24 = grind_qf only (hs, hw) in
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MIzy }) hdec (grind_qf only hmt) in
+    let c1 = record (fetch_core r) { opcode = rd 0; mode = 24; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+    let hstep = hf ∙ ap (λ m. (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = m; op = op_tag op; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 })) hmt in
+    let unfixed = u16_of ((rd 2 + r.y) % 256) (rd 3) in
+    let eff = u16_of ((rd 2 + r.y) % 256) (cond (leb 256 (rd 2 + r.y)) ((rd 3 + 1) % 256) (rd 3)) in
+    let hpc : page_crossed (u16_of (rd 2) (rd 3)) r.y ≡ leb 256 (rd 2 + r.y) = page_cross_u16 (rd 2) (rd 3) r.y (hrd 2) (hrd 3) in
+    let hunf : unfixed_addr_bus (u16_of (rd 2) (rd 3)) r.y ≡ unfixed = unfixed_u16 (rd 2) (rd 3) r.y (hrd 2) (hrd 3) in
+    let old_v = rd 5 in
+    let ar = apply_rmw (record r { pc = wrap16_add r.pc 2 }) op old_v in
+    let c6 = record c1 { pc = wrap16_add (wrap16_add r.pc 1) 1; ptr = rd 1; addr_lo = (rd 2 + r.y) % 256; addr_hi = cond (leb 256 (rd 2 + r.y)) ((rd 3 + 1) % 256) (rd 3); crossed = leb 256 (rd 2 + r.y); bus_data = old_v; step = 6 } in
+    let step_tag : (tag p_new v_new : ℕ)
+        → (exec_rmw_spec (record c6 { op = tag }) old_v ≡ (record c6 { op = tag; p = p_new }, v_new))
+        → let ct = record c1 { op = tag } in
+          let out = run_core_oracle 7 1 ct rd in
+          (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ Read eff ∷ Write eff old_v ∷ Write eff v_new ∷ [])
+          × (out.1.phase ≡ PhFetch)
+          × (core_regs out.1 ≡ record r { pc = wrap16_add r.pc 2; p = p_new })
+          × (no_fetch_in_tail_oracle 7 1 ct rd ≡ true) =
+      λ tag p_new v_new hr.
+        let hs6 = ap (λ p. (Write eff old_v, record p.0 { bus_data = p.1; step = 7 })) hr in
+        (ap (λ s. Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ Read eff ∷ s.0 ∷ (run_core_oracle 1 7 s.1 rd).0) hs6,
+         ap (λ s. (run_core_oracle 1 7 s.1 rd).1.phase) hs6,
+         ap (λ s. core_regs (run_core_oracle 1 7 s.1 rd).1) hs6 ∙ ap (λ p. record r { pc = p; p = p_new }) (wrap16_add_1_1 r.pc),
+         ap (λ s. no_fetch_in_tail_oracle 1 7 s.1 rd) hs6) in
+    let hr = exec_rmw_at op c6 old_v in
+    let hp_only = apply_rmw_only_p (record r { pc = wrap16_add r.pc 2 }) op old_v in
+    let ht = step_tag (op_tag op) ar.0.p ar.1 (hr ∙ ap (λ q. (record c6 { p = q.p }, ar.1)) (sym hp_only)) in
+    oracle_cycle_ok_of r (record { op = op; mode = MIzy }) rd 8
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (rd 1) ∷ Read ((rd 1 + 1) % 256) ∷ Read unfixed ∷ Read eff ∷ Write eff old_v ∷ Write eff ar.1 ∷ [])
+      ar.0
+      (grind_qf only (hs, hw)) (grind_qf only (hs, hw, hpc, hunf)) (grind_qf only (hs, hw))
+      (ap (λ s. s.0 ∷ (run_core_oracle 7 1 s.1 rd).0) hstep ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 7 1 s.1 rd).1.phase) hstep ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 7 1 s.1 rd).1) hstep ∙ ht.2 ∙ sym hp_only)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 7 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 7 1 s.1 rd ≡ true) (sym hstep) ht.3))
+izy_class_oracle_ok false false r rd op hs hw hrd hdec =
+    izy_read_oracle_ok (leb 256 (rd 2 + r.y)) r rd op hs hw refl hrd hdec
+
+izy_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MIzy })
+    → OracleCycleOk r (record { op = op; mode = MIzy }) rd
+izy_oracle_ok r rd op hrd hdec = izy_class_oracle_ok (is_store op) (is_rmw op) r rd op refl refl hrd hdec
+
+-- REL (mode 25)
+rel_class_oracle_ok : (t c : Bool) (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → r.pc < 65536 → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MRel })
+    → branch_tag op ≡ op_tag op
+    → branch_cond (branch_tag op) r.p ≡ t
+    → branch_page_crossed (wrap16_add r.pc 2) (rd 1) ≡ c
+    → OracleCycleOk r (record { op = op; mode = MRel }) rd
+rel_class_oracle_ok false _ r rd op hpc hrd hdec htag ht hc =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MRel }) hdec refl in
+    let hbc : branch_cond (op_tag op) r.p ≡ false = subst (λ tg. branch_cond tg r.p ≡ false) htag ht in
+    let h1 = ap (λ b. cond b (record (fetch_core r) { opcode = rd 0; mode = 25; op = op_tag op; pc = wrap16_add (wrap16_add r.pc 1) 1; phase = PhExec; bus_data = rd 1; step = 2 }) (record (fetch_core r) { opcode = rd 0; mode = 25; op = op_tag op; pc = wrap16_add (wrap16_add r.pc 1) 1; phase = PhFetch; step = 0 })) hbc in
+    oracle_cycle_ok_of r (record { op = op; mode = MRel }) rd 2
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ [])
+      (record r { pc = wrap16_add r.pc 2 })
+      (grind_qf only ht) (grind_qf only ht) (grind_qf only ht)
+      (ap (λ s. s.0 ∷ (run_core_oracle 1 1 s.1 rd).0) hf)
+      (ap (λ s. (run_core_oracle 1 1 s.1 rd).1.phase) hf ∙ ap (λ x. x.phase) h1)
+      (ap (λ s. core_regs (run_core_oracle 1 1 s.1 rd).1) hf ∙ ap core_regs h1 ∙ ap (λ p. record r { pc = p }) (wrap16_add_1_1 r.pc))
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 1 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 1 1 s.1 rd ≡ true) (sym hf) refl))
+rel_class_oracle_ok true false r rd op hpc hrd hdec htag ht hc =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MRel }) hdec refl in
+    let pc2 = wrap16_add r.pc 2 in
+    let target = branch_target pc2 (rd 1) in
+    let htarget_lt : target < 65536 = modulo_lt_65536 _ in
+    let hsame : eqb (hi8 target) (hi8 pc2) ≡ true = grind_qf only hc in
+    let hbc : branch_cond (op_tag op) r.p ≡ true = subst (λ tg. branch_cond tg r.p ≡ true) htag ht in
+    let hpc11 : wrap16_add (wrap16_add r.pc 1) 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hfin : u16_of (lo8 target) (hi8 pc2) ≡ target =
+      ap (λ h. u16_of (lo8 target) h) (sym (grind_qf only hsame)) ∙ u16_of_lo_hi target htarget_lt in
+    oracle_cycle_ok_of r (record { op = op; mode = MRel }) rd 3
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read pc2 ∷ [])
+      (record r { pc = target })
+      (grind_qf only (ht, hc)) (grind_qf only (ht, hc)) (grind_qf only ht)
+      (ap (λ s. s.0 ∷ (run_core_oracle 2 1 s.1 rd).0) hf ∙ grind_qf only (hbc, hpc11))
+      (ap (λ s. (run_core_oracle 2 1 s.1 rd).1.phase) hf ∙ grind_qf only (hbc, hpc11, hsame))
+      (ap (λ s. core_regs (run_core_oracle 2 1 s.1 rd).1) hf ∙ grind_qf only (hbc, hpc11, hsame, hfin))
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 2 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 2 1 s.1 rd ≡ true) (sym hf) (grind_qf only hbc)))
+rel_class_oracle_ok true true r rd op hpc hrd hdec htag ht hc =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MRel }) hdec refl in
+    let pc2 = wrap16_add r.pc 2 in
+    let target = branch_target pc2 (rd 1) in
+    let htarget_lt : target < 65536 = modulo_lt_65536 _ in
+    let hcross : eqb (hi8 target) (hi8 pc2) ≡ false = grind_qf only hc in
+    let hbc : branch_cond (op_tag op) r.p ≡ true = subst (λ tg. branch_cond tg r.p ≡ true) htag ht in
+    let hpc11 : wrap16_add (wrap16_add r.pc 1) 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let hfin : u16_of (lo8 (u16_of (lo8 target) (hi8 pc2))) (hi8 target) ≡ target =
+      ap (λ l. u16_of l (hi8 target)) (lo8_u16_of (lo8 target) (hi8 pc2) (grind_qf only htarget_lt) (grind_qf only hpc))
+      ∙ u16_of_lo_hi target htarget_lt in
+    oracle_cycle_ok_of r (record { op = op; mode = MRel }) rd 4
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read pc2 ∷ Read (u16_of (lo8 target) (hi8 pc2)) ∷ [])
+      (record r { pc = target })
+      (grind_qf only (ht, hc)) (grind_qf only (ht, hc)) (grind_qf only ht)
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hf ∙ grind_qf only (hbc, hpc11, hcross))
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hf ∙ grind_qf only (hbc, hpc11, hcross))
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hf ∙ grind_qf only (hbc, hpc11, hcross, hfin))
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hf) (grind_qf only (hbc, hcross))))
+
+rel_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → r.pc < 65536 → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MRel })
+    → OracleCycleOk r (record { op = op; mode = MRel }) rd
+unfolding check_branch_tag
+rel_oracle_ok r rd op hpc hrd hdec =
+    let htag_ok = of_all_below 256 check_branch_tag all_branch_tags_ok (rd 0) (hrd 0) in
+    let htag : branch_tag op ≡ op_tag op = grind_qf only (htag_ok, hdec) in
+    rel_class_oracle_ok (branch_cond (branch_tag op) r.p) (branch_page_crossed (wrap16_add r.pc 2) (rd 1)) r rd op hpc hrd hdec htag refl refl
+
+-- JMP abs (mode 26), JMP ind (mode 27), JSR (mode 28 — NO non-aliasing premise!),
+-- RTS (mode 29), RTI (mode 30), PUSH (mode 31), PULL (mode 32), BRK (mode 33)
+jmp_abs_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MJmpAbs })
+    → OracleCycleOk r (record { op = op; mode = MJmpAbs }) rd
+jmp_abs_oracle_ok r rd op hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MJmpAbs }) hdec refl in
+    oracle_cycle_ok_of r (record { op = op; mode = MJmpAbs }) rd 3
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2) ∷ [])
+      (record r { pc = u16_of (rd 1) (rd 2) })
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 2 1 s.1 rd).0) hf ∙ ap (λ p. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read p ∷ []) (wrap16_add_1_1 r.pc))
+      (ap (λ s. (run_core_oracle 2 1 s.1 rd).1.phase) hf)
+      (ap (λ s. core_regs (run_core_oracle 2 1 s.1 rd).1) hf)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 2 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 2 1 s.1 rd ≡ true) (sym hf) refl))
+
+jmp_ind_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MJmpInd })
+    → OracleCycleOk r (record { op = op; mode = MJmpInd }) rd
+jmp_ind_oracle_ok r rd op hrd hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MJmpInd }) hdec refl in
+    let p0 = u16_of (rd 1) (rd 2) in
+    let p1 = u16_of ((rd 1 + 1) % 256) (rd 2) in
+    oracle_cycle_ok_of r (record { op = op; mode = MJmpInd }) rd 5
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (wrap16_add r.pc 2) ∷ Read p0 ∷ Read p1 ∷ [])
+      (record r { pc = u16_of (rd 3) (rd 4) })
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 4 1 s.1 rd).0) hf ∙ ap (λ p. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read p ∷ Read p0 ∷ Read p1 ∷ []) (wrap16_add_1_1 r.pc))
+      (ap (λ s. (run_core_oracle 4 1 s.1 rd).1.phase) hf)
+      (ap (λ s. core_regs (run_core_oracle 4 1 s.1 rd).1) hf)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 4 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 4 1 s.1 rd ≡ true) (sym hf) refl))
+
+jsr_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MJsr })
+    → OracleCycleOk r (record { op = op; mode = MJsr }) rd
+jsr_oracle_ok r rd op hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MJsr }) hdec refl in
+    let pc2 = wrap16_add r.pc 2 in
+    let hpc11 : wrap16_add (wrap16_add r.pc 1) 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    oracle_cycle_ok_of r (record { op = op; mode = MJsr }) rd 6
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (stack_addr r.s) ∷ Write (stack_addr r.s) (hi8 pc2) ∷ Write (stack_addr (push_s r.s)) (lo8 pc2) ∷ Read pc2 ∷ [])
+      (record r { s = push_s (push_s r.s); pc = u16_of (rd 1) (rd 5) })
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hf ∙ ap (λ p. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (stack_addr r.s) ∷ Write (stack_addr r.s) (hi8 p) ∷ Write (stack_addr (push_s r.s)) (lo8 p) ∷ Read p ∷ []) hpc11)
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hf)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hf)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hf) refl))
+
+rts_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MRts })
+    → OracleCycleOk r (record { op = op; mode = MRts }) rd
+rts_oracle_ok r rd op hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MRts }) hdec refl in
+    let s1 = pull_s r.s in
+    let s2 = pull_s s1 in
+    let ret = u16_of (rd 3) (rd 4) in
+    oracle_cycle_ok_of r (record { op = op; mode = MRts }) rd 6
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (stack_addr r.s) ∷ Read (stack_addr s1) ∷ Read (stack_addr s2) ∷ Read ret ∷ [])
+      (record r { s = s2; pc = wrap16_add ret 1 })
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hf)
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hf)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hf)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hf) refl))
+
+rti_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MRti })
+    → OracleCycleOk r (record { op = op; mode = MRti }) rd
+rti_oracle_ok r rd op hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MRti }) hdec refl in
+    let s1 = pull_s r.s in
+    let s2 = pull_s s1 in
+    let s3 = pull_s s2 in
+    oracle_cycle_ok_of r (record { op = op; mode = MRti }) rd 6
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (stack_addr r.s) ∷ Read (stack_addr s1) ∷ Read (stack_addr s2) ∷ Read (stack_addr s3) ∷ [])
+      (record r { s = s3; p = norm_p (rd 3); pc = u16_of (rd 4) (rd 5) })
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 5 1 s.1 rd).0) hf)
+      (ap (λ s. (run_core_oracle 5 1 s.1 rd).1.phase) hf)
+      (ap (λ s. core_regs (run_core_oracle 5 1 s.1 rd).1) hf)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 5 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 5 1 s.1 rd ≡ true) (sym hf) refl))
+
+push_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MPush })
+    → OracleCycleOk r (record { op = op; mode = MPush }) rd
+push_oracle_ok r rd op hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MPush }) hdec refl in
+    let hval = push_op_eq op r.p r.a in
+    let step_tag : (tag : ℕ) →
+        let c1 = record (fetch_core r) { opcode = rd 0; mode = 31; op = tag; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+        let out = run_core_oracle 2 1 c1 rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Write (stack_addr r.s) (cond (eqb tag 59) (with_flag (with_flag r.p FLAG_U true) FLAG_B true) r.a) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ record r { s = push_s r.s; pc = wrap16_add r.pc 1 })
+        × (no_fetch_in_tail_oracle 2 1 c1 rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    let val : ℕ = elim op [ | OPhp ↦ with_flag (with_flag r.p FLAG_U true) FLAG_B true | _ ↦ r.a ] in
+    oracle_cycle_ok_of r (record { op = op; mode = MPush }) rd 3
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Write (stack_addr r.s) val ∷ [])
+      (record r { s = push_s r.s; pc = wrap16_add r.pc 1 })
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 2 1 s.1 rd).0) hf ∙ ap (λ xs. Read r.pc ∷ xs) (ht.0 ∙ ap (λ v. Read (wrap16_add r.pc 1) ∷ Write (stack_addr r.s) v ∷ []) hval))
+      (ap (λ s. (run_core_oracle 2 1 s.1 rd).1.phase) hf ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 2 1 s.1 rd).1) hf ∙ ht.2)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 2 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 2 1 s.1 rd ≡ true) (sym hf) ht.3))
+
+pull_oracle_ok : (r : Regs) (rd : ℕ → ℕ) (op : Op)
+    → decode_official (rd 0) ≡ some (record { op = op; mode = MPull })
+    → OracleCycleOk r (record { op = op; mode = MPull }) rd
+pull_oracle_ok r rd op hdec =
+    let hf = fetch_oracle_ok r rd (record { op = op; mode = MPull }) hdec refl in
+    let s1 = pull_s r.s in
+    let v = rd 3 in
+    let hreg = pull_op_eq op (record r { s = s1; pc = wrap16_add r.pc 1 }) v in
+    let step_tag : (tag : ℕ) →
+        let c1 = record (fetch_core r) { opcode = rd 0; mode = 32; op = tag; pc = wrap16_add r.pc 1; phase = PhExec; step = 1 } in
+        let out = run_core_oracle 3 1 c1 rd in
+        (out.0 ≡ Read (wrap16_add r.pc 1) ∷ Read (stack_addr r.s) ∷ Read (stack_addr s1) ∷ [])
+        × (out.1.phase ≡ PhFetch)
+        × (core_regs out.1 ≡ cond (eqb tag 61) (record r { s = s1; p = norm_p v; pc = wrap16_add r.pc 1 }) (record r { s = s1; a = v; p = set_nz_p r.p v; pc = wrap16_add r.pc 1 }))
+        × (no_fetch_in_tail_oracle 3 1 c1 rd ≡ true) =
+      λ tag. (refl, refl, refl, refl) in
+    let ht = step_tag (op_tag op) in
+    oracle_cycle_ok_of r (record { op = op; mode = MPull }) rd 4
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Read (stack_addr r.s) ∷ Read (stack_addr s1) ∷ [])
+      (elim op [ | OPlp ↦ record r { s = s1; p = norm_p v; pc = wrap16_add r.pc 1 } | _ ↦ record r { s = s1; a = v; p = set_nz_p r.p v; pc = wrap16_add r.pc 1 } ])
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 3 1 s.1 rd).0) hf ∙ ap (λ xs. Read r.pc ∷ xs) ht.0)
+      (ap (λ s. (run_core_oracle 3 1 s.1 rd).1.phase) hf ∙ ht.1)
+      (ap (λ s. core_regs (run_core_oracle 3 1 s.1 rd).1) hf ∙ ht.2 ∙ hreg)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 3 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 3 1 s.1 rd ≡ true) (sym hf) ht.3))
+
+brk_oracle_ok : (r : Regs) (rd : ℕ → ℕ)
+    → decode_official (rd 0) ≡ some (record { op = OBrk; mode = MBrk })
+    → OracleCycleOk r (record { op = OBrk; mode = MBrk }) rd
+brk_oracle_ok r rd hdec =
+    let hf : step_core_oracle (fetch_core r) (rd 0)
+             ≡ (Read r.pc, record (fetch_core r) { opcode = rd 0; mode = 33; op = op_tag OBrk; pc = wrap16_add r.pc 1; phase = PhInterrupt; int_kind = IKBrk; vec_nmi = false; step = 1 }) =
+      grind_qf only hdec in
+    let pc2 = wrap16_add r.pc 2 in
+    let hpc11 : wrap16_add (wrap16_add r.pc 1) 1 ≡ pc2 = wrap16_add_1_1 r.pc in
+    let p_push = with_flag (with_flag r.p FLAG_U true) FLAG_B true in
+    oracle_cycle_ok_of r (record { op = OBrk; mode = MBrk }) rd 7
+      (Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Write (stack_addr r.s) (hi8 pc2) ∷ Write (stack_addr (push_s r.s)) (lo8 pc2) ∷ Write (stack_addr (push_s (push_s r.s))) p_push ∷ Read 65534 ∷ Read 65535 ∷ [])
+      (record r { s = push_s (push_s (push_s r.s)); p = with_flag r.p FLAG_I true; pc = u16_of (rd 5) (rd 6) })
+      refl refl refl
+      (ap (λ s. s.0 ∷ (run_core_oracle 6 1 s.1 rd).0) hf ∙ ap (λ p. Read r.pc ∷ Read (wrap16_add r.pc 1) ∷ Write (stack_addr r.s) (hi8 p) ∷ Write (stack_addr (push_s r.s)) (lo8 p) ∷ Write (stack_addr (push_s (push_s r.s))) p_push ∷ Read 65534 ∷ Read 65535 ∷ []) hpc11)
+      (ap (λ s. (run_core_oracle 6 1 s.1 rd).1.phase) hf)
+      (ap (λ s. core_regs (run_core_oracle 6 1 s.1 rd).1) hf)
+      (λ _. oracle_decode_is_official (rd 0) _ hdec,
+       no_fetch_to_official_for_n_oracle 6 1 _ rd (subst (λ s. no_fetch_in_tail_oracle 6 1 s.1 rd ≡ true) (sym hf) refl))
+
+-- Unified bus-oracle cycle theorem for ALL 151 official opcodes (all 20 modes).
+pub oracle_cycles_ok : (r : Regs) (rd : ℕ → ℕ) (instr : Instr)
+    → r.x < 256 → r.y < 256 → r.pc < 65536
+    → ((k : ℕ) → rd k < 256)
+    → decode_official (rd 0) ≡ some instr
+    → OracleCycleOk r instr rd
+oracle_cycles_ok r rd (record { op = op; mode = MImp }) _ _ _ _ hdec = imp_acc_oracle_ok r rd op MImp (inl refl) hdec
+oracle_cycles_ok r rd (record { op = op; mode = MAcc }) _ _ _ _ hdec = imp_acc_oracle_ok r rd op MAcc (inr refl) hdec
+oracle_cycles_ok r rd (record { op = op; mode = MImm }) _ _ _ _ hdec = imm_oracle_ok r rd op hdec
+oracle_cycles_ok r rd (record { op = op; mode = MZp }) _ _ _ hrd hdec = zp_oracle_ok r rd op hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MZpx }) _ _ _ hrd hdec = zpx_oracle_ok r rd op hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MZpy }) _ _ _ hrd hdec = zpy_oracle_ok r rd op hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MAbs }) _ _ _ hrd hdec = abs_oracle_ok r rd op hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MAbx }) hx _ _ hrd hdec = abx_oracle_ok r rd op hx hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MAby }) _ hy _ hrd hdec = aby_oracle_ok r rd op hy hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MIzx }) _ _ _ hrd hdec = izx_oracle_ok r rd op hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MIzy }) _ _ _ hrd hdec = izy_oracle_ok r rd op hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MRel }) _ _ hpc hrd hdec = rel_oracle_ok r rd op hpc hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MJmpAbs }) _ _ _ _ hdec = jmp_abs_oracle_ok r rd op hdec
+oracle_cycles_ok r rd (record { op = op; mode = MJmpInd }) _ _ _ hrd hdec = jmp_ind_oracle_ok r rd op hrd hdec
+oracle_cycles_ok r rd (record { op = op; mode = MJsr }) _ _ _ _ hdec = jsr_oracle_ok r rd op hdec
+oracle_cycles_ok r rd (record { op = op; mode = MRts }) _ _ _ _ hdec = rts_oracle_ok r rd op hdec
+oracle_cycles_ok r rd (record { op = op; mode = MRti }) _ _ _ _ hdec = rti_oracle_ok r rd op hdec
+oracle_cycles_ok r rd (record { op = op; mode = MPush }) _ _ _ _ hdec = push_oracle_ok r rd op hdec
+oracle_cycles_ok r rd (record { op = op; mode = MPull }) _ _ _ _ hdec = pull_oracle_ok r rd op hdec
+oracle_cycles_ok r rd (record { op = op; mode = MBrk }) _ _ _ hrd hdec =
+    let hok = of_all_below 256 check_brk_op all_brk_op_ok (rd 0) (hrd 0) in
+    let hm0 : rd 0 ≡ 0 = decode_brk_is_zero (rd 0) op hdec hok in
+    let hdec0 : some (record { op = OBrk; mode = MBrk }) ≡ some (record { op = op; mode = MBrk }) =
+      subst (λ x. decode_official x ≡ some (record { op = op; mode = MBrk })) hm0 hdec in
+    let hop : op ≡ OBrk = sym (ap (λ oi. elim oi [ | some i ↦ i.op | none ↦ OBrk ]) hdec0) in
+    subst (λ o. OracleCycleOk r (record { op = o; mode = MBrk }) rd) (sym hop)
+      (brk_oracle_ok r rd (subst (λ o. decode_official (rd 0) ≡ some (record { op = o; mode = MBrk })) hop hdec))
+
+-- Main theorem (Task 2a + 2d):
+-- Running ANY implementation satisfying `Cpu::pins` and `Cpu::clock` against
+-- ANY stateful bus `BusModel B` from a fetch boundary emits `trace_instr_bus`,
+-- returns to `PhFetch` with quiet latches, and produces `exec_instr_bus`
+-- registers — with NO `official_for_n` premise and NO `MJsr` non-aliasing premise.
+pub official_impl_bus_eq_exec_instr
+    : {S B : Type 0} → (abs : S → Core) (quiet : S → Type 0)
+      (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S)
+    → ImplRefinesPins abs pins
+    → ImplRefinesClock abs quiet clock
+    → (s : S) (b : B) (r : Regs) (instr : Instr)
+    → abs s ≡ fetch_core r
+    → quiet s
+    → r.x < 256 → r.y < 256 → r.pc < 65536
+    → decode_official (oracle_of_impl bm pins clock s b 0) ≡ some instr
+    → BusInstrOk abs quiet bm pins clock s b r instr
+official_impl_bus_eq_exec_instr abs quiet bm pins clock hpins hclock s b r instr habs hq hx hy hpc hdec =
+    let rd = oracle_of_impl bm pins clock s b in
+    let hrd : (k : ℕ) → rd k < 256 = oracle_of_impl_lt bm pins clock s b in
+    let hcyc = oracle_cycles_ok r rd instr hx hy hpc hrd hdec in
+    let n = cycles_instr_bus r instr rd in
+    let hnj : (abs s).phase ≡ PhJammed → ⊥ = λ h. phase_not_jammed_fetch (ap (λ c. c.phase) (sym habs) ∙ h) in
+    let hex : (abs s).phase ≡ PhExec → is_official_exec (abs s).mode (abs s).op ≡ true = λ h. grind_qf only (h, habs) in
+    let hpok : official_pins_ok (abs s).mode (abs s).op ≡ true = subst (λ c. official_pins_ok c.mode c.op ≡ true) (sym habs) refl in
+    let hoff : official_for_n_oracle n 0 (abs s) rd = subst (λ c. official_for_n_oracle n 0 c rd) (sym habs) hcyc.3 in
+    let hrun = run_impl_bus_refines_run_core_oracle abs quiet bm pins clock hpins hclock n s b hq hnj hex hpok hoff in
+    record {
+      trace_eq = hrun.trace_eq ∙ ap (λ c. (run_core_oracle n 0 c rd).0) habs ∙ hcyc.0;
+      phase_eq = ap (λ c. c.phase) (hrun.core_eq ∙ ap (λ c. (run_core_oracle n 0 c rd).1) habs) ∙ hcyc.1;
+      regs_eq = ap core_regs (hrun.core_eq ∙ ap (λ c. (run_core_oracle n 0 c rd).1) habs) ∙ hcyc.2;
+      quiet_ok = hrun.quiet_ok;
+    }
+
+-- End-to-end 7-cycle NMI over any `BusModel B` (Task 2b).
+pub nmi_oracle_cycles_ok : (r : Regs) (rd : ℕ → ℕ)
+    → r.s < 256 → r.p < 256 → r.pc < 65536
+    → let out = run_core_oracle 7 0 (int_core IKNmi true r) rd in
+      (out.0 ≡ trace_nmi r)
+      × (out.1.phase ≡ PhFetch)
+      × (core_regs out.1 ≡ exec_nmi_bus r rd)
+      × official_for_n_oracle 7 0 (int_core IKNmi true r) rd
+nmi_oracle_cycles_ok r rd hs hp hpc =
+    let hno : no_fetch_in_tail_oracle 7 0 (int_core IKNmi true r) rd ≡ true = refl in
+    (refl, refl, refl, no_fetch_to_official_for_n_oracle 7 0 (int_core IKNmi true r) rd hno)
+
+pub record NmiBusOk {S B : Type 0} (abs : S → Core) (quiet : S → Type 0)
+    (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S)
+    (s : S) (b : B) (r : Regs) : Type 0 where
+  pub trace_eq :
+    (run_impl_bus bm pins clock 7 s b).0 ≡ trace_nmi r
+  pub phase_eq :
+    (abs (run_impl_bus bm pins clock 7 s b).1.0).phase ≡ PhFetch
+  pub regs_eq :
+    let rd = oracle_of_impl bm pins clock s b in
+    core_regs (abs (run_impl_bus bm pins clock 7 s b).1.0) ≡ exec_nmi_bus r rd
+  pub quiet_ok :
+    quiet (run_impl_bus bm pins clock 7 s b).1.0
+
+pub nmi_impl_bus_eq_exec_nmi
+    : {S B : Type 0} → (abs : S → Core) (quiet : S → Type 0)
+      (bm : BusModel B) (pins : S → PinOut) (clock : S → ℕ → S)
+    → ImplRefinesPins abs pins
+    → ImplRefinesClock abs quiet clock
+    → (s : S) (b : B) (r : Regs)
+    → abs s ≡ int_core IKNmi true r
+    → quiet s
+    → r.s < 256 → r.p < 256 → r.pc < 65536
+    → NmiBusOk abs quiet bm pins clock s b r
+nmi_impl_bus_eq_exec_nmi abs quiet bm pins clock hpins hclock s b r habs hq hs hp hpc =
+    let rd = oracle_of_impl bm pins clock s b in
+    let hcyc = nmi_oracle_cycles_ok r rd hs hp hpc in
+    let hnj : (abs s).phase ≡ PhJammed → ⊥ =
+      λ h. grind_qf only (h, habs) in
+    let hex : (abs s).phase ≡ PhExec → is_official_exec (abs s).mode (abs s).op ≡ true =
+      λ h. grind_qf only (h, habs) in
+    let hpok : official_pins_ok (abs s).mode (abs s).op ≡ true =
+      subst (λ c. official_pins_ok c.mode c.op ≡ true) (sym habs) refl in
+    let hoff : official_for_n_oracle 7 0 (abs s) rd =
+      subst (λ c. official_for_n_oracle 7 0 c rd) (sym habs) hcyc.3 in
+    let hrun = run_impl_bus_refines_run_core_oracle abs quiet bm pins clock hpins hclock 7 s b hq hnj hex hpok hoff in
+    record {
+      trace_eq = hrun.trace_eq ∙ ap (λ c. (run_core_oracle 7 0 c rd).0) habs ∙ hcyc.0;
+      phase_eq = ap (λ c. c.phase) (hrun.core_eq ∙ ap (λ c. (run_core_oracle 7 0 c rd).1) habs) ∙ hcyc.1;
+      regs_eq = ap core_regs (hrun.core_eq ∙ ap (λ c. (run_core_oracle 7 0 c rd).1) habs) ∙ hcyc.2;
+      quiet_ok = hrun.quiet_ok;
+    }
