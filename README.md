@@ -15,7 +15,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 **Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs with a verdict on supported boards, 190 of 193 pass (`144 / 156` on TASVideos NESAccuracyTests, `98.0%` of 147 judged), and **all 147 of 147 AccuracyCoin tests pass**; [each outcome is recorded](tests/expected) and may only improve, and [how other emulators score on the same tests](docs/comparison.md) is set beside it. All 8 *Super Mario Bros.* TASVideos publications under 60,000 frames replay with zero leads across Mesen 2.1.1, Nestopia 2.0.0 and FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)); TASVideos #1715 (`17,868` frames) matches Mesen 2.1.1 bit-for-bit across all 36,593,664 RAM bytes and takes `17,826` frames (`0:04:56.611`) from Start to the axe by [the project's clock](docs/timing.md). The program writes pictures, sound, movies, savestates and exact run times, can be [watched and played in a browser](tools/play), and can search input sequences exhaustively a few frames deep or heuristically further. Six cartridge boards are written.
 
-**Proved.** Every function of all eight machine crates (`563` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`66` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `50,395` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Proved.** Every function of all eight machine crates (`596` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`66` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `52,200` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Progress & Data at a Glance
 
@@ -37,19 +37,19 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `229` commits (`116,195` total lines: `23,753` Rattle `.rt`, `50,395` AnTT specs & proofs, `29,907` Python tests & comparison harness, `12,140` docs):
+Built across `235` commits (`119,199` total lines: `24,302` Rattle `.rt`, `52,200` AnTT specs & proofs, `30,349` Python tests & comparison harness, `12,348` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `crates/apu` | 1,924 | 1,496 | 674 | 91 (`0`) | **100%** (65 methods + unconditional codec + 55/101 `ObsEq`) |
 | `crates/cart` | 1,813 | 1,468 | 1,397 | 74 (`0`) | **100%** (6 boards + codec + NROM immutability) |
 | `crates/cpu` | 3,672 | 3,271 | 8,582 | 85 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**; the run over several cycles with live interrupt lines in progress |
-| `crates/exact` | 579 | 566 | 970 | 27 (`0`) | Verified BFS search & certificate checker ([semantics-search.md](docs/semantics-search.md)) |
+| `crates/exact` | 1,042 | 817 | 2,524 | 60 (`0`) | Verified BFS search & certificate checker ([semantics-search.md](docs/semantics-search.md)) |
 | `crates/nes` | 1,987 | 4,621 | 2,279 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map; contracts on `cycle` and `run_frame`; `66` exported theorems |
-| `crates/search` | 722 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
+| `crates/search` | 723 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,840 | 2,292 | 10,228 | 98 (`0`) | Total parsers (`.rnm`, FM2), **both formats' round trips proved**, SHA-256/MD5, reduced rational clock |
 | `crates/ppu` | 2,502 | 2,523 | 7,439 | 83 (`0`) | Total + VBlank distance measure (`run_frame` termination); functional spec in progress |
-| **Total (`crates/`)** | **16,039** | **16,237** | **34,156** | **563 (`0`)** | `+ 5,937` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
+| **Total (`crates/`)** | **16,503** | **16,488** | **35,710** | **596 (`0`)** | `+ 6,022` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
 
 ## Live Gameplay & Proof Debug Overlays
 
@@ -92,7 +92,7 @@ A selection of proved, search-established, and target statements over `ratnes`'s
 
 | Statement | Formal claim (abbreviated) | Status |
 | --- | --- | --- |
-| **Machine totality** | `∀ s, ∀ u*, run(s, u*) ↓` (`cycle` never panics; `run_frame` always terminates) | **Proved** (8/8 crates, 563 fns) |
+| **Machine totality** | `∀ s, ∀ u*, run(s, u*) ↓` (`cycle` never panics; `run_frame` always terminates) | **Proved** (8/8 crates, 596 fns) |
 | **NROM immutability** | `∀ ops, ∀ a ≥ $8000, prg_read(run(c, ops), a) ≡ prg_read(c, a)` (SMB cannot rewrite its code) | **Proved** ([Theorems.antt](crates/cart/proofs/Theorems.antt)) |
 | **APU non-interference** | `ObsEq(a, b) ⇒ irq/dmc/$4015` identical forever (**55 of 101** sound fields invisible to CPU) | **Proved** on APU ([Observability.antt](crates/apu/proofs/Observability.antt)); console lift open |
 | **Controller & DMA isolation** | Buttons enter only via `$4016/$4017`; OAM DMA takes strictly `513/514` cycles; counters never steer | **Proved** ([Theorems.antt](crates/nes/proofs/Theorems.antt)) |
