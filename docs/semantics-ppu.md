@@ -282,36 +282,31 @@ The remaining theorem groups (8–14) state what the console's lifted machine
   - `crates/ppu/src/registers.rt:252` (`registers-read_data`, `goal returns-clause-sem, line 301`):
     `(ppu.new, cart.new, result) ≡ specs.reg_read_data ppu.old cart.old`.
   Restored immediately.
-# 2C02 PPU Savestate Codec Semantics
 
-This document covers the formal specification and proof of the canonical
-little-endian savestate and search-key codec for `crates/ppu`
+## Savestate codec
+
+The canonical little-endian savestate and search-key codec for `crates/ppu`
 ([crates/ppu/src/state.rt](../crates/ppu/src/state.rt), GitHub issues #11 and
-#25).
+#25) is formally specified and proved exact. The wire format is documented in
+[savestate-format.md](savestate-format.md) (format version `7`).
 
-The wire format is documented in [savestate-format.md](savestate-format.md)
-(format version `6`).
-
-## Files
+### Files
 
 | File | Role |
 |---|---|
 | [crates/ppu/specs/Codec.antt](../crates/ppu/specs/Codec.antt) | Reusable primitive byte-codec specs (copied verbatim from `crates/apu/specs/Codec.antt`) |
 | [crates/ppu/proofs/Codec.antt](../crates/ppu/proofs/Codec.antt) | Reusable round-trip and injectivity lemmas (copied verbatim from `crates/apu/proofs/Codec.antt`, import path changed to `Rattle.ppu.specs.Codec`) |
 | [crates/ppu/specs/StateCodec.antt](../crates/ppu/specs/StateCodec.antt) | Encoding/decoding specs for `BgState`, `SpriteState`, `Ppu`, `PpuValid`, `PpuKeyValid`, `KeyEq`, `encode_ppu`, `encode_key`, `decode_ppu`, `decode_key_into` |
-| [crates/ppu/proofs/StateCodec.antt](../crates/ppu/proofs/StateCodec.antt) | Round-trip (`decode-encode-ppu`, `decode-encode-ppu-exact`), template key round-trip (`decode-key-into-encode-key`), and key injectivity (`key-injective`, `key-injective-full`) |
+| [crates/ppu/proofs/StateCodec.antt](../crates/ppu/proofs/StateCodec.antt) | Round-trip (`decode-encode-ppu`, `decode-encode-ppu-exact`), template key round-trip (`decode-key-into-encode-key`), key injectivity (`key-injective`, `key-injective-full`), and reusable codec/loop helper lemmas |
 | [crates/ppu/src/state.rt](../crates/ppu/src/state.rt) | `ensures codec` on all 19 codec functions, plus `ensures valid` and `ensures roundtrip` on `save`, and `ensures valid` and `ensures key_injective` on `key` (zero `requires` on `save`, `key`, `load`) |
 | [crates/ppu/proofs/Lib.antt](../crates/ppu/proofs/Lib.antt) | Discharges the codec goals for `state.rt` and the three `Ppu` invariant goals affected by tightening `mask_delay_ok` and adding `out_pipe_ok` |
 | [crates/ppu/proofs/Invariants.antt](../crates/ppu/proofs/Invariants.antt) | Strengthened loop invariants for the 6 `state-*` loop functions (`state-get_u64`, `state-get_bytes`, `state-save_spr`, `state-load_spr`, `state-write_common`, `state-load_regs_and_flags`) |
 
-## Field Audit and Findings
+### Field audit and invariants
 
 Every field of `Ppu`, `BgState`, and `SpriteState` is carried by `save`, `load`,
-and `key` (except the 4 fields intentionally omitted from `key` listed below).
-In particular, both recently added fields—`ppudata_read_cooldown` (six-dot
-`$2007` read cooldown) and `out_pipe: [u8; 2]` (two-dot video output
-pipeline)—are serialized, deserialized, and range-checked in
-`crates/ppu/src/state.rt`.
+and `key` (except the 4 fields intentionally omitted from `key` below),
+including `ppudata_read_cooldown` and `out_pipe: [u8; 2]`.
 
 Two mismatches between `Ppu`'s `ghost` invariants in
 [crates/ppu/src/lib.rt](../crates/ppu/src/lib.rt) and the checks enforced by
@@ -319,26 +314,13 @@ Two mismatches between `Ppu`'s `ghost` invariants in
 
 1. **`Ppu::mask_delay_ok` was too weak.** It stated `mask_delay ≤ 5`, while
    `MASK_RENDER_DELAY_DOTS` is `2` and `state::load` rejects `mask_delay > 2`.
-   Tightened to `mask_delay ≤ 2` (all existing methods in `crates/ppu` already
-   preserved it).
+   Tightened to `mask_delay ≤ 2`.
 2. **`Ppu::out_pipe` had no `ghost` invariant.** `state::load` rejects
    `out_pipe[0] > 31 || out_pipe[1] > 31`. Added
    `ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 31) × (get_or out_pipe 1 0 ≤ 31) }`
    (with `ghost { from native.List use get_or };`).
 
-Two minor stale documentation notes were observed (left unchanged because they
-are outside this task's owned files / comments):
-
-- `crates/ppu/src/lib.rt:130` describes `ppudata_read_pending` as `(0..=3)`,
-  while `PPUDATA_READ_DELAY_DOTS = 6` and `ppudata_read_pending_ok` allows
-  `≤ 6`.
-- `docs/savestate-format.md:133` still names old `SpriteState` evaluation
-  fields (`eval_n`, `eval_m`, `eval_found`, `eval_copying`,
-  `eval_overflow_check`, `eval_overflow_skip`, `eval_done`) above the v3
-  additions paragraph that lists the current fields (`oam2_addr`,
-  `oam2_overflow`, `eval_copy_step`, etc.).
-
-## What `key` Omits and Why
+### What `key` omits and why
 
 `encode_common include_full p` writes the exact same bytes for `save` (`true`)
 and `key` (`false`) except for four fields:
@@ -353,7 +335,7 @@ and `key` (`false`) except for four fields:
 `latch_decay_dots` and `warmup_enabled` are **kept** in `key` because
 `tick_decay` and `Ppu::reset` still read them.
 
-## Validity Predicates and Theorems
+### Validity predicates and theorems
 
 In `crates/ppu/specs/StateCodec.antt`:
 
@@ -402,30 +384,23 @@ On the Rust side (`crates/ppu/src/state.rt`), with no `requires` on `save`,
   - on `Ok (ppu, n)`: `n ≤ length data`, `decode_ppu expect_region data ≡ Ok (ppu, drop n data)`, and `PpuValid ppu`.
   - on `Err e`: `decode_ppu expect_region data ≡ Err e`.
 
-Every valid `Ppu` value satisfies `PpuValid` and `PpuKeyValid` unconditionally
-from the type's `ghost` invariants and integer/array widths.
+### Mutation checks
 
-## Mutation Checks
+- **Drop one field from `save`** (commented out
+  `out.push(ppu.ppudata_read_cooldown);` in `write_common` in
+  `crates/ppu/src/state.rt`): rejected in `//crates/ppu:ppu` at
+  `state-write_common-loop-i-init` (missing `borrow-push-15`) and
+  `state-write_common-returns-clause-codec` (missing `push-15`). Reverted.
+- **Swap two adjacent fields in the spec** (swapped
+  `encode_u8 p.ppudata_read_pending` and `encode_u8 p.ppudata_read_cooldown`
+  in `encode_regs_and_flags` in `crates/ppu/specs/StateCodec.antt`): rejected
+  in `//crates/ppu:ppu` at `decode-encode-regs-and-flags` and
+  `state-write_common-returns-clause-codec`
+  (`ppudata_read_cooldown ∷ ppudata_read_pending` vs
+  `ppudata_read_pending ∷ ppudata_read_cooldown`). Reverted.
 
-Both mutations were checked with `RATNES_PROVE_LINES=2000 tools/prove.sh codec-ppu`
-and then reverted:
+### Verification
 
-1. **Drop one field from `save`** (commented out
-   `out.push(ppu.ppudata_read_cooldown);` in `write_common` in
-   `crates/ppu/src/state.rt`): rejected in `//crates/ppu:ppu` at
-   `state-write_common-loop-i-init` (`Lib.antt:737`: missing `borrow-push-15`)
-   and `state-write_common-returns-clause-codec` (`Lib.antt:769`: missing
-   `push-15`).
-2. **Swap two adjacent fields in the spec** (swapped
-   `encode_u8 p.ppudata_read_pending` and `encode_u8 p.ppudata_read_cooldown`
-   in `encode_regs_and_flags` in `crates/ppu/specs/StateCodec.antt`): rejected
-   in `//crates/ppu:ppu` at `decode-encode-regs-and-flags`
-   (`StateCodec.antt:240`) and `state-write_common-returns-clause-codec`
-   (`Lib.antt:783`: `ppudata_read_cooldown ∷ ppudata_read_pending` vs
-   `ppudata_read_pending ∷ ppudata_read_cooldown`).
-
-## Verification
-
-- `RATNES_PROVE_LINES=4000 tools/prove.sh codec-ppu`:
-  `proved: every goal of proof/codec-ppu at 79f169dd11e2d5c4640ea6a229f82e18efcae3e1`
-- Full `--test` run recorded after restoring both mutations (see below).
+- Pre-merge: `RATNES_PROVE_LINES=4000 tools/prove.sh --test codec-ppu` printed
+  `proved and tested: every goal and every test of try/codec-ppu at fdc6df978d1bf239acd358d7ac9c4ffc61d1a2b2`.
+- Post-merge verification is recorded in the final run on this branch.
