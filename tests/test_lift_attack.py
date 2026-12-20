@@ -1,7 +1,10 @@
-"""Tests for tools/lift/attack on a synthetic NROM image from tests/harness.py.
+"""Tests for tools/lift/attack on synthetic NROM-128 images built via tests/harness.py.
 
-Constructs a minimal NROM-128 game whose NMI handler responds to both controllers
-and includes deterministic triggers for every detector class:
+All RAM and ROM addresses in this file ($0000..$0210, $C000..$FFFF) belong solely
+to the minimal synthetic test programs assembled below (not to any real game).
+
+Constructs a minimal synthetic NROM-128 program whose NMI handler responds to both
+controllers and includes deterministic triggers for every detector class:
   - Normal play: mode ($0010: 0=title, 1=play, 2=win), 16-bit pos ($0012:$0013)
     advancing +2 on Right, -1 on Left;
   - Position-limit violation: P1 Left+Right ($C0) jumps pos by +10 in 1 step;
@@ -598,6 +601,257 @@ class TestLiftAttack(unittest.TestCase):
         self.assertIn("kind=nmi_no_2002", out)
         self.assertIn("nmi_no_2002=1", out)
         self.assertIn("nmi_nest=0", out)
+
+    def test_novelty_and_oracles(self):
+        """Coverage-guided novelty detector, damage measures, and memory-safety/R1 oracles.
+
+        Assembles a synthetic NROM-128 image at $C000..$FFFF; all RAM/ROM addresses
+        below ($0000..$0210, $C000..$FFFF) are synthetic test-program addresses.
+        """
+        code = bytearray()
+        labels = {}
+        fixups = []
+
+        def emit(*bs):
+            code.extend(bs)
+
+        def pc():
+            return 0xC000 + len(code)
+
+        def label(name):
+            labels[name] = pc()
+
+        def jmp_abs(op, name):
+            emit(op)
+            fixups.append(("abs", len(code), name))
+            emit(0, 0)
+
+        def branch(op, name):
+            emit(op)
+            fixups.append(("rel", len(code), name))
+            emit(0)
+
+        def lda_lo(name):
+            emit(0xA9)
+            fixups.append(("lo", len(code), name))
+            emit(0)
+
+        def lda_hi(name):
+            emit(0xA9)
+            fixups.append(("hi", len(code), name))
+            emit(0)
+
+        # --- RESET ---
+        label("reset")
+        emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)
+        label("vw1")
+        emit(0x2C, 0x02, 0x20)
+        branch(0x10, "vw1")
+        label("vw2")
+        emit(0x2C, 0x02, 0x20)
+        branch(0x10, "vw2")
+        emit(0xA9, 0x80, 0x8D, 0x00, 0x20)
+        label("idle")
+        jmp_abs(0x4C, "idle")
+
+        # --- IRQ/BRK handler ---
+        label("irq_h")
+        emit(0x68, 0x68, 0x68)
+        jmp_abs(0x4C, "nmi_end")
+
+        # --- Subroutines & dispatch targets ---
+        label("sub_ok")
+        emit(0x60)  # RTS matching JSR
+
+        label("disp_t0")
+        jmp_abs(0x4C, "after_disp")
+
+        label("disp_t1")
+        jmp_abs(0x4C, "after_disp")
+
+        label("rogue_ret_target")
+        jmp_abs(0x4C, "nmi_end")
+
+        # --- NMI handler ---
+        label("nmi")
+        emit(0xA9, 0x00, 0x8D, 0x00, 0x20)
+        emit(0x2C, 0x02, 0x20)
+
+        # Read P1 into $00
+        emit(0xA9, 0x01, 0x8D, 0x16, 0x40)
+        emit(0xA9, 0x00, 0x8D, 0x16, 0x40)
+        emit(0xA2, 0x08)
+        label("rdp")
+        emit(0xAD, 0x16, 0x40, 0x4A, 0x66, 0x00)
+        emit(0xCA)
+        branch(0xD0, "rdp")
+
+        # Baseline normal behavior (always runs on corpus P1=$00)
+        emit(0xA9, 0x01)
+        label("legit_watch_pc")
+        emit(0x85, 0x20)                    # legitimate corpus writer to watched byte $0020
+        emit(0xA2, 0x00, 0xA9, 0xAA)
+        label("buf_wr_pc")
+        emit(0x9D, 0x00, 0x02)              # STA $0200,X (corpus X=0 -> $0200)
+        jmp_abs(0x20, "sub_ok")             # JSR sub_ok (matched RTS)
+        lda_lo("disp_t0")
+        emit(0x85, 0x30)
+        lda_hi("disp_t0")
+        emit(0x85, 0x31)
+        emit(0xA0, 0x00)
+        emit(0x6C, 0x30, 0x00)              # JMP ($0030) -> disp_t0 with Y=0
+        label("after_disp")
+
+        def on_p1(v, lbl):
+            emit(0xA5, 0x00, 0xC9, v)
+            emit(0xD0, 0x03)
+            jmp_abs(0x4C, lbl)
+
+        on_p1(0x80, "do_novel")
+        on_p1(0x40, "do_page1_below_sp")
+        on_p1(0x10, "do_bad_ret")
+        on_p1(0x08, "do_novel_watch")
+        on_p1(0x01, "do_i_clear")
+        on_p1(0x02, "do_brk")
+        on_p1(0x04, "do_rmw4016")
+        on_p1(0x03, "do_pc_oob")
+        jmp_abs(0x4C, "nmi_end")
+
+        # 1. Novel write, extended indexed range, new dispatch target/index, measures
+        label("do_novel")
+        emit(0xA9, 0x05, 0x85, 0x10)        # measure_max $0010 = $05
+        emit(0xA9, 0x3A, 0x85, 0x11)        # measure_values $0011 = $3A
+        emit(0xA2, 0x10, 0xA9, 0xBB)
+        label("buf_wr_ext_pc")
+        emit(0x9D, 0x00, 0x02)              # STA $0200,X at X=$10 -> $0210 (write-hi & range ext)
+        lda_lo("disp_t1")
+        emit(0x85, 0x30)
+        lda_hi("disp_t1")
+        emit(0x85, 0x31)
+        emit(0xA0, 0x02)
+        emit(0x6C, 0x30, 0x00)              # JMP ($0030) -> disp_t1 with Y=2
+        jmp_abs(0x4C, "nmi_end")
+
+        # 2. Non-push write into page 1 below stack pointer ($0120 while SP=$FC)
+        label("do_page1_below_sp")
+        emit(0xA9, 0x77)
+        label("page1_wr_pc")
+        emit(0x8D, 0x20, 0x01)              # STA $0120
+        jmp_abs(0x4C, "nmi_end")
+
+        # 3. Bad return address popped by RTS (pushed via PHA;PHA, no JSR)
+        label("do_bad_ret")
+        lda_hi("rogue_ret_target")
+        emit(0x48)                          # PHA (hi)
+        lda_lo("rogue_ret_target")
+        emit(0x38, 0xE9, 0x01, 0x48)        # SEC; SBC #$01; PHA (lo-1)
+        emit(0x60)                          # RTS -> rogue_ret_target (unpushed by JSR!)
+
+        # 4. Watched byte $0020 written by a writer PC outside corpus
+        label("do_novel_watch")
+        emit(0xA9, 0x99)
+        label("rogue_watch_pc")
+        emit(0x85, 0x20)                    # STA $0020 from novel PC!
+        jmp_abs(0x4C, "nmi_end")
+
+        # 5. Theorem R1's 4 conditions
+        label("do_i_clear")
+        emit(0x58, 0x78)                    # CLI; SEI
+        jmp_abs(0x4C, "nmi_end")
+
+        label("do_brk")
+        emit(0x00, 0xEA)
+
+        label("do_rmw4016")
+        emit(0xEE, 0x16, 0x40)              # INC $4016
+        jmp_abs(0x4C, "nmi_end")
+
+        label("do_pc_oob")
+        emit(0x4C, 0xFE, 0xFF)              # JMP $FFFE
+
+        label("nmi_end")
+        emit(0xA9, 0x80, 0x8D, 0x00, 0x20)
+        emit(0x40)
+
+        for kind, pos, name in fixups:
+            target = labels[name]
+            if kind == "abs":
+                code[pos] = target & 0xFF
+                code[pos + 1] = (target >> 8) & 0xFF
+            elif kind == "lo":
+                code[pos] = target & 0xFF
+            elif kind == "hi":
+                code[pos] = (target >> 8) & 0xFF
+            else:
+                rel = target - (0xC000 + pos + 1)
+                assert -128 <= rel <= 127, f"branch out of range: {name} ({rel})"
+                code[pos] = rel & 0xFF
+
+        prg = bytearray(16384)
+        prg[:len(code)] = code
+        for vec_off, name in ((0x3FFA, "nmi"), (0x3FFC, "reset"), (0x3FFE, "irq_h")):
+            addr = labels[name]
+            prg[vec_off] = addr & 0xFF
+            prg[vec_off + 1] = (addr >> 8) & 0xFF
+
+        nrom_path = os.path.join(self.tmp, "novel.nes")
+        with open(nrom_path, "wb") as f:
+            f.write(ines(bytes(prg), bytes(8192)))
+
+        corpus_pad = os.path.join(self.tmp, "novel_corpus.step.pad")
+        with open(corpus_pad, "w") as f:
+            for _ in range(5):
+                f.write("........|........\n")
+
+        watch_file = os.path.join(self.tmp, "watch_bytes.txt")
+        with open(watch_file, "w") as f:
+            f.write("# Watched byte\n0020\n")
+
+        out_dir = os.path.join(self.tmp, "novel_out")
+        res = self._run(
+            "novel",
+            "--rom", nrom_path,
+            "--corpus", corpus_pad,
+            "--seed-poweron",
+            "--watch-novel-file", watch_file,
+            "--measure-max", "0010",
+            "--measure-values", "0011",
+            "--measure-write-hi", f"buf:{labels['buf_wr_pc']:04X},{labels['buf_wr_ext_pc']:04X}",
+            "--target-range", "020E:0212",
+            "--threads", "2",
+            "--steps", "40000",
+            "--horizon", "8",
+            "--rng-seed", "7",
+            "--out-dir", out_dir,
+        )
+        out = res.stdout
+
+        # Novelty & measures triggered beyond corpus
+        self.assertIn("corpus_done: runs=1 steps=5", out)
+        self.assertIn("final measure_max addr=$0010 max=$05", out)
+        self.assertIn("3A@", out)
+        self.assertIn("final measure_write_hi name=buf max_addr=$0210", out)
+        self.assertNotIn("new_pairs=0 ", out)
+        self.assertNotIn("range_exts=0 ", out)
+        self.assertNotIn("disp_targets=0 ", out)
+
+        # Every required oracle fired and produced witnesses
+        for kind in (
+            "page1_nonpush",
+            "bad_ret_addr",
+            "novel_watch_write",
+            "r1_i_clear",
+            "r1_brk",
+            "r1_rmw_4016",
+            "r1_pc_range",
+        ):
+            self.assertIn(f"ORACLE_HIT kind={kind}", out, f"missing oracle {kind} in:\n{out}")
+
+        # Verify the novel_watch_write hit attributes the rogue PC (not the corpus writer)
+        self.assertIn(f"ORACLE_HIT kind=novel_watch_write", out)
+        self.assertIn(f"pc=${labels['rogue_watch_pc']:04X} addr=$0020", out)
+        self.assertIn(f"pc=${labels['page1_wr_pc']:04X} addr=$0120", out)
+        self.assertTrue(os.path.exists(os.path.join(out_dir, "novel_summary.txt")))
 
 
 if __name__ == "__main__":

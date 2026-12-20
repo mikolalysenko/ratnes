@@ -7,7 +7,7 @@ OUT ?= .
 EXACT_DIR = ../exact
 GAP_DIR = ../gap
 
-OBJS = $(OUT)/detectors.o $(OUT)/safety.o $(OUT)/main.o
+OBJS = $(OUT)/detectors.o $(OUT)/safety.o $(OUT)/novelty.o $(OUT)/novel_driver.o $(OUT)/main.o
 EXT_OBJS = $(OUT)/exact_lift.o $(OUT)/exact_pad.o $(OUT)/gap_lifted.o
 BIN = $(OUT)/lift-attack
 
@@ -35,7 +35,15 @@ $(OUT)/detectors.o: detectors.c detectors.h safety.h $(EXACT_DIR)/lift.h $(GAP_D
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(OUT)/main.o: main.c detectors.h safety.h $(EXACT_DIR)/lift.h $(EXACT_DIR)/pad.h $(GAP_DIR)/lifted.h
+$(OUT)/novelty.o: novelty.c novelty.h safety.h $(EXACT_DIR)/lift.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(OUT)/novel_driver.o: novel_driver.c novel_driver.h novelty.h detectors.h $(EXACT_DIR)/lift.h $(EXACT_DIR)/pad.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(OUT)/main.o: main.c detectors.h safety.h novel_driver.h $(EXACT_DIR)/lift.h $(EXACT_DIR)/pad.h $(GAP_DIR)/lifted.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
