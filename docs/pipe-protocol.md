@@ -18,8 +18,8 @@ ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm]
 - `--record FILE.rnm` records every executed frame (`step`, `step_n`, `step_movie`, `reset`) and
   writes the resulting `.rnm` movie on `quit` or end-of-input.
 
-The machine's step primitive is always `Nes::run_frame`. The pipe adds no machine behaviour of its
-own.
+Frame steps call `Nes::run_frame`, and cycle/subframe steps call `Nes::cycle`. The pipe adds no
+machine behaviour of its own.
 
 ## Encoding and framing
 
@@ -118,6 +118,37 @@ returning video or audio. The final frame's pixels remain available to `hash`.
 Note: because `step_n` disables audio generation, the audio resampler phase does not advance
 during skipped frames. Video, machine state, and frame hashes are unaffected because audio output
 never feeds back into `Nes`.
+
+### `step_cycles <count> <pad0> <pad1> [reset]`
+
+Steps `<count>` CPU cycles (decimal `u64`) via `Nes::cycle` with `want_audio = false`, holding
+`Input { pads: [pad0, pad1], reset }` where `reset` is `true` if the optional literal token
+`reset` is given and `false` otherwise. Not recorded into `--record`.
+
+- Reply: `ok cycles <count> <frames> <cycles> <scanline> <dot>\n`
+
+### `step_subframe <hex_pairs>`
+
+Steps through a non-empty sequence of 1 to 1000 controller input records encoded as contiguous
+4-hex-digit `<pad0><pad1>` pairs (no spaces). Each record is held via `Nes::cycle` with `reset = false` and `want_audio = false` until either a
+vertical blank starts (`frames` advances) or the external controller strobe pin (`ports.out_strobe`)
+transitions from high to low. If `$4016.0` was cleared on a PUT cycle and `ports.out_strobe` falls
+on the following GET cycle together with a vertical blank, two records are consumed (if at least
+two remain): one ended by the strobe and the next ended by the vertical blank. Stops early after
+the first record that reaches a vertical blank boundary, or when all records in the command have
+been consumed. Not recorded into `--record`.
+
+- Reply: `ok subframe <consumed> <vblank> <stepped_cycles> <frames> <cycles> <scanline> <dot> <PC>\n`
+  where `<consumed>` is the number of records consumed, `<vblank>` is `1` if the command stopped on
+  a vertical blank boundary and `0` otherwise, `<stepped_cycles>` is the CPU cycles executed by
+  this command, and `<PC>` is the CPU program counter in 4 uppercase hex digits.
+
+### `ppu`
+
+Reports the PPU's current scanline and dot along with the frame count, CPU cycle count, and CPU
+program counter without stepping the machine.
+
+- Reply: `ok ppu <scanline> <dot> <frames> <cycles> <PC>\n`
 
 ### `step_movie`
 

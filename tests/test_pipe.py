@@ -329,6 +329,13 @@ class PipeTests(unittest.TestCase):
             b" step 00 00\n",
             b"step 00 00 \n",
             b"step_n abc 00 00\n",
+            b"step_cycles\n",
+            b"step_cycles abc 00 00\n",
+            b"step_cycles 10 00 00 bogus\n",
+            b"step_subframe\n",
+            b"step_subframe 00\n",
+            b"step_subframe zzzz\n",
+            b"ppu extra\n",
             b"step_movie\n",
             b"peek\n",
             b"peek 0800\n",
@@ -400,6 +407,34 @@ class PipeTests(unittest.TestCase):
         self.assertEqual(play.cmd("movie"), "ok movie 4 4")
         self.assertEqual(play.cmd("step_movie"), "err end of movie")
         self.assertEqual(play.quit(), "ok bye")
+
+    def test_step_cycles_ppu_and_step_subframe(self):
+        rom_path = self.rom(pad_color_rom())
+
+        s = self.open_pipe(rom_path)
+        p0 = s.cmd("ppu")
+        self.assertEqual(p0, "ok ppu 0 0 0 0 0000")
+
+        # Hold pads for 100 CPU cycles and verify PPU advances (300 dots on NTSC).
+        r_cyc = s.cmd("step_cycles 100 00 00")
+        parts = r_cyc.split(" ")
+        self.assertEqual(parts[:3], ["ok", "cycles", "100"])
+        self.assertEqual(int(parts[4]), 100)
+        self.assertEqual(int(parts[5]), 0)
+        self.assertEqual(int(parts[6]), 300)
+
+        p1 = s.cmd("ppu")
+        ppu_parts = p1.split(" ")
+        self.assertEqual(ppu_parts[:5], ["ok", "ppu", "0", "300", "0"])
+        self.assertEqual(int(ppu_parts[5]), 100)
+        self.assertEqual(len(ppu_parts[6]), 4)
+
+        # step_subframe should stop at vblank when the ROM has not yet strobed.
+        r_sf = s.cmd("step_subframe 00000000")
+        sf_parts = r_sf.split(" ")
+        self.assertEqual(sf_parts[:4], ["ok", "subframe", "1", "1"])
+        self.assertEqual(int(sf_parts[5]), 1)
+        self.assertEqual(s.quit(), "ok bye")
 
     def test_play_server_serves_page_and_frame(self):
         rom_path = self.rom(solid_color_rom(0x16))
