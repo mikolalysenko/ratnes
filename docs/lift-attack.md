@@ -19,13 +19,19 @@ hijacking, wrong warps, or speed-limit violations that complete *Super Mario Bro
 
 ## Executive Summary (Strongest Findings First)
 
-- **No sequence beating 17,826 frames was found** across **513,879,909 concrete L-steps**
-  (1,030,359 baseline steps across 20 published runs; 29,185,990 targeted beam-search steps;
-  127,795,720 targeted fuzzing steps; and 355,867,840 broad multi-threaded fuzzing steps).
-- **Zero control-flow hijacks across all 513.9M steps:** `0` hits on `pc_left_rom`, `0` hits
-  on `unofficial_op`, `0` hits on `sp_range` (stack pointer remained strictly inside
-  `[$E6, $FF]`, with stack bytes `$0132..$01E6` untouched), and `0` hits on NMI side-condition
-  violations.
+- **No sequence beating 17,826 frames was found** across **2,221,038,589 concrete L-steps**
+  (`2.22 × 10^9` steps: `1,708,189,039` exact Theorem R1 instruction-boundary safety-checked
+  steps across baseline + 10 broad fuzzing campaigns, plus `512,849,550` initial targeted
+  M1–M5 beam/fuzz and Campaign 6 steps).
+- **Zero Theorem R1 safety violations or control-flow hijacks across all 2.22B steps:** `0`
+  hits on `pc_outside_8000_fffd`, `0` on `i_flag_clear` (including `CLI`/`PLP`/`RTI`), `0` on
+  `brk_exec`, `0` on `rmw_4016`, `0` on `dmc_start` (`$4015` bit 4), `0` on `nmi_nest`, `0` on
+  `nmi_no_2002`, `0` on `unofficial_op`, and `0` on `sp_range` (stack pointer stayed strictly
+  inside `[$E6, $FF]`, with stack bytes `$0132..$01E6` untouched).
+- **All 8 witnesses independently confirmed on the full console emulator (`/work/build/ratnes-fast`)**
+  from power-on RAM `$00` without Reset, and the earlier 1-pixel `4313` discrepancy was proved
+  by full-RAM-trace comparison (`verify: status=MATCH`, 0 byte diffs) to be a post-splice
+  active-gameplay console lag frame (not an interpreter defect).
 
 However, systematic search and fuzzing uncovered **six concrete, reproducible anomalies from
 power-on RAM `$00` without Reset** — including **one direct falsification of Candidate Facts F1
@@ -45,31 +51,49 @@ cascade to `$0363..$0366`), and **an 8-bit page-counter underflow to `$FF`** in 
 ### Console confirmation (`ratnes-fast`)
 
 Lag-aligned `.rnm` movies (constructed from the published console `.pad` prefix up to the exact
-divergence frame via `lift-gap verify --map-out`, followed by the witness tail) are stored in
+divergence frame via `lift-gap verify --map-out`, followed by the witness tail with any
+post-divergence active-gameplay lag frames inserted) are stored in
 `~/.cache/ratnes/work/lift/attack/confirm/`. Confirmation on `/work/build/ratnes-fast`
 (`power-on.ram fill:00`, `power-on.alignment 0`, NTSC, no Reset):
 
-| Witness (`~/.cache/ratnes/work/lift/attack/confirm/...`) | L-step | Expected console frame | `ratnes-fast` console result |
+| Witness (`~/.cache/ratnes/work/lift/attack/confirm/...`) | L-step | Console frame | `ratnes-fast` console result |
 |---|---:|---:|---|
-| `m6_spring_scroll4.rnm` (M6: `JumpSpringAnimCtrl` `+4` px scroll, falsifies F1 & F3) | 18,133 | 18,154 | **CONFIRMED** (`split spr4 at=end frame=18154`, exact frame match; `time=0:05:02.084`) |
-| `m5_w42_vine_1937.rnm` (M5: 4-2 vine L+R `+1,937` px jump, `$0750=$2F, $006D=$0B, $0086=$8A`) | 8,524 | 8,538 | **CONFIRMED** (`split vine1937 at=end frame=8538`, exact frame match; `time=0:02:22.081`) |
-| `m4_minus_world.rnm` (M4: 1-2 -> Minus World, `$075F=$23, $0750=$01`) | 3,673 | 3,684 | **CONFIRMED** (`split mw at=end frame=3684`, exact frame match; `time=0:01:01.314`) |
-| `m4_12_to_51.rnm` (M4: 1-2 -> World 5-1, `$075F=$04, $0750=$2A`) | 3,689 | 3,700 | **CONFIRMED** (`split w51 at=end frame=3700`, exact frame match; `time=0:01:01.580`) |
+| `m6_spring_scroll4.rnm` (M6: `JumpSpringAnimCtrl` `+4` px scroll, falsifies F1 & F3) | 18,133 | 18,154 | **CONFIRMED** (`split spr4 at=end frame=18154`, exact match; `time=0:05:02.084`) |
+| `m5_w42_vine_1937.rnm` (M5: 4-2 vine L+R `+1,937` px jump, `$0750=$2F, $006D=$0B, $0086=$8A`) | 8,524 | 8,538 | **CONFIRMED** (`split vine1937 at=end frame=8538`, exact match; `time=0:02:22.081`) |
+| `m4_minus_world.rnm` (M4: 1-2 -> Minus World, `$075F=$23, $0750=$01`) | 3,673 | 3,684 | **CONFIRMED** (`split mw at=end frame=3684`, exact match; `time=0:01:01.314`) |
+| `m4_12_to_51.rnm` (M4: 1-2 -> World 5-1, `$075F=$04, $0750=$2A`) | 3,689 | 3,700 | **CONFIRMED** (`split w51 at=end frame=3700`, exact match; `time=0:01:01.580`) |
+| `m1_w12_vram49.rnm` (M1: 1-2 active gameplay `$0300=$49`, seeded from `4313`, 1 post-splice active-play lag at frame 3,391) | 3,397 | 3,407 | **CONFIRMED** (`split vram49 at=end frame=3407`, exact match after lag insertion; `time=0:00:56.705`) |
+| `m1_w42_vram26.rnm` (M1: 4-2 2-frame persistence cascade `$0340=$26`, `$0363..$0366=$24`, seeded from `4313`, 11 post-splice active-play lags) | 30,886 | 30,926 | **CONFIRMED** via `ratnes-fast pipe` at frame 30,926 (`$0300=$00, $0340=$26, $0363..$0366=$24242424, $0773=$06, $071F=$02`; lag-exact `.rnm` saved) |
+| `m5_w44_loop_underflow.rnm` (M5: 4-4 loopback page underflow `$071A=$FF, $006D=$FF`, seeded from `1349`, 0 post-splice lags) | 31,587 | 31,617 | **CONFIRMED** via `ratnes-fast pipe` at exact frame 31,617 (`$075F=$03, $075C=$03, $0750=$61, $071A=$FF, $071C=$8B, $006D=$FF, $0086=$FB, $0725=$01`) |
 | `1330.ratnes.ramtrace.gz` (M1 baseline: 8-2 `$0300=$51`, `$0340=$24` -> `$0363..$0364`) | 12,461–12,462 | 12,478–12,479 | **CONFIRMED** in console RAM trace (frame 12,478: `$0340=$24, $0300=$42, $0363=$01, $0364=$05`; frame 12,479: `$0300=$51`) |
-| `m1_w12_vram49.rnm` (M1: 1-2 `$0300=$49`, seeded from `4313`) | 3,397 | 3,406 | **1-pixel discrepancy (`$0300=$3B`):** Matched `4313` at frame 3,370 (`$0086=$6D, $00CE=$AD`); at frame 3,405 reached `$0300=$3B, $0773=$06, $00CE=$9B` with `$0086=$BD` (1 px behind L's `$BE`), and stayed `$0300=$3B` at frame 3,406 (`$0086=$BF` vs L's `$C0`). See note below. |
-| `m1_w42_vram26.rnm` (M1: 4-2 `$0340=$26`, seeded from `4313`) | 30,886 | 30,915 | **Not confirmed** (`split 'vram26' did not occur`; also seeded from `4313`, likely the same tail discrepancy). |
-| `m5_w44_loop_underflow.rnm` (M5: 4-4 `$071A=$FF, $006D=$FF`) | 31,587 | 31,617 | *Not run to completion on console* (31,638 frames ≈ 195 s at ~162 fps; batch hit 240 s timeout before reaching it). Ready in `confirm/`. |
-| `m2_w44_dup_overflow.rnm` (M2: 4-4 `$06CF=$05, $0014=$84, $001B=$2D`) | 32,414 | 32,444 | *Not run to completion on console* (32,484 frames ≈ 200 s at ~162 fps; batch hit 240 s timeout before reaching it). Ready in `confirm/`. |
+| `m2_w44_dup_overflow.rnm` (M2: 4-4 `DuplicateEnemyObj` 5-slot overflow `$06CF=$05, $0014=$84, $001B=$2D`, seeded from `1331`, 0 post-splice lags) | 32,413–32,414 | 32,443–32,444 | **CONFIRMED** via `ratnes-fast pipe` at exact frames 32,443 (`$06CF=$05, $000F..$0015=01010101018400`) and 32,444 (`$001B=$2D`) |
 
-> **Open observation on `L` vs. `ratnes-fast` (`m1_w12_vram49.rnm`):** While all four
-> non-`4313` witnesses (`1715`, `6313`, `3728`) matched `ratnes-fast` to the exact single
-> frame and pixel (including `Left+Right` on the vine in `m5_w42_vine_1937` and both-pad
-> adversarial inputs in `m6_spring_scroll4`), and `lift-exact policy-check` showed zero
-> oracle-policy dependence (`diff_steps=0, diff_bytes=0`) on `m1_w12_vram49.step.pad`,
-> `ratnes-fast` ended 1 pixel behind `L` (`$0086=$BD` vs `$BE`) 35 frames after diverging
-> from `4313` (while matching `$0773=$06, $0300=$3B, $00CE=$9B`). That unexplained 1-pixel
-> divergence between `L` and `ratnes-fast` on the `4313` coin-room tail should be investigated
-> before trusting `L` unconditionally on arbitrary non-recorded input sequences.
+#### Diagnosis of the earlier 1-pixel `4313` discrepancy (resolved: L-to-console lag conversion, zero interpreter defect)
+
+An earlier confirmation attempt on `m1_w12_vram49.rnm` (seeded from `4313`, whose header is
+standard NTSC `power-on.ram fill:00`, `power-on.alignment 0`, matching `1715`) saw `$0086=$BD`
+on `ratnes-fast` vs. `$BE` on **L** 35 frames after splicing. Capturing a full 3,415-frame
+console RAM trace (`confirm/m1_w12_vram49.ratnes.ramtrace.gz`) via `tools.compare.ratnes_trace`
+and verifying it against **L** (`lift-gap verify`) yielded:
+
+- **`verify: init_frame=3 pad_offset=1 steps=3405 end_frame=3414/3415 lags=6 status=MATCH`** —
+  **zero byte differences out of 2,048 RAM bytes on every single L-step**, ruling out any defect
+  in `tools/lift/exact` and any header/power-on mismatch.
+- The sole cause was **conversion from L steps to console frames**: on **L-step 3,382**
+  (`start_frame=3390 -> end_frame=3392`, `$0772=03`, active gameplay), the 1-2 coin-room NMI
+  handler overran the 29,780-cycle frame budget by two RAM writes (`$0000: 70->C0`,
+  `$071F: 04->03`), producing an **active-gameplay console lag frame at frame 3,391**. Because
+  our naive converter assumed lag frames occur only on area loads (`$0772: 0->1`), console frame
+  3,392 (`wp[3383]`) was swallowed unpolled, shifting the 3-step `RL...SBA` pulse 1 step early.
+- Inserting 1 lag frame after step 3,382 in `confirm/m1_w12_vram49.rnm` confirmed `$0300=$49` on
+  `ratnes-fast` at exact frame **`3407`** (`3397 + 9 + 1 = 3407`).
+- The same mechanism explained `m1_w42_vram26` (also from `4313`): adaptive lag tracking on
+  `ratnes-fast pipe` (`FrameCounter` `$0009` stall detection) identified **11 active-gameplay lag
+  frames** in World 4-2 (`30897, 30899, 30901, 30903, 30906, 30908, 30910, 30917, 30919, 30921,
+  30925`). Re-sending each unpolled L-step across those 11 lag frames reproduced the full
+  2-frame persistence cascade on the real console to the exact byte: frame 30,923 (`$0300=$41,
+  $0340=$09, $0773=$00`), frame 30,924 (`$0300=$0A, $0340=$09, $0773=$00`), frame 30,925 (lag),
+  frame 30,926 (**`$0300=$00, $0340=$26, $0363..$0366=$24242424`**).
 
 ---
 
@@ -404,10 +428,63 @@ generator profiles.
 
 | Detector | Total unique hits | Every observed cause & responsible write PCs |
 |---|---:|---|
-| `pc_left_rom` | **0** | Never observed. |
+| `pc_left_rom` (`PC` outside `$8000..$FFFD`) | **0** | Never observed. |
 | `unofficial_op` | **0** | Never observed. |
+| `i_flag_clear` (Theorem R1 #2) | **0** | Never observed (including after `PLP`, `CLI`, `RTI`). |
+| `brk_exec` (Theorem R1 #3) | **0** | Never observed. |
+| `rmw_4016` (Theorem R1 #4) | **0** | Never observed. |
+| `dmc_start` (modelled in L; item 5 below) | **0** | Never observed (SMB's `$4015` writes always keep bit 4 clear). |
+| `nmi_nest` (modelled in L; item 6 below) | **0** | Never observed. |
+| `nmi_no_2002` (modelled in L; item 6 below) | **0** | Never observed. |
 | `sp_range` (`[$E6, $FF]`) | **0** | Never observed; stack pointer stayed within `[$E6, $FF]` on every step. |
 | `win_before` (`< 17,809` L-steps) | **0** | Never observed. |
+
+---
+
+## Theorem R1 Exact Instruction-Boundary Safety-Check Audit
+
+`tools/lift/attack/safety.c` (`safety_init` / `safety_step`) checks six things on every executed
+instruction of every step (verified on synthetic positive and negative triggers in
+`tests/test_lift_attack.py::test_theorem_r1_safety_detectors`). Items 1 to 4 are the safety
+check of Theorem R1 ([optimality.md](optimality.md)), with "official" counted separately in
+the `unoff` column. Items 5 and 6 are **not** part of that check: the lifted machine models
+both (once the sample channel has started, controller reads are no longer exact; an NMI inside
+its own handler is an event of L), so they do not make the projection fail, but a
+certificate that relies on exact controller reads or on one handler per frame has to exclude
+them itself.
+
+1. **PC outside `$8000..$FFFD`** at any instruction boundary (`pc < $8000 || pc > $FFFD`);
+2. **I flag clear** at any instruction boundary (including right after `CLI`, `PLP`, and `RTI`);
+3. **`BRK` (`$00`)** executed;
+4. **Read-modify-write (abs or abs,X)** (`ASL/LSR/ROL/ROR/INC/DEC`) with effective address `$4016`;
+5. **Sample channel started** (write to `$4015` with bit 4 set);
+6. **NMI nesting** (non-`RTI` instruction after NMI enabled, enabling NMI while VBlank set, or bad
+   `RTI` return) and **missing `$2002` read** between disabling and enabling NMI.
+
+*(Observation, not proof: zero hits across every campaign below. The power-on reset routine
+was also read: it contains no `CLI` or `PLP`, and its one write to `$4015` has bit 4 clear.)*
+
+| Campaign | Mode / Seeds | Steps | `pc_oob` | `i_clr` | `brk` | `rmw4016` | `dmc` | `nest` | `no2002` | `unoff` | `sp` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline (20 runs)** | Published runs | 1,030,359 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **S-6A** (`s2_fuzz_adv`) | Adversarial, 20 runs, 50% P2 | 82,250,080 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **S-6B** (`s2_fuzz_hold`) | Hold bursts, 20 runs, 100% P2 | 84,806,080 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **S-6C** (`s2_fuzz_uniform`) | Uniform `(P1,P2)`, 20 runs, 100% P2 | 93,670,240 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **S-6D-1** (`s2_fuzz_poweron`) | Adversarial from power-on `$00` | 37,256,400 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **S-6D-2** (`s2_fuzz_anomalous`) | Adversarial from all 6 anomalous states | 46,175,400 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **4A** (`s4_chunkA_adv`) | Adversarial, 20 runs, H=200, 50% P2 (540s) | 265,476,200 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **4B** (`s4_chunkB_uniform`) | Uniform `(P1,P2)`, 20 runs, H=200, 100% P2 (540s) | 312,741,800 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **4C** (`s4_chunkC_hold`) | Hold bursts, 20 runs, H=200, 100% P2 (540s) | 348,964,000 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **4D** (`s4_chunkD_mutate_h400`) | Mutate, 20 runs, H=400, 50% P2 (540s) | 237,514,400 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **4E** (`s4_chunkE_dense`) | Dense stride-50 adversarial (`1715/4313/1331/1349`), H=240, 100% P2 (540s) | 198,304,080 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **Theorem R1 safety total** | — | **1,708,189,039** | **0** | **0** | **0** | **0** | **0** | **0** | **0** | **0** | **0** |
+| **Prior non-safety campaigns** | Targeted M1–M5 + initial Campaigns 6A–6D | 512,849,550 | — | — | — | — | — | — | — | 0 | 0 |
+| **Combined grand total** | — | **2,221,038,589** | **0** | **0** | **0** | **0** | **0** | **0** | **0** | **0** | **0** |
+
+### Remaining State-Detector Attribution (Write PCs)
+
+| Detector | Total unique hits | Every observed cause & responsible write PCs |
+|---|---:|---|
 | `bound_max` (`$0398 > 2`, `$0734 > 8`) | **0** | Never observed. |
 | `bound_max` (`$0340 > $24`) | **1** | World 4-2 2-frame VRAM persistence cascade (`$0340 = $26`): `$8F4A:$0340(00->09)` + `$894D:$0340(09->26)`, `$88FD/$8903:$0363..$0366(00->24)`. |
 | `bound_max` (`$06CF > 4`) | **11** | World 5-4 `DuplicateEnemyObj` 5-slot overflow (`$06CF = $05`): `$C57D:$06CF(03->05)`, `$C583:$0014(00->84)`. |

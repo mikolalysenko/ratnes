@@ -1,0 +1,492 @@
+-- Concrete `CycleHooks` instance for `Nes::cycle` (item 1 of issue #25 R1 work).
+--
+-- Every hardware component except `Cpu::{pins, clock}` now has a complete
+-- deterministic functional contract:
+--   - Clock  (`crates/nes/specs/Clock.antt`)
+--   - Ports  (`crates/nes/specs/Ports.antt`)
+--   - DMA    (`crates/nes/specs/Dma.antt`)
+--   - Cart   (`crates/cart/specs/Cart.antt`)
+--   - APU    (`crates/apu/specs/Apu.antt`)
+--   - PPU    (`crates/ppu/specs/{Ppu,Registers,Timing}.antt`)
+--
+-- Only `CpuHooks` remains a parameter because `crates/cpu` currently exports
+-- conditional `unfoldable` contracts (`cpu_pins_refines`, `cpu_clock_refines`,
+-- `cpu_clock_rdy_refines`, `cpu_clock_nmi_edge_refines`) rather than total
+-- functions `Cpu → Pins` and `Cpu → ℕ → Lines → Cpu`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.apu.specs use
+    apu_clock, apu_dmc_request, apu_dmc_supply, apu_irq, apu_levels, apu_read_status, apu_reset
+from Rattle.apu.specs.Dmc use dmc_is_active
+from Rattle.cart.specs.Cart use cart_cpu_clock, cart_irq
+from Rattle.cart.types use Cart
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset, PhExec, PhFetch, PhInterrupt,
+    PhJammed, cpu_clock_nmi_edge_refines, cpu_clock_rdy_refines,
+    cpu_clock_rdy_write_refines, cpu_clock_refines, cpu_pins_exact, cpu_pins_refines, mk_core
+from Rattle.cpu.specs.Instructions use branch_page_crossed
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, hijack_step_ok, poll_clock_decision_eq, rel_no_poll_clock_eq
+from Rattle.cpu.types use
+    Brk, Cpu, Exec, Fetch, Interrupt, Irq, Jammed, Lines, Nmi, Pins, Reset
+from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
+from Rattle.nes.specs.Dma use
+    dma_finish_dmc_read, dma_finish_oam_read, dma_note_dmc_output_empty, dma_record_bus,
+    dma_reset, dma_start_dmc_abort, dma_start_dmc_reload, dma_step
+from Rattle.nes.specs.MemoryMap use
+    CartSpace, CoreState, CycleHooks, OpenBus, PpuBusHooks, PpuReg, Ram, core_of,
+    cpu_read_spec, cpu_write_spec, decode_external, read_cart_val, read_ram_val, with_counters
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_read_port, ports_tick
+from Rattle.nes.types use
+    Counters, Input, Nes, Output, RamInit, dma-BusOwner as BusOwner
+from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_reset, ppu_tick
+from Rattle.ppu.specs.Registers use reg_read, reg_write
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, not, true,
+    ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.List use replicate, set
+from std.List use [], ◌++◌, ◌∷◌
+
+-- Concrete PPU register hooks: eliminates the `PpuBusHooks` parameter from
+-- `MemoryMap.cpu_read_spec` and `MemoryMap.cpu_write_spec`.
+abbrev pub ppu_bus_hooks : PpuBusHooks
+ppu_bus_hooks = record {
+  ppu_read = reg_read;
+  ppu_write = reg_write;
+}
+
+-- `CpuHooks`: the sole remaining parameter needed to instantiate `CycleHooks`.
+pub record CpuHooks : Type 0 where
+  pub pins : Cpu → Pins
+  pub clock : Cpu → ℕ → Lines → Cpu
+
+-- Helper: `is_some` on `Option`.
+abbrev pub opt_is_some : {A : Type 0} → Option A → Bool
+opt_is_some None = false
+opt_is_some (Some _) = true
+
+-- Helper: `is_none` on `Option`.
+abbrev pub opt_is_none : {A : Type 0} → Option A → Bool
+opt_is_none None = true
+opt_is_none (Some _) = false
+
+-- Concrete PPU dot loop with explicit fuel. Because `until ≤ cpu_div ≤ 16`
+-- and `ppu_div ≥ 4`, at most 4 ticks ever run even starting from `ppu_wait = 0`,
+-- so fuel `5` suffices unconditionally.
+abbrev pub run_ppu_loop_spec :
+    Ppu → Cart → Video → ℕ → ℕ → ℕ → ℕ
+    → (Ppu × Cart × Video × ℕ)
+run_ppu_loop_spec ppu cart video wait _ _ zero = (ppu, cart, video, wait)
+run_ppu_loop_spec ppu cart video wait step until (suc fuel) =
+  cond (leb wait until)
+    (let r = ppu_tick ppu cart video in
+     run_ppu_loop_spec r.0 r.1 r.2 (wait + step) step until fuel)
+    (ppu, cart, video, wait)
+
+-- Concrete specification of `Nes::run_ppu` (fuel 5).
+abbrev pub run_ppu_spec : Nes → ℕ → Output → (Nes × Output)
+run_ppu_spec nes until out =
+  let step = ppu_div nes.region in
+  let r = run_ppu_loop_spec nes.ppu nes.cart out.video nes.clock.ppu_wait step until 5 in
+  let df = (r.0.frame + 2 ^ 64 - nes.ppu.frame) % 2 ^ 64 in
+  let dv = (r.0.vblanks + 2 ^ 64 - nes.ppu.vblanks) % 2 ^ 64 in
+  ( record nes {
+      ppu = r.0;
+      cart = r.1;
+      clock = record nes.clock { ppu_wait = r.3 };
+      counters = record nes.counters {
+        frames = (nes.counters.frames + df) % 2 ^ 64;
+        vblanks = (nes.counters.vblanks + dv) % 2 ^ 64;
+      };
+    }
+  , record out { video = r.2 }
+  )
+
+-- Concrete specification of `Nes::refresh_status_sprites` (`!0x60u8 = 159`).
+abbrev pub refresh_status_sprites_spec : Nes → BusOwner → ℕ → (Nes × ℕ)
+refresh_status_sprites_spec nes owner byte =
+  let spr_bits = bit_or (cond nes.ppu.sprite0_hit 64 0) (cond nes.ppu.sprite_overflow 32 0) in
+  let updated = bit_or (bit_and byte 159) spr_bits in
+  let bus' = bit_or (bit_and nes.bus 159) spr_bits in
+  let io' = bit_or (bit_and nes.ppu.io_latch 159) spr_bits in
+  let age' = set (set nes.ppu.latch_age 5 0) 6 0 in
+  let ibus' : ℕ = elim owner [
+    BusOwner.Cpu ↦ bit_or (bit_and nes.internal_bus 159) spr_bits
+    | _ ↦ nes.internal_bus
+  ] in
+  let oaml' : ℕ = elim owner [
+    BusOwner.OamRead _ ↦ bit_or (bit_and nes.dma.oam_latch 159) spr_bits
+    | _ ↦ nes.dma.oam_latch
+  ] in
+  ( record nes {
+      bus = bus';
+      internal_bus = ibus';
+      ppu = record nes.ppu { io_latch = io'; latch_age = age' };
+      dma = record nes.dma { oam_latch = oaml' };
+    }
+  , updated
+  )
+
+-- Concrete specification of `Nes::read_external`.
+abbrev pub read_external_spec : Nes → ℕ → (Nes × ℕ)
+read_external_spec nes addr =
+  elim (decode_external addr) [
+    Ram _ ↦ (nes, read_ram_val nes addr)
+    | PpuReg reg ↦
+      let r = reg_read nes.ppu reg nes.cart in
+      (record nes { ppu = r.0; cart = r.1 }, r.2)
+    | OpenBus ↦ (nes, nes.bus)
+    | CartSpace a ↦ (nes, read_cart_val nes a)
+    | _ ↦ (nes, nes.bus)
+  ]
+
+-- Concrete specification of `Nes::read_cpu` (no `PpuBusHooks` parameter).
+abbrev pub read_cpu_spec : Nes → ℕ → Input → (Nes × ℕ × ℕ)
+read_cpu_spec nes addr input =
+  cpu_read_spec ppu_bus_hooks nes addr input.pads
+
+-- Concrete specification of `Nes::read_dma_bus`.
+abbrev pub read_dma_bus_spec : Nes → ℕ → ℕ → Input → Bool → (Nes × ℕ × ℕ × ℕ)
+read_dma_bus_spec nes dma_addr cpu_addr input is_dmc =
+  let re = read_external_spec nes dma_addr in
+  let n1 = re.0 in
+  let ext = re.1 in
+  let apu_active = leb 16384 cpu_addr && leb cpu_addr 16415 in
+  let reg = bit_and dma_addr 31 in
+  cond (apu_active && eqb reg 21)
+    (let ra = apu_read_status n1.apu in
+     cond is_dmc
+       (record n1 { apu = apu_dmc_supply ra.0 ext; bus = ext }, ext, 0, 16405)
+       (let val = bit_or ra.1 (bit_and ext 32) in
+        (record n1 { apu = ra.0; bus = val }, val, 0, 16405)))
+    (cond (apu_active && (eqb reg 22 || eqb reg 23))
+      (let port = reg - 22 in
+       let rp = ports_read_port n1.ports port input.pads in
+       let val = bit_or (bit_and ext 224) rp.1 in
+       let next_apu = cond is_dmc (apu_dmc_supply n1.apu ext) n1.apu in
+       (record n1 { ports = rp.0; apu = next_apu; bus = val }, val,
+        cond (eqb port 0) 1 2, bit_or 16384 reg))
+      (let next_apu = cond is_dmc (apu_dmc_supply n1.apu ext) n1.apu in
+       (record n1 { apu = next_apu; bus = ext }, ext, 0, dma_addr)))
+
+-- Concrete specification of `Nes::write` (no `PpuBusHooks` parameter).
+abbrev pub write_spec : Nes → ℕ → ℕ → Input → Nes
+write_spec nes addr byte input =
+  cpu_write_spec ppu_bus_hooks nes addr byte input.pads
+
+-- Concrete specification of `Nes::perform_bus_access` (taking `cpu_write` explicitly
+-- because `Cpu::pins` has no global determinism contract yet).
+abbrev pub perform_bus_access_spec : Nes → BusOwner → ℕ → ℕ → Bool → Input → (Nes × ℕ)
+perform_bus_access_spec nes owner cpu_addr cpu_data cpu_write input =
+  let res : (Nes × ℕ × ℕ) = elim owner [
+    BusOwner.Cpu ↦
+      cond cpu_write
+        (let n1 = write_spec nes cpu_addr cpu_data input in
+         (record n1 { dma = dma_record_bus n1.dma cpu_addr true }, 0, cpu_data))
+        (let r = read_cpu_spec nes cpu_addr input in
+         (record r.0 { internal_bus = r.1; dma = dma_record_bus r.0.dma cpu_addr false },
+          r.2, r.1))
+    | BusOwner.HaltRepeat ↦
+      let r = read_cpu_spec nes cpu_addr input in
+      (record r.0 { dma = dma_record_bus r.0.dma cpu_addr false }, r.2, r.1)
+    | BusOwner.OamRead addr ↦
+      let r = read_dma_bus_spec nes addr cpu_addr input false in
+      (record r.0 { dma = dma_finish_oam_read (dma_record_bus r.0.dma r.3 false) r.1 },
+       r.2, r.1)
+    | BusOwner.OamWrite byte ↦
+      let rp = reg_write nes.ppu 4 byte nes.cart in
+      (record nes {
+         bus = byte;
+         ppu = rp.0;
+         cart = rp.1;
+         dma = dma_record_bus nes.dma 8196 true;
+       }, 0, byte)
+    | BusOwner.DmcRead addr ↦
+      let r = read_dma_bus_spec nes addr cpu_addr input true in
+      (record r.0 { dma = dma_record_bus (dma_finish_dmc_read r.0.dma) r.3 false },
+       r.2, r.1)
+  ] in
+  (record res.0 { ports = ports_finish_bus res.0.ports res.1 input.pads }, res.2)
+
+-- Concrete specification of `Nes::update_dmc_after_apu`.
+abbrev pub update_dmc_after_apu_spec : Nes → Option ℕ → Bool → ℕ → Nes
+update_dmc_after_apu_spec nes dmc_before buf_before bits_before =
+  let buf_emptied = buf_before && opt_is_none nes.apu.dmc.sample_buffer in
+  let output_reloaded = eqb bits_before 1 && eqb nes.apu.dmc.bits_remaining 8 in
+  let dmc_now = apu_dmc_request nes.apu in
+  elim dmc_before [
+    None ↦ elim dmc_now [
+      Some dmc_addr ↦
+        cond (not (eqb nes.dma.dmc_after_load 3) || nes.dma.unexpected_dmc_reload)
+          (record nes { dma = dma_start_dmc_reload nes.dma dmc_addr })
+          nes
+      | None ↦
+        cond (buf_emptied && not (eqb nes.dma.dmc_disable_delay 0))
+          (cond (eqb nes.dma.dmc_disable_delay 1)
+            (record nes { dma = dma_start_dmc_abort nes.dma })
+            (record nes { dma = dma_start_dmc_reload nes.dma nes.apu.dmc.current_address }))
+          (cond buf_emptied
+            (record nes {
+              dma = dma_note_dmc_output_empty nes.dma nes.apu.odd_cycle (dmc_is_active nes.apu.dmc);
+            })
+            nes)
+    ]
+    | Some _ ↦
+      cond (output_reloaded && not nes.dma.unexpected_dmc_reload)
+        (elim dmc_now [
+          Some dmc_addr ↦ record nes { dma = dma_start_dmc_reload nes.dma dmc_addr }
+          | None ↦ nes
+        ])
+        nes
+  ]
+
+-- Shared body of one console cycle, parameterized only by the two CPU pin reads
+-- (`pins1`, `pins2`: equal when `Cpu::pins` is pure) and the CPU's post-state `cpu_next`
+-- together with the data byte and lines passed to `Cpu::clock`.
+abbrev pub nes_cycle_body :
+    Nes → Pins → Bool → Input → Output → (Nes × Output × ℕ × Lines × ℕ × ℕ)
+nes_cycle_body old pins1 cw2 input out =
+  let t = timing_spec old.region in
+  let d_step = dma_step old.dma pins1.write old.apu.odd_cycle in
+  let owner = d_step.1 in
+  let n0 = record old { dma = d_step.0 } in
+  let is_write : Bool = elim owner [
+    BusOwner.Cpu ↦ pins1.write
+    | BusOwner.OamWrite _ ↦ true
+    | _ ↦ false
+  ] in
+  let at = cond is_write t.write_at t.read_at in
+  let status_read = is_ppu_status_read_spec owner pins1.write pins1.addr in
+  let r1 = run_ppu_spec n0 at out in
+  let r2 = perform_bus_access_spec r1.0 owner pins1.addr pins1.«data» cw2 input in
+  let r3 = run_ppu_spec r2.0 t.lines_at r1.1 in
+  let r4 : (Nes × ℕ) = cond status_read
+    (refresh_status_sprites_spec r3.0 owner r2.1)
+    (r3.0, r2.1) in
+  let nmi = ppu_nmi r4.0.ppu in
+  let cart_irq_v = cart_irq r4.0.cart in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let irq = apu_irq n6.apu || cart_irq_v in
+  let dmc_before = apu_dmc_request n6.apu in
+  let buf_before = opt_is_some n6.apu.dmc.sample_buffer in
+  let bits_before = n6.apu.dmc.bits_remaining in
+  let p_ticked = ports_tick n6.ports n6.apu.odd_cycle input.pads in
+  let a_clocked = apu_clock n6.apu in
+  let n7 = update_dmc_after_apu_spec
+    (record n6 { ports = p_ticked; apu = a_clocked })
+    dmc_before buf_before bits_before in
+  let c_clocked = cart_cpu_clock n7.cart in
+  let out_final = record r5.1 {
+    audio = cond r5.1.want_audio (r5.1.audio ++ (apu_levels n7.apu ∷ [])) r5.1.audio;
+  } in
+  let do_reset = input.reset && not n7.reset_held in
+  let n8 = record n7 {
+    cart = c_clocked;
+    ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+    apu = cond do_reset (apu_reset n7.apu) n7.apu;
+    dma = cond do_reset (dma_reset n7.dma) n7.dma;
+    reset_held = input.reset;
+  } in
+  let rdy : Bool = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ] in
+  let lines : Lines = record { irq = irq; nmi = nmi; rdy = rdy; reset = input.reset } in
+  let df = (n8.ppu.frame + 2 ^ 64 - old.ppu.frame) % 2 ^ 64 in
+  let dv = (n8.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64 in
+  (n8, out_final, r4.1, lines, df, dv)
+
+-- Concrete `CycleHooks` instance parameterized ONLY by `CpuHooks`.
+-- Counter deltas `df` and `dv` are the exact mod-2^64 changes in `ppu.frame`
+-- and `ppu.vblanks`.
+abbrev pub nes_step_core_spec :
+    CpuHooks → CoreState → Input → Output → (CoreState × Output × ℕ × ℕ)
+nes_step_core_spec ch cs input out =
+  let dummy_ctr : Counters = record { master = 0; cycles = 0; frames = 0; vblanks = 0 } in
+  let old = with_counters cs dummy_ctr in
+  let pins = ch.pins cs.cpu in
+  let b = nes_cycle_body old pins pins.write input out in
+  let cpu_next = ch.clock b.0.cpu b.2 b.3 in
+  (core_of (record b.0 { cpu = cpu_next }), b.1, b.4, b.5)
+
+abbrev pub nes_cycle_hooks : CpuHooks → CycleHooks
+nes_cycle_hooks ch = record {
+  step_core = nes_step_core_spec ch;
+}
+
+-- Exact exported CPU projections and contracts (`crates/cpu/src/lib.rt`).
+
+abbrev pub is_cpu_owner : BusOwner → Bool
+is_cpu_owner BusOwner.Cpu = true
+is_cpu_owner _ = false
+
+abbrev pub cpu_phase_of : Cpu → CpuPhase
+cpu_phase_of c = elim c.phase [
+  Fetch ↦ PhFetch | Exec ↦ PhExec | Interrupt ↦ PhInterrupt | Jammed ↦ PhJammed
+]
+
+abbrev pub cpu_int_kind_of : Cpu → CpuIntKind
+cpu_int_kind_of c = elim c.int_kind [
+  Reset ↦ IKReset | Nmi ↦ IKNmi | Irq ↦ IKIrq | Brk ↦ IKBrk
+]
+
+abbrev pub cpu_core_of : Cpu → Core
+cpu_core_of c =
+  mk_core c.a c.x c.y c.s c.p c.pc (cpu_phase_of c) c.opcode c.seq.mode c.seq.op c.seq.step
+    c.ptr c.addr_lo c.addr_hi c.«data» c.crossed (cpu_int_kind_of c) c.vec_nmi
+
+abbrev pub cpu_int_latches_of : Cpu → IntLatches
+cpu_int_latches_of c = record {
+  nmi_prev = c.nmi_prev; nmi_pending = c.nmi_pending;
+  irq_line = c.irq_line; run_nmi = c.run_nmi;
+  run_irq = c.run_irq; reset_prev = c.reset_prev;
+}
+
+abbrev pub lines_state_of : Lines → LinesState
+lines_state_of l = record {
+  rdy = l.rdy; reset = l.reset; irq = l.irq; nmi = l.nmi;
+}
+
+-- Matches the postcondition of `Cpu::pins` (`crates/cpu/src/lib.rt`).
+abbrev pub CpuPinsOf : Cpu → Pins → Type 0
+CpuPinsOf c pins =
+  let core = cpu_core_of c in
+  cpu_pins_refines core pins.addr pins.«data» pins.write
+  × cpu_pins_exact core pins.addr pins.«data» pins.write
+
+-- Matches every `ensures` clause of `Cpu::clock` (`crates/cpu/src/lib.rt`):
+-- unnamed (`cpu_clock_refines`, `cpu_clock_rdy_refines`, `cpu_clock_nmi_edge_refines`),
+-- `rdy_write`, `hijack`, `poll_i`, and `rel_no_poll`.
+abbrev pub CpuClockOf : Cpu → ℕ → Lines → Cpu → Type 0
+CpuClockOf c0 d lines c1 =
+  let core0 = cpu_core_of c0 in
+  let core1 = cpu_core_of c1 in
+  let ik0 = cpu_int_kind_of c0 in
+  let ph1 = cpu_phase_of c1 in
+  let ik1 = cpu_int_kind_of c1 in
+  let lat = cpu_int_latches_of c0 in
+  let ls = lines_state_of lines in
+  cpu_clock_refines core0 core1 d lines.rdy lines.reset lines.irq lines.nmi
+    c0.reset_prev c0.rdy_dropped c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+    c1.reset_prev c1.rdy_dropped c1.nmi_pending c1.irq_line c1.run_nmi c1.run_irq
+  × cpu_clock_rdy_refines core0 core1 lines.rdy lines.reset lines.irq lines.nmi
+      c0.reset_prev c0.nmi_prev c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+      c1.reset_prev c1.nmi_prev c1.nmi_pending c1.irq_line c1.run_nmi c1.run_irq
+  × cpu_clock_nmi_edge_refines core0 core1 d lines.rdy lines.reset lines.irq lines.nmi
+      c0.rdy_dropped c0.nmi_prev c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+      c1.reset_prev c1.rdy_dropped c1.nmi_prev c1.nmi_pending c1.run_nmi c1.run_irq
+  × cpu_clock_rdy_write_refines core0 core1 d lines.rdy lines.reset lines.irq lines.nmi
+      c0.reset_prev c0.rdy_dropped c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+  × ((lines.rdy ≡ true × lines.reset ≡ false × c0.phase ≡ Interrupt) →
+     hijack_step_ok c0.seq.step ik0 c0.vec_nmi lat ls c1.vec_nmi c1.nmi_pending
+     × (c1.int_kind ≡ c0.int_kind))
+  × ((lines.rdy ≡ true × lines.reset ≡ false × c0.phase ≡ Exec
+      × ((c0.seq.mode ≡ 0 × c0.seq.op ≡ 53)
+        ⊎ (c0.seq.mode ≡ 0 × c0.seq.op ≡ 57)
+        ⊎ (c0.seq.mode ≡ 32 × c0.seq.op ≡ 61 × c0.seq.step ≡ 3)
+        ⊎ (c0.seq.mode ≡ 30 × c0.seq.step ≡ 5))) →
+     poll_clock_decision_eq lat ls c0.p ik0 c0.vec_nmi
+       ph1 ik1 c1.vec_nmi c1.nmi_pending c1.run_nmi c1.run_irq)
+  × ((lines.rdy ≡ true × lines.reset ≡ false × c0.phase ≡ Exec
+      × c0.seq.mode ≡ 25 × c0.seq.step ≡ 2
+      × branch_page_crossed c0.pc c0.«data» ≡ false) →
+     rel_no_poll_clock_eq lat ls ik0 c0.vec_nmi
+       ph1 ik1 c1.vec_nmi c1.nmi_pending c1.run_nmi c1.run_irq)
+
+-- Wrapper for `perform_bus_access`'s `pins_exact` clause (avoids needing to
+-- import `cpu::Pins` in `crates/nes/src/lib.rt`).
+abbrev pub perform_bus_access_pins_exact :
+    Nes → BusOwner → ℕ → ℕ → Input → Nes → ℕ → Type 0
+perform_bus_access_pins_exact old owner cpu_addr cpu_data input new result =
+  (is_cpu_owner owner ≡ true)
+  → (p2 : Pins) × CpuPinsOf old.cpu p2
+    × ((new, result) ≡ perform_bus_access_spec old owner cpu_addr cpu_data p2.write input)
+
+-- Direct postcondition of `Nes::cycle` tying the executable step to `nes_cycle_body`
+-- (and thus to `cycle_spec (nes_cycle_hooks ch)` when `CpuHooks` supplies `pins` and `clock`).
+-- Counters are stated up to wrapping mod 2^64, never as absolute ℕ equality.
+-- Strengthened (proof-nes8 item 2) with `CpuPinsOf`, `cw2 ≡ pins1.write`, and `CpuClockOf`;
+-- the original six conjuncts remain first and in the same order.
+abbrev pub nes_cycle_post : Nes → Nes → Output → Output → Input → Type 0
+nes_cycle_post old new out_old out_new input =
+  (pins1 : Pins) × (cw2 : Bool) × (cpu_next : Cpu)
+  × (let b = nes_cycle_body old pins1 cw2 input out_old in
+     let df = b.4 in
+     let dv = b.5 in
+     (core_of new ≡ core_of (record b.0 { cpu = cpu_next }))
+     × (out_new ≡ b.1)
+     × (new.counters.master ≡ (old.counters.master + cpu_div old.region) % 2 ^ 64)
+     × (new.counters.cycles ≡ (old.counters.cycles + 1) % 2 ^ 64)
+     × (new.counters.frames ≡ (old.counters.frames + df) % 2 ^ 64)
+     × (new.counters.vblanks ≡ (old.counters.vblanks + dv) % 2 ^ 64)
+     × CpuPinsOf old.cpu pins1
+     × (cw2 ≡ pins1.write)
+     × CpuClockOf b.0.cpu b.2 b.3 cpu_next)
+
+-- Item 2 (R1): Exact execution trace of `Nes::run_frame`.
+
+-- One step of `Nes::cycle` as a relation (matching `nes_cycle_post`).
+abbrev pub nes_cycle_step : Nes → Output → Input → Nes → Output → Type 0
+nes_cycle_step old out_old input new out_new =
+  nes_cycle_post old new out_old out_new input
+
+-- Forward prefix of `j` consecutive `step` calls with the same `input`,
+-- none of which changed `counters.vblanks` from `v0`.
+pub data RunFramePrefix
+    (step : Nes → Output → Input → Nes → Output → Type 0)
+    (v0 : ℕ) (input : Input)
+    : ℕ → Nes → Output → Nes → Output → Type 0 where
+  rf_base : {n0 : Nes} {o0 : Output} → RunFramePrefix step v0 input 0 n0 o0 n0 o0
+  rf_snoc : {j : ℕ} {n0 n1 n2 : Nes} {o0 o1 o2 : Output}
+    → RunFramePrefix step v0 input j n0 o0 n1 o1
+    → step n1 o1 input n2 o2
+    → n2.counters.vblanks ≡ v0
+    → RunFramePrefix step v0 input (suc j) n0 o0 n2 o2
+
+-- Execution trace of `Nes::run_frame`: `k ≥ 1` consecutive `step` calls with the
+-- same `input`, where no earlier step changed `counters.vblanks` from `v0` and
+-- the `k`-th step did.
+pub data RunFrameExec
+    (step : Nes → Output → Input → Nes → Output → Type 0)
+    (v0 : ℕ) (input : Input)
+    : ℕ → Nes → Output → Nes → Output → Type 0 where
+  rf_done : {n0 n1 : Nes} {o0 o1 : Output}
+    → step n0 o0 input n1 o1
+    → (n1.counters.vblanks ≡ v0 → ⊥)
+    → RunFrameExec step v0 input 1 n0 o0 n1 o1
+  rf_more : {k : ℕ} {n0 n1 n2 : Nes} {o0 o1 o2 : Output}
+    → step n0 o0 input n1 o1
+    → n1.counters.vblanks ≡ v0
+    → RunFrameExec step v0 input k n1 o1 n2 o2
+    → RunFrameExec step v0 input (suc k) n0 o0 n2 o2
+
+-- Deterministic iteration of a single-cycle step function.
+abbrev pub iter_cycle :
+    (Nes → Input → Output → (Nes × Output)) → Input → ℕ → Nes → Output → (Nes × Output)
+iter_cycle _ _ zero n o = (n, o)
+iter_cycle step_fn input (suc k) n o =
+  let r = step_fn n input o in
+  iter_cycle step_fn input k r.0 r.1
+
+-- Postcondition of `Nes::run_frame`: `k ≥ 1` valid `Nes::cycle` steps through the
+-- first cycle that changes `counters.vblanks`, with no earlier cycle changing it.
+abbrev pub nes_run_frame_post : Nes → Nes → Output → Output → Input → Type 0
+nes_run_frame_post old new out_old out_new input =
+  (k : ℕ) × (1 ≤ k)
+  × RunFrameExec nes_cycle_step old.counters.vblanks input k old out_old new out_new
+
+-- Helper: 2 KiB of zeroed RAM.
+abbrev pub zero_ram : List ℕ
+zero_ram = replicate 2048 0
+
+-- Helper: true iff `RamInit` fills all 2 KiB with zero.
+abbrev pub is_ram_fill_zero : RamInit → Bool
+is_ram_fill_zero (RamInit.Fill v) = eqb v 0
+is_ram_fill_zero RamInit.Stripes = false

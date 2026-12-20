@@ -99,65 +99,96 @@ static uint32_t ctx_intern(CtxTable *t, const CallCtx *c) {
     return id;
 }
 
-static uint32_t ctx_push(CtxTable *t, uint32_t parent_id, uint16_t ret_pc, int16_t tag, int max_depth) {
-    if (max_depth <= 0) return 0;
-    CallCtx c = t->items[parent_id];
-    /* Fold recursion if ret_pc already present */
-    for (int i = 0; i < c.depth; i++) {
-        if (c.stack[i] == ret_pc) {
-            c.depth = (uint8_t)(i + 1);
-            c.tags[i] = tag;
-            for (int j = c.depth; j < MAX_CALL_DEPTH; j++) { c.stack[j] = 0; c.tags[j] = 0; }
-            return ctx_intern(t, &c);
+static bool ctx_val_has_ret(const CallCtx *c, uint16_t ret_pc) {
+    for (int i = 0; i < c->depth; i++) {
+        if (c->stack[i] == ret_pc) return true;
+    }
+    return false;
+}
+
+static void ctx_val_push(CallCtx *c, uint16_t ret_pc, int16_t tag, int max_depth) {
+    if (max_depth <= 0) { memset(c, 0, sizeof(*c)); return; }
+    for (int i = 0; i < c->depth; i++) {
+        if (c->stack[i] == ret_pc) {
+            c->depth = (uint8_t)(i + 1);
+            c->tags[i] = tag;
+            for (int j = c->depth; j < MAX_CALL_DEPTH; j++) { c->stack[j] = 0; c->tags[j] = 0; }
+            return;
         }
     }
     int cap = max_depth < MAX_CALL_DEPTH ? max_depth : MAX_CALL_DEPTH;
-    if (c.depth < cap) {
-        c.stack[c.depth] = ret_pc;
-        c.tags[c.depth] = tag;
-        c.depth++;
+    if (c->depth < cap) {
+        c->stack[c->depth] = ret_pc;
+        c->tags[c->depth] = tag;
+        c->depth++;
     } else {
-        /* Shift left (k-CFA tail) */
-        memmove(&c.stack[0], &c.stack[1], (size_t)(cap - 1) * sizeof(uint16_t));
-        memmove(&c.tags[0], &c.tags[1], (size_t)(cap - 1) * sizeof(int16_t));
-        c.stack[cap - 1] = ret_pc;
-        c.tags[cap - 1] = tag;
+        memmove(&c->stack[0], &c->stack[1], (size_t)(cap - 1) * sizeof(uint16_t));
+        memmove(&c->tags[0], &c->tags[1], (size_t)(cap - 1) * sizeof(int16_t));
+        c->stack[cap - 1] = ret_pc;
+        c->tags[cap - 1] = tag;
     }
+}
+
+static void ctx_val_pop(CallCtx *c, uint16_t ret_pc) {
+    if (c->depth > 0 && c->stack[c->depth - 1] == ret_pc) {
+        c->depth--;
+        c->stack[c->depth] = 0;
+        c->tags[c->depth] = 0;
+        return;
+    }
+    for (int i = (int)c->depth - 1; i >= 0; i--) {
+        if (c->stack[i] == ret_pc) {
+            c->depth = (uint8_t)i;
+            for (int j = c->depth; j < MAX_CALL_DEPTH; j++) { c->stack[j] = 0; c->tags[j] = 0; }
+            return;
+        }
+    }
+}
+
+static uint32_t ctx_push(CtxTable *t, uint32_t parent_id, uint16_t ret_pc, int16_t tag, int max_depth) {
+    if (max_depth <= 0) return 0;
+    CallCtx c = t->items[parent_id];
+    ctx_val_push(&c, ret_pc, tag, max_depth);
     return ctx_intern(t, &c);
 }
 
 static uint32_t ctx_pop(CtxTable *t, uint32_t ctx_id, uint16_t ret_pc) {
     CallCtx c = t->items[ctx_id];
-    if (c.depth > 0 && c.stack[c.depth - 1] == ret_pc) {
-        c.depth--;
-        c.stack[c.depth] = 0;
-        c.tags[c.depth] = 0;
-        return ctx_intern(t, &c);
-    }
-    /* Search from top in case of non-local stack pop / JumpEngine tail-return */
-    for (int i = (int)c.depth - 1; i >= 0; i--) {
-        if (c.stack[i] == ret_pc) {
-            c.depth = (uint8_t)i;
-            for (int j = c.depth; j < MAX_CALL_DEPTH; j++) { c.stack[j] = 0; c.tags[j] = 0; }
-            return ctx_intern(t, &c);
-        }
-    }
-    return ctx_id;
+    uint8_t old_d = c.depth;
+    ctx_val_pop(&c, ret_pc);
+    if (c.depth == old_d) return ctx_id;
+    return ctx_intern(t, &c);
 }
 
 /* ---------------- Partitioning ---------------- */
 
-#define MAX_PART_BYTES 16
+#define MAX_PART_BYTES  24
+#define MAX_PART_GUARDS 3
 
 typedef struct {
     int      n;
     uint16_t addrs[MAX_PART_BYTES];
+    bool     idle_only[MAX_PART_BYTES];
+    uint8_t  n_guards[MAX_PART_BYTES];
+    uint16_t guard_addr[MAX_PART_BYTES][MAX_PART_GUARDS];
+    uint8_t  guard_val[MAX_PART_BYTES][MAX_PART_GUARDS];
     bool     live; /* true = track live partition values; false = entry-only */
 } PartConfig;
 
+static inline bool part_guard_holds(const PartConfig *cfg, int idx, const AbsState *st) {
+    for (uint8_t g = 0; g < cfg->n_guards[idx]; g++) {
+        uint8_t gv;
+        if (!val_is_const(st->ram[cfg->guard_addr[idx][g]], &gv) ||
+            gv != cfg->guard_val[idx][g]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 typedef struct {
     uint8_t  vals[MAX_PART_BYTES];
-    uint16_t valid_mask; /* bit i = 1 iff vals[i] is concrete */
+    uint32_t valid_mask; /* bit i = 1 iff vals[i] is concrete */
 } PartKey;
 
 typedef struct {
@@ -220,69 +251,271 @@ typedef struct {
     uint32_t part_id;
     int16_t  spec_x;     /* -1 = unspecialized, 0..255 = concrete X */
     int16_t  spec_local; /* -1 = unspecialized, 0..255 = concrete local ZP tag */
+    uint16_t ghost_tick; /* GHOST_NONE or 0..bound_n */
+    uint16_t pad;        /* explicit zero padding for hash/memcmp */
 } NodeKey;
 
-/* Tracks how many spec_x variants exist for a base (pc, ctx_id, part_id, spec_local). */
+/* Tracks how many spec_x variants exist for a base (pc, ghost_tick, ctx_id, part_id, spec_local). */
 typedef struct {
     uint16_t pc;
-    uint16_t pad0;       /* explicit, always zero: see the note on keys above */
+    uint16_t ghost_tick;
     uint32_t ctx_id;
     uint32_t part_id;
     int16_t  spec_local;
-    uint16_t pad1;       /* explicit, always zero */
+    uint16_t pad;
 } BaseKey;
 
 _Static_assert(sizeof(CallCtx) == 2 + 4 * MAX_CALL_DEPTH, "CallCtx has implicit padding");
-_Static_assert(sizeof(PartKey) == MAX_PART_BYTES + 2, "PartKey has implicit padding");
-_Static_assert(sizeof(NodeKey) == 16, "NodeKey has implicit padding");
+_Static_assert(MAX_PART_BYTES % 4 == 0 && sizeof(PartKey) == MAX_PART_BYTES + 4, "PartKey has implicit padding");
+_Static_assert(sizeof(NodeKey) == 20, "NodeKey has implicit padding");
 _Static_assert(sizeof(BaseKey) == 16, "BaseKey has implicit padding");
 
 typedef struct {
     BaseKey  key;
     uint16_t count;
     bool     collapsed;
-    uint32_t first_nodes[64]; /* node IDs created before collapse */
+    uint32_t first_nodes[32]; /* node IDs created before collapse */
 } SpecEntry;
 
 typedef struct {
     NodeKey   key;
-    AbsState *state;
     bool      in_queue;
     bool      in_idle_queue;
     uint32_t  visit_count;
 } Node;
 
-#define CHUNK_NODES 64
+#define BLOB_CHUNK_SZ  (16u * 1024u * 1024u)
+#define STATE_CACHE_SZ 2048u
 
 typedef struct {
-    AbsState **chunks;
-    uint32_t   n_chunks;
-    uint32_t   cap_chunks;
-    uint32_t   total_alloc;
-} StateArena;
+    uint32_t page;
+    uint32_t off;
+    uint16_t len;
+    uint16_t pad;
+    uint64_t hash;
+} RamChunkRef;
 
-static void arena_init(StateArena *a) {
-    a->chunks = NULL;
-    a->n_chunks = 0;
-    a->cap_chunks = 0;
-    a->total_alloc = 0;
+typedef struct {
+    uint8_t    **pages;
+    uint32_t     n_pages;
+    uint32_t     cap_pages;
+    uint32_t     cur_used;
+    RamChunkRef *items;
+    uint32_t     count;
+    uint32_t     cap;
+    int32_t     *ht;
+    uint32_t     ht_mask;
+} RamChunkTable;
+
+static void rct_init(RamChunkTable *t) {
+    memset(t, 0, sizeof(*t));
+    t->cap = 4096u;
+    t->items = (RamChunkRef *)malloc(t->cap * sizeof(RamChunkRef));
+    t->ht_mask = 16383u;
+    t->ht = (int32_t *)malloc((t->ht_mask + 1u) * sizeof(int32_t));
+    memset(t->ht, 0xFF, (t->ht_mask + 1u) * sizeof(int32_t));
 }
 
-static AbsState *arena_alloc(StateArena *a) {
-    uint32_t ci = a->total_alloc / CHUNK_NODES;
-    uint32_t off = a->total_alloc % CHUNK_NODES;
-    if (ci >= a->n_chunks) {
-        if (a->n_chunks == a->cap_chunks) {
-            a->cap_chunks = a->cap_chunks ? a->cap_chunks * 2 : 64;
-            a->chunks = (AbsState **)realloc(a->chunks, a->cap_chunks * sizeof(AbsState *));
-        }
-        a->chunks[a->n_chunks] = (AbsState *)malloc(CHUNK_NODES * sizeof(AbsState));
-        a->n_chunks++;
+static void rct_rehash(RamChunkTable *t) {
+    uint32_t nsz = (t->ht_mask + 1u) * 2u;
+    free(t->ht);
+    t->ht_mask = nsz - 1u;
+    t->ht = (int32_t *)malloc(nsz * sizeof(int32_t));
+    memset(t->ht, 0xFF, nsz * sizeof(int32_t));
+    for (uint32_t i = 0; i < t->count; i++) {
+        uint32_t s = (uint32_t)(t->items[i].hash & t->ht_mask);
+        while (t->ht[s] != -1) s = (s + 1u) & t->ht_mask;
+        t->ht[s] = (int32_t)i;
     }
-    a->total_alloc++;
-    AbsState *st = &a->chunks[ci][off];
-    abs_init_bot(st);
-    return st;
+}
+
+static uint32_t rct_intern(RamChunkTable *t, const uint8_t *buf, uint16_t len) {
+    if (t->count * 2u >= t->ht_mask) rct_rehash(t);
+    uint64_t h = hash_bytes(buf, len);
+    uint32_t s = (uint32_t)(h & t->ht_mask);
+    while (t->ht[s] != -1) {
+        uint32_t id = (uint32_t)t->ht[s];
+        const RamChunkRef *r = &t->items[id];
+        if (r->hash == h && r->len == len &&
+            memcmp(t->pages[r->page] + r->off, buf, len) == 0) {
+            return id;
+        }
+        s = (s + 1u) & t->ht_mask;
+    }
+    if (t->n_pages == 0 || t->cur_used + (uint32_t)len > BLOB_CHUNK_SZ) {
+        if (t->n_pages == t->cap_pages) {
+            t->cap_pages = t->cap_pages ? t->cap_pages * 2u : 64u;
+            t->pages = (uint8_t **)realloc(t->pages, t->cap_pages * sizeof(uint8_t *));
+        }
+        t->pages[t->n_pages] = (uint8_t *)malloc(BLOB_CHUNK_SZ);
+        t->n_pages++;
+        t->cur_used = 0u;
+    }
+    if (t->count == t->cap) {
+        t->cap *= 2u;
+        t->items = (RamChunkRef *)realloc(t->items, t->cap * sizeof(RamChunkRef));
+    }
+    uint32_t id = t->count++;
+    RamChunkRef *r = &t->items[id];
+    r->page = t->n_pages - 1u;
+    r->off  = t->cur_used;
+    r->len  = len;
+    r->pad  = 0u;
+    r->hash = h;
+    memcpy(t->pages[r->page] + r->off, buf, len);
+    t->cur_used += (uint32_t)len;
+    t->ht[s] = (int32_t)id;
+    return id;
+}
+
+typedef struct {
+    uint32_t ram_cid[CERT_RAM_CHUNKS];
+    uint32_t meta_page;
+    uint32_t meta_off;
+    uint16_t meta_len;
+    uint16_t meta_cap;
+} BlobRef;
+
+typedef struct {
+    RamChunkTable ct;
+    uint8_t     **meta_pages;
+    uint32_t      n_meta_pages;
+    uint32_t      cap_meta_pages;
+    uint32_t      meta_cur_used;
+    BlobRef      *refs;
+    uint32_t      cap_refs;
+    AbsState     *cache;
+    uint32_t      cache_id[STATE_CACHE_SZ];
+    bool          cache_dirty[STATE_CACHE_SZ];
+    uint8_t       chunk_tmp[CERT_CHUNK_PACK_MAX];
+    uint8_t       meta_tmp[CERT_META_PACK_MAX];
+} StateStore;
+
+static StateStore *store_create(void) {
+    StateStore *s = (StateStore *)calloc(1, sizeof(StateStore));
+    rct_init(&s->ct);
+    s->cap_refs = 4096u;
+    s->refs = (BlobRef *)calloc(s->cap_refs, sizeof(BlobRef));
+    s->cache = (AbsState *)malloc(STATE_CACHE_SZ * sizeof(AbsState));
+    for (uint32_t i = 0; i < STATE_CACHE_SZ; i++) s->cache_id[i] = UINT32_MAX;
+    return s;
+}
+
+static void store_ensure_id(StateStore *s, uint32_t id) {
+    if (id < s->cap_refs) return;
+    uint32_t ncap = s->cap_refs;
+    while (ncap <= id) ncap *= 2u;
+    s->refs = (BlobRef *)realloc(s->refs, ncap * sizeof(BlobRef));
+    memset(&s->refs[s->cap_refs], 0, (ncap - s->cap_refs) * sizeof(BlobRef));
+    s->cap_refs = ncap;
+}
+
+static void store_pack_to_blob(StateStore *s, uint32_t id, const AbsState *st) {
+    store_ensure_id(s, id);
+    BlobRef *r = &s->refs[id];
+    for (uint32_t c = 0; c < CERT_RAM_CHUNKS; c++) {
+        uint32_t clen = cert_pack_chunk(s->chunk_tmp, CERT_CHUNK_PACK_MAX,
+                                        &st->ram[c * CERT_CHUNK_BYTES]);
+        if (clen == 0u || clen > 0xFFFFu) {
+            fprintf(stderr, "Fatal: cert_pack_chunk overflow for node %u chunk %u\n", id, c);
+            abort();
+        }
+        r->ram_cid[c] = rct_intern(&s->ct, s->chunk_tmp, (uint16_t)clen);
+    }
+    uint32_t mlen = cert_pack_meta(s->meta_tmp, CERT_META_PACK_MAX, st);
+    if (mlen == 0u || mlen > 0xFFFFu) {
+        fprintf(stderr, "Fatal: cert_pack_meta overflow for node %u\n", id);
+        abort();
+    }
+    if (r->meta_cap >= mlen) {
+        memcpy(s->meta_pages[r->meta_page] + r->meta_off, s->meta_tmp, mlen);
+        r->meta_len = (uint16_t)mlen;
+        return;
+    }
+    uint32_t alloc_cap = mlen + 32u;
+    if (alloc_cap > 0xFFFFu) alloc_cap = mlen;
+    if (s->n_meta_pages == 0 || s->meta_cur_used + alloc_cap > BLOB_CHUNK_SZ) {
+        if (s->n_meta_pages == s->cap_meta_pages) {
+            s->cap_meta_pages = s->cap_meta_pages ? s->cap_meta_pages * 2u : 64u;
+            s->meta_pages = (uint8_t **)realloc(s->meta_pages, s->cap_meta_pages * sizeof(uint8_t *));
+        }
+        s->meta_pages[s->n_meta_pages] = (uint8_t *)malloc(BLOB_CHUNK_SZ);
+        s->n_meta_pages++;
+        s->meta_cur_used = 0u;
+    }
+    r->meta_page = s->n_meta_pages - 1u;
+    r->meta_off  = s->meta_cur_used;
+    r->meta_len  = (uint16_t)mlen;
+    r->meta_cap  = (uint16_t)alloc_cap;
+    memcpy(s->meta_pages[r->meta_page] + r->meta_off, s->meta_tmp, mlen);
+    s->meta_cur_used += alloc_cap;
+}
+
+static AbsState *store_load(StateStore *s, uint32_t id) {
+    uint32_t slot = id & (STATE_CACHE_SZ - 1u);
+    if (s->cache_id[slot] == id) return &s->cache[slot];
+    if (s->cache_id[slot] != UINT32_MAX && s->cache_dirty[slot]) {
+        store_pack_to_blob(s, s->cache_id[slot], &s->cache[slot]);
+        s->cache_dirty[slot] = false;
+    }
+    store_ensure_id(s, id);
+    const BlobRef *r = &s->refs[id];
+    if (r->meta_len == 0u) {
+        abs_init_bot(&s->cache[slot]);
+    } else {
+        if (!cert_unpack_meta(s->meta_pages[r->meta_page] + r->meta_off,
+                              r->meta_len, &s->cache[slot])) {
+            fprintf(stderr, "Fatal: cert_unpack_meta corrupt for node %u\n", id);
+            abort();
+        }
+        for (uint32_t c = 0; c < CERT_RAM_CHUNKS; c++) {
+            const RamChunkRef *cr = &s->ct.items[r->ram_cid[c]];
+            if (!cert_unpack_chunk(s->ct.pages[cr->page] + cr->off, cr->len,
+                                   &s->cache[slot].ram[c * CERT_CHUNK_BYTES])) {
+                fprintf(stderr, "Fatal: cert_unpack_chunk corrupt for node %u chunk %u\n", id, c);
+                abort();
+            }
+        }
+    }
+    s->cache_id[slot] = id;
+    s->cache_dirty[slot] = false;
+    return &s->cache[slot];
+}
+
+static void store_copy(StateStore *s, uint32_t id, AbsState *out) {
+    *out = *store_load(s, id);
+}
+
+static void store_set(StateStore *s, uint32_t id, const AbsState *src) {
+    uint32_t slot = id & (STATE_CACHE_SZ - 1u);
+    if (s->cache_id[slot] != id && s->cache_id[slot] != UINT32_MAX && s->cache_dirty[slot]) {
+        store_pack_to_blob(s, s->cache_id[slot], &s->cache[slot]);
+    }
+    s->cache[slot] = *src;
+    s->cache_id[slot] = id;
+    s->cache_dirty[slot] = true;
+}
+
+static bool store_join(StateStore *s, uint32_t id, const AbsState *src) {
+    AbsState *dst = store_load(s, id);
+    if (abs_join(dst, src)) {
+        s->cache_dirty[id & (STATE_CACHE_SZ - 1u)] = true;
+        return true;
+    }
+    return false;
+}
+
+static bool store_subset_of(StateStore *s, const AbsState *a, uint32_t target_id) {
+    return abs_subset(a, store_load(s, target_id));
+}
+
+static void store_flush_all(StateStore *s) {
+    for (uint32_t i = 0; i < STATE_CACHE_SZ; i++) {
+        if (s->cache_id[i] != UINT32_MAX && s->cache_dirty[i]) {
+            store_pack_to_blob(s, s->cache_id[i], &s->cache[i]);
+            s->cache_dirty[i] = false;
+        }
+    }
 }
 
 /* ---------------- Precision-loss diagnostics log ---------------- */
@@ -298,7 +531,8 @@ typedef enum {
     EV_UNBOUNDED_RTS,
     EV_INDIRECT_JMP,
     EV_JE_WIDE_INDEX,
-    EV_NODE_LIMIT
+    EV_NODE_LIMIT,
+    EV_GOAL_REACHED
 } EventKind;
 
 typedef struct {
@@ -323,7 +557,7 @@ typedef struct {
     NromRom    rom;
     bool       is_je[32768];
     JumpEngineInfo je_info[32768];
-    LocalSpecRule local_rules[64];
+    LocalSpecRule local_rules[128];
     int        n_local_rules;
     bool       is_leader[32768];
 
@@ -344,6 +578,13 @@ typedef struct {
     const char *cert_out_path;
     int        n_scope;
     CertScopeClause scope[CERT_MAX_SCOPE];
+    uint16_t   bound_n;
+    int        n_goal;
+    CertScopeClause goal[CERT_MAX_SCOPE];
+    uint8_t    n_rel_diff;
+    CertRelDiff rel_diff[MAX_REL_DIFF];
+    uint8_t    n_rel_bud;
+    CertRelBudget rel_bud[MAX_REL_BUDGET];
     bool       query_writes_mask[2048];
     bool       has_query_writes;
     bool       query_reads_mask[2048];
@@ -356,7 +597,7 @@ typedef struct {
     bool       stop_on_error;
     bool       verbose;
 
-    StateArena arena;
+    StateStore *store;
     Node      *nodes;
     uint32_t   n_nodes;
     uint32_t   cap_nodes;
@@ -374,8 +615,11 @@ typedef struct {
     uint32_t  *q_heap;
     uint32_t   qh_len;
     uint32_t   qh_cap;
+    /* Idle worklist: binary min-heap ordered by (ghost_tick, part_id) so earlier
+     * partitions (e.g. Title Screen) reach fixpoint before later ones (e.g. Demo). */
     uint32_t  *q_idle;
-    uint32_t   qi_head, qi_tail, qi_cap;
+    uint32_t   qi_len;
+    uint32_t   qi_cap;
 
     bool       idle_found;
     uint16_t   idle_pc;
@@ -416,8 +660,22 @@ static void record_event(Analyser *an, EventKind kind, uint16_t pc,
         snprintf(e->detail, sizeof(e->detail), "%s", detail ? detail : "");
     }
     if (an->verbose) {
-        fprintf(stderr, "  [DIAG kind=%d pc=$%04X ctx=%u part=%u] %s\n",
+        fprintf(stderr, "  [DIAG kind=%d pc=$%04X ctx=%u part=%u] %s",
                 kind, pc, ctx_id, part_id, detail ? detail : "");
+        if (part_id < an->parts.count && an->part_cfg.n > 0) {
+            const PartKey *pk = &an->parts.items[part_id];
+            fprintf(stderr, " | part={");
+            bool first = true;
+            for (int pi = 0; pi < an->part_cfg.n; pi++) {
+                if (pk->valid_mask & (1u << pi)) {
+                    fprintf(stderr, "%s$%04X=%02X", first ? "" : ",",
+                            an->part_cfg.addrs[pi] & 0x07FFu, pk->vals[pi]);
+                    first = false;
+                }
+            }
+            fprintf(stderr, "}");
+        }
+        fprintf(stderr, "\n");
     }
 }
 
@@ -442,7 +700,7 @@ static void analyser_init(Analyser *an) {
     memset(an, 0, sizeof(*an));
     ctx_table_init(&an->ctxs);
     part_table_init(&an->parts);
-    arena_init(&an->arena);
+    an->store = store_create();
     an->max_call_depth = 12;
     an->max_spec_x = 16;
     an->max_nodes = 16384;
@@ -464,6 +722,7 @@ static void analyser_init(Analyser *an) {
     an->qh_len = 0;
     an->q_heap = (uint32_t *)malloc(an->qh_cap * sizeof(uint32_t));
     an->qi_cap = 1024;
+    an->qi_len = 0;
     an->q_idle = (uint32_t *)malloc(an->qi_cap * sizeof(uint32_t));
 }
 
@@ -471,8 +730,10 @@ static inline uint64_t node_prio(const Analyser *an, uint32_t id) {
     const Node *nd = &an->nodes[id];
     uint32_t d = an->ctxs.items[nd->key.ctx_id].depth;
     if (d > MAX_CALL_DEPTH) d = MAX_CALL_DEPTH;
-    /* Lower key pops first: deeper call depth first, then lower PC, then node id */
-    return ((uint64_t)(MAX_CALL_DEPTH - d) << 48) | ((uint64_t)nd->key.pc << 32) | (uint64_t)id;
+    uint32_t g = (nd->key.ghost_tick == GHOST_NONE) ? 0u : (uint32_t)nd->key.ghost_tick;
+    /* Lower key pops first: lower ghost_tick, deeper call depth, lower PC, then node id */
+    return ((uint64_t)g << 48) | ((uint64_t)(MAX_CALL_DEPTH - d) << 43) |
+           ((uint64_t)nd->key.pc << 27) | (uint64_t)(id & 0x07FFFFFFu);
 }
 
 static void q_body_push(Analyser *an, uint32_t id) {
@@ -521,33 +782,55 @@ static bool q_body_pop(Analyser *an, uint32_t *id_out) {
     return true;
 }
 
+static inline uint64_t idle_prio(const Analyser *an, uint32_t id) {
+    const Node *nd = &an->nodes[id];
+    uint32_t g = (nd->key.ghost_tick == GHOST_NONE) ? 0u : (uint32_t)nd->key.ghost_tick;
+    return ((uint64_t)g << 32) | (uint64_t)nd->key.part_id;
+}
+
 static void q_idle_push(Analyser *an, uint32_t id) {
     if (an->nodes[id].in_idle_queue) return;
-    uint32_t next_tail = (an->qi_tail + 1) % an->qi_cap;
-    if (next_tail == an->qi_head) {
-        uint32_t ncap = an->qi_cap * 2;
-        uint32_t *nq = (uint32_t *)malloc(ncap * sizeof(uint32_t));
-        uint32_t k = 0;
-        for (uint32_t i = an->qi_head; i != an->qi_tail; i = (i + 1) % an->qi_cap)
-            nq[k++] = an->q_idle[i];
-        free(an->q_idle);
-        an->q_idle = nq;
-        an->qi_head = 0;
-        an->qi_tail = k;
-        an->qi_cap = ncap;
-        next_tail = (an->qi_tail + 1) % an->qi_cap;
+    if (an->qi_len == an->qi_cap) {
+        an->qi_cap *= 2u;
+        an->q_idle = (uint32_t *)realloc(an->q_idle, an->qi_cap * sizeof(uint32_t));
     }
-    an->q_idle[an->qi_tail] = id;
-    an->qi_tail = next_tail;
+    uint32_t i = an->qi_len++;
+    uint64_t pi = idle_prio(an, id);
+    while (i > 0) {
+        uint32_t p = (i - 1u) >> 1;
+        if (idle_prio(an, an->q_idle[p]) <= pi) break;
+        an->q_idle[i] = an->q_idle[p];
+        i = p;
+    }
+    an->q_idle[i] = id;
     an->nodes[id].in_idle_queue = true;
 }
 
 static bool q_idle_pop(Analyser *an, uint32_t *id_out) {
-    if (an->qi_head == an->qi_tail) return false;
-    uint32_t id = an->q_idle[an->qi_head];
-    an->qi_head = (an->qi_head + 1) % an->qi_cap;
-    an->nodes[id].in_idle_queue = false;
-    *id_out = id;
+    if (an->qi_len == 0) return false;
+    uint32_t top = an->q_idle[0];
+    an->nodes[top].in_idle_queue = false;
+    *id_out = top;
+    uint32_t last = an->q_idle[--an->qi_len];
+    if (an->qi_len > 0) {
+        uint64_t pl = idle_prio(an, last);
+        uint32_t i = 0;
+        for (;;) {
+            uint32_t l = (i << 1) + 1u;
+            if (l >= an->qi_len) break;
+            uint32_t best = l;
+            uint64_t pb = idle_prio(an, an->q_idle[l]);
+            uint32_t r = l + 1u;
+            if (r < an->qi_len) {
+                uint64_t pr = idle_prio(an, an->q_idle[r]);
+                if (pr < pb) { best = r; pb = pr; }
+            }
+            if (pl <= pb) break;
+            an->q_idle[i] = an->q_idle[best];
+            i = best;
+        }
+        an->q_idle[i] = last;
+    }
     return true;
 }
 
@@ -582,7 +865,7 @@ static uint32_t get_or_create_node(Analyser *an, NodeKey key, bool *created_out)
     }
     uint32_t id = an->n_nodes++;
     an->nodes[id].key = key;
-    an->nodes[id].state = arena_alloc(&an->arena);
+    store_ensure_id(an->store, id);
     an->nodes[id].in_queue = false;
     an->nodes[id].in_idle_queue = false;
     an->nodes[id].visit_count = 0;
@@ -630,6 +913,15 @@ static int32_t find_node(const Analyser *an, NodeKey key) {
         s = (s + 1) & an->node_ht_mask;
     }
     return -1;
+}
+
+static bool pc_in_local_rule(const Analyser *an, uint16_t pc) {
+    for (int ri = 0; ri < an->n_local_rules; ri++) {
+        if (pc >= an->local_rules[ri].win_lo && pc <= an->local_rules[ri].jsr_pc) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int16_t compute_local_spec(const Analyser *an, uint16_t pc, const AbsState *st) {
@@ -710,86 +1002,191 @@ static void join_into_node(Analyser *an, uint16_t pc, uint32_t ctx_id,
         }
     }
 
+    uint16_t gh = st->ghost_tick;
+    if (is_idle_target && an->bound_n > 0 && gh > GHOST_PRE_START && gh < an->bound_n) {
+        /* Sound subsumption into PRE_START (ghost=0): because γ(0) ⊇ γ(gh),
+         * any post-Start idle state landing back in an existing PRE_START partition
+         * (e.g., Title Screen on P2 Start, or Demo after ResetTitle) can be soundly
+         * folded into the PRE_START node (re-queuing it if widened on dead/joypad bytes). */
+        NodeKey pre_k = { pc, 1u, 0u, part_id, -1, -1, GHOST_PRE_START, 0u };
+        int32_t pre_id = find_node(an, pre_k);
+        if (pre_id >= 0) {
+            if (store_subset_of(an->store, st, (uint32_t)pre_id)) return;
+            AbsState s0 = *st;
+            s0.ghost_tick = GHOST_PRE_START;
+            if (store_join(an->store, (uint32_t)pre_id, &s0)) {
+                q_idle_push(an, (uint32_t)pre_id);
+            }
+            return;
+        }
+    }
+
     int16_t sx = -1;
     if (!is_idle_target && an->max_spec_x > 0) {
-        BaseKey bk = { .pc = pc, .ctx_id = ctx_id, .part_id = part_id, .spec_local = sloc };
+        BaseKey bk = { pc, gh, ctx_id, part_id, sloc, 0u };
         SpecEntry *se = get_spec_entry(an, bk);
         uint8_t xc;
         if (!se->collapsed && val_is_const(st->x, &xc)) {
-            NodeKey test_k = { pc, 0, ctx_id, part_id, (int16_t)xc, sloc };
+            NodeKey test_k = { pc, 0u, ctx_id, part_id, (int16_t)xc, sloc, gh, 0u };
             int32_t existing = find_node(an, test_k);
             if (existing != -1) {
                 sx = (int16_t)xc;
-            } else if ((int)se->count < an->max_spec_x && se->count < 64) {
+            } else if ((int)se->count < an->max_spec_x && se->count < 32) {
                 sx = (int16_t)xc;
                 bool created = false;
                 uint32_t nid = get_or_create_node(an, test_k, &created);
                 if (nid == UINT32_MAX) return;
                 if (created) se->first_nodes[se->count++] = nid;
-                if (abs_join(an->nodes[nid].state, st)) q_body_push(an, nid);
+                if (store_join(an->store, nid, st)) q_body_push(an, nid);
                 return;
             } else {
                 /* Overflowed spec_x budget: collapse all existing spec nodes to sx=-1 */
                 se->collapsed = true;
-                NodeKey ck = { pc, 0, ctx_id, part_id, -1, sloc };
+                NodeKey ck = { pc, 0u, ctx_id, part_id, -1, sloc, gh, 0u };
                 uint32_t cid = get_or_create_node(an, ck, NULL);
                 if (cid == UINT32_MAX) return;
                 bool ch = false;
+                AbsState tmp;
                 for (uint16_t i = 0; i < se->count; i++) {
-                    ch |= abs_join(an->nodes[cid].state, an->nodes[se->first_nodes[i]].state);
+                    store_copy(an->store, se->first_nodes[i], &tmp);
+                    ch |= store_join(an->store, cid, &tmp);
                 }
-                ch |= abs_join(an->nodes[cid].state, st);
+                ch |= store_join(an->store, cid, st);
                 if (ch) q_body_push(an, cid);
                 return;
             }
         } else if (!se->collapsed) {
             /* Non-constant X arrived at a previously specialized point: collapse cleanly */
             se->collapsed = true;
-            NodeKey ck = { pc, 0, ctx_id, part_id, -1, sloc };
+            NodeKey ck = { pc, 0u, ctx_id, part_id, -1, sloc, gh, 0u };
             uint32_t cid = get_or_create_node(an, ck, NULL);
             if (cid == UINT32_MAX) return;
             bool ch = false;
+            AbsState tmp;
             for (uint16_t i = 0; i < se->count; i++) {
-                ch |= abs_join(an->nodes[cid].state, an->nodes[se->first_nodes[i]].state);
+                store_copy(an->store, se->first_nodes[i], &tmp);
+                ch |= store_join(an->store, cid, &tmp);
             }
-            ch |= abs_join(an->nodes[cid].state, st);
+            ch |= store_join(an->store, cid, st);
             if (ch) q_body_push(an, cid);
             return;
         }
     }
 
-    NodeKey k = { pc, is_idle_target ? 1u : 0u, ctx_id, part_id, sx, sloc };
+    NodeKey k = { pc, is_idle_target ? 1u : 0u, ctx_id, part_id, sx, sloc, gh, 0u };
     uint32_t id = get_or_create_node(an, k, NULL);
     if (id == UINT32_MAX) return;
-    if (abs_join(an->nodes[id].state, st)) {
-        if (is_idle_target) q_idle_push(an, id);
-        else                q_body_push(an, id);
+    if (store_join(an->store, id, st)) {
+        if (is_idle_target) {
+            if (an->bound_n > 0 && gh == an->bound_n) return; /* saturated sink */
+            q_idle_push(an, id);
+        } else {
+            q_body_push(an, id);
+        }
     }
 }
 
 /* Recursively split state over configured partition RAM bytes and join into target */
 static void split_and_join_rec(Analyser *an, uint16_t pc, uint32_t ctx_id,
                                AbsState *st, int idx, PartKey *pk,
-                               bool is_idle_target) {
+                               const PartKey *base_pk, bool is_idle_target) {
     if (an->aborted) return;
     if (idx == an->part_cfg.n) {
         uint32_t pid = part_intern(&an->parts, pk);
         join_into_node(an, pc, ctx_id, pid, st, is_idle_target);
         return;
     }
-    uint16_t addr = an->part_cfg.addrs[idx];
-    Val v = st->ram[addr];
-    int cnt = val_count(v);
+    if (!is_idle_target && an->part_cfg.idle_only[idx]) {
+        if (base_pk && (base_pk->valid_mask & (1u << idx)) &&
+            part_guard_holds(&an->part_cfg, idx, st)) {
+            pk->vals[idx] = base_pk->vals[idx];
+            pk->valid_mask |= (uint32_t)(1u << idx);
+        } else {
+            pk->vals[idx] = 0;
+            pk->valid_mask &= ~(uint32_t)(1u << idx);
+        }
+        split_and_join_rec(an, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+        return;
+    }
+    if (!part_guard_holds(&an->part_cfg, idx, st)) {
+        pk->vals[idx] = 0;
+        pk->valid_mask &= ~(uint32_t)(1u << idx);
+        split_and_join_rec(an, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+        return;
+    }
+    uint16_t raw = an->part_cfg.addrs[idx];
+    uint16_t addr = raw & 0x07FFu;
+    bool is_pred = (raw & CERT_SPLIT_PRED_BIT) != 0;
+    uint8_t mod_bits = (uint8_t)((raw & CERT_SPLIT_MOD_MASK) >> CERT_SPLIT_MOD_SHIFT);
+    Val saved = st->ram[addr];
+    int cnt = val_count(saved);
     if (cnt == 0) return;
+    if (mod_bits >= 1u && mod_bits <= 4u) {
+        pk->valid_mask |= (uint32_t)(1u << idx);
+        int n_rem = 1 << mod_bits;
+        for (int rem = 0; rem < n_rem; rem++) {
+            Val piece = val_meet(saved, cert_mod_mask_val(mod_bits, (uint8_t)rem));
+            if (val_is_bot(piece)) continue;
+            pk->vals[idx] = (uint8_t)rem;
+            st->ram[addr] = piece;
+            Val saved_r[3];
+            bool ref_r[3] = {false, false, false};
+            for (int r = 0; r < 3; r++) {
+                if (st->prov.reg_alias[r] == (int16_t)addr) {
+                    Val *rp = abs_reg_ptr(st, r);
+                    saved_r[r] = *rp;
+                    *rp = val_meet(*rp, val_rotl(st->ram[addr], st->prov.reg_alias_off[r]));
+                    ref_r[r] = true;
+                }
+            }
+            if (!abs_is_bot(st)) {
+                split_and_join_rec(an, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+            }
+            for (int r = 0; r < 3; r++) {
+                if (ref_r[r]) *abs_reg_ptr(st, r) = saved_r[r];
+            }
+        }
+        st->ram[addr] = saved;
+        return;
+    }
+    if (is_pred) {
+        pk->valid_mask |= (uint32_t)(1u << idx);
+        Val parts[2] = {
+            val_meet(saved, val_const(0)),
+            val_meet(saved, val_range(1, 255))
+        };
+        for (int k = 0; k < 2; k++) {
+            if (val_is_bot(parts[k])) continue;
+            pk->vals[idx] = (uint8_t)k;
+            st->ram[addr] = parts[k];
+            Val saved_r[3];
+            bool ref_r[3] = {false, false, false};
+            for (int r = 0; r < 3; r++) {
+                if (st->prov.reg_alias[r] == (int16_t)addr) {
+                    Val *rp = abs_reg_ptr(st, r);
+                    saved_r[r] = *rp;
+                    *rp = val_meet(*rp, val_rotl(st->ram[addr], st->prov.reg_alias_off[r]));
+                    ref_r[r] = true;
+                }
+            }
+            if (!abs_is_bot(st)) {
+                split_and_join_rec(an, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+            }
+            for (int r = 0; r < 3; r++) {
+                if (ref_r[r]) *abs_reg_ptr(st, r) = saved_r[r];
+            }
+        }
+        st->ram[addr] = saved;
+        return;
+    }
     if (cnt > 32) {
         /* Too wide to split completely; keep unsplit (valid_mask bit = 0) */
         pk->vals[idx] = 0;
-        pk->valid_mask &= (uint16_t)~(1u << idx);
-        split_and_join_rec(an, pc, ctx_id, st, idx + 1, pk, is_idle_target);
+        pk->valid_mask &= ~(uint32_t)(1u << idx);
+        split_and_join_rec(an, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
         return;
     }
-    pk->valid_mask |= (uint16_t)(1u << idx);
-    Val saved = v;
+    pk->valid_mask |= (uint32_t)(1u << idx);
     for (int w = 0; w < 4; w++) {
         uint64_t m = saved.w[w];
         while (m) {
@@ -809,7 +1206,7 @@ static void split_and_join_rec(Analyser *an, uint16_t pc, uint32_t ctx_id,
                 }
             }
             if (!abs_is_bot(st)) {
-                split_and_join_rec(an, pc, ctx_id, st, idx + 1, pk, is_idle_target);
+                split_and_join_rec(an, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
             }
             for (int r = 0; r < 3; r++) {
                 if (ref_r[r]) *abs_reg_ptr(st, r) = saved_r[r];
@@ -823,11 +1220,17 @@ static void route_state(Analyser *an, uint16_t pc, uint32_t ctx_id,
                         uint32_t cur_part_id, const AbsState *st, bool force_split,
                         bool is_idle_target) {
     if (an->aborted || abs_is_bot(st)) return;
+    if (is_idle_target && an->bound_n > 0 && st->ghost_tick == an->bound_n) {
+        /* Collapse all saturated idle states into a single sink node (part_id = 0) */
+        join_into_node(an, pc, 0, 0, st, true);
+        return;
+    }
     if (an->part_cfg.n > 0 && (force_split || (an->part_cfg.live && !st->in_reset))) {
         AbsState tmp = *st;
         PartKey pk;
         memset(&pk, 0, sizeof(pk));
-        split_and_join_rec(an, pc, ctx_id, &tmp, 0, &pk, is_idle_target);
+        const PartKey *base_pk = is_idle_target ? NULL : &an->parts.items[cur_part_id];
+        split_and_join_rec(an, pc, ctx_id, &tmp, 0, &pk, base_pk, is_idle_target);
     } else {
         join_into_node(an, pc, ctx_id, cur_part_id, st, is_idle_target);
     }
@@ -855,7 +1258,7 @@ static void scan_jump_engines(Analyser *an) {
         if (an->rom.prg[off] == 0x20u) {
             uint16_t tgt = (uint16_t)(an->rom.prg[off + 1] | ((uint16_t)an->rom.prg[off + 2] << 8));
             if (tgt >= 0x8000u && an->is_je[tgt - 0x8000u]) {
-                if (an->rom.prg[off - 2] == 0x65u && an->n_local_rules < 64) {
+                if (an->rom.prg[off - 2] == 0x65u && an->n_local_rules < 128) {
                     LocalSpecRule *r = &an->local_rules[an->n_local_rules++];
                     r->jsr_pc = (uint16_t)(0x8000u + off);
                     /* Scan back up to 256 bytes, stopping after a preceding RTS (0x60) if >= 32 bytes back */
@@ -882,7 +1285,7 @@ static void scan_jump_engines(Analyser *an) {
     for (uint32_t off = 0; off + 4 <= 32768u; off++) {
         if (an->rom.prg[off] == 0xC6u &&
             (an->rom.prg[off + 2] == 0x10u || an->rom.prg[off + 2] == 0xD0u) &&
-            an->rom.prg[off + 3] >= 0x80u && an->n_local_rules < 64) {
+            an->rom.prg[off + 3] >= 0x80u && an->n_local_rules < 128) {
             uint16_t pc = (uint16_t)(0x8000u + off);
             uint16_t tgt = (uint16_t)(pc + 4u + (int8_t)an->rom.prg[off + 3]);
             if (tgt >= 0x8000u && tgt < pc) {
@@ -898,12 +1301,32 @@ static void scan_jump_engines(Analyser *an) {
             }
         }
     }
+    /* Detect small counted Y countdown loops `DEY; (BPL|BNE) back_target` (Y <= 15) */
+    for (uint32_t off = 0; off + 3 <= 32768u; off++) {
+        if (an->rom.prg[off] == 0x88u &&
+            (an->rom.prg[off + 1] == 0x10u || an->rom.prg[off + 1] == 0xD0u) &&
+            an->rom.prg[off + 2] >= 0x80u && an->n_local_rules < 128) {
+            uint16_t pc = (uint16_t)(0x8000u + off);
+            uint16_t tgt = (uint16_t)(pc + 3u + (int8_t)an->rom.prg[off + 2]);
+            if (tgt >= 0x8000u && tgt < pc && (pc - tgt) < 128u) {
+                LocalSpecRule *r = &an->local_rules[an->n_local_rules++];
+                r->win_lo = tgt;
+                r->jsr_pc = (uint16_t)(pc + 3u);
+                r->addr = 0xFFFFu; /* specialize on Y */
+                r->max_val = 15u;
+                if (an->verbose) {
+                    fprintf(stderr, "Detected DEY-BPL/BNE loop [$%04X..$%04X] (Y <= 15)\n",
+                            r->win_lo, r->jsr_pc);
+                }
+            }
+        }
+    }
     /* Detect small counted Y loops `INY; CPY #k; BCC/BNE back_target` (k <= 32) */
     for (uint32_t off = 0; off + 5 <= 32768u; off++) {
         if (an->rom.prg[off] == 0xC8u && an->rom.prg[off + 1] == 0xC0u &&
             an->rom.prg[off + 2] <= 32u &&
             (an->rom.prg[off + 3] == 0x90u || an->rom.prg[off + 3] == 0xD0u) &&
-            an->rom.prg[off + 4] >= 0x80u && an->n_local_rules < 64) {
+            an->rom.prg[off + 4] >= 0x80u && an->n_local_rules < 128) {
             uint16_t pc = (uint16_t)(0x8000u + off);
             uint16_t tgt = (uint16_t)(pc + 5u + (int8_t)an->rom.prg[off + 4]);
             if (tgt >= 0x8000u && tgt < pc) {
@@ -923,7 +1346,7 @@ static void scan_jump_engines(Analyser *an) {
     for (uint32_t off = 0; off + 4 <= 32768u; off++) {
         if (an->rom.prg[off] == 0xE8u && an->rom.prg[off + 1] == 0xC8u &&
             an->rom.prg[off + 2] == 0xD0u && an->rom.prg[off + 3] >= 0x80u &&
-            an->n_local_rules < 64) {
+            an->n_local_rules < 128) {
             uint16_t pc = (uint16_t)(0x8000u + off);
             uint16_t tgt = (uint16_t)(pc + 4u + (int8_t)an->rom.prg[off + 3]);
             if (tgt >= 0x8000u && tgt < pc) {
@@ -943,7 +1366,7 @@ static void scan_jump_engines(Analyser *an) {
     for (uint32_t off = 0; off + 5 <= 32768u; off++) {
         if (an->rom.prg[off] == 0xCEu &&
             (an->rom.prg[off + 3] == 0x10u || an->rom.prg[off + 3] == 0xD0u) &&
-            an->rom.prg[off + 4] >= 0x80u && an->n_local_rules < 64) {
+            an->rom.prg[off + 4] >= 0x80u && an->n_local_rules < 128) {
             uint16_t addr = (uint16_t)(an->rom.prg[off + 1] | ((uint16_t)an->rom.prg[off + 2] << 8));
             uint16_t pc = (uint16_t)(0x8000u + off);
             uint16_t tgt = (uint16_t)(pc + 5u + (int8_t)an->rom.prg[off + 4]);
@@ -964,7 +1387,7 @@ static void scan_jump_engines(Analyser *an) {
     for (uint32_t off = 0; off + 5 <= 32768u; off++) {
         if (an->rom.prg[off] == 0xADu &&
             (an->rom.prg[off + 3] == 0xD0u || an->rom.prg[off + 3] == 0x10u) &&
-            an->rom.prg[off + 4] >= 0x80u && an->n_local_rules < 64) {
+            an->rom.prg[off + 4] >= 0x80u && an->n_local_rules < 128) {
             uint16_t addr = (uint16_t)(an->rom.prg[off + 1] | ((uint16_t)an->rom.prg[off + 2] << 8));
             uint16_t pc = (uint16_t)(0x8000u + off);
             uint16_t tgt = (uint16_t)(pc + 5u + (int8_t)an->rom.prg[off + 4]);
@@ -984,7 +1407,7 @@ static void scan_jump_engines(Analyser *an) {
     /* Detect bounded flag-guarded retry loops `INC $abs; JMP back_target` */
     for (uint32_t off = 0; off + 6 <= 32768u; off++) {
         if (an->rom.prg[off] == 0xEEu && an->rom.prg[off + 3] == 0x4Cu &&
-            an->n_local_rules < 64) {
+            an->n_local_rules < 128) {
             uint16_t addr = (uint16_t)(an->rom.prg[off + 1] | ((uint16_t)an->rom.prg[off + 2] << 8));
             uint16_t tgt  = (uint16_t)(an->rom.prg[off + 4] | ((uint16_t)an->rom.prg[off + 5] << 8));
             uint16_t pc   = (uint16_t)(0x8000u + off);
@@ -1018,7 +1441,7 @@ static void scan_jump_engines(Analyser *an) {
             br_off = off + 3;
             maxv = an->rom.prg[off + 2];
         }
-        if (br_off == 0 || an->n_local_rules >= 64) continue;
+        if (br_off == 0 || an->n_local_rules >= 128) continue;
         uint16_t end_pc = (uint16_t)(0x8000u + br_off + 2u);
         uint16_t tgt = (uint16_t)(end_pc + (int8_t)an->rom.prg[br_off + 1]);
         if (tgt >= 0x8000u && tgt < end_pc && an->rom.prg[tgt - 0x8000u] == 0x86u) {
@@ -1073,8 +1496,7 @@ static void step_emit_cb(uint16_t next_pc, const AbsState *next_st, void *vctx) 
     if (ec->op == OP_JMP && next_pc == ec->from_pc && next_st->in_reset &&
         next_st->nmi_en == 2) {
         AbsState idle_st = *next_st;
-        idle_st.in_reset = 0;
-        prov_clear(&idle_st.prov);
+        abs_normalize_idle(&idle_st);
         if (!an->idle_found) {
             an->idle_found = true;
             an->idle_pc = next_pc;
@@ -1089,8 +1511,7 @@ static void step_emit_cb(uint16_t next_pc, const AbsState *next_st, void *vctx) 
     if (ec->op == OP_RTI) {
         if (an->idle_found && next_pc == an->idle_pc) {
             AbsState idle_st = *next_st;
-            idle_st.in_reset = 0;
-            prov_clear(&idle_st.prov);
+            abs_normalize_idle(&idle_st);
             route_state(an, next_pc, 0, ec->part_id, &idle_st, true, true);
             return;
         }
@@ -1175,8 +1596,11 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
 
     uint16_t pc = nd->key.pc;
     uint32_t ctx_id = nd->key.ctx_id;
+    CallCtx local_ctx = an->ctxs.items[ctx_id];
+    bool local_ctx_dirty = false;
     uint32_t part_id = nd->key.part_id;
-    AbsState cur = *nd->state;
+    AbsState cur;
+    store_copy(an->store, node_id, &cur);
 
     if (an->inspect_pc && an->inspect_pc == pc) {
         fprintf(stderr, "  [INSPECT $%04X ctx=%u part=%u sx=%d] A=%d[%02X..%02X] X=%d[%02X..%02X] Y=%d[%02X..%02X] S=%d[%02X..%02X]",
@@ -1193,10 +1617,20 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
         fprintf(stderr, "\n");
     }
 
-    for (int step = 0; step < 16384 && !an->aborted; step++) {
+    for (int step = 0; step < 32768 && !an->aborted; step++) {
         if (pc < 0x8000u) {
+            if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
             record_event(an, EV_OUT_OF_ROM, pc, ctx_id, part_id, "pc < $8000");
             return;
+        }
+        if (an->bound_n > 0 && cur.ghost_tick < an->bound_n &&
+            cert_state_can_match_goal(&cur, an->n_goal, an->goal)) {
+            if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
+            char buf[128];
+            snprintf(buf, sizeof(buf), "goal reachable mid-step at pc=$%04X ghost_tick=%u (< bound_n=%u)",
+                     pc, cur.ghost_tick, an->bound_n);
+            record_event(an, EV_GOAL_REACHED, pc, ctx_id, part_id, buf);
+            if (an->stop_on_error) { an->aborted = true; return; }
         }
         an->pc_visited[pc - 0x8000u] = true;
         uint8_t opcode = nrom_read(&an->rom, pc);
@@ -1208,6 +1642,7 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
             uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
                                       ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
             if (tgt >= 0x8000u && an->is_je[tgt - 0x8000u]) {
+                if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
                 record_je_site(an, pc, cur.a);
                 if (val_count(cur.a) > 64) {
                     char buf[128];
@@ -1221,6 +1656,58 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
                                      step_emit_cb, &ec, &d);
                 check_diag(an, pc, ctx_id, part_id, &d, &cur);
                 return;
+            }
+            /* Inline non-JumpEngine JSR straight-line when target is not a CFG leader,
+             * outside local-specialization windows, and non-recursive. */
+            uint16_t ret_pc = (uint16_t)(pc + 3u);
+            if (!cur.in_reset && tgt >= 0x8000u && !an->is_leader[tgt - 0x8000u] &&
+                step < 4096 && !pc_in_local_rule(an, pc) && !pc_in_local_rule(an, tgt) &&
+                !ctx_val_has_ret(&local_ctx, ret_pc)) {
+                EmitCtx ec = { an, pc, ctx_id, part_id, OP_JSR, false, true, false, 0 };
+                StepDiag d;
+                abs_step_instr(&cur, &an->rom, pc, step_emit_cb, &ec, &d);
+                check_diag(an, pc, ctx_id, part_id, &d, &cur);
+                if (!ec.has_single) return;
+                ctx_val_push(&local_ctx, ret_pc, -1, an->max_call_depth);
+                local_ctx_dirty = true;
+                pc = ec.single_pc;
+                continue;
+            }
+        }
+
+        /* Inline forward absolute JMP when target is not a CFG leader or local-spec window */
+        if (inf.op == OP_JMP && inf.mode == AM_JMP_ABS && !cur.in_reset && step < 4096) {
+            uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
+                                      ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
+            if (tgt >= 0x8000u && tgt > pc && !an->is_leader[tgt - 0x8000u] &&
+                !pc_in_local_rule(an, pc) && !pc_in_local_rule(an, tgt) &&
+                nrom_read(&an->rom, tgt) != 0x20u) {
+                pc = tgt;
+                continue;
+            }
+        }
+
+        /* Inline concrete singleton RTS when return PC is not a CFG leader, branch, or local-spec */
+        if (inf.op == OP_RTS && !cur.in_reset && step < 4096) {
+            uint8_t sv, lo, hi;
+            if (val_is_const(cur.s, &sv) &&
+                val_is_const(cur.ram[0x0100u | (uint8_t)(sv + 1u)], &lo) &&
+                val_is_const(cur.ram[0x0100u | (uint8_t)(sv + 2u)], &hi)) {
+                uint16_t ret_pc = (uint16_t)((uint16_t)(lo | ((uint16_t)hi << 8)) + 1u);
+                if (ret_pc >= 0x8000u && !an->is_leader[ret_pc - 0x8000u] &&
+                    !pc_in_local_rule(an, pc) && !pc_in_local_rule(an, ret_pc) &&
+                    CPU6502_TABLE[nrom_read(&an->rom, ret_pc)].mode != AM_REL &&
+                    nrom_read(&an->rom, ret_pc) != 0x20u) {
+                    EmitCtx ec = { an, pc, ctx_id, part_id, OP_RTS, false, true, false, 0 };
+                    StepDiag d;
+                    abs_step_instr(&cur, &an->rom, pc, step_emit_cb, &ec, &d);
+                    check_diag(an, pc, ctx_id, part_id, &d, &cur);
+                    if (!ec.has_single) return;
+                    ctx_val_pop(&local_ctx, ret_pc);
+                    local_ctx_dirty = true;
+                    pc = ec.single_pc;
+                    continue;
+                }
             }
         }
 
@@ -1247,12 +1734,8 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
                 uint16_t fall_pc = (uint16_t)(pc + 2u);
                 uint16_t next_pc = can_take ? (uint16_t)(fall_pc + (int8_t)rel) : fall_pc;
                 if (!abs_refine_branch(&cur, &an->rom, inf.op, can_take)) return;
-                if (next_pc >= 0x8000u && !an->is_leader[next_pc - 0x8000u]) {
-                    pc = next_pc;
-                    continue;
-                }
-                route_state(an, next_pc, ctx_id, part_id, &cur, false, false);
-                return;
+                pc = next_pc;
+                continue;
             }
         }
 
@@ -1261,6 +1744,7 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
                       inf.mode == AM_REL);
 
         if (is_cf) {
+            if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
             EmitCtx ec = { an, pc, ctx_id, part_id, inf.op, false, false, false, 0 };
             StepDiag d;
             abs_step_instr(&cur, &an->rom, pc, step_emit_cb, &ec, &d);
@@ -1272,6 +1756,10 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
         EmitCtx ec = { an, pc, ctx_id, part_id, inf.op, false, true, false, 0 };
         StepDiag d;
         abs_step_instr(&cur, &an->rom, pc, step_emit_cb, &ec, &d);
+        if (d.illegal_op || d.out_of_rom || d.side_cond_fail || d.stack_corrupt ||
+            d.unbounded_write || d.unbounded_rts || d.indirect_jmp) {
+            if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
+        }
         check_diag(an, pc, ctx_id, part_id, &d, &cur);
         if (!ec.has_single) return;
 
@@ -1281,22 +1769,54 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
         if (an->part_cfg.live && an->part_cfg.n > 0 && !cur.in_reset && d.ram_written) {
             bool hit_part = false;
             for (int pi = 0; pi < an->part_cfg.n; pi++) {
-                uint16_t pa = an->part_cfg.addrs[pi];
+                if (an->part_cfg.idle_only[pi]) continue;
+                uint16_t pa = an->part_cfg.addrs[pi] & 0x07FFu;
                 if (pa >= d.write_min && pa <= d.write_max) { hit_part = true; break; }
             }
             if (hit_part) {
-                /* If all partition bytes are still singleton/wide (no split needed),
+                /* If all live partition bytes are still singleton/wide (no split needed),
                  * update part_id in-place without forcing a CFG leader! */
+                const PartKey *cur_pk = &an->parts.items[part_id];
                 PartKey npk;
                 memset(&npk, 0, sizeof(npk));
                 bool need_split = false;
                 for (int pi = 0; pi < an->part_cfg.n; pi++) {
-                    Val pv = cur.ram[an->part_cfg.addrs[pi]];
+                    if (an->part_cfg.idle_only[pi]) {
+                        if ((cur_pk->valid_mask & (1u << pi)) &&
+                            part_guard_holds(&an->part_cfg, pi, &cur)) {
+                            npk.vals[pi] = cur_pk->vals[pi];
+                            npk.valid_mask |= (uint32_t)(1u << pi);
+                        }
+                        continue;
+                    }
+                    if (!part_guard_holds(&an->part_cfg, pi, &cur)) continue;
+                    uint16_t raw = an->part_cfg.addrs[pi];
+                    Val pv = cur.ram[raw & 0x07FFu];
                     int cnt = val_count(pv);
                     if (cnt == 0) return;
-                    if (cnt == 1) {
+                    uint8_t mb = (uint8_t)((raw & CERT_SPLIT_MOD_MASK) >> CERT_SPLIT_MOD_SHIFT);
+                    if (mb >= 1u && mb <= 4u) {
+                        uint8_t mask = (uint8_t)((1u << mb) - 1u);
+                        int found_rem = -1;
+                        bool multi = false;
+                        for (int rem = 0; rem < (1 << mb); rem++) {
+                            if (!val_is_bot(val_meet(pv, cert_mod_mask_val(mb, (uint8_t)rem)))) {
+                                if (found_rem >= 0) { multi = true; break; }
+                                found_rem = rem;
+                            }
+                        }
+                        if (multi) { need_split = true; break; }
+                        npk.vals[pi] = (uint8_t)(found_rem & mask);
+                        npk.valid_mask |= (uint32_t)(1u << pi);
+                    } else if (raw & CERT_SPLIT_PRED_BIT) {
+                        bool has0 = val_has(pv, 0);
+                        bool has_nz = !val_is_bot(val_meet(pv, val_range(1, 255)));
+                        if (has0 && has_nz) { need_split = true; break; }
+                        npk.vals[pi] = has0 ? 0u : 1u;
+                        npk.valid_mask |= (uint32_t)(1u << pi);
+                    } else if (cnt == 1) {
                         npk.vals[pi] = val_min(pv);
-                        npk.valid_mask |= (uint16_t)(1u << pi);
+                        npk.valid_mask |= (uint32_t)(1u << pi);
                     } else if (cnt > 32) {
                         npk.vals[pi] = 0;
                     } else {
@@ -1305,6 +1825,7 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
                     }
                 }
                 if (need_split) {
+                    if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
                     route_state(an, next_pc, ctx_id, part_id, &cur, true, false);
                     return;
                 }
@@ -1314,12 +1835,14 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
         /* If next_pc is already a known leader, yield to node table */
         if (next_pc >= 0x8000u && an->is_leader[next_pc - 0x8000u] &&
             !(cur.in_reset && an->idle_found && next_pc == an->idle_pc)) {
+            if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
             route_state(an, next_pc, ctx_id, part_id, &cur, false, false);
             return;
         }
         pc = next_pc;
     }
     /* Step cap reached on huge straight-line block: create leader at pc */
+    if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
     route_state(an, pc, ctx_id, part_id, &cur, false, false);
 }
 
@@ -1371,19 +1894,38 @@ static void run_fixpoint(Analyser *an) {
         st.s = val_const(0xFFu);
         st.p_can0 = (uint8_t)(0xFFu & ~FLAG_U);
         st.p_can1 = (uint8_t)(0xFFu & ~FLAG_B);
+        st.ghost_tick = (an->bound_n > 0) ? GHOST_PRE_START : GHOST_NONE;
         for (int a = 0; a < 2048; a++) st.ram[a] = val_const(raw[a]);
+        if (an->n_rel_diff > 0 || an->n_rel_bud > 0) {
+            CertHeader rtmp; memset(&rtmp, 0, sizeof(rtmp));
+            rtmp.n_rel_diff = an->n_rel_diff;
+            rtmp.n_rel_bud  = an->n_rel_bud;
+            memcpy(rtmp.rel_diff, an->rel_diff, sizeof(rtmp.rel_diff));
+            memcpy(rtmp.rel_bud,  an->rel_bud,  sizeof(rtmp.rel_bud));
+            cert_apply_rel_config(&st, &rtmp);
+        }
         route_state(an, an->idle_pc, 0, 0, &st, true, true);
         an->seed_node_id = 0; /* single concrete seed creates node 0 */
     } else {
         /* Seed Reset at reset_vec */
         AbsState pwr;
         abs_init_power_on(&pwr);
-        NodeKey rk = { an->rom.reset_vec, 0, 0, 0, -1, -1 };
+        pwr.ghost_tick = (an->bound_n > 0) ? GHOST_PRE_START : GHOST_NONE;
+        if (an->n_rel_diff > 0 || an->n_rel_bud > 0) {
+            CertHeader rtmp; memset(&rtmp, 0, sizeof(rtmp));
+            rtmp.n_rel_diff = an->n_rel_diff;
+            rtmp.n_rel_bud  = an->n_rel_bud;
+            memcpy(rtmp.rel_diff, an->rel_diff, sizeof(rtmp.rel_diff));
+            memcpy(rtmp.rel_bud,  an->rel_bud,  sizeof(rtmp.rel_bud));
+            cert_apply_rel_config(&pwr, &rtmp);
+        }
+        NodeKey rk = { an->rom.reset_vec, 0u, 0u, 0u, -1, -1, pwr.ghost_tick, 0u };
         an->reset_node_id = get_or_create_node(an, rk, NULL);
-        *an->nodes[an->reset_node_id].state = pwr;
+        store_set(an->store, an->reset_node_id, &pwr);
         q_body_push(an, an->reset_node_id);
     }
 
+    bool pre_closed = false;
     while (!an->aborted) {
         /* 1. Drain body worklist to full internal fixpoint */
         uint32_t id;
@@ -1394,36 +1936,140 @@ static void run_fixpoint(Analyser *an) {
                 for (uint32_t ni = 0; ni < an->n_nodes; ni++) {
                     if (an->nodes[ni].visit_count > mv) { mv = an->nodes[ni].visit_count; mid = ni; }
                 }
-                fprintf(stderr, "  [progress pops=%llu steps=%llu nodes=%u parts=%u pc=$%04X maxv=%u(@$%04X d=%u) events=%d]\n",
+                fprintf(stderr, "  [progress pops=%llu steps=%llu nodes=%u parts=%u g=%u pc=$%04X maxv=%u(@$%04X d=%u) events=%d]\n",
                         (unsigned long long)an->total_block_pops,
                         (unsigned long long)an->total_instr_steps,
-                        an->n_nodes, an->parts.count, an->nodes[id].key.pc,
+                        an->n_nodes, an->parts.count, an->nodes[id].key.ghost_tick,
+                        an->nodes[id].key.pc,
                         mv, an->nodes[mid].key.pc, an->ctxs.items[an->nodes[mid].key.ctx_id].depth,
                         an->n_events);
             }
         }
         if (an->aborted) break;
 
-        /* 2. Drain idle-loop queue: trigger NMI entry for every updated in-scope idle partition */
+        /* 2. Pop next lowest-priority idle node (or wave of same ghost_tick in Phase 2) */
         bool any_idle = false;
-        while (!an->aborted && q_idle_pop(an, &id)) {
-            Node *nd = &an->nodes[id];
-            if (an->n_scope > 0 && cert_state_exits_scope(nd->state, an->n_scope, an->scope)) {
-                continue; /* certified scope-exit boundary state */
+        if (an->bound_n == 0) {
+            while (!an->aborted && q_idle_pop(an, &id)) {
+                Node *nd = &an->nodes[id];
+                AbsState ist;
+                store_copy(an->store, id, &ist);
+                if (an->n_scope > 0 && cert_state_exits_scope(&ist, an->n_scope, an->scope)) {
+                    continue;
+                }
+                any_idle = true;
+                AbsState nmi_st;
+                StepDiag d;
+                memset(&d, 0, sizeof(d));
+                abs_nmi_entry(&ist, an->idle_pc, &nmi_st, &d);
+                check_diag(an, an->idle_pc, 0, nd->key.part_id, &d, &ist);
+                join_into_node(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi_st, false);
+                break; /* pop one lowest-part_id idle node at a time to converge early states first */
             }
-            any_idle = true;
-            AbsState nmi_st;
-            StepDiag d;
-            memset(&d, 0, sizeof(d));
-            abs_nmi_entry(nd->state, an->idle_pc, &nmi_st, &d);
-            check_diag(an, an->idle_pc, 0, nd->key.part_id, &d, nd->state);
-            join_into_node(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi_st, false);
+        } else if (!pre_closed) {
+            /* Phase 1: converge PRE_START (ghost=0) under start_mode=0 (Start NOT held) */
+            while (!an->aborted && q_idle_pop(an, &id)) {
+                Node *nd = &an->nodes[id];
+                AbsState ist;
+                store_copy(an->store, id, &ist);
+                if (cert_state_can_match_goal(&ist, an->n_goal, an->goal)) {
+                    record_event(an, EV_GOAL_REACHED, an->idle_pc, 0, nd->key.part_id,
+                                 "goal reachable in PRE_START (before Start)");
+                    if (an->stop_on_error) { an->aborted = true; break; }
+                }
+                if (an->n_scope > 0 && cert_state_exits_scope(&ist, an->n_scope, an->scope)) {
+                    continue;
+                }
+                any_idle = true;
+                AbsState nmi_st;
+                StepDiag d;
+                memset(&d, 0, sizeof(d));
+                abs_nmi_entry_ghost(&ist, an->idle_pc, 0u, GHOST_PRE_START, &nmi_st, &d);
+                check_diag(an, an->idle_pc, 0, nd->key.part_id, &d, &ist);
+                join_into_node(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi_st, false);
+                break; /* converge lower part_id (e.g. title screen) completely before later ones */
+            }
+            if (!any_idle && !an->aborted) {
+                /* PRE_START reached fixpoint! Now fire all (start_mode=1 -> ghost=1) edges once. */
+                pre_closed = true;
+                uint32_t pre_count = 0;
+                uint32_t snap_nodes = an->n_nodes;
+                for (uint32_t i = 0; i < snap_nodes && !an->aborted; i++) {
+                    Node *nd = &an->nodes[i];
+                    if (!nd->key.is_idle || nd->key.ghost_tick != GHOST_PRE_START) continue;
+                    AbsState ist;
+                    store_copy(an->store, i, &ist);
+                    if (an->n_scope > 0 && cert_state_exits_scope(&ist, an->n_scope, an->scope)) {
+                        continue;
+                    }
+                    pre_count++;
+                    any_idle = true;
+                    AbsState nmi_st;
+                    StepDiag d;
+                    memset(&d, 0, sizeof(d));
+                    abs_nmi_entry_ghost(&ist, an->idle_pc, 1u, 1u, &nmi_st, &d);
+                    check_diag(an, an->idle_pc, 0, nd->key.part_id, &d, &ist);
+                    join_into_node(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi_st, false);
+                }
+                if (an->verbose) {
+                    fprintf(stderr, "PRE_START closed (idle_parts=%u nodes=%u events=%d); launching Start edges (1..%u)\n",
+                            pre_count, snap_nodes, an->n_events, an->bound_n);
+                }
+            }
+        } else {
+            /* Phase 2: advance ticks 1 -> 2 -> ... -> bound_n one ghost_tick wave at a time */
+            uint16_t cur_g = GHOST_NONE;
+            uint32_t wave_cnt = 0;
+            while (!an->aborted && an->qi_len > 0) {
+                uint32_t peek_id = an->q_idle[0];
+                uint16_t pgh = an->nodes[peek_id].key.ghost_tick;
+                if (cur_g != GHOST_NONE && pgh != cur_g) break;
+                q_idle_pop(an, &id);
+                Node *nd = &an->nodes[id];
+                uint16_t gh = nd->key.ghost_tick;
+                if (gh >= an->bound_n) continue; /* saturated */
+                AbsState ist;
+                store_copy(an->store, id, &ist);
+                if (cert_state_can_match_goal(&ist, an->n_goal, an->goal)) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "goal reachable at ghost_tick=%u (< bound_n=%u)",
+                             gh, an->bound_n);
+                    record_event(an, EV_GOAL_REACHED, an->idle_pc, 0, nd->key.part_id, buf);
+                    if (an->stop_on_error) { an->aborted = true; break; }
+                }
+                if (an->n_scope > 0 && cert_state_exits_scope(&ist, an->n_scope, an->scope)) {
+                    continue;
+                }
+                any_idle = true;
+                cur_g = gh;
+                wave_cnt++;
+                if (gh == GHOST_PRE_START) {
+                    AbsState nmi0;
+                    StepDiag d0;
+                    memset(&d0, 0, sizeof(d0));
+                    abs_nmi_entry_ghost(&ist, an->idle_pc, 0u, GHOST_PRE_START, &nmi0, &d0);
+                    check_diag(an, an->idle_pc, 0, nd->key.part_id, &d0, &ist);
+                    join_into_node(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi0, false);
+                }
+                AbsState nmi_st;
+                StepDiag d;
+                memset(&d, 0, sizeof(d));
+                abs_nmi_entry_ghost(&ist, an->idle_pc, 1u, (uint16_t)(gh + 1u), &nmi_st, &d);
+                check_diag(an, an->idle_pc, 0, nd->key.part_id, &d, &ist);
+                join_into_node(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi_st, false);
+            }
+            if (an->verbose && any_idle && (cur_g % 10u == 0u || cur_g <= 5u || cur_g + 1u == an->bound_n)) {
+                fprintf(stderr, "Ghost tick %u -> %u: wave_idle=%u nodes=%u parts=%u steps=%llu events=%d\n",
+                        cur_g, cur_g + 1u, wave_cnt, an->n_nodes, an->parts.count,
+                        (unsigned long long)an->total_instr_steps, an->n_events);
+            }
         }
         if (!any_idle) break;
         an->outer_iters++;
-        if (an->verbose) {
-            fprintf(stderr, "Outer NMI iter %u: nodes=%u parts=%u ctxs=%u steps=%llu events=%d\n",
-                    an->outer_iters, an->n_nodes, an->parts.count, an->ctxs.count,
+        if (an->verbose && (an->bound_n == 0 || !pre_closed) &&
+            (an->outer_iters <= 40u || (an->outer_iters % 100u) == 0u)) {
+            fprintf(stderr, "Outer NMI iter %u: nodes=%u parts=%u ctxs=%u qi=%u steps=%llu events=%d\n",
+                    an->outer_iters, an->n_nodes, an->parts.count, an->ctxs.count, an->qi_len,
                     (unsigned long long)an->total_instr_steps, an->n_events);
         }
     }
@@ -1433,13 +2079,70 @@ static void parse_part_addrs(const char *arg, PartConfig *cfg) {
     cfg->n = 0;
     const char *p = arg;
     while (*p && cfg->n < MAX_PART_BYTES) {
+        int idx = cfg->n;
+        cfg->idle_only[idx] = false;
+        cfg->n_guards[idx] = 0;
+        /* Optional guard prefix: GADDR=GVAL[&GADDR2=GVAL2]:ADDR[?|@] */
+        const char *colon = strchr(p, ':');
+        const char *comma = strchr(p, ',');
+        if (colon && (!comma || colon < comma)) {
+            const char *gp = p;
+            while (gp < colon && cfg->n_guards[idx] < MAX_PART_GUARDS) {
+                char *e1 = NULL, *e2 = NULL;
+                unsigned long ga = strtoul(gp, &e1, 16);
+                if (e1 == gp || *e1 != '=') break;
+                unsigned long gv = strtoul(e1 + 1, &e2, 16);
+                uint8_t gi = cfg->n_guards[idx]++;
+                cfg->guard_addr[idx][gi] = (uint16_t)(ga & 0x07FFu);
+                cfg->guard_val[idx][gi] = (uint8_t)(gv & 0xFFu);
+                gp = e2;
+                if (*gp == '&') gp++;
+            }
+            p = colon + 1;
+        }
         char *end = NULL;
         unsigned long a = strtoul(p, &end, 16);
         if (end == p) break;
-        cfg->addrs[cfg->n++] = (uint16_t)(a & 0x07FFu);
+        uint16_t raw = (uint16_t)(a & 0x07FFu);
+        while (*end == '?' || *end == '@' || *end == '%') {
+            if (*end == '?') { raw |= CERT_SPLIT_PRED_BIT; end++; }
+            else if (*end == '@') { cfg->idle_only[idx] = true; end++; }
+            else if (*end == '%') {
+                char *me = NULL;
+                unsigned long mv = strtoul(end + 1, &me, 10);
+                uint8_t mb = 0;
+                if (mv == 2) mb = 1;
+                else if (mv == 4) mb = 2;
+                else if (mv == 8) mb = 3;
+                else if (mv == 16) mb = 4;
+                raw |= (uint16_t)((uint16_t)mb << CERT_SPLIT_MOD_SHIFT);
+                end = me;
+            }
+        }
+        cfg->addrs[cfg->n++] = raw;
         p = end;
         if (*p == ',') p++;
     }
+}
+
+static int parse_clauses(const char *arg, CertScopeClause out[CERT_MAX_SCOPE]) {
+    const char *p = arg;
+    int n = 0;
+    while (*p && n < CERT_MAX_SCOPE) {
+        char *end = NULL;
+        unsigned long a = strtoul(p, &end, 16);
+        if (end == p || (*end != '=' && *end != '!')) break;
+        uint8_t is_neq = (*end == '!') ? 1u : 0u;
+        char *end2 = NULL;
+        unsigned long v = strtoul(end + 1, &end2, 16);
+        out[n].addr = (uint16_t)(a & 0x07FFu);
+        out[n].val = (uint8_t)(v & 0xFFu);
+        out[n].is_neq = is_neq;
+        n++;
+        p = end2;
+        if (*p == ',') p++;
+    }
+    return n;
 }
 
 static void parse_addr_mask(const char *arg, bool mask[2048]) {
@@ -1576,16 +2279,22 @@ static int32_t lookup_target_node_ro(const Analyser *an, uint16_t pc, uint32_t c
             else if (c1 && !c0) sloc = (int16_t)(sloc >= 0 ? sloc + 2000 : 201);
         }
     }
+    uint16_t gh = st->ghost_tick;
+    if (is_idle_target && an->bound_n > 0 && gh > GHOST_PRE_START && gh < an->bound_n) {
+        NodeKey pre_k = { pc, 1u, 0u, part_id, -1, -1, GHOST_PRE_START, 0u };
+        int32_t pre_id = find_node(an, pre_k);
+        if (pre_id >= 0 && store_subset_of(an->store, st, (uint32_t)pre_id)) return pre_id;
+    }
     int16_t sx = -1;
     if (!is_idle_target && an->max_spec_x > 0) {
-        BaseKey bk = { .pc = pc, .ctx_id = ctx_id, .part_id = part_id, .spec_local = sloc };
+        BaseKey bk = { pc, gh, ctx_id, part_id, sloc, 0u };
         int32_t sei = find_spec_entry_ro(an, bk);
         uint8_t xc;
         if (sei >= 0 && !an->specs[sei].collapsed && val_is_const(st->x, &xc)) {
             sx = (int16_t)xc;
         }
     }
-    NodeKey k = { pc, is_idle_target ? 1u : 0u, ctx_id, part_id, sx, sloc };
+    NodeKey k = { pc, is_idle_target ? 1u : 0u, ctx_id, part_id, sx, sloc, gh, 0u };
     return find_node(an, k);
 }
 
@@ -1597,7 +2306,7 @@ typedef struct {
     OpKind    op;
     bool      is_je_call;
     bool      is_yield;
-    bool      used_split;
+    uint32_t  split_mask;
     uint16_t  n_targets;
     uint32_t  targets[CERT_MAX_TARGETS];
     bool      err;
@@ -1615,27 +2324,110 @@ static void cert_add_target(CertCollectCtx *cc, uint32_t tid) {
 }
 
 static void cert_split_collect_rec(CertCollectCtx *cc, uint16_t pc, uint32_t ctx_id,
-                                   AbsState *st, int idx, PartKey *pk, bool is_idle_target) {
+                                   AbsState *st, int idx, PartKey *pk,
+                                   const PartKey *base_pk, bool is_idle_target) {
     const Analyser *an = cc->an;
     if (idx == an->part_cfg.n) {
         int32_t pid = find_part_ro(&an->parts, pk);
         if (pid < 0) { cc->err = true; return; }
         int32_t tid = lookup_target_node_ro(an, pc, ctx_id, (uint32_t)pid, st, is_idle_target);
-        if (tid < 0 || !abs_subset(st, an->nodes[tid].state)) { cc->err = true; return; }
+        if (tid < 0 || !store_subset_of(an->store, st, (uint32_t)tid)) { cc->err = true; return; }
         cert_add_target(cc, (uint32_t)tid);
         return;
     }
-    uint16_t addr = an->part_cfg.addrs[idx];
+    if (!is_idle_target && an->part_cfg.idle_only[idx]) {
+        if (base_pk && (base_pk->valid_mask & (1u << idx)) &&
+            part_guard_holds(&an->part_cfg, idx, st)) {
+            pk->vals[idx] = base_pk->vals[idx];
+            pk->valid_mask |= (uint32_t)(1u << idx);
+        } else {
+            pk->vals[idx] = 0;
+            pk->valid_mask &= ~(uint32_t)(1u << idx);
+        }
+        cert_split_collect_rec(cc, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+        return;
+    }
+    if (!part_guard_holds(&an->part_cfg, idx, st)) {
+        pk->vals[idx] = 0;
+        pk->valid_mask &= ~(uint32_t)(1u << idx);
+        cert_split_collect_rec(cc, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+        return;
+    }
+    uint16_t raw = an->part_cfg.addrs[idx];
+    uint16_t addr = raw & 0x07FFu;
+    bool is_pred = (raw & CERT_SPLIT_PRED_BIT) != 0;
+    uint8_t mod_bits = (uint8_t)((raw & CERT_SPLIT_MOD_MASK) >> CERT_SPLIT_MOD_SHIFT);
     Val saved = st->ram[addr];
     int cnt = val_count(saved);
     if (cnt == 0) return;
-    if (cnt > 32) {
-        pk->vals[idx] = 0;
-        pk->valid_mask &= (uint16_t)~(1u << idx);
-        cert_split_collect_rec(cc, pc, ctx_id, st, idx + 1, pk, is_idle_target);
+    if (mod_bits >= 1u && mod_bits <= 4u) {
+        cc->split_mask |= (uint32_t)(1u << idx);
+        pk->valid_mask |= (uint32_t)(1u << idx);
+        int n_rem = 1 << mod_bits;
+        for (int rem = 0; rem < n_rem; rem++) {
+            Val piece = val_meet(saved, cert_mod_mask_val(mod_bits, (uint8_t)rem));
+            if (val_is_bot(piece)) continue;
+            pk->vals[idx] = (uint8_t)rem;
+            st->ram[addr] = piece;
+            Val saved_r[3];
+            bool ref_r[3] = { false, false, false };
+            for (int r = 0; r < 3; r++) {
+                if (st->prov.reg_alias[r] == (int16_t)addr) {
+                    Val *rp = abs_reg_ptr(st, r);
+                    saved_r[r] = *rp;
+                    *rp = val_meet(*rp, val_rotl(st->ram[addr], st->prov.reg_alias_off[r]));
+                    ref_r[r] = true;
+                }
+            }
+            if (!abs_is_bot(st)) {
+                cert_split_collect_rec(cc, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+            }
+            for (int r = 0; r < 3; r++) {
+                if (ref_r[r]) *abs_reg_ptr(st, r) = saved_r[r];
+            }
+        }
+        st->ram[addr] = saved;
         return;
     }
-    pk->valid_mask |= (uint16_t)(1u << idx);
+    if (is_pred) {
+        cc->split_mask |= (uint32_t)(1u << idx);
+        pk->valid_mask |= (uint32_t)(1u << idx);
+        Val parts[2] = {
+            val_meet(saved, val_const(0)),
+            val_meet(saved, val_range(1, 255))
+        };
+        for (int k = 0; k < 2; k++) {
+            if (val_is_bot(parts[k])) continue;
+            pk->vals[idx] = (uint8_t)k;
+            st->ram[addr] = parts[k];
+            Val saved_r[3];
+            bool ref_r[3] = { false, false, false };
+            for (int r = 0; r < 3; r++) {
+                if (st->prov.reg_alias[r] == (int16_t)addr) {
+                    Val *rp = abs_reg_ptr(st, r);
+                    saved_r[r] = *rp;
+                    *rp = val_meet(*rp, val_rotl(st->ram[addr], st->prov.reg_alias_off[r]));
+                    ref_r[r] = true;
+                }
+            }
+            if (!abs_is_bot(st)) {
+                cert_split_collect_rec(cc, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+            }
+            for (int r = 0; r < 3; r++) {
+                if (ref_r[r]) *abs_reg_ptr(st, r) = saved_r[r];
+            }
+        }
+        st->ram[addr] = saved;
+        return;
+    }
+    if (cnt > 32) {
+        pk->vals[idx] = 0;
+        pk->valid_mask &= ~(uint32_t)(1u << idx);
+        cert_split_collect_rec(cc, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
+        return;
+    }
+    cc->split_mask |= (uint32_t)(1u << idx);
+    pk->valid_mask |= (uint32_t)(1u << idx);
     for (int w = 0; w < 4; w++) {
         uint64_t m = saved.w[w];
         while (m) {
@@ -1654,7 +2446,7 @@ static void cert_split_collect_rec(CertCollectCtx *cc, uint16_t pc, uint32_t ctx
                 }
             }
             if (!abs_is_bot(st)) {
-                cert_split_collect_rec(cc, pc, ctx_id, st, idx + 1, pk, is_idle_target);
+                cert_split_collect_rec(cc, pc, ctx_id, st, idx + 1, pk, base_pk, is_idle_target);
             }
             for (int r = 0; r < 3; r++) {
                 if (ref_r[r]) *abs_reg_ptr(st, r) = saved_r[r];
@@ -1669,15 +2461,21 @@ static void cert_route_ro(CertCollectCtx *cc, uint16_t pc, uint32_t ctx_id,
                           bool force_split, bool is_idle_target) {
     const Analyser *an = cc->an;
     if (abs_is_bot(st)) return;
+    if (is_idle_target && an->bound_n > 0 && st->ghost_tick == an->bound_n) {
+        int32_t tid = lookup_target_node_ro(an, pc, 0, 0, st, true);
+        if (tid < 0 || !store_subset_of(an->store, st, (uint32_t)tid)) { cc->err = true; return; }
+        cert_add_target(cc, (uint32_t)tid);
+        return;
+    }
     if (an->part_cfg.n > 0 && (force_split || (an->part_cfg.live && !st->in_reset))) {
-        cc->used_split = true;
         AbsState tmp = *st;
         PartKey pk;
         memset(&pk, 0, sizeof(pk));
-        cert_split_collect_rec(cc, pc, ctx_id, &tmp, 0, &pk, is_idle_target);
+        const PartKey *base_pk = is_idle_target ? NULL : &an->parts.items[cur_part_id];
+        cert_split_collect_rec(cc, pc, ctx_id, &tmp, 0, &pk, base_pk, is_idle_target);
     } else {
         int32_t tid = lookup_target_node_ro(an, pc, ctx_id, cur_part_id, st, is_idle_target);
-        if (tid < 0 || !abs_subset(st, an->nodes[tid].state)) { cc->err = true; return; }
+        if (tid < 0 || !store_subset_of(an->store, st, (uint32_t)tid)) { cc->err = true; return; }
         cert_add_target(cc, (uint32_t)tid);
     }
 }
@@ -1690,16 +2488,14 @@ static void cert_emit_cb(uint16_t next_pc, const AbsState *next_st, void *vctx) 
     if (!cc->is_yield && !cc->is_je_call && cc->op == OP_JMP &&
         next_pc == cc->from_pc && next_st->in_reset && next_st->nmi_en == 2) {
         AbsState idle_st = *next_st;
-        idle_st.in_reset = 0;
-        prov_clear(&idle_st.prov);
+        abs_normalize_idle(&idle_st);
         cert_route_ro(cc, next_pc, 0, cc->part_id, &idle_st, true, true);
         return;
     }
     if (!cc->is_yield && !cc->is_je_call && cc->op == OP_RTI &&
         an->idle_found && next_pc == an->idle_pc) {
         AbsState idle_st = *next_st;
-        idle_st.in_reset = 0;
-        prov_clear(&idle_st.prov);
+        abs_normalize_idle(&idle_st);
         cert_route_ro(cc, next_pc, 0, cc->part_id, &idle_st, true, true);
         return;
     }
@@ -1740,12 +2536,47 @@ static bool write_certificate(const Analyser *an, const char *path) {
         return false;
     }
 
+    store_flush_all(an->store);
+    /* Ensure every node has a packed blob and collect unique referenced RAM chunks */
+    for (uint32_t i = 0; i < an->n_nodes; i++) {
+        store_ensure_id(an->store, i);
+        if (an->store->refs[i].meta_len == 0u) {
+            AbsState bot;
+            abs_init_bot(&bot);
+            store_pack_to_blob(an->store, i, &bot);
+        }
+    }
+    uint32_t total_ct = an->store->ct.count;
+    int32_t  *remap = (int32_t *)malloc((total_ct ? total_ct : 1u) * sizeof(int32_t));
+    uint32_t *used_cids = (uint32_t *)malloc((total_ct ? total_ct : 1u) * sizeof(uint32_t));
+    if (!remap || !used_cids) {
+        free(remap); free(used_cids); fclose(f); return false;
+    }
+    memset(remap, 0xFF, (total_ct ? total_ct : 1u) * sizeof(int32_t));
+    uint32_t n_used_chunks = 0u;
+    for (uint32_t i = 0; i < an->n_nodes; i++) {
+        const BlobRef *r = &an->store->refs[i];
+        for (uint32_t c = 0; c < CERT_RAM_CHUNKS; c++) {
+            uint32_t cid = r->ram_cid[c];
+            if (remap[cid] < 0) {
+                remap[cid] = (int32_t)n_used_chunks;
+                used_cids[n_used_chunks++] = cid;
+            }
+        }
+    }
+
     uint32_t n_idle = 0, n_body = 0;
     for (uint32_t i = 0; i < an->n_nodes; i++) {
         const Node *nd = &an->nodes[i];
         if (nd->key.is_idle) {
-            if (!(an->n_scope > 0 && cert_state_exits_scope(nd->state, an->n_scope, an->scope)))
-                n_idle++;
+            if (an->bound_n > 0) {
+                if (nd->key.ghost_tick >= an->bound_n) continue; /* saturated */
+                if (an->n_scope > 0 && cert_state_exits_scope(store_load(an->store, i), an->n_scope, an->scope)) continue;
+                n_idle += (nd->key.ghost_tick == GHOST_PRE_START) ? 2u : 1u;
+            } else {
+                if (!(an->n_scope > 0 && cert_state_exits_scope(store_load(an->store, i), an->n_scope, an->scope)))
+                    n_idle++;
+            }
         } else {
             n_body++;
         }
@@ -1757,61 +2588,104 @@ static bool write_certificate(const Analyser *an, const char *path) {
     hdr.idle_pc = an->idle_pc;
     hdr.init_kind = an->init_ram_path ? CERT_INIT_IDLE_RAM : CERT_INIT_POWER_ON;
     hdr.n_scope = (uint8_t)an->n_scope;
+    hdr.bound_n = an->bound_n;
+    hdr.n_goal = (uint8_t)an->n_goal;
+    hdr.n_ram_chunks = n_used_chunks;
     hdr.n_nodes = an->n_nodes;
     hdr.init_node_id = an->init_ram_path ? an->seed_node_id : an->reset_node_id;
     hdr.n_idle_edges = n_idle;
     hdr.n_body_edges = n_body;
-
-    if (fwrite(CERT_MAGIC, 1, CERT_MAGIC_LEN, f) != CERT_MAGIC_LEN ||
-        !cert_w_u64(f, hdr.rom_hash) ||
-        !cert_w_u16(f, hdr.idle_pc) ||
-        !cert_w_u8(f, hdr.init_kind) ||
-        !cert_w_u8(f, hdr.n_scope) ||
-        !cert_w_u32(f, hdr.n_nodes) ||
-        !cert_w_u32(f, hdr.init_node_id) ||
-        !cert_w_u32(f, hdr.n_idle_edges) ||
-        !cert_w_u32(f, hdr.n_body_edges)) {
-        fclose(f); return false;
+    for (int s = 0; s < an->n_scope; s++) hdr.scope[s] = an->scope[s];
+    for (int g = 0; g < an->n_goal; g++) hdr.goal[g] = an->goal[g];
+    if (an->n_rel_diff > 0 || an->n_rel_bud > 0) {
+        hdr.reserved |= CERT_HDR_FLAG_REL;
+        hdr.n_rel_diff = an->n_rel_diff;
+        hdr.n_rel_bud  = an->n_rel_bud;
+        for (int r = 0; r < an->n_rel_diff; r++) hdr.rel_diff[r] = an->rel_diff[r];
+        for (int r = 0; r < an->n_rel_bud; r++)  hdr.rel_bud[r]  = an->rel_bud[r];
     }
-    for (int s = 0; s < an->n_scope; s++) {
-        if (!cert_w_u16(f, an->scope[s].addr) ||
-            !cert_w_u8(f, an->scope[s].val) ||
-            !cert_w_u8(f, an->scope[s].is_neq)) {
-            fclose(f); return false;
-        }
+
+    if (!cert_write_header(f, &hdr)) {
+        free(remap); free(used_cids); fclose(f); return false;
     }
     if (hdr.init_kind == CERT_INIT_IDLE_RAM) {
-        if (fwrite(an->seed_ram, 1, 2048, f) != 2048) { fclose(f); return false; }
+        if (fwrite(an->seed_ram, 1, 2048, f) != 2048) {
+            free(remap); free(used_cids); fclose(f); return false;
+        }
     }
 
-    /* 1. Write all nodes */
+    /* 0. Write deduplicated 64-byte RAM chunk table */
+    for (uint32_t k = 0; k < n_used_chunks; k++) {
+        const RamChunkRef *cr = &an->store->ct.items[used_cids[k]];
+        if (!cert_w_u16(f, cr->len) ||
+            fwrite(an->store->ct.pages[cr->page] + cr->off, 1, cr->len, f) != cr->len) {
+            free(remap); free(used_cids); fclose(f); return false;
+        }
+    }
+
+    /* 1. Write all nodes (32 chunk IDs + packed metadata blob) */
     for (uint32_t i = 0; i < an->n_nodes; i++) {
         const Node *nd = &an->nodes[i];
+        const BlobRef *r = &an->store->refs[i];
         uint8_t is_idle = (uint8_t)nd->key.is_idle;
         if (!cert_w_u16(f, nd->key.pc) ||
             !cert_w_u8(f, is_idle) ||
-            !cert_w_u8(f, 0) ||
-            !cert_write_state(f, nd->state)) {
-            fclose(f); return false;
+            !cert_w_u8(f, 0)) {
+            free(remap); free(used_cids); fclose(f); return false;
+        }
+        for (uint32_t c = 0; c < CERT_RAM_CHUNKS; c++) {
+            if (!cert_w_u32(f, (uint32_t)remap[r->ram_cid[c]])) {
+                free(remap); free(used_cids); fclose(f); return false;
+            }
+        }
+        if (!cert_w_u16(f, r->meta_len) ||
+            fwrite(an->store->meta_pages[r->meta_page] + r->meta_off, 1, r->meta_len, f) != r->meta_len) {
+            free(remap); free(used_cids); fclose(f); return false;
         }
     }
+    free(remap);
+    free(used_cids);
 
-    /* 2. Write idle-loop NMI entry edges (for in-scope idle nodes) */
+    /* 2. Write idle-loop NMI entry edges (for in-scope non-saturated idle nodes) */
     for (uint32_t i = 0; i < an->n_nodes; i++) {
         const Node *nd = &an->nodes[i];
         if (!nd->key.is_idle) continue;
-        if (an->n_scope > 0 && cert_state_exits_scope(nd->state, an->n_scope, an->scope)) continue;
-        AbsState nmi_st;
-        StepDiag d;
-        memset(&d, 0, sizeof(d));
-        abs_nmi_entry(nd->state, an->idle_pc, &nmi_st, &d);
-        int32_t tid = lookup_target_node_ro(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi_st, false);
-        if (tid < 0) {
-            fprintf(stderr, "Cert error: missing NMI target for idle node %u\n", i);
-            fclose(f); return false;
+        if (an->bound_n > 0 && nd->key.ghost_tick >= an->bound_n) continue;
+        AbsState ist;
+        store_copy(an->store, i, &ist);
+        if (an->n_scope > 0 && cert_state_exits_scope(&ist, an->n_scope, an->scope)) continue;
+
+        uint8_t modes[2];
+        uint16_t next_gs[2];
+        int n_e = 0;
+        if (an->bound_n == 0) {
+            modes[0] = 1u; next_gs[0] = GHOST_NONE; n_e = 1;
+        } else if (nd->key.ghost_tick == GHOST_PRE_START) {
+            modes[0] = 0u; next_gs[0] = GHOST_PRE_START;
+            modes[1] = 1u; next_gs[1] = 1u;
+            n_e = 2;
+        } else {
+            modes[0] = 1u; next_gs[0] = (uint16_t)(nd->key.ghost_tick + 1u);
+            n_e = 1;
         }
-        if (!cert_w_u32(f, i) || !cert_w_u32(f, (uint32_t)tid)) {
-            fclose(f); return false;
+        for (int ei = 0; ei < n_e; ei++) {
+            AbsState nmi_st;
+            StepDiag d;
+            memset(&d, 0, sizeof(d));
+            if (an->bound_n == 0)
+                abs_nmi_entry(&ist, an->idle_pc, &nmi_st, &d);
+            else
+                abs_nmi_entry_ghost(&ist, an->idle_pc, modes[ei], next_gs[ei], &nmi_st, &d);
+            int32_t tid = lookup_target_node_ro(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi_st, false);
+            if (tid < 0 || !store_subset_of(an->store, &nmi_st, (uint32_t)tid)) {
+                fprintf(stderr, "Cert error: missing/uncovered NMI target for idle node %u (mode=%u next_g=%u)\n",
+                        i, modes[ei], next_gs[ei]);
+                fclose(f); return false;
+            }
+            if (!cert_w_u32(f, i) || !cert_w_u8(f, modes[ei]) || !cert_w_u8(f, 0u) ||
+                !cert_w_u16(f, next_gs[ei]) || !cert_w_u32(f, (uint32_t)tid)) {
+                fclose(f); return false;
+            }
         }
     }
 
@@ -1822,8 +2696,10 @@ static bool write_certificate(const Analyser *an, const char *path) {
 
         uint16_t pc = nd->key.pc;
         uint32_t ctx_id = nd->key.ctx_id;
+        CallCtx local_ctx = an->ctxs.items[ctx_id];
         uint32_t part_id = nd->key.part_id;
-        AbsState cur = *nd->state;
+        AbsState cur;
+        store_copy(an->store, i, &cur);
         uint16_t straight_steps = 0;
         uint8_t term_kind = CERT_TERM_YIELD;
         CertCollectCtx cc;
@@ -1832,7 +2708,7 @@ static bool write_certificate(const Analyser *an, const char *path) {
         cc.ctx_id = ctx_id;
 
         bool emitted = false;
-        for (int step = 0; step < 16384; step++) {
+        for (int step = 0; step < 32768; step++) {
             uint8_t opcode = nrom_read(&an->rom, pc);
             InstrInfo inf = CPU6502_TABLE[opcode];
 
@@ -1840,7 +2716,10 @@ static bool write_certificate(const Analyser *an, const char *path) {
                 uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
                                           ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
                 if (tgt >= 0x8000u && an->is_je[tgt - 0x8000u]) {
+                    int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+                    if (cid < 0) { cc.err = true; emitted = true; break; }
                     term_kind = CERT_TERM_JUMP_ENGINE;
+                    cc.ctx_id = (uint32_t)cid;
                     cc.from_pc = pc; cc.part_id = part_id; cc.op = OP_JSR;
                     cc.is_je_call = true; cc.is_yield = false;
                     StepDiag d;
@@ -1848,6 +2727,111 @@ static bool write_certificate(const Analyser *an, const char *path) {
                                          cert_emit_cb, &cc, &d);
                     emitted = true;
                     break;
+                }
+                uint16_t ret_pc = (uint16_t)(pc + 3u);
+                if (!cur.in_reset && tgt >= 0x8000u && step < 4096 &&
+                    !pc_in_local_rule(an, pc) && !pc_in_local_rule(an, tgt) &&
+                    !ctx_val_has_ret(&local_ctx, ret_pc)) {
+                    /* If a covering target node exists, emit JSR; else inline straight-line */
+                    if (an->is_leader[tgt - 0x8000u]) {
+                        int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+                        if (cid >= 0) {
+                            AbsState pcur = cur;
+                            CertCollectCtx probe;
+                            memset(&probe, 0, sizeof(probe));
+                            probe.an = an; probe.ctx_id = (uint32_t)cid;
+                            probe.from_pc = pc; probe.part_id = part_id;
+                            probe.op = OP_JSR; probe.is_je_call = false; probe.is_yield = false;
+                            StepDiag pd;
+                            abs_step_instr(&pcur, &an->rom, pc, cert_emit_cb, &probe, &pd);
+                            if (!probe.err && probe.n_targets > 0) {
+                                term_kind = CERT_TERM_INSTR;
+                                cc = probe;
+                                emitted = true;
+                                break;
+                            }
+                        }
+                    }
+                    CertSLCtx sc = { false, 0 };
+                    StepDiag d;
+                    abs_step_instr(&cur, &an->rom, pc, cert_sl_cb, &sc, &d);
+                    straight_steps++;
+                    if (!sc.has_single) { term_kind = CERT_TERM_YIELD; emitted = true; break; }
+                    ctx_val_push(&local_ctx, ret_pc, -1, an->max_call_depth);
+                    pc = sc.single_pc;
+                    continue;
+                }
+            }
+
+            if (inf.op == OP_JMP && inf.mode == AM_JMP_ABS && !cur.in_reset && step < 4096) {
+                uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
+                                          ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
+                if (tgt >= 0x8000u && tgt > pc &&
+                    !pc_in_local_rule(an, pc) && !pc_in_local_rule(an, tgt) &&
+                    nrom_read(&an->rom, tgt) != 0x20u) {
+                    if (an->is_leader[tgt - 0x8000u]) {
+                        int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+                        if (cid >= 0) {
+                            AbsState pcur = cur;
+                            CertCollectCtx probe;
+                            memset(&probe, 0, sizeof(probe));
+                            probe.an = an; probe.ctx_id = (uint32_t)cid;
+                            probe.from_pc = pc; probe.part_id = part_id;
+                            probe.op = OP_JMP; probe.is_je_call = false; probe.is_yield = false;
+                            StepDiag pd;
+                            abs_step_instr(&pcur, &an->rom, pc, cert_emit_cb, &probe, &pd);
+                            if (!probe.err && probe.n_targets > 0) {
+                                term_kind = CERT_TERM_INSTR;
+                                cc = probe;
+                                emitted = true;
+                                break;
+                            }
+                        }
+                    }
+                    straight_steps++;
+                    pc = tgt;
+                    continue;
+                }
+            }
+
+            if (inf.op == OP_RTS && !cur.in_reset && step < 4096) {
+                uint8_t sv, lo, hi;
+                if (val_is_const(cur.s, &sv) &&
+                    val_is_const(cur.ram[0x0100u | (uint8_t)(sv + 1u)], &lo) &&
+                    val_is_const(cur.ram[0x0100u | (uint8_t)(sv + 2u)], &hi)) {
+                    uint16_t ret_pc = (uint16_t)((uint16_t)(lo | ((uint16_t)hi << 8)) + 1u);
+                    if (ret_pc >= 0x8000u &&
+                        !pc_in_local_rule(an, pc) && !pc_in_local_rule(an, ret_pc) &&
+                        CPU6502_TABLE[nrom_read(&an->rom, ret_pc)].mode != AM_REL &&
+                        nrom_read(&an->rom, ret_pc) != 0x20u) {
+                        if (an->is_leader[ret_pc - 0x8000u]) {
+                            int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+                            if (cid >= 0) {
+                                AbsState pcur = cur;
+                                CertCollectCtx probe;
+                                memset(&probe, 0, sizeof(probe));
+                                probe.an = an; probe.ctx_id = (uint32_t)cid;
+                                probe.from_pc = pc; probe.part_id = part_id;
+                                probe.op = OP_RTS; probe.is_je_call = false; probe.is_yield = false;
+                                StepDiag pd;
+                                abs_step_instr(&pcur, &an->rom, pc, cert_emit_cb, &probe, &pd);
+                                if (!probe.err && probe.n_targets > 0) {
+                                    term_kind = CERT_TERM_INSTR;
+                                    cc = probe;
+                                    emitted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        CertSLCtx sc = { false, 0 };
+                        StepDiag d;
+                        abs_step_instr(&cur, &an->rom, pc, cert_sl_cb, &sc, &d);
+                        straight_steps++;
+                        if (!sc.has_single) { term_kind = CERT_TERM_YIELD; emitted = true; break; }
+                        ctx_val_pop(&local_ctx, ret_pc);
+                        pc = sc.single_pc;
+                        continue;
+                    }
                 }
             }
 
@@ -1876,20 +2860,6 @@ static bool write_certificate(const Analyser *an, const char *path) {
                         emitted = true;
                         break;
                     }
-                    if (next_pc >= 0x8000u && an->is_leader[next_pc - 0x8000u] &&
-                        !(cur.in_reset && an->idle_found && next_pc == an->idle_pc)) {
-                        CertCollectCtx probe;
-                        memset(&probe, 0, sizeof(probe));
-                        probe.an = an; probe.ctx_id = ctx_id; probe.part_id = part_id;
-                        probe.from_pc = next_pc; probe.is_yield = true;
-                        cert_route_ro(&probe, next_pc, ctx_id, part_id, &cur, false, false);
-                        if (!probe.err && probe.n_targets > 0) {
-                            term_kind = CERT_TERM_YIELD;
-                            cc = probe;
-                            emitted = true;
-                            break;
-                        }
-                    }
                     pc = next_pc;
                     continue;
                 }
@@ -1899,7 +2869,13 @@ static bool write_certificate(const Analyser *an, const char *path) {
                           inf.op == OP_RTS || inf.op == OP_RTI || inf.op == OP_BRK ||
                           inf.mode == AM_REL);
             if (is_cf) {
+                int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+                if (cid < 0) {
+                    if (inf.op == OP_RTI || (inf.op == OP_JMP && cur.in_reset != 0)) cid = 0;
+                    else { cc.err = true; emitted = true; break; }
+                }
                 term_kind = CERT_TERM_INSTR;
+                cc.ctx_id = (uint32_t)cid;
                 cc.from_pc = pc; cc.part_id = part_id; cc.op = inf.op;
                 cc.is_je_call = false; cc.is_yield = false;
                 StepDiag d;
@@ -1921,20 +2897,52 @@ static bool write_certificate(const Analyser *an, const char *path) {
             if (an->part_cfg.live && an->part_cfg.n > 0 && !cur.in_reset && d.ram_written) {
                 bool hit_part = false;
                 for (int pi = 0; pi < an->part_cfg.n; pi++) {
-                    uint16_t pa = an->part_cfg.addrs[pi];
+                    if (an->part_cfg.idle_only[pi]) continue;
+                    uint16_t pa = an->part_cfg.addrs[pi] & 0x07FFu;
                     if (pa >= d.write_min && pa <= d.write_max) { hit_part = true; break; }
                 }
                 if (hit_part) {
+                    const PartKey *cur_pk = &an->parts.items[part_id];
                     PartKey npk;
                     memset(&npk, 0, sizeof(npk));
                     bool need_split = false;
                     for (int pi = 0; pi < an->part_cfg.n; pi++) {
-                        Val pv = cur.ram[an->part_cfg.addrs[pi]];
+                        if (an->part_cfg.idle_only[pi]) {
+                            if ((cur_pk->valid_mask & (1u << pi)) &&
+                                part_guard_holds(&an->part_cfg, pi, &cur)) {
+                                npk.vals[pi] = cur_pk->vals[pi];
+                                npk.valid_mask |= (uint32_t)(1u << pi);
+                            }
+                            continue;
+                        }
+                        if (!part_guard_holds(&an->part_cfg, pi, &cur)) continue;
+                        uint16_t raw = an->part_cfg.addrs[pi];
+                        Val pv = cur.ram[raw & 0x07FFu];
                         int cnt = val_count(pv);
                         if (cnt == 0) { emitted = true; break; }
-                        if (cnt == 1) {
+                        uint8_t mb = (uint8_t)((raw & CERT_SPLIT_MOD_MASK) >> CERT_SPLIT_MOD_SHIFT);
+                        if (mb >= 1u && mb <= 4u) {
+                            uint8_t mask = (uint8_t)((1u << mb) - 1u);
+                            int found_rem = -1;
+                            bool multi = false;
+                            for (int rem = 0; rem < (1 << mb); rem++) {
+                                if (!val_is_bot(val_meet(pv, cert_mod_mask_val(mb, (uint8_t)rem)))) {
+                                    if (found_rem >= 0) { multi = true; break; }
+                                    found_rem = rem;
+                                }
+                            }
+                            if (multi) { need_split = true; break; }
+                            npk.vals[pi] = (uint8_t)(found_rem & mask);
+                            npk.valid_mask |= (uint32_t)(1u << pi);
+                        } else if (raw & CERT_SPLIT_PRED_BIT) {
+                            bool has0 = val_has(pv, 0);
+                            bool has_nz = !val_is_bot(val_meet(pv, val_range(1, 255)));
+                            if (has0 && has_nz) { need_split = true; break; }
+                            npk.vals[pi] = has0 ? 0u : 1u;
+                            npk.valid_mask |= (uint32_t)(1u << pi);
+                        } else if (cnt == 1) {
                             npk.vals[pi] = val_min(pv);
-                            npk.valid_mask |= (uint16_t)(1u << pi);
+                            npk.valid_mask |= (uint32_t)(1u << pi);
                         } else if (cnt > 32) {
                             npk.vals[pi] = 0;
                         } else {
@@ -1944,9 +2952,12 @@ static bool write_certificate(const Analyser *an, const char *path) {
                     }
                     if (emitted) break;
                     if (need_split) {
+                        int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+                        if (cid < 0) { cc.err = true; emitted = true; break; }
                         term_kind = CERT_TERM_YIELD;
+                        cc.ctx_id = (uint32_t)cid;
                         cc.from_pc = next_pc; cc.part_id = part_id; cc.is_yield = true;
-                        cert_route_ro(&cc, next_pc, ctx_id, part_id, &cur, true, false);
+                        cert_route_ro(&cc, next_pc, (uint32_t)cid, part_id, &cur, true, false);
                         emitted = true;
                         break;
                     }
@@ -1956,31 +2967,43 @@ static bool write_certificate(const Analyser *an, const char *path) {
             }
             if (next_pc >= 0x8000u && an->is_leader[next_pc - 0x8000u] &&
                 !(cur.in_reset && an->idle_found && next_pc == an->idle_pc)) {
-                CertCollectCtx probe;
-                memset(&probe, 0, sizeof(probe));
-                probe.an = an; probe.ctx_id = ctx_id; probe.part_id = part_id;
-                probe.from_pc = next_pc; probe.is_yield = true;
-                cert_route_ro(&probe, next_pc, ctx_id, part_id, &cur, false, false);
-                if (!probe.err && probe.n_targets > 0) {
-                    term_kind = CERT_TERM_YIELD;
-                    cc = probe;
-                    emitted = true;
-                    break;
+                int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+                if (cid >= 0) {
+                    CertCollectCtx probe;
+                    memset(&probe, 0, sizeof(probe));
+                    probe.an = an; probe.ctx_id = (uint32_t)cid; probe.part_id = part_id;
+                    probe.from_pc = next_pc; probe.is_yield = true;
+                    cert_route_ro(&probe, next_pc, (uint32_t)cid, part_id, &cur, false, false);
+                    if (!probe.err && probe.n_targets > 0) {
+                        term_kind = CERT_TERM_YIELD;
+                        cc = probe;
+                        emitted = true;
+                        break;
+                    }
                 }
             }
             pc = next_pc;
         }
         if (!emitted) {
-            term_kind = CERT_TERM_YIELD;
-            cc.from_pc = pc; cc.part_id = part_id; cc.is_yield = true;
-            cert_route_ro(&cc, pc, ctx_id, part_id, &cur, false, false);
+            int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+            if (cid < 0) { cc.err = true; }
+            else {
+                term_kind = CERT_TERM_YIELD;
+                cc.ctx_id = (uint32_t)cid;
+                cc.from_pc = pc; cc.part_id = part_id; cc.is_yield = true;
+                cert_route_ro(&cc, pc, (uint32_t)cid, part_id, &cur, false, false);
+            }
         }
         if (cc.err) {
             fprintf(stderr, "Cert error: failed to collect targets for body node %u (pc=$%04X)\n",
                     i, nd->key.pc);
             fclose(f); return false;
         }
-        uint8_t n_splits = cc.used_split ? (uint8_t)an->part_cfg.n : 0u;
+        uint8_t n_splits = 0u;
+        uint16_t split_list[MAX_PART_BYTES];
+        for (int k = 0; k < an->part_cfg.n; k++) {
+            if (cc.split_mask & (1u << k)) split_list[n_splits++] = an->part_cfg.addrs[k];
+        }
         if (!cert_w_u32(f, i) ||
             !cert_w_u16(f, straight_steps) ||
             !cert_w_u8(f, term_kind) ||
@@ -1988,7 +3011,7 @@ static bool write_certificate(const Analyser *an, const char *path) {
             fclose(f); return false;
         }
         for (uint8_t k = 0; k < n_splits; k++) {
-            if (!cert_w_u16(f, an->part_cfg.addrs[k])) { fclose(f); return false; }
+            if (!cert_w_u16(f, split_list[k])) { fclose(f); return false; }
         }
         if (!cert_w_u16(f, cc.n_targets)) { fclose(f); return false; }
         for (uint16_t k = 0; k < cc.n_targets; k++) {
@@ -2035,7 +3058,7 @@ static void run_queries(const Analyser *an) {
         abs_init_bot(&joined);
         for (uint32_t i = 0; i < an->n_nodes; i++) {
             if (an->nodes[i].key.is_idle) {
-                abs_join(&joined, an->nodes[i].state);
+                abs_join(&joined, store_load(an->store, i));
             }
         }
         printf("=== Joined Invariant I RAM Dump ===\n");
@@ -2062,7 +3085,8 @@ static void run_queries(const Analyser *an) {
         const Node *nd = &an->nodes[i];
         if (nd->key.is_idle) continue;
         uint16_t pc = nd->key.pc;
-        AbsState cur = *nd->state;
+        AbsState cur;
+        store_copy(an->store, i, &cur);
         for (int step = 0; step < 16384; step++) {
             if (pc < 0x8000u) break;
             uint8_t opcode = nrom_read(&an->rom, pc);
@@ -2092,15 +3116,32 @@ static void run_queries(const Analyser *an) {
                     uint16_t fall_pc = (uint16_t)(pc + 2u);
                     uint16_t next_pc = can_take ? (uint16_t)(fall_pc + (int8_t)rel) : fall_pc;
                     if (!abs_refine_branch(&cur, &an->rom, inf.op, can_take)) break;
-                    if (next_pc >= 0x8000u && !an->is_leader[next_pc - 0x8000u]) {
-                        pc = next_pc;
-                        continue;
-                    }
+                    pc = next_pc;
+                    continue;
                 }
                 break;
             }
-            bool is_cf = (inf.op == OP_ILL || inf.op == OP_JMP || inf.op == OP_JSR ||
-                          inf.op == OP_RTS || inf.op == OP_RTI || inf.op == OP_BRK);
+            bool is_cf = (inf.op == OP_ILL || inf.op == OP_RTI || inf.op == OP_BRK ||
+                          (inf.op == OP_JMP && inf.mode != AM_JMP_ABS));
+            if (inf.op == OP_JMP && inf.mode == AM_JMP_ABS) {
+                uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
+                                          ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
+                if (tgt <= pc || tgt < 0x8000u || an->is_leader[tgt - 0x8000u]) is_cf = true;
+            } else if (inf.op == OP_JSR) {
+                uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
+                                          ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
+                if (tgt < 0x8000u || an->is_leader[tgt - 0x8000u] || step >= 4096) is_cf = true;
+            } else if (inf.op == OP_RTS) {
+                uint8_t sv, lo, hi;
+                if (step >= 4096 || !val_is_const(cur.s, &sv) ||
+                    !val_is_const(cur.ram[0x0100u | (uint8_t)(sv + 1u)], &lo) ||
+                    !val_is_const(cur.ram[0x0100u | (uint8_t)(sv + 2u)], &hi)) {
+                    is_cf = true;
+                } else {
+                    uint16_t r = (uint16_t)((uint16_t)(lo | ((uint16_t)hi << 8)) + 1u);
+                    if (r < 0x8000u || an->is_leader[r - 0x8000u]) is_cf = true;
+                }
+            }
             AbsState before = cur;
             CertSLCtx sc = { false, 0 };
             StepDiag d;
@@ -2223,7 +3264,7 @@ static void print_summary(const Analyser *an, double elapsed_s) {
     int idle_parts = 0;
     for (uint32_t i = 0; i < an->n_nodes; i++) {
         if (an->nodes[i].key.is_idle) {
-            abs_join(&joined, an->nodes[i].state);
+            abs_join(&joined, store_load(an->store, i));
             idle_parts++;
         }
     }
@@ -2251,6 +3292,18 @@ static void print_summary(const Analyser *an, double elapsed_s) {
     printf("fixpoint: outer_iters=%u nodes=%u ctxs=%u parts=%u idle_parts=%d block_pops=%llu instr_steps=%llu\n",
            an->outer_iters, an->n_nodes, an->ctxs.count, an->parts.count, idle_parts,
            (unsigned long long)an->total_block_pops, (unsigned long long)an->total_instr_steps);
+    if (an->bound_n > 0) {
+        int pre_idle = 0, active_idle = 0, sat_idle = 0;
+        for (uint32_t i = 0; i < an->n_nodes; i++) {
+            if (!an->nodes[i].key.is_idle) continue;
+            uint16_t g = an->nodes[i].key.ghost_tick;
+            if (g == GHOST_PRE_START) pre_idle++;
+            else if (g == an->bound_n) sat_idle++;
+            else active_idle++;
+        }
+        printf("bound: N=%u pre_idle=%d active_idle=%d sat_idle=%d goal_clauses=%d\n",
+               an->bound_n, pre_idle, active_idle, sat_idle, an->n_goal);
+    }
     printf("code: visited_pcs=%d oracle_read_pcs=%d jump_engine_sites=%d\n",
            visited_pcs, oracle_pcs, an->n_je_sites);
     printf("ram_bounds (joined I): const=%d bounded_2_255=%d unconstrained_256=%d bot=%d (total_bounded=%d/2048)\n",
@@ -2339,25 +3392,58 @@ int main(int argc, char **argv) {
                 an->inspect_ram[an->n_inspect_ram++] = (uint16_t)(a & 0x07FFu);
                 p = end; if (*p == ',') p++;
             }
+        } else if (strcmp(argv[i], "--rel-diff") == 0 && i + 1 < argc) {
+            /* Format: A-B[,A-B...] in hex (tracks (ram[A] - ram[B]) mod 256) */
+            const char *p = argv[++i];
+            while (*p && an->n_rel_diff < MAX_REL_DIFF) {
+                char *e1 = NULL, *e2 = NULL;
+                unsigned long a = strtoul(p, &e1, 16);
+                if (e1 == p || *e1 != '-') break;
+                unsigned long b = strtoul(e1 + 1, &e2, 16);
+                if (e2 == e1 + 1) break;
+                an->rel_diff[an->n_rel_diff].addr_a = (uint16_t)(a & 0x07FFu);
+                an->rel_diff[an->n_rel_diff].addr_b = (uint16_t)(b & 0x07FFu);
+                an->n_rel_diff++;
+                p = e2;
+                if (*p == ',') p++;
+            }
+        } else if (strcmp(argv[i], "--rel-budget") == 0 && i + 1 < argc) {
+            /* Format: CTR:LO-HI:W1[/W2][,...] in hex (tracks ram[CTR] + count([LO..HI] in {W1,W2})) */
+            const char *p = argv[++i];
+            while (*p && an->n_rel_bud < MAX_REL_BUDGET) {
+                char *e1 = NULL, *e2 = NULL, *e3 = NULL, *e4 = NULL;
+                unsigned long ctr = strtoul(p, &e1, 16);
+                if (e1 == p || *e1 != ':') break;
+                unsigned long lo = strtoul(e1 + 1, &e2, 16);
+                if (e2 == e1 + 1 || *e2 != '-') break;
+                unsigned long hi = strtoul(e2 + 1, &e3, 16);
+                if (e3 == e2 + 1 || *e3 != ':') break;
+                unsigned long w1 = strtoul(e3 + 1, &e4, 16);
+                if (e4 == e3 + 1) break;
+                unsigned long w2 = w1;
+                p = e4;
+                if (*p == '/') {
+                    char *e5 = NULL;
+                    w2 = strtoul(p + 1, &e5, 16);
+                    if (e5 == p + 1) break;
+                    p = e5;
+                }
+                an->rel_bud[an->n_rel_bud].ctr_addr = (uint16_t)(ctr & 0x07FFu);
+                an->rel_bud[an->n_rel_bud].reg_lo   = (uint16_t)(lo & 0x07FFu);
+                an->rel_bud[an->n_rel_bud].reg_hi   = (uint16_t)(hi & 0x07FFu);
+                an->rel_bud[an->n_rel_bud].watch1   = (uint8_t)(w1 & 0xFFu);
+                an->rel_bud[an->n_rel_bud].watch2   = (uint8_t)(w2 & 0xFFu);
+                an->n_rel_bud++;
+                if (*p == ',') p++;
+            }
         } else if (strcmp(argv[i], "--write-cert") == 0 && i + 1 < argc) {
             an->cert_out_path = argv[++i];
         } else if (strcmp(argv[i], "--scope") == 0 && i + 1 < argc) {
-            const char *p = argv[++i];
-            an->n_scope = 0;
-            while (*p && an->n_scope < CERT_MAX_SCOPE) {
-                char *end = NULL;
-                unsigned long a = strtoul(p, &end, 16);
-                if (end == p || (*end != '=' && *end != '!')) break;
-                uint8_t is_neq = (*end == '!') ? 1u : 0u;
-                char *end2 = NULL;
-                unsigned long v = strtoul(end + 1, &end2, 16);
-                an->scope[an->n_scope].addr = (uint16_t)(a & 0x07FFu);
-                an->scope[an->n_scope].val = (uint8_t)(v & 0xFFu);
-                an->scope[an->n_scope].is_neq = is_neq;
-                an->n_scope++;
-                p = end2;
-                if (*p == ',') p++;
-            }
+            an->n_scope = parse_clauses(argv[++i], an->scope);
+        } else if (strcmp(argv[i], "--bound") == 0 && i + 1 < argc) {
+            an->bound_n = (uint16_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--goal") == 0 && i + 1 < argc) {
+            an->n_goal = parse_clauses(argv[++i], an->goal);
         } else if (strcmp(argv[i], "--query-writes") == 0 && i + 1 < argc) {
             parse_addr_mask(argv[++i], an->query_writes_mask);
             an->has_query_writes = true;
@@ -2384,6 +3470,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--verbose") == 0) {
             an->verbose = true;
         }
+    }
+
+    if (an->bound_n > 0 && an->n_goal == 0) {
+        fprintf(stderr, "Error: --bound N requires --goal ADDR=VAL[,...]\n");
+        free(an);
+        return 2;
     }
 
     char err[256];
