@@ -37,7 +37,7 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from Rattle.cpu.types use Cpu, Lines, Pins
 from Rattle.cpu.specs.Ops use FLAG_B, FLAG_I, FLAG_U, branch_cond, flag_bit, norm_p, with_flag
 from Rattle.cpu.specs.Instructions use
-    Instr, MBrk, MImp, MPull, MRel, MRti, OBrk, OCli, OPlp, OSei, Regs,
+    Instr, MBrk, MImp, MPull, MRel, MRti, Mode, OBrk, OCli, OPlp, OSei, Regs,
     branch_page_crossed, branch_tag, branch_target, decode_official, hi8, lo8,
     mode_tag, op_tag, push_s, stack_addr, u16_of, wrap16_add
 from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_irq, trace_nmi, trace_reset
@@ -1509,9 +1509,32 @@ live_run_exec_core (cy ∷ y ∷ rest) st j n rd dflt hph hnm hsok hcnt hend hno
       ] hg in
     go (live_step_granted st.core cy.lines) refl
 
+cycles_instr_bus_ge_2 : (r : Regs) (instr : Instr) (rd : ℕ → ℕ)
+    → (cycles_instr_bus r instr rd ≡ 0 → ⊥) × (cycles_instr_bus r instr rd ≡ 1 → ⊥)
+cycles_instr_bus_ge_2 r instr rd =
+    let f0 : ℕ → Bool = λ k. elim k [ | zero ↦ true | _ ↦ false ] in
+    let f1 : ℕ → Bool = λ k. elim k [ | suc zero ↦ true | _ ↦ false ] in
+    let g_mode : (m : Mode) → instr.mode ≡ m
+        → (cycles_instr_bus r instr rd ≡ 0 → ⊥) × (cycles_instr_bus r instr rd ≡ 1 → ⊥) =
+      λ m hm.
+        let heq : cycles_instr_bus r instr rd ≡ cycles_instr_bus r (record instr { mode = m }) rd =
+          ap (λ mv. cycles_instr_bus r (record instr { mode = mv }) rd) hm in
+        elim m as (λ mv. cycles_instr_bus r instr rd ≡ cycles_instr_bus r (record instr { mode = mv }) rd
+            → (cycles_instr_bus r instr rd ≡ 0 → ⊥) × (cycles_instr_bus r instr rd ≡ 1 → ⊥)) [
+          | MRel ↦ λ h.
+              (λ hz. grind_qf only (ap f0 (sym h ∙ hz)),
+               λ h1. grind_qf only (ap f1 (sym h ∙ h1)))
+          | _ ↦ λ h.
+              (λ hz. grind_qf only (ap f0 (sym h ∙ hz)),
+               λ h1. grind_qf only (ap f1 (sym h ∙ h1)))
+        ] heq in
+    g_mode instr.mode refl
+
 -- All 18 non-branch, non-BRK official addressing modes (142 official opcodes).
--- Requires `no_fetch_in_tail_oracle n 0 (fetch_core r) rd ≡ true` (true for all
--- 18 modes, discharged in `BusProofs` per mode).
+-- Requires `no_fetch_in_tail_oracle (pred_nat n) 1 (step_core_oracle (fetch_core r) (rd 0)).1 rd ≡ true`
+-- (i.e., no `PhFetch` on cycles `1 .. n-1`; cycle 0 is `PhFetch` itself).
+-- Discharged for all 18 modes from `decode_official` alone by
+-- `BoundaryFacts.nonbranch_no_fetch_ok`.
 pub official_nonbranch_live_ok :
     (cs : List LiveCycle) (r : Regs) (lat0 : IntLatches) (rd : ℕ → ℕ)
     (instr : Instr) (dflt : LiveCycle)
@@ -1522,7 +1545,7 @@ pub official_nonbranch_live_ok :
     → eqb (mode_tag instr.mode instr.op) 33 ≡ false
     → let st0 : LiveCpu = record { core = fetch_core r; lat = lat0 } in
       let n = cycles_instr_bus r instr rd in
-      no_fetch_in_tail_oracle n 0 (fetch_core r) rd ≡ true
+      no_fetch_in_tail_oracle (pred_nat n) 1 (step_core_oracle (fetch_core r) (rd 0)).1 rd ≡ true
       → count_granted_live cs st0 ≡ n
       → ends_granted cs st0 ≡ true
       → granted_rd_match cs st0 0 rd
@@ -1545,16 +1568,66 @@ official_nonbranch_live_ok [] r lat0 rd instr _ hx hy hpc hrd hdec _ _ _ hcnt _ 
 official_nonbranch_live_ok (cy ∷ rest) r lat0 rd instr dflt hx hy hpc hrd hdec hnm hnb hno hcnt hend hrm =
     let hc = oracle_cycles_ok r rd instr hx hy hpc hrd hdec in
     let st0 : LiveCpu = record { core = fetch_core r; lat = lat0 } in
-    let go : (g : Bool) → live_step_granted (fetch_core r) cy.lines ≡ g → _ =
-      λ g hg. elim g as (λ gv. live_step_granted (fetch_core r) cy.lines ≡ gv → _) [
+    let n = cycles_instr_bus r instr rd in
+    let Gnb : Type 0 =
+      let out = live_run (cy ∷ rest) st0 in
+      let pre = run_core_oracle (pred_nat n) 0 (fetch_core r) rd in
+      let lat_poll = lat_after_cycles lat0 (init_cycles (cy ∷ rest)) in
+      let dec = finish_decision_spec (poll_spec lat_poll pre.1.p)
+                  (fetch_core r).int_kind (fetch_core r).vec_nmi in
+      let last = last_cycle (cy ∷ rest) dflt in
+      (out.0 ≡ trace_instr_bus r instr rd)
+      × (core_regs out.1.core ≡ exec_instr_bus r instr rd)
+      × (out.1.core.phase ≡ dec.phase)
+      × (out.1.core.int_kind ≡ dec.int_kind)
+      × (out.1.core.vec_nmi ≡ dec.vec_nmi)
+      × (out.1.core.step ≡ 0)
+      × (out.1.lat ≡ sample_lines_spec dec.latches last.lines) in
+    let go : (g : Bool) → live_step_granted (fetch_core r) cy.lines ≡ g → Gnb =
+      λ g hg. elim g as (λ gv. live_step_granted (fetch_core r) cy.lines ≡ gv → Gnb) [
         | false ↦ λ hgf.
             let lat1 = sample_lines_spec lat0 cy.lines in
             let hst1 : live_step_official st0 cy.«data» cy.lines
                 ≡ record { core = fetch_core r; lat = lat1 } = grind_qf only hgf in
-            official_nonbranch_live_ok rest r lat1 rd instr dflt hx hy hpc hrd hdec hnm hnb hno
+            let ih = official_nonbranch_live_ok rest r lat1 rd instr dflt hx hy hpc hrd hdec hnm hnb hno
               (grind_qf only (hgf, hst1, hcnt))
               (grind_qf only (hgf, hst1, hend))
-              (grind_qf only (hgf, hst1, hrm))
+              (grind_qf only (hgf, hst1, hrm)) in
+            let hne : (y : LiveCycle) (ys : List LiveCycle) → rest ≡ y ∷ ys → Gnb =
+              λ y ys hr.
+                let ih_y = subst (λ rs.
+                  let out = live_run rs (record { core = fetch_core r; lat = lat1 }) in
+                  let pre = run_core_oracle (pred_nat n) 0 (fetch_core r) rd in
+                  let lat_poll = lat_after_cycles lat1 (init_cycles rs) in
+                  let dec = finish_decision_spec (poll_spec lat_poll pre.1.p)
+                              (fetch_core r).int_kind (fetch_core r).vec_nmi in
+                  let last = last_cycle rs dflt in
+                  (out.0 ≡ trace_instr_bus r instr rd)
+                  × (core_regs out.1.core ≡ exec_instr_bus r instr rd)
+                  × (out.1.core.phase ≡ dec.phase)
+                  × (out.1.core.int_kind ≡ dec.int_kind)
+                  × (out.1.core.vec_nmi ≡ dec.vec_nmi)
+                  × (out.1.core.step ≡ 0)
+                  × (out.1.lat ≡ sample_lines_spec dec.latches last.lines)) hr ih in
+                subst (λ rs.
+                  let out = live_run (cy ∷ rs) st0 in
+                  let pre = run_core_oracle (pred_nat n) 0 (fetch_core r) rd in
+                  let lat_poll = lat_after_cycles lat0 (init_cycles (cy ∷ rs)) in
+                  let dec = finish_decision_spec (poll_spec lat_poll pre.1.p)
+                              (fetch_core r).int_kind (fetch_core r).vec_nmi in
+                  let last = last_cycle (cy ∷ rs) dflt in
+                  (out.0 ≡ trace_instr_bus r instr rd)
+                  × (core_regs out.1.core ≡ exec_instr_bus r instr rd)
+                  × (out.1.core.phase ≡ dec.phase)
+                  × (out.1.core.int_kind ≡ dec.int_kind)
+                  × (out.1.core.vec_nmi ≡ dec.vec_nmi)
+                  × (out.1.core.step ≡ 0)
+                  × (out.1.lat ≡ sample_lines_spec dec.latches last.lines)) (sym hr)
+                  (grind_qf only (hgf, hst1, ih_y)) in
+            elim rest as (λ rs. rest ≡ rs → Gnb) [
+              | [] ↦ λ hr. grind_qf only (hgf, hr, hend)
+              | y ∷ ys ↦ λ hr. hne y ys hr
+            ] refl
         | true ↦ λ hgt.
             let hd : cy.«data» ≡ rd 0 = grind_qf only (hgt, hrm) in
             let c1 = core_clock_official (fetch_core r) (rd 0) in
@@ -1563,7 +1636,81 @@ official_nonbranch_live_ok (cy ∷ rest) r lat0 rd instr dflt hx hy hpc hrd hdec
             let hsok1 : exec_step_ok c1 ≡ true = exec_step_ok_of_step1 c1 (grind_qf only (hdec, hnb)) in
             let st1 : LiveCpu = record { core = c1; lat = sample_lines_spec lat0 cy.lines } in
             let hst1 : live_step_official st0 cy.«data» cy.lines ≡ st1 = grind_qf only (hgt, hd) in
-            grind_qf (hc, hph1, hnm1, hsok1, hst1, hno, live_run_exec_core)
+            let hge2 = cycles_instr_bus_ge_2 r instr rd in
+            let handle_n : (nv : ℕ) → n ≡ nv → Gnb = λ nv hnv.
+              elim nv as (λ k. n ≡ k → Gnb) [
+                | zero ↦ λ hz. elim (hge2.0 hz) [ ]
+                | suc k ↦ λ hsk.
+                    elim k as (λ k2. n ≡ suc k2 → Gnb) [
+                      | zero ↦ λ h1. elim (hge2.1 h1) [ ]
+                      | suc m ↦ λ hsm.
+                          let hcnt1 : count_granted_live rest st1 ≡ suc m =
+                            grind_qf only (hgt, hst1, hsm, hcnt) in
+                          let hstep0 : step_core_oracle (fetch_core r) (rd 0) ≡ (Read r.pc, c1) =
+                            refl in
+                          let hno1 : no_fetch_in_tail_oracle (suc m) 1 c1 rd ≡ true =
+                            subst (λ nv. no_fetch_in_tail_oracle (pred_nat nv) 1 c1 rd ≡ true) hsm hno in
+                          let hfin1 : (run_core_oracle (suc m) 1 c1 rd).1.phase ≡ PhFetch =
+                            grind_qf only (hsm, hc.1, hstep0) in
+                          let hrm1 : granted_rd_match rest st1 1 rd =
+                            grind_qf only (hgt, hst1, hrm) in
+                          let hrest_ne : (y : LiveCycle) (ys : List LiveCycle) → rest ≡ y ∷ ys → Gnb =
+                            λ y ys hr.
+                              let hend1 : ends_granted rest st1 ≡ true =
+                                grind_qf only (hgt, hst1, hr, hend) in
+                              let htail = live_run_exec_core rest st1 1 m rd dflt
+                                            hph1 hnm1 hsok1 hcnt1 hend1 hno1 hfin1 hrm1 in
+                              let htr0 : (live_run (cy ∷ rest) st0).0
+                                  ≡ (Read r.pc ∷ (run_core_oracle (suc m) 1 c1 rd).0) =
+                                grind_qf only (hgt, hst1, htail.0) in
+                              let htr : (live_run (cy ∷ rest) st0).0 ≡ trace_instr_bus r instr rd =
+                                htr0
+                                ∙ ap (λ k. (run_core_oracle k 0 (fetch_core r) rd).0) (sym hsm)
+                                ∙ hc.0 in
+                              let hreg0 : core_regs (live_run (cy ∷ rest) st0).1.core
+                                  ≡ core_regs (run_core_oracle (suc m) 1 c1 rd).1 =
+                                grind_qf only (hgt, hst1, htail.1) in
+                              let hreg : core_regs (live_run (cy ∷ rest) st0).1.core
+                                  ≡ exec_instr_bus r instr rd =
+                                hreg0
+                                ∙ ap (λ k. core_regs (run_core_oracle k 0 (fetch_core r) rd).1) (sym hsm)
+                                ∙ hc.2 in
+                              let hlat_poll : lat_after_cycles st1.lat (init_cycles rest)
+                                  ≡ lat_after_cycles lat0 (init_cycles (cy ∷ rest)) =
+                                ap (λ rs. lat_after_cycles st1.lat (init_cycles rs)) hr
+                                ∙ ap (λ rs. lat_after_cycles lat0 (init_cycles (cy ∷ rs))) (sym hr) in
+                              let hpre_p : (run_core_oracle m 1 c1 rd).1.p
+                                  ≡ (run_core_oracle (pred_nat n) 0 (fetch_core r) rd).1.p =
+                                ap (λ k. (run_core_oracle (pred_nat k) 0 (fetch_core r) rd).1.p) (sym hsm) in
+                              let hik_eq : c1.int_kind ≡ (fetch_core r).int_kind =
+                                grind_qf only (hdec, hnb) in
+                              let hvn_eq : c1.vec_nmi ≡ (fetch_core r).vec_nmi =
+                                grind_qf only (hdec, hnb) in
+                              let hdec_eq : finish_decision_spec
+                                              (poll_spec (lat_after_cycles st1.lat (init_cycles rest))
+                                                         (run_core_oracle m 1 c1 rd).1.p)
+                                              c1.int_kind c1.vec_nmi
+                                  ≡ finish_decision_spec
+                                      (poll_spec (lat_after_cycles lat0 (init_cycles (cy ∷ rest)))
+                                                 (run_core_oracle (pred_nat n) 0 (fetch_core r) rd).1.p)
+                                      (fetch_core r).int_kind (fetch_core r).vec_nmi =
+                                grind_qf only (hlat_poll, hpre_p, hik_eq, hvn_eq) in
+                              let hlast_eq : last_cycle rest dflt ≡ last_cycle (cy ∷ rest) dflt =
+                                ap (λ rs. last_cycle rs dflt) hr
+                                ∙ ap (λ rs. last_cycle (cy ∷ rs) dflt) (sym hr) in
+                              (htr, hreg,
+                               grind_qf only (hgt, hst1, htail.2, hdec_eq),
+                               grind_qf only (hgt, hst1, htail.3, hdec_eq),
+                               grind_qf only (hgt, hst1, htail.4, hdec_eq),
+                               grind_qf only (hgt, hst1, htail.5),
+                               grind_qf only (hgt, hst1, htail.6, hdec_eq, hlast_eq)) in
+                          elim rest as (λ rs. rest ≡ rs → Gnb) [
+                            | [] ↦ λ hr. grind_qf only (hr, hcnt1)
+                            | y ∷ ys ↦ λ hr. hrest_ne y ys hr
+                          ] refl
+                    ] hsk
+              ] hnv in
+            handle_n n refl
       ] hg in
     go (live_step_granted (fetch_core r) cy.lines) refl
 

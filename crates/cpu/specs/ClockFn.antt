@@ -1,0 +1,371 @@
+-- Whole-record pin and cycle functions for `Cpu::pins` and `Cpu::clock`.
+--
+-- Discharges the `Clocked` premise in `crates/nes`:
+-- - `cpu_pins_fn : Cpu → Pins` and `cpu_pins_eq_fn` derive `pins ≡ cpu_pins_fn c`
+--   unconditionally from `Cpu::pins`'s `cpu_pins_exact` contract.
+-- - `cpu_clock_fn : Cpu → ℕ → Lines → Cpu` and `cpu_clock_eq_fn` derive
+--   `c1 ≡ cpu_clock_fn c0 d lines` (every one of the 26 fields of `Cpu`,
+--   including `ane_const`, `lxa_const`, and `rdy_dropped`) from `Cpu::clock`'s
+--   `live` and `extra` contracts.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use
+    Brk, Cpu, Exec, Fetch, IntKind, Interrupt, Irq, Jammed, Lines, Nmi, Phase, Pins, Reset
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset,
+    PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_addr, bus_write, core_pins, core_pins_data_exact,
+    cpu_clock_rdy_refines, cpu_clock_rdy_refines_elim,
+    cpu_pins_exact, cpu_pins_exact_elim,
+    is_official_exec, is_official_opcode, official_pins_ok
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, cpu_clock_live_refines, cpu_clock_live_refines_elim,
+    live_step_granted, live_step_official
+from Rattle.cpu.specs.LiveFacts use
+    abs_cpu, exec_clock_live_preserves_reset_prev, ik_of_cpu,
+    int_clock_live_preserves_reset_prev, lat_of_cpu, ph_of_cpu
+
+-- Inverse conversions between `specs.CycleStep` and `Rattle.cpu.types`.
+abbrev pub cpu_phase_of : CpuPhase → Phase
+cpu_phase_of PhFetch = Fetch
+cpu_phase_of PhExec = Exec
+cpu_phase_of PhInterrupt = Interrupt
+cpu_phase_of PhJammed = Jammed
+
+abbrev pub cpu_int_kind_of : CpuIntKind → IntKind
+cpu_int_kind_of IKReset = Reset
+cpu_int_kind_of IKNmi = Nmi
+cpu_int_kind_of IKIrq = Irq
+cpu_int_kind_of IKBrk = Brk
+
+abbrev pub lines_state_of : Lines → LinesState
+lines_state_of l = record { rdy = l.rdy; reset = l.reset; irq = l.irq; nmi = l.nmi }
+
+ph_of_cpu_roundtrip : (ph : Phase) → cpu_phase_of (ph_of_cpu ph) ≡ ph
+ph_of_cpu_roundtrip Fetch = refl
+ph_of_cpu_roundtrip Exec = refl
+ph_of_cpu_roundtrip Interrupt = refl
+ph_of_cpu_roundtrip Jammed = refl
+
+ik_of_cpu_roundtrip : (ik : IntKind) → cpu_int_kind_of (ik_of_cpu ik) ≡ ik
+ik_of_cpu_roundtrip Reset = refl
+ik_of_cpu_roundtrip Nmi = refl
+ik_of_cpu_roundtrip Irq = refl
+ik_of_cpu_roundtrip Brk = refl
+
+-- Reassemble a full `Cpu` record from `(Core, IntLatches, ane_const, lxa_const, rdy_dropped)`.
+abbrev pub cpu_of_live : Core → IntLatches → ℕ → ℕ → Bool → Cpu
+cpu_of_live core lat ane lxa drop = record {
+  a = core.a;
+  x = core.x;
+  y = core.y;
+  s = core.s;
+  p = core.p;
+  pc = core.pc;
+  ane_const = ane;
+  lxa_const = lxa;
+  phase = cpu_phase_of core.phase;
+  opcode = core.opcode;
+  seq = record { mode = core.mode; op = core.op; step = core.step };
+  ptr = core.ptr;
+  addr_lo = core.addr_lo;
+  addr_hi = core.addr_hi;
+  «data» = core.bus_data;
+  crossed = core.crossed;
+  int_kind = cpu_int_kind_of core.int_kind;
+  vec_nmi = core.vec_nmi;
+  nmi_prev = lat.nmi_prev;
+  nmi_pending = lat.nmi_pending;
+  irq_line = lat.irq_line;
+  run_nmi = lat.run_nmi;
+  run_irq = lat.run_irq;
+  reset_prev = lat.reset_prev;
+  rdy_dropped = drop;
+}
+
+-- `Cpu` equality from `Core`, `IntLatches`, and the three extra fields.
+pub cpu_eq_of_parts : (c0 c1 : Cpu)
+    → abs_cpu c0 ≡ abs_cpu c1
+    → lat_of_cpu c0 ≡ lat_of_cpu c1
+    → c0.ane_const ≡ c1.ane_const
+    → c0.lxa_const ≡ c1.lxa_const
+    → c0.rdy_dropped ≡ c1.rdy_dropped
+    → c0 ≡ c1
+cpu_eq_of_parts c0 c1 hc hl hane hlxa hdrop =
+    let h0 : cpu_of_live (abs_cpu c0) (lat_of_cpu c0) c0.ane_const c0.lxa_const c0.rdy_dropped ≡ c0 =
+      grind_qf only (ph_of_cpu_roundtrip c0.phase, ik_of_cpu_roundtrip c0.int_kind) in
+    let h1 : cpu_of_live (abs_cpu c1) (lat_of_cpu c1) c1.ane_const c1.lxa_const c1.rdy_dropped ≡ c1 =
+      grind_qf only (ph_of_cpu_roundtrip c1.phase, ik_of_cpu_roundtrip c1.int_kind) in
+    grind_qf only (h0, h1, hc, hl, hane, hlxa, hdrop)
+
+-- Exact transition of the NMOS `rdy_dropped` latch in `Cpu::clock`.
+-- https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+abbrev pub next_rdy_dropped : Core → Bool → Bool → Bool → Bool → Bool
+next_rdy_dropped c0 old_drop rdy reset old_reset_prev =
+    let reset_edge = reset && not old_reset_prev in
+    cond reset_edge false
+        (cond (not rdy && not (bus_write (core_pins c0)))
+            (elim c0.phase [
+              | PhExec ↦
+                  let ab_dummy = (eqb c0.mode 14 || eqb c0.mode 17) && eqb c0.step 3 in
+                  let izy_dummy = eqb c0.mode 23 && eqb c0.step 4 in
+                  cond (ab_dummy || izy_dummy) true old_drop
+              | _ ↦ old_drop
+            ])
+            (elim c0.phase [
+              | PhFetch ↦ false
+              | PhExec ↦
+                  let ab_clr = (eqb c0.mode 14 || eqb c0.mode 17) && eqb c0.step 3 in
+                  let izy_clr = eqb c0.mode 23 && eqb c0.step 4 in
+                  cond (ab_clr || izy_clr) false old_drop
+              | PhInterrupt ↦ old_drop
+              | PhJammed ↦ old_drop
+            ]))
+
+-- Opaque `ensures extra` contract for `Cpu::clock` (`crates/cpu/src/lib.rt`):
+-- pins `ane_const`, `lxa_const`, and `rdy_dropped` unconditionally.
+unfoldable pub cpu_clock_extra :
+    Core → Bool → Bool → Bool → Bool → ℕ → ℕ → ℕ → ℕ → Bool → Type 0
+cpu_clock_extra c0 old_drop rdy reset old_reset_prev old_ane old_lxa new_ane new_lxa new_drop =
+    (new_ane ≡ old_ane)
+    × (new_lxa ≡ old_lxa)
+    × (new_drop ≡ next_rdy_dropped c0 old_drop rdy reset old_reset_prev)
+
+pub cpu_clock_extra_elim :
+    (c0 : Core) (old_drop rdy reset old_reset_prev : Bool)
+    (old_ane old_lxa new_ane new_lxa : ℕ) (new_drop : Bool)
+    → cpu_clock_extra c0 old_drop rdy reset old_reset_prev old_ane old_lxa new_ane new_lxa new_drop
+    → (new_ane ≡ old_ane)
+      × (new_lxa ≡ old_lxa)
+      × (new_drop ≡ next_rdy_dropped c0 old_drop rdy reset old_reset_prev)
+unfolding cpu_clock_extra
+cpu_clock_extra_elim _ _ _ _ _ _ _ _ _ _ h = h
+
+-- Opaque `ensures held` contract for `Cpu::clock` (`crates/cpu/src/lib.rt`):
+-- on a held read (`rdy = false` and `core_pins c0` is a `Read`), pins core and
+-- all interrupt latches independently of `d`, `phase`, `mode`, `op`, and `official_pins_ok`.
+unfoldable pub cpu_clock_held :
+    Core → IntLatches → Core → IntLatches → LinesState → Type 0
+cpu_clock_held c0 lat0 c1 lat1 ls =
+    (ls.reset ≡ false
+        × lat0.reset_prev ≡ false
+        × ls.rdy ≡ false
+        × bus_write (core_pins c0) ≡ false) →
+    (c1 ≡ c0)
+    × (lat1 ≡ sample_lines_spec lat0 ls)
+
+pub cpu_clock_held_elim :
+    (c0 : Core) (lat0 : IntLatches) (c1 : Core) (lat1 : IntLatches) (ls : LinesState)
+    → cpu_clock_held c0 lat0 c1 lat1 ls
+    → (ls.reset ≡ false
+        × lat0.reset_prev ≡ false
+        × ls.rdy ≡ false
+        × bus_write (core_pins c0) ≡ false)
+    → (c1 ≡ c0)
+      × (lat1 ≡ sample_lines_spec lat0 ls)
+unfolding cpu_clock_held
+cpu_clock_held_elim _ _ _ _ _ h ok = h ok
+
+-- Whole-record pin function matching `Cpu::pins`.
+abbrev pub cpu_pins_fn : Cpu → Pins
+cpu_pins_fn c =
+    let core = abs_cpu c in
+    let bus = core_pins core in
+    record {
+      addr = bus_addr bus;
+      «data» = core_pins_data_exact core;
+      write = bus_write bus;
+    }
+
+-- Derive `p ≡ cpu_pins_fn c` unconditionally from `Cpu::pins`'s `cpu_pins_exact` contract.
+pub cpu_pins_eq_fn : (c : Cpu) (p : Pins)
+    → cpu_pins_exact (abs_cpu c) p.addr p.«data» p.write
+    → p ≡ cpu_pins_fn c
+cpu_pins_eq_fn c p h =
+    let he = cpu_pins_exact_elim (abs_cpu c) p.addr p.«data» p.write h in
+    grind_qf only he
+
+-- Whole-record cycle function matching `Cpu::clock` (for official opcodes,
+-- `reset = false`, `reset_prev = false`, not jammed; also models `reset_edge`).
+abbrev pub cpu_clock_fn : Cpu → ℕ → Lines → Cpu
+cpu_clock_fn c0 d lines =
+    let core0 = abs_cpu c0 in
+    let lat0 = lat_of_cpu c0 in
+    let ls = lines_state_of lines in
+    let reset_edge = lines.reset && not c0.reset_prev in
+    let drop1 = next_rdy_dropped core0 c0.rdy_dropped lines.rdy lines.reset c0.reset_prev in
+    cond reset_edge
+        (let lat_r : IntLatches = record lat0 {
+           run_nmi = false; run_irq = false; reset_prev = lines.reset;
+         } in
+         let core_r : Core = record core0 {
+           phase = PhInterrupt; int_kind = IKReset; vec_nmi = false; step = 0;
+         } in
+         cpu_of_live core_r (sample_lines_spec lat_r ls) c0.ane_const c0.lxa_const false)
+        (let st1 = live_step_official (record { core = core0; lat = lat0 }) d ls in
+         let lat1 : IntLatches = record st1.lat { reset_prev = lines.reset } in
+         cpu_of_live st1.core lat1 c0.ane_const c0.lxa_const drop1)
+
+cpu_phase_of_roundtrip : (ph : CpuPhase) → ph_of_cpu (cpu_phase_of ph) ≡ ph
+cpu_phase_of_roundtrip PhFetch = refl
+cpu_phase_of_roundtrip PhExec = refl
+cpu_phase_of_roundtrip PhInterrupt = refl
+cpu_phase_of_roundtrip PhJammed = refl
+
+cpu_int_kind_of_roundtrip : (ik : CpuIntKind) → ik_of_cpu (cpu_int_kind_of ik) ≡ ik
+cpu_int_kind_of_roundtrip IKReset = refl
+cpu_int_kind_of_roundtrip IKNmi = refl
+cpu_int_kind_of_roundtrip IKIrq = refl
+cpu_int_kind_of_roundtrip IKBrk = refl
+
+-- Projection lemmas: `abs_cpu` and `lat_of_cpu` of `cpu_clock_fn` under quiet reset.
+pub cpu_clock_fn_abs_live : (c0 : Cpu) (d : ℕ) (lines : Lines)
+    → lines.reset ≡ false
+    → c0.reset_prev ≡ false
+    → let st1 = live_step_official
+                  (record { core = abs_cpu c0; lat = lat_of_cpu c0 })
+                  d (lines_state_of lines) in
+      (abs_cpu (cpu_clock_fn c0 d lines) ≡ st1.core)
+      × (lat_of_cpu (cpu_clock_fn c0 d lines) ≡ st1.lat)
+cpu_clock_fn_abs_live c0 d lines hres hrp =
+    let core0 = abs_cpu c0 in
+    let lat0 = lat_of_cpu c0 in
+    let ls = lines_state_of lines in
+    let st1 = live_step_official (record { core = core0; lat = lat0 }) d ls in
+    let hre : (lines.reset && not c0.reset_prev) ≡ false = grind_qf only (hres, hrp) in
+    let hrp1 : st1.lat.reset_prev ≡ false =
+      elim (not ls.rdy && not (bus_write (core_pins core0)))
+        as (λ b. (not ls.rdy && not (bus_write (core_pins core0))) ≡ b → st1.lat.reset_prev ≡ false) [
+          | true ↦ λ hs. grind_qf only (hs, hrp)
+          | false ↦ λ hs.
+              elim core0.phase as (λ ph. core0.phase ≡ ph → st1.lat.reset_prev ≡ false) [
+                | PhFetch ↦ λ hp. grind_qf only (hs, hp, hrp)
+                | PhExec ↦ λ hp.
+                    grind_qf only (hs, hp, exec_clock_live_preserves_reset_prev core0 lat0 d ∙ hrp)
+                | PhInterrupt ↦ λ hp.
+                    grind_qf only (hs, hp, int_clock_live_preserves_reset_prev core0 lat0 d ls ∙ hrp)
+                | PhJammed ↦ λ hp. grind_qf only (hs, hp, hrp)
+              ] refl
+        ] refl in
+    let hcore : abs_cpu (cpu_of_live st1.core (record st1.lat { reset_prev = lines.reset })
+                  c0.ane_const c0.lxa_const
+                  (next_rdy_dropped core0 c0.rdy_dropped lines.rdy lines.reset c0.reset_prev))
+        ≡ st1.core =
+      grind_qf only (cpu_phase_of_roundtrip st1.core.phase,
+                     cpu_int_kind_of_roundtrip st1.core.int_kind) in
+    let hlat : lat_of_cpu (cpu_of_live st1.core (record st1.lat { reset_prev = lines.reset })
+                  c0.ane_const c0.lxa_const
+                  (next_rdy_dropped core0 c0.rdy_dropped lines.rdy lines.reset c0.reset_prev))
+        ≡ st1.lat =
+      grind_qf only (hres, hrp1) in
+    (grind_qf only (hre, hcore), grind_qf only (hre, hlat))
+
+-- Main `Clocked` lemma: from `Cpu::clock`'s `live`, `held`, and `extra` contracts,
+-- `c1 ≡ cpu_clock_fn c0 d lines` on all 26 fields of `Cpu`.
+-- Held reads (`rdy = false` and `core_pins c0` is a `Read`) need NO opcode guard,
+-- NO `is_official_exec`, NO `official_pins_ok`, and NO `¬ PhJammed`.
+pub cpu_clock_eq_fn : (c0 c1 : Cpu) (d : ℕ) (lines : Lines)
+    → lines.reset ≡ false
+    → c0.reset_prev ≡ false
+    → (live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ true →
+        (abs_cpu c0).phase ≡ PhJammed → ⊥)
+    → (live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ true →
+        (abs_cpu c0).phase ≡ PhExec → is_official_exec c0.seq.mode c0.seq.op ≡ true)
+    → (live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ true →
+        (abs_cpu c0).phase ≡ PhFetch → is_official_opcode d ≡ true)
+    → cpu_clock_live_refines (abs_cpu c0) (lat_of_cpu c0) (abs_cpu c1) (lat_of_cpu c1)
+        d (lines_state_of lines)
+    → cpu_clock_held (abs_cpu c0) (lat_of_cpu c0) (abs_cpu c1) (lat_of_cpu c1)
+        (lines_state_of lines)
+    → cpu_clock_extra (abs_cpu c0) c0.rdy_dropped lines.rdy lines.reset c0.reset_prev
+        c0.ane_const c0.lxa_const c1.ane_const c1.lxa_const c1.rdy_dropped
+    → c1 ≡ cpu_clock_fn c0 d lines
+cpu_clock_eq_fn c0 c1 d lines hres hrp hnj hex hoff hlive hheld hextra =
+    let he = cpu_clock_extra_elim (abs_cpu c0) c0.rdy_dropped lines.rdy lines.reset c0.reset_prev
+               c0.ane_const c0.lxa_const c1.ane_const c1.lxa_const c1.rdy_dropped hextra in
+    let hfn = cpu_clock_fn_abs_live c0 d lines hres hrp in
+    let hpair : (abs_cpu c1 ≡ abs_cpu (cpu_clock_fn c0 d lines))
+              × (lat_of_cpu c1 ≡ lat_of_cpu (cpu_clock_fn c0 d lines)) =
+      elim (live_step_granted (abs_cpu c0) (lines_state_of lines))
+        as (λ bg. live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ bg →
+            (abs_cpu c1 ≡ abs_cpu (cpu_clock_fn c0 d lines))
+            × (lat_of_cpu c1 ≡ lat_of_cpu (cpu_clock_fn c0 d lines))) [
+          | true ↦ λ hgr.
+              let hl = cpu_clock_live_refines_elim (abs_cpu c0) (lat_of_cpu c0)
+                         (abs_cpu c1) (lat_of_cpu c1) d (lines_state_of lines) hlive
+                         (hres, hrp, hnj hgr, hex hgr, hoff hgr) in
+              (hl.0 ∙ sym hfn.0, hl.1 ∙ sym hfn.1)
+          | false ↦ λ hgr.
+              let hst : (lines.rdy ≡ false) × (bus_write (core_pins (abs_cpu c0)) ≡ false) =
+                grind_qf only hgr in
+              let hh = cpu_clock_held_elim (abs_cpu c0) (lat_of_cpu c0)
+                         (abs_cpu c1) (lat_of_cpu c1) (lines_state_of lines) hheld
+                         (hres, hrp, hst.0, hst.1) in
+              (hh.0 ∙ grind_qf only (hfn.0, hst.0, hst.1),
+               hh.1 ∙ grind_qf only (hfn.1, hst.0, hst.1))
+        ] refl in
+    cpu_eq_of_parts c1 (cpu_clock_fn c0 d lines)
+      hpair.0
+      hpair.1
+      (he.0 ∙ grind_qf only (hres, hrp))
+      (he.1 ∙ grind_qf only (hres, hrp))
+      (he.2 ∙ grind_qf only (hres, hrp))
+
+-- Variant using the existing `cpu_clock_rdy_refines` contract (needs
+-- `official_pins_ok` only on held reads, and zero `is_official_opcode d` on held Fetch).
+pub cpu_clock_eq_fn_of_rdy_refines : (c0 c1 : Cpu) (d : ℕ) (lines : Lines)
+    → lines.reset ≡ false
+    → c0.reset_prev ≡ false
+    → (live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ false →
+        official_pins_ok c0.seq.mode c0.seq.op ≡ true)
+    → (live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ true →
+        (abs_cpu c0).phase ≡ PhJammed → ⊥)
+    → (live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ true →
+        (abs_cpu c0).phase ≡ PhExec → is_official_exec c0.seq.mode c0.seq.op ≡ true)
+    → (live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ true →
+        (abs_cpu c0).phase ≡ PhFetch → is_official_opcode d ≡ true)
+    → cpu_clock_live_refines (abs_cpu c0) (lat_of_cpu c0) (abs_cpu c1) (lat_of_cpu c1)
+        d (lines_state_of lines)
+    → cpu_clock_rdy_refines (abs_cpu c0) (abs_cpu c1)
+        lines.rdy lines.reset lines.irq lines.nmi
+        c0.reset_prev c0.nmi_prev c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+        c1.reset_prev c1.nmi_prev c1.nmi_pending c1.irq_line c1.run_nmi c1.run_irq
+    → cpu_clock_extra (abs_cpu c0) c0.rdy_dropped lines.rdy lines.reset c0.reset_prev
+        c0.ane_const c0.lxa_const c1.ane_const c1.lxa_const c1.rdy_dropped
+    → c1 ≡ cpu_clock_fn c0 d lines
+cpu_clock_eq_fn_of_rdy_refines c0 c1 d lines hres hrp hopok hnj hex hoff hlive hrdy hextra =
+    let he = cpu_clock_extra_elim (abs_cpu c0) c0.rdy_dropped lines.rdy lines.reset c0.reset_prev
+               c0.ane_const c0.lxa_const c1.ane_const c1.lxa_const c1.rdy_dropped hextra in
+    let hfn = cpu_clock_fn_abs_live c0 d lines hres hrp in
+    let hpair : (abs_cpu c1 ≡ abs_cpu (cpu_clock_fn c0 d lines))
+              × (lat_of_cpu c1 ≡ lat_of_cpu (cpu_clock_fn c0 d lines)) =
+      elim (live_step_granted (abs_cpu c0) (lines_state_of lines))
+        as (λ bg. live_step_granted (abs_cpu c0) (lines_state_of lines) ≡ bg →
+            (abs_cpu c1 ≡ abs_cpu (cpu_clock_fn c0 d lines))
+            × (lat_of_cpu c1 ≡ lat_of_cpu (cpu_clock_fn c0 d lines))) [
+          | true ↦ λ hgr.
+              let hl = cpu_clock_live_refines_elim (abs_cpu c0) (lat_of_cpu c0)
+                         (abs_cpu c1) (lat_of_cpu c1) d (lines_state_of lines) hlive
+                         (hres, hrp, hnj hgr, hex hgr, hoff hgr) in
+              (hl.0 ∙ sym hfn.0, hl.1 ∙ sym hfn.1)
+          | false ↦ λ hgr.
+              let hst : (lines.rdy ≡ false) × (bus_write (core_pins (abs_cpu c0)) ≡ false) =
+                grind_qf only hgr in
+              let hr = cpu_clock_rdy_refines_elim (abs_cpu c0) (abs_cpu c1)
+                         lines.rdy lines.reset lines.irq lines.nmi
+                         c0.reset_prev c0.nmi_prev c0.nmi_pending c0.irq_line c0.run_nmi c0.run_irq
+                         c1.reset_prev c1.nmi_prev c1.nmi_pending c1.irq_line c1.run_nmi c1.run_irq
+                         hrdy (hst.0, hres, hopok hgr, hst.1) in
+              (hr.0 ∙ grind_qf only (hfn.0, hst.0, hst.1),
+               grind_qf only (hr.1, hr.2, hr.3, hr.4, hr.5, hr.6, hfn.1, hrp, hst.0, hst.1))
+        ] refl in
+    cpu_eq_of_parts c1 (cpu_clock_fn c0 d lines)
+      hpair.0
+      hpair.1
+      (he.0 ∙ grind_qf only (hres, hrp))
+      (he.1 ∙ grind_qf only (hres, hrp))
+      (he.2 ∙ grind_qf only (hres, hrp))
