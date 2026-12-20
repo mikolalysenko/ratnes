@@ -1756,3 +1756,59 @@ for any `j`. The caller must still justify motion, counter
 changes, phase alignment and every exceptional transition for the
 states being covered. These rules do not establish any particular
 motion limit, cutoff, period or reachability invariant.
+
+### Integer distance bounds with acceleration and pushes
+
+[`R1Motion`](../crates/lift/proofs/R1Motion.antt) compares two
+ways to bound progress on a stretch of charged steps. Distances
+and speeds use a common integer scale. A step starts with speed
+bound `v`, increases speed by at most `a`, and has ordinary
+displacement at most `min(c,v+a)`. A push may cover up to `e ≤ c`.
+The caller must prove these inequalities on the actual segment.
+A different route, a jump in position, an uncharged move or a
+change of speed cap needs its own argument.
+
+When a push can also increase speed, bound progress in `n` steps
+by adding `max(e,min(c,v+i*a))` for `i = 1..n`. If the remaining
+distance exceeds this sum, no permitted next step can make it
+reachable in the remaining `n-1` steps. Even a push on every step
+is allowed. The proof uses an upper speed that can grow past the
+cap, then clips the possible displacement.
+
+A certificate can supply three counts `l, m, r` summing to `n`.
+Require `v+l*a ≤ e` if `l>0`, and `e ≤ v+l*a+a` if `m>0`.
+An upper bound on the sum is
+
+```text
+l*e + m*(v+l*a) + tri(m)*a + r*c
+```
+
+The producer can choose the crossings of the two caps. The checker
+only needs the two inequalities, the total count and the identity
+`2*tri(m) = m*(m+1)`. With fixed counts this is affine in speed.
+All products here are mathematical integers. A finite-width checker
+would also have to justify its arithmetic ranges.
+
+There is a stronger result if every push preserves or decreases
+speed. In this case it suffices to take the larger of `n*e` and the
+ordinary sum with no pushes. The proof covers arbitrary mixtures of
+the two types of step. Applying this shortcut without the extra
+speed condition can miss progress from early pushes followed by
+fast motion.
+
+### Limiting the price by the time left
+
+[`R1Deadline`](../crates/lift/proofs/R1Deadline.antt) combines a
+forward lower bound `f` on elapsed cost with a candidate remaining
+price `x` for a target `D`. Use `min(x, max(0, D - f))` at each
+state. Start with `f = 0` and `x >= D`. For a transition of cost
+`c` to values `g, y`, require `g <= f + c`. The usual inequality
+`x <= c + y` is necessary only if `f + c + y < D`. The test uses
+the prefix through this edge, even when the destination admits a
+cheaper arrival by another route. The proof covers zero-cost edges.
+
+The prefix can be an abstract estimate or the exact elapsed cost
+carried as history. An observed timestamp on one trace cannot serve
+as a lower bound for every arrival at a state. The plan still
+requires safety and DMC silence at positive prices, zero at goals
+and coverage of every permitted successor until the target is paid.
