@@ -10,7 +10,8 @@ no lower bound.
 ## Command
 
 ```sh
-ratnes search ROM --start-movie FILE [--start-frames N] [--region ntsc|pal|dendy] \
+ratnes search ROM --start-movie FILE [--start-frames N] \
+    [--region ntsc|pal|dendy] [--board-revision NAME] \
     --buttons SET[,SET...] --goal COND [--goal COND ...] [--avoid COND ...] \
     --max-depth D [--max-states N] \
     [--beam N --score ADDR[+ADDR...] [--score-min]] [--hold K] \
@@ -21,6 +22,7 @@ ratnes search ROM --start-movie FILE [--start-frames N] [--region ntsc|pal|dendy
 |---|---|
 | `ROM` | Path to the iNES / NES 2.0 ROM image. |
 | `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Any supplied ROM hashes are verified. |
+| `--board-revision NAME` | Use `sharp-b`, `alt` or `mmc6` for an ambiguous mapper 4 image, as in `run`. An explicit NES 2.0 submapper takes precedence. |
 | `--start-frames N` | Number of frames of `--start-movie` to play before starting the search (defaults to the entire movie). `0` starts at power-on. |
 | `--region ntsc\|pal\|dendy` | Same rule as `run`. This option overrides the movie and ROM. Otherwise the movie selects the region and a conflicting explicit ROM region is an error. |
 | `--buttons SET[,SET...]` | Allowed controller-1 button sets, one held for each frame. Each `SET` is `-` (no buttons) or characters from `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A). Controller 2 is released. |
@@ -32,14 +34,15 @@ ratnes search ROM --start-movie FILE [--start-frames N] [--region ntsc|pal|dendy
 | `--score ADDR[+ADDR...]` | Score expression for `--beam`: 1 to 8 hexadecimal console RAM addresses (`0000`–`07FF`), combined **most significant byte first** as an unsigned `u64`. Larger is better unless `--score-min` is given. Required with `--beam` and refused without it. |
 | `--score-min` | With `--beam --score`, prefer smaller scores instead of larger ones. Refused without `--beam`. |
 | `--hold K` | Hold each move for `K` consecutive frames (default `1`, works in both exhaustive and beam modes; `K` must be `>= 1`). Goal and avoid conditions are checked after every frame of the `K`; reaching a goal part-way counts with the frames actually used. |
-| `--write-movie OUT.rnm` | Write the prefix and all winning frames with the effective region. Replay with `ratnes run ROM --movie OUT.rnm`. Repeat any `--region` needed to override a conflicting ROM header. |
+| `--write-movie OUT.rnm` | Write the prefix and all winning frames with the effective region. Replay with `ratnes run ROM --movie OUT.rnm`. Repeat the same `--board-revision` and any `--region` needed to override a conflicting ROM header. |
 
 The start movie can supply both pads, reset and power. Power takes effect
-before its frame. Every power cycle uses the same resolved region, even
-if the image alone would have selected a different one. If `N` exceeds
-the frame count, the rest is played with
-both pads released. The root is the state **after** that prefix, including
-its precise clock phase. Avoid rules apply from there onward.
+before its frame and restores a copy of the configured power-on console,
+including the resolved region and board revision. RNM stores the region.
+The board override stays a command-line option. If `N` exceeds the
+frame count, the rest is played with both pads and reset released.
+The root is the state **after** that prefix, including its precise
+clock phase. Avoid rules apply from there onward.
 
 Search supports frame inputs on standard pads. It refuses raw input in
 the prefix, unsupported commands, savestate starts, unsupported devices
@@ -105,8 +108,11 @@ The hosted proof establishes the graph checks and the conditional conclusion
 for the console's [cycle specification](../crates/nes/specs/MemoryMap.antt).
 The proof checks the first vblank change and derives independence from
 prior output. It assumes that every recorded CPU step agrees with the
-same CPU clock function on the supplied data and lines. No correctness
-assumption about the whole-console codec or the search table is needed.
+same CPU clock function on the supplied data and lines.
+[The prefix proof](semantics-search.md#from-a-movie-prefix-to-the-root)
+uses that same clock and starts from the configured boot state, decoded
+commands and frame count supplied by the host. No correctness assumption
+about the whole-console codec or the search table is needed.
 A bad producer can still prevent a verdict. A checked negative result concerns
 this one start, move alphabet and set of avoid rules. Correct movie loading
 and hardware fidelity are separate obligations.
@@ -213,17 +219,31 @@ The first five complete layers contain the following states.
 | 4 | 1,404 | 5.2 |
 | 5 | 6,217 | 4.4 |
 
-The new search reproduced these five layers. It found and replayed
+The search reproduced these five layers. It found and replayed
 `R,R,R,RB,R,R` at depth six. The final layer was partial. The run expanded
 28,186 transitions and retained 15,902 distinct states over the layers.
 Checking every edge from a live console state raised the development
 build's search time from 283.19 seconds to 535.81 seconds (1.89×).
 A repeat after integrating the console contracts took 535.56 seconds
-with the same layers and witness. Peak resident memory for the largest
-child process in the two tests was 137,996 and 137,920 KiB respectively.
-The game test also replayed the written movie at all seven boundaries,
-including the root. These times include console execution on the builder
-and can vary with load. They exclude the hosted proof check.
+with the same layers and witness. Those development runs used 137,996
+and 137,920 KiB respectively. Times vary with builder load.
+
+The same search ran on two proof-checked executables. Both returned
+the same witness, layer sizes and counts. The table measures the exact
+search alone. The game tests also replayed the recorded movie at the
+root and at all six successive boundaries. The last column gives peak
+resident memory of the largest child process.
+
+| Hosted build and commit | Executable SHA-256 | Search time | Peak (KiB) |
+|---|---|---:|---:|
+| [50610344778](https://github.com/mikolalysenko/ratnes/actions/runs/50610344778) · [`3027b846`](https://github.com/mikolalysenko/ratnes/commit/3027b846acdd8f4e89adb9a5118b26914da605c8) | `e1e53122afd98ce2cadf735b44b7324e405ba2634be9fb96718af09b03f38266` | 331.42 s | 132,104 |
+| [50612857397](https://github.com/mikolalysenko/ratnes/actions/runs/50612857397) · [`f5f946ae`](https://github.com/mikolalysenko/ratnes/commit/f5f946ae6304182534f256924876c94c5271c1d5) | `e1988ac51d0065a8741759ba5cf08c396c09933cf6fe20b3acc77d8f9e90bf50` | 329.01 s | 137,176 |
+
+These are observations about the named binaries. In both builds the
+solver theorem starts at the supplied state. Host code loaded the image
+and movie, selected power-on settings and played the 195 frames. Those
+steps lie outside the theorem for these measurements. The solver's
+remaining machine hypothesis is pointwise CPU clock agreement.
 
 Assuming every recorded CPU step agrees with the same CPU clock
 function, no shorter admissible sequence in this alphabet reaches the

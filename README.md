@@ -75,6 +75,13 @@ and 6,217 distinct states. The other 248 button combinations and changes
 within a frame remain outside this bound. The published movie uses Left
 and Right together here. [That changes even a four-frame search](docs/search.md).
 
+[Two proof-checked binaries](docs/search.md#what-the-first-search-shows)
+from `3027b846` and `f5f946ae` reproduced the six-frame result. The latter
+had SHA-256 `e1988ac51d0065a8741759ba5cf08c396c09933cf6fe20b3acc77d8f9e90bf50`.
+For both runs the theorem starts at the supplied state. Host code loaded
+the image and movie, selected power-on settings and ran the 195-frame
+prefix outside that theorem.
+
 ### 2. Live Proof × Game Interface (Speed Envelope, 21-Frame Bus & 2 KiB RAM Heatmap)
 
 ![Live physics envelope, Sprite-0 split, 21-frame rule dial, and 2 KiB RAM heatmap on World 1-1](docs/media/smb-1-1-physics.gif)
@@ -98,8 +105,8 @@ A selection of proved, search-established, and target statements over `ratnes`'s
 | **APU non-interference** | `ObsEq(a, b) ⇒ irq/dmc/$4015` identical forever (**55 of 101** sound fields invisible to CPU) | **Proved** on APU ([Observability.antt](crates/apu/proofs/Observability.antt)); console lift open |
 | **Controller & DMA isolation** | Buttons enter only via `$4016/$4017`; OAM DMA takes strictly `513/514` cycles; counters never steer | **Proved** ([Theorems.antt](crates/nes/proofs/Theorems.antt)) |
 | **Exact dedup & codecs** | `SeenTable` compares full keys; APU (unconditional), cart & CPU codecs round-trip with injective keys | **Proved** ([TableFunctional.antt](crates/search/proofs/TableFunctional.antt), `StateCodec.antt`) |
-| **Local lower bound (+1 px)** | From the single state after #1715's first 195 frames, no path shorter than six reaches `$006D:$0086 ≥ $0029` over `-,R,RB,RA,RBA,A,B,L` held one frame each on pad 1 with pad 2 released and Reset off. Check only the root and each frame end, requiring `$000E ≠ $0B` throughout those checks including the goal. | **Search-established**, conditional on agreement with one CPU clock function on every checker cycle ([details](docs/search.md)) |
-| **Full-run upper bound** | `∃ u_1715` from `press:T` (f40) to `Victory` (f17,865) in `17,826` frames (`4:56.611`) | **Replay-verified** ([docs/timing.md](docs/timing.md)) |
+| **Local lower bound (+1 px)** | From the single state after #1715's first 195 frames, no path shorter than six reaches `$006D:$0086 ≥ $0029` over `-,R,RB,RA,RBA,A,B,L` held one frame each on pad 1 with pad 2 released and Reset off. Check only the root and each frame end, requiring `$000E ≠ $0B` throughout those checks including the goal. | **Search-established**, conditional on one CPU clock function on every checker cycle. The [host supplied the root](docs/search.md#what-the-first-search-shows). |
+| **Full-run upper bound** | `∃ u_1715` from `press-any:T` (f40) to `Victory` (f17,865) in `17,826` frames (`4:56.611`) | **Replay-verified** ([docs/timing.md](docs/timing.md)) |
 | **State-key bisimulation** | `key(s₁) ≡ key(s₂) ⇒ ∀ u*, key(run(s₁, u*)) ≡ key(run(s₂, u*))` | **Target** (awaits CPU cycles + PPU spec) |
 | **Lifted `L` (`R1`) & checker (`R3`)** | Project `Nes::cycle` to instruction machine `L`; check finite abstract lower-bound certificate `h` | **Target** ([docs/optimality.md](docs/optimality.md), [docs/mario-proofs.md](docs/mario-proofs.md)) |
 | **Global optimality (`T*`)** | `∃ u*` reaching victory in `T*` ∧ `∀ u` reaching victory, `elapsed(u) ≥ T*` | **Ultimate goal** |
