@@ -918,6 +918,49 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("ok", proc.stdout)
 
+    def test_clock_coverage(self):
+        """A single bad receipt must disable the fixed-clock conclusion."""
+        rom = Path(self.tmp.name) / "flags.nes"
+        success = b"CPU clock checked on the prefix and every replayed edge."
+        maybe = b"CPU clock agreement remains conditional for the "
+
+        def run(code, start, moves="-", expect=1, path=None):
+            prg = bytearray(16384)
+            body = bytes.fromhex(code)
+            prg[:len(body)] = body
+            prg[-6:] = bytes.fromhex("0080 0080 0080")
+            rom.write_bytes(harness.ines(prg, mapper=0))
+            result = harness.ratnes(
+                "search", str(rom), "--buttons", moves, "--max-depth", 1,
+                "--start-movie", str(path or self.start_movie), "--start-frames", start,
+                "--goal", "eq:0010:01",
+            )
+            self.assertEqual(result.returncode, expect, result.stderr + result.stdout)
+            self.assertEqual(result.stdout.count(b"CPU clock checked") + result.stdout.count(maybe), 1)
+            return result.stdout
+
+        # Both sides succeed, one fails, or both fail. $80 is a
+        # two-byte unofficial NOP. $02 jams the instruction sequencer.
+        self.assertIn(success, run("ea 4c0080", 2))
+        self.assertIn(maybe + b"prefix.", run("8000 4c0280", 2))
+        self.assertIn(maybe + b"edges.", run("8000 4c0280", 0))
+        self.assertIn(maybe + b"prefix and edges.", run("8000 4c0080", 1))
+        self.assertIn(maybe + b"prefix and edges.", run("02", 1))
+
+        # The first, losing edge executes $80. The second wins without
+        # it. Monitoring only the winning replay would miss this.
+        game = "a901 8d1640 ad1640 2901 f005 8000 4c0080 a901 8510 4c0080"
+        lost = run(game, 0, moves="A,-", expect=0)
+        self.assertIn(b"found depth 1 moves -", lost)
+        self.assertIn(maybe + b"edges.", lost)
+        self.assertIn(success, run(game, 0, moves="-", expect=0))
+
+        reset = Path(self.tmp.name) / "pressed.rnm"
+        write_empty_rnm(reset, frames=0)
+        with reset.open("a", encoding="utf-8") as f:
+            f.write("f r ........ -\n" + "f . ........ -\n" * 2)
+        self.assertIn(maybe + b"prefix.", run("ea 4c0080", 3, path=reset))
+
     def test_shortest_path_direct_and_replay(self):
         out_movie = os.path.join(self.tmp.name, "direct.rnm")
         proc = harness.ratnes(
@@ -933,6 +976,7 @@ class SearchTests(unittest.TestCase):
         stdout = proc.stdout.decode("utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace") + stdout)
         self.assertIn("found depth 2 moves R,R\n", stdout)
+        self.assertIn("CPU clock checked on the prefix and every replayed edge.", stdout)
         self.assertIn("Every sequence of the given moves shorter than depth 2 was tried", stdout)
         self.assertIn("replays every recorded edge", stdout)
         self.assertIn("Controller 1 holds one move for a whole frame", stdout)

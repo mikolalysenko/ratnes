@@ -104,11 +104,24 @@ Keeping the graph and predecessor tree costs space across **all** layers.
 total memory. Exceeding it stops the search immediately. No unvisited move
 is counted as a loss.
 
-The hosted proof establishes the graph checks and the conditional conclusion
-for the console's [cycle specification](../crates/nes/specs/MemoryMap.antt).
-The proof checks the first vblank change and derives independence from
-prior output. It assumes that every recorded CPU step agrees with the
-same CPU clock function on the supplied data and lines.
+The graph proof uses the console's
+[cycle specification](../crates/nes/specs/MemoryMap.antt). It checks
+the first vblank change and derives independence from prior output.
+The checker also observes the CPU on the prefix and on **all** recorded
+edges, including losing moves. Read the clock line with the verdict.
+
+* **CPU clock checked** means the monitor established agreement with
+  the same function `cpu_clock_fn` on both parts. This discharges the
+  CPU premise of the search theorem for this model. The
+  [direct proof](semantics-search.md#comparing-other-executions-of-the-same-input)
+  also excludes every shorter qualifying replay allowed by the
+  public frame contract.
+* **CPU clock agreement remains conditional** names the part that
+  failed the guard. A Reset command, a jammed CPU or an unofficial
+  instruction can trigger this message. The raw search can still find
+  a movie, but using its lower bound would require proving agreement
+  on those calls separately.
+
 [The prefix proof](semantics-search.md#from-a-movie-prefix-to-the-root)
 uses that same clock and starts from the configured boot state, decoded
 commands and frame count supplied by the host. No correctness assumption
@@ -243,7 +256,7 @@ These are observations about the named binaries. In both builds the
 solver theorem starts at the supplied state. Host code loaded the image
 and movie, selected power-on settings and played the 195 frames. Those
 steps lie outside the theorem for these measurements. The solver's
-remaining machine hypothesis is pointwise CPU clock agreement.
+remaining machine hypothesis for those binaries is pointwise CPU clock agreement.
 
 Assuming every recorded CPU step agrees with the same CPU clock
 function, no shorter admissible sequence in this alphabet reaches the

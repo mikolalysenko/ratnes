@@ -382,3 +382,42 @@ positions 7, 8 and 9, after its original seven components. These
 are the hypotheses used by `ClockFn.cpu_clock_eq_fn`. A held fetch
 can see a DMA byte that would be an unofficial instruction if
 executed. The guard on the byte applies only to a granted fetch.
+
+### Observing the CPU clock
+
+[`nes::watch::frame`](../crates/nes/src/watch.rt) is an opt-in
+observer. It calls the same `Nes::cycle` and stops at the first
+change to the vblank counter, even if the guard has failed.
+[`Walk`](../crates/nes/specs/Walk.antt) records the unfinished
+prefix or the first complete frame. Its two conclusions give an
+execution unconditionally and a monitored execution on success.
+The observer adds no fields to the console or its savestate.
+
+On each cycle the observer checks that Reset is low, the previous
+Reset latch is clear and the CPU satisfies the
+[sequencer guard](semantics-cpu.md#checking-the-sequencer).
+On a possible fetch it steps a copy of the DMA unit with the
+current parity and a read. For a fetch the pin contract guarantees
+this direction. Only if the CPU owns this cycle is the returned
+internal bus interpreted as an opcode.
+
+[`WatchData.retain`](../crates/nes/specs/WatchData.antt) ties that
+byte to the actual data argument of `Cpu::clock`, including the
+late sprite bits on a PPUSTATUS read. It also identifies the
+pre-clock CPU through all the intervening bus and device updates.
+[`WatchStep.checked`](../crates/nes/specs/WatchStep.antt) then uses
+`cpu_pins_eq_fn` and `cpu_clock_eq_fn` on the cycle receipt.
+[`Watch.Checks`](../crates/nes/specs/Watch.antt) retains the
+fetch observation and that clock equality at every step. Its
+`Determinate` component also covers **any** cycle satisfying the
+contract from the same console, input and output buffers. This
+allows a second replay to use its own witnesses for each call.
+[`SameFrame`](../crates/exact/proofs/SameFrame.antt) extends the
+argument to different initial output buffers for a whole frame.
+
+[`WatchTests`](../tests/test_nes.py) exercises all 256 opcode bytes
+on the final cycle, the same jam opcode before and after a DMA stall,
+an unofficial instruction that finishes before the boundary, Reset
+and a program using both controllers and both DMA engines. It
+compares the entire returned console and the audio and video buffers
+with `run_frame` on both acceptance and rejection.

@@ -7,7 +7,7 @@ A caller can supply the starting state directly or derive it from one
 [fixed movie prefix](#from-a-movie-prefix-to-the-root). Neither theorem
 asserts reachability from every power-on configuration.
 
-[`exact::solve`](../crates/exact/src/lib.rt) has six postconditions.
+[`exact::solve`](../crates/exact/src/lib.rt) has eight postconditions.
 
 | Clause | What it establishes |
 |---|---|
@@ -16,6 +16,8 @@ asserts reachability from every power-on configuration.
 | `sound` | Intermediate implication from a graph interpretation to the verdict. |
 | `console` | Intermediate implication from frame behavior and output independence to the verdict. |
 | `machine` | The checker supplies a cycle trace for each replayed frame. Given CPU clock agreement below, the verdict holds for `nes_cycle_hooks`. |
+| `verified` | If the monitor succeeds on all recorded calls, the verdict holds for `machine cpu_clock_fn`. |
+| `direct` | Under that same check, the lower bound covers every competing sequence of frame receipts. The winner works with any prior output buffer. |
 | `final_ram` | For a win, a separate replay ends in RAM satisfying the goal and avoidance tests. |
 
 Only one-frame exhaustive search takes this path. The CLI parser, movie
@@ -102,7 +104,7 @@ and the row records its depth. Edge `j` stores the actual pad byte in column
    and constructs a winning execution along the stored walk.
 4. [`review`](../crates/exact/src/audit.rt) starts a separate pass with
    the root. For **each recorded edge**, it copies a representative,
-   calls `run_frame` on the labelled move and classifies the resulting RAM.
+   calls `watch::frame` on the labelled move and classifies the resulting RAM.
    A `Cut` requires an avoided state, a `Hit` a winning state and a `Next`
    a live state equal to the target. The first reference to a new node
    must use the next available number. The checker keeps its own copy of
@@ -128,15 +130,16 @@ until its row finishes, then releases it. The slot invariant requires
 its first element, when present, to agree with the stamp. Each frame
 call records its source, input, destination and both output buffers.
 Its `played` field carries the starting counter range and the public
-`Nes::run_frame` execution proof. `seal` lifts this invariant of every
+`nes_run_frame_post` execution proof. `seal` lifts this invariant of every
 call in the slice to the book, even after failed reviews.
 `Seen` keeps those values in the logic without copying them into the
-runtime graph.
+runtime graph. The `official` flag is the only part of each receipt
+that must be stored at runtime. The slot and graph data are separate.
 
 [`copies.rt`](../crates/exact/src/copies.rt) strips the PRG, CHR and
 trainer vectors. It replaces the image with the root's image before
 executing a frame. The public ROM preservation postcondition of
-`run_frame` and [`Structural.restore`](../crates/exact/proofs/Structural.antt)
+`watch::frame` and [`Structural.restore`](../crates/exact/proofs/Structural.antt)
 justify this even when the cartridge has RAM. Mapper state and cartridge
 RAM always stay with the representative.
 
@@ -202,7 +205,8 @@ before it quantifies over a CPU model. A witness contains a positive
 number of individual cycles with the same input. Each intermediate
 vblank count equals the starting count. The terminal count differs.
 `Seen::of` alone cannot prove this. The proof of the `played` field
-uses `Nes::run_frame`'s `exec_sem` clause.
+uses the unconditional `receipt` clause of `nes::watch::frame`. It has
+the same statement as `Nes::run_frame`'s `exec_sem` clause.
 
 [`Executable.walk`](../crates/exact/proofs/Executable.antt) inducts on
 that concrete witness. [`Wrap.sync`](../crates/exact/proofs/Wrap.antt)
@@ -223,7 +227,7 @@ two more conditions with the public
   matching CPU calls, the core, output and wrapped increment all
   agree with the specification. No additional frame law is needed.
 
-**The remaining condition is CPU clock agreement.** For arbitrary
+**The general theorem takes CPU clock agreement as a premise.** For arbitrary
 `CpuHooks`, `Follows` requires agreement of the pins, write direction
 and CPU result on the recorded steps. The stronger specialization
 `machine clock` chooses the pins from `cpu_pins_exact`, including
@@ -252,7 +256,7 @@ They make no claim about `Nes::run_frame`.
 
 ## From a movie prefix to the root
 
-The CLI calls [`exact::prefix::play`](../crates/exact/src/prefix.rt)
+The CLI calls [`exact::prefix::inspect`](../crates/exact/src/prefix.rt)
 before `solve`. Its inputs are one configured console `boot`, a list
 of per-frame commands and a count `j`. Each command gives both pads,
 Reset and a power flag. Power restores `boot` immediately before the
@@ -292,6 +296,70 @@ movie. The [CLI tests](../tests/test_search.py) compare saved states
 against `ratnes run` on short movies including power, Reset, truncation
 and neutral padding. They also replay a witness on an ambiguous mapper 4
 image where the result depends on `--board-revision`.
+
+### Discharging CPU agreement on a particular run
+
+[`nes::watch::frame`](../crates/nes/src/watch.rt) calls the ordinary
+`Nes::cycle`. It checks the incoming CPU, Reset and the actual opcode
+of every granted fetch. The checks continue through the cycle that
+changes the vblank counter. See the
+[console observer](semantics-nes.md#observing-the-cpu-clock).
+A failure is sticky for the frame. The frame still completes.
+
+For every successful frame the `observed` field of `Call` supplies
+[`Observed`](../crates/exact/specs/Monitor.antt), including the
+initial counter range, the actual frame execution and the checked
+cycles of that very execution. `audit::covered` tests every flag.
+[`Monitor.receipt`](../crates/exact/proofs/Monitor.antt) projects the
+clock fact of each cycle and supplies both `Logged` and `Aligned`
+for the slice. No uniqueness of an arbitrary proof object is needed.
+
+* `prefix::inspect` supplies `Starting` for `cpu_clock_fn` when its
+  flag is true. `play` still returns just the original receipts.
+* `solve` supplies `Proved` for that same clock when its flag is true.
+  A `StateLimit`, `RestoreFailed` or `InvalidEvidence` verdict still
+  carries no bound, even if every recorded call passed.
+* `Monitor.answer` combines both conclusions at the same intermediate
+  state. A prefix execution exists, and the verdict applies at every
+  endpoint of that prefix in the model. The CPU premise in `Start.answer`
+  is now discharged for this function and these calls.
+
+The CLI only reports clock coverage for a definite verdict. The tests
+include a two-move graph where the losing move executes an unofficial
+opcode and the winner avoids it. Monitoring just the selected path
+would incorrectly report full coverage.
+
+### Comparing other executions of the same input
+
+There is a stronger interpretation of those same checked edges.
+[`Direct.Answer`](../crates/exact/specs/Direct.antt) quantifies over
+`nes_run_frame_post` directly. A competitor may choose a different
+output buffer and any legal receipt at every frame. It does not
+have to present a CPU function or pass the monitor. On a win, the
+reported input has an execution from every prior output buffer
+and all such executions reach the same console state.
+
+1. [`SameFrame.same`](../crates/exact/proofs/SameFrame.antt)
+   compares the checked call with another call on exactly the same
+   console and input. `replace` changes the prior output without
+   affecting the bus or the CPU. `Determinate` forces the other
+   CPU result. All four wrapping counters agree. `unique` applies
+   this argument repeatedly, until both calls have to stop on
+   the same first change in the vblank counter.
+2. [`Replays.table`](../crates/exact/proofs/Replays.antt) attaches
+   the root's immutable ROM to the saved node. An accepted live
+   edge proves equality of the entire resulting console, counters
+   included. This would need another argument if the audit ever
+   removed counters from its comparison.
+3. [`DirectProof.answer`](../crates/exact/proofs/DirectProof.antt)
+   follows the recorded winner and uses coverage to exclude every
+   shorter qualifying input. `join` also applies the answer to
+   every legal replay of the supplied prefix, including power
+   commands and the host's clearing of the lag indicator.
+
+The two `direct` clauses use the same flags as `verified`. They do
+not broaden the suffix alphabet, relax avoidance, or supply a
+bound after a state limit.
 
 ## Controller timing
 
