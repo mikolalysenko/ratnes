@@ -148,6 +148,17 @@ fn replayable(m: &Movie, count: usize, whole: bool) -> bool {
     true
 }
 
+fn entries(start_movie: &Movie, start_frames: usize) -> Vec<Entry> {
+    let mut frames = Vec::new();
+    let mut f = 0;
+    while f < start_frames && f < start_movie.frames.len() {
+        let fr = start_movie.frames[f];
+        frames.push(Entry { input: Input { pads: fr.pads, reset: fr.reset }, power: fr.power });
+        f += 1;
+    }
+    frames
+}
+
 fn build_start_state(
     rom: cart::Rom,
     revision: Option<Mmc3Revision>,
@@ -168,13 +179,7 @@ fn build_start_state(
     // https://www.nesdev.org/wiki/MMC6
     crate::run::apply_board_revision(&mut nes, revision);
     let mut out = Output::new();
-    let mut frames = Vec::new();
-    let mut f = 0;
-    while f < start_frames && f < start_movie.frames.len() {
-        let fr = start_movie.frames[f];
-        frames.push(Entry { input: Input { pads: fr.pads, reset: fr.reset }, power: fr.power });
-        f += 1;
-    }
+    let frames = entries(start_movie, start_frames);
     let trace = exact::prefix::inspect(&mut nes, &mut out, &frames, start_frames);
     Ok((nes, out, trace.official))
 }
@@ -448,7 +453,6 @@ fn print_claim(found: bool, depth: u64, opts: &Options) {
             "The checker replays every recorded edge. Controller 1 holds one move for a whole frame.\n\
              Controller 2 is released and Reset is off. Test RAM only at the root and each frame end,\n\
              including the goal. Any avoid match at those boundaries disqualifies the path.\n\
-             The host supplies the boot state, movie commands and prefix length.\n\
              Prefix replay and the search must agree on the same CPU clock.\n\
              The proof checks the first vblank change and shows that prior output\n\
              cannot affect the next core state or vblank timing. Unless checked above, the bound assumes every CPU step\n\
@@ -587,6 +591,22 @@ pub fn command(args: &[String]) -> ExitCode {
         Ok(r) => r,
         Err(()) => return ExitCode::FAILURE,
     };
+    run_search(rom, &image, revision, start_movie, start_frames, opts)
+}
+
+fn run_search(
+    rom: cart::Rom, image: &[u8], revision: Option<Mmc3Revision>,
+    start_movie: Movie, start_frames: usize, opts: Options,
+) -> ExitCode {
+    let po = crate::run::to_nes_power_on(start_movie.header.power_on);
+    let blank = match po.ram {
+        nes::RamInit::Fill(x) => x == 0,
+        nes::RamInit::Stripes => false,
+    };
+    if opts.hold == 1 && opts.beam.is_none() && revision.is_none()
+        && start_movie.events.is_empty() && blank {
+        return image_search(image, rom.header.region, po, &start_movie, start_frames, &opts);
+    }
     let (mut nes, mut out, prefix_ok) = match build_start_state(rom, revision, &start_movie, start_frames) {
         Ok(pair) => pair,
         Err(()) => return ExitCode::FAILURE,
@@ -604,16 +624,17 @@ pub fn command(args: &[String]) -> ExitCode {
         ));
     }
     if opts.beam.is_none() && opts.hold == 1 {
-        return run_exact(&nes, &image, &start_movie, start_frames, prefix_ok, &opts);
+        let report = exact::solve(nes.clone(), &query(&opts));
+        return emit_exact(&nes, image, &start_movie, start_frames, prefix_ok, false, &opts, report);
     }
     if is_avoided(&nes.ram, &opts.avoids) {
         return print_not_found(opts.max_depth.unwrap_or(0), &opts, true);
     }
     if is_goal(&nes.ram, &opts.goals) {
-        return finish_found(0, 0, &[], &image, &nes, &start_movie, start_frames, &opts);
+        return finish_found(0, 0, &[], image, &nes, &start_movie, start_frames, &opts);
     }
 
-    run_bfs(&mut nes, &mut out, &image, &start_movie, start_frames, &opts)
+    run_bfs(&mut nes, &mut out, image, &start_movie, start_frames, &opts)
 }
 
 fn print_clock(prefix_ok: bool, edges_ok: bool) {
@@ -625,23 +646,40 @@ fn print_clock(prefix_ok: bool, edges_ok: bool) {
     }
 }
 
-fn run_exact(
-    nes: &Nes,
-    image: &[u8],
-    start_movie: &Movie,
-    start_frames: usize,
-    prefix_ok: bool,
-    opts: &Options,
-) -> ExitCode {
+fn query(opts: &Options) -> Query {
     let mut moves = Vec::new();
     for mv in &opts.moves {
         moves.push(mv.bits);
     }
-    let q = Query {
+    Query {
         moves, goals: opts.goals.clone(), avoids: opts.avoids.clone(),
         depth: opts.max_depth.unwrap_or(0), max_states: opts.max_states,
+    }
+}
+
+fn image_search(
+    image: &[u8], region: cart::Region, po: nes::PowerOn,
+    start_movie: &Movie, start_frames: usize, opts: &Options,
+) -> ExitCode {
+    let movie = entries(start_movie, start_frames);
+    let r = match exact::from_image(image, region, po, &movie, start_frames, &query(opts)) {
+        Ok(r) => r,
+        Err(exact::image::Reject::Board) => {
+            crate::say("ratnes: this cartridge board is not supported yet\n");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => {
+            crate::say("ratnes: search: image or power settings rejected; no verdict\n");
+            return ExitCode::from(3);
+        }
     };
-    let report = exact::solve(nes.clone(), &q);
+    emit_exact(&r.start, image, start_movie, start_frames, r.prefix.official, true, opts, r.report)
+}
+
+fn emit_exact(
+    nes: &Nes, image: &[u8], start_movie: &Movie, start_frames: usize,
+    prefix_ok: bool, from_image: bool, opts: &Options, report: exact::Report,
+) -> ExitCode {
     for s in &report.layers {
         crate::print(&format!(
             "depth {} states {} expanded {} duplicates {} avoided {}\n",
@@ -649,16 +687,26 @@ fn run_exact(
         ));
     }
     match &report.verdict {
-        Verdict::Found(_) | Verdict::Exhausted => print_clock(prefix_ok, report.official),
+        Verdict::Found(_) | Verdict::Exhausted => {
+            if from_image {
+                crate::print("Boot checked from image bytes, selected region and zero-fill settings.\n\
+                              The host supplies the movie commands and prefix length.\n");
+            } else {
+                crate::print("The host supplies the boot state, movie commands and prefix length.\n");
+            }
+            print_clock(prefix_ok, report.official);
+        }
         _ => {}
     }
     match report.verdict {
         Verdict::Found(path) => finish_found(
             path.len() as u64, 1, &path, image, nes, start_movie, start_frames, opts,
         ),
-        Verdict::Exhausted => print_not_found(q.depth, opts, is_avoided(&nes.ram, &opts.avoids)),
+        Verdict::Exhausted => print_not_found(
+            opts.max_depth.unwrap_or(0), opts, is_avoided(&nes.ram, &opts.avoids),
+        ),
         Verdict::StateLimit(d) => {
-            crate::print(&format!("stopped at depth {}: layer exceeds {} states\n", d, q.max_states));
+            crate::print(&format!("stopped at depth {}: layer exceeds {} states\n", d, opts.max_states));
             ExitCode::from(2)
         }
         Verdict::RestoreFailed(d) => {

@@ -15,7 +15,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 **Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs with a verdict on supported boards, 192 of 193 pass (`145 / 156` on TASVideos NESAccuracyTests, `98.6%` of 147 judged), and **all 147 of 147 AccuracyCoin tests pass**; [each outcome is recorded](tests/expected) and may only improve, and [how other emulators score on the same tests](docs/comparison.md) is set beside it. All 8 *Super Mario Bros.* TASVideos publications under 60,000 frames replay with zero leads across Mesen 2.1.1, Nestopia 2.0.0 and FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)); TASVideos #1715 (`17,868` frames) matches Mesen 2.1.1 bit-for-bit across all 36,593,664 RAM bytes and takes `17,826` frames (`0:04:56.611`) from Start to the axe by [the project's clock](docs/timing.md). The program writes pictures, sound, movies, savestates and exact run times, can be [watched and played in a browser](tools/play), and can search input sequences exhaustively a few frames deep or heuristically further. Six cartridge boards are written.
 
-**Proved.** Every function of all nine machine crates (`859` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`67` methods + unconditional codec + 55/101-field observability), cartridge boards (`8` boards + `Cart::new` + codec + NROM immutability), PPU (`63/63` machine functions + `20` theorem groups covering frame lengths, VBlank/NMI timing, warm-up lock, and all-board ROM invariance), CPU (official ops/flags, 256-entry decode, exact bus pins for all 256 opcodes, `CPU7/8` clock function, sequencer monitor, codec, core ranges), movie `.rnm`/FM2 round-trips, console clock/DMA/ports/memory map (`66` theorems) and `NES9`/`cycle_sem`/`exec_sem`/`watch::frame`, exact search (`SeenTable` + edge-replaying BFS checker + `Direct.Answer` with no CPU premise), and the lifted-machine pipeline (`crates/lift`: **Theorem `R1` discharged on `main`** via `R1Console.lower`/`.exact` with no `Chips` premise, plus **Theorem `R3` byte-level verifier** `verify_certificate_claim`) are specified and proved in `116,878` lines of AnTT with zero axioms and zero `unsafe`. Using the hosted job's proof-checked `liftcheck` binary, the end-to-end `R1 + R3` pipeline has already accepted **`152` frames on the theorem's `from-start` clock** for *Super Mario Bros.* (`225 s`, `738 MiB` peak); scaling from startup/loading (`152f`) into active gameplay (`16,398`-step potential → `T*`) is next. [Claims](docs/properties.md), [semantics-r1.md](docs/semantics-r1.md), and [optimality.md](docs/optimality.md) have the full status, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Proved.** Every function of all nine machine crates (`859` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`67` methods + unconditional codec + 55/101-field observability), cartridge boards (`8` boards + `Cart::new` + codec + NROM immutability), PPU (`63/63` machine functions + `20` theorem groups covering frame lengths, VBlank/NMI timing, warm-up lock, and all-board ROM invariance), CPU (official ops/flags, 256-entry decode, exact bus pins for all 256 opcodes, `CPU7/8` clock function, sequencer monitor, codec, core ranges), movie `.rnm`/FM2 round-trips, console clock/DMA/ports/memory map (`66` theorems) and `NES9`/`cycle_sem`/`exec_sem`/`watch::frame`, exact search (`SeenTable` + edge-replaying BFS checker + `Direct.Answer` with no CPU premise), and the lifted-machine pipeline (`crates/lift`: **Theorem `R1` discharged on `main`** via `R1Console.lower`/`.exact` with no `Chips` premise, plus **Theorem `R3` byte-level verifier** `verify_certificate_claim`) are specified and proved in `116,650` lines of AnTT with zero axioms and zero `unsafe`. Using the hosted job's proof-checked `liftcheck` binary, the end-to-end `R1 + R3` pipeline has already accepted **`152` frames on the theorem's `from-start` clock** for *Super Mario Bros.* (`225 s`, `738 MiB` peak); scaling from startup/loading (`152f`) into active gameplay (`16,398`-step potential → `T*`) is next. [Claims](docs/properties.md), [semantics-r1.md](docs/semantics-r1.md), and [optimality.md](docs/optimality.md) have the full status, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Progress & Data at a Glance
 
@@ -39,7 +39,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `306` commits (`202,248` total lines: `33,535` Rattle `.rt`, `116,878` AnTT specs & proofs, `35,897` Python tests & comparison harness, `15,938` docs):
+Built across `301` commits (`201,841` total lines: `33,535` Rattle `.rt`, `116,650` AnTT specs & proofs, `35,770` Python tests & comparison harness, `15,886` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -47,12 +47,12 @@ Built across `306` commits (`202,248` total lines: `33,535` Rattle `.rt`, `116,8
 | `crates/cart` | 2,055 | 2,677 | 1,594 | 86 (`0`) | **100%** (6 boards + `Cart::new` + codec + NROM immutability) |
 | `crates/cpu` | 5,424 | 16,617 | 12,759 | 89 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**, **`CPU7/8` clock fn**, `monitor.rt`, core ranges |
 | `crates/exact` | 1,172 | 961 | 3,204 | 68 (`0`) | Verified BFS search, edge-replaying checker, prefix inspect, and **`Direct.Answer` (no CPU premise)** ([semantics-search.md](docs/semantics-search.md)) |
-| `crates/lift` | 5,832 | 3,173 | 34,997 | 226 (`0`) | **Theorem `R1` discharged (`R1Console.lower`/`.exact`, no `Chips` premise)** + **Theorem `R3` Round 5** (`verify_certificate_claim`, **CI accepted `152f`**; [semantics-r1.md](docs/semantics-r1.md), [semantics-lift.md](docs/semantics-lift.md)) |
-| `crates/nes` | 2,085 | 5,827 | 2,257 | 79 (`0`) | **`NES9` devices/power-on**, clock, DMA (`513/514`), ports & bus; `cycle_sem`, `exec_sem`, `watch::frame`; `66` exported theorems |
+| `crates/lift` | 5,832 | 3,153 | 34,790 | 226 (`0`) | **Theorem `R1` discharged (`R1Console.lower`/`.exact`, no `Chips` premise)** + **Theorem `R3` Round 5** (`verify_certificate_claim`, **CI accepted `152f`**; [semantics-r1.md](docs/semantics-r1.md), [semantics-lift.md](docs/semantics-lift.md)) |
+| `crates/nes` | 2,085 | 5,827 | 2,256 | 79 (`0`) | **`NES9` devices/power-on**, clock, DMA (`513/514`), ports & bus; `cycle_sem`, `exec_sem`, `watch::frame`; `66` exported theorems |
 | `crates/search` | 723 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,840 | 2,292 | 10,228 | 98 (`0`) | Total parsers (`.rnm`, FM2), **both formats' round trips proved**, SHA-256/MD5, reduced rational clock |
 | `crates/ppu` | 2,891 | 7,609 | 7,798 | 89 (`0`) | **63/63** machine fns specified + **20** theorem groups (VBlank/NMI/warmup + all-board ROM invariance; [semantics-ppu.md](docs/semantics-ppu.md)); `state.rt` codec total |
-| **Total (`crates/`)** | **24,985** | **40,746** | **76,129** | **859 (`0`)** | `+ 6,041` host `src/*.rt`, `2,509` `tools/*.rt`, `3` tool proof lines *(+ `33.6k` untrusted C measurement/attack tools in `tools/lift/`)* |
+| **Total (`crates/`)** | **24,985** | **40,726** | **75,921** | **859 (`0`)** | `+ 6,041` host `src/*.rt`, `2,509` `tools/*.rt`, `3` tool proof lines *(+ `33.6k` untrusted C measurement/attack tools in `tools/lift/`)* |
 
 ## Live Gameplay & Proof Debug Overlays
 
@@ -63,11 +63,11 @@ Each clip below overlays live `ratnes` RAM telemetry, hardware-proof indicators,
 ![Exhaustive BFS lower bound on World 1-1 frames 194-200](docs/media/smb-1-1-bound.gif)
 
 From the single state after 195 frames of TASVideos #1715, the sequence
-`R,R,R,RB,R,R` reaches horizontal coordinate `$0029` from `$0028` in six
+`R,R,R,RB,R,R` reaches `X = $006D:$0086 = $0029` from `$0028` in six
 frames on replay. The search allows only `-,R,RB,RA,RBA,A,B,L`, each
 held on controller 1 for a whole frame, with controller 2 released and
-Reset off. Test RAM only at the root and each frame end. Require the
-player state byte not to hold the dying value at every one of those boundaries, including the goal.
+Reset off. Test RAM only at the root and each frame end. Require
+`$000E ≠ $0B` at every one of those boundaries, including the goal.
 
 **No shorter sequence in that search reaches `X ≥ $0029`**, assuming
 each CPU step in the [checker](docs/semantics-search.md) agrees with
@@ -88,13 +88,13 @@ prefix outside that theorem.
 
 ![Live physics envelope, Sprite-0 split, 21-frame rule dial, and 2 KiB RAM heatmap on World 1-1](docs/media/smb-1-1-physics.gif)
 
-Visualizes where formal console and game properties touch live gameplay: the horizontal speed ceiling (`≤ +40`, i.e. `2.5 px/frame`) projecting a 20-frame forward reachability cone ahead of Mario, PPU scanline 31's Sprite-0 split (`$2002`), the 21-frame-rule bus countdown, and a live `64×32` heatmap of all 2,048 internal RAM bytes alongside proved hardware invariants (`NROM` ROM immutability, `55/101` APU fields masked by `ObsEq`, `3` PPU dots/cycle, and `513/514`-cycle OAM DMA).
+Visualizes where formal console and game properties touch live gameplay: the horizontal speed ceiling (`$0057 ≤ +40`, i.e. `2.5 px/frame`) projecting a 20-frame forward reachability cone ahead of Mario, PPU scanline 31's Sprite-0 split (`$2002`), the 21-frame-rule bus countdown (`$077F`), and a live `64×32` heatmap of all 2,048 internal RAM bytes alongside proved hardware invariants (`NROM` ROM immutability, `55/101` APU fields masked by `ObsEq`, `3` PPU dots/cycle, and `513/514`-cycle OAM DMA).
 
 ### 3. Upper-Bound Certificate (`17,826 frames` · World 8-4 Bowser's Axe)
 
 ![World 8-4 Bowser's Axe victory predicate and exact master clock](docs/media/smb-8-4-axe.gif)
 
-Tracks the end condition of [docs/optimality.md](docs/optimality.md) firing at frame `17,865` on `ratnes`'s exact master clock: **`17,826 frames`** from first Start press to the axe = **`296 + 12,039,893 / 19,687,500 s`** (`0:04:56.611`, `6,370,407,156` master ticks; [docs/timing.md](docs/timing.md)).
+Tracks the victory predicate (`ram[$075F] = 0x07 ∧ ram[$075C] = 0x03 ∧ ram[$0770] = 0x02`) firing at frame `17,865` on `ratnes`'s exact master clock: **`17,826 frames`** from first Start press to the axe = **`296 + 12,039,893 / 19,687,500 s`** (`0:04:56.611`, `6,370,407,156` master ticks; [docs/timing.md](docs/timing.md)).
 
 ## Formal Statements About *Super Mario Bros.*
 
@@ -110,7 +110,7 @@ A selection of proved, search-established, and target statements over `ratnes`'s
 | **Exact dedup & codecs** | `SeenTable` compares full keys; APU (unconditional), cart & CPU codecs and `.rnm`/FM2 movies round-trip | **Proved** ([TableFunctional.antt](crates/search/proofs/TableFunctional.antt), `StateCodec.antt`, `crates/movie/proofs/`) |
 | **Lifted machine (`R1`)** | Every Reset-free NTSC console run projects to **L** (`≤` console ticks) or fails `safe_instr` | **Proved & discharged on `main`** (`R1Console.lower`/`.exact`, **no `Chips` premise**; scope: NTSC NROM, `vblank=false`, US NES pads; [semantics-r1.md](docs/semantics-r1.md)) |
 | **Certificate checker (`R3`) & `152f` bound** | `verify_certificate_bytes(prg, bytes) = Ok(T) ⇒ GameBoundSafe(L, T)` + `R1Console.lower` | **Proved on `main`** ([semantics-lift.md](docs/semantics-lift.md)): CI proof-checked `liftcheck` (`a7e40786`) **accepted `152` frames (`from-start`)** on real SMB in `225 s` (`738 MiB`) |
-| **Local lower bound (+1 px)** | From the single state after #1715's first 195 frames, no path shorter than six reaches horizontal coordinate `≥ $0029` over `-,R,RB,RA,RBA,A,B,L` held one frame each on pad 1 with pad 2 released and Reset off. Check only the root and each frame end, requiring the player state byte not to hold the dying value throughout those checks including the goal. | **Search-established (no CPU premise)** via `Direct.Answer` & sequencer monitor (`CI run 50644058349`, `15,902` states, `365 s`). The [host supplied the root](docs/search.md#what-the-first-search-shows). |
+| **Local lower bound (+1 px)** | From the single state after #1715's first 195 frames, no path shorter than six reaches `$006D:$0086 ≥ $0029` over `-,R,RB,RA,RBA,A,B,L` held one frame each on pad 1 with pad 2 released and Reset off. Check only the root and each frame end, requiring `$000E ≠ $0B` throughout those checks including the goal. | **Search-established (no CPU premise)** via `Direct.Answer` & sequencer monitor (`CI run 50644058349`, `15,902` states, `365 s`). The [host supplied the root](docs/search.md#what-the-first-search-shows). |
 | **Full-run upper bound** | `∃ u_1715` from `press-any:T` (f40) to `Victory` (f17,865) in `17,826` frames (`17,809` L-steps, `4:56.611`) | **Replay-verified** ([docs/timing.md](docs/timing.md)) |
 | **Potential & attack campaign** | `16,398`-step executable potential survives `1.0×10⁹` transitions; `3.99×10⁹` attack steps (`0` R1 safety violations, `0` faster runs, `6` console-confirmed anomalies) | **Measured (not proved)** ([lift-gap.md](docs/lift-gap.md), [lift-attack.md](docs/lift-attack.md)); earlier untrusted C checkers (`156`/`173`) withdrawn ([#32](https://github.com/mikolalysenko/ratnes/issues/32)), all 26 attacks pinned in `test_liftcheck.py` |
 | **State-key bisimulation** | `key(s₁) ≡ key(s₂) ⇒ ∀ u*, key(run(s₁, u*)) ≡ key(run(s₂, u*))` | **Target** (optional search pruning; `R1`/`R3` and `Direct.Answer` do not depend on it) |
