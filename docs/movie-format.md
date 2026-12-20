@@ -86,6 +86,7 @@ hex-byte    = 2HEXDIG                      ; lowercase or uppercase on read; low
 | `savestate` | UTF-8 text | Embedded savestate payload (preserved from FM2) |
 | `power-on.ane-magic` | 2 hex digits | Unstable opcode ANE (`$8B`) magic byte (defaults to `ee` when absent, matching `nes::PowerOn::default()`; omitted when writing the default) |
 | `power-on.lxa-magic` | 2 hex digits | Unstable opcode LXA (`$AB`) magic byte (defaults to `ff` when absent, matching `nes::PowerOn::default()`; omitted when writing the default) |
+| `power-on.unexpected-dmc-reload` | `0` or `1` | Whether an implicit DMC stop in the same APU cycle as a load DMA triggers an unexpected 4-cycle reload DMA (defaults to `1` = post-mid-1990 RP2A03G/H; omitted when writing the default) |
 
 ### Repeatable keys
 

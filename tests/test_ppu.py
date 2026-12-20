@@ -392,13 +392,18 @@ class PpuRegisterTests(unittest.TestCase):
             "w 6 0x20",
             "w 6 0x00",
             "r 7",  # stale buffer (00), fills AB
+            "t 6",
             "r 7",  # AB, fills CD
+            "t 6",
             "r 7",  # CD
             "w 0 0x04",
             "w 6 0x20",
             "w 6 0x00",
+            "t 6",
             "r 7",  # fills AB
+            "t 6",
             "r 7",  # AB, fills EF from $2020
+            "t 6",
             "r 7",  # EF
             # Palette special case: writes mirrored byte beneath $3F00 at $2F00.
             "w 0 0x00",
@@ -410,6 +415,7 @@ class PpuRegisterTests(unittest.TestCase):
             "r 7",  # returns (0xC0 | 0x1A) = 0xDA immediately, buffers 0x99 from $2F00
             "w 6 0x20",
             "w 6 0x00",
+            "t 6",
             "r 7",  # returns buffered 0x99!
         )
         self.assertEqual(out, ["00", "AB", "CD", "00", "AB", "EF", "DA", "99"])
@@ -489,17 +495,17 @@ class PpuPaletteTests(unittest.TestCase):
             "w 1 0x00",  # rendering off
             "w 6 0x3F",
             "w 6 0x02",  # v points at $3F02 (0x38)
-            "t 2",  # pixel (0, 0)
+            "t 4",  # dot 1..2 queue x=0..1, dot 3 emits pixel (0, 0) via 2-dot out_pipe
             "px 0 0",
             # Enable greyscale (bit 0) + red & blue emphasis (0xA0)
             "w 1 0xA1",
-            "t 1",  # pixel (1, 0)
+            "t 1",  # emits pixel (1, 0) with new mask
             "px 1 0",
             # Point v outside palette -> backdrop $3F00 (0x16 & 0x30 = 0x10, emphasis 0x140 -> 0x150)
             "w 6 0x20",
             "w 6 0x00",
-            "t 1",  # pixel (2, 0)
-            "px 2 0",
+            "t 3",  # queues outside-palette backdrop, advances through 2-dot out_pipe
+            "px 4 0",
             # Greyscale also masks $2007 palette reads.
             "w 6 0x3F",
             "w 6 0x02",
@@ -509,6 +515,49 @@ class PpuPaletteTests(unittest.TestCase):
         self.assertEqual(out[1], "170")  # (0xA0 << 1) | (0x38 & 0x30) = 0x140 | 0x30
         self.assertEqual(out[2], "150")  # 0x140 | 0x10
         self.assertEqual(out[3], "30")  # top 2 bits from io_latch 0x00 + (0x38 & 0x30)
+
+    def test_ppudata_back_to_back_read_cooldown(self):
+        # https://www.nesdev.org/wiki/PPU_registers#PPUDATA
+        # Back-to-back non-rendering $2007 reads within 6 dots (e.g. indexed
+        # dummy + real read) return io_latch without refilling read_buffer or
+        # incrementing v.
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2000, [0x11, 0x22, 0x33, 0x44]),
+            "w 6 0x20",
+            "w 6 0x01",
+            "r 7",  # buffers 0x22, v -> $2002, starts 6-dot cooldown
+            "t 6",
+            "r 7",  # returns 0x22, buffers 0x33, v -> $2003, starts 6-dot cooldown
+            "t 3",  # only 1 CPU cycle later (still inside cooldown)
+            "r 7",  # suppressed: returns io_latch (0x22), v stays $2003, buffer stays 0x33
+            "t 6",  # cooldown expired
+            "r 7",  # returns 0x33, buffers 0x44, v -> $2004
+            "t 6",
+            "r 7",  # returns 0x44
+        )
+        self.assertEqual(out, ["00", "22", "22", "33", "44"])
+
+    def test_video_output_pipe_delays_grayscale_two_dots(self):
+        # https://www.nesdev.org/wiki/PPU_rendering
+        # The 2-dot output pipeline delays palette index emission relative to
+        # live PPUMASK grayscale/emphasis, and flushes x=254..255 on dots 257..258.
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x3F00, [0x16]),  # backdrop 0x16; greyscale -> 0x10
+            "w 6 0x20",
+            "w 6 0x00",  # point v outside palette so backdrop $3F00 is shown
+            "w 1 0x00",
+            "t 10",      # dot 9: x=0..6 already emitted (0x16), x=7..8 in out_pipe
+            "w 1 0x01",  # enable greyscale before dot 10 emits x=7
+            "t 1",       # dot 10 emits x=7 using new greyscale mask
+            "px 6 0",
+            "px 7 0",
+            "t 248",     # finish through dot 258 (flushes x=254 and x=255)
+            "px 254 0",
+            "px 255 0",
+        )
+        self.assertEqual(out, ["016", "010", "010", "010"])
 
 
 class PpuRenderingTests(unittest.TestCase):

@@ -23,7 +23,7 @@ were needed.
 ### Coverage
 
 - **Total functions in `crates/cart`**: 69 (`#![total]`, 0 `#[partial]`)
-- **With semantic `ensures` clauses tied to `specs.*`**: **54**
+- **With semantic/codec `ensures` clauses tied to `specs.*`**: **67**
   - `crates/cart/src/board.rt`: 8 / 9 (`bank_offset`, `last_bank`, `second_last_bank`,
     `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`)
   - `crates/cart/src/board/nrom.rt`: 2 / 2
@@ -35,12 +35,11 @@ were needed.
   - `crates/cart/src/ines.rt`: 6 / 6
   - `crates/cart/src/lib.rt`: 8 / 9 (`cpu_read`, `cpu_write`, `ppu_read`, `ppu_write`,
     `ppu_addr`, `cpu_clock`, `irq`, `arrangement`)
-- **Without a semantic `ensures` clause**: **15**
+  - `crates/cart/src/state.rt`: 13 / 13 (canonical savestate codec; see below)
+- **Without a semantic/codec `ensures` clause**: **2**
   - `crates/cart/src/board.rt:name` (human-readable mapper name string)
   - `crates/cart/src/lib.rt:new` (allocates RAM vectors and copies the optional trainer in a
     `for` loop; `Cart::new` stays proved total)
-  - `crates/cart/src/state.rt` (13 canonical serialization/deserialization helpers; they stay
-    proved total with bounds-preservation contracts)
 
 ### Hardware notes and differences from literal code
 
@@ -194,3 +193,98 @@ pre-existing totality goals):
   - Command: `RATNES_PROVE_LINES=2000 tools/prove.sh --test sem-cart`
   - Result: `proved and tested: every goal and every test of try/sem-cart at ab61f6ba60f8f5bdd5ad08224fcccaee05e3f2e6`
   - Exit code: `0`
+
+## Savestate codec (`crates/cart/src/state.rt`, GitHub issue #11)
+
+All **13 / 13** codec functions in `crates/cart/src/state.rt` are specified against
+`crates/cart/specs/StateCodec.antt` and proved in `crates/cart/proofs/StateCodec.antt` and
+`crates/cart/proofs/Lib.antt` (with zero axioms, zero `#[partial]`, and no `BUILD.bazel`
+changes).
+
+### Reusing `Codec.antt`
+
+`crates/cart/BUILD.bazel` depends only on `@rattle//library/std`, not on `crates/apu`, so
+`crates/cart/specs/Codec.antt` and `crates/cart/proofs/Codec.antt` are copied verbatim from
+`crates/apu` (changing only the import path `Rattle.apu.specs.Codec` → `Rattle.cart.specs.Codec`
+in `proofs/Codec.antt`). No existing lemma needed generalising, and `crates/apu` was not modified.
+Cart-specific fixed-length byte slice and length-prefixed RAM helpers live in
+`crates/cart/specs/StateCodec.antt` and `crates/cart/proofs/StateCodec.antt`.
+
+### Files added/updated
+
+- `crates/cart/specs/Codec.antt`, `crates/cart/proofs/Codec.antt`: copied primitive byte codec.
+- `crates/cart/specs/StateCodec.antt`: `decode_fixed_bytes`, `encode_ram` / `decode_ram`,
+  `board_tag`, `same_board`, `encode_revision` / `decode_revision`, validity predicates
+  (`Mmc1Valid`, `Mmc3Valid`, `AxromValid`, `BoardValid`, `CartMutableValid`), per-board encoders
+  and decoders for all 6 boards (`Nrom`, `Mmc1`, `Uxrom`, `Cnrom`, `Mmc3`, `Axrom`),
+  `encode_cart` / `encode_key` (`= encode_cart`), and `decode_cart_body`.
+- `crates/cart/proofs/StateCodec.antt`: `decode-fixed-bytes-append`, `decode-encode-ram`,
+  `decode-encode-revision`, per-board `decode-encode-*`, `decode-encode-board-raw`,
+  `decode-encode-board`, `decode-encode-cart`, `decode-encode-cart-same-rom`,
+  `encode-board-prefix-inj`, `encode-ram-prefix-inj`, `key-injective-mutable`, and
+  `key-injective-same-rom`.
+- `crates/cart/proofs/Invariants.antt`: strengthened `state-load_mmc3`'s `while i < 8` loop
+  invariant with `length now.regs ≡ 8` and `take now.i now.regs ≡ take now.i (drop now.pos.old now.data.now)`.
+- `crates/cart/proofs/Lib.antt`: exports `pub mod Codec` and `pub mod StateCodec`, adds
+  `append_assoc` to `default_tactic`, and proves `state-get_u8`, `state-get_u32`,
+  `state-get_ram`, and `state-load_mmc3` (loop invariant + all 14 return goals).
+- `crates/cart/src/board/{mmc1,mmc3,axrom}.rt`: added the 8 `ghost` invariants enforced by
+  `state.rt` (see below).
+- `crates/cart/src/state.rt`: `ensures codec` attached to all **13 / 13** functions (`put_bool`,
+  `put_u32`, `get_u8`, `get_bool`, `get_u32`, `get_ram`, `save_board`, `load_mmc1`, `load_mmc3`,
+  `load_board`, `save`, `key`, `load`).
+
+### Board `ghost` invariants added
+
+Auditing `crates/cart/src/state.rt`'s checks against the board structs in
+`crates/cart/src/board/*.rt` found **8** bounds enforced by `load` that were missing as `ghost`
+fields (only `Mmc1::count ≤ 4` existed before). All 8 are inductive on every board method and
+have now been added and proved as `ghost` invariants:
+
+- `crates/cart/src/board/mmc1.rt` (`Mmc1`, checked by `load_mmc1`):
+  - `shift_ok: { shift ≤ 31 }` (`0x1F`)
+  - `control_ok: { control ≤ 31 }` (`0x1F`)
+  - `chr_bank0_ok: { chr_bank0 ≤ 31 }` (`0x1F`)
+  - `chr_bank1_ok: { chr_bank1 ≤ 31 }` (`0x1F`)
+  - `prg_bank_ok: { prg_bank ≤ 31 }` (`0x1F`)
+  - `write_cooldown_ok: { write_cooldown ≤ 2 }`
+- `crates/cart/src/board/mmc3.rt` (`Mmc3`, checked by `load_mmc3`):
+  - `a12_low_cycles_ok: { a12_low_cycles ≤ 8 }`
+- `crates/cart/src/board/axrom.rt` (`Axrom`, checked by `load_board`):
+  - `prg_bank_ok: { prg_bank ≤ 7 }`
+
+Additionally:
+- `save` writes `cart.prg_ram.len() as u32`, `cart.chr_ram.len() as u32`, and
+  `cart.vram.len() as u32` (truncating modulo `2 ^ 32` on 64-bit targets without a check).
+  `encode_ram` models the truncation explicitly (`length ram % (2 ^ 32)`) so `save`'s
+  `ensures codec` holds unconditionally, while `CartMutableValid` requires each RAM vector's
+  length to be `< 2 ^ 32` for the round trip.
+- Because `Rattle.cart.types` exposes bare AnTT records without `ghost` fields (the same as
+  `Rattle.apu.types`), `BoardValid` remains an explicit hypothesis inside `CartMutableValid`
+  for the pure AnTT theorems in `crates/cart/proofs/StateCodec.antt` (matching `ApuValid` in
+  `crates/apu/specs/StateCodec.antt`). At the Rattle level, every `Mmc1`, `Mmc3`, and `Axrom`
+  value carries these 8 bounds unconditionally.
+
+### How the ROM is handled in the theorems
+
+The immutable `rom` (`header`, `trainer`, `prg`, `chr`) is omitted from both `save` and `key`,
+and passed separately to `load(rom, data)`.
+
+- `load` has no `requires` and returns `Result<(Cart, usize), CartStateError>`:
+  - On `Ok (cart, pos)`: `pos ≤ length data.now` and
+    `decode_cart_body cart.rom cart.board (length cart.prg_ram) (length cart.chr_ram) (length cart.vram) data.now ≡ Ok (cart, drop pos data.now)`.
+  - (`Cart::new` has no `ensures` clause in `lib.rt`, so `load`'s `Err` arm is left as `⊤`.)
+- `decode-encode-cart`: for any `t_rom`, any `t_board` with `same_board t_board c.board ≡ true`,
+  any trailing bytes `rest`, and `CartMutableValid c`:
+  `decode_cart_body t_rom t_board (length c.prg_ram) (length c.chr_ram) (length c.vram) (encode_cart c ++ rest) ≡ Ok (record c { rom = t_rom }, rest)`.
+- `decode-encode-cart-same-rom`: when `t_rom = c.rom` and `rest = []`, returns `Ok (c, [])`.
+- `key-injective-mutable`: for any `a b : Cart` satisfying `CartMutableValid` with
+  `encode_key a ≡ encode_key b`, all mutable fields agree:
+  `(a.board ≡ b.board) × (a.prg_ram ≡ b.prg_ram) × (a.chr_ram ≡ b.chr_ram) × (a.vram ≡ b.vram)`.
+  The **only** fields omitted by `key` are the immutable `rom` (`header`, `trainer`, `prg`, `chr`).
+- `key-injective-same-rom`: if additionally `a.rom ≡ b.rom`, then `a ≡ b`.
+
+### Verification
+
+- `RATNES_PROVE_LINES=3000 tools/prove.sh codec-cart`:
+  `proved: every goal of proof/codec-cart at f90ad891d06c42980cdf8559511ce5460b72a976`
