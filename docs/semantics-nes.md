@@ -25,8 +25,8 @@ conventions.
   `ram_bus_frame`, `ram_cycle_frame`).
 - [`crates/nes/specs/CpuView.antt`](../crates/nes/specs/CpuView.antt): what `Nes::cycle`
   passes to `Cpu::clock` (`nrom_prg_byte`, `cpu_read_data_claim`, `bus_access_data_claim`,
-  `cpu_data_view`, `is_ppu_status_read_spec`, `cpu_rdy_view`, `ppu_nmi_view`, `cpu_irq_view`,
-  `cpu_lines_view`).
+  `cpu_data_view`, `is_ppu_status_read_spec`, `is_ppu_status_read_for_spec`, `cpu_rdy_view`,
+  `ppu_nmi_view`, `cpu_irq_view`, `cpu_lines_view`).
 - [`crates/nes/specs/NesCycle.antt`](../crates/nes/specs/NesCycle.antt): concrete
   `CycleHooks` instance (`ppu_bus_hooks`, `run_ppu_loop_spec`, `run_ppu_spec`,
   `refresh_status_sprites_spec`, `read_external_spec`, `read_cpu_spec`, `read_dma_bus_spec`,
@@ -118,12 +118,34 @@ Only `$2000-$3FFF` (the PPU registers) remains parameterized (`PpuBusHooks`):
 `Nes::cycle` guarantees (with no precondition): `keeps_region`, `keeps_rom`, `ram_frame`,
 `cycle_sem` (`specs.nes_cycle_post`), `master_advances`, `cycles_advances`, `reset_held_is`,
 `wait_step`, and `progress`. After `perform_bus_access` and advancing the PPU to `lines_at`,
-on a `$2002` read (`is_ppu_status_read`, proved against `specs.is_ppu_status_read_spec`)
-`Nes::cycle` calls `refresh_status_sprites` to patch bits 6–5 (sprite 0 hit and sprite
-overflow) of the returned data byte, `bus`, `ppu.io_latch` (resetting `latch_age[5..=6]`),
-and `internal_bus` / `dma.oam_latch` with the flags as they stand at `lines_at`.
-`refresh_status_sprites_spec` is included directly in `nes_cycle_body` (while `cpu_read_spec`
-models the bus read at `read_at`).
+on a `$2002` read (`is_ppu_status_read`, proved against `specs.is_ppu_status_read_for_spec`,
+which matches `is_ppu_status_read_spec` on NTSC/Dendy and returns `false` on PAL
+`BusOwner::HaltRepeat`) `Nes::cycle` calls `refresh_status_sprites` to patch bits 6–5
+(sprite 0 hit and sprite overflow) of the returned data byte, `bus`, `ppu.io_latch`
+(resetting `latch_age[5..=6]`), and `internal_bus` / `dma.oam_latch` with the flags as they
+stand at `lines_at`. `refresh_status_sprites_spec` is included directly in `nes_cycle_body`
+(while `cpu_read_spec` models the bus read at `read_at`).
+
+### PAL 2A07 DMA register conflict suppression (`UNPINNED` mechanism)
+
+Reference: https://www.nesdev.org/wiki/DMA#Register_conflicts.
+
+- On **NTSC (2A03)** and **Dendy (UA6527P)**, `BusOwner::HaltRepeat` repeats `read_cpu` at
+  `cpu_addr`, `read_dma_bus` activates internal APU/joypad registers (`$4015`, `$4016`,
+  `$4017`) whenever `cpu_addr ∈ $4000..=$401F` and `dma_addr & $1F` matches, and
+  `is_ppu_status_read` matches `$2002` on `HaltRepeat`. Every NTSC/Dendy specification and
+  proof (`bus_access_data_claim`, `perform_bus_access_spec`, `read_dma_bus_spec`,
+  `is_ppu_status_read_for_spec`, and `crates/exact/proofs/{BusPort,CpuPort,DmaPort,Wiring}.antt`)
+  reduces to this exact 2A03 behaviour.
+- On **PAL (2A07)**, the hardware does not repeat reads of `$4016`/`$4017`, `$2007`, `$2002`,
+  or `$4015` during DMA no-operation cycles and does not clock the other joypad on a matching
+  low-5-bit DMA read, while still performing the halted ROM read on `$4000`-page OAM DMA.
+  Because the underlying 2A07 dummy-read mechanism is not understood, this is modelled
+  directly by suppressing `read_cpu` (and `is_ppu_status_read`) on PAL `BusOwner::HaltRepeat`
+  for `$2000..=$401F` (leaving RAM/ROM updates intact) and gating `apu_active` on `!pal` in
+  `read_dma_bus`. The documented outcome is pinned by synthetic per-region tests in
+  [`tests/test_region_dma.py`](../tests/test_region_dma.py); the exact dummy-read mechanism
+  remains `UNPINNED`.
 
 `Nes::run_frame` is total for every `Nes` state and ensures `keeps_region`, `keeps_rom`,
 `next_frame`, and `exec_sem` (`specs.nes_run_frame_post`): there exists `k ≥ 1` and a

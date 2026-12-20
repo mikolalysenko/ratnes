@@ -300,7 +300,7 @@ impl Nes {
             _ => false,
         };
         let at = if is_write { timing.write_at } else { timing.read_at };
-        let status_read = is_ppu_status_read(owner, pins.write, pins.addr);
+        let status_read = is_ppu_status_read(self.region, owner, pins.write, pins.addr);
         self.run_ppu(at, out);
         let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input);
         // The CPU samples the lines that the PPU and the cartridge drive
@@ -571,10 +571,22 @@ impl Nes {
                 }
             }
             BusOwner::HaltRepeat => {
-                let (v, oe) = self.read_cpu(cpu_addr, input);
-                new_oe = oe;
-                self.dma.record_bus(cpu_addr, false);
-                v
+                // UNPINNED (PAL 2A07): the 2A07 does not repeat reads of
+                // $2000-$3FFF, $4015, $4016, or $4017 during DMA no-operation
+                // cycles, though the exact dummy-read mechanism is not
+                // understood. Non-register reads (RAM/ROM) still update `bus`,
+                // matching the experimental $4000-page OAM DMA open-bus opcode.
+                // https://www.nesdev.org/wiki/DMA#Register_conflicts
+                let suppress = is_pal_region(self.region) && cpu_addr >= 0x2000 && cpu_addr < 0x4020;
+                if suppress {
+                    self.dma.record_bus(cpu_addr, false);
+                    self.bus
+                } else {
+                    let (v, oe) = self.read_cpu(cpu_addr, input);
+                    new_oe = oe;
+                    self.dma.record_bus(cpu_addr, false);
+                    v
+                }
             }
             BusOwner::OamRead(addr) => {
                 let (v, oe, bus_addr) = self.read_dma_bus(addr, cpu_addr, input, false);
@@ -683,8 +695,10 @@ impl Nes {
     }
 
     /// Performs a DMA read from `dma_addr` while the 6502 address bus holds
-    /// `cpu_addr`. On the 2A03, APU/joypad registers respond to `dma_addr & $1F`
-    /// only when `cpu_addr` is in `$4000..=$401F`.
+    /// `cpu_addr`. On the 2A03 (NTSC/Dendy), APU/joypad registers respond to
+    /// `dma_addr & $1F` only when `cpu_addr` is in `$4000..=$401F`. On the
+    /// 2A07 (PAL), DMA reads do not trigger internal APU/joypad registers
+    /// (UNPINNED mechanism; https://www.nesdev.org/wiki/DMA#Register_conflicts).
     /// Returns `(bus_value, joypad_oe_mask, recorded_addr)`.
     /// https://www.nesdev.org/wiki/DMA#Bus_conflicts
     fn read_dma_bus(
@@ -708,8 +722,9 @@ impl Nes {
         }
         ensures sem { (self.new, result.0, result.1, result.2) ≡ specs.read_dma_bus_spec self.old dma_addr cpu_addr input is_dmc }
     {
+        let pal = is_pal_region(self.region);
         let ext = self.read_external(dma_addr);
-        let apu_active = cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
+        let apu_active = !pal && cpu_addr >= 0x4000 && cpu_addr <= 0x401F;
         let reg = dma_addr & 0x1F;
         if apu_active && reg == 0x15 {
             let apu_val = self.apu.read_status();
@@ -797,8 +812,17 @@ impl Nes {
     }
 }
 
-fn is_ppu_status_read(owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
-    ensures sem { result ≡ specs.is_ppu_status_read_spec owner cpu_write cpu_addr }
+fn is_pal_region(region: Region) -> bool
+    ensures sem { result ≡ specs.is_pal region }
+{
+    match region {
+        Region::Pal => true,
+        _ => false,
+    }
+}
+
+fn is_ppu_status_read(region: Region, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
+    ensures sem { result ≡ specs.is_ppu_status_read_for_spec region owner cpu_write cpu_addr }
 {
     let addr = match owner {
         BusOwner::Cpu => {
@@ -807,7 +831,15 @@ fn is_ppu_status_read(owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
             }
             cpu_addr
         }
-        BusOwner::HaltRepeat => cpu_addr,
+        BusOwner::HaltRepeat => {
+            // UNPINNED (PAL 2A07): $2002 is not re-read during DMA halt repeats,
+            // so skip the late-cycle M2-fall sprite-flag refresh too.
+            // https://www.nesdev.org/wiki/DMA#Register_conflicts
+            if is_pal_region(region) {
+                return false;
+            }
+            cpu_addr
+        }
         BusOwner::OamRead(a) => a,
         BusOwner::DmcRead(a) => a,
         BusOwner::OamWrite(_) => return false,
