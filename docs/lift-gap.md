@@ -1072,13 +1072,16 @@ solving Rank 1 first is therefore the highest-leverage next step for `tools/lift
 
 > **Provisional (2026-12-20), and nothing here is a checked bound.** Everything below on the
 > target game is measurement. The closure verdicts (`CLOSED`, `ESCAPE`, `GIVEUP`, `UNSAFE`)
+> of 12.1, 12.2 and 12.4, including the stepping of sampled states with free inputs in 12.1,
 > come from the abstract step of `tools/lift/abs`, and the acceptance in 12.3 from its checker
-> `lift_abs_check`; an independent review has shown both to be unsound
-> ([#32](https://github.com/mikolalysenko/ratnes/issues/32)): the step can drop paths, and the
-> checker links the same step, image loader and decoder as the generator, so it is not an
-> independent check. The verdicts and the acceptance say less than they read until they are
-> rerun on the repaired tool. The pre-Start measurement in 12.3 and the concrete replay in
-> 12.1 use this tool's own exact interpreter and are not affected.
+> `lift_abs_check`. An independent review has shown both to be unsound
+> ([#32](https://github.com/mikolalysenko/ratnes/issues/32)): the step can drop paths, unsafe
+> ones included, and the checker links the same step, image loader and decoder as the
+> generator, so it is not an independent check. In particular the conclusion of 12.1, that
+> the flagged members are an artefact of merging and not a path on which the program
+> counter leaves the program, is plausible but not established: 3 members of `psi_0` and
+> 212 of `psi_1` stay flagged until that is settled on a sound step. Only the pre-Start
+> measurement in 12.3 uses this tool's own exact interpreter.
 
 ### 12.1 Resolution of the three `UNSAFE` members in `psi_0`
 
