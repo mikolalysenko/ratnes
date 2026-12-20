@@ -54,7 +54,8 @@ capacitance. A game does not see most of that. The lifted machine **L** has only
   vertical blank flag may be set;
 - the controller ports' shift registers.
 
-It is written down in [`crates/lift/specs/Machine.antt`](../crates/lift/specs/Machine.antt).
+It is written down in `crates/lift/specs/Machine.antt`, which like the proof of R1 is on a
+branch that the hosted job checks and is not on the main branch yet.
 Besides the above its state holds an NMI edge latch and a one-instruction inhibit (the CPU
 polls for interrupts before the last cycle of an instruction), whether the sample channel has
 ever been started (after which stolen cycles make timing unknown), and a countdown that
