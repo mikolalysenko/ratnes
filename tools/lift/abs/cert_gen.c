@@ -1,6 +1,6 @@
 /*
  * Certificate generator (worklist + subsumption + backward Bellman-Ford h)
- * and abstract-state BFS explorer for Level 1-1 growth measurement.
+ * and abstract-state BFS explorer for per-step frontier growth measurement.
  *
  * Completely separate from cert_check.c: the standalone checker never compiles
  * or links this file.
@@ -55,6 +55,39 @@ bool keep_mask_save(const char *path, const KeepMask *km) {
     size_t put = fwrite(km, sizeof(KeepMask), 1, f);
     fclose(f);
     return put == 1;
+}
+
+bool watch_list_load(const char *path, WatchList *out) {
+    memset(out, 0, sizeof(*out));
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#') continue;
+        if (*p == '$') p++;
+        unsigned v = 0;
+        if (sscanf(p, "%x", &v) == 1 && v < RAM_SIZE && out->len < WATCH_MAX_ADDRS) {
+            out->addr[out->len++] = (uint16_t)v;
+        }
+    }
+    fclose(f);
+    return true;
+}
+
+void watch_list_print_abs(const WatchList *w, const AbsState *st) {
+    for (uint32_t i = 0; i < w->len; i++) {
+        uint16_t a = w->addr[i];
+        printf(" $%04X=%02X/%02X", a, st->ram_val.b[a], st->ram_mask.b[a]);
+    }
+}
+
+void watch_list_print_ram(const WatchList *w, const uint8_t *ram) {
+    for (uint32_t i = 0; i < w->len; i++) {
+        uint16_t a = w->addr[i];
+        printf(" $%04X=%02X", a, ram[a]);
+    }
 }
 
 /* ---- Local step-pad loader (same RLDUTSBA format) ---- */
@@ -353,7 +386,7 @@ int cmd_gen_cert(int argc, char **argv) {
         return 1;
     }
 
-    /* Join post-reset exits if > 1 (for SMB there is exactly 1). */
+    /* Join post-reset exits if > 1 (typically 1). */
     AbsState init_st = sres.exits[0];
     for (uint32_t e = 1; e < sres.n_exits; e++) {
         AbsState tmp;
@@ -558,7 +591,7 @@ int cmd_gen_cert(int argc, char **argv) {
     AbsCertRecord *recs = (AbsCertRecord *)calloc(n_out, sizeof(AbsCertRecord));
     recs[0].state = top_st;
     recs[0].h = 0u;
-    recs[0].phase = 0u;
+    recs[0].phase = (clock_mode == CERT_CLOCK_AFTER_START) ? 1u : 0u;
     uint32_t wi = 1u;
     for (uint32_t i = 1; i < g.n_nodes; i++) {
         if (g.nodes[i].h > 0u) {
@@ -611,7 +644,7 @@ int cmd_gen_cert(int argc, char **argv) {
     return 0;
 }
 
-/* ---- Abstract BFS from a concrete step boundary of a run (measures Level 1-1 growth) ---- */
+/* ---- Abstract BFS from a concrete step boundary of a run (per-step frontier growth) ---- */
 typedef struct {
     AbsState *arr;
     uint32_t  len;
@@ -692,7 +725,8 @@ int cmd_bfs_abs(int argc, char **argv) {
     const char *rom_path = NULL;
     const char *step_pad_path = NULL;
     const char *keep_path = NULL;
-    uint32_t start_step = 188u;
+    const char *watch_path = NULL;
+    uint32_t start_step = 0u;
     uint32_t max_depth = 12u;
     uint32_t max_states = 50000u;
     double max_seconds = 120.0;
@@ -702,6 +736,7 @@ int cmd_bfs_abs(int argc, char **argv) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
         else if (strcmp(argv[i], "--step-pad") == 0 && i + 1 < argc) step_pad_path = argv[++i];
         else if (strcmp(argv[i], "--keep") == 0 && i + 1 < argc) keep_path = argv[++i];
+        else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc) watch_path = argv[++i];
         else if (strcmp(argv[i], "--start-step") == 0 && i + 1 < argc) start_step = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-depth") == 0 && i + 1 < argc) max_depth = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--max-states") == 0 && i + 1 < argc) max_states = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -777,9 +812,21 @@ int cmd_bfs_abs(int argc, char **argv) {
     root.strobe = lst.strobe ? AF_1 : AF_0;
     if (use_keep) state_apply_keep(&root, &keep);
 
-    printf("BFS-ABS start_step=%u ($0770=%02X $0772=%02X $075F=%02X $075C=%02X $000E=%02X $071A:$071C=%02X:%02X) keep=%s\n",
-           start_step, lst.ram[0x770], lst.ram[0x772], lst.ram[0x75F], lst.ram[0x75C],
-           lst.ram[0x0E], lst.ram[0x71A], lst.ram[0x71C], use_keep ? keep_path : "ALL");
+    WatchList watch;
+    memset(&watch, 0, sizeof(watch));
+    if (watch_path && !watch_list_load(watch_path, &watch)) {
+        fprintf(stderr, "cannot load watch list: %s\n", watch_path);
+        free(pads);
+        return 1;
+    }
+
+    printf("BFS-ABS start_step=%u keep=%s", start_step, use_keep ? keep_path : "ALL");
+    if (watch.len > 0u) {
+        printf(" [");
+        watch_list_print_ram(&watch, lst.ram);
+        printf(" ]");
+    }
+    printf("\n");
     printf("| Depth | States | Growth | Raw exits | Giveups | Unsafes | Elapsed (s) |\n");
     printf("|---:|---:|---:|---:|---:|---:|---:|\n");
 
