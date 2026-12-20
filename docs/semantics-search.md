@@ -3,8 +3,9 @@
 [`ratnes search`](search.md) answers a question about **one starting console**,
 a finite list of controller-1 moves and a depth limit. The game, its revision,
 the contents of RAM and every power-on choice are fixed by the time search begins.
-The caller supplies the starting state. Nothing here asserts that the starting
-state is reachable from every power-on configuration.
+A caller can supply the starting state directly or derive it from one
+[fixed movie prefix](#from-a-movie-prefix-to-the-root). Neither theorem
+asserts reachability from every power-on configuration.
 
 [`exact::solve`](../crates/exact/src/lib.rt) has six postconditions.
 
@@ -53,7 +54,7 @@ retains only the low 64 bits of longer words.
 execution from `s` with each proper prefix admissible, and its endpoint wins.
 A win at an earlier admissible prefix counts in its own right.
 
-| Verdict of `solve` | Conclusion under `ConsoleBridge` |
+| Verdict of `solve` | Conclusion for `nes_cycle_hooks (machine clock)` under `Clocked` |
 |---|---|
 | `Exhausted` | For **every** move list of length at most `q.depth`, including the empty list, `Reaches` is false. The same is true of every prefix of every such list. |
 | `Found(ps)` | `Reaches h q s ps`, the length is at most `q.depth`, and no shorter list reaches an admissible win. |
@@ -239,8 +240,8 @@ a unique full CPU state. Nothing here asserts that each arbitrary
 choice of `clock` meets this condition.
 
 The theorem concerns this model of the console. Agreement with the
-physical console, the reachability of a chosen root, movie parsing and
-the interpretation of an arbitrary game goal are separate questions.
+physical console, movie parsing and the interpretation of an arbitrary
+game goal are separate questions.
 
 [`Example.antt`](../crates/exact/proofs/Example.antt) checks that the
 intermediate `console` theorem can be used both ways. A one-cycle
@@ -248,6 +249,49 @@ model puts the first controller byte in RAM. One query is exhausted
 and another finds a one-step win. Both include a concrete bridge,
 row and evidence book. These are checks on the proof interface.
 They make no claim about `Nes::run_frame`.
+
+## From a movie prefix to the root
+
+The CLI calls [`exact::prefix::play`](../crates/exact/src/prefix.rt)
+before `solve`. Its inputs are one configured console `boot`, a list
+of per-frame commands and a count `j`. Each command gives both pads,
+Reset and a power flag. Power restores `boot` immediately before the
+frame. Reset is a level throughout the frame. Past the list, both pads
+and Reset are released and there is no power command. A count of zero
+leaves `boot` unchanged.
+
+[`Played`](../crates/exact/specs/Prefix.antt) relates all `j` actual
+frame calls in order. The receipt at index `i` must start at the previous
+endpoint or at `boot`, take exactly command `i` and produce the next
+state after clearing `ports.polled`. This last field records lag for
+the host. The checker keeps it in the comparison. The frame proof
+accepts either port and either Reset level during the prefix. Only the
+suffix restricts moves to one byte on pad 1 and keeps Reset off.
+
+[`Movie.starts`](../crates/exact/proofs/Movie.antt) turns the recorded
+calls into `Starts`. Its additional hypothesis `Aligned` is the same
+pointwise CPU clock agreement as `Clocked`, applied to each prefix
+receipt. Under that hypothesis a `Prefix` execution exists and **every**
+such execution ends with the same `core_of` as the actual root. Output
+buffers may differ from frame to frame. The core includes the chips,
+cartridge, ports, memory, region and clock phase. The equality omits the
+accounting counters. The proof still uses the first change in the
+wrapping vblank counter to decide when each frame ends.
+
+[`Start.answer`](../crates/exact/proofs/Start.antt) combines `Starts`
+and `Executed` at the same state. For one `clock` satisfying `Aligned`
+on the prefix and `Clocked` on the search, it gives both an execution of
+the prefix and `Answer` for **every** possible endpoint of that prefix.
+A missing execution therefore cannot make the lower bound true by
+default. Goal and avoid tests start at the endpoint.
+
+Image and movie parsing, header and board selection, construction of
+`boot`, translation to commands, the count, the query and the host call
+sites remain outside this theorem. So does serialization of the output
+movie. The [CLI tests](../tests/test_search.py) compare saved states
+against `ratnes run` on short movies including power, Reset, truncation
+and neutral padding. They also replay a witness on an ambiguous mapper 4
+image where the result depends on `--board-revision`.
 
 ## Controller timing
 
@@ -299,8 +343,9 @@ there must be a byte in the query's alphabet satisfying all of the following.
 construct a frame-held replay with the same RAM and vblank count at each
 boundary. The relation also handles a latch spanning a frame boundary.
 `sampled-lower-bound` transfers an exhausted verdict to all such traces of
-at most the queried length under `ConsoleBridge` and `Wiring`. For the
-NES cycle use `Wiring.console ch` for the latter. This is a bound from
+at most the queried length under `ConsoleBridge` and `Wiring`, with
+`PortsValid` at the starting state. For the NES cycle use
+`Wiring.console ch` for the wiring. This is a bound from
 a fixed root. It does not preserve the first held Start. The
 no-read condition on port 2 already fails in the measured movie below.
 `LegalRead` and `CycleWin` are program hypotheses. Nothing in the
@@ -352,7 +397,8 @@ While high those registers may differ, since a high read reloads them and
 a falling edge overwrites them. This is also why a trial can choose
 the correct alphabet without knowing the source buttons.
 `Wiring.reduction` specializes the equivalence to the NES cycle.
-It needs valid initial ports and legal input bytes. It has no
+It needs valid initial ports and legal input bytes with `reset = false`.
+It has no
 hypothesis about the number or spacing of the game's polls.
 
 [`FirstPress.preserved`](../crates/exact/proofs/FirstPress.antt) constructs
@@ -363,7 +409,8 @@ cycle and frame if it occurs, and the number of charged frames at
 **every** prefix. A press on a frame's last cycle bills that frame.
 A victory before any Start costs zero. A first press in a still-open
 frame is recorded immediately and billed when the frame ends.
-`Wiring.starts` gives the result for the NES cycle. The result concerns
+`Wiring.starts` gives the result for the NES cycle, also with valid
+initial ports, legal pad bytes and `reset = false`. The result concerns
 first presses. Later releases and repetitions
 such as `press:T@2` can differ.
 
@@ -448,7 +495,8 @@ of CPU cycles as an ordinary run, with the same remaining state. It also
 checks both verdicts across wrap. Omitting the port's `polled` flag or
 skipping an existing target comparison fails the driver.
 
-The following proof changes were tried separately, then reverted.
+Each row describes one proof run with a deliberate change. All changes
+were reverted before the final run.
 The tests involving a target key, a `Cut` or a removed call used the
 earlier byte-key replay pass.
 
@@ -460,6 +508,14 @@ earlier byte-key replay pass.
 | Permit any state on a `Cut` | [`Interpret`](../crates/exact/proofs/Interpret.antt) lacks evidence of an avoided state. |
 | Remove the frame call from the checker | `audit-run` cannot establish `observed`. |
 | Replace `nes.run_frame(input, out)` with a wrapping increment of `counters.vblanks` | The earlier summary (count changes, region and ROM preserved) still holds. `audit-run` fails `invariant_of-result` because the `played` proof is missing. |
+
+The prefix code has a separate negative control. A single run with
+three changes to [`prefix.rt`](../crates/exact/src/prefix.rt) failed at
+three distinct obligations. Asserting Reset on missing frames broke
+`entry`'s default input proof. Always selecting frame zero broke the
+receipt index in [`PlayProof`](../crates/exact/proofs/PlayProof.antt).
+Setting `ports.polled` after every frame broke `step`'s `played`
+postcondition.
 
 A weakened result can still be provable. The second rejection depends on
 downstream theorems independently demanding the inclusive conclusion.

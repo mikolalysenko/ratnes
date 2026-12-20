@@ -57,7 +57,7 @@ Console RAM observables used by the game (verified against the 17,868-frame trac
 
 ### A. Already Proved on the Machine
 
-**Theorem 1 — Well-Defined Execution (`Proved`: all 7 crates, 527 functions, 0 `#[partial]`)**
+**Theorem 1 — Well-Defined Execution (`Proved` across [all machine crates](../README.md#codebase--formal-proofs-by-crate))**
 For every console state $s$, cartridge, and input sequence $\vec{u} \in \text{Input}^*$:
 
 $$\forall\, s : \text{Nes},\ \forall\, \vec{u} : \text{Input}^*,\quad \text{run}(s, \vec{u})\downarrow$$
@@ -116,19 +116,29 @@ ends. `AllAlive` requires `$000E ≠ $0B` at **every** such boundary, including
 the root and the final state (`--avoid eq:000E:0B`). This restricts the paths
 covered by the bound. It is no claim that all paths stay alive.
 
-Assume every cycle of the checker's frame replays agrees with the same
-CPU clock function on the supplied data and lines. The first change
-in vblank count and independence from prior output are proved.
-The [checked search](semantics-search.md)
+Use $h =$ `nes_cycle_hooks (machine clock)`. Write $\text{run}_h$
+for the iteration above with each frame defined by $h$ through the
+first change of the wrapping vblank counter. Use those same boundaries
+for `AllAlive`. Assume `Clocked clock b log` for the checker receipts.
+Every CPU step must agree with the same clock function on its data
+and lines. The first change in vblank count and independence from
+prior output are proved. The [checked search](semantics-search.md)
 covers 8, 48, 271, 1,404 and 6,217 distinct states at depths 1 through 5 and
 gives this bound for that one state.
 
-$$\forall\, \vec{u} \in \Sigma_8^*,\quad |\vec{u}| < 6 \;\wedge\; \text{AllAlive}(s_{195}, \vec{u}) \implies X(\text{run}(s_{195}, \vec{u})) < \texttt{0x0029}$$
+$$\forall\, \vec{u} \in \Sigma_8^*,\quad |\vec{u}| < 6 \;\wedge\; \text{AllAlive}(s_{195}, \vec{u}) \implies X(\text{run}_h(s_{195}, \vec{u})) < \texttt{0x0029}$$
 
 The separate replay of `R,R,R,RB,R,R` reaches `$006D:$0086 = $0029`
 at depth 6. The bound leaves open the other 248 combinations and
 changes inside a frame. TASVideos #1715 starts this segment with
-Left and Right together, outside $\Sigma_8$. See [search.md](search.md).
+Left and Right together, outside $\Sigma_8$.
+
+[Two checked executables](search.md#what-the-first-search-shows)
+reproduced this result, including the build of `f5f946ae` with SHA-256
+`e1988ac51d0065a8741759ba5cf08c396c09933cf6fe20b3acc77d8f9e90bf50`.
+For both builds the proof begins at $s_{195}$. Host code loaded the
+image and movie, selected power-on settings and ran the first 195
+frames outside the theorem.
 
 **Statement 7 — Replay-Verified Upper Bound (`Replay-verified`: [timing.md](timing.md))**
 The movie $\vec{u}_{1715}$ (TASVideos #1715, 17,867 frames) satisfies:
@@ -143,11 +153,15 @@ yielding an exact master-clock upper bound of **`17,826 frames`** =
 
 ### C. Target Theorems Needed to Reach a Full-Game Lower Bound
 
-**Target 8 — State-Key Bisimulation (`Target`, next after `Nes::cycle` spec)**
+**Target 8 — State-Key Bisimulation (`Target` for optional search pruning)**
 
 $$\forall\, s_1, s_2 : \text{Nes},\ \forall\, \vec{u} : \text{Input}^*,\quad s_1.\text{rom} \equiv s_2.\text{rom} \;\wedge\; \text{key}(s_1) \equiv \text{key}(s_2) \implies \text{key}(\text{run}(s_1, \vec{u})) \equiv \text{key}(\text{run}(s_2, \vec{u}))$$
 
-Turns within-layer and cross-layer search deduplication from a tested property into a theorem.
+A proof could justify skipping transitions on equal keys when the
+observations of interest also agree. Statement 6 already follows from
+the checked graph. The checker compares full states and replays each
+recorded edge, so it needs no correctness assumption on the producer's
+key, hash function or table.
 
 **Target 9 — Horizontal Speed Envelope & Collision Case-Split (`Target` — SMB Physics)**
 Across active gameplay (`OperMode = 1 ∧ OperTask = 3`), every frame transition $s \to s'$
@@ -264,22 +278,24 @@ for interactive proof-guided search.
 ```mermaid
 flowchart BT
     subgraph Silicon["Layer 1 · Chip Totality & Specs (crates/)"]
-        T1["All 7 Crates Total\n527 fns · 0 #[partial] ✓"]
+        T1["Machine crates total ✓"]
         T2["APU Spec + Codec + 55/101 ObsEq ✓"]
         T3["Cart Spec + Codec + NROM Immutable ✓"]
-        T4["Search SeenTable Exact ✓"]
+        T4["Producer SeenTable exact ✓"]
         T5["CPU Ops, Decode & Codec ✓\n(cycle-step in progress)"]
-        T6["PPU Total ✓\n(functional spec next)"]
+        T6["PPU tick and register contracts ✓"]
     end
 
     subgraph Console["Layer 2 · Whole-Console Semantics (crates/nes)"]
-        C1["Clock, DMA 513/514, Ports, Bus ✓\n(19 theorems)"]
-        C2["End-to-End Nes::cycle Spec\n(awaits CPU cycles + PPU)"]
-        C3["State-Key Bisimulation\nkey(s1)=key(s2) ⇒ same future"]
+        C1["Clock, DMA, ports and bus contracts ✓"]
+        C2["Nes::cycle model\nCPU clock agreement required"]
+        C3["Optional key-based pruning\nState-key bisimulation"]
+        R["solve checks full-state transitions ✓\nAssume Clocked on all checker calls"]
     end
 
     subgraph Game["Layer 3 · Super Mario Bros. Invariants & Search"]
-        G1["+1px Local Lower Bound\n≥ 6f (ratnes search) ✓"]
+        G1["+1px local bound from supplied root\n≥ 6 frames for eight moves ✓"]
+        Certificate["Accepted full-game certificate\nmatching the upper bound"]
         G2["Theorem R1: Lifted Machine L\n(instruction-level over-approx)"]
         G3["Abstract Certificate Search\n(speed, 21f bus, coarse states)"]
         G4["Theorem R3: Proved Checker\n(h(a) ≤ h(a') + c in Rattle)"]
@@ -289,11 +305,11 @@ flowchart BT
     Star["T* · Provably Optimal Super Mario Bros."]
 
     T1 & T2 & T3 & T5 & T6 & C1 --> C2
-    C2 --> C3
-    T4 & C3 --> G1
+    C2 & T4 --> C3
+    C2 --> R
+    R --> G1
     T3 & C2 --> G2
     G2 --> G3
-    G2 & G3 --> G4
-    G1 & G4 --> Star
-    U1 --> Star
+    G3 --> Certificate
+    G2 & G4 & Certificate & U1 --> Star
 ```

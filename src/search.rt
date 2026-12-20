@@ -7,7 +7,8 @@
 
 use std::process::ExitCode;
 
-use cart::CartError;
+use cart::{CartError, Mmc3Revision};
+use exact::prefix::Entry;
 use exact::{Query, Verdict};
 use exact::rules::{CmpOp, Cond};
 use movie::{ExpansionDevice, Frame, Movie, PortDevice};
@@ -148,12 +149,11 @@ fn replayable(m: &Movie, count: usize, whole: bool) -> bool {
 }
 
 fn build_start_state(
-    image: &[u8],
     rom: cart::Rom,
+    revision: Option<Mmc3Revision>,
     start_movie: &Movie,
     start_frames: usize,
 ) -> Result<(Nes, Output), ()> {
-    let region = rom.header.region;
     let po = crate::run::to_nes_power_on(start_movie.header.power_on);
     let mut nes = match Nes::power_on(rom, po) {
         Ok(n) => n,
@@ -162,31 +162,20 @@ fn build_start_state(
             return Err(());
         }
     };
+    // Match run's submapper precedence. Power commands restore this
+    // configured console, so the revision lasts through the entire prefix.
+    // https://www.nesdev.org/wiki/MMC3
+    // https://www.nesdev.org/wiki/MMC6
+    crate::run::apply_board_revision(&mut nes, revision);
     let mut out = Output::new();
+    let mut frames = Vec::new();
     let mut f = 0;
-    while f < start_frames {
-        let fr = if f < start_movie.frames.len() {
-            start_movie.frames[f]
-        } else {
-            Frame::empty()
-        };
-        // run.rt applies a power command before the frame that carries it.
-        if fr.power {
-            let mut r2 = match cart::parse(image) {
-                Ok(r) => r,
-                Err(_) => return Err(()),
-            };
-            r2.header.region = region;
-            nes = match Nes::power_on(r2, po) {
-                Ok(n) => n,
-                Err(_) => return Err(()),
-            };
-            out = Output::new();
-        }
-        nes.run_frame(Input { pads: fr.pads, reset: fr.reset }, &mut out);
-        nes.ports.polled = false;
+    while f < start_frames && f < start_movie.frames.len() {
+        let fr = start_movie.frames[f];
+        frames.push(Entry { input: Input { pads: fr.pads, reset: fr.reset }, power: fr.power });
         f += 1;
     }
+    exact::prefix::play(&mut nes, &mut out, &frames, start_frames);
     Ok((nes, out))
 }
 
@@ -459,6 +448,8 @@ fn print_claim(found: bool, depth: u64, opts: &Options) {
             "The checker replays every recorded edge. Controller 1 holds one move for a whole frame.\n\
              Controller 2 is released and Reset is off. Test RAM only at the root and each frame end,\n\
              including the goal. Any avoid match at those boundaries disqualifies the path.\n\
+             The host supplies the boot state, movie commands and prefix length.\n\
+             Prefix replay and the search must agree on the same CPU clock.\n\
              The proof checks the first vblank change and shows that prior output\n\
              cannot affect the next core state or vblank timing. The bound assumes every CPU step\n\
              agrees with the same CPU clock function on its data and lines (docs/semantics-search.md).\n\
@@ -592,7 +583,11 @@ pub fn command(args: &[String]) -> ExitCode {
         crate::say("ratnes: search: unsupported input or initial state in movie prefix; no verdict\n");
         return ExitCode::from(3);
     }
-    let (mut nes, mut out) = match build_start_state(&image, rom, &start_movie, start_frames) {
+    let revision = match crate::run::parse_board_revision(opts.board_revision.as_deref()) {
+        Ok(r) => r,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    let (mut nes, mut out) = match build_start_state(rom, revision, &start_movie, start_frames) {
         Ok(pair) => pair,
         Err(()) => return ExitCode::FAILURE,
     };
@@ -601,6 +596,12 @@ pub fn command(args: &[String]) -> ExitCode {
     if !start_movie.events.is_empty() && start_movie.events[0].cycle < nes.counters.cycles {
         crate::say("ratnes: search: cycle events in movie prefix; no verdict\n");
         return ExitCode::from(3);
+    }
+    if let Some(ref name) = opts.board_revision {
+        crate::print(&format!(
+            "Repeat --board-revision {} on replay. An explicit NES 2.0 submapper takes precedence.\n",
+            name
+        ));
     }
     if opts.beam.is_none() && opts.hold == 1 {
         return run_exact(&nes, &image, &start_movie, start_frames, &opts);
