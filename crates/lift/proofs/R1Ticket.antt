@@ -1,0 +1,84 @@
+-- A vblank or a pending NMI can fund at most one future debit.
+-- True even if a control write latches a new NMI during vblank.
+-- The account opens on the first charged input, on either port.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Order use Signals, fold, op, state, trace
+from Rattle.lift.crate.proofs.R1Potential use Continue, Domain, Plan, Safe, frames
+from Rattle.lift.crate.proofs.R1Ram use start-acc
+from Rattle.lift.specs.Cert use next_started, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, GoalPred, LEvent, LState, LStep, Pads, StepInstr,
+    cpu_trace_instr, l_power_on
+from Rattle.lift.specs.R1 use unit
+from RattleGenerated.Prelude use Bool, List, [], false, true, ◌∷◌, ◌≡◌, ◌||◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub token : Signals → ℕ
+token a = unit (a.flag || a.pending)
+
+pub access : (a : Signals) (x : BusOp) → token (op a x) ≤ token a
+access a (Read _) = grind
+access a (Write _ _) = grind
+
+pub scan : (a : Signals) (xs : List BusOp) → token (fold a xs) ≤ token a
+scan a [] = omega
+scan a (x ∷ xs) = omega only (access a x, scan (op a x) xs)
+
+pub instr : (prg : List ℕ) (s : LState) (p : Pads) (z : LState) →
+    StepInstr prg s p z → token (state z) ≤ token (state s)
+instr prg s p z ok =
+    let w = ok.1 in
+    let xs = cpu_trace_instr s.regs w.0 w.1 in
+    let eq : state z ≡ fold (state s) xs = ap state w.6 ∙ trace p (start-acc s) xs in
+    subst (λ a. token a ≤ token (state s)) (sym eq) (scan (state s) xs)
+
+abbrev pub credit : Bool → LState → ℕ
+credit false s = 0
+credit true s = token (state s)
+
+pub root : (prg : List ℕ) (b : Bool) → credit b (l_power_on prg) ≡ 0
+root prg false = refl
+root prg true = refl
+
+pub funded : (prg : List ℕ) (b : Bool) (s : LState) (e : LEvent) (z : LState) →
+    LStep prg s e z →
+    credit (next_started b e) z ≤ tick_cost b e + credit b s
+funded prg true s (EvInstr p) z step = omega only (instr prg s p z step)
+funded prg true s EvNmi z step = grind only step.0
+funded prg true s EvIrq z step = grind only step.1
+funded prg true s EvTick z step = grind
+funded prg false s (EvInstr p) z step = grind
+funded prg false s EvNmi z step = omega
+funded prg false s EvIrq z step = omega
+funded prg false s EvTick z step = omega
+
+-- The recosting is exact up to the token left at the endpoint.
+-- A first Start that coincides with an available token can defer
+-- its payment until the token is consumed. No charge before Start.
+abbrev pub debit : Bool → LState → LEvent → LState → ℕ
+debit b s e z = tick_cost b e + credit b s - credit (next_started b e) z
+
+pub record Retimed (prg : List ℕ) (g : GoalPred) (live : Domain) : Type 0 where
+    pub goal : (b : Bool) (s : LState) (h : ℕ) → live b s h → g s.ram ≡ true → h ≤ credit b s
+    pub safe : (b : Bool) (s : LState) (h : ℕ) → live b s h → credit b s < h → Safe prg s
+    pub next : (b : Bool) (s : LState) (h : ℕ) → live b s h → credit b s < h →
+        (e : LEvent) (z : LState) → LStep prg s e z →
+        Continue live (next_started b e) z h (debit b s e z)
+
+abbrev pub domain : Domain → Domain
+domain live b s h = (k : ℕ) × live b s k × (h ≡ k - credit b s)
+
+pub plan : {prg : List ℕ} {g : GoalPred} {live : Domain} →
+    Retimed prg g live → Plan prg g frames (domain live)
+plan {prg} {g} {live} r = record {
+    goal = λ b s h v hit. omega only (v.2, r.goal b s v.0 v.1 hit);
+    safe = λ b s h v pos. r.safe b s v.0 v.1 (omega only (pos, v.2));
+    next = λ b s h v pos e z step.
+        let paid = funded prg b s e z step in
+        elim (r.next b s v.0 v.1 (omega only (pos, v.2)) e z step) [
+            inl stop ↦ inl (omega only (v.2, paid, stop))
+          | inr move ↦ inr (move.0 - credit (next_started b e) z,
+                (move.0, move.1, refl), omega only (v.2, paid, move.2)) ]
+}
