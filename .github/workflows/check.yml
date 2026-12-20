@@ -39,6 +39,65 @@ jobs:
         with:
           path: ${{ runner.temp }}/rattle-cache
           key: rattle-3237c1496-f33002fb-linux-v1
+      # The CPU depends only on std. Tie reusable results to its exact
+      # tree (paths and contents), build settings, pinned tools and OS.
+      - name: Identify CPU proof inputs
+        id: cpu_input
+        working-directory: ratnes
+        shell: bash
+        run: |
+          inputs=$(git ls-tree HEAD -- .bazelversion .bazelrc BUILD.bazel MODULE.bazel MODULE.bazel.lock crates/cpu tools/rattle-source.sh tools/preview-toolchain.sh | sha256sum)
+          echo "key=ratnes-cpu-ubuntu2404-x64-v2-${inputs%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cpu
+        with:
+          path: ${{ runner.temp }}/cpu-cache
+          key: ${{ steps.cpu_input.outputs.key }}
+          lookup-only: ${{ github.ref == 'refs/heads/main' }}
+      # Bazel can fetch earlier outputs lazily. Keep one disk_cache for all
+      # targets. Main publishes only new CPU files and never consumes them.
+      - name: Stage the CPU cache delta
+        if: |
+          (github.ref == 'refs/heads/main' && steps.cpu.outputs.cache-hit != 'true') ||
+          (github.ref != 'refs/heads/main' && steps.cpu.outputs.cache-hit == 'true')
+        working-directory: ratnes
+        env:
+          SEED: ${{ steps.cpu.outputs.cache-hit != 'true' }}
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import os, shutil, subprocess
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          cache, delta = root / "rattle-cache", root / "cpu-cache"
+
+          def files(folder):
+              return {p.relative_to(folder) for p in folder.rglob("*")
+                      if not p.is_symlink() and p.is_file()}
+
+          def copy(source, target, entries):
+              added = 0
+              for key in entries:
+                  path = target / key
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  try:
+                      dest = path.open("xb")
+                  except FileExistsError:
+                      continue
+                  with dest, (source / key).open("rb") as src:
+                      shutil.copyfileobj(src, dest)
+                  added += 1
+              print("CPU cache entries added", added, "of", len(entries), flush=True)
+
+          seed = os.environ["SEED"] == "true"
+          if seed:
+              before = files(cache)
+          else:
+              copy(delta, cache, files(delta))
+          subprocess.run(["bazel", "build", "--jobs=2", f"--disk_cache={cache}", "//crates/cpu"], check=True)
+          if seed:
+              copy(cache, delta, files(cache) - before)
+          PY
       - name: Verify and optimize ratnes
         working-directory: ratnes
         run: bazel build --jobs=2 --keep_going --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratnes //crates/lift //tools/cpucheck //tools/cartcheck //tools/ppucheck //tools/apucheck //tools/statecheck //tools/liftcheck
@@ -81,3 +140,9 @@ jobs:
           name: ratnes-checked
           path: ratnes/ratnes-linux-x86_64.tar.gz
           retention-days: 7
+      # Publish only after the main branch passes the whole suite.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cpu.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/cpu-cache
+          key: ${{ steps.cpu_input.outputs.key }}
