@@ -50,3 +50,41 @@ records the PAL and Dendy clone additions (`region2`, issue #28).
 - **Status:** Because NESdev states the hardware cause is unknown and the DMC IRQ effect is
   only suspected, no speculative mechanism is implemented; `crates/apu` retains RP2A03 DMC
   status timing across all regions (`UNPINNED`).
+
+## Spec-review findings (issue #22)
+
+- **Difference 1 — Frame IRQ flag with `$4017` inhibit set ([APU_Frame_Counter](https://www.nesdev.org/wiki/APU_Frame_Counter)):**
+  - **NTSC (settled):** `frame_step_ntsc` sets `irq_flag = true` on cycles `29828` and `29829`
+    even when `irq_inhibit` is set, then sets `irq_flag = !irq_inhibit` on `29830` while
+    keeping `apu_irq` gated by `!irq_inhibit`. Pinned by AccuracyCoin `Frame Counter IRQ`
+    tests J–M (passing; see [compare-probes.md](compare-probes.md) `p07_frame_irq_inhibit`)
+    and `tests/test_apu.py::test_4017_inhibit_sets_status_flag_on_29828_29829_without_irq`.
+  - **PAL (`UNPINNED` with inhibit set):** `frame_step_pal` mirrors NTSC on `33252`/`33253`
+    /`33254` (checked synthetically in `tests/test_apu22.py`). `pal_apu_tests/07.irq_flag_timing.a`
+    only tests `$4017 = $00`, and `03.irq_flag.a` does not probe cycles `33252`/`33253`.
+- **Difference 2 — Coinciding `$4011` write vs. DMC output-unit clock (`UNPINNED`, not modeled):**
+  - [APU_DMC](https://www.nesdev.org/wiki/APU_DMC) notes that when the DMC output unit clocks
+    the counter on the same cycle as a `$4011` write, *"the output level is occasionally not
+    changed properly."* Because no exact cycle-level rule or test ROM pins it and
+    `output_level` is unobservable through the CPU interface (`Observability.antt`), `dmc_write`
+    applies `$4011` unconditionally before `apu.clock()` steps the output unit (documented in
+    `crates/apu/src/dmc.rt`, `crates/apu/specs/Dmc.antt`, and `tests/test_apu22.py`).
+- **Difference 3 — GET/PUT timer parity ([APU](https://www.nesdev.org/wiki/APU), [DMA](https://www.nesdev.org/wiki/DMA)):**
+  - Comments across `crates/apu/src/` and `crates/apu/specs/` now share one convention matching
+    `crates/nes/src/dma.rt` and `crates/nes/specs/Ports.antt`: `odd_cycle == false` is PUT
+    (even CPU cycle from power-on; `$4017` write delay = 3; deferred `$4015` IRQ clear on
+    PUT→GET) and `odd_cycle == true` is GET (odd CPU cycle; `$4017` write delay = 4).
+  - **Pulse and DMC (GET, `odd_cycle == true`):** `dmc_power_on` starts `timer_counter = 1`
+    so its even-period reloads fall on GET cycles alongside `pulse1`/`pulse2`. Verified by
+    mutating `dmc_power_on.timer_counter` to `0`, which fails AccuracyCoin `Explicit DMA Abort`
+    (`fail 2`), `Implicit DMA Abort` (`fail 2`), and `DMC Reload Timing` (`fail 1`). Also
+    checked in `tests/test_apu22.py::test_dmc_timer_reloads_on_get_cycles_matching_pulse`.
+  - **Noise (`UNPINNED`, currently PUT):** `noise_power_on` stays at `timer_counter = 0`
+    (reloading on PUT cycles, opposite parity from pulse and DMC) because noise state is
+    unobservable through the CPU interface and `tests/test_pin_apu.py` (outside this lane's
+    files) assumes the first shift at cycle 0.
+- **Cosmetic doc anchors:** Updated broken/redirected NESdev URLs in `crates/apu/` comments:
+  `APU#Power-up_state` and `APU#After_reset` → `CPU_power_up_state`, `APU#Status_($4015)` →
+  `APU#Status`, `APU_Sweep` → `APU_Pulse#Sweep_unit`, and `APU_registers` → `APU#Registers`.
+- **`pal_apu_tests` region:** Already fixed in `tests/host_screen.py` (all 10 ROMs run with
+  `--region pal` and pass in `tests/expected/onscreen.txt`).
