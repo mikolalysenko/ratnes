@@ -11,6 +11,8 @@ decimal mode for `ADC`/`SBC`):
 - https://www.nesdev.org/wiki/CPU
 - https://www.nesdev.org/wiki/Status_flags
 - https://www.nesdev.org/wiki/Instruction_reference
+- https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+- https://www.nesdev.org/wiki/Programming_with_unofficial_opcodes
 - https://www.nesdev.org/wiki/CPU_addressing_modes
 - https://www.nesdev.org/wiki/CPU_interrupts
 - https://www.nesdev.org/wiki/CPU_power_up_state
@@ -25,8 +27,8 @@ changes.
 
 | File | Layer | Lines | Role |
 |---|---|---:|---|
-| [`specs/Lib.antt`](../crates/cpu/specs/Lib.antt) | Entry | 36 | Declares all spec modules and exports lowercase aliases (`specs.ops`, `specs.instructions`, `specs.cycles`, `specs.bus`, `specs.cycle_step`, `specs.refinement`, `specs.interrupts`, `specs.live`, `specs.theorems`) plus the savestate codec re-exports for contracts in `crates/cpu/src/`. |
-| [`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) | 1 | 275 | Textbook mathematical definitions of flags, arithmetic (`ADC`, `SBC`), bitwise ops (`ORA`, `AND`, `EOR`), compares (`CMP`, `CPX`, `CPY`), `BIT`, shifts/rotates (`ASL`, `LSR`, `ROL`, `ROR`), `INC`/`DEC`, and branch conditions. |
+| [`specs/Lib.antt`](../crates/cpu/specs/Lib.antt) | Entry | 53 | Declares all spec modules and exports lowercase aliases (`specs.ops`, `specs.instructions`, `specs.cycles`, `specs.bus`, `specs.cycle_step`, `specs.refinement`, `specs.interrupts`, `specs.live`, `specs.theorems`, `specs.unofficial`) plus the savestate codec re-exports for contracts in `crates/cpu/src/`. |
+| [`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) | 1 | 353 | Textbook mathematical definitions of flags, arithmetic (`ADC`, `SBC`), bitwise ops (`ORA`, `AND`, `EOR`), compares (`CMP`, `CPX`, `CPY`), `BIT`, shifts/rotates (`ASL`, `LSR`, `ROL`, `ROR`), `INC`/`DEC`, branch conditions, and Batch 1 unofficial combined ops (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`). |
 | [`specs/Instructions.antt`](../crates/cpu/specs/Instructions.antt) | 2 | 742 | Architectural state (`Regs`, `Mem`, `State`), 16-bit address arithmetic and addressing modes (including `JMP (ind)` page-wrap bug), `decode_official` for all 151 official opcodes, `exec_instr` (with `MJsr` reading `b2` from `m2` after both pushes), `step_official`, `exec_irq`, `exec_nmi`, `exec_reset`, and numeric tag mappings (`mode_tag`, `op_tag`, `official_mode_ok`, `official_op_ok`). |
 | [`specs/Cycles.antt`](../crates/cpu/specs/Cycles.antt) | 3 | 230 | `BusOp` (`Read addr` / `Write addr val`) and exact cycle-by-cycle `List BusOp` traces for every official instruction class and addressing mode (`trace_instr`, `trace_official`, `cycles_instr`), plus `trace_irq`, `trace_nmi`, and `trace_reset`. |
 | [`specs/Bus.antt`](../crates/cpu/specs/Bus.antt) | 3→2 | 355 | Stateful bus abstraction (`BusModel B`, `BoundedMem`), per-cycle read oracle (`oracle_of_impl`, `step_core_oracle`, `run_core_oracle`), bus-oracle traces and register transitions (`trace_instr_bus`, `exec_instr_bus`, `cycles_instr_bus`, `exec_nmi_bus`, `exec_irq_bus`, `exec_reset_bus`), `BusInstrOk`, and R1 `interim` predicates (`is_stack_addr`, `nonfinal_writes_transient`). |
@@ -35,6 +37,7 @@ changes.
 | [`specs/Interrupts.antt`](../crates/cpu/specs/Interrupts.antt) | 3 | 239 | Mathematical specification of NMI rising-edge latching (`sample_lines_spec`), IRQ level/masking (`poll_spec`, `poll_or_spec`), priority (`finish_decision_spec`), hijacking (`hijack_spec`), RDY read-only stalling (`rdy_halts_cycle`), the branch-delays-interrupt quirk (`rel_poll_on_step`), the 1-instruction `CLI`/`SEI`/`PLP` delay vs. immediate `RTI` (`poll_before_p_update`, `poll_after_p_update`), plus `unfoldable` code-tied predicates (`poll_decision_eq`, `poll_clock_decision_eq`, `hijack_step_ok`, `rel_no_poll_eq`, `rel_no_poll_clock_eq`). |
 | [`specs/Live.antt`](../crates/cpu/specs/Live.antt) | 3 | 260 | Live-line single-cycle and multi-cycle semantics for arbitrary `RDY`, `NMI`, and `IRQ` (`reset = false`, `reset_prev = false`): `LiveCpu`, `LiveCycle`, `is_fetch`, `finish_live`, `exec_clock_live`, `int_clock_live`, `live_step_granted`, `live_step_official`, `live_run`, `live_run_raw`, `nmi_latch_after`, `irq_line_after`, `boundary_from_lat`, and `unfoldable` wrapper predicates `live_exec_ok` (+ `_elim`), `live_int_ok` (+ `_elim`), and `cpu_clock_live_refines` (+ `_elim`). |
 | [`specs/Theorems.antt`](../crates/cpu/specs/Theorems.antt) | Demo | 88 | Statements of three example theorems against the semantics (`ClcAdcImmTheorem`, `PhaPlaTheorem`, `TakenBranchNoCrossTheorem`). |
+| [`specs/Unofficial.antt`](../crates/cpu/specs/Unofficial.antt) | 2–3 | 837 | Batch 1 unofficial opcodes (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB` — 52 opcodes): `UnoffOp`, `UnoffInstr`, `decode_unofficial`, `exec_unoff_instr`, `step_unofficial`, pure-memory and bus-oracle cycle traces (`trace_unoff_instr`, `trace_unoff_instr_bus`, `exec_unoff_instr_bus`), pin-level transition model (`exec_clock_unoff`, `core_clock_unoff`, `run_cycles_unoff`, `run_core_oracle_unoff`), refinement predicates (`ImplRefinesPinsExact`, `ImplRefinesClockUnoff`, `ImplRefinesUnoffInstr`, `UnoffBusInstrOk`), and opaque `ensures unoff` contract wrappers (`exec_clock_unoff_ok`, `cpu_clock_unoff_refines` + `_elim`). |
 | [`specs/Codec.antt`](../crates/cpu/specs/Codec.antt) | Codec | 101 | Reusable binary codec primitives (copied verbatim from `crates/apu`). |
 | [`specs/StateCodec.antt`](../crates/cpu/specs/StateCodec.antt) | Codec | 170 | Savestate and key codec specification for `Cpu`. |
 
@@ -42,9 +45,9 @@ changes.
 
 | File | Lines | What it proves |
 |---|---:|---|
-| [`proofs/Lib.antt`](../crates/cpu/proofs/Lib.antt) | 886 | Sets `auto` as `default_tactic`, re-exports `DecodeProofs`, `GrantedProofs`, and `InterimProofs`, and discharges the `ensures` goals for `ops::*`, `modes::*`, `interrupts::*` (including `poll`, `poll_or`, and `hijack`), `Cpu::pins` (`cpu_pins_refines` + `cpu_pins_exact`), `Cpu::clock` (quiet step, RDY read stall, RDY write pass-through, NMI edge deferral, `hijack`, `poll_i`, `rel_no_poll`), and savestate codec goals. |
+| [`proofs/Lib.antt`](../crates/cpu/proofs/Lib.antt) | 959 | Sets `auto` as `default_tactic`, re-exports `DecodeProofs`, `ExtraContracts`, `LiveContracts`, `UnofficialContracts`, `GrantedProofs`, and `InterimProofs`, and discharges the `ensures` goals for `ops::*`, `modes::*`, `interrupts::*` (including `poll`, `poll_or`, and `hijack`), `Cpu::pins` (`cpu_pins_refines` + `cpu_pins_exact`), `Cpu::clock` (quiet step, RDY read stall, RDY write pass-through, NMI edge deferral, `hijack`, `poll_i`, `rel_no_poll`), and savestate codec goals. |
 | [`proofs/Flags.antt`](../crates/cpu/proofs/Flags.antt) | 60 | Preserves `(p & 0x30) == 0x20` under `norm_p` and `set_flag` (pre-existing totality proofs). |
-| [`proofs/OpsProofs.antt`](../crates/cpu/proofs/OpsProofs.antt) | 323 | Bridges `ops.rt`'s bit-manipulation code to `specs/Ops.antt`: `test_bit` (including `test_bit_4`), bit 7 vs. `v >= 128`, `with_flag` read-back, `ROL`/`ROR`, `ADC` overflow vs. `[-128, 127]`, `SBC` vs. `ADC(!val)`, plus `eff_bits_eq`, `sp_bits_eq`, `int_p_push_eq`, `bit_and_255_lt`, `bit_or_16_32_swap`, `rel_pc_lo_hi_eq`, `rel_same_page_eq`, and `rel_i32_eq`. |
+| [`proofs/OpsProofs.antt`](../crates/cpu/proofs/OpsProofs.antt) | 417 | Bridges `ops.rt`'s bit-manipulation code to `specs/Ops.antt`: `test_bit` (including `test_bit_4`), bit 7 vs. `v >= 128`, `with_flag` read-back, `ROL`/`ROR`, `ADC` overflow vs. `[-128, 127]`, `SBC` vs. `ADC(!val)`, flag-composition lemmas for unofficial RMW ops (`set_nz_p_with_flag_c_idemp`, `flag_c_ror_p`, `adc_p_ror_p`), plus `eff_bits_eq`, `sp_bits_eq`, `int_p_push_eq`, `bit_and_255_lt`, `bit_or_16_32_swap`, `rel_pc_lo_hi_eq`, `rel_same_page_eq`, and `rel_i32_eq`. |
 | [`proofs/DecodeProofs.antt`](../crates/cpu/proofs/DecodeProofs.antt) | 66 | Proves `decode::addr_mode` and `decode::opcode_op` agree with `specs.instructions.decode_official` for all 151 official opcodes (`all_below 256 ... ≡ true = refl`) and `decode_official_is_exec`. |
 | [`proofs/CycleProofs.antt`](../crates/cpu/proofs/CycleProofs.antt) | 3,030 | Proves the AnTT pin-level machine (`CycleStep.antt`) emits the exact `List BusOp` trace (`Cycles.antt`) and ends in `PhFetch` with the exact architectural state (`Instructions.antt`) for all 20 official addressing modes (now with **no** `MJsr` non-aliasing premise), unified in `official_cycles_ok`, plus `irq_cycles_ok`, `nmi_cycles_ok`, and `reset_cycles_ok`. |
 | [`proofs/BusProofs.antt`](../crates/cpu/proofs/BusProofs.antt) | 1,880 | Proves `run_impl_bus_refines_run_core_oracle`, `no_fetch_to_official_for_n_oracle`, `oracle_of_impl_lt`, all 20 official mode theorems (`imp_acc_oracle_ok`..`brk_oracle_ok`), `oracle_cycles_ok`, `official_impl_bus_eq_exec_instr` (arbitrary stateful `BusModel B`, **no** `official_for_n` premise, **no** `MJsr` premise), plus 7-cycle `nmi_impl_bus_eq_exec_nmi`, `irq_impl_bus_eq_exec_irq`, and `reset_impl_bus_eq_exec_reset`. |
@@ -55,6 +58,8 @@ changes.
 | [`proofs/InterruptProofs.antt`](../crates/cpu/proofs/InterruptProofs.antt) | 140 | Proves 19 control-line properties: the original 14 plus `nmi_edge_deferred_to_next_instr`, `cli_plp_delays_irq_enable`, `sei_plp_delays_irq_mask`, `rti_clears_i_takes_effect_immediately`, and `rti_sets_i_takes_effect_immediately`. |
 | [`proofs/LiveContracts.antt`](../crates/cpu/proofs/LiveContracts.antt) | 1,204 | Discharges all 30 `ensures live` contract goals (`interrupts-int_clock-returns-clause-live`, `modes-exec_clock-returns-clause-live`, all 25 `modes-*-returns-clause-live`, `impl-Cpu-clock-returns-then-reset_edge-clause-live`, `impl-Cpu-clock-returns-then-not-write-clause-live`, and `impl-Cpu-clock-returns-clause-live`), proved at `2447f6e4cf60569ca8c5fc509873c3d9551d692b`. |
 | [`proofs/Theorems.antt`](../crates/cpu/proofs/Theorems.antt) | 92 | Proves `ClcAdcImmTheorem`, `PhaPlaTheorem`, and `TakenBranchNoCrossTheorem`. |
+| [`proofs/UnofficialContracts.antt`](../crates/cpu/proofs/UnofficialContracts.antt) | 552 | Discharges all 24 `ensures unoff` contract goals (`decode::{addr_mode, opcode_op}`, `ops::{exec_read, exec_rmw}`, `modes::exec_clock`, all 16 mode helpers `{zp, zpi, abs, izx}_{r, w, rmw}`, `{abi, izy}_{r, rmw}`, and `Cpu::clock`'s three return paths). |
+| [`proofs/UnofficialProofs.antt`](../crates/cpu/proofs/UnofficialProofs.antt) | 2,678 | Proves `unoff_disjoint_official`, `decode_unoff_is_exec`, `exec_clock_unoff_preserves_mode_op`, `step_unoff_preserves_not_jammed`, concrete `Cpu` adapters (`cpu_pins_exact_refines`, `cpu_clock_unoff_contract_refines`), pure-memory `unoff_cycles_ok` / `unoff_impl_eq_exec_instr` / `cpu_unoff_mem_eq_exec_instr`, stateful bus-oracle `unoff_oracle_cycles_ok` / `unoff_impl_bus_eq_exec_instr` / `cpu_unoff_bus_eq_exec_instr`, and R1 `interim` (`unoff_interim_instr_bus_ok`) for all 52 Batch 1 unofficial opcodes. |
 | [`proofs/Codec.antt`](../crates/cpu/proofs/Codec.antt) | 157 | Proofs for codec primitives. |
 | [`proofs/StateCodec.antt`](../crates/cpu/proofs/StateCodec.antt) | 97 | Round-trip and key-injectivity proofs for `Cpu`'s savestate codec. |
 
@@ -242,7 +247,8 @@ was removed from `finish_instruction`):
 | **`Cpu::pins` determinism (all 256 opcodes)** | Bus pins | — | **Proved unconditionally** (including `OP_SAX` and suppressed `Reset` push data) | `cpu_pins_exact`, `cpu_pins_exact_elim`, `cpu_pins_exact_eq` |
 | **`sample_lines`, `poll`, `poll_or`, `finish_instruction`** | Control-line helpers | — | **Code-tied to `specs/Interrupts.antt`** | `ensures` in `src/interrupts.rt` + `proofs/Lib.antt` |
 | **`CLI`/`SEI`/`PLP` delay, `RTI` immediate effect, hijacking, branch no-poll** | Interrupt decisions | — | **Code-tied to `src/`** (`ensures poll_i`, `ensures hijack`, `ensures rel_no_poll` on `modes.rt`, `interrupts.rt`, and `Cpu::clock`) | `poll_decision_eq`, `poll_clock_decision_eq`, `hijack_step_ok`, `rel_no_poll_eq`, `rel_no_poll_clock_eq` |
-| **Unofficial opcodes** (`LAX`, `SAX`, `DCP`, `ISC`, `SLO`, `RLA`, `SRE`, `RRA`, `ANC`, `ALR`, `ARR`, `ANE`, `LXA`, `SBX`, `LAS`, `SHA`, `SHX`, `SHY`, `TAS`, `JAM`, extra `NOP`s, `$EB` `SBC`) | Remaining opcode bytes | **105** | **Not yet specified or proved** (`decode_official` returns `none`; `cpu_pins_exact` still covers `Cpu::pins` for all 256 opcodes) | — |
+| **Unofficial Batch 1 (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`)** | `LAX` (6 modes: `$A3,$A7,$AF,$B3,$B7,$BF`), `SAX` (4 modes: `$83,$87,$8F,$97`), `SLO` (7 modes: `$03,$07,$0F,$13,$17,$1B,$1F`), `RLA` (7 modes: `$23,$27,$2F,$33,$37,$3B,$3F`), `SRE` (7 modes: `$43,$47,$4F,$53,$57,$5B,$5F`), `RRA` (7 modes: `$63,$67,$6F,$73,$77,$7B,$7F`), `DCP` (7 modes: `$C3,$C7,$CF,$D3,$D7,$DB,$DF`), `ISC`/`ISB` (7 modes: `$E3,$E7,$EF,$F3,$F7,$FB,$FF`) | **52** | **Proved** (bus oracle + pure memory, no `unoff_for_n` premise; disjoint from `decode_official`; R1 `interim`; bus behaviour pinned by SingleStepTests & `nestest`) | `unoff_oracle_cycles_ok` → `unoff_impl_bus_eq_exec_instr` / `cpu_unoff_bus_eq_exec_instr`; `unoff_cycles_ok` → `unoff_impl_eq_exec_instr` / `cpu_unoff_mem_eq_exec_instr`; `unoff_disjoint_official`; `unoff_interim_instr_bus_ok` |
+| **Remaining unofficial opcodes** (`ANC`, `ALR`, `ARR`, `ANE`, `LXA`, `SBX`, `LAS`, `SHA`, `SHX`, `SHY`, `TAS`, `JAM`, extra `NOP`s, `$EB` `SBC`) | Remaining opcode bytes | **53** | **Not yet specified or proved** (`decode_official` and `decode_unofficial` both return `none`; `cpu_pins_exact` still covers `Cpu::pins` for all 256 opcodes) | — |
 
 ### R1 field-by-R1-field status (`crates/lift/specs/R1.antt`)
 
@@ -307,8 +313,9 @@ pure-memory form, preserved under its existing name):
 All official operations (`norm_p`, `set_flag`, `set_nz`, `ADC`, `SBC`, `ORA`, `AND`, `EOR`, `CMP`,
 `CPX`, `CPY`, `BIT`, `ASL`, `LSR`, `ROL`, `ROR`, `INC`, `DEC`, `LDA`, `LDX`, `LDY`, `STA`, `STX`,
 `STY`, `INX`, `INY`, `DEX`, `DEY`, `TAX`, `TAY`, `TSX`, `TXA`, `TXS`, `TYA`, `CLC`, `CLD`, `CLI`,
-`CLV`, `SEC`, `SED`, `SEI`, `NOP`, and all 8 branch conditions) are specified and proved against
-`src/ops.rt`. Unofficial operations are not yet specified.
+`CLV`, `SEC`, `SED`, `SEI`, `NOP`, and all 8 branch conditions) and Batch 1 unofficial combined
+operations (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`) are specified and proved
+against `src/ops.rt`. The remaining 53 unofficial opcodes are not yet specified.
 
 ### Example theorems (`specs/Theorems.antt` / `proofs/Theorems.antt`)
 
@@ -332,8 +339,56 @@ All official operations (`norm_p`, `set_flag`, `set_nz`, `ADC`, `SBC`, `ORA`, `A
      hijack completing all 7 cycles end-to-end as a single `RunOk`). Each individual decision
      (`hijack_step_ok`, `poll_clock_decision_eq`, `rel_no_poll_clock_eq`, `cpu_clock_rdy_refines`,
      `cpu_clock_rdy_write_refines`, `cpu_clock_nmi_edge_refines`) is now tied directly to `src/`.
-  3. Unofficial opcodes (105 opcode bytes; Super Mario Bros. executes 110 official opcodes and no
-     unofficial one).
+  3. Remaining unofficial opcodes (53 of 105 opcode bytes; the 52 stable combined opcodes in
+     Batch 1 are specified and proved below, and Super Mario Bros. executes 110 official opcodes
+     and no unofficial one).
+
+## Unofficial opcodes — Batch 1 (GitHub issue #11)
+
+The first batch of stable combined NMOS 6502 unofficial opcodes (**52 opcodes** total) is
+specified in [`specs/Unofficial.antt`](../crates/cpu/specs/Unofficial.antt) and
+[`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) and proved end-to-end against `crates/cpu/src/`
+in [`proofs/UnofficialContracts.antt`](../crates/cpu/proofs/UnofficialContracts.antt) and
+[`proofs/UnofficialProofs.antt`](../crates/cpu/proofs/UnofficialProofs.antt):
+
+- **`LAX`** (`OP_LAX = 13`, `A = X = M`, sets `N`/`Z` from `M`; unstable immediate `$AB` `LXA`
+  excluded): 6 modes (`$A3` `IZX`, `$A7` `ZP`, `$AF` `ABS`, `$B3` `IZY`, `$B7` `ZPY`, `$BF` `ABY`).
+- **`SAX`** (`OP_SAX = 36`, stores `A & X`, affects no flags): 4 modes (`$83` `IZX`, `$87` `ZP`,
+  `$8F` `ABS`, `$97` `ZPY`).
+- **`SLO`** (`OP_SLO = 27`, `ASL M` then `ORA` into `A`): 7 modes (`$03,$07,$0F,$13,$17,$1B,$1F`).
+- **`RLA`** (`OP_RLA = 28`, `ROL M` then `AND` into `A`): 7 modes (`$23,$27,$2F,$33,$37,$3B,$3F`).
+- **`SRE`** (`OP_SRE = 29`, `LSR M` then `EOR` into `A`): 7 modes (`$43,$47,$4F,$53,$57,$5B,$5F`).
+- **`RRA`** (`OP_RRA = 30`, `ROR M` then `ADC` into `A` with shifted-out carry): 7 modes
+  (`$63,$67,$6F,$73,$77,$7B,$7F`).
+- **`DCP`** (`OP_DCP = 31`, `DEC M` then `CMP` with `A`): 7 modes (`$C3,$C7,$CF,$D3,$D7,$DB,$DF`).
+- **`ISC` / `ISB`** (`OP_ISC = 32`, `INC M` then `SBC` from `A`): 7 modes
+  (`$E3,$E7,$EF,$F3,$F7,$FB,$FF`).
+
+### Design and downstream preservation
+
+All official types and predicates (`Instructions.Op`, `decode_official`, `is_official_opcode`,
+`CycleStep.exec_clock`, `ClockFn.cpu_clock_fn`, `Live.live_step_official`) remain completely
+unchanged so downstream proofs in `crates/nes` and `crates/lift` (which match exhaustively on
+`Instructions.Op` and rely on `decode_official` returning `none` for all 105 unofficial bytes) are
+unaffected. Unofficial code contracts are attached as additive named `ensures unoff` clauses
+(wrapped in `unfoldable` predicates `exec_clock_unoff_ok` and `cpu_clock_unoff_refines`) on
+`decode::{addr_mode, opcode_op}`, `ops::{exec_read, exec_rmw}`, `modes::exec_clock`, the 16
+participating mode helpers, and `Cpu::clock`. `Cpu::pins` already carries the unconditional
+`cpu_pins_exact` contract covering all 256 opcodes (including `OP_SAX` and all 7 RMW modes).
+
+### Theorems proved
+
+- `unoff_disjoint_official`: `decode_official` and `decode_unofficial` are disjoint across all 256
+  opcode bytes.
+- `unoff_cycles_ok`, `unoff_impl_eq_exec_instr`, `cpu_unoff_mem_eq_exec_instr`: pure-memory
+  end-to-end refinement (exact `List BusOp` trace including dummy reads and RMW dummy write-backs,
+  final `PhFetch`, final registers and memory, with no `unoff_for_n` premise).
+- `unoff_oracle_cycles_ok`, `unoff_impl_bus_eq_exec_instr`, `cpu_unoff_bus_eq_exec_instr`:
+  stateful bus-oracle end-to-end refinement over any `BusModel B` (exact `trace_unoff_instr_bus`,
+  final `PhFetch`, and `exec_unoff_instr_bus`, with no `unoff_for_n` premise).
+- `unoff_interim_instr_bus_ok`: R1 `interim` non-final write transience on `trace_unoff_instr_bus`
+  for all 52 Batch 1 unofficial opcodes (each RMW dummy write repeats the immediately preceding read
+  at the same address).
 
 ## Live-line execution (`sem-cpu6`)
 

@@ -420,18 +420,31 @@ is **not** changed here (Dendy line `291` is #27, tracked separately).
 
 ### Step 4: Warm-up end instant
 
-- **Wiki:**
+- **Wiki & silicon:**
   - [PPU_power_up_state](https://www.nesdev.org/wiki/PPU_power_up_state): *"This reset signal
     is set on reset and cleared at the end of VBlank, by the same signal that clears the
     VBlank, sprite 0, and overflow flags."*
-- **Finding:** `crates/ppu/src/timing.rt:204` (`finish_frame`) clears `warming_up = false` at
-  the end of the pre-render line rather than dot 1 of the pre-render line (~1 scanline late on
-  all regions).
-- **Test ROMs pinning NTSC:** **None** in `tests/` or `tests/expected/` (`tests/test_ppu.py:269`
-  only checks `warm=1` during frame 0 and `warm=0` after `FRAME_DOTS`; `tests/test_coverage.py:58`
-  only checks an early frame-0 write is ignored).
-- **Action:** Left unchanged on all regions (no behaviour change on NTSC) and marked `UNPINNED`
-  in `crates/ppu/src/timing.rt:204`.
+  - [PPU_registers#PPUSTATUS](https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS): *"The three
+    flags in this register are automatically cleared on dot 1 of the prerender scanline."*
+  - Visual 2C02 (`after_reset_reg` / `_res2` cleared by `vbl_clear_flags` = `++vpos_eq_261_3`)
+    and delayered 2C02/2C07/UA6538 schematics (`RESCL` from `VPLA_out[8]` on line 261 NTSC /
+    line 311 PAL & Dendy, delayed by two half-cycle D-latches so `RESCL` rises on dot 1).
+- **Fixed in lane `warmup`:** Moved `warming_up = false` out of `finish_frame`
+  (`crates/ppu/src/timing.rt` / `specs/Timing.antt`) into `Ppu::tick_pre_render` at `dot == 1`
+  (`crates/ppu/src/lib.rt` / `specs/Ppu.antt`, before the `!rendering_enabled()` early return),
+  right beside `vblank = false`, `sprite0_hit = false`, and `sprite_overflow = false`.
+- **Theorems:** All existing PPU theorems (`1`–`23`), `tick_warming_only_if_was`, and
+  `tick_warming_before_vblank` stay unchanged in statement and proved. Added theorem `24`
+  (`TickWarmupClearAtPreRenderDot1`, proved via `tick_warming_clear_at_prerender_dot1` in
+  `specs/Facts.antt` and `tick-warmup-clear-at-prerender-dot1` in `proofs/Theorems.antt`),
+  proving `(ppu_tick ppu c vid).0.warming_up ≡ cond (eqb ppu.scanline t.pre_render_line &&
+  eqb ppu.dot 1) false ppu.warming_up` for all regions.
+- **Test coverage & `UNPINNED`:** No hardware test ROM in `/roms` pins the exact dot where
+  warm-up ends (`AccuracyCoin`'s `TEST_PPUResetFlag` only checks an early write right after
+  reset), so the `UNPINNED` comment is kept in `crates/ppu/src/lib.rt`. Synthetic tests in
+  `tests/test_warmup.py` pin `(pre_render_line, 0)`, `(pre_render_line, 1)` (before/after),
+  reset re-arming, and the full-console commercial-sweep reproduction across NTSC, PAL, and
+  Dendy.
 
 ### Step 6: Dendy vertical blank start line (`291`, issue #27) and undecided items (`UNPINNED`)
 
@@ -960,11 +973,10 @@ Auditing its four conjuncts against hardware:
    and `suppress_vbl` are model-internal latches rather than separate PPU registers, and the
    hard-coded dots `1..3` / dot `1` suppression window is measured only on NTSC at alignment 0
    (PAL/Dendy window width is `UNPINNED`).
-3. **`reg_write` conjunct — model-only latches and late warm-up end.** `suppress_nmi` and
+3. **`reg_write` conjunct — model-only latches.** `suppress_nmi` and
    `suppress_vbl` are model-only. `p.ctrl ≡ cond (eqb (bit_and reg 7) 0 && not ppu.warming_up)
-   byte ppu.ctrl` is accurate with respect to the model's `warming_up` field, but `warming_up`
-   currently clears at frame wrap (`finish_frame_ppu`) rather than at pre-render dot 1
-   (`https://www.nesdev.org/wiki/PPU_power_up_state`, marked `UNPINNED`).
+   byte ppu.ctrl` matches `warming_up`, which now clears at pre-render dot 1
+   (`https://www.nesdev.org/wiki/PPU_power_up_state`, marked `UNPINNED` on hardware test ROMs).
 4. **`ppu_tick` conjunct — model-only latches.** The `suppress_nmi`/`suppress_vbl` updates
    describe internal latches. The `vblank` update describes the model's
    `(vblank_start_line, 1)` set and `(pre_render_line, 1)` clear (`241` on NTSC/PAL, `291` on

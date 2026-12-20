@@ -58,7 +58,7 @@ fn page_crossed(base_lo: u8, idx: u8) -> bool
 }
 
 /// Reads a single known byte from PRG ROM or known RAM (used for code/operand fetches).
-fn read_exact_code(prg: &[u8], st: &AbsState, addr: u16) -> Option<u8>
+pub(crate) fn read_exact_code(prg: &[u8], st: &AbsState, addr: u16) -> Option<u8>
     requires non_empty { 0 < length prg.now }
     ensures sem { specs.ReadExactCodeSound prg.now st.now addr result }
 {
@@ -340,7 +340,7 @@ fn abs_apply_mem_range(
 )
     requires small_cycles { acc.cycles < 12 }
     requires valid_oe { acc.prev_oe ≤ 2 }
-    requires valid_range { is_rom ≡ true ⊎ ((lo + count ≤ 8192) × (count ≤ 256)) }
+    requires valid_range { is_rom ≡ true ⊎ ((lo + count ≤ 8192) × (count ≤ 2048)) }
     ensures sem { specs.AbsApplyMemRangeSound cur.now acc r op lo count is_rom leaves.now out.old out.new }
 {
     if ops::is_store(op) {
@@ -496,6 +496,47 @@ fn abs_step_abs_modes(
     }
 }
 
+fn is_write_op(op: u8) -> bool
+    ensures sem { result ≡ (specs.is_store_tag op || specs.is_rmw_tag op) }
+{
+    ops::is_store(op) || ops::is_rmw(op)
+}
+
+fn abs_step_izy_ram_range(
+    cur: &ExecNode,
+    mut acc: AbsBus,
+    r: AbsRegs,
+    op: u8,
+    lo: AbsByte,
+    hi: AbsByte,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires small_cycles { acc.cycles < 11 }
+    requires valid_oe { acc.prev_oe ≤ 2 }
+    ensures sem { specs.AbsStepIzyRamRangeSound cur.now acc r op lo hi leaves.now result out.old out.new }
+{
+    if !is_write_op(op) { return false; }
+    let hi_max = hi.val | (255 - hi.mask);
+    if hi_max >= 0x1F { return false; }
+    let lo_min = lo.val as u16;
+    let lo_max = (lo.val | (255 - lo.mask)) as u16;
+    let hi_min = hi.val as u16;
+    let hi_max_u16 = hi_max as u16;
+    let y_min = cur.st.regs.y.val as u16;
+    let y_max = (cur.st.regs.y.val | (255 - cur.st.regs.y.mask)) as u16;
+    if lo_min > lo_max { return false; }
+    if hi_min > hi_max_u16 { return false; }
+    if y_min > y_max { return false; }
+    let addr_lo = hi_min * 256 + lo_min + y_min;
+    let addr_hi = hi_max_u16 * 256 + lo_max + y_max;
+    let count = ((addr_hi - addr_lo) as usize) + 1;
+    if count > 2048 { return false; }
+    acc.read_pure();
+    abs_apply_mem_range(cur, acc, r, op, addr_lo, count, false, leaves, out);
+    true
+}
+
 fn abs_step_ind_modes(
     prg: &[u8],
     cur: &ExecNode,
@@ -540,7 +581,7 @@ fn abs_step_ind_modes(
                 abs_apply_any_read(cur, acc, r, op, out);
                 true
             } else {
-                false
+                abs_step_izy_ram_range(cur, acc, r, op, lo, hi, leaves, out)
             }
         } else {
             let base = u16_of(lo.val, hi.val);
@@ -1022,7 +1063,21 @@ pub fn abs_step_all(
     requires non_empty { 0 < length prg.now }
     ensures sem { specs.AbsStepAllSound prg.now cur.now leaves.now result out.old out.new }
 {
-    if !abs_step_instr(prg, cur, leaves, out) {
+    let none: [u8; 0] = [];
+    abs_step_all_with(prg, cur, leaves, out, &none)
+}
+
+pub(crate) fn abs_step_all_with(
+    prg: &[u8],
+    cur: &ExecNode,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+    hints: &[u8],
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.AbsStepAllSound prg.now cur.now leaves.now result out.old out.new }
+{
+    if !crate::carry::abs_step_instr(prg, cur, leaves, out, hints) {
         return false;
     }
     if cur.st.min_until_tick == 0 {

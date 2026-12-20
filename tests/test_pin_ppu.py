@@ -120,6 +120,31 @@ class ScrollCopyPinTests(unittest.TestCase):
         self.assertEqual(v_304 & MASK_V, 0x5140)
         self.assertEqual(v_305 & MASK_V, 0x5140)
 
+    def test_inc_y_prerender_at_dot_256(self):
+        # https://www.nesdev.org/wiki/PPU_scrolling#At_dot_256_of_each_scanline
+        # Vertical scroll (fine Y) increments at dot 256 of the pre-render line,
+        # not dot 254, 255, 257, or 258.
+        base = 261 * 341
+        out = _run_ppucheck(
+            "warmup 0",
+            "w 6 0x00",
+            "w 6 0x00",
+            "w 1 0x08",        # enable BG rendering
+            f"t {base + 255}", # at (261, 255), before dot 255 runs
+            "t 1",             # run dot 255 -> must NOT increment fine Y
+            "state",
+            "t 1",             # run dot 256 -> MUST increment fine Y (0 -> 1)
+            "state",
+            "t 1",             # run dot 257 -> must NOT increment again
+            "state",
+        )
+        v_255 = _parse_v(out[0])
+        v_256 = _parse_v(out[1])
+        v_257 = _parse_v(out[2])
+        self.assertEqual(v_255 & 0x7000, 0x0000)
+        self.assertEqual(v_256 & 0x7000, 0x1000)
+        self.assertEqual(v_257 & 0x7000, 0x1000)
+
 
 if __name__ == "__main__":
     unittest.main()
