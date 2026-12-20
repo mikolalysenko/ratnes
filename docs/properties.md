@@ -63,12 +63,12 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 |---|---|---:|---:|
 | `crates/cpu` | `pins`, `clock`, reset and power-on, the savestate codec: for every CPU state, bus byte and line level | 89 | 0 |
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 93 | 0 |
-| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 144 | 0 |
+| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 86 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 98 | 0 |
-| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 90 | 0 |
-| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 80 | 0 |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 89 | 0 |
+| `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 79 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
-| `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 86 | 0 |
+| `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 68 | 0 |
 | `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge, and RLFT v1 certificate checker | 212 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
@@ -88,7 +88,7 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 | `crates/nes` | The clock, controller ports, DMA unit (all 18 methods), memory map; `NES9` devices & power-on, `cycle_sem`, `exec_sem`, `ok_state`, NROM cycle range preservation, opt-in `nes::watch::frame` observer; 66 exported console theorems ([semantics-nes.md](semantics-nes.md)) | |
 | `crates/movie` | `.rnm` and FM2 parsers and writers proved equal to written codecs, with exact `.rnm` and FM2 round-trip theorems ([semantics-movie.md](semantics-movie.md)) | SHA-256, MD5, and the time formatter are total and tested only |
 | `crates/exact` | Verified single-frame exhaustive BFS solver, full-state edge-replaying certificate checker (`6` postconditions), proved prefix inspection/replay, per-cycle input reduction, and `Direct.Answer` quantifying over raw `nes_run_frame_post` competitors with no CPU premise when the sequencer monitor passes ([semantics-search.md](semantics-search.md)) | Unproved host CLI/movie loading wrapper |
-| `crates/lift` | Lifted machine **L**, proved interpreter, bit-level abstract step (zero-copy raw RAM tables, exact+wild worklist buckets, masked indexed RAM writes, straight-line stepping); **Theorem R1 discharged on `main`** (`R1Console.lower`/`.exact`, `R1Choices.span`, `R1Interval.checked`/`.tight` with no `Chips` premise, plus 3 proved search reductions; [semantics-r1.md](semantics-r1.md)); **Theorem R3** proved on executable `check_certificate`, `verify_certificate_claim` & `verify_certificate_bytes` tying raw file bytes directly to the theorem, with `safe_instr_progress` ([semantics-lift.md](semantics-lift.md)) | Scope of `R1Console`/`R1Choices`: NTSC NROM, CPU RAM filled with `0` (while `R1Choices.span` spans both initial PPU status flags, CIRAM, OAM, palette, and APU parity), standard US NES controllers, unproved host CLI wrapper (`tools/liftcheck`) |
+| `crates/lift` | Lifted machine **L**, proved interpreter, bit-level abstract step (zero-copy raw RAM tables, exact+wild worklist buckets, masked indexed RAM writes, straight-line stepping); **Theorem R1 discharged on `main`** (`R1Console.lower`/`.exact` with no `Chips` premise, plus 3 proved search reductions; [semantics-r1.md](semantics-r1.md)); **Theorem R3** proved on executable `check_certificate`, `verify_certificate_claim` & `verify_certificate_bytes` tying raw file bytes directly to the theorem, with `safe_instr_progress` ([semantics-lift.md](semantics-lift.md)) | Scope of `R1Console`: NTSC NROM, power-on `vblank = false` (#30), standard US NES controllers, unproved host CLI wrapper (`tools/liftcheck`) |
 
 The first theorem stated against a specification
 ([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the
@@ -150,12 +150,12 @@ except the last, which says so.
 | blargg `blargg_ppu_tests` | Palette RAM, sprite RAM, VRAM access, vblank clear time | 4 of 5: `power_up_palette` expects one console's power-on palette, which is a [chance parameter](nondeterminism.md) |
 | blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | **all 18 pass** (three alternate-revision ROMs run with `--board-revision alt`) |
 | blargg `pal_apu_tests` | The APU on a PAL console | **all 10 pass** (run with `--region pal`) |
-| Other ROMs that report only on screen or by sound (90 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
+| Other ROMs that report only on screen or by sound (85 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
 | AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **147 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) |
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
 The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)
-(verdicts that a ROM leaves in memory: 114 of 121 pass, 6 unsupported, 1 unreadable),
+(verdicts that a ROM leaves in memory: 114 of 126 pass, 11 unsupported, 1 unreadable),
 [`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 71
 of 72 pass, including `dmc_dma_during_read4/double_2007_read.nes`), and
 [`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 7 of 7 pass,
