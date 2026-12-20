@@ -1,0 +1,67 @@
+-- Close the last /OE interval. When dmc_active is true, choose
+-- both arbitrary shift bytes to be zero. L cannot subsequently
+-- consult those bytes in MemAgrees, even if the strobe falls.
+-- https://www.nesdev.org/wiki/Controller_reading
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌
+from Rattle.cpu.specs.Instructions use Instr, Mem
+from Rattle.lift.crate.proofs.R1NoLoad use trace as silent
+from Rattle.lift.crate.proofs.R1PadAccess use Related, Shifts, replace-ports
+from Rattle.lift.crate.proofs.R1PadMask use captures, choose
+from Rattle.lift.crate.proofs.R1PadTrace use Same, ports, trace
+from Rattle.lift.crate.proofs.R1PadWrite use release
+from Rattle.lift.crate.proofs.R1Ram use start-acc
+from Rattle.lift.specs.Machine use
+    LPorts, LState, Pads, TraceAcc, apply_trace, cpu_cycles_instr, cpu_exec_instr_regs,
+    cpu_trace_instr, finish_instr_state, is_io_4000, last_enables_nmi, release_oe
+from RattleGenerated.Prelude use Bool, cond, false, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from std.Path use refl, subst
+
+abbrev pub fill : Bool → LPorts → ℕ → ℕ → LPorts
+fill active t x y = cond active (record t { shift0 = x % 256; shift1 = y % 256 }) t
+
+pub hide : (d active : Bool) (a b : LPorts) (x y : ℕ) →
+    Shifts d a b → (active ≡ false → d ≡ false) →
+    Shifts active (fill active a x y) (fill active b 0 0)
+hide d true a b x y h prior = (h.0, λ off. absurd (grind only off))
+hide d false a b x y h prior = (h.0, λ _. h.1 (prior refl))
+
+abbrev pub close : LState → Mem → Instr → TraceAcc → Pads → ℕ → ℕ → LState
+close s m k t p x y =
+    let regs = cpu_exec_instr_regs s.regs m k in
+    let active = t.dmc_active || is_io_4000 regs.pc in
+    let elapsed = cpu_cycles_instr s.regs m k + cond t.has_oam_dma 514 0 in
+    record {
+        regs = regs; ram = t.ram; nmi_enabled = t.nmi_enabled;
+        vblank = t.vblank; nmi_pending = t.nmi_pending;
+        nmi_inhibit = not s.nmi_pending && not s.nmi_enabled
+            && last_enables_nmi (cpu_trace_instr s.regs m k);
+        ports = fill active (release_oe t.ports t.prev_oe 0 p) x y;
+        dmc_active = active; until_tick = cond active 0 (s.until_tick - elapsed)
+    }
+
+pub finish : (s : LState) (m : Mem) (k : Instr) (a b : TraceAcc)
+    (p q : Pads) (x y : ℕ) → Same s.dmc_active a b →
+    (a.dmc_active ≡ false → s.dmc_active ≡ false) →
+    Related (close s m k a p x y) (close s m k b q 0 0)
+finish s m k a b p q x y same clear =
+    let active = a.dmc_active || is_io_4000 (cpu_exec_instr_regs s.regs m k).pc in
+    let r = release s.dmc_active a.ports b.ports a.prev_oe 0 p q same.1 in
+    let h = hide s.dmc_active active (release_oe a.ports a.prev_oe 0 p)
+        (release_oe b.ports a.prev_oe 0 q) x y r (λ off. clear (grind only off)) in
+    subst (λ t. Related (close s m k a p x y) (close s m k t q 0 0)) same.0 (refl, h)
+
+pub simulate : (s : LState) (t : LPorts) (p : Pads) (m : Mem) (k : Instr) (x y : ℕ) →
+    Shifts s.dmc_active s.ports t →
+    let q = choose s (cpu_trace_instr s.regs m k) p in
+    Related (finish_instr_state s p m k x y)
+        (finish_instr_state (replace-ports s t) q m k 0 0)
+simulate s t p m k x y shifts =
+    let ops = cpu_trace_instr s.regs m k in
+    let q = choose s ops p in
+    let a = start-acc s in
+    let b = start-acc (replace-ports s t) in
+    let keep : s.dmc_active ≡ false → captures s.ports.strobe ops ≡ true → p ≡ q =
+        λ clear hit. rw (clear, hit) refl in
+    let h = trace s.dmc_active a b ops p q (refl, shifts) keep in
+    finish s m k (apply_trace p a ops) (apply_trace q b ops) p q x y h
+        (λ clear. (silent p a ops clear).0)

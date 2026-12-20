@@ -354,6 +354,77 @@ All official operations (`norm_p`, `set_flag`, `set_nz`, `ADC`, `SBC`, `ORA`, `A
   - `modes-{zp,zpi,abs,abi,izx,izy}_{r,w,rmw}-returns-clause-live`
 - **Static bridge note:** R1 already defines `R1Bus.both` on its own side; this crate keeps
   `exec_instr_bus_eq_exec_instr_mem` and `*_with_stalls_eq_exec_*` without adding a third bridge.
+- **Full live-line suite proved and tested (`sem-cpu7` item 0, snapshot `20479c438cbfdc6de577cc15af1916a4c53bae9c`):**
+  [`proofs/LiveProofs.antt`](../crates/cpu/proofs/LiveProofs.antt) proves:
+  - Lockstep & RDY: `run_impl_live_refines_live_run`, `cpu_rdy_stall_live_ok`, `cpu_rdy_write_live_ok`.
+  - Stream/latch helpers: `lat_after_cycles_append`, `lat_after_cycles_nmi_irq`, `live_run_append`,
+    `live_run_raw_append`, `live_run_stalls_then_granted`, `exec_clock_live_preserves_reset_prev`,
+    `int_clock_live_preserves_reset_prev`, `live_run_exec_core`, `core_clock_fetch_eq`.
+  - Official non-branch instructions (all 18 modes, 142 opcodes): `official_nonbranch_live_ok`,
+    `cli_sei_plp_poll_old_i_live`, `rti_poll_restored_i_live`.
+  - Relative branches (all 8 opcodes): `rel_live_ok`, `rel_taken_same_page_live_ok`,
+    `rel_taken_cross_page_live_ok`.
+  - Interrupt & BRK 7-cycle sequences (with step-3 hijacking): `int_live_pre_hijack`,
+    `int_live_post_hijack`, `nmi_live_ok`, `irq_live_ok`, `reset_live_ok`, `brk_live_ok`.
+  - IRQ-masked corollary: `live_run_irq_irrel`.
+
+## Clock agreement and instruction boundaries
+
+The CPU exports the proofs used by other crates through [`specs/Lib.antt`](../crates/cpu/specs/Lib.antt).
+Its `live_facts` module includes the live IRQ, NMI, branch and interrupt
+results above. In particular, `exec_clock_phase_exec_or_fetch` says that
+a core in `PhExec` either stays there or returns to `PhFetch` on an
+`exec_clock` step. Polling and interrupt entry are separate operations.
+
+[`ClockFn`](../crates/cpu/specs/ClockFn.antt) provides two functions
+for the console.
+
+* `cpu_pins_eq_fn` identifies every output of `Cpu::pins` with
+  `cpu_pins_fn`, including the data byte on a read.
+* `cpu_clock_eq_fn` identifies the whole post-state of `Cpu::clock`
+  with `cpu_clock_fn` under the following conditions. RESET is released
+  in both the sampled input and the old latch. On a granted cycle the
+  core must be outside JAM, an executing instruction must have an
+  official mode and operation, and a fetch must get an official opcode.
+  An RDY stall on a read needs none of those three grant conditions.
+  A write can proceed even with RDY low.
+
+The `live` and `held` clauses fix the core and interrupt latches.
+The `extra` clause fixes `ane_const`, `lxa_const` and `rdy_dropped`.
+The latter can change while a read repeats. See
+[`ExtraContracts`](../crates/cpu/proofs/ExtraContracts.antt) for the
+connections to the implementation. The theorem leaves the behavior of
+unofficial operations, jammed grants and external resets open.
+
+`Cpu::sync` returns `ClockFn.sync`. By `sync_fetch` it is true exactly
+when the abstract core is in `PhFetch`. The console must also establish
+that the bus was granted before interpreting the byte as an opcode.
+`Cpu::power_on` returns `cpu_power_on`, the complete initial record at
+step zero of the RESET sequence. The console then installs the selected
+unstable constants. These are properties of this implementation's
+initial state.
+
+[`BoundaryFacts`](../crates/cpu/specs/BoundaryFacts.antt) transports
+instruction proofs from the canonical fetch or interrupt core to a
+boundary that can still hold stale sequencer fields. Its results cover
+granted cycle counts, oracle reads, writes of a proper prefix and IRQ
+exclusion at accepted boundaries. The IRQ results require their stated
+poll and latch conditions. In particular, the final I bit alone does
+not settle an earlier interrupt poll.
+
+[`ClockTests`](../tests/test_cpu.py) exercises `sync`, both RESET bits
+and the RDY latch with a synthetic state for every phase, addressing
+mode and step, three operation tags and all sixteen combinations of
+the four control bits. It also runs indexed stores from the RESET
+sequence, checking the address and data pins after a repeated dummy
+read, both with and without a page crossing. These are implementation
+regressions. The unusual store opcodes still need hardware evidence
+for any claim of physical accuracy.
+
+The non-branch live theorem checks for a second fetch only after the
+first grant. Testing the tail from slot zero would reject the initial
+fetch of every nonempty instruction. `nonbranch_no_fetch_ok` proves
+the corrected condition starting at slot one.
 
 ## Savestate codec (`crates/cpu/src/state.rt`, GitHub issue #11)
 

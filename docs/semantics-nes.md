@@ -161,10 +161,9 @@ composition, it is stated explicitly as a hypothesis below.
    - Companion theorems in `Theorems.antt`: `DmaCpuOwnerImpliesWriteCpuOwner` and
      `RamUnchangedOnDmaCycle` (no OAM read, OAM write, DMC read, or DMA halt cycle ever
      changes RAM, whatever the cartridge does).
-   - *Hypothesis on `crates/cpu`*: `Cpu::pins` has no determinism `ensures` contract yet, so
-     `Nes::cycle` cannot equate its own `pins.write` with `perform_bus_access`'s second
-     `self.cpu.pins().write` call and instead proves `ram_cycle_frame` existentially over
-     `(addr, byte)` with `is_write = true`.
+   - The `ram_cycle_frame` theorem quantifies over a write address and
+     byte. The stronger `nes_cycle_post` also fixes the first read of
+     the CPU pins and identifies the write direction used by the bus.
 
 2. **What the CPU is given (`crates/nes/specs/CpuView.antt`).**
    - `cpu_read_data_claim` (proved on `Nes::read_cpu` and as `bus_access_data_claim` on
@@ -279,13 +278,10 @@ functional `ensures sem` contract:
 - **Concrete in `nes_cycle_hooks`**: Clock (`Clock.antt`), Ports (`Ports.antt`), DMA
   (`Dma.antt`), Cart (`crates/cart/specs/Cart.antt`), APU (`crates/apu/specs/Apu.antt`), and
   PPU (`crates/ppu/specs/{Ppu,Registers,Timing}.antt`).
-- **Remaining parameter (`CpuHooks`)**: `crates/cpu` (`crates/cpu/src/lib.rt`,
-  `crates/cpu/specs/{CycleStep,Instructions,Interrupts}.antt`) exports `cpu_pins_refines`,
-  `cpu_pins_exact` (exact on all 256 opcodes, with `cpu_pins_exact_eq` covering all three
-  fields `{addr, data, write}` of `Pins`), `cpu_clock_refines`, `cpu_clock_rdy_refines`,
-  `cpu_clock_nmi_edge_refines`, `cpu_clock_rdy_write_refines`, `hijack_step_ok`,
-  `poll_clock_decision_eq`, and `rel_no_poll_clock_eq` — not yet total functions `Cpu → Pins`
-  and `Cpu → ℕ → Lines → Cpu`. Therefore `nes_cycle_hooks` takes `ch : CpuHooks`.
+- `CpuHooks` selects the CPU pin and clock functions. The
+  [CPU contracts](semantics-cpu.md#clock-agreement-and-instruction-boundaries)
+  fix the pins unconditionally. They fix the clock on released RESET
+  when the CPU is holding a read or executing an admitted step.
 - **Strengthened `nes_cycle_post`**: keeps the original six conjuncts first and in the same
   order (`core_of new`, `out_new`, `master`, `cycles`, `frames`, `vblanks` mod `2^64`), and
   appends:
@@ -293,7 +289,7 @@ functional `ensures sem` contract:
   2. `cw2 ≡ pins1.write` (discharged via `perform_bus_access`'s `pins_exact` clause and
      `cpu_pins_exact_eq` on `BusOwner::Cpu`, and by irrelevance of `cw2` on all four DMA
      owners),
-  3. `CpuClockOf b.0.cpu b.2 b.3 cpu_next` (all seven clauses exported by `Cpu::clock`).
+  3. `CpuClockOf b.0.cpu b.2 b.3 cpu_next` (all ten components from `Cpu::clock`).
   `exec_sem` on `Nes::run_frame` strengthens automatically because `nes_cycle_step` wraps
   `nes_cycle_post`.
 - **Pointwise canonical corollary (`nes_cycle_post_to_step_core`)**: exported in
@@ -371,14 +367,18 @@ functional `ensures sem` contract:
      `(p : Ppu) (reg byte : ℕ) (c : Cart) → ((reg_write p reg byte c).0.frame ≡ p.frame) × ((reg_write p reg byte c).0.region ≡ p.region)`
      so `crates/nes/proofs/Lib.antt` does not have to restate `reg_write_oam_data`'s branches
      (such as PAL's forced OAM refresh window).
-2. **`crates/cpu`**:
-   - `Cpu::power_on`: export `ensures sem` establishing `CpuPowerOnSpec` (currently only
-     `ensures { bit_and result.p 0x30 ≡ 0x20 }`).
-   - Total functional `Cpu::clock` contract (when available) so callers can discharge the
-     pointwise `s.2 ≡ ch.clock b.0.cpu b.2 b.3` premise of `nes_cycle_post_to_step_core` for a
-     concrete `ch : CpuHooks`. (Current `CpuClockOf` targets the exported `cpu_clock_refines`,
-     `cpu_clock_rdy_refines`, `cpu_clock_nmi_edge_refines`, `cpu_clock_rdy_write_refines`,
-     `hijack_step_ok`, `poll_clock_decision_eq`, and `rel_no_poll_clock_eq` contracts.)
-3. **`crates/cart`**:
-   - `Cart::new`: export `ensures` establishing `CartNewNromSpec` for mapper 0 (`board ≡
-     Board.Nrom`, `rom.prg ≡ prg`, non-empty PRG).
+
+### CPU and cartridge contracts available to callers
+
+The successful `devices` clause on `Nes::power_on` fixes every CPU
+field to `cpu_power_on` with the two configured magic constants.
+It also gives `cart_new rom ≡ Ok nes.cart`. These conclusions use
+`Cpu::power_on` and `Cart::new` directly. Mapper zero and nonempty
+PRG are still properties of the supplied ROM. Neither follows just
+from a successful power-on with an arbitrary cartridge.
+
+`CpuClockOf` carries the `live`, `held` and `extra` clauses at
+positions 7, 8 and 9, after its original seven components. These
+are the hypotheses used by `ClockFn.cpu_clock_eq_fn`. A held fetch
+can see a DMA byte that would be an unofficial instruction if
+executed. The guard on the byte applies only to a granted fetch.

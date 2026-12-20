@@ -22,8 +22,10 @@ clock, local hardware facts and a game certificate. The final step in
 [`R1Conclusion`](../crates/lift/proofs/R1Conclusion.antt) connects
 `check_certificate` to the public console cycle postcondition for both
 clocks and to a matching witness, when one exists.
-The [remaining obligations](#what-still-has-to-hold-on-the-console)
-are explicit. The unrestricted statement for every NROM program has
+[`R1Console`](../crates/lift/proofs/R1Console.antt) supplies the
+component records from the CPU, PPU, cartridge and console contracts.
+The [conditions on the certificate and launch](#what-still-has-to-hold-on-the-console)
+remain explicit. The unrestricted statement for every NROM program has
 concrete counterexamples.
 
 ## What a component supplies
@@ -663,10 +665,13 @@ particular the PRG starts after the 16-byte header and any trainer.
 `admitted` obtains the nonempty PRG and all three byte bounds from
 the image, leaving the NTSC region and power settings explicit.
 
-The status flags alone do not imply RESET step zero. Connecting both
-constructors to the returned console and covering the desired launch
-choices are separate obligations. Neither an attaining movie nor a lower-bound
-certificate for the full game is supplied by these theorems.
+[`R1Console.launch`](../crates/lift/proofs/R1Console.antt) joins
+`ok_state` and `devices` from a successful `Nes::power_on` to the
+parser result. It needs mapper zero, NTSC and zero-filled internal
+RAM. Alignment and both unstable instruction constants can be any
+byte. [`R1Loader`](../crates/lift/proofs/R1Loader.antt) uses the
+actual cartridge constructor. The configured CPU equality covers the
+sequencer and latches as well as the processor status flags.
 
 ## What still has to hold on the console
 
@@ -694,8 +699,12 @@ and a console satisfying `IsNromPowerOn'`. Three conditions matter.
    limitation is needed for observations in the middle of an instruction.
 3. [`Chips`](../crates/lift/proofs/R1Components.antt) is one record of
    hardware properties shared by **all** programs and launch choices.
-   Its fields appear below. No field supposes a bound or the existence
-   of a lifted trajectory. The conclusion is conditional on this record.
+   [`R1Console.hardware`](../crates/lift/proofs/R1Console.antt)
+   supplies the record. `R1Console.lower` therefore takes only the
+   program, clock choice, threshold and a typed acceptance proof.
+   Its conclusion quantifies over admissible consoles and calls.
+   `R1Console.exact` additionally asks for a positive threshold and an
+   attaining host replay whose final frame passes the fetch checks.
 
 The price of a victory is measured on the cycle that closes its frame.
 [`R1PriceAt`](../crates/lift/proofs/R1PriceAt.antt) uses the strict
@@ -724,7 +733,14 @@ specification alone could give a spurious upper bound.
 | `unique` | The public CPU postcondition selects that function under [`R1Admit.Safe`](../crates/lift/proofs/R1Admit.antt). Only a **granted** Fetch must decode. |
 | `phase`, `tags` | An Exec clock either stays in Exec or returns to Fetch, preserving the recorded addressing mode and operation. |
 | `library` | The CPU oracle runs yield [`courses`](../crates/lift/proofs/R1Course.antt) from the real boundary core. [RESET and NMI](../crates/lift/proofs/R1Vectors.antt) take seven grants. [`R1Canonical`](../crates/lift/proofs/R1Canonical.antt) and [`R1Rebase`](../crates/lift/proofs/R1Rebase.antt) reduce ordinary instructions to the CPU oracle theorem, absence of an early Fetch, and one-step congruence for stale sequencer fields. |
-| `cpu`, `bus` | [`R1Widths`](../crates/lift/proofs/R1Widths.antt) needs predicates closed by individual chip and bus calls that justify the widths of registers and data. An arbitrary mathematical natural is not necessarily a byte. |
+
+[`R1Cpu`](../crates/lift/proofs/R1Cpu.antt) supplies the CPU laws using
+[`ClockFn`](../crates/cpu/specs/ClockFn.antt), the mode and operation
+lemmas and [`BoundaryFacts`](../crates/cpu/specs/BoundaryFacts.antt).
+The two range arguments required by [`R1Widths`](../crates/lift/proofs/R1Widths.antt)
+come from [`R1CoreRange`](../crates/lift/proofs/R1CoreRange.antt) and
+[`R1BusRange`](../crates/lift/proofs/R1BusRange.antt). This matters
+because the mathematical specification uses unbounded naturals.
 
 [`R1Ppu.warm`](../crates/lift/proofs/R1Ppu.antt) now supplies the
 warm-up facts directly from the PPU crate. A dot cannot start warm-up,
@@ -937,3 +953,74 @@ The guard on the last frame is sufficient. For an upper bound based
 on a real invocation, `R1FrameBound.console` already takes all the
 frame receipts directly. Determinism across *other* executions of
 the postcondition is a stronger result.
+
+## Three ways to reduce a lower-bound search
+
+These results concern the lifted relation L. They do not allow
+discarding the same state or input in an arbitrary console search.
+
+### Which controller inputs must branch
+
+[`R1Search.exact`](../crates/lift/proofs/R1Search.antt) gives both
+directions of the safety and lower-bound statement, for either clock
+and any goal that depends on RAM. The reduced steps are in
+[`R1PadStep`](../crates/lift/proofs/R1PadStep.antt).
+
+| Situation at the instruction | Pad pairs to consider |
+|---|---:|
+| DMC uncertainty is already sticky | 1 |
+| Otherwise, at least one falling strobe during the bus trace | 65,536 |
+| Otherwise, strobe starts high | 4 |
+| Otherwise | 1 |
+
+The test follows every bus write in order, including both writes of a
+read-modify-write instruction. On the four-way branch it keeps the two
+A bits. [`R1PadAccess`](../crates/lift/proofs/R1PadAccess.antt) shows
+why old shift bytes can be hidden while the strobe is high or the DMC
+uncertainty is sticky. The reduced step chooses zero for both uncertain
+shift values. The memory oracle still ranges over all the reads that L
+allows. A small number of pad pairs does not imply a small state graph.
+
+Deleting Start from a pad pair can delay the first charge. A future
+Start may then cost one more than it did on the original path.
+[`R1PadPrice`](../crates/lift/proofs/R1PadPrice.antt) reserves that one
+unit whenever only the original path has started. Thus a reduced path
+can match every original path at no greater total cost. Every reduced
+step also belongs to L. This proves equivalence of the two lower-bound
+problems without claiming that the individual event prices agree.
+
+### Which states can share a representative
+
+[`R1Dominance`](../crates/lift/proofs/R1Dominance.antt) allows a visited
+node to cover another node. The representative agrees on registers,
+all RAM and the NMI enable bit. Its tick timer can expire earlier. It
+can offer a vblank flag, a pending NMI or DMC uncertainty where the
+other node lacks it. The implication for NMI inhibition goes the other
+way. If the representative has an exact controller, the strobe must
+agree and the shift bytes must agree whenever it is low.
+
+The representative cannot already have started if the covered path is
+still free. Its accumulated price plus the Start reserve must be at
+most the covered price. [`R1Antichain.checked`](../crates/lift/proofs/R1Antichain.antt)
+uses these comparisons to certify a table. Every representative below
+threshold must exclude the goal, satisfy instruction safety and cover
+every cheap reduced successor. This suffices even for zero-cost cycles
+or extra representatives with no path from the root. It gives no
+runtime or table-size guarantee.
+
+### Splitting at a paid frame
+
+[`R1Frontier`](../crates/lift/proofs/R1Frontier.antt) cuts a path
+immediately when the price first reaches `k`. Subsequent zero-cost
+events belong to the continuation. To extend a bound of `k` by `r`,
+[`R1Stage.join`](../crates/lift/proofs/R1Stage.antt) requires a bound
+of `r` **from every state at that cut**. A single movie checkpoint
+does not cover that set.
+
+For positive `k` all cut states have started. Different states can
+use different certificates in [`R1Shards.threshold`](../crates/lift/proofs/R1Shards.antt).
+Each one must supply actual membership, enough credit and the goal
+implication. The member proof uses `CertAccepted`, which is stronger
+than merely reading a successful bound from the typed checker.
+These theorems specify what a producer and checker need to show.
+They do not assert that a covering table has been constructed.
