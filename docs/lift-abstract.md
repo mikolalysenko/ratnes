@@ -82,7 +82,10 @@ Following the rewritten [docs/optimality.md](optimality.md) §1–§2, **unsafe 
   4. `brk`: `BRK` (`$00`) instruction.
   5. `double_write_4016`: memory RMW instruction (`INC`/`DEC`/`ASL`/`LSR`/`ROL`/`ROR`) whose
      resolved target set includes `$4016` (writes `$4016` twice in one instruction).
-  6. `side_condition`: NMI not disabled on entry, `$2002` not read between disabling and
+  6. `dmc_enable_4015`: any write (or RMW) targeting `$4015` whose value can have bit 4
+     (`$10`, DMC sample channel enable) set, preserving `dmc_active = false` so controller
+     reads remain exact in **L**.
+  7. `side_condition`: NMI not disabled on entry, `$2002` not read between disabling and
      enabling NMI, NMI enabled with unknown `$2000.7`, any instruction other than `RTI`
      executing after re-enabling NMI, or `RTI` returning with wrong `S` or wrong `PC`.
 - **Give-ups (`GiveUpReason`)** — abstract precision or resource cap exhausted; successor
@@ -161,11 +164,14 @@ Command:
 ```sh
 python3 -B -m unittest tests/test_lift_abs.py tests/test_rules.py
 ```
-Result (**4.45 s** total; `test_lift_abs.py` alone **3.38 s**): compiles via `harness.need_c()`
-into a temporary directory, runs `test-ops`, 15,000-case property test on a synthetic NROM
-image vs. `tools/lift/exact`, all 6 R1 safety-check rejections, synthetic counting-ROM
-certificate generation + independent checking (`bound=10`) + 5 certificate tampering rejections,
-and (when the private SMB image is present) a 500-step `replay-exact` check.
+Result (**5.85 s** total for `test_lift_abs.py` + `test_rules.py`, 12 tests): compiles via
+`harness.need_c()` into a temporary directory, runs `test-ops`, 15,000-case property test on
+a synthetic NROM image vs. `tools/lift/exact`, all R1 safety-check rejections including
+`$4015` bit-4 DMC enable, synthetic counting-ROM certificate generation + independent
+checking (`bound=10`) + tampering rejections, `CERT_CLOCK_AFTER_START` synthetic tests
+(wait-before-Start invariance, Controller-2-only Start, one tampered certificate per
+condition 1–5, and `part-cert` `AUTO_KEY` refinement), and (when the private SMB image is
+present) a 500-step `replay-exact` check.
 
 ---
 
@@ -555,19 +561,31 @@ simple parsing by a proved Rattle checker in `crates/lift/`):
 
 **Standalone verification (`tools/lift/abs/cert_check.c` -> `lift_abs_check`):**
 Links only `cert_check.o`, `rom.o`, and `step.o` (zero generator/worklist/search-loop code).
-Checks:
-- File size `== 2200 + 4128 * n_members`, magic/version, `rom_sha1`/`prg_sha1`, canonical
-  `(val & ~mask) == 0` and zeroed padding on every member.
-- **Condition 4:** at least one member has `is_top == 1 && h == 0`, and no `is_top` member has `h > 0`.
-- **Condition 3a:** every member where `goal_may_hold` is true has `h == 0`.
-- **Condition 1:** re-runs `abs_run_reset(rom, ram_fill)` cleanly (no give-up, no unsafe, no
-  mid-step goal when `bound_T > 0`), and checks every post-reset exit is a subset of a phase-0
-  member with `h >= bound_T`.
-- **Condition 2, Condition 3b, and R1 safety:** for every member with `h > 0` and every input
-  cube covering all 65,536 `(pad0, pad1)` pairs, runs `abs_step_nmi` with **`keep = NULL`**,
-  rejects any R1 unsafe state or give-up, verifies `h <= cost` whenever the goal may hold
-  mid-step, and verifies every raw exit is a subset of some certificate member with matching
-  `next_phase` and `h' >= max(0, h - cost)`.
+Builds a game-agnostic exact subset index over the always-known RAM bytes of each phase's
+non-Top members directly from the loaded file, and audits five conditions:
+1. **Power-on:** `abs_run_reset(rom, ram_fill)` succeeds with zero unsafes, zero give-ups,
+   and no mid-step goal (if `bound_T > 0`); every post-reset exit is covered by a
+   not-yet-started (`phase == 0`) non-Top member with `h >= bound_T`.
+2. **Not-yet-started transitions (`phase == 0` in `CERT_CLOCK_AFTER_START`):** stepping with
+   `keep = NULL` under the three input cubes covering `{0..255}²`:
+   - neither controller holds Start (`pad0 = 00/08, pad1 = 00/08`, `cost = 0`): every exit
+     is covered by a `phase == 0` member with `h' >= h`;
+   - Controller 1 holds Start (`08/08, Top`, `cost = 1`) or Controller 2 holds Start
+     (`Top, 08/08`, `cost = 1`): every exit is covered by a `phase == 1` (started) member
+     with `h' >= max(0, h - 1)`.
+3. **Started transitions (`phase == 1`, or `phase == 0` in `CERT_CLOCK_ALL_STEPS`):**
+   stepping with `keep = NULL` under `(Top, Top)` (`cost = 1`): every exit is covered by a
+   started member with `h' >= max(0, h - 1)`.
+4. **End condition:** no member with `h > 0` contains a state satisfying the end condition
+   (`goal_may_hold`), and no step from a member with `h > cost` may make the end condition
+   hold at any instruction boundary (`may_hit_goal_mid_step`).
+5. **Safety and no give-ups:** every non-Top member is stepped (regardless of `h`) and must
+   produce zero unsafes (R1 safety check + `$4015` bit-4 DMC check + §2 side conditions) and
+   zero give-ups; `Top` (`is_top == 1`) is permitted only with `h == 0` and `phase == top_phase`
+   (`1` in `AFTER_START`, `0` in `ALL_STEPS`).
+
+Every condition (1–5) plus `$4015` bit-4 rejection, wait-before-Start invariance, and
+Controller-2-only Start is pinned by synthetic ROM tests in `tests/test_lift_abs.py`.
 
 ### 5.2 How `tools/lift/abs`'s `AbsState` differs from `tools/lift/vsa/cert.h`
 
@@ -585,4 +603,248 @@ keep separate abstract states and certificate formats:
 | **Provenance & paired pointers** | Small transient `Provenance` inside `ExecPath` (dropped at join & never serialized); no `Ptr16Slot`. | Rich persisted `Provenance` (affine RAM aliases, ROM-table inverse, spilled `srom_*`, carry-split) + up to 8 `Ptr16Slot`s serialized in every CFG node. |
 | **On-disk layout** | **Fixed-size records** (`2,200 B` header + `n × 4,128 B` records, zero-padded, `_Static_assert` checked) — direct O(1) indexed access, trivial binary reader in Rattle. | **Variable-length tagged stream** (`cert_write_val` tags `0..4`, variable `Ptr16` lists, explicit CFG edges & split addresses). |
 | **ROM identity check** | Full file SHA-1 (`rom_sha1[20]`) + canonical 32 KiB PRG SHA-1 (`prg_sha1[20]`). | 64-bit FNV-1a hash of PRG + reset/NMI vectors (`rom_hash`). |
+
+---
+
+## 6. First Lower Bound on the Theorem's Own Clock
+
+### 6.1 Exact statement proved by the certificate
+
+For the cartridge image `Super Mario Bros. (W) [!]` (checked by full-file and 32 KiB PRG
+SHA-1 in the certificate header), power-on RAM all `$00`, both controllers free on every
+step (`{0..255}²`), no Reset:
+
+> **Every** run of **L** that reaches the end condition (`$0770 == 2` and `$075F == 7`)
+> takes at least **`B`** steps counted from the first step in which Start is held on either
+> controller, that step included; and on every such run, at every state before the bound is
+> reached, Theorem R1's safety check holds (program counter and instruction bytes in
+> `$8000..$FFFF`, `I` set, official opcodes only, no `BRK`, no read-modify-write on
+> `$4016`), the §2 frame-counting side conditions hold, and no write to `$4015` has bit 4
+> (`$10`, DMC sample channel enable) set.
+
+**What this bound is conditional on:**
+1. That the NTSC console projects to the lifted machine **L** (**Theorem R1** in
+   [docs/optimality.md](optimality.md) §1, currently proved conditionally from seventeen
+   component hypotheses and not yet discharged for the executable console in `crates/nes`).
+2. That our C abstract step (`tools/lift/abs/step.c`) and standalone checker
+   (`tools/lift/abs/cert_check.c`) are sound (they are extensively tested against
+   `tools/lift/exact` and synthetic ROMs, not yet formally proved in Rattle).
+
+### 6.2 Partition key selection and Phase-0 closure
+
+Naive whole-layer joining failed at step 26 because merging Title Screen (`$0770 = 0`) with
+Game Start (`$0770 = 1`) causes immediate give-ups. `part-cert` instead partitions members
+by a key (`pc` + selected RAM bytes with per-byte bitmasks, plus the `started` phase bit)
+and joins only within a key. Whenever a join causes a give-up or unsafe step, `part-cert`
+binary-searches the widened bytes to isolate the culprit(s), minimizes each culprit's
+bitmask to the exact bits needed, logs the retry (`AUTO_KEY`), and restarts.
+
+Starting from the `jump_limit` / `write_limit` forcers discovered by `forget-find` and
+adding the Title/Demo timer selectors (`$077F`, `$07A2`, `$077A`, `$0780`) so `DemoTimer`
+remains exact across Title Screen `Select` presses (preventing the 21× Demo duplication that
+otherwise arises when `$07A2` widens across `$077F`), one automatic refinement retry
+(`AUTO_KEY retry=1`, `total_instr_limit @ $95E9 op=$29`) isolated a single bit of the frame
+counter (`$0009:02`, 2× instead of 256×). With the resulting 28-byte key (27 full bytes +
+1 single-bit byte), Phase 0 (`no-Start`, `cost = 0`) closed completely over boot, the
+interactive title screen, the entire 1,500-frame demo, and its return to the title screen
+with **`0` give-ups and `0` unsafes** (`83,389` Phase-0 members, `286,316` chaotic-fixpoint
+steps).
+
+Independently checked milestone 1 (Phase-0 closure alone, proving at least 1 step after
+Start with R1 safety and `$4015` bit-4 exclusion across all reachable pre-Start states):
+```sh
+timeout 360 build/lift-abs/lift_abs_check \
+    --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --cert ~/.cache/ratnes/work/lift/abs/smb_stage1.cert --threads 4
+# CERT_OK bound=1 members=83390 checked_steps=250167 checked_exits=1180569 unsafes=0 giveups=0 time=255.556s
+```
+
+### 6.3 Stage 3.1: Power-on through Start to Level 1-1 loading (`B = 153`)
+
+Pressing Start on a pre-Start state has two outcomes:
+- During boot/title loading, Start is ignored and the successor stays in a Phase-0 key;
+  `part-cert` closes those `phase == 1` states in a chaotic fixpoint (`p1_loop`, `50,408`
+  members) so they never expand into BFS layers.
+- On the title screen or during the demo, Start immediately sets `$0770 = 1, $0772 = 0`
+  (leaving demo RAM intact for one step before `InitializeGame` clears `$0000..$076F` on
+  step `d = 2`). Layer 1 (`71,936` demo/title Start states) therefore collapses to `9,230`
+  at `d = 2`, `74` at `d = 3`, and exactly **`42` members per layer** (`21` values of
+  `$077F` × `2` values of `$077A`) from `d = 7` through `d = 151` (`0.21 s` for all 145
+  loading layers, `max_br = 1`, `0` give-ups, `0` unsafes).
+
+Every layer where branching exceeds 1 in Stage 3.1 (`part_stage31.log`, `53.232 s` from
+the saved Phase-0 + `p1_loop` checkpoint; `332.000 s` to build `p1_loop` + Layer 1 from
+Phase 0):
+
+| Depth `d` | `in` | `raw_exits` | `max_br` | `out` | `reused` | Why branching > 1 |
+|---:|---:|---:|---:|---:|---:|---|
+| 1 | 71,936 | 273,216 | 41 | 9,230 | 255,516 | Demo/title Start exits clearing RAM (`InitializeGame`) or re-entering `p1_loop` |
+| 2–6 | 9,230→55 | 9,280→65 | 5 | 74→48 | 9,172→17 | Remaining pre-load frames settling into `p1_loop` and `InitializeGame` |
+| 7–151 | 42 | 42 | **1** | 42 | 0 | Deterministic Level 1-1 interim/loading (`21` `$077F` phases × `2` `$077A` values) |
+| 152 | 42 | 46 | 3 | 42 | 0 | First interactive frame on fastest `$077F` phase (Pause `$0776` & control fork) |
+| 153 | 42 | 42 | 2 | 42 | 0 | `gu = 2` on the fastest `$077F` phase where `$0776` (Pause) was joined |
+
+Independently checked Stage 3.1 certificate:
+```sh
+timeout 580 build/lift-abs/lift_abs_check \
+    --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --cert ~/.cache/ratnes/work/lift/abs/smb_stage31.cert --threads 4
+# CERT_OK bound=153 members=221412 checked_steps=388189 checked_exits=1613428 unsafes=0 giveups=0 time=337.301s
+```
+
+### 6.4 Stage 3.2: Pushing `B` into Level 1-1 (`B = 156`, certified) and what blocks `d = 157`
+
+Applying a safe post-step forget mask (`oam_zp_keep.bin`: 274 dead OAM/ZP-scratch/unused-stack
+bytes forgotten from `d >= 152` onward, applied *after* `abs_step_nmi(..., keep=NULL)` so
+every raw exit checked by `lift_abs_check` is strictly covered regardless of
+`try_lossless_one_byte_merge` pairing order) and raising the per-step instruction/exit caps
+in the certificate header (`max_total_instrs = 48,000,000`, `max_exits = 4,096`) pushes the
+independently checked lower bound two full controllable gameplay steps into Level 1-1:
+
+**Certified lower bound on the theorem's own clock: `B = 156` steps** (vs. `154` steps from
+Start to the first controllable frame in `1715`, and `17,826` steps for the full run).
+
+Commands:
+```sh
+timeout 90 build/lift-abs/lift_abs part-cert \
+    --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --goal eq:0770:02 --goal eq:075F:07 --clock start \
+    --load-p0 ~/.cache/ratnes/work/lift/abs/smb_d7.ckpt \
+    --keep ~/.cache/ratnes/work/lift/abs/oam_zp_keep.bin --keep-from-depth 152 \
+    --no-p1-join --max-total-instrs 48000000 --max-exits 4096 --max-retries 0 \
+    --max-members 350000 --max-depth 155 --max-seconds 75 --threads 4 \
+    --out ~/.cache/ratnes/work/lift/abs/smb_B156.cert
+# PART_CERT_DONE bound=156 unreachable=0 members=221639 (p0=83389 p1=138249 total_explored=223673) depth=155 key_len=28 bf_iters=4 gu=0 un=0 hit_limit=0 time=81.031s
+
+timeout 580 build/lift-abs/lift_abs_check \
+    --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --cert ~/.cache/ratnes/work/lift/abs/smb_B156.cert --threads 4
+# CERT_OK bound=156 members=221639 checked_steps=388416 checked_exits=1630117 unsafes=0 giveups=0 time=515.482s
+```
+
+#### Growth curve entering Level 1-1
+
+| Depth `d` | `in` (post-step `keep`, `B=156` cert) | `raw_exits` | `max_br` | `out` | `gu` / `un` | Step time | Phase / Event |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 7–151 | 48→42 | 48→42 | 1 | 47→42 | 0 / 0 | 0.97 s total | Deterministic 1-1 loading (`21 × 2`) |
+| 152 | 42 | 46 | 3 | 46 | 0 / 0 | 0.01 s | Fastest `$077F` phase enters pre-control/Pause |
+| 153 | 46 | 52 | 2 | 52 | 0 / 0 | 0.05 s | Pre-control + Pause shadow states |
+| 154 | 52 | 144 | 23 | 144 | 0 / 0 | 2.91 s | **1st controllable step in 1-1** (`1715` step 188) |
+| 155 | 144 | 2,322 | 57 | 2,034 | 0 / 0 | 76.56 s | **2nd controllable step in 1-1** (14.1× jump!) |
+| 156 *(probe)* | 348 *(in-step keep)* | 4,196 | 39 | 2,880 | 12 / 0 | 151.13 s | **3rd controllable step** (`8.3×` growth, 12 `total_instr_limit` give-ups) |
+
+*(Note on checker validation: an earlier attempt applying `oam_zp_keep.bin` *inside*
+`abs_step_nmi` before `try_lossless_one_byte_merge` was caught and rejected by
+`lift_abs_check` at member 221,460 because `try_lossless_one_byte_merge` is order-dependent
+when OAM bytes are cleared vs. kept; applying `state_apply_keep` *after*
+`abs_step_nmi(..., keep=NULL)` resolved the mismatch and passed `lift_abs_check` with
+`CERT_OK bound=156`.)*
+
+#### What dominates and blocks `d = 156 -> 157` (measurements, no new domain added)
+
+1. **Known-bits interval loss on a 6-slot RNG check (`$B9D2..$B9DA`) — 86.3% of all forks on
+   active Level 1-1 states:**
+   Profiling the failing `d = 156` state (`FAIL_FORKS`, 500k instructions) shows
+   **3,750 of 4,347 forks (86.3%)** occur at a single `BCS` (`$B9D4`) reading unknown RNG
+   bytes (`$07A8..$07AD`, which genuinely reach all values after arbitrary title-screen wait).
+   The code masks an RNG byte to `[0..15]` (`00/F0`), compares `CMP #$06; BCS`, and indexes
+   a 6-byte table (`$046B,Y`) on the `< 6` branch. In a pure known-bits domain, the hull of
+   `[0..5]` is `00/F8 = {0..7}`, leaking the two out-of-bounds indices `Y = 6, 7` into
+   non-zero RAM (`$0471/$0472`) and spawning a phantom branch (`$B9DA: BEQ`) inside a
+   6-iteration loop (`~0.5 s` / `20–48M` instructions per active Level 1-1 state).
+   - **Exact fact needed:** an **unsigned interval `[0..5]`** on `A`/`Y` across `$B9D2..$B9D7`
+     (which keeps `LDA $046B,Y` strictly inside `$046B..$0470 = $00`, eliminating the phantom
+     branch and collapsing the 6-iteration loop).
+2. **Same-key physics/subpixel/timer proliferation (`2,664` same-key pairs at `d = 157`):**
+   At `d = 157` (`2,880` members, `part_B_max.log`), **`2,664` of `2,880` members (92.5%)**
+   share the exact same 28-byte partition key as another member (`170` groups of size `> 1`,
+   largest group **`187` members with identical key**). The top non-key bytes differing
+   between members with the **same key** are:
+   - Animation / skid / jump timers: **`$0781`** (`61.0%` of pairs, `[$00..$07]`),
+     **`$0783`** (`40.1%`, `[$00..$0A]`), **`$0701`** (`41.1%`, `[$00..$01]`),
+     **`$06D5`** (`27.6%`, `[$00..$B8]`).
+   - Horizontal & vertical subpixel accumulators / force tables: **`$0400`** (`57.5%`,
+     `[$00..$F0]`), **`$0702`** (`49.5%`, `[$00..$E4]`), **`$0705`** (`44.9%`, `[$00..$F8]`),
+     **`$06FF`** (`15.8%`), **`$0450/$0456`** (`15.4%`), **`$0433/$0709`** (`10.0%`).
+   - Facing / moving direction & joypad latches: **`$06FC`** (`52.9%`), **`$0033`** (`45.9%`,
+     `[$00..$02]`), **`$000A/$000D`** (`30.2%`), **`$0045`** (`11.4%`, `[$00..$02]`).
+   - **Exact domain/relations needed next:** joining these same-key states in pure known-bits
+     widens subpixel velocity and facing/jump flags to bit-hulls that hit `path_limit` /
+     `total_instr_limit` on the next step (`d = 155` in `part_11_probe.log`). Merging them
+     requires **intervals** on horizontal motion `($0086, $0057, $0400, $0705)` and vertical
+     motion `($00CE, $009F, $0433, $0709)` plus **relational invariants** tying `sign($0057)`
+     to `$0045` (moving direction) and `$00CE` to `$001D` (airborne/ground state).
+
+---
+
+### 6.5 Summary of independently checked theorem-clock certificates
+
+| Certificate | Certified `B` (`lift_abs_check`) | Members (`p0` / `p1` / `Top`) | Checked steps | Checked exits | Unsafes | Give-ups | Check time |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Phase-0 closure (`smb_stage1.cert`) | **1** | 83,390 (`83,389 / 0 / 1`) | 250,167 | 1,180,569 | **0** | **0** | 255.556 s |
+| Stage 3.1: 1-1 load (`smb_stage31.cert`) | **153** | 221,412 (`83,389 / 138,022 / 1`) | 388,189 | 1,613,428 | **0** | **0** | 337.301 s |
+| **Stage 3.2: into 1-1 (`smb_B156.cert`)** | **156** | **221,639** (`83,389 / 138,249 / 1`) | **388,416** | **1,630,117** | **0** | **0** | **515.482 s** |
+
+---
+
+## 7. Behavior on the Two Attack Overflows (`docs/lift-attack.md`)
+
+[docs/lift-attack.md](lift-attack.md) established two concrete RAM-corrupting overflows
+reachable from power-on RAM `$00` without Reset: the display buffer (`$0300 -> $0340 ->
+$0363..$0366`) and the 5-slot object scan (`$06CF -> $0014, $001B`).
+
+### 7.1 All-bits-known replay against `tools/lift/exact`
+
+Commands (run with the `$4015` bit-4 DMC check active):
+```sh
+timeout 60 build/lift-abs/lift_abs replay-exact \
+    --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --step-pad ~/.cache/ratnes/work/lift/attack/m1_4313_12_fuzz/hit_0001_bound_max_0300_49.step.pad
+timeout 60 build/lift-abs/lift_abs replay-exact \
+    --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --step-pad ~/.cache/ratnes/work/lift/attack/m6_fuzz_adv/hit_0093_bound_max_0340_26.step.pad
+timeout 60 build/lift-abs/lift_abs replay-exact \
+    --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --step-pad ~/.cache/ratnes/work/lift/attack/m2_w44_dup_overflow.step.pad
+```
+
+| Attack witness (`~/.cache/ratnes/work/lift/attack/...`) | Steps | RAM match vs `tools/lift/exact` | Give-ups | Unsafes (incl. `$4015`) | Time |
+|---|---:|---|---:|---:|---:|
+| M1a: `m1_4313_12_fuzz/hit_0001_bound_max_0300_49.step.pad` (`$0300=$49`, `$0340=$01`) | 3,398 / 3,398 | **Exact (2,048/2,048 B)** | 0 | 0 | 0.485 s |
+| M1b: `m6_fuzz_adv/hit_0093_bound_max_0340_26.step.pad` (`$0340=$26`, `$0363..$0366=$24`) | 30,887 / 30,887 | **Exact (2,048/2,048 B)** | 0 | 0 | 5.564 s |
+| M2: `m2_w44_dup_overflow.step.pad` (`$06CF=$05`, `$0014=$84`, `$001B=$2D`) | 32,434 / 32,434 | **Exact (2,048/2,048 B)** | 0 | 0 | 5.793 s |
+
+### 7.2 What abstract members containing each overflow do (`probe-attack`)
+
+Command (all 16 controller bits free on every probed step):
+```sh
+timeout 60 build/lift-abs/lift_abs probe-attack --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --step-pad ~/.cache/ratnes/work/lift/attack/m1_4313_12_fuzz/hit_0001_bound_max_0300_49.step.pad --step 3397 --kind m1a
+timeout 60 build/lift-abs/lift_abs probe-attack --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --step-pad ~/.cache/ratnes/work/lift/attack/m6_fuzz_adv/hit_0093_bound_max_0340_26.step.pad --step 30885 --kind m1b
+timeout 60 build/lift-abs/lift_abs probe-attack --rom ~/.cache/ratnes/work/lift/rom/smb.nes \
+    --step-pad ~/.cache/ratnes/work/lift/attack/m2_w44_dup_overflow.step.pad --step 32413 --kind m2
+```
+
+| Overflow scenario (all 16 controller bits unknown) | Outcome | Exits | PC / reason if give-up |
+|---|---|---:|---|
+| M1a exact pre / post+1 (`$0300=$49, $0340=$01`) / post+2 | **Sound member (includes damage)** | 13 | none (`unsafe=0`) |
+| M1a post+1 joined (`$0300=join(0,$49), $0340=join(0,$01)`) | **Sound member (includes damage `$0340=$00/FE`)** | 13 | none (`unsafe=0`) |
+| M1b exact pre / post+1 (`$0340=$09`) / post+2 (`$0340=$26, $0363..$0366=$24`) | **Sound member (includes damage)** | 13 | none (`unsafe=0`) |
+| M1b pre-cascade joined (`$0340=join(0,$09)` during column render) | **Give-up (`write_limit`)** | 1 | `$88FD` (`STA $0344,X`), `unsafe=0` |
+| M1b post-cascade joined (`$0363..$0366=join(0,$24)`) | **Sound member (includes damage `$0363..$0366=$00/DB`)** | 13 | none (`unsafe=0`) |
+| M2 exact pre / post+1 (`$06CF=$05, $0014=$84`) / post+2 (`$001B=$2D`) | **Sound member (includes damage)** | 5 | none (`unsafe=0`) |
+| M2 post+1 joined (`$06CF=join(0,$05), $0014=join(0,$84)`) or `join(pre, post+1)` | **Give-up (`jump_limit`)** | 1 | `$8E16` (`JMP ($0006)`), `unsafe=0` |
+| M2 post+2 joined (`$0014=join(0,$84), $001B=join(0,$2D)`) | **Sound member (includes damage `$0014=$00/7B, $001B=$00/D2`)** | 9 | none (`unsafe=0`) |
+| M2 post+2 exact `$0014`, joined (`$001B=join(0,$2D)`) | **Sound member (includes damage `$001B=$00/D2`)** | 5 | none (`unsafe=0`) |
+
+**Conclusion:** Neither overflow ever produces an unsafe step (`unsafe = 0` throughout).
+Whenever the indexing offset bytes (`$0300`, `$0340`, `$06CF`) stay in the partition key,
+our abstract step covers both overflow paths cleanly as **sound members that carry the
+corrupted bytes (`$0363..$0366`, `$0014`, `$001B`)**, and the damaged target bytes can even
+be joined with undamaged `$00` without triggering a give-up. Joining across the index bytes
+themselves (`$0340` or `$06CF`) fails safe as a give-up (`write_limit` at `$88FD` or
+`jump_limit` at `$8E16`), which partitioned auto-key refinement prevents by keeping those
+index bytes in the partition key. Thus the partitioned certificate method **can** cover both
+overflow paths without excluding them.
 

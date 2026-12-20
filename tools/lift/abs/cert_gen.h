@@ -16,6 +16,7 @@ bool keep_mask_load(const char *path, KeepMask *out);
 bool keep_mask_save(const char *path, const KeepMask *km);
 
 int cmd_gen_cert(int argc, char **argv);
+int cmd_part_cert(int argc, char **argv);
 int cmd_bfs_abs(int argc, char **argv);
 
 #endif /* LIFT_ABS_CERT_GEN_H */

@@ -290,6 +290,7 @@ const char *unsafe_reason_name(UnsafeReason r) {
         case UNSAFE_UNOFFICIAL_OP:     return "unofficial_opcode";
         case UNSAFE_BRK:               return "brk";
         case UNSAFE_DOUBLE_WRITE_4016: return "double_write_4016";
+        case UNSAFE_DMC_ENABLE:        return "dmc_enable_4015";
         case UNSAFE_SIDE_COND:         return "side_condition";
         default:                       return "unknown";
     }
@@ -325,6 +326,7 @@ void step_result_clear(StepResult *res) {
     res->gave_up = false;
     res->giveup_reason = GIVEUP_NONE;
     res->giveup_pc = 0;
+    res->giveup_src_addr = 0xFFFFu;
     res->giveup_opcode = 0;
     res->giveup_count = 0;
     res->giveup_val = 0;
@@ -610,6 +612,7 @@ static void ctx_giveup(
         ctx->res->gave_up = true;
         ctx->res->giveup_reason = reason;
         ctx->res->giveup_pc = pc;
+        ctx->res->giveup_src_addr = src_addr;
         ctx->res->giveup_opcode = opcode;
         ctx->res->giveup_count = count;
         ctx->res->giveup_val = val;
@@ -879,6 +882,15 @@ static bool mem_write_concrete(
         }
         return true;
     }
+    if (addr == 0x4015u && ctx->cfg->strict_side_cond) {
+        /* APU status register ($4015): bit 4 starts the DMC sample channel.
+         * Once enabled, dmc_active makes controller reads inexact in L. */
+        if ((ab_hi(val) & 0x10u) != 0u) {
+            ctx_unsafe(ctx, UNSAFE_DMC_ENABLE, SC_OK,
+                       cur_pc, opcode, val.val, val.mask, 0xFFFFu);
+            return false;
+        }
+    }
     if (addr == 0x4016u) {
         uint8_t sbit = af_from_bit(val, 0);
         uint8_t old_strobe = ep->st.strobe;
@@ -1121,8 +1133,10 @@ static Ab read_operand(
 }
 
 static bool write_operand(
-    StepCtx *ctx, ExecPath *ep, uint8_t mode, uint16_t op_addr, uint8_t opcode, Ab val
+    StepCtx *ctx, ExecPath *ep, uint8_t mode, uint16_t op_addr, uint8_t opcode, Ab val,
+    uint16_t *out_def_ram_addr
 ) {
+    if (out_def_ram_addr) *out_def_ram_addr = 0xFFFFu;
     AddrSet as;
     if (!resolve_addr(ctx, ep, mode, op_addr, ctx->cfg->write_limit, &as)) {
         ctx_giveup(ctx, GIVEUP_WRITE_LIMIT, op_addr, opcode,
@@ -1130,7 +1144,11 @@ static bool write_operand(
         return false;
     }
     if (as.count == 1u) {
-        return mem_write_concrete(ctx, ep, as.addrs[0], val, true, op_addr, opcode);
+        if (!mem_write_concrete(ctx, ep, as.addrs[0], val, true, op_addr, opcode)) return false;
+        if (out_def_ram_addr && as.addrs[0] < 0x2000u) {
+            *out_def_ram_addr = (uint16_t)(as.addrs[0] & 0x7FFu);
+        }
+        return true;
     }
     if (ctx->diag) {
         ctx->diag->total_weak_writes++;
@@ -1544,8 +1562,15 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
         case OP_STA:
         case OP_STX:
         case OP_STY: {
-            Ab v = (dec.op == OP_STA) ? ep->st.a : (dec.op == OP_STX ? ep->st.x : ep->st.y);
-            if (!write_operand(ctx, ep, dec.mode, pc, opcode, v)) return 0;
+            uint8_t r = (dec.op == OP_STA) ? 0u : (dec.op == OP_STX ? 1u : 2u);
+            Ab v = *reg_ptr(&ep->st, r);
+            uint16_t ram_addr = 0xFFFFu;
+            if (!write_operand(ctx, ep, dec.mode, pc, opcode, v, &ram_addr)) return 0;
+            if (ram_addr != 0xFFFFu && ep->prov.reg_src[r].kind == RSRC_NONE) {
+                ep->prov.reg_src[r].kind = RSRC_RAM;
+                ep->prov.reg_src[r].addr = ram_addr;
+                ep->prov.reg_src[r].and_mask = 0xFFu;
+            }
             ep->st.pc = next_pc;
             break;
         }
@@ -1690,11 +1715,16 @@ static int exec_one_instr(StepCtx *ctx, ExecPath *ep, bool single_instr_mode, Ab
                            as.raw_count, as.unk_val, as.unk_mask, as.unk_src_addr);
                 return 0;
             }
-            /* R1 safety check 5: no RMW instruction may write $4016 twice. */
+            /* R1 safety check: no RMW instruction may write $4016 twice or $4015 (DMC). */
             if (ctx->cfg->strict_side_cond && !single_instr_mode) {
                 for (uint32_t i = 0; i < as.count; i++) {
                     if (as.addrs[i] == 0x4016u) {
                         ctx_unsafe(ctx, UNSAFE_DOUBLE_WRITE_4016, SC_OK, pc, opcode,
+                                   as.unk_val, as.unk_mask, as.unk_src_addr);
+                        return 0;
+                    }
+                    if (as.addrs[i] == 0x4015u) {
+                        ctx_unsafe(ctx, UNSAFE_DMC_ENABLE, SC_OK, pc, opcode,
                                    as.unk_val, as.unk_mask, as.unk_src_addr);
                         return 0;
                     }

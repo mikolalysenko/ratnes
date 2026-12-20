@@ -182,6 +182,8 @@ class TestLiftAbs(unittest.TestCase):
         # 6. Missing $2002 read between disable and enable
         no2002 = bytes([0xA9, 0x00, 0x8D, 0x00, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40])
         check_rejected("no2002", no2002, "side_condition")
+        # 7. Write to $4015 with bit 4 set (DMC sample channel enable: LDA #$10; STA $4015)
+        check_rejected("dmc4015", hdr + bytes([0xA9, 0x10, 0x8D, 0x15, 0x40]) + ftr, "dmc_enable_4015")
 
     def test_certificate_counting_rom_and_tamper_rejection(self):
         # Handler increments $10 up to 10 (clamped at 10) while branching on controller 1 bit 0
@@ -249,21 +251,21 @@ class TestLiftAbs(unittest.TestCase):
         self.assertNotEqual(r2.returncode, 0)
         self.assertIn("condition 2", r2.stderr.lower())
 
-        # Tamper 3: set h = 1 on Top member (index 0) (Condition 3 failure)
+        # Tamper 3: set h = 1 on Top member (index 0) (Condition 4 failure)
         t3 = bytearray(orig)
         struct.pack_into("<I", t3, HEADER_SIZE + 4120, 1)
         p3 = self.write_file("t3.cert", t3)
         r3 = self.run_check("--rom", rom_path, "--cert", p3)
         self.assertNotEqual(r3.returncode, 0)
-        self.assertIn("condition 3", r3.stderr.lower())
+        self.assertIn("condition 4", r3.stderr.lower())
 
-        # Tamper 4: clear is_top on member 0 (Condition 4 failure)
+        # Tamper 4: clear is_top on member 0 (Condition 5 failure)
         t4 = bytearray(orig)
         t4[HEADER_SIZE + 4098] = 0
         p4 = self.write_file("t4.cert", t4)
         r4 = self.run_check("--rom", rom_path, "--cert", p4)
         self.assertNotEqual(r4.returncode, 0)
-        self.assertIn("condition 4", r4.stderr.lower())
+        self.assertIn("condition 5", r4.stderr.lower())
 
         # Tamper 5: corrupt ROM SHA-1 in header
         t5 = bytearray(orig)
@@ -272,6 +274,209 @@ class TestLiftAbs(unittest.TestCase):
         r5 = self.run_check("--rom", rom_path, "--cert", p5)
         self.assertNotEqual(r5.returncode, 0)
         self.assertIn("sha-1", r5.stderr.lower())
+
+    def test_clock_after_start_wait_free_p2_and_all_conditions(self):
+        # Synthetic ROM A: waiting before Start cycles $11 in 0..3 forever (free on theorem clock);
+        # holding Start (bit 3 = 0x08) on EITHER controller 1 or controller 2 latches $12 = 1
+        # and counts $10 from 0 to 8 (inclusive of the Start step: bound must be exactly 8).
+        nmi_wait_free = bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20,  # $8100: LDA #$00; STA $2000
+            0xAD, 0x02, 0x20,              # $8105: LDA $2002
+            0xA5, 0x11, 0x18, 0x69, 0x01,  # $8108: LDA $11; CLC; ADC #$01
+            0x29, 0x03, 0x85, 0x11,        # $810D: AND #$03; STA $11 (cycles 0..3 before Start)
+            0xA9, 0x01, 0x8D, 0x16, 0x40,  # $8111: strobe 1
+            0xA9, 0x00, 0x8D, 0x16, 0x40,  # $8116: strobe 0
+            # Read 4 bits of P1 ($4016) -> 4th read (X=0) is Start (bit 3)
+            0xAD, 0x16, 0x40,              # A
+            0xAD, 0x16, 0x40,              # B
+            0xAD, 0x16, 0x40,              # Select
+            0xAD, 0x16, 0x40,              # Start (P1)
+            0x29, 0x01, 0x85, 0x13,        # AND #$01; STA $13
+            # Read 4 bits of P2 ($4017) -> 4th read is Start (P2)
+            0xAD, 0x17, 0x40,              # A
+            0xAD, 0x17, 0x40,              # B
+            0xAD, 0x17, 0x40,              # Select
+            0xAD, 0x17, 0x40,              # Start (P2)
+            0x29, 0x01, 0x05, 0x13,        # AND #$01; ORA $13 (either P1 or P2 Start)
+            0x05, 0x12, 0x85, 0x12,        # ORA $12; STA $12 (latch started)
+            0xF0, 0x08,                    # BEQ done (+8)
+            0xA5, 0x10, 0xC9, 0x08,        # LDA $10; CMP #$08
+            0xB0, 0x02,                    # BCS done (+2)
+            0xE6, 0x10,                    # INC $10
+            0xA9, 0x00, 0x85, 0x13,        # done: LDA #$00; STA $13 (clear scratch)
+            0xAD, 0x02, 0x20,              # LDA $2002
+            0xA9, 0x80, 0x8D, 0x00, 0x20,  # LDA #$80; STA $2000
+            0x40,                          # RTI
+        ])
+        rom_a = self.write_file("wait_free.nes", build_nrom128(STD_RESET, nmi_wait_free))
+        cert_a = os.path.join(self.tmp.name, "wait_free.cert")
+        rg = self.run_abs(
+            "gen-cert", "--rom", rom_a,
+            "--goal", "eq:0010:08", "--clock", "start",
+            "--out", cert_a, "--max-depth", "30",
+        )
+        self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
+        self.assertIn("bound=8", rg.stdout)
+        self.assertIn("unsafes=0", rg.stdout)
+        self.assertIn("giveups=0", rg.stdout)
+
+        rc = self.run_check("--rom", rom_a, "--cert", cert_a)
+        self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+        self.assertIn("CERT_OK bound=8", rc.stdout)
+
+        # Tamper once per checker condition (Conditions 1..5) on the AFTER_START certificate:
+        with open(cert_a, "rb") as f:
+            orig = bytearray(f.read())
+        HEADER_SIZE = 2200
+        RECORD_SIZE = 4128
+        n_members = struct.unpack_from("<I", orig, 16)[0]
+        init_idx = struct.unpack_from("<I", orig, 20)[0]
+
+        def rec_off(i):
+            return HEADER_SIZE + i * RECORD_SIZE
+
+        # Find a phase-0 non-init member and a phase-1 non-Top member with h > 1.
+        p0_other = None
+        p1_mid = None
+        for i in range(n_members):
+            is_top = orig[rec_off(i) + 4098]
+            h = struct.unpack_from("<I", orig, rec_off(i) + 4120)[0]
+            ph = orig[rec_off(i) + 4124]
+            if not is_top and ph == 0 and i != init_idx and p0_other is None:
+                p0_other = i
+            if not is_top and ph == 1 and h >= 2 and p1_mid is None:
+                p1_mid = i
+        self.assertIsNotNone(p0_other)
+        self.assertIsNotNone(p1_mid)
+
+        # Condition 1 tamper: flip init member phase from 0 to 1
+        c1 = bytearray(orig)
+        c1[rec_off(init_idx) + 4124] = 1
+        r = self.run_check("--rom", rom_a, "--cert", self.write_file("c1.cert", c1))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("condition 1", r.stderr.lower())
+
+        # Condition 2a tamper (phase-0 no-Start drop): reduce p0_other's h from 8 to 7
+        c2a = bytearray(orig)
+        struct.pack_into("<I", c2a, rec_off(p0_other) + 4120, 7)
+        r = self.run_check("--rom", rom_a, "--cert", self.write_file("c2a.cert", c2a))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("condition 2", r.stderr.lower())
+
+        # Condition 2b tamper (phase-0 Start edge): raise all phase-0 h from 8 to 9 (breaks Start -> phase 1)
+        c2b = bytearray(orig)
+        struct.pack_into("<I", c2b, 12, 9)
+        for i in range(n_members):
+            if c2b[rec_off(i) + 4124] == 0:
+                struct.pack_into("<I", c2b, rec_off(i) + 4120, 9)
+        r = self.run_check("--rom", rom_a, "--cert", self.write_file("c2b.cert", c2b))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("condition 2", r.stderr.lower())
+
+        # Condition 3 tamper (phase-1 edge): raise p1_mid's h by +1
+        c3 = bytearray(orig)
+        h_old = struct.unpack_from("<I", c3, rec_off(p1_mid) + 4120)[0]
+        struct.pack_into("<I", c3, rec_off(p1_mid) + 4120, h_old + 1)
+        r = self.run_check("--rom", rom_a, "--cert", self.write_file("c3.cert", c3))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("condition 3", r.stderr.lower())
+
+        # Condition 4 tamper (end condition): force p1_mid's $10 to goal value 8 while h > 0
+        c4 = bytearray(orig)
+        c4[rec_off(p1_mid) + 0x10] = 0x08
+        c4[rec_off(p1_mid) + 2048 + 0x10] = 0xFF
+        r = self.run_check("--rom", rom_a, "--cert", self.write_file("c4.cert", c4))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("condition 4", r.stderr.lower())
+
+        # Condition 5 tamper (Top phase / safety): flip Top's phase from 1 to 0
+        c5 = bytearray(orig)
+        c5[rec_off(0) + 4124] = 0
+        r = self.run_check("--rom", rom_a, "--cert", self.write_file("c5.cert", c5))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("condition 5", r.stderr.lower())
+
+        # Synthetic ROM B: ONLY Controller 2 Start starts the clock (P1 completely ignored).
+        nmi_p2_only = bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20,  # LDA #$00; STA $2000
+            0xAD, 0x02, 0x20,              # LDA $2002
+            0xA9, 0x01, 0x8D, 0x16, 0x40,  # strobe 1
+            0xA9, 0x00, 0x8D, 0x16, 0x40,  # strobe 0
+            0xAD, 0x17, 0x40,              # P2 A
+            0xAD, 0x17, 0x40,              # P2 B
+            0xAD, 0x17, 0x40,              # P2 Select
+            0xAD, 0x17, 0x40,              # P2 Start
+            0x29, 0x01, 0x05, 0x12, 0x85, 0x12,
+            0xF0, 0x08,                    # BEQ done (+8)
+            0xA5, 0x10, 0xC9, 0x05,        # LDA $10; CMP #$05
+            0xB0, 0x02,                    # BCS done (+2)
+            0xE6, 0x10,                    # INC $10
+            0xAD, 0x02, 0x20,              # done: LDA $2002
+            0xA9, 0x80, 0x8D, 0x00, 0x20,  # LDA #$80; STA $2000
+            0x40,                          # RTI
+        ])
+        rom_b = self.write_file("p2_start.nes", build_nrom128(STD_RESET, nmi_p2_only))
+        cert_b = os.path.join(self.tmp.name, "p2_start.cert")
+        rg_b = self.run_abs(
+            "gen-cert", "--rom", rom_b,
+            "--goal", "eq:0010:05", "--clock", "start",
+            "--out", cert_b, "--max-depth", "20",
+        )
+        self.assertEqual(rg_b.returncode, 0, rg_b.stdout + rg_b.stderr)
+        self.assertIn("bound=5", rg_b.stdout)
+        rc_b = self.run_check("--rom", rom_b, "--cert", cert_b)
+        self.assertEqual(rc_b.returncode, 0, rc_b.stdout + rc_b.stderr)
+        self.assertIn("CERT_OK bound=5", rc_b.stdout)
+
+        # Also exercise part-cert (partitioned generator + auto-key refinement) on wait_free.nes!
+        cert_part = os.path.join(self.tmp.name, "wait_free_part.cert")
+        rp = self.run_abs(
+            "part-cert", "--rom", rom_a,
+            "--goal", "eq:0010:08", "--clock", "start",
+            "--key", "0010,0012",
+            "--out", cert_part, "--max-depth", "20", "--threads", "2",
+        )
+        self.assertEqual(rp.returncode, 0, rp.stdout + rp.stderr)
+        self.assertIn("PART_CERT_DONE bound=8", rp.stdout)
+        rc_p = self.run_check("--rom", rom_a, "--cert", cert_part, "--threads", "2")
+        self.assertEqual(rc_p.returncode, 0, rc_p.stdout + rc_p.stderr)
+        self.assertIn("CERT_OK bound=8", rc_p.stdout)
+
+        # Synthetic ROM C: joining across $14 (00 vs FF) triggers GIVEUP:write_limit on STA $0200,X;
+        # part-cert starting from an EMPTY key must auto-add $0014 via AUTO_KEY and pass lift_abs_check.
+        nmi_autokey = bytes([
+            0xA9, 0x00, 0x8D, 0x00, 0x20,  # LDA #$00; STA $2000
+            0xAD, 0x02, 0x20,              # LDA $2002
+            0xA6, 0x14,                    # LDX $14 (00 or FF; joined -> Top -> write_limit!)
+            0xA9, 0x01, 0x9D, 0x00, 0x02,  # LDA #$01; STA $0200,X
+            0xA5, 0x14, 0x49, 0xFF, 0x85, 0x14,  # toggle $14 between $00 and $FF
+            0xA9, 0x01, 0x8D, 0x16, 0x40,  # strobe 1
+            0xA9, 0x00, 0x8D, 0x16, 0x40,  # strobe 0
+            0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40, 0xAD, 0x16, 0x40,
+            0x29, 0x01, 0x05, 0x12, 0x85, 0x12,
+            0xF0, 0x08,                    # BEQ done (+8)
+            0xA5, 0x10, 0xC9, 0x04,        # LDA $10; CMP #$04
+            0xB0, 0x02,                    # BCS done (+2)
+            0xE6, 0x10,                    # INC $10
+            0xAD, 0x02, 0x20,              # done: LDA $2002
+            0xA9, 0x80, 0x8D, 0x00, 0x20,  # LDA #$80; STA $2000
+            0x40,                          # RTI
+        ])
+        rom_c = self.write_file("autokey.nes", build_nrom128(STD_RESET, nmi_autokey))
+        cert_c = os.path.join(self.tmp.name, "autokey.cert")
+        rg_c = self.run_abs(
+            "part-cert", "--rom", rom_c,
+            "--goal", "eq:0010:04", "--clock", "start",
+            "--key", "0010,0012",
+            "--out", cert_c, "--max-depth", "20", "--max-retries", "8", "--threads", "2",
+        )
+        self.assertEqual(rg_c.returncode, 0, rg_c.stdout + rg_c.stderr)
+        self.assertIn("AUTO_KEY retry=1", rg_c.stdout)
+        self.assertIn("$0014", rg_c.stdout)
+        self.assertIn("PART_CERT_DONE bound=4", rg_c.stdout)
+        rc_c = self.run_check("--rom", rom_c, "--cert", cert_c, "--threads", "2")
+        self.assertEqual(rc_c.returncode, 0, rc_c.stdout + rc_c.stderr)
+        self.assertIn("CERT_OK bound=4", rc_c.stdout)
 
     def test_private_smb_replay_vs_exact(self):
         rom_path = os.path.expanduser(os.environ.get("RATNES_SMB_ROM", DEFAULT_SMB_ROM))

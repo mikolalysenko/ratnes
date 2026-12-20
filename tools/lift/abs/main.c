@@ -1883,6 +1883,138 @@ static int cmd_probe_obstacles(int argc, char **argv) {
     return 0;
 }
 
+/* ---- Subcommand: probe-attack (Task 4: behavior on docs/lift-attack.md M1 & M2 overflows) ---- */
+static void probe_one_step_report(const char *tag, const NromRom *rom, const AbsState *st,
+                                  Ab p0, Ab p1, const StepConfig *cfg) {
+    StepResult res;
+    step_result_init(&res);
+    abs_step_nmi(rom, st, p0, p1, NULL, cfg, &res, NULL);
+    printf("  %-44s -> exits=%u gave_up=%d(%s) unsafe=%d(%s) pc=$%04X op=$%02X src=$%04X",
+           tag, res.n_exits, res.gave_up, giveup_reason_name(res.giveup_reason),
+           res.has_unsafe, unsafe_reason_name(res.unsafe_reason),
+           res.has_unsafe ? res.unsafe_pc : res.giveup_pc,
+           res.has_unsafe ? res.unsafe_opcode : res.giveup_opcode,
+           res.giveup_src_addr);
+    if (!res.gave_up && !res.has_unsafe && res.n_exits > 0) {
+        const AbsState *e = &res.exits[0];
+        printf(" [exit0: $0300=%02X/%02X $0340=%02X/%02X $0363=%02X/%02X $06CF=%02X/%02X $0014=%02X/%02X $001B=%02X/%02X]",
+               e->ram_val.b[0x300], e->ram_mask.b[0x300],
+               e->ram_val.b[0x340], e->ram_mask.b[0x340],
+               e->ram_val.b[0x363], e->ram_mask.b[0x363],
+               e->ram_val.b[0x6CF], e->ram_mask.b[0x6CF],
+               e->ram_val.b[0x014], e->ram_mask.b[0x014],
+               e->ram_val.b[0x01B], e->ram_mask.b[0x01B]);
+    }
+    printf("\n");
+    step_result_free(&res);
+}
+
+static int cmd_probe_attack(int argc, char **argv) {
+    const char *rom_path = NULL;
+    const char *step_pad_path = NULL;
+    uint32_t target_step = 0;
+    const char *kind = "m1";
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom_path = argv[++i];
+        else if (strcmp(argv[i], "--step-pad") == 0 && i + 1 < argc) step_pad_path = argv[++i];
+        else if (strcmp(argv[i], "--step") == 0 && i + 1 < argc) target_step = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--kind") == 0 && i + 1 < argc) kind = argv[++i];
+    }
+    if (!rom_path || !step_pad_path) {
+        fprintf(stderr, "usage: lift_abs probe-attack --rom ROM --step-pad PAD --step S --kind m1a|m1b|m2\n");
+        return 2;
+    }
+
+    NromRom rom;
+    LiftRom lrom;
+    char err[256];
+    if (!rom_load_file(rom_path, &rom, err, sizeof(err))) return 1;
+    if (lift_load_rom(rom_path, &lrom, err, sizeof(err)) != 0) return 1;
+    PadFile pf;
+    if (!load_pad_file(step_pad_path, &pf)) return 1;
+
+    LiftConfig lcfg = lift_default_config();
+    LiftState lcur;
+    lift_init(&lrom, &lcfg, &lcur, NULL);
+    for (uint32_t s = 0; s < target_step && s < pf.len; s++) {
+        lift_step(&lrom, &lcfg, &lcur, pf.frames[s].pad0, pf.frames[s].pad1, NULL);
+    }
+
+    StepConfig cfg = step_config_default();
+    printf("=== probe-attack kind=%s step=%u pad=%s ===\n", kind, target_step, step_pad_path);
+    printf("  Pre-state: W%u-%u $0770=%02X $0772=%02X $071F=%02X $0773=%02X $0300=%02X $0340=%02X $0363=%02X $06CF=%02X $0014=%02X $001B=%02X\n",
+           lcur.ram[0x75F] + 1u, lcur.ram[0x75C] + 1u, lcur.ram[0x770], lcur.ram[0x772],
+           lcur.ram[0x71F], lcur.ram[0x773], lcur.ram[0x300], lcur.ram[0x340],
+           lcur.ram[0x363], lcur.ram[0x6CF], lcur.ram[0x014], lcur.ram[0x01B]);
+
+    AbsState pre, post1, post2;
+    lift_to_abs(&lcur, &pre);
+    LiftState l1 = lcur;
+    if (target_step < pf.len) lift_step(&lrom, &lcfg, &l1, pf.frames[target_step].pad0, pf.frames[target_step].pad1, NULL);
+    lift_to_abs(&l1, &post1);
+    LiftState l2 = l1;
+    if (target_step + 1 < pf.len) lift_step(&lrom, &lcfg, &l2, pf.frames[target_step + 1].pad0, pf.frames[target_step + 1].pad1, NULL);
+    lift_to_abs(&l2, &post2);
+
+    printf("  Post+1:    $0300=%02X $0340=%02X $0363..66=%02X %02X %02X %02X $06CF=%02X $0014=%02X $001B=%02X\n",
+           l1.ram[0x300], l1.ram[0x340], l1.ram[0x363], l1.ram[0x364], l1.ram[0x365], l1.ram[0x366],
+           l1.ram[0x6CF], l1.ram[0x014], l1.ram[0x01B]);
+    printf("  Post+2:    $0300=%02X $0340=%02X $0363..66=%02X %02X %02X %02X $06CF=%02X $0014=%02X $001B=%02X\n",
+           l2.ram[0x300], l2.ram[0x340], l2.ram[0x363], l2.ram[0x364], l2.ram[0x365], l2.ram[0x366],
+           l2.ram[0x6CF], l2.ram[0x014], l2.ram[0x01B]);
+
+    /* 1. Exact state under all-16-bits-unknown pads at overflow step and post-overflow step */
+    probe_one_step_report("Exact pre (free pads)", &rom, &pre, ab_top(), ab_top(), &cfg);
+    probe_one_step_report("Exact post+1 (free pads)", &rom, &post1, ab_top(), ab_top(), &cfg);
+    probe_one_step_report("Exact post+2 (free pads)", &rom, &post2, ab_top(), ab_top(), &cfg);
+
+    /* 2. Joined member: damage merged with clean (0) values, stepped under free pads! */
+    if (strcmp(kind, "m1a") == 0) {
+        AbsState j1 = post1;
+        state_ram_set(&j1, 0x300, ab_join(ab_const(0x00u), ab_const(l1.ram[0x300])));
+        state_ram_set(&j1, 0x340, ab_join(ab_const(0x00u), ab_const(l1.ram[0x340])));
+        probe_one_step_report("Post+1 join($0300={0,ovf},$0340={0,ovf})", &rom, &j1, ab_top(), ab_top(), &cfg);
+
+        AbsState j2 = post1;
+        state_ram_set(&j2, 0x340, ab_join(ab_const(0x00u), ab_const(l1.ram[0x340])));
+        probe_one_step_report("Post+1 exact $0300, join($0340={0,ovf})", &rom, &j2, ab_top(), ab_top(), &cfg);
+    } else if (strcmp(kind, "m1b") == 0) {
+        /* Step target_step=30885 is the stale $0340=$09 -> $26 step! */
+        AbsState j_stale = post1; /* after 30885 -> before 30886 where $0340=$09 and RenderAreaGraphics runs */
+        state_ram_set(&j_stale, 0x340, ab_join(ab_const(0x00u), ab_const(l1.ram[0x340])));
+        probe_one_step_report("Pre-cascade join($0340={0,09}) free pads", &rom, &j_stale, ab_top(), ab_top(), &cfg);
+
+        AbsState j_dmg = post2;
+        for (uint16_t a = 0x363; a <= 0x366; a++) {
+            state_ram_set(&j_dmg, a, ab_join(ab_const(0x00u), ab_const(l2.ram[a])));
+        }
+        probe_one_step_report("Post-cascade join($0363..66={0,24}) free", &rom, &j_dmg, ab_top(), ab_top(), &cfg);
+    } else if (strcmp(kind, "m2") == 0) {
+        /* Target step = 32413 (pre-overflow). post1 = after 32413 ($06CF=05, $0014=84). post2 = after 32414 ($001B=2D). */
+        AbsState j_y5 = post1;
+        state_ram_set(&j_y5, 0x6CF, ab_join(ab_const(0x00u), ab_const(l1.ram[0x6CF])));
+        state_ram_set(&j_y5, 0x014, ab_join(ab_const(0x00u), ab_const(l1.ram[0x014])));
+        probe_one_step_report("Post+1 join($06CF={0,05},$0014={0,84})", &rom, &j_y5, ab_top(), ab_top(), &cfg);
+
+        AbsState j_1b = post2;
+        state_ram_set(&j_1b, 0x014, ab_join(ab_const(0x00u), ab_const(l2.ram[0x014])));
+        state_ram_set(&j_1b, 0x01B, ab_join(ab_const(0x00u), ab_const(l2.ram[0x01B])));
+        probe_one_step_report("Post+2 join($0014={0,84},$001B={0,2D})", &rom, &j_1b, ab_top(), ab_top(), &cfg);
+
+        AbsState j_1b_only = post2;
+        state_ram_set(&j_1b_only, 0x01B, ab_join(ab_const(0x00u), ab_const(l2.ram[0x01B])));
+        probe_one_step_report("Post+2 exact $0014, join($001B={0,2D})", &rom, &j_1b_only, ab_top(), ab_top(), &cfg);
+
+        /* Also test joining full pre-overflow and post-overflow states! */
+        AbsState j_full;
+        state_join(&j_full, &pre, &post1);
+        probe_one_step_report("Full state_join(pre, post+1) free pads", &rom, &j_full, ab_top(), ab_top(), &cfg);
+    }
+
+    free(pf.frames);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 2) {
@@ -1895,8 +2027,10 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "branch-sweep") == 0)    return cmd_branch_sweep(argc - 2, argv + 2);
     if (strcmp(argv[1], "forget-find") == 0)     return cmd_forget_find(argc - 2, argv + 2);
     if (strcmp(argv[1], "gen-cert") == 0)        return cmd_gen_cert(argc - 2, argv + 2);
+    if (strcmp(argv[1], "part-cert") == 0)       return cmd_part_cert(argc - 2, argv + 2);
     if (strcmp(argv[1], "bfs-abs") == 0)         return cmd_bfs_abs(argc - 2, argv + 2);
     if (strcmp(argv[1], "probe-obstacles") == 0) return cmd_probe_obstacles(argc - 2, argv + 2);
+    if (strcmp(argv[1], "probe-attack") == 0)    return cmd_probe_attack(argc - 2, argv + 2);
     fprintf(stderr, "unknown subcommand: %s\n", argv[1]);
     return 2;
 }

@@ -558,7 +558,7 @@ int cmd_gen_cert(int argc, char **argv) {
     AbsCertRecord *recs = (AbsCertRecord *)calloc(n_out, sizeof(AbsCertRecord));
     recs[0].state = top_st;
     recs[0].h = 0u;
-    recs[0].phase = 0u;
+    recs[0].phase = (clock_mode == CERT_CLOCK_AFTER_START) ? 1u : 0u;
     uint32_t wi = 1u;
     for (uint32_t i = 1; i < g.n_nodes; i++) {
         if (g.nodes[i].h > 0u) {
