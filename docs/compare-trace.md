@@ -29,7 +29,9 @@ supports is stated explicitly.
     fetch, the CPU stays in `Phase::Fetch` and `ratnes` emits 513/514 duplicate lines for the
     stalled PC (`cyc` incrementing by 1, registers unchanged). `iter_trace(..., collapse_dma_stalls=True)`
     collapses these so the real post-DMA instruction and cycle delta are classified cleanly.
-    `src/run.rt` was not modified.
+    `src/run.rt` was not modified for this study. It has been fixed since: the trace now
+    prints such an instruction once, at the cycle its fetch was first attempted, which is
+    also what Mesen's log shows.
 - Traces were streamed/gzipped during analysis and deleted afterward; only compact summary
   JSON was kept under `~/.cache/ratnes/work/tracediff`.
 
