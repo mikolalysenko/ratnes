@@ -11,6 +11,7 @@ a difference behind a constant or a random number: each is a field of `PowerOn` 
 | `alignment` | The phase between the CPU's and the PPU's clock dividers, fixed at power-on | 0 | Anything timed to the dot: sprite 0 hit races, NMI at the edge of vblank |
 | `ane_magic` | The constant that the unstable opcode ANE (`$8B`) ORs into A, which depends on the chip and its temperature | `$EE`, the value in the recorded traces (not pinned on a console) | Code that runs data as instructions, which is what arbitrary code execution does |
 | `lxa_magic` | The same for LXA (`$AB`) | `$FF`, with which blargg's `instr_test-v5` passes; the recorded traces show `$EE` | The same |
+| `unexpected_dmc_reload` | Whether an implicit DMC stop in the same APU cycle as a load DMA triggers an unexpected 4-cycle reload DMA ([`DMA`](https://www.nesdev.org/wiki/DMA)): post-mid-1990 RP2A03G/H do; earlier revisions do not | `true` (post-mid-1990; matches AccuracyCoin `Implicit Abort Behavior 1`) | Cycle-exact DMC DMA code and AccuracyCoin `Implicit DMA Abort` |
 
 Parameters of single chips sit beside the chip's other state and are set by its `power_on`:
 
@@ -30,6 +31,5 @@ differences that ratnes currently fixes to the commonest NTSC console:
 - Controller `/OE` deduplication (`$4016`/`$4017` consecutive reads clock once, matching US NES /
   AV Famicom rather than Famicom).
 - DMC load DMA delay of 2 APU cycles (common revision, vs. 3 APU cycles on rare revisions).
-- DMC implicit abort behaviour (post-mid-1990 2A03G/H, vs. pre-mid-1990 revisions).
 - `SH*` (`$93`/`$9B`/`$9C`/`$9E`/`$9F`) high-byte corruption formula (AND with `A & X & (H + 1)`).
 - `$4016`/`$4017` open-bus upper 3 bits (bits 7–5 open bus, bits 4–0 driven).
