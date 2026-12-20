@@ -13,20 +13,35 @@ const PRG_8K: usize = 8192;
 const CHR_1K: usize = 1024;
 /// Minimum CPU cycles (M2 edges) PPU A12 must remain low before a rising edge
 /// clocks the scanline counter.
+///
+/// With BG at `$1000` and sprites at `$0000` (`$2000 = $10`), the gap between
+/// the last background pre-fetch (`pt_hi` at dot 336) and the first visible
+/// background fetch (`pt_lo` at dot 5) is 9 PPU dots (dots 337..=340, 0,
+/// 1..=4) = 3 CPU cycles, which must be ignored; `4` filters that gap while
+/// still clocking on the 68-dot gap before dot 325 and on manual `$2006`
+/// toggles (at least 4 CPU cycles apart).
 /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
-/// UNPINNED: not yet verified against a blargg MMC3 IRQ test ROM.
-const A12_LOW_THRESHOLD: u8 = 3;
+/// Pinned by `mmc3_test/4-scanline_timing.nes` and
+/// `mmc3_test_2/rom_singles/4-scanline_timing.nes`.
+const A12_LOW_THRESHOLD: u8 = 4;
 
-/// Hardware revision difference for MMC3 IRQ counter behaviour at latch 0.
-/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// Hardware revision difference for MMC3-family IRQ counter and RAM protection.
+/// - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// - https://www.nesdev.org/wiki/MMC6
+/// - https://www.nesdev.org/wiki/NES_2.0_submappers
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mmc3Revision {
     /// Sharp MMC3B / MMC3C ("normal"): fires an IRQ on every clock while the
-    /// counter ends at 0 (including reloads to 0). Default revision.
+    /// counter ends at 0 (including reloads to 0). NES 2.0 submapper 0 default.
     SharpB,
     /// Sharp MMC3A and NEC MMC3 ("alt"): fires an IRQ only when the counter
     /// transitions to 0 from non-zero or via an explicit `$C001` reload.
+    /// NES 2.0 submapper 4.
     Alt,
+    /// Nintendo MMC6: 1 KiB internal PRG RAM at `$7000-$7FFF` with independent
+    /// read/write enable per 512-byte half (`$8000` bit 5 and `$A001` bits
+    /// 7..=4), and Sharp MMC3 IRQ behaviour. NES 2.0 submapper 1.
+    Mmc6,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,6 +57,10 @@ pub struct Mmc3 {
     pub prg_ram_enable: bool,
     /// $A001 (odd) bit 6.
     pub prg_ram_write_protect: bool,
+    /// MMC6 $A001 (odd) bits 7..=4 (`HhLl`), stored shifted right by 4:
+    /// bit 3 = upper read, bit 2 = upper write, bit 1 = lower read, bit 0 = lower write.
+    /// https://www.nesdev.org/wiki/MMC6
+    pub mmc6_ram_protect: u8,
     /// $C000 (even): IRQ counter reload value.
     pub irq_latch: u8,
     pub irq_counter: u8,
@@ -56,28 +75,89 @@ pub struct Mmc3 {
     /// Consecutive CPU cycles observed while PPU A12 is low (saturated at 8).
     pub a12_low_cycles: u8,
     ghost a12_low_cycles_ok: { a12_low_cycles ≤ 8 },
+    ghost mmc6_ram_protect_ok: { mmc6_ram_protect ≤ 15 },
+}
+
+fn read_mmc6_ram(prg_ram: &[u8], protect: u8, addr: u16) -> Option<u8>
+    ensures sem { result ≡ specs.mmc6_read_ram prg_ram.now protect addr }
+{
+    if addr < 0x7000 || prg_ram.is_empty() || (protect & 0x0A) == 0 {
+        return None;
+    }
+    let upper = (addr & 0x0200) != 0;
+    let enabled = if upper {
+        (protect & 0x08) != 0
+    } else {
+        (protect & 0x02) != 0
+    };
+    if !enabled {
+        return Some(0);
+    }
+    let base: usize = if upper { 512 } else { 0 };
+    let at = (base + ((addr & 0x01FF) as usize)) % prg_ram.len();
+    Some(prg_ram[at])
+}
+
+fn write_mmc6_ram(prg_ram: &mut [u8], protect: u8, addr: u16, data: u8)
+    ensures sem { prg_ram.new ≡ specs.mmc6_write_ram prg_ram.old protect addr «data» }
+{
+    if addr < 0x7000 || prg_ram.is_empty() {
+        return;
+    }
+    let upper = (addr & 0x0200) != 0;
+    let writable = if upper {
+        (protect & 0x0C) == 0x0C
+    } else {
+        (protect & 0x03) == 0x03
+    };
+    if writable {
+        let base: usize = if upper { 512 } else { 0 };
+        let at = (base + ((addr & 0x01FF) as usize)) % prg_ram.len();
+        prg_ram[at] = data;
+    }
 }
 
 impl Mmc3 {
     pub fn new() -> Mmc3
         ensures sem { result ≡ specs.mmc3_new }
     {
+        Mmc3::with_revision(Mmc3Revision::SharpB)
+    }
+
+    pub fn with_revision(revision: Mmc3Revision) -> Mmc3
+        ensures sem { result ≡ specs.mmc3_with_revision revision }
+    {
+        let prg_ram_enable = match revision {
+            Mmc3Revision::Mmc6 => false,
+            _ => true,
+        };
         Mmc3 {
             bank_select: 0,
             regs: [0; 8],
             mirror_horizontal: false,
             // Power-on register contents are unspecified on real MMC3; defaulting
             // PRG RAM enabled and writable matches common emulator behaviour.
-            prg_ram_enable: true,
+            // On MMC6, PRG RAM starts disabled until $8000 bit 5 is set.
+            prg_ram_enable,
             prg_ram_write_protect: false,
+            mmc6_ram_protect: 0,
             irq_latch: 0,
             irq_counter: 0,
             irq_reload: false,
             irq_enabled: false,
             irq_pending: false,
-            revision: Mmc3Revision::SharpB,
+            revision,
             a12_last: false,
             a12_low_cycles: 0,
+        }
+    }
+
+    fn is_mmc6(&self) -> bool
+        ensures sem { result ≡ specs.mmc3_is_mmc6 self.now }
+    {
+        match self.revision {
+            Mmc3Revision::Mmc6 => true,
+            _ => false,
         }
     }
 
@@ -130,7 +210,7 @@ impl Mmc3 {
             self.irq_counter = self.irq_counter.wrapping_sub(1);
         }
         let fire = match self.revision {
-            Mmc3Revision::SharpB => self.irq_counter == 0,
+            Mmc3Revision::SharpB | Mmc3Revision::Mmc6 => self.irq_counter == 0,
             Mmc3Revision::Alt => self.irq_counter == 0 && (!was_zero || reloaded),
         };
         if fire && self.irq_enabled {
@@ -193,8 +273,14 @@ impl Mmc3 {
                 let bank = self.prg_bank(prg.len(), addr);
                 Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
             }
-        } else if addr >= 0x6000 && self.prg_ram_enable {
-            read_prg_ram(prg_ram, addr)
+        } else if addr >= 0x6000 {
+            if self.is_mmc6() {
+                read_mmc6_ram(prg_ram, self.mmc6_ram_protect, addr)
+            } else if self.prg_ram_enable {
+                read_prg_ram(prg_ram, addr)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -206,7 +292,17 @@ impl Mmc3 {
     {
         if addr >= 0x8000 {
             match addr & 0xE001 {
-                0x8000 => self.bank_select = data,
+                0x8000 => {
+                    self.bank_select = data;
+                    if self.is_mmc6() {
+                        if (data & 0x20) != 0 {
+                            self.prg_ram_enable = true;
+                        } else {
+                            self.prg_ram_enable = false;
+                            self.mmc6_ram_protect = 0;
+                        }
+                    }
+                }
                 0x8001 => {
                     let index = (self.bank_select & 0x07) as usize;
                     if index < 2 {
@@ -219,8 +315,14 @@ impl Mmc3 {
                 }
                 0xA000 => self.mirror_horizontal = (data & 0x01) != 0,
                 0xA001 => {
-                    self.prg_ram_enable = (data & 0x80) != 0;
-                    self.prg_ram_write_protect = (data & 0x40) != 0;
+                    if self.is_mmc6() {
+                        if self.prg_ram_enable {
+                            self.mmc6_ram_protect = data & 0x0F;
+                        }
+                    } else {
+                        self.prg_ram_enable = (data & 0x80) != 0;
+                        self.prg_ram_write_protect = (data & 0x40) != 0;
+                    }
                 }
                 0xC000 => self.irq_latch = data,
                 0xC001 => {
@@ -233,8 +335,12 @@ impl Mmc3 {
                 }
                 _ => self.irq_enabled = true,
             }
-        } else if addr >= 0x6000 && self.prg_ram_enable && !self.prg_ram_write_protect {
-            write_prg_ram(prg_ram, addr, data);
+        } else if addr >= 0x6000 {
+            if self.is_mmc6() {
+                write_mmc6_ram(prg_ram, self.mmc6_ram_protect, addr, data);
+            } else if self.prg_ram_enable && !self.prg_ram_write_protect {
+                write_prg_ram(prg_ram, addr, data);
+            }
         }
     }
 
