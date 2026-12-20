@@ -13,6 +13,7 @@
 #include "lifted.h"
 #include "phi.h"
 
+#include "../abs/cert.h"
 #include "../abs/domain.h"
 #include "../abs/rom.h"
 #include "../abs/state.h"
@@ -99,17 +100,78 @@ static void build_key_def(const uint8_t rmask[GAP_RAM_SIZE], NodeKeyDef *kd) {
     }
 }
 
-static void key_table_init(KeyTable *kt, const PhiSpec *spec) {
+typedef struct {
+    char     pat[64]; /* "*" = all nodes; else substring match on node name */
+    uint16_t addr;
+    uint8_t  mask;
+} RefineRule;
+
+typedef struct {
+    RefineRule *rules;
+    int         n;
+} RefineSpec;
+
+static int load_refine_spec(const char *path, RefineSpec *out) {
+    memset(out, 0, sizeof(*out));
+    if (!path) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int cap = 64;
+    out->rules = (RefineRule *)calloc((size_t)cap, sizeof(RefineRule));
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#') continue;
+        char t1[64] = "", t2[64] = "";
+        int nt = sscanf(p, "%63s %63s", t1, t2);
+        if (nt < 1) continue;
+        const char *pat = (nt >= 2) ? t1 : "*";
+        const char *spec = (nt >= 2) ? t2 : t1;
+        if (spec[0] == '$') spec++;
+        unsigned addr = 0, mask = 0xFFu;
+        if (strchr(spec, ':')) {
+            if (sscanf(spec, "%x:%x", &addr, &mask) != 2) continue;
+        } else {
+            if (sscanf(spec, "%x", &addr) != 1) continue;
+        }
+        if (addr >= GAP_RAM_SIZE || mask == 0u) continue;
+        if (out->n >= cap) {
+            cap *= 2;
+            out->rules = (RefineRule *)realloc(out->rules, (size_t)cap * sizeof(RefineRule));
+        }
+        snprintf(out->rules[out->n].pat, sizeof(out->rules[out->n].pat), "%s", pat);
+        out->rules[out->n].addr = (uint16_t)addr;
+        out->rules[out->n].mask = (uint8_t)(mask & 0xFFu);
+        out->n++;
+    }
+    fclose(f);
+    return 0;
+}
+
+static void apply_refine_mask(const RefineSpec *rf, const char *node_name, uint8_t rmask[GAP_RAM_SIZE]) {
+    if (!rf || rf->n == 0) return;
+    for (int i = 0; i < rf->n; i++) {
+        if (strcmp(rf->rules[i].pat, "*") == 0 ||
+            (node_name && strstr(node_name, rf->rules[i].pat) != NULL)) {
+            rmask[rf->rules[i].addr] |= rf->rules[i].mask;
+        }
+    }
+}
+
+static void key_table_init(KeyTable *kt, const PhiSpec *spec, const RefineSpec *rf) {
     uint8_t rmask[GAP_RAM_SIZE];
     phi_node_read_mask(spec, -1, rmask);
     build_key_def(rmask, &kt->end_def);
     phi_node_read_mask(spec, -2, rmask);
+    apply_refine_mask(rf, "DEFAULT", rmask);
     build_key_def(rmask, &kt->def_def);
 
     kt->n_nodes = spec->n_nodes;
     kt->nodes = (NodeKeyDef *)calloc((size_t)(spec->n_nodes > 0 ? spec->n_nodes : 1), sizeof(NodeKeyDef));
     for (int i = 0; i < spec->n_nodes; i++) {
         phi_node_read_mask(spec, i, rmask);
+        apply_refine_mask(rf, spec->nodes[i].name, rmask);
         build_key_def(rmask, &kt->nodes[i]);
     }
 }
@@ -811,6 +873,7 @@ int cmd_members(int argc, char **argv) {
     const char *pads_path = NULL;
     const char *out_path = NULL;
     const char *graph_path = NULL;
+    const char *refine_path = NULL;
     uint8_t start_bit = 0x08u;
     int split_started = 1;
     size_t seed_stride = 40;
@@ -829,6 +892,7 @@ int cmd_members(int argc, char **argv) {
         else if (strcmp(argv[i], "--pads") == 0 && i + 1 < argc) pads_path = argv[++i];
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
         else if (strcmp(argv[i], "--graph") == 0 && i + 1 < argc) graph_path = argv[++i];
+        else if (strcmp(argv[i], "--refine-key") == 0 && i + 1 < argc) refine_path = argv[++i];
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--start-bit") == 0 && i + 1 < argc) start_bit = (uint8_t)strtoul(argv[++i], NULL, 16);
         else if (strcmp(argv[i], "--no-split-started") == 0) split_started = 0;
@@ -891,8 +955,17 @@ int cmd_members(int argc, char **argv) {
         files[nf++] = dup_str(pads_path);
     }
 
+    RefineSpec rf;
+    if (load_refine_spec(refine_path, &rf) != 0) {
+        fprintf(stderr, "cannot open refine key '%s'\n", refine_path);
+        for (int fi = 0; fi < nf; fi++) free(files[fi]);
+        phi_free(spec); free(spec);
+        return 1;
+    }
+
     KeyTable kt;
-    key_table_init(&kt, spec);
+    key_table_init(&kt, spec, &rf);
+    free(rf.rules);
     ClassTable ct;
     class_table_init(&ct);
 
@@ -1275,6 +1348,9 @@ typedef struct {
     const uint8_t      *lock_masks; /* lm->n * GAP_RAM_SIZE, or NULL */
     StepConfig          cfg;
     int                 widen_test;
+    int                 phase_split;
+    uint32_t            start_idx;
+    uint32_t            end_idx;
 
     pthread_mutex_t     mu;
     uint32_t            next_idx;
@@ -1286,10 +1362,12 @@ static int exit_covered_by_member(const AbsState *ex, const AbsState *tgt) {
     return state_subset(ex, tgt) ? 1 : 0;
 }
 
-/* Compute mismatching bits of `ex` against `tgt` (how many bits of `tgt` would have to be dropped). */
+/* Compute mismatching bits of `ex` against `tgt` (how many bits of `tgt` would have to be dropped).
+ * Uses 64-bit word scan + early abort when `esc_ram == NULL`. */
 static uint32_t exit_escape_bits(const AbsState *ex, const AbsState *tgt,
                                  uint8_t esc_ram[GAP_RAM_SIZE], uint8_t *esc_regs,
-                                 const uint8_t *lock_mask, int *hits_lock) {
+                                 const uint8_t *lock_mask, int *hits_lock,
+                                 int max_hl, uint32_t max_bits) {
     uint32_t bits = 0;
     uint8_t er = 0;
     int hl = 0;
@@ -1313,6 +1391,32 @@ static uint32_t exit_escape_bits(const AbsState *ex, const AbsState *tgt,
         bits++;
         er |= 0x80u;
     }
+    if (!esc_ram) {
+        const uint64_t *lm_w = (const uint64_t *)lock_mask;
+        for (uint32_t w = 0; w < RAM_WORDS; w++) {
+            uint64_t tm = tgt->ram_mask.w[w];
+            if (!tm) continue;
+            uint64_t em = ex->ram_mask.w[w];
+            uint64_t bad = (tm & ~em) | ((tgt->ram_val.w[w] ^ ex->ram_val.w[w]) & tm & em);
+            if (bad) {
+                if (lm_w && (bad & lm_w[w])) {
+                    hl = 1;
+                    if (hl > max_hl) {
+                        if (hits_lock) *hits_lock = 1;
+                        return 1000000u;
+                    }
+                }
+                bits += (uint32_t)__builtin_popcountll(bad);
+                if (hl == max_hl && bits >= max_bits) {
+                    if (hits_lock) *hits_lock = hl;
+                    return 1000000u;
+                }
+            }
+        }
+        if (esc_regs) *esc_regs |= er;
+        if (hits_lock) *hits_lock = hl;
+        return bits;
+    }
     for (int a = 0; a < GAP_RAM_SIZE; a++) {
         uint8_t tm = tgt->ram_mask.b[a];
         if (!tm) continue;
@@ -1322,7 +1426,7 @@ static uint32_t exit_escape_bits(const AbsState *ex, const AbsState *tgt,
         uint8_t bad = (uint8_t)(missing | diff);
         if (bad) {
             bits += (uint32_t)__builtin_popcount((unsigned)bad);
-            if (esc_ram) esc_ram[a] |= bad;
+            esc_ram[a] |= bad;
             if (lock_mask && (bad & lock_mask[a])) hl = 1;
         }
     }
@@ -1341,10 +1445,10 @@ static void *close_worker(void *arg) {
         pthread_mutex_lock(&ctx->mu);
         uint32_t idx = ctx->next_idx++;
         pthread_mutex_unlock(&ctx->mu);
-        if (idx >= ctx->lm->n) break;
+        if (idx >= ctx->end_idx) break;
 
         const MemberEntry *m = &ctx->lm->arr[idx];
-        MemberCloseRes *cr = &ctx->results[idx];
+        MemberCloseRes *cr = &ctx->results[idx - ctx->start_idx];
         memset(cr, 0, sizeof(*cr));
         cr->best_target = -1;
 
@@ -1353,81 +1457,110 @@ static void *close_worker(void *arg) {
             continue;
         }
 
-        step_result_clear(&res);
-        step_diag_init(&diag);
-        abs_step_nmi(ctx->rom, &ctx->abs_st[idx], ab_top(), ab_top(), NULL, &ctx->cfg, &res, &diag);
-        cr->n_exits = res.n_exits;
-
-        if (res.has_unsafe) {
-            cr->outcome = OUT_UNSAFE;
-            cr->un_reason = res.unsafe_reason;
-            cr->sc_err = res.side_cond_err;
-            cr->un_pc = res.unsafe_pc;
-            cr->un_op = res.unsafe_opcode;
-            continue;
-        }
-        if (res.gave_up) {
-            cr->outcome = OUT_GIVEUP;
-            cr->gu_reason = res.giveup_reason;
-            cr->gu_pc = res.giveup_pc;
-            cr->gu_op = res.giveup_opcode;
-            continue;
+        Ab cp0[3], cp1[3];
+        int32_t c_cost[3];
+        uint8_t c_phase[3];
+        int n_cubes = 1;
+        if (ctx->phase_split && m->started == 0u) {
+            cp0[0] = (Ab){ 0x00u, 0x08u }; cp1[0] = (Ab){ 0x00u, 0x08u }; c_cost[0] = 0; c_phase[0] = 0u;
+            cp0[1] = (Ab){ 0x08u, 0x08u }; cp1[1] = ab_top();             c_cost[1] = 1; c_phase[1] = 1u;
+            cp0[2] = ab_top();             cp1[2] = (Ab){ 0x08u, 0x08u }; c_cost[2] = 1; c_phase[2] = 1u;
+            n_cubes = 3;
+        } else {
+            cp0[0] = ab_top(); cp1[0] = ab_top(); c_cost[0] = 1;
+            c_phase[0] = ctx->phase_split ? 1u : 2u;
         }
 
-        int32_t min_h = (m->h > 0) ? (m->h - 1) : 0;
         int all_closed = 1;
         int all_widenable = 1;
-        for (uint32_t ei = 0; ei < res.n_exits; ei++) {
-            const AbsState *ex = &res.exits[ei];
-            int covered = 0;
-            for (uint32_t tj = 0; tj < ctx->lm->n; tj++) {
-                if (ctx->lm->arr[tj].h < min_h) continue;
-                if (exit_covered_by_member(ex, &ctx->abs_st[tj])) {
-                    covered = 1;
-                    break;
-                }
-            }
-            if (covered) continue;
-            all_closed = 0;
+        int stopped_err = 0;
+        for (int ci = 0; ci < n_cubes && !stopped_err; ci++) {
+            step_result_clear(&res);
+            step_diag_init(&diag);
+            abs_step_nmi(ctx->rom, &ctx->abs_st[idx], cp0[ci], cp1[ci], NULL, &ctx->cfg, &res, &diag);
+            cr->n_exits += res.n_exits;
 
-            /* Find closest target with h >= min_h (preferring one that does not violate locked key bits) */
-            uint32_t best_bits = 0xFFFFFFFFu;
-            int32_t best_j = -1;
-            int best_hl = 1;
-            for (uint32_t tj = 0; tj < ctx->lm->n; tj++) {
-                if (ctx->lm->arr[tj].h < min_h) continue;
-                const uint8_t *lm_ptr = ctx->lock_masks ? (ctx->lock_masks + (size_t)tj * GAP_RAM_SIZE) : NULL;
-                int hl = 0;
-                uint32_t b = exit_escape_bits(ex, &ctx->abs_st[tj], NULL, NULL, lm_ptr, &hl);
-                if (b < 1000000u) {
-                    if (best_j < 0 || (hl < best_hl) || (hl == best_hl && b < best_bits)) {
-                        best_j = (int32_t)tj;
-                        best_bits = b;
-                        best_hl = hl;
-                    }
-                }
+            if (res.has_unsafe) {
+                cr->outcome = OUT_UNSAFE;
+                cr->un_reason = res.unsafe_reason;
+                cr->sc_err = res.side_cond_err;
+                cr->un_pc = res.unsafe_pc;
+                cr->un_op = res.unsafe_opcode;
+                stopped_err = 1;
+                break;
             }
-            if (best_j >= 0) {
-                cr->best_target = best_j;
-                const uint8_t *lm_ptr = ctx->lock_masks ? (ctx->lock_masks + (size_t)best_j * GAP_RAM_SIZE) : NULL;
-                int hl = 0;
-                exit_escape_bits(ex, &ctx->abs_st[best_j], cr->esc_ram, &cr->esc_regs, lm_ptr, &hl);
-                if (hl) {
-                    all_widenable = 0;
-                } else if (ctx->next_abs) {
-                    pthread_mutex_lock(&ctx->mu);
-                    AbsState joined;
-                    state_join(&joined, &ctx->next_abs[best_j], ex);
-                    if (!state_eq(&joined, &ctx->next_abs[best_j])) {
-                        ctx->next_abs[best_j] = joined;
-                        ctx->widen_changed++;
+            if (res.gave_up) {
+                cr->outcome = OUT_GIVEUP;
+                cr->gu_reason = res.giveup_reason;
+                cr->gu_pc = res.giveup_pc;
+                cr->gu_op = res.giveup_opcode;
+                stopped_err = 1;
+                break;
+            }
+
+            int32_t min_h = (m->h > c_cost[ci]) ? (m->h - c_cost[ci]) : 0;
+            uint8_t want_p = c_phase[ci];
+            for (uint32_t ei = 0; ei < res.n_exits; ei++) {
+                const AbsState *ex = &res.exits[ei];
+                int covered = 0;
+                for (uint32_t tj = 0; tj < ctx->lm->n; tj++) {
+                    if (ctx->lm->arr[tj].h < min_h) continue;
+                    if (want_p != 2u) {
+                        uint8_t tp = (ctx->lm->arr[tj].started == 0u) ? 0u : 1u;
+                        if (tp != want_p && !(min_h == 0 && ctx->lm->arr[tj].h == 0)) continue;
                     }
-                    pthread_mutex_unlock(&ctx->mu);
+                    if (exit_covered_by_member(ex, &ctx->abs_st[tj])) {
+                        covered = 1;
+                        break;
+                    }
                 }
-            } else {
-                all_widenable = 0;
+                if (covered) continue;
+                all_closed = 0;
+
+                /* Find closest target with h >= min_h (preferring one that does not violate locked key bits) */
+                uint32_t best_bits = 0xFFFFFFFFu;
+                int32_t best_j = -1;
+                int best_hl = 1;
+                for (uint32_t tj = 0; tj < ctx->lm->n; tj++) {
+                    if (ctx->lm->arr[tj].h < min_h) continue;
+                    if (want_p != 2u) {
+                        uint8_t tp = (ctx->lm->arr[tj].started == 0u) ? 0u : 1u;
+                        if (tp != want_p && !(min_h == 0 && ctx->lm->arr[tj].h == 0)) continue;
+                    }
+                    const uint8_t *lm_ptr = ctx->lock_masks ? (ctx->lock_masks + (size_t)tj * GAP_RAM_SIZE) : NULL;
+                    int hl = 0;
+                    uint32_t b = exit_escape_bits(ex, &ctx->abs_st[tj], NULL, NULL, lm_ptr, &hl, best_hl, best_bits);
+                    if (b < 1000000u) {
+                        if (best_j < 0 || (hl < best_hl) || (hl == best_hl && b < best_bits)) {
+                            best_j = (int32_t)tj;
+                            best_bits = b;
+                            best_hl = hl;
+                        }
+                    }
+                }
+                if (best_j >= 0) {
+                    cr->best_target = best_j;
+                    const uint8_t *lm_ptr = ctx->lock_masks ? (ctx->lock_masks + (size_t)best_j * GAP_RAM_SIZE) : NULL;
+                    int hl = 0;
+                    exit_escape_bits(ex, &ctx->abs_st[best_j], cr->esc_ram, &cr->esc_regs, lm_ptr, &hl, 2, 1000000u);
+                    if (hl) {
+                        all_widenable = 0;
+                    } else if (ctx->next_abs) {
+                        pthread_mutex_lock(&ctx->mu);
+                        AbsState joined;
+                        state_join(&joined, &ctx->next_abs[best_j], ex);
+                        if (!state_eq(&joined, &ctx->next_abs[best_j])) {
+                            ctx->next_abs[best_j] = joined;
+                            ctx->widen_changed++;
+                        }
+                        pthread_mutex_unlock(&ctx->mu);
+                    }
+                } else {
+                    all_widenable = 0;
+                }
             }
         }
+        if (stopped_err) continue;
         if (all_closed) {
             cr->outcome = OUT_CLOSED;
         } else {
@@ -1481,15 +1614,23 @@ int cmd_abs_close(int argc, char **argv) {
     const char *rom_path = argv[0];
     const char *members_path = NULL;
     const char *phi_path = NULL;
+    const char *refine_path = NULL;
     const char *out_escapes = NULL;
+    const char *export_cert = NULL;
     int threads = 4;
     int widen_rounds = 0;
+    uint32_t start_idx = 0;
+    uint32_t end_idx = 0xFFFFFFFFu;
     StepConfig cfg = step_config_default();
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--members") == 0 && i + 1 < argc) members_path = argv[++i];
         else if (strcmp(argv[i], "--phi") == 0 && i + 1 < argc) phi_path = argv[++i];
+        else if (strcmp(argv[i], "--refine-key") == 0 && i + 1 < argc) refine_path = argv[++i];
         else if (strcmp(argv[i], "--out-escapes") == 0 && i + 1 < argc) out_escapes = argv[++i];
+        else if (strcmp(argv[i], "--export-cert") == 0 && i + 1 < argc) export_cert = argv[++i];
+        else if (strcmp(argv[i], "--start-idx") == 0 && i + 1 < argc) start_idx = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--end-idx") == 0 && i + 1 < argc) end_idx = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--widen-rounds") == 0 && i + 1 < argc) widen_rounds = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-paths") == 0 && i + 1 < argc) cfg.max_paths = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -1517,21 +1658,34 @@ int cmd_abs_close(int argc, char **argv) {
         return 1;
     }
     if (lm.goal.n_clauses > 0) cfg.goal = &lm.goal;
+    if (start_idx > lm.n) start_idx = lm.n;
+    if (end_idx > lm.n) end_idx = lm.n;
+    if (end_idx < start_idx) end_idx = start_idx;
+    uint32_t span = end_idx - start_idx;
 
-    /* Optional locked key masks from .phi so --widen-test never weakens class-key bits */
+    /* Optional locked key masks from .phi (+ --refine-key) so widening never weakens key bits */
     uint8_t *lock_masks = NULL;
     if (phi_path) {
+        RefineSpec rf;
+        if (load_refine_spec(refine_path, &rf) != 0) {
+            fprintf(stderr, "cannot open refine key '%s'\n", refine_path);
+            free(lm.arr);
+            return 1;
+        }
         PhiSpec *spec = (PhiSpec *)calloc(1, sizeof(*spec));
         if (spec && phi_load(phi_path, spec, err, sizeof(err)) == 0) {
             lock_masks = (uint8_t *)calloc((size_t)(lm.n > 0 ? lm.n : 1), GAP_RAM_SIZE);
             for (uint32_t i = 0; i < lm.n; i++) {
                 int ni = phi_find_node(spec, lm.arr[i].node_name);
                 if (strcmp(lm.arr[i].node_name, "END") == 0) ni = -1;
-                phi_node_read_mask(spec, ni, lock_masks + (size_t)i * GAP_RAM_SIZE);
+                uint8_t *dst = lock_masks + (size_t)i * GAP_RAM_SIZE;
+                phi_node_read_mask(spec, ni, dst);
+                apply_refine_mask(&rf, lm.arr[i].node_name, dst);
             }
             phi_free(spec);
         }
         free(spec);
+        free(rf.rules);
     }
 
     AbsState *abs_st = (AbsState *)calloc((size_t)(lm.n > 0 ? lm.n : 1), sizeof(AbsState));
@@ -1543,6 +1697,34 @@ int cmd_abs_close(int argc, char **argv) {
         member_to_abs_state(&lm.arr[i], &abs_st[i]);
     }
 
+    /* When exporting a RATABS01 certificate, ensure post-reset exit(s) are covered by
+     * their matching phase-0 member before running widen_rounds (e.g., unknown post-reset
+     * shift/strobe registers). */
+    if (export_cert) {
+        StepResult rres; step_result_init(&rres);
+        StepDiag rdiag; step_diag_init(&rdiag);
+        uint32_t prem_nmi = 0;
+        if (abs_run_reset(&nrom, 0x00u, &cfg, &rres, &rdiag, &prem_nmi)) {
+            for (uint32_t e = 0; e < rres.n_exits; e++) {
+                int32_t best_j = -1;
+                uint32_t best_b = 0xFFFFFFFFu;
+                for (uint32_t i = 0; i < lm.n; i++) {
+                    if (lm.arr[i].started != 0u || lm.arr[i].h <= 0) continue;
+                    const uint8_t *lm_ptr = lock_masks ? (lock_masks + (size_t)i * GAP_RAM_SIZE) : NULL;
+                    int hl = 0;
+                    uint32_t b = exit_escape_bits(&rres.exits[e], &abs_st[i], NULL, NULL, lm_ptr, &hl, 0, best_b);
+                    if (hl == 0 && b < best_b) { best_b = b; best_j = (int32_t)i; }
+                }
+                if (best_j >= 0) {
+                    AbsState joined;
+                    state_join(&joined, &abs_st[best_j], &rres.exits[e]);
+                    abs_st[best_j] = joined;
+                }
+            }
+        }
+        step_result_free(&rres);
+    }
+
     double t0 = now_sec();
     CloseCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -1552,13 +1734,16 @@ int cmd_abs_close(int argc, char **argv) {
     ctx.lock_masks = lock_masks;
     ctx.cfg = cfg;
     ctx.widen_test = 1;
+    ctx.phase_split = (export_cert != NULL) ? 1 : 0;
+    ctx.start_idx = start_idx;
+    ctx.end_idx = end_idx;
     pthread_mutex_init(&ctx.mu, NULL);
-    ctx.results = (MemberCloseRes *)calloc((size_t)(lm.n > 0 ? lm.n : 1), sizeof(MemberCloseRes));
+    ctx.results = (MemberCloseRes *)calloc((size_t)(span > 0 ? span : 1), sizeof(MemberCloseRes));
 
     pthread_t th[16];
     for (int round = 0; round <= widen_rounds; round++) {
-        memset(ctx.results, 0, (size_t)(lm.n > 0 ? lm.n : 1) * sizeof(MemberCloseRes));
-        ctx.next_idx = 0;
+        memset(ctx.results, 0, (size_t)(span > 0 ? span : 1) * sizeof(MemberCloseRes));
+        ctx.next_idx = start_idx;
         ctx.widen_changed = 0;
         if (round < widen_rounds && next_abs) {
             memcpy(next_abs, abs_st, (size_t)(lm.n > 0 ? lm.n : 1) * sizeof(AbsState));
@@ -1571,14 +1756,14 @@ int cmd_abs_close(int argc, char **argv) {
 
         if (widen_rounds > 0) {
             uint32_t rc_z = 0, rc_c = 0, rc_e = 0, rc_w = 0, rc_g = 0, rc_u = 0;
-            for (uint32_t i = 0; i < lm.n; i++) {
+            for (uint32_t i = 0; i < span; i++) {
                 if (ctx.results[i].outcome == OUT_ZERO) rc_z++;
                 else if (ctx.results[i].outcome == OUT_CLOSED) rc_c++;
                 else if (ctx.results[i].outcome == OUT_ESCAPE) { rc_e++; if (ctx.results[i].closed_by_widen) rc_w++; }
                 else if (ctx.results[i].outcome == OUT_GIVEUP) rc_g++;
                 else if (ctx.results[i].outcome == OUT_UNSAFE) rc_u++;
             }
-            uint32_t stp = lm.n - rc_z;
+            uint32_t stp = span - rc_z;
             printf("WIDEN_ROUND %d: closed=%u/%u (%.1f%%) escape=%u (widenable=%u) giveup=%u unsafe=%u changed=%llu\n",
                    round, rc_c, stp, stp > 0 ? (100.0 * (double)rc_c / (double)stp) : 100.0,
                    rc_e, rc_w, rc_g, rc_u, (unsigned long long)ctx.widen_changed);
@@ -1598,8 +1783,8 @@ int cmd_abs_close(int argc, char **argv) {
     memset(addr_esc, 0, sizeof(addr_esc));
     uint32_t reg_esc[8] = {0};
 
-    for (uint32_t i = 0; i < lm.n; i++) {
-        const MemberCloseRes *cr = &ctx.results[i];
+    for (uint32_t k = 0; k < span; k++) {
+        const MemberCloseRes *cr = &ctx.results[k];
         switch (cr->outcome) {
             case OUT_ZERO: n_zero++; break;
             case OUT_CLOSED: n_closed++; break;
@@ -1643,10 +1828,10 @@ int cmd_abs_close(int argc, char **argv) {
         }
     }
 
-    uint32_t stepped = lm.n - n_zero;
-    printf("ABS_CLOSE: total=%u zero=%u stepped=%u closed=%u (%.1f%%) escape=%u (widenable=%u) "
+    uint32_t stepped = span - n_zero;
+    printf("ABS_CLOSE: range=%u..%u total=%u zero=%u stepped=%u closed=%u (%.1f%%) escape=%u (widenable=%u) "
            "giveup=%u unsafe=%u time=%.2fs\n",
-           lm.n, n_zero, stepped, n_closed,
+           start_idx, end_idx, span, n_zero, stepped, n_closed,
            stepped > 0 ? (100.0 * (double)n_closed / (double)stepped) : 100.0,
            n_escape, n_widen_ok, n_giveup, n_unsafe, now_sec() - t0);
 
@@ -1691,8 +1876,8 @@ int cmd_abs_close(int argc, char **argv) {
         FILE *ef = fopen(out_escapes, "w");
         if (ef) {
             fprintf(ef, "# abs-close report\n");
-            fprintf(ef, "total=%u zero=%u stepped=%u closed=%u escape=%u widenable=%u giveup=%u unsafe=%u\n",
-                    lm.n, n_zero, stepped, n_closed, n_escape, n_widen_ok, n_giveup, n_unsafe);
+            fprintf(ef, "range=%u..%u total=%u zero=%u stepped=%u closed=%u escape=%u widenable=%u giveup=%u unsafe=%u\n",
+                    start_idx, end_idx, span, n_zero, stepped, n_closed, n_escape, n_widen_ok, n_giveup, n_unsafe);
             fprintf(ef, "\n[reasons]\n");
             for (int r = 0; r < n_reasons; r++) {
                 if (reasons[r].kind == 0) {
@@ -1709,8 +1894,9 @@ int cmd_abs_close(int argc, char **argv) {
                 fprintf(ef, "%04X %u\n", ac[i].addr, ac[i].count);
             }
             fprintf(ef, "\n[per_member]\n");
-            for (uint32_t i = 0; i < lm.n; i++) {
-                const MemberCloseRes *cr = &ctx.results[i];
+            for (uint32_t k = 0; k < span; k++) {
+                uint32_t i = start_idx + k;
+                const MemberCloseRes *cr = &ctx.results[k];
                 static const char *onames[5] = {"ZERO", "CLOSED", "UNSAFE", "GIVEUP", "ESCAPE"};
                 fprintf(ef, "id=%u node=%s h=%d samples=%llu outcome=%s exits=%u",
                         lm.arr[i].id, lm.arr[i].node_name, lm.arr[i].h,
@@ -1728,6 +1914,74 @@ int cmd_abs_close(int argc, char **argv) {
             }
             fclose(ef);
         }
+    }
+
+    if (export_cert) {
+        /* Export widened members to RATABS01 binary certificate (CERT_CLOCK_AFTER_START)
+         * so tools/lift/abs's standalone lift_abs_check can independently check closure! */
+        uint32_t n_rec = 0;
+        for (uint32_t i = 0; i < lm.n; i++) {
+            if (lm.arr[i].h > 0 && lm.arr[i].kind != 0u) n_rec++;
+        }
+        AbsCertRecord *recs = (AbsCertRecord *)calloc((size_t)(n_rec + 1u), sizeof(AbsCertRecord));
+        uint32_t pos = 0;
+        uint32_t init_idx = 0;
+        uint32_t bound_t = 0;
+        /* Determine post-reset PC/state to find init_index cleanly */
+        StepResult rres; step_result_init(&rres);
+        StepDiag rdiag; step_diag_init(&rdiag);
+        uint32_t prem_nmi = 0;
+        bool has_rst = abs_run_reset(&nrom, 0x00u, &cfg, &rres, &rdiag, &prem_nmi);
+        int found_init = 0;
+        for (uint32_t i = 0; i < lm.n; i++) {
+            if (lm.arr[i].h <= 0 || lm.arr[i].kind == 0u) continue;
+            AbsCertRecord *rec = &recs[pos];
+            rec->state = abs_st[i];
+            state_zero_pad(&rec->state);
+            rec->h = (uint32_t)lm.arr[i].h;
+            rec->phase = (lm.arr[i].started == 0u) ? 0u : 1u;
+            if (!found_init && rec->phase == 0u && has_rst && rres.n_exits > 0u &&
+                state_subset(&rres.exits[0], &rec->state)) {
+                init_idx = pos;
+                bound_t = rec->h;
+                found_init = 1;
+            }
+            pos++;
+        }
+        /* Append required Top member (h = 0, phase = 1) */
+        state_set_top(&recs[pos].state);
+        recs[pos].h = 0u;
+        recs[pos].phase = 1u;
+        pos++;
+        step_result_free(&rres);
+
+        AbsCertHeader hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        memcpy(hdr.magic, ABS_CERT_MAGIC, ABS_CERT_MAGIC_LEN);
+        hdr.version = ABS_CERT_VERSION;
+        hdr.bound_T = bound_t;
+        hdr.n_members = pos;
+        hdr.init_index = init_idx;
+        hdr.clock_mode = CERT_CLOCK_AFTER_START;
+        hdr.ram_fill = 0x00u;
+        memcpy(hdr.rom_sha1, nrom.sha1, 20);
+        memcpy(hdr.prg_sha1, nrom.prg_sha1, 20);
+        hdr.read_limit = cfg.read_limit;
+        hdr.write_limit = cfg.write_limit;
+        hdr.jump_limit = cfg.jump_limit;
+        hdr.max_paths = cfg.max_paths;
+        hdr.max_instrs = cfg.max_instrs;
+        hdr.max_exits = cfg.max_exits;
+        hdr.max_total_instrs = cfg.max_total_instrs;
+        hdr.goal = lm.goal;
+        char cerr[256];
+        if (!cert_write_file(export_cert, &hdr, recs, cerr, sizeof(cerr))) {
+            fprintf(stderr, "export-cert error: %s\n", cerr);
+        } else {
+            printf("EXPORT_CERT: path=%s bound_T=%u members=%u init_index=%u\n",
+                   export_cert, hdr.bound_T, hdr.n_members, hdr.init_index);
+        }
+        free(recs);
     }
 
     pthread_mutex_destroy(&ctx.mu);

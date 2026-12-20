@@ -1065,3 +1065,141 @@ distinct causes (exact PCs and per-address escape counts are in the private work
 *Note: one member may hit a loop-budget `GIVEUP` before reaching later sites (e.g., an active
 play member blocked at Rank 1 may subsequently encounter Rank 3 once Rank 1 is summarized);
 solving Rank 1 first is therefore the highest-leverage next step for `tools/lift/abs`.*
+
+---
+
+## 12. Member Refinement, Pre-Start Clock, Separate Checker, and `psi_1` Closure at Scale
+
+> **Provisional (2026-12-20), and nothing here is a checked bound.** Everything below on the
+> target game is measurement. The closure verdicts (`CLOSED`, `ESCAPE`, `GIVEUP`, `UNSAFE`)
+> come from the abstract step of `tools/lift/abs`, and the acceptance in 12.3 from its checker
+> `lift_abs_check`; an independent review has shown both to be unsound
+> ([#32](https://github.com/mikolalysenko/ratnes/issues/32)): the step can drop paths, and the
+> checker links the same step, image loader and decoder as the generator, so it is not an
+> independent check. The verdicts and the acceptance say less than they read until they are
+> rerun on the repaired tool. The pre-Start measurement in 12.3 and the concrete replay in
+> 12.1 use this tool's own exact interpreter and are not affected.
+
+### 12.1 Resolution of the three `UNSAFE` members in `psi_0`
+
+All three `UNSAFE` reports (`pc_out_of_rom`) on `psi_0` were investigated before any further
+refinement:
+
+- **Concrete reachability check:** replaying all 20 published runs yielded **12,966** concrete
+  states landing in those three level-entry nodes (`4,929`, `4,230`, and `3,807`). Stepping
+  every one of those 12,966 concrete states through `abs_step_nmi` with all 65,536 two-controller
+  inputs free produced **0 unsafe steps and 0 give-ups**.
+- **Cause:** each of those three level-entry nodes merged exactly **two** distinct valid
+  sub-area ROM pointer pairs into a single bit-cube hull. Widening the high pointer byte
+  across two valid ROM pages spanned non-data ROM bytes, causing an indirect jump-table
+  lookup to read an out-of-ROM address.
+- **Fix via refinement (`--refine-key`):** adding those four pointer bytes to the partition
+  key (`R1` below) multiplied `psi_0` by only **1.06×** (`903 → 957` classes) and dropped
+  `UNSAFE` from **3 to 0**.
+
+### 12.2 Member refinement vs. abstract-step capabilities on `psi_0`
+
+We extended `lift-gap members` and `lift-gap abs-close` with a generic `--refine-key FILE`
+option and ran both a cumulative RAM-group ablation across all `901` `psi_0` members and live
+member-refinement + widening runs (`R1`: 4 ROM-pointer bytes; `R2`: 8 loading/mode/display-control
+bytes), alongside measuring exact class-multiplication factors across all 20 runs (`1,030,359`
+steps, base `840` trace classes):
+
+**Closure table (before and after member refinement on `psi_0`):**
+
+| Configuration | Stepped members | Factor | Raw closed (R0) | Final closed | Escape | Give-up | Unsafe |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline `psi_0` (R8 fixpoint) | 901 | 1.00× | 124 (13.8%) | **448 (49.7%)** | 0 | 450 (49.9%) | 3 (0.3%) |
+| `R1`: +4 ROM-pointer bytes (R8 fixpoint) | 956 | 1.06× | 131 (13.7%) | **464 (48.5%)** | 0 | 492 (51.5%) | **0 (0.0%)** |
+| `R2`: +8 load/display-ctrl bytes (R10) | 4,834 | 5.36× | **1,416 (29.3%)** | **2,584 (53.5%)** | 185 (`177` widen.) | 2,063 (42.7%) | 2 (0.04%) |
+
+**Why member refinement alone cannot close the remaining give-ups (per-family verdict):**
+
+Peeling back the top blocker in ablation showed that the five give-up families are **nested**:
+pinning the entire display buffer clears all 323 display-loop give-ups (`323 → 0`), yet moves
+safe-completing members only from `448` to `449` (`+1`), because those same members
+immediately hit pure-RAM indexed/indirect writes (`51 → 244`) and indirect jump tables
+(`5 → 125`) later in the same NMI handler. Even pinning over 630 bytes of RAM simultaneously
+still leaves 151 members giving up on object/block arrays. Measured multiplication factors
+over the 20 runs settle which families belong to refinement vs. the abstract step:
+
+| Give-up family | Baseline / post-display-loop members | Refinement factor (all / active play) | Can refinement close it? |
+|---|---:|---:|---|
+| 1. `UNSAFE` ROM-pointer merge | 3 / 0 | **1.06×** / 1.1× | **Yes** (`R1` eliminates all 3) |
+| 2. Loading/mode dispatch selectors | 133 loading give-ups | **2.4×** / 3.4× | **Partially** (`R2` raises loading closure to 79.3% and title/death to 43.1%) |
+| 3. Multi-slot object jump tables (`jump_limit`) | 5 / **125** | **15.9×** / 48.6× | **Expensive** — loop-head join across slots avoids `k^5` fan-out |
+| 4. Display-buffer streaming loop (`path_limit`) | **323** / 0 | **282.8×** / 897.3× | **No** — needs loop-head widening / PPU-write loop summary |
+| 5. Sprite-shadow & indirect tile-buffer writes (`write_limit`) | 51 / **244** | **494×–547×** / 1,532×–1,757× | **No** — needs bounded pure-RAM weak updates above `write_limit = 32` |
+| 6. Clear/carry/audio loops (`total_instr_limit` + audio `path_limit`) | 71 / 75+ | **606.2×** / 1,924.6× | **No** — needs general loop-head widening + `< N` unsigned intervals |
+
+Each uncloseable pattern (with member counts and minimal synthetic 6502 reproducers) was
+recorded as a concrete request to the `tools/lift/abs` owner.
+
+### 12.3 Pre-Start clock and standalone checker (`RATABS01` / `lift_abs_check`)
+
+- **Pre-Start minimum across all sampled states:** Sweeping all idle waits `w = 0..4,000`
+  (boot, interactive title, demonstration, post-demonstration title) plus 100 random
+  2,500-step trajectories with arbitrary non-Start inputs on both controllers (**254,001**
+  pre-Start states total, testing both P1 Start and P2 Start) showed that every `psi_k` is
+  **strictly constant** across every reachable pre-Start state:
+  - `psi_0`: `min = max = 180` (`179` immediately after P1 Start or P2 Start, `0` violations);
+  - `psi_1`: `min = max = 2,863` (`2,862` immediately after P1 Start or P2 Start, `0` violations);
+  - `psi_1t`: `4,648`, `psi_2`: `10,140`, `psi_3`: `11,944` (all `0` violations).
+- **How pre-Start enters a `RATABS01` certificate:** Under `CERT_CLOCK_AFTER_START`, every
+  pre-Start (`phase == 0`) member carries `h = T` (`180` for `psi_0`, `2,863` for `psi_1`),
+  stays in `phase == 0` with `cost = 0, h' = T >= h` whenever neither controller holds Start,
+  and transitions to `phase == 1` with `cost = 1, h' >= T - 1` whenever Start is held on
+  either controller. A closure of the pre-Start phase (the withdrawn 83,389-member one of
+  [lift-abstract.md](lift-abstract.md) was of this shape) would therefore plug into any
+  `psi_k` certificate as its `phase == 0` component with constant `h = T`, once a sound
+  checker accepts one.
+- **Standalone checker compatibility (`tools/lift/abs/cert.h` & `cert_check.c`):**
+  **`RATABS01` and `lift_abs_check` already support cyclic potential certificates with zero
+  required format or checker changes.** Because a self-loop `m -> m` in `phase == 1` satisfies
+  `h' = h >= h - 1`, arbitrary potential graphs without a step counter satisfy conditions 1–5.
+  We added `--export-cert FILE` to `lift-gap abs-close` and tested end-to-end on our
+  synthetic NROM image (`tests/test_lift_gap.py`) that `lift_abs_check` accepts
+  the exported 5-member cyclic `psi_0` certificate; with the checker as it stands this pins
+  the file format and the plumbing, not the bound (`CERT_OK bound=3 members=5
+  checked_steps=6 checked_exits=11 unsafes=0 giveups=0`).
+
+### 12.4 Sharded `abs-close` across all 44,342 `psi_1` members (`h(Start) = 2,863`, measured)
+
+Adding `--start-idx S --end-idx E` and 64-bit word-accelerated early-abort escape scanning to
+`lift-gap abs-close` allowed all **44,342** `psi_1` members (`44,341` stepped, `1` zero) to be
+evaluated across 8 resumable shards of ~5,543 members (1.4–5.1 min per shard, 4 cores, Round 0
+raw hulls before widening):
+
+- **Overall `psi_1` (Round 0 raw):** **`8,795` closed (`19.8%`)**, **`14,047` escape
+  (`31.7%`; `12,169` = `86.6%` widenable → `20,964` = `47.3%` closed + widenable)**,
+  **`21,287` give-up (`48.0%`)**, **`212` unsafe (`0.5%`, all the same unsplit ROM-pointer
+  over-approximation)**.
+
+**`psi_1` closure by game-phase family (Round 0 raw hulls):**
+
+| Family | Total | Raw closed | `% closed` | Escape | Widenable | Closed + widenable | Give-up | Unsafe |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Loading & interim screens | 6,980 | 3,823 | **54.8%** | 2,885 | 2,885 | **96.1%** | 270 | 2 |
+| Active play | 10,629 | 3,362 | **31.6%** | 1,896 | 1,896 | **49.5%** | 5,161 | 210 |
+| Pipe, vine & intro animations | 5,882 | 36 | 0.6% | 1,989 | 1,989 | 34.4% | 3,857 | 0 |
+| Post-flagpole & victory | 20,782 | 1,574 | 7.6% | 7,275 | 5,397 | 33.5% | 11,933 | 0 |
+| Title, death & game over | 20 | 0 | 0.0% | 2 | 2 | 10.0% | 18 | 0 |
+| Other | 49 | 0 | 0.0% | 0 | 0 | 0.0% | 48 | 0 |
+| **Total (`44,341` stepped + `1` zero)** | **44,342** | **8,795** | **19.8%** | **14,047** | **12,169** | **47.3%** | **21,287** | **212** |
+
+**`psi_1` blockers by obstacle category (`21,499` give-ups + unsafes — obstacle shift vs. `psi_0`):**
+
+| Rank | Obstacle category | Count | Share of `psi_1` blockers | Share in `psi_0` |
+|---:|---|---:|---:|---:|
+| **1** | `GIVEUP` (`total_instr_limit`) — clear, scroll, carry & engine loops | **10,406** | **48.4%** | 15.0% |
+| **2** | `GIVEUP` (`write_limit`) — pure-RAM stores (tile buffer `3,091`, sprite shadow `1,014`, display/attr buffer `646`, other `4`) | **4,755** | **22.1%** | 11.3% |
+| **3** | `GIVEUP` (`path_limit`) — display-buffer PPU streaming loop | **3,041** | **14.1%** | 71.3% |
+| **4** | `GIVEUP` (`path_limit`) — audio-channel & NMI epilogue loops (`1,539` + `225`) | **1,764** | **8.2%** | 0.9% |
+| **5** | `GIVEUP` (`jump_limit`) — indirect jump-table dispatch | **1,321** | **6.1%** | 1.1% |
+| **6** | `UNSAFE` (`pc_out_of_rom`) — unsplit sub-area ROM pointers | **212** | **1.0%** | 0.7% |
+
+Two structural lessons emerge at 2,863 steps: (1) tighter timer/grid hulls already lift active
+play from **0.0%** (`psi_0`) to **31.6% raw / 49.5% closed+widenable** (`psi_1`) and loading
+screens to **96.1% closed+widenable**; and (2) **loop widening** (`total_instr_limit` +
+streaming/audio `path_limit` = **70.7%**) plus **bounded pure-RAM weak updates** (**22.1%**)
+together cover **92.8%** of all `psi_1` blockers.
