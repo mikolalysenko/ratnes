@@ -100,7 +100,7 @@ exactly the histories that one choice per latch or read reaches is proved
 (`crates/exact`, [docs/semantics-search.md](semantics-search.md)), under stated wiring
 hypotheses.
 
-R1 is being proved in `crates/lift` by induction over CPU cycles from one record of seventeen
+R1 is proved in `crates/lift` by induction over CPU cycles from one record of seventeen
 named hypotheses, each about one component in that component's own terms. Until every field
 is discharged from the proved contracts of `crates/cpu`, `crates/ppu` and `crates/nes`, R1 is
 a conditional theorem and is to be cited as one.
@@ -228,7 +228,7 @@ be a real way to corrupt memory from the theorem's starting conditions; both are
 | Statement and defaults | This page; awaiting confirmation of the defaults |
 | Upper bound | 17,826 frames, by replaying the published run |
 | Component contracts for R1 | On `main`, proved: the CPU's instruction theorem over a bus with side effects; what changes RAM and what the CPU reads, on `Nes::cycle`; when the PPU's flag and NMI output change |
-| R1 | Restated after review (above); its composition from seventeen component hypotheses is being proved; conditional until they are discharged |
+| R1 | Restated after review (above). The composition is proved by induction over CPU cycles from seventeen component hypotheses, including a frame that ends inside an instruction and the delayed controller strobe; a further theorem carries the bound to a console whose frame counter wraps at 2^64, under one more per-cycle contract on the executable (its core and output follow the model, its counter is the model's modulo 2^64). Checked on the hosted job, on a branch, not yet on `main`. No instance of the seventeen hypotheses or of that contract for the executable console exists yet, so R1 is conditional |
 | L in Rattle | Specified, with its basic lemmas proved; interpreter, abstract step and checker in progress |
 | Exact lifted interpreter | Matches the console's RAM on every step of twenty runs (1,030,359 steps) |
 | Abstract interpreter | Certificates for the title screen from power-on and for the last room, checked by an independent C checker; no whole-game invariant yet (above) |
