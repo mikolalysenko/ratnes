@@ -283,6 +283,24 @@ class PalDendyBorderTests(unittest.TestCase):
         self.assertEqual(out[0], "00F", "PAL (0, 1) must still be black border")
         self.assertEqual(parse_state(out[1])["s0"], "1", "PAL sprite 0 hit must fire inside border")
 
+    def test_pal_prerender_dot0_does_not_copy_oam_row0(self):
+        # 2C07 (PAL) does not suffer the 2C02 OAMADDR >= 8 row-0 copy bug.
+        # https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+        out = run_ppucheck(
+            "pal",
+            "warmup 0",
+            "w 3 0x00",
+            "w 4 0xAA",
+            "w 3 0x10",
+            "w 4 0x42",
+            "w 1 0x10",
+            f"t {311 * 341 - 1}",   # just before PAL pre-render dot 0
+            "w 3 0x10",
+            "t 2",
+            "oam 0",
+        )
+        self.assertEqual(out, ["AA"])
+
 
 if __name__ == "__main__":
     unittest.main()
