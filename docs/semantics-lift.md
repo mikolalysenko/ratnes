@@ -700,7 +700,7 @@ Measurements below compare round 4 against the round 5 **proof-checked**
 4. **Earlier `from-start` run** (`main` `6354c58d`, hosted run `50652512381`, same flags, goals, and program checks): `accepted 155 clock=from-start` (`577 s`, peak `782 MiB` on the shared builder).
 5. **Earlier `from-start` bracket `[157, 17826]`** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): raw `671,056,904` B (`166,994` members; `417.1 s`, `900,884 KiB`; Start `40`, last `17,865`, `532,056,102` cycles; both decoders agree); packed `--blocks`: `339.2 s`, `286,356 KiB`.
 6. **Latest `from-start` lower bound: `158` frames (packed form)** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): `liftcheck --blocks` (every `--expect-*` check, `wait_for_start`, `require_dmc_silent`, same goals and PRG identity) **accepted `158`** via the proved packed reader on `main` (`1,446.8 s`, `439,700 KiB` peak).
-   Packed certificate: `56,548,192` B (`15,414,188` meta + `41,134,004` blocks), reconstructing the raw certificate exactly (`917,268,116` B, SHA-256 `7f79cd10…`; gap `17,668` to `17,826`; raw bracket pending).
+   Packed certificate: `56,548,192` B (`15,414,188` meta + `41,134,004` blocks), reconstructing the raw certificate exactly (`917,268,116` B, SHA-256 `7f79cd10…`; gap `17,668` to `17,826`). Using the same binary on that reconstructed raw certificate, the **raw `[158, 17826]` bracket was accepted** on the first-Start-inclusive clock (`wait_for_start`, `require_dmc_silent`; `1,705.8 s`, `1,280,148 KiB` peak; witness `17,866` frames: Start `40`, last `17,865`, billed `17,826`, `532,056,102` CPU cycles; both controller decoders agree on all `17,867` pairs).
 
 ### What limits it
 
@@ -819,3 +819,255 @@ and the actual program to the checked claim. It says nothing about
 equivalence to a separate original file. Unused or overlapping input
 records need not be preserved. The number of proof obligations and the
 cost of checking abstract steps may stay large even when the files shrink.
+
+### RLFT v2 binary format (beside RLFT v1)
+
+RLFT v2 keeps the exact RLFT v1 header, `GoalRec[]`, `MemberRec[]`, `RamRec[]`,
+`InputNodeRec[]`, and `TargetRec[]` layouts unchanged — changing only `version`
+from `1` to `2` at offset `4` — and appends one 16-byte `PotRec` per member:
+
+```text
+Offset 0 .. 64 + 4*G + 56*M + 4*R + 16*I + 4*E : identical to RLFT v1 (version = 2)
+Trailing M * 16 bytes                          : PotRec[member_count]
+```
+
+Each `PotRec` (16 bytes, little-endian) attaches an optional affine potential over
+one 8-bit or 16-bit internal RAM word `w(ram)` to member `i`:
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 1 | `u8` | `pot_dir` | `0 = POT_CONST`, `1 = POT_UP`, `2 = POT_DOWN` (`> 2` rejected). |
+| 1 | 1 | `u8` | `reserved` | Must be `0`. |
+| 2 | 2 | `u16` | `pot_div` | Positive divisor `≥ 1` when `pot_dir != 0`; `0` for `POT_CONST`. |
+| 4 | 2 | `u16` | `w_lo` | Low-byte RAM offset `< 2048` (`0` for `POT_CONST`). |
+| 6 | 2 | `u16` | `w_hi` | High-byte RAM offset `< 2048` with `w_hi != w_lo`, or `0xFFFF` for an 8-bit word (`0` for `POT_CONST`). |
+| 8 | 2 | `u16` | `w_min` | Inclusive lower bound on `w(ram)` for membership (`0` for `POT_CONST`). |
+| 10 | 2 | `u16` | `w_max` | Inclusive upper bound on `w(ram)` (`w_min ≤ w_max ≤ 255` for 8-bit, `≤ 65535` for 16-bit; `0` for `POT_CONST`). |
+| 12 | 4 | `u32` | `pot_limit` | Threshold constant (`0` for `POT_CONST`). |
+
+The concrete potential of member `(m, p)` on concrete `ram` is:
+
+- `POT_CONST`: `m.h`
+- `POT_UP`: `m.h + floor(max(0, pot_limit - w(ram)) / pot_div)`
+- `POT_DOWN`: `m.h + floor(max(0, w(ram) - pot_limit) / pot_div)`
+
+where membership also requires `w_min ≤ w(ram) ≤ w_max` whenever `pot_dir != 0`,
+`KIND_ZERO` and `all_states_member` must use `POT_CONST`, `KIND_SPLIT` children
+must share their parent's exact `PotRec`, and `init_member` must admit `w = 0`
+with `bound_t ≤ pot_eval(m.h, p, 0)`.
+
+### Watched-word symbolic overlay (`WordTrack`) and Theorem R3 v2
+
+Because `WordTrack` sits beside `AbsState` as an orthogonal symbolic overlay
+(`ExecNodeV2 { exec: ExecNode, wt: WordTrack }`), RLFT v1 and all existing
+`Abs*` / `CertCheckProofs` proofs remain completely untouched. While stepping a
+member with `pot_dir != 0`, `WordTrack` tracks:
+
+- `[w0_min, w0_max]`: entry interval of `w0 = w(ram_entry)`, narrowed along
+  `CMP`/`BCC`/`BCS`/`BEQ`/`BNE` branches (and 8-bit `LDA`/`INC`/`DEC` zero
+  flags);
+- `delta_bias` (biased by `65536` so all arithmetic is non-negative `ℕ`): exact
+  displacement `w(ram_cur) = w0 + delta_bias - 65536` when `w_state == WS_SYNC`;
+- half-updated states (`WS_LO_ADD`, `WS_LO_ADD_CY`, `WS_LO_SUB`, `WS_LO_SUB_BOR`)
+  and register/flag tags (`a_tag`, `c_tag`) bridging 16-bit multi-instruction
+  updates (`CLC; LDA lo; ADC k; STA lo` followed by either `BCC +2; INC hi` or
+  `LDA hi; ADC #$00; STA hi`, and the symmetric `SEC`/`SBC`/`BCS`/`DEC` forms)
+  plus 8-bit `INC`/`DEC`/`ADC`/`SBC`;
+- sound fallback to `WS_LOST` on any unmodeled write to `w_lo`/`w_hi` or
+  possible unsigned underflow/overflow at `0` or `255`/`65535`.
+
+At a member's stopping boundary, `check_target_slice_v2_cost` greedily covers
+`[w0_min, w0_max]` by a union of sub-intervals `[cur, seg_hi]` matched against
+candidate targets in `TargetRec[]`, proving each sub-interval either via exact
+relational arithmetic (`pot_up_relational` / `pot_down_relational` for
+same-word, same-direction, same-divisor transitions, where `w0` cancels) or via
+endpoint worst-case `pot_max_on_range(src) ≤ pot_min_on_range(tgt) + cost_v`
+(for cross-word or constant-potential transitions).
+
+`verify_certificate_v2_claim` in [`crates/lift/src/cert_v2.rt`](../crates/lift/src/cert_v2.rt)
+carries the exact same contract as `verify_certificate_claim` (binding
+`bound_t`, `flags`, `wait_for_start`, `require_dmc_silent`, `prg_len`, and
+`goals` to `cert_bytes_*`, and concluding `GameBoundSafe` and conditional
+`DmcSilentBound` via `r3_v2_implies_game_bound_safe` in
+[`crates/lift/proofs/CertV2Thm.antt`](../crates/lift/proofs/CertV2Thm.antt)),
+and dispatches version `1` directly to `verify_certificate_claim`.
+
+### Toy scaling comparison: RLFT v1 vs RLFT v2 (`tests/test_liftcheck_pot.py`)
+
+Measured on the synthetic NROM acceleration toy (`v = 4`, acceleration `±1`/frame,
+16-bit position `$00:$01`, speed `$02`, goal `$03 = 1` once `pos ≥ P`):
+
+| `P` | Clock convention | Exact min `T` | RLFT v1 members / bytes | RLFT v1 check time | RLFT v2 members / bytes | RLFT v2 accepted `T` |
+|---:|---|---:|---|---:|---|---:|
+| `40` | `from-power-on` (0-based ticks, `flags=0x0000`) | `12` | `167` / `15,364 B` | `0.492 s` | `8` / `840 B` | `12` (`13` rejected) |
+| `160` | `from-power-on` (0-based ticks, `flags=0x0000`) | `42` | `767` / `70,564 B` | `2.376 s` | `8` / `840 B` | `42` |
+| `400` | `from-power-on` (0-based ticks, `flags=0x0000`) | `102` | `1,967` / `180,964 B` | `5.790 s` | `8` / `840 B` | `102` (`103` rejected) |
+| `1,600` | `from-power-on` (0-based ticks, `flags=0x0000`) | `402` | `7,967` / `732,964 B` | `23.602 s` | `8` / `840 B` | `402` |
+| `4,000` | `from-power-on` (0-based ticks, `flags=0x0000`) | `1,002` | `19,967` / `1,836,964 B` | `> 60 s` (timeout) | `8` / `840 B` | `1,002` |
+| `40,000` | `from-power-on` (0-based ticks, `flags=0x0000`) | `10,002` | `199,967` / `~17.5 MiB` (extrap.) | `~590 s` (extrap.) | `8` / `840 B` | `10,002` |
+| `40` / `4,000` / `40,000` | `from-start` (1-based theorem clock, `flags=0x0003`, Start-gated title screen) | `13` / `1,003` / `10,003` | `O(P)` | `O(P)` | `10` / `1,156 B` (constant) | `13` / `1,003` / `10,003` (`T+1` rejected) |
+
+The RLFT v2 suite (`tests/test_liftcheck_pot.py`) also verifies the alternative
+`LDA $01; ADC #$00; STA $01` 16-bit carry idiom, an 8-bit `POT_DOWN` countdown
+(`DEC`/`BNE`, `N = 10` and `N = 200` at constant size), a 16-bit `POT_DOWN`
+countdown (`SBC #$04` / `SBC #$00`, `N = 40` and `N = 40,000` at constant size),
+and 9 adversarial mutations (all rejected).
+
+### What RLFT v2 can and cannot express
+
+**What it can express:**
+- **Distance/progress lower bounds at `O(1)` size** (`POT_UP`: `h + floor((L - w) / v)`)
+  for any 8-bit or 16-bit unsigned RAM coordinate updated by exact per-member
+  step constants (`ADC`/`INC`, both `BCC +2; INC hi` and `LDA hi; ADC #$00; STA hi`),
+  including exact acceleration/deceleration transients by splitting on the
+  small discrete velocity state while leaving the 16-bit position symbolic.
+- **Countdown/timer lower bounds at `O(1)` size** (`POT_DOWN`: `h + floor((w - L) / v)`)
+  for 8-bit or 16-bit timers decremented by `DEC`/`SBC`.
+- **Piecewise potentials and phase handoffs:** interval-union target coverage
+  (`check_target_slice_v2_cost`) lets a single symbolic member split across
+  multiple target ranges (for example, `pos < P` looping back to the affine
+  member while `pos ≥ P` exits to `AllStates`, or handing off from one room/timer
+  word to another at a boundary via the constant/endpoint fallback).
+- **Exact branch pruning on the watched word:** `CMP #c` + `BCC`/`BCS`/`BEQ`/`BNE`
+  and 8-bit zero checks prune unreachable goal branches without enumerating the
+  word's values.
+
+**What it cannot express (and why):**
+- **Multi-word coupled potentials (`c₁·w₁ + c₂·w₂`):** each member watches at
+  most one 8-bit or 16-bit RAM word (`w_lo`, `w_hi`). A bound that depends
+  jointly on two symbolic counters simultaneously (for example, horizontal
+  position plus an unsplit multi-frame sub-pixel/timer accumulator, or two
+  independent objects) must either split one counter in RAM or hand off
+  sequentially between members.
+- **Unknown symbolic step sizes without splitting:** `WordTrack` requires the
+  per-frame increment `k` in `ADC k` / `SBC k` to be an exact byte on each
+  execution path (`wt_read_exact`). If speed or stride is unknown, the
+  certificate must split on speed (as in the toy's 5 speed members `0..4`);
+  it does not track symbolic interval displacements `w1 ∈ [w0 + k_min, w0 + k_max]`.
+- **Non-byte-aligned or signed/wrapping words:** `w(ram)` is an unsigned 8-bit
+  or 16-bit value (`w_lo + 256 * w_hi`) that must not wrap across `0` or
+  `65535` (possible wrap drops `WordTrack` to `WS_LOST`). Signed deltas,
+  sub-pixel 24-bit fixed-point words, or bitfield-packed coordinates are not
+  tracked directly.
+- **Indirect/indexed writes or arithmetic through `X`/`Y`/memory transfers:**
+  `WordTrack` follows direct zero-page/absolute loads/stores/RMWs on `w_lo`,
+  `w_hi` through `A` (`LDA`/`ADC`/`SBC`/`CMP`/`STA`/`INC`/`DEC`). Updating
+  the watched word via `LDX`/`INX`/`STX`, `STA ($zz),Y`, shifts (`ASL`/`LSR`),
+  or bit masks (`AND`/`ORA`) drops tracking to `WS_LOST` (sound, never unsound).
+- **General relational or modular invariants across bytes:** invariants like
+  `frame_counter ≡ phase (mod 4)` or `x + y = const` are outside `WordTrack`.
+
+### Step-level capabilities for streaming loops and multi-page RAM stores (`tests/test_liftcheck_steps.py`)
+
+Two high-leverage patterns from abstract-step profiling are also pinned in
+[`tests/test_liftcheck_steps.py`](../tests/test_liftcheck_steps.py):
+
+1. **Indirect-Y pure-RAM range stores (`abs_step_izy_ram_range`, proved in
+   `crates/lift/src/{abs_bus,abs_step}.rt` and
+   `crates/lift/proofs/AbsStepProofs.antt`):** `write_ram_range` and
+   `abs_apply_mem_range` now accept ranges up to `count ≤ 2048` bytes inside
+   `$0000..$1FFF`, and `abs_step_izy_ram_range` handles `STA ($zz),Y` and
+   indirect-Y read-modify-write instructions even when the zero-page pointer's
+   low and/or high bytes are non-exact, whenever `hi_max < 0x1F` (proving both
+   the unfixed dummy read and effective target lie in pure internal RAM) and
+   `addr_hi - addr_lo + 1 ≤ 2048`. Multi-page tile-buffer writes (e.g., `$0400..$07FF`
+   or `$0500..$06FE`) and indexed sprite-shadow writes (`STA $0200,Y` across all
+   256 bytes of `$0200..$02FF`, already handled by `abs_apply_ram_masked`) both
+   close in `≤ 40` worklist nodes per interrupt while leaving zero-page, stack,
+   and untouched RAM pages intact; pointers that can mirror into zero page or
+   reach I/O (`hi_max ≥ 0x1F`) are soundly widened or refused.
+2. **Counted write-only PPU streaming loops (`LDX $02; BEQ done; loop: LDA ($00),Y; STA $2007; INY; DEX; BNE loop`):**
+   - When the index register `Y` is unknown at loop entry (with NMI disabled
+     around the loop so `min_until_tick` widening cannot fire a nested NMI),
+     `LDA ($00),Y` uses `abs_apply_ram_masked` on `$0300..$03FF`, `STA $2007`
+     leaves RAM untouched, and the loop closes on its first back-edge in
+     `≤ 256` worklist nodes per interrupt (compatible with both RLFT v1 and
+     RLFT v2 `POT_UP`).
+   - When `Y` starts at exact `0` (`LDY #$00`) without a cutpoint at `loop:`,
+     a single `KIND_UNTIL_NMI` member still closes cleanly without hitting any
+     step failure, but unrolls `Y = 0..255` once before wraparound hits
+     `find_loop_partner`. Avoiding that 256× unroll without losing the
+     `BEQ done` exit (and avoiding `min_until_tick` widening to `0` on bounded
+     8-bit `DEX; BNE` loops whose worst-case trip count is `< 20,000` cycles)
+     is a natural future extension (for example, a cutpoint kind that stops on
+     either `pc == stop_pc` or `EvNmi`, or sound back-edge register widening).
+
+### Two-worker checking
+
+The lower-only command accepts `--jobs 2` on either v1 layout.
+Affine v2 files use the serial checker with both settings. Omitting
+the option or supplying `--jobs 1` uses the existing serial checker.
+
+```sh
+liftcheck ROM CERT.rlft --jobs 2 --expect-bound T
+liftcheck ROM META.rlft --blocks PAGES.rblk --jobs 2 --expect-bound T
+```
+
+[The host](../tools/liftcheck/src/parallel.rt) parses once through the
+[batch interface](../crates/lift/src/batch.rt). Structural checks and
+both distinguished members precede the launch. Each worker has its own
+worklist and borrows the same immutable program, certificate and RAM
+storage. One checks even indices and the other checks odd indices. The
+conclusion requires both checks, including the worker with an empty set
+if the file has just one member. Two independent errors can be reported
+in a different order from a serial run.
+
+[The partition proof](../crates/lift/proofs/BatchFacts.antt) converts
+both successes to the original pointwise `MemberOk` requirement and
+back. The only thread operation is the host's fork and join. It returns
+the postconditions of both closures. The bound uses the same R3 theorem.
+The time saved depends on load balance, available processors and the
+fraction of the run spent on member work. The second worklist needs more
+memory and thread creation can fail on a constrained host.
+
+### Splitting an unknown carry
+
+An optional RLFT v1 hint keeps two possible values of the CPU carry
+separate through one instruction. For example, if the accumulator
+contains 255, adding zero can yield 255 or 0 depending on carry.
+Joining those results into a bit mask admits every byte. A split can
+prove that a following store never writes 1.
+
+`--carry-at auto` requests splits before ADC and SBC in PRG.
+`--carry-at 8006,803a` selects individual PCs written in hexadecimal.
+The hint works with the raw and packed lower-only commands and one or
+two workers. Without it the normal transfer runs. A split uses fuel
+and may increase time or exhaust the worklist. An address can change
+where the checker keeps precision. It cannot eliminate a possible
+outcome.
+
+For each selected instruction whose carry is unknown,
+[the dispatcher](../crates/lift/src/carry.rt) invokes the same
+instruction step twice. [The proof](../crates/lift/proofs/CarryFacts.antt)
+chooses the matching refined state by inspecting the actual flag.
+Both calls must succeed and all newly appended outputs must have valid
+input routing. Tick, interrupt and NMI transitions still use the original
+state. In particular an interrupt can save the unsplit flags to RAM.
+
+### Updating a single successor in place
+
+A v1 execution node holds 2,048 RAM values and 2,048 masks. Copying
+both arrays between intermediate states is costly even when an
+instruction reads only program bytes. The
+[short path](../crates/lift/src/fast.rt) computes a small change to
+the registers, delay and cost, then applies it in place. RAM and
+input routing remain in the node. If strobe is not known low,
+the checker forgets both shift registers just as the bus model does.
+
+The cases cover implied, accumulator and immediate operations in
+PRG, direct jumps back to PRG and relative branches with a known
+direction. A taken branch that crosses a page uses the general
+bus to include the extra access. The fast step requires no pending
+NMI, IRQ masked and DMC
+inactive. A tick must either be impossible at that point or keep the
+state and cost within the current node's bounds.
+The result must have a single set of abstract registers with a known
+PC in PRG. An uncertain case, carry hint with unknown carry, occupied
+destination bucket, stop PC or exhausted run budget goes through the
+general transfer. The checker still tests the goal at every step.
+
+[FastFacts](../crates/lift/proofs/FastFacts.antt) uses the existing
+bus and register proofs to justify the change against every concrete
+step of L, including the event and cost. The straight run still has
+to establish the same closure theorem at its end. The certificate
+format and the v2 step are unchanged.

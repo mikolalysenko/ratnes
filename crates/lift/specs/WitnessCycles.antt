@@ -1,0 +1,157 @@
+-- RNM decoding, event precedence and frame-end accounting. A movie
+-- without frame records holds input until the next event even across
+-- a boundary. In a mixed movie each frame starts with its own pads.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.specs.Machine use input_start_held
+from Rattle.lift.specs.R1 use LegalInput, Meter, changed, charge
+from Rattle.lift.specs.Witness use
+    After, Booted, Fits, Justified, Strict, hit
+from Rattle.lift.types use
+    witness-Boot as Boot, witness-Bracket as Bracket, witness-Receipt as Receipt,
+    witness-Target as Target, witness_cycles-Clock as Clock, witness_cycles-Cursor as Cursor
+from Rattle.movie.specs.Input use empty_frame
+from Rattle.movie.specs.Rnm use decode_movie
+from Rattle.movie.types use CycleEvent, ExpansionDevice, Frame, Movie, PortDevice, PowerOnPalette, RamInit, Region
+from Rattle.nes.specs.NesCycle use nes_cycle_post
+from Rattle.nes.specs.Watch use Checked
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use
+    Bool, List, [], ◌∷◌, None, Some, cond, eqb, false, length, ltb, not, true, ⊤,
+    ◌&&◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?, get_or
+
+abbrev pub Frames : List Frame → ℕ → Type 0
+Frames fs n = (j : ℕ) (f : Frame) → j < n → get_elem? fs j ≡ Some f →
+    (f.reset ≡ false) × (f.power ≡ false) × (f.extra_commands ≡ 0)
+
+abbrev pub Events : List CycleEvent → ℕ → Type 0
+Events es n = (j : ℕ) (e : CycleEvent) → j < n → get_elem? es j ≡ Some e →
+    (e.reset ≡ false) × (e.power ≡ false)
+
+abbrev pub Standard : PortDevice → Type 0
+Standard p = (p ≡ PortDevice.Gamepad) ⊎ (p ≡ PortDevice.None)
+
+abbrev pub Header : Movie → Type 0
+Header m =
+    let h = m.header in
+    (h.region ≡ Region.Ntsc) × (h.power_on.ram ≡ RamInit.Fill 0)
+    × (h.power_on.palette ≡ PowerOnPalette.Zero)
+    × (h.expansion ≡ ExpansionDevice.None)
+    × (h.fourscore ≡ false) × (h.microphone ≡ false) × (h.fds ≡ false)
+    × (h.savestate ≡ None) × (length m.raw_ports ≡ 0)
+    × ((a : PortDevice) × (b : PortDevice) × (get_elem? h.ports 0 ≡ Some a) × (get_elem? h.ports 1 ≡ Some b)
+        × Standard a × Standard b)
+
+abbrev pub Decoded : List ℕ → Movie → Type 0
+Decoded raw m = (decode_movie raw ≡ Some m) × Header m ×
+    Frames m.frames (length m.frames) × Events m.events (length m.events)
+
+abbrev pub boot : Movie → Boot
+boot m =
+    let p = m.header.power_on in
+    record { alignment = p.alignment; ane = p.ane_magic; lxa = p.lxa_magic;
+             reload = p.unexpected_dmc_reload }
+
+-- All events between first inclusive and last exclusive are due.
+-- The first remaining event (if any) cannot be due. This determines
+-- the last visible change even for many events at the same time.
+abbrev pub Due : List CycleEvent → ℕ → ℕ → ℕ → Type 0
+Due es first t last =
+    (j : ℕ) (e : CycleEvent) → first ≤ j → j < last → get_elem? es j ≡ Some e → e.cycle ≡ t
+
+abbrev pub Group : List CycleEvent → ℕ → ℕ → ℕ → Type 0
+Group es first t last =
+    (first ≤ last) × (last ≤ length es) × Due es first t last ×
+    ((e : CycleEvent) → get_elem? es last ≡ Some e → ¬ (e.cycle ≡ t))
+
+abbrev pub live : Movie → Cursor → Clock → Bool
+live m c t = cond (eqb (length m.frames) 0)
+    (ltb c.event (length m.events)) (ltb t.frames (length m.frames))
+
+abbrev pub Legal : Input → Type 0
+Legal = LegalInput
+
+abbrev pub neutral : Input
+neutral = record { pads = [ 0, 0 ]; reset = false }
+
+abbrev pub empty : CycleEvent
+empty = record { cycle = 0; pads = neutral.pads; reset = false; power = false }
+
+abbrev pub chosen : Movie → Cursor → Clock → ℕ → Input
+chosen m c t last =
+    let pads = cond (ltb c.event last) (get_or m.events (last - 1) empty).pads
+        (cond (c.boundary && not (eqb (length m.frames) 0))
+            (get_or m.frames t.frames empty_frame).pads c.input.pads) in
+    record { pads = pads; reset = false }
+
+abbrev pub Supply : Movie → Cursor → Clock → ℕ → Input → Type 0
+Supply m c t j i =
+    (live m c t ≡ true) × Group m.events c.event t.elapsed j
+    × (i ≡ chosen m c t j) × Legal i
+
+abbrev pub Order : Clock → Type 0
+Order t = (t.billed ≤ t.frames) × (t.frames ≤ t.elapsed)
+
+abbrev pub meter : Clock → Meter
+meter t = record { ticks = t.frames; billed = t.billed; started = t.begun }
+
+abbrev pub advance : Clock → Input → Bool → Clock
+advance t i tick =
+    let v = charge (meter t) (input_start_held i) tick in
+    record { frames = v.ticks; billed = v.billed; begun = v.started; elapsed = t.elapsed + 1 }
+
+abbrev pub stamp : Clock → Receipt
+stamp t = record { frames = t.frames; billed = t.billed; cycles = t.elapsed }
+
+abbrev pub resume : Nes → Bool → Nes
+resume n tick = cond tick (After n) n
+
+abbrev pub move : ℕ → Input → Bool → Cursor
+move j i tick = record { event = j; input = i; boundary = tick }
+
+abbrev pub origin : Cursor
+origin = move 0 neutral true
+
+abbrev pub zero : Clock
+zero = record { frames = 0; billed = 0; begun = false; elapsed = 0 }
+
+-- Observe only completed frames. A transient mid-frame hit must
+-- not succeed. Include a press on the very cycle that ends a frame.
+abbrev pub Guard : Type 1
+Guard = Nes → Output → Input → Nes → Type 0
+
+pub data Steps (observe : Guard) (m : Movie) (g : Target) (r : Receipt) : Cursor → Clock → Nes → Type 0 where
+    finish : {a z : Nes} {c : Cursor} {t : Clock} {j : ℕ} {i : Input} (x y : Output) →
+        Supply m c t j i → nes_cycle_post a z x y i → observe a x i z →
+        changed a z ≡ true → hit g z.ram ≡ true →
+        stamp (advance t i true) ≡ r → Steps observe m g r c t a
+    more : {a z : Nes} {c : Cursor} {t : Clock} {j : ℕ} {i : Input} (x y : Output) →
+        Supply m c t j i → nes_cycle_post a z x y i → observe a x i z →
+        (changed a z && hit g z.ram) ≡ false →
+        Steps observe m g r (move j i (changed a z)) (advance t i (changed a z))
+            (resume z (changed a z)) → Steps observe m g r c t a
+
+abbrev pub Win : Movie → Target → Receipt → Cursor → Clock → Nes → Type 0
+Win = Steps Checked
+
+abbrev pub Replay : Movie → Target → Receipt → Cursor → Clock → Nes → Type 0
+Replay = Steps (λ _ _ _ _. ⊤)
+
+abbrev pub Prefix : Movie → Target → Nes → Cursor → Clock → Nes → Type 0
+Prefix m g a c t n =
+    (r : Receipt) → Win m g r c t n → Win m g r origin zero a
+
+abbrev pub Played : Movie → Target → Nes → Receipt → Type 0
+Played m g a r =
+    (0 < r.frames) × (r.billed ≤ r.frames) × (r.frames ≤ r.cycles) × Win m g r origin zero a
+
+abbrev pub Verified : List ℕ → List ℕ → Target → Boot → Receipt → Type 0
+Verified image raw g b r =
+    Fits g × ((m : Movie) × Decoded raw m × (b ≡ boot m)
+        × (a : Nes) × Booted image b a × Played m g a r)
+
+abbrev pub Paired : List ℕ → List ℕ → List ℕ → Target → Boot → Bracket → Type 0
+Paired image blob raw g b r =
+    Fits g × ((m : Movie) × Decoded raw m × (b ≡ boot m)
+        × (a : Nes) × Booted image b a × Strict a.cart.rom × (r.prg ≡ a.cart.rom.prg)
+        × Justified r.prg blob g r.lower × Played m g a r.upper)
