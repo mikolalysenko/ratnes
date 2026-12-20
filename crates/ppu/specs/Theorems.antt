@@ -3,10 +3,10 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌
 from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
-from Rattle.ppu.specs.Ppu use keeps_board, ppu_nmi, ppu_reset, ppu_tick, ppu_tick_step
+from Rattle.ppu.specs.Ppu use keeps_board, ppu_nmi, ppu_power_on_flags, ppu_reset, ppu_reset_for, ppu_tick, ppu_tick_step
 from Rattle.ppu.specs.Registers use reg_read, reg_read_status, reg_write
 from Rattle.ppu.specs.Timing use dots_to_vblank, frame_dots, lines_for, next_pos, region_timing, vblank_start_line
-from Rattle.ppu.types use Ppu, Video
+from Rattle.ppu.types use FrontLoader, Ignored, Ppu, Video
 from RattleGenerated.Prelude use Bool, bit_and, cond, eqb, false, not, true, ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
 
 -- Iterates `next_pos` for `n` dots starting at `(line, dot, odd)`.
@@ -27,7 +27,8 @@ apply_op_ppu ppu (OpTick c vid) = (ppu_tick ppu c vid).0
 apply_op_ppu ppu (OpRead reg c) = (reg_read ppu reg c).0
 apply_op_ppu ppu (OpWrite reg byte c) = (reg_write ppu reg byte c).0
 
--- 1. NTSC frame length is 89,342 dots when the odd-frame skip does not apply
+-- 1. NTSC frame length under `step_pos` (no mid-frame `$2001` writes or resets)
+--    is 89,342 dots when the odd-frame skip does not apply
 --    (e.g. `odd = false`, or `skip_latched = false`).
 abbrev pub NtscFrameNormal : Type 0
 NtscFrameNormal =
@@ -35,7 +36,8 @@ NtscFrameNormal =
   ((odd ≡ false) ⊎ (skip_latched ≡ false)) →
   step_pos 89342 Ntsc 0 0 odd skip_latched ≡ (0, 0, not odd)
 
--- 2. NTSC frame length is 89,341 dots when the odd-frame skip applies
+-- 2. NTSC frame length under `step_pos` (no mid-frame `$2001` writes or resets)
+--    is 89,341 dots when the odd-frame skip applies
 --    (`odd = true` and `skip_latched = true`, i.e. PPUMASK bits 3-4 were
 --    non-zero at dot 338 of pre-render line 261).
 abbrev pub NtscFrameSkip : Type 0
@@ -54,7 +56,8 @@ DendyFrameLength =
   step_pos 106392 Dendy 0 0 odd skip_latched ≡ (0, 0, not odd)
 
 -- 4. Vertical blank flag (`vblank`) transitions from `false` to `true` during
---    `ppu_tick` ONLY at `(vblank_start_line ppu.region, 1)`.
+--    `ppu_tick` (for valid positions; excludes `power_on`) ONLY at
+--    `(vblank_start_line ppu.region, 1)`.
 abbrev pub VblankSetOnlyAt241_1 : Type 0
 VblankSetOnlyAt241_1 =
   (ppu : Ppu) (c : Cart) (vid : Video) →
@@ -77,7 +80,8 @@ VblankSuppressedAt241_1 =
     × ((ppu_tick ppu c vid).0.vblanks ≡ (ppu.vblanks + 1) % 18446744073709551616)
 
 -- 6. NMI is asserted only when `vblank = true`, `ctrl & $80 != 0`, and
---    `suppress_nmi = false`.
+--    the model-internal `suppress_nmi` latch is `false` (on real 2C02 hardware
+--    `suppress_nmi = true -> vblank = false` holds for reachable states).
 abbrev pub NmiCondition : Type 0
 NmiCondition =
   (ppu : Ppu) →
@@ -91,7 +95,8 @@ ReadStatusClears =
   ((reg_read_status ppu).0.vblank ≡ false) × ((reg_read_status ppu).0.w ≡ false)
 
 -- 8. No register read or write sets `vblank`. Combined with `VblankSetOnlyAt241_1`,
---    the only PPU operation after which `vblank` rises is a tick at `(241, 1)`.
+--    the only `PpuOp` (excludes `power_on`) after which `vblank` rises on a valid
+--    position is a tick at `(vblank_start_line, 1)`.
 abbrev pub RegReadKeepsVblankFalse : Type 0
 RegReadKeepsVblankFalse =
   (ppu : Ppu) (reg : ℕ) (c : Cart) →
@@ -116,7 +121,7 @@ VblankRiseOnlyAtTick241_1 =
 
 -- 9. NMI output rises only in two ways: a tick at `(vblank_start_line, 1)`, or
 --    a write to `$2000` (when not warming up) setting bit 7 while `vblank = true`
---    and `suppress_nmi = false`. Reads never raise `ppu_nmi`.
+--    and the model-internal `suppress_nmi` latch is `false`. Reads never raise `ppu_nmi`.
 abbrev pub RegReadKeepsNmiFalse : Type 0
 RegReadKeepsNmiFalse =
   (ppu : Ppu) (reg : ℕ) (c : Cart) →
@@ -165,8 +170,9 @@ TickPreRenderDot1ClearsNmi =
   ppu.dot ≡ 1 →
   ppu_nmi (ppu_tick ppu c vid).0 ≡ false
 
--- 11. Single-dot position step of `ppu_tick` equals `next_pos` for every value
---     of the non-position fields.
+-- 11. Single-dot position step of `ppu_tick` (without reset) equals `next_pos`
+--     for every value of the non-position fields. At `dot = 338`, `next_pos`
+--     does not inspect `skip_latched`.
 abbrev pub TickFollowsNextPos : Type 0
 TickFollowsNextPos =
   (ppu : Ppu) (c : Cart) (vid : Video) →
@@ -179,9 +185,10 @@ TickFollowsNextPos =
           (not (eqb (bit_and ppu.mask 24) 0))
           ppu.odd_skip_latched)
 
--- 12. One `(vblank_start_line r, 1)` per frame: from that dot, the next
---     occurrence is exactly 89,342 dots later on NTSC (89,341 when `odd = true`
---     and `skip_latched = true`), and 106,392 dots later on PAL and Dendy.
+-- 12. One `(vblank_start_line r, 1)` per frame under `step_pos` (no mid-frame
+--     `$2001` writes or resets): from that dot, the next occurrence is exactly
+--     89,342 dots later on NTSC (89,341 when `odd = true` and `skip_latched = true`),
+--     and 106,392 dots later on PAL and Dendy.
 abbrev pub NtscVblToVblNormal : Type 0
 NtscVblToVblNormal =
   let vbl = (region_timing Ntsc).vblank_start_line in
@@ -236,21 +243,23 @@ RegWriteKeepsBeam =
     × (p.dot ≡ ppu.dot) × (p.odd_frame ≡ ppu.odd_frame)
     × (p.odd_skip_latched ≡ ppu.odd_skip_latched)
 
--- 14. Exact bit-by-bit result of reading `$2002` (PPUSTATUS).
+-- 14. Exact bit-by-bit result of reading `$2002` (PPUSTATUS) at the PPU read
+--     instant (before the CPU's M2-fall sprite-flag refresh).
+--     Bit 7 is always `ppu.vblank` as it stood before the read (even on the
+--     suppression dot 1, where a pre-set flag reads 1 and still gets cleared).
 abbrev pub ReadStatusBits : Type 0
 ReadStatusBits =
   (ppu : Ppu) →
   let res = (reg_read_status ppu).1 in
-  let t = region_timing ppu.region in
-  let vbl_sup = t.vblank_suppress_enabled && eqb ppu.scanline t.vblank_start_line && eqb ppu.dot 1 in
-  let vbl_bit = cond vbl_sup false ppu.vblank in
-  (bit_and res 128 ≡ cond vbl_bit 128 0)
+  (bit_and res 128 ≡ cond ppu.vblank 128 0)
     × (bit_and res 64 ≡ cond ppu.sprite0_hit 64 0)
     × (bit_and res 32 ≡ cond ppu.sprite_overflow 32 0)
     × (bit_and res 31 ≡ bit_and ppu.io_latch 31)
 
 -- 15. `PpuTickKeepsBoard`: PPU ticks, reads, and writes never change the
---     cartridge's board variant; non-MMC3 boards (including NROM) are unchanged.
+--     cartridge's board variant among the 6 boards modeled in `crates/cart`
+--     (`Nrom`, `Mmc1`, `Uxrom`, `Cnrom`, `Axrom`, `Mmc3`); excludes external
+--     PPU-bus-snooping mappers such as MMC2/MMC4/MMC5.
 abbrev pub PpuTickKeepsBoard : Type 0
 PpuTickKeepsBoard =
   (ppu : Ppu) (c : Cart) (vid : Video) →
@@ -275,9 +284,11 @@ PpuTickStep =
   ppu.dot < 341 →
   ppu_tick_step ppu (ppu_tick ppu c vid).0
 
--- 17. `PpuNmiSemantics`: exact update of the NMI-determining fields (`vblank`,
---     `ctrl`, `suppress_nmi`, `suppress_vbl`) under `reset`, `read`, `write`,
---     and `tick`.
+-- 17. `PpuNmiSemantics`: exact update of the model's NMI-determining fields
+--     (`vblank`, `ctrl`, and internal `suppress_nmi`/`suppress_vbl`) under
+--     `ppu_reset` (legacy helper, not Famicom/NES-101), `reg_read` (with fixed
+--     alignment-0 dots 1..3 suppression window), `reg_write` (with `warming_up`
+--     ending at frame wrap, UNPINNED vs pre-render dot 1), and `ppu_tick`.
 abbrev pub PpuNmiSemantics : Type 0
 PpuNmiSemantics =
   ((ppu : Ppu) →
@@ -312,9 +323,12 @@ PpuNmiSemantics =
         × (p.suppress_nmi ≡ cond at_pre1 false ppu.suppress_nmi)
         × (p.suppress_vbl ≡ cond at_pre1 false (cond at_vbl1 false ppu.suppress_vbl)))
 
--- 18. Reset held across cycles preserves beam position, `vblanks`, and `vblank`,
---     clears `ctrl`/`suppress_nmi`/`suppress_vbl`/`odd_frame`/`odd_skip_latched`,
---     sets `warming_up = warmup_enabled`, and leaves `ppu_nmi = false`.
+-- 18. Legacy `ppu_reset` (retained unchanged for `Nes::cycle`'s progress
+--     contract; matches neither NES-001 nor Famicom/NES-101) preserves beam
+--     position, `vblanks`, and `vblank`, clears `ctrl`/`suppress_nmi`/
+--     `suppress_vbl`/`odd_frame`/`odd_skip_latched`, sets
+--     `warming_up = warmup_enabled`, and leaves `ppu_nmi = false`.
+--     See `ResetForWiring` below for hardware-accurate wiring variants.
 abbrev pub ResetKeepsBeamAndVblank : Type 0
 ResetKeepsBeamAndVblank =
   (ppu : Ppu) →
@@ -325,8 +339,9 @@ ResetKeepsBeamAndVblank =
     × (p.odd_frame ≡ false) × (p.odd_skip_latched ≡ false)
     × (p.warming_up ≡ ppu.warmup_enabled) × (ppu_nmi p ≡ false)
 
--- 19. During warm-up (`warming_up = true`), register writes cannot alter `ctrl`,
---     `vblank`, `suppress_nmi`, `suppress_vbl`, or `ppu_nmi`.
+-- 19. While the model's `warming_up` flag is `true` (currently through the
+--     end of frame 0; UNPINNED vs pre-render dot 1 on hardware), register writes
+--     cannot alter `ctrl`, `vblank`, `suppress_nmi`, `suppress_vbl`, or `ppu_nmi`.
 abbrev pub WriteWarmupKeepsCtrlAndNmi : Type 0
 WriteWarmupKeepsCtrlAndNmi =
   (ppu : Ppu) (reg byte : ℕ) (c : Cart) →
@@ -336,9 +351,11 @@ WriteWarmupKeepsCtrlAndNmi =
     × (p.suppress_nmi ≡ ppu.suppress_nmi) × (p.suppress_vbl ≡ ppu.suppress_vbl)
     × (ppu_nmi p ≡ ppu_nmi ppu)
 
--- 20. Exact dot count (and uniqueness) from the pre-render line's dot 1
---     (which clears `vblank` and `suppress_nmi`) to the next
---     `(vblank_start_line r, 1)` rise, per region.
+-- 20. Exact dot count (and uniqueness) under `step_pos` (no mid-frame `$2001`
+--     writes or resets) from the pre-render line's dot 1 (which clears `vblank`
+--     and `suppress_nmi`) to the next `(vblank_start_line r, 1)` rise, per region.
+--     On NES-001, asserting `/RST` right after `(pre_render_line, 1)` shortens
+--     this gap to 82,183 dots.
 --     - NTSC normal: 340 + 241 * 341 + 1 = 82,522
 --     - NTSC skip:   339 + 241 * 341 + 1 = 82,521
 --     - PAL:         340 + 241 * 341 + 1 = 82,522
@@ -388,3 +405,35 @@ DendyPreRenderToVbl =
     × ((k : ℕ) → 0 < k → k < dist →
         let p = step_pos k Dendy pre 1 odd skip_latched in
         (p.0 ≡ vbl) → (p.1 ≡ 1) → ⊥)
+
+-- 21. `ppu_power_on_flags` records and applies the initial VBL and
+--     sprite-overflow flags; leaving `vblank = true` makes the first `$2002`
+--     read return bit 7 set and clear `vblank`.
+abbrev pub PowerOnFlagsSet : Type 0
+PowerOnFlagsSet =
+  (r : Region) (init_vbl init_ovf : Bool) →
+  let p = ppu_power_on_flags r init_vbl init_ovf in
+  (p.power_on_vblank ≡ init_vbl)
+    × (p.power_on_sprite_overflow ≡ init_ovf)
+    × (p.vblank ≡ init_vbl)
+    × (p.sprite_overflow ≡ init_ovf)
+    × (bit_and (reg_read_status p).1 128 ≡ cond init_vbl 128 0)
+    × ((reg_read_status p).0.vblank ≡ false)
+
+-- 22. Hardware-accurate reset wiring variants (`ppu_reset_for`):
+--     - `FrontLoader` (NES-001): restarts at `(0, 0)`, preserves `region`,
+--       `vblanks`, and `vblank`, clears `ctrl`/`suppress_nmi`/`suppress_vbl`/
+--       `odd_frame`/`odd_skip_latched`, sets `warming_up = warmup_enabled`, and
+--       leaves `ppu_nmi = false`.
+--     - `Ignored` (Famicom / NES-101): leaves the entire `Ppu` state unchanged.
+--     https://www.nesdev.org/wiki/PPU_power_up_state
+abbrev pub ResetForWiring : Type 0
+ResetForWiring =
+  ((ppu : Ppu) →
+    let p = ppu_reset_for FrontLoader ppu in
+    (p.region ≡ ppu.region) × (p.scanline ≡ 0) × (p.dot ≡ 0)
+      × (p.vblanks ≡ ppu.vblanks) × (p.vblank ≡ ppu.vblank)
+      × (p.ctrl ≡ 0) × (p.suppress_nmi ≡ false) × (p.suppress_vbl ≡ false)
+      × (p.odd_frame ≡ false) × (p.odd_skip_latched ≡ false)
+      × (p.warming_up ≡ ppu.warmup_enabled) × (ppu_nmi p ≡ false))
+  × ((ppu : Ppu) → ppu_reset_for Ignored ppu ≡ ppu)

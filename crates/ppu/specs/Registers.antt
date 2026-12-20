@@ -67,7 +67,9 @@ in_render_line ppu =
 
 -- Reads PPUSTATUS ($2002): returns VBL (bit 7), sprite 0 hit (bit 6), sprite
 -- overflow (bit 5), and open-bus bits 4..0; clears VBL and write toggle `w`;
--- applies NTSC (241, 1..3) VBL/NMI suppression rules.
+-- applies (vblank_start_line, 1..3) VBL/NMI suppression rules.
+-- Reading on dot 1 returns `ppu.vblank` as it already was (normally false;
+-- true if set e.g. at power-on), clears `vblank`, and suppresses the tick's set.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
 -- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
 abbrev pub reg_read_status : Ppu → (Ppu × ℕ)
@@ -76,12 +78,11 @@ reg_read_status ppu =
   let suppress_window = t.vblank_suppress_enabled && eqb ppu.scanline t.vblank_start_line in
   let at_dot1 = suppress_window && eqb ppu.dot 1 in
   let at_dot23 = suppress_window && (eqb ppu.dot 2 || eqb ppu.dot 3) in
-  let vbl = cond at_dot1 false ppu.vblank in
   let ppu1 = cond at_dot1
     (record ppu { suppress_vbl = true; suppress_nmi = true })
     (cond at_dot23 (record ppu { suppress_nmi = true }) ppu) in
   let s0 = bit_and ppu1.io_latch 31 in
-  let s1 = cond vbl (bit_or s0 128) s0 in
+  let s1 = cond ppu1.vblank (bit_or s0 128) s0 in
   let s2 = cond ppu1.sprite0_hit (bit_or s1 64) s1 in
   let status = cond ppu1.sprite_overflow (bit_or s2 32) s2 in
   let ppu2 = record ppu1 { vblank = false; w = false } in
@@ -93,7 +94,9 @@ reg_read_status ppu =
 abbrev pub reg_read_oam_data : Ppu → (Ppu × ℕ)
 reg_read_oam_data ppu =
   let t = region_timing ppu.region in
-  let in_vis_rend = ltb ppu.scanline t.visible_lines && ppu.rendering_active in
+  let in_vis = ltb ppu.scanline t.visible_lines in
+  let in_pre_fetch = eqb ppu.scanline t.pre_render_line && leb 257 ppu.dot && leb ppu.dot 340 in
+  let in_vis_rend = (in_vis || in_pre_fetch) && ppu.rendering_active in
   let oam_byte =
     let raw = get_or ppu.oam ppu.oam_addr 0 in
     cond (eqb (bit_and ppu.oam_addr 3) 2) (bit_and raw 227) raw in
@@ -151,8 +154,9 @@ reg_write_scroll ppu byte =
 
 -- Writes PPUADDR ($2006); ignored during warm-up. Second write during rendering
 -- arms `v_copy_delay = 3`; otherwise copies `t -> v` immediately and updates
--- the external address latch when `< $3F00`.
+-- the external address latch and cartridge bus (including `$3F00-$3FFF`).
 -- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
+-- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
 abbrev pub reg_write_addr : Ppu → ℕ → Cart → (Ppu × Cart)
 reg_write_addr ppu byte c =
   cond ppu.warming_up
@@ -166,14 +170,13 @@ reg_write_addr ppu byte c =
        cond (in_render_line ppu && ppu.rendering_active)
          (record ppu { t = t1; v_copy_delay = 3; w = false }, c)
          (let bus = bit_and t1 16383 in
-          cond (ltb bus 16128)
-            (record ppu { t = t1; v = t1; v_copy_delay = 0; addr_latch = bit_and bus 255; w = false },
-             cart_ppu_addr c bus)
-            (record ppu { t = t1; v = t1; v_copy_delay = 0; w = false }, c))))
+          (record ppu { t = t1; v = t1; v_copy_delay = 0; addr_latch = bit_and bus 255; w = false },
+           cart_ppu_addr c bus))))
 
 -- Advances `v` after a `$2007` access (or deferred `$2007` read completion):
 -- coarse X + Y during rendering, else `+1` or `+32` from PPUCTRL bit 2.
 -- https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
+-- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
 abbrev pub reg_inc_v_after_data : Ppu → Cart → (Ppu × Cart)
 reg_inc_v_after_data ppu c =
   cond (in_render_line ppu && ppu.rendering_active)
@@ -181,9 +184,7 @@ reg_inc_v_after_data ppu c =
     (let step = cond (not (eqb (bit_and ppu.ctrl 4) 0)) 32 1 in
      let v1 = bit_and ((ppu.v + step) % 65536) 32767 in
      let bus = bit_and v1 16383 in
-     cond (ltb bus 16128)
-       (record ppu { v = v1; addr_latch = bit_and bus 255 }, cart_ppu_addr c bus)
-       (record ppu { v = v1 }, c))
+     (record ppu { v = v1; addr_latch = bit_and bus 255 }, cart_ppu_addr c bus))
 
 -- Reads PPUDATA ($2007). Palette reads return immediately with upper 2 bits
 -- from `io_latch`; non-palette reads return `read_buffer`. During rendering,
@@ -204,9 +205,8 @@ reg_read_data ppu c =
         let ret = bit_or (bit_and ppu.io_latch 192) color in
         cond rendering
           (record ppu { ppudata_read_pending = 6 }, c, ret, 63)
-          (let fa = bit_and addr 12287 in
-           let val = cart_ppu_read_val c fa ppu.ciram in
-           let c1 = cart_ppu_addr c (bit_and fa 16383) in
+          (let val = cart_ppu_read_val c addr ppu.ciram in
+           let c1 = cart_ppu_addr c (bit_and addr 16383) in
            (record ppu { read_buffer = val; bus_data = val }, c1, ret, 63)))
        (let prev = ppu.read_buffer in
         cond rendering
