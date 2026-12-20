@@ -5,6 +5,7 @@ verifies both acceptance of sound certificates with exact lower bounds T and
 rejection of invalid/weakened certificates (member removed, h raised by 1,
 uncovered successor, missing $2002 clear before re-enabling NMI, malformed binary).
 """
+import hashlib
 import os
 import struct
 import subprocess
@@ -238,7 +239,7 @@ def build_pad0_bit_dag(start_targets, no_start_targets):
     return nodes, extra_targets
 
 
-def run_liftcheck(rom_bytes, cert_bytes):
+def run_liftcheck(rom_bytes, cert_bytes, extra_args=()):
     with tempfile.TemporaryDirectory() as td:
         rom_path = os.path.join(td, "test.nes")
         cert_path = os.path.join(td, "test.rlft")
@@ -247,7 +248,7 @@ def run_liftcheck(rom_bytes, cert_bytes):
         with open(cert_path, "wb") as f:
             f.write(cert_bytes)
         return subprocess.run(
-            [LIFTCHECK, rom_path, cert_path],
+            [LIFTCHECK, rom_path, cert_path, *extra_args],
             capture_output=True,
             text=True,
             timeout=30,
@@ -438,6 +439,16 @@ def power_on_member(h, targets, started=TB_TRUE, reset_pc=0x8000):
 
 
 class LiftCheckTests(unittest.TestCase):
+    def assertAccepted(self, res, bound):
+        self.assertEqual(res.returncode, 0, res.stderr)
+        line = res.stdout.strip()
+        self.assertTrue(
+            line.startswith(f"accepted {bound} "),
+            f"expected 'accepted {bound} ...', got {line!r}",
+        )
+        for key in ("clock=", "flags=", "goals=", "prg_len=", "prg_sha256="):
+            self.assertIn(key, line)
+
     def test_counter_accepted_and_mutations_rejected(self):
         rom = counter_rom(n=3)
         goals = [(0x0001, 0x01, 0xFF)]
@@ -450,7 +461,7 @@ class LiftCheckTests(unittest.TestCase):
         # Valid certificate accepted with exact T = 3.
         res = run_liftcheck(rom, pack_cert(3, goals, members))
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 3")
+        self.assertAccepted(res, 3)
 
         # Negative 1: raise h by 1 everywhere (claiming T = 4).
         raised = [
@@ -538,7 +549,7 @@ class LiftCheckTests(unittest.TestCase):
         members = [init_m, idle_m0_clean, idle_m0_pending, idle_m1, all_states_member()]
         res = run_liftcheck(rom, pack_cert(2, goals, members))
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 2")
+        self.assertAccepted(res, 2)
 
     def test_controller_gated_from_start(self):
         """Controller-gated ROM: advances $00 only when Start is held; T = 2 from Start."""
@@ -587,7 +598,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res = run_liftcheck(rom, cert)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 2")
+        self.assertAccepted(res, 2)
 
         # Claiming T = 3 must be rejected (2 Start frames reach goal!).
         members_bad = [
@@ -648,7 +659,7 @@ class LiftCheckTests(unittest.TestCase):
         # Good ROM (polls $2002 before re-enabling NMI): ACCEPTED with T = 2!
         res_ok = run_liftcheck(rom_ok, cert)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-        self.assertEqual(res_ok.stdout.strip(), "accepted 2")
+        self.assertAccepted(res_ok, 2)
 
         # Buggy ROM (re-enables $2000 without reading $2002 -> double NMI in 1 tick!):
         # Must be REJECTED because NMI re-enters at cost = 0 (1 <= 0 + 0 fails)!
@@ -696,7 +707,7 @@ class LiftCheckTests(unittest.TestCase):
         cert = pack_cert(2, goals, [m0, m1_split, m2, m3, all_states_member()])
         res = run_liftcheck(rom, cert)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 2")
+        self.assertAccepted(res, 2)
 
         # Binary format refusals.
         bad_magic = bytearray(cert)
@@ -720,7 +731,7 @@ class LiftCheckTests(unittest.TestCase):
         good_partial_m[1]["p"] = (0x04, 0x04)
         res_p = run_liftcheck(rom, pack_cert(2, goals, good_partial_m))
         self.assertEqual(res_p.returncode, 0, res_p.stderr)
-        self.assertEqual(res_p.stdout.strip(), "accepted 2")
+        self.assertAccepted(res_p, 2)
 
     def test_phase_d_2leaf_start_only_dag_and_smb_joy_idiom(self):
         """Phase D: 3-node Start-only input DAG flows bit 3 through shift/$4016/AND #$03/CMP #$01/ROL."""
@@ -787,7 +798,7 @@ class LiftCheckTests(unittest.TestCase):
         for rom in (controller_rom(n=2), smb_rom):
             res = run_liftcheck(rom, cert)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(res.stdout.strip(), "accepted 2")
+            self.assertAccepted(res, 2)
 
         # Claiming T = 3 on smb_rom must be rejected!
         members_bad = [
@@ -901,7 +912,7 @@ class LiftCheckTests(unittest.TestCase):
         cert_ok = pack_cert(2, goals, [m0_h2, m1_ram_split, m2_p_split, m3_cnt1, m4_n0, m5_n1, all_states_member()])
         res_ok = run_liftcheck(rom, cert_ok)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-        self.assertEqual(res_ok.stdout.strip(), "accepted 2")
+        self.assertAccepted(res_ok, 2)
 
         # Negative: child m5 claims N=0 instead of N=1 -> must be rejected as BadSplit!
         m5_bad = dict(m5_n1)
@@ -994,7 +1005,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res = run_liftcheck(rom_plp_ok, cert_h1)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 1")
+        self.assertAccepted(res, 1)
 
         # 4. BRK instruction.
         rom_brk = make_rom(bytes([0x00, 0xEA, 0x4C, 0x02, 0x80]), bytes([0x40]))
@@ -1026,7 +1037,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res = run_liftcheck(rom_inc_abx_ok, cert_h1)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 1")
+        self.assertAccepted(res, 1)
 
         # 6. Passing through RTI: accepted when stack P byte has I=1, rejected if stack P loses I=1.
         rom_rti = counter_rom(n=2)
@@ -1041,7 +1052,7 @@ class LiftCheckTests(unittest.TestCase):
         ]
         res = run_liftcheck(rom_rti, pack_cert(2, goals, [power_on_member(h=2, targets=[1]), m_rti_ok, all_states_member()]))
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 2")
+        self.assertAccepted(res, 2)
 
         m_rti_no_stack_i = dict(m_rti_ok)
         m_rti_no_stack_i["ram"] = [
@@ -1081,7 +1092,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res_ok = run_liftcheck(rom_silent, cert_silent)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-        self.assertEqual(res_ok.stdout.strip(), "accepted 2")
+        self.assertAccepted(res_ok, 2)
 
         # ROM writing #$10 to $4015 (DMC bit 4 = 1): rejected with require_dmc_silent=True.
         rom_dmc = make_rom(
@@ -1113,7 +1124,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res_allow = run_liftcheck(rom_dmc, cert_dmc_noreq)
         self.assertEqual(res_allow.returncode, 0, res_allow.stderr)
-        self.assertEqual(res_allow.stdout.strip(), "accepted 1")
+        self.assertAccepted(res_allow, 1)
 
     def test_unknown_izy_and_masked_ram_read(self):
         """Read-only LDA ($00),Y with unknown ZP pointer and LDA $0400,Y masked RAM read."""
@@ -1141,7 +1152,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res = run_liftcheck(rom_izy, cert_izy)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 1")
+        self.assertAccepted(res, 1)
 
         # 2. Read-only LDA $0400,Y with Y = ($2007 & #$0F) (0..15, mask $F0) when $0400..$040F == 0,
         #    while $0410 == 1! Masked RAM read must prove A == 0 so BNE to setting goal $0005 is NOT taken!
@@ -1162,7 +1173,7 @@ class LiftCheckTests(unittest.TestCase):
         )
         res2 = run_liftcheck(rom_masked, cert_izy)
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertEqual(res2.stdout.strip(), "accepted 1")
+        self.assertAccepted(res2, 1)
 
     def test_masked_indexed_writes_and_straight_line_stepping(self):
         goals = [(0x0005, 0x01, 0xFF)]
@@ -1194,7 +1205,7 @@ class LiftCheckTests(unittest.TestCase):
         cert_mwr = pack_cert(1, goals, [m0, all_states_member()], require_dmc_silent=True)
         res = run_liftcheck(rom_mwr, cert_mwr)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "accepted 1")
+        self.assertAccepted(res, 1)
 
         # 2. Straight-line stepping: 256-iteration RAM-clear loop (~775 instructions)
         #    inside an NMI handler (min_until_tick=20000) closes with max_nodes=32
@@ -1235,7 +1246,106 @@ class LiftCheckTests(unittest.TestCase):
         )
         res2 = run_liftcheck(rom_loop, cert_loop)
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertEqual(res2.stdout.strip(), "accepted 2")
+        self.assertAccepted(res2, 2)
+
+    def test_verified_claim_cli_and_rom_validation(self):
+        rom = counter_rom(n=3)
+        prg_bytes = rom[16 : 16 + 16384]
+        prg_sha = hashlib.sha256(prg_bytes).hexdigest()
+        goals = [(0x0001, 0x01, 0xFF)]
+        members = [
+            power_on_member(h=3, targets=[1]),
+            nmi_entry_member(h=2, count_val=0, targets=[2]),
+            nmi_entry_member(h=1, count_val=1, targets=[3]),
+            all_states_member(),
+        ]
+        cert = pack_cert(3, goals, members, require_dmc_silent=True)
+
+        # Exact verified claim line and matching --expect-* CLI flags.
+        res = run_liftcheck(
+            rom,
+            cert,
+            extra_args=[
+                "--expect-bound", "3",
+                "--expect-clock", "from-power-on",
+                "--expect-flags", "0x0002",
+                "--expect-dmc-silent", "1",
+                "--expect-goals", "0001&FF=01",
+                "--expect-prg-len", "16384",
+                "--expect-prg-sha256", prg_sha.upper(),
+            ],
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        expected_line = (
+            f"accepted 3 clock=from-power-on "
+            f"flags=0x0002(wait_for_start=0,require_dmc_silent=1) "
+            f"goals=0001&FF=01 prg_len=16384 prg_sha256={prg_sha}"
+        )
+        self.assertEqual(res.stdout.strip(), expected_line)
+
+        # Every mismatched --expect-* flag must be rejected.
+        bad_cli = [
+            ["--expect-bound", "4"],
+            ["--expect-clock", "from-start"],
+            ["--expect-flags", "3"],
+            ["--expect-dmc-silent", "0"],
+            ["--expect-goals", "0002&FF=01"],
+            ["--expect-prg-len", "32768"],
+            ["--expect-prg-sha256", "0" * 64],
+            ["--unknown-flag", "1"],
+        ]
+        for args in bad_cli:
+            r = run_liftcheck(rom, cert, extra_args=args)
+            self.assertNotEqual(r.returncode, 0, f"expected rejection for {args}")
+            self.assertIn("rejected:", r.stderr)
+
+        # Duplicate and descending goal addresses rejected (#31 finding 2).
+        cert_dup_goal = pack_cert(3, [(0x0001, 0x01, 0xFF), (0x0001, 0x01, 0xFF)], members)
+        self.assertNotEqual(run_liftcheck(rom, cert_dup_goal).returncode, 0)
+        cert_contradict = pack_cert(3, [(0x0001, 0x00, 0x01), (0x0001, 0x01, 0x01)], members)
+        self.assertNotEqual(run_liftcheck(rom, cert_contradict).returncode, 0)
+        cert_desc = pack_cert(3, [(0x0002, 0x01, 0xFF), (0x0001, 0x01, 0xFF)], members)
+        self.assertNotEqual(run_liftcheck(rom, cert_desc).returncode, 0)
+
+        # ROM validation refusals (#31 finding 3).
+        # 1. Non-NROM mapper (mapper 1).
+        rom_m1 = bytearray(rom)
+        rom_m1[6] = (rom_m1[6] & 0x0F) | 0x10
+        self.assertNotEqual(run_liftcheck(bytes(rom_m1), cert).returncode, 0)
+        # 2. PAL iNES header (byte 9 bit 0 = 1).
+        rom_pal = bytearray(rom)
+        rom_pal[9] = 1
+        self.assertNotEqual(run_liftcheck(bytes(rom_pal), cert).returncode, 0)
+        # 3. NES 2.0 PAL (byte 12 = 1) and Dendy (byte 12 = 3) refused; Multi-region (2) accepted.
+        rom_nes2 = bytearray(rom)
+        rom_nes2[7] = 0x08
+        rom_nes2[12] = 0x01
+        self.assertNotEqual(run_liftcheck(bytes(rom_nes2), cert).returncode, 0)
+        rom_nes2[12] = 0x03
+        self.assertNotEqual(run_liftcheck(bytes(rom_nes2), cert).returncode, 0)
+        rom_nes2[12] = 0x02
+        self.assertAccepted(run_liftcheck(bytes(rom_nes2), cert), 3)
+        # 4. Non-zero NES 2.0 submapper refused.
+        rom_sub = bytearray(rom_nes2)
+        rom_sub[8] = 0x10
+        self.assertNotEqual(run_liftcheck(bytes(rom_sub), cert).returncode, 0)
+        # 5. Non-standard console type in byte 7 refused (Vs. System).
+        rom_vs = bytearray(rom)
+        rom_vs[7] = 0x01
+        self.assertNotEqual(run_liftcheck(bytes(rom_vs), cert).returncode, 0)
+        # 6. 512-byte trainer refused.
+        rom_tr = bytearray(rom[:16]) + bytes(512) + rom[16:]
+        rom_tr[6] |= 0x04
+        self.assertNotEqual(run_liftcheck(bytes(rom_tr), cert).returncode, 0)
+        # 7. Odd PRG size (48 KiB = 3 * 16 KiB) refused.
+        rom_48k = bytearray(rom[:16]) + prg_bytes + prg_bytes + prg_bytes
+        rom_48k[4] = 3
+        cert_48k = pack_cert(3, goals, members, prg_len=49152)
+        self.assertNotEqual(run_liftcheck(bytes(rom_48k), cert_48k).returncode, 0)
+        # 8. Dirty/archaic iNES header ("DiskDude!" in bytes 7..15) refused.
+        rom_dirty = bytearray(rom)
+        rom_dirty[7:16] = b"DiskDude!"
+        self.assertNotEqual(run_liftcheck(bytes(rom_dirty), cert).returncode, 0)
 
 
 if __name__ == "__main__":
