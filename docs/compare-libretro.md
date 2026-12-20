@@ -439,3 +439,120 @@ measured (AccuracyCoin's `Implicit DMA Abort` and `double_2007_read`); both pass
     stays deadlocked with `$0000-$001C = 0x00` for all 600 frames (**20 bytes**
     from Nestopia/FCEUmm, **19 bytes** from Mesen 0.9.9, which reach `$0000 =
     0x56`/`0x57`).
+
+## Mesen 2.1.1 comparison (public test ROMs)
+
+> **Hardware rule:** another emulator is not hardware. A Mesen 2.1.1 verdict
+> pins nothing and removes no `UNPINNED` mark.
+
+Added as a fifth reference alongside the four libretro cores via
+`tools/compare/public/mesen2.py` and `tools/compare/mesen/public_dump.lua`,
+reusing `tools/compare/public/run.py`'s job list, pad files, and judges
+(`_judge_blargg_wram`, `_judge_ciram_screen`, `_judge_accuracycoin_ram`, and
+the same interactive movie replay for `read_joy3/test_buttons.nes` and
+`other/nestest.nes`). Results are written to
+[tests/expected/compare-mesen2.txt](../tests/expected/compare-mesen2.txt) and
+uploaded by `.github/workflows/compare.yml` as the `compare-mesen2-results`
+artifact (measured in CI run `50642237548`, **293 ROMs**, **204,420 frames**,
+**298.83 s**; `0` errors, `0` unreadable, `0` timeouts, `0` unsupported).
+
+### Pass table by suite
+
+The `ratnes` column reflects the current `tests/expected/{blargg,onscreen,accuracycoin}.txt`
+expectations (referenced by `compare-public.txt`).
+
+| Suite | `ratnes` | `Mesen 2.1.1` |
+| --- | ---: | ---: |
+| `blargg.txt` (114 judged) | **114/114** (fail 0, to 0, unr 0) | **112/114** (fail 2, to 0, unr 0) |
+| `onscreen.txt` (72 judged) | **71/72** (fail 1, to 0, unr 0) | **64/72** (fail 8, to 0, unr 0) |
+| `AccuracyCoin` (147 sub-tests) | **147/147** (fail 0) | **128/147** (fail 19) |
+
+Memory dumps in Mesen 2.1.1: `wram:nesDebug` answered **102/114** `blargg.txt`
+ROMs and `vram:nesNametableRam` answered the remaining **12/114** (the MMC3
+ROMs whose `$A001` PRG-RAM enable starts cleared under `AllZeros`). All 8
+blargg reset ROMs (`apu_reset/*` and `cpu_reset/*`) triggered `$6000=$81`
+resets (9 resets total, 2 on `4017_written.nes`) and passed.
+
+### ROMs `ratnes` fails that Mesen 2.1.1 passes (1)
+
+| Suite | Test | `ratnes` | `Mesen 2.1.1` | Source |
+| --- | --- | --- | --- | --- |
+| `onscreen` | `nes-test-roms/blargg_ppu_tests_2005.09.15b/power_up_palette.nes` | `fail $02` | `pass` | `vram:nesNametableRam` |
+
+### ROMs and sub-tests `ratnes` passes that Mesen 2.1.1 fails (29)
+
+All 10 `blargg.txt` / `onscreen.txt` entries below differ because `ratnes`'s
+expected files were produced with per-ROM overrides in
+`tests/blargg_matrix.py` and `tests/host_screen.py` (`--board-revision alt`
+for the three MMC3A/alt tests; `--region pal` for the seven untagged
+`pal_apu_tests/` ROMs), whereas Mesen 2.1.1 ran with header region and default
+MMC3 revision (matching how `compare-public.yml` runs the libretro cores).
+The 19 `AccuracyCoin` sub-tests have no per-ROM overrides.
+
+| Suite | Test | `ratnes` | `Mesen 2.1.1` | Source |
+| --- | --- | --- | --- | --- |
+| `blargg` | `nes-test-roms/mmc3_test/6-MMC6.nes` | `pass` | `fail IRQ shouldn't occur when \| reloading after counter \| normally reaches 0 \| 6-MMC6 \| Failed #3` | `vram:nesNametableRam` |
+| `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/6-MMC3_alt.nes` | `pass` | `fail IRQ shouldn't be set when \| reloading to 0 due to counter \| naturally reaching 0 \| previously \| 6-MMC3_alt \| Failed #2` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/mmc3_irq_tests/5.MMC3_rev_A.nes` | `pass` | `fail MMC3 IRQ COUNTER REVISION A \| FAILED #3` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/pal_apu_tests/04.clock_jitter.nes` | `pass` | `fail APU CLOCK JITTER \| FAILED: #2` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/pal_apu_tests/05.len_timing_mode0.nes` | `pass` | `fail APU MODE 0 LENGTH TIMING \| FAILED: #2` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/pal_apu_tests/06.len_timing_mode1.nes` | `pass` | `fail APU MODE 1 LENGTH TIMING \| FAILED: #2` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/pal_apu_tests/07.irq_flag_timing.nes` | `pass` | `fail APU FRAME IRQ FLAG TIMING \| FAILED: #2` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/pal_apu_tests/08.irq_timing.nes` | `pass` | `fail APU FRAME IRQ TIMING \| FAILED: #3` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/pal_apu_tests/10.len_halt_timing.nes` | `pass` | `fail APU LENGTH HALT TIMING \| FAILED: #2` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/pal_apu_tests/11.len_reload_timing.nes` | `pass` | `fail APU LENGTH RELOAD TIMING \| FAILED: #2` | `vram:nesNametableRam` |
+| `accuracycoin` | `AccuracyCoin / APU Registers and DMA tests / DMC DMA Bus Conflicts` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Advanced Background Evaluation / ALE + Read` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Advanced Background Evaluation / BG Serial In` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Advanced Background Evaluation / Hybrid Addresses` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Advanced Background Evaluation / Stale BG Shift Registers` | `pass` | `fail 3` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Advanced Sprite Evaluation / Frozen OAM2 Increment` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Advanced Sprite Evaluation / Misaligned OAM2 Address` | `pass` | `fail 4` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Advanced Sprite Evaluation / Sprites On Scanline 0` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Advanced Sprite Evaluation / Stale Sprite Shift Regs` | `pass` | `fail 3` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / CPU Behavior 2 / Branch Dummy Reads` | `pass` | `fail 5` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / CPU Behavior 2 / DMC Reload Timing` | `pass` | `fail 1` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / CPU Behavior 2 / Implied Dummy Reads` | `pass` | `fail Y` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / CPU Behavior 2 / Internal Data Bus` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / CPU Interrupts / Interrupt flag latency` | `pass` | `fail E` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / PPU Misc. / $2004 Stress Test` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / PPU Misc. / $2007 Stress Test` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / PPU Misc. / Address $2004 behavior` | `pass` | `fail A` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Sprite Evaluation / OAM Corruption` | `pass` | `fail 2` | `ram:nesInternalRam` |
+| `accuracycoin` | `AccuracyCoin / Sprite Evaluation / Suddenly Resize Sprite` | `pass` | `fail 4` | `ram:nesInternalRam` |
+
+### Settings and CI setup
+
+- Archive: `Mesen_2.1.1_Linux_x64.zip` from `SourMesen/Mesen2` release `2.1.1`,
+  SHA-256 pinned to
+  `7a9947575cc198209f743fef83fb2b702b786ea705506bdf3f2aea01ab7c1ce9`.
+- Runner: headless `--testrunner` (no `xvfb-run` needed),
+  `input_offset=0`, sample point `inputPolled` (scanline 241, dot 0, before
+  NMI; verified on all 293 ROMs), `blargg_reset=true` (7-frame delay matching
+  `host.c`).
+- Power-on settings from `tools/compare/mesen_trace.py::build_mesen_settings`:
+  `nes.region` from iNES/NES 2.0 header (`Ntsc` on 292 ROMs, `Pal` on
+  `synthetic/frame_counter_pal.nes`), `nes.ramPowerOnState=AllZeros`
+  (`init_ram_nonzero=0` verified on all 293 ROMs),
+  `nes.randomizeCpuPpuAlignment=false`,
+  `nes.randomizeMapperPowerOnState=false`, `nes.consoleType=Nes001`,
+  `nes.disablePpuReset=false`, `nes.restrictPpuAccessOnFirstFrame=true`,
+  `nes.ppuExtraScanlinesBeforeNmi=0`, `nes.ppuExtraScanlinesAfterNmi=0`,
+  `nes.enableOamDecay=false`, `nes.disableOamAddrBug=false`,
+  `nes.disablePaletteRead=false`, `nes.disablePpu2004Reads=false`,
+  `nes.enablePpu2000ScrollGlitch=false`,
+  `nes.enablePpu2006ScrollGlitch=false`,
+  `nes.enablePpuOamRowCorruption=false`, `nes.enablePpuSpriteEvalBug=false`,
+  `nes.enableDmcSampleDuplicationGlitch=false`, `nes.enableCpuTestMode=false`,
+  `nes.disableGameGenieBusConflicts=false`, `nes.autoConfigureInput=false`,
+  `nes.port1.type=NesController`, `nes.port2.type=NesController`,
+  `nes.expPort.type=None`.
+- CI environment workarounds on `ubuntu-24.04`:
+  - `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33` for `Mesen`
+    subprocesses (the shipped `MesenCore.so` statically links `libstdc++` and
+    otherwise aborts with `std::bad_cast` in `Base6502Assembler`'s static
+    `std::regex` constructor during `dlopen`).
+  - Portable `settings.json` seeded beside `Mesen` with
+    `{"Debug":{"ScriptWindow":{"AllowIoOsAccess":true}}}` and
+    `--debug.scriptWindow.allowIoOsAccess=true` (otherwise Mesen launches the
+    GUI setup wizard or disables Lua `os`/`io` libraries).

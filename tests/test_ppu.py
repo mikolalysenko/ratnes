@@ -1070,6 +1070,57 @@ class PpuAccuracyTests(unittest.TestCase):
         )
         self.assertEqual(out, ["EE", "EE"])
 
+    def test_odd_frame_skip_runs_last_dummy_nt_read_at_0_0(self):
+        # On an NTSC odd frame with rendering enabled, jumping from (261, 339) to
+        # (0, 0) executes the RD half of the 2nd unused nametable fetch at (0, 0)
+        # instead of leaving dot 0 idle.
+        # https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+        chr_buf = bytearray(8192)
+        for i in range(16):
+            chr_buf[i] = 0x11  # CHR $0000..$000F = 0x11
+        ppu = PpuSession(self.tmp.name, chr_data=bytes(chr_buf))
+
+        # Odd frame (frame 1): r 7 at (261, 335) completes at (0, 0) after skip.
+        # Because (0, 0) performs the dummy NT RD, read_buffer gets NT $2002 (0x77)
+        # rather than v & $3FFF = CHR $0002 (0x11).
+        out_odd = ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2000, [0x77] * 16),
+            "w 6 0x00",
+            "w 6 0x00",
+            "w 1 0x08",
+            f"t {FRAME_DOTS}",           # Frame 0 (even) -> (0, 0) frame 1 (odd)
+            f"t {261 * 341 + 335}",      # (261, 335) on odd frame
+            "r 7",                       # ppudata_read_pending = 6 -> finishes at (0, 0)
+            "t 6",                       # 335, 336, 337, 338, 339 (skip!), (0, 0)
+            "pos",
+            "w 1 0x00",
+            "t 3",                       # rendering off
+            "r 7",                       # returns read_buffer filled at (0, 0)
+        )
+        self.assertEqual(out_odd[1], "0 1 2")
+        self.assertEqual(out_odd[2], "77")
+
+        # Even frame (frame 2): dot 340 is NOT skipped, so (0, 0) is idle and a
+        # pending $2007 read completing at (0, 0) reads v & $3FFF = CHR $0002 (0x11).
+        out_even = ppu.run(
+            "warmup 0",
+            *setup_vram_cmds(0x2000, [0x77] * 16),
+            "w 6 0x00",
+            "w 6 0x00",
+            "w 1 0x08",
+            f"t {FRAME_DOTS + ODD_FRAME_DOTS}",  # Frame 0 + Frame 1 -> (0, 0) frame 2 (even)
+            f"t {261 * 341 + 336}",              # (261, 336) on even frame
+            "r 7",                               # finishes at (0, 0) after dot 340 runs
+            "t 6",                               # 336, 337, 338, 339, 340, (0, 0)
+            "pos",
+            "w 1 0x00",
+            "t 3",
+            "r 7",
+        )
+        self.assertEqual(out_even[1], "0 1 3")
+        self.assertEqual(out_even[2], "11")
+
     def test_2006_3f00_clocks_mmc3_a12(self):
         # With rendering disabled, writing $3F00 to $2006 must drive A12 high on
         # the external PPU address bus, clocking MMC3's IRQ counter when A12 was
