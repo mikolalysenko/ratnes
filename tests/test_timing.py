@@ -283,6 +283,33 @@ class Timing(unittest.TestCase):
         self.assertEqual(iv_rr["frames"], 7)
         self.assertEqual(iv_rr["master"], splits["ram_done"]["end_master"] - splits["ram_start"]["end_master"])
 
+    def test_warmup_through_vblank(self):
+        # Use the default PPU power flag as a control. Check every NTSC
+        # scanline carry through line 241 and both sides of the tick.
+        from ppu_ref import PpuSession
+        session = PpuSession(self.dir.name)
+        script = []
+        for _ in range(241):
+            script.extend(("t 340", "w 0 0x80", "state", "t 1", "state"))
+        script.extend(("t 1", "state", "t 1", "w 0 0x80", "state", "nmi",
+                       "t 339", "state", "pos", "r 2", "state"))
+        result = session.run(*script)
+        self.assertEqual(len(result), 2 * 241 + 7)
+        for state in result[:2 * 241 + 1]:
+            self.assertIn("warm=1", state)
+            self.assertIn("vbl=0", state)
+        for state in [result[-6], result[-4]]:
+            self.assertIn("warm=1", state)
+            self.assertIn("vbl=1", state)
+        self.assertEqual(result[-5], "0")
+        self.assertEqual(result[-3], "242 0 0")
+        self.assertEqual(int(result[-2], 16) & 0x80, 0x80)
+        self.assertIn("vbl=0", result[-1])
+        self.assertIn("warm=1", result[-1])
+        # Disabling warm-up makes the same control write effective.
+        control = session.run("warmup 0", "w 0 0x80", "t 82183", "nmi")
+        self.assertEqual(control, ["1"])
+
     def test_ntsc_first_and_later_frame_cycles(self):
         # From scanline zero to the first vblank, then full frames.
         # The last program runs the DMC in loop mode and requests OAM
