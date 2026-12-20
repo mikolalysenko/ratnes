@@ -66,6 +66,8 @@ pub struct Options {
     pub splits: Vec<String>,
     /// Intervals between named splits (`A..B`).
     pub intervals: Vec<String>,
+    /// Files containing splits and intervals (`--splits FILE`).
+    pub split_files: Vec<String>,
     /// Write the machine's state at the end of the run (docs/savestate-format.md).
     pub save_state: Option<String>,
     /// Write the state's key at the end of the run: its identity for search.
@@ -101,6 +103,7 @@ impl Options {
             peek: Vec::new(),
             splits: Vec::new(),
             intervals: Vec::new(),
+            split_files: Vec::new(),
             save_state: None,
             save_key: None,
             coverage: None,
@@ -133,6 +136,30 @@ fn parse_event_options(
     options: &Options,
 ) -> Result<(Vec<crate::events::SplitSpec>, Vec<crate::events::IntervalSpec>), ()> {
     let mut splits: Vec<crate::events::SplitSpec> = Vec::new();
+    let mut intervals: Vec<crate::events::IntervalSpec> = Vec::new();
+    let mut f = 0;
+    while f < options.split_files.len() {
+        let path = &options.split_files[f];
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(_) => {
+                crate::say(&format!("ratnes: cannot read splits file '{}'\n", path));
+                return Err(());
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                crate::say(&format!("ratnes: splits file '{}' is not valid UTF-8\n", path));
+                return Err(());
+            }
+        };
+        if let Err(msg) = crate::events::parse_splits_file(path, text, &mut splits, &mut intervals) {
+            crate::say(&format!("ratnes: {}\n", msg));
+            return Err(());
+        }
+        f += 1;
+    }
     let mut i = 0;
     while i < options.splits.len() {
         match crate::events::parse_split(&options.splits[i]) {
@@ -144,7 +171,6 @@ fn parse_event_options(
         }
         i += 1;
     }
-    let mut intervals: Vec<crate::events::IntervalSpec> = Vec::new();
     let mut k = 0;
     while k < options.intervals.len() {
         match crate::events::parse_interval(&options.intervals[k]) {
@@ -377,8 +403,12 @@ fn validate_options(options: &Options) -> bool {
             return false;
         }
     }
-    if options.blargg && (!options.splits.is_empty() || !options.intervals.is_empty()) {
-        crate::say("ratnes: --split and --interval cannot be used with --blargg\n");
+    if options.blargg
+        && (!options.splits.is_empty()
+            || !options.intervals.is_empty()
+            || !options.split_files.is_empty())
+    {
+        crate::say("ratnes: --split, --interval, and --splits cannot be used with --blargg\n");
         return false;
     }
     true
@@ -586,6 +616,7 @@ fn apply_cycle_events(
     events: &[CycleEvent],
     event_idx: &mut usize,
     active_input: &mut Input,
+    pending_power: &mut bool,
     nes: &mut Nes,
     out: &mut Output,
     image: &[u8],
@@ -601,6 +632,8 @@ fn apply_cycle_events(
             if !power_cycle(nes, out, image, power_on, region, revision_override, options.wav.is_some()) {
                 return false;
             }
+            state.held_at_fetch = false;
+            *pending_power = true;
             if let Some(ref mut cov) = state.coverage {
                 cov.on_power_cycle();
             }
@@ -619,6 +652,7 @@ fn finish_frame(
     out: &Output,
     state: &mut RunState,
     frame_start_master: u64,
+    frame_start_lag: u64,
     cur_frame: Frame,
     pure_event_movie: bool,
     options: &Options,
@@ -634,6 +668,8 @@ fn finish_frame(
         state.completed_frames,
         frame_start_master,
         state.total_master,
+        frame_start_lag,
+        state.lag_frames,
         &nes.ram,
     );
     if options.record.is_some() && !pure_event_movie {
@@ -689,6 +725,7 @@ fn can_use_fast_path(
         && state.entry.is_none()
         && state.coverage.is_none()
         && state.resampler.is_none()
+        && !state.tracker.needs_cycle_fetch()
         && !pure_event_movie
 }
 
@@ -697,17 +734,19 @@ fn step_fast_frame(
     out: &mut Output,
     state: &mut RunState,
     active_input: Input,
+    frame_power: bool,
     frame_start_master: u64,
+    frame_start_lag: u64,
     cur_frame: Frame,
     options: &Options,
 ) -> bool {
-    state.tracker.on_cycle_input(active_input.pads);
+    state.tracker.on_cycle_input(active_input.pads, active_input.reset, frame_power);
     let cycles_before = nes.counters.cycles;
     let master_before = nes.counters.master;
     nes.run_frame(active_input, out);
     state.total_cycles += nes.counters.cycles.wrapping_sub(cycles_before);
     state.total_master += nes.counters.master.wrapping_sub(master_before);
-    finish_frame(nes, out, state, frame_start_master, cur_frame, false, options)
+    finish_frame(nes, out, state, frame_start_master, frame_start_lag, cur_frame, false, options)
 }
 
 fn run_normal(
@@ -748,6 +787,8 @@ fn run_normal(
     let mut cur_frame = frame_for(loaded_movie, 0);
     let mut active_input = Input::none();
     let mut frame_start_master: u64 = 0;
+    let mut frame_start_lag: u64 = 0;
+    let mut pending_power = false;
     let mut in_frame = false;
 
     loop {
@@ -755,11 +796,14 @@ fn run_normal(
             break;
         }
         if !in_frame {
+            pending_power = false;
             if !pure_event_movie {
                 if state.completed_frames > 0 && cur_frame.power {
                     if !power_cycle(nes, out, image, power_on, region, revision_override, options.wav.is_some()) {
                         return ExitCode::FAILURE;
                     }
+                    state.held_at_fetch = false;
+                    pending_power = true;
                     if let Some(ref mut cov) = state.coverage {
                         cov.on_power_cycle();
                     }
@@ -767,26 +811,29 @@ fn run_normal(
                 active_input = Input { pads: cur_frame.pads, reset: cur_frame.reset };
             }
             frame_start_master = state.total_master;
+            frame_start_lag = state.lag_frames;
             in_frame = true;
             if can_use_fast_path(events, event_idx, state.total_cycles, frame_cycle_bound, pure_event_movie, &state, options) {
-                if !step_fast_frame(nes, out, &mut state, active_input, frame_start_master, cur_frame, options) {
+                if !step_fast_frame(nes, out, &mut state, active_input, pending_power, frame_start_master, frame_start_lag, cur_frame, options) {
                     return ExitCode::FAILURE;
                 }
+                pending_power = false;
                 cur_frame = frame_for(loaded_movie, state.completed_frames);
                 in_frame = false;
                 continue;
             }
         }
-        if !apply_cycle_events(events, &mut event_idx, &mut active_input, nes, out, image, power_on, region, revision_override, &mut state, options) {
+        if !apply_cycle_events(events, &mut event_idx, &mut active_input, &mut pending_power, nes, out, image, power_on, region, revision_override, &mut state, options) {
             return ExitCode::FAILURE;
         }
         let prev_frame = nes.frames();
-        state.tracker.on_cycle_input(active_input.pads);
+        state.tracker.on_cycle_input(active_input.pads, active_input.reset, pending_power);
+        pending_power = false;
         if !step_one_cycle(nes, out, &mut state, active_input, options) {
             return ExitCode::FAILURE;
         }
         if nes.frames() != prev_frame {
-            if !finish_frame(nes, out, &mut state, frame_start_master, cur_frame, pure_event_movie, options) {
+            if !finish_frame(nes, out, &mut state, frame_start_master, frame_start_lag, cur_frame, pure_event_movie, options) {
                 return ExitCode::FAILURE;
             }
             cur_frame = frame_for(loaded_movie, state.completed_frames);
@@ -812,11 +859,14 @@ fn step_one_cycle(
         // An instruction takes at least two cycles, so two fetch cycles in
         // a row are one fetch that a DMA is holding: trace it once, with the
         // cycle at which it was first attempted.
-        if options.trace && !state.held_at_fetch {
-            trace(nes, &mut state.trace_lines);
-            if state.trace_lines.len() >= 65536 {
-                crate::print(&state.trace_lines);
-                state.trace_lines.clear();
+        if !state.held_at_fetch {
+            state.tracker.on_fetch(nes.cpu.pc);
+            if options.trace {
+                trace(nes, &mut state.trace_lines);
+                if state.trace_lines.len() >= 65536 {
+                    crate::print(&state.trace_lines);
+                    state.trace_lines.clear();
+                }
             }
         }
         state.held_at_fetch = true;
