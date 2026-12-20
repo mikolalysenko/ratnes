@@ -343,6 +343,116 @@ what `crates/ppu` proves for the PPU-dependent obligations and what remains in
   - `specs/Sprites.antt` initially initialized `attr = replicate 8 255` instead of
     `replicate 8 0` (the code initializes `[0; 8]`).
 
+## PAL and Dendy
+
+Changes from the region audit (issue #28), proved step by step as `sem-ppu4`. `vblank_start_line`
+is **not** changed here (Dendy line `291` is #27, tracked separately).
+
+### Step 1: `$2002` VBL/NMI suppression on PAL and Dendy
+
+- **Wiki:**
+  - [PPU_registers#Vblank_flag](https://www.nesdev.org/wiki/PPU_registers#Vblank_flag): reading
+    `$2002` on the exact dot before VBL is set reads `0`, clears the flag, and can suppress NMI
+    on NTSC, PAL, and Dendy (on Dendy it can even drop every frame).
+  - [PPU_frame_timing](https://www.nesdev.org/wiki/PPU_frame_timing): *"Only the NTSC PPU is
+    covered, though most probably applies to the PAL PPU."*
+- **Implemented:** Set `vblank_suppress_enabled = true` for `Region::Pal` and `Region::Dendy`
+  in `crates/ppu/src/timing.rt` and `crates/ppu/specs/Timing.antt`; updated the stale comment in
+  `crates/ppu/src/registers.rt:123`.
+- **Test:** `tests/test_ppu_regions.py` (`VblankSuppressionTests`, `ppucheck --region pal|dendy`):
+  failed on both regions before (`dot 1 should keep NMI=0`: `'1' != '0'`), passed after (`2/2 OK`).
+- **`UNPINNED`:** Exact 3-dot suppression window width (dots `1..=3`) on PAL and Dendy is measured
+  only on NTSC.
+- **Verification:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu4` ->
+  `proved: every goal of proof/sem-ppu4 at d7d8f5486b594954306da6b5185932f338d7fcc2`.
+
+### Step 2: Forced OAM refresh on the 2C07 (PAL only, scanlines `265..=310`)
+
+- **Wiki:**
+  - [PPU_OAM#Dynamic_RAM_decay](https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay):
+    *"the 2C07 (PAL PPU) forcibly refreshes OAM during scanlines 265 through 310 (starting 24
+    scanlines after the start of NMI), incrementing the OAM address once every 2 pixels (except
+    at pixel 0)."*
+  - [Cycle_reference_chart](https://www.nesdev.org/wiki/Cycle_reference_chart): OAM can be
+    written on PAL *"Only during the first 24 scanlines after NMI (approximately 2557 CPU
+    cycles)"*; Dendy is *"Like NTSC"*.
+- **Implemented:** Added `forced_oam_refresh: bool` to `RegionTiming` (not `Ppu`, so no savestate
+  change): `true` only for `Region::Pal`. In `Ppu::tick` / `ppu_tick_idle`, lines `265..=310`
+  with `dot >= 1 && (dot & 1) == 0` increment `oam_addr` by 1 (wrapping mod 256). In
+  `write_oam_data` / `reg_write_oam_data` (which also serves OAM DMA `$4014` via
+  `crates/nes/src/lib.rt:539`), writes during PAL lines `265..=310` do not write OAM and
+  perform the coarse increment `(oam_addr + 4) & 0xFC`.
+- **Test:** `tests/test_ppu_regions.py` (`PalForcedOamRefreshTests`): both PAL tests failed
+  before (`'10' != 'BA'`, `'AA' != '00'`), all 5 tests pass after (`5/5 OK`). Dendy is unaffected.
+- **`UNPINNED`:** Exact dot parity (`dot & 1 == 0` vs `1`), dot `340` edge, exact `$2004` write
+  glitch (`+4 & $FC` vs ignored write), and exact `$2004` read byte during PAL forced refresh.
+- **Verification:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu4` ->
+  `proved: every goal of proof/sem-ppu4 at 317091ac271889288b7ae70a0e94a988ff909780`.
+
+### Step 3: PAL and Dendy 252×239 black border
+
+- **Wiki:**
+  - [PAL_video](https://www.nesdev.org/wiki/PAL_video) and
+    [PPU_rendering#PAL](https://www.nesdev.org/wiki/PPU_rendering#PAL): on PAL (2C07) and Dendy
+    (UA6538), the active picture is **252×239**: scanline `0` and columns `0..=1` and
+    `254..=255` are always unemphasized black (unaffected by emphasis or greyscale). Internal
+    rendering, sprite evaluation, and sprite-0 hit are unaffected.
+- **Implemented:** Added `is_border_pixel` in `crates/ppu/src/lib.rt` and
+  `crates/ppu/specs/Ppu.antt` (re-exported in `specs/Lib.antt`), used in `emit_pixel` and
+  `flush_pixel` to write unemphasized black (`0x000F`) for `y == 0 || x < 2 || x >= 254` on
+  `Region::Pal` and `Region::Dendy`. Internal rendering, `out_pipe`, and `sprite0_hit_pending`
+  are untouched. No PAL picture verdicts exist in `tests/expected/pictures.txt`.
+- **Test:** `tests/test_ppu_regions.py` (`PalDendyBorderTests`): all 3 PAL/Dendy border tests
+  failed before (`'1C0' != '00F'`, `'016' != '00F'`), all 9 tests pass after (`9/9 OK`),
+  including verifying `s0=1` when sprite 0 hits at `(0, 1)` inside the left border.
+- **`UNPINNED`:** No PAL/Dendy hardware test ROM pins the border crop yet.
+- **Verification:** `RATNES_PROVE_LINES=2000 tools/prove.sh sem-ppu4` ->
+  `proved: every goal of proof/sem-ppu4 at 035fa4fe7b706afe7a1e47b7f15107c3be799299`.
+
+### Step 4: Warm-up end instant
+
+- **Wiki:**
+  - [PPU_power_up_state](https://www.nesdev.org/wiki/PPU_power_up_state): *"This reset signal
+    is set on reset and cleared at the end of VBlank, by the same signal that clears the
+    VBlank, sprite 0, and overflow flags."*
+- **Finding:** `crates/ppu/src/timing.rt:204` (`finish_frame`) clears `warming_up = false` at
+  the end of the pre-render line rather than dot 1 of the pre-render line (~1 scanline late on
+  all regions).
+- **Test ROMs pinning NTSC:** **None** in `tests/` or `tests/expected/` (`tests/test_ppu.py:269`
+  only checks `warm=1` during frame 0 and `warm=0` after `FRAME_DOTS`; `tests/test_coverage.py:58`
+  only checks an early frame-0 write is ignored).
+- **Action:** Left unchanged on all regions (no behaviour change on NTSC) and marked `UNPINNED`
+  in `crates/ppu/src/timing.rt:204`.
+
+### Step 5: The three failing pictures (investigation only; no code change)
+
+- **`blargg_ppu_tests_2005.09.15b/power_up_palette.nes` (`fail $02`):**
+  Blargg's `readme.txt` explicitly says: *"Reports whether initial values in palette at
+  power-up match those that my NES has. These values are probably unique to my NES. 1) Palette
+  matches, 2) Palette differs from table."* `ratnes` intentionally defaults
+  `Ppu::power_on_palette` to all zeros (`docs/nondeterminism.md`). Not a PPU bug.
+- **`scanline/scanline.nes` and `scanline-a1/scanline.nes` (`fail frame 120: 0 err px; frame 121: 10 err px`):**
+  All 10 error pixels on frame 121 are white pixels in **`test1`** (`y = 53, 59, 65, 67, 77,
+  83, 89, 91`, toggling `$2001` bit 3), all at **`x = 200..201`** (the left edge of the first
+  star tile `******` at `x = 200..247`). `test2` (`$2000` bit 4) and `test3` (`$2005/$2006`)
+  have **0** error pixels on both frames.
+  Tracing `C500` (NMI entry), `C513` (`STA $4014` OAM DMA), and `C540` (`STA $2001 = $16` in
+  `test1` on scanline 53) shows a 4-frame jitter cycle from `JMP waitframe` (3 CPU cycles =
+  9 dots) and alternating 513/514-cycle OAM DMA parity:
+  - Normal frames (e.g. `f120`): NMI enters at `(241, 27)` or `(241, 28)`, `C540` starts at
+    `dot = 182..185` (writing `$2001 = $16` at `dot = 192..195`), before `x = 200` -> **0 errors**.
+  - Every 4th frame (including `f121`): NMI enters at `(241, 34)` (`+7` dots), OAM DMA takes
+    `+1` cycle (`8464` vs `8463` cycles from `C500` to scanline 53, `+3` dots), and the preceding
+    even frame did not skip a dot (`+1` dot) -> `+11` dots total: `C540` starts at `dot = 193`,
+    writing `$2001 = $16` at **`dot = 203`**. Even with zero `mask_delay` and zero `out_pipe`,
+    a write at `dot = 203` still renders pixels `x = 200` and `x = 201` with BG enabled.
+  - Setting `skip_last_dot` to `340` made both `scanline` pictures pass only because disabling
+    the odd-frame skip changed the frame length from `89,341`/`89,342` to always `89,342`,
+    shifting the 4-frame `JMP waitframe` / OAM DMA parity so frame 121 missed `(241, 34)`.
+  - **No code change made** (`scanline.asm` does not synchronize NMI entry against `JMP waitframe`
+    or OAM DMA parity). Also note `test1` toggles `$2001` between `$1E` and `$16`, keeping bit 4
+    (sprites) set, so `rendering_active` stays `true` and `mask_delay` is not even involved.
+
 ## Verification (`sem-ppu3`)
 
 - **`//crates/ppu:ppu` proofs:**
