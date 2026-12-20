@@ -1,0 +1,117 @@
+//! Split the expensive part of R3 while sharing a single immutable
+//! certificate. Thread creation is confined to the host.
+#![dialect(Rust)]
+
+use crate::abs_step::StepOut;
+use crate::cert::{
+    Certificate, CertError, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT,
+    check_all_states_member_raw, check_init_member_raw, check_member_split_raw,
+    check_member_stepped_raw, new_worklist, parse_cert_tables, validate_structure_raw,
+};
+use crate::cert_packed::validate;
+
+pub struct Plan {
+    cert: Certificate,
+    flags: u16,
+    off: usize,
+    count: usize,
+    raw: bool,
+}
+
+fn load(meta: &[u8], data: &[u8], raw: bool) -> Result<Plan, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures parsed {
+        (p : types.batch-Plan) → result ≡ Ok p →
+            specs.batch.Header meta.now p × (p.raw ≡ true → p.off + p.count * 4 ≤ length data.now)
+    }
+{
+    let (cert, flags, off, count) = parse_cert_tables(meta, true, false)?;
+    if raw {
+        return Ok(Plan { cert, flags, off, count, raw: true });
+    }
+    if count != 0 {
+        return Err(CertError::BadCount);
+    }
+    let n = validate(data)?;
+    Ok(Plan { cert, flags, off: 0, count: n, raw: false })
+}
+
+pub fn prepare(prg: &[u8], meta: &[u8], data: &[u8], raw: bool) -> Result<Plan, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures ready {
+        (p : types.batch-Plan) → result ≡ Ok p → specs.batch.Ready prg.now meta.now data.now p
+    }
+{
+    let p = load(meta, data, raw)?;
+    if prg.is_empty() {
+        return Err(CertError::EmptyPrg);
+    }
+    if p.cert.prg_len != 0 && (p.cert.prg_len as usize) != prg.len() {
+        return Err(CertError::PrgLengthMismatch);
+    }
+    validate_structure_raw(&p.cert, data, p.off, p.count, p.raw, true)?;
+    check_all_states_member_raw(&p.cert, data, p.off, p.count, p.raw)?;
+    check_init_member_raw(prg, &p.cert, data, p.off, p.count, p.raw)?;
+    Ok(p)
+}
+
+fn member(
+    prg: &[u8], data: &[u8], p: &Plan, i: usize, out: &mut Vec<StepOut>, wl: &mut Worklist,
+) -> Result<(), CertError>
+    requires checked { specs.batch.Valid prg.now data.now p.now }
+    requires index { i < length p.now.cert.members }
+    requires sizes { (length wl.old.ex_buckets ≡ 16384) × (length wl.old.wl_buckets ≡ 4096) }
+    ensures lengths { (length wl.new.ex_buckets ≡ 16384) × (length wl.new.wl_buckets ≡ 4096) }
+    ensures valid {
+        result ≡ Ok tt → specs.MemberOk prg.now (specs.batch.table p.now data.now) i
+    }
+{
+    let kind = p.cert.members[i].kind;
+    if kind == KIND_ZERO {
+        return Ok(());
+    }
+    if kind == KIND_SPLIT {
+        return check_member_split_raw(&p.cert, data, p.off, p.count, p.raw, i);
+    }
+    check_member_stepped_raw(prg, &p.cert, data, p.off, p.count, p.raw, i, out, wl)
+}
+
+fn owner(i: usize) -> bool
+    ensures lane { result ≡ specs.batch.owner i }
+{
+    i % 2 == 1
+}
+
+pub fn check(prg: &[u8], data: &[u8], p: &Plan, odd: bool) -> Result<(), CertError>
+    requires checked { specs.batch.Valid prg.now data.now p.now }
+    ensures valid {
+        result ≡ Ok tt → specs.batch.Lane prg.now data.now p.now odd
+    }
+{
+    let mut wl = new_worklist();
+    let mut out: Vec<StepOut> = Vec::new();
+    let mut i = 0;
+    while i < p.cert.members.len() {
+        if owner(i) == odd {
+            member(prg, data, p, i, &mut out, &mut wl)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Both complementary lanes must have succeeded on exactly this parse.
+pub fn conclude(prg: &[u8], meta: &[u8], data: &[u8], p: Plan) -> VerifiedClaim
+    requires header { specs.batch.Ready prg.now meta.now data.now p }
+    requires members { specs.batch.Both prg.now data.now p }
+    ensures r3 { specs.batch.Sound prg.now meta.now result }
+{
+    VerifiedClaim {
+        bound_t: p.cert.bound_t,
+        flags: p.flags,
+        wait_for_start: p.cert.wait_for_start,
+        require_dmc_silent: p.cert.require_dmc_silent,
+        prg_len: p.cert.prg_len,
+        goals: p.cert.goals,
+    }
+}

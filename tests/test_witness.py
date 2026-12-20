@@ -1,4 +1,4 @@
-"""Check a winning prefix directly from an image and two bytes per frame."""
+"""Check a winning prefix directly from an image and either pad pairs or a native RNM."""
 import hashlib
 import re
 import subprocess
@@ -25,11 +25,11 @@ def program(code=READ):
     return prg
 
 
-def gated_game():
+def gated_game(n=2):
     # Let PPU warm-up finish before enabling NMI. CLV normalizes
     # the remaining V bit from the two status reads. The two calls
     # to the counter can then run in consecutive paid frames.
-    rom = bytearray(lift.controller_rom(n=2))
+    rom = bytearray(lift.controller_rom(n=n))
     reset = bytes.fromhex("78 a2ff 9a 2c0220 10fb 2c0220 10fb b8 a980 8d0020 4c1480")
     rom[16:16+len(reset)] = reset
     return bytes(rom)
@@ -55,6 +55,40 @@ def gated_cert(goals=((1, 1, 255),), bound=2, wait=True, silent=True, size=16384
     return lift.pack_cert(bound_t=bound, goals=list(goals), members=members,
                           wait_for_start=wait, require_dmc_silent=silent,
                           max_nodes=16384, input_nodes=nodes, extra_targets=lt + ht, prg_len=size)
+
+
+def affine_cert(n, *, bound=None, debit=0, wait=True, silent=True, goals=((1, 1, 255),)):
+    """Four rows independent of n. Once started, price the remaining increments."""
+    from tests.test_liftcheck_pot import WORD_8BIT, pack_cert_v2, pot_const, pot_up
+
+    assert 2 <= n <= 255
+    low, lt = lift.build_pad0_bit_dag(start_targets=[2, 3], no_start_targets=[1, 2])
+    high, ht = lift.build_pad0_bit_dag(start_targets=[2, 3], no_start_targets=[2, 3])
+    nodes = list(low)
+    for tag, bit, width, a, b in high:
+        if tag == lift.INPUT_SPLIT:
+            nodes.append((tag, bit, width, a + len(low), b + len(low)))
+        else:
+            nodes.append((tag, bit, width, a + len(lt), b))
+    active = lift.nmi_entry_member(h=0, count_val=0, targets=[], started=lift.TB_TRUE,
+                                   input_root=len(low), idle_pc=0x8014)
+    # The watched byte is a range. Requiring a fixed value here
+    # would lose the induction step after the first increment.
+    active["ram"] = [entry for entry in active["ram"] if entry[0] != 0]
+    members = [
+        lift.power_on_member(h=n, targets=[1, 2], started=lift.TB_FALSE),
+        lift.nmi_entry_member(h=n, count_val=0, targets=[], started=lift.TB_FALSE,
+                              input_root=0, idle_pc=0x8014),
+        active,
+        lift.all_states_member(),
+    ]
+    # One frame has already been paid on the first Start. After
+    # n-2 increments the following tick discharges the last unit.
+    price = pot_up(0, WORD_8BIT, 0, n - 2, n - 1 + debit, 1)
+    return pack_cert_v2(n if bound is None else bound, goals, members,
+                        [pot_const(), pot_const(), price, pot_const()],
+                        wait_for_start=wait, require_dmc_silent=silent, max_nodes=16384,
+                        input_nodes=nodes, extra_targets=lt + ht)
 
 
 def expected_lower():
@@ -121,6 +155,10 @@ class WitnessTests(unittest.TestCase):
         for image, reason in [
             (b"invalid", "Image"),
             (ines(program(), mapper=1), "Mapper"),
+            # Mapper zero also names NROM-368. The lifted address
+            # map omits its extension, regardless of header format.
+            (ines(program() * 3, chr_data=bytes(8192)), "Mapper"),
+            (nes2(program() * 3, chr_data=bytes(8192)), "Mapper"),
             (nes2(program(), timing=1), "Region"),
             (nes2(program(), timing=3), "Region"),
             (ines(program("02")), "Unchecked"),
@@ -224,6 +262,29 @@ class BracketTests(unittest.TestCase):
         self.assertEqual((r["start"], r["alignment"], r["ane"], r["lxa"], r["reload"]),
                          ("0", "1", "1", "2", "false"))
 
+    def test_affine_counter(self):
+        # One interval covers all live counter values. The upper
+        # bound is checked on the console, including the free wait.
+        sizes = set()
+        for n in (2, 5, 40):
+            with self.subTest(n=n):
+                blob = affine_cert(n)
+                sizes.add(len(blob))
+                h, r = self.check(blob, film=bytes(10) + bytes([8, 0]) * n,
+                                  goal=(0, n, 1, 1), image=gated_game(n))
+                self.assertEqual((h["lower"], h["upper"], h["equal"]), (str(n), str(n), "true"))
+                self.assertEqual((r["start"], r["billed"], r["ram[0]"]), ("5", str(n), str(n)))
+        self.assertEqual(len(sizes), 1)
+
+    def test_affine_terms_are_checked(self):
+        good = affine_cert(2)
+        for blob in (good[:-1], good + b"\0", good[:-64], affine_cert(2, bound=3),
+                     affine_cert(2, debit=-1)):
+            self.check(blob, fail=(2, "Certificate"))
+        for blob in (affine_cert(2, silent=False), affine_cert(2, wait=False)):
+            self.check(blob, fail=(2, "Flags"))
+        self.check(good, goal=(0, 2, 1, 0), fail=(4, "Goal"))
+
     def test_implication(self):
         # The RAM[1] comparison alone suffices, even masked to bit 0.
         h, _ = self.check(gated_cert(goals=((1, 1, 1),)), goal=(1, 1, 0, 2))
@@ -298,3 +359,156 @@ class BracketTests(unittest.TestCase):
                     p = subprocess.run(args, cwd=tmp, capture_output=True, text=True, timeout=30)
                     self.assertEqual(p.returncode, 0, p.stderr)
                     self.assertEqual(p.stdout.strip(), expected_lower())
+
+
+class CycleTests(unittest.TestCase):
+    header = ("rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\n"
+              "port0 gamepad\nport1 gamepad\nport2 none\n")
+    wait = "f . ........ ........\n"
+    both = "f . .......A .......A\n"
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.rom = Path(d.name) / "inputs.nes"
+        self.rom.write_bytes(ines(program()))
+        self.movie = Path(d.name) / "input.rnm"
+        self.cert = Path(d.name) / "file.rlft"
+
+    def check(self, body, target=(16, 1, 17, 1), *, fail=None, cert=None, header=None):
+        self.movie.write_text((self.header if header is None else header) + body, encoding="utf-8")
+        if cert is not None:
+            self.cert.write_bytes(cert)
+            args = ["bracket", self.rom, self.cert]
+        else:
+            args = ["witness", self.rom]
+        p = subprocess.run([LIFTCHECK, *args, self.movie, *map(str, target), "--cycles"],
+                           capture_output=True, text=True, timeout=30)
+        if fail is not None:
+            self.assertEqual(p.returncode, fail[0], (p.stdout, p.stderr))
+            self.assertIn(fail[1], p.stderr)
+            self.assertEqual(p.stdout, "")
+            return
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        lines = p.stdout.splitlines()
+        self.assertEqual(len(lines), 1 + int(cert is not None))
+        self.assertTrue(lines[-1].startswith("witness "), p.stdout)
+        r = dict(s.split("=") for s in lines[-1].split()[1:])
+        self.assertEqual(r["source"], "rnm-cycles")
+
+        # Independent CLI playback must hit the same frame ends and charge
+        # Start using the inputs that actually drove a cycle.
+        a, x, b, y = target
+        replay = ("run", self.rom, "--movie", self.movie, "--frames", r["frames"],
+                  "--hash-every", 1, "--peek", f"{a:04X},{b:04X}")
+        run = ratnes(*replay, "--split", "first=press-any:T")
+        if r["start"] == "none":
+            # run requires all requested splits to occur. Assert that
+            # exact failure before replaying without a required press.
+            self.assertEqual(run.returncode, 1)
+            self.assertEqual(run.stderr, b"ratnes: split 'first' did not occur during the run\n")
+            self.assertNotIn(b"split first ", run.stdout)
+            run = ratnes(*replay)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        times = re.findall(rb"^hash frame=\d+ cycles=(\d+)", run.stdout, re.M)
+        self.assertEqual(len(times), int(r["frames"]))
+        self.assertEqual(r["cycles_mod64"], times[-1].decode())
+        self.assertIn(f"peek {a:04X}={x:02X}".encode(), run.stdout)
+        self.assertIn(f"peek {b:04X}={y:02X}".encode(), run.stdout)
+        start = re.search(rb"^split first at=start frame=(\d+)", run.stdout, re.M)
+        self.assertEqual(r["start"], start[1].decode() if start else "none")
+        if cert is None:
+            return r
+        self.assertTrue(lines[0].startswith("bracket "), p.stdout)
+        return r, dict(s.split("=") for s in lines[0].split()[1:])
+
+    def test_simultaneous_and_frame_precedence(self):
+        # Overwritten Start never drives a cycle, either at boot or
+        # just as a new frame supplies its own controls.
+        r = self.check(self.wait + "e 0 . ....T... ........\ne 0 . .......A .......A\n")
+        self.assertEqual((r["last"], r["start"], r["billed"]), ("0", "none", "0"))
+        r = self.check(self.wait + "f . ....T... ........\n"
+                       "e 27395 . ........ ....T...\ne 27395 . .......A .......A\n")
+        self.assertEqual((r["last"], r["start"], r["billed"]), ("1", "none", "0"))
+        self.check(self.both + "e 0 . ........ ........\n", fail=(3, "NoMatch"))
+
+    def test_pulse_on_either_pad(self):
+        for pads in ("....T... ........", "........ ....T..."):
+            with self.subTest(pads=pads):
+                for t in (1, 27394, 27395):
+                    changes = f"e {t} . {pads}\ne {t+1} . ........ ........\n"
+                    r = self.check(self.wait * 2 + self.both + changes)
+                    first = int(t >= 27395)
+                    self.assertEqual((r["frames"], r["start"], r["billed"]),
+                                     ("3", str(first), str(3 - first)))
+        # A transient mid-frame hit gives no victory. With a finite
+        # frame list, an event just past the end cannot rescue it.
+        self.check(self.both + "e 22000 . ........ ........\ne 27395 . .......A .......A\n",
+                   fail=(3, "NoMatch"))
+
+    def test_pure_event_duration_and_hold(self):
+        down = "e 0 . .......A .......A\n"
+        self.check("", fail=(3, "NoMatch"))
+        self.check(down + "e 27393 . .......A .......A\n", fail=(3, "NoMatch"))
+        r = self.check(down + "e 27394 . .......A .......A\n")
+        self.assertEqual((r["last"], r["cycles_mod64"]), ("0", "27395"))
+        # This program delays its first poll until frame 1.
+        delay = "a220 a000 88 d0fd ca d0f8"
+        jump = f"4c{len(bytes.fromhex(delay)):02x}80"
+        self.rom.write_bytes(ines(program(delay + READ[:-6] + jump)))
+        held = down + "e 58000 . ........ ........\n"
+        self.assertEqual(self.check(held)["last"], "1")
+        self.check(self.wait * 2 + held, fail=(3, "NoMatch"))
+
+    def test_paired_movie(self):
+        self.rom.write_bytes(gated_game())
+        game = self.wait * 5 + "f . ....T... ........\n" * 2
+        r, h = self.check(game, (0, 2, 1, 1), cert=gated_cert())
+        self.assertEqual((h["lower"], h["upper"], h["equal"]), ("2", "2", "true"))
+        self.assertEqual((r["start"], r["frames"], r["cycles_mod64"]), ("5", "7", "206079"))
+        # A one-cycle press during the free opening makes the bill
+        # larger, even though this program never reads the second pad.
+        pulse = "e 27 . ........ ....T...\ne 28 . ........ ........\n"
+        r, h = self.check(game + pulse, (0, 2, 1, 1), cert=gated_cert())
+        self.assertEqual((h["lower"], h["upper"], h["equal"]), ("2", "7", "false"))
+        self.assertEqual((r["start"], r["last"]), ("0", "6"))
+        self.check(game, (0, 2, 1, 0), cert=gated_cert(), fail=(4, "Goal"))
+        self.check(game, (0, 2, 1, 1), cert=gated_cert(bound=3), fail=(2, "Certificate"))
+
+    def test_affine_paired_movie(self):
+        self.rom.write_bytes(gated_game(5))
+        game = self.wait * 5 + "f . ....T... ........\n" * 5
+        r, h = self.check(game, (0, 5, 1, 1), cert=affine_cert(5))
+        self.assertEqual((h["lower"], h["upper"], h["equal"]), ("5", "5", "true"))
+        self.assertEqual((r["start"], r["billed"], r["ram[0]"]), ("5", "5", "5"))
+        self.check(game, (0, 5, 1, 1), cert=affine_cert(5, bound=6), fail=(2, "Certificate"))
+
+    def test_power_on_palette(self):
+        zero = self.header + "power-on.palette zero\n"
+        preset = self.header + "power-on.palette blargg-nes\n"
+        self.check(self.both, header=zero)
+        self.check(self.both, header=preset, fail=(1, "Profile"))
+        self.rom.write_bytes(gated_game())
+        game = self.wait * 5 + "f . ....T... ........\n" * 2
+        self.check(game, (0, 2, 1, 1), cert=gated_cert(), header=zero)
+        self.check(game, (0, 2, 1, 1), cert=gated_cert(), header=preset, fail=(1, "Profile"))
+
+    def test_reject_commands_and_wrong_movie(self):
+        for flag in ("r", "p", "rp"):
+            for cmd in (f"f {flag} ........ ........\n", f"e 11 {flag} ........ ........\n"):
+                with self.subTest(cmd=cmd):
+                    self.check(self.both + cmd, fail=(1, "Command"))
+        self.check(self.both + "e 9 . ........ ........\ne 3 . ........ ........\n",
+                   fail=(1, "invalid RNM"))
+        self.check(self.both, header=self.header.replace("ntsc", "pal"), fail=(1, "Profile"))
+        self.check(self.both, header=self.header.replace("fill:00", "fill:01"), fail=(1, "Profile"))
+        self.check(self.both, header=self.header + "rom-sha256 " + "a" * 64 + "\n",
+                   fail=(1, "SHA-256 mismatch"))
+        self.check(self.both, header=self.header + "rom-md5 " + "b" * 32 + "\n",
+                   fail=(1, "MD5 mismatch"))
+        self.check("f . .......A -\ne 0 . .......A .......A\n",
+                   header=self.header.replace("port1 gamepad", "port1 none"),
+                   fail=(1, "unplugged"))
+        self.rom.write_bytes(ines(program("02")))
+        self.check(self.both, fail=(5, "Unchecked"))

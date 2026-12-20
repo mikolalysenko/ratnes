@@ -290,6 +290,63 @@ class Bk2ConverterTests(unittest.TestCase):
         self.assertIn("power-on.ram stripes\n", r_ov)
         self.assertIn("power-on.alignment 7\n", r_ov)
 
+    def test_empty_logkey_inferred_from_sync_settings(self):
+        # Matches BizHawk Bk2Controller.cs (falls back to default NesHawk
+        # ControllerDefinition when LogKey is empty): Power, Reset, P1, P2.
+        bk2_data = make_bk2_bytes(
+            logkey="LogKey:",
+            sync_settings={
+                "o": {
+                    "Controls": {
+                        "Famicom": False,
+                        "NesLeftPort": "ControllerNES",
+                        "NesRightPort": "ControllerNES",
+                        "FamicomExpPort": "UnpluggedFam",
+                    }
+                }
+            },
+            frames=[
+                "|..|........|........|",
+                "|P.|...R...A|..L...B.|",
+                "|.r|U...S...|.....s..|",
+            ],
+        )
+        rnm_text = bk2_to_rnm.convert_bk2_bytes(bk2_data)
+        lines = rnm_text.splitlines()
+        self.assertIn("port0 gamepad", lines)
+        self.assertIn("port1 gamepad", lines)
+        self.assertIn(
+            "comment bk2 note empty LogKey; inferred default NesHawk layout", lines
+        )
+        self.assertEqual(
+            [l for l in lines if l.startswith("f ")],
+            [
+                "f . ........ ........",
+                "f p R......A .L....B.",
+                "f r ...UT... .....S..",
+            ],
+        )
+
+    def test_trailing_empty_pipe_segment_allowed(self):
+        # Matches BizHawk Bk2Controller.SetFromMnemonic skipping extra trailing '|'.
+        bk2_data = make_bk2_bytes(
+            logkey="LogKey:#Power|Reset|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|",
+            frames=[
+                "|..|........|",
+                "|..|...R...A||",
+                "|..|........|||",
+            ],
+        )
+        rnm_text = bk2_to_rnm.convert_bk2_bytes(bk2_data)
+        self.assertEqual(
+            [l for l in rnm_text.splitlines() if l.startswith("f ")],
+            [
+                "f . ........ -",
+                "f . R......A -",
+                "f . ........ -",
+            ],
+        )
+
     def test_roundtrip_replay_pads_reset_and_power(self):
         rom_bytes = build_two_pad_probe_rom(pal=False)
         rom_path = self._save("probe.nes", rom_bytes)
@@ -398,6 +455,31 @@ class Bk2ConverterTests(unittest.TestCase):
             "reset_cycle_column": make_bk2_bytes(
                 logkey="LogKey:#Reset Cycle|Power|Reset|#P1 A|",
                 frames=["|    0,..|.|"],
+            ),
+            "localized_power_column": make_bk2_bytes(
+                logkey="LogKey:#电源|重设|#P1 A|",
+                frames=["|..|.|"],
+            ),
+            "empty_logkey_no_syncsettings": make_bk2_bytes(
+                logkey="LogKey:",
+                frames=["|..|........|........|"],
+            ),
+            "empty_logkey_quicknes": make_bk2_bytes(
+                headers={"Core": "QuickNES"},
+                logkey="LogKey:",
+                sync_settings={
+                    "Controls": {
+                        "Famicom": False,
+                        "NesLeftPort": "ControllerNES",
+                        "NesRightPort": "ControllerNES",
+                        "FamicomExpPort": "UnpluggedFam",
+                    }
+                },
+                frames=["|..|........|........|"],
+            ),
+            "extra_nonempty_group": make_bk2_bytes(
+                logkey="LogKey:#Power|Reset|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|",
+                frames=["|..|........|.|"],
             ),
             "fds_column": make_bk2_bytes(
                 logkey="LogKey:#Reset|Power|#FDS Eject|",
