@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+// Optional observer for proof consumers. It only reads the old CPU
+// and DMA, and the internal data bus returned by the ordinary cycle.
+// https://www.nesdev.org/wiki/DMA
+// https://www.nesdev.org/wiki/CPU_interrupts
+// https://www.nesdev.org/wiki/Open_bus_behavior
+use crate::{Input, Nes, Output};
+use crate::dma::BusOwner;
+use cpu::monitor::{supported, official};
+
+fn granted(nes: &Nes) -> bool
+    ensures fetch { specs.watch.Receives nes.now → result ≡ true }
+{
+    if !nes.cpu.sync() {
+        return false;
+    }
+    let mut dma = nes.dma;
+    match dma.step(false, nes.apu.odd_cycle) {
+        BusOwner::Cpu => true,
+        _ => false,
+    }
+}
+
+fn admits(reset: bool, ready: bool, read: bool, valid: bool) -> bool
+    ensures pass {
+        result ≡ true → (reset ≡ false) × (ready ≡ true) × (read ≡ true → valid ≡ true)
+    }
+{
+    !reset && ready && (!read || valid)
+}
+
+fn cycle(nes: &mut Nes, input: Input, out: &mut Output) -> bool
+    ensures region { (nes.new.region ≡ nes.old.region) × (nes.new.ppu.region ≡ nes.old.ppu.region) }
+    ensures rom { nes.new.cart.rom ≡ nes.old.cart.rom }
+    ensures wait_step {
+        ((specs.cpu_div nes.old.region < nes.old.clock.ppu_wait) → (nes.new.clock.ppu_wait ≡ nes.old.clock.ppu_wait - specs.cpu_div nes.old.region))
+        × ((nes.old.clock.ppu_wait ≤ specs.cpu_div nes.old.region) → (1 ≤ nes.new.clock.ppu_wait) × (nes.new.clock.ppu_wait ≤ specs.ppu_div nes.old.region))
+    }
+    ensures progress {
+        (¬ (nes.new.counters.vblanks ≡ nes.old.counters.vblanks))
+        ⊎ ((nes.new.counters.vblanks ≡ nes.old.counters.vblanks)
+            × (specs.dots_to_vblank nes.new.ppu.region nes.new.ppu.scanline nes.new.ppu.dot ≤ specs.dots_to_vblank nes.old.ppu.region nes.old.ppu.scanline nes.old.ppu.dot)
+            × ((nes.old.clock.ppu_wait ≤ specs.cpu_div nes.old.region) → (specs.dots_to_vblank nes.new.ppu.region nes.new.ppu.scanline nes.new.ppu.dot < specs.dots_to_vblank nes.old.ppu.region nes.old.ppu.scanline nes.old.ppu.dot)))
+    }
+    ensures actual { specs.nes_cycle_post nes.old nes.new out.old out.new input }
+    ensures checked { result ≡ true → specs.watch.Checked nes.old out.old input nes.new }
+{
+    let ready = supported(&nes.cpu);
+    let read = granted(nes);
+    nes.cycle(input, out);
+    let valid = official(nes.internal_bus);
+    admits(input.reset, ready, read, valid)
+}
+
+fn both(a: bool, b: bool) -> bool
+    ensures value { result ≡ (a && b) }
+{
+    a && b
+}
+
+/// Run to the first change of the vblank counter. If any cycle
+/// fails the check, finish the frame and return false. The trace
+/// of ordinary console steps is available for either result.
+pub fn frame(nes: &mut Nes, input: Input, out: &mut Output) -> bool
+    ensures region { (nes.new.region ≡ nes.old.region) × (nes.new.ppu.region ≡ nes.old.ppu.region) }
+    ensures rom { nes.new.cart.rom ≡ nes.old.cart.rom }
+    ensures vblank { ¬ (nes.new.counters.vblanks ≡ nes.old.counters.vblanks) }
+    ensures receipt { specs.nes_run_frame_post nes.old nes.new out.old out.new input }
+    ensures checked { result ≡ true → specs.watch.Frame nes.old input out.old nes.new out.new }
+{
+    let frame = nes.frames();
+    let mut ok = true;
+    while nes.frames() == frame {
+        let checked = cycle(nes, input, out);
+        ok = both(ok, checked);
+    }
+    ok
+}

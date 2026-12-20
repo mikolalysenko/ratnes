@@ -642,16 +642,21 @@ main bottlenecks of round 4 (worklist bucket scanning and duplicating the
 Because round 5 enforces strictly ascending goal addresses (#31 finding 2), the
 pre-round-5 certificates (`boot26.rlft`, `demo100.rlft`, and the 152-frame
 certificate `a77696b5…a07e`) — whose two distinct goal records were serialized in
-descending address order — are now rejected (`BadBounds`). Sorting those two
-4-byte goal records in ascending address order (and updating the private
-generator) produces byte-identical RLFT v1 files with the same members, RAM
-entries, and meaning.
+descending address order — are now rejected (`BadBounds`, verified in `0.373 s`,
+`496,272 KiB` on `a77696b5…a07e`). Sorting those two 4-byte goal records in
+ascending address order (and updating the private generator) produces
+byte-identical RLFT v1 files (`b3c4e4a0…aad6` for the 152-frame file) with the
+same members, RAM entries, and meaning.
 
-| Certificate | Clock convention & flags | Bound `T` | Before (round 4) | After (round 5) |
-|---|---|---:|---|---|
-| Boot (`251,712` B; 32 members, 62,428 RAM) | `from-power-on` (0-based ticks; `flags=0x0002`, `wait_for_start=0`, `require_dmc_silent=1`) | `26` ticks (excludes ticks `0..25`) | `25.350 s`, peak `236,184 KiB` (`-O3` unproved) | `0.826 s`, peak `236,076 KiB` (`-O3` unproved; pending checked run) |
-| Demo throughput (`2,869,424` B; 351 members, 712,099 RAM) | `from-power-on` (0-based ticks; `flags=0x0002`, `wait_for_start=0`, `require_dmc_silent=1`) | `0` ticks | `2.176 s`, peak `50,328 KiB` (`-O3` unproved) | `0.775 s`, peak `11,228 KiB` (`-O3` unproved; pending checked run) |
-| Pre-Start + loading (`507,781,968` B; 107,287 members, 125,315,836 RAM) | `from-start` (1-based theorem clock of `optimality.md`; `flags=0x0003`, `wait_for_start=1`, `require_dmc_silent=1`) | `152` frames (before closing tick) | `1,250 s`, `>1.2 GiB` peak (checked `d183e014`) | `128.023 s`, peak `737,944 KiB` (`-O3` unproved; pending checked run) |
+Measurements below compare round 4 against the round 5 **proof-checked**
+`liftcheck` (`ratnes-checked` artifact from hosted run `50640968824`, SHA-256
+`a7e40786…dc16`) and the unproved `-O3 --whole-program` builder build:
+
+| Certificate | Clock convention & flags | Bound `T` | Before (round 4) | After (round 5, proof-checked) | After (round 5, `-O3 --whole-program`) |
+|---|---|---:|---|---|---|
+| Boot (`251,712` B; 32 members, 62,428 RAM) | `from-power-on` (0-based ticks; `flags=0x0002`, `wait_for_start=0`, `require_dmc_silent=1`) | `26` ticks (excludes ticks `0..25`) | `25.350 s`, peak `236,184 KiB` (`-O3` unproved) | `1.252 s`, peak `236,048 KiB` | `0.826 s`, peak `236,076 KiB` |
+| Demo throughput (`2,869,424` B; 351 members, 712,099 RAM) | `from-power-on` (0-based ticks; `flags=0x0002`, `wait_for_start=0`, `require_dmc_silent=1`) | `0` ticks | `2.176 s`, peak `50,328 KiB` (`-O3` unproved) | `1.232 s`, peak `11,160 KiB` | `0.775 s`, peak `11,228 KiB` |
+| Pre-Start + loading (`507,781,968` B; 107,287 members, 125,315,836 RAM, SHA-256 `b3c4e4a0…aad6`) | `from-start` (1-based theorem clock of `optimality.md`; `flags=0x0003`, `wait_for_start=1`, `require_dmc_silent=1`) | `152` frames (before closing tick) | `1,250 s` (checked `d183e014`) | **`225.059 s`**, peak **`738,192 KiB`** | `128.023 s`, peak `737,944 KiB` |
 
 ### Certificates the checker accepted
 
@@ -741,5 +746,21 @@ Of the seven findings from the independent review (#31):
    reviews (#32) plus 4 round-2 attacks, and the exact largest accepted bounds on
    the four edge-case families (reset/handler preemption, mid-handler controller
    change between strobes, RMW hitting `$2000`, and indexed dummy read hitting
-   `$4016`).
+   `$4016`), confirming every review section-7 mutation is empirically caught.
+
+### Synthetic potential-function member shapes (measurement for future play-phase bounds)
+
+Measuring the five synthetic 6502 patterns that blocked the untrusted C abstract
+step against the proved `check_certificate` (with a minimal 3-instruction reset
+contributing 11 baseline nodes and multi-frame `h = 2 → h = 1` closure):
+
+| Pattern | Closes today? | Smallest RLFT cert & nodes/interrupt | Missing domain operation (if any) & proof cost |
+|---|---|---|---|
+| 1a. Unknown-trip-count RAM clear loop (`LDY $10; LDA #0; STA $0400,Y; DEY; BNE`) | **Yes** | 1 member (25–27 nodes) or 2 members with `KIND_UNTIL_PC` at loop head (`min_until_tick = 0`, ≤ 11 NMI nodes; on `started = true`, any mid-loop `EvTick` charges `+1` frame cost). | None on `started = true`. |
+| 1b. Non-power-of-two `< N` bound (`AND #7; CMP #6; BCS; TAY; LDA rom_tbl,Y`) | **Yes via `KIND_SPLIT`** (no with 1 member) | 13 members (6 splits + 6 exact leaves + 1 dead `{6,7}` leaf, ≤ 11 nodes/leaf). | Masked ROM table join (~30 lines of proof) + unsigned `[lo, hi]` interval (~300–500 lines). |
+| 2a. Indexed RAM store (`STA $0200,Y`, unknown `Y`) | **Yes** | 1 member, ≤ 11 NMI nodes (`AbsBus::write_ram_masked` already handles all 256 slots in 1 step). | None. |
+| 2b. Indirect-Y RAM store with known high byte & unknown low byte (`STA ($06),Y`, `$07 = $05`) | **No** (`UnsupportedStep`) | Fails with 1 member (splitting `$06` needs 256–512 leaves per store). | **Cheapest high-impact extension:** indirect-Y RAM range write when `hi` is known/masked in `$00..$1E`, reusing `AbsBus::write_ram_range` (~40–60 lines of proof). |
+| 3. PPU `$2007` streaming loop (`LDX $02; BEQ; loop: LDA ($00),Y; STA $2007; INY; DEX; BNE`) | **Yes with 1 loop cutpoint** (`OutOfFuel` with 0 cutpoints) | 2 members (`entry` `KIND_UNTIL_PC → loop` + `loop` self-loop with `X, Y` unknown, `min_until_tick = 0`), 11–19 nodes. | None when base `$00:$01` is known (shares 2b's indirect-Y RAM read if base low byte is unknown). |
+| 4. Multi-channel timer loop (`LDX #3; DEC $50,X; BNE; ... DEX; BPL`) | **Yes** | 1 member (50 nodes for 4 channels, `O(2^k)`) or 5 members (`KIND_UNTIL_PC` per channel, ≤ 11 nodes/member, linear `O(k)`). | None (`KIND_UNTIL_PC` at loop head eliminates exponential branching). |
+| 5. Multi-slot object loop + indirect jump table (5 slots × 4-entry `JMP ($0006)`) | **Yes via cutpoint + `KIND_SPLIT`** (no with 1 member) | 36 members (`1` entry + `5 × (3` splits `+ 4` leaves`)`, ≤ 11 nodes/leaf, linear `O(slots × entries)`). | Masked ROM table read + bounded multi-target `JMP (ind)` (~80–120 lines of proof) to avoid per-slot `KIND_SPLIT`. |
 

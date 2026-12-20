@@ -13,7 +13,8 @@ import unittest
 from harness import PPUCHECK, ines
 
 PAL_FRAME_DOTS = 312 * 341  # 106,392
-VBL_DOT = 241 * 341 + 1     # 82,182 (today's vblank_start_line for NTSC/PAL/Dendy)
+VBL_LINE = {"ntsc": 241, "pal": 241, "dendy": 291}
+PRE_RENDER_LINE = {"ntsc": 261, "pal": 311, "dendy": 311}
 
 
 def run_ppucheck(region, *cmds, chr_data=b""):
@@ -54,20 +55,23 @@ class VblankSuppressionTests(unittest.TestCase):
     """
 
     def _check_region(self, region):
-        # Dot 1: reading $2002 returns VBL=0, suppresses VBL set on the tick at (241, 1),
-        # and suppresses NMI.
+        vbl_line = VBL_LINE[region]
+        vbl_dot = vbl_line * 341 + 1
+
+        # Dot 1: reading $2002 returns VBL=0, suppresses VBL set on the tick at
+        # (vbl_line, 1), and suppresses NMI.
         out = run_ppucheck(
             region,
             "warmup 0",
             "w 0 0x80",
-            f"t {VBL_DOT}",      # now at (241, 1), before tick runs
+            f"t {vbl_dot}",      # now at (vbl_line, 1), before tick runs
             "pos",
-            "r 2",               # read $2002 at (241, 1)
-            "t 1",               # run tick at (241, 1)
+            "r 2",               # read $2002 at (vbl_line, 1)
+            "t 1",               # run tick at (vbl_line, 1)
             "nmi",
             "state",
         )
-        self.assertEqual(out[0], "241 1 0")
+        self.assertEqual(out[0], f"{vbl_line} 1 0")
         self.assertEqual(int(out[1], 16) & 0x80, 0, f"{region} dot 1 should read VBL=0")
         self.assertEqual(out[2], "0", f"{region} dot 1 should keep NMI=0")
         st = parse_state(out[3])
@@ -79,7 +83,7 @@ class VblankSuppressionTests(unittest.TestCase):
             region,
             "warmup 0",
             "w 0 0x80",
-            f"t {VBL_DOT + 1}",  # now at (241, 2)
+            f"t {vbl_dot + 1}",  # now at (vbl_line, 2)
             "r 2",
             "nmi",
             "state",
@@ -93,7 +97,7 @@ class VblankSuppressionTests(unittest.TestCase):
             region,
             "warmup 0",
             "w 0 0x80",
-            f"t {VBL_DOT + 2}",  # now at (241, 3)
+            f"t {vbl_dot + 2}",  # now at (vbl_line, 3)
             "r 2",
             "state",
         )
@@ -105,6 +109,55 @@ class VblankSuppressionTests(unittest.TestCase):
 
     def test_dendy_vblank_and_nmi_suppression(self):
         self._check_region("dendy")
+
+    def test_dendy_vblank_starts_on_line_291_not_241(self):
+        # Dendy has 51 post-render lines (240..=290) and 20 vblank lines (291..=310).
+        # https://www.nesdev.org/wiki/Cycle_reference_chart
+        out = run_ppucheck(
+            "dendy",
+            "warmup 0",
+            "w 0 0x80",
+            f"t {241 * 341 + 2}",  # past (241, 1)
+            "state",
+            "nmi",
+            f"t {50 * 341 - 1}",   # now at (291, 1), before tick
+            "pos",
+            "state",
+            "t 1",                 # tick (291, 1)
+            "state",
+            "nmi",
+        )
+        self.assertEqual(parse_state(out[0])["vbl"], "0", "Dendy must not set VBL at line 241")
+        self.assertEqual(out[1], "0", "Dendy must not assert NMI at line 241")
+        self.assertEqual(out[2], "291 1 0")
+        self.assertEqual(parse_state(out[3])["vbl"], "0", "Dendy VBL must stay 0 before (291, 1)")
+        self.assertEqual(parse_state(out[4])["vbl"], "1", "Dendy must set VBL at (291, 1)")
+        self.assertEqual(out[5], "1", "Dendy must assert NMI at (291, 1)")
+
+    def test_vblank_length_in_dots_per_region(self):
+        # VBL rises at (vbl_line, 1) and clears at (pre_render_line, 1):
+        # 20 lines (6,820 dots) on NTSC and Dendy; 70 lines (23,870 dots) on PAL.
+        # https://www.nesdev.org/wiki/Cycle_reference_chart
+        # https://www.nesdev.org/wiki/PPU_frame_timing
+        for region, expected_lines in (("ntsc", 20), ("pal", 70), ("dendy", 20)):
+            vbl_line = VBL_LINE[region]
+            pre_line = PRE_RENDER_LINE[region]
+            self.assertEqual(pre_line - vbl_line, expected_lines)
+            duration_dots = expected_lines * 341
+            out = run_ppucheck(
+                region,
+                f"t {vbl_line * 341 + 2}",  # just after (vbl_line, 1)
+                "state",
+                f"t {duration_dots - 1}",   # at (pre_render_line, 1), before tick
+                "pos",
+                "state",
+                "t 1",                      # tick (pre_render_line, 1) clears VBL
+                "state",
+            )
+            self.assertEqual(parse_state(out[0])["vbl"], "1", f"{region} VBL should be 1 after ({vbl_line}, 1)")
+            self.assertEqual(out[1], f"{pre_line} 1 0")
+            self.assertEqual(parse_state(out[2])["vbl"], "1", f"{region} VBL should stay 1 until ({pre_line}, 1)")
+            self.assertEqual(parse_state(out[3])["vbl"], "0", f"{region} VBL should clear at ({pre_line}, 1)")
 
 
 class PalForcedOamRefreshTests(unittest.TestCase):

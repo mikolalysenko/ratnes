@@ -105,6 +105,7 @@ class SmbSearch(unittest.TestCase):
         self.assertIn("Rules: --goal ge:006D+0086:0029 --avoid eq:000E:0B", stdout)
         self.assertIn("replays every recorded edge", stdout)
         self.assertIn("Prefix replay and the search must agree on the same CPU clock", stdout)
+        self.assertIn("CPU clock checked on the prefix and every replayed edge.", stdout)
         self.assertIn("Controller 2 is released and Reset is off", stdout)
         self.assertEqual(len(search_moves.split(",")), search_depth)
         self.assertLessEqual(set(search_moves.split(",")), set(BUTTONS.split(",")))
