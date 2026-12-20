@@ -117,15 +117,14 @@ fn read_status(ppu: &mut Ppu) -> u8
     ensures sem { (ppu.new, result) ≡ specs.reg_read_status ppu.old }
 {
     let t = timing::region_timing(ppu.region);
-    let mut vbl = ppu.vblank;
 
     // Reference: https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
     // Reading $2002 right as VBL is set suppresses the flag and/or NMI.
     // Suppression exists on NTSC, PAL, and Dendy; exact window width is UNPINNED on PAL/Dendy.
     if t.vblank_suppress_enabled && ppu.scanline == t.vblank_start_line {
         if ppu.dot == 1 {
-            // One dot before (241, 1) sets VBL: reads 0 and prevents it from setting.
-            vbl = false;
+            // One dot before (241, 1) sets VBL: prevents the tick from setting it
+            // and suppresses NMI, while still returning the flag's prior value.
             ppu.suppress_vbl = true;
             ppu.suppress_nmi = true;
         } else if ppu.dot == 2 || ppu.dot == 3 {
@@ -135,7 +134,7 @@ fn read_status(ppu: &mut Ppu) -> u8
     }
 
     let mut status = ppu.io_latch & 0x1F;
-    if vbl { status |= 0x80; }
+    if ppu.vblank { status |= 0x80; }
     if ppu.sprite0_hit { status |= 0x40; }
     if ppu.sprite_overflow { status |= 0x20; }
 
@@ -152,7 +151,10 @@ fn read_oam_data(ppu: &mut Ppu) -> u8
 {
     let t = timing::region_timing(ppu.region);
     let in_visible = ppu.scanline < t.visible_lines;
-    let val = if in_visible && ppu.rendering_enabled() {
+    // https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+    // https://www.nesdev.org/wiki/PPU_sprite_evaluation
+    let in_pre_fetch = ppu.scanline == t.pre_render_line && ppu.dot >= 257 && ppu.dot <= 340;
+    let val = if (in_visible || in_pre_fetch) && ppu.rendering_enabled() {
         // https://www.nesdev.org/wiki/PPU_registers#OAMDATA
         // Return the byte driven on the current dot `ppu.dot` (which has not
         // yet run `tick`), matching `clear_step`, `eval_step`, and `fetch_step`.
@@ -247,11 +249,12 @@ fn write_addr(ppu: &mut Ppu, data: u8, cart: &mut Cart)
         } else {
             ppu.v = ppu.t;
             ppu.v_copy_delay = 0;
+            // https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+            // During VBlank and forced blanking, the external PPU address bus
+            // holds `v`, including $3F00-$3FFF (where A12 is high).
             let bus = ppu.v & 0x3FFF;
-            if bus < 0x3F00 {
-                ppu.addr_latch = (bus & 0xFF) as u8;
-                cart.ppu_addr(bus);
-            }
+            ppu.addr_latch = (bus & 0xFF) as u8;
+            cart.ppu_addr(bus);
         }
         ppu.w = false;
     }
@@ -274,7 +277,10 @@ fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8
         if rendering {
             ppu.ppudata_read_pending = super::PPUDATA_READ_DELAY_DOTS;
         } else {
-            let val = cart.ppu_read(addr & 0x2FFF, &ppu.ciram);
+            // https://www.nesdev.org/wiki/PPU_registers#Reading_palette_RAM
+            // Keep bit 12 high on the external bus; `cart.ppu_read` mirrors
+            // $3000-$3FFF to CIRAM via `addr & 0x0FFF`.
+            let val = cart.ppu_read(addr, &ppu.ciram);
             ppu.read_buffer = val;
             ppu.bus_data = val;
         }
@@ -338,10 +344,9 @@ fn increment_v_after_data_access(ppu: &mut Ppu, cart: &mut Cart)
     } else {
         let step: u16 = if ppu.ctrl & 0x04 != 0 { 32 } else { 1 };
         ppu.v = ppu.v.wrapping_add(step) & 0x7FFF;
+        // https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
         let bus = ppu.v & 0x3FFF;
-        if bus < 0x3F00 {
-            ppu.addr_latch = (bus & 0xFF) as u8;
-            cart.ppu_addr(bus);
-        }
+        ppu.addr_latch = (bus & 0xFF) as u8;
+        cart.ppu_addr(bus);
     }
 }
