@@ -1,0 +1,204 @@
+//! Sunsoft FME-7 / 5A / 5B (iNES mapper 69), without the 5B expansion audio
+//! synthesizer (`$C000-$FFFF` audio writes are ignored): eight 1 KiB CHR banks,
+//! three switchable 8 KiB PRG banks at `$8000-$DFFF` plus fixed last bank at
+//! `$E000-$FFFF`, switchable PRG ROM or enabled/disabled banked PRG RAM at
+//! `$6000-$7FFF`, four-way mirroring, and a 16-bit CPU-cycle down-counter IRQ.
+//!
+//! - https://www.nesdev.org/wiki/Sunsoft_FME-7
+//! - https://www.nesdev.org/wiki/INES_Mapper_069
+#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset, last_bank, read_chr, write_chr};
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fme7 {
+    /// `$8000-$9FFF`: lower 4 bits select which parameter register `$A000-$BFFF` writes.
+    /// UNPINNED: power-on register values are unspecified on hardware; default to 0.
+    pub command: u8,
+    /// Commands `$0..=$7`: eight 1 KiB CHR banks at `$0000-$1FFF`.
+    pub chr_banks: [u8; 8],
+    /// Command `$8`: `ERbB BBBB` — bit 7 = PRG RAM enable, bit 6 = RAM (1) vs ROM (0),
+    /// bits 5..0 = 8 KiB bank at `$6000-$7FFF`.
+    pub prg0_ctrl: u8,
+    /// Command `$9`: 6-bit 8 KiB PRG ROM bank at `$8000-$9FFF`.
+    pub prg_bank1: u8,
+    /// Command `$A`: 6-bit 8 KiB PRG ROM bank at `$A000-$BFFF`.
+    pub prg_bank2: u8,
+    /// Command `$B`: 6-bit 8 KiB PRG ROM bank at `$C000-$DFFF`.
+    pub prg_bank3: u8,
+    /// Command `$C` bits 1..0: 0 = Vertical (A10), 1 = Horizontal (A11),
+    /// 2 = SingleLower (1scA), 3 = SingleUpper (1scB).
+    pub mirroring: u8,
+    /// Command `$D` bit 0 (`T`): when true, counter underflow (`$0000 -> $FFFF`) asserts IRQ.
+    pub irq_enable: bool,
+    /// Command `$D` bit 7 (`C`): when true, `irq_counter` decrements once per CPU cycle.
+    pub irq_counter_enable: bool,
+    /// Commands `$E` (low) and `$F` (high): 16-bit down-counter.
+    pub irq_counter: u16,
+    pub irq_pending: bool,
+    ghost command_ok: { command ≤ 15 },
+    ghost prg_bank1_ok: { prg_bank1 ≤ 63 },
+    ghost prg_bank2_ok: { prg_bank2 ≤ 63 },
+    ghost prg_bank3_ok: { prg_bank3 ≤ 63 },
+    ghost mirroring_ok: { mirroring ≤ 3 },
+}
+
+impl Fme7 {
+    /// UNPINNED: hardware power-on register state is undefined (only `$E000-$FFFF`
+    /// is fixed to the last bank). Defaults all registers to 0 / disabled.
+    pub fn new() -> Fme7
+        ensures sem { result ≡ specs.fme7_new }
+    {
+        Fme7 {
+            command: 0,
+            chr_banks: [0; 8],
+            prg0_ctrl: 0,
+            prg_bank1: 0,
+            prg_bank2: 0,
+            prg_bank3: 0,
+            mirroring: 0,
+            irq_enable: false,
+            irq_counter_enable: false,
+            irq_counter: 0,
+            irq_pending: false,
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.fme7_arrangement self.now }
+    {
+        match self.mirroring {
+            0 => Arrangement::Vertical,
+            1 => Arrangement::Horizontal,
+            2 => Arrangement::SingleLower,
+            _ => Arrangement::SingleUpper,
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.fme7_irq self.now }
+    {
+        self.irq_pending
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.fme7_cpu_clock self.old }
+    {
+        if self.irq_counter_enable {
+            if self.irq_counter == 0 {
+                self.irq_counter = 0xFFFF;
+                if self.irq_enable {
+                    self.irq_pending = true;
+                }
+            } else {
+                self.irq_counter -= 1;
+            }
+        }
+    }
+
+    fn prg_bank(&self, prg_len: usize, addr: u16) -> usize
+        requires in_range { 32768 ≤ addr }
+        ensures sem { result ≡ specs.fme7_prg_bank self.now prg_len addr }
+    {
+        if addr < 0xA000 {
+            self.prg_bank1 as usize
+        } else if addr < 0xC000 {
+            self.prg_bank2 as usize
+        } else if addr < 0xE000 {
+            self.prg_bank3 as usize
+        } else {
+            last_bank(prg_len, PRG_8K)
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.fme7_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let bank = self.prg_bank(prg.len(), addr);
+                Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
+            }
+        } else if addr >= 0x6000 {
+            let bank = (self.prg0_ctrl & 0x3F) as usize;
+            if (self.prg0_ctrl & 0x40) != 0 {
+                if (self.prg0_ctrl & 0x80) != 0 && !prg_ram.is_empty() {
+                    Some(prg_ram[bank_offset(prg_ram.len(), PRG_8K, bank, addr)])
+                } else {
+                    None
+                }
+            } else if prg.is_empty() {
+                None
+            } else {
+                Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
+            }
+        } else {
+            None
+        }
+    }
+
+    fn write_param(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.fme7_write_param self.old «data» }
+    {
+        if self.command < 8 {
+            self.chr_banks[self.command as usize] = data;
+        } else if self.command == 8 {
+            self.prg0_ctrl = data;
+        } else if self.command == 9 {
+            self.prg_bank1 = data & 0x3F;
+        } else if self.command == 10 {
+            self.prg_bank2 = data & 0x3F;
+        } else if self.command == 11 {
+            self.prg_bank3 = data & 0x3F;
+        } else if self.command == 12 {
+            self.mirroring = data & 0x03;
+        } else if self.command == 13 {
+            self.irq_enable = (data & 0x01) != 0;
+            self.irq_counter_enable = (data & 0x80) != 0;
+            self.irq_pending = false;
+        } else if self.command == 14 {
+            self.irq_counter = (self.irq_counter & 0xFF00) | (data as u16);
+        } else {
+            self.irq_counter = (self.irq_counter & 0x00FF) | ((data as u16) * 256);
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.fme7_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.fme7_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            if addr < 0xA000 {
+                self.command = data & 0x0F;
+            } else if addr < 0xC000 {
+                self.write_param(data);
+            }
+            // $C000-$FFFF: Sunsoft 5B expansion audio is not implemented.
+        } else if addr >= 0x6000 {
+            if (self.prg0_ctrl & 0xC0) == 0xC0 && !prg_ram.is_empty() {
+                let bank = (self.prg0_ctrl & 0x3F) as usize;
+                let idx = bank_offset(prg_ram.len(), PRG_8K, bank, addr);
+                prg_ram[idx] = data;
+            }
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.fme7_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        let slot = ((addr as usize) >> 10) & 0x07;
+        read_chr(chr, chr_ram, CHR_1K, self.chr_banks[slot] as usize, addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.fme7_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        let slot = ((addr as usize) >> 10) & 0x07;
+        write_chr(chr, chr_ram, CHR_1K, self.chr_banks[slot] as usize, addr, data);
+    }
+}

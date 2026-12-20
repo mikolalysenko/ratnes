@@ -317,7 +317,7 @@ class CartTests(unittest.TestCase):
                 done = run_cartcheck(self.write_rom(img, f"nes2_m{mapper}.nes"), "r 8000\n")
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(f"unsupported mapper {mapper}".encode("ascii"), done.stderr)
-        for mapper in (0, 1, 2, 3, 4, 7, 34):
+        for mapper in (0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71):
             with self.subTest(supported=mapper):
                 img = nes2(tagged_banks(2, 16384), mapper=mapper)
                 done = run_cartcheck(self.write_rom(img, f"ok_m{mapper}.nes"), "irq\n")
