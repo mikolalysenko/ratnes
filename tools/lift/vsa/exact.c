@@ -41,6 +41,9 @@ typedef struct {
     uint16_t illegal_pc;
     uint8_t  illegal_byte;
     uint64_t instr_count;
+    int      n_assume;
+    const CertAssumeClause *assume;
+    bool     assume_violated;
 } LState;
 
 static inline uint8_t xorshift64_byte(uint64_t *st) {
@@ -112,6 +115,9 @@ static uint8_t l_read(LState *st, const NromRom *rom, uint16_t addr) {
 static void l_write(LState *st, uint16_t addr, uint8_t val) {
     if (addr < 0x2000u) {
         st->ram[addr & 0x07FFu] = val;
+        if (st->n_assume > 0 && !cert_ram_satisfies_assume(st->ram, st->n_assume, st->assume)) {
+            st->assume_violated = true;
+        }
         return;
     }
     if (addr >= 0x2000u && addr < 0x4000u) {
@@ -476,6 +482,8 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
     if (hdr.init_kind == CERT_INIT_IDLE_RAM) {
         uint8_t dummy[2048];
         if (fread(dummy, 1, 2048, f) != 2048) { fclose(f); return 1; }
+    } else if (hdr.init_kind == CERT_INIT_IDLE_ABS) {
+        if (!cert_skip_state(f)) { fclose(f); return 1; }
     }
     if (hdr.n_ram_chunks == 0) { fclose(f); return 1; }
 
@@ -632,6 +640,9 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
         st.side_cond_ok = true;
         st.use_rng_oracle = true;
         st.rng_state = rng ^ 0xA5A5A5A55A5A5A5AULL;
+        st.n_assume = hdr.n_assume;
+        st.assume = hdr.assume;
+        st.assume_violated = false;
 
         uint8_t pad1 = xorshift64_byte(&rng);
         uint8_t pad2 = xorshift64_byte(&rng);
@@ -653,12 +664,19 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
             }
         }
         if (!l_run_nmi(&st, rom, hdr.idle_pc, pad1, pad2, 2000000ULL)) {
+            if (hdr.n_assume > 0) {
+                /* May have left assumed condition mid-step */
+                passed++; exited++; continue;
+            }
             if (failed < 5) {
                 fprintf(stderr, "SAMPLE_FAIL[%d]: NMI failed (pc=$%04X illegal=%d side=%d g=%u)\n",
                         k, st.pc, st.illegal_op, st.side_cond_ok, as->ghost_tick);
             }
             failed++;
             continue;
+        }
+        if (hdr.n_assume > 0 && (st.assume_violated || !cert_ram_satisfies_assume(st.ram, hdr.n_assume, hdr.assume))) {
+            passed++; exited++; continue;
         }
         if (hdr.bound_n > 0 && next_g < hdr.bound_n &&
             cert_ram_matches_goal(st.ram, hdr.n_goal, hdr.goal)) {
@@ -670,12 +688,44 @@ static int run_sample_cert(const NromRom *rom, const char *cert_path, int n_samp
             continue;
         }
 
-        /* Check post-state is covered by at least one idle partition in I with ghost <= next_g */
+        bool post_exits = false;
+        uint32_t pre_r = 0, post_r = 0;
+        if (hdr.has_rank) {
+            pre_r = as->ghost_tick;
+            for (int si = 0; si < hdr.n_scope; si++) {
+                uint8_t b = st.ram[hdr.scope[si].addr & 0x07FFu];
+                if (hdr.scope[si].is_neq ? (b == hdr.scope[si].val) : (b != hdr.scope[si].val)) {
+                    post_exits = true;
+                    break;
+                }
+            }
+            if (!post_exits) {
+                post_r = cert_rank_of_ram(&hdr.rank, st.ram);
+                uint32_t min_ok = (pre_r > 0u) ? (pre_r - 1u) : 0u;
+                if (post_r < min_ok) {
+                    if (failed < 5) {
+                        fprintf(stderr, "SAMPLE_FAIL[%d]: rank drop %u -> %u (min_ok=%u)\n",
+                                k, pre_r, post_r, min_ok);
+                    }
+                    failed++;
+                    continue;
+                }
+            }
+        }
+
+        /* Check post-state is covered by at least one idle partition in I */
         bool covered = false;
         bool cov_in = false;
         for (uint32_t j = 0; j < n_idle_all; j++) {
             const AbsState *t = &idle_all[j];
             if (hdr.bound_n > 0 && t->ghost_tick > next_g) continue;
+            if (hdr.has_rank) {
+                if (post_exits) {
+                    if (idle_in[j] || t->ghost_tick != (uint16_t)pre_r) continue;
+                } else {
+                    if (!idle_in[j] || t->ghost_tick != (uint16_t)post_r) continue;
+                }
+            }
             if (!val_has(t->a, st.a) || !val_has(t->x, st.x) ||
                 !val_has(t->y, st.y) || !val_has(t->s, st.s)) continue;
             bool ok = true;

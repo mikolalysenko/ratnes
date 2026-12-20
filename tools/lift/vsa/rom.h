@@ -98,9 +98,9 @@ typedef struct {
     uint8_t  ret_zp; /* zp where return address is stored */
     uint8_t  dst_zp; /* zp passed to JMP (dst_zp) */
     uint8_t  instr_count;
-} JumpEngineInfo;
+} TableDispatchInfo;
 
-static inline bool nrom_is_jump_engine(const NromRom *rom, uint16_t entry, JumpEngineInfo *out) {
+static inline bool nrom_is_table_dispatch(const NromRom *rom, uint16_t entry, TableDispatchInfo *out) {
     if (entry < 0x8000u) return false;
     uint16_t pc = entry;
     int pla_count = 0;

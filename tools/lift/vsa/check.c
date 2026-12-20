@@ -143,9 +143,7 @@ static const AbsState *chk_get_state(CertStore *cs, uint32_t id) {
 }
 
 static inline bool diag_has_error(const StepDiag *d) {
-    return d->illegal_op || d->out_of_rom || d->side_cond_fail ||
-           d->stack_corrupt || d->unbounded_write || d->unbounded_rts ||
-           d->indirect_jmp;
+    return abs_diag_has_error(d);
 }
 
 /* Callback context for straight-line replay */
@@ -175,6 +173,14 @@ typedef struct {
     uint16_t        split_addrs[CERT_MAX_SPLITS];
     uint16_t        n_targets;
     uint32_t        target_ids[CERT_MAX_TARGETS];
+    uint8_t         n_assume;
+    const CertAssumeClause *assume;
+    bool            has_rank;
+    const CertRankSpec *rank;
+    uint8_t         n_scope;
+    const CertScopeClause *scope;
+    bool            from_reset;
+    uint32_t       *min_reset_rank;
     bool            ok;
     char            err[256];
     uint64_t        inclusions_checked;
@@ -189,16 +195,87 @@ static bool check_covered_by_targets(VerifyCtx *vc, uint16_t next_pc,
         const CertNode *tn = &vc->store->nodes[tid];
         if (tn->pc == next_pc && tn->is_idle == (expect_idle ? 1u : 0u)) {
             const AbsState *ts = chk_get_state(vc->store, tid);
-            if (ts && abs_subset(st, ts)) return true;
+            if (!ts) continue;
+            if (vc->has_rank && st->ghost_tick != ts->ghost_tick) continue;
+            if (abs_subset(st, ts)) return true;
         }
     }
     return false;
+}
+
+typedef struct {
+    VerifyCtx *vc;
+    uint16_t   next_pc;
+    uint16_t   src_rank;
+} ChkRankLeafCtx;
+
+static void chk_rank_box_cb(const AbsState *box, uint16_t rank_v, void *vctx) {
+    ChkRankLeafCtx *rc = (ChkRankLeafCtx *)vctx;
+    VerifyCtx *vc = rc->vc;
+    if (!vc->ok) return;
+    if (vc->from_reset && vc->min_reset_rank && (uint32_t)rank_v < *vc->min_reset_rank) {
+        *vc->min_reset_rank = (uint32_t)rank_v;
+    }
+    AbsState b = *box;
+    b.ghost_tick = rank_v;
+    if (!check_covered_by_targets(vc, rc->next_pc, &b, true)) {
+        vc->ok = false;
+        snprintf(vc->err, sizeof(vc->err),
+                 "rank box (r=%u) at idle pc=$%04X not covered by any declared target",
+                 rank_v, rc->next_pc);
+    }
+}
+
+static void chk_rank_scope_cb(const AbsState *piece, bool is_exit, void *vctx) {
+    ChkRankLeafCtx *rc = (ChkRankLeafCtx *)vctx;
+    VerifyCtx *vc = rc->vc;
+    if (!vc->ok || abs_is_bot(piece)) return;
+    if (is_exit) {
+        if (vc->from_reset || rc->src_rank == GHOST_NONE) {
+            vc->ok = false;
+            snprintf(vc->err, sizeof(vc->err), "reset/unranked transition exited scope");
+            return;
+        }
+        AbsState ex = *piece;
+        ex.ghost_tick = rc->src_rank;
+        if (!check_covered_by_targets(vc, rc->next_pc, &ex, true)) {
+            vc->ok = false;
+            snprintf(vc->err, sizeof(vc->err),
+                     "exiting idle post-state (pre_r=%u) at pc=$%04X not covered by any declared target",
+                     rc->src_rank, rc->next_pc);
+        }
+        return;
+    }
+    uint32_t rmin = 0, rmax = 0;
+    if (!cert_rank_bounds(vc->rank, piece, &rmin, &rmax)) return;
+    if (!vc->from_reset) {
+        if (rc->src_rank == GHOST_NONE) {
+            vc->ok = false;
+            snprintf(vc->err, sizeof(vc->err), "missing pre-step rank on RTI");
+            return;
+        }
+        uint32_t min_ok = (rc->src_rank > 0u) ? (uint32_t)(rc->src_rank - 1u) : 0u;
+        if (rmin < min_ok) {
+            vc->ok = false;
+            snprintf(vc->err, sizeof(vc->err),
+                     "rank drop: pre_r=%u -> post_r=[%u..%u] (min_ok=%u, D=%u)",
+                     rc->src_rank, rmin, rmax, min_ok, vc->rank->divisor);
+            return;
+        }
+    }
+    cert_split_state_by_rank(piece, vc->rank, chk_rank_box_cb, rc);
 }
 
 static void split_and_verify_rec(VerifyCtx *vc, uint16_t next_pc,
                                  AbsState *st, int idx, bool expect_idle) {
     if (!vc->ok) return;
     if (idx == (int)vc->n_splits) {
+        if (expect_idle && vc->has_rank) {
+            AbsState tmp = *st;
+            ChkRankLeafCtx rc = { vc, next_pc, st->ghost_tick };
+            cert_split_state_by_scope_rec(&tmp, vc->n_scope, vc->scope, 0, chk_rank_scope_cb, &rc);
+            return;
+        }
         if (!check_covered_by_targets(vc, next_pc, st, expect_idle)) {
             vc->ok = false;
             snprintf(vc->err, sizeof(vc->err),
@@ -311,11 +388,14 @@ static void term_verify_cb(uint16_t next_pc, const AbsState *next_st, void *vctx
     }
 
     AbsState tmp = *next_st;
+    if (vc->n_assume > 0 && !cert_apply_assume(&tmp, vc->n_assume, vc->assume)) return;
     bool expect_idle = false;
+    vc->from_reset = false;
 
     if (!vc->is_yield && !vc->is_je && vc->op == OP_JMP &&
         next_pc == vc->from_pc && next_pc == vc->idle_pc &&
         tmp.in_reset && tmp.nmi_en == 2) {
+        vc->from_reset = true;
         abs_normalize_idle(&tmp);
         expect_idle = true;
     } else if (!vc->is_yield && !vc->is_je && vc->op == OP_RTI &&
@@ -428,8 +508,13 @@ int main(int argc, char **argv) {
         fclose(f);
         return 1;
     }
+    if ((hdr.reserved & CERT_HDR_FLAG_R1) == 0u) {
+        fprintf(stderr, "CERT_FAIL: certificate lacks R1 safety flag (bit 1 of header flags)\n");
+        fclose(f);
+        return 1;
+    }
     if (hdr.n_nodes == 0 || hdr.n_ram_chunks == 0 || hdr.init_node_id >= hdr.n_nodes ||
-        hdr.idle_pc < 0x8000u) {
+        hdr.idle_pc < 0x8000u || hdr.idle_pc > 0xFFFDu) {
         fprintf(stderr, "CERT_FAIL: invalid header counts/addresses\n");
         fclose(f);
         return 1;
@@ -439,11 +524,24 @@ int main(int argc, char **argv) {
         fclose(f);
         return 1;
     }
+    if (hdr.has_rank && (hdr.bound_n > 0 || hdr.n_scope == 0)) {
+        fprintf(stderr, "CERT_FAIL: rank certificate requires bound_n==0 and >=1 scope clause\n");
+        fclose(f);
+        return 1;
+    }
 
     uint8_t init_ram[2048];
+    AbsState init_abs_st;
+    abs_init_bot(&init_abs_st);
     if (hdr.init_kind == CERT_INIT_IDLE_RAM) {
         if (fread(init_ram, 1, 2048, f) != 2048) {
             fprintf(stderr, "CERT_FAIL: truncated init_ram\n");
+            fclose(f);
+            return 1;
+        }
+    } else if (hdr.init_kind == CERT_INIT_IDLE_ABS) {
+        if (!cert_read_state(f, &init_abs_st)) {
+            fprintf(stderr, "CERT_FAIL: truncated/corrupt init_abs_st\n");
             fclose(f);
             return 1;
         }
@@ -481,8 +579,8 @@ int main(int argc, char **argv) {
             chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
             return 1;
         }
-        if (cs.nodes[i].pc < 0x8000u) {
-            fprintf(stderr, "CERT_FAIL: node %u has pc=$%04X outside ROM\n", i, cs.nodes[i].pc);
+        if (cs.nodes[i].pc < 0x8000u || cs.nodes[i].pc > 0xFFFDu) {
+            fprintf(stderr, "CERT_FAIL: node %u has pc=$%04X outside R1 range $8000..$FFFD\n", i, cs.nodes[i].pc);
             chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
             return 1;
         }
@@ -497,6 +595,22 @@ int main(int argc, char **argv) {
             if (st->ghost_tick > hdr.bound_n) {
                 fprintf(stderr, "CERT_FAIL: node %u has invalid ghost_tick=%u (bound_n=%u)\n",
                         i, st->ghost_tick, hdr.bound_n);
+                chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
+                return 1;
+            }
+        } else if (hdr.has_rank) {
+            uint32_t max_rk = hdr.rank.target / hdr.rank.divisor;
+            if (st->in_reset != 0) {
+                if (cs.nodes[i].is_idle || hdr.init_kind != CERT_INIT_POWER_ON ||
+                    st->ghost_tick != GHOST_NONE) {
+                    fprintf(stderr, "CERT_FAIL: rank cert reset node %u invalid (idle=%u g=%u)\n",
+                            i, cs.nodes[i].is_idle, st->ghost_tick);
+                    chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
+                    return 1;
+                }
+            } else if ((uint32_t)st->ghost_tick > max_rk) {
+                fprintf(stderr, "CERT_FAIL: rank cert node %u has invalid rank=%u (max=%u)\n",
+                        i, st->ghost_tick, max_rk);
                 chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                 return 1;
             }
@@ -541,14 +655,43 @@ int main(int argc, char **argv) {
     AbsState init_st;
     abs_init_power_on(&init_st);
     init_st.ghost_tick = (hdr.bound_n > 0) ? GHOST_PRE_START : GHOST_NONE;
+    uint32_t init_rank = UINT32_MAX;
     if (hdr.init_kind == CERT_INIT_POWER_ON) {
         if (hdr.reserved & CERT_HDR_FLAG_REL) cert_apply_rel_config(&init_st, &hdr);
         const CertNode *rn = &cs.nodes[hdr.init_node_id];
         const AbsState *rs = chk_get_state(&cs, hdr.init_node_id);
         if (!rs || rn->pc != rom.reset_vec || rn->is_idle || !abs_subset(&init_st, rs) ||
-            (hdr.bound_n > 0 && rs->ghost_tick != GHOST_PRE_START)) {
+            (hdr.bound_n > 0 && rs->ghost_tick != GHOST_PRE_START) ||
+            (hdr.has_rank && rs->ghost_tick != GHOST_NONE)) {
             fprintf(stderr, "CERT_FAIL: power-on state not covered by init_node %u (pc=$%04X expected $%04X)\n",
                     hdr.init_node_id, rn->pc, rom.reset_vec);
+            chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
+            return 1;
+        }
+    } else if (hdr.init_kind == CERT_INIT_IDLE_ABS) {
+        init_st = init_abs_st;
+        init_st.in_reset = 0;
+        init_st.nmi_en = 2;
+        init_st.nmi_disabled = 1;
+        init_st.vbl_cleared = 1;
+        init_st.ghost_tick = (hdr.bound_n > 0) ? GHOST_PRE_START : GHOST_NONE;
+        if (hdr.has_rank) {
+            uint32_t rmin = 0, rmax = 0;
+            if (!cert_state_all_in_scope(&init_st, hdr.n_scope, hdr.scope) ||
+                !cert_rank_bounds(&hdr.rank, &init_st, &rmin, &rmax) || rmin != rmax) {
+                fprintf(stderr, "CERT_FAIL: rank seed abs state not purely in-scope with single rank\n");
+                chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
+                return 1;
+            }
+            init_st.ghost_tick = (uint16_t)rmin;
+            init_rank = rmin;
+        }
+        if (hdr.reserved & CERT_HDR_FLAG_REL) cert_apply_rel_config(&init_st, &hdr);
+        const CertNode *in = &cs.nodes[hdr.init_node_id];
+        const AbsState *is = chk_get_state(&cs, hdr.init_node_id);
+        if (!is || in->pc != hdr.idle_pc || !in->is_idle || !abs_subset(&init_st, is) ||
+            (hdr.has_rank && is->ghost_tick != init_st.ghost_tick)) {
+            fprintf(stderr, "CERT_FAIL: seed idle abs state not covered by init_node %u\n", hdr.init_node_id);
             chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
             return 1;
         }
@@ -561,13 +704,25 @@ int main(int argc, char **argv) {
         init_st.x = val_top();
         init_st.y = val_top();
         init_st.s = val_const(0xFFu);
-        init_st.p_can0 = (uint8_t)(0xFFu & ~FLAG_U);
+        init_st.p_can0 = (uint8_t)(0xFFu & ~(FLAG_U | FLAG_I));
         init_st.p_can1 = (uint8_t)(0xFFu & ~FLAG_B);
         for (int a = 0; a < 2048; a++) init_st.ram[a] = val_const(init_ram[a]);
+        if (hdr.has_rank) {
+            uint32_t rmin = 0, rmax = 0;
+            if (!cert_state_all_in_scope(&init_st, hdr.n_scope, hdr.scope) ||
+                !cert_rank_bounds(&hdr.rank, &init_st, &rmin, &rmax) || rmin != rmax) {
+                fprintf(stderr, "CERT_FAIL: rank seed RAM not purely in-scope with single rank\n");
+                chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
+                return 1;
+            }
+            init_st.ghost_tick = (uint16_t)rmin;
+            init_rank = rmin;
+        }
         if (hdr.reserved & CERT_HDR_FLAG_REL) cert_apply_rel_config(&init_st, &hdr);
         const CertNode *in = &cs.nodes[hdr.init_node_id];
         const AbsState *is = chk_get_state(&cs, hdr.init_node_id);
-        if (!is || in->pc != hdr.idle_pc || !in->is_idle || !abs_subset(&init_st, is)) {
+        if (!is || in->pc != hdr.idle_pc || !in->is_idle || !abs_subset(&init_st, is) ||
+            (hdr.has_rank && is->ghost_tick != init_st.ghost_tick)) {
             fprintf(stderr, "CERT_FAIL: seed idle RAM not covered by init_node %u\n", hdr.init_node_id);
             chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
             return 1;
@@ -605,10 +760,23 @@ int main(int argc, char **argv) {
             chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
             return 1;
         }
+        /* Verify R1 safety at the idle loop instruction itself */
+        {
+            AbsState idle_tmp = src_st;
+            SingleCtx sc_i = { false, false, 0 };
+            StepDiag d_i;
+            abs_step_instr(&idle_tmp, &rom, hdr.idle_pc, single_cb, &sc_i, &d_i);
+            if (diag_has_error(&d_i) || !sc_i.got_one || sc_i.got_multi || sc_i.next_pc != hdr.idle_pc) {
+                fprintf(stderr, "CERT_FAIL: idle node %u fails R1/self-loop check at $%04X (i_clr=%d pc_rng=%d brk=%d rmw4016=%d)\n",
+                        idle_id, hdr.idle_pc, d_i.r1_irq_clear, d_i.r1_pc_range, d_i.r1_brk, d_i.r1_rmw_4016);
+                chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
+                return 1;
+            }
+        }
         AbsState nmi_st;
         StepDiag d;
         memset(&d, 0, sizeof(d));
-        if (hdr.bound_n == 0) {
+        if (hdr.bound_n == 0 && !hdr.has_rank) {
             if (start_mode != 1u || next_ghost != GHOST_NONE) {
                 fprintf(stderr, "CERT_FAIL: unbounded cert idle edge %u has mode=%u next_g=%u\n",
                         e, start_mode, next_ghost);
@@ -616,6 +784,15 @@ int main(int argc, char **argv) {
                 return 1;
             }
             abs_nmi_entry(&src_st, hdr.idle_pc, &nmi_st, &d);
+            idle_mask[idle_id] |= 2u;
+        } else if (hdr.has_rank) {
+            if (start_mode != 1u || next_ghost != src_st.ghost_tick || src_st.ghost_tick == GHOST_NONE) {
+                fprintf(stderr, "CERT_FAIL: rank cert idle edge %u has mode=%u next_g=%u (expected %u)\n",
+                        e, start_mode, next_ghost, src_st.ghost_tick);
+                chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
+                return 1;
+            }
+            abs_nmi_entry_ghost(&src_st, hdr.idle_pc, 1u, src_st.ghost_tick, &nmi_st, &d);
             idle_mask[idle_id] |= 2u;
         } else {
             uint16_t sg = src_st.ghost_tick;
@@ -664,7 +841,8 @@ int main(int argc, char **argv) {
             return 1;
         }
         const AbsState *dst_st = chk_get_state(&cs, nmi_tgt);
-        if (!dst_st || dst->is_idle || dst->pc != rom.nmi_vec || !abs_subset(&nmi_st, dst_st)) {
+        if (!dst_st || dst->is_idle || dst->pc != rom.nmi_vec || !abs_subset(&nmi_st, dst_st) ||
+            (hdr.has_rank && dst_st->ghost_tick != src_st.ghost_tick)) {
             fprintf(stderr, "CERT_FAIL: NMI entry from idle node %u (g=%u mode=%u->%u) not covered by node %u (g=%u)\n",
                     idle_id, src_st.ghost_tick, start_mode, next_ghost, nmi_tgt, dst->ghost_tick);
             chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
@@ -729,6 +907,10 @@ int main(int argc, char **argv) {
         bool early_bot = false;
 
         for (uint16_t s = 0; s < straight_steps; s++) {
+            if (hdr.n_assume > 0 && !cert_apply_assume(&cur, hdr.n_assume, hdr.assume)) {
+                early_bot = true;
+                break;
+            }
             if (hdr.bound_n > 0 && cur.ghost_tick < hdr.bound_n &&
                 cert_state_can_match_goal(&cur, hdr.n_goal, hdr.goal)) {
                 fprintf(stderr, "CERT_FAIL: node %u step %u (pc=$%04X ghost=%u) satisfies goal before bound %u\n",
@@ -736,8 +918,13 @@ int main(int argc, char **argv) {
                 chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                 return 1;
             }
-            if (pc < 0x8000u) {
-                fprintf(stderr, "CERT_FAIL: node %u step %u pc=$%04X outside ROM\n", src_id, s, pc);
+            if (pc < 0x8000u || pc > 0xFFFDu) {
+                fprintf(stderr, "CERT_FAIL: node %u step %u pc=$%04X outside R1 range $8000..$FFFD\n", src_id, s, pc);
+                chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
+                return 1;
+            }
+            if ((cur.p_can0 & FLAG_I) != 0) {
+                fprintf(stderr, "CERT_FAIL: node %u step %u pc=$%04X R1 interrupt-disable flag I may be clear\n", src_id, s, pc);
                 chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                 return 1;
             }
@@ -788,9 +975,10 @@ int main(int argc, char **argv) {
             StepDiag d;
             abs_step_instr(&cur, &rom, pc, single_cb, &sc, &d);
             if (diag_has_error(&d)) {
-                fprintf(stderr, "CERT_FAIL: node %u step %u diagnostic error at $%04X (ill=%d rom=%d sc=%d stk=%d wr=%d rts=%d)\n",
+                fprintf(stderr, "CERT_FAIL: node %u step %u diagnostic error at $%04X (ill=%d rom=%d sc=%d stk=%d wr=%d rts=%d r1_pc=%d r1_i=%d r1_brk=%d r1_4016=%d)\n",
                         src_id, s, pc, d.illegal_op, d.out_of_rom, d.side_cond_fail,
-                        d.stack_corrupt, d.unbounded_write, d.unbounded_rts);
+                        d.stack_corrupt, d.unbounded_write, d.unbounded_rts,
+                        d.r1_pc_range, d.r1_irq_clear, d.r1_brk, d.r1_rmw_4016);
                 chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                 return 1;
             }
@@ -800,9 +988,18 @@ int main(int argc, char **argv) {
                 chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                 return 1;
             }
+            if (hdr.n_assume > 0 && !cert_apply_assume(&cur, hdr.n_assume, hdr.assume)) {
+                early_bot = true;
+                break;
+            }
             pc = sc.next_pc;
         }
 
+        if (!early_bot) {
+            if (hdr.n_assume > 0 && !cert_apply_assume(&cur, hdr.n_assume, hdr.assume)) {
+                early_bot = true;
+            }
+        }
         if (!early_bot) {
             if (hdr.bound_n > 0 && cur.ghost_tick < hdr.bound_n &&
                 cert_state_can_match_goal(&cur, hdr.n_goal, hdr.goal)) {
@@ -822,6 +1019,14 @@ int main(int argc, char **argv) {
             memcpy(vc.split_addrs, split_addrs, n_splits * sizeof(uint16_t));
             vc.n_targets = n_targets;
             memcpy(vc.target_ids, target_ids, n_targets * sizeof(uint32_t));
+            vc.n_assume = hdr.n_assume;
+            vc.assume = hdr.assume;
+            vc.has_rank = (hdr.has_rank != 0);
+            vc.rank = &hdr.rank;
+            vc.n_scope = hdr.n_scope;
+            vc.scope = hdr.scope;
+            vc.from_reset = false;
+            vc.min_reset_rank = &init_rank;
             vc.ok = true;
             vc.err[0] = '\0';
             vc.inclusions_checked = 0;
@@ -830,15 +1035,15 @@ int main(int argc, char **argv) {
                 term_verify_cb(pc, &cur, &vc);
             } else if (term_kind == CERT_TERM_JUMP_ENGINE) {
                 if (pc < 0x8000u || nrom_read(&rom, pc) != 0x20u) {
-                    fprintf(stderr, "CERT_FAIL: node %u claimed JumpEngine at $%04X is not JSR\n", src_id, pc);
+                    fprintf(stderr, "CERT_FAIL: node %u claimed table dispatch at $%04X is not JSR\n", src_id, pc);
                     chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                     return 1;
                 }
                 uint16_t tgt = (uint16_t)(nrom_read(&rom, (uint16_t)(pc + 1u)) |
                                           ((uint16_t)nrom_read(&rom, (uint16_t)(pc + 2u)) << 8));
-                JumpEngineInfo je;
-                if (tgt < 0x8000u || !nrom_is_jump_engine(&rom, tgt, &je)) {
-                    fprintf(stderr, "CERT_FAIL: node %u JSR $%04X at $%04X is not a valid JumpEngine\n",
+                TableDispatchInfo je;
+                if (tgt < 0x8000u || !nrom_is_table_dispatch(&rom, tgt, &je)) {
+                    fprintf(stderr, "CERT_FAIL: node %u JSR $%04X at $%04X is not a valid table dispatcher\n",
                             src_id, tgt, pc);
                     chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                     return 1;
@@ -846,9 +1051,9 @@ int main(int argc, char **argv) {
                 vc.op = OP_JSR;
                 StepDiag d;
                 total_steps++;
-                abs_step_jump_engine(&cur, &rom, pc, &je, term_verify_cb, &vc, &d);
+                abs_step_table_dispatch(&cur, &rom, pc, &je, term_verify_cb, &vc, &d);
                 if (diag_has_error(&d)) {
-                    fprintf(stderr, "CERT_FAIL: node %u JumpEngine error at $%04X\n", src_id, pc);
+                    fprintf(stderr, "CERT_FAIL: node %u table dispatch error at $%04X\n", src_id, pc);
                     chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                     return 1;
                 }
@@ -865,9 +1070,10 @@ int main(int argc, char **argv) {
                 total_steps++;
                 abs_step_instr(&cur, &rom, pc, term_verify_cb, &vc, &d);
                 if (diag_has_error(&d)) {
-                    fprintf(stderr, "CERT_FAIL: node %u terminal diagnostic error at $%04X (ill=%d rom=%d sc=%d stk=%d wr=%d rts=%d)\n",
+                    fprintf(stderr, "CERT_FAIL: node %u terminal diagnostic error at $%04X (ill=%d rom=%d sc=%d stk=%d wr=%d rts=%d r1_pc=%d r1_i=%d r1_brk=%d r1_4016=%d)\n",
                             src_id, pc, d.illegal_op, d.out_of_rom, d.side_cond_fail,
-                            d.stack_corrupt, d.unbounded_write, d.unbounded_rts);
+                            d.stack_corrupt, d.unbounded_write, d.unbounded_rts,
+                            d.r1_pc_range, d.r1_irq_clear, d.r1_brk, d.r1_rmw_4016);
                     chk_store_free(&cs); free(checked); free(idle_mask); fclose(f);
                     return 1;
                 }
@@ -889,9 +1095,12 @@ int main(int argc, char **argv) {
     }
     fclose(f);
 
-    /* 4. Completeness & Goal safety verification */
+    /* 4. Completeness & Goal/Rank safety verification */
     uint32_t exit_idle_count = 0;
     uint32_t pre_idle_count = 0, active_idle_count = 0, sat_idle_count = 0;
+    int32_t  max_exit_rank[CERT_MAX_EXIT_KINDS];
+    for (int k = 0; k < CERT_MAX_EXIT_KINDS; k++) max_exit_rank[k] = -1;
+    int32_t  other_exit_max = -1;
     uint32_t *idle_ids = (uint32_t *)malloc((idle_node_count ? idle_node_count : 1u) * sizeof(uint32_t));
     uint32_t n_idle_ids = 0;
     for (uint32_t i = 0; i < hdr.n_nodes; i++) {
@@ -910,6 +1119,43 @@ int main(int argc, char **argv) {
             fprintf(stderr, "CERT_FAIL: corrupt idle node %u\n", i);
             free(idle_ids); chk_store_free(&cs); free(checked); free(idle_mask);
             return 1;
+        }
+        if (hdr.has_rank) {
+            if (cert_state_exits_scope(ist, hdr.n_scope, hdr.scope)) {
+                exit_idle_count++;
+                bool matched = false;
+                for (int k = 0; k < hdr.n_exit_kinds; k++) {
+                    if (cert_exit_kind_can_match(ist, &hdr.exit_kinds[k])) {
+                        if ((int32_t)ist->ghost_tick > max_exit_rank[k])
+                            max_exit_rank[k] = (int32_t)ist->ghost_tick;
+                        matched = true;
+                    }
+                }
+                if (!matched && (int32_t)ist->ghost_tick > other_exit_max) {
+                    other_exit_max = (int32_t)ist->ghost_tick;
+                }
+                continue;
+            }
+            if (!cert_state_all_in_scope(ist, hdr.n_scope, hdr.scope)) {
+                fprintf(stderr, "CERT_FAIL: rank idle node %u mixes in-scope and exiting states\n", i);
+                free(idle_ids); chk_store_free(&cs); free(checked); free(idle_mask);
+                return 1;
+            }
+            if (!checked[i]) {
+                fprintf(stderr, "CERT_FAIL: rank in-scope idle node %u (r=%u) has no NMI edge\n",
+                        i, ist->ghost_tick);
+                free(idle_ids); chk_store_free(&cs); free(checked); free(idle_mask);
+                return 1;
+            }
+            uint32_t rmin = 0, rmax = 0;
+            if (!cert_rank_bounds(&hdr.rank, ist, &rmin, &rmax) ||
+                rmin != rmax || rmin != (uint32_t)ist->ghost_tick) {
+                fprintf(stderr, "CERT_FAIL: rank idle node %u rank mismatch (node=%u ram_r=[%u..%u])\n",
+                        i, ist->ghost_tick, rmin, rmax);
+                free(idle_ids); chk_store_free(&cs); free(checked); free(idle_mask);
+                return 1;
+            }
+            continue;
         }
         if (hdr.bound_n == 0) {
             if (!checked[i]) {
@@ -983,14 +1229,65 @@ int main(int argc, char **argv) {
         else c_top++;
     }
 
-    if (hdr.bound_n > 0) {
-        printf("CERT_OK: bound_n=%u pre_idle=%u active_idle=%u sat_idle=%u nodes=%u steps=%llu inclusions=%llu bounded=%d/2048 (const=%d bounded=%d top=%d) elapsed_ms=%.2f\n",
+    char rbuf[512];
+    rbuf[0] = '\0';
+    if (hdr.has_rank) {
+        if (init_rank == UINT32_MAX) {
+            fprintf(stderr, "CERT_FAIL: rank certificate reached no in-scope idle state from init\n");
+            free(idle_ids); chk_store_free(&cs); free(checked); free(idle_mask);
+            return 1;
+        }
+        int rp = snprintf(rbuf, sizeof(rbuf), "rank D=%u target=%u init_r=%u exits=[",
+                          hdr.rank.divisor, hdr.rank.target, init_rank);
+        bool first = true;
+        for (int k = 0; k < hdr.n_exit_kinds; k++) {
+            if (!first) rp += snprintf(rbuf + rp, sizeof(rbuf) - (size_t)rp, ",");
+            first = false;
+            if (max_exit_rank[k] < 0) {
+                rp += snprintf(rbuf + rp, sizeof(rbuf) - (size_t)rp, "%s:unreach", hdr.exit_kinds[k].name);
+            } else {
+                uint32_t er = (uint32_t)max_exit_rank[k];
+                uint32_t min_s = (init_rank >= er) ? (init_rank - er + 1u) : 1u;
+                rp += snprintf(rbuf + rp, sizeof(rbuf) - (size_t)rp, "%s:max_r=%u(>=%u)",
+                               hdr.exit_kinds[k].name, er, min_s);
+            }
+        }
+        if (other_exit_max >= 0) {
+            uint32_t er = (uint32_t)other_exit_max;
+            uint32_t min_s = (init_rank >= er) ? (init_rank - er + 1u) : 1u;
+            if (!first) rp += snprintf(rbuf + rp, sizeof(rbuf) - (size_t)rp, ",");
+            rp += snprintf(rbuf + rp, sizeof(rbuf) - (size_t)rp, "other:max_r=%u(>=%u)", er, min_s);
+        }
+        snprintf(rbuf + rp, sizeof(rbuf) - (size_t)rp, "] ");
+    }
+
+    if (hdr.n_assume > 0) {
+        char abuf[128];
+        int ap = 0;
+        for (int a = 0; a < hdr.n_assume; a++) {
+            ap += snprintf(abuf + ap, sizeof(abuf) - (size_t)ap, "%s$%04X%s$%02X",
+                           a ? "," : "", hdr.assume[a].addr,
+                           cert_assume_op_str(hdr.assume[a].op), hdr.assume[a].val);
+        }
+        if (hdr.bound_n > 0) {
+            printf("CERT_CONDITIONAL: assume=%s bound_n=%u r1=1 pre_idle=%u active_idle=%u sat_idle=%u nodes=%u steps=%llu inclusions=%llu bounded=%d/2048 (const=%d bounded=%d top=%d) elapsed_ms=%.2f\n",
+                   abuf, hdr.bound_n, pre_idle_count, active_idle_count, sat_idle_count,
+                   hdr.n_nodes, (unsigned long long)total_steps, (unsigned long long)total_inclusions,
+                   c_const + c_bounded, c_const, c_bounded, c_top, elapsed_ms);
+        } else {
+            printf("CERT_CONDITIONAL: assume=%s %sr1=1 nodes=%u idle_parts=%u (in_scope=%u exits=%u) steps=%llu inclusions=%llu bounded=%d/2048 (const=%d bounded=%d top=%d) elapsed_ms=%.2f\n",
+                   abuf, rbuf, hdr.n_nodes, idle_node_count, hdr.n_idle_edges, exit_idle_count,
+                   (unsigned long long)total_steps, (unsigned long long)total_inclusions,
+                   c_const + c_bounded, c_const, c_bounded, c_top, elapsed_ms);
+        }
+    } else if (hdr.bound_n > 0) {
+        printf("CERT_OK: bound_n=%u r1=1 pre_idle=%u active_idle=%u sat_idle=%u nodes=%u steps=%llu inclusions=%llu bounded=%d/2048 (const=%d bounded=%d top=%d) elapsed_ms=%.2f\n",
                hdr.bound_n, pre_idle_count, active_idle_count, sat_idle_count,
                hdr.n_nodes, (unsigned long long)total_steps, (unsigned long long)total_inclusions,
                c_const + c_bounded, c_const, c_bounded, c_top, elapsed_ms);
     } else {
-        printf("CERT_OK: nodes=%u idle_parts=%u (in_scope=%u exits=%u) steps=%llu inclusions=%llu bounded=%d/2048 (const=%d bounded=%d top=%d) elapsed_ms=%.2f\n",
-               hdr.n_nodes, idle_node_count, hdr.n_idle_edges, exit_idle_count,
+        printf("CERT_OK: %sr1=1 nodes=%u idle_parts=%u (in_scope=%u exits=%u) steps=%llu inclusions=%llu bounded=%d/2048 (const=%d bounded=%d top=%d) elapsed_ms=%.2f\n",
+               rbuf, hdr.n_nodes, idle_node_count, hdr.n_idle_edges, exit_idle_count,
                (unsigned long long)total_steps, (unsigned long long)total_inclusions,
                c_const + c_bounded, c_const, c_bounded, c_top, elapsed_ms);
     }
@@ -1053,7 +1350,25 @@ int main(int argc, char **argv) {
                 if (!in_sc) continue;
             }
             bool check_g = (hdr.bound_n > 0 && start_flags != NULL);
-            if (ram_in_invariant(&cs, idle_ids, n_idle_ids, &hint_idx, buf, check_g, (uint16_t)cur_ghost)) inside++;
+            if (hdr.has_rank) {
+                uint32_t rk = cert_rank_of_ram(&hdr.rank, buf);
+                /* Match an in-scope idle node with exact rank rk */
+                bool matched = false;
+                uint32_t start_i = (hint_idx < n_idle_ids) ? hint_idx : 0u;
+                for (uint32_t k = 0; k < n_idle_ids; k++) {
+                    uint32_t idx = (start_i + k) % n_idle_ids;
+                    uint32_t nid = idle_ids[idx];
+                    if (!checked[nid] || cs.nodes[nid].ghost_tick != (uint16_t)rk) continue;
+                    const AbsState *st = chk_get_state(&cs, nid);
+                    if (!st) continue;
+                    bool ok = true;
+                    for (int a = 0; a < 2048; a++) {
+                        if (!val_has(st->ram[a], buf[a])) { ok = false; break; }
+                    }
+                    if (ok) { hint_idx = idx; matched = true; break; }
+                }
+                if (matched) inside++; else outside++;
+            } else if (ram_in_invariant(&cs, idle_ids, n_idle_ids, &hint_idx, buf, check_g, (uint16_t)cur_ghost)) inside++;
             else outside++;
         }
         fclose(tf);

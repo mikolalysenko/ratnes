@@ -532,7 +532,12 @@ typedef enum {
     EV_INDIRECT_JMP,
     EV_JE_WIDE_INDEX,
     EV_NODE_LIMIT,
-    EV_GOAL_REACHED
+    EV_GOAL_REACHED,
+    EV_R1_PC_RANGE,
+    EV_R1_IRQ_CLEAR,
+    EV_R1_BRK,
+    EV_R1_RMW_4016,
+    EV_RANK_DROP
 } EventKind;
 
 typedef struct {
@@ -551,12 +556,13 @@ typedef struct {
     uint16_t addr;    /* RAM address (0..2047), or 0xFFFF for reg Y */
     uint8_t  max_val;
     bool     keep_y_alias; /* preserve Y/rom_idx RAM alias identity across internal merges */
+    bool     split_ram;    /* split ram[addr] into singletons upon entering win_lo */
 } LocalSpecRule;
 
 typedef struct {
     NromRom    rom;
     bool       is_je[32768];
-    JumpEngineInfo je_info[32768];
+    TableDispatchInfo je_info[32768];
     LocalSpecRule local_rules[128];
     int        n_local_rules;
     bool       is_leader[32768];
@@ -572,7 +578,9 @@ typedef struct {
     int        n_inspect_ram;
     int32_t    watch_ram;
     const char *init_ram_path;
+    const char *init_abs_path;
     uint8_t    seed_ram[2048];
+    AbsState   seed_abs;
     uint32_t   seed_node_id;
     uint16_t   init_idle_pc;
     const char *cert_out_path;
@@ -585,6 +593,14 @@ typedef struct {
     CertRelDiff rel_diff[MAX_REL_DIFF];
     uint8_t    n_rel_bud;
     CertRelBudget rel_bud[MAX_REL_BUDGET];
+    uint8_t    n_assume;
+    CertAssumeClause assume[CERT_MAX_ASSUME];
+    bool       has_rank;
+    CertRankSpec rank;
+    uint8_t    n_exit_kinds;
+    CertExitKind exit_kinds[CERT_MAX_EXIT_KINDS];
+    int        widen_thresh;
+    bool       no_widen_mask[2048];
     bool       query_writes_mask[2048];
     bool       has_query_writes;
     bool       query_reads_mask[2048];
@@ -731,7 +747,10 @@ static inline uint64_t node_prio(const Analyser *an, uint32_t id) {
     uint32_t d = an->ctxs.items[nd->key.ctx_id].depth;
     if (d > MAX_CALL_DEPTH) d = MAX_CALL_DEPTH;
     uint32_t g = (nd->key.ghost_tick == GHOST_NONE) ? 0u : (uint32_t)nd->key.ghost_tick;
-    /* Lower key pops first: lower ghost_tick, deeper call depth, lower PC, then node id */
+    if (an->has_rank) {
+        g = (nd->key.ghost_tick == GHOST_NONE) ? 0u : (65535u - (uint32_t)nd->key.ghost_tick);
+    }
+    /* Lower key pops first: lower ghost_tick (or higher rank), deeper call depth, lower PC, then node id */
     return ((uint64_t)g << 48) | ((uint64_t)(MAX_CALL_DEPTH - d) << 43) |
            ((uint64_t)nd->key.pc << 27) | (uint64_t)(id & 0x07FFFFFFu);
 }
@@ -784,6 +803,15 @@ static bool q_body_pop(Analyser *an, uint32_t *id_out) {
 
 static inline uint64_t idle_prio(const Analyser *an, uint32_t id) {
     const Node *nd = &an->nodes[id];
+    if (an->has_rank) {
+        uint32_t r = (nd->key.ghost_tick == GHOST_NONE) ? 0u : (uint32_t)nd->key.ghost_tick;
+        return ((uint64_t)(65535u - r) << 32) |
+               ((uint64_t)(nd->visit_count & 0xFFFFu) << 16) |
+               (uint64_t)(nd->key.part_id & 0xFFFFu);
+    }
+    if (an->bound_n == 0) {
+        return ((uint64_t)nd->visit_count << 32) | (uint64_t)nd->key.part_id;
+    }
     uint32_t g = (nd->key.ghost_tick == GHOST_NONE) ? 0u : (uint32_t)nd->key.ghost_tick;
     return ((uint64_t)g << 32) | (uint64_t)nd->key.part_id;
 }
@@ -946,6 +974,15 @@ static int16_t compute_local_spec(const Analyser *an, uint16_t pc, const AbsStat
             int ytag = (ya != -1) ? (1 + (ya & 3)) : 0;
             return (int16_t)(bv * 5 + ytag);
         }
+        if (r->split_ram) {
+            uint8_t yv = 0;
+            if (val_is_const(v, &zv)) {
+                int yt = (pc > r->win_lo && val_is_const(st->y, &yv)) ? (int)(yv & 7u) : 0;
+                return (int16_t)(500 + (int)zv * 8 + yt);
+            }
+            if (pc > r->win_lo && val_is_const(st->y, &yv)) return (int16_t)(3000 + (int)yv);
+            return -1;
+        }
         if (val_is_const(v, &zv) && zv <= r->max_val) {
             return (int16_t)zv;
         }
@@ -953,18 +990,40 @@ static int16_t compute_local_spec(const Analyser *an, uint16_t pc, const AbsStat
     return -1;
 }
 
+static inline int16_t rank_box_tag(const CertRankSpec *rk, const AbsState *st) {
+    if (rk->n_bytes <= 1) return -1;
+    uint16_t h = 0;
+    for (int i = 0; i < (int)rk->n_bytes - 1; i++) {
+        Val v = st->ram[rk->addrs[i] & 0x07FFu];
+        uint8_t mn = val_min(v);
+        uint8_t is_c = (val_count(v) == 1) ? 1u : 0u;
+        h = (uint16_t)(h * 37u + mn * 2u + is_c);
+    }
+    return (int16_t)(h & 0x7FFFu);
+}
+
 static void join_into_node(Analyser *an, uint16_t pc, uint32_t ctx_id,
                            uint32_t part_id, const AbsState *st, bool is_idle_target) {
     if (an->aborted || abs_is_bot(st)) return;
-    if (pc < 0x8000u) {
-        record_event(an, EV_OUT_OF_ROM, pc, ctx_id, part_id, "target PC < $8000");
+    if (pc < 0x8000u || pc > 0xFFFDu) {
+        record_event(an, EV_R1_PC_RANGE, pc, ctx_id, part_id, "target PC outside R1 range ($8000..$FFFD)");
+        if (an->stop_on_error) an->aborted = true;
         return;
     }
+    if (is_idle_target && (st->p_can0 & FLAG_I) != 0 &&
+        !(an->bound_n > 0 && st->ghost_tick == an->bound_n)) {
+        record_event(an, EV_R1_IRQ_CLEAR, pc, ctx_id, part_id, "R1 violation: interrupt-disable flag I may be clear at idle");
+        if (an->stop_on_error) { an->aborted = true; return; }
+    }
 
-    int16_t sloc = is_idle_target ? -1 : compute_local_spec(an, pc, st);
-    /* JumpEngine pre-dispatch separation: do not merge a branch carrying a concrete
-     * dispatch index (e.g. `LDA #0; CPY #$15; BCC dispatch`) with a sibling path
-     * carrying other indices right before `JSR JumpEngine` splits on A. */
+    bool idle_rank_exit = (is_idle_target && an->has_rank &&
+                           cert_state_exits_scope(st, an->n_scope, an->scope));
+    int16_t sloc = is_idle_target
+        ? ((an->has_rank && !idle_rank_exit) ? rank_box_tag(&an->rank, st) : -1)
+        : compute_local_spec(an, pc, st);
+    /* Pre-dispatch separation: do not merge a branch carrying a concrete
+     * dispatch index with a sibling path carrying other indices right before
+     * a return-address table dispatch splits on A. */
     if (!is_idle_target && pc >= 0x8000u && nrom_read(&an->rom, pc) == 0x20u) {
         uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
                                   ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
@@ -1006,8 +1065,7 @@ static void join_into_node(Analyser *an, uint16_t pc, uint32_t ctx_id,
     if (is_idle_target && an->bound_n > 0 && gh > GHOST_PRE_START && gh < an->bound_n) {
         /* Sound subsumption into PRE_START (ghost=0): because γ(0) ⊇ γ(gh),
          * any post-Start idle state landing back in an existing PRE_START partition
-         * (e.g., Title Screen on P2 Start, or Demo after ResetTitle) can be soundly
-         * folded into the PRE_START node (re-queuing it if widened on dead/joypad bytes). */
+         * can be soundly folded into the PRE_START node (re-queuing it if widened). */
         NodeKey pre_k = { pc, 1u, 0u, part_id, -1, -1, GHOST_PRE_START, 0u };
         int32_t pre_id = find_node(an, pre_k);
         if (pre_id >= 0) {
@@ -1021,7 +1079,7 @@ static void join_into_node(Analyser *an, uint16_t pc, uint32_t ctx_id,
         }
     }
 
-    int16_t sx = -1;
+    int16_t sx = idle_rank_exit ? -2 : -1;
     if (!is_idle_target && an->max_spec_x > 0) {
         BaseKey bk = { pc, gh, ctx_id, part_id, sloc, 0u };
         SpecEntry *se = get_spec_entry(an, bk);
@@ -1076,14 +1134,100 @@ static void join_into_node(Analyser *an, uint16_t pc, uint32_t ctx_id,
     NodeKey k = { pc, is_idle_target ? 1u : 0u, ctx_id, part_id, sx, sloc, gh, 0u };
     uint32_t id = get_or_create_node(an, k, NULL);
     if (id == UINT32_MAX) return;
+    if (is_idle_target && an->widen_thresh > 0 && an->nodes[id].visit_count >= 4) {
+        const AbsState *old_st = store_load(an->store, id);
+        if (old_st && !abs_is_bot(old_st)) {
+            AbsState wid = *st;
+            bool any_w = false;
+            for (int a = 0; a < 2048; a++) {
+                Val nv = val_join(old_st->ram[a], wid.ram[a]);
+                bool has_even = ((nv.w[0] | nv.w[1] | nv.w[2] | nv.w[3]) & 0x5555555555555555ULL) != 0;
+                bool has_odd  = ((nv.w[0] | nv.w[1] | nv.w[2] | nv.w[3]) & 0xAAAAAAAAAAAAAAAAULL) != 0;
+                if (!val_eq(nv, old_st->ram[a]) && val_count(nv) >= an->widen_thresh &&
+                    val_count(nv) < 256 && has_even && has_odd && !an->no_widen_mask[a]) {
+                    bool protected_byte = false;
+                    for (int pi = 0; pi < an->part_cfg.n; pi++)
+                        if ((an->part_cfg.addrs[pi] & 0x07FFu) == (uint16_t)a) { protected_byte = true; break; }
+                    for (int si = 0; !protected_byte && si < an->n_scope; si++)
+                        if ((an->scope[si].addr & 0x07FFu) == (uint16_t)a) protected_byte = true;
+                    for (int ai = 0; !protected_byte && ai < an->n_assume; ai++)
+                        if ((an->assume[ai].addr & 0x07FFu) == (uint16_t)a) protected_byte = true;
+                    if (!protected_byte && an->has_rank) {
+                        for (int rki = 0; rki < an->rank.n_bytes; rki++)
+                            if ((an->rank.addrs[rki] & 0x07FFu) == (uint16_t)a) protected_byte = true;
+                    }
+                    for (int ri = 0; !protected_byte && ri < an->n_rel_diff; ri++)
+                        if (an->rel_diff[ri].addr_a == (uint16_t)a || an->rel_diff[ri].addr_b == (uint16_t)a) protected_byte = true;
+                    for (int bi = 0; !protected_byte && bi < an->n_rel_bud; bi++)
+                        if (an->rel_bud[bi].ctr_addr == (uint16_t)a ||
+                            ((uint16_t)a >= an->rel_bud[bi].reg_lo && (uint16_t)a <= an->rel_bud[bi].reg_hi)) protected_byte = true;
+                    if (!protected_byte) {
+                        wid.ram[a] = val_top();
+                        any_w = true;
+                    }
+                }
+            }
+            if (any_w) {
+                if (store_join(an->store, id, &wid)) q_idle_push(an, id);
+                return;
+            }
+        }
+    }
     if (store_join(an->store, id, st)) {
         if (is_idle_target) {
             if (an->bound_n > 0 && gh == an->bound_n) return; /* saturated sink */
+            if (idle_rank_exit) return; /* exiting sink */
             q_idle_push(an, id);
         } else {
             q_body_push(an, id);
         }
     }
+}
+
+typedef struct {
+    Analyser *an;
+    uint16_t  pc;
+    uint32_t  pid;
+    uint16_t  src_rank;
+} RankLeafCtx;
+
+static void rank_box_join_cb(const AbsState *box, uint16_t rank_v, void *vctx) {
+    RankLeafCtx *rc = (RankLeafCtx *)vctx;
+    if (rc->an->aborted) return;
+    AbsState b = *box;
+    b.ghost_tick = rank_v;
+    join_into_node(rc->an, rc->pc, 0, rc->pid, &b, true);
+}
+
+static void rank_scope_join_cb(const AbsState *piece, bool is_exit, void *vctx) {
+    RankLeafCtx *rc = (RankLeafCtx *)vctx;
+    Analyser *an = rc->an;
+    if (an->aborted || abs_is_bot(piece)) return;
+    if (is_exit) {
+        AbsState ex = *piece;
+        ex.ghost_tick = rc->src_rank;
+        join_into_node(an, rc->pc, 0, rc->pid, &ex, true);
+        return;
+    }
+    uint32_t rmin = 0, rmax = 0;
+    if (!cert_rank_bounds(&an->rank, piece, &rmin, &rmax)) return;
+    if (rc->src_rank != GHOST_NONE) {
+        uint32_t min_ok = (rc->src_rank > 0u) ? (uint32_t)(rc->src_rank - 1u) : 0u;
+        if (rmin < min_ok) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "rank drop: src_r=%u -> post_r=[%u..%u] (min_ok=%u, D=%u)",
+                     rc->src_rank, rmin, rmax, min_ok, an->rank.divisor);
+            record_event(an, EV_RANK_DROP, rc->pc, 0, rc->pid, buf);
+            if (an->stop_on_error) { an->aborted = true; return; }
+        }
+    }
+    cert_split_state_by_rank(piece, &an->rank, rank_box_join_cb, rc);
+}
+
+static void rank_join_idle_leaf(Analyser *an, uint16_t pc, uint32_t pid, const AbsState *st) {
+    AbsState tmp = *st;
+    RankLeafCtx rc = { an, pc, pid, st->ghost_tick };
+    cert_split_state_by_scope_rec(&tmp, an->n_scope, an->scope, 0, rank_scope_join_cb, &rc);
 }
 
 /* Recursively split state over configured partition RAM bytes and join into target */
@@ -1093,7 +1237,11 @@ static void split_and_join_rec(Analyser *an, uint16_t pc, uint32_t ctx_id,
     if (an->aborted) return;
     if (idx == an->part_cfg.n) {
         uint32_t pid = part_intern(&an->parts, pk);
-        join_into_node(an, pc, ctx_id, pid, st, is_idle_target);
+        if (is_idle_target && an->has_rank) {
+            rank_join_idle_leaf(an, pc, pid, st);
+        } else {
+            join_into_node(an, pc, ctx_id, pid, st, is_idle_target);
+        }
         return;
     }
     if (!is_idle_target && an->part_cfg.idle_only[idx]) {
@@ -1231,29 +1379,31 @@ static void route_state(Analyser *an, uint16_t pc, uint32_t ctx_id,
         memset(&pk, 0, sizeof(pk));
         const PartKey *base_pk = is_idle_target ? NULL : &an->parts.items[cur_part_id];
         split_and_join_rec(an, pc, ctx_id, &tmp, 0, &pk, base_pk, is_idle_target);
+    } else if (is_idle_target && an->has_rank) {
+        rank_join_idle_leaf(an, pc, cur_part_id, st);
     } else {
         join_into_node(an, pc, ctx_id, cur_part_id, st, is_idle_target);
     }
 }
 
-/* Pre-scan ROM for JumpEngine patterns (completely generic, no hard-coded addresses) */
-static void scan_jump_engines(Analyser *an) {
+/* Pre-scan ROM for return-address table dispatch patterns (completely generic) */
+static void scan_table_dispatchers(Analyser *an) {
     int found = 0;
     for (uint32_t off = 0; off < 32768u; off++) {
         uint16_t addr = (uint16_t)(0x8000u + off);
-        JumpEngineInfo info;
-        if (nrom_is_jump_engine(&an->rom, addr, &info)) {
+        TableDispatchInfo info;
+        if (nrom_is_table_dispatch(&an->rom, addr, &info)) {
             an->is_je[off] = true;
             an->je_info[off] = info;
             found++;
             if (an->verbose) {
-                fprintf(stderr, "Detected JumpEngine at $%04X (jmp_pc=$%04X ret_zp=$%02X dst_zp=$%02X len=%u)\n",
+                fprintf(stderr, "Detected table dispatcher at $%04X (jmp_pc=$%04X ret_zp=$%02X dst_zp=$%02X len=%u)\n",
                         info.entry, info.jmp_pc, info.ret_zp, info.dst_zp, info.instr_count);
             }
         }
     }
-    /* Also detect local ZP offset pattern `ADC zp; JSR JumpEngine` to keep
-     * correlated offset/base values separate across branches feeding JumpEngine. */
+    /* Also detect local ZP offset pattern `ADC zp; JSR dispatch` to keep
+     * correlated offset/base values separate across branches feeding dispatch. */
     for (uint32_t off = 2; off + 3 <= 32768u; off++) {
         if (an->rom.prg[off] == 0x20u) {
             uint16_t tgt = (uint16_t)(an->rom.prg[off + 1] | ((uint16_t)an->rom.prg[off + 2] << 8));
@@ -1274,7 +1424,7 @@ static void scan_jump_engines(Analyser *an) {
                     r->max_val = 64u;
                     r->keep_y_alias = true;
                     if (an->verbose) {
-                        fprintf(stderr, "Detected JumpEngine ADC-zp correlation at $%04X (zp=$%02X)\n",
+                        fprintf(stderr, "Detected dispatch ADC-zp correlation at $%04X (zp=$%02X)\n",
                                 r->jsr_pc, r->addr);
                     }
                 }
@@ -1464,6 +1614,74 @@ static void scan_jump_engines(Analyser *an) {
             }
         }
     }
+    /* Detect paired constant-offset updates to a configured RelDiff(a, b) pair:
+     *   LDY $src ... TYA ... ADC a; STA a ... ADC b; STA b (within 44 bytes).
+     * Splitting $src locally over that short window preserves RelDiff(a - b) exactly
+     * without adding $src to the global partition. */
+    for (int ri = 0; ri < an->n_rel_diff && an->n_local_rules < 128; ri++) {
+        uint16_t ra = an->rel_diff[ri].addr_a & 0x07FFu;
+        uint16_t rb = an->rel_diff[ri].addr_b & 0x07FFu;
+        if (ra == rb) continue;
+        for (uint32_t off = 0; off + 15 <= 32768u && an->n_local_rules < 128; off++) {
+            uint8_t op = an->rom.prg[off];
+            uint16_t src = 0xFFFFu;
+            uint32_t scan_lo = 0;
+            if (op == 0xACu && off + 3 <= 32768u) {
+                src = (uint16_t)(an->rom.prg[off + 1] | ((uint16_t)an->rom.prg[off + 2] << 8));
+                scan_lo = off + 3;
+            } else if (op == 0xA4u && off + 2 <= 32768u) {
+                src = an->rom.prg[off + 1];
+                scan_lo = off + 2;
+            } else {
+                continue;
+            }
+            if (src >= 0x0800u || src == ra || src == rb) continue;
+            uint32_t scan_hi = (off + 44u < 32768u) ? (off + 44u) : 32768u;
+            uint32_t end_a = 0, end_b = 0;
+            for (uint32_t k = scan_lo; k + 4 <= scan_hi; k++) {
+                if (k + 6 <= scan_hi && an->rom.prg[k] == 0x6Du && an->rom.prg[k + 3] == 0x8Du) {
+                    uint16_t a1 = (uint16_t)(an->rom.prg[k + 1] | ((uint16_t)an->rom.prg[k + 2] << 8));
+                    uint16_t a2 = (uint16_t)(an->rom.prg[k + 4] | ((uint16_t)an->rom.prg[k + 5] << 8));
+                    if (a1 == a2 && a1 < 0x2000u) {
+                        uint16_t rm = a1 & 0x07FFu;
+                        if (rm == ra) end_a = k + 6;
+                        if (rm == rb) end_b = k + 6;
+                    }
+                } else if (an->rom.prg[k] == 0x65u && an->rom.prg[k + 2] == 0x85u) {
+                    uint16_t a1 = an->rom.prg[k + 1];
+                    if (a1 == an->rom.prg[k + 3]) {
+                        if (a1 == ra) end_a = k + 4;
+                        if (a1 == rb) end_b = k + 4;
+                    }
+                }
+            }
+            if (end_a && end_b) {
+                uint32_t end_off = (end_a > end_b) ? end_a : end_b;
+                uint16_t wlo = (uint16_t)(0x8000u + off);
+                uint16_t whi = (uint16_t)(0x8000u + end_off - 1u);
+                /* Keep only the outermost window for the same end PC */
+                bool covered = false;
+                for (int ek = 0; ek < an->n_local_rules; ek++) {
+                    if (an->local_rules[ek].split_ram && an->local_rules[ek].jsr_pc == whi) {
+                        covered = true; break;
+                    }
+                }
+                if (covered) continue;
+                LocalSpecRule *r = &an->local_rules[an->n_local_rules++];
+                memset(r, 0, sizeof(*r));
+                r->win_lo = wlo;
+                r->jsr_pc = whi;
+                r->addr = src;
+                r->max_val = 255u;
+                r->split_ram = true;
+                an->is_leader[off] = true;
+                if (an->verbose) {
+                    fprintf(stderr, "Detected RelDiff paired-add window [$%04X..$%04X] (split $%04X for $%04X-$%04X)\n",
+                            wlo, whi, src, ra, rb);
+                }
+            }
+        }
+    }
     (void)found;
 }
 
@@ -1491,6 +1709,10 @@ static void step_emit_cb(uint16_t next_pc, const AbsState *next_st, void *vctx) 
         (void)next_st; /* mutated in-place in caller's cur */
         return;
     }
+
+    AbsState st_a = *next_st;
+    if (an->n_assume > 0 && !cert_apply_assume(&st_a, an->n_assume, an->assume)) return;
+    next_st = &st_a;
 
     /* Detect idle loop: JMP self with NMI enabled during Reset */
     if (ec->op == OP_JMP && next_pc == ec->from_pc && next_st->in_reset &&
@@ -1571,6 +1793,26 @@ static void check_diag(Analyser *an, uint16_t pc, uint32_t ctx_id, uint32_t part
         snprintf(buf, sizeof(buf), "unrecognized indirect JMP");
         record_event(an, EV_INDIRECT_JMP, pc, ctx_id, part_id, buf);
     }
+    if (d->r1_pc_range) {
+        snprintf(buf, sizeof(buf), "R1 violation: pc=$%04X outside $8000..$FFFD", pc);
+        record_event(an, EV_R1_PC_RANGE, pc, ctx_id, part_id, buf);
+        if (an->stop_on_error) an->aborted = true;
+    }
+    if (d->r1_irq_clear) {
+        snprintf(buf, sizeof(buf), "R1 violation: interrupt-disable flag I may be clear (p_can0=$%02X)", st->p_can0);
+        record_event(an, EV_R1_IRQ_CLEAR, pc, ctx_id, part_id, buf);
+        if (an->stop_on_error) an->aborted = true;
+    }
+    if (d->r1_brk) {
+        snprintf(buf, sizeof(buf), "R1 violation: BRK instruction executed");
+        record_event(an, EV_R1_BRK, pc, ctx_id, part_id, buf);
+        if (an->stop_on_error) an->aborted = true;
+    }
+    if (d->r1_rmw_4016) {
+        snprintf(buf, sizeof(buf), "R1 violation: RMW instruction targeting $4016");
+        record_event(an, EV_R1_RMW_4016, pc, ctx_id, part_id, buf);
+        if (an->stop_on_error) an->aborted = true;
+    }
     if (an->watch_ram >= 0 && d->ram_written &&
         an->watch_ram >= d->write_min && an->watch_ram <= d->write_max) {
         Val v = st->ram[an->watch_ram];
@@ -1618,10 +1860,17 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
     }
 
     for (int step = 0; step < 32768 && !an->aborted; step++) {
-        if (pc < 0x8000u) {
+        if (an->n_assume > 0 && !cert_apply_assume(&cur, an->n_assume, an->assume)) return;
+        if (pc < 0x8000u || pc > 0xFFFDu) {
             if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
-            record_event(an, EV_OUT_OF_ROM, pc, ctx_id, part_id, "pc < $8000");
+            record_event(an, EV_R1_PC_RANGE, pc, ctx_id, part_id, "R1 violation: pc outside $8000..$FFFD");
+            if (an->stop_on_error) an->aborted = true;
             return;
+        }
+        if ((cur.p_can0 & FLAG_I) != 0) {
+            if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
+            record_event(an, EV_R1_IRQ_CLEAR, pc, ctx_id, part_id, "R1 violation: interrupt-disable flag I may be clear");
+            if (an->stop_on_error) { an->aborted = true; return; }
         }
         if (an->bound_n > 0 && cur.ghost_tick < an->bound_n &&
             cert_state_can_match_goal(&cur, an->n_goal, an->goal)) {
@@ -1633,11 +1882,42 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
             if (an->stop_on_error) { an->aborted = true; return; }
         }
         an->pc_visited[pc - 0x8000u] = true;
+        if (!cur.in_reset) {
+            for (int ri = 0; ri < an->n_local_rules; ri++) {
+                if (an->local_rules[ri].split_ram && an->local_rules[ri].win_lo == pc) {
+                    uint16_t sa = an->local_rules[ri].addr;
+                    Val sv = cur.ram[sa];
+                    int sc = val_count(sv);
+                    if (sc > 1 && sc <= 32) {
+                        if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
+                        for (int w = 0; w < 4; w++) {
+                            uint64_t m = sv.w[w];
+                            while (m) {
+                                int b = __builtin_ctzll(m); m &= m - 1;
+                                AbsState sub = cur;
+                                sub.ram[sa] = val_const((uint8_t)((w << 6) | b));
+                                for (int r = 0; r < 3; r++) {
+                                    if (sub.prov.reg_alias[r] == (int16_t)sa) {
+                                        Val *rp = abs_reg_ptr(&sub, r);
+                                        *rp = val_meet(*rp, val_rotl(sub.ram[sa], sub.prov.reg_alias_off[r]));
+                                    }
+                                }
+                                if (!abs_is_bot(&sub)) {
+                                    route_state(an, pc, ctx_id, part_id, &sub, false, false);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
         uint8_t opcode = nrom_read(&an->rom, pc);
         InstrInfo inf = CPU6502_TABLE[opcode];
         an->total_instr_steps++;
 
-        /* Check for JumpEngine JSR */
+        /* Check for table dispatch JSR */
         if (inf.op == OP_JSR) {
             uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
                                       ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
@@ -1646,18 +1926,18 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
                 record_je_site(an, pc, cur.a);
                 if (val_count(cur.a) > 64) {
                     char buf[128];
-                    snprintf(buf, sizeof(buf), "JumpEngine index A wide: count=%d range=[%u..%u]",
+                    snprintf(buf, sizeof(buf), "Table dispatch index A wide: count=%d range=[%u..%u]",
                              val_count(cur.a), val_min(cur.a), val_max(cur.a));
                     record_event(an, EV_JE_WIDE_INDEX, pc, ctx_id, part_id, buf);
                 }
                 EmitCtx ec = { an, pc, ctx_id, part_id, OP_JSR, true, false, false, 0 };
                 StepDiag d;
-                abs_step_jump_engine(&cur, &an->rom, pc, &an->je_info[tgt - 0x8000u],
-                                     step_emit_cb, &ec, &d);
+                abs_step_table_dispatch(&cur, &an->rom, pc, &an->je_info[tgt - 0x8000u],
+                                        step_emit_cb, &ec, &d);
                 check_diag(an, pc, ctx_id, part_id, &d, &cur);
                 return;
             }
-            /* Inline non-JumpEngine JSR straight-line when target is not a CFG leader,
+            /* Inline non-dispatch JSR straight-line when target is not a CFG leader,
              * outside local-specialization windows, and non-recursive. */
             uint16_t ret_pc = (uint16_t)(pc + 3u);
             if (!cur.in_reset && tgt >= 0x8000u && !an->is_leader[tgt - 0x8000u] &&
@@ -1713,7 +1993,7 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
 
         /* Deterministic conditional branch: if only one direction is feasible by the
          * tested flag bit, refine in-place and continue straight-line (strong-updates
-         * concrete counted loops like memset/InitializeMemory/WriteGameText cleanly). */
+         * concrete counted loops like memset and buffer copies cleanly). */
         if (inf.mode == AM_REL) {
             uint8_t fl = 0; bool want1 = false;
             switch (inf.op) {
@@ -1756,12 +2036,12 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
         EmitCtx ec = { an, pc, ctx_id, part_id, inf.op, false, true, false, 0 };
         StepDiag d;
         abs_step_instr(&cur, &an->rom, pc, step_emit_cb, &ec, &d);
-        if (d.illegal_op || d.out_of_rom || d.side_cond_fail || d.stack_corrupt ||
-            d.unbounded_write || d.unbounded_rts || d.indirect_jmp) {
+        if (abs_diag_has_error(&d)) {
             if (local_ctx_dirty) { ctx_id = ctx_intern(&an->ctxs, &local_ctx); local_ctx_dirty = false; }
         }
         check_diag(an, pc, ctx_id, part_id, &d, &cur);
         if (!ec.has_single) return;
+        if (an->n_assume > 0 && !cert_apply_assume(&cur, an->n_assume, an->assume)) return;
 
         uint16_t next_pc = ec.single_pc;
 
@@ -1847,9 +2127,48 @@ static void process_body_node(Analyser *an, uint32_t node_id) {
 }
 
 static void run_fixpoint(Analyser *an) {
-    scan_jump_engines(an);
+    scan_table_dispatchers(an);
 
-    if (an->init_ram_path) {
+    if (an->init_abs_path) {
+        uint16_t ipc = 0;
+        if (!cert_read_abs_file(an->init_abs_path, &ipc, &an->seed_abs)) {
+            fprintf(stderr, "Cannot read init abs state: %s\n", an->init_abs_path);
+            an->aborted = true;
+            return;
+        }
+        if (an->init_idle_pc == 0) an->init_idle_pc = ipc;
+        an->idle_found = true;
+        an->idle_pc = an->init_idle_pc;
+        AbsState st = an->seed_abs;
+        st.in_reset = 0;
+        st.nmi_en = 2;
+        st.nmi_disabled = 1;
+        st.vbl_cleared = 1;
+        st.start_mode = 1;
+        st.ghost_tick = (an->bound_n > 0) ? GHOST_PRE_START : GHOST_NONE;
+        if (an->has_rank) {
+            uint32_t rmin = 0, rmax = 0;
+            if (!cert_state_all_in_scope(&st, an->n_scope, an->scope) ||
+                !cert_rank_bounds(&an->rank, &st, &rmin, &rmax) || rmin != rmax) {
+                fprintf(stderr, "Error: --init-abs seed must be purely in-scope with a single rank (got [%u..%u])\n",
+                        rmin, rmax);
+                an->aborted = true;
+                return;
+            }
+            st.ghost_tick = (uint16_t)rmin;
+        }
+        if (an->n_rel_diff > 0 || an->n_rel_bud > 0) {
+            CertHeader rtmp; memset(&rtmp, 0, sizeof(rtmp));
+            rtmp.n_rel_diff = an->n_rel_diff;
+            rtmp.n_rel_bud  = an->n_rel_bud;
+            memcpy(rtmp.rel_diff, an->rel_diff, sizeof(rtmp.rel_diff));
+            memcpy(rtmp.rel_bud,  an->rel_bud,  sizeof(rtmp.rel_bud));
+            cert_apply_rel_config(&st, &rtmp);
+        }
+        an->seed_abs = st;
+        route_state(an, an->idle_pc, 0, 0, &st, true, true);
+        an->seed_node_id = 0;
+    } else if (an->init_ram_path) {
         /* Seed directly at idle_pc from a provided 2048-byte RAM image (e.g. level entry) */
         FILE *f = fopen(an->init_ram_path, "rb");
         if (!f) {
@@ -1892,10 +2211,20 @@ static void run_fixpoint(Analyser *an) {
         st.x = val_top();
         st.y = val_top();
         st.s = val_const(0xFFu);
-        st.p_can0 = (uint8_t)(0xFFu & ~FLAG_U);
+        st.p_can0 = (uint8_t)(0xFFu & ~(FLAG_U | FLAG_I));
         st.p_can1 = (uint8_t)(0xFFu & ~FLAG_B);
         st.ghost_tick = (an->bound_n > 0) ? GHOST_PRE_START : GHOST_NONE;
         for (int a = 0; a < 2048; a++) st.ram[a] = val_const(raw[a]);
+        if (an->has_rank) {
+            uint32_t rmin = 0, rmax = 0;
+            if (!cert_state_all_in_scope(&st, an->n_scope, an->scope) ||
+                !cert_rank_bounds(&an->rank, &st, &rmin, &rmax) || rmin != rmax) {
+                fprintf(stderr, "Error: --init-ram seed must be purely in-scope with a single rank\n");
+                an->aborted = true;
+                return;
+            }
+            st.ghost_tick = (uint16_t)rmin;
+        }
         if (an->n_rel_diff > 0 || an->n_rel_bud > 0) {
             CertHeader rtmp; memset(&rtmp, 0, sizeof(rtmp));
             rtmp.n_rel_diff = an->n_rel_diff;
@@ -1952,16 +2281,24 @@ static void run_fixpoint(Analyser *an) {
         if (an->bound_n == 0) {
             while (!an->aborted && q_idle_pop(an, &id)) {
                 Node *nd = &an->nodes[id];
+                nd->visit_count++;
                 AbsState ist;
                 store_copy(an->store, id, &ist);
                 if (an->n_scope > 0 && cert_state_exits_scope(&ist, an->n_scope, an->scope)) {
+                    continue;
+                }
+                if (an->n_assume > 0 && !cert_apply_assume(&ist, an->n_assume, an->assume)) {
                     continue;
                 }
                 any_idle = true;
                 AbsState nmi_st;
                 StepDiag d;
                 memset(&d, 0, sizeof(d));
-                abs_nmi_entry(&ist, an->idle_pc, &nmi_st, &d);
+                if (an->has_rank) {
+                    abs_nmi_entry_ghost(&ist, an->idle_pc, 1u, ist.ghost_tick, &nmi_st, &d);
+                } else {
+                    abs_nmi_entry(&ist, an->idle_pc, &nmi_st, &d);
+                }
                 check_diag(an, an->idle_pc, 0, nd->key.part_id, &d, &ist);
                 join_into_node(an, an->rom.nmi_vec, 0, nd->key.part_id, &nmi_st, false);
                 break; /* pop one lowest-part_id idle node at a time to converge early states first */
@@ -2247,7 +2584,11 @@ static uint32_t ctx_pop_ro(const CtxTable *t, uint32_t ctx_id, uint16_t ret_pc) 
 
 static int32_t lookup_target_node_ro(const Analyser *an, uint16_t pc, uint32_t ctx_id,
                                      uint32_t part_id, const AbsState *st, bool is_idle_target) {
-    int16_t sloc = is_idle_target ? -1 : compute_local_spec(an, pc, st);
+    bool idle_rank_exit = (is_idle_target && an->has_rank &&
+                           cert_state_exits_scope(st, an->n_scope, an->scope));
+    int16_t sloc = is_idle_target
+        ? ((an->has_rank && !idle_rank_exit) ? rank_box_tag(&an->rank, st) : -1)
+        : compute_local_spec(an, pc, st);
     if (!is_idle_target && pc >= 0x8000u && nrom_read(&an->rom, pc) == 0x20u) {
         uint16_t tgt = (uint16_t)(nrom_read(&an->rom, (uint16_t)(pc + 1u)) |
                                   ((uint16_t)nrom_read(&an->rom, (uint16_t)(pc + 2u)) << 8));
@@ -2285,7 +2626,7 @@ static int32_t lookup_target_node_ro(const Analyser *an, uint16_t pc, uint32_t c
         int32_t pre_id = find_node(an, pre_k);
         if (pre_id >= 0 && store_subset_of(an->store, st, (uint32_t)pre_id)) return pre_id;
     }
-    int16_t sx = -1;
+    int16_t sx = idle_rank_exit ? -2 : -1;
     if (!is_idle_target && an->max_spec_x > 0) {
         BaseKey bk = { pc, gh, ctx_id, part_id, sloc, 0u };
         int32_t sei = find_spec_entry_ro(an, bk);
@@ -2307,6 +2648,8 @@ typedef struct {
     bool      is_je_call;
     bool      is_yield;
     uint32_t  split_mask;
+    bool      has_extra_split;
+    uint16_t  extra_split_addr; /* local split_ram rule address if has_extra_split */
     uint16_t  n_targets;
     uint32_t  targets[CERT_MAX_TARGETS];
     bool      err;
@@ -2323,6 +2666,45 @@ static void cert_add_target(CertCollectCtx *cc, uint32_t tid) {
     }
 }
 
+typedef struct {
+    CertCollectCtx *cc;
+    uint16_t        pc;
+    uint32_t        pid;
+    uint16_t        src_rank;
+} CertRankLeafCtx;
+
+static void cert_rank_box_cb(const AbsState *box, uint16_t rank_v, void *vctx) {
+    CertRankLeafCtx *rc = (CertRankLeafCtx *)vctx;
+    const Analyser *an = rc->cc->an;
+    AbsState b = *box;
+    b.ghost_tick = rank_v;
+    int32_t tid = lookup_target_node_ro(an, rc->pc, 0, rc->pid, &b, true);
+    if (tid < 0 || !store_subset_of(an->store, &b, (uint32_t)tid)) { rc->cc->err = true; return; }
+    cert_add_target(rc->cc, (uint32_t)tid);
+}
+
+static void cert_rank_scope_cb(const AbsState *piece, bool is_exit, void *vctx) {
+    CertRankLeafCtx *rc = (CertRankLeafCtx *)vctx;
+    const Analyser *an = rc->cc->an;
+    if (abs_is_bot(piece)) return;
+    if (is_exit) {
+        AbsState ex = *piece;
+        ex.ghost_tick = rc->src_rank;
+        int32_t tid = lookup_target_node_ro(an, rc->pc, 0, rc->pid, &ex, true);
+        if (tid < 0 || !store_subset_of(an->store, &ex, (uint32_t)tid)) { rc->cc->err = true; return; }
+        cert_add_target(rc->cc, (uint32_t)tid);
+        return;
+    }
+    cert_split_state_by_rank(piece, &an->rank, cert_rank_box_cb, rc);
+}
+
+static void cert_rank_collect_idle_leaf(CertCollectCtx *cc, uint16_t pc,
+                                        uint32_t pid, const AbsState *st) {
+    AbsState tmp = *st;
+    CertRankLeafCtx rc = { cc, pc, pid, st->ghost_tick };
+    cert_split_state_by_scope_rec(&tmp, cc->an->n_scope, cc->an->scope, 0, cert_rank_scope_cb, &rc);
+}
+
 static void cert_split_collect_rec(CertCollectCtx *cc, uint16_t pc, uint32_t ctx_id,
                                    AbsState *st, int idx, PartKey *pk,
                                    const PartKey *base_pk, bool is_idle_target) {
@@ -2330,6 +2712,10 @@ static void cert_split_collect_rec(CertCollectCtx *cc, uint16_t pc, uint32_t ctx
     if (idx == an->part_cfg.n) {
         int32_t pid = find_part_ro(&an->parts, pk);
         if (pid < 0) { cc->err = true; return; }
+        if (is_idle_target && an->has_rank) {
+            cert_rank_collect_idle_leaf(cc, pc, (uint32_t)pid, st);
+            return;
+        }
         int32_t tid = lookup_target_node_ro(an, pc, ctx_id, (uint32_t)pid, st, is_idle_target);
         if (tid < 0 || !store_subset_of(an->store, st, (uint32_t)tid)) { cc->err = true; return; }
         cert_add_target(cc, (uint32_t)tid);
@@ -2473,6 +2859,8 @@ static void cert_route_ro(CertCollectCtx *cc, uint16_t pc, uint32_t ctx_id,
         memset(&pk, 0, sizeof(pk));
         const PartKey *base_pk = is_idle_target ? NULL : &an->parts.items[cur_part_id];
         cert_split_collect_rec(cc, pc, ctx_id, &tmp, 0, &pk, base_pk, is_idle_target);
+    } else if (is_idle_target && an->has_rank) {
+        cert_rank_collect_idle_leaf(cc, pc, cur_part_id, st);
     } else {
         int32_t tid = lookup_target_node_ro(an, pc, ctx_id, cur_part_id, st, is_idle_target);
         if (tid < 0 || !store_subset_of(an->store, st, (uint32_t)tid)) { cc->err = true; return; }
@@ -2484,6 +2872,9 @@ static void cert_emit_cb(uint16_t next_pc, const AbsState *next_st, void *vctx) 
     CertCollectCtx *cc = (CertCollectCtx *)vctx;
     const Analyser *an = cc->an;
     if (abs_is_bot(next_st)) return;
+    AbsState st_a = *next_st;
+    if (an->n_assume > 0 && !cert_apply_assume(&st_a, an->n_assume, an->assume)) return;
+    next_st = &st_a;
 
     if (!cc->is_yield && !cc->is_je_call && cc->op == OP_JMP &&
         next_pc == cc->from_pc && next_st->in_reset && next_st->nmi_en == 2) {
@@ -2586,13 +2977,15 @@ static bool write_certificate(const Analyser *an, const char *path) {
     memset(&hdr, 0, sizeof(hdr));
     hdr.rom_hash = cert_rom_hash(&an->rom);
     hdr.idle_pc = an->idle_pc;
-    hdr.init_kind = an->init_ram_path ? CERT_INIT_IDLE_RAM : CERT_INIT_POWER_ON;
+    hdr.init_kind = an->init_abs_path ? CERT_INIT_IDLE_ABS
+                  : (an->init_ram_path ? CERT_INIT_IDLE_RAM : CERT_INIT_POWER_ON);
     hdr.n_scope = (uint8_t)an->n_scope;
     hdr.bound_n = an->bound_n;
     hdr.n_goal = (uint8_t)an->n_goal;
+    hdr.reserved |= CERT_HDR_FLAG_R1;
     hdr.n_ram_chunks = n_used_chunks;
     hdr.n_nodes = an->n_nodes;
-    hdr.init_node_id = an->init_ram_path ? an->seed_node_id : an->reset_node_id;
+    hdr.init_node_id = (an->init_abs_path || an->init_ram_path) ? an->seed_node_id : an->reset_node_id;
     hdr.n_idle_edges = n_idle;
     hdr.n_body_edges = n_body;
     for (int s = 0; s < an->n_scope; s++) hdr.scope[s] = an->scope[s];
@@ -2604,12 +2997,28 @@ static bool write_certificate(const Analyser *an, const char *path) {
         for (int r = 0; r < an->n_rel_diff; r++) hdr.rel_diff[r] = an->rel_diff[r];
         for (int r = 0; r < an->n_rel_bud; r++)  hdr.rel_bud[r]  = an->rel_bud[r];
     }
+    if (an->n_assume > 0) {
+        hdr.reserved |= CERT_HDR_FLAG_ASSUME;
+        hdr.n_assume = an->n_assume;
+        for (int a = 0; a < an->n_assume; a++) hdr.assume[a] = an->assume[a];
+    }
+    if (an->has_rank) {
+        hdr.reserved |= CERT_HDR_FLAG_RANK;
+        hdr.has_rank = 1;
+        hdr.rank = an->rank;
+        hdr.n_exit_kinds = an->n_exit_kinds;
+        for (int k = 0; k < an->n_exit_kinds; k++) hdr.exit_kinds[k] = an->exit_kinds[k];
+    }
 
     if (!cert_write_header(f, &hdr)) {
         free(remap); free(used_cids); fclose(f); return false;
     }
     if (hdr.init_kind == CERT_INIT_IDLE_RAM) {
         if (fwrite(an->seed_ram, 1, 2048, f) != 2048) {
+            free(remap); free(used_cids); fclose(f); return false;
+        }
+    } else if (hdr.init_kind == CERT_INIT_IDLE_ABS) {
+        if (!cert_write_state(f, &an->seed_abs)) {
             free(remap); free(used_cids); fclose(f); return false;
         }
     }
@@ -2659,7 +3068,9 @@ static bool write_certificate(const Analyser *an, const char *path) {
         uint16_t next_gs[2];
         int n_e = 0;
         if (an->bound_n == 0) {
-            modes[0] = 1u; next_gs[0] = GHOST_NONE; n_e = 1;
+            modes[0] = 1u;
+            next_gs[0] = an->has_rank ? nd->key.ghost_tick : GHOST_NONE;
+            n_e = 1;
         } else if (nd->key.ghost_tick == GHOST_PRE_START) {
             modes[0] = 0u; next_gs[0] = GHOST_PRE_START;
             modes[1] = 1u; next_gs[1] = 1u;
@@ -2672,7 +3083,7 @@ static bool write_certificate(const Analyser *an, const char *path) {
             AbsState nmi_st;
             StepDiag d;
             memset(&d, 0, sizeof(d));
-            if (an->bound_n == 0)
+            if (an->bound_n == 0 && !an->has_rank)
                 abs_nmi_entry(&ist, an->idle_pc, &nmi_st, &d);
             else
                 abs_nmi_entry_ghost(&ist, an->idle_pc, modes[ei], next_gs[ei], &nmi_st, &d);
@@ -2709,6 +3120,49 @@ static bool write_certificate(const Analyser *an, const char *path) {
 
         bool emitted = false;
         for (int step = 0; step < 32768; step++) {
+            if (an->n_assume > 0 && !cert_apply_assume(&cur, an->n_assume, an->assume)) {
+                term_kind = CERT_TERM_YIELD; emitted = true; break;
+            }
+            if (!cur.in_reset) {
+                bool did_ls = false;
+                for (int ri = 0; ri < an->n_local_rules; ri++) {
+                    if (an->local_rules[ri].split_ram && an->local_rules[ri].win_lo == pc) {
+                        uint16_t sa = an->local_rules[ri].addr;
+                        Val sv = cur.ram[sa];
+                        int sc = val_count(sv);
+                        if (sc > 1 && sc <= 32) {
+                            int32_t cid = find_ctx_ro(&an->ctxs, &local_ctx);
+                            if (cid < 0) { cc.err = true; emitted = true; did_ls = true; break; }
+                            term_kind = CERT_TERM_YIELD;
+                            cc.ctx_id = (uint32_t)cid;
+                            cc.from_pc = pc; cc.part_id = part_id; cc.is_yield = true;
+                            cc.has_extra_split = true;
+                            cc.extra_split_addr = sa;
+                            for (int w = 0; w < 4; w++) {
+                                uint64_t m = sv.w[w];
+                                while (m) {
+                                    int b = __builtin_ctzll(m); m &= m - 1;
+                                    AbsState sub = cur;
+                                    sub.ram[sa] = val_const((uint8_t)((w << 6) | b));
+                                    for (int r = 0; r < 3; r++) {
+                                        if (sub.prov.reg_alias[r] == (int16_t)sa) {
+                                            Val *rp = abs_reg_ptr(&sub, r);
+                                            *rp = val_meet(*rp, val_rotl(sub.ram[sa], sub.prov.reg_alias_off[r]));
+                                        }
+                                    }
+                                    if (!abs_is_bot(&sub)) {
+                                        cert_route_ro(&cc, pc, (uint32_t)cid, part_id, &sub, false, false);
+                                    }
+                                }
+                            }
+                            emitted = true;
+                            did_ls = true;
+                        }
+                        break;
+                    }
+                }
+                if (did_ls) break;
+            }
             uint8_t opcode = nrom_read(&an->rom, pc);
             InstrInfo inf = CPU6502_TABLE[opcode];
 
@@ -2723,8 +3177,8 @@ static bool write_certificate(const Analyser *an, const char *path) {
                     cc.from_pc = pc; cc.part_id = part_id; cc.op = OP_JSR;
                     cc.is_je_call = true; cc.is_yield = false;
                     StepDiag d;
-                    abs_step_jump_engine(&cur, &an->rom, pc, &an->je_info[tgt - 0x8000u],
-                                         cert_emit_cb, &cc, &d);
+                    abs_step_table_dispatch(&cur, &an->rom, pc, &an->je_info[tgt - 0x8000u],
+                                            cert_emit_cb, &cc, &d);
                     emitted = true;
                     break;
                 }
@@ -2888,7 +3342,7 @@ static bool write_certificate(const Analyser *an, const char *path) {
             StepDiag d;
             abs_step_instr(&cur, &an->rom, pc, cert_sl_cb, &sc, &d);
             straight_steps++;
-            if (!sc.has_single) {
+            if (!sc.has_single || (an->n_assume > 0 && !cert_apply_assume(&cur, an->n_assume, an->assume))) {
                 term_kind = CERT_TERM_YIELD;
                 emitted = true;
                 break;
@@ -3000,9 +3454,15 @@ static bool write_certificate(const Analyser *an, const char *path) {
             fclose(f); return false;
         }
         uint8_t n_splits = 0u;
-        uint16_t split_list[MAX_PART_BYTES];
-        for (int k = 0; k < an->part_cfg.n; k++) {
-            if (cc.split_mask & (1u << k)) split_list[n_splits++] = an->part_cfg.addrs[k];
+        uint16_t split_list[CERT_MAX_SPLITS];
+        if (cc.has_extra_split && n_splits < CERT_MAX_SPLITS) {
+            split_list[n_splits++] = cc.extra_split_addr;
+        }
+        for (int k = 0; k < an->part_cfg.n && n_splits < CERT_MAX_SPLITS; k++) {
+            if (cc.split_mask & (1u << k)) {
+                if (cc.has_extra_split && an->part_cfg.addrs[k] == cc.extra_split_addr) continue;
+                split_list[n_splits++] = an->part_cfg.addrs[k];
+            }
         }
         if (!cert_w_u32(f, i) ||
             !cert_w_u16(f, straight_steps) ||
@@ -3304,6 +3764,52 @@ static void print_summary(const Analyser *an, double elapsed_s) {
         printf("bound: N=%u pre_idle=%d active_idle=%d sat_idle=%d goal_clauses=%d\n",
                an->bound_n, pre_idle, active_idle, sat_idle, an->n_goal);
     }
+    if (an->has_rank) {
+        int in_idle = 0, ex_idle = 0;
+        uint32_t min_r = UINT32_MAX, max_r = 0;
+        int32_t max_ek[CERT_MAX_EXIT_KINDS];
+        for (int k = 0; k < CERT_MAX_EXIT_KINDS; k++) max_ek[k] = -1;
+        int32_t other_max = -1;
+        for (uint32_t i = 0; i < an->n_nodes; i++) {
+            if (!an->nodes[i].key.is_idle) continue;
+            const AbsState *ist = store_load(an->store, i);
+            uint16_t r = an->nodes[i].key.ghost_tick;
+            if (cert_state_exits_scope(ist, an->n_scope, an->scope)) {
+                ex_idle++;
+                bool matched = false;
+                for (int k = 0; k < an->n_exit_kinds; k++) {
+                    if (cert_exit_kind_can_match(ist, &an->exit_kinds[k])) {
+                        if ((int32_t)r > max_ek[k]) max_ek[k] = (int32_t)r;
+                        matched = true;
+                    }
+                }
+                if (!matched && (int32_t)r > other_max) other_max = (int32_t)r;
+            } else {
+                in_idle++;
+                if (r < min_r) min_r = r;
+                if (r > max_r) max_r = r;
+            }
+        }
+        printf("rank: D=%u target=%u in_scope_idle=%d exit_idle=%d r_range=[%u..%u]",
+               an->rank.divisor, an->rank.target, in_idle, ex_idle,
+               in_idle ? min_r : 0u, max_r);
+        if (an->n_exit_kinds > 0 || other_max >= 0) {
+            printf(" exits=[");
+            bool first = true;
+            for (int k = 0; k < an->n_exit_kinds; k++) {
+                if (!first) printf(",");
+                first = false;
+                if (max_ek[k] < 0) printf("%s:unreach", an->exit_kinds[k].name);
+                else printf("%s:max_r=%d", an->exit_kinds[k].name, max_ek[k]);
+            }
+            if (other_max >= 0) {
+                if (!first) printf(",");
+                printf("other:max_r=%d", other_max);
+            }
+            printf("]");
+        }
+        printf("\n");
+    }
     printf("code: visited_pcs=%d oracle_read_pcs=%d jump_engine_sites=%d\n",
            visited_pcs, oracle_pcs, an->n_je_sites);
     printf("ram_bounds (joined I): const=%d bounded_2_255=%d unconstrained_256=%d bot=%d (total_bounded=%d/2048)\n",
@@ -3380,6 +3886,8 @@ int main(int argc, char **argv) {
             an->watch_ram = (int32_t)(strtoul(argv[++i], NULL, 16) & 0x07FFu);
         } else if (strcmp(argv[i], "--init-ram") == 0 && i + 1 < argc) {
             an->init_ram_path = argv[++i];
+        } else if (strcmp(argv[i], "--init-abs") == 0 && i + 1 < argc) {
+            an->init_abs_path = argv[++i];
         } else if (strcmp(argv[i], "--idle-pc") == 0 && i + 1 < argc) {
             an->init_idle_pc = (uint16_t)strtoul(argv[++i], NULL, 16);
         } else if (strcmp(argv[i], "--inspect-ram") == 0 && i + 1 < argc) {
@@ -3438,10 +3946,97 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--write-cert") == 0 && i + 1 < argc) {
             an->cert_out_path = argv[++i];
+        } else if (strcmp(argv[i], "--assume") == 0 && i + 1 < argc) {
+            const char *p = argv[++i];
+            while (*p && an->n_assume < CERT_MAX_ASSUME) {
+                char *end = NULL;
+                unsigned long a = strtoul(p, &end, 16);
+                if (end == p) break;
+                uint8_t op = ASSUME_EQ;
+                if (end[0] == '!' && end[1] == '=') { op = ASSUME_NE; end += 2; }
+                else if (end[0] == '!') { op = ASSUME_NE; end += 1; }
+                else if (end[0] == '<' && end[1] == '=') { op = ASSUME_LE; end += 2; }
+                else if (end[0] == '<') { op = ASSUME_LT; end += 1; }
+                else if (end[0] == '>' && end[1] == '=') { op = ASSUME_GE; end += 2; }
+                else if (end[0] == '>') { op = ASSUME_GT; end += 1; }
+                else if (end[0] == '=') { op = ASSUME_EQ; end += 1; }
+                else break;
+                char *end2 = NULL;
+                unsigned long v = strtoul(end, &end2, 16);
+                if (end2 == end) break;
+                an->assume[an->n_assume].addr = (uint16_t)(a & 0x07FFu);
+                an->assume[an->n_assume].val  = (uint8_t)(v & 0xFFu);
+                an->assume[an->n_assume].op   = op;
+                an->n_assume++;
+                p = end2;
+                if (*p == ',') p++;
+            }
+        } else if (strcmp(argv[i], "--widen-thresh") == 0 && i + 1 < argc) {
+            an->widen_thresh = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--no-widen") == 0 && i + 1 < argc) {
+            parse_addr_mask(argv[++i], an->no_widen_mask);
         } else if (strcmp(argv[i], "--scope") == 0 && i + 1 < argc) {
             an->n_scope = parse_clauses(argv[++i], an->scope);
         } else if (strcmp(argv[i], "--bound") == 0 && i + 1 < argc) {
             an->bound_n = (uint16_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--rank") == 0 && i + 1 < argc) {
+            /* Format: ADDR[,ADDR...]:TARGET:DIV (addrs hex, target/div decimal or 0x) */
+            const char *p = argv[++i];
+            memset(&an->rank, 0, sizeof(an->rank));
+            while (*p && *p != ':' && an->rank.n_bytes < CERT_MAX_RANK_BYTES) {
+                char *end = NULL;
+                unsigned long a = strtoul(p, &end, 16);
+                if (end == p) break;
+                an->rank.addrs[an->rank.n_bytes++] = (uint16_t)(a & 0x07FFu);
+                p = end;
+                if (*p == ',') p++;
+            }
+            if (*p == ':') {
+                char *e1 = NULL, *e2 = NULL;
+                unsigned long tgt = strtoul(p + 1, &e1, 0);
+                if (e1 != p + 1 && *e1 == ':') {
+                    unsigned long div = strtoul(e1 + 1, &e2, 0);
+                    if (e2 != e1 + 1 && div > 0 && an->rank.n_bytes > 0) {
+                        an->rank.target = (uint32_t)tgt;
+                        an->rank.divisor = (uint32_t)div;
+                        an->has_rank = true;
+                    }
+                }
+            }
+            if (!an->has_rank) {
+                fprintf(stderr, "Error: invalid --rank syntax (expected ADDR[,ADDR...]:TARGET:DIV)\n");
+                free(an); return 2;
+            }
+        } else if (strcmp(argv[i], "--exit-kind") == 0 && i + 1 < argc) {
+            /* Format: name:ADDR=VAL[,ADDR!VAL...][;name2:...] */
+            const char *p = argv[++i];
+            while (*p && an->n_exit_kinds < CERT_MAX_EXIT_KINDS) {
+                const char *colon = strchr(p, ':');
+                if (!colon || colon == p) break;
+                CertExitKind *ek = &an->exit_kinds[an->n_exit_kinds];
+                memset(ek, 0, sizeof(*ek));
+                size_t nlen = (size_t)(colon - p);
+                if (nlen > 15) nlen = 15;
+                memcpy(ek->name, p, nlen);
+                ek->name[nlen] = '\0';
+                p = colon + 1;
+                while (*p && *p != ';' && ek->n_clauses < CERT_MAX_EXIT_CLAUSES) {
+                    char *e1 = NULL, *e2 = NULL;
+                    unsigned long a = strtoul(p, &e1, 16);
+                    if (e1 == p || (*e1 != '=' && *e1 != '!')) break;
+                    uint8_t is_neq = (*e1 == '!') ? 1u : 0u;
+                    unsigned long v = strtoul(e1 + 1, &e2, 16);
+                    if (e2 == e1 + 1) break;
+                    ek->clauses[ek->n_clauses].addr = (uint16_t)(a & 0x07FFu);
+                    ek->clauses[ek->n_clauses].val = (uint8_t)(v & 0xFFu);
+                    ek->clauses[ek->n_clauses].is_neq = is_neq;
+                    ek->n_clauses++;
+                    p = e2;
+                    if (*p == ',') p++;
+                }
+                if (ek->n_clauses > 0) an->n_exit_kinds++;
+                if (*p == ';') p++;
+            }
         } else if (strcmp(argv[i], "--goal") == 0 && i + 1 < argc) {
             an->n_goal = parse_clauses(argv[++i], an->goal);
         } else if (strcmp(argv[i], "--query-writes") == 0 && i + 1 < argc) {
@@ -3476,6 +4071,20 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: --bound N requires --goal ADDR=VAL[,...]\n");
         free(an);
         return 2;
+    }
+    if (an->has_rank) {
+        if (an->bound_n > 0) {
+            fprintf(stderr, "Error: --rank cannot be combined with --bound\n");
+            free(an); return 2;
+        }
+        if (an->n_scope == 0) {
+            fprintf(stderr, "Error: --rank requires --scope\n");
+            free(an); return 2;
+        }
+        if ((an->rank.target / an->rank.divisor) >= GHOST_NONE) {
+            fprintf(stderr, "Error: --rank target/divisor must be < %u\n", GHOST_NONE);
+            free(an); return 2;
+        }
     }
 
     char err[256];

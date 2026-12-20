@@ -2,7 +2,7 @@
  * Exhaustive single-instruction transfer-function soundness tests for abs_step.h.
  *
  * Verifies that for every official 6502 ALU, shift, compare, load, store,
- * transfer, stack, branch-refinement, indexed-addressing, and JumpEngine
+ * transfer, stack, branch-refinement, indexed-addressing, and table-dispatch
  * operation, every concrete post-state produced by concrete 6502 semantics is
  * strictly contained in the abstract post-state(s) emitted by abs_step_instr.
  */
@@ -632,6 +632,45 @@ static int test_rel_diff_exhaustive(void) {
             }
         }
     }
+
+    /* Exact RelDiff preservation across paired constant-offset ADC+STA updates:
+     *   TYA; CLC; ADC $20; STA $20; TYA; CLC; ADC $21; STA $21 (with Y=3) */
+    const uint8_t paired_code[] = {
+        0x98, 0x18, 0x65, 0x20, 0x85, 0x20,
+        0x98, 0x18, 0x65, 0x21, 0x85, 0x21,
+        0xA5, 0x20, 0x38, 0xE9, 0x20, 0x85, 0x20 /* LDA $20; SEC; SBC #$20; STA $20 */
+    };
+    memcpy(rom.prg, paired_code, sizeof(paired_code));
+    AbsState ps; abs_init_power_on(&ps);
+    ps.y = val_const(3);
+    ps.ram[0x20] = val_range(0x10, 0x15);
+    ps.ram[0x21] = val_range(0x10, 0x15);
+    ps.rel_diff_n = 1; ps.rel_diff_a[0] = 0x20; ps.rel_diff_b[0] = 0x21;
+    ps.rel_diff[0] = val_const(0);
+    uint16_t ppc = 0x8000;
+    while (ppc < 0x800C) {
+        eb.count = 0;
+        abs_step_instr(&ps, &rom, ppc, buf_cb, &eb, &d);
+        if (eb.count != 1) return 1;
+        ps = eb.sts[0]; ppc = eb.pcs[0];
+    }
+    uint8_t dc = 99;
+    if (!val_is_const(ps.rel_diff[0], &dc) || dc != 0) {
+        fprintf(stderr, "FAIL rel_diff paired ADC+STA did not keep diff==0 (cnt=%d)\n",
+                val_count(ps.rel_diff[0]));
+        return 1;
+    }
+    while (ppc < 0x8013) {
+        eb.count = 0;
+        abs_step_instr(&ps, &rom, ppc, buf_cb, &eb, &d);
+        if (eb.count != 1) return 1;
+        ps = eb.sts[0]; ppc = eb.pcs[0];
+    }
+    if (!val_is_const(ps.rel_diff[0], &dc) || dc != 0xE0) {
+        fprintf(stderr, "FAIL rel_diff SBC #$20 + STA did not shift diff to $E0 (cnt=%d)\n",
+                val_count(ps.rel_diff[0]));
+        return 1;
+    }
     return 0;
 }
 
@@ -778,6 +817,147 @@ static int test_rel_budget_exhaustive(void) {
     return 0;
 }
 
+static int test_r1_safety_diagnostics(void) {
+    NromRom rom;
+    memset(&rom, 0, sizeof(rom));
+    rom.reset_vec = 0x8000;
+    rom.nmi_vec   = 0x8040;
+    rom.irq_vec   = 0x8080;
+
+    /* 1. PC outside $8000..$FFFD: $7FFF, $FFFE, $FFFF must trigger r1_pc_range; $FFFD OK */
+    rom.prg[0x7FFD] = 0xEA; /* NOP at $FFFD */
+    rom.prg[0x7FFE] = 0xEA; /* NOP at $FFFE */
+    rom.prg[0x7FFF] = 0xEA; /* NOP at $FFFF */
+    AbsState st;
+    abs_init_power_on(&st);
+    EmitBuf eb;
+    StepDiag d;
+    eb.count = 0; abs_step_instr(&st, &rom, 0x7FFF, buf_cb, &eb, &d);
+    if (!d.r1_pc_range || !abs_diag_has_error(&d)) { fprintf(stderr, "FAIL R1 $7FFF\n"); return 1; }
+    eb.count = 0; abs_step_instr(&st, &rom, 0xFFFE, buf_cb, &eb, &d);
+    if (!d.r1_pc_range || !abs_diag_has_error(&d)) { fprintf(stderr, "FAIL R1 $FFFE\n"); return 1; }
+    eb.count = 0; abs_step_instr(&st, &rom, 0xFFFF, buf_cb, &eb, &d);
+    if (!d.r1_pc_range || !abs_diag_has_error(&d)) { fprintf(stderr, "FAIL R1 $FFFF\n"); return 1; }
+    eb.count = 0; abs_step_instr(&st, &rom, 0xFFFD, buf_cb, &eb, &d);
+    if (d.r1_pc_range || abs_diag_has_error(&d)) { fprintf(stderr, "FAIL R1 $FFFD false positive\n"); return 1; }
+
+    /* 2. Interrupt-disable flag I clear or possibly clear triggers r1_irq_clear */
+    rom.prg[0] = 0xEA; /* NOP at $8000 */
+    abs_init_power_on(&st);
+    st.p_can0 |= FLAG_I;
+    eb.count = 0; abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+    if (!d.r1_irq_clear || !abs_diag_has_error(&d)) { fprintf(stderr, "FAIL R1 I-flag clear\n"); return 1; }
+
+    /* 3. BRK triggers r1_brk */
+    rom.prg[0] = 0x00; /* BRK at $8000 */
+    abs_init_power_on(&st);
+    eb.count = 0; abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+    if (!d.r1_brk || !abs_diag_has_error(&d)) { fprintf(stderr, "FAIL R1 BRK\n"); return 1; }
+
+    /* 4. RMW targeting $4016 (direct ABS and indexed ABX) triggers r1_rmw_4016;
+     *    RMW targeting $4017 and STA $4016 / LDA $4016 do NOT trigger r1_rmw_4016. */
+    static const uint8_t rmw_abs_ops[6] = { 0x0E, 0x4E, 0x2E, 0x6E, 0xEE, 0xCE };
+    static const uint8_t rmw_abx_ops[6] = { 0x1E, 0x5E, 0x3E, 0x7E, 0xFE, 0xDE };
+    for (int k = 0; k < 6; k++) {
+        rom.prg[0] = rmw_abs_ops[k]; rom.prg[1] = 0x16; rom.prg[2] = 0x40;
+        abs_init_power_on(&st);
+        eb.count = 0; abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+        if (!d.r1_rmw_4016 || !abs_diag_has_error(&d)) { fprintf(stderr, "FAIL R1 RMW ABS $4016 k=%d\n", k); return 1; }
+
+        rom.prg[0] = rmw_abs_ops[k]; rom.prg[1] = 0x17; rom.prg[2] = 0x40;
+        abs_init_power_on(&st);
+        eb.count = 0; abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+        if (d.r1_rmw_4016) { fprintf(stderr, "FAIL R1 RMW ABS $4017 false positive k=%d\n", k); return 1; }
+
+        rom.prg[0] = rmw_abx_ops[k]; rom.prg[1] = 0x10; rom.prg[2] = 0x40;
+        abs_init_power_on(&st);
+        st.x = val_range(5, 6);
+        eb.count = 0; abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+        if (!d.r1_rmw_4016 || !abs_diag_has_error(&d)) { fprintf(stderr, "FAIL R1 RMW ABX $4016 k=%d\n", k); return 1; }
+
+        abs_init_power_on(&st);
+        st.x = val_const(5);
+        eb.count = 0; abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+        if (d.r1_rmw_4016) { fprintf(stderr, "FAIL R1 RMW ABX $4015 false positive k=%d\n", k); return 1; }
+    }
+    /* STA $4016 and LDA $4016 must NOT trigger r1_rmw_4016 */
+    rom.prg[0] = 0x8D; rom.prg[1] = 0x16; rom.prg[2] = 0x40;
+    abs_init_power_on(&st);
+    eb.count = 0; abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+    if (d.r1_rmw_4016) { fprintf(stderr, "FAIL R1 STA $4016 false positive\n"); return 1; }
+    rom.prg[0] = 0xAD; rom.prg[1] = 0x16; rom.prg[2] = 0x40;
+    abs_init_power_on(&st);
+    eb.count = 0; abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+    if (d.r1_rmw_4016) { fprintf(stderr, "FAIL R1 LDA $4016 false positive\n"); return 1; }
+    return 0;
+}
+
+typedef struct {
+    const CertRankSpec *rk;
+    int  n_boxes;
+    bool covered[1024];
+    bool err;
+} RankSplitTestCtx;
+
+static void rank_split_test_cb(const AbsState *box, uint16_t rv, void *vctx) {
+    RankSplitTestCtx *tc = (RankSplitTestCtx *)vctx;
+    tc->n_boxes++;
+    uint32_t rmin = 0, rmax = 0;
+    if (!cert_rank_bounds(tc->rk, box, &rmin, &rmax) || rmin != rv || rmax != rv) {
+        tc->err = true;
+        return;
+    }
+    for (int hi = 0; hi < 4; hi++) {
+        if (!val_has(box->ram[0x10], (uint8_t)hi)) continue;
+        for (int lo = 0; lo < 256; lo++) {
+            if (!val_has(box->ram[0x11], (uint8_t)lo)) continue;
+            uint32_t v = ((uint32_t)hi << 8) | (uint32_t)lo;
+            if (cert_rank_of_val(tc->rk, v) != rv) tc->err = true;
+            if (v < 1024u) tc->covered[v] = true;
+        }
+    }
+}
+
+static int test_rank_splitting_and_bounds(void) {
+    CertRankSpec rk;
+    memset(&rk, 0, sizeof(rk));
+    rk.n_bytes = 2;
+    rk.addrs[0] = 0x10;
+    rk.addrs[1] = 0x11;
+    rk.target = 512;
+    rk.divisor = 3;
+
+    /* Test full 2-byte cross-boundary splitting over [0x00F8..0x0208] */
+    AbsState st;
+    abs_init_power_on(&st);
+    st.ram[0x10] = val_range(0, 2);
+    st.ram[0x11] = val_top();
+
+    RankSplitTestCtx tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.rk = &rk;
+    cert_split_state_by_rank(&st, &rk, rank_split_test_cb, &tc);
+    if (tc.err || tc.n_boxes == 0) {
+        fprintf(stderr, "FAIL rank split err=%d boxes=%d\n", tc.err, tc.n_boxes);
+        return 1;
+    }
+    for (int v = 0; v < 768; v++) {
+        if (!tc.covered[v]) {
+            fprintf(stderr, "FAIL rank split missed value %d ($%04X)\n", v, v);
+            return 1;
+        }
+    }
+    /* Verify page boundary r=85 covers exact interval [255..257] = (0,FF) and (1,00..01) */
+    uint64_t lo = 0, hi = 0;
+    cert_rank_val_interval(&rk, 85, &lo, &hi);
+    if (lo != 255 || hi != 257) {
+        fprintf(stderr, "FAIL rank interval r=85 got [%llu..%llu] expected [255..257]\n",
+                (unsigned long long)lo, (unsigned long long)hi);
+        return 1;
+    }
+    return 0;
+}
+
 int main(void) {
     if (test_binary_alu_exhaustive() != 0) return 1;
     if (test_unary_exhaustive() != 0) return 1;
@@ -786,6 +966,8 @@ int main(void) {
     if (test_joypad_and_ghost() != 0) return 1;
     if (test_rel_diff_exhaustive() != 0) return 1;
     if (test_rel_budget_exhaustive() != 0) return 1;
-    printf("TRANSFER_OK: exhaustive binary ALU (65536x9), unary (512x24), branch/ROM/carry refinements, IZY carry-split, joypad/ghost lattice, RelDiff (65536x5), RelBudget, and 32-chunk roundtrip passed\n");
+    if (test_r1_safety_diagnostics() != 0) return 1;
+    if (test_rank_splitting_and_bounds() != 0) return 1;
+    printf("TRANSFER_OK: exhaustive binary ALU (65536x9), unary (512x24), branch/ROM/carry refinements, IZY carry-split, joypad/ghost lattice, RelDiff (65536x5), RelBudget, R1 diagnostics, rank splitting, and 32-chunk roundtrip passed\n");
     return 0;
 }

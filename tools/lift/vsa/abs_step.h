@@ -178,6 +178,10 @@ typedef struct {
     bool     stack_corrupt;
     bool     indirect_jmp;
     bool     unbounded_rts;
+    bool     r1_pc_range;      /* R1: pc not in $8000..$FFFD */
+    bool     r1_irq_clear;     /* R1: I flag (bit 2 of P) may be clear */
+    bool     r1_brk;           /* R1: instruction is BRK */
+    bool     r1_rmw_4016;      /* R1: memory RMW with effective address $4016 */
     bool     oracle_read;
     uint16_t oracle_addr;
     bool     ram_written;
@@ -191,6 +195,13 @@ typedef struct {
     bool     nmi_re_enabled;
     bool     is_rti;
 } StepDiag;
+
+static inline bool abs_diag_has_error(const StepDiag *d) {
+    return d->illegal_op || d->out_of_rom || d->side_cond_fail ||
+           d->stack_corrupt || d->unbounded_write || d->unbounded_rts ||
+           d->indirect_jmp || d->r1_pc_range || d->r1_irq_clear ||
+           d->r1_brk || d->r1_rmw_4016;
+}
 
 static inline void prov_clear(Provenance *p) {
     p->reg_alias[0] = p->reg_alias[1] = p->reg_alias[2] = -1;
@@ -2081,7 +2092,7 @@ static inline void abs_after_concrete_store(AbsState *st, uint16_t ram_addr, int
     int16_t r = (int16_t)(ram_addr & 0x07FFu);
     st->prov.reg_alias[src_reg] = r;
     st->prov.reg_alias_off[src_reg] = 0;
-    /* Spill active rom_val_reg to concrete RAM: e.g., `STA $00` before `JSR JumpEngine` */
+    /* Spill active rom_val_reg to concrete RAM: e.g., `STA zp` before a table dispatch */
     if (before->rom_val_reg == src_reg && before->rom_idx_ram != -1 &&
         !(before->rom_is_izy && (r == before->rom_zp || r == (uint8_t)(before->rom_zp + 1u))) &&
         r != before->rom_idx_ram) {
@@ -2095,7 +2106,7 @@ static inline void abs_after_concrete_store(AbsState *st, uint16_t ram_addr, int
         st->prov.srom_shift       = before->rom_shift;
         st->prov.srom_add_off     = before->rom_add_off;
     }
-    /* Copy spilled rom index RAM to another RAM slot: e.g., `LDA $072C; STA $072D,X` */
+    /* Copy spilled rom index RAM to another RAM slot across an indexed load/store */
     if (before->srom_val_ram != -1 &&
         before->reg_alias[src_reg] == before->srom_idx_ram &&
         before->reg_alias_off[src_reg] == 0 &&
@@ -2161,13 +2172,46 @@ static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_
     switch (mode) {
         case AM_ZP:
             check_stack_write(st, b1, diag);
-            abs_write_addr(st, b1, v, true, diag);
+            {
+                Val saved_rd[MAX_REL_DIFF];
+                bool keep_rd = (src_reg >= 0 && before.reg_alias[src_reg] == (int16_t)b1);
+                if (keep_rd) {
+                    for (int i = 0; i < st->rel_diff_n; i++) saved_rd[i] = st->rel_diff[i];
+                }
+                abs_write_addr(st, b1, v, true, diag);
+                if (keep_rd) {
+                    uint8_t off = before.reg_alias_off[src_reg];
+                    for (int i = 0; i < st->rel_diff_n; i++) {
+                        uint16_t ra = st->rel_diff_a[i], rb = st->rel_diff_b[i];
+                        if (ra == rb) continue;
+                        if (b1 == ra) st->rel_diff[i] = val_meet(st->rel_diff[i], val_rotl(saved_rd[i], off));
+                        else if (b1 == rb) st->rel_diff[i] = val_meet(st->rel_diff[i], val_rotr(saved_rd[i], off));
+                    }
+                }
+            }
             abs_after_concrete_store(st, b1, src_reg, &before);
             break;
         case AM_ABS: {
             uint16_t a = (uint16_t)(b1 | ((uint16_t)b2 << 8));
             check_stack_write(st, a, diag);
-            abs_write_addr(st, a, v, true, diag);
+            {
+                uint16_t r = a & 0x07FFu;
+                Val saved_rd[MAX_REL_DIFF];
+                bool keep_rd = (a < 0x2000u && src_reg >= 0 && before.reg_alias[src_reg] == (int16_t)r);
+                if (keep_rd) {
+                    for (int i = 0; i < st->rel_diff_n; i++) saved_rd[i] = st->rel_diff[i];
+                }
+                abs_write_addr(st, a, v, true, diag);
+                if (keep_rd) {
+                    uint8_t off = before.reg_alias_off[src_reg];
+                    for (int i = 0; i < st->rel_diff_n; i++) {
+                        uint16_t ra = st->rel_diff_a[i], rb = st->rel_diff_b[i];
+                        if (ra == rb) continue;
+                        if (r == ra) st->rel_diff[i] = val_meet(st->rel_diff[i], val_rotl(saved_rd[i], off));
+                        else if (r == rb) st->rel_diff[i] = val_meet(st->rel_diff[i], val_rotr(saved_rd[i], off));
+                    }
+                }
+            }
             if (a < 0x2000u) abs_after_concrete_store(st, a, src_reg, &before);
             break;
         }
@@ -2383,9 +2427,15 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                                   StepDiag *diag) {
     if (diag) memset(diag, 0, sizeof(*diag));
     if (abs_is_bot(st_io)) return;
-    if (pc < 0x8000u) {
-        if (diag) diag->out_of_rom = true;
+    if (pc < 0x8000u || pc > 0xFFFDu) {
+        if (diag) {
+            diag->out_of_rom = true;
+            diag->r1_pc_range = true;
+        }
         return;
+    }
+    if ((st_io->p_can0 & FLAG_I) != 0) {
+        if (diag) diag->r1_irq_clear = true;
     }
     uint8_t opcode = nrom_read(rom, pc);
     InstrInfo inf = CPU6502_TABLE[opcode];
@@ -2435,7 +2485,8 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
             break;
         }
         case OP_ADC: case OP_SBC: {
-            Val opv = abs_mem_read(&st, rom, inf.mode, b1, b2, diag, NULL, NULL, NULL, NULL, NULL);
+            int16_t op_ram = -1;
+            Val opv = abs_mem_read(&st, rom, inf.mode, b1, b2, diag, &op_ram, NULL, NULL, NULL, NULL);
             bool c0, c1, v0, v1;
             bool cin0 = (st.p_can0 & FLAG_C) != 0;
             bool cin1 = (st.p_can1 & FLAG_C) != 0;
@@ -2486,12 +2537,16 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
             st.prov.has_c_split = true;
             st.prov.c_split_0 = sc0;
             st.prov.c_split_1 = sc1;
-            if (a_al_before != -1 && inf.mode == AM_IMM && (cin0 != cin1)) {
+            uint8_t oc_al = 0, ac_al = 0;
+            if (a_al_before != -1 && (cin0 != cin1) && val_is_const(opv, &oc_al)) {
                 st.prov.reg_alias[REG_A] = a_al_before;
                 if (inf.op == OP_ADC)
-                    st.prov.reg_alias_off[REG_A] = (uint8_t)(a_off_before + b1 + (cin1 ? 1u : 0u));
+                    st.prov.reg_alias_off[REG_A] = (uint8_t)(a_off_before + oc_al + (cin1 ? 1u : 0u));
                 else
-                    st.prov.reg_alias_off[REG_A] = (uint8_t)(a_off_before - b1 - (cin1 ? 0u : 1u));
+                    st.prov.reg_alias_off[REG_A] = (uint8_t)(a_off_before - oc_al - (cin1 ? 0u : 1u));
+            } else if (inf.op == OP_ADC && op_ram != -1 && (cin0 != cin1) && val_is_const(a_in, &ac_al)) {
+                st.prov.reg_alias[REG_A] = op_ram;
+                st.prov.reg_alias_off[REG_A] = (uint8_t)(ac_al + (cin1 ? 1u : 0u));
             }
             {
                 uint8_t oc;
@@ -2695,6 +2750,7 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                 uint8_t xc = 0;
                 if (!has_x || val_is_const(st.x, &xc)) {
                     uint16_t a = is_zp ? (uint8_t)(base + xc) : (uint16_t)(base + xc);
+                    if (a == 0x4016u && diag) diag->r1_rmw_4016 = true;
                     Val oldv = abs_read_addr(&st, rom, a, true, diag);
                     Val newv = abs_rmw_val(inf.op, oldv, cin0, cin1, &c0, &c1, &sets_c);
                     int rdelta = (inf.op == OP_INC) ? 1 : ((inf.op == OP_DEC) ? -1 : 0);
@@ -2730,6 +2786,7 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                             int b = __builtin_ctzll(m); m &= m - 1;
                             uint8_t xv = (uint8_t)((i << 6) | b);
                             uint16_t a = is_zp ? (uint8_t)(base + xv) : (uint16_t)(base + xv);
+                            if (a == 0x4016u && diag) diag->r1_rmw_4016 = true;
                             Val oldv = abs_read_addr(&st, rom, a, false, diag);
                             if (use_guard) oldv = val_meet(oldv, guard);
                             if (val_is_bot(oldv)) continue;
@@ -2921,8 +2978,9 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                             while (ml) {
                                 int bl = __builtin_ctzll(ml); ml &= ml - 1;
                                 uint16_t tgt = (uint16_t)(((uint16_t)h << 8) | (uint8_t)((il << 6) | bl));
-                                if (tgt < 0x8000u) { if (diag) diag->out_of_rom = true; }
-                                else emit(tgt, &st, ctx);
+                                if (tgt < 0x8000u || tgt > 0xFFFDu) {
+                                    if (diag) { diag->out_of_rom = true; diag->r1_pc_range = true; }
+                                } else emit(tgt, &st, ctx);
                             }
                         }
                     }
@@ -2943,12 +3001,13 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
             uint8_t lc, hc;
             if (val_is_const(lo, &lc) && val_is_const(hi, &hc)) {
                 uint16_t tgt = (uint16_t)((uint16_t)(lc | ((uint16_t)hc << 8)) + 1u);
-                if (tgt < 0x8000u) { if (diag) diag->out_of_rom = true; }
-                else emit(tgt, &st, ctx);
+                if (tgt < 0x8000u || tgt > 0xFFFDu) {
+                    if (diag) { diag->out_of_rom = true; diag->r1_pc_range = true; }
+                } else emit(tgt, &st, ctx);
             } else {
                 if (diag) diag->unbounded_rts = true;
                 if (val_count(lo) * val_count(hi) > 32) {
-                    if (diag) diag->out_of_rom = true;
+                    if (diag) { diag->out_of_rom = true; diag->r1_pc_range = true; }
                     return;
                 }
                 for (int ih = 0; ih < 4; ih++) {
@@ -2961,8 +3020,9 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
                             while (ml) {
                                 int bl = __builtin_ctzll(ml); ml &= ml - 1;
                                 uint16_t tgt = (uint16_t)(((uint16_t)h << 8) | (uint8_t)((il << 6) | bl)) + 1u;
-                                if (tgt < 0x8000u) { if (diag) diag->out_of_rom = true; }
-                                else emit(tgt, &st, ctx);
+                                if (tgt < 0x8000u || tgt > 0xFFFDu) {
+                                    if (diag) { diag->out_of_rom = true; diag->r1_pc_range = true; }
+                                } else emit(tgt, &st, ctx);
                             }
                         }
                     }
@@ -2994,14 +3054,16 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
             uint8_t lc, hc;
             if (val_is_const(lo, &lc) && val_is_const(hi, &hc)) {
                 uint16_t tgt = (uint16_t)(lc | ((uint16_t)hc << 8));
-                if (tgt < 0x8000u) { if (diag) diag->out_of_rom = true; }
-                else emit(tgt, &st, ctx);
+                if (tgt < 0x8000u || tgt > 0xFFFDu) {
+                    if (diag) { diag->out_of_rom = true; diag->r1_pc_range = true; }
+                } else emit(tgt, &st, ctx);
             } else {
                 if (diag) diag->unbounded_rts = true;
             }
             break;
         }
         case OP_BRK: {
+            if (diag) diag->r1_brk = true;
             uint16_t ret = (uint16_t)(pc + 2u);
             abs_push(&st, val_const((uint8_t)(ret >> 8)), diag);
             abs_push(&st, val_const((uint8_t)(ret & 0xFFu)), diag);
@@ -3014,8 +3076,9 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
             abs_push(&st, pv, diag);
             abs_set_flag(&st, FLAG_I, false, true);
             prov_clear(&st.prov);
-            if (rom->irq_vec < 0x8000u) { if (diag) diag->out_of_rom = true; }
-            else emit(rom->irq_vec, &st, ctx);
+            if (rom->irq_vec < 0x8000u || rom->irq_vec > 0xFFFDu) {
+                if (diag) { diag->out_of_rom = true; diag->r1_pc_range = true; }
+            } else emit(rom->irq_vec, &st, ctx);
             break;
         }
         default:
@@ -3026,9 +3089,9 @@ static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
 }
 
 /*
- * Macro-step for a recognized JumpEngine call at `jsr_pc` (opcode 0x20 target=je.entry).
+ * Macro-step for a recognized return-address table dispatch call at `jsr_pc` (opcode 0x20 target=je.entry).
  * Soundness: splits `in_st` into concrete singletons `A = {i}` for each `i in in_st->a`,
- * then executes JSR followed by the exact straight-line instructions of JumpEngine
+ * then executes JSR followed by the exact straight-line instructions of the dispatcher
  * up to and including JMP (dst_zp), emitting each concrete target and exact post-state!
  */
 typedef struct {
@@ -3044,9 +3107,9 @@ static inline void single_succ_cb(uint16_t next_pc, const AbsState *next_st, voi
     s->has = true;
 }
 
-static inline void abs_step_jump_engine(const AbsState *in_st, const NromRom *rom,
-                                        uint16_t jsr_pc, const JumpEngineInfo *je,
-                                        StepEmitFn emit, void *ctx, StepDiag *diag) {
+static inline void abs_step_table_dispatch(const AbsState *in_st, const NromRom *rom,
+                                           uint16_t jsr_pc, const TableDispatchInfo *je,
+                                           StepEmitFn emit, void *ctx, StepDiag *diag) {
     if (diag) memset(diag, 0, sizeof(*diag));
     if (abs_is_bot(in_st)) return;
     Val av = in_st->a;
@@ -3071,24 +3134,40 @@ static inline void abs_step_jump_engine(const AbsState *in_st, const NromRom *ro
             /* Step JSR je->entry */
             sc.has = false;
             abs_step_instr(&cur, rom, jsr_pc, single_succ_cb, &sc, &d);
+            if (diag) {
+                diag->illegal_op |= d.illegal_op;
+                diag->out_of_rom |= d.out_of_rom;
+                diag->side_cond_fail |= d.side_cond_fail;
+                diag->stack_corrupt |= d.stack_corrupt;
+                diag->r1_pc_range |= d.r1_pc_range;
+                diag->r1_irq_clear |= d.r1_irq_clear;
+                diag->r1_brk |= d.r1_brk;
+                diag->r1_rmw_4016 |= d.r1_rmw_4016;
+            }
             if (!sc.has) continue;
             uint16_t pc = sc.pc;
             cur = sc.st;
-            /* Step exact instructions of JumpEngine until JMP (ind) */
+            /* Step exact instructions of dispatcher until JMP (ind) */
             for (int k = 0; k < je->instr_count; k++) {
                 sc.has = false;
                 abs_step_instr(&cur, rom, pc, single_succ_cb, &sc, &d);
-                if (d.illegal_op && diag) diag->illegal_op = true;
-                if (d.out_of_rom && diag) diag->out_of_rom = true;
-                if (d.side_cond_fail && diag) diag->side_cond_fail = true;
-                if (d.stack_corrupt && diag) diag->stack_corrupt = true;
+                if (diag) {
+                    diag->illegal_op |= d.illegal_op;
+                    diag->out_of_rom |= d.out_of_rom;
+                    diag->side_cond_fail |= d.side_cond_fail;
+                    diag->stack_corrupt |= d.stack_corrupt;
+                    diag->r1_pc_range |= d.r1_pc_range;
+                    diag->r1_irq_clear |= d.r1_irq_clear;
+                    diag->r1_brk |= d.r1_brk;
+                    diag->r1_rmw_4016 |= d.r1_rmw_4016;
+                }
                 if (!sc.has) break;
                 pc = sc.pc;
                 cur = sc.st;
             }
             if (sc.has) {
-                if (pc < 0x8000u) {
-                    if (diag) diag->out_of_rom = true;
+                if (pc < 0x8000u || pc > 0xFFFDu) {
+                    if (diag) { diag->out_of_rom = true; diag->r1_pc_range = true; }
                 } else {
                     emit(pc, &cur, ctx);
                 }
