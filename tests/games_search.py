@@ -5,6 +5,7 @@ Run manually via `tools/builder.sh games` (requires `RATNES_GAMES`).
 """
 import os
 import re
+import resource
 import tempfile
 import time
 import unittest
@@ -15,8 +16,8 @@ ROM_NAME = "Super Mario Bros. (World).nes"
 FM2_NAME = "smb-warps-happylee.fm2"
 START_FRAMES = 195
 # Level 1-1 starts at page $006D = 0x00, pixel $0086 = 0x28.
-# Target 0x0029 (first rightward pixel step from standstill) completes within
-# ~2.3 minutes on the builder with the default --max-states 20000.
+# Target 0x0029, the first rightward pixel step from standstill. Allow time
+# for both graph production and the independent replay of all transitions.
 TARGET_HEX = "0029"
 TARGET_VAL = int(TARGET_HEX, 16)
 BUTTONS = "-,R,RB,RA,RBA,A,B,L"
@@ -60,6 +61,18 @@ class SmbSearch(unittest.TestCase):
 
     def test_search_beats_or_matches_published_run(self):
         rom, fm2 = self.need_games()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        movie = os.path.join(tmp.name, "first-pixel.rnm")
+
+        # The optimality clock can also start on pad 2. On #1715
+        # its first split must agree with the pad-1-only split.
+        clocks = ratnes("run", rom, "--movie", fm2, "--frames", START_FRAMES,
+                        "--split", "first=press:T", "--split", "either=press-any:T")
+        self.assertEqual(clocks.returncode, 0, clocks.stderr)
+        splits = dict(re.findall(rb"^split (\w+) (.*)$", clocks.stdout, re.MULTILINE))
+        self.assertEqual(splits[b"first"], splits[b"either"])
+        self.assertIn(b"at=start frame=40 ", splits[b"either"])
 
         t0 = time.perf_counter()
         proc = ratnes(
@@ -71,9 +84,13 @@ class SmbSearch(unittest.TestCase):
             "--avoid", "eq:000E:0B",
             "--max-depth", MAX_DEPTH,
             "--max-states", MAX_STATES,
-            timeout=600,
+            "--write-movie", movie,
+            timeout=1150,
         )
         elapsed = time.perf_counter() - t0
+        # The builder is Linux. In a standalone run this is the largest
+        # peak among the clock check and the search, in KiB.
+        peak_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         stdout = proc.stdout.decode("utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace") + stdout)
 
@@ -81,26 +98,45 @@ class SmbSearch(unittest.TestCase):
         self.assertIsNotNone(m, stdout)
         search_depth = int(m.group(1))
         search_moves = m.group(2)
+        self.assertIn("Rules: --goal ge:006D+0086:0029 --avoid eq:000E:0B", stdout)
+        self.assertIn("replays every recorded edge", stdout)
+        self.assertIn("Controller 2 is released and Reset is off", stdout)
+        self.assertEqual(len(search_moves.split(",")), search_depth)
+        self.assertLessEqual(set(search_moves.split(",")), set(BUTTONS.split(",")))
+
+        # Check the actual output file through the independent host replay
+        # path, including the root and the goal in the avoid condition.
+        for d in range(search_depth + 1):
+            x, status = _peek_pos(rom, movie, START_FRAMES + d)
+            self.assertNotEqual(status, 0x0B, d)
+            self.assertEqual(x >= TARGET_VAL, d == search_depth, d)
+            if d == 0:
+                self.assertEqual(x, 0x28)
 
         total_states = 0
         total_expanded = 0
+        layers = []
         for line in stdout.splitlines():
             lm = re.match(r"^depth \d+ states (\d+) expanded (\d+) duplicates (\d+) avoided (\d+)$", line)
             if lm:
+                layers.append(int(lm.group(1)))
                 total_states += int(lm.group(1))
                 total_expanded += int(lm.group(2))
+        self.assertEqual(layers[:5], [8, 48, 271, 1404, 6217])
 
         # Replay the published run from START_FRAMES to find when it reaches TARGET_VAL.
         pub_frames = None
         for delta in range(0, 120):
             pos, status = _peek_pos(rom, fm2, START_FRAMES + delta)
-            if status != 0x0B and pos >= TARGET_VAL:
+            self.assertNotEqual(status, 0x0B, delta)
+            if pos >= TARGET_VAL:
                 pub_frames = delta
                 break
         self.assertIsNotNone(pub_frames, f"published run did not reach {TARGET_HEX} within 120 frames")
 
         print(f"\n[SMB search target=0x{TARGET_HEX} from frame {START_FRAMES}]")
         print(stdout.rstrip())
+        print(f"peak_child_rss_kib={peak_kib}")
         print(
             f"elapsed={elapsed:.2f}s states={total_states} expanded={total_expanded} "
             f"states/s={total_states / max(elapsed, 1e-9):.1f} "
@@ -111,6 +147,7 @@ class SmbSearch(unittest.TestCase):
             print(f"FINDING: search reached 0x{TARGET_HEX} in {search_depth} frames, {pub_frames - search_depth} frame(s) faster than published run!")
 
         self.assertLessEqual(search_depth, pub_frames)
+        self.assertEqual(search_depth, 6)
 
     def test_beam_search_to_second_screen(self):
         rom, fm2 = self.need_games()

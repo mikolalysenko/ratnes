@@ -11,16 +11,21 @@ from Rattle.cart.specs.Cart use
     cart_cpu_clock, cart_irq, cart_ppu_addr, cart_ppu_read_val, cart_ppu_write_cart,
     cart_ppu_write_ciram
 from Rattle.cart.types use Board, Cart
+from Rattle.cpu.specs.CycleStep use cpu_pins_exact_eq
 from Rattle.cpu.types use Cpu, Lines, Pins
 from Rattle.nes.specs.Dma use
     dma_note_dmc_output_empty, dma_reset, dma_start_dmc_abort, dma_start_dmc_reload
 from Rattle.nes.specs.NesCycle use
-    RunFrameExec, RunFramePrefix, is_ram_fill_zero, nes_cycle_step, opt_is_none,
-    opt_is_some, rf_base, rf_done, rf_more, rf_snoc, zero_ram
+    CpuClockOf, CpuPinsOf, RunFrameExec, RunFramePrefix, cpu_core_of, is_cpu_owner,
+    is_ram_fill_zero, nes_cycle_step, opt_is_none, opt_is_some, rf_base, rf_done, rf_more,
+    rf_snoc, zero_ram
 from Rattle.nes.specs.Ports use ports_tick
 from Rattle.nes.types use
     Counters, Input, Nes, Output, clock-Timing as Timing, dma-BusOwner as BusOwner,
     dma-Dma as Dma, ports-Ports as Ports
+from Rattle.ppu.specs.Facts use
+    reg_read_keeps_frame as ppu_reg_read_keeps_frame,
+    reg_write_keeps_frame as ppu_reg_write_keeps_frame
 from Rattle.ppu.specs.Palette use mirror_index, read_color
 from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_reset, ppu_tick
 from Rattle.ppu.specs.Registers use
@@ -37,6 +42,7 @@ from Rattle.nes.crate.needs use
     impl-Nes-cycle-returns-clause-progress-goal,
     impl-Nes-cycle-returns-clause-ram_frame-goal,
     impl-Nes-cycle-returns-clause-wait_step-goal,
+    impl-Nes-perform_bus_access-returns-clause-pins_exact-goal,
     impl-Nes-perform_bus_access-returns-clause-sem-goal,
     impl-Nes-power_on-returns-clause-ok_state-goal,
     impl-Nes-read_cpu-returns-clause-cpu_data-goal,
@@ -321,6 +327,41 @@ impl-Nes-perform_bus_access-returns-clause-sem known =
               way.self-is, way.new_oe-is, way.val-is))
   ]
 
+pub impl-Nes-perform_bus_access-returns-clause-pins_exact {𝓁} :
+  impl-Nes-perform_bus_access-returns-clause-pins_exact-goal {𝓁}
+impl-Nes-perform_bus_access-returns-clause-pins_exact known hcpu =
+  elim known.match-owner.branch [
+    inl way ↦
+      ( way.pins.result
+      , way.pins.ensures.value
+      , elim way.if-write.branch [
+          inl w ↦
+            grind (known.end-self, known.finish_bus.ensures.sem,
+                   way.in-Cpu.is, w.if-write.is, w.write.ensures.sem, w.record_bus.ensures.sem,
+                   w.self-is, w.new_oe-is, w.val-is, way.self-is, way.new_oe-is, way.val-is)
+          | inr r ↦
+            grind (known.end-self, known.finish_bus.ensures.sem,
+                   way.in-Cpu.is, r.if-write.is, r.read_cpu-v.ensures.sem, r.record_bus-else-write.ensures.sem,
+                   r.self-is, r.new_oe-is, r.val-is, way.self-is, way.new_oe-is, way.val-is)
+        ]
+      )
+    | inr (inl way) ↦ absurd (grind (hcpu, way.in-HaltRepeat.is))
+    | inr (inr (inl way)) ↦ absurd (grind (hcpu, way.in-OamRead.is))
+    | inr (inr (inr (inl way))) ↦ absurd (grind (hcpu, way.in-OamWrite.is))
+    | inr (inr (inr (inr way))) ↦ absurd (grind (hcpu, way.in-DmcRead.is))
+  ]
+
+perform_bus_access_spec_non_cpu_cw :
+  (nes : Nes) (owner : BusOwner) (cpu_addr cpu_data : ℕ) (cw1 cw2 : Bool) (input : Input)
+  → is_cpu_owner owner ≡ false
+  → perform_bus_access_spec nes owner cpu_addr cpu_data cw1 input
+    ≡ perform_bus_access_spec nes owner cpu_addr cpu_data cw2 input
+perform_bus_access_spec_non_cpu_cw _ BusOwner.Cpu _ _ _ _ _ h = absurd (grind h)
+perform_bus_access_spec_non_cpu_cw _ BusOwner.HaltRepeat _ _ _ _ _ _ = refl
+perform_bus_access_spec_non_cpu_cw _ (BusOwner.OamRead _) _ _ _ _ _ _ = refl
+perform_bus_access_spec_non_cpu_cw _ (BusOwner.OamWrite _) _ _ _ _ _ _ = refl
+perform_bus_access_spec_non_cpu_cw _ (BusOwner.DmcRead _) _ _ _ _ _ _ = refl
+
 pub impl-Nes-cycle-returns-clause-keeps_region {𝓁} : impl-Nes-cycle-returns-clause-keeps_region-goal {𝓁}
 impl-Nes-cycle-returns-clause-keeps_region known =
   let h_sr_r : known.if-status_read.self.region ≡ known.borrow-run_ppu-4.new.region =
@@ -570,129 +611,13 @@ cond_eq :
 cond_eq true _ _ _ _ ht _ = ht
 cond_eq false _ _ _ _ _ he = he
 
-refresh_age_steps_keeps_frame :
-  (n i mask : ℕ) (p : Ppu) → (refresh_age_steps n i mask p).frame ≡ p.frame
-refresh_age_steps_keeps_frame zero _ _ _ = refl
-refresh_age_steps_keeps_frame (suc n) i mask p =
-  let p1 = cond (not (eqb (bit_and (mask / 2 ^ i) 1) 0))
-    (record p { latch_age = set p.latch_age i 0 })
-    p in
-  refresh_age_steps_keeps_frame n (i + 1) mask p1
-  ∙ cond_eq (not (eqb (bit_and (mask / 2 ^ i) 1) 0)) _ _ (λ (x : Ppu). x.frame) p.frame refl refl
-
-reg_refresh_latch_keeps_frame :
-  (p : Ppu) (val mask : ℕ) → (reg_refresh_latch p val mask).frame ≡ p.frame
-reg_refresh_latch_keeps_frame p val mask =
-  refresh_age_steps_keeps_frame 8 0 mask (record p { io_latch = bit_or (bit_and p.io_latch (255 - bit_and mask 255)) (bit_and val mask) })
-
-reg_inc_v_keeps_frame :
-  (p : Ppu) (c : Cart) → (reg_inc_v_after_data p c).0.frame ≡ p.frame
-reg_inc_v_keeps_frame p c =
-  let step = cond (not (eqb (bit_and p.ctrl 4) 0)) 32 1 in
-  let v1 = bit_and ((p.v + step) % 65536) 32767 in
-  let bus = bit_and v1 16383 in
-  cond_eq (in_render_line p && p.rendering_active) _ _ (λ (r : Ppu × Cart). r.0.frame) p.frame refl
-    (cond_eq (ltb bus 16128) _ _ (λ (r : Ppu × Cart). r.0.frame) p.frame refl refl)
-
 reg_read_keeps_frame :
   (p : Ppu) (reg : ℕ) (c : Cart) → (reg_read p reg c).0.frame ≡ p.frame
-reg_read_keeps_frame p reg c =
-  let r = bit_and reg 7 in
-  let h_stat : (reg_read_status p).0.frame ≡ p.frame =
-    let t = region_timing p.region in
-    let sw = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
-    let at_dot1 = sw && eqb p.dot 1 in
-    let at_dot23 = sw && (eqb p.dot 2 || eqb p.dot 3) in
-    let vbl = cond at_dot1 false p.vblank in
-    let p1 = cond at_dot1
-      (record p { suppress_vbl = true; suppress_nmi = true })
-      (cond at_dot23 (record p { suppress_nmi = true }) p) in
-    let s0 = bit_and p1.io_latch 31 in
-    let s1 = cond vbl (bit_or s0 128) s0 in
-    let s2 = cond p1.sprite0_hit (bit_or s1 64) s1 in
-    let status = cond p1.sprite_overflow (bit_or s2 32) s2 in
-    let p2 = record p1 { vblank = false; w = false } in
-    reg_refresh_latch_keeps_frame p2 status 224
-    ∙ cond_eq at_dot1 _ _ (λ (x : Ppu). x.frame) p.frame refl
-        (cond_eq at_dot23 _ _ (λ (x : Ppu). x.frame) p.frame refl refl) in
-  let h_oam : (reg_read_oam_data p).0.frame ≡ p.frame =
-    let r_o = reg_read_oam_data p in
-    reg_refresh_latch_keeps_frame p r_o.1 255 in
-  let h_data : (reg_read_data p c).0.frame ≡ p.frame =
-    let rendering = in_render_line p && p.rendering_active in
-    let addr = bit_and p.v 16383 in
-    cond_eq (ltb addr 16128 && not rendering && ltb 0 p.ppudata_read_cooldown) _ _ (λ (r : Ppu × Cart × ℕ). r.0.frame) p.frame
-      (reg_refresh_latch_keeps_frame p p.io_latch 255)
-      (let pair : Ppu × Cart × ℕ × ℕ = cond (leb 16128 addr)
-          (let color = read_color p.palette addr p.mask in
-           let ret = bit_or (bit_and p.io_latch 192) color in
-           cond rendering
-             (record p { ppudata_read_pending = 6 }, c, ret, 63)
-             (let fa = bit_and addr 12287 in
-              let val = cart_ppu_read_val c fa p.ciram in
-              let c1 = cart_ppu_addr c (bit_and fa 16383) in
-              (record p { read_buffer = val; bus_data = val }, c1, ret, 63)))
-          (let prev = p.read_buffer in
-           cond rendering
-             (record p { ppudata_read_pending = 6 }, c, prev, 255)
-             (let val = cart_ppu_read_val c addr p.ciram in
-              let c1 = cart_ppu_addr c (bit_and addr 16383) in
-              (record p { read_buffer = val; bus_data = val; ppudata_read_cooldown = 6 }, c1, prev, 255))) in
-       let inc : Ppu × Cart = cond (not rendering) (reg_inc_v_after_data pair.0 pair.1) (pair.0, pair.1) in
-       let h_pair_f : pair.0.frame ≡ p.frame =
-         cond_eq (leb 16128 addr) _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.frame) p.frame
-           (cond_eq rendering _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.frame) p.frame refl refl)
-           (cond_eq rendering _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.frame) p.frame refl refl) in
-       reg_refresh_latch_keeps_frame inc.0 pair.2 pair.3
-       ∙ cond_eq (not rendering) _ _ (λ (x : Ppu × Cart). x.0.frame) p.frame
-           (reg_inc_v_keeps_frame pair.0 pair.1 ∙ h_pair_f)
-           h_pair_f) in
-  cond_eq (eqb r 2) _ _ (λ (x : Ppu × Cart × ℕ). x.0.frame) p.frame h_stat
-    (cond_eq (eqb r 4) _ _ (λ (x : Ppu × Cart × ℕ). x.0.frame) p.frame h_oam
-      (cond_eq (eqb r 7) _ _ (λ (x : Ppu × Cart × ℕ). x.0.frame) p.frame h_data refl))
+reg_read_keeps_frame = ppu_reg_read_keeps_frame
 
 reg_write_keeps_frame :
   (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.frame ≡ p.frame
-reg_write_keeps_frame p reg byte c =
-  let p1 = reg_refresh_latch p byte 255 in
-  let r = bit_and reg 7 in
-  let h1 : p1.frame ≡ p.frame = reg_refresh_latch_keeps_frame p byte 255 in
-  let h_oam : (reg_write_oam_data p1 byte).frame ≡ p1.frame =
-    let t = region_timing p1.region in
-    let in_forced_refresh = t.forced_oam_refresh && leb 265 p1.scanline && leb p1.scanline 310 in
-    cond_eq ((in_render_line p1 && p1.rendering_active) || in_forced_refresh) _ _ (λ (x : Ppu). x.frame) p1.frame refl refl in
-  let h_scr : (reg_write_scroll p1 byte).frame ≡ p1.frame =
-    cond_eq p1.warming_up _ _ (λ (x : Ppu). x.frame) p1.frame refl
-      (cond_eq (not p1.w) _ _ (λ (x : Ppu). x.frame) p1.frame refl refl) in
-  let h_addr : (reg_write_addr p1 byte c).0.frame ≡ p1.frame =
-    let t1 = bit_or (bit_and p1.t 65280) byte in
-    let bus = bit_and t1 16383 in
-    cond_eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
-      (cond_eq (not p1.w) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
-        (cond_eq (in_render_line p1 && p1.rendering_active) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
-          (cond_eq (ltb bus 16128) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl refl))) in
-  let h_data : (reg_write_data p1 byte c).0.frame ≡ p1.frame =
-    let addr = bit_and p1.v 16383 in
-    let mid : Ppu × Cart = cond (leb 16128 addr)
-      (record p1 { palette = set p1.palette (mirror_index addr) (bit_and byte 63) }, c)
-      (record p1 { ciram = cart_ppu_write_ciram c addr byte p1.ciram },
-       cart_ppu_write_cart c addr byte) in
-    reg_inc_v_keeps_frame mid.0 mid.1
-    ∙ cond_eq (leb 16128 addr) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl refl in
-  let want = not (eqb (bit_and byte 24) 0) in
-  let ppu2 = record p1 { mask = byte } in
-  let differs = cond want (not ppu2.rendering_active) ppu2.rendering_active in
-  cond_eq (eqb r 0) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame
-    (cond_eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl refl)
-    (cond_eq (eqb r 1) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame
-      (cond_eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
-        (cond_eq (differs || ltb 0 ppu2.mask_delay) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl refl))
-      (cond_eq (eqb r 3) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
-        (cond_eq (eqb r 4) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame h_oam
-          (cond_eq (eqb r 5) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame h_scr
-            (cond_eq (eqb r 6) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame h_addr
-              (cond_eq (eqb r 7) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame h_data refl))))))
-  ∙ h1
+reg_write_keeps_frame = ppu_reg_write_keeps_frame
 
 read_external_keeps_frame :
   (nes : Nes) (addr : ℕ) → (read_external_spec nes addr).0.ppu.frame ≡ nes.ppu.frame
@@ -830,9 +755,160 @@ update_dmc_after_apu_keeps_frame nes (Some _) _ bits_before =
       ]).ppu.frame ≡ nes.ppu.frame) [ Some _ ↦ refl | None ↦ refl ])
     refl
 
+read_external_keeps_cpu :
+  (nes : Nes) (addr : ℕ) → (read_external_spec nes addr).0.cpu ≡ nes.cpu
+read_external_keeps_cpu nes addr =
+  elim (decode_external addr) as (λ t.
+    (elim t as (λ _. Nes × ℕ) [
+      Ram _ ↦ (nes, read_ram_val nes addr)
+      | PpuReg reg ↦
+        let r = reg_read nes.ppu reg nes.cart in
+        (record nes { ppu = r.0; cart = r.1 }, r.2)
+      | OpenBus ↦ (nes, nes.bus)
+      | CartSpace a ↦ (nes, read_cart_val nes a)
+      | _ ↦ (nes, nes.bus)
+    ]).0.cpu ≡ nes.cpu) [
+    Ram _ ↦ refl | PpuReg _ ↦ refl | OamDma ↦ refl | JoyPort _ ↦ refl
+    | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl | CartSpace _ ↦ refl
+  ]
+
+read_cpu_keeps_cpu :
+  (nes : Nes) (addr : ℕ) (input : Input) → (read_cpu_spec nes addr input).0.cpu ≡ nes.cpu
+read_cpu_keeps_cpu nes addr input =
+  elim (decode_cpu_read addr) as (λ t.
+    (elim t as (λ _. Nes × ℕ × ℕ) [
+      Ram _ ↦ (read_ram_nes nes addr, read_ram_val nes addr, 0)
+      | PpuReg reg ↦
+        let r = reg_read nes.ppu reg nes.cart in
+        (record nes { bus = r.2; ppu = r.0; cart = r.1 }, r.2, 0)
+      | ApuStatus ↦ (read_4015_nes nes, read_4015_val nes, 0)
+      | JoyPort port ↦
+        (read_joy_nes nes port input.pads, read_joy_val nes port input.pads, cond (eqb port 0) 1 2)
+      | OpenBus ↦ (nes, nes.bus, 0)
+      | CartSpace a ↦ (read_cart_nes nes a, read_cart_val nes a, 0)
+      | _ ↦ (nes, nes.bus, 0)
+    ]).0.cpu ≡ nes.cpu) [
+    Ram _ ↦ refl | PpuReg _ ↦ refl | OamDma ↦ refl | JoyPort _ ↦ refl
+    | ApuStatus ↦ refl | ApuReg _ ↦ refl | OpenBus ↦ refl | CartSpace _ ↦ refl
+  ]
+
+read_dma_bus_keeps_cpu :
+  (nes : Nes) (dma_addr cpu_addr : ℕ) (input : Input) (is_dmc : Bool)
+  → (read_dma_bus_spec nes dma_addr cpu_addr input is_dmc).0.cpu ≡ nes.cpu
+read_dma_bus_keeps_cpu nes dma_addr cpu_addr input is_dmc =
+  let re = read_external_spec nes dma_addr in
+  let hre : re.0.cpu ≡ nes.cpu = read_external_keeps_cpu nes dma_addr in
+  let reg = bit_and dma_addr 31 in
+  let apu_active = leb 16384 cpu_addr && leb cpu_addr 16415 in
+  cond_eq (apu_active && eqb reg 21) _ _ (λ (r : Nes × ℕ × ℕ × ℕ). r.0.cpu) nes.cpu
+    (cond_eq is_dmc _ _ (λ (r : Nes × ℕ × ℕ × ℕ). r.0.cpu) nes.cpu hre hre)
+    (cond_eq (apu_active && (eqb reg 22 || eqb reg 23)) _ _ (λ (r : Nes × ℕ × ℕ × ℕ). r.0.cpu) nes.cpu hre hre)
+
+write_keeps_cpu :
+  (nes : Nes) (addr byte : ℕ) (input : Input)
+  → (write_spec nes addr byte input).cpu ≡ nes.cpu
+write_keeps_cpu nes addr byte input =
+  elim (decode_cpu_write addr) as (λ t.
+    (elim t as (λ _. Nes) [
+      Ram _ ↦ write_ram_nes nes addr byte
+      | PpuReg reg ↦
+        let r = reg_write nes.ppu reg byte nes.cart in
+        record nes { bus = byte; internal_bus = byte; ppu = r.0; cart = r.1 }
+      | OamDma ↦ write_oam_dma_nes nes byte
+      | JoyPort _ ↦ write_4016_nes nes byte
+      | ApuStatus ↦ write_4015_nes nes byte
+      | ApuReg a ↦ write_apu_nes nes a byte
+      | CartSpace a ↦ write_cart_nes nes a byte
+      | OpenBus ↦ write_open_bus_nes nes byte
+    ]).cpu ≡ nes.cpu) [
+    Ram _ ↦ refl | PpuReg _ ↦ refl | OamDma ↦ refl | JoyPort _ ↦ refl
+    | ApuStatus ↦ refl | ApuReg _ ↦ refl | CartSpace _ ↦ refl | OpenBus ↦ refl
+  ]
+
+perform_bus_access_keeps_cpu :
+  (nes : Nes) (owner : BusOwner) (cpu_addr cpu_data : ℕ) (cw : Bool) (input : Input)
+  → (perform_bus_access_spec nes owner cpu_addr cpu_data cw input).0.cpu ≡ nes.cpu
+perform_bus_access_keeps_cpu nes BusOwner.Cpu cpu_addr cpu_data cw input =
+  cond_eq cw _ _ (λ (r : Nes × ℕ × ℕ). r.0.cpu) nes.cpu
+    (write_keeps_cpu nes cpu_addr cpu_data input)
+    (read_cpu_keeps_cpu nes cpu_addr input)
+perform_bus_access_keeps_cpu nes BusOwner.HaltRepeat cpu_addr _ _ input =
+  read_cpu_keeps_cpu nes cpu_addr input
+perform_bus_access_keeps_cpu nes (BusOwner.OamRead addr) cpu_addr _ _ input =
+  read_dma_bus_keeps_cpu nes addr cpu_addr input false
+perform_bus_access_keeps_cpu nes (BusOwner.OamWrite _) _ _ _ _ = refl
+perform_bus_access_keeps_cpu nes (BusOwner.DmcRead addr) cpu_addr _ _ input =
+  read_dma_bus_keeps_cpu nes addr cpu_addr input true
+
+update_dmc_after_apu_keeps_cpu :
+  (nes : Nes) (dmc_before : Option ℕ) (buf_before : Bool) (bits_before : ℕ)
+  → (update_dmc_after_apu_spec nes dmc_before buf_before bits_before).cpu ≡ nes.cpu
+update_dmc_after_apu_keeps_cpu nes None buf_before bits_before =
+  let buf_emptied = buf_before && opt_is_none nes.apu.dmc.sample_buffer in
+  elim (apu_dmc_request nes.apu) as (λ d.
+    (elim d as (λ _. Nes) [
+      Some dmc_addr ↦
+        cond (not (eqb nes.dma.dmc_after_load 3) || nes.dma.unexpected_dmc_reload)
+          (record nes { dma = dma_start_dmc_reload nes.dma dmc_addr })
+          nes
+      | None ↦
+        cond (buf_emptied && not (eqb nes.dma.dmc_disable_delay 0))
+          (cond (eqb nes.dma.dmc_disable_delay 1)
+            (record nes { dma = dma_start_dmc_abort nes.dma })
+            (record nes { dma = dma_start_dmc_reload nes.dma nes.apu.dmc.current_address }))
+          (cond buf_emptied
+            (record nes { dma = dma_note_dmc_output_empty nes.dma nes.apu.odd_cycle (dmc_is_active nes.apu.dmc) })
+            nes)
+    ]).cpu ≡ nes.cpu) [
+    Some _ ↦
+      cond_eq (not (eqb nes.dma.dmc_after_load 3) || nes.dma.unexpected_dmc_reload) _ _
+        (λ (n : Nes). n.cpu) nes.cpu refl refl
+    | None ↦
+      cond_eq (buf_emptied && not (eqb nes.dma.dmc_disable_delay 0)) _ _
+        (λ (n : Nes). n.cpu) nes.cpu
+        (cond_eq (eqb nes.dma.dmc_disable_delay 1) _ _ (λ (n : Nes). n.cpu) nes.cpu refl refl)
+        (cond_eq buf_emptied _ _ (λ (n : Nes). n.cpu) nes.cpu refl refl)
+  ]
+update_dmc_after_apu_keeps_cpu nes (Some _) _ bits_before =
+  let output_reloaded = eqb bits_before 1 && eqb nes.apu.dmc.bits_remaining 8 in
+  cond_eq (output_reloaded && not nes.dma.unexpected_dmc_reload) _ _
+    (λ (n : Nes). n.cpu) nes.cpu
+    (elim (apu_dmc_request nes.apu) as (λ d.
+      (elim d as (λ _. Nes) [
+        Some dmc_addr ↦ record nes { dma = dma_start_dmc_reload nes.dma dmc_addr }
+        | None ↦ nes
+      ]).cpu ≡ nes.cpu) [ Some _ ↦ refl | None ↦ refl ])
+    refl
+
 pub impl-Nes-cycle-returns-clause-cycle_sem {𝓁} : impl-Nes-cycle-returns-clause-cycle_sem-goal {𝓁}
 impl-Nes-cycle-returns-clause-cycle_sem known =
-  let cw2 = known.perform_bus_access-data.ensures.sem.0 in
+  let cw2 = known.pins-pins.result.write in
+  let h_pins_of : CpuPinsOf known.args.self.old.cpu known.pins-pins.result =
+    known.pins-pins.ensures.value in
+  let h_r1_cpu : known.borrow-run_ppu-2.new.cpu ≡ known.args.self.old.cpu =
+    ap (λ (p : Nes × Output). p.0.cpu) known.run_ppu.ensures.sem in
+  let h_pba_sem :
+      (known.borrow-perform_bus_access.new, known.perform_bus_access-data.result)
+      ≡ perform_bus_access_spec known.borrow-run_ppu-2.new known.step-owner.result
+          known.pins-pins.result.addr known.pins-pins.result.«data» cw2 known.args.input =
+    elim (bool_split (is_cpu_owner known.step-owner.result)) [
+      inl hcpu ↦
+        let pe = known.perform_bus_access-data.ensures.pins_exact hcpu in
+        let hp2_old : CpuPinsOf known.args.self.old.cpu pe.0 =
+          subst (λ c. CpuPinsOf c pe.0) h_r1_cpu pe.1 in
+        let hweq : pe.0.write ≡ cw2 =
+          (cpu_pins_exact_eq (cpu_core_of known.args.self.old.cpu)
+            pe.0.addr pe.0.«data» pe.0.write
+            known.pins-pins.result.addr known.pins-pins.result.«data» known.pins-pins.result.write
+            hp2_old.1 h_pins_of.1).2 in
+        pe.2 ∙ ap (λ w. perform_bus_access_spec known.borrow-run_ppu-2.new known.step-owner.result
+          known.pins-pins.result.addr known.pins-pins.result.«data» w known.args.input) hweq
+      | inr hncpu ↦
+        known.perform_bus_access-data.ensures.sem.1
+        ∙ perform_bus_access_spec_non_cpu_cw known.borrow-run_ppu-2.new known.step-owner.result
+            known.pins-pins.result.addr known.pins-pins.result.«data»
+            known.perform_bus_access-data.ensures.sem.0 cw2 known.args.input hncpu
+    ] in
   let h_audio : known.if-want_audio.out-audio
                 ≡ cond known.borrow-run_ppu-5.new.want_audio
                     (known.borrow-run_ppu-5.new.audio ++ (apu_levels known.borrow-update_dmc_after_apu.new.apu ∷ []))
@@ -1073,7 +1149,7 @@ impl-Nes-cycle-returns-clause-cycle_sem known =
         dma = cond dr (dma_reset nx7.dma) nx7.dma;
         reset_held = inp.reset;
       } in
-      (core_of (record nx8 { cpu = known.borrow-clock-2.new }), of_)) (sym known.perform_bus_access-data.ensures.sem.1) in
+      (core_of (record nx8 { cpu = known.borrow-clock-2.new }), of_)) (sym h_pba_sem) in
     let step_r3 = ap (λ (rx3 : Nes × Output).
       let rx4 = cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 r2.1) (rx3.0, r2.1) in
       let rx5 = run_ppu_spec rx4.0 t.cpu_div rx3.1 in
@@ -1344,7 +1420,7 @@ impl-Nes-cycle-returns-clause-cycle_sem known =
       | inr way ↦ ap (λ n. n.ppu.vblanks) way.self-is
     ] in
   let h_pba_cf = ap (λ c. c.frames) known.perform_bus_access-data.ensures.keeps_pos.2 in
-  let h_pba_pf = ap (λ p. p.0.ppu.frame) known.perform_bus_access-data.ensures.sem.1
+  let h_pba_pf = ap (λ p. p.0.ppu.frame) h_pba_sem
                  ∙ perform_bus_access_keeps_frame
                      known.borrow-run_ppu-2.new known.step-owner.result
                      known.pins-pins.result.addr known.pins-pins.result.«data» cw2 known.args.input in
@@ -1432,10 +1508,283 @@ impl-Nes-cycle-returns-clause-cycle_sem known =
       h_cdv2 h_cdv3
     ∙ ap (λ x. (known.args.self.old.counters.vblanks + (x + 2 ^ 64 - known.args.self.old.ppu.vblanks) % 2 ^ 64) % 2 ^ 64)
         (sym h_end_pv ∙ ap (λ n. n.ppu.vblanks) h_core_out.0) in
+  let h_b0_cpu : (nes_cycle_body known.args.self.old known.pins-pins.result cw2 known.args.input known.args.out.old).0.cpu
+                 ≡ known.args.self.old.cpu =
+    let old = known.args.self.old in
+    let pins = known.pins-pins.result in
+    let inp = known.args.input in
+    let out0 = known.args.out.old in
+    let t = timing_spec old.region in
+    let ds = dma_step old.dma pins.write old.apu.odd_cycle in
+    let owner = ds.1 in
+    let n0 = record old { dma = ds.0 } in
+    let is_w : Bool = elim owner [ BusOwner.Cpu ↦ pins.write | BusOwner.OamWrite _ ↦ true | _ ↦ false ] in
+    let at = cond is_w t.write_at t.read_at in
+    let sr = is_ppu_status_read_spec owner pins.write pins.addr in
+    let r1 = run_ppu_spec n0 at out0 in
+    let r2 = perform_bus_access_spec r1.0 owner pins.addr pins.«data» cw2 inp in
+    let r3 = run_ppu_spec r2.0 t.lines_at r1.1 in
+    let r4 : Nes × ℕ = cond sr (refresh_status_sprites_spec r3.0 owner r2.1) (r3.0, r2.1) in
+    let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+    let n6 = record r5.0 {
+      clock = record r5.0.clock { ppu_wait = r5.0.clock.ppu_wait - t.cpu_div };
+      counters = record r5.0.counters {
+        master = (r5.0.counters.master + t.cpu_div) % 2 ^ 64;
+        cycles = (r5.0.counters.cycles + 1) % 2 ^ 64;
+      };
+    } in
+    let n7 = update_dmc_after_apu_spec
+      (record n6 { ports = ports_tick n6.ports n6.apu.odd_cycle inp.pads; apu = apu_clock n6.apu })
+      (apu_dmc_request n6.apu) (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining in
+    update_dmc_after_apu_keeps_cpu
+      (record n6 { ports = ports_tick n6.ports n6.apu.odd_cycle inp.pads; apu = apu_clock n6.apu })
+      (apu_dmc_request n6.apu) (opt_is_some n6.apu.dmc.sample_buffer) n6.apu.dmc.bits_remaining
+    ∙ cond_eq sr (refresh_status_sprites_spec r3.0 owner r2.1) (r3.0, r2.1) (λ (q : Nes × ℕ). q.0.cpu) old.cpu
+        (perform_bus_access_keeps_cpu r1.0 owner pins.addr pins.«data» cw2 inp)
+        (perform_bus_access_keeps_cpu r1.0 owner pins.addr pins.«data» cw2 inp) in
+  let h_clk_cpu_old : known.borrow-update_dmc_after_apu.new.cpu ≡ known.args.self.old.cpu =
+    let u_old : Nes = record known.borrow-run_ppu-6.new {
+      clock = record known.borrow-run_ppu-6.new.clock {
+        ppu_wait = known.borrow-run_ppu-6.new.clock.ppu_wait - known.timing-timing.result.cpu_div;
+      };
+      counters = record known.borrow-run_ppu-6.new.counters {
+        master = known.wrapping_add-master.result;
+        cycles = known.wrapping_add-cycles.result;
+      };
+      ports = known.borrow-tick.new;
+      apu = known.borrow-clock.new;
+    } in
+    let h_u_cpu : known.borrow-update_dmc_after_apu.new.cpu ≡ known.borrow-run_ppu-6.new.cpu =
+      ap (λ n. n.cpu) known.update_dmc_after_apu.ensures.sem
+      ∙ update_dmc_after_apu_keeps_cpu u_old
+          known.dmc_request-dmc_before.result
+          known.is_some-buf_before.result
+          known.borrow-run_ppu-6.new.apu.dmc.bits_remaining in
+    let h_sr_cpu : known.if-status_read.self.cpu ≡ known.borrow-run_ppu-4.new.cpu =
+      elim known.if-status_read.branch [
+        inl w ↦ ap (λ n. n.cpu) w.self-is ∙ ap (λ (q : Nes × ℕ). q.0.cpu) w.refresh_status_sprites-data.ensures.sem
+        | inr w ↦ ap (λ n. n.cpu) w.self-is
+      ] in
+    let h_pba_cpu : known.borrow-perform_bus_access.new.cpu ≡ known.borrow-run_ppu-2.new.cpu =
+      ap (λ (q : Nes × ℕ). q.0.cpu) h_pba_sem
+      ∙ perform_bus_access_keeps_cpu known.borrow-run_ppu-2.new known.step-owner.result
+          known.pins-pins.result.addr known.pins-pins.result.«data» cw2 known.args.input in
+    h_u_cpu
+    ∙ ap (λ (q : Nes × Output). q.0.cpu) known.run_ppu-3.ensures.sem
+    ∙ h_sr_cpu
+    ∙ ap (λ (q : Nes × Output). q.0.cpu) known.run_ppu-2.ensures.sem
+    ∙ h_pba_cpu
+    ∙ h_r1_cpu in
+  let h_r4_eq_body :
+      (let old = known.args.self.old in
+       let pins = known.pins-pins.result in
+       let inp = known.args.input in
+       let out0 = known.args.out.old in
+       let t = timing_spec old.region in
+       let ds = dma_step old.dma pins.write old.apu.odd_cycle in
+       let owner = ds.1 in
+       let n0 = record old { dma = ds.0 } in
+       let is_w : Bool = elim owner [ BusOwner.Cpu ↦ pins.write | BusOwner.OamWrite _ ↦ true | _ ↦ false ] in
+       let at = cond is_w t.write_at t.read_at in
+       let sr = is_ppu_status_read_spec owner pins.write pins.addr in
+       let r1 = run_ppu_spec n0 at out0 in
+       let r2 = perform_bus_access_spec r1.0 owner pins.addr pins.«data» cw2 inp in
+       let r3 = run_ppu_spec r2.0 t.lines_at r1.1 in
+       cond sr (refresh_status_sprites_spec r3.0 owner r2.1) (r3.0, r2.1))
+      ≡ (known.if-status_read.self, known.if-status_read.data) =
+    let old = known.args.self.old in
+    let pins = known.pins-pins.result in
+    let inp = known.args.input in
+    let out0 = known.args.out.old in
+    let t = known.timing-timing.result in
+    let ds : Dma × BusOwner = (known.borrow-step.new, known.step-owner.result) in
+    let r1 : Nes × Output = (known.borrow-run_ppu-2.new, known.borrow-run_ppu.new) in
+    let r2 : Nes × ℕ = (known.borrow-perform_bus_access.new, known.perform_bus_access-data.result) in
+    let r3 : Nes × Output = (known.borrow-run_ppu-4.new, known.borrow-run_ppu-3.new) in
+    ap (λ (tx : Timing).
+      let d_s = dma_step old.dma pins.write old.apu.odd_cycle in
+      let owner = d_s.1 in
+      let n0 = record old { dma = d_s.0 } in
+      let is_w : Bool = elim owner [ BusOwner.Cpu ↦ pins.write | BusOwner.OamWrite _ ↦ true | _ ↦ false ] in
+      let a_t = cond is_w tx.write_at tx.read_at in
+      let s_r = is_ppu_status_read_spec owner pins.write pins.addr in
+      let rx1 = run_ppu_spec n0 a_t out0 in
+      let rx2 = perform_bus_access_spec rx1.0 owner pins.addr pins.«data» cw2 inp in
+      let rx3 = run_ppu_spec rx2.0 tx.lines_at rx1.1 in
+      cond s_r (refresh_status_sprites_spec rx3.0 owner rx2.1) (rx3.0, rx2.1))
+      (sym known.timing-timing.ensures.sem)
+    ∙ ap (λ (d_s : Dma × BusOwner).
+      let owner = d_s.1 in
+      let n0 = record old { dma = d_s.0 } in
+      let is_w : Bool = elim owner [ BusOwner.Cpu ↦ pins.write | BusOwner.OamWrite _ ↦ true | _ ↦ false ] in
+      let a_t = cond is_w t.write_at t.read_at in
+      let s_r = is_ppu_status_read_spec owner pins.write pins.addr in
+      let rx1 = run_ppu_spec n0 a_t out0 in
+      let rx2 = perform_bus_access_spec rx1.0 owner pins.addr pins.«data» cw2 inp in
+      let rx3 = run_ppu_spec rx2.0 t.lines_at rx1.1 in
+      cond s_r (refresh_status_sprites_spec rx3.0 owner rx2.1) (rx3.0, rx2.1))
+      (sym known.step-owner.ensures.sem)
+    ∙ ap (λ (a_t : ℕ).
+      let rx1 = run_ppu_spec (record old { dma = ds.0 }) a_t out0 in
+      let rx2 = perform_bus_access_spec rx1.0 ds.1 pins.addr pins.«data» cw2 inp in
+      let rx3 = run_ppu_spec rx2.0 t.lines_at rx1.1 in
+      cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 rx2.1) (rx3.0, rx2.1))
+      (ap (λ w. cond w t.write_at t.read_at) (sym h_isw) ∙ sym h_at)
+    ∙ ap (λ (rx1 : Nes × Output).
+      let rx2 = perform_bus_access_spec rx1.0 ds.1 pins.addr pins.«data» cw2 inp in
+      let rx3 = run_ppu_spec rx2.0 t.lines_at rx1.1 in
+      cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 rx2.1) (rx3.0, rx2.1))
+      (sym known.run_ppu.ensures.sem)
+    ∙ ap (λ (rx2 : Nes × ℕ).
+      let rx3 = run_ppu_spec rx2.0 t.lines_at r1.1 in
+      cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 rx2.1) (rx3.0, rx2.1))
+      (sym h_pba_sem)
+    ∙ ap (λ (rx3 : Nes × Output).
+      cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 r2.1) (rx3.0, r2.1))
+      (sym known.run_ppu-2.ensures.sem)
+    ∙ ap (λ s. cond s (refresh_status_sprites_spec r3.0 ds.1 r2.1) (r3.0, r2.1))
+      (sym known.is_ppu_status_read-status_read.ensures.sem)
+    ∙ sym h_r4 in
+  let h_b2 : (nes_cycle_body known.args.self.old known.pins-pins.result cw2 known.args.input known.args.out.old).2
+             ≡ known.if-status_read.data =
+    ap (λ (q : Nes × ℕ). q.1) h_r4_eq_body in
+  let h_r5_eq_body :
+      (let old = known.args.self.old in
+       let pins = known.pins-pins.result in
+       let inp = known.args.input in
+       let out0 = known.args.out.old in
+       let t = timing_spec old.region in
+       let ds = dma_step old.dma pins.write old.apu.odd_cycle in
+       let owner = ds.1 in
+       let n0 = record old { dma = ds.0 } in
+       let is_w : Bool = elim owner [ BusOwner.Cpu ↦ pins.write | BusOwner.OamWrite _ ↦ true | _ ↦ false ] in
+       let at = cond is_w t.write_at t.read_at in
+       let sr = is_ppu_status_read_spec owner pins.write pins.addr in
+       let r1 = run_ppu_spec n0 at out0 in
+       let r2 = perform_bus_access_spec r1.0 owner pins.addr pins.«data» cw2 inp in
+       let r3 = run_ppu_spec r2.0 t.lines_at r1.1 in
+       let r4 : Nes × ℕ = cond sr (refresh_status_sprites_spec r3.0 owner r2.1) (r3.0, r2.1) in
+       (run_ppu_spec r4.0 t.cpu_div r3.1).0)
+      ≡ known.borrow-run_ppu-6.new =
+    let old = known.args.self.old in
+    let pins = known.pins-pins.result in
+    let inp = known.args.input in
+    let out0 = known.args.out.old in
+    let t = known.timing-timing.result in
+    let ds : Dma × BusOwner = (known.borrow-step.new, known.step-owner.result) in
+    let r1 : Nes × Output = (known.borrow-run_ppu-2.new, known.borrow-run_ppu.new) in
+    let r2 : Nes × ℕ = (known.borrow-perform_bus_access.new, known.perform_bus_access-data.result) in
+    let r3 : Nes × Output = (known.borrow-run_ppu-4.new, known.borrow-run_ppu-3.new) in
+    let r4 : Nes × ℕ = (known.if-status_read.self, known.if-status_read.data) in
+    ap (λ (tx : Timing).
+      let d_s = dma_step old.dma pins.write old.apu.odd_cycle in
+      let owner = d_s.1 in
+      let n0 = record old { dma = d_s.0 } in
+      let is_w : Bool = elim owner [ BusOwner.Cpu ↦ pins.write | BusOwner.OamWrite _ ↦ true | _ ↦ false ] in
+      let a_t = cond is_w tx.write_at tx.read_at in
+      let s_r = is_ppu_status_read_spec owner pins.write pins.addr in
+      let rx1 = run_ppu_spec n0 a_t out0 in
+      let rx2 = perform_bus_access_spec rx1.0 owner pins.addr pins.«data» cw2 inp in
+      let rx3 = run_ppu_spec rx2.0 tx.lines_at rx1.1 in
+      let rx4 = cond s_r (refresh_status_sprites_spec rx3.0 owner rx2.1) (rx3.0, rx2.1) in
+      (run_ppu_spec rx4.0 tx.cpu_div rx3.1).0)
+      (sym known.timing-timing.ensures.sem)
+    ∙ ap (λ (d_s : Dma × BusOwner).
+      let owner = d_s.1 in
+      let n0 = record old { dma = d_s.0 } in
+      let is_w : Bool = elim owner [ BusOwner.Cpu ↦ pins.write | BusOwner.OamWrite _ ↦ true | _ ↦ false ] in
+      let a_t = cond is_w t.write_at t.read_at in
+      let s_r = is_ppu_status_read_spec owner pins.write pins.addr in
+      let rx1 = run_ppu_spec n0 a_t out0 in
+      let rx2 = perform_bus_access_spec rx1.0 owner pins.addr pins.«data» cw2 inp in
+      let rx3 = run_ppu_spec rx2.0 t.lines_at rx1.1 in
+      let rx4 = cond s_r (refresh_status_sprites_spec rx3.0 owner rx2.1) (rx3.0, rx2.1) in
+      (run_ppu_spec rx4.0 t.cpu_div rx3.1).0)
+      (sym known.step-owner.ensures.sem)
+    ∙ ap (λ (a_t : ℕ).
+      let rx1 = run_ppu_spec (record old { dma = ds.0 }) a_t out0 in
+      let rx2 = perform_bus_access_spec rx1.0 ds.1 pins.addr pins.«data» cw2 inp in
+      let rx3 = run_ppu_spec rx2.0 t.lines_at rx1.1 in
+      let rx4 = cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 rx2.1) (rx3.0, rx2.1) in
+      (run_ppu_spec rx4.0 t.cpu_div rx3.1).0)
+      (ap (λ w. cond w t.write_at t.read_at) (sym h_isw) ∙ sym h_at)
+    ∙ ap (λ (rx1 : Nes × Output).
+      let rx2 = perform_bus_access_spec rx1.0 ds.1 pins.addr pins.«data» cw2 inp in
+      let rx3 = run_ppu_spec rx2.0 t.lines_at rx1.1 in
+      let rx4 = cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 rx2.1) (rx3.0, rx2.1) in
+      (run_ppu_spec rx4.0 t.cpu_div rx3.1).0)
+      (sym known.run_ppu.ensures.sem)
+    ∙ ap (λ (rx2 : Nes × ℕ).
+      let rx3 = run_ppu_spec rx2.0 t.lines_at r1.1 in
+      let rx4 = cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 rx2.1) (rx3.0, rx2.1) in
+      (run_ppu_spec rx4.0 t.cpu_div rx3.1).0)
+      (sym h_pba_sem)
+    ∙ ap (λ (rx3 : Nes × Output).
+      let rx4 = cond (is_ppu_status_read_spec ds.1 pins.write pins.addr) (refresh_status_sprites_spec rx3.0 ds.1 r2.1) (rx3.0, r2.1) in
+      (run_ppu_spec rx4.0 t.cpu_div rx3.1).0)
+      (sym known.run_ppu-2.ensures.sem)
+    ∙ ap (λ (rx4 : Nes × ℕ). (run_ppu_spec rx4.0 t.cpu_div r3.1).0)
+      (ap (λ s. cond s (refresh_status_sprites_spec r3.0 ds.1 r2.1) (r3.0, r2.1)) (sym known.is_ppu_status_read-status_read.ensures.sem) ∙ sym h_r4)
+    ∙ ap (λ (rx5 : Nes × Output). rx5.0) (sym known.run_ppu-3.ensures.sem) in
+  let h_irq_eq : apu_irq known.borrow-run_ppu-6.new.apu || cart_irq known.if-status_read.self.cart ≡ known.after-if-irq.irq =
+    grind only (known.after-if-irq.branch, known.irq.ensures.sem, known.irq-cart_irq.ensures.sem) in
+  let h_rdy_eq : elim known.step-owner.result [ BusOwner.Cpu ↦ true | _ ↦ false ] ≡ known.match-owner-2.value =
+    grind only (known.match-owner-2.branch) in
+  let lines_exec : Lines = record {
+    irq = known.after-if-irq.irq;
+    nmi = known.nmi-nmi.result;
+    rdy = known.match-owner-2.value;
+    reset = known.args.input.reset;
+  } in
+  let h_b3 : (nes_cycle_body known.args.self.old known.pins-pins.result cw2 known.args.input known.args.out.old).3
+             ≡ lines_exec =
+    let old = known.args.self.old in
+    let pins = known.pins-pins.result in
+    let inp = known.args.input in
+    let out0 = known.args.out.old in
+    let t = timing_spec old.region in
+    let ds = dma_step old.dma pins.write old.apu.odd_cycle in
+    let owner = ds.1 in
+    let n0 = record old { dma = ds.0 } in
+    let is_w : Bool = elim owner [ BusOwner.Cpu ↦ pins.write | BusOwner.OamWrite _ ↦ true | _ ↦ false ] in
+    let at = cond is_w t.write_at t.read_at in
+    let sr = is_ppu_status_read_spec owner pins.write pins.addr in
+    let r1 = run_ppu_spec n0 at out0 in
+    let r2 = perform_bus_access_spec r1.0 owner pins.addr pins.«data» cw2 inp in
+    let r3 = run_ppu_spec r2.0 t.lines_at r1.1 in
+    let r4 : Nes × ℕ = cond sr (refresh_status_sprites_spec r3.0 owner r2.1) (r3.0, r2.1) in
+    let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+    let h_ir : (nes_cycle_body old pins cw2 inp out0).3.irq ≡ known.after-if-irq.irq =
+      ap (λ (n5 : Nes). apu_irq n5.apu || cart_irq r4.0.cart) h_r5_eq_body
+      ∙ ap (λ (q : Nes × ℕ). apu_irq known.borrow-run_ppu-6.new.apu || cart_irq q.0.cart) h_r4_eq_body
+      ∙ h_irq_eq in
+    let h_nm : (nes_cycle_body old pins cw2 inp out0).3.nmi ≡ known.nmi-nmi.result =
+      ap (λ (q : Nes × ℕ). ppu_nmi q.0.ppu) h_r4_eq_body ∙ sym known.nmi-nmi.ensures.sem in
+    let h_rd : (nes_cycle_body old pins cw2 inp out0).3.rdy ≡ known.match-owner-2.value =
+      ap (λ (d_s : Dma × BusOwner). elim d_s.1 [ BusOwner.Cpu ↦ true | _ ↦ false ]) (sym known.step-owner.ensures.sem)
+      ∙ h_rdy_eq in
+    ap (λ x. record { irq = x; nmi = (nes_cycle_body old pins cw2 inp out0).3.nmi; rdy = (nes_cycle_body old pins cw2 inp out0).3.rdy; reset = inp.reset }) h_ir
+    ∙ ap (λ x. record { irq = known.after-if-irq.irq; nmi = x; rdy = (nes_cycle_body old pins cw2 inp out0).3.rdy; reset = inp.reset }) h_nm
+    ∙ ap (λ x. record { irq = known.after-if-irq.irq; nmi = known.nmi-nmi.result; rdy = x; reset = inp.reset }) h_rd in
+  let h_clk_raw : CpuClockOf known.borrow-update_dmc_after_apu.new.cpu known.if-status_read.data lines_exec known.borrow-clock-2.new =
+    ( known.clock-2.ensures.value.0
+    , known.clock-2.ensures.value.1
+    , known.clock-2.ensures.value.2
+    , known.clock-2.ensures.rdy_write
+    , known.clock-2.ensures.hijack
+    , known.clock-2.ensures.poll_i
+    , known.clock-2.ensures.rel_no_poll
+    ) in
+  let h_clock_of :
+      let b = nes_cycle_body known.args.self.old known.pins-pins.result cw2 known.args.input known.args.out.old in
+      CpuClockOf b.0.cpu b.2 b.3 known.borrow-clock-2.new =
+    subst (λ l. CpuClockOf (nes_cycle_body known.args.self.old known.pins-pins.result cw2 known.args.input known.args.out.old).0.cpu (nes_cycle_body known.args.self.old known.pins-pins.result cw2 known.args.input known.args.out.old).2 l known.borrow-clock-2.new) (sym h_b3)
+      (subst (λ d. CpuClockOf (nes_cycle_body known.args.self.old known.pins-pins.result cw2 known.args.input known.args.out.old).0.cpu d lines_exec known.borrow-clock-2.new) (sym h_b2)
+        (subst (λ c. CpuClockOf c known.if-status_read.data lines_exec known.borrow-clock-2.new) (h_clk_cpu_old ∙ sym h_b0_cpu) h_clk_raw)) in
   ( known.pins-pins.result
   , cw2
   , known.borrow-clock-2.new
-  , (h_core_out.0, h_core_out.1, h_master, h_cycles, h_frames, h_vblanks)
+  , (h_core_out.0, h_core_out.1, h_master, h_cycles, h_frames, h_vblanks, h_pins_of, refl, h_clock_of)
   )
 
 pub impl-Nes-read_external-returns-clause-map_ram {𝓁} : impl-Nes-read_external-returns-clause-map_ram-goal {𝓁}

@@ -48,7 +48,7 @@ Console RAM observables used by the game (verified against the 17,868-frame trac
 | `X_sub(s)` | `($006D << 16) \| ($0086 << 8) \| $0400` | 16.8 fixed-point horizontal position (`1/256` px) |
 | `Vx(s)` | `signed8($0057)` | Signed horizontal velocity (`vx / 16` px/frame) |
 | `Rule(s)` | `$077F` | `IntervalTimerControl`: 21-frame-rule countdown (`20 → 0 → 20`) |
-| `Start(u)` | `(u & 0x08) ≠ 0` | Controller 1 holds Start (`press:T`) |
+| `Start(u)` | Either pad holds bit 3 for at least one executed cycle of the frame | `press-any:T`. With pad 2 released this equals the controller 1 split `press:T`. |
 | `Victory(s)` | `OperMode(s) = 0x02 ∧ World(s) = 0x07` | Bowser's axe hit in World 8-4 |
 
 ---
@@ -110,12 +110,25 @@ invariants can quotient them away with zero soundness loss.
 **Statement 6 — First Exhaustive Local Lower Bound (`Search-established`: [search.md](search.md))**
 Let $s_{195}$ be the state after 195 prefix frames of TASVideos #1715 (World 1-1 standstill
 at `X = 0x0028 = 40 px`) and $\Sigma_8 = \{\texttt{-}, \texttt{R}, \texttt{RB}, \texttt{RA}, \texttt{RBA}, \texttt{A}, \texttt{B}, \texttt{L}\}$.
-Exhaustive BFS (`8 → 48 → 271 → 1,404 → 6,217` distinct states across depths `1..5`) establishes:
+Each move holds the chosen byte on controller 1 for one whole frame.
+Controller 2 is released and Reset is off. Observe only the root and frame
+ends. `AllAlive` requires `$000E ≠ $0B` at **every** such boundary, including
+the root and the final state (`--avoid eq:000E:0B`). This restricts the paths
+covered by the bound. It is no claim that all paths stay alive.
+
+Assume every cycle of the checker's frame replays agrees with the same
+CPU clock function on the supplied data and lines. The first change
+in vblank count and independence from prior output are proved.
+The [checked search](semantics-search.md)
+covers 8, 48, 271, 1,404 and 6,217 distinct states at depths 1 through 5 and
+gives this bound for that one state.
 
 $$\forall\, \vec{u} \in \Sigma_8^*,\quad |\vec{u}| < 6 \;\wedge\; \text{AllAlive}(s_{195}, \vec{u}) \implies X(\text{run}(s_{195}, \vec{u})) < \texttt{0x0029}$$
 
-Depth 6 reaches `0x0029` (witness `R, R, R, RB, R, R`). TASVideos #1715 also takes 6 frames here, but with inputs outside $\Sigma_8$ (it begins with Left+Right), so the statement is about $\Sigma_8$ only; see [search.md](search.md) and, for what the checked search establishes and under which hypothesis, [semantics-search.md](semantics-search.md). This holds on `ratnes`'s
-model under $\Sigma_8$ from $s_{195}$.
+The separate replay of `R,R,R,RB,R,R` reaches `$006D:$0086 = $0029`
+at depth 6. The bound leaves open the other 248 combinations and
+changes inside a frame. TASVideos #1715 starts this segment with
+Left and Right together, outside $\Sigma_8$. See [search.md](search.md).
 
 **Statement 7 — Replay-Verified Upper Bound (`Replay-verified`: [timing.md](timing.md))**
 The movie $\vec{u}_{1715}$ (TASVideos #1715, 17,867 frames) satisfies:

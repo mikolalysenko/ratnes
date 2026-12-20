@@ -1024,6 +1024,113 @@ class PpuAccuracyTests(unittest.TestCase):
         )
         self.assertEqual(out[1], "021")
 
+    def test_prerender_dot0_oamaddr_ge_8_copies_row0(self):
+        # On NTSC 2C02C/E/G/H, leaving OAMADDR >= 8 when rendering starts at
+        # pre-render dot 0 copies the 8 bytes at OAMADDR & $F8 to row 0 (OAM 0..7).
+        # https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+        oam = [
+            (0xAA, 0xBB, 0x00, 0xDD),
+            (0x11, 0x22, 0x00, 0x33),
+            (0x44, 0x55, 0x00, 0x66),
+            (0x77, 0x88, 0x00, 0x99),
+            (0x42, 0x53, 0x01, 0x77),  # offset 0x10 (row 2)
+        ]
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_oam_cmds(oam),
+            "w 1 0x10",             # rendering enabled
+            f"t {261 * 341 - 1}",   # just before pre-render dot 0
+            "w 3 0x10",             # OAMADDR = $10 (row 2)
+            "t 2",                  # run pre-render dot 0 and dot 1
+            "oam 0",
+            "oam 1",
+            "oam 2",
+            "oam 3",
+        )
+        self.assertEqual(out, ["42", "53", "01", "77"])
+
+    def test_2004_prerender_fetch_and_scanline0_dot0_latch(self):
+        # Pre-render dots 257..=340 read secondary_oam[oam2_addr & 31], and
+        # dots 321..=340 refresh oam_read_latch so scanline 0 dot 0 sees
+        # secondary_oam[0] rather than slot 7's X byte from dot 320.
+        # https://www.nesdev.org/wiki/PPU_sprite_evaluation
+        # https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+        # Sprite 0 is off-screen on line 239 (oam[0] = 0x11), while sprite 1 is
+        # in range on line 239 (secondary_oam[0] = 0xEE, secondary_oam[31] = 0xFF).
+        oam = [(0x11, 0x34, 0x00, 0x56), (0xEE, 0x78, 0x00, 0x9A)] + [(0xFF, 0xFF, 0xFF, 0xFF)] * 62
+        out = self.ppu.run(
+            "warmup 0",
+            *setup_oam_cmds(oam),
+            "w 1 0x10",             # rendering enabled
+            f"t {261 * 341}",       # run through frame 0 into pre-render line 261
+            "t 324",                # pre-render dot 324 (secondary_oam[0] = 0xEE)
+            "r 4",
+            "t 17",                 # wrap to scanline 0 dot 0
+            "r 4",
+        )
+        self.assertEqual(out, ["EE", "EE"])
+
+    def test_2006_3f00_clocks_mmc3_a12(self):
+        # With rendering disabled, writing $3F00 to $2006 must drive A12 high on
+        # the external PPU address bus, clocking MMC3's IRQ counter when A12 was
+        # previously low.
+        # https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+        import os
+        import tempfile
+        from harness import ines, ratnes
+
+        code = bytearray()
+        def emit(*bs):
+            code.extend(bs)
+
+        emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)          # SEI; CLD; LDX #$FF; TXS
+        emit(0xA9, 0x40, 0x8D, 0x17, 0x40)          # Disable APU frame IRQ
+        # Two VBL waits so warm-up ends before writing $2006.
+        for _ in range(2):
+            emit(0x2C, 0x02, 0x20, 0x10, 0xFB)      # BIT $2002; BPL -5
+        emit(0xA9, 0x80, 0x8D, 0x01, 0xA0)          # LDA #$80; STA $A001 (enable PRG RAM)
+        emit(0x8D, 0x00, 0x60)                      # STA $6000 (running)
+        emit(0xA9, 0xDE, 0x8D, 0x01, 0x60)          # Blargg signature $DE $B0 $61 at $6001..$6003
+        emit(0xA9, 0xB0, 0x8D, 0x02, 0x60)
+        emit(0xA9, 0x61, 0x8D, 0x03, 0x60)
+        emit(0xA9, 0x00, 0x85, 0x00)                # LDA #$00; STA $00 (irq count)
+        emit(0x8D, 0x00, 0xC0)                      # STA $C000 (IRQ latch = 0)
+        emit(0x8D, 0x01, 0xC0)                      # STA $C001 (IRQ reload)
+        emit(0x8D, 0x01, 0xE0)                      # STA $E001 (enable IRQ)
+        # Drive A12 low ($0000) and wait > 3 M2 cycles.
+        emit(0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)    # STA $2006; STA $2006 ($0000)
+        emit(*([0xEA] * 12))                        # 12 NOPs (24 CPU cycles)
+        emit(0x58)                                  # CLI
+        # Drive A12 high via palette address $3F00.
+        emit(0xA9, 0x3F, 0x8D, 0x06, 0x20)          # LDA #$3F; STA $2006
+        emit(0xA9, 0x00, 0x8D, 0x06, 0x20)          # LDA #$00; STA $2006
+        emit(*([0xEA] * 6))                         # wait for IRQ delivery
+        # $00 is nonzero iff IRQ fired; report 0x00 (pass) or 0x01 (fail) at $6000.
+        emit(0xA5, 0x00, 0xF0, 0x04)                # LDA $00; BEQ fail
+        emit(0xA9, 0x00, 0xF0, 0x02)                # LDA #$00; BEQ store
+        emit(0xA9, 0x01)                            # fail: LDA #$01
+        emit(0x8D, 0x00, 0x60)                      # store: STA $6000
+        emit(0x4C, 0x00, 0xE0)                      # spin (patched below)
+        spin_addr = 0xE000 + len(code) - 3
+        code[-2] = spin_addr & 0xFF
+        code[-1] = (spin_addr >> 8) & 0xFF
+
+        irq_addr = 0xE000 + len(code)
+        emit(0x48, 0xA9, 0x00, 0x8D, 0x00, 0xE0)    # PHA; LDA #$00; STA $E000 (ack)
+        emit(0xE6, 0x00, 0x68, 0x40)                # INC $00; PLA; RTI
+
+        prg = bytearray([0xEA] * 32768)
+        prg[0x6000:0x6000 + len(code)] = code
+        prg[0x7FFC:0x7FFE] = bytes([0x00, 0xE0])
+        prg[0x7FFE:0x8000] = bytes([irq_addr & 0xFF, (irq_addr >> 8) & 0xFF])
+        rom = ines(prg, mapper=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mmc3_3f00.nes")
+            with open(path, "wb") as f:
+                f.write(rom)
+            res = ratnes("run", path, "--blargg", "--cycles", 200000)
+        self.assertEqual(res.returncode, 0, res.stdout.decode(errors="replace") + res.stderr.decode(errors="replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

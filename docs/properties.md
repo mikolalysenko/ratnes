@@ -61,10 +61,10 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 91 | 0 |
 | `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 74 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 98 | 0 |
-| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 83 | 0 |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 89 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 74 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
-| `crates/exact` | Exact breadth-first search and its certificate checker | 27 | 0 |
+| `crates/exact` | Exact breadth-first search and its certificate checker | 60 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
@@ -150,7 +150,7 @@ The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../test
 (verdicts that a ROM leaves in memory: 114 of 127 pass, 12 unsupported, 1 unreadable),
 [`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 71
 of 72 pass, including `dmc_dma_during_read4/double_2007_read.nes`), and
-[`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 5 of 7 pass,
+[`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 7 of 7 pass,
 including `nmi_sync/demo_ntsc.nes`), which record what every ROM of
 [the collection](../tools/fetch-test-roms.sh) does, pass or not. `tests/test_blargg.py` and
 `tests/test_host.py` assert each line exactly, so a fix has to update the file and a regression

@@ -25,7 +25,7 @@ changes.
 
 | File | Layer | Lines | Role |
 |---|---|---:|---|
-| [`specs/Lib.antt`](../crates/cpu/specs/Lib.antt) | Entry | 34 | Declares all spec modules and exports lowercase aliases (`specs.ops`, `specs.instructions`, `specs.cycles`, `specs.bus`, `specs.cycle_step`, `specs.refinement`, `specs.interrupts`, `specs.theorems`) plus the savestate codec re-exports for contracts in `crates/cpu/src/`. |
+| [`specs/Lib.antt`](../crates/cpu/specs/Lib.antt) | Entry | 36 | Declares all spec modules and exports lowercase aliases (`specs.ops`, `specs.instructions`, `specs.cycles`, `specs.bus`, `specs.cycle_step`, `specs.refinement`, `specs.interrupts`, `specs.live`, `specs.theorems`) plus the savestate codec re-exports for contracts in `crates/cpu/src/`. |
 | [`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) | 1 | 275 | Textbook mathematical definitions of flags, arithmetic (`ADC`, `SBC`), bitwise ops (`ORA`, `AND`, `EOR`), compares (`CMP`, `CPX`, `CPY`), `BIT`, shifts/rotates (`ASL`, `LSR`, `ROL`, `ROR`), `INC`/`DEC`, and branch conditions. |
 | [`specs/Instructions.antt`](../crates/cpu/specs/Instructions.antt) | 2 | 742 | Architectural state (`Regs`, `Mem`, `State`), 16-bit address arithmetic and addressing modes (including `JMP (ind)` page-wrap bug), `decode_official` for all 151 official opcodes, `exec_instr` (with `MJsr` reading `b2` from `m2` after both pushes), `step_official`, `exec_irq`, `exec_nmi`, `exec_reset`, and numeric tag mappings (`mode_tag`, `op_tag`, `official_mode_ok`, `official_op_ok`). |
 | [`specs/Cycles.antt`](../crates/cpu/specs/Cycles.antt) | 3 | 230 | `BusOp` (`Read addr` / `Write addr val`) and exact cycle-by-cycle `List BusOp` traces for every official instruction class and addressing mode (`trace_instr`, `trace_official`, `cycles_instr`), plus `trace_irq`, `trace_nmi`, and `trace_reset`. |
@@ -33,6 +33,7 @@ changes.
 | [`specs/CycleStep.antt`](../crates/cpu/specs/CycleStep.antt) | 3 | 932 | Pure AnTT pin-level state machine (`Core`, `mk_core`, `core_matches`, `core_pins`, `core_pins_data_exact`, `core_clock_official`, `step_sys`, `run_cycles`) mirroring `Cpu::pins()` and `Cpu::clock()`, exported per-mode helpers, plus `unfoldable` wrapper predicates (`cpu_pins_refines`, `cpu_pins_exact` + `cpu_pins_exact_eq`, `cpu_clock_refines`, `cpu_clock_rdy_refines`, `cpu_clock_rdy_write_refines`, `cpu_clock_nmi_edge_refines`) and their `_elim` lemmas. |
 | [`specs/Refinement.antt`](../crates/cpu/specs/Refinement.antt) | 3→2 | 105 | Generic pure-memory refinement predicates (`PinOut`, `ImplRefinesPins`, `ImplRefinesClock`, `step_impl`, `run_impl_cycles`, `official_for_n`, `no_fetch_in_tail`, `ImplRefinesInstr`). |
 | [`specs/Interrupts.antt`](../crates/cpu/specs/Interrupts.antt) | 3 | 239 | Mathematical specification of NMI rising-edge latching (`sample_lines_spec`), IRQ level/masking (`poll_spec`, `poll_or_spec`), priority (`finish_decision_spec`), hijacking (`hijack_spec`), RDY read-only stalling (`rdy_halts_cycle`), the branch-delays-interrupt quirk (`rel_poll_on_step`), the 1-instruction `CLI`/`SEI`/`PLP` delay vs. immediate `RTI` (`poll_before_p_update`, `poll_after_p_update`), plus `unfoldable` code-tied predicates (`poll_decision_eq`, `poll_clock_decision_eq`, `hijack_step_ok`, `rel_no_poll_eq`, `rel_no_poll_clock_eq`). |
+| [`specs/Live.antt`](../crates/cpu/specs/Live.antt) | 3 | 260 | Live-line single-cycle and multi-cycle semantics for arbitrary `RDY`, `NMI`, and `IRQ` (`reset = false`, `reset_prev = false`): `LiveCpu`, `LiveCycle`, `is_fetch`, `finish_live`, `exec_clock_live`, `int_clock_live`, `live_step_granted`, `live_step_official`, `live_run`, `live_run_raw`, `nmi_latch_after`, `irq_line_after`, `boundary_from_lat`, and `unfoldable` wrapper predicates `live_exec_ok` (+ `_elim`), `live_int_ok` (+ `_elim`), and `cpu_clock_live_refines` (+ `_elim`). |
 | [`specs/Theorems.antt`](../crates/cpu/specs/Theorems.antt) | Demo | 88 | Statements of three example theorems against the semantics (`ClcAdcImmTheorem`, `PhaPlaTheorem`, `TakenBranchNoCrossTheorem`). |
 | [`specs/Codec.antt`](../crates/cpu/specs/Codec.antt) | Codec | 101 | Reusable binary codec primitives (copied verbatim from `crates/apu`). |
 | [`specs/StateCodec.antt`](../crates/cpu/specs/StateCodec.antt) | Codec | 170 | Savestate and key codec specification for `Cpu`. |
@@ -52,6 +53,7 @@ changes.
 | [`proofs/RefinementProofs.antt`](../crates/cpu/proofs/RefinementProofs.antt) | 884 | Proves `step_impl_refines_step_sys`, `run_impl_refines_run_cycles`, `no_fetch_to_official_for_n`, and `official_impl_eq_exec_instr` (pure memory, **no** `MJsr` premise), plus structural lemmas `exec_clock_preserves_mode_op`, `exec_clock_with_ik`, and `exec_clock_nj`. |
 | [`proofs/CpuRefinement.antt`](../crates/cpu/proofs/CpuRefinement.antt) | 396 | Instantiates the refinement theorems on `crates/cpu`'s concrete types (`Cpu`, `Pins`, `Lines`): `cpu_official_bus_eq_exec_instr`, `cpu_nmi_bus_eq_exec_nmi`, `cpu_irq_bus_eq_exec_irq`, `cpu_reset_bus_eq_exec_reset`, `cpu_rdy_stall_repeats_read`, `cpu_nmi_edge_exec_deferred`, `cpu_nmi_pending_survives_fetch`, `mem_bus_model` (`step_impl_bus_mem_eq`, `run_impl_bus_mem_eq`), and `cpu_official_mem_eq_exec_instr`. |
 | [`proofs/InterruptProofs.antt`](../crates/cpu/proofs/InterruptProofs.antt) | 140 | Proves 19 control-line properties: the original 14 plus `nmi_edge_deferred_to_next_instr`, `cli_plp_delays_irq_enable`, `sei_plp_delays_irq_mask`, `rti_clears_i_takes_effect_immediately`, and `rti_sets_i_takes_effect_immediately`. |
+| [`proofs/LiveContracts.antt`](../crates/cpu/proofs/LiveContracts.antt) | 1,204 | Discharges all 30 `ensures live` contract goals (`interrupts-int_clock-returns-clause-live`, `modes-exec_clock-returns-clause-live`, all 25 `modes-*-returns-clause-live`, `impl-Cpu-clock-returns-then-reset_edge-clause-live`, `impl-Cpu-clock-returns-then-not-write-clause-live`, and `impl-Cpu-clock-returns-clause-live`), proved at `2447f6e4cf60569ca8c5fc509873c3d9551d692b`. |
 | [`proofs/Theorems.antt`](../crates/cpu/proofs/Theorems.antt) | 92 | Proves `ClcAdcImmTheorem`, `PhaPlaTheorem`, and `TakenBranchNoCrossTheorem`. |
 | [`proofs/Codec.antt`](../crates/cpu/proofs/Codec.antt) | 157 | Proofs for codec primitives. |
 | [`proofs/StateCodec.antt`](../crates/cpu/proofs/StateCodec.antt) | 97 | Round-trip and key-injectivity proofs for `Cpu`'s savestate codec. |
@@ -332,6 +334,26 @@ All official operations (`norm_p`, `set_flag`, `set_nz`, `ADC`, `SBC`, `ORA`, `A
      `cpu_clock_rdy_write_refines`, `cpu_clock_nmi_edge_refines`) is now tied directly to `src/`.
   3. Unofficial opcodes (105 opcode bytes; Super Mario Bros. executes 110 official opcodes and no
      unofficial one).
+
+## Live-line execution (`sem-cpu6`)
+
+- **Checkpoint A (proved at `2447f6e4cf60569ca8c5fc509873c3d9551d692b`):**
+  [`specs/Live.antt`](../crates/cpu/specs/Live.antt) defines the single-cycle and multi-cycle
+  live-line semantics (`exec_clock_live`, `int_clock_live`, `live_step_official`, `live_run`,
+  `live_run_raw`, `nmi_latch_after`, `irq_line_after`, `boundary_from_lat`) and opaque contracts
+  `live_exec_ok`, `live_int_ok`, and `cpu_clock_live_refines` (without requiring
+  `old.rdy_dropped ≡ false`, since official stores ignore and clear `rdy_dropped`).
+  [`proofs/LiveContracts.antt`](../crates/cpu/proofs/LiveContracts.antt) proves all 30
+  `ensures live` contract goals:
+  - `impl-Cpu-clock-returns-clause-live`,
+    `impl-Cpu-clock-returns-then-not-write-clause-live`,
+    `impl-Cpu-clock-returns-then-reset_edge-clause-live`
+  - `interrupts-int_clock-returns-clause-live`
+  - `modes-exec_clock-returns-clause-live`, `modes-special_clock-returns-clause-live`,
+    `modes-{rel,jmp_ind,jsr,rts,rti,pull}_clock-returns-clause-live`
+  - `modes-{zp,zpi,abs,abi,izx,izy}_{r,w,rmw}-returns-clause-live`
+- **Static bridge note:** R1 already defines `R1Bus.both` on its own side; this crate keeps
+  `exec_instr_bus_eq_exec_instr_mem` and `*_with_stalls_eq_exec_*` without adding a third bridge.
 
 ## Savestate codec (`crates/cpu/src/state.rt`, GitHub issue #11)
 

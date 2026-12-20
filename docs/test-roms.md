@@ -53,15 +53,11 @@ Of the 104 ROMs that previously had no verdict recorded:
      `alignment=2,3`): consistently 1-pixel stable, but shifted 2–3 dots right
      of the reference.
 
-3. **`scanline/scanline.nes` and `scanline-a1/scanline.nes`** (`pictures.txt`;
-   byte-identical SHA-256 `cde711acf138...`):
-   - Per `scanline/scanline.asm` ("Stars Below Denote Errors"), the three right
-     star blocks sit at `x=200..247` in `y=48..95`, `y=120..167`, and
-     `y=192..223`; `x=192..255, y=48..239` should remain solid backdrop
-     `#626262`.
-   - Ratnes shows **0** error pixels on even frames (10, 60, 120) and **10**
-     error pixels on odd frame 121, indicating a 1-dot odd-frame mid-scanline
-     timing discrepancy.
+3. **`scanline/scanline.nes` and `scanline-a1/scanline.nes`** (`pictures.txt`; **now pass**):
+   - Per `scanline/scanline.asm` ("Stars Below Denote Errors"), `x=192..255, y=48..239`
+     remains solid backdrop `#626262` on both frames 120 (even) and 121 (odd) after gating
+     `$2001` BG/sprite enable bits where pixels leave `out_pipe` (`gate_pipe_pixel` in
+     `crates/ppu/src/lib.rt`).
 
 ### Other existing failures (already tracked)
 

@@ -600,9 +600,16 @@ def collect_metrics(root=ROOT):
     board_dir = os.path.join(root, "crates", "cart", "src", "board")
     if os.path.isdir(board_dir):
         metrics["crate.cart.boards"] = len([n for n in os.listdir(board_dir) if n.endswith(".rt")])
-    nes_thms = os.path.join(root, "crates", "nes", "proofs", "Theorems.antt")
-    if os.path.isfile(nes_thms):
-        metrics["crate.nes.pub_theorems"] = len(PUB_THEOREM_RE.findall(read_text(nes_thms)))
+    # The console's public proof terms: in proofs/Theorems.antt, and in specs/Facts.antt, where
+    # they have to live to be importable from other crates.
+    nes_thm_files = [
+        os.path.join(root, "crates", "nes", "proofs", "Theorems.antt"),
+        os.path.join(root, "crates", "nes", "specs", "Facts.antt"),
+    ]
+    if any(os.path.isfile(p) for p in nes_thm_files):
+        metrics["crate.nes.pub_theorems"] = sum(
+            len(PUB_THEOREM_RE.findall(read_text(p))) for p in nes_thm_files if os.path.isfile(p)
+        )
 
     src_rt = sum(count_lines(p) for p in walk_files(os.path.join(root, "src"), ".rt"))
     tools_rt = sum(count_lines(p) for p in walk_files(os.path.join(root, "tools"), ".rt"))

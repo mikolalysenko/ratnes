@@ -31,13 +31,23 @@ conventions.
   `CycleHooks` instance (`ppu_bus_hooks`, `run_ppu_loop_spec`, `run_ppu_spec`,
   `refresh_status_sprites_spec`, `read_external_spec`, `read_cpu_spec`, `read_dma_bus_spec`,
   `write_spec`, `perform_bus_access_spec`, `update_dmc_after_apu_spec`, `nes_cycle_body`,
-  `nes_step_core_spec`, `nes_cycle_hooks`, `nes_cycle_post`, parameterized only over
+  `nes_step_core_spec`, `nes_cycle_hooks`, `CpuPinsOf`, `CpuClockOf`,
+  `perform_bus_access_pins_exact`, `nes_cycle_post`, parameterized only over
   `CpuHooks`), plus `RunFramePrefix`, `RunFrameExec`, `iter_cycle`, `nes_run_frame_post`,
   `zero_ram`, and `is_ram_fill_zero`.
 - [`crates/nes/specs/Theorems.antt`](../crates/nes/specs/Theorems.antt): statements of all
-  console theorems.
-- [`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt): proofs of those
-  theorems.
+  console theorems (including beam-valid `PpuBeamValid`, `PpuTickStepValid`,
+  `NtscPreRenderStepValid`, `iter_ppu_cv`, `PpuTickKeepsBoardSpec`, and
+  `ConsolePreservesNromBoardDirect`).
+- [`crates/nes/specs/Facts.antt`](../crates/nes/specs/Facts.antt): exported `pub` proofs of
+  all console theorems (re-exported from [`crates/nes/specs/Lib.antt`](../crates/nes/specs/Lib.antt)
+  and [`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)), including
+  `output_does_not_steer`, `nes_cycle_body_indep_out`, `nes_cycle_body_indep_counters`,
+  `nes_cycle_post_to_step_core`, `run_frame_exec_matches_iter`,
+  `console_preserves_nrom_board_direct`, and all R1 field lemmas so downstream crates
+  (`crates/exact`, `crates/lift`) can import them directly.
+- [`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt): thin re-export of
+  `Rattle.nes.specs.Facts` under the legacy module path.
 - [`crates/nes/proofs/Invariants.antt`](../crates/nes/proofs/Invariants.antt): loop invariants
   and decreasing measures for `state-get_u64`, `state-load_console`, `impl-Nes-run_ppu`
   (including fuel `5` and `run_ppu_loop_spec`), and `impl-Nes-run_frame` (including
@@ -269,17 +279,42 @@ functional `ensures sem` contract:
 - **Concrete in `nes_cycle_hooks`**: Clock (`Clock.antt`), Ports (`Ports.antt`), DMA
   (`Dma.antt`), Cart (`crates/cart/specs/Cart.antt`), APU (`crates/apu/specs/Apu.antt`), and
   PPU (`crates/ppu/specs/{Ppu,Registers,Timing}.antt`).
-- **Remaining parameter (`CpuHooks`)**: `crates/cpu` exports conditional `unfoldable`
-  refinement predicates (`cpu_pins_refines`, `cpu_clock_refines`, `cpu_clock_rdy_refines`,
-  `cpu_clock_nmi_edge_refines`) rather than total functions `Cpu → Pins` and
-  `Cpu → ℕ → Lines → Cpu`, and does not yet export determinism between two `Cpu::pins` calls.
-  Therefore `nes_cycle_hooks` takes `ch : CpuHooks`, and `Nes::cycle`'s `cycle_sem`
-  (`nes_cycle_post`) existentially quantifies `(pins1, cw2, cpu_next)` while equating
-  `core_of new` and `out_new` to `nes_cycle_body` and stating all four `u64` counters
-  (`master`, `cycles`, `frames`, `vblanks`) exact modulo `2^64` (never absolute `ℕ` equality).
-- **Output independence**: `PpuTickIndepVideo`, `NesCycleBodyIndepOut`, and
-  `OutputDoesNotSteer` prove that the `Output` buffer passed in never steers the new console
-  state, returned data byte, control lines, or frame/vblank deltas.
+- **Remaining parameter (`CpuHooks`)**: `crates/cpu` (`crates/cpu/src/lib.rt`,
+  `crates/cpu/specs/{CycleStep,Instructions,Interrupts}.antt`) exports `cpu_pins_refines`,
+  `cpu_pins_exact` (exact on all 256 opcodes, with `cpu_pins_exact_eq` covering all three
+  fields `{addr, data, write}` of `Pins`), `cpu_clock_refines`, `cpu_clock_rdy_refines`,
+  `cpu_clock_nmi_edge_refines`, `cpu_clock_rdy_write_refines`, `hijack_step_ok`,
+  `poll_clock_decision_eq`, and `rel_no_poll_clock_eq` — not yet total functions `Cpu → Pins`
+  and `Cpu → ℕ → Lines → Cpu`. Therefore `nes_cycle_hooks` takes `ch : CpuHooks`.
+- **Strengthened `nes_cycle_post`**: keeps the original six conjuncts first and in the same
+  order (`core_of new`, `out_new`, `master`, `cycles`, `frames`, `vblanks` mod `2^64`), and
+  appends:
+  1. `CpuPinsOf old.cpu pins1` (exact `Cpu::pins` contract on the old CPU),
+  2. `cw2 ≡ pins1.write` (discharged via `perform_bus_access`'s `pins_exact` clause and
+     `cpu_pins_exact_eq` on `BusOwner::Cpu`, and by irrelevance of `cw2` on all four DMA
+     owners),
+  3. `CpuClockOf b.0.cpu b.2 b.3 cpu_next` (all seven clauses exported by `Cpu::clock`).
+  `exec_sem` on `Nes::run_frame` strengthens automatically because `nes_cycle_step` wraps
+  `nes_cycle_post`.
+- **Pointwise canonical corollary (`nes_cycle_post_to_step_core`)**: exported in
+  `crates/nes/specs/Facts.antt` (and re-exported from `Rattle.nes.specs`). Given
+  `s : nes_cycle_post old new out_old out_new input`, `ch : CpuHooks`,
+  `CpuPinsOf old.cpu (ch.pins old.cpu)`, and `s.2 ≡ ch.clock b.0.cpu b.2 b.3` (pointwise for
+  this one cycle, avoiding any vacuous global determinism premise over `CpuClockOf`), it
+  concludes:
+  1. `core_of new ≡ r.0`
+  2. `out_new ≡ r.1`
+  3. `new.counters.vblanks ≡ (old.counters.vblanks + r.3) % (2 ^ 64)`
+  4. `r.3 < 2 ^ 64`
+  5. `new.counters.master ≡ (old.counters.master + cpu_div old.region) % (2 ^ 64)`
+  6. `new.counters.cycles ≡ (old.counters.cycles + 1) % (2 ^ 64)`
+  7. `new.counters.frames ≡ (old.counters.frames + r.2) % (2 ^ 64)`
+  8. `r.2 < 2 ^ 64`
+  where `r = nes_step_core_spec ch (core_of old) input out_old`.
+- **Output independence**: `ppu_tick_indep_video`, `nes_cycle_body_indep_out`, and
+  `output_does_not_steer` are all exported in `crates/nes/specs/Facts.antt` and prove that the
+  `Output` buffer passed in never steers the new console state, returned data byte, control
+  lines, or frame/vblank deltas.
 - **Corollaries of `cycle_sem`**: `keeps_region`, `keeps_rom`, `ram_frame`,
   `master_advances`, `cycles_advances`, `reset_held_is`, `wait_step`, and `progress` all
   follow from `nes_cycle_body` once the component preservation clauses are supplied. (All are
@@ -287,26 +322,63 @@ functional `ensures sem` contract:
 
 ### R1 field-by-field mapping (`crates/lift/specs/R1.antt`)
 
-| R1 field | Proved theorem(s) in `crates/nes` | Notes / open hypotheses |
+| R1 field | Exported proof(s) in `Rattle.nes.specs.Facts` | Notes / open hypotheses |
 |---|---|---|
-| `initial` | `Nes::power_on` (`ok_state`), `Counters::zero` (`sem`), `PowerOnImpliesR1Ready` | Uses `CpuPowerOnSpec` (`crates/cpu::Cpu::power_on` missing full `sem`) and `CartNewNromSpec` (`crates/cart::Cart::new` missing NROM `ensures`). |
-| `writes` | `ram_cycle_frame`, `R1RamWriteMatchesGranted`, `DmaCpuOwnerImpliesWriteCpuOwner`, `RamUnchangedOnDmaCycle` | `CpuPinsPure` needed to equate `pins.write` across two `Cpu::pins` calls inside `Nes::cycle`. |
-| `memory` | `R1MemoryView`, `cpu_read_data_claim`, `CpuReadBelow2000`, `Nrom16kMirroring`, `Nrom32kDirect`, `NromCartIrqFalse`, `keeps_rom` | Complete for `< $2000` and NROM `$8000-$FFFF`. |
-| `pads` | `R1PadsView`, `JoyReadLatchBits` | Bits 1–4 are `0`, bits 5–7 come from `nes.bus`, bit 0 matches `pads` (when `out_strobe = true`) or `shift` (when `out_strobe = false`). |
-| `sampling` | `PortsWritePutDelaysOutStrobe`, `PortsWriteGetPropagatesOutStrobe`, `PortsWriteLowPutThenGetSamplesNextPads` | PUT (`odd_cycle = false`) delays `out_strobe` propagation until the following GET (`odd_cycle = true`), which reloads `shift` from that GET cycle's `pads`. |
-| `gap` | `NtscMinCyclesPerFrame`, `NtscMinCyclesPerFrameWithDma`, `NtscNoPrerenderBeforeDots`, `NtscMinCyclesPerPrerender` | Both vblank-to-vblank `(241, 1)` and pre-render-to-pre-render `(261, 1)` on NTSC take at least **29,780** CPU cycles, counting DMA stalls (stolen cycles still advance the beam at 3 dots/cycle). Uses `PpuTickStepHyp` / `NtscPreRenderStepHyp`. |
-| `preserves` | `ConsolePreservesClockNtsc`, `ConsolePreservesPortsOe`, `ConsolePreservesNromBoard` | Preserves NTSC `1 ≤ ppu_wait ≤ 4` (for `w ≤ 16`), `ports.oe ≤ 3`, and NROM board under `PpuTickKeepsBoard` + `CartClockKeepsBoard`. |
-| `ports` | `PortsReadWhenStrobeHigh`, `PortsReadWhenStrobeLow`, `PortsReadStrobeReloads`, `PortsReadReleaseShifts`, `PortsContiguousReadNoShift`, `PadsOnlyViaPortsRead`, `PadsOnlyViaPortsWrite` | Complete specification of `ports.rt` and pad isolation. |
-| `dma` | `DmaHoldBounds` (`OamDmaPut513`, `OamDmaGet514`, `DmcLoadHold3`, `DmcReloadHold4`, `DmcAbortHold1`), `DmcSilent*Preserved` | Complete specification of `dma.rt`. |
-| `ticks` (console part) | `Nes::run_frame` (`exec_sem`), `RunFrameExecMatchesIter`, `InstructionWindowCyclesBound` | `run_frame` matches `iter_cycle` through the first `counters.vblanks` change. An instruction window with `c ≤ 8` CPU cycles and at most one OAM DMA (`≤ 514` stolen cycles) under silent DMC takes at most **522** cycles. |
+| `initial` | `power_on_implies_r1_ready` (plus `Nes::power_on` `ok_state`, `Counters::zero` `sem`) | Conditional on `CpuPowerOnSpec` and `CartNewNromSpec`. |
+| `writes` | `r1_ram_write_matches_granted`, `dma_cpu_owner_implies_write_cpu_owner`, `ram_unchanged_on_dma_cycle` (plus `ram_cycle_frame`) | `Nes::cycle` now proves `cw2 ≡ pins1.write` via `cpu_pins_exact_eq`. |
+| `memory` | `r1_memory_view`, `cpu_read_below_2000`, `nrom_16k_mirroring`, `nrom_32k_direct`, `nrom_cart_irq_false` (plus `cpu_read_data_claim`, `keeps_rom`) | Unconditional. |
+| `pads` | `r1_pads_view`, `joy_read_latch_bits` | Unconditional. Bits 1–4 are `0`, bits 5–7 come from `nes.bus`, bit 0 matches `pads` (strobe high) or `shift` (strobe low). |
+| `sampling` | `ports_write_put_delays_out_strobe`, `ports_write_get_propagates_out_strobe`, `ports_write_low_put_then_get_samples_next_pads` | Unconditional. PUT (`odd_cycle = false`) delays `out_strobe` propagation until the following GET (`odd_cycle = true`). |
+| `gap` | `ntsc_min_cycles_per_frame`, `ntsc_min_cycles_per_frame_with_dma`, `ntsc_no_prerender_before_dots`, `ntsc_min_cycles_per_prerender` | `ntsc_no_prerender_before_dots` uses beam-valid `NtscPreRenderStepValid` over `iter_ppu_cv`. |
+| `preserves` | `console_preserves_clock_ntsc`, `console_preserves_ports_oe`, `console_preserves_nrom_board_direct`, `console_preserves_nrom_board` | `console_preserves_nrom_board_direct` is unconditional (`cart_cpu_clock` leaves `Board.Nrom` unchanged; `CartClockKeepsBoard` is false on MMC1/MMC3). |
+| `ports` | `ports_read_when_strobe_high`, `ports_read_when_strobe_low`, `ports_read_strobe_reloads`, `ports_read_release_shifts`, `ports_contiguous_read_no_shift`, `pads_only_via_ports_read`, `pads_only_via_ports_write` | Unconditional. |
+| `dma` | `dma_hold_bounds` (`oam_dma_put_513`, `oam_dma_get_514`, `dmc_load_hold_3`, `dmc_reload_hold_4`, `dmc_abort_hold_1`), `dmc_silent_*_preserved` | Unconditional. |
+| `ticks` (console part) | `run_frame_exec_matches_iter`, `instruction_window_cycles_bound` (plus `Nes::run_frame` `exec_sem`) | Unconditional. |
 
-### Open hypotheses about other crates
+### Beam hypotheses status and wanted from other crates
 
-1. **`crates/cpu`**: `CpuPinsPure` (determinism of `Cpu::pins`), total functional `CpuHooks`
-   (`Cpu → Pins` and `Cpu → ℕ → Lines → Cpu` covering all lines/opcodes/RDY/reset), and
-   `CpuPowerOnSpec` (full `ensures sem` on `Cpu::power_on`).
-2. **`crates/ppu`**: `PpuTickKeepsBoard` (`cart.new.board ≡ cart.old.board` on `Ppu::tick`),
-   `PpuTickStepHyp` / `NtscPreRenderStepHyp` (exact dot-step relation for `(241, 1)` and
-   `(261, 1)`), and `PpuNmiSemantics`.
-3. **`crates/cart`**: `CartNewNromSpec` (`Cart::new` postcondition for mapper 0) and
-   `CartClockKeepsBoard` (`cart_cpu_clock` preserves `board`).
+**Discharged or restated in `proof-nes8`:**
+- `PpuTickStepHyp` → replaced by beam-valid pointwise **`PpuTickStepValid`** over actual
+  `ppu_tick p c vid` with `PpuBeamValid p = (p.scanline < lines_for p.region) × (p.dot < 341)`
+  and `PpuBeamValid p'` preserved (`iter_ppu_cv` allows `(Cart, Video)` to vary per dot).
+  On executable calls, `Ppu::tick` already exports `ensures step` and `Ppu` carries ghosts
+  `scanline_ok` / `dot_ok`.
+- `NtscPreRenderStepHyp` → replaced by beam-valid pointwise **`NtscPreRenderStepValid`** over
+  actual `ppu_tick p c vid` and `iter_ppu_cv`.
+- `CartClockKeepsBoard` → unnecessary for NROM (`console_preserves_nrom_board_direct` proves
+  `(cart_cpu_clock c).board ≡ Board.Nrom` directly from `cart_cpu_clock`; the global form is
+  false on MMC1/MMC3 because those boards update internal counters).
+- `PpuTickKeepsBoard` → `crates/ppu/src/lib.rt` exports `ensures keeps_board` on `Ppu::tick`
+  (and `read`/`write`), which allows MMC3 internal state updates while keeping non-MMC3 boards
+  (including NROM) literally equal. `PpuTickKeepsBoardSpec` matches that exact predicate.
+
+**Wanted from other crates:**
+1. **`crates/ppu`**:
+   - Re-export proof terms from `crates/ppu/specs/` (not only `crates/ppu/proofs/Theorems.antt`,
+     which is private to `ppu`) for:
+     - `PpuTickStep` (discharging `PpuTickStepValid` for pure AnTT callers; plus beam-validity
+       preservation `PpuBeamValid p → PpuBeamValid (ppu_tick p c vid).0`).
+     - `PpuTickKeepsBoard`, `PpuReadKeepsBoard`, `PpuWriteKeepsBoard` (discharging
+       `PpuTickKeepsBoardSpec`).
+     - `PpuNmiSemantics` (currently proved in `crates/ppu/proofs/Theorems.antt:3240` but not
+       exported from `specs/`).
+   - Add and export **`NtscPreRenderStepValid`** on `ppu_tick` (exact step for NTSC `(261, 1)`
+     and `dots_to_prerender`, matching `ppu_tick_step`).
+   - Add and export **`ppu_tick` video independence**:
+     `(p : Ppu) (c : Cart) (v1 v2 : Video) → ((ppu_tick p c v1).0 ≡ (ppu_tick p c v2).0) × ((ppu_tick p c v1).1 ≡ (ppu_tick p c v2).1)`
+     so `crates/nes/specs/Facts.antt` does not have to restate `ppu_tick`'s internal branches.
+   - Add and export **`reg_write` preserves `frame` and `region`**:
+     `(p : Ppu) (reg byte : ℕ) (c : Cart) → ((reg_write p reg byte c).0.frame ≡ p.frame) × ((reg_write p reg byte c).0.region ≡ p.region)`
+     so `crates/nes/proofs/Lib.antt` does not have to restate `reg_write_oam_data`'s branches
+     (such as PAL's forced OAM refresh window).
+2. **`crates/cpu`**:
+   - `Cpu::power_on`: export `ensures sem` establishing `CpuPowerOnSpec` (currently only
+     `ensures { bit_and result.p 0x30 ≡ 0x20 }`).
+   - Total functional `Cpu::clock` contract (when available) so callers can discharge the
+     pointwise `s.2 ≡ ch.clock b.0.cpu b.2 b.3` premise of `nes_cycle_post_to_step_core` for a
+     concrete `ch : CpuHooks`. (Current `CpuClockOf` targets the exported `cpu_clock_refines`,
+     `cpu_clock_rdy_refines`, `cpu_clock_nmi_edge_refines`, `cpu_clock_rdy_write_refines`,
+     `hijack_step_ok`, `poll_clock_decision_eq`, and `rel_no_poll_clock_eq` contracts.)
+3. **`crates/cart`**:
+   - `Cart::new`: export `ensures` establishing `CartNewNromSpec` for mapper 0 (`board ≡
+     Board.Nrom`, `rom.prg ≡ prg`, non-empty PRG).

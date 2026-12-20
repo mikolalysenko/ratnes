@@ -1,0 +1,266 @@
+-- Exported proofs of PPU specification theorems, importable from other crates
+-- as `Rattle.ppu.specs.Facts` (or `Rattle.ppu.specs`).
+-- Follows the pattern of `crates/cpu/specs/CycleStep.antt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_ciram
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Palette use mirror_index, read_color
+from Rattle.ppu.specs.Registers use
+    in_render_line, refresh_age_steps, reg_inc_v_after_data, reg_read, reg_read_data,
+    reg_read_oam_data, reg_read_status, reg_refresh_latch, reg_write, reg_write_addr,
+    reg_write_data, reg_write_oam_data, reg_write_scroll
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.List use set
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ---- Local helpers ----
+
+cond-eq :
+  {A B : Type 0} (b : Bool) (x y : A) (f : A → B) (v : B) →
+  f x ≡ v → f y ≡ v → f (cond b x y) ≡ v
+cond-eq true _ _ _ _ hx _ = hx
+cond-eq false _ _ _ _ _ hy = hy
+
+-- ---- Register reads/writes preserve `frame` and `region` ----
+
+refresh-age-keeps-frame :
+  (n i mask : ℕ) (p : Ppu) → (refresh_age_steps n i mask p).frame ≡ p.frame
+refresh-age-keeps-frame zero _ _ _ = refl
+refresh-age-keeps-frame (suc n) i mask p =
+  let p1 = cond (not (eqb (bit_and (mask / 2 ^ i) 1) 0))
+    (record p { latch_age = set p.latch_age i 0 })
+    p in
+  refresh-age-keeps-frame n (i + 1) mask p1
+  ∙ cond-eq (not (eqb (bit_and (mask / 2 ^ i) 1) 0)) _ _ (λ (x : Ppu). x.frame) p.frame refl refl
+
+reg-refresh-latch-keeps-frame :
+  (p : Ppu) (val mask : ℕ) → (reg_refresh_latch p val mask).frame ≡ p.frame
+reg-refresh-latch-keeps-frame p val mask =
+  refresh-age-keeps-frame 8 0 mask
+    (record p { io_latch = bit_or (bit_and p.io_latch (255 - bit_and mask 255)) (bit_and val mask) })
+
+reg-inc-v-keeps-frame :
+  (p : Ppu) (c : Cart) → (reg_inc_v_after_data p c).0.frame ≡ p.frame
+reg-inc-v-keeps-frame p c =
+  cond-eq (in_render_line p && p.rendering_active) _ _ (λ (r : Ppu × Cart). r.0.frame) p.frame refl refl
+
+pub reg_read_keeps_frame :
+  (p : Ppu) (reg : ℕ) (c : Cart) → (reg_read p reg c).0.frame ≡ p.frame
+reg_read_keeps_frame p reg c =
+  let r = bit_and reg 7 in
+  let h_stat : (reg_read_status p).0.frame ≡ p.frame =
+    let t = region_timing p.region in
+    let sw = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
+    let at_dot1 = sw && eqb p.dot 1 in
+    let at_dot23 = sw && (eqb p.dot 2 || eqb p.dot 3) in
+    let p1 = cond at_dot1
+      (record p { suppress_vbl = true; suppress_nmi = true })
+      (cond at_dot23 (record p { suppress_nmi = true }) p) in
+    let s0 = bit_and p1.io_latch 31 in
+    let s1 = cond p1.vblank (bit_or s0 128) s0 in
+    let s2 = cond p1.sprite0_hit (bit_or s1 64) s1 in
+    let status = cond p1.sprite_overflow (bit_or s2 32) s2 in
+    let p2 = record p1 { vblank = false; w = false } in
+    reg-refresh-latch-keeps-frame p2 status 224
+    ∙ cond-eq at_dot1 _ _ (λ (x : Ppu). x.frame) p.frame refl
+        (cond-eq at_dot23 _ _ (λ (x : Ppu). x.frame) p.frame refl refl) in
+  let h_oam : (reg_read_oam_data p).0.frame ≡ p.frame =
+    reg-refresh-latch-keeps-frame p (reg_read_oam_data p).1 255 in
+  let h_data : (reg_read_data p c).0.frame ≡ p.frame =
+    let rendering = in_render_line p && p.rendering_active in
+    let addr = bit_and p.v 16383 in
+    cond-eq (ltb addr 16128 && not rendering && ltb 0 p.ppudata_read_cooldown) _ _
+      (λ (q : Ppu × Cart × ℕ). q.0.frame) p.frame
+      (reg-refresh-latch-keeps-frame p p.io_latch 255)
+      (let pair : Ppu × Cart × ℕ × ℕ = cond (leb 16128 addr)
+          (let color = read_color p.palette addr p.mask in
+           let ret = bit_or (bit_and p.io_latch 192) color in
+           cond rendering
+             (record p { ppudata_read_pending = 6 }, c, ret, 63)
+             (let val = cart_ppu_read_val c addr p.ciram in
+              let c1 = cart_ppu_addr c (bit_and addr 16383) in
+              (record p { read_buffer = val; bus_data = val }, c1, ret, 63)))
+          (let prev = p.read_buffer in
+           cond rendering
+             (record p { ppudata_read_pending = 6 }, c, prev, 255)
+             (let val = cart_ppu_read_val c addr p.ciram in
+              let c1 = cart_ppu_addr c (bit_and addr 16383) in
+              (record p { read_buffer = val; bus_data = val; ppudata_read_cooldown = 6 }, c1, prev, 255))) in
+       let inc : Ppu × Cart = cond (not rendering) (reg_inc_v_after_data pair.0 pair.1) (pair.0, pair.1) in
+       let h_pair_f : pair.0.frame ≡ p.frame =
+         cond-eq (leb 16128 addr) _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.frame) p.frame
+           (cond-eq rendering _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.frame) p.frame refl refl)
+           (cond-eq rendering _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.frame) p.frame refl refl) in
+       reg-refresh-latch-keeps-frame inc.0 pair.2 pair.3
+       ∙ cond-eq (not rendering) _ _ (λ (x : Ppu × Cart). x.0.frame) p.frame
+           (reg-inc-v-keeps-frame pair.0 pair.1 ∙ h_pair_f)
+           h_pair_f) in
+  cond-eq (eqb r 2) _ _ (λ (x : Ppu × Cart × ℕ). x.0.frame) p.frame h_stat
+    (cond-eq (eqb r 4) _ _ (λ (x : Ppu × Cart × ℕ). x.0.frame) p.frame h_oam
+      (cond-eq (eqb r 7) _ _ (λ (x : Ppu × Cart × ℕ). x.0.frame) p.frame h_data refl))
+
+pub reg_write_keeps_frame :
+  (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.frame ≡ p.frame
+reg_write_keeps_frame p reg byte c =
+  let p1 = reg_refresh_latch p byte 255 in
+  let r = bit_and reg 7 in
+  let h1 : p1.frame ≡ p.frame = reg-refresh-latch-keeps-frame p byte 255 in
+  let h_oam : (reg_write_oam_data p1 byte).frame ≡ p1.frame =
+    let t = region_timing p1.region in
+    let in_forced_refresh = t.forced_oam_refresh && leb 265 p1.scanline && leb p1.scanline 310 in
+    cond-eq ((in_render_line p1 && p1.rendering_active) || in_forced_refresh) _ _ (λ (x : Ppu). x.frame) p1.frame refl refl in
+  let h_scr : (reg_write_scroll p1 byte).frame ≡ p1.frame =
+    cond-eq p1.warming_up _ _ (λ (x : Ppu). x.frame) p1.frame refl
+      (cond-eq (not p1.w) _ _ (λ (x : Ppu). x.frame) p1.frame refl refl) in
+  let h_addr : (reg_write_addr p1 byte c).0.frame ≡ p1.frame =
+    cond-eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
+      (cond-eq (not p1.w) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
+        (cond-eq (in_render_line p1 && p1.rendering_active) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl refl)) in
+  let h_data : (reg_write_data p1 byte c).0.frame ≡ p1.frame =
+    let addr = bit_and p1.v 16383 in
+    let mid : Ppu × Cart = cond (leb 16128 addr)
+      (record p1 { palette = set p1.palette (mirror_index addr) (bit_and byte 63) }, c)
+      (record p1 { ciram = cart_ppu_write_ciram c addr byte p1.ciram },
+       cart_ppu_write_cart c addr byte) in
+    reg-inc-v-keeps-frame mid.0 mid.1
+    ∙ cond-eq (leb 16128 addr) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl refl in
+  let want = not (eqb (bit_and byte 24) 0) in
+  let ppu2 = record p1 { mask = byte } in
+  let differs = cond want (not ppu2.rendering_active) ppu2.rendering_active in
+  cond-eq (eqb r 0) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame
+    (cond-eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl refl)
+    (cond-eq (eqb r 1) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame
+      (cond-eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
+        (cond-eq (differs || ltb 0 ppu2.mask_delay) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl refl))
+      (cond-eq (eqb r 3) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame refl
+        (cond-eq (eqb r 4) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame h_oam
+          (cond-eq (eqb r 5) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame h_scr
+            (cond-eq (eqb r 6) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame h_addr
+              (cond-eq (eqb r 7) _ _ (λ (x : Ppu × Cart). x.0.frame) p1.frame h_data refl))))))
+  ∙ h1
+
+refresh-age-keeps-region :
+  (n i mask : ℕ) (p : Ppu) → (refresh_age_steps n i mask p).region ≡ p.region
+refresh-age-keeps-region zero _ _ _ = refl
+refresh-age-keeps-region (suc n) i mask p =
+  let p1 = cond (not (eqb (bit_and (mask / 2 ^ i) 1) 0))
+    (record p { latch_age = set p.latch_age i 0 })
+    p in
+  refresh-age-keeps-region n (i + 1) mask p1
+  ∙ cond-eq (not (eqb (bit_and (mask / 2 ^ i) 1) 0)) _ _ (λ (x : Ppu). x.region) p.region refl refl
+
+reg-refresh-latch-keeps-region :
+  (p : Ppu) (val mask : ℕ) → (reg_refresh_latch p val mask).region ≡ p.region
+reg-refresh-latch-keeps-region p val mask =
+  refresh-age-keeps-region 8 0 mask
+    (record p { io_latch = bit_or (bit_and p.io_latch (255 - bit_and mask 255)) (bit_and val mask) })
+
+reg-inc-v-keeps-region :
+  (p : Ppu) (c : Cart) → (reg_inc_v_after_data p c).0.region ≡ p.region
+reg-inc-v-keeps-region p c =
+  cond-eq (in_render_line p && p.rendering_active) _ _ (λ (r : Ppu × Cart). r.0.region) p.region refl refl
+
+pub reg_read_keeps_region :
+  (p : Ppu) (reg : ℕ) (c : Cart) → (reg_read p reg c).0.region ≡ p.region
+reg_read_keeps_region p reg c =
+  let r = bit_and reg 7 in
+  let h_stat : (reg_read_status p).0.region ≡ p.region =
+    let t = region_timing p.region in
+    let sw = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
+    let at_dot1 = sw && eqb p.dot 1 in
+    let at_dot23 = sw && (eqb p.dot 2 || eqb p.dot 3) in
+    let p1 = cond at_dot1
+      (record p { suppress_vbl = true; suppress_nmi = true })
+      (cond at_dot23 (record p { suppress_nmi = true }) p) in
+    let s0 = bit_and p1.io_latch 31 in
+    let s1 = cond p1.vblank (bit_or s0 128) s0 in
+    let s2 = cond p1.sprite0_hit (bit_or s1 64) s1 in
+    let status = cond p1.sprite_overflow (bit_or s2 32) s2 in
+    let p2 = record p1 { vblank = false; w = false } in
+    reg-refresh-latch-keeps-region p2 status 224
+    ∙ cond-eq at_dot1 _ _ (λ (x : Ppu). x.region) p.region refl
+        (cond-eq at_dot23 _ _ (λ (x : Ppu). x.region) p.region refl refl) in
+  let h_oam : (reg_read_oam_data p).0.region ≡ p.region =
+    reg-refresh-latch-keeps-region p (reg_read_oam_data p).1 255 in
+  let h_data : (reg_read_data p c).0.region ≡ p.region =
+    let rendering = in_render_line p && p.rendering_active in
+    let addr = bit_and p.v 16383 in
+    cond-eq (ltb addr 16128 && not rendering && ltb 0 p.ppudata_read_cooldown) _ _
+      (λ (q : Ppu × Cart × ℕ). q.0.region) p.region
+      (reg-refresh-latch-keeps-region p p.io_latch 255)
+      (let pair : Ppu × Cart × ℕ × ℕ = cond (leb 16128 addr)
+          (let color = read_color p.palette addr p.mask in
+           let ret = bit_or (bit_and p.io_latch 192) color in
+           cond rendering
+             (record p { ppudata_read_pending = 6 }, c, ret, 63)
+             (let val = cart_ppu_read_val c addr p.ciram in
+              let c1 = cart_ppu_addr c (bit_and addr 16383) in
+              (record p { read_buffer = val; bus_data = val }, c1, ret, 63)))
+          (let prev = p.read_buffer in
+           cond rendering
+             (record p { ppudata_read_pending = 6 }, c, prev, 255)
+             (let val = cart_ppu_read_val c addr p.ciram in
+              let c1 = cart_ppu_addr c (bit_and addr 16383) in
+              (record p { read_buffer = val; bus_data = val; ppudata_read_cooldown = 6 }, c1, prev, 255))) in
+       let inc : Ppu × Cart = cond (not rendering) (reg_inc_v_after_data pair.0 pair.1) (pair.0, pair.1) in
+       let h_pair_r : pair.0.region ≡ p.region =
+         cond-eq (leb 16128 addr) _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.region) p.region
+           (cond-eq rendering _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.region) p.region refl refl)
+           (cond-eq rendering _ _ (λ (q : Ppu × Cart × ℕ × ℕ). q.0.region) p.region refl refl) in
+       reg-refresh-latch-keeps-region inc.0 pair.2 pair.3
+       ∙ cond-eq (not rendering) _ _ (λ (x : Ppu × Cart). x.0.region) p.region
+           (reg-inc-v-keeps-region pair.0 pair.1 ∙ h_pair_r)
+           h_pair_r) in
+  cond-eq (eqb r 2) _ _ (λ (x : Ppu × Cart × ℕ). x.0.region) p.region h_stat
+    (cond-eq (eqb r 4) _ _ (λ (x : Ppu × Cart × ℕ). x.0.region) p.region h_oam
+      (cond-eq (eqb r 7) _ _ (λ (x : Ppu × Cart × ℕ). x.0.region) p.region h_data refl))
+
+pub reg_write_keeps_region :
+  (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.region ≡ p.region
+reg_write_keeps_region p reg byte c =
+  let p1 = reg_refresh_latch p byte 255 in
+  let r = bit_and reg 7 in
+  let h1 : p1.region ≡ p.region = reg-refresh-latch-keeps-region p byte 255 in
+  let h_oam : (reg_write_oam_data p1 byte).region ≡ p1.region =
+    let t = region_timing p1.region in
+    let in_forced_refresh = t.forced_oam_refresh && leb 265 p1.scanline && leb p1.scanline 310 in
+    cond-eq ((in_render_line p1 && p1.rendering_active) || in_forced_refresh) _ _ (λ (x : Ppu). x.region) p1.region refl refl in
+  let h_scr : (reg_write_scroll p1 byte).region ≡ p1.region =
+    cond-eq p1.warming_up _ _ (λ (x : Ppu). x.region) p1.region refl
+      (cond-eq (not p1.w) _ _ (λ (x : Ppu). x.region) p1.region refl refl) in
+  let h_addr : (reg_write_addr p1 byte c).0.region ≡ p1.region =
+    cond-eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.region) p1.region refl
+      (cond-eq (not p1.w) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region refl
+        (cond-eq (in_render_line p1 && p1.rendering_active) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region refl refl)) in
+  let h_data : (reg_write_data p1 byte c).0.region ≡ p1.region =
+    let addr = bit_and p1.v 16383 in
+    let mid : Ppu × Cart = cond (leb 16128 addr)
+      (record p1 { palette = set p1.palette (mirror_index addr) (bit_and byte 63) }, c)
+      (record p1 { ciram = cart_ppu_write_ciram c addr byte p1.ciram },
+       cart_ppu_write_cart c addr byte) in
+    reg-inc-v-keeps-region mid.0 mid.1
+    ∙ cond-eq (leb 16128 addr) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region refl refl in
+  let want = not (eqb (bit_and byte 24) 0) in
+  let ppu2 = record p1 { mask = byte } in
+  let differs = cond want (not ppu2.rendering_active) ppu2.rendering_active in
+  cond-eq (eqb r 0) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region
+    (cond-eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.region) p1.region refl refl)
+    (cond-eq (eqb r 1) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region
+      (cond-eq p1.warming_up _ _ (λ (x : Ppu × Cart). x.0.region) p1.region refl
+        (cond-eq (differs || ltb 0 ppu2.mask_delay) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region refl refl))
+      (cond-eq (eqb r 3) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region refl
+        (cond-eq (eqb r 4) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region h_oam
+          (cond-eq (eqb r 5) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region h_scr
+            (cond-eq (eqb r 6) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region h_addr
+              (cond-eq (eqb r 7) _ _ (λ (x : Ppu × Cart). x.0.region) p1.region h_data refl))))))
+  ∙ h1
+
+pub reg_write_keeps_frame_and_region :
+  (p : Ppu) (reg byte : ℕ) (c : Cart) →
+  ((reg_write p reg byte c).0.frame ≡ p.frame)
+    × ((reg_write p reg byte c).0.region ≡ p.region)
+reg_write_keeps_frame_and_region p reg byte c =
+  (reg_write_keeps_frame p reg byte c, reg_write_keeps_region p reg byte c)
