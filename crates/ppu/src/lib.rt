@@ -136,8 +136,9 @@ pub struct Ppu {
     /// Undefined on hardware and often set; default `false`.
     /// https://www.nesdev.org/wiki/PPU_power_up_state
     pub power_on_sprite_overflow: bool,
-    /// Whether $2000/$2001/$2005/$2006 ignore writes until the end of the
-    /// first frame after power-on or reset (2C02G behaviour).
+    /// Whether $2000/$2001/$2005/$2006 ignore writes until pre-render dot 1 of
+    /// the first frame after power-on or reset (2C02G/2C07/UA6538 behaviour).
+    /// https://www.nesdev.org/wiki/PPU_power_up_state
     pub warmup_enabled: bool,
     /// Whether rendering starting on pre-render dot 0 with `oam_addr >= 8`
     /// copies the 8-byte row at `oam_addr & 0xF8` into `oam[0..8]`.
@@ -293,6 +294,29 @@ impl Ppu {
             warming_up: warmup_enabled,
             bg: background::BgState::new(),
             spr: sprites::SpriteState::new(),
+        }
+    }
+
+    /// Sets the power-on palette RAM preset and applies it to the live palette.
+    /// Call immediately after `power_on` so the default `Ppu::power_on` state
+    /// stays bit-identical.
+    /// https://www.nesdev.org/wiki/PPU_power_up_state
+    pub fn set_power_on_palette(&mut self, preset: palette::PowerOnPalette) {
+        let bytes = palette::power_on_palette_bytes(preset);
+        self.power_on_palette = bytes;
+        self.palette = bytes;
+    }
+
+    /// Sets the power-on palette RAM preset by numeric id (`0` = `Zero`,
+    /// `1` = `BlarggNes`). Returns `false` if `id` is unknown.
+    /// https://www.nesdev.org/wiki/PPU_power_up_state
+    pub fn set_power_on_palette_by_id(&mut self, id: u8) -> bool {
+        match palette::power_on_palette_from_id(id) {
+            Some(preset) => {
+                self.set_power_on_palette(preset);
+                true
+            }
+            None => false,
         }
     }
 
@@ -466,6 +490,11 @@ impl Ppu {
                 self.v_copy_delay = 0;
             }
             if self.ppudata_read_pending > 0 {
+                // UNPINNED: neither https://www.nesdev.org/wiki/PPU_registers#PPUDATA nor
+                // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes pins the
+                // exact dot-level behaviour when rendering disables mid-`$2007`-read.
+                // Flushing the pending read here preserves `out_pipe` and
+                // `ppudata_read_cooldown` (nothing in NESdev supports clearing either).
                 let addr = self.v & 0x3FFF;
                 let val = cart.ppu_read(addr, &self.ciram);
                 self.read_buffer = val;
@@ -697,6 +726,16 @@ impl Ppu {
             self.sprite_overflow_pending = false;
             self.suppress_vbl = false;
             self.suppress_nmi = false;
+            // UNPINNED: no hardware test ROM in `/roms` pins the exact dot where
+            // the power-on/reset write lockout ends (only synthetic tests in
+            // `tests/test_warmup.py` pin this edge).
+            // Per https://www.nesdev.org/wiki/PPU_power_up_state,
+            // https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS, and Visual 2C02
+            // (`after_reset_reg` / `_res2` cleared by `vbl_clear_flags` = `++vpos_eq_261_3`),
+            // the internal reset signal clears on the exact same signal that clears
+            // VBlank, sprite 0 hit, and sprite overflow: pre-render dot 1
+            // (scanline 261 dot 1 on 2C02; scanline 311 dot 1 on 2C07 and UA6538).
+            self.warming_up = false;
             if self.rendering_enabled() && self.oam_corrupt_pending {
                 sprites::apply_oam_corruption(self);
             }

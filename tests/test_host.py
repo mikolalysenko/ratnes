@@ -15,6 +15,7 @@ import zlib
 from harness import ines, need, ratnes
 import host_screen
 import screen_pictures
+import audio_checks
 
 
 # Matches 2C02G_wiki.pal entry $12 (0x4B30FF) from src/png.rt.
@@ -1370,6 +1371,32 @@ class HostTests(unittest.TestCase):
         self.assertTrue(
             host_screen.classify_screen(0, nt_bad.encode(), rel="other/nestest.nes").startswith("fail ")
         )
+        # holy-mapperel 6-bit ASCII screen output.
+        hm_ok = (
+            b"  000 ....                      \n"
+            b"  32. ... ...                   \n"
+            b"  8. ... ... ..                 \n"
+            b"  ........ .... ......: 0000    \n"
+        )
+        self.assertEqual(host_screen.classify_holy_mapperel(0, hm_ok), "pass")
+        hm_hex_fail = (
+            b"  001 . ... (...)               \n"
+            b"  8. ... ... .. + .......       \n"
+            b"  ........ .... ......: 400.    \n"
+        )
+        self.assertEqual(
+            host_screen.classify_holy_mapperel(0, hm_hex_fail),
+            "fail code=400. hdr=001 . ... (...)",
+        )
+        hm_prob = (
+            b"  004 . ... (...)               \n"
+            b"  8. ... ... .......            \n"
+            b"  ........ .... ......: 0000    \n"
+        )
+        self.assertEqual(
+            host_screen.classify_holy_mapperel(0, hm_prob),
+            "fail code=0000 problems=8. ... ... ....... hdr=004 . ... (...)",
+        )
 
 
 class OnscreenMatrix(unittest.TestCase):
@@ -1482,11 +1509,254 @@ class PictureMatrix(unittest.TestCase):
                 got[fr] = mid_xs[0]
             self.assertEqual(got, {120: 83, 121: 81, 122: 83, 123: 81})
 
+    def test_power_on_palette_presets(self):
+        # Reads all 32 bytes of $3F00-$3F1F via $2007 into $0000-$001F after warm-up.
+        code = bytearray()
+        code.extend((0x78, 0xD8))        # SEI; CLD
+        code.extend((0x2C, 0x02, 0x20))  # BIT $2002
+        wait_vbl(code)
+        wait_vbl(code)
+        code.extend((0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20))  # $2000=$2001=0
+        set_ppu_addr(code, 0x3F00)
+        code.extend((0xA2, 0x00))        # LDX #$00
+        loop = 0x8000 + len(code)
+        code.extend((0xAD, 0x07, 0x20))  # LDA $2007
+        code.extend((0x95, 0x00))        # STA $00,X
+        code.append(0xE8)                # INX
+        code.extend((0xE0, 0x20))        # CPX #$20
+        rel = loop - (0x8000 + len(code) + 2)
+        code.extend((0xD0, rel & 0xFF))  # BNE loop
+        spin(code)
+        rom_bytes = make_rom(code)
+
+        # Table from blargg_ppu_tests_2005.09.15b/source/power_up_palette.asm.
+        blargg_table = [
+            0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D,
+            0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+            0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14,
+            0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+        ]
+        peek_arg = ",".join(f"{i:04X}" for i in range(32))
+
+        with tempfile.TemporaryDirectory() as td:
+            rom_path = os.path.join(td, "pal_read.nes")
+            with open(rom_path, "wb") as out:
+                out.write(rom_bytes)
+
+            def read_palette(*extra):
+                res = ratnes("run", rom_path, "--frames", 5, "--peek", peek_arg, *extra)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                vals = []
+                for line in res.stdout.decode().splitlines():
+                    if line.startswith("peek "):
+                        vals.append(int(line.split("=")[1], 16))
+                self.assertEqual(len(vals), 32)
+                return vals
+
+            self.assertEqual(read_palette(), [0] * 32)
+            self.assertEqual(read_palette("--power-on-palette", "zero"), [0] * 32)
+            self.assertEqual(read_palette("--power-on-palette", "blargg-nes"), blargg_table)
+
+            # Verify the preset survives a reset and a power cycle inside a movie.
+            mov_path = os.path.join(td, "reset_power.rnm")
+            mov_frames = [
+                "f . ........ -",
+                "f r ........ -",
+                "f . ........ -",
+                "f p ........ -",
+                "f . ........ -",
+                "f . ........ -",
+                "f . ........ -",
+                "f . ........ -",
+            ]
+            with open(mov_path, "wb") as out:
+                out.write(make_rnm(rom_bytes, mov_frames))
+            res_mov = ratnes(
+                "run", rom_path, "--movie", mov_path, "--force",
+                "--power-on-palette", "blargg-nes", "--peek", peek_arg,
+            )
+            self.assertEqual(res_mov.returncode, 0, res_mov.stderr)
+            vals_mov = [
+                int(line.split("=")[1], 16)
+                for line in res_mov.stdout.decode().splitlines()
+                if line.startswith("peek ")
+            ]
+            self.assertEqual(vals_mov, blargg_table)
+
+            bad = ratnes("run", rom_path, "--frames", 1, "--power-on-palette", "bogus")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"unknown --power-on-palette", bad.stderr)
+
+    def test_power_on_palette_movie_pipe_search(self):
+        import subprocess
+        from harness import RATNES
+
+        # Reads all 32 bytes of $3F00-$3F1F via $2007 into $0000-$001F after warm-up.
+        code = bytearray()
+        code.extend((0x78, 0xD8))        # SEI; CLD
+        code.extend((0x2C, 0x02, 0x20))  # BIT $2002
+        wait_vbl(code)
+        wait_vbl(code)
+        code.extend((0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20))
+        set_ppu_addr(code, 0x3F00)
+        code.extend((0xA2, 0x00))
+        loop = 0x8000 + len(code)
+        code.extend((0xAD, 0x07, 0x20))
+        code.extend((0x95, 0x00))
+        code.append(0xE8)
+        code.extend((0xE0, 0x20))
+        rel = loop - (0x8000 + len(code) + 2)
+        code.extend((0xD0, rel & 0xFF))
+        spin(code)
+        rom_bytes = make_rom(code)
+
+        blargg_table = [
+            0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D,
+            0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+            0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14,
+            0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+        ]
+        blargg_hex = "".join(f"{b:02X}" for b in blargg_table)
+        zero_hex = "00" * 32
+        peek_arg = ",".join(f"{i:04X}" for i in range(32))
+
+        def read_peeks(stdout):
+            return [
+                int(line.split("=")[1], 16)
+                for line in stdout.decode().splitlines()
+                if line.startswith("peek ")
+            ]
+
+        def pipe_peeks(stdout):
+            lines = [
+                line.decode() for line in stdout.splitlines()
+                if line.startswith(b"ok peek ")
+            ]
+            return [line.split()[-1] for line in lines]
+
+        with tempfile.TemporaryDirectory() as td:
+            rom_path = os.path.join(td, "pal_read.nes")
+            with open(rom_path, "wb") as out:
+                out.write(rom_bytes)
+
+            # 1. `.rnm` record, info, replay without flag, CLI override, default omits key.
+            rec_blargg = os.path.join(td, "rec_blargg.rnm")
+            rec_zero = os.path.join(td, "rec_zero.rnm")
+            r = ratnes("run", rom_path, "--frames", 5, "--power-on-palette", "blargg-nes", "--record", rec_blargg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(rec_blargg, "r", encoding="utf-8") as src:
+                self.assertIn("power-on.palette blargg-nes\n", src.read())
+            info = parse_kv(ratnes("movie", "info", rec_blargg).stdout)
+            self.assertEqual(info["power-on.palette"], "blargg-nes")
+
+            r_zero = ratnes("run", rom_path, "--frames", 5, "--record", rec_zero)
+            self.assertEqual(r_zero.returncode, 0, r_zero.stderr)
+            with open(rec_zero, "r", encoding="utf-8") as src:
+                self.assertNotIn("power-on.palette", src.read())
+            self.assertEqual(parse_kv(ratnes("movie", "info", rec_zero).stdout)["power-on.palette"], "zero")
+
+            replay = ratnes("run", rom_path, "--movie", rec_blargg, "--peek", peek_arg)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertEqual(read_peeks(replay.stdout), blargg_table)
+
+            override = ratnes("run", rom_path, "--movie", rec_blargg, "--power-on-palette", "zero", "--peek", peek_arg)
+            self.assertEqual(override.returncode, 0, override.stderr)
+            self.assertEqual(read_peeks(override.stdout), [0] * 32)
+
+            bad_val = os.path.join(td, "bad_val.rnm")
+            with open(bad_val, "wb") as out:
+                out.write(make_rnm(rom_bytes, ["f . ........ -"], extra_headers=["power-on.palette bogus"]))
+            self.assertNotEqual(ratnes("movie", "info", bad_val).returncode, 0)
+
+            dup_key = os.path.join(td, "dup_key.rnm")
+            with open(dup_key, "wb") as out:
+                out.write(make_rnm(rom_bytes, ["f . ........ -"], extra_headers=[
+                    "power-on.palette blargg-nes", "power-on.palette zero",
+                ]))
+            self.assertNotEqual(ratnes("movie", "info", dup_key).returncode, 0)
+
+            # 2. `ratnes pipe`: CLI preset, power cycle persistence, --record, movie replay, override, unknown.
+            pipe_pwr = os.path.join(td, "pipe_pwr.rnm")
+            with open(pipe_pwr, "wb") as out:
+                out.write(make_rnm(rom_bytes, [
+                    "f . ........ -", "f . ........ -", "f . ........ -", "f . ........ -",
+                    "f p ........ -",
+                    "f . ........ -", "f . ........ -", "f . ........ -", "f . ........ -",
+                ]))
+            pipe_rec = os.path.join(td, "pipe_rec.rnm")
+            pipe_in = b"step_movie\n" * 4 + b"peek 0000 32\n" + b"step_movie\n" * 5 + b"peek 0000 32\nquit\n"
+            p = subprocess.run(
+                [RATNES, "pipe", rom_path, "--power-on-palette", "blargg-nes", "--movie", pipe_pwr, "--record", pipe_rec],
+                input=pipe_in,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(pipe_peeks(p.stdout), [blargg_hex, blargg_hex])
+            self.assertEqual(parse_kv(ratnes("movie", "info", pipe_rec).stdout)["power-on.palette"], "blargg-nes")
+
+            p_mov = subprocess.run(
+                [RATNES, "pipe", rom_path, "--movie", pipe_rec],
+                input=b"step_movie\n" * 4 + b"peek 0000 32\nquit\n",
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(p_mov.returncode, 0, p_mov.stderr)
+            self.assertEqual(pipe_peeks(p_mov.stdout), [blargg_hex])
+
+            p_ovr = subprocess.run(
+                [RATNES, "pipe", rom_path, "--movie", pipe_rec, "--power-on-palette", "zero"],
+                input=b"step_movie\n" * 4 + b"peek 0000 32\nquit\n",
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(p_ovr.returncode, 0, p_ovr.stderr)
+            self.assertEqual(pipe_peeks(p_ovr.stdout), [zero_hex])
+
+            bad_pipe = ratnes("pipe", rom_path, "--power-on-palette", "bogus")
+            self.assertNotEqual(bad_pipe.returncode, 0)
+            self.assertIn(b"unknown --power-on-palette", bad_pipe.stderr)
+
+            # 3. `ratnes search`: CLI preset + --write-movie, start-movie carries key, override, unknown.
+            search_out = os.path.join(td, "search_out.rnm")
+            s_cli = ratnes(
+                "search", rom_path, "--start-movie", rec_zero, "--start-frames", 5,
+                "--power-on-palette", "blargg-nes", "--buttons", "-", "--max-depth", 0,
+                "--goal", "eq:0000:09", "--write-movie", search_out,
+            )
+            self.assertEqual(s_cli.returncode, 0, s_cli.stderr + s_cli.stdout)
+            self.assertIn(b"found depth 0 moves\n", s_cli.stdout)
+            self.assertEqual(parse_kv(ratnes("movie", "info", search_out).stdout)["power-on.palette"], "blargg-nes")
+
+            s_mov = ratnes(
+                "search", rom_path, "--start-movie", search_out, "--start-frames", 5,
+                "--buttons", "-", "--max-depth", 0, "--goal", "eq:0000:09",
+            )
+            self.assertEqual(s_mov.returncode, 0, s_mov.stderr + s_mov.stdout)
+            self.assertIn(b"found depth 0 moves\n", s_mov.stdout)
+
+            s_ovr = ratnes(
+                "search", rom_path, "--start-movie", search_out, "--start-frames", 5,
+                "--power-on-palette", "zero", "--buttons", "-", "--max-depth", 0,
+                "--goal", "eq:0000:09",
+            )
+            self.assertEqual(s_ovr.returncode, 1, s_ovr.stderr + s_ovr.stdout)
+            self.assertIn(b"none within depth 0", s_ovr.stdout)
+
+            bad_search = ratnes(
+                "search", rom_path, "--start-movie", rec_zero, "--start-frames", 5,
+                "--power-on-palette", "bogus", "--buttons", "-", "--max-depth", 0,
+                "--goal", "eq:0000:00",
+            )
+            self.assertNotEqual(bad_search.returncode, 0)
+            self.assertIn(b"unknown --power-on-palette", bad_search.stderr)
+
 
 class ScreenList(unittest.TestCase):
     def test_screen_file_accounts_for_every_unjudged_rom(self):
         onscreen = {rel for rel, _ in host_screen.load_expected()}
         pictures = {rel for rel, _, _ in screen_pictures.load_expected()}
+        audio = {rel for rel, _, _ in audio_checks.load_expected()}
         screen_path = host_screen.SCREEN_LIST_PATH
         with open(screen_path, encoding="utf-8") as source:
             lines = [raw.rstrip("\n") for raw in source if raw.strip()]
@@ -1497,15 +1767,110 @@ class ScreenList(unittest.TestCase):
             with self.subTest(rom=rel):
                 self.assertNotIn(rel, seen, f"{rel}: duplicate entry in screen.txt")
                 seen.add(rel)
-                if rel in onscreen or rel in pictures:
-                    self.assertFalse(sep, f"{rel}: judged in onscreen.txt or pictures.txt, so it needs no reason here")
+                if rel in onscreen or rel in pictures or rel in audio:
+                    self.assertFalse(sep, f"{rel}: judged in onscreen.txt, pictures.txt, or audio.txt, so it needs no reason here")
                 else:
                     self.assertTrue(
                         sep and comment.startswith("# ") and len(comment) > 2,
                         f"{rel}: unjudged ROM in screen.txt must have a '\\t# reason' comment",
                     )
-        for rel in sorted(onscreen | pictures):
-            self.assertIn(rel, seen, f"{rel}: judged from its screen, so screen.txt must list it")
+        for rel in sorted(onscreen | pictures | audio):
+            self.assertIn(rel, seen, f"{rel}: judged from its screen or audio, so screen.txt must list it")
+
+
+HOLY_MAPPEREL_EXPECTED = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "expected", "holy_mapperel.txt"
+)
+FAMICOM_TESTS_EXPECTED = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "expected", "famicom_tests.txt"
+)
+
+
+class HolyMapperelMatrix(unittest.TestCase):
+    def test_holy_mapperel_file_is_sorted_and_well_formed(self):
+        entries = host_screen.load_expected(HOLY_MAPPEREL_EXPECTED)
+        self.assertEqual(len(entries), 40)
+        rels = [rel for rel, _ in entries]
+        self.assertEqual(rels, sorted(rels), "tests/expected/holy_mapperel.txt must be sorted")
+        for rel, outcome in entries:
+            with self.subTest(rom=rel):
+                self.assertTrue(
+                    outcome in ("pass", "unsupported", "crash") or outcome.startswith("fail "),
+                    f"{rel}: unexpected outcome {outcome!r}",
+                )
+
+    def test_holy_mapperel_outcomes_match_expected(self):
+        entries = host_screen.load_expected(HOLY_MAPPEREL_EXPECTED)
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        if only:
+            entries = [e for e in entries if any(("holy-mapperel/" + e[0]).startswith(p) for p in only)]
+        jobs = [(rel, need(self, "holy-mapperel", *rel.split("/")), want) for rel, want in entries]
+
+        def run_one(job):
+            rel, path, want = job
+            if want == "unsupported":
+                done = ratnes("run", path, "--blargg", "--cycles", 10000)
+                text = done.stdout.decode("utf-8", errors="replace")
+                got = "unsupported" if done.returncode == 3 and "status: unsupported" in text else f"error rc={done.returncode} out={text!r}"
+                return rel, want, got
+            done = ratnes("run", path, "--frames", 1200, "--screen")
+            got = host_screen.classify_holy_mapperel(done.returncode, done.stdout, done.stderr)
+            return rel, want, got
+
+        workers = min(2, os.cpu_count() or 1)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(run_one, jobs))
+
+        for rel, want, got in results:
+            with self.subTest(rom=rel):
+                self.assertEqual(got, want, f"holy-mapperel/{rel}: expected {want!r}, got {got!r}")
+
+
+class FamicomTestsMatrix(unittest.TestCase):
+    def test_famicom_tests_file_is_sorted_and_well_formed(self):
+        entries = host_screen.load_expected(FAMICOM_TESTS_EXPECTED)
+        self.assertTrue(entries)
+        rels = [rel for rel, _ in entries]
+        self.assertEqual(rels, sorted(rels), "tests/expected/famicom_tests.txt must be sorted")
+
+    def test_saxtest_outcomes_match_expected(self):
+        # HeeminTV/Famicom-Tests/saxtest/saxtest.asm: custom tile font, so judge via PNG.
+        # Writes `write_OK` (2 glyphs at cols 19-20, x=152..167) or `write_FAILED`
+        # (6 glyphs at cols 19-24, x=152..199) at rows 13, 15, 17, 19.
+        entries = dict(host_screen.load_expected(FAMICOM_TESTS_EXPECTED))
+        rel = "saxtest/saxtest.nes"
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        if only and not any(("Famicom-Tests/" + rel).startswith(p) for p in only):
+            self.skipTest("excluded by RATNES_BLARGG_ONLY")
+        want = entries[rel]
+        path = need(self, "Famicom-Tests", *rel.split("/"))
+        with tempfile.TemporaryDirectory() as td:
+            png_path = os.path.join(td, "sax.png")
+            done = ratnes("run", path, "--frames", 30, "--png", png_path)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            with open(png_path, "rb") as source:
+                _w, _h, rows = screen_pictures.decode_png(source.read())
+        tests = (
+            ("SAX (zp,X)", 13),
+            ("SAX zp", 15),
+            ("SAX abs", 17),
+            ("SAX zp,Y", 19),
+        )
+        failed = []
+        for label, row in tests:
+            y0, y1 = row * 8, row * 8 + 8
+            has_verdict = any(
+                rows[y][x] != screen_pictures.BLACK for y in range(y0, y1) for x in range(152, 168)
+            )
+            has_tail = any(
+                rows[y][x] != screen_pictures.BLACK for y in range(y0, y1) for x in range(168, 200)
+            )
+            if not has_verdict:
+                failed.append(f"{label}:blank")
+            elif has_tail:
+                failed.append(f"{label}:FAILED")
+        got = "pass" if not failed else "fail " + ", ".join(failed)
+        self.assertEqual(got, want, f"Famicom-Tests/{rel}: expected {want!r}, got {got!r}")
 
 
 if __name__ == "__main__":

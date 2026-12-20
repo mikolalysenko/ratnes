@@ -14,9 +14,9 @@ were needed.
 | File | Contents | NESdev sources |
 |---|---|---|
 | `crates/cart/specs/Addressing.antt` | `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index` | Mirroring, CPU memory map, PPU memory map |
-| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), AxROM (7), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69, without 5B sound), Camerica (71) | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
+| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), AxROM (7), MMC2/MMC4 (9, 10), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69, without 5B sound), Camerica (71) | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
 | `crates/cart/specs/Ines.antt` | `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines_header`, `parse_nes2_header`, `parse_rom`, `declared_sizes` | iNES, NES 2.0 |
-| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_cpu_read`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
+| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_ppu_read_state`, `cart_cpu_read`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
 | `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` and `crates/cart/specs/Facts.antt` | NROM, Mirroring, iNES, NES 2.0 |
 | `crates/cart/specs/Facts.antt` | Exported proofs of `Cart::new` and iNES/NES 2.0 header size theorems (importable by other crates as `Rattle.cart.specs.Facts`) | NROM, iNES, NES 2.0 |
 | `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions (including `Facts`) | — |
@@ -29,15 +29,15 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 
 - `crates/cart/src/board.rt`: `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`,
   `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`
-- `crates/cart/src/board/*.rt`: all 14 boards (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
-  `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`, `fme7`;
-  see [docs/boards.md](boards.md))
+- `crates/cart/src/board/*.rt`: all 15 board modules (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
+  `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`, `fme7`,
+  `mmc24`; see [docs/boards.md](boards.md))
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `sat_add_usize`, `initial_chr_ram_len`,
   `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, cpu_read, cpu_write, ppu_read, ppu_write,
   ppu_addr, cpu_clock, irq, arrangement}`
-- `crates/cart/src/state.rt`: canonical savestate codec for all 14 board variants (tags 0..=13)
+- `crates/cart/src/state.rt`: canonical savestate codec for all 15 board variants (tags 0..=14)
 
 ### Hardware notes and differences from literal code
 
@@ -540,3 +540,71 @@ Temporarily appending `scratch_cart_new_nrom_exists` and `scratch_cart_new_nrom_
 
 The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-identical to
 `main`.
+
+## Review findings (`issue #23`, lane `cart23`)
+
+### Implemented in `crates/cart`
+
+- **Item 9 — MMC1 consecutive-cycle write filter** (`board/mmc1.rt`, `specs/Boards.antt`):
+  `Mmc1::cpu_write_with_chr` now arms `write_cooldown = 2` on every write entering the
+  cartridge (`$4020-$FFFF`, including PRG RAM even when disabled), not only `$8000-$FFFF`.
+  Bit 7 reset still takes effect on consecutive writes.
+  (`UNPINNED`: writes to `$0000-$401F` do not reach `Cart::cpu_write` because
+  `crates/nes/src/lib.rt` only forwards `addr >= 0x4020`.)
+- **Item 2 (submapper 2) — MMC3 hard-wired mirroring** (`lib.rt`, `specs/Cart.antt`):
+  NES 2.0 mapper 4 submapper 2 (`TEROM`/`TFROM`) ignores `$A000` mirroring changes and keeps
+  the header's mirroring. Submappers 0 (`SharpB`), 1 (`Mmc6`), and 4 (`Alt`) were already
+  wired at `c2001f5` and passing `mmc3_irq_tests/5.MMC3_rev_A.nes`,
+  `mmc3_test_2/rom_singles/6-MMC3_alt.nes`, and `mmc3_test/6-MMC6.nes`.
+- **Item 1 — MMC1 `SOROM`/`SUROM`/`SXROM`/`SZROM`** (`board/mmc1.rt`, `lib.rt`,
+  `specs/Boards.antt`, `specs/Cart.antt`):
+  `cpu_read_with_chr` and `cpu_write_with_chr` wire `chr_bank0` bit 4 to PRG-ROM A18 when
+  PRG ROM > 256 KiB (`SUROM`/`SXROM`), bit 3 to PRG-RAM A13 for 16 KiB PRG RAM with
+  CHR <= 8 KiB (`SOROM`), bit 4 to PRG-RAM A13 for 16 KiB PRG RAM with CHR > 8 KiB
+  (`SZROM`), and bits 2–3 to PRG-RAM A13/A14 for 32 KiB PRG RAM (`SXROM`).
+  Existing `Mmc1::cpu_read` and `Mmc1::cpu_write` signatures are preserved (defaulting
+  `large_chr = false`).
+  (`UNPINNED`: PPU-driven switching between `chr_bank0` and `chr_bank1` in 4 KiB CHR mode,
+  and separate volatile vs battery-backed 8 KiB chip tracking on `SOROM`/`SZROM`.)
+- **Item 10a — NES 2.0 image-size fallback** (`ines.rt`, `specs/Ines.antt`,
+  `specs/Theorems.antt`, `specs/Facts.antt`):
+  `parse_rom` and `declared_sizes` check `nes2_fits` and fall back to `parse_ines_header`
+  when a header with `byte 7 & 0x0C == 0x08` declares a trainer+PRG+CHR size exceeding
+  `image.len()`. `ParseRomInesSizes`, `ParseRomNes2Sizes`, and `CartNewInesPrgRamGe8192`
+  now discriminate on `rom.header.nes2` instead of `byte 7 & 0x0C == 0x08`.
+
+### Skipped / blocked outside `crates/cart`
+
+- **Item 3 (iNES 1.0 default 8 KiB PRG RAM):** Skipped per lane rules; changes what NROM
+  sees at `$6000-$7FFF` and requires the lower-bound owner (`CartNewInesPrgRamGe8192` and
+  `crates/nes` / `crates/lift` assumptions). Would need per-mapper iNES 1.0 PRG RAM defaults
+  in `parse_ines` (or board-side gating), updating `tests/test_cart.py`
+  (`test_ines_default_prg_ram_present_and_zero_init`,
+  `test_info_ines_defaults_and_field_order`,
+  `test_ines_diskdude_heuristic_ignores_bytes_7_to_15`,
+  `test_ines_archaic_flag7_bit2_ignores_bytes_7_to_15`), and updating
+  `ParseInesSizes` / `ParseRomInesSizes` / `CartNewInesPrgRamGe8192`.
+- **Item 2 (submappers 3 `MC-ACC` and 5 `T9552`):** Require extending `Mmc3Revision` and
+  adding prescaler/scrambling fields to `Mmc3`, which requires updating
+  `crates/exact/src/compare.rt` and `src/run.rt` (outside lane scope).
+- **Item 4 (NES 2.0 RAM shift 15):** Conflicts with `test_refusals` in `tests/test_cart.py`,
+  which explicitly asserts shift count 15 is rejected with `"shift count 15"`.
+- **Item 5 (NES 2.0 region value 2, multiple-region):** Requires extending `Region` (or
+  adding a `Header` field), which affects `crates/exact/src/compare.rt`, `crates/nes`,
+  `crates/ppu`, `crates/movie`, `crates/lift`, and `src/`.
+- **Item 6 (MMC3 `$C001` reload glitch and `OR $80/$F0/$FF`):** `mmc3_test/4-scanline_timing.nes`
+  and `mmc3_test_2/rom_singles/4-scanline_timing.nes` already pass at `c2001f5`; sub-cycle
+  M2 falling-edge phase remains `UNPINNED` because `cart.cpu_clock()` runs once per CPU
+  cycle in `crates/nes/src/lib.rt`. Modeling the reload lockout requires a new `bool` field
+  on `Mmc3` (and NEC vs Sharp requires extending `Mmc3Revision`), both requiring updates to
+  `crates/exact/src/compare.rt` and `src/run.rt`.
+- **Item 7 (PPU open bus when no CHR):** Requires changing `Cart::ppu_read` from `u8` to
+  `Option<u8>`, updating `crates/ppu` (outside lane scope), and conflicts with
+  `test_nrom_16k_mirroring_ram_chr_and_zero_chr`.
+- **Item 8 (`flags6` bit 3 mapper-specific):** Conflicts with existing tests
+  `test_four_screen_vram_zero_init_mirror_and_override`, `test_nrom_32k_and_four_screen`,
+  and `test_info_nes2_all_fields` in `tests/test_cart.py`.
+- **Items 10b, 10c, 10d:** `10b` (`prg_len == 0`) conflicts with `test_refusals` (`no_prg`)
+  and `0 < length rom.prg` theorems; `10c` (iNES 0.7) conflicts with
+  `test_ines_archaic_flag7_bit2_ignores_bytes_7_to_15`; `10d` (battery vs NVRAM validation)
+  has valid NES 2.0 exceptions (mapper-internal battery-backed RAM / self-flashable PRG ROM).
