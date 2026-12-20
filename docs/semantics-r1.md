@@ -1905,3 +1905,64 @@ cover each selected bit on the actual successor, and the next-step
 proof covers every allowed event. A terminal state must have price
 zero. These obligations also apply when a control variable or a
 timer has been omitted from the price formula.
+
+### Progress relative to a moving reference
+
+[R1Scroll](../crates/lift/proofs/R1Scroll.antt) measures progress
+on a scale of 80 units per step. Write `n` for position in
+sixteenths of a pixel, `x` for its integer part in pixels and `s`
+for a moving reference in whole pixels. The ordinary progress is
+
+    2 n + 48 max(0, x - s).
+
+This permits a step of up to 40 sixteenths when the excess over
+the reference cannot increase. A step of at most one pixel can
+instead leave the reference stationary or advance it.
+
+During a temporary loss of tracking use
+
+    2 n + max(0, 3 n + 5 r - 48 s).
+
+For a displacement cap `d <= 40` and the next reserve `q`, choose
+`r = max(0, d + q - 16)`. The `needed` function computes the
+least reserves meeting these inequalities by working backwards
+from zero. A change from whole pixels to sixteenths can add up to
+45 units. On the first step, `d + q <= 7` covers that change.
+Returning to whole pixels simply rounds down. Each step still
+requires the stated bounds on movement and the reference.
+
+The `before` and `cross` lemmas combine the distance bound with
+an independent lower bound to an intermediate position. At the
+crossing, the remaining distance estimate must account for the
+farthest permitted overshoot. Transitions that violate the movement
+hypotheses require a separate argument.
+
+### Rounded travel with a changing speed limit
+
+[R1Envelope](../crates/lift/proofs/R1Envelope.antt) handles motion
+whose speed and displacement bounds depend on the previous and
+next modes. At each step a table keeps some representative points.
+A point covers one of the same mode if its position, speed and
+remaining resource are all at least as large. A resource can, for
+example, be a flag encoded as zero or one. Several incomparable
+points may be necessary in one mode.
+
+The transfer rule bounds displacement separately from the speed
+stored after the move. It must be monotone in the covering order.
+The checker obligation for a source position `x`, a travel bound
+`v` in 256ths of a position unit and a proposed next position `y` is
+
+    256 x + v < 256 (y + 1).
+
+The strict inequality implements a floor after each step. Rounding
+the sum once at the end can lose a tight bound. The next row must
+also cover the speed, resource and destination mode. It suffices
+to cover every allowed destination mode at each representative.
+
+The `lower` theorem rules out reaching a target in at most `d`
+moves when every point in layers zero through `d` falls short.
+Checking the final layer alone would miss an earlier crossing.
+The caller has to cover the starting point, allow every real move,
+justify the bounds on each move and relate move counts to charged
+time. A finite table, even an exact one for a proposed transfer
+rule, leaves those game-specific obligations open.

@@ -216,6 +216,18 @@ class StraightTests(unittest.TestCase):
                 self.check_step(False, code, post, source=src, elapsed=10)
                 self.check_step(False, code, {**post, "x": (0x43, 255)}, source=src, elapsed=11)
 
+    def test_read_flags_across_modes(self):
+        # LDA #$7f, CLC, ADC $ff, SBC $1ffe, CMP #1 and NOP.
+        # The sum is $80 with carry clear. The subtraction yields zero.
+        # The compare leaves V set and clears C and Z.
+        code = bytes.fromhex("a9 7f 18 65 ff ed fe 1f c9 01 ea")
+        src = dict(ram=[(1, 0, 255), (255, 1, 255), (0x7FE, 127, 255)])
+        post = dict(a=(0, 255), p=(0xC4, 0xC7))
+        self.check_step(True, code, post, source=src, elapsed=15)
+        for flag in (1, 2, 64, 128):
+            bad = dict(post, p=(0xC4 ^ flag, 0xC7))
+            self.check_step(False, code, bad, source=src, elapsed=15)
+
     def test_zero_page_write_and_increment(self):
         # Store and RMW must keep the real RAM effects in the general bus.
         code = bytes.fromhex("a9 fe 85 ff e6 ff a5 ff ea")
