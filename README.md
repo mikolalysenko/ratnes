@@ -15,7 +15,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 **Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs with a verdict on supported boards, 190 of 193 pass (`144 / 156` on TASVideos NESAccuracyTests, `98.0%` of 147 judged), and **all 147 of 147 AccuracyCoin tests pass**; [each outcome is recorded](tests/expected) and may only improve, and [how other emulators score on the same tests](docs/comparison.md) is set beside it. All 8 *Super Mario Bros.* TASVideos publications under 60,000 frames replay with zero leads across Mesen 2.1.1, Nestopia 2.0.0 and FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)); TASVideos #1715 (`17,868` frames) matches Mesen 2.1.1 bit-for-bit across all 36,593,664 RAM bytes and takes `17,826` frames (`0:04:56.611`) from Start to the axe by [the project's clock](docs/timing.md). The program writes pictures, sound, movies, savestates and exact run times, can be [watched and played in a browser](tools/play), and can search input sequences exhaustively a few frames deep or heuristically further. Six cartridge boards are written.
 
-**Proved.** Every function of all eight machine crates (`50` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`63` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `50,395` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Proved.** Every function of all eight machine crates (`566` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`63` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `50,395` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Progress & Data at a Glance
 
@@ -37,7 +37,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `222` commits (`115,960` total lines: `23,730` Rattle `.rt`, `50,395` AnTT specs & proofs, `29,900` Python tests & comparison harness, `11,935` docs):
+Built across `222` commits (`115,967` total lines: `23,730` Rattle `.rt`, `50,395` AnTT specs & proofs, `29,907` Python tests & comparison harness, `11,935` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
