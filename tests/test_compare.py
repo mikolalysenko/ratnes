@@ -376,5 +376,47 @@ class TestRomHeaderRegion(unittest.TestCase):
         self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b9=1, b12=0)), "ntsc")
 
 
+class TestCopiedVerdicts(unittest.TestCase):
+    """The comparison tables copy ratnes's own verdict from tests/expected.
+
+    The Compare workflow regenerates the tables and fails on any difference.
+    So a change to a ratnes verdict in blargg.txt, onscreen.txt, pictures.txt
+    or accuracycoin.txt must also change column 2 of compare-public.txt and
+    the ratnes= column of compare-mesen2.txt. This test catches a stale copy
+    in the main suite, without ROMs or emulators. The other emulators' columns
+    are independent measurements, and this test leaves them alone.
+    """
+
+    FALLBACK = {"probes": "probe", "synthetic": "synthetic"}
+
+    def _rows(self, name):
+        path = os.path.join(ROOT, "tests", "expected", name)
+        with open(path, encoding="utf-8") as f:
+            for number, raw in enumerate(f.read().splitlines(), 1):
+                line = raw.strip()
+                if line and not line.startswith("#"):
+                    yield number, line.split("\t")
+
+    def _expected(self, verdicts, rom):
+        fallback = self.FALLBACK.get(rom.split("/")[0], "unjudged")
+        return verdicts.get(rom, fallback)
+
+    def test_ratnes_columns_match_expectations(self):
+        # Imported here: tools/compare/public/run.py imports this module.
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        from tools.compare.public import run as pub_run
+        verdicts = pub_run._load_expected_verdicts()
+        stale = []
+        for name, column, prefix in (("compare-public.txt", 1, ""),
+                                     ("compare-mesen2.txt", 2, "ratnes=")):
+            for number, cols in self._rows(name):
+                seen = cols[column]
+                want = prefix + self._expected(verdicts, cols[0])
+                if seen != want:
+                    stale.append(f"{name}:{number} {cols[0]}: {seen} != {want}")
+        self.assertEqual(stale, [])
+
+
 if __name__ == "__main__":
     unittest.main()
