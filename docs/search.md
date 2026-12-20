@@ -69,9 +69,18 @@ Example: `ge:0010+0011:0050` holds when `(ram[0x0010] << 8) | ram[0x0011] >= 0x0
 
 ## How the search checks its answer
 
-For `--hold 1` without `--beam`, `src/search.rt` passes the starting console
-and a query to [`exact::solve`](../crates/exact/src/lib.rt). The cartridge
-is part of that console.
+For `--hold 1` without `--beam`, the CLI prints which inputs
+the proof starts from. With zero-filled CPU RAM, no explicit board
+override and no cycle events it uses
+[`exact::from_image`](../crates/exact/src/image.rt). That call
+parses the image, selects the supplied region, powers on the console,
+replays the supplied movie commands and searches the resulting state.
+A power command in the prefix restores that same console.
+
+In other configurations the host supplies the configured console
+to [`prefix::inspect`](../crates/exact/src/prefix.rt). Both paths use
+[`exact::solve`](../crates/exact/src/lib.rt) at the end of the
+prefix. The cartridge is part of the console.
 
 1. Test the root. Avoid takes precedence over goal, here and at every later
    frame boundary. An avoided root rules out every path. An admissible goal
@@ -123,8 +132,11 @@ edges, including losing moves. Read the clock line with the verdict.
   on those calls separately.
 
 [The prefix proof](semantics-search.md#from-a-movie-prefix-to-the-root)
-uses that same clock and starts from the configured boot state, decoded
-commands and frame count supplied by the host. No correctness assumption
+uses that same clock. **Boot checked from image bytes** means the
+[image proof](semantics-search.md#from-image-bytes-to-a-search-verdict)
+also fixes the boot state from the image and settings. The host chooses
+the region, settings, decoded commands, count and query in either case.
+No correctness assumption
 about the whole-console codec or the search table is needed.
 A bad producer can still prevent a verdict. A checked negative result concerns
 this one start, move alphabet and set of avoid rules. Correct movie loading
