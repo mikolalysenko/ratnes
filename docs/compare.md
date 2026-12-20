@@ -123,9 +123,9 @@ Movie: `smb-warps-happylee.fm2` (TASVideos 1715), converted to `.pad` (17,867 pa
 dropping the FM2 power-on lead frame; traced for all 17,868 frames, 0..17,867).
 ROM: `Super Mario Bros. (World).zip` (`sha1_file = 33d23c2f2cfa4c9efec87f7bc1321ce3ce6c89bd`).
 
-| Adapter | `input_offset` | Shift | Equal / compared | First diff | First lasting diff | Reaches end condition |
+| Adapter | `input_offset` | Shift | Equal / compared | First diff | First lasting diff | Reaches ending (`$0770=02, $075F=07`) |
 |---|---:|---:|---:|---:|---:|---|
-| ratnes | `0` | — | — | — | — | Yes (frame 17,865: victory mode in World 8-4) |
+| ratnes | `0` | — | — | — | — | Yes (frame 17,865: `$0770=02 $075F=07 $0760=03`) |
 | Mesen 2.1.1 | `-1` | `+0` | 39 / 17,868 | 39 | 39 | No |
 | Mesen 2.1.1 | **`0`** | **`+0`** | **17,868 / 17,868** | **none** | **none** | **Yes (frame 17,865)** |
 | Mesen 2.1.1 | `+1` | `+0` | 40 / 17,868 | 40 | 40 | No |
@@ -134,7 +134,7 @@ The calibrated default `input_offset` is **`0`** for both `ratnes_trace.py` and 
 
 **Headline result**: on all **17,868 frames** (36,593,664 RAM bytes) of the published Super Mario
 Bros. run, `ratnes` and Mesen 2.1.1 are **bit-for-bit identical** with `shift = 0`. Both reach the
-end condition of [docs/optimality.md](optimality.md) at frame 17,865.
+ending state (`$0770 = 0x02`, `$075F = 0x07`, `$0760 = 0x03`) at frame 17,865.
 
 *(As noted at the top, this agrees with Mesen 2.1.1 under the explicit settings above; it does not
 by itself pin any hardware constant.)*
@@ -221,15 +221,15 @@ None of the 50 games differ at frame 0 (power-on RAM matched across all 50).
 
 ### Full table (50 games)
 
-Note: `addrs` shows up to 4 differing bytes at `first_lasting_diff` as `ratnes/mesen` (stack-page addresses `$0100–$01FF` are shown; commercial-game zero-page addresses are omitted).
+Note: `addrs` shows up to 4 differing addresses at `first_lasting_diff` as `addr:ratnes/mesen`.
 
 | M | Game | Verdict | `sh` | `fd` | `fld` | `n600` | `#b` | Category / lead | First lasting diff addrs |
 |---:|---|---|---:|---:|---:|---:|---:|---|---|
 | 0 | Balloon Fight (USA) | diverges | `+0` | 11 | 11 | 322 | 1 | stack only (0 non-stack) | `01F3:6B/69` |
-| 0 | Bomberman (USA) | diverges | `+1` | 1 | 5 | 594 | 4 | shift +1 (`sh=0`: `fd=3`) | 1 zp byte `01/00`, `01FC:85/11, 01FD:DE/C2, 01FE:60/3E` |
+| 0 | Bomberman (USA) | diverges | `+1` | 1 | 5 | 594 | 4 | shift +1 (`sh=0`: `fd=3`) | `00B5:01/00, 01FC:85/11, 01FD:DE/C2, 01FE:60/3E` |
 | 0 | Kung Fu (Japan, USA) | identical | `+0` | - | - | 0 | 0 | identical | |
 | 0 | 1942 (Japan, USA) | diverges | `+0` | 2 | 8 | 105 | 2 | stack first | `01F1:26/A4, 01F2:EA/EC` |
-| 0 | BurgerTime (USA) | diverges | `-1` | 1 | 1 | 581 | 13 | shift -1 (`sh=0`: `fd=3`) | 2 zp bytes `90/00, 08/00`, `01F5:90/00, 01F6:E6/00` |
+| 0 | BurgerTime (USA) | diverges | `-1` | 1 | 1 | 581 | 13 | shift -1 (`sh=0`: `fd=3`) | `0010:90/00, 0013:08/00, 01F5:90/00, 01F6:E6/00` |
 | 0 | Galaga - Demons of Death (USA) | blip_only | `+0` | 302 | - | 1 | 0 | blip only | |
 | 0 | Magmax (USA) | identical | `+0` | - | - | 0 | 0 | identical | |
 | 0 | Othello (USA) | diverges | `+0` | 4 | 8 | 366 | 1 | stack only (0 non-stack) | `01F8:EB/ED` |
@@ -239,42 +239,42 @@ Note: `addrs` shows up to 4 differing bytes at `first_lasting_diff` as `ratnes/m
 | 1 | Castlevania II - Simon's Quest (USA) | diverges | `+0` | 3 | 3 | 600 | 1 | stack first | `01FE:41/3F` |
 | 1 | Tetris (USA) | blip_only | `+0` | 3 | - | 1 | 0 | blip only | |
 | 1 | Final Fantasy (USA) | blip_only | `+0` | 361 | - | 1 | 0 | blip only | |
-| 1 | Zelda II - The Adventure of Link (USA) | diverges | `-1` | 1 | 1 | 512 | 18 | shift -1 (`sh=0`: `fd=2`) | 4 zp bytes `02/00, 74/00, 7A/00, 75/00` |
-| 1 | 720 Degrees (USA) | diverges | `+0` | 8 | 8 | 600 | 9 | early non-stack | 4 zp bytes `06/FF, 06/FF, 90/00, 08/00` |
-| 1 | Dragon Warrior IV (USA) | diverges | `+0` | 3 | 3 | 600 | 2 | early non-stack | 1 zp byte `47/4B`, `01FC:47/4B` |
+| 1 | Zelda II - The Adventure of Link (USA) | diverges | `-1` | 1 | 1 | 512 | 18 | shift -1 (`sh=0`: `fd=2`) | `0000:02/00, 0001:74/00, 0002:7A/00, 0003:75/00` |
+| 1 | 720 Degrees (USA) | diverges | `+0` | 8 | 8 | 600 | 9 | early non-stack | `001A:06/FF, 001B:06/FF, 0029:90/00, 002A:08/00` |
+| 1 | Dragon Warrior IV (USA) | diverges | `+0` | 3 | 3 | 600 | 2 | early non-stack | `0010:47/4B, 01FC:47/4B` |
 | 1 | Palamedes (USA) | identical | `+0` | - | - | 0 | 0 | identical | |
 | 2 | Contra (USA) | diverges | `+0` | 3 | 3 | 599 | 1 | stack first | `01FE:57/5D` |
 | 2 | DuckTales (USA) | diverges | `-1` | 6 | 6 | 593 | 3 | shift -1 (`sh=0`: `fd=4`) | `01FC:34/36, 01FD:24/26, 01FE:3E/40` |
 | 2 | Mega Man (USA) | identical | `+0` | - | - | 0 | 0 | identical | |
 | 2 | Metal Gear (USA) | blip_only | `+0` | 751 | - | 2 | 0 | blip only | |
 | 2 | 1943 - The Battle of Midway (USA) | identical | `+0` | - | - | 0 | 0 | identical | |
-| 2 | 3-D WorldRunner (USA) | diverges | `+0` | 17 | 17 | 311 | 1 | early non-stack | 1 zp byte `DD/DE` |
+| 2 | 3-D WorldRunner (USA) | diverges | `+0` | 17 | 17 | 311 | 1 | early non-stack | `0045:DD/DE` |
 | 2 | Ghosts'n Goblins (USA) | diverges | `+0` | 3 | 3 | 450 | 2 | stack first (2 non-stack) | `01FD:A4/24, 01FE:A0/9E` |
 | 2 | Adventures of Gilligan's Island, The (USA) | diverges | `+0` | 9 | 9 | 9 | 1 | stack only (0 non-stack) | `01F3:80/7E` |
 | 3 | Adventure Island (USA) | diverges | `+0` | 436 | 436 | 2 | 1 | stack first | `0135:09/08` |
-| 3 | Arkanoid (USA) | diverges | `+0` | 4 | 4 | 600 | 2 | early non-stack | 1 zp byte `00/10`, `01FE:8A/89` |
+| 3 | Arkanoid (USA) | diverges | `+0` | 4 | 4 | 600 | 2 | early non-stack | `0008:00/10, 01FE:8A/89` |
 | 3 | Gradius (USA) | identical | `+0` | - | - | 0 | 0 | identical | |
 | 3 | Paperboy (USA) | diverges | `+0` | 4 | 4 | 597 | 2 | stack only (0 non-stack) | `01EB:A5/27, 01EC:07/05` |
 | 3 | Solomon's Key (USA) | diverges | `+0` | 4 | 4 | 599 | 1 | stack first | `01FE:6B/6F` |
 | 3 | Spy Hunter (USA) | diverges | `+0` | 7 | 7 | 418 | 1 | stack only (0 non-stack) | `01F8:81/7F` |
 | 3 | Tiger-Heli (USA) | diverges | `+0` | 3 | 3 | 314 | 2 | stack only (0 non-stack) | `0148:A4/24, 0149:14/12` |
 | 3 | Alpha Mission (USA) | diverges | `+0` | 301 | 301 | 44 | 1 | stack only (0 non-stack) | `01FA:CF/CD` |
-| 4 | Mega Man 3 (USA) | diverges | `+0` | 6 | 6 | 506 | 3 | early non-stack | 1 zp byte `B7/B5`, `01FD:B4/34, 01FE:B6/B4` |
+| 4 | Mega Man 3 (USA) | diverges | `+0` | 6 | 6 | 506 | 3 | early non-stack | `007C:B7/B5, 01FD:B4/34, 01FE:B6/B4` |
 | 4 | Ninja Gaiden (USA) | diverges | `+0` | 423 | 423 | 67 | 1 | stack first (7 non-stack) | `01F8:06/04` |
-| 4 | Crystalis (USA) | diverges | `-1` | 1 | 1 | 424 | 93 | shift -1 (`sh=0`: `fd=5`, `01FA:98/9A`) | 4 zp bytes `88/00, 02/00, FF/00, FF/00` |
-| 4 | StarTropics (USA) | diverges | `+0` | 3 | 3 | 600 | 9 | early non-stack (MMC6) | 4 zp bytes `F4/00, 80/FF, 01/FF, 05/00` |
+| 4 | Crystalis (USA) | diverges | `-1` | 1 | 1 | 424 | 93 | shift -1 (`sh=0`: `fd=5`, `01FA:98/9A`) | `0000:88/00, 0040:02/00, 0049:FF/00, 004A:FF/00` |
+| 4 | StarTropics (USA) | diverges | `+0` | 3 | 3 | 600 | 9 | early non-stack (MMC6) | `00F1:F4/00, 00F2:80/FF, 00F5:01/FF, 00F6:05/00` |
 | 4 | Batman - The Video Game (USA) | diverges | `+0` | 5 | 5 | 303 | 1 | stack first (1 non-stack) | `01F6:D1/D3` |
 | 4 | Bubble Bobble Part 2 (USA) | identical | `+0` | - | - | 0 | 0 | identical | |
 | 4 | 8 Eyes (USA) | diverges | `+0` | 6 | 6 | 148 | 2 | stack only (0 non-stack) | `01F6:02/23, 01F8:E1/DF` |
-| 4 | Isolated Warrior (USA) | diverges | `+1` | 1 | 1 | 419 | 60 | shift +1 (`sh=0`: `fd=3`, `01F2/01F4`) | 4 zp bytes `00/07, 00/73, 00/87, 00/73` |
+| 4 | Isolated Warrior (USA) | diverges | `+1` | 1 | 1 | 419 | 60 | shift +1 (`sh=0`: `fd=3`, `01F2/01F4`) | `0001:00/07, 0002:00/73, 0003:00/87, 0004:00/73` |
 | 4 | Rollerblade Racer (USA) | diverges | `+0` | 3 | 8 | 252 | 1 | stack only (0 non-stack) | `01FC:1C/1E` |
-| 7 | Battletoads (USA) | diverges | `+0` | 15 | 15 | 600 | 4 | early non-stack | 4 zp bytes `29/4C, 4C/9C, 65/D0, 39/50` |
+| 7 | Battletoads (USA) | diverges | `+0` | 15 | 15 | 600 | 4 | early non-stack | `0025:29/4C, 0026:4C/9C, 0027:65/D0, 0028:39/50` |
 | 7 | Marble Madness (USA) | diverges | `+0` | 5 | 5 | 3 | 2 | stack only (0 non-stack) | `01F5:80/81, 01F8:00/03` |
-| 7 | Arch Rivals - A Basketbrawl! (USA) | diverges | `+0` | 307 | 307 | 600 | 1 | post-input | 1 zp byte `10/90` |
-| 7 | Battletoads-Double Dragon (USA) | diverges | `+0` | 3 | 12 | 592 | 1 | early non-stack | 1 zp byte `14/43` |
-| 7 | Time Lord (USA) | diverges | `+0` | 3 | 404 | 11 | 1 | post-input | 1 zp byte `14/8A` |
+| 7 | Arch Rivals - A Basketbrawl! (USA) | diverges | `+0` | 307 | 307 | 600 | 1 | post-input | `0000:10/90` |
+| 7 | Battletoads-Double Dragon (USA) | diverges | `+0` | 3 | 12 | 592 | 1 | early non-stack | `007B:14/43` |
+| 7 | Time Lord (USA) | diverges | `+0` | 3 | 404 | 11 | 1 | post-input | `000F:14/8A` |
 | 7 | Beetlejuice (USA) | diverges | `+0` | 429 | 429 | 34 | 1 | stack first (2 non-stack) | `0120:47/49` |
-| 7 | Nightmare on Elm Street, A (USA) | diverges | `+0` | 5 | 5 | 600 | 5 | early non-stack | 4 zp bytes `FF/00, FF/00, FF/10, FF/20` |
+| 7 | Nightmare on Elm Street, A (USA) | diverges | `+0` | 5 | 5 | 600 | 5 | early non-stack | `00DF:FF/00, 00E0:FF/00, 00E3:FF/10, 00E4:FF/20` |
 
 ### Notable leads from the commercial batch
 
