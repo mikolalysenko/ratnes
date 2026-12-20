@@ -4,10 +4,10 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
 from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
 from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_tick
-from Rattle.ppu.specs.Registers use reg_read_status
-from Rattle.ppu.specs.Timing use dots_to_vblank, frame_dots, lines_for, next_pos
+from Rattle.ppu.specs.Registers use reg_read, reg_read_status, reg_write
+from Rattle.ppu.specs.Timing use dots_to_vblank, frame_dots, lines_for, next_pos, region_timing
 from Rattle.ppu.types use Ppu, Video
-from RattleGenerated.Prelude use Bool, bit_and, false, not, true, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, bit_and, cond, eqb, false, not, true, ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌
 
 -- Iterates `next_pos` for `n` dots starting at `(line, dot, odd)`.
 abbrev pub step_pos : ℕ → Region → ℕ → ℕ → Bool → Bool → (ℕ × ℕ × Bool)
@@ -15,6 +15,17 @@ step_pos zero _ line dot odd _ = (line, dot, odd)
 step_pos (suc n) r line dot odd skip_latched =
   let nxt = next_pos r line dot odd skip_latched in
   step_pos n r nxt.0 nxt.1 nxt.2 skip_latched
+
+-- A single CPU-visible PPU operation: one dot tick, a register read, or a write.
+pub data PpuOp : Type 0 where
+  OpTick : Cart → Video → PpuOp
+  OpRead : ℕ → Cart → PpuOp
+  OpWrite : ℕ → ℕ → Cart → PpuOp
+
+abbrev pub apply_op_ppu : Ppu → PpuOp → Ppu
+apply_op_ppu ppu (OpTick c vid) = (ppu_tick ppu c vid).0
+apply_op_ppu ppu (OpRead reg c) = (reg_read ppu reg c).0
+apply_op_ppu ppu (OpWrite reg byte c) = (reg_write ppu reg byte c).0
 
 -- 1. NTSC frame length is 89,342 dots when the odd-frame skip does not apply
 --    (e.g. `odd = false`, or `skip_latched = false`).
@@ -78,3 +89,157 @@ abbrev pub ReadStatusClears : Type 0
 ReadStatusClears =
   (ppu : Ppu) →
   ((reg_read_status ppu).0.vblank ≡ false) × ((reg_read_status ppu).0.w ≡ false)
+
+-- 8. No register read or write sets `vblank`. Combined with `VblankSetOnlyAt241_1`,
+--    the only PPU operation after which `vblank` rises is a tick at `(241, 1)`.
+abbrev pub RegReadKeepsVblankFalse : Type 0
+RegReadKeepsVblankFalse =
+  (ppu : Ppu) (reg : ℕ) (c : Cart) →
+  ppu.vblank ≡ false →
+  (reg_read ppu reg c).0.vblank ≡ false
+
+abbrev pub RegWriteKeepsVblankFalse : Type 0
+RegWriteKeepsVblankFalse =
+  (ppu : Ppu) (reg byte : ℕ) (c : Cart) →
+  ppu.vblank ≡ false →
+  (reg_write ppu reg byte c).0.vblank ≡ false
+
+abbrev pub VblankRiseOnlyAtTick241_1 : Type 0
+VblankRiseOnlyAtTick241_1 =
+  (ppu : Ppu) (op : PpuOp) →
+  ppu.scanline < lines_for ppu.region →
+  ppu.dot < 341 →
+  ppu.vblank ≡ false →
+  (apply_op_ppu ppu op).vblank ≡ true →
+  (c : Cart) × (vid : Video) × (op ≡ OpTick c vid) × (ppu.scanline ≡ 241) × (ppu.dot ≡ 1)
+
+-- 9. NMI output rises only in two ways: a tick at `(241, 1)`, or a write to
+--    `$2000` (when not warming up) setting bit 7 while `vblank = true` and
+--    `suppress_nmi = false`. Reads never raise `ppu_nmi`.
+abbrev pub RegReadKeepsNmiFalse : Type 0
+RegReadKeepsNmiFalse =
+  (ppu : Ppu) (reg : ℕ) (c : Cart) →
+  ppu_nmi ppu ≡ false →
+  ppu_nmi (reg_read ppu reg c).0 ≡ false
+
+abbrev pub TickNmiRiseOnlyAt241_1 : Type 0
+TickNmiRiseOnlyAt241_1 =
+  (ppu : Ppu) (c : Cart) (vid : Video) →
+  ppu.scanline < lines_for ppu.region →
+  ppu.dot < 341 →
+  ppu_nmi ppu ≡ false →
+  ppu_nmi (ppu_tick ppu c vid).0 ≡ true →
+  (ppu.scanline ≡ 241) × (ppu.dot ≡ 1)
+
+abbrev pub RegWriteNmiRiseOnlyCtrl : Type 0
+RegWriteNmiRiseOnlyCtrl =
+  (ppu : Ppu) (reg byte : ℕ) (c : Cart) →
+  ppu_nmi ppu ≡ false →
+  ppu_nmi (reg_write ppu reg byte c).0 ≡ true →
+  (bit_and reg 7 ≡ 0)
+    × (ppu.warming_up ≡ false)
+    × (bit_and byte 128 ≢ 0)
+    × (ppu.vblank ≡ true)
+    × (ppu.suppress_nmi ≡ false)
+
+-- 10. NMI output falls on a read of `$2002`, a write to `$2000` clearing bit 7
+--     (when not warming up), and a tick at `(pre_render_line, 1)`.
+abbrev pub ReadStatusClearsNmi : Type 0
+ReadStatusClearsNmi =
+  (ppu : Ppu) →
+  ppu_nmi (reg_read_status ppu).0 ≡ false
+
+abbrev pub WriteCtrlClearBit7ClearsNmi : Type 0
+WriteCtrlClearBit7ClearsNmi =
+  (ppu : Ppu) (reg byte : ℕ) (c : Cart) →
+  bit_and reg 7 ≡ 0 →
+  ppu.warming_up ≡ false →
+  bit_and byte 128 ≡ 0 →
+  ppu_nmi (reg_write ppu reg byte c).0 ≡ false
+
+abbrev pub TickPreRenderDot1ClearsNmi : Type 0
+TickPreRenderDot1ClearsNmi =
+  (ppu : Ppu) (c : Cart) (vid : Video) →
+  ppu.scanline ≡ (region_timing ppu.region).pre_render_line →
+  ppu.dot ≡ 1 →
+  ppu_nmi (ppu_tick ppu c vid).0 ≡ false
+
+-- 11. Single-dot position step of `ppu_tick` equals `next_pos` for every value
+--     of the non-position fields.
+abbrev pub TickFollowsNextPos : Type 0
+TickFollowsNextPos =
+  (ppu : Ppu) (c : Cart) (vid : Video) →
+  ppu.scanline < lines_for ppu.region →
+  ppu.dot < 341 →
+  let nxt = (ppu_tick ppu c vid).0 in
+  (nxt.scanline, nxt.dot, nxt.odd_frame)
+    ≡ next_pos ppu.region ppu.scanline ppu.dot ppu.odd_frame
+        (cond (eqb ppu.scanline (region_timing ppu.region).pre_render_line && eqb ppu.dot 338)
+          (not (eqb (bit_and ppu.mask 24) 0))
+          ppu.odd_skip_latched)
+
+-- 12. One `(241, 1)` per frame: from `(241, 1)`, the next `(241, 1)` is
+--     exactly 89,342 dots later on NTSC (89,341 when `odd = true` and
+--     `skip_latched = true`), and 106,392 dots later on PAL and Dendy.
+abbrev pub NtscVblToVblNormal : Type 0
+NtscVblToVblNormal =
+  (odd skip_latched : Bool) →
+  ((odd ≡ false) ⊎ (skip_latched ≡ false)) →
+  (step_pos 89342 Ntsc 241 1 odd skip_latched ≡ (241, 1, not odd))
+    × ((k : ℕ) → 0 < k → k < 89342 →
+        let p = step_pos k Ntsc 241 1 odd skip_latched in
+        (p.0 ≡ 241) → (p.1 ≡ 1) → ⊥)
+
+abbrev pub NtscVblToVblSkip : Type 0
+NtscVblToVblSkip =
+  (step_pos 89341 Ntsc 241 1 true true ≡ (241, 1, false))
+    × ((k : ℕ) → 0 < k → k < 89341 →
+        let p = step_pos k Ntsc 241 1 true true in
+        (p.0 ≡ 241) → (p.1 ≡ 1) → ⊥)
+
+abbrev pub PalVblToVbl : Type 0
+PalVblToVbl =
+  (odd skip_latched : Bool) →
+  (step_pos 106392 Pal 241 1 odd skip_latched ≡ (241, 1, not odd))
+    × ((k : ℕ) → 0 < k → k < 106392 →
+        let p = step_pos k Pal 241 1 odd skip_latched in
+        (p.0 ≡ 241) → (p.1 ≡ 1) → ⊥)
+
+abbrev pub DendyVblToVbl : Type 0
+DendyVblToVbl =
+  (odd skip_latched : Bool) →
+  (step_pos 106392 Dendy 241 1 odd skip_latched ≡ (241, 1, not odd))
+    × ((k : ℕ) → 0 < k → k < 106392 →
+        let p = step_pos k Dendy 241 1 odd skip_latched in
+        (p.0 ≡ 241) → (p.1 ≡ 1) → ⊥)
+
+-- 13. Register reads and writes do not change region, scanline, dot, odd_frame,
+--     or odd_skip_latched.
+abbrev pub RegReadKeepsBeam : Type 0
+RegReadKeepsBeam =
+  (ppu : Ppu) (reg : ℕ) (c : Cart) →
+  let p = (reg_read ppu reg c).0 in
+  (p.region ≡ ppu.region) × (p.scanline ≡ ppu.scanline)
+    × (p.dot ≡ ppu.dot) × (p.odd_frame ≡ ppu.odd_frame)
+    × (p.odd_skip_latched ≡ ppu.odd_skip_latched)
+
+abbrev pub RegWriteKeepsBeam : Type 0
+RegWriteKeepsBeam =
+  (ppu : Ppu) (reg byte : ℕ) (c : Cart) →
+  let p = (reg_write ppu reg byte c).0 in
+  (p.region ≡ ppu.region) × (p.scanline ≡ ppu.scanline)
+    × (p.dot ≡ ppu.dot) × (p.odd_frame ≡ ppu.odd_frame)
+    × (p.odd_skip_latched ≡ ppu.odd_skip_latched)
+
+-- 14. Exact bit-by-bit result of reading `$2002` (PPUSTATUS).
+abbrev pub ReadStatusBits : Type 0
+ReadStatusBits =
+  (ppu : Ppu) →
+  let res = (reg_read_status ppu).1 in
+  let t = region_timing ppu.region in
+  let vbl_sup = t.vblank_suppress_enabled && eqb ppu.scanline t.vblank_start_line && eqb ppu.dot 1 in
+  let vbl_bit = cond vbl_sup false ppu.vblank in
+  (bit_and res 128 ≡ cond vbl_bit 128 0)
+    × (bit_and res 64 ≡ cond ppu.sprite0_hit 64 0)
+    × (bit_and res 32 ≡ cond ppu.sprite_overflow 32 0)
+    × (bit_and res 31 ≡ bit_and ppu.io_latch 31)
