@@ -1,0 +1,193 @@
+//! Nintendo MMC2 (PxROM, iNES mapper 9) and MMC4 (FxROM, iNES mapper 10):
+//! two pairs of 4 KiB CHR ROM banks with read-triggered `$FD`/`$FE` latches,
+//! dynamic H/V mirroring, and switchable/fixed PRG ROM (MMC2: 8 KiB + 24 KiB
+//! fixed; MMC4: 16 KiB + 16 KiB fixed).
+//!
+//! - https://www.nesdev.org/wiki/MMC2
+//! - https://www.nesdev.org/wiki/MMC4
+#![dialect(Rust)]
+
+use super::{
+    Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank, write_chr,
+    write_prg_ram,
+};
+
+const PRG_8K: usize = 8192;
+const PRG_16K: usize = 16384;
+const CHR_4K: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mmc24 {
+    /// false = MMC2 (mapper 9, PxROM), true = MMC4 (mapper 10, FxROM).
+    pub is_mmc4: bool,
+    /// $A000-$AFFF: 4-bit PRG ROM bank (8 KiB on MMC2, 16 KiB on MMC4).
+    /// UNPINNED: power-on register values are unspecified on hardware; default to 0.
+    pub prg_bank: u8,
+    /// $B000-$BFFF: 4 KiB CHR bank for $0000-$0FFF when latch 0 == $FD.
+    pub chr0_fd: u8,
+    /// $C000-$CFFF: 4 KiB CHR bank for $0000-$0FFF when latch 0 == $FE.
+    pub chr0_fe: u8,
+    /// $D000-$DFFF: 4 KiB CHR bank for $1000-$1FFF when latch 1 == $FD.
+    pub chr1_fd: u8,
+    /// $E000-$EFFF: 4 KiB CHR bank for $1000-$1FFF when latch 1 == $FE.
+    pub chr1_fe: u8,
+    /// Read-triggered latches: false = $FD, true = $FE.
+    /// UNPINNED: hardware power-on latch states are unspecified; default to $FD (false).
+    pub latch0_fe: bool,
+    pub latch1_fe: bool,
+    /// $F000-$FFFF bit 0: false = Vertical (PPU A10), true = Horizontal (PPU A11).
+    pub mirror_horizontal: bool,
+    ghost prg_bank_ok: { prg_bank ≤ 15 },
+    ghost chr0_fd_ok: { chr0_fd ≤ 31 },
+    ghost chr0_fe_ok: { chr0_fe ≤ 31 },
+    ghost chr1_fd_ok: { chr1_fd ≤ 31 },
+    ghost chr1_fe_ok: { chr1_fe ≤ 31 },
+}
+
+impl Mmc24 {
+    /// UNPINNED: hardware power-on register and latch states are unspecified;
+    /// defaults banks to 0, mirroring to Vertical, and both latches to $FD.
+    pub fn new(is_mmc4: bool) -> Mmc24
+        ensures sem { result ≡ specs.mmc24_new is_mmc4 }
+    {
+        Mmc24 {
+            is_mmc4,
+            prg_bank: 0,
+            chr0_fd: 0,
+            chr0_fe: 0,
+            chr1_fd: 0,
+            chr1_fe: 0,
+            latch0_fe: false,
+            latch1_fe: false,
+            mirror_horizontal: false,
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.mmc24_arrangement self.now }
+    {
+        if self.mirror_horizontal {
+            Arrangement::Horizontal
+        } else {
+            Arrangement::Vertical
+        }
+    }
+
+    fn mmc2_prg_bank(&self, prg_len: usize, addr: u16) -> usize
+        requires in_range { 32768 ≤ addr }
+        ensures sem { result ≡ specs.mmc2_prg_bank self.now prg_len addr }
+    {
+        if addr < 0xA000 {
+            self.prg_bank as usize
+        } else if addr < 0xC000 {
+            let banks = prg_len / PRG_8K;
+            if banks < 3 { 0 } else { banks - 3 }
+        } else if addr < 0xE000 {
+            second_last_bank(prg_len, PRG_8K)
+        } else {
+            last_bank(prg_len, PRG_8K)
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc24_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else if self.is_mmc4 {
+                let bank = if addr < 0xC000 {
+                    self.prg_bank as usize
+                } else {
+                    last_bank(prg.len(), PRG_16K)
+                };
+                Some(prg[bank_offset(prg.len(), PRG_16K, bank, addr)])
+            } else {
+                let bank = self.mmc2_prg_bank(prg.len(), addr);
+                Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
+            }
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.mmc24_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.mmc24_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0xA000 {
+            if addr < 0xB000 {
+                self.prg_bank = data & 0x0F;
+            } else if addr < 0xC000 {
+                self.chr0_fd = data & 0x1F;
+            } else if addr < 0xD000 {
+                self.chr0_fe = data & 0x1F;
+            } else if addr < 0xE000 {
+                self.chr1_fd = data & 0x1F;
+            } else if addr < 0xF000 {
+                self.chr1_fe = data & 0x1F;
+            } else {
+                self.mirror_horizontal = (data & 0x01) != 0;
+            }
+        } else if addr >= 0x6000 && addr < 0x8000 {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+
+    fn chr_bank(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.mmc24_chr_bank self.now addr }
+    {
+        if addr < 0x1000 {
+            if self.latch0_fe {
+                self.chr0_fe as usize
+            } else {
+                self.chr0_fd as usize
+            }
+        } else if self.latch1_fe {
+            self.chr1_fe as usize
+        } else {
+            self.chr1_fd as usize
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc24_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_4K, self.chr_bank(addr), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.mmc24_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, CHR_4K, self.chr_bank(addr), addr, data);
+    }
+
+    /// Updates read-triggered CHR latches **after** a pattern-table read (/RD)
+    /// so tiles $FD and $FE themselves render from the previous bank.
+    /// - MMC2: latch 0 triggers only on $0FD8 / $0FE8; latch 1 on $1FD8-$1FDF / $1FE8-$1FEF.
+    /// - MMC4: both latches trigger on the full 8-byte tile ranges.
+    /// https://www.nesdev.org/wiki/MMC2#CHR_banking
+    /// https://www.nesdev.org/wiki/MMC4#Banks
+    pub fn ppu_read_latch(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc24_ppu_read_latch self.old addr }
+    {
+        if self.is_mmc4 {
+            if addr >= 0x0FD8 && addr <= 0x0FDF {
+                self.latch0_fe = false;
+            } else if addr >= 0x0FE8 && addr <= 0x0FEF {
+                self.latch0_fe = true;
+            }
+        } else if addr == 0x0FD8 {
+            self.latch0_fe = false;
+        } else if addr == 0x0FE8 {
+            self.latch0_fe = true;
+        }
+        if addr >= 0x1FD8 && addr <= 0x1FDF {
+            self.latch1_fe = false;
+        } else if addr >= 0x1FE8 && addr <= 0x1FEF {
+            self.latch1_fe = true;
+        }
+    }
+}

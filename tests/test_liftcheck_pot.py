@@ -339,6 +339,14 @@ class LiftCheckPotTests(unittest.TestCase):
             f"expected 'accepted {bound} ...', got {line!r}",
         )
 
+    def assertRejected(self, res):
+        self.assertEqual(res.returncode, 1, f"expected exit 1, got {res.returncode} (stdout={res.stdout!r}, stderr={res.stderr!r})")
+        self.assertEqual(res.stdout, "", f"expected empty stdout on rejection, got {res.stdout!r}")
+        self.assertTrue(
+            res.stderr.startswith("rejected:"),
+            f"expected stderr starting with 'rejected:', got {res.stderr!r}",
+        )
+
     def test_toy_constant_size_across_orders_of_magnitude(self):
         sizes = []
         for P in (40, 400, 4000, 40000):
@@ -405,7 +413,7 @@ class LiftCheckPotTests(unittest.TestCase):
             bad_members[0] = dict(members[0], h=N + 1)
             bad_cert = pack_cert_v2(N + 1, [(0x0001, 0x01, 0xFF)], bad_members, pots)
             res_bad = run_liftcheck(rom, bad_cert)
-            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertRejected(res_bad)
         self.assertEqual(sizes[0], sizes[1])
 
     def test_v2_adversarial_mutations_rejected(self):
@@ -415,24 +423,24 @@ class LiftCheckPotTests(unittest.TestCase):
 
         # 1. Claiming T + 1 (raise init bound & member 0 h by 1).
         cert_t1, _ = build_toy_v2_cert(P, bound_override=exact_t + 1)
-        self.assertNotEqual(run_liftcheck(rom, cert_t1).returncode, 0)
+        self.assertRejected(run_liftcheck(rom, cert_t1))
 
         # 2. Lying about pot_limit (+4 on every POT_UP member -> raises h by 1).
         cert_lim, _ = build_toy_v2_cert(P, bound_override=exact_t + 1, limit_delta=4)
-        self.assertNotEqual(run_liftcheck(rom, cert_lim).returncode, 0)
+        self.assertRejected(run_liftcheck(rom, cert_lim))
 
         # 3. Lying about pot_div (div=3 instead of 4).
         cert_div, _ = build_toy_v2_cert(P, bound_override=1 + (P + 5) // 3, div_override=3)
-        self.assertNotEqual(run_liftcheck(rom, cert_div).returncode, 0)
+        self.assertRejected(run_liftcheck(rom, cert_div))
 
         # 4. Lying about w_max on m1 (extending above P-4 without covering gap).
         cert_wm, _ = build_toy_v2_cert(P, wmax_delta=5)
-        self.assertNotEqual(run_liftcheck(rom, cert_wm).returncode, 0)
+        self.assertRejected(run_liftcheck(rom, cert_wm))
 
         # 5. Adversarial ROM that clobbers pos_hi with $FF (breaks WordTrack).
         bad_rom = make_toy_rom(P, v=4, clobber_hi=True)
         good_cert, _ = build_toy_v2_cert(P)
-        self.assertNotEqual(run_liftcheck(bad_rom, good_cert).returncode, 0)
+        self.assertRejected(run_liftcheck(bad_rom, good_cert))
 
         # 6. Wraparound attempt near P = 65535 (pos + 4 overflows 16-bit!).
         wrap_rom = make_toy_rom(65535, v=4)
@@ -462,24 +470,96 @@ class LiftCheckPotTests(unittest.TestCase):
         ]
         pots = [pot_const(), pot_up(0, 1, 0, 65534, 65534, 4), pot_const()]
         bad_wrap = pack_cert_v2(16385, [(0x0003, 0x01, 0xFF)], members, pots)
-        self.assertNotEqual(run_liftcheck(wrap_rom, bad_wrap).returncode, 0)
+        self.assertRejected(run_liftcheck(wrap_rom, bad_wrap))
 
         # 7. Non-zero reserved byte in PotRec rejected.
         mut = bytearray(good_cert)
         mut[len(mut) - 15] = 1  # reserved byte of last PotRec
-        self.assertNotEqual(run_liftcheck(rom, bytes(mut)).returncode, 0)
+        self.assertRejected(run_liftcheck(rom, bytes(mut)))
 
         # 8. Invalid PotRec: div == 0 on POT_UP rejected.
         mut2 = bytearray(good_cert)
         # Member 1's PotRec is 7 * 16 bytes before end; pot_div is at +2..+4
         p1_off = len(mut2) - 7 * 16
         struct.pack_into("<H", mut2, p1_off + 2, 0)
-        self.assertNotEqual(run_liftcheck(rom, bytes(mut2)).returncode, 0)
+        self.assertRejected(run_liftcheck(rom, bytes(mut2)))
 
         # 9. Invalid PotRec: w_hi == w_lo on POT_UP rejected.
         mut3 = bytearray(good_cert)
         struct.pack_into("<H", mut3, p1_off + 6, 0)
-        self.assertNotEqual(run_liftcheck(rom, bytes(mut3)).returncode, 0)
+        self.assertRejected(run_liftcheck(rom, bytes(mut3)))
+
+    def test_toy_from_start_clock_constant_size(self):
+        sizes = []
+        for P in (40, 4000, 40000):
+            expected_t = (P + 5) // 4 + 2
+            rom = make_toy_start_rom(P, v=4)
+            cert, bound_t = build_toy_start_v2_cert(P)
+            self.assertEqual(bound_t, expected_t)
+            sizes.append(len(cert))
+            res = run_liftcheck(
+                rom, cert,
+                extra_args=[
+                    "--expect-bound", str(expected_t),
+                    "--expect-clock", "from-start",
+                    "--expect-flags", "0x0003",
+                ],
+            )
+            self.assertAccepted(res, expected_t)
+            bad_cert, _ = build_toy_start_v2_cert(P, bound_override=expected_t + 1)
+            self.assertRejected(run_liftcheck(rom, bad_cert))
+        self.assertEqual(len(set(sizes)), 1, f"expected constant cert size, got {sizes}")
+
+    def test_countdown16_sbc_pot_down_constant_size(self):
+        sizes = []
+        for N in (40, 40000):
+            expected_t = 1 + (N // 4)
+            rom = make_countdown16_sbc_rom(N)
+            members = [
+                member_rec(
+                    h=expected_t, kind=KIND_UNTIL_NMI, pc=0x8000, started=TB_TRUE,
+                    a=(0, 0xFF), x=(0, 0xFF), y=(0, 0xFF), s=(0xFD, 0xFF), p=(0x24, 0xFF),
+                    nmi_enabled=TB_FALSE, vblank=TB_FALSE, nmi_pending=TB_FALSE,
+                    nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                    min_until_tick=0, ram=[(0, 0, 0xFF), (1, 0, 0xFF), (2, 0, 0xFF)],
+                    default_targets=[1],
+                ),
+                member_rec(
+                    h=0, kind=KIND_UNTIL_NMI, pc=0x8040, started=TB_TRUE,
+                    s=(0xFC, 0xFF), p=(0xA4, 0xFF),
+                    nmi_enabled=TB_TRUE, vblank=TB_ANY, nmi_pending=TB_FALSE,
+                    nmi_inhibit=TB_FALSE, strobe=TB_FALSE, dmc_active=TB_FALSE,
+                    min_until_tick=20000,
+                    ram=[
+                        (0x0002, 0x00, 0xFF),
+                        (0x01FD, 0xA4, 0xFF),
+                        (0x01FE, 0x11, 0xFF),
+                        (0x01FF, 0x80, 0xFF),
+                    ],
+                    default_targets=[1, 2],
+                ),
+                # 2: zero-potential range sink for w in [0, 3] (pot_eval == 0 on [0, 3]).
+                member_rec(
+                    h=0, kind=KIND_UNTIL_NMI, pc=None, started=TB_ANY,
+                    default_targets=[],
+                ),
+                all_states_member(),
+            ]
+            pots = [
+                pot_const(),
+                pot_down(0, 1, 4, N, 0, 4),
+                pot_down(0, 1, 0, 3, 4, 1),
+                pot_const(),
+            ]
+            cert = pack_cert_v2(expected_t, [(0x0002, 0x01, 0xFF)], members, pots)
+            sizes.append(len(cert))
+            res = run_liftcheck(rom, cert, extra_args=["--expect-bound", str(expected_t)])
+            self.assertAccepted(res, expected_t)
+            bad_members = list(members)
+            bad_members[0] = dict(members[0], h=expected_t + 1)
+            bad_cert = pack_cert_v2(expected_t + 1, [(0x0002, 0x01, 0xFF)], bad_members, pots)
+            self.assertRejected(run_liftcheck(rom, bad_cert))
+        self.assertEqual(sizes[0], sizes[1])
 
 
 if __name__ == "__main__":

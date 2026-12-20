@@ -140,6 +140,29 @@ class CartTests(unittest.TestCase):
         self.assertEqual(info["prg_ram"], "8192")
         self.assertEqual(info["region"], "ntsc")
 
+    def test_nes2_size_check_falls_back_to_ines(self):
+        # https://www.nesdev.org/wiki/INES#Variant_comparison
+        # If byte 7 & $0C == $08, but the NES 2.0 size including byte 9 exceeds
+        # the actual image length, treat the image as archaic iNES instead of
+        # failing with Truncated.
+        prg = tagged_banks(1, 16384)
+        header = bytes([
+            0x4E, 0x45, 0x53, 0x1A,
+            1, 0,
+            0x10,  # mapper 1 low nibble, horizontal
+            0x28,  # & 0x0C == 0x08 (looks like NES 2.0), upper nibble 2 ignored on fallback
+            0,
+            0x01,  # NES 2.0 PRG MSB = 1 -> 257 * 16 KiB > image length
+            0, 0, 0, 0, 0, 0,
+        ])
+        done = info_cmd(self.write_rom(header + prg, "ines_fallback.nes"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        info = dict(parse_info(done.stdout))
+        self.assertEqual(info["format"], "ines")
+        self.assertEqual(info["mapper"], "1")
+        self.assertEqual(info["prg_rom"], "16384")
+        self.assertEqual(info["chr_rom"], "0")
+
     def test_info_nes2_all_fields(self):
         prg = tagged_banks(1, 16384)
         chr_data = tagged_banks(1, 8192)
@@ -317,7 +340,7 @@ class CartTests(unittest.TestCase):
                 done = run_cartcheck(self.write_rom(img, f"nes2_m{mapper}.nes"), "r 8000\n")
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(f"unsupported mapper {mapper}".encode("ascii"), done.stderr)
-        for mapper in (0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71):
+        for mapper in (0, 1, 2, 3, 4, 7, 9, 10, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71):
             with self.subTest(supported=mapper):
                 img = nes2(tagged_banks(2, 16384), mapper=mapper)
                 done = run_cartcheck(self.write_rom(img, f"ok_m{mapper}.nes"), "irq\n")
@@ -539,10 +562,12 @@ class CartTests(unittest.TestCase):
         # CHR0 = 5 -> ignores bit 0 -> 8K bank 2 (4K banks 4 and 5)
         cmds += mmc1_write_cmds(0xA000, 5)
         cmds += ["r 8000", "r C000", "pr 0000", "pr 1000"]
-        # Disable PRG RAM (bit 4 of PRG bank register)
-        cmds += ["w 6000 77", "r 6000"]
+        # Disable PRG RAM (bit 4 of PRG bank register). Advance 2 cycles after
+        # PRG RAM writes because `cartcheck`'s `r` does not clock M2 and MMC1
+        # filters consecutive writes after any cartridge write (issue #23 #9).
+        cmds += ["w 6000 77", "r 6000", "clk 2"]
         cmds += mmc1_write_cmds(0xE000, 0x10)
-        cmds += ["r 6000", "w 6000 88"]
+        cmds += ["r 6000", "w 6000 88", "clk 2"]
         cmds += mmc1_write_cmds(0xE000, 0x00)
         cmds += ["r 6000"]
 
@@ -591,6 +616,48 @@ class CartTests(unittest.TestCase):
             f"{byte_at(0, 0):02X}",
             f"{byte_at(5, 0):02X}",
             f"{byte_at(7, 0):02X}",
+        ])
+
+    def test_mmc1_surom_512k_outer_bank(self):
+        # 512 KiB PRG (SUROM / SXROM): chr_bank0 bit 4 ($A000-$BFFF) drives PRG A18
+        # across all PRG banking modes, including the fixed bank.
+        # https://www.nesdev.org/wiki/MMC1
+        # https://www.nesdev.org/wiki/SxROM
+        prg = tagged_banks(32, 16384)
+        img = nes2(prg, mapper=1, chr_ram_shift=7)
+        cmds = []
+        # Default power-on control 0x0C (PRG mode 3), chr_bank0 = 0 (lower 256 KiB half).
+        cmds += mmc1_write_cmds(0xE000, 3)
+        cmds += ["r 8000", "r C000"]  # banks 3, 15
+        # Set chr_bank0 bit 4 (0x10): switches outer bank to upper 256 KiB half.
+        cmds += mmc1_write_cmds(0xA000, 0x10)
+        cmds += ["r 8000", "r C000"]  # banks 19, 31
+        # PRG mode 2 (fix first 16 KiB of active 256 KiB half at $8000, switch $C000).
+        cmds += mmc1_write_cmds(0x8000, 0x08)
+        cmds += ["r 8000", "r C000"]  # banks 16, 19
+        cmds += mmc1_write_cmds(0xA000, 0x00)
+        cmds += ["r 8000", "r C000"]  # banks 0, 3
+        # PRG mode 0 (32 KiB switching) with prg_bank = 4 (32 KiB bank 2 -> 16K 4/5 or 20/21).
+        cmds += mmc1_write_cmds(0x8000, 0x00)
+        cmds += mmc1_write_cmds(0xE000, 4)
+        cmds += ["r 8000", "r C000"]  # banks 4, 5
+        cmds += mmc1_write_cmds(0xA000, 0x10)
+        cmds += ["r 8000", "r C000"]  # banks 20, 21
+
+        out = self.check_cmds(img, cmds)
+        self.assertEqual(out, [
+            f"{byte_at(3, 0):02X}",
+            f"{byte_at(15, 0):02X}",
+            f"{byte_at(19, 0):02X}",
+            f"{byte_at(31, 0):02X}",
+            f"{byte_at(16, 0):02X}",
+            f"{byte_at(19, 0):02X}",
+            f"{byte_at(0, 0):02X}",
+            f"{byte_at(3, 0):02X}",
+            f"{byte_at(4, 0):02X}",
+            f"{byte_at(5, 0):02X}",
+            f"{byte_at(20, 0):02X}",
+            f"{byte_at(21, 0):02X}",
         ])
 
     # ------------------------------------------------------------------
