@@ -1,0 +1,184 @@
+//! Stack-allocated bus side-effect accumulator matching `apply_trace`,
+//! `last_enables_nmi`, and `cycles_instr` in `crates/lift/specs/Machine.antt`.
+//!
+//! Hardware references:
+//! - https://www.nesdev.org/wiki/PPU_registers
+//! - https://www.nesdev.org/wiki/Standard_controller
+//! - https://www.nesdev.org/wiki/CPU_interrupts
+//! - https://www.nesdev.org/wiki/DMA
+#![dialect(Rust)]
+
+use crate::state::{LState, Oracle, Pads, Ports, Regs};
+
+/// Tracks RAM writes, PPU/NMI flags, controller port `/OE` releases and strobe,
+/// DMC/OAM DMA triggers, `last_enables_nmi`, and cycle count across the bus
+/// accesses of one instruction without heap allocation.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BusAcc {
+    pub ram: [u8; 2048],
+    pub nmi_enabled: bool,
+    pub vblank: bool,
+    pub nmi_pending: bool,
+    pub ports: Ports,
+    pub dmc_active: bool,
+    pub prev_oe: u8,
+    pub has_oam_dma: bool,
+    pub ctrl_before_last: bool,
+    pub last_is_ctrl: bool,
+    pub last_enables: bool,
+    pub cycles: u32,
+}
+
+fn is_ppu_ctrl(addr: u16) -> bool
+    ensures sem { result ≡ specs.is_ppu_ctrl addr }
+{
+    addr >= 0x2000 && addr < 0x4000 && (addr & 7) == 0
+}
+
+fn is_ppu_status(addr: u16) -> bool
+    ensures sem { result ≡ specs.is_ppu_status addr }
+{
+    addr >= 0x2000 && addr < 0x4000 && (addr & 7) == 2
+}
+
+pub fn release_oe(ports: Ports, prev_oe: u8, new_oe: u8, pads: Pads) -> Ports
+    ensures sem {
+        specs.ports_to_spec result
+        ≡ specs.release_oe (specs.ports_to_spec ports) prev_oe new_oe (specs.pads_to_spec pads)
+    }
+{
+    if ports.strobe {
+        Ports { strobe: true, shift0: pads.pad0, shift1: pads.pad1 }
+    } else {
+        let s0 = if prev_oe == 1 && new_oe != 1 {
+            (ports.shift0 >> 1) | 0x80
+        } else {
+            ports.shift0
+        };
+        let s1 = if prev_oe == 2 && new_oe != 2 {
+            (ports.shift1 >> 1) | 0x80
+        } else {
+            ports.shift1
+        };
+        Ports { strobe: false, shift0: s0, shift1: s1 }
+    }
+}
+
+impl BusAcc {
+    pub fn init(st: &LState) -> BusAcc
+        ensures sem { result ≡ specs.bus_acc_init (specs.state_to_spec st.now) }
+    {
+        BusAcc {
+            ram: st.ram,
+            nmi_enabled: st.nmi_enabled,
+            vblank: st.vblank,
+            nmi_pending: st.nmi_pending,
+            ports: st.ports,
+            dmc_active: st.dmc_active,
+            prev_oe: 0,
+            has_oam_dma: false,
+            ctrl_before_last: false,
+            last_is_ctrl: false,
+            last_enables: false,
+            cycles: 0,
+        }
+    }
+
+    pub fn read(&mut self, addr: u16, pads: Pads)
+        requires small_cycles { self.old.cycles < 16 }
+        ensures sem { self.new ≡ specs.bus_acc_read self.old addr (specs.pads_to_spec pads) }
+    {
+        let new_oe: u8 = if addr == 0x4016 {
+            1
+        } else if addr == 0x4017 {
+            2
+        } else {
+            0
+        };
+        self.ports = release_oe(self.ports, self.prev_oe, new_oe, pads);
+        if is_ppu_status(addr) {
+            self.vblank = false;
+        }
+        self.prev_oe = new_oe;
+        self.ctrl_before_last = self.ctrl_before_last || self.last_is_ctrl;
+        self.last_is_ctrl = false;
+        self.last_enables = false;
+        self.cycles += 1;
+    }
+
+    pub fn write(&mut self, addr: u16, val: u8, pads: Pads)
+        requires small_cycles { self.old.cycles < 16 }
+        ensures sem { self.new ≡ specs.bus_acc_write self.old addr val (specs.pads_to_spec pads) }
+    {
+        if addr < 0x2000 {
+            self.ram[(addr % 2048) as usize] = val;
+        }
+        let ctrl_hit = is_ppu_ctrl(addr);
+        let bit7 = (val & 0x80) != 0;
+        if ctrl_hit && !self.nmi_enabled && bit7 && self.vblank {
+            self.nmi_pending = true;
+        }
+        if ctrl_hit {
+            self.nmi_enabled = bit7;
+        }
+        let ports_rel = release_oe(self.ports, self.prev_oe, 0, pads);
+        if addr == 0x4016 {
+            let ns = (val & 1) == 1;
+            let latch = ports_rel.strobe || ns;
+            self.ports = Ports {
+                strobe: ns,
+                shift0: if latch { pads.pad0 } else { ports_rel.shift0 },
+                shift1: if latch { pads.pad1 } else { ports_rel.shift1 },
+            };
+        } else {
+            self.ports = ports_rel;
+        }
+        if addr == 0x4015 && (val & 0x10) != 0 {
+            self.dmc_active = true;
+        }
+        if addr == 0x4014 {
+            self.has_oam_dma = true;
+        }
+        self.prev_oe = 0;
+        self.ctrl_before_last = self.ctrl_before_last || self.last_is_ctrl;
+        self.last_is_ctrl = ctrl_hit;
+        self.last_enables = ctrl_hit && bit7;
+        self.cycles += 1;
+    }
+
+    pub fn finish(self, st: &LState, next_regs: Regs, pads: Pads, oracle: Oracle) -> LState
+        requires small_cycles { self.cycles < 16 }
+        ensures sem {
+            specs.state_to_spec result
+            ≡ specs.bus_acc_finish self (specs.state_to_spec st.now) (specs.regs_to_spec next_regs) (specs.pads_to_spec pads) oracle
+        }
+    {
+        let ports_rel = release_oe(self.ports, self.prev_oe, 0, pads);
+        let dmc_final = self.dmc_active || (next_regs.pc >= 0x4000 && next_regs.pc < 0x4020);
+        let ports_final = if dmc_final {
+            Ports {
+                strobe: ports_rel.strobe,
+                shift0: oracle.dmc_shift0,
+                shift1: oracle.dmc_shift1,
+            }
+        } else {
+            ports_rel
+        };
+        let inhibit_final =
+            !st.nmi_pending && !st.nmi_enabled && !self.ctrl_before_last && self.last_enables;
+        let oam_extra: u32 = if self.has_oam_dma { 514 } else { 0 };
+        let elapsed = self.cycles + oam_extra;
+        let until_final = if dmc_final { 0 } else { st.until_tick.saturating_sub(elapsed) };
+        LState {
+            regs: next_regs,
+            ram: self.ram,
+            nmi_enabled: self.nmi_enabled,
+            vblank: self.vblank,
+            nmi_pending: self.nmi_pending,
+            nmi_inhibit: inhibit_final,
+            ports: ports_final,
+            dmc_active: dmc_final,
+            until_tick: until_final,
+        }
+    }
+}

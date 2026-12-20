@@ -1,0 +1,808 @@
+//! Abstract single-step semantics of the lifted machine **L** over `ExecNode`,
+//! covering all four transition kinds (`EvInstr`, `EvTick`, `EvNmi`, `EvIrq`).
+#![dialect(Rust)]
+
+use crate::abs::{
+    AbsByte, AbsRegs, AbsState, ExecNode, TB_ANY, TB_FALSE, TB_TRUE,
+    next_min_until_tick, tb_or,
+};
+use crate::abs_bus::AbsBus;
+use crate::abs_ops;
+use crate::decode;
+use crate::ops;
+use crate::state::prg_read;
+
+/// One concrete leaf of a member's `InputNodeRec` binary bit-split DAG.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct InputLeaf {
+    pub v0: u8,
+    pub m0: u8,
+    pub v1: u8,
+    pub m1: u8,
+    pub target_start: u32,
+    pub target_len: u16,
+    pub node_idx: u32,
+}
+
+/// One successor produced by `abs_step_all`, tagged with `is_nmi` / `is_rti`
+/// so the checker can detect stopping boundaries (`KIND_UNTIL_NMI`, `KIND_UNTIL_RTI`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StepOut {
+    pub node: ExecNode,
+    pub is_nmi: bool,
+    pub is_rti: bool,
+}
+
+fn u16_of(lo: u8, hi: u8) -> u16
+    ensures sem { result ≡ specs.u16_of lo hi }
+{
+    (lo as u16) + ((hi as u16) << 8)
+}
+
+fn stack_addr(s: u8) -> u16
+    ensures sem { result ≡ specs.stack_addr s }
+{
+    0x0100u16 + (s as u16)
+}
+
+fn unfixed_addr(base_lo: u8, base_hi: u8, idx: u8) -> u16
+    ensures sem { result ≡ specs.unfixed_addr (specs.u16_of base_lo base_hi) idx }
+{
+    u16_of(base_lo.wrapping_add(idx), base_hi)
+}
+
+fn page_crossed(base_lo: u8, idx: u8) -> bool
+    ensures sem { result ≡ specs.page_crossed base_lo idx }
+{
+    (base_lo as u16) + (idx as u16) >= 256
+}
+
+/// Reads a single known byte from PRG ROM or known RAM (used for code/operand fetches).
+fn read_exact_code(prg: &[u8], st: &AbsState, addr: u16) -> Option<u8>
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.ReadExactCodeSound prg.now st.now addr result }
+{
+    if addr >= 0x8000 {
+        Some(prg_read(prg, addr))
+    } else if addr < 0x2000 {
+        let b = st.ram_at(addr);
+        if b.is_exact() { Some(b.val) } else { None }
+    } else {
+        None
+    }
+}
+
+/// Reads an abstract byte from `addr`. On `$4016`/`$4017`, bits 1..4 are always
+/// known 0 (`mask = 0x1E`), bit 0 is known when `joy_exact` and `shift.bit_known(0)`
+/// is known, and open-bus bits 5..7 stay unknown (zero forks).
+fn abs_read_byte(prg: &[u8], st: &AbsState, addr: u16, out: &mut Vec<AbsByte>)
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.AbsReadByteSound prg.now st.now addr out.old out.new }
+{
+    let joy_exact = st.dmc_active == TB_FALSE
+        && st.strobe == TB_FALSE
+        && st.regs.pc_known
+        && st.regs.pc != 0x4016
+        && st.regs.pc != 0x4017;
+    if addr < 0x2000 {
+        out.push(st.ram_at(addr));
+    } else if addr >= 0x8000 {
+        out.push(AbsByte::exact(prg_read(prg, addr)));
+    } else if addr == 0x4016 {
+        let b0 = if joy_exact { st.shift0.bit_known(0) } else { TB_ANY };
+        out.push(AbsByte { val: 0, mask: 0x1E }.set_bit_tb(0, b0));
+    } else if addr == 0x4017 {
+        let b0 = if joy_exact { st.shift1.bit_known(0) } else { TB_ANY };
+        out.push(AbsByte { val: 0, mask: 0x1E }.set_bit_tb(0, b0));
+    } else {
+        out.push(AbsByte::unknown());
+    }
+}
+
+/// Emits finished instruction successor nodes, splitting across `leaves` if
+/// this instruction performed a clean `$4016` `strobe: true -> false` latch.
+fn emit_instr_out(
+    cur: &ExecNode,
+    acc: AbsBus,
+    regs_list: &[AbsRegs],
+    leaves: &[InputLeaf],
+    is_rti: bool,
+    out: &mut Vec<StepOut>,
+)
+    requires small_cycles { acc.cycles < 16 }
+    requires valid_oe { acc.prev_oe ≤ 2 }
+    ensures sem { specs.EmitInstrOutSound cur.now acc regs_list.now leaves.now is_rti out.old out.new }
+{
+    let mut i: usize = 0;
+    while i < regs_list.len() {
+        let base_st = acc.finish(&cur.st, regs_list[i]);
+        if acc.did_latch && base_st.dmc_active == TB_FALSE && !cur.latched && !leaves.is_empty() {
+            let mut k: usize = 0;
+            while k < leaves.len() {
+                let lf = leaves[k];
+                let mut s = base_st;
+                s.shift0 = AbsByte { val: lf.v0, mask: lf.m0 };
+                s.shift1 = AbsByte { val: lf.v1, mask: lf.m1 };
+                let start_known = ((lf.v0 & 0x08) != 0) || ((lf.v1 & 0x08) != 0);
+                let next_cost = if start_known { cur.cost.after_start_instr() } else { cur.cost.after_instr() };
+                out.push(StepOut {
+                    node: ExecNode {
+                        st: s,
+                        cost: next_cost,
+                        has_nmi: cur.has_nmi,
+                        latched: true,
+                        leaf_idx: lf.node_idx,
+                    },
+                    is_nmi: false,
+                    is_rti,
+                });
+                k += 1;
+            }
+        } else {
+            out.push(StepOut {
+                node: ExecNode {
+                    st: base_st,
+                    cost: cur.cost.after_instr(),
+                    has_nmi: cur.has_nmi,
+                    latched: cur.latched,
+                    leaf_idx: cur.leaf_idx,
+                },
+                is_nmi: false,
+                is_rti,
+            });
+        }
+        i += 1;
+    }
+}
+
+/// Applies a read/write/RMW operation at a known effective address `eff`.
+fn abs_apply_mem_known(
+    prg: &[u8],
+    cur: &ExecNode,
+    mut acc: AbsBus,
+    r: AbsRegs,
+    op: u8,
+    eff: u16,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+)
+    requires non_empty { 0 < length prg.now }
+    requires small_cycles { acc.cycles < 12 }
+    requires valid_oe { acc.prev_oe ≤ 2 }
+    ensures sem { specs.AbsApplyMemKnownSound prg.now cur.now acc r op eff leaves.now out.old out.new }
+{
+    if ops::is_store(op) {
+        let v = abs_ops::abs_store_byte(r, op);
+        acc.write(eff, v);
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+    } else if ops::is_rmw(op) {
+        let mut vals: Vec<AbsByte> = Vec::new();
+        abs_read_byte(prg, &cur.st, eff, &mut vals);
+        let mut i: usize = 0;
+        while i < vals.len() {
+            let mut acc_i = acc;
+            acc_i.read(eff);
+            let mut regs_out: Vec<AbsRegs> = Vec::new();
+            let new_v = abs_ops::abs_apply_rmw(r, op, vals[i], &mut regs_out);
+            acc_i.write(eff, vals[i]);
+            acc_i.write(eff, new_v);
+            emit_instr_out(cur, acc_i, &regs_out, leaves, false, out);
+            i += 1;
+        }
+    } else {
+        let mut vals: Vec<AbsByte> = Vec::new();
+        abs_read_byte(prg, &cur.st, eff, &mut vals);
+        acc.read(eff);
+        let mut regs_out: Vec<AbsRegs> = Vec::new();
+        let mut j: usize = 0;
+        while j < vals.len() {
+            abs_ops::abs_apply_read(r, op, vals[j], &mut regs_out);
+            j += 1;
+        }
+        emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+    }
+}
+
+/// Applies a read/write/RMW operation at an unknown pure-RAM address in `[lo .. lo + count)`
+/// (`lo + count <= 0x2000`) or pure PRG ROM (`is_rom == true`).
+fn abs_apply_mem_range(
+    cur: &ExecNode,
+    mut acc: AbsBus,
+    r: AbsRegs,
+    op: u8,
+    lo: u16,
+    count: usize,
+    is_rom: bool,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+)
+    requires small_cycles { acc.cycles < 12 }
+    requires valid_oe { acc.prev_oe ≤ 2 }
+    requires valid_range { is_rom ≡ true ⊎ ((lo + count ≤ 8192) × (count ≤ 256)) }
+    ensures sem { specs.AbsApplyMemRangeSound cur.now acc r op lo count is_rom leaves.now out.old out.new }
+{
+    if ops::is_store(op) {
+        if is_rom {
+            acc.write_rom_noop();
+        } else {
+            acc.write_ram_range(lo, count);
+        }
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+    } else if ops::is_rmw(op) {
+        acc.read_pure();
+        let mut regs_out: Vec<AbsRegs> = Vec::new();
+        let _ = abs_ops::abs_apply_rmw(r, op, AbsByte::unknown(), &mut regs_out);
+        if is_rom {
+            acc.write_rom_noop();
+            acc.write_rom_noop();
+        } else {
+            acc.write_ram_range(lo, count);
+            acc.write_ram_range(lo, count);
+        }
+        emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+    } else {
+        acc.read_pure();
+        let mut regs_out: Vec<AbsRegs> = Vec::new();
+        abs_ops::abs_apply_read(r, op, AbsByte::unknown(), &mut regs_out);
+        emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+    }
+}
+
+fn abs_step_imp_imm(
+    prg: &[u8],
+    cur: &ExecNode,
+    mode: u8,
+    op: u8,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc_known { cur.now.st.regs.pc_known ≡ true }
+    requires in_group { mode ≤ 1 }
+    ensures sem { specs.AbsStepGroupSound prg.now cur.now mode op leaves.now result out.old out.new }
+{
+    let pc0 = cur.st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let mut acc = AbsBus::init(&cur.st);
+    acc.read(pc0);
+    acc.read(pc1);
+    let mut r = cur.st.regs;
+    let mut regs_out: Vec<AbsRegs> = Vec::new();
+    if mode == decode::MODE_IMP {
+        r.pc = pc1;
+        abs_ops::abs_apply_imp(r, op, &mut regs_out);
+    } else {
+        r.pc = pc0.wrapping_add(2);
+        let mut vals: Vec<AbsByte> = Vec::new();
+        abs_read_byte(prg, &cur.st, pc1, &mut vals);
+        let mut i: usize = 0;
+        while i < vals.len() {
+            abs_ops::abs_apply_read(r, op, vals[i], &mut regs_out);
+            i += 1;
+        }
+    }
+    emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+    true
+}
+
+fn abs_step_zp_modes(
+    prg: &[u8],
+    cur: &ExecNode,
+    mode: u8,
+    op: u8,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc_known { cur.now.st.regs.pc_known ≡ true }
+    requires in_group { (2 ≤ mode) × (mode ≤ 9) }
+    ensures sem { specs.AbsStepGroupSound prg.now cur.now mode op leaves.now result out.old out.new }
+{
+    let pc0 = cur.st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let Some(b1) = read_exact_code(prg, &cur.st, pc1) else { return false };
+    let mut acc = AbsBus::init(&cur.st);
+    acc.read(pc0);
+    acc.read(pc1);
+    let mut r = cur.st.regs;
+    r.pc = pc0.wrapping_add(2);
+    if mode <= decode::MODE_ZP_RMW {
+        abs_apply_mem_known(prg, cur, acc, r, op, b1 as u16, leaves, out);
+        true
+    } else {
+        acc.read(b1 as u16);
+        let idx = if mode <= decode::MODE_ZPX_RMW { cur.st.regs.x } else { cur.st.regs.y };
+        if idx.is_exact() {
+            let eff = b1.wrapping_add(idx.val) as u16;
+            abs_apply_mem_known(prg, cur, acc, r, op, eff, leaves, out);
+        } else {
+            abs_apply_mem_range(cur, acc, r, op, 0, 256, false, leaves, out);
+        }
+        true
+    }
+}
+
+fn abs_step_abs_modes(
+    prg: &[u8],
+    cur: &ExecNode,
+    mode: u8,
+    op: u8,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc_known { cur.now.st.regs.pc_known ≡ true }
+    requires in_group { (10 ≤ mode) × (mode ≤ 18) }
+    ensures sem { specs.AbsStepGroupSound prg.now cur.now mode op leaves.now result out.old out.new }
+{
+    let pc0 = cur.st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let pc2 = pc0.wrapping_add(2);
+    let Some(b1) = read_exact_code(prg, &cur.st, pc1) else { return false };
+    let Some(b2) = read_exact_code(prg, &cur.st, pc2) else { return false };
+    let base = u16_of(b1, b2);
+    let mut acc = AbsBus::init(&cur.st);
+    acc.read(pc0);
+    acc.read(pc1);
+    acc.read(pc2);
+    let mut r = cur.st.regs;
+    r.pc = pc0.wrapping_add(3);
+    if mode <= decode::MODE_ABS_RMW {
+        abs_apply_mem_known(prg, cur, acc, r, op, base, leaves, out);
+        return true;
+    }
+    let idx = if mode <= decode::MODE_ABX_RMW { cur.st.regs.x } else { cur.st.regs.y };
+    if idx.is_exact() {
+        let need_dummy = ops::is_store(op) || ops::is_rmw(op) || page_crossed(b1, idx.val);
+        if need_dummy {
+            acc.read(unfixed_addr(b1, b2, idx.val));
+        }
+        let eff = base.wrapping_add(idx.val as u16);
+        abs_apply_mem_known(prg, cur, acc, r, op, eff, leaves, out);
+        true
+    } else if acc.prev_oe == 0 && base < 0x1F00 {
+        acc.read_pure();
+        abs_apply_mem_range(cur, acc, r, op, base, 256, false, leaves, out);
+        true
+    } else if acc.prev_oe == 0 && base >= 0x8000 && base <= 0xFEFF {
+        acc.read_pure();
+        abs_apply_mem_range(cur, acc, r, op, 0, 0, true, leaves, out);
+        true
+    } else {
+        false
+    }
+}
+
+fn abs_step_ind_modes(
+    prg: &[u8],
+    cur: &ExecNode,
+    mode: u8,
+    op: u8,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc_known { cur.now.st.regs.pc_known ≡ true }
+    requires in_group { (19 ≤ mode) × (mode ≤ 24) }
+    ensures sem { specs.AbsStepGroupSound prg.now cur.now mode op leaves.now result out.old out.new }
+{
+    let pc0 = cur.st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let Some(b1) = read_exact_code(prg, &cur.st, pc1) else { return false };
+    let mut acc = AbsBus::init(&cur.st);
+    acc.read(pc0);
+    acc.read(pc1);
+    let mut r = cur.st.regs;
+    r.pc = pc0.wrapping_add(2);
+    if mode <= decode::MODE_IZX_RMW {
+        if !cur.st.regs.x.is_exact() { return false; }
+        let ptr = b1.wrapping_add(cur.st.regs.x.val);
+        let ptr1 = ptr.wrapping_add(1);
+        acc.read(b1 as u16);
+        acc.read(ptr as u16);
+        acc.read(ptr1 as u16);
+        let lo = cur.st.ram_at(ptr as u16);
+        let hi = cur.st.ram_at(ptr1 as u16);
+        if !lo.is_exact() || !hi.is_exact() { return false; }
+        abs_apply_mem_known(prg, cur, acc, r, op, u16_of(lo.val, hi.val), leaves, out);
+        true
+    } else {
+        let b1_next = b1.wrapping_add(1);
+        acc.read(b1 as u16);
+        acc.read(b1_next as u16);
+        let lo = cur.st.ram_at(b1 as u16);
+        let hi = cur.st.ram_at(b1_next as u16);
+        if !lo.is_exact() || !hi.is_exact() { return false; }
+        let base = u16_of(lo.val, hi.val);
+        if cur.st.regs.y.is_exact() {
+            let yv = cur.st.regs.y.val;
+            if ops::is_store(op) || ops::is_rmw(op) || page_crossed(lo.val, yv) {
+                acc.read(unfixed_addr(lo.val, hi.val, yv));
+            }
+            abs_apply_mem_known(prg, cur, acc, r, op, base.wrapping_add(yv as u16), leaves, out);
+            true
+        } else if base < 0x1F00 {
+            acc.read_pure();
+            abs_apply_mem_range(cur, acc, r, op, base, 256, false, leaves, out);
+            true
+        } else if base >= 0x8000 && base <= 0xFEFF {
+            acc.read_pure();
+            abs_apply_mem_range(cur, acc, r, op, 0, 0, true, leaves, out);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn abs_step_rel_mode(
+    prg: &[u8],
+    cur: &ExecNode,
+    op: u8,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc_known { cur.now.st.regs.pc_known ≡ true }
+    ensures sem { specs.AbsStepGroupSound prg.now cur.now 25 op leaves.now result out.old out.new }
+{
+    let pc0 = cur.st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let pc2 = pc0.wrapping_add(2);
+    let Some(b1) = read_exact_code(prg, &cur.st, pc1) else { return false };
+    let mut acc = AbsBus::init(&cur.st);
+    acc.read(pc0);
+    acc.read(pc1);
+    let taken = abs_ops::abs_branch_taken(cur.st.regs.p, op);
+    if taken != TB_TRUE {
+        let mut r_nt = cur.st.regs;
+        r_nt.p = abs_ops::abs_refine_branch(r_nt.p, op, false);
+        r_nt.pc = pc2;
+        let regs_list = [r_nt];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+    }
+    if taken != TB_FALSE {
+        let mut acc_t = acc;
+        let target = ops::branch_target(pc2, b1);
+        acc_t.read(pc2);
+        if (target >> 8) != (pc2 >> 8) {
+            let unfixed = u16_of((target % 256) as u8, (pc2 >> 8) as u8);
+            acc_t.read(unfixed);
+        }
+        let mut r_t = cur.st.regs;
+        r_t.p = abs_ops::abs_refine_branch(r_t.p, op, true);
+        r_t.pc = target;
+        let regs_list = [r_t];
+        emit_instr_out(cur, acc_t, &regs_list, leaves, false, out);
+    }
+    true
+}
+
+fn abs_step_rts_rti(
+    cur: &ExecNode,
+    mut acc: AbsBus,
+    mode: u8,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires pc_known { cur.now.st.regs.pc_known ≡ true }
+    requires small_cycles { acc.cycles < 8 }
+    requires valid_oe { acc.prev_oe ≤ 2 }
+    requires in_group { (mode ≡ 29) ⊎ (mode ≡ 30) }
+    ensures sem { specs.AbsStepRtsRtiSound cur.now acc mode leaves.now result out.old out.new }
+{
+    let mut r = cur.st.regs;
+    if !r.s.is_exact() { return false; }
+    let s0 = r.s.val;
+    let s1 = s0.wrapping_add(1);
+    let s2 = s0.wrapping_add(2);
+    if mode == decode::MODE_RTS {
+        let lo = cur.st.ram_at(stack_addr(s1));
+        let hi = cur.st.ram_at(stack_addr(s2));
+        if !lo.is_exact() || !hi.is_exact() { return false; }
+        let ret = u16_of(lo.val, hi.val);
+        acc.read(stack_addr(s0));
+        acc.read(stack_addr(s1));
+        acc.read(stack_addr(s2));
+        acc.read(ret);
+        r.s = AbsByte::exact(s2);
+        r.pc = ret.wrapping_add(1);
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+        true
+    } else {
+        let s3 = s0.wrapping_add(3);
+        let pv = cur.st.ram_at(stack_addr(s1));
+        let lo = cur.st.ram_at(stack_addr(s2));
+        let hi = cur.st.ram_at(stack_addr(s3));
+        if !lo.is_exact() || !hi.is_exact() { return false; }
+        acc.read(stack_addr(s0));
+        acc.read(stack_addr(s1));
+        acc.read(stack_addr(s2));
+        acc.read(stack_addr(s3));
+        r.p = pv.set_bit_tb(5, TB_TRUE).set_bit_tb(4, TB_FALSE);
+        r.s = AbsByte::exact(s3);
+        r.pc = u16_of(lo.val, hi.val);
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, true, out);
+        true
+    }
+}
+
+fn abs_step_ctrl_modes(
+    prg: &[u8],
+    cur: &ExecNode,
+    mode: u8,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc_known { cur.now.st.regs.pc_known ≡ true }
+    requires in_group { (26 ≤ mode) × (mode ≤ 30) }
+    ensures sem { specs.AbsStepCtrlSound prg.now cur.now mode leaves.now result out.old out.new }
+{
+    let pc0 = cur.st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let pc2 = pc0.wrapping_add(2);
+    let mut acc = AbsBus::init(&cur.st);
+    acc.read(pc0);
+    acc.read(pc1);
+    if mode >= decode::MODE_RTS {
+        return abs_step_rts_rti(cur, acc, mode, leaves, out);
+    }
+    let mut r = cur.st.regs;
+    let Some(b1) = read_exact_code(prg, &cur.st, pc1) else { return false };
+    let Some(b2) = read_exact_code(prg, &cur.st, pc2) else { return false };
+    if mode == decode::MODE_JMP_ABS {
+        acc.read(pc2);
+        r.pc = u16_of(b1, b2);
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+        true
+    } else if mode == decode::MODE_JMP_IND {
+        let p0 = u16_of(b1, b2);
+        let p1 = u16_of(b1.wrapping_add(1), b2);
+        acc.read(pc2);
+        acc.read(p0);
+        acc.read(p1);
+        let Some(tlo) = read_exact_code(prg, &cur.st, p0) else { return false };
+        let Some(thi) = read_exact_code(prg, &cur.st, p1) else { return false };
+        r.pc = u16_of(tlo, thi);
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+        true
+    } else {
+        if !r.s.is_exact() { return false; }
+        let s0 = r.s.val;
+        let s1 = s0.wrapping_sub(1);
+        acc.read(stack_addr(s0));
+        acc.write(stack_addr(s0), AbsByte::exact((pc2 >> 8) as u8));
+        acc.write(stack_addr(s1), AbsByte::exact((pc2 % 256) as u8));
+        acc.read(pc2);
+        r.s = AbsByte::exact(s0.wrapping_sub(2));
+        r.pc = u16_of(b1, b2);
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+        true
+    }
+}
+
+fn abs_step_stack_brk(
+    prg: &[u8],
+    cur: &ExecNode,
+    mode: u8,
+    op: u8,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc_known { cur.now.st.regs.pc_known ≡ true }
+    requires in_group { (31 ≤ mode) × (mode ≤ 33) }
+    ensures sem { specs.AbsStepGroupSound prg.now cur.now mode op leaves.now result out.old out.new }
+{
+    let pc0 = cur.st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let mut r = cur.st.regs;
+    if !r.s.is_exact() { return false; }
+    let s0 = r.s.val;
+    let mut acc = AbsBus::init(&cur.st);
+    acc.read(pc0);
+    acc.read(pc1);
+    if mode == decode::MODE_PUSH {
+        let val = abs_ops::abs_push_val(r, op);
+        acc.write(stack_addr(s0), val);
+        r.s = AbsByte::exact(s0.wrapping_sub(1));
+        r.pc = pc1;
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+        true
+    } else if mode == decode::MODE_PULL {
+        let s1 = s0.wrapping_add(1);
+        let val = cur.st.ram_at(stack_addr(s1));
+        acc.read(stack_addr(s0));
+        acc.read(stack_addr(s1));
+        r.s = AbsByte::exact(s1);
+        r.pc = pc1;
+        let mut regs_out: Vec<AbsRegs> = Vec::new();
+        abs_ops::abs_pull_regs(r, op, val, &mut regs_out);
+        emit_instr_out(cur, acc, &regs_out, leaves, false, out);
+        true
+    } else {
+        let pc2 = pc0.wrapping_add(2);
+        let s1 = s0.wrapping_sub(1);
+        let s2 = s0.wrapping_sub(2);
+        let p_push = r.p.set_bit_tb(5, TB_TRUE).set_bit_tb(4, TB_TRUE);
+        acc.write(stack_addr(s0), AbsByte::exact((pc2 >> 8) as u8));
+        acc.write(stack_addr(s1), AbsByte::exact((pc2 % 256) as u8));
+        acc.write(stack_addr(s2), p_push);
+        acc.read(0xFFFE);
+        acc.read(0xFFFF);
+        r.s = AbsByte::exact(s0.wrapping_sub(3));
+        r.p = r.p.set_bit_tb(2, TB_TRUE);
+        r.pc = u16_of(prg_read(prg, 0xFFFE), prg_read(prg, 0xFFFF));
+        let regs_list = [r];
+        emit_instr_out(cur, acc, &regs_list, leaves, false, out);
+        true
+    }
+}
+
+/// Abstract instruction step covering every concrete `StepInstr` out of `cur`.
+/// Returns `false` if `OfficialAt` cannot be guaranteed or the step cannot be
+/// over-approximated without losing control flow.
+pub fn abs_step_instr(
+    prg: &[u8],
+    cur: &ExecNode,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.AbsStepInstrSound prg.now cur.now leaves.now result out.old out.new }
+{
+    if !cur.st.regs.pc_known {
+        return false;
+    }
+    let Some(opcode) = read_exact_code(prg, &cur.st, cur.st.regs.pc) else {
+        return false;
+    };
+    let Some((mode, op)) = decode::decode_official(opcode) else {
+        return false;
+    };
+    if mode <= decode::MODE_IMM {
+        abs_step_imp_imm(prg, cur, mode, op, leaves, out)
+    } else if mode <= decode::MODE_ZPY_W {
+        abs_step_zp_modes(prg, cur, mode, op, leaves, out)
+    } else if mode <= decode::MODE_ABY_RMW {
+        abs_step_abs_modes(prg, cur, mode, op, leaves, out)
+    } else if mode <= decode::MODE_IZY_RMW {
+        abs_step_ind_modes(prg, cur, mode, op, leaves, out)
+    } else if mode == decode::MODE_REL {
+        abs_step_rel_mode(prg, cur, op, leaves, out)
+    } else if mode <= decode::MODE_RTI {
+        abs_step_ctrl_modes(prg, cur, mode, leaves, out)
+    } else {
+        abs_step_stack_brk(prg, cur, mode, op, leaves, out)
+    }
+}
+
+/// Abstract `EvTick` transition (enabled whenever `min_until_tick == 0`).
+pub fn abs_step_tick(cur: &ExecNode) -> StepOut
+    ensures sem { specs.AbsStepTickSound cur.now result }
+{
+    let mut st = cur.st;
+    st.vblank = TB_TRUE;
+    st.nmi_pending = tb_or(st.nmi_pending, st.nmi_enabled);
+    st.min_until_tick = next_min_until_tick(st.dmc_active);
+    StepOut {
+        node: ExecNode {
+            st,
+            cost: cur.cost.after_tick(),
+            has_nmi: cur.has_nmi,
+            latched: cur.latched,
+            leaf_idx: cur.leaf_idx,
+        },
+        is_nmi: false,
+        is_rti: false,
+    }
+}
+
+fn push_interrupt_stack(st: &mut AbsState)
+    ensures sem { specs.PushInterruptStackSound st.old st.new }
+{
+    if st.regs.s.is_exact() {
+        let s0 = st.regs.s.val;
+        let s1 = s0.wrapping_sub(1);
+        let s2 = s0.wrapping_sub(2);
+        let hi = if st.regs.pc_known { AbsByte::exact((st.regs.pc >> 8) as u8) } else { AbsByte::unknown() };
+        let lo = if st.regs.pc_known { AbsByte::exact((st.regs.pc % 256) as u8) } else { AbsByte::unknown() };
+        let p_push = st.regs.p.set_bit_tb(5, TB_TRUE).set_bit_tb(4, TB_FALSE);
+        st.set_ram(stack_addr(s0), hi);
+        st.set_ram(stack_addr(s1), lo);
+        st.set_ram(stack_addr(s2), p_push);
+        st.regs.s = AbsByte::exact(s0.wrapping_sub(3));
+    } else {
+        let mut k: usize = 0;
+        while k < 256 {
+            st.ram_val[0x0100 + k] = 0;
+            st.ram_mask[0x0100 + k] = 0;
+            k += 1;
+        }
+        st.regs.s = AbsByte::unknown();
+    }
+    st.regs.p = st.regs.p.set_bit_tb(2, TB_TRUE);
+}
+
+/// Abstract `EvNmi` transition (enabled whenever `nmi_pending != False` and `nmi_inhibit != True`).
+pub fn abs_step_nmi(prg: &[u8], cur: &ExecNode) -> StepOut
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.AbsStepNmiSound prg.now cur.now result }
+{
+    let mut st = cur.st;
+    push_interrupt_stack(&mut st);
+    st.regs.pc = u16_of(prg_read(prg, 0xFFFA), prg_read(prg, 0xFFFB));
+    st.regs.pc_known = true;
+    st.nmi_pending = TB_FALSE;
+    st.nmi_inhibit = TB_FALSE;
+    st.min_until_tick = next_min_until_tick(st.dmc_active);
+    StepOut {
+        node: ExecNode {
+            st,
+            cost: cur.cost,
+            has_nmi: true,
+            latched: cur.latched,
+            leaf_idx: cur.leaf_idx,
+        },
+        is_nmi: true,
+        is_rti: false,
+    }
+}
+
+/// Abstract `EvIrq` transition (enabled whenever `I` flag is not known `1`).
+pub fn abs_step_irq(prg: &[u8], cur: &ExecNode) -> StepOut
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.AbsStepIrqSound prg.now cur.now result }
+{
+    let mut st = cur.st;
+    push_interrupt_stack(&mut st);
+    st.regs.pc = u16_of(prg_read(prg, 0xFFFE), prg_read(prg, 0xFFFF));
+    st.regs.pc_known = true;
+    st.nmi_inhibit = TB_FALSE;
+    StepOut {
+        node: ExecNode {
+            st,
+            cost: cur.cost,
+            has_nmi: cur.has_nmi,
+            latched: cur.latched,
+            leaf_idx: cur.leaf_idx,
+        },
+        is_nmi: false,
+        is_rti: false,
+    }
+}
+
+/// Abstract single-step covering ALL four `LStep` transitions (`EvInstr`,
+/// `EvTick`, `EvNmi`, `EvIrq`) out of `cur`.
+pub fn abs_step_all(
+    prg: &[u8],
+    cur: &ExecNode,
+    leaves: &[InputLeaf],
+    out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { specs.AbsStepAllSound prg.now cur.now leaves.now result out.old out.new }
+{
+    if !abs_step_instr(prg, cur, leaves, out) {
+        return false;
+    }
+    if cur.st.min_until_tick == 0 {
+        out.push(abs_step_tick(cur));
+    }
+    if cur.st.nmi_pending != TB_FALSE && cur.st.nmi_inhibit != TB_TRUE {
+        out.push(abs_step_nmi(prg, cur));
+    }
+    if cur.st.regs.p.bit_known(2) != TB_TRUE {
+        out.push(abs_step_irq(prg, cur));
+    }
+    true
+}

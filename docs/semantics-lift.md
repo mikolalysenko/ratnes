@@ -1,10 +1,10 @@
 # Formal Semantics of the Lifted Machine **L** and Certificate Checker (`crates/lift`)
 
 This document describes the lifted NES machine **L**, the game lower-bound
-property, the statement of Theorem R1 linking `Nes::cycle` to **L**, and (in
-subsequent phases) the proved interpreter, abstract interpreter, certificate
-checker, and Theorem R3. See [optimality.md](optimality.md) for the overall
-proof architecture (issue #25).
+property, the statement of Theorem R1 linking `Nes::cycle` to **L**, and the
+proved interpreter, bit-level abstract interpreter, certificate checker, and
+Theorem R3. See [optimality.md](optimality.md) for the overall proof
+architecture (issue #25).
 
 ## 1. The lifted machine **L** ([`crates/lift/specs/Machine.antt`](../crates/lift/specs/Machine.antt))
 
@@ -145,3 +145,314 @@ imply `ConsoleGameBound h prg goal T wait_for_start`.
 
 The prerequisites needed from `crates/cpu`, `crates/ppu`, and `crates/nes` to
 discharge `R1Statement h` are listed in full in `crates/lift/specs/Machine.antt`.
+
+## 4. The proved interpreter of **L** ([`crates/lift/src/`](../crates/lift/src/), [`crates/lift/specs/Interp.antt`](../crates/lift/specs/Interp.antt))
+
+An executable instruction-level interpreter of **L** in plain `#![total]` Rattle
+(zero `#[partial]`, zero axioms) is proved equal to `Machine.antt`:
+
+- [`crates/lift/src/state.rt`](../crates/lift/src/state.rt): concrete plain-data
+  types (`Regs`, `Pads`, `Ports`, `LState`, `Oracle`), memory reads (`prg_read`,
+  `ram_read`, `port_shift_val`, `joy_port_exact`, `read_byte`), and non-instruction
+  transitions (`power_on`, `step_tick`, `step_nmi`, `step_irq`). Each carries an
+  `ensures sem` clause matching its `Machine.antt` counterpart (`l_power_on`,
+  `StepTick`, `StepNmi`, `StepIrq`, `oracle_mem`).
+- [`crates/lift/src/decode.rt`](../crates/lift/src/decode.rt): 256-entry
+  `ADDR_MODE` and `OPCODE_OP` tables (`255` for the 105 unofficial opcodes).
+  [`crates/lift/proofs/DecodeProofs.antt`](../crates/lift/proofs/DecodeProofs.antt)
+  proves `decode_official` agrees identically with
+  `Rattle.cpu.specs.Instructions.decode_official` on all 256 byte values (`0..255`).
+- [`crates/lift/src/ops.rt`](../crates/lift/src/ops.rt): ALU, shift/rotate,
+  compare, load/store, flag, implied, and branch helpers, proved in
+  [`crates/lift/proofs/OpsProofs.antt`](../crates/lift/proofs/OpsProofs.antt)
+  against `crates/cpu/specs/Ops.antt` and `Instructions.antt`.
+- [`crates/lift/src/bus.rt`](../crates/lift/src/bus.rt): zero-allocation bus
+  side-effect accumulator `BusAcc` (`init`, `read`, `write`, `finish`), proved in
+  [`crates/lift/proofs/InterpProofs.antt`](../crates/lift/proofs/InterpProofs.antt)
+  (`bus_acc_finish_eq_finish_instr`) to compute `apply_trace`, `last_enables_nmi`,
+  `cycles_instr`, and `finish_instr_state` identically.
+- [`crates/lift/src/step.rt`](../crates/lift/src/step.rt): `step_instr` over all
+  151 official opcodes (unofficial opcodes return `None`), proved in
+  [`crates/lift/proofs/StepProofs.antt`](../crates/lift/proofs/StepProofs.antt)
+  (`step-step_instr-returns-clause-sem`) to satisfy both:
+  - `Some(next) => step_instr_spec prg st pads oracle next × StepInstr prg st pads next`
+  - `None => decode_official (oracle_mem prg st pads oracle st.regs.pc) ≡ none`
+
+### Localization of `crates/cpu/specs` dependencies (`JSR` read ordering)
+
+All direct references to `crates/cpu/specs` instruction/interrupt definitions
+(`exec_instr`, `trace_instr`, `cycles_instr`, `exec_nmi`, `trace_nmi`, `exec_irq`,
+`trace_irq`, `exec_reset`) are isolated in the adapter section of
+`crates/lift/specs/Machine.antt` (`cpu_exec_instr_regs`, `cpu_trace_instr`,
+`cpu_cycles_instr`, `cpu_exec_nmi_regs`, `cpu_trace_nmi`, `cpu_exec_irq_regs`,
+`cpu_trace_irq`, `cpu_exec_reset_regs`).
+
+The only code and proof items sensitive to whether `JSR` reads `pc + 2` before
+or after pushing the return address to the stack are:
+- `step_ctrl_modes` (`MODE_JSR` arm) in [`crates/lift/src/step.rt`](../crates/lift/src/step.rt),
+- the `MJsr` arm of `step-step_ctrl_modes-returns-clause-sem` in
+  [`crates/lift/proofs/StepProofs.antt`](../crates/lift/proofs/StepProofs.antt),
+- `abs_step_ctrl_modes` (`MODE_JSR` arm) in [`crates/lift/src/abs_step.rt`](../crates/lift/src/abs_step.rt), and
+- the `MJsr` arm of `abs_step-abs_step_ctrl_modes-returns-clause-sem` in
+  [`crates/lift/proofs/AbsStepProofs.antt`](../crates/lift/proofs/AbsStepProofs.antt).
+
+## 5. Binary Certificate Format (`RLFT` v1 — Stable)
+
+This format is fixed and stable across both whole-byte and bit-level
+certificates (unchanged between Phases C and D). Untrusted search and
+abstract-interpretation tools (`tools/lift/abs`, `tools/lift/vsa`) may emit
+certificates directly in this format.
+
+All multi-byte integers are **little-endian**. Every table consists of
+**fixed-size records** laid out contiguously immediately after the 64-byte
+header, with no padding between tables and no trailing bytes.
+
+### Encodings
+
+- **Byte constraint `(val: u8, mask: u8)`**: constrains a concrete byte `b` to
+  satisfy `(b & mask) == val`. Canonical form is mandatory: `(val & !mask) == 0`.
+  - `(0x00, 0x00)`: unconstrained (unknown byte).
+  - `(v, 0xFF)`: exact known byte `b == v`.
+  - Partial `mask` (`0x01..=0xFE`): known bits (accepted on all member
+    registers, RAM entries, shift registers, and `InputNodeRec` bit-split
+    leaves).
+- **`TriBool: u8`**: `0 = False`, `1 = True`, `2 = Any` (values `> 2` rejected).
+
+### File Layout
+
+```text
+Offset 0                                       : Header        (64 bytes)
+Offset 64                                      : GoalRec[]     (goal_count   *  4 bytes)
+Offset 64 + 4*G                                : MemberRec[]   (member_count * 56 bytes)
+Offset 64 + 4*G + 56*M                         : RamRec[]      (ram_count    *  4 bytes)
+Offset 64 + 4*G + 56*M + 4*R                   : InputNodeRec[](input_count  * 16 bytes)
+Offset 64 + 4*G + 56*M + 4*R + 16*I            : TargetRec[]   (target_count *  4 bytes)
+```
+
+Total byte length must equal `64 + 4*G + 56*M + 4*R + 16*I + 4*E` exactly.
+
+### Header (64 bytes)
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 4 | `[u8; 4]` | `magic` | ASCII `"RLFT"` (`52 4C 46 54`). |
+| 4 | 2 | `u16` | `version` | Must be `1`. |
+| 6 | 2 | `u16` | `flags` | Bit 0: `wait_for_start` (`1` = count from first Start press; `0` = count all ticks from power-on). Bits 1–15 must be `0`. |
+| 8 | 4 | `u32` | `bound_t` | Claimed lower bound **T** (frames). |
+| 12 | 4 | `u32` | `init_member` | Member index (`< member_count`) covering `(not wait_for_start, l_power_on prg)` with `h ≥ bound_t`. |
+| 16 | 4 | `u32` | `all_states_member` | Member index (`< member_count`) of the `AllStates` member (`h == 0`, `kind == KIND_ZERO`, all fields unconstrained, `ram_len == 0`). |
+| 20 | 4 | `u32` | `max_nodes` | Per-member abstract worklist node budget (`1 ..= 1_048_576`). |
+| 24 | 4 | `u32` | `goal_count` | Number of `GoalRec` records (`≥ 1`). |
+| 28 | 4 | `u32` | `member_count` | Number of `MemberRec` records (`≥ 1`). |
+| 32 | 4 | `u32` | `ram_count` | Number of `RamRec` records. |
+| 36 | 4 | `u32` | `input_count` | Number of `InputNodeRec` records. |
+| 40 | 4 | `u32` | `target_count` | Number of `TargetRec` records. |
+| 44 | 4 | `u32` | `prg_len` | Expected PRG ROM length in bytes (`0` = unchecked; else must equal `prg.len()`). |
+| 48 | 16 | `[u8; 16]` | `reserved` | Must be all `0`. |
+
+### `GoalRec` (4 bytes)
+
+Conjunction of RAM bit-mask constraints defining the concrete goal predicate:
+`goal_holds(goals, ram) ⇔ ∀ g ∈ goals, (ram[g.addr] & g.mask) == g.val`.
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 2 | `u16` | `addr` | Internal RAM offset (`0 ..= 2047`). |
+| 2 | 1 | `u8` | `val` | Required masked bit values (`(val & !mask) == 0`). |
+| 3 | 1 | `u8` | `mask` | Bit mask (`mask != 0`; `0xFF` for exact byte match). |
+
+### `MemberRec` (56 bytes)
+
+Each member `i` (`0 .. member_count`) describes a set of concrete `(started, LState)`
+pairs, a potential `h`, and how its outgoing transitions are witnessed.
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 4 | `u32` | `h` | Lower bound on frames remaining from any concrete state in this member. |
+| 4 | 1 | `u8` | `kind` | Transition witness kind (see table below). |
+| 5 | 1 | `u8` | `pc_known` | `0` = PC unconstrained (`pc` must be `0`); `1` = PC exact (`pc`). |
+| 6 | 2 | `u16` | `pc` | Exact 16-bit program counter when `pc_known == 1`. |
+| 8 | 2 | `u16` | `stop_pc` | For `KIND_UNTIL_PC`: stop PC. For `KIND_SPLIT`: split selector (see below). Otherwise `0`. |
+| 10 | 1 | `u8` | `split_bit` | For `KIND_SPLIT` on RAM/reg: bit index `0..=7`. Otherwise `0`. |
+| 11 | 1 | `u8` | `started` | `TriBool` for whether Start has already been held. |
+| 12 | 2 | `u8, u8` | `a_val, a_mask` | `AbsByte` for `A`. |
+| 14 | 2 | `u8, u8` | `x_val, x_mask` | `AbsByte` for `X`. |
+| 16 | 2 | `u8, u8` | `y_val, y_mask` | `AbsByte` for `Y`. |
+| 18 | 2 | `u8, u8` | `s_val, s_mask` | `AbsByte` for `S`. |
+| 20 | 2 | `u8, u8` | `p_val, p_mask` | `AbsByte` for `P` (each bit is a 3-valued flag). |
+| 22 | 2 | `u8, u8` | `shift0_val, shift0_mask` | `AbsByte` for `ports.shift0`. |
+| 24 | 2 | `u8, u8` | `shift1_val, shift1_mask` | `AbsByte` for `ports.shift1`. |
+| 26 | 1 | `u8` | `nmi_enabled` | `TriBool`. |
+| 27 | 1 | `u8` | `vblank` | `TriBool`. |
+| 28 | 1 | `u8` | `nmi_pending` | `TriBool`. |
+| 29 | 1 | `u8` | `nmi_inhibit` | `TriBool`. |
+| 30 | 1 | `u8` | `strobe` | `TriBool`. |
+| 31 | 1 | `u8` | `dmc_active` | `TriBool`. |
+| 32 | 4 | `u32` | `min_until_tick` | Concrete `st.until_tick ≥ min_until_tick` (`0` = unconstrained). |
+| 36 | 4 | `u32` | `ram_start` | Start index in `RamRec[]` (`ram_start + ram_len ≤ ram_count`). |
+| 40 | 2 | `u16` | `ram_len` | Count of `RamRec` entries (`0 ..= 2048`), strictly ascending by `addr`. |
+| 42 | 2 | `u16` | `default_target_len` | For stepped kinds: length in `TargetRec[]` for paths finishing without latching `$4016`. Otherwise `0`. |
+| 44 | 4 | `u32` | `aux0` | Stepped kinds: `input_root` (`< input_count`, or `0xFFFF_FFFF` for no input tree). `KIND_SPLIT`: `child_zero` (`> i`). `KIND_ZERO`: `0`. |
+| 48 | 4 | `u32` | `aux1` | Stepped kinds: `default_target_start` (`aux1 + default_target_len ≤ target_count`). `KIND_SPLIT`: `child_one` (`> i`). `KIND_ZERO`: `0`. |
+| 52 | 4 | `u32` | `reserved` | Must be `0`. |
+
+#### Member `kind` values
+
+| Value | Name | Semantics |
+|---:|---|---|
+| `0` | `KIND_ZERO` | Requires `h == 0`. Vacuously closed (no expansion). |
+| `1` | `KIND_UNTIL_NMI` | Abstractly steps from member `i` (requiring ≥ 1 concrete `LStep`) and stops immediately after `EvNmi`. Used for both the reset routine (`l_power_on` → first `NMI_VEC`) and NMI-entry-to-NMI-entry frames (`NMI_VEC` → next `NMI_VEC`, where normal runs and `$2002`-loop overrun frames merge at the same `NMI_VEC` member). |
+| `2` | `KIND_UNTIL_RTI` | Abstractly steps from member `i` through an `EvNmi` and stops immediately after the matching `RTI` (idle-to-idle certificates). |
+| `3` | `KIND_UNTIL_PC` | Abstractly steps from member `i` (≥ 1 `LStep`) and stops whenever `pc == stop_pc` (arbitrary cutpoint). |
+| `4` | `KIND_SPLIT` | Zero-step logical case split into `child_zero = aux0` and `child_one = aux1` with strict DAG order `i < child_zero < member_count` and `i < child_one < member_count`, `h(i) ≤ h(child_zero)`, `h(i) ≤ h(child_one)`, where `child_zero` subsumes `refine(i, stop_pc, split_bit, false)` and `child_one` subsumes `refine(i, stop_pc, split_bit, true)`. Supports arbitrary value-set partitions (`tools/lift/vsa`) and pre-step bit-splits (`tools/lift/abs`). |
+
+#### `KIND_SPLIT` selector encoding (`stop_pc`)
+
+- `0x0000 ..= 0x07FF`: RAM byte at `stop_pc`, bit `split_bit` (`0..=7`).
+- `0x1000 ..= 0x1006`: register `A, X, Y, S, P, shift0, shift1` respectively, bit `split_bit` (`0..=7`).
+- `0x2000 ..= 0x2006`: `TriBool` field `started, nmi_enabled, vblank, nmi_pending, nmi_inhibit, strobe, dmc_active` respectively (`split_bit` must be `0`).
+
+### `RamRec` (4 bytes)
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 2 | `u16` | `addr` | RAM offset (`0 ..= 2047`). Strictly ascending within a member's slice. |
+| 2 | 1 | `u8` | `val` | Known bit values (`(val & !mask) == 0`). |
+| 3 | 1 | `u8` | `mask` | Non-zero bit mask (`1..=0xFF`). |
+
+Any RAM address not listed in a member's `RamRec` slice is unconstrained `(0x00, 0x00)`.
+
+### `InputNodeRec` (16 bytes)
+
+A finite DAG binary bit-split tree partitioning all 65,536 `(pad0, pad1)` pairs
+at the first `$4016` strobe latch (`strobe: true → false`) inside a stepped
+member. Walking from `input_root` starts at `(v0=0, m0=0, v1=0, m1=0)`; each
+`INPUT_SPLIT` fixes one bit of `pad0` (`split_bit ∈ 0..=7`) or `pad1`
+(`split_bit ∈ 8..=15`) to `0` (`zero_child`) or `1` (`one_child`). Because
+completeness is structural, an incomplete input partition is unrepresentable.
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 1 | `u8` | `kind` | `0 = INPUT_LEAF`, `1 = INPUT_SPLIT`. |
+| 1 | 1 | `u8` | `split_bit` | For `INPUT_SPLIT`: `0..=7` (`pad0` bit), `8..=15` (`pad1` bit `split_bit - 8`). For `INPUT_LEAF`: `0`. |
+| 2 | 2 | `u16` | `target_len` | For `INPUT_LEAF`: slice length in `TargetRec[]`. For `INPUT_SPLIT`: `0`. |
+| 4 | 4 | `u32` | `field0` | `INPUT_LEAF`: `target_start`. `INPUT_SPLIT`: `zero_child` (`> node_idx` and `< input_count`). |
+| 8 | 4 | `u32` | `field1` | `INPUT_LEAF`: `0`. `INPUT_SPLIT`: `one_child` (`> node_idx` and `< input_count`). |
+| 12 | 4 | `u32` | `reserved` | Must be `0`. |
+
+### `TargetRec` (4 bytes)
+
+A single `u32` member index (`< member_count`). When a path of a stepped member
+reaches its stopping boundary, the checker checks only the tiny candidate slice
+for its active input leaf (or `default_target_start .. + default_target_len` if
+no `$4016` latch occurred) — `O(1)` per join-based successor (`target_len == 1`)
+and independent of fork order, with no search over the member table.
+
+### Handling `$2002` Oracle Spin Loops and Handler Cycle Bounds
+
+- The abstract state tracks `min_until_tick: u32`, a sound lower bound on
+  `st.until_tick` (decremented on each instruction by its cycle count, plus 514
+  on `$4014` OAM DMA, saturating at `0`, and reset to `MIN_TICK_GAP = 20000` on
+  `EvTick` and `EvNmi` when `!dmc_active`).
+- While `min_until_tick > 0`, `EvTick` is disabled (proving a short preamble or
+  handler cannot be interrupted by a nested NMI).
+- On a backward branch returning to an already-visited `pc` with unchanged
+  `(A, X, Y, S, RAM)` (such as `BIT $2002; BPL/BVS/BVC -` or idle `JMP self`),
+  the worklist widens `min_until_tick := 0` and joins `vblank` / status flags.
+  Once `min_until_tick == 0`, the abstract step explores both the no-tick path
+  and the `EvTick` path (`vblank := true`, `min_until_tick := 20000`, and `+1`
+  frame cost when `started == true`). Because the widened node subsumes every
+  subsequent iteration, any `$2002` spin loop closes in a handful of worklist
+  nodes while soundly accounting for unbounded iterations and possible VBlank
+  overruns.
+- With `KIND_UNTIL_NMI` (members at `NMI_VEC`), both a non-overrun frame
+  (`RTI` → idle → `EvTick` → `EvNmi`) and a `$2002`-loop overrun frame
+  (`EvTick` during/after loop → `STA $2000` sets `nmi_pending` → `RTI` → `EvNmi`)
+  land on the same `NMI_VEC` successor member with frame cost `≥ 1`. Conversely,
+  a buggy handler that re-enables NMI via `$2000` without clearing `vblank` via
+  `$2002` reaches `NMI_VEC` with frame cost `0` and is rejected whenever `h`
+  decreases.
+
+## 6. Bit-Level Abstract Interpreter, Certificate Checker, and Theorem R3
+
+Every module in `crates/lift/src/` is `#![total]`, plain data, zero IO, zero
+`#[partial]`, and zero axioms:
+
+- [`crates/lift/src/abs.rt`](../crates/lift/src/abs.rt): bit-level abstract
+  state domain (`AbsByte` known-bits `(val, mask)`, 3-valued flags on `P`,
+  `AbsRegs`, `AbsState`, `CostBound`, `ExecNode`, `TriBool` helpers, bit-level
+  `bit_not`/`bit_ora`/`bit_and_abs`/`bit_eor`/`bit_asl`/`bit_lsr`/`bit_rol`/`bit_ror`/
+  `set_bit_tb`/`is_zero_tb`/`set_nz_abs`, join, and subsumption).
+- [`crates/lift/src/abs_bus.rt`](../crates/lift/src/abs_bus.rt): sound bit-level
+  abstract bus accumulator (`AbsBus`: `init`, `read`, `read_pure`, `write`,
+  `write_ram_range`, `write_rom_noop`, `finish`) tracking RAM, PPUCTRL/PPUSTATUS
+  flags, NMI edge/inhibit, `$4016`/`$4017` strobe and bit-level shifts
+  (`shift_right_hi`), `$4015` DMC, `$4014` OAM DMA cycles, and `min_until_tick`.
+- [`crates/lift/src/abs_ops.rt`](../crates/lift/src/abs_ops.rt): sound
+  non-forking bit-level transfer functions for all 151 official 6502 opcodes
+  (`abs_add8` 8-bit ripple-carry unifying `ADC`/`SBC`/`CMP`/`CPX`/`CPY`/`INC`/
+  `DEC`/`INX`/`INY`/`DEX`/`DEY`, exact bit-level logical/shift/rotate/`BIT`/
+  `PHP`/`PLP`/`PLA`/flag updates, 3-valued `abs_branch_taken`, and
+  `abs_refine_branch`).
+- [`crates/lift/src/abs_step.rt`](../crates/lift/src/abs_step.rt): sound
+  bit-level abstract single-step relation (`abs_step_all`) covering `EvInstr`,
+  `EvTick`, `EvNmi`, and `EvIrq`: non-forking `$4016`/`$4017` reads (bit 0 from
+  shift register, bits 1–4 known 0, bits 5–7 unknown), branch-flag refinement on
+  both arms of conditional branches, and partial-mask `InputLeaf` splitting on
+  clean `$4016` strobe latches.
+- [`crates/lift/src/cert.rt`](../crates/lift/src/cert.rt): RLFT v1 parser
+  (`parse_certificate`), structural validator, per-member verifier (linear in the
+  certificate: one bounded worklist run per stepped member plus `O(1)` slice
+  lookup per successor, no search; supports partial-mask constraints and
+  `KIND_SPLIT` on RAM bits, register bits, and `TriBool` fields),
+  `check_certificate`, and `verify_certificate_bytes`.
+- [`tools/liftcheck/src/main.rt`](../tools/liftcheck/src/main.rt): CLI executable
+  `liftcheck <rom.nes> <cert.rlft>` printing `accepted <T>` or
+  `rejected: <reason>`.
+
+### Theorem R3 (Verbatim Statements)
+
+In [`crates/lift/proofs/CertProofs.antt`](../crates/lift/proofs/CertProofs.antt):
+
+```antt
+pub r3_certificate_implies_game_bound :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → GameBound prg (goal_holds_spec cert.goals) T cert.wait_for_start
+
+pub r3_from_start :
+  (prg : List ℕ) (cert : RtCert) (T : ℕ)
+  → CertAccepted prg cert T
+  → cert.wait_for_start ≡ true
+  → GameBoundFromStart prg (goal_holds_spec cert.goals) T
+```
+
+Directly on the executable Rattle checker in
+[`crates/lift/src/cert.rt`](../crates/lift/src/cert.rt) (discharged in
+[`crates/lift/proofs/CertCheckProofs.antt`](../crates/lift/proofs/CertCheckProofs.antt)
+via `r3_certificate_implies_game_bound`):
+
+```rust
+pub fn check_certificate(prg: &[u8], cert: &Certificate) -> Result<u32, CertError>
+    ensures r3 {
+        (t : ℕ) → result ≡ Ok t
+        → specs.GameBound prg.now (specs.goal_holds_spec cert.now.goals) t cert.now.wait_for_start
+    }
+
+pub fn verify_certificate_bytes(prg: &[u8], bytes: &[u8]) -> Result<u32, CertError>
+    ensures r3 {
+        (t : ℕ) → result ≡ Ok t
+        → (cert : types.cert-Certificate)
+          × specs.GameBound prg.now (specs.goal_holds_spec cert.goals) t cert.wait_for_start
+    }
+```
+
+A reader who trusts only `crates/lift/specs/Machine.antt` (`LRun`,
+`frames_after_start`, `GameBound`), `goal_holds_spec`, and the Rattle compiler
+needs to inspect nothing inside the checker or abstract interpreter: whenever
+`check_certificate(prg, cert)` returns `Ok(t)` (or `verify_certificate_bytes`
+returns `Ok(t)`), every run of **L** from `l_power_on prg` that reaches a RAM
+state satisfying `cert.goals` takes at least `t` frames, and executes only
+official opcodes before `t` frames elapse. Combined with
+`r1_and_lbound_implies_console_bound` (`MachineProofs.antt`) and Theorem R1
+(to be proved in `crates/nes`), acceptance implies `ConsoleGameBound`.

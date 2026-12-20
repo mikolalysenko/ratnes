@@ -1,0 +1,968 @@
+-- Formal specification of the abstract domain, abstract single-step soundness,
+-- certificate validity, and Theorem R3 (`CertAccepted -> GameBound`) for Phase C/D.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use
+    Instr, MBrk, MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts,
+    Mem, Mode, OPhp, OPlp, Op, Regs, decode_official, is_rmw, is_store,
+    mode_tag, op_tag, page_crossed, pull_s, stack_addr, store_byte, u16_of,
+    wrap16_add
+from Rattle.cpu.specs.Ops use
+    FLAG_B, FLAG_I, FLAG_N, FLAG_U, FLAG_V, FLAG_Z,
+    adc_carry, adc_overflow, adc_value, bool_to_nat,
+    branch_cond, flag_i, norm_p, set_nz_p, with_flag
+from Rattle.lift.specs.Interp use
+    access_tail_spec, apply_imp_tag, apply_mem_op_regs, apply_read_tag,
+    apply_rmw_tag, bus_acc_finish, bus_acc_fold, bus_acc_init, bus_acc_read,
+    bus_acc_write, no_zpy_rmw, op_of_tag, pads_to_spec, regs_to_spec, state_to_spec,
+    store_byte_tag, unfixed_addr
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, GameBound, LEvent, LRun, LState, LStep,
+    MIN_TICK_GAP, MemAgrees, OfficialAt, Pads, PadsValid, StepInstr, StepIrq,
+    StepNmi, StepTick, apply_ram_writes, cpu_exec_instr_regs, cpu_exec_irq_regs,
+    cpu_exec_nmi_regs, cpu_trace_instr, cpu_trace_irq, cpu_trace_nmi,
+    finish_instr_state, frames_after_start, has_start, is_io_4000, is_joy0,
+    is_joy1, is_oam_dma, is_apu_status, is_ppu_ctrl, is_ppu_status, is_prg_addr,
+    is_ram_addr, joy_port_exact, l_power_on, port_shift_val, prg_read, ram_read,
+    start_held
+from Rattle.lift.types use
+    abs-AbsByte as RtAbsByte,
+    abs-AbsRegs as RtAbsRegs,
+    abs-AbsState as RtAbsState,
+    abs-CostBound as RtCostBound,
+    abs-ExecNode as RtExecNode,
+    abs_bus-AbsBus as RtAbsBus,
+    abs_step-InputLeaf as RtInputLeaf,
+    abs_step-StepOut as RtStepOut,
+    bus-BusAcc as RtBusAcc,
+    cert-CertError as RtCertError,
+    cert-Certificate as RtCert,
+    cert-GoalRec as RtGoalRec,
+    cert-InputNodeRec as RtInputNodeRec,
+    cert-MemberRec as RtMemberRec,
+    cert-RamRec as RtRamRec
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb,
+    length, ltb, not, true, ⊤, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+from native.List use get_elem?, get_or, set
+from std.Option use none, some
+
+-- ============================================================================
+-- Exact single-step start-tracking and frame cost (matching `frames_after_start`)
+-- ============================================================================
+
+abbrev pub next_started : Bool → LEvent → Bool
+next_started true _ = true
+next_started false (EvInstr pads) = start_held pads
+next_started false EvTick = false
+next_started false EvNmi = false
+next_started false EvIrq = false
+
+abbrev pub tick_cost : Bool → LEvent → ℕ
+tick_cost true EvTick = 1
+tick_cost true (EvInstr _) = 0
+tick_cost true EvNmi = 0
+tick_cost true EvIrq = 0
+tick_cost false (EvInstr pads) = cond (start_held pads) 1 0
+tick_cost false EvTick = 0
+tick_cost false EvNmi = 0
+tick_cost false EvIrq = 0
+
+-- ============================================================================
+-- Concrete goal predicate (`GoalRec[]`)
+-- ============================================================================
+
+abbrev pub goal_rec_holds : RtGoalRec → List ℕ → Bool
+goal_rec_holds g ram = eqb (bit_and (get_or ram g.addr 0) g.mask) g.val
+
+abbrev pub goal_holds_spec : List RtGoalRec → List ℕ → Bool
+goal_holds_spec [] _ = true
+goal_holds_spec (g ∷ rest) ram = goal_rec_holds g ram && goal_holds_spec rest ram
+
+abbrev pub GoalsValid : List RtGoalRec → Type 0
+GoalsValid goals =
+  (i : ℕ) (g : RtGoalRec) → get_elem? goals i ≡ some g
+  → (g.addr < 2048) × (0 < g.mask) × (bit_and g.val (255 - g.mask) ≡ 0)
+
+-- ============================================================================
+-- Concretization of `AbsByte`, `TriBool`, `AbsRegs`, `AbsState`, `CostBound`
+-- ============================================================================
+
+abbrev pub tb_contains_b : ℕ → Bool → Bool
+tb_contains_b t b = eqb t 2 || eqb t (cond b 1 0)
+
+abbrev pub tb_in : ℕ → Bool → Type 0
+tb_in t b = tb_contains_b t b ≡ true
+
+abbrev pub byte_in_abs : RtAbsByte → ℕ → Type 0
+byte_in_abs a b = (b < 256) × (bit_and b a.mask ≡ a.val)
+
+abbrev pub regs_in_abs : RtAbsRegs → Regs → Type 0
+regs_in_abs ar r =
+  byte_in_abs ar.a r.a
+  × byte_in_abs ar.x r.x
+  × byte_in_abs ar.y r.y
+  × byte_in_abs ar.s r.s
+  × byte_in_abs ar.p r.p
+  × (ar.pc_known ≡ true → r.pc ≡ ar.pc)
+
+abbrev pub ram_in_abs : List ℕ → List ℕ → List ℕ → Type 0
+ram_in_abs rv rm ram =
+  (length rv ≡ 2048)
+  × (length rm ≡ 2048)
+  × (length ram ≡ 2048)
+  × ((i : ℕ) → i < 2048
+     → byte_in_abs (record { val = get_or rv i 0; mask = get_or rm i 0 }) (get_or ram i 0))
+
+abbrev pub StateInAbs : RtAbsState → LState → Type 0
+StateInAbs a st =
+  regs_in_abs a.regs st.regs
+  × ram_in_abs a.ram_val a.ram_mask st.ram
+  × tb_in a.nmi_enabled st.nmi_enabled
+  × tb_in a.vblank st.vblank
+  × tb_in a.nmi_pending st.nmi_pending
+  × tb_in a.nmi_inhibit st.nmi_inhibit
+  × tb_in a.strobe st.ports.strobe
+  × byte_in_abs a.shift0 st.ports.shift0
+  × byte_in_abs a.shift1 st.ports.shift1
+  × tb_in a.dmc_active st.dmc_active
+  × (a.min_until_tick ≤ st.until_tick)
+
+abbrev pub abs_byte_subsumes_b : RtAbsByte → RtAbsByte → Bool
+abs_byte_subsumes_b sup sub =
+  eqb (bit_and sub.mask sup.mask) sup.mask
+  && eqb (bit_and sub.val sup.mask) sup.val
+
+abbrev pub tb_subsumes_b : ℕ → ℕ → Bool
+tb_subsumes_b sup sub = eqb sup 2 || eqb sup sub
+
+abbrev pub abs_regs_subsumes : RtAbsRegs → RtAbsRegs → Bool
+abs_regs_subsumes sup sub =
+  abs_byte_subsumes_b sup.a sub.a
+  && abs_byte_subsumes_b sup.x sub.x
+  && abs_byte_subsumes_b sup.y sub.y
+  && abs_byte_subsumes_b sup.s sub.s
+  && abs_byte_subsumes_b sup.p sub.p
+  && (not sup.pc_known || (sub.pc_known && eqb sup.pc sub.pc))
+
+abbrev pub abs_non_ram_subsumes : RtAbsState → RtAbsState → Bool
+abs_non_ram_subsumes sup sub =
+  abs_regs_subsumes sup.regs sub.regs
+  && tb_subsumes_b sup.nmi_enabled sub.nmi_enabled
+  && tb_subsumes_b sup.vblank sub.vblank
+  && tb_subsumes_b sup.nmi_pending sub.nmi_pending
+  && tb_subsumes_b sup.nmi_inhibit sub.nmi_inhibit
+  && tb_subsumes_b sup.strobe sub.strobe
+  && abs_byte_subsumes_b sup.shift0 sub.shift0
+  && abs_byte_subsumes_b sup.shift1 sub.shift1
+  && tb_subsumes_b sup.dmc_active sub.dmc_active
+  && leb sup.min_until_tick sub.min_until_tick
+
+abbrev pub AbsStateSubsumes : RtAbsState → RtAbsState → Type 0
+AbsStateSubsumes sup sub = (st : LState) → StateInAbs sub st → StateInAbs sup st
+
+abbrev pub CostInBound : RtCostBound → Bool → ℕ → Type 0
+CostInBound cb started cost =
+  (started ≡ false → (cb.has_cf ≡ true) × (cb.cf ≤ cost))
+  × (started ≡ true → (cb.has_ct ≡ true) × (cb.ct ≤ cost))
+
+abbrev pub CostSubsumes : RtCostBound → RtCostBound → Type 0
+CostSubsumes sup sub =
+  (started : Bool) (cost : ℕ) → CostInBound sub started cost → CostInBound sup started cost
+
+abbrev pub CostStepInstr : RtCostBound → RtCostBound → Type 0
+CostStepInstr c c' =
+  (started : Bool) (cost : ℕ) (pads : Pads)
+  → CostInBound c started cost
+  → CostInBound c' (next_started started (EvInstr pads)) (cost + tick_cost started (EvInstr pads))
+
+abbrev pub CostStepStartInstr : RtCostBound → RtCostBound → Type 0
+CostStepStartInstr c c' =
+  (started : Bool) (cost : ℕ) (pads : Pads)
+  → start_held pads ≡ true
+  → CostInBound c started cost
+  → CostInBound c' (next_started started (EvInstr pads)) (cost + tick_cost started (EvInstr pads))
+
+abbrev pub CostStepTick : RtCostBound → RtCostBound → Type 0
+CostStepTick c c' =
+  (started : Bool) (cost : ℕ)
+  → CostInBound c started cost
+  → CostInBound c' (next_started started EvTick) (cost + tick_cost started EvTick)
+
+abbrev pub CostCoversTarget : RtCostBound → ℕ → ℕ → ℕ → Type 0
+CostCoversTarget c h tgt_started tgt_h =
+  (started : Bool) (cost : ℕ)
+  → CostInBound c started cost
+  → tb_in tgt_started started × (h ≤ tgt_h + cost)
+
+abbrev pub NodeMatches : RtExecNode → Bool → LState → ℕ → Type 0
+NodeMatches n started st cost = StateInAbs n.st st × CostInBound n.cost started cost
+
+abbrev pub NodeSubsumes : RtExecNode → RtExecNode → Type 0
+NodeSubsumes sup sub =
+  (started : Bool) (st : LState) (cost : ℕ)
+  → NodeMatches sub started st cost
+  → NodeMatches sup started st cost
+
+-- ============================================================================
+-- Abstract bus accumulator specs (mirroring `crates/lift/src/abs_bus.rt`)
+-- ============================================================================
+
+abbrev pub tb_not_spec : ℕ → ℕ
+tb_not_spec t = cond (eqb t 0) 1 (cond (eqb t 1) 0 2)
+
+abbrev pub tb_and_spec : ℕ → ℕ → ℕ
+tb_and_spec a b = cond (eqb a 0 || eqb b 0) 0 (cond (eqb a 1 && eqb b 1) 1 2)
+
+abbrev pub tb_or_spec : ℕ → ℕ → ℕ
+tb_or_spec a b = cond (eqb a 1 || eqb b 1) 1 (cond (eqb a 0 && eqb b 0) 0 2)
+
+abbrev pub tb_xor_spec : ℕ → ℕ → ℕ
+tb_xor_spec a b = cond (eqb a 2 || eqb b 2) 2 (cond (eqb a b) 0 1)
+
+abbrev pub abs_bit_known : RtAbsByte → ℕ → ℕ
+abs_bit_known b k =
+  let bm = 1 * 2 ^ k % 2 ^ 8 in
+  cond (eqb (bit_and b.mask bm) 0) 2 (cond (eqb (bit_and b.val bm) 0) 0 1)
+
+abbrev pub abs_set_bit_tb : RtAbsByte → ℕ → ℕ → RtAbsByte
+abs_set_bit_tb b k tb =
+  let bm = 1 * 2 ^ k % 2 ^ 8 in
+  cond (eqb tb 0)
+    (record { val = bit_and b.val (255 - bm); mask = bit_or b.mask bm; })
+    (cond (eqb tb 1)
+      (record { val = bit_or b.val bm; mask = bit_or b.mask bm; })
+      (record { val = bit_and b.val (255 - bm); mask = bit_and b.mask (255 - bm); }))
+
+abbrev pub abs_is_zero_tb : RtAbsByte → ℕ
+abs_is_zero_tb b = cond (eqb b.val 0) (cond (eqb b.mask 255) 1 2) 0
+
+abbrev pub abs_set_nz_p : RtAbsByte → RtAbsByte → RtAbsByte
+abs_set_nz_p p res =
+  abs_set_bit_tb (abs_set_bit_tb p 1 (abs_is_zero_tb res)) 7 (abs_bit_known res 7)
+
+abbrev pub abs_shift_right_hi : RtAbsByte → RtAbsByte
+abs_shift_right_hi b =
+  record { val = bit_or (b.val / 2) 128; mask = bit_or (b.mask / 2) 128; }
+
+abbrev pub abs_bus_init : RtAbsState → RtAbsBus
+abs_bus_init st = record {
+  ram_val = st.ram_val;
+  ram_mask = st.ram_mask;
+  nmi_enabled = st.nmi_enabled;
+  vblank = st.vblank;
+  nmi_pending = st.nmi_pending;
+  strobe = st.strobe;
+  shift0 = st.shift0;
+  shift1 = st.shift1;
+  dmc_active = st.dmc_active;
+  prev_oe = 0;
+  has_oam_dma = false;
+  ctrl_before_last = 0;
+  last_is_ctrl = 0;
+  last_enables = 0;
+  cycles = 0;
+  did_latch = false;
+}
+
+abbrev pub abs_bus_release_oe : RtAbsBus → ℕ → RtAbsBus
+abs_bus_release_oe ab new_oe =
+  let sz = eqb ab.strobe 0 in
+  let c0 = eqb ab.prev_oe 1 && not (eqb new_oe 1) in
+  let c1 = eqb ab.prev_oe 2 && not (eqb new_oe 2) in
+  record ab {
+    shift0 = cond sz (cond c0 (abs_shift_right_hi ab.shift0) ab.shift0) (record { val = 0; mask = 0; });
+    shift1 = cond sz (cond c1 (abs_shift_right_hi ab.shift1) ab.shift1) (record { val = 0; mask = 0; });
+    did_latch = cond sz (cond (c0 || c1) false ab.did_latch) false;
+  }
+
+abbrev pub abs_bus_read : RtAbsBus → ℕ → RtAbsBus
+abs_bus_read ab addr =
+  let new_oe = cond (is_joy0 addr) 1 (cond (is_joy1 addr) 2 0) in
+  let r = abs_bus_release_oe ab new_oe in
+  record r {
+    vblank = cond (is_ppu_status addr) 0 r.vblank;
+    did_latch = cond (eqb new_oe 0) r.did_latch false;
+    prev_oe = new_oe;
+    ctrl_before_last = tb_or_spec r.ctrl_before_last r.last_is_ctrl;
+    last_is_ctrl = 0;
+    last_enables = 0;
+    cycles = r.cycles + 1;
+  }
+
+abbrev pub abs_bus_read_pure : RtAbsBus → RtAbsBus
+abs_bus_read_pure ab =
+  let r = abs_bus_release_oe ab 0 in
+  record r {
+    prev_oe = 0;
+    ctrl_before_last = tb_or_spec r.ctrl_before_last r.last_is_ctrl;
+    last_is_ctrl = 0;
+    last_enables = 0;
+    cycles = r.cycles + 1;
+  }
+
+abbrev pub abs_bus_write : RtAbsBus → ℕ → RtAbsByte → RtAbsBus
+abs_bus_write ab addr val =
+  let r = abs_bus_release_oe ab 0 in
+  let rv1 = cond (is_ram_addr addr) (set r.ram_val (addr % 2048) val.val) r.ram_val in
+  let rm1 = cond (is_ram_addr addr) (set r.ram_mask (addr % 2048) val.mask) r.ram_mask in
+  let ctrl_hit = is_ppu_ctrl addr in
+  let bit7 = abs_bit_known val 7 in
+  let trig = tb_and_spec (tb_not_spec r.nmi_enabled) (tb_and_spec bit7 r.vblank) in
+  let en1 = cond ctrl_hit bit7 r.nmi_enabled in
+  let pend1 = cond ctrl_hit (tb_or_spec r.nmi_pending trig) r.nmi_pending in
+  let j0 = is_joy0 addr in
+  let ns = abs_bit_known val 0 in
+  let is_fall = eqb r.strobe 1 && eqb ns 0 in
+  let is_stay0 = eqb r.strobe 0 && eqb ns 0 in
+  let st1 = cond j0 (cond is_fall 0 (cond is_stay0 0 ns)) r.strobe in
+  let s0 = cond j0 (cond is_stay0 r.shift0 (record { val = 0; mask = 0; })) r.shift0 in
+  let s1 = cond j0 (cond is_stay0 r.shift1 (record { val = 0; mask = 0; })) r.shift1 in
+  let dl1 = cond j0 is_fall r.did_latch in
+  let dmc1 = cond (is_apu_status addr) (tb_or_spec r.dmc_active (abs_bit_known val 4)) r.dmc_active in
+  let oam1 = cond (is_oam_dma addr) true r.has_oam_dma in
+  record r {
+    ram_val = rv1;
+    ram_mask = rm1;
+    nmi_enabled = en1;
+    nmi_pending = pend1;
+    strobe = st1;
+    shift0 = s0;
+    shift1 = s1;
+    dmc_active = dmc1;
+    has_oam_dma = oam1;
+    did_latch = dl1;
+    prev_oe = 0;
+    ctrl_before_last = tb_or_spec r.ctrl_before_last r.last_is_ctrl;
+    last_is_ctrl = cond ctrl_hit 1 0;
+    last_enables = cond ctrl_hit bit7 0;
+    cycles = r.cycles + 1;
+  }
+
+abbrev pub abs_bus_finish : RtAbsBus → RtAbsState → RtAbsRegs → RtAbsState
+abs_bus_finish ab st next_regs =
+  let r = abs_bus_release_oe ab 0 in
+  let pc_io = cond next_regs.pc_known (cond (is_io_4000 next_regs.pc) 1 0) 2 in
+  let dmc_final = tb_or_spec r.dmc_active pc_io in
+  let s0 = cond (eqb dmc_final 0) r.shift0 (record { val = 0; mask = 0; }) in
+  let s1 = cond (eqb dmc_final 0) r.shift1 (record { val = 0; mask = 0; }) in
+  let inh = tb_and_spec (tb_not_spec st.nmi_pending)
+    (tb_and_spec (tb_not_spec st.nmi_enabled)
+      (tb_and_spec (tb_not_spec r.ctrl_before_last) r.last_enables)) in
+  let elapsed = r.cycles + cond r.has_oam_dma 514 0 in
+  let min_u = cond (eqb dmc_final 0) (st.min_until_tick - elapsed) 0 in
+  record {
+    regs = next_regs;
+    ram_val = r.ram_val;
+    ram_mask = r.ram_mask;
+    nmi_enabled = r.nmi_enabled;
+    vblank = r.vblank;
+    nmi_pending = r.nmi_pending;
+    nmi_inhibit = inh;
+    strobe = r.strobe;
+    shift0 = s0;
+    shift1 = s1;
+    dmc_active = dmc_final;
+    min_until_tick = min_u;
+  }
+
+abbrev pub BusInAbs : RtAbsBus → RtBusAcc → Pads → Type 0
+BusInAbs ab b pads =
+  ram_in_abs ab.ram_val ab.ram_mask b.ram
+  × tb_in ab.nmi_enabled b.nmi_enabled
+  × tb_in ab.vblank b.vblank
+  × tb_in ab.nmi_pending b.nmi_pending
+  × tb_in ab.strobe b.ports.strobe
+  × byte_in_abs ab.shift0 b.ports.shift0
+  × byte_in_abs ab.shift1 b.ports.shift1
+  × tb_in ab.dmc_active b.dmc_active
+  × (ab.prev_oe ≡ b.prev_oe)
+  × (b.has_oam_dma ≡ true → ab.has_oam_dma ≡ true)
+  × tb_in ab.ctrl_before_last b.ctrl_before_last
+  × tb_in ab.last_is_ctrl b.last_is_ctrl
+  × tb_in ab.last_enables b.last_enables
+  × (b.cycles ≤ ab.cycles)
+  × (ab.did_latch ≡ true → (ab.prev_oe ≡ 0) × (b.ports.strobe ≡ false) × (b.ports.shift0 ≡ pads.pad0 % 256) × (b.ports.shift1 ≡ pads.pad1 % 256))
+
+abbrev pub AbsBusWriteRangeOk : RtAbsBus → RtAbsBus → ℕ → ℕ → Type 0
+AbsBusWriteRangeOk old new lo count =
+  (new.cycles ≡ old.cycles + 1)
+  × (new.prev_oe ≡ 0)
+  × ((b : RtBusAcc) (pads : Pads) (addr val : ℕ)
+     → BusInAbs old b pads
+     → lo ≤ addr → addr < lo + count → addr < 8192 → val < 256
+     → BusInAbs new (bus_acc_write b addr val pads) pads)
+
+-- ============================================================================
+-- Soundness specs for `abs_ops.rt`
+-- ============================================================================
+
+abbrev pub ListPrefix : {A : Type 0} → List A → List A → Type 0
+ListPrefix old new = (i : ℕ) (x : _) → get_elem? old i ≡ some x → get_elem? new i ≡ some x
+
+abbrev pub RegsInList : List RtAbsRegs → Regs → Type 0
+RegsInList rs r = (i : ℕ) × (ar : RtAbsRegs) × (get_elem? rs i ≡ some ar) × regs_in_abs ar r
+
+abbrev pub BytesInList : List RtAbsByte → ℕ → Type 0
+BytesInList bs v = (i : ℕ) × (ab : RtAbsByte) × (get_elem? bs i ≡ some ab) × byte_in_abs ab v
+
+abbrev pub AbsAdd8Inv : RtAbsByte → RtAbsByte → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+AbsAdd8Inv a b cin k rv rm carry =
+  (k ≤ 8)
+  × ((va vm : ℕ) (c : Bool)
+     → byte_in_abs a va → byte_in_abs b vm → tb_in cin c
+     → let powk = 2 ^ k in
+       let sk = (va % powk) + (vm % powk) + bool_to_nat c in
+       (bit_and (sk % powk) rm ≡ rv)
+       × (rv < powk)
+       × (rm < powk)
+       × tb_in carry (leb powk sk))
+
+abbrev pub AbsAdd8Sound : RtAbsByte → RtAbsByte → ℕ → (RtAbsByte × ℕ × ℕ) → Type 0
+AbsAdd8Sound a b cin res =
+  (va vm : ℕ) (c : Bool)
+  → byte_in_abs a va → byte_in_abs b vm → tb_in cin c
+  → byte_in_abs res.0 (adc_value va vm c)
+    × tb_in res.1 (adc_carry va vm c)
+    × tb_in res.2 (adc_overflow va vm c)
+
+abbrev pub AbsApplyReadSound : RtAbsRegs → ℕ → RtAbsByte → List RtAbsRegs → List RtAbsRegs → Type 0
+AbsApplyReadSound ar op aval old new =
+  ListPrefix old new
+  × ((r : Regs) (v : ℕ) → regs_in_abs ar r → byte_in_abs aval v
+     → RegsInList new (apply_read_tag r op v))
+
+abbrev pub AbsApplyRmwSound : RtAbsRegs → ℕ → RtAbsByte → RtAbsByte → List RtAbsRegs → List RtAbsRegs → Type 0
+AbsApplyRmwSound ar op aval res_v old new =
+  ListPrefix old new
+  × ((r : Regs) (v : ℕ) → regs_in_abs ar r → byte_in_abs aval v
+     → let out = apply_rmw_tag r op v in
+       RegsInList new out.0 × byte_in_abs res_v out.1)
+
+abbrev pub AbsStoreByteSound : RtAbsRegs → ℕ → RtAbsByte → Type 0
+AbsStoreByteSound ar op res_v =
+  (r : Regs) → regs_in_abs ar r → byte_in_abs res_v (store_byte_tag r op)
+
+abbrev pub AbsApplyImpSound : RtAbsRegs → ℕ → List RtAbsRegs → List RtAbsRegs → Type 0
+AbsApplyImpSound ar op old new =
+  ListPrefix old new
+  × ((r : Regs) → regs_in_abs ar r → RegsInList new (apply_imp_tag r op))
+
+abbrev pub AbsBranchTakenSound : RtAbsByte → ℕ → ℕ → Type 0
+AbsBranchTakenSound ap op res =
+  (p : ℕ) → byte_in_abs ap p → tb_in res (branch_cond op p)
+
+abbrev pub AbsRefineBranchSound : RtAbsByte → ℕ → Bool → RtAbsByte → Type 0
+AbsRefineBranchSound ap op taken res =
+  (p : ℕ) → byte_in_abs ap p → branch_cond op p ≡ taken → byte_in_abs res p
+
+abbrev pub AbsPushValSound : RtAbsRegs → ℕ → RtAbsByte → Type 0
+AbsPushValSound ar op res_v =
+  (r : Regs) (iop : Op) → regs_in_abs ar r → op_tag iop ≡ op
+  → byte_in_abs res_v (elim iop [ OPhp ↦ with_flag (with_flag r.p FLAG_U true) FLAG_B true | _ ↦ r.a ])
+
+abbrev pub pull_regs_spec : Regs → Op → ℕ → Regs
+pull_regs_spec r iop val =
+  elim iop [
+    | OPlp ↦ record r { p = norm_p val }
+    | _ ↦ record r { a = val; p = set_nz_p r.p val }
+  ]
+
+abbrev pub AbsPullRegsSound : RtAbsRegs → ℕ → RtAbsByte → List RtAbsRegs → List RtAbsRegs → Type 0
+AbsPullRegsSound ar op aval old new =
+  ListPrefix old new
+  × ((r : Regs) (v : ℕ) (iop : Op) → regs_in_abs ar r → byte_in_abs aval v → op_tag iop ≡ op
+     → RegsInList new (pull_regs_spec r iop v))
+
+-- ============================================================================
+-- Soundness specs for `abs_step.rt`
+-- ============================================================================
+
+abbrev pub InputLeavesOk : List RtInputLeaf → Type 0
+InputLeavesOk leaves =
+  (leaves ≡ [])
+  ⊎ ((p0 p1 : ℕ) → p0 < 256 → p1 < 256
+     → (k : ℕ) × (lf : RtInputLeaf)
+       × (get_elem? leaves k ≡ some lf)
+       × (bit_and p0 lf.m0 ≡ lf.v0)
+       × (bit_and p1 lf.m1 ≡ lf.v1)
+       × (((bit_and lf.v0 8 ≢ 0) ⊎ (bit_and lf.v1 8 ≢ 0))
+          → start_held (record { pad0 = p0; pad1 = p1 }) ≡ true))
+
+abbrev pub StepOutMatches : List RtStepOut → Bool → LState → ℕ → Type 0
+StepOutMatches outs started st cost =
+  (i : ℕ) × (so : RtStepOut) × (get_elem? outs i ≡ some so) × NodeMatches so.node started st cost
+
+abbrev pub StepOutsLeafValid : List RtInputLeaf → RtExecNode → List RtStepOut → Type 0
+StepOutsLeafValid leaves cur outs =
+  (i : ℕ) (so : RtStepOut) → get_elem? outs i ≡ some so
+  → so.node.latched ≡ true
+  → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+    ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx))
+
+abbrev pub ReadExactCodeSound : List ℕ → RtAbsState → ℕ → Option ℕ → Type 0
+ReadExactCodeSound prg a addr res =
+  (b : ℕ) → res ≡ Some b
+  → (st : LState) (pads : Pads) (m : Mem)
+  → StateInAbs a st → MemAgrees prg st pads m → addr < 65536
+  → m addr ≡ b
+
+abbrev pub AbsReadByteSound : List ℕ → RtAbsState → ℕ → List RtAbsByte → List RtAbsByte → Type 0
+AbsReadByteSound prg a addr old new =
+  ListPrefix old new
+  × ((st : LState) (pads : Pads) (m : Mem)
+     → StateInAbs a st → MemAgrees prg st pads m → addr < 65536
+     → BytesInList new (m addr))
+
+abbrev pub EmitInstrOutSound :
+  RtExecNode → RtAbsBus → List RtAbsRegs → List RtInputLeaf → Bool
+  → List RtStepOut → List RtStepOut → Type 0
+EmitInstrOutSound cur ab regs_list leaves is_rti old new =
+  ListPrefix old new
+  × ((i : ℕ) (so : RtStepOut) → get_elem? new i ≡ some so → get_elem? old i ≡ none
+     → so.node.latched ≡ true
+     → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+       ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx)))
+  × (InputLeavesOk leaves
+     → (started : Bool) (st : LState) (cost : ℕ) (pads : Pads)
+       (b : RtBusAcc) (next_r : Regs) (ds0 ds1 : ℕ)
+     → NodeMatches cur started st cost
+     → PadsValid pads
+     → BusInAbs ab b pads
+     → RegsInList regs_list next_r
+     → StepOutMatches new
+         (next_started started (EvInstr pads))
+         (bus_acc_finish b st next_r pads (record { bus = []; joy0 = 0; joy1 = 0; dmc_shift0 = ds0; dmc_shift1 = ds1; }))
+         (cost + tick_cost started (EvInstr pads)))
+
+abbrev pub AbsApplyMemKnownSound :
+  List ℕ → RtExecNode → RtAbsBus → RtAbsRegs → ℕ → ℕ → List RtInputLeaf
+  → List RtStepOut → List RtStepOut → Type 0
+AbsApplyMemKnownSound prg cur ab ar op eff leaves old new =
+  ListPrefix old new
+  × ((i : ℕ) (so : RtStepOut) → get_elem? new i ≡ some so → get_elem? old i ≡ none
+     → so.node.latched ≡ true
+     → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+       ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx)))
+  × (InputLeavesOk leaves
+     → (started : Bool) (st : LState) (cost : ℕ) (pads : Pads) (m : Mem)
+       (b : RtBusAcc) (r : Regs) (iop : Op) (ds0 ds1 : ℕ)
+     → NodeMatches cur started st cost
+     → PadsValid pads
+     → MemAgrees prg st pads m
+     → BusInAbs ab b pads
+     → regs_in_abs ar r
+     → op_tag iop ≡ op
+     → StepOutMatches new
+         (next_started started (EvInstr pads))
+         (bus_acc_finish (bus_acc_fold pads b (access_tail_spec r m iop eff)) st
+           (apply_mem_op_regs r m iop eff) pads
+           (record { bus = []; joy0 = 0; joy1 = 0; dmc_shift0 = ds0; dmc_shift1 = ds1; }))
+         (cost + tick_cost started (EvInstr pads)))
+
+abbrev pub AbsApplyMemRangeSound :
+  RtExecNode → RtAbsBus → RtAbsRegs → ℕ → ℕ → ℕ → Bool → List RtInputLeaf
+  → List RtStepOut → List RtStepOut → Type 0
+AbsApplyMemRangeSound cur ab ar op lo count is_rom leaves old new =
+  ListPrefix old new
+  × ((i : ℕ) (so : RtStepOut) → get_elem? new i ≡ some so → get_elem? old i ≡ none
+     → so.node.latched ≡ true
+     → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+       ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx)))
+  × (InputLeavesOk leaves
+     → (started : Bool) (st : LState) (cost : ℕ) (pads : Pads) (m : Mem)
+       (b : RtBusAcc) (r : Regs) (iop : Op) (eff ds0 ds1 : ℕ)
+     → NodeMatches cur started st cost
+     → PadsValid pads
+     → ((a : ℕ) → a < 65536 → m a < 256)
+     → eff < 65536
+     → ((is_rom ≡ true → 32768 ≤ eff)
+        × (is_rom ≡ false → (lo ≤ eff) × (eff < lo + count) × (eff < 8192)))
+     → BusInAbs ab b pads
+     → regs_in_abs ar r
+     → op_tag iop ≡ op
+     → StepOutMatches new
+         (next_started started (EvInstr pads))
+         (bus_acc_finish (bus_acc_fold pads b (access_tail_spec r m iop eff)) st
+           (apply_mem_op_regs r m iop eff) pads
+           (record { bus = []; joy0 = 0; joy1 = 0; dmc_shift0 = ds0; dmc_shift1 = ds1; }))
+         (cost + tick_cost started (EvInstr pads)))
+
+abbrev pub AbsStepGroupSound :
+  List ℕ → RtExecNode → ℕ → ℕ → List RtInputLeaf → Bool
+  → List RtStepOut → List RtStepOut → Type 0
+AbsStepGroupSound prg cur mode op leaves ok old new =
+  ListPrefix old new
+  × ((i : ℕ) (so : RtStepOut) → get_elem? new i ≡ some so → get_elem? old i ≡ none
+     → so.node.latched ≡ true
+     → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+       ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx)))
+  × (ok ≡ true → InputLeavesOk leaves
+     → (started : Bool) (st : LState) (cost : ℕ) (pads : Pads) (m : Mem)
+       (instr : Instr) (ds0 ds1 : ℕ)
+     → NodeMatches cur started st cost
+     → PadsValid pads
+     → MemAgrees prg st pads m
+     → mode_tag instr.mode instr.op ≡ mode
+     → op_tag instr.op ≡ op
+     → no_zpy_rmw instr
+     → StepOutMatches new
+         (next_started started (EvInstr pads))
+         (finish_instr_state st pads m instr ds0 ds1)
+         (cost + tick_cost started (EvInstr pads)))
+
+abbrev pub AbsStepCtrlSound :
+  List ℕ → RtExecNode → ℕ → List RtInputLeaf → Bool
+  → List RtStepOut → List RtStepOut → Type 0
+AbsStepCtrlSound prg cur mode leaves ok old new =
+  ListPrefix old new
+  × ((i : ℕ) (so : RtStepOut) → get_elem? new i ≡ some so → get_elem? old i ≡ none
+     → so.node.latched ≡ true
+     → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+       ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx)))
+  × (ok ≡ true → InputLeavesOk leaves
+     → (started : Bool) (st : LState) (cost : ℕ) (pads : Pads) (m : Mem)
+       (instr : Instr) (ds0 ds1 : ℕ)
+     → NodeMatches cur started st cost
+     → PadsValid pads
+     → MemAgrees prg st pads m
+     → mode_tag instr.mode instr.op ≡ mode
+     → StepOutMatches new
+         (next_started started (EvInstr pads))
+         (finish_instr_state st pads m instr ds0 ds1)
+         (cost + tick_cost started (EvInstr pads)))
+
+abbrev pub AbsStepRtsRtiSound :
+  RtExecNode → RtAbsBus → ℕ → List RtInputLeaf → Bool
+  → List RtStepOut → List RtStepOut → Type 0
+AbsStepRtsRtiSound cur ab mode leaves ok old new =
+  ListPrefix old new
+  × ((i : ℕ) (so : RtStepOut) → get_elem? new i ≡ some so → get_elem? old i ≡ none
+     → so.node.latched ≡ true
+     → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+       ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx)))
+  × (ok ≡ true → InputLeavesOk leaves
+     → (started : Bool) (st : LState) (cost : ℕ) (pads : Pads) (m : Mem)
+       (b : RtBusAcc) (instr : Instr) (ds0 ds1 : ℕ)
+     → NodeMatches cur started st cost
+     → PadsValid pads
+     → ((a : ℕ) → a < 2048 → m a ≡ ram_read st.ram a)
+     → b ≡ bus_acc_read (bus_acc_read (bus_acc_init st) st.regs.pc pads) (wrap16_add st.regs.pc 1) pads
+     → BusInAbs ab b pads
+     → mode_tag instr.mode instr.op ≡ mode
+     → StepOutMatches new
+         (next_started started (EvInstr pads))
+         (finish_instr_state st pads m instr ds0 ds1)
+         (cost + tick_cost started (EvInstr pads)))
+
+abbrev pub AbsStepInstrSound :
+  List ℕ → RtExecNode → List RtInputLeaf → Bool
+  → List RtStepOut → List RtStepOut → Type 0
+AbsStepInstrSound prg cur leaves ok old new =
+  ListPrefix old new
+  × ((i : ℕ) (so : RtStepOut) → get_elem? new i ≡ some so → get_elem? old i ≡ none
+     → so.node.latched ≡ true
+     → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+       ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx)))
+  × (ok ≡ true → InputLeavesOk leaves
+     → (started : Bool) (st : LState) (cost : ℕ)
+     → NodeMatches cur started st cost
+     → OfficialAt prg st
+       × ((pads : Pads) (st' : LState)
+          → StepInstr prg st pads st'
+          → StepOutMatches new
+              (next_started started (EvInstr pads))
+              st'
+              (cost + tick_cost started (EvInstr pads))))
+
+abbrev pub AbsStepTickSound : RtExecNode → RtStepOut → Type 0
+AbsStepTickSound cur so =
+  (so.node.latched ≡ cur.latched)
+  × (so.node.leaf_idx ≡ cur.leaf_idx)
+  × ((started : Bool) (st st' : LState) (cost : ℕ)
+     → NodeMatches cur started st cost
+     → StepTick st st'
+     → NodeMatches so.node (next_started started EvTick) st' (cost + tick_cost started EvTick))
+
+abbrev pub PushInterruptStackSound : RtAbsState → RtAbsState → Type 0
+PushInterruptStackSound old new =
+  (st : LState) → StateInAbs old st
+  → ram_in_abs new.ram_val new.ram_mask (apply_ram_writes st.ram (cpu_trace_nmi st.regs))
+    × byte_in_abs new.regs.a st.regs.a
+    × byte_in_abs new.regs.x st.regs.x
+    × byte_in_abs new.regs.y st.regs.y
+    × byte_in_abs new.regs.s ((st.regs.s + 253) % 256)
+    × byte_in_abs new.regs.p (with_flag st.regs.p FLAG_I true)
+    × (new.nmi_enabled ≡ old.nmi_enabled)
+    × (new.vblank ≡ old.vblank)
+    × (new.nmi_pending ≡ old.nmi_pending)
+    × (new.nmi_inhibit ≡ old.nmi_inhibit)
+    × (new.strobe ≡ old.strobe)
+    × (new.shift0 ≡ old.shift0)
+    × (new.shift1 ≡ old.shift1)
+    × (new.dmc_active ≡ old.dmc_active)
+    × (new.min_until_tick ≡ old.min_until_tick)
+
+abbrev pub AbsStepNmiSound : List ℕ → RtExecNode → RtStepOut → Type 0
+AbsStepNmiSound prg cur so =
+  (so.node.latched ≡ cur.latched)
+  × (so.node.leaf_idx ≡ cur.leaf_idx)
+  × ((started : Bool) (st st' : LState) (cost : ℕ)
+     → NodeMatches cur started st cost
+     → StepNmi prg st st'
+     → NodeMatches so.node (next_started started EvNmi) st' (cost + tick_cost started EvNmi))
+
+abbrev pub AbsStepIrqSound : List ℕ → RtExecNode → RtStepOut → Type 0
+AbsStepIrqSound prg cur so =
+  (so.node.latched ≡ cur.latched)
+  × (so.node.leaf_idx ≡ cur.leaf_idx)
+  × ((started : Bool) (st st' : LState) (cost : ℕ)
+     → NodeMatches cur started st cost
+     → StepIrq prg st st'
+     → NodeMatches so.node (next_started started EvIrq) st' (cost + tick_cost started EvIrq))
+
+abbrev pub AbsStepAllSound :
+  List ℕ → RtExecNode → List RtInputLeaf → Bool
+  → List RtStepOut → List RtStepOut → Type 0
+AbsStepAllSound prg cur leaves ok old new =
+  ListPrefix old new
+  × ((i : ℕ) (so : RtStepOut) → get_elem? new i ≡ some so → get_elem? old i ≡ none
+     → so.node.latched ≡ true
+     → ((cur.latched ≡ true) × (so.node.leaf_idx ≡ cur.leaf_idx))
+       ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.leaf_idx ≡ lf.node_idx)))
+  × (ok ≡ true → InputLeavesOk leaves
+     → (started : Bool) (st : LState) (cost : ℕ)
+     → NodeMatches cur started st cost
+     → OfficialAt prg st
+       × ((ev : LEvent) (st' : LState)
+          → LStep prg st ev st'
+          → StepOutMatches new
+              (next_started started ev)
+              st'
+              (cost + tick_cost started ev)))
+
+-- ============================================================================
+-- Certificate validity, member concretization, closure, and Theorem R3
+-- ============================================================================
+
+abbrev pub MemberStructOk : RtCert → ℕ → Type 0
+MemberStructOk cert i =
+  (m : RtMemberRec) → get_elem? cert.members i ≡ some m
+  → (m.ram_start + m.ram_len ≤ length cert.ram_entries)
+    × (m.ram_len ≤ 2048)
+    × ((k : ℕ) (r : RtRamRec) → k < m.ram_len → get_elem? cert.ram_entries (m.ram_start + k) ≡ some r
+       → (r.addr < 2048) × (0 < r.mask) × (bit_and r.val (255 - r.mask) ≡ 0))
+    × ((j1 j2 : ℕ) (r1 r2 : RtRamRec) → j1 < j2 → j2 < m.ram_len
+       → get_elem? cert.ram_entries (m.ram_start + j1) ≡ some r1
+       → get_elem? cert.ram_entries (m.ram_start + j2) ≡ some r2
+       → r1.addr < r2.addr)
+    × ((m.kind ≡ 0 → m.h ≡ 0)
+       × (((m.kind ≡ 1) ⊎ (m.kind ≡ 2) ⊎ (m.kind ≡ 3))
+          → (m.aux1 + m.default_target_len ≤ length cert.targets)
+            × ((m.aux0 ≡ 4294967295) ⊎ (m.aux0 < length cert.input_nodes)))
+       × (m.kind ≡ 4
+          → (i < m.aux0) × (m.aux0 < length cert.members)
+            × (i < m.aux1) × (m.aux1 < length cert.members))
+       × (m.kind ≤ 4))
+
+abbrev pub CertStructOk : RtCert → Type 0
+CertStructOk cert =
+  (0 < cert.max_nodes)
+  × (cert.max_nodes ≤ 1048576)
+  × (0 < length cert.goals)
+  × (0 < length cert.members)
+  × (cert.init_member < length cert.members)
+  × (cert.all_states_member < length cert.members)
+  × GoalsValid cert.goals
+  × ((i : ℕ) → i < length cert.members → MemberStructOk cert i)
+  × ((n : ℕ) (nd : RtInputNodeRec) → get_elem? cert.input_nodes n ≡ some nd
+     → ((nd.kind ≡ 0) × (nd.field0 + nd.target_len ≤ length cert.targets))
+       ⊎ ((nd.kind ≡ 1) × (nd.split_bit < 16)
+          × (n < nd.field0) × (nd.field0 < length cert.input_nodes)
+          × (n < nd.field1) × (nd.field1 < length cert.input_nodes)))
+  × ((t : ℕ) (idx : ℕ) → get_elem? cert.targets t ≡ some idx → idx < length cert.members)
+
+abbrev pub MemberStateMatches : RtCert → RtMemberRec → LState → Type 0
+MemberStateMatches cert m st =
+  byte_in_abs m.a st.regs.a
+  × byte_in_abs m.x st.regs.x
+  × byte_in_abs m.y st.regs.y
+  × byte_in_abs m.s st.regs.s
+  × byte_in_abs m.p st.regs.p
+  × (m.pc_known ≡ true → st.regs.pc ≡ m.pc)
+  × tb_in m.nmi_enabled st.nmi_enabled
+  × tb_in m.vblank st.vblank
+  × tb_in m.nmi_pending st.nmi_pending
+  × tb_in m.nmi_inhibit st.nmi_inhibit
+  × tb_in m.strobe st.ports.strobe
+  × byte_in_abs m.shift0 st.ports.shift0
+  × byte_in_abs m.shift1 st.ports.shift1
+  × tb_in m.dmc_active st.dmc_active
+  × (m.min_until_tick ≤ st.until_tick)
+  × ((k : ℕ) (r : RtRamRec) → k < m.ram_len
+     → get_elem? cert.ram_entries (m.ram_start + k) ≡ some r
+     → byte_in_abs (record { val = r.val; mask = r.mask; }) (get_or st.ram r.addr 0))
+
+abbrev pub MemberMatches : RtCert → ℕ → Bool → LState → Type 0
+MemberMatches cert idx started st =
+  (m : RtMemberRec) × (get_elem? cert.members idx ≡ some m)
+  × tb_in m.started started
+  × MemberStateMatches cert m st
+
+abbrev pub MemberH : RtCert → ℕ → ℕ → Type 0
+MemberH cert idx h = (m : RtMemberRec) × (get_elem? cert.members idx ≡ some m) × (m.h ≡ h)
+
+abbrev pub IsAllStatesMember : RtCert → ℕ → Type 0
+IsAllStatesMember cert idx =
+  (m : RtMemberRec) × (get_elem? cert.members idx ≡ some m)
+  × (m.h ≡ 0)
+  × ((started : Bool) (st : LState)
+     → (st.regs.a < 256) × (st.regs.x < 256) × (st.regs.y < 256)
+       × (st.regs.s < 256) × (st.regs.p < 256)
+       × (st.ports.shift0 < 256) × (st.ports.shift1 < 256)
+     → MemberMatches cert idx started st)
+
+abbrev pub MemberToAbsSound : RtCert → ℕ → RtAbsState → Type 0
+MemberToAbsSound cert idx a =
+  ((st : LState) → StateInAbs a st
+   → (m : RtMemberRec) → get_elem? cert.members idx ≡ some m → MemberStateMatches cert m st)
+  × ((st : LState) (m : RtMemberRec)
+     → get_elem? cert.members idx ≡ some m
+     → (length st.ram ≡ 2048) × ((i : ℕ) → i < 2048 → get_or st.ram i 0 < 256)
+     → MemberStateMatches cert m st
+     → StateInAbs a st)
+
+abbrev pub MemberSubsumesAbs : RtCert → ℕ → RtAbsState → Type 0
+MemberSubsumesAbs cert idx a =
+  (m : RtMemberRec) → get_elem? cert.members idx ≡ some m
+  → (st : LState) → StateInAbs a st → MemberStateMatches cert m st
+
+abbrev pub InitMemberCovers : List ℕ → RtCert → Type 0
+InitMemberCovers prg cert =
+  (m : RtMemberRec) × (get_elem? cert.members cert.init_member ≡ some m)
+  × (cert.bound_t ≤ m.h)
+  × MemberMatches cert cert.init_member (not cert.wait_for_start) (l_power_on prg)
+
+abbrev pub GoalMayHoldSound : List RtGoalRec → RtAbsState → Bool → Type 0
+GoalMayHoldSound goals a res =
+  (st : LState) → StateInAbs a st → goal_holds_spec goals st.ram ≡ true → res ≡ true
+
+abbrev pub InputLeavesComplete : RtCert → ℕ → List RtInputLeaf → Type 0
+InputLeavesComplete cert root leaves =
+  InputLeavesOk leaves
+  × ((k : ℕ) (lf : RtInputLeaf) → get_elem? leaves k ≡ some lf
+     → lf.node_idx < length cert.input_nodes)
+
+abbrev pub NodeCoveredByCert : RtCert → ℕ → RtExecNode → Type 0
+NodeCoveredByCert cert h_src node =
+  (started : Bool) (st : LState) (cost : ℕ)
+  → NodeMatches node started st cost
+  → (j : ℕ) × (tm : RtMemberRec) × (get_elem? cert.members j ≡ some tm)
+    × MemberMatches cert j started st
+    × (h_src ≤ tm.h + cost)
+
+abbrev pub RefineTriboolOk : RtAbsState → RtAbsState → ℕ → ℕ → ℕ → ℕ → Type 0
+RefineTriboolOk st0 st1 s0 s1 sel val =
+  (sel ≡ 8192 → (st1 ≡ st0) × (s1 ≡ val))
+  × (sel ≡ 8193 → (st1 ≡ record st0 { nmi_enabled = val; }) × (s1 ≡ s0))
+  × (sel ≡ 8194 → (st1 ≡ record st0 { vblank = val; }) × (s1 ≡ s0))
+  × (sel ≡ 8195 → (st1 ≡ record st0 { nmi_pending = val; }) × (s1 ≡ s0))
+  × (sel ≡ 8196 → (st1 ≡ record st0 { nmi_inhibit = val; }) × (s1 ≡ s0))
+  × (sel ≡ 8197 → (st1 ≡ record st0 { strobe = val; }) × (s1 ≡ s0))
+  × (sel ≡ 8198 → (st1 ≡ record st0 { dmc_active = val; }) × (s1 ≡ s0))
+  × (8192 ≤ sel) × (sel ≤ 8198)
+
+abbrev pub split_sel_valid : ℕ → Type 0
+split_sel_valid sel = (sel < 2048) ⊎ ((4096 ≤ sel) × (sel ≤ 4102))
+
+abbrev pub concrete_split_byte : LState → ℕ → ℕ
+concrete_split_byte st sel =
+  cond (ltb sel 2048) (get_or st.ram sel 0)
+    (cond (eqb sel 4096) st.regs.a
+      (cond (eqb sel 4097) st.regs.x
+        (cond (eqb sel 4098) st.regs.y
+          (cond (eqb sel 4099) st.regs.s
+            (cond (eqb sel 4100) st.regs.p
+              (cond (eqb sel 4101) st.ports.shift0 st.ports.shift1))))))
+
+abbrev pub GetSplitByteSound : RtAbsState → ℕ → RtAbsByte → Type 0
+GetSplitByteSound a sel res =
+  (st : LState) → StateInAbs a st → byte_in_abs res (concrete_split_byte st sel)
+
+abbrev pub SetSplitByteSound : RtAbsState → RtAbsState → ℕ → RtAbsByte → Type 0
+SetSplitByteSound old new sel b =
+  (st : LState) → StateInAbs old st → byte_in_abs b (concrete_split_byte st sel) → StateInAbs new st
+
+abbrev pub MemberSplitValid : RtCert → ℕ → Type 0
+MemberSplitValid cert i =
+  (m : RtMemberRec) → get_elem? cert.members i ≡ some m
+  → (i < m.aux0) × (m.aux0 < length cert.members)
+    × (i < m.aux1) × (m.aux1 < length cert.members)
+    × ((c0 c1 : RtMemberRec)
+       → get_elem? cert.members m.aux0 ≡ some c0
+       → get_elem? cert.members m.aux1 ≡ some c1
+       → (m.h ≤ c0.h) × (m.h ≤ c1.h))
+    × ((started : Bool) (st : LState)
+       → (length st.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or st.ram k 0 < 256)
+       → MemberMatches cert i started st
+       → MemberMatches cert m.aux0 started st ⊎ MemberMatches cert m.aux1 started st)
+
+abbrev pub NodeInListSubsumed : List RtExecNode → RtExecNode → Type 0
+NodeInListSubsumed nodes target =
+  (j : ℕ) × (w : RtExecNode) × (get_elem? nodes j ≡ some w) × NodeSubsumes w target
+
+abbrev pub CheckSuccSound :
+  RtCert → RtMemberRec → RtExecNode → RtStepOut
+  → List RtExecNode → List RtExecNode → Result ⊤ RtCertError → Type 0
+CheckSuccSound cert m cur so old new res =
+  (res ≡ Ok tt)
+  → ListPrefix old new
+    × (length new ≤ cert.max_nodes)
+    × ((j : ℕ) (u : RtExecNode) → get_elem? new j ≡ some u → get_elem? old j ≡ none
+       → u.latched ≡ true → u.leaf_idx < length cert.input_nodes)
+    × ((started : Bool) (st : LState) (cost : ℕ)
+       → NodeMatches so.node started st cost
+       → (m.h ≤ cost)
+         ⊎ ((j : ℕ) × (v : RtExecNode) × (get_elem? new j ≡ some v) × NodeMatches v started st cost)
+         ⊎ ((j : ℕ) × (tm : RtMemberRec) × (get_elem? cert.members j ≡ some tm)
+            × MemberMatches cert j started st × (m.h ≤ tm.h + cost)))
+
+abbrev pub NodeSatisfies : List ℕ → RtCert → ℕ → List RtExecNode → RtExecNode → Type 0
+NodeSatisfies prg cert h_src nodes u =
+  (started : Bool) (st : LState) (cost : ℕ)
+  → NodeMatches u started st cost
+  → (cost < h_src → OfficialAt prg st)
+    × (goal_holds_spec cert.goals st.ram ≡ true → h_src ≤ cost)
+    × ((ev : LEvent) (st' : LState) → LStep prg st ev st'
+       → (h_src ≤ cost + tick_cost started ev)
+         ⊎ ((j : ℕ) × (v : RtExecNode) × (get_elem? nodes j ≡ some v)
+            × NodeMatches v (next_started started ev) st' (cost + tick_cost started ev))
+         ⊎ ((j : ℕ) × (tm : RtMemberRec) × (get_elem? cert.members j ≡ some tm)
+            × MemberMatches cert j (next_started started ev) st'
+            × (h_src ≤ tm.h + (cost + tick_cost started ev))))
+
+abbrev pub MemberClosed : List ℕ → RtCert → ℕ → Type 0
+MemberClosed prg cert i =
+  (m : RtMemberRec) → get_elem? cert.members i ≡ some m
+  → (nodes : List RtExecNode) × (seed : RtExecNode)
+    × (get_elem? nodes 0 ≡ some seed)
+    × ((started : Bool) (st : LState)
+       → (length st.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or st.ram k 0 < 256)
+       → MemberMatches cert i started st
+       → NodeMatches seed started st 0)
+    × ((j : ℕ) (u : RtExecNode) → get_elem? nodes j ≡ some u → NodeSatisfies prg cert m.h nodes u)
+
+abbrev pub MemberOk : List ℕ → RtCert → ℕ → Type 0
+MemberOk prg cert i =
+  ((m : RtMemberRec) → get_elem? cert.members i ≡ some m → m.h ≡ 0)
+  ⊎ MemberSplitValid cert i
+  ⊎ MemberClosed prg cert i
+
+abbrev pub CertAccepted : List ℕ → RtCert → ℕ → Type 0
+CertAccepted prg cert T =
+  (T ≡ cert.bound_t)
+  × CertStructOk cert
+  × IsAllStatesMember cert cert.all_states_member
+  × InitMemberCovers prg cert
+  × ((i : ℕ) → i < length cert.members → MemberOk prg cert i)

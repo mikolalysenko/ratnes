@@ -1,0 +1,373 @@
+-- Specification bridge linking the Rattle concrete interpreter (`crates/lift/src`)
+-- to the abstract machine semantics in `crates/lift/specs/Machine.antt` and
+-- `crates/cpu/specs/{Ops,Instructions,Cycles}.antt`.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use
+    Instr, Mem, Mode, MZpy, Op, Regs, State,
+    OAdc, OAnd, OAsl, OBeq, OBit, OBmi, OBne, OBpl, OBrk, OBcc, OBcs, OBvc, OBvs,
+    OClc, OCld, OCli, OClv, OCmp, OCpx, OCpy, ODec, ODex, ODey, OEor, OInc, OInx,
+    OIny, OJmp, OJsr, OLda, OLdx, OLdy, OLsr, ONop, OOra, OPha, OPhp, OPla, OPlp,
+    ORol, ORor, ORti, ORts, OSbc, OSec, OSed, OSei, OSta, OStx, OSty, OTax, OTay,
+    OTsx, OTxa, OTxs, OTya,
+    apply_imp, apply_read, apply_rmw, branch_target, decode_official, is_rmw,
+    is_store, mode_tag, op_tag, page_crossed, stack_addr, store_byte, u16_of
+from Rattle.cpu.specs.Ops use
+    adc_p, adc_value, asl_p, asl_value, branch_cond, cmp_p, flag_c, flag_i,
+    lsr_p, lsr_value, norm_p, rol_p, rol_value, ror_p, ror_value, sbc_p,
+    sbc_value, set_nz_p, with_flag
+from Rattle.lift.specs.Machine use
+    LPorts, LState, Pads, StepInstr, TraceAcc,
+    apply_bus_op, apply_trace, finish_instr_state, is_io_4000, is_joy0, is_joy1,
+    is_oam_dma, is_apu_status, is_ppu_ctrl, is_ppu_status, is_prg_addr,
+    is_ram_addr, joy_port_exact, last_enables_nmi, port_shift_val, prg_read,
+    ram_read, release_oe
+from Rattle.lift.types use
+    bus-BusAcc as RtBusAcc,
+    state-LState as RtState,
+    state-Oracle as RtOracle,
+    state-Pads as RtPads,
+    state-Ports as RtPorts,
+    state-Regs as RtRegs
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, true,
+    ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from native.List use get_or, set
+from std.Option use none, some
+
+-- ============================================================================
+-- Record projections from Rattle concrete types to Machine.antt specs
+-- ============================================================================
+
+abbrev pub regs_to_spec : RtRegs → Regs
+regs_to_spec r = record {
+  a = r.a; x = r.x; y = r.y; s = r.s; p = r.p; pc = r.pc;
+}
+
+abbrev pub pads_to_spec : RtPads → Pads
+pads_to_spec p = record {
+  pad0 = p.pad0; pad1 = p.pad1;
+}
+
+abbrev pub ports_to_spec : RtPorts → LPorts
+ports_to_spec p = record {
+  strobe = p.strobe; shift0 = p.shift0; shift1 = p.shift1;
+}
+
+abbrev pub state_to_spec : RtState → LState
+state_to_spec s = record {
+  regs = regs_to_spec s.regs;
+  ram = s.ram;
+  nmi_enabled = s.nmi_enabled;
+  vblank = s.vblank;
+  nmi_pending = s.nmi_pending;
+  nmi_inhibit = s.nmi_inhibit;
+  ports = ports_to_spec s.ports;
+  dmc_active = s.dmc_active;
+  until_tick = s.until_tick;
+}
+
+-- ============================================================================
+-- Deterministic oracle memory view (satisfies `MemAgrees`)
+-- ============================================================================
+
+abbrev pub oracle_mem : List ℕ → LState → Pads → RtOracle → Mem
+oracle_mem prg st pads oracle a =
+  cond (is_ram_addr a)
+    (ram_read st.ram a)
+    (cond (is_prg_addr a)
+      (prg_read prg a)
+      (cond (is_joy0 a)
+        (cond (joy_port_exact st)
+          (bit_or (bit_and oracle.joy0 224) (bit_and (port_shift_val st.ports 0 pads) 1))
+          (bit_and oracle.joy0 225))
+        (cond (is_joy1 a)
+          (cond (joy_port_exact st)
+            (bit_or (bit_and oracle.joy1 224) (bit_and (port_shift_val st.ports 1 pads) 1))
+            (bit_and oracle.joy1 225))
+          (get_or oracle.bus (bit_and a 7) 0))))
+
+-- ============================================================================
+-- Decode agreement with `Rattle.cpu.specs.Instructions.decode_official`
+-- ============================================================================
+
+abbrev pub no_zpy_rmw_b : Instr → Bool
+no_zpy_rmw_b instr =
+  elim instr.mode [
+    | MZpy ↦ not (is_rmw instr.op)
+    | _ ↦ true
+  ]
+
+abbrev pub no_zpy_rmw : Instr → Type 0
+no_zpy_rmw instr = no_zpy_rmw_b instr ≡ true
+
+abbrev pub decode_result_ok : ℕ → Option (ℕ × ℕ) → Bool
+decode_result_ok opcode res =
+  elim (decode_official opcode) [
+    | some instr ↦
+        elim res [
+          | Some pair ↦
+              leb pair.0 33
+              && no_zpy_rmw_b instr
+              && eqb pair.0 (mode_tag instr.mode instr.op)
+              && eqb pair.1 (op_tag instr.op)
+          | None ↦ false
+        ]
+    | none ↦
+        elim res [
+          | None ↦ true
+          | Some _ ↦ false
+        ]
+  ]
+
+abbrev pub decode_is_none : ℕ → Type 0
+decode_is_none opcode = decode_official opcode ≡ none
+
+-- ============================================================================
+-- Tag-indexed wrappers around `crates/cpu/specs/Instructions.antt` operations
+-- ============================================================================
+
+abbrev pub op_of_tag : ℕ → Op
+op_of_tag t =
+  cond (eqb t 1) OOra
+  (cond (eqb t 2) OAnd
+  (cond (eqb t 3) OEor
+  (cond (eqb t 4) OAdc
+  (cond (eqb t 5) OSbc
+  (cond (eqb t 6) OCmp
+  (cond (eqb t 7) OCpx
+  (cond (eqb t 8) OCpy
+  (cond (eqb t 9) OBit
+  (cond (eqb t 10) OLda
+  (cond (eqb t 11) OLdx
+  (cond (eqb t 12) OLdy
+  (cond (eqb t 21) OAsl
+  (cond (eqb t 22) ORol
+  (cond (eqb t 23) OLsr
+  (cond (eqb t 24) ORor
+  (cond (eqb t 25) ODec
+  (cond (eqb t 26) OInc
+  (cond (eqb t 33) OSta
+  (cond (eqb t 34) OStx
+  (cond (eqb t 35) OSty
+  (cond (eqb t 41) ODex
+  (cond (eqb t 42) ODey
+  (cond (eqb t 43) OInx
+  (cond (eqb t 44) OIny
+  (cond (eqb t 45) OTax
+  (cond (eqb t 46) OTay
+  (cond (eqb t 47) OTsx
+  (cond (eqb t 48) OTxa
+  (cond (eqb t 49) OTxs
+  (cond (eqb t 50) OTya
+  (cond (eqb t 51) OClc
+  (cond (eqb t 52) OCld
+  (cond (eqb t 53) OCli
+  (cond (eqb t 54) OClv
+  (cond (eqb t 55) OSec
+  (cond (eqb t 56) OSed
+  (cond (eqb t 57) OSei
+  (cond (eqb t 58) OPha
+  (cond (eqb t 59) OPhp
+  (cond (eqb t 60) OPla
+  (cond (eqb t 61) OPlp
+  (cond (eqb t 62) OBpl
+  (cond (eqb t 63) OBmi
+  (cond (eqb t 64) OBvc
+  (cond (eqb t 65) OBvs
+  (cond (eqb t 66) OBcc
+  (cond (eqb t 67) OBcs
+  (cond (eqb t 68) OBne
+  (cond (eqb t 69) OBeq
+  (cond (eqb t 70) OBrk
+  (cond (eqb t 71) OJmp
+  (cond (eqb t 72) OJsr
+  (cond (eqb t 73) ORts
+  (cond (eqb t 74) ORti ONop))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+abbrev pub apply_read_tag : Regs → ℕ → ℕ → Regs
+apply_read_tag r tag val = apply_read r (op_of_tag tag) val
+
+abbrev pub apply_rmw_tag : Regs → ℕ → ℕ → (Regs × ℕ)
+apply_rmw_tag r tag val = apply_rmw r (op_of_tag tag) val
+
+abbrev pub store_byte_tag : Regs → ℕ → ℕ
+store_byte_tag r tag = store_byte r (op_of_tag tag)
+
+abbrev pub is_store_tag : ℕ → Bool
+is_store_tag tag = is_store (op_of_tag tag)
+
+abbrev pub is_rmw_tag : ℕ → Bool
+is_rmw_tag tag = is_rmw (op_of_tag tag)
+
+abbrev pub apply_imp_tag : Regs → ℕ → Regs
+apply_imp_tag r tag = apply_imp r (op_of_tag tag)
+
+-- Uncorrected indexed address (matching `Cycles.antt` `unfixed_addr`).
+abbrev pub unfixed_addr : ℕ → ℕ → ℕ
+unfixed_addr base idx = u16_of ((base % 256 + idx) % 256) ((base / 256) % 256)
+
+-- Architectural register update for a memory read/write/RMW operation.
+abbrev pub apply_mem_op_regs : Regs → Mem → Op → ℕ → Regs
+apply_mem_op_regs r m op eff =
+  cond (is_store op)
+    r
+    (cond (is_rmw op)
+      (apply_rmw r op (m eff)).0
+      (apply_read r op (m eff)))
+
+-- Bus access tail for a memory read/write/RMW operation (matching `Cycles.antt`).
+abbrev pub access_tail_spec : Regs → Mem → Op → ℕ → List BusOp
+access_tail_spec r m op eff =
+  cond (is_store op)
+    (Write eff (store_byte r op) ∷ [])
+    (cond (is_rmw op)
+      (let old_val = m eff in
+       let new_val = (apply_rmw r op old_val).1 in
+       Read eff ∷ Write eff old_val ∷ Write eff new_val ∷ [])
+      (Read eff ∷ []))
+
+-- ============================================================================
+-- BusAcc specification (matching `crates/lift/src/bus.rt`)
+-- ============================================================================
+
+abbrev pub init_trace_acc : LState → TraceAcc
+init_trace_acc st = record {
+  ram = st.ram;
+  nmi_enabled = st.nmi_enabled;
+  vblank = st.vblank;
+  nmi_pending = st.nmi_pending;
+  ports = st.ports;
+  dmc_active = st.dmc_active;
+  prev_oe = 0;
+  has_oam_dma = false;
+}
+
+abbrev pub acc_to_spec : RtBusAcc → TraceAcc
+acc_to_spec a = record {
+  ram = a.ram;
+  nmi_enabled = a.nmi_enabled;
+  vblank = a.vblank;
+  nmi_pending = a.nmi_pending;
+  ports = ports_to_spec a.ports;
+  dmc_active = a.dmc_active;
+  prev_oe = a.prev_oe;
+  has_oam_dma = a.has_oam_dma;
+}
+
+abbrev pub ports_from_spec : LPorts → RtPorts
+ports_from_spec p = record {
+  strobe = p.strobe;
+  shift0 = p.shift0;
+  shift1 = p.shift1;
+}
+
+abbrev pub bus_acc_init : LState → RtBusAcc
+bus_acc_init st = record {
+  ram = st.ram;
+  nmi_enabled = st.nmi_enabled;
+  vblank = st.vblank;
+  nmi_pending = st.nmi_pending;
+  ports = ports_from_spec st.ports;
+  dmc_active = st.dmc_active;
+  prev_oe = 0;
+  has_oam_dma = false;
+  ctrl_before_last = false;
+  last_is_ctrl = false;
+  last_enables = false;
+  cycles = 0;
+}
+
+abbrev pub bus_acc_read : RtBusAcc → ℕ → Pads → RtBusAcc
+bus_acc_read acc addr pads =
+  let new_oe = cond (is_joy0 addr) 1 (cond (is_joy1 addr) 2 0) in
+  let ports1 = release_oe (ports_to_spec acc.ports) acc.prev_oe new_oe pads in
+  record acc {
+    vblank = cond (is_ppu_status addr) false acc.vblank;
+    ports = ports_from_spec ports1;
+    prev_oe = new_oe;
+    ctrl_before_last = acc.ctrl_before_last || acc.last_is_ctrl;
+    last_is_ctrl = false;
+    last_enables = false;
+    cycles = acc.cycles + 1;
+  }
+
+abbrev pub bus_acc_write : RtBusAcc → ℕ → ℕ → Pads → RtBusAcc
+bus_acc_write acc addr val pads =
+  let byte = val % 256 in
+  let ram1 = cond (is_ram_addr addr) (set acc.ram (addr % 2048) byte) acc.ram in
+  let ctrl_hit = is_ppu_ctrl addr in
+  let bit7 = leb 128 byte in
+  let en1 = cond ctrl_hit bit7 acc.nmi_enabled in
+  let pend1 = acc.nmi_pending || (ctrl_hit && not acc.nmi_enabled && bit7 && acc.vblank) in
+  let ports_rel = release_oe (ports_to_spec acc.ports) acc.prev_oe 0 pads in
+  let ports1 : LPorts =
+    cond (is_joy0 addr)
+      (let ns = eqb (bit_and byte 1) 1 in
+       let latch = ports_rel.strobe || ns in
+       record {
+         strobe = ns;
+         shift0 = cond latch (pads.pad0 % 256) ports_rel.shift0;
+         shift1 = cond latch (pads.pad1 % 256) ports_rel.shift1;
+       })
+      ports_rel in
+  let dmc1 = acc.dmc_active || (is_apu_status addr && not (eqb (bit_and byte 16) 0)) in
+  let oam1 = acc.has_oam_dma || is_oam_dma addr in
+  record acc {
+    ram = ram1;
+    nmi_enabled = en1;
+    nmi_pending = pend1;
+    ports = ports_from_spec ports1;
+    dmc_active = dmc1;
+    prev_oe = 0;
+    has_oam_dma = oam1;
+    ctrl_before_last = acc.ctrl_before_last || acc.last_is_ctrl;
+    last_is_ctrl = ctrl_hit;
+    last_enables = ctrl_hit && bit7;
+    cycles = acc.cycles + 1;
+  }
+
+abbrev pub bus_acc_step : Pads → RtBusAcc → BusOp → RtBusAcc
+bus_acc_step pads acc (Read addr) = bus_acc_read acc addr pads
+bus_acc_step pads acc (Write addr val) = bus_acc_write acc addr val pads
+
+abbrev pub bus_acc_fold : Pads → RtBusAcc → List BusOp → RtBusAcc
+bus_acc_fold _ acc [] = acc
+bus_acc_fold pads acc (op ∷ rest) = bus_acc_fold pads (bus_acc_step pads acc op) rest
+
+abbrev pub bus_acc_finish : RtBusAcc → LState → Regs → Pads → RtOracle → LState
+bus_acc_finish acc st next_regs pads oracle =
+  let ports_rel = release_oe (ports_to_spec acc.ports) acc.prev_oe 0 pads in
+  let dmc_final = acc.dmc_active || is_io_4000 next_regs.pc in
+  let ports_final =
+    cond dmc_final
+      (record ports_rel { shift0 = oracle.dmc_shift0 % 256; shift1 = oracle.dmc_shift1 % 256 })
+      ports_rel in
+  let inhibit_final =
+    not st.nmi_pending && not st.nmi_enabled && not acc.ctrl_before_last && acc.last_enables in
+  let elapsed = acc.cycles + cond acc.has_oam_dma 514 0 in
+  let until_final = cond dmc_final 0 (st.until_tick - elapsed) in
+  record {
+    regs = next_regs;
+    ram = acc.ram;
+    nmi_enabled = acc.nmi_enabled;
+    vblank = acc.vblank;
+    nmi_pending = acc.nmi_pending;
+    nmi_inhibit = inhibit_final;
+    ports = ports_final;
+    dmc_active = dmc_final;
+    until_tick = until_final;
+  }
+
+-- Deterministic post-state of `step_instr` on `oracle_mem`.
+abbrev pub exec_and_trace : List ℕ → LState → Pads → RtOracle → Instr → LState
+exec_and_trace prg st pads oracle instr =
+  let m = oracle_mem prg st pads oracle in
+  finish_instr_state st pads m instr oracle.dmc_shift0 oracle.dmc_shift1
+
+abbrev pub step_instr_spec : List ℕ → LState → Pads → RtOracle → LState → Type 0
+step_instr_spec prg st pads oracle st' =
+  let m = oracle_mem prg st pads oracle in
+  (instr : Instr) × (decode_official (m st.regs.pc) ≡ some instr)
+  × (st' ≡ exec_and_trace prg st pads oracle instr)

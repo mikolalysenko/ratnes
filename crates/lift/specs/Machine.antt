@@ -31,6 +31,38 @@ from native.List use get_or, replicate, set
 from std.Option use none, some
 
 -- ============================================================================
+-- CPU specification adapter
+-- ============================================================================
+-- Every reference in `crates/lift` to `crates/cpu/specs`'s instruction and
+-- interrupt execution/trace functions sits in this single section, so moving L
+-- onto a corrected `JSR` or bus-oracle CPU spec (`specs/Bus.antt`) is a local
+-- change here.
+
+abbrev pub cpu_exec_instr_regs : Regs → Mem → Instr → Regs
+cpu_exec_instr_regs r m instr = (exec_instr (record { regs = r; mem = m }) instr).regs
+
+abbrev pub cpu_trace_instr : Regs → Mem → Instr → List BusOp
+cpu_trace_instr r m instr = trace_instr (record { regs = r; mem = m }) instr
+
+abbrev pub cpu_cycles_instr : Regs → Mem → Instr → ℕ
+cpu_cycles_instr r m instr = cycles_instr (record { regs = r; mem = m }) instr
+
+abbrev pub cpu_exec_nmi_regs : Regs → Mem → Regs
+cpu_exec_nmi_regs r m = (exec_nmi (record { regs = r; mem = m })).regs
+
+abbrev pub cpu_trace_nmi : Regs → List BusOp
+cpu_trace_nmi = trace_nmi
+
+abbrev pub cpu_exec_irq_regs : Regs → Mem → Regs
+cpu_exec_irq_regs r m = (exec_irq (record { regs = r; mem = m })).regs
+
+abbrev pub cpu_trace_irq : Regs → List BusOp
+cpu_trace_irq = trace_irq
+
+abbrev pub cpu_exec_reset_regs : Regs → Mem → Regs
+cpu_exec_reset_regs r m = (exec_reset (record { regs = r; mem = m })).regs
+
+-- ============================================================================
 -- Constants and address decoding
 -- ============================================================================
 
@@ -175,14 +207,13 @@ rom_ram_mem prg ram a =
     (cond (is_prg_addr a) (prg_read prg a) 0)
 
 -- State of L at power-on (all-zero RAM, after the 7-cycle hardware RESET
--- sequence defined by `exec_reset` in crates/cpu/specs/Instructions.antt).
+-- sequence defined by `cpu_exec_reset_regs` / `exec_reset`).
 -- https://www.nesdev.org/wiki/CPU_power_up_state
 abbrev pub l_power_on : List ℕ → LState
 l_power_on prg =
   let ram0 = replicate 2048 0 in
-  let cpu0 : State = record { regs = power_on_raw_regs; mem = rom_ram_mem prg ram0 } in
   record {
-    regs = (exec_reset cpu0).regs;
+    regs = cpu_exec_reset_regs power_on_raw_regs (rom_ram_mem prg ram0);
     ram = ram0;
     nmi_enabled = false;
     vblank = false;
@@ -344,13 +375,12 @@ last_enables_nmi (op ∷ rest) = elim op [
 ]
 
 -- Deterministic post-state of an official instruction `instr` over memory `mem`,
--- reading architectural register updates from `exec_instr` and all RAM/PPU/port
--- side effects from `trace_instr`.
+-- reading architectural register updates from `cpu_exec_instr_regs` and all
+-- RAM/PPU/port side effects from `cpu_trace_instr` and `cpu_cycles_instr`.
 abbrev pub finish_instr_state : LState → Pads → Mem → Instr → ℕ → ℕ → LState
 finish_instr_state st pads mem instr dmc_s0 dmc_s1 =
-  let cpu_st : State = record { regs = st.regs; mem = mem } in
-  let next_regs = (exec_instr cpu_st instr).regs in
-  let ops = trace_instr cpu_st instr in
+  let next_regs = cpu_exec_instr_regs st.regs mem instr in
+  let ops = cpu_trace_instr st.regs mem instr in
   let acc0 : TraceAcc = record {
     ram = st.ram;
     nmi_enabled = st.nmi_enabled;
@@ -370,7 +400,7 @@ finish_instr_state st pads mem instr dmc_s0 dmc_s1 =
       ports_rel in
   let inhibit_final =
     not st.nmi_pending && not st.nmi_enabled && last_enables_nmi ops in
-  let elapsed = cycles_instr cpu_st instr + cond acc1.has_oam_dma 514 0 in
+  let elapsed = cpu_cycles_instr st.regs mem instr + cond acc1.has_oam_dma 514 0 in
   let until_final = cond dmc_final 0 (st.until_tick - elapsed) in
   record {
     regs = next_regs;
@@ -421,10 +451,9 @@ StepTick st st' = (st.until_tick ≡ 0) × (st' ≡ tick_state st)
 -- https://www.nesdev.org/wiki/CPU_interrupts
 abbrev pub nmi_state : List ℕ → LState → LState
 nmi_state prg st =
-  let cpu_st : State = record { regs = st.regs; mem = rom_ram_mem prg st.ram } in
   record st {
-    regs = (exec_nmi cpu_st).regs;
-    ram = apply_ram_writes st.ram (trace_nmi st.regs);
+    regs = cpu_exec_nmi_regs st.regs (rom_ram_mem prg st.ram);
+    ram = apply_ram_writes st.ram (cpu_trace_nmi st.regs);
     nmi_pending = false;
     nmi_inhibit = false;
     until_tick = cond st.dmc_active 0 MIN_TICK_GAP;
@@ -442,10 +471,9 @@ StepNmi prg st st' =
 -- never enabled; including it keeps R1 unconditional for all NROM programs.
 abbrev pub irq_state : List ℕ → LState → LState
 irq_state prg st =
-  let cpu_st : State = record { regs = st.regs; mem = rom_ram_mem prg st.ram } in
   record st {
-    regs = (exec_irq cpu_st).regs;
-    ram = apply_ram_writes st.ram (trace_irq st.regs);
+    regs = cpu_exec_irq_regs st.regs (rom_ram_mem prg st.ram);
+    ram = apply_ram_writes st.ram (cpu_trace_irq st.regs);
     nmi_inhibit = false;
   }
 

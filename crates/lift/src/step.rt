@@ -1,0 +1,472 @@
+//! Instruction-level interpreter for the lifted machine L (all 151 official
+//! 6502 opcodes; any unofficial opcode returns `None`).
+//!
+//! Reference: https://www.nesdev.org/6502_cpu.txt
+//! Reference: https://www.nesdev.org/obelisk-6502-guide/reference.html
+#![dialect(Rust)]
+
+use crate::bus::BusAcc;
+use crate::decode;
+use crate::ops;
+use crate::state::{LState, Oracle, Pads, Regs, read_byte};
+
+fn u16_of(lo: u8, hi: u8) -> u16
+    ensures sem { result ≡ specs.u16_of lo hi }
+{
+    (lo as u16) + ((hi as u16) << 8)
+}
+
+fn stack_addr(s: u8) -> u16
+    ensures sem { result ≡ specs.stack_addr s }
+{
+    0x0100u16 + (s as u16)
+}
+
+fn unfixed_addr(base_lo: u8, base_hi: u8, idx: u8) -> u16
+    ensures sem { result ≡ specs.unfixed_addr (specs.u16_of base_lo base_hi) idx }
+{
+    u16_of(base_lo.wrapping_add(idx), base_hi)
+}
+
+fn page_crossed(base_lo: u8, idx: u8) -> bool
+    ensures sem { result ≡ specs.page_crossed base_lo idx }
+{
+    (base_lo as u16) + (idx as u16) >= 256
+}
+
+fn apply_mem_op(
+    prg: &[u8],
+    st: &LState,
+    pads: Pads,
+    oracle: Oracle,
+    acc: &mut BusAcc,
+    regs: Regs,
+    op: u8,
+    eff: u16,
+) -> Regs
+    requires non_empty { 0 < length prg.now }
+    requires small_cycles { acc.old.cycles < 12 }
+    ensures sem {
+        let s = specs.state_to_spec st.now in
+        let p = specs.pads_to_spec pads in
+        let m = specs.oracle_mem prg.now s p oracle in
+        let r = specs.regs_to_spec regs in
+        let iop = specs.op_of_tag op in
+        (specs.regs_to_spec result ≡ specs.apply_mem_op_regs r m iop eff)
+        × (acc.new ≡ specs.bus_acc_fold p acc.old (specs.access_tail_spec r m iop eff))
+        × (acc.new.cycles ≤ acc.old.cycles + 3)
+    }
+{
+    if ops::is_store(op) {
+        let v = ops::store_byte(regs, op);
+        acc.write(eff, v, pads);
+        regs
+    } else if ops::is_rmw(op) {
+        let old = read_byte(prg, st, pads, oracle, eff);
+        acc.read(eff, pads);
+        let (r1, new_v) = ops::apply_rmw(regs, op, old);
+        acc.write(eff, old, pads);
+        acc.write(eff, new_v, pads);
+        r1
+    } else {
+        let v = read_byte(prg, st, pads, oracle, eff);
+        acc.read(eff, pads);
+        ops::apply_read(regs, op, v)
+    }
+}
+
+fn step_imp_imm(
+    prg: &[u8],
+    st: &LState,
+    pads: Pads,
+    oracle: Oracle,
+    mode: u8,
+    op: u8,
+) -> LState
+    requires non_empty { 0 < length prg.now }
+    requires in_group { mode ≤ 1 }
+    ensures sem {
+        (instr : specs.Instr)
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → specs.no_zpy_rmw instr
+        → specs.state_to_spec result ≡ specs.exec_and_trace prg.now (specs.state_to_spec st.now) (specs.pads_to_spec pads) oracle instr
+    }
+{
+    let pc0 = st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let mut acc = BusAcc::init(st);
+    acc.read(pc0, pads);
+    acc.read(pc1, pads);
+    let mut r = st.regs;
+    if mode == decode::MODE_IMP {
+        r.pc = pc1;
+        r = ops::apply_imp(r, op);
+    } else {
+        let b1 = read_byte(prg, st, pads, oracle, pc1);
+        r.pc = pc0.wrapping_add(2);
+        r = ops::apply_read(r, op, b1);
+    }
+    acc.finish(st, r, pads, oracle)
+}
+
+fn step_zp_modes(
+    prg: &[u8],
+    st: &LState,
+    pads: Pads,
+    oracle: Oracle,
+    mode: u8,
+    op: u8,
+) -> LState
+    requires non_empty { 0 < length prg.now }
+    requires in_group { (2 ≤ mode) × (mode ≤ 9) }
+    ensures sem {
+        (instr : specs.Instr)
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → specs.no_zpy_rmw instr
+        → specs.state_to_spec result ≡ specs.exec_and_trace prg.now (specs.state_to_spec st.now) (specs.pads_to_spec pads) oracle instr
+    }
+{
+    let pc0 = st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let b1 = read_byte(prg, st, pads, oracle, pc1);
+    let mut acc = BusAcc::init(st);
+    acc.read(pc0, pads);
+    acc.read(pc1, pads);
+    let mut r = st.regs;
+    r.pc = pc0.wrapping_add(2);
+    let eff: u16 = if mode <= decode::MODE_ZP_RMW {
+        b1 as u16
+    } else if mode <= decode::MODE_ZPX_RMW {
+        acc.read(b1 as u16, pads);
+        b1.wrapping_add(st.regs.x) as u16
+    } else {
+        acc.read(b1 as u16, pads);
+        b1.wrapping_add(st.regs.y) as u16
+    };
+    let r1 = apply_mem_op(prg, st, pads, oracle, &mut acc, r, op, eff);
+    acc.finish(st, r1, pads, oracle)
+}
+
+fn step_abs_modes(
+    prg: &[u8],
+    st: &LState,
+    pads: Pads,
+    oracle: Oracle,
+    mode: u8,
+    op: u8,
+) -> LState
+    requires non_empty { 0 < length prg.now }
+    requires in_group { (10 ≤ mode) × (mode ≤ 18) }
+    ensures sem {
+        (instr : specs.Instr)
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → specs.no_zpy_rmw instr
+        → specs.state_to_spec result ≡ specs.exec_and_trace prg.now (specs.state_to_spec st.now) (specs.pads_to_spec pads) oracle instr
+    }
+{
+    let pc0 = st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let pc2 = pc0.wrapping_add(2);
+    let b1 = read_byte(prg, st, pads, oracle, pc1);
+    let b2 = read_byte(prg, st, pads, oracle, pc2);
+    let base = u16_of(b1, b2);
+    let mut acc = BusAcc::init(st);
+    acc.read(pc0, pads);
+    acc.read(pc1, pads);
+    acc.read(pc2, pads);
+    let mut r = st.regs;
+    r.pc = pc0.wrapping_add(3);
+    let eff: u16 = if mode <= decode::MODE_ABS_RMW {
+        base
+    } else {
+        let idx = if mode <= decode::MODE_ABX_RMW { st.regs.x } else { st.regs.y };
+        let need_dummy = ops::is_store(op) || ops::is_rmw(op) || page_crossed(b1, idx);
+        if need_dummy {
+            acc.read(unfixed_addr(b1, b2, idx), pads);
+        }
+        base.wrapping_add(idx as u16)
+    };
+    let r1 = apply_mem_op(prg, st, pads, oracle, &mut acc, r, op, eff);
+    acc.finish(st, r1, pads, oracle)
+}
+
+fn step_ind_modes(
+    prg: &[u8],
+    st: &LState,
+    pads: Pads,
+    oracle: Oracle,
+    mode: u8,
+    op: u8,
+) -> LState
+    requires non_empty { 0 < length prg.now }
+    requires in_group { (19 ≤ mode) × (mode ≤ 24) }
+    ensures sem {
+        (instr : specs.Instr)
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → specs.no_zpy_rmw instr
+        → specs.state_to_spec result ≡ specs.exec_and_trace prg.now (specs.state_to_spec st.now) (specs.pads_to_spec pads) oracle instr
+    }
+{
+    let pc0 = st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let b1 = read_byte(prg, st, pads, oracle, pc1);
+    let mut acc = BusAcc::init(st);
+    acc.read(pc0, pads);
+    acc.read(pc1, pads);
+    let mut r = st.regs;
+    r.pc = pc0.wrapping_add(2);
+    let eff: u16 = if mode <= decode::MODE_IZX_RMW {
+        let ptr = b1.wrapping_add(st.regs.x);
+        let ptr1 = ptr.wrapping_add(1);
+        acc.read(b1 as u16, pads);
+        acc.read(ptr as u16, pads);
+        acc.read(ptr1 as u16, pads);
+        let lo = read_byte(prg, st, pads, oracle, ptr as u16);
+        let hi = read_byte(prg, st, pads, oracle, ptr1 as u16);
+        u16_of(lo, hi)
+    } else {
+        let b1_next = b1.wrapping_add(1);
+        acc.read(b1 as u16, pads);
+        acc.read(b1_next as u16, pads);
+        let lo = read_byte(prg, st, pads, oracle, b1 as u16);
+        let hi = read_byte(prg, st, pads, oracle, b1_next as u16);
+        let base = u16_of(lo, hi);
+        let need_dummy = ops::is_store(op) || ops::is_rmw(op) || page_crossed(lo, st.regs.y);
+        if need_dummy {
+            acc.read(unfixed_addr(lo, hi, st.regs.y), pads);
+        }
+        base.wrapping_add(st.regs.y as u16)
+    };
+    let r1 = apply_mem_op(prg, st, pads, oracle, &mut acc, r, op, eff);
+    acc.finish(st, r1, pads, oracle)
+}
+
+fn step_rel_mode(
+    prg: &[u8],
+    st: &LState,
+    pads: Pads,
+    oracle: Oracle,
+    op: u8,
+) -> LState
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (instr : specs.Instr)
+        → specs.mode_tag instr.mode instr.op ≡ 25
+        → specs.op_tag instr.op ≡ op
+        → specs.state_to_spec result ≡ specs.exec_and_trace prg.now (specs.state_to_spec st.now) (specs.pads_to_spec pads) oracle instr
+    }
+{
+    let pc0 = st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let pc2 = pc0.wrapping_add(2);
+    let b1 = read_byte(prg, st, pads, oracle, pc1);
+    let mut acc = BusAcc::init(st);
+    acc.read(pc0, pads);
+    acc.read(pc1, pads);
+    let mut r = st.regs;
+    if ops::branch_taken(st.regs.p, op) {
+        let target = ops::branch_target(pc2, b1);
+        acc.read(pc2, pads);
+        if (target >> 8) != (pc2 >> 8) {
+            let unfixed = u16_of((target % 256) as u8, (pc2 >> 8) as u8);
+            acc.read(unfixed, pads);
+        }
+        r.pc = target;
+    } else {
+        r.pc = pc2;
+    }
+    acc.finish(st, r, pads, oracle)
+}
+
+/// Executes `JMP abs`, `JMP (ind)`, `JSR`, `RTS`, or `RTI`.
+/// Note: `JSR` currently reads `b2` (`pc + 2`) before the two stack pushes,
+/// matching `crates/cpu/specs/Instructions.antt`. When `exec_instr` is updated
+/// to read `pc + 2` after the pushes, only the `MODE_JSR` arm here changes.
+fn step_ctrl_modes(
+    prg: &[u8],
+    st: &LState,
+    pads: Pads,
+    oracle: Oracle,
+    mode: u8,
+) -> LState
+    requires non_empty { 0 < length prg.now }
+    requires in_group { (26 ≤ mode) × (mode ≤ 30) }
+    ensures sem {
+        (instr : specs.Instr)
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.state_to_spec result ≡ specs.exec_and_trace prg.now (specs.state_to_spec st.now) (specs.pads_to_spec pads) oracle instr
+    }
+{
+    let pc0 = st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let pc2 = pc0.wrapping_add(2);
+    let mut acc = BusAcc::init(st);
+    acc.read(pc0, pads);
+    acc.read(pc1, pads);
+    let mut r = st.regs;
+    if mode == decode::MODE_JMP_ABS {
+        let b1 = read_byte(prg, st, pads, oracle, pc1);
+        let b2 = read_byte(prg, st, pads, oracle, pc2);
+        acc.read(pc2, pads);
+        r.pc = u16_of(b1, b2);
+    } else if mode == decode::MODE_JMP_IND {
+        let b1 = read_byte(prg, st, pads, oracle, pc1);
+        let b2 = read_byte(prg, st, pads, oracle, pc2);
+        let p0 = u16_of(b1, b2);
+        let p1 = u16_of(b1.wrapping_add(1), b2);
+        acc.read(pc2, pads);
+        acc.read(p0, pads);
+        acc.read(p1, pads);
+        let lo = read_byte(prg, st, pads, oracle, p0);
+        let hi = read_byte(prg, st, pads, oracle, p1);
+        r.pc = u16_of(lo, hi);
+    } else if mode == decode::MODE_JSR {
+        let b1 = read_byte(prg, st, pads, oracle, pc1);
+        let b2 = read_byte(prg, st, pads, oracle, pc2);
+        let sp0 = stack_addr(st.regs.s);
+        let sp1 = stack_addr(st.regs.s.wrapping_sub(1));
+        acc.read(sp0, pads);
+        acc.write(sp0, (pc2 >> 8) as u8, pads);
+        acc.write(sp1, (pc2 % 256) as u8, pads);
+        acc.read(pc2, pads);
+        r.s = st.regs.s.wrapping_sub(2);
+        r.pc = u16_of(b1, b2);
+    } else if mode == decode::MODE_RTS {
+        let s1 = st.regs.s.wrapping_add(1);
+        let s2 = s1.wrapping_add(1);
+        let lo = read_byte(prg, st, pads, oracle, stack_addr(s1));
+        let hi = read_byte(prg, st, pads, oracle, stack_addr(s2));
+        let ret = u16_of(lo, hi);
+        acc.read(stack_addr(st.regs.s), pads);
+        acc.read(stack_addr(s1), pads);
+        acc.read(stack_addr(s2), pads);
+        acc.read(ret, pads);
+        r.s = s2;
+        r.pc = ret.wrapping_add(1);
+    } else {
+        let s1 = st.regs.s.wrapping_add(1);
+        let s2 = s1.wrapping_add(1);
+        let s3 = s2.wrapping_add(1);
+        let p_raw = read_byte(prg, st, pads, oracle, stack_addr(s1));
+        let lo = read_byte(prg, st, pads, oracle, stack_addr(s2));
+        let hi = read_byte(prg, st, pads, oracle, stack_addr(s3));
+        acc.read(stack_addr(st.regs.s), pads);
+        acc.read(stack_addr(s1), pads);
+        acc.read(stack_addr(s2), pads);
+        acc.read(stack_addr(s3), pads);
+        r.s = s3;
+        r.p = ops::norm_p(p_raw);
+        r.pc = u16_of(lo, hi);
+    }
+    acc.finish(st, r, pads, oracle)
+}
+
+fn step_stack_brk(
+    prg: &[u8],
+    st: &LState,
+    pads: Pads,
+    oracle: Oracle,
+    mode: u8,
+    op: u8,
+) -> LState
+    requires non_empty { 0 < length prg.now }
+    requires in_group { (31 ≤ mode) × (mode ≤ 33) }
+    ensures sem {
+        (instr : specs.Instr)
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → specs.no_zpy_rmw instr
+        → specs.state_to_spec result ≡ specs.exec_and_trace prg.now (specs.state_to_spec st.now) (specs.pads_to_spec pads) oracle instr
+    }
+{
+    let pc0 = st.regs.pc;
+    let pc1 = pc0.wrapping_add(1);
+    let mut acc = BusAcc::init(st);
+    acc.read(pc0, pads);
+    acc.read(pc1, pads);
+    let mut r = st.regs;
+    if mode == decode::MODE_PUSH {
+        let val = if op == decode::OP_PHP {
+            st.regs.p | ops::FLAG_U | ops::FLAG_B
+        } else {
+            st.regs.a
+        };
+        acc.write(stack_addr(st.regs.s), val, pads);
+        r.s = st.regs.s.wrapping_sub(1);
+        r.pc = pc1;
+    } else if mode == decode::MODE_PULL {
+        let s1 = st.regs.s.wrapping_add(1);
+        let val = read_byte(prg, st, pads, oracle, stack_addr(s1));
+        acc.read(stack_addr(st.regs.s), pads);
+        acc.read(stack_addr(s1), pads);
+        r.s = s1;
+        r.pc = pc1;
+        if op == decode::OP_PLP {
+            r.p = ops::norm_p(val);
+        } else {
+            r.a = val;
+            r.p = ops::set_nz(st.regs.p, val);
+        }
+    } else {
+        let pc2 = pc0.wrapping_add(2);
+        let s0 = st.regs.s;
+        let s1 = s0.wrapping_sub(1);
+        let s2 = s1.wrapping_sub(1);
+        let p_push = st.regs.p | ops::FLAG_U | ops::FLAG_B;
+        acc.write(stack_addr(s0), (pc2 >> 8) as u8, pads);
+        acc.write(stack_addr(s1), (pc2 % 256) as u8, pads);
+        acc.write(stack_addr(s2), p_push, pads);
+        acc.read(0xFFFE, pads);
+        acc.read(0xFFFF, pads);
+        let lo = read_byte(prg, st, pads, oracle, 0xFFFE);
+        let hi = read_byte(prg, st, pads, oracle, 0xFFFF);
+        r.s = s2.wrapping_sub(1);
+        r.p = st.regs.p | ops::FLAG_I;
+        r.pc = u16_of(lo, hi);
+    }
+    acc.finish(st, r, pads, oracle)
+}
+
+/// Executes one official 6502 instruction in L with controller input `pads`
+/// and oracle answers `oracle`. Returns `None` on any unofficial opcode.
+pub fn step_instr(prg: &[u8], st: &LState, pads: Pads, oracle: Oracle) -> Option<LState>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        let s = specs.state_to_spec st.now in
+        let p = specs.pads_to_spec pads in
+        let m = specs.oracle_mem prg.now s p oracle in
+        elim result [
+          Some st' ↦
+            (specs.step_instr_spec prg.now s p oracle (specs.state_to_spec st'))
+            × specs.StepInstr prg.now s p (specs.state_to_spec st')
+        | None ↦
+            specs.decode_is_none (m s.regs.pc)
+        ]
+    }
+{
+    let opcode = read_byte(prg, st, pads, oracle, st.regs.pc);
+    let (mode, op) = match decode::decode_official(opcode) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let next = if mode <= 1 {
+        step_imp_imm(prg, st, pads, oracle, mode, op)
+    } else if mode <= 9 {
+        step_zp_modes(prg, st, pads, oracle, mode, op)
+    } else if mode <= 18 {
+        step_abs_modes(prg, st, pads, oracle, mode, op)
+    } else if mode <= 24 {
+        step_ind_modes(prg, st, pads, oracle, mode, op)
+    } else if mode == 25 {
+        step_rel_mode(prg, st, pads, oracle, op)
+    } else if mode <= 30 {
+        step_ctrl_modes(prg, st, pads, oracle, mode)
+    } else {
+        step_stack_brk(prg, st, pads, oracle, mode, op)
+    };
+    Some(next)
+}
