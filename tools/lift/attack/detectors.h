@@ -11,6 +11,7 @@
 
 #include "lift.h"
 #include "lifted.h"
+#include "safety.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -37,8 +38,26 @@ typedef enum {
     DET_ALL_NONZERO = 8,
     DET_POS_LIMIT = 9,
     DET_GOAL = 10,
-    DET_RANGE_CHANGE = 11
+    DET_RANGE_CHANGE = 11,
+    DET_I_FLAG_CLEAR = 12,
+    DET_BRK_EXEC = 13,
+    DET_RMW_4016 = 14,
+    DET_DMC_START = 15,
+    DET_NMI_NEST = 16,
+    DET_NMI_NO_2002 = 17
 } DetectorKind;
+
+typedef struct {
+    uint64_t pc_range;
+    uint64_t i_clear;
+    uint64_t brk_exec;
+    uint64_t rmw_4016;
+    uint64_t dmc_start;
+    uint64_t nmi_nest;
+    uint64_t nmi_no_2002;
+    uint64_t unofficial_op;
+    uint64_t sp_range;
+} SafetyCounts;
 
 typedef enum {
     CMP_EQ = 0,
@@ -133,6 +152,7 @@ typedef struct {
     int32_t delta;
     LiftError lift_err;
     LiftStepInfo step_info;
+    SafetyResult safety;
     GapWriteEvent writes[MAX_ATTR_EVENTS];
     size_t num_writes;
     int writes_overflow;
@@ -160,7 +180,11 @@ void lift_to_gap_state(const LiftState *src, GapState *dst);
 int det_check_step(const LiftRom *rom, const DetectorConfig *cfg,
                    const LiftState *before, const LiftState *after,
                    uint8_t pad1, uint8_t pad2, LiftError err,
-                   const LiftStepInfo *opt_info, DetectorHit *hit);
+                   const LiftStepInfo *opt_info, const SafetyResult *opt_safety,
+                   DetectorHit *hit);
+
+void det_safety_counts_add(SafetyCounts *dst, uint32_t violations);
+void det_safety_counts_format(const SafetyCounts *c, char *buf, size_t buflen);
 
 /*
  * Perform full write-PC attribution on a detected hit by replaying the single step

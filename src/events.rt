@@ -4,6 +4,8 @@
 //! - `press:BUTTONS[@N]`: frame `f` whose controller 1 input holds all listed
 //!   buttons (letters `RLDUTSBA`, as in `ratnes search --buttons`). Event
 //!   instant is the start of frame `f`.
+//! - `press-any:BUTTONS[@N]`: the same rule on either controller. All
+//!   listed buttons must be held together on one controller in one cycle.
 //! - `ram:COND[,COND...][@N]`: frame `f` at whose end every listed RAM
 //!   condition holds (each `COND` in `ratnes search --goal` syntax). Event
 //!   instant is the end of frame `f`.
@@ -20,6 +22,7 @@ use movie::Region;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum EventKind {
     Press(u8),
+    PressAny(u8),
     Ram(Vec<Cond>),
 }
 
@@ -99,15 +102,15 @@ fn button_bit(ch: u8) -> Option<u8> {
     }
 }
 
-fn parse_press_mask(text: &str) -> Result<u8, String> {
+fn parse_press_mask(event: &str, text: &str) -> Result<u8, String> {
     if text.is_empty() {
-        return Err(String::from("empty button list in press: event"));
+        return Err(format!("empty button list in {} event", event));
     }
     let mut mask: u8 = 0;
     for ch in text.bytes() {
         match button_bit(ch) {
             Some(bit) => mask |= bit,
-            None => return Err(format!("unknown button '{}' in press: event", ch as char)),
+            None => return Err(format!("unknown button '{}' in {} event", ch as char, event)),
         }
     }
     Ok(mask)
@@ -197,11 +200,13 @@ pub fn parse_split(text: &str) -> Result<SplitSpec, String> {
     }
     let (body, occurrence) = parse_occurrence(event_text)?;
     let kind = if let Some(buttons) = body.strip_prefix("press:") {
-        EventKind::Press(parse_press_mask(buttons)?)
+        EventKind::Press(parse_press_mask("press:", buttons)?)
+    } else if let Some(buttons) = body.strip_prefix("press-any:") {
+        EventKind::PressAny(parse_press_mask("press-any:", buttons)?)
     } else if let Some(cond_text) = body.strip_prefix("ram:") {
         EventKind::Ram(parse_ram_conds(cond_text)?)
     } else {
-        return Err(format!("unknown event '{}' (expected press:... or ram:...)", body));
+        return Err(format!("unknown event '{}' (expected press:..., press-any:... or ram:...)", body));
     };
     Ok(SplitSpec { name: name.to_string(), kind, occurrence })
 }
@@ -272,7 +277,7 @@ fn all_conds_hold(ram: &[u8; 2048], conds: &[Cond]) -> bool {
 
 fn split_instant(spec: &SplitSpec, hit: SplitHit) -> (&'static str, u64, u64) {
     match spec.kind {
-        EventKind::Press(_) => ("start", hit.frame, hit.start_master),
+        EventKind::Press(_) | EventKind::PressAny(_) => ("start", hit.frame, hit.start_master),
         EventKind::Ram(_) => ("end", hit.frame + 1, hit.end_master),
     }
 }
@@ -299,18 +304,17 @@ impl SplitTracker {
         self.specs.is_empty()
     }
 
-    /// Marks any `press:` split whose button mask is held on controller 1
-    /// during an executed cycle of the current frame. Holding all listed
-    /// buttons simultaneously for even one cycle counts for the whole frame.
-    pub fn on_cycle_input(&mut self, pads0: u8) {
+    /// Holding all listed buttons on a single controller simultaneously
+    /// for even one executed cycle counts for the whole frame.
+    pub fn on_cycle_input(&mut self, pads: [u8; 2]) {
         let mut i = 0;
         while i < self.specs.len() {
             if !self.frame_matched[i] && self.hits[i].is_none() {
-                if let EventKind::Press(mask) = self.specs[i].kind {
-                    if (pads0 & mask) == mask {
-                        self.frame_matched[i] = true;
-                    }
-                }
+                self.frame_matched[i] = match self.specs[i].kind {
+                    EventKind::Press(mask) => (pads[0] & mask) == mask,
+                    EventKind::PressAny(mask) => (pads[0] & mask) == mask || (pads[1] & mask) == mask,
+                    EventKind::Ram(_) => false,
+                };
             }
             i += 1;
         }
@@ -320,28 +324,17 @@ impl SplitTracker {
         let mut i = 0;
         while i < self.specs.len() {
             if self.hits[i].is_none() {
-                match self.specs[i].kind {
-                    EventKind::Press(_) => {
-                        let matched = self.frame_matched[i];
-                        if matched && !self.prev_true[i] {
-                            self.seen[i] += 1;
-                            if self.seen[i] == self.specs[i].occurrence {
-                                self.hits[i] = Some(SplitHit { frame, start_master, end_master });
-                            }
-                        }
-                        self.prev_true[i] = matched;
-                    }
-                    EventKind::Ram(ref conds) => {
-                        let matched = all_conds_hold(ram, conds);
-                        if matched && !self.prev_true[i] {
-                            self.seen[i] += 1;
-                            if self.seen[i] == self.specs[i].occurrence {
-                                self.hits[i] = Some(SplitHit { frame, start_master, end_master });
-                            }
-                        }
-                        self.prev_true[i] = matched;
+                let matched = match self.specs[i].kind {
+                    EventKind::Press(_) | EventKind::PressAny(_) => self.frame_matched[i],
+                    EventKind::Ram(ref conds) => all_conds_hold(ram, conds),
+                };
+                if matched && !self.prev_true[i] {
+                    self.seen[i] += 1;
+                    if self.seen[i] == self.specs[i].occurrence {
+                        self.hits[i] = Some(SplitHit { frame, start_master, end_master });
                     }
                 }
+                self.prev_true[i] = matched;
             }
             self.frame_matched[i] = false;
             i += 1;

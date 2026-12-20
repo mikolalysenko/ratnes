@@ -6,6 +6,37 @@ in `tests/test_lift_vsa.py`. All tools read any NROM cartridge image at run time
 game-specific tables, physics, or hard-coded addresses; every address below was measured from the
 target image (`Super Mario Bros. (W) [!]`) via the analyser, standalone checker, and console traces.
 
+## Round 2 in brief
+
+What the second round added, in words; the measurements behind each line are in sections 7 to 9,
+and everything that names this game's code or data is in the private work folder.
+
+- **A first bound from power-on, on the tool's own model.** The standalone checker accepts a
+  certificate that, from power-on with RAM all `$00`, however long the title screen and the
+  demonstration are left to run and whatever both controllers do, the end condition of
+  [optimality.md](optimality.md) is not met within **173 steps after the first step on which
+  Start is held**. It is the first result here that passes through the whole title and
+  demonstration loop, which is unbounded in time, and into play: 153 steps of fixed screens and
+  20 steps of the first level.
+- **It is not yet a bound for the theorem.** It is a statement about this tool's C model of the
+  game's code, checked by a C program, and the conditions that program enforces are the tool's
+  own: no undocumented opcode, no jump or return outside the cartridge, no write through an
+  unbounded index, no write onto the live stack, and the vertical-blank flag read between
+  disabling and re-enabling the interrupt. They are not the safety check of Theorem R1, which
+  also requires the interrupt flag to stay set and forbids a read-modify-write at the controller
+  port. Section 6 lists what would have to change.
+- **It stops at 174 because the display buffer really overflows.** Of the four places where the
+  game's code stays in bounds only because of facts that relate several bytes, two are real
+  overflows from the theorem's starting conditions (the display buffer, and the scan for a free
+  object slot), shown on the tool's model by two new input sequences; the attack campaign had
+  already confirmed both kinds on the console ([lift-attack.md](lift-attack.md)). The other
+  two (a staircase counter and a vine counter) would be discharged by two small relational
+  domains added this round, which are tested on synthetic images only: nothing about those two
+  counters is certified on this game.
+- **The first level does not close.** With both relational domains switched on, an invariant
+  scoped to the first level aborts after 5.4 seconds on the display buffer alone. An invariant
+  for this game therefore has to bound what the overflow can damage, not exclude it.
+
 ## 1. Executive Summary: Does a Whole-Game Invariant Exist?
 
 **Short answer:** No non-trivial **whole-game** invariant exists in a per-byte value-set domain
@@ -68,7 +99,10 @@ certificate serialization (`cert.h`).
 | **Paired 16-bit ZP pointer sets (`Ptr16Slot`)** | Up to 8 ZP pairs × 64 sorted `uint16_t` bases | Prevents cross-product corruption when two 16-bit pointers' low and high bytes are joined independently. |
 | **Generic JumpEngine recognition** | Bytecode pattern matcher `nrom_is_jump_engine()` (no hard-coded address) | Auto-detects `$8E04` in SMB (and any equivalent routine at any address in synthetic ROMs) and dispatches only through table entries selected by `A`. |
 | **Call-string context sensitivity** | `CallCtx` (caller return PCs + local loop tag, depth <= 12) | Chosen over summaries because NES 6502 code is non-recursive and heavily shares low-level helpers (`PrintStatusBarNumbers`, `MoveObjectHoriz`, `BlockBufferChk`, `WriteBufferToScreen`) with caller-specific ZP temporaries and loop indices (`$00..$08`). |
-| **Live partitioning** | CLI `--partition` on up to 16 RAM bytes | Keeps small state-machine / phase / buffer-control bytes correlated across merge points without relational RAM invariants. For SMB, code and traces identify: `$0770` (`OperMode`), `$0772` (`OperMode_Task`), `$073C` (`ScreenRoutineTask`), `$071E` (`ColumnSets`), `$06E0` (`SprShuffleAmtOffset`, period-3 phase), `$0756` (`PlayerStatus`), `$0773` (`VRAM_Buffer_AddrCtrl`), `$071F` (`AreaParserTaskNum`, 8-step cycle). |
+| **Conditional partitioning** | `--partition`, up to 24 rules: a byte; a byte under a condition on other bytes; a byte modulo a number; a byte split afresh on every step | Keeps phase and state-machine bytes correlated only where it matters (during a recorded demonstration, or during a fixed wait), so that a split needed in one part of the game does not multiply the rest. |
+| **Ghost step counter and controller model** | `ghost_tick` in `0` (before Start), `1..N-1`, `N` (saturated); `start_mode` in `{0, 1}`; the strobe and the two ports' shift counters | Counts steps since the first step on which Start can be seen, saturating at `--bound N`. Before Start, every idle node has two edges: Start low on both ports, or anything on both. Start is constrained only where the code has provably strobed and is reading the bit that carries it; any other read of `$4016`/`$4017` is unconstrained. |
+| **Modular difference of two bytes (`RelDiff`)** | `--rel-diff A-B`, up to 4 pairs: the exact set of `(ram[a] - ram[b]) mod 256` | Keeps two counters that move together related across paired decrements and sign tests, without splitting on either. |
+| **Linear budget (`RelBudget`)** | `--rel-budget CTR:LO-HI:W1[/W2]`, up to 2: `ram[ctr] + #{k in [lo..hi] : ram[k] in {w1, w2}} <= sum`, with alias tracking through `(zp),Y` | States that each marked cell can be consumed once and that the counter counts the consumed ones, across a read, a compare, an overwrite and an increment. |
 | **Generic counted-loop specialization & deterministic-branch unrolling** | Auto-detected `STX-zp`, `DEC-zp`, `DEC-abs`, `LDA-abs`, `INC-abs-JMP`, `INY-CPY`, `INX-INY-BNE`, `ADC-zp; JSR JumpEngine`, plus return-flag correlation at shared `RTS` and pre-dispatch separation at `JSR JumpEngine` | Strongly zeroes RAM in `InitializeMemory` (`$90CC..$90E6`, PL #1, #16), preserves loop-slot identity (`$08` enemy slot, PL #10), keeps `C=1/C=0` returns separate across shared `RTS` (`$BE01`, PL #11), and avoids spurious OAM/VRAM wraps. |
 | **`(-call_depth, pc)` min-heap worklist** | Binary min-heap in `vsa.c` (not needed by `check.c`) | Converges inner loops and depth-0 timer loops (`$8107..$810F`) before re-popping the 54k-node gameplay body, cutting iteration time by >4× (PL #20). |
 
@@ -208,26 +242,192 @@ Status labels:
 
 ---
 
-## 6. Certificate Format and What a Proved Rattle Checker Must Implement
+## 6. Certificate format and what a proved checker would need
 
-The standalone checker (`tools/lift/vsa/check.c`, ~640 lines of C) shares **zero** fixpoint,
-worklist, call-string, loop-detection, or partitioning logic with `vsa.c`. A proved Rattle checker
-in `crates/lift/` needs to implement only the following `#[total]` components:
+The standalone checker (`tools/lift/vsa/check.c`, about 1,070 lines of C) shares no fixpoint,
+worklist, call-string, loop-detection or partitioning logic with `vsa.c`. Format `RATVSA02`
+stores abstract RAM as content-addressed chunks of 32 × 64 bytes (the 173-step certificate's
+5.68 million nodes take 1.7 GB instead of more than 300 GB), has a header for a bounded
+certificate (`bound_n`, the goal clauses, the idle edges), and an optional section for the two
+relational domains.
 
-1. **Data types (`domain.h` + `abs_step.h`):**
-   - `Val` (`[u64; 4]`) with `join` (`|`), `meet` (`&`), `subset` (`(a & ~b) == 0`), and `is_bot`.
-   - `AbsState`: 4 registers (`Val`), 2 flag bitmasks (`p_can0, p_can1`), `ram: [Val; 2048]`, 4 side-condition bytes `(nmi_en, nmi_disabled, vbl_cleared, in_reset)`, lightweight `Provenance` predicates, and `Ptr16Slot` (optional if pointers are partitioned).
-2. **One proved sound single-instruction transfer function** `abs_step_instr` over the 151 official 6502 opcodes (plus `abs_nmi_entry`, `abs_refine_branch`, and `abs_step_jump_engine` gated by a proved `nrom_is_jump_engine` bytecode check against the ROM). Every diagnostic (`illegal_op`, `out_of_rom`, `side_cond_fail`, `stack_corrupt`, `unbounded_write`, `unbounded_rts`, `indirect_jmp`) rejects the certificate.
-3. **One linear verification pass** over the certificate file (`cert.h` format `RATVSA01`):
-   - Verify ROM hash and initial-state inclusion (`init_st ⊑ nodes[init_node_id]`).
-   - For every in-scope idle node, verify `abs_nmi_entry(state) ⊑ nodes[nmi_target]`.
-   - For every body node, replay `straight_steps` straight-line / deterministic-branch instructions, execute the terminal instruction (or re-verified JumpEngine dispatch), exhaustively case-split on any declared partition RAM byte(s) `split_addrs` (sound because `⋃_{v ∈ ram[a]} γ(S|_{ram[a]=v}) = γ(S)`), and check `leaf ⊑ nodes[t]` for some declared target `t`.
-   - Verify every node was checked (or, for a scoped level invariant, every unchecked idle node provably satisfies the exit predicate `¬P`).
+The proved checker is `crates/lift` on its own branch, with its own format; this is how the
+two relate, measured against section 3 of [optimality.md](optimality.md).
 
-### What the Domain Needs Next for Whole-Level / Whole-Game S5 Invariants
+1. **Counter and potential.** That section labels each member with a lower bound `h` on the
+   steps remaining. The forward counter `g` here corresponds to `h = N - g`: `g = 0` (before
+   Start) has `h = N`, a step costs nothing before Start and one after, and the saturated
+   member `g = N` is the member with `h = 0` that contains everything.
+2. **Before Start.** The certificate folds any state that returns to the title screen after
+   Start into the `g = 0` member. That is sound because `g = 0` is checked to be free of the
+   goal and `h` is at most `N` everywhere.
+3. **The side conditions are not R1's.** `check.c` rejects an undocumented opcode, a jump or
+   return outside the cartridge, a write through an index it cannot bound, a write onto the
+   live stack, an indirect jump it cannot resolve, and a missing read of `$2002` between
+   disabling and re-enabling the interrupt. Theorem R1's check is four conditions: the program
+   counter in `$8000..$FFFD`, the interrupt flag set, no `BRK`, no read-modify-write whose
+   effective address is `$4016`. The tool tracks the interrupt flag but raises nothing when it
+   may be clear, does not reject `BRK` everywhere (the step function models it as a jump through
+   the vector), and has no rule for the fourth.
+   Until those four are enforced at every instruction, a certificate in this format says
+   nothing about the console.
+4. **What a proved checker would take from this.** Flat slices and no IO inside `crates/`;
+   an explicit `h` per member and explicit edges tagged by input class, tied to the proved
+   controller model; and no replay of the analyser's refinements inside the checker: either each
+   transfer rule is proved once, or the certificate carries explicit split edges at branches and
+   table lookups so that the checker verifies only set transfers, inclusions, the side
+   conditions and the inequalities on `h`. The 173-step certificate uses neither relational
+   domain.
 
-To close arbitrary scrolling levels (like World 1-1 through World 8-3) for S5 without hitting SO #1–#3, the domain needs **three small, targeted relational extensions** (all compatible with a small Rattle checker):
+## 7. The 173-step certificate
 
-1. **Per-column `(area, page, col)` indexing for `AreaParser` (eliminates SO #2):** already required by S5's coarse state ("this area, scrolled to X"). At a fixed `($0750, $0725, $0726)`, `$0734` (`StaircaseCounter`) and `$072D..$0732` are concrete constants.
-2. **1-bit linear flags for once-only level mutations (eliminates SO #3 and cross-frame coin `$0773 == 6` in SO #1):** one bit per vine block (`vine_bumped ∈ {0, 1}` -> cell != `$56/$5B` once bumped) and a finite counter/cooldown bounding consecutive `$0773 == 6` frames from `$C2` coin pickups (e.g., player speed `<= 4 px/frame` vs 16 px tile spacing means at most one `$C2` pickup every 4 frames, or linear per-column coin masks).
-3. **A small sum/cardinality invariant for `VRAM_Buffer1` (`$0300`) and `$0340` (addresses SO #1):** track the cardinality `# {X ∈ 0..5 : $0110[X] != 0 && $012C[X] == $2B}` alongside the exact `(area_task=$071F, vram_ctrl=$0773, $0300, $0340)` tuple. Because `$0300` *really* reaches `$43` and overwrites `$0340` in TAS #1715 (frames 5552 and 12479), any sound whole-game proof cannot assume `$0300 <= $3F`; it must track `$0300` accurately past `$3F` and prove that whenever `$0300` touches `$0340`, either `$071F == 0` (so `$AF8C` clears `$0340` before the next `RenderAreaGraphics`) or the overwritten `$0340` byte stays small enough (`< $90`) that `RenderAreaGraphics` never reaches `$03E4..$03EE`.
+### 7.1 Why the counter is sound
+
+`ghost_tick` counts runs of the interrupt handler since the first one that can see Start held
+on either controller.
+
+1. **No instruction reads the counter.** Only a read of a controller port consults
+   `start_mode`, and only on the bit that carries Start, and only when the strobe and shift
+   counters are concrete. With `start_mode = 0` that bit is low on both ports; with
+   `start_mode = 1` every bit of both ports is free. Together the two edges cover every pair of
+   controller bytes.
+2. **Every transition keeps it.** Power-on lands in `g = 0`. From `g = 0`, Start low stays at
+   `0` and anything else goes to `1` (or stays at `0`, by the folding above). From `1 <= g < N`
+   the next step is `g + 1` (or `0`), never further. `g = N` is a sink that needs no check.
+3. **The goal is excluded between steps too.** The checker tests the goal clauses at every idle
+   node with `g < N` and at every instruction boundary inside every body node with `g < N`,
+   because a console frame can end in the middle of a handler that overran.
+4. **A step is at least a frame.** Every body node with `g < N` passes the `$2002` condition,
+   so each handler run consumes at least one vertical blank, and the step that first reads
+   Start is no earlier than the frame on which it is first held.
+
+### 7.2 Closing the game before Start
+
+Left alone, the game waits on the title screen, then plays a recorded demonstration of the
+first level and returns to the title. A bound that starts at the first Start press has to
+contain all of it, for any length of wait.
+
+The demonstration ignores the controllers except for Start. Merged across frames, the
+analysis loses the demonstration player's position and then sees it run into anything. Split,
+during the demonstration only, on the frame counter modulo four, on a three-phase counter the
+game keeps for sprites, and on the two bytes that index the recorded input, it resolves into
+**12 exact trajectories** that all return to the title screen's idle set: 13,419 idle
+partitions before Start, 2,213,748 nodes, no diagnostic.
+
+### 7.3 The 173 steps, and what stops the 174th
+
+- Steps 1 to 153: from Start through the screens before the first level, with no step of play.
+  The game keeps a counter with a period of 21 steps; splitting on it during these screens
+  keeps all 21 phases at which Start can arrive exact.
+- Steps 154 to 166: the first 13 steps of play, before the screen begins to scroll. The
+  display buffer is emptied on every step.
+- Steps 167 to 173: the screen scrolls. While it does, the game leaves the first display
+  buffer unemptied from one step to the next.
+
+At the entry to play the 21 phases merge. From then on, in the abstract state, two routines
+that append to the first display buffer can both do so on consecutive scrolling steps. At step
+173 its offset passes the end of the buffer and the byte after it, which is the second buffer's
+offset, is overwritten. At step 174 the writes indexed by that byte reach a byte that another
+routine uses as an index into the zero page, an object-type byte is overwritten there, and a
+dispatch on it leaves the cartridge. Whether a real input sequence does this at that point is
+not known; the abstract state cannot exclude it, and section 8.1 shows that the first link of
+the chain is real elsewhere in the game.
+
+Splitting further does not help: the certificate already grows by about 120,000 nodes a step
+there (5.68 million in all; 982 s and 3.6 GB to compute, 109 s and 1.8 GB to check), and the
+two splits that would keep the phases apart multiply that by 8 or by 21 without touching the
+cause.
+
+The analyser's command line (its partition rules and goal clauses are parameters of this
+game) and its log are in the private work folder, with the certificate's SHA-256.
+
+### 7.4 Tests on the certificate
+
+1. **Console traces.** On 20 RAM traces from the console, among them one of 40,100 idle frames
+   covering 25 rounds of the demonstration and one of 5,000 frames with Select pressed, every one of the 48,695 idle boundaries that is not a lag frame lies inside
+   the certificate, and no frame of the 1,031,180 meets the goal before the bound. 801 frames
+   are lag frames, recognised by the game's random-number bytes not having moved.
+2. **Random states.** 2,000 of 2,000 concrete states drawn from the 17,257 unsaturated idle
+   partitions, stepped once with random controller bytes and random bytes for the hardware
+   reads the model leaves open, land inside the certificate.
+3. **Tampering.** Seven changes to the certificate are each rejected: the bound raised by one;
+   an active node's counter raised, and lowered; a pre-Start node's counter raised; the last
+   node dropped; the last idle edge dropped; a byte of the image's hash flipped.
+4. **Rechecked at intake** with the checker rebuilt from the committed source: accepted, same
+   counts.
+
+## 8. The four places, and the first level
+
+### 8.1 The display buffer: a real overflow
+
+In the published run this project times against, the first display buffer's offset passes
+the end of the buffer twice, both times at a flagpole, and the next five bytes are
+overwritten. Nothing comes of it there: the routine that would use the overwritten offset
+does not run before the next area is set up, which clears the page.
+
+A constructed input sequence makes it matter. It is 5,042 steps from power-on: a published
+run with 12 neutral frames inserted at the entry to one level, which shifts the alignment
+between scrolling and score updates. On one step the offset passes the end of the buffer,
+another routine stores a value into the overwritten second-buffer offset, and in the same
+handler run the routine that fills the second buffer writes 28 bytes beyond it. One of those
+bytes is a flag that the sprite code branches on. It is read 28 times over the next steps, and
+ordinary enemies are drawn through the branch meant for one particular boss.
+
+This sequence was run on the tool's model only. The attack campaign replayed an overflow of
+the same buffer, with the second buffer's offset overwritten and then used, on the console.
+
+### 8.2 The staircase counter: a domain that would discharge it
+
+A counter is decremented with no test for zero; it is safe because it moves in step with
+another byte and because of how staircases are laid out in the level data. `RelDiff` keeps the
+difference of the two bytes exact, and a sign test on one then excludes zero on the other
+before the decrement.
+
+Tested exhaustively at the level of single instructions and end to end on a synthetic image
+(without the option the analysis aborts on an underflow; with it, it converges, the checker
+accepts and 300 of 300 random states pass). Not certified on this game: the level-data
+property was checked by a scan of the image, and no certificate here uses the domain.
+
+### 8.3 The vine counter: a domain that would discharge it
+
+A counter is incremented with no upper test; it is safe because each block that triggers the
+increment is replaced when it is hit, so each can be consumed once. `RelBudget` states that as
+a conserved sum, with the alias tracking that the read-compare-overwrite sequence needs.
+
+Tested the same way on a synthetic image (300 of 300). Not certified on this game.
+
+### 8.4 The scan for a free object slot: a real overflow
+
+[smb-tricks.md](smb-tricks.md) left open whether this one can be reached on the unmodified
+cartridge. On the tool's model it can: an input sequence of 39,744 steps from power-on, which
+leaves a published warpless run inside a castle, has all five ordinary object slots occupied
+when the game looks for a free one. The scan runs on into the sixth slot, which belongs to
+power-ups; a flag and then an object type are written there, and the power-up handler and the
+sprite dispatch both act on them.
+
+Run on the tool's model only. The attack campaign replayed the same overflow, in another
+castle, on the console.
+
+### 8.5 The first level does not close
+
+With both relational domains on, the analysis was scoped to the first level and started
+from a state of the published run in which the screen is scrolling. It aborts after 5.4
+seconds (45,975 nodes, 76 partitions) on the display buffer alone: in the abstract state the
+writes beyond the second buffer reach a byte that an object handler uses as an index, and its
+next write lands on the live stack.
+
+So the remaining obstacle to a level-wide invariant in this domain is one mechanism. Because
+it is real, the invariant has to bound it: how far the first buffer's offset can go, which
+values can land in the second buffer's offset, which bytes the writes beyond it can reach, and
+that every later read of those bytes is safe for every value they can then hold.
+
+## 9. What is certified, and what is measured
+
+| Statement | Status | How |
+|---|---|---|
+| The goal is not met within 173 steps of Start, from power-on, on the tool's model | **Checked by the C checker** | `check` accepts; 48,695 of 48,695 console boundaries inside; 2,000 of 2,000 random states; seven tamperings rejected. Not R1's safety check, not the proved checker |
+| Invariants of the title screen and of the last room | **Checked by the C checker** | As in section 1 |
+| The two relational domains | **Tested** | Exhaustive transfer tests; synthetic images end to end |
+| The two overflows reaching further (8.1, 8.4) | **Exhibited on the model** | Stepped from power-on on `exact`; not yet replayed on the console |
+| The staircase and vine counters on this game | **Not certified** | A scan of the image for the first; nothing for the second |
+| The first level | **Does not close** | Section 8.5 |

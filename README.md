@@ -11,11 +11,11 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 * [Optimality proof plan](docs/optimality.md) and [formal statements & proof visualizations](docs/mario-proofs.md): what is proved, how the lifted machine (`R1`) and certificate checker (`R3`) reach $T^*$, and how proofs map onto live gameplay.
 * [Comparison](docs/comparison.md), [multi-emulator sweep](docs/compare-sweep.md) and [corpus](docs/corpus.md): what other emulators score, 4-way sweeps across published TAS runs and commercial ROMs, and the benchmark corpus.
 
-**Where it is going.** One result first: the fastest possible completion of Super Mario Bros., from the first press of Start to the end of the last castle, found and proved. That needs an emulator that is right and formally verified, so that comes first; [the gate](docs/properties.md#where-this-is-going-and-the-gate-before-it) says what is left. Searching every input sequence reaches about six frames, so the bound will be a certificate that a small proved checker accepts: [what is to be proved, what it trusts, and how](docs/optimality.md).
+**Where it is going.** One result first: the fastest possible completion of Super Mario Bros., from the first press of Start to the end of the last castle, found and proved. That needs an emulator that is right and formally verified, so that comes first; [the gate](docs/properties.md#where-this-is-going-and-the-gate-before-it) says what is left. The [local search below](#1-a-local-lower-bound-on-the-first-pixel-of-world-1-1) covers one short segment with a restricted set of moves. For the whole game the plan is a certificate that a small proved checker accepts. See [what is to be proved, what it trusts, and how](docs/optimality.md).
 
 **Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs with a verdict on supported boards, 190 of 193 pass (`144 / 156` on TASVideos NESAccuracyTests, `98.0%` of 147 judged), and **all 147 of 147 AccuracyCoin tests pass**; [each outcome is recorded](tests/expected) and may only improve, and [how other emulators score on the same tests](docs/comparison.md) is set beside it. All 8 *Super Mario Bros.* TASVideos publications under 60,000 frames replay with zero leads across Mesen 2.1.1, Nestopia 2.0.0 and FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)); TASVideos #1715 (`17,868` frames) matches Mesen 2.1.1 bit-for-bit across all 36,593,664 RAM bytes and takes `17,826` frames (`0:04:56.611`) from Start to the axe by [the project's clock](docs/timing.md). The program writes pictures, sound, movies, savestates and exact run times, can be [watched and played in a browser](tools/play), and can search input sequences exhaustively a few frames deep or heuristically further. Six cartridge boards are written.
 
-**Proved.** Every function of all eight machine crates (`560` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`42` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `34,398` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Proved.** Every function of all eight machine crates (`596` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`66` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `52,200` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Progress & Data at a Glance
 
@@ -37,29 +37,42 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `201` commits (`96,641` total lines: `23,229` Rattle `.rt`, `34,398` AnTT specs & proofs, `28,638` Python tests & comparison harness, `10,376` docs):
+Built across `235` commits (`119,199` total lines: `24,302` Rattle `.rt`, `52,200` AnTT specs & proofs, `30,349` Python tests & comparison harness, `12,348` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `crates/apu` | 1,906 | 1,496 | 674 | 91 (`0`) | **100%** (65 methods + unconditional codec + 55/101 `ObsEq`) |
+| `crates/apu` | 1,924 | 1,496 | 674 | 91 (`0`) | **100%** (65 methods + unconditional codec + 55/101 `ObsEq`) |
 | `crates/cart` | 1,813 | 1,468 | 1,397 | 74 (`0`) | **100%** (6 boards + codec + NROM immutability) |
 | `crates/cpu` | 3,672 | 3,271 | 8,582 | 85 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**; the run over several cycles with live interrupt lines in progress |
-| `crates/exact` | 579 | 566 | 970 | 27 (`0`) | Verified BFS search & certificate checker ([semantics-search.md](docs/semantics-search.md)) |
-| `crates/nes` | 1,939 | 1,390 | 1,702 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map (`42` theorems); `cycle` awaits CPU/PPU |
-| `crates/search` | 722 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
-| `crates/movie` | 2,445 | 0 | 403 | 96 (`0`) | Total parsers (`.rnm`, FM2), SHA-256/MD5, reduced rational clock |
-| `crates/ppu` | 2,439 | 2,481 | 7,409 | 82 (`0`) | Total + VBlank distance measure (`run_frame` termination); functional spec in progress |
-| **Total (`crates/`)** | **15,515** | **10,672** | **23,724** | **560 (`0`)** | `+ 5,937` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
+| `crates/exact` | 1,042 | 817 | 2,524 | 60 (`0`) | Verified BFS search & certificate checker ([semantics-search.md](docs/semantics-search.md)) |
+| `crates/nes` | 1,987 | 4,621 | 2,279 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map; contracts on `cycle` and `run_frame`; `66` exported theorems |
+| `crates/search` | 723 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
+| `crates/movie` | 2,840 | 2,292 | 10,228 | 98 (`0`) | Total parsers (`.rnm`, FM2), **both formats' round trips proved**, SHA-256/MD5, reduced rational clock |
+| `crates/ppu` | 2,502 | 2,523 | 7,439 | 83 (`0`) | Total + VBlank distance measure (`run_frame` termination); functional spec in progress |
+| **Total (`crates/`)** | **16,503** | **16,488** | **35,710** | **596 (`0`)** | `+ 6,022` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
 
 ## Live Gameplay & Proof Debug Overlays
 
 Each clip below overlays live `ratnes` RAM telemetry, hardware-proof indicators, and search bounds onto the 17,868-frame TASVideos #1715 replay of *Super Mario Bros.* (36,593,664 RAM bytes verified bit-for-bit identical against Mesen 2.1.1; see [docs/compare.md](docs/compare.md)).
 
-### 1. First Exhaustive Local Lower Bound (`+1 pixel ≥ 6 frames` over eight moves)
+### 1. A local lower bound on the first pixel of World 1-1
 
 ![Exhaustive BFS lower bound on World 1-1 frames 194-200](docs/media/smb-1-1-bound.gif)
 
-Starting from World 1-1 standstill (`X = 0x0028` at frame 195), `ratnes search` exhaustively expands all 8 controller moves (`-, R, RB, RA, RBA, A, B, L`) with exact 13 KiB key deduplication (`8 → 48 → 271 → 1,404 → 6,217` states across depths 1–5) and establishes that **no sequence of those eight moves shorter than 6 frames reaches `X = 0x0029`**; a six-frame witness in that alphabet is `R, R, R, RB, R, R`. The verdict comes from a checked search ([`crates/exact`](crates/exact/src/lib.rt)): its graph is proved sufficient for the answer, and the answer holds in the console model under one named hypothesis, `ConsoleBridge` ([docs/semantics-search.md](docs/semantics-search.md)). It is a statement about those eight moves only: TASVideos #1715 also takes six frames here, but begins with Left+Right together, which is outside them, and with that move a sub-pixel position the eight cannot reach in four frames is reached in four ([docs/search.md](docs/search.md)). Depth 6 passes the 20,000-state cap — showing why full-game lower bounds require formal invariants rather than pure enumeration ([docs/search.md](docs/search.md)).
+From the single state after 195 frames of TASVideos #1715, the sequence
+`R,R,R,RB,R,R` reaches `X = $006D:$0086 = $0029` from `$0028` in six
+frames on replay. The search allows only `-,R,RB,RA,RBA,A,B,L`, each
+held on controller 1 for a whole frame, with controller 2 released and
+Reset off. Test RAM only at the root and each frame end. Require
+`$000E ≠ $0B` at every one of those boundaries, including the goal.
+
+**No shorter sequence in that search reaches `X ≥ $0029`**, assuming
+each CPU step in the [checker](docs/semantics-search.md) agrees with
+the same CPU clock function on the data and lines it receives. The checker replays
+all recorded transitions. The five complete layers have 8, 48, 271, 1,404
+and 6,217 distinct states. The other 248 button combinations and changes
+within a frame remain outside this bound. The published movie uses Left
+and Right together here. [That changes even a four-frame search](docs/search.md).
 
 ### 2. Live Proof × Game Interface (Speed Envelope, 21-Frame Bus & 2 KiB RAM Heatmap)
 
@@ -79,12 +92,12 @@ A selection of proved, search-established, and target statements over `ratnes`'s
 
 | Statement | Formal claim (abbreviated) | Status |
 | --- | --- | --- |
-| **Machine totality** | `∀ s, ∀ u*, run(s, u*) ↓` (`cycle` never panics; `run_frame` always terminates) | **Proved** (8/8 crates, 560 fns) |
+| **Machine totality** | `∀ s, ∀ u*, run(s, u*) ↓` (`cycle` never panics; `run_frame` always terminates) | **Proved** (8/8 crates, 596 fns) |
 | **NROM immutability** | `∀ ops, ∀ a ≥ $8000, prg_read(run(c, ops), a) ≡ prg_read(c, a)` (SMB cannot rewrite its code) | **Proved** ([Theorems.antt](crates/cart/proofs/Theorems.antt)) |
 | **APU non-interference** | `ObsEq(a, b) ⇒ irq/dmc/$4015` identical forever (**55 of 101** sound fields invisible to CPU) | **Proved** on APU ([Observability.antt](crates/apu/proofs/Observability.antt)); console lift open |
 | **Controller & DMA isolation** | Buttons enter only via `$4016/$4017`; OAM DMA takes strictly `513/514` cycles; counters never steer | **Proved** ([Theorems.antt](crates/nes/proofs/Theorems.antt)) |
 | **Exact dedup & codecs** | `SeenTable` compares full keys; APU (unconditional), cart & CPU codecs round-trip with injective keys | **Proved** ([TableFunctional.antt](crates/search/proofs/TableFunctional.antt), `StateCodec.antt`) |
-| **Local lower bound (+1 px)** | `∀ u ∈ Σ₈^{<6}, alive ⇒ X(run(s_195, u)) < 0x0029` (tight: depth 6 hits `0x0029`) | **Search-established** ([docs/search.md](docs/search.md)) |
+| **Local lower bound (+1 px)** | From the single state after #1715's first 195 frames, no path shorter than six reaches `$006D:$0086 ≥ $0029` over `-,R,RB,RA,RBA,A,B,L` held one frame each on pad 1 with pad 2 released and Reset off. Check only the root and each frame end, requiring `$000E ≠ $0B` throughout those checks including the goal. | **Search-established**, conditional on agreement with one CPU clock function on every checker cycle ([details](docs/search.md)) |
 | **Full-run upper bound** | `∃ u_1715` from `press:T` (f40) to `Victory` (f17,865) in `17,826` frames (`4:56.611`) | **Replay-verified** ([docs/timing.md](docs/timing.md)) |
 | **State-key bisimulation** | `key(s₁) ≡ key(s₂) ⇒ ∀ u*, key(run(s₁, u*)) ≡ key(run(s₂, u*))` | **Target** (awaits CPU cycles + PPU spec) |
 | **Lifted `L` (`R1`) & checker (`R3`)** | Project `Nes::cycle` to instruction machine `L`; check finite abstract lower-bound certificate `h` | **Target** ([docs/optimality.md](docs/optimality.md), [docs/mario-proofs.md](docs/mario-proofs.md)) |

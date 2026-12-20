@@ -17,7 +17,7 @@ with `--blargg`.
 
 ## Events
 
-An `EVENT` has one of two forms, optionally followed by `@N`:
+An `EVENT` has one of three forms. Each accepts an optional `@N`.
 
 - **`press:BUTTONS`** — the frame whose controller-1 input holds every listed
   button simultaneously. `BUTTONS` is a non-empty string of characters from
@@ -26,13 +26,20 @@ An `EVENT` has one of two forms, optionally followed by `@N`:
   holding Start, and `press:RA` matches any frame holding both Right and A.
   When cycle-stamped events (`e` lines) modify input during a frame, the frame
   matches if controller-1 input holds all listed buttons simultaneously on **at
-  least one executed cycle** of that frame (so a button held for a single cycle
-  by a mid-frame event counts, consistent with [optimality.md](optimality.md)).
+  least one executed cycle** of that frame. A one-cycle pulse counts even
+  when the program never reads the controller.
   Events overwritten at the same cycle before that cycle executes do not count.
   Rising-edge detection (`@N`) still operates per frame: frame `k` is a rising
   edge when it matches and frame `k - 1` did not (starting from false before
   frame `0`), and the split's instant remains the start of frame `k` (`at=start`,
   frame boundary `k`, `start_master`).
+- **`press-any:BUTTONS`** uses the same rule on either controller. One
+  controller must hold the entire combination on a single executed cycle.
+  Right on controller 1 and A on controller 2 do not satisfy `press-any:RA`.
+  Alternating Start from controller 2 to controller 1 on consecutive frames
+  produces one rising edge. Use `--split start=press-any:T` for the
+  [optimality statement's clock](optimality.md). The controller 1 split
+  `press:T` is useful for checking a particular movie.
 - **`ram:COND[,COND...]`** — the frame at whose end every listed condition on
   console RAM (`$0000`–`$07FF`) holds. Each `COND` uses the exact syntax of
   `ratnes search --goal`: `OP:ADDR[+ADDR...]:VALUE`, where `OP` is one of
@@ -51,15 +58,16 @@ An `EVENT` has one of two forms, optionally followed by `@N`:
 In `ratnes` (see [design.md](design.md) and [movie-format.md](movie-format.md)),
 frame `k` runs from frame boundary `k` (power-on for `k = 0`, otherwise the
 start of vertical blank `k`) to frame boundary `k + 1` (the start of vertical
-blank `k + 1`). Controller input is held constant across frame `k`, and the
-game's NMI handler reads the controller during frame `k`.
+blank `k + 1`). A frame-only movie holds one input through the frame.
+Cycle events can change that input. A button split counts a matching cycle
+even on a frame when the game never reads the controller.
 
 Accordingly, each event kind attaches to one end of the frame in which it
 occurs:
 
-- A **`press:`** event has its instant at the **start** of frame `k`
-  (`at=start`, frame boundary `k`, `start_master`). That is the earliest
-  instant the button is held on the console and can take effect.
+- Both **`press:`** and **`press-any:`** mark the **start** of frame `k`
+  (`at=start`, frame boundary `k`, `start_master`). This charges the
+  whole frame even if the first matching cycle occurs late in the frame.
 - A **`ram:`** event has its instant at the **end** of frame `k` (`at=end`,
   frame boundary `k + 1`, `end_master`). RAM is inspected once per completed
   frame, so boundary `k + 1` is the earliest instant the condition is known
@@ -72,7 +80,7 @@ frames = end_boundary - start_boundary
 master = end_master   - start_master
 ```
 
-where a `press:` split on frame `k` has boundary `k` and master count
+where either kind of button split on frame `k` has boundary `k` and master count
 `start_master`, and a `ram:` split on frame `k` has boundary `k + 1` and master
 count `end_master`. Thus:
 
@@ -110,7 +118,7 @@ interval <A>..<B> from=<A>:<start|end>@<F_A> to=<B>:<start|end>@<F_B> frames=<DF
 - `frames`, `master`, `time`, and `exact` on an `interval` line refer to the
   span from split `A`'s instant to split `B`'s instant.
 
-If any split does not occur before the run ends (or if a `press:` split starts
+If any split does not occur before the run ends (or if a button split starts
 on a frame cut short by `--cycles`), `ratnes` prints nothing for splits/intervals
 on stdout, reports every missing split on stderr
 (`ratnes: split '<NAME>' did not occur during the run`), and exits with a
@@ -128,7 +136,10 @@ non-zero status.
 > console hardware.
 
 Reproduced by `RATNES_TIMEOUT=2400 tools/builder.sh games TESTFLAGS='-k Timing'`
-([tests/games_timing.py](../tests/games_timing.py)).
+([tests/games_timing.py](../tests/games_timing.py)) for controller 1.
+The [search regression](../tests/games_search.py) measures both
+`press:T` and `press-any:T` over the first 195 frames and requires
+identical first splits at frame 40 on this movie.
 
 ### Level-entry detection
 
@@ -152,7 +163,7 @@ Reproduced by `RATNES_TIMEOUT=2400 tools/builder.sh games TESTFLAGS='-k Timing'`
 
 | Split | Event | At | Frame | Start master | End master | Time since power-on | Exact (s) |
 |---|---|---|---:|---:|---:|---|---|
-| `start` | `press:T` | start | 40 | 14,266,068 | 14,623,440 | `0:00:00.664` | `0 + 13077229/19687500` |
+| `start` | `press-any:T` | start | 40 | 14,266,068 | 14,623,440 | `0:00:00.664` | `0 + 13077229/19687500` |
 | `1-1` | `ram:eq:075F:00,eq:075C:00,eq:0770:01,eq:0772:00` | end | 40 | 14,266,068 | 14,623,440 | `0:00:00.680` | `0 + 670241/984375` |
 | `1-2` | `ram:eq:075F:00,eq:075C:01,eq:0770:01,eq:0772:00` | end | 1942 | 693,976,344 | 694,333,704 | `0:00:32.328` | `32 + 3236281/9843750` |
 | `4-1` | `ram:eq:075F:03,eq:075C:00,eq:0770:01,eq:0772:00` | end | 3812 | 1,362,250,860 | 1,362,608,232 | `0:01:03.444` | `63 + 4372523/9843750` |

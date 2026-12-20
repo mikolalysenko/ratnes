@@ -371,6 +371,234 @@ class TestLiftAttack(unittest.TestCase):
         rep = self._run("replay", self.rom_path, wfile, "--seen-file", seen_file)
         self.assertIn("REPLAY_HIT", rep.stdout)
 
+    def test_theorem_r1_safety_detectors(self):
+        """The four parts of Theorem R1's safety check, the two events L models, and negative controls."""
+        code = bytearray()
+        labels = {}
+        fixups = []
+
+        def emit(*bs):
+            code.extend(bs)
+
+        def pc():
+            return 0xC000 + len(code)
+
+        def label(name):
+            labels[name] = pc()
+
+        def jmp_abs(op, name):
+            emit(op)
+            fixups.append(("abs", len(code), name))
+            emit(0, 0)
+
+        def branch(op, name):
+            emit(op)
+            fixups.append(("rel", len(code), name))
+            emit(0)
+
+        # --- RESET ---
+        label("reset")
+        emit(0x78, 0xD8)                # SEI; CLD
+        emit(0xA2, 0xFF, 0x9A)          # LDX #$FF; TXS
+        label("vwait1")
+        emit(0x2C, 0x02, 0x20)          # BIT $2002
+        branch(0x10, "vwait1")
+        label("vwait2")
+        emit(0x2C, 0x02, 0x20)
+        branch(0x10, "vwait2")
+        emit(0xA9, 0x80, 0x8D, 0x00, 0x20)  # enable NMI
+        label("idle")
+        jmp_abs(0x4C, "idle")
+
+        # --- IRQ/BRK handler (pops 3 bytes and jumps to nmi_done cleanly) ---
+        label("irq_handler")
+        emit(0x68, 0x68, 0x68)          # PLA; PLA; PLA
+        jmp_abs(0x4C, "nmi_done")
+
+        # --- NMI handler ---
+        label("nmi")
+        # Read P1 before disabling NMI ONLY if needed? Standard: disable NMI first except case $0E
+        # Read P1 into $0000 via $4016 (MSB-first so $0000 == bit-reversed or use LSB-first: ROR!)
+        # Actually shift LSB-first into $0000 using LSR $4016? No, LDA $4016; LSR A; ROR $00!
+        emit(0xA9, 0x01, 0x8D, 0x16, 0x40)
+        emit(0xA9, 0x00, 0x8D, 0x16, 0x40)
+        emit(0xA2, 0x08)
+        label("rdp1")
+        emit(0xAD, 0x16, 0x40, 0x4A, 0x66, 0x00)  # LDA $4016; LSR A; ROR $00 -> $00 == exact pad1 byte!
+        emit(0xCA)
+        branch(0xD0, "rdp1")
+
+        # Case $0E: read $2002 BEFORE disabling NMI, then disable+enable without $2002 between
+        emit(0xA5, 0x00, 0xC9, 0x0E)
+        branch(0xD0, "std_dis")
+        emit(0xAD, 0x02, 0x20)          # LDA $2002 (clears vblank before disable)
+        emit(0xA9, 0x00, 0x8D, 0x00, 0x20)  # disable NMI
+        emit(0xA9, 0x80, 0x8D, 0x00, 0x20)  # enable NMI (no $2002 between dis & en!)
+        emit(0x40)
+
+        label("std_dis")
+        emit(0xA9, 0x00, 0x8D, 0x00, 0x20)  # disable NMI
+
+        # Case $0D: enable NMI immediately without reading $2002 (vblank still set -> both no_2002 & nest)
+        emit(0xA5, 0x00, 0xC9, 0x0D)
+        branch(0xD0, "do_2002")
+        emit(0xA9, 0x80, 0x8D, 0x00, 0x20)
+        emit(0x40)
+
+        label("do_2002")
+        emit(0xAD, 0x02, 0x20)          # LDA $2002 (valid clear between disable and enable)
+
+        # Dispatch on $0000
+        def on_val(v, lbl):
+            emit(0xA5, 0x00, 0xC9, v)
+            emit(0xD0, 0x03)
+            jmp_abs(0x4C, lbl)
+
+        on_val(0x01, "c_pc_fffe")
+        on_val(0x02, "c_pc_4000")
+        on_val(0x03, "c_cli_sei")
+        on_val(0x04, "c_plp_clear")
+        on_val(0x05, "c_rti_clear")
+        on_val(0x06, "c_brk")
+        on_val(0x07, "c_rmw_abs")
+        on_val(0x08, "c_rmw_abx")
+        on_val(0x09, "c_rmw_4017_ok")
+        on_val(0x0A, "c_dmc_on")
+        on_val(0x0B, "c_dmc_off_ok")
+        on_val(0x0C, "c_nmi_nest")
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_pc_fffe")
+        emit(0x4C, 0xFE, 0xFF)          # JMP $FFFE (> $FFFD)
+
+        label("c_pc_4000")
+        emit(0x4C, 0x00, 0x40)          # JMP $4000 (< $8000)
+
+        label("c_cli_sei")
+        emit(0x58, 0x78)                # CLI; SEI (transient I=0!)
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_plp_clear")
+        emit(0xA9, 0x00, 0x48, 0x28, 0x78)  # LDA #$00; PHA; PLP; SEI
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_rti_clear")
+        # Clear bit 2 (I) of saved P at $0100 + S + 1 (since NMI pushed PCH, PCL, P)
+        emit(0xBA, 0xBD, 0x01, 0x01, 0x29, 0xFB, 0x9D, 0x01, 0x01)
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_brk")
+        emit(0x00, 0xEA)                # BRK; NOP
+
+        label("c_rmw_abs")
+        emit(0xEE, 0x16, 0x40)          # INC $4016
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_rmw_abx")
+        emit(0xA2, 0x06, 0x3E, 0x10, 0x40)  # LDX #$06; ROL $4010,X -> $4016
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_rmw_4017_ok")
+        emit(0xA2, 0x07, 0x3E, 0x10, 0x40)  # LDX #$07; ROL $4010,X -> $4017 (allowed)
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_dmc_on")
+        emit(0xA9, 0x1F, 0x8D, 0x15, 0x40)  # STA $4015 with bit 4 set
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_dmc_off_ok")
+        emit(0xA9, 0x0F, 0x8D, 0x15, 0x40)  # STA $4015 with bit 4 clear (allowed)
+        jmp_abs(0x4C, "nmi_done")
+
+        label("c_nmi_nest")
+        emit(0xA9, 0x80, 0x8D, 0x00, 0x20)  # enable NMI
+        emit(0xEA)                          # NOP while NMI enabled inside handler!
+        emit(0x40)                          # RTI
+
+        label("nmi_done")
+        emit(0xA9, 0x80, 0x8D, 0x00, 0x20)
+        emit(0x40)
+
+        for kind, pos, name in fixups:
+            target = labels[name]
+            if kind == "abs":
+                code[pos] = target & 0xFF
+                code[pos + 1] = (target >> 8) & 0xFF
+            else:
+                rel = target - (0xC000 + pos + 1)
+                assert -128 <= rel <= 127, f"branch out of range: {name} ({rel})"
+                code[pos] = rel & 0xFF
+
+        prg = bytearray(16384)
+        prg[:len(code)] = code
+        for vec_off, name in ((0x3FFA, "nmi"), (0x3FFC, "reset"), (0x3FFE, "irq_handler")):
+            addr = labels[name]
+            prg[vec_off] = addr & 0xFF
+            prg[vec_off + 1] = (addr >> 8) & 0xFF
+
+        srom_path = os.path.join(self.tmp, "safety.nes")
+        with open(srom_path, "wb") as f:
+            f.write(ines(bytes(prg), bytes(8192)))
+
+        def pad_byte_str(v):
+            ch = "RLDUTSBA"
+            bits = [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01]
+            return "".join(ch[i] if (v & bits[i]) else "." for i in range(8))
+
+        def run_case(val):
+            p = os.path.join(self.tmp, f"s_{val:02x}.step.pad")
+            with open(p, "w") as f:
+                f.write(f"{pad_byte_str(val)}|........\n")
+            return self._run("replay", srom_path, p).stdout
+
+        # Check 1: PC outside $8000..$FFFD
+        out = run_case(0x01)
+        self.assertIn("kind=pc_left_rom", out)
+        self.assertIn("pc_outside_8000_fffd=1", out)
+        out = run_case(0x02)
+        self.assertIn("kind=pc_left_rom", out)
+        self.assertIn("pc_outside_8000_fffd=1", out)
+
+        # Check 2: I flag clear (CLI, PLP, and post-RTI)
+        for v in (0x03, 0x04, 0x05):
+            out = run_case(v)
+            self.assertIn("kind=i_flag_clear", out, f"case {v:02x}: {out}")
+            self.assertIn("i_flag_clear=1", out, f"case {v:02x}: {out}")
+
+        # Check 3: BRK executed
+        out = run_case(0x06)
+        self.assertIn("kind=brk_exec", out)
+        self.assertIn("brk_exec=1", out)
+
+        # Check 4: RMW $4016 (abs and abs,X) + negative control ($4017)
+        for v in (0x07, 0x08):
+            out = run_case(v)
+            self.assertIn("kind=rmw_4016", out, f"case {v:02x}: {out}")
+            self.assertIn("rmw_4016=1", out, f"case {v:02x}: {out}")
+        out = run_case(0x09)
+        self.assertIn("hits=0", out)
+        self.assertIn("rmw_4016=0", out)
+
+        # Check 5: $4015 bit 4 set + negative control (bit 4 clear)
+        out = run_case(0x0A)
+        self.assertIn("kind=dmc_start", out)
+        self.assertIn("dmc_start=1", out)
+        out = run_case(0x0B)
+        self.assertIn("hits=0", out)
+        self.assertIn("dmc_start=0", out)
+
+        # Check 6: NMI nesting & missing $2002 read between disable and enable
+        out = run_case(0x0C)
+        self.assertIn("kind=nmi_nest", out)
+        self.assertIn("nmi_nest=1", out)
+        out = run_case(0x0D)
+        self.assertIn("nmi_no_2002=1", out)
+        self.assertIn("nmi_nest=1", out)
+        out = run_case(0x0E)
+        self.assertIn("kind=nmi_no_2002", out)
+        self.assertIn("nmi_no_2002=1", out)
+        self.assertIn("nmi_nest=0", out)
+
 
 if __name__ == "__main__":
     unittest.main()

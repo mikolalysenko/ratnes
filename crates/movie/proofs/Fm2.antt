@@ -1,0 +1,1576 @@
+mod Fm2 where
+
+from Prim.Native.Nat use suc, zero, ℕ, bit_and, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Decimal use digits_within
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.movie.specs.Base64 use encode_b64
+from Rattle.movie.specs.Fm2 use
+    AllFm2RawValid, Fm2ExpansionDeviceValid, Fm2ExtrasValid, Fm2FrameValid, Fm2FramesValid,
+    Fm2NeedsRaw, Fm2PortDeviceValid, Fm2PortIsRaw, Fm2RawExpFieldOk, Fm2RawFieldValid,
+    Fm2RawPortFieldOk, Fm2RawPortValid, Fm2RawPortsSorted, Fm2RawPortsValid, Fm2State, Fm2Valid,
+    KeyTextValid_fm2, exp_from_fm2_id, exp_to_fm2_id, fm2_decode, fm2_decode_checksum,
+    fm2_decode_frame_line, fm2_decode_header_line, fm2_decode_lines, fm2_decode_port,
+    fm2_decode_subtitle, fm2_encode, fm2_encode_comments, fm2_encode_extras, fm2_encode_frame,
+    fm2_encode_frames, fm2_encode_header, fm2_encode_lead_frame, fm2_encode_opt_line,
+    fm2_encode_opt_md5, fm2_encode_opt_u32, fm2_encode_port, fm2_encode_region,
+    fm2_encode_subtitles, fm2_mk_frame_state, fm2_mk_header_state, fm2_project,
+    fm2_project_header, fm2_set_header, fm2_split_kv, fm2_split_pipes, has_button_char_spec,
+    init_fm2_state, is_known_fm2_key, port_from_fm2_id, port_to_fm2_id
+from Rattle.movie.specs.Input use command_bits_spec, raw_ports_for_spec
+from Rattle.movie.specs.Rnm use
+    CommentsValid, LineTextValid, OptBytesValid, OptLineValid, OptNonEmptyLineValid, PortPadOk,
+    SubtitlesValid, default_header, default_power_on
+from Rattle.movie.specs.Text use
+    byte_cr, byte_dot, byte_lf, byte_nul, byte_pipe, byte_space, byte_tab, bytes_below,
+    bytes_eq_b, contains_byte_spec, decode_bool_str, decode_pad_fm2, decode_u32, decode_u64,
+    decode_u8, encode_decimal, encode_pad, key_clean_b, line_clean_b, repeat_byte,
+    split_lines_spec, split_once_byte, strip_prefix_bytes, strip_suffix_byte
+from Rattle.movie.types use
+    ExpansionDevice, ExtraHeader, Frame, Header, Movie, PortDevice, RawPortFrame, Region, Subtitle
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Some, [], cond, eqb, false, length, not, true, ◌&&◌, ◌++◌, ◌∷◌,
+    ◌||◌, ◌≢◌
+from Rattle.movie.crate.proofs.Base64 use decode-encode-b64
+from Rattle.movie.crate.proofs.Helpers use append_nil
+from Rattle.movie.crate.proofs.Rnm use
+    b64-field-clean, b64-field-utf8, command-bits-roundtrip, encode-decimal-line-clean,
+    encode-decimal-utf8, encode-pad-no-space, encode_b64_below_128, is-utf8-append, is-utf8-ascii,
+    line-clean-no-cr, line-clean-no-lf, line-clean-no-nul, line-clean-of-parts, pad-ascii-clean,
+    split-lines-of-line
+from Rattle.movie.crate.proofs.Text use
+    bytes-eq-b-refl, contains-byte-append, contains-byte-false-append, decode-pad-fm2-encode,
+    decode-u32-encode, decode-u64-encode, decode-u8-encode, encode-decimal-clean, repeat-dot-no-lf,
+    split-once-append, split-once-none, strip-prefix-append, strip-suffix-append
+from native.Bool use eqb-eq-true_iff
+from native.List use get_or, length-append
+from std.List use append_assoc
+from std.Path use ap, refl, sym, transport, ◌∙◌, ◌≡◌
+
+-- ---- Small local helpers ----
+
+utf8_nul_app : {a b : List ℕ} →
+  (is_utf8 a ≡ true) × (contains_byte_spec byte_nul a ≡ false) →
+  (is_utf8 b ≡ true) × (contains_byte_spec byte_nul b ≡ false) →
+  (is_utf8 (a ++ b) ≡ true) × (contains_byte_spec byte_nul (a ++ b) ≡ false)
+utf8_nul_app {a} {b} (au, an) (bu, bn) =
+  (is-utf8-append a b au bu, contains-byte-false-append byte_nul a b an bn)
+
+utf8_nul_app_e : (a b : List ℕ) →
+  (is_utf8 a ≡ true) × (contains_byte_spec byte_nul a ≡ false) →
+  (is_utf8 b ≡ true) × (contains_byte_spec byte_nul b ≡ false) →
+  (is_utf8 (a ++ b) ≡ true) × (contains_byte_spec byte_nul (a ++ b) ≡ false)
+utf8_nul_app_e a b (au, an) (bu, bn) =
+  (is-utf8-append a b au bu, contains-byte-false-append byte_nul a b an bn)
+
+record CleanBytes : Type 0 where
+  bytes : List ℕ
+  ok : (is_utf8 bytes ≡ true) × (contains_byte_spec byte_nul bytes ≡ false)
+
+cb_mk : (xs : List ℕ) → (is_utf8 xs ≡ true) × (contains_byte_spec byte_nul xs ≡ false) → CleanBytes
+cb_mk xs ok = record { bytes = xs; ok = ok; }
+
+cb_app : CleanBytes → CleanBytes → CleanBytes
+cb_app a b = record {
+  bytes = a.bytes ++ b.bytes;
+  ok = utf8_nul_app_e a.bytes b.bytes a.ok b.ok;
+}
+
+set2_eq : {A : Type 0} (xs : List A) (d : A) → length xs ≡ 2 → [ get_or xs 0 d, get_or xs 1 d ] ≡ xs
+set2_eq [] _ hl = absurd (omega hl)
+set2_eq [ _ ] _ hl = absurd (omega hl)
+set2_eq [ _, _ ] _ _ = refl
+set2_eq (_ ∷ _ ∷ _ ∷ _) _ hl = absurd (omega hl)
+
+digits-within-clean-gt : (needle fuel n : ℕ) → 57 < needle → n ≤ fuel → contains_byte_spec needle (digits_within fuel n) ≡ false
+digits-within-clean-gt needle zero n h hle = grind only (h, hle)
+digits-within-clean-gt needle (suc fuel) n h hle =
+  let ih = digits-within-clean-gt needle fuel (n / 10) h omega in
+  grind only (h, hle, ih, contains-byte-append)
+
+encode-decimal-clean-gt : (needle n : ℕ) → 57 < needle → contains_byte_spec needle (encode_decimal n) ≡ false
+encode-decimal-clean-gt needle n h = digits-within-clean-gt needle n n h omega
+
+len_ne0 : {A : Type 0} (xs : List A) → xs ≢ [] → eqb (length xs) 0 ≡ false
+len_ne0 [] h = absurd (h refl)
+len_ne0 (_ ∷ _) _ = grind
+
+nonempty_app_l : {A : Type 0} (a b : List A) → a ≢ [] → (a ++ b) ≢ []
+nonempty_app_l [] _ h _ = h refl
+nonempty_app_l (_ ∷ _) _ _ e = absurd (grind only (e))
+
+-- ---- Port / Expansion FM2 ID round-trips ----
+
+pub fm2-port-roundtrip : (d : PortDevice) → Fm2PortDeviceValid d →
+  port_from_fm2_id (port_to_fm2_id d) ≡ d
+fm2-port-roundtrip PortDevice.None _ = refl
+fm2-port-roundtrip PortDevice.Gamepad _ = refl
+fm2-port-roundtrip PortDevice.Zapper _ = refl
+fm2-port-roundtrip PortDevice.PowerPad _ = refl
+fm2-port-roundtrip PortDevice.Arkanoid _ = refl
+fm2-port-roundtrip (PortDevice.Other id) (hge, _) =
+  let h0 : eqb id 0 ≡ false = grind only (hge) in
+  let h1 : eqb id 1 ≡ false = grind only (hge) in
+  let h2 : eqb id 2 ≡ false = grind only (hge) in
+  let h3 : eqb id 3 ≡ false = grind only (hge) in
+  let h4 : eqb id 4 ≡ false = grind only (hge) in
+  grind only (h0, h1, h2, h3, h4)
+
+pub fm2-exp-roundtrip : (d : ExpansionDevice) → Fm2ExpansionDeviceValid d →
+  exp_from_fm2_id (exp_to_fm2_id d) ≡ d
+fm2-exp-roundtrip ExpansionDevice.None _ = refl
+fm2-exp-roundtrip (ExpansionDevice.Other id) (hge, _) =
+  let h0 : eqb id 0 ≡ false = grind only (hge) in
+  grind only (h0)
+
+-- ---- Pipe / dot helpers ----
+
+pub repeat-dot-clean : (n : ℕ) →
+  (is_utf8 (repeat_byte n byte_dot) ≡ true)
+  × (line_clean_b (repeat_byte n byte_dot) ≡ true)
+  × (contains_byte_spec byte_pipe (repeat_byte n byte_dot) ≡ false)
+  × (has_button_char_spec (repeat_byte n byte_dot) ≡ false)
+repeat-dot-clean zero = (refl, refl, refl, refl)
+repeat-dot-clean (suc n) =
+  let (hu, hl, hp, hb) = repeat-dot-clean n in
+  (is-utf8-append [ byte_dot ] (repeat_byte n byte_dot) refl hu,
+   line-clean-of-parts [ byte_dot ] (repeat_byte n byte_dot) refl hl,
+   grind only (hp),
+   hb)
+
+encode-pad-no-pipe : (p : ℕ) → contains_byte_spec byte_pipe (encode_pad p) ≡ false
+encode-pad-no-pipe p =
+  let bit_ne : (b c : ℕ) → eqb c byte_pipe ≡ false →
+    eqb (cond (eqb (bit_and p b) 0) 46 c) byte_pipe ≡ false =
+    λ _ _ hc. grind only (hc) in
+  grind only (bit_ne 128 82 refl, bit_ne 64 76 refl, bit_ne 32 68 refl, bit_ne 16 85 refl,
+    bit_ne 8 84 refl, bit_ne 4 83 refl, bit_ne 2 66 refl, bit_ne 1 65 refl)
+
+fm2-encode-port-clean : (d : PortDevice) (p : ℕ) (fs : Bool) →
+  (is_utf8 (fm2_encode_port d p fs) ≡ true)
+  × (line_clean_b (fm2_encode_port d p fs) ≡ true)
+  × (contains_byte_spec byte_pipe (fm2_encode_port d p fs) ≡ false)
+fm2-encode-port-clean _ p true =
+  let (hu, hl) = pad-ascii-clean p in
+  (hu, hl, encode-pad-no-pipe p)
+fm2-encode-port-clean PortDevice.Gamepad p false =
+  let (hu, hl) = pad-ascii-clean p in
+  (hu, hl, encode-pad-no-pipe p)
+fm2-encode-port-clean PortDevice.None _ false = (refl, refl, refl)
+fm2-encode-port-clean PortDevice.Zapper _ false = (refl, refl, refl)
+fm2-encode-port-clean PortDevice.PowerPad _ false = (refl, refl, refl)
+fm2-encode-port-clean PortDevice.Arkanoid _ false = (refl, refl, refl)
+fm2-encode-port-clean (PortDevice.Other _) _ false = (refl, refl, refl)
+
+fm2-split-pipes-of-parts : (a b c d : List ℕ) →
+  contains_byte_spec byte_pipe a ≡ false →
+  contains_byte_spec byte_pipe b ≡ false →
+  contains_byte_spec byte_pipe c ≡ false →
+  contains_byte_spec byte_pipe d ≡ false →
+  fm2_split_pipes (byte_pipe ∷ a ++ byte_pipe ∷ b ++ byte_pipe ∷ c ++ byte_pipe ∷ d ++ [ byte_pipe ])
+    ≡ Some (a, b, c, d)
+fm2-split-pipes-of-parts a b c d ha hb hc hd =
+  let inner = a ++ byte_pipe ∷ (b ++ byte_pipe ∷ (c ++ byte_pipe ∷ d)) in
+  let hpre : strip_prefix_bytes [ byte_pipe ] (byte_pipe ∷ (inner ++ [ byte_pipe ])) ≡ Some (inner ++ [ byte_pipe ]) = refl in
+  let hsuf : strip_suffix_byte byte_pipe (inner ++ [ byte_pipe ]) ≡ Some inner = strip-suffix-append byte_pipe inner in
+  let h1 = split-once-append byte_pipe a (b ++ byte_pipe ∷ (c ++ byte_pipe ∷ d)) ha in
+  let h2 = split-once-append byte_pipe b (c ++ byte_pipe ∷ d) hb in
+  let h3 = split-once-append byte_pipe c d hc in
+  let hassoc : byte_pipe ∷ a ++ byte_pipe ∷ b ++ byte_pipe ∷ c ++ byte_pipe ∷ d ++ [ byte_pipe ]
+             ≡ byte_pipe ∷ (inner ++ [ byte_pipe ]) =
+    ap (byte_pipe ∷◌) (grind only (append_assoc)) in
+  ap fm2_split_pipes hassoc ∙ grind only (hpre, hsuf, h1, h2, h3, hd)
+
+-- ---- Single-line FM2 header step ----
+
+fm2-header-line-step :
+  (st st2 : Fm2State) (key val tail : List ℕ) →
+  st.in_frames ≡ false →
+  line_clean_b key ≡ true →
+  line_clean_b val ≡ true →
+  contains_byte_spec byte_space key ≡ false →
+  key ≢ [] →
+  eqb (get_or key 0 0) byte_tab ≡ false →
+  eqb (get_or key 0 0) byte_pipe ≡ false →
+  (fm2_split_kv (key ++ byte_space ∷ val) ≡ Some (key, val) → fm2_decode_header_line st (key ++ byte_space ∷ val) ≡ Some st2) →
+  fm2_decode_lines st (split_lines_spec ((key ++ byte_space ∷ val) ++ byte_lf ∷ tail))
+    ≡ fm2_decode_lines st2 (split_lines_spec tail)
+fm2-header-line-step st st2 key val tail hinf hk_c hv_c hk_sp hk_nn hnt hnp hdec =
+  let line = key ++ byte_space ∷ val in
+  let hl_c : line_clean_b line ≡ true =
+    line-clean-of-parts key (byte_space ∷ val) hk_c (line-clean-of-parts [ byte_space ] val refl hv_c) in
+  let hsp_l = split-lines-of-line line tail hl_c in
+  let hncr = line-clean-no-cr line hl_c in
+  let hlen_ne = len_ne0 line (nonempty_app_l key (byte_space ∷ val) hk_nn) in
+  let hns : eqb (get_or key 0 0) byte_space ≡ false =
+    elim key as (λ xs. xs ≢ [] → contains_byte_spec byte_space xs ≡ false → eqb (get_or xs 0 0) byte_space ≡ false) [
+      [] ↦ λ h _. absurd (h refl)
+    | _ ∷ _ ↦ λ _ hc. grind only (hc)
+    ] hk_nn hk_sp in
+  let hnot_pipe : bytes_eq_b [ byte_pipe ] (elim (strip_prefix_bytes [ byte_pipe ] line) [ Some _ ↦ [ byte_pipe ] | None ↦ [] ]) ≡ false =
+    elim key as (λ xs. xs ≢ [] → eqb (get_or xs 0 0) byte_pipe ≡ false →
+      bytes_eq_b [ byte_pipe ] (elim (strip_prefix_bytes [ byte_pipe ] (xs ++ byte_space ∷ val)) [ Some _ ↦ [ byte_pipe ] | None ↦ [] ]) ≡ false) [
+      [] ↦ λ h _. absurd (h refl)
+    | x ∷ xs ↦ λ _ hp. grind only (hp)
+    ] hk_nn hnp in
+  let hkv : fm2_split_kv line ≡ Some (key, val) =
+    elim key as (λ xs. xs ≢ [] → eqb (get_or xs 0 0) byte_space ≡ false → eqb (get_or xs 0 0) byte_tab ≡ false → contains_byte_spec byte_space xs ≡ false → fm2_split_kv (xs ++ byte_space ∷ val) ≡ Some (xs, val)) [
+      [] ↦ λ h _ _ _. absurd (h refl)
+    | x ∷ xs ↦ λ _ hs ht hcs.
+        let hso = split-once-append byte_space (x ∷ xs) val hcs in
+        grind only (hs, ht, hso)
+    ] hk_nn hns hnt hk_sp in
+  ap (fm2_decode_lines st) hsp_l ∙ grind only (hncr, hlen_ne, hnot_pipe, hinf, hdec hkv)
+
+-- Also handle `key ++ [10]` for empty-value extras.
+fm2-header-bare-key-step :
+  (st st2 : Fm2State) (key tail : List ℕ) →
+  st.in_frames ≡ false →
+  line_clean_b key ≡ true →
+  contains_byte_spec byte_space key ≡ false →
+  key ≢ [] →
+  eqb (get_or key 0 0) byte_tab ≡ false →
+  eqb (get_or key 0 0) byte_pipe ≡ false →
+  (fm2_split_kv key ≡ Some (key, []) → fm2_decode_header_line st key ≡ Some st2) →
+  fm2_decode_lines st (split_lines_spec (key ++ byte_lf ∷ tail))
+    ≡ fm2_decode_lines st2 (split_lines_spec tail)
+fm2-header-bare-key-step st st2 key tail hinf hk_c hk_sp hk_nn hnt hnp hdec =
+  let hsp_l = split-lines-of-line key tail hk_c in
+  let hncr = line-clean-no-cr key hk_c in
+  let hlen_ne = len_ne0 key hk_nn in
+  let hns : eqb (get_or key 0 0) byte_space ≡ false =
+    elim key as (λ xs. xs ≢ [] → contains_byte_spec byte_space xs ≡ false → eqb (get_or xs 0 0) byte_space ≡ false) [
+      [] ↦ λ h _. absurd (h refl)
+    | _ ∷ _ ↦ λ _ hc. grind only (hc)
+    ] hk_nn hk_sp in
+  let hnot_pipe : bytes_eq_b [ byte_pipe ] (elim (strip_prefix_bytes [ byte_pipe ] key) [ Some _ ↦ [ byte_pipe ] | None ↦ [] ]) ≡ false =
+    elim key as (λ xs. xs ≢ [] → eqb (get_or xs 0 0) byte_pipe ≡ false →
+      bytes_eq_b [ byte_pipe ] (elim (strip_prefix_bytes [ byte_pipe ] xs) [ Some _ ↦ [ byte_pipe ] | None ↦ [] ]) ≡ false) [
+      [] ↦ λ h _. absurd (h refl)
+    | x ∷ xs ↦ λ _ hp. grind only (hp)
+    ] hk_nn hnp in
+  let hkv : fm2_split_kv key ≡ Some (key, []) =
+    elim key as (λ xs. xs ≢ [] → eqb (get_or xs 0 0) byte_space ≡ false → eqb (get_or xs 0 0) byte_tab ≡ false → contains_byte_spec byte_space xs ≡ false → fm2_split_kv xs ≡ Some (xs, [])) [
+      [] ↦ λ h _ _ _. absurd (h refl)
+    | x ∷ xs ↦ λ _ hs ht hcs.
+        grind only (hs, ht, split-once-none byte_space (x ∷ xs) hcs)
+    ] hk_nn hns hnt hk_sp in
+  ap (fm2_decode_lines st) hsp_l ∙ grind only (hncr, hlen_ne, hnot_pipe, hinf, hdec hkv)
+
+-- ---- FM2 header sub-encoders ----
+
+fm2-decode-header-unknown :
+  (st : Fm2State) (line key val : List ℕ) →
+  fm2_split_kv line ≡ Some (key, val) →
+  is_known_fm2_key key ≡ false →
+  let h = st.movie.header in
+  fm2_decode_header_line st line ≡
+    Some (fm2_set_header st (record {
+      version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+      rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+      power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+      microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+      subtitles = h.subtitles; savestate = h.savestate;
+      extras = h.extras ++ [ record { key = key; value = val; } ];
+    }))
+fm2-decode-header-unknown st line key val hkv hk =
+  grind only (hkv, hk)
+
+fm2-decode-encode-extras :
+  (h : Header) (sp sd : Bool) (exs : List ExtraHeader) (tail : List ℕ) →
+  Fm2ExtrasValid exs →
+  fm2_decode_lines (fm2_mk_header_state h true sp sd) (split_lines_spec (fm2_encode_extras exs ++ tail))
+    ≡ fm2_decode_lines (fm2_mk_header_state (record {
+        version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+        rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+        power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+        microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+        subtitles = h.subtitles; savestate = h.savestate; extras = h.extras ++ exs;
+      }) true sp sd) (split_lines_spec tail)
+fm2-decode-encode-extras h sp sd [] tail _ =
+  ap (λ exs. fm2_decode_lines (fm2_mk_header_state (record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = h.subtitles; savestate = h.savestate; extras = exs;
+  }) true sp sd) (split_lines_spec tail)) (sym (append_nil h.extras))
+fm2-decode-encode-extras h sp sd (ex ∷ exs) tail ((_, hkc, hnt, hnp, hnk), (_, hvc), hexs) =
+  let hk_nn : ex.key ≢ [] = λ e. absurd (grind only (e, hkc)) in
+  let hk_sp : contains_byte_spec byte_space ex.key ≡ false = grind only (hkc) in
+  let hk_lc : line_clean_b ex.key ≡ true = grind only (hkc) in
+  let hnt' : eqb (get_or ex.key 0 0) byte_tab ≡ false = grind only (hnt) in
+  let hnp' : eqb (get_or ex.key 0 0) byte_pipe ≡ false = grind only (hnp) in
+  let h1 : Header = record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = h.subtitles; savestate = h.savestate; extras = h.extras ++ [ ex ];
+  } in
+  let st0 = fm2_mk_header_state h true sp sd in
+  let hstep = elim ex.value as (λ ev. line_clean_b ev ≡ true →
+      fm2_decode_lines st0
+        (split_lines_spec ((cond (eqb (length ev) 0) (ex.key ++ [ 10 ]) (ex.key ++ [ byte_space ] ++ ev ++ [ 10 ]) ++ fm2_encode_extras exs) ++ tail))
+        ≡ fm2_decode_lines (fm2_mk_header_state (record {
+            version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+            rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+            power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+            microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+            subtitles = h.subtitles; savestate = h.savestate; extras = h.extras ++ [ record { key = ex.key; value = ev; } ];
+          }) true sp sd) (split_lines_spec (fm2_encode_extras exs ++ tail))) [
+      [] ↦ λ _.
+        let hassoc : (ex.key ++ [ 10 ] ++ fm2_encode_extras exs) ++ tail ≡ ex.key ++ byte_lf ∷ (fm2_encode_extras exs ++ tail) =
+          grind only (append_assoc) in
+        ap (λ bs. fm2_decode_lines st0 (split_lines_spec bs)) hassoc
+          ∙ fm2-header-bare-key-step st0 (fm2_mk_header_state (record {
+              version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+              rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+              power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+              microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+              subtitles = h.subtitles; savestate = h.savestate; extras = h.extras ++ [ record { key = ex.key; value = []; } ];
+            }) true sp sd) ex.key (fm2_encode_extras exs ++ tail) refl hk_lc hk_sp hk_nn hnt' hnp'
+              (λ hkv. fm2-decode-header-unknown st0 ex.key ex.key [] hkv hnk)
+    | y ∷ ys ↦ λ hvc'.
+        let hne0 : eqb (length (y ∷ ys)) 0 ≡ false = grind in
+        let hassoc : (cond (eqb (length (y ∷ ys)) 0) (ex.key ++ [ 10 ]) (ex.key ++ [ byte_space ] ++ (y ∷ ys) ++ [ 10 ]) ++ fm2_encode_extras exs) ++ tail
+                   ≡ (ex.key ++ byte_space ∷ (y ∷ ys)) ++ byte_lf ∷ (fm2_encode_extras exs ++ tail) =
+          grind only (hne0, append_assoc) in
+        ap (λ bs. fm2_decode_lines st0 (split_lines_spec bs)) hassoc
+          ∙ fm2-header-line-step st0 (fm2_mk_header_state (record {
+              version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+              rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+              power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+              microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+              subtitles = h.subtitles; savestate = h.savestate; extras = h.extras ++ [ record { key = ex.key; value = y ∷ ys; } ];
+            }) true sp sd) ex.key (y ∷ ys) (fm2_encode_extras exs ++ tail) refl hk_lc hvc' hk_sp hk_nn hnt' hnp'
+              (λ hkv. fm2-decode-header-unknown st0 (ex.key ++ byte_space ∷ (y ∷ ys)) ex.key (y ∷ ys) hkv hnk)
+    ] hvc in
+  hstep ∙ fm2-decode-encode-extras h1 sp sd exs tail hexs ∙ grind only (append_assoc)
+
+fm2-decode-encode-comments :
+  (h : Header) (sp sd : Bool) (cs : List (List ℕ)) (tail : List ℕ) →
+  CommentsValid cs →
+  fm2_decode_lines (fm2_mk_header_state h true sp sd) (split_lines_spec (fm2_encode_comments cs ++ tail))
+    ≡ fm2_decode_lines (fm2_mk_header_state (record {
+        version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+        rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+        power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+        microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments ++ cs;
+        subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+      }) true sp sd) (split_lines_spec tail)
+fm2-decode-encode-comments h sp sd [] tail _ =
+  ap (λ cs. fm2_decode_lines (fm2_mk_header_state (record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = cs;
+    subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+  }) true sp sd) (split_lines_spec tail)) (sym (append_nil h.comments))
+fm2-decode-encode-comments h sp sd (c ∷ cs) tail ((_, hcc), hcs) =
+  let k = [ 99, 111, 109, 109, 101, 110, 116 ] in
+  let h1 : Header = record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments ++ [ c ];
+    subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+  } in
+  let hassoc : ((k ++ [ byte_space ]) ++ c ++ [ 10 ] ++ fm2_encode_comments cs) ++ tail
+             ≡ (k ++ byte_space ∷ c) ++ byte_lf ∷ (fm2_encode_comments cs ++ tail) =
+    grind only (append_assoc) in
+  let st0 = fm2_mk_header_state h true sp sd in
+  ap (λ bs. fm2_decode_lines st0 (split_lines_spec bs)) hassoc
+    ∙ fm2-header-line-step st0 (fm2_mk_header_state h1 true sp sd) k c (fm2_encode_comments cs ++ tail) refl refl hcc refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv))
+    ∙ fm2-decode-encode-comments h1 sp sd cs tail hcs ∙ grind only (append_assoc)
+
+fm2-decode-encode-subtitles :
+  (h : Header) (sp sd : Bool) (ss : List Subtitle) (tail : List ℕ) →
+  SubtitlesValid ss →
+  fm2_decode_lines (fm2_mk_header_state h true sp sd) (split_lines_spec (fm2_encode_subtitles ss ++ tail))
+    ≡ fm2_decode_lines (fm2_mk_header_state (record {
+        version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+        rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+        power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+        microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+        subtitles = h.subtitles ++ ss; savestate = h.savestate; extras = h.extras;
+      }) true sp sd) (split_lines_spec tail)
+fm2-decode-encode-subtitles h sp sd [] tail _ =
+  ap (λ ss. fm2_decode_lines (fm2_mk_header_state (record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = ss; savestate = h.savestate; extras = h.extras;
+  }) true sp sd) (split_lines_spec tail)) (sym (append_nil h.subtitles))
+fm2-decode-encode-subtitles h sp sd (sub ∷ ss) tail (hf, (_, htc), hss) =
+  let k = [ 115, 117, 98, 116, 105, 116, 108, 101 ] in
+  let v = encode_decimal sub.frame ++ byte_space ∷ sub.text in
+  let hvc = line-clean-of-parts (encode_decimal sub.frame) (byte_space ∷ sub.text) (encode-decimal-line-clean sub.frame) (line-clean-of-parts [ byte_space ] sub.text refl htc) in
+  let hsub_dec : fm2_decode_subtitle v ≡ Some sub =
+    grind only (split-once-append byte_space (encode_decimal sub.frame) sub.text (encode-decimal-clean byte_space sub.frame omega),
+                decode-u64-encode sub.frame (omega hf)) in
+  let h1 : Header = record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+    power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+    microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+    subtitles = h.subtitles ++ [ sub ]; savestate = h.savestate; extras = h.extras;
+  } in
+  let hassoc : ((k ++ [ byte_space ]) ++ encode_decimal sub.frame ++ [ byte_space ] ++ sub.text ++ [ 10 ] ++ fm2_encode_subtitles ss) ++ tail
+             ≡ (k ++ byte_space ∷ v) ++ byte_lf ∷ (fm2_encode_subtitles ss ++ tail) =
+    grind only (append_assoc) in
+  let st0 = fm2_mk_header_state h true sp sd in
+  ap (λ bs. fm2_decode_lines st0 (split_lines_spec bs)) hassoc
+    ∙ fm2-header-line-step st0 (fm2_mk_header_state h1 true sp sd) k v (fm2_encode_subtitles ss ++ tail) refl refl hvc refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hsub_dec))
+    ∙ fm2-decode-encode-subtitles h1 sp sd ss tail hss ∙ grind only (append_assoc)
+
+-- ---- FM2 full header round-trip ----
+
+fm2-header-opt-step :
+  (st st2 : Fm2State) (key val tail : List ℕ) →
+  st.in_frames ≡ false →
+  line_clean_b key ≡ true →
+  line_clean_b val ≡ true →
+  contains_byte_spec byte_space key ≡ false →
+  key ≢ [] →
+  eqb (get_or key 0 0) byte_tab ≡ false →
+  eqb (get_or key 0 0) byte_pipe ≡ false →
+  (fm2_split_kv (key ++ byte_space ∷ val) ≡ Some (key, val) → fm2_decode_header_line st (key ++ byte_space ∷ val) ≡ Some st2) →
+  fm2_decode_lines st (split_lines_spec (((key ++ [ 32 ]) ++ val ++ [ 10 ]) ++ tail))
+    ≡ fm2_decode_lines st2 (split_lines_spec tail)
+fm2-header-opt-step st st2 key val tail hinf hk_c hv_c hk_sp hk_nn hnt hnp hdec =
+  let hassoc : ((key ++ [ 32 ]) ++ val ++ [ 10 ]) ++ tail ≡ (key ++ byte_space ∷ val) ++ byte_lf ∷ tail =
+    grind only (append_assoc) in
+  ap (λ bs. fm2_decode_lines st (split_lines_spec bs)) hassoc
+    ∙ fm2-header-line-step st st2 key val tail hinf hk_c hv_c hk_sp hk_nn hnt hnp hdec
+
+fm2-decode-encode-header :
+  (h : Header) (tail : List ℕ) →
+  (h.version ≡ 3) →
+  elim h.emu_version [ None ↦ Unit {0} | Some v ↦ v < 2 ^ 32 ] →
+  OptNonEmptyLineValid h.guid →
+  OptLineValid h.rom_filename →
+  OptBytesValid 16 h.rom_md5 →
+  (h.rerecord_count < 2 ^ 64) →
+  (length h.ports ≡ 2) →
+  Fm2PortDeviceValid (get_or h.ports 0 PortDevice.None) →
+  Fm2PortDeviceValid (get_or h.ports 1 PortDevice.None) →
+  Fm2ExpansionDeviceValid h.expansion →
+  CommentsValid h.comments →
+  SubtitlesValid h.subtitles →
+  OptLineValid h.savestate →
+  Fm2ExtrasValid h.extras →
+  let (sp, sd) : Bool × Bool = elim h.region [
+    Region.Ntsc ↦ (false, false)
+  | Region.Pal ↦ (true, false)
+  | Region.Dendy ↦ (false, true)
+  ] in
+  fm2_decode_lines init_fm2_state (split_lines_spec (fm2_encode_header h ++ tail))
+    ≡ fm2_decode_lines (fm2_mk_header_state (record {
+        version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+        rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count;
+        power_on = default_power_on;
+        ports = cond h.fourscore [ PortDevice.Gamepad, PortDevice.None ] h.ports;
+        expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone;
+        fds = h.fds; new_ppu = h.new_ppu; comments = h.comments; subtitles = h.subtitles;
+        savestate = h.savestate; extras = h.extras;
+      }) true sp sd) (split_lines_spec tail)
+fm2-decode-encode-header h tail hver hemu hguid hfn hmd5 hrc hplen hp0 hp1 hexp hcs hss hsv hexs =
+  let d = default_header in
+  let p0_v = get_or h.ports 0 PortDevice.None in
+  let p1_v = get_or h.ports 1 PortDevice.None in
+  let (sp, sd) : Bool × Bool = elim h.region [ Region.Ntsc ↦ (false, false) | Region.Pal ↦ (true, false) | Region.Dendy ↦ (false, true) ] in
+  let t_cs = fm2_encode_subtitles h.subtitles ++ tail in
+  let t_exs = fm2_encode_comments h.comments ++ t_cs in
+  let t_ss = fm2_encode_extras h.extras ++ t_exs in
+  let nppu_tail = fm2_encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate ++ t_ss in
+  let fds_tail = cond h.new_ppu [ 78, 101, 119, 80, 80, 85, 32, 49, 10 ] [] ++ nppu_tail in
+  let ports_tail = [ 112, 111, 114, 116, 50, 32 ] ++ encode_decimal (exp_to_fm2_id h.expansion) ++ [ 10 ] ++ cond h.fds [ 70, 68, 83, 32, 49, 10 ] [] ++ fds_tail in
+  let mic_tail = cond h.fourscore [] ([ 112, 111, 114, 116, 48, 32 ] ++ encode_decimal (port_to_fm2_id p0_v) ++ [ 10 ] ++ [ 112, 111, 114, 116, 49, 32 ] ++ encode_decimal (port_to_fm2_id p1_v) ++ [ 10 ]) ++ ports_tail in
+  let fs_tail = cond h.microphone [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] [] ++ mic_tail in
+  let t_guid = [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, cond h.fourscore 49 48, 10 ] ++ fs_tail in
+  let t_md5 = fm2_encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid ++ t_guid in
+  let t_fn = fm2_encode_opt_line [ 114, 111, 109, 67, 104, 101, 99, 107, 115, 117, 109, 32, 98, 97, 115, 101, 54, 52, 58 ] (fm2_encode_opt_md5 h.rom_md5) ++ t_md5 in
+  let reg_tail = fm2_encode_opt_line [ 114, 111, 109, 70, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename ++ t_fn in
+  let t_rc = fm2_encode_region h.region ++ reg_tail in
+  let t_emu = [ 114, 101, 114, 101, 99, 111, 114, 100, 67, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ] ++ t_rc in
+  let t_ver = fm2_encode_opt_line [ 101, 109, 117, 86, 101, 114, 115, 105, 111, 110, 32 ] (fm2_encode_opt_u32 h.emu_version) ++ t_emu in
+  let h0 : Header = record { version = 3; emu_version = d.emu_version; guid = d.guid; rom_filename = d.rom_filename; rom_sha256 = None; rom_md5 = d.rom_md5; region = Region.Ntsc; rerecord_count = d.rerecord_count; power_on = default_power_on; ports = d.ports; expansion = d.expansion; fourscore = d.fourscore; microphone = d.microphone; fds = d.fds; new_ppu = d.new_ppu; comments = d.comments; subtitles = d.subtitles; savestate = d.savestate; extras = d.extras; } in
+  let s_ver = fm2-header-line-step init_fm2_state (fm2_mk_header_state h0 true false false)
+    [ 118, 101, 114, 115, 105, 111, 110 ] [ 51 ] t_ver refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv)) in
+  let h1 : Header = record { version = 3; emu_version = h.emu_version; guid = h0.guid; rom_filename = h0.rom_filename; rom_sha256 = None; rom_md5 = h0.rom_md5; region = Region.Ntsc; rerecord_count = h0.rerecord_count; power_on = default_power_on; ports = h0.ports; expansion = h0.expansion; fourscore = h0.fourscore; microphone = h0.microphone; fds = h0.fds; new_ppu = h0.new_ppu; comments = h0.comments; subtitles = h0.subtitles; savestate = h0.savestate; extras = h0.extras; } in
+  let s_emu : fm2_decode_lines (fm2_mk_header_state h0 true false false) (split_lines_spec (fm2_encode_opt_line [ 101, 109, 117, 86, 101, 114, 115, 105, 111, 110, 32 ] (fm2_encode_opt_u32 h.emu_version) ++ t_emu))
+            ≡ fm2_decode_lines (fm2_mk_header_state h1 true false false) (split_lines_spec t_emu) =
+    elim h.emu_version as (λ r. h.emu_version ≡ r → elim r [ None ↦ Unit {0} | Some v ↦ v < 2 ^ 32 ] →
+      fm2_decode_lines (fm2_mk_header_state h0 true false false) (split_lines_spec (fm2_encode_opt_line [ 101, 109, 117, 86, 101, 114, 115, 105, 111, 110, 32 ] (fm2_encode_opt_u32 r) ++ t_emu))
+        ≡ fm2_decode_lines (fm2_mk_header_state h1 true false false) (split_lines_spec t_emu)) [
+      None ↦ λ heq _. ap (λ ev. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = ev; guid = h0.guid; rom_filename = h0.rom_filename; rom_sha256 = None; rom_md5 = h0.rom_md5; region = Region.Ntsc; rerecord_count = h0.rerecord_count; power_on = default_power_on; ports = h0.ports; expansion = h0.expansion; fourscore = h0.fourscore; microphone = h0.microphone; fds = h0.fds; new_ppu = h0.new_ppu; comments = h0.comments; subtitles = h0.subtitles; savestate = h0.savestate; extras = h0.extras; }) true false false) (split_lines_spec t_emu)) (sym heq)
+    | Some v ↦ λ heq hv.
+        fm2-header-opt-step (fm2_mk_header_state h0 true false false) (fm2_mk_header_state h1 true false false)
+          [ 101, 109, 117, 86, 101, 114, 115, 105, 111, 110 ] (encode_decimal v) t_emu refl refl (encode-decimal-line-clean v) refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, heq, decode-u32-encode v (omega hv)))
+    ] refl hemu in
+  let h2 : Header = record { version = 3; emu_version = h.emu_version; guid = h1.guid; rom_filename = h1.rom_filename; rom_sha256 = None; rom_md5 = h1.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h1.ports; expansion = h1.expansion; fourscore = h1.fourscore; microphone = h1.microphone; fds = h1.fds; new_ppu = h1.new_ppu; comments = h1.comments; subtitles = h1.subtitles; savestate = h1.savestate; extras = h1.extras; } in
+  let s_rc =
+    fm2-header-opt-step (fm2_mk_header_state h1 true false false) (fm2_mk_header_state h2 true false false)
+      [ 114, 101, 114, 101, 99, 111, 114, 100, 67, 111, 117, 110, 116 ] (encode_decimal h.rerecord_count) t_rc refl refl (encode-decimal-line-clean h.rerecord_count) refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, decode-u64-encode h.rerecord_count (omega hrc))) in
+  let s_reg : fm2_decode_lines (fm2_mk_header_state h2 true false false) (split_lines_spec (fm2_encode_region h.region ++ reg_tail))
+            ≡ fm2_decode_lines (fm2_mk_header_state h2 true sp sd) (split_lines_spec reg_tail) =
+    elim h.region as (λ r.
+      let (sp', sd') : Bool × Bool = elim r [ Region.Ntsc ↦ (false, false) | Region.Pal ↦ (true, false) | Region.Dendy ↦ (false, true) ] in
+      fm2_decode_lines (fm2_mk_header_state h2 true false false) (split_lines_spec (fm2_encode_region r ++ reg_tail))
+        ≡ fm2_decode_lines (fm2_mk_header_state h2 true sp' sd') (split_lines_spec reg_tail)) [
+      Region.Ntsc ↦ fm2-header-line-step (fm2_mk_header_state h2 true false false) (fm2_mk_header_state h2 true false false) [ 112, 97, 108, 70, 108, 97, 103 ] [ 48 ] reg_tail refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv))
+    | Region.Pal ↦ fm2-header-line-step (fm2_mk_header_state h2 true false false) (fm2_mk_header_state h2 true true false) [ 112, 97, 108, 70, 108, 97, 103 ] [ 49 ] reg_tail refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv))
+    | Region.Dendy ↦
+        fm2-header-line-step (fm2_mk_header_state h2 true false false) (fm2_mk_header_state h2 true false false) [ 112, 97, 108, 70, 108, 97, 103 ] [ 48 ] ([ 100, 101, 110, 100, 121, 32, 49, 10 ] ++ reg_tail) refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv))
+          ∙ fm2-header-line-step (fm2_mk_header_state h2 true false false) (fm2_mk_header_state h2 true false true) [ 100, 101, 110, 100, 121 ] [ 49 ] reg_tail refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv))
+    ] in
+  let h3 : Header = record { version = 3; emu_version = h.emu_version; guid = h2.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h2.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h2.ports; expansion = h2.expansion; fourscore = h2.fourscore; microphone = h2.microphone; fds = h2.fds; new_ppu = h2.new_ppu; comments = h2.comments; subtitles = h2.subtitles; savestate = h2.savestate; extras = h2.extras; } in
+  let s_fn : fm2_decode_lines (fm2_mk_header_state h2 true sp sd) (split_lines_spec (fm2_encode_opt_line [ 114, 111, 109, 70, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename ++ t_fn))
+           ≡ fm2_decode_lines (fm2_mk_header_state h3 true sp sd) (split_lines_spec t_fn) =
+    elim h.rom_filename as (λ o. h.rom_filename ≡ o → OptLineValid o →
+      fm2_decode_lines (fm2_mk_header_state h2 true sp sd) (split_lines_spec (fm2_encode_opt_line [ 114, 111, 109, 70, 105, 108, 101, 110, 97, 109, 101, 32 ] o ++ t_fn))
+        ≡ fm2_decode_lines (fm2_mk_header_state h3 true sp sd) (split_lines_spec t_fn)) [
+      None ↦ λ hfeq _. ap (λ rf. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = h.emu_version; guid = h2.guid; rom_filename = rf; rom_sha256 = None; rom_md5 = h2.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h2.ports; expansion = h2.expansion; fourscore = h2.fourscore; microphone = h2.microphone; fds = h2.fds; new_ppu = h2.new_ppu; comments = h2.comments; subtitles = h2.subtitles; savestate = h2.savestate; extras = h2.extras; }) true sp sd) (split_lines_spec t_fn)) (sym hfeq)
+    | Some v ↦ λ hfeq (_, vc).
+        fm2-header-opt-step (fm2_mk_header_state h2 true sp sd) (fm2_mk_header_state h3 true sp sd) [ 114, 111, 109, 70, 105, 108, 101, 110, 97, 109, 101 ] v t_fn refl refl vc refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hfeq))
+    ] refl hfn in
+  let h4 : Header = record { version = 3; emu_version = h.emu_version; guid = h3.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h3.ports; expansion = h3.expansion; fourscore = h3.fourscore; microphone = h3.microphone; fds = h3.fds; new_ppu = h3.new_ppu; comments = h3.comments; subtitles = h3.subtitles; savestate = h3.savestate; extras = h3.extras; } in
+  let s_md5 : fm2_decode_lines (fm2_mk_header_state h3 true sp sd) (split_lines_spec (fm2_encode_opt_line [ 114, 111, 109, 67, 104, 101, 99, 107, 115, 117, 109, 32, 98, 97, 115, 101, 54, 52, 58 ] (fm2_encode_opt_md5 h.rom_md5) ++ t_md5))
+            ≡ fm2_decode_lines (fm2_mk_header_state h4 true sp sd) (split_lines_spec t_md5) =
+    elim h.rom_md5 as (λ o. h.rom_md5 ≡ o → OptBytesValid 16 o →
+      fm2_decode_lines (fm2_mk_header_state h3 true sp sd) (split_lines_spec (fm2_encode_opt_line [ 114, 111, 109, 67, 104, 101, 99, 107, 115, 117, 109, 32, 98, 97, 115, 101, 54, 52, 58 ] (fm2_encode_opt_md5 o) ++ t_md5))
+        ≡ fm2_decode_lines (fm2_mk_header_state h4 true sp sd) (split_lines_spec t_md5)) [
+      None ↦ λ hmeq _. ap (λ md. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = h.emu_version; guid = h3.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = md; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h3.ports; expansion = h3.expansion; fourscore = h3.fourscore; microphone = h3.microphone; fds = h3.fds; new_ppu = h3.new_ppu; comments = h3.comments; subtitles = h3.subtitles; savestate = h3.savestate; extras = h3.extras; }) true sp sd) (split_lines_spec t_md5)) (sym hmeq)
+    | Some dig ↦ λ hmeq (hlen, hb).
+        let hb64_c : line_clean_b (encode_b64 dig) ≡ true =
+          elim dig as (λ bs. length bs ≡ 16 → bytes_below 256 bs → line_clean_b (encode_b64 bs) ≡ true) [
+            [] ↦ λ hl _. absurd (omega hl)
+          | x ∷ xs ↦ λ _ hbb. b64-field-clean (x ∷ xs) hbb
+          ] hlen hb in
+        let hchk : fm2_decode_checksum ([ 98, 97, 115, 101, 54, 52, 58 ] ++ encode_b64 dig) ≡ Some dig =
+          grind only (strip-prefix-append [ 98, 97, 115, 101, 54, 52, 58 ] (encode_b64 dig), decode-encode-b64 dig hb, hlen) in
+        let k_chk = [ 114, 111, 109, 67, 104, 101, 99, 107, 115, 117, 109 ] in
+        let v_chk = [ 98, 97, 115, 101, 54, 52, 58 ] ++ encode_b64 dig in
+        let hassoc_md5 : fm2_encode_opt_line [ 114, 111, 109, 67, 104, 101, 99, 107, 115, 117, 109, 32, 98, 97, 115, 101, 54, 52, 58 ] (fm2_encode_opt_md5 (Some dig)) ++ t_md5
+                       ≡ (k_chk ++ byte_space ∷ v_chk) ++ byte_lf ∷ t_md5 =
+          grind only (append_assoc) in
+        ap (λ bs. fm2_decode_lines (fm2_mk_header_state h3 true sp sd) (split_lines_spec bs)) hassoc_md5
+          ∙ fm2-header-line-step (fm2_mk_header_state h3 true sp sd) (fm2_mk_header_state h4 true sp sd)
+              k_chk v_chk t_md5
+              refl refl (line-clean-of-parts [ 98, 97, 115, 101, 54, 52, 58 ] (encode_b64 dig) refl hb64_c)
+              refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hchk, hmeq))
+    ] refl hmd5 in
+  let h5 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h4.ports; expansion = h4.expansion; fourscore = h4.fourscore; microphone = h4.microphone; fds = h4.fds; new_ppu = h4.new_ppu; comments = h4.comments; subtitles = h4.subtitles; savestate = h4.savestate; extras = h4.extras; } in
+  let s_guid : fm2_decode_lines (fm2_mk_header_state h4 true sp sd) (split_lines_spec (fm2_encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid ++ t_guid))
+             ≡ fm2_decode_lines (fm2_mk_header_state h5 true sp sd) (split_lines_spec t_guid) =
+    elim h.guid as (λ o. h.guid ≡ o → OptNonEmptyLineValid o →
+      fm2_decode_lines (fm2_mk_header_state h4 true sp sd) (split_lines_spec (fm2_encode_opt_line [ 103, 117, 105, 100, 32 ] o ++ t_guid))
+        ≡ fm2_decode_lines (fm2_mk_header_state h5 true sp sd) (split_lines_spec t_guid)) [
+      None ↦ λ hgeq _. ap (λ g. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = h.emu_version; guid = g; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h4.ports; expansion = h4.expansion; fourscore = h4.fourscore; microphone = h4.microphone; fds = h4.fds; new_ppu = h4.new_ppu; comments = h4.comments; subtitles = h4.subtitles; savestate = h4.savestate; extras = h4.extras; }) true sp sd) (split_lines_spec t_guid)) (sym hgeq)
+    | Some g ↦ λ hgeq ((_, gc), gnn).
+        fm2-header-opt-step (fm2_mk_header_state h4 true sp sd) (fm2_mk_header_state h5 true sp sd) [ 103, 117, 105, 100 ] g t_guid refl refl gc refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, len_ne0 g gnn, hgeq))
+    ] refl hguid in
+  let h6 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h5.ports; expansion = h5.expansion; fourscore = h.fourscore; microphone = h5.microphone; fds = h5.fds; new_ppu = h5.new_ppu; comments = h5.comments; subtitles = h5.subtitles; savestate = h5.savestate; extras = h5.extras; } in
+  let s_fs : fm2_decode_lines (fm2_mk_header_state h5 true sp sd) (split_lines_spec ([ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, cond h.fourscore 49 48, 10 ] ++ fs_tail))
+           ≡ fm2_decode_lines (fm2_mk_header_state h6 true sp sd) (split_lines_spec fs_tail) =
+    elim h.fourscore as (λ fs. h.fourscore ≡ fs →
+      fm2_decode_lines (fm2_mk_header_state h5 true sp sd) (split_lines_spec ([ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, cond fs 49 48, 10 ] ++ fs_tail))
+        ≡ fm2_decode_lines (fm2_mk_header_state h6 true sp sd) (split_lines_spec fs_tail)) [
+      true ↦ λ hfeq. fm2-header-line-step (fm2_mk_header_state h5 true sp sd) (fm2_mk_header_state h6 true sp sd) [ 102, 111, 117, 114, 115, 99, 111, 114, 101 ] [ 49 ] fs_tail refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hfeq))
+    | false ↦ λ hfeq. fm2-header-line-step (fm2_mk_header_state h5 true sp sd) (fm2_mk_header_state h6 true sp sd) [ 102, 111, 117, 114, 115, 99, 111, 114, 101 ] [ 48 ] fs_tail refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hfeq))
+    ] refl in
+  let h7 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h6.ports; expansion = h6.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h6.fds; new_ppu = h6.new_ppu; comments = h6.comments; subtitles = h6.subtitles; savestate = h6.savestate; extras = h6.extras; } in
+  let s_mic : fm2_decode_lines (fm2_mk_header_state h6 true sp sd) (split_lines_spec (cond h.microphone [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] [] ++ mic_tail))
+            ≡ fm2_decode_lines (fm2_mk_header_state h7 true sp sd) (split_lines_spec mic_tail) =
+    elim h.microphone as (λ mc. h.microphone ≡ mc →
+      fm2_decode_lines (fm2_mk_header_state h6 true sp sd) (split_lines_spec (cond mc [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] [] ++ mic_tail))
+        ≡ fm2_decode_lines (fm2_mk_header_state h7 true sp sd) (split_lines_spec mic_tail)) [
+      true ↦ λ hmeq. fm2-header-line-step (fm2_mk_header_state h6 true sp sd) (fm2_mk_header_state h7 true sp sd) [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101 ] [ 49 ] mic_tail refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hmeq))
+    | false ↦ λ hmeq. ap (λ m. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h6.ports; expansion = h6.expansion; fourscore = h.fourscore; microphone = m; fds = h6.fds; new_ppu = h6.new_ppu; comments = h6.comments; subtitles = h6.subtitles; savestate = h6.savestate; extras = h6.extras; }) true sp sd) (split_lines_spec mic_tail)) (sym hmeq)
+    ] refl in
+  let h8 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = cond h.fourscore [ PortDevice.Gamepad, PortDevice.None ] h.ports; expansion = h7.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h7.fds; new_ppu = h7.new_ppu; comments = h7.comments; subtitles = h7.subtitles; savestate = h7.savestate; extras = h7.extras; } in
+  let s_ports : fm2_decode_lines (fm2_mk_header_state h7 true sp sd) (split_lines_spec (cond h.fourscore [] ([ 112, 111, 114, 116, 48, 32 ] ++ encode_decimal (port_to_fm2_id p0_v) ++ [ 10 ] ++ [ 112, 111, 114, 116, 49, 32 ] ++ encode_decimal (port_to_fm2_id p1_v) ++ [ 10 ]) ++ ports_tail))
+              ≡ fm2_decode_lines (fm2_mk_header_state h8 true sp sd) (split_lines_spec ports_tail) =
+    elim h.fourscore as (λ fs. h.fourscore ≡ fs →
+      fm2_decode_lines (fm2_mk_header_state h7 true sp sd) (split_lines_spec (cond fs [] ([ 112, 111, 114, 116, 48, 32 ] ++ encode_decimal (port_to_fm2_id p0_v) ++ [ 10 ] ++ [ 112, 111, 114, 116, 49, 32 ] ++ encode_decimal (port_to_fm2_id p1_v) ++ [ 10 ]) ++ ports_tail))
+        ≡ fm2_decode_lines (fm2_mk_header_state h8 true sp sd) (split_lines_spec ports_tail)) [
+      true ↦ λ hfeq. ap (λ p. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = p; expansion = h7.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h7.fds; new_ppu = h7.new_ppu; comments = h7.comments; subtitles = h7.subtitles; savestate = h7.savestate; extras = h7.extras; }) true sp sd) (split_lines_spec ports_tail)) (sym (ap (λ f. cond f [ PortDevice.Gamepad, PortDevice.None ] h.ports) hfeq))
+    | false ↦ λ hfeq.
+        let hport_lt : (d : PortDevice) → Fm2PortDeviceValid d → port_to_fm2_id d < 2 ^ 32 =
+          λ d hd. elim d as (λ x. Fm2PortDeviceValid x → port_to_fm2_id x < 2 ^ 32) [
+            PortDevice.None ↦ λ _. omega | PortDevice.Gamepad ↦ λ _. omega | PortDevice.Zapper ↦ λ _. omega
+          | PortDevice.PowerPad ↦ λ _. omega | PortDevice.Arkanoid ↦ λ _. omega | PortDevice.Other _ ↦ λ (_, hl). hl
+          ] hd in
+        let k_p0 = [ 112, 111, 114, 116, 48 ] in
+        let k_p1 = [ 112, 111, 114, 116, 49 ] in
+        let v_p0 = encode_decimal (port_to_fm2_id p0_v) in
+        let v_p1 = encode_decimal (port_to_fm2_id p1_v) in
+        let p1_line = [ 112, 111, 114, 116, 49, 32 ] ++ v_p1 ++ [ 10 ] in
+        let h8a : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = [ p0_v, PortDevice.None ]; expansion = h7.expansion; fourscore = false; microphone = h.microphone; fds = h7.fds; new_ppu = h7.new_ppu; comments = h7.comments; subtitles = h7.subtitles; savestate = h7.savestate; extras = h7.extras; } in
+        let st_p0 = fm2-header-line-step (fm2_mk_header_state h7 true sp sd) (fm2_mk_header_state h8a true sp sd)
+          k_p0 v_p0 (p1_line ++ ports_tail) refl refl (encode-decimal-line-clean (port_to_fm2_id p0_v)) refl (λ e. absurd (grind only (e))) refl refl
+          (λ hkv. grind only (hkv, hfeq, decode-u32-encode (port_to_fm2_id p0_v) (omega (hport_lt p0_v hp0)), fm2-port-roundtrip p0_v hp0)) in
+        let h8b : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = [ p0_v, p1_v ]; expansion = h7.expansion; fourscore = false; microphone = h.microphone; fds = h7.fds; new_ppu = h7.new_ppu; comments = h7.comments; subtitles = h7.subtitles; savestate = h7.savestate; extras = h7.extras; } in
+        let st_p1 = fm2-header-line-step (fm2_mk_header_state h8a true sp sd) (fm2_mk_header_state h8b true sp sd)
+          k_p1 v_p1 ports_tail refl refl (encode-decimal-line-clean (port_to_fm2_id p1_v)) refl (λ e. absurd (grind only (e))) refl refl
+          (λ hkv. grind only (hkv, hfeq, decode-u32-encode (port_to_fm2_id p1_v) (omega (hport_lt p1_v hp1)), fm2-port-roundtrip p1_v hp1)) in
+        let hassoc_p0 : ([ 112, 111, 114, 116, 48, 32 ] ++ v_p0 ++ [ 10 ] ++ [ 112, 111, 114, 116, 49, 32 ] ++ v_p1 ++ [ 10 ]) ++ ports_tail
+                      ≡ (k_p0 ++ byte_space ∷ v_p0) ++ byte_lf ∷ (p1_line ++ ports_tail) =
+          grind only (append_assoc) in
+        let hassoc_p1 : p1_line ++ ports_tail ≡ (k_p1 ++ byte_space ∷ v_p1) ++ byte_lf ∷ ports_tail =
+          grind only (append_assoc) in
+        ap (λ bs. fm2_decode_lines (fm2_mk_header_state h7 true sp sd) (split_lines_spec bs)) hassoc_p0
+          ∙ st_p0
+          ∙ ap (λ bs. fm2_decode_lines (fm2_mk_header_state h8a true sp sd) (split_lines_spec bs)) hassoc_p1
+          ∙ st_p1 ∙ grind only (hfeq, set2_eq h.ports PortDevice.None hplen)
+    ] refl in
+  let hexp_lt : exp_to_fm2_id h.expansion < 2 ^ 32 =
+    elim h.expansion as (λ x. Fm2ExpansionDeviceValid x → exp_to_fm2_id x < 2 ^ 32) [
+      ExpansionDevice.None ↦ λ _. omega | ExpansionDevice.Other _ ↦ λ (_, hl). hl
+    ] hexp in
+  let h9 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h8.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h8.fds; new_ppu = h8.new_ppu; comments = h8.comments; subtitles = h8.subtitles; savestate = h8.savestate; extras = h8.extras; } in
+  let s_p2 =
+    fm2-header-opt-step (fm2_mk_header_state h8 true sp sd) (fm2_mk_header_state h9 true sp sd)
+      [ 112, 111, 114, 116, 50 ] (encode_decimal (exp_to_fm2_id h.expansion)) (cond h.fds [ 70, 68, 83, 32, 49, 10 ] [] ++ fds_tail) refl refl (encode-decimal-line-clean (exp_to_fm2_id h.expansion)) refl (λ e. absurd (grind only (e))) refl refl
+      (λ hkv. grind only (hkv, decode-u32-encode (exp_to_fm2_id h.expansion) (omega hexp_lt), fm2-exp-roundtrip h.expansion hexp)) in
+  let h10 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h9.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h.fds; new_ppu = h9.new_ppu; comments = h9.comments; subtitles = h9.subtitles; savestate = h9.savestate; extras = h9.extras; } in
+  let s_fds : fm2_decode_lines (fm2_mk_header_state h9 true sp sd) (split_lines_spec (cond h.fds [ 70, 68, 83, 32, 49, 10 ] [] ++ fds_tail))
+            ≡ fm2_decode_lines (fm2_mk_header_state h10 true sp sd) (split_lines_spec fds_tail) =
+    elim h.fds as (λ fd. h.fds ≡ fd →
+      fm2_decode_lines (fm2_mk_header_state h9 true sp sd) (split_lines_spec (cond fd [ 70, 68, 83, 32, 49, 10 ] [] ++ fds_tail))
+        ≡ fm2_decode_lines (fm2_mk_header_state h10 true sp sd) (split_lines_spec fds_tail)) [
+      true ↦ λ hfeq. fm2-header-line-step (fm2_mk_header_state h9 true sp sd) (fm2_mk_header_state h10 true sp sd) [ 70, 68, 83 ] [ 49 ] fds_tail refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hfeq))
+    | false ↦ λ hfeq. ap (λ fd. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h9.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = fd; new_ppu = h9.new_ppu; comments = h9.comments; subtitles = h9.subtitles; savestate = h9.savestate; extras = h9.extras; }) true sp sd) (split_lines_spec fds_tail)) (sym hfeq)
+    ] refl in
+  let h11 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h10.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h10.comments; subtitles = h10.subtitles; savestate = h10.savestate; extras = h10.extras; } in
+  let s_nppu : fm2_decode_lines (fm2_mk_header_state h10 true sp sd) (split_lines_spec (cond h.new_ppu [ 78, 101, 119, 80, 80, 85, 32, 49, 10 ] [] ++ nppu_tail))
+             ≡ fm2_decode_lines (fm2_mk_header_state h11 true sp sd) (split_lines_spec nppu_tail) =
+    elim h.new_ppu as (λ np. h.new_ppu ≡ np →
+      fm2_decode_lines (fm2_mk_header_state h10 true sp sd) (split_lines_spec (cond np [ 78, 101, 119, 80, 80, 85, 32, 49, 10 ] [] ++ nppu_tail))
+        ≡ fm2_decode_lines (fm2_mk_header_state h11 true sp sd) (split_lines_spec nppu_tail)) [
+      true ↦ λ hneq. fm2-header-line-step (fm2_mk_header_state h10 true sp sd) (fm2_mk_header_state h11 true sp sd) [ 78, 101, 119, 80, 80, 85 ] [ 49 ] nppu_tail refl refl refl refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hneq))
+    | false ↦ λ hneq. ap (λ np. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h10.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h.fds; new_ppu = np; comments = h10.comments; subtitles = h10.subtitles; savestate = h10.savestate; extras = h10.extras; }) true sp sd) (split_lines_spec nppu_tail)) (sym hneq)
+    ] refl in
+  let h12 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h11.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h11.comments; subtitles = h11.subtitles; savestate = h.savestate; extras = h11.extras; } in
+  let s_ss : fm2_decode_lines (fm2_mk_header_state h11 true sp sd) (split_lines_spec (fm2_encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate ++ t_ss))
+           ≡ fm2_decode_lines (fm2_mk_header_state h12 true sp sd) (split_lines_spec t_ss) =
+    elim h.savestate as (λ o. h.savestate ≡ o → OptLineValid o →
+      fm2_decode_lines (fm2_mk_header_state h11 true sp sd) (split_lines_spec (fm2_encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] o ++ t_ss))
+        ≡ fm2_decode_lines (fm2_mk_header_state h12 true sp sd) (split_lines_spec t_ss)) [
+      None ↦ λ hsseq _. ap (λ sv. fm2_decode_lines (fm2_mk_header_state (record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h11.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h11.comments; subtitles = h11.subtitles; savestate = sv; extras = h11.extras; }) true sp sd) (split_lines_spec t_ss)) (sym hsseq)
+    | Some v ↦ λ hsseq (_, vc).
+        fm2-header-opt-step (fm2_mk_header_state h11 true sp sd) (fm2_mk_header_state h12 true sp sd) [ 115, 97, 118, 101, 115, 116, 97, 116, 101 ] v t_ss refl refl vc refl (λ e. absurd (grind only (e))) refl refl (λ hkv. grind only (hkv, hsseq))
+    ] refl hsv in
+  let s_exs = fm2-decode-encode-extras h12 sp sd h.extras t_exs hexs in
+  let h13 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h12.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h12.comments; subtitles = h12.subtitles; savestate = h.savestate; extras = h.extras; } in
+  let s_cs = fm2-decode-encode-comments h13 sp sd h.comments t_cs hcs in
+  let h14 : Header = record { version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename; rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count; power_on = default_power_on; ports = h13.ports; expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments; subtitles = h13.subtitles; savestate = h.savestate; extras = h.extras; } in
+  let s_sub = fm2-decode-encode-subtitles h14 sp sd h.subtitles tail hss in
+  let peel_l : (p x acc : List ℕ) → (p ++ x) ++ acc ≡ p ++ (x ++ acc) =
+    λ p x acc. append_assoc p x acc in
+  let peel_line_l : (p k v acc : List ℕ) → (((p ++ k) ++ v) ++ [ 10 ]) ++ acc ≡ p ++ (((k ++ v) ++ [ 10 ]) ++ acc) =
+    λ p k v acc. grind only (append_assoc) in
+  let l_ver = [ 118, 101, 114, 115, 105, 111, 110, 32 ] ++ encode_decimal 3 ++ [ 10 ] in
+  let l_emu = fm2_encode_opt_line [ 101, 109, 117, 86, 101, 114, 115, 105, 111, 110, 32 ] (fm2_encode_opt_u32 h.emu_version) in
+  let l_rc = [ 114, 101, 114, 101, 99, 111, 114, 100, 67, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ] in
+  let l_reg = fm2_encode_region h.region in
+  let l_fn = fm2_encode_opt_line [ 114, 111, 109, 70, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename in
+  let l_md5 = fm2_encode_opt_line [ 114, 111, 109, 67, 104, 101, 99, 107, 115, 117, 109, 32, 98, 97, 115, 101, 54, 52, 58 ] (fm2_encode_opt_md5 h.rom_md5) in
+  let l_guid = fm2_encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid in
+  let l_fs = [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, cond h.fourscore 49 48, 10 ] in
+  let l_mic = cond h.microphone [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] [] in
+  let l_p01 = cond h.fourscore [] ([ 112, 111, 114, 116, 48, 32 ] ++ encode_decimal (port_to_fm2_id p0_v) ++ [ 10 ] ++ [ 112, 111, 114, 116, 49, 32 ] ++ encode_decimal (port_to_fm2_id p1_v) ++ [ 10 ]) in
+  let l_p2 = [ 112, 111, 114, 116, 50, 32 ] ++ encode_decimal (exp_to_fm2_id h.expansion) ++ [ 10 ] in
+  let l_fds = cond h.fds [ 70, 68, 83, 32, 49, 10 ] [] in
+  let l_nppu = cond h.new_ppu [ 78, 101, 119, 80, 80, 85, 32, 49, 10 ] [] in
+  let l_ss = fm2_encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate in
+  let l_exs = fm2_encode_extras h.extras in
+  let l_cs = fm2_encode_comments h.comments in
+  let l_sub = fm2_encode_subtitles h.subtitles in
+  let p1 = l_ver ++ l_emu in
+  let p2 = p1 ++ [ 114, 101, 114, 101, 99, 111, 114, 100, 67, 111, 117, 110, 116, 32 ] ++ encode_decimal h.rerecord_count ++ [ 10 ] in
+  let p3 = p2 ++ l_reg ++ l_fn ++ l_md5 ++ l_guid ++ l_fs ++ l_mic ++ l_p01 in
+  let p4 = p3 ++ [ 112, 111, 114, 116, 50, 32 ] ++ encode_decimal (exp_to_fm2_id h.expansion) ++ [ 10 ] in
+  let r0 : fm2_encode_header h ++ tail
+         ≡ fm2_encode_header (record {
+             version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+             rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+             power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+             microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+             subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+           }) ++ tail =
+    ap (λ v. fm2_encode_header (record {
+        version = v; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+        rom_sha256 = h.rom_sha256; rom_md5 = h.rom_md5; region = h.region; rerecord_count = h.rerecord_count;
+        power_on = h.power_on; ports = h.ports; expansion = h.expansion; fourscore = h.fourscore;
+        microphone = h.microphone; fds = h.fds; new_ppu = h.new_ppu; comments = h.comments;
+        subtitles = h.subtitles; savestate = h.savestate; extras = h.extras;
+      }) ++ tail) hver in
+  let hassoc_fm2_hdr : fm2_encode_header h ++ tail
+                     ≡ ([ 118, 101, 114, 115, 105, 111, 110 ] ++ byte_space ∷ [ 51 ]) ++ byte_lf ∷ t_ver =
+    r0
+      ∙ peel_l (p4 ++ l_fds ++ l_nppu ++ l_ss ++ l_exs ++ l_cs) l_sub tail
+      ∙ peel_l (p4 ++ l_fds ++ l_nppu ++ l_ss ++ l_exs) l_cs t_cs
+      ∙ peel_l (p4 ++ l_fds ++ l_nppu ++ l_ss) l_exs t_exs
+      ∙ peel_l (p4 ++ l_fds ++ l_nppu) l_ss t_ss
+      ∙ peel_l (p4 ++ l_fds) l_nppu nppu_tail
+      ∙ peel_l p4 l_fds fds_tail
+      ∙ peel_line_l p3 [ 112, 111, 114, 116, 50, 32 ] (encode_decimal (exp_to_fm2_id h.expansion)) (l_fds ++ fds_tail)
+      ∙ ap (p3 ++◌) (sym (peel_l l_p2 l_fds fds_tail))
+      ∙ peel_l (p2 ++ l_reg ++ l_fn ++ l_md5 ++ l_guid ++ l_fs ++ l_mic) l_p01 ports_tail
+      ∙ peel_l (p2 ++ l_reg ++ l_fn ++ l_md5 ++ l_guid ++ l_fs) l_mic mic_tail
+      ∙ peel_l (p2 ++ l_reg ++ l_fn ++ l_md5 ++ l_guid) l_fs fs_tail
+      ∙ peel_l (p2 ++ l_reg ++ l_fn ++ l_md5) l_guid t_guid
+      ∙ peel_l (p2 ++ l_reg ++ l_fn) l_md5 t_md5
+      ∙ peel_l (p2 ++ l_reg) l_fn t_fn
+      ∙ peel_l p2 l_reg reg_tail
+      ∙ peel_line_l p1 [ 114, 101, 114, 101, 99, 111, 114, 100, 67, 111, 117, 110, 116, 32 ] (encode_decimal h.rerecord_count) t_rc
+      ∙ peel_l l_ver l_emu t_emu in
+  let hassoc_p2 : ports_tail ≡ ([ 112, 111, 114, 116, 50, 32 ] ++ encode_decimal (exp_to_fm2_id h.expansion) ++ [ 10 ]) ++ (l_fds ++ fds_tail) =
+    grind only (append_assoc) in
+  let h_fm2_final : record {
+        version = 3; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+        rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count;
+        power_on = default_power_on;
+        ports = cond h.fourscore [ PortDevice.Gamepad, PortDevice.None ] h.ports;
+        expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone;
+        fds = h.fds; new_ppu = h.new_ppu; comments = h.comments; subtitles = default_header.subtitles ++ h.subtitles;
+        savestate = h.savestate; extras = h.extras;
+      } ≡ record {
+        version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+        rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count;
+        power_on = default_power_on;
+        ports = cond h.fourscore [ PortDevice.Gamepad, PortDevice.None ] h.ports;
+        expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone;
+        fds = h.fds; new_ppu = h.new_ppu; comments = h.comments; subtitles = h.subtitles;
+        savestate = h.savestate; extras = h.extras;
+      } =
+    grind only (hver) in
+  ap (λ bs. fm2_decode_lines init_fm2_state (split_lines_spec bs)) hassoc_fm2_hdr
+    ∙ s_ver ∙ s_emu ∙ s_rc ∙ s_reg ∙ s_fn ∙ s_md5 ∙ s_guid ∙ s_fs ∙ s_mic ∙ s_ports
+    ∙ ap (λ bs. fm2_decode_lines (fm2_mk_header_state h8 true sp sd) (split_lines_spec bs)) hassoc_p2 ∙ s_p2
+    ∙ s_fds ∙ s_nppu ∙ s_ss ∙ s_exs ∙ s_cs ∙ s_sub
+    ∙ ap (λ hdr. fm2_decode_lines (fm2_mk_header_state hdr true sp sd) (split_lines_spec tail)) h_fm2_final
+
+-- ---- FM2 lead frame ----
+
+fm2-lead-line-step :
+  (st st2 : Fm2State) (line tail : List ℕ) →
+  line_clean_b line ≡ true →
+  eqb (length line) 0 ≡ false →
+  bytes_eq_b [ byte_pipe ] (elim (strip_prefix_bytes [ byte_pipe ] line) [ Some _ ↦ [ byte_pipe ] | None ↦ [] ]) ≡ true →
+  st.saw_version ≡ true →
+  fm2_decode_frame_line st line ≡ Some st2 →
+  fm2_decode_lines st (split_lines_spec (line ++ byte_lf ∷ tail)) ≡ fm2_decode_lines st2 (split_lines_spec tail)
+fm2-lead-line-step st st2 line tail hlc hne hpipe hsv hdec =
+  ap (fm2_decode_lines st) (split-lines-of-line line tail hlc)
+    ∙ grind only (line-clean-no-cr line hlc, hne, hpipe, hsv, hdec)
+
+fm2-decode-lead-frame :
+  (m : Movie) (h_proj : Header) (sp sd : Bool) (tail : List ℕ) →
+  h_proj.fourscore ≡ m.header.fourscore →
+  h_proj.ports ≡ cond m.header.fourscore [ PortDevice.Gamepad, PortDevice.None ] m.header.ports →
+  h_proj.expansion ≡ m.header.expansion →
+  fm2_decode_lines (fm2_mk_header_state h_proj true sp sd) (split_lines_spec (fm2_encode_lead_frame m ++ tail))
+    ≡ fm2_decode_lines (record {
+        movie = record { header = h_proj; frames = []; events = []; raw_ports = []; };
+        saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+      }) (split_lines_spec tail)
+fm2-decode-lead-frame m h_proj sp sd tail hfs hpts hexp =
+  elim m.header.fourscore as (λ fs. h_proj.fourscore ≡ fs →
+    h_proj.ports ≡ cond fs [ PortDevice.Gamepad, PortDevice.None ] m.header.ports →
+    fm2_decode_lines (fm2_mk_header_state h_proj true sp sd)
+      (split_lines_spec (cond fs
+        (let (l0, l1, l2) : ℕ × ℕ × ℕ = elim (raw_ports_for_spec m.raw_ports 0) [ Some raw ↦ (length raw.port0, length raw.port1, length raw.port2) | None ↦ (16, 8, 4) ] in
+         [ byte_pipe, 48, byte_pipe ] ++ repeat_byte l0 byte_dot ++ [ byte_pipe ] ++ repeat_byte l1 byte_dot ++ [ byte_pipe ] ++ repeat_byte l2 byte_dot ++ [ byte_pipe, byte_lf ])
+        ([ byte_pipe, 48, byte_pipe ] ++ fm2_encode_port (get_or m.header.ports 0 PortDevice.None) 0 false ++ [ byte_pipe ] ++ fm2_encode_port (get_or m.header.ports 1 PortDevice.None) 0 false ++ [ byte_pipe, byte_pipe, byte_lf ]) ++ tail))
+      ≡ fm2_decode_lines (record {
+          movie = record { header = h_proj; frames = []; events = []; raw_ports = []; };
+          saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+        }) (split_lines_spec tail)) [
+    true ↦ λ hfs' _.
+      let (l0, l1, l2) : ℕ × ℕ × ℕ = elim (raw_ports_for_spec m.raw_ports 0) [
+        Some raw ↦ (length raw.port0, length raw.port1, length raw.port2)
+      | None ↦ (16, 8, 4)
+      ] in
+      let (u0, lc0, hp0, hb0) = repeat-dot-clean l0 in
+      let (u1, lc1, hp1, hb1) = repeat-dot-clean l1 in
+      let (u2, lc2, hp2, hb2) = repeat-dot-clean l2 in
+      let d0 = repeat_byte l0 byte_dot in
+      let d1 = repeat_byte l1 byte_dot in
+      let d2 = repeat_byte l2 byte_dot in
+      let line = byte_pipe ∷ [ 48 ] ++ byte_pipe ∷ d0 ++ byte_pipe ∷ d1 ++ byte_pipe ∷ d2 ++ [ byte_pipe ] in
+      let hlc : line_clean_b line ≡ true =
+        line-clean-of-parts [ byte_pipe, 48, byte_pipe ] (d0 ++ byte_pipe ∷ d1 ++ byte_pipe ∷ d2 ++ [ byte_pipe ]) refl
+          (line-clean-of-parts (d0 ++ byte_pipe ∷ d1 ++ byte_pipe ∷ d2) [ byte_pipe ]
+            (line-clean-of-parts (d0 ++ byte_pipe ∷ d1) (byte_pipe ∷ d2)
+              (line-clean-of-parts d0 (byte_pipe ∷ d1) lc0 (line-clean-of-parts [ byte_pipe ] d1 refl lc1))
+              (line-clean-of-parts [ byte_pipe ] d2 refl lc2))
+            refl) in
+      let hsp_l = split-lines-of-line line tail hlc in
+      let hpipes = fm2-split-pipes-of-parts [ 48 ] d0 d1 d2 refl hp0 hp1 hp2 in
+      let hdec : fm2_decode_frame_line (fm2_mk_header_state h_proj true sp sd) line
+               ≡ Some (record { movie = record { header = h_proj; frames = []; events = []; raw_ports = []; }; saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true; }) =
+        grind only (hpipes, hfs', hb0, hb1, hb2) in
+      let hassoc : ([ byte_pipe, 48, byte_pipe ] ++ d0 ++ [ byte_pipe ] ++ d1 ++ [ byte_pipe ] ++ d2 ++ [ byte_pipe, byte_lf ]) ++ tail
+                 ≡ line ++ byte_lf ∷ tail =
+        grind only (append_assoc) in
+      let hne_l : eqb (length line) 0 ≡ false = grind in
+      ap (λ bs. fm2_decode_lines (fm2_mk_header_state h_proj true sp sd) (split_lines_spec bs)) hassoc
+        ∙ fm2-lead-line-step (fm2_mk_header_state h_proj true sp sd)
+            (record { movie = record { header = h_proj; frames = []; events = []; raw_ports = []; }; saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true; })
+            line tail hlc hne_l refl refl hdec
+  | false ↦ λ hfs' hpts'.
+      let p0_v = get_or m.header.ports 0 PortDevice.None in
+      let p1_v = get_or m.header.ports 1 PortDevice.None in
+      let (_, lc0, hp0) = fm2-encode-port-clean p0_v 0 false in
+      let (_, lc1, hp1) = fm2-encode-port-clean p1_v 0 false in
+      let s0 = fm2_encode_port p0_v 0 false in
+      let s1 = fm2_encode_port p1_v 0 false in
+      let line = byte_pipe ∷ [ 48 ] ++ byte_pipe ∷ s0 ++ byte_pipe ∷ s1 ++ byte_pipe ∷ ([] ++ [ byte_pipe ]) in
+      let hlc : line_clean_b line ≡ true =
+        line-clean-of-parts [ byte_pipe, 48, byte_pipe ] (s0 ++ byte_pipe ∷ s1 ++ byte_pipe ∷ ([] ++ [ byte_pipe ])) refl
+          (line-clean-of-parts (s0 ++ byte_pipe ∷ s1) (byte_pipe ∷ [ byte_pipe ])
+            (line-clean-of-parts s0 (byte_pipe ∷ s1) lc0 (line-clean-of-parts [ byte_pipe ] s1 refl lc1))
+            refl) in
+      let hsp_l = split-lines-of-line line tail hlc in
+      let hpipes = fm2-split-pipes-of-parts [ 48 ] s0 s1 [] refl hp0 hp1 refl in
+      let hd0 : elim (fm2_decode_port p0_v s0) [ None ↦ false | Some _ ↦ true ] ≡ true =
+        elim p0_v as (λ d. elim (fm2_decode_port d (fm2_encode_port d 0 false)) [ None ↦ false | Some _ ↦ true ] ≡ true) [ PortDevice.None ↦ refl | PortDevice.Gamepad ↦ refl | PortDevice.Zapper ↦ refl | PortDevice.PowerPad ↦ refl | PortDevice.Arkanoid ↦ refl | PortDevice.Other _ ↦ refl ] in
+      let hd1 : elim (fm2_decode_port p1_v s1) [ None ↦ false | Some _ ↦ true ] ≡ true =
+        elim p1_v as (λ d. elim (fm2_decode_port d (fm2_encode_port d 0 false)) [ None ↦ false | Some _ ↦ true ] ≡ true) [ PortDevice.None ↦ refl | PortDevice.Gamepad ↦ refl | PortDevice.Zapper ↦ refl | PortDevice.PowerPad ↦ refl | PortDevice.Arkanoid ↦ refl | PortDevice.Other _ ↦ refl ] in
+      grind only (append_assoc, hsp_l, hpipes, hfs', hpts', hexp, hd0, hd1)
+  ] hfs hpts
+
+-- ---- FM2 frames round-trip ----
+
+fm2_raw_parsed_ok_aux :
+  (d0 d1 : PortDevice) (ex : ExpansionDevice) (p0 p1 p2 : List ℕ) →
+  (Fm2PortIsRaw d0 || Fm2PortIsRaw d1 || elim ex [ ExpansionDevice.None ↦ false | ExpansionDevice.Other _ ↦ true ]) ≡ true →
+  Fm2RawPortFieldOk d0 p0 →
+  Fm2RawPortFieldOk d1 p1 →
+  Fm2RawExpFieldOk ex p2 →
+  ◌≡◌ {A = Option (ℕ × ℕ × Bool)}
+    (elim (fm2_decode_port d0 p0) [ None ↦ None | Some o0 ↦
+     elim (fm2_decode_port d1 p1) [ None ↦ None | Some o1 ↦
+       let v0 : ℕ = elim o0 [ Some v ↦ v | None ↦ 0 ] in
+       let v1 : ℕ = elim o1 [ Some v ↦ v | None ↦ 0 ] in
+       let r0 : Bool = elim o0 [ Some _ ↦ false | None ↦ true ] in
+       let r1 : Bool = elim o1 [ Some _ ↦ false | None ↦ true ] in
+       elim ex [
+         ExpansionDevice.None ↦ cond (eqb (length p2) 0) (Some (v0, v1, r0 || r1)) None
+       | ExpansionDevice.Other _ ↦ Some (v0, v1, true)
+       ]
+     ] ])
+    (Some (0, 0, true))
+fm2_raw_parsed_ok_aux d0 d1 ex p0 p1 p2 hneed f0 f1 fe =
+  let d0_ok : elim (fm2_decode_port d0 p0) [ None ↦ ⊥ | Some o0 ↦ (elim o0 [ Some v ↦ v | None ↦ 0 ] ≡ 0) × (elim o0 [ Some _ ↦ false | None ↦ true ] ≡ Fm2PortIsRaw d0) ] =
+    elim d0 as (λ d. Fm2RawPortFieldOk d p0 → elim (fm2_decode_port d p0) [ None ↦ ⊥ | Some o0 ↦ (elim o0 [ Some v ↦ v | None ↦ 0 ] ≡ 0) × (elim o0 [ Some _ ↦ false | None ↦ true ] ≡ Fm2PortIsRaw d) ]) [
+      PortDevice.None ↦ λ e. grind only (e)
+    | PortDevice.Gamepad ↦ λ e. grind only (e)
+    | PortDevice.Zapper ↦ λ _. (refl, refl)
+    | PortDevice.PowerPad ↦ λ _. (refl, refl)
+    | PortDevice.Arkanoid ↦ λ _. (refl, refl)
+    | PortDevice.Other _ ↦ λ _. (refl, refl)
+    ] f0 in
+  let d1_ok : elim (fm2_decode_port d1 p1) [ None ↦ ⊥ | Some o1 ↦ (elim o1 [ Some v ↦ v | None ↦ 0 ] ≡ 0) × (elim o1 [ Some _ ↦ false | None ↦ true ] ≡ Fm2PortIsRaw d1) ] =
+    elim d1 as (λ d. Fm2RawPortFieldOk d p1 → elim (fm2_decode_port d p1) [ None ↦ ⊥ | Some o1 ↦ (elim o1 [ Some v ↦ v | None ↦ 0 ] ≡ 0) × (elim o1 [ Some _ ↦ false | None ↦ true ] ≡ Fm2PortIsRaw d) ]) [
+      PortDevice.None ↦ λ e. grind only (e)
+    | PortDevice.Gamepad ↦ λ e. grind only (e)
+    | PortDevice.Zapper ↦ λ _. (refl, refl)
+    | PortDevice.PowerPad ↦ λ _. (refl, refl)
+    | PortDevice.Arkanoid ↦ λ _. (refl, refl)
+    | PortDevice.Other _ ↦ λ _. (refl, refl)
+    ] f1 in
+  elim (fm2_decode_port d0 p0) as (λ x0. elim x0 [ None ↦ ⊥ | Some o0 ↦ (elim o0 [ Some v ↦ v | None ↦ 0 ] ≡ 0) × (elim o0 [ Some _ ↦ false | None ↦ true ] ≡ Fm2PortIsRaw d0) ] →
+    ◌≡◌ {A = Option (ℕ × ℕ × Bool)}
+      (elim x0 [ None ↦ None | Some o0 ↦
+       elim (fm2_decode_port d1 p1) [ None ↦ None | Some o1 ↦
+         elim ex [
+           ExpansionDevice.None ↦ cond (eqb (length p2) 0) (Some (elim o0 [ Some v ↦ v | None ↦ 0 ], elim o1 [ Some v ↦ v | None ↦ 0 ], elim o0 [ Some _ ↦ false | None ↦ true ] || elim o1 [ Some _ ↦ false | None ↦ true ])) None
+         | ExpansionDevice.Other _ ↦ Some (elim o0 [ Some v ↦ v | None ↦ 0 ], elim o1 [ Some v ↦ v | None ↦ 0 ], true)
+         ]
+       ] ])
+      (Some (0, 0, true))) [
+    None ↦ λ bot. absurd bot
+  | Some o0 ↦ λ (hv0, hr0).
+      elim (fm2_decode_port d1 p1) as (λ x1. elim x1 [ None ↦ ⊥ | Some o1 ↦ (elim o1 [ Some v ↦ v | None ↦ 0 ] ≡ 0) × (elim o1 [ Some _ ↦ false | None ↦ true ] ≡ Fm2PortIsRaw d1) ] →
+        ◌≡◌ {A = Option (ℕ × ℕ × Bool)}
+          (elim x1 [ None ↦ None | Some o1 ↦
+            elim ex [
+              ExpansionDevice.None ↦ cond (eqb (length p2) 0) (Some (elim o0 [ Some v ↦ v | None ↦ 0 ], elim o1 [ Some v ↦ v | None ↦ 0 ], elim o0 [ Some _ ↦ false | None ↦ true ] || elim o1 [ Some _ ↦ false | None ↦ true ])) None
+            | ExpansionDevice.Other _ ↦ Some (elim o0 [ Some v ↦ v | None ↦ 0 ], elim o1 [ Some v ↦ v | None ↦ 0 ], true)
+            ]
+          ])
+          (Some (0, 0, true))) [
+        None ↦ λ bot. absurd bot
+      | Some o1 ↦ λ (hv1, hr1).
+          elim ex as (λ e. (Fm2PortIsRaw d0 || Fm2PortIsRaw d1 || elim e [ ExpansionDevice.None ↦ false | ExpansionDevice.Other _ ↦ true ]) ≡ true → Fm2RawExpFieldOk e p2 →
+              ◌≡◌ {A = Option (ℕ × ℕ × Bool)} (elim e [ ExpansionDevice.None ↦ cond (eqb (length p2) 0) (Some (elim o0 [ Some v ↦ v | None ↦ 0 ], elim o1 [ Some v ↦ v | None ↦ 0 ], elim o0 [ Some _ ↦ false | None ↦ true ] || elim o1 [ Some _ ↦ false | None ↦ true ])) None | ExpansionDevice.Other _ ↦ Some (elim o0 [ Some v ↦ v | None ↦ 0 ], elim o1 [ Some v ↦ v | None ↦ 0 ], true) ]) (Some (0, 0, true))) [
+            ExpansionDevice.None ↦ λ hn' fe'.
+              let hzero : eqb (length p2) 0 ≡ true = grind only (fe') in
+              grind only (hv0, hr0, hv1, hr1, hn', hzero)
+          | ExpansionDevice.Other _ ↦ λ _ _. grind only (hv0, hv1)
+          ] hneed fe
+      ] d1_ok
+  ] d0_ok
+
+fm2_raw_parsed_ok : (h : Header) (r : RawPortFrame) →
+  (Fm2NeedsRaw h ≡ true) →
+  elim h.fourscore [
+    true ↦ Unit {0}
+  | false ↦
+      Fm2RawPortFieldOk (get_or h.ports 0 PortDevice.None) r.port0
+      × Fm2RawPortFieldOk (get_or h.ports 1 PortDevice.None) r.port1
+      × Fm2RawExpFieldOk h.expansion r.port2
+  ] →
+  cond {A = Option (ℕ × ℕ × Bool)} h.fourscore
+    (Some (0, 0, true))
+    (elim (fm2_decode_port (get_or h.ports 0 PortDevice.None) r.port0) [ None ↦ None | Some o0 ↦
+     elim (fm2_decode_port (get_or h.ports 1 PortDevice.None) r.port1) [ None ↦ None | Some o1 ↦
+       let p0 : ℕ = elim o0 [ Some v ↦ v | None ↦ 0 ] in
+       let p1 : ℕ = elim o1 [ Some v ↦ v | None ↦ 0 ] in
+       let r0 : Bool = elim o0 [ Some _ ↦ false | None ↦ true ] in
+       let r1 : Bool = elim o1 [ Some _ ↦ false | None ↦ true ] in
+       elim h.expansion [
+         ExpansionDevice.None ↦ cond (eqb (length r.port2) 0) (Some (p0, p1, r0 || r1)) None
+       | ExpansionDevice.Other _ ↦ Some (p0, p1, true)
+       ]
+     ] ]) ≡ Some (0, 0, true)
+fm2_raw_parsed_ok h r hneed hok =
+  elim h.fourscore as (λ fs. (fs || Fm2PortIsRaw (get_or h.ports 0 PortDevice.None) || Fm2PortIsRaw (get_or h.ports 1 PortDevice.None) || elim h.expansion [ ExpansionDevice.None ↦ false | ExpansionDevice.Other _ ↦ true ]) ≡ true →
+    elim fs [ true ↦ Unit {0} | false ↦ Fm2RawPortFieldOk (get_or h.ports 0 PortDevice.None) r.port0 × Fm2RawPortFieldOk (get_or h.ports 1 PortDevice.None) r.port1 × Fm2RawExpFieldOk h.expansion r.port2 ] →
+    cond {A = Option (ℕ × ℕ × Bool)} fs
+      (Some (0, 0, true))
+      (elim (fm2_decode_port (get_or h.ports 0 PortDevice.None) r.port0) [ None ↦ None | Some o0 ↦
+       elim (fm2_decode_port (get_or h.ports 1 PortDevice.None) r.port1) [ None ↦ None | Some o1 ↦
+         let p0 : ℕ = elim o0 [ Some v ↦ v | None ↦ 0 ] in
+         let p1 : ℕ = elim o1 [ Some v ↦ v | None ↦ 0 ] in
+         let r0 : Bool = elim o0 [ Some _ ↦ false | None ↦ true ] in
+         let r1 : Bool = elim o1 [ Some _ ↦ false | None ↦ true ] in
+         elim h.expansion [
+           ExpansionDevice.None ↦ cond (eqb (length r.port2) 0) (Some (p0, p1, r0 || r1)) None
+         | ExpansionDevice.Other _ ↦ Some (p0, p1, true)
+         ]
+       ] ]) ≡ Some (0, 0, true)) [
+    true ↦ λ _ _. refl
+  | false ↦ λ hn (hf0, hf1, hfe).
+      fm2_raw_parsed_ok_aux (get_or h.ports 0 PortDevice.None) (get_or h.ports 1 PortDevice.None) h.expansion r.port0 r.port1 r.port2 hn hf0 hf1 hfe
+  ] hneed hok
+
+-- Reuse `raw_ports_for_spec` partitioning inline so `Fm2.antt` has no private deps.
+abbrev Fm2RawBelow : ℕ → List RawPortFrame → Type 0
+Fm2RawBelow _ [] = Unit {0}
+Fm2RawBelow n (r ∷ rs) = (r.frame < n) × Fm2RawBelow n rs
+
+fm2_raw_append_lt : (done todo : List RawPortFrame) (idx : ℕ) →
+  Fm2RawBelow idx done → raw_ports_for_spec (done ++ todo) idx ≡ raw_ports_for_spec todo idx
+fm2_raw_append_lt [] _ _ _ = refl
+fm2_raw_append_lt (r ∷ rs) todo idx (hlt, hrs) =
+  grind only (hlt, fm2_raw_append_lt rs todo idx hrs)
+
+fm2_raw_sorted_gt : (rs : List RawPortFrame) (idx : ℕ) →
+  Fm2RawPortsSorted (idx + 1) rs → raw_ports_for_spec rs idx ≡ None
+fm2_raw_sorted_gt [] _ _ = refl
+fm2_raw_sorted_gt (r ∷ rs) idx (hge, htail) =
+  let htail' : Fm2RawPortsSorted (idx + 1) rs =
+    elim rs as (λ xs. Fm2RawPortsSorted (r.frame + 1) xs → Fm2RawPortsSorted (idx + 1) xs) [
+      [] ↦ λ _. record {}
+    | x ∷ xs ↦ λ (hx, hxs). (omega (hge, hx), hxs)
+    ] htail in
+  grind only (hge, fm2_raw_sorted_gt rs idx htail')
+
+fm2_raw_end_nil : (n : ℕ) (rs : List RawPortFrame) →
+  Fm2RawPortsSorted n rs → Fm2RawBelow n rs → rs ≡ []
+fm2_raw_end_nil _ [] _ _ = refl
+fm2_raw_end_nil _ (_ ∷ _) (hge, _) (hlt, _) = absurd (omega (hge, hlt))
+
+fm2_raw_below_snoc : (done : List RawPortFrame) (r : RawPortFrame) (idx : ℕ) →
+  Fm2RawBelow idx done → r.frame < idx + 1 → Fm2RawBelow (idx + 1) (done ++ [ r ])
+fm2_raw_below_snoc [] _ _ _ hr = (hr, record {})
+fm2_raw_below_snoc (_ ∷ xs) r idx (hx, hxs) hr = (omega hx, fm2_raw_below_snoc xs r idx hxs hr)
+
+fm2_raw_below_wk : (done : List RawPortFrame) (a b : ℕ) → a ≤ b → Fm2RawBelow a done → Fm2RawBelow b done
+fm2_raw_below_wk [] _ _ _ _ = record {}
+fm2_raw_below_wk (_ ∷ xs) a b hle (hx, hxs) = (omega (hx, hle), fm2_raw_below_wk xs a b hle hxs)
+
+fm2_all_raw_below : (h : Header) (n : ℕ) (rs : List RawPortFrame) →
+  AllFm2RawValid h (n + 0) rs → Fm2RawBelow n rs
+fm2_all_raw_below _ _ [] _ = record {}
+fm2_all_raw_below h n (_ ∷ rs) ((hlt, _, _, _, _, _), hrs) = (omega hlt, fm2_all_raw_below h n rs hrs)
+
+fm2_decode_encode_frames :
+  (h h_proj : Header) (sp sd : Bool)
+  (all_raws done todo : List RawPortFrame) (acc_frames : List Frame) (fs : List Frame) →
+  h_proj.fourscore ≡ h.fourscore →
+  h_proj.ports ≡ cond h.fourscore [ PortDevice.Gamepad, PortDevice.None ] h.ports →
+  h_proj.expansion ≡ h.expansion →
+  done ++ todo ≡ all_raws →
+  Fm2RawBelow (length acc_frames) done →
+  Fm2RawPortsSorted (length acc_frames) todo →
+  AllFm2RawValid h (length acc_frames + length fs) todo →
+  Fm2FramesValid h all_raws (length acc_frames) fs →
+  fm2_decode_lines
+    (record {
+      movie = record { header = h_proj; frames = acc_frames; events = []; raw_ports = done; };
+      saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+    })
+    (split_lines_spec (fm2_encode_frames h all_raws (length acc_frames) fs))
+    ≡ fm2_decode_lines
+        (record {
+          movie = record { header = h_proj; frames = acc_frames ++ fs; events = []; raw_ports = all_raws; };
+          saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+        })
+        []
+fm2_decode_encode_frames h h_proj sp sd all_raws done todo acc_frames [] _ _ _ hpart _ hsort hrv _ =
+  let hnil = fm2_raw_end_nil (length acc_frames) todo hsort (fm2_all_raw_below h (length acc_frames) todo hrv) in
+  let hdone : done ≡ all_raws = sym (append_nil done) ∙ ap (done ++◌) (sym hnil) ∙ hpart in
+  grind only (append_nil acc_frames, hdone)
+fm2_decode_encode_frames h h_proj sp sd all_raws done todo acc_frames (f ∷ fs) hfs hpts hexp hpart hbelow hsort hrv (hfv, hfsv) =
+  let idx = length acc_frames in
+  let (hflen, hp0_lt, hp1_lt, hex_lt, hex_b, hpad_ok) = hfv in
+  let (hcmd_lt, hcr, hcp, hce) = command-bits-roundtrip f hex_lt hex_b in
+  let hraw_eq : raw_ports_for_spec all_raws idx ≡ raw_ports_for_spec todo idx =
+    ap (λ rs. raw_ports_for_spec rs idx) (sym hpart) ∙ fm2_raw_append_lt done todo idx hbelow in
+  let hlen_succ : length (acc_frames ++ [ f ]) ≡ idx + 1 = length-append acc_frames [ f ] in
+  let res_ty = fm2_decode_lines
+    (record {
+      movie = record { header = h_proj; frames = acc_frames; events = []; raw_ports = done; };
+      saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+    })
+    (split_lines_spec (fm2_encode_frames h all_raws idx (f ∷ fs)))
+    ≡ fm2_decode_lines
+        (record {
+          movie = record { header = h_proj; frames = acc_frames ++ (f ∷ fs); events = []; raw_ports = all_raws; };
+          saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+        }) [] in
+  let next_ty = fm2_decode_lines (record {
+      movie = record { header = h_proj; frames = acc_frames ++ [ f ]; events = []; raw_ports = done; };
+      saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+    }) (split_lines_spec (fm2_encode_frames h all_raws (idx + 1) fs))
+    ≡ fm2_decode_lines (record {
+      movie = record { header = h_proj; frames = acc_frames ++ (f ∷ fs); events = []; raw_ports = all_raws; };
+      saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+    }) [] in
+  let nonraw_step : (hnone : raw_ports_for_spec all_raws idx ≡ None) → next_ty → res_ty =
+    λ hnone hnext.
+      let (hneed_f, hpo0, hpo1) : (Fm2NeedsRaw h ≡ false) × PortPadOk (get_or h.ports 0 PortDevice.None) false (get_or f.pads 0 0) × PortPadOk (get_or h.ports 1 PortDevice.None) false (get_or f.pads 1 0) =
+        elim (raw_ports_for_spec all_raws idx) as (λ o. o ≡ None → elim o [ None ↦ (Fm2NeedsRaw h ≡ false) × PortPadOk (get_or h.ports 0 PortDevice.None) h.fourscore (get_or f.pads 0 0) × PortPadOk (get_or h.ports 1 PortDevice.None) h.fourscore (get_or f.pads 1 0) | Some _ ↦ (Fm2NeedsRaw h ≡ true) × (f.pads ≡ [ 0, 0 ]) ] → (Fm2NeedsRaw h ≡ false) × PortPadOk (get_or h.ports 0 PortDevice.None) false (get_or f.pads 0 0) × PortPadOk (get_or h.ports 1 PortDevice.None) false (get_or f.pads 1 0)) [
+          None ↦ λ _ x.
+            let hfs_f' : h.fourscore ≡ false = grind only (x.0) in
+            (x.0, transport (λ j. PortPadOk (get_or h.ports 0 PortDevice.None) (hfs_f' j) (get_or f.pads 0 0)) x.1,
+                  transport (λ j. PortPadOk (get_or h.ports 1 PortDevice.None) (hfs_f' j) (get_or f.pads 1 0)) x.2)
+        | Some _ ↦ λ e _. absurd (grind only (e))
+        ] hnone hpad_ok in
+      let hfs_f : h.fourscore ≡ false = grind only (hneed_f) in
+      let hexp_n : h.expansion ≡ ExpansionDevice.None =
+        elim h.expansion as (λ ex. (h.fourscore || Fm2PortIsRaw (get_or h.ports 0 PortDevice.None) || Fm2PortIsRaw (get_or h.ports 1 PortDevice.None) || elim ex [ ExpansionDevice.None ↦ false | ExpansionDevice.Other _ ↦ true ]) ≡ false → ex ≡ ExpansionDevice.None) [
+          ExpansionDevice.None ↦ λ _. refl
+        | ExpansionDevice.Other _ ↦ λ hn. absurd (grind only (hn))
+        ] hneed_f in
+      let hpts_eq : h_proj.ports ≡ h.ports = hpts ∙ grind only (hfs_f) in
+      let p0_v = get_or h.ports 0 PortDevice.None in
+      let p1_v = get_or h.ports 1 PortDevice.None in
+      let cmd_s = encode_decimal (command_bits_spec f) in
+      let s0 = fm2_encode_port p0_v (get_or f.pads 0 0) false in
+      let s1 = fm2_encode_port p1_v (get_or f.pads 1 0) false in
+      let (_, lc0, hnp0) = fm2-encode-port-clean p0_v (get_or f.pads 0 0) false in
+      let (_, lc1, hnp1) = fm2-encode-port-clean p1_v (get_or f.pads 1 0) false in
+      let t_s1 = byte_pipe ∷ (s1 ++ [ byte_pipe, byte_pipe ]) in
+      let t_s0 = s0 ++ t_s1 in
+      let t_ps0 = byte_pipe ∷ t_s0 in
+      let rest_line = cmd_s ++ t_ps0 in
+      let line = byte_pipe ∷ rest_line in
+      let hlc : line_clean_b line ≡ true =
+        line-clean-of-parts [ byte_pipe ] rest_line refl
+          (line-clean-of-parts cmd_s t_ps0 (encode-decimal-line-clean (command_bits_spec f))
+            (line-clean-of-parts [ byte_pipe ] t_s0 refl
+              (line-clean-of-parts s0 t_s1 lc0
+                (line-clean-of-parts [ byte_pipe ] (s1 ++ [ byte_pipe, byte_pipe ]) refl
+                  (line-clean-of-parts s1 [ byte_pipe, byte_pipe ] lc1 refl))))) in
+      let hsp_l = split-lines-of-line line (fm2_encode_frames h all_raws (idx + 1) fs) hlc in
+      let hassoc_pp : line ≡ byte_pipe ∷ cmd_s ++ byte_pipe ∷ s0 ++ byte_pipe ∷ s1 ++ byte_pipe ∷ [] ++ [ byte_pipe ] =
+        grind only (append_assoc) in
+      let hpipes : fm2_split_pipes line ≡ Some (cmd_s, s0, s1, []) =
+        ap fm2_split_pipes hassoc_pp
+          ∙ fm2-split-pipes-of-parts cmd_s s0 s1 []
+              (encode-decimal-clean-gt byte_pipe (command_bits_spec f) omega) hnp0 hnp1 refl in
+      let (hraw0_f, hraw1_f) : (Fm2PortIsRaw p0_v ≡ false) × (Fm2PortIsRaw p1_v ≡ false) =
+        grind only (hneed_f) in
+      let dec_p : (d : PortDevice) (p : ℕ) → p < 256 → Fm2PortIsRaw d ≡ false → PortPadOk d false p → fm2_decode_port d (fm2_encode_port d p false) ≡ Some (Some p) =
+        λ d p hp hnr hok. elim d as (λ x. Fm2PortIsRaw x ≡ false → PortPadOk x false p → fm2_decode_port x (fm2_encode_port x p false) ≡ Some (Some p)) [
+          PortDevice.Gamepad ↦ λ _ _. ap (λ r. elim r [ None ↦ None | Some v ↦ Some (Some v) ]) (decode-pad-fm2-encode p hp)
+        | PortDevice.None ↦ λ _ h0. grind only (h0)
+        | _ ↦ λ hnr' _. absurd (grind only (hnr'))
+        ] hnr hok in
+      let hfps = set2_eq f.pads 0 hflen in
+      let st_cur : Fm2State = record {
+        movie = record { header = h_proj; frames = acc_frames; events = []; raw_ports = done; };
+        saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+      } in
+      let st_next : Fm2State = record {
+        movie = record { header = h_proj; frames = acc_frames ++ [ f ]; events = []; raw_ports = done; };
+        saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+      } in
+      let hline_bytes : fm2_encode_frames h all_raws idx (f ∷ fs) ≡ line ++ byte_lf ∷ fm2_encode_frames h all_raws (idx + 1) fs =
+        ap (λ o. elim o [
+          Some raw ↦ [ byte_pipe ] ++ cmd_s ++ [ byte_pipe ] ++ raw.port0 ++ [ byte_pipe ] ++ raw.port1 ++ [ byte_pipe ] ++ raw.port2 ++ [ byte_pipe, byte_lf ]
+        | None ↦ [ byte_pipe ] ++ cmd_s ++ [ byte_pipe ] ++ fm2_encode_port p0_v (get_or f.pads 0 0) h.fourscore ++ [ byte_pipe ] ++ fm2_encode_port p1_v (get_or f.pads 1 0) h.fourscore ++ [ byte_pipe, byte_pipe, byte_lf ]
+        ] ++ fm2_encode_frames h all_raws (idx + 1) fs) hnone
+          ∙ ap (λ fs'. ([ byte_pipe ] ++ cmd_s ++ [ byte_pipe ] ++ fm2_encode_port p0_v (get_or f.pads 0 0) fs' ++ [ byte_pipe ] ++ fm2_encode_port p1_v (get_or f.pads 1 0) fs' ++ [ byte_pipe, byte_pipe, byte_lf ]) ++ fm2_encode_frames h all_raws (idx + 1) fs) hfs_f
+          ∙ grind only (append_assoc) in
+      let hstep_fl : fm2_decode_frame_line st_cur line ≡ Some st_next =
+        ap (λ sp'. elim sp' [ None ↦ None | Some fields ↦
+          elim (decode_u8 fields.0) [ None ↦ None | Some cmd ↦
+            elim (cond {A = Option (ℕ × ℕ × Bool)} h_proj.fourscore (Some (0, 0, true))
+              (elim (fm2_decode_port (get_or h_proj.ports 0 PortDevice.None) fields.1) [ None ↦ None | Some o0 ↦
+               elim (fm2_decode_port (get_or h_proj.ports 1 PortDevice.None) fields.2) [ None ↦ None | Some o1 ↦
+                 let p0 : ℕ = elim o0 [ Some v ↦ v | None ↦ 0 ] in
+                 let p1 : ℕ = elim o1 [ Some v ↦ v | None ↦ 0 ] in
+                 let r0 : Bool = elim o0 [ Some _ ↦ false | None ↦ true ] in
+                 let r1 : Bool = elim o1 [ Some _ ↦ false | None ↦ true ] in
+                 elim h_proj.expansion [
+                   ExpansionDevice.None ↦ cond (eqb (length fields.3) 0) (Some (p0, p1, r0 || r1)) None
+                 | ExpansionDevice.Other _ ↦ Some (p0, p1, true)
+                 ] ] ])) [ None ↦ None | Some pr ↦
+              Some (record {
+                movie = record {
+                  header = h_proj;
+                  frames = acc_frames ++ [ record { pads = [ pr.0, pr.1 ]; reset = not (eqb (bit_and cmd 1) 0); power = not (eqb (bit_and cmd 2) 0); extra_commands = bit_and cmd 252; } ];
+                  events = [];
+                  raw_ports = cond pr.2 (done ++ [ record { frame = idx; port0 = fields.1; port1 = fields.2; port2 = fields.3; } ]) done;
+                };
+                saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+              }) ] ] ]) hpipes
+          ∙ ap (λ rc. elim rc [ None ↦ None | Some cmd ↦
+            elim (cond {A = Option (ℕ × ℕ × Bool)} h_proj.fourscore (Some (0, 0, true))
+              (elim (fm2_decode_port (get_or h_proj.ports 0 PortDevice.None) s0) [ None ↦ None | Some o0 ↦
+               elim (fm2_decode_port (get_or h_proj.ports 1 PortDevice.None) s1) [ None ↦ None | Some o1 ↦
+                 let p0 : ℕ = elim o0 [ Some v ↦ v | None ↦ 0 ] in
+                 let p1 : ℕ = elim o1 [ Some v ↦ v | None ↦ 0 ] in
+                 let r0 : Bool = elim o0 [ Some _ ↦ false | None ↦ true ] in
+                 let r1 : Bool = elim o1 [ Some _ ↦ false | None ↦ true ] in
+                 elim h_proj.expansion [
+                   ExpansionDevice.None ↦ Some (p0, p1, r0 || r1)
+                 | ExpansionDevice.Other _ ↦ Some (p0, p1, true)
+                 ] ] ])) [ None ↦ None | Some pr ↦
+              Some (record {
+                movie = record {
+                  header = h_proj;
+                  frames = acc_frames ++ [ record { pads = [ pr.0, pr.1 ]; reset = not (eqb (bit_and cmd 1) 0); power = not (eqb (bit_and cmd 2) 0); extra_commands = bit_and cmd 252; } ];
+                  events = [];
+                  raw_ports = cond pr.2 (done ++ [ record { frame = idx; port0 = s0; port1 = s1; port2 = []; } ]) done;
+                };
+                saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+              }) ] ]) (decode-u8-encode (command_bits_spec f) (omega hcmd_lt))
+          ∙ grind only (hfs, hfs_f, hpts_eq, hexp, hexp_n,
+              dec_p p0_v (get_or f.pads 0 0) hp0_lt hraw0_f hpo0,
+              dec_p p1_v (get_or f.pads 1 0) hp1_lt hraw1_f hpo1,
+              hcr, hcp, hce, hfps) in
+      let hdec_line : fm2_decode_lines st_cur (split_lines_spec (fm2_encode_frames h all_raws idx (f ∷ fs)))
+                    ≡ fm2_decode_lines st_next (split_lines_spec (fm2_encode_frames h all_raws (idx + 1) fs)) =
+        ap (λ bs. fm2_decode_lines st_cur (split_lines_spec bs)) hline_bytes
+          ∙ ap (fm2_decode_lines st_cur) hsp_l
+          ∙ grind only (line-clean-no-cr line hlc, hstep_fl) in
+      hdec_line ∙ hnext in
+  elim todo as (λ td. done ++ td ≡ all_raws → Fm2RawPortsSorted idx td → AllFm2RawValid h (idx + length (f ∷ fs)) td →
+    raw_ports_for_spec all_raws idx ≡ raw_ports_for_spec td idx → res_ty) [
+    [] ↦ λ hp' _ _ hr'.
+      let ih = fm2_decode_encode_frames h h_proj sp sd all_raws done [] (acc_frames ++ [ f ]) fs
+        hfs hpts hexp hp' (transport (λ j. Fm2RawBelow (sym hlen_succ j) done) (fm2_raw_below_wk done idx (idx + 1) omega hbelow)) record {} record {} (grind only (hlen_succ, hfsv)) in
+      nonraw_step hr' (transport (λ j.
+        fm2_decode_lines (record {
+          movie = record { header = h_proj; frames = acc_frames ++ [ f ]; events = []; raw_ports = done; };
+          saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+        }) (split_lines_spec (fm2_encode_frames h all_raws (hlen_succ j) fs))
+        ≡ fm2_decode_lines (record {
+          movie = record { header = h_proj; frames = (acc_frames ++ [ f ]) ++ fs; events = []; raw_ports = all_raws; };
+          saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+        }) []) ih ∙ grind only (append_assoc))
+  | r ∷ rs ↦ λ hp' (hrge, hrst) (hrv1, hrsv) hr'.
+      elim (eqb r.frame idx) as (λ b. eqb r.frame idx ≡ b → res_ty) [
+        true ↦ λ heq.
+          let hreq_idx : r.frame ≡ idx = (eqb-eq-true_iff r.frame idx).0 heq in
+          let hsome : raw_ports_for_spec all_raws idx ≡ Some r = hr' ∙ grind only (heq) in
+          let (_, hpads_0) : (Fm2NeedsRaw h ≡ true) × (f.pads ≡ [ 0, 0 ]) = grind only (hsome, hpad_ok) in
+          let (_, (_, l0, np0), (_, l1, np1), (_, l2, np2), hneed, hraw_ok) = hrv1 in
+          let cmd_s = encode_decimal (command_bits_spec f) in
+          let t_r2 = byte_pipe ∷ (r.port2 ++ [ byte_pipe ]) in
+          let t_r1 = r.port1 ++ t_r2 in
+          let t_pr1 = byte_pipe ∷ t_r1 in
+          let t_r0 = r.port0 ++ t_pr1 in
+          let t_pr0 = byte_pipe ∷ t_r0 in
+          let rest_line = cmd_s ++ t_pr0 in
+          let line = byte_pipe ∷ rest_line in
+          let hlc : line_clean_b line ≡ true =
+            line-clean-of-parts [ byte_pipe ] rest_line refl
+              (line-clean-of-parts cmd_s t_pr0 (encode-decimal-line-clean (command_bits_spec f))
+                (line-clean-of-parts [ byte_pipe ] t_r0 refl
+                  (line-clean-of-parts r.port0 t_pr1 l0
+                    (line-clean-of-parts [ byte_pipe ] t_r1 refl
+                      (line-clean-of-parts r.port1 t_r2 l1
+                        (line-clean-of-parts [ byte_pipe ] (r.port2 ++ [ byte_pipe ]) refl
+                          (line-clean-of-parts r.port2 [ byte_pipe ] l2 refl))))))) in
+          let hsp_l = split-lines-of-line line (fm2_encode_frames h all_raws (idx + 1) fs) hlc in
+          let hassoc_pp : line ≡ byte_pipe ∷ cmd_s ++ byte_pipe ∷ r.port0 ++ byte_pipe ∷ r.port1 ++ byte_pipe ∷ r.port2 ++ [ byte_pipe ] =
+            grind only (append_assoc) in
+          let hpipes : fm2_split_pipes line ≡ Some (cmd_s, r.port0, r.port1, r.port2) =
+            ap fm2_split_pipes hassoc_pp
+              ∙ fm2-split-pipes-of-parts cmd_s r.port0 r.port1 r.port2
+                  (encode-decimal-clean-gt byte_pipe (command_bits_spec f) omega) np0 np1 np2 in
+          let hparsed = fm2_raw_parsed_ok h r hneed hraw_ok in
+          let st_cur : Fm2State = record {
+            movie = record { header = h_proj; frames = acc_frames; events = []; raw_ports = done; };
+            saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+          } in
+          let st_next : Fm2State = record {
+            movie = record { header = h_proj; frames = acc_frames ++ [ f ]; events = []; raw_ports = done ++ [ r ]; };
+            saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+          } in
+          let htail_eq : fm2_encode_frames h all_raws (idx + 1) fs ≡ fm2_encode_frames h all_raws (length (acc_frames ++ [ f ])) fs =
+            ap (λ j. fm2_encode_frames h all_raws j fs) (sym hlen_succ) in
+          let hline_bytes : fm2_encode_frames h all_raws idx (f ∷ fs) ≡ line ++ byte_lf ∷ fm2_encode_frames h all_raws (idx + 1) fs =
+            ap (λ o. elim o [
+              Some raw ↦ [ byte_pipe ] ++ cmd_s ++ [ byte_pipe ] ++ raw.port0 ++ [ byte_pipe ] ++ raw.port1 ++ [ byte_pipe ] ++ raw.port2 ++ [ byte_pipe, byte_lf ]
+            | None ↦ [ byte_pipe ] ++ cmd_s ++ [ byte_pipe ] ++ fm2_encode_port (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore ++ [ byte_pipe ] ++ fm2_encode_port (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore ++ [ byte_pipe, byte_pipe, byte_lf ]
+            ] ++ fm2_encode_frames h all_raws (idx + 1) fs) hsome ∙ grind only (append_assoc) in
+          let hstep_fl : fm2_decode_frame_line st_cur line ≡ Some st_next =
+            ap (λ sp'. elim sp' [ None ↦ None | Some fields ↦
+              elim (decode_u8 fields.0) [ None ↦ None | Some cmd ↦
+                elim (cond {A = Option (ℕ × ℕ × Bool)} h_proj.fourscore (Some (0, 0, true))
+                  (elim (fm2_decode_port (get_or h_proj.ports 0 PortDevice.None) fields.1) [ None ↦ None | Some o0 ↦
+                   elim (fm2_decode_port (get_or h_proj.ports 1 PortDevice.None) fields.2) [ None ↦ None | Some o1 ↦
+                     let p0 : ℕ = elim o0 [ Some v ↦ v | None ↦ 0 ] in
+                     let p1 : ℕ = elim o1 [ Some v ↦ v | None ↦ 0 ] in
+                     let r0 : Bool = elim o0 [ Some _ ↦ false | None ↦ true ] in
+                     let r1 : Bool = elim o1 [ Some _ ↦ false | None ↦ true ] in
+                     elim h_proj.expansion [
+                       ExpansionDevice.None ↦ cond (eqb (length fields.3) 0) (Some (p0, p1, r0 || r1)) None
+                     | ExpansionDevice.Other _ ↦ Some (p0, p1, true)
+                     ] ] ])) [ None ↦ None | Some pr ↦
+                  Some (record {
+                    movie = record {
+                      header = h_proj;
+                      frames = acc_frames ++ [ record { pads = [ pr.0, pr.1 ]; reset = not (eqb (bit_and cmd 1) 0); power = not (eqb (bit_and cmd 2) 0); extra_commands = bit_and cmd 252; } ];
+                      events = [];
+                      raw_ports = cond pr.2 (done ++ [ record { frame = idx; port0 = fields.1; port1 = fields.2; port2 = fields.3; } ]) done;
+                    };
+                    saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+                  }) ] ] ]) hpipes
+              ∙ ap (λ rc. elim rc [ None ↦ None | Some cmd ↦
+                elim (cond {A = Option (ℕ × ℕ × Bool)} h_proj.fourscore (Some (0, 0, true))
+                  (elim (fm2_decode_port (get_or h_proj.ports 0 PortDevice.None) r.port0) [ None ↦ None | Some o0 ↦
+                   elim (fm2_decode_port (get_or h_proj.ports 1 PortDevice.None) r.port1) [ None ↦ None | Some o1 ↦
+                     let p0 : ℕ = elim o0 [ Some v ↦ v | None ↦ 0 ] in
+                     let p1 : ℕ = elim o1 [ Some v ↦ v | None ↦ 0 ] in
+                     let r0 : Bool = elim o0 [ Some _ ↦ false | None ↦ true ] in
+                     let r1 : Bool = elim o1 [ Some _ ↦ false | None ↦ true ] in
+                     elim h_proj.expansion [
+                       ExpansionDevice.None ↦ cond (eqb (length r.port2) 0) (Some (p0, p1, r0 || r1)) None
+                     | ExpansionDevice.Other _ ↦ Some (p0, p1, true)
+                     ] ] ])) [ None ↦ None | Some pr ↦
+                  Some (record {
+                    movie = record {
+                      header = h_proj;
+                      frames = acc_frames ++ [ record { pads = [ pr.0, pr.1 ]; reset = not (eqb (bit_and cmd 1) 0); power = not (eqb (bit_and cmd 2) 0); extra_commands = bit_and cmd 252; } ];
+                      events = [];
+                      raw_ports = cond pr.2 (done ++ [ record { frame = idx; port0 = r.port0; port1 = r.port1; port2 = r.port2; } ]) done;
+                    };
+                    saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+                  }) ] ]) (decode-u8-encode (command_bits_spec f) (omega hcmd_lt))
+              ∙ grind only (hfs, hpts, hexp, hparsed, hcr, hcp, hce, hpads_0, hreq_idx) in
+          let hdec_line : fm2_decode_lines st_cur (split_lines_spec (fm2_encode_frames h all_raws idx (f ∷ fs)))
+                        ≡ fm2_decode_lines st_next (split_lines_spec (fm2_encode_frames h all_raws (idx + 1) fs)) =
+            ap (λ bs. fm2_decode_lines st_cur (split_lines_spec bs)) hline_bytes
+              ∙ ap (fm2_decode_lines st_cur) hsp_l
+              ∙ grind only (line-clean-no-cr line hlc, hstep_fl) in
+          let ih = fm2_decode_encode_frames h h_proj sp sd all_raws (done ++ [ r ]) rs (acc_frames ++ [ f ]) fs
+            hfs hpts hexp (grind only (append_assoc, hp')) (transport (λ j. Fm2RawBelow (sym hlen_succ j) (done ++ [ r ])) (fm2_raw_below_snoc done r idx hbelow (omega hreq_idx)))
+            (grind only (hlen_succ, hreq_idx, hrst)) (grind only (hlen_succ, hrsv)) (grind only (hlen_succ, hfsv)) in
+          hdec_line ∙ ap (λ bs. fm2_decode_lines st_next (split_lines_spec bs)) htail_eq ∙ ih ∙ grind only (append_assoc)
+      | false ↦ λ hne.
+          let hne_eq : r.frame ≡ idx → ⊥ = λ e. absurd (grind only (hne, (eqb-eq-true_iff r.frame idx).1 e)) in
+          let hgt : idx + 1 ≤ r.frame = omega (hrge, hne_eq) in
+          let hnone = hr' ∙ fm2_raw_sorted_gt (r ∷ rs) idx (hgt, hrst) in
+          let hall_r : AllFm2RawValid h (idx + length (f ∷ fs)) (r ∷ rs) = (hrv1, hrsv) in
+          let ih = fm2_decode_encode_frames h h_proj sp sd all_raws done (r ∷ rs) (acc_frames ++ [ f ]) fs
+            hfs hpts hexp hp' (transport (λ j. Fm2RawBelow (sym hlen_succ j) done) (fm2_raw_below_wk done idx (idx + 1) omega hbelow))
+            (grind only (hlen_succ, hgt, hrst)) (grind only (hlen_succ, hall_r)) (grind only (hlen_succ, hfsv)) in
+          nonraw_step hnone (transport (λ j.
+            fm2_decode_lines (record {
+              movie = record { header = h_proj; frames = acc_frames ++ [ f ]; events = []; raw_ports = done; };
+              saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+            }) (split_lines_spec (fm2_encode_frames h all_raws (hlen_succ j) fs))
+            ≡ fm2_decode_lines (record {
+              movie = record { header = h_proj; frames = (acc_frames ++ [ f ]) ++ fs; events = []; raw_ports = all_raws; };
+              saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+            }) []) ih ∙ grind only (append_assoc))
+      ] refl
+  ] hpart hsort hrv hraw_eq
+
+-- ---- FM2 whole-file UTF-8 / NUL-free check ----
+
+fm2_extras_utf8_nul : (exs : List ExtraHeader) → Fm2ExtrasValid exs →
+  (is_utf8 (fm2_encode_extras exs) ≡ true) × (contains_byte_spec byte_nul (fm2_encode_extras exs) ≡ false)
+unfolding cb_app cb_mk
+fm2_extras_utf8_nul [] _ = (refl, refl)
+fm2_extras_utf8_nul (ex ∷ rest) ((ku, kc, _, _, _), (vu, vl), hrest) =
+  let hkn : contains_byte_spec byte_nul ex.key ≡ false = grind only (kc) in
+  let l_true = cb_app (cb_mk ex.key (ku, hkn)) (cb_mk [ 10 ] (refl, refl)) in
+  let l_false = cb_app (cb_app (cb_app (cb_mk ex.key (ku, hkn)) (cb_mk [ 32 ] (refl, refl)))
+                         (cb_mk ex.value (vu, line-clean-no-nul ex.value vl)))
+                         (cb_mk [ 10 ] (refl, refl)) in
+  let hline = elim (eqb (length ex.value) 0) as (λ b.
+      (is_utf8 (cond b l_true.bytes l_false.bytes) ≡ true)
+      × (contains_byte_spec byte_nul (cond b l_true.bytes l_false.bytes) ≡ false)) [
+      true ↦ l_true.ok
+    | false ↦ l_false.ok
+    ] in
+  utf8_nul_app_e (cond (eqb (length ex.value) 0) l_true.bytes l_false.bytes) (fm2_encode_extras rest) hline (fm2_extras_utf8_nul rest hrest)
+
+fm2_comments_utf8_nul : (cs : List (List ℕ)) → CommentsValid cs →
+  (is_utf8 (fm2_encode_comments cs) ≡ true) × (contains_byte_spec byte_nul (fm2_encode_comments cs) ≡ false)
+unfolding cb_app cb_mk
+fm2_comments_utf8_nul [] _ = (refl, refl)
+fm2_comments_utf8_nul (c ∷ rest) ((cu, cl), hrest) =
+  (cb_app (cb_app (cb_app
+    (cb_mk [ 99, 111, 109, 109, 101, 110, 116, 32 ] (refl, refl))
+    (cb_mk c (cu, line-clean-no-nul c cl)))
+    (cb_mk [ 10 ] (refl, refl)))
+    (cb_mk (fm2_encode_comments rest) (fm2_comments_utf8_nul rest hrest))).ok
+
+fm2_subtitles_utf8_nul : (ss : List Subtitle) → SubtitlesValid ss →
+  (is_utf8 (fm2_encode_subtitles ss) ≡ true) × (contains_byte_spec byte_nul (fm2_encode_subtitles ss) ≡ false)
+unfolding cb_app cb_mk
+fm2_subtitles_utf8_nul [] _ = (refl, refl)
+fm2_subtitles_utf8_nul (sub ∷ rest) (_, (tu, tl), hrest) =
+  (cb_app (cb_app (cb_app (cb_app (cb_app
+    (cb_mk [ 115, 117, 98, 116, 105, 116, 108, 101, 32 ] (refl, refl))
+    (cb_mk (encode_decimal sub.frame) (encode-decimal-utf8 sub.frame, encode-decimal-clean byte_nul sub.frame omega)))
+    (cb_mk [ 32 ] (refl, refl)))
+    (cb_mk sub.text (tu, line-clean-no-nul sub.text tl)))
+    (cb_mk [ 10 ] (refl, refl)))
+    (cb_mk (fm2_encode_subtitles rest) (fm2_subtitles_utf8_nul rest hrest))).ok
+
+fm2_raw_lookup_clean : (h : Header) (n : ℕ) (rs : List RawPortFrame) (k : ℕ) → AllFm2RawValid h n rs →
+  elim (raw_ports_for_spec rs k) [
+    None ↦ Unit {0}
+  | Some r ↦ (is_utf8 r.port0 ≡ true) × (line_clean_b r.port0 ≡ true)
+             × (is_utf8 r.port1 ≡ true) × (line_clean_b r.port1 ≡ true)
+             × (is_utf8 r.port2 ≡ true) × (line_clean_b r.port2 ≡ true)
+  ]
+fm2_raw_lookup_clean _ _ [] _ _ = record {}
+fm2_raw_lookup_clean h n (r ∷ rest) k ((_, (u0, l0, _), (u1, l1, _), (u2, l2, _), _, _), hrest) =
+  elim (eqb r.frame k) as (λ b.
+    elim (cond b (Some r) (raw_ports_for_spec rest k)) [
+      None ↦ Unit {0}
+    | Some r' ↦ (is_utf8 r'.port0 ≡ true) × (line_clean_b r'.port0 ≡ true)
+                × (is_utf8 r'.port1 ≡ true) × (line_clean_b r'.port1 ≡ true)
+                × (is_utf8 r'.port2 ≡ true) × (line_clean_b r'.port2 ≡ true)
+    ]) [
+    true ↦ (u0, l0, u1, l1, u2, l2)
+  | false ↦ fm2_raw_lookup_clean h n rest k hrest
+  ]
+
+fm2_frames_utf8_nul : (h : Header) (n : ℕ) (raws : List RawPortFrame) (idx : ℕ) (fs : List Frame) →
+  AllFm2RawValid h n raws →
+  (is_utf8 (fm2_encode_frames h raws idx fs) ≡ true) × (contains_byte_spec byte_nul (fm2_encode_frames h raws idx fs) ≡ false)
+unfolding cb_app cb_mk
+fm2_frames_utf8_nul _ _ _ _ [] _ = (refl, refl)
+fm2_frames_utf8_nul h n raws idx (f ∷ rest) hall =
+  let one = elim (raw_ports_for_spec raws idx) as (λ o. elim o [
+      None ↦ Unit {0}
+    | Some r ↦ (is_utf8 r.port0 ≡ true) × (line_clean_b r.port0 ≡ true)
+               × (is_utf8 r.port1 ≡ true) × (line_clean_b r.port1 ≡ true)
+               × (is_utf8 r.port2 ≡ true) × (line_clean_b r.port2 ≡ true)
+    ] →
+    let fl : List ℕ = elim o [
+        Some raw ↦ [ byte_pipe ] ++ encode_decimal (command_bits_spec f) ++ [ byte_pipe ] ++ raw.port0 ++ [ byte_pipe ] ++ raw.port1 ++ [ byte_pipe ] ++ raw.port2 ++ [ byte_pipe, byte_lf ]
+      | None ↦ [ byte_pipe ] ++ encode_decimal (command_bits_spec f) ++ [ byte_pipe ] ++ fm2_encode_port (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore ++ [ byte_pipe ] ++ fm2_encode_port (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore ++ [ byte_pipe, byte_pipe, byte_lf ]
+      ] in
+    (is_utf8 fl ≡ true) × (contains_byte_spec byte_nul fl ≡ false)) [
+      Some r ↦ λ (u0, l0, u1, l1, u2, l2).
+        (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app
+          (cb_mk [ byte_pipe ] (refl, refl))
+          (cb_mk (encode_decimal (command_bits_spec f)) (encode-decimal-utf8 (command_bits_spec f), encode-decimal-clean byte_nul (command_bits_spec f) omega)))
+          (cb_mk [ byte_pipe ] (refl, refl)))
+          (cb_mk r.port0 (u0, line-clean-no-nul r.port0 l0)))
+          (cb_mk [ byte_pipe ] (refl, refl)))
+          (cb_mk r.port1 (u1, line-clean-no-nul r.port1 l1)))
+          (cb_mk [ byte_pipe ] (refl, refl)))
+          (cb_mk r.port2 (u2, line-clean-no-nul r.port2 l2)))
+          (cb_mk [ byte_pipe, byte_lf ] (refl, refl))).ok
+    | None ↦ λ _.
+        let p0s = fm2_encode_port (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore in
+        let p1s = fm2_encode_port (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore in
+        let (u0, l0, _) = fm2-encode-port-clean (get_or h.ports 0 PortDevice.None) (get_or f.pads 0 0) h.fourscore in
+        let (u1, l1, _) = fm2-encode-port-clean (get_or h.ports 1 PortDevice.None) (get_or f.pads 1 0) h.fourscore in
+        (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app
+          (cb_mk [ byte_pipe ] (refl, refl))
+          (cb_mk (encode_decimal (command_bits_spec f)) (encode-decimal-utf8 (command_bits_spec f), encode-decimal-clean byte_nul (command_bits_spec f) omega)))
+          (cb_mk [ byte_pipe ] (refl, refl)))
+          (cb_mk p0s (u0, line-clean-no-nul p0s l0)))
+          (cb_mk [ byte_pipe ] (refl, refl)))
+          (cb_mk p1s (u1, line-clean-no-nul p1s l1)))
+          (cb_mk [ byte_pipe, byte_pipe, byte_lf ] (refl, refl))).ok
+    ] (fm2_raw_lookup_clean h n raws idx hall) in
+  utf8_nul_app_e (fm2_encode_frame h raws idx f) (fm2_encode_frames h raws (idx + 1) rest) one (fm2_frames_utf8_nul h n raws (idx + 1) rest hall)
+
+fm2_encode_utf8_clean : (m : Movie) → Fm2Valid m →
+  (is_utf8 (fm2_encode m) ≡ true) × (contains_byte_spec byte_nul (fm2_encode m) ≡ false)
+unfolding cb_app cb_mk
+fm2_encode_utf8_clean m (_, hemu, hguid, hfn, hmd5, _, _, _, _, _, hcs, hss, hsv, hexs, (_, har), _) =
+  let h = m.header in
+  let opt_c : (pre : List ℕ) (opt : Option (List ℕ)) → is_utf8 pre ≡ true → contains_byte_spec byte_nul pre ≡ false →
+    elim opt [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ] →
+    (is_utf8 (fm2_encode_opt_line pre opt) ≡ true) × (contains_byte_spec byte_nul (fm2_encode_opt_line pre opt) ≡ false) =
+    λ pre opt pu pn hv. elim opt as (λ o. elim o [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ] → (is_utf8 (fm2_encode_opt_line pre o) ≡ true) × (contains_byte_spec byte_nul (fm2_encode_opt_line pre o) ≡ false)) [
+      None ↦ λ _. (refl, refl)
+    | Some v ↦ λ (vu, vn). (cb_app (cb_app (cb_mk pre (pu, pn)) (cb_mk v (vu, vn))) (cb_mk [ 10 ] (refl, refl))).ok
+    ] hv in
+  let h0 = cb_app (cb_app (cb_mk [ 118, 101, 114, 115, 105, 111, 110, 32 ] (refl, refl)) (cb_mk (encode_decimal h.version) (encode-decimal-utf8 h.version, encode-decimal-clean byte_nul h.version omega))) (cb_mk [ 10 ] (refl, refl)) in
+  let h1 = cb_app h0 (cb_mk (fm2_encode_opt_line [ 101, 109, 117, 86, 101, 114, 115, 105, 111, 110, 32 ] (fm2_encode_opt_u32 h.emu_version)) (opt_c [ 101, 109, 117, 86, 101, 114, 115, 105, 111, 110, 32 ] (fm2_encode_opt_u32 h.emu_version) refl refl (elim h.emu_version as (λ o. elim (fm2_encode_opt_u32 o) [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ record {} | Some v ↦ (encode-decimal-utf8 v, encode-decimal-clean byte_nul v omega) ]))) in
+  let h2 = cb_app (cb_app (cb_app h1 (cb_mk [ 114, 101, 114, 101, 99, 111, 114, 100, 67, 111, 117, 110, 116, 32 ] (refl, refl))) (cb_mk (encode_decimal h.rerecord_count) (encode-decimal-utf8 h.rerecord_count, encode-decimal-clean byte_nul h.rerecord_count omega))) (cb_mk [ 10 ] (refl, refl)) in
+  let h3 = cb_app h2 (cb_mk (fm2_encode_region h.region) (elim h.region as (λ r. (is_utf8 (fm2_encode_region r) ≡ true) × (contains_byte_spec byte_nul (fm2_encode_region r) ≡ false)) [ Region.Ntsc ↦ (refl, refl) | Region.Pal ↦ (refl, refl) | Region.Dendy ↦ (refl, refl) ])) in
+  let h4 = cb_app h3 (cb_mk (fm2_encode_opt_line [ 114, 111, 109, 70, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename) (opt_c [ 114, 111, 109, 70, 105, 108, 101, 110, 97, 109, 101, 32 ] h.rom_filename refl refl (elim h.rom_filename as (λ o. OptLineValid o → elim o [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ λ _. record {} | Some v ↦ λ (u, l). (u, line-clean-no-nul v l) ] hfn))) in
+  let h5 = cb_app h4 (cb_mk (fm2_encode_opt_line [ 114, 111, 109, 67, 104, 101, 99, 107, 115, 117, 109, 32, 98, 97, 115, 101, 54, 52, 58 ] (fm2_encode_opt_md5 h.rom_md5)) (opt_c [ 114, 111, 109, 67, 104, 101, 99, 107, 115, 117, 109, 32, 98, 97, 115, 101, 54, 52, 58 ] (fm2_encode_opt_md5 h.rom_md5) refl refl (elim h.rom_md5 as (λ o. OptBytesValid 16 o → elim (fm2_encode_opt_md5 o) [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [
+      None ↦ λ _. record {}
+    | Some d ↦ λ (hl, hb).
+        elim d as (λ bs. length bs ≡ 16 → bytes_below 256 bs → (is_utf8 (encode_b64 bs) ≡ true) × (contains_byte_spec byte_nul (encode_b64 bs) ≡ false)) [
+          [] ↦ λ hl' _. absurd (omega hl')
+        | x ∷ xs ↦ λ _ hbb. (is-utf8-ascii (encode_b64 (x ∷ xs)) (encode_b64_below_128 (x ∷ xs) hbb), line-clean-no-nul (encode_b64 (x ∷ xs)) (b64-field-clean (x ∷ xs) hbb))
+        ] hl hb
+    ] hmd5))) in
+  let h6 = cb_app h5 (cb_mk (fm2_encode_opt_line [ 103, 117, 105, 100, 32 ] h.guid) (opt_c [ 103, 117, 105, 100, 32 ] h.guid refl refl (elim h.guid as (λ o. OptNonEmptyLineValid o → elim o [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ λ _. record {} | Some v ↦ λ ((u, l), _). (u, line-clean-no-nul v l) ] hguid))) in
+  let h7 = cb_app h6 (cb_mk [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, cond h.fourscore 49 48, 10 ] (elim h.fourscore as (λ f. (is_utf8 [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, cond f 49 48, 10 ] ≡ true) × (contains_byte_spec byte_nul [ 102, 111, 117, 114, 115, 99, 111, 114, 101, 32, cond f 49 48, 10 ] ≡ false)) [ true ↦ (refl, refl) | false ↦ (refl, refl) ])) in
+  let h8 = cb_app h7 (cb_mk (cond h.microphone [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] []) (elim h.microphone as (λ mc. (is_utf8 (cond mc [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] []) ≡ true) × (contains_byte_spec byte_nul (cond mc [ 109, 105, 99, 114, 111, 112, 104, 111, 110, 101, 32, 49, 10 ] []) ≡ false)) [ true ↦ (refl, refl) | false ↦ (refl, refl) ])) in
+  let p0id = port_to_fm2_id (get_or h.ports 0 PortDevice.None) in
+  let p1id = port_to_fm2_id (get_or h.ports 1 PortDevice.None) in
+  let p2id = exp_to_fm2_id h.expansion in
+  let h9 = cb_app h8 (cb_mk (cond h.fourscore [] ([ 112, 111, 114, 116, 48, 32 ] ++ encode_decimal p0id ++ [ 10 ] ++ [ 112, 111, 114, 116, 49, 32 ] ++ encode_decimal p1id ++ [ 10 ])) (elim h.fourscore as (λ f.
+      let bs = cond f [] ([ 112, 111, 114, 116, 48, 32 ] ++ encode_decimal p0id ++ [ 10 ] ++ [ 112, 111, 114, 116, 49, 32 ] ++ encode_decimal p1id ++ [ 10 ]) in
+      (is_utf8 bs ≡ true) × (contains_byte_spec byte_nul bs ≡ false)) [
+      true ↦ (refl, refl)
+    | false ↦
+        (cb_app (cb_app (cb_app (cb_app (cb_app
+          (cb_mk [ 112, 111, 114, 116, 48, 32 ] (refl, refl))
+          (cb_mk (encode_decimal p0id) (encode-decimal-utf8 p0id, encode-decimal-clean byte_nul p0id omega)))
+          (cb_mk [ 10 ] (refl, refl)))
+          (cb_mk [ 112, 111, 114, 116, 49, 32 ] (refl, refl)))
+          (cb_mk (encode_decimal p1id) (encode-decimal-utf8 p1id, encode-decimal-clean byte_nul p1id omega)))
+          (cb_mk [ 10 ] (refl, refl))).ok
+    ])) in
+  let h10 = cb_app (cb_app (cb_app h9 (cb_mk [ 112, 111, 114, 116, 50, 32 ] (refl, refl))) (cb_mk (encode_decimal p2id) (encode-decimal-utf8 p2id, encode-decimal-clean byte_nul p2id omega))) (cb_mk [ 10 ] (refl, refl)) in
+  let h11 = cb_app h10 (cb_mk (cond h.fds [ 70, 68, 83, 32, 49, 10 ] []) (elim h.fds as (λ fd. (is_utf8 (cond fd [ 70, 68, 83, 32, 49, 10 ] []) ≡ true) × (contains_byte_spec byte_nul (cond fd [ 70, 68, 83, 32, 49, 10 ] []) ≡ false)) [ true ↦ (refl, refl) | false ↦ (refl, refl) ])) in
+  let h12 = cb_app h11 (cb_mk (cond h.new_ppu [ 78, 101, 119, 80, 80, 85, 32, 49, 10 ] []) (elim h.new_ppu as (λ np. (is_utf8 (cond np [ 78, 101, 119, 80, 80, 85, 32, 49, 10 ] []) ≡ true) × (contains_byte_spec byte_nul (cond np [ 78, 101, 119, 80, 80, 85, 32, 49, 10 ] []) ≡ false)) [ true ↦ (refl, refl) | false ↦ (refl, refl) ])) in
+  let h13 = cb_app h12 (cb_mk (fm2_encode_opt_line [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate) (opt_c [ 115, 97, 118, 101, 115, 116, 97, 116, 101, 32 ] h.savestate refl refl (elim h.savestate as (λ o. OptLineValid o → elim o [ None ↦ Unit {0} | Some v ↦ (is_utf8 v ≡ true) × (contains_byte_spec byte_nul v ≡ false) ]) [ None ↦ λ _. record {} | Some v ↦ λ (u, l). (u, line-clean-no-nul v l) ] hsv))) in
+  let h14 = cb_app h13 (cb_mk (fm2_encode_extras h.extras) (fm2_extras_utf8_nul h.extras hexs)) in
+  let h15 = cb_app h14 (cb_mk (fm2_encode_comments h.comments) (fm2_comments_utf8_nul h.comments hcs)) in
+  let h16 = cb_app h15 (cb_mk (fm2_encode_subtitles h.subtitles) (fm2_subtitles_utf8_nul h.subtitles hss)) in
+  let lead_c : (is_utf8 (cond (eqb (length m.frames) 0) [] (fm2_encode_lead_frame m)) ≡ true)
+             × (contains_byte_spec byte_nul (cond (eqb (length m.frames) 0) [] (fm2_encode_lead_frame m)) ≡ false) =
+    elim (eqb (length m.frames) 0) as (λ b. (is_utf8 (cond b [] (fm2_encode_lead_frame m)) ≡ true) × (contains_byte_spec byte_nul (cond b [] (fm2_encode_lead_frame m)) ≡ false)) [
+      true ↦ (refl, refl)
+    | false ↦ elim h.fourscore as (λ fs.
+        let body = cond fs
+          (let (l0, l1, l2) : ℕ × ℕ × ℕ = elim (raw_ports_for_spec m.raw_ports 0) [ Some raw ↦ (length raw.port0, length raw.port1, length raw.port2) | None ↦ (16, 8, 4) ] in
+           [ byte_pipe, 48, byte_pipe ] ++ repeat_byte l0 byte_dot ++ [ byte_pipe ] ++ repeat_byte l1 byte_dot ++ [ byte_pipe ] ++ repeat_byte l2 byte_dot ++ [ byte_pipe, byte_lf ])
+          ([ byte_pipe, 48, byte_pipe ] ++ fm2_encode_port (get_or h.ports 0 PortDevice.None) 0 false ++ [ byte_pipe ] ++ fm2_encode_port (get_or h.ports 1 PortDevice.None) 0 false ++ [ byte_pipe, byte_pipe, byte_lf ]) in
+        (is_utf8 body ≡ true) × (contains_byte_spec byte_nul body ≡ false)) [
+        true ↦
+          let (l0, l1, l2) : ℕ × ℕ × ℕ = elim (raw_ports_for_spec m.raw_ports 0) [
+            Some raw ↦ (length raw.port0, length raw.port1, length raw.port2) | None ↦ (16, 8, 4) ] in
+          let (u0, c0, _, _) = repeat-dot-clean l0 in
+          let (u1, c1, _, _) = repeat-dot-clean l1 in
+          let (u2, c2, _, _) = repeat-dot-clean l2 in
+          (cb_app (cb_app (cb_app (cb_app (cb_app (cb_app
+            (cb_mk [ byte_pipe, 48, byte_pipe ] (refl, refl))
+            (cb_mk (repeat_byte l0 byte_dot) (u0, line-clean-no-nul (repeat_byte l0 byte_dot) c0)))
+            (cb_mk [ byte_pipe ] (refl, refl)))
+            (cb_mk (repeat_byte l1 byte_dot) (u1, line-clean-no-nul (repeat_byte l1 byte_dot) c1)))
+            (cb_mk [ byte_pipe ] (refl, refl)))
+            (cb_mk (repeat_byte l2 byte_dot) (u2, line-clean-no-nul (repeat_byte l2 byte_dot) c2)))
+            (cb_mk [ byte_pipe, byte_lf ] (refl, refl))).ok
+      | false ↦
+          let p0s = fm2_encode_port (get_or h.ports 0 PortDevice.None) 0 false in
+          let p1s = fm2_encode_port (get_or h.ports 1 PortDevice.None) 0 false in
+          let (u0, c0, _) = fm2-encode-port-clean (get_or h.ports 0 PortDevice.None) 0 false in
+          let (u1, c1, _) = fm2-encode-port-clean (get_or h.ports 1 PortDevice.None) 0 false in
+          (cb_app (cb_app (cb_app (cb_app
+            (cb_mk [ byte_pipe, 48, byte_pipe ] (refl, refl))
+            (cb_mk p0s (u0, line-clean-no-nul p0s c0)))
+            (cb_mk [ byte_pipe ] (refl, refl)))
+            (cb_mk p1s (u1, line-clean-no-nul p1s c1)))
+            (cb_mk [ byte_pipe, byte_pipe, byte_lf ] (refl, refl))).ok
+      ]
+    ] in
+  (cb_app (cb_app h16 (cb_mk (cond (eqb (length m.frames) 0) [] (fm2_encode_lead_frame m)) lead_c)) (cb_mk (fm2_encode_frames h m.raw_ports 0 m.frames) (fm2_frames_utf8_nul h (length m.frames) m.raw_ports 0 m.frames har))).ok
+
+-- ---- Main FM2 round-trip theorem ----
+
+pub fm2-decode-encode : (m : Movie) → Fm2Valid m → fm2_decode (fm2_encode m) ≡ Some (fm2_project m)
+fm2-decode-encode m mv =
+  let (hver, hemu, hguid, hfn, hmd5, hrc, hplen, hp0, hp1, hexp, hcs, hss, hsv, hexs, (hrs, har), hfv) = mv in
+  let (hu, hn) = fm2_encode_utf8_clean m mv in
+  let h = m.header in
+  let (sp, sd) : Bool × Bool = elim h.region [
+    Region.Ntsc ↦ (false, false) | Region.Pal ↦ (true, false) | Region.Dendy ↦ (false, true)
+  ] in
+  let h_mid : Header = record {
+    version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+    rom_sha256 = None; rom_md5 = h.rom_md5; region = Region.Ntsc; rerecord_count = h.rerecord_count;
+    power_on = default_power_on;
+    ports = cond h.fourscore [ PortDevice.Gamepad, PortDevice.None ] h.ports;
+    expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone;
+    fds = h.fds; new_ppu = h.new_ppu; comments = h.comments; subtitles = h.subtitles;
+    savestate = h.savestate; extras = h.extras;
+  } in
+  let hne : fm2_encode m ≢ [] =
+    nonempty_app_l (fm2_encode_header h ++ cond (eqb (length m.frames) 0) [] (fm2_encode_lead_frame m)) (fm2_encode_frames h m.raw_ports 0 m.frames)
+      (nonempty_app_l (fm2_encode_header h) (cond (eqb (length m.frames) 0) [] (fm2_encode_lead_frame m)) (λ e. absurd (grind only (e)))) in
+  let hhdr = fm2-decode-encode-header h (cond (eqb (length m.frames) 0) [] (fm2_encode_lead_frame m) ++ fm2_encode_frames h m.raw_ports 0 m.frames)
+    hver hemu hguid hfn hmd5 hrc hplen hp0 hp1 hexp hcs hss hsv hexs in
+  let hbody : fm2_decode_lines (fm2_mk_header_state h_mid true sp sd)
+      (split_lines_spec (cond (eqb (length m.frames) 0) [] (fm2_encode_lead_frame m) ++ fm2_encode_frames h m.raw_ports 0 m.frames))
+    ≡ Some (fm2_project m) =
+    elim m.frames as (λ fs. Fm2RawPortsSorted 0 m.raw_ports → AllFm2RawValid h (length fs) m.raw_ports → Fm2FramesValid h m.raw_ports 0 fs →
+      fm2_decode_lines (fm2_mk_header_state h_mid true sp sd)
+        (split_lines_spec (cond (eqb (length fs) 0) [] (fm2_encode_lead_frame m) ++ fm2_encode_frames h m.raw_ports 0 fs))
+      ≡ Some (record { header = fm2_project_header h; frames = fs; events = []; raw_ports = m.raw_ports; })) [
+      [] ↦ λ hs' hr' _.
+        let hnil = fm2_raw_end_nil 0 m.raw_ports hs' (fm2_all_raw_below h 0 m.raw_ports hr') in
+        elim h.region [ Region.Ntsc ↦ grind only (hnil) | Region.Pal ↦ grind only (hnil) | Region.Dendy ↦ grind only (hnil) ]
+    | f ∷ fs ↦ λ hs' hr' hfv'.
+        let hlead = fm2-decode-lead-frame m h_mid sp sd (fm2_encode_frames h m.raw_ports 0 (f ∷ fs)) refl refl refl in
+        let hlen0 : length (f ∷ fs) ≡ length {A = Frame} [] + length (f ∷ fs) = omega in
+        let hfr = fm2_decode_encode_frames h h_mid sp sd m.raw_ports [] m.raw_ports [] (f ∷ fs) refl refl refl refl record {} hs' (transport (λ j. AllFm2RawValid m.header (hlen0 j) m.raw_ports) hr') hfv' in
+        let hcond : cond (eqb (length (f ∷ fs)) 0) [] (fm2_encode_lead_frame m) ++ fm2_encode_frames h m.raw_ports 0 (f ∷ fs)
+                  ≡ fm2_encode_lead_frame m ++ fm2_encode_frames h m.raw_ports 0 (f ∷ fs) =
+          grind in
+        let hend : fm2_decode_lines (record {
+              movie = record { header = h_mid; frames = f ∷ fs; events = []; raw_ports = m.raw_ports; };
+              saw_version = true; saw_pal = sp; saw_dendy = sd; in_frames = true; dropped_first = true;
+            }) [] ≡ Some (record { header = fm2_project_header h; frames = f ∷ fs; events = []; raw_ports = m.raw_ports; }) =
+          elim h.region as (λ reg.
+            let (sp', sd') : Bool × Bool = elim reg [ Region.Ntsc ↦ (false, false) | Region.Pal ↦ (true, false) | Region.Dendy ↦ (false, true) ] in
+            fm2_decode_lines (record {
+              movie = record { header = h_mid; frames = f ∷ fs; events = []; raw_ports = m.raw_ports; };
+              saw_version = true; saw_pal = sp'; saw_dendy = sd'; in_frames = true; dropped_first = true;
+            }) []
+            ≡ Some (record {
+              header = record {
+                version = h.version; emu_version = h.emu_version; guid = h.guid; rom_filename = h.rom_filename;
+                rom_sha256 = None; rom_md5 = h.rom_md5; region = reg; rerecord_count = h.rerecord_count;
+                power_on = default_power_on;
+                ports = cond h.fourscore [ PortDevice.Gamepad, PortDevice.None ] h.ports;
+                expansion = h.expansion; fourscore = h.fourscore; microphone = h.microphone;
+                fds = h.fds; new_ppu = h.new_ppu; comments = h.comments; subtitles = h.subtitles;
+                savestate = h.savestate; extras = h.extras;
+              };
+              frames = f ∷ fs; events = []; raw_ports = m.raw_ports;
+            })) [ Region.Ntsc ↦ refl | Region.Pal ↦ refl | Region.Dendy ↦ refl ] in
+        ap (λ bs. fm2_decode_lines (fm2_mk_header_state h_mid true sp sd) (split_lines_spec bs)) hcond
+          ∙ hlead ∙ hfr ∙ hend
+    ] hrs har hfv in
+  grind only (hne, hn, hu, append_assoc) ∙ hhdr ∙ hbody
