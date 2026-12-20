@@ -16,14 +16,15 @@ were needed.
 | `crates/cart/specs/Addressing.antt` | `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index` | Mirroring, CPU memory map, PPU memory map |
 | `crates/cart/specs/Boards.antt` | NROM (mapper 0), UxROM (mapper 2), CNROM (mapper 3), AxROM (mapper 7), MMC1 (mapper 1), MMC3 (mapper 4) | NROM, UxROM, CNROM, AxROM, MMC1, MMC3, NES 2.0 submappers |
 | `crates/cart/specs/Ines.antt` | `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines_header`, `parse_nes2_header`, `parse_rom`, `declared_sizes` | iNES, NES 2.0 |
-| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_cpu_read`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram` | All of the above |
-| `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` | NROM, Mirroring, iNES, NES 2.0 |
-| `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions | — |
+| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_cpu_read`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
+| `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` and `crates/cart/specs/Facts.antt` | NROM, Mirroring, iNES, NES 2.0 |
+| `crates/cart/specs/Facts.antt` | Exported proofs of `Cart::new` and iNES/NES 2.0 header size theorems (importable by other crates as `Rattle.cart.specs.Facts`) | NROM, iNES, NES 2.0 |
+| `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions (including `Facts`) | — |
 
 ### Coverage
 
 - **Total functions in `crates/cart`**: 69 (`#![total]`, 0 `#[partial]`)
-- **With semantic/codec `ensures` clauses tied to `specs.*`**: **67**
+- **With semantic/codec `ensures` clauses tied to `specs.*`**: **68**
   - `crates/cart/src/board.rt`: 8 / 9 (`bank_offset`, `last_bank`, `second_last_bank`,
     `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`)
   - `crates/cart/src/board/nrom.rt`: 2 / 2
@@ -33,13 +34,11 @@ were needed.
   - `crates/cart/src/board/mmc1.rt`: 8 / 8
   - `crates/cart/src/board/mmc3.rt`: 12 / 12
   - `crates/cart/src/ines.rt`: 6 / 6
-  - `crates/cart/src/lib.rt`: 8 / 9 (`cpu_read`, `cpu_write`, `ppu_read`, `ppu_write`,
+  - `crates/cart/src/lib.rt`: 9 / 9 (`new`, `cpu_read`, `cpu_write`, `ppu_read`, `ppu_write`,
     `ppu_addr`, `cpu_clock`, `irq`, `arrangement`)
   - `crates/cart/src/state.rt`: 13 / 13 (canonical savestate codec; see below)
-- **Without a semantic/codec `ensures` clause**: **2**
+- **Without a semantic/codec `ensures` clause**: **1**
   - `crates/cart/src/board.rt:name` (human-readable mapper name string)
-  - `crates/cart/src/lib.rt:new` (allocates RAM vectors and copies the optional trainer in a
-    `for` loop; `Cart::new` stays proved total)
 
 ### Hardware notes and differences from literal code
 
@@ -288,3 +287,257 @@ and passed separately to `load(rom, data)`.
 
 - `RATNES_PROVE_LINES=3000 tools/prove.sh codec-cart`:
   `proved: every goal of proof/codec-cart at f90ad891d06c42980cdf8559511ce5460b72a976`
+
+## `Cart::new` specification, contracts, and exported facts (`crates/cart/specs/Facts.antt`)
+
+To discharge the console crate's `CartNewNromSpec` hypothesis in `crates/nes/specs/Theorems.antt`
+and make iNES 1.0 / NES 2.0 PRG and PRG RAM sizes visible across crate boundaries, `Cart::new`
+now has a full functional specification in `crates/cart/specs/Cart.antt`, `sem` and `keeps_rom`
+contracts in `crates/cart/src/lib.rt`, and exported theorem proofs in `crates/cart/specs/Facts.antt`
+(re-exported through `crates/cart/specs/Lib.antt`).
+
+For provability, `Cart::new`'s `for i in 0..rom.trainer.len()` loop was rewritten as the
+equivalent `while i < rom.trainer.len()` loop (with loop invariant `impl-Cart-new` in
+`crates/cart/proofs/Invariants.antt`), and `rom.header.mirroring == Mirroring::FourScreen` was
+replaced with the equivalent `match` expression used by `ppu_read`, `ppu_write`, and
+`arrangement`. Runtime behaviour is unchanged.
+
+### Contracts on `Cart::new` (`crates/cart/src/lib.rt`)
+
+```rust
+    pub fn new(rom: Rom) -> Result<Cart, CartError>
+        ensures sem { result ≡ specs.cart_new rom }
+        ensures keeps_rom {
+            elim result [
+                Ok c ↦ c.rom ≡ rom
+                | Err _ ↦ ⊤
+            ]
+        }
+```
+
+### Specification (`crates/cart/specs/Cart.antt`)
+
+```antt
+abbrev pub cart_new_board : Header → Result Board CartError
+cart_new_board h =
+    cond (eqb h.mapper 0)
+        (Ok Board.Nrom)
+        (cond (eqb h.mapper 1)
+            (Ok (Board.Mmc1 mmc1_new))
+            (cond (eqb h.mapper 2)
+                (Ok (Board.Uxrom (uxrom_new h.submapper)))
+                (cond (eqb h.mapper 3)
+                    (Ok (Board.Cnrom (cnrom_new h.submapper)))
+                    (cond (eqb h.mapper 4)
+                        (let rev : Mmc3Revision = cond h.nes2
+                            (cond (eqb h.submapper 1)
+                                Mmc3Revision.Mmc6
+                                (cond (eqb h.submapper 4)
+                                    Mmc3Revision.Alt
+                                    Mmc3Revision.SharpB))
+                            Mmc3Revision.SharpB in
+                         Ok (Board.Mmc3 (mmc3_with_revision rev)))
+                        (cond (eqb h.mapper 7)
+                            (Ok (Board.Axrom (axrom_new h.submapper)))
+                            (Err (CartError.UnsupportedMapper h.mapper)))))))
+
+abbrev pub cart_new_prg_ram_len : Rom → ℕ
+cart_new_prg_ram_len rom =
+    let total = min (rom.header.prg_ram + rom.header.prg_nvram) (2 ^ 64 - 1) in
+    cond (not (eqb (length rom.trainer) 0) && ltb total 4608)
+        8192
+        total
+
+abbrev pub cart_new_chr_ram_len : Rom → ℕ
+cart_new_chr_ram_len rom =
+    min (rom.header.chr_ram + rom.header.chr_nvram) (2 ^ 64 - 1)
+
+abbrev pub cart_new_vram_len : Rom → ℕ
+cart_new_vram_len rom =
+    elim rom.header.mirroring [
+        Mirroring.FourScreen ↦ 4096
+        | _ ↦ 0
+    ]
+
+abbrev pub load_trainer_prefix : (dst src : List ℕ) → (base k : ℕ) → List ℕ
+load_trainer_prefix dst src base k =
+    let n = min k (length dst - base) in
+    take base dst ++ take n src ++ drop (base + n) dst
+
+abbrev pub cart_new_prg_ram : Rom → List ℕ
+cart_new_prg_ram rom =
+    load_trainer_prefix (replicate (cart_new_prg_ram_len rom) 0) rom.trainer 4096 (length rom.trainer)
+
+abbrev pub cart_new : Rom → Result Cart CartError
+cart_new rom =
+    elim (cart_new_board rom.header) [
+        Err e ↦ Err e
+        | Ok board ↦ Ok (record {
+            rom = rom;
+            board = board;
+            prg_ram = cart_new_prg_ram rom;
+            chr_ram = replicate (cart_new_chr_ram_len rom) 0;
+            vram = replicate (cart_new_vram_len rom) 0;
+        })
+    ]
+```
+
+### Exported theorems (`crates/cart/specs/Theorems.antt`, proved in `crates/cart/specs/Facts.antt`)
+
+- `CartNewNrom` (`cart_new_nrom`): mapper 0 always succeeds with `Board.Nrom`, preserves `rom`,
+  and yields the three RAM lengths (used to prove `CartNewNromSpec` from outside `crates/cart`).
+- `CartNewNromOk` (`cart_new_nrom_ok`): same postconditions framed on `cart_new rom ≡ Ok c`.
+- `CartNewNromNoTrainer` (`cart_new_nrom_no_trainer`): when `rom.trainer ≡ []`, all three RAM
+  lengths depend only on `rom.header`.
+- `CartNewUnsupportedMapper` (`cart_new_unsupported_mapper`): any mapper outside
+  `{0, 1, 2, 3, 4, 7}` yields `Err (CartError.UnsupportedMapper rom.header.mapper)`.
+- `ParseInesSizes` (`parse_ines_sizes`) / `ParseRomInesSizes` (`parse_rom_ines_sizes`): exact
+  PRG and PRG RAM lengths for iNES 1.0 headers, including `8192 ≤ prg_ram + prg_nvram` and
+  `0 < byte4 → 0 < prg_len`.
+- `ParseNes2Sizes` (`parse_nes2_sizes`) / `ParseRomNes2Sizes` (`parse_rom_nes2_sizes`): exact
+  `nes2_rom_size` and `nes2_ram_size` equations for NES 2.0 headers and `0 < byte4 → 0 < prg_len`.
+- `CartNewInesPrgRamGe8192` (`cart_new_ines_prg_ram_ge_8192`): every cartridge constructed from
+  an iNES 1.0 image parsed by `parse_rom` has at least 8192 bytes of PRG RAM (so no iNES 1.0
+  image can satisfy an empty-PRG-RAM assumption).
+
+Verbatim statements:
+
+```antt
+abbrev pub CartNewNrom : Type 0
+CartNewNrom =
+    (rom : Rom)
+    → rom.header.mapper ≡ 0
+    → (c : Cart)
+      × (cart_new rom ≡ Ok c)
+      × (c.board ≡ Board.Nrom)
+      × (c.rom ≡ rom)
+      × (length c.prg_ram ≡ cart_new_prg_ram_len rom)
+      × (length c.chr_ram ≡ cart_new_chr_ram_len rom)
+      × (length c.vram ≡ cart_new_vram_len rom)
+
+abbrev pub CartNewNromOk : Type 0
+CartNewNromOk =
+    (rom : Rom) (c : Cart)
+    → rom.header.mapper ≡ 0
+    → cart_new rom ≡ Ok c
+    → (c.board ≡ Board.Nrom)
+      × (c.rom ≡ rom)
+      × (length c.prg_ram ≡ cart_new_prg_ram_len rom)
+      × (length c.chr_ram ≡ cart_new_chr_ram_len rom)
+      × (length c.vram ≡ cart_new_vram_len rom)
+
+abbrev pub CartNewNromNoTrainer : Type 0
+CartNewNromNoTrainer =
+    (rom : Rom)
+    → rom.header.mapper ≡ 0
+    → rom.trainer ≡ []
+    → (c : Cart)
+      × (cart_new rom ≡ Ok c)
+      × (c.board ≡ Board.Nrom)
+      × (c.rom ≡ rom)
+      × (length c.prg_ram ≡ min (rom.header.prg_ram + rom.header.prg_nvram) (2 ^ 64 - 1))
+      × (length c.chr_ram ≡ min (rom.header.chr_ram + rom.header.chr_nvram) (2 ^ 64 - 1))
+      × (length c.vram ≡ elim rom.header.mirroring [ Mirroring.FourScreen ↦ 4096 | _ ↦ 0 ])
+
+abbrev pub CartNewUnsupportedMapper : Type 0
+CartNewUnsupportedMapper =
+    (rom : Rom)
+    → (rom.header.mapper ≡ 0 → ⊥)
+    → (rom.header.mapper ≡ 1 → ⊥)
+    → (rom.header.mapper ≡ 2 → ⊥)
+    → (rom.header.mapper ≡ 3 → ⊥)
+    → (rom.header.mapper ≡ 4 → ⊥)
+    → (rom.header.mapper ≡ 7 → ⊥)
+    → cart_new rom ≡ Err (CartError.UnsupportedMapper rom.header.mapper)
+
+abbrev pub ParseInesSizes : Type 0
+ParseInesSizes =
+    (image : List ℕ) (mirroring : Mirroring) (battery has_trainer : Bool)
+    → let triple = parse_ines_header image mirroring battery has_trainer in
+      let h = triple.0 in
+      let prg_len = triple.1 in
+      let byte4 = get_or image 4 0 in
+      let byte8 = get_or image 8 0 in
+      let clean = eqb (bit_and (get_or image 7 0) 12) 0
+          && eqb (get_or image 12 0) 0
+          && eqb (get_or image 13 0) 0
+          && eqb (get_or image 14 0) 0
+          && eqb (get_or image 15 0) 0 in
+      let prg_ram_total = cond clean (cond (eqb byte8 0) 8192 (byte8 * 8192)) 8192 in
+      (prg_len ≡ byte4 * 16384)
+      × (h.prg_ram ≡ cond battery 0 prg_ram_total)
+      × (h.prg_nvram ≡ cond battery prg_ram_total 0)
+      × (h.prg_ram + h.prg_nvram ≡ prg_ram_total)
+      × (8192 ≤ h.prg_ram + h.prg_nvram)
+      × (0 < byte4 → 0 < prg_len)
+
+abbrev pub ParseNes2Sizes : Type 0
+ParseNes2Sizes =
+    (image : List ℕ) (mirroring : Mirroring) (battery has_trainer : Bool)
+    (h : Header) (prg_len chr_len : ℕ)
+    → parse_nes2_header image mirroring battery has_trainer ≡ Ok (h, prg_len, chr_len)
+    → let byte4 = get_or image 4 0 in
+      let byte9 = get_or image 9 0 in
+      let byte10 = get_or image 10 0 in
+      (nes2_rom_size byte4 (bit_and byte9 15) 16384 ≡ Ok prg_len)
+      × (nes2_ram_size (bit_and byte10 15) ≡ Ok h.prg_ram)
+      × (nes2_ram_size (byte10 / 16) ≡ Ok h.prg_nvram)
+      × (0 < byte4 → 0 < prg_len)
+
+abbrev pub ParseRomInesSizes : Type 0
+ParseRomInesSizes =
+    (image : List ℕ) (rom : Rom)
+    → eqb (bit_and (get_or image 7 0) 12) 8 ≡ false
+    → parse_rom image ≡ Ok rom
+    → let byte4 = get_or image 4 0 in
+      let byte8 = get_or image 8 0 in
+      let battery = not (eqb (bit_and (get_or image 6 0) 2) 0) in
+      let clean = eqb (bit_and (get_or image 7 0) 12) 0
+          && eqb (get_or image 12 0) 0
+          && eqb (get_or image 13 0) 0
+          && eqb (get_or image 14 0) 0
+          && eqb (get_or image 15 0) 0 in
+      let prg_ram_total = cond clean (cond (eqb byte8 0) 8192 (byte8 * 8192)) 8192 in
+      (length rom.prg ≡ byte4 * 16384)
+      × (rom.header.prg_ram ≡ cond battery 0 prg_ram_total)
+      × (rom.header.prg_nvram ≡ cond battery prg_ram_total 0)
+      × (rom.header.prg_ram + rom.header.prg_nvram ≡ prg_ram_total)
+      × (8192 ≤ rom.header.prg_ram + rom.header.prg_nvram)
+      × (0 < length rom.prg)
+      × (0 < byte4 → 0 < length rom.prg)
+
+abbrev pub ParseRomNes2Sizes : Type 0
+ParseRomNes2Sizes =
+    (image : List ℕ) (rom : Rom)
+    → eqb (bit_and (get_or image 7 0) 12) 8 ≡ true
+    → parse_rom image ≡ Ok rom
+    → let byte4 = get_or image 4 0 in
+      let byte9 = get_or image 9 0 in
+      let byte10 = get_or image 10 0 in
+      (nes2_rom_size byte4 (bit_and byte9 15) 16384 ≡ Ok (length rom.prg))
+      × (nes2_ram_size (bit_and byte10 15) ≡ Ok rom.header.prg_ram)
+      × (nes2_ram_size (byte10 / 16) ≡ Ok rom.header.prg_nvram)
+      × (0 < length rom.prg)
+      × (0 < byte4 → 0 < length rom.prg)
+
+abbrev pub CartNewInesPrgRamGe8192 : Type 0
+CartNewInesPrgRamGe8192 =
+    (image : List ℕ) (rom : Rom) (c : Cart)
+    → eqb (bit_and (get_or image 7 0) 12) 8 ≡ false
+    → parse_rom image ≡ Ok rom
+    → cart_new rom ≡ Ok c
+    → 8192 ≤ length c.prg_ram
+```
+
+### Cross-crate import check
+
+Temporarily appending `scratch_cart_new_nrom_exists` and `scratch_cart_new_nrom_ok` to
+`crates/nes/proofs/Theorems.antt` (importing `cart_new` from `Rattle.cart.specs.Cart` and
+`cart_new_nrom`, `cart_new_nrom_ok` from `Rattle.cart.specs.Facts`) derived
+`CartNewNromSpec c rom.prg` for any mapper-0 `rom` with `0 < length rom.prg`:
+
+- `RATNES_PROVE_LINES=2000 tools/prove.sh sem-cart2`:
+  `proved: every goal of proof/sem-cart2 at 11923347727b442ef0450f859bea95adf5be2231`
+
+The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-identical to
+`main`.
