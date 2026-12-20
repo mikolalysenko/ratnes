@@ -39,19 +39,19 @@ run(s, u :: us)        = run(step_F(s, u), us)
 Console RAM observables used by the game (verified against the 17,868-frame trace in
 [timing.md](timing.md) and [mario-coverage.md](mario-coverage.md)):
 
-| Observable | Representation | Meaning in *Super Mario Bros.* |
+| Observable | RAM address(es) | Meaning in *Super Mario Bros.* |
 | --- | --- | --- |
-| `World(s)` | 1 RAM byte | 0-based world (0 = World 1, 3 = World 4, 7 = World 8) |
-| `Stage(s)` | 1 RAM byte | 0-based displayed stage (`0`–`3`) |
-| `Mode(s)` | 1 RAM byte | `0` title, `1` gameplay, `2` victory |
-| `Task(s)` | 1 RAM byte | `0` area load/init, `3` active gameplay |
-| `Alive(s)` | 1 RAM byte | Player state is not the dying value |
-| `X(s)` | 2 RAM bytes | 16-bit horizontal pixel coordinate (page, pixel) |
-| `X_sub(s)` | 3 RAM bytes | 16.8 fixed-point horizontal position (`1/256` px) |
-| `Vx(s)` | 1 signed RAM byte | Signed horizontal velocity (`vx / 16` px/frame) |
-| `Rule(s)` | 1 RAM byte | 21-frame-rule interval countdown (`20 → 0 → 20`) |
+| `World(s)` | `$075F` | 0-based world (`0x00` = World 1, `0x03` = World 4, `0x07` = World 8) |
+| `Stage(s)` | `$075C` | 0-based displayed stage (`0x00`–`0x03`) |
+| `OperMode(s)` | `$0770` | `0x00` title, `0x01` gameplay, `0x02` victory |
+| `OperTask(s)` | `$0772` | `0x00` area load/init, `0x03` active gameplay |
+| `Alive(s)` | `$000E ≠ 0x0B` | `Player_State` is not dying (`0x0B`) |
+| `X(s)` | `($006D << 8) \| $0086` | 16-bit horizontal pixel coordinate |
+| `X_sub(s)` | `($006D << 16) \| ($0086 << 8) \| $0400` | 16.8 fixed-point horizontal position (`1/256` px) |
+| `Vx(s)` | `signed8($0057)` | Signed horizontal velocity (`vx / 16` px/frame) |
+| `Rule(s)` | `$077F` | `IntervalTimerControl`: 21-frame-rule countdown (`20 → 0 → 20`) |
 | `Start(u)` | Either pad holds bit 3 for at least one executed cycle of the frame | `press-any:T`. With pad 2 released this equals the controller 1 split `press:T`. |
-| `Victory(s)` | End condition of [optimality.md](optimality.md) | Bowser's axe hit in World 8-4 |
+| `Victory(s)` | `OperMode(s) = 0x02 ∧ World(s) = 0x07` | Bowser's axe hit in World 8-4 |
 
 ---
 
@@ -115,23 +115,22 @@ invariants can quotient them away with zero soundness loss.
 $$\text{verify\_certificate\_bytes}(\text{prg}, \text{bytes}) \equiv \text{Ok}(T) \implies \text{GameBoundSafe}(\text{safe\_instr}, \text{prg}, \text{goals}(\text{bytes}), T, \text{wait}(\text{bytes}))$$
 
 (plus `DmcSilentBound` when `require_dmc_silent = true`, and `safe_instr_progress` guaranteeing no safe state gets stuck). Zero-copy raw RAM tables, exact+wild worklist bucketing, masked indexed RAM writes, and straight-line stepping are all proved sound; all 26 Audit `#32` synthetic attacks + 4 round-2 attacks are pinned in `tests/test_liftcheck.py`.
-- **Theorem R1 (`R1Console.lower`, `R1Console.exact`, `R1Choices.span`, `R1Interval.checked`/`tight`, discharged on `main`):** all chip facts (`Chips`) are discharged directly from the CPU (`CPU7/8`, `cpu_clock_eq_fn`), PPU (`20` theorem groups, board-generic), cartridge (`Cart::new`, NROM immutability), and console (`NES9`) contracts. `R1Console.lower` carries **no `Chips` premise**: any accepted certificate yields `BoundOnCalls` directly over arbitrary per-cycle controller inputs on the NTSC console (`Nes::cycle`), including mid-instruction frame-end checks, delayed strobes, DMA stalls, and `2^64` counter rollover. `R1Choices.span` covers every `Choice` (APU parity `get`, `alignment`, magic constants, DMC reload, open bus; CPU RAM still filled with `0`) and every `Picture` (both initial PPU status flags `vblank` and `overflow`, arbitrary CIRAM/nametable RAM, OAM, and palette bytes). `R1Interval.checked` and `R1Interval.tight` prove two-sided bounds on the same program and clock. *Scope:* NTSC NROM, CPU RAM `$00`, standard US NES controllers, and unproved host CLI wrapper.
+- **Theorem R1 (`R1Console.lower` & `R1Console.exact`, discharged on `main`):** all chip facts (`Chips`) are discharged directly from the CPU (`CPU7/8`, `cpu_clock_eq_fn`), PPU (`20` theorem groups, board-generic), cartridge (`Cart::new`, NROM immutability), and console (`NES9`) contracts. `R1Console.lower` carries **no `Chips` premise**: any accepted certificate yields `BoundOnCalls` directly over arbitrary per-cycle controller inputs on the NTSC console (`Nes::cycle`), including mid-instruction frame-end checks, delayed strobes, DMA stalls, and `2^64` counter rollover. Three search reductions (pad-branch, antichain dominance, sharded frontier) are also proved. *Scope:* NTSC NROM, power-on `vblank = false` (`#30`), standard US NES controllers, and unproved host CLI wrapper.
 
 ---
 
 ### B. Established & Measured on *Super Mario Bros.* Today
 
-**Statement 7 — Machine-Checked Full-Console Lower Bound (`≥ 155` Frames from Start) (`Proved` in `R1Console` + CI-checked `liftcheck`: [semantics-lift.md](semantics-lift.md), [semantics-r1.md](semantics-r1.md))**
-Using the hosted job's **proof-checked `liftcheck` binary** (`main` `6354c58d`, hosted run `50652512381`) on the real *Super Mario Bros.* NTSC NROM image with the same flags, goals, and program checks as the earlier `152`-frame run (`wait_for_start = true`, `require_dmc_silent = true`), `liftcheck` returned **`accepted 155 clock=from-start`** in **`577 s`** (`782 MiB` peak RAM on the shared builder; the certificate itself is private and not named or hashed here). By `verify_certificate_claim`, `R1Console.lower`, and `R1Choices.span` (no `Chips` premise), this establishes that for every Reset-free NTSC run from power-on CPU RAM zero (across every `Choice` and `Picture`: both initial PPU status flags, arbitrary CIRAM, OAM, palette, and APU parity; standard US NES controllers) with **arbitrary 256-byte inputs on both controllers on every CPU cycle**, the game cannot reach World 8 victory in fewer than **155 frames from the first Start press** — extending past the earlier `152`-frame startup, title, demonstration, and loading bound (`225.059 s`, `738,192 KiB`, run `50640968824`). (On the `from-power-on` clock, the `26`-tick boot certificate also checks in `1.252 s` on the proof-checked binary.)
+**Statement 7 — First Machine-Checked Full-Console Lower Bound (`≥ 152` Frames from Start) (`Proved` in `R1Console` + CI-checked `liftcheck`: [semantics-lift.md](semantics-lift.md), [semantics-r1.md](semantics-r1.md))**
+Using the hosted job's **proof-checked `liftcheck` binary** (`ratnes-checked`, run `50640968824`, SHA-256 `a7e40786…dc16`) on the real *Super Mario Bros.* NTSC NROM image with `wait_for_start = true` (the theorem's `from-start` clock) and `require_dmc_silent = true`, `liftcheck` returned **`accepted 152`** in **`225.059 s`** (`738,192 KiB` peak RAM) on a `507,781,968`-byte RLFT v1 certificate (`107,287` members, `125,315,836` `RamRec` entries, SHA-256 `b3c4e4a0…aad6`). By `verify_certificate_claim` and `R1Console.lower` (no `Chips` premise), this establishes that for every Reset-free NTSC run from power-on RAM zero (`vblank = false`, standard US NES controllers) with **arbitrary 256-byte inputs on both controllers on every CPU cycle**, the game cannot reach World 8 victory in fewer than **152 frames from the first Start press** — closing the entire startup, title screen, 12-phase demonstration loop, return to title, and World 1-1 loading stretch. (On the `from-power-on` clock, the `26`-tick boot certificate also checks in `1.252 s` on the proof-checked binary.)
 
 **Statement 8 — Exhaustive Local Lower Bound (`+1 px` in World 1-1) (`Search-established`, no CPU premise: [search.md](search.md), [semantics-search.md](semantics-search.md))**
 Let $s_{195}$ be the state after 195 prefix frames of TASVideos #1715 (World 1-1 standstill
 at `X = 0x0028 = 40 px`) and $\Sigma_8 = \{\texttt{-}, \texttt{R}, \texttt{RB}, \texttt{RA}, \texttt{RBA}, \texttt{A}, \texttt{B}, \texttt{L}\}$.
 Each move holds the chosen byte on controller 1 for one whole frame.
 Controller 2 is released and Reset is off. Observe only the root and frame
-ends. `AllAlive` requires the player state byte not to hold the dying value
-at **every** such boundary, including the root and the final state. This restricts the paths
-covered by the bound. It is no claim that all paths stay alive.
+ends. `AllAlive` requires `$000E ≠ $0B` at **every** such boundary, including
+the root and the final state (`--avoid eq:000E:0B`).
 
 With `crates/cpu/src/monitor.rt` and `nes::watch::frame`, `Direct.Answer` in `crates/exact`
 quantifies over arbitrary raw `nes_run_frame_post` competitors with **no CPU premise**
@@ -141,7 +140,7 @@ distinct states at depths 1 through 5 (`15,902` total states, `28,186` edges), g
 
 $$\forall\, \vec{u} \in \Sigma_8^*,\quad |\vec{u}| < 6 \;\wedge\; \text{AllAlive}(s_{195}, \vec{u}) \implies X(\text{run}(s_{195}, \vec{u})) < \texttt{0x0029}$$
 
-The separate replay of `R,R,R,RB,R,R` reaches horizontal coordinate `$0029` at depth 6.
+The separate replay of `R,R,R,RB,R,R` reaches `$006D:$0086 = $0029` at depth 6.
 
 **Statement 9 — Replay-Verified Upper Bound (`Replay-verified`: [timing.md](timing.md))**
 The movie $\vec{u}_{1715}$ (TASVideos #1715, 17,867 frames) satisfies:
@@ -173,15 +172,15 @@ recorded edge, so it needs no correctness assumption on the producer's
 key, hash function or table.
 
 **Target 12 — Horizontal Speed Envelope & Collision Case-Split (`Target` — SMB Physics)**
-Across active gameplay (`Mode = 1 ∧ Task = 3`), every frame transition $s \to s'$
+Across active gameplay (`OperMode = 1 ∧ OperTask = 3`), every frame transition $s \to s'$
 satisfies one of three exhaustive cases:
 
 1. *Normal physics step:* $-40 \le \text{Vx}(s') \le +40$ and
    $X_{\text{sub}}(s') - X_{\text{sub}}(s) \le \texttt{0x0280}$ (`2.50` px/frame).
 2. *Collision wall-ejection / springboard / vine edge cases:* SMB's collision, springboard scroll,
-   and vine routines can jump horizontal position or scroll `+4 px` on a single step (confirmed by the
+   and vine routines can jump `$0086` or scroll `+4 px` on a single step (confirmed by the
    `3.99B`-step attack campaign), so any sound progress measure must be amortized or case-split.
-3. *Area/pipe transition:* the mode task leaves active gameplay and resets the horizontal position to a destination entry.
+3. *Area/pipe transition:* `OperTask` leaves `0x03` and resets `$006D/$0086` to a destination entry.
 
 *Why the case split matters:* a naive speed bound `ΔX ≤ 2.5 px/f` is **false** (directly
 falsified in World 3-1 and on wall-clips). Encoding the sound potential (`lift-gap.md`) as
@@ -195,16 +194,16 @@ frame-rule bus:
 
 $$\Delta f_{\text{stage}} \;\ge\; \Delta f_{\text{phys}} + \big((\phi_0 - \Delta f_{\text{phys}}) \bmod 21\big)$$
 
-*(In `8-4`, touching the axe enters victory mode directly without waiting for the 21-frame bus;
+*(In `8-4`, touching the axe sets `OperMode = 2` directly without waiting for the 21-frame bus;
 pipes within a level also bypass the 21-step wait.)*
 
-**Target 14 — Scaling from `T = 155` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
+**Target 14 — Scaling from `T = 152` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
 The reduction pipeline itself is now **proved and discharged on `main`**:
 
-- **Theorem R1 (`R1Console.lower`, `R1Console.exact`, `R1Choices.span`, `R1Interval.checked`/`tight` — `Proved` on `main`, zero `Chips` premise):**
-  discharged from `crates/{cpu,ppu,cart,nes}` contracts; `R1Choices.span` covers both initial PPU status flags, arbitrary CIRAM/nametable RAM, OAM, palette, and APU parity (`CPU` RAM remains filled with `0`; `struct PowerOn` in `crates/nes/src/lib.rt` itself does not yet carry those extra fields).
+- **Theorem R1 (`R1Console.lower` & `R1Console.exact` — `Proved` on `main`, zero `Chips` premise):**
+  discharged from `crates/{cpu,ppu,cart,nes}` contracts; remaining scope to widen is `PowerOn` `vblank` / sprite-overflow flags (`#30`) and nametable RAM.
 - **Theorem R3 (`verify_certificate_claim` / `liftcheck` — `Proved` on `main`, byte-level parser contract closed):**
-  already verified **`T = 155` frames on the `from-start` clock** on the real SMB ROM using the hosted job's proof-checked binary (`577 s`, `782 MiB`, run `50652512381`). Remaining work for play-phase certificates (`16,398+ → T*`): add indirect-Y RAM range writes (~40–60 lines of proof), in-place `RamDelta` straight-line updates, and encode the `1.0B`-tested potential and relational counter domains as RLFT members.
+  already verified **`T = 152` frames on the `from-start` clock** on the real SMB ROM using the hosted job's proof-checked binary (`225 s`, `738 MiB`). Remaining work for play-phase certificates (`16,398+ → T*`): add indirect-Y RAM range writes (~40–60 lines of proof), in-place `RamDelta` straight-line updates, and encode the `1.0B`-tested potential and relational counter domains as RLFT members.
 
 **Target 15 — Global Optimality of *Super Mario Bros.* (`Ultimate Goal`)**
 In AnTT-style notation over the completed console specification:
@@ -233,9 +232,9 @@ for interactive proof-guided search.
 
 | Recording | What is overlaid on live gameplay | Proof interaction shown |
 | --- | --- | --- |
-| [smb-1-1-bound.gif](media/smb-1-1-bound.gif) | 6× pixel loupe on `X = 0x0028 → 0x0029`, subpixel accumulator, live BFS layer counts (`8 → 6,217`) | Exhaustive lower bound (`≥ 6f` for `+1 px`) colliding with the `>20k` frontier cap |
-| [smb-1-1-physics.gif](media/smb-1-1-physics.gif) | Max-speed forward cone (`vx ≤ +40`), Sprite-0 scanline `31`, 21-frame bus dial, live `64×32` 2 KiB RAM heatmap | How physics invariants, hardware proofs (`ObsEq`, `NROM`, `DMA`), and RAM activity meet on every frame |
-| [smb-8-4-axe.gif](media/smb-8-4-axe.gif) | Axe hitbox end condition ([optimality.md](optimality.md)), exact master-clock counter, 8-stage warp profile | Concrete upper-bound witness (`17,826 frames` / `6,370,407,156` master ticks) |
+| [smb-1-1-bound.gif](media/smb-1-1-bound.gif) | 6× pixel loupe on `X = 0x0028 → 0x0029`, subpixel accumulator `$0400`, live BFS layer counts (`8 → 6,217`) | Exhaustive lower bound (`≥ 6f` for `+1 px`) colliding with the `>20k` frontier cap |
+| [smb-1-1-physics.gif](media/smb-1-1-physics.gif) | Max-speed forward cone (`vx ≤ +40`), Sprite-0 scanline `31`, 21-frame bus dial (`$077F`), live `64×32` 2 KiB RAM heatmap | How physics invariants, hardware proofs (`ObsEq`, `NROM`, `DMA`), and RAM activity meet on every frame |
+| [smb-8-4-axe.gif](media/smb-8-4-axe.gif) | Axe hitbox goal predicate (`$0770 = 0x02 ∧ $075F = 0x07`), exact master-clock counter, 8-stage warp profile | Concrete upper-bound witness (`17,826 frames` / `6,370,407,156` master ticks) |
 
 ### Six Ways to Visualize Proof Structure on a Running Game
 
@@ -249,7 +248,7 @@ for interactive proof-guided search.
 2. **2 KiB RAM & 13 KiB State-Key Proof Heatmap (Observability & Taint View)**
    Render internal RAM (`$0000–$07FF`) as a `64×32` byte grid beside a chip-state strip,
    color-coded by proof role:
-   - **Emerald** — variables appearing in the goal or invariant predicate (velocity, horizontal page/pixel/subpixel, frame-rule countdown, mode, and world).
+   - **Emerald** — variables appearing in the goal or invariant predicate (`$0057`, `$006D`, `$0086`, `$0400`, `$077F`, `$0770`, `$075F`).
    - **Amber / Cyan** — hot bytes mutating this frame / causally reachable from `$4016` inputs.
    - **Masked / Dim** — state **proved irrelevant** by non-interference theorems (`55 / 101` APU fields via `Observability.antt`, host counters via `CountersDoNotSteer`, and 40 KiB immutable NROM).
    Watching the masked region grow as new non-interference theorems land makes state-space
@@ -263,7 +262,7 @@ for interactive proof-guided search.
    or a frontier survivor.
 
 4. **21-Frame-Rule Phase Wheel & Time-to-Bus Waterfall**
-   Pair the spinning interval-timer (`20 → 0`) phase wheel with a stage-by-stage bar chart comparing
+   Pair the spinning `$077F` (`20 → 0`) phase wheel with a stage-by-stage bar chart comparing
    each stage's **continuous physics lower bound** against its **bus-quantized lower bound**
    (highlighting the `0..20` waiting frames at the flagpole/pipe bus). This immediately shows
    which stages have slack inside a frame rule versus which are tight to the single frame.
@@ -297,12 +296,12 @@ flowchart BT
         R["crates/exact Direct.Answer (NO CPU premise) ✓"]
     end
 
-    subgraph Game["Layer 3 · Discharged R1, Verified R3 (T=155) & Potential"]
+    subgraph Game["Layer 3 · Discharged R1, Verified R3 (T=152) & Potential"]
         G1["+1px W1-1 local bound (6f, CI binary, no CPU hyp) ✓"]
         G2["Theorem R1: R1Console.lower / .exact ✓\n(Discharged on main; NO Chips premise!)"]
-        G4["Theorem R3: liftcheck Round 5 ✓\n(CI binary ACCEPTED T=155 from-start in 577s!)"]
+        G4["Theorem R3: liftcheck Round 5 ✓\n(CI binary ACCEPTED T=152 from-start in 225s!)"]
         G3["Play-Phase Potential & Attacks (Measured)\n16,398 potential · 3.99B attack steps"]
-        Certificate["Full-game RLFT play certificate\n(155 → 16,398+ → T*)"]
+        Certificate["Full-game RLFT play certificate\n(152 → 16,398+ → T*)"]
         U1["Upper Bound Witness\nTAS #1715: 17,826f / 17,809 L-steps ✓"]
     end
 
