@@ -1,0 +1,2417 @@
+#ifndef LIFT_VSA_ABS_STEP_H
+#define LIFT_VSA_ABS_STEP_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include "cpu6502.h"
+#include "rom.h"
+#include "domain.h"
+
+/*
+ * Abstract state and single-instruction abstract transfer function for the
+ * lifted NROM machine L (docs/optimality.md).
+ *
+ * Shared by both the fixpoint analyser (vsa.c) and the standalone certificate
+ * checker (check.c). Contains NO fixpoint, worklist, or partitioning logic.
+ */
+
+enum {
+    REG_NONE = -1,
+    REG_A    = 0,
+    REG_X    = 1,
+    REG_Y    = 2
+};
+
+/*
+ * Lightweight relational provenance carried within/across blocks to enable
+ * branch refinement (CMP/CPX/CPY, LDA+BEQ/BPL, AND#m+BEQ, BIT+BPL/BVS/BEQ,
+ * LSR/ASL+BCC/BCS, and indexed-element guards).
+ * Every field represents a sound predicate on concrete states; on join,
+ * disagreeing predicates drop to NONE (top).
+ */
+typedef struct {
+    int16_t reg_alias[3];     /* concrete RAM addr with reg == (ram[addr] + off) mod 256, or -1 */
+    uint8_t reg_alias_off[3]; /* additive offset for reg_alias[r] */
+    int8_t  nz_reg;           /* REG_A/X/Y matching N,Z flags, or -1 */
+    int16_t nz_ram;           /* concrete RAM addr matching N,Z flags, or -1 */
+    int8_t  cmp_reg;          /* REG_A/X/Y from last CMP/CPX/CPY, or -1 */
+    int16_t cmp_lhs_ram;      /* concrete RAM addr with cmp_reg == (ram + cmp_lhs_off), or -1 */
+    uint8_t cmp_lhs_off;      /* additive offset for cmp_lhs_ram */
+    int16_t cmp_rhs_ram;     /* concrete RAM addr of CMP RHS, or -1 */
+    Val     cmp_rhs_val;     /* abstract RHS of last CMP/CPX/CPY */
+    int16_t and_ram;         /* concrete RAM addr tested by AND #mask, or -1 */
+    uint8_t and_mask;        /* immediate mask of AND #mask */
+    int16_t bit_ram;         /* concrete RAM addr tested by BIT, or -1 */
+    int16_t carry_ram;       /* concrete RAM addr whose bit `carry_bit` == C, or -1 */
+    uint8_t carry_bit;       /* 0 (LSR/ROR) or 7 (ASL/ROL) */
+    /* Indexed element alias/guard: A/X/Y == ram[(idx_base + idx_reg) & 0x7FF] */
+    int8_t  idx_alias_val_reg; /* REG_A/X/Y holding loaded element, or -1 */
+    int8_t  idx_alias_reg;     /* REG_X or REG_Y, or -1 */
+    uint16_t idx_alias_base;   /* base address (< 0x2000) */
+    bool    idx_alias_zp;      /* true if wrap mod 256 (ZP,X / ZP,Y) */
+    /* Active guard after branching on an indexed element:
+     * ram[guard_base + guard_reg] in guard_val */
+    int8_t  idx_guard_reg;     /* REG_X or REG_Y, or -1 */
+    uint16_t idx_guard_base;
+    bool    idx_guard_zp;
+    Val     idx_guard_val;
+    /* Indexed ROM read provenance: val_reg == (ROM[base + idx_reg] & rom_mask)
+     * Enables backward refinement of idx_reg (and its RAM alias) on branches. */
+    int8_t   rom_val_reg;      /* REG_A/X/Y, or -1 */
+    int8_t   rom_idx_reg;      /* REG_X or REG_Y, or -1 */
+    int16_t  rom_idx_ram;      /* concrete RAM addr with idx_reg == (ram + rom_idx_ram_off), or -1 */
+    uint8_t  rom_idx_ram_off;  /* additive offset of rom_idx_ram */
+    bool     rom_is_izy;       /* true = ($zp),Y; false = rom_base,X/Y */
+    uint8_t  rom_zp;           /* zp if rom_is_izy */
+    uint16_t rom_base;         /* base if !rom_is_izy */
+    uint8_t  rom_mask;         /* post-shift mask on val_reg */
+    int8_t   rom_shift;        /* -7..+7: >0 means <<shift, <0 means >>(-shift) */
+    uint8_t  rom_add_off;      /* constant additive offset after shift+mask */
+    /* Spilled RAM-to-RAM ROM provenance (survives intermediate register/ROM reads) */
+    int16_t  srom_val_ram;     /* -1 if inactive */
+    int16_t  srom_idx_ram;
+    uint8_t  srom_idx_ram_off;
+    bool     srom_is_izy;
+    uint8_t  srom_zp;
+    uint16_t srom_base;
+    uint8_t  srom_mask;
+    int8_t   srom_shift;
+    uint8_t  srom_add_off;
+    /* ADC/SBC/Shift carry-split provenance: exact A values when C=0 vs C=1 */
+    bool     has_c_split;
+    Val      c_split_0;        /* exact possible A values when C == 0 */
+    Val      c_split_1;        /* exact possible A values when C == 1 */
+    /* CMP/CPX/CPY against indexed ROM table (ROM[base + idx_reg]) */
+    int8_t   cmp_rhs_rom_idx_reg; /* REG_X or REG_Y, or -1 */
+    int16_t  cmp_rhs_rom_idx_ram; /* RAM alias of cmp_rhs_rom_idx_reg, or -1 */
+    uint16_t cmp_rhs_rom_base;    /* ROM base >= $8000 */
+} Provenance;
+
+/* Paired 16-bit pointer set for zero-page indirect addressing ($zp),Y. */
+#define MAX_PTR16_SLOTS 8
+#define MAX_PTR16_VALS  64
+
+typedef struct {
+    uint8_t  zp;                     /* zero-page address (ptr is zp, zp+1) */
+    uint8_t  count;                  /* 0 = inactive/top; 1..MAX_PTR16_VALS = exact set */
+    uint16_t addrs[MAX_PTR16_VALS];  /* sorted unique 16-bit base addresses */
+} Ptr16Slot;
+
+typedef struct {
+    Val      a, x, y, s;
+    uint8_t  p_can0, p_can1;
+    Val      ram[2048];
+    /* Machine L NMI / $2002 side-condition tracking (docs/optimality.md sec 2):
+     *   nmi_en:       bit 0 = can be disabled, bit 1 = can be enabled
+     *   nmi_disabled: 1 iff EVERY path has disabled NMI in this handler
+     *   vbl_cleared:  1 iff EVERY path read $2002 while NMI was disabled
+     *                 since the last time NMI could have been enabled
+     *   in_reset:     1 during reset routine, 0 inside NMI handler / idle loop
+     */
+    uint8_t  nmi_en;
+    uint8_t  nmi_disabled;
+    uint8_t  vbl_cleared;
+    uint8_t  in_reset;
+    Provenance prov;
+    /* Optional paired 16-bit pointer tracking for selected ZP pairs */
+    uint8_t   ptr16_n;
+    Ptr16Slot ptr16[MAX_PTR16_SLOTS];
+} AbsState;
+
+/* Diagnostic / instrumentation flags emitted by a single abstract step. */
+typedef struct {
+    bool     illegal_op;
+    bool     out_of_rom;
+    bool     side_cond_fail;
+    bool     unbounded_write;
+    bool     stack_corrupt;
+    bool     indirect_jmp;
+    bool     unbounded_rts;
+    bool     oracle_read;
+    uint16_t oracle_addr;
+    bool     ram_written;
+    uint16_t write_min;
+    uint16_t write_max;
+    int      write_count;
+    bool     ram_read;
+    uint16_t read_min;
+    uint16_t read_max;
+    int      read_count;
+    bool     nmi_re_enabled;
+    bool     is_rti;
+} StepDiag;
+
+static inline void prov_clear(Provenance *p) {
+    p->reg_alias[0] = p->reg_alias[1] = p->reg_alias[2] = -1;
+    p->reg_alias_off[0] = p->reg_alias_off[1] = p->reg_alias_off[2] = 0;
+    p->nz_reg = -1;
+    p->nz_ram = -1;
+    p->cmp_reg = -1;
+    p->cmp_lhs_ram = -1;
+    p->cmp_lhs_off = 0;
+    p->cmp_rhs_ram = -1;
+    p->cmp_rhs_val = val_bot();
+    p->and_ram = -1;
+    p->and_mask = 0;
+    p->bit_ram = -1;
+    p->carry_ram = -1;
+    p->carry_bit = 0;
+    p->idx_alias_val_reg = -1;
+    p->idx_alias_reg = -1;
+    p->idx_alias_base = 0;
+    p->idx_alias_zp = false;
+    p->idx_guard_reg = -1;
+    p->idx_guard_base = 0;
+    p->idx_guard_zp = false;
+    p->idx_guard_val = val_top();
+    p->rom_val_reg = -1;
+    p->rom_idx_reg = -1;
+    p->rom_idx_ram = -1;
+    p->rom_idx_ram_off = 0;
+    p->rom_is_izy = false;
+    p->rom_zp = 0;
+    p->rom_base = 0;
+    p->rom_mask = 0xFFu;
+    p->rom_shift = 0;
+    p->rom_add_off = 0;
+    p->srom_val_ram = -1;
+    p->srom_idx_ram = -1;
+    p->srom_idx_ram_off = 0;
+    p->srom_is_izy = false;
+    p->srom_zp = 0;
+    p->srom_base = 0;
+    p->srom_mask = 0xFFu;
+    p->srom_shift = 0;
+    p->srom_add_off = 0;
+    p->has_c_split = false;
+    p->c_split_0 = val_bot();
+    p->c_split_1 = val_bot();
+    p->cmp_rhs_rom_idx_reg = -1;
+    p->cmp_rhs_rom_idx_ram = -1;
+    p->cmp_rhs_rom_base = 0;
+}
+
+static inline void abs_init_bot(AbsState *st) {
+    memset(st, 0, sizeof(*st));
+    st->nmi_disabled = 1;
+    st->vbl_cleared = 1;
+    prov_clear(&st->prov);
+}
+
+static inline void abs_init_power_on(AbsState *st) {
+    memset(st, 0, sizeof(*st));
+    st->a = val_const(0);
+    st->x = val_const(0);
+    st->y = val_const(0);
+    st->s = val_const(0xFDu);
+    uint8_t p0 = FLAG_I | FLAG_U;
+    st->p_can1 = p0;
+    st->p_can0 = (uint8_t)~p0;
+    for (int i = 0; i < 2048; i++) st->ram[i] = val_const(0);
+    st->nmi_en = 1; /* disabled at power-on */
+    st->nmi_disabled = 0;
+    st->vbl_cleared = 0;
+    st->in_reset = 1;
+    prov_clear(&st->prov);
+}
+
+static inline bool abs_is_bot(const AbsState *st) {
+    return val_is_bot(st->a);
+}
+
+/* Ptr16 helpers */
+static inline void ptr16_invalidate_zp(AbsState *st, uint8_t zp) {
+    for (int i = 0; i < st->ptr16_n; i++) {
+        uint8_t p = st->ptr16[i].zp;
+        if (zp == p || zp == (uint8_t)(p + 1u)) {
+            st->ptr16[i] = st->ptr16[st->ptr16_n - 1];
+            st->ptr16_n--;
+            i--;
+        }
+    }
+}
+
+static inline Ptr16Slot *ptr16_find(AbsState *st, uint8_t zp) {
+    for (int i = 0; i < st->ptr16_n; i++) {
+        if (st->ptr16[i].zp == zp) return &st->ptr16[i];
+    }
+    return NULL;
+}
+
+static inline const Ptr16Slot *ptr16_find_const(const AbsState *st, uint8_t zp) {
+    for (int i = 0; i < st->ptr16_n; i++) {
+        if (st->ptr16[i].zp == zp) return &st->ptr16[i];
+    }
+    return NULL;
+}
+
+static inline bool ptr16_slot_add(Ptr16Slot *sl, uint16_t addr) {
+    for (int i = 0; i < sl->count; i++) {
+        if (sl->addrs[i] == addr) return true;
+        if (sl->addrs[i] > addr) {
+            if (sl->count >= MAX_PTR16_VALS) return false;
+            memmove(&sl->addrs[i + 1], &sl->addrs[i], (size_t)(sl->count - i) * sizeof(uint16_t));
+            sl->addrs[i] = addr;
+            sl->count++;
+            return true;
+        }
+    }
+    if (sl->count >= MAX_PTR16_VALS) return false;
+    sl->addrs[sl->count++] = addr;
+    return true;
+}
+
+static inline void ptr16_set_const(AbsState *st, uint8_t zp, uint16_t addr) {
+    Ptr16Slot *sl = ptr16_find(st, zp);
+    if (!sl) {
+        if (st->ptr16_n >= MAX_PTR16_SLOTS) return;
+        sl = &st->ptr16[st->ptr16_n++];
+        sl->zp = zp;
+    }
+    sl->count = 1;
+    sl->addrs[0] = addr;
+}
+
+static inline bool ptr16_join_slots(Ptr16Slot *dst, const Ptr16Slot *src) {
+    for (int i = 0; i < src->count; i++) {
+        if (!ptr16_slot_add(dst, src->addrs[i])) return false;
+    }
+    return true;
+}
+
+static inline bool ptr16_slot_subset(const Ptr16Slot *a, const Ptr16Slot *b) {
+    int j = 0;
+    for (int i = 0; i < a->count; i++) {
+        while (j < b->count && b->addrs[j] < a->addrs[i]) j++;
+        if (j >= b->count || b->addrs[j] != a->addrs[i]) return false;
+    }
+    return true;
+}
+
+static inline void prov_join(Provenance *dst, const Provenance *src) {
+    for (int r = 0; r < 3; r++) {
+        if (dst->reg_alias[r] != src->reg_alias[r] ||
+            (dst->reg_alias[r] != -1 && dst->reg_alias_off[r] != src->reg_alias_off[r])) {
+            dst->reg_alias[r] = -1;
+            dst->reg_alias_off[r] = 0;
+        }
+    }
+    if (dst->nz_reg != src->nz_reg) dst->nz_reg = -1;
+    if (dst->nz_ram != src->nz_ram) dst->nz_ram = -1;
+    if (dst->cmp_reg != src->cmp_reg) {
+        dst->cmp_reg = -1;
+        dst->cmp_lhs_ram = -1;
+        dst->cmp_lhs_off = 0;
+        dst->cmp_rhs_ram = -1;
+        dst->cmp_rhs_val = val_bot();
+    } else if (dst->cmp_reg != -1) {
+        if (dst->cmp_lhs_ram != src->cmp_lhs_ram ||
+            (dst->cmp_lhs_ram != -1 && dst->cmp_lhs_off != src->cmp_lhs_off)) {
+            dst->cmp_lhs_ram = -1;
+            dst->cmp_lhs_off = 0;
+        }
+        if (dst->cmp_rhs_ram != src->cmp_rhs_ram) dst->cmp_rhs_ram = -1;
+        dst->cmp_rhs_val = val_join(dst->cmp_rhs_val, src->cmp_rhs_val);
+    }
+    if (dst->and_ram != src->and_ram || dst->and_mask != src->and_mask) {
+        dst->and_ram = -1;
+        dst->and_mask = 0;
+    }
+    if (dst->bit_ram != src->bit_ram) dst->bit_ram = -1;
+    if (dst->carry_ram != src->carry_ram || dst->carry_bit != src->carry_bit) {
+        dst->carry_ram = -1;
+        dst->carry_bit = 0;
+    }
+    if (dst->idx_alias_val_reg != src->idx_alias_val_reg ||
+        dst->idx_alias_reg != src->idx_alias_reg ||
+        dst->idx_alias_base != src->idx_alias_base ||
+        dst->idx_alias_zp != src->idx_alias_zp) {
+        dst->idx_alias_val_reg = -1;
+        dst->idx_alias_reg = -1;
+    }
+    if (dst->idx_guard_reg != src->idx_guard_reg ||
+        dst->idx_guard_base != src->idx_guard_base ||
+        dst->idx_guard_zp != src->idx_guard_zp) {
+        dst->idx_guard_reg = -1;
+    } else if (dst->idx_guard_reg != -1) {
+        dst->idx_guard_val = val_join(dst->idx_guard_val, src->idx_guard_val);
+    }
+    if (dst->rom_val_reg != src->rom_val_reg ||
+        dst->rom_is_izy != src->rom_is_izy ||
+        dst->rom_zp != src->rom_zp ||
+        dst->rom_base != src->rom_base ||
+        dst->rom_mask != src->rom_mask ||
+        dst->rom_shift != src->rom_shift ||
+        dst->rom_add_off != src->rom_add_off) {
+        dst->rom_val_reg = -1;
+        dst->rom_idx_reg = -1;
+        dst->rom_idx_ram = -1;
+        dst->rom_idx_ram_off = 0;
+    } else {
+        if (dst->rom_idx_reg != src->rom_idx_reg) dst->rom_idx_reg = -1;
+        if (dst->rom_idx_ram != src->rom_idx_ram ||
+            (dst->rom_idx_ram != -1 && dst->rom_idx_ram_off != src->rom_idx_ram_off)) {
+            dst->rom_idx_ram = -1;
+            dst->rom_idx_ram_off = 0;
+        }
+        if (dst->rom_idx_reg == -1 && dst->rom_idx_ram == -1) dst->rom_val_reg = -1;
+    }
+    if (dst->srom_val_ram != src->srom_val_ram ||
+        dst->srom_idx_ram != src->srom_idx_ram ||
+        dst->srom_idx_ram_off != src->srom_idx_ram_off ||
+        dst->srom_is_izy != src->srom_is_izy ||
+        dst->srom_zp != src->srom_zp ||
+        dst->srom_base != src->srom_base ||
+        dst->srom_mask != src->srom_mask ||
+        dst->srom_shift != src->srom_shift ||
+        dst->srom_add_off != src->srom_add_off) {
+        dst->srom_val_ram = -1;
+        dst->srom_idx_ram = -1;
+        dst->srom_idx_ram_off = 0;
+    }
+    if (!dst->has_c_split || !src->has_c_split) {
+        dst->has_c_split = false;
+        dst->c_split_0 = val_bot();
+        dst->c_split_1 = val_bot();
+    } else {
+        dst->c_split_0 = val_join(dst->c_split_0, src->c_split_0);
+        dst->c_split_1 = val_join(dst->c_split_1, src->c_split_1);
+    }
+    if (dst->cmp_rhs_rom_idx_reg != src->cmp_rhs_rom_idx_reg ||
+        dst->cmp_rhs_rom_base != src->cmp_rhs_rom_base) {
+        dst->cmp_rhs_rom_idx_reg = -1;
+        dst->cmp_rhs_rom_idx_ram = -1;
+    } else if (dst->cmp_rhs_rom_idx_ram != src->cmp_rhs_rom_idx_ram) {
+        dst->cmp_rhs_rom_idx_ram = -1;
+    }
+}
+
+static inline bool prov_subset(const Provenance *a, const Provenance *b) {
+    for (int r = 0; r < 3; r++) {
+        if (b->reg_alias[r] != -1 &&
+            (a->reg_alias[r] != b->reg_alias[r] || a->reg_alias_off[r] != b->reg_alias_off[r]))
+            return false;
+    }
+    if (b->nz_reg != -1 && a->nz_reg != b->nz_reg) return false;
+    if (b->nz_ram != -1 && a->nz_ram != b->nz_ram) return false;
+    if (b->cmp_reg != -1) {
+        if (a->cmp_reg != b->cmp_reg) return false;
+        if (b->cmp_lhs_ram != -1 &&
+            (a->cmp_lhs_ram != b->cmp_lhs_ram || a->cmp_lhs_off != b->cmp_lhs_off))
+            return false;
+        if (b->cmp_rhs_ram != -1 && a->cmp_rhs_ram != b->cmp_rhs_ram) return false;
+        if (!val_subset(a->cmp_rhs_val, b->cmp_rhs_val)) return false;
+    }
+    if (b->and_ram != -1 && (a->and_ram != b->and_ram || a->and_mask != b->and_mask)) return false;
+    if (b->bit_ram != -1 && a->bit_ram != b->bit_ram) return false;
+    if (b->carry_ram != -1 && (a->carry_ram != b->carry_ram || a->carry_bit != b->carry_bit)) return false;
+    if (b->idx_alias_val_reg != -1) {
+        if (a->idx_alias_val_reg != b->idx_alias_val_reg ||
+            a->idx_alias_reg != b->idx_alias_reg ||
+            a->idx_alias_base != b->idx_alias_base ||
+            a->idx_alias_zp != b->idx_alias_zp) return false;
+    }
+    if (b->idx_guard_reg != -1) {
+        if (a->idx_guard_reg != b->idx_guard_reg ||
+            a->idx_guard_base != b->idx_guard_base ||
+            a->idx_guard_zp != b->idx_guard_zp ||
+            !val_subset(a->idx_guard_val, b->idx_guard_val)) return false;
+    }
+    if (b->rom_val_reg != -1) {
+        if (a->rom_val_reg != b->rom_val_reg ||
+            a->rom_is_izy != b->rom_is_izy ||
+            a->rom_zp != b->rom_zp ||
+            a->rom_base != b->rom_base ||
+            a->rom_mask != b->rom_mask ||
+            a->rom_shift != b->rom_shift ||
+            a->rom_add_off != b->rom_add_off) return false;
+        if (b->rom_idx_reg != -1 && a->rom_idx_reg != b->rom_idx_reg) return false;
+        if (b->rom_idx_ram != -1 &&
+            (a->rom_idx_ram != b->rom_idx_ram || a->rom_idx_ram_off != b->rom_idx_ram_off))
+            return false;
+    }
+    if (b->srom_val_ram != -1) {
+        if (a->srom_val_ram != b->srom_val_ram ||
+            a->srom_idx_ram != b->srom_idx_ram ||
+            a->srom_idx_ram_off != b->srom_idx_ram_off ||
+            a->srom_is_izy != b->srom_is_izy ||
+            a->srom_zp != b->srom_zp ||
+            a->srom_base != b->srom_base ||
+            a->srom_mask != b->srom_mask ||
+            a->srom_shift != b->srom_shift ||
+            a->srom_add_off != b->srom_add_off) return false;
+    }
+    if (b->has_c_split) {
+        if (!a->has_c_split ||
+            !val_subset(a->c_split_0, b->c_split_0) ||
+            !val_subset(a->c_split_1, b->c_split_1)) return false;
+    }
+    if (b->cmp_rhs_rom_idx_reg != -1) {
+        if (a->cmp_rhs_rom_idx_reg != b->cmp_rhs_rom_idx_reg ||
+            a->cmp_rhs_rom_base != b->cmp_rhs_rom_base) return false;
+        if (b->cmp_rhs_rom_idx_ram != -1 && a->cmp_rhs_rom_idx_ram != b->cmp_rhs_rom_idx_ram)
+            return false;
+    }
+    return true;
+}
+
+/* Returns true iff dst changed. */
+static inline bool abs_join(AbsState *dst, const AbsState *src) {
+    if (abs_is_bot(src)) return false;
+    if (abs_is_bot(dst)) {
+        *dst = *src;
+        return true;
+    }
+    bool changed = false;
+    Val na = val_join(dst->a, src->a); if (!val_eq(na, dst->a)) { dst->a = na; changed = true; }
+    Val nx = val_join(dst->x, src->x); if (!val_eq(nx, dst->x)) { dst->x = nx; changed = true; }
+    Val ny = val_join(dst->y, src->y); if (!val_eq(ny, dst->y)) { dst->y = ny; changed = true; }
+    Val ns = val_join(dst->s, src->s); if (!val_eq(ns, dst->s)) { dst->s = ns; changed = true; }
+    uint8_t nc0 = (uint8_t)(dst->p_can0 | src->p_can0);
+    uint8_t nc1 = (uint8_t)(dst->p_can1 | src->p_can1);
+    if (nc0 != dst->p_can0 || nc1 != dst->p_can1) {
+        dst->p_can0 = nc0; dst->p_can1 = nc1; changed = true;
+    }
+    for (int i = 0; i < 2048; i++) {
+        uint64_t w0 = dst->ram[i].w[0] | src->ram[i].w[0];
+        uint64_t w1 = dst->ram[i].w[1] | src->ram[i].w[1];
+        uint64_t w2 = dst->ram[i].w[2] | src->ram[i].w[2];
+        uint64_t w3 = dst->ram[i].w[3] | src->ram[i].w[3];
+        if (w0 != dst->ram[i].w[0] || w1 != dst->ram[i].w[1] ||
+            w2 != dst->ram[i].w[2] || w3 != dst->ram[i].w[3]) {
+            dst->ram[i].w[0] = w0;
+            dst->ram[i].w[1] = w1;
+            dst->ram[i].w[2] = w2;
+            dst->ram[i].w[3] = w3;
+            changed = true;
+        }
+    }
+    uint8_t nen = (uint8_t)(dst->nmi_en | src->nmi_en);
+    uint8_t ndis = (uint8_t)(dst->nmi_disabled & src->nmi_disabled);
+    uint8_t vclr = (uint8_t)(dst->vbl_cleared & src->vbl_cleared);
+    uint8_t inr  = (uint8_t)(dst->in_reset | src->in_reset);
+    if (nen != dst->nmi_en || ndis != dst->nmi_disabled ||
+        vclr != dst->vbl_cleared || inr != dst->in_reset) {
+        dst->nmi_en = nen; dst->nmi_disabled = ndis;
+        dst->vbl_cleared = vclr; dst->in_reset = inr;
+        changed = true;
+    }
+    Provenance old_prov = dst->prov;
+    prov_join(&dst->prov, &src->prov);
+    if (memcmp(&old_prov, &dst->prov, sizeof(Provenance)) != 0) changed = true;
+
+    /* Join ptr16 slots: keep only zp slots present in BOTH and whose union fits */
+    for (int i = 0; i < dst->ptr16_n; i++) {
+        const Ptr16Slot *ss = ptr16_find_const(src, dst->ptr16[i].zp);
+        if (!ss) {
+            dst->ptr16[i] = dst->ptr16[dst->ptr16_n - 1];
+            dst->ptr16_n--;
+            i--;
+            changed = true;
+        } else {
+            uint8_t old_cnt = dst->ptr16[i].count;
+            if (!ptr16_join_slots(&dst->ptr16[i], ss)) {
+                dst->ptr16[i] = dst->ptr16[dst->ptr16_n - 1];
+                dst->ptr16_n--;
+                i--;
+                changed = true;
+            } else if (dst->ptr16[i].count != old_cnt) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+static inline bool abs_subset(const AbsState *a, const AbsState *b) {
+    if (abs_is_bot(a)) return true;
+    if (abs_is_bot(b)) return false;
+    if (!val_subset(a->a, b->a) || !val_subset(a->x, b->x) ||
+        !val_subset(a->y, b->y) || !val_subset(a->s, b->s)) return false;
+    if ((a->p_can0 & (uint8_t)~b->p_can0) != 0 ||
+        (a->p_can1 & (uint8_t)~b->p_can1) != 0) return false;
+    for (int i = 0; i < 2048; i++) {
+        if (!val_subset(a->ram[i], b->ram[i])) return false;
+    }
+    if ((a->nmi_en & (uint8_t)~b->nmi_en) != 0) return false;
+    if (b->nmi_disabled && !a->nmi_disabled) return false;
+    if (b->vbl_cleared && !a->vbl_cleared) return false;
+    if (a->in_reset && !b->in_reset) return false;
+    if (!prov_subset(&a->prov, &b->prov)) return false;
+    for (int i = 0; i < b->ptr16_n; i++) {
+        const Ptr16Slot *sa = ptr16_find_const(a, b->ptr16[i].zp);
+        if (!sa || !ptr16_slot_subset(sa, &b->ptr16[i])) return false;
+    }
+    return true;
+}
+
+/* Provenance invalidation helpers */
+static inline void prov_kill_reg(Provenance *p, int reg) {
+    if (reg >= 0 && reg < 3) { p->reg_alias[reg] = -1; p->reg_alias_off[reg] = 0; }
+    if (p->nz_reg == reg) p->nz_reg = -1;
+    if (p->cmp_reg == reg) { p->cmp_reg = -1; p->cmp_lhs_ram = -1; p->cmp_rhs_ram = -1; }
+    if (p->idx_alias_val_reg == reg || p->idx_alias_reg == reg) {
+        p->idx_alias_val_reg = -1;
+        p->idx_alias_reg = -1;
+    }
+    if (p->idx_guard_reg == reg) {
+        p->idx_guard_reg = -1;
+    }
+    if (p->rom_val_reg == reg) p->rom_val_reg = -1;
+    if (p->rom_idx_reg == reg) p->rom_idx_reg = -1;
+    if (p->rom_val_reg == -1 || (p->rom_idx_reg == -1 && p->rom_idx_ram == -1)) {
+        p->rom_val_reg = -1;
+        p->rom_idx_reg = -1;
+        p->rom_idx_ram = -1;
+        p->rom_idx_ram_off = 0;
+    }
+    if (reg == REG_A) p->has_c_split = false;
+    if (p->cmp_rhs_rom_idx_reg == reg) {
+        p->cmp_rhs_rom_idx_reg = -1;
+        p->cmp_rhs_rom_idx_ram = -1;
+    }
+}
+
+static inline void prov_kill_ram(Provenance *p, uint16_t ram_addr) {
+    int16_t a = (int16_t)(ram_addr & 0x07FFu);
+    for (int r = 0; r < 3; r++) if (p->reg_alias[r] == a) { p->reg_alias[r] = -1; p->reg_alias_off[r] = 0; }
+    if (p->nz_ram == a) p->nz_ram = -1;
+    if (p->cmp_lhs_ram == a) p->cmp_lhs_ram = -1;
+    if (p->cmp_rhs_ram == a) p->cmp_rhs_ram = -1;
+    if (p->and_ram == a) p->and_ram = -1;
+    if (p->bit_ram == a) p->bit_ram = -1;
+    if (p->carry_ram == a) p->carry_ram = -1;
+    if (p->rom_idx_ram == a) { p->rom_idx_ram = -1; p->rom_idx_ram_off = 0; }
+    if (p->cmp_rhs_rom_idx_ram == a) p->cmp_rhs_rom_idx_ram = -1;
+    if (p->rom_val_reg != -1 &&
+        ((p->rom_is_izy && (a == p->rom_zp || a == (uint8_t)(p->rom_zp + 1u))) ||
+         (p->rom_idx_reg == -1 && p->rom_idx_ram == -1))) {
+        p->rom_val_reg = -1;
+        p->rom_idx_reg = -1;
+        p->rom_idx_ram = -1;
+        p->rom_idx_ram_off = 0;
+    }
+    if (p->srom_val_ram != -1 &&
+        (a == p->srom_val_ram || a == p->srom_idx_ram ||
+         (p->srom_is_izy && (a == p->srom_zp || a == (uint8_t)(p->srom_zp + 1u))))) {
+        p->srom_val_ram = -1;
+        p->srom_idx_ram = -1;
+        p->srom_idx_ram_off = 0;
+    }
+    if (p->idx_alias_val_reg != -1) {
+        /* Soundly invalidate if write could overlap indexed array */
+        uint16_t b = p->idx_alias_base;
+        if (p->idx_alias_zp ? (a < 256) : (((uint16_t)a - (b & 0x07FFu)) & 0x07FFu) < 256u) {
+            p->idx_alias_val_reg = -1;
+            p->idx_alias_reg = -1;
+        }
+    }
+    if (p->idx_guard_reg != -1) {
+        uint16_t b = p->idx_guard_base;
+        if (p->idx_guard_zp ? (a < 256) : (((uint16_t)a - (b & 0x07FFu)) & 0x07FFu) < 256u) {
+            p->idx_guard_reg = -1;
+        }
+    }
+}
+
+static inline void prov_kill_flags_nz(Provenance *p) {
+    p->nz_reg = -1;
+    p->nz_ram = -1;
+    p->cmp_reg = -1;
+    p->cmp_lhs_ram = -1;
+    p->cmp_rhs_ram = -1;
+    p->and_ram = -1;
+    p->bit_ram = -1;
+    p->cmp_rhs_rom_idx_reg = -1;
+    p->cmp_rhs_rom_idx_ram = -1;
+}
+
+static inline void prov_kill_flag_c(Provenance *p) {
+    p->cmp_reg = -1;
+    p->cmp_lhs_ram = -1;
+    p->cmp_rhs_ram = -1;
+    p->carry_ram = -1;
+    p->has_c_split = false;
+    p->cmp_rhs_rom_idx_reg = -1;
+    p->cmp_rhs_rom_idx_ram = -1;
+}
+
+static inline void prov_kill_flag_v(Provenance *p) {
+    p->bit_ram = -1;
+}
+
+/* Flag helpers */
+static inline void abs_set_flag(AbsState *st, uint8_t mask, bool can0, bool can1) {
+    if (can0) st->p_can0 |= mask; else st->p_can0 &= (uint8_t)~mask;
+    if (can1) st->p_can1 |= mask; else st->p_can1 &= (uint8_t)~mask;
+}
+
+static inline void abs_set_nz(AbsState *st, Val v) {
+    bool z1 = val_has(v, 0);
+    bool z0 = !val_is_bot(v) && !(v.w[0] == 1ULL && (v.w[1] | v.w[2] | v.w[3]) == 0);
+    bool n0 = (v.w[0] | v.w[1]) != 0;
+    bool n1 = (v.w[2] | v.w[3]) != 0;
+    abs_set_flag(st, FLAG_Z, z0, z1);
+    abs_set_flag(st, FLAG_N, n0, n1);
+}
+
+static inline Val *abs_reg_ptr(AbsState *st, int reg) {
+    if (reg == REG_A) return &st->a;
+    if (reg == REG_X) return &st->x;
+    return &st->y;
+}
+
+/* Concrete single-address read in L */
+static inline Val abs_read_addr(AbsState *st, const NromRom *rom, uint16_t addr,
+                                bool is_single_addr, StepDiag *diag) {
+    if (addr < 0x2000u) {
+        uint16_t r = addr & 0x07FFu;
+        if (diag) {
+            if (!diag->ram_read) { diag->ram_read = true; diag->read_min = diag->read_max = r; }
+            else { if (r < diag->read_min) diag->read_min = r; if (r > diag->read_max) diag->read_max = r; }
+            diag->read_count++;
+        }
+        return st->ram[r];
+    }
+    if (addr >= 0x8000u) {
+        return val_const(nrom_read(rom, addr));
+    }
+    if (addr >= 0x2000u && addr < 0x4000u && (addr & 7u) == 2u) {
+        /* $2002 read: clears VBL if MUST-read while NMI is MUST-disabled */
+        if (is_single_addr && st->nmi_en == 1) {
+            st->vbl_cleared = 1;
+        }
+    }
+    if (diag) {
+        diag->oracle_read = true;
+        diag->oracle_addr = addr;
+    }
+    /* Non-RAM/ROM reads (PPU, APU, controllers, open bus) return arbitrary byte */
+    return val_top();
+}
+
+/* Concrete single-address write in L */
+static inline void abs_write_addr(AbsState *st, uint16_t addr, Val v,
+                                  bool strong, StepDiag *diag) {
+    if (addr < 0x2000u) {
+        uint16_t r = addr & 0x07FFu;
+        if (diag) {
+            if (!diag->ram_written) { diag->ram_written = true; diag->write_min = diag->write_max = r; }
+            else { if (r < diag->write_min) diag->write_min = r; if (r > diag->write_max) diag->write_max = r; }
+            diag->write_count++;
+        }
+        if (strong) {
+            st->ram[r] = v;
+        } else {
+            st->ram[r] = val_join(st->ram[r], v);
+        }
+        prov_kill_ram(&st->prov, r);
+        if (r < 256u) {
+            ptr16_invalidate_zp(st, (uint8_t)r);
+            /* If both zp and zp+1 are now singletons, or zp-1 and zp are singletons,
+               we don't even need ptr16 for singletons, only for multi-valued sets. */
+        }
+        return;
+    }
+    if (addr >= 0x2000u && addr < 0x4000u && (addr & 7u) == 0u) {
+        /* $2000 PPUCTRL write: bit 7 enables/disables NMI */
+        bool bit7_can0 = (v.w[0] | v.w[1]) != 0;
+        bool bit7_can1 = (v.w[2] | v.w[3]) != 0;
+        if (strong) {
+            if (bit7_can1) {
+                if (!st->in_reset) {
+                    if (!st->nmi_disabled || !st->vbl_cleared) {
+                        if (diag) diag->side_cond_fail = true;
+                    }
+                    if (diag) diag->nmi_re_enabled = true;
+                }
+            }
+            if (bit7_can0 && !bit7_can1) {
+                if (st->nmi_en & 2u) st->vbl_cleared = 0;
+                st->nmi_en = 1;
+                st->nmi_disabled = 1;
+            } else if (bit7_can1 && !bit7_can0) {
+                st->nmi_en = 2;
+            } else if (bit7_can0 && bit7_can1) {
+                if (st->nmi_en & 2u) st->vbl_cleared = 0;
+                st->nmi_en = 3;
+            }
+        } else {
+            if (bit7_can0) {
+                if (st->nmi_en & 2u) st->vbl_cleared = 0;
+                st->nmi_en |= 1u;
+            }
+            if (bit7_can1) {
+                if (!st->in_reset && (!st->nmi_disabled || !st->vbl_cleared)) {
+                    if (diag) diag->side_cond_fail = true;
+                }
+                st->nmi_en |= 2u;
+                if (diag && !st->in_reset) diag->nmi_re_enabled = true;
+            }
+        }
+    }
+}
+
+/* Stack push / pull */
+static inline void abs_push(AbsState *st, Val v, StepDiag *diag) {
+    uint8_t sc;
+    if (val_is_const(st->s, &sc)) {
+        abs_write_addr(st, (uint16_t)(0x0100u | sc), v, true, diag);
+        st->s = val_const((uint8_t)(sc - 1u));
+    } else {
+        for (int i = 0; i < 4; i++) {
+            uint64_t m = st->s.w[i];
+            while (m) {
+                int b = __builtin_ctzll(m); m &= m - 1;
+                uint8_t sv = (uint8_t)((i << 6) | b);
+                abs_write_addr(st, (uint16_t)(0x0100u | sv), v, false, diag);
+            }
+        }
+        st->s = val_rotr(st->s, 1);
+    }
+}
+
+static inline Val abs_pull(AbsState *st, const NromRom *rom, StepDiag *diag) {
+    st->s = val_rotl(st->s, 1);
+    uint8_t sc;
+    if (val_is_const(st->s, &sc)) {
+        return abs_read_addr(st, rom, (uint16_t)(0x0100u | sc), true, diag);
+    }
+    Val r = val_bot();
+    for (int i = 0; i < 4; i++) {
+        uint64_t m = st->s.w[i];
+        while (m) {
+            int b = __builtin_ctzll(m); m &= m - 1;
+            uint8_t sv = (uint8_t)((i << 6) | b);
+            r = val_join(r, abs_read_addr(st, rom, (uint16_t)(0x0100u | sv), false, diag));
+        }
+    }
+    return r;
+}
+
+/* NMI entry transition from idle_pc state to nmi_vec state */
+static inline void abs_nmi_entry(const AbsState *in, uint16_t idle_pc, AbsState *out, StepDiag *diag) {
+    *out = *in;
+    out->in_reset = 0;
+    /* Require NMI enabled at idle_pc */
+    if ((out->nmi_en & 1u) != 0) {
+        if (diag) diag->side_cond_fail = true;
+    }
+    out->nmi_en = 2; /* enabled upon entry */
+    out->nmi_disabled = 0;
+    out->vbl_cleared = 0;
+    /* Push PC hi, PC lo, P (with U=1, B=0) */
+    abs_push(out, val_const((uint8_t)(idle_pc >> 8)), diag);
+    abs_push(out, val_const((uint8_t)(idle_pc & 0xFFu)), diag);
+    Val pv = val_bot();
+    /* Enumerate all P bytes consistent with (p_can0, p_can1) with U=1, B=0 */
+    uint8_t must1 = (uint8_t)((out->p_can1 & (uint8_t)~out->p_can0) | FLAG_U);
+    must1 &= (uint8_t)~FLAG_B;
+    uint8_t free_bits = (uint8_t)((out->p_can0 & out->p_can1) & (uint8_t)~(FLAG_U | FLAG_B));
+    for (int p = 0; p < 256; p++) {
+        if (((p & (uint8_t)~free_bits) == must1)) {
+            val_set(&pv, (uint8_t)p);
+        }
+    }
+    abs_push(out, pv, diag);
+    abs_set_flag(out, FLAG_I, false, true);
+    prov_clear(&out->prov);
+}
+
+static inline uint8_t rom_apply_transform(uint8_t b, int8_t shift, uint8_t mask) {
+    if (shift > 0) b = (uint8_t)(b << shift);
+    else if (shift < 0) b = (uint8_t)(b >> (-shift));
+    return (uint8_t)(b & mask);
+}
+
+/* Backward inverse refinement of an index register/RAM from a refined indexed ROM read. */
+static inline bool abs_refine_rom_idx(AbsState *st, const NromRom *rom, Val refined_val) {
+    Provenance *p = &st->prov;
+    if (p->rom_val_reg == -1 || (p->rom_idx_reg == -1 && p->rom_idx_ram == -1)) return true;
+    Val cur_idx;
+    if (p->rom_idx_reg != -1) {
+        cur_idx = *abs_reg_ptr(st, p->rom_idx_reg);
+        if (p->rom_idx_ram != -1) {
+            cur_idx = val_meet(cur_idx, val_rotl(st->ram[p->rom_idx_ram], p->rom_idx_ram_off));
+        }
+    } else {
+        cur_idx = val_rotl(st->ram[p->rom_idx_ram], p->rom_idx_ram_off);
+    }
+    Val new_idx = val_bot();
+    uint8_t mask = p->rom_mask;
+    int8_t shift = p->rom_shift;
+    uint8_t add_off = p->rom_add_off;
+
+    if (p->rom_is_izy) {
+        const Ptr16Slot *ps = ptr16_find_const(st, p->rom_zp);
+        if (ps && ps->count > 0) {
+            /* Check all bases are in ROM ($8000-$FFFF) */
+            for (int i = 0; i < ps->count; i++) {
+                if (ps->addrs[i] < 0x8000u) return true;
+            }
+            for (int w = 0; w < 4; w++) {
+                uint64_t m = cur_idx.w[w];
+                while (m) {
+                    int b = __builtin_ctzll(m); m &= m - 1;
+                    uint8_t iv = (uint8_t)((w << 6) | b);
+                    for (int pi = 0; pi < ps->count; pi++) {
+                        uint16_t a = (uint16_t)(ps->addrs[pi] + iv);
+                        uint8_t tv = (uint8_t)(rom_apply_transform(nrom_read(rom, a), shift, mask) + add_off);
+                        if (a < 0x8000u || val_has(refined_val, tv)) {
+                            val_set(&new_idx, iv);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            Val lo = st->ram[p->rom_zp];
+            Val hi = st->ram[(uint8_t)(p->rom_zp + 1u)];
+            /* Only refine if all high bytes are ROM (>= 0x80) and set is small */
+            if ((hi.w[0] | hi.w[1]) != 0) return true;
+            if (val_count(lo) * val_count(hi) > 64) return true;
+            for (int w = 0; w < 4; w++) {
+                uint64_t m = cur_idx.w[w];
+                while (m) {
+                    int b = __builtin_ctzll(m); m &= m - 1;
+                    uint8_t iv = (uint8_t)((w << 6) | b);
+                    bool ok = false;
+                    for (int ih = 2; ih < 4 && !ok; ih++) {
+                        uint64_t mh = hi.w[ih];
+                        while (mh && !ok) {
+                            int bh = __builtin_ctzll(mh); mh &= mh - 1;
+                            uint8_t h = (uint8_t)((ih << 6) | bh);
+                            for (int il = 0; il < 4 && !ok; il++) {
+                                uint64_t ml = lo.w[il];
+                                while (ml) {
+                                    int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                    uint8_t l = (uint8_t)((il << 6) | bl);
+                                    uint16_t a = (uint16_t)((uint16_t)(l | ((uint16_t)h << 8)) + iv);
+                                    uint8_t tv = (uint8_t)(rom_apply_transform(nrom_read(rom, a), shift, mask) + add_off);
+                                    if (a < 0x8000u || val_has(refined_val, tv)) {
+                                        ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (ok) val_set(&new_idx, iv);
+                }
+            }
+        }
+    } else {
+        if (p->rom_base < 0x8000u) return true;
+        for (int w = 0; w < 4; w++) {
+            uint64_t m = cur_idx.w[w];
+            while (m) {
+                int b = __builtin_ctzll(m); m &= m - 1;
+                uint8_t iv = (uint8_t)((w << 6) | b);
+                uint16_t a = (uint16_t)(p->rom_base + iv);
+                uint8_t tv = (uint8_t)(rom_apply_transform(nrom_read(rom, a), shift, mask) + add_off);
+                if (a < 0x8000u || val_has(refined_val, tv)) {
+                    val_set(&new_idx, iv);
+                }
+            }
+        }
+    }
+    if (val_is_bot(new_idx)) return false;
+    if (p->rom_idx_reg != -1) *abs_reg_ptr(st, p->rom_idx_reg) = new_idx;
+    if (p->rom_idx_ram != -1) {
+        st->ram[p->rom_idx_ram] = val_meet(st->ram[p->rom_idx_ram], val_rotr(new_idx, p->rom_idx_ram_off));
+        if (val_is_bot(st->ram[p->rom_idx_ram])) return false;
+    }
+    return true;
+}
+
+/* Refine state on a branch condition (taken vs not-taken). Returns false if unreachable (bot). */
+static inline bool abs_refine_branch(AbsState *st, const NromRom *rom, OpKind br_op, bool taken) {
+    uint8_t flag = 0;
+    bool want1 = false;
+    switch (br_op) {
+        case OP_BPL: flag = FLAG_N; want1 = !taken; break;
+        case OP_BMI: flag = FLAG_N; want1 =  taken; break;
+        case OP_BVC: flag = FLAG_V; want1 = !taken; break;
+        case OP_BVS: flag = FLAG_V; want1 =  taken; break;
+        case OP_BCC: flag = FLAG_C; want1 = !taken; break;
+        case OP_BCS: flag = FLAG_C; want1 =  taken; break;
+        case OP_BNE: flag = FLAG_Z; want1 = !taken; break;
+        case OP_BEQ: flag = FLAG_Z; want1 =  taken; break;
+        default: return true;
+    }
+    /* Check if the branch direction is feasible */
+    if (want1 && !(st->p_can1 & flag)) return false;
+    if (!want1 && !(st->p_can0 & flag)) return false;
+    abs_set_flag(st, flag, !want1, want1);
+
+    Provenance *p = &st->prov;
+
+    /* 1. Refinement from CMP / CPX / CPY */
+    if (p->cmp_reg != -1 && (flag == FLAG_C || flag == FLAG_Z || flag == FLAG_N)) {
+        Val *lhs = abs_reg_ptr(st, p->cmp_reg);
+        Val rhs = (p->cmp_rhs_ram != -1) ? st->ram[p->cmp_rhs_ram] : p->cmp_rhs_val;
+        if (val_is_bot(*lhs) || val_is_bot(rhs)) return false;
+        Val new_lhs = val_bot();
+        Val new_rhs = val_bot();
+        for (int i = 0; i < 4; i++) {
+            uint64_t ml = lhs->w[i];
+            while (ml) {
+                int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                uint8_t lv = (uint8_t)((i << 6) | bl);
+                bool ok = false;
+                if (flag == FLAG_C) {
+                    /* C=1 iff lv >= rv; C=0 iff lv < rv */
+                    if (want1) ok = (lv >= val_min(rhs));
+                    else       ok = (lv <  val_max(rhs));
+                } else if (flag == FLAG_Z) {
+                    if (want1) ok = val_has(rhs, lv);
+                    else {
+                        uint8_t rc;
+                        ok = !(val_is_const(rhs, &rc) && rc == lv);
+                    }
+                } else if (flag == FLAG_N) {
+                    /* ((lv - rv) & 0x80) == (want1 ? 0x80 : 0) */
+                    for (int j = 0; j < 4 && !ok; j++) {
+                        uint64_t mr = rhs.w[j];
+                        while (mr) {
+                            int br = __builtin_ctzll(mr); mr &= mr - 1;
+                            uint8_t rv = (uint8_t)((j << 6) | br);
+                            bool neg = (((uint8_t)(lv - rv)) & 0x80u) != 0;
+                            if (neg == want1) { ok = true; break; }
+                        }
+                    }
+                }
+                if (ok) val_set(&new_lhs, lv);
+            }
+        }
+        if (val_is_bot(new_lhs)) return false;
+        *lhs = new_lhs;
+        if (p->cmp_lhs_ram != -1) {
+            st->ram[p->cmp_lhs_ram] = val_meet(st->ram[p->cmp_lhs_ram], val_rotr(new_lhs, p->cmp_lhs_off));
+            if (val_is_bot(st->ram[p->cmp_lhs_ram])) return false;
+        }
+        if (p->rom_val_reg == p->cmp_reg) {
+            if (!abs_refine_rom_idx(st, rom, new_lhs)) return false;
+        }
+        if (p->idx_alias_val_reg == p->cmp_reg && p->idx_alias_reg != -1) {
+            if (p->idx_guard_reg == p->idx_alias_reg &&
+                p->idx_guard_base == p->idx_alias_base &&
+                p->idx_guard_zp == p->idx_alias_zp) {
+                p->idx_guard_val = val_meet(p->idx_guard_val, new_lhs);
+            } else {
+                p->idx_guard_reg = p->idx_alias_reg;
+                p->idx_guard_base = p->idx_alias_base;
+                p->idx_guard_zp = p->idx_alias_zp;
+                p->idx_guard_val = new_lhs;
+            }
+        }
+        if (p->cmp_rhs_ram != -1) {
+            for (int j = 0; j < 4; j++) {
+                uint64_t mr = rhs.w[j];
+                while (mr) {
+                    int br = __builtin_ctzll(mr); mr &= mr - 1;
+                    uint8_t rv = (uint8_t)((j << 6) | br);
+                    bool ok = false;
+                    if (flag == FLAG_C) {
+                        if (want1) ok = (val_max(new_lhs) >= rv);
+                        else       ok = (val_min(new_lhs) <  rv);
+                    } else if (flag == FLAG_Z) {
+                        if (want1) ok = val_has(new_lhs, rv);
+                        else {
+                            uint8_t lc;
+                            ok = !(val_is_const(new_lhs, &lc) && lc == rv);
+                        }
+                    } else {
+                        ok = true;
+                    }
+                    if (ok) val_set(&new_rhs, rv);
+                }
+            }
+            if (val_is_bot(new_rhs)) return false;
+            st->ram[p->cmp_rhs_ram] = new_rhs;
+            p->cmp_rhs_val = new_rhs;
+        }
+        /* Backward ROM-table index refinement for `CMP rom_table,X/Y; BEQ/BNE/BCC/BCS` */
+        if (p->cmp_rhs_rom_idx_reg != -1) {
+            Val *idx_ptr = abs_reg_ptr(st, p->cmp_rhs_rom_idx_reg);
+            Val old_idx = *idx_ptr;
+            Val new_idx = val_bot();
+            Val refined_rhs = val_bot();
+            uint8_t lc = 0;
+            bool lhs_const = val_is_const(new_lhs, &lc);
+            uint8_t lmin = val_min(new_lhs), lmax = val_max(new_lhs);
+            for (int j = 0; j < 4; j++) {
+                uint64_t mi = old_idx.w[j];
+                while (mi) {
+                    int bi = __builtin_ctzll(mi); mi &= mi - 1;
+                    uint8_t iv = (uint8_t)((j << 6) | bi);
+                    uint8_t rv = nrom_read(rom, (uint16_t)(p->cmp_rhs_rom_base + iv));
+                    bool ok = false;
+                    if (flag == FLAG_C) {
+                        ok = want1 ? (lmax >= rv) : (lmin < rv);
+                    } else if (flag == FLAG_Z) {
+                        ok = want1 ? val_has(new_lhs, rv) : !(lhs_const && lc == rv);
+                    } else if (flag == FLAG_N) {
+                        for (int k = 0; k < 4 && !ok; k++) {
+                            uint64_t ml = new_lhs.w[k];
+                            while (ml) {
+                                int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                uint8_t lv = (uint8_t)((k << 6) | bl);
+                                if ((((uint8_t)(lv - rv)) & 0x80u) != 0 ? want1 : !want1) {
+                                    ok = true; break;
+                                }
+                            }
+                        }
+                    } else {
+                        ok = true;
+                    }
+                    if (ok) {
+                        val_set(&new_idx, iv);
+                        val_set(&refined_rhs, rv);
+                    }
+                }
+            }
+            if (val_is_bot(new_idx)) return false;
+            *idx_ptr = new_idx;
+            if (p->cmp_rhs_rom_idx_ram != -1) {
+                st->ram[p->cmp_rhs_rom_idx_ram] = val_meet(st->ram[p->cmp_rhs_rom_idx_ram], new_idx);
+                if (val_is_bot(st->ram[p->cmp_rhs_rom_idx_ram])) return false;
+            }
+            p->cmp_rhs_val = val_meet(p->cmp_rhs_val, refined_rhs);
+        }
+        /* Re-tighten C/Z/N flags from refined (new_lhs, rhs) for chained branches */
+        {
+            Val cur_rhs = (p->cmp_rhs_ram != -1) ? st->ram[p->cmp_rhs_ram] : p->cmp_rhs_val;
+            bool c0, c1, z0, z1, n0, n1;
+            val_cmp(new_lhs, cur_rhs, &c0, &c1, &z0, &z1, &n0, &n1);
+            abs_set_flag(st, FLAG_C, (st->p_can0 & FLAG_C) && c0, (st->p_can1 & FLAG_C) && c1);
+            abs_set_flag(st, FLAG_Z, (st->p_can0 & FLAG_Z) && z0, (st->p_can1 & FLAG_Z) && z1);
+            abs_set_flag(st, FLAG_N, (st->p_can0 & FLAG_N) && n0, (st->p_can1 & FLAG_N) && n1);
+        }
+        return true;
+    }
+
+    /* 2. Refinement from N/Z reflecting a register or concrete RAM byte */
+    if ((flag == FLAG_Z || flag == FLAG_N) && (p->nz_reg != -1 || p->nz_ram != -1)) {
+        Val mask;
+        if (flag == FLAG_Z) {
+            mask = want1 ? val_const(0) : val_range(1, 255);
+        } else {
+            mask = want1 ? val_range(128, 255) : val_range(0, 127);
+        }
+        if (p->nz_reg != -1) {
+            Val *r = abs_reg_ptr(st, p->nz_reg);
+            *r = val_meet(*r, mask);
+            if (val_is_bot(*r)) return false;
+            if (p->reg_alias[p->nz_reg] != -1) {
+                st->ram[p->reg_alias[p->nz_reg]] = val_meet(st->ram[p->reg_alias[p->nz_reg]],
+                                                            val_rotr(*r, p->reg_alias_off[p->nz_reg]));
+                if (val_is_bot(st->ram[p->reg_alias[p->nz_reg]])) return false;
+            }
+            if (p->rom_val_reg == p->nz_reg) {
+                if (!abs_refine_rom_idx(st, rom, *r)) return false;
+            }
+            if (p->idx_alias_val_reg == p->nz_reg && p->idx_alias_reg != -1) {
+                if (p->idx_guard_reg == p->idx_alias_reg &&
+                    p->idx_guard_base == p->idx_alias_base &&
+                    p->idx_guard_zp == p->idx_alias_zp) {
+                    p->idx_guard_val = val_meet(p->idx_guard_val, *r);
+                } else {
+                    p->idx_guard_reg = p->idx_alias_reg;
+                    p->idx_guard_base = p->idx_alias_base;
+                    p->idx_guard_zp = p->idx_alias_zp;
+                    p->idx_guard_val = *r;
+                }
+            }
+        }
+        if (p->nz_ram != -1) {
+            st->ram[p->nz_ram] = val_meet(st->ram[p->nz_ram], mask);
+            if (val_is_bot(st->ram[p->nz_ram])) return false;
+        }
+    }
+
+    /* 3. Refinement from LDA ram; AND #mask; BEQ/BNE/BPL/BMI */
+    if (p->and_ram != -1 && (flag == FLAG_Z || flag == FLAG_N)) {
+        Val orig = st->ram[p->and_ram];
+        Val nr = val_bot();
+        uint8_t m = p->and_mask;
+        for (int i = 0; i < 4; i++) {
+            uint64_t w = orig.w[i];
+            while (w) {
+                int b = __builtin_ctzll(w); w &= w - 1;
+                uint8_t v = (uint8_t)((i << 6) | b);
+                uint8_t mv = (uint8_t)(v & m);
+                bool ok = (flag == FLAG_Z) ? ((mv == 0) == want1) : (((mv & 0x80u) != 0) == want1);
+                if (ok) val_set(&nr, v);
+            }
+        }
+        if (val_is_bot(nr)) return false;
+        st->ram[p->and_ram] = nr;
+    }
+
+    /* 4. Refinement from BIT ram */
+    if (p->bit_ram != -1) {
+        Val orig = st->ram[p->bit_ram];
+        Val nr = val_bot();
+        if (flag == FLAG_N) {
+            nr = val_meet(orig, want1 ? val_range(128, 255) : val_range(0, 127));
+        } else if (flag == FLAG_V) {
+            Val vmask = want1 ? (Val){{0, ~0ULL, 0, ~0ULL}} : (Val){{~0ULL, 0, ~0ULL, 0}};
+            nr = val_meet(orig, vmask);
+        } else if (flag == FLAG_Z) {
+            uint8_t ac;
+            if (val_is_const(st->a, &ac)) {
+                for (int i = 0; i < 4; i++) {
+                    uint64_t w = orig.w[i];
+                    while (w) {
+                        int b = __builtin_ctzll(w); w &= w - 1;
+                        uint8_t v = (uint8_t)((i << 6) | b);
+                        if ((((uint8_t)(v & ac)) == 0) == want1) val_set(&nr, v);
+                    }
+                }
+            } else {
+                nr = orig;
+            }
+        } else {
+            nr = orig;
+        }
+        if (val_is_bot(nr)) return false;
+        st->ram[p->bit_ram] = nr;
+    }
+
+    /* 5. Refinement from LDA ram; LSR/ASL A; BCC/BCS */
+    if (p->carry_ram != -1 && flag == FLAG_C) {
+        Val orig = st->ram[p->carry_ram];
+        Val nr = val_bot();
+        uint8_t bitmask = (uint8_t)(1u << p->carry_bit);
+        for (int i = 0; i < 4; i++) {
+            uint64_t w = orig.w[i];
+            while (w) {
+                int b = __builtin_ctzll(w); w &= w - 1;
+                uint8_t v = (uint8_t)((i << 6) | b);
+                if ((((v & bitmask) != 0)) == want1) val_set(&nr, v);
+            }
+        }
+        if (val_is_bot(nr)) return false;
+        st->ram[p->carry_ram] = nr;
+    }
+
+    /* 6. Refinement from ADC/SBC/Shift carry-split (e.g. ADC x; BCC no_wrap) */
+    if (p->has_c_split && flag == FLAG_C) {
+        Val split_mask = want1 ? p->c_split_1 : p->c_split_0;
+        st->a = val_meet(st->a, split_mask);
+        if (val_is_bot(st->a)) return false;
+        if (p->reg_alias[REG_A] != -1) {
+            st->ram[p->reg_alias[REG_A]] = val_meet(st->ram[p->reg_alias[REG_A]],
+                                                    val_rotr(st->a, p->reg_alias_off[REG_A]));
+            if (val_is_bot(st->ram[p->reg_alias[REG_A]])) return false;
+        }
+    }
+
+    return true;
+}
+
+typedef void (*StepEmitFn)(uint16_t next_pc, const AbsState *next_st, void *ctx);
+
+/*
+ * Address set resolution for memory operands.
+ * Collects exact set of target addresses or signals unboundedness.
+ */
+typedef struct {
+    bool     is_single;
+    uint16_t single_addr;
+    bool     is_ram_only;
+    /* For small concrete address sets (e.g. ZP,X / ABS,X / (ZP),Y) */
+    bool     all_ram; /* fallback if indirect pointer spans arbitrary RAM */
+    bool     all_io_or_rom;
+} AddrSetInfo;
+
+/* Read operand for any non-immediate memory addressing mode */
+static inline Val abs_mem_read(AbsState *st, const NromRom *rom, AddrMode mode,
+                               uint8_t b1, uint8_t b2, StepDiag *diag,
+                               int16_t *concrete_ram_out,
+                               bool *is_idx_ram_out, int8_t *idx_reg_out,
+                               uint16_t *idx_base_out, bool *idx_zp_out) {
+    if (concrete_ram_out) *concrete_ram_out = -1;
+    if (is_idx_ram_out) *is_idx_ram_out = false;
+    switch (mode) {
+        case AM_IMM:
+            return val_const(b1);
+        case AM_ZP:
+            if (concrete_ram_out) *concrete_ram_out = b1;
+            return abs_read_addr(st, rom, b1, true, diag);
+        case AM_ABS: {
+            uint16_t a = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+            if (a < 0x2000u && concrete_ram_out) *concrete_ram_out = (int16_t)(a & 0x07FFu);
+            return abs_read_addr(st, rom, a, true, diag);
+        }
+        case AM_ZPX: case AM_ZPY: {
+            int ireg = (mode == AM_ZPX) ? REG_X : REG_Y;
+            Val idx = (mode == AM_ZPX) ? st->x : st->y;
+            uint8_t ic;
+            if (val_is_const(idx, &ic)) {
+                uint8_t a = (uint8_t)(b1 + ic);
+                if (concrete_ram_out) *concrete_ram_out = a;
+                return abs_read_addr(st, rom, a, true, diag);
+            }
+            if (is_idx_ram_out) {
+                *is_idx_ram_out = true; *idx_reg_out = (int8_t)ireg;
+                *idx_base_out = b1; *idx_zp_out = true;
+            }
+            bool use_guard = (st->prov.idx_guard_reg == ireg &&
+                              st->prov.idx_guard_zp &&
+                              st->prov.idx_guard_base == b1);
+            Val r = val_bot();
+            for (int i = 0; i < 4; i++) {
+                uint64_t m = idx.w[i];
+                while (m) {
+                    int b = __builtin_ctzll(m); m &= m - 1;
+                    uint8_t a = (uint8_t)(b1 + (uint8_t)((i << 6) | b));
+                    Val v = abs_read_addr(st, rom, a, false, diag);
+                    if (use_guard) v = val_meet(v, st->prov.idx_guard_val);
+                    r = val_join(r, v);
+                }
+            }
+            return r;
+        }
+        case AM_ABX: case AM_ABY: {
+            int ireg = (mode == AM_ABX) ? REG_X : REG_Y;
+            Val idx = (mode == AM_ABX) ? st->x : st->y;
+            uint16_t base = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+            uint8_t ic;
+            if (val_is_const(idx, &ic)) {
+                uint16_t a = (uint16_t)(base + ic);
+                if (a < 0x2000u && concrete_ram_out) *concrete_ram_out = (int16_t)(a & 0x07FFu);
+                return abs_read_addr(st, rom, a, true, diag);
+            }
+            if (base < 0x2000u && (uint32_t)base + 255u < 0x2000u && is_idx_ram_out) {
+                *is_idx_ram_out = true; *idx_reg_out = (int8_t)ireg;
+                *idx_base_out = base; *idx_zp_out = false;
+            }
+            bool use_guard = (st->prov.idx_guard_reg == ireg &&
+                              !st->prov.idx_guard_zp &&
+                              st->prov.idx_guard_base == base);
+            Val r = val_bot();
+            for (int i = 0; i < 4; i++) {
+                uint64_t m = idx.w[i];
+                while (m) {
+                    int b = __builtin_ctzll(m); m &= m - 1;
+                    uint16_t a = (uint16_t)(base + (uint8_t)((i << 6) | b));
+                    Val v = abs_read_addr(st, rom, a, false, diag);
+                    if (use_guard) v = val_meet(v, st->prov.idx_guard_val);
+                    r = val_join(r, v);
+                    if (val_is_top(r) && !diag) return r;
+                }
+            }
+            return r;
+        }
+        case AM_IZY: {
+            const Ptr16Slot *ps = ptr16_find_const(st, b1);
+            Val yv = st->y;
+            uint8_t yc;
+            if (ps && ps->count > 0) {
+                if (ps->count == 1 && val_is_const(yv, &yc)) {
+                    uint16_t a = (uint16_t)(ps->addrs[0] + yc);
+                    if (a < 0x2000u && concrete_ram_out) *concrete_ram_out = (int16_t)(a & 0x07FFu);
+                    return abs_read_addr(st, rom, a, true, diag);
+                }
+                Val r = val_bot();
+                for (int pi = 0; pi < ps->count; pi++) {
+                    uint16_t base = ps->addrs[pi];
+                    for (int iy = 0; iy < 4; iy++) {
+                        uint64_t my = yv.w[iy];
+                        while (my) {
+                            int by = __builtin_ctzll(my); my &= my - 1;
+                            uint16_t a = (uint16_t)(base + (uint8_t)((iy << 6) | by));
+                            r = val_join(r, abs_read_addr(st, rom, a, false, diag));
+                            if (val_is_top(r) && !diag) return r;
+                        }
+                    }
+                }
+                return r;
+            }
+            Val lo = st->ram[b1];
+            Val hi = st->ram[(uint8_t)(b1 + 1u)];
+            uint8_t lc, hc;
+            if (val_is_const(lo, &lc) && val_is_const(hi, &hc) && val_is_const(yv, &yc)) {
+                uint16_t a = (uint16_t)((uint16_t)(lc | ((uint16_t)hc << 8)) + yc);
+                if (a < 0x2000u && concrete_ram_out) *concrete_ram_out = (int16_t)(a & 0x07FFu);
+                return abs_read_addr(st, rom, a, true, diag);
+            }
+            /* Compute set of possible (lo + y) and carry into hi */
+            Val r = val_bot();
+            bool has_ram_read = false;
+            bool has_io_read = false;
+            /* Collect unique 16-bit target pages to stay fast even when lo/hi/y are large */
+            uint8_t lo_count = (uint8_t)val_count(lo);
+            uint8_t hi_count = (uint8_t)val_count(hi);
+            uint8_t y_count  = (uint8_t)val_count(yv);
+            if ((uint32_t)lo_count * (uint32_t)hi_count * (uint32_t)y_count <= 4096u) {
+                for (int ih = 0; ih < 4; ih++) {
+                    uint64_t mh = hi.w[ih];
+                    while (mh) {
+                        int bh = __builtin_ctzll(mh); mh &= mh - 1;
+                        uint8_t h = (uint8_t)((ih << 6) | bh);
+                        for (int il = 0; il < 4; il++) {
+                            uint64_t ml = lo.w[il];
+                            while (ml) {
+                                int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                uint8_t l = (uint8_t)((il << 6) | bl);
+                                uint16_t base = (uint16_t)(l | ((uint16_t)h << 8));
+                                for (int iy = 0; iy < 4; iy++) {
+                                    uint64_t my = yv.w[iy];
+                                    while (my) {
+                                        int by = __builtin_ctzll(my); my &= my - 1;
+                                        uint16_t a = (uint16_t)(base + (uint8_t)((iy << 6) | by));
+                                        r = val_join(r, abs_read_addr(st, rom, a, false, diag));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return r;
+            }
+            /* Exact split of (lo + y) into no-carry (l+y < 256) and carry (l+y >= 256) */
+            Val sum_noc = val_bot(), sum_car = val_bot();
+            for (int iy = 0; iy < 4; iy++) {
+                uint64_t my = yv.w[iy];
+                while (my) {
+                    int by = __builtin_ctzll(my); my &= my - 1;
+                    uint8_t y = (uint8_t)((iy << 6) | by);
+                    if (y == 0) {
+                        sum_noc = val_join(sum_noc, lo);
+                    } else {
+                        Val lo_noc = val_meet(lo, val_range(0, (uint8_t)(255u - y)));
+                        Val lo_car = val_meet(lo, val_range((uint8_t)(256u - y), 255u));
+                        if (!val_is_bot(lo_noc)) sum_noc = val_join(sum_noc, val_rotl(lo_noc, y));
+                        if (!val_is_bot(lo_car)) sum_car = val_join(sum_car, val_rotl(lo_car, y));
+                    }
+                }
+            }
+            for (int ih = 0; ih < 4; ih++) {
+                uint64_t mh = hi.w[ih];
+                while (mh) {
+                    int bh = __builtin_ctzll(mh); mh &= mh - 1;
+                    uint8_t h = (uint8_t)((ih << 6) | bh);
+                    for (int c = 0; c < 2; c++) {
+                        Val slo = (c == 0) ? sum_noc : sum_car;
+                        if (val_is_bot(slo)) continue;
+                        uint8_t hp = (uint8_t)(h + c);
+                        if (hp >= 0x20u && hp < 0x80u) {
+                            has_io_read = true;
+                            if (diag) { diag->oracle_read = true; diag->oracle_addr = (uint16_t)((uint16_t)hp << 8); }
+                            return val_top();
+                        }
+                        for (int il = 0; il < 4; il++) {
+                            uint64_t ml = slo.w[il];
+                            while (ml) {
+                                int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                uint16_t a = (uint16_t)(((uint16_t)hp << 8) | (uint8_t)((il << 6) | bl));
+                                r = val_join(r, abs_read_addr(st, rom, a, false, diag));
+                                if (val_is_top(r) && !diag) return r;
+                            }
+                        }
+                    }
+                }
+            }
+            (void)has_ram_read; (void)has_io_read;
+            return r;
+        }
+        case AM_IZX: {
+            Val xv = st->x;
+            Val r = val_bot();
+            for (int ix = 0; ix < 4; ix++) {
+                uint64_t mx = xv.w[ix];
+                while (mx) {
+                    int bx = __builtin_ctzll(mx); mx &= mx - 1;
+                    uint8_t p = (uint8_t)(b1 + (uint8_t)((ix << 6) | bx));
+                    Val lo = st->ram[p];
+                    Val hi = st->ram[(uint8_t)(p + 1u)];
+                    bool single = val_count(xv) == 1 && val_count(lo) == 1 && val_count(hi) == 1;
+                    if (single) {
+                        uint16_t a = (uint16_t)(val_min(lo) | ((uint16_t)val_min(hi) << 8));
+                        if (a < 0x2000u && concrete_ram_out) *concrete_ram_out = (int16_t)(a & 0x07FFu);
+                        return abs_read_addr(st, rom, a, true, diag);
+                    }
+                    for (int ih = 0; ih < 4; ih++) {
+                        uint64_t mh = hi.w[ih];
+                        while (mh) {
+                            int bh = __builtin_ctzll(mh); mh &= mh - 1;
+                            uint8_t h = (uint8_t)((ih << 6) | bh);
+                            if (h >= 0x20u && h < 0x80u) {
+                                if (diag) { diag->oracle_read = true; diag->oracle_addr = (uint16_t)((uint16_t)h << 8); }
+                                return val_top();
+                            }
+                            for (int il = 0; il < 4; il++) {
+                                uint64_t ml = lo.w[il];
+                                while (ml) {
+                                    int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                    uint16_t a = (uint16_t)(((uint16_t)h << 8) | (uint8_t)((il << 6) | bl));
+                                    r = val_join(r, abs_read_addr(st, rom, a, false, diag));
+                                    if (val_is_top(r) && !diag) return r;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return r;
+        }
+        default:
+            return val_top();
+    }
+}
+
+/* Check if writing to RAM address r could overwrite the active stack ($0100+S+1 .. $01FF). */
+static inline void check_stack_write(const AbsState *st, uint16_t addr, StepDiag *diag) {
+    if (!diag || st->in_reset) return;
+    if (addr >= 0x2000u) return;
+    uint16_t r = addr & 0x07FFu;
+    if (r >= 0x0100u && r < 0x0200u) {
+        uint8_t off = (uint8_t)(r & 0xFFu);
+        if (off > val_min(st->s)) {
+            diag->stack_corrupt = true;
+        }
+    }
+}
+
+/* Update provenance after a concrete store of src_reg into RAM address `r` (< 0x800) */
+static inline void abs_after_concrete_store(AbsState *st, uint16_t ram_addr, int src_reg,
+                                            const Provenance *before) {
+    if (src_reg < 0) return;
+    int16_t r = (int16_t)(ram_addr & 0x07FFu);
+    st->prov.reg_alias[src_reg] = r;
+    st->prov.reg_alias_off[src_reg] = 0;
+    /* Spill active rom_val_reg to concrete RAM: e.g., `STA $00` before `JSR JumpEngine` */
+    if (before->rom_val_reg == src_reg && before->rom_idx_ram != -1 &&
+        !(before->rom_is_izy && (r == before->rom_zp || r == (uint8_t)(before->rom_zp + 1u))) &&
+        r != before->rom_idx_ram) {
+        st->prov.srom_val_ram     = r;
+        st->prov.srom_idx_ram     = before->rom_idx_ram;
+        st->prov.srom_idx_ram_off = before->rom_idx_ram_off;
+        st->prov.srom_is_izy      = before->rom_is_izy;
+        st->prov.srom_zp          = before->rom_zp;
+        st->prov.srom_base        = before->rom_base;
+        st->prov.srom_mask        = before->rom_mask;
+        st->prov.srom_shift       = before->rom_shift;
+        st->prov.srom_add_off     = before->rom_add_off;
+    }
+    /* Copy spilled rom index RAM to another RAM slot: e.g., `LDA $072C; STA $072D,X` */
+    if (before->srom_val_ram != -1 &&
+        before->reg_alias[src_reg] == before->srom_idx_ram &&
+        before->reg_alias_off[src_reg] == 0 &&
+        !(before->srom_is_izy && (r == before->srom_zp || r == (uint8_t)(before->srom_zp + 1u))) &&
+        r != before->srom_val_ram) {
+        st->prov.srom_val_ram     = before->srom_val_ram;
+        st->prov.srom_idx_ram     = r;
+        st->prov.srom_idx_ram_off = before->srom_idx_ram_off;
+        st->prov.srom_is_izy      = before->srom_is_izy;
+        st->prov.srom_zp          = before->srom_zp;
+        st->prov.srom_base        = before->srom_base;
+        st->prov.srom_mask        = before->srom_mask;
+        st->prov.srom_shift       = before->srom_shift;
+        st->prov.srom_add_off     = before->srom_add_off;
+    }
+}
+
+/* Write to memory for STA/STX/STY */
+static inline void abs_mem_write(AbsState *st, AddrMode mode, uint8_t b1, uint8_t b2,
+                                 Val v, int src_reg, StepDiag *diag) {
+    Provenance before = st->prov;
+    switch (mode) {
+        case AM_ZP:
+            check_stack_write(st, b1, diag);
+            abs_write_addr(st, b1, v, true, diag);
+            abs_after_concrete_store(st, b1, src_reg, &before);
+            break;
+        case AM_ABS: {
+            uint16_t a = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+            check_stack_write(st, a, diag);
+            abs_write_addr(st, a, v, true, diag);
+            if (a < 0x2000u) abs_after_concrete_store(st, a, src_reg, &before);
+            break;
+        }
+        case AM_ZPX: case AM_ZPY: {
+            Val idx = (mode == AM_ZPX) ? st->x : st->y;
+            uint8_t ic;
+            if (val_is_const(idx, &ic)) {
+                uint8_t a = (uint8_t)(b1 + ic);
+                abs_write_addr(st, a, v, true, diag);
+                abs_after_concrete_store(st, a, src_reg, &before);
+            } else {
+                if (val_count(idx) == 256 && diag && !st->in_reset) diag->unbounded_write = true;
+                for (int i = 0; i < 4; i++) {
+                    uint64_t m = idx.w[i];
+                    while (m) {
+                        int b = __builtin_ctzll(m); m &= m - 1;
+                        uint8_t a = (uint8_t)(b1 + (uint8_t)((i << 6) | b));
+                        abs_write_addr(st, a, v, false, diag);
+                    }
+                }
+            }
+            break;
+        }
+        case AM_ABX: case AM_ABY: {
+            Val idx = (mode == AM_ABX) ? st->x : st->y;
+            uint16_t base = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+            uint8_t ic;
+            if (val_is_const(idx, &ic)) {
+                uint16_t a = (uint16_t)(base + ic);
+                check_stack_write(st, a, diag);
+                abs_write_addr(st, a, v, true, diag);
+                if (a < 0x2000u) abs_after_concrete_store(st, a, src_reg, &before);
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    uint64_t m = idx.w[i];
+                    while (m) {
+                        int b = __builtin_ctzll(m); m &= m - 1;
+                        uint16_t a = (uint16_t)(base + (uint8_t)((i << 6) | b));
+                        check_stack_write(st, a, diag);
+                        abs_write_addr(st, a, v, false, diag);
+                    }
+                }
+            }
+            break;
+        }
+        case AM_IZY: {
+            const Ptr16Slot *ps = ptr16_find_const(st, b1);
+            Val yv = st->y;
+            uint8_t yc;
+            if (ps && ps->count > 0) {
+                if (ps->count == 1 && val_is_const(yv, &yc)) {
+                    uint16_t a = (uint16_t)(ps->addrs[0] + yc);
+                    check_stack_write(st, a, diag);
+                    abs_write_addr(st, a, v, true, diag);
+                    if (a < 0x2000u && src_reg >= 0) {
+                        st->prov.reg_alias[src_reg] = (int16_t)(a & 0x07FFu);
+                        st->prov.reg_alias_off[src_reg] = 0;
+                    }
+                    break;
+                }
+                for (int pi = 0; pi < ps->count; pi++) {
+                    uint16_t base = ps->addrs[pi];
+                    for (int iy = 0; iy < 4; iy++) {
+                        uint64_t my = yv.w[iy];
+                        while (my) {
+                            int by = __builtin_ctzll(my); my &= my - 1;
+                            uint16_t a = (uint16_t)(base + (uint8_t)((iy << 6) | by));
+                            check_stack_write(st, a, diag);
+                            abs_write_addr(st, a, v, false, diag);
+                        }
+                    }
+                }
+                break;
+            }
+            Val lo = st->ram[b1];
+            Val hi = st->ram[(uint8_t)(b1 + 1u)];
+            uint8_t lc, hc;
+            if (val_is_const(lo, &lc) && val_is_const(hi, &hc) && val_is_const(yv, &yc)) {
+                uint16_t a = (uint16_t)((uint16_t)(lc | ((uint16_t)hc << 8)) + yc);
+                check_stack_write(st, a, diag);
+                abs_write_addr(st, a, v, true, diag);
+                if (a < 0x2000u && src_reg >= 0) {
+                    st->prov.reg_alias[src_reg] = (int16_t)(a & 0x07FFu);
+                    st->prov.reg_alias_off[src_reg] = 0;
+                }
+                break;
+            }
+            if (val_count(hi) > 4 && diag && !st->in_reset) {
+                diag->unbounded_write = true;
+            }
+            /* Exact split of (lo + y) into no-carry and carry halves */
+            Val sum_noc = val_bot(), sum_car = val_bot();
+            for (int iy = 0; iy < 4; iy++) {
+                uint64_t my = yv.w[iy];
+                while (my) {
+                    int by = __builtin_ctzll(my); my &= my - 1;
+                    uint8_t y = (uint8_t)((iy << 6) | by);
+                    if (y == 0) {
+                        sum_noc = val_join(sum_noc, lo);
+                    } else {
+                        Val lo_noc = val_meet(lo, val_range(0, (uint8_t)(255u - y)));
+                        Val lo_car = val_meet(lo, val_range((uint8_t)(256u - y), 255u));
+                        if (!val_is_bot(lo_noc)) sum_noc = val_join(sum_noc, val_rotl(lo_noc, y));
+                        if (!val_is_bot(lo_car)) sum_car = val_join(sum_car, val_rotl(lo_car, y));
+                    }
+                }
+            }
+            for (int ih = 0; ih < 4; ih++) {
+                uint64_t mh = hi.w[ih];
+                while (mh) {
+                    int bh = __builtin_ctzll(mh); mh &= mh - 1;
+                    uint8_t h = (uint8_t)((ih << 6) | bh);
+                    for (int c = 0; c < 2; c++) {
+                        Val slo = (c == 0) ? sum_noc : sum_car;
+                        if (val_is_bot(slo)) continue;
+                        uint8_t hp = (uint8_t)(h + c);
+                        if (hp >= 0x40u) continue;
+                        for (int il = 0; il < 4; il++) {
+                            uint64_t ml = slo.w[il];
+                            while (ml) {
+                                int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                uint16_t a = (uint16_t)(((uint16_t)hp << 8) | (uint8_t)((il << 6) | bl));
+                                check_stack_write(st, a, diag);
+                                abs_write_addr(st, a, v, false, diag);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case AM_IZX: {
+            Val xv = st->x;
+            for (int ix = 0; ix < 4; ix++) {
+                uint64_t mx = xv.w[ix];
+                while (mx) {
+                    int bx = __builtin_ctzll(mx); mx &= mx - 1;
+                    uint8_t p = (uint8_t)(b1 + (uint8_t)((ix << 6) | bx));
+                    Val lo = st->ram[p];
+                    Val hi = st->ram[(uint8_t)(p + 1u)];
+                    bool single = val_count(xv) == 1 && val_count(lo) == 1 && val_count(hi) == 1;
+                    if (single) {
+                        uint16_t a = (uint16_t)(val_min(lo) | ((uint16_t)val_min(hi) << 8));
+                        check_stack_write(st, a, diag);
+                        abs_write_addr(st, a, v, true, diag);
+                        if (a < 0x2000u && src_reg >= 0) {
+                            st->prov.reg_alias[src_reg] = (int16_t)(a & 0x07FFu);
+                            st->prov.reg_alias_off[src_reg] = 0;
+                        }
+                    } else {
+                        if (val_count(hi) > 4 && diag && !st->in_reset) diag->unbounded_write = true;
+                        for (int ih = 0; ih < 4; ih++) {
+                            uint64_t mh = hi.w[ih];
+                            while (mh) {
+                                int bh = __builtin_ctzll(mh); mh &= mh - 1;
+                                uint8_t h = (uint8_t)((ih << 6) | bh);
+                                if (h >= 0x40u) continue;
+                                for (int il = 0; il < 4; il++) {
+                                    uint64_t ml = lo.w[il];
+                                    while (ml) {
+                                        int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                        uint16_t a = (uint16_t)(((uint16_t)h << 8) | (uint8_t)((il << 6) | bl));
+                                        check_stack_write(st, a, diag);
+                                        abs_write_addr(st, a, v, false, diag);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+/* Single RMW op on Val */
+static inline Val abs_rmw_val(OpKind op, Val v, bool cin0, bool cin1,
+                              bool *c0, bool *c1, bool *sets_c) {
+    *sets_c = false;
+    switch (op) {
+        case OP_ASL: *sets_c = true; return val_asl(v, c0, c1);
+        case OP_LSR: *sets_c = true; return val_lsr(v, c0, c1);
+        case OP_ROL: *sets_c = true; return val_rol(v, cin0, cin1, c0, c1);
+        case OP_ROR: *sets_c = true; return val_ror(v, cin0, cin1, c0, c1);
+        case OP_INC: return val_rotl(v, 1);
+        case OP_DEC: return val_rotr(v, 1);
+        default: return v;
+    }
+}
+
+/* Execute one official 6502 instruction at `pc` on `*st_io` (mutated in-place
+ * for straight-line ops to avoid 64 KiB copies), emitting 0..N successor states. */
+static inline void abs_step_instr(AbsState *st_io, const NromRom *rom,
+                                  uint16_t pc, StepEmitFn emit, void *ctx,
+                                  StepDiag *diag) {
+    if (diag) memset(diag, 0, sizeof(*diag));
+    if (abs_is_bot(st_io)) return;
+    if (pc < 0x8000u) {
+        if (diag) diag->out_of_rom = true;
+        return;
+    }
+    uint8_t opcode = nrom_read(rom, pc);
+    InstrInfo inf = CPU6502_TABLE[opcode];
+    if (inf.op == OP_ILL) {
+        if (diag) diag->illegal_op = true;
+        return;
+    }
+    uint8_t b1 = (inf.len >= 2) ? nrom_read(rom, (uint16_t)(pc + 1u)) : 0;
+    uint8_t b2 = (inf.len >= 3) ? nrom_read(rom, (uint16_t)(pc + 2u)) : 0;
+    uint16_t next_pc = (uint16_t)(pc + inf.len);
+
+    AbsState *stp = st_io;
+#define st (*stp)
+
+    switch (inf.op) {
+        case OP_ORA: case OP_AND: case OP_EOR: {
+            int16_t cram = -1;
+            int16_t a_alias_before = (st.prov.reg_alias_off[REG_A] == 0) ? st.prov.reg_alias[REG_A] : -1;
+            bool keep_rom = (inf.op == OP_AND && inf.mode == AM_IMM &&
+                             st.prov.rom_val_reg == REG_A && st.prov.rom_add_off == 0);
+            Provenance saved_rom = st.prov;
+            Val opv = abs_mem_read(&st, rom, inf.mode, b1, b2, diag, &cram, NULL, NULL, NULL, NULL);
+            if (inf.op == OP_ORA)      st.a = val_ora(st.a, opv);
+            else if (inf.op == OP_AND) st.a = val_and(st.a, opv);
+            else                       st.a = val_eor(st.a, opv);
+            abs_set_nz(&st, st.a);
+            prov_kill_reg(&st.prov, REG_A);
+            prov_kill_flags_nz(&st.prov);
+            st.prov.nz_reg = REG_A;
+            if (inf.op == OP_AND && inf.mode == AM_IMM && a_alias_before != -1) {
+                st.prov.and_ram = a_alias_before;
+                st.prov.and_mask = b1;
+            }
+            if (keep_rom) {
+                st.prov.rom_val_reg     = REG_A;
+                st.prov.rom_idx_reg     = saved_rom.rom_idx_reg;
+                st.prov.rom_idx_ram     = saved_rom.rom_idx_ram;
+                st.prov.rom_idx_ram_off = saved_rom.rom_idx_ram_off;
+                st.prov.rom_is_izy      = saved_rom.rom_is_izy;
+                st.prov.rom_zp          = saved_rom.rom_zp;
+                st.prov.rom_base        = saved_rom.rom_base;
+                st.prov.rom_mask        = (uint8_t)(saved_rom.rom_mask & b1);
+                st.prov.rom_shift       = saved_rom.rom_shift;
+                st.prov.rom_add_off     = 0;
+            }
+            emit(next_pc, &st, ctx);
+            break;
+        }
+        case OP_ADC: case OP_SBC: {
+            Val opv = abs_mem_read(&st, rom, inf.mode, b1, b2, diag, NULL, NULL, NULL, NULL, NULL);
+            bool c0, c1, v0, v1;
+            bool cin0 = (st.p_can0 & FLAG_C) != 0;
+            bool cin1 = (st.p_can1 & FLAG_C) != 0;
+            int16_t a_al_before = st.prov.reg_alias[REG_A];
+            uint8_t a_off_before = st.prov.reg_alias_off[REG_A];
+            Provenance saved_rom = st.prov;
+            Val a_in = st.a;
+            Val b_eff = (inf.op == OP_ADC) ? opv : val_bitnot(opv);
+            st.a = val_adc(a_in, b_eff, cin0, cin1, &c0, &c1, &v0, &v1);
+            /* Compute exact carry-split outputs (c_split_0 = sum<256, c_split_1 = sum>=256) */
+            Val sc0 = val_bot(), sc1 = val_bot();
+            if (c0 && c1) {
+                Val small_op = b_eff, big_op = a_in;
+                if (val_count(a_in) < val_count(b_eff)) { small_op = a_in; big_op = b_eff; }
+                for (int w = 0; w < 4; w++) {
+                    uint64_t m = small_op.w[w];
+                    while (m) {
+                        int b = __builtin_ctzll(m); m &= m - 1;
+                        uint8_t y = (uint8_t)((w << 6) | b);
+                        for (int ci = 0; ci < 2; ci++) {
+                            if ((ci == 0 && !cin0) || (ci == 1 && !cin1)) continue;
+                            int yc = (int)y + ci;
+                            if (yc == 0) {
+                                sc0 = val_join(sc0, big_op);
+                            } else if (yc >= 256) {
+                                sc1 = val_join(sc1, val_rotl(big_op, (uint8_t)yc));
+                            } else {
+                                Val lo_part = val_meet(big_op, val_range(0, (uint8_t)(255 - yc)));
+                                Val hi_part = val_meet(big_op, val_range((uint8_t)(256 - yc), 255));
+                                if (!val_is_bot(lo_part)) sc0 = val_join(sc0, val_rotl(lo_part, (uint8_t)yc));
+                                if (!val_is_bot(hi_part)) sc1 = val_join(sc1, val_rotl(hi_part, (uint8_t)yc));
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (c0) sc0 = st.a;
+                if (c1) sc1 = st.a;
+            }
+            abs_set_flag(&st, FLAG_C, c0, c1);
+            abs_set_flag(&st, FLAG_V, v0, v1);
+            abs_set_nz(&st, st.a);
+            prov_kill_reg(&st.prov, REG_A);
+            prov_kill_flags_nz(&st.prov);
+            prov_kill_flag_c(&st.prov);
+            prov_kill_flag_v(&st.prov);
+            st.prov.nz_reg = REG_A;
+            st.prov.has_c_split = true;
+            st.prov.c_split_0 = sc0;
+            st.prov.c_split_1 = sc1;
+            if (a_al_before != -1 && inf.mode == AM_IMM && (cin0 != cin1)) {
+                st.prov.reg_alias[REG_A] = a_al_before;
+                if (inf.op == OP_ADC)
+                    st.prov.reg_alias_off[REG_A] = (uint8_t)(a_off_before + b1 + (cin1 ? 1u : 0u));
+                else
+                    st.prov.reg_alias_off[REG_A] = (uint8_t)(a_off_before - b1 - (cin1 ? 0u : 1u));
+            }
+            {
+                uint8_t oc;
+                if (saved_rom.rom_val_reg == REG_A && (cin0 != cin1) && val_is_const(opv, &oc)) {
+                    st.prov.rom_val_reg     = REG_A;
+                    st.prov.rom_idx_reg     = saved_rom.rom_idx_reg;
+                    st.prov.rom_idx_ram     = saved_rom.rom_idx_ram;
+                    st.prov.rom_idx_ram_off = saved_rom.rom_idx_ram_off;
+                    st.prov.rom_is_izy      = saved_rom.rom_is_izy;
+                    st.prov.rom_zp          = saved_rom.rom_zp;
+                    st.prov.rom_base        = saved_rom.rom_base;
+                    st.prov.rom_mask        = saved_rom.rom_mask;
+                    st.prov.rom_shift       = saved_rom.rom_shift;
+                    if (inf.op == OP_ADC)
+                        st.prov.rom_add_off = (uint8_t)(saved_rom.rom_add_off + oc + (cin1 ? 1u : 0u));
+                    else
+                        st.prov.rom_add_off = (uint8_t)(saved_rom.rom_add_off - oc - (cin1 ? 0u : 1u));
+                }
+            }
+            emit(next_pc, &st, ctx);
+            break;
+        }
+        case OP_CMP: case OP_CPX: case OP_CPY: {
+            int reg = (inf.op == OP_CMP) ? REG_A : (inf.op == OP_CPX ? REG_X : REG_Y);
+            int16_t rhs_ram = -1;
+            Val opv = abs_mem_read(&st, rom, inf.mode, b1, b2, diag, &rhs_ram, NULL, NULL, NULL, NULL);
+            Val rv = *abs_reg_ptr(&st, reg);
+            bool c0, c1, z0, z1, n0, n1;
+            val_cmp(rv, opv, &c0, &c1, &z0, &z1, &n0, &n1);
+            abs_set_flag(&st, FLAG_C, c0, c1);
+            abs_set_flag(&st, FLAG_Z, z0, z1);
+            abs_set_flag(&st, FLAG_N, n0, n1);
+            prov_kill_flags_nz(&st.prov);
+            prov_kill_flag_c(&st.prov);
+            st.prov.cmp_reg = (int8_t)reg;
+            st.prov.cmp_lhs_ram = st.prov.reg_alias[reg];
+            st.prov.cmp_lhs_off = st.prov.reg_alias_off[reg];
+            st.prov.cmp_rhs_ram = rhs_ram;
+            st.prov.cmp_rhs_val = opv;
+            if (inf.mode == AM_ABX || inf.mode == AM_ABY) {
+                uint16_t base = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+                int ireg = (inf.mode == AM_ABX) ? REG_X : REG_Y;
+                if (base >= 0x8000u && ireg != reg) {
+                    st.prov.cmp_rhs_rom_idx_reg = (int8_t)ireg;
+                    st.prov.cmp_rhs_rom_idx_ram = (st.prov.reg_alias_off[ireg] == 0) ? st.prov.reg_alias[ireg] : -1;
+                    st.prov.cmp_rhs_rom_base = base;
+                }
+            }
+            emit(next_pc, &st, ctx);
+            break;
+        }
+        case OP_BIT: {
+            int16_t cram = -1;
+            Val opv = abs_mem_read(&st, rom, inf.mode, b1, b2, diag, &cram, NULL, NULL, NULL, NULL);
+            Val ar = val_and(st.a, opv);
+            bool z1 = val_has(ar, 0);
+            bool z0 = !val_is_bot(ar) && !(ar.w[0] == 1ULL && (ar.w[1] | ar.w[2] | ar.w[3]) == 0);
+            bool n0 = (opv.w[0] | opv.w[1]) != 0;
+            bool n1 = (opv.w[2] | opv.w[3]) != 0;
+            bool v0 = (opv.w[0] | opv.w[2]) != 0;
+            bool v1 = (opv.w[1] | opv.w[3]) != 0;
+            abs_set_flag(&st, FLAG_Z, z0, z1);
+            abs_set_flag(&st, FLAG_N, n0, n1);
+            abs_set_flag(&st, FLAG_V, v0, v1);
+            prov_kill_flags_nz(&st.prov);
+            prov_kill_flag_v(&st.prov);
+            st.prov.bit_ram = cram;
+            emit(next_pc, &st, ctx);
+            break;
+        }
+        case OP_LDA: case OP_LDX: case OP_LDY: {
+            int reg = (inf.op == OP_LDA) ? REG_A : (inf.op == OP_LDX ? REG_X : REG_Y);
+            int16_t cram = -1;
+            bool is_idx = false; int8_t ireg = -1; uint16_t ibase = 0; bool izp = false;
+            Provenance saved_rom = st.prov;
+            Val opv = abs_mem_read(&st, rom, inf.mode, b1, b2, diag, &cram,
+                                   &is_idx, &ireg, &ibase, &izp);
+            *abs_reg_ptr(&st, reg) = opv;
+            abs_set_nz(&st, opv);
+            prov_kill_reg(&st.prov, reg);
+            prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[reg] = cram;
+            st.prov.reg_alias_off[reg] = 0;
+            st.prov.nz_reg = (int8_t)reg;
+            st.prov.nz_ram = cram;
+            if (is_idx && ireg != reg) {
+                st.prov.idx_alias_val_reg = (int8_t)reg;
+                st.prov.idx_alias_reg = ireg;
+                st.prov.idx_alias_base = ibase;
+                st.prov.idx_alias_zp = izp;
+            }
+            /* Track indexed ROM reads for backward index refinement */
+            if (inf.mode == AM_IZY && reg != REG_Y) {
+                st.prov.rom_val_reg = (int8_t)reg;
+                st.prov.rom_idx_reg = REG_Y;
+                st.prov.rom_idx_ram = st.prov.reg_alias[REG_Y];
+                st.prov.rom_idx_ram_off = st.prov.reg_alias_off[REG_Y];
+                st.prov.rom_is_izy = true;
+                st.prov.rom_zp = b1;
+                st.prov.rom_base = 0;
+                st.prov.rom_mask = 0xFFu;
+                st.prov.rom_shift = 0;
+                st.prov.rom_add_off = 0;
+            } else if ((inf.mode == AM_ABX && reg != REG_X) || (inf.mode == AM_ABY && reg != REG_Y)) {
+                uint16_t base = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+                if (base >= 0x8000u) {
+                    int r_idx = (inf.mode == AM_ABX) ? REG_X : REG_Y;
+                    st.prov.rom_val_reg = (int8_t)reg;
+                    st.prov.rom_idx_reg = (int8_t)r_idx;
+                    st.prov.rom_idx_ram = st.prov.reg_alias[r_idx];
+                    st.prov.rom_idx_ram_off = st.prov.reg_alias_off[r_idx];
+                    st.prov.rom_is_izy = false;
+                    st.prov.rom_zp = 0;
+                    st.prov.rom_base = base;
+                    st.prov.rom_mask = 0xFFu;
+                    st.prov.rom_shift = 0;
+                    st.prov.rom_add_off = 0;
+                }
+            } else if (cram != -1 && saved_rom.srom_val_ram == cram && saved_rom.srom_idx_ram != -1) {
+                st.prov.rom_val_reg     = (int8_t)reg;
+                st.prov.rom_idx_reg     = -1;
+                st.prov.rom_idx_ram     = saved_rom.srom_idx_ram;
+                st.prov.rom_idx_ram_off = saved_rom.srom_idx_ram_off;
+                st.prov.rom_is_izy      = saved_rom.srom_is_izy;
+                st.prov.rom_zp          = saved_rom.srom_zp;
+                st.prov.rom_base        = saved_rom.srom_base;
+                st.prov.rom_mask        = saved_rom.srom_mask;
+                st.prov.rom_shift       = saved_rom.srom_shift;
+                st.prov.rom_add_off     = saved_rom.srom_add_off;
+            }
+            emit(next_pc, &st, ctx);
+            break;
+        }
+        case OP_STA: case OP_STX: case OP_STY: {
+            int reg = (inf.op == OP_STA) ? REG_A : (inf.op == OP_STX ? REG_X : REG_Y);
+            abs_mem_write(&st, inf.mode, b1, b2, *abs_reg_ptr(&st, reg), reg, diag);
+            emit(next_pc, &st, ctx);
+            break;
+        }
+        case OP_ASL: case OP_LSR: case OP_ROL: case OP_ROR: case OP_INC: case OP_DEC: {
+            bool cin0 = (st.p_can0 & FLAG_C) != 0;
+            bool cin1 = (st.p_can1 & FLAG_C) != 0;
+            bool c0 = false, c1 = false, sets_c = false;
+            if (inf.mode == AM_ACC) {
+                int16_t a_alias = (st.prov.reg_alias_off[REG_A] == 0) ? st.prov.reg_alias[REG_A] : -1;
+                bool keep_rom_asl = (inf.op == OP_ASL && st.prov.rom_val_reg == REG_A &&
+                                     st.prov.rom_add_off == 0 && st.prov.rom_shift >= 0 && st.prov.rom_shift < 7);
+                bool keep_rom_lsr = (inf.op == OP_LSR && st.prov.rom_val_reg == REG_A &&
+                                     st.prov.rom_add_off == 0 && st.prov.rom_shift <= 0 && st.prov.rom_shift > -7);
+                Provenance saved_rom = st.prov;
+                st.a = abs_rmw_val(inf.op, st.a, cin0, cin1, &c0, &c1, &sets_c);
+                if (sets_c) abs_set_flag(&st, FLAG_C, c0, c1);
+                abs_set_nz(&st, st.a);
+                prov_kill_reg(&st.prov, REG_A);
+                prov_kill_flags_nz(&st.prov);
+                if (sets_c) {
+                    prov_kill_flag_c(&st.prov);
+                    if (a_alias != -1) {
+                        st.prov.carry_ram = a_alias;
+                        st.prov.carry_bit = (inf.op == OP_ASL || inf.op == OP_ROL) ? 7u : 0u;
+                    }
+                }
+                if (keep_rom_asl || keep_rom_lsr) {
+                    st.prov.rom_val_reg     = REG_A;
+                    st.prov.rom_idx_reg     = saved_rom.rom_idx_reg;
+                    st.prov.rom_idx_ram     = saved_rom.rom_idx_ram;
+                    st.prov.rom_idx_ram_off = saved_rom.rom_idx_ram_off;
+                    st.prov.rom_is_izy      = saved_rom.rom_is_izy;
+                    st.prov.rom_zp          = saved_rom.rom_zp;
+                    st.prov.rom_base        = saved_rom.rom_base;
+                    st.prov.rom_add_off     = 0;
+                    if (keep_rom_asl) {
+                        st.prov.rom_shift = (int8_t)(saved_rom.rom_shift + 1);
+                        st.prov.rom_mask  = (uint8_t)(saved_rom.rom_mask << 1);
+                    } else {
+                        st.prov.rom_shift = (int8_t)(saved_rom.rom_shift - 1);
+                        st.prov.rom_mask  = (uint8_t)(saved_rom.rom_mask >> 1);
+                    }
+                }
+                st.prov.nz_reg = REG_A;
+            } else {
+                /* Memory RMW: handle single concrete address vs indexed array */
+                uint16_t base = (inf.mode == AM_ZP || inf.mode == AM_ZPX)
+                                ? b1 : (uint16_t)(b1 | ((uint16_t)b2 << 8));
+                bool is_zp = (inf.mode == AM_ZP || inf.mode == AM_ZPX);
+                bool has_x = (inf.mode == AM_ZPX || inf.mode == AM_ABX);
+                uint8_t xc = 0;
+                if (!has_x || val_is_const(st.x, &xc)) {
+                    uint16_t a = is_zp ? (uint8_t)(base + xc) : (uint16_t)(base + xc);
+                    Val oldv = abs_read_addr(&st, rom, a, true, diag);
+                    Val newv = abs_rmw_val(inf.op, oldv, cin0, cin1, &c0, &c1, &sets_c);
+                    check_stack_write(&st, a, diag);
+                    abs_write_addr(&st, a, newv, true, diag);
+                    if (sets_c) abs_set_flag(&st, FLAG_C, c0, c1);
+                    abs_set_nz(&st, newv);
+                    prov_kill_flags_nz(&st.prov);
+                    if (sets_c) prov_kill_flag_c(&st.prov);
+                    if (a < 0x2000u) st.prov.nz_ram = (int16_t)(a & 0x07FFu);
+                } else {
+                    /* Indexed RMW with multi-valued X: apply idx_guard if matching! */
+                    bool use_guard = (st.prov.idx_guard_reg == REG_X &&
+                                      st.prov.idx_guard_zp == is_zp &&
+                                      st.prov.idx_guard_base == base);
+                    Val guard = st.prov.idx_guard_val;
+                    bool acc_c0 = false, acc_c1 = false;
+                    Val acc_res = val_bot();
+                    for (int i = 0; i < 4; i++) {
+                        uint64_t m = st.x.w[i];
+                        while (m) {
+                            int b = __builtin_ctzll(m); m &= m - 1;
+                            uint8_t xv = (uint8_t)((i << 6) | b);
+                            uint16_t a = is_zp ? (uint8_t)(base + xv) : (uint16_t)(base + xv);
+                            Val oldv = abs_read_addr(&st, rom, a, false, diag);
+                            if (use_guard) oldv = val_meet(oldv, guard);
+                            if (val_is_bot(oldv)) continue;
+                            bool lc0 = false, lc1 = false;
+                            Val newv = abs_rmw_val(inf.op, oldv, cin0, cin1, &lc0, &lc1, &sets_c);
+                            if (sets_c) { acc_c0 |= lc0; acc_c1 |= lc1; }
+                            acc_res = val_join(acc_res, newv);
+                            check_stack_write(&st, a, diag);
+                            abs_write_addr(&st, a, newv, false, diag);
+                        }
+                    }
+                    if (val_is_bot(acc_res)) return; /* infeasible under guard */
+                    if (sets_c) abs_set_flag(&st, FLAG_C, acc_c0, acc_c1);
+                    abs_set_nz(&st, acc_res);
+                    prov_kill_flags_nz(&st.prov);
+                    if (sets_c) prov_kill_flag_c(&st.prov);
+                }
+            }
+            emit(next_pc, &st, ctx);
+            break;
+        }
+        case OP_INX: {
+            int16_t al = st.prov.reg_alias[REG_X];
+            uint8_t off = st.prov.reg_alias_off[REG_X];
+            st.x = val_rotl(st.x, 1); abs_set_nz(&st, st.x);
+            prov_kill_reg(&st.prov, REG_X); prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[REG_X] = al;
+            st.prov.reg_alias_off[REG_X] = (al != -1) ? (uint8_t)(off + 1u) : 0;
+            st.prov.nz_reg = REG_X;
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_INY: {
+            int16_t al = st.prov.reg_alias[REG_Y];
+            uint8_t off = st.prov.reg_alias_off[REG_Y];
+            st.y = val_rotl(st.y, 1); abs_set_nz(&st, st.y);
+            prov_kill_reg(&st.prov, REG_Y); prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[REG_Y] = al;
+            st.prov.reg_alias_off[REG_Y] = (al != -1) ? (uint8_t)(off + 1u) : 0;
+            st.prov.nz_reg = REG_Y;
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_DEX: {
+            int16_t al = st.prov.reg_alias[REG_X];
+            uint8_t off = st.prov.reg_alias_off[REG_X];
+            st.x = val_rotr(st.x, 1); abs_set_nz(&st, st.x);
+            prov_kill_reg(&st.prov, REG_X); prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[REG_X] = al;
+            st.prov.reg_alias_off[REG_X] = (al != -1) ? (uint8_t)(off - 1u) : 0;
+            st.prov.nz_reg = REG_X;
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_DEY: {
+            int16_t al = st.prov.reg_alias[REG_Y];
+            uint8_t off = st.prov.reg_alias_off[REG_Y];
+            st.y = val_rotr(st.y, 1); abs_set_nz(&st, st.y);
+            prov_kill_reg(&st.prov, REG_Y); prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[REG_Y] = al;
+            st.prov.reg_alias_off[REG_Y] = (al != -1) ? (uint8_t)(off - 1u) : 0;
+            st.prov.nz_reg = REG_Y;
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_TAX: {
+            int16_t al = st.prov.reg_alias[REG_A];
+            uint8_t off = st.prov.reg_alias_off[REG_A];
+            st.x = st.a; abs_set_nz(&st, st.x);
+            prov_kill_reg(&st.prov, REG_X); prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[REG_X] = al; st.prov.reg_alias_off[REG_X] = off;
+            st.prov.nz_reg = REG_X; st.prov.nz_ram = (off == 0) ? al : -1;
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_TAY: {
+            int16_t al = st.prov.reg_alias[REG_A];
+            uint8_t off = st.prov.reg_alias_off[REG_A];
+            st.y = st.a; abs_set_nz(&st, st.y);
+            prov_kill_reg(&st.prov, REG_Y); prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[REG_Y] = al; st.prov.reg_alias_off[REG_Y] = off;
+            st.prov.nz_reg = REG_Y; st.prov.nz_ram = (off == 0) ? al : -1;
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_TXA: {
+            int16_t al = st.prov.reg_alias[REG_X];
+            uint8_t off = st.prov.reg_alias_off[REG_X];
+            st.a = st.x; abs_set_nz(&st, st.a);
+            prov_kill_reg(&st.prov, REG_A); prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[REG_A] = al; st.prov.reg_alias_off[REG_A] = off;
+            st.prov.nz_reg = REG_A; st.prov.nz_ram = (off == 0) ? al : -1;
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_TYA: {
+            int16_t al = st.prov.reg_alias[REG_Y];
+            uint8_t off = st.prov.reg_alias_off[REG_Y];
+            st.a = st.y; abs_set_nz(&st, st.a);
+            prov_kill_reg(&st.prov, REG_A); prov_kill_flags_nz(&st.prov);
+            st.prov.reg_alias[REG_A] = al; st.prov.reg_alias_off[REG_A] = off;
+            st.prov.nz_reg = REG_A; st.prov.nz_ram = (off == 0) ? al : -1;
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_TSX:
+            st.x = st.s; abs_set_nz(&st, st.x);
+            prov_kill_reg(&st.prov, REG_X); prov_kill_flags_nz(&st.prov);
+            st.prov.nz_reg = REG_X;
+            emit(next_pc, &st, ctx); break;
+        case OP_TXS:
+            st.s = st.x;
+            emit(next_pc, &st, ctx); break;
+        case OP_CLC: abs_set_flag(&st, FLAG_C, true,  false); prov_kill_flag_c(&st.prov); emit(next_pc, &st, ctx); break;
+        case OP_SEC: abs_set_flag(&st, FLAG_C, false, true);  prov_kill_flag_c(&st.prov); emit(next_pc, &st, ctx); break;
+        case OP_CLD: abs_set_flag(&st, FLAG_D, true,  false); emit(next_pc, &st, ctx); break;
+        case OP_SED: abs_set_flag(&st, FLAG_D, false, true);  emit(next_pc, &st, ctx); break;
+        case OP_CLI: abs_set_flag(&st, FLAG_I, true,  false); emit(next_pc, &st, ctx); break;
+        case OP_SEI: abs_set_flag(&st, FLAG_I, false, true);  emit(next_pc, &st, ctx); break;
+        case OP_CLV: abs_set_flag(&st, FLAG_V, true,  false); prov_kill_flag_v(&st.prov); emit(next_pc, &st, ctx); break;
+        case OP_NOP: emit(next_pc, &st, ctx); break;
+        case OP_PHA:
+            abs_push(&st, st.a, diag);
+            emit(next_pc, &st, ctx); break;
+        case OP_PHP: {
+            Val pv = val_bot();
+            uint8_t must1 = (uint8_t)((st.p_can1 & (uint8_t)~st.p_can0) | FLAG_U | FLAG_B);
+            uint8_t free_bits = (uint8_t)((st.p_can0 & st.p_can1) & (uint8_t)~(FLAG_U | FLAG_B));
+            for (int p = 0; p < 256; p++) {
+                if (((p & (uint8_t)~free_bits) == must1)) val_set(&pv, (uint8_t)p);
+            }
+            abs_push(&st, pv, diag);
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_PLA:
+            st.a = abs_pull(&st, rom, diag);
+            abs_set_nz(&st, st.a);
+            prov_kill_reg(&st.prov, REG_A);
+            prov_kill_flags_nz(&st.prov);
+            st.prov.nz_reg = REG_A;
+            emit(next_pc, &st, ctx); break;
+        case OP_PLP: {
+            Val pv = abs_pull(&st, rom, diag);
+            uint8_t c0 = 0, c1 = 0;
+            for (int i = 0; i < 4; i++) {
+                uint64_t m = pv.w[i];
+                while (m) {
+                    int b = __builtin_ctzll(m); m &= m - 1;
+                    uint8_t p = cpu6502_norm_p((uint8_t)((i << 6) | b));
+                    c1 |= p;
+                    c0 |= (uint8_t)~p;
+                }
+            }
+            st.p_can0 = c0; st.p_can1 = c1;
+            prov_kill_flags_nz(&st.prov);
+            prov_kill_flag_c(&st.prov);
+            prov_kill_flag_v(&st.prov);
+            emit(next_pc, &st, ctx); break;
+        }
+        case OP_BPL: case OP_BMI: case OP_BVC: case OP_BVS:
+        case OP_BCC: case OP_BCS: case OP_BNE: case OP_BEQ: {
+            uint16_t target = (uint16_t)(next_pc + (int8_t)b1);
+            AbsState st_t = st;
+            if (abs_refine_branch(&st_t, rom, inf.op, true)) {
+                emit(target, &st_t, ctx);
+            }
+            if (abs_refine_branch(&st, rom, inf.op, false)) {
+                emit(next_pc, &st, ctx);
+            }
+            break;
+        }
+        case OP_JMP:
+            if (inf.mode == AM_JMP_ABS) {
+                uint16_t target = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+                emit(target, &st, ctx);
+            } else {
+                uint16_t ptr = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+                uint16_t ptr_hi = (uint16_t)((ptr & 0xFF00u) | ((ptr + 1u) & 0x00FFu));
+                Val lo = abs_read_addr(&st, rom, ptr, true, diag);
+                Val hi = abs_read_addr(&st, rom, ptr_hi, true, diag);
+                if (diag) diag->indirect_jmp = true;
+                if (val_count(lo) * val_count(hi) > 32) {
+                    if (diag) diag->out_of_rom = true;
+                    return;
+                }
+                for (int ih = 0; ih < 4; ih++) {
+                    uint64_t mh = hi.w[ih];
+                    while (mh) {
+                        int bh = __builtin_ctzll(mh); mh &= mh - 1;
+                        uint8_t h = (uint8_t)((ih << 6) | bh);
+                        for (int il = 0; il < 4; il++) {
+                            uint64_t ml = lo.w[il];
+                            while (ml) {
+                                int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                uint16_t tgt = (uint16_t)(((uint16_t)h << 8) | (uint8_t)((il << 6) | bl));
+                                if (tgt < 0x8000u) { if (diag) diag->out_of_rom = true; }
+                                else emit(tgt, &st, ctx);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        case OP_JSR: {
+            uint16_t ret = (uint16_t)(next_pc - 1u);
+            uint16_t target = (uint16_t)(b1 | ((uint16_t)b2 << 8));
+            abs_push(&st, val_const((uint8_t)(ret >> 8)), diag);
+            abs_push(&st, val_const((uint8_t)(ret & 0xFFu)), diag);
+            emit(target, &st, ctx);
+            break;
+        }
+        case OP_RTS: {
+            Val lo = abs_pull(&st, rom, diag);
+            Val hi = abs_pull(&st, rom, diag);
+            uint8_t lc, hc;
+            if (val_is_const(lo, &lc) && val_is_const(hi, &hc)) {
+                uint16_t tgt = (uint16_t)((uint16_t)(lc | ((uint16_t)hc << 8)) + 1u);
+                if (tgt < 0x8000u) { if (diag) diag->out_of_rom = true; }
+                else emit(tgt, &st, ctx);
+            } else {
+                if (diag) diag->unbounded_rts = true;
+                if (val_count(lo) * val_count(hi) > 32) {
+                    if (diag) diag->out_of_rom = true;
+                    return;
+                }
+                for (int ih = 0; ih < 4; ih++) {
+                    uint64_t mh = hi.w[ih];
+                    while (mh) {
+                        int bh = __builtin_ctzll(mh); mh &= mh - 1;
+                        uint8_t h = (uint8_t)((ih << 6) | bh);
+                        for (int il = 0; il < 4; il++) {
+                            uint64_t ml = lo.w[il];
+                            while (ml) {
+                                int bl = __builtin_ctzll(ml); ml &= ml - 1;
+                                uint16_t tgt = (uint16_t)(((uint16_t)h << 8) | (uint8_t)((il << 6) | bl)) + 1u;
+                                if (tgt < 0x8000u) { if (diag) diag->out_of_rom = true; }
+                                else emit(tgt, &st, ctx);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case OP_RTI: {
+            if (diag) diag->is_rti = true;
+            Val pv = abs_pull(&st, rom, diag);
+            Val lo = abs_pull(&st, rom, diag);
+            Val hi = abs_pull(&st, rom, diag);
+            uint8_t c0 = 0, c1 = 0;
+            for (int i = 0; i < 4; i++) {
+                uint64_t m = pv.w[i];
+                while (m) {
+                    int b = __builtin_ctzll(m); m &= m - 1;
+                    uint8_t p = cpu6502_norm_p((uint8_t)((i << 6) | b));
+                    c1 |= p; c0 |= (uint8_t)~p;
+                }
+            }
+            st.p_can0 = c0; st.p_can1 = c1;
+            prov_clear(&st.prov);
+            if (!st.in_reset) {
+                if (st.nmi_en != 2 || !st.nmi_disabled || !st.vbl_cleared) {
+                    if (diag) diag->side_cond_fail = true;
+                }
+            }
+            uint8_t lc, hc;
+            if (val_is_const(lo, &lc) && val_is_const(hi, &hc)) {
+                uint16_t tgt = (uint16_t)(lc | ((uint16_t)hc << 8));
+                if (tgt < 0x8000u) { if (diag) diag->out_of_rom = true; }
+                else emit(tgt, &st, ctx);
+            } else {
+                if (diag) diag->unbounded_rts = true;
+            }
+            break;
+        }
+        case OP_BRK: {
+            uint16_t ret = (uint16_t)(pc + 2u);
+            abs_push(&st, val_const((uint8_t)(ret >> 8)), diag);
+            abs_push(&st, val_const((uint8_t)(ret & 0xFFu)), diag);
+            Val pv = val_bot();
+            uint8_t must1 = (uint8_t)((st.p_can1 & (uint8_t)~st.p_can0) | FLAG_U | FLAG_B);
+            uint8_t free_bits = (uint8_t)((st.p_can0 & st.p_can1) & (uint8_t)~(FLAG_U | FLAG_B));
+            for (int p = 0; p < 256; p++) {
+                if (((p & (uint8_t)~free_bits) == must1)) val_set(&pv, (uint8_t)p);
+            }
+            abs_push(&st, pv, diag);
+            abs_set_flag(&st, FLAG_I, false, true);
+            prov_clear(&st.prov);
+            if (rom->irq_vec < 0x8000u) { if (diag) diag->out_of_rom = true; }
+            else emit(rom->irq_vec, &st, ctx);
+            break;
+        }
+        default:
+            if (diag) diag->illegal_op = true;
+            break;
+    }
+#undef st
+}
+
+/*
+ * Macro-step for a recognized JumpEngine call at `jsr_pc` (opcode 0x20 target=je.entry).
+ * Soundness: splits `in_st` into concrete singletons `A = {i}` for each `i in in_st->a`,
+ * then executes JSR followed by the exact straight-line instructions of JumpEngine
+ * up to and including JMP (dst_zp), emitting each concrete target and exact post-state!
+ */
+typedef struct {
+    uint16_t pc;
+    AbsState st;
+    bool     has;
+} SingleSucc;
+
+static inline void single_succ_cb(uint16_t next_pc, const AbsState *next_st, void *ctx) {
+    SingleSucc *s = (SingleSucc *)ctx;
+    s->pc = next_pc;
+    s->st = *next_st;
+    s->has = true;
+}
+
+static inline void abs_step_jump_engine(const AbsState *in_st, const NromRom *rom,
+                                        uint16_t jsr_pc, const JumpEngineInfo *je,
+                                        StepEmitFn emit, void *ctx, StepDiag *diag) {
+    if (diag) memset(diag, 0, sizeof(*diag));
+    if (abs_is_bot(in_st)) return;
+    Val av = in_st->a;
+    for (int i = 0; i < 4; i++) {
+        uint64_t m = av.w[i];
+        while (m) {
+            int b = __builtin_ctzll(m); m &= m - 1;
+            uint8_t idx = (uint8_t)((i << 6) | b);
+            AbsState cur = *in_st;
+            cur.a = val_const(idx);
+            if (cur.prov.reg_alias[REG_A] != -1) {
+                cur.ram[cur.prov.reg_alias[REG_A]] = val_meet(
+                    cur.ram[cur.prov.reg_alias[REG_A]],
+                    val_rotr(cur.a, cur.prov.reg_alias_off[REG_A]));
+                if (val_is_bot(cur.ram[cur.prov.reg_alias[REG_A]])) continue;
+            }
+            if (cur.prov.rom_val_reg == REG_A) {
+                if (!abs_refine_rom_idx(&cur, rom, cur.a)) continue;
+            }
+            SingleSucc sc;
+            StepDiag d;
+            /* Step JSR je->entry */
+            sc.has = false;
+            abs_step_instr(&cur, rom, jsr_pc, single_succ_cb, &sc, &d);
+            if (!sc.has) continue;
+            uint16_t pc = sc.pc;
+            cur = sc.st;
+            /* Step exact instructions of JumpEngine until JMP (ind) */
+            for (int k = 0; k < je->instr_count; k++) {
+                sc.has = false;
+                abs_step_instr(&cur, rom, pc, single_succ_cb, &sc, &d);
+                if (d.illegal_op && diag) diag->illegal_op = true;
+                if (d.out_of_rom && diag) diag->out_of_rom = true;
+                if (d.side_cond_fail && diag) diag->side_cond_fail = true;
+                if (d.stack_corrupt && diag) diag->stack_corrupt = true;
+                if (!sc.has) break;
+                pc = sc.pc;
+                cur = sc.st;
+            }
+            if (sc.has) {
+                if (pc < 0x8000u) {
+                    if (diag) diag->out_of_rom = true;
+                } else {
+                    emit(pc, &cur, ctx);
+                }
+            }
+        }
+    }
+}
+
+#endif /* LIFT_VSA_ABS_STEP_H */

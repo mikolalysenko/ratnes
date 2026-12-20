@@ -154,7 +154,20 @@ class BlarggMatrix(unittest.TestCase):
 
         workers = min(2, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(lambda job: (job[0], job[2], blargg_matrix.run_rom(job[1], job[3])), jobs))
+            results = list(
+                pool.map(
+                    lambda job: (
+                        job[0],
+                        job[2],
+                        blargg_matrix.run_rom(
+                            job[1],
+                            job[3],
+                            extra_args=blargg_matrix.args_for(job[0]),
+                        ),
+                    ),
+                    jobs,
+                )
+            )
 
         for rel, want, res in results:
             with self.subTest(rom=rel):

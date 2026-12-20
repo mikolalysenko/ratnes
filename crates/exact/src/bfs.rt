@@ -1,0 +1,166 @@
+//! Layer-by-layer producer. Two layers of saves and one layer of keys are
+//! resident. No ROM or snapshot is retained in the graph of observations.
+#![dialect(Rust)]
+
+use nes::{Input, Nes, Output};
+use search::{hash128, table::SeenTable, tree::SearchTree};
+use crate::{Edge, End, Query, Row, Verdict};
+use crate::rules::{Class, classify};
+
+pub struct Stats {
+    pub depth: u64,
+    pub states: usize,
+    pub expanded: usize,
+    pub duplicates: usize,
+    pub avoided: usize,
+}
+
+struct Saved {
+    bytes: Vec<u8>,
+    id: usize,
+}
+
+struct Work {
+    seen: SeenTable,
+    key: Vec<u8>,
+    tree: SearchTree,
+    out: Output,
+    next: Vec<Saved>,
+}
+
+fn snapshot(nes: &Nes, id: usize) -> Saved
+    ensures number { result.id ≡ id }
+{
+    let mut bytes = Vec::new();
+    nes.save(&mut bytes);
+    Saved { bytes, id }
+}
+
+/// An index in this layer's table names the same slot in the next frontier.
+/// The table always compares the full key on hash hits.
+fn live(
+    nes: &Nes, q: &Query, parent: usize, pad: u8, work: &mut Work,
+    rows: &mut Vec<Row>, stats: &mut Stats,
+) -> Result<End, Verdict>
+    ensures link { specs.Linked work.new result }
+{
+    work.key.clear();
+    nes.key(&mut work.key);
+    let (fresh, slot) = work.seen.intern_with_hash(&work.key, hash128(&work.key));
+    if fresh {
+        if slot != work.next.len() {
+            return Err(Verdict::InvalidEvidence);
+        }
+        if slot >= q.max_states {
+            return Err(Verdict::StateLimit(stats.depth));
+        }
+        let id = work.tree.push(parent, pad);
+        if id != rows.len() {
+            return Err(Verdict::InvalidEvidence);
+        }
+        rows.push(Row { depth: stats.depth, edges: Vec::new() });
+        work.next.push(snapshot(nes, id));
+    } else {
+        stats.duplicates = stats.duplicates.saturating_add(1);
+    }
+    if slot >= work.next.len() {
+        Err(Verdict::InvalidEvidence)
+    } else {
+        Ok(End::Next(work.next[slot].id))
+    }
+}
+
+/// Each edge is one whole frame, even if the game never polls either pad.
+/// Output is write-only with respect to machine state.
+fn step(
+    nes: &mut Nes, q: &Query, parent: &Saved, pad: u8, work: &mut Work,
+    rows: &mut Vec<Row>, stats: &mut Stats,
+) -> Result<Edge, Verdict>
+    ensures tagged { specs.Tagged nes.new.ram q.now work.new pad result }
+{
+    if nes.restore(&parent.bytes).is_err() {
+        return Err(Verdict::RestoreFailed(stats.depth));
+    }
+    nes.run_frame(Input { pads: [pad, 0], reset: false }, &mut work.out);
+    stats.expanded = stats.expanded.saturating_add(1);
+    match classify(&nes.ram, &q.goals, &q.avoids) {
+        Class::Avoid => {
+            stats.avoided = stats.avoided.saturating_add(1);
+            Ok(Edge { pad, to: End::Cut })
+        }
+        Class::Win => Ok(Edge { pad, to: End::Hit }),
+        Class::Live => match live(nes, q, parent.id, pad, work, rows, stats) {
+            Ok(to) => Ok(Edge { pad, to }),
+            Err(v) => Err(v),
+        },
+    }
+}
+
+fn expand(
+    nes: &mut Nes, q: &Query, parent: &Saved, work: &mut Work,
+    rows: &mut Vec<Row>, stats: &mut Stats,
+) -> Option<Verdict> {
+    let mut j = 0;
+    while j < q.moves.len() {
+        let pad = q.moves[j];
+        let edge = match step(nes, q, parent, pad, work, rows, stats) {
+            Err(v) => return Some(v),
+            Ok(t) => t,
+        };
+        if parent.id >= rows.len() {
+            return Some(Verdict::InvalidEvidence);
+        }
+        rows[parent.id].edges.push(edge);
+        if let End::Hit = edge.to {
+            let id = work.tree.push(parent.id, pad);
+            return Some(Verdict::Found(work.tree.path(id)));
+        }
+        j += 1;
+    }
+    None
+}
+
+fn layer(
+    nes: &mut Nes, q: &Query, cur: &[Saved], work: &mut Work,
+    rows: &mut Vec<Row>, stats: &mut Stats,
+) -> Option<Verdict> {
+    work.next.clear();
+    work.seen.clear();
+    let mut i = 0;
+    while i < cur.len() {
+        if let Some(v) = expand(nes, q, &cur[i], work, rows, stats) {
+            return Some(v);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn generate(
+    nes: &mut Nes, q: &Query, rows: &mut Vec<Row>, log: &mut Vec<Stats>,
+) -> Verdict {
+    if let Class::Live = classify(&nes.ram, &q.goals, &q.avoids) {
+        rows.push(Row { depth: 0, edges: Vec::new() });
+    } else {
+        // The checker resolves the root directly from the original RAM.
+        return Verdict::InvalidEvidence;
+    }
+    let mut work = Work {
+        seen: SeenTable::new(), key: Vec::new(), tree: SearchTree::new(),
+        out: Output::new(), next: Vec::new(),
+    };
+    let mut cur = vec![snapshot(nes, 0)];
+    let mut d: u64 = 0;
+    while d < q.depth && !cur.is_empty() {
+        d += 1;
+        let mut s = Stats { depth: d, states: 0, expanded: 0, duplicates: 0, avoided: 0 };
+        let stop = layer(nes, q, &cur, &mut work, rows, &mut s);
+        s.states = work.next.len();
+        log.push(s);
+        if let Some(v) = stop {
+            return v;
+        }
+        std::mem::swap(&mut cur, &mut work.next);
+    }
+    Verdict::Exhausted
+}

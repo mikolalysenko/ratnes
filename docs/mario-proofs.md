@@ -114,7 +114,7 @@ Exhaustive BFS (`8 → 48 → 271 → 1,404 → 6,217` distinct states across de
 
 $$\forall\, \vec{u} \in \Sigma_8^*,\quad |\vec{u}| < 6 \;\wedge\; \text{AllAlive}(s_{195}, \vec{u}) \implies X(\text{run}(s_{195}, \vec{u})) < \texttt{0x0029}$$
 
-Depth 6 reaches `0x0029` (matching TASVideos #1715's 6 frames). This holds on `ratnes`'s
+Depth 6 reaches `0x0029` (witness `R, R, R, RB, R, R`). TASVideos #1715 also takes 6 frames here, but with inputs outside $\Sigma_8$ (it begins with Left+Right), so the statement is about $\Sigma_8$ only; see [search.md](search.md) and, for what the checked search establishes and under which hypothesis, [semantics-search.md](semantics-search.md). This holds on `ratnes`'s
 model under $\Sigma_8$ from $s_{195}$.
 
 **Statement 7 — Replay-Verified Upper Bound (`Replay-verified`: [timing.md](timing.md))**
