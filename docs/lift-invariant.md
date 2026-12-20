@@ -6,26 +6,60 @@ in `tests/test_lift_vsa.py`. All tools read any NROM cartridge image at run time
 game-specific tables, physics, or hard-coded addresses; every address below was measured from the
 target image (`Super Mario Bros. (W) [!]`) via the analyser, standalone checker, and console traces.
 
-## 1. Executive Summary: Does a Whole-Game Invariant Exist?
+## 1. Executive Summary
 
-**Short answer:** No non-trivial **whole-game** invariant exists in a per-byte value-set domain
-(even with live state-machine partitioning, call-string context sensitivity, affine register-RAM
-aliases, backward ROM-table inverse refinement, paired 16-bit pointers, and counted-loop
-specialization). The reason is not a missing local 6502 transfer rule: the game's own code
-contains **three unguarded mutating operations** whose memory safety relies on global/relational
-properties (cross-slot cardinality, ROM level-layout non-overlap, and once-only linear tile
-consumption). One of the three—`VRAM_Buffer1` overflowing into `VRAM_Buffer2_Offset`—**actually
-occurs on real hardware** in the published world-record TAS run (`1715`).
+### 1.1 First Certified Unscoped Lower Bound: `N = 173` Frames After Start
 
-At the same time, **useful weaker invariants *are* provable and independently certificate-checked**:
+Using a ghost step counter (`--bound N --goal 0770=02,075F=07`) and unbounded `PRE_START` closure
+through the entire Title Screen and Demo cycle, the analyser produces — and the independent
+standalone checker (`tools/lift/vsa/check.c`) verifies — the project's first certified lower bound
+on the lifted machine **L**:
 
-| Target | Init | Scope | Status | Fixpoint time | Nodes | Idle parts (in / exit) | Bounded RAM bytes (joined **I**) | Standalone `check` | Soundness (trace & random) |
+> **Certified result (`smb_bound_173.cert`, `RATVSA02`):** From power-on all-`$00` RAM with
+> arbitrary unbounded waiting on the Title Screen (including arbitrary repetitions of the full
+> Demo and return to Title) and arbitrary inputs on both controllers, **no input sequence reaches
+> `$0770 == $02 && $075F == $07` in fewer than `N = 173` L-steps (and hence fewer than `173`
+> console frames) after the first step on which Start is held on either controller** (both ends
+> inclusive), and no reachable path before saturation triggers any unofficial opcode, out-of-ROM
+> jump/return, unbounded write, stack corruption, or NMI/`$2002` side-condition violation.
+
+- **Exact breakdown of `N = 173`:** unbounded `PRE_START` closure (Title Screen + all 12 Demo
+  trajectories + `ResetTitle` loop: `13,419` idle partitions, `2,213,748` nodes) + `153` non-playable
+  steps from Start through intro/area-init + **`20` playable World 1-1 ticks** (`g = 154..173`).
+- **What breaks at `N + 1 = 174`:** Obstacle #1 (`VRAM_Buffer1` `$0300` overflows into `$0340` at
+  `g = 173`, then `RenderAreaGraphics` overwrites `$03EE` -> `$0016` -> `$C88F` out of ROM at
+  `g = 174`; see Section 7.3).
+- **Standalone checker verdict:** `CERT_OK` in `111.36 s` (`1.77 GB` peak RSS, `5,677,794` nodes,
+  `127,782,926` checked steps, `6,651,556` inclusion checks, `1,442/2,048` RAM bytes bounded).
+
+### 1.2 Does a Whole-Game or Whole-Level Invariant Exist?
+
+**Short answer:** No non-trivial **whole-game** or **whole-level (World 1-1)** invariant exists in
+a per-byte value-set domain — nor even after adding the relational domains that discharge the
+staircase and vine obstacles. Two of the four structural obstacles (`VRAM_Buffer1` overflow and
+`DuplicateEnemyObj` overflow) are **real, concretely reachable memory-corruption bugs on
+unmodified NTSC NROM from power-on RAM `$00`** (zero Reset), exhibited below with concrete
+controller input witnesses. The other two (`StaircaseObject` and `Setup_Vine`) are **proved
+harmless** by small, checked relational extensions (`RelDiff` and `RelBudget`).
+
+| Obstacle | Mechanism | Disposition | Evidence |
+|---|---|---|---|
+| **SO #1** (`VRAM_Buffer1` `$0300`) | Unguarded writes to `$0300` overflow `$033F` into `$0340` (`VRAM_Buffer2_Offset`) -> `$0365..$0380` / `$03E4..$03EE` | **EXHIBITED** (concrete from power-on) | `witness_vram_overflow.pad` (5,042 steps, World 4-1): `$0300 -> $45`, `$BC43` writes `$24` to `$0340`, `$898D..$89BA` overwrites `$036A` (`BowserGfxFlag`: `$00 -> $D3`), altering control flow at `$E8F2/$E930/$EAA6/$EAD7` (28 reads). Also overflows in `1715` at frames 5552 & 12479 (harmlessly). |
+| **SO #2** (`StaircaseObject` `$9AB7`) | Unguarded `DEC $0734` (`$9AC1`) | **PROVED HARMLESS** (`RelDiff`) | Generic 2-byte modular difference `(ram[a] - ram[b]) mod 256` implemented in `vsa`/`check`/`exact` (`--rel-diff`), exhaustive `65,536 × 5` transfer tests + synthetic staircase ROM + ROM audit of all 32 staircases across all 34 SMB areas (`olen ∈ [1..8]`, zero overlaps). |
+| **SO #3** (`Setup_Vine` `$B91E`) | Unguarded `INC $0398` (`$B941`) | **PROVED HARMLESS** (`RelBudget`) | Generic linear resource conservation `ram[ctr] + #{k ∈ [lo..hi] : ram[k] ∈ {w1,w2}} <= K` + `($zp),Y` guard implemented in `vsa`/`check`/`exact` (`--rel-budget`), exhaustive transfer tests + synthetic vine-block ROM. |
+| **SO #4** (`DuplicateEnemyObj` `$C575`, [smb-tricks.md](smb-tricks.md) §4 #1) | Unbounded zero-page scan past `$000F..$0013` into `$0014+` | **EXHIBITED** (concrete from power-on) | `witness_dup_enemy.pad` (39,744 steps, World 5-4): fills all 5 enemy slots `$000F..$0013`, `$C583` writes `$84` into `$0014` (`Enemy_Flag[5]`), `$D1AD` writes `$2D` (Bowser ID) into `$001B` (`Enemy_ID[5]`), changing control flow at `$C047`, `$E899`, `$E8B0`, `$B859`. Settles open question in `smb-tricks.md`. |
+| **World 1-1 whole-level closure** | Active scrolling World 1-1 with both `RelDiff` and `RelBudget` enabled | **DOES NOT CLOSE** | Blocked by SO #1 in `5.36 s` (`45,975` nodes, `76` parts): `$0300 -> $0340 -> $8992/$899A` overwrites `$039A` (`Vine_ObjOffset`), causing `$B990 -> $C9A0` to write onto the active CPU stack `[$0110..$020C]`. |
+
+### 1.3 Summary of Certified Invariants and Bounds
+
+| Target | Init | Scope / Bound | Status | Fixpoint time | Nodes | Idle parts (pre / act / sat or in / exit) | Bounded RAM bytes (joined **I**) | Standalone `check` | Soundness (trace & random) |
 |---|---|---|---|---:|---:|---:|---:|---:|---|
-| Reset + Title Screen | Power-on all-`$00` RAM | `$0770=00`, `$0772!=03` (up to Start or Demo) | **CONVERGED_CLEAN** | 44.8 s | 3,970 | 27 (26 / 1) | 1,729 / 2,048 (1,538 const, 191 bounded, 319 top) | `CERT_OK` (0.65 s, 125,047 steps, 4,090 inclusions) | 26/26 non-lag `1715` step boundaries inside **I** (frames 4–5 are mid-NMI lag frames); 2,000/2,000 random concrete states pass |
-| World 8-4 Bowser Room | Concrete level-entry RAM (`fr17850`) + arbitrary idle registers/flags | `$0770=01`, `$0772=03`, `$075F=07`, `$075C=03` (up to Victory or death) | **CONVERGED_CLEAN** | 98.2 s | 33,802 | 12 (3 / 9) | 1,698 / 2,048 (751 const, 947 bounded, 350 top) | `CERT_OK` (3.36 s, 160,101 steps, 45,295 inclusions) | 15/15 `1715` frames `17850..17864` inside **I**; 2,000/2,000 random concrete states pass |
-| Whole Game (unrestricted) | Power-on all-`$00` RAM | None | **ABORTED at iter 77** (Obstacle 1) | 199.8 s | 146,610 | 107 | 1,453 / 2,048 before abort (6,229 PCs, 12/18 JumpEngine sites reached, 11/12 locked clean) | — | Hits `$0300 -> $0340 -> $03E4 -> $06CB -> $C27F` |
+| **Full Title + Demo + 173-Tick Lower Bound** (`smb_bound_173.cert`) | Power-on all-`$00` RAM | Unscoped; `--bound 173 --goal 0770=02,075F=07` | **CONVERGED_CLEAN** | 982.1 s (1080 s w/ cert write, 3.61 GB RSS) | 5,677,794 | 17,258 (13,419 / 3,838 / 1) | 1,442 / 2,048 (496 const, 946 bounded, 606 top) | `CERT_OK` (111.36 s, 1.77 GB RSS, 127.8M steps, 6.65M inclusions) | 48,695/48,695 idle boundaries across all 20 console traces (`0` goal violations); 2,000/2,000 random concrete states pass; 7/7 tampering mutations rejected |
+| Reset + Title Screen (`smb_title.cert`) | Power-on all-`$00` RAM | `$0770=00`, `$0772!=03` (up to Start or Demo) | **CONVERGED_CLEAN** | 44.8 s | 3,970 | 27 (26 / 1) | 1,729 / 2,048 (1,538 const, 191 bounded, 319 top) | `CERT_OK` (0.65 s, 125,047 steps, 4,090 inclusions) | 26/26 non-lag `1715` step boundaries inside **I** (frames 4–5 are mid-NMI lag frames); 2,000/2,000 random concrete states pass |
+| World 8-4 Bowser Room (`smb_w84.cert`) | Concrete level-entry RAM (`fr17850`) + arbitrary idle registers/flags | `$0770=01`, `$0772=03`, `$075F=07`, `$075C=03` (up to Victory or death) | **CONVERGED_CLEAN** | 98.2 s | 33,802 | 12 (3 / 9) | 1,698 / 2,048 (751 const, 947 bounded, 350 top) | `CERT_OK` (3.36 s, 160,101 steps, 45,295 inclusions) | 15/15 `1715` frames `17850..17864` inside **I**; 2,000/2,000 random concrete states pass |
+| Whole Game (unrestricted) | Power-on all-`$00` RAM | None | **ABORTED at iter 77** (SO #1) | 199.8 s | 146,610 | 107 | 1,453 / 2,048 before abort (6,229 PCs, 12/18 JumpEngine sites reached, 11/12 locked clean) | — | Hits `$0300 -> $0340 -> $03E4 -> $06CB -> $C27F` |
 
-### The Three Structural Obstacles Blocking a Whole-Game Per-Byte Invariant
+### The Three Original Structural Obstacles (Plus SO #4)
 
 1. **SO #1 — Unguarded `VRAM_Buffer1` (`$0300`) overflowing into `VRAM_Buffer2_Offset` (`$0340`) and `Block_Buffer` (`$03E4..$03EE`):**
    - **Routines:** `PrintStatusBarNumbers` (`$8F06`, called via `AddToScore` `$BC27`, appends `+14` bytes with no bounds check), `WriteBlockMetatile` (`$8A88` tail-calling `$863F`, appends `+10` bytes with no bounds check), `GetPlayerColors` (`$85F1`, `+7`, unguarded), `$D53B` (`+10`, unguarded), and NMI buffer clear (`$80C8..$80D8`). By contrast, `$89E7` explicitly guards its writes with `CPX #$31`.
@@ -68,7 +102,10 @@ certificate serialization (`cert.h`).
 | **Paired 16-bit ZP pointer sets (`Ptr16Slot`)** | Up to 8 ZP pairs × 64 sorted `uint16_t` bases | Prevents cross-product corruption when two 16-bit pointers' low and high bytes are joined independently. |
 | **Generic JumpEngine recognition** | Bytecode pattern matcher `nrom_is_jump_engine()` (no hard-coded address) | Auto-detects `$8E04` in SMB (and any equivalent routine at any address in synthetic ROMs) and dispatches only through table entries selected by `A`. |
 | **Call-string context sensitivity** | `CallCtx` (caller return PCs + local loop tag, depth <= 12) | Chosen over summaries because NES 6502 code is non-recursive and heavily shares low-level helpers (`PrintStatusBarNumbers`, `MoveObjectHoriz`, `BlockBufferChk`, `WriteBufferToScreen`) with caller-specific ZP temporaries and loop indices (`$00..$08`). |
-| **Live partitioning** | CLI `--partition` on up to 16 RAM bytes | Keeps small state-machine / phase / buffer-control bytes correlated across merge points without relational RAM invariants. For SMB, code and traces identify: `$0770` (`OperMode`), `$0772` (`OperMode_Task`), `$073C` (`ScreenRoutineTask`), `$071E` (`ColumnSets`), `$06E0` (`SprShuffleAmtOffset`, period-3 phase), `$0756` (`PlayerStatus`), `$0773` (`VRAM_Buffer_AddrCtrl`), `$071F` (`AreaParserTaskNum`, 8-step cycle). |
+| **Live & conditional partitioning** | CLI `--partition` on up to 24 rules (`ADDR`, `COND:ADDR`, `COND:ADDR%MOD@`, `COND:ADDR@` per-step splitting) | Keeps small state-machine / phase / buffer-control bytes correlated across merge points without relational RAM invariants, and supports conditional splitting (e.g., partitioning `$0009%4` and `$0717/$0718` during the Demo only, and `$077F/$07A0` during intro only) to prevent cross-mode state explosion. |
+| **Ghost step counter & controller shift-register model** | `ghost_tick ∈ {0 (PRE_START), 1..N-1, N (SAT)}`, `start_mode ∈ {0, 1}`, exact 2-port serial shift counters (`joy_strobe`, `joy_bit[2]`) | Tracks ticks elapsed since the first step on which Start (bit 3 on `$4016` or `$4017`) is held, saturating at CLI `--bound N`. At `PRE_START`, forks into `start_mode=0` (bit 3 = `0` on both ports) and `start_mode=1` (arbitrary `{0,1}`, covering Start held on either port). Checked against `--goal` at every idle and mid-step instruction boundary. |
+| **Relational modular difference (`RelDiff`)** | Up to 4 byte pairs `--rel-diff A-B`: exact `Val` set of `(ram[a] - ram[b]) mod 256` | Preserves cross-byte invariants `(ram[a] - ram[b]) mod 256` across paired `DEC`/`INC` and signed `BPL`/`BMI` tests without column-by-column partitioning; discharges SO #2 (`$0734 - $0730[slot]`). |
+| **Relational linear resource budget (`RelBudget`)** | Up to 2 budgets `--rel-budget CTR:LO-HI:W1[/W2]`: scalar upper bound `ram[ctr] + #{k ∈ [lo..hi] : ram[k] ∈ {w1,w2}} <= sum` + `($zp),Y` alias/guard | Preserves once-only linear tile consumption across `LDA ($zp),Y; CMP #w; STA ($zp),Y; INC ctr` (including `LDY zp` restores); discharges SO #3 (`$0398` + vine metatiles in `$0500..$069F`). |
 | **Generic counted-loop specialization & deterministic-branch unrolling** | Auto-detected `STX-zp`, `DEC-zp`, `DEC-abs`, `LDA-abs`, `INC-abs-JMP`, `INY-CPY`, `INX-INY-BNE`, `ADC-zp; JSR JumpEngine`, plus return-flag correlation at shared `RTS` and pre-dispatch separation at `JSR JumpEngine` | Strongly zeroes RAM in `InitializeMemory` (`$90CC..$90E6`, PL #1, #16), preserves loop-slot identity (`$08` enemy slot, PL #10), keeps `C=1/C=0` returns separate across shared `RTS` (`$BE01`, PL #11), and avoids spurious OAM/VRAM wraps. |
 | **`(-call_depth, pc)` min-heap worklist** | Binary min-heap in `vsa.c` (not needed by `check.c`) | Converges inner loops and depth-0 timer loops (`$8107..$810F`) before re-popping the 54k-node gameplay body, cutting iteration time by >4× (PL #20). |
 
@@ -208,26 +245,294 @@ Status labels:
 
 ---
 
-## 6. Certificate Format and What a Proved Rattle Checker Must Implement
+## 6. Certificate Format (`RATVSA02`) and Rattle Checker Comparison
 
-The standalone checker (`tools/lift/vsa/check.c`, ~640 lines of C) shares **zero** fixpoint,
-worklist, call-string, loop-detection, or partitioning logic with `vsa.c`. A proved Rattle checker
-in `crates/lift/` needs to implement only the following `#[total]` components:
+The standalone checker (`tools/lift/vsa/check.c`, ~850 lines of C) shares **zero** fixpoint,
+worklist, call-string, loop-detection, or partitioning logic with `vsa.c`. Format `RATVSA02`
+stores RAM states as content-addressed 32 × 64-byte chunks (reducing `smb_bound_173.cert` for
+`5.68M` nodes from >300 GB raw to `1.7 GB`), supports ghost-bound headers (`bound_n`, `goal`
+clauses, `idle_edges`), and carries an optional backward-compatible `CERT_HDR_FLAG_REL` section
+for `RelDiff` and `RelBudget`.
 
-1. **Data types (`domain.h` + `abs_step.h`):**
-   - `Val` (`[u64; 4]`) with `join` (`|`), `meet` (`&`), `subset` (`(a & ~b) == 0`), and `is_bot`.
-   - `AbsState`: 4 registers (`Val`), 2 flag bitmasks (`p_can0, p_can1`), `ram: [Val; 2048]`, 4 side-condition bytes `(nmi_en, nmi_disabled, vbl_cleared, in_reset)`, lightweight `Provenance` predicates, and `Ptr16Slot` (optional if pointers are partitioned).
-2. **One proved sound single-instruction transfer function** `abs_step_instr` over the 151 official 6502 opcodes (plus `abs_nmi_entry`, `abs_refine_branch`, and `abs_step_jump_engine` gated by a proved `nrom_is_jump_engine` bytecode check against the ROM). Every diagnostic (`illegal_op`, `out_of_rom`, `side_cond_fail`, `stack_corrupt`, `unbounded_write`, `unbounded_rts`, `indirect_jmp`) rejects the certificate.
-3. **One linear verification pass** over the certificate file (`cert.h` format `RATVSA01`):
-   - Verify ROM hash and initial-state inclusion (`init_st ⊑ nodes[init_node_id]`).
-   - For every in-scope idle node, verify `abs_nmi_entry(state) ⊑ nodes[nmi_target]`.
-   - For every body node, replay `straight_steps` straight-line / deterministic-branch instructions, execute the terminal instruction (or re-verified JumpEngine dispatch), exhaustively case-split on any declared partition RAM byte(s) `split_addrs` (sound because `⋃_{v ∈ ram[a]} γ(S|_{ram[a]=v}) = γ(S)`), and check `leaf ⊑ nodes[t]` for some declared target `t`.
-   - Verify every node was checked (or, for a scoped level invariant, every unchecked idle node provably satisfies the exit predicate `¬P`).
+### 6.1 Comparison with the Planned Proved Rattle Checker (`crates/lift`)
 
-### What the Domain Needs Next for Whole-Level / Whole-Game S5 Invariants
+`crates/lift/specs/Machine.antt` and `docs/semantics-lift.md` are **not present in this worktree**
+(`crates/` currently holds `apu, cart, cpu, exact, movie, nes, ppu, search`). Comparing `RATVSA02`
+directly against the specification in [docs/optimality.md](optimality.md) §3 and the proved BFS
+checker style in [crates/exact/src/check.rt](../crates/exact/src/check.rt):
 
-To close arbitrary scrolling levels (like World 1-1 through World 8-3) for S5 without hitting SO #1–#3, the domain needs **three small, targeted relational extensions** (all compatible with a small Rattle checker):
+1. **Dual potential `h(a)` vs. forward ghost counter `g(a)`:**
+   - `docs/optimality.md` §3 labels each certificate member with a remaining-steps lower bound
+     `h(a)` satisfying `h(init) >= T`, `h(a) <= h(a') + c` (`c = 0` before Start, `c = 1` on/after
+     Start), `h = 0` when goal-capable, `h <= 1` when one step from goal, and a universal `TOP`
+     member with `h = 0`.
+   - Our forward counter `g ∈ {0, 1, ..., N}` corresponds via **`h(a) = N - g(a)`**: `g = 0`
+     (`PRE_START`) has `h = N` (`c = 0` on `start_mode = 0`, `c = 1` on `start_mode = 1`); active
+     `1 <= g <= N - 1` has `h = N - g` (`c = 1`); saturated `g = N` is the `TOP` sink with `h = 0`.
+   - Our `check.c` is actually *strictly stronger* than `docs/optimality.md` §3 item 4 on the final
+     step: it verifies full memory safety and side-condition compliance on `g = N - 1 -> N` (and
+     checks `--goal` exclusion up to `g = N - 1` at every instruction boundary). To match item 4
+     directly, `h <= 1` (`g = N - 1`) only needs to confirm the goal is unreachable during step `N`
+     (or drop to `TOP` at `h = 0`).
+2. **Explicit `start_seen` bit vs. `PRE_START` folding (`γ(0) ⊇ γ(g)`):**
+   - `docs/optimality.md` §3 treats `start_seen` as part of the abstract state; `RATVSA02` merges
+     the `start_seen = 0` (`PRE_START`) node `g = 0` with any post-Start state that resets back to
+     the Title/Demo via the inclusion `γ(0) = {PRE_START} ∪ {t >= 0}` (sound because `g = 0` is
+     verified goal-free, and `h(a) <= h(0) + 1 = N + 1` holds trivially since `h(a) <= N`).
+3. **Concrete format changes needed to feed a proved Rattle checker in `crates/lift/`:**
+   - **Flat slice layout with zero IO in `crates/`:** Like `crates/exact/src/check.rt`'s `certify`
+     operating on `&[Row]`, split binary file decoding (`src/` or `tools/`) from a pure `#[total]`
+     Rattle verifier over fixed little-endian slices (nodes, 64-byte chunk pool, edge list).
+   - **Explicit `h: u32` and explicit `(src, input_class, dst)` edges:** Replace `RATVSA02`'s
+     implicit `idle_edges` mask (`start_mode ∈ {0, 1}`) with explicit edges tagged by the input
+     predicate (`Start_P1 == 0 && Start_P2 == 0` vs. `Start_P1 == 1 || Start_P2 == 1`) matched to
+     the proved controller shift-register spec in `crates/nes/`.
+   - **Simplify or eliminate `Provenance` replay inside the proved checker:** `check.c` replays
+     `straight_steps`, `Provenance` branch/ROM-inverse refinement, `Ptr16Slot`, and
+     `nrom_is_jump_engine`. For a small proved Rattle kernel, either prove each transfer lemma once
+     in AnTT or emit explicit split-witness edges at branch/table sites so the Rattle checker only
+     verifies elementary `Val` (`[u64; 4]`) bitwise transfers (`abs_step_instr`), `subset`
+     inclusions, side-condition bits `(nmi_en, nmi_disabled, vbl_cleared)`, and `h`-inequalities.
+   - **Optional relational components:** `smb_bound_173.cert` sets `CERT_HDR_FLAG_REL = 0`, so a
+     Rattle checker for `N = 173` needs neither `RelDiff` nor `RelBudget`; for future level
+     certificates containing staircases or vines, both are simple `#[total]` fixed-size arrays
+     (`RelDiff`: `[Val; 4]`; `RelBudget`: `[u16; 2]`).
 
-1. **Per-column `(area, page, col)` indexing for `AreaParser` (eliminates SO #2):** already required by S5's coarse state ("this area, scrolled to X"). At a fixed `($0750, $0725, $0726)`, `$0734` (`StaircaseCounter`) and `$072D..$0732` are concrete constants.
-2. **1-bit linear flags for once-only level mutations (eliminates SO #3 and cross-frame coin `$0773 == 6` in SO #1):** one bit per vine block (`vine_bumped ∈ {0, 1}` -> cell != `$56/$5B` once bumped) and a finite counter/cooldown bounding consecutive `$0773 == 6` frames from `$C2` coin pickups (e.g., player speed `<= 4 px/frame` vs 16 px tile spacing means at most one `$C2` pickup every 4 frames, or linear per-column coin masks).
-3. **A small sum/cardinality invariant for `VRAM_Buffer1` (`$0300`) and `$0340` (addresses SO #1):** track the cardinality `# {X ∈ 0..5 : $0110[X] != 0 && $012C[X] == $2B}` alongside the exact `(area_task=$071F, vram_ctrl=$0773, $0300, $0340)` tuple. Because `$0300` *really* reaches `$43` and overwrites `$0340` in TAS #1715 (frames 5552 and 12479), any sound whole-game proof cannot assume `$0300 <= $3F`; it must track `$0300` accurately past `$3F` and prove that whenever `$0300` touches `$0340`, either `$071F == 0` (so `$AF8C` clears `$0340` before the next `RenderAreaGraphics`) or the overwritten `$0340` byte stays small enough (`< $90`) that `RenderAreaGraphics` never reaches `$03E4..$03EE`.
+---
+
+## 7. The First Certified Lower Bound (`N = 173`)
+
+### 7.1 Ghost Counter Semantics and Why `check.c`'s Handling Is Sound
+
+The ghost counter `ghost_tick ∈ {0, 1, ..., N}` (`0 = PRE_START`, `1..N-1 = active`, `N = SAT`)
+and per-step `start_mode ∈ {0, 1}` track how many NMI handler runs (L-steps) have elapsed since
+the first step that can observe Start pressed on either controller:
+
+1. **No instruction reads `ghost_tick` or `start_mode`:** Only `$4016/$4017` reads consult
+   `start_mode`, and *exclusively* on bit 3 (the 4th serial shift read, Start button) when
+   `start_mode == 0` (forcing bit 3 to `0` on both ports); when `start_mode == 1`, all 8 bits on
+   both ports remain unconstrained `{0, 1}` (over-approximating Start held on P1 or P2). Because
+   `{Start_P1 = 0 ∧ Start_P2 = 0} ∪ {arbitrary P1, P2} = {all 65,536 controller pairs}`, the two
+   edges out of every `PRE_START` idle node partition and cover **100% of all hardware inputs**.
+2. **Exact NES shift-register tracking (`joy_strobe`, `joy_bit[2]`):** `$4016` bit-0 writes latch
+   the strobe (`1 -> 0` resets `joy_bit[0] = joy_bit[1] = 0`); each `$4016`/`$4017` read advances
+   that port's counter `0..8`. If `joy_strobe` or `joy_bit[p]` is ever non-concrete when read,
+   `abs_step_instr` falls back soundly to unconstrained `{0, 1}` on bit 0/1. Thus bit 3 is
+   constrained *only* when the game provably performed a strobe latch and is reading the 4th button.
+3. **Every transition preserves the invariant:**
+   - Power-on Reset lands in `g = 0` (`PRE_START`).
+   - From `g = 0`: `start_mode = 0` targets `g' = 0`; `start_mode = 1` targets `g' = 1` (or `g' = 0`
+     via the sound folding `γ(0) ⊇ γ(1)`).
+   - From `1 <= g < N`: `start_mode = 1` targets `g' = g + 1` (or `g' = 0` via sound folding),
+     never `g' > g + 1` and never skipping `SAT`.
+   - From `g = N` (`SAT`): universal sink requiring no further verification (`h = 0`).
+4. **Mid-step and idle goal exclusion (`docs/optimality.md` §2):** `check.c` checks
+   `!abs_matches_goal(st)` at **every idle node with `g < N`** AND at **every instruction boundary**
+   inside every body node with `g < N` (every `straight_steps` instruction and the terminal
+   instruction). Because a console frame can end mid-NMI overrun, checking every instruction
+   boundary guarantees that no concrete run can satisfy `--goal` on any frame before tick `N`.
+5. **L-steps <= console frames (`docs/optimality.md` §2):** Every body node with `g < N` also
+   passes the side-condition check (`$2002` read between NMI disable and re-enable), ensuring each
+   NMI consumes `>= 1` console tick, and the step that first reads Start is no earlier than the
+   frame on which Start is first held.
+
+### 7.2 Unbounded `PRE_START` Closure Through the Full Demo
+
+Closing `PRE_START` for unbounded waiting requires surviving the Title Screen (`~9.5 s` until
+`DemoTimer` `$07A2` expires), running the entire Demo engine on recorded input (`$0770 = 00,
+$0772 = 03`, where Demo Mario runs through World 1-1 until dying or timing out), and returning via
+`ResetTitle` (`$82C9`) back to the Title Screen with zero state leak:
+
+- **Why the Demo closes cleanly (`4 × 3 = 12` deterministic trajectories):**
+  - The Demo ignores player input on `$4016/$4017` (only Start on either controller exits to
+    gameplay, which transitions to `g = 1`; Select toggles 2P mode on the Title Screen only and
+    resets `$07A2`).
+  - However, merging frames of the Demo across `FrameCounter` (`$0009`), `SpriteShuffler` phase
+    (`$06E0`, period 3), or Demo action indices (`$0717`, `$0718`) collapses Mario's position and
+    causes Demo Mario to hit arbitrary obstacles/VRAM writes.
+  - Conditioning the partition on `$0770=00&0772=03` to track `$0009%4@` (4-frame cadence of the
+    Demo), `$06E0` (period 3), and Demo action bytes `$0717@`, `$0718@` resolves the Demo into
+    exactly `12` tight deterministic trajectories (`13,419` `PRE_START` idle partitions, `2,213,748`
+    nodes, `0` diagnostics) that loop cleanly through `ResetTitle` (`$82C9`) back into the Title
+    Screen idle set!
+
+### 7.3 Reproducing `N = 173` and What Breaks at `N + 1 = 174`
+
+Reproducing command (all options generic, no game tables or addresses hard-coded in binaries):
+
+```sh
+W="$HOME/.cache/ratnes/work/lift/vsa"
+ROM="$HOME/.cache/ratnes/work/lift/rom/smb.nes"
+"$W/vsa" "$ROM" --bound 173 --goal 0770=02,075F=07 \
+  --partition "0770,0772,0770=00:07A2,073C,071E,06E0,0773,071F,000E,0754,0770=00&0772=03&07A2=00:0009%4@,0770=00&0772=03:0717@,0770=00&0772=03:0718@,0770=01:0756,0770=01:0776,0770=01&0772=01&073C=07:077F@,0770=01&0772=01&073C=07:07A0@" \
+  --max-nodes 6500000 --stop-on-error --verbose \
+  --write-cert "$W/smb_bound_173.cert"
+"$W/check" "$ROM" "$W/smb_bound_173.cert"
+```
+
+- **Timeline of the 173 certified ticks after Start:**
+  - `g = 1..153`: Start pressed -> `InitializeGame` -> intermediate screen (`$0772 = 01`, waiting
+    on `$077F`/`$07A0`, partitioned cleanly so all 21 Start phases stay exact) -> `InitializeArea`
+    (`$0772 = 02`) -> World 1-1 entry (`0` playable frames).
+  - `g = 154..166`: First 13 playable ticks of World 1-1 (`Player_X ∈ [$28..$70]`; screen scroll
+    has not yet begun, so `$0773 == 0` flushes `$0300` on every NMI).
+  - `g = 167..173`: Mario reaches `X >= $70` and triggers screen scrolling (`$0773 = 6`).
+- **Exact mechanism that breaks at `N + 1 = 174` (Obstacle #1):**
+  - When the 21 Start-press phases merge upon entering gameplay (`$0772 = 03`), `$077F` widens to
+    `[0..20]` and `$0009` (`FrameCounter`) is unpartitioned while `ScreenLeft_X` spans moving and
+    stationary trajectories.
+  - Consequently, `PrintStatusBarNumbers` (`$8F2E`, `+6` bytes) and `ColorRotation` (`+7` bytes)
+    can both append to `$0300` on consecutive `$0773 == 6` scrolling frames. At `g = 173`, `$0300`
+    reaches `$3E`, so `$8F2E: STA $0302,X` (`X = $3E`) writes `$7A` into **`$0340`
+    (`VRAM_Buffer2_Offset`)**.
+  - On the very next tick **`g = 174`**: `RenderAreaGraphics` (`$88BD`, reading `$0340 ∈ [00..DE]`)
+    writes metatile byte `$B4` into **`$03EE` (`Block_ObjOffset`)**; `BumpBlock` (`$BE4A: STA
+    $62,X` with `X = $B4`) wraps zero page (`$62 + $B4 = $16`) and writes `$F0` into **`$0016`
+    (`Enemy_ID[0]`)**; `RunNormalEnemies` (`$C88F`, `A = $F0 - $14 = $DC`) jumps outside ROM
+    (`[DIAG kind=2 pc=$C88F]`).
+  - *Why partitioning doesn't simply push `N` much further:* At `g = 167..173`, node growth is
+    already `~120,000` nodes/tick (`5.68M` total, `3.61 GB` RSS, `1.7 GB` cert). Splitting
+    `$0009%8` (`8×`) or `$077F` (`21×`) during gameplay would exceed the 6 GB RAM and 3 GB disk
+    budgets within 3–4 ticks without solving the underlying SO #1 scrolling buffer accumulation.
+
+### 7.4 Verification & Tampering Tests on `smb_bound_173.cert`
+
+1. **All 20 console RAM traces (`19` in `exact/traces/` including `idle40k` [40,100 frames, 25 full
+   Demo cycles] and `select5k` [5,000 frames], plus `1715`):**
+   - `48,695 / 48,695` non-overrun idle boundaries (`0` outside, `0` goal violations across all
+     1,031,180 total trace frames; `801` mid-NMI VBlank overrun frames identified identically by
+     unchanged 7-byte PRNG `$07A7..$07AD`, e.g., `19` in `1715`, `52` in `idle40k`, `14` in
+     `select5k`).
+2. **Random concrete states (`exact sample-cert`):**
+   - `2,000 / 2,000` random concrete states sampled from the `17,257` non-saturated idle partitions
+     and stepped with random P1/P2 inputs and random oracle bytes landed cleanly inside the
+     certificate (`1,992` active/pre, `8` transitioned to `SAT`, `0` failures, `0` side-condition
+     violations).
+3. **7 real-SMB tampering mutations directly on `smb_bound_173.cert` (all rejected with `CERT_FAIL`):**
+   - Increment `bound_n` (`173 -> 174`): rejected (`active idle node ... missing NMI edge`).
+   - Increment active node `ghost_tick` (`1 -> 2`): rejected (`expected mode=1 next_g=3`).
+   - Decrement active node `ghost_tick` (`1 -> 0`): rejected (`PRE_START mode=1 has next_g=2`).
+   - Mutate `PRE_START` node `ghost_tick` (`0 -> 1`): rejected (`expected mode=1 next_g=2`).
+   - Drop last node (`n_nodes - 1`): rejected (`invalid idle node`).
+   - Drop last idle edge (`n_idle_edges - 1`): rejected (`invalid n_targets`).
+   - Flip byte in ROM SHA-256 hash: rejected (`ROM hash mismatch`).
+
+---
+
+## 8. Disposition of the Four Structural Obstacles and World 1-1 Closure
+
+### 8.1 Obstacle #1 (`VRAM_Buffer1` `$0300` Overflow) — EXHIBITED CONCRETELY
+
+#### Exact byte-by-byte trace of the two `1715` hardware overflows
+In TASVideos `1715`, `$0300` overflows `$033F` to `$43` (`67 > 63`) twice during 3-frame
+`$0773 == 6` sequences (`$0300: $00 -> $0F -> $25 -> $34 -> $43`):
+
+| `1715` frame | Location (`$075F-$075C`, `$000E`) | Bytes overwritten past `$033F` (`old -> new`) | Why nothing came of it |
+|---|---|---|---|
+| **5552** | World 4-1 flagpole (`eng = $05`) | `$0340: $1C -> $02` (`VRAM_Buffer2_Offset`), `$0341: $27 -> $09`, `$0342: $CA -> $01`, `$0343: $01 -> $00`, `$0344: $00 -> $00` | `$0773` transitioned `6 -> 0` on frame 5552 and `$071F == 0`, so `RenderAreaGraphics` did not execute; the subsequent `InitializeArea` zeroed `$0300..$03FF`. |
+| **12479** | World 8-2 flagpole (`eng = $05`) | `$0340: $1C -> $07` (`VRAM_Buffer2_Offset`), `$0341: $23 -> $03`, `$0342: $CB -> $04`, `$0343: $01 -> $05`, `$0344: $00 -> $00` | Identical: `$0773` returned to `0` with `$071F == 0`, and `InitializeArea` cleared `$0300..$03FF` before `$0340` was read by `RenderAreaGraphics`. |
+
+#### Concrete control-flow-altering exhibit from power-on (`witness_vram_overflow.pad`)
+In active scrolling gameplay (`$000E == $08`), `$0300` can overflow `$0340` *while* `$071F != 0`,
+causing `RenderAttributeTables` (`$898D..$89BA`) to write directly past `VRAM_Buffer2` into live
+control-flow RAM:
+
+- **Witness:** `witness_vram_overflow.pad` (`5,042` L-steps from power-on RAM `$00`, zero Reset,
+  unmodified NTSC NROM; constructed by taking run `6555` steps `0..4047`, inserting `12` neutral
+  frames at World 4-1 entry to shift the scroll/status-bar alignment, and continuing `6555` steps
+  `4048..5029`).
+- **Exact execution trace (verified instruction-by-instruction with `exact`):**
+  - **Step 5024:** `PrintStatusBarNumbers` (`$8F5B`) grows `$0300: $37 -> $3C -> $45` (past `$033F`).
+    `RemoveCoin_Axe` (`$BC43`) writes `$24` directly into `$0340` (`VRAM_Buffer2_Offset`).
+  - **Step 5024 (same NMI):** `RenderAttributeTables` (`$898D..$89BA`) reads `$0340 == $24` and
+    writes **28 bytes past `VRAM_Buffer2`** (`$0365..$0380`), advancing `$0340 -> $40` and
+    overwriting **`$036A` (`BowserGfxFlag`: `$00 -> $D3`)** (plus `$0365=$27`, `$0366=$CB`,
+    `$0367=$01`, `$0369=$27`, and `$036B..$0380`).
+  - **Steps 5025–5026:** `EnemyGfxHandler` reads the corrupted `$036A == $D3` at four control-flow
+    branch points (**`$E8F2`, `$E930`, `$EAA6`, `$EAD7`**, 28 total reads across steps 5024–5026),
+    taking the Bowser sprite-dispatch branch (`$E8FE`) for ordinary World 4-1 enemies.
+
+### 8.2 Obstacle #2 (`StaircaseObject` `$9AB7`) — PROVED HARMLESS (`RelDiff`)
+
+- **Relational domain added:** `RelDiff` tracks up to 4 byte pairs `(a, b)` via exact `Val`
+  bitsets of `(ram[a] - ram[b]) mod 256` (`--rel-diff A-B`, encoded in `RATVSA02` under
+  `CERT_HDR_FLAG_REL`, verified independently by `check.c` and sampled by `exact.c`).
+- **Why it proves `StaircaseObject` harmless:** A static ROM audit of all 34 SMB areas confirms all
+  32 staircase objects have length `olen ∈ [1..8]` with zero horizontal overlaps. At column 0 of a
+  staircase, `$9BAC` writes `$0730[slot] = olen`, `$9ABE` sets `$0734 = 9`, `$9AC1` decrements
+  `$0734 -> 8`, and end-of-column decrements `$0730[slot] -> olen - 1`, locking the invariant
+  `($0734 - $0730[slot]) mod 256 = 9 - olen ∈ [1..8]` (confirmed on `1715` frames `943..944`:
+  `$0734=08, $0732=07 -> 06, 05`, exact diff `1`). Even when `$0730[slot]` decrements `0 -> $FF`,
+  `(0 - $FF) mod 256 == 1` preserves the diff; on the next column, `$9BB3: BPL` narrows
+  `$0730[slot] ∈ [0..127]`, and `abs_reduce_rel` immediately eliminates `$0734 == 0` before
+  `$9AC1: DEC $0734`, proving `$0734` stays strictly in `[0..8]` with no underflow.
+- **Verification:** Exhaustive `65,536 × 5` pair tests + weak-write + non-singleton `BPL` staircase
+  tests in `test_transfer.c`; end-to-end synthetic staircase ROM in `tests/test_lift_vsa.py`
+  (`test_synthetic_rel_diff_staircase`: aborts with `$FE/$FF` underflow without `--rel-diff`,
+  converges cleanly with `$0020 ∈ [00..08]`, `CERT_OK`, and `300/300` `SAMPLE_OK` with `--rel-diff`).
+
+### 8.3 Obstacle #3 (`Setup_Vine` `$B91E`) — PROVED HARMLESS (`RelBudget`)
+
+- **Relational domain added:** `RelBudget` tracks up to 2 linear resource-conservation invariants
+  `ram[ctr] + #{k ∈ [lo..hi] : ram[k] ∈ {w1, w2}} <= sum` (`--rel-budget CTR:LO-HI:W1[/W2]`)
+  together with `($zp),Y` indirect-indexed alias/guard tracking (including `LDY zp` restores),
+  implemented in `abs_step.h`, `cert.h`, `vsa.c`, `check.c`, and `exact.c`.
+- **Why it proves `Setup_Vine` harmless:** `BlockBumpedChk` (`$BD0D..$BD4A`) reads `($06),Y` in
+  `[$0500..$069F]`, branches on vine metatiles `{$56, $5B}`, immediately overwrites the same
+  `($06),Y` cell with `$23` (`∉ {$56, $5B}`), and then calls `Setup_Vine` (`$B91E: INC $0398`).
+  On the match branch, `RelBudget` deduces `#{...} >= 1`, hence `ram[$0398] <= sum - 1`; erasing
+  `($06),Y` decrements `sum -> sum - 1`, and `INC $0398` increments `sum` back — closing at
+  `$0398 ∈ {0..K}` without partitioning the 416-byte metatile buffer!
+- **Verification:** Exhaustive concrete + `($zp),Y` + `LDY zp` restore + weak-write tests in
+  `test_transfer.c`; end-to-end synthetic vine-block ROM in `tests/test_lift_vsa.py`
+  (`test_synthetic_rel_budget_vine`: aborts with JumpEngine OOB without `--rel-budget`, converges
+  cleanly with `$0030 ∈ {00, 01}`, `CERT_OK`, and `300/300` `SAMPLE_OK` with `--rel-budget`).
+
+### 8.4 Obstacle #4 (`DuplicateEnemyObj` `$C575`, [smb-tricks.md](smb-tricks.md) §4 #1) — EXHIBITED CONCRETELY
+
+`docs/smb-tricks.md` §4 listed the reachability of `DuplicateEnemyObj` (`$C575`) overflow on
+unmodified NTSC NROM as an open question (known exploits used FDS Minus World or SMB2J). We found a
+**concrete power-on input sequence** that triggers it on unmodified NTSC NROM:
+
+- **Witness:** `witness_dup_enemy.pad` (`39,744` L-steps from power-on RAM `$00`, zero Reset,
+  unmodified NTSC NROM; branches from published warpless run `1331` in World 5-4 at step `39,569`).
+- **Exact execution trace (verified instruction-by-instruction with `exact`):**
+  - **Step 39,733:** All five normal enemy slots `$000F..$0013` are simultaneously active
+    (`01 01 01 01 01`, with `Enemy_ID` `$0016..$001A = $15, $0C, $0C, $15, $2D`).
+    `DuplicateEnemyObj` (`$C578`) scans past `$0013` to `Y = 5` (`$0014`, the power-up slot),
+    writes **`$84` into `$0014` (`Enemy_Flag[5]`)** at `$C583`, and sets `$06CF = 5`.
+  - **Steps 39,734–39,737+:** `InitBowser` (`$D1AD`) writes **`$2D` (Bowser object type)** into
+    **`$001B` (`Enemy_ID[5]`)**. `PowerUpObjHandler` (`$C047`) reads `$0014 == $84` and takes the
+    active power-up branch, while enemy/graphics dispatch (`$E899`, `$E8B0`, `$B859`) reads the
+    corrupted object type `$001B == $2D` in slot 5.
+
+### 8.5 World 1-1 Whole-Level Closure Test
+
+With **both** `--rel-diff "0734-0730,0734-0731,0734-0732"` and
+`--rel-budget "0398:0500-069F:56/5B"` active, we ran `vsa` scoped to World 1-1
+(`--scope 0770=01,075F=00,075C=00`) starting from an active scrolling World 1-1 state (`1715` frame
+250: `eng=$08`, `$0773=$06`, `$071F=$05`, `$0300=$07`):
+
+- **Result: DOES NOT CLOSE** (`ABORTED` in `5.361 s`, `45,975` nodes, `76` partitions, `9`
+  JumpEngine sites locked clean).
+- **Exact failure:** Obstacle #1 (`VRAM_Buffer1` `$0300` -> `$0340`). `RenderAttributeTables`
+  (`$8992/$899A`, `Y ∈ [$04..$76]`) overwrites `$039A` (`Vine_ObjOffset`) with `$F4`, and
+  `VineObjectHandler -> EraseEnemyObject` (`$B990 -> $C9A0`) writes onto the active CPU stack
+  `[$0110..$020C]` (`S_min = $F5`).
+- Because SO #1 is a real hardware overflow (Section 8.1), closing a whole-level World 1-1
+  invariant requires an additional relational invariant that bounds `$0300` accumulation across
+  scrolling `$0773 == 6` frames (tracking scroll cadence, `$0110/$012C` floatey-score cardinality,
+  and `$C2` coin pickup spacing) — and for castle levels `1-4..8-4`, SO #4 also requires tracking
+  enemy-slot occupancy or proving the corrupted slot-5 power-up/Bowser state stays memory-safe.
+
+---
+
+## 9. Certified vs. Measured Status
+
+| Statement / Artefact | Status | How verified |
+|---|---|---|
+| Lower bound `N = 173` after Start (unscoped, full Title + 12-trajectory Demo + 153-step intro + 20 playable W1-1 ticks) | **CERTIFIED** (C checker `check`) | `check` `CERT_OK` on `smb_bound_173.cert`; corroborated on all 20 console traces (`48,695/48,695`) & `2,000/2,000` random concrete states; `7/7` tampering tests rejected. *(Not yet checked by a proved Rattle checker.)* |
+| Reset + Title Screen invariant (`smb_title.cert`) & World 8-4 Bowser Room invariant (`smb_w84.cert`) | **CERTIFIED** (C checker `check`) | `check` `CERT_OK`; corroborated on `1715` + 18 published runs + `2,000/2,000` random concrete states each. |
+| `RelDiff` (SO #2) and `RelBudget` (SO #3) transfer soundness & synthetic staircase/vine closure | **CERTIFIED** (synthetic ROMs) + **EXHAUSTIVELY TESTED** (`test_transfer`) | `check` `CERT_OK` + `exact sample-cert` (`300/300` each) on synthetic ROMs; exhaustive `65,536 × 5` + edge-case tests in `test_transfer`. |
+| SO #1 concrete exhibit (`witness_vram_overflow.pad`) & SO #4 concrete exhibit (`witness_dup_enemy.pad`) | **EXHIBITED** (concrete execution on `exact`) | Exact L-step execution from power-on RAM `$00` verified instruction-by-instruction (`$036A=$D3` read 28 times; `$0014=$84`, `$001B=$2D` read by `$C047/$E899/$E8B0/$B859`). |
+| `1715` frames 5552 & 12479 `$0300` overflows; SMB ROM 32-staircase audit; S3–S6 whole-ROM audits outside `smb_bound_173`/`smb_w84` | **MEASURED** (full-ROM static scan & console traces) | Verified on the 32 KiB ROM and 20 console traces; not yet covered by a whole-game certificate. |

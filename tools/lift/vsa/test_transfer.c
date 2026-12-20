@@ -16,6 +16,7 @@
 #include "rom.h"
 #include "domain.h"
 #include "abs_step.h"
+#include "cert.h"
 
 /* Minimal concrete single-instruction oracle for verification */
 typedef struct {
@@ -427,11 +428,364 @@ static int test_izy_carry_split(void) {
     return 0;
 }
 
+/* 5. Exhaustive soundness of $4016/$4017 controller shift register & ghost lattice */
+static int test_joypad_and_ghost(void) {
+    /* Program mirroring NES standard controller read loop (8 bits, P1):
+     *   LDA #$01; STA $4016; LDA #$00; STA $4016
+     *   LDY #$08
+     * loop:
+     *   PHA; LDA $4016; STA $00; LSR A; ORA $00; LSR A; PLA; ROL A
+     *   DEY; BNE loop
+     *   STA $10
+     */
+    NromRom rom;
+    memset(&rom, 0xEA, sizeof(rom));
+    const uint8_t prog[] = {
+        0xA9, 0x01, 0x8D, 0x16, 0x40,  /* $8000: LDA #$01; STA $4016 */
+        0xA9, 0x00, 0x8D, 0x16, 0x40,  /* $8005: LDA #$00; STA $4016 */
+        0xA0, 0x08,                    /* $800A: LDY #$08 */
+        0x48,                          /* $800C: PHA */
+        0xAD, 0x16, 0x40,              /* $800D: LDA $4016 */
+        0x85, 0x00,                    /* $8010: STA $00 */
+        0x4A,                          /* $8012: LSR A */
+        0x05, 0x00,                    /* $8013: ORA $00 */
+        0x4A,                          /* $8015: LSR A */
+        0x68,                          /* $8016: PLA */
+        0x2A,                          /* $8017: ROL A */
+        0x88,                          /* $8018: DEY */
+        0xD0, 0xF1,                    /* $8019: BNE $800C */
+        0x85, 0x10                     /* $801B: STA $10 */
+    };
+    memcpy(rom.prg, prog, sizeof(prog));
+
+    /* Run abstractly with start_mode = 0 (Start NOT held) */
+    AbsState cur;
+    abs_init_power_on(&cur);
+    cur.in_reset = 0;
+    cur.start_mode = 0;
+    cur.ghost_tick = GHOST_PRE_START;
+    uint16_t pc = 0x8000;
+    for (int step = 0; step < 200 && pc != 0x801Du; step++) {
+        EmitBuf eb = { 0 };
+        StepDiag d;
+        abs_step_instr(&cur, &rom, pc, buf_cb, &eb, &d);
+        if (eb.count != 1) {
+            fprintf(stderr, "FAIL joypad test: expected deterministic step at $%04X (got %d)\n", pc, eb.count);
+            return 1;
+        }
+        cur = eb.sts[0];
+        pc = eb.pcs[0];
+    }
+    if (pc != 0x801Du) { fprintf(stderr, "FAIL joypad loop did not finish\n"); return 1; }
+
+    /* Result in $10: bit 4 ($10 = Start in MSB-first rolled byte) MUST be 0, all other 7 bits free (128 vals) */
+    Val res = cur.ram[0x10];
+    for (int pad = 0; pad < 256; pad++) {
+        /* pad in serial shift order: bit0=A, bit1=B, bit2=Sel, bit3=Start, bit4=U, bit5=D, bit6=L, bit7=R.
+         * Rolled MSB-first gives reversed bit order: bit7=A..bit4=Start..bit0=R. */
+        uint8_t rolled = 0;
+        for (int b = 0; b < 8; b++) {
+            if (pad & (1 << b)) rolled |= (uint8_t)(1u << (7 - b));
+        }
+        bool start_held = (pad & 0x08) != 0;
+        if (!start_held && !val_has(res, rolled)) {
+            fprintf(stderr, "FAIL joypad missing valid no-Start pad=%02X rolled=%02X\n", pad, rolled);
+            return 1;
+        }
+        if (start_held && val_has(res, rolled)) {
+            fprintf(stderr, "FAIL joypad failed to exclude Start-held pad=%02X rolled=%02X\n", pad, rolled);
+            return 1;
+        }
+    }
+
+    /* Ghost & start_mode lattice checks */
+    AbsState g0, g1, g5, g6;
+    abs_init_power_on(&g0); g0.ghost_tick = 0; g0.start_mode = 0;
+    abs_init_power_on(&g1); g1.ghost_tick = 1; g1.start_mode = 1;
+    abs_init_power_on(&g5); g5.ghost_tick = 5; g5.start_mode = 1;
+    abs_init_power_on(&g6); g6.ghost_tick = 6; g6.start_mode = 1;
+    /* Sound subsumption: g5 (conc >= 5) <= g1 (conc >= 1), NOT g5 <= g6 */
+    if (!abs_subset(&g5, &g1) || abs_subset(&g5, &g6)) {
+        fprintf(stderr, "FAIL ghost_tick subset direction\n");
+        return 1;
+    }
+    /* start_mode=1 must NOT be subset of start_mode=0 */
+    if (abs_subset(&g5, &g0)) {
+        fprintf(stderr, "FAIL start_mode=1 subset of start_mode=0\n");
+        return 1;
+    }
+    /* start_mode=0 IS subset of start_mode=1 when ghost >= */
+    AbsState g5m0 = g5; g5m0.start_mode = 0;
+    if (!abs_subset(&g5m0, &g1)) {
+        fprintf(stderr, "FAIL start_mode=0,g=5 subset of start_mode=1,g=1\n");
+        return 1;
+    }
+    /* Join of ghost 5 and ghost 1 is min(5,1)=1 */
+    AbsState j = g5;
+    abs_join(&j, &g1);
+    if (j.ghost_tick != 1u || !abs_subset(&g5, &j) || !abs_subset(&g1, &j)) {
+        fprintf(stderr, "FAIL ghost_tick join\n");
+        return 1;
+    }
+    return 0;
+}
+
+/* 6. Exhaustive soundness & precision test for RelDiff (obstacle #2: modular difference) */
+static int test_rel_diff_exhaustive(void) {
+    NromRom rom;
+    memset(&rom, 0xEA, sizeof(rom));
+    /* Test INC $20, DEC $20, INC $21, DEC $21, STA $20, STA $20,X across all 256x256 concrete pairs! */
+    const uint8_t progs[5][3] = {
+        { 0xE6, 0x20, 0xEA }, /* INC $20 */
+        { 0xC6, 0x20, 0xEA }, /* DEC $20 */
+        { 0xE6, 0x21, 0xEA }, /* INC $21 */
+        { 0xC6, 0x21, 0xEA }, /* DEC $21 */
+        { 0x85, 0x20, 0xEA }, /* STA $20 */
+    };
+    for (int pi = 0; pi < 5; pi++) {
+        rom.prg[0] = progs[pi][0];
+        rom.prg[1] = progs[pi][1];
+        for (int va = 0; va < 256; va++) {
+            for (int vb = 0; vb < 256; vb++) {
+                ConcState c; memset(&c, 0, sizeof(c));
+                c.pc = 0x8000; c.a = (uint8_t)((va * 7 + vb) & 0xFF); c.s = 0xFD; c.p = FLAG_U | FLAG_I;
+                c.ram[0x20] = (uint8_t)va;
+                c.ram[0x21] = (uint8_t)vb;
+                AbsState a; init_abs_from_conc(&a, &c);
+                a.rel_diff_n = 1; a.rel_diff_a[0] = 0x20; a.rel_diff_b[0] = 0x21;
+                abs_rel_init_values(&a);
+                c_step(&c, &rom);
+                EmitBuf eb = { 0 }; StepDiag d;
+                abs_step_instr(&a, &rom, 0x8000, buf_cb, &eb, &d);
+                if (eb.count != 1 || !conc_in_abs(&c, &eb.sts[0]) ||
+                    !val_has(eb.sts[0].rel_diff[0], (uint8_t)(c.ram[0x20] - c.ram[0x21]))) {
+                    fprintf(stderr, "FAIL rel_diff prog=%d va=%02X vb=%02X\n", pi, va, vb);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /* Non-singleton staircase lockstep precision check:
+     * ram[$20] in {0..8}, ram[$21] in {$FF, 0..7}, (ram[$20] - ram[$21]) mod 256 in {1..8}.
+     * Execute: LDA $21; BPL cont (taken -> ram[$21] >= 0); DEC $20 -> MUST stay in [0..7], NO $FF! */
+    rom.prg[0] = 0xA5; rom.prg[1] = 0x21; /* LDA $21 */
+    rom.prg[2] = 0x10; rom.prg[3] = 0x02; /* BPL +2 ($8006) */
+    rom.prg[4] = 0xEA; rom.prg[5] = 0xEA;
+    rom.prg[6] = 0xC6; rom.prg[7] = 0x20; /* DEC $20 */
+    AbsState st; abs_init_power_on(&st);
+    st.ram[0x20] = val_range(0, 8);
+    st.ram[0x21] = val_join(val_range(0, 7), val_const(0xFF));
+    st.rel_diff_n = 1; st.rel_diff_a[0] = 0x20; st.rel_diff_b[0] = 0x21;
+    st.rel_diff[0] = val_range(1, 8);
+    EmitBuf eb = { 0 }; StepDiag d;
+    abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d);
+    if (eb.count != 1) return 1;
+    AbsState st1 = eb.sts[0];
+    eb.count = 0;
+    abs_step_instr(&st1, &rom, 0x8002, buf_cb, &eb, &d);
+    bool saw_cont = false;
+    for (int i = 0; i < eb.count; i++) {
+        if (eb.pcs[i] == 0x8006) {
+            saw_cont = true;
+            /* BPL MUST have narrowed ram[$20] to >= 1 (0 eliminated!) */
+            if (val_has(eb.sts[i].ram[0x20], 0)) {
+                fprintf(stderr, "FAIL rel_diff failed to exclude $20==0 on BPL!\n");
+                return 1;
+            }
+            EmitBuf eb2 = { 0 };
+            AbsState s2 = eb.sts[i];
+            abs_step_instr(&s2, &rom, 0x8006, buf_cb, &eb2, &d);
+            if (eb2.count != 1 || val_has(eb2.sts[0].ram[0x20], 0xFF)) {
+                fprintf(stderr, "FAIL rel_diff DEC $20 underflowed to $FF!\n");
+                return 1;
+            }
+        }
+    }
+    if (!saw_cont) { fprintf(stderr, "FAIL rel_diff missing BPL branch\n"); return 1; }
+
+    /* Exhaustive weak-write soundness: STA $20,X with X in {0, 1} */
+    rom.prg[0] = 0x95; rom.prg[1] = 0x20; /* STA $20,X */
+    AbsState ws; abs_init_power_on(&ws);
+    ws.ram[0x20] = val_range(2, 5);
+    ws.ram[0x21] = val_range(1, 4);
+    ws.a = val_join(val_const(0x00), val_const(0x80));
+    ws.x = val_range(0, 1);
+    ws.rel_diff_n = 1; ws.rel_diff_a[0] = 0x20; ws.rel_diff_b[0] = 0x21;
+    ws.rel_diff[0] = val_const(1);
+    eb.count = 0;
+    abs_step_instr(&ws, &rom, 0x8000, buf_cb, &eb, &d);
+    if (eb.count != 1) return 1;
+    for (int vb = 1; vb <= 4; vb++) {
+        int va = vb + 1;
+        for (int xv = 0; xv <= 1; xv++) {
+            uint8_t avs[2] = { 0x00, 0x80 };
+            for (int ai = 0; ai < 2; ai++) {
+                ConcState c; memset(&c, 0, sizeof(c));
+                c.pc = 0x8000; c.a = avs[ai]; c.x = (uint8_t)xv; c.s = 0xFD; c.p = FLAG_U | FLAG_I;
+                c.ram[0x20] = (uint8_t)va; c.ram[0x21] = (uint8_t)vb;
+                c_step(&c, &rom);
+                if (!val_has(eb.sts[0].rel_diff[0], (uint8_t)(c.ram[0x20] - c.ram[0x21]))) {
+                    fprintf(stderr, "FAIL rel_diff weak write soundness\n");
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* 7. Exhaustive soundness & precision test for RelBudget (obstacle #3: linear resource cap) */
+static int test_rel_budget_exhaustive(void) {
+    NromRom rom;
+    memset(&rom, 0xEA, sizeof(rom));
+    /* Sequence modeling SMB BlockBumpedChk -> Setup_Vine:
+     *   $8000: LDA ($06),Y    (B1 06)
+     *   $8002: CMP #$56       (C9 56)
+     *   $8004: BNE $8010      (D0 0A)
+     *   $8006: LDY $02        (A4 02)  -- restores same Y from $02
+     *   $8008: LDA #$23       (A9 23)  -- non-watched replacement tile
+     *   $800A: STA ($06),Y    (91 06)  -- consumes the watched tile!
+     *   $800C: INC $30        (E6 30)  -- increments counter!
+     */
+    const uint8_t code[] = {
+        0xB1, 0x06, 0xC9, 0x56, 0xD0, 0x0A,
+        0xA4, 0x02, 0xA9, 0x23, 0x91, 0x06,
+        0xE6, 0x30
+    };
+    memcpy(rom.prg, code, sizeof(code));
+
+    /* Abstract state: ctr=$30 in {0, 1}, buffer $50..$57 all in {$00, $23, $56},
+     * rel_bud_sum = 1 (meaning ram[$30] + count($50..$57 == $56) <= 1).
+     * ptr ($06/$07) = $0050, Y = ram[$02] in [0..7]. */
+    AbsState st; abs_init_power_on(&st);
+    st.ram[0x06] = val_const(0x50);
+    st.ram[0x07] = val_const(0x00);
+    st.ram[0x02] = val_range(0, 7);
+    st.y = val_range(0, 7);
+    st.prov.reg_alias[REG_Y] = 0x02;
+    st.prov.reg_alias_off[REG_Y] = 0;
+    st.ram[0x30] = val_range(0, 1);
+    Val cell_v = val_bot(); val_set(&cell_v, 0x00); val_set(&cell_v, 0x23); val_set(&cell_v, 0x56);
+    for (int k = 0x50; k <= 0x57; k++) st.ram[k] = cell_v;
+    st.rel_bud_n = 1;
+    st.rel_bud_ctr[0] = 0x30; st.rel_bud_lo[0] = 0x50; st.rel_bud_hi[0] = 0x57;
+    st.rel_bud_w1[0] = 0x56; st.rel_bud_w2[0] = 0x5B;
+    st.rel_bud_sum[0] = 1;
+
+    EmitBuf eb = { 0 }; StepDiag d;
+    abs_step_instr(&st, &rom, 0x8000, buf_cb, &eb, &d); /* LDA ($06),Y */
+    if (eb.count != 1) return 1;
+    AbsState s1 = eb.sts[0]; eb.count = 0;
+    abs_step_instr(&s1, &rom, 0x8002, buf_cb, &eb, &d); /* CMP #$56 */
+    if (eb.count != 1) return 1;
+    AbsState s2 = eb.sts[0]; eb.count = 0;
+    abs_step_instr(&s2, &rom, 0x8004, buf_cb, &eb, &d); /* BNE $8010 */
+    AbsState eq_st; bool got_eq = false;
+    for (int i = 0; i < eb.count; i++) {
+        if (eb.pcs[i] == 0x8006) { eq_st = eb.sts[i]; got_eq = true; }
+    }
+    if (!got_eq) { fprintf(stderr, "FAIL rel_bud missing ==$56 branch\n"); return 1; }
+    /* Taking ==$56 MUST have narrowed ctr ($30) from {0,1} to {0}! */
+    uint8_t ctr_c = 99;
+    if (!val_is_const(eq_st.ram[0x30], &ctr_c) || ctr_c != 0) {
+        fprintf(stderr, "FAIL rel_bud did not narrow ctr to 0 on watched tile match\n");
+        return 1;
+    }
+    uint16_t pc = 0x8006;
+    AbsState cur = eq_st;
+    while (pc < 0x800E) {
+        eb.count = 0;
+        abs_step_instr(&cur, &rom, pc, buf_cb, &eb, &d);
+        if (eb.count != 1) { fprintf(stderr, "FAIL rel_bud step at $%04X\n", pc); return 1; }
+        cur = eb.sts[0]; pc = eb.pcs[0];
+    }
+    /* After STA ($06),Y (#$23) and INC $30: ctr MUST be {1} and rel_bud_sum MUST still be 1! */
+    if (!val_is_const(cur.ram[0x30], &ctr_c) || ctr_c != 1 || cur.rel_bud_sum[0] != 1) {
+        fprintf(stderr, "FAIL rel_bud post-consume ctr=%u sum=%u (expected 1, 1)\n",
+                ctr_c, cur.rel_bud_sum[0]);
+        return 1;
+    }
+    /* Now verify that with ctr==1 and sum==1, matching ==$56 AGAIN is INFEASIBLE (bot)! */
+    cur.y = val_range(0, 7); cur.ram[0x02] = val_range(0, 7);
+    eb.count = 0; abs_step_instr(&cur, &rom, 0x8000, buf_cb, &eb, &d);
+    s1 = eb.sts[0]; eb.count = 0; abs_step_instr(&s1, &rom, 0x8002, buf_cb, &eb, &d);
+    s2 = eb.sts[0]; eb.count = 0; abs_step_instr(&s2, &rom, 0x8004, buf_cb, &eb, &d);
+    for (int i = 0; i < eb.count; i++) {
+        if (eb.pcs[i] == 0x8006) {
+            fprintf(stderr, "FAIL rel_bud allowed second match when budget exhausted!\n");
+            return 1;
+        }
+    }
+
+    /* Exhaustive concrete soundness check over weak write STA ($06),Y with BOTH non-watched (#$23) and watched (#$56) */
+    uint8_t wvals[2] = { 0x23, 0x56 };
+    for (int wi = 0; wi < 2; wi++) {
+        rom.prg[0] = 0x91; rom.prg[1] = 0x06; /* STA ($06),Y */
+        AbsState a; abs_init_power_on(&a);
+        a.a = val_const(wvals[wi]);
+        a.ram[0x06] = val_const(0x50); a.ram[0x07] = val_const(0x00);
+        a.y = val_range(0, 3);
+        a.ram[0x30] = val_range(0, 1);
+        for (int k = 0x50; k <= 0x53; k++) a.ram[k] = cell_v;
+        a.rel_bud_n = 1; a.rel_bud_ctr[0] = 0x30; a.rel_bud_lo[0] = 0x50; a.rel_bud_hi[0] = 0x53;
+        a.rel_bud_w1[0] = 0x56; a.rel_bud_w2[0] = 0x5B; a.rel_bud_sum[0] = 1;
+        eb.count = 0; abs_step_instr(&a, &rom, 0x8000, buf_cb, &eb, &d);
+        if (eb.count != 1) return 1;
+        /* Check every valid concrete state inside gamma(a) */
+        for (int ctr = 0; ctr <= 1; ctr++) {
+            for (int wpos = -1; wpos < (ctr == 0 ? 4 : 0); wpos++) {
+                for (int yv = 0; yv < 4; yv++) {
+                    ConcState c; memset(&c, 0, sizeof(c));
+                    c.pc = 0x8000; c.a = wvals[wi]; c.y = (uint8_t)yv; c.s = 0xFD; c.p = FLAG_U | FLAG_I;
+                    c.ram[0x06] = 0x50; c.ram[0x07] = 0x00; c.ram[0x30] = (uint8_t)ctr;
+                    if (wpos >= 0) c.ram[0x50 + wpos] = 0x56;
+                    c_step(&c, &rom);
+                    int csum = c.ram[0x30];
+                    for (int k = 0x50; k <= 0x53; k++) if (c.ram[k] == 0x56 || c.ram[k] == 0x5B) csum++;
+                    if (csum > (int)eb.sts[0].rel_bud_sum[0]) {
+                        fprintf(stderr, "FAIL rel_bud weak write unsound: csum=%d > sum=%u\n",
+                                csum, eb.sts[0].rel_bud_sum[0]);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Cert 32-chunk + RelDiff/RelBudget metadata pack/unpack roundtrip */
+    AbsState orig = st, dec;
+    orig.rel_diff_n = 1; orig.rel_diff_a[0] = 0x20; orig.rel_diff_b[0] = 0x21;
+    orig.rel_diff[0] = val_range(1, 8);
+    uint8_t mbuf[CERT_META_PACK_MAX];
+    uint32_t mlen = cert_pack_meta(mbuf, sizeof(mbuf), &orig);
+    if (mlen == 0 || !cert_unpack_meta(mbuf, mlen, &dec)) {
+        fprintf(stderr, "FAIL cert_pack_meta roundtrip\n");
+        return 1;
+    }
+    for (uint32_t c = 0; c < CERT_RAM_CHUNKS; c++) {
+        uint8_t cbuf[CERT_CHUNK_PACK_MAX];
+        uint32_t clen = cert_pack_chunk(cbuf, sizeof(cbuf), &orig.ram[c * CERT_CHUNK_BYTES]);
+        if (clen == 0 || !cert_unpack_chunk(cbuf, clen, &dec.ram[c * CERT_CHUNK_BYTES])) {
+            fprintf(stderr, "FAIL cert_pack_chunk roundtrip chunk=%u\n", c);
+            return 1;
+        }
+    }
+    if (!abs_subset(&orig, &dec) || !abs_subset(&dec, &orig)) {
+        fprintf(stderr, "FAIL 32-chunk+rel roundtrip mismatch\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(void) {
     if (test_binary_alu_exhaustive() != 0) return 1;
     if (test_unary_exhaustive() != 0) return 1;
     if (test_branch_refinement_exhaustive() != 0) return 1;
     if (test_izy_carry_split() != 0) return 1;
-    printf("TRANSFER_OK: exhaustive binary ALU (65536x9), unary (512x24), branch/ROM/carry refinements, and IZY carry-split passed\n");
+    if (test_joypad_and_ghost() != 0) return 1;
+    if (test_rel_diff_exhaustive() != 0) return 1;
+    if (test_rel_budget_exhaustive() != 0) return 1;
+    printf("TRANSFER_OK: exhaustive binary ALU (65536x9), unary (512x24), branch/ROM/carry refinements, IZY carry-split, joypad/ghost lattice, RelDiff (65536x5), RelBudget, and 32-chunk roundtrip passed\n");
     return 0;
 }
