@@ -1,0 +1,127 @@
+-- Preserve the first physical press, including a pulse that never
+-- reaches the shift registers. All three clocks use the same replay.
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.exact.crate.proofs.Normalize use normalize
+from Rattle.exact.specs.Inputs use Starts, down, update
+from Rattle.exact.specs.Sampling use Pads, PortsValid, State, Wiring, advance
+from Rattle.exact.specs.Sparse use Legal, Lines, Observation, Sparse, Together, history, observe, paid
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, not, refl, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ap, sym, ◌∙◌
+
+pub data Which : Type 0 where
+    One : Which
+    Two : Which
+    Either : Which
+
+abbrev watch : Which → Starts → Bool
+watch One b = b.0
+watch Two b = b.1
+watch Either b = b.0 || b.1
+
+-- Independent clock directly on raw input. Either uses exactly
+-- the function specified for inputs::started, on the original pads.
+abbrev arm : Which → Bool → Pads → Bool
+arm One b x = b || down x.0
+arm Two b x = b || down x.1
+arm Either b x = paid b x
+
+joint : (u v a b : Bool) → (((u || v) || a) || b) ≡ ((u || a) || (v || b))
+joint true v a b = refl
+joint false true true b = refl
+joint false true false b = refl
+joint false false true b = refl
+joint false false false b = refl
+
+raise : (w : Which) (b : Starts) (x : Pads) →
+    arm w (watch w b) x ≡ watch w (update b x)
+raise One b x = refl
+raise Two b x = refl
+raise Either b x = joint b.0 b.1 (down x.0) (down x.1)
+
+pub record Reading : Type 0 where
+    pub cycles : ℕ
+    pub frames : ℕ
+    pub first : Option (ℕ × ℕ)
+    pub cost : ℕ
+
+abbrev init : Reading
+init = record { cycles = 0; frames = 0; first = none; cost = 0 }
+
+-- First press uses the zero-based cycle and frame BEFORE the cycle.
+-- On its last cycle the current frame is already billable. No press
+-- before a winning boundary means a zero cost there, with no subtraction.
+abbrev mark : Option (ℕ × ℕ) → ℕ → ℕ → Bool → Option (ℕ × ℕ)
+mark none c f b = cond b (some (c, f)) none
+mark (some t) _ _ _ = some t
+
+abbrev count : Reading → ℕ → ℕ → Bool → Reading
+count r before after running =
+    let tick = not (eqb before after) in
+    record {
+        cycles = r.cycles + 1;
+        frames = r.frames + cond tick 1 0;
+        first = mark r.first r.cycles r.frames running;
+        cost = r.cost + cond (tick && running) 1 0
+    }
+
+abbrev raw : CycleHooks → Which → State → Bool → Reading → List Pads → List Reading
+raw h w s b r [] = [ r ]
+raw h w s b r (x ∷ xs) =
+    let t = advance h s x in
+    let c = arm w b x in
+    r ∷ raw h w t c (count r s.0.counters.vblanks t.0.counters.vblanks c) xs
+
+abbrev skip : List Observation → List Observation
+skip [] = []
+skip (_ ∷ os) = os
+
+abbrev scan : Which → ℕ → Reading → List Observation → List Reading
+scan w v r [] = [ r ]
+scan w v r (o ∷ os) = r ∷ scan w o.1 (count r v o.1 (watch w o.2)) os
+
+expand : (h : CycleHooks) (s : State) (b : Starts) (xs : List Pads) →
+    history h s b xs ≡ (observe s b ∷ skip (history h s b xs))
+expand h s b [] = refl
+expand h s b (_ ∷ _) = refl
+
+-- Each reading, including the root and incomplete final frames,
+-- is recoverable from just the history preserved by normalize.
+readings : (h : CycleHooks) (w : Which) (s : State) (b : Starts) (r : Reading) (xs : List Pads) →
+    raw h w s (watch w b) r xs ≡ scan w s.0.counters.vblanks r (skip (history h s b xs))
+readings h w s b r [] = refl
+readings h w s b r (x ∷ xs) =
+    let t = advance h s x in
+    let c = update b x in
+    let after : Bool → Reading = λ u. count r s.0.counters.vblanks t.0.counters.vblanks u in
+    let eq = ap (λ u. raw h w t u (after u) xs) (raise w b x) in
+    let result = ap (λ rs. r ∷ rs) (eq ∙ readings h w t c (after (watch w c)) xs) in
+    result ∙ ap (scan w s.0.counters.vblanks r) (sym (expand h t c xs))
+
+abbrev pub clock : CycleHooks → Which → State → List Pads → List Reading
+clock h w s xs = raw h w s false init xs
+
+start : (w : Which) → watch w (false, false) ≡ false
+start One = refl
+start Two = refl
+start Either = refl
+
+from-log : (h : CycleHooks) (w : Which) (s : State) (xs : List Pads) →
+    clock h w s xs ≡ scan w s.0.counters.vblanks init (skip (history h s (false, false) xs))
+from-log h w s xs =
+    ap (λ u. raw h w s u init xs) (sym (start w)) ∙ readings h w s (false, false) init xs
+
+pub preserved : (h : CycleHooks) (w : Wiring h) → Lines w →
+    (s : State) → PortsValid s.0.ports → (xs : List Pads) → Legal xs →
+    (ys : List Pads) × Legal ys × Sparse h s (false, false) ys
+    × (history h s (false, false) xs ≡ history h s (false, false) ys)
+    × ((which : Which) → clock h which s xs ≡ clock h which s ys)
+preserved h w lines s valid xs ok =
+    let eq : Together s s = (refl, (refl, refl, refl, refl, λ _. refl), valid, valid) in
+    let a = normalize h w lines s s (false, false) xs eq ok in
+    (a.0, a.1, a.2, a.3, λ which.
+        from-log h which s xs
+        ∙ ap (λ os. scan which s.0.counters.vblanks init (skip os)) a.3
+        ∙ sym (from-log h which s a.0))

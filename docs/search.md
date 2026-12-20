@@ -10,7 +10,7 @@ no lower bound.
 ## Command
 
 ```sh
-ratnes search ROM --start-movie FILE [--start-frames N] \
+ratnes search ROM --start-movie FILE [--start-frames N] [--region ntsc|pal|dendy] \
     --buttons SET[,SET...] --goal COND [--goal COND ...] [--avoid COND ...] \
     --max-depth D [--max-states N] \
     [--beam N --score ADDR[+ADDR...] [--score-min]] [--hold K] \
@@ -22,6 +22,7 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 | `ROM` | Path to the iNES / NES 2.0 ROM image. |
 | `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Any supplied ROM hashes are verified. |
 | `--start-frames N` | Number of frames of `--start-movie` to play before starting the search (defaults to the entire movie). `0` starts at power-on. |
+| `--region ntsc\|pal\|dendy` | Same rule as `run`. This option overrides the movie and ROM. Otherwise the movie selects the region and a conflicting explicit ROM region is an error. |
 | `--buttons SET[,SET...]` | Allowed controller-1 button sets, one held for each frame. Each `SET` is `-` (no buttons) or characters from `RLDUTSBA` (Right, Left, Down, Up, Start, Select, B, A). Controller 2 is released. |
 | `--goal COND` | Repeatable. A state is a goal when **every** `--goal` condition holds (and no `--avoid` condition holds). |
 | `--avoid COND` | Repeatable. A state where **any** `--avoid` condition holds is discarded and never expanded. |
@@ -31,19 +32,24 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 | `--score ADDR[+ADDR...]` | Score expression for `--beam`: 1 to 8 hexadecimal console RAM addresses (`0000`–`07FF`), combined **most significant byte first** as an unsigned `u64`. Larger is better unless `--score-min` is given. Required with `--beam` and refused without it. |
 | `--score-min` | With `--beam --score`, prefer smaller scores instead of larger ones. Refused without `--beam`. |
 | `--hold K` | Hold each move for `K` consecutive frames (default `1`, works in both exhaustive and beam modes; `K` must be `>= 1`). Goal and avoid conditions are checked after every frame of the `K`; reaching a goal part-way counts with the frames actually used. |
-| `--write-movie OUT.rnm` | When a goal is found, write a `.rnm` file containing the start prefix followed by the winning frame sequence (every frame actually run), replayable with `ratnes run ROM --movie OUT.rnm`. |
+| `--write-movie OUT.rnm` | Write the prefix and all winning frames with the effective region. Replay with `ratnes run ROM --movie OUT.rnm`. Repeat any `--region` needed to override a conflicting ROM header. |
 
 The start movie can supply both pads, reset and power. Power takes effect
-before its frame. If `N` exceeds the frame count, the rest is played with
+before its frame. Every power cycle uses the same resolved region, even
+if the image alone would have selected a different one. If `N` exceeds
+the frame count, the rest is played with
 both pads released. The root is the state **after** that prefix, including
 its precise clock phase. Avoid rules apply from there onward.
 
 Search supports frame inputs on standard pads. It refuses raw input in
-the prefix, unsupported commands, savestate starts and unsupported devices.
+the prefix, unsupported commands, savestate starts, unsupported devices
+and unknown RNM or FM2 header extensions. The replayable extension
+`binary 0` is allowed.
 It also refuses a whole movie with cycle events. With an explicit prefix it
 can ignore events from the first unplayed cycle onward unless a power command
 in the prefix makes the cycle numbering ambiguous. Explicit `--start-frames 0`
-uses power-on parameters alone. A written witness retains all played pad
+uses power-on parameters alone and strips unused extensions from the
+output. A written witness retains all played pad
 bytes including pad 2, then releases pad 2 during the search suffix.
 
 ### Condition syntax
@@ -70,7 +76,7 @@ is part of that console.
 2. Expand live states breadth first. Each move holds `[pad, 0]` until the
    next vertical blank, without reset. The producer keeps two frontiers of
    savestates. It restores in place and stores one representative per full
-   `Nes::key` in each new layer. The 128-bit hash selects candidates. Every
+   `Nes::save` byte string in each new layer, including all counters. The 128-bit hash selects candidates. Every
    hit compares the entire byte string, even after resizing the table.
    A duplicate points to its representative. Clearing the table at the next
    layer lets a later return to an earlier state be expanded again.
@@ -81,7 +87,12 @@ is part of that console.
    `none` the cutoff is the requested depth. For `found` it is the winning
    length minus one, and a legal graph walk must end at a goal. The final
    layer of a successful search can therefore be partial.
-4. Replay a winner from the original console without using any savestates or
+4. [Re-execute every recorded edge](../crates/exact/src/audit.rt) starting
+   from the checker's own in-memory copies. Validate its avoid, goal or live
+   outcome. Compare every field of a live target with its representative,
+   including when the producer called it a duplicate. Each copy shares
+   the fixed root ROM and is released after that row's last check.
+5. Replay a winner from the original console without using any savestates or
    search keys. Check every proper prefix is live and the final state wins.
    The report includes its final RAM. A failed check gives no verdict.
 
@@ -92,10 +103,13 @@ is counted as a loss.
 
 The hosted proof establishes the graph checks and the conditional conclusion
 for the console's [cycle specification](../crates/nes/specs/MemoryMap.antt).
-It still needs faithful recorded transitions and equivalent futures for equal
-keys. A checked negative result concerns this one start, this move alphabet
-and these avoid rules. Neither the starting movie parser nor the full NES
-hardware model is certified by the search proof.
+The proof checks the first vblank change and derives independence from
+prior output. It assumes that every recorded CPU step agrees with the
+same CPU clock function on the supplied data and lines. No correctness
+assumption about the whole-console codec or the search table is needed.
+A bad producer can still prevent a verdict. A checked negative result concerns
+this one start, move alphabet and set of avoid rules. Correct movie loading
+and hardware fidelity are separate obligations.
 
 ### Beam and longer holds
 
@@ -107,7 +121,10 @@ stay in discovery order.
 With `--hold K` the search tests avoid and goal after **each** frame.
 A hit on frame `h` of move `d` takes `(d - 1) * K + h` frames. Other moves
 in that layer are still tried for up to `h - 1` frames to find a shorter
-finish. The one-frame theorem does not cover this mode.
+finish. Both host modes replay any winning path from a copy of the
+starting state, testing the actual number of frames in the last hold.
+A failed replay produces no verdict. The one-frame theorem covers
+neither beam search nor longer holds.
 
 ## Output Format and Exit Codes
 
@@ -129,9 +146,12 @@ depth 12 states 800 kept 64 best 0000A3 expanded 512 duplicates 3 avoided 1
 - `states`: distinct non-avoided, non-goal states found in layer `d` (before beam selection).
 - `kept` (beam mode only): states retained after beam selection (at most `N`).
 - `best` (beam mode only): best score among the deduplicated states of layer `d`, formatted as uppercase hexadecimal zero-padded to `2 * byte_count` digits (or `-` when `states` is `0`).
-- `expanded`: frames stepped (`Nes::run_frame`) while building layer `d`.
-- `duplicates`: non-avoided, non-goal transitions whose `Nes::key` matched an
-  entry already in layer `d`.
+- `expanded`: frames stepped while producing layer `d`. The independent
+  edge check runs the same number again for a conclusive exact verdict.
+  This excludes the prefix and the further replay of a winner.
+- `duplicates`: non-avoided, non-goal transitions matching an entry already
+  in layer `d`. Exact mode uses the complete save. The two host modes use
+  the smaller `Nes::key`.
 - `avoided`: transitions discarded because an `--avoid` condition held.
 
 Verdict lines and exit codes:
@@ -140,10 +160,15 @@ Verdict lines and exit codes:
 |---|---|---|---|
 | Exhaustive (`--hold 1`) | Goal reached | `found depth D moves M1,M2,...` | `0` |
 | Exhaustive (`--hold K`, `K > 1`) | Goal reached | `found depth D frames F moves M1,M2,...` | `0` |
-| Exhaustive | No goal within depth limit | `none within depth D` | `1` |
+| Exhaustive (`--hold 1`) | No goal within depth limit | `none within depth D` | `1` |
+| Exhaustive (`--hold K`, `K > 1`) | No goal within depth limit | `none within depth D (hold K, unproved)` | `1` |
 | Beam | Goal reached | `found depth D frames F moves M1,M2,...` | `0` |
 | Beam | No goal within depth limit | `not found within depth D` | `1` |
 | Either | Layer limit reached | `stopped at depth d: layer exceeds N states` | `2` |
+
+If the root matches an avoid rule, the requested depth still appears on
+the verdict line. `Root avoided` explains why the program expanded no
+moves, even when the depth was positive. The empty path fails too.
 
 Exit code `3` means **no verdict**. Check stderr for an unsupported prefix,
 a failed restore or inconsistent evidence. Invalid arguments and input or
@@ -172,10 +197,13 @@ yields `03`, `00`, `00`. Omitting the avoid rule yields `R,R` in two moves.
 
 ## What the first search shows
 
-The initial Super Mario Bros. experiment used 195 prefix frames of TASVideos
-#1715, ending at horizontal coordinate `$0028`. It searched the eight moves
-`-,R,RB,RA,RBA,A,B,L` with `--avoid eq:000E:0B` and goal `ge:006D+0086:0029`.
-These are its recorded layer sizes.
+The Super Mario Bros. experiment starts at one state, after 195 frames
+of TASVideos #1715, at horizontal coordinate `$0028`. Each move holds
+one of `-,R,RB,RA,RBA,A,B,L` for a whole frame on controller 1 with
+controller 2 released and Reset off. Test only at the root and frame
+ends. The rule `--avoid eq:000E:0B` requires `$000E ≠ $0B` at **every**
+such boundary, including the root and the goal `ge:006D+0086:0029`.
+The first five complete layers contain the following states.
 
 | Depth | Distinct states | Growth |
 |---:|---:|---:|
@@ -187,16 +215,26 @@ These are its recorded layer sizes.
 
 The new search reproduced these five layers. It found and replayed
 `R,R,R,RB,R,R` at depth six. The final layer was partial. The run expanded
-28,186 transitions in 283 seconds on the development build. Under the
-assumptions above, this rules out a one-pixel advance in fewer than six
-of these moves. Holding `RB` for six frames is another witness. The earlier
+28,186 transitions and retained 15,902 distinct states over the layers.
+Checking every edge from a live console state raised the development
+build's search time from 283.19 seconds to 535.81 seconds (1.89×).
+A repeat after integrating the console contracts took 535.56 seconds
+with the same layers and witness. Peak resident memory for the largest
+child process in the two tests was 137,996 and 137,920 KiB respectively.
+The game test also replayed the written movie at all seven boundaries,
+including the root. These times include console execution on the builder
+and can vary with load. They exclude the hosted proof check.
+
+Assuming every recorded CPU step agrees with the same CPU clock
+function, no shorter admissible sequence in this alphabet reaches the
+target. Holding `RB` for six frames is another witness. The earlier
 search for a more distant target ran past the 20,000-state layer cap at
 depth six.
 
 To repeat with the private game fixtures available, after `tools/builder.sh dev` run
 
 ```sh
-RATNES_TIMEOUT=600 tools/builder.sh run env RATNES=/work/build/ratnes-dev PYTHONPATH=tests python3 -B -m unittest -v games_search.SmbSearch.test_search_beats_or_matches_published_run
+RATNES_TIMEOUT=1200 tools/builder.sh run env RATNES=/work/build/ratnes-dev PYTHONPATH=tests python3 -B -m unittest -v games_search.SmbSearch.test_search_beats_or_matches_published_run
 ```
 
 **The move alphabet matters even here.** The published movie also takes

@@ -1,0 +1,104 @@
+-- Eliminate the Wiring and Lines assumptions for the NES cycle.
+-- The proof works for arbitrary deterministic CPU pins and clock.
+-- There is no polling-frequency or game-program assumption here.
+-- https://www.nesdev.org/wiki/Standard_controller
+-- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.cpu.types use Pins
+from Rattle.exact.crate.proofs.BusPort use delivered, request
+from Rattle.exact.crate.proofs.FirstPress use Which, clock, preserved
+from Rattle.exact.crate.proofs.Held use lower-bound
+from Rattle.exact.crate.proofs.Normalize use exact-reduction
+from Rattle.exact.crate.proofs.Socket use blank, bound, probe, reply, wire
+from Rattle.exact.crate.proofs.TailPort use complete
+from Rattle.exact.specs.Held use Held, Runs, boundaries, expand, held-cost, raw-cost
+from Rattle.exact.specs.Inputs use Starts
+from Rattle.exact.specs.Sampling use
+    Bus, Pads, PortsValid, State, Wiring, advance, base, exchange, replace
+from Rattle.exact.specs.Sparse use Legal, Lines, Observation, Sparse, history
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_spec
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use core_of, cycle_spec, with_counters
+from Rattle.nes.specs.NesCycle use
+    CpuHooks, nes_cycle_hooks, perform_bus_access_spec, run_ppu_spec
+from Rattle.nes.types use Nes, Output, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, cond, false, true, ◌≡◌, ◌↔◌
+
+abbrev cleared : Nes → Nes
+cleared n = with_counters (core_of n) (record { master = 0; cycles = 0; frames = 0; vblanks = 0 })
+
+abbrev owner : Nes → Pins → Owner
+owner a f = (dma_step a.dma f.write a.apu.odd_cycle).1
+
+abbrev first : Nes → Pins → Output → State
+first a f o =
+    let t = timing_spec a.region in
+    let w : Bool = elim (owner a f) [
+        Owner.Cpu ↦ f.write | Owner.OamWrite _ ↦ true | _ ↦ false ] in
+    run_ppu_spec (record a { dma = (dma_step a.dma f.write a.apu.odd_cycle).0 })
+        (cond w t.write_at t.read_at) o
+
+abbrev ask : CpuHooks → State → Bus
+ask ch s =
+    let n = cleared s.0 in
+    let f = ch.pins n.cpu in
+    request (first n f s.1).0 (owner n f) f.addr f.«data» f.write
+
+abbrev respond : CpuHooks → State → ℕ → State
+respond ch s bit = cycle_spec (nes_cycle_hooks ch) (probe s.0 bit) blank s.1
+
+pub wired : (ch : CpuHooks) (s : State) (x : Pads) →
+    let b = ask ch (base s) in
+    let a = exchange b s.0.ports x in
+    advance (nes_cycle_hooks ch) s x ≡ replace (respond ch (base s) a.1) a.0
+wired ch s x =
+    let n = cleared s.0 in
+    let f = ch.pins n.cpu in
+    let k = owner n f in
+    let u = first n f s.1 in
+    let b = ask ch s in
+    let dummy = probe u.0 (reply b.op s.0.ports x) in
+    let see = is_ppu_status_read_spec k f.write f.addr in
+    let a = perform_bus_access_spec u.0 k f.addr f.«data» f.write (wire x) in
+    let t = perform_bus_access_spec dummy k f.addr f.«data» f.write blank in
+    complete ch s.0 k u.1 see b.op b.odd s.0.ports x a t
+        (delivered u.0 k f.addr f.«data» f.write x)
+
+pub console : (ch : CpuHooks) → Wiring (nes_cycle_hooks ch)
+console ch = record {
+    request = ask ch;
+    complete = respond ch;
+    mask = λ s _. (bound (ask ch (base s)).op).0;
+    wired = λ s x _ _. wired ch s x
+}
+
+pub lines : (ch : CpuHooks) → Lines (console ch)
+unfolding console
+lines ch s _ = (bound (ask ch (base s)).op).1
+
+pub reduction : (ch : CpuHooks) (s : State) (b : Starts) → PortsValid s.0.ports →
+    (test : List Observation → Type 0) →
+    let h = nes_cycle_hooks ch in
+    ((xs : List Pads) × Legal xs × test (history h s b xs))
+    ↔ ((ys : List Pads) × Legal ys × Sparse h s b ys × test (history h s b ys))
+reduction ch = exact-reduction (nes_cycle_hooks ch) (console ch) (lines ch)
+
+-- One replay for all three clocks, at every prefix.
+pub starts : (ch : CpuHooks) (s : State) → PortsValid s.0.ports → (xs : List Pads) → Legal xs →
+    let h = nes_cycle_hooks ch in
+    (ys : List Pads) × Legal ys × Sparse h s (false, false) ys
+    × (history h s (false, false) xs ≡ history h s (false, false) ys)
+    × ((which : Which) → clock h which s xs ≡ clock h which s ys)
+starts ch = preserved (nes_cycle_hooks ch) (console ch) (lines ch)
+
+-- This further simplification does depend on the program. Runs
+-- checks all the probes in every frame of the source trace.
+pub held : (ch : CpuHooks) (s : State) → PortsValid s.0.ports →
+    (test : List (List ℕ) → Type 0) (d : ℕ) →
+    let h = nes_cycle_hooks ch in
+    ((fs : List (List Pads)) (ps : List Pads) → Held h s fs ps →
+     test (boundaries h s (expand fs ps)) → d ≤ held-cost false ps) →
+    (fs : List (List Pads)) → Runs h s fs → test (boundaries h s fs) → d ≤ raw-cost false fs
+held ch = lower-bound (nes_cycle_hooks ch) (console ch) (lines ch)
