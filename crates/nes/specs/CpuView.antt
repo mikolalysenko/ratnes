@@ -1,0 +1,122 @@
+-- Specification of what `Nes::cycle` passes to `Cpu::clock` each cycle (issue #25, fact 2):
+-- the data byte, the RDY line (from `Dma.antt`), and the NMI, IRQ, and reset lines.
+--
+-- Hardware references:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/NROM
+-- - https://www.nesdev.org/wiki/Standard_controller
+-- - https://www.nesdev.org/wiki/Open_bus_behavior
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+-- - https://www.nesdev.org/wiki/DMA
+
+from Prim.Native.Nat use ℕ
+from Rattle.apu.specs use apu_irq
+from Rattle.apu.types use Apu
+from Rattle.cart.specs.Cart use cart_irq
+from Rattle.cart.types use Board, Cart
+from Rattle.cpu.types use Lines
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use read_joy_val, read_ram_val
+from Rattle.nes.types use Nes, dma-BusOwner as BusOwner, dma-Dma as Dma
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, ltb, not, true, ⊤,
+    ◌%◌, ◌&&◌, ◌-◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.List use get_or, length
+
+-- Byte read from NROM PRG ROM at `addr >= $8000` (assuming non-empty `prg`).
+-- For 16 KiB images (`length prg ≡ 16384`), `(addr - 32768) % 16384` mirrors $C000-$FFFF.
+-- For 32 KiB images (`length prg ≡ 32768`), `(addr - 32768) % 32768 ≡ addr - 32768`.
+-- https://www.nesdev.org/wiki/NROM
+abbrev pub nrom_prg_byte : List ℕ → ℕ → ℕ
+nrom_prg_byte prg addr =
+  get_or prg ((addr - 32768) % length prg) 0
+
+-- Exact specification of `data` returned by `Nes::read_cpu`:
+-- - `$0000-$1FFF`: internal 2 KiB RAM byte (`addr % 2048`).
+-- - `$4016` (port 0) / `$4017` (port 1): bits 7-5 (`0xE0 = 224`) from the external bus latch
+--   `nes.bus`, bits 4-1 are 0, and bit 0 from `(ports_read_port nes.ports port pads).1`.
+-- - `$8000-$FFFF` on `Board::Nrom` (with non-empty PRG): `nrom_prg_byte nes.cart.rom.prg addr`.
+-- - Everything else (`$2000-$3FFF`, `$4000-$4015`, `$4018-$7FFF`, non-NROM `$8000-$FFFF`):
+--   no claim (`⊤`).
+abbrev pub cpu_read_data_claim : Nes → ℕ → List ℕ → ℕ → Type 0
+cpu_read_data_claim nes addr pads val =
+  cond (ltb addr 8192)
+    (val ≡ read_ram_val nes addr)
+    (cond (eqb addr 16406)
+      (val ≡ read_joy_val nes 0 pads)
+      (cond (eqb addr 16407)
+        (val ≡ read_joy_val nes 1 pads)
+        (cond (leb 32768 addr)
+          (elim nes.cart.board [
+            Board.Nrom ↦
+              (0 < length nes.cart.rom.prg)
+              → (val ≡ nrom_prg_byte nes.cart.rom.prg addr)
+            | _ ↦ ⊤
+          ])
+          ⊤)))
+
+-- Specification of `data` returned by `Nes::perform_bus_access`:
+-- - `HaltRepeat`: exact `cpu_read_data_claim`.
+-- - `Cpu`: either `cpu_read_data_claim` (read cycle) or `val ≡ cpu_data` (write cycle).
+-- - DMA transfers (`OamRead`, `OamWrite`, `DmcRead`): no claim (`⊤`).
+abbrev pub bus_access_data_claim : Nes → BusOwner → ℕ → ℕ → List ℕ → ℕ → Type 0
+bus_access_data_claim nes owner addr cpu_data pads val =
+  elim owner [
+    BusOwner.HaltRepeat ↦ cpu_read_data_claim nes addr pads val
+    | BusOwner.Cpu ↦ cpu_read_data_claim nes addr pads val ⊎ (val ≡ cpu_data)
+    | _ ↦ ⊤
+  ]
+
+-- Full data view given to `Cpu::clock` on a read cycle (after knowing `cpu_write`).
+abbrev pub cpu_data_view : Nes → BusOwner → ℕ → Bool → List ℕ → ℕ → Type 0
+cpu_data_view nes owner addr cpu_write pads val =
+  elim owner [
+    BusOwner.Cpu ↦ cond cpu_write ⊤ (cpu_read_data_claim nes addr pads val)
+    | BusOwner.HaltRepeat ↦ cpu_read_data_claim nes addr pads val
+    | _ ↦ ⊤
+  ]
+
+-- Exact specification of `is_ppu_status_read` in `crates/nes/src/lib.rt`.
+abbrev pub is_ppu_status_read_spec : BusOwner → Bool → ℕ → Bool
+is_ppu_status_read_spec owner cpu_write cpu_addr =
+  let check_addr : ℕ → Bool = λ addr.
+    leb 8192 addr && ltb addr 16384 && eqb (bit_and addr 7) 2 in
+  elim owner [
+    BusOwner.Cpu ↦ cond cpu_write false (check_addr cpu_addr)
+    | BusOwner.HaltRepeat ↦ check_addr cpu_addr
+    | BusOwner.OamRead a ↦ check_addr a
+    | BusOwner.DmcRead a ↦ check_addr a
+    | BusOwner.OamWrite _ ↦ false
+  ]
+
+-- RDY line passed to `Cpu::clock`: true iff `dma_step` grants the bus to the CPU.
+abbrev pub cpu_rdy_view : Dma → Bool → Bool → Bool
+cpu_rdy_view dma cpu_write odd_cycle =
+  elim (dma_step dma cpu_write odd_cycle).1 [
+    BusOwner.Cpu ↦ true
+    | _ ↦ false
+  ]
+
+-- NMI line output from `Ppu::nmi()` (matches `crates/ppu/src/lib.rt`'s `ensures`).
+-- Note: `crates/ppu` does not yet export when `vblank`, `ctrl`, or `suppress_nmi` change;
+-- `Nes::cycle` samples this at `timing.lines_at` (after `run_ppu(lines_at)` and any `$2002` patch).
+abbrev pub ppu_nmi_view : Ppu → Bool
+ppu_nmi_view p =
+  (p.vblank && not (eqb (bit_and p.ctrl 128) 0)) && not p.suppress_nmi
+
+-- IRQ line passed to `Cpu::clock`: APU IRQ (sampled before `apu.clock()`) or cartridge IRQ
+-- (sampled at `timing.lines_at`). On NROM, `cart_irq` is always `false`.
+abbrev pub cpu_irq_view : Apu → Cart → Bool
+cpu_irq_view a c =
+  apu_irq a || cart_irq c
+
+-- All four control lines passed to `Cpu::clock` at the end of `Nes::cycle`.
+abbrev pub cpu_lines_view : Dma → Bool → Bool → Apu → Cart → Ppu → Bool → Lines
+cpu_lines_view dma cpu_write odd_cycle apu cart ppu reset =
+  record {
+    irq = cpu_irq_view apu cart;
+    nmi = ppu_nmi_view ppu;
+    rdy = cpu_rdy_view dma cpu_write odd_cycle;
+    reset = reset;
+  }
