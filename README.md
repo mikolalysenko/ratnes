@@ -15,7 +15,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 **Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs with a verdict on supported boards, 190 of 193 pass (`144 / 156` on TASVideos NESAccuracyTests, `98.0%` of 147 judged), and **all 147 of 147 AccuracyCoin tests pass**; [each outcome is recorded](tests/expected) and may only improve, and [how other emulators score on the same tests](docs/comparison.md) is set beside it. All 8 *Super Mario Bros.* TASVideos publications under 60,000 frames replay with zero leads across Mesen 2.1.1, Nestopia 2.0.0 and FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)); TASVideos #1715 (`17,868` frames) matches Mesen 2.1.1 bit-for-bit across all 36,593,664 RAM bytes and takes `17,826` frames (`0:04:56.611`) from Start to the axe by [the project's clock](docs/timing.md). The program writes pictures, sound, movies, savestates and exact run times, can be [watched and played in a browser](tools/play), and can search input sequences exhaustively a few frames deep or heuristically further. Six cartridge boards are written.
 
-**Proved.** Every function of all eight machine crates (`560` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`42` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `33,227` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Proved.** Every function of all eight machine crates (`560` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`42` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `34,398` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Progress & Data at a Glance
 
@@ -37,19 +37,19 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `194` commits (`94,353` total lines: `22,978` Rattle `.rt`, `33,227` AnTT specs & proofs, `28,240` Python tests & comparison harness, `9,908` docs):
+Built across `201` commits (`96,641` total lines: `23,229` Rattle `.rt`, `34,398` AnTT specs & proofs, `28,638` Python tests & comparison harness, `10,376` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `crates/apu` | 1,906 | 1,496 | 674 | 91 (`0`) | **100%** (65 methods + unconditional codec + 55/101 `ObsEq`) |
 | `crates/cart` | 1,813 | 1,468 | 1,397 | 74 (`0`) | **100%** (6 boards + codec + NROM immutability) |
-| `crates/cpu` | 3,421 | 3,050 | 7,632 | 85 (`0`) | Official ops/flags + 256-entry decode + **exact codec**; cycles in progress |
+| `crates/cpu` | 3,672 | 3,271 | 8,582 | 85 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**; the run over several cycles with live interrupt lines in progress |
 | `crates/exact` | 579 | 566 | 970 | 27 (`0`) | Verified BFS search & certificate checker ([semantics-search.md](docs/semantics-search.md)) |
 | `crates/nes` | 1,939 | 1,390 | 1,702 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map (`42` theorems); `cycle` awaits CPU/PPU |
 | `crates/search` | 722 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,445 | 0 | 403 | 96 (`0`) | Total parsers (`.rnm`, FM2), SHA-256/MD5, reduced rational clock |
 | `crates/ppu` | 2,439 | 2,481 | 7,409 | 82 (`0`) | Total + VBlank distance measure (`run_frame` termination); functional spec in progress |
-| **Total (`crates/`)** | **15,264** | **10,451** | **22,774** | **560 (`0`)** | `+ 5,937` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
+| **Total (`crates/`)** | **15,515** | **10,672** | **23,724** | **560 (`0`)** | `+ 5,937` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
 
 ## Live Gameplay & Proof Debug Overlays
 
