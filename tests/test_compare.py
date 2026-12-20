@@ -17,6 +17,12 @@ import common  # noqa: E402
 import diff as trace_diff  # noqa: E402
 import ratnes_trace  # noqa: E402
 
+SWEEP_DIR = os.path.join(COMPARE_DIR, "sweep")
+if SWEEP_DIR not in sys.path:
+    sys.path.insert(0, SWEEP_DIR)
+
+import compare_multi  # noqa: E402
+
 from harness import RATNES, ines  # noqa: E402
 
 
@@ -275,6 +281,99 @@ class TestRatnesTrace(unittest.TestCase):
             self.assertEqual(meta_s["power_on"]["ram"], "stripes")
             self.assertEqual(meta_s["power_on"]["alignment"], 2)
             self.assertEqual(raw_s[:8], b"\x00\x00\x00\x00\xFF\xFF\xFF\xFF")
+
+
+class TestCompareMulti(unittest.TestCase):
+    def test_stack_only_vs_nonstack(self):
+        base = [_ram_with({0x10: i}) for i in range(20)]
+        stack_diff = [_ram_with({0x10: i, 0x01FC: 0xAA}) if i >= 5 else _ram_with({0x10: i}) for i in range(20)]
+        ra, _ = _make_trace(base, "ratnes")
+        rb, _ = _make_trace(stack_diff, "mesen")
+        res = compare_multi.compare_pair_compact(ra, rb, "ratnes", "mesen")
+        self.assertEqual(res["verdict"], "stack_only")
+        self.assertEqual(res["raw_first_lasting_diff"], 5)
+        self.assertIsNone(res["nonstack_first_lasting_diff"])
+
+    def test_majority_lead_ignores_stack_and_finds_ratnes_alone(self):
+        ref_a = [_ram_with({0x20: i, 0x01FE: 0x01}) for i in range(20)]
+        ref_b = [_ram_with({0x20: i, 0x01FE: 0x02}) for i in range(20)]
+        rat = list(ref_a)
+        for i in range(10, 20):
+            rat[i] = _ram_with({0x20: i, 0x01FE: 0x01, 0x0040: 0x77})
+        ra, _ = _make_trace(rat)
+        rb, _ = _make_trace(ref_a)
+        rc, _ = _make_trace(ref_b)
+        res = compare_multi.compare_majority_lead(
+            {"ratnes": ra, "mesen": rb, "fceumm": rc, "nestopia": rb},
+            primary="ratnes",
+            refs=("mesen", "fceumm", "nestopia"),
+        )
+        self.assertEqual(res["refs_all_agree_nonstack_frames"], 20)
+        self.assertIsNotNone(res["primary_lead"])
+        self.assertEqual(res["primary_lead"]["frame"], 10)
+        self.assertEqual(res["primary_lead"]["byte_count"], 1)
+        self.assertEqual(res["primary_lead"]["addrs"][0]["addr"], "0x0040")
+        self.assertEqual(len(res["primary_lead"]["window"]), 5)
+
+    def test_smb_ending_and_ram_changes(self):
+        frames = [_ram_with({0x0770: 1, 0x075F: 0, 0x0760: 0}) for _ in range(5)]
+        frames.append(_ram_with({0x0770: 2, 0x075F: 7, 0x0760: 3}))
+        raw, _ = _make_trace(frames)
+        end = compare_multi.check_smb_ending(raw)
+        self.assertTrue(end["reached_ending"])
+        self.assertEqual(end["ending_frame"], 5)
+        self.assertEqual(end["max_world_level"], "8-4")
+        self.assertTrue(compare_multi.ram_changes_after_frame2(raw))
+        flat, _ = _make_trace([_ram_with({0x00: 1})] * 10)
+        self.assertFalse(compare_multi.ram_changes_after_frame2(flat))
+
+
+class TestRomHeaderRegion(unittest.TestCase):
+    def _hdr(self, b7=0, b9=0, b10=0, b12=0, b13=0, b14=0, b15=0):
+        buf = bytearray(16)
+        buf[0:4] = b"NES\x1a"
+        buf[4] = 1
+        buf[7] = b7
+        buf[9] = b9
+        buf[10] = b10
+        buf[12] = b12
+        buf[13] = b13
+        buf[14] = b14
+        buf[15] = b15
+        return bytes(buf)
+
+    def test_matches_cart_ines_parser(self):
+        # Short / non-iNES headers default to ntsc.
+        self.assertEqual(common.rom_header_region(b""), "ntsc")
+        self.assertEqual(common.rom_header_region(b"NES\x1a" + b"\x00" * 11), "ntsc")
+        self.assertEqual(common.rom_header_region(b"UNIF" + b"\x00" * 12), "ntsc")
+
+        # Clean iNES 1.0: byte 9 bit 0 selects ntsc/pal; byte 10 is ignored.
+        self.assertEqual(common.rom_header_region(self._hdr(b9=0)), "ntsc")
+        self.assertEqual(common.rom_header_region(self._hdr(b9=1)), "pal")
+        self.assertEqual(common.rom_header_region(self._hdr(b9=3)), "pal")
+        self.assertEqual(common.rom_header_region(self._hdr(b9=2)), "ntsc")
+        self.assertEqual(common.rom_header_region(self._hdr(b9=0, b10=2)), "ntsc")
+
+        # Dirty/archaic iNES 1.0 ignores bytes 7..15 (even if byte 9 bit 0 is set).
+        diskdude = bytearray(b"NES\x1a\x01\x00\x00DiskDude!")
+        diskdude[9] = 0x01
+        self.assertEqual(common.rom_header_region(bytes(diskdude)), "ntsc")
+        for b7 in (0x04, 0x0C):
+            self.assertEqual(common.rom_header_region(self._hdr(b7=b7, b9=1)), "ntsc")
+        for idx in (12, 13, 14, 15):
+            kwargs = {"b9": 1, f"b{idx}": 1}
+            self.assertEqual(common.rom_header_region(self._hdr(**kwargs)), "ntsc")
+
+        # NES 2.0: byte 12 bits 1..0 (0=ntsc, 1=pal, 2=multi->ntsc, 3=dendy).
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=0)), "ntsc")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=1)), "pal")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=2)), "ntsc")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=3)), "dendy")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=0xFD)), "pal")
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b12=0xFF)), "dendy")
+        # NES 2.0 ignores iNES 1.0 byte 9.
+        self.assertEqual(common.rom_header_region(self._hdr(b7=0x08, b9=1, b12=0)), "ntsc")
 
 
 if __name__ == "__main__":

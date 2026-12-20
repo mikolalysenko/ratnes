@@ -1,0 +1,115 @@
+-- Sufficient, trace-local conditions for replacing arbitrary changes on
+-- BOTH controllers by one controller-1 byte held for a frame. No reset.
+-- https://www.nesdev.org/wiki/Standard_controller
+-- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ
+from Rattle.exact.specs.Console use Quiet
+from Rattle.exact.specs.Graph use Allowed
+from Rattle.exact.specs.Rules use Admitted, Classifies
+from Rattle.exact.types use Query, rules-Class as Class
+from Rattle.nes.specs.MemoryMap use CycleHooks, cycle_spec
+from Rattle.nes.specs.Ports use
+    ports_finish_bus, ports_power_on, ports_read_port, ports_tick, ports_write
+from Rattle.nes.types use Nes, Output, ports-Ports as Ports
+from RattleGenerated.Prelude use Bool, List, [], false, take, true, ◌∷◌, ◌≡◌, ⊤
+
+abbrev pub State : Type 0
+State = Nes × Output
+
+abbrev pub Pads : Type 0
+Pads = ℕ × ℕ
+
+abbrev pub pins : Pads → List ℕ
+pins x = x.0 ∷ x.1 ∷ []
+
+abbrev pub advance : CycleHooks → State → Pads → State
+advance h s x = cycle_spec h s.0 (record { pads = pins x; reset = false; }) s.1
+
+-- A cycle's actual port access, including e.g. a DMA read or halt repeat.
+pub data Access : Type 0 where
+  Idle : Access
+  Write : ℕ → Access
+  Read1 : Access
+  Read2 : Access
+
+pub record Bus : Type 0 where
+  pub op : Access
+  pub oe : ℕ
+  pub odd : Bool
+
+abbrev pub access : Access → Ports → Pads → (Ports × ℕ)
+access Idle p x = (p, 0)
+access (Write b) p x = (ports_write p b, 0)
+access Read1 p x = ports_read_port p 0 (pins x)
+access Read2 p x = ports_read_port p 1 (pins x)
+
+abbrev pub exchange : Bus → Ports → Pads → (Ports × ℕ)
+exchange b p x =
+    let a = access b.op p x in
+    let f = ports_finish_bus a.0 b.oe (pins x) in
+    (ports_tick f b.odd (pins x), a.1)
+
+abbrev pub replace : State → Ports → State
+replace s p = (record s.0 { ports = p }, s.1)
+
+abbrev pub base : State → State
+base s = replace s ports_power_on
+
+-- The opaque CycleHooks must really be wired through the standard ports.
+-- Request and completion see the rest of the console and, on completion,
+-- the returned bit. Neither receives the raw pads or hidden shift registers.
+pub record Wiring (h : CycleHooks) : Type 0 where
+  pub request : State → Bus
+  pub complete : State → ℕ → State
+  pub wired : (s : State) (x : Pads) →
+      let b = request (base s) in
+      let a = exchange b s.0.ports x in
+      advance h s x ≡ replace (complete (base s) a.1) a.0
+
+-- Register 2 is unobserved. While OUT0 is high the first register can
+-- differ too: it is overwritten at the falling edge before a low read.
+abbrev pub Like : Ports → Ports → Type 0
+Like p r = (p.strobe ≡ r.strobe) × (p.out_strobe ≡ r.out_strobe)
+    × (p.oe ≡ r.oe) × (p.polled ≡ r.polled)
+    × (p.out_strobe ≡ false → take 1 p.shift ≡ take 1 r.shift)
+
+abbrev pub Twin : State → State → Type 0
+Twin s t = (base s ≡ base t) × Like s.0.ports t.0.ports
+
+abbrev pub LegalRead : Access → Ports → Type 0
+LegalRead Idle _ = ⊤
+LegalRead (Write _) _ = ⊤
+LegalRead Read1 p = p.out_strobe ≡ false
+LegalRead Read2 _ = ⊥
+
+abbrev pub Falls : Bool → Ports → Type 0
+Falls odd p = (odd ≡ true) × (p.out_strobe ≡ true) × (p.strobe ≡ false)
+
+-- Every effective falling edge in this frame must sample the chosen move.
+-- One latch suffices, but equal repeated samples also work.
+abbrev pub Fits : Bus → Ports → Pads → ℕ → Type 0
+Fits b p x held = LegalRead b.op p × (Falls b.odd (access b.op p x).0 → x.0 ≡ held)
+
+abbrev pub run : CycleHooks → State → List Pads → State
+run h s [] = s
+run h s (x ∷ xs) = run h (advance h s x) xs
+
+-- Nonempty frame. Only the final cycle changes the vblank count.
+abbrev pub Timed : (h : CycleHooks) → Wiring h → State → ℕ → List Pads → Type 0
+Timed h w s held [] = ⊥
+Timed h w s held [ x ] =
+    Fits (w.request (base s)) s.0.ports x held ×
+    (¬ Quiet s.0 (advance h s x).0)
+Timed h w s held (x ∷ y ∷ ys) =
+    Fits (w.request (base s)) s.0.ports x held ×
+    Quiet s.0 (advance h s x).0 × Timed h w (advance h s x) held (y ∷ ys)
+
+-- The input is a list of CPU-cycle traces, partitioned at the first vblank.
+-- This describes the source trace alone. It mentions no matching execution.
+abbrev pub CycleWin : (h : CycleHooks) → Wiring h → Query → State → List (List Pads) → Type 0
+CycleWin h w q s [] = Classifies s.0.ram q.goals q.avoids Class.Win
+CycleWin h w q s (xs ∷ xss) =
+    Admitted s.0.ram q.avoids
+    × ((p : ℕ) × Allowed q.moves p × Timed h w s p xs)
+    × CycleWin h w q (run h s xs) xss

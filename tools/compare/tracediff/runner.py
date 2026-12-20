@@ -106,6 +106,11 @@ def _build_mesen_settings(region: str, ram_spec: str) -> Dict[str, str]:
         "nes.enableDmcSampleDuplicationGlitch": "false",
         "nes.enableCpuTestMode": "false",
         "nes.disableGameGenieBusConflicts": "false",
+        # Without this Mesen picks devices from its game database or the NES 2.0
+        # header whatever the port types below say (NesConsole.cpp), so a game
+        # that shipped with a paddle or a four-player adapter is compared with
+        # different hardware attached.
+        "nes.autoConfigureInput": "false",
         "nes.port1.type": "NesController",
         "nes.port2.type": "NesController",
         "nes.expPort.type": "None",

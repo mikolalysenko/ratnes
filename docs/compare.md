@@ -70,6 +70,7 @@ or `Auto` from the ROM header, and `nes.ramPowerOnState` set to `AllZeros` or `A
 --nes.enableDmcSampleDuplicationGlitch=false
 --nes.enableCpuTestMode=false
 --nes.disableGameGenieBusConflicts=false
+--nes.autoConfigureInput=false
 --nes.port1.type=NesController
 --nes.port2.type=NesController
 --nes.expPort.type=None
@@ -89,15 +90,32 @@ Notable Mesen 2.1.1 behaviours observed directly during setup:
 4. **Power-on palette RAM**: Mesen initializes `ppu.paletteRam` to non-zero hardware values, while
    ratnes defaults `Ppu::power_on_palette` to all zero (`docs/nondeterminism.md`).
 
-### Timings observed
+### Timings observed (current `main`, 2 parallel `ratnes-fast` workers)
 
 | Batch | Frames/job | Jobs | ratnes (`ratnes-fast`) | Mesen 2.1.1 |
 |---|---:|---:|---:|---:|
-| Super Mario Bros. run | 17,868 | 1 | 104.28 s | 33.90 s |
-| Public test ROMs | 600 | 20 | 2.12–3.18 s (med 2.96 s, sum 58.5 s) | 1.32–1.79 s (med 1.58 s, sum 31.7 s) |
-| Commercial ROMs | 1,200 | 50 | 5.68–7.40 s (med 6.73 s, sum 334.3 s) | 2.51–3.17 s (med 2.82 s, sum 140.3 s) |
+| Super Mario Bros. run | 17,868 | 1 | 130.75 s (under 2-worker load) | 33.06 s |
+| Public test ROMs | 600 | 20 | 2.97–6.22 s (under 2-worker load) | 1.32–1.79 s |
+| Commercial ROMs | 1,200 | 50 | 6.69–13.70 s (under 2-worker load) | 2.51–3.17 s |
 
-(Builder wall-clock times also include waiting on the shared builder lock when other jobs run.)
+All 71 `ratnes` traces completed in a single 344.8 s builder call with 2 concurrent processes.
+
+### What moved on current `main` (after AccuracyCoin 139 → 146/147)
+
+Re-running all three batches into fresh output folders after the accuracy merges (`$2002` sprite
+flags, `$2001` write delay, `$2007` during rendering) produced no change to the headline results:
+
+- **Super Mario Bros. (17,868 frames)** remains **bit-for-bit identical** to Mesen 2.1.1 at
+  `shift = +0` (`17,868 / 17,868` frames equal, ending at frame `17,865`).
+- **20 public test ROMs**: zero verdict, shift, `first_diff`, `first_lasting_diff`, late-frame, or
+  final-byte changes. The `ppu_read_buffer/test_ppu_read_buffer.nes` lead (`eq@0 = 10/600`,
+  `300/300` late frames, 285 bytes at frame 599) is still present (see
+  [compare-libretro.md](compare-libretro.md) — all four reference lineages disagree with each other
+  on this ROM as well).
+- **50 commercial ROMs**: zero verdict, shift, or `first_lasting_diff` changes across all 50
+  games; all 12 non-stack leads remain and no new leads appeared. The only numeric change in the
+  table is `Zelda II - The Adventure of Link (USA)` shifting from `n600 = 513` to `n600 = 512`
+  differing frames within frames 1..600 (consistent with its `$2007` / scroll-split behaviour).
 
 ## Calibration: Super Mario Bros. (World)
 
@@ -221,7 +239,7 @@ Note: `addrs` shows up to 4 differing addresses at `first_lasting_diff` as `addr
 | 1 | Castlevania II - Simon's Quest (USA) | diverges | `+0` | 3 | 3 | 600 | 1 | stack first | `01FE:41/3F` |
 | 1 | Tetris (USA) | blip_only | `+0` | 3 | - | 1 | 0 | blip only | |
 | 1 | Final Fantasy (USA) | blip_only | `+0` | 361 | - | 1 | 0 | blip only | |
-| 1 | Zelda II - The Adventure of Link (USA) | diverges | `-1` | 1 | 1 | 513 | 18 | shift -1 (`sh=0`: `fd=2`) | `0000:02/00, 0001:74/00, 0002:7A/00, 0003:75/00` |
+| 1 | Zelda II - The Adventure of Link (USA) | diverges | `-1` | 1 | 1 | 512 | 18 | shift -1 (`sh=0`: `fd=2`) | `0000:02/00, 0001:74/00, 0002:7A/00, 0003:75/00` |
 | 1 | 720 Degrees (USA) | diverges | `+0` | 8 | 8 | 600 | 9 | early non-stack | `001A:06/FF, 001B:06/FF, 0029:90/00, 002A:08/00` |
 | 1 | Dragon Warrior IV (USA) | diverges | `+0` | 3 | 3 | 600 | 2 | early non-stack | `0010:47/4B, 01FC:47/4B` |
 | 1 | Palamedes (USA) | identical | `+0` | - | - | 0 | 0 | identical | |
@@ -284,12 +302,16 @@ runs `tools/compare/public/run.py` across every fetched test ROM (including `Acc
 its menu Start press), every probe ROM in `tools/compare/probes`, and the synthetic ROMs built
 with `tests/harness.py`.
 
-The recorded classification table lives at `tests/expected/compare-public.txt`, recording two
-measures per ROM and core: the whole-run verdict (`identical`, `blips`, `differs`, `unsupported`,
-or `error`) and the final-state check over the last 30 aligned frames (`ok`, or `diff:<N>` with
-the differing byte count in the final frame). The job summary shows the 5×5 pairwise agreement
-matrix across `ratnes`, `nestopia`, `fceumm`, `quicknes`, and `mesen`, plus the ROMs where
-`ratnes` stands alone. No commercial ROM or movie of one ever runs in CI.
+The recorded classification table lives at `tests/expected/compare-public.txt`, recording:
+- whole-run verdict per core (`identical`, `blips`, `differs`, `unsupported`, or `error`),
+- final-state check over the last 30 aligned frames (`ok`, or `diff:<N>` with the differing byte count in the final frame), and
+- each core's own test-ROM verdict (`v:<core>=...`, from `$6000` WRAM / `SAVE_RAM`, nametable fallback, or AccuracyCoin RAM) read by importing the suite's own parsers (`blargg_matrix.py`, `host_screen.py`, `accuracycoin_matrix.py`).
+
+The job summary shows the 5×5 pairwise agreement matrix across `ratnes`, `nestopia`, `fceumm`,
+`quicknes`, and `mesen`, the per-emulator pass table by suite (including AccuracyCoin's 147
+sub-tests), the tests `ratnes` fails that a reference passes (and vice versa), core memory-API
+exposure, and the ROMs where `ratnes` stands alone. No commercial ROM or movie of one ever runs
+in CI.
 
 When the workflow goes red after a deliberate change, inspect the diff, then run
 `tools/compare/public/accept.sh [RUN_ID]` (default: latest completed `compare.yml` run on

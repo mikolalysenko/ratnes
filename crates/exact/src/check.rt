@@ -1,0 +1,164 @@
+//! Small independent checker for the graph produced by breadth-first search.
+//! It ignores the search order, the statistics, and the predecessor tree.
+#![dialect(Rust)]
+
+use crate::{Edge, End, Query, Row, Verdict};
+use crate::rules::{Class, classify};
+use nes::{Input, Nes, Output};
+
+fn target(rows: &[Row], id: usize, depth: u64) -> bool
+    ensures ok { result ≡ true → specs.Target rows.now id depth }
+{
+    id < rows.len() && rows[id].depth == depth
+}
+
+fn covered(rows: &[Row], edges: &[Edge], j: usize, pad: u8, depth: u64) -> bool
+    ensures ok { result ≡ true → specs.Covered rows.now edges.now j pad depth }
+{
+    if j >= edges.len() {
+        return false;
+    }
+    let e = edges[j];
+    if e.pad != pad {
+        return false;
+    }
+    match e.to {
+        End::Cut => true,
+        End::Hit => false,
+        End::Next(id) => target(rows, id, depth),
+    }
+}
+
+fn complete(rows: &[Row], moves: &[u8], r: &Row, limit: u64) -> bool
+    ensures ok { result ≡ true → r.now.depth < limit → specs.Complete rows.now moves.now r.now (length moves.now) }
+{
+    if r.depth >= limit {
+        return true;
+    }
+    let mut j = 0;
+    while j < moves.len() {
+        if !covered(rows, &r.edges, j, moves[j], r.depth + 1) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Coverage through 'limit' frames. Rows at the limit may be unexpanded.
+fn closed(rows: &[Row], moves: &[u8], limit: u64) -> bool
+    ensures ok { result ≡ true → specs.Closed rows.now moves.now limit }
+{
+    if !target(rows, 0, 0) {
+        return false;
+    }
+    let mut i = 0;
+    while i < rows.len() {
+        if !complete(rows, moves, &rows[i], limit) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Check both the stored label and the alphabet. Extra columns cannot
+/// introduce a move, even on the last, partially expanded row.
+fn arc(rows: &[Row], moves: &[u8], id: usize, pad: u8) -> Option<End>
+    ensures ok { (to : _) → result ≡ Some to → specs.Arc rows.now moves.now id pad to }
+{
+    if id >= rows.len() {
+        return None;
+    }
+    let r = &rows[id];
+    let mut j = 0;
+    while j < moves.len() && j < r.edges.len() {
+        if moves[j] == pad && r.edges[j].pad == pad {
+            return Some(r.edges[j].to);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn witness(rows: &[Row], moves: &[u8], path: &[u8]) -> bool
+    ensures ok { result ≡ true → specs.Walk rows.now moves.now 0 path.now }
+{
+    let mut id = 0;
+    let mut i = 0;
+    while i < path.len() {
+        let to = match arc(rows, moves, id, path[i]) {
+            None => return false,
+            Some(t) => t,
+        };
+        match to {
+            End::Cut => return false,
+            End::Hit => return i + 1 == path.len(),
+            End::Next(k) => id = k,
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A rejected candidate never becomes a negative answer.
+pub fn certify(ram: &[u8; 2048], q: &Query, rows: &[Row], candidate: Verdict) -> Verdict
+    ensures checked { specs.Checked ram.now q.now rows.now result }
+{
+    match classify(ram, &q.goals, &q.avoids) {
+        Class::Win => return Verdict::Found(Vec::new()),
+        Class::Avoid => return Verdict::Exhausted,
+        Class::Live => {}
+    }
+    match candidate {
+        Verdict::Found(path) => {
+            let len = path.len() as u64;
+            if len > 0 && len <= q.depth && witness(rows, &q.moves, &path)
+                && closed(rows, &q.moves, len - 1) {
+                return Verdict::Found(path);
+            }
+        }
+        Verdict::Exhausted => {
+            if closed(rows, &q.moves, q.depth) {
+                return Verdict::Exhausted;
+            }
+        }
+        Verdict::StateLimit(d) => return Verdict::StateLimit(d),
+        Verdict::RestoreFailed(d) => return Verdict::RestoreFailed(d),
+        Verdict::InvalidEvidence => {}
+    }
+    Verdict::InvalidEvidence
+}
+
+/// Execute the proposed path again without the predecessor tree, keys or
+/// savestates. The graph checker handles legality and minimality separately.
+pub fn replay(nes: &mut Nes, q: &Query, path: &[u8]) -> bool
+    ensures win { result ≡ true → specs.Classifies nes.new.ram q.now.goals q.now.avoids types.rules-Class.Win }
+{
+    let mut out = Output::new();
+    let mut i = 0;
+    while i < path.len() {
+        match classify(&nes.ram, &q.goals, &q.avoids) {
+            Class::Live => {}
+            _ => return false,
+        }
+        nes.run_frame(Input { pads: [path[i], 0], reset: false }, &mut out);
+        i += 1;
+    }
+    match classify(&nes.ram, &q.goals, &q.avoids) {
+        Class::Win => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn confirm(nes: &mut Nes, q: &Query, v: Verdict) -> Verdict
+    ensures keep { (result ≡ v) ⊎ (result ≡ types.Verdict.InvalidEvidence) }
+    ensures final_ram { specs.Arrived nes.new.ram q.now result }
+{
+    if let Verdict::Found(ref path) = v {
+        if !replay(nes, q, path) {
+            return Verdict::InvalidEvidence;
+        }
+    }
+    v
+}

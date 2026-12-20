@@ -17,9 +17,12 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 
 - [x] A published 17,868-frame run replays from power-on to the ending (`tests/games_smb.py`).
 - [ ] Every behaviour of the machine that the game exercises during that run is pinned by a
-      hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: what is
-      left is the exact timing of `$2002`'s flags and four constants marked `UNPINNED`.
-- [ ] AccuracyCoin passes whole: 146 of 147 today; Implicit DMA Abort is left (#18).
+      hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: `$2002`'s
+      flag timing now passes (147 of 147 on AccuracyCoin), leaving four constants marked
+      `UNPINNED` on the game's path.
+- [x] AccuracyCoin passes whole, 147 of 147 (#18). The last test, Implicit DMA Abort, depends on
+      the revision of the chip, so it became a power-on parameter
+      ([nondeterminism.md](nondeterminism.md)); the default is the later chips' behaviour.
 - [ ] No constant on the game's path is marked `UNPINNED`.
 - [x] Movies record and replay; a run's time is exact, from the master clock.
 - [x] The time between two events (first Start press, the axe in 8-4) is a command:
@@ -33,7 +36,7 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 Verified:
 
 - [x] `cycle` is total: for every state, every cartridge and every input it returns and does
-      not panic, and `run_frame` returns (#10). All seven crates are proved total with no
+      not panic, and `run_frame` returns (#10). All eight crates are proved total with no
       exemption.
 - [ ] Equal state keys give equal futures, as a theorem and not only as a test.
 - [ ] `cycle` computes a written specification of the console (#11).
@@ -56,11 +59,12 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 |---|---|---:|---:|
 | `crates/cpu` | `pins`, `clock`, reset and power-on, the savestate codec: for every CPU state, bus byte and line level | 85 | 0 |
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 91 | 0 |
-| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 69 | 0 |
-| `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 93 | 0 |
-| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 81 | 0 |
+| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 74 | 0 |
+| `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 96 | 0 |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 82 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 74 | 0 |
-| `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 30 | 0 |
+| `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
+| `crates/exact` | Exact breadth-first search and its certificate checker | 27 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
@@ -74,7 +78,7 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 |---|---|---|
 | `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding; the loader's ranges as invariants of every reachable state | |
 | `crates/cart` | Every board's reads, writes and registers (NROM, UxROM, CNROM, AxROM, MMC1, MMC3), nametable mapping, the header parsers; `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | `Cart::new` (which board a header selects); the codec theorems assume each RAM is under 2^32 bytes |
-| `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
+| `crates/cpu` | Arithmetic and flags of every official operation, as statements about numbers (ADC's carry is whether `a + m + c` reaches 256), proved against the code's bit tricks; the decode tables for all 256 opcode bytes; `save`, `key` and `load` against a written encoding, with round-trip and key injectivity ([semantics-cpu.md](semantics-cpu.md)) | What each instruction does and its bus accesses cycle by cycle are specified, with theorems inside the specification, but `Cpu::pins` and `Cpu::clock` are not yet proved equal to it (in progress); unofficial opcodes |
 | `crates/nes` | The clock (divider table, dots per CPU cycle, the access instants), the controller ports, the DMA unit (all 18 methods), and the memory map for RAM, open bus, the cartridge, the APU's registers, the ports and `$4014` ([semantics-nes.md](semantics-nes.md)) | `cycle` as a whole: it needs the CPU's cycle model and the PPU's specification first; the PPU's registers are a parameter of the memory map |
 | `crates/ppu` | Not started | |
 
@@ -106,7 +110,7 @@ Some other functional facts are proved as well:
 | `Nes::run_frame` | It returns: its loop's measure is the distance to the next vertical blank |
 | `Nes::cycle`, `Nes::run_frame` | The cartridge's ROM bytes are unchanged: a game cannot rewrite itself |
 | The memory map | A write below `$2000` changes the one byte of RAM at the address modulo 2048, and the bus latch, and no other byte of RAM; a read there returns that byte ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
-| The codecs of the APU and the cartridge | Decoding what `save` wrote gives back the same state; two states with equal keys are equal, for a cartridge given the same ROM ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt), [`crates/cart/proofs/StateCodec.antt`](../crates/cart/proofs/StateCodec.antt)). For the APU this holds of every state the program can reach, with no hypothesis; for the cartridge it assumes each RAM is under 2^32 bytes |
+| The codecs of the APU, the cartridge and the CPU | Decoding what `save` wrote gives back the same state; two states with equal keys are equal, for a cartridge given the same ROM ([`crates/apu/proofs/StateCodec.antt`](../crates/apu/proofs/StateCodec.antt), [`crates/cart/proofs/StateCodec.antt`](../crates/cart/proofs/StateCodec.antt), [`crates/cpu/proofs/StateCodec.antt`](../crates/cpu/proofs/StateCodec.antt)). For the APU this holds of every state the program can reach, with no hypothesis; for the cartridge it assumes each RAM is under 2^32 bytes; for the CPU it assumes the two unused bits of the status byte hold their fixed pattern, which the code keeps but the type does not yet carry |
 | The clock | NTSC and Dendy run exactly three PPU dots per CPU cycle in steady state, PAL sixteen every five cycles; the power-on alignment shifts every dot by a constant ([`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt)) |
 | The controller ports | The buttons reach the machine only through reads of `$4016` and `$4017`: every other read and every write gives the same result whatever is held |
 | OAM DMA | With no DMC DMA in the way, it takes 513 or 514 cycles and copies the 256 bytes of the page written to `$4014`, in order |
@@ -135,19 +139,21 @@ except the last, which says so.
 | blargg `ppu_vbl_nmi`, `vbl_nmi_timing`, `ppu_open_bus`, `ppu_read_buffer`, `oam_read`, `oam_stress` | Vblank and NMI to the dot, open bus, the read buffer, sprite memory | **all 22 pass** |
 | blargg `sprite_hit_tests`, `sprite_overflow_tests` | Sprite 0 hit and sprite overflow, their timing and the overflow bug | **all 16 pass** |
 | blargg `blargg_ppu_tests` | Palette RAM, sprite RAM, VRAM access, vblank clear time | 4 of 5: `power_up_palette` expects one console's power-on palette, which is a [chance parameter](nondeterminism.md) |
-| blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | 13 of 18: scanline timing fails in both suites (sub-test 12), and three ROMs test the other chip revision, which cannot pass together with the default one |
-| blargg `pal_apu_tests` | The APU on a PAL console | 3 of 10: the ROMs carry no region flag and run as NTSC (#13) |
-| Other ROMs that report only on screen or by sound (104 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
-| AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **146 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) and #18 lists the rest |
+| blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | **all 18 pass** (three alternate-revision ROMs run with `--board-revision alt`) |
+| blargg `pal_apu_tests` | The APU on a PAL console | **all 10 pass** (run with `--region pal`) |
+| Other ROMs that report only on screen or by sound (84 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
+| AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **147 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) |
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
 The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)
-(verdicts that a ROM leaves in memory: 110 of 127 pass) and
-[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 50
-of 59), which record what every ROM of [the collection](../tools/fetch-test-roms.sh) does, pass or
-not. `tests/test_blargg.py` and `tests/test_host.py` assert each line exactly, so a fix has to
-update the file and a regression fails the suite. `tools/matrix.sh` regenerates both. Twelve ROMs
-need a board that is not written.
+(verdicts that a ROM leaves in memory: 114 of 127 pass, 12 unsupported, 1 unreadable),
+[`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 71
+of 72 pass, including `dmc_dma_during_read4/double_2007_read.nes`), and
+[`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 5 of 7 pass,
+including `nmi_sync/demo_ntsc.nes`), which record what every ROM of
+[the collection](../tools/fetch-test-roms.sh) does, pass or not. `tests/test_blargg.py` and
+`tests/test_host.py` assert each line exactly, so a fix has to update the file and a regression
+fails the suite. `tools/matrix.sh` regenerates them. Twelve ROMs need a board that is not written.
 
 Constants that no test here checks yet are marked `UNPINNED` in the source.
 
