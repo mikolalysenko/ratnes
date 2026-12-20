@@ -13,9 +13,9 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 **Where it is going.** One result first: the fastest possible completion of Super Mario Bros., from the first press of Start to the end of the last castle, found and proved. That needs an emulator that is right and formally verified, so that comes first; [the gate](docs/properties.md#where-this-is-going-and-the-gate-before-it) says what is left. Searching every input sequence reaches about six frames, so the bound will be a certificate that a small proved checker accepts: [what is to be proved, what it trusts, and how](docs/optimality.md).
 
-**Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs with a verdict on supported boards, 178 of 193 pass (`141 / 156` on TASVideos NESAccuracyTests, `95.9%` of 147 judged), and **all 147 of 147 AccuracyCoin tests pass**; [each outcome is recorded](tests/expected) and may only improve, and [how other emulators score on the same tests](docs/comparison.md) is set beside it. All 8 *Super Mario Bros.* TASVideos publications under 60,000 frames replay with zero leads across Mesen 2.1.1, Nestopia 2.0.0 and FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)); TASVideos #1715 (`17,868` frames) matches Mesen 2.1.1 bit-for-bit across all 36,593,664 RAM bytes and takes `17,826` frames (`0:04:56.611`) from Start to the axe by [the project's clock](docs/timing.md). The program writes pictures, sound, movies, savestates and exact run times, can be [watched and played in a browser](tools/play), and can search input sequences exhaustively a few frames deep or heuristically further. Six cartridge boards are written.
+**Status.** Early, and moving. Every chip is written and stepped one CPU cycle and one PPU dot at a time. The CPU matches 2.56 million recorded hardware traces, every opcode included. Of the hardware test ROMs with a verdict on supported boards, 190 of 193 pass (`144 / 156` on TASVideos NESAccuracyTests, `98.0%` of 147 judged), and **all 147 of 147 AccuracyCoin tests pass**; [each outcome is recorded](tests/expected) and may only improve, and [how other emulators score on the same tests](docs/comparison.md) is set beside it. All 8 *Super Mario Bros.* TASVideos publications under 60,000 frames replay with zero leads across Mesen 2.1.1, Nestopia 2.0.0 and FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)); TASVideos #1715 (`17,868` frames) matches Mesen 2.1.1 bit-for-bit across all 36,593,664 RAM bytes and takes `17,826` frames (`0:04:56.611`) from Start to the axe by [the project's clock](docs/timing.md). The program writes pictures, sound, movies, savestates and exact run times, can be [watched and played in a browser](tools/play), and can search input sequences exhaustively a few frames deep or heuristically further. Six cartridge boards are written.
 
-**Proved.** Every function of all seven machine crates (`527` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`19` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `12,964` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
+**Proved.** Every function of all eight machine crates (`560` functions, `0 #[partial]`) returns and does not panic, for every state, cartridge and input: one step of the console is total, and a frame always ends. The sound unit (`65` methods + unconditional codec + 55/101-field observability), cartridge boards (`6` boards + codec + NROM immutability), CPU arithmetic/decode/savestate codec, console clock/DMA/ports/memory map (`42` theorems), and exact search deduplication (`SeenTable`) are specified and proved in `28,361` lines of AnTT with zero axioms and zero `unsafe`; the CPU's cycle-by-cycle model, the PPU and end-to-end `Nes::cycle` are next. [Claims](docs/properties.md) has the full list, and work is tracked in [the issues](https://github.com/mikolalysenko/ratnes/issues).
 
 ## Progress & Data at a Glance
 
@@ -30,25 +30,26 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 | **AccuracyCoin** | **147 / 147** (`100%`) | All 147 hardware sub-tests pass ([accuracycoin.txt](tests/expected/accuracycoin.txt)) |
 | **SingleStepTests `nes6502`** | **2,560,000 / 2,560,000** (`100%`) | Every bus cycle of all 256 opcodes ([test_cpu.py](tests/test_cpu.py)) |
 | **`nestest` golden log** | **8,991 / 8,991** (`100%`) | Official + unofficial opcodes, flags & exact cycle counts |
-| **TASVideos NESAccuracyTests** | **141 / 156** (`95.9%` of 147 judged) | Ahead of FCEUX (`84`), QuickNES (`108`), Nintendulator (`133`), MyNes (`137`); [docs/comparison.md](docs/comparison.md) |
-| **Hardware verdict test ROMs** | **178 / 193** judged (`110` blargg · `63` onscreen · `5` picture) | `12` additional ROMs need unsupported mappers ([tests/expected](tests/expected)) |
+| **TASVideos NESAccuracyTests** | **144 / 156** (`98.0%` of 147 judged) | Ahead of FCEUX (`84`), QuickNES (`108`), Nintendulator (`133`), MyNes (`137`); [docs/comparison.md](docs/comparison.md) |
+| **Hardware verdict test ROMs** | **190 / 193** judged (`114` blargg · `71` onscreen · `5` picture) | `12` additional ROMs need unsupported mappers, `1` unreadable ([tests/expected](tests/expected)) |
 | **SMB TASVideos sweep** | **8 / 8** runs `< 60k` frames, **0 leads** | Exact agreement with Mesen 2.1.1, Nestopia 2.0.0 & FCEUmm ([docs/compare-sweep.md](docs/compare-sweep.md)) |
 | **Commercial ROM sweep** | **120 / 120** booted, **0 errors** | First batch of 1,583 ROMs across mappers 0, 1, 2, 3, 4, 7; 0 refused or stuck |
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `166` commits (`61,500` total lines: `19,996` Rattle `.rt`, `12,964` AnTT specs & proofs, `22,418` Python tests & comparison harness, `6,122` docs):
+Built across `188` commits (`88,784` total lines: `22,902` Rattle `.rt`, `28,361` AnTT specs & proofs, `28,028` Python tests & comparison harness, `9,493` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `crates/apu` | 1,906 | 1,496 | 674 | 91 (`0`) | **100%** (65 methods + unconditional codec + 55/101 `ObsEq`) |
-| `crates/cart` | 1,671 | 1,397 | 1,355 | 69 (`0`) | **100%** (6 boards + codec + NROM immutability) |
-| `crates/cpu` | 2,235 | 2,159 | 1,152 | 85 (`0`) | Official ops/flags + 256-entry decode + **exact codec**; cycles in progress |
-| `crates/nes` | 1,918 | 951 | 623 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map (`19` theorems); `cycle` awaits CPU/PPU |
-| `crates/search` | 678 | 0 | 2,587 | 30 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
+| `crates/cart` | 1,813 | 1,468 | 1,397 | 74 (`0`) | **100%** (6 boards + codec + NROM immutability) |
+| `crates/cpu` | 3,421 | 3,050 | 7,632 | 85 (`0`) | Official ops/flags + 256-entry decode + **exact codec**; cycles in progress |
+| `crates/exact` | 579 | 566 | 970 | 27 (`0`) | Verified BFS search & certificate checker ([semantics-search.md](docs/semantics-search.md)) |
+| `crates/nes` | 1,939 | 1,390 | 1,702 | 74 (`0`) | Clock, DMA (`513/514`), ports & memory map (`42` theorems); `cycle` awaits CPU/PPU |
+| `crates/search` | 722 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,445 | 0 | 403 | 96 (`0`) | Total parsers (`.rnm`, FM2), SHA-256/MD5, reduced rational clock |
-| `crates/ppu` | 2,288 | 31 | 134 | 82 (`0`) | Total + VBlank distance measure (`run_frame` termination); functional spec next |
-| **Total (`crates/`)** | **13,141** | **6,034** | **6,928** | **527 (`0`)** | `+ 5,078` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
+| `crates/ppu` | 2,363 | 1,731 | 3,293 | 82 (`0`) | Total + VBlank distance measure (`run_frame` termination); functional spec in progress |
+| **Total (`crates/`)** | **15,188** | **9,701** | **18,658** | **560 (`0`)** | `+ 5,937` host `src/*.rt`, `1,777` `tools/*.rt`, `2` tool proof lines |
 
 ## Live Gameplay & Proof Debug Overlays
 
@@ -78,7 +79,7 @@ A selection of proved, search-established, and target statements over `ratnes`'s
 
 | Statement | Formal claim (abbreviated) | Status |
 | --- | --- | --- |
-| **Machine totality** | `∀ s, ∀ u*, run(s, u*) ↓` (`cycle` never panics; `run_frame` always terminates) | **Proved** (7/7 crates, 527 fns) |
+| **Machine totality** | `∀ s, ∀ u*, run(s, u*) ↓` (`cycle` never panics; `run_frame` always terminates) | **Proved** (8/8 crates, 560 fns) |
 | **NROM immutability** | `∀ ops, ∀ a ≥ $8000, prg_read(run(c, ops), a) ≡ prg_read(c, a)` (SMB cannot rewrite its code) | **Proved** ([Theorems.antt](crates/cart/proofs/Theorems.antt)) |
 | **APU non-interference** | `ObsEq(a, b) ⇒ irq/dmc/$4015` identical forever (**55 of 101** sound fields invisible to CPU) | **Proved** on APU ([Observability.antt](crates/apu/proofs/Observability.antt)); console lift open |
 | **Controller & DMA isolation** | Buttons enter only via `$4016/$4017`; OAM DMA takes strictly `513/514` cycles; counters never steer | **Proved** ([Theorems.antt](crates/nes/proofs/Theorems.antt)) |
