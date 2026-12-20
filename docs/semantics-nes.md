@@ -221,7 +221,7 @@ composition, it is stated explicitly as a hypothesis below.
      - **PAL (`PalMinCyclesPerFrame`)**: **33,247** cycles (for every `1 ≤ w ≤ 5`, `33,246` run
        strictly fewer than `frame_dots Pal - dots_in_cycle Pal w` dots).
      - **Dendy (`DendyMinCyclesPerFrame`)**: **35,464** cycles (`35,463` run `106,389` dots,
-       reaching `(241, 1)` without yet ticking it).
+       reaching `(291, 1)` without yet ticking it).
 
 5. **Power-on parameters other than `ram`.**
    - `ane_magic` and `lxa_magic` are copied only to `cpu.ane_const` / `cpu.lxa_const`.
@@ -421,3 +421,34 @@ an unofficial instruction that finishes before the boundary, Reset
 and a program using both controllers and both DMA engines. It
 compares the entire returned console and the audio and video buffers
 with `run_frame` on both acceptance and rejection.
+
+## PAL and Dendy timing & DMA notes (`region2`)
+
+- **Dendy vertical blank start line (`291`, issue #27):** Updated `ppu_no_vblank_before_dots`
+  in [`crates/nes/specs/Facts.antt`](../crates/nes/specs/Facts.antt) to split on
+  `region_timing p.region` (`241` for PAL, `291` for Dendy) instead of assuming `241` for both.
+  Pinned at the console level by [`tests/test_region_timing.py`](../tests/test_region_timing.py)
+  (first-vblank and first-NMI CPU cycles after power-on, and CPU cycles from VBL rising to
+  pre-render clearing: 20 lines / ~2,273 cycles NTSC, 70 lines / ~7,459 cycles PAL, 20 lines /
+  ~2,273 cycles Dendy).
+- **Sub-cycle instants for PAL and Dendy (`UNPINNED`, #28 undecided list):**
+  [`crates/nes/src/clock.rt`](../crates/nes/src/clock.rt) assumes PAL `(cpu_div=16, ppu_div=5,
+  read_at=7, write_at=9, lines_at=15)` and Dendy `(cpu_div=15, ppu_div=5, read_at=6,
+  write_at=8, lines_at=14)` following the NTSC/Mesen sub-cycle layout. Neither is pinned by
+  hardware tests.
+- **PAL 2A07 DMC DMA register conflicts (`UNPINNED`, #28 item 5 & undecided list):**
+  [DMA#Register_conflicts](https://www.nesdev.org/wiki/DMA#Register_conflicts) documents that
+  the 2A07 fixes the 2A03's repeated reads of `$4016`/`$4017`, `$2007`, `$2002`, and `$4015`
+  during DMC DMA and does not clock the other joypad on low 5-bit address matches, while the
+  exact dummy-read mechanism is not understood. `crates/nes` currently keeps the 2A03
+  `HaltRepeat` and `read_dma_bus` behaviour in all regions (`UNPINNED`) because
+  `crates/exact/proofs/{BusPort,CpuPort,DmaPort,Wiring}.antt` currently prove region-independent
+  2A03 bus-port behaviour (`op Owner.HaltRepeat a _ _ = read a`, `op (Owner.DmcRead x) a _ _ =
+  dma x a`, 3-argument `is_ppu_status_read_spec`) for all `n : Nes`. Suppressing PAL DMC DMA
+  conflicts requires updating those four proof files in `crates/exact/proofs/` alongside
+  `crates/nes`.
+- **Dendy clone `swapped_duty` on `PowerOn`:** `Apu::swapped_duty` and
+  `Apu::power_on_with_swapped_duty` are implemented and proved in `crates/apu` (see
+  [semantics-apu.md](semantics-apu.md)); exposing a `swapped_duty` field on `nes::PowerOn`
+  also requires updating the struct literals in `src/run.rt:502` and
+  `tools/statecheck/src/main.rt:156`.
