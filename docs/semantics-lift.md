@@ -134,36 +134,21 @@ arbitrary byte `< 256` (the oracle).
 2. If `frames_after_start (not wait_for_start) evs < T`, then `OfficialAt prg st`
    (no agreeing memory fetches an unofficial opcode before `T` frames elapse).
 
-## 3. Theorem R1 statement (`R1Statement`, `NesProjectsToL`, `ConsoleGameBound`)
+## 3. Projection to the frame where the game ends
 
-> **Status:** All console-level conclusions remain **conditional on discharging
-> Theorem R1**, which is NTSC-only and owned separately (`crates/lift/specs/Machine.antt`
-> still carries the legacy statement-only `OfficialAt` section pending the R1
-> owner's merge; see #31).
+The published bracket uses [the frame-end proof](semantics-r1.md)
+and [`R1Console`](../crates/lift/proofs/R1Console.antt).
+The proof checks the RAM observation at the closing frame even if the
+CPU is part way through an instruction. It tracks the actual event
+count across counter wraparound. See [the bracket contract](semantics-r1.md#what-the-bracket-means)
+for the restrictions on the console, launch, goal and clock.
 
-Stated in [`crates/lift/specs/Machine.antt`](../crates/lift/specs/Machine.antt)
-against `CycleHooks` and `cycle_spec` from `crates/nes/specs/MemoryMap.antt`,
-`ports_power_on` from `crates/nes/specs/Ports.antt`, `Board.Nrom` from
-`crates/cart/types`, and `encode_cpu` from `crates/cpu/specs/StateCodec.antt`.
-
-`R1Statement h` states that for every NROM PRG image `prg`, every power-on
-console state `nes0` satisfying `IsNromPowerOn prg nes0`, every `out0 : Output`, and
-every reset-free cycle input sequence `inputs` (`AllNoReset inputs`), whenever
-`nes_end = (run_nes_end h nes0 out0 inputs).0` is at an instruction boundary
-(`cpu_at_fetch nes_end.cpu ≡ true`), either:
-
-- there is a run `LRun prg (l_power_on prg) evs lst` with `lst.ram ≡ nes_end.ram`,
-  `lst.regs ≡ regs_of_cpu nes_end.cpu`, `count_ticks evs ≡ nes_end.counters.vblanks`,
-  and `frames_after_start false evs ≤ nes_frames_after_start h false nes0 out0 inputs`; or
-- some valid run of **L** with no more frames reaches a state failing `OfficialAt`.
-
-`r1_and_lbound_implies_console_bound` in
-[`crates/lift/proofs/MachineProofs.antt`](../crates/lift/proofs/MachineProofs.antt)
-proves that `R1Statement h` and `GameBound prg goal T wait_for_start` together
-imply `ConsoleGameBound h prg goal T wait_for_start`.
-
-The prerequisites needed from `crates/cpu`, `crates/ppu`, and `crates/nes` to
-discharge `R1Statement h` are listed in full in `crates/lift/specs/Machine.antt`.
+The older [`FetchOnly` specification](../crates/lift/specs/FetchOnly.antt)
+and [conditional lemma](../crates/lift/proofs/FetchOnly.antt) are kept
+separately. Under the hypothesis `R1Statement h`, the lemma derives
+`ConsoleGameBound` from `GameBound` for observations at CPU fetch
+boundaries. A frame can end between those boundaries. The frame-end
+proof has no dependency on that hypothesis or lemma.
 
 ## 4. The proved interpreter of **L** ([`crates/lift/src/`](../crates/lift/src/), [`crates/lift/specs/Interp.antt`](../crates/lift/specs/Interp.antt))
 
