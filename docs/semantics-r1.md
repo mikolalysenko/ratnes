@@ -2213,3 +2213,29 @@ the speed cap alone suffices, `distant` needs no comparison between
 profiles. A producer must check the displacement, clock, coverage
 and goal conditions on its transitions. The estimates do not
 specify any particular game's physics.
+
+### When the binary price choice matters
+
+[`R1Ramp`](../crates/lift/proofs/R1Ramp.antt) uses
+`f(t,b) = min(cap, max(0, top − t − b))`, where `b` is zero or one.
+Zero selects the higher fee. Consider an edge with the index advancing
+by `k` and a budget of `k` fee units. Define the active interval by
+`t < top ≤ t + cap`.
+
+The inequality `f(t,b) ≤ k + f(t+k,d)` fails exactly when both
+indices are active and the choice changes from zero to one. In that
+case the loss is exactly one unit. This includes the boundary at a
+saturated high fee. The characterization concerns the specified fee
+budget. A larger actual budget might cover a lost unit.
+
+`from-cut` uses `R1Passage.advance` on edges between active indices.
+The producer proves that a high source has the required mark and
+that any marked active destination receives the high fee. `entry`
+handles the first mark. `scale` converts the fee bound to
+`R1Correction.Pass` when the base edge supplies the corresponding
+slack in physical units. `price` gives the resulting total inequality.
+
+For other regions, `move` handles simultaneous changes in the raw
+affine expression and the cap. A lower cap can be justified by the
+raw expression when the old cap is too loose. A discontinuous cutoff
+needs a separate payment on the crossing edge, as in `drop`.
