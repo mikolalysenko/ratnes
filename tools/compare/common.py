@@ -39,6 +39,9 @@ SUPPORTED_MAPPERS = frozenset({
     # Registers around an MMC3 (crates/cart/src/board/mmc3x.rt).
     37, 44, 45, 47, 49, 52, 74, 114, 115, 119, 123, 182, 187, 189, 191, 192, 194, 196, 197, 205,
     245, 248, 250, 254, 262,
+    # Whole games at a time (crates/cart/src/board/multi.rt).
+    15, 41, 46, 57, 58, 59, 61, 62, 143, 177, 178, 188, 200, 201, 202, 203, 212, 213, 221, 225,
+    226, 227, 228, 229, 231, 242, 255, 290,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).
