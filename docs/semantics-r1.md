@@ -2644,3 +2644,22 @@ require a relation between the first observed marker and Start.
 The theorem is conditional on those local rules and an initial
 invariant. A proof for one reader says nothing about a different
 definition of a visit without an additional argument.
+
+### Prices at a paid certificate member
+
+`R1Residue.stage` sharpens a continuation bound at an actual
+`R1Stage.Member`. A separate finite table condition covers every
+member compatible with the started clock above a chosen cutoff.
+Its RAM slice has to name an exact byte. The member price must be on
+the grid selected by that byte plus an offset, or one unit higher
+when an explicit exception predicate allows it.
+
+For a known lower price `k`, find the first point `x` on the first
+grid at or above `k`. The second residue can undercut `x` only at `k`
+itself. Any higher price on that residue has a predecessor on the
+first grid at or above `k`. A request must account for the exceptional
+case and both sides of a wrap. The theorem uses natural equalities,
+so even a representative greater than the member price is allowed.
+It gives a full `Stage` with the new lower bound and the same safety
+guarantee below it. Ordinary certificate acceptance alone supplies
+neither this table condition nor membership at a chosen event.
