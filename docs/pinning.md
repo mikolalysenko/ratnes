@@ -54,6 +54,8 @@ hardware behaviour; they are listed separately below each hardware result.
 | PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[8]` | `176` | `https://www.nesdev.org/wiki/APU_DMC` | `175`: pass | `177`: pass | **not pinned** |
 | PAL | `crates/apu/src/dmc.rt` | `DMC_RATE_PAL[15]` | `50` | `https://www.nesdev.org/wiki/APU_DMC` | `49`: pass HW (1 synth) | `51`: pass HW (1 synth) | **not pinned** |
 | 6 | `crates/ppu/src/lib.rt` | `PPUDATA_READ_DELAY_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_rendering` | `5`: pass HW/pics (1 synth); `4`: fail (2 AC; 1 synth) | `7`: fail (2 AC; 1 synth; proof-blocked in checked build) | **pinned to range** (`5..=6`) |
+| 6 | `crates/ppu/src/lib.rt` | `PPUDATA_WRITE_DELAY_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts` | not mutated on HW | not mutated on HW | **not pinned on HW** (`UNPINNED`; synth `test_ppudata_write_conflict.py`) |
+| 6 | `crates/nes/src/lib.rt`, `crates/ppu/src/registers.rt` | PPUCTRL bit-0 dot-257 early-write window `(read_at, write_at]` | 2 master clocks (NTSC aligns 2, 3) | `https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition` | not mutated on HW | not mutated on HW | **believed / UNPINNED** (synth `test_ppuctrl_257.py` locks `[(2, 8), (3, 8)]`) |
 | 6 | `crates/nes/src/lib.rt` | `ane_magic` | `0xEE` | `https://www.nesdev.org/wiki/CPU_unofficial_opcodes` | `0xED`: pass | `0xEF`: pass | **not pinned** |
 | 6 | `crates/cart/src/board/axrom.rt` | `Axrom::new` submapper 0 `bus_conflicts` | `false` (`== 2`) | `https://www.nesdev.org/wiki/AxROM` | flipped (`!= 1`): pass HW (1 synth) | — | **not pinned** |
 | 6 | `crates/cart/src/board/cnrom.rt` | `Cnrom::new` submapper 0 `bus_conflicts` | `true` (`!= 1`) | `https://www.nesdev.org/wiki/CNROM` | flipped (`== 2`): pass HW (1 synth) | — | **not pinned** |
@@ -591,3 +593,21 @@ the `.rt` rows above or lift reserve parameters: `crates/lift/proofs/R1Timing.an
   `test_pal_5step_wrap_at_41566` (vs `https://www.nesdev.org/wiki/APU_Frame_Counter`).
 - `tests/test_pin_ppu.py`: `ScrollCopyPinTests::test_inc_y_prerender_at_dot_256`
   (vs `https://www.nesdev.org/wiki/PPU_scrolling#At_dot_256_of_each_scanline`).
+
+## PPUCTRL dot-257 bit-0 race & PPUDATA write conflict (`ppurace`)
+
+1. **PPUCTRL (`$2000`) bit-0 race condition at dot 257 (`BELIEVED` / `UNPINNED`):**
+   - **Code:** `crates/nes/src/lib.rt` (`Nes::write` captures pre-write `nes.bus` before updating `self.bus = data` and computes `early_dot = ppu_wait > read_at + ppu_div && ppu_wait <= write_at + ppu_div`), `crates/ppu/src/registers.rt` (`write_with_bus` copies `prev_bus & 1` into `v` bit 10 when `early_dot && ppu.dot == 258 && in_render_line && ppu.rendering_enabled()`).
+   - **Hardware sources:**
+     - `https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition`
+     - `https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline`
+   - **Status:** **Believed, not pinned by hardware capture.** The early-write open-bus window `(read_at, write_at]` (2 master clocks: 0.5 NTSC dot, 0.4 PAL/Dendy dot) reuses the existing sub-cycle clock instants in `crates/nes/src/clock.rt` with no new hidden constant. On NTSC (`read_at = 5`, `write_at = 7`, `ppu_div = 4`), steady-state alignments 2 (dot at 6) and 3 (dot at 7) fall inside `(read_at, write_at]`, whereas alignments 0 (dot at 4) and 1 (dot at 5) do not. `tests/test_ppuctrl_257.py` locks the resulting believed cells `[(2, 8), (3, 8)]` for `$2000` (and `[]` for `$2100`) and verifies that indexed stores (`STA $1FF0,X`, `STA $2100,X`, `STA ($00),Y`) drive bit 0 from the pre-write `nes.bus` byte left by the dummy read rather than the address high byte.
+   - **What would pin it:** capturing `tests/test_ppuctrl_257.py`'s `$2000`/`$2100` and indexed-store ROMs on real NTSC (2C02G) and PAL/Dendy hardware across all power-on CPU-PPU alignments to determine which alignment phases actually glitch and the exact width of the early-write open-bus window.
+
+2. **`PPUDATA_WRITE_DELAY_DOTS = 6` (`UNPINNED`):**
+   - **Code:** `crates/ppu/src/lib.rt` (`PPUDATA_WRITE_DELAY_DOTS = 6`, encoded as `ppudata_read_pending` states `7..=12`, completing at `PPUDATA_WRITE_FINISH = 7` without asserting RD so it collides with dot 257's horizontal copy and pre-render dots `280..=304`'s vertical copy just like `$2007` reads).
+   - **Hardware sources:**
+     - `https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts`
+     - `https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes`
+   - **Status:** **Not pinned on hardware (`UNPINNED`).** Assumed equal to `PPUDATA_READ_DELAY_DOTS` (`6` dots, itself pinned to range `5..=6` by AccuracyCoin `ALE + Read` and `$2007 Stress Test`) because both share the 2C02's `$2007` access state machine. `tests/test_ppudata_write_conflict.py` synthetically verifies that a mid-rendering `$2007` write colliding with dot 257 corrupts `t`'s horizontal bits via bitwise AND and leaves no RD latch conflict.
+   - **What would pin it:** a hardware test ROM on real 2C02G (and 2C07/UA6538) sweeping a mid-rendering `$2007` write dot-by-dot across scanline dot 257 (and pre-render dots `280..=304`), checking which exact write-to-dot offset corrupts `t`'s horizontal/vertical bits on the next scanline across alignments.
