@@ -34,15 +34,19 @@ REGION_MAP = {
 
 
 # Named starting states for `--mesen-start`. A start is (PPU dot, CPU cycle
-# count) written into Mesen with emu.setState once, as the first instruction at
-# the reset vector executes. Mesen 2.1.1's own start there is dot 25 of scanline
-# 0 with cycle count 7. Dot 19 with count 8 reproduced ratnes's default power-on
+# count) and optionally (DMC bits left, DMC timer), written into Mesen with
+# emu.setState once, as the first instruction at the reset vector executes.
+# Mesen 2.1.1's own start there is dot 25 of scanline 0 with cycle count 7, 8 bits
+# and timer 419. Dot 19 with count 8 reproduced ratnes's default power-on
 # (alignment 0) instruction for instruction over Super Mario Bros.'s first six
 # frames and its World 3-1 frames (docs/compare-leads.md, "Controls and
-# reproducibility"). It is a measured correspondence between two emulators'
-# numbering, not a hardware state: another emulator is not hardware.
+# reproducibility"). The DMC timer is ratnes's power-on value (1023,
+# crates/apu/src/dmc.rt) less the seven cycles of the reset sequence. It is a
+# measured correspondence between two emulators' numbering, not a hardware
+# state: another emulator is not hardware. A reset inside a movie still gives
+# each emulator its own DMC phase.
 MESEN_START_PRESETS = {
-    "ratnes": (19, 8),
+    "ratnes": (19, 8, 8, 1016),
 }
 
 
@@ -71,8 +75,10 @@ def reset_lead_for(pad: common.PadFile) -> int:
 RESET_WIRINGS = {"front-loader": "false", "ignored": "true"}
 
 
-def parse_mesen_start(spec: Optional[str]) -> Optional[Tuple[int, int]]:
-    """Parse `DOT/CYCLES` or a preset name; None or "" means Mesen's own start."""
+def parse_mesen_start(spec: Optional[str]) -> Optional[Tuple[int, ...]]:
+    """Parse `DOT/CYCLES`, `DOT/CYCLES/BITS/TIMER` or a preset name; None or "" means Mesen's
+    own start. BITS and TIMER set the DMC output unit's phase: the bits left in its byte and
+    the CPU cycles left in the bit."""
     if spec is None:
         return None
     text = str(spec).strip()
@@ -81,17 +87,20 @@ def parse_mesen_start(spec: Optional[str]) -> Optional[Tuple[int, int]]:
     if text in MESEN_START_PRESETS:
         return MESEN_START_PRESETS[text]
     parts = text.split("/")
-    if len(parts) != 2 or not all(p.strip().isdigit() for p in parts):
-        raise ValueError(f"Mesen start must be DOT/CYCLES or one of {sorted(MESEN_START_PRESETS)}, got {spec!r}")
-    dot, cycles = int(parts[0]), int(parts[1])
-    if dot > 340:
-        raise ValueError(f"Mesen start dot must be 0..340, got {dot}")
-    return dot, cycles
+    if len(parts) not in (2, 4) or not all(p.strip().isdigit() for p in parts):
+        raise ValueError("Mesen start must be DOT/CYCLES, DOT/CYCLES/BITS/TIMER or one of "
+                         f"{sorted(MESEN_START_PRESETS)}, got {spec!r}")
+    values = tuple(int(p) for p in parts)
+    if values[0] > 340:
+        raise ValueError(f"Mesen start dot must be 0..340, got {values[0]}")
+    if len(values) == 4 and not 1 <= values[2] <= 8:
+        raise ValueError(f"Mesen start needs 1 to 8 DMC bits, got {values[2]}")
+    return values
 
 
-def mesen_start_env(start: Optional[Tuple[int, int]]) -> str:
+def mesen_start_env(start: Optional[Tuple[int, ...]]) -> str:
     """The RATNES_MESEN_START value the Lua scripts read ("" = no intervention)."""
-    return "" if start is None else f"{start[0]}/{start[1]}"
+    return "" if start is None else "/".join(str(v) for v in start)
 
 
 def _mesen_ram_state(ram_spec: str) -> str:

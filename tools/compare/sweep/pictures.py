@@ -53,8 +53,11 @@ def mismatch(ours, theirs):
 
 
 def run_ratnes(games, ratnes, famicom):
-    scratch = os.path.join(ROOT, ".compare_batch_tmp")
-    os.makedirs(scratch, exist_ok=True)
+    # The folder is git-ignored, and each run has its own inside it, so that two can overlap.
+    shared = os.path.join(ROOT, ".compare_batch_tmp")
+    os.makedirs(shared, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="pictures-", dir=shared)
+    os.chmod(scratch, 0o755)
     manifest = os.path.join(scratch, "jobs.json")
     with open(manifest, "w", encoding="utf-8") as out:
         json.dump([{"id": g["id"], "rom": g["builder_rom"], "frames": ratnes_frames(), "start": START,
@@ -63,7 +66,8 @@ def run_ratnes(games, ratnes, famicom):
     try:
         done = subprocess.run(
             [os.path.join(ROOT, "tools", "builder.sh"), "run", "python3",
-             "/ratnes/tools/compare/sweep/builder_pictures.py", "/ratnes/.compare_batch_tmp/jobs.json", ratnes],
+             "/ratnes/tools/compare/sweep/builder_pictures.py",
+             "/ratnes/.compare_batch_tmp/%s/jobs.json" % os.path.basename(scratch), ratnes],
             stdout=subprocess.PIPE, env=dict(os.environ, RATNES_TIMEOUT="3000"), check=True)
     finally:
         os.remove(manifest)
@@ -72,7 +76,7 @@ def run_ratnes(games, ratnes, famicom):
         return {entry.name: tar.extractfile(entry).read() for entry in tar}
 
 
-def run_mesen(game, mesen):
+def run_mesen(game, mesen, start="ratnes"):
     """Mesen's pictures at SAMPLES, each a list of 24-bit colours."""
     data, _, _ = common.load_rom_spec(game["local_rom"])
     settings = mesen_trace.build_mesen_settings(common.rom_header_region(data), "fill:00", "front-loader")
@@ -83,7 +87,7 @@ def run_mesen(game, mesen):
         env = dict(
             os.environ, RATNES_PIC_OUT=out, RATNES_PIC_FRAMES=",".join(map(str, SAMPLES)),
             RATNES_PIC_START=",".join("%d-%d" % span for span in START),
-            RATNES_MESEN_START=mesen_trace.mesen_start_env(mesen_trace.parse_mesen_start("ratnes")))
+            RATNES_MESEN_START=mesen_trace.mesen_start_env(mesen_trace.parse_mesen_start(start)))
         command = [binary, "--testrunner", "--timeout=120"]
         command += ["--%s=%s" % item for item in settings.items()]
         done = subprocess.run(command + [os.path.join(COMPARE, "mesen", "pictures.lua"), rom],
@@ -99,7 +103,7 @@ def run_mesen(game, mesen):
             for n in range(len(SAMPLES))]
 
 
-def compare(game, replies, mesen, keep):
+def compare(game, replies, mesen, keep, start="ratnes"):
     entry = {"id": game["id"], "mapper": game["mapper"]}
     if game["id"] + ".pic" not in replies:
         entry["ratnes_error"] = replies.get(game["id"] + ".err", b"no reply").decode()
@@ -107,7 +111,7 @@ def compare(game, replies, mesen, keep):
     raw = memoryview(zlib.decompress(replies[game["id"] + ".pic"])).cast("H")
     at = {frame: n for n, frame in enumerate(ratnes_frames())}
     try:
-        theirs = run_mesen(game, mesen)
+        theirs = run_mesen(game, mesen, start)
     except (RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         entry["mesen_error"] = str(error)
         return entry
@@ -150,6 +154,7 @@ def main():
     parser.add_argument("--index", default=common.env_path("RATNES_GAMES_INDEX", common.DEFAULT_GAMES_INDEX))
     parser.add_argument("--zips", default=common.env_path("RATNES_GAMES_ZIPS", common.DEFAULT_GAMES_ZIPS))
     parser.add_argument("--mesen", default=common.env_path("RATNES_REF_MESEN", common.DEFAULT_REF_MESEN))
+    parser.add_argument("--mesen-start", default="ratnes", help="as in mesen_trace.py")
     parser.add_argument("--ratnes-bin", default="/work/build/ratnes-fast")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -163,7 +168,7 @@ def main():
     replies = run_ratnes(games, args.ratnes_bin, args.famicom)
     keep = args.out if args.keep else None
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
-        futures = [pool.submit(compare, game, replies, args.mesen, keep) for game in games]
+        futures = [pool.submit(compare, game, replies, args.mesen, keep, args.mesen_start) for game in games]
         for future in futures:
             entry = future.result()
             with open(os.path.join(args.out, entry["id"] + ".json"), "w", encoding="utf-8") as out:

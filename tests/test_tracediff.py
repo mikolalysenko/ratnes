@@ -496,7 +496,7 @@ class RunnerHelperTests(unittest.TestCase):
             self.assertNotEqual(os.path.dirname(captured["cmd"][0]), install)
             self.assertEqual(captured["home_files"], ["Mesen", "settings.json"])
             self.assertFalse(os.path.exists(os.path.dirname(captured["cmd"][0])))
-            self.assertEqual(captured["start"], "19/8")
+            self.assertEqual(captured["start"], "19/8/8/1016")
             # Without a pad the lead is mesen_trace.DEFAULT_RESET_LEAD.
             self.assertEqual(captured["reset_lead"], "2")
 
