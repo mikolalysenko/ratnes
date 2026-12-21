@@ -160,6 +160,10 @@ hardware behaviour; they are listed separately below each hardware result.
 
 ## Constants to check against Super Mario Bros.
 
+*(All items below, plus every other NTSC NROM `UNPINNED` site and not-pinned/one-way
+constant, have now been measured and classified in
+[Super Mario Bros. sensitivity sweep (smbpin)](#super-mario-bros-sensitivity-sweep-smbpin).)*
+
 Because the published Super Mario Bros. replay is not part of the hosted job, these constants
 that came out **not pinned** or **pinned one way** are listed with the passing mutation
 direction(s) to check whether SMB still reaches the ending:
@@ -611,3 +615,145 @@ the `.rt` rows above or lift reserve parameters: `crates/lift/proofs/R1Timing.an
      - `https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes`
    - **Status:** **Not pinned on hardware (`UNPINNED`).** Assumed equal to `PPUDATA_READ_DELAY_DOTS` (`6` dots, itself pinned to range `5..=6` by AccuracyCoin `ALE + Read` and `$2007 Stress Test`) because both share the 2C02's `$2007` access state machine. `tests/test_ppudata_write_conflict.py` synthetically verifies that a mid-rendering `$2007` write colliding with dot 257 corrupts `t`'s horizontal bits via bitwise AND and leaves no RD latch conflict.
    - **What would pin it:** a hardware test ROM on real 2C02G (and 2C07/UA6538) sweeping a mid-rendering `$2007` write dot-by-dot across scanline dot 257 (and pre-render dots `280..=304`), checking which exact write-to-dot offset corrupts `t`'s horizontal/vertical bits on the next scanline across alignments.
+
+## Super Mario Bros. sensitivity sweep (smbpin)
+
+Every constant listed in [Constants to check against Super Mario Bros.](#constants-to-check-against-super-mario-bros)
+plus every remaining `UNPINNED` site and not-pinned/one-way constant on the **NTSC NROM** path
+(CPU, PPU, APU, DMA, console clock) was mutated in a scratch copy using `tools/pin/unpinned.py`'s
+copy/edit/SHA-256 machinery, built with `make fast`, and replayed across all **18,400 frames** of
+Super Mario Bros. (World) TASVideos publication `1715` (`smb-warps-happylee.fm2`, matching
+`tests/games_smb.py` and `tests/games_timing.py`).
+
+Every run compared:
+- all 2,048 bytes of internal RAM on **every frame** (`1..18400`, full-run baseline RAM SHA-256
+  `2d4a3ea7087535e7`);
+- exact per-frame CPU cycle counts (baseline final `547,958,889`);
+- all nine splits from `tests/games_timing.py` (`1-1` at `40`, `1-2` at `1942`, `4-1` at `3812`,
+  `4-2` at `6040`, `8-1` at `7769`, `8-2` at `10811`, `8-3` at `12954`, `8-4` at `15055`,
+  victory `end` at `17865`, `start..end = 17,826` frames, `master = 6,384,673,224`,
+  `0:04:57.275`), plus the game's final state at victory;
+- 49 checkpoint video frame SHA-256 hashes (including frames `17865`, `17867`, `18400`, all level
+  splits, and every 500th frame).
+
+Accounting for all **82 `UNPINNED` marks** in `crates/`:
+- **22** NTSC NROM `.rt` marks: all measured and classified below (plus 6 additional NTSC NROM
+  not-pinned/one-way constants from earlier rounds and `PowerOn::alignment` 0–3, totaling **74**
+  full-run replays across Batches A1, A2, B1, B2, C2, D1, D2, E, plus 2 shifted-input controls).
+- **27** non-NROM board marks (`crates/cart/src/board/*`): skipped (SMB is NROM, mapper 0).
+- **17** PAL/Dendy `.rt` marks (`clock.rt:36`, `nes/lib.rt:575,704,838`, `noise.rt:17`,
+  `frame.rt:225,234,244`, `dmc.rt:14`, `ppu/lib.rt:437`, `registers.rt:148,214,242`,
+  `timing.rt:36,61,63,81`): skipped (SMB (World) is NTSC).
+- **16** non-executable `.antt` spec/proof comments (13 mirroring `.rt` sites above, 3 lift proof
+  reserve notes in `crates/lift/proofs/{R1Timing,R1Beam,R1Rates}.antt`): skipped.
+
+### Classification table (NTSC NROM path)
+
+| File / location | Constant / behaviour | Default | Directions tested | SMB 1715 outcome | Classification | Pinning evidence (HW ROMs / NESdev / synthetic) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `crates/nes/src/clock.rt:65` | NTSC `read_at` | `5` | `a=0`: `4`, `6`, `7` (inside HW `[4,7]`); `3`, `8` (outside). Cross-alignment: `a=2` (`5` vs `6`), `a=3` (`5` vs `7`) | `a=0` `4,6,7,8`: **identical** (`vic=17865`, 0 RAM/vid diffs). `a=0` `3` & `a=2,3` `5`: **desync at frame 3** (`vic=None`, the boot vblank-wait read hits `(241,1)`). `a=2` `6` & `a=3` `7`: **sync restored** (`vic=17865`, 0 RAM/vid diffs). Shifted `+1f`: `0` post-boot RAM diffs, `start..end=17,826` | **SMB-sensitive** (boot-to-victory across `a=0..3` and at `read_at <= 3`; **insensitive** at fixed `a=0` inside `[4,7]` and on `start..end` gameplay) | HW (`a=0` `[4,7]`): `ppu_vbl_nmi/02,03,05-08,10`, `vbl_nmi_timing/5-7`, `cpu_interrupts_v2/2`, AC `NMI at VBlank end`. NESdev: `PPU_frame_timing`, `PPU_registers#PPUSTATUS`, `CPU_pinout`. Synth: **`tests/test_pin_clock.py`** (kills `3`, `8`). Sub-dot across `a=0..3`: **open question** below. |
+| `crates/nes/src/clock.rt:65` | NTSC `write_at` | `7` | `a=0`: `4`, `5`, `6` (inside `[4,7]`); `3`, `8` (outside). `a=3` (`read_at=7`): `6` | All **identical** RAM/splits/video (`vic=17865`, 0 RAM/vid diffs; `a=3` has expected +1 cycle at frame 2 only) | **SMB-insensitive** | HW (`a=0` `[4,7]`): `ppu_vbl_nmi/10`, `nmi_sync`, `scanline`, AC. NESdev: `PPU_frame_timing#Even/Odd_Frames`. Synth: **`tests/test_pin_clock.py`** (kills `3`, `8`). |
+| `crates/nes/src/clock.rt:65` | NTSC `lines_at` | `11` | `a=0`: `8`, `9`, `10` (inside `[8,11]`); `7`, `12` (outside). `a=3` (`read_at=7`): `10` | All **identical** RAM/splits/video (`vic=17865`, 0 RAM/vid diffs) | **SMB-insensitive** | HW (`a=0` `[8,11]`): `ppu_vbl_nmi/05-08`, `vbl_nmi_timing/5-7`, `cpu_interrupts_v2/2`, AC. NESdev: `CPU_interrupts`. Synth: **`tests/test_pin_clock.py`** (kills `7`, `12`). |
+| `crates/nes/src/lib.rt:64` | `PowerOn::alignment` *(parameter)* | `0` | `1`, `2`, `3` (with default `read_at=5`) | `a=1`: `vic=17865`, 0 RAM/vid diffs (+1 cyc at frame 2). `a=2,3`: **desync at frame 3** (`vic=None`, the boot vblank-wait read hits `(241,1)`); shifted `+1f` has 0 post-boot RAM diffs and `start..end=17,826` | **SMB-sensitive** (boot phase only; `start..end` invariant) | Real hardware parameter (`docs/nondeterminism.md`, `PPU_frame_timing#CPU-PPU_clock_alignment`, `ppu_vbl_nmi/readme.txt`). Coupled to `read_at` open question below. |
+| `crates/nes/src/lib.rt:65` | `ane_magic` | `0xEE` | `0xED`, `0xEF` | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB executes 0 `ANE` (`$8B`) opcodes (`docs/mario-coverage.md`). Hardware-variable (`docs/nondeterminism.md`). |
+| `crates/cpu/src/lib.rt:511` | RDY ignored on write cycles | `!self.pins().write` | halts writes (`!lines.rdy`) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | NESdev `CPU_interrupts` / `DMA`; synth `tests/test_cpu.py::test_sync_and_rdy_drop`. |
+| `crates/ppu/src/lib.rt:33` | `DEFAULT_LATCH_DECAY_DOTS` | `3_221_590` | `3_221_589`, `3_221_591`, `536_932` (~100 ms), `100` dots, `10_738_636` (~2 s) | All identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB never branches on decayed `$2002` bits 4–0. Analog/temperature-dependent (~600 ms, `PPU_registers`). |
+| `crates/ppu/src/lib.rt:44` | `PPUDATA_READ_DELAY_DOTS` | `6` | `5` (HW range `5..=6`) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB never reads `$2007` during rendering (`ppu.r2007_rendering == 0`). HW `5..=6` (AC `ALE + Read`, `$2007 Stress Test`); synth `test_ppu.py`. |
+| `crates/ppu/src/lib.rt:55` | `PPUDATA_READ_COOLDOWN_DOTS` | `6` | `4`, `5` (HW range `4..=6`) | Both identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB performs no back-to-back `$2007` reads within 6 dots. HW `4..=6` (`double_2007_read.nes`, 3 AC tests). |
+| `crates/ppu/src/lib.rt:67` | `MASK_RENDER_DELAY_DOTS` | `2` | `3` (HW `2..=3`), `4`, `5` (full NESdev 2–5 range) | All identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB only enables rendering mid-frame twice (on blank transitions, never near sprite-0 hit). HW `2..=3` (AC). |
+| `crates/ppu/src/lib.rt:76` | `V_COPY_DELAY_DOTS` | `3` | `4`, `5` (HW `>= 3`) | Both identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB never writes `$2006` during rendering (`ppu.w2006_rendering.total == 0`). HW `>= 3` (AC `Hybrid Addresses`); synth `test_ppu.py`. |
+| `crates/ppu/src/lib.rt:492` | `apply_mask_active` mid-`$2007` flush | enabled | disabled (`if false`) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB never reads `$2007` during rendering. Synth `tests/test_ppu30.py`. |
+| `crates/ppu/src/background.rt:238`, `sprites.rt:482` | Left-column clipping (`$2001` bits 1–2) | pipe entry | disabled (dominance check) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB keeps `$2001` bits 1–2 set whenever rendering (`ppu.mask_or = 0x1E`). |
+| `crates/ppu/src/lib.rt:631` | `copy_horizontal` (visible) | `257` | `258` (HW range `257..=258`) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB writes `$2005`/`$2000` on scanline 31 at dots `91..163`, well before dot 257. Synth `tests/test_pin_ppu.py`. |
+| `crates/ppu/src/lib.rt:780` | `copy_horizontal` (pre-render) | `257` | `258`, `270` (HW `>= 257`) | Both identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB finishes VBlank scroll writes well before dot 257. Synth `tests/test_pin_ppu.py`. |
+| `crates/ppu/src/lib.rt:788` | `copy_vertical` (pre-render) | `280..=304` | start `279`, `281`; end `303`, `305`; narrowed `290..=295` | All identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB does not modify `t` during pre-render dots `279..=305`. Synth `tests/test_pin_ppu.py`. |
+| `crates/ppu/src/lib.rt:738` | `warming_up = false` clear placement | pre-render `(261,1)` | disabled (power-on), VBL1 `(241,1)`, `finish_frame` `(261,340)`, frame 1 pre-render `(261,1)` | All identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB waits two VBlanks before enabling rendering/NMI; its lone frame-0 `$2000` write (`$10`) is overwritten after VBL2. Synth `tests/test_warmup.py`. |
+| `crates/ppu/src/registers.rt:189` | `$2004` reads on pre-render `0..=256` | `257..=340` | `0..=340` | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB never reads `$2004`. |
+| `crates/ppu/src/registers.rt:302` | `$2006` write 2 outside rendering | immediate (`0` dots) | delayed `1` dot, `2` dots | Both identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | Next `$2007` access is at least 12 PPU dots (4 CPU cycles) later. |
+| `crates/nes/src/dma.rt:186` | `start_dmc_load` delay | `3/2` | `4/2`, `3/3`, `4/3` | All identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB performs 0 DMC DMAs (`DMC DMA reads: 0`). |
+| `crates/nes/src/dma.rt:197` | `start_dmc_enable_delay` | `3/2` | `4/3` (HW `>= 3/2`) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB performs 0 DMC DMAs. |
+| `crates/nes/src/dma.rt:347` | Abort activates pending OAM | enabled | disabled (`if false`) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB performs 0 DMC DMAs / aborts. Synth `tests/test_pin_dma.py`. |
+| `crates/apu/src/frame.rt:79` | `FrameCounter::reset` delay | `4/3` | `3/2`, `5/4` | Both identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB keeps `I=1` (`SEI`, 0 `CLI`) and performs 0 `$4015` reads; APU state never feeds back to CPU (`Observability.antt`). Synth `tests/test_pin_apu.py`. |
+| `crates/apu/src/frame.rt:164` | NTSC frame counter step 1 | `7457` | `7456`, `7458` | Both identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | Same (`I=1`, 0 `$4015` reads). Synth `tests/test_apu.py`. |
+| `crates/apu/src/frame.rt:171` | NTSC frame counter step 3 | `22371` | `22370`, `22372` | Both identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | Same (`I=1`, 0 `$4015` reads). Synth `tests/test_apu.py`. |
+| `crates/apu/src/noise.rt:57`, `apu/lib.rt:119` | `Noise::power_on` `timer_counter` | `0` | `1` | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | Unobservable via CPU interface (`crates/apu/specs/Observability.antt`). |
+| `crates/apu/src/noise.rt:12` | `NOISE_PERIOD_NTSC` | `[4..4068]` | all 16 entries `-1` | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | Unobservable via CPU interface (`Observability.antt`). Synth `tests/test_pin_apu.py`. |
+| `crates/apu/src/dmc.rt:120` | DMC `$4011` write / `output_level` | `data & 0x7F` | `0` (race dominance check) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | `output_level` is unobservable via CPU interface (`Observability.antt`). |
+| `crates/apu/src/dmc.rt:9` | `DMC_RATE_NTSC` | `[428..54]` | all 16 entries `-1` | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB performs 0 DMC DMAs (`$4015` bit 4 always 0). Synth `tests/test_pin_apu.py`. |
+
+### Mechanism of the sole SMB-sensitive timing edge (`read_at` × `PowerOn::alignment`)
+
+Tracing the game's boot code pinpoints the single cycle behind all five `VICTORY_CHANGED`
+runs (`a=0, read_at=3`; `a=2, read_at=5`; `a=3, read_at=5`; and `a=3, read_at=5` with
+`write_at=6` or `lines_at=10`):
+
+- Early in boot the game polls `$2002` in a tight loop until it sees the vblank flag. The read
+  that decides it lands on CPU cycle `27,395`.
+- At `a=0` (`read_at ∈ {4,5,6,7}`), `a=1` (`read_at=5`), `a=2` (`read_at=6`), and `a=3`
+  (`read_at=7`), that read lands on PPU dot **`(241, 2)`**: the flag reads `1`, the loop exits, and all 18,400 frames replay identically (`vic = 17865`,
+  `start..end = 17,826` frames, RAM SHA-256 `2d4a3ea7087535e7`).
+- When `read_at` shifts 1 PPU dot earlier (`a=0, read_at=3` or `a=2,3` with `read_at=5`), the
+  same read lands on **`(241, 1)`**, triggering the 2C02 VBL-suppression race
+  (`https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing`). The loop reads `0`, misses
+  frame 0's VBlank, and spins one extra full frame (`29,781` cycles), shifting boot by `+1` frame
+  (the first RAM difference appears on frame 3) and desyncing the
+  unshifted fixed-frame movie `1715` in World 1-1 (`vic = None`).
+- **Gameplay invariance control (`+1`-frame movie shift):** Replaying `1715` shifted `+1` frame
+  later on both `a=2, read_at=5` and `a=0, read_at=3` produced **zero RAM differences across all
+  18,397 post-boot frames** (`frames 4..18400`, including stack) and hit victory at split frame
+  `17866` (`start = 41`, `end = 17866`), preserving the exact **`start..end = 17,826` frames**
+  duration. Thus the sensitivity affects power-on-to-title-screen boot duration (`+1` frame on
+  alignments hitting `(241, 1)`), not gameplay physics or start-to-end optimal time.
+
+### Synthetic pin test added (`tests/test_pin_clock.py`)
+
+Added `tests/test_pin_clock.py` using `tests/harness.py` (NROM synthetic ROMs, ~0.17 s), pinning
+at `alignment = 0`:
+- `test_ntsc_read_at_dot_interval_4_to_7`: kills `read_at = 3` and `read_at = 8` via `(241, 1)`
+  vs `(241, 2)` `$2002` VBL reads (`PPU_frame_timing#VBL_Flag_Timing`, `PPU_registers#PPUSTATUS`);
+- `test_ntsc_write_at_dot_interval_4_to_7`: kills `write_at = 3` and `write_at = 8` via `(261, 338)`
+  odd-frame skip latching (`PPU_frame_timing#Even/Odd_Frames`);
+- `test_ntsc_lines_at_dot_interval_8_to_11`: kills `lines_at = 7` and `lines_at = 12` via NMI
+  penultimate-cycle sampling at master clocks `8` and `12` (`CPU_interrupts`);
+- `test_boot_vblank_wait_241_1_suppression_adds_one_frame`: directly reproduces SMB's 7-cycle
+  `LDA $2002; BPL` boot loop missing VBlank when landing on `(241, 1)`.
+
+Verified via `tools/pin/unpinned.py mutate --force-unproved`: **6/6** boundary mutants (`read_at`
+`3`/`8`, `write_at` `3`/`8`, `lines_at` `7`/`12`) killed. No default constant in `crates/` was
+changed (`read_at = 5` is within physical RP2A03G M2 rising-edge timing and faithfully exhibits
+both alignment classes documented by blargg).
+
+### Open questions for proof reviewers
+
+Two coupled boot-phase questions remain undecided by NESdev documentation and existing test ROMs,
+and affect power-on-to-victory timing on SMB by up to 1 frame (though **not** `start..end`
+gameplay timing):
+
+1. **Exact sub-dot M2 access offsets across the four NTSC CPU-PPU alignments (`crates/nes/src/clock.rt`
+   `read_at = 5`, `write_at = 7`, `lines_at = 11` vs `PowerOn::alignment ∈ {0, 1, 2, 3}`):**
+   - On a real NTSC RP2A03G, M2 has a ~15/24 (~7.5 master-clock = 1.875-dot) high duty cycle
+     (`https://www.nesdev.org/wiki/CPU_pinout`). Blargg's `ppu_vbl_nmi/readme.txt` confirms that
+     real consoles do shift `$2002` VBL timing by 1 PPU dot on some power-on alignments
+     (`02-vbl_set_time`: `03 - V ; after some resets this is - -`), causing some `ppu_vbl_nmi`
+     tests to fail on real hardware in those alignments.
+   - In `ratnes`, `read_at = 4, 5, 6, 7` are identical at `a = 0` but change **how many** of the 4
+     alignments exhibit the 1-dot-earlier `$2002` read (`read_at = 4`: 3/4; `5`: 2/4; `6`: 1/4;
+     `7`: 0/4 — hiding the hardware shift). Neither NESdev nor `/roms` fixes which integer
+     (`4`, `5`, or `6`) matches real RP2A03G + RP2C02G electrical M2/`/DBE` propagation delay.
+   - **What would decide it:** Running `ppu_vbl_nmi/rom_singles/02-vbl_set_time.nes` and
+     `06-suppression.nes` across repeated power cycles on a front-loader NES-001 (RP2A03G +
+     RP2C02G) while capturing master clock, M2, and `/DBE` on a logic analyzer/oscilloscope (or
+     running coupled Visual 2A03 + Visual 2C02 across all 4 divider phases) to record the exact
+     phase mapping and fraction of alignments that produce `03 - -` vs `03 - V`.
+2. **Initial PPU dot when the CPU exits `/RST` (issue #14, not yet a `PowerOn` parameter):**
+   - `ratnes` executes the first reset-vector opcode at PPU dot `(0, 21)` (matching `nestest`),
+     whereas Mesen 2.1.1 starts at `(0, 25)` (`docs/compare-leads.md`) and real hardware varies
+     across resets (`https://www.nesdev.org/wiki/PPU_power_up_state`). Because the game's boot
+     vblank-wait loop advances by 21 dots per iteration, shifting the initial reset dot by ±1 dot
+     moves its `$2002` read directly onto or off `(241, 1)`, causing the same ±1-frame
+     power-on-to-title-screen shift while leaving `start..end` gameplay invariant.
+   - **What would decide it:** Measuring power-on-to-first-VBlank / reset-exit PPU dot
+     distribution on a real NES-001 (and power-cycling an SMB cartridge to observe whether
+     boot-to-first-NMI occasionally adds 1 frame), and exposing the initial reset dot as an
+     explicit `PowerOn` parameter quantified over by the optimality theorem.
+
