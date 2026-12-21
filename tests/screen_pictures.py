@@ -107,6 +107,59 @@ def check_dpcmletterbox(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
     return "pass"
 
 
+def check_mmc5exram(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
+    """exram/mmc5exram.asm: copies copper-bar code into MMC5 ExRAM ($5C00) and
+    executes it every VBlank. Primary nametable displays the test description;
+    during active display, scanloop renders animating 5-line color-emphasis
+    copper bars (including solid-white secondary-NT centers and R/G/B-tinted
+    bands from coltab) across y=24..215."""
+    screen = subprocess.run(
+        [ratnes_bin(), "run", path, "--frames", "120", "--screen"],
+        capture_output=True,
+        timeout=wall_timeout,
+    )
+    if screen.returncode < 0:
+        return "crash"
+    if screen.returncode != 0:
+        return f"error rc={screen.returncode}"
+    text = screen.stdout.decode("utf-8", errors="replace")
+    if "MMC5 Executable ExRAM Test" not in text or "Written by Quietust" not in text:
+        return "fail missing expected nametable text"
+
+    hashes = set()
+    bar_row_sets = []
+    for fr in (120, 121, 122, 123):
+        res, err = run_png_and_hash(path, fr, wall_timeout)
+        if err:
+            return err
+        _w, _h, rows, fhash = res
+        hashes.add(fhash)
+        tinted_y = [
+            y for y in range(24, 216)
+            if any(c[0] != c[1] or c[1] != c[2] for c in rows[y])
+        ]
+        if len(tinted_y) < 6:
+            return f"fail frame {fr} too few color-emphasis bar rows ({len(tinted_y)})"
+        # Single-bit R, G, and B emphasis entries ($04, $08, $10) in coltab tint
+        # one channel brighter than the other two.
+        has_r = any(c[0] > c[1] and c[0] > c[2] for y in tinted_y for c in rows[y])
+        has_g = any(c[1] > c[0] and c[1] > c[2] for y in tinted_y for c in rows[y])
+        has_b = any(c[2] > c[0] and c[2] > c[1] for y in tinted_y for c in rows[y])
+        if not (has_r and has_g and has_b):
+            return f"fail frame {fr} missing R/G/B copper bar tints (r={has_r} g={has_g} b={has_b})"
+        # color3 switches $2000 to the $FF-filled secondary nametable, producing
+        # full-width non-black center lines on the bars.
+        solid_rows = [y for y in range(24, 216) if all(c != BLACK for c in rows[y])]
+        if not solid_rows:
+            return f"fail frame {fr} no full-width solid copper-bar center rows"
+        bar_row_sets.append(tuple(tinted_y))
+    if len(hashes) < 4:
+        return f"fail copper bars did not animate across frames 120-123 ({len(hashes)} unique hashes)"
+    if len(set(bar_row_sets)) < 2:
+        return "fail copper bar scanline positions did not move across frames 120-123"
+    return "pass"
+
+
 def check_full_palette(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
     """full_palette/full_palette.s: displays 4 base rows x 14 colors x 8
     emphasis values across 192 scanlines. `src/png.rt` maps multi-bit emphasis
@@ -461,6 +514,7 @@ def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT, extra_args=("--ppu
 CHECKS = {
     "MMC1_A12/mmc1_a12.nes": check_mmc1_a12,
     "dpcmletterbox/dpcmletterbox.nes": check_dpcmletterbox,
+    "exram/mmc5exram.nes": check_mmc5exram,
     "full_palette/flowing_palette.nes": check_full_palette,
     "full_palette/full_palette.nes": check_full_palette,
     "full_palette/full_palette_smooth.nes": check_full_palette,
