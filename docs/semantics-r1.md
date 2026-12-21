@@ -2825,3 +2825,36 @@ Afterwards it only needs safety on extensions of the particular lifted
 prefix that reached the observed RAM, including the final RAM effect
 before a closing tick. No suffix is restarted from a RAM snapshot. No
 occurrence of the event, or exclusion of unobserved routes, follows.
+
+### Necessary checkpoints on a lifted run
+
+`R1Checkpoint.Passage` is a relative claim. Let `T` be the header price. Each
+positive row has to pass its usual closure check or carry both a forced
+started bit and the stated checkpoint condition. On any particular run of cost strictly
+below `T`, either a skipped row matches an actual state on that same run or
+the final state is safe and fails the goal. The cut records the complete
+lifted state, its member, and the positive prefix bill. The prefix includes
+both endpoints. This allows the first observation on the winning step.
+The result requires neither eventual progress nor a bound on the length of
+an unpaid prefix. It allows arbitrary departures after a match.
+
+`fixed` uses the ordinary initial shifts. `wide` requires an additional
+mask check and covers each pair of starting bytes separately. `close`
+shows how to recover a global lifted bound up to `T`. For every early cut,
+supply a stage covering the same state with its remaining bill, and show
+the requested finish implies the header goal. Being a cut does not itself
+establish this continuation claim.
+
+`R1Necessary.necessary` needs the lifted exclusion and safety result
+only on prefixes whose observation log is empty. The proof uses it at the
+actual state of the suspended operation. `R1Observed.last-checked`
+finishes the last frame on that window, including a final write on the
+closing call. The old unconditional interface is preserved.
+
+`R1Required.calls` applies the open certificate when each cut implies a
+RAM predicate unchanged by differences on the stack page. On the very
+same sequence of physical calls, any cheaper matching frame must have a
+checkpoint at launch, after some earlier call, or on the closing call.
+The predicate is visible at CPU-call resolution. Claiming a visit at a
+frame boundary requires a separate argument. A temporary observation
+between frame ends need not persist.
