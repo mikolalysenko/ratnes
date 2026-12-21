@@ -2,12 +2,12 @@
 //! certificate. Thread creation is confined to the host.
 #![dialect(Rust)]
 
-use crate::abs::TB_TRUE;
+use crate::abs::{AbsState, TB_TRUE};
 use crate::abs_step::StepOut;
 use crate::cert::{
     Certificate, CertError, GoalRec, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT,
     check_all_states_member_raw, check_init_member_raw, check_member_split_raw,
-    check_member_stepped_raw, new_worklist, parse_cert_tables, validate_structure_raw,
+    check_member_stepped_raw, member_to_abs_state_raw, new_worklist, parse_cert_tables, validate_structure_raw,
 };
 use crate::cert_packed::{page_offsets, validate};
 
@@ -218,4 +218,130 @@ pub fn observe(
     scan(prg, data, &p, limit, price, hints)?;
     std::mem::swap(&mut p.cert.goals, &mut goals);
     Ok(report(prg, meta, data, p, goals, limit, price, any_shifts))
+}
+
+/// A necessary checkpoint on paths cheaper than the given price.
+/// Deliberately distinct from VerifiedClaim.
+#[derive(Clone, Debug, Drop)]
+pub struct Via {
+    pub before: u32,
+    pub flags: u16,
+    pub silent: bool,
+    pub goals: Vec<GoalRec>,
+}
+
+// Demand exact mask equality at each requested address. Reading a
+// more precise mask would also be sound with a subsumption proof.
+fn shows(a: &AbsState, g: GoalRec) -> bool
+    ensures sem { result ≡ true → specs.batch.Shows a.now g }
+{
+    let at = g.addr as usize;
+    if at >= 2048 {
+        return false;
+    }
+    a.ram_mask[at] == g.mask && a.ram_val[at] == g.val
+}
+
+fn tagged(a: &AbsState, gs: &[GoalRec]) -> bool
+    ensures all { result ≡ true → specs.batch.Tagged a.now gs.now (length gs.now) }
+{
+    let mut j = 0usize;
+    while j < gs.len() {
+        if !shows(a, gs[j]) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+// Delay one uses a sentinel above the initial price. A larger
+// delay requires an explicit deficit in the remaining price.
+fn cut(p: &Plan, i: usize, delay: u32) -> bool
+    requires index { i < length p.now.cert.members }
+    ensures yes {
+        result ≡ true → (m : types.cert-MemberRec) → get_elem? p.now.cert.members i ≡ some m →
+        (m.started ≡ 1) × (((delay ≡ 1) × (p.now.cert.bound_t < m.h)) ⊎ (m.h + delay ≤ p.now.cert.bound_t))
+    }
+{
+    let m = &p.cert.members[i];
+    if m.started != TB_TRUE || m.h == 0 {
+        return false;
+    }
+    if delay == 1 {
+        return p.cert.bound_t < m.h;
+    }
+    (m.h as u64) + (delay as u64) <= (p.cert.bound_t as u64)
+}
+
+fn opening(
+    prg: &[u8], data: &[u8], p: &Plan, delay: u32, gs: &[GoalRec], hints: &[u8],
+) -> Result<(), CertError>
+    requires checked { specs.batch.Valid prg.now data.now p.now }
+    ensures prefix {
+        result ≡ Ok tt →
+        specs.batch.Partial prg.now data.now p.now delay gs.now (length p.now.cert.members)
+    }
+{
+    let mut wl = new_worklist();
+    let mut out: Vec<StepOut> = Vec::new();
+    let mut i = 0;
+    let mut seen = false;
+    while i < p.cert.members.len() {
+        if cut(p, i, delay) {
+            let a = member_to_abs_state_raw(&p.cert, data, p.off, p.count, p.raw, i);
+            if !tagged(&a, gs) {
+                return Err(CertError::BadMask);
+            }
+            seen = true;
+        } else {
+            member(hints, prg, data, p, i, &mut out, &mut wl)?;
+        }
+        i += 1;
+    }
+    if !seen {
+        return Err(CertError::BadCount);
+    }
+    Ok(())
+}
+
+fn stamp(
+    prg: &[u8], meta: &[u8], data: &[u8], p: Plan, gs: &[GoalRec], delay: u32, any_shifts: bool,
+) -> Via
+    requires header { specs.batch.Ready prg.now meta.now data.now p }
+    requires asked {
+        (p.cert.wait_for_start ≡ true) × (any_shifts ≡ true → specs.batch.Free p.cert)
+        × specs.batch.Partial prg.now data.now p delay gs.now (length p.cert.members)
+    }
+    ensures relative { specs.batch.Relative prg.now meta.now data.now gs.now delay any_shifts result }
+{
+    Via {
+        before: p.cert.bound_t,
+        flags: p.flags,
+        silent: p.cert.require_dmc_silent,
+        goals: p.cert.goals,
+    }
+}
+
+/// Check only the portion preceding a forced paid entry. The returned
+/// header carries neither a global lower bound nor a DMC silence proof.
+pub fn via(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, gs: &[GoalRec],
+    delay: u32, any_shifts: bool, hints: &[u8],
+) -> Result<Via, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures relative {
+        (v : types.batch-Via) → result ≡ Ok v →
+        specs.batch.Relative prg.now meta.now data.now gs.now delay any_shifts v
+    }
+{
+    let p = prepare(prg, meta, data, raw)?;
+    if !p.cert.wait_for_start || delay == 0 || delay >= p.cert.bound_t || gs.is_empty() {
+        return Err(CertError::BadBounds);
+    }
+    if any_shifts && !free_shifts(&p) {
+        return Err(CertError::BadInitMember);
+    }
+    opening(prg, data, &p, delay, gs, hints)?;
+    Ok(stamp(prg, meta, data, p, gs, delay, any_shifts))
 }
