@@ -1050,12 +1050,12 @@ A v1 execution node holds 2,048 RAM values and 2,048 masks. Copying
 both arrays between intermediate states is costly even when an
 instruction reads only program bytes. The
 [short path](../crates/lift/src/fast.rt) computes a small change to
-the registers, delay and cost, then applies it in place. RAM and
-input routing remain in the node. If strobe is not known low,
+the registers, delay, cost and at most one RAM byte, then applies it
+in place. Input routing stays in the node. If strobe is not known low,
 the checker forgets both shift registers just as the bus model does.
 
 The cases cover implied, accumulator and immediate operations in
-PRG, zero-page reads, absolute reads from RAM or PRG, direct jumps
+PRG, zero-page reads and stores, absolute reads from RAM or PRG, direct jumps
 back to PRG and relative branches with a known direction. RAM reads
 pass the abstract byte and its mask to the register operation. The
 immediate, zero-page and absolute paths take a single register file

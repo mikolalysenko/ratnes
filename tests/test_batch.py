@@ -154,7 +154,7 @@ def straight(code, target, *, source=None, elapsed=0):
 
 
 class StraightTests(unittest.TestCase):
-    def check_step(self, accepted, code, target, **kw):
+    def check_step(self, accepted, code, target, *, reason=None, **kw):
         rom, raw = straight(code, target, **kw)
         meta, pages = pack(raw)
         for r in (lift.run_liftcheck(rom, raw),
@@ -165,6 +165,8 @@ class StraightTests(unittest.TestCase):
             else:
                 self.assertIn("rejected:", r.stderr)
                 self.assertEqual(r.stdout, "")
+                if reason is not None:
+                    self.assertIn(reason, r.stderr)
 
     def test_register_run(self):
         # LDA #$81, ASL A, TAX, INX, TAY, CLC, ADC #8, NOP.
@@ -215,6 +217,33 @@ class StraightTests(unittest.TestCase):
                 self.check_step(True, code, post, source=src, elapsed=11)
                 self.check_step(False, code, post, source=src, elapsed=10)
                 self.check_step(False, code, {**post, "x": (0x43, 255)}, source=src, elapsed=11)
+
+    def test_zero_page_stores(self):
+        # STA $ff replaces both bits and mask, STX $00 and STY $02
+        # do the same. LDA $08ff must see the new value through a mirror.
+        code = bytes.fromhex("85 ff 86 00 84 02 ad ff 08 ea")
+        for mask in (0, 0xF0, 255):
+            with self.subTest(mask=mask):
+                value = (0x54 & mask, mask)
+                src = dict(a=value, x=(7, 255), y=(9, 255),
+                           ram=[(0, 0, 255), (1, 0, 255), (2, 1, 255), (255, 0x24, 255)])
+                ram = [(0, 7, 255), (1, 0, 255), (2, 9, 255)]
+                post = dict(a=value, ram=ram + ([(255, *value)] if mask else []))
+                self.check_step(True, code, post, source=src, elapsed=15)
+                self.check_step(False, code, post, source=src, elapsed=14)
+                for addr, old in ((0, 0), (2, 1), (255, 0x24)):
+                    wrong = sorted([(1, 0, 255), (addr, old, 255)])
+                    self.check_step(False, code, dict(ram=wrong), source=src, elapsed=15)
+                self.check_step(False, code, dict(a=(0x24, 255)), source=src, elapsed=15)
+
+    def test_zero_page_store_rechecks_goal(self):
+        # Starting with RAM[1] zero, writing one already reaches the goal.
+        # A following store would write zero again before the stop.
+        code = bytes.fromhex("a9 01 85 01 a9 00 85 01 ea")
+        self.check_step(False, code, dict(a=(0, 255)), elapsed=12,
+                        reason="goal may hold before bound reaches zero")
+        safe = bytes.fromhex("a9 02 85 01 a9 00 85 01 ea")
+        self.check_step(True, safe, dict(a=(0, 255)), elapsed=12)
 
     def test_implied_and_accumulator_chain(self):
         # LDX #$ff, TXS, INX, TXA, ASL, SEC, ROL, TAY, DEY, TSX,
