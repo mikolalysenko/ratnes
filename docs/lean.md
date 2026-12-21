@@ -125,14 +125,14 @@ For a claim proved in Lean about `RatnesModel.Cpu`:
      `Unofficial.exec_unoff_instr` + `Unofficial.trace_unoff_instr`), verifying every bus
      cycle's `(addr, data, write)`, instruction termination at `PhFetch`, final registers,
      and final RAM.
-   - At 200 cases/opcode across all 256 opcodes (51,200 cases): **40,600 / 51,200 pass**
-     (**203 / 203 specified opcodes pass 100%** — all 151 official opcodes and all 52
-     Batch-1 unofficial opcodes; the 53 remaining opcodes are not yet specified in
-     `crates/cpu/specs/` and fail 0/200 each). At 300 cases/opcode (76,800 cases):
-     **60,900 / 76,800 pass** (the same 203/203 specified opcodes at 100%). By contrast,
+   - At 200 cases/opcode across all 256 opcodes (51,200 cases): **47,200 / 51,200 pass**
+     (**236 / 236 specified opcodes pass 100%** — all 151 official opcodes, all 52
+     Batch-1 unofficial opcodes, and all 33 Batch-2 stable unofficial opcodes; the 20
+     remaining opcodes — 12 `JAM` and 8 unstable — are not yet specified in
+     `crates/cpu/specs/` and fail 0/200 each). By contrast,
      ratnes's own `cpucheck` (`tests/test_cpu.py`) implements all 256 opcodes and passes
-     51,200 / 51,200 (200/opcode) and 76,800 / 76,800 (300/opcode).
-   - A 406-case subset (2 cases per specified opcode, ~150 KB, MIT licensed with
+     51,200 / 51,200 (200/opcode).
+   - A 472-case subset (2 cases per specified opcode, ~172 KB, MIT licensed with
      attribution in `tools/lean/fixtures/LICENSE-65x02`) is committed and checked by
      `tests/test_lean_cpu.py` whenever Lean is installed (and skips cleanly otherwise).
 5. **Mutation control:** Mutating one constant in generated `lean/RatnesModel/Cpu/Ops.lean`
@@ -141,10 +141,11 @@ For a claim proved in Lean about `RatnesModel.Cpu`:
    3,000/3,000 to 2,989/3,000 (11 carry-flag failures across 10 opcodes), confirming the
    checker catches single-constant semantic regressions.
 
-## The 53 unspecified opcodes and the R1 theorem
+## The 20 unspecified opcodes and the R1 theorem
 
-The CPU spec leaves 53 opcodes undefined: the remaining unstable, `JAM` and similar unofficial
-ones. The R1 lower bound does not depend on them.
+The CPU spec leaves 20 opcodes undefined: the 12 `JAM` opcodes (`$02, $12, $22, $32, $42, $52,
+$62, $72, $92, $B2, $D2, $F2`) and the 8 unstable opcodes (`$8B, $93, $9B, $9C, $9E, $9F, $AB,
+$BB`). The R1 lower bound does not depend on them.
 
 - `GameBoundSafe` (`crates/lift/specs/Safety.antt`) requires `SafeAt` on every prefix strictly
   shorter than the bound.

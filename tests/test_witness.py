@@ -138,6 +138,23 @@ class WitnessTests(unittest.TestCase):
         self.assertEqual((r["last"], r["start"], r["billed"], r["cycles_mod64"]),
                          ("0", "none", "0", "27395"))
 
+    def test_third_comparison_is_simultaneous(self):
+        self.rom.write_bytes(gated_game())
+        film = bytes(10) + bytes([8, 0]) * 3
+        pair = (1, 1, 3, 0)
+        triple = pair + ("--also", 0, 3)
+        early = self.run_check(film, pair)
+        self.assertEqual(early["billed"], "2")
+        self.assertNotIn("ram[0]", early)
+        self.run_check(film[:-2], triple, rejection="NoMatch")
+        r = self.run_check(film, triple, config=(0, 238, 255, 1))
+        self.assertEqual((r["billed"], r["frames"], r["ram[0]"]), ("3", "8", "3"))
+        # The third test held one frame before the first two became true.
+        self.run_check(film, pair + ("--also", 0, 1), rejection="NoMatch")
+        for third in ((2048, 1), (0, 256)):
+            self.run_check(film, pair + ("--also", *third), rejection="expected 0 through")
+        self.run_check(film, pair + ("--other", 0, 3), rejection="expected --also")
+
     def test_alignment_and_trainer(self):
         self.rom.write_bytes(nes2(program(), trainer=bytes(512), prg_ram_shift=7, chr_ram_shift=7))
         r = self.run_check([8, 1, 1, 1], config=(255, 0, 199, 0))
@@ -249,6 +266,28 @@ class BracketTests(unittest.TestCase):
         self.assertTrue(header.startswith("bracket "), header)
         self.assertTrue(replay.startswith("witness "), replay)
         return (dict(x.split("=") for x in line.split()[1:]) for line in (header, replay))
+
+    def test_cut_goal_and_full_movie(self):
+        target = (1, 1, 3, 0, "--also", 0, 3)
+        # The original lower proof names just the first comparison.
+        # Neither the shorter movie nor the wrong third byte can win.
+        meta, pages = pack(gated_cert())
+        for cert, blocks in ((gated_cert(), None), (meta, pages), (affine_cert(2), None)):
+            with self.subTest(packed=blocks is not None, size=len(cert)):
+                self.check(cert, pages=blocks, goal=target, fail=(3, "NoMatch"))
+                h, r = self.check(cert, pages=blocks, goal=target, film=self.film + bytes([8, 0]))
+                self.assertEqual((h["lower"], h["upper"], r["ram[0]"]), ("2", "3", "3"))
+        # A record implied only by the third comparison must be recognized.
+        full = target[:-1] + (2,)
+        # RLFT requires increasing address order, independent of CLI order.
+        unordered = [(0, 2, 255), (3, 0, 255), (1, 1, 255)]
+        self.check(gated_cert(unordered), goal=full, fail=(2, "Certificate"))
+        for goals in ([(0, 2, 255)], [(0, 2, 2)], sorted(unordered)):
+            with self.subTest(goals=goals):
+                h, r = self.check(gated_cert(goals), goal=full)
+                self.assertEqual((h["equal"], r["ram[0]"]), ("true", "2"))
+        self.check(gated_cert([(0, 2, 255)]), goal=target, fail=(4, "Goal"))
+        self.check(goal=target[:-2] + (2048, 0), fail=(1, "expected 0 through"))
 
     def test_same_clock_and_program(self):
         h, r = self.check()
@@ -425,9 +464,14 @@ class CycleTests(unittest.TestCase):
 
         # Independent CLI playback must hit the same frame ends and charge
         # Start using the inputs that actually drove a cycle.
-        a, x, b, y = target
+        a, x, b, y = target[:4]
+        addrs = f"{a:04X},{b:04X}"
+        if len(target) > 4:
+            flag, third, value = target[4:]
+            self.assertEqual(flag, "--also")
+            addrs += f",{third:04X}"
         replay = ("run", self.rom, "--movie", self.movie, "--frames", r["frames"],
-                  "--hash-every", 1, "--peek", f"{a:04X},{b:04X}")
+                  "--hash-every", 1, "--peek", addrs)
         run = ratnes(*replay, "--split", "first=press-any:T")
         if r["start"] == "none":
             # run requires all requested splits to occur. Assert that
@@ -442,12 +486,29 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(r["cycles_mod64"], times[-1].decode())
         self.assertIn(f"peek {a:04X}={x:02X}".encode(), run.stdout)
         self.assertIn(f"peek {b:04X}={y:02X}".encode(), run.stdout)
+        if len(target) > 4:
+            self.assertIn(f"peek {third:04X}={value:02X}".encode(), run.stdout)
+            self.assertEqual(r[f"ram[{third}]"], str(value))
         start = re.search(rb"^split first at=start frame=(\d+)", run.stdout, re.M)
         self.assertEqual(r["start"], start[1].decode() if start else "none")
         if cert is None:
             return r
         self.assertTrue(lines[0].startswith("bracket "), p.stdout)
         return r, dict(s.split("=") for s in lines[0].split()[1:])
+
+    def test_three_cycle_movie_tests(self):
+        self.rom.write_bytes(gated_game())
+        step = "f . ....T... ........\n"
+        film = self.wait * 5 + step * 2
+        triple = (1, 1, 3, 0, "--also", 0, 3)
+        self.check(film, triple, fail=(3, "NoMatch"))
+        self.assertEqual(self.check(film + step, triple)["billed"], "3")
+        meta, pages = pack(gated_cert())
+        self.check(film, triple, cert=meta, pages=pages, fail=(3, "NoMatch"))
+        r, h = self.check(film + step, triple, cert=meta, pages=pages)
+        self.assertEqual((h["lower"], h["upper"], r["billed"]), ("2", "3", "3"))
+        r, h = self.check(film, triple[:-1] + (2,), cert=gated_cert([(0, 2, 255)]))
+        self.assertEqual((h["equal"], r["billed"]), ("true", "2"))
 
     def test_simultaneous_and_frame_precedence(self):
         # Overwritten Start never drives a cycle, either at boot or

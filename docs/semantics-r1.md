@@ -1257,8 +1257,8 @@ replay command is useful while a lower-bound certificate is still
 being constructed.
 
 ```sh
-liftcheck witness ROM PADS ADDR VALUE ADDR VALUE [ALIGN ANE LXA RELOAD]
-liftcheck bracket ROM CERT PADS ADDR VALUE ADDR VALUE [ALIGN ANE LXA RELOAD]
+liftcheck witness ROM PADS ADDR VALUE ADDR VALUE [--also ADDR VALUE] [ALIGN ANE LXA RELOAD]
+liftcheck bracket ROM CERT PADS ADDR VALUE ADDR VALUE [--also ADDR VALUE] [ALIGN ANE LXA RELOAD]
 ```
 
 `PADS` is a binary stream with two bytes per frame, controller 1
@@ -1275,11 +1275,13 @@ The launch uses NTSC NROM, RAM filled with zero and the usual console
 initialization. The optional four values select alignment, the ANE
 and LXA constants and unexpected DMC reload (0 or 1). They default
 to 0, 238, 255 and 1. Neither controller can issue Reset. Both
-bytes are applied throughout the frame. The test is equality at two
-CPU RAM offsets in 0 through 2047 at the first vblank count change
-of each frame. Both conditions must hold at the same boundary.
-For the objective in [optimality.md](optimality.md) the four goal
-arguments are `1904 2 1887 7`.
+bytes are applied throughout the frame. Supply two CPU RAM equalities and, for a third,
+`--also ADDR VALUE` before any launch settings. Each address must be
+in 0 through 2047. All requested equalities must hold at the same
+frame end, the first change of the vblank counter for that frame.
+For the objective in [optimality.md](optimality.md) use
+`1904 2 1887 7 --also 1884 3`. A generic two-test run cannot verify
+this three-test objective.
 
 - `frames` counts calls through the first matching frame, inclusive.
   `last` is its zero-based index. A whole-frame suffix is ignored.
@@ -1318,7 +1320,7 @@ format bits. As in the lower checker, the model uses NTSC timing
 for the NES 2.0 multi-region code. The returned byte vector supplies the reported
 program length and SHA-256. That digest identifies the PRG only.
 Keep the full image, input bytes, certificate, launch settings and
-binary version for reproduction. The two requested equalities must
+binary version for reproduction. The requested equalities must
 imply **every** checked goal record. A masked comparison on the same
 byte is allowed when the requested value implies it. An extra
 unrelated comparison is refused even when the movie happens to
@@ -1346,7 +1348,7 @@ for a commercial game follows from this test.
 ### Proof boundary
 
 [The binary checker](../crates/lift/src/witness.rt) returns
-[`Verified` or `Paired`](../crates/lift/specs/Witness.antt). The latter
+[`Verified3` or `Paired3`](../crates/lift/specs/Witness.antt). The latter
 ties a successful typed check, both required flag bytes, the parsed
 program, the requested tests, the launch and the movie together.
 [`Launch.unique`](../crates/nes/specs/Launch.antt) fixes the entire
@@ -1373,6 +1375,16 @@ that the prices are consistent. `tight` concludes minimality when
 the prices agree. The replay needs a passing CPU check at each
 step. Competitors need no such monitor.
 
+The two-test library entry points keep their existing signatures by
+repeating the second comparison. The three-test entry points take a
+`Triple`. The official theorem requires `R1Upper.Goal`, which ties its
+three comparisons to the fixed mode, world and level tests in that
+order. The movie checks all three even when a certificate proves
+a stronger lower bound using only a subset. `R1GoalCover.three` and
+`includes` establish the implication used by `R1Goals.relax`.
+A prior lower bound for the mode and world tests therefore still
+applies. A prior two-test movie needs a fresh replay.
+
 For the specific victory test, `R1Joint.together` also provides
 [`R1Upper.Upper`](../crates/lift/proofs/R1Upper.antt), including the
 first win, the forced frame reports and both timing conventions.
@@ -1386,11 +1398,11 @@ finish and checking the hardware model are separate obligations.
 ### Movies with CPU-cycle input
 
 The second interface takes native [RNM](movie-format.md) bytes.
-Supply the two RAM comparisons in decimal and put `--cycles` last.
+Supply the RAM comparisons in decimal and put `--cycles` last.
 
 ```sh
-liftcheck witness ROM MOVIE.rnm ADDR VALUE ADDR VALUE --cycles
-liftcheck bracket ROM CERT MOVIE.rnm ADDR VALUE ADDR VALUE --cycles
+liftcheck witness ROM MOVIE.rnm ADDR VALUE ADDR VALUE [--also ADDR VALUE] --cycles
+liftcheck bracket ROM CERT MOVIE.rnm ADDR VALUE ADDR VALUE [--also ADDR VALUE] --cycles
 ```
 
 Here the movie header selects alignment, both unstable instruction
@@ -1411,7 +1423,7 @@ initial input is neutral and the last event stays in effect across
 frame boundaries. This kind of movie ends immediately after its
 last event cycle. Otherwise the last supplied frame sets the limit.
 Success requires a completed frame within the movie. The checker
-stops at the first such frame ending with both comparisons true.
+stops at the first such frame ending with all requested comparisons true.
 It refuses to advance past `2^64 - 1` elapsed cycles.
 
 A single cycle of Start on either pad counts even if the program
@@ -2061,3 +2073,85 @@ history labels. They must use the same concrete edge, whose cost is counted once
 `lower` gives `GameBoundSafe` and `DmcSilentBound` at the smaller root bound.
 No property of a continuation beyond first exit is needed. The two universal
 step proofs remain obligations. Timing two selected routes cannot supply them.
+
+### Keeping the earlier two-byte lower bound
+
+[`R1Sandwich`](../crates/lift/proofs/R1Sandwich.antt) extracts two
+facts from the same bracket. The movie reaches all three requested
+values. Every legal frame end matching just the first two costs at
+least the lower bound, **provided** `Header` holds. This premise
+checks implication for the goals decoded from the certificate
+bytes. A certificate that needs the level comparison cannot simply
+drop it. Both frame and cycle inputs have this result.
+
+With `R1Upper.Goal`, the first two tests are mode and world. A
+temporary match can make a lower bound harder to prove. It cannot
+invalidate a proved lower bound. For a different definition of a
+finish, `transfer` states the two remaining obligations. Every
+cheaper legal finish must match mode and world at its frame end,
+and the particular replay must finish. The definition may inspect
+the execution history. No converse about arbitrary RAM, first-hit
+assumption for the broader event, or level restriction on competing
+finishes is needed. An event sampled inside a frame would require
+its own relation to the clock.
+
+### Two prices in a bonus room
+
+`R1Room` gives local arithmetic lemmas for a candidate 21-step price grid.
+Let `q` count elapsed timer steps, `b` the displayed countdown as an integer,
+`r` its subtimer, `u` a remaining travel estimate and `w` the phase. Under
+`q + r + 24b = 9600` and `0 ≤ r ≤ 24`, `linear` turns the comparison
+
+    850 + w + floor((u + 47 - r) / 24) ≤ b + q + u
+
+into `24(451 + w) ≤ 23(q + u)`. The shifted floor handles `u = 0, r = 24`
+without signed division. For `13 ≤ w ≤ 17`, `window` reduces it further to
+`472 + w ≤ q + u`. The disjunction of this timer test and `1619 + w ≤ h + q`
+is preserved when the phase does not increase, the clock advances by the
+edge cost, and neither the base estimate `h` nor `u` drops by more than that
+cost (`keep`).
+
+`band` and `follow` use the two prices `1619 + w - q` and `1640 + w - q`
+before the first reaches zero. At constant phase the greedy label is unchanged.
+For a unit exit from `h + q - w` equal to 1598 or 1619, assume `u ≤ 1`,
+destination base `z ≥ 1126` with `z = h - 1` or `z ≥ h + 20`, and a destination
+increment `f ≥ 21`. In the phase window above, `leave` pays the low price.
+For the high price, the preserved disjunction suffices except possibly at
+`h = 1127, u = 1, z = 1126, f < 42`. At level 1598 that case is genuinely
+short (`corner_fails`). A generator must still prove the premises along the
+actual edges, justify entries and any change of phase, and handle this case.
+These lemmas assert no game reachability, elapsed time, or console bound.
+
+### Two-step descent and the room clock
+
+`R1Passage` proves a way to mark the high price on part of a cut. The
+producer supplies an entry predicate, all implications between rows, a
+descent predicate and a settled region closed under those implications.
+Settled rows are marked. A descending row is marked only with entry evidence
+or an incoming edge from another descending row. `seed` and `advance` reduce
+closure to the first step at each entry, a two-step check on descent and
+one-step closure once settled. The predecessor need only meet the descent
+test. Supplying an arbitrary history bit would lose the two-step guarantee.
+The producer must still exclude every forced low row from the marked set.
+
+One candidate for the settled region combines `R1Room.Need` with a late
+region. Use `q = 384 + t` for elapsed time in the room. After landing the
+latter region requires `t ≥ 34`, `y + 4t ≥ 312` and `y + 3t ≥ 273`, with
+height measured downward. `climb` allows a decrease in y of up to four
+per charged step, reduced to three at y at most 156. Apply it only on
+interior steps that still need the late region. A free step needs its
+own closure check.
+
+The proposed transition out of that region has a useful test on the
+source alone. In units of 1/4096 pixel, `approach` applies
+`R1Motion.envelope` twice. At x at most 51 with subpixel byte s, reaching
+194 + 176/256 takes at least eight estimate steps at the speed cap of
+10,240. Charging the first eight at acceleration 456 gives
+`107868 ≤ 512x + 2s + v + 1280u`. With `50 ≤ x` and `v + 2s ≤ 6747`
+this forces `x + u ≥ 110`. If `3x + y ≤ 288` then `x ≤ t + 5` and
+`q + u ≥ 489`. Hence `handoff` proves `Late` for phases through 17.
+
+These are sufficient conditions on a proposed cut. The code does not
+assume these speeds, heights or routes on a console. Coverage, motion
+and the relation to real steps still have to be proved or checked for
+the particular certificate.
