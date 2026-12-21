@@ -32,7 +32,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 - `crates/cart/src/board/*.rt`: all 22 board modules (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
   `mmc5`, `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`,
   `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`, `latch`, `paged` with
-  `paged_write` and `paged_irq`; see [docs/boards.md](boards.md))
+  `paged_write`, `paged_low` and `paged_irq`; see [docs/boards.md](boards.md))
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `sat_add_usize`, `initial_chr_ram_len`,
