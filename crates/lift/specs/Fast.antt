@@ -1,11 +1,11 @@
--- A small instruction result. At most one RAM slot changes. The
+-- A small instruction result. At most two RAM slots change. The
 -- input leaf and interrupt history are shared with the source node.
 from native.List use set
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, mode_tag, op_tag, page_crossed, u16_of
+from Rattle.cpu.specs.Instructions use Instr, Mem, Op, Regs, mode_tag, op_tag, page_crossed, u16_of
 from Rattle.lift.specs.Cert use
-    NodeMatches, StateInAbs, abs_bit_known, byte_in_abs, next_started, regs_in_abs, tick_cost
-from Rattle.lift.specs.Interp use apply_imp_tag, apply_read_tag, no_zpy_rmw
+    CostStepInstr, NodeMatches, StateInAbs, abs_bit_known, byte_in_abs, next_started, pull_regs_spec, regs_in_abs, tick_cost
+from Rattle.lift.specs.Interp use apply_imp_tag, apply_read_tag, apply_rmw_tag, no_zpy_rmw
 from Rattle.lift.specs.Machine use
     EvInstr, EvTick, LEvent, LState, LStep, MemAgrees, Pads, PadsValid, StepTick,
     finish_instr_state, is_joy0, is_joy1, is_ppu_status, prg_read
@@ -21,6 +21,33 @@ abbrev pub ReadOne : AR → ℕ → Byte → AR → Type 0
 ReadOne ar op val result = (r : Regs) (v : ℕ) → regs_in_abs ar r → byte_in_abs val v →
     regs_in_abs result (apply_read_tag r op v)
 
+abbrev pub RmwOne : AR → ℕ → Byte → (AR × Byte) → Type 0
+RmwOne ar op val out = (r : Regs) (v : ℕ) → regs_in_abs ar r → byte_in_abs val v →
+    regs_in_abs out.0 (apply_rmw_tag r op v).0 × byte_in_abs out.1 (apply_rmw_tag r op v).1
+
+-- A single RAM data read and both writes in order. The address
+-- and cycle count are supplied by the addressing-mode proof.
+abbrev pub Modified : Node → ℕ → ℕ → ℕ → ℕ → Change → Type 0
+Modified u op width a cycles d =
+    (d.regs.pc_known ≡ true) × (32768 ≤ d.regs.pc) × (d.until ≡ u.st.min_until_tick - cycles)
+    × CostStepInstr u.cost d.cost × (d.store ≡ true) × (d.pair ≡ true)
+    × (d.addr ≡ a) × (d.addr2 ≡ a)
+    × ((prg : List ℕ) (s : LState) (p : Pads) (m : Mem) →
+       StateInAbs u.st s → MemAgrees prg s p m →
+       let r = record s.regs { pc = (s.regs.pc + width) % 65536 } in
+       let result = apply_rmw_tag r op (m a) in
+       byte_in_abs d.value (m a) × regs_in_abs d.regs result.0 × byte_in_abs d.value2 result.1)
+
+abbrev pub OperandWord : List ℕ → Node → ℕ → Type 0
+OperandWord prg u base =
+    (s : LState) (p : Pads) (m : Mem) → StateInAbs u.st s → MemAgrees prg s p m →
+    base ≡ u16_of (m ((s.regs.pc + 1) % 65536)) (m ((s.regs.pc + 2) % 65536))
+
+abbrev pub PullOne : AR → ℕ → Byte → AR → Type 0
+PullOne ar op val result =
+    (r : Regs) (v : ℕ) (o : Op) → regs_in_abs ar r → byte_in_abs val v → op_tag o ≡ op →
+    regs_in_abs result (pull_regs_spec r o v)
+
 abbrev pub advance : Node → Change → Node
 advance u d =
     let hold = eqb u.st.strobe 0 in
@@ -34,7 +61,12 @@ advance u d =
         ram_val = set st.ram_val idx d.value.val;
         ram_mask = set st.ram_mask idx d.value.mask
     } in
-    record u { st = cond d.store written st; cost = d.cost }
+    let idx2 = d.addr2 % 2048 in
+    let both = record written {
+        ram_val = set written.ram_val idx2 d.value2.val;
+        ram_mask = set written.ram_mask idx2 d.value2.mask
+    } in
+    record u { st = cond d.store (cond d.pair both written) st; cost = d.cost }
 
 abbrev pub Ready : Node → Type 0
 Ready u =
