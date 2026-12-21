@@ -66,7 +66,10 @@ def _scroll_pair(
                 f0[y][x] = MAP_COL
             if (((x + top_scroll_px) // 8) + (y // 8)) % 2 == 0:
                 f1[y][x] = MAP_COL
-    p_start = split_y + 9
+    # paneltext2 row 0 (spaces) is split_y+1..split_y+8; row 1 starts at split_y+9,
+    # with its first non-black RGB row at split_y+10 (fine Y = 1; row 0 of tile $1D
+    # uses $1D black and letter glyphs have blank row 0).
+    p_start = split_y + 10
     x0 = 8 if clip_bot_left else 5
     for y in range(p_start, min(H, p_start + 20)):
         for x in range(x0, 240):

@@ -16,6 +16,7 @@ import tempfile
 import unittest
 
 from harness import ines, ratnes
+import screen_pictures
 
 TRACE_RE = re.compile(
     r"^([0-9A-F]{4})\s+A:([0-9A-F]{2})\s+.*PPU:\s*(\d+),\s*(\d+)\s+CYC:(\d+)$"
@@ -245,6 +246,87 @@ class RegionVblankTimingTests(unittest.TestCase):
                         break
                 self.assertIsNotNone(lda_a)
                 self.assertEqual(lda_a[0], pre_render_line)
+
+    def test_pal_and_ntsc_ppumask_write_instant_dot(self):
+        # Pins PAL 2A07 `write_at = 14` (M2 19/32 duty cycle, 7 master clocks after
+        # `read_at = 7`) and verifies NTSC `write_at = 7` is unchanged.
+        # References:
+        # - https://www.nesdev.org/wiki/Clock_rate
+        # - https://www.nesdev.org/wiki/CPU_pinout
+        # - https://www.nesdev.org/wiki/Consistent_frame_synchronization
+        # With rendering off, palette $3F00 = $01 (chromatic blue) is output as
+        # backdrop; writing $2001 = $01 (grayscale) switches subsequent pixels
+        # leaving the 2-dot output pipe to gray ($00). On PAL (cpu_div=16,
+        # ppu_div=5), `write_at=14` lands 1 PPU dot (+5 master clocks) later than
+        # the old unpinned `write_at=9`, matching real PAL hardware in
+        # `nmi_sync/demo_pal.nes`.
+        def build_rom(delay_cycles):
+            code = bytearray([
+                0x78,             # SEI
+                0xD8,             # CLD
+                0xA2, 0xFF,       # LDX #$FF
+                0x9A,             # TXS
+                0x2C, 0x02, 0x20, # BIT $2002
+                0x2C, 0x02, 0x20, # v1: BIT $2002
+                0x10, 0xFB,       #     BPL v1
+                0x2C, 0x02, 0x20, # v2: BIT $2002
+                0x10, 0xFB,       #     BPL v2
+                0xA9, 0x3F,       # LDA #$3F
+                0x8D, 0x06, 0x20, # STA $2006
+                0xA9, 0x00,       # LDA #$00
+                0x8D, 0x06, 0x20, # STA $2006
+                0xA9, 0x01,       # LDA #$01 (chromatic blue)
+                0x8D, 0x07, 0x20, # STA $2007
+                0xA9, 0x00,       # LDA #$00 (reset v=0 so backdrop=$3F00)
+                0x8D, 0x06, 0x20, # STA $2006
+                0x8D, 0x06, 0x20, # STA $2006
+                0x2C, 0x02, 0x20, # v3: BIT $2002 (frame 2 VBL)
+                0x10, 0xFB,       #     BPL v3
+            ])
+            emit_delay(code, delay_cycles)
+            code.extend((0xA9, 0x01))        # LDA #$01 (grayscale on)
+            sta_on_pc = 0xC000 + len(code)
+            code.extend((0x8D, 0x01, 0x20))  # STA $2001
+            emit_delay(code, 20)
+            code.extend((0xA9, 0x00))        # LDA #$00 (grayscale off)
+            code.extend((0x8D, 0x01, 0x20))  # STA $2001
+            spin_pc = 0xC000 + len(code)
+            code.extend((0x4C, spin_pc & 0xFF, (spin_pc >> 8) & 0xFF))
+            assert len(code) < 0x100
+            prg = bytearray([0xEA] * 16384)
+            prg[0x0000:len(code)] = code
+            prg[0x3FFA:0x4000] = bytes([0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0])
+            return ines(prg), sta_on_pc
+
+        cases = [
+            # (region, delay_cycles, cpu_div, ppu_div, frame_dots, expected_write_at)
+            ("pal",  18230, 16, 5, 312 * 341, 14),
+            ("ntsc", 13762, 12, 4, 262 * 341, 7),
+        ]
+        for region, delay, cpu_div, ppu_div, frame_dots, want_write_at in cases:
+            with self.subTest(region=region):
+                rom_bytes, sta_pc = build_rom(delay)
+                rom_path = self._save(f"gray_{region}.nes", rom_bytes)
+                png_path = os.path.join(self.dir.name, f"gray_{region}.png")
+                res = ratnes(
+                    "run", rom_path, "--region", region, "--frames", 4,
+                    "--png", png_path, "--trace",
+                )
+                self.assertEqual(res.returncode, 0, res.stderr.decode(errors="replace"))
+                hit = first_trace_at(res.stdout, f"{sta_pc:04X}")
+                self.assertIsNotNone(hit, f"{region}: STA $2001 never executed")
+                self.assertEqual(hit["scanline"], 100, f"{region}: expected scanline 100, got {hit}")
+                with open(png_path, "rb") as source:
+                    w, _h, rows = screen_pictures.decode_png(source.read())
+                gray_xs = [x for x in range(2, w - 2) if rows[100][x][0] == rows[100][x][1] == rows[100][x][2]]
+                self.assertTrue(gray_xs, f"{region}: no grayscale pixels found on y=100")
+                m_write = cpu_div * (hit["cyc"] + 3) + want_write_at
+                want_x = (m_write // ppu_div) - (3 * frame_dots + 100 * 341 + 3)
+                self.assertEqual(
+                    gray_xs[0], want_x,
+                    f"{region}: grayscale started at x={gray_xs[0]}, expected x={want_x} "
+                    f"(write_at={want_write_at}, cyc={hit['cyc']})",
+                )
 
 
 if __name__ == "__main__":

@@ -63,9 +63,9 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 |---|---|---:|---:|
 | `crates/cpu` | `pins`, `clock`, reset and power-on, the savestate codec: for every CPU state, bus byte and line level | 89 | 0 |
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 93 | 0 |
-| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 191 | 0 |
+| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 196 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 102 | 0 |
-| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 96 | 0 |
+| `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 97 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 80 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
 | `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 87 | 0 |
@@ -158,7 +158,7 @@ The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../test
 (verdicts that a ROM leaves in memory: 114 of 119 pass, 4 unsupported, 1 unreadable),
 [`tests/expected/onscreen.txt`](../tests/expected/onscreen.txt) (verdicts read off the screen: 72
 of 72 pass, including `dmc_dma_during_read4/double_2007_read.nes`), and
-[`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 8 of 11 pass,
+[`tests/expected/pictures.txt`](../tests/expected/pictures.txt) (pixel checks: 11 of 11 pass,
 including `nmi_sync/demo_ntsc.nes`), which record what every ROM of
 [the collection](../tools/fetch-test-roms.sh) does, pass or not. `tests/test_blargg.py` and
 `tests/test_host.py` assert each line exactly, so a fix has to update the file and a regression

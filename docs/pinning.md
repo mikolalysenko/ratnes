@@ -204,8 +204,8 @@ PAL clock/PPU settings, and CPU interrupt-polling/hijacking/RDY behaviour (issue
 | DMA | `crates/nes/src/dma.rt` | `start_dmc_enable_delay` (`odd_cycle ? 3 : 2`) | `3`/`2` | `2`/`1`: fail (1 AC: `Delta Modulation Channel` `fail L`) | `4`/`3`: pass | **pinned one way** (≥ 3/2) |
 | DMA | `crates/nes/src/dma.rt` | `start_dmc_disable` (`odd_cycle ? 3 : 2`) | `3`/`2` | `2`/`1`: fail (1 AC: `Explicit DMA Abort` `fail 2`) | `4`/`3`: fail (1 AC: `Explicit DMA Abort` `fail 2`) | **pinned** |
 | DMA | `crates/nes/src/dma.rt` | `finish_dmc_read` `dmc_after_load` | `3` | `2`: fail (1 AC: `Implicit DMA Abort` `fail 2`; 2 synth) | `4`: fail (1 AC: `Implicit DMA Abort` `fail 2`; 2 synth) | **pinned** |
-| PAL | `crates/nes/src/clock.rt` | PAL `read_at` | `7` | `6`: pass `pal_apu_tests` | `8`: pass `pal_apu_tests` | **not pinned** |
-| PAL | `crates/nes/src/clock.rt` | PAL `write_at` | `9` | `8`: pass `pal_apu_tests` | `10`: pass `pal_apu_tests` | **not pinned** |
+| PAL | `crates/nes/src/clock.rt` | PAL `read_at` | `7` | `6`: pass `pal_apu_tests` | `8`: pass `pal_apu_tests` | **not pinned** (`pal_apu_tests`) |
+| PAL | `crates/nes/src/clock.rt` | PAL `write_at` | `14` (was `9`) | `9`: fail `nmi_sync/demo_pal.nes` (1 px left); `13`: fail `demo_pal` at `alignment=4` (`x=81`) | `15`: blocked by `TimingInstantsOrdered` (`write_at < lines_at = 15`) | **pinned** (`nmi_sync/demo_pal.nes` + `test_pal_and_ntsc_ppumask_write_instant_dot`) |
 | PAL | `crates/nes/src/clock.rt` | PAL `lines_at` | `15` | `14`: pass `pal_apu_tests` | `16`: pass `pal_apu_tests` | **not pinned** |
 | PAL | `crates/ppu/src/timing.rt` | PAL `lines_per_frame` / `pre_render_line` | `312` / `311` | `311` / `310`: pass `pal_apu_tests` (2 synth fail) | `313` / `312`: pass `pal_apu_tests` (1 synth fail) | **not pinned on HW** |
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh dot parity `(dot & 1) == 0` | even | odd: pass `test_ppu_regions.py` | — | **not pinned** |
