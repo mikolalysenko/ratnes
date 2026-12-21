@@ -1,127 +1,301 @@
-# Sweep: ratnes against three references
+# Sweep: ratnes against Mesen (and all-games boot sweep)
 
 > **Another emulator is not hardware.** Agreement with Mesen 2.1.1, FCEUmm, or Nestopia pins
 > nothing and removes no `UNPINNED` mark. Disagreements are leads; hardware test ROMs and hardware
 > documentation settle who is right.
 
-> **Partly stale.** When this sweep ran, Mesen 2.1.1 was choosing input devices from its game
-> database and from NES 2.0 headers whatever port types it was given, so a game that shipped
-> with a paddle or a four-player adapter was compared with different hardware attached. At
-> least two of the commercial leads below are that and nothing else (they vanish with
-> `--nes.autoConfigureInput=false`, which `tools/compare` now always passes).
->
-> **Each of the eleven leads has since been taken down to its first different instruction**
-> in [compare-leads.md](compare-leads.md), against Mesen only. One was a defect here (the
-> MMC6 RAM enables, read as MMC3's; fixed since, with a synthetic test, and not yet re-run
-> against that trace). Two came from the input device Mesen attached, three from when a
-> reset or the first input was applied by the harness, and five move with the power-on
-> clock alignment, which no source fixes ([issue #14](https://github.com/mikolalysenko/ratnes/issues/14)).
-> Read the lead counts below as what the sweep printed, not as eleven defects.
+> **Scope note (partly rerun on current `main`).** The published TASVideos sweep, all seven
+> commercial leads from [compare-leads.md](compare-leads.md), the round-2 1,702-ROM boot sweep
+> (Section 4), and the targeted World 3-1 lag investigation of *Super Mario Bros.* `#1962` and
+> `#3728` (Section 2, rerun on `cf0d25e` after the pre-render dot-1 warm-up fix) have been run on
+> current `main` against **Mesen 2.1.1** with `--nes.autoConfigureInput=false` and explicit
+> `--timeout=<N>`. This note remains because the historical 120-ROM comparison batch against
+> Mesen, the FCEUmm and Nestopia references, and 25 long (`>62k`-frame) cached publications plus
+> 2 duplicate `>100k`-frame mapper-23 publications were **not** rerun in this pass. Per-game raw
+> traces and JSON summaries live under `~/.cache/ratnes/work/tassweep/`.
 
-This document summarizes the multi-emulator sweep produced by `tools/compare/sweep/` on
-`main` as it was after `acc8` (AccuracyCoin 146 of 147). Raw traces are deleted immediately after each
-comparison; only compact per-run JSON summaries and 5-frame diff windows are retained under
-`~/.cache/ratnes/work/harness/sweep/`.
+No private ROM filenames, hashes, or commercial-game RAM/ROM addresses or disassembly appear in
+this document: published runs are identified by TASVideos publication ID and game title only.
 
-No private ROM filenames or hashes from `matches.json` appear in this document: published runs are
-identified by TASVideos publication ID and game title.
+## 1. Current-main published sweep summary (vs Mesen 2.1.1)
 
-## Method
+- **Runs completed**: **71** (`64` full published TASVideos runs totaling **2,064,370 frames**
+  with zero truncation — `38` `.fm2` and `26` `.bk2` — plus `7` commercial 600-frame lead
+  rechecks totaling **4,200 frames**).
+- **Zero crashes / zero freezes / zero job errors**: `71 / 71` runs had active RAM changes after
+  frame 2 in both `ratnes` and Mesen (`ratnes-fast` on the builder, `3` builder runs total;
+  `ratnes` ran at `power-on.alignment=0`, `ram=fill:00`, `input_offset=0`; Mesen ran with
+  `--nes.autoConfigureInput=false`, two standard pads, `AllZeros`, fixed alignment, and explicit
+  `--timeout=<N>`).
+- **Zero new confirmed `ratnes` hardware defects**: the single defect from the earlier sweep
+  (**StarTropics / MMC6 RAM protection**) is **confirmed fixed** (`598/600` non-stack equal,
+  final frame equal; the 72-byte cartridge PRG-RAM open-bus failure at frame 15 / instruction
+  26,474 is gone).
+- **BK2 import check (`tools/movie/bk2_to_rnm.py`)**: agreed with `tools/compare/corpus/movies.py`
+  with **0 diffs** across all 27 convertible cached `.bk2` movies and all 5 newly fetched
+  mapper-11/23/69/71 `.bk2` movies. Two valid NesHawk `.bk2` edge cases discovered during the
+  sweep (`#4367` empty `LogKey:`; `#4543` localized Chinese `LogKey:`) were subsequently fixed on
+  `main`.
+- **Harness fixes**: `tools/compare/mesen_trace.py` and `tools/compare/tracediff/runner.py` now
+  pass `--timeout=<N>` to Mesen `--testrunner` (avoiding its 100 s exit-255 default);
+  `SUPPORTED_MAPPERS` in `tools/compare/sweep/published.py`, `commercial.py`, and
+  `tools/compare/corpus/build_manifests.py` lists all 16 supported mappers (`0, 1, 2, 3, 4, 7,
+  11, 13, 21, 22, 23, 25, 34, 66, 69, 71`); `published.py` resolves `hard_cases:<game>` keys and
+  `build_manifests.py` refuses cross-region name fallbacks.
+- **Open harness defect**: on macOS, Mesen 2.1.1 loads and persists battery-backed `.sav` files
+  in `~/Library/Application Support/Mesen2/Saves/` (ignoring `$HOME`), contaminating **11 runs**
+  with non-zero stale SaveRAM (`#1834` *Wizardry III*, `#3135`, `#3930`, `#4234`, `#4468`, `#4521`,
+  `#4523`, `#4546`, `#6389`, `#6460`, and commercial *StarTropics*). In `#1834`, `tracediff`
+  directly caught a read from the cartridge's PRG-RAM window returning a non-zero stale byte in
+  Mesen vs `$00` in `ratnes`.
 
-- **References**:
-  - **Mesen 2.1.1** via `tools/compare/mesen_trace.py` (`--nes.*` explicit flags, zeroed RAM,
-    `inputPolled` at scanline 241 dot 0).
-  - **FCEUmm** and **Nestopia 2.0.0** via `tools/compare/libretro/trace.py` using the pinned
-    commits and options in `tools/compare/libretro/pins.json` (zeroed RAM, opposite D-pad
-    directions `L+R`/`U+D` allowed via option or patch).
-- **Per-run offset calibration** (`tools/compare/sweep/published.py`):
-  - Checks the SMB-calibrated defaults (`mesen=0`, `nestopia=0`, `fceumm=+1`) first on
-    `min(frames, 2500)` frames allowing record shifts in `-2..+2`; if all three references agree
-    outside the stack page (`$0100-$01FF`) across the calibration prefix, keeps those defaults.
-  - Otherwise sweeps `-2..+2` for Nestopia and FCEUmm (then Mesen if needed), maximizing longest
-    non-stack run before a lasting difference, then total non-stack equal frames, then raw equal
-    frames, breaking ties toward `(0, 0, +1)`.
-  - `ratnes` ran at `input_offset = 0`; when all three references converged to a non-zero shared
-    shift `D` (with `fceumm = D + 1`), any lead appearing on controller/input bytes is flagged as
-    an **`offset_mismatch`** rather than an emulation lead.
-- **Definition of a lead**: a lasting difference outside `$0100-$01FF` (using the same blip filter
-  as `docs/compare.md`) where the three references agree with each other and `ratnes` stands alone.
-- **Builder limits**: `ratnes-fast` ran with 2 concurrent processes inside each `tools/builder.sh
-  run` call (`builder_parallel.py`), capped at **60,000 frames** per run, under 10 minutes per
-  chunk.
+### Corpus accounting
 
-## 1. Super Mario Bros. published runs (`pads/smb`, 22 pads)
+| Corpus slice | Total | Ran (full) | Skipped | Not run (`>62k` / dup) | Notes |
+|---|---:|---:|---:|---:|---|
+| Cached (`smb` + `extreme` + `hard_cases`) | 92 | 53 | 14 | 25 | Skipped: 9 `SubNESHawk`/`subframe_input` (incl. `#6012`), 2 binary `.fm3` (`#4064`, `#4151`), 2 PAL vs missing PAL ROM (`#2671`, `#6622`), 1 Four Score (`#2197`) |
+| Newly supported mappers (`11, 13, 21, 22, 23, 25, 34, 66, 69, 71`) | 21 | 11 | 8 | 2 | Skipped: 5 legacy (`.fcm`/`.bkm`/`.fm3`: `#503`, `#905`, `#1087`, `#2655`, `#3230`), 1 Zapper (`#2189`), 2 wrong-version name matches (`#2193`, `#6038`); not run: `#7463`, `#7475` (2p twins of `#4940`) |
+| **Published total** | **113** | **64** | **22** | **27** | Mappers `13, 21, 22, 25` have 0 matching current TASVideos publications; `66` has only Zapper `#2189` |
 
-Out of 22 converted `.pad` files:
-- **8 full runs** under 60,000 frames completed in this sweep (all 8 finished within the cap).
-- **2 FDS runs** (`#1365`, `#7167`) are unmatched in the cartridge index (FDS not supported).
-- **12 runs exceed 60,000 frames** and were not yet run in this pass (all would be capped at 60,000
-  frames): `#1331` (67,579), `#1349` (67,412), `#1895` (91,953), `#1962` (67,203), `#2676` (91,303),
-  `#2977` (94,369), `#3648` (71,519), `#3665` (67,157), `#3728` (67,116), `#4313` (71,437),
-  `#6012` (5,788,209 — also `starts_from_savestate,subframe_input`), `#6555` (65,123).
+Not run in this pass (25 cached publications `>62k` frames): `#2867` (62,839), `#4267` (69,421),
+`#3124` (78,030), `#3232` (80,383), `#3992` (82,930), `#3747` (83,865), `#2878` (86,113),
+`#3289` (88,928), `#4715` (89,471), `#2676` (91,303), `#1895` (91,953), `#2977` (94,369),
+`#1939` (104,736), `#4767` (114,912), `#4367` (126,132), `#5187` (136,742), `#1997` (146,666),
+`#3254` (163,831), `#3028` (167,092), `#5294` (182,180), `#7172` (194,042), `#4425` (226,022),
+`#2835` (232,996), `#2079` (252,276), `#2015` (276,307).
 
-| Pub | Branch / note | Frames | Offsets (`M/N/F/R`) | Refs agree (non-stack) | Lead | Ending (mode/world/area) |
-|---:|---|---:|---|---:|---|---|
-| `#1330` | warps (FCEUX 2.0.2) | 17,868 | `-1/-1/0/0` (rechecked at `0/0/+1`) | `17,866/17,867` at `0/0/+1` | none at `0/0/+1`\* | Yes: all 4 reach `02/07/03` at `17,866` (`17,867` FCEUmm) |
-| `#1332` | warps, walkathon | 24,471 | `0/0/+1/0` | `24,469/24,470` | none | Yes: all 4 reach `02/07/03` at `24,469` (`24,470` FCEUmm) |
-| `#1715` | warps (current) | 17,867 | `0/0/+1/0` | `17,865/17,866` | none | Yes: all 4 reach `02/07/03` at `17,865` (`17,866` FCEUmm) |
-| `#4444` | minimum A presses | 37,524 | `0/0/+1/0` | `37,522/37,523` | none | Yes: all 4 reach `02/07/03` at `37,522` (`37,523` FCEUmm) |
-| `#6313` | minimum presses | 20,916 | `-1/-1/0/0` (rechecked at `0/0/+1`) | `20,914/20,915` at `0/0/+1` | none at `0/0/+1`\* | Final `01/07/03` (8-4) in all 4 (movie ends before mode `02`) |
-| `#6622` | warps (`pal` movie vs NTSC ROM) | 14,759 | `0/0/+1/0` | `14,753/14,758` | none | No: all 4 stay in `01/00/00` (1-1; region mismatch) |
-| `#6785` | minimum presses (current) | 20,894 | `-1/-1/0/0` (rechecked at `0/0/+1`) | `20,892/20,893` at `0/0/+1` | none at `0/0/+1`\* | Final `01/07/03` (8-4) in all 4 (movie ends before mode `02`) |
-| `#6972` | warps, walkathon (current) | 24,428 | `0/0/+1/0` | `24,426/24,427` | none | Yes: all 4 reach `02/07/03` at `24,426` (`24,427` FCEUmm) |
+### Counts per mapper and per class (64 published runs)
 
-\* `#1330`, `#6313`, and `#6785` ran before the default-offset fast path was added to
-`published.py`; their initial auto-calibration picked `-1/-1/0` on the idle/reset title screen
-while `ratnes` ran at `0`. Re-checking all three references at `0/0/+1` matched `ratnes`'s exact
-final state (`02/07/03` at `17,866`, `01/07/03`, and `01/07/03`) with zero lasting non-stack
-disagreement across the three references.
+| Mapper | Runs | `identical` | `stack_only` | `blip_only` | `diverges` | Phase / NMI / `$2002` / DMA | Phase + stale `.sav` | Harness: stale `.sav` | Harness: reset | Unresolved (no split in prefix) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 19 | 8 | 2 | 5 | 4 | 3 | 0 | 0 | 0 | 1 |
+| 1 | 10 | 0 | 0 | 0 | 10 | 3 | 4 | 0 | 2 | 1 |
+| 2 | 2 | 0 | 0 | 0 | 2 | 1 | 0 | 0 | 0 | 1 |
+| 3 | 1 | 0 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 |
+| 4 | 13 | 0 | 2 | 0 | 11 | 2 | 1 | 1 | 2 | 5 |
+| 7 | 8 | 0 | 1 | 0 | 7 | 4 | 0 | 0 | 2 | 1 |
+| 11 | 4 | 0 | 0 | 1 | 3 | 3 | 0 | 0 | 0 | 0 |
+| 23 | 2 | 0 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 |
+| 34 | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 1 |
+| 69 | 2 | 0 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 |
+| 71 | 2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 1 | 1 |
+| **Total** | **64** | **8** | **5** | **6** | **45** | **21** | **5** | **1** | **7** | **11** |
 
-## 2. Extreme runs (`pads/extreme`, 26 pads)
+*(Also 7 commercial lead rechecks: `2` match [`stack_only`/`blip_only`], `3` phase / NMI /
+`$2002`, `1` phase + stale `.sav` [*StarTropics*], `1` unresolved past 60,000-instruction prefix
+[*3-D WorldRunner*, previously traced to startup NMI in [compare-leads.md](compare-leads.md)].)*
 
-All **21 unique runnable runs** completed (4 skipped: `#4065` and `#4135` are mapper 5 unsupported,
-`#2636` and `#5414` unmatched; `#6012` is duplicated in `smb` and skipped due to
-`starts_from_savestate,subframe_input` / 5.79M frames).
+**`power-on.alignment` probes (`0..3` on `ratnes`)**: 17 non-reset divergences were probed
+directly. Seven moved with `alignment` (marked `*` in Section 3); in particular, `#4349`
+(*Marble Madness*) flips from `diverges@15` (`al=0,1`) to **`stack_only` (`20/20`)** at `al=2,3`,
+and `#2601` (*Mega Man*) flips from `blip@1595` (`al=0`) to **`stack_only` (`1600/1600`)** at
+`al=1,2,3`.
 
-| Pub | Game | M | Frames | Offsets (`M/N/F/R`) | Refs agree | Lead | Classification |
-|---:|---|---:|---:|---|---:|---|---|
-| `#1834` | Wizardry III: Legacy of Llylgamyn | 4 | 772 | `0/0/+1/0` | `3/771` | none | noise floor (`soft_reset`) |
-| `#2601` | Mega Man | 2 | 1,929 | `-1/-1/0/0` | `1,927/1,928` | `f=8` (12b) | offset mismatch (3 zero-page bytes `08/00`; `0/0/+1`: `594/599`) |
-| `#3050` | Super Mario Bros. 3 | 4 | 29,822 | `-2/-2/-1/0` | `29,791/29,821` | `f=11` (5b) | offset mismatch (4 zero-page bytes `10/00`) |
-| `#3135` | Cosmo Police: Galivan | 1 | 11,031 | `-1/-1/-1/0` | `7/11,030` | `f=50` (144b) | noise floor (`soft_reset`) |
-| `#3528` | Battletoads | 7 | 3,345 | `-1/-1/0/0` | `9/3,344` | `f=2344` (670b) | noise floor (refs disagree at `f=4/14`) |
-| `#3930` | Shadowgate | 4 | 15,451 | `-2/-2/-1/0` | `14,591/15,450` | `f=251` (2b) | offset mismatch (2 zero-page bytes `80/00, 10/00`) |
-| `#4032` | Super Mario Bros. 3 | 4 | 2,201 | `+1/+1/+2/0` | `2,194/2,200` | `f=11` (2b) | offset mismatch (2 zero-page bytes `80/00`; `0/0/+1`: `599/599`) |
-| `#4468` | Final Fantasy | 1 | 5,798 | `-2/0/+1/0` | `2/5,796` | none | noise floor (`soft_reset`) |
-| `#4521` | Final Fantasy II | 1 | 16,759 | `0/-2/-2/0` | `6/16,756` | **`f=4` (1b)** | **real 3v1 lead** (1 zero-page byte `00/88`, see §5) |
-| `#4523` | Final Fantasy III | 4 | 21,315 | `+2/-2/-2/0` | `10/21,312` | **`f=4` (1b)** | **real 3v1 lead** (1 zero-page byte `9E/81`, see §5) |
-| `#4546` | Hokuto no Ken 3 | 1 | 4,523 | `+1/-2/-1/0` | `12/4,522` | `f=3` (1b) | noise floor (`0/0/+1`: `22/599` refs agree) |
-| `#4554` | Super Mario Bros. 3 | 4 | 617 | `0/0/+1/0` | `616/616` | none | clean (`subframe_input`) |
-| `#4567` | Super Mario Bros. 3 | 4 | 126 | `0/0/+1/0` | `125/125` | none | clean (`subframe_input`) |
-| `#5273` | Dragon Warrior | 3 | 28,092 | `0/0/+1/0` | `4/28,091` | none | noise floor (`subframe_input`) |
-| `#5765` | SWAT | 2 | 2,041 | `+1/-1/0/0` | `2,030/2,039` | none | clean (`subframe_input`) |
-| `#5780` | Kaettekita! Gunjin Shougi | 1 | 1,881 | `-1/-1/0/0` | `1,873/1,880` | `f=8` (3b) | offset mismatch (3 zero-page bytes `80/00`; `0/0/+1`: `596/599`) |
-| `#6260` | Wizardry | 1 | 3,012 | `-1/-1/-2/0` | `0/3,010` | none | noise floor (`subframe_input,soft_reset`) |
-| `#6389` | Kirby's Adventure | 4 | 2,044 | `-2/0/+1/0` | `2/2,042` | none | noise floor (`soft_reset`) |
-| `#6460` | Hokuto no Ken 4 | 1 | 26,114 | `-1/-2/-1/0` | `16/26,113` | none | noise floor |
-| `#7280` | Super Mario Bros. 2 (U) | 4 | 2,427 | `0/0/+1/0` | `2,425/2,426` | none | clean (`subframe_input`) |
-| `#7461` | Solar Jetman | 7 | 3,325 | `+2/-1/0/0` | `4/3,322` | none | noise floor (`soft_reset`) |
+## 2. Super Mario Bros. endings (15 full runs) and `#1962`/`#3728` World 3-1 lag analysis
 
-## 3. Hard cases (`pads/hard_cases`, 68 supported runs)
+- **8 / 15 `identical`** (`#1330`, `#1332`, `#1715`, `#4444`, `#6313`, `#6555`, `#6785`, `#6972`):
+  all 6 runs that reach the World 8-4 ending do so on the exact same frame in both emulators;
+  `#6313` and `#6785` stop identically in World 8-4 (movie ends before the ending sequence).
+- **5 / 15 `blip_only`** (`#1331`, `#1349`, `#3648`, `#3665`, `#4313`): every non-stack blip
+  across all 5 runs (12 single-frame, single-byte blips in 340,770 frames) is a sample-point race
+  (`scanline 241 dot 0` vs `dot 1`) on one OAM-buffer byte. All 5 reach the World 8-4 ending on
+  the exact same frame as Mesen.
+- **2 / 15 `diverges`** (`#1962`, `#3728`, warpless): bit-for-bit identical (including stack)
+  between `ratnes` (`al=0`) and Mesen baseline through World 3-1 (`f = 17,427` and `17,406`),
+  where a single lag frame flips in opposite directions (`ratnes` lags in `#1962`; Mesen lags in
+  `#3728`).
 
-7 additional fresh runs completed (14 unique hard-case runs covered in total including `#4567`,
-`#7461`, `#3528`, `#4468`, `#6622`, `#1715`, `#6785` above; 54 longer runs remain for future
-resumable passes using `tools/compare/sweep/published.py hard_cases`).
+Below, what `ratnes`, NESdev, and TASVideos establish on their own is separated from Mesen 2.1.1
+probe leads.
 
-| Pub | Game | M | Frames | Offsets (`M/N/F/R`) | Refs agree | Lead | Classification |
-|---:|---|---:|---:|---|---:|---|---|
-| `#1915` | Indiana Jones and the Last Crusade (Taito) | 1 | 10,670 | `-1/-1/-2/0` | `1,678/10,666` | none | clean (`dropped_frame_power_cycle`) |
-| `#3421` | Adventures of Lolo 2 | 4 | 7,212 | `+1/+1/+2/0` | `7,042/7,211` | `f=304` (3b) | offset mismatch (2 zero-page bytes `10/00`) |
-| `#4211` | Rollerblade Racer | 4 | 15,308 | `-1/-1/0/0` | `138/15,307` | **`f=4` (3b)** | **real 3v1 lead** (3 zero-page bytes, see §5) |
-| `#4349` | Marble Madness | 7 | 9,739 | `-1/-1/0/0` | `4,241/9,736` | **`f=3756` (11b)** | **real 3v1 lead** (1 frame behind refs, see §5) |
-| `#4850` | Balloon Fight | 0 | 8,794 | `-2/-2/-1/0` | `8,789/8,793` | `f=16` (47b) | offset mismatch (Start timing) |
-| `#4890` | Spot: The Video Game | 1 | 1,547 | `+1/0/+1/0` | `555/1,546` | none | clean |
-| `#7467` | Solar Jetman | 7 | 10,686 | `+2/-1/0/0` | `4/10,683` | none | noise floor (`soft_reset`) |
+### What `ratnes`, NESdev, and TASVideos establish
+
+1. **`ratnes` power-on sweep on `cf0d25e` (after the `630bb33` pre-render dot-1 warm-up fix)**:
+   replaying `#1962` (`67,203` frames) and `#3728` (`67,116` frames) across all four exposed
+   `power-on.alignment` values (`0..3`, default `ram=fill:00` and `palette=zero`) yields **0 / 8**
+   completions — and **every lag count, CPU cycle count, master clock count, and final state is
+   bit-for-bit identical to `192cb6f`** (before `630bb33`), because the game polls `$2002` through
+   two VBlanks before writing `$2000`/`$2001`/`$2005`/`$2006`, well past pre-render dot 1 of
+   frame 0:
+
+| Pub | `alignment` | Frames | Lag | CPU cycles (`cf0d25e`) | Changed vs `192cb6f`? | Reaches World 8-4 ending? |
+|---:|---:|---:|---:|---:|---|---|
+| `#1962` | `0`, `1` | 67,203 | 60 | 2,001,336,713 | no (exact match) | no (lags at World 3-1) |
+| `#1962` | `2`, `3` | 67,203 | 86 | 2,001,336,751 | no (exact match) | no (startup VBL suppressed) |
+| `#3728` | `0`, `1` | 67,116 | 69 | 1,998,745,843 | no (exact match) | no (passes 3-1; lags at World 4-3) |
+| `#3728` | `2`, `3` | 67,116 | 68 | 1,998,745,806 | no (exact match) | no (startup VBL suppressed) |
+
+   Earlier runs on `192cb6f` also tested `ram=stripes` (`al=0..3`), `ram=fill:ff` (`al=0`), and
+   `palette=blargg-nes` (`al=0`) — all 12 additional runs produced identical cycle/lag counts and
+   likewise did not finish (`0 / 20`). At `al=2, 3`, `ratnes` places the startup `$2002` poll on
+   `(241, 1)` (`CYC: 27,391`), suppressing the first VBlank flag and shifting startup by a frame.
+
+2. **Unexposed power-on hardware parameters in `ratnes` (NESdev rules)**:
+   - **Hidden GET/PUT parity constant**: `Apu::power_on` (`crates/apu/src/lib.rt`) hardcodes
+     `odd_cycle = false`. Per [NESdev DMA](https://www.nesdev.org/wiki/DMA), *"At power-on,
+     whether the first CPU cycle is get or put is random"*; that parity decides whether an OAM DMA
+     write (`$4014`) stalls for `513` or `514` CPU cycles (`3` PPU dots difference).
+   - **Unexposed whole-dot CPU-PPU clock phase**: `Clock::power_on` (`crates/nes/src/clock.rt`)
+     reduces `alignment` mod 4 (`ppu_div = 4`), so `al=0 == al=1` and `al=2 == al=3` from cycle 1
+     onward (with `al=2, 3` shifting `read_at` relative to `lines_at` and failing timing tests),
+     and `PowerOn` exposes no `0..2` whole-dot CPU-PPU startup offset
+     ([nondeterminism.md](nondeterminism.md)). Per
+     [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_clock_alignment) and
+     [PPU power up state](https://www.nesdev.org/wiki/PPU_power_up_state), CPU-PPU clock alignment
+     is random at power-on/reset; because every NTSC CPU cycle is 3 PPU dots and every even+odd
+     rendering frame pair is `178,683 = 59,561 × 3` dots (`0 mod 3`), the `(dot mod 3)` phase
+     remains fixed across rendering frames, partitioning steady-state execution into **6
+     `(dot mod 3, GET/PUT parity)` classes**.
+   - Neither NESdev nor existing hardware test ROMs fix a single cold-power-on `(dot mod 3,
+     GET/PUT)` pair; a hardware test ROM measuring `(OAM DMA parity, sprite-0 hit dot mod 3,
+     $2002 VBL-suppression dot)` across power cycles and NES-001 resets is required to pin which
+     of the 6 classes real front-loading consoles reach.
+
+3. **What the TASVideos `Verified` flag asserts on `#1962` and `#3728`**:
+   - TASVideos defines the `Verified` flag (`https://tasvideos.org/Movies`,
+     `https://tasvideos.org/ConsoleVerification`, `https://tasvideos.org/Glossary`) simply as
+     *"Console-verified TASes - movies played back on a real console"* — *"(Specifically, if it
+     finishes without desyncing then it's considered verified.)"* Its requirements page
+     (`https://tasvideos.org/ConsoleVerification/Recording`) is an unfinished `TODO` stub and
+     codifies no rule on cold power-on vs hardware reset, console revision, or single-attempt
+     determinism.
+   - Both publications' actual verification records confirm that multiple attempts and non-cold
+     starts are permitted:
+     - `#1962` (`https://tasvideos.org/1962M`): the original 2015 verification (Forum Topic 12324,
+       post `#399151`) synced on **1 of 3 attempts** (*"the second time I ran the movie it desynced
+       on 2-1, and the third time it desynced 3-3"*), and the 2021 re-recording (YouTube
+       `ZM8g0Ezq6yk`) explicitly started from **the console's reset pin** rather than cold power-on.
+     - `#3728` (`https://tasvideos.org/3728M`): the 2018 verification (Forum Topic 20204, post
+       `#470231`, YouTube `nj16Dt5hAvQ`) was played back on a **Super Mario Bros. + Duck Hunt
+       multicart** (booting through a selection menu before starting the game).
+   - Therefore, `Verified` on `#1962` and `#3728` means **some** real-hardware startup or reset
+     alignment finishes each run — not that both necessarily share one fixed cold-power-on state,
+     and not that every power-on of an unmodified NES-001 finishes either run.
+
+### Mesen 2.1.1 probe leads (another emulator pins nothing)
+
+The findings below rest on `tracediff` and state-edit probes in Mesen 2.1.1; treat them as leads
+for the hardware test above, not as hardware truth.
+
+- **Exact parity match on World 3-1**: flipping only Mesen's initial GET/PUT parity
+  (`cpu.cycleCount = 8` instead of `7`) matches `ratnes` (`al=0`) on **all `56,782 / 56,782`
+  traced World 3-1 instructions** in `#1962` (`f = 17,424..17,430`) and **all `56,254 / 56,254`**
+  in `#3728` (`f = 17,403..17,409`) modulo a pure reporting offset (`cyc -1`, `dots -2`), and
+  reproduces `ratnes`'s full-run cycle counts and final state. Additionally aligning the reset dot
+  (`ppu.cycle = 19, cpu.cycleCount = 8`) matches all `46,566 / 46,566` startup instructions
+  (`f = 0..5`). This indicates no NMI, `$2002` suppression, sprite-0 hit, OAM DMA, or controller
+  strobe discrepancy between `ratnes` and Mesen on these frames once initial phase is matched.
+- **First bus split and lag-flip mechanism**: with reset dots aligned, the streams first diverge
+  at instruction `36,621` (frame 4) on the game's per-frame OAM DMA write (`$4014`), where
+  opposite GET/PUT parity gives a `513`- against a `514`-cycle DMA (`3` PPU dots earlier in
+  `ratnes` than in Mesen baseline). On World 3-1:
+  - In `#1962`, being `3` dots earlier makes the sprite-0 poll (`$2002`) miss sprite 0 hit
+    (`scanline 30, dot 91`) by 2 dots, forcing an extra 27-dot poll iteration that pushes the
+    end-of-NMI `$2002` read past `(241, 1)` (clearing VBL and dropping NMI → lag frame).
+  - In `#3728`, Mesen baseline's `3` dots later puts the end-of-NMI `$2002` read directly on
+    `(241, 0)` (the 1-dot VBL-suppression edge, dropping NMI → lag frame), while `ratnes` clears
+    World 3-1 and later misses the sprite-0 poll edge by 1 dot in World 4-3 (`f = 28,155`).
+- **6-orbit probe table (Mesen 2.1.1 lead only)**: sweeping all six `(dot mod 3, GET/PUT parity)`
+  classes via one-shot reset-entry state edits in Mesen 2.1.1 produces:
+
+| Orbit (`dot mod 3`, GET/PUT parity) | Mesen 2.1.1 probe | `#1962` (67,203f) | `#3728` (67,116f) |
+|---|---|---|---|
+| `(0, A)` | `ppu.cycle=21, cpu.cycleCount=7` | fails | fails |
+| `(0, B)` | `ppu.cycle=21, cpu.cycleCount=8` | finishes | finishes |
+| `(1, A)` | default `25/7` (`19/7`) | finishes | fails (World 3-1 lag) |
+| `(1, B)` | `25/8` (`19/8`; matches `ratnes al=0,1`) | fails (World 3-1 lag) | fails (World 4-3 lag) |
+| `(2, A)` | `ppu.cycle=20, cpu.cycleCount=7` | fails | fails |
+| `(2, B)` | `ppu.cycle=20, cpu.cycleCount=8` | fails | finishes |
+
+## 3. Full per-run results (published sweep vs Mesen 2.1.1)
+
+Asterisk (`*`) marks runs where changing `ratnes`'s `power-on.alignment` (`0..3`) altered the
+first differing frame or match count.
+
+### Published TASVideos runs (64)
+
+| Pub | Game | M | Fmt | Frames | Verdict | Equal (ns) | 1st ns | Fin | First diff (`tracediff`) | Class |
+|---:|---|---:|---|---:|---|---:|---:|---|---|---|
+| `#4850` | Balloon Fight | 0 | `.bk2` | 8,794 | `stack_only` | 8,793/8,794 | 8088 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#2313` | Spelunker | 0 | `.fm2` | 16,140 | `stack_only` | 16,140/16,140 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#1715` | Super Mario Bros. (warps) | 0 | `.fm2` | 17,867 | `identical` | 17,867/17,867 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#1330` | Super Mario Bros. (warps) | 0 | `.fm2` | 17,868 | `identical` | 17,868/17,868 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#6785` | Super Mario Bros. (minimum presses) | 0 | `.fm2` | 20,894 | `identical` | 20,894/20,894 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#6313` | Super Mario Bros. (minimum presses) | 0 | `.fm2` | 20,916 | `identical` | 20,916/20,916 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#6972` | Super Mario Bros. (warps, walkathon) | 0 | `.fm2` | 24,428 | `identical` | 24,428/24,428 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#1332` | Super Mario Bros. (warps, walkathon) | 0 | `.fm2` | 24,471 | `identical` | 24,471/24,471 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#2732` | Mario Bros. | 0 | `.fm2` | 25,660 | `diverges` | 323/25,660 | 6 | no | — | Unresolved (no split in prefix) |
+| `#6017` | Mario Bros. | 0 | `.fm2` | 27,632 | `diverges` | 966/27,632 | 6 | no | `interrupt` @ `26316` | Power-on phase / NMI / `$2002` |
+| `#4444` | Super Mario Bros. (minimum A presses) | 0 | `.fm2` | 37,524 | `identical` | 37,524/37,524 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#6555` | Super Mario Bros. (maximum score) | 0 | `.fm2` | 65,123 | `identical` | 65,123/65,123 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#3728` | Super Mario Bros. (warpless) | 0 | `.fm2` | 67,116 | `diverges` | 17,407/67,116 | 17407 | no | `timing_drift` @ `36621` (`$4014` DMA) / W3-1 `$2002` | Power-on GET/PUT & dot phase (see §2) |
+| `#3665` | Super Mario Bros. (warpless) | 0 | `.fm2` | 67,157 | `blip_only` | 67,155/67,157 | 24339 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#1962` | Super Mario Bros. (warpless) | 0 | `.fm2` | 67,203 | `diverges` | 17,428/67,203 | 17428 | no | `timing_drift` @ `36621` (`$4014` DMA) / W3-1 S0H | Power-on GET/PUT & dot phase (see §2) |
+| `#1349` | Super Mario Bros. (warpless) | 0 | `.fm2` | 67,412 | `blip_only` | 67,410/67,412 | 32850 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#1331` | Super Mario Bros. (warpless) | 0 | `.fm2` | 67,579 | `blip_only` | 67,575/67,579 | 17216 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#4313` | Super Mario Bros. (all items) | 0 | `.fm2` | 71,437 | `blip_only` | 71,434/71,437 | 18096 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#3648` | Super Mario Bros. (all items) | 0 | `.fm2` | 71,519 | `blip_only` | 71,518/71,519 | 51498 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#4890` | Spot: The Video Game | 1 | `.bk2` | 1,547 | `diverges` | 11/1,547 | 7 | no | `bus_read` @ `50377` | Power-on phase / NMI / `$2002` |
+| `#4546` | Hokuto no Ken 3: Shinseiki Souzou: Seiken Retsuden | 1 | `.bk2` | 4,523 | `diverges` | 4,517/4,523 | 6 | yes | `timing_drift` @ `7834` | Phase + stale `.sav` * |
+| `#4468` | Final Fantasy | 1 | `.bk2` | 5,798 | `diverges` | 2/5,798 | 2 | no | — | Harness: soft-reset timing |
+| `#1915` | Indiana Jones and the Last Crusade (Taito) | 1 | `.fm2` | 10,670 | `diverges` | 47/10,670 | 43 | no | `interrupt` @ `42537` | Power-on phase / NMI / `$2002` * |
+| `#3135` | Cosmo Police: Galivan | 1 | `.fm2` | 11,031 | `diverges` | 214/11,031 | 6 | no | `timing_drift` @ `27985` | Phase + stale `.sav` |
+| `#4521` | Final Fantasy II | 1 | `.fm2` | 16,759 | `diverges` | 4/16,759 | 4 | no | — | Harness: soft-reset timing |
+| `#4234` | Zelda II: The Adventure of Link | 1 | `.bk2` | 19,946 | `diverges` | 19,879/19,946 | 2 | yes | — | Phase + stale `.sav` |
+| `#6782` | Demon Sword | 1 | `.bk2` | 22,069 | `diverges` | 86/22,069 | 40 | no | — | Unresolved (no split in prefix) |
+| `#6460` | Hokuto no Ken 4: Shichisei Haken Den — Hokuto Shinken no Kanata e | 1 | `.bk2` | 26,114 | `diverges` | 632/26,114 | 11 | no | `bus_read` @ `9126` | Phase + stale `.sav` |
+| `#4543` | Teenage Mutant Ninja Turtles | 1 | `.bk2` | 56,264 | `diverges` | 292/56,264 | 2 | no | `bus_read` @ `16338` | Power-on phase / NMI / `$2002` |
+| `#2601` | Mega Man | 2 | `.fm2` | 1,929 | `diverges` | 1,923/1,929 | 1595 | yes | prefix ok (30,000) | Unresolved (no split in prefix) * |
+| `#3944` | Indiana Jones and the Last Crusade (UBI Soft) | 2 | `.bk2` | 29,432 | `diverges` | 1,159/29,432 | 8 | no | `interrupt` @ `35514` | Power-on phase / NMI / `$2002` |
+| `#3282` | Cybernoid: The Fighting Machine | 3 | `.bk2` | 16,729 | `diverges` | 39/16,729 | 39 | no | `bus_read` @ `24753` | Power-on phase / NMI / `$2002` * |
+| `#1834` | Wizardry III: Legacy of Llylgamyn | 4 | `.fm2` | 772 | `diverges` | 3/772 | 3 | no | `bus_read` @ `26835` | Harness: stale `.sav` |
+| `#6389` | Kirby's Adventure | 4 | `.bk2` | 2,044 | `diverges` | 3/2,044 | 3 | no | — | Harness: soft-reset timing |
+| `#3421` | Adventures of Lolo 2 | 4 | `.bk2` | 7,212 | `diverges` | 7,201/7,212 | 636 | yes | `bus_read` @ `16335` | Power-on phase / NMI / `$2002` * |
+| `#4211` | Rollerblade Racer | 4 | `.bk2` | 15,308 | `stack_only` | 15,308/15,308 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#3930` | Shadowgate | 4 | `.bk2` | 15,451 | `diverges` | 1,557/15,451 | 430 | no | — | Phase + stale `.sav` |
+| `#4344` | River City Ransom | 4 | `.fm2` | 18,897 | `diverges` | 18,388/18,897 | 466 | yes | — | Unresolved (no split in prefix) |
+| `#4523` | Final Fantasy III | 4 | `.fm2` | 21,315 | `diverges` | 4/21,315 | 4 | no | — | Harness: soft-reset timing |
+| `#2539` | River City Ransom | 4 | `.fm2` | 21,440 | `diverges` | 481/21,440 | 481 | no | — | Unresolved (no split in prefix) |
+| `#3050` | Super Mario Bros. 3 | 4 | `.fm2` | 29,822 | `diverges` | 11,598/29,822 | 3302 | no | — | Unresolved (no split in prefix) |
+| `#4612` | Low G Man: The Low Gravity Man | 4 | `.bk2` | 36,649 | `diverges` | 392/36,649 | 2 | no | `bus_read` @ `7827` | Power-on phase / NMI / `$2002` |
+| `#3922` | Super Mario Bros. 3 | 4 | `.fm2` | 37,521 | `diverges` | 37,504/37,521 | 4409 | yes | — | Unresolved (no split in prefix) |
+| `#7246` | The Young Indiana Jones Chronicles | 4 | `.bk2` | 38,455 | `stack_only` | 38,449/38,455 | 8318 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#6892` | Super Mario Bros. 3 | 4 | `.fm2` | 45,802 | `diverges` | 45,753/45,802 | 1665 | yes | — | Unresolved (no split in prefix) |
+| `#7461` | Solar Jetman: Hunt for the Golden Warpship | 7 | `.fm2` | 3,325 | `diverges` | 4/3,325 | 4 | no | — | Harness: soft-reset timing |
+| `#3528` | Battletoads | 7 | `.bk2` | 3,345 | `diverges` | 15/3,345 | 15 | no | `timing_drift` @ `16351` | Power-on phase / NMI / `$2002` |
+| `#4349` | Marble Madness | 7 | `.fm2` | 9,739 | `diverges` | 15/9,739 | 15 | no | `bus_read` @ `7827` | Power-on phase / NMI / `$2002` * |
+| `#7467` | Solar Jetman: Hunt for the Golden Warpship | 7 | `.fm2` | 10,686 | `diverges` | 4/10,686 | 4 | no | — | Harness: soft-reset timing |
+| `#4839` | Ironsword: Wizards & Warriors II | 7 | `.bk2` | 25,786 | `stack_only` | 25,785/25,786 | 7976 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#4610` | Time Lord | 7 | `.bk2` | 35,273 | `diverges` | 1,035/35,273 | 3 | no | `timing_drift` @ `16348` | Power-on phase / NMI / `$2002` |
+| `#4271` | Battletoads | 7 | `.bk2` | 38,500 | `diverges` | 15/38,500 | 15 | no | — | Unresolved (no split in prefix) |
+| `#3347` | Cobra Triangle | 7 | `.bk2` | 60,323 | `diverges` | 56,530/60,323 | 11 | yes | `timing_drift` @ `16352` | Power-on phase / NMI / `$2002` |
+| `#3212` | Bible Buffet | 11 | `.bk2` | 12,818 | `diverges` | 3/12,818 | 3 | no | `bus_read` @ `24778` | Power-on phase / NMI / `$2002` |
+| `#2717` | Silent Assault | 11 | `.fm2` | 19,646 | `diverges` | 98/19,646 | 9 | no | `timing_drift` @ `37800` | Power-on phase / NMI / `$2002` |
+| `#4512` | Wally Bear and the NO! Gang | 11 | `.bk2` | 22,935 | `diverges` | 22,834/22,935 | 382 | yes | `bus_read` @ `18268` | Power-on phase / NMI / `$2002` |
+| `#3080` | The Adventures of Captain Comic | 11 | `.fm2` | 27,061 | `blip_only` | 27,060/27,061 | 13441 | yes | — | Match (`identical`/`stack`/`blip`) |
+| `#1337` | Kid Dracula | 23 | `.fm2` | 71,464 | `diverges` | 28/71,464 | 5 | no | `bus_read` @ `7827` | Power-on phase / NMI / `$2002` |
+| `#4940` | Konami Wai Wai World | 23 | `.bk2` | 109,218 | `diverges` | 204/109,218 | 12 | no | `interrupt` @ `23825` | Power-on phase / NMI / `$2002` |
+| `#3896` | Lizard | 34 | `.fm2` | 65,145 | `diverges` | 65,111/65,145 | 1134 | yes | prefix ok (50,000) | Unresolved (no split in prefix) |
+| `#7070` | Gimmick! | 69 | `.bk2` | 14,263 | `diverges` | 3,210/14,263 | 110 | no | `bus_read` @ `16336` | Power-on phase / NMI / `$2002` |
+| `#1546` | Gimmick! | 69 | `.fm2` | 27,912 | `diverges` | 2,340/27,912 | 10 | no | `bus_read` @ `16336` | Power-on phase / NMI / `$2002` |
+| `#6341` | Micro Machines | 71 | `.bk2` | 103,107 | `diverges` | 25,174/103,107 | 6 | no | prefix ok (50,000) | Unresolved (no split in prefix) |
+| `#1719` | Linus Spacehead's Cosmic Crusade | 71 | `.fm2` | 103,585 | `diverges` | 19/103,585 | 19 | no | prefix ok (50,000) | Harness: soft-reset timing |
+
+*(Twin notes: `#2732` *Mario Bros.* shares the exact `fd=6` split of `#6017` [`interrupt` @
+`26,316`]; `#4271` *Battletoads* shares the exact `fd=15` split of `#3528` [`timing_drift` @
+`16,351`].)*
+
+### Commercial lead rechecks (7, 600 frames each)
+
+| Game | M | Frames | Verdict | Equal (ns) | 1st ns | Fin | First diff (`tracediff`) | Class |
+|---|---:|---:|---|---:|---:|---|---|---|
+| 720 Degrees (USA) | 1 | 600 | `diverges` | 288/600 | 8 | no | `timing_drift` @ `52296` | Power-on phase / NMI / `$2002` * |
+| 3-D WorldRunner (USA) | 2 | 600 | `diverges` | 309/600 | 17 | no | prefix ok (60,000) | Unresolved (no split in prefix) |
+| DuckTales (USA) | 2 | 600 | `diverges` | 4/600 | 4 | no | `bus_read` @ `7827` | Power-on phase / NMI / `$2002` |
+| Arkanoid (USA) | 3 | 600 | `stack_only` | 600/600 | — | yes | — | Match (`identical`/`stack`/`blip`) |
+| Mega Man 3 (USA) | 4 | 600 | `diverges` | 167/600 | 6 | no | `interrupt` @ `53495` | Power-on phase / NMI / `$2002` |
+| StarTropics (USA) | 4 | 600 | `diverges` | 598/600 | 5 | yes | `interrupt` @ `25351` | Phase + stale `.sav` |
+| A Nightmare on Elm Street (USA) | 7 | 600 | `blip_only` | 599/600 | 518 | yes | — | Match (`identical`/`stack`/`blip`) |
 
 ## 4. All-games boot sweep (round 2: 1,702 ROMs across 16 supported mappers)
 
