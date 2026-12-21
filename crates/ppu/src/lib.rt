@@ -196,10 +196,10 @@ pub struct Ppu {
     /// Cooldown in dots after a non-rendering $2007 read (0..=6).
     /// https://www.nesdev.org/wiki/PPU_registers#PPUDATA
     pub ppudata_read_cooldown: u8,
-    /// Two-dot video output pipeline holding muxed palette indices (0..=31)
-    /// before grayscale/emphasis are applied at the DAC stage.
+    /// Two-dot video output pipeline holding the pixel in front and the
+    /// one it covers (`mux_layers`) before the layer enables, grayscale/emphasis are applied at the DAC stage.
     /// https://www.nesdev.org/wiki/PPU_rendering
-    pub out_pipe: [u8; 2],
+    pub out_pipe: [u16; 2],
     /// Armed when rendering is disabled during visible OAM2 clear/fetch;
     /// applied on dot 1 of a rendering scanline.
     /// https://www.nesdev.org/wiki/PPU_errata
@@ -240,7 +240,7 @@ pub struct Ppu {
     ghost v_copy_delay_ok: { v_copy_delay ≤ 3 },
     ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 12 },
     ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 6 },
-    ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 31) × (get_or out_pipe 1 0 ≤ 31) },
+    ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 511) × (get_or out_pipe 1 0 ≤ 511) },
 }
 
 impl Ppu {
@@ -298,7 +298,7 @@ impl Ppu {
             bus_data: 0,
             ppudata_read_pending: 0,
             ppudata_read_cooldown: 0,
-            out_pipe: [0u8; 2],
+            out_pipe: [0u16; 2],
             oam_corrupt_pending: false,
             io_latch: 0,
             latch_age: [0u64; 8],
@@ -375,7 +375,7 @@ impl Ppu {
         self.bus_data = 0;
         self.ppudata_read_pending = 0;
         self.ppudata_read_cooldown = 0;
-        self.out_pipe = [0u8; 2];
+        self.out_pipe = [0u16; 2];
         self.oam_corrupt_pending = false;
         self.odd_frame = false;
         self.odd_skip_latched = false;
@@ -913,18 +913,12 @@ impl Ppu {
                 }
             }
 
-            if bg_pix == 0 && spr_pix == 0 {
-                0
-            } else if bg_pix != 0 && (spr_pix == 0 || spr_behind) {
-                ((bg_pal as u16) << 2) | (bg_pix as u16)
-            } else {
-                0x10 | ((spr_pal as u16) << 2) | (spr_pix as u16)
-            }
+            mux_layers(bg_pix, bg_pal, spr_pix, spr_pal, spr_behind)
         };
 
         let delayed = self.out_pipe[0];
         self.out_pipe[0] = self.out_pipe[1];
-        self.out_pipe[1] = (pal_addr & 0x1F) as u8;
+        self.out_pipe[1] = pal_addr & 0x1FF;
         if x >= 2 {
             let out_x = x - 2;
             let pixel = if is_border_pixel(self.region, y, out_x) {
@@ -963,24 +957,43 @@ impl Ppu {
     }
 }
 
+/// The entry of `out_pipe` for one dot, as if both layers were on: the palette
+/// index of the pixel in front in bits 0-4, and in bits 5-8 the low four bits of
+/// the index of the opaque pixel it covers (`0` when it covers none).
+/// `gate_pipe_pixel` needs the covered pixel when the layer in front is off.
+/// https://www.nesdev.org/wiki/PPU_rendering#Preface
+fn mux_layers(bg_pix: u8, bg_pal: u8, spr_pix: u8, spr_pal: u8, behind: bool) -> u16
+    ensures { result < 512 }
+    ensures sem { result ≡ specs.mux_layers bg_pix bg_pal spr_pix spr_pal behind }
+{
+    let bg = if bg_pix == 0 { 0 } else { (((bg_pal as u16) << 2) | (bg_pix as u16)) & 0x0F };
+    let spr = if spr_pix == 0 { 0 } else { (((spr_pal as u16) << 2) | (spr_pix as u16)) & 0x0F };
+    if spr_pix == 0 || (bg_pix != 0 && behind) {
+        bg + spr * 32
+    } else {
+        16 + spr + bg * 32
+    }
+}
+
 /// Gates BG/sprite enable bits (`$2001` bits 3-4) where a pixel leaves `out_pipe`
 /// while rendering is active (leaving backdrop-override entries untouched when
 /// rendering is off). Pinned by `scanline/scanline.nes` and `scanline-a1/scanline.nes`.
-/// Approximation: with a 5-bit `out_pipe`, a BG pixel obscuring a behind-BG sprite
-/// blanks to backdrop 0 rather than exposing the sprite.
+/// A layer that is off is transparent, so the opaque pixel of the other layer
+/// shows through where the hidden one would have covered it.
 /// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 /// https://www.nesdev.org/wiki/PPU_rendering
-fn gate_pipe_pixel(rendering: bool, delayed: u8, mask: u8) -> u16
+fn gate_pipe_pixel(rendering: bool, delayed: u16, mask: u8) -> u16
     ensures { result < 32 }
     ensures sem { result ≡ specs.gate_pipe_pixel rendering delayed mask }
 {
-    let d = (delayed & 0x1F) as u16;
+    let d = delayed & 0x1F;
+    let under = (delayed >> 5) & 0x0F;
     if !rendering {
         d
     } else if (d & 0x10) != 0 && (mask & 0x10) == 0 {
-        0
+        if (mask & 0x08) == 0 { 0 } else { under }
     } else if (d & 0x10) == 0 && (d & 0x03) != 0 && (mask & 0x08) == 0 {
-        0
+        if (mask & 0x10) == 0 || under == 0 { 0 } else { 16 + under }
     } else {
         d
     }

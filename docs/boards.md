@@ -2,7 +2,7 @@
 
 All cartridge boards live under `crates/cart/src/board/`, have functional specifications in
 `crates/cart/specs/Boards.antt` and `crates/cart/specs/Cart.antt`, byte-range lemmas in
-`crates/cart/specs/Range.antt` (not yet for the single-latch boards), and canonical savestate codecs in `crates/cart/src/state.rt` /
+`crates/cart/specs/Range.antt` (not yet for the single-latch and register-file boards), and canonical savestate codecs in `crates/cart/src/state.rt` /
 `crates/cart/specs/StateCodec.antt`.
 
 | Mapper | Submappers | Board / Chip | PRG Banking | CHR Banking | Mirroring | Bus Conflicts | IRQ | Power-On State | Notes / NESdev Reference |
@@ -66,6 +66,42 @@ Mapper 232 submapper 1 (Aladdin Deck Enhancer) swaps the outer bank's two bits. 
 of 72, 86 and 92 (uPD7756C) and of 241 (LPC) are not modelled. `tests/test_board_latch.py` checks
 the wiring against the wiki's register diagrams on synthetic images; no test from hardware covers
 these boards.
+
+## Register-file boards (`crates/cart/src/board/paged.rt`)
+
+Boards made of a chip that latches bank numbers, a nametable wiring and perhaps an interrupt
+counter. One state (`Paged`: sixteen bank registers, an index, a mode byte, a counter), one
+specification and one codec serve them all; `PagedKind` names the chip and its wiring. The
+registers power on at 0 (`UNPINNED`: undefined on hardware), except 65's PRG banks 0 and 1.
+
+| Chip | Mapper | PRG | CHR | Mirroring | IRQ |
+|---|---|---|---|---|---|
+| Namco 108 | [206](https://www.nesdev.org/wiki/INES_Mapper_206) | 8+8 KiB + fixed last 16; submapper 1: fixed 32 | 2+2+1+1+1+1 KiB | Header | — |
+| Namco 108 | [88](https://www.nesdev.org/wiki/INES_Mapper_088), [154](https://www.nesdev.org/wiki/INES_Mapper_154) | As 206 | As 206; `$1000-$1FFF` from the second 64 KiB | Header; 154: one screen, bit 6 | — |
+| Namco 108 | [95](https://www.nesdev.org/wiki/INES_Mapper_095) | As 206 | As 206 | Per nametable, from CHR bank bit 5 | — |
+| Namco 108 | [76](https://www.nesdev.org/wiki/INES_Mapper_076) | As 206 | Four 2 KiB | Header | — |
+| Namco 175, 340 | [210](https://www.nesdev.org/wiki/INES_Mapper_210) | 8+8+8 KiB + fixed last | Eight 1 KiB | 175: header; 340: register | — |
+| Jaleco SS 88006 | [18](https://www.nesdev.org/wiki/INES_Mapper_018) | 8+8+8 KiB + fixed last | Eight 1 KiB | Register | CPU cycles, down, 4/8/12/16 bits |
+| Sachen 74LS374N | [150](https://www.nesdev.org/wiki/INES_Mapper_150), [243](https://www.nesdev.org/wiki/INES_Mapper_243) | 32 KiB | 8 KiB | Register, incl. three nametables on one page | — |
+| Sachen 8259 | [137](https://www.nesdev.org/wiki/INES_Mapper_137), [138, 139, 141](https://www.nesdev.org/wiki/Sachen_8259) | 32 KiB | 137: four 1 KiB + fixed; 138/139/141: four 2 KiB, times 1/4/2 | Register, incl. three nametables on one page | — |
+| TXC 05-00002-010 | [36](https://www.nesdev.org/wiki/INES_Mapper_036), [132](https://www.nesdev.org/wiki/INES_Mapper_132), [173](https://www.nesdev.org/wiki/INES_Mapper_173) | 32 KiB; 173: fixed | 8 KiB | Header | — |
+| JV001 | [136](https://www.nesdev.org/wiki/INES_Mapper_136), [147](https://www.nesdev.org/wiki/INES_Mapper_147), [172](https://www.nesdev.org/wiki/INES_Mapper_172) | 32 KiB; 172: fixed | 8 KiB | Header; 172: register | — |
+| Irem G-101 | [32](https://www.nesdev.org/wiki/INES_Mapper_032) | 8+8 KiB + fixed last 16, `$8000`/`$C000` swap; submapper 1: no swap | Eight 1 KiB | Register; submapper 1: one screen | — |
+| Irem H3001 | [65](https://www.nesdev.org/wiki/INES_Mapper_065) | 8+8 KiB + fixed last 16, `$8000`/`$C000` swap | Eight 1 KiB | Register | CPU cycles, 16 bits, down to 0 |
+| Taito TC0190, TC0690 | [33](https://www.nesdev.org/wiki/INES_Mapper_033), [48](https://www.nesdev.org/wiki/INES_Mapper_048) | 8+8 KiB + fixed last 16 | 2+2+1+1+1+1 KiB | Register | 48: falls of PPU A12 |
+| Konami VRC1 | [75](https://www.nesdev.org/wiki/VRC1) | 8+8+8 KiB + fixed last | Two 4 KiB | Register | — |
+| Konami VRC3 | [73](https://www.nesdev.org/wiki/VRC3) | 16 KiB + fixed last | RAM | Header | CPU cycles, up, 16 or 8 bits |
+| Sunsoft 3 | [67](https://www.nesdev.org/wiki/INES_Mapper_067) | 16 KiB + fixed last | Four 2 KiB | Register | CPU cycles, 16 bits, down |
+
+- **Mapper 48's interrupt** follows a [hardware probe of the TC0690](https://forums.nesdev.org/viewtopic.php?t=18277):
+  the counter steps on every fall of PPU A12 between pattern table reads, with no filter, and
+  requests an interrupt when it wraps; `$C002`/`$C003` only mask it. A later post there says that one
+  game needs a write of `$C000` to acknowledge as well; the probe did not show that, so it is not
+  modelled. That nametable reads leave the last A12 level alone is `UNPINNED`.
+- Mapper 210 without a submapper is taken for a 175 when the header has a battery, else for a 340.
+- Not modelled: the ADPCM chip on some mapper 18 boards, and the extra CHR EPROM of one mapper 173 game.
+- `tests/test_board_paged.py` checks the wiring against the register diagrams on synthetic images; no
+  test from hardware covers these boards.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 

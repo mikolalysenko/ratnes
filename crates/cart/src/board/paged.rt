@@ -1,0 +1,570 @@
+//! Boards built from a register file: a chip that latches bank numbers, a nametable
+//! wiring and perhaps an interrupt counter. They differ in where each register answers
+//! and which bank each window takes, so one state serves them all, with one `PagedKind`
+//! per chip and wiring. Register writes are in `paged_write.rt`, interrupts in
+//! `paged_irq.rt`; this file holds the state and the memory map.
+//!
+//! PRG ROM is mapped in 8 KiB pages (four slots from $8000) and CHR in 1 KiB pages (eight
+//! slots from $0000), whatever the size of the board's own banks.
+//!
+//! - 206, 88, 95, 76, 154 (Namco 108): https://www.nesdev.org/wiki/INES_Mapper_206 and the
+//!   pages of the same name for the others
+//! - 210 (Namco 175 and 340): https://www.nesdev.org/wiki/INES_Mapper_210
+//! - 18 (Jaleco SS 88006): https://www.nesdev.org/wiki/INES_Mapper_018
+//! - 150, 243 (Sachen 74LS374N): https://www.nesdev.org/wiki/INES_Mapper_150,
+//!   https://www.nesdev.org/wiki/INES_Mapper_243
+//! - 137, 138, 139, 141 (Sachen 8259): https://www.nesdev.org/wiki/Sachen_8259,
+//!   https://www.nesdev.org/wiki/INES_Mapper_137
+//! - 36, 132, 173 (TXC 05-00002-010): https://www.nesdev.org/wiki/INES_Mapper_036,
+//!   https://www.nesdev.org/wiki/INES_Mapper_132, https://www.nesdev.org/wiki/INES_Mapper_173
+//! - 136, 147, 172 (JV001): https://www.nesdev.org/wiki/INES_Mapper_136,
+//!   https://www.nesdev.org/wiki/INES_Mapper_147, https://www.nesdev.org/wiki/INES_Mapper_172
+//! - 32 (Irem G-101), 65 (Irem H3001): https://www.nesdev.org/wiki/INES_Mapper_032,
+//!   https://www.nesdev.org/wiki/INES_Mapper_065
+//! - 33 (Taito TC0190), 48 (Taito TC0690): https://www.nesdev.org/wiki/INES_Mapper_033,
+//!   https://www.nesdev.org/wiki/INES_Mapper_048; 48's interrupt counter from a probe of the
+//!   chip, https://forums.nesdev.org/viewtopic.php?t=18277
+//! - 75 (Konami VRC1), 73 (Konami VRC3): https://www.nesdev.org/wiki/VRC1,
+//!   https://www.nesdev.org/wiki/VRC3
+//! - 67 (Sunsoft 3): https://www.nesdev.org/wiki/INES_Mapper_067
+//!
+//! The ADPCM chip on some boards of mapper 18 is not modelled.
+#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank};
+use super::{write_chr, write_prg_ram};
+use crate::Mirroring;
+
+const PAGE_8K: usize = 8192;
+const PAGE_1K: usize = 1024;
+
+/// The chip and its wiring, named after the iNES mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PagedKind {
+    M206,
+    /// Mapper 206 submapper 1: 32 KiB of PRG ROM wired straight to the CPU.
+    M206Fixed,
+    M88,
+    M95,
+    M76,
+    M154,
+    /// Mapper 210 submapper 1: Namco 175.
+    N175,
+    /// Mapper 210 submapper 2: Namco 340.
+    N340,
+    M18,
+    M150,
+    M243,
+    M137,
+    M138,
+    M139,
+    M141,
+    M36,
+    M132,
+    M173,
+    M136,
+    M147,
+    M172,
+    M32,
+    /// Mapper 32 submapper 1: one screen, and the mode register absent.
+    M32Single,
+    M65,
+    M33,
+    M48,
+    M75,
+    M73,
+    M67,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Paged {
+    pub kind: PagedKind,
+    /// The register index of chips that take one, else a second control byte.
+    pub sel: u8,
+    /// The mode, nametable or RAM-protect byte.
+    pub mode: u8,
+    /// Bank registers. `paged_write.rt` says which is which for each chip.
+    /// UNPINNED: undefined at power-on on hardware, except mapper 65's; they default to 0.
+    pub regs: [u8; 16],
+    /// Interrupt control bits, as the chip lays them out.
+    pub irq_ctl: u8,
+    pub irq_count: u16,
+    pub irq_latch: u16,
+    pub irq_pending: bool,
+    /// Mapper 48: PPU A12 at the last pattern table read.
+    pub a12_last: bool,
+}
+
+/// The wiring for a mapper number, or `None` if it isn't one of these boards.
+pub fn paged_kind(mapper: u16, nes2: bool, submapper: u8, battery: bool) -> Option<PagedKind>
+    ensures sem { result ≡ specs.paged_kind mapper nes2 submapper battery }
+{
+    match mapper {
+        18 => Some(PagedKind::M18),
+        32 => if nes2 && submapper == 1 { Some(PagedKind::M32Single) } else { Some(PagedKind::M32) },
+        33 => Some(PagedKind::M33),
+        36 => Some(PagedKind::M36),
+        48 => Some(PagedKind::M48),
+        65 => Some(PagedKind::M65),
+        67 => Some(PagedKind::M67),
+        73 => Some(PagedKind::M73),
+        75 => Some(PagedKind::M75),
+        76 => Some(PagedKind::M76),
+        88 => Some(PagedKind::M88),
+        95 => Some(PagedKind::M95),
+        132 => Some(PagedKind::M132),
+        136 => Some(PagedKind::M136),
+        137 => Some(PagedKind::M137),
+        138 => Some(PagedKind::M138),
+        139 => Some(PagedKind::M139),
+        141 => Some(PagedKind::M141),
+        147 => Some(PagedKind::M147),
+        150 => Some(PagedKind::M150),
+        154 => Some(PagedKind::M154),
+        172 => Some(PagedKind::M172),
+        173 => Some(PagedKind::M173),
+        206 => if nes2 && submapper == 1 { Some(PagedKind::M206Fixed) } else { Some(PagedKind::M206) },
+        // Without a submapper the battery tells the two chips' games apart (the page's notes).
+        210 => {
+            if (nes2 && submapper == 1) || (!(nes2 && submapper == 2) && battery) {
+                Some(PagedKind::N175)
+            } else {
+                Some(PagedKind::N340)
+            }
+        }
+        243 => Some(PagedKind::M243),
+        _ => None,
+    }
+}
+
+/// The value for one of four slots.
+fn pick(slot: usize, a: usize, b: usize, c: usize, d: usize) -> usize
+    ensures sem { result ≡ specs.paged_pick slot a b c d }
+{
+    match slot {
+        0 => a,
+        1 => b,
+        2 => c,
+        _ => d,
+    }
+}
+
+/// CIRAM A10 for nametable `slot` (0 to 3) under wiring `code`: 0 vertical mirroring
+/// (PPU A10), 1 horizontal (PPU A11), 2 the lower page only, 3 the upper page only.
+/// https://www.nesdev.org/wiki/Mirroring
+fn wire(code: u8, slot: usize) -> bool
+    ensures sem { result ≡ specs.paged_wire code slot }
+{
+    match code {
+        0 => (slot & 1) != 0,
+        1 => (slot & 2) != 0,
+        2 => false,
+        _ => true,
+    }
+}
+
+/// The low six bits in reverse order: mapper 172 has its chip mounted upside down.
+pub fn reverse6(v: u8) -> u8
+    ensures sem { result ≡ specs.paged_reverse6 «v» }
+{
+    ((v >> 5) & 0x01) | ((v >> 3) & 0x02) | ((v >> 1) & 0x04)
+        | ((v & 0x04) << 1) | ((v & 0x02) << 3) | ((v & 0x01) << 5)
+}
+
+impl Paged {
+    pub fn new(kind: PagedKind) -> Paged
+        ensures sem { result ≡ specs.paged_new kind }
+    {
+        let regs = match kind {
+            // H3001 powers on with PRG banks 0 and 1, and its games rely on it.
+            PagedKind::M65 => [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            _ => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        Paged {
+            kind,
+            sel: 0,
+            mode: 0,
+            regs,
+            irq_ctl: 0,
+            irq_count: 0,
+            irq_latch: 0,
+            irq_pending: false,
+            a12_last: false,
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.paged_irq self.now }
+    {
+        match self.kind {
+            PagedKind::M48 => self.irq_pending && (self.irq_ctl & 0x01) != 0,
+            _ => self.irq_pending,
+        }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.paged_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.paged_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// The 32 KiB PRG bank of the boards that switch the whole range.
+    pub fn prg_32k(&self) -> usize
+        ensures sem { result ≡ specs.paged_prg_32k self.now }
+    {
+        match self.kind {
+            PagedKind::M150 | PagedKind::M243 => self.reg(5) & 0x03,
+            PagedKind::M137 | PagedKind::M138 | PagedKind::M139 | PagedKind::M141 => self.reg(5) & 0x07,
+            PagedKind::M36 => self.reg(5) & 0x03,
+            PagedKind::M132 => (self.reg(5) >> 2) & 0x01,
+            PagedKind::M136 => (self.reg(5) >> 4) & 0x01,
+            PagedKind::M147 => (self.reg(5) & 0x01) | ((self.reg(5) >> 4) & 0x02),
+            _ => 0,
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM in `slot` ($8000, $A000, $C000, $E000).
+    pub fn prg_page(&self, len: usize, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.paged_prg_page self.now len slot }
+    {
+        let last = last_bank(len, PAGE_8K);
+        let second = second_last_bank(len, PAGE_8K);
+        let a = self.reg(8);
+        let b = self.reg(9);
+        let c = self.reg(10);
+        match self.kind {
+            PagedKind::M206 | PagedKind::M88 | PagedKind::M95 | PagedKind::M76 | PagedKind::M154 =>
+                pick(slot, self.reg(6) & 0x0F, self.reg(7) & 0x0F, second, last),
+            PagedKind::N175 | PagedKind::N340 | PagedKind::M18 =>
+                pick(slot, a & 0x3F, b & 0x3F, c & 0x3F, last),
+            PagedKind::M75 => pick(slot, a & 0x0F, b & 0x0F, c & 0x0F, last),
+            PagedKind::M32 => {
+                if (self.mode & 0x02) != 0 {
+                    pick(slot, second, b & 0x1F, a & 0x1F, last)
+                } else {
+                    pick(slot, a & 0x1F, b & 0x1F, second, last)
+                }
+            }
+            PagedKind::M32Single => pick(slot, a & 0x1F, b & 0x1F, second, last),
+            PagedKind::M65 => {
+                if (self.mode & 0x80) != 0 {
+                    pick(slot, second, b, a, last)
+                } else {
+                    pick(slot, a, b, second, last)
+                }
+            }
+            PagedKind::M33 | PagedKind::M48 => pick(slot, a & 0x3F, b & 0x3F, second, last),
+            PagedKind::M73 => pick(slot, (a & 0x07) * 2, (a & 0x07) * 2 + 1, second, last),
+            PagedKind::M67 => pick(slot, (a & 0x0F) * 2, (a & 0x0F) * 2 + 1, second, last),
+            _ => self.prg_32k() * 4 + slot,
+        }
+    }
+
+    /// The 8 KiB CHR bank of the TXC and JV001 boards, or 0.
+    pub fn chr_8k(&self) -> usize
+        ensures sem { result ≡ specs.paged_chr_8k self.now }
+    {
+        match self.kind {
+            PagedKind::M150 => {
+                // R2 bit 0 only matters to a misordered dump of mapper 243's game.
+                (self.reg(6) & 0x03) | ((self.reg(4) & 0x01) << 2) | ((self.reg(2) & 0x01) << 3)
+            }
+            PagedKind::M243 => {
+                (self.reg(2) & 0x01) | ((self.reg(4) & 0x01) << 1) | ((self.reg(6) & 0x03) << 2)
+            }
+            PagedKind::M36 => self.reg(6) & 0x0F,
+            PagedKind::M132 | PagedKind::M172 => self.reg(5) & 0x03,
+            // UNPINNED: one game has an 8 KiB EPROM that Invert switches off; not modelled.
+            PagedKind::M173 => (self.reg(5) & 0x01) | (if self.regs[3] == 0 { 2 } else { 0 }),
+            PagedKind::M136 => self.reg(5) & 0x07,
+            PagedKind::M147 => (self.reg(5) >> 1) & 0x0F,
+            _ => 0,
+        }
+    }
+
+    /// The six-bit CHR bank that Sachen's 8259 puts out for 2 KiB window `window`.
+    pub fn chr_8259(&self, window: usize) -> usize
+        ensures sem { result ≡ specs.paged_chr_8259 self.now window }
+    {
+        let index = if (self.regs[7] & 0x01) != 0 { 0 } else { window & 0x03 };
+        ((self.reg(4) & 0x07) << 3) | (self.reg(index) & 0x07)
+    }
+
+    /// Mapper 137's 1 KiB page: four switchable, then the last 4 KiB of 32.
+    pub fn chr_137(&self, slot: usize) -> usize
+        ensures sem { result ≡ specs.paged_chr_137 self.now slot }
+    {
+        let index = if (self.regs[7] & 0x01) != 0 { 0 } else { slot & 0x03 };
+        let low = self.reg(index) & 0x07;
+        let top = self.reg(4);
+        match slot {
+            0 => low,
+            1 => low | ((top & 0x01) << 4),
+            2 => low | ((top & 0x02) << 3),
+            3 => low | ((top & 0x04) << 2) | ((self.reg(6) & 0x01) << 3),
+            _ => 28 + (slot & 0x03),
+        }
+    }
+
+    /// The 1 KiB page of CHR in `slot` ($0000, $0400, ... $1C00).
+    pub fn chr_page(&self, slot: usize) -> usize
+        requires inside { slot < 8 }
+        ensures sem { result ≡ specs.paged_chr_page self.now slot }
+    {
+        let low = slot & 0x01;
+        let half = slot >> 1;
+        match self.kind {
+            PagedKind::M206 | PagedKind::M206Fixed | PagedKind::M95 => {
+                if slot < 4 { (self.reg(half) & 0x3E) | low } else { self.reg(slot - 2) & 0x3F }
+            }
+            PagedKind::M88 | PagedKind::M154 => {
+                if slot < 4 { (self.reg(half) & 0x3E) | low } else { (self.reg(slot - 2) & 0x3F) | 0x40 }
+            }
+            PagedKind::M76 => (self.reg(half + 2) & 0x3F) * 2 + low,
+            PagedKind::N175 | PagedKind::N340 | PagedKind::M18 | PagedKind::M65 => self.reg(slot),
+            PagedKind::M32 | PagedKind::M32Single => self.reg(slot),
+            PagedKind::M137 => self.chr_137(slot),
+            PagedKind::M138 => self.chr_8259(half) * 2 + low,
+            PagedKind::M141 => self.chr_8259(half) * 4 + (slot & 0x03),
+            PagedKind::M139 => self.chr_8259(half) * 8 + slot,
+            PagedKind::M33 | PagedKind::M48 => {
+                if slot < 4 { self.reg(half) * 2 + low } else { self.reg(slot - 2) }
+            }
+            PagedKind::M75 => {
+                let high = if slot < 4 { (self.mode as usize) >> 1 } else { (self.mode as usize) >> 2 };
+                (((high & 0x01) << 4) | (self.reg(slot >> 2) & 0x0F)) * 4 + (slot & 0x03)
+            }
+            PagedKind::M67 => (self.reg(half) & 0x3F) * 2 + low,
+            _ => self.chr_8k() * 8 + slot,
+        }
+    }
+
+    /// The wiring code (see `wire`) of the boards that have one, else the header's.
+    pub fn mirror_code(&self, header: Mirroring) -> u8
+        ensures sem { result ≡ specs.paged_mirror_code self.now header }
+    {
+        let fixed = match header {
+            Mirroring::Horizontal => 1,
+            _ => 0,
+        };
+        match self.kind {
+            PagedKind::M154 => if (self.mode & 0x40) != 0 { 3 } else { 2 },
+            PagedKind::N340 => match self.regs[8] >> 6 {
+                0 => 2,
+                1 => 0,
+                2 => 3,
+                _ => 1,
+            },
+            PagedKind::M18 => match self.sel & 0x03 {
+                0 => 1,
+                1 => 0,
+                2 => 2,
+                _ => 3,
+            },
+            PagedKind::M172 => if self.mode == 0 { 1 } else { 0 },
+            PagedKind::M32 | PagedKind::M75 => self.mode & 0x01,
+            PagedKind::M32Single => 3,
+            PagedKind::M65 => match self.sel >> 6 {
+                0 => 0,
+                2 => 1,
+                _ => 2,
+            },
+            PagedKind::M33 => (self.regs[8] >> 6) & 0x01,
+            PagedKind::M48 => (self.mode >> 6) & 0x01,
+            PagedKind::M67 => self.mode & 0x03,
+            _ => fixed,
+        }
+    }
+
+    /// CIRAM A10 for nametable `slot`, 0 to 3.
+    pub fn nametable(&self, header: Mirroring, slot: usize) -> bool
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.paged_nametable self.now header slot }
+    {
+        let mm = (self.regs[7] >> 1) & 0x03;
+        let simple = (self.regs[7] & 0x01) != 0;
+        match self.kind {
+            // CHR A15 drives CIRAM A10, and the chip ignores PPU A13.
+            PagedKind::M95 => (self.regs[slot >> 1] & 0x20) != 0,
+            PagedKind::M150 | PagedKind::M243 => match mm {
+                0 => slot == 3,
+                1 => wire(1, slot),
+                2 => wire(0, slot),
+                _ => true,
+            },
+            PagedKind::M138 | PagedKind::M139 | PagedKind::M141 => {
+                if simple { wire(0, slot) } else {
+                    match mm {
+                        0 => wire(0, slot),
+                        1 => wire(1, slot),
+                        2 => slot != 0,
+                        _ => false,
+                    }
+                }
+            }
+            PagedKind::M137 => {
+                if simple { wire(1, slot) } else {
+                    match mm {
+                        0 => wire(1, slot),
+                        1 => wire(0, slot),
+                        2 => slot != 0,
+                        _ => false,
+                    }
+                }
+            }
+            _ => wire(self.mirror_code(header), slot),
+        }
+    }
+
+    /// Where a nametable address ($2000-$3EFF) falls in the console's 2 KiB.
+    pub fn ciram_index(&self, header: Mirroring, addr: u16) -> usize
+        ensures inside { result < 2048 }
+        ensures sem { result ≡ specs.paged_ciram_index self.now header addr }
+    {
+        let slot = ((addr as usize) >> 10) & 0x03;
+        let a10 = if self.nametable(header, slot) { 0x400 } else { 0 };
+        a10 | ((addr as usize) & 0x03FF)
+    }
+
+    /// The nearest named arrangement, from the two middle nametables. `ciram_index` is what
+    /// the console uses: some of these boards make layouts that have no name here.
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+        ensures sem { result ≡ specs.paged_arrangement self.now header }
+    {
+        let right = self.nametable(header, 1);
+        let below = self.nametable(header, 2);
+        if right {
+            if below { Arrangement::SingleUpper } else { Arrangement::Vertical }
+        } else {
+            if below { Arrangement::Horizontal } else { Arrangement::SingleLower }
+        }
+    }
+
+    /// Whether $6000-$7FFF reads reach PRG RAM.
+    pub fn ram_readable(&self) -> bool
+        ensures sem { result ≡ specs.paged_ram_readable self.now }
+    {
+        match self.kind {
+            PagedKind::N175 | PagedKind::M18 => (self.mode & 0x01) != 0,
+            PagedKind::N340 => false,
+            // Sachen's and TXC's boards have no RAM, and their registers reach into the range.
+            PagedKind::M150 | PagedKind::M243 | PagedKind::M137 | PagedKind::M138 => false,
+            PagedKind::M139 | PagedKind::M141 | PagedKind::M36 | PagedKind::M132 => false,
+            PagedKind::M173 | PagedKind::M136 | PagedKind::M147 | PagedKind::M172 => false,
+            _ => true,
+        }
+    }
+
+    /// Whether $6000-$7FFF writes reach PRG RAM.
+    pub fn ram_writable(&self) -> bool
+        ensures sem { result ≡ specs.paged_ram_writable self.now }
+    {
+        match self.kind {
+            PagedKind::M18 => (self.mode & 0x03) == 0x03,
+            _ => self.ram_readable(),
+        }
+    }
+
+    /// What a readable register below $8000 drives. The bits it leaves open are given the
+    /// address's high byte, the last thing on the bus of an absolute-mode read.
+    /// UNPINNED: no test checks those bits.
+    /// https://www.nesdev.org/wiki/Open_bus_behavior
+    pub fn port(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.paged_port self.now addr }
+    {
+        let open = (addr >> 8) as u8;
+        let r = self.byte(1);
+        let inverted = self.byte(3) != 0;
+        let chip = (addr & 0xE100) == 0x4100;
+        // JV001 inverts bits 4 and 5 of what it returns.
+        let jv = if inverted { (r & 0x3F) ^ 0x30 } else { r & 0x3F };
+        match self.kind {
+            PagedKind::M150 | PagedKind::M243 => {
+                if (addr & 0xC101) == 0x4101 {
+                    Some((open & 0xF8) | (self.byte((self.sel & 0x07) as usize) & 0x07))
+                } else {
+                    None
+                }
+            }
+            PagedKind::M36 => if chip { Some((open & 0xCF) | ((r & 0x03) << 4)) } else { None },
+            PagedKind::M132 | PagedKind::M173 => {
+                if chip {
+                    let s = if inverted { (self.byte(0) & 0x08) ^ 0x08 } else { self.byte(0) & 0x08 };
+                    Some((open & 0xF0) | s | (r & 0x07))
+                } else {
+                    None
+                }
+            }
+            PagedKind::M136 => if chip { Some((open & 0xC0) | jv) } else { None },
+            PagedKind::M147 => if chip { Some((open & 0x03) | (jv << 2)) } else { None },
+            PagedKind::M172 => if chip { Some((open & 0xC0) | reverse6(jv)) } else { None },
+            _ => None,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.paged_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.prg_page(prg.len(), ((addr as usize) >> 13) & 0x03);
+                Some(prg[bank_offset(prg.len(), PAGE_8K, page, addr)])
+            }
+        } else {
+            match self.port(addr) {
+                Some(v) => Some(v),
+                None => {
+                    if addr >= 0x6000 && self.ram_readable() {
+                        read_prg_ram(prg_ram, addr)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn cpu_write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.paged_cpu_write_ram self.now prg_ram.old addr «data» }
+    {
+        if addr >= 0x6000 && addr < 0x8000 && self.ram_writable() {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+
+    /// One game on mapper 141 has 8 KiB of CHR RAM wired straight to the PPU.
+    /// https://www.nesdev.org/wiki/Sachen_8259#Errata
+    fn chr_page_of(&self, no_rom: bool, addr: u16) -> usize
+        ensures sem { result ≡ specs.paged_chr_page_of self.now no_rom addr }
+    {
+        let slot = ((addr as usize) >> 10) & 0x07;
+        match self.kind {
+            PagedKind::M141 => if no_rom { slot } else { self.chr_page(slot) },
+            _ => self.chr_page(slot),
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.paged_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, PAGE_1K, self.chr_page_of(chr.is_empty(), addr), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.paged_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, PAGE_1K, self.chr_page_of(chr.is_empty(), addr), addr, data);
+    }
+}

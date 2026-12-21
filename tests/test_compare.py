@@ -452,19 +452,24 @@ class TestCompareMulti(unittest.TestCase):
         self.assertFalse(compare_multi.ram_changes_after_frame2(flat))
 
 
-def _cart_crate_mappers():
-    """Mapper numbers of the top-level arms of `build_board` in crates/cart/src/lib.rt."""
+def _match_arm_mappers(path, function):
+    """Mapper numbers of the top-level arms of the `match` in a function of crates/cart/src."""
     import re
-    with open(os.path.join(ROOT, "crates", "cart", "src", "lib.rt"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "crates", "cart", "src", path), encoding="utf-8") as f:
         src = f.read()
-    body = src[src.index("fn build_board("):]
-    body = body[:body.index("other => Err(CartError::UnsupportedMapper")]
-    first = re.search(r"^( +)0 => Ok\(Board::Nrom\)", body, re.M)
-    indent = first.group(1)
+    body = src[src.index("fn " + function + "("):]
+    body = body[:body.index("\n}\n")]
     out = set()
-    for m in re.finditer(r"^" + indent + r"(\d+(?: \| \d+)*) =>", body, re.M):
+    for m in re.finditer(r"^        (\d+(?: \| \d+)*) =>", body, re.M):
         out.update(int(x) for x in m.group(1).split(" | "))
     return out
+
+
+def _cart_crate_mappers():
+    """Every mapper number that `build_board` in crates/cart/src/lib.rt accepts."""
+    return (_match_arm_mappers("lib.rt", "build_board")
+            | _match_arm_mappers("board/latch.rt", "latch_kind")
+            | _match_arm_mappers("board/paged.rt", "paged_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):
@@ -472,7 +477,7 @@ class TestSupportedMappers(unittest.TestCase):
 
     def test_shared_list_matches_the_cart_crate(self):
         crate = _cart_crate_mappers()
-        self.assertIn(180, crate)
+        self.assertLessEqual({0, 180, 38, 206}, crate)
         self.assertEqual(set(common.SUPPORTED_MAPPERS), crate)
 
     def test_sweep_and_corpus_tools_use_the_shared_list(self):

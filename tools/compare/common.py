@@ -29,6 +29,9 @@ SUPPORTED_MAPPERS = frozenset({
     # One bank latch (crates/cart/src/board/latch.rt).
     38, 70, 72, 79, 86, 87, 89, 92, 93, 94, 97, 101, 107, 113, 133, 140, 144, 145, 146, 148, 149,
     152, 184, 232, 240, 241,
+    # A register file (crates/cart/src/board/paged.rt).
+    18, 32, 33, 36, 48, 65, 67, 73, 75, 76, 88, 95, 132, 136, 137, 138, 139, 141, 147, 150, 154,
+    172, 173, 206, 210, 243,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).

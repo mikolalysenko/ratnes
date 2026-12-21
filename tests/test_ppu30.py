@@ -632,6 +632,39 @@ class Finding5Pending2007OnRenderDisableTests(unittest.TestCase):
         self.assertEqual(out, ["00", "AA", "55", "BB"])
 
 
+class LayerOffInOutputPipeTests(unittest.TestCase):
+    """A layer turned off while its pixel is in `out_pipe` uncovers the other one.
+
+    https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+    https://www.nesdev.org/wiki/PPU_rendering#Preface
+    """
+
+    def _row(self, attr, mask):
+        with tempfile.TemporaryDirectory() as tmp:
+            ppu = PpuSession(tmp, chr_data=_make_chr())
+            out = ppu.run(
+                "warmup 0",
+                *setup_vram_cmds(0x2000, [1] * 960 + [0] * 64),
+                *setup_vram_cmds(0x3F00, [0x0F, 0x16, 0x26, 0x36]),
+                *setup_vram_cmds(0x3F10, [0x0F, 0x2A, 0x2B, 0x2C]),
+                *setup_oam_cmds([(9, 1, attr, 100)]),
+                "w 6 0x20",
+                "w 6 0x00",
+                "w 1 0x1E",
+                f"t {341 * 10 + 105}",  # ran line 10 to dot 104: x=101 has left the pipe
+                f"w 1 0x{mask:02X}",
+                "t 6",
+                *(f"px {x} 10" for x in range(100, 107)),
+            )
+            return out[-7:]
+
+    def test_sprite_in_front_turned_off(self):
+        self.assertEqual(self._row(0x00, 0x0A), ["02A"] * 2 + ["016"] * 5)
+
+    def test_background_in_front_turned_off(self):
+        self.assertEqual(self._row(0x20, 0x14), ["016"] * 2 + ["02A"] * 5)
+
+
 class AlreadyFixedFindingsCheckTests(unittest.TestCase):
     """Supplementary verification checks for Findings 4, 7, and 13 (already in tree)."""
 

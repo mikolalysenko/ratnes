@@ -35,6 +35,8 @@ from Rattle.cart.types use
     board-mmc3-Mmc3Revision as Mmc3Revision,
     board-mmc5-Mmc5 as Mmc5,
     board-nina001-Nina001 as Nina001,
+    board-paged-Paged as Paged,
+    board-paged-PagedKind as PagedKind,
     board-txsrom-Txsrom as Txsrom,
     board-unrom180-Unrom180 as Unrom180,
     board-uxrom-Uxrom as Uxrom,
@@ -2106,3 +2108,670 @@ latch_ppu_write_chr b chr chr_ram addr byte =
             LatchKind.M184 ↦ write_chr chr chr_ram 4096 (latch_chr_184 b addr) addr byte
             | _ ↦ write_chr chr chr_ram 8192 (latch_chr_bank b) addr byte
         ])
+
+-- ============================================================================
+-- Register-file boards (iNES mappers 18, 32, 33, 36, 48, 65, 67, 73, 75, 76, 88,
+-- 95, 132, 136-139, 141, 147, 150, 154, 172, 173, 206, 210, 243)
+--
+-- One chip state for all: `regs` holds the bank numbers as written, `sel` and
+-- `mode` the chip's control bytes, and the `irq_*` fields its counter. PRG ROM is
+-- mapped in 8 KiB pages, CHR in 1 KiB pages. Sources, one page to a mapper:
+-- https://www.nesdev.org/wiki/INES_Mapper_NNN, https://www.nesdev.org/wiki/Sachen_8259,
+-- https://www.nesdev.org/wiki/VRC1, https://www.nesdev.org/wiki/VRC3
+-- ============================================================================
+
+abbrev pub paged_kind : (mapper : ℕ) → Bool → (submapper : ℕ) → (battery : Bool) → Option PagedKind
+paged_kind mapper nes2 submapper battery =
+    cond (eqb mapper 18) (Some PagedKind.M18)
+    (cond (eqb mapper 32) (cond (nes2 && eqb submapper 1) (Some PagedKind.M32Single) (Some PagedKind.M32))
+    (cond (eqb mapper 33) (Some PagedKind.M33)
+    (cond (eqb mapper 36) (Some PagedKind.M36)
+    (cond (eqb mapper 48) (Some PagedKind.M48)
+    (cond (eqb mapper 65) (Some PagedKind.M65)
+    (cond (eqb mapper 67) (Some PagedKind.M67)
+    (cond (eqb mapper 73) (Some PagedKind.M73)
+    (cond (eqb mapper 75) (Some PagedKind.M75)
+    (cond (eqb mapper 76) (Some PagedKind.M76)
+    (cond (eqb mapper 88) (Some PagedKind.M88)
+    (cond (eqb mapper 95) (Some PagedKind.M95)
+    (cond (eqb mapper 132) (Some PagedKind.M132)
+    (cond (eqb mapper 136) (Some PagedKind.M136)
+    (cond (eqb mapper 137) (Some PagedKind.M137)
+    (cond (eqb mapper 138) (Some PagedKind.M138)
+    (cond (eqb mapper 139) (Some PagedKind.M139)
+    (cond (eqb mapper 141) (Some PagedKind.M141)
+    (cond (eqb mapper 147) (Some PagedKind.M147)
+    (cond (eqb mapper 150) (Some PagedKind.M150)
+    (cond (eqb mapper 154) (Some PagedKind.M154)
+    (cond (eqb mapper 172) (Some PagedKind.M172)
+    (cond (eqb mapper 173) (Some PagedKind.M173)
+    (cond (eqb mapper 206) (cond (nes2 && eqb submapper 1) (Some PagedKind.M206Fixed) (Some PagedKind.M206))
+    (cond (eqb mapper 210)
+        (cond ((nes2 && eqb submapper 1) || (not (nes2 && eqb submapper 2) && battery))
+            (Some PagedKind.N175)
+            (Some PagedKind.N340))
+    (cond (eqb mapper 243) (Some PagedKind.M243)
+    None)))))))))))))))))))))))))
+
+abbrev pub paged_new : PagedKind → Paged
+paged_new kind = record {
+    kind = kind;
+    sel = 0;
+    mode = 0;
+    regs = elim kind [
+        PagedKind.M65 ↦ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 ]
+        | _ ↦ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+    ];
+    irq_ctl = 0;
+    irq_count = 0;
+    irq_latch = 0;
+    irq_pending = false;
+    a12_last = false;
+}
+
+abbrev pub paged_reg : Paged → (index : ℕ) → ℕ
+paged_reg b index = get_or b.regs index 0
+
+abbrev pub paged_pick : (slot a b c d : ℕ) → ℕ
+paged_pick slot a b c d = cond (eqb slot 0) a (cond (eqb slot 1) b (cond (eqb slot 2) c d))
+
+-- CIRAM A10 for one of the four nametables: 0 PPU A10, 1 PPU A11, 2 low, 3 high.
+-- https://www.nesdev.org/wiki/Mirroring
+abbrev pub paged_wire : (code slot : ℕ) → Bool
+paged_wire code slot =
+    cond (eqb code 0) (not (eqb (bit_and slot 1) 0))
+    (cond (eqb code 1) (not (eqb (bit_and slot 2) 0))
+    (cond (eqb code 2) false true))
+
+-- Bits 0 to 5 in reverse order; bits 6 and 7 dropped.
+abbrev pub paged_reverse6 : (v : ℕ) → ℕ
+paged_reverse6 v =
+    bit_or (bit_or (bit_or (bit_or (bit_or
+        (bit_and (v / 32) 1)
+        (bit_and (v / 8) 2))
+        (bit_and (v / 2) 4))
+        (bit_and v 4 * 2))
+        (bit_and v 2 * 8))
+        (bit_and v 1 * 32)
+
+-- ---- PRG ROM ----
+
+abbrev pub paged_prg_32k : Paged → ℕ
+paged_prg_32k b =
+    let r = paged_reg b 5 in
+    elim b.kind [
+        PagedKind.M150 ↦ bit_and r 3
+        | PagedKind.M243 ↦ bit_and r 3
+        | PagedKind.M137 ↦ bit_and r 7
+        | PagedKind.M138 ↦ bit_and r 7
+        | PagedKind.M139 ↦ bit_and r 7
+        | PagedKind.M141 ↦ bit_and r 7
+        | PagedKind.M36 ↦ bit_and r 3
+        | PagedKind.M132 ↦ bit_and (r / 4) 1
+        | PagedKind.M136 ↦ bit_and (r / 16) 1
+        | PagedKind.M147 ↦ bit_or (bit_and r 1) (bit_and (r / 16) 2)
+        | _ ↦ 0
+    ]
+
+abbrev pub paged_prg_page : Paged → (len slot : ℕ) → ℕ
+paged_prg_page b len slot =
+    let last = last_bank len 8192 in
+    let second = second_last_bank len 8192 in
+    let r8 = paged_reg b 8 in
+    let r9 = paged_reg b 9 in
+    let r10 = paged_reg b 10 in
+    let namco108 = paged_pick slot (bit_and (paged_reg b 6) 15) (bit_and (paged_reg b 7) 15) second last in
+    let three6 = paged_pick slot (bit_and r8 63) (bit_and r9 63) (bit_and r10 63) last in
+    let two5 = paged_pick slot (bit_and r8 31) (bit_and r9 31) second last in
+    let two6 = paged_pick slot (bit_and r8 63) (bit_and r9 63) second last in
+    elim b.kind [
+        PagedKind.M206 ↦ namco108
+        | PagedKind.M88 ↦ namco108
+        | PagedKind.M95 ↦ namco108
+        | PagedKind.M76 ↦ namco108
+        | PagedKind.M154 ↦ namco108
+        | PagedKind.N175 ↦ three6
+        | PagedKind.N340 ↦ three6
+        | PagedKind.M18 ↦ three6
+        | PagedKind.M75 ↦ paged_pick slot (bit_and r8 15) (bit_and r9 15) (bit_and r10 15) last
+        | PagedKind.M32 ↦ cond (not (eqb (bit_and b.mode 2) 0))
+            (paged_pick slot second (bit_and r9 31) (bit_and r8 31) last)
+            two5
+        | PagedKind.M32Single ↦ two5
+        | PagedKind.M65 ↦ cond (not (eqb (bit_and b.mode 128) 0))
+            (paged_pick slot second r9 r8 last)
+            (paged_pick slot r8 r9 second last)
+        | PagedKind.M33 ↦ two6
+        | PagedKind.M48 ↦ two6
+        | PagedKind.M73 ↦ paged_pick slot (bit_and r8 7 * 2) (bit_and r8 7 * 2 + 1) second last
+        | PagedKind.M67 ↦ paged_pick slot (bit_and r8 15 * 2) (bit_and r8 15 * 2 + 1) second last
+        | _ ↦ paged_prg_32k b * 4 + slot
+    ]
+
+-- ---- CHR ----
+
+abbrev pub paged_chr_8k : Paged → ℕ
+paged_chr_8k b =
+    let r2 = paged_reg b 2 in
+    let r4 = paged_reg b 4 in
+    let r5 = paged_reg b 5 in
+    let r6 = paged_reg b 6 in
+    elim b.kind [
+        PagedKind.M150 ↦ bit_or (bit_or (bit_and r6 3) (bit_and r4 1 * 4)) (bit_and r2 1 * 8)
+        | PagedKind.M243 ↦ bit_or (bit_or (bit_and r2 1) (bit_and r4 1 * 2)) (bit_and r6 3 * 4)
+        | PagedKind.M36 ↦ bit_and r6 15
+        | PagedKind.M132 ↦ bit_and r5 3
+        | PagedKind.M172 ↦ bit_and r5 3
+        | PagedKind.M173 ↦ bit_or (bit_and r5 1) (cond (eqb (paged_reg b 3) 0) 2 0)
+        | PagedKind.M136 ↦ bit_and r5 7
+        | PagedKind.M147 ↦ bit_and (r5 / 2) 15
+        | _ ↦ 0
+    ]
+
+abbrev pub paged_chr_8259 : Paged → (window : ℕ) → ℕ
+paged_chr_8259 b window =
+    let index = cond (not (eqb (bit_and (paged_reg b 7) 1) 0)) 0 (bit_and window 3) in
+    bit_or (bit_and (paged_reg b 4) 7 * 8) (bit_and (paged_reg b index) 7)
+
+abbrev pub paged_chr_137 : Paged → (slot : ℕ) → ℕ
+paged_chr_137 b slot =
+    let index = cond (not (eqb (bit_and (paged_reg b 7) 1) 0)) 0 (bit_and slot 3) in
+    let low = bit_and (paged_reg b index) 7 in
+    let top = paged_reg b 4 in
+    cond (eqb slot 0) low
+    (cond (eqb slot 1) (bit_or low (bit_and top 1 * 16))
+    (cond (eqb slot 2) (bit_or low (bit_and top 2 * 8))
+    (cond (eqb slot 3) (bit_or (bit_or low (bit_and top 4 * 4)) (bit_and (paged_reg b 6) 1 * 8))
+    (28 + bit_and slot 3))))
+
+abbrev pub paged_chr_page : Paged → (slot : ℕ) → ℕ
+paged_chr_page b slot =
+    let low = bit_and slot 1 in
+    let half = slot / 2 in
+    let pair = bit_or (bit_and (paged_reg b half) 62) low in
+    let namco108 = cond (ltb slot 4) pair (bit_and (paged_reg b (slot - 2)) 63) in
+    let namco88 = cond (ltb slot 4) pair (bit_or (bit_and (paged_reg b (slot - 2)) 63) 64) in
+    let taito = cond (ltb slot 4) (paged_reg b half * 2 + low) (paged_reg b (slot - 2)) in
+    elim b.kind [
+        PagedKind.M206 ↦ namco108
+        | PagedKind.M206Fixed ↦ namco108
+        | PagedKind.M95 ↦ namco108
+        | PagedKind.M88 ↦ namco88
+        | PagedKind.M154 ↦ namco88
+        | PagedKind.M76 ↦ bit_and (paged_reg b (half + 2)) 63 * 2 + low
+        | PagedKind.N175 ↦ paged_reg b slot
+        | PagedKind.N340 ↦ paged_reg b slot
+        | PagedKind.M18 ↦ paged_reg b slot
+        | PagedKind.M65 ↦ paged_reg b slot
+        | PagedKind.M32 ↦ paged_reg b slot
+        | PagedKind.M32Single ↦ paged_reg b slot
+        | PagedKind.M137 ↦ paged_chr_137 b slot
+        | PagedKind.M138 ↦ paged_chr_8259 b half * 2 + low
+        | PagedKind.M141 ↦ paged_chr_8259 b half * 4 + bit_and slot 3
+        | PagedKind.M139 ↦ paged_chr_8259 b half * 8 + slot
+        | PagedKind.M33 ↦ taito
+        | PagedKind.M48 ↦ taito
+        | PagedKind.M75 ↦
+            (let high = cond (ltb slot 4) (b.mode / 2) (b.mode / 4) in
+             bit_or (bit_and high 1 * 16) (bit_and (paged_reg b (slot / 4)) 15) * 4 + bit_and slot 3)
+        | PagedKind.M67 ↦ bit_and (paged_reg b half) 63 * 2 + low
+        | _ ↦ paged_chr_8k b * 8 + slot
+    ]
+
+abbrev pub paged_chr_page_of : Paged → (no_rom : Bool) → (addr : ℕ) → ℕ
+paged_chr_page_of b no_rom addr =
+    let slot = bit_and (addr / 1024) 7 in
+    elim b.kind [
+        PagedKind.M141 ↦ cond no_rom slot (paged_chr_page b slot)
+        | _ ↦ paged_chr_page b slot
+    ]
+
+abbrev pub paged_ppu_read_chr : Paged → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+paged_ppu_read_chr b chr chr_ram addr =
+    read_chr chr chr_ram 1024 (paged_chr_page_of b (eqb (length chr) 0) addr) addr
+
+abbrev pub paged_ppu_write_chr : Paged → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+paged_ppu_write_chr b chr chr_ram addr byte =
+    write_chr chr chr_ram 1024 (paged_chr_page_of b (eqb (length chr) 0) addr) addr byte
+
+-- ---- Nametables ----
+
+abbrev pub paged_mirror_code : Paged → Mirroring → ℕ
+paged_mirror_code b header =
+    let fixed : ℕ = elim header [ Mirroring.Horizontal ↦ 1 | _ ↦ 0 ] in
+    let mm340 = paged_reg b 8 / 64 in
+    let mm18 = bit_and b.sel 3 in
+    let mm65 = b.sel / 64 in
+    elim b.kind [
+        PagedKind.M154 ↦ cond (not (eqb (bit_and b.mode 64) 0)) 3 2
+        | PagedKind.N340 ↦ cond (eqb mm340 0) 2 (cond (eqb mm340 1) 0 (cond (eqb mm340 2) 3 1))
+        | PagedKind.M18 ↦ cond (eqb mm18 0) 1 (cond (eqb mm18 1) 0 (cond (eqb mm18 2) 2 3))
+        | PagedKind.M172 ↦ cond (eqb b.mode 0) 1 0
+        | PagedKind.M32 ↦ bit_and b.mode 1
+        | PagedKind.M75 ↦ bit_and b.mode 1
+        | PagedKind.M32Single ↦ 3
+        | PagedKind.M65 ↦ cond (eqb mm65 0) 0 (cond (eqb mm65 2) 1 2)
+        | PagedKind.M33 ↦ bit_and (paged_reg b 8 / 64) 1
+        | PagedKind.M48 ↦ bit_and (b.mode / 64) 1
+        | PagedKind.M67 ↦ bit_and b.mode 3
+        | _ ↦ fixed
+    ]
+
+abbrev pub paged_nametable : Paged → Mirroring → (slot : ℕ) → Bool
+paged_nametable b header slot =
+    let mm = bit_and (paged_reg b 7 / 2) 3 in
+    let simple = not (eqb (bit_and (paged_reg b 7) 1) 0) in
+    let sachen374 = cond (eqb mm 0) (eqb slot 3)
+        (cond (eqb mm 1) (paged_wire 1 slot) (cond (eqb mm 2) (paged_wire 0 slot) true)) in
+    let sachen8259 = cond simple (paged_wire 0 slot)
+        (cond (eqb mm 0) (paged_wire 0 slot)
+        (cond (eqb mm 1) (paged_wire 1 slot)
+        (cond (eqb mm 2) (not (eqb slot 0)) false))) in
+    elim b.kind [
+        PagedKind.M95 ↦ not (eqb (bit_and (paged_reg b (slot / 2)) 32) 0)
+        | PagedKind.M150 ↦ sachen374
+        | PagedKind.M243 ↦ sachen374
+        | PagedKind.M138 ↦ sachen8259
+        | PagedKind.M139 ↦ sachen8259
+        | PagedKind.M141 ↦ sachen8259
+        | PagedKind.M137 ↦ cond simple (paged_wire 1 slot)
+            (cond (eqb mm 0) (paged_wire 1 slot)
+            (cond (eqb mm 1) (paged_wire 0 slot)
+            (cond (eqb mm 2) (not (eqb slot 0)) false)))
+        | _ ↦ paged_wire (paged_mirror_code b header) slot
+    ]
+
+abbrev pub paged_ciram_index : Paged → Mirroring → (addr : ℕ) → ℕ
+paged_ciram_index b header addr =
+    let slot = bit_and (addr / 1024) 3 in
+    bit_or (cond (paged_nametable b header slot) 1024 0) (bit_and addr 1023)
+
+abbrev pub paged_arrangement : Paged → Mirroring → Arrangement
+paged_arrangement b header =
+    let right = paged_nametable b header 1 in
+    let below = paged_nametable b header 2 in
+    cond right
+        (cond below Arrangement.SingleUpper Arrangement.Vertical)
+        (cond below Arrangement.Horizontal Arrangement.SingleLower)
+
+-- ---- The CPU's reads ----
+
+abbrev pub paged_ram_readable : Paged → Bool
+paged_ram_readable b =
+    elim b.kind [
+        PagedKind.N175 ↦ not (eqb (bit_and b.mode 1) 0)
+        | PagedKind.M18 ↦ not (eqb (bit_and b.mode 1) 0)
+        | PagedKind.N340 ↦ false
+        | PagedKind.M150 ↦ false
+        | PagedKind.M243 ↦ false
+        | PagedKind.M137 ↦ false
+        | PagedKind.M138 ↦ false
+        | PagedKind.M139 ↦ false
+        | PagedKind.M141 ↦ false
+        | PagedKind.M36 ↦ false
+        | PagedKind.M132 ↦ false
+        | PagedKind.M173 ↦ false
+        | PagedKind.M136 ↦ false
+        | PagedKind.M147 ↦ false
+        | PagedKind.M172 ↦ false
+        | _ ↦ true
+    ]
+
+abbrev pub paged_ram_writable : Paged → Bool
+paged_ram_writable b =
+    elim b.kind [
+        PagedKind.M18 ↦ eqb (bit_and b.mode 3) 3
+        | _ ↦ paged_ram_readable b
+    ]
+
+-- Registers that drive the CPU's data bus below $8000. The bits a chip leaves open
+-- are the address's high byte: https://www.nesdev.org/wiki/Open_bus_behavior
+abbrev pub paged_port : Paged → (addr : ℕ) → Option ℕ
+paged_port b addr =
+    let open_bus = (addr / 256) % 256 in
+    let r = paged_reg b 1 in
+    let inverted = not (eqb (paged_reg b 3) 0) in
+    let chip = eqb (bit_and addr 57600) 16640 in
+    let jv = cond inverted (bit_xor (bit_and r 63) 48) (bit_and r 63) in
+    let sachen374 = cond (eqb (bit_and addr 49409) 16641)
+        (Some (bit_or (bit_and open_bus 248) (bit_and (paged_reg b (bit_and b.sel 7)) 7)))
+        None in
+    let s = cond inverted (bit_xor (bit_and (paged_reg b 0) 8) 8) (bit_and (paged_reg b 0) 8) in
+    let txc = cond chip (Some (bit_or (bit_or (bit_and open_bus 240) s) (bit_and r 7))) None in
+    elim b.kind [
+        PagedKind.M150 ↦ sachen374
+        | PagedKind.M243 ↦ sachen374
+        | PagedKind.M36 ↦ cond chip (Some (bit_or (bit_and open_bus 207) (bit_and r 3 * 16))) None
+        | PagedKind.M132 ↦ txc
+        | PagedKind.M173 ↦ txc
+        | PagedKind.M136 ↦ cond chip (Some (bit_or (bit_and open_bus 192) jv)) None
+        | PagedKind.M147 ↦ cond chip (Some (bit_or (bit_and open_bus 3) ((jv * 4) % 256))) None
+        | PagedKind.M172 ↦ cond chip (Some (bit_or (bit_and open_bus 192) (paged_reverse6 jv))) None
+        | _ ↦ None
+    ]
+
+abbrev pub paged_cpu_read : Paged → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+paged_cpu_read b prg prg_ram addr =
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0)
+            None
+            (let page = paged_prg_page b (length prg) (bit_and (addr / 8192) 3) in
+             get_elem? prg (bank_offset (length prg) 8192 page addr)))
+        (elim (paged_port b addr) [
+            Some v ↦ Some v
+            | None ↦ cond (leb 24576 addr && paged_ram_readable b) (read_prg_ram prg_ram addr) None
+        ])
+
+abbrev pub paged_cpu_write_ram : Paged → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+paged_cpu_write_ram b prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 32768 && paged_ram_writable b)
+        (write_prg_ram prg_ram addr byte)
+        prg_ram
+
+-- ---- Register writes ----
+
+abbrev pub paged_set : Paged → (index value : ℕ) → Paged
+paged_set b index value = record b { regs = set b.regs index value }
+
+-- `old` with nibble `at` (0 the lowest) replaced by `nibble`.
+abbrev pub paged_put_nibble : (old at nibble : ℕ) → ℕ
+paged_put_nibble old at nibble =
+    cond (eqb at 0) (bit_or (bit_and old 65520) nibble)
+    (cond (eqb at 1) (bit_or (bit_and old 65295) (nibble * 16))
+    (cond (eqb at 2) (bit_or (bit_and old 61695) (nibble * 256))
+    (bit_or (bit_and old 4095) (nibble * 4096))))
+
+abbrev pub paged_write_108 : Paged → (addr byte : ℕ) → Paged
+paged_write_108 b0 addr byte =
+    let b : Paged = elim b0.kind [ PagedKind.M154 ↦ record b0 { mode = byte } | _ ↦ b0 ] in
+    let at = bit_and addr 57345 in
+    cond (eqb at 32768) (record b { sel = byte })
+    (cond (eqb at 32769) (paged_set b (bit_and b.sel 7) byte)
+    b)
+
+abbrev pub paged_write_17x : Paged → (addr byte : ℕ) → Paged
+paged_write_17x b addr byte =
+    let at = bit_and addr 63488 in
+    cond (ltb addr 49152) (paged_set b (bit_and (addr / 2048) 7) byte)
+    (cond (eqb at 49152) (record b { mode = byte })
+    (cond (eqb at 57344) (paged_set b 8 byte)
+    (cond (eqb at 59392) (paged_set b 9 byte)
+    (cond (eqb at 61440) (paged_set b 10 byte)
+    b))))
+
+abbrev pub paged_write_18 : Paged → (addr byte : ℕ) → Paged
+paged_write_18 b addr byte =
+    let nibble = bit_and byte 15 in
+    let at = bit_and addr 3 in
+    let pair = bit_or (bit_and (addr / 2048) 14) (bit_and (addr / 2) 1) in
+    let index = cond (ltb pair 3) (pair + 8) (bit_and (pair - 4) 7) in
+    let old = paged_reg b index in
+    cond (leb 61440 addr)
+        (cond (eqb at 0) (record b { irq_count = b.irq_latch; irq_pending = false })
+        (cond (eqb at 1) (record b { irq_ctl = byte; irq_pending = false })
+        (cond (eqb at 2) (record b { sel = byte })
+        b)))
+    (cond (leb 57344 addr) (record b { irq_latch = paged_put_nibble b.irq_latch at nibble })
+    (cond (eqb pair 3) (cond (eqb (bit_and addr 1) 0) (record b { mode = byte }) b)
+    (paged_set b index
+        (cond (eqb (bit_and addr 1) 0)
+            (bit_or (bit_and old 240) nibble)
+            (bit_or (bit_and old 15) (nibble * 16))))))
+
+abbrev pub paged_write_sachen : Paged → (addr byte : ℕ) → Paged
+paged_write_sachen b addr byte =
+    let at = bit_and addr 49409 in
+    cond (eqb at 16640) (record b { sel = bit_and byte 7 })
+    (cond (eqb at 16641) (paged_set b (bit_and b.sel 7) (bit_and byte 7))
+    b)
+
+abbrev pub paged_chip_input : PagedKind → (byte : ℕ) → ℕ
+paged_chip_input kind byte =
+    elim kind [
+        PagedKind.M36 ↦ byte / 16
+        | PagedKind.M147 ↦ byte / 4
+        | PagedKind.M172 ↦ paged_reverse6 byte
+        | _ ↦ bit_and byte 63
+    ]
+
+abbrev pub paged_chip_step : Paged → ℕ
+paged_chip_step b =
+    let input = paged_reg b 0 in
+    let next = (paged_reg b 1 + 1) % 256 in
+    let inverted = not (eqb (paged_reg b 3) 0) in
+    let counting = not (eqb (paged_reg b 4) 0) in
+    let jv001 = cond counting (bit_or (bit_and (paged_reg b 1) 48) (bit_and next 15))
+        (cond inverted (bit_xor (bit_and input 63) 15) (bit_and input 63)) in
+    elim b.kind [
+        PagedKind.M136 ↦ jv001
+        | PagedKind.M147 ↦ jv001
+        | PagedKind.M172 ↦ jv001
+        | _ ↦ cond counting (bit_and next 7)
+            (cond inverted (bit_xor (bit_and input 7) 7) (bit_and input 7))
+    ]
+
+abbrev pub paged_write_chip : Paged → (addr byte : ℕ) → Paged
+paged_write_chip b addr byte =
+    let input = paged_chip_input b.kind byte in
+    let at = bit_and addr 57603 in
+    let asic =
+        cond (eqb at 16640) (paged_set b 1 (paged_chip_step b))
+        (cond (eqb at 16641) (paged_set b 3 (bit_and input 1))
+        (cond (eqb at 16642) (paged_set b 0 input)
+        (cond (eqb at 16643) (paged_set b 4 (bit_and input 1))
+        b))) in
+    cond (leb 32768 addr)
+        (record b { regs = set b.regs 5 (paged_reg b 1); mode = paged_reg b 3 })
+        (elim b.kind [
+            PagedKind.M36 ↦ cond (eqb (bit_and addr 57856) 16896)
+                (paged_set asic 6 (bit_and byte 15))
+                asic
+            | _ ↦ asic
+        ])
+
+abbrev pub paged_write_h3001_mode : Paged → (addr byte : ℕ) → Paged
+paged_write_h3001_mode b addr byte =
+    let at = bit_and addr 7 in
+    cond (eqb at 0) (record b { mode = byte })
+    (cond (eqb at 1) (record b { sel = byte })
+    (cond (eqb at 3) (record b { irq_ctl = byte; irq_pending = false })
+    (cond (eqb at 4) (record b { irq_count = b.irq_latch; irq_pending = false })
+    (cond (eqb at 5) (record b { irq_latch = bit_or (bit_and b.irq_latch 255) (byte * 256) })
+    (cond (eqb at 6) (record b { irq_latch = bit_or (bit_and b.irq_latch 65280) byte })
+    b)))))
+
+abbrev pub paged_write_irem : Paged → (addr byte : ℕ) → Paged
+paged_write_irem b addr byte =
+    let at = bit_and addr 61440 in
+    cond (eqb at 32768) (paged_set b 8 byte)
+    (cond (eqb at 36864) (elim b.kind [
+        PagedKind.M65 ↦ paged_write_h3001_mode b addr byte
+        | _ ↦ record b { mode = byte }
+    ])
+    (cond (eqb at 40960) (paged_set b 9 byte)
+    (cond (eqb at 45056) (paged_set b (bit_and addr 7) byte)
+    b)))
+
+abbrev pub paged_write_48_irq : Paged → (addr byte : ℕ) → Paged
+paged_write_48_irq b addr byte =
+    let at = bit_and addr 57347 in
+    cond (eqb at 49152) (record b { irq_latch = byte })
+    (cond (eqb at 49153) (record b { irq_count = b.irq_latch; irq_pending = false })
+    (cond (eqb at 49154) (record b { irq_ctl = 1 })
+    (cond (eqb at 49155) (record b { irq_ctl = 0 })
+    (cond (eqb at 57344) (record b { mode = byte })
+    b))))
+
+abbrev pub paged_write_taito : Paged → (addr byte : ℕ) → Paged
+paged_write_taito b addr byte =
+    let at = bit_and addr 57347 in
+    cond (eqb at 32768) (paged_set b 8 byte)
+    (cond (eqb at 32769) (paged_set b 9 byte)
+    (cond (eqb at 32770) (paged_set b 0 byte)
+    (cond (eqb at 32771) (paged_set b 1 byte)
+    (cond (eqb at 40960) (paged_set b 2 byte)
+    (cond (eqb at 40961) (paged_set b 3 byte)
+    (cond (eqb at 40962) (paged_set b 4 byte)
+    (cond (eqb at 40963) (paged_set b 5 byte)
+    (elim b.kind [
+        PagedKind.M48 ↦ paged_write_48_irq b addr byte
+        | _ ↦ b
+    ]))))))))
+
+abbrev pub paged_write_75 : Paged → (addr byte : ℕ) → Paged
+paged_write_75 b addr byte =
+    let at = bit_and addr 61440 in
+    cond (eqb at 32768) (paged_set b 8 byte)
+    (cond (eqb at 36864) (record b { mode = byte })
+    (cond (eqb at 40960) (paged_set b 9 byte)
+    (cond (eqb at 49152) (paged_set b 10 byte)
+    (cond (eqb at 57344) (paged_set b 0 byte)
+    (cond (eqb at 61440) (paged_set b 1 byte)
+    b)))))
+
+abbrev pub paged_write_73 : Paged → (addr byte : ℕ) → Paged
+paged_write_73 b addr byte =
+    let at = bit_and addr 61440 in
+    cond (ltb addr 49152)
+        (record b { irq_latch = paged_put_nibble b.irq_latch (bit_and (addr / 4096) 3) (bit_and byte 15) })
+    (cond (eqb at 49152) (record b {
+        irq_pending = false;
+        irq_ctl = bit_and byte 7;
+        irq_count = cond (not (eqb (bit_and byte 2) 0)) b.irq_latch b.irq_count;
+    })
+    (cond (eqb at 53248) (record b {
+        irq_pending = false;
+        irq_ctl = cond (not (eqb (bit_and b.irq_ctl 1) 0)) (bit_or b.irq_ctl 2) (bit_and b.irq_ctl 5);
+    })
+    (cond (eqb at 61440) (paged_set b 8 byte)
+    b)))
+
+abbrev pub paged_write_67 : Paged → (addr byte : ℕ) → Paged
+paged_write_67 b addr byte =
+    let at = bit_and addr 61440 in
+    cond (eqb (bit_and addr 2048) 0)
+        (cond (not (eqb (bit_and addr 32768) 0)) (record b { irq_pending = false }) b)
+    (cond (eqb at 32768) (paged_set b 0 byte)
+    (cond (eqb at 36864) (paged_set b 1 byte)
+    (cond (eqb at 40960) (paged_set b 2 byte)
+    (cond (eqb at 45056) (paged_set b 3 byte)
+    (cond (eqb at 49152)
+        (cond (eqb b.sel 0)
+            (record b { irq_count = bit_or (bit_and b.irq_count 255) (byte * 256); sel = 1 })
+            (record b { irq_count = bit_or (bit_and b.irq_count 65280) byte; sel = 0 }))
+    (cond (eqb at 53248) (record b { irq_ctl = bit_and byte 16; sel = 0 })
+    (cond (eqb at 57344) (record b { mode = byte })
+    (cond (eqb at 61440) (paged_set b 8 byte)
+    b))))))))
+
+abbrev pub paged_write_high : Paged → (addr byte : ℕ) → Paged
+paged_write_high b addr byte =
+    elim b.kind [
+        PagedKind.N175 ↦ paged_write_17x b addr byte
+        | PagedKind.N340 ↦ paged_write_17x b addr byte
+        | PagedKind.M18 ↦ paged_write_18 b addr byte
+        | PagedKind.M32 ↦ paged_write_irem b addr byte
+        | PagedKind.M32Single ↦ paged_write_irem b addr byte
+        | PagedKind.M65 ↦ paged_write_irem b addr byte
+        | PagedKind.M33 ↦ paged_write_taito b addr byte
+        | PagedKind.M48 ↦ paged_write_taito b addr byte
+        | PagedKind.M75 ↦ paged_write_75 b addr byte
+        | PagedKind.M73 ↦ paged_write_73 b addr byte
+        | PagedKind.M67 ↦ paged_write_67 b addr byte
+        | _ ↦ paged_write_108 b addr byte
+    ]
+
+abbrev pub paged_cpu_write_reg : Paged → (addr byte : ℕ) → Paged
+paged_cpu_write_reg b addr byte =
+    elim b.kind [
+        PagedKind.M150 ↦ paged_write_sachen b addr byte
+        | PagedKind.M243 ↦ paged_write_sachen b addr byte
+        | PagedKind.M137 ↦ paged_write_sachen b addr byte
+        | PagedKind.M138 ↦ paged_write_sachen b addr byte
+        | PagedKind.M139 ↦ paged_write_sachen b addr byte
+        | PagedKind.M141 ↦ paged_write_sachen b addr byte
+        | PagedKind.M36 ↦ paged_write_chip b addr byte
+        | PagedKind.M132 ↦ paged_write_chip b addr byte
+        | PagedKind.M173 ↦ paged_write_chip b addr byte
+        | PagedKind.M136 ↦ paged_write_chip b addr byte
+        | PagedKind.M147 ↦ paged_write_chip b addr byte
+        | PagedKind.M172 ↦ paged_write_chip b addr byte
+        | _ ↦ cond (leb 32768 addr) (paged_write_high b addr byte) b
+    ]
+
+-- ---- Interrupt counters, one CPU cycle ----
+
+abbrev pub paged_clock_18 : Paged → Paged
+paged_clock_18 b =
+    let mask = cond (not (eqb (bit_and b.irq_ctl 8) 0)) 15
+        (cond (not (eqb (bit_and b.irq_ctl 4) 0)) 255
+        (cond (not (eqb (bit_and b.irq_ctl 2) 0)) 4095 65535)) in
+    cond (eqb (bit_and b.irq_ctl 1) 0) b
+    (cond (eqb (bit_and b.irq_count mask) 0)
+        (record b { irq_pending = true; irq_count = bit_or b.irq_count mask })
+        (record b { irq_count = b.irq_count - 1 }))
+
+abbrev pub paged_clock_65 : Paged → Paged
+paged_clock_65 b =
+    cond (not (eqb (bit_and b.irq_ctl 128) 0) && ltb 0 b.irq_count)
+        (record b {
+            irq_count = b.irq_count - 1;
+            irq_pending = cond (eqb (b.irq_count - 1) 0) true b.irq_pending;
+        })
+        b
+
+abbrev pub paged_clock_67 : Paged → Paged
+paged_clock_67 b =
+    cond (eqb (bit_and b.irq_ctl 16) 0) b
+    (cond (eqb b.irq_count 0)
+        (record b { irq_count = 65535; irq_ctl = 0; irq_pending = true })
+        (record b { irq_count = b.irq_count - 1 }))
+
+abbrev pub paged_clock_73 : Paged → Paged
+paged_clock_73 b =
+    cond (eqb (bit_and b.irq_ctl 2) 0) b
+    (cond (not (eqb (bit_and b.irq_ctl 4) 0))
+        (cond (eqb (bit_and b.irq_count 255) 255)
+            (record b {
+                irq_count = bit_or (bit_and b.irq_count 65280) (bit_and b.irq_latch 255);
+                irq_pending = true;
+            })
+            (record b { irq_count = b.irq_count + 1 }))
+        (cond (eqb b.irq_count 65535)
+            (record b { irq_count = b.irq_latch; irq_pending = true })
+            (record b { irq_count = b.irq_count + 1 })))
+
+abbrev pub paged_cpu_clock : Paged → Paged
+paged_cpu_clock b =
+    elim b.kind [
+        PagedKind.M18 ↦ paged_clock_18 b
+        | PagedKind.M65 ↦ paged_clock_65 b
+        | PagedKind.M67 ↦ paged_clock_67 b
+        | PagedKind.M73 ↦ paged_clock_73 b
+        | _ ↦ b
+    ]
+
+-- TC0690 counts up at each fall of A12 between pattern table reads, and requests an
+-- interrupt when it wraps. https://forums.nesdev.org/viewtopic.php?t=18277
+abbrev pub paged_clock_48 : Paged → Paged
+paged_clock_48 b =
+    cond (eqb b.irq_count 255)
+        (record b { irq_count = 0; irq_pending = true })
+        (record b { irq_count = (b.irq_count + 1) % 65536 })
+
+abbrev pub paged_ppu_read_step : Paged → (addr : ℕ) → Paged
+paged_ppu_read_step b addr =
+    let a12 = not (eqb (bit_and addr 4096) 0) in
+    let clocked = cond (b.a12_last && not a12) (paged_clock_48 b) b in
+    elim b.kind [
+        PagedKind.M48 ↦ cond (ltb addr 8192) (record clocked { a12_last = a12 }) b
+        | _ ↦ b
+    ]
+
+-- The IRQ line. TC0690's enable masks a request without dropping it.
+abbrev pub paged_irq : Paged → Bool
+paged_irq b =
+    elim b.kind [
+        PagedKind.M48 ↦ b.irq_pending && not (eqb (bit_and b.irq_ctl 1) 0)
+        | _ ↦ b.irq_pending
+    ]

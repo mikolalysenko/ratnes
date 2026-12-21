@@ -6,7 +6,7 @@
 -- - https://www.nesdev.org/wiki/PPU_rendering
 -- - https://www.nesdev.org/wiki/PPU_power_up_state
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
 from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region
 from Rattle.ppu.specs.Background use bg_fetch_step, bg_new, bg_sample_pixel, bg_shift, bg_unused_nt_fetch
@@ -145,20 +145,33 @@ is_border_pixel Dendy y x = eqb y 0 || ltb x 2 || leb 254 x
 -- while rendering is active (leaving backdrop-override entries untouched when
 -- rendering is off). Pinned by `scanline/scanline.nes` and
 -- `scanline-a1/scanline.nes`.
--- Approximation: with a 5-bit `out_pipe`, a BG pixel obscuring a behind-BG
--- sprite blanks to backdrop 0 rather than exposing the sprite.
+-- A layer that is off is transparent, so the opaque pixel of the other layer
+-- shows through where the hidden one would have covered it.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 -- https://www.nesdev.org/wiki/PPU_rendering
 abbrev pub gate_pipe_pixel : Bool → ℕ → ℕ → ℕ
 gate_pipe_pixel rendering delayed mask =
   let d = bit_and delayed 31 in
+  let under = bit_and (delayed / 32) 15 in
   cond (not rendering)
     d
     (cond (not (eqb (bit_and d 16) 0) && eqb (bit_and mask 16) 0)
-      0
+      (cond (eqb (bit_and mask 8) 0) 0 under)
       (cond (eqb (bit_and d 16) 0 && not (eqb (bit_and d 3) 0) && eqb (bit_and mask 8) 0)
-        0
+        (cond (eqb (bit_and mask 16) 0 || eqb under 0) 0 (16 + under))
         d))
+
+-- The entry of `out_pipe` for one dot, as if both layers were on: the palette
+-- index of the pixel in front in bits 0-4, and in bits 5-8 the low four bits
+-- of the index of the opaque pixel it covers (`0` when it covers none).
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub mux_layers : ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+mux_layers bg_pix bg_pal spr_pix spr_pal behind =
+  let bg = cond (eqb bg_pix 0) 0 (bit_and (bit_or ((bg_pal * 4) % 65536) bg_pix) 15) in
+  let spr = cond (eqb spr_pix 0) 0 (bit_and (bit_or ((spr_pal * 4) % 65536) spr_pix) 15) in
+  cond (eqb spr_pix 0 || (not (eqb bg_pix 0) && behind))
+    (bg + spr * 32)
+    (16 + spr + bg * 32)
 
 -- Emits one visible pixel `(x, y)` into `video`, updates sprite X counters
 -- and shifters, and arms `sprite0_hit_pending` on an eligible sprite-0 hit.
@@ -186,15 +199,11 @@ ppu_emit_pixel ppu y x vid =
          && ltb x 255
          && (leb 8 x || eqb (bit_and ppu1.mask 6) 6) in
      let ppu2 = cond hit_ok (record ppu1 { sprite0_hit_pending = true }) ppu1 in
-     let pal = cond (eqb bg.0 0 && eqb spr.0 0)
-       0
-       (cond (not (eqb bg.0 0) && (eqb spr.0 0 || spr.2))
-         (bit_or ((bg.1 * 4) % 65536) bg.0)
-         (bit_or (bit_or 16 ((spr.1 * 4) % 65536)) spr.0)) in
+     let pal = mux_layers bg.0 bg.1 spr.0 spr.1 spr.2 in
      (ppu2, pal)) in
   let delayed = get_or pair.0.out_pipe 0 0 in
   let ppu3 = record pair.0 {
-    out_pipe = set (set pair.0.out_pipe 0 (get_or pair.0.out_pipe 1 0)) 1 (bit_and pair.1 31);
+    out_pipe = set (set pair.0.out_pipe 0 (get_or pair.0.out_pipe 1 0)) 1 (bit_and pair.1 511);
   } in
   let vid1 = cond (leb 2 x)
     (let out_x = x - 2 in
@@ -522,6 +531,7 @@ keeps_board c0 c1 =
     Board.Mmc1 _ ↦ elim c1.board [ Board.Mmc1 _ ↦ ⊤ | _ ↦ ⊥ ]
     | Board.Mmc3 _ ↦ elim c1.board [ Board.Mmc3 _ ↦ ⊤ | _ ↦ ⊥ ]
     | Board.Mmc24 _ ↦ elim c1.board [ Board.Mmc24 _ ↦ ⊤ | _ ↦ ⊥ ]
+    | Board.Paged _ ↦ elim c1.board [ Board.Paged _ ↦ ⊤ | _ ↦ ⊥ ]
     | Board.Txsrom _ ↦ elim c1.board [ Board.Txsrom _ ↦ ⊤ | _ ↦ ⊥ ]
     | Board.Mmc5 _ ↦ elim c1.board [ Board.Mmc5 _ ↦ ⊤ | _ ↦ ⊥ ]
     | other ↦ c1.board ≡ other
