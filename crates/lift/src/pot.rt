@@ -1197,6 +1197,39 @@ pub fn pot_step_ok(
 pub const SLOT_NONE: u8 = 0;
 pub const SLOT_BIN: u8 = 1;
 pub const UNUSED_ADDR: u16 = 0xFFFF;
+pub const DELTA_BIAS_24: u32 = 16_777_216;
+pub const SLOT24_MAX: u32 = 16_777_215;
+
+pub const B24_SYNC: u8 = 0;
+pub const B24_LO_ADD_C: u8 = 1;
+pub const B24_HOLD_MID_ADD: u8 = 2;
+pub const B24_MID_ADD_C: u8 = 3;
+pub const B24_HOLD_HI_ADD: u8 = 4;
+pub const B24_NEED_MID_INC: u8 = 5;
+pub const B24_MID_INC_Z: u8 = 6;
+pub const B24_NEED_HI_INC: u8 = 7;
+pub const B24_LO_SUB_C: u8 = 8;
+pub const B24_HOLD_MID_SUB: u8 = 9;
+pub const B24_MID_SUB_C: u8 = 10;
+pub const B24_HOLD_HI_SUB: u8 = 11;
+pub const B24_NEED_HI_DEC: u8 = 12;
+pub const B24_LOST: u8 = 13;
+
+pub const AT24_NONE: u8 = 0;
+pub const AT24_LO: u8 = 1;
+pub const AT24_MID: u8 = 2;
+pub const AT24_HI: u8 = 3;
+pub const AT24_LO_ADD: u8 = 4;
+pub const AT24_MID_ADD: u8 = 5;
+pub const AT24_HI_ADD: u8 = 6;
+pub const AT24_LO_SUB: u8 = 7;
+pub const AT24_MID_SUB: u8 = 8;
+pub const AT24_HI_SUB: u8 = 9;
+
+pub const CT24_NONE: u8 = 0;
+pub const CT24_CMP_LO: u8 = 1;
+pub const CT24_CMP_MID: u8 = 2;
+pub const CT24_CMP_HI: u8 = 3;
 
 pub const COMB_SINGLE: u8 = 0;
 pub const COMB_ADD: u8 = 1;
@@ -1280,12 +1313,33 @@ pub struct GridTrack {
     pub c_arg: u8,
 }
 
+/// Symbolic overlay tracking one watched 24-bit unsigned RAM word
+/// `(a0, a1, a2)` (low, middle, high bytes) relative to its entry value `w0`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BinTrack24 {
+    pub active: bool,
+    pub a0: u16,
+    pub a1: u16,
+    pub a2: u16,
+    pub w0_min: u32,
+    pub w0_max: u32,
+    pub w_state: u8,
+    pub delta_bias: u32,
+    pub pending_k: u32,
+    pub a_tag: u8,
+    pub a_arg: u8,
+    pub c_tag: u8,
+    pub c_arg: u8,
+}
+
 /// One worklist node of the RLFT v3 checker: base `ExecNode` plus overlays.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ExecNodeV3 {
     pub exec: ExecNode,
     pub wt0: WordTrack,
     pub wt1: WordTrack,
+    pub bt0: BinTrack24,
+    pub bt1: BinTrack24,
     pub wt_f: WordTrack,
     pub gt: GridTrack,
 }
@@ -1337,19 +1391,52 @@ pub fn pot_v3_eq(a: PotRecV3, b: PotRecV3) -> bool
         && a.f_shift == b.f_shift
 }
 
+pub fn slot_max_u32(s: SlotSpecV3) -> u32
+    ensures sem { result ≡ specs.slot_max_v3 s }
+{
+    if s.kind != SLOT_BIN {
+        0
+    } else if s.a0 != UNUSED_ADDR {
+        SLOT24_MAX
+    } else {
+        word_max_u16(s.a2) as u32
+    }
+}
+
+pub fn abs_word24_range(st: &AbsState, a0: u16, a1: u16, a2: u16) -> (u32, u32)
+    requires valid { (a0 < 2048) × (a1 < 2048) × (a2 < 2048) }
+    ensures sem {
+        (cst : specs.LState) → specs.StateInAbs st.now cst
+        → (result.0 ≤ specs.word24_val cst.ram a0 a1 a2)
+          × (specs.word24_val cst.ram a0 a1 a2 ≤ result.1)
+    }
+{
+    let v0 = st.ram_val[a0 as usize];
+    let m0 = st.ram_mask[a0 as usize];
+    let v1 = st.ram_val[a1 as usize];
+    let m1 = st.ram_mask[a1 as usize];
+    let v2 = st.ram_val[a2 as usize];
+    let m2 = st.ram_mask[a2 as usize];
+    let lo = (v0 as u32) + (v1 as u32) * 256 + (v2 as u32) * 65536;
+    let hi = ((v0 | (!m0)) as u32)
+        + ((v1 | (!m1)) as u32) * 256
+        + ((v2 | (!m2)) as u32) * 65536;
+    (lo, hi)
+}
+
 pub fn wt_seed_slot(s: SlotSpecV3) -> WordTrack
     requires valid { specs.SlotValidV3 s }
     ensures sem {
         specs.WtValid result
         × specs.WtBoundToSlot s result
-        × (s.kind ≡ 1
+        × ((s.kind ≡ 1 × specs.is_slot_24 s ≡ false)
            → (result.w0_min ≡ s.val_min)
              × (result.w0_max ≡ s.val_max)
              × ((st : specs.LState) → specs.slot_ram_in_range_v3 s st.ram
                 → specs.WordTrackMatches result (specs.eval_slot_v3 s st.ram) st))
     }
 {
-    if s.kind == SLOT_NONE {
+    if s.kind == SLOT_NONE || s.a0 != UNUSED_ADDR {
         return wt_inactive();
     }
     WordTrack {
@@ -1366,6 +1453,1066 @@ pub fn wt_seed_slot(s: SlotSpecV3) -> WordTrack
         c_tag: CT_NONE,
         c_arg: 0,
     }
+}
+
+pub fn bt_inactive() -> BinTrack24
+    ensures sem { specs.Bt24Valid result × (result.active ≡ false) }
+{
+    BinTrack24 {
+        active: false,
+        a0: 0,
+        a1: 0,
+        a2: 0,
+        w0_min: 0,
+        w0_max: 0,
+        w_state: B24_LOST,
+        delta_bias: DELTA_BIAS_24,
+        pending_k: 0,
+        a_tag: AT24_NONE,
+        a_arg: 0,
+        c_tag: CT24_NONE,
+        c_arg: 0,
+    }
+}
+
+pub fn bt_seed_slot(s: SlotSpecV3) -> BinTrack24
+    requires valid { specs.SlotValidV3 s }
+    ensures sem {
+        specs.Bt24Valid result
+        × specs.Bt24BoundToSlot s result
+        × ((s.kind ≡ 1 × specs.is_slot_24 s ≡ true)
+           → (result.w0_min ≡ s.val_min)
+             × (result.w0_max ≡ s.val_max)
+             × ((st : specs.LState)
+                → get_or st.ram s.a0 0 < 256
+                → get_or st.ram s.a1 0 < 256
+                → get_or st.ram s.a2 0 < 256
+                → specs.slot_ram_in_range_v3 s st.ram
+                → specs.BinTrack24Matches result (specs.eval_slot_v3 s st.ram) st))
+    }
+{
+    if s.kind == SLOT_NONE || s.a0 == UNUSED_ADDR {
+        return bt_inactive();
+    }
+    BinTrack24 {
+        active: true,
+        a0: s.a0,
+        a1: s.a1,
+        a2: s.a2,
+        w0_min: s.val_min,
+        w0_max: s.val_max,
+        w_state: B24_SYNC,
+        delta_bias: DELTA_BIAS_24,
+        pending_k: 0,
+        a_tag: AT24_NONE,
+        a_arg: 0,
+        c_tag: CT24_NONE,
+        c_arg: 0,
+    }
+}
+
+pub fn bt_is_dead(bt: &BinTrack24) -> bool
+    ensures sem {
+        (result ≡ true → (bt.now.active ≡ true) × (bt.now.w0_max < bt.now.w0_min))
+        × (result ≡ false → bt.now.active ≡ true → bt.now.w0_min ≤ bt.now.w0_max)
+    }
+{
+    bt.active && bt.w0_min > bt.w0_max
+}
+
+fn bt_clear_tags(bt: BinTrack24) -> BinTrack24
+    ensures sem { result ≡ record bt { a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0; } }
+{
+    let mut r = bt;
+    r.a_tag = AT24_NONE;
+    r.a_arg = 0;
+    r.c_tag = CT24_NONE;
+    r.c_arg = 0;
+    r
+}
+
+fn bt_clear_c(bt: BinTrack24) -> BinTrack24
+    ensures sem { result ≡ record bt { c_tag = 0; c_arg = 0; } }
+{
+    let mut r = bt;
+    r.c_tag = CT24_NONE;
+    r.c_arg = 0;
+    r
+}
+
+fn bt_lost(bt: BinTrack24) -> BinTrack24
+    ensures sem {
+        result ≡ record bt {
+            w_state = 13; delta_bias = 16777216; pending_k = 0;
+            a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0;
+        }
+    }
+{
+    let mut r = bt;
+    r.w_state = B24_LOST;
+    r.delta_bias = DELTA_BIAS_24;
+    r.pending_k = 0;
+    r.a_tag = AT24_NONE;
+    r.a_arg = 0;
+    r.c_tag = CT24_NONE;
+    r.c_arg = 0;
+    r
+}
+
+fn bt_dead(bt: BinTrack24) -> BinTrack24
+    ensures sem {
+        result ≡ record bt {
+            w0_min = 1; w0_max = 0; w_state = 13; delta_bias = 16777216; pending_k = 0;
+            a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0;
+        }
+    }
+{
+    let mut r = bt;
+    r.w0_min = 1;
+    r.w0_max = 0;
+    r.w_state = B24_LOST;
+    r.delta_bias = DELTA_BIAS_24;
+    r.pending_k = 0;
+    r.a_tag = AT24_NONE;
+    r.a_arg = 0;
+    r.c_tag = CT24_NONE;
+    r.c_arg = 0;
+    r
+}
+
+fn bt_sync(bt: BinTrack24, new_bias: u32) -> BinTrack24
+    ensures sem {
+        result ≡ record bt {
+            w_state = 0; delta_bias = new_bias; pending_k = 0;
+            a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0;
+        }
+    }
+{
+    let mut r = bt;
+    r.w_state = B24_SYNC;
+    r.delta_bias = new_bias;
+    r.pending_k = 0;
+    r.a_tag = AT24_NONE;
+    r.a_arg = 0;
+    r.c_tag = CT24_NONE;
+    r.c_arg = 0;
+    r
+}
+
+fn bt_drop_if_volatile(bt: BinTrack24) -> BinTrack24
+    requires ok { specs.Bt24Valid bt × (bt.active ≡ true) }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures shape {
+        (bt.w_state ≡ 0 → result ≡ record bt { a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0; })
+        × (bt.w_state ≢ 0 → result ≡ record bt {
+            w_state = 13; delta_bias = 16777216; pending_k = 0;
+            a_tag = 0; a_arg = 0; c_tag = 0; c_arg = 0;
+          })
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → specs.BinTrack24Matches result w0 st
+    }
+{
+    if bt.w_state == B24_SYNC {
+        bt_clear_tags(bt)
+    } else {
+        bt_lost(bt)
+    }
+}
+
+pub fn bt_subsumes(sup: &BinTrack24, sub: &BinTrack24) -> bool
+    ensures sem {
+        result ≡ true
+        → specs.Bt24Subsumes sup.now sub.now
+          × (sup.now.active ≡ sub.now.active)
+          × (sup.now.active ≡ true
+             → (sup.now.a0 ≡ sub.now.a0) × (sup.now.a1 ≡ sub.now.a1) × (sup.now.a2 ≡ sub.now.a2))
+    }
+{
+    if sup.active != sub.active {
+        return false;
+    }
+    if !sup.active {
+        return true;
+    }
+    if sub.a0 != sup.a0 || sub.a1 != sup.a1 || sub.a2 != sup.a2 {
+        return false;
+    }
+    if sub.w0_min > sub.w0_max {
+        return true;
+    }
+    if sup.w0_min > sub.w0_min || sub.w0_max > sup.w0_max {
+        return false;
+    }
+    if sup.w_state == B24_LOST {
+        return true;
+    }
+    if sup.w_state != sub.w_state
+        || sup.delta_bias != sub.delta_bias
+        || sup.pending_k != sub.pending_k
+    {
+        return false;
+    }
+    let a_ok = sup.a_tag == AT24_NONE || (sup.a_tag == sub.a_tag && sup.a_arg == sub.a_arg);
+    let c_ok = sup.c_tag == CT24_NONE || (sup.c_tag == sub.c_tag && sup.c_arg == sub.c_arg);
+    a_ok && c_ok
+}
+
+fn bt_narrow_ge(bt: BinTrack24, min_w1: u32) -> BinTrack24
+    requires ok {
+        specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state ≡ 0) × (min_w1 ≤ 16777216)
+    }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → min_w1 ≤ specs.word24_val st.ram bt.a0 bt.a1 bt.a2
+        → specs.BinTrack24Matches result w0 st
+    }
+{
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    let need = min_w1 + DELTA_BIAS_24;
+    if need <= bt.delta_bias {
+        return bt;
+    }
+    let req_w0 = need - bt.delta_bias;
+    if req_w0 > bt.w0_max {
+        return bt_dead(bt);
+    }
+    let mut r_ge = bt;
+    if req_w0 > bt.w0_min {
+        r_ge.w0_min = req_w0;
+    }
+    r_ge
+}
+
+fn bt_narrow_le(bt: BinTrack24, max_w1: u32) -> BinTrack24
+    requires ok {
+        specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state ≡ 0) × (max_w1 ≤ 16777216)
+    }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → specs.word24_val st.ram bt.a0 bt.a1 bt.a2 ≤ max_w1
+        → specs.BinTrack24Matches result w0 st
+    }
+{
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    let cap = max_w1 + DELTA_BIAS_24;
+    if cap < bt.delta_bias {
+        return bt_dead(bt);
+    }
+    let lim_w0 = cap - bt.delta_bias;
+    if lim_w0 < bt.w0_min {
+        return bt_dead(bt);
+    }
+    let mut r_le = bt;
+    if lim_w0 < bt.w0_max {
+        r_le.w0_max = lim_w0;
+    }
+    r_le
+}
+
+fn bt_narrow_cmp_hi(bt: BinTrack24, c: u8, op: u8, taken: bool) -> BinTrack24
+    requires ok {
+        specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state ≡ 0)
+        × (bt.c_tag ≡ 3) × (bt.c_arg ≡ c)
+    }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ true)) ⊎ ((op ≡ 68) × (taken ≡ false)) → specs.flag_z st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ false)) ⊎ ((op ≡ 68) × (taken ≡ true)) → specs.flag_z st.regs.p ≡ false)
+        → specs.BinTrack24Matches result w0 st
+    }
+{
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    let c64k = (c as u32) * 65536;
+    if (op == decode::OP_BCC && taken) || (op == decode::OP_BCS && !taken) {
+        if c == 0 { bt_dead(bt) } else { bt_narrow_le(bt, c64k - 1) }
+    } else if (op == decode::OP_BCC && !taken) || (op == decode::OP_BCS && taken) {
+        bt_narrow_ge(bt, c64k)
+    } else if (op == decode::OP_BEQ && taken) || (op == decode::OP_BNE && !taken) {
+        let bt1 = bt_narrow_ge(bt, c64k);
+        if bt1.w_state == B24_SYNC { bt_narrow_le(bt1, c64k + 65535) } else { bt1 }
+    } else if (op == decode::OP_BEQ && !taken) || (op == decode::OP_BNE && taken) {
+        if bt.w0_min + bt.delta_bias < DELTA_BIAS_24
+            || bt.w0_max + bt.delta_bias > DELTA_BIAS_24 + SLOT24_MAX
+        {
+            return bt;
+        }
+        let lo_w = bt.w0_min + bt.delta_bias - DELTA_BIAS_24;
+        let hi_w = bt.w0_max + bt.delta_bias - DELTA_BIAS_24;
+        if lo_w >= c64k {
+            bt_narrow_ge(bt, c64k + 65536)
+        } else if hi_w <= c64k + 65535 {
+            if c == 0 { bt_dead(bt) } else { bt_narrow_le(bt, c64k - 1) }
+        } else {
+            bt
+        }
+    } else {
+        bt
+    }
+}
+
+fn bt_narrow_cmp_mid(bt: BinTrack24, c: u8, op: u8, taken: bool) -> BinTrack24
+    requires ok {
+        specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state ≡ 0)
+        × (bt.c_tag ≡ 2) × (bt.c_arg ≡ c)
+    }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ true)) ⊎ ((op ≡ 68) × (taken ≡ false)) → specs.flag_z st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ false)) ⊎ ((op ≡ 68) × (taken ≡ true)) → specs.flag_z st.regs.p ≡ false)
+        → specs.BinTrack24Matches result w0 st
+    }
+{
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    if bt.w0_min + bt.delta_bias < DELTA_BIAS_24
+        || bt.w0_max + bt.delta_bias > DELTA_BIAS_24 + SLOT24_MAX
+    {
+        return bt;
+    }
+    let lo_w = bt.w0_min + bt.delta_bias - DELTA_BIAS_24;
+    let hi_w = bt.w0_max + bt.delta_bias - DELTA_BIAS_24;
+    if (lo_w / 65536) != (hi_w / 65536) {
+        return bt;
+    }
+    let tgt = (lo_w / 65536) * 65536 + (c as u32) * 256;
+    if (op == decode::OP_BCC && taken) || (op == decode::OP_BCS && !taken) {
+        if tgt == 0 { bt_dead(bt) } else { bt_narrow_le(bt, tgt - 1) }
+    } else if (op == decode::OP_BCC && !taken) || (op == decode::OP_BCS && taken) {
+        bt_narrow_ge(bt, tgt)
+    } else if (op == decode::OP_BEQ && taken) || (op == decode::OP_BNE && !taken) {
+        let bt1 = bt_narrow_ge(bt, tgt);
+        if bt1.w_state == B24_SYNC { bt_narrow_le(bt1, tgt + 255) } else { bt1 }
+    } else if (op == decode::OP_BEQ && !taken) || (op == decode::OP_BNE && taken) {
+        if lo_w >= tgt {
+            bt_narrow_ge(bt, tgt + 256)
+        } else if hi_w <= tgt + 255 {
+            if tgt == 0 { bt_dead(bt) } else { bt_narrow_le(bt, tgt - 1) }
+        } else {
+            bt
+        }
+    } else {
+        bt
+    }
+}
+
+fn bt_narrow_cmp_lo(bt: BinTrack24, c: u8, op: u8, taken: bool) -> BinTrack24
+    requires ok {
+        specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state ≡ 0)
+        × (bt.c_tag ≡ 1) × (bt.c_arg ≡ c)
+    }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ true)) ⊎ ((op ≡ 68) × (taken ≡ false)) → specs.flag_z st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ false)) ⊎ ((op ≡ 68) × (taken ≡ true)) → specs.flag_z st.regs.p ≡ false)
+        → specs.BinTrack24Matches result w0 st
+    }
+{
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    if bt.w0_min + bt.delta_bias < DELTA_BIAS_24
+        || bt.w0_max + bt.delta_bias > DELTA_BIAS_24 + SLOT24_MAX
+    {
+        return bt;
+    }
+    let lo_w = bt.w0_min + bt.delta_bias - DELTA_BIAS_24;
+    let hi_w = bt.w0_max + bt.delta_bias - DELTA_BIAS_24;
+    if (lo_w / 256) != (hi_w / 256) {
+        return bt;
+    }
+    let tgt = (lo_w / 256) * 256 + (c as u32);
+    if (op == decode::OP_BCC && taken) || (op == decode::OP_BCS && !taken) {
+        if tgt == 0 { bt_dead(bt) } else { bt_narrow_le(bt, tgt - 1) }
+    } else if (op == decode::OP_BCC && !taken) || (op == decode::OP_BCS && taken) {
+        bt_narrow_ge(bt, tgt)
+    } else if (op == decode::OP_BEQ && taken) || (op == decode::OP_BNE && !taken) {
+        let bt1 = bt_narrow_ge(bt, tgt);
+        if bt1.w_state == B24_SYNC { bt_narrow_le(bt1, tgt) } else { bt1 }
+    } else if (op == decode::OP_BEQ && !taken) || (op == decode::OP_BNE && taken) {
+        if lo_w >= tgt {
+            bt_narrow_ge(bt, tgt + 1)
+        } else if hi_w <= tgt {
+            if tgt == 0 { bt_dead(bt) } else { bt_narrow_le(bt, tgt - 1) }
+        } else {
+            bt
+        }
+    } else {
+        bt
+    }
+}
+
+fn bt_step_branch_carry(bt: BinTrack24, op: u8, taken: bool) -> BinTrack24
+    requires ok { specs.Bt24Valid bt × (bt.active ≡ true) }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ true)) ⊎ ((op ≡ 68) × (taken ≡ false)) → specs.flag_z st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ false)) ⊎ ((op ≡ 68) × (taken ≡ true)) → specs.flag_z st.regs.p ≡ false)
+        → specs.BinTrack24Matches result w0 st
+    }
+{
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    let c_false = (op == decode::OP_BCC && taken) || (op == decode::OP_BCS && !taken);
+    let c_true = (op == decode::OP_BCC && !taken) || (op == decode::OP_BCS && taken);
+    let z_false = (op == decode::OP_BNE && taken) || (op == decode::OP_BEQ && !taken);
+    let z_true = (op == decode::OP_BNE && !taken) || (op == decode::OP_BEQ && taken);
+    let k = bt.pending_k;
+    if bt.w_state == B24_LO_ADD_C {
+        if c_false {
+            if bt.w0_max + bt.delta_bias + k <= DELTA_BIAS_24 + SLOT24_MAX {
+                bt_sync(bt, bt.delta_bias + k)
+            } else {
+                bt_lost(bt)
+            }
+        } else if c_true {
+            let mut r_nmi = bt_clear_tags(bt);
+            r_nmi.w_state = B24_NEED_MID_INC;
+            r_nmi
+        } else {
+            bt
+        }
+    } else if bt.w_state == B24_MID_ADD_C {
+        if c_false {
+            if bt.w0_max + bt.delta_bias + k <= DELTA_BIAS_24 + SLOT24_MAX {
+                bt_sync(bt, bt.delta_bias + k)
+            } else {
+                bt_lost(bt)
+            }
+        } else if c_true {
+            let mut r_nhi = bt_clear_tags(bt);
+            r_nhi.w_state = B24_NEED_HI_INC;
+            r_nhi
+        } else {
+            bt
+        }
+    } else if bt.w_state == B24_MID_INC_Z {
+        if z_false {
+            if bt.w0_max + bt.delta_bias + k <= DELTA_BIAS_24 + SLOT24_MAX {
+                bt_sync(bt, bt.delta_bias + k)
+            } else {
+                bt_lost(bt)
+            }
+        } else if z_true {
+            let mut r_nhiz = bt_clear_tags(bt);
+            r_nhiz.w_state = B24_NEED_HI_INC;
+            r_nhiz
+        } else {
+            bt
+        }
+    } else if bt.w_state == B24_LO_SUB_C || bt.w_state == B24_MID_SUB_C {
+        if c_true {
+            if bt.w0_min + bt.delta_bias >= DELTA_BIAS_24 + k {
+                bt_sync(bt, bt.delta_bias - k)
+            } else {
+                bt_lost(bt)
+            }
+        } else if c_false && bt.w_state == B24_MID_SUB_C {
+            let mut r_nhd = bt_clear_tags(bt);
+            r_nhd.w_state = B24_NEED_HI_DEC;
+            r_nhd
+        } else {
+            bt
+        }
+    } else {
+        bt
+    }
+}
+
+fn bt_step_branch(bt: BinTrack24, op: u8, taken: bool) -> BinTrack24
+    requires ok { specs.Bt24Valid bt × (bt.active ≡ true) }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → (((op ≡ 66) × (taken ≡ true)) ⊎ ((op ≡ 67) × (taken ≡ false)) → specs.flag_c st.regs.p ≡ false)
+        → (((op ≡ 66) × (taken ≡ false)) ⊎ ((op ≡ 67) × (taken ≡ true)) → specs.flag_c st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ true)) ⊎ ((op ≡ 68) × (taken ≡ false)) → specs.flag_z st.regs.p ≡ true)
+        → (((op ≡ 69) × (taken ≡ false)) ⊎ ((op ≡ 68) × (taken ≡ true)) → specs.flag_z st.regs.p ≡ false)
+        → specs.BinTrack24Matches result w0 st
+    }
+{
+    if bt.w_state == B24_LO_ADD_C
+        || bt.w_state == B24_MID_ADD_C
+        || bt.w_state == B24_MID_INC_Z
+        || bt.w_state == B24_LO_SUB_C
+        || bt.w_state == B24_MID_SUB_C
+    {
+        bt_step_branch_carry(bt, op, taken)
+    } else if bt.w_state == B24_SYNC {
+        if bt.c_tag == CT24_CMP_HI {
+            bt_narrow_cmp_hi(bt, bt.c_arg, op, taken)
+        } else if bt.c_tag == CT24_CMP_MID {
+            bt_narrow_cmp_mid(bt, bt.c_arg, op, taken)
+        } else if bt.c_tag == CT24_CMP_LO {
+            bt_narrow_cmp_lo(bt, bt.c_arg, op, taken)
+        } else {
+            bt
+        }
+    } else {
+        bt
+    }
+}
+
+fn bt_step_alu_imm_or_mem(
+    cur_st: &AbsState,
+    bt: BinTrack24,
+    op: u8,
+    val_opt: Option<u8>,
+) -> BinTrack24
+    requires ok { specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state < 13) }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) (v : ℕ)
+        → specs.StateInAbs cur_st.now st
+        → specs.BinTrack24Matches bt w0 st
+        → ((k : ℕ) → val_opt ≡ Some k → v ≡ k)
+        → v < 256
+        → let r1 = specs.apply_read_tag st.regs op v in
+          specs.BinTrack24Matches result w0 (record st { regs = r1; })
+    }
+{
+    let k = match val_opt {
+        Some(v) => v,
+        None => return bt_drop_if_volatile(bt),
+    };
+    let c_bit = cur_st.regs.p.bit_known(0);
+    if op == decode::OP_ADC {
+        if bt.w_state == B24_SYNC && c_bit == TB_FALSE {
+            if bt.a_tag == AT24_LO || bt.a_tag == AT24_MID || bt.a_tag == AT24_HI {
+                let mut r_ad = bt_clear_c(bt);
+                r_ad.a_tag = bt.a_tag + 3;
+                r_ad.a_arg = k;
+                return r_ad;
+            }
+        } else if bt.w_state == B24_LO_ADD_C && bt.a_tag == AT24_MID && k == 0 {
+            let mut r_hm = bt_clear_tags(bt);
+            r_hm.w_state = B24_HOLD_MID_ADD;
+            return r_hm;
+        } else if bt.w_state == B24_MID_ADD_C && bt.a_tag == AT24_HI && k == 0 {
+            if bt.w0_max + bt.delta_bias + bt.pending_k <= DELTA_BIAS_24 + SLOT24_MAX {
+                let mut r_hh = bt_clear_tags(bt);
+                r_hh.w_state = B24_HOLD_HI_ADD;
+                return r_hh;
+            }
+        }
+        bt_drop_if_volatile(bt)
+    } else if op == decode::OP_SBC {
+        if bt.w_state == B24_SYNC && c_bit == TB_TRUE {
+            if bt.a_tag == AT24_LO || bt.a_tag == AT24_MID || bt.a_tag == AT24_HI {
+                let mut r_sb = bt_clear_c(bt);
+                r_sb.a_tag = bt.a_tag + 6;
+                r_sb.a_arg = k;
+                return r_sb;
+            }
+        } else if bt.w_state == B24_LO_SUB_C && bt.a_tag == AT24_MID && k == 0 {
+            let mut r_hms = bt_clear_tags(bt);
+            r_hms.w_state = B24_HOLD_MID_SUB;
+            return r_hms;
+        } else if bt.w_state == B24_MID_SUB_C && bt.a_tag == AT24_HI && k == 0 {
+            if bt.w0_min + bt.delta_bias >= DELTA_BIAS_24 + bt.pending_k {
+                let mut r_hhs = bt_clear_tags(bt);
+                r_hhs.w_state = B24_HOLD_HI_SUB;
+                return r_hhs;
+            }
+        }
+        bt_drop_if_volatile(bt)
+    } else if op == decode::OP_CMP && bt.w_state == B24_SYNC {
+        if bt.a_tag == AT24_LO || bt.a_tag == AT24_MID || bt.a_tag == AT24_HI {
+            let mut r_cp = bt_clear_c(bt);
+            r_cp.c_tag = bt.a_tag;
+            r_cp.c_arg = k;
+            return r_cp;
+        }
+        bt_clear_tags(bt)
+    } else {
+        bt_drop_if_volatile(bt)
+    }
+}
+
+fn bt_step_lda_addr(bt: BinTrack24, eff: u16) -> BinTrack24
+    requires ok { specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state < 13) }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) (v : ℕ)
+        → specs.BinTrack24Matches bt w0 st
+        → (eff < 8192 → v ≡ get_or st.ram (eff % 2048) 0)
+        → v < 256
+        → let r1 = specs.apply_read_tag st.regs 10 v in
+          specs.BinTrack24Matches result w0 (record st { regs = r1; })
+    }
+{
+    if bt.w_state == B24_HOLD_MID_ADD
+        || bt.w_state == B24_HOLD_HI_ADD
+        || bt.w_state == B24_HOLD_MID_SUB
+        || bt.w_state == B24_HOLD_HI_SUB
+        || bt.w_state == B24_MID_INC_Z
+    {
+        return bt_lost(bt);
+    }
+    let mut r_ld = bt_clear_tags(bt);
+    if eff < 0x2000 {
+        let raddr = eff % 2048;
+        if raddr == bt.a0 && bt.w_state == B24_SYNC {
+            r_ld.a_tag = AT24_LO;
+        } else if raddr == bt.a1
+            && (bt.w_state == B24_SYNC || bt.w_state == B24_LO_ADD_C || bt.w_state == B24_LO_SUB_C)
+        {
+            r_ld.a_tag = AT24_MID;
+        } else if raddr == bt.a2
+            && (bt.w_state == B24_SYNC || bt.w_state == B24_MID_ADD_C || bt.w_state == B24_MID_SUB_C)
+        {
+            r_ld.a_tag = AT24_HI;
+        }
+    }
+    r_ld
+}
+
+fn bt_step_sta_word(bt: BinTrack24, eff: u16) -> BinTrack24
+    requires ok { specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state < 13) }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState)
+        → specs.BinTrack24Matches bt w0 st
+        → length st.ram ≡ 2048
+        → st.regs.a < 256
+        → let ram1 = cond (specs.is_ram_addr eff) (set st.ram (eff % 2048) st.regs.a) st.ram in
+          specs.BinTrack24Matches result w0 (record st { ram = ram1; })
+    }
+{
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    if eff >= 0x2000 {
+        return bt;
+    }
+    let raddr = eff % 2048;
+    if raddr != bt.a0 && raddr != bt.a1 && raddr != bt.a2 {
+        return bt;
+    }
+    let k_arg = bt.a_arg as u32;
+    if bt.w_state == B24_SYNC {
+        if raddr == bt.a0 && bt.a_tag == AT24_LO_ADD {
+            let mut r_la = bt_clear_tags(bt);
+            r_la.w_state = B24_LO_ADD_C;
+            r_la.pending_k = k_arg;
+            return r_la;
+        } else if raddr == bt.a1 && bt.a_tag == AT24_MID_ADD {
+            let mut r_ma = bt_clear_tags(bt);
+            r_ma.w_state = B24_MID_ADD_C;
+            r_ma.pending_k = k_arg * 256;
+            return r_ma;
+        } else if raddr == bt.a2 && bt.a_tag == AT24_HI_ADD {
+            if bt.w0_max + bt.delta_bias + k_arg * 65536 <= DELTA_BIAS_24 + SLOT24_MAX {
+                return bt_sync(bt, bt.delta_bias + k_arg * 65536);
+            }
+        } else if raddr == bt.a0 && bt.a_tag == AT24_LO_SUB {
+            let mut r_ls = bt_clear_tags(bt);
+            r_ls.w_state = B24_LO_SUB_C;
+            r_ls.pending_k = k_arg;
+            return r_ls;
+        } else if raddr == bt.a1 && bt.a_tag == AT24_MID_SUB {
+            let mut r_ms = bt_clear_tags(bt);
+            r_ms.w_state = B24_MID_SUB_C;
+            r_ms.pending_k = k_arg * 256;
+            return r_ms;
+        } else if raddr == bt.a2 && bt.a_tag == AT24_HI_SUB {
+            if bt.w0_min + bt.delta_bias >= DELTA_BIAS_24 + k_arg * 65536 {
+                return bt_sync(bt, bt.delta_bias - k_arg * 65536);
+            }
+        }
+    } else if raddr == bt.a1 && bt.w_state == B24_HOLD_MID_ADD {
+        let mut r_hma = bt_clear_tags(bt);
+        r_hma.w_state = B24_MID_ADD_C;
+        return r_hma;
+    } else if raddr == bt.a2 && bt.w_state == B24_HOLD_HI_ADD {
+        if bt.w0_max + bt.delta_bias + bt.pending_k <= DELTA_BIAS_24 + SLOT24_MAX {
+            return bt_sync(bt, bt.delta_bias + bt.pending_k);
+        }
+    } else if raddr == bt.a1 && bt.w_state == B24_HOLD_MID_SUB {
+        let mut r_hms = bt_clear_tags(bt);
+        r_hms.w_state = B24_MID_SUB_C;
+        return r_hms;
+    } else if raddr == bt.a2 && bt.w_state == B24_HOLD_HI_SUB {
+        if bt.w0_min + bt.delta_bias >= DELTA_BIAS_24 + bt.pending_k {
+            return bt_sync(bt, bt.delta_bias - bt.pending_k);
+        }
+    }
+    bt_lost(bt)
+}
+
+fn bt_step_rmw_word(bt: BinTrack24, op: u8, eff: u16) -> BinTrack24
+    requires ok { specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state < 13) }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) (v : ℕ)
+        → specs.BinTrack24Matches bt w0 st
+        → length st.ram ≡ 2048
+        → (eff < 8192 → v ≡ get_or st.ram (eff % 2048) 0)
+        → v < 256
+        → let out = specs.apply_rmw_tag st.regs op v in
+          let ram1 = cond (specs.is_ram_addr eff) (set st.ram (eff % 2048) (out.1 % 256)) st.ram in
+          specs.BinTrack24Matches result w0 (record st { regs = out.0; ram = ram1; })
+    }
+{
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    if eff >= 0x2000 {
+        return bt_drop_if_volatile(bt);
+    }
+    let raddr = eff % 2048;
+    if raddr != bt.a0 && raddr != bt.a1 && raddr != bt.a2 {
+        return bt_drop_if_volatile(bt);
+    }
+    if raddr == bt.a1 && op == decode::OP_INC && bt.w_state == B24_NEED_MID_INC {
+        let mut r_mi = bt_clear_tags(bt);
+        r_mi.w_state = B24_MID_INC_Z;
+        return r_mi;
+    }
+    if raddr == bt.a2 && op == decode::OP_INC && bt.w_state == B24_NEED_HI_INC {
+        if bt.w0_max + bt.delta_bias + bt.pending_k <= DELTA_BIAS_24 + SLOT24_MAX {
+            return bt_sync(bt, bt.delta_bias + bt.pending_k);
+        }
+    }
+    if raddr == bt.a2 && op == decode::OP_DEC && bt.w_state == B24_NEED_HI_DEC {
+        if bt.w0_min + bt.delta_bias >= DELTA_BIAS_24 + bt.pending_k {
+            return bt_sync(bt, bt.delta_bias - bt.pending_k);
+        }
+    }
+    if raddr == bt.a2 && bt.w_state == B24_SYNC {
+        if op == decode::OP_INC && bt.w0_max + bt.delta_bias + 65536 <= DELTA_BIAS_24 + SLOT24_MAX {
+            return bt_sync(bt, bt.delta_bias + 65536);
+        }
+        if op == decode::OP_DEC && bt.w0_min + bt.delta_bias >= DELTA_BIAS_24 + 65536 {
+            return bt_sync(bt, bt.delta_bias - 65536);
+        }
+    }
+    bt_lost(bt)
+}
+
+fn bt_non_stack(bt: BinTrack24) -> bool
+    ensures sem {
+        result ≡ true
+        → ((bt.a0 < 256) ⊎ (512 ≤ bt.a0))
+          × ((bt.a1 < 256) ⊎ (512 ≤ bt.a1))
+          × ((bt.a2 < 256) ⊎ (512 ≤ bt.a2))
+    }
+{
+    let ok0 = bt.a0 < 0x0100 || bt.a0 >= 0x0200;
+    let ok1 = bt.a1 < 0x0100 || bt.a1 >= 0x0200;
+    let ok2 = bt.a2 < 0x0100 || bt.a2 >= 0x0200;
+    ok0 && ok1 && ok2
+}
+
+pub fn bt_step_interrupt(bt: BinTrack24) -> BinTrack24
+    requires bt_ok { specs.Bt24Valid bt }
+    ensures sem { specs.Bt24StepIntSound bt result }
+{
+    if !bt.active || bt.w_state == B24_LOST {
+        return bt;
+    }
+    if bt.w_state == B24_SYNC && bt_non_stack(bt) {
+        bt_clear_tags(bt)
+    } else {
+        bt_lost(bt)
+    }
+}
+
+fn bt_step_direct_write(
+    prg: &[u8],
+    cur_st: &AbsState,
+    bt: BinTrack24,
+    mode: u8,
+    op: u8,
+    pc: u16,
+) -> BinTrack24
+    requires non_empty { 0 < length prg.now }
+    requires ok {
+        specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state < 13)
+        × (cur_st.now.regs.pc_known ≡ true) × (cur_st.now.regs.pc ≡ pc)
+        × ((mode ≡ 3) ⊎ (mode ≡ 4) ⊎ (mode ≡ 11) ⊎ (mode ≡ 12))
+    }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (st st' : specs.LState) (pads : specs.Pads) (m : specs.Mem)
+        (instr : specs.Instr) (ds0 ds1 w0 : ℕ)
+        → specs.StateInAbs cur_st.now st
+        → specs.BinTrack24Matches bt w0 st
+        → specs.MemAgrees prg.now st pads m
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → st' ≡ specs.finish_instr_state st pads m instr ds0 ds1
+        → specs.BinTrack24Matches result w0 st'
+    }
+{
+    let b1 = match wt_read_exact(prg, cur_st, pc.wrapping_add(1)) {
+        Some(v) => v,
+        None => return bt_lost(bt),
+    };
+    let eff: u16 = if mode == decode::MODE_ZP_W || mode == decode::MODE_ZP_RMW {
+        b1 as u16
+    } else {
+        let b2 = match wt_read_exact(prg, cur_st, pc.wrapping_add(2)) {
+            Some(v) => v,
+            None => return bt_lost(bt),
+        };
+        (b1 as u16) + ((b2 as u16) << 8)
+    };
+    if mode == decode::MODE_ZP_W || mode == decode::MODE_ABS_W {
+        if op == decode::OP_STA {
+            bt_step_sta_word(bt, eff)
+        } else if eff >= 0x2000 {
+            bt
+        } else {
+            let raddr = eff % 2048;
+            if raddr != bt.a0 && raddr != bt.a1 && raddr != bt.a2 {
+                bt
+            } else {
+                bt_lost(bt)
+            }
+        }
+    } else {
+        bt_step_rmw_word(bt, op, eff)
+    }
+}
+
+fn bt_step_read_mode(
+    prg: &[u8],
+    cur_st: &AbsState,
+    bt: BinTrack24,
+    mode: u8,
+    op: u8,
+    pc: u16,
+    next_st: &AbsState,
+) -> BinTrack24
+    requires non_empty { 0 < length prg.now }
+    requires ok {
+        specs.Bt24Valid bt × (bt.active ≡ true) × (bt.w_state < 13)
+        × (cur_st.now.regs.pc_known ≡ true) × (cur_st.now.regs.pc ≡ pc)
+        × ((mode ≡ 0) ⊎ (mode ≡ 1) ⊎ (mode ≡ 2) ⊎ (mode ≡ 5) ⊎ (mode ≡ 8)
+           ⊎ (mode ≡ 10) ⊎ (mode ≡ 13) ⊎ (mode ≡ 16) ⊎ (mode ≡ 19) ⊎ (mode ≡ 22)
+           ⊎ (mode ≡ 25) ⊎ (mode ≡ 26) ⊎ (mode ≡ 27) ⊎ (mode ≡ 29) ⊎ (mode ≡ 30) ⊎ (mode ≡ 32))
+    }
+    ensures valid_out { specs.Bt24Valid result }
+    ensures meta {
+        (result.active ≡ true) × (result.a0 ≡ bt.a0)
+        × (result.a1 ≡ bt.a1) × (result.a2 ≡ bt.a2)
+    }
+    ensures sem {
+        (st st' : specs.LState) (pads : specs.Pads) (m : specs.Mem)
+        (instr : specs.Instr) (ds0 ds1 w0 : ℕ)
+        → specs.StateInAbs cur_st.now st
+        → specs.StateInAbs next_st.now st'
+        → specs.BinTrack24Matches bt w0 st
+        → specs.MemAgrees prg.now st pads m
+        → specs.mode_tag instr.mode instr.op ≡ mode
+        → specs.op_tag instr.op ≡ op
+        → specs.no_zpy_rmw instr
+        → st' ≡ specs.finish_instr_state st pads m instr ds0 ds1
+        → specs.BinTrack24Matches result w0 st'
+    }
+{
+    if mode == decode::MODE_IMP {
+        if op == decode::OP_NOP {
+            return bt;
+        }
+        return bt_drop_if_volatile(bt);
+    }
+    if mode == decode::MODE_JMP_ABS || mode == decode::MODE_JMP_IND {
+        return bt;
+    }
+    if mode == decode::MODE_REL {
+        let b1 = match wt_read_exact(prg, cur_st, pc.wrapping_add(1)) {
+            Some(v) => v,
+            None => return bt,
+        };
+        let fall = pc.wrapping_add(2);
+        let targ = ops::branch_target(fall, b1);
+        if targ != fall && next_st.regs.pc_known {
+            if next_st.regs.pc == targ {
+                return bt_step_branch(bt, op, true);
+            }
+            if next_st.regs.pc == fall {
+                return bt_step_branch(bt, op, false);
+            }
+        }
+        return bt;
+    }
+    if mode == decode::MODE_IMM {
+        let b1 = wt_read_exact(prg, cur_st, pc.wrapping_add(1));
+        if op == decode::OP_LDA {
+            if bt.w_state == B24_HOLD_MID_ADD
+                || bt.w_state == B24_HOLD_HI_ADD
+                || bt.w_state == B24_HOLD_MID_SUB
+                || bt.w_state == B24_HOLD_HI_SUB
+                || bt.w_state == B24_MID_INC_Z
+            {
+                return bt_lost(bt);
+            }
+            return bt_clear_tags(bt);
+        }
+        return bt_step_alu_imm_or_mem(cur_st, bt, op, b1);
+    }
+    if mode == decode::MODE_ZP_R || mode == decode::MODE_ABS_R {
+        let b1 = match wt_read_exact(prg, cur_st, pc.wrapping_add(1)) {
+            Some(v) => v,
+            None => return bt_drop_if_volatile(bt),
+        };
+        let eff: u16 = if mode == decode::MODE_ZP_R {
+            b1 as u16
+        } else {
+            let b2 = match wt_read_exact(prg, cur_st, pc.wrapping_add(2)) {
+                Some(v) => v,
+                None => return bt_drop_if_volatile(bt),
+            };
+            (b1 as u16) + ((b2 as u16) << 8)
+        };
+        if op == decode::OP_LDA {
+            return bt_step_lda_addr(bt, eff);
+        }
+        let val_opt = wt_read_exact(prg, cur_st, eff);
+        return bt_step_alu_imm_or_mem(cur_st, bt, op, val_opt);
+    }
+    bt_drop_if_volatile(bt)
+}
+
+pub fn bt_step_instr(
+    prg: &[u8],
+    cur_st: &AbsState,
+    bt: BinTrack24,
+    next_st: &AbsState,
+) -> BinTrack24
+    requires non_empty { 0 < length prg.now }
+    requires bt_ok { specs.Bt24Valid bt }
+    ensures sem { specs.Bt24StepInstrSound prg.now cur_st.now bt next_st.now result }
+    ensures valid_out { specs.Bt24Valid result }
+{
+    if !bt.active || bt.w_state == B24_LOST {
+        return bt;
+    }
+    if bt.w0_min > bt.w0_max {
+        return bt_dead(bt);
+    }
+    if !cur_st.regs.pc_known {
+        return bt_lost(bt);
+    }
+    let pc = cur_st.regs.pc;
+    let op_b = match wt_read_exact(prg, cur_st, pc) {
+        Some(v) => v,
+        None => return bt_lost(bt),
+    };
+    let (mode, op) = match decode::decode_official(op_b) {
+        Some(pair) => pair,
+        None => return bt_lost(bt),
+    };
+    if wt_is_read_only_mode(mode) {
+        return bt_step_read_mode(prg, cur_st, bt, mode, op, pc, next_st);
+    }
+    if mode == decode::MODE_JSR || mode == decode::MODE_PUSH || mode == decode::MODE_BRK {
+        return if bt.w_state == B24_SYNC && bt_non_stack(bt) {
+            bt_clear_tags(bt)
+        } else {
+            bt_lost(bt)
+        };
+    }
+    if mode == decode::MODE_ZP_W
+        || mode == decode::MODE_ZP_RMW
+        || mode == decode::MODE_ABS_W
+        || mode == decode::MODE_ABS_RMW
+    {
+        return bt_step_direct_write(prg, cur_st, bt, mode, op, pc);
+    }
+    if mode == decode::MODE_ABX_W || mode == decode::MODE_ABY_W {
+        if let Some(b2) = wt_read_exact(prg, cur_st, pc.wrapping_add(2)) {
+            if b2 >= 0x20 && b2 < 0xFF {
+                return bt_drop_if_volatile(bt);
+            }
+        }
+    }
+    bt_lost(bt)
 }
 
 pub fn wt_seed_freeze(p: PotRecV3) -> WordTrack
@@ -2238,8 +3385,8 @@ pub fn gt_step_interrupt(gt: GridTrack) -> GridTrack
     }
 }
 
-pub fn term_eval_v3(dir: u8, mul: u16, div: u16, lim: u32, w: u16) -> u64
-    requires valid { (dir ≡ 1 ⊎ dir ≡ 2) → 0 < div }
+pub fn term_eval_v3(dir: u8, mul: u16, div: u16, lim: u32, w: u32) -> u64
+    requires valid { ((dir ≡ 1 ⊎ dir ≡ 2) → 0 < div) × (w * mul ≤ 4294967295) }
     ensures sem { result ≡ specs.term_eval_v3_spec dir mul div lim w }
     ensures bound { result ≤ 5000000000 }
 {
@@ -2256,8 +3403,10 @@ pub fn term_eval_v3(dir: u8, mul: u16, div: u16, lim: u32, w: u16) -> u64
     }
 }
 
-pub fn inner_eval_v3(p: PotRecV3, w0: u16, w1: u16) -> u64
-    requires valid { specs.PotValidV3 p }
+pub fn inner_eval_v3(p: PotRecV3, w0: u32, w1: u32) -> u64
+    requires valid {
+        specs.PotValidV3 p × (w0 * p.slot0.mul ≤ 4294967295) × (w1 * p.slot1.mul ≤ 4294967295)
+    }
     ensures sem { result ≡ specs.inner_eval_v3_spec p w0 w1 }
     ensures bound { result ≤ 20000000000 }
 {
@@ -2286,8 +3435,12 @@ pub fn inner_eval_v3(p: PotRecV3, w0: u16, w1: u16) -> u64
     }
 }
 
-pub fn inner_max_on_box(p: PotRecV3, a0: u16, b0: u16, a1: u16, b1: u16) -> u64
-    requires valid { specs.PotValidV3 p }
+pub fn inner_max_on_box(p: PotRecV3, a0: u32, b0: u32, a1: u32, b1: u32) -> u64
+    requires valid {
+        specs.PotValidV3 p
+        × (a0 ≤ specs.slot_max_v3 p.slot0) × (b0 ≤ specs.slot_max_v3 p.slot0)
+        × (a1 ≤ specs.slot_max_v3 p.slot1) × (b1 ≤ specs.slot_max_v3 p.slot1)
+    }
     ensures sem {
         (w0 w1 : ℕ)
         → (p.slot0.kind ≡ 1 → (a0 ≤ w0) × (w0 ≤ b0))
@@ -2301,8 +3454,12 @@ pub fn inner_max_on_box(p: PotRecV3, a0: u16, b0: u16, a1: u16, b1: u16) -> u64
     inner_eval_v3(p, c0, c1)
 }
 
-pub fn inner_min_on_box(p: PotRecV3, a0: u16, b0: u16, a1: u16, b1: u16) -> u64
-    requires valid { specs.PotValidV3 p }
+pub fn inner_min_on_box(p: PotRecV3, a0: u32, b0: u32, a1: u32, b1: u32) -> u64
+    requires valid {
+        specs.PotValidV3 p
+        × (a0 ≤ specs.slot_max_v3 p.slot0) × (b0 ≤ specs.slot_max_v3 p.slot0)
+        × (a1 ≤ specs.slot_max_v3 p.slot1) × (b1 ≤ specs.slot_max_v3 p.slot1)
+    }
     ensures sem {
         (w0 w1 : ℕ)
         → (p.slot0.kind ≡ 1 → (a0 ≤ w0) × (w0 ≤ b0))
@@ -2360,8 +3517,10 @@ fn half_pot_v3(p: PotRecV3) -> PotRecV3
     }
 }
 
-fn half_inn_v3(p: PotRecV3, w0: u16, w1: u16) -> u64
-    requires valid { specs.PotValidV3 p }
+fn half_inn_v3(p: PotRecV3, w0: u32, w1: u32) -> u64
+    requires valid {
+        specs.PotValidV3 p × (w0 * p.slot0.mul ≤ 4294967295) × (w1 * p.slot1.mul ≤ 4294967295)
+    }
     ensures sem { result ≡ specs.half_inn_v3_spec p w0 w1 }
     ensures bound { result ≤ 40000000000 }
 {
@@ -2372,16 +3531,22 @@ fn half_inn_v3(p: PotRecV3, w0: u16, w1: u16) -> u64
     }
 }
 
-fn half_units_v3(p: PotRecV3, w0: u16, w1: u16) -> u64
-    requires valid { specs.PotValidV3 p }
+fn half_units_v3(p: PotRecV3, w0: u32, w1: u32) -> u64
+    requires valid {
+        specs.PotValidV3 p × (w0 * p.slot0.mul ≤ 4294967295) × (w1 * p.slot1.mul ≤ 4294967295)
+    }
     ensures sem { result ≡ specs.half_units_v3_spec p w0 w1 }
     ensures bound { result ≤ 50000000000 }
 {
     2 * (p.pre_add as u64) + half_inn_v3(p, w0, w1)
 }
 
-fn half_inn_max_on_box(p: PotRecV3, a0: u16, b0: u16, a1: u16, b1: u16) -> u64
-    requires valid { specs.PotValidV3 p }
+fn half_inn_max_on_box(p: PotRecV3, a0: u32, b0: u32, a1: u32, b1: u32) -> u64
+    requires valid {
+        specs.PotValidV3 p
+        × (a0 ≤ specs.slot_max_v3 p.slot0) × (b0 ≤ specs.slot_max_v3 p.slot0)
+        × (a1 ≤ specs.slot_max_v3 p.slot1) × (b1 ≤ specs.slot_max_v3 p.slot1)
+    }
     ensures bound { result ≤ 40000000000 }
     ensures sem {
         (w0 w1 : ℕ)
@@ -2395,8 +3560,12 @@ fn half_inn_max_on_box(p: PotRecV3, a0: u16, b0: u16, a1: u16, b1: u16) -> u64
     half_inn_v3(p, c0, c1)
 }
 
-fn half_inn_min_on_box(p: PotRecV3, a0: u16, b0: u16, a1: u16, b1: u16) -> u64
-    requires valid { specs.PotValidV3 p }
+fn half_inn_min_on_box(p: PotRecV3, a0: u32, b0: u32, a1: u32, b1: u32) -> u64
+    requires valid {
+        specs.PotValidV3 p
+        × (a0 ≤ specs.slot_max_v3 p.slot0) × (b0 ≤ specs.slot_max_v3 p.slot0)
+        × (a1 ≤ specs.slot_max_v3 p.slot1) × (b1 ≤ specs.slot_max_v3 p.slot1)
+    }
     ensures bound { result ≤ 40000000000 }
     ensures sem {
         (w0 w1 : ℕ)
@@ -2419,9 +3588,11 @@ fn freeze_z_u64(p: PotRecV3, f: u16) -> u64
     if p.f_shift == 0 { 2 * d } else { d }
 }
 
-pub fn pot_eval_v3(base_h: u32, p: PotRecV3, w0: u16, w1: u16, g: u8, f: u8) -> u64
+pub fn pot_eval_v3(base_h: u32, p: PotRecV3, w0: u32, w1: u32, g: u8, f: u8) -> u64
     requires valid {
         specs.PotValidV3 p
+        × (w0 ≤ specs.slot_max_v3 p.slot0)
+        × (w1 ≤ specs.slot_max_v3 p.slot1)
         × (specs.has_grid p ≡ true → g < p.g_period)
     }
     ensures sem { result ≡ specs.pot_eval_v3_spec base_h p w0 w1 g f }
@@ -2482,13 +3653,14 @@ fn e2c_endpoint_ok(
     mt1: u64,
     dt1: u64,
     slack: u64,
-    e: u16,
+    e: u32,
 ) -> bool
     requires ok {
         (ap < 100000000000) × (an < 100000000000)
         × (bp < 100000000000) × (bn < 100000000000)
         × (ms1 ≤ 65535) × (0 < ds1) × (ds1 ≤ 65535)
         × (mt1 ≤ 65535) × (0 < dt1) × (dt1 ≤ 65535)
+        × (e ≤ 16777215)
     }
     ensures sem {
         result ≡ true
@@ -2543,14 +3715,15 @@ pub fn e2c_lin_pair_ok(
     d_s: u16,
     m_t: u16,
     d_t: u16,
-    x_lo: u16,
-    x_hi: u16,
+    x_lo: u32,
+    x_hi: u32,
     slack: u64,
 ) -> bool
     requires ok {
         (a_pos < 100000000000) × (a_neg < 100000000000)
         × (b_pos < 100000000000) × (b_neg < 100000000000)
         × (0 < m_s) × (0 < d_s) × (0 < m_t) × (0 < d_t)
+        × (x_lo ≤ 16777215) × (x_hi ≤ 16777215)
     }
     ensures sem {
         result ≡ true
@@ -2582,6 +3755,7 @@ fn e1_single_ok(
     p_src: PotRecV3,
     p_tgt: PotRecV3,
     db0: u32,
+    bz0: u32,
     slack: u64,
 ) -> bool
     requires ok {
@@ -2591,17 +3765,18 @@ fn e1_single_ok(
         × (p_src.slot0.dir ≡ p_tgt.slot0.dir)
         × (p_src.slot0.mul ≡ p_tgt.slot0.mul)
         × (p_src.div0 ≡ p_tgt.div0)
-        × (db0 ≤ 131072) × (slack ≤ 20000000000)
+        × (bz0 ≡ specs.slot_bias_zero p_src.slot0)
+        × (db0 ≤ 2 * bz0) × (slack ≤ 20000000000)
     }
     ensures sem {
         result ≡ true
-        → (w0 w1 : ℕ) → w1 + 65536 ≡ w0 + db0
+        → (w0 w1 : ℕ) → w1 + bz0 ≡ w0 + db0
         → specs.inner_eval_v3_spec p_src w0 0 ≤ specs.inner_eval_v3_spec p_tgt w1 0 + slack
     }
 {
     let m = p_src.slot0.mul as u64;
     let d = p_src.div0 as u64;
-    let b = DELTA_BIAS_ZERO as u64;
+    let b = bz0 as u64;
     let db = db0 as u64;
     if p_src.slot0.dir == POT_UP {
         (p_src.lim0 as u64) + db * m <= (p_tgt.lim0 as u64) + b * m + slack * d
@@ -2614,26 +3789,29 @@ fn e2c_single_ok(
     p_src: PotRecV3,
     p_tgt: PotRecV3,
     db0: u32,
-    a0: u16,
-    b0: u16,
+    bz0: u32,
+    a0: u32,
+    b0: u32,
     slack: u64,
 ) -> bool
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
         × (p_src.comb_mode ≡ 0) × (p_tgt.comb_mode ≡ 0)
         × (p_src.slot0.kind ≡ 1) × (p_tgt.slot0.kind ≡ 1)
-        × (db0 ≤ 131072) × (slack ≤ 20000000000)
+        × (bz0 ≡ specs.slot_bias_zero p_src.slot0)
+        × (bz0 ≡ specs.slot_bias_zero p_tgt.slot0)
+        × (db0 ≤ 2 * bz0) × (a0 ≤ 16777215) × (b0 ≤ 16777215) × (slack ≤ 20000000000)
     }
     ensures sem {
         result ≡ true
-        → (w0 tw0 : ℕ) → a0 ≤ w0 → w0 ≤ b0 → tw0 + 65536 ≡ w0 + db0
+        → (w0 tw0 : ℕ) → a0 ≤ w0 → w0 ≤ b0 → tw0 + bz0 ≡ w0 + db0
         → specs.inner_eval_v3_spec p_src w0 0 ≤ specs.inner_eval_v3_spec p_tgt tw0 0 + slack
     }
 {
     if p_src.slot0.dir == p_tgt.slot0.dir
         && p_src.slot0.mul == p_tgt.slot0.mul
         && p_src.div0 == p_tgt.div0
-        && e1_single_ok(p_src, p_tgt, db0, slack)
+        && e1_single_ok(p_src, p_tgt, db0, bz0, slack)
     {
         return true;
     }
@@ -2643,7 +3821,7 @@ fn e2c_single_ok(
     let a_neg = if sig_s_dn { p_src.lim0 as u64 } else { 0 };
     let mt = p_tgt.slot0.mul as u64;
     let db = db0 as u64;
-    let b = DELTA_BIAS_ZERO as u64;
+    let b = bz0 as u64;
     let b_pos = if sig_t_dn { db * mt } else { (p_tgt.lim0 as u64) + b * mt };
     let b_neg = if sig_t_dn { (p_tgt.lim0 as u64) + b * mt } else { db * mt };
     e2c_lin_pair_ok(
@@ -2661,20 +3839,27 @@ pub fn node_v3_is_dead(node: &ExecNodeV3) -> bool
         → false ≡ true
     }
 {
-    wt_is_dead(&node.wt0) || wt_is_dead(&node.wt1) || wt_is_dead(&node.wt_f) || gt_is_dead(&node.gt)
+    wt_is_dead(&node.wt0)
+        || wt_is_dead(&node.wt1)
+        || bt_is_dead(&node.bt0)
+        || bt_is_dead(&node.bt1)
+        || wt_is_dead(&node.wt_f)
+        || gt_is_dead(&node.gt)
 }
 
 fn src_active_max_v3(
     p_src: PotRecV3,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
     gt: &GridTrack,
     st: &AbsState,
 ) -> u64
     requires valid {
         specs.PotValidV3 p_src × specs.GtValid gt.now × specs.GtBoundToPot p_src gt.now
+        × (a0 ≤ specs.slot_max_v3 p_src.slot0) × (b0 ≤ specs.slot_max_v3 p_src.slot0)
+        × (a1 ≤ specs.slot_max_v3 p_src.slot1) × (b1 ≤ specs.slot_max_v3 p_src.slot1)
     }
     ensures bound { result ≤ 25000000000 }
     ensures sem {
@@ -2701,13 +3886,17 @@ fn src_active_max_v3(
 
 fn tgt_active_min_v3(
     p_tgt: PotRecV3,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
     st: &AbsState,
 ) -> u64
-    requires valid { specs.PotValidV3 p_tgt }
+    requires valid {
+        specs.PotValidV3 p_tgt
+        × (t0_lo ≤ specs.slot_max_v3 p_tgt.slot0) × (t0_hi ≤ specs.slot_max_v3 p_tgt.slot0)
+        × (t1_lo ≤ specs.slot_max_v3 p_tgt.slot1) × (t1_hi ≤ specs.slot_max_v3 p_tgt.slot1)
+    }
     ensures bound { result ≤ 25000000000 }
     ensures sem {
         (tw0 tw1 g1 f1 : ℕ) (cst : specs.LState)
@@ -2743,10 +3932,15 @@ pub fn node_v3_covers_pot(h_src: u32, p_src: PotRecV3, node: &ExecNodeV3) -> boo
     if node_v3_is_dead(node) {
         return true;
     }
-    let a0 = if node.wt0.active { node.wt0.w0_min } else { 0 };
-    let b0 = if node.wt0.active { node.wt0.w0_max } else { 0 };
-    let a1 = if node.wt1.active { node.wt1.w0_min } else { 0 };
-    let b1 = if node.wt1.active { node.wt1.w0_max } else { 0 };
+    let m0_max = slot_max_u32(p_src.slot0);
+    let m1_max = slot_max_u32(p_src.slot1);
+    let a0: u32 = if node.bt0.active { node.bt0.w0_min } else if node.wt0.active { node.wt0.w0_min as u32 } else { 0 };
+    let b0: u32 = if node.bt0.active { node.bt0.w0_max } else if node.wt0.active { node.wt0.w0_max as u32 } else { 0 };
+    let a1: u32 = if node.bt1.active { node.bt1.w0_min } else if node.wt1.active { node.wt1.w0_min as u32 } else { 0 };
+    let b1: u32 = if node.bt1.active { node.bt1.w0_max } else if node.wt1.active { node.wt1.w0_max as u32 } else { 0 };
+    if a0 > m0_max || b0 > m0_max || a1 > m1_max || b1 > m1_max {
+        return false;
+    }
     let has_fr = (p_src.grid_flags & GF_FREEZE) != 0;
     let body_max = if !has_fr || node.wt_f.w0_max == 0 {
         let am0 = src_active_max_v3(p_src, a0, b0, a1, b1, &node.gt, &node.exec.st);
@@ -2765,81 +3959,122 @@ pub fn node_v3_covers_pot(h_src: u32, p_src: PotRecV3, node: &ExecNodeV3) -> boo
     cost_covers_u64(node.exec.cost, (h_src as u64) + body_max)
 }
 
-fn slot_same_sync(wt: WordTrack, s: SlotSpecV3, a: u16, b: u16) -> bool
-    requires ok { specs.WtValid wt × specs.SlotValidV3 s }
+fn slot_same_sync_info(wt: WordTrack, bt: BinTrack24, s: SlotSpecV3, a: u32, b: u32) -> (bool, u32, u32)
+    requires ok { specs.WtValid wt × specs.Bt24Valid bt × specs.SlotValidV3 s }
     ensures sem {
-        result ≡ true
-        → (s.kind ≡ 1) × (wt.active ≡ true) × (wt.w_state ≡ 0)
-          × (wt.w_lo ≡ s.a1) × (wt.w_hi ≡ s.a2)
+        result.0 ≡ true
+        → specs.SlotSyncOk s wt bt
+          × (result.1 ≡ specs.slot_db_spec s wt bt)
+          × (result.2 ≡ specs.slot_bias_zero s)
           × (a ≤ b)
-          × (65536 ≤ a + wt.delta_bias)
-          × (b + wt.delta_bias ≤ 65536 + specs.word_max s.a2)
+          × (result.2 ≤ a + result.1)
+          × (b + result.1 ≤ result.2 + specs.slot_max_v3 s)
     }
 {
-    s.kind == SLOT_BIN
-        && wt.active
-        && wt.w_state == WS_SYNC
-        && wt.w_lo == s.a1
-        && wt.w_hi == s.a2
-        && a <= b
-        && (a as u32) + wt.delta_bias >= DELTA_BIAS_ZERO
-        && (b as u32) + wt.delta_bias <= DELTA_BIAS_ZERO + (word_max_u16(s.a2) as u32)
+    if s.kind != SLOT_BIN {
+        return (false, 0, 0);
+    }
+    if s.a0 == UNUSED_ADDR {
+        let ok_w = wt.active
+            && wt.w_state == WS_SYNC
+            && wt.w_lo == s.a1
+            && wt.w_hi == s.a2
+            && a <= b
+            && b <= 65535
+            && a + wt.delta_bias >= DELTA_BIAS_ZERO
+            && b + wt.delta_bias <= DELTA_BIAS_ZERO + (word_max_u16(s.a2) as u32);
+        if ok_w {
+            (true, wt.delta_bias, DELTA_BIAS_ZERO)
+        } else {
+            (false, 0, 0)
+        }
+    } else {
+        let ok_b = bt.active
+            && bt.w_state == B24_SYNC
+            && bt.a0 == s.a0
+            && bt.a1 == s.a1
+            && bt.a2 == s.a2
+            && a <= b
+            && b <= SLOT24_MAX
+            && a + bt.delta_bias >= DELTA_BIAS_24
+            && b + bt.delta_bias <= DELTA_BIAS_24 + SLOT24_MAX;
+        if ok_b {
+            (true, bt.delta_bias, DELTA_BIAS_24)
+        } else {
+            (false, 0, 0)
+        }
+    }
 }
 
 fn slot_target_range_v3(
     s: SlotSpecV3,
     wt0: WordTrack,
-    a0: u16,
-    b0: u16,
+    bt0: BinTrack24,
+    a0: u32,
+    b0: u32,
     wt1: WordTrack,
-    a1: u16,
-    b1: u16,
+    bt1: BinTrack24,
+    a1: u32,
+    b1: u32,
     next_st: &AbsState,
-) -> (bool, u16, u16, u8)
-    requires ok { specs.SlotValidV3 s × specs.WtValid wt0 × specs.WtValid wt1 }
+) -> (bool, u32, u32, u8)
+    requires ok {
+        specs.SlotValidV3 s × specs.WtValid wt0 × specs.Bt24Valid bt0
+        × specs.WtValid wt1 × specs.Bt24Valid bt1
+    }
     ensures sem {
         result.0 ≡ true
-        → ((result.3 ≡ 0 → (s.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                            × (wt0.w_lo ≡ s.a1) × (wt0.w_hi ≡ s.a2)
-                            × (65536 ≤ a0 + wt0.delta_bias)
-                            × (b0 + wt0.delta_bias ≤ 65536 + specs.word_max s.a2))
-           × (result.3 ≡ 1 → (s.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                              × (wt1.w_lo ≡ s.a1) × (wt1.w_hi ≡ s.a2)
-                              × (65536 ≤ a1 + wt1.delta_bias)
-                              × (b1 + wt1.delta_bias ≤ 65536 + specs.word_max s.a2))
-           × ((w0 w1 : ℕ) (st : specs.LState)
-              → specs.StateInAbs next_st.now st
-              → specs.WordTrackMatches wt0 w0 st
-              → specs.WordTrackMatches wt1 w1 st
-              → (wt0.active ≡ true → (a0 ≤ w0) × (w0 ≤ b0))
-              → (wt1.active ≡ true → (a1 ≤ w1) × (w1 ≤ b1))
-              → specs.slot_ram_in_range_v3 s st.ram
-                × (s.kind ≡ 1 → (result.1 ≤ specs.eval_slot_v3 s st.ram) × (specs.eval_slot_v3 s st.ram ≤ result.2))))
+        → (result.1 ≤ specs.slot_max_v3 s)
+          × (result.2 ≤ specs.slot_max_v3 s)
+          × (result.3 ≡ 0 → specs.SlotSyncOk s wt0 bt0
+                            × (specs.slot_bias_zero s ≤ a0 + specs.slot_db_spec s wt0 bt0)
+                            × (b0 + specs.slot_db_spec s wt0 bt0 ≤ specs.slot_bias_zero s + specs.slot_max_v3 s))
+          × (result.3 ≡ 1 → specs.SlotSyncOk s wt1 bt1
+                            × (specs.slot_bias_zero s ≤ a1 + specs.slot_db_spec s wt1 bt1)
+                            × (b1 + specs.slot_db_spec s wt1 bt1 ≤ specs.slot_bias_zero s + specs.slot_max_v3 s))
+          × ((w0 w1 : ℕ) (st : specs.LState)
+             → specs.StateInAbs next_st.now st
+             → specs.SlotTrackMatches s wt0 bt0 w0 st
+             → specs.SlotTrackMatches s wt1 bt1 w1 st
+             → (s.kind ≡ 1 → result.3 ≡ 0 → (a0 ≤ w0) × (w0 ≤ b0))
+             → (s.kind ≡ 1 → result.3 ≡ 1 → (a1 ≤ w1) × (w1 ≤ b1))
+             → specs.slot_ram_in_range_v3 s st.ram
+               × (s.kind ≡ 1 → (result.1 ≤ specs.eval_slot_v3 s st.ram) × (specs.eval_slot_v3 s st.ram ≤ result.2)))
     }
 {
     if s.kind == SLOT_NONE {
         return (true, 0, 0, 2);
     }
-    let (lo, hi, tag) = if slot_same_sync(wt0, s, a0, b0) {
-        (
-            ((a0 as u32) + wt0.delta_bias - DELTA_BIAS_ZERO) as u16,
-            ((b0 as u32) + wt0.delta_bias - DELTA_BIAS_ZERO) as u16,
-            0u8,
-        )
-    } else if slot_same_sync(wt1, s, a1, b1) {
-        (
-            ((a1 as u32) + wt1.delta_bias - DELTA_BIAS_ZERO) as u16,
-            ((b1 as u32) + wt1.delta_bias - DELTA_BIAS_ZERO) as u16,
-            1u8,
-        )
+    let (sy0, db0, bz0) = slot_same_sync_info(wt0, bt0, s, a0, b0);
+    let (sy1, db1, bz1) = slot_same_sync_info(wt1, bt1, s, a1, b1);
+    let (lo, hi, tag): (u32, u32, u8) = if sy0 {
+        (a0 + db0 - bz0, b0 + db0 - bz0, 0u8)
+    } else if sy1 {
+        (a1 + db1 - bz1, b1 + db1 - bz1, 1u8)
+    } else if s.a0 == UNUSED_ADDR {
+        let (l16, h16) = abs_word_range(next_st, s.a1, s.a2);
+        (l16 as u32, h16 as u32, 2u8)
     } else {
-        let (l, h) = abs_word_range(next_st, s.a1, s.a2);
-        (l, h, 2u8)
+        let (l24, h24) = abs_word24_range(next_st, s.a0, s.a1, s.a2);
+        (l24, h24, 2u8)
     };
-    if (lo as u32) < s.val_min || (hi as u32) > s.val_max {
+    if lo < s.val_min || hi > s.val_max || lo > s.val_max {
         (false, 0, 0, 2)
     } else {
         (true, lo, hi, tag)
+    }
+}
+
+fn slot_db_bz(s: SlotSpecV3, wt: WordTrack, bt: BinTrack24) -> (u32, u32)
+    ensures sem {
+        (result.0 ≡ specs.slot_db_spec s wt bt)
+        × (result.1 ≡ specs.slot_bias_zero s)
+    }
+{
+    if s.a0 != UNUSED_ADDR {
+        (bt.delta_bias, DELTA_BIAS_24)
+    } else {
+        (wt.delta_bias, DELTA_BIAS_ZERO)
     }
 }
 
@@ -2847,7 +4082,9 @@ fn e2a_add_ok(
     p_src: PotRecV3,
     p_tgt: PotRecV3,
     db0: u32,
+    bz0: u32,
     db1: u32,
+    bz1: u32,
     swapped: bool,
     slack: u64,
 ) -> bool
@@ -2855,7 +4092,9 @@ fn e2a_add_ok(
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
         × (p_src.comb_mode ≡ 1) × (p_tgt.comb_mode ≡ 1)
         × (p_src.div0 ≡ p_tgt.div0)
-        × (db0 ≤ 131072) × (db1 ≤ 131072) × (slack ≤ 20000000000)
+        × (bz0 ≡ specs.slot_bias_zero p_src.slot0)
+        × (bz1 ≡ specs.slot_bias_zero p_src.slot1)
+        × (db0 ≤ 2 * bz0) × (db1 ≤ 2 * bz1) × (slack ≤ 20000000000)
         × (swapped ≡ false → (p_src.slot0.dir ≡ p_tgt.slot0.dir) × (p_src.slot0.mul ≡ p_tgt.slot0.mul)
                               × (p_src.slot1.dir ≡ p_tgt.slot1.dir) × (p_src.slot1.mul ≡ p_tgt.slot1.mul))
         × (swapped ≡ true → (p_src.slot0.dir ≡ p_tgt.slot1.dir) × (p_src.slot0.mul ≡ p_tgt.slot1.mul)
@@ -2864,12 +4103,13 @@ fn e2a_add_ok(
     ensures sem {
         result ≡ true
         → (w0 w1 tw0 tw1 : ℕ)
-        → (swapped ≡ false → (tw0 + 65536 ≡ w0 + db0) × (tw1 + 65536 ≡ w1 + db1))
-        → (swapped ≡ true → (tw1 + 65536 ≡ w0 + db0) × (tw0 + 65536 ≡ w1 + db1))
+        → (swapped ≡ false → (tw0 + bz0 ≡ w0 + db0) × (tw1 + bz1 ≡ w1 + db1))
+        → (swapped ≡ true → (tw1 + bz0 ≡ w0 + db0) × (tw0 + bz1 ≡ w1 + db1))
         → specs.inner_eval_v3_spec p_src w0 w1 ≤ specs.inner_eval_v3_spec p_tgt tw0 tw1 + slack
     }
 {
-    let b = DELTA_BIAS_ZERO as u64;
+    let b0 = bz0 as u64;
+    let b1 = bz1 as u64;
     let d = p_src.div0 as u64;
     let m0 = p_src.slot0.mul as u64;
     let m1 = p_src.slot1.mul as u64;
@@ -2878,18 +4118,18 @@ fn e2a_add_ok(
     let mut lhs: u64 = (p_src.lim0 as u64) + (p_tgt.lim1 as u64);
     let mut rhs: u64 = (p_tgt.lim0 as u64) + (p_src.lim1 as u64) + slack * d;
     if p_src.slot0.dir == POT_DOWN {
-        lhs += b * m0;
+        lhs += b0 * m0;
         rhs += d0 * m0;
     } else {
         lhs += d0 * m0;
-        rhs += b * m0;
+        rhs += b0 * m0;
     }
     if p_src.slot1.dir == POT_DOWN {
-        lhs += b * m1;
+        lhs += b1 * m1;
         rhs += d1 * m1;
     } else {
         lhs += d1 * m1;
-        rhs += b * m1;
+        rhs += b1 * m1;
     }
     lhs <= rhs
 }
@@ -2898,46 +4138,53 @@ fn e2a_add_dispatch(
     p_src: PotRecV3,
     p_tgt: PotRecV3,
     wt0: WordTrack,
+    bt0: BinTrack24,
     wt1: WordTrack,
+    bt1: BinTrack24,
     m0: u8,
     m1: u8,
     slack: u64,
 ) -> bool
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
-        × specs.WtValid wt0 × specs.WtValid wt1
+        × specs.WtValid wt0 × specs.Bt24Valid bt0
+        × specs.WtValid wt1 × specs.Bt24Valid bt1
         × (slack ≤ 20000000000)
-        × (m0 ≡ 0 → (p_tgt.slot0.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot0.a1) × (wt0.w_hi ≡ p_tgt.slot0.a2))
-        × (m0 ≡ 1 → (p_tgt.slot0.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot0.a1) × (wt1.w_hi ≡ p_tgt.slot0.a2))
-        × (m1 ≡ 0 → (p_tgt.slot1.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot1.a1) × (wt0.w_hi ≡ p_tgt.slot1.a2))
-        × (m1 ≡ 1 → (p_tgt.slot1.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot1.a1) × (wt1.w_hi ≡ p_tgt.slot1.a2))
+        × (m0 ≡ 0 → specs.SlotSyncOk p_tgt.slot0 wt0 bt0)
+        × (m0 ≡ 1 → specs.SlotSyncOk p_tgt.slot0 wt1 bt1)
+        × (m1 ≡ 0 → specs.SlotSyncOk p_tgt.slot1 wt0 bt0)
+        × (m1 ≡ 1 → specs.SlotSyncOk p_tgt.slot1 wt1 bt1)
     }
     ensures sem {
         result ≡ true
         → (w0 w1 tw0 tw1 : ℕ) (st : specs.LState)
-        → specs.WordTrackMatches wt0 w0 st
-        → specs.WordTrackMatches wt1 w1 st
+        → specs.SlotTrackMatches p_src.slot0 wt0 bt0 w0 st
+        → specs.SlotTrackMatches p_src.slot1 wt1 bt1 w1 st
         → (p_tgt.slot0.kind ≡ 1 → tw0 ≡ specs.eval_slot_v3 p_tgt.slot0 st.ram)
         → (p_tgt.slot1.kind ≡ 1 → tw1 ≡ specs.eval_slot_v3 p_tgt.slot1 st.ram)
         → specs.inner_eval_v3_spec p_src w0 w1 ≤ specs.inner_eval_v3_spec p_tgt tw0 tw1 + slack
     }
 {
     if p_src.comb_mode == COMB_ADD && p_tgt.comb_mode == COMB_ADD && p_src.div0 == p_tgt.div0 {
+        let (db0, bz0) = slot_db_bz(p_src.slot0, wt0, bt0);
+        let (db1, bz1) = slot_db_bz(p_src.slot1, wt1, bt1);
         if m0 == 0 && m1 == 1
+            && p_src.slot0.a0 == p_tgt.slot0.a0
+            && p_src.slot1.a0 == p_tgt.slot1.a0
             && p_src.slot0.dir == p_tgt.slot0.dir && p_src.slot0.mul == p_tgt.slot0.mul
             && p_src.slot1.dir == p_tgt.slot1.dir && p_src.slot1.mul == p_tgt.slot1.mul
+            && db0 <= 2 * bz0 && db1 <= 2 * bz1
         {
-            let ok_dir = e2a_add_ok(p_src, p_tgt, wt0.delta_bias, wt1.delta_bias, false, slack);
+            let ok_dir = e2a_add_ok(p_src, p_tgt, db0, bz0, db1, bz1, false, slack);
             ok_dir
         } else if m0 == 1 && m1 == 0
+            && p_src.slot0.a0 == p_tgt.slot1.a0
+            && p_src.slot1.a0 == p_tgt.slot0.a0
             && p_src.slot0.dir == p_tgt.slot1.dir && p_src.slot0.mul == p_tgt.slot1.mul
             && p_src.slot1.dir == p_tgt.slot0.dir && p_src.slot1.mul == p_tgt.slot0.mul
+            && db0 <= 2 * bz0 && db1 <= 2 * bz1
         {
-            let ok_swp = e2a_add_ok(p_src, p_tgt, wt0.delta_bias, wt1.delta_bias, true, slack);
+            let ok_swp = e2a_add_ok(p_src, p_tgt, db0, bz0, db1, bz1, true, slack);
             ok_swp
         } else {
             false
@@ -2950,13 +4197,15 @@ fn e2a_add_dispatch(
 fn collapse_src_slot(
     p_src: PotRecV3,
     r: u8,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
-) -> (u64, u64, bool, u16, u16, u16, u16)
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
+) -> (u64, u64, bool, u16, u16, u32, u32)
     requires ok {
         specs.PotValidV3 p_src
+        × (p_src.slot0.kind ≡ 1 → (a0 ≤ specs.slot_max_v3 p_src.slot0) × (b0 ≤ specs.slot_max_v3 p_src.slot0))
+        × (p_src.slot1.kind ≡ 1 → (a1 ≤ specs.slot_max_v3 p_src.slot1) × (b1 ≤ specs.slot_max_v3 p_src.slot1))
         × (((p_src.comb_mode ≡ 0) × (p_src.slot0.kind ≡ 1) × (r ≡ 0))
            ⊎ ((p_src.comb_mode ≡ 1) × ((r ≡ 0) ⊎ (r ≡ 1))))
     }
@@ -3004,14 +4253,19 @@ fn collapse_tgt_slot(
     p_tgt: PotRecV3,
     tr: u8,
     db: u32,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    bz: u32,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
 ) -> (u64, u64, bool, u16, u16)
     requires ok {
         specs.PotValidV3 p_tgt
-        × (db ≤ 131072)
+        × (p_tgt.slot0.kind ≡ 1 → (t0_lo ≤ specs.slot_max_v3 p_tgt.slot0) × (t0_hi ≤ specs.slot_max_v3 p_tgt.slot0))
+        × (p_tgt.slot1.kind ≡ 1 → (t1_lo ≤ specs.slot_max_v3 p_tgt.slot1) × (t1_hi ≤ specs.slot_max_v3 p_tgt.slot1))
+        × ((tr ≡ 0 → bz ≡ specs.slot_bias_zero p_tgt.slot0)
+           × (tr ≡ 1 → bz ≡ specs.slot_bias_zero p_tgt.slot1))
+        × (db ≤ 2 * bz)
         × (((p_tgt.comb_mode ≡ 0) × (p_tgt.slot0.kind ≡ 1) × (tr ≡ 0))
            ⊎ (((p_tgt.comb_mode ≡ 1) ⊎ (p_tgt.comb_mode ≡ 2)) × ((tr ≡ 0) ⊎ (tr ≡ 1))))
     }
@@ -3021,7 +4275,7 @@ fn collapse_tgt_slot(
         × ((wr tw0 tw1 : ℕ)
            → (t0_lo ≤ tw0) × (tw0 ≤ t0_hi)
            → (p_tgt.slot1.kind ≡ 1 → (t1_lo ≤ tw1) × (tw1 ≤ t1_hi))
-           → (cond (eqb tr 0) tw0 tw1 + 65536 ≡ wr + db)
+           → (cond (eqb tr 0) tw0 tw1 + bz ≡ wr + db)
            → specs.eval_lin result.0 result.1 result.2 result.3 result.4 wr
              ≤ specs.inner_eval_v3_spec p_tgt tw0 tw1)
     }
@@ -3061,7 +4315,7 @@ fn collapse_tgt_slot(
     };
     let mtu = mt as u64;
     let dbu = db as u64;
-    let bu = DELTA_BIAS_ZERO as u64;
+    let bu = bz as u64;
     if sig_dn {
         (dp + dbu * mtu, dn + bu * mtu, true, mt, dt)
     } else {
@@ -3074,41 +4328,51 @@ fn e2c_synced_pair(
     p_tgt: PotRecV3,
     r: u8,
     tr: u8,
-    wt_r: WordTrack,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    db: u32,
+    bz: u32,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
     slack: u64,
 ) -> bool
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
-        × specs.WtValid wt_r
-        × (wt_r.active ≡ true) × (wt_r.w_state ≡ 0)
+        × ((tr ≡ 0 → bz ≡ specs.slot_bias_zero p_tgt.slot0)
+           × (tr ≡ 1 → bz ≡ specs.slot_bias_zero p_tgt.slot1))
+        × (db ≤ 2 * bz)
         × (((p_src.comb_mode ≡ 0) × (p_src.slot0.kind ≡ 1) × (r ≡ 0))
            ⊎ ((p_src.comb_mode ≡ 1) × ((r ≡ 0) ⊎ (r ≡ 1))))
         × (((p_tgt.comb_mode ≡ 0) × (p_tgt.slot0.kind ≡ 1) × (tr ≡ 0))
            ⊎ (((p_tgt.comb_mode ≡ 1) ⊎ (p_tgt.comb_mode ≡ 2)) × ((tr ≡ 0) ⊎ (tr ≡ 1))))
-        × (tr ≡ 0 → (wt_r.w_lo ≡ p_tgt.slot0.a1) × (wt_r.w_hi ≡ p_tgt.slot0.a2))
-        × (tr ≡ 1 → (wt_r.w_lo ≡ p_tgt.slot1.a1) × (wt_r.w_hi ≡ p_tgt.slot1.a2))
     }
     ensures sem {
         result ≡ true
-        → (w0 w1 tw0 tw1 : ℕ) (st : specs.LState)
-        → specs.WordTrackMatches wt_r (cond (eqb r 0) w0 w1) st
+        → (w0 w1 tw0 tw1 : ℕ)
+        → (cond (eqb tr 0) tw0 tw1 + bz ≡ cond (eqb r 0) w0 w1 + db)
         → (a0 ≤ w0) × (w0 ≤ b0)
         → (p_src.slot1.kind ≡ 1 → (a1 ≤ w1) × (w1 ≤ b1))
-        → (t0_lo ≤ tw0) × (tw0 ≤ t0_hi) × (tw0 ≡ specs.eval_slot_v3 p_tgt.slot0 st.ram)
-        → (p_tgt.slot1.kind ≡ 1 → (t1_lo ≤ tw1) × (tw1 ≤ t1_hi) × (tw1 ≡ specs.eval_slot_v3 p_tgt.slot1 st.ram))
+        → (t0_lo ≤ tw0) × (tw0 ≤ t0_hi)
+        → (p_tgt.slot1.kind ≡ 1 → (t1_lo ≤ tw1) × (tw1 ≤ t1_hi))
         → specs.inner_eval_v3_spec p_src w0 w1 ≤ specs.inner_eval_v3_spec p_tgt tw0 tw1 + slack
     }
 {
+    if (p_src.slot0.kind == SLOT_BIN && (a0 > slot_max_u32(p_src.slot0) || b0 > slot_max_u32(p_src.slot0)))
+        || (p_src.slot1.kind == SLOT_BIN && (a1 > slot_max_u32(p_src.slot1) || b1 > slot_max_u32(p_src.slot1)))
+        || (p_tgt.slot0.kind == SLOT_BIN && (t0_lo > slot_max_u32(p_tgt.slot0) || t0_hi > slot_max_u32(p_tgt.slot0)))
+        || (p_tgt.slot1.kind == SLOT_BIN && (t1_lo > slot_max_u32(p_tgt.slot1) || t1_hi > slot_max_u32(p_tgt.slot1)))
+    {
+        return false;
+    }
     let (ap, an, sdn, ms, ds, xlo, xhi) = collapse_src_slot(p_src, r, a0, b0, a1, b1);
-    let (bp, bn, tdn, mt, dt) = collapse_tgt_slot(p_tgt, tr, wt_r.delta_bias, t0_lo, t0_hi, t1_lo, t1_hi);
+    if xlo > SLOT24_MAX || xhi > SLOT24_MAX {
+        return false;
+    }
+    let (bp, bn, tdn, mt, dt) = collapse_tgt_slot(p_tgt, tr, db, bz, t0_lo, t0_hi, t1_lo, t1_hi);
     e2c_lin_pair_ok(ap, an, bp, bn, sdn, tdn, ms, ds, mt, dt, xlo, xhi, slack)
 }
 
@@ -3116,15 +4380,17 @@ fn e2c_dispatch(
     p_src: PotRecV3,
     p_tgt: PotRecV3,
     wt0: WordTrack,
+    bt0: BinTrack24,
     wt1: WordTrack,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    bt1: BinTrack24,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
     m0: u8,
     m1: u8,
     slack: u64,
@@ -3132,21 +4398,18 @@ fn e2c_dispatch(
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
         × ((p_src.comb_mode ≡ 0) ⊎ (p_src.comb_mode ≡ 1))
-        × specs.WtValid wt0 × specs.WtValid wt1
-        × (m0 ≡ 0 → (p_tgt.slot0.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot0.a1) × (wt0.w_hi ≡ p_tgt.slot0.a2))
-        × (m0 ≡ 1 → (p_tgt.slot0.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot0.a1) × (wt1.w_hi ≡ p_tgt.slot0.a2))
-        × (m1 ≡ 0 → (p_tgt.slot1.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot1.a1) × (wt0.w_hi ≡ p_tgt.slot1.a2))
-        × (m1 ≡ 1 → (p_tgt.slot1.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot1.a1) × (wt1.w_hi ≡ p_tgt.slot1.a2))
+        × specs.WtValid wt0 × specs.Bt24Valid bt0
+        × specs.WtValid wt1 × specs.Bt24Valid bt1
+        × (m0 ≡ 0 → specs.SlotSyncOk p_tgt.slot0 wt0 bt0)
+        × (m0 ≡ 1 → specs.SlotSyncOk p_tgt.slot0 wt1 bt1)
+        × (m1 ≡ 0 → specs.SlotSyncOk p_tgt.slot1 wt0 bt0)
+        × (m1 ≡ 1 → specs.SlotSyncOk p_tgt.slot1 wt1 bt1)
     }
     ensures sem {
         result ≡ true
         → (w0 w1 tw0 tw1 : ℕ) (st : specs.LState)
-        → specs.WordTrackMatches wt0 w0 st
-        → specs.WordTrackMatches wt1 w1 st
+        → specs.SlotTrackMatches p_src.slot0 wt0 bt0 w0 st
+        → specs.SlotTrackMatches p_src.slot1 wt1 bt1 w1 st
         → (p_src.slot0.kind ≡ 1 → (a0 ≤ w0) × (w0 ≤ b0))
         → (p_src.slot1.kind ≡ 1 → (a1 ≤ w1) × (w1 ≤ b1))
         → (p_tgt.slot0.kind ≡ 1 → (t0_lo ≤ tw0) × (tw0 ≤ t0_hi) × (tw0 ≡ specs.eval_slot_v3 p_tgt.slot0 st.ram))
@@ -3154,8 +4417,12 @@ fn e2c_dispatch(
         → specs.inner_eval_v3_spec p_src w0 w1 ≤ specs.inner_eval_v3_spec p_tgt tw0 tw1 + slack
     }
 {
-    let ok00 = if m0 == 0 && p_src.slot0.kind == SLOT_BIN && p_tgt.slot0.kind == SLOT_BIN {
-        let res00 = e2c_synced_pair(p_src, p_tgt, 0, 0, wt0, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, slack);
+    let (db0, bz0) = slot_db_bz(p_src.slot0, wt0, bt0);
+    let (db1, bz1) = slot_db_bz(p_src.slot1, wt1, bt1);
+    let ok00 = if m0 == 0 && p_src.slot0.kind == SLOT_BIN && p_tgt.slot0.kind == SLOT_BIN
+        && p_src.slot0.a0 == p_tgt.slot0.a0 && db0 <= 2 * bz0
+    {
+        let res00 = e2c_synced_pair(p_src, p_tgt, 0, 0, db0, bz0, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, slack);
         res00
     } else {
         false
@@ -3163,8 +4430,10 @@ fn e2c_dispatch(
     if ok00 {
         true
     } else {
-        let ok10 = if m0 == 1 && p_src.comb_mode == COMB_ADD && p_tgt.slot0.kind == SLOT_BIN {
-            let res10 = e2c_synced_pair(p_src, p_tgt, 1, 0, wt1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, slack);
+        let ok10 = if m0 == 1 && p_src.comb_mode == COMB_ADD && p_tgt.slot0.kind == SLOT_BIN
+            && p_src.slot1.a0 == p_tgt.slot0.a0 && db1 <= 2 * bz1
+        {
+            let res10 = e2c_synced_pair(p_src, p_tgt, 1, 0, db1, bz1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, slack);
             res10
         } else {
             false
@@ -3172,16 +4441,20 @@ fn e2c_dispatch(
         if ok10 {
             true
         } else {
-            let ok01 = if m1 == 0 && p_src.slot0.kind == SLOT_BIN && p_tgt.comb_mode != COMB_SINGLE {
-                let res01 = e2c_synced_pair(p_src, p_tgt, 0, 1, wt0, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, slack);
+            let ok01 = if m1 == 0 && p_src.slot0.kind == SLOT_BIN && p_tgt.comb_mode != COMB_SINGLE
+                && p_src.slot0.a0 == p_tgt.slot1.a0 && db0 <= 2 * bz0
+            {
+                let res01 = e2c_synced_pair(p_src, p_tgt, 0, 1, db0, bz0, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, slack);
                 res01
             } else {
                 false
             };
             if ok01 {
                 true
-            } else if m1 == 1 && p_src.comb_mode == COMB_ADD && p_tgt.comb_mode != COMB_SINGLE {
-                let res11 = e2c_synced_pair(p_src, p_tgt, 1, 1, wt1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, slack);
+            } else if m1 == 1 && p_src.comb_mode == COMB_ADD && p_tgt.comb_mode != COMB_SINGLE
+                && p_src.slot1.a0 == p_tgt.slot1.a0 && db1 <= 2 * bz1
+            {
+                let res11 = e2c_synced_pair(p_src, p_tgt, 1, 1, db1, bz1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, slack);
                 res11
             } else {
                 false
@@ -3228,15 +4501,17 @@ fn inner_step_nonmax_src_ok(
     p_src: PotRecV3,
     p_tgt: PotRecV3,
     wt0: WordTrack,
+    bt0: BinTrack24,
     wt1: WordTrack,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    bt1: BinTrack24,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
     m0: u8,
     m1: u8,
     slack: u64,
@@ -3244,22 +4519,23 @@ fn inner_step_nonmax_src_ok(
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
         × ((p_src.comb_mode ≡ 0) ⊎ (p_src.comb_mode ≡ 1))
-        × specs.WtValid wt0 × specs.WtValid wt1
+        × specs.WtValid wt0 × specs.Bt24Valid bt0
+        × specs.WtValid wt1 × specs.Bt24Valid bt1
+        × (a0 ≤ specs.slot_max_v3 p_src.slot0) × (b0 ≤ specs.slot_max_v3 p_src.slot0)
+        × (a1 ≤ specs.slot_max_v3 p_src.slot1) × (b1 ≤ specs.slot_max_v3 p_src.slot1)
+        × (t0_lo ≤ specs.slot_max_v3 p_tgt.slot0) × (t0_hi ≤ specs.slot_max_v3 p_tgt.slot0)
+        × (t1_lo ≤ specs.slot_max_v3 p_tgt.slot1) × (t1_hi ≤ specs.slot_max_v3 p_tgt.slot1)
         × (slack ≤ 20000000000)
-        × (m0 ≡ 0 → (p_tgt.slot0.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot0.a1) × (wt0.w_hi ≡ p_tgt.slot0.a2))
-        × (m0 ≡ 1 → (p_tgt.slot0.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot0.a1) × (wt1.w_hi ≡ p_tgt.slot0.a2))
-        × (m1 ≡ 0 → (p_tgt.slot1.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot1.a1) × (wt0.w_hi ≡ p_tgt.slot1.a2))
-        × (m1 ≡ 1 → (p_tgt.slot1.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot1.a1) × (wt1.w_hi ≡ p_tgt.slot1.a2))
+        × (m0 ≡ 0 → specs.SlotSyncOk p_tgt.slot0 wt0 bt0)
+        × (m0 ≡ 1 → specs.SlotSyncOk p_tgt.slot0 wt1 bt1)
+        × (m1 ≡ 0 → specs.SlotSyncOk p_tgt.slot1 wt0 bt0)
+        × (m1 ≡ 1 → specs.SlotSyncOk p_tgt.slot1 wt1 bt1)
     }
     ensures sem {
         result ≡ true
         → (w0 w1 tw0 tw1 : ℕ) (st : specs.LState)
-        → specs.WordTrackMatches wt0 w0 st
-        → specs.WordTrackMatches wt1 w1 st
+        → specs.SlotTrackMatches p_src.slot0 wt0 bt0 w0 st
+        → specs.SlotTrackMatches p_src.slot1 wt1 bt1 w1 st
         → (p_src.slot0.kind ≡ 1 → (a0 ≤ w0) × (w0 ≤ b0))
         → (p_src.slot1.kind ≡ 1 → (a1 ≤ w1) × (w1 ≤ b1))
         → (p_tgt.slot0.kind ≡ 1 → (t0_lo ≤ tw0) × (tw0 ≤ t0_hi) × (tw0 ≡ specs.eval_slot_v3 p_tgt.slot0 st.ram))
@@ -3267,9 +4543,9 @@ fn inner_step_nonmax_src_ok(
         → specs.inner_eval_v3_spec p_src w0 w1 ≤ specs.inner_eval_v3_spec p_tgt tw0 tw1 + slack
     }
 {
-    if e2a_add_dispatch(p_src, p_tgt, wt0, wt1, m0, m1, slack) {
+    if e2a_add_dispatch(p_src, p_tgt, wt0, bt0, wt1, bt1, m0, m1, slack) {
         true
-    } else if e2c_dispatch(p_src, p_tgt, wt0, wt1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack) {
+    } else if e2c_dispatch(p_src, p_tgt, wt0, bt0, wt1, bt1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack) {
         true
     } else {
         let src_max = inner_max_on_box(p_src, a0, b0, a1, b1);
@@ -3282,37 +4558,40 @@ fn inner_step_ok_v3(
     p_src: PotRecV3,
     p_tgt: PotRecV3,
     wt0: WordTrack,
+    bt0: BinTrack24,
     wt1: WordTrack,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    bt1: BinTrack24,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
     m0: u8,
     m1: u8,
     slack: u64,
 ) -> bool
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
-        × specs.WtValid wt0 × specs.WtValid wt1
+        × specs.WtValid wt0 × specs.Bt24Valid bt0
+        × specs.WtValid wt1 × specs.Bt24Valid bt1
+        × (a0 ≤ specs.slot_max_v3 p_src.slot0) × (b0 ≤ specs.slot_max_v3 p_src.slot0)
+        × (a1 ≤ specs.slot_max_v3 p_src.slot1) × (b1 ≤ specs.slot_max_v3 p_src.slot1)
+        × (t0_lo ≤ specs.slot_max_v3 p_tgt.slot0) × (t0_hi ≤ specs.slot_max_v3 p_tgt.slot0)
+        × (t1_lo ≤ specs.slot_max_v3 p_tgt.slot1) × (t1_hi ≤ specs.slot_max_v3 p_tgt.slot1)
         × (slack ≤ 20000000000)
-        × (m0 ≡ 0 → (p_tgt.slot0.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot0.a1) × (wt0.w_hi ≡ p_tgt.slot0.a2))
-        × (m0 ≡ 1 → (p_tgt.slot0.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot0.a1) × (wt1.w_hi ≡ p_tgt.slot0.a2))
-        × (m1 ≡ 0 → (p_tgt.slot1.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot1.a1) × (wt0.w_hi ≡ p_tgt.slot1.a2))
-        × (m1 ≡ 1 → (p_tgt.slot1.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot1.a1) × (wt1.w_hi ≡ p_tgt.slot1.a2))
+        × (m0 ≡ 0 → specs.SlotSyncOk p_tgt.slot0 wt0 bt0)
+        × (m0 ≡ 1 → specs.SlotSyncOk p_tgt.slot0 wt1 bt1)
+        × (m1 ≡ 0 → specs.SlotSyncOk p_tgt.slot1 wt0 bt0)
+        × (m1 ≡ 1 → specs.SlotSyncOk p_tgt.slot1 wt1 bt1)
     }
     ensures sem {
         result ≡ true
         → (w0 w1 tw0 tw1 : ℕ) (st : specs.LState)
-        → specs.WordTrackMatches wt0 w0 st
-        → specs.WordTrackMatches wt1 w1 st
+        → specs.SlotTrackMatches p_src.slot0 wt0 bt0 w0 st
+        → specs.SlotTrackMatches p_src.slot1 wt1 bt1 w1 st
         → (p_src.slot0.kind ≡ 1 → (a0 ≤ w0) × (w0 ≤ b0))
         → (p_src.slot1.kind ≡ 1 → (a1 ≤ w1) × (w1 ≤ b1))
         → (p_tgt.slot0.kind ≡ 1 → (t0_lo ≤ tw0) × (tw0 ≤ t0_hi) × (tw0 ≡ specs.eval_slot_v3 p_tgt.slot0 st.ram))
@@ -3328,20 +4607,20 @@ fn inner_step_ok_v3(
         let m0_1: u8 = if m0 == 1 { 0 } else { 2 };
         let m1_1: u8 = if m1 == 1 { 0 } else { 2 };
         let ok_b0 = inner_step_nonmax_src_ok(
-            p0, p_tgt, wt0, wt_inactive(), a0, b0, 0, 0,
+            p0, p_tgt, wt0, bt0, wt_inactive(), bt_inactive(), a0, b0, 0, 0,
             t0_lo, t0_hi, t1_lo, t1_hi, m0_0, m1_0, slack,
         );
         if !ok_b0 {
             false
         } else {
             inner_step_nonmax_src_ok(
-                p1, p_tgt, wt1, wt_inactive(), a1, b1, 0, 0,
+                p1, p_tgt, wt1, bt1, wt_inactive(), bt_inactive(), a1, b1, 0, 0,
                 t0_lo, t0_hi, t1_lo, t1_hi, m0_1, m1_1, slack,
             )
         }
     } else {
         inner_step_nonmax_src_ok(
-            p_src, p_tgt, wt0, wt1, a0, b0, a1, b1,
+            p_src, p_tgt, wt0, bt0, wt1, bt1, a0, b0, a1, b1,
             t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack,
         )
     }
@@ -3403,15 +4682,17 @@ fn half_step_ok_v3(
     p_src: PotRecV3,
     p_tgt: PotRecV3,
     wt0: WordTrack,
+    bt0: BinTrack24,
     wt1: WordTrack,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    bt1: BinTrack24,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
     m0: u8,
     m1: u8,
     lhs_bias: u64,
@@ -3419,22 +4700,23 @@ fn half_step_ok_v3(
 ) -> bool
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
-        × specs.WtValid wt0 × specs.WtValid wt1
+        × specs.WtValid wt0 × specs.Bt24Valid bt0
+        × specs.WtValid wt1 × specs.Bt24Valid bt1
+        × (a0 ≤ specs.slot_max_v3 p_src.slot0) × (b0 ≤ specs.slot_max_v3 p_src.slot0)
+        × (a1 ≤ specs.slot_max_v3 p_src.slot1) × (b1 ≤ specs.slot_max_v3 p_src.slot1)
+        × (t0_lo ≤ specs.slot_max_v3 p_tgt.slot0) × (t0_hi ≤ specs.slot_max_v3 p_tgt.slot0)
+        × (t1_lo ≤ specs.slot_max_v3 p_tgt.slot1) × (t1_hi ≤ specs.slot_max_v3 p_tgt.slot1)
         × (lhs_bias ≤ 50000000000) × (rhs_bias ≤ 50000000000)
-        × (m0 ≡ 0 → (p_tgt.slot0.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot0.a1) × (wt0.w_hi ≡ p_tgt.slot0.a2))
-        × (m0 ≡ 1 → (p_tgt.slot0.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot0.a1) × (wt1.w_hi ≡ p_tgt.slot0.a2))
-        × (m1 ≡ 0 → (p_tgt.slot1.kind ≡ 1) × (wt0.active ≡ true) × (wt0.w_state ≡ 0)
-                    × (wt0.w_lo ≡ p_tgt.slot1.a1) × (wt0.w_hi ≡ p_tgt.slot1.a2))
-        × (m1 ≡ 1 → (p_tgt.slot1.kind ≡ 1) × (wt1.active ≡ true) × (wt1.w_state ≡ 0)
-                    × (wt1.w_lo ≡ p_tgt.slot1.a1) × (wt1.w_hi ≡ p_tgt.slot1.a2))
+        × (m0 ≡ 0 → specs.SlotSyncOk p_tgt.slot0 wt0 bt0)
+        × (m0 ≡ 1 → specs.SlotSyncOk p_tgt.slot0 wt1 bt1)
+        × (m1 ≡ 0 → specs.SlotSyncOk p_tgt.slot1 wt0 bt0)
+        × (m1 ≡ 1 → specs.SlotSyncOk p_tgt.slot1 wt1 bt1)
     }
     ensures sem {
         result ≡ true
         → (w0 w1 tw0 tw1 : ℕ) (st : specs.LState)
-        → specs.WordTrackMatches wt0 w0 st
-        → specs.WordTrackMatches wt1 w1 st
+        → specs.SlotTrackMatches p_src.slot0 wt0 bt0 w0 st
+        → specs.SlotTrackMatches p_src.slot1 wt1 bt1 w1 st
         → (p_src.slot0.kind ≡ 1 → (a0 ≤ w0) × (w0 ≤ b0))
         → (p_src.slot1.kind ≡ 1 → (a1 ≤ w1) × (w1 ≤ b1))
         → (p_tgt.slot0.kind ≡ 1 → (t0_lo ≤ tw0) × (tw0 ≤ t0_hi) × (tw0 ≡ specs.eval_slot_v3 p_tgt.slot0 st.ram))
@@ -3452,12 +4734,14 @@ fn half_step_ok_v3(
             let hp_s = half_pot_v3(p_src);
             let hp_t = half_pot_v3(p_tgt);
             let ok_ex = inner_step_ok_v3(
-                hp_s, hp_t, wt0, wt1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack,
+                hp_s, hp_t, wt0, bt0, wt1, bt1, a0, b0, a1, b1,
+                t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack,
             );
             ok_ex
         } else if !shd && !thd {
             let ok_db = inner_step_ok_v3(
-                p_src, p_tgt, wt0, wt1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack / 2,
+                p_src, p_tgt, wt0, bt0, wt1, bt1, a0, b0, a1, b1,
+                t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack / 2,
             );
             ok_db
         } else {
@@ -3481,14 +4765,14 @@ fn outer_active_to_active_ok(
     h_tgt: u32,
     p_tgt: PotRecV3,
     node: &ExecNodeV3,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
     m0: u8,
     m1: u8,
     cost_v: u32,
@@ -3496,21 +4780,21 @@ fn outer_active_to_active_ok(
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
         × specs.NodeV3TrackOk p_src node.now
-        × (m0 ≡ 0 → (p_tgt.slot0.kind ≡ 1) × (node.now.wt0.active ≡ true) × (node.now.wt0.w_state ≡ 0)
-                    × (node.now.wt0.w_lo ≡ p_tgt.slot0.a1) × (node.now.wt0.w_hi ≡ p_tgt.slot0.a2))
-        × (m0 ≡ 1 → (p_tgt.slot0.kind ≡ 1) × (node.now.wt1.active ≡ true) × (node.now.wt1.w_state ≡ 0)
-                    × (node.now.wt1.w_lo ≡ p_tgt.slot0.a1) × (node.now.wt1.w_hi ≡ p_tgt.slot0.a2))
-        × (m1 ≡ 0 → (p_tgt.slot1.kind ≡ 1) × (node.now.wt0.active ≡ true) × (node.now.wt0.w_state ≡ 0)
-                    × (node.now.wt0.w_lo ≡ p_tgt.slot1.a1) × (node.now.wt0.w_hi ≡ p_tgt.slot1.a2))
-        × (m1 ≡ 1 → (p_tgt.slot1.kind ≡ 1) × (node.now.wt1.active ≡ true) × (node.now.wt1.w_state ≡ 0)
-                    × (node.now.wt1.w_lo ≡ p_tgt.slot1.a1) × (node.now.wt1.w_hi ≡ p_tgt.slot1.a2))
+        × (a0 ≤ specs.slot_max_v3 p_src.slot0) × (b0 ≤ specs.slot_max_v3 p_src.slot0)
+        × (a1 ≤ specs.slot_max_v3 p_src.slot1) × (b1 ≤ specs.slot_max_v3 p_src.slot1)
+        × (t0_lo ≤ specs.slot_max_v3 p_tgt.slot0) × (t0_hi ≤ specs.slot_max_v3 p_tgt.slot0)
+        × (t1_lo ≤ specs.slot_max_v3 p_tgt.slot1) × (t1_hi ≤ specs.slot_max_v3 p_tgt.slot1)
+        × (m0 ≡ 0 → specs.SlotSyncOk p_tgt.slot0 node.now.wt0 node.now.bt0)
+        × (m0 ≡ 1 → specs.SlotSyncOk p_tgt.slot0 node.now.wt1 node.now.bt1)
+        × (m1 ≡ 0 → specs.SlotSyncOk p_tgt.slot1 node.now.wt0 node.now.bt0)
+        × (m1 ≡ 1 → specs.SlotSyncOk p_tgt.slot1 node.now.wt1 node.now.bt1)
     }
     ensures sem {
         result ≡ true
         → (w0 w1 g0 f0 tw0 tw1 g1 f1 : ℕ) (st : specs.LState)
         → specs.StateInAbs node.now.exec.st st
-        → specs.WordTrackMatches node.now.wt0 w0 st
-        → specs.WordTrackMatches node.now.wt1 w1 st
+        → specs.SlotTrackMatches p_src.slot0 node.now.wt0 node.now.bt0 w0 st
+        → specs.SlotTrackMatches p_src.slot1 node.now.wt1 node.now.bt1 w1 st
         → specs.GridTrackMatches node.now.gt g0 st
         → (p_src.slot0.kind ≡ 1 → (a0 ≤ w0) × (w0 ≤ b0))
         → (p_src.slot1.kind ≡ 1 → (a1 ≤ w1) × (w1 ≤ b1))
@@ -3531,7 +4815,8 @@ fn outer_active_to_active_ok(
         if hs <= ht_c {
             let slack = (ht_c - hs) + (p_tgt.pre_add as u64);
             let ok_r = inner_step_ok_v3(
-                p_src, p_tgt, node.wt0, node.wt1, a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack,
+                p_src, p_tgt, node.wt0, node.bt0, node.wt1, node.bt1,
+                a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, slack,
             );
             ok_r
         } else {
@@ -3552,8 +4837,8 @@ fn outer_active_to_active_ok(
             let pa_t = (p_tgt.pre_add as u64) + budget;
             if pa_s <= pa_t && pa_t - pa_s <= 20000000000 {
                 let ok_g1 = inner_step_ok_v3(
-                    p_src, p_tgt, node.wt0, node.wt1, a0, b0, a1, b1,
-                    t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, pa_t - pa_s,
+                    p_src, p_tgt, node.wt0, node.bt0, node.wt1, node.bt1,
+                    a0, b0, a1, b1, t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, pa_t - pa_s,
                 );
                 ok_g1
             } else {
@@ -3580,16 +4865,16 @@ fn outer_mixed_box_ok(
     h_tgt: u32,
     p_tgt: PotRecV3,
     node: &ExecNodeV3,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
     af: u16,
     bf: u16,
-    t0_lo: u16,
-    t0_hi: u16,
-    t1_lo: u16,
-    t1_hi: u16,
+    t0_lo: u32,
+    t0_hi: u32,
+    t1_lo: u32,
+    t1_hi: u32,
     tf_lo: u16,
     tf_hi: u16,
     cost_v: u32,
@@ -3597,6 +4882,10 @@ fn outer_mixed_box_ok(
     requires ok {
         specs.PotValidV3 p_src × specs.PotValidV3 p_tgt
         × specs.NodeV3TrackOk p_src node.now
+        × (a0 ≤ specs.slot_max_v3 p_src.slot0) × (b0 ≤ specs.slot_max_v3 p_src.slot0)
+        × (a1 ≤ specs.slot_max_v3 p_src.slot1) × (b1 ≤ specs.slot_max_v3 p_src.slot1)
+        × (t0_lo ≤ specs.slot_max_v3 p_tgt.slot0) × (t0_hi ≤ specs.slot_max_v3 p_tgt.slot0)
+        × (t1_lo ≤ specs.slot_max_v3 p_tgt.slot1) × (t1_hi ≤ specs.slot_max_v3 p_tgt.slot1)
     }
     ensures sem {
         result ≡ true
@@ -3653,10 +4942,10 @@ pub fn pot_step_ok_v3(
     h_tgt: u32,
     p_tgt: PotRecV3,
     node: &ExecNodeV3,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
     af: u16,
     bf: u16,
     cost_v: u32,
@@ -3676,12 +4965,17 @@ pub fn pot_step_ok_v3(
     if empty_box {
         return true;
     }
+    let s0_mx = slot_max_u32(p_src.slot0);
+    let s1_mx = slot_max_u32(p_src.slot1);
+    if a0 > s0_mx || b0 > s0_mx || a1 > s1_mx || b1 > s1_mx {
+        return false;
+    }
     let (ok0, t0_lo, t0_hi, m0) = slot_target_range_v3(
-        p_tgt.slot0, node.wt0, a0, b0, node.wt1, a1, b1, &node.exec.st,
+        p_tgt.slot0, node.wt0, node.bt0, a0, b0, node.wt1, node.bt1, a1, b1, &node.exec.st,
     );
     if !ok0 { return false; }
     let (ok1, t1_lo, t1_hi, m1) = slot_target_range_v3(
-        p_tgt.slot1, node.wt0, a0, b0, node.wt1, a1, b1, &node.exec.st,
+        p_tgt.slot1, node.wt0, node.bt0, a0, b0, node.wt1, node.bt1, a1, b1, &node.exec.st,
     );
     if !ok1 { return false; }
     if (p_tgt.grid_flags & GF_GRID) != 0 {
@@ -3716,7 +5010,7 @@ pub fn pot_step_ok_v3(
         let lhs_ent = 2 * (h_src as u64) + 2 * (p_src.pre_add as u64) + 2 * (m_src - 1);
         let rhs_ent = 2 * (h_tgt as u64) + 2 * (p_tgt.pre_add as u64) + z_te + 2 * (cost_v as u64);
         let ok_enter = half_step_ok_v3(
-            p_src, p_tgt, node.wt0, node.wt1, a0, b0, a1, b1,
+            p_src, p_tgt, node.wt0, node.bt0, node.wt1, node.bt1, a0, b0, a1, b1,
             t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, lhs_ent, rhs_ent,
         );
         ok_enter
@@ -3738,7 +5032,7 @@ pub fn pot_step_ok_v3(
         let lhs_dur = 2 * (h_src as u64) + 2 * (p_src.pre_add as u64) + f_lhs;
         let rhs_dur = 2 * (h_tgt as u64) + 2 * (p_tgt.pre_add as u64) + f_rhs + 2 * (cost_v as u64);
         let ok_during = half_step_ok_v3(
-            p_src, p_tgt, node.wt0, node.wt1, a0, b0, a1, b1,
+            p_src, p_tgt, node.wt0, node.bt0, node.wt1, node.bt1, a0, b0, a1, b1,
             t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, lhs_dur, rhs_dur,
         );
         ok_during
@@ -3747,7 +5041,7 @@ pub fn pot_step_ok_v3(
         let lhs_lv = 2 * (h_src as u64) + 2 * (p_src.pre_add as u64) + z_sl;
         let rhs_lv = 2 * (h_tgt as u64) + 2 * (p_tgt.pre_add as u64) + 2 * (cost_v as u64);
         let ok_leave = half_step_ok_v3(
-            p_src, p_tgt, node.wt0, node.wt1, a0, b0, a1, b1,
+            p_src, p_tgt, node.wt0, node.bt0, node.wt1, node.bt1, a0, b0, a1, b1,
             t0_lo, t0_hi, t1_lo, t1_hi, m0, m1, lhs_lv, rhs_lv,
         );
         ok_leave
