@@ -688,6 +688,16 @@ byte. [`R1Loader`](../crates/lift/proofs/R1Loader.antt) uses the
 actual cartridge constructor. The configured CPU equality covers the
 sequencer and latches as well as the processor status flags.
 
+### Initial audio state
+
+The console bound needs only two facts about the initial APU.
+The DMC has zero bytes remaining and an empty sample buffer.
+The initial DMA state supplies the other four facts in `DmcSilent`.
+The proof applies to different states of the other audio units,
+including changes caused by a different first CPU/APU phase.
+This generalization concerns the lower bound. A replay still runs
+from the actual state produced by its chosen constructor.
+
 ### Varying the initial PPU state
 
 The lower bound quantifies over all four choices of the initial
@@ -2370,3 +2380,28 @@ The same steps, states and monitor transitions satisfy the extra
 restriction. No lower bound for a complete retained run is needed.
 The caller must define retention precisely. For example an ordered
 subsequence alone is insufficient to require consecutive visits.
+
+### Consecutive visits, including the last interval
+
+`R1Records` observes an actual lifted step. Label zero is silent.
+Labels from one through `last` are the proposed ordered visits. Give
+any unrecognized visit a label above `last`. The retained word may
+repeat the current visit and take silent steps. It must reach each
+new rank in order and finish at `last`.
+
+Start an interval when a new highest rank is first reached. A return to
+a lower rank or a visit outside the list sets a flag. It neither starts
+a new interval nor discards time. At the next record, pay the rise in
+prefix price. Any skipped rank or outstanding flag also requires a
+surcharge. Close the current interval at the actual end, charging the
+last price rise even when the ending arrived before an expected visit.
+This final check also catches a detour after the last ordinary record.
+
+`enforce` returns a `Short` usable by `R1Contest.console`. The surcharge
+need only cover the gap between the desired bound and the total of
+the ordinary rises. This does not assume a lower bound of the desired
+size on the proposed route. The observer must distinguish all visits
+relevant to the claim. For each allowed cheap win the caller must prove
+the interval obligations, including all possible early finishes. The
+theorem places no restriction on where the program can go between
+observations.
