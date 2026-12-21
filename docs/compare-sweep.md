@@ -511,6 +511,15 @@ Each was found by a trace from power-on, or by a window placed after digests tha
 (the results table says which). ratnes's behaviour here is the one NESdev describes, so these
 runs are a lead against Mesen, not against ratnes.
 
+**The newest boards.** The same comparison on 2026-12-21 of the 27 games on mappers 80, 82, 112,
+156, 190, 193, 207, 246 and 552 and the 33 on 19, 24, 26, 68 and 85, started as a Famicom: 55 match.
+Two of the other five match in the throwaway build, so they are N1. One (mapper 82) reads the chip's RAM
+while it is locked: ratnes returns 0, because the X1-017
+[pulls the bus down](https://www.nesdev.org/wiki/Taito_X1-017), and Mesen returns open bus. The last two
+are images of one mapper 19 game, which for a moment shows pattern pages whose bank registers it has not
+written yet: Mesen leaves them unmapped, ratnes starts them at page 0, and on hardware they are
+undefined.
+
 **Later RAM differences of the N1 runs.** A run whose first split is N1 can first differ in RAM
 many frames later, and an N1 need not change RAM at all (*Zelda II* `#4367` differs only on the
 stack). Windows were placed at the first RAM difference, and at the first lasting one, of 31 N1
