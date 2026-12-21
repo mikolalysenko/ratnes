@@ -680,17 +680,25 @@ Measurements below compare round 4 against the round 5 **proof-checked**
    - Carried to the console by `R1Console.lower` and `R1Choices.span` (NTSC NROM, US NES pads, CPU RAM `$00`, every `Picture`).
 4. **Earlier `from-start` run** (`main` `6354c58d`, hosted run `50652512381`, same flags, goals, and program checks): `accepted 155 clock=from-start` (`577 s`, peak `782 MiB` on the shared builder).
 5. **Earlier `from-start` bracket `[157, 17826]`** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): raw `671,056,904` B (`166,994` members; `417.1 s`, `900,884 KiB`; Start `40`, last `17,865`, `532,056,102` cycles; both decoders agree); packed `--blocks`: `339.2 s`, `286,356 KiB`.
-6. **Latest `from-start` lower bound: `158` frames (packed form)** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): `liftcheck --blocks` (every `--expect-*` check, `wait_for_start`, `require_dmc_silent`, same goals and PRG identity) **accepted `158`** via the proved packed reader on `main` (`1,446.8 s`, `439,700 KiB` peak).
-   Packed certificate: `56,548,192` B (`15,414,188` meta + `41,134,004` blocks), reconstructing the raw certificate exactly (`917,268,116` B, SHA-256 `7f79cd10…`; gap `17,668` to `17,826`). Using the same binary on that reconstructed raw certificate, the **raw `[158, 17826]` bracket was accepted** on the first-Start-inclusive clock (`wait_for_start`, `require_dmc_silent`; `1,705.8 s`, `1,280,148 KiB` peak; witness `17,866` frames: Start `40`, last `17,865`, billed `17,826`, `532,056,102` CPU cycles; both controller decoders agree on all `17,867` pairs).
+6. **Earlier `from-start` lower bound: `158` frames (packed form)** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): `liftcheck --blocks` (every `--expect-*` check, `wait_for_start`, `require_dmc_silent`, same goals and PRG identity) **accepted `158`** via the proved packed reader on `main` (`1,446.8 s`, `439,700 KiB` peak). Packed certificate: `56,548,192` B (`15,414,188` meta + `41,134,004` blocks), reconstructing the raw certificate exactly (`917,268,116` B, SHA-256 `7f79cd10…`; gap `17,668` to `17,826`). Using the same binary on that reconstructed raw certificate, the **raw `[158, 17826]` bracket was accepted** on the first-Start-inclusive clock (`wait_for_start`, `require_dmc_silent`; `1,705.8 s`, `1,280,148 KiB` peak; witness `17,866` frames: Start `40`, last `17,865`, billed `17,826`, `532,056,102` CPU cycles; both controller decoders agree on all `17,867` pairs).
+7. **Earlier `from-start` lower bound: `160` frames (packed V1 form, history)**, same goal and flags as `158` (upper bound `17,826`, gap `17,666` frames; joint bracket `[160, 17826]` checked together by `R207`). **Check 1 (`main`'s binary):** proof-checked `liftcheck` from `main` commit `5a24caf` (hosted run `50697389757`, SHA-256 `752f602dd40554336dcefd993fb97c572551b13f0fc7e5df316b8bf958ac78a4`) accepted `160` with `--jobs 2` in `183.9 s`, `602,672 KiB`; a control certificate with one corrupted `AllStates` index was rejected in `2.9 s`. **Check 2 (owner's build):** R1 owner's proof-checked `liftcheck` of `R191` (hosted run `50693178374`, SHA-256 `d959fe11f33ba3c066f14715fdd14236ed81b9fe1681c87abc0c53dcb067428b`) accepted the same certificate in `187.3 s`, `602,832 KiB`. Produced by a private v3 generator (`239,625` members; reference v3 checker accepted it in `83.8 s`), with price terms frozen exactly into packed V1 (`58,060,912` bytes, every byte round-tripped); a first `T160` attempt was rejected by both checkers for exceeding the per-member work budget (a resource limit, not an unsoundness, and the two checkers agreed). Held privately (meta SHA-256 `9ecea45c0a0e8df83db34c4be866409573e6fd7d842d789acfce71701a2f2975`; pages SHA-256 `cdc1a22810ca51f24d518cfffd249c9261ae477c0abc3e6499b4deff7e4a8a90`). In `R198`, checked `ratnes` matched the full 2 KiB RAM digest at all `60` probe points across `17` branch cases (`5,142` branch steps, `0` mismatches).
+8. **Latest `from-start` lower bound: `162` frames (packed V1 form)**, same goal and flags (upper bound stays `17,826`, gap **`17,664`** frames; joint bracket run for `162` pending, earlier `[160, 17826]` checked together by `R207`). **Check 1 (`main`'s binary):** proof-checked `liftcheck` from `main` commit `6679e89` (hosted run `50699248605`, SHA-256 `79c79ef47c39ce30b4c85096cb66d26c5ee359c9a1fd3e72adca7caa8a7f8916`) **accepted `162`** with `--jobs 2` in **`774.3 s`**, **`765,616 KiB`**; the corrupted-`AllStates` control was rejected in `9.4 s`. **Check 2 (owner's build):** R1 owner's proof-checked `R199` build (hosted run `50695945496`) accepted the same certificate in **`720.6 s`**, **`765,648 KiB`**. Produced by the v3 generator (`866,714` members; reference v3 checker accepted it in `218.2 s`), frozen exactly to packed V1 (`190,600,496` bytes, every byte round-tripped). **Held privately** (meta SHA-256 `d342d69b183bc259ead8797e9b0956c4309c39abe7d3340e0d9c1b092e8116bc`; pages SHA-256 `90a06ad2d128e9f2471e81d151fe553ff86a06776b434df6b1a8ae3e8b706b34`).
 
-**Indicative checker performance** (proof-checked binaries from carry split mode R138b `6d93121`, in-place step R148 `6c6f1cf`, and the earlier `O` = `17d11a6` / run `50661436034`; R155 / BG `fff024f` later extended in-place to jumps and known branches). All runs are two-worker (`--jobs 2`) unless marked. Because these come from adjacent runs on a shared builder, treat them as **indicative**; compare each improvement against the same plain baseline and **never multiply them together**. In-place adds no robust gain on top of carry folding.
+**Indicative checker performance** (proof-checked binaries from carry split mode R138b `6d93121`, in-place step R148 `6c6f1cf`, its extension to jumps and known branches R155 / BG `fff024f`, the earlier `O` = `17d11a6` / run `50661436034`, `R189`, `R191` / run `50693178374`, `main` `5a24caf` / run `50697389757`, `R199` / run `50695945496`, and `main` `6679e89` / run `50699248605`). All runs are two-worker (`--jobs 2`) unless marked. Because these come from adjacent runs on a shared builder, treat them as **indicative**; compare each improvement against the same plain baseline and **never multiply them together**. In-place adds no robust gain on top of carry folding.
 
 | Run | Certificate | Binary | Time | Peak RSS | vs. plain baseline |
 |---|---:|---|---:|---:|---|
+| packed V1 (Check 1, main) | 162 | `6679e89` | 774.3 s | 765,616 KiB | — (`866,714` members, `190,600,496` B; control rejected `9.4 s`) |
+| packed V1 (Check 2, owner) | 162 | R199 | 720.6 s | 765,648 KiB | — (same certificate; ref v3 `218.2 s`) |
+| packed V1 (Check 1, main) | 160 | `5a24caf` | 183.9 s | 602,672 KiB | — (`239,625` members, `58,060,912` B; control rejected `2.9 s`) |
+| packed V1 (Check 2, owner) | 160 | R191 | 187.3 s | 602,832 KiB | — (same certificate) |
+| packed V1 (owner, separate) | 158 | R191 | 169.1 s | — | down from `741 s` (do not combine with other speedups) |
+| packed bracket R193 | 158 | R189 | 1,446.9 s | 440,016 KiB | — (`[158, 17826]`, `17,867` pairs agree) |
 | packed bracket R142 | 158 | R138b | 1,508.2 s | 439,880 KiB | — (bracket) |
 | raw bracket, serial | 158 | O | 1,705.8 s | 1,280,148 KiB | — (bracket) |
 | plain paired R151 | 157 | R138b | 268.5 s | 504,904 KiB | baseline (157) |
 | in-place paired R153 | 157 | R148 | 189.1 s | 504,908 KiB | `−79.4 s` (`−29.6%`) vs. R151 |
+| plain paired R155 | 157 | R155 | 144.1 s | 504,780 KiB | `−124.4 s` (`−46.3%`) vs. R151 |
 | folded R141 | 157 | R138b | 158.5 s | 500,808 KiB | `−110.0 s` (`−41.0%`) vs. R151 |
 | folded and in-place R158 | 157 | R148 | 206.6 s | 500,812 KiB | `−61.9 s` (`−23.1%`) vs. R151 (`+48.1 s` vs. R141) |
 | plain paired R149 | 158 | R138b | 1,016.8 s | 808,980 KiB | baseline (158) |
@@ -704,25 +712,17 @@ Measurements below compare round 4 against the round 5 **proof-checked**
 
 ### What limits it
 
-1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.**
-   Even with straight-line stepping, exact+wild buckets, and zero-copy RAM
-   tables (152-frame file: ~2 min, ~721 MiB), each step still copies 4 KiB
-   across `AbsBus`/`StepOut` and allocates temporary `Vec`s in `abs_ops`.
-   An in-place `RamDelta` removes most remaining cost.
+1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.** Even with straight-line stepping, exact+wild buckets, and zero-copy RAM tables (152-frame file: ~2 min, ~721 MiB), each step still copies 4 KiB
+   across `AbsBus`/`StepOut` and allocates temporary `Vec`s in `abs_ops`. An in-place `RamDelta` removes most remaining cost.
 2. **Removing the 3× sprite-rotation phase multiplier in the generator.**
    Masked indexed RAM writes preserve the byte beyond the sprite table under
    a two-bit mask, but collapsing the three sprite-rotation phases also needs
    a cut inside the table-update loop so unknown-phase carries do not branch
    exponentially. That would cut demo members and steps roughly in thirds.
 3. **No relation between bytes, and no arithmetic modulo a constant.** Closing
-   the demonstration still needs four explicit phases of a frame counter modulo
-   four and a split on one more of its bits, and a loop that counts down a table
+   the demonstration still needs four explicit phases of a frame counter modulo four and a split on one more of its bits, and a loop that counts down a table
    of timers of unknown value needs alternating cut points to avoid 2^36 branches.
-4. **The format repeats RAM tables.** RLFT v1 shares a table only between
-   members whose tables are identical; members that differ in a few bytes each
-   emit 1,500 to 2,000 records, which is ~500 MiB at ~100 thousand members.
-   Tables stored as differences from a base (a future v2 format, keeping v1
-   accepted) would be roughly an order of magnitude smaller.
+4. **The format repeats RAM tables.** RLFT v1 shares a table only between members whose tables are identical; members that differ in a few bytes each emit 1,500 to 2,000 records, which is ~500 MiB at ~100 thousand members. Tables stored as differences from a base (a future v2 format, keeping v1 accepted) would be roughly an order of magnitude smaller.
 
 ### Status of independent review findings (#31) and adversarial tests (#32)
 
@@ -1055,16 +1055,24 @@ input routing remain in the node. If strobe is not known low,
 the checker forgets both shift registers just as the bus model does.
 
 The cases cover implied, accumulator and immediate operations in
-PRG, direct jumps back to PRG and relative branches with a known
-direction. A taken branch that crosses a page uses the general
-bus to include the extra access. The fast step requires no pending
-NMI, IRQ masked and DMC
-inactive. A tick must either be impossible at that point or keep the
+PRG, zero-page reads, absolute reads from RAM or PRG, direct jumps
+back to PRG and relative branches with a known direction. RAM reads
+pass the abstract byte and its mask to the register operation. The
+immediate, zero-page and absolute paths take a single register file
+from `read_one`. Implied and accumulator instructions do the same
+with `imp_one`. The general bus appends these results to a list
+when collecting alternatives. RAM mirrors all use the same underlying
+2 KiB. Absolute reads in the range $2000 through $7FFF use the general bus. A taken branch that
+crosses a page uses the general bus to include the extra access.
+The fast step requires no pending NMI, IRQ masked and DMC inactive.
+A tick must either be impossible at that point or keep the
 state and cost within the current node's bounds.
 The result must have a single set of abstract registers with a known
-PC in PRG. An uncertain case, carry hint with unknown carry, occupied
-destination bucket, stop PC or exhausted run budget goes through the
-general transfer. The checker still tests the goal at every step.
+PC in PRG. A selected carry split, occupied destination bucket, stop
+PC or exhausted run budget goes through the general transfer, as does
+any uncertain case. Both paths consult the same selector. A hint for
+another address leaves this step eligible, even if the carry is
+unknown. The checker still tests the goal at every step.
 
 [FastFacts](../crates/lift/proofs/FastFacts.antt) uses the existing
 bus and register proofs to justify the change against every concrete

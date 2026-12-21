@@ -126,6 +126,8 @@ struct RunState {
     total_master: u64,
     recorded: Vec<Frame>,
     recorded_events: Vec<CycleEvent>,
+    recorded_flat: Vec<CycleEvent>,
+    record_flat: bool,
     resampler: Option<crate::wav::Resampler>,
     trace_lines: String,
     /// Whether the cycle before this one was also an opcode fetch: then the
@@ -734,10 +736,24 @@ fn apply_cycle_events(
         *active_input = Input { pads: ev.pads, reset: ev.reset };
         if options.record.is_some() {
             state.recorded_events.push(ev);
+            if state.record_flat {
+                state.recorded_flat.push(ev);
+            }
         }
         *event_idx += 1;
     }
     true
+}
+
+fn record_frame_start(state: &mut RunState, cur_frame: Frame, pending_power: bool) {
+    if state.record_flat {
+        state.recorded_flat.push(CycleEvent {
+            cycle: state.total_cycles,
+            pads: cur_frame.pads,
+            reset: cur_frame.reset,
+            power: pending_power,
+        });
+    }
 }
 
 fn finish_frame(
@@ -790,6 +806,8 @@ fn new_run_state(
         total_master: 0,
         recorded: Vec::new(),
         recorded_events: Vec::new(),
+        recorded_flat: Vec::new(),
+        record_flat: false,
         resampler,
         trace_lines: String::new(),
         held_at_fetch: false,
@@ -869,6 +887,7 @@ fn run_normal(
         Some(m) => m.frames.is_empty() && !m.events.is_empty(),
         None => false,
     };
+    state.record_flat = options.record.is_some() && options.cycles != 0 && !pure_event_movie;
     let no_explicit_limit = options.frames == 0 && options.cycles == 0;
     let stop_after_cycle = if pure_event_movie && no_explicit_limit {
         let last = events[events.len() - 1].cycle;
@@ -903,6 +922,7 @@ fn run_normal(
                     }
                 }
                 active_input = Input { pads: cur_frame.pads, reset: cur_frame.reset };
+                record_frame_start(&mut state, cur_frame, pending_power);
             }
             frame_start_master = state.total_master;
             frame_start_lag = state.lag_frames;
@@ -935,7 +955,7 @@ fn run_normal(
         }
     }
 
-    finish_outputs(nes, out, image, power_on, palette_override, loaded_movie, &state, options)
+    finish_outputs(nes, out, image, power_on, palette_override, loaded_movie, &state, options, in_frame, pure_event_movie, active_input)
 }
 
 fn step_one_cycle(
@@ -1167,6 +1187,9 @@ fn finish_outputs(
     loaded_movie: Option<&Movie>,
     state: &RunState,
     options: &Options,
+    in_frame: bool,
+    pure_event_movie: bool,
+    active_input: Input,
 ) -> ExitCode {
     if !state.trace_lines.is_empty() {
         crate::print(&state.trace_lines);
@@ -1196,7 +1219,13 @@ fn finish_outputs(
         }
     }
     if let Some(ref path) = options.record {
-        if !write_recording(path, image, nes, power_on, palette_override, loaded_movie, &state.recorded, &state.recorded_events) {
+        let ok = if in_frame || pure_event_movie {
+            let flat = collect_recorded_events(state, pure_event_movie, active_input);
+            write_recording(path, image, nes, power_on, palette_override, loaded_movie, &[], &flat)
+        } else {
+            write_recording(path, image, nes, power_on, palette_override, loaded_movie, &state.recorded, &state.recorded_events)
+        };
+        if !ok {
             return ExitCode::FAILURE;
         }
     }
@@ -1264,6 +1293,37 @@ fn print_peek(ram: &[u8; 2048], addrs: &[u16]) {
         i += 1;
     }
     crate::print(&out);
+}
+
+fn collect_recorded_events(
+    state: &RunState,
+    pure_event_movie: bool,
+    active_input: Input,
+) -> Vec<CycleEvent> {
+    let src = if pure_event_movie {
+        &state.recorded_events
+    } else {
+        &state.recorded_flat
+    };
+    let mut out: Vec<CycleEvent> = Vec::with_capacity(src.len() + 1);
+    let mut i = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    if state.total_cycles > 0 {
+        let last_cycle = state.total_cycles - 1;
+        let need_hold = out.is_empty() || out[out.len() - 1].cycle < last_cycle;
+        if need_hold {
+            out.push(CycleEvent {
+                cycle: last_cycle,
+                pads: active_input.pads,
+                reset: active_input.reset,
+                power: false,
+            });
+        }
+    }
+    out
 }
 
 fn write_recording(
