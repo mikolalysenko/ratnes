@@ -2345,3 +2345,21 @@ different partitions would require another proof of the carry.
 This result takes a covered trace as input. Its caller still needs to
 cover starts, returns, unexpected exits and early goals, and to justify
 the elapsed costs of the intervals.
+
+### The first departure from a proposed route
+
+When ruling out a different route, the time allowances before and
+after a departure can differ. `R1Diversion.Prices` uses a lower
+bound `pre` on the accumulated cost of a retained prefix and a
+lower bound `post` on the cost of finishing. Work on a monitor that
+already covers all cheap wins. For a retained step, propagate `pre`
+forward. At a departure require that `pre`, this step's cost and the
+successor's `post` together pay the threshold. Propagate `post`
+backwards on **all** monitored steps. This includes every return and
+later departure. At any accepted finish `post` must be zero.
+
+`restrict` then gives a narrower `Short` for `R1Contest.console`.
+The same steps, states and monitor transitions satisfy the extra
+restriction. No lower bound for a complete retained run is needed.
+The caller must define retention precisely. For example an ordered
+subsequence alone is insufficient to require consecutive visits.
