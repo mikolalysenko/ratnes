@@ -1,0 +1,183 @@
+-- Observe a RAM conjunction on an actual prefix without mistaking a
+-- partial table check for an exclusion. Once a sufficiently expensive
+-- started row is reached, the original proof pays for the suffix.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.lift.crate.proofs.CertProofs use
+    Ram2048Valid, frames_after_start_cons, lstep_preserves_ram_valid, replicate_2048_valid
+from Rattle.lift.crate.proofs.R1Seeds use Wide, seed, start
+from Rattle.lift.crate.proofs.R1Stage use Member, Stage, member
+from Rattle.lift.specs.Batch use Watched, watch
+from Rattle.lift.specs.Cert use
+    CertAccepted, MemberMatches, NodeMatches, NodeSatisfies, goal_holds_spec,
+    next_started, tb_in, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, LEvent, LRun, LState, LStep,
+    frames_after_start, l_power_on, run_cons, run_nil
+from Rattle.lift.types use
+    abs-ExecNode as Node, cert-Certificate as Cert, cert-GoalRec as Goal
+from RattleGenerated.Prelude use Bool, List, false, length, not, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, subst, sym
+
+abbrev pub Saved : List ℕ → Cert → ℕ → Bool → LState → ℕ → Type 0
+Saved prg c d b s n = (b ≡ true) × (0 < n)
+    × Stage prg (goal_holds_spec c.goals) b s (d + 1 - n)
+
+-- k counts only events charged since the latest worklist entry.
+-- The invariant refers to the actual bill n, even inside a block.
+abbrev Live : List ℕ → Cert → List Goal → ℕ → Bool → LState → ℕ → Type 0
+Live prg c obs d b s n =
+    Saved prg c d b s n
+    ⊎ ((h : ℕ) × (k : ℕ) × (ns : List Node) × (u : Node)
+        × (c.bound_t + k ≤ n + h) × NodeMatches u b s k
+        × NodeSatisfies prg (watch c obs) h ns u
+        × ((j : ℕ) (v : Node) → get_elem? ns j ≡ some v →
+            NodeSatisfies prg (watch c obs) h ns v))
+
+forced : (b : Bool) → tb_in 1 b → b ≡ true
+forced true _ = refl
+forced false h = absurd (grind only h)
+
+settle : (prg : List ℕ) (c : Cert) (obs : List Goal) (limit d : ℕ) →
+    CertAccepted prg c c.bound_t → Watched prg c obs limit d →
+    (b : Bool) (s : LState) (n : ℕ) → Ram2048Valid s.ram →
+    (b ≡ true → 0 < n) → n ≤ limit → limit < c.bound_t →
+    (fuel i : ℕ) → length c.members - i ≤ fuel →
+    (hit : MemberMatches c i b s) → c.bound_t ≤ n + hit.0.h → Live prg c obs d b s n
+settle prg c obs limit d good checked b s n ok paid low stop zero i size hit credit =
+    absurd (omega only (size, at_bound c.members i hit.1))
+settle prg c obs limit d good checked b s n ok paid low stop (suc fuel) i size hit credit =
+    let m = hit.0 in
+    let cmp : ((m.started ≡ 1) × (d ≤ m.h)) ⊎ (m.started ≡ 1 → m.h < d) = omega in
+    elim cmp [
+        inl high ↦
+        let on = forced b (subst (λ x. tb_in x b) high.0 hit.2) in
+        let r = d + 1 - n in
+        let use-row : Member prg (goal_holds_spec c.goals) b s r = record {
+            cert = c; accepted = good; goal = λ _ w. w; index = i;
+            matches = hit; enough = omega only (high.1, paid on) } in
+        inl (on, paid on, member ok use-row)
+      | inr need ↦
+        elim (checked i m hit.1 (omega only (low, credit), need)) [
+            inl empty ↦ absurd (omega only (credit, low, stop, empty m hit.1))
+          | inr proof ↦ elim proof [
+                inl split ↦
+                let h = split m hit.1 in
+                elim (h.5 b s ok hit) [
+                    inl left ↦
+                    let v = has_some c.members m.aux1 h.3 in
+                    let cost = h.4 left.0 v.0 left.1 v.1 in
+                    settle prg c obs limit d good checked b s n ok paid low stop fuel
+                        m.aux0 (omega only (size, h.0)) left (omega only (credit, cost.0))
+                  | inr right ↦
+                    let v = has_some c.members m.aux0 h.1 in
+                    let cost = h.4 v.0 right.0 v.1 right.1 in
+                    settle prg c obs limit d good checked b s n ok paid low stop fuel
+                        m.aux1 (omega only (size, h.2)) right (omega only (credit, cost.1)) ]
+              | inr block ↦
+                let w = block m hit.1 in
+                inr (m.h, 0, w.0, w.1, omega only credit, w.3 b s ok hit,
+                    w.4 0 w.1 w.2, w.4) ] ] ]
+
+positive : (b : Bool) (ev : LEvent) (n : ℕ) → (b ≡ true → 0 < n) →
+    next_started b ev ≡ true → 0 < n + tick_cost b ev
+positive true ev n old _ = omega only (old refl)
+positive false (EvInstr _) n _ on = grind only on
+positive false EvTick n _ on = absurd (grind only on)
+positive false EvNmi n _ on = absurd (grind only on)
+positive false EvIrq n _ on = absurd (grind only on)
+
+next : (b : Bool) (ev : LEvent) → b ≡ true → next_started b ev ≡ true
+next b ev on = rw on refl
+
+keep : (prg : List ℕ) (c : Cert) (d : ℕ) (b : Bool) (s : LState) (n : ℕ)
+    (e : LEvent) (u : LState) → LStep prg s e u → Saved prg c d b s n →
+    Saved prg c d (next_started b e) u (n + tick_cost b e)
+keep prg c d b s n e u step prior =
+    (next b e prior.0, omega only (prior.1), λ es z path.
+        let out = prior.2 (e ∷ es) z (run_cons step path) in
+        let cost = frames_after_start_cons b e es in
+        (λ goal. omega only (cost, out.0 goal),
+         λ low. out.1 (omega only (cost, low))))
+
+advance : (prg : List ℕ) (c : Cert) (obs : List Goal) (limit d : ℕ) →
+    CertAccepted prg c c.bound_t → Watched prg c obs limit d →
+    (b : Bool) (s : LState) (n : ℕ) (e : LEvent) (u : LState) → LStep prg s e u →
+    Ram2048Valid u.ram → (next_started b e ≡ true → 0 < n + tick_cost b e) →
+    n + tick_cost b e ≤ limit → limit < c.bound_t →
+    Live prg c obs d b s n → Live prg c obs d (next_started b e) u (n + tick_cost b e)
+advance prg c obs limit d good checked b s n e u step ok paid low stop live =
+    elim live [
+        inl save ↦ inl (keep prg c d b s n e u step save)
+      | inr (h, k, ns, v, credit, hit, sat, all) ↦
+        elim ((sat b s k hit).3 e u step) [
+            inl end ↦ absurd (omega only (credit, low, stop, end))
+          | inr go ↦ elim go [
+                inl (j, w, at, found) ↦
+                inr (h, k + tick_cost b e, ns, w, omega only credit, found, all j w at, all)
+              | inr (i, row, at, dest, cost) ↦
+                let same : row ≡ dest.0 = grind only (at, dest.1) in
+                let hle : h ≤ dest.0.h + (k + tick_cost b e) =
+                    subst (λ m. h ≤ m.h + (k + tick_cost b e)) same cost in
+                settle prg c obs limit d good checked (next_started b e) u (n + tick_cost b e)
+                    ok paid low stop (length c.members) i omega dest (omega only (credit, hle)) ] ] ]
+
+walk : (prg : List ℕ) (c : Cert) (obs : List Goal) (limit d : ℕ) →
+    CertAccepted prg c c.bound_t → Watched prg c obs limit d →
+    {s z : LState} {es : List LEvent} → LRun prg s es z →
+    (b : Bool) (n total : ℕ) → total ≡ n + frames_after_start b es →
+    Ram2048Valid s.ram → (b ≡ true → 0 < n) → total ≤ limit → limit < c.bound_t →
+    Live prg c obs d b s n → goal_holds_spec obs z.ram ≡ true → Saved prg c d true z total
+walk prg c obs limit d good checked {s} run_nil b n total eq ok paid low stop live event =
+    let balance : total ≡ n = omega only eq in
+    elim live [
+        inl save ↦ subst (λ m. Saved prg c d true s m) (sym balance)
+            (subst (λ bit. Saved prg c d bit s n) save.0 save)
+      | inr (h, k, ns, v, credit, hit, sat, all) ↦
+        absurd (omega only (balance, low, stop, credit, (sat b s k hit).2 event)) ]
+walk prg c obs limit d good checked {s} (run_cons {st1 = u} {ev = e} {evs = es} step tail)
+    b n total eq ok paid low stop live event =
+    let invoice = frames_after_start_cons b e es in
+    let valid = lstep_preserves_ram_valid prg s u e step ok in
+    let cost = positive b e n paid in
+    let active = advance prg c obs limit d good checked b s n e u step valid cost
+        (omega only (eq, invoice, low)) stop live in
+    walk prg c obs limit d good checked tail (next_started b e) (n + tick_cost b e)
+        total (omega only (eq, invoice)) valid cost low stop active event
+
+abbrev pub Detect : List ℕ → Cert → List Goal → ℕ → ℕ → LState → Type 0
+Detect prg c obs limit d s = (es : List LEvent) (z : LState) → LRun prg s es z →
+    frames_after_start false es ≤ limit → goal_holds_spec obs z.ram ≡ true →
+    Saved prg c d true z (frames_after_start false es)
+
+pub detect : (prg : List ℕ) (c : Cert) (obs : List Goal) (limit d : ℕ) →
+    CertAccepted prg c c.bound_t → Watched prg c obs limit d → limit < c.bound_t →
+    (s : LState) → Ram2048Valid s.ram → MemberMatches c c.init_member false s →
+    Detect prg c obs limit d s
+detect prg c obs limit d good checked stop s ok hit es z path low =
+    let same : good.3.0 ≡ hit.0 = grind only (good.3.1, hit.1) in
+    let enough = subst (λ m. c.bound_t ≤ m.h) same good.3.2 in
+    let paid : false ≡ true → 0 < 0 = λ eq. absurd (grind only eq) in
+    let init = settle prg c obs limit d good checked false s 0 ok paid omega stop
+        (length c.members) c.init_member omega hit (omega only enough) in
+    walk prg c obs limit d good checked path false 0 (frames_after_start false es)
+        omega ok paid low stop init
+
+pub fixed : (prg : List ℕ) (c : Cert) (obs : List Goal) (limit d : ℕ) →
+    CertAccepted prg c c.bound_t → Watched prg c obs limit d → limit < c.bound_t →
+    c.wait_for_start ≡ true → Detect prg c obs limit d (l_power_on prg)
+fixed prg c obs limit d good checked stop wait =
+    detect prg c obs limit d good checked stop (l_power_on prg) replicate_2048_valid
+        (subst (λ bit. MemberMatches c c.init_member (not bit) (l_power_on prg)) wait good.3.3)
+
+pub wide : (prg : List ℕ) (c : Cert) (obs : List Goal) (limit d : ℕ) →
+    CertAccepted prg c c.bound_t → Watched prg c obs limit d → limit < c.bound_t →
+    c.wait_for_start ≡ true → Wide c → (x y : ℕ) → x < 256 → y < 256 →
+    Detect prg c obs limit d (seed prg x y)
+wide prg c obs limit d good checked stop wait all x y a b =
+    let hit = start prg c all x y a b good.3.3 in
+    detect prg c obs limit d good checked stop (seed prg x y) replicate_2048_valid
+        (subst (λ bit. MemberMatches c c.init_member (not bit) (seed prg x y)) wait hit)
