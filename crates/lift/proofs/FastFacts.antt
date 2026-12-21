@@ -16,9 +16,9 @@ from Rattle.lift.specs.Cert use
     BusInAbs, CostStepInstr, NodeMatches, RegsInList, StateInAbs,
     abs_bit_known, abs_bus_init, abs_bus_read_pure, abs_bus_finish, abs_bus_write, byte_in_abs,
     next_started, pull_regs_spec, regs_in_abs, tick_cost
-from Rattle.lift.specs.Fast use Address, Decoded, Group, One, Ready, Stays, StoreAddress, ZpIndex, advance, destination
+from Rattle.lift.specs.Fast use Address, Decoded, Group, Modified, One, Ready, Stays, StoreAddress, ZpIndex, advance, destination
 from Rattle.lift.specs.Interp use
-    apply_imp_tag, apply_read_tag, bus_acc_finish, bus_acc_init, bus_acc_read,
+    apply_imp_tag, apply_read_tag, apply_rmw_tag, bus_acc_finish, bus_acc_init, bus_acc_read,
     bus_acc_write, decode_result_ok, no_zpy_rmw, op_of_tag, store_byte_tag, unfixed_addr
 from Rattle.lift.specs.Machine use
     EvInstr, EvIrq, EvNmi, EvTick, LEvent, LState, LStep, MemAgrees,
@@ -192,6 +192,61 @@ zp prg u op a d pre out byte addr read b s c p m k lo hi hit _ agree tag ot =
               (record { mode = MZp; op = actual }) (oracle lo hi) in
           let page : a % 256 ≡ a = omega only byte in
           grind_qf only (same, addr s p m hit.0 agree, page, load, plain, bus, moved)
+      | _ ↦ λ hm. absurd (grind_qf only hm)
+    ] tag
+
+-- The read and both writes share one RAM address. Keep the first
+-- write in the relation even when the second overwrites the same byte.
+abbrev modified_bus : ABus → Change → ℕ → ABus
+modified_bus head d a = abs_bus_write (abs_bus_write (abs_bus_read_pure head) a d.value) a d.value2
+
+abbrev modified_step : Bus → Pads → Mem → ℕ → ℕ → Bus
+modified_step head p m a v = bus_acc_write (bus_acc_write (bus_acc_read head a p) a (m a) p) a v p
+
+finish_modify : (prg : List ℕ) (u : Node) (d : Change) (op width a cycles : ℕ)
+    (b : Bool) (s : LState) (c : ℕ) (p : Pads) (m : Mem) (lo hi : ℕ) (ab : ABus) (head : Bus) →
+    Modified u op width a cycles d → a < 8192 → NodeMatches u b s c → MemAgrees prg s p m →
+    BusInAbs ab head p → (advance u d).st ≡ abs_bus_finish (modified_bus ab d a) u.st d.regs →
+    let r = record s.regs { pc = (s.regs.pc + width) % 65536 } in
+    let out = apply_rmw_tag r op (m a) in
+    NodeMatches (advance u d) (next_started b (EvInstr p))
+        (bus_acc_finish (modified_step head p m a out.1) s out.0 p (oracle lo hi)) (c + tick_cost b (EvInstr p))
+finish_modify prg u d op width a cycles b s c p m lo hi ab head update ram hit agree start ending =
+    let r = record s.regs { pc = (s.regs.pc + width) % 65536 } in
+    let out = apply_rmw_tag r op (m a) in
+    let detail = update.8 prg s p m hit.0 agree in
+    let load = abs_bus_read_pure_sound ab head p a start
+        (grind_qf only ram) (grind_qf only ram) (grind_qf only ram) in
+    let old = abs_bus_write_sound (abs_bus_read_pure ab) (bus_acc_read head a p) p a (m a) d.value
+        load detail.0 in
+    let both = abs_bus_write_sound (abs_bus_write (abs_bus_read_pure ab) a d.value)
+        (bus_acc_write (bus_acc_read head a p) a (m a) p) p a out.1 d.value2 old detail.2 in
+    let actual = bus_acc_finish (modified_step head p m a out.1) s out.0 p (oracle lo hi) in
+    let done = abs_bus_finish_sound (modified_bus ab d a) u.st d.regs (modified_step head p m a out.1)
+        s out.0 p (oracle lo hi) hit.0 both detail.1 in
+    (subst (λ st. StateInAbs st actual) (sym ending) done.0, update.3 b c p hit.1)
+
+pub modify_zp : (prg : List ℕ) (u : Node) (op a : ℕ) (d : Change) →
+    Ready u → a < 256 → Code prg u 1 a → Modified u op 2 a 5 d → Group prg u 4 op d
+modify_zp prg u op a d pre byte addr update b s c p m k lo hi hit _ agree tag ot =
+    let actual = k.op in
+    let same : op_of_tag op ≡ actual = ap op_of_tag (sym ot) ∙ op_of_tag_id actual in
+    let io : is_io_4000 d.regs.pc ≡ false = grind_qf only update.1 in
+    let post : (advance u d).st ≡ abs_bus_finish (modified_bus (twice u) d a) u.st d.regs =
+        grind_qf only (io, pre.3, byte, update.0, update.2, update.4, update.5, update.6, update.7) in
+    let moved = finish_modify prg u d op 2 a 5 b s c p m lo hi (twice u) (fetch s p)
+        update (omega only byte) hit agree (fetch_ok u s p pre hit.0) post in
+    elim k.mode as (λ md. mode_tag md actual ≡ 4 →
+        NodeMatches (advance u d) (next_started b (EvInstr p))
+            (finish_instr_state s p m (record { mode = md; op = actual }) lo hi)
+            (c + tick_cost b (EvInstr p))) [
+      | MZp ↦ λ hm.
+          let load : is_store actual ≡ false = grind_qf only hm in
+          let change : is_rmw actual ≡ true = grind_qf only hm in
+          let bus = bus_acc_finish_eq_finish_instr s p m
+              (record { mode = MZp; op = actual }) (oracle lo hi) in
+          let page : a % 256 ≡ a = omega only byte in
+          grind_qf only (same, addr s p m hit.0 agree, page, load, change, bus, moved)
       | _ ↦ λ hm. absurd (grind_qf only hm)
     ] tag
 

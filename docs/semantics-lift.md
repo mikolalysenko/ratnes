@@ -1184,6 +1184,18 @@ including its mask. The proof accounts for both bus accesses. A
 masked index, a base outside RAM or a final address outside RAM
 takes the general path. Both paths check the goal after the write.
 
+### Zero-page read-modify-write instructions on the v1 path
+
+The straight run handles zero-page ASL, LSR, ROL, ROR, INC and DEC.
+`rmw_one` supplies the same abstract register file and memory result
+to both paths. The fast path reads a RAM byte and records its original
+value and the new value as two writes to that same address, in order.
+The proof accounts for five bus cycles, including both writes. The
+certificate checks the goal again at the next instruction boundary.
+The final-state tests cover the two shifts, two rotations, both directions
+of wraparound, partial knowledge of a byte, the cycle bound and a transient
+goal. They cannot distinguish the intermediate RAM write in isolation.
+
 ### RLFT v3 (core)
 
 RLFT v3 (`version = 3`) extends RLFT v2 with rational slopes, two-slot `COMB_ADD`

@@ -342,6 +342,32 @@ class StraightTests(unittest.TestCase):
         for val in (0xA4, 0xA5):
             self.check_step(False, code, dict(a=(val, 255)), source=src, elapsed=6)
 
+    def test_zero_page_rmw(self):
+        # Opcode, old byte, new byte, N/Z/C after the operation. Carry starts set.
+        cases = ((0x06, 0x81, 0x02, 1), (0x46, 1, 0, 3), (0x26, 0x80, 1, 1),
+                 (0x66, 2, 0x81, 128), (0xE6, 255, 0, 3), (0xC6, 0, 255, 129))
+        for op, old, new, nzc in cases:
+            with self.subTest(op=op):
+                src = dict(p=(0x25, 255), ram=[(1, 0, 255), (255, old, 255)])
+                code = bytes((op, 255, 0xEA))
+                flags = (nzc | 4, 0x87)
+                want = dict(p=flags, ram=[(1, 0, 255), (255, new, 255)])
+                self.check_step(True, code, want, source=src, elapsed=7)
+                self.check_step(False, code, want, source=src, elapsed=6)
+                self.check_step(False, code, dict(ram=src["ram"]), source=src, elapsed=7)
+                wrong = dict(p=(flags[0] ^ 1, flags[1]))
+                self.check_step(False, code, wrong, source=src, elapsed=7)
+
+    def test_zero_page_rmw_mask_and_goal(self):
+        # ASL makes bit zero known even with the low nibble unknown.
+        code = bytes.fromhex("06 ff ea")
+        src = dict(ram=[(1, 0, 255), (255, 0x80, 0xF0)])
+        for mask, ok in ((0xE1, True), (0xE3, False)):
+            want = dict(p=(5, 5), ram=[(1, 0, 255), (255, 0, mask)])
+            self.check_step(ok, code, want, source=src, elapsed=7)
+        # INC reaches the goal. DEC would erase it before the stop PC.
+        self.check_step(False, bytes.fromhex("e6 01 c6 01 ea"), {}, elapsed=12)
+
     def test_zero_page_stores(self):
         # STA $ff replaces both bits and mask, STX $00 and STY $02
         # do the same. LDA $08ff must see the new value through a mirror.
