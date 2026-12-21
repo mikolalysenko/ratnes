@@ -21,11 +21,12 @@ use crate::cert::{
 };
 use crate::cert_v2::{CERT_VERSION_V2, verify_certificate_v2_claim};
 use crate::pot::{
-    COMB_ADD, COMB_MAX, COMB_SINGLE, DELTA_BIAS_ZERO, ExecNodeV3, GF_FREEZE, GF_GRID, GF_UP,
-    POT_DOWN, POT_UP, PotRecV3, SLOT_BIN, SLOT_NONE, SlotSpecV3, StepOutV3, UNUSED_ADDR, WS_SYNC,
-    WordTrack, gt_seed, gt_step_instr, gt_step_interrupt, gt_subsumes, node_v3_covers_pot,
-    node_v3_is_dead, pot_eval_v3, pot_step_ok_v3, pot_v3_eq, word_max_u16, wt_seed_freeze,
-    wt_seed_slot, wt_step_instr, wt_step_interrupt, wt_subsumes,
+    B24_SYNC, BinTrack24, COMB_ADD, COMB_MAX, COMB_SINGLE, DELTA_BIAS_24, DELTA_BIAS_ZERO,
+    ExecNodeV3, GF_FREEZE, GF_GRID, GF_UP, POT_DOWN, POT_UP, PotRecV3, SLOT24_MAX, SLOT_BIN,
+    SLOT_NONE, SlotSpecV3, StepOutV3, UNUSED_ADDR, WS_SYNC, WordTrack, bt_seed_slot,
+    bt_step_instr, bt_step_interrupt, bt_subsumes, gt_seed, gt_step_instr, gt_step_interrupt,
+    gt_subsumes, node_v3_covers_pot, node_v3_is_dead, pot_eval_v3, pot_step_ok_v3, pot_v3_eq,
+    word_max_u16, wt_seed_freeze, wt_seed_slot, wt_step_instr, wt_step_interrupt, wt_subsumes,
 };
 use crate::state::power_on;
 
@@ -132,17 +133,23 @@ fn parse_slot_spec_v3(bytes: &[u8], off: usize) -> Result<SlotSpecV3, CertError>
             return Err(CertError::BadBounds);
         }
     } else if kind == SLOT_BIN {
-        if (dir != POT_UP && dir != POT_DOWN) || param != 0 || mul == 0 {
+        if (dir != POT_UP && dir != POT_DOWN) || param != 0 || mul == 0 || a1 >= 2048 || a3 != UNUSED_ADDR {
             return Err(CertError::BadBounds);
         }
-        if a0 != UNUSED_ADDR || a1 >= 2048 || a3 != UNUSED_ADDR {
-            return Err(CertError::BadBounds);
-        }
-        if a2 != UNUSED_ADDR && (a2 >= 2048 || a2 == a1) {
-            return Err(CertError::BadBounds);
-        }
-        if val_min > val_max || val_max > (word_max_u16(a2) as u32) {
-            return Err(CertError::BadBounds);
+        if a0 == UNUSED_ADDR {
+            if a2 != UNUSED_ADDR && (a2 >= 2048 || a2 == a1) {
+                return Err(CertError::BadBounds);
+            }
+            if val_min > val_max || val_max > (word_max_u16(a2) as u32) {
+                return Err(CertError::BadBounds);
+            }
+        } else {
+            if a0 >= 2048 || a2 >= 2048 || a0 == a1 || a0 == a2 || a2 == a1 || mul > 255 {
+                return Err(CertError::BadBounds);
+            }
+            if val_min > val_max || val_max > SLOT24_MAX {
+                return Err(CertError::BadBounds);
+            }
         }
     } else {
         return Err(CertError::BadKind);
@@ -514,12 +521,15 @@ fn check_member_split_v3(
     check_member_split_raw(cert, ram_bytes, ram_off, ram_count, true, i)
 }
 
-fn pullback_range_v3(a: u32, b: u32, db: u32, tp_min: u32, tp_max: u32) -> (bool, u32, u32)
-    requires ok { (a ≤ b) × (b ≤ 65535) × (db ≤ 131072) × (tp_min ≤ tp_max) × (tp_max ≤ 65535) }
+fn pullback_range_v3(a: u32, b: u32, db: u32, bz: u32, tp_min: u32, tp_max: u32) -> (bool, u32, u32)
+    requires ok {
+        (a ≤ b) × (b ≤ 16777215) × (bz ≤ 16777216) × (db ≤ 2 * bz)
+        × (tp_min ≤ tp_max) × (tp_max ≤ 16777215)
+    }
     ensures sem { result.0 ≡ true → (a ≤ result.1) × (result.1 ≤ result.2) × (result.2 ≤ b) }
 {
-    let min_need = tp_min + DELTA_BIAS_ZERO;
-    let max_cap = tp_max + DELTA_BIAS_ZERO;
+    let min_need = tp_min + bz;
+    let max_cap = tp_max + bz;
     if max_cap < db {
         return (false, 0, 0);
     }
@@ -533,38 +543,57 @@ fn pullback_range_v3(a: u32, b: u32, db: u32, tp_min: u32, tp_max: u32) -> (bool
 fn target_axis_pullback_v3(
     tp: PotRecV3,
     wt: WordTrack,
+    bt: BinTrack24,
+    is_24: bool,
     a: u32,
     b: u32,
     is_freeze: bool,
 ) -> (bool, u32, u32)
     requires ok {
-        specs.PotValidV3 tp × specs.WtValid wt
-        × (a ≤ b) × (b ≤ 65535) × (wt.delta_bias ≤ 131072)
+        specs.PotValidV3 tp × specs.WtValid wt × specs.Bt24Valid bt
+        × (a ≤ b) × (b ≤ 16777215)
+        × (is_24 ≡ false → wt.delta_bias ≤ 131072)
+        × (is_24 ≡ true → bt.delta_bias ≤ 33554432)
     }
     ensures sem { result.0 ≡ true → (a ≤ result.1) × (result.1 ≤ result.2) × (result.2 ≤ b) }
 {
     let mut lo = a;
     let mut hi = b;
     if is_freeze {
-        if (tp.grid_flags & GF_FREEZE) != 0 && tp.f_addr == wt.w_lo {
-            let (ok, l2, h2) = pullback_range_v3(lo, hi, wt.delta_bias, tp.f_min as u32, tp.f_max as u32);
+        if !is_24 && (tp.grid_flags & GF_FREEZE) != 0 && tp.f_addr == wt.w_lo {
+            let (ok, l2, h2) = pullback_range_v3(lo, hi, wt.delta_bias, DELTA_BIAS_ZERO, tp.f_min as u32, tp.f_max as u32);
             if !ok { return (false, 0, 0); }
             lo = l2;
             hi = h2;
         }
         return (true, lo, hi);
     }
-    if tp.slot0.kind == SLOT_BIN && tp.slot0.a1 == wt.w_lo && tp.slot0.a2 == wt.w_hi {
-        let (ok, l2, h2) = pullback_range_v3(lo, hi, wt.delta_bias, tp.slot0.val_min, tp.slot0.val_max);
-        if !ok { return (false, 0, 0); }
-        lo = l2;
-        hi = h2;
-    }
-    if tp.slot1.kind == SLOT_BIN && tp.slot1.a1 == wt.w_lo && tp.slot1.a2 == wt.w_hi {
-        let (ok, l2, h2) = pullback_range_v3(lo, hi, wt.delta_bias, tp.slot1.val_min, tp.slot1.val_max);
-        if !ok { return (false, 0, 0); }
-        lo = l2;
-        hi = h2;
+    if is_24 {
+        if tp.slot0.kind == SLOT_BIN && tp.slot0.a0 == bt.a0 && tp.slot0.a1 == bt.a1 && tp.slot0.a2 == bt.a2 {
+            let (ok, l2, h2) = pullback_range_v3(lo, hi, bt.delta_bias, DELTA_BIAS_24, tp.slot0.val_min, tp.slot0.val_max);
+            if !ok { return (false, 0, 0); }
+            lo = l2;
+            hi = h2;
+        }
+        if tp.slot1.kind == SLOT_BIN && tp.slot1.a0 == bt.a0 && tp.slot1.a1 == bt.a1 && tp.slot1.a2 == bt.a2 {
+            let (ok, l2, h2) = pullback_range_v3(lo, hi, bt.delta_bias, DELTA_BIAS_24, tp.slot1.val_min, tp.slot1.val_max);
+            if !ok { return (false, 0, 0); }
+            lo = l2;
+            hi = h2;
+        }
+    } else {
+        if tp.slot0.kind == SLOT_BIN && tp.slot0.a0 == UNUSED_ADDR && tp.slot0.a1 == wt.w_lo && tp.slot0.a2 == wt.w_hi {
+            let (ok, l2, h2) = pullback_range_v3(lo, hi, wt.delta_bias, DELTA_BIAS_ZERO, tp.slot0.val_min, tp.slot0.val_max);
+            if !ok { return (false, 0, 0); }
+            lo = l2;
+            hi = h2;
+        }
+        if tp.slot1.kind == SLOT_BIN && tp.slot1.a0 == UNUSED_ADDR && tp.slot1.a1 == wt.w_lo && tp.slot1.a2 == wt.w_hi {
+            let (ok, l2, h2) = pullback_range_v3(lo, hi, wt.delta_bias, DELTA_BIAS_ZERO, tp.slot1.val_min, tp.slot1.val_max);
+            if !ok { return (false, 0, 0); }
+            lo = l2;
+            hi = h2;
+        }
     }
     (true, lo, hi)
 }
@@ -580,6 +609,8 @@ fn next_slab_end_v3(
     node: &ExecNodeV3,
     need_started: bool,
     wt: WordTrack,
+    bt: BinTrack24,
+    is_24: bool,
     cur: u32,
     end: u32,
     is_freeze: bool,
@@ -589,9 +620,11 @@ fn next_slab_end_v3(
     requires valid {
         specs.CertStructOk (specs.with_ram cert.now ram_bytes.now ram_off ram_count true)
         × specs.PotsStructOkV3 cert.now pots.now
-        × specs.WtValid wt
+        × specs.WtValid wt × specs.Bt24Valid bt
         × (start + len ≤ length cert.now.targets)
-        × (cur ≤ end) × (end ≤ 65535) × (wt.delta_bias ≤ 131072)
+        × (cur ≤ end) × (end ≤ 16777215)
+        × (is_24 ≡ false → wt.delta_bias ≤ 131072)
+        × (is_24 ≡ true → bt.delta_bias ≤ 33554432)
     }
     ensures sem { (cur ≤ result) × (result ≤ end) }
 {
@@ -607,7 +640,7 @@ fn next_slab_end_v3(
         if tb_contains(tm.started, need_started)
             && member_subsumes_state_raw(cert, ram_bytes, ram_off, ram_count, true, tidx, &node.exec.st)
         {
-            let (ok, lo_t, hi_t) = target_axis_pullback_v3(tp, wt, cur, end, is_freeze);
+            let (ok, lo_t, hi_t) = target_axis_pullback_v3(tp, wt, bt, is_24, cur, end, is_freeze);
             if ok {
                 if lo_t > cur && lo_t - 1 < hi {
                     hi = lo_t - 1;
@@ -635,10 +668,10 @@ fn check_cell_v3(
     node: &ExecNodeV3,
     need_started: bool,
     cost_v: u32,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
     af: u16,
     bf: u16,
 ) -> bool
@@ -697,10 +730,10 @@ fn sweep_axis_f_v3(
     node: &ExecNodeV3,
     need_started: bool,
     cost_v: u32,
-    a0: u16,
-    b0: u16,
-    a1: u16,
-    b1: u16,
+    a0: u32,
+    b0: u32,
+    a1: u32,
+    b1: u32,
 ) -> bool
     requires raw_ok { ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid {
@@ -746,7 +779,7 @@ fn sweep_axis_f_v3(
     while cur <= end && iter < max_iter {
         let hi = next_slab_end_v3(
             cert, pots, ram_bytes, ram_off, ram_count, start, len, node,
-            need_started, node.wt_f, cur, end, true, p_src.f_base as u32,
+            need_started, node.wt_f, node.bt0, false, cur, end, true, p_src.f_base as u32,
         );
         if !check_cell_v3(
             cert, pots, ram_bytes, ram_off, ram_count, start, len, h_src, p_src,
@@ -758,6 +791,38 @@ fn sweep_axis_f_v3(
         iter += 1;
     }
     cur > end
+}
+
+fn slot_axis_sync_bounds(s: SlotSpecV3, wt: WordTrack, bt: BinTrack24) -> (bool, bool, u32, u32)
+    requires ok { specs.SlotValidV3 s × specs.WtValid wt × specs.Bt24Valid bt }
+    ensures sem {
+        (result.1 ≡ false → (result.2 ≤ 65535) × (result.3 ≤ 65535))
+        × (result.1 ≡ true → (result.2 ≤ 16777215) × (result.3 ≤ 16777215))
+        × (result.0 ≡ true → (result.2 ≤ result.3) × (s.kind ≡ 1)
+           × (result.1 ≡ false → wt.active ≡ true)
+           × (result.1 ≡ true → bt.active ≡ true))
+        × ((w : ℕ) (st : specs.LState)
+           → specs.WtBoundToSlot s wt
+           → specs.Bt24BoundToSlot s bt
+           → specs.WordTrackMatches wt w st
+           → specs.BinTrack24Matches bt w st
+           → (s.kind ≡ 1 → (result.2 ≤ w) × (w ≤ result.3)))
+    }
+{
+    if s.kind != SLOT_BIN {
+        return (false, false, 0, 0);
+    }
+    if s.a0 == UNUSED_ADDR {
+        let lo = if wt.active { wt.w0_min as u32 } else { 0 };
+        let hi = if wt.active { wt.w0_max as u32 } else { 0 };
+        let sy = wt.active && wt.w_state == WS_SYNC && lo <= hi;
+        (sy, false, lo, hi)
+    } else {
+        let lo = if bt.active { bt.w0_min } else { 0 };
+        let hi = if bt.active { bt.w0_max } else { 0 };
+        let sy = bt.active && bt.w_state == B24_SYNC && lo <= hi;
+        (sy, true, lo, hi)
+    }
 }
 
 fn sweep_axis_1_v3(
@@ -773,8 +838,8 @@ fn sweep_axis_1_v3(
     node: &ExecNodeV3,
     need_started: bool,
     cost_v: u32,
-    a0: u16,
-    b0: u16,
+    a0: u32,
+    b0: u32,
 ) -> bool
     requires raw_ok { ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid {
@@ -800,30 +865,25 @@ fn sweep_axis_1_v3(
              ≤ specs.member_pot_v3_spec tm tp st.ram + cost)
     }
 {
-    if p_src.slot1.kind != SLOT_BIN
-        || !node.wt1.active
-        || node.wt1.w_state != WS_SYNC
-        || node.wt1.w0_min > node.wt1.w0_max
-    {
-        let a1 = if node.wt1.active { node.wt1.w0_min } else { 0 };
-        let b1 = if node.wt1.active { node.wt1.w0_max } else { 0 };
+    let (sy1, is24_1, lo1, hi1) = slot_axis_sync_bounds(p_src.slot1, node.wt1, node.bt1);
+    if !sy1 {
         return sweep_axis_f_v3(
             cert, pots, ram_bytes, ram_off, ram_count, start, len, h_src, p_src,
-            node, need_started, cost_v, a0, b0, a1, b1,
+            node, need_started, cost_v, a0, b0, lo1, hi1,
         );
     }
-    let mut cur: u32 = node.wt1.w0_min as u32;
-    let end: u32 = node.wt1.w0_max as u32;
+    let mut cur: u32 = lo1;
+    let end: u32 = hi1;
     let max_iter: usize = 2 * (len as usize) + 1;
     let mut iter: usize = 0;
     while cur <= end && iter < max_iter {
         let hi = next_slab_end_v3(
             cert, pots, ram_bytes, ram_off, ram_count, start, len, node,
-            need_started, node.wt1, cur, end, false, 0,
+            need_started, node.wt1, node.bt1, is24_1, cur, end, false, 0,
         );
         if !sweep_axis_f_v3(
             cert, pots, ram_bytes, ram_off, ram_count, start, len, h_src, p_src,
-            node, need_started, cost_v, a0, b0, cur as u16, hi as u16,
+            node, need_started, cost_v, a0, b0, cur, hi,
         ) {
             return false;
         }
@@ -873,30 +933,25 @@ fn check_target_slice_v3_cost(
     if node_v3_is_dead(node) {
         return true;
     }
-    if p_src.slot0.kind != SLOT_BIN
-        || !node.wt0.active
-        || node.wt0.w_state != WS_SYNC
-        || node.wt0.w0_min > node.wt0.w0_max
-    {
-        let a0 = if node.wt0.active { node.wt0.w0_min } else { 0 };
-        let b0 = if node.wt0.active { node.wt0.w0_max } else { 0 };
+    let (sy0, is24_0, lo0, hi0) = slot_axis_sync_bounds(p_src.slot0, node.wt0, node.bt0);
+    if !sy0 {
         return sweep_axis_1_v3(
             cert, pots, ram_bytes, ram_off, ram_count, start, len, h_src, p_src,
-            node, need_started, cost_v, a0, b0,
+            node, need_started, cost_v, lo0, hi0,
         );
     }
-    let mut cur: u32 = node.wt0.w0_min as u32;
-    let end: u32 = node.wt0.w0_max as u32;
+    let mut cur: u32 = lo0;
+    let end: u32 = hi0;
     let max_iter: usize = 2 * (len as usize) + 1;
     let mut iter: usize = 0;
     while cur <= end && iter < max_iter {
         let hi = next_slab_end_v3(
             cert, pots, ram_bytes, ram_off, ram_count, start, len, node,
-            need_started, node.wt0, cur, end, false, 0,
+            need_started, node.wt0, node.bt0, is24_0, cur, end, false, 0,
         );
         if !sweep_axis_1_v3(
             cert, pots, ram_bytes, ram_off, ram_count, start, len, h_src, p_src,
-            node, need_started, cost_v, cur as u16, hi as u16,
+            node, need_started, cost_v, cur, hi,
         ) {
             return false;
         }
@@ -952,6 +1007,10 @@ fn node_v3_subsumes(sup: &ExecNodeV3, sub: &ExecNodeV3) -> bool
         × (sup.now.wt0.active ≡ true → (sup.now.wt0.w_lo ≡ sub.now.wt0.w_lo) × (sup.now.wt0.w_hi ≡ sub.now.wt0.w_hi))
         × (sup.now.wt1.active ≡ sub.now.wt1.active)
         × (sup.now.wt1.active ≡ true → (sup.now.wt1.w_lo ≡ sub.now.wt1.w_lo) × (sup.now.wt1.w_hi ≡ sub.now.wt1.w_hi))
+        × (sup.now.bt0.active ≡ sub.now.bt0.active)
+        × (sup.now.bt0.active ≡ true → (sup.now.bt0.a0 ≡ sub.now.bt0.a0) × (sup.now.bt0.a1 ≡ sub.now.bt0.a1) × (sup.now.bt0.a2 ≡ sub.now.bt0.a2))
+        × (sup.now.bt1.active ≡ sub.now.bt1.active)
+        × (sup.now.bt1.active ≡ true → (sup.now.bt1.a0 ≡ sub.now.bt1.a0) × (sup.now.bt1.a1 ≡ sub.now.bt1.a1) × (sup.now.bt1.a2 ≡ sub.now.bt1.a2))
         × (sup.now.wt_f.active ≡ sub.now.wt_f.active)
         × (sup.now.wt_f.active ≡ true → (sup.now.wt_f.w_lo ≡ sub.now.wt_f.w_lo) × (sup.now.wt_f.w_hi ≡ sub.now.wt_f.w_hi))
         × (sup.now.gt.active ≡ sub.now.gt.active)
@@ -966,6 +1025,8 @@ fn node_v3_subsumes(sup: &ExecNodeV3, sub: &ExecNodeV3) -> bool
     sup.exec.subsumes(&sub.exec)
         && wt_subsumes(&sup.wt0, &sub.wt0)
         && wt_subsumes(&sup.wt1, &sub.wt1)
+        && bt_subsumes(&sup.bt0, &sub.bt0)
+        && bt_subsumes(&sup.bt1, &sub.bt1)
         && wt_subsumes(&sup.wt_f, &sub.wt_f)
         && gt_subsumes(&sup.gt, &sub.gt)
 }
@@ -977,6 +1038,10 @@ fn find_subsuming_v3(nodes: &[ExecNodeV3], target: &ExecNodeV3) -> bool
           × (w.wt0.active ≡ true → (w.wt0.w_lo ≡ target.now.wt0.w_lo) × (w.wt0.w_hi ≡ target.now.wt0.w_hi))
           × (w.wt1.active ≡ target.now.wt1.active)
           × (w.wt1.active ≡ true → (w.wt1.w_lo ≡ target.now.wt1.w_lo) × (w.wt1.w_hi ≡ target.now.wt1.w_hi))
+          × (w.bt0.active ≡ target.now.bt0.active)
+          × (w.bt0.active ≡ true → (w.bt0.a0 ≡ target.now.bt0.a0) × (w.bt0.a1 ≡ target.now.bt0.a1) × (w.bt0.a2 ≡ target.now.bt0.a2))
+          × (w.bt1.active ≡ target.now.bt1.active)
+          × (w.bt1.active ≡ true → (w.bt1.a0 ≡ target.now.bt1.a0) × (w.bt1.a1 ≡ target.now.bt1.a1) × (w.bt1.a2 ≡ target.now.bt1.a2))
           × (w.wt_f.active ≡ target.now.wt_f.active)
           × (w.wt_f.active ≡ true → (w.wt_f.w_lo ≡ target.now.wt_f.w_lo) × (w.wt_f.w_hi ≡ target.now.wt_f.w_hi))
           × (w.gt.active ≡ target.now.gt.active)
@@ -1006,6 +1071,8 @@ fn count_loop_partners_v3(nodes: &[ExecNodeV3], target: &ExecNodeV3) -> usize {
         if target.exec.same_loop_core(&nodes[j].exec)
             && wt_subsumes(&nodes[j].wt0, &target.wt0)
             && wt_subsumes(&nodes[j].wt1, &target.wt1)
+            && bt_subsumes(&nodes[j].bt0, &target.bt0)
+            && bt_subsumes(&nodes[j].bt1, &target.bt1)
             && wt_subsumes(&nodes[j].wt_f, &target.wt_f)
             && gt_subsumes(&nodes[j].gt, &target.gt)
         {
@@ -1046,9 +1113,11 @@ fn step_all_v3(
         let so = raw_outs[k];
         let wt0 = wt_step_instr(prg, &cur.exec.st, cur.wt0, &so.node.st);
         let wt1 = wt_step_instr(prg, &cur.exec.st, cur.wt1, &so.node.st);
+        let bt0 = bt_step_instr(prg, &cur.exec.st, cur.bt0, &so.node.st);
+        let bt1 = bt_step_instr(prg, &cur.exec.st, cur.bt1, &so.node.st);
         let wt_f = wt_step_instr(prg, &cur.exec.st, cur.wt_f, &so.node.st);
         let gt = gt_step_instr(prg, &cur.exec.st, cur.gt, &so.node.st);
-        let next_n = ExecNodeV3 { exec: so.node, wt0, wt1, wt_f, gt };
+        let next_n = ExecNodeV3 { exec: so.node, wt0, wt1, bt0, bt1, wt_f, gt };
         if !node_v3_is_dead(&next_n) {
             out.push(StepOutV3 { node: next_n, is_nmi: so.is_nmi, is_rti: so.is_rti });
         }
@@ -1057,7 +1126,15 @@ fn step_all_v3(
     if cur.exec.st.min_until_tick == 0 && !tick_self_subsumed(&cur.exec) {
         let so = abs_step_tick(&cur.exec);
         out.push(StepOutV3 {
-            node: ExecNodeV3 { exec: so.node, wt0: cur.wt0, wt1: cur.wt1, wt_f: cur.wt_f, gt: cur.gt },
+            node: ExecNodeV3 {
+                exec: so.node,
+                wt0: cur.wt0,
+                wt1: cur.wt1,
+                bt0: cur.bt0,
+                bt1: cur.bt1,
+                wt_f: cur.wt_f,
+                gt: cur.gt,
+            },
             is_nmi: false,
             is_rti: false,
         });
@@ -1069,6 +1146,8 @@ fn step_all_v3(
                 exec: so.node,
                 wt0: wt_step_interrupt(cur.wt0),
                 wt1: wt_step_interrupt(cur.wt1),
+                bt0: bt_step_interrupt(cur.bt0),
+                bt1: bt_step_interrupt(cur.bt1),
                 wt_f: wt_step_interrupt(cur.wt_f),
                 gt: gt_step_interrupt(cur.gt),
             },
@@ -1083,6 +1162,8 @@ fn step_all_v3(
                 exec: so.node,
                 wt0: wt_step_interrupt(cur.wt0),
                 wt1: wt_step_interrupt(cur.wt1),
+                bt0: bt_step_interrupt(cur.bt0),
+                bt1: bt_step_interrupt(cur.bt1),
                 wt_f: wt_step_interrupt(cur.wt_f),
                 gt: gt_step_interrupt(cur.gt),
             },
@@ -1161,6 +1242,8 @@ fn check_succ_v3(
                 exec: so.node.exec.widen_tick(),
                 wt0: so.node.wt0,
                 wt1: so.node.wt1,
+                bt0: so.node.bt0,
+                bt1: so.node.bt1,
                 wt_f: so.node.wt_f,
                 gt: so.node.gt,
             };
@@ -1260,6 +1343,8 @@ fn check_member_stepped_v3(
         },
         wt0: wt_seed_slot(p_src.slot0),
         wt1: wt_seed_slot(p_src.slot1),
+        bt0: bt_seed_slot(p_src.slot0),
+        bt1: bt_seed_slot(p_src.slot1),
         wt_f: wt_seed_freeze(p_src),
         gt: gt_seed(p_src, &seed_st),
     };

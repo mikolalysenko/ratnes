@@ -1234,32 +1234,30 @@ bound apply to the successor.
 ### RLFT v3 (core)
 
 RLFT v3 (`version = 3`) extends RLFT v2 with rational slopes, two-slot `COMB_ADD`
-and `COMB_MAX` potentials, and periodic grid rounding with half-unit freeze
-awareness (`GridTrack` + `R1Freeze`). It leaves room in the header and record
-layout for future companion tables and slot kinds (`SLOT_SLOW`, `SLOT_BCD`,
-`GF_CAP`, `RangeRec`, `DiffRec`, `SlotRec`), which the core v3 parser cleanly
-rejects.
+and `COMB_MAX` potentials, 24-bit unsigned binary slots (`SLOT_BIN`), and
+periodic grid rounding with half-unit freeze awareness (`GridTrack` + `R1Freeze`).
+It leaves room in the header and record layout for future companion tables and
+slot kinds (`SLOT_SLOW`, `SLOT_BCD`, `GF_CAP`, `RangeRec`, `DiffRec`, `SlotRec`),
+which the core v3 parser cleanly rejects.
 
-#### Current scope (staged landing)
+#### Current scope
 
-- **Proved and active in `crates/lift` (`verify_certificate_v3_claim`):**
-  80-byte `PotRecV3` layout and parser; 8-bit and 16-bit `SLOT_BIN` (`a0 == 0xFFFF`,
-  `a3 == 0xFFFF`); rational slopes (`mul / div`, Rules E1 and E2c Lemmas L1–L4);
+- **Proved and active in `crates/lift` (`verify_certificate_v3_claim`) and wired
+  into `liftcheck` (plain checking and `bracket`) and `crates/lift/src/witness.rt`:**
+  80-byte `PotRecV3` layout and parser; 8-bit, 16-bit (`a0 == 0xFFFF`, `a3 == 0xFFFF`),
+  and 24-bit (`a0, a1, a2 < 2048` pairwise distinct, `a3 == 0xFFFF`) `SLOT_BIN`;
+  rational slopes (`mul / div`, Rules E1 and E2c Lemmas L1–L4);
   two-slot `COMB_ADD` (Rule E2a direct and swapped, Rule E2c) and `COMB_MAX`
   (Rule E2b max-branch splitting, Rule E2c); periodic grid rounding (`GF_GRID`,
   `GF_UP`, `v3fix`-hardened `GridTrack`, Rule G1); and freeze-aware grid rounding
   (`GF_FREEZE`, `f_base`, `f_shift`, merged floor via `R1Freeze` half-units,
   explicit worst-case rejection of mixed endpoints). Versions 1 and 2 delegate
-  to `verify_certificate_v2_claim` with unchanged semantics.
-- **Not yet wired / still to come:**
-  - Default CLI (`liftcheck <rom> <cert>`) and `crates/lift/src/witness.rt` still
-    call `verify_certificate_v2_claim` (only the synthetic test entry
-    `liftcheck check-v3 <rom> <cert>` invokes `verify_certificate_v3_claim` in
-    this stage; the one-line call-site switch follows once 24-bit slots land).
-  - 24-bit `SLOT_BIN` (`a0 < 2048` sub-byte) is rejected by the parser in this
-    stage and lands next.
-  - Non-zero auxiliary header counts, `SLOT_SLOW`, `SLOT_BCD`, and `grid_cap != 0`
-    are rejected.
+  to `verify_certificate_v2_claim` with unchanged semantics. `liftcheck check-v3`
+  remains available for direct v3 checks.
+- **Not yet covered:**
+  - Non-zero auxiliary header counts (`range_count`, `diff_count`, `slot_count`,
+    `reserved`), `SLOT_SLOW`, `SLOT_BCD`, and `grid_cap != 0` are rejected.
+  - Packed `--blocks` mode (`verify_packed_claim`) remains v1/v2 only.
 
 #### Byte layout
 
@@ -1286,14 +1284,14 @@ Each `SlotSpecV3` is 24 bytes little-endian (`<BBBBHHHHHII`):
 | 1 | 1 | `u8` | `dir` | `0 = POT_CONST` (iff `SLOT_NONE`), `1 = POT_UP`, `2 = POT_DOWN`. |
 | 2 | 1 | `u8` | `param` | Must be `0` for `SLOT_NONE`/`SLOT_BIN`. |
 | 3 | 1 | `u8` | `slot_flags` | Reserved `0`. |
-| 4 | 2 | `u16` | `mul` | Numerator multiplier (`0` iff `SLOT_NONE`; `1..=65535` for 8/16-bit `SLOT_BIN`). |
-| 6 | 2 | `u16` | `a0` | `0xFFFF` for 8/16-bit `SLOT_BIN` (reserved for sub-byte `< 2048` in 24-bit `SLOT_BIN`); `0` for `SLOT_NONE`. |
+| 4 | 2 | `u16` | `mul` | Numerator multiplier (`0` iff `SLOT_NONE`; `1..=65535` for 8/16-bit `SLOT_BIN`; `1..=255` for 24-bit `SLOT_BIN`, ensuring `slot_max * mul < 2^32`). |
+| 6 | 2 | `u16` | `a0` | `SLOT_BIN`: sub-byte RAM offset `< 2048` (24-bit) or `0xFFFF` (8/16-bit); `0` for `SLOT_NONE`. |
 | 8 | 2 | `u16` | `a1` | `SLOT_BIN`: low-byte RAM offset `< 2048`; `0` for `SLOT_NONE`. |
-| 10 | 2 | `u16` | `a2` | `SLOT_BIN`: high-byte RAM offset `< 2048` (distinct from `a1`) or `0xFFFF` (8-bit); `0` for `SLOT_NONE`. |
+| 10 | 2 | `u16` | `a2` | `SLOT_BIN`: high-byte RAM offset `< 2048` (16/24-bit, distinct from `a0`/`a1`) or `0xFFFF` (8-bit, only when `a0 == 0xFFFF`); `0` for `SLOT_NONE`. |
 | 12 | 2 | `u16` | `a3` | `0xFFFF` for `SLOT_BIN`; `0` for `SLOT_NONE`. |
 | 14 | 2 | `u16` | `pad` | Must be `0`. |
 | 16 | 4 | `u32` | `val_min` | Inclusive entry lower bound on `eval_slot(slot, ram)` (`0` for `SLOT_NONE`). |
-| 20 | 4 | `u32` | `val_max` | Inclusive entry upper bound (`val_min ≤ val_max ≤ word_max(a2)`; `0` for `SLOT_NONE`). |
+| 20 | 4 | `u32` | `val_max` | Inclusive entry upper bound (`val_min ≤ val_max ≤ slot_max`, where `slot_max` is `255`, `65535`, or `16777215`; `0` for `SLOT_NONE`). |
 
 Each `PotRecV3` is 80 bytes little-endian:
 
@@ -1322,8 +1320,10 @@ Each `PotRecV3` is 80 bytes little-endian:
 
 #### Potential value
 
-For an active 8/16-bit `SLOT_BIN`, `eval_slot(s, ram)` is `ram[a1]` (8-bit,
-`a2 == 0xFFFF`) or `ram[a1] + 256 * ram[a2]` (16-bit). Let `term(dir, m, d, L, w)`
+For an active `SLOT_BIN`, `eval_slot(s, ram)` is `ram[a1]` (8-bit,
+`a0 == 0xFFFF` and `a2 == 0xFFFF`), `ram[a1] + 256 * ram[a2]` (16-bit,
+`a0 == 0xFFFF` and `a2 < 2048`), or `ram[a0] + 256 * ram[a1] + 65536 * ram[a2]`
+(24-bit, `a0, a1, a2 < 2048` pairwise distinct). Let `term(dir, m, d, L, w)`
 be `floor((L ∸ w*m) / d)` for `POT_UP`, `floor((w*m ∸ L) / d)` for `POT_DOWN`,
 and `0` for `POT_CONST` (`∸` is saturating subtraction in `ℕ`). The inner
 potential `inner(p, w0, w1)` is:
@@ -1359,16 +1359,20 @@ when `GF_FREEZE`. `KIND_ZERO` and `all_states_member` must have `COMB_SINGLE`,
 
 #### Symbolic overlays and per-step obligations
 
-`ExecNodeV3` carries four orthogonal overlays beside `AbsState`: two word
-trackers (`wt0`, `wt1`), an 8-bit freeze tracker `wt_f`, and the `v3fix`-hardened
-periodic counter tracker `GridTrack` (supporting countdown Idiom A `DEC` with
-`P ≤ 128`, countdown Idiom B `LDA; BNE; SEC; SBC #1; STA` with `GS_SYNC_NOWRAP`
-and carry/tag guards, count-up Idioms C1/C2 `INC`/`ADC #1`/`CMP #P`/`BCC`/`STA #0`
-with `a_tag` guards, sync `CMP #k`, `gt_pinned_g0`, and strict tag invalidation).
+`ExecNodeV3` carries orthogonal overlays beside `AbsState`: two 8/16-bit word
+trackers (`wt0`, `wt1`), two 24-bit binary word trackers (`bt0`, `bt1`,
+`BinTrack24`, tracking 3-byte `CLC; ADC`/`SEC; SBC` carry/borrow chains,
+`BCC; INC` carries, `INC`/`DEC` RMW updates, and `CMP` narrowing), an 8-bit
+freeze tracker `wt_f`, and the `v3fix`-hardened periodic counter tracker
+`GridTrack` (supporting countdown Idiom A `DEC` with `P ≤ 128`, countdown Idiom B
+`LDA; BNE; SEC; SBC #1; STA` with `GS_SYNC_NOWRAP` and carry/tag guards, count-up
+Idioms C1/C2 `INC`/`ADC #1`/`CMP #P`/`BCC`/`STA #0` with `a_tag` guards, sync
+`CMP #k`, `gt_pinned_g0`, and strict tag invalidation).
 
 At a member's stopping boundary, `check_target_slice_v3_cost` performs a sort-free
-3-axis elementary slab sweep over `(wt0, wt1, wt_f)` (splitting on shifted target
-pullbacks and on `f_base` for frozen axes) and discharges each elementary cell via:
+3-axis elementary slab sweep over `(wt0/bt0, wt1/bt1, wt_f)` (splitting on shifted
+target pullbacks and on `f_base` for frozen axes) and discharges each elementary
+cell via:
 
 - **Inner obligations:** Rule E1 (single-slot matched rational slope), Rule E2a
   (`COMB_ADD → COMB_ADD` direct or swapped), Rule E2b (`COMB_MAX` source split
@@ -1393,4 +1397,6 @@ pullbacks and on `f_base` for frozen axes) and discharges each elementary cell v
 `verify_certificate_v3_claim` in [`crates/lift/src/cert_v3.rt`](../crates/lift/src/cert_v3.rt)
 carries the exact `r3` contract of `verify_certificate_v2_claim` (`GameBoundSafe`
 and conditional `DmcSilentBound` tied to `cert_bytes_*`), delegating versions 1
-and 2 to `verify_certificate_v2_claim`.
+and 2 to `verify_certificate_v2_claim`. Both `crates/lift/src/witness.rt` and
+`tools/liftcheck/src/main.rt` (plain checking and `bracket`) dispatch through
+`verify_certificate_v3_claim`.
