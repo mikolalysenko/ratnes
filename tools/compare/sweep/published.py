@@ -38,7 +38,7 @@ import compare_multi  # noqa: E402
 import mesen_trace  # noqa: E402
 
 LIBRETRO_TRACE = os.path.join(COMPARE_DIR, "libretro", "trace.py")
-SUPPORTED_MAPPERS = {0, 1, 2, 3, 4, 7}
+SUPPORTED_MAPPERS = {0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71}
 MAX_FRAMES = 60000
 CAL_FRAMES = 2500
 DEFAULT_OFFSETS = {"mesen": 0, "nestopia": 0, "fceumm": 1}
@@ -219,7 +219,8 @@ def _load_manifest_titles(group: str) -> Dict[str, dict]:
     titles: Dict[str, dict] = {}
     path = man_map.get(group)
     if path and os.path.exists(path):
-        data = json.load(open(path, "r", encoding="utf-8"))
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
         rows = data.get("runs", []) if isinstance(data, dict) else data
         for row in rows:
             pid = str(row.get("id", ""))
@@ -235,7 +236,8 @@ def _load_manifest_titles(group: str) -> Dict[str, dict]:
 
 
 def build_group_plan(group: str, corpus_dir: str, zips_dir: str) -> List[dict]:
-    matches = json.load(open(os.path.join(corpus_dir, "matches.json"), "r", encoding="utf-8"))
+    with open(os.path.join(corpus_dir, "matches.json"), "r", encoding="utf-8") as f:
+        matches = json.load(f)
     pad_dir = os.path.join(corpus_dir, "pads", group)
     titles = _load_manifest_titles(group)
     mkey = {"smb": "smb_runs", "extreme": "extreme_runs", "hard_cases": "hard_cases"}[group]
@@ -248,8 +250,12 @@ def build_group_plan(group: str, corpus_dir: str, zips_dir: str) -> List[dict]:
         pad_path = os.path.join(pad_dir, pf)
         hdrs, raw_frames = _read_pad_meta(pad_path)
         tinfo = titles.get(pid, {})
+        cand_keys = [f"{mkey}:{pid}", f"hard_cases:{pid}", f"nes_runs:{pid}"]
+        game_name = tinfo.get("game")
+        if game_name:
+            cand_keys.append(f"hard_cases:{game_name}")
         match = None
-        for ck in (f"{mkey}:{pid}", f"hard_cases:{pid}", f"nes_runs:{pid}"):
+        for ck in cand_keys:
             if ck in matches:
                 match = matches[ck]
                 break

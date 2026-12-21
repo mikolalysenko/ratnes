@@ -833,6 +833,117 @@ class LiftGapSyntheticTest(unittest.TestCase):
         self.assertIn("unsafe=0", s0)
         self.assertIn("unsafe=0", s1)
 
+    def test_verify_unmatched_final_frame_is_incomplete(self):
+        # Minimal counter NROM-128: idle at $800F with P=$A4, S=$FF; each NMI increments $10.
+        reset = bytes([
+            0x78,             # SEI
+            0xD8,             # CLD
+            0xA2, 0xFF,       # LDX #$FF
+            0x9A,             # TXS
+            0xAD, 0x02, 0x20, # LDA $2002 (wait VBL; exits with N=1, Z=0 -> P=$A4)
+            0x10, 0xFB,       # BPL -5
+            0xA9, 0x80,       # LDA #$80
+            0x8D, 0x00, 0x20, # STA $2000
+            0x4C, 0x0F, 0x80, # idle ($800F): JMP $800F
+        ])
+        nmi = bytes([
+            0xA9, 0x00,       # LDA #$00
+            0x8D, 0x00, 0x20, # STA $2000
+            0xAD, 0x02, 0x20, # LDA $2002
+            0xE6, 0x10,       # INC $10
+            0xA9, 0x80,       # LDA #$80
+            0x8D, 0x00, 0x20, # STA $2000
+            0x40,             # RTI
+        ])
+        prg = bytearray([0xEA] * 16384)
+        prg[0 : len(reset)] = reset
+        prg[0x0100 : 0x0100 + len(nmi)] = nmi
+        prg[0x3FFA] = 0x00
+        prg[0x3FFB] = 0x81
+        prg[0x3FFC] = 0x00
+        prg[0x3FFD] = 0x80
+        prg[0x3FFE] = 0x00
+        prg[0x3FFF] = 0x81
+        rom_path = os.path.join(self.tmpdir, "verify_cnt.nes")
+        with open(rom_path, "wb") as f:
+            f.write(ines(bytes(prg), mapper=0))
+        pad_path = os.path.join(self.tmpdir, "verify_cnt.pad")
+        with open(pad_path, "w") as f:
+            f.write("........\n" * 8)
+
+        def make_frame(c, after_nmi=True):
+            ram = bytearray(2048)
+            ram[0x10] = c & 0xFF
+            if after_nmi:
+                ram[0x01FF] = 0x80
+                ram[0x01FE] = 0x0F
+                ram[0x01FD] = 0xA4
+            return bytes(ram)
+
+        def write_trace(name, frames):
+            path = os.path.join(self.tmpdir, name)
+            with open(path, "wb") as f:
+                f.write(gzip.compress(b"".join(frames)))
+            return path
+
+        f0 = make_frame(0, after_nmi=False)
+        f1, f2, f3 = make_frame(1), make_frame(2), make_frame(3)
+        bad = make_frame(0xFF)
+        bad2 = make_frame(0xFE)
+
+        # Control: exact match reports status=MATCH and exits 0.
+        t_ok = write_trace("v_ok.ramtrace.gz", [f0, f1, f2, f3])
+        r_ok = subprocess.run(
+            [self.bin_path, "verify", rom_path, "--pad", pad_path, "--trace", t_ok],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("status=MATCH", r_ok.stdout)
+        self.assertIn("lags=0", r_ok.stdout)
+
+        # Control: proved interior lag reports status=MATCH and lags=1.
+        t_lag = write_trace("v_lag.ramtrace.gz", [f0, f1, f1, f2, f3])
+        r_lag = subprocess.run(
+            [self.bin_path, "verify", rom_path, "--pad", pad_path, "--trace", t_lag],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_lag.returncode, 0, r_lag.stdout + r_lag.stderr)
+        self.assertIn("status=MATCH", r_lag.stdout)
+        self.assertIn("lags=1", r_lag.stdout)
+
+        # Defect: 1 or 2 unmatched trailing frames must be INCOMPLETE (exit 3), not MATCH or lag.
+        for name, seq in [("v_inc1.ramtrace.gz", [f0, f1, f2, bad]),
+                          ("v_inc2.ramtrace.gz", [f0, f1, f2, bad, bad2])]:
+            tp = write_trace(name, seq)
+            r = subprocess.run(
+                [self.bin_path, "verify", rom_path, "--pad", pad_path, "--trace", tp],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 3, f"{name}: {r.stdout}{r.stderr}")
+            self.assertNotIn("status=MATCH", r.stdout)
+            self.assertIn("status=INCOMPLETE", r.stdout)
+            self.assertIn("lags=0", r.stdout)
+
+        # Interior proved lag followed by unmatched final frame: only the interior lag counts.
+        t_lb = write_trace("v_lag_inc.ramtrace.gz", [f0, f1, f1, f2, bad])
+        r_lb = subprocess.run(
+            [self.bin_path, "verify", rom_path, "--pad", pad_path, "--trace", t_lb],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_lb.returncode, 3, r_lb.stdout + r_lb.stderr)
+        self.assertNotIn("status=MATCH", r_lb.stdout)
+        self.assertIn("status=INCOMPLETE", r_lb.stdout)
+        self.assertIn("lags=1", r_lb.stdout)
+
+        # Distinct exit code: 3+ unmatched frames report MISMATCH with exit code 1.
+        t_mis = write_trace("v_mis.ramtrace.gz", [f0, f1, f2, bad, bad2, bad])
+        r_mis = subprocess.run(
+            [self.bin_path, "verify", rom_path, "--pad", pad_path, "--trace", t_mis],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_mis.returncode, 1, r_mis.stdout + r_mis.stderr)
+        self.assertIn("status=MISMATCH", r_mis.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

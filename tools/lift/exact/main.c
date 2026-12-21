@@ -272,6 +272,7 @@ static int cmd_run(int argc, char **argv) {
         uint8_t global_min_sp = info0.min_sp;
         uint8_t global_max_sp = info0.max_sp;
         int first_diff_found = 0;
+        int incomplete = 0;
         size_t steps_limit = max_steps ? max_steps : trace_frames;
 
         while (f + 1 < trace_frames && step_no < steps_limit) {
@@ -317,11 +318,9 @@ static int cmd_run(int argc, char **argv) {
                     }
                 }
                 if (!matched_skip) {
-                    /* Check whether the last frame(s) of the trace ended mid-lag-frame */
+                    /* Final frame never matched; cannot observe completion within trace */
                     if (f + 2 >= trace_frames) {
-                        /* Final frame was mid-lag; cannot observe completion within trace */
-                        lag_count += (trace_frames - 1 - f);
-                        f = trace_frames - 1;
+                        incomplete = 1;
                         break;
                     }
                     int diff_a = -1, nd = 0;
@@ -342,10 +341,15 @@ static int cmd_run(int argc, char **argv) {
             }
         }
 
+        if (!first_diff_found && f + 1 < trace_frames) {
+            incomplete = 1;
+        }
+
         if (sp_fp) fclose(sp_fp);
+        const char *status = first_diff_found ? "DIFF" : (incomplete ? "INCOMPLETE" : "MATCH");
         printf("summary: frames=%zu init_frame=%d steps=%zu pad_offset=%d lag_frames=%zu sp=[%02X,%02X] status=%s\n",
                trace_frames, init_frame, step_no, offset, lag_count,
-               global_min_sp, global_max_sp, first_diff_found ? "DIFF" : "MATCH");
+               global_min_sp, global_max_sp, status);
         if (lag_recorded > 0) {
             printf("first_lag_frames:");
             for (size_t i = 0; i < lag_recorded; i++) printf(" %zu", lag_frames[i]);
@@ -353,7 +357,7 @@ static int cmd_run(int argc, char **argv) {
         }
         free(trace);
         pad_free(&movie);
-        return first_diff_found ? 4 : 0;
+        return (first_diff_found || incomplete) ? 4 : 0;
     }
 
     /* Non-comparison run */

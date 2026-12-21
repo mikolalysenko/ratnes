@@ -17,7 +17,7 @@ import time
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
-SUPPORTED_MAPPERS = {0, 1, 2, 3, 4, 7}
+SUPPORTED_MAPPERS = {0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71}
 LEGACY_EXTS = {".fcm", ".fmv", ".vmv", ".bkm", ".smv", ".nmg", ".nmv", ".nsv", ".ymv"}
 USER_AGENT = "ratnes-corpus/1.0"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -71,9 +71,40 @@ def load_index(path: str) -> Tuple[List[dict], Dict[str, dict], Dict[str, dict],
     return rows, by_md5, by_sha1_body, by_sha1_file, by_norm
 
 
-def _choose_rom_candidate(cands: List[dict], region_hint: str) -> dict:
+_PAL_REGION_TAGS = (
+    "(europe)",
+    "(europe,",
+    "(pal)",
+    "(australia)",
+    "(germany)",
+    "(france)",
+    "(spain)",
+    "(italy)",
+    "(sweden)",
+    "(uk)",
+)
+
+
+def _name_region_compatible(fn_lower: str, region_hint: str) -> bool:
+    """Refuse cross-region name fallbacks when the movie's region hint is specific."""
+    rh = (region_hint or "").upper()
+    if not rh:
+        return True
+    if "E" in rh and "U" not in rh and "W" not in rh and "J" not in rh:
+        return any(tag in fn_lower for tag in _PAL_REGION_TAGS)
+    if "J" in rh and "U" not in rh and "W" not in rh and "E" not in rh:
+        return "(japan" in fn_lower or "(world)" in fn_lower
+    if "U" in rh and "J" not in rh and "W" not in rh and "E" not in rh:
+        return "(usa" in fn_lower or "(world)" in fn_lower
+    return True
+
+
+def _choose_rom_candidate(cands: List[dict], region_hint: str) -> Optional[dict]:
     """Prefer supported mapper, then USA/World/Japan matching region hint."""
     rh = (region_hint or "").upper()
+    compat = [r for r in cands if _name_region_compatible(r["file"].lower(), rh)]
+    if not compat:
+        return None
 
     def score(r: dict) -> Tuple[int, int, int]:
         sup = 1 if r["mapper"] in SUPPORTED_MAPPERS else 0
@@ -87,7 +118,7 @@ def _choose_rom_candidate(cands: List[dict], region_hint: str) -> dict:
         rev = -1 if "(rev " in fn or "(beta" in fn or "(proto" in fn else 0
         return (sup, reg, rev)
 
-    return max(cands, key=score)
+    return max(compat, key=score)
 
 
 def match_rom(
@@ -128,7 +159,9 @@ def match_rom(
             continue
         cands = by_norm.get(nk)
         if cands:
-            return _choose_rom_candidate(cands, region_hint), "name"
+            chosen = _choose_rom_candidate(cands, region_hint)
+            if chosen is not None:
+                return chosen, "name"
     return None, None
 
 

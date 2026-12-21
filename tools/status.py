@@ -40,7 +40,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-EXPECTED_SUITES = ("blargg", "onscreen", "pictures", "accuracycoin")
+EXPECTED_SUITES = ("blargg", "onscreen", "pictures", "accuracycoin", "audio")
 VERDICT_SUITES = ("blargg", "onscreen", "pictures")
 VERDICTS = ("pass", "fail", "unsupported", "unreadable")
 
@@ -127,12 +127,12 @@ TASVIDEOS_ROWS = [
     ('apu', 'dmc_dma_during_read4/dma_4016_read', (('onscreen.txt', 'dmc_dma_during_read4/dma_4016_read.nes'),), None),
     ('apu', 'dmc_dma_during_read4/double_2007_read', (('onscreen.txt', 'dmc_dma_during_read4/double_2007_read.nes'),), None),
     ('apu', 'dmc_dma_during_read4/read_write_2007', (('onscreen.txt', 'dmc_dma_during_read4/read_write_2007.nes'),), None),
-    ('apu', 'dmc_tests/buffer_retained', None, 'audio waveform capture test (marker beep only, no automated verdict)'),
-    ('apu', 'dmc_tests/latency', None, 'audio waveform capture test (marker beep only, no automated verdict)'),
-    ('apu', 'dmc_tests/status_irq', None, 'audio waveform capture test (marker beep only, no automated verdict)'),
-    ('apu', 'dmc_tests/status', None, 'audio waveform capture test (marker beep only, no automated verdict)'),
+    ('apu', 'dmc_tests/buffer_retained', (('audio.txt', 'dmc_tests/buffer_retained.nes'),), None),
+    ('apu', 'dmc_tests/latency', (('audio.txt', 'dmc_tests/latency.nes'),), None),
+    ('apu', 'dmc_tests/status_irq', (('audio.txt', 'dmc_tests/status_irq.nes'),), None),
+    ('apu', 'dmc_tests/status', (('audio.txt', 'dmc_tests/status.nes'),), None),
     ('apu', 'dpcmletterbox/dpcmletterbox', (('pictures.txt', 'dpcmletterbox/dpcmletterbox.nes'),), None),
-    ('apu', 'volume_tests/volumes', None, 'judged by ear/analyzer (interactive APU channel-balance tone sequence)'),
+    ('apu', 'volume_tests/volumes', (('audio.txt', 'volume_tests/volumes.nes'),), None),
     # CPU tests
     ('cpu', 'blargg_nes_cpu_test5/cpu', (('onscreen.txt', 'blargg_nes_cpu_test5/cpu.nes'),), None),
     ('cpu', 'blargg_nes_cpu_test5/official', (('onscreen.txt', 'blargg_nes_cpu_test5/official.nes'),), None),
@@ -185,7 +185,7 @@ TASVIDEOS_ROWS = [
     ('cpu', 'nes_instr_test/rom_singles/10-stack', (('blargg.txt', 'nes_instr_test/rom_singles/10-stack.nes'),), None),
     ('cpu', 'nes_instr_test/rom_singles/11-special', (('blargg.txt', 'nes_instr_test/rom_singles/11-special.nes'),), None),
     # Mapper-specific tests
-    ('mapper', 'exram/mmc5exram', (('blargg.txt', 'exram/mmc5exram.nes'),), None),
+    ('mapper', 'exram/mmc5exram', (('pictures.txt', 'exram/mmc5exram.nes'),), None),
     ('mapper', 'mmc3_irq_tests/1.Clocking', (('onscreen.txt', 'mmc3_irq_tests/1.Clocking.nes'),), None),
     ('mapper', 'mmc3_irq_tests/2.Details', (('onscreen.txt', 'mmc3_irq_tests/2.Details.nes'),), None),
     ('mapper', 'mmc3_irq_tests/3.A12_clocking', (('onscreen.txt', 'mmc3_irq_tests/3.A12_clocking.nes'),), None),
@@ -219,7 +219,7 @@ TASVIDEOS_ROWS = [
     ('ppu', 'ppu_vbl_nmi/rom_singles/09-even_odd_frames', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/09-even_odd_frames.nes'),), None),
     ('ppu', 'ppu_vbl_nmi/rom_singles/10-even_odd_timing', (('blargg.txt', 'ppu_vbl_nmi/rom_singles/10-even_odd_timing.nes'),), None),
     ('ppu', 'scanline/scanline', (('pictures.txt', 'scanline/scanline.nes'),), None),
-    ('ppu', 'scrolltest/scroll', None, 'interactive MMC1 split-screen scrolling demo (human eye)'),
+    ('ppu', 'scrolltest/scroll', (('pictures.txt', 'scrolltest/scroll.nes'),), None),
     ('ppu', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma_512', (('blargg.txt', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma_512.nes'),), None),
     ('ppu', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma', (('blargg.txt', 'sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes'),), None),
     ('ppu', 'sprite_hit_tests_2005.10.05/01.basics', (('onscreen.txt', 'sprite_hit_tests_2005.10.05/01.basics.nes'),), None),

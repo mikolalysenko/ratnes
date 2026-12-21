@@ -1,0 +1,113 @@
+//! TxSROM / TKSROM / TLSROM (iNES mapper 118): MMC3 wired with CHR A17 (bit 7
+//! of the selected CHR bank register) driving CIRAM A10 instead of MMC3's own
+//! mirroring output.
+//!
+//! Because MMC3 ignores PPU A13 when selecting CHR banks, nametable fetches in
+//! `$2000-$2FFF` (and mirrors in `$3000-$3EFF`) select the same 1 KiB/2 KiB
+//! bank slot as `$0000-$1FFF`, so bit 7 of R0-R5 independently controls CIRAM A10
+//! for each nametable slot. Writes to `$A000` have no effect on mirroring.
+//!
+//! - https://www.nesdev.org/wiki/INES_Mapper_118
+//! - https://www.nesdev.org/wiki/MMC3
+#![dialect(Rust)]
+
+use super::mmc3::Mmc3;
+use super::{Arrangement, read_chr, write_chr};
+
+const CHR_1K: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Txsrom {
+    /// Underlying MMC3 logic (PRG banking, CHR registers, PRG RAM protect, A12 IRQ).
+    pub mmc3: Mmc3,
+}
+
+impl Txsrom {
+    pub fn new() -> Txsrom
+        ensures sem { result ≡ specs.txsrom_new }
+    {
+        Txsrom { mmc3: Mmc3::new() }
+    }
+
+    /// Raw 8-bit MMC3 CHR bank number (including bit 7, which drives CIRAM A10)
+    /// for `addr` with PPU A13 ignored.
+    fn chr_bank_raw(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.mmc3_chr_bank self.now.mmc3 addr }
+    {
+        let invert = (self.mmc3.bank_select & 0x80) != 0;
+        let raw_slot = ((addr as usize) >> 10) & 0x07;
+        let slot = if invert { raw_slot ^ 0x04 } else { raw_slot };
+        let bank = match slot {
+            0 => self.mmc3.regs[0] & 0xFE,
+            1 => (self.mmc3.regs[0] & 0xFE) | 1,
+            2 => self.mmc3.regs[1] & 0xFE,
+            3 => (self.mmc3.regs[1] & 0xFE) | 1,
+            4 => self.mmc3.regs[2],
+            5 => self.mmc3.regs[3],
+            6 => self.mmc3.regs[4],
+            _ => self.mmc3.regs[5],
+        };
+        bank as usize
+    }
+
+    /// Maps a `$2000-$3EFF` nametable address into CIRAM using CHR bank bit 7 as A10.
+    pub fn ciram_index(&self, addr: u16) -> usize
+        ensures inside { result < 2048 }
+        ensures sem { result ≡ specs.txsrom_ciram_index self.now addr }
+    {
+        let bank = self.chr_bank_raw(addr);
+        let a10 = if (bank & 0x80) != 0 { 0x400 } else { 0 };
+        a10 | ((addr as usize) & 0x03FF)
+    }
+
+    /// Fallback arrangement; `Cart::ppu_read`/`Cart::ppu_write` use `ciram_index` directly
+    /// because TxSROM supports arbitrary per-slot CIRAM A10 assignments.
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.txsrom_arrangement self.now }
+    {
+        Arrangement::Horizontal
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.txsrom_irq self.now }
+    {
+        self.mmc3.irq()
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.txsrom_cpu_clock self.old }
+    {
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.txsrom_ppu_addr self.old addr }
+    {
+        self.mmc3.ppu_addr(addr);
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.txsrom_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        self.mmc3.cpu_read(prg, prg_ram, addr)
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.txsrom_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.txsrom_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        self.mmc3.cpu_write(prg_ram, addr, data);
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.txsrom_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_1K, self.chr_bank_raw(addr) & 0x7F, addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.txsrom_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, CHR_1K, self.chr_bank_raw(addr) & 0x7F, addr, data);
+    }
+}
