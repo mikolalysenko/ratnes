@@ -245,6 +245,33 @@ class StraightTests(unittest.TestCase):
         safe = bytes.fromhex("a9 02 85 01 a9 00 85 01 ea")
         self.check_step(True, safe, dict(a=(0, 255)), elapsed=12)
 
+    def test_absolute_ram_stores(self):
+        # STA $1fff, STX $0800 and STY $1002. Both the bits and
+        # masks must change. The load sees the new value through $07ff.
+        code = bytes.fromhex("8d ff 1f 8e 00 08 8c 02 10 ad ff 07 ea")
+        for mask in (0, 0xF0, 255):
+            with self.subTest(mask=mask):
+                value = (0x54 & mask, mask)
+                src = dict(a=value, x=(7, 255), y=(9, 255),
+                           ram=[(0, 0, 255), (1, 0, 255), (2, 1, 255), (2047, 0x24, 255)])
+                ram = [(0, 7, 255), (1, 0, 255), (2, 9, 255)]
+                post = dict(a=value, ram=ram + ([(2047, *value)] if mask else []))
+                self.check_step(True, code, post, source=src, elapsed=18)
+                self.check_step(False, code, post, source=src, elapsed=17)
+                for addr, old in ((0, 0), (2, 1), (2047, 0x24)):
+                    wrong = sorted([(1, 0, 255), (addr, old, 255)])
+                    self.check_step(False, code, dict(ram=wrong), source=src, elapsed=18)
+                self.check_step(False, code, dict(a=(0x24, 255)), source=src, elapsed=18)
+
+    def test_absolute_store_rechecks_goal(self):
+        # Starting with RAM[1] zero, writing one already reaches the goal.
+        # A following store would write zero again before the stop.
+        code = bytes.fromhex("a9 01 8d 01 18 a9 00 8d 01 18 ea")
+        self.check_step(False, code, dict(a=(0, 255)), elapsed=14,
+                        reason="goal may hold before bound reaches zero")
+        safe = bytes.fromhex("a9 02 8d 01 18 a9 00 8d 01 18 ea")
+        self.check_step(True, safe, dict(a=(0, 255)), elapsed=14)
+
     def test_implied_and_accumulator_chain(self):
         # LDX #$ff, TXS, INX, TXA, ASL, SEC, ROL, TAY, DEY, TSX,
         # LSR, ROR and NOP. The last rotate shifts the carry into A.
