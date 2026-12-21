@@ -2285,3 +2285,22 @@ on the final RAM alone cannot give agreement at every previous frame.
 With an independent lower bound on accepted lifted runs,
 `R1Contest.lower` gives `R1FrameBound.All`, the console premise used by
 the frame and replay results.
+
+### When to check an extra fact
+
+A coarse row may admit many residual prices. In `R1Activation`, an
+assertion indexed by `x` is needed only when the residual exceeds `x`.
+For an edge of cost `c`, a target assertion at `y` first matters at
+source price `c + y + 1`. Check it once there, with precisely the
+source assertions at indices up to `c + y`. Skip the check if that
+first price exceeds the row cap. For a fixed transfer of static facts,
+`necessary` and `sufficient` show equivalence to checking every
+residual price up to the cap.
+
+This allows a precise claim about a role to be inherited from a
+different slot. A higher source threshold leaves a gap above `c + y`
+through that threshold. Another proof must cover that interval or
+exclude those demands. A copy, exchange or return cannot simply
+forget the claim. `plan` keeps the goal and safety checks at every
+positive price, takes the full residual through a free edge and
+charges a paid edge only once.
