@@ -40,7 +40,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `515` commits (`286,065` total lines: `50,278` Rattle `.rt`, `153,781` AnTT specs & proofs, `61,434` Python tests & comparison harness, `20,572` docs):
+Built across `516` commits (`286,065` total lines: `50,278` Rattle `.rt`, `153,781` AnTT specs & proofs, `61,434` Python tests & comparison harness, `20,572` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -48,7 +48,7 @@ Built across `515` commits (`286,065` total lines: `50,278` Rattle `.rt`, `153,7
 | `crates/cart` | 5,311 | 5,792 | 2,362 | 230 (`0`) | **100%** (19 boards + `Cart::new` + codec + NROM immutability) |
 | `crates/cpu` | 6,400 | 18,269 | 17,253 | 89 (`0`) | Official ops/flags, 256-entry decode, **exact codec**, **bus pins exact for all 256 opcodes**, **`CPU7/8` clock fn**, `monitor.rt`, **Lean 4 export** |
 | `crates/exact` | 1,531 | 1,046 | 3,424 | 87 (`0`) | Verified BFS search, edge-replaying checker, prefix inspect, and **`Direct.Answer` (no CPU premise)** ([semantics-search.md](docs/semantics-search.md)) |
-| `crates/lift` | 15,272 | 4,899 | 57,955 | 512 (`0`) | **Theorem `R1` discharged (`R1Console`, `R1Boundary`, no `Chips` premise)** + **Theorem `R3` RLFT v1/v2/v3** (`verify_certificate_v3_claim`, **CI accepted `164f` packed**; [semantics-r1.md](docs/semantics-r1.md), [semantics-lift.md](docs/semantics-lift.md)) |
+| `crates/lift` | 15,272 | 4,899 | 57,955 | 512 (`0`) | **Theorem `R1` discharged (`R1Console`, `R1Boundary`, no `Chips` premise)** + **Theorem `R3` RLFT v1/v2/v3** (`verify_certificate_v3_claim`, **CI accepted `166f` packed**, `159f` for any power-on shift registers; [semantics-r1.md](docs/semantics-r1.md), [semantics-lift.md](docs/semantics-lift.md)) |
 | `crates/nes` | 2,201 | 6,030 | 2,272 | 82 (`0`) | **`NES9` devices/power-on**, clock, DMA (`513/514`), ports & bus; `cycle_sem`, `exec_sem`, `watch::frame`; `66` exported theorems |
 | `crates/search` | 723 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,964 | 2,512 | 10,885 | 102 (`0`) | Total parsers (`.rnm`, FM2), **both formats' round trips proved**, SHA-256/MD5, reduced rational clock |
@@ -115,7 +115,7 @@ A selection of proved, search-established, and target statements over `ratnes`'s
 | **Full-run upper bound** | `∃ u_1715` from `press-any:T` (f40) to `Victory` (f17,865) in `17,826` frames (`17,809` L-steps, `4:56.611`) | **Replay-verified** ([docs/timing.md](docs/timing.md)) |
 | **Potential & attack campaign** | `16,398`-step executable potential survives `1.0×10⁹` transitions; `3.99×10⁹` attack steps (`0` R1 safety violations, `0` faster runs, `6` console-confirmed anomalies) | **Measured (not proved)** ([lift-gap.md](docs/lift-gap.md), [lift-attack.md](docs/lift-attack.md)); earlier untrusted C checkers (`156`/`173`) withdrawn ([#32](https://github.com/mikolalysenko/ratnes/issues/32)), all 26 attacks pinned in `test_liftcheck.py` |
 | **State-key bisimulation** | `key(s₁) ≡ key(s₂) ⇒ ∀ u*, key(run(s₁, u*)) ≡ key(run(s₂, u*))` | **Target** (optional search pruning; `R1`/`R3` and `Direct.Answer` do not depend on it) |
-| **Global optimality (`T*`)** | `∃ u*` reaching victory in `T*` ∧ `∀ u` reaching victory, `elapsed(u) ≥ T*` | **Ultimate goal** (`164f` proved packed → `16,398` measured → `17,826f` upper bound; gap `17,662f`) |
+| **Global optimality (`T*`)** | `∃ u*` reaching victory in `T*` ∧ `∀ u` reaching victory, `elapsed(u) ≥ T*` | **Ultimate goal** (`166f` proved packed, `159f` for any power-on shift registers → `16,398` measured → `17,826f` upper bound; gap `17,660f`) |
 
 ## Building
 
