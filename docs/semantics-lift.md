@@ -1107,6 +1107,25 @@ step of L, including the event and cost. The straight run still has
 to establish the same closure theorem at its end. The certificate
 format and the v2 step are unchanged.
 
+### Indexed reads at the end of a RAM or PRG range
+
+For an absolute indexed read with a masked X or Y, the usual range
+checks can fail even if every possible address is a pure read. The
+fallback in `abs_step` handles both versions of the certificate. It
+enumerates the indices allowed by the mask, adds each index modulo
+65536 and joins the possible PRG or mirrored RAM bytes. For example,
+at base `$fff0` the indices 0 and 16 address `$fff0` and `$0000`.
+
+The preliminary access uses the base page. We require that page and
+every possible final address to lie in RAM or PRG. On a crossing, the
+preliminary access is followed by the corrected read. If at least one
+index crosses, both accesses count toward the upper bound on cycles,
+so the lower bound on time until the next tick remains conservative.
+The extra pure read preserves the bus approximation for a shorter
+execution because the previous output enable is clear and the last
+cycle was an instruction fetch. The fallback refuses stores,
+read-modify-write operations, device pages and unmapped addresses.
+
 ### RLFT v3 (core)
 
 RLFT v3 (`version = 3`) extends RLFT v2 with rational slopes, two-slot `COMB_ADD`
