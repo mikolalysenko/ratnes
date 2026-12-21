@@ -1451,3 +1451,26 @@ uses this same alternative for inline execution and for a contract.
 The proof does not assume that a routine terminates. A suffix with a
 zero power-on bound still needs a paid guard match through `--segment`
 to imply an additive lower bound.
+
+#### Requiring a checkpoint only on cheap wins
+
+Use `--via TESTS --via-delay D --otherwise V3` with a v1 prefix
+(raw or packed) and a raw v3 file for the alternatives. This uses
+the same cost convention and goals as `--segment`. Both files need
+the from-Start clock and DMC check. `--contracts 1` may be used on
+the v3 file. The price ceiling B is the bound in the prefix header.
+
+At every paid cut selected by the ordinary delay rule, either the
+guard shows all tests or a checked v3 root must cover that complete
+guard with at least the full remaining row price h. Only the latter
+consume v3 roots, numbered 1, 2, ... in increasing prefix row order.
+Both kinds of cut must occur. All other prefix rows are checked as usual.
+
+The real path to such a cut costs n with `B ≤ n + h`. If the goal were
+reached below B on that same path, the remaining trace would cost
+strictly less than h. [R1Otherwise](../crates/lift/proofs/R1Otherwise.antt)
+uses the paid continuation to rule out this case or prove safety at
+the end of an unfinished trace. Thus a winning history below B has
+a marked visit. The report is `via ... alternatives=priced`, with
+`entry_l_min` a lower bound on the lifted prefix cost to that visit.
+This does not exclude all wins below B or imply a frame sample.
