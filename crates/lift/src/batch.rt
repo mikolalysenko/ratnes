@@ -5,11 +5,11 @@
 use crate::abs::{AbsState, TB_FALSE, TB_TRUE};
 use crate::abs_step::StepOut;
 use crate::cert::{
-    Certificate, CertError, GoalRec, MemberRec, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT,
+    Certificate, CertError, GoalRec, MemberRec, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT, KIND_UNTIL_PC, NO_INPUT_TREE,
     check_all_states_member_raw, check_init_member_raw, check_member_split_raw,
     check_member_stepped_raw, member_subsumes_state_raw, member_to_abs_state_raw, new_worklist, parse_cert_tables, validate_structure_raw,
 };
-use crate::cert_v3::{check_certificate_v3_core, parse_cert_v3_tables};
+use crate::cert_v3::{check_certificate_v3_core, check_prefix_v3, parse_cert_v3_tables};
 use crate::pot::PotRecV3;
 use crate::state::prg_read;
 use crate::cert_packed::{page_offsets, validate};
@@ -500,6 +500,156 @@ pub fn segment_with_contracts(
         specs.batch.Chain prg.now meta.now data.now ys.now gs.now delay r any_shifts v
     }
 {
+    let more: Vec<Next> = Vec::new();
+    chain(prg, meta, data, raw, ys, &more, gs, delay, r, any_shifts, hints, contracts)
+}
+
+/// An adjacent raw v3 table. The previous table designates its last
+/// exits rows as demands for this continuation, each at price remaining.
+pub struct Next {
+    pub exits: usize,
+    pub remaining: u32,
+    pub data: Vec<u8>,
+}
+
+// A demand stands for the whole matching state. In particular it
+// cannot buy a tick, forget a shift-register bit, or reset the clock.
+fn handoff(
+    prg: &[u8], raw: &[u8], a: &Suffix, i: usize, t: &Next, f: &Suffix, j: usize,
+) -> bool
+    requires checked {
+        (a.now.off + a.now.count * 4 ≤ length raw.now)
+        × specs.CertStructOk (specs.batch.remainder a.now raw.now)
+    }
+    requires tail { specs.batch.Priced prg.now t.now.data f.now }
+    ensures paid {
+        result ≡ true → specs.MemberOkV3 prg.now (specs.batch.remainder a.now raw.now) a.now.pots i
+    }
+{
+    if i >= a.cert.members.len() || i >= a.pots.len() {
+        return false;
+    }
+    let m = a.cert.members[i];
+    let v = a.pots[i];
+    if m.kind != KIND_UNTIL_PC || m.stop_pc != 0 || m.aux0 != NO_INPUT_TREE
+        || m.default_target_len != 0 || m.started != TB_TRUE || m.h == 0 || m.h != t.remaining
+        || v.comb_mode != 0 || v.slot0.dir != 0 || v.slot0.kind != 0 || v.slot1.kind != 0 || v.grid_flags != 0
+    {
+        return false;
+    }
+    if !f.cert.require_dmc_silent || !same_goals(&a.cert.goals, &f.cert.goals) {
+        return false;
+    }
+    let state = member_to_abs_state_raw(&a.cert, raw, a.off, a.count, true, i);
+    funds(&t.data, f, &state, j, m.h)
+}
+
+// Reserve an otherwise empty PC-zero stop as an explicit exit only
+// in a gameplay chain. Ordinary v3 checking still executes that row.
+// Otherwise a missing link could look successful when its row happens
+// to run long enough by itself, despite never consulting the next file.
+fn ports(c: &Certificate, end: usize) -> bool {
+    let mut i = 0usize;
+    while i < c.members.len() {
+        let m = c.members[i];
+        let port = m.kind == KIND_UNTIL_PC && m.stop_pc == 0 && m.aux0 == NO_INPUT_TREE
+            && m.default_target_len == 0 && m.started == TB_TRUE && m.h > 0;
+        if port != (i >= end) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn last_piece(prg: &[u8], raw: &[u8], contracts: bool) -> Result<Suffix, CertError>
+    ensures accepted {
+        (a : types.batch-Suffix) → result ≡ Ok a → specs.batch.Priced prg.now raw.now a
+    }
+{
+    let f = read_suffix(prg, raw, contracts)?;
+    if !ports(&f.cert, f.cert.members.len()) {
+        return Err(CertError::BadCount);
+    }
+    Ok(f)
+}
+
+// The header and the entire RAM and price tables are checked together.
+// Only ordinary execution of the explicit final ports is replaced.
+fn close_piece(
+    prg: &[u8], raw: &[u8], a: &Suffix, end: usize, t: &Next, f: &Suffix,
+) -> Result<(), CertError>
+    requires open_piece {
+        (a.now.off + a.now.count * 4 ≤ length raw.now)
+        × specs.batch.Piece prg.now (specs.batch.remainder a.now raw.now) a.now.pots end
+    }
+    requires tail { specs.batch.Priced prg.now t.now.data f.now }
+    ensures done {
+        result ≡ Ok tt → specs.batch.Priced prg.now raw.now a.now
+    }
+{
+    let mut i = end;
+    while i < a.cert.members.len() {
+        if !handoff(prg, raw, a, i, t, f, i - end + 1) {
+            return Err(CertError::BadInitMember);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn prepend(
+    prg: &[u8], raw: &[u8], t: &Next, f: &Suffix, contracts: bool,
+) -> Result<Suffix, CertError>
+    requires tail { specs.batch.Priced prg.now t.now.data f.now }
+    ensures accepted {
+        (a : types.batch-Suffix) → result ≡ Ok a → specs.batch.Priced prg.now raw.now a
+    }
+{
+    let (cert, pots, flags, off, count) = parse_cert_v3_tables(raw)?;
+    if flags != 3 || !cert.wait_for_start || !cert.require_dmc_silent {
+        return Err(CertError::BadFlags);
+    }
+    if t.exits == 0 || t.exits >= cert.members.len() || t.remaining == 0 {
+        return Err(CertError::BadCount);
+    }
+    let end = cert.members.len() - t.exits;
+    if !ports(&cert, end) { return Err(CertError::BadCount); }
+    check_prefix_v3(prg, &cert, &pots, raw, off, count, contracts, end)?;
+    let a = Suffix { cert, pots, off, count };
+    close_piece(prg, raw, &a, end, t, f)?;
+    Ok(a)
+}
+
+// Working backward keeps only two decoded tables live. A continuation
+// must be closed before it can be used to justify even one earlier row.
+fn read_chain(prg: &[u8], ys: &[u8], more: &[Next], contracts: bool) -> Result<Suffix, CertError>
+    ensures accepted {
+        (a : types.batch-Suffix) → result ≡ Ok a → specs.batch.Priced prg.now ys.now a
+    }
+{
+    if more.is_empty() {
+        return last_piece(prg, ys, contracts);
+    }
+    let mut k = more.len() - 1;
+    let mut f = last_piece(prg, &more[k].data, contracts)?;
+    while k > 0 {
+        let a = prepend(prg, &more[k - 1].data, &more[k], &f, contracts)?;
+        f = a;
+        k -= 1;
+    }
+    prepend(prg, ys, &more[0], &f, contracts)
+}
+
+/// Check the same segment theorem with any number of paid continuations.
+pub fn chain(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ys: &[u8], more: &[Next], gs: &[GoalRec],
+    delay: u32, r: u32, any_shifts: bool, hints: &[u8], contracts: bool,
+) -> Result<Via, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures chain {
+        (v : types.batch-Via) → result ≡ Ok v →
+        specs.batch.Chain prg.now meta.now data.now ys.now gs.now delay r any_shifts v
+    }
+{
     let p = prepare(prg, meta, data, raw)?;
     if !p.cert.wait_for_start || !p.cert.require_dmc_silent {
         return Err(CertError::BadFlags);
@@ -510,7 +660,7 @@ pub fn segment_with_contracts(
     if any_shifts && !free_shifts(&p) {
         return Err(CertError::BadInitMember);
     }
-    let f = read_suffix(prg, ys, contracts)?;
+    let f = read_chain(prg, ys, more, contracts)?;
     if !same_goals(&p.cert.goals, &f.cert.goals) {
         return Err(CertError::BadMask);
     }

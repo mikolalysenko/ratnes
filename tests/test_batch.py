@@ -1382,6 +1382,90 @@ class SegmentTests(unittest.TestCase):
                 self.assertIn("rejected:", report.stderr)
             return report.stdout.strip()
 
+    @staticmethod
+    def piece(count, price, *, exit_price=None, exit_count=None, shift=False, started=lift.TB_TRUE,
+              wait=True, silent=True, goals=((1, 1, 255),), change=None, copies=1, variable=False):
+        from test_lift_v3 import pack_cert_v3, pot_v3, slot_bin
+
+        targets = [0] if exit_price is None else [1, 2]
+        root = lift.nmi_entry_member(price, count, targets, started=started, idle_pc=0x8014)
+        if shift:
+            root["shift0"] = (0, 1)
+        rows = [lift.all_states_member(), root]
+        if exit_price is not None:
+            out = lift.nmi_entry_member(exit_price, count + 1 if exit_count is None else exit_count,
+                                        [], idle_pc=0x8014)
+            out.update(kind=lift.KIND_UNTIL_PC, stop_pc=0)
+            rows.extend([out] * copies)
+        if change is not None:
+            rows[-1] = dict(rows[-1], **change)
+        pots = [pot_v3()] * len(rows)
+        if variable:
+            pots[-1] = pot_v3(slot0=slot_bin(2, 1, 0, 0xFFFF, 0, 255), div0=1)
+        return pack_cert_v3(0, goals, rows, pots, all_states_idx=0, wait_for_start=wait,
+                            require_dmc_silent=silent, max_nodes=16384)
+
+    def pieces(self, first, *others, **kw):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            args = []
+            for i, (count, residual, data) in enumerate(others):
+                path = Path(folder) / ("part%d.rlft" % i)
+                path.write_bytes(data)
+                args.extend(("--then", str(count), str(residual), str(path)))
+            return self.check(first, extra=tuple(args), **kw)
+
+    def test_two_handoffs(self):
+        first = self.piece(1, 3, exit_price=2)
+        mid = self.piece(2, 2, exit_price=1)
+        last = self.piece(3, 1)
+        for packed in (False, True):
+            msg = self.pieces(first, (1, 2, mid), (1, 1, last), ok=True, packed=packed)
+            self.assertTrue(msg.startswith("segment lower=5 before=5 "))
+            self.assertTrue(msg.endswith(" initial_shifts=any parts=2+1+1+1"))
+        # Two exits are checked independently, even when the first covers
+        # every successor. Each file numbers its roots from one.
+        many = self.piece(1, 3, exit_price=2, copies=2)
+        self.pieces(many, (2, 2, mid), (1, 1, last))
+        self.pieces(first, (1, 2, mid), (1, 1, last[:-1]))
+        self.pieces(first, (1, 2, mid))
+        self.check(first)
+
+    def test_handoff_coverage(self):
+        first = self.piece(1, 3, exit_price=2)
+        mid = self.piece(2, 2, exit_price=1)
+        last = self.piece(3, 1)
+        for bad in (dict(shift=True), dict(wait=False), dict(silent=False), dict(started=lift.TB_ANY),
+                    dict(goals=[(1, 2, 255)]), dict(change={"min_until_tick": 20001})):
+            with self.subTest(changes=bad):
+                self.pieces(first, (1, 2, mid), (1, 1, self.piece(3, 1, **bad)))
+        # An open row must itself be explicit, started, positive and flat.
+        for change in (dict(h=1), dict(h=0), dict(started=lift.TB_ANY), dict(stop_pc=0x8040),
+                       dict(default_targets=[0]), dict(kind=lift.KIND_UNTIL_NMI)):
+            with self.subTest(changes=change):
+                broken = self.piece(1, 3, exit_price=2, change=change)
+                self.pieces(broken, (1, 2, mid), (1, 1, last))
+        self.pieces(self.piece(1, 3, exit_price=2, variable=True), (1, 2, mid), (1, 1, last))
+        self.pieces(first, (1, 2, self.piece(2, 1)))
+        self.pieces(first, (1, 2, self.piece(2, 2, exit_price=1, variable=True)), (1, 1, last))
+        # Last file is checked first, but the middle file must still cover
+        # its real incoming state and all its internal transitions.
+        self.pieces(first, (1, 2, self.piece(2, 2, exit_price=1, shift=True)), (1, 1, last))
+        self.pieces(first, (1, 2, self.piece(2, 2, exit_price=1, exit_count=2)), (1, 1, last))
+
+    def test_handoff_counts_and_options(self):
+        a = self.piece(1, 3, exit_price=2)
+        b = self.piece(2, 2, exit_price=1)
+        c = self.piece(3, 1)
+        for k, r in ((0, 2), (1, 0), (2, 2), (3, 2), (0xFFFFFFFF, 2), (1, 1), (1, 4)):
+            with self.subTest(count=k, residual=r):
+                self.pieces(a, (k, r, b), (1, 1, c))
+        self.check(a, opts=("--then", "1", "2", "absent"))
+        self.check(a, extra=("--then", "1", "2"))
+        self.check(a, extra=("--then", "1", "2", "absent"))
+
     def test_checked_sum_and_clipping(self):
         import hashlib
 

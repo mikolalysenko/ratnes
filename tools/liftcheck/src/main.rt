@@ -408,6 +408,13 @@ fn parse_sha256_arg(s: &str) -> Result<String, String> {
 }
 
 #[derive(Clone, Debug, Drop)]
+struct Following {
+    exits: usize,
+    remaining: u32,
+    path: String,
+}
+
+#[derive(Clone, Debug, Drop)]
 struct ExpectOpts {
     bound_t: Option<u32>,
     wait_for_start: Option<bool>,
@@ -425,6 +432,7 @@ struct ExpectOpts {
     before: Option<u32>,
     delay: Option<u32>,
     segment: Option<String>,
+    following: Vec<Following>,
     otherwise: Option<String>,
     persist: Option<u16>,
     remaining: Option<u32>,
@@ -586,6 +594,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         before: None,
         delay: None,
         segment: None,
+        following: Vec::new(),
         otherwise: None,
         persist: None,
         remaining: None,
@@ -601,7 +610,16 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         }
         let key = args[i].as_str();
         let val = args[i + 1].as_str();
-        if key == "--blocks" {
+        if key == "--then" {
+            if args.len() - i < 4 {
+                return Err("expected --then EXIT_COUNT RESIDUAL V3".to_string());
+            }
+            let exits = parse_u32_dec(val, 0xFFFF_FFFF)? as usize;
+            let remaining = parse_u32_dec(args[i + 2].as_str(), 0xFFFF_FFFF)?;
+            let path = args[i + 3].as_str().to_string();
+            opts.following.push(Following { exits, remaining, path });
+            i += 2;
+        } else if key == "--blocks" {
             check_not_dup(opts.blocks.is_some(), key)?;
             opts.blocks = Some(val.to_string());
         } else if key == "--carry-at" {
@@ -642,7 +660,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         || opts.segment.is_some() || opts.remaining.is_some()) {
         return Err("use --otherwise with --via and --via-delay, without --segment or --remaining".to_string());
     }
-    if opts.segment.is_some() || opts.remaining.is_some() {
+    if opts.segment.is_some() || opts.remaining.is_some() || !opts.following.is_empty() {
         if opts.segment.is_none() || opts.remaining.is_none() || opts.via.is_none() || opts.sampled || opts.delay.is_none() {
             return Err("use --segment and --remaining with --via and --via-delay".to_string());
         }
@@ -878,6 +896,33 @@ fn check_via(opts: &ExpectOpts, v: &lift::batch::Via, size: usize, digest: &str)
     Ok(())
 }
 
+fn read_following(
+    files: &[Following], delay: u32, remaining: u32,
+) -> Result<(Vec<lift::batch::Next>, String), String> {
+    let mut later = Vec::new();
+    let mut parts = String::new();
+    if files.is_empty() { return Ok((later, parts)); }
+    parts.push_str(&format!(" parts={}", delay));
+    let mut left = remaining;
+    let mut i = 0usize;
+    while i < files.len() {
+        let file = &files[i];
+        if file.exits == 0 || file.remaining == 0 || file.remaining > left {
+            return Err("expected a positive exit count and a positive nonincreasing residual".to_string());
+        }
+        let data = match fs::read(&file.path) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("cannot read continuation {}: {}", file.path, e)),
+        };
+        later.push(lift::batch::Next { exits: file.exits, remaining: file.remaining, data });
+        parts.push_str(&format!("+{}", left - file.remaining));
+        left = file.remaining;
+        i += 1;
+    }
+    parts.push_str(&format!("+{}", left));
+    Ok((later, parts))
+}
+
 // A successful segment pays only delay + remaining. The prefix
 // header is a ceiling on the claim, not the size of the claim.
 fn run_segment(
@@ -890,12 +935,13 @@ fn run_segment(
         Ok(b) => b,
         Err(e) => return Err(format!("cannot read segment {}: {}", path, e)),
     };
-    let v = match lift::batch::segment_with_contracts(
-        prg, cert, data, raw, &tail, gs, delay, remaining, opts.any_shifts, &opts.carry, opts.contracts,
+    let (more, parts) = read_following(&opts.following, delay, remaining)?;
+    let v = match lift::batch::chain(
+        prg, cert, data, raw, &tail, &more, gs, delay, remaining, opts.any_shifts, &opts.carry, opts.contracts,
     ) {
         Ok(v) => v,
         Err(CertError::BadMask) => return Err("segment mask, checkpoint or target mismatch".to_string()),
-        Err(CertError::BadCount) => return Err("invalid count or no segment checkpoint".to_string()),
+        Err(CertError::BadCount) => return Err("invalid count, missing --then exit or no segment checkpoint".to_string()),
         Err(CertError::BadInitMember) => return Err("initial or segment entry coverage or price failed".to_string()),
         Err(e) => return Err(err_reason(e).to_string()),
     };
@@ -908,6 +954,7 @@ fn run_segment(
     if opts.any_shifts {
         msg.push_str(" initial_shifts=any");
     }
+    msg.push_str(&parts);
     Ok(msg)
 }
 
@@ -987,7 +1034,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
         return Err(
             format!("{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--expect-shifts any] ",
                 "[--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--persist SITE] ",
-                "[--otherwise V3 | --segment V3 --remaining R] [--contracts 1] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
+                "[--otherwise V3 | --segment V3 --remaining R [--then K RESIDUAL V3]...] [--contracts 1] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
         );
     }
     let opts = parse_expect_opts(args)?;

@@ -1459,6 +1459,52 @@ contains every concrete state that matched before it. Each incoming
 transition still has to establish the target interval. No RAM mask
 or interval check is dropped, even for overlapping slots.
 
+#### Joining gameplay proofs with `--then`
+
+Use a v1 prefix, raw or packed, with `--via TESTS --via-delay D`.
+Add `--segment A --remaining R` to require R more ticks at every
+marked cut. The result is a lower bound D + R, which must fit under
+the prefix ceiling. At each eligible cut in increasing member order,
+the prefix has to show all tests. Roots 1, 2, ... of the raw v3 table
+A have to cover the complete respective guards at a constant price
+of at least R. The clock runs from Start. All tables use the same
+program and ordered goal list, with the DMC check enabled.
+
+A table can delegate the rest of a run to another table. For example,
+
+```text
+--via-delay 2 --segment A --remaining 3 --then 2 2 B --then 4 1 C
+```
+
+requires the last two rows of A to be covered by roots 1 and 2 of B
+at price 2, and the last four of B by roots 1 through 4 of C at
+price 1. The CLI requires positive exit counts and positive,
+nonincreasing residual prices. Equal prices allow a division of the
+work inside a single tick. The receipt `parts=2+1+1+1` gives the
+allocation of a lower bound of 5. No additional credit comes from
+passing control between files.
+
+In a segment, reserve the last K rows of the preceding table as
+explicit exits for `--then K S NEXT`. An exit is a started, positive
+`KIND_UNTIL_PC` row with `stop_pc = 0`, no input tree and no default
+targets. Its base price must equal S. Use an all-zero v3 potential
+record. This row pattern may appear only at the designated exits,
+and the last table must have none. A normal standalone v3 check
+still executes such rows. Roots in NEXT must be started and constant
+priced. They must contain the full incoming state, including the
+registers, clock, controller and device state. Forgetting information
+in the next proof is sound only if its guard covers every arrival.
+
+The checker closes tables from last to first.
+[R1Handoff](../crates/lift/proofs/R1Handoff.antt) applies the
+continuation theorem to the same run at the same state. This
+discharges the exit's obligation, including the conditions for
+an unfinished trace. Other rows still need their ordinary v3 checks.
+A run may end inside a table or take a different paid branch.
+The allocation does not assert that every run visits each exit, or
+that an exit is observable at a physical frame boundary. For a
+necessary frame observation use the separate persistence rule below.
+
 #### Reusing a subroutine proof with `--contracts 1`
 
 An ordinary v3 certificate and the v3 suffix of `--segment` may opt in.
