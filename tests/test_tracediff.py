@@ -1,6 +1,8 @@
 """Unit tests for tools/compare/tracediff (synthetic logs, no ROMs or builder needed)."""
 from __future__ import annotations
 
+import io
+import json
 import os
 import sys
 import tempfile
@@ -21,6 +23,8 @@ from tools.compare.tracediff import (
 )
 from tools.compare.tracediff.align import alignment_covers_dot_offset, ppu_dot_diff
 from tools.compare.tracediff.opcodes import classify_bus_region, effective_addr, format_insn
+from tools.compare.tracediff import blocks
+from tools.compare.tracediff.parser import TraceRecord
 from tools.compare.tracediff import runner as td_runner
 from tools.compare.tracediff.runner import make_rnm_movie, read_rom_vectors
 
@@ -259,6 +263,177 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(res.details["dot_delta"], 3)
 
 
+class OddFrameSkipTests(unittest.TestCase):
+    """A pair that straddles the pre-render line's skipped dot is not a one-dot drift."""
+
+    @staticmethod
+    def _stream(lag, skip=True, n=40):
+        # 3 dots a cycle, 2 cycles an instruction; NTSC pre-render is 261 (written -1 by
+        # Mesen). Positions run across the end of an odd frame with rendering on.
+        # A reaches (0, 0) through the skip while B, two dots behind, is at (-1, 338).
+        recs, cyc, pos = [], 100, 261 * 341 + 298 - lag
+        for i in range(n):
+            sl, dot = divmod(pos, 341)
+            if sl >= 262:
+                sl, dot = divmod(pos - 262 * 341, 341)
+            recs.append(TraceRecord(pc=0x8000 + (i % 5), a=i & 0xFF, x=1, y=2, p=0x24, sp=0xFD,
+                                    scanline=-1 if sl == 261 else sl, dot=dot, cyc=cyc))
+            before = pos
+            pos += 6
+            # The skip: dot 340 of the pre-render line does not happen.
+            if skip and before < 261 * 341 + 340 <= pos:
+                pos += 1
+            cyc += 2
+        return recs
+
+    def test_both_skipping_is_not_a_drift(self):
+        res = compare_streams(iter(self._stream(0)), iter(self._stream(2)), region="ntsc", align_window=5)
+        self.assertEqual(res.classification, "constant_offset", res.summary)
+
+    def test_one_side_not_skipping_is_still_found(self):
+        res = compare_streams(iter(self._stream(0)), iter(self._stream(2, skip=False)), region="ntsc",
+                              align_window=5)
+        self.assertEqual(res.classification, "timing_drift", res.summary)
+        self.assertEqual(res.details["dot_delta"], -1)
+
+
+class LeadSkewTests(unittest.TestCase):
+    """Windows cut at each emulator's own frame boundary may start an instruction apart."""
+
+    @staticmethod
+    def _stream(n=60, cyc0=1000, split_at=None):
+        recs, cyc = [], cyc0
+        for i in range(n):
+            pc = 0x8000 + (i % 9) * 2
+            if split_at is not None and i >= split_at:
+                pc = 0x9000
+            recs.append(TraceRecord(pc=pc, a=i & 0xFF, x=1, y=2, p=0x24, sp=0xFD,
+                                    scanline=241, dot=(cyc * 3) % 341, cyc=cyc))
+            cyc += 2
+        return recs
+
+    def test_a_window_one_instruction_early_is_lined_up(self):
+        a = self._stream()
+        b = [TraceRecord(pc=r.pc, a=r.a, x=r.x, y=r.y, p=r.p, sp=r.sp, scanline=r.scanline,
+                         dot=r.dot, cyc=r.cyc + 1) for r in a[1:]]
+        res = compare_streams(iter(a), iter(b), region="ntsc", align_window=20)
+        self.assertEqual(res.classification, "constant_offset", res.summary)
+        self.assertEqual((res.alignment.skip_a, res.alignment.skip_b), (1, 0))
+        self.assertEqual(res.alignment.cyc_offset, 1)
+        self.assertEqual(res.to_dict()["alignment"]["skip_a"], 1)
+
+    def test_a_split_after_the_skew_is_still_found(self):
+        a = self._stream(split_at=40)
+        b = self._stream(cyc0=999)
+        res = compare_streams(iter(a), iter(b[1:]), region="ntsc", align_window=20)
+        self.assertEqual((res.alignment.skip_a, res.alignment.skip_b), (1, 0))
+        self.assertNotIn(res.classification, ("identical", "constant_offset"))
+        self.assertEqual(res.index, 39)
+
+    def test_windows_on_the_same_instruction_are_not_skewed(self):
+        a = self._stream()
+        res = compare_streams(iter(a), iter(list(a)), region="ntsc", align_window=20)
+        self.assertEqual(res.classification, "identical", res.summary)
+        self.assertEqual((res.alignment.skip_a, res.alignment.skip_b), (0, 0))
+
+
+class BlockDigestTests(unittest.TestCase):
+    """tracediff/blocks.py: digests that two emulators' traces of one execution share."""
+
+    @staticmethod
+    def _records(n, cyc0=7, p=0x24, stretch_at=None):
+        recs, cyc = [], cyc0
+        for i in range(n):
+            recs.append(TraceRecord(pc=0x8000 + (i % 7), a=i & 0xFF, x=1, y=2, p=p, sp=0xFD,
+                                    scanline=0, dot=0, cyc=cyc))
+            cyc += 3 if i == stretch_at else 2
+        return recs
+
+    def test_digest_ignores_cycle_numbering_and_unused_p_bits(self):
+        a = blocks.digest_records(self._records(40), 8)
+        self.assertEqual(len(a), 5)
+        b = blocks.digest_records(self._records(40, cyc0=8, p=0x04), 8)
+        self.assertEqual(a, b)
+        self.assertIsNone(blocks.first_differing_block(a, b))
+        text = blocks.format_blocks(a)
+        self.assertEqual(blocks.parse_blocks(text), a)
+
+    def test_first_differing_block_finds_one_cycle_drift(self):
+        a = blocks.digest_records(self._records(40), 8)
+        b = blocks.digest_records(self._records(40, stretch_at=20), 8)
+        # Instruction 21 starts one cycle late: block 21 // 8 = 2.
+        self.assertEqual(blocks.first_differing_block(a, b), (2, 0, 0))
+
+    def test_pc_only_digest_sees_control_flow_not_registers(self):
+        a = blocks.digest_records(self._records(40), 8, fields="pc")
+        b = blocks.digest_records(self._records(40, stretch_at=20, p=0x05), 8, fields="pc")
+        self.assertIsNone(blocks.first_differing_block(a, b))
+        moved = self._records(40)
+        moved[20] = moved[20]._replace(pc=0x9000)
+        self.assertEqual(blocks.first_differing_block(a, blocks.digest_records(moved, 8, fields="pc")), (2, 0, 0))
+        with self.assertRaises(ValueError):
+            blocks.BlockDigest(8, fields="regs")
+
+    def test_run_mesen_exec_passes_block_output(self):
+        hdr = b"NES\x1a\x01\x00\x00\x00" + b"\x00" * 8
+        with tempfile.TemporaryDirectory() as tmp:
+            rom_path = os.path.join(tmp, "demo.nes")
+            with open(rom_path, "wb") as f:
+                f.write(hdr + bytes(16384))
+            fake_bin = os.path.join(tmp, "install", "Mesen")
+            os.makedirs(os.path.dirname(fake_bin))
+            with open(fake_bin, "wb") as f:
+                f.write(b"not really Mesen\n")
+            captured = {}
+
+            def fake_run(cmd, env=None, capture_output=False, text=False, timeout=None):
+                captured["out"] = env.get("RATNES_TRACE_BLOCKS_OUT")
+                captured["n"] = env.get("RATNES_TRACE_BLOCK_INSNS")
+                captured["fields"] = env.get("RATNES_TRACE_BLOCK_FIELDS")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(td_runner.subprocess, "run", side_effect=fake_run):
+                td_runner.run_mesen_exec(mesen_bin=fake_bin, rom_spec=rom_path, pad_path=None,
+                                         frames=5, out_path=os.path.join(tmp, "o.trace"),
+                                         blocks_out=os.path.join(tmp, "o.blocks"), block_insns=512)
+            self.assertEqual(captured, {"out": os.path.join(tmp, "o.blocks"), "n": "512", "fields": "full"})
+            with mock.patch.object(td_runner.subprocess, "run", side_effect=fake_run):
+                td_runner.run_mesen_exec(mesen_bin=fake_bin, rom_spec=rom_path, pad_path=None,
+                                         frames=5, out_path=os.path.join(tmp, "o.trace"),
+                                         blocks_out=os.path.join(tmp, "o.blocks"), block_fields="pc")
+            self.assertEqual(captured["fields"], "pc")
+
+
+class BatchRatnesTests(unittest.TestCase):
+    def test_batch_passes_the_movie_region(self):
+        # A PAL-header ROM traced as NTSC: `ratnes run` refuses the movie unless --region is
+        # given, which left the trace empty.
+        import subprocess
+        import tarfile
+        with tempfile.TemporaryDirectory() as tmp:
+            rom_path = os.path.join(tmp, "pal.nes")
+            with open(rom_path, "wb") as f:
+                f.write(b"NES\x1a\x01\x00\x00\x00\x00\x01" + b"\x00" * 6 + bytes(16384))
+            argv_path = os.path.join(tmp, "argv.txt")
+            fake = os.path.join(tmp, "ratnes")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n" f"echo \"$@\" > {argv_path}\n")
+            os.chmod(fake, 0o755)
+            manifest = os.path.join(tmp, "jobs.json")
+            with open(manifest, "w") as f:
+                json.dump([{"id": "j", "builder_rom": rom_path, "frames": 2, "region": "ntsc"}], f)
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            out = subprocess.run([sys.executable, "-m", "tools.compare.tracediff", "batch-ratnes", manifest,
+                                  "--ratnes", fake], cwd=root, capture_output=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            with open(argv_path) as f:
+                argv = f.read().split()
+            self.assertIn("--region", argv)
+            self.assertEqual(argv[argv.index("--region") + 1], "ntsc")
+            with tarfile.open(fileobj=io.BytesIO(out.stdout), mode="r:gz") as tf:
+                self.assertIn("j.ratnes.trace", tf.getnames())
+
+
 class RunnerHelperTests(unittest.TestCase):
     def test_make_rnm_movie(self):
         pad = common.PadFile(headers={}, frames=[
@@ -286,25 +461,44 @@ class RunnerHelperTests(unittest.TestCase):
             with open(rom_path, "wb") as f:
                 f.write(rom_bytes)
             out_path = os.path.join(tmp, "out.trace")
+            install = os.path.join(tmp, "install")
+            os.makedirs(install)
+            fake_bin = os.path.join(install, "Mesen")
+            with open(fake_bin, "wb") as f:
+                f.write(b"not really Mesen\n")
             captured = {}
 
             def fake_run(cmd, env=None, capture_output=False, text=False, timeout=None):
                 captured["cmd"] = list(cmd)
                 captured["timeout"] = timeout
+                captured["home_files"] = sorted(os.listdir(os.path.dirname(cmd[0])))
+                captured["start"] = env["RATNES_MESEN_START"]
+                captured["reset_lead"] = env["RATNES_MESEN_RESET_LEAD"]
+                captured["ppu_reset"] = [c for c in cmd if c.startswith("--nes.disablePpuReset=")]
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             with mock.patch.object(td_runner.subprocess, "run", side_effect=fake_run):
                 td_runner.run_mesen_exec(
-                    mesen_bin="/fake/Mesen",
+                    mesen_bin=fake_bin,
                     rom_spec=rom_path,
                     pad_path=None,
                     frames=5,
                     out_path=out_path,
                     timeout=450,
+                    mesen_start="ratnes",
+                    reset_wiring="ignored",
                 )
 
-            self.assertEqual(captured["cmd"][:3], ["/fake/Mesen", "--testrunner", "--timeout=450"])
+            self.assertEqual(captured["cmd"][1:3], ["--testrunner", "--timeout=450"])
+            self.assertEqual(captured["ppu_reset"], ["--nes.disablePpuReset=true"])
             self.assertEqual(captured["timeout"], 480)
+            # A new, empty Mesen home per run, removed afterwards (mesen_home.py).
+            self.assertNotEqual(os.path.dirname(captured["cmd"][0]), install)
+            self.assertEqual(captured["home_files"], ["Mesen", "settings.json"])
+            self.assertFalse(os.path.exists(os.path.dirname(captured["cmd"][0])))
+            self.assertEqual(captured["start"], "19/8")
+            # Without a pad the lead is mesen_trace.DEFAULT_RESET_LEAD.
+            self.assertEqual(captured["reset_lead"], "2")
 
 
 if __name__ == "__main__":

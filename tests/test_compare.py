@@ -16,6 +16,7 @@ if COMPARE_DIR not in sys.path:
 
 import common  # noqa: E402
 import diff as trace_diff  # noqa: E402
+import mesen_home  # noqa: E402
 import mesen_trace  # noqa: E402
 import ratnes_trace  # noqa: E402
 
@@ -286,6 +287,126 @@ class TestRatnesTrace(unittest.TestCase):
             self.assertEqual(raw_s[:8], b"\x00\x00\x00\x00\xFF\xFF\xFF\xFF")
 
 
+def _reset_counter_rom() -> bytes:
+    """NROM whose reset handler increments $01 (which a reset leaves alone) and spins."""
+    code = bytes([
+        0x78, 0xD8,              # SEI; CLD
+        0xE6, 0x01,              # INC $01
+        0x4C, 0x04, 0x80,        # loop: JMP loop
+    ])
+    prg = bytearray(code + b"\xEA" * (16384 - len(code)))
+    prg[0x3FFA:0x4000] = bytes([0x00, 0x80, 0x00, 0x80, 0x00, 0x80])
+    return ines(bytes(prg), mapper=0)
+
+
+class TestRatnesResetPoint(unittest.TestCase):
+    """Where ratnes_trace pulls /RST low for a pad line's reset: at scanline 240 of the
+    frame before the line (.fm2, where FCEUX starts a frame) or of the line's own frame
+    (.bk2, BizHawk applies it at the next frame), or, as before sweep 3, at the start of
+    the line's frame after the VBL flag and NMI edge (`vblank`)."""
+
+    def test_reset_plan(self):
+        frames = [common.PadFrame(0, 0)] * 8
+        frames[0] = common.PadFrame(0, 0, True)
+        frames[4] = common.PadFrame(0, 0, True)
+        plan = ratnes_trace._reset_plan
+        # A reset on the first line has no frame before it: it falls back to `reset`.
+        self.assertEqual(plan(frames, 8, 0, "fm2"), ({0}, {3}))
+        self.assertEqual(plan(frames, 8, 0, "bk2"), (set(), {0, 4}))
+        self.assertEqual(plan(frames, 8, 0, "vblank"), ({0, 4}, set()))
+        self.assertEqual(plan(frames, 8, 2, "fm2"), (set(), {1, 5}))
+        pad = common.PadFile(headers={"format": "bk2"}, frames=frames)
+        self.assertEqual(ratnes_trace._resolve_reset_point("auto", pad), "bk2")
+        self.assertEqual(ratnes_trace._resolve_reset_point("auto", common.PadFile({}, frames)), "fm2")
+        with self.assertRaises(ValueError):
+            ratnes_trace._resolve_reset_point("famicom", pad)
+
+    def test_late_reset_lands_at_the_requested_dot(self):
+        class FakePipe:
+            """Answers step_cycles and step_n like `ratnes pipe` on NTSC: 3 dots a cycle,
+            frames ending at (241, 1); records where /RST went low."""
+
+            def __init__(self, scanline, dot):
+                self.pos = scanline * 341 + dot
+                self.resets = []
+                self.stdin = self
+                self.stdout = self
+                self.stderr = None
+                self.replies = []
+
+            def where(self):
+                return divmod(self.pos % (262 * 341), 341)
+
+            def write(self, data):
+                parts = data.decode().split()
+                if parts[0] == "step_cycles":
+                    if parts[-1] == "reset":
+                        self.resets.append(self.where())
+                    self.pos += 3 * int(parts[1])
+                    sl, dot = self.where()
+                    self.replies.append(f"ok cycles {parts[1]} 0 0 {sl} {dot}\n")
+                else:
+                    while self.where() != (241, 1):
+                        self.pos += 1
+                    self.replies.append("ok stepped 1 0 0\n")
+
+            def flush(self):
+                pass
+
+            def readline(self):
+                return self.replies.pop(0).encode()
+
+        for start, target in (((241, 4), (240, 0)), ((241, 4), (239, 305)), ((0, 2), (240, 0))):
+            pipe = FakePipe(*start)
+            ratnes_trace._frame_with_late_reset(pipe, 0, 0, "ntsc", target)
+            self.assertEqual(len(pipe.resets), 1)
+            sl, dot = pipe.resets[0]
+            # The first cycle that ends at or after the target dot.
+            self.assertEqual(sl, target[0])
+            self.assertTrue(target[1] <= dot < target[1] + 3, (start, target, pipe.resets))
+            self.assertEqual(pipe.where(), (241, 1))
+        self.assertEqual(ratnes_trace.parse_reset_at("239,305"), (239, 305))
+        with self.assertRaises(ValueError):
+            ratnes_trace.parse_reset_at("239")
+
+    def test_power_on_phase_reaches_the_movie_header(self):
+        plain = ratnes_trace._make_rnm_power_on("ntsc", "fill", 0, 0, 0xEE, 0xFF)
+        self.assertNotIn("get-first", plain)
+        self.assertNotIn("dot-offset", plain)
+        phased = ratnes_trace._make_rnm_power_on("ntsc", "fill", 0, 0, 0xEE, 0xFF, 1, 2)
+        self.assertIn("power-on.get-first 1\n", phased)
+        self.assertIn("power-on.dot-offset 2\n", phased)
+        with tempfile.TemporaryDirectory() as tmp:
+            rom_path, pad_path = _demo_rom_and_pad(tmp)
+            with self.assertRaises(ValueError):
+                ratnes_trace.run_trace("/nonexistent", rom_path, pad_path, os.path.join(tmp, "x"), get_first=2)
+
+    def test_reset_point_moves_the_handler(self):
+        if not os.path.exists(RATNES):
+            self.skipTest(f"missing ratnes binary at {RATNES}")
+        with tempfile.TemporaryDirectory() as tmp:
+            rom_path = os.path.join(tmp, "reset.nes")
+            with open(rom_path, "wb") as f:
+                f.write(_reset_counter_rom())
+            frames = [common.PadFrame(0, 0)] * 8
+            frames[4] = common.PadFrame(0, 0, True)
+            pad_path = os.path.join(tmp, "reset.pad")
+            common.write_pad_file(pad_path, common.PadFile(headers={}, frames=frames))
+            first = {}
+            for point in ("fm2", "bk2", "vblank"):
+                prefix = os.path.join(tmp, point)
+                ratnes_trace.run_trace(RATNES, rom_path, pad_path, prefix, reset_point=point)
+                raw, meta = common.read_ramtrace(prefix)
+                self.assertEqual(meta["power_on"]["reset_point"], point)
+                counts = [raw[k * common.RAM_SIZE + 1] for k in range(8)]
+                self.assertEqual(counts[0], 1)
+                self.assertEqual(counts[-1], 2)
+                first[point] = counts.index(2)
+            # fm2: /RST at scanline 240 of frame 3, so the handler has run when frame 3's
+            # sample is taken at the next start of vblank; bk2 and vblank: in frame 4.
+            self.assertEqual(first, {"fm2": 3, "bk2": 4, "vblank": 4})
+
+
 class TestCompareMulti(unittest.TestCase):
     def test_stack_only_vs_nonstack(self):
         base = [_ram_with({0x10: i}) for i in range(20)]
@@ -319,8 +440,8 @@ class TestCompareMulti(unittest.TestCase):
         self.assertEqual(len(res["primary_lead"]["window"]), 5)
 
     def test_smb_ending_and_ram_changes(self):
-        frames = [_ram_with({0x0770: 1, 0x075F: 0, 0x0760: 0}) for _ in range(5)]
-        frames.append(_ram_with({0x0770: 2, 0x075F: 7, 0x0760: 3}))
+        frames = [_ram_with({0x0770: 1, 0x075F: 0, 0x075C: 0}) for _ in range(5)]
+        frames.append(_ram_with({0x0770: 2, 0x075F: 7, 0x075C: 3}))
         raw, _ = _make_trace(frames)
         end = compare_multi.check_smb_ending(raw)
         self.assertTrue(end["reached_ending"])
@@ -329,6 +450,126 @@ class TestCompareMulti(unittest.TestCase):
         self.assertTrue(compare_multi.ram_changes_after_frame2(raw))
         flat, _ = _make_trace([_ram_with({0x00: 1})] * 10)
         self.assertFalse(compare_multi.ram_changes_after_frame2(flat))
+
+
+def _cart_crate_mappers():
+    """Mapper numbers of the top-level arms of `build_board` in crates/cart/src/lib.rt."""
+    import re
+    with open(os.path.join(ROOT, "crates", "cart", "src", "lib.rt"), encoding="utf-8") as f:
+        src = f.read()
+    body = src[src.index("fn build_board("):]
+    body = body[:body.index("other => Err(CartError::UnsupportedMapper")]
+    first = re.search(r"^( +)0 => Ok\(Board::Nrom\)", body, re.M)
+    indent = first.group(1)
+    out = set()
+    for m in re.finditer(r"^" + indent + r"(\d+(?: \| \d+)*) =>", body, re.M):
+        out.update(int(x) for x in m.group(1).split(" | "))
+    return out
+
+
+class TestSupportedMappers(unittest.TestCase):
+    """The sweeps must cover every board the cartridge crate builds."""
+
+    def test_shared_list_matches_the_cart_crate(self):
+        crate = _cart_crate_mappers()
+        self.assertIn(180, crate)
+        self.assertEqual(set(common.SUPPORTED_MAPPERS), crate)
+
+    def test_sweep_and_corpus_tools_use_the_shared_list(self):
+        import boot_sweep
+        import commercial
+        corpus_dir = os.path.join(COMPARE_DIR, "corpus")
+        if corpus_dir not in sys.path:
+            sys.path.insert(0, corpus_dir)
+        import build_manifests
+        expected = set(common.SUPPORTED_MAPPERS)
+        self.assertEqual(published.SUPPORTED_MAPPERS, expected)
+        self.assertEqual(build_manifests.SUPPORTED_MAPPERS, expected)
+        self.assertEqual(commercial.SUPPORTED_MAPPERS, {str(m) for m in expected})
+        self.assertTrue(boot_sweep.NEW_MAPPERS <= expected)
+
+    def test_boot_sweep_mapper_filter(self):
+        import boot_sweep
+        self.assertIsNone(boot_sweep.parse_mappers(""))
+        self.assertEqual(boot_sweep.parse_mappers("5, 118,180"), {5, 118, 180})
+        with self.assertRaises(ValueError):
+            boot_sweep.parse_mappers("5,8")
+
+
+class TestSmbEndCondition(unittest.TestCase):
+    """The verdict is the strict end condition of docs/optimality.md:
+    $0770 == 2, $075F == 7 and $075C == 3. The old mode-and-world pair is
+    reported on its own and never decides."""
+
+    def test_mode_two_in_world_eight_level_one_is_not_a_finish(self):
+        frames = [_ram_with({0x0770: 1, 0x075F: 6, 0x075C: 3}) for _ in range(3)]
+        frames += [_ram_with({0x0770: 2, 0x075F: 7, 0x075C: 0}) for _ in range(3)]
+        raw, _ = _make_trace(frames)
+        end = compare_multi.check_smb_ending(raw)
+        self.assertFalse(end["reached_ending"])
+        self.assertIsNone(end["ending_frame"])
+        self.assertTrue(end["legacy_pair"]["reached"])
+        self.assertEqual(end["legacy_pair"]["frame"], 3)
+        self.assertEqual(end["final_state"], {"0770": "0x02", "075F": "0x07", "075C": "0x00"})
+
+    def test_mode_two_in_world_eight_level_four_finishes_under_both(self):
+        frames = [_ram_with({0x0770: 1, 0x075F: 7, 0x075C: 3}) for _ in range(4)]
+        frames += [_ram_with({0x0770: 2, 0x075F: 7, 0x075C: 3}) for _ in range(2)]
+        raw, _ = _make_trace(frames)
+        end = compare_multi.check_smb_ending(raw)
+        self.assertTrue(end["reached_ending"])
+        self.assertEqual(end["ending_frame"], 4)
+        self.assertTrue(end["legacy_pair"]["reached"])
+        self.assertEqual(end["legacy_pair"]["frame"], 4)
+
+    def test_legacy_pair_is_reported_separately(self):
+        raw, _ = _make_trace([_ram_with({0x0770: 1}) for _ in range(3)])
+        end = compare_multi.check_smb_ending(raw)
+        self.assertEqual(end["endpoint"], "$0770 == 2, $075F == 7, $075C == 3")
+        self.assertEqual(end["legacy_pair"], {"test": "$0770 == 2, $075F == 7", "reached": False, "frame": None})
+        self.assertFalse(end["reached_ending"])
+
+    # The next four cases set only the three end-condition bytes and fill the
+    # rest of the 2 KiB sample with one value, so no other byte, whatever it
+    # holds, can make or block a finish.
+    @staticmethod
+    def _sample(mode, world, level, fill):
+        return _ram_with({0x0770: mode, 0x075F: world, 0x075C: level}, fill=fill)
+
+    def test_level_is_required(self):
+        raw = self._sample(2, 7, 0, fill=3)
+        end = compare_multi.check_smb_ending(raw)
+        self.assertFalse(end["reached_ending"])
+        self.assertIsNone(end["ending_frame"])
+
+    def test_all_three_bytes_must_hold_in_the_same_sample(self):
+        # Each of the first three records misses one byte; nothing is combined
+        # across records, so the first finish is the fourth record.
+        raw = (self._sample(2, 7, 0, fill=3) + self._sample(1, 7, 3, fill=3)
+               + self._sample(2, 6, 3, fill=3) + self._sample(2, 7, 3, fill=0))
+        self.assertEqual(compare_multi.check_smb_ending(raw)["ending_frame"], 3)
+
+    def test_level_byte_alone_decides_the_level(self):
+        # Every other byte is 0: the level still reads as the fourth.
+        end = compare_multi.check_smb_ending(self._sample(2, 7, 3, fill=0))
+        self.assertEqual(end["ending_frame"], 0)
+        self.assertEqual(end["max_world_level"], "8-4")
+        self.assertEqual(end["transitions"], [(0, 2, 8, 4)])
+
+    def test_other_bytes_do_not_advance_the_displayed_level(self):
+        # Other RAM changes between the samples; the displayed level does not.
+        raw = self._sample(1, 0, 1, fill=1) + self._sample(1, 0, 1, fill=2)
+        self.assertEqual(compare_multi.check_smb_ending(raw)["transitions"], [(0, 1, 1, 2)])
+
+    def test_only_the_end_condition_bytes_are_named(self):
+        # Content rule: the check may name only the three bytes of the end
+        # condition, and no other game RAM address.
+        import re
+        path = os.path.join(SWEEP_DIR, "compare_multi.py")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        named = {int(h, 16) for h in re.findall(r"(?:0x|\$)0?(7[0-9A-Fa-f]{2})\b", text)}
+        self.assertEqual(named, {0x0770, 0x075F, 0x075C})
 
 
 class TestRomHeaderRegion(unittest.TestCase):
@@ -420,18 +661,33 @@ class TestCopiedVerdicts(unittest.TestCase):
                     stale.append(f"{name}:{number} {cols[0]}: {seen} != {want}")
         self.assertEqual(stale, [])
 
+def _fake_mesen_install(tmp: str) -> str:
+    """A stand-in Mesen executable in its own folder (never run: subprocess is mocked)."""
+    install = os.path.join(tmp, "install")
+    os.makedirs(install)
+    exe = os.path.join(install, "Mesen")
+    with open(exe, "wb") as f:
+        f.write(b"not really Mesen\n")
+    return exe
+
+
+def _demo_rom_and_pad(tmp: str, frames: int = 3):
+    rom_path = os.path.join(tmp, "demo.nes")
+    with open(rom_path, "wb") as f:
+        f.write(ines(b"\xEA"))
+    pad_path = os.path.join(tmp, "demo.pad")
+    common.write_pad_file(
+        pad_path,
+        common.PadFile(headers={}, frames=[common.PadFrame(0, 0)] * frames),
+    )
+    return rom_path, pad_path
+
+
 class TestMesenTraceTimeout(unittest.TestCase):
     def test_run_trace_passes_mesen_timeout_flag(self):
-        rom = ines(b"\xEA")
         with tempfile.TemporaryDirectory() as tmp:
-            rom_path = os.path.join(tmp, "demo.nes")
-            with open(rom_path, "wb") as f:
-                f.write(rom)
-            pad_path = os.path.join(tmp, "demo.pad")
-            common.write_pad_file(
-                pad_path,
-                common.PadFile(headers={}, frames=[common.PadFrame(0, 0)] * 3),
-            )
+            fake_bin = _fake_mesen_install(tmp)
+            rom_path, pad_path = _demo_rom_and_pad(tmp)
             out_prefix = os.path.join(tmp, "demo.mesen")
             captured = {}
 
@@ -446,15 +702,283 @@ class TestMesenTraceTimeout(unittest.TestCase):
 
             with mock.patch.object(mesen_trace.subprocess, "run", side_effect=fake_run):
                 mesen_trace.run_trace(
-                    mesen_bin="/fake/Mesen",
+                    mesen_bin=fake_bin,
                     rom_spec=rom_path,
                     pad_path=pad_path,
                     out_prefix=out_prefix,
                     timeout=600,
                 )
 
-            self.assertEqual(captured["cmd"][:3], ["/fake/Mesen", "--testrunner", "--timeout=600"])
+            self.assertEqual(captured["cmd"][1:3], ["--testrunner", "--timeout=600"])
+            self.assertEqual(os.path.basename(captured["cmd"][0]), "Mesen")
             self.assertEqual(captured["timeout"], 630)
+
+
+class TestMesenIsolation(unittest.TestCase):
+    """Mesen 2.1.1 keeps battery saves in its home folder and loads them into the
+    next run of a ROM with the same file name. Every Mesen run the tools make
+    must start from a new, empty home, and leave nothing behind."""
+
+    def test_each_run_gets_a_new_empty_home_that_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = _fake_mesen_install(tmp)
+            rom_path, pad_path = _demo_rom_and_pad(tmp)
+            seen = []
+
+            def fake_run(cmd, env=None, capture_output=False, text=False, timeout=None):
+                home = os.path.dirname(cmd[0])
+                with open(os.path.join(home, "settings.json"), encoding="utf-8") as f:
+                    settings = json.load(f)
+                seen.append({
+                    "home": home,
+                    "files": sorted(os.listdir(home)),
+                    "settings": settings,
+                    "start": env["RATNES_MESEN_START"],
+                })
+                # What Mesen does with a battery cartridge: write its save in its home.
+                os.makedirs(os.path.join(home, "Saves"))
+                with open(os.path.join(home, "Saves", "demo.sav"), "wb") as f:
+                    f.write(b"\x42" * 8192)
+                with open(env["RATNES_TRACE_OUT"], "wb") as f:
+                    f.write(b"\x00" * (3 * common.RAM_SIZE))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(mesen_trace.subprocess, "run", side_effect=fake_run):
+                for k in range(2):
+                    mesen_trace.run_trace(
+                        mesen_bin=fake_bin, rom_spec=rom_path, pad_path=pad_path,
+                        out_prefix=os.path.join(tmp, f"run{k}"), timeout=60,
+                    )
+
+            self.assertEqual(len(seen), 2)
+            self.assertNotEqual(seen[0]["home"], seen[1]["home"])
+            for run in seen:
+                self.assertNotEqual(run["home"], os.path.dirname(fake_bin))
+                self.assertEqual(run["files"], ["Mesen", "settings.json"])
+                self.assertTrue(run["settings"]["Debug"]["ScriptWindow"]["AllowIoOsAccess"])
+                self.assertEqual(run["start"], "")
+                self.assertFalse(os.path.exists(run["home"]))
+            self.assertEqual(os.listdir(os.path.dirname(fake_bin)), ["Mesen"])
+            meta = json.load(open(os.path.join(tmp, "run1.ramtrace.json"), encoding="utf-8"))
+            self.assertEqual(meta["power_on"]["mesen_start"], "mesen default")
+
+    def test_home_copies_nothing_from_a_portable_install(self):
+        # A portable install keeps settings and saves beside its executable.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = _fake_mesen_install(tmp)
+            install = os.path.dirname(fake_bin)
+            os.makedirs(os.path.join(install, "Saves"))
+            with open(os.path.join(install, "Saves", "demo.sav"), "wb") as f:
+                f.write(b"\x42")
+            with open(os.path.join(install, "settings.json"), "w", encoding="utf-8") as f:
+                f.write('{"Preferences": {"OverrideSaveDataFolder": true}}')
+            with mesen_home.isolated_mesen(fake_bin) as exe:
+                home = os.path.dirname(exe)
+                self.assertEqual(sorted(os.listdir(home)), ["Mesen", "settings.json"])
+                with open(exe, "rb") as f:
+                    self.assertEqual(f.read(), b"not really Mesen\n")
+                with open(os.path.join(home, "settings.json"), encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), mesen_home.HOME_SETTINGS)
+            self.assertFalse(os.path.exists(home))
+            self.assertEqual(sorted(os.listdir(install)), ["Mesen", "Saves", "settings.json"])
+
+    def test_home_is_removed_when_the_run_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = _fake_mesen_install(tmp)
+            with self.assertRaises(RuntimeError):
+                with mesen_home.isolated_mesen(fake_bin) as exe:
+                    home = os.path.dirname(exe)
+                    raise RuntimeError("Mesen crashed")
+            self.assertFalse(os.path.exists(home))
+
+    def test_missing_executable_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                mesen_home.make_home(os.path.join(tmp, "no-such-Mesen"))
+
+    def test_mesen_start_option(self):
+        self.assertIsNone(mesen_trace.parse_mesen_start(None))
+        self.assertIsNone(mesen_trace.parse_mesen_start(""))
+        self.assertIsNone(mesen_trace.parse_mesen_start("mesen"))
+        self.assertEqual(mesen_trace.parse_mesen_start("ratnes"), (19, 8))
+        self.assertEqual(mesen_trace.parse_mesen_start("21/7"), (21, 7))
+        for bad in ("21", "21/x", "400/7", "-1/7"):
+            with self.assertRaises(ValueError):
+                mesen_trace.parse_mesen_start(bad)
+        self.assertEqual(mesen_trace.mesen_start_env((19, 8)), "19/8")
+        self.assertEqual(mesen_trace.mesen_start_env(None), "")
+
+    def test_mesen_start_reaches_the_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = _fake_mesen_install(tmp)
+            rom_path, pad_path = _demo_rom_and_pad(tmp)
+            starts = []
+
+            def fake_run(cmd, env=None, capture_output=False, text=False, timeout=None):
+                starts.append(env["RATNES_MESEN_START"])
+                with open(env["RATNES_TRACE_OUT"], "wb") as f:
+                    f.write(b"\x00" * (3 * common.RAM_SIZE))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(mesen_trace.subprocess, "run", side_effect=fake_run):
+                meta = mesen_trace.run_trace(
+                    mesen_bin=fake_bin, rom_spec=rom_path, pad_path=pad_path,
+                    out_prefix=os.path.join(tmp, "s"), timeout=60, mesen_start="ratnes",
+                )
+            self.assertEqual(starts, ["19/8"])
+            self.assertEqual(meta["power_on"]["mesen_start"], "19/8")
+
+    def test_real_mesen_battery_save_does_not_reach_the_next_run(self):
+        """Live check of the round-1 fault (skips without Mesen): a battery
+        cartridge copies $6000 to $00 and then writes $42 to $6000. Run twice
+        under the same file name, both runs must read $00 from empty save RAM."""
+        mesen_bin = common.env_path("RATNES_REF_MESEN", common.DEFAULT_REF_MESEN)
+        if not os.path.isfile(mesen_bin):
+            self.skipTest("Mesen 2.1.1 not installed (set RATNES_REF_MESEN)")
+        code = bytes([
+            0x78, 0xD8,              # SEI; CLD
+            0xAD, 0x00, 0x60,        # LDA $6000
+            0x85, 0x00,              # STA $00
+            0xA9, 0x42,              # LDA #$42
+            0x8D, 0x00, 0x60,        # STA $6000
+            0x4C, 0x0C, 0x80,        # loop: JMP loop
+        ])
+        prg = bytearray(code + b"\xEA" * (16384 - len(code)))
+        prg[0x3FFA:0x4000] = bytes([0x00, 0x80, 0x00, 0x80, 0x00, 0x80])
+        with tempfile.TemporaryDirectory() as tmp:
+            rom_path = os.path.join(tmp, "battery.nes")
+            with open(rom_path, "wb") as f:
+                f.write(ines(bytes(prg), mapper=0, flags6=0x02))
+            pad_path = os.path.join(tmp, "idle.pad")
+            common.write_pad_file(
+                pad_path, common.PadFile(headers={}, frames=[common.PadFrame(0, 0)] * 4)
+            )
+            seen = []
+            for k in range(2):
+                prefix = os.path.join(tmp, f"run{k}")
+                mesen_trace.run_trace(mesen_bin, rom_path, pad_path, prefix, timeout=60)
+                raw, _ = common.read_ramtrace(prefix)
+                seen.append(raw[-common.RAM_SIZE])
+            self.assertEqual(seen, [0x00, 0x00])
+
+
+class TestMesenResetLead(unittest.TestCase):
+    """A pad reset reaches Mesen through emu.reset(). Mesen 2.1.1 latches the request
+    at the next input poll and resets at the end of that frame (scanline 240), then
+    fires one more input poll at the top of the picture. trace.lua must not count
+    that poll as a frame. `reset_lead` requests the reset that many frames early."""
+
+    def test_reset_lead_reaches_the_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = _fake_mesen_install(tmp)
+            rom_path, pad_path = _demo_rom_and_pad(tmp)
+            leads = []
+
+            def fake_run(cmd, env=None, capture_output=False, text=False, timeout=None):
+                leads.append(env["RATNES_MESEN_RESET_LEAD"])
+                with open(env["RATNES_TRACE_OUT"], "wb") as f:
+                    f.write(b"\x00" * (3 * common.RAM_SIZE))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(mesen_trace.subprocess, "run", side_effect=fake_run):
+                meta = mesen_trace.run_trace(
+                    mesen_bin=fake_bin, rom_spec=rom_path, pad_path=pad_path,
+                    out_prefix=os.path.join(tmp, "s"), timeout=60,
+                )
+                mesen_trace.run_trace(
+                    mesen_bin=fake_bin, rom_spec=rom_path, pad_path=pad_path,
+                    out_prefix=os.path.join(tmp, "s0"), timeout=60, reset_lead=0,
+                )
+                with self.assertRaises(ValueError):
+                    mesen_trace.run_trace(
+                        mesen_bin=fake_bin, rom_spec=rom_path, pad_path=pad_path,
+                        out_prefix=os.path.join(tmp, "s2"), timeout=60, reset_lead=-1,
+                    )
+                pad, _ = common.read_pad_file(pad_path)
+                bk2_pad = os.path.join(tmp, "bk2.pad")
+                common.write_pad_file(bk2_pad, common.PadFile(headers={"format": "bk2"}, frames=pad.frames))
+                meta_bk2 = mesen_trace.run_trace(
+                    mesen_bin=fake_bin, rom_spec=rom_path, pad_path=bk2_pad,
+                    out_prefix=os.path.join(tmp, "s3"), timeout=60,
+                )
+            # By default Mesen resets where the movie's emulator does: at the end of the
+            # frame before an .fm2 reset line (FCEUX), at the end of a .bk2 reset line's own
+            # frame (BizHawk).
+            self.assertEqual(leads, ["2", "0", "1"])
+            self.assertEqual(meta["power_on"]["mesen_reset_lead"], 2)
+            self.assertEqual(meta_bk2["power_on"]["mesen_reset_lead"], 1)
+
+    def test_reset_wiring_sets_mesen_ppu_reset(self):
+        """front-loader (NES-001) lets Mesen's reset restart the PPU; ignored keeps it
+        running, as on a Famicom or an NES-101."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = _fake_mesen_install(tmp)
+            rom_path, pad_path = _demo_rom_and_pad(tmp)
+            flags = []
+
+            def fake_run(cmd, env=None, capture_output=False, text=False, timeout=None):
+                flags.append([c for c in cmd if c.startswith("--nes.disablePpuReset=")])
+                with open(env["RATNES_TRACE_OUT"], "wb") as f:
+                    f.write(b"\x00" * (3 * common.RAM_SIZE))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(mesen_trace.subprocess, "run", side_effect=fake_run):
+                metas = [
+                    mesen_trace.run_trace(
+                        mesen_bin=fake_bin, rom_spec=rom_path, pad_path=pad_path,
+                        out_prefix=os.path.join(tmp, f"w{i}"), timeout=60, **kw,
+                    )
+                    for i, kw in enumerate(({}, {"reset_wiring": "ignored"}))
+                ]
+                with self.assertRaises(ValueError):
+                    mesen_trace.run_trace(
+                        mesen_bin=fake_bin, rom_spec=rom_path, pad_path=pad_path,
+                        out_prefix=os.path.join(tmp, "bad"), timeout=60, reset_wiring="famicom",
+                    )
+            self.assertEqual(flags, [["--nes.disablePpuReset=false"], ["--nes.disablePpuReset=true"]])
+            self.assertEqual([m["power_on"]["reset_wiring"] for m in metas], ["front-loader", "ignored"])
+
+    def test_real_mesen_applies_a_reset_one_frame_after_the_request(self):
+        """Live check (skips without Mesen): the reset handler increments $01, which a
+        reset leaves alone. With the reset on pad line 4, the first sample showing the
+        second pass through the handler is frame 5 at lead 0, frame 4 at lead 1 and
+        frame 3 at lead 2, and the reset adds no sample (before the fix, lead 0 showed
+        it at frame 6, because the reset's extra poll was sampled and took a pad line)."""
+        mesen_bin = common.env_path("RATNES_REF_MESEN", common.DEFAULT_REF_MESEN)
+        if not os.path.isfile(mesen_bin):
+            self.skipTest("Mesen 2.1.1 not installed (set RATNES_REF_MESEN)")
+        with tempfile.TemporaryDirectory() as tmp:
+            rom_path = os.path.join(tmp, "reset.nes")
+            with open(rom_path, "wb") as f:
+                f.write(_reset_counter_rom())
+            frames = [common.PadFrame(0, 0)] * 8
+            frames[4] = common.PadFrame(0, 0, True)
+            pad_path = os.path.join(tmp, "reset.pad")
+            common.write_pad_file(pad_path, common.PadFile(headers={}, frames=frames))
+            first = {}
+            for lead in (0, 1, 2):
+                prefix = os.path.join(tmp, f"lead{lead}")
+                mesen_trace.run_trace(mesen_bin, rom_path, pad_path, prefix, timeout=60,
+                                      reset_lead=lead)
+                raw, _ = common.read_ramtrace(prefix)
+                counts = [raw[k * common.RAM_SIZE + 1] for k in range(8)]
+                self.assertEqual(counts[0], 1)
+                first[lead] = counts.index(2)
+            self.assertEqual(first, {0: 5, 1: 4, 2: 3})
+
+            # A reset on line 2 at lead 2 is requested before the first poll; one on
+            # line 1 cannot be requested in time and is counted, not dropped silently.
+            for line, want_first, want_early in ((2, 1, "0"), (1, None, "1")):
+                frames = [common.PadFrame(0, 0)] * 8
+                frames[line] = common.PadFrame(0, 0, True)
+                common.write_pad_file(pad_path, common.PadFile(headers={}, frames=frames))
+                prefix = os.path.join(tmp, f"early{line}")
+                meta = mesen_trace.run_trace(mesen_bin, rom_path, pad_path, prefix, timeout=60,
+                                             reset_lead=2)
+                raw, _ = common.read_ramtrace(prefix)
+                counts = [raw[k * common.RAM_SIZE + 1] for k in range(8)]
+                self.assertEqual(counts.index(2) if 2 in counts else None, want_first)
+                self.assertEqual(meta["mesen_log"]["resets_too_early"], want_early)
 
 
 class TestPublishedPlan(unittest.TestCase):

@@ -33,6 +33,7 @@ for p in (str(ROOT), str(ROOT / "tools" / "compare"), str(ROOT / "tests")):
 import accuracycoin_matrix  # noqa: E402
 import common  # noqa: E402
 import host_screen  # noqa: E402
+import mesen_home  # noqa: E402
 import mesen_trace  # noqa: E402
 from tools.compare.public import run as pub_run  # noqa: E402
 
@@ -55,22 +56,6 @@ def _load_compare_public_verdicts(path: Path) -> Dict[str, str]:
     return out
 
 
-def _ensure_portable_config(mesen_bin: str) -> Path:
-    """Seed settings.json beside Mesen so --testrunner skips the setup wizard.
-
-    In SourMesen/Mesen2 2.1.1 UI/Program.cs, a missing settings.json triggers
-    the GUI configuration wizard even when --testrunner is passed.
-    """
-    mesen_dir = Path(mesen_bin).resolve().parent
-    cfg = mesen_dir / "settings.json"
-    if not cfg.exists():
-        cfg.write_text(
-            json.dumps({"Debug": {"ScriptWindow": {"AllowIoOsAccess": True}}}) + "\n",
-            encoding="utf-8",
-        )
-    return cfg
-
-
 def _run_mesen_once(
     mesen_bin: str,
     rom_path: str,
@@ -87,6 +72,33 @@ def _run_mesen_once(
     timeout: float,
     use_xvfb: bool = False,
     ld_preload: Optional[str] = None,
+) -> Tuple[int, str, str, Dict[str, str], Dict[str, str]]:
+    # Every run gets a new, empty Mesen home (mesen_home.py): no battery save,
+    # debugger workspace or settings file of an earlier run reaches it, and the
+    # user's own Mesen folder and install are never written.
+    with mesen_home.isolated_mesen(mesen_bin) as run_bin:
+        return _run_mesen_in_home(
+            run_bin, rom_path, pad_path, frames, input_offset, region_eff, ram_spec,
+            blargg_reset, wram_out, vram_out, ram_out, log_out, timeout, use_xvfb, ld_preload,
+        )
+
+
+def _run_mesen_in_home(
+    mesen_bin: str,
+    rom_path: str,
+    pad_path: str,
+    frames: int,
+    input_offset: int,
+    region_eff: str,
+    ram_spec: str,
+    blargg_reset: bool,
+    wram_out: Optional[Path],
+    vram_out: Optional[Path],
+    ram_out: Optional[Path],
+    log_out: Path,
+    timeout: float,
+    use_xvfb: bool,
+    ld_preload: Optional[str],
 ) -> Tuple[int, str, str, Dict[str, str], Dict[str, str]]:
     settings = mesen_trace.build_mesen_settings(region_eff, ram_spec)
     # Mesen TestRunner defaults to 100s if --timeout is omitted.
@@ -675,7 +687,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     mesen_bin = os.path.expanduser(args.mesen)
     if not os.path.isfile(mesen_bin):
         raise SystemExit(f"error: Mesen binary not found: {mesen_bin}")
-    _ensure_portable_config(mesen_bin)
 
     verdicts = pub_run._load_expected_verdicts()
     judgments = pub_run._load_suite_judgments()

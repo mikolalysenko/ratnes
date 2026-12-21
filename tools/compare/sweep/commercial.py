@@ -32,10 +32,8 @@ import common  # noqa: E402
 import compare_multi  # noqa: E402
 import mesen_trace  # noqa: E402
 
-SUPPORTED_MAPPERS = {
-    "0", "1", "2", "3", "4", "7",
-    "11", "13", "21", "22", "23", "25", "34", "66", "69", "71",
-}
+# index.tsv holds mapper numbers as text.
+SUPPORTED_MAPPERS = {str(m) for m in common.SUPPORTED_MAPPERS}
 
 
 def make_slug(zip_name: str, mapper: str, sha1: str) -> str:

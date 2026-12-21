@@ -26,10 +26,11 @@
 >   starts, and multicarts) from Mesen 2.1.1 probe leads (flipping only Mesen's initial GET/PUT
 >   parity matches `ratnes` across all `56,782` / `56,254` traced World 3-1 instructions, and one
 >   Mesen orbit completes both runs; another emulator pins nothing).
-> - Separate harness finding: Mesen 2.1.1 on macOS loads persistent `.sav` files from
->   `~/Library/Application Support/Mesen2/Saves/` (ignoring `$HOME`), affecting 11 battery-backed
->   runs (including `#1834` *Wizardry III*, caught directly on a read from the cartridge's PRG-RAM
->   window returning a non-zero stale byte in Mesen vs `$00` in `ratnes`).
+> - Separate harness finding, **fixed in sweep 3**: Mesen 2.1.1 loaded battery saves kept in its
+>   user folder (on macOS it ignores `$HOME`), which reached 11 battery-backed runs (including
+>   `#1834` *Wizardry III*, caught on a read from the cartridge's PRG-RAM window returning a stale
+>   non-zero byte in Mesen against `$00` in `ratnes`). Every Mesen run now starts from a new,
+>   empty home ([compare-sweep.md §0.1](compare-sweep.md#01-harness-changes)).
 
 The [three-reference sweep](compare-sweep.md#5-verified-3-against-1-leads-earliest-first)
 found eleven useful disagreements. All eleven original non-stack RAM diffs reproduced in
@@ -179,12 +180,19 @@ each case. Removing just the reset from both inputs reduces both counts to zero.
 Comparing each machine with **itself** with and without reset, the first non-stack
 change in ratnes is at frame 4 (one byte each). In Mesen it is at frame 6
 (five and 25 bytes). `cmd_reset` in `src/pipe.rt` runs with reset asserted.
-`tools/compare/mesen/trace.lua` calls `emu.reset()` during input polling, routed
-through Mesen's [system action manager](https://github.com/SourMesen/Mesen2/blob/2.1.1/Core/Debugger/LuaApi.cpp#L688).
 [CPU initialization](https://www.nesdev.org/wiki/CPU_power_up_state) describes
-the chip. It cannot decide when a movie command reaches the reset pin. **Neither
-side wins this comparison.** Align the actual reset assertion cycle before
-comparing the resulting machine states.
+the chip. It cannot decide when a movie command reaches the reset pin.
+
+**Settled in sweep 3** ([compare-sweep.md](compare-sweep.md), Sections 0.1 items 2 and 7, 0.3 and
+0.4): both harnesses placed the reset wrongly. Mesen's script counted the extra input poll that
+`Emulator::Reset` fires as a frame and reset a frame late; ratnes's `reset` held `/RST` from the
+start of vblank, after the NMI had been raised, and that NMI survived the reset. With both
+resetting at the start of scanline 240 (FCEUX's point for `.fm2`), *Final Fantasy III* `#4523`
+has no lasting difference, and *Final Fantasy II* `#4521` matches Mesen's NES-001 run on all
+but 4 frames when the reset falls where Mesen puts it, about 12 CPU cycles before scanline 240.
+Which cycle of the frame a reset falls on is not in the movie, and with the PPU left running
+through a reset (ratnes, and Mesen's `disablePpuReset`) it can move the reset handler's first
+VBL wait by a frame.
 
 **Rollerblade Racer.** The first Start is line 5, counting from zero. A Mesen
 offset of −1 applies it at frame 4 while ratnes has not pressed it yet. Keeping

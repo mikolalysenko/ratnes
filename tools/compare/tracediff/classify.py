@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 from .align import Alignment, align_streams, alignment_covers_dot_offset, ppu_dot_diff, ppu_total_dots
@@ -17,6 +17,8 @@ from .opcodes import (
 from .parser import TraceRecord
 
 LOOKAHEAD = 64
+# How many leading records of either window may be dropped to line the two windows up.
+MAX_LEAD_SKEW = 8
 
 
 @dataclass
@@ -42,6 +44,8 @@ class DiffResult:
                 "window_checked": self.alignment.window_checked,
                 "cyc_offset_consistent": self.alignment.cyc_offset_consistent,
                 "dot_offset_consistent": self.alignment.dot_offset_consistent,
+                "skip_a": self.alignment.skip_a,
+                "skip_b": self.alignment.skip_b,
             },
             "summary": self.summary,
             "details": self.details,
@@ -66,6 +70,29 @@ def _regs_equal(a: TraceRecord, b: TraceRecord, p_mask: int) -> bool:
     )
 
 
+def _straddles_odd_frame_skip(a: TraceRecord, b: TraceRecord, al: Alignment) -> bool:
+    """True when one record is just before the pre-render line's last dot and the other just
+    after it (scanline 0, first dots), on NTSC.
+
+    With rendering on, an NTSC 2C02 skips dot 340 of the pre-render line on odd frames,
+    jumping from dot 339 to (0, 0) (https://www.nesdev.org/wiki/PPU_frame_timing#Even.2FOdd_Frames).
+    Flattening positions at 341 dots a line then counts one dot too many between a record
+    that has passed the skip and one that has not, although both emulators skipped. The
+    next pair, both past the skip, shows a real one-dot drift if there is one."""
+    if al.region.lower() != "ntsc":
+        return False
+    span = abs(al.dot_offset) + 3
+
+    def before(r: TraceRecord) -> bool:
+        return r.scanline in (-1, 261) and r.dot >= 340 - span
+
+    def after(r: TraceRecord) -> bool:
+        return r.scanline == 0 and r.dot <= span
+
+    delta = al.norm_dot_delta(a, b)
+    return (before(a) and after(b) and delta == 1) or (after(a) and before(b) and delta == -1)
+
+
 def _record_diff_fields(a: TraceRecord, b: TraceRecord, al: Alignment) -> List[str]:
     fields: List[str] = []
     if a.pc != b.pc:
@@ -82,7 +109,7 @@ def _record_diff_fields(a: TraceRecord, b: TraceRecord, al: Alignment) -> List[s
         fields.append("sp")
     if (b.cyc - a.cyc) != al.cyc_offset:
         fields.append("cyc")
-    if al.norm_dot_delta(a, b) != 0:
+    if al.norm_dot_delta(a, b) != 0 and not _straddles_odd_frame_skip(a, b, al):
         fields.append("ppu")
     return fields
 
@@ -376,6 +403,33 @@ def classify_diff(
     )
 
 
+def _pc_run(a: List[TraceRecord], b: List[TraceRecord]) -> int:
+    n = 0
+    for ra, rb in zip(a, b):
+        if ra.pc != rb.pc:
+            break
+        n += 1
+    return n
+
+
+def _lead_skew(head_a: List[TraceRecord], head_b: List[TraceRecord], max_skew: int = MAX_LEAD_SKEW) -> Tuple[int, int]:
+    """Leading records to drop from (A, B) so that the windows start on the same instruction.
+
+    Each emulator cuts a window at its own frame boundary, and the two boundaries can fall a few
+    dots apart, so one window may begin an instruction or two before the other. When the first
+    PCs differ, take the skew whose PC sequences agree the longest (the smaller skew on a tie).
+    """
+    if not head_a or not head_b or head_a[0].pc == head_b[0].pc:
+        return 0, 0
+    best = (_pc_run(head_a, head_b), 0, 0)
+    for s in range(1, max_skew + 1):
+        for skip_a, skip_b in ((s, 0), (0, s)):
+            run = _pc_run(head_a[skip_a:], head_b[skip_b:])
+            if run > best[0]:
+                best = (run, skip_a, skip_b)
+    return best[1], best[2]
+
+
 def compare_streams(
     stream_a: Iterator[TraceRecord],
     stream_b: Iterator[TraceRecord],
@@ -399,7 +453,12 @@ def compare_streams(
         except StopIteration:
             break
 
+    skip_a, skip_b = _lead_skew(head_a, head_b)
+    head_a = head_a[skip_a:]
+    head_b = head_b[skip_b:]
     al = align_streams(head_a, head_b, region=region, p_mask=p_mask, window=align_window)
+    if skip_a or skip_b:
+        al = replace(al, skip_a=skip_a, skip_b=skip_b)
 
     # Re-chain head records with remaining iterators so we stream lazily.
     def _chain(head: List[TraceRecord], rest: Iterator[TraceRecord]) -> Iterator[TraceRecord]:

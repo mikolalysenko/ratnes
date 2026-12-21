@@ -13,14 +13,21 @@ import csv
 import json
 import os
 import re
+import sys
 import time
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
-SUPPORTED_MAPPERS = {0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71}
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+COMPARE_DIR = os.path.dirname(SCRIPT_DIR)
+if COMPARE_DIR not in sys.path:
+    sys.path.insert(0, COMPARE_DIR)
+
+import common  # noqa: E402
+
+SUPPORTED_MAPPERS = set(common.SUPPORTED_MAPPERS)
 LEGACY_EXTS = {".fcm", ".fmv", ".vmv", ".bkm", ".smv", ".nmg", ".nmv", ".nsv", ".ymv"}
 USER_AGENT = "ratnes-corpus/1.0"
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def norm_name(s: str) -> str:

@@ -6,6 +6,13 @@
 --   RATNES_TRACE_FRAMES   Number of frames to capture (default: pad length).
 --   RATNES_TRACE_OFFSET   Input offset D: pad line k applies to frame k + D.
 --   RATNES_TRACE_LOG      Optional path to write diagnostic metadata (sl/dot/etc).
+--   RATNES_MESEN_START    Optional "DOT/CYCLES": when the first instruction (at the
+--                         reset vector) executes, set ppu.cycle = DOT and
+--                         cpu.cycleCount = CYCLES once (mesen_trace.py --mesen-start).
+--   RATNES_MESEN_RESET_LEAD  Frames by which emu.reset() is requested ahead of the pad
+--                         line that carries ' reset' (default 2). Mesen 2.1.1 latches a
+--                         Lua reset request at the next input poll and applies it at the
+--                         end of that frame (mesen_trace.py --reset-lead).
 --
 -- Sampling point: emu.eventType.inputPolled, which in Mesen 2.1.1 fires once
 -- per frame at scanline 241, dot 0 (start of vblank, before NMI runs).
@@ -17,6 +24,8 @@ local pad_path = os.getenv("RATNES_TRACE_PAD")
 local frames_env = os.getenv("RATNES_TRACE_FRAMES")
 local offset_env = os.getenv("RATNES_TRACE_OFFSET")
 local log_path = os.getenv("RATNES_TRACE_LOG")
+local mesen_start_env = os.getenv("RATNES_MESEN_START")
+local reset_lead = tonumber(os.getenv("RATNES_MESEN_RESET_LEAD") or "") or 2
 
 if not out_path or out_path == "" then
   error("RATNES_TRACE_OUT is not set")
@@ -90,7 +99,10 @@ if log_path and log_path ~= "" then
   log_f = io.open(log_path, "w")
 end
 
-local function apply_input_for_frame(emu_frame)
+local reset_outstanding = false
+local poll_scanline = 241  -- replaced by the scanline of the first poll
+
+local function apply_input_for_frame(emu_frame, with_reset)
   -- Pad line k (0-based) is applied to emulator frame k + input_offset.
   -- Lua tables are 1-based, so index = (emu_frame - input_offset) + 1.
   local idx = emu_frame - input_offset + 1
@@ -102,9 +114,25 @@ local function apply_input_for_frame(emu_frame)
   -- getInput(0)/getInput(1)).
   emu.setInput(p0, 0, 0)
   emu.setInput(p1, 0, 1)
-  if reset_list[idx] then
+  if with_reset and reset_list[idx + reset_lead] then
+    reset_outstanding = true
     emu.reset()
   end
+end
+
+-- Mesen 2.1.1's Emulator::Reset runs the console's reset, refreshes the input
+-- devices and fires inputPolled once more, at the top of the picture, before it
+-- fires the reset event. That poll is not a frame boundary: it must not take a
+-- RAM sample or a pad line. It does clear the controllers, so the frame's input
+-- is put back. While a requested reset is outstanding, a poll away from the
+-- first poll's scanline is that extra poll.
+emu.addEventCallback(function()
+  reset_outstanding = false
+end, emu.eventType.reset)
+
+local function is_reset_poll()
+  if not reset_outstanding then return false end
+  return emu.getState()["ppu.scanline"] ~= poll_scanline
 end
 
 -- Pre-allocate buffer for fast 32-bit RAM reads (512 reads * 4 bytes = 2048 bytes).
@@ -119,10 +147,66 @@ local function dump_ram()
   out:write(table.concat(buf))
 end
 
+-- One-shot start-state intervention at the first executed instruction. The
+-- exec callback is removed as soon as it has run, so the rest of the run is
+-- not slowed down.
+local start_dot, start_cyc = nil, nil
+if mesen_start_env and mesen_start_env ~= "" then
+  local d, c = mesen_start_env:match("^(%d+)/(%d+)$")
+  if not d then
+    error("RATNES_MESEN_START must be DOT/CYCLES, got " .. mesen_start_env)
+  end
+  start_dot, start_cyc = tonumber(d), tonumber(c)
+end
+local start_before = nil
+local start_after = nil
+if start_dot then
+  local start_ref = nil
+  start_ref = emu.addMemoryCallback(function(addr, value)
+    if start_ref == nil then return end
+    local s0 = emu.getState()
+    start_before = string.format("%d/%d", s0["ppu.cycle"], s0["cpu.cycleCount"])
+    emu.setState({["ppu.cycle"] = start_dot, ["cpu.cycleCount"] = start_cyc})
+    local s1 = emu.getState()
+    start_after = string.format("%d/%d", s1["ppu.cycle"], s1["cpu.cycleCount"])
+    emu.removeMemoryCallback(start_ref, emu.callbackType.exec, 0, 0xFFFF)
+    start_ref = nil
+  end, emu.callbackType.exec, 0, 0xFFFF)
+end
+
 local init_state = emu.getState()
 local first_cb_logged = false
 local captured = 0
 local stopped = false
+local resets_seen = 0
+
+
+-- Mesen refuses emu.reset() while the script loads (checkinitdone), so a reset
+-- that must be requested before the first poll is requested at the first
+-- instruction; Mesen latches it at the first poll.
+local function request_reset_at_first_instruction()
+  local ref = nil
+  ref = emu.addMemoryCallback(function()
+    if ref == nil then return end
+    emu.removeMemoryCallback(ref, emu.callbackType.exec, 0, 0xFFFF)
+    ref = nil
+    reset_outstanding = true
+    emu.reset()
+  end, emu.callbackType.exec, 0, 0xFFFF)
+end
+
+-- The first poll sets the input for frame 1, so the reset of line reset_lead
+-- (frame 0's request) is requested before it. A reset on a line before
+-- reset_lead cannot be requested early enough; it is counted in the log as
+-- resets_too_early.
+local resets_too_early = 0
+local first_idx = 0 - input_offset + 1
+for idx = 1, first_idx + reset_lead - 1 do
+  if reset_list[idx] then resets_too_early = resets_too_early + 1 end
+end
+if reset_list[first_idx + reset_lead] then
+  request_reset_at_first_instruction()
+end
 
 -- Log initial state (power-on RAM check, region, clock rate).
 if log_f then
@@ -142,9 +226,15 @@ end
 
 emu.addEventCallback(function()
   if stopped then return end
+  if is_reset_poll() then
+    apply_input_for_frame(captured, false)
+    resets_seen = resets_seen + 1
+    return
+  end
 
   if not first_cb_logged then
     first_cb_logged = true
+    poll_scanline = emu.getState()["ppu.scanline"]
     if log_f then
       local s = emu.getState()
       log_f:write(string.format(
@@ -153,6 +243,9 @@ emu.addEventCallback(function()
         tostring(s["ppu.scanline"]),
         tostring(s["ppu.cycle"])
       ))
+      if start_before then
+        log_f:write(string.format("start_before=%s\nstart_after=%s\n", start_before, tostring(start_after)))
+      end
     end
   end
 
@@ -166,9 +259,11 @@ emu.addEventCallback(function()
     if log_f then
       local s = emu.getState()
       log_f:write(string.format(
-        "captured=%d\nend_cpu_cycles=%s\n",
+        "captured=%d\nend_cpu_cycles=%s\nreset_polls_skipped=%d\nresets_too_early=%d\n",
         captured,
-        tostring(s["cpu.cycleCount"])
+        tostring(s["cpu.cycleCount"]),
+        resets_seen,
+        resets_too_early
       ))
       log_f:close()
     end
@@ -177,5 +272,5 @@ emu.addEventCallback(function()
   end
 
   -- Set input for the upcoming frame (`captured`, 0-based).
-  apply_input_for_frame(captured)
+  apply_input_for_frame(captured, true)
 end, emu.eventType.inputPolled)

@@ -47,13 +47,30 @@ def diff_addrs(a: memoryview, b: memoryview, nonstack_only: bool = False, limit:
     return total, out
 
 
-def check_smb_ending(raw: bytes) -> dict:
-    """Inspect SMB RAM ($0770=game mode, $075F=world, $0760=level).
+# Super Mario Bros. end condition (docs/optimality.md, "Clock end"): the first
+# frame at whose end game mode $0770 == 2, world $075F == 7 (the eighth) and
+# level $075C == 3 (the fourth). These three bytes are the only game RAM this
+# check reads.
+SMB_MODE = 0x0770
+SMB_WORLD = 0x075F
+SMB_LEVEL = 0x075C
+SMB_ENDPOINT = "$0770 == 2, $075F == 7, $075C == 3"
+# The test the sweeps used before the triple: mode and world only. It also
+# holds at a moment after 7-4 where no finish follows, so it is kept only as a
+# separately named legacy field, to compare with old results.
+SMB_LEGACY_PAIR = "$0770 == 2, $075F == 7"
 
-    Ending is mode 2 ($0770 == 0x02), world 8 ($075F == 0x07), level 4 ($0760 == 0x03).
+
+def check_smb_ending(raw: bytes) -> dict:
+    """Find the Super Mario Bros. end condition in a RAM trace.
+
+    `reached_ending` and `ending_frame` use the strict triple (SMB_ENDPOINT).
+    `legacy_pair` reports the old mode-and-world test on its own, never as the
+    verdict.
     """
     n = len(raw) // RAM_SIZE
     first_end: Optional[int] = None
+    first_pair: Optional[int] = None
     max_world = -1
     max_level = -1
     last_mode = 0
@@ -63,24 +80,32 @@ def check_smb_ending(raw: bytes) -> dict:
     prev_wl = None
     for f in range(n):
         o = f * RAM_SIZE
-        mode = raw[o + 0x770]
-        world = raw[o + 0x75F]
-        level = raw[o + 0x760]
+        mode = raw[o + SMB_MODE]
+        world = raw[o + SMB_WORLD]
+        level = raw[o + SMB_LEVEL]
         last_mode, last_world, last_level = mode, world, level
-        if world <= 7 and level <= 7:
+        if world <= 7 and level <= 3:
             if (world, level) > (max_world, max_level):
                 max_world, max_level = world, level
             if mode == 1 and (world, level) != prev_wl:
                 transitions.append((f, mode, world + 1, level + 1))
                 prev_wl = (world, level)
-        if first_end is None and mode == 2 and world == 7:
+        if first_pair is None and mode == 2 and world == 7:
+            first_pair = f
+        if first_end is None and mode == 2 and world == 7 and level == 3:
             first_end = f
             transitions.append((f, mode, world + 1, level + 1))
     return {
+        "endpoint": SMB_ENDPOINT,
         "reached_ending": first_end is not None,
         "ending_frame": first_end,
+        "legacy_pair": {
+            "test": SMB_LEGACY_PAIR,
+            "reached": first_pair is not None,
+            "frame": first_pair,
+        },
         "max_world_level": f"{max_world + 1}-{max_level + 1}" if max_world >= 0 else None,
-        "final_state": {"0770": f"0x{last_mode:02X}", "075F": f"0x{last_world:02X}", "0760": f"0x{last_level:02X}"},
+        "final_state": {"0770": f"0x{last_mode:02X}", "075F": f"0x{last_world:02X}", "075C": f"0x{last_level:02X}"},
         "transitions": transitions[:20],
     }
 

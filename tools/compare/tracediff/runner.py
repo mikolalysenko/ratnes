@@ -17,6 +17,9 @@ if COMPARE_DIR not in sys.path:
     sys.path.insert(0, COMPARE_DIR)
 
 import common  # noqa: E402
+import mesen_home  # noqa: E402
+import mesen_trace  # noqa: E402
+from . import blocks  # noqa: E402
 from .classify import compare_streams  # noqa: E402
 from .parser import iter_trace, open_trace_stream  # noqa: E402
 
@@ -76,7 +79,9 @@ def make_rnm_movie(
     return "\n".join(lines) + "\n"
 
 
-def _build_mesen_settings(region: str, ram_spec: str) -> Dict[str, str]:
+def _build_mesen_settings(region: str, ram_spec: str, reset_wiring: str = "front-loader") -> Dict[str, str]:
+    if reset_wiring not in mesen_trace.RESET_WIRINGS:
+        raise ValueError(f"reset wiring must be one of {sorted(mesen_trace.RESET_WIRINGS)}, got {reset_wiring!r}")
     region_map = {"ntsc": "Ntsc", "pal": "Pal", "dendy": "Dendy", "auto": "Auto"}
     kind, byte = common.parse_ram_init(ram_spec)
     if kind == "fill" and byte == 0x00:
@@ -91,7 +96,7 @@ def _build_mesen_settings(region: str, ram_spec: str) -> Dict[str, str]:
         "nes.randomizeCpuPpuAlignment": "false",
         "nes.randomizeMapperPowerOnState": "false",
         "nes.consoleType": "Nes001",
-        "nes.disablePpuReset": "false",
+        "nes.disablePpuReset": mesen_trace.RESET_WIRINGS[reset_wiring],
         "nes.restrictPpuAccessOnFirstFrame": "true",
         "nes.ppuExtraScanlinesBeforeNmi": "0",
         "nes.ppuExtraScanlinesAfterNmi": "0",
@@ -153,19 +158,34 @@ def run_mesen_exec(
     with_rd: bool = False,
     digest_out: Optional[str] = None,
     timeout: int = 300,
+    mesen_start: Optional[str] = None,
+    reset_lead: Optional[int] = None,
+    reset_wiring: str = "front-loader",
+    blocks_out: Optional[str] = None,
+    block_insns: int = blocks.BLOCK_INSNS,
+    block_fields: str = "full",
 ) -> None:
+    """Capture a Mesen instruction trace. Mesen runs from a new, empty home
+    folder (mesen_home.py), so no save or workspace of an earlier run reaches it.
+    `mesen_start` is DOT/CYCLES or a preset name (mesen_trace.parse_mesen_start);
+    `reset_lead` requests each pad reset that many frames early (mesen_exec.lua; None:
+    mesen_trace.reset_lead_for the pad); `reset_wiring` is a key of mesen_trace.RESET_WIRINGS."""
+    start = mesen_trace.parse_mesen_start(mesen_start)
+    if reset_lead is not None and reset_lead < 0:
+        raise ValueError("reset_lead must not be negative")
+    if reset_lead is None:
+        if pad_path:
+            reset_lead = mesen_trace.reset_lead_for(common.read_pad_file(pad_path)[0])
+        else:
+            reset_lead = mesen_trace.DEFAULT_RESET_LEAD
     with tempfile.TemporaryDirectory(prefix="tracediff_mesen_") as td:
         rom_path, rom_bytes = _extract_rom(rom_spec, td)
         region_eff = common.rom_header_region(rom_bytes) if region == "auto" else region.lower()
-        settings = _build_mesen_settings(region_eff, ram_spec)
-        cmd = [mesen_bin, "--testrunner"]
-        if timeout is not None:
-            cmd.append(f"--timeout={max(1, int(timeout))}")
-        for k, v in settings.items():
-            cmd.append(f"--{k}={v}")
-        cmd.extend([MESEN_EXEC_LUA, rom_path])
+        settings = _build_mesen_settings(region_eff, ram_spec, reset_wiring)
 
         env = os.environ.copy()
+        env["RATNES_MESEN_START"] = mesen_trace.mesen_start_env(start)
+        env["RATNES_MESEN_RESET_LEAD"] = str(reset_lead)
         env["RATNES_TRACE_OUT"] = out_path
         env["RATNES_TRACE_PAD"] = os.path.abspath(pad_path) if pad_path else ""
         env["RATNES_TRACE_FRAMES"] = str(frames)
@@ -176,16 +196,29 @@ def run_mesen_exec(
         env["RATNES_TRACE_WITH_RD"] = "1" if with_rd else "0"
         if digest_out:
             env["RATNES_TRACE_DIGEST_OUT"] = digest_out
+        if blocks_out:
+            env["RATNES_TRACE_BLOCKS_OUT"] = blocks_out
+            env["RATNES_TRACE_BLOCK_INSNS"] = str(block_insns)
+            if block_fields not in blocks.FIELDS:
+                raise ValueError(f"block_fields must be one of {blocks.FIELDS}, got {block_fields!r}")
+            env["RATNES_TRACE_BLOCK_FIELDS"] = block_fields
         else:
             env.pop("RATNES_TRACE_DIGEST_OUT", None)
 
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=(timeout + 30 if timeout is not None else None),
-        )
+        with mesen_home.isolated_mesen(mesen_bin) as run_bin:
+            cmd = [run_bin, "--testrunner"]
+            if timeout is not None:
+                cmd.append(f"--timeout={max(1, int(timeout))}")
+            for k, v in settings.items():
+                cmd.append(f"--{k}={v}")
+            cmd.extend([MESEN_EXEC_LUA, rom_path])
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=(timeout + 30 if timeout is not None else None),
+            )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Mesen exited {proc.returncode}: stderr={proc.stderr!r} stdout={proc.stdout[-500:]!r}"
@@ -242,6 +275,13 @@ def _cmd_mesen(args: argparse.Namespace) -> int:
         with_op=not args.no_op,
         with_rd=args.with_rd,
         digest_out=args.digest_out,
+        blocks_out=args.blocks_out,
+        block_insns=args.block_insns,
+        block_fields=args.block_fields,
+        timeout=args.timeout,
+        mesen_start=args.mesen_start,
+        reset_lead=args.reset_lead,
+        reset_wiring=args.reset_wiring,
     )
     return 0
 
@@ -272,9 +312,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             with_rd=True,
         )
 
+        # --region: the movie says which region to run, and ratnes refuses a movie whose
+        # region differs from the ROM header's unless the region is passed explicitly.
         ratnes_cmd = [
             ratnes_bin, "run", rom_path,
-            "--movie", rnm_path, "--force",
+            "--movie", rnm_path, "--force", "--region", region.lower(),
             "--frames", str(args.frames), "--trace",
         ]
         proc = subprocess.Popen(ratnes_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -349,6 +391,22 @@ def _cmd_batch_ratnes(args: argparse.Namespace) -> int:
                     break
         return kept
 
+    def _stream_blocks(proc_stdout: io.TextIOBase, out_fp: io.BytesIO, end_frame: int, block_insns: int,
+                       block_fields: str = "full") -> int:
+        """Block digests (blocks.py) of frames 0..end_frame, frames counted as in _stream_slice."""
+        digest = blocks.BlockDigest(block_insns, block_fields)
+        frame = 0
+        prev = None
+        for rec in iter_trace(proc_stdout, collapse_dma_stalls=True):
+            if prev is not None and prev.scanline < 241 <= rec.scanline:
+                frame += 1
+            prev = rec
+            if frame >= end_frame:
+                break
+            digest.add(rec.pc, rec.a, rec.x, rec.y, rec.p, rec.sp, rec.cyc, frame)
+        out_fp.write(blocks.format_blocks(digest.blocks).encode("utf-8"))
+        return len(digest.blocks)
+
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as tf:
         results: List[dict] = []
         for job in jobs:
@@ -363,6 +421,7 @@ def _cmd_batch_ratnes(args: argparse.Namespace) -> int:
             region = job.get("region", "ntsc")
             pad_path = job.get("pad_path")
             pad_lines = job.get("pad_lines")
+            block_insns = int(job.get("block_insns", 0))
 
             with tempfile.TemporaryDirectory(prefix="td_batch_") as td:
                 try:
@@ -382,7 +441,7 @@ def _cmd_batch_ratnes(args: argparse.Namespace) -> int:
 
                 cmd = [
                     ratnes_bin, "run", rom_path,
-                    "--movie", rnm_path, "--force",
+                    "--movie", rnm_path, "--force", "--region", region.lower(),
                     "--frames", str(frames), "--trace",
                 ]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -390,7 +449,11 @@ def _cmd_batch_ratnes(args: argparse.Namespace) -> int:
                 err_txt = ""
                 try:
                     assert proc.stdout is not None
-                    kept = _stream_slice(proc.stdout, buf, start_frame, frames, head_count, max_lines)
+                    if block_insns:
+                        kept = _stream_blocks(proc.stdout, buf, frames, block_insns,
+                                              job.get("block_fields", "full"))
+                    else:
+                        kept = _stream_slice(proc.stdout, buf, start_frame, frames, head_count, max_lines)
                 finally:
                     proc.terminate()
                     try:
@@ -400,7 +463,8 @@ def _cmd_batch_ratnes(args: argparse.Namespace) -> int:
                         _, err_txt = proc.communicate()
 
                 data = buf.getvalue()
-                ti = tarfile.TarInfo(name=f"{jid}.ratnes.trace")
+                suffix = "blocks" if block_insns else "trace"
+                ti = tarfile.TarInfo(name=f"{jid}.ratnes.{suffix}")
                 ti.size = len(data)
                 tf.addfile(ti, io.BytesIO(data))
                 results.append({"id": jid, "kept_lines": kept, "bytes": len(data), "stderr": err_txt.strip()})
@@ -440,6 +504,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     pm.add_argument("--no-op", action="store_true")
     pm.add_argument("--with-rd", action="store_true")
     pm.add_argument("--digest-out", default=None)
+    pm.add_argument("--blocks-out", default=None,
+                    help="Write a block digest (tracediff/blocks.py) per --block-insns instructions")
+    pm.add_argument("--block-insns", type=int, default=blocks.BLOCK_INSNS)
+    pm.add_argument("--block-fields", choices=blocks.FIELDS, default="full",
+                    help="full: PC, registers and cycles per instruction; pc: the PC alone (much faster in Mesen)")
+    pm.add_argument("--timeout", type=int, default=300, help="Mesen wall-clock limit in seconds")
+    pm.add_argument("--mesen-start", default=None,
+                    help="DOT/CYCLES at the first reset-vector instruction, or 'ratnes' "
+                         "(default: Mesen's own start)")
+    pm.add_argument("--reset-lead", type=int, default=None,
+                    help="Request each pad reset this many frames early (default: 2 for .fm2 "
+                         "pads, 1 for .bk2)")
+    pm.add_argument("--reset-wiring", default="front-loader", choices=sorted(mesen_trace.RESET_WIRINGS),
+                    help="front-loader: a reset restarts the PPU at the top of the picture; "
+                         "ignored: the PPU keeps running")
     pm.set_defaults(func=_cmd_mesen)
 
     pr = sub.add_parser("run", help="Run a ROM in both Mesen and ratnes (local) and compare.")

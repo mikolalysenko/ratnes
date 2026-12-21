@@ -3,6 +3,8 @@
 
 Explicitly sets all relevant --nes.* configuration switches on the command line
 (never trusting settings.json defaults) and records them in NAME.ramtrace.json.
+Every run starts from its own empty Mesen home folder (mesen_home.py), so no
+battery save or other state from an earlier run reaches it.
 """
 from __future__ import annotations
 
@@ -12,13 +14,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import common  # noqa: E402
+import mesen_home  # noqa: E402
 
 TRACE_LUA = os.path.join(SCRIPT_DIR, "mesen", "trace.lua")
 
@@ -28,6 +31,67 @@ REGION_MAP = {
     "dendy": "Dendy",
     "auto": "Auto",
 }
+
+
+# Named starting states for `--mesen-start`. A start is (PPU dot, CPU cycle
+# count) written into Mesen with emu.setState once, as the first instruction at
+# the reset vector executes. Mesen 2.1.1's own start there is dot 25 of scanline
+# 0 with cycle count 7. Dot 19 with count 8 reproduced ratnes's default power-on
+# (alignment 0) instruction for instruction over Super Mario Bros.'s first six
+# frames and its World 3-1 frames (docs/compare-leads.md, "Controls and
+# reproducibility"). It is a measured correspondence between two emulators'
+# numbering, not a hardware state: another emulator is not hardware.
+MESEN_START_PRESETS = {
+    "ratnes": (19, 8),
+}
+
+
+# Mesen 2.1.1 resets only at the end of a frame, at the start of scanline 240, at the end
+# of the frame in which the script's emu.reset() was latched by an input poll; so a reset
+# requested on pad line k - L takes effect at the end of frame k - L + 1. FCEUX applies an
+# .fm2 reset at the start of its frame k, which begins at scanline 240 of the frame before
+# (lead 2); BizHawk latches a .bk2 reset on frame k and applies it at the start of frame
+# k + 1, at vblank (lead 1, one scanline earlier). ratnes_trace.py pulls /RST low at the
+# same scanline-240 points (its --reset-point). tests/test_compare.py TestMesenResetLead;
+# docs/compare-sweep.md Section 0.3.
+DEFAULT_RESET_LEAD = 2
+RESET_LEAD_BY_FORMAT = {"fm2": 2, "bk2": 1}
+
+
+def reset_lead_for(pad: common.PadFile) -> int:
+    """The lead that resets Mesen where the movie's own emulator resets (from the pad's
+    `format` header; DEFAULT_RESET_LEAD when the header is absent or unknown)."""
+    return RESET_LEAD_BY_FORMAT.get(pad.headers.get("format", "").lower(), DEFAULT_RESET_LEAD)
+
+# How the console's /RST reaches the PPU, named as ratnes names it (ResetWiring,
+# docs/nondeterminism.md). Mesen's NES-001 setting restarts the PPU at the top of the
+# picture on a reset (NesPpu::Reset); with nes.disablePpuReset the PPU keeps running,
+# as on the Famicom and the NES-101, and as ratnes's crates/nes does until it wires
+# ResetWiring. https://www.nesdev.org/wiki/PPU_power_up_state
+RESET_WIRINGS = {"front-loader": "false", "ignored": "true"}
+
+
+def parse_mesen_start(spec: Optional[str]) -> Optional[Tuple[int, int]]:
+    """Parse `DOT/CYCLES` or a preset name; None or "" means Mesen's own start."""
+    if spec is None:
+        return None
+    text = str(spec).strip()
+    if text in ("", "mesen", "default"):
+        return None
+    if text in MESEN_START_PRESETS:
+        return MESEN_START_PRESETS[text]
+    parts = text.split("/")
+    if len(parts) != 2 or not all(p.strip().isdigit() for p in parts):
+        raise ValueError(f"Mesen start must be DOT/CYCLES or one of {sorted(MESEN_START_PRESETS)}, got {spec!r}")
+    dot, cycles = int(parts[0]), int(parts[1])
+    if dot > 340:
+        raise ValueError(f"Mesen start dot must be 0..340, got {dot}")
+    return dot, cycles
+
+
+def mesen_start_env(start: Optional[Tuple[int, int]]) -> str:
+    """The RATNES_MESEN_START value the Lua scripts read ("" = no intervention)."""
+    return "" if start is None else f"{start[0]}/{start[1]}"
 
 
 def _mesen_ram_state(ram_spec: str) -> str:
@@ -41,8 +105,10 @@ def _mesen_ram_state(ram_spec: str) -> str:
     )
 
 
-def build_mesen_settings(region: str, ram_spec: str) -> Dict[str, str]:
+def build_mesen_settings(region: str, ram_spec: str, reset_wiring: str = "front-loader") -> Dict[str, str]:
     """Explicit --nes.* settings passed to Mesen 2.1.1 --testrunner."""
+    if reset_wiring not in RESET_WIRINGS:
+        raise ValueError(f"reset wiring must be one of {sorted(RESET_WIRINGS)}, got {reset_wiring!r}")
     mesen_region = REGION_MAP[region.lower()]
     mesen_ram = _mesen_ram_state(ram_spec)
     return {
@@ -51,7 +117,7 @@ def build_mesen_settings(region: str, ram_spec: str) -> Dict[str, str]:
         "nes.randomizeCpuPpuAlignment": "false",
         "nes.randomizeMapperPowerOnState": "false",
         "nes.consoleType": "Nes001",
-        "nes.disablePpuReset": "false",
+        "nes.disablePpuReset": RESET_WIRINGS[reset_wiring],
         "nes.restrictPpuAccessOnFirstFrame": "true",
         "nes.ppuExtraScanlinesBeforeNmi": "0",
         "nes.ppuExtraScanlinesAfterNmi": "0",
@@ -100,10 +166,20 @@ def run_trace(
     ram_spec: str = "fill:00",
     region: str = "auto",
     timeout: Optional[float] = 300,
+    mesen_start: Optional[str] = None,
+    reset_lead: Optional[int] = None,
+    reset_wiring: str = "front-loader",
 ) -> dict:
+    """`reset_lead` requests each pad reset that many frames early (see trace.lua;
+    None: reset_lead_for the pad); `reset_wiring` is a key of RESET_WIRINGS."""
     t0 = time.monotonic()
+    start = parse_mesen_start(mesen_start)
+    if reset_lead is not None and reset_lead < 0:
+        raise ValueError("reset_lead must not be negative")
     rom_bytes, rom_name, rom_sha1 = common.load_rom_spec(rom_spec)
     pad, pad_sha1 = common.read_pad_file(pad_path)
+    if reset_lead is None:
+        reset_lead = reset_lead_for(pad)
     n_frames = frames_override if frames_override is not None else len(pad.frames)
     if n_frames <= 0:
         raise ValueError("number of frames must be positive")
@@ -113,7 +189,7 @@ def run_trace(
     else:
         region_eff = region.lower()
 
-    settings = build_mesen_settings(region_eff, ram_spec)
+    settings = build_mesen_settings(region_eff, ram_spec, reset_wiring)
 
     with tempfile.TemporaryDirectory(prefix="mesen_trace_") as tmp:
         if rom_spec.lower().endswith(".nes") and os.path.isfile(rom_spec):
@@ -126,27 +202,29 @@ def run_trace(
         raw_out = os.path.join(tmp, "trace.bin")
         log_out = os.path.join(tmp, "trace.log")
 
-        cmd = [mesen_bin, "--testrunner"]
-        if timeout is not None:
-            cmd.append(f"--timeout={max(1, int(timeout))}")
-        for k, v in settings.items():
-            cmd.append(f"--{k}={v}")
-        cmd.extend([TRACE_LUA, rom_path])
-
         env = os.environ.copy()
         env["RATNES_TRACE_OUT"] = raw_out
         env["RATNES_TRACE_PAD"] = os.path.abspath(pad_path)
         env["RATNES_TRACE_FRAMES"] = str(n_frames)
         env["RATNES_TRACE_OFFSET"] = str(input_offset)
         env["RATNES_TRACE_LOG"] = log_out
+        env["RATNES_MESEN_START"] = mesen_start_env(start)
+        env["RATNES_MESEN_RESET_LEAD"] = str(reset_lead)
 
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=(timeout + 30 if timeout is not None else None),
-        )
+        with mesen_home.isolated_mesen(mesen_bin) as run_bin:
+            cmd = [run_bin, "--testrunner"]
+            if timeout is not None:
+                cmd.append(f"--timeout={max(1, int(timeout))}")
+            for k, v in settings.items():
+                cmd.append(f"--{k}={v}")
+            cmd.extend([TRACE_LUA, rom_path])
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=(timeout + 30 if timeout is not None else None),
+            )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Mesen exited {proc.returncode}: stdout={proc.stdout!r} stderr={proc.stderr!r}"
@@ -176,6 +254,10 @@ def run_trace(
         "mapper_power_on": "fixed (RandomizeMapperPowerOnState=false)",
         "region": log_info.get("region", settings["nes.region"]).lower(),
         "console_type": settings["nes.consoleType"],
+        "mesen_start": mesen_start_env(start) or "mesen default",
+        "mesen_home": "isolated (new empty home per run)",
+        "mesen_reset_lead": reset_lead,
+        "reset_wiring": reset_wiring,
     }
     metadata = {
         "emulator": "mesen",
@@ -207,6 +289,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--region", default="auto", choices=("auto", "ntsc", "pal", "dendy"),
                    help="Region override (default: auto from iNES/NES 2.0 header)")
     p.add_argument("--timeout", type=float, default=300, help="Timeout in seconds (default: 300)")
+    p.add_argument("--mesen-start", default=None,
+                   help="Set Mesen's PPU dot and CPU cycle count at the first reset-vector "
+                        "instruction: DOT/CYCLES, or 'ratnes' for the start that matches "
+                        "ratnes's default power-on (default: Mesen's own start)")
+    p.add_argument("--reset-lead", type=int, default=None,
+                   help="Request each pad reset this many frames early (Mesen applies a Lua "
+                        "reset request at the end of the frame after the request; default: "
+                        "2 for .fm2 pads, 1 for .bk2)")
+    p.add_argument("--reset-wiring", default="front-loader", choices=sorted(RESET_WIRINGS),
+                   help="Whether a reset restarts the PPU at the top of the picture "
+                        "(front-loader, NES-001) or leaves it running (ignored)")
     return p.parse_args(argv)
 
 
@@ -222,6 +315,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         ram_spec=args.ram,
         region=args.region,
         timeout=args.timeout,
+        mesen_start=args.mesen_start,
+        reset_lead=args.reset_lead,
+        reset_wiring=args.reset_wiring,
     )
     print(f"mesen_trace: {args.out}.ramtrace.gz ({args.frames or 'pad'} frames, {meta['elapsed_seconds']}s)")
     return 0

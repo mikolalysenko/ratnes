@@ -21,6 +21,13 @@ RAMTRACE_FORMAT = "ramtrace-1"
 PAD_CHARS = "RLDUTSBA"
 PAD_BITS = (0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01)
 
+# iNES mapper numbers that `build_board` in crates/cart/src/lib.rt builds a board for.
+# The sweep and corpus tools take their list from here; tests/test_compare.py checks it
+# against the crate's source so that a new board cannot be left out of the sweeps.
+SUPPORTED_MAPPERS = frozenset({
+    0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 21, 22, 23, 25, 28, 34, 66, 69, 71, 78, 118, 180,
+})
+
 # Default locations (all use ~ or env vars; never hardcode a home directory).
 DEFAULT_REF_MESEN = "~/.cache/ratnes/ref/mesen-2.1.1/Mesen.app/Contents/MacOS/Mesen"
 DEFAULT_REF_MAME = "mame"
