@@ -1,0 +1,284 @@
+-- Raise the price of a checked local worklist. Keep its old lane
+-- minima only while they are below h. At a first paid edge we need
+-- either retained internal coverage or a mark on the actual successor.
+-- A mark is an arbitrary predicate on the start bit and entire L state.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Frontier use small
+from Rattle.lift.crate.proofs.R1Raise use Exits, more
+from Rattle.lift.crate.proofs.R1Relay use Fits, Inside
+from Rattle.lift.crate.proofs.R1Reuse use Layout, relocate
+from Rattle.lift.specs.Cert use
+    AbsStepTickSound, MemberClosed, MemberMatches, MemberSubsumesAbs,
+    NodeMatches, NodeSatisfies, next_started, tb_in, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, LEvent, LState, LStep, StepTick, tick_state
+from Rattle.lift.types use
+    abs-ExecNode as Node, abs_step-StepOut as Out,
+    cert-Certificate as Cert, cert-MemberRec as Entry
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], false, length, ltb, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym
+
+-- This transformation is on ghost nodes only. It leaves every state,
+-- every minimum and all positions in the list untouched.
+abbrev pub trim : ℕ → Node → Node
+trim h u = record u { cost = record u.cost {
+    has_cf = u.cost.has_cf && ltb u.cost.cf h;
+    has_ct = u.cost.has_ct && ltb u.cost.ct h
+} }
+
+abbrev pub kept : ℕ → List Node → List Node
+kept h [] = []
+kept h (u ∷ us) = trim h u ∷ kept h us
+
+pub forward : (h : ℕ) (ns : List Node) (i : ℕ) (u : Node) →
+    get_elem? ns i ≡ Some u → get_elem? (kept h ns) i ≡ Some (trim h u)
+forward h [] i u bad = absurd (grind only bad)
+forward h (v ∷ vs) zero u at =
+    let same : v ≡ u = grind only at in
+    ap (λ z. Some (trim h z)) same
+forward h (v ∷ vs) (suc i) u at = forward h vs i u at
+
+pub backward : (h : ℕ) (ns : List Node) (i : ℕ) (v : Node) →
+    get_elem? (kept h ns) i ≡ Some v →
+    (u : Node) × (get_elem? ns i ≡ Some u) × (trim h u ≡ v)
+backward h [] i v bad = absurd (grind only bad)
+backward h (u ∷ us) zero v at = (u, refl, grind only at)
+backward h (u ∷ us) (suc i) v at = backward h us i v at
+
+abbrev pub floor : Node → Bool → ℕ
+floor u false = u.cost.cf
+floor u true = u.cost.ct
+
+pub keep : (h : ℕ) (u : Node) (b : Bool) (s : LState) (c : ℕ) →
+    c < h → NodeMatches u b s c → NodeMatches (trim h u) b s c
+keep h u false s c low hit =
+    let at = hit.1.0 refl in
+    let lt : u.cost.cf < h = omega only (at.1, low) in
+    (hit.0, (λ _. (grind only (lt, at.0), at.1), λ bad. absurd (grind only bad)))
+keep h u true s c low hit =
+    let at = hit.1.1 refl in
+    let lt : u.cost.ct < h = omega only (at.1, low) in
+    (hit.0, (λ bad. absurd (grind only bad), λ _. (grind only (lt, at.0), at.1)))
+
+pub lower : (h : ℕ) (u : Node) (b : Bool) (s : LState) (c : ℕ) →
+    NodeMatches (trim h u) b s c →
+    (floor u b ≤ c) × (floor u b < h) × NodeMatches u b s (floor u b)
+lower h u false s c hit =
+    let at = hit.1.0 refl in
+    let live : u.cost.has_cf ≡ true = grind only at.0 in
+    let lt : u.cost.cf < h = grind only at.0 in
+    (at.1, lt, (hit.0, (λ _. (live, omega), λ bad. absurd (grind only bad))))
+lower h u true s c hit =
+    let at = hit.1.1 refl in
+    let live : u.cost.has_ct ≡ true = grind only at.0 in
+    let lt : u.cost.ct < h = grind only at.0 in
+    (at.1, lt, (hit.0, (λ bad. absurd (grind only bad), λ _. (live, omega))))
+
+abbrev pub Mark : Type 1
+Mark = Bool → LState → Type 0
+
+abbrev pub Landing : Cert → ℕ → Mark
+Landing new r b s =
+    (j : ℕ) × (v : Entry) × (get_elem? new.members j ≡ Some v)
+        × MemberMatches new j b s × (r ≤ v.h)
+
+abbrev pub Gate : List ℕ → ℕ → List Node → Node → Mark → Type 0
+Gate prg h ns u mark =
+    (b : Bool) (s : LState) → NodeMatches u b s (floor u b) → floor u b < h →
+    (e : LEvent) (z : LState) → LStep prg s e z → floor u b + tick_cost b e ≡ h →
+    Inside (kept h ns) (next_started b e) z h ⊎ mark (next_started b e) z
+
+pub widen : (ns : List Node) (b : Bool) (s : LState) (x y : ℕ) →
+    Inside ns b s x → x ≤ y → Inside ns b s y
+widen ns b s x y (i, u, at, hit) le = (i, u, at, more u b s x y hit le)
+
+pub raise-node : {prg : List ℕ} {old new : Cert} {h r price : ℕ}
+    {ns : List Node} {u : Node} {mark : Mark} →
+    Exits old new h price → price ≤ h + r →
+    ((b : Bool) (s : LState) → mark b s → Landing new r b s) →
+    NodeSatisfies prg old h ns u → Gate prg h ns u mark →
+    NodeSatisfies prg new price (kept h ns) (trim h u)
+raise-node {h = h} {ns = ns} {u = u} exits budget fund prior gate b s c hit =
+    let d = floor u b in
+    let (le, low, exact) = lower h u b s c hit in
+    let (safe, silent, goal, next) = prior b s d exact in
+    (λ _. safe low,
+     λ live _. silent (exits.dmc live) low,
+     λ win. absurd (omega only (goal (exits.goal s.ram win), low)),
+     λ e z step.
+        let split : (d + tick_cost b e < h) ⊎ (d + tick_cost b e ≡ h) =
+            omega only (low, small b e) in
+        elim split [
+          inl early ↦ elim (next e z step) [
+            inl paid ↦ absurd (omega only (early, paid))
+          | inr progress ↦ elim progress [
+              inl (j, v, at, matched) ↦
+                let inside = keep h v (next_started b e) z (d + tick_cost b e) early matched in
+                inr (inl (j, trim h v, forward h ns j v at,
+                    more (trim h v) (next_started b e) z (d + tick_cost b e) (c + tick_cost b e)
+                        inside (omega only le)))
+            | inr (k, m, at, member, enough) ↦
+                let w = exits.cover k m (next_started b e) z at member
+                    (omega only (early, enough)) in
+                inr (inr (w.0, w.1, w.2, w.3, omega only (le, w.4, enough))) ] ]
+        | inr due ↦ elim (gate b s exact low e z step due) [
+            inl inner ↦ inr (inl (widen (kept h ns) (next_started b e) z h
+                (c + tick_cost b e) inner (omega only (le, due))))
+          | inr marked ↦
+              let w = fund (next_started b e) z marked in
+              inr (inr (w.0, w.1, w.2, w.3, omega only (budget, le, due, w.4))) ]
+        ])
+
+-- One list of nodes carries both the original proof and the gate checks.
+pub record Saved (prg : List ℕ) (old : Cert) (i h : ℕ) (mark : Mark) : Type 0 where
+    pub positive : 0 < h
+    pub nodes : List Node
+    pub seed : Node
+    pub first : get_elem? nodes 0 ≡ Some seed
+    pub begin : (b : Bool) (s : LState) →
+        (length s.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or s.ram k 0 < 256) →
+        MemberMatches old i b s → NodeMatches seed b s 0
+    pub all : (j : ℕ) (u : Node) → get_elem? nodes j ≡ Some u →
+        NodeSatisfies prg old h nodes u × Gate prg h nodes u mark
+
+pub extend : {prg : List ℕ} {old new : Cert} {i j h r : ℕ} {mark : Mark} →
+    Saved prg old i h mark →
+    ((b : Bool) (s : LState) → MemberMatches new j b s → MemberMatches old i b s) →
+    ((m : Entry) → get_elem? new.members j ≡ Some m →
+        Exits old new h m.h × (m.h ≤ h + r)) →
+    ((b : Bool) (s : LState) → mark b s → Landing new r b s) →
+    MemberClosed prg new j
+extend {prg} {new = new} {h = h} saved starts credit fund m at =
+    let (exits, budget) = credit m at in
+    (kept h saved.nodes, trim h saved.seed, forward h saved.nodes 0 saved.seed saved.first,
+     λ b s valid hit. keep h saved.seed b s 0 saved.positive
+        (saved.begin b s valid (starts b s hit)),
+     λ k v found.
+        let (u, pos, same) = backward h saved.nodes k v found in
+        let (prior, gate) = saved.all k u pos in
+        subst (NodeSatisfies prg new m.h (kept h saved.nodes)) same
+            (raise-node {u = u} exits budget fund prior gate))
+
+-- When a pre-Start lane is absent or still below the threshold after
+-- its most expensive event, only EvTick on the started lane can cross.
+abbrev pub Before : ℕ → Node → Type 0
+Before h u = u.cost.has_cf ≡ true → u.cost.cf < h → u.cost.cf + 1 < h
+
+pub active : (h : ℕ) (u : Node) → u.cost.has_cf ≡ false → Before h u
+active h u off on _ = absurd (grind only (off, on))
+
+abbrev pub Ticks : ℕ → List Node → Node → Mark → Type 0
+Ticks h ns u mark =
+    (s : LState) → NodeMatches u true s u.cost.ct → u.cost.ct < h →
+    s.until_tick ≡ 0 → u.cost.ct + 1 ≡ h →
+    Inside (kept h ns) true (tick_state s) h ⊎ mark true (tick_state s)
+
+pub only-tick : {prg : List ℕ} {h : ℕ} {ns : List Node} {u : Node} {mark : Mark} →
+    Before h u → Ticks h ns u mark → Gate prg h ns u mark
+only-tick before ticks false s hit low e z step due =
+    absurd (omega only (before (hit.1.0 refl).0 low, small false e, due))
+only-tick before ticks true s hit low (EvInstr _) z step due =
+    absurd (omega only (low, due))
+only-tick before ticks true s hit low EvNmi z step due =
+    absurd (omega only (low, due))
+only-tick before ticks true s hit low EvIrq z step due =
+    absurd (omega only (low, due))
+only-tick {h = h} {ns = ns} {mark = mark} before ticks true s hit low EvTick z step due =
+    subst (λ t. Inside (kept h ns) true t h ⊎ mark true t)
+        (sym step.1) (ticks s hit low step.0 due)
+
+-- A witness available from abs_step_tick and member_subsumes_state_raw.
+-- It includes the complete post-state, the actual bit and the new price.
+pub record TickRow (new : Cert) (r : ℕ) (u : Node) : Type 0 where
+    pub out : Out
+    pub correct : AbsStepTickSound u out
+    pub index : ℕ
+    pub entry : Entry
+    pub found : get_elem? new.members index ≡ Some entry
+    pub price : entry.h ≡ r
+    pub started : tb_in entry.started true
+    pub matches : MemberSubsumesAbs new index out.node.st
+
+pub landing : {new : Cert} {r : ℕ} {u : Node} →
+    TickRow new r u → (s : LState) → NodeMatches u true s u.cost.ct →
+    s.until_tick ≡ 0 → Landing new r true (tick_state s)
+landing {u = u} row s hit at =
+    let post = row.correct.2 true s (tick_state s) u.cost.ct hit (at, refl) in
+    let accepted = row.matches row.entry row.found (tick_state s) post.0 in
+    (row.index, row.entry, row.found,
+        (row.entry, row.found, row.started, accepted), omega only row.price)
+
+-- The test is needed only for an enabled lane at distance one and a
+-- possible tick. The old proof can also store marks for later binding.
+pub tick-row : {prg : List ℕ} {new : Cert} {h r : ℕ} {ns : List Node} {u : Node} →
+    Before h u →
+    (u.cost.has_ct ≡ true → u.cost.ct < h → u.cost.ct + 1 ≡ h →
+        u.st.min_until_tick ≡ 0 → TickRow new r u) →
+    Gate prg h ns u (Landing new r)
+tick-row {prg} {new} {h} {r} {ns} {u} before build =
+    only-tick {prg = prg} {h = h} {ns = ns} {u = u} {mark = Landing new r} before
+        (λ s hit low at due.
+            let ready : u.st.min_until_tick ≡ 0 = omega only (hit.0.10, at) in
+            let row = build (hit.1.1 refl).0 low due ready in
+            inr (landing row s hit at))
+
+-- If tick_self_subsumed already certified the post-state, the same
+-- retained node consumes the tick. No new row is needed here.
+pub tick-loop : {prg : List ℕ} {h : ℕ} {ns : List Node} {u : Node} {mark : Mark} →
+    Before h u → (i : ℕ) → get_elem? ns i ≡ Some u →
+    ((b : Bool) (s z : LState) (c : ℕ) → NodeMatches u b s c → StepTick s z →
+        NodeMatches u (next_started b EvTick) z (c + tick_cost b EvTick)) →
+    Gate prg h ns u mark
+tick-loop {prg} {h} {ns} {u} {mark} before i pos self =
+    only-tick {prg = prg} {h = h} {ns = ns} {u = u} {mark = mark} before
+        (λ s hit low at due.
+            let post = self true s (tick_state s) u.cost.ct hit (at, refl) in
+            let again = keep h u true (tick_state s) u.cost.ct low (post.0, hit.1) in
+            inl (i, trim h u, forward h ns i u pos,
+                more (trim h u) true (tick_state s) u.cost.ct h again (omega only low)))
+
+-- A positive minimum delay excludes the tick. Earlier room tests
+-- remain sufficient. The pre-Start case has its own obligation.
+pub shut : {prg : List ℕ} {h : ℕ} {u : Node} {ns : List Node} {mark : Mark} →
+    Before h u →
+    (u.cost.has_ct ≡ true → u.cost.ct < h → u.st.min_until_tick ≡ 0 → u.cost.ct + 1 < h) →
+    Gate prg h ns u mark
+shut {prg} {h} {u} {ns} {mark} before stay =
+    only-tick {prg = prg} {h = h} {ns = ns} {u = u} {mark = mark} before
+        (λ s hit low at due.
+            let ready : u.st.min_until_tick ≡ 0 = omega only (hit.0.10, at) in
+            absurd (omega only (stay (hit.1.1 refl).0 low ready, due)))
+
+pub room : {prg : List ℕ} {h : ℕ} {u : Node} {ns : List Node} {mark : Mark} →
+    Fits h u → Gate prg h ns u mark
+room {prg} {h} {u} {ns} {mark} fit =
+    shut {prg = prg} {h = h} {u = u} {ns = ns} {mark = mark}
+        (λ on _. fit.0 on) (λ on _. (fit.1 on).1)
+
+-- The first implication is old post-state to new start. It may use
+-- full-state subsumption. The final table still has to close each
+-- destination independently using its actual new price.
+abbrev pub Bridge : Cert → ℕ → Cert → ℕ → Type 0
+Bridge bank q new r =
+    (i : ℕ) (m : Entry) → get_elem? bank.members i ≡ Some m → q ≤ m.h →
+    (j : ℕ) × (v : Entry) × (get_elem? new.members j ≡ Some v)
+    × ((b : Bool) (s : LState) → MemberMatches bank i b s → MemberMatches new j b s)
+    × (r ≤ v.h)
+
+pub bind : {bank new : Cert} {q r : ℕ} →
+    Bridge bank q new r →
+    (b : Bool) (s : LState) → Landing bank q b s → Landing new r b s
+bind link b s (i, m, at, hit, enough) =
+    let (j, v, pos, move, price) = link i m at enough in
+    (j, v, pos, move b s hit, price)
+
+pub same : {bank new : Cert} {q r : ℕ} →
+    ((i : ℕ) (m : Entry) → get_elem? bank.members i ≡ Some m → q ≤ m.h →
+        (j : ℕ) × (v : Entry) × Layout bank new i j m v × (r ≤ v.h)) →
+    Bridge bank q new r
+same matching i m at enough =
+    let (j, v, layout, price) = matching i m at enough in
+    (j, v, layout.second, relocate layout, price)
