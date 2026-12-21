@@ -2121,3 +2121,37 @@ For the high price, the preserved disjunction suffices except possibly at
 short (`corner_fails`). A generator must still prove the premises along the
 actual edges, justify entries and any change of phase, and handle this case.
 These lemmas assert no game reachability, elapsed time, or console bound.
+
+### Two-step descent and the room clock
+
+`R1Passage` proves a way to mark the high price on part of a cut. The
+producer supplies an entry predicate, all implications between rows, a
+descent predicate and a settled region closed under those implications.
+Settled rows are marked. A descending row is marked only with entry evidence
+or an incoming edge from another descending row. `seed` and `advance` reduce
+closure to the first step at each entry, a two-step check on descent and
+one-step closure once settled. The predecessor need only meet the descent
+test. Supplying an arbitrary history bit would lose the two-step guarantee.
+The producer must still exclude every forced low row from the marked set.
+
+One candidate for the settled region combines `R1Room.Need` with a late
+region. Use `q = 384 + t` for elapsed time in the room. After landing the
+latter region requires `t ≥ 34`, `y + 4t ≥ 312` and `y + 3t ≥ 273`, with
+height measured downward. `climb` allows a decrease in y of up to four
+per charged step, reduced to three at y at most 156. Apply it only on
+interior steps that still need the late region. A free step needs its
+own closure check.
+
+The proposed transition out of that region has a useful test on the
+source alone. In units of 1/4096 pixel, `approach` applies
+`R1Motion.envelope` twice. At x at most 51 with subpixel byte s, reaching
+194 + 176/256 takes at least eight estimate steps at the speed cap of
+10,240. Charging the first eight at acceleration 456 gives
+`107868 ≤ 512x + 2s + v + 1280u`. With `50 ≤ x` and `v + 2s ≤ 6747`
+this forces `x + u ≥ 110`. If `3x + y ≤ 288` then `x ≤ t + 5` and
+`q + u ≥ 489`. Hence `handoff` proves `Late` for phases through 17.
+
+These are sufficient conditions on a proposed cut. The code does not
+assume these speeds, heights or routes on a console. Coverage, motion
+and the relation to real steps still have to be proved or checked for
+the particular certificate.
