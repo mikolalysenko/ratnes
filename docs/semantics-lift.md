@@ -1126,6 +1126,17 @@ execution because the previous output enable is clear and the last
 cycle was an instruction fetch. The fallback refuses stores,
 read-modify-write operations, device pages and unmapped addresses.
 
+### Absolute indexed stores on the v1 path
+
+An exact X or Y can select a single RAM store. Both the unindexed
+base and the effective address must be below `$2000`. The fourth
+access reads with the original high byte even when the index does
+not cross a page. This read is pure because the base page is in RAM.
+The fifth access changes exactly the addressed byte modulo 2,048,
+including its mask. The proof accounts for both bus accesses. A
+masked index, a base outside RAM or a final address outside RAM
+takes the general path. Both paths check the goal after the write.
+
 ### RLFT v3 (core)
 
 RLFT v3 (`version = 3`) extends RLFT v2 with rational slopes, two-slot `COMB_ADD`

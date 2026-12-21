@@ -329,6 +329,49 @@ class StraightTests(unittest.TestCase):
         safe = bytes.fromhex("a9 02 85 01 a9 00 85 01 ea")
         self.check_step(True, safe, dict(a=(0, 255)), elapsed=12)
 
+    def test_absolute_indexed_ram_stores(self):
+        # STA writes through a RAM mirror. The provisional read must not
+        # modify $1702, and a load at $0002 must observe the final write.
+        for op, reg in ((0x9D, "x"), (0x99, "y")):
+            for base in (0x17FD, 0x1800, 0xFFFD):
+                idx = 2 if base == 0x1800 else 5
+                for mask in (0, 0xF0, 255):
+                    with self.subTest(op=op, base=base, mask=mask):
+                        value = (0x5C & mask, mask)
+                        src = dict(a=value, ram=[(1, 0, 255), (2, 3, 255), (0x702, 9, 255)])
+                        src[reg] = (idx, 255)
+                        # Clear A before reading it back. $fffd + 5 wraps
+                        # to $0002 and exercises the general bus.
+                        code = bytes((op, base & 255, base >> 8, 0xA9, 0, 0xA5, 2, 0xEA))
+                        ram = [(1, 0, 255), (0x702, 9, 255)]
+                        if mask:
+                            ram.insert(1, (2, *value))
+                        post = dict(a=value, ram=ram)
+                        self.check_step(True, code, post, source=src, elapsed=12)
+                        self.check_step(False, code, post, source=src, elapsed=11)
+                        self.check_step(False, code, dict(a=(3, 255)), source=src, elapsed=12)
+
+    def test_absolute_indexed_store_controls(self):
+        for op, reg in ((0x9D, "x"), (0x99, "y")):
+            with self.subTest(op=op):
+                # $1ffc + 4 controls NMI. No RAM-only shortcut is valid.
+                code = bytes((op, 0xFC, 0x1F, 0xEA))
+                src = {"a": (128, 255), reg: (4, 255)}
+                self.check_step(True, code, dict(nmi_enabled=lift.TB_TRUE), source=src, elapsed=7)
+                self.check_step(False, code, {}, source=src, elapsed=7)
+                # First store wins, second store would erase the win.
+                store = bytes((op, 0xFD, 0x17))
+                code = b"\xa9\x01" + store + b"\xa9\x00" + store + b"\xea"
+                self.check_step(False, code, {}, source={reg: (4, 255)}, elapsed=16)
+                # Either $0102 or $0103 may change. A precise claim about
+                # the old value at either address must fail.
+                src = {"a": (128, 255), reg: (0, 254),
+                       "ram": [(1, 0, 255), (258, 0, 255), (259, 0, 255)]}
+                code = bytes((op, 2, 1, 0xEA))
+                self.check_step(True, code, {}, source=src, elapsed=7)
+                for addr in (258, 259):
+                    self.check_step(False, code, dict(ram=[(addr, 0, 255)]), source=src, elapsed=7)
+
     def test_absolute_ram_stores(self):
         # STA $1fff, STX $0800 and STY $1002. Both the bits and
         # masks must change. The load sees the new value through $07ff.
