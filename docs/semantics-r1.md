@@ -2628,3 +2628,25 @@ original plan or pay the entire balance on that step. Every positive row
 must establish safety and exclude the goal, including intermediate
 updates. The construction gives no period or reachability fact for any
 specific program.
+
+### Checking a route at frame boundaries
+
+`R1AtFrames.classify` observes post-cycle RAM when the console's frame
+counter changes. It includes the closing cycle. The reader returns zero
+for silence, ranks one through the last stage for the proposed order,
+and may use a larger rank for any unexpected sample. The word is stored
+in reverse order. Only consecutive equal observations collapse.
+A transient between two frame ends need never be sampled.
+
+The forward rule can charge a different suffix for any mismatch,
+including a return to an earlier stage. The suffix must stay covered
+and any win there must pay the whole threshold, even on the transition
+into it. A cheap finish on the proposed route must have reached its
+last rank and paid the specified lower bound. The clock is first Start,
+including a press on the last call. These obligations use actual cycle
+postconditions. They apply to varying inputs within a frame and do not
+require a relation between the first observed marker and Start.
+
+The theorem is conditional on those local rules and an initial
+invariant. A proof for one reader says nothing about a different
+definition of a visit without an additional argument.
