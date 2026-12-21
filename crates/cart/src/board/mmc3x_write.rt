@@ -1,0 +1,207 @@
+//! The registers around the MMC3 of `mmc3x.rt`, and how its own are wired.
+#![dialect(Rust)]
+
+use super::mmc3x::{Mmc3x, Mmc3xKind};
+
+/// The MMC3 register, 0 to 7, that mapper 114's number `index` means (and mapper 123's).
+fn unmixed(index: u8) -> u8
+    requires small { index < 8 }
+    ensures sem { result ≡ specs.mmc3x_unmixed index }
+{
+    let order: [u8; 8] = [0, 3, 1, 5, 6, 7, 2, 4];
+    order[index as usize]
+}
+
+fn unmixed_other(index: u8) -> u8
+    requires small { index < 8 }
+    ensures sem { result ≡ specs.mmc3x_unmixed_other index }
+{
+    let order: [u8; 8] = [0, 2, 5, 3, 6, 1, 7, 4];
+    order[index as usize]
+}
+
+/// Mapper 114: the MMC3's address for each of the eight registers.
+fn moved_114(which: u16) -> u16
+    ensures sem { result ≡ specs.mmc3x_moved_114 which }
+{
+    match which {
+        0x8000 => 0xA001,
+        0x8001 => 0xA000,
+        0xA000 => 0x8000,
+        0xA001 => 0xC000,
+        0xC000 => 0x8001,
+        _ => which,
+    }
+}
+
+fn moved_114_other(which: u16) -> u16
+    ensures sem { result ≡ specs.mmc3x_moved_114_other which }
+{
+    match which {
+        0x8000 => 0xA001,
+        0xA000 => 0x8000,
+        0xA001 => 0xC001,
+        0xC000 => 0xA000,
+        0xC001 => 0xC000,
+        _ => which,
+    }
+}
+
+impl Mmc3x {
+    /// The address that the MMC3 sees for a write to `addr` ($8000-$FFFF).
+    pub fn wired_addr(&self, addr: u16) -> u16
+        requires upper { 32768 ≤ addr }
+        ensures upper { 32768 ≤ result }
+        ensures sem { result ≡ specs.mmc3x_wired_addr self.now addr }
+    {
+        let base = addr & 0xE000;
+        match self.kind {
+            Mmc3xKind::M114 => moved_114(addr & 0xE001),
+            Mmc3xKind::M114Other => moved_114_other(addr & 0xE001),
+            Mmc3xKind::M196 => {
+                if (addr & 0x0001) == 0 && (addr & 0x000E) != 0 { base | 1 } else { base }
+            }
+            Mmc3xKind::M196A1 | Mmc3xKind::M196Bank => base | ((addr >> 1) & 0x0001),
+            Mmc3xKind::M196A2 => base | ((addr >> 2) & 0x0001),
+            Mmc3xKind::M250 => base | ((addr >> 10) & 0x0001),
+            _ => addr,
+        }
+    }
+
+    /// The byte that it sees.
+    pub fn wired_data(&self, addr: u16, data: u8) -> u8
+        ensures sem { result ≡ specs.mmc3x_wired_data self.now addr «data» }
+    {
+        match self.kind {
+            Mmc3xKind::M114 => {
+                if (addr & 0xE001) == 0xA000 { (data & 0xC0) | unmixed(data & 0x07) } else { data }
+            }
+            Mmc3xKind::M114Other => {
+                if (addr & 0xE001) == 0xA000 { (data & 0xC0) | unmixed_other(data & 0x07) } else { data }
+            }
+            Mmc3xKind::M123 => {
+                if (addr & 0xE001) == 0x8000 { (data & 0xC0) | unmixed(data & 0x07) } else { data }
+            }
+            Mmc3xKind::M250 => (addr & 0x00FF) as u8,
+            _ => data,
+        }
+    }
+
+    /// Registers that share $8000-$FFFF with the MMC3's.
+    fn write_beside(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3x_write_beside self.old addr «data» }
+    {
+        match self.kind {
+            Mmc3xKind::M44 => if (addr & 0xE001) == 0xA001 { self.regs[0] = data & 0x07; },
+            Mmc3xKind::M191Outer => if (addr & 0xF0FF) == 0x90AA { self.regs[0] = data; },
+            Mmc3xKind::M254 => {
+                if (addr & 0xE001) == 0x8000 {
+                    self.regs[4] = 1;
+                } else if (addr & 0xE001) == 0xA001 {
+                    self.regs[0] = data;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Mapper 45: four registers in turn at $6000, until one of them locks them all.
+    fn write_45(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3x_write_45 self.old addr «data» }
+    {
+        if (addr & 0xF001) == 0x6000 {
+            if (self.byte(3) & 0x40) == 0 {
+                let turn = self.byte(4) & 0x03;
+                self.regs[turn as usize] = data;
+                self.regs[4] = (turn + 1) & 0x03;
+            }
+        } else if (addr & 0xF001) == 0x6001 {
+            self.regs = [0, 0, 0x0F, 0, 0, 0, 0, 0];
+        }
+    }
+
+    /// A register that is the RAM as far as the MMC3 knows.
+    fn write_as_ram(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3x_write_as_ram self.old addr «data» }
+    {
+        if addr >= 0x6000 && self.mmc3.prg_ram_enable && !self.mmc3.prg_ram_write_protect {
+            self.regs[0] = data;
+        }
+    }
+
+    /// Registers below $8000.
+    fn write_low(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3x_write_low self.old addr «data» }
+    {
+        match self.kind {
+            Mmc3xKind::M37 | Mmc3xKind::M47 | Mmc3xKind::M49 | Mmc3xKind::M197Outer => self.write_as_ram(addr, data),
+            Mmc3xKind::M52 | Mmc3xKind::M52Ram | Mmc3xKind::M52Wide => {
+                // Bit 7 locks it.
+                if (self.byte(0) & 0x80) == 0 {
+                    self.write_as_ram(addr, data);
+                }
+            }
+            Mmc3xKind::M45 => self.write_45(addr, data),
+            Mmc3xKind::M114 | Mmc3xKind::M114Other => self.write_pair(addr & 0xE001, data),
+            Mmc3xKind::M115 => self.write_pair(addr & 0xE003, data),
+            Mmc3xKind::M123 => if (addr & 0xF800) == 0x5800 { self.regs[0] = data; },
+            Mmc3xKind::M187 => if (addr & 0xF001) == 0x5000 { self.regs[0] = data; },
+            Mmc3xKind::M189 => if addr >= 0x4020 { self.regs[0] = data; },
+            Mmc3xKind::M196 | Mmc3xKind::M196Bank => {
+                if addr >= 0x6000 {
+                    self.regs[0] = data;
+                    self.regs[4] = 1;
+                }
+            }
+            Mmc3xKind::M205 => if addr >= 0x6000 { self.regs[0] = data; },
+            Mmc3xKind::M262 => if (addr & 0xC100) == 0x4100 { self.regs[0] = data; },
+            _ => {}
+        }
+    }
+
+    /// The two registers at $6000 and $6001 of 114 and 115.
+    fn write_pair(&mut self, which: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3x_write_pair self.old which «data» }
+    {
+        if which == 0x6000 {
+            self.regs[0] = data;
+        } else if which == 0x6001 {
+            self.regs[1] = data;
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.mmc3x_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.mmc3x_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.write_beside(addr, data);
+            let at = self.wired_addr(addr);
+            let value = self.wired_data(addr, data);
+            self.mmc3.cpu_write(prg_ram, at, value);
+        } else {
+            if self.has_ram() {
+                self.mmc3.cpu_write(prg_ram, addr, data);
+            }
+            self.write_low(addr, data);
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.mmc3x_irq self.now }
+    {
+        self.mmc3.irq()
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.mmc3x_cpu_clock self.old }
+    {
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc3x_ppu_addr self.old addr }
+    {
+        self.mmc3.ppu_addr(addr);
+    }
+}

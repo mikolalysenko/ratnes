@@ -36,6 +36,9 @@ SUPPORTED_MAPPERS = frozenset({
     19, 24, 26, 68, 85,
     # Bandai's boards (crates/cart/src/board/fcg.rt).
     16, 153, 157, 159,
+    # Registers around an MMC3 (crates/cart/src/board/mmc3x.rt).
+    37, 44, 45, 47, 49, 52, 74, 114, 115, 119, 123, 182, 187, 189, 191, 192, 194, 196, 197, 205,
+    245, 248, 250, 254, 262,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).

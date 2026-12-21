@@ -174,6 +174,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `21`: the register-file boards — kind tag (`u8`, `paged_kind_tag`), `sel` (`u8`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_latch` (`u16`), `irq_pending` (`bool`), `a12_last` (`bool`)
    - `22`: the boards that map nametables page by page — kind tag (`u8`, `ntbank_kind_tag`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_scaler` (`u16`), `irq_latch` (`u8`), `irq_pending` (`bool`)
    - `23`: Bandai's boards — kind tag (`u8`, `fcg_kind_tag`), `regs` (`[u8; 16]`), `irq_count` (`u16`), `irq_latch` (`u16`), `irq_pending` (`bool`)
+   - `24`: boards with registers around an MMC3 — kind tag (`u8`, `mmc3x_kind_tag`), `regs` (`[u8; 8]`), then the MMC3 as in tag `4`
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes

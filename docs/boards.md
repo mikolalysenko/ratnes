@@ -183,6 +183,41 @@ requests an interrupt when it holds 0.
   from one of `$8000` to `$8003` by the PPU's address, where the game writes the same value to all four.
 - `tests/test_board_fcg.py` checks the registers against the wiki and drives the EEPROMs as the data
   sheets' figures do; no test from hardware covers these boards.
+- *Famicom Jump II* shows a black screen from RAM that holds zeros, here and in Mesen.
+  [The wiki](https://www.nesdev.org/wiki/INES_Mapper_153) says the same of the console, and that a reset
+  gets it going; the reset has not been tried here.
+
+## Boards with registers around an MMC3 (`crates/cart/src/board/mmc3x.rt`, `mmc3x_write.rt`)
+
+One state (`Mmc3x`), one specification (`specs/Mmc3x.antt`) and one codec. The MMC3 inside is the one of
+mapper 4, with its own specification; these boards change the lines around it. "And, or" below act on
+the page number that the MMC3 puts out, whose two fixed pages are 62 and 63.
+
+| Mapper | What is around the MMC3 |
+|---|---|
+| [37](https://www.nesdev.org/wiki/INES_Mapper_037), [47](https://www.nesdev.org/wiki/INES_Mapper_047), [49](https://www.nesdev.org/wiki/INES_Mapper_049), [52](https://www.nesdev.org/wiki/INES_Mapper_052) | A register at `$6000-$7FFF`, written as the MMC3's RAM would be, picks a block of PRG and CHR; 49 can also bank PRG by 32 KiB; 52 can lock the register, and its submappers 13 and 14 have 8 KiB of CHR RAM too |
+| [44](https://www.nesdev.org/wiki/INES_Mapper_044) | Bits 0-2 of `$A001` pick the block |
+| [45](https://www.nesdev.org/wiki/INES_Mapper_045) | Four registers written in turn at `$6000`: masks and outer lines for CHR and PRG, and a lock; `$6001` starts over |
+| [205](https://www.nesdev.org/wiki/INES_Mapper_205) | A register at `$6000-$7FFF` picks one of four blocks |
+| [74](https://www.nesdev.org/wiki/INES_Mapper_074), [192](https://www.nesdev.org/wiki/INES_Mapper_192), [194](https://www.nesdev.org/wiki/INES_Mapper_194) | CHR pages 8-9, 8-11 or 0-1 are RAM |
+| [119](https://www.nesdev.org/wiki/INES_Mapper_119) (TQROM), [191](https://www.nesdev.org/wiki/INES_Mapper_191) | Bit 6, or bit 7, of the CHR page picks RAM; 191 with all of its CHR ROM has an outer bank at `$90AA` |
+| [245](https://www.nesdev.org/wiki/INES_Mapper_245) | CHR is 8 KiB of RAM, and the MMC3's CHR A11 is PRG A19 |
+| [262](https://www.nesdev.org/wiki/NES_2.0_Mapper_262) | `$4100` has a high CHR line for each 2 KiB, or picks 8 KiB of CHR RAM |
+| [114](https://www.nesdev.org/wiki/INES_Mapper_114), [182](https://www.nesdev.org/wiki/INES_Mapper_182), [115](https://www.nesdev.org/wiki/INES_Mapper_115), [248](https://www.nesdev.org/wiki/INES_Mapper_248), [123](https://www.nesdev.org/wiki/INES_Mapper_123), [187](https://www.nesdev.org/wiki/INES_Mapper_187) | A register can bank PRG by 16 or 32 KiB instead; 114 and 123 mix up the MMC3's registers |
+| [189](https://www.nesdev.org/wiki/INES_Mapper_189), [196](https://www.nesdev.org/wiki/INES_Mapper_196) | PRG by 32 KiB; 196 wires the MMC3's A0 to another line |
+| [197](https://www.nesdev.org/wiki/INES_Mapper_197) | CHR in pages of twice the size |
+| [250](https://www.nesdev.org/wiki/INES_Mapper_250) | The MMC3's A0 is A10 and its data is A0-A7 |
+| [254](https://www.nesdev.org/wiki/INES_Mapper_254) | RAM reads are garbled until `$8000` has been written |
+
+- An iNES header cannot declare CHR RAM beside CHR ROM, so for mappers 74, 119, 191, 192 and 194 the
+  mapper number decides its size.
+- `UNPINNED`: what the registers hold at power-on, here 0, with all of CHR within reach on 45; the solder
+  pads of 115 and the jumper of 262, here open; the seven lines of 187's protection read that no game
+  asks for; that the MMC3s are Sharp's, except in 114, whose games need the other interrupt.
+- Not modelled: 45's menu switch at `$5000-$5FFF`; the solder pad of 205 that forces block 3; the
+  multiplexer of 250 on one board, which fixes two PRG pages.
+- `tests/test_board_mmc3x.py` checks the registers against the wiki; no test from hardware covers these
+  boards.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
