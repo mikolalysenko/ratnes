@@ -263,6 +263,36 @@ class StraightTests(unittest.TestCase):
                 for wrong in (dict(a=(0x52, 255)), dict(y=(0xAC, 255))):
                     self.check_step(False, code, {**post, **wrong}, source=src, elapsed=14)
 
+    def test_indexed_absolute_reads(self):
+        # LDA $1f00,X ends at $1fff, LDX $803f,Y reads the first opcode.
+        code = bytes.fromhex("bd 00 1f be 3f 80 ea")
+        for mask in (0, 0xF0, 255):
+            with self.subTest(mask=mask):
+                value = (0x73 & mask, mask)
+                ram = [(1, 0, 255)]
+                if mask:
+                    ram.append((0x7FF, *value))
+                src = dict(x=(255, 255), y=(1, 255), ram=ram)
+                post = dict(a=value, x=(0xBD, 255), y=(1, 255), ram=ram)
+                self.check_step(True, code, post, source=src, elapsed=10)
+                self.check_step(False, code, post, source=src, elapsed=9)
+                for wrong in (dict(a=(0x72, 255)), dict(x=(0xBE, 255))):
+                    self.check_step(False, code, {**post, **wrong}, source=src, elapsed=10)
+
+    def test_indexed_absolute_fallback(self):
+        # Crossing to $0800 costs one extra read, then uses RAM[0].
+        code = bytes.fromhex("bd ff 07 ea")
+        src = dict(x=(1, 255), ram=[(0, 0x45, 255), (1, 0, 255), (0x7FF, 0x67, 255)])
+        self.check_step(True, code, dict(a=(0x45, 255)), source=src, elapsed=7)
+        self.check_step(False, code, dict(a=(0x45, 255)), source=src, elapsed=6)
+        self.check_step(False, code, dict(a=(0x67, 255)), source=src, elapsed=7)
+        # The two possible X values select distinct low bits of A.
+        code = bytes.fromhex("bd 20 00 ea")
+        src = dict(x=(0, 254), ram=[(1, 0, 255), (32, 4, 255), (33, 5, 255)])
+        self.check_step(True, code, dict(a=(4, 254)), source=src, elapsed=7)
+        for value in (4, 5):
+            self.check_step(False, code, dict(a=(value, 255)), source=src, elapsed=7)
+
     def test_absolute_fallback(self):
         # STA to the third mirror and read back through the second.
         code = bytes.fromhex("a9 62 8d 00 10 ae 00 08 ea")
