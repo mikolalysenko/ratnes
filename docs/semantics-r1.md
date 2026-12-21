@@ -2663,3 +2663,31 @@ so even a representative greater than the member price is allowed.
 It gives a full `Stage` with the new lower bound and the same safety
 guarantee below it. Ordinary certificate acceptance alone supplies
 neither this table condition nor membership at a chosen event.
+
+### Reusing a worklist up to its last paid edge
+
+`R1PaidEdges.extend` handles the boundary case left by `R1Raise.Room`.
+For each of the two clock states it keeps the old minimum when that
+minimum is strictly below the old price `h`. The proof clears the
+other lanes in a mathematical copy of the worklist. Any concrete
+match at a larger cost can be considered first at its lane minimum.
+This preserves the original safety, DMC and goal tests before `h`.
+
+If the next cost remains below `h`, use the old transition and cover
+its positive exits at the required increase. A first step reaching
+`h` needs new evidence. It must still match a retained internal
+state, or its **actual** successor must satisfy a predicate funded
+by a new member at the requested increment. A previously accepted
+certificate alone does not contain that evidence.
+
+Once the clock is started, only a tick can make this crossing.
+`only-tick` requires the pre-Start case to have been excluded or
+shown unable to reach the threshold. `tick-row` uses an abstract tick result and a
+full-state member match. `tick-loop` handles ticks already covered
+by the same node. These lemmas return ordinary closure obligations.
+They change neither the verifier nor the on-disk format.
+
+`shut` excludes a crossing when the delay is still positive or
+enough credit remains. `bind` lets a saved post-state descriptor
+select a member of another table. The new member must cover all
+the old states, preserve the clock and provide the new price.
