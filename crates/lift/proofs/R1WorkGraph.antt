@@ -1,0 +1,172 @@
+-- Pay for completed regions of a finite control graph. Site numbers
+-- name assertions, so several rows can describe the same instruction.
+-- The work bound is needed only while no tick has occurred.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Instructions use Instr, Mem, decode_official
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.lift.crate.proofs.MachineProofs use
+    frames_after_start_append, frames_after_start_true_eq_count_ticks, lrun_append
+from Rattle.lift.crate.proofs.R1Actions use Readable, chunk
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Density use Allowed, Edge, age, work
+from Rattle.lift.crate.proofs.R1Price use paid-window, ticks-append
+from Rattle.lift.crate.proofs.R1Safety use Same, opcode
+from Rattle.lift.specs.Machine use
+    LEvent, LRun, LState, MemAgrees, Pads, PadsValid, cpu_trace_instr, finish_instr_state,
+    frames_after_start, has_start, prg_read, run_nil
+from Rattle.lift.specs.R1 use
+    Boot, Check, Decodes, Idle, Invalid, Kind, Normal, Permitted, Plan, TakeIrq, TakeNmi, updated
+from RattleGenerated.Prelude use Bool, List, [], false, length, true, ◌≡◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub record Table : Type 1 where
+    pub size : ℕ
+    pub pc : ℕ → ℕ
+    pub op : ℕ → Instr
+    pub guard : ℕ → LState → Type 0
+    pub left : ℕ → LState → ℕ
+
+abbrev pub Here : Table → ℕ → LState → Type 0
+Here t i s = (i < t.size) × (s.regs.pc ≡ t.pc i) × t.guard i s
+
+abbrev pub Quiet : LState → Type 0
+Quiet s = (s.nmi_pending ≡ false) × (flag_i s.regs.p ≡ true)
+
+-- Rows of zero work need no code. A departure must have zero
+-- work in every row that can describe the departing state.
+abbrev pub Exit : Table → LState → Type 0
+Exit t s = (i : ℕ) → Here t i s → t.left i s ≡ 0
+
+pub record Lines (prg : List ℕ) (t : Table) : Type 0 where
+    pub fetch : (i : ℕ) (s : LState) → Here t i s → 0 < t.left i s →
+        Quiet s × (32768 ≤ t.pc i) × (t.pc i < 65534)
+        × (decode_official (prg_read prg (t.pc i)) ≡ some (t.op i))
+    pub route : (i : ℕ) (s : LState) → Here t i s → 0 < t.left i s →
+        (pads : Pads) (m : Mem) (x y : ℕ) → PadsValid pads → MemAgrees prg s pads m →
+        let z = finish_instr_state s pads m (t.op i) x y in
+        (j : ℕ) × Here t j z
+            × (t.left i s ≤ length (cpu_trace_instr s.regs m (t.op i)) + t.left j z)
+
+abbrev pub Locked : Table → ℕ → LState → Type 0
+Locked t k s = (i : ℕ) × Here t i s × (29781 ≤ k + t.left i s)
+
+pub blocked : (t : Table) (k : ℕ) (s : LState) →
+    Allowed k → Locked t k s → Exit t s → ⊥
+blocked t k s short (i, here, long) exit = omega only (exit i here, short, long)
+
+normal : (s : LState) (kind : Kind) → Quiet s → Permitted s kind →
+    ((i : Instr) × (kind ≡ Normal i)) ⊎ ((kind ≡ Boot) ⊎ (kind ≡ Idle))
+normal s (Normal i) _ _ = inl (i, refl)
+normal s Boot _ _ = inr (inl refl)
+normal s Idle _ _ = inr (inr refl)
+normal s Invalid _ bad = absurd bad
+normal s TakeIrq ok irq = absurd (grind_qf only (ok.1, irq))
+normal s TakeNmi ok nmi = absurd (grind_qf only (ok.0, nmi.0))
+
+pub dry : {c : Check} {prg : List ℕ} {t : Table} {k : ℕ} {s : LState}
+    (lines : Lines prg t) (p : Plan) → Allowed k → Locked t k s →
+    Edge c prg s p → (p.early || p.late) ≡ false →
+    Locked t (age k s p) (updated prg s p)
+dry {c} {prg} {t} {k} {s} lines p short (i, here, long) edge off =
+    let early : p.early ≡ false = grind_qf only off in
+    let late : p.late ≡ false = grind_qf only off in
+    let stutter : updated prg s p ≡ s → Locked t (age k s p) (updated prg s p) =
+        λ same. (i, rw same here, rw (same, off) (omega only long)) in
+    let live : 0 < t.left i s = omega only (short, long) in
+    let addr = lines.fetch i s here live in
+    let move : Permitted s p.kind = rw early at edge.allowed in
+    elim (normal s p.kind addr.0 move) [
+      inl (op, kind) ↦
+        let read = subst (Readable prg s p) kind edge.reads tt in
+        let rom : Same prg p.mem = λ a small. (read.1 a small).2 in
+        let dec = subst (Decodes c s.regs p.mem) kind edge.decoded in
+        let code = opcode prg s.regs p.mem
+            (omega only (here.1, addr.1), omega only (here.1, addr.2)) rom
+            ∙ ap (λ a. decode_official (prg_read prg a)) here.1 ∙ addr.3 in
+        let same : op ≡ t.op i = grind only (dec, code) in
+        let step = lines.route i s here live p.pads p.mem p.shift0 p.shift1 read.0 read.1 in
+        let cpu = kind ∙ ap Normal same in
+        let cost : work s p ≡ length (cpu_trace_instr s.regs p.mem (t.op i)) = rw cpu refl in
+        let next : updated prg s p ≡ finish_instr_state s p.pads p.mem (t.op i) p.shift0 p.shift1 =
+            rw (early, late, cpu) refl in
+        (step.0, rw next step.1, rw (next, off) (omega only (long, cost, step.2)))
+    | inr stasis ↦ elim stasis [
+        inl boot ↦ stutter (rw (early, late, boot) refl)
+      | inr idle ↦ stutter (rw (early, late, idle) refl) ] ]
+
+-- A trail records both endpoint ages. The last, potentially
+-- unretired window of an observation cannot be charged by this rule.
+pub data Trail (c : Check) (prg : List ℕ) :
+    ℕ → LState → List LEvent → ℕ → LState → Type 0 where
+    stop : {k : ℕ} {s : LState} → Trail c prg k s [] k s
+    step : {k j : ℕ} {s z : LState} {es : List LEvent} (p : Plan) →
+        Edge c prg s p → Allowed (age k s p) →
+        Trail c prg (age k s p) (updated prg s p) es j z →
+        Trail c prg k s (chunk p ++ es) j z
+
+pub run : {c : Check} {prg : List ℕ} {k j : ℕ} {s z : LState} {es : List LEvent} →
+    Trail c prg k s es j z → LRun prg s es z
+run stop = run_nil
+run (step p edge _ tail) = lrun_append edge.run (run tail)
+
+pub until : {c : Check} {prg : List ℕ} {t : Table} {k j : ℕ} {s z : LState} {es : List LEvent}
+    (lines : Lines prg t) → Trail c prg k s es j z → Allowed k → Locked t k s →
+    (1 ≤ frames_after_start true es) ⊎ (Allowed j × Locked t j z)
+until lines stop short held = inr (short, held)
+until {c} {prg} {t} {k} {j} {s} lines (step {es = es} p edge limited tail) short held =
+    let plus = frames_after_start_append true (chunk p) es in
+    let paid = paid-window p in
+    elim (cases-bit (p.early || p.late)) [
+      inl pulse ↦ inl (omega only (plus, paid.1 pulse))
+    | inr absent ↦
+        let more = dry {c = c} {k = k} {s = s} lines p short held edge absent in
+        elim (until lines tail limited more) [
+          inl tick ↦ inl (omega only (rw paid.0 at plus, tick))
+        | inr same ↦ inr same ] ]
+
+pub depart : {c : Check} {prg : List ℕ} {t : Table} {k j : ℕ} {s z : LState} {es : List LEvent} →
+    Lines prg t → Trail c prg k s es j z → Allowed k → Locked t k s → Exit t z →
+    1 ≤ frames_after_start true es
+depart {t = t} {j = j} {z = z} lines path short held exit =
+    elim (until lines path short held) [
+      inl paid ↦ paid
+    | inr kept ↦ absurd (blocked t j z kept.0 kept.1 exit) ]
+
+-- A chain is built on the same projected execution. A gap can be
+-- traversed without claiming a price. Every charged link chooses
+-- its own table and both adjacent links must use the same state and age.
+pub data Chain (c : Check) (prg : List ℕ) :
+    ℕ → LState → List LEvent → ℕ → LState → ℕ → Type 1 where
+    free : {k j : ℕ} {s z : LState} {es : List LEvent} →
+        Trail c prg k s es j z → Chain c prg k s es j z 0
+    one : {k j : ℕ} {s z : LState} {es : List LEvent} (t : Table) →
+        Lines prg t → Trail c prg k s es j z → Allowed k → Locked t k s → Exit t z →
+        Chain c prg k s es j z 1
+    join : {k m j a b : ℕ} {s u z : LState} {xs ys : List LEvent} →
+        Chain c prg k s xs m u a → Chain c prg m u ys j z b →
+        Chain c prg k s (xs ++ ys) j z (a + b)
+
+pub charge : {c : Check} {prg : List ℕ} {k j n : ℕ} {s z : LState} {es : List LEvent} →
+    Chain c prg k s es j z n → LRun prg s es z × (n ≤ frames_after_start true es)
+charge (free path) = (run path, omega)
+charge (one t lines path short held exit) = (run path, depart lines path short held exit)
+charge (join {xs = xs} {ys = ys} left right) =
+    let a = charge left in
+    let b = charge right in
+    let plus = frames_after_start_true_eq_count_ticks (xs ++ ys) ∙ ticks-append xs ys in
+    (lrun_append a.0 b.0, omega only (a.1, b.1, plus,
+        frames_after_start_true_eq_count_ticks xs, frames_after_start_true_eq_count_ticks ys))
+
+pub compose : {c : Check} {prg : List ℕ} {k j n : ℕ} {s z : LState} {es : List LEvent} →
+    Chain c prg k s es j z n → (prefix suffix : List LEvent) (a b : ℕ) →
+    has_start false prefix ≡ true → a ≤ frames_after_start false prefix →
+    b ≤ frames_after_start true suffix →
+    a + n + b ≤ frames_after_start false (prefix ++ (es ++ suffix))
+compose {es = es} chain prefix suffix a b started before after =
+    let lead = frames_after_start_append false prefix (es ++ suffix) in
+    let body = frames_after_start_true_eq_count_ticks (es ++ suffix) ∙ ticks-append es suffix in
+    omega only (rw started at lead, before, after, (charge chain).1, body,
+        frames_after_start_true_eq_count_ticks es, frames_after_start_true_eq_count_ticks suffix)

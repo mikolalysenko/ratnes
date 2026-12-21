@@ -1772,3 +1772,30 @@ completed windows and the final, possibly partial, observation of
 the target. This gives `d + 1` at the console interface for a
 stack-independent target. The two certificates must agree on the
 program, safety check and clock.
+
+#### Charging finite instruction graphs
+
+`R1WorkGraph` prices completed parts of one execution after Start. A
+finite table assigns an instruction, a state predicate and a remaining
+work function to each site. More than one site may use the same PC.
+Every site with positive work must fetch its instruction from PRG with
+interrupts masked and no pending NMI. Its successor for every allowed
+memory and controller input must satisfy some site predicate. Work can
+decrease by at most the number of CPU bus grants in that instruction.
+A site with zero work has no instruction obligation.
+
+At entry, elapsed grants since the last tick plus remaining work must
+reach 29,781. On a tick-free window that sum cannot decrease. Boot and
+idle leave the state unchanged, and the positive site's interrupt
+conditions exclude both interrupt steps. At a completed exit every
+matching site has zero work. The NTSC age bound rules out reaching that
+exit without a tick. A tick on either side of the retiring operation
+suffices. No condition on a site after the first tick is necessary.
+
+`Chain` joins these intervals and unpriced gaps at a shared state and
+age. `charge` proves a lower bound and a lifted run on the concatenated
+events. `compose` adds independently priced events before and after the
+chain, with Start required in the prefix. The application must supply
+the actual intervals, any necessary entry or exit argument, and separate
+coverage of partial observations. Neither a mandatory route nor a price
+for an unfinished instruction follows from a table.
