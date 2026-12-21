@@ -1045,7 +1045,7 @@ class VisitTests(unittest.TestCase):
         self.logged([1, 1], "--visits", good, "10", "11", "--cycles", reject=True)
 
 
-def opening_game(cut=6, *, wait=True, force=True, pose=1):
+def opening_game(cut=6, *, wait=True, force=True, pose=1, extra=()):
     """Every success must have passed a paid interrupt with a single count."""
     dag, targets = lift.build_pad0_bit_dag(start_targets=[2, 3], no_start_targets=[1, 2])
     free = lift.TB_FALSE
@@ -1056,8 +1056,9 @@ def opening_game(cut=6, *, wait=True, force=True, pose=1):
         lift.nmi_entry_member(4, 0, [], started=paid, input_root=0, idle_pc=0x8014),
         lift.nmi_entry_member(cut, pose, [4], started=paid if force else lift.TB_ANY, idle_pc=0x8014),
         lift.all_states_member(),
+        *extra,
     ]
-    return lift.pack_cert(5, [(1, 1, 255)], members, wait_for_start=wait,
+    return lift.pack_cert(5, [(1, 1, 255)], members, wait_for_start=wait, all_states_idx=4,
                           require_dmc_silent=True, max_nodes=16384,
                           input_nodes=dag, extra_targets=targets)
 
@@ -1244,7 +1245,8 @@ def continuation(*, height=3, count=1, wait=True, silent=True, missing=False, go
 
 
 class SegmentTests(unittest.TestCase):
-    def check(self, tail, r="3", d="2", *, packed=False, rom=None, raw=None, opts=None, extra=(), ok=False, status=1):
+    def check(self, tail, r="3", d="2", *, packed=False, rom=None, raw=None, opts=None, extra=(),
+              ok=False, status=1, branch=None):
         from pathlib import Path
         import tempfile
 
@@ -1255,6 +1257,8 @@ class SegmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "suffix.rlft"
             path.write_bytes(tail)
+            if branch is not None:
+                opts = ("--via", branch, *CheckpointTests.args[2:], "--via-delay", d, "--otherwise", str(path))
             if opts is None:
                 opts = (*CheckpointTests.args, "--via-delay", d, "--segment", str(path), "--remaining", r)
             args = (*opts, *extra)
@@ -1282,6 +1286,41 @@ class SegmentTests(unittest.TestCase):
                     f"segment lower={2+r} before=5 clock=from-start flags=0x0003 goals=0001&FF=01 "
                     f"checkpoint=0000&FF=01,0001&FF=00 entry_l_min=2 remaining={r} "
                     f"prg_len=16384 prg_sha256={sha} initial_shifts=any"))
+
+    def test_priced_checkpoint_alternatives(self):
+        # The actual cut has count one. Include two extra guards. Request
+        # count three as the marker so both preceding guards must have
+        # paid continuations. No success is promised below the ceiling.
+        two = lift.nmi_entry_member(2, 2, [4], idle_pc=0x8014)
+        three = lift.nmi_entry_member(1, 3, [4], idle_pc=0x8014)
+        raw = opening_game(3, extra=[two, three])
+        tag = "0000&FF=03,0001&FF=00"
+        tail = continuation()
+        for packed in (False, True):
+            line = self.check(tail, raw=raw, packed=packed, branch=tag, ok=True)
+            self.assertTrue(line.startswith("via before=5 "))
+            self.assertIn("checkpoint=" + tag + " entry_l_min=2 ", line)
+            self.assertTrue(line.endswith(" initial_shifts=any alternatives=priced"))
+            self.assertNotIn("lower=", line)
+            self.check(continuation(height=2), raw=raw, packed=packed, branch=tag)
+            self.check(continuation(shift=True), raw=raw, packed=packed, branch=tag)
+            self.check(tail, raw=opening_game(3, extra=[dict(two, h=3), three]),
+                       packed=packed, branch=tag)
+        self.check(tail, raw=raw, branch=tag, extra=("--contracts", "1"), ok=True)
+        # A marker may precede the unmarked cut in member order.
+        self.check(tail, raw=opening_game(3, extra=[three, two]), branch=tag, ok=True)
+        self.check(tail, raw=raw, branch=tag, rom=gated_game(n=2))
+        for changes in (dict(goals=[(1, 2, 255)]), dict(wait=False), dict(silent=False),
+                        dict(missing=True), dict(ticks=20001)):
+            self.check(continuation(**changes), raw=raw, branch=tag)
+        self.check(tail, branch=tag)  # no marked cut
+        self.check(tail, branch=CheckpointTests.args[1])  # no alternative
+        self.check(tail, raw=raw, branch=tag, extra=("--remaining", "1"))
+        self.check(tail, raw=raw, branch=tag, extra=("--segment", "file", "--remaining", "1"))
+        self.check(tail, raw=raw, branch=tag, extra=("--otherwise", "file"), status=2)
+        self.check(tail, opts=("--otherwise", "file"))
+        self.check(tail, opts=("--otherwise", "file", "--via-idle", tag, "--via-delay", "2"))
+        self.check(tail, opts=("--otherwise", "file", "--via", tag))
 
     def test_segment_with_shared_routine(self):
         from test_lift_v3 import pack_cert_v3, pot_v3
