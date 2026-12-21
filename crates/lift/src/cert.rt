@@ -82,7 +82,8 @@ pub struct MemberRec {
     pub strobe: u8,
     pub dmc_active: u8,
     pub min_until_tick: u32,
-    pub ram_start: u32,
+    /// Virtual record offset, after decoding the sidecar's address unit.
+    pub ram_start: usize,
     pub ram_len: u16,
     pub default_target_len: u16,
     pub aux0: u32,
@@ -238,8 +239,29 @@ fn parse_header(bytes: &[u8]) -> Result<(u16, u32, u32, u32, u32, u32, u32, u32,
     ))
 }
 
+// Raw certificates always store record indices, including RLFT v2 and v3.
 pub(crate) fn parse_member_rec(bytes: &[u8], off: usize, allow_partial: bool) -> Result<MemberRec, CertError>
     requires in_bounds { off + 56 ≤ length bytes.now }
+    ensures offset {
+        (m : types.cert-MemberRec) → result ≡ Ok m
+        → m.ram_start ≡ specs.decode_u32_le bytes.now (off + 36)
+    }
+{
+    decode_member(bytes, off, allow_partial, false)
+}
+
+fn ram_offset(index: u32, paged: bool) -> usize
+    ensures value { result ≡ specs.blocks.offset paged index }
+{
+    if paged { (index as usize) * 32 } else { index as usize }
+}
+
+fn decode_member(bytes: &[u8], off: usize, allow_partial: bool, paged: bool) -> Result<MemberRec, CertError>
+    requires in_bounds { off + 56 ≤ length bytes.now }
+    ensures offset {
+        (m : types.cert-MemberRec) → result ≡ Ok m
+        → m.ram_start ≡ specs.blocks.offset paged (specs.decode_u32_le bytes.now (off + 36))
+    }
 {
     let pc_k = bytes[off + 5];
     if pc_k > 1 { return Err(CertError::BadBounds); }
@@ -268,7 +290,7 @@ pub(crate) fn parse_member_rec(bytes: &[u8], off: usize, allow_partial: bool) ->
         strobe: bytes[off + 30],
         dmc_active: bytes[off + 31],
         min_until_tick: read_u32(bytes, off + 32),
-        ram_start: read_u32(bytes, off + 36),
+        ram_start: ram_offset(read_u32(bytes, off + 36), paged),
         ram_len: read_u16(bytes, off + 40),
         default_target_len: read_u16(bytes, off + 42),
         aux0: read_u32(bytes, off + 44),
@@ -364,6 +386,7 @@ pub(crate) fn parse_cert_tables(
     bytes: &[u8],
     allow_partial_masks: bool,
     materialize_ram: bool,
+    paged: bool,
 ) -> Result<(Certificate, u16, usize, usize), CertError>
     ensures sem {
         (res : _) → result ≡ Ok res
@@ -387,7 +410,7 @@ pub(crate) fn parse_cert_tables(
     let mut members: Vec<MemberRec> = Vec::new();
     let mut mi: usize = 0;
     while mi < (mc as usize) {
-        members.push(parse_member_rec(bytes, m_off + mi * MEMBER_BYTES, allow_partial_masks)?);
+        members.push(decode_member(bytes, m_off + mi * MEMBER_BYTES, allow_partial_masks, paged)?);
         mi += 1;
     }
     let ram_entries = if materialize_ram {
@@ -431,7 +454,7 @@ pub fn parse_certificate(bytes: &[u8], allow_partial_masks: bool) -> Result<Cert
           × (cert.goals ≡ specs.cert_bytes_goals bytes.now)
     }
 {
-    let (cert, _, _, _) = parse_cert_tables(bytes, allow_partial_masks, true)?;
+    let (cert, _, _, _) = parse_cert_tables(bytes, allow_partial_masks, true, false)?;
     validate_structure(&cert, allow_partial_masks)?;
     Ok(cert)
 }
@@ -506,13 +529,13 @@ fn validate_member_struct_raw(
         return Err(CertError::BadTriBool);
     }
     let rlen = ram_entries_len(cert, ram_bytes, ram_off, ram_count, use_raw);
-    if (m.ram_start as u64) + (m.ram_len as u64) > (rlen as u64) || m.ram_len > 2048 {
+    if m.ram_start > rlen || (m.ram_len as usize) > rlen - m.ram_start || m.ram_len > 2048 {
         return Err(CertError::BadBounds);
     }
     let mut prev_addr: u16 = 0;
     let mut k: usize = 0;
     while k < (m.ram_len as usize) {
-        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, (m.ram_start as usize) + k);
+        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, m.ram_start + k);
         if r.addr >= 2048 || r.mask == 0 || (r.val & !r.mask) != 0 {
             return Err(CertError::BadBounds);
         }
@@ -695,7 +718,7 @@ pub(crate) fn member_to_abs_state_raw(
     let mut ram_mask = [0u8; 2048];
     let mut k: usize = 0;
     while k < (m.ram_len as usize) {
-        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, (m.ram_start as usize) + k);
+        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, m.ram_start + k);
         ram_val[r.addr as usize] = r.val;
         ram_mask[r.addr as usize] = r.mask;
         k += 1;
@@ -777,7 +800,7 @@ pub(crate) fn member_subsumes_state_raw(
     }
     let mut k: usize = 0;
     while k < (m.ram_len as usize) {
-        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, (m.ram_start as usize) + k);
+        let r = ram_entry_at(cert, ram_bytes, ram_off, ram_count, use_raw, m.ram_start + k);
         let sup_b = AbsByte { val: r.val, mask: r.mask };
         let sub_b = AbsByte { val: st.ram_val[r.addr as usize], mask: st.ram_mask[r.addr as usize] };
         if !sup_b.subsumes(sub_b) {
@@ -1805,7 +1828,7 @@ pub fn verify_certificate_claim(prg: &[u8], bytes: &[u8]) -> Result<VerifiedClai
              → specs.DmcSilentBound prg.now cl.bound_t cl.wait_for_start)
     }
 {
-    let (cert, flags, r_off, rc) = parse_cert_tables(bytes, true, false)?;
+    let (cert, flags, r_off, rc) = parse_cert_tables(bytes, true, false, false)?;
     let t = check_certificate_core(prg, &cert, bytes, r_off, rc, true)?;
     Ok(VerifiedClaim {
         bound_t: t,
