@@ -1,5 +1,34 @@
 # Eleven commercial comparison leads, down to the first different instruction
 
+> **Current-main recheck ([compare-sweep.md](compare-sweep.md)).** All eleven leads were rerun
+> against Mesen 2.1.1 with `--nes.autoConfigureInput=false` and equal input offset `0`:
+> - **StarTropics** (MMC6): **fixed** — the 72-byte cartridge PRG-RAM open-bus failure at
+>   instruction 26,474 is gone (`598/600` non-stack equal, final frame equal; only the startup NMI
+>   phase split at instruction 25,351 remains).
+> - **Arkanoid** (`stack_only`, `600/600`), **A Nightmare on Elm Street** (`blip_only`, `599/600`,
+>   final frame equal), and **Rollerblade Racer** (`#4211`, `stack_only`, `15,308/15,308`) all
+>   clear completely.
+> - **Final Fantasy II** (`#4521`) and **Final Fantasy III** (`#4523`) remain soft-reset timing
+>   artifacts (`rst=[4]`, `fd=4`).
+> - **720 Degrees**, **Mega Man 3**, **DuckTales**, and **Marble Madness** (`#4349`) reproduce
+>   the same phase-sensitive splits (`#4349` becomes `stack_only` at `power-on.alignment=2,3`).
+> - **3-D WorldRunner** matched all 60,000 captured startup instructions.
+> - **Super Mario Bros. `#1962` and `#3728` (warpless)** are analyzed in
+>   [compare-sweep.md §2](compare-sweep.md#2-super-mario-bros-endings-15-full-runs-and-19623728-world-3-1-lag-analysis),
+>   separating what `ratnes`, NESdev, and TASVideos establish (neither run finishes at
+>   `power-on.alignment` `0..3` on `cf0d25e`; `Apu::power_on` hardcodes GET/PUT parity and
+>   `PowerOn` exposes no whole-dot `0..2` CPU-PPU phase, both random at power-on per
+>   [DMA](https://www.nesdev.org/wiki/DMA) and
+>   [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_clock_alignment);
+>   TASVideos `Verified` records a single completion on hardware and allows retries, reset-pin
+>   starts, and multicarts) from Mesen 2.1.1 probe leads (flipping only Mesen's initial GET/PUT
+>   parity matches `ratnes` across all `56,782` / `56,254` traced World 3-1 instructions, and one
+>   Mesen orbit completes both runs; another emulator pins nothing).
+> - Separate harness finding: Mesen 2.1.1 on macOS loads persistent `.sav` files from
+>   `~/Library/Application Support/Mesen2/Saves/` (ignoring `$HOME`), affecting 11 battery-backed
+>   runs (including `#1834` *Wizardry III*, caught directly on a read from the cartridge's PRG-RAM
+>   window returning a non-zero stale byte in Mesen vs `$00` in `ratnes`).
+
 The [three-reference sweep](compare-sweep.md#5-verified-3-against-1-leads-earliest-first)
 found eleven useful disagreements. All eleven original non-stack RAM diffs reproduced in
 ratnes and Mesen, including the byte counts and every published address. This follow-up

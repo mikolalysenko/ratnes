@@ -680,17 +680,30 @@ Measurements below compare round 4 against the round 5 **proof-checked**
    - Carried to the console by `R1Console.lower` and `R1Choices.span` (NTSC NROM, US NES pads, CPU RAM `$00`, every `Picture`).
 4. **Earlier `from-start` run** (`main` `6354c58d`, hosted run `50652512381`, same flags, goals, and program checks): `accepted 155 clock=from-start` (`577 s`, peak `782 MiB` on the shared builder).
 5. **Earlier `from-start` bracket `[157, 17826]`** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): raw `671,056,904` B (`166,994` members; `417.1 s`, `900,884 KiB`; Start `40`, last `17,865`, `532,056,102` cycles; both decoders agree); packed `--blocks`: `339.2 s`, `286,356 KiB`.
-6. **Latest `from-start` lower bound: `158` frames (packed form)** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): `liftcheck --blocks` (every `--expect-*` check, `wait_for_start`, `require_dmc_silent`, same goals and PRG identity) **accepted `158`** via the proved packed reader on `main` (`1,446.8 s`, `439,700 KiB` peak).
-   Packed certificate: `56,548,192` B (`15,414,188` meta + `41,134,004` blocks), reconstructing the raw certificate exactly (`917,268,116` B, SHA-256 `7f79cd10…`; gap `17,668` to `17,826`). Using the same binary on that reconstructed raw certificate, the **raw `[158, 17826]` bracket was accepted** on the first-Start-inclusive clock (`wait_for_start`, `require_dmc_silent`; `1,705.8 s`, `1,280,148 KiB` peak; witness `17,866` frames: Start `40`, last `17,865`, billed `17,826`, `532,056,102` CPU cycles; both controller decoders agree on all `17,867` pairs).
+6. **Earlier `from-start` lower bound: `158` frames (packed form)** (`17d11a6` / `9fc0b1d7`, run `50661436034`, digest `f70cef1e…`): `liftcheck --blocks` (every `--expect-*` check, `wait_for_start`, `require_dmc_silent`, same goals and PRG identity) **accepted `158`** via the proved packed reader on `main` (`1,446.8 s`, `439,700 KiB` peak). Packed certificate: `56,548,192` B (`15,414,188` meta + `41,134,004` blocks), reconstructing the raw certificate exactly (`917,268,116` B, SHA-256 `7f79cd10…`; gap `17,668` to `17,826`). Using the same binary on that reconstructed raw certificate, the **raw `[158, 17826]` bracket was accepted** on the first-Start-inclusive clock (`wait_for_start`, `require_dmc_silent`; `1,705.8 s`, `1,280,148 KiB` peak; witness `17,866` frames: Start `40`, last `17,865`, billed `17,826`, `532,056,102` CPU cycles; both controller decoders agree on all `17,867` pairs).
+7. **Earlier `from-start` lower bound: `160` frames (packed V1 form, history)**, same goal and flags as `158` (upper bound `17,826`, gap `17,666` frames; joint bracket `[160, 17826]` checked together by `R207`). **Check 1 (`main`'s binary):** proof-checked `liftcheck` from `main` commit `5a24caf` (hosted run `50697389757`, SHA-256 `752f602dd40554336dcefd993fb97c572551b13f0fc7e5df316b8bf958ac78a4`) accepted `160` with `--jobs 2` in `183.9 s`, `602,672 KiB`; a control certificate with one corrupted `AllStates` index was rejected in `2.9 s`. **Check 2 (owner's build):** R1 owner's proof-checked `liftcheck` of `R191` (hosted run `50693178374`, SHA-256 `d959fe11f33ba3c066f14715fdd14236ed81b9fe1681c87abc0c53dcb067428b`) accepted the same certificate in `187.3 s`, `602,832 KiB`. Produced by a private v3 generator (`239,625` members; reference v3 checker accepted it in `83.8 s`), with price terms frozen exactly into packed V1 (`58,060,912` bytes, every byte round-tripped); a first `T160` attempt was rejected by both checkers for exceeding the per-member work budget (a resource limit, not an unsoundness, and the two checkers agreed). Held privately (meta SHA-256 `9ecea45c0a0e8df83db34c4be866409573e6fd7d842d789acfce71701a2f2975`; pages SHA-256 `cdc1a22810ca51f24d518cfffd249c9261ae477c0abc3e6499b4deff7e4a8a90`). In `R198`, checked `ratnes` matched the full 2 KiB RAM digest at all `60` probe points across `17` branch cases (`5,142` branch steps, `0` mismatches).
+8. **Earlier `from-start` lower bound: `162` frames (packed V1 form, history)**, same goal and flags (upper bound stays `17,826`, gap **`17,664`** frames; joint bracket `[162, 17826]` checked in one run by `R214` (owner's `R199` build, run `50695945496`, `1,517.4 s`, `547,488 KiB`); earlier `[160, 17826]` by `R207`). **Check 1 (`main`'s binary):** proof-checked `liftcheck` from `main` commit `6679e89` (hosted run `50699248605`, SHA-256 `79c79ef47c39ce30b4c85096cb66d26c5ee359c9a1fd3e72adca7caa8a7f8916`) **accepted `162`** with `--jobs 2` in **`774.3 s`**, **`765,616 KiB`**; the corrupted-`AllStates` control was rejected in `9.4 s`. **Check 2 (owner's build):** R1 owner's proof-checked `R199` build (hosted run `50695945496`) accepted the same certificate in **`720.6 s`**, **`765,648 KiB`**. Produced by the v3 generator (`866,714` members; reference v3 checker accepted it in `218.2 s`), frozen exactly to packed V1 (`190,600,496` bytes, every byte round-tripped). **Held privately** (meta SHA-256 `d342d69b183bc259ead8797e9b0956c4309c39abe7d3340e0d9c1b092e8116bc`; pages SHA-256 `90a06ad2d128e9f2471e81d151fe553ff86a06776b434df6b1a8ae3e8b706b34`).
+9. **Earlier `from-start` lower bound: `163` frames (packed V1 form, history)**, same goal and flags (upper bound stays `17,826`, gap **`17,663`** frames; no joint bracket run covers `163` yet, the latest joint bracket being `[162, 17826]` by `R214`). **Check 1 (`main`'s binary):** proof-checked `liftcheck` from `main` commit `afb05a0` (hosted run `50703506984`, SHA-256 `d4cacc53afb0d694e5ee645b4f42341802a47ad43c6337ca29daf746b0643bac`) **accepted `163`** with `--jobs 2` in **`1,819.9 s`**, **`1,003,460 KiB`**; the corrupted-`AllStates` control was rejected in `22.3 s`. **Check 2 (owner's build):** the R1 owner's proof-checked `R212` build (hosted run `50700048943`, SHA-256 `019aecb50f4c9d5ddc8ea653bfc482c4421a2d00984cd206dcac3a1e53a12339`) accepted the same certificate in **`1,586.5 s`**, **`1,003,600 KiB`** (`R216`). Produced by the v3 generator (`1,785,804` members, `8,604,779,176` bytes, SHA-256 `48e1339354cc6b0dcd11fa6a3ab5892b1b5a1a003208d1e57846785fbb783f35`; reference v3 checker accepted it in `545.7 s`), frozen exactly to packed V1 (`383,954,512` bytes). **Held privately** (meta SHA-256 `2a3a868417d3553bc5a38056641c0e17d8fdd4a080d82dc1ced871f5e6d2872c`; pages SHA-256 `0f3b506917eb3e6dd556a2fcfab6087ec087728e2163f097a770a3f4f1d62de2`).
+10. **Latest `from-start` lower bound: `164` frames (packed V1 form)**, same goal and flags (upper bound stays `17,826`, gap **`17,662`** frames; no joint bracket run covers `164` yet, the latest joint bracket being `[162, 17826]` by `R214`). **Check (`main`'s binary, run by the R1 owner as `R220`):** proof-checked `liftcheck` from `main` commit `afb05a0` (hosted run `50703506984`, SHA-256 `d4cacc53afb0d694e5ee645b4f42341802a47ad43c6337ca29daf746b0643bac`) **accepted `164`** with `--jobs 2` in **`3,383.1 s`**, **`1,081,156 KiB`**; the corrupted-`AllStates` control was rejected in `10.0 s`. Produced by the owner's direct packed generator: `3,542,883` members in packed V1 form (`367,452,588` bytes). **Held privately** (meta SHA-256 `5f5ef81615269f4abff902bbf7c7da40b6b75d9bfa21426bf14ed098242eae23`; pages SHA-256 `3dc6f990d4f060c3b1e4d701dd38db910b8ed2f52588aade6c82d375a121b47e`).
 
-**Indicative checker performance** (proof-checked binaries from carry split mode R138b `6d93121`, in-place step R148 `6c6f1cf`, and the earlier `O` = `17d11a6` / run `50661436034`; R155 / BG `fff024f` later extended in-place to jumps and known branches). All runs are two-worker (`--jobs 2`) unless marked. Because these come from adjacent runs on a shared builder, treat them as **indicative**; compare each improvement against the same plain baseline and **never multiply them together**. In-place adds no robust gain on top of carry folding.
+**Indicative checker performance** (proof-checked binaries from carry split mode R138b `6d93121`, in-place step R148 `6c6f1cf`, its extension to jumps and known branches R155 / BG `fff024f`, the earlier `O` = `17d11a6` / run `50661436034`, `R189`, `R191` / run `50693178374`, `main` `5a24caf` / run `50697389757`, `R199` / run `50695945496`, and `main` `6679e89` / run `50699248605`). All runs are two-worker (`--jobs 2`) unless marked. Because these come from adjacent runs on a shared builder, treat them as **indicative**; compare each improvement against the same plain baseline and **never multiply them together**. In-place adds no robust gain on top of carry folding.
 
 | Run | Certificate | Binary | Time | Peak RSS | vs. plain baseline |
 |---|---:|---|---:|---:|---|
+| packed V1 (main binary, owner) | 164 | `afb05a0` | 3,383.1 s | 1,081,156 KiB | — (`3,542,883` members, `367,452,588` B; control rejected `10.0 s`; `R220`) |
+| packed V1 (Check 1, main) | 163 | `afb05a0` | 1,819.9 s | 1,003,460 KiB | — (`1,785,804` members, `383,954,512` B; control rejected `22.3 s`) |
+| packed V1 (Check 2, owner) | 163 | R212 | 1,586.5 s | 1,003,600 KiB | — (same certificate; `R216`; ref v3 `545.7 s`) |
+| packed V1 (Check 1, main) | 162 | `6679e89` | 774.3 s | 765,616 KiB | — (`866,714` members, `190,600,496` B; control rejected `9.4 s`) |
+| packed V1 (Check 2, owner) | 162 | R199 | 720.6 s | 765,648 KiB | — (same certificate; ref v3 `218.2 s`) |
+| packed V1 (Check 1, main) | 160 | `5a24caf` | 183.9 s | 602,672 KiB | — (`239,625` members, `58,060,912` B; control rejected `2.9 s`) |
+| packed V1 (Check 2, owner) | 160 | R191 | 187.3 s | 602,832 KiB | — (same certificate) |
+| packed V1 (owner, separate) | 158 | R191 | 169.1 s | — | down from `741 s` (do not combine with other speedups) |
+| packed bracket R193 | 158 | R189 | 1,446.9 s | 440,016 KiB | — (`[158, 17826]`, `17,867` pairs agree) |
 | packed bracket R142 | 158 | R138b | 1,508.2 s | 439,880 KiB | — (bracket) |
 | raw bracket, serial | 158 | O | 1,705.8 s | 1,280,148 KiB | — (bracket) |
 | plain paired R151 | 157 | R138b | 268.5 s | 504,904 KiB | baseline (157) |
 | in-place paired R153 | 157 | R148 | 189.1 s | 504,908 KiB | `−79.4 s` (`−29.6%`) vs. R151 |
+| plain paired R155 | 157 | R155 | 144.1 s | 504,780 KiB | `−124.4 s` (`−46.3%`) vs. R151 |
 | folded R141 | 157 | R138b | 158.5 s | 500,808 KiB | `−110.0 s` (`−41.0%`) vs. R151 |
 | folded and in-place R158 | 157 | R148 | 206.6 s | 500,812 KiB | `−61.9 s` (`−23.1%`) vs. R151 (`+48.1 s` vs. R141) |
 | plain paired R149 | 158 | R138b | 1,016.8 s | 808,980 KiB | baseline (158) |
@@ -704,25 +717,17 @@ Measurements below compare round 4 against the round 5 **proof-checked**
 
 ### What limits it
 
-1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.**
-   Even with straight-line stepping, exact+wild buckets, and zero-copy RAM
-   tables (152-frame file: ~2 min, ~721 MiB), each step still copies 4 KiB
-   across `AbsBus`/`StepOut` and allocates temporary `Vec`s in `abs_ops`.
-   An in-place `RamDelta` removes most remaining cost.
+1. **Per-instruction state copying inside `abs_step_all` / `AbsBus`.** Even with straight-line stepping, exact+wild buckets, and zero-copy RAM tables (152-frame file: ~2 min, ~721 MiB), each step still copies 4 KiB
+   across `AbsBus`/`StepOut` and allocates temporary `Vec`s in `abs_ops`. An in-place `RamDelta` removes most remaining cost.
 2. **Removing the 3× sprite-rotation phase multiplier in the generator.**
    Masked indexed RAM writes preserve the byte beyond the sprite table under
    a two-bit mask, but collapsing the three sprite-rotation phases also needs
    a cut inside the table-update loop so unknown-phase carries do not branch
    exponentially. That would cut demo members and steps roughly in thirds.
 3. **No relation between bytes, and no arithmetic modulo a constant.** Closing
-   the demonstration still needs four explicit phases of a frame counter modulo
-   four and a split on one more of its bits, and a loop that counts down a table
+   the demonstration still needs four explicit phases of a frame counter modulo four and a split on one more of its bits, and a loop that counts down a table
    of timers of unknown value needs alternating cut points to avoid 2^36 branches.
-4. **The format repeats RAM tables.** RLFT v1 shares a table only between
-   members whose tables are identical; members that differ in a few bytes each
-   emit 1,500 to 2,000 records, which is ~500 MiB at ~100 thousand members.
-   Tables stored as differences from a base (a future v2 format, keeping v1
-   accepted) would be roughly an order of magnitude smaller.
+4. **The format repeats RAM tables.** RLFT v1 shares a table only between members whose tables are identical; members that differ in a few bytes each emit 1,500 to 2,000 records, which is ~500 MiB at ~100 thousand members. Tables stored as differences from a base (a future v2 format, keeping v1 accepted) would be roughly an order of magnitude smaller.
 
 ### Status of independent review findings (#31) and adversarial tests (#32)
 
@@ -1050,25 +1055,243 @@ A v1 execution node holds 2,048 RAM values and 2,048 masks. Copying
 both arrays between intermediate states is costly even when an
 instruction reads only program bytes. The
 [short path](../crates/lift/src/fast.rt) computes a small change to
-the registers, delay and cost, then applies it in place. RAM and
-input routing remain in the node. If strobe is not known low,
+the registers, delay, cost and at most one RAM byte, then applies it
+in place. Input routing stays in the node. If strobe is not known low,
 the checker forgets both shift registers just as the bus model does.
 
 The cases cover implied, accumulator and immediate operations in
-PRG, zero-page reads, direct jumps back to PRG and relative branches
-with a known direction. Zero-page reads pass the full abstract byte
-to the register operation, including its mask. A taken branch that
-crosses a page uses the general bus to include the extra access.
+PRG, zero-page reads and stores, absolute RAM stores,
+absolute reads from RAM or PRG, direct jumps
+back to PRG and relative branches with a known direction. RAM reads
+pass the abstract byte and its mask to the register operation. The
+immediate, zero-page and absolute paths take a single register file
+from `read_one`. Implied and accumulator instructions do the same
+with `imp_one`. The general bus appends these results to a list
+when collecting alternatives. RAM mirrors all use the same underlying
+2 KiB. An indexed zero-page read requires an exact X or Y. It
+wraps the sum of that byte and the operand modulo 256 and counts
+the discarded read from the unindexed address. A partial index
+uses the general masked RAM transfer. An absolute read indexed by
+X or Y takes the fast path only
+when the index is exact and the effective address stays on the same
+page. Reads in the range $2000 through $7FFF use the general bus.
+Page crossings for indexed reads and taken branches also use the
+general bus to include the extra access.
 The fast step requires no pending NMI, IRQ masked and DMC inactive.
 A tick must either be impossible at that point or keep the
 state and cost within the current node's bounds.
 The result must have a single set of abstract registers with a known
-PC in PRG. An uncertain case, carry hint with unknown carry, occupied
-destination bucket, stop PC or exhausted run budget goes through the
-general transfer. The checker still tests the goal at every step.
+PC in PRG. A selected carry split, occupied destination bucket, stop
+PC or exhausted run budget goes through the general transfer, as does
+any uncertain case. Both paths consult the same selector. A hint for
+another address leaves this step eligible, even if the carry is
+unknown. The checker still tests the goal at every step.
+
+For absolute stores the selector `store_route` takes a RAM address
+below $2000 and a PC through $FFFC. `put_abs.selected` and
+`dispatch.selected` require the selected address and a write, or
+fallback when the selector declines. The `reached` clause of
+`preview` covers STY, STA and STX ($8C, $8D and $8E) before dispatch.
+It assumes a known PRG PC through $FFFD, the interrupt and DMC
+conditions above, positive time until the next tick and no carry
+hints. Under these assumptions a RAM store with no PC wrap must
+produce a write. A device address or a wrapped continuation must
+return `None`. The separate `abs_safe_instr.abs_store` clause gives
+success of the instruction safety guard for mode 11. These checks
+end at the preview result. The stop, bucket and budget decisions
+still apply to that result.
 
 [FastFacts](../crates/lift/proofs/FastFacts.antt) uses the existing
 bus and register proofs to justify the change against every concrete
 step of L, including the event and cost. The straight run still has
 to establish the same closure theorem at its end. The certificate
 format and the v2 step are unchanged.
+
+### Indexed reads at the end of a RAM or PRG range
+
+For an absolute indexed read with a masked X or Y, the usual range
+checks can fail even if every possible address is a pure read. The
+fallback in `abs_step` handles both versions of the certificate. It
+enumerates the indices allowed by the mask, adds each index modulo
+65536 and joins the possible PRG or mirrored RAM bytes. For example,
+at base `$fff0` the indices 0 and 16 address `$fff0` and `$0000`.
+
+The preliminary access uses the base page. We require that page and
+every possible final address to lie in RAM or PRG. On a crossing, the
+preliminary access is followed by the corrected read. If at least one
+index crosses, both accesses count toward the upper bound on cycles,
+so the lower bound on time until the next tick remains conservative.
+The extra pure read preserves the bus approximation for a shorter
+execution because the previous output enable is clear and the last
+cycle was an instruction fetch. The fallback refuses stores,
+read-modify-write operations, device pages and unmapped addresses.
+
+### RLFT v3 (core)
+
+RLFT v3 (`version = 3`) extends RLFT v2 with rational slopes, two-slot `COMB_ADD`
+and `COMB_MAX` potentials, 24-bit unsigned binary slots (`SLOT_BIN`), and
+periodic grid rounding with half-unit freeze awareness (`GridTrack` + `R1Freeze`).
+It leaves room in the header and record layout for future companion tables and
+slot kinds (`SLOT_SLOW`, `SLOT_BCD`, `GF_CAP`, `RangeRec`, `DiffRec`, `SlotRec`),
+which the core v3 parser cleanly rejects.
+
+#### Current scope
+
+- **Proved and active in `crates/lift` (`verify_certificate_v3_claim`) and wired
+  into `liftcheck` (plain checking and `bracket`) and `crates/lift/src/witness.rt`:**
+  80-byte `PotRecV3` layout and parser; 8-bit, 16-bit (`a0 == 0xFFFF`, `a3 == 0xFFFF`),
+  and 24-bit (`a0, a1, a2 < 2048` pairwise distinct, `a3 == 0xFFFF`) `SLOT_BIN`;
+  rational slopes (`mul / div`, Rules E1 and E2c Lemmas L1–L4);
+  two-slot `COMB_ADD` (Rule E2a direct and swapped, Rule E2c) and `COMB_MAX`
+  (Rule E2b max-branch splitting, Rule E2c); periodic grid rounding (`GF_GRID`,
+  `GF_UP`, `v3fix`-hardened `GridTrack`, Rule G1); and freeze-aware grid rounding
+  (`GF_FREEZE`, `f_base`, `f_shift`, merged floor via `R1Freeze` half-units,
+  explicit worst-case rejection of mixed endpoints). Versions 1 and 2 delegate
+  to `verify_certificate_v2_claim` with unchanged semantics. `liftcheck check-v3`
+  remains available for direct v3 checks.
+- **Not yet covered:**
+  - Non-zero auxiliary header counts (`range_count`, `diff_count`, `slot_count`,
+    `reserved`), `SLOT_SLOW`, `SLOT_BCD`, and `grid_cap != 0` are rejected.
+  - Packed `--blocks` mode (`verify_packed_claim`) remains v1/v2 only.
+
+#### Byte layout
+
+```text
+Offset 0                                       : Header          (64 bytes, version = 3)
+Offset 64                                      : GoalRec[]       (goal_count   *  4 bytes)
+Offset 64 + 4*G                                : MemberRec[]     (member_count * 56 bytes)
+Offset 64 + 4*G + 56*M                         : RamRec[]        (ram_count    *  4 bytes)
+Offset 64 + 4*G + 56*M + 4*R                   : InputNodeRec[]  (input_count  * 16 bytes)
+Offset 64 + 4*G + 56*M + 4*R + 16*I            : TargetRec[]     (target_count *  4 bytes)
+Trailing M * 80 bytes                          : PotRecV3[]      (member_count * 80 bytes)
+```
+
+In the 64-byte header, bytes `0..47` match RLFT v1/v2 with `version = 3` at
+offset `4`; bytes `48..63` reserve four little-endian `u32` counts
+(`range_count`, `diff_count`, `slot_count`, `reserved`), all required to be `0`
+in core v3.
+
+Each `SlotSpecV3` is 24 bytes little-endian (`<BBBBHHHHHII`):
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 1 | `u8` | `kind` | `0 = SLOT_NONE`, `1 = SLOT_BIN` (`≥ 2` rejected in core v3). |
+| 1 | 1 | `u8` | `dir` | `0 = POT_CONST` (iff `SLOT_NONE`), `1 = POT_UP`, `2 = POT_DOWN`. |
+| 2 | 1 | `u8` | `param` | Must be `0` for `SLOT_NONE`/`SLOT_BIN`. |
+| 3 | 1 | `u8` | `slot_flags` | Reserved `0`. |
+| 4 | 2 | `u16` | `mul` | Numerator multiplier (`0` iff `SLOT_NONE`; `1..=65535` for 8/16-bit `SLOT_BIN`; `1..=255` for 24-bit `SLOT_BIN`, ensuring `slot_max * mul < 2^32`). |
+| 6 | 2 | `u16` | `a0` | `SLOT_BIN`: sub-byte RAM offset `< 2048` (24-bit) or `0xFFFF` (8/16-bit); `0` for `SLOT_NONE`. |
+| 8 | 2 | `u16` | `a1` | `SLOT_BIN`: low-byte RAM offset `< 2048`; `0` for `SLOT_NONE`. |
+| 10 | 2 | `u16` | `a2` | `SLOT_BIN`: high-byte RAM offset `< 2048` (16/24-bit, distinct from `a0`/`a1`) or `0xFFFF` (8-bit, only when `a0 == 0xFFFF`); `0` for `SLOT_NONE`. |
+| 12 | 2 | `u16` | `a3` | `0xFFFF` for `SLOT_BIN`; `0` for `SLOT_NONE`. |
+| 14 | 2 | `u16` | `pad` | Must be `0`. |
+| 16 | 4 | `u32` | `val_min` | Inclusive entry lower bound on `eval_slot(slot, ram)` (`0` for `SLOT_NONE`). |
+| 20 | 4 | `u32` | `val_max` | Inclusive entry upper bound (`val_min ≤ val_max ≤ slot_max`, where `slot_max` is `255`, `65535`, or `16777215`; `0` for `SLOT_NONE`). |
+
+Each `PotRecV3` is 80 bytes little-endian:
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 1 | `u8` | `comb_mode` | `0 = COMB_SINGLE`, `1 = COMB_ADD`, `2 = COMB_MAX`. |
+| 1 | 1 | `u8` | `grid_flags` | Bit 0 (`1`): `GF_GRID`; bit 1 (`2`): `GF_FREEZE` (requires `GF_GRID`); bit 2 (`4`): `GF_UP` (requires `GF_GRID`); bits `3..7` must be `0` in core v3. |
+| 2 | 2 | `u16` | `div0` | Positive denominator for slot 0 (`COMB_SINGLE`/`COMB_MAX`) or shared denominator (`COMB_ADD`); `0` iff `COMB_SINGLE` with `SLOT_NONE`. |
+| 4 | 2 | `u16` | `div1` | Positive denominator for slot 1 iff `COMB_MAX`, else `0`. |
+| 6 | 2 | `u16` | `pad0` | Must be `0`. |
+| 8 | 24 | `SlotSpecV3` | `slot0` | Primary value slot. |
+| 32 | 24 | `SlotSpecV3` | `slot1` | Secondary value slot (`SLOT_NONE` iff `COMB_SINGLE`, `SLOT_BIN` iff `COMB_ADD`/`COMB_MAX`). |
+| 56 | 4 | `u32` | `lim0` | `SINGLE`/`MAX`: term 0 scaled limit `L0`; `ADD`: positive numerator offset `L+`. |
+| 60 | 4 | `u32` | `lim1` | `SINGLE`: `0`; `ADD`: negative numerator offset `L-`; `MAX`: term 1 scaled limit `L1`. |
+| 64 | 4 | `u32` | `pre_add` | Pre-grid offset added before grid rounding (`0` if `!GF_GRID`). |
+| 68 | 2 | `u16` | `g_addr` | Periodic counter RAM offset `< 2048` (`0` if `!GF_GRID`). |
+| 70 | 1 | `u8` | `g_period` | Grid period `P ∈ [2, 255]` (`0` if `!GF_GRID`). |
+| 71 | 1 | `u8` | `g_phase` | Target phase `θ ∈ [0, P - 1]` (`0` if `!GF_GRID`). |
+| 72 | 2 | `u16` | `f_addr` | Freeze countdown RAM offset `< 2048`, `f_addr != g_addr` (`0` if `!GF_FREEZE`). |
+| 74 | 1 | `u8` | `f_min` | Inclusive entry lower bound on `ram[f_addr]` (`0` if `!GF_FREEZE`). |
+| 75 | 1 | `u8` | `f_max` | Inclusive entry upper bound (`f_min ≤ f_max`; `0` if `!GF_FREEZE`). |
+| 76 | 1 | `u8` | `grid_cap` | Reserved `0` in core v3. |
+| 77 | 1 | `u8` | `f_base` | Freeze cutoff `a` (`0` if `!GF_FREEZE`). |
+| 78 | 1 | `u8` | `f_shift` | Freeze unit scale `∈ {0, 1}` (`0` if `!GF_FREEZE`). `f_shift == 1` is accepted only for a constant potential (`COMB_SINGLE` with `SLOT_NONE`, so `div0 == 0`) or for a linear one (`COMB_SINGLE` with `SLOT_BIN`, or `COMB_ADD`) with even `div0 = 2v`. `COMB_MAX` with `f_shift == 1` is rejected whatever `div0` is. |
+| 79 | 1 | `u8` | `pad1` | Must be `0`. |
+
+#### Potential value
+
+For an active `SLOT_BIN`, `eval_slot(s, ram)` is `ram[a1]` (8-bit,
+`a0 == 0xFFFF` and `a2 == 0xFFFF`), `ram[a1] + 256 * ram[a2]` (16-bit,
+`a0 == 0xFFFF` and `a2 < 2048`), or `ram[a0] + 256 * ram[a1] + 65536 * ram[a2]`
+(24-bit, `a0, a1, a2 < 2048` pairwise distinct). Let `term(dir, m, d, L, w)`
+be `floor((L ∸ w*m) / d)` for `POT_UP`, `floor((w*m ∸ L) / d)` for `POT_DOWN`,
+and `0` for `POT_CONST` (`∸` is saturating subtraction in `ℕ`). The inner
+potential `inner(p, w0, w1)` is:
+
+- `COMB_SINGLE`: `term(slot0.dir, slot0.mul, div0, lim0, w0)`
+- `COMB_ADD`: `floor(((lim0 + Σ_{DOWN i} w_i * m_i) ∸ (lim1 + Σ_{UP i} w_i * m_i)) / div0)` (summed before the single truncated subtraction)
+- `COMB_MAX`: `max(term(slot0..., w0), term(slot1..., w1))`
+
+For the outer potential, let `c = pre_add + inner(p, w0, w1)` and define the
+half-unit representation `x = half_units(p, w0, w1)`: when `p` is an active
+`COMB_SINGLE` or `COMB_ADD` with even `div0 = 2v`, `x = 2 * pre_add + floor(N / v)`
+(where `N` is the saturated inner numerator); otherwise `x = 2 * c`. In every
+case `floor(x / 2) = c`.
+
+- If `!GF_GRID`: `pot = h + inner(p, w0, w1)`.
+- If `GF_GRID` and (`!GF_FREEZE` or `f == 0`, **active**):
+  `pot = h + R_dir(g, g_phase, g_period, c)`, where
+  `R_↓(g, θ, P, c) = c + ((g + P - θ) + P - (c % P)) % P` (`!GF_UP`) and
+  `R_↑(g, θ, P, c) = c + ((θ + P - g) + P - (c % P)) % P` (`GF_UP`).
+- If `GF_GRID` and `GF_FREEZE` and `f > 0` (**frozen**): `R_dir` is disabled
+  and the freeze contribution `(f ∸ f_base)` is folded inside the single floor
+  division via `R1Freeze.paused`:
+  - for `f_shift == 1`: `pot = h + floor((x + (f ∸ f_base)) / 2)`. For a linear
+    potential with even `div0`, `R1Freeze.merge` proves this equal to
+    `h + pre_add + floor((N + (div0 >> 1) * (f ∸ f_base)) / div0)`. For a constant
+    potential, `x = 2 * pre_add`, so `pot = h + pre_add + floor((f ∸ f_base) / 2)`;
+  - for `f_shift == 0`: `pot = h + floor((x + 2 * (f ∸ f_base)) / 2) = h + c + (f ∸ f_base)`.
+
+Membership also requires `val_min ≤ eval_slot(s, ram) ≤ val_max` for each active
+slot, `ram[g_addr] < g_period` when `GF_GRID`, and `f_min ≤ ram[f_addr] ≤ f_max`
+when `GF_FREEZE`. `KIND_ZERO` and `all_states_member` must have `COMB_SINGLE`,
+`SLOT_NONE`, and `grid_flags == 0`.
+
+#### Symbolic overlays and per-step obligations
+
+`ExecNodeV3` carries orthogonal overlays beside `AbsState`: two 8/16-bit word
+trackers (`wt0`, `wt1`), two 24-bit binary word trackers (`bt0`, `bt1`,
+`BinTrack24`, tracking 3-byte `CLC; ADC`/`SEC; SBC` carry/borrow chains,
+`BCC; INC` carries, `INC`/`DEC` RMW updates, and `CMP` narrowing), an 8-bit
+freeze tracker `wt_f`, and the `v3fix`-hardened periodic counter tracker
+`GridTrack` (supporting countdown Idiom A `DEC` with `P ≤ 128`, countdown Idiom B
+`LDA; BNE; SEC; SBC #1; STA` with `GS_SYNC_NOWRAP` and carry/tag guards, count-up
+Idioms C1/C2 `INC`/`ADC #1`/`CMP #P`/`BCC`/`STA #0` with `a_tag` guards, sync
+`CMP #k`, `gt_pinned_g0`, and strict tag invalidation).
+
+At a member's stopping boundary, `check_target_slice_v3_cost` performs a sort-free
+3-axis elementary slab sweep over `(wt0/bt0, wt1/bt1, wt_f)` (splitting on shifted
+target pullbacks and on `f_base` for frozen axes) and discharges each elementary
+cell via:
+
+- **Inner obligations:** Rule E1 (single-slot matched rational slope), Rule E2a
+  (`COMB_ADD → COMB_ADD` direct or swapped), Rule E2b (`COMB_MAX` source split
+  into both branches), Rule E2c (common synced-slot elimination across any
+  combination of `SINGLE`/`ADD`/`MAX`: GCD-normalized matched slopes via Lemmas
+  L1–L2 and unequal-slope endpoint cross-product via Lemmas L3–L4), and corner
+  monotonicity (`inner_max_on_box ≤ inner_min_on_box + slack`).
+- **Outer obligations (using [`crates/lift/proofs/R1Freeze.antt`](../crates/lift/proofs/R1Freeze.antt) directly):**
+  - *Pure active → pure active:* Rule G1 (`R1Freeze.running` / `grid_round_running_v3`)
+    with `gt_is_sync` and `budget = k_g + q * P`, plus exact `gt_pinned_g0` / box
+    fallback.
+  - *Pure active → pure frozen:* `R1Freeze.enter` (`2*h_src + x + 2*(m - 1) ≤ 2*h_tgt + y + z'_min + 2*k`).
+  - *Pure frozen → pure frozen:* `R1Freeze.during`
+    (`2*h_src + x + z ≤ 2*h_tgt + y + z' + 2*k`, with cutoff fast path `z = 0`
+    when `bf ≤ f_base` and synced freeze drop bound when `af > f_base`).
+  - *Pure frozen → pure active:* `R1Freeze.leave` (`2*h_src + x + z_max ≤ 2*h_tgt + y + 2*k`).
+  - *Mixed endpoint (`af == 0 && bf > 0` or `tf_lo == 0 && tf_hi > 0`):* never
+    assumed pure; checked against the explicit worst-case bound
+    `h_src + max(active_max, frozen_max) ≤ h_tgt + min(active_min, frozen_min) + k`
+    and rejected unless discharged.
+
+`verify_certificate_v3_claim` in [`crates/lift/src/cert_v3.rt`](../crates/lift/src/cert_v3.rt)
+carries the exact `r3` contract of `verify_certificate_v2_claim` (`GameBoundSafe`
+and conditional `DmcSilentBound` tied to `cert_bytes_*`), delegating versions 1
+and 2 to `verify_certificate_v2_claim`. Both `crates/lift/src/witness.rt` and
+`tools/liftcheck/src/main.rt` (plain checking and `bracket`) dispatch through
+`verify_certificate_v3_claim`.

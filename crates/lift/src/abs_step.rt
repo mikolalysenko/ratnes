@@ -11,6 +11,7 @@ use crate::abs_ops;
 use crate::decode;
 use crate::ops;
 use crate::state::prg_read;
+ghost { from std.Option use some };
 
 /// One concrete leaf of a member's `InputNodeRec` binary bit-split DAG.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -51,7 +52,7 @@ fn unfixed_addr(base_lo: u8, base_hi: u8, idx: u8) -> u16
     u16_of(base_lo.wrapping_add(idx), base_hi)
 }
 
-fn page_crossed(base_lo: u8, idx: u8) -> bool
+pub(crate) fn page_crossed(base_lo: u8, idx: u8) -> bool
     ensures sem { result ≡ specs.page_crossed base_lo idx }
 {
     (base_lo as u16) + (idx as u16) >= 256
@@ -61,6 +62,7 @@ fn page_crossed(base_lo: u8, idx: u8) -> bool
 pub(crate) fn read_exact_code(prg: &[u8], st: &AbsState, addr: u16) -> Option<u8>
     requires non_empty { 0 < length prg.now }
     ensures sem { specs.ReadExactCodeSound prg.now st.now addr result }
+    ensures rom { 32768 ≤ addr → result ≡ some (specs.prg_read prg.now addr) }
 {
     if addr >= 0x8000 {
         Some(prg_read(prg, addr))
@@ -492,9 +494,111 @@ fn abs_step_abs_modes(
         abs_apply_mem_range(cur, acc, r, op, 0, 0, true, leaves, out);
         true
     } else {
-        false
+        edge_read(prg, cur, acc, r, op, base, idx, leaves, out)
     }
 }
+
+// A crossing read first sees the indexed low byte with the old high
+// byte. The high byte is corrected on the extra cycle, wrapping at $FFFF.
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// https://www.nesdev.org/6502_cpu.txt (Absolute indexed addressing)
+fn edge_extra(old: bool, base: u16, k: u8) -> bool
+    ensures sem { result ≡ (old || specs.page_crossed base k) }
+{
+    old || page_crossed(base as u8, k)
+}
+
+fn edge_join(old: AbsByte, any: bool, b: AbsByte) -> AbsByte
+    ensures right { (v : ℕ) → specs.byte_in_abs b v → specs.byte_in_abs result v }
+    ensures left {
+        any ≡ true
+        → (v : ℕ) → specs.byte_in_abs old v → specs.byte_in_abs result v
+    }
+{
+    if any {
+        old.join(b)
+    } else {
+        b
+    }
+}
+
+// Form a join over exactly the possible indices. Operand also checks
+// the effective address. A single unsupported address rejects the set.
+fn edge_bytes(
+    prg: &[u8], cur: &ExecNode, base: u16, idx: AbsByte,
+) -> Option<(AbsByte, bool)>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (r : types.abs-AbsByte × Bool) → result ≡ some r
+        → specs.EdgeBytes prg.now cur.now base idx 256 r.0 true r.1
+    }
+{
+    let mut acc = AbsByte::unknown();
+    let mut any = false;
+    let mut extra = false;
+    let mut k: u16 = 0;
+    while k < 256 {
+        let kb = k as u8;
+        if (kb & idx.mask) == idx.val {
+            let addr = base.wrapping_add(k);
+            let Some(b) = crate::fast::operand(prg, cur, addr) else { return None };
+            acc = edge_join(acc, any, b);
+            extra = edge_extra(extra, base, kb);
+            any = true;
+        }
+        k += 1;
+    }
+    if !any {
+        return None;
+    }
+    Some((acc, extra))
+}
+
+fn edge_page(base: u16) -> bool
+    ensures sem { result ≡ true → (base < 8192) ⊎ (32768 ≤ base) }
+{
+    base < 0x2000 || base >= 0x8000
+}
+
+fn edge_bus(mut acc: AbsBus, extra: bool) -> AbsBus
+    requires small_cycles { acc.cycles < 11 }
+    requires valid_oe { acc.prev_oe ≡ 0 }
+    ensures sem {
+        result ≡ specs.abs_bus_read_pure (cond extra (specs.abs_bus_read_pure acc) acc)
+    }
+{
+    if extra {
+        acc.read_pure();
+    }
+    acc.read_pure();
+    acc
+}
+
+// The initial read stays on the base page. The final read may wrap
+// from PRG to RAM. For a mixture of four and five cycles the fifth
+// cycle gives a lower bound on time left before a tick.
+fn edge_read(
+    prg: &[u8], cur: &ExecNode, acc: AbsBus, r: AbsRegs, op: u8,
+    base: u16, idx: AbsByte, leaves: &[InputLeaf], out: &mut Vec<StepOut>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires small_cycles { acc.cycles < 11 }
+    requires cleared { (acc.last_is_ctrl ≡ 0) × (acc.last_enables ≡ 0) }
+    ensures sem {
+        specs.EdgeRead prg.now cur.now acc r op base idx leaves.now result out.old out.new
+    }
+{
+    if acc.prev_oe != 0 { return false; }
+    if is_write_op(op) { return false; }
+    if !edge_page(base) { return false; }
+    let Some((value, extra)) = edge_bytes(prg, cur, base, idx) else { return false };
+    let bus = edge_bus(acc, extra);
+    let mut regs_out: Vec<AbsRegs> = Vec::new();
+    abs_ops::abs_apply_read(r, op, value, &mut regs_out);
+    emit_instr_out(cur, bus, &regs_out, leaves, false, out);
+    true
+}
+
 
 fn is_write_op(op: u8) -> bool
     ensures sem { result ≡ (specs.is_store_tag op || specs.is_rmw_tag op) }
@@ -853,6 +957,14 @@ pub fn abs_safe_instr(prg: &[u8], st: &AbsState, mode: u8) -> bool
         → specs.StateInAbs st.now s → specs.PadsValid pads → specs.MemAgrees prg.now s pads m
         → specs.mode_tag k.mode k.op ≡ mode
         → specs.safe_instr s.regs m k ≡ true
+    }
+    ensures abs_store {
+        mode ≡ 11
+        → st.now.regs.pc_known ≡ true
+        → 32768 ≤ st.now.regs.pc
+        → st.now.regs.pc < 65534
+        → specs.abs_bit_known st.now.regs.p 2 ≡ 1
+        → result ≡ true
     }
 {
     if !st.regs.pc_known {

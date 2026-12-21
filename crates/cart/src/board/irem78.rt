@@ -1,0 +1,123 @@
+//! Irem 74HC161/32 (iNES mapper 78): 16 KiB switchable PRG ROM at `$8000-$BFFF`
+//! with fixed last 16 KiB at `$C000-$FFFF`, 8 KiB switchable CHR bank, mapper-controlled
+//! mirroring, and AND-type bus conflicts (`CCCC MPPP`).
+//!
+//! Mirroring differs by board / NES 2.0 submapper:
+//! - Submapper 3 (Holy Diver): `M = 0` Horizontal, `M = 1` Vertical.
+//! - Submapper 1 (Uchuusen - Cosmo Carrier) and submapper 0 default:
+//!   `M = 0` single-screen lower (`$2000`), `M = 1` single-screen upper (`$2400`).
+//!
+//! - https://www.nesdev.org/wiki/INES_Mapper_078
+//! - https://www.nesdev.org/wiki/NES_2.0_submappers#078:_Irem_74HC161/32
+#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram};
+
+const PRG_16K: usize = 16384;
+const CHR_8K: usize = 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Irem78 {
+    /// Bits 2..0 of `$8000-$FFFF` write: 16 KiB PRG bank at `$8000-$BFFF` (`0..=7`).
+    /// UNPINNED: power-on bank value is undefined on discrete 74HC161 hardware; defaults to 0.
+    pub prg_bank: u8,
+    /// Bits 7..4 of `$8000-$FFFF` write: 8 KiB CHR bank (`0..=15`).
+    pub chr_bank: u8,
+    /// Bit 3 of `$8000-$FFFF` write: selects mirroring variant.
+    pub mirror_bit: bool,
+    /// When true (submapper 3 / Holy Diver), bit 3 selects Horizontal/Vertical;
+    /// when false (submapper 1 / Cosmo Carrier and submapper 0), 1-screen A/B.
+    pub hv_mirroring: bool,
+    /// Original discrete boards have AND-type bus conflicts.
+    pub bus_conflicts: bool,
+    ghost prg_bank_ok: { prg_bank ≤ 7 },
+    ghost chr_bank_ok: { chr_bank ≤ 15 },
+}
+
+impl Irem78 {
+    /// UNPINNED: power-on bank and mirroring values default to 0 / false.
+    /// Submapper 0 defaults to 1-screen mirroring (submapper 1 behaviour);
+    /// submapper 3 selects Holy Diver H/V mirroring.
+    pub fn new(submapper: u8) -> Irem78
+        ensures sem { result ≡ specs.irem78_new submapper }
+    {
+        let hv_mirroring = submapper == 3;
+        Irem78 {
+            prg_bank: 0,
+            chr_bank: 0,
+            mirror_bit: false,
+            hv_mirroring,
+            bus_conflicts: true,
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.irem78_arrangement self.now }
+    {
+        if self.hv_mirroring {
+            if self.mirror_bit {
+                Arrangement::Vertical
+            } else {
+                Arrangement::Horizontal
+            }
+        } else if self.mirror_bit {
+            Arrangement::SingleUpper
+        } else {
+            Arrangement::SingleLower
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.irem78_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let bank = if addr < 0xC000 {
+                    self.prg_bank as usize
+                } else {
+                    last_bank(prg.len(), PRG_16K)
+                };
+                Some(prg[bank_offset(prg.len(), PRG_16K, bank, addr)])
+            }
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.irem78_cpu_write_board self.old prg.now prg_ram.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.irem78_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            let value = if self.bus_conflicts {
+                match self.cpu_read(prg, prg_ram, addr) {
+                    Some(rom_byte) => data & rom_byte,
+                    None => data,
+                }
+            } else {
+                data
+            };
+            self.prg_bank = value & 0x07;
+            self.mirror_bit = (value & 0x08) != 0;
+            self.chr_bank = (value >> 4) & 0x0F;
+        } else if addr >= 0x6000 {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.irem78_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_8K, self.chr_bank as usize, addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.irem78_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, CHR_8K, self.chr_bank as usize, addr, data);
+    }
+}

@@ -43,6 +43,10 @@ all 296,000+ NMI steps):
 | 6785 | minimum presses | 20,894 | 3 | 20,871 | 19 | MATCH |
 | 6972 | warps, walkathon | 24,428 | 3 | 24,405 | 19 | MATCH |
 
+*Re-verified 2026-12-20 with the fixed `tools/lift/gap/lift-gap` and `tools/lift/exact/lift-exact`
+(both now report `INCOMPLETE` rather than `MATCH` or lag when a trace's final frame never
+matches): all nine rows above stay `MATCH`.*
+
 ### Project clock: console frames vs. L-steps
 
 Per [optimality.md](optimality.md), the project clock starts on the first frame/step that sees

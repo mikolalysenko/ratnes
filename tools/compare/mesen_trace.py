@@ -127,6 +127,8 @@ def run_trace(
         log_out = os.path.join(tmp, "trace.log")
 
         cmd = [mesen_bin, "--testrunner"]
+        if timeout is not None:
+            cmd.append(f"--timeout={max(1, int(timeout))}")
         for k, v in settings.items():
             cmd.append(f"--{k}={v}")
         cmd.extend([TRACE_LUA, rom_path])
@@ -143,7 +145,7 @@ def run_trace(
             env=env,
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=(timeout + 30 if timeout is not None else None),
         )
         if proc.returncode != 0:
             raise RuntimeError(
