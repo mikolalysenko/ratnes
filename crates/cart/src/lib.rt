@@ -125,6 +125,8 @@ pub enum Board {
     Unrom180(board::unrom180::Unrom180),
     /// The boards made of one bank latch: see `board::latch::latch_kind`.
     Latch(board::latch::Latch),
+    /// The boards made of a register file: see `board::paged::paged_kind`.
+    Paged(board::paged::Paged),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -196,8 +198,18 @@ fn build_board(rom: &Rom) -> Result<Board, CartError>
         180 => Ok(Board::Unrom180(board::unrom180::Unrom180::new())),
         other => match board::latch::latch_kind(other, rom.header.nes2, rom.header.submapper) {
             Some(kind) => Ok(Board::Latch(board::latch::Latch::new(kind))),
-            None => Err(CartError::UnsupportedMapper(other)),
+            None => build_paged(rom),
         },
+    }
+}
+
+fn build_paged(rom: &Rom) -> Result<Board, CartError>
+    ensures sem { result ≡ specs.cart_new_paged rom.now }
+{
+    let h = &rom.header;
+    match board::paged::paged_kind(h.mapper, h.nes2, h.submapper, h.battery) {
+        Some(kind) => Ok(Board::Paged(board::paged::Paged::new(kind))),
+        None => Err(CartError::UnsupportedMapper(h.mapper)),
     }
 }
 
@@ -239,6 +251,7 @@ fn ppu_read_chr(cart: &Cart, addr: u16) -> u8
         Board::Irem78(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Txsrom(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Latch(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Paged(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         _ => board::read_chr(&cart.rom.chr, &cart.chr_ram, 8192, 0, addr),
     }
 }
@@ -262,6 +275,7 @@ fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], addr: u16, data:
         Board::Irem78(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Txsrom(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Latch(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Paged(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         _ => board::write_chr(chr, chr_ram, 8192, 0, addr, data),
     }
 }
@@ -363,6 +377,7 @@ impl Cart {
             Board::Txsrom(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Unrom180(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Latch(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Paged(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
         }
     }
 
@@ -426,6 +441,23 @@ impl Cart {
             Board::Txsrom(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Unrom180(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
             Board::Latch(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
+            Board::Paged(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_reg(addr, data);
+            }
+        }
+    }
+
+    /// Where a nametable address falls in the console's 2 KiB. Most boards make a named
+    /// arrangement; two wire CIRAM A10 to something else.
+    fn nametable_index(&self, addr: u16) -> usize
+        ensures inside { result < 2048 }
+        ensures sem { result ≡ specs.cart_ciram_index self.now addr }
+    {
+        match &self.board {
+            Board::Txsrom(b) => b.ciram_index(addr),
+            Board::Paged(b) => b.ciram_index(self.rom.header.mirroring, addr),
+            _ => board::ciram_index(self.arrangement(), addr),
         }
     }
 
@@ -447,13 +479,12 @@ impl Cart {
             _ => false,
         }) && self.vram.len() >= 4096 {
             self.vram[(addr as usize) & 0x0FFF]
-        } else if let Board::Txsrom(b) = &self.board {
-            ciram[b.ciram_index(addr)]
         } else {
-            ciram[board::ciram_index(self.arrangement(), addr)]
+            ciram[self.nametable_index(addr)]
         };
         match &mut self.board {
             Board::Mmc24(b) => b.ppu_read_latch(addr),
+            Board::Paged(b) => b.ppu_read_step(addr),
             Board::Mmc5(b) => b.ppu_read_step(addr, &mut self.vram),
             _ => {}
         }
@@ -477,10 +508,8 @@ impl Cart {
             _ => false,
         }) && self.vram.len() >= 4096 {
             self.vram[(addr as usize) & 0x0FFF] = data;
-        } else if let Board::Txsrom(b) = &self.board {
-            ciram[b.ciram_index(addr)] = data;
         } else {
-            ciram[board::ciram_index(self.arrangement(), addr)] = data;
+            ciram[self.nametable_index(addr)] = data;
         }
     }
 
@@ -511,6 +540,7 @@ impl Cart {
             Board::Vrc24(b) => b.cpu_clock(),
             Board::Fme7(b) => b.cpu_clock(),
             Board::Txsrom(b) => b.cpu_clock(),
+            Board::Paged(b) => b.cpu_clock(),
             _ => {}
         }
     }
@@ -525,6 +555,7 @@ impl Cart {
             Board::Vrc24(b) => b.irq(),
             Board::Fme7(b) => b.irq(),
             Board::Txsrom(b) => b.irq(),
+            Board::Paged(b) => b.irq(),
             _ => false,
         }
     }
@@ -565,6 +596,7 @@ impl Cart {
             Board::Irem78(b) => b.arrangement(),
             Board::Txsrom(b) => b.arrangement(),
             Board::Latch(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Paged(b) => b.arrangement(self.rom.header.mirroring),
             _ => match self.rom.header.mirroring {
                 Mirroring::Horizontal => Arrangement::Horizontal,
                 Mirroring::Vertical => Arrangement::Vertical,

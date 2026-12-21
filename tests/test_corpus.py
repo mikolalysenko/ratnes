@@ -294,7 +294,10 @@ class TestBuildManifestsMatching(unittest.TestCase):
         # checks it against `build_board` in crates/cart/src/lib.rt.
         self.assertEqual(
             build_manifests.SUPPORTED_MAPPERS,
-            {0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 21, 22, 23, 25, 28, 34, 66, 69, 71, 78, 118, 180},
+            {0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 18, 21, 22, 23, 25, 28, 32, 33, 34, 36, 38, 48, 65, 66,
+             67, 69, 70, 71, 72, 73, 75, 76, 78, 79, 86, 87, 88, 89, 92, 93, 94, 95, 97, 101, 107, 113,
+             118, 132, 133, 136, 137, 138, 139, 140, 141, 144, 145, 146, 147, 148, 149, 150, 152, 154,
+             172, 173, 180, 184, 206, 210, 232, 240, 241, 243},
         )
 
     def test_name_fallback_refuses_cross_region_mismatch(self):
