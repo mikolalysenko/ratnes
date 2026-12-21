@@ -313,7 +313,9 @@ what `crates/ppu` proves for the PPU-dependent obligations and what remains in
     ([PPUDATA](https://www.nesdev.org/wiki/PPU_registers#PPUDATA)).
 13. **Two-dot DAC output pipeline (`out_pipe` and `flush_pixel`)**
     (`crates/ppu/src/lib.rt:443-447,588-609`, `crates/ppu/specs/Ppu.antt:140-163`):
-    `emit_pixel` pushes the 5-bit palette index into `out_pipe` and applies greyscale/emphasis
+    `emit_pixel` pushes the pixel in front, and the opaque pixel it covers (`mux_layers`), into
+    `out_pipe`; `gate_pipe_pixel` drops a layer that `$2001` has off, so that the other layer
+    shows through, and then applies greyscale/emphasis
     when writing pixel `x - 2` for `x >= 2`; `tick_visible` calls `flush_pixel` at dots 257 and
     258 (regardless of `rendering`) to drain pixels 254 and 255
     ([PPU rendering](https://www.nesdev.org/wiki/PPU_rendering)). `apply_mask_active` clears
@@ -518,7 +520,8 @@ sprite on a line) was already fixed on `main` (`3dba8949`).
   `crates/ppu/specs/Ppu.antt` (re-exported in `specs/Lib.antt`), used in `emit_pixel` and
   `flush_pixel`. Updated `tests/expected/pictures.txt` (both `scanline` lines) and
   `docs/test-roms.md`.
-- **Approximation noted:** With a 5-bit `out_pipe`, a BG pixel that obscured a behind-BG sprite
+- **Approximation noted then, removed since** (`out_pipe` now also carries the covered pixel, see
+  `mux_layers`; `test_hidden_layer_does_not_cover_the_other`): With a 5-bit `out_pipe`, a BG pixel that obscured a behind-BG sprite
   blanks to backdrop `0` rather than exposing the sprite if BG is turned off before it leaves
   the pipe. Left-column clipping bits (`$2001` bits 1–2) were not moved to pipe exit because no
   test required it.
@@ -769,7 +772,7 @@ Updated comments in `crates/ppu/specs/Theorems.antt` for `NtscFrameNormal`, `Nts
 The canonical little-endian savestate and search-key codec for `crates/ppu`
 ([crates/ppu/src/state.rt](../crates/ppu/src/state.rt), GitHub issues #11 and
 #25) is formally specified and proved exact. The wire format is documented in
-[savestate-format.md](savestate-format.md) (format version `7`).
+[savestate-format.md](savestate-format.md) (format version `8`).
 
 ### Files
 
@@ -800,6 +803,7 @@ Two mismatches between `Ppu`'s `ghost` invariants in
 2. **`Ppu::out_pipe` had no `ghost` invariant.** `state::load` rejects
    `out_pipe[0] > 31 || out_pipe[1] > 31`. Added
    `ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 31) × (get_or out_pipe 1 0 ≤ 31) }`
+   (both bounds are `511` since format version `8`)
    (with `ghost { from native.List use get_or };`).
 
 ### What `key` omits and why
@@ -831,7 +835,7 @@ In `crates/ppu/specs/StateCodec.antt`:
   `ciram`/`oam`/`palette` lengths (`2048`/`256`/`32`), `latch_decay_dots < 2^64`,
   `mask_delay ≤ 2`, `v_copy_delay ≤ 3`, `v ≤ 32767`, `t ≤ 32767`,
   `fine_x ≤ 7`, `ppudata_read_pending ≤ 6`, `ppudata_read_cooldown ≤ 6`,
-  `out_pipe` length `2` with both entries `≤ 31`, `latch_age` length `8` with
+  `out_pipe` length `2` with both entries `≤ 511`, `latch_age` length `8` with
   all entries `< 2^64`, `BgValid p.bg`, and `SprValid p.spr`.
 - `PpuValid p`: `PpuKeyValid p` together with `frame < 2^64`, `vblanks < 2^64`,
   `length power_on_oam ≡ 256`, and `length power_on_palette ≡ 32`.
@@ -1180,7 +1184,7 @@ Moving `$2001` bits 1–2 gating from `background::sample_pixel` / `sprites::sam
 `(self.mask & 0x06) == 0x06` for sprite-0 hit at sample time) in an unproved `/work` copy:
 - Passes AccuracyCoin 147/147, `scanline/scanline.nes`, `scanline-a1/scanline.nes`,
   `nmi_sync/demo_ntsc.nes`, and `sprite_hit_tests_2005.10.05/05.left_clip.nes`.
-- **Does NOT preserve the priority-mux rule with a 5-bit `out_pipe`:** when a solid BG pixel
+- **Did not preserve the priority-mux rule with the 5-bit `out_pipe` of that time** (since replaced): when a solid BG pixel
   obscures a behind-BG sprite (`attr & 0x20 != 0`) at `x < 8` and `PPUMASK = $1C` (BG clipped,
   sprites shown), real hardware forces BG transparent **before** the priority mux so the
   behind-BG sprite is visible. With a 5-bit post-mux `out_pipe`, BG wins at entry and is then
