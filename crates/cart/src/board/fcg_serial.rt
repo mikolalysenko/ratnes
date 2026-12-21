@@ -1,0 +1,197 @@
+//! Serial EEPROMs on a two-wire bus: Xicor's X24C02 (256 bytes) and X24C01 (128 bytes).
+//! From the manufacturer's data sheets (Xicor 3838 and 3837, 1991):
+//! - https://www.radiodetali.perm.ru/goodstech/102546_17791.pdf (X24C02)
+//! - https://xdevs.com/doc/xDevs.com/K1801/X24C01SM-3.5.pdf (X24C01)
+//!
+//! A chip follows the edges of the clock (SCL) and data (SDA) lines. With the clock high, SDA
+//! falling is a start and SDA rising a stop. Bits are read while the clock is high and change
+//! while it is low, eight to a byte, highest first; whoever got a byte pulls SDA low through
+//! the ninth clock. After a start the X24C02 takes a device address, 1010 000 and a read bit,
+//! then a word address; the X24C01 takes seven bits of word address and the read bit at once.
+//!
+//! A chip is `STATE` bytes of `Cart::vram` at `at`, and its contents there at `base`, because
+//! a board can carry two chips.
+//!
+//! UNPINNED: a byte is stored when it has been received, not in the write cycle of about 5 ms
+//! that a stop begins, during which the chip answers nobody; and two lines that change in one
+//! write change together, with the clock's edge deciding.
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+
+/// Bytes of state for each chip.
+pub const SERIAL_STATE: usize = 8;
+
+/// What the byte on the bus is: 0 nothing, 1 the device address, 2 the word address, 3 data to
+/// store, 4 data that the chip sends.
+const PHASE: usize = 0;
+/// Bits of that byte so far; 9 while the reader may acknowledge, 10 while the chip does.
+const BITS: usize = 1;
+const SHIFT: usize = 2;
+const WORD: usize = 3;
+/// 1 while the chip pulls SDA low.
+const LOW: usize = 4;
+const CLOCK: usize = 5;
+const DATA: usize = 6;
+
+/// The chip has a whole byte: acknowledge it, and expect `phase` next.
+fn acknowledge(vram: &mut [u8], at: usize, phase: u8)
+    requires room { at < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_acknowledge vram.old at phase }
+{
+    set_vram_flag(vram, at + PHASE, phase);
+    set_vram_flag(vram, at + LOW, 1);
+    set_vram_flag(vram, at + BITS, 10);
+}
+
+/// Stores a byte. The two lowest address bits count alone: a page is four bytes.
+fn store(vram: &mut [u8], at: usize, base: usize, byte: u8)
+    requires room { at < 2 ^ 32 }
+    requires room_base { base < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_store vram.old at base byte }
+{
+    let word = vram_byte(vram, at + WORD);
+    set_vram_flag(vram, base + word as usize, byte);
+    set_vram_flag(vram, at + WORD, (word & 0xFC) | (word.wrapping_add(1) & 0x03));
+    acknowledge(vram, at, 3);
+}
+
+fn receive(vram: &mut [u8], at: usize, base: usize, small: bool)
+    requires room { at < 2 ^ 32 }
+    requires room_base { base < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_receive vram.old at base small }
+{
+    let byte = vram_byte(vram, at + SHIFT);
+    let phase = vram_byte(vram, at + PHASE);
+    let read = (byte & 0x01) != 0;
+    if phase == 1 {
+        if (byte & 0xFE) == 0xA0 {
+            acknowledge(vram, at, if read { 4 } else { 2 });
+        } else {
+            set_vram_flag(vram, at + PHASE, 0);
+        }
+    } else if phase == 2 {
+        if small {
+            set_vram_flag(vram, at + WORD, byte >> 1);
+            acknowledge(vram, at, if read { 4 } else { 3 });
+        } else {
+            set_vram_flag(vram, at + WORD, byte);
+            acknowledge(vram, at, 3);
+        }
+    } else {
+        store(vram, at, base, byte);
+    }
+}
+
+/// Puts the top bit of `byte` on the bus and leaves the rest for the next clocks.
+fn send_bit(vram: &mut [u8], at: usize, byte: u8, bits: u8)
+    requires room { at < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_send_bit vram.old at byte bits }
+{
+    set_vram_flag(vram, at + SHIFT, byte);
+    set_vram_flag(vram, at + LOW, if byte >= 0x80 { 0 } else { 1 });
+    set_vram_flag(vram, at + BITS, bits);
+}
+
+/// Begins to send the byte at the address counter, which moves on through the whole chip.
+fn load(vram: &mut [u8], at: usize, base: usize, small: bool)
+    requires room { at < 2 ^ 32 }
+    requires room_base { base < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_load vram.old at base small }
+{
+    let word = vram_byte(vram, at + WORD);
+    let byte = vram_byte(vram, base + word as usize);
+    set_vram_flag(vram, at + WORD, word.wrapping_add(1) & (if small { 0x7F } else { 0xFF }));
+    send_bit(vram, at, byte, 1);
+}
+
+/// The clock falls.
+fn fall(vram: &mut [u8], at: usize, base: usize, small: bool)
+    requires room { at < 2 ^ 32 }
+    requires room_base { base < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_fall vram.old at base small }
+{
+    let phase = vram_byte(vram, at + PHASE);
+    let bits = vram_byte(vram, at + BITS);
+    if phase == 4 {
+        if bits == 0 || bits == 10 {
+            load(vram, at, base, small);
+        } else if bits < 8 {
+            let byte = vram_byte(vram, at + SHIFT);
+            send_bit(vram, at, (byte & 0x7F) * 2, bits + 1);
+        } else if bits == 8 {
+            set_vram_flag(vram, at + LOW, 0);
+            set_vram_flag(vram, at + BITS, 9);
+        }
+    } else if phase != 0 {
+        if bits == 10 {
+            set_vram_flag(vram, at + LOW, 0);
+            set_vram_flag(vram, at + BITS, 0);
+        } else if bits == 8 {
+            receive(vram, at, base, small);
+        }
+    }
+}
+
+/// The clock rises, and the bus is read. A reader who leaves the ninth bit high wants no more.
+fn rise(vram: &mut [u8], at: usize, data: bool)
+    requires room { at < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_rise vram.old at «data» }
+{
+    let phase = vram_byte(vram, at + PHASE);
+    let bits = vram_byte(vram, at + BITS);
+    if phase == 4 {
+        if bits == 9 {
+            if data {
+                set_vram_flag(vram, at + PHASE, 0);
+            } else {
+                set_vram_flag(vram, at + BITS, 0);
+            }
+        }
+    } else if phase != 0 && bits < 8 {
+        let byte = vram_byte(vram, at + SHIFT);
+        set_vram_flag(vram, at + SHIFT, (byte & 0x7F) * 2 + (if data { 1 } else { 0 }));
+        set_vram_flag(vram, at + BITS, bits + 1);
+    }
+}
+
+/// A start or a stop: whatever was going on is over.
+fn begin(vram: &mut [u8], at: usize, phase: u8)
+    requires room { at < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_begin vram.old at phase }
+{
+    set_vram_flag(vram, at + PHASE, phase);
+    set_vram_flag(vram, at + BITS, 0);
+    set_vram_flag(vram, at + LOW, 0);
+}
+
+/// The board drives the two lines.
+pub fn serial_drive(vram: &mut [u8], at: usize, base: usize, small: bool, clock: bool, data: bool)
+    requires room { at < 2 ^ 32 }
+    requires room_base { base < 2 ^ 32 }
+    ensures sem { vram.new ≡ specs.serial_drive vram.old at base small clock «data» }
+{
+    let was_clock = vram_byte(vram, at + CLOCK) != 0;
+    let was_data = vram_byte(vram, at + DATA) != 0;
+    set_vram_flag(vram, at + CLOCK, if clock { 1 } else { 0 });
+    set_vram_flag(vram, at + DATA, if data { 1 } else { 0 });
+    if was_clock && clock {
+        if was_data && !data {
+            begin(vram, at, if small { 2 } else { 1 });
+        } else if data && !was_data {
+            begin(vram, at, 0);
+        }
+    } else if clock {
+        rise(vram, at, data);
+    } else if was_clock {
+        fall(vram, at, base, small);
+    }
+}
+
+/// Whether the chip leaves SDA high.
+pub fn serial_high(vram: &[u8], at: usize) -> bool
+    requires room { at < 2 ^ 32 }
+    ensures sem { result ≡ specs.serial_high vram.now at }
+{
+    vram_byte(vram, at + LOW) == 0
+}

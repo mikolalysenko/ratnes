@@ -29,18 +29,19 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 
 - `crates/cart/src/board.rt`: `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`,
   `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`
-- `crates/cart/src/board/*.rt`: all 23 board modules (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
+- `crates/cart/src/board/*.rt`: all 24 board modules (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
   `mmc5`, `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`,
   `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`, `latch`, `paged` with
-  `paged_write`, `paged_low` and `paged_irq`, `ntbank` with `ntbank_write` and `ntbank_n163`;
-  see [docs/boards.md](boards.md)); the last one's specification is `specs/Ntbank.antt`
+  `paged_write`, `paged_low` and `paged_irq`, `ntbank` with `ntbank_write` and `ntbank_n163`,
+  `fcg` with `fcg_serial`; see [docs/boards.md](boards.md)); the last two are specified in `specs/Ntbank.antt`,
+  `specs/Fcg.antt` and `specs/Serial.antt`
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
-- `crates/cart/src/lib.rt`: `build_board`, `build_paged`, `build_ntbank`, `sat_add_usize`,
+- `crates/cart/src/lib.rt`: `build_board`, `build_paged`, `build_ntbank`, `build_fcg`, `sat_add_usize`,
   `initial_chr_ram_len`, `initial_vram_len`,
   `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, cpu_read, cpu_read_ack, ppu_reg_snoop,
   cpu_write, plain_read, ppu_read, ppu_write, ppu_addr, cpu_clock, irq, arrangement}`
-- `crates/cart/src/state.rt`: canonical savestate codec for all 23 board variants (tags 0..=22)
+- `crates/cart/src/state.rt`: canonical savestate codec for all 24 board variants (tags 0..=23)
 
 ### Hardware notes and differences from literal code
 
