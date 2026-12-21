@@ -103,9 +103,11 @@ class CarryTests(unittest.TestCase):
             for routes in ((1, 2), (1,), (2,)):
                 rom, raw = carry_pair(sub, routes)
                 meta, pages = pack(raw)
-                for mode in ("auto", "8006", "0x8006,8007", "8001", ""):
+                # LDA at $8004 preserves the unknown carry, so splitting there
+                # also works. $8005 is an operand, and $8008 is too late.
+                for mode in ("auto", "8006", "0x8006,8007", "8004", "8001", "8005", "8008", ""):
                     with self.subTest(subtract=sub, routes=routes, mode=mode):
-                        ok = len(routes) == 2 and mode in ("auto", "8006", "0x8006,8007")
+                        ok = len(routes) == 2 and mode in ("auto", "8006", "0x8006,8007", "8004")
                         options = ["--carry-at", mode] if mode else []
                         for r in (lift.run_liftcheck(rom, raw, options),
                                   invoke(rom, meta, pages, "--jobs", "2", *options)):
@@ -152,7 +154,7 @@ def straight(code, target, *, source=None, elapsed=0):
 
 
 class StraightTests(unittest.TestCase):
-    def check_step(self, accepted, code, target, **kw):
+    def check_step(self, accepted, code, target, *, reason=None, **kw):
         rom, raw = straight(code, target, **kw)
         meta, pages = pack(raw)
         for r in (lift.run_liftcheck(rom, raw),
@@ -163,6 +165,8 @@ class StraightTests(unittest.TestCase):
             else:
                 self.assertIn("rejected:", r.stderr)
                 self.assertEqual(r.stdout, "")
+                if reason is not None:
+                    self.assertIn(reason, r.stderr)
 
     def test_register_run(self):
         # LDA #$81, ASL A, TAX, INX, TAY, CLC, ADC #8, NOP.
@@ -199,6 +203,131 @@ class StraightTests(unittest.TestCase):
         # When strobe can be high, a precise shift register is unjustified.
         for shift, val in (("shift0", 0xAA), ("shift1", 0x55)):
             self.check_step(False, b"\xa9\x05\xea", {**post, shift: (val, 255)}, source=src)
+
+    def test_zero_page_reads(self):
+        # LDA $ff, EOR $00 and LDX $ff each use one data cycle.
+        code = bytes.fromhex("a5 ff 45 00 a6 ff ea")
+        for mask in (255, 240, 0):
+            with self.subTest(mask=mask):
+                ram = [(0, 0x10, 255), (1, 0, 255)]
+                if mask:
+                    ram.append((255, 0x42 & mask, mask))
+                src = dict(ram=ram)
+                post = dict(a=(0x52 & mask, mask), x=(0x42 & mask, mask))
+                self.check_step(True, code, post, source=src, elapsed=11)
+                self.check_step(False, code, post, source=src, elapsed=10)
+                self.check_step(False, code, {**post, "x": (0x43, 255)}, source=src, elapsed=11)
+
+    def test_zero_page_stores(self):
+        # STA $ff replaces both bits and mask, STX $00 and STY $02
+        # do the same. LDA $08ff must see the new value through a mirror.
+        code = bytes.fromhex("85 ff 86 00 84 02 ad ff 08 ea")
+        for mask in (0, 0xF0, 255):
+            with self.subTest(mask=mask):
+                value = (0x54 & mask, mask)
+                src = dict(a=value, x=(7, 255), y=(9, 255),
+                           ram=[(0, 0, 255), (1, 0, 255), (2, 1, 255), (255, 0x24, 255)])
+                ram = [(0, 7, 255), (1, 0, 255), (2, 9, 255)]
+                post = dict(a=value, ram=ram + ([(255, *value)] if mask else []))
+                self.check_step(True, code, post, source=src, elapsed=15)
+                self.check_step(False, code, post, source=src, elapsed=14)
+                for addr, old in ((0, 0), (2, 1), (255, 0x24)):
+                    wrong = sorted([(1, 0, 255), (addr, old, 255)])
+                    self.check_step(False, code, dict(ram=wrong), source=src, elapsed=15)
+                self.check_step(False, code, dict(a=(0x24, 255)), source=src, elapsed=15)
+
+    def test_zero_page_store_rechecks_goal(self):
+        # Starting with RAM[1] zero, writing one already reaches the goal.
+        # A following store would write zero again before the stop.
+        code = bytes.fromhex("a9 01 85 01 a9 00 85 01 ea")
+        self.check_step(False, code, dict(a=(0, 255)), elapsed=12,
+                        reason="goal may hold before bound reaches zero")
+        safe = bytes.fromhex("a9 02 85 01 a9 00 85 01 ea")
+        self.check_step(True, safe, dict(a=(0, 255)), elapsed=12)
+
+    def test_implied_and_accumulator_chain(self):
+        # LDX #$ff, TXS, INX, TXA, ASL, SEC, ROL, TAY, DEY, TSX,
+        # LSR, ROR and NOP. The last rotate shifts the carry into A.
+        code = bytes.fromhex("a2 ff 9a e8 8a 0a 38 2a a8 88 ba 4a 6a ea")
+        post = dict(a=(128, 255), x=(255, 255), y=(0, 255),
+                    s=(255, 255), p=(0x84, 0x87))
+        self.check_step(True, code, post, elapsed=26)
+        for key in post:
+            value, mask = post[key]
+            bad = {**post, key: (value ^ 1, mask)}
+            self.check_step(False, code, bad, elapsed=26)
+
+    def test_read_flags_across_modes(self):
+        # LDA #$7f, CLC, ADC $ff, SBC $1ffe, CMP #1 and NOP.
+        # The sum is $80 with carry clear. The subtraction yields zero.
+        # The compare leaves V set and clears C and Z.
+        code = bytes.fromhex("a9 7f 18 65 ff ed fe 1f c9 01 ea")
+        src = dict(ram=[(1, 0, 255), (255, 1, 255), (0x7FE, 127, 255)])
+        post = dict(a=(0, 255), p=(0xC4, 0xC7))
+        self.check_step(True, code, post, source=src, elapsed=15)
+        for flag in (1, 2, 64, 128):
+            bad = dict(post, p=(0xC4 ^ flag, 0xC7))
+            self.check_step(False, code, bad, source=src, elapsed=15)
+
+    def test_zero_page_write_and_increment(self):
+        # Store and RMW must keep the real RAM effects in the general bus.
+        code = bytes.fromhex("a9 fe 85 ff e6 ff a5 ff ea")
+        post = dict(a=(255, 255), ram=[(1, 0, 255), (255, 255, 255)])
+        self.check_step(True, code, post, elapsed=15)
+        self.check_step(False, code, {**post, "a": (254, 255)}, elapsed=15)
+
+    def test_absolute_read_mirrors(self):
+        # LDA $1fff, LDX $07ff, LDY $8040 (the opcode byte), NOP.
+        code = bytes.fromhex("ad ff 1f ae ff 07 ac 40 80 ea")
+        for mask in (0, 0xF0, 255):
+            with self.subTest(mask=mask):
+                value = (0x53 & mask, mask)
+                ram = [(1, 0, 255)]
+                if mask:
+                    ram.append((0x7FF, *value))
+                src = dict(ram=ram)
+                post = dict(a=value, x=value, y=(0xAD, 255), ram=ram)
+                self.check_step(True, code, post, source=src, elapsed=14)
+                self.check_step(False, code, post, source=src, elapsed=13)
+                for wrong in (dict(a=(0x52, 255)), dict(y=(0xAC, 255))):
+                    self.check_step(False, code, {**post, **wrong}, source=src, elapsed=14)
+
+    def test_indexed_absolute_reads(self):
+        # LDA $1f00,X ends at $1fff, LDX $803f,Y reads the first opcode.
+        code = bytes.fromhex("bd 00 1f be 3f 80 ea")
+        for mask in (0, 0xF0, 255):
+            with self.subTest(mask=mask):
+                value = (0x73 & mask, mask)
+                ram = [(1, 0, 255)]
+                if mask:
+                    ram.append((0x7FF, *value))
+                src = dict(x=(255, 255), y=(1, 255), ram=ram)
+                post = dict(a=value, x=(0xBD, 255), y=(1, 255), ram=ram)
+                self.check_step(True, code, post, source=src, elapsed=10)
+                self.check_step(False, code, post, source=src, elapsed=9)
+                for wrong in (dict(a=(0x72, 255)), dict(x=(0xBE, 255))):
+                    self.check_step(False, code, {**post, **wrong}, source=src, elapsed=10)
+
+    def test_indexed_absolute_fallback(self):
+        # Crossing to $0800 costs one extra read, then uses RAM[0].
+        code = bytes.fromhex("bd ff 07 ea")
+        src = dict(x=(1, 255), ram=[(0, 0x45, 255), (1, 0, 255), (0x7FF, 0x67, 255)])
+        self.check_step(True, code, dict(a=(0x45, 255)), source=src, elapsed=7)
+        self.check_step(False, code, dict(a=(0x45, 255)), source=src, elapsed=6)
+        self.check_step(False, code, dict(a=(0x67, 255)), source=src, elapsed=7)
+        # The two possible X values select distinct low bits of A.
+        code = bytes.fromhex("bd 20 00 ea")
+        src = dict(x=(0, 254), ram=[(1, 0, 255), (32, 4, 255), (33, 5, 255)])
+        self.check_step(True, code, dict(a=(4, 254)), source=src, elapsed=7)
+        for value in (4, 5):
+            self.check_step(False, code, dict(a=(value, 255)), source=src, elapsed=7)
+
+    def test_absolute_fallback(self):
+        # STA to the third mirror and read back through the second.
+        code = bytes.fromhex("a9 62 8d 00 10 ae 00 08 ea")
+        post = dict(x=(0x62, 255), ram=[(0, 0x62, 255), (1, 0, 255)])
+        self.check_step(True, code, post, elapsed=12)
+        self.check_step(False, code, {**post, "x": (0, 255)}, elapsed=12)
 
     def test_branches_and_jumps(self):
         # Two taken branches and an absolute jump skip three loads.

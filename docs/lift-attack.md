@@ -39,7 +39,8 @@ the game-ending mode in World 8) faster than the current published record (TASVi
   and two new active-play display-buffer peaks) were independently confirmed on the full console
   emulator (`/work/build/ratnes-fast`)** from power-on RAM all zero without Reset. An earlier
   1-pixel discrepancy on a 1-2 witness was proved by full-RAM-trace comparison
-  (`verify: status=MATCH`, 0 byte diffs) to be a post-splice active-gameplay console lag frame,
+  (`verify: status=MATCH`, 0 byte diffs; re-verified 2026-12-20 with fixed
+  `tools/lift/gap/lift-gap` and `tools/lift/exact/lift-exact`, `status=MATCH`) to be a post-splice active-gameplay console lag frame,
   not an interpreter defect.
 
 Systematic search and fuzzing uncovered **six concrete, reproducible anomalies from power-on
@@ -88,7 +89,10 @@ from published run 4313, whose header is standard NTSC `power-on.ram fill:00`,
 
 - **`verify: init_frame=3 pad_offset=1 steps=3405 end_frame=3414/3415 lags=6 status=MATCH`** —
   **zero byte differences out of 2,048 RAM bytes on every single L-step**, ruling out any defect
-  in `tools/lift/exact` and any header or power-on mismatch.
+  in `tools/lift/exact` and any header or power-on mismatch. (Re-verified 2026-12-20 with both
+  fixed `tools/lift/gap/lift-gap` and fixed `tools/lift/exact/lift-exact`, which report
+  `INCOMPLETE` rather than `MATCH` or lag when the final frame never matches: stays
+  `status=MATCH` with exit code `0`, `lags=6`.)
 - The sole cause was **conversion from L steps to console frames**: on **L-step 3,382**
   (`start_frame=3390 -> end_frame=3392`, during active gameplay), the NMI handler in the 1-2
   coin room overran the 29,780-cycle frame budget by two RAM writes, producing an

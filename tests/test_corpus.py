@@ -13,6 +13,7 @@ CORPUS_DIR = os.path.join(ROOT, "tools", "compare", "corpus")
 if CORPUS_DIR not in sys.path:
     sys.path.insert(0, CORPUS_DIR)
 
+import build_manifests  # noqa: E402
 import movies  # noqa: E402
 
 
@@ -285,6 +286,59 @@ class TestZipAndLegacy(unittest.TestCase):
             with self.subTest(ext=ext):
                 with self.assertRaises(movies.UnsupportedFormatError):
                     movies.convert_bytes(b"legacy", "old" + ext)
+
+
+class TestBuildManifestsMatching(unittest.TestCase):
+    def test_supported_mappers_includes_all_sixteen_boards(self):
+        self.assertEqual(
+            build_manifests.SUPPORTED_MAPPERS,
+            {0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71},
+        )
+
+    def test_name_fallback_refuses_cross_region_mismatch(self):
+        world_rom = {"file": "Demo (World).nes", "mapper": 0}
+        eu_rom = {"file": "Demo (Europe).nes", "mapper": 0}
+        jp_rom = {"file": "Demo JP (Japan).nes", "mapper": 69}
+        by_norm = {
+            "demo": [world_rom],
+            "demo eu": [world_rom, eu_rom],
+            "demo jp": [jp_rom],
+        }
+        # PAL-only version must not silently match an NTSC World ROM.
+        m, how = build_manifests.match_rom(
+            {"name": "Demo (E) [!].nes", "region": "E"},
+            {"displayName": "Demo"},
+            {},
+            {},
+            {},
+            by_norm,
+        )
+        self.assertIsNone(m)
+        self.assertIsNone(how)
+
+        # PAL-only version picks the Europe candidate when present.
+        m2, how2 = build_manifests.match_rom(
+            {"name": "Demo EU (E) [!].nes", "region": "E"},
+            {"displayName": "Demo EU"},
+            {},
+            {},
+            {},
+            by_norm,
+        )
+        self.assertEqual(m2, eu_rom)
+        self.assertEqual(how2, "name")
+
+        # USA-only version must not fall back to a Japan-only ROM.
+        m3, how3 = build_manifests.match_rom(
+            {"name": "Demo JP (U) [!].nes", "region": "U"},
+            {"displayName": "Demo JP"},
+            {},
+            {},
+            {},
+            by_norm,
+        )
+        self.assertIsNone(m3)
+        self.assertIsNone(how3)
 
 
 if __name__ == "__main__":

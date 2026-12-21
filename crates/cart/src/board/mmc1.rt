@@ -34,6 +34,12 @@ pub struct Mmc1 {
     /// decremented by `cpu_clock()`). Replaces an absolute cycle count so idle
     /// time leaves no trace in the state.
     pub write_cooldown: u8,
+    /// Latest state of PPU A12 observed on the PPU address bus. On SNROM,
+    /// MMC1's CHR A16 output (bit 4 of the active CHR bank register, selected
+    /// by PPU A12 in 4 KiB CHR mode) disables PRG RAM when high.
+    /// https://www.nesdev.org/wiki/MMC1#SNROM
+    /// https://www.nesdev.org/wiki/SxROM
+    pub ppu_a12: bool,
     ghost shift_ok: { shift ≤ 31 },
     ghost count_ok: { count ≤ 4 },
     ghost control_ok: { control ≤ 31 },
@@ -55,6 +61,7 @@ impl Mmc1 {
             chr_bank1: 0,
             prg_bank: 0,
             write_cooldown: 0,
+            ppu_a12: false,
         }
     }
 
@@ -67,6 +74,43 @@ impl Mmc1 {
             2 => Arrangement::Vertical,
             _ => Arrangement::Horizontal,
         }
+    }
+
+    /// Tracks PPU A12 from every PPU address bus cycle so SNROM CHR A16
+    /// WRAM disable reflects the active CHR bank register in 4 KiB mode.
+    /// https://www.nesdev.org/wiki/MMC1#SNROM
+    /// https://www.nesdev.org/wiki/SxROM
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc1_ppu_addr self.old addr }
+    {
+        self.ppu_a12 = (addr & 0x1000) != 0;
+    }
+
+    /// Active CHR bank register driven on MMC1's CHR A12..A16 pins:
+    /// always `chr_bank0` in 8 KiB CHR mode (`control & 0x10 == 0`), or
+    /// `chr_bank0` (PPU A12 = 0) / `chr_bank1` (PPU A12 = 1) in 4 KiB mode.
+    /// https://www.nesdev.org/wiki/MMC1#SNROM
+    /// https://www.nesdev.org/wiki/SxROM
+    fn active_chr_bank(&self) -> u8
+        ensures sem { result ≡ specs.mmc1_active_chr_bank self.now }
+    {
+        if (self.control & 0x10) == 0 || !self.ppu_a12 {
+            self.chr_bank0
+        } else {
+            self.chr_bank1
+        }
+    }
+
+    /// On MMC1B/C, bit 4 of the PRG bank register disables PRG RAM.
+    /// On SNROM, MMC1's CHR A16 output (bit 4 of the active CHR bank register)
+    /// is also wired to WRAM `/CE` disable (`1` = disabled, open bus).
+    /// UNPINNED: MMC1A ignores `prg_bank` bit 4 and keeps PRG RAM enabled.
+    /// https://www.nesdev.org/wiki/MMC1#SNROM
+    /// https://www.nesdev.org/wiki/SxROM
+    fn prg_ram_enabled_for(&self, snrom: bool) -> bool
+        ensures sem { result ≡ specs.mmc1_prg_ram_enabled_for self.now snrom }
+    {
+        (self.prg_bank & 0x10) == 0 && !(snrom && (self.active_chr_bank() & 0x10) != 0)
     }
 
     /// On MMC1B/C, bit 4 of the PRG bank register disables PRG RAM.
@@ -135,6 +179,23 @@ impl Mmc1 {
     ) -> Option<u8>
         ensures sem { result ≡ specs.mmc1_cpu_read_with_chr self.now prg.now prg_ram.now large_chr addr }
     {
+        self.cpu_read_for(prg, prg_ram, large_chr, false, addr)
+    }
+
+    /// Reads CPU space `$4020-$FFFF` with explicit `large_chr` and `snrom` flags.
+    /// On SNROM, CHR A16 (bit 4 of the active CHR bank register) disables PRG RAM.
+    /// https://www.nesdev.org/wiki/MMC1#SNROM
+    /// https://www.nesdev.org/wiki/SxROM
+    pub fn cpu_read_for(
+        &self,
+        prg: &[u8],
+        prg_ram: &[u8],
+        large_chr: bool,
+        snrom: bool,
+        addr: u16,
+    ) -> Option<u8>
+        ensures sem { result ≡ specs.mmc1_cpu_read_for self.now prg.now prg_ram.now large_chr snrom addr }
+    {
         if addr >= 0x8000 {
             if prg.is_empty() {
                 return None;
@@ -163,7 +224,7 @@ impl Mmc1 {
                 bank_offset(prg.len(), PRG_16K, bank, addr)
             };
             Some(prg[at])
-        } else if addr >= 0x6000 && self.prg_ram_enabled() {
+        } else if addr >= 0x6000 && self.prg_ram_enabled_for(snrom) {
             if prg_ram.is_empty() {
                 None
             } else {
@@ -178,7 +239,7 @@ impl Mmc1 {
         ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
         ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram self.old prg_ram.old addr «data» }
     {
-        self.cpu_write_with_chr(prg_ram, false, addr, data);
+        self.cpu_write_for(prg_ram, false, false, addr, data);
     }
 
     /// Writes CPU space `$4020-$FFFF`, using `large_chr` (`chr_len > 8 KiB`) to
@@ -192,6 +253,24 @@ impl Mmc1 {
     )
         ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
         ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram_with_chr self.old prg_ram.old large_chr addr «data» }
+    {
+        self.cpu_write_for(prg_ram, large_chr, false, addr, data);
+    }
+
+    /// Writes CPU space `$4020-$FFFF` with explicit `large_chr` and `snrom` flags.
+    /// On SNROM, CHR A16 (bit 4 of the active CHR bank register) disables PRG RAM.
+    /// https://www.nesdev.org/wiki/MMC1#SNROM
+    /// https://www.nesdev.org/wiki/SxROM
+    pub fn cpu_write_for(
+        &mut self,
+        prg_ram: &mut [u8],
+        large_chr: bool,
+        snrom: bool,
+        addr: u16,
+        data: u8,
+    )
+        ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram_for self.old prg_ram.old large_chr snrom addr «data» }
     {
         // MMC1 is believed to ignore all consecutive write cycles after the
         // first even if that first write does not target the serial port, while
@@ -227,7 +306,7 @@ impl Mmc1 {
                 self.shift = next;
                 self.count += 1;
             }
-        } else if addr >= 0x6000 && self.prg_ram_enabled() && !prg_ram.is_empty() {
+        } else if addr >= 0x6000 && self.prg_ram_enabled_for(snrom) && !prg_ram.is_empty() {
             let at = self.prg_ram_offset(prg_ram.len(), large_chr, addr);
             prg_ram[at] = data;
         }

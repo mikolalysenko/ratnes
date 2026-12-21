@@ -1,14 +1,25 @@
--- A small instruction result. RAM and the input/interrupt bookkeeping
--- are shared with the source node, including its exact leaf identity.
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.cpu.specs.Instructions use Instr, Mem, mode_tag, op_tag
+-- A small instruction result. At most one RAM slot changes. The
+-- input leaf and interrupt history are shared with the source node.
+from native.List use set
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, mode_tag, op_tag, page_crossed
 from Rattle.lift.specs.Cert use
-    NodeMatches, StateInAbs, next_started, tick_cost
+    NodeMatches, StateInAbs, byte_in_abs, next_started, regs_in_abs, tick_cost
+from Rattle.lift.specs.Interp use apply_imp_tag, apply_read_tag, no_zpy_rmw
 from Rattle.lift.specs.Machine use
-    EvInstr, EvTick, LEvent, LState, LStep, MemAgrees, Pads, PadsValid, StepTick, finish_instr_state
+    EvInstr, EvTick, LEvent, LState, LStep, MemAgrees, Pads, PadsValid, StepTick,
+    finish_instr_state, is_joy0, is_joy1, is_ppu_status
 from Rattle.lift.specs.Safety use SafeAt, safe_instr
-from Rattle.lift.types use abs-ExecNode as Node, fast-Change as Change
-from RattleGenerated.Prelude use Bool, List, cond, eqb, true, ◌≡◌
+from Rattle.lift.types use
+    abs-AbsByte as Byte, abs-AbsRegs as AR, abs-ExecNode as Node, fast-Change as Change
+from RattleGenerated.Prelude use Bool, List, cond, eqb, false, true, ◌≡◌, ◌||◌
+
+abbrev pub ImpOne : AR → ℕ → AR → Type 0
+ImpOne ar op result = (r : Regs) → regs_in_abs ar r → regs_in_abs result (apply_imp_tag r op)
+
+abbrev pub ReadOne : AR → ℕ → Byte → AR → Type 0
+ReadOne ar op val result = (r : Regs) (v : ℕ) → regs_in_abs ar r → byte_in_abs val v →
+    regs_in_abs result (apply_read_tag r op v)
 
 abbrev pub advance : Node → Change → Node
 advance u d =
@@ -18,18 +29,51 @@ advance u d =
         shift0 = cond hold u.st.shift0 (record { val = 0; mask = 0 });
         shift1 = cond hold u.st.shift1 (record { val = 0; mask = 0 })
     } in
-    record u { st = st; cost = d.cost }
+    let idx = d.addr % 2048 in
+    let written = record st {
+        ram_val = set st.ram_val idx d.value.val;
+        ram_mask = set st.ram_mask idx d.value.mask
+    } in
+    record u { st = cond d.store written st; cost = d.cost }
 
 abbrev pub Ready : Node → Type 0
 Ready u =
     (u.st.regs.pc_known ≡ true) × (32768 ≤ u.st.regs.pc) × (u.st.regs.pc < 65534)
     × (u.st.dmc_active ≡ 0)
 
+-- The address helper accepts only exact indices with no dummy read.
+abbrev pub SamePage : ℕ → Byte → ℕ → Type 0
+SamePage base idx a = (v : ℕ) → byte_in_abs idx v →
+    (page_crossed base v ≡ false) × (a ≡ (base + v) % 65536)
+
+abbrev pub Address : Node → ℕ → ℕ → ℕ → Type 0
+Address u mode base a =
+    ((eqb mode 10 || eqb mode 13 || eqb mode 16) ≡ true)
+    × (mode ≡ 10 → a ≡ base)
+    × (mode ≡ 13 → SamePage base u.st.regs.x a)
+    × (mode ≡ 16 → SamePage base u.st.regs.y a)
+
+abbrev pub Operand : List ℕ → Node → ℕ → Byte → Type 0
+Operand prg u a v =
+    (is_ppu_status a ≡ false) × (is_joy0 a ≡ false) × (is_joy1 a ≡ false)
+    × ((s : LState) (p : Pads) (m : Mem) → StateInAbs u.st s → MemAgrees prg s p m →
+        byte_in_abs v (m a))
+
 abbrev pub Group : List ℕ → Node → ℕ → ℕ → Change → Type 0
 Group prg u mode op d =
     (b : Bool) (s : LState) (c : ℕ) (p : Pads) (m : Mem) (k : Instr) (lo hi : ℕ)
     → NodeMatches u b s c → PadsValid p → MemAgrees prg s p m
     → mode_tag k.mode k.op ≡ mode → op_tag k.op ≡ op
+    → NodeMatches (advance u d) (next_started b (EvInstr p))
+        (finish_instr_state s p m k lo hi) (c + tick_cost b (EvInstr p))
+
+-- Mode 10 also describes a hypothetical ZP,Y read-modify-write.
+-- Decoding an official opcode rules that case out.
+abbrev pub Decoded : List ℕ → Node → ℕ → ℕ → Change → Type 0
+Decoded prg u mode op d =
+    (b : Bool) (s : LState) (c : ℕ) (p : Pads) (m : Mem) (k : Instr) (lo hi : ℕ)
+    → NodeMatches u b s c → PadsValid p → MemAgrees prg s p m
+    → mode_tag k.mode k.op ≡ mode → op_tag k.op ≡ op → no_zpy_rmw k
     → NodeMatches (advance u d) (next_started b (EvInstr p))
         (finish_instr_state s p m k lo hi) (c + tick_cost b (EvInstr p))
 

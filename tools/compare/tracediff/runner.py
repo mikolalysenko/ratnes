@@ -159,6 +159,8 @@ def run_mesen_exec(
         region_eff = common.rom_header_region(rom_bytes) if region == "auto" else region.lower()
         settings = _build_mesen_settings(region_eff, ram_spec)
         cmd = [mesen_bin, "--testrunner"]
+        if timeout is not None:
+            cmd.append(f"--timeout={max(1, int(timeout))}")
         for k, v in settings.items():
             cmd.append(f"--{k}={v}")
         cmd.extend([MESEN_EXEC_LUA, rom_path])
@@ -177,7 +179,13 @@ def run_mesen_exec(
         else:
             env.pop("RATNES_TRACE_DIGEST_OUT", None)
 
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=(timeout + 30 if timeout is not None else None),
+        )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Mesen exited {proc.returncode}: stderr={proc.stderr!r} stdout={proc.stdout[-500:]!r}"

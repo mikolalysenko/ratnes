@@ -11,10 +11,10 @@ and `tests/test_accuracycoin.py`.
 | Source | Total | Pass | Fail | Unsupported / Unreadable | Unjudged (with reason) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `tests/expected/blargg.txt` (`$6000` RAM protocol) | 121 | 114 | 0 | 7 | 0 |
-| `tests/expected/onscreen.txt` (`--screen` text) | 72 | 71 | 1 | 0 | 0 |
-| `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 11 | 8 | 3 | 0 | 0 |
+| `tests/expected/onscreen.txt` (`--screen` text) | 72 | 72 | 0 | 0 | 0 |
+| `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 11 | 11 | 0 | 0 | 0 |
 | `tests/expected/screen.txt` (unjudged entries) | 86 | 0 | 0 | 0 | 86 |
-| **nes-test-roms total** | **290** | **193** | **4** | **7** | **86** |
+| **nes-test-roms total** | **290** | **197** | **0** | **7** | **86** |
 | `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 147 | 0 | 0 | 0 |
 | `tests/expected/holy_mapperel.txt` (`holy-mapperel` v0.02) | 40 | 20 | 4 | 16 | 0 |
 | `tests/expected/famicom_tests.txt` (`Famicom-Tests/saxtest`) | 1 | 1 | 0 | 0 | 0 |
@@ -29,7 +29,7 @@ reasons.
 Of the 104 ROMs that previously had no verdict recorded:
 
 - **13** moved to `tests/expected/onscreen.txt` (all 13 now pass).
-- **11** moved to `tests/expected/pictures.txt` (8 pass, 3 fail).
+- **11** moved to `tests/expected/pictures.txt` (all 11 now pass).
 - **86** remain in `tests/expected/screen.txt` with a comment explaining why
   they are not automatically judged (unsupported board variant, peripheral
   required, audio waveform/ear test, interactive utility/game, undocumented
@@ -37,7 +37,7 @@ Of the 104 ROMs that previously had no verdict recorded:
 
 ### Emulator findings
 
-1. **`nmi_sync/demo_pal.nes`** (`pictures.txt`; **fail** — finding pinned in `pictures.txt` and `tests/test_host.py`):
+1. **`nmi_sync/demo_pal.nes`** (`pictures.txt`; **now passes** — fixed in `crates/nes/src/clock.rt`):
    - `demo_pal.nes` carries an untagged iNES 1.0 header (region bit 0 / NTSC)
      but targets PAL (`init_nmi_sync_pal` in `demo_pal.s`). Run with `--region pal`.
    - Per `nmi_sync/readme.txt` and `demo_pal.s`, the upper reference sprite line
@@ -46,16 +46,14 @@ Of the 104 ROMs that previously had no verdict recorded:
      farthest right it can be"). The monochrome-mode line at `y=121` (loop delay
      `N = 13010` cycles; `(13010 * 16 - 1444) / 5 = 41343.2`, i.e., `y=121, x=82`)
      must start within `x=82..84`.
-   - On frames 120–123 with `--region pal`, ratnes places `y=119` at `x=82` and
-     `y=123` at `x=84`, but draws `y=121` starting at `x=83` on even frames
-     (120, 122) and `x=81` on odd frames (121, 123) for `power-on.alignment`
-     0–2 (`x=82` / `x=81` for alignment 3) — the 2-dot odd/even jitter matches
-     PAL's 1.6-dot half-cycle shift, but odd frames start **1 pixel left** of
-     the `x=82` upper reference line. (`crates/nes/src/clock.rt` marks PAL
-     `write_at: 9` and `lines_at: 15` as `UNPINNED`.)
-   - Judged by `check_nmi_sync_pal` in `tests/screen_pictures.py` (`--region pal`) and
-     recorded as `fail` in `tests/expected/pictures.txt`; the `{120: 83, 121: 81, 122: 83, 123: 81}`
-     output is also pinned by `PictureMatrix.test_nmi_sync_pal_finding` in `tests/test_host.py`.
+   - Previously, the unpinned PAL placeholder `write_at: 9` (`write_at - read_at = 2`)
+     drew odd frames at `x=81` (1 px left of reference). Updating PAL `write_at` to `14`
+     (matching the RP2A07 19/32 M2 duty cycle on 16 master clocks, `write_at - read_at = 7`,
+     with NTSC untouched) places `y=121` at `x=84` on even frames (120, 122) and `x=82`
+     on odd frames (121, 123) and passes across all 8 PAL reset phases (`e = 0..7`).
+   - Judged by `check_nmi_sync_pal` in `tests/screen_pictures.py` (`--region pal`),
+     pinned synthetically by `tests/test_region_timing.py::test_pal_and_ntsc_ppumask_write_instant_dot`,
+     and pinned at `{120: 84, 121: 82, 122: 84, 123: 82}` in `tests/test_host.py`.
 
 2. **`dmc_dma_during_read4/double_2007_read.nes`** (`onscreen.txt`; **now passes**):
    - Previously produced `D84F6815`; now matches one of the documented CRCs
@@ -71,13 +69,14 @@ Of the 104 ROMs that previously had no verdict recorded:
      `$2001` BG/sprite enable bits where pixels leave `out_pipe` (`gate_pipe_pixel` in
      `crates/ppu/src/lib.rt`).
 
-5. **`MMC1_A12/mmc1_a12.nes`** (`pictures.txt`; **fail**):
+5. **`MMC1_A12/mmc1_a12.nes`** (`pictures.txt`; **now passes** — fixed in `crates/cart`):
    - Per `MMC1_A12/mmc1_a12.asm`, sprite 0 at `Y=$85` triggers `DisplayTestBar`, which writes
      `TestConst` (`$9f`) to `$6000`, sets MMC1 reg 2 = `$10` (SNROM CHR bank 1 bit 4 disables
      PRG-RAM when PPU A12=1), enables grayscale (`$2001=$1f`), waits `Delay` (initial `16`)
-     scanlines where `$6000 != $9f`, and disables grayscale. `ratnes` renders 0 grayscale rows
-     (identical frame hash across frames 60, 120, 240) because `crates/cart/src/board/mmc1.rt`
-     only gates PRG-RAM on `prg_bank & 0x10`, not SNROM CHR-bank bit 4 / PPU A12.
+     scanlines where `$6000 != $9f`, and disables grayscale. `crates/cart/src/board/mmc1.rt`
+     and `crates/cart/src/lib.rt` now track PPU A12 via `Cart::ppu_addr` and gate SNROM PRG-RAM
+     on CHR A16 (bit 4 of the active CHR bank register), pinned synthetically by
+     `tests/test_board_mmc1.py::test_snrom_chr_a16_wram_disable`.
 
 6. **`nrom368/fail368.nes`** (`pictures.txt`; **pass**):
    - Disassembly of `nrom368/fail368.nes` (`$FE01..$FF63`) shows it verifies 2 KiB RAM, then
@@ -86,15 +85,20 @@ Of the 104 ROMs that previously had no verdict recorded:
      `$48..$7F` are 56 red `$3D` (`X`) tiles, and `$80..$FE` are 127 white `$3C` (check) tiles.
      Both `--screen` and rendered PNG tile colors match exactly.
 
-7. **`scrolltest/scroll.nes`** (`pictures.txt`; **fail**):
-   - Per `scrolltest/scroll.s` & `scrtest.pal` (byte 0 = `$0D` `BLACK`), on NTSC this draws a
-     split-screen MMC1 scrolling demo (`y=0..191` scrolling left on `Right` with left-8px clip
-     ON, split at `y=192`, `paneltext2` starting at `y=201` with left-8px clip OFF in `x=5..7`,
-     stationary bottom panel `y=193..239`). `ratnes` renders a solid `#626262` blank screen:
-     `scroll.s:75-78` calls `setupppu` (`sta $2000` with `$80`) before PPU warm-up completes
-     (~29,658 cycles per `PPU_power_up_state`), so on a cold-booted 2C02G `Ppu::warmup_enabled`
-     ignores it and `scroll.s` loops forever in `waitvblank2` with `nmicount = 00` (a real
-     NES-001 cold-boot hang; it runs only after warm-up, e.g., flashcart menu or NES-101 reset).
+7. **`scrolltest/scroll.nes`** (`pictures.txt`; **pass with `--ppu-warmup off`**, cold-boot default hangs):
+   - Per `scrolltest/scroll.s` & `scrtest.pal`/`scrtest.chr` (BG palette 0 = `$0D, $1D, $00, $20`,
+     where `$0D` and `$1D` are both RGB black), on NTSC this draws a split-screen MMC1 scrolling
+     demo (`y=0..191` scrolling left on `Right` with left-8px clip ON, split at `y=192`,
+     `paneltext2` row 1 spanning `y=201..208` with first non-black RGB row at `y=202`, left-8px
+     clip OFF in `x=5..7`, stationary bottom panel `y=193..239`).
+   - `scroll.s:75-78, 1140-1144` (written in 2000/2004, before the 2008 warm-up lockout
+     discovery) calls `setupppu` (`sta $2000` with `$80`) ~18 CPU cycles after reset with no
+     `$2002` warm-up wait and relies on that first write landing. Per
+     `https://www.nesdev.org/wiki/PPU_power_up_state`, every standard 2C02/2C07 PPU ignores
+     `$2000` until pre-render dot 1 (~29,658 cycles), so a cold-booted NES-001 (`--ppu-warmup on`,
+     ratnes default) genuinely hangs on a solid screen; original Famicom (RC-delayed CPU `/RST`),
+     NES-101, and flashcart menus start with a pre-warmed PPU (`--ppu-warmup off`), under which
+     `scroll.nes` passes. Both parameter verdicts are tested in `tests/test_host.py`.
 
 ### Other existing failures (already tracked)
 
@@ -123,7 +127,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | Suite | What it checks | How it reports | ROMs | Pass | Fail | Unsupp. | Unjudged |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `240pee` | 240p Test Suite calibration ROMs | Interactive menus (UNROM & BNROM both boot) | 2 | 0 | 0 | 0 | 2 |
-| `MMC1_A12` | MMC1/A12 WRAM-disable scanline counter test | `--png` grayscale bar, frames 120 (+ `Up` movie) | 1 | 0 | 1 | 0 | 0 |
+| `MMC1_A12` | MMC1/A12 WRAM-disable scanline counter test | `--png` grayscale bar, frames 120 (+ `Up` movie) | 1 | 1 | 0 | 0 | 0 |
 | `PaddleTest3` | Arkanoid Vaus paddle test | Requires paddle peripheral | 1 | 0 | 0 | 0 | 1 |
 | `apu_mixer` | APU DAC mixing levels | `$6000` RAM protocol | 4 | 4 | 0 | 0 | 0 |
 | `apu_reset` | APU register/status state after reset | `$6000` RAM protocol | 6 | 6 | 0 | 0 | 0 |
@@ -156,7 +160,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `mmc5test_v2` | MMC5 features (v2) | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
 | `nes15-1.0.0` | Fifteen Puzzle (NTSC & PAL) | Interactive game; PAL header claims NTSC | 2 | 0 | 0 | 0 | 2 |
 | `nes_instr_test` | 6502 instruction suite | `$6000` RAM protocol | 11 | 11 | 0 | 0 | 0 |
-| `nmi_sync` | Cycle-exact NMI sync (NTSC & PAL) | `--png` line edge (`demo_pal` with `--region pal`) | 2 | 1 | 1 | 0 | 0 |
+| `nmi_sync` | Cycle-exact NMI sync (NTSC & PAL) | `--png` line edge (`demo_pal` with `--region pal`) | 2 | 2 | 0 | 0 | 0 |
 | `nrom368` | NROM-368 (48 KiB PRG) & NROM-256 control | `--png`/`--screen` for `fail368`; `test1` unsupported | 2 | 1 | 0 | 0 | 1 |
 | `ny2011` | New Year 2011 demo | Visual/music demo | 1 | 0 | 0 | 0 | 1 |
 | `oam_read` | OAM `$2004` reads | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
@@ -169,7 +173,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `read_joy3` | DMC-safe joypad reading & button test | `--screen` text / `.rnm` button sequence | 4 | 4 | 0 | 0 | 0 |
 | `scanline` | Mid-scanline `$2001`/`$2000`/`$2005`/`$2006` | `--png` error star column, frames 120 & 121 | 1 | 1 | 0 | 0 | 0 |
 | `scanline-a1` | Identical binary to `scanline/scanline.nes` | `--png` error star column, frames 120 & 121 | 1 | 1 | 0 | 0 | 0 |
-| `scrolltest` | MMC1 split-screen scroll demo | `--png` split-screen + `Right` movie | 1 | 0 | 1 | 0 | 0 |
+| `scrolltest` | MMC1 split-screen scroll demo | `--png` split-screen + `Right` movie (`--ppu-warmup off`; default `on` hangs) | 1 | 1 | 0 | 0 | 0 |
 | `soundtest` | Interactive APU register sandbox | Human ear | 1 | 0 | 0 | 0 | 1 |
 | `sprdma_and_dmc_dma` | OAM DMA + DMC DMA overlap timing | `$6000` RAM protocol | 2 | 2 | 0 | 0 | 0 |
 | `sprite_hit_tests_2005.10.05` | Sprite 0 hit geometry & timing | `--screen` text verdict | 11 | 11 | 0 | 0 | 0 |
@@ -200,7 +204,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
   headers with region bit 0 (NTSC). `ratnes run` now supports `--region pal`.
   `pal_apu_tests/` runs with `--region pal` in `tests/host_screen.py`;
   `nmi_sync/demo_pal.nes` has a documented picture rule checked in `tests/screen_pictures.py`
-  (`fail`, 1 px early on odd frames; also pinned in `tests/test_host.py`);
+  (`pass`, also pinned at `{120: 84, 121: 82, 122: 84, 123: 82}` in `tests/test_host.py`);
   the remaining five are unjudged because they have no documented pass/fail rule.
 - **Audio checks (`tests/audio_checks.py`, `tests/expected/audio.txt`):**
   - `dmc_tests/*.nes`: no README/source ships in `nes-test-roms/dmc_tests`;
