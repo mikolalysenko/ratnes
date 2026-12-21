@@ -1,0 +1,87 @@
+//! The 128 bytes inside Namco's 163, and the sound channels that live in them.
+//! https://www.nesdev.org/wiki/Namco_163_audio
+//!
+//! A program can read the bytes back through $4800, and the channels move their phases in
+//! them, so they are state whether or not anyone listens. They are in `Cart::vram`, because
+//! reading $4800 moves the address on and reads leave the board itself alone:
+//! - `vram[0..128]`: the RAM;
+//! - `vram[128]`: the address port, bit 7 for auto-increment;
+//! - `vram[129]`: CPU cycles since a channel was last updated, 0 to 14;
+//! - `vram[130]`: which channel is next, counted down from channel 8.
+//!
+//! UNPINNED: what the RAM and the two counters hold at power-on (here 0), and that the
+//! channels take their turns from 8 downwards.
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+
+/// Bytes of `Cart::vram` that the board uses.
+pub const N163_VRAM: usize = 131;
+pub const ADDRESS: usize = 128;
+const TIMER: usize = 129;
+const TURN: usize = 130;
+
+/// The address port moves on after a read or write of the data port, and stops at $7F.
+/// https://forums.nesdev.org/viewtopic.php?p=294940#p294940
+pub fn n163_step_address(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.n163_step_address vram.old }
+{
+    let port = vram_byte(vram, ADDRESS);
+    if port >= 0x80 && port < 0xFF {
+        set_vram_flag(vram, ADDRESS, port + 1);
+    }
+}
+
+/// CPU writes that reach the RAM or its address port.
+pub fn n163_write(vram: &mut [u8], addr: u16, data: u8)
+    ensures sem { vram.new ≡ specs.n163_write vram.old addr «data» }
+{
+    if addr >= 0xF800 {
+        set_vram_flag(vram, ADDRESS, data);
+    } else if (addr & 0xF800) == 0x4800 {
+        let at = (vram_byte(vram, ADDRESS) & 0x7F) as usize;
+        set_vram_flag(vram, at, data);
+        n163_step_address(vram);
+    }
+}
+
+/// The phase that channel `base` (the address of its eight bytes) moves to: 24 bits, of which
+/// the upper 8 are the position in a wave of `length` samples.
+pub fn n163_next_phase(vram: &[u8], base: usize) -> u32
+    requires inside { base ≤ 120 }
+    ensures sem { result ≡ specs.n163_next_phase vram.now base }
+{
+    let low = vram_byte(vram, base + 1) as u32;
+    let middle = vram_byte(vram, base + 3) as u32;
+    let high = vram_byte(vram, base + 5) as u32;
+    let top = vram_byte(vram, base + 4) as u32;
+    let step = vram_byte(vram, base) as u32 + vram_byte(vram, base + 2) as u32 * 256 + (top & 0x03) * 65536;
+    let length = 256 - (top & 0xFC);
+    (low + middle * 256 + high * 65536 + step) % (length * 65536)
+}
+
+fn n163_update(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.n163_update vram.old }
+{
+    let turn = vram_byte(vram, TURN) & 0x07;
+    let base = 0x78 - 8 * (turn as usize);
+    let phase = n163_next_phase(vram, base);
+    let last = (vram_byte(vram, 0x7F) >> 4) & 0x07;
+    set_vram_flag(vram, base + 1, (phase & 0xFF) as u8);
+    set_vram_flag(vram, base + 3, ((phase >> 8) & 0xFF) as u8);
+    set_vram_flag(vram, base + 5, ((phase >> 16) & 0xFF) as u8);
+    set_vram_flag(vram, TURN, if turn >= last { 0 } else { turn + 1 });
+}
+
+/// One CPU cycle: every fifteenth updates one of the enabled channels.
+pub fn n163_clock(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.n163_clock vram.old }
+{
+    let timer = vram_byte(vram, TIMER);
+    if timer < 14 {
+        set_vram_flag(vram, TIMER, timer + 1);
+    } else {
+        set_vram_flag(vram, TIMER, 0);
+        n163_update(vram);
+    }
+}

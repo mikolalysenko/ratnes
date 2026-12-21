@@ -124,6 +124,37 @@ bits of the MMC3's registers, which changes nothing for images the chip can hold
 - `tests/test_board_paged.py` checks the wiring against the register diagrams on synthetic images; no
   test from hardware covers these boards.
 
+## Boards that map the nametables page by page (`crates/cart/src/board/ntbank.rt`)
+
+On the boards above, the pattern tables are CHR and the nametables the console's 2 KiB (or RAM of the
+board's own). These chips decide it for each 1 KiB, so a nametable can be a page of CHR ROM, and on the
+Namco 163 a pattern table can be the console's RAM. One state (`Ntbank`), one specification
+(`crates/cart/specs/Ntbank.antt`) and one codec serve them; `NtbankKind` names the chip and its wiring.
+The registers power on at 0 (`UNPINNED`: undefined on hardware).
+
+| Chip | Mapper | PRG | CHR | Nametables | IRQ |
+|---|---|---|---|---|---|
+| Namco 129, 163 | [19](https://www.nesdev.org/wiki/INES_Mapper_019) | 8+8+8 KiB + fixed last | Eight 1 KiB, each CHR or the console's RAM | Four 1 KiB, the same choice | CPU cycles, 15 bits, up to `$7FFF` |
+| Konami VRC6 | [24, 26](https://www.nesdev.org/wiki/VRC6); 26 swaps A0 and A1 | 16+8 KiB + fixed last | Eight 1 KiB, four 2 KiB, or 4+2 | Register, with or without the banks' lowest bits; CHR ROM or the console's RAM | [VRC](https://www.nesdev.org/wiki/VRC_IRQ): scanlines or CPU cycles |
+| Konami VRC7 | [85](https://www.nesdev.org/wiki/VRC7); submapper 1: A3, 2: A4, none: either | 8+8+8 KiB + fixed last | Eight 1 KiB | Register | VRC |
+| Sunsoft 4 | [68](https://www.nesdev.org/wiki/INES_Mapper_068) | 16 KiB + fixed last | Four 2 KiB | Register; the console's RAM or two pages of the last 128 KiB of CHR ROM | — |
+
+- **The Namco 163's RAM.** 128 bytes behind an address and a data port, in the cartridge's `vram`
+  with the port and the sound's two counters. The [sound channels](https://www.nesdev.org/wiki/Namco_163_audio)
+  keep their phases there, where a program can read them, so they run: one of the enabled channels every
+  15 CPU cycles. That they take turns from channel 8 down, and what the RAM holds at power-on, is `UNPINNED`.
+  Where the header has a battery, `--save-ram` keeps these bytes too, after the rest: some games save there.
+- **Mapper 68's second cartridge.** One game takes a small cartridge on top, whose ROM answers for
+  107,520 CPU cycles after a write to `$6000` with the RAM off. NES 2.0 marks it with submapper 1. An iNES
+  header cannot, so ratnes goes by the size of PRG ROM: more than the main cartridge's 128 KiB and less
+  than the 256 KiB an ordinary board can hold.
+- The VRC's page says in one place that every write to the control register resets the prescaler and in
+  another that a write with the enable bit set does. The second is implemented, `UNPINNED`.
+- Not modelled: the sound that these chips mix into the console's (VRC6 pulses and sawtooth, VRC7 FM,
+  the 163's waves); the Namco 163 with CHR RAM beside its CHR ROM, which no known board has.
+- `tests/test_board_ntbank.py` checks the wiring against the register diagrams on synthetic images; no
+  test from hardware covers these boards.
+
 ## Battery-backed RAM (`--save-ram FILE`)
 
 Both `ratnes run` and `ratnes pipe` accept an opt-in `--save-ram FILE` flag to load
@@ -133,11 +164,13 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
   `prg_nvram` as raw bytes (typically 8 KiB, compatible with standard `.sav` files).
 - NES 2.0 headers ([NES 2.0](https://www.nesdev.org/wiki/NES_2.0#PRG-RAM_Area)) persist
   `prg_nvram` followed immediately by `chr_nvram` when CHR NVRAM is declared.
+- Mapper 19 images with a battery add the 128 bytes inside the Namco 163
+  ([INES Mapper 019](https://www.nesdev.org/wiki/INES_Mapper_019)) at the end, whatever sizes the header gives.
 - Power cycles preserve the battery-backed slices when `--save-ram` is active.
 - Runs without `--save-ram` never touch save files, keeping headless runs and movie replays
   deterministic. The ROM image itself is never written.
 - Refused on ROMs with no battery-backed RAM, when an existing file's length does not match
-  `prg_nvram + chr_nvram`, or alongside `--blargg`.
+  those sizes, or alongside `--blargg`.
 
 ## Not yet supported
 

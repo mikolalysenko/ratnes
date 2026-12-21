@@ -32,6 +32,8 @@ SUPPORTED_MAPPERS = frozenset({
     # A register file (crates/cart/src/board/paged.rt).
     18, 32, 33, 36, 48, 65, 67, 73, 75, 76, 88, 95, 132, 136, 137, 138, 139, 141, 147, 150, 154,
     172, 173, 206, 210, 243, 80, 82, 112, 156, 190, 193, 207, 246, 552,
+    # Nametables mapped page by page (crates/cart/src/board/ntbank.rt).
+    19, 24, 26, 68, 85,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).
