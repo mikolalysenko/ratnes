@@ -1995,3 +1995,28 @@ remove the contradiction, assuming the prices stay the same.
 The argument uses the supplied graph. Completeness of its
 transition cover, safety and the relationship to the target remain
 separate requirements.
+
+### When a state merge loses time
+
+`R1Levels` considers a graph whose edge charges are zero or one. It
+works with any integer price that satisfies the edge inequality and
+depends only on a chosen state key. A path costing `n` has a visit at
+every remaining cost from 0 to `n`. On a tight path the price at each
+visit is the price at the destination plus that remaining cost.
+
+Suppose two visits have remaining costs `t` and `r`, with `t > r`, on
+paths of the same cost between the same endpoints. Giving the visits
+one key lets the pricing argument combine the earlier prefix with the
+later continuation. The price difference between the endpoints is then
+at most `n − (t − r)`. This bounds how much a proof can show, even if
+the combined path is physically impossible. In particular, a tight
+price needs at least `n + 1` distinct keys along one such path. With
+an allowance of `d` units, `distinct` rules out merging visits farther
+than `d` units apart. The key must include any history on which the
+price depends.
+
+This gives a way to reject a proposed compression using just two
+short path fragments. It says nothing about the number of independent
+predicates required to compute a key. A small arithmetic formula can
+still represent many distinct prices. A sampled route also cannot
+establish that the graph covers all machine transitions.
