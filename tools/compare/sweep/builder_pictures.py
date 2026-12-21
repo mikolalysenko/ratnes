@@ -40,7 +40,7 @@ def pictures(job, ratnes):
         pad = "08" if any(a <= frame <= b for a, b in held) else "00"
         commands.append(("step %s 00\n" if frame in wanted else "step_n 1 %s 00\n") % pad)
     with tempfile.TemporaryDirectory() as folder:
-        done = subprocess.run([ratnes, "pipe", rom_file(job["rom"], folder)],
+        done = subprocess.run([ratnes, "pipe", rom_file(job["rom"], folder)] + job.get("options", []),
                               input=("".join(commands) + "quit\n").encode(), capture_output=True, timeout=300)
     reply = io.BytesIO(done.stdout)
     reply.readline()

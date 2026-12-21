@@ -8,11 +8,12 @@ import hashlib
 import os
 import re
 import struct
+import subprocess
 import tempfile
 import unittest
 import zlib
 
-from harness import ines, need, ratnes
+from harness import RATNES, ines, need, ratnes
 import host_screen
 import screen_pictures
 import audio_checks
@@ -1575,6 +1576,26 @@ class PictureMatrix(unittest.TestCase):
             bad = ratnes("run", rom_path, "--frames", 1, "--ppu-warmup", "bogus")
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn(b"unknown --ppu-warmup", bad.stderr)
+
+            # `ratnes pipe` takes the option too, and keeps it over the movie's
+            # power cycle. A movie has no field for it, so it refuses to record.
+            def pipe_nmi_count(*extra):
+                pipe = subprocess.run(
+                    [RATNES, "pipe", rom_path, "--movie", mov_path, "--force", *extra],
+                    input=b"step_movie\n" * 6 + b"peek 0000\nquit\n",
+                    capture_output=True, timeout=60,
+                )
+                self.assertEqual(pipe.returncode, 0, pipe.stderr)
+                return int(pipe.stdout[pipe.stdout.rindex(b"end\n") + 4:].split(b"\n")[0].split()[-1], 16)
+
+            self.assertEqual(pipe_nmi_count(), 0)
+            self.assertGreaterEqual(pipe_nmi_count("--ppu-warmup", "off"), 3)
+            bad = ratnes("pipe", rom_path, "--ppu-warmup", "bogus")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"unknown --ppu-warmup", bad.stderr)
+            bad = ratnes("pipe", rom_path, "--ppu-warmup", "off", "--record", os.path.join(td, "rec.rnm"))
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"--record cannot be used with --ppu-warmup off", bad.stderr)
 
         # Record both parameter verdicts on the real scrolltest/scroll.nes ROM.
         only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]

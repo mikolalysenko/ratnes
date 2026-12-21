@@ -52,12 +52,13 @@ def mismatch(ours, theirs):
     return PIXELS - sum(best.values())
 
 
-def run_ratnes(games, ratnes):
+def run_ratnes(games, ratnes, famicom):
     scratch = os.path.join(ROOT, ".compare_batch_tmp")
     os.makedirs(scratch, exist_ok=True)
     manifest = os.path.join(scratch, "jobs.json")
     with open(manifest, "w", encoding="utf-8") as out:
-        json.dump([{"id": g["id"], "rom": g["builder_rom"], "frames": ratnes_frames(), "start": START}
+        json.dump([{"id": g["id"], "rom": g["builder_rom"], "frames": ratnes_frames(), "start": START,
+                    "options": ["--ppu-warmup", "off"] if famicom else []}
                    for g in games], out)
     try:
         done = subprocess.run(
@@ -144,6 +145,8 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep every picture beside the results")
     parser.add_argument("--only", default="", help="only games whose result name contains this text")
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--famicom", action="store_true",
+                        help="start ratnes with its PPU warmed up, as a Famicom does")
     parser.add_argument("--index", default=common.env_path("RATNES_GAMES_INDEX", common.DEFAULT_GAMES_INDEX))
     parser.add_argument("--zips", default=common.env_path("RATNES_GAMES_ZIPS", common.DEFAULT_GAMES_ZIPS))
     parser.add_argument("--mesen", default=common.env_path("RATNES_REF_MESEN", common.DEFAULT_REF_MESEN))
@@ -157,7 +160,7 @@ def main():
             seen[game["mapper"]] = seen.get(game["mapper"], 0) + 1
             if not args.limit or seen[game["mapper"]] <= args.limit:
                 games.append(game)
-    replies = run_ratnes(games, args.ratnes_bin)
+    replies = run_ratnes(games, args.ratnes_bin, args.famicom)
     keep = args.out if args.keep else None
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
         futures = [pool.submit(compare, game, replies, args.mesen, keep) for game in games]
