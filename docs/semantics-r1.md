@@ -2511,3 +2511,20 @@ the number of billed frames plus one for an open started frame on
 the Start clock. This latter budget can exceed the frame-end price.
 For a bound on a winning frame use the separate closing-cycle result
 in `R1PriceAt`. The same stack-page restriction applies in both proofs.
+
+### Naming visits from two visible bytes
+
+`R1Keys.observe` reads two RAM bytes under a user-supplied list of visible
+activation tests. A listed pair gets the position of its first occurrence,
+starting at one. Inactive observations get zero. Every missing pair gets
+one more than the list length. `lookup` and `within` prove that an active
+observation with a code in range really names a pair in the supplied list.
+The table does not assume any constraints on the bytes themselves.
+
+`R1Listed.check` specializes the console projection to a table. Under
+`Short` and an inactive initial state, every active observation on a
+winning movie below the limit has a listed pair. This includes the
+closing call, adjacent copies, and markers between frame ends. The
+application must still justify its definition of a visit, cover the
+relevant initial states, and establish `Short`. An unobserved detour
+that never satisfies the activation tests is outside this conclusion.
