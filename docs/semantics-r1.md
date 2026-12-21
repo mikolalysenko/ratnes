@@ -2304,3 +2304,20 @@ exclude those demands. A copy, exchange or return cannot simply
 forget the claim. `plan` keeps the goal and safety checks at every
 positive price, takes the full residual through a free edge and
 charges a paid edge only once.
+
+### Paying for an ordered subsequence
+
+`R1Subword` allows the monitor to retain a list of marked steps in
+order, with arbitrary gaps. Different successful histories may select
+different lists. When working backwards, a step can either leave the
+list alone or prepend one observation on that very step. Both cases
+check the available balance. An unused step may add its elapsed cost
+to the balance, and a marked step must also pay its fee. This prevents
+two overlapping intervals from both contributing the same time.
+
+`extract` gives an actual ordered subsequence and bounds the sum of
+its fees by elapsed cost plus the initial balance. When all unwanted
+lists cost at least the threshold plus that balance, `remaining`
+finds a retained list in every cheaper accepted run. Its observations
+need not be consecutive. Any further bound on that list must still
+allow the intervening play and any state changes it can cause.
