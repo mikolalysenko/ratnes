@@ -34,6 +34,8 @@ SUPPORTED_MAPPERS = frozenset({
     172, 173, 206, 210, 243, 80, 82, 112, 156, 190, 193, 207, 246, 552,
     # Nametables mapped page by page (crates/cart/src/board/ntbank.rt).
     19, 24, 26, 68, 85,
+    # Bandai's boards (crates/cart/src/board/fcg.rt).
+    16, 153, 157, 159,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).

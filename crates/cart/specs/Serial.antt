@@ -1,0 +1,136 @@
+-- The serial EEPROMs of Bandai's boards: Xicor's X24C02 (256 bytes, `small` false) and X24C01
+-- (128 bytes, `small` true). From the manufacturer's data sheets:
+--
+-- - https://www.radiodetali.perm.ru/goodstech/102546_17791.pdf (X24C02)
+-- - https://xdevs.com/doc/xDevs.com/K1801/X24C01SM-3.5.pdf (X24C01)
+--
+-- A chip's contents are the bytes of `vram` from `base`, and its state eight bytes from `at`:
+--
+-- - `at`: what the byte on the bus is. 0 nothing, 1 the device address, 2 the word address,
+--   3 data to store, 4 data that the chip sends
+-- - `at + 1`: bits of it so far; 9 while the reader may acknowledge, 10 while the chip does
+-- - `at + 2`: the shift register
+-- - `at + 3`: the word address
+-- - `at + 4`: 1 while the chip pulls SDA low
+-- - `at + 5` and `at + 6`: the clock and data lines as the board last drove them
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌,
+    ◌/◌, ◌||◌
+
+abbrev pub serial_acknowledge : (vram : List ℕ) → (at phase : ℕ) → List ℕ
+serial_acknowledge vram at phase =
+    mmc5_set_vram_flag
+        (mmc5_set_vram_flag (mmc5_set_vram_flag vram (at + 0) phase) (at + 4) 1)
+        (at + 1)
+        10
+
+-- A page is four bytes: the two lowest address bits count alone.
+abbrev pub serial_store : (vram : List ℕ) → (at base byte : ℕ) → List ℕ
+serial_store vram at base byte =
+    let word = mmc5_vram_byte vram (at + 3) in
+    let stored = mmc5_set_vram_flag vram (base + word) byte in
+    let next = bit_or (bit_and word 252) (bit_and ((word + 1) % 256) 3) in
+    serial_acknowledge (mmc5_set_vram_flag stored (at + 3) next) at 3
+
+-- A whole byte has come in.
+abbrev pub serial_receive : (vram : List ℕ) → (at base : ℕ) → Bool → List ℕ
+serial_receive vram at base small =
+    let byte = mmc5_vram_byte vram (at + 2) in
+    let phase = mmc5_vram_byte vram (at + 0) in
+    let read = not (eqb (bit_and byte 1) 0) in
+    cond (eqb phase 1)
+        (cond (eqb (bit_and byte 254) 160)
+            (serial_acknowledge vram at (cond read 4 2))
+            (mmc5_set_vram_flag vram (at + 0) 0))
+    (cond (eqb phase 2)
+        (cond small
+            (serial_acknowledge (mmc5_set_vram_flag vram (at + 3) (byte / 2)) at (cond read 4 3))
+            (serial_acknowledge (mmc5_set_vram_flag vram (at + 3) byte) at 3))
+        (serial_store vram at base byte))
+
+-- The top bit of `byte` goes on the bus.
+abbrev pub serial_send_bit : (vram : List ℕ) → (at byte bits : ℕ) → List ℕ
+serial_send_bit vram at byte bits =
+    mmc5_set_vram_flag
+        (mmc5_set_vram_flag (mmc5_set_vram_flag vram (at + 2) byte) (at + 4) (cond (leb 128 byte) 0 1))
+        (at + 1)
+        bits
+
+-- The next byte to send, from an address that counts through the whole chip.
+abbrev pub serial_load : (vram : List ℕ) → (at base : ℕ) → Bool → List ℕ
+serial_load vram at base small =
+    let word = mmc5_vram_byte vram (at + 3) in
+    let byte = mmc5_vram_byte vram (base + word) in
+    let next = bit_and ((word + 1) % 256) (cond small 127 255) in
+    serial_send_bit (mmc5_set_vram_flag vram (at + 3) next) at byte 1
+
+abbrev pub serial_fall : (vram : List ℕ) → (at base : ℕ) → Bool → List ℕ
+serial_fall vram at base small =
+    let phase = mmc5_vram_byte vram (at + 0) in
+    let bits = mmc5_vram_byte vram (at + 1) in
+    cond (eqb phase 4)
+        (cond (eqb bits 0 || eqb bits 10)
+            (serial_load vram at base small)
+        (cond (ltb bits 8)
+            (serial_send_bit vram at (bit_and (mmc5_vram_byte vram (at + 2)) 127 * 2) (bits + 1))
+        (cond (eqb bits 8)
+            (mmc5_set_vram_flag (mmc5_set_vram_flag vram (at + 4) 0) (at + 1) 9)
+            vram)))
+    (cond (not (eqb phase 0))
+        (cond (eqb bits 10)
+            (mmc5_set_vram_flag (mmc5_set_vram_flag vram (at + 4) 0) (at + 1) 0)
+        (cond (eqb bits 8)
+            (serial_receive vram at base small)
+            vram))
+        vram)
+
+abbrev pub serial_rise : (vram : List ℕ) → (at : ℕ) → Bool → List ℕ
+serial_rise vram at line =
+    let phase = mmc5_vram_byte vram (at + 0) in
+    let bits = mmc5_vram_byte vram (at + 1) in
+    let shifted = bit_and (mmc5_vram_byte vram (at + 2)) 127 * 2 + cond line 1 0 in
+    cond (eqb phase 4)
+        (cond (eqb bits 9)
+            (cond line
+                (mmc5_set_vram_flag vram (at + 0) 0)
+                (mmc5_set_vram_flag vram (at + 1) 0))
+            vram)
+    (cond (not (eqb phase 0) && ltb bits 8)
+        (mmc5_set_vram_flag (mmc5_set_vram_flag vram (at + 2) shifted) (at + 1) (bits + 1))
+        vram)
+
+abbrev pub serial_begin : (vram : List ℕ) → (at phase : ℕ) → List ℕ
+serial_begin vram at phase =
+    mmc5_set_vram_flag
+        (mmc5_set_vram_flag (mmc5_set_vram_flag vram (at + 0) phase) (at + 1) 0)
+        (at + 4)
+        0
+
+-- The board drives the two lines. With the clock high, SDA falling is a start and SDA rising
+-- a stop.
+abbrev pub serial_drive : (vram : List ℕ) → (at base : ℕ) → (small clock line : Bool) → List ℕ
+serial_drive vram at base small clock line =
+    let was_clock = not (eqb (mmc5_vram_byte vram (at + 5)) 0) in
+    let was_line = not (eqb (mmc5_vram_byte vram (at + 6)) 0) in
+    let driven =
+        mmc5_set_vram_flag
+            (mmc5_set_vram_flag vram (at + 5) (cond clock 1 0))
+            (at + 6)
+            (cond line 1 0) in
+    cond (was_clock && clock)
+        (cond (was_line && not line)
+            (serial_begin driven at (cond small 2 1))
+        (cond (line && not was_line)
+            (serial_begin driven at 0)
+            driven))
+    (cond clock
+        (serial_rise driven at line)
+    (cond was_clock
+        (serial_fall driven at base small)
+        driven))
+
+abbrev pub serial_high : (vram : List ℕ) → (at : ℕ) → Bool
+serial_high vram at = eqb (mmc5_vram_byte vram (at + 4)) 0

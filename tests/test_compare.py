@@ -470,7 +470,8 @@ def _cart_crate_mappers():
     return (_match_arm_mappers("lib.rt", "build_board")
             | _match_arm_mappers("board/latch.rt", "latch_kind")
             | _match_arm_mappers("board/paged.rt", "paged_kind")
-            | _match_arm_mappers("board/ntbank.rt", "ntbank_kind"))
+            | _match_arm_mappers("board/ntbank.rt", "ntbank_kind")
+            | _match_arm_mappers("board/fcg.rt", "fcg_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):

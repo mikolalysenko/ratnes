@@ -155,6 +155,35 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
 - `tests/test_board_ntbank.py` checks the wiring against the register diagrams on synthetic images; no
   test from hardware covers these boards.
 
+## Bandai's boards and their serial EEPROMs (`crates/cart/src/board/fcg.rt`, `fcg_serial.rt`)
+
+One state (`Fcg`), one specification (`specs/Fcg.antt`) and one codec for the
+[FCG-1, FCG-2 and LZ93D50](https://www.nesdev.org/wiki/Bandai_FCG_board). PRG is 16 KiB and the last
+16 KiB, the nametables come from a register, and a 16-bit counter goes down once a CPU cycle and
+requests an interrupt when it holds 0.
+
+| Chip | Mapper | Registers | CHR | Saves in |
+|---|---|---|---|---|
+| FCG-1, FCG-2 | [16](https://www.nesdev.org/wiki/INES_Mapper_016) submapper 4 | `$6000-$7FFF`; writes change the counter itself | Eight 1 KiB | — |
+| LZ93D50 | 16 submapper 5 | `$8000-$FFFF`; writes change a latch, copied by `$800A` | Eight 1 KiB | X24C02, with a battery in the header |
+| Either | 16 without a submapper | Both ranges | Eight 1 KiB | X24C02, with a battery |
+| LZ93D50 | [159](https://www.nesdev.org/wiki/INES_Mapper_159) | As submapper 5 | Eight 1 KiB | X24C01 |
+| LZ93D50, BA-JUMP2 | [153](https://www.nesdev.org/wiki/INES_Mapper_153) | As submapper 5; bit 0 of `$8000` picks 256 KiB of PRG | 8 KiB of RAM | 8 KiB of RAM, enabled by `$800D` |
+| LZ93D50P, Datach | [157](https://www.nesdev.org/wiki/INES_Mapper_157) | As submapper 5 | 8 KiB of RAM | X24C02, and an X24C01 on the game cartridge with a battery |
+
+- **The EEPROMs** (`specs/Serial.antt`) follow Xicor's data sheets for the
+  [X24C02](https://www.radiodetali.perm.ru/goodstech/102546_17791.pdf) and the
+  [X24C01](https://xdevs.com/doc/xDevs.com/K1801/X24C01SM-3.5.pdf) edge by edge: start, stop,
+  acknowledgements, four-byte pages, sequential reads, and the X24C01 taking its word address where the
+  X24C02 takes a device address. Contents and state are in the cartridge's `vram`.
+- `UNPINNED`: a byte is stored when it has been received, not in the write cycle of about 5 ms after a
+  stop, during which a real chip answers nobody; the contents of a new chip, here 0; what the registers
+  hold at power-on, here 0.
+- Not modelled: the Datach's barcode reader, whose line reads as 0; mapper 153 taking its 256 KiB of PRG
+  from one of `$8000` to `$8003` by the PPU's address, where the game writes the same value to all four.
+- `tests/test_board_fcg.py` checks the registers against the wiki and drives the EEPROMs as the data
+  sheets' figures do; no test from hardware covers these boards.
+
 ## Battery-backed RAM (`--save-ram FILE`)
 
 Both `ratnes run` and `ratnes pipe` accept an opt-in `--save-ram FILE` flag to load
@@ -166,6 +195,8 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
   `prg_nvram` followed immediately by `chr_nvram` when CHR NVRAM is declared.
 - Mapper 19 images with a battery add the 128 bytes inside the Namco 163
   ([INES Mapper 019](https://www.nesdev.org/wiki/INES_Mapper_019)) at the end, whatever sizes the header gives.
+- Mapper 16 and 159 images with a battery persist their EEPROM alone, 256 and 128 bytes. Mapper 157
+  images persist the Datach's own 256 bytes, then with a battery the game cartridge's 128.
 - Power cycles preserve the battery-backed slices when `--save-ram` is active.
 - Runs without `--save-ram` never touch save files, keeping headless runs and movie replays
   deterministic. The ROM image itself is never written.
