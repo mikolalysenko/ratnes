@@ -473,7 +473,8 @@ def _cart_crate_mappers():
             | _match_arm_mappers("board/ntbank.rt", "ntbank_kind")
             | _match_arm_mappers("board/fcg.rt", "fcg_kind")
             | _match_arm_mappers("board/mmc3x.rt", "mmc3x_kind")
-            | _match_arm_mappers("board/mmc3x.rt", "kind_with_chr_ram"))
+            | _match_arm_mappers("board/mmc3x.rt", "kind_with_chr_ram")
+            | _match_arm_mappers("board/multi.rt", "multi_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):

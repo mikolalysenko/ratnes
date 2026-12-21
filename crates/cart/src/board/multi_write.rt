@@ -1,0 +1,217 @@
+//! What the CPU reads from and writes to the boards of `multi.rt`.
+#![dialect(Rust)]
+
+use super::multi::{Multi, MultiKind};
+use super::bank_offset;
+
+const PRG_8K: usize = 8192;
+
+impl Multi {
+    /// The 8 KiB bank of PRG RAM at $6000-$7FFF.
+    fn ram_bank(&self) -> usize
+        ensures sem { result ≡ specs.multi_ram_bank self.now }
+    {
+        match self.kind {
+            MultiKind::M177 => self.reg(2) >> 6,
+            MultiKind::M178 => self.reg(3),
+            _ => 0,
+        }
+    }
+
+    /// Whether $6000-$7FFF is PRG RAM, for images that have some.
+    fn has_ram(&self) -> bool
+        ensures sem { result ≡ specs.multi_has_ram self.now }
+    {
+        match self.kind {
+            MultiKind::M41 | MultiKind::M46 | MultiKind::M188 | MultiKind::M212 => false,
+            _ => true,
+        }
+    }
+
+    /// Whether the chip that the registers select is not there.
+    fn absent(&self, len: usize, addr: u16) -> bool
+        ensures sem { result ≡ specs.multi_absent self.now len addr }
+    {
+        match self.kind {
+            // The cartridge that plugs into this one.
+            MultiKind::M188 => addr < 0xC000 && (self.reg(2) & 0x10) == 0 && len <= 131072,
+            MultiKind::M228 => ((self.lines() >> 11) & 0x03) == 2,
+            _ => false,
+        }
+    }
+
+    /// The address that the ROM sees: the solder pads can take the place of its lowest lines.
+    fn rom_addr(&self, addr: u16) -> u16
+        ensures sem { result ≡ specs.multi_rom_addr self.now addr }
+    {
+        let pads = self.byte(7) as u16;
+        match self.kind {
+            MultiKind::M227Pads => {
+                if (self.lines() & 0x400) != 0 { (addr & 0xFFF0) | (pads & 0x0F) } else { addr }
+            }
+            MultiKind::M242 | MultiKind::M242Two => {
+                if (self.lines() & 0x100) != 0 { (addr & 0xFFE0) | (pads & 0x1F) } else { addr }
+            }
+            _ => addr,
+        }
+    }
+
+    /// Whether 59's jumpers stand in for the ROM.
+    fn shows_pads(&self) -> bool
+        ensures sem { result ≡ specs.multi_shows_pads self.now }
+    {
+        match self.kind {
+            MultiKind::M59 => (self.lines() & 0x100) != 0,
+            _ => false,
+        }
+    }
+
+    fn read_rom(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.multi_read_rom self.now prg.now addr }
+    {
+        if prg.is_empty() || self.absent(prg.len(), addr) {
+            None
+        } else if self.shows_pads() {
+            // The bus still holds the address's high byte.
+            // https://www.nesdev.org/wiki/Open_bus_behavior#CPU_open_bus
+            Some((((addr >> 8) as u8) & 0xFC) | (self.byte(7) & 0x03))
+        } else {
+            let at = self.rom_addr(addr);
+            Some(prg[bank_offset(prg.len(), PRG_8K, self.page(addr), at)])
+        }
+    }
+
+    /// What answers below $8000 other than PRG RAM.
+    fn read_low(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.multi_read_low self.now addr }
+    {
+        let open = (addr >> 8) as u8;
+        let low = (addr & 0xFF) as u8;
+        match self.kind {
+            MultiKind::M143 => {
+                if (addr & 0xE100) == 0x4100 { Some((open & 0xC0) | ((low & 0x3F) ^ 0x3F)) } else { None }
+            }
+            // UNPINNED: the microphone's line is taken to be low when nobody sings.
+            MultiKind::M188 => if addr >= 0x6000 { Some((open & 0xF8) | 0x03) } else { None },
+            MultiKind::M212 => {
+                if addr >= 0x6000 {
+                    let high = if (addr & 0x10) == 0 { 0x80 } else { 0x00 };
+                    Some(high | (open & 0x70) | (self.byte(7) & 0x0F))
+                } else {
+                    None
+                }
+            }
+            MultiKind::M225 => {
+                if (addr & 0xF800) == 0x5800 {
+                    Some((open & 0xF0) | (self.byte(4 + ((addr & 0x03) as usize)) & 0x0F))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.multi_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, addr)
+        } else if addr >= 0x6000 && self.has_ram() {
+            if prg_ram.is_empty() {
+                None
+            } else {
+                Some(prg_ram[bank_offset(prg_ram.len(), PRG_8K, self.ram_bank(), addr)])
+            }
+        } else {
+            self.read_low(addr)
+        }
+    }
+
+    fn latch_lines(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.multi_latch_lines self.old addr }
+    {
+        self.regs[0] = (addr & 0xFF) as u8;
+        self.regs[1] = ((addr >> 8) & 0x7F) as u8;
+    }
+
+    /// Latches the address lines and the byte.
+    fn latch(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.multi_latch self.old addr «data» }
+    {
+        self.latch_lines(addr);
+        self.regs[2] = data;
+    }
+
+    /// Registers at $8000-$FFFF. `value` is what the bus carries.
+    fn write_high(&mut self, addr: u16, value: u8)
+        ensures sem { self.new ≡ specs.multi_write_high self.old addr value }
+    {
+        match self.kind {
+            // The first register's bit 2 lets the second one change.
+            MultiKind::M41 => if (self.byte(0) & 0x04) != 0 { self.regs[2] = value; },
+            MultiKind::M46 => self.regs[2] = value,
+            MultiKind::M57 => {
+                if (addr & 0x0800) == 0 { self.regs[2] = value; } else { self.regs[3] = value; }
+            }
+            // A9 locks it.
+            MultiKind::M59 => if (self.byte(1) & 0x02) == 0 { self.latch(addr, value); },
+            MultiKind::M143 | MultiKind::M178 => {}
+            MultiKind::M221 => {
+                if addr < 0xC000 { self.latch_lines(addr); } else { self.regs[2] = (addr & 0xFF) as u8; }
+            }
+            MultiKind::M226 => {
+                if (addr & 0x0001) == 0 { self.regs[2] = value; } else { self.regs[3] = value; }
+            }
+            _ => self.latch(addr, value),
+        }
+    }
+
+    /// Registers below $8000.
+    fn write_low(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.multi_write_low self.old addr «data» }
+    {
+        match self.kind {
+            MultiKind::M41 => if (addr & 0xF800) == 0x6000 { self.regs[0] = (addr & 0xFF) as u8; },
+            MultiKind::M46 => if addr >= 0x6000 { self.regs[3] = data; },
+            // UNPINNED: the page gives four addresses and no copies of them.
+            MultiKind::M178 => if (addr & 0xFFFC) == 0x4800 { self.regs[(addr & 0x03) as usize] = data; },
+            MultiKind::M225 => {
+                if (addr & 0xF800) == 0x5800 {
+                    self.regs[4 + ((addr & 0x03) as usize)] = data & 0x0F;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What the bus carries when the CPU writes `data` over the ROM: 41's second register and
+    /// 188 have bus conflicts. UNPINNED: the pages say nothing of the others, or say none.
+    fn conflict(&self, prg: &[u8], addr: u16, data: u8) -> u8
+        ensures sem { result ≡ specs.multi_conflict self.now prg.now addr «data» }
+    {
+        match self.kind {
+            MultiKind::M41 | MultiKind::M188 => match self.read_rom(prg, addr) {
+                Some(rom) => data & rom,
+                None => data,
+            },
+            _ => data,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.multi_cpu_write_board self.old prg.now addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.multi_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            let value = self.conflict(prg, addr, data);
+            self.write_high(addr, value);
+        } else {
+            if addr >= 0x6000 && self.has_ram() && !prg_ram.is_empty() {
+                let at = bank_offset(prg_ram.len(), PRG_8K, self.ram_bank(), addr);
+                prg_ram[at] = data;
+            }
+            self.write_low(addr, data);
+        }
+    }
+}

@@ -41,7 +41,7 @@ class Cli(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
 
     def test_unknown_board_is_refused(self):
-        done = ratnes("run", self.rom(ines(b"", mapper=255)), "--cycles", 1)
+        done = ratnes("run", self.rom(ines(b"", mapper=102)), "--cycles", 1)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn(b"not supported", done.stderr)
 

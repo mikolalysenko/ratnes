@@ -242,6 +242,31 @@ the page number that the MMC3 puts out, whose two fixed pages are 62 and 63.
 - `tests/test_board_mmc3x.py` checks the registers against the wiki; no test from hardware covers these
   boards.
 
+## Boards that choose whole games at once (`crates/cart/src/board/multi.rt`, `multi_write.rt`)
+
+Mostly multicarts. One state (`Multi`), one specification (`specs/Multi.antt`) and one codec. A latch or two
+hold a PRG bank of 16 or 32 KiB, an 8 KiB CHR bank and the mirroring. Many of these boards latch the address
+lines of a write to `$8000-$FFFF` and ignore its data.
+
+| Mapper | What picks the banks |
+|---|---|
+| [58](https://www.nesdev.org/wiki/INES_Mapper_058) and [213](https://www.nesdev.org/wiki/INES_Mapper_213), [59](https://www.nesdev.org/wiki/INES_Mapper_059), [61](https://www.nesdev.org/wiki/INES_Mapper_061), [200](https://www.nesdev.org/wiki/INES_Mapper_200), [201](https://www.nesdev.org/wiki/INES_Mapper_201), [202](https://www.nesdev.org/wiki/INES_Mapper_202), [212](https://www.nesdev.org/wiki/INES_Mapper_212), [225](https://www.nesdev.org/wiki/INES_Mapper_225) and [255](https://www.nesdev.org/wiki/INES_Mapper_255), [227](https://www.nesdev.org/wiki/INES_Mapper_227), [229](https://www.nesdev.org/wiki/INES_Mapper_229), [231](https://www.nesdev.org/wiki/INES_Mapper_231), [242](https://www.nesdev.org/wiki/INES_Mapper_242), [290](https://www.nesdev.org/wiki/NES_2.0_Mapper_290) | The address lines of a write to `$8000-$FFFF`. 59 can lock its latch and show its jumpers in place of the ROM; submapper 1 of 61 and of 200 is wired differently; 225 has four nibbles of RAM at `$5800`; 227 and 242 can protect CHR RAM |
+| [15](https://www.nesdev.org/wiki/INES_Mapper_015), [62](https://www.nesdev.org/wiki/INES_Mapper_062), [228](https://www.nesdev.org/wiki/INES_Mapper_228) | Address lines and data. 15 has four PRG layouts, one of them a single 8 KiB page |
+| [177](https://www.nesdev.org/wiki/INES_Mapper_177), [188](https://www.nesdev.org/wiki/INES_Mapper_188), [203](https://www.nesdev.org/wiki/INES_Mapper_203) | The data. 188 also reads its microphone at `$6000-$7FFF` |
+| [41](https://www.nesdev.org/wiki/INES_Mapper_041), [46](https://www.nesdev.org/wiki/INES_Mapper_046) | An outer register at `$6000` and an inner one at `$8000` |
+| [57](https://www.nesdev.org/wiki/INES_Mapper_057), [221](https://www.nesdev.org/wiki/INES_Mapper_221), [226](https://www.nesdev.org/wiki/INES_Mapper_226) | Two registers at `$8000-$FFFF`; 221 takes both from the address lines |
+| [178](https://www.nesdev.org/wiki/INES_Mapper_178) | Four registers at `$4800-$4803` |
+| [143](https://www.nesdev.org/wiki/INES_Mapper_143) | None: 32 KiB of PRG, 8 KiB of CHR and a protection read at `$4100-$5FFF` |
+
+- An iNES header cannot say which wiring a cartridge has, so a battery in the header picks the variant of
+  15, 227 and 242 that never protects CHR RAM, and 242 with more than 512 KiB of PRG has a second chip.
+- `UNPINNED`: that every latch holds 0 at power-on; that 178 answers at exactly those four addresses; that
+  188's microphone reads low when nobody sings; that only 41 and 188 have bus conflicts; the solder pads
+  and switches, here all 0.
+- Not modelled: the speech chips of 177 and 178; the infrared sensor and the solder pads of 178.
+- `tests/test_board_multi.py` checks the registers against the wiki; no test from hardware covers these
+  boards.
+
 ## Battery-backed RAM (`--save-ram FILE`)
 
 Both `ratnes run` and `ratnes pipe` accept an opt-in `--save-ram FILE` flag to load
