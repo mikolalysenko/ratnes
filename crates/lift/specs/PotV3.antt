@@ -1,0 +1,575 @@
+-- Formal specification of RLFT v3 core: unified 80-byte `PotRecV3` layout,
+-- rational slopes (`mul / div`), two-slot `COMB_ADD` and `COMB_MAX`, periodic
+-- grid rounding with freeze awareness (`GridTrack`, Rules E1/E2a/E2b/E2c/G1),
+-- and Theorem R3 v3 (`CertAcceptedV3 -> GameBoundSafe × DmcSilentBound`).
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Ops use flag_c, flag_n, flag_z
+from Rattle.lift.specs.Cert use
+    CertStructOk, CostInBound, InputLeavesOk, IsAllStatesMember, MemberMatches,
+    MemberStateMatches, NodeMatches, StateInAbs, goal_holds_spec, next_started,
+    tb_in, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, LEvent, LState, LStep, Pads, StepInstr,
+    StepIrq, StepNmi, l_power_on
+from Rattle.lift.specs.Pot use
+    WordTrackMatches, WtValid, word_max, word_val
+from Rattle.lift.specs.Safety use DmcSilentAt, SafeAt, safe_instr
+from Rattle.lift.types use
+    abs-AbsState as RtAbsState,
+    abs-ExecNode as RtExecNode,
+    abs_step-InputLeaf as RtInputLeaf,
+    cert-CertError as RtCertError,
+    cert-Certificate as RtCert,
+    cert-MemberRec as RtMemberRec,
+    pot-ExecNodeV3 as RtExecNodeV3,
+    pot-GridTrack as RtGridTrack,
+    pot-PotRecV3 as RtPotRecV3,
+    pot-SlotSpecV3 as RtSlotSpecV3,
+    pot-StepOutV3 as RtStepOutV3,
+    pot-WordTrack as RtWordTrack
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb,
+    length, ltb, not, true, ⊤, ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+from native.List use get_elem?, get_or
+from std.Option use none, some
+
+-- ============================================================================
+-- Flag decoders, slot evaluation, and `PotRecV3` validity / evaluation
+-- ============================================================================
+
+abbrev pub has_grid : RtPotRecV3 → Bool
+has_grid p = not (eqb (bit_and p.grid_flags 1) 0)
+
+abbrev pub has_freeze : RtPotRecV3 → Bool
+has_freeze p = not (eqb (bit_and p.grid_flags 2) 0)
+
+abbrev pub is_grid_up : RtPotRecV3 → Bool
+is_grid_up p = not (eqb (bit_and p.grid_flags 4) 0)
+
+abbrev pub SlotValidV3 : RtSlotSpecV3 → Type 0
+SlotValidV3 s =
+  ((s.kind ≡ 0)
+   × (s.dir ≡ 0) × (s.param ≡ 0) × (s.slot_flags ≡ 0) × (s.mul ≡ 0)
+   × (s.a0 ≡ 0) × (s.a1 ≡ 0) × (s.a2 ≡ 0) × (s.a3 ≡ 0)
+   × (s.val_min ≡ 0) × (s.val_max ≡ 0))
+  ⊎ ((s.kind ≡ 1)
+     × ((s.dir ≡ 1) ⊎ (s.dir ≡ 2))
+     × (s.param ≡ 0) × (s.slot_flags ≡ 0)
+     × (0 < s.mul) × (s.mul ≤ 65535)
+     × (s.a0 ≡ 65535)
+     × (s.a1 < 2048)
+     × ((s.a2 ≡ 65535) ⊎ ((s.a2 < 2048) × (s.a2 ≢ s.a1)))
+     × (s.a3 ≡ 65535)
+     × (s.val_min ≤ s.val_max)
+     × (s.val_max ≤ word_max s.a2))
+
+abbrev pub PotValidV3 : RtPotRecV3 → Type 0
+PotValidV3 p =
+  SlotValidV3 p.slot0
+  × SlotValidV3 p.slot1
+  × (p.grid_cap ≡ 0)
+  × (bit_and p.grid_flags (255 - 7) ≡ 0)
+  × (((p.comb_mode ≡ 0) × (p.slot1.kind ≡ 0) × (p.div1 ≡ 0) × (p.lim1 ≡ 0)
+      × ((p.slot0.kind ≡ 0 → (p.div0 ≡ 0) × (p.lim0 ≡ 0))
+         × (p.slot0.kind ≡ 1 → 0 < p.div0)))
+     ⊎ ((p.comb_mode ≡ 1) × (p.slot0.kind ≡ 1) × (p.slot1.kind ≡ 1)
+        × (0 < p.div0) × (p.div1 ≡ 0))
+     ⊎ ((p.comb_mode ≡ 2) × (p.slot0.kind ≡ 1) × (p.slot1.kind ≡ 1)
+        × (0 < p.div0) × (0 < p.div1)))
+  × ((has_grid p ≡ false
+      → (p.grid_flags ≡ 0) × (p.pre_add ≡ 0)
+        × (p.g_addr ≡ 0) × (p.g_period ≡ 0) × (p.g_phase ≡ 0)
+        × (p.f_addr ≡ 0) × (p.f_min ≡ 0) × (p.f_max ≡ 0)
+        × (p.f_base ≡ 0) × (p.f_shift ≡ 0))
+     × (has_grid p ≡ true
+        → (p.g_addr < 2048) × (2 ≤ p.g_period) × (p.g_period ≤ 255)
+          × (p.g_phase < p.g_period)
+          × (has_freeze p ≡ false → (p.f_addr ≡ 0) × (p.f_min ≡ 0) × (p.f_max ≡ 0) × (p.f_base ≡ 0) × (p.f_shift ≡ 0))
+          × (has_freeze p ≡ true
+             → (p.f_addr < 2048) × (p.f_addr ≢ p.g_addr) × (p.f_min ≤ p.f_max)
+               × ((p.f_shift ≡ 0)
+                  ⊎ ((p.f_shift ≡ 1)
+                     × (((p.comb_mode ≡ 0) × (p.slot0.kind ≡ 0))
+                        ⊎ ((((p.comb_mode ≡ 0) × (p.slot0.kind ≡ 1)) ⊎ (p.comb_mode ≡ 1))
+                           × (p.div0 % 2 ≡ 0))))))))
+
+abbrev pub eval_slot_v3 : RtSlotSpecV3 → List ℕ → ℕ
+eval_slot_v3 s ram = cond (eqb s.kind 1) (word_val ram s.a1 s.a2) 0
+
+abbrev pub term_eval_v3_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+term_eval_v3_spec dir mul div lim w =
+  cond (eqb dir 1)
+    ((lim - w * mul) / div)
+    (cond (eqb dir 2)
+      ((w * mul - lim) / div)
+      0)
+
+abbrev pub inner_eval_v3_spec : RtPotRecV3 → ℕ → ℕ → ℕ
+inner_eval_v3_spec p w0 w1 =
+  cond (eqb p.comb_mode 0)
+    (term_eval_v3_spec p.slot0.dir p.slot0.mul p.div0 p.lim0 w0)
+    (cond (eqb p.comb_mode 1)
+      (let pos = p.lim0
+             + cond (eqb p.slot0.dir 2) (w0 * p.slot0.mul) 0
+             + cond (eqb p.slot1.dir 2) (w1 * p.slot1.mul) 0 in
+       let neg = p.lim1
+             + cond (eqb p.slot0.dir 1) (w0 * p.slot0.mul) 0
+             + cond (eqb p.slot1.dir 1) (w1 * p.slot1.mul) 0 in
+       (pos - neg) / p.div0)
+      (cond (eqb p.comb_mode 2)
+        (let t0 = term_eval_v3_spec p.slot0.dir p.slot0.mul p.div0 p.lim0 w0 in
+         let t1 = term_eval_v3_spec p.slot1.dir p.slot1.mul p.div1 p.lim1 w1 in
+         cond (leb t1 t0) t0 t1)
+        0))
+
+abbrev pub is_half_div_v3 : RtPotRecV3 → Bool
+is_half_div_v3 p =
+  ((eqb p.comb_mode 0 && eqb p.slot0.kind 1) || eqb p.comb_mode 1)
+  && eqb (p.div0 % 2) 0
+
+abbrev pub inner_num_v3_spec : RtPotRecV3 → ℕ → ℕ → ℕ
+inner_num_v3_spec p w0 w1 =
+  cond (eqb p.comb_mode 0)
+    (cond (eqb p.slot0.dir 1) (p.lim0 - w0 * p.slot0.mul)
+      (cond (eqb p.slot0.dir 2) (w0 * p.slot0.mul - p.lim0) 0))
+    (cond (eqb p.comb_mode 1)
+      ((p.lim0 + cond (eqb p.slot0.dir 2) (w0 * p.slot0.mul) 0
+               + cond (eqb p.slot1.dir 2) (w1 * p.slot1.mul) 0)
+       - (p.lim1 + cond (eqb p.slot0.dir 1) (w0 * p.slot0.mul) 0
+                 + cond (eqb p.slot1.dir 1) (w1 * p.slot1.mul) 0))
+      0)
+
+abbrev pub half_inn_v3_spec : RtPotRecV3 → ℕ → ℕ → ℕ
+half_inn_v3_spec p w0 w1 =
+  cond (is_half_div_v3 p)
+    (inner_num_v3_spec p w0 w1 / (p.div0 / 2))
+    (2 * inner_eval_v3_spec p w0 w1)
+
+abbrev pub half_units_v3_spec : RtPotRecV3 → ℕ → ℕ → ℕ
+half_units_v3_spec p w0 w1 = 2 * p.pre_add + half_inn_v3_spec p w0 w1
+
+abbrev pub freeze_f_eff : RtPotRecV3 → ℕ → ℕ
+freeze_f_eff p f = cond (eqb p.f_shift 0) (2 * f) f
+
+abbrev pub freeze_a_eff : RtPotRecV3 → ℕ
+freeze_a_eff p = cond (eqb p.f_shift 0) (2 * p.f_base) p.f_base
+
+abbrev pub grid_round_spec : ℕ → ℕ → ℕ → Bool → ℕ → ℕ
+grid_round_spec g theta period up c =
+  let dist = cond up (theta + period - g) (g + period - theta) in
+  c + (dist + period - c % period) % period
+
+abbrev pub pot_eval_v3_spec : ℕ → RtPotRecV3 → ℕ → ℕ → ℕ → ℕ → ℕ
+pot_eval_v3_spec base_h p w0 w1 g f =
+  let inn = inner_eval_v3_spec p w0 w1 in
+  cond (has_grid p)
+    (cond (has_freeze p && not (eqb f 0))
+      (base_h + (half_units_v3_spec p w0 w1 + (freeze_f_eff p f - freeze_a_eff p)) / 2)
+      (base_h + grid_round_spec g p.g_phase p.g_period (is_grid_up p) (p.pre_add + inn)))
+    (base_h + inn)
+
+abbrev pub member_pot_v3_spec : RtMemberRec → RtPotRecV3 → List ℕ → ℕ
+member_pot_v3_spec m p ram =
+  pot_eval_v3_spec m.h p
+    (eval_slot_v3 p.slot0 ram)
+    (eval_slot_v3 p.slot1 ram)
+    (cond (has_grid p) (get_or ram p.g_addr 0) 0)
+    (cond (has_freeze p) (get_or ram p.f_addr 0) 0)
+
+abbrev pub slot_ram_in_range_v3 : RtSlotSpecV3 → List ℕ → Type 0
+slot_ram_in_range_v3 s ram =
+  s.kind ≡ 1 → (s.val_min ≤ eval_slot_v3 s ram) × (eval_slot_v3 s ram ≤ s.val_max)
+
+abbrev pub pot_ram_in_range_v3 : RtPotRecV3 → List ℕ → Type 0
+pot_ram_in_range_v3 p ram =
+  slot_ram_in_range_v3 p.slot0 ram
+  × slot_ram_in_range_v3 p.slot1 ram
+  × (has_grid p ≡ true → get_or ram p.g_addr 0 < p.g_period)
+  × (has_freeze p ≡ true → (p.f_min ≤ get_or ram p.f_addr 0) × (get_or ram p.f_addr 0 ≤ p.f_max))
+
+-- ============================================================================
+-- Linear form evaluation for Rule E2c (Lemmas L1-L4)
+-- ============================================================================
+
+abbrev pub eval_lin : ℕ → ℕ → Bool → ℕ → ℕ → ℕ → ℕ
+eval_lin a_pos a_neg dn m d x =
+  let num_pos = a_pos + cond dn (m * x) 0 in
+  let num_neg = a_neg + cond dn 0 (m * x) in
+  (num_pos - num_neg) / d
+
+abbrev pub floor_pair_pos : ℕ → ℕ → ℕ → ℕ
+floor_pair_pos pos neg g = cond (leb neg pos) ((pos - neg) / g) 0
+
+abbrev pub floor_pair_neg : ℕ → ℕ → ℕ → ℕ
+floor_pair_neg pos neg g = cond (leb neg pos) 0 ((neg - pos + g - 1) / g)
+
+-- ============================================================================
+-- Periodic GridTrack specification (verbatim v3fix)
+-- ============================================================================
+
+abbrev pub gt_g_exp : RtGridTrack → ℕ → ℕ
+gt_g_exp gt g0 =
+  cond gt.is_up
+    ((g0 + gt.tick_delta) % gt.period)
+    ((g0 + gt.period - gt.tick_delta) % gt.period)
+
+abbrev pub gt_pin_spec : RtGridTrack → ℕ → ℕ
+gt_pin_spec gt v =
+  cond gt.is_up
+    ((v + gt.period - gt.tick_delta) % gt.period)
+    ((v + gt.tick_delta) % gt.period)
+
+abbrev pub GtValid : RtGridTrack → Type 0
+GtValid gt =
+  gt.active ≡ true
+  → (gt.g_addr < 2048)
+    × (2 ≤ gt.period) × (gt.period ≤ 255)
+    × (gt.g_state ≤ 6)
+    × (gt.g_state < 5 → gt.tick_delta < gt.period)
+    × (gt.g0_known ≡ true → gt.g0_val < gt.period)
+    × (gt.a_tag ≡ 2 → (gt.is_up ≡ false) × (gt.g_state ≡ 1))
+    × (gt.a_tag ≡ 3 → (gt.is_up ≡ true) × ((gt.g_state ≡ 0) ⊎ (gt.g_state ≡ 1)))
+    × (gt.a_tag ≡ 1 → (gt.g_state ≡ 0) ⊎ (gt.g_state ≡ 1) ⊎ ((gt.is_up ≡ true) × (gt.g_state ≡ 3)))
+    × (((gt.g_state ≡ 2) ⊎ (gt.g_state ≡ 4) ⊎ (gt.g_state ≡ 5) ⊎ (gt.g_state ≡ 6)) → gt.a_tag ≡ 0)
+    × (gt.c_tag ≡ 1 → (gt.is_up ≡ false) × (gt.g_state ≡ 2) × (gt.period ≤ 128))
+    × (gt.c_tag ≡ 2 → (gt.is_up ≡ true) × ((gt.g_state ≡ 3) ⊎ (gt.g_state ≡ 0)))
+    × (((gt.c_tag ≡ 3) ⊎ (gt.c_tag ≡ 4)) → (gt.g_state ≡ 0) ⊎ (gt.g_state ≡ 1))
+
+abbrev pub GridTrackMatches : RtGridTrack → ℕ → LState → Type 0
+GridTrackMatches gt g0 st =
+  gt.active ≡ true
+  → (g0 < gt.period)
+    × (gt.g_state ≢ 6)
+    × (gt.g0_known ≡ true → g0 ≡ gt.g0_val)
+    × (gt.g_state < 5
+       → let ge = gt_g_exp gt g0 in
+         let rv = get_or st.ram gt.g_addr 0 in
+         (gt.g_state ≡ 0 → rv ≡ ge)
+         × (gt.g_state ≡ 1
+            → (rv ≡ ge)
+              × (gt.is_up ≡ false → 0 < ge)
+              × (gt.is_up ≡ true → ge + 1 < gt.period))
+         × (gt.g_state ≡ 2
+            → (gt.is_up ≡ false)
+              × (rv ≡ cond (eqb ge 0) 255 (ge - 1)))
+         × (gt.g_state ≡ 3
+            → (gt.is_up ≡ true) × (rv ≡ ge + 1))
+         × (gt.g_state ≡ 4
+            → ((gt.is_up ≡ false) × (ge ≡ 0))
+              ⊎ ((gt.is_up ≡ true) × (ge + 1 ≡ gt.period)))
+         × (gt.a_tag ≡ 1 → st.regs.a ≡ rv)
+         × (gt.a_tag ≡ 2 → (gt.is_up ≡ false) × (gt.g_state ≡ 1) × (0 < ge) × (st.regs.a + 1 ≡ ge))
+         × (gt.a_tag ≡ 3 → (gt.is_up ≡ true) × (st.regs.a ≡ ge + 1))
+         × (gt.c_tag ≡ 1 → (gt.is_up ≡ false) × (gt.g_state ≡ 2) × (gt.period ≤ 128)
+                          × (flag_n st.regs.p ≡ eqb ge 0))
+         × (gt.c_tag ≡ 2 → (gt.is_up ≡ true)
+                          × (flag_c st.regs.p ≡ leb gt.period (ge + 1))
+                          × (flag_z st.regs.p ≡ eqb (ge + 1) gt.period))
+         × (gt.c_tag ≡ 3 → flag_z st.regs.p ≡ eqb ge 0)
+         × (gt.c_tag ≡ 4 → (flag_z st.regs.p ≡ eqb ge gt.c_arg)
+                          × (flag_c st.regs.p ≡ leb gt.c_arg ge)))
+
+abbrev pub GtSeedSound : RtPotRecV3 → RtAbsState → RtGridTrack → Type 0
+GtSeedSound p seed_st gt =
+  GtValid gt
+  × (has_grid p ≡ false → gt.active ≡ false)
+  × (has_grid p ≡ true
+     → (gt.active ≡ true) × (gt.is_up ≡ is_grid_up p)
+       × (gt.g_addr ≡ p.g_addr) × (gt.period ≡ p.g_period)
+       × ((st : LState) → StateInAbs seed_st st → pot_ram_in_range_v3 p st.ram
+          → GridTrackMatches gt (get_or st.ram p.g_addr 0) st))
+
+abbrev pub GtStepInstrSound :
+  List ℕ → RtAbsState → RtGridTrack → RtAbsState → RtGridTrack → Type 0
+GtStepInstrSound prg cur_st gt next_st res =
+  GtValid res
+  × (res.active ≡ gt.active)
+  × (gt.active ≡ true
+     → (res.is_up ≡ gt.is_up) × (res.g_addr ≡ gt.g_addr) × (res.period ≡ gt.period))
+  × ((st st' : LState) (pads : Pads) (g0 : ℕ)
+     → StateInAbs cur_st st
+     → StateInAbs next_st st'
+     → GridTrackMatches gt g0 st
+     → StepInstr prg st pads st'
+     → GridTrackMatches res g0 st')
+
+abbrev pub GtStepIntSound : RtGridTrack → RtGridTrack → Type 0
+GtStepIntSound gt res =
+  GtValid res
+  × (res.active ≡ gt.active)
+  × (gt.active ≡ true
+     → (res.is_up ≡ gt.is_up) × (res.g_addr ≡ gt.g_addr) × (res.period ≡ gt.period))
+  × ((prg : List ℕ) (st st' : LState) (g0 : ℕ)
+     → GridTrackMatches gt g0 st
+     → (StepNmi prg st st' ⊎ StepIrq prg st st')
+     → GridTrackMatches res g0 st')
+
+abbrev pub GtSubsumes : RtGridTrack → RtGridTrack → Type 0
+GtSubsumes sup sub =
+  (g0 : ℕ) (st : LState) → GridTrackMatches sub g0 st → GridTrackMatches sup g0 st
+
+-- ============================================================================
+-- V3 ExecNode, Track Binding, Potential Transition, Closure, and Acceptance
+-- ============================================================================
+
+abbrev pub WtBoundToSlot : RtSlotSpecV3 → RtWordTrack → Type 0
+WtBoundToSlot s wt =
+  (s.kind ≡ 0 → wt.active ≡ false)
+  × (s.kind ≡ 1 → (wt.active ≡ true) × (wt.w_lo ≡ s.a1) × (wt.w_hi ≡ s.a2))
+
+abbrev pub WtBoundToFreeze : RtPotRecV3 → RtWordTrack → Type 0
+WtBoundToFreeze p wt =
+  (has_freeze p ≡ false → wt.active ≡ false)
+  × (has_freeze p ≡ true → (wt.active ≡ true) × (wt.w_lo ≡ p.f_addr) × (wt.w_hi ≡ 65535))
+
+abbrev pub GtBoundToPot : RtPotRecV3 → RtGridTrack → Type 0
+GtBoundToPot p gt =
+  (has_grid p ≡ false → gt.active ≡ false)
+  × (has_grid p ≡ true
+     → (gt.active ≡ true) × (gt.is_up ≡ is_grid_up p)
+       × (gt.g_addr ≡ p.g_addr) × (gt.period ≡ p.g_period))
+
+abbrev pub NodeV3TrackOk : RtPotRecV3 → RtExecNodeV3 → Type 0
+NodeV3TrackOk p n =
+  WtValid n.wt0 × WtValid n.wt1 × WtValid n.wt_f × GtValid n.gt
+  × WtBoundToSlot p.slot0 n.wt0
+  × WtBoundToSlot p.slot1 n.wt1
+  × WtBoundToFreeze p n.wt_f
+  × GtBoundToPot p n.gt
+
+abbrev pub NodeV3Matches : RtPotRecV3 → RtExecNodeV3 → ℕ → ℕ → ℕ → ℕ → Bool → LState → ℕ → Type 0
+NodeV3Matches p n w0 w1 g0 f0 started st cost =
+  NodeMatches n.exec started st cost
+  × WordTrackMatches n.wt0 w0 st
+  × WordTrackMatches n.wt1 w1 st
+  × WordTrackMatches n.wt_f f0 st
+  × GridTrackMatches n.gt g0 st
+  × WtBoundToSlot p.slot0 n.wt0
+  × WtBoundToSlot p.slot1 n.wt1
+  × WtBoundToFreeze p n.wt_f
+  × GtBoundToPot p n.gt
+
+abbrev pub NodeV3Subsumes : RtPotRecV3 → RtExecNodeV3 → RtExecNodeV3 → Type 0
+NodeV3Subsumes p sup sub =
+  (w0 w1 g0 f0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+  → NodeV3Matches p sub w0 w1 g0 f0 started st cost
+  → NodeV3Matches p sup w0 w1 g0 f0 started st cost
+
+abbrev pub NodeV3CoversPot : ℕ → RtPotRecV3 → RtExecNodeV3 → Type 0
+NodeV3CoversPot h_src p_src n =
+  (w0 w1 g0 f0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+  → NodeV3Matches p_src n w0 w1 g0 f0 started st cost
+  → pot_eval_v3_spec h_src p_src w0 w1 g0 f0 ≤ cost
+
+abbrev pub PotStepOkV3 :
+  ℕ → RtPotRecV3 → ℕ → RtPotRecV3 → RtExecNodeV3
+  → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+PotStepOkV3 h_src p_src h_tgt p_tgt node a0 b0 a1 b1 af bf cost_v =
+  (w0 w1 g0 f0 : ℕ) (st : LState)
+  → StateInAbs node.exec.st st
+  → WordTrackMatches node.wt0 w0 st
+  → WordTrackMatches node.wt1 w1 st
+  → WordTrackMatches node.wt_f f0 st
+  → GridTrackMatches node.gt g0 st
+  → WtBoundToSlot p_src.slot0 node.wt0
+  → WtBoundToSlot p_src.slot1 node.wt1
+  → WtBoundToFreeze p_src node.wt_f
+  → GtBoundToPot p_src node.gt
+  → (p_src.slot0.kind ≡ 1 → (a0 ≤ w0) × (w0 ≤ b0))
+  → (p_src.slot1.kind ≡ 1 → (a1 ≤ w1) × (w1 ≤ b1))
+  → (has_freeze p_src ≡ true → (af ≤ f0) × (f0 ≤ bf))
+  → pot_ram_in_range_v3 p_tgt st.ram
+    × (pot_eval_v3_spec h_src p_src w0 w1 g0 f0
+       ≤ pot_eval_v3_spec h_tgt p_tgt
+           (eval_slot_v3 p_tgt.slot0 st.ram)
+           (eval_slot_v3 p_tgt.slot1 st.ram)
+           (cond (has_grid p_tgt) (get_or st.ram p_tgt.g_addr 0) 0)
+           (cond (has_freeze p_tgt) (get_or st.ram p_tgt.f_addr 0) 0)
+         + cost_v)
+
+abbrev pub MemberMatchesV3 : RtCert → List RtPotRecV3 → ℕ → Bool → LState → Type 0
+MemberMatchesV3 cert pots idx started st =
+  (m : RtMemberRec) × (p : RtPotRecV3)
+  × (get_elem? cert.members idx ≡ some m)
+  × (get_elem? pots idx ≡ some p)
+  × tb_in m.started started
+  × MemberStateMatches cert m st
+  × pot_ram_in_range_v3 p st.ram
+
+abbrev pub PotsStructOkV3 : RtCert → List RtPotRecV3 → Type 0
+PotsStructOkV3 cert pots =
+  (length pots ≡ length cert.members)
+  × ((i : ℕ) (m : RtMemberRec) (p : RtPotRecV3)
+     → get_elem? cert.members i ≡ some m
+     → get_elem? pots i ≡ some p
+     → PotValidV3 p
+       × (m.kind ≡ 0 → (p.comb_mode ≡ 0) × (p.slot0.kind ≡ 0) × (p.grid_flags ≡ 0)))
+
+abbrev pub InitMemberCoversV3 : List ℕ → RtCert → List RtPotRecV3 → Type 0
+InitMemberCoversV3 prg cert pots =
+  (m : RtMemberRec) × (p : RtPotRecV3)
+  × (get_elem? cert.members cert.init_member ≡ some m)
+  × (get_elem? pots cert.init_member ≡ some p)
+  × (cert.bound_t ≤ member_pot_v3_spec m p (l_power_on prg).ram)
+  × MemberMatchesV3 cert pots cert.init_member (not cert.wait_for_start) (l_power_on prg)
+
+abbrev pub IsAllStatesMemberV3 : RtCert → List RtPotRecV3 → ℕ → Type 0
+IsAllStatesMemberV3 cert pots idx =
+  IsAllStatesMember cert idx
+  × ((p : RtPotRecV3) → get_elem? pots idx ≡ some p
+     → (p.comb_mode ≡ 0) × (p.slot0.kind ≡ 0) × (p.grid_flags ≡ 0))
+
+abbrev pub MemberSplitValidV3 : RtCert → List RtPotRecV3 → ℕ → Type 0
+MemberSplitValidV3 cert pots i =
+  (m : RtMemberRec) (p : RtPotRecV3)
+  → get_elem? cert.members i ≡ some m
+  → get_elem? pots i ≡ some p
+  → (i < m.aux0) × (m.aux0 < length cert.members)
+    × (i < m.aux1) × (m.aux1 < length cert.members)
+    × ((c0 c1 : RtMemberRec) (p0 p1 : RtPotRecV3)
+       → get_elem? cert.members m.aux0 ≡ some c0
+       → get_elem? cert.members m.aux1 ≡ some c1
+       → get_elem? pots m.aux0 ≡ some p0
+       → get_elem? pots m.aux1 ≡ some p1
+       → (ram : List ℕ) → pot_ram_in_range_v3 p ram
+       → (member_pot_v3_spec m p ram ≤ member_pot_v3_spec c0 p0 ram)
+         × (member_pot_v3_spec m p ram ≤ member_pot_v3_spec c1 p1 ram))
+    × ((started : Bool) (st : LState)
+       → (length st.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or st.ram k 0 < 256)
+       → MemberMatchesV3 cert pots i started st
+       → MemberMatchesV3 cert pots m.aux0 started st
+         ⊎ MemberMatchesV3 cert pots m.aux1 started st)
+
+abbrev pub NodeV3CoveredByCert :
+  RtCert → List RtPotRecV3 → ℕ → RtPotRecV3 → RtExecNodeV3 → Type 0
+NodeV3CoveredByCert cert pots h_src p_src n =
+  (w0 w1 g0 f0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+  → NodeV3Matches p_src n w0 w1 g0 f0 started st cost
+  → (j : ℕ) × (tm : RtMemberRec) × (tp : RtPotRecV3)
+    × (get_elem? cert.members j ≡ some tm)
+    × (get_elem? pots j ≡ some tp)
+    × MemberMatchesV3 cert pots j started st
+    × (pot_eval_v3_spec h_src p_src w0 w1 g0 f0 ≤ member_pot_v3_spec tm tp st.ram + cost)
+
+abbrev pub NodeV3Satisfies :
+  List ℕ → RtCert → List RtPotRecV3 → ℕ → RtPotRecV3
+  → List RtExecNodeV3 → RtExecNodeV3 → Type 0
+NodeV3Satisfies prg cert pots h_src p_src nodes u =
+  (w0 w1 g0 f0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+  → NodeV3Matches p_src u w0 w1 g0 f0 started st cost
+  → (cost < pot_eval_v3_spec h_src p_src w0 w1 g0 f0 → SafeAt safe_instr prg st)
+    × (cert.require_dmc_silent ≡ true → cost < pot_eval_v3_spec h_src p_src w0 w1 g0 f0 → DmcSilentAt prg st)
+    × (goal_holds_spec cert.goals st.ram ≡ true → pot_eval_v3_spec h_src p_src w0 w1 g0 f0 ≤ cost)
+    × ((ev : LEvent) (st' : LState) → LStep prg st ev st'
+       → (pot_eval_v3_spec h_src p_src w0 w1 g0 f0 ≤ cost + tick_cost started ev)
+         ⊎ ((j : ℕ) × (v : RtExecNodeV3) × (get_elem? nodes j ≡ some v)
+            × NodeV3Matches p_src v w0 w1 g0 f0 (next_started started ev) st' (cost + tick_cost started ev))
+         ⊎ ((j : ℕ) × (tm : RtMemberRec) × (tp : RtPotRecV3)
+            × (get_elem? cert.members j ≡ some tm)
+            × (get_elem? pots j ≡ some tp)
+            × MemberMatchesV3 cert pots j (next_started started ev) st'
+            × (pot_eval_v3_spec h_src p_src w0 w1 g0 f0 ≤ member_pot_v3_spec tm tp st'.ram + (cost + tick_cost started ev))))
+
+abbrev pub StepAllV3Sound :
+  List ℕ → RtPotRecV3 → RtExecNodeV3 → List RtInputLeaf → Bool → List RtStepOutV3 → Type 0
+StepAllV3Sound prg p_src cur leaves ok out =
+  ((i : ℕ) (so : RtStepOutV3) → get_elem? out i ≡ some so
+   → NodeV3TrackOk p_src so.node
+     × (so.node.exec.latched ≡ true
+        → ((cur.exec.latched ≡ true) × (so.node.exec.leaf_idx ≡ cur.exec.leaf_idx))
+          ⊎ ((k : ℕ) × (lf : RtInputLeaf) × (get_elem? leaves k ≡ some lf) × (so.node.exec.leaf_idx ≡ lf.node_idx))))
+  × (ok ≡ true → InputLeavesOk leaves
+     → (w0 w1 g0 f0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+     → NodeV3Matches p_src cur w0 w1 g0 f0 started st cost
+     → SafeAt safe_instr prg st
+       × ((ev : LEvent) (st' : LState)
+          → LStep prg st ev st'
+          → ((j : ℕ) × (so : RtStepOutV3) × (get_elem? out j ≡ some so)
+             × NodeV3Matches p_src so.node w0 w1 g0 f0 (next_started started ev) st' (cost + tick_cost started ev))
+            ⊎ ((ev ≡ EvTick)
+               × NodeV3Matches p_src cur w0 w1 g0 f0 (next_started started ev) st' (cost + tick_cost started ev))))
+
+abbrev pub CheckSuccV3Sound :
+  RtCert → List RtPotRecV3 → RtMemberRec → RtPotRecV3 → RtExecNodeV3 → RtStepOutV3
+  → List RtExecNodeV3 → List RtExecNodeV3 → Result ⊤ RtCertError → Type 0
+CheckSuccV3Sound cert pots m p_src cur so wl_old wl_new res =
+  res ≡ Ok tt
+  → (length wl_new ≤ cert.max_nodes)
+    × ((i : ℕ) (u : RtExecNodeV3) → get_elem? wl_old i ≡ some u → get_elem? wl_new i ≡ some u)
+    × ((j : ℕ) (u : RtExecNodeV3) → get_elem? wl_new j ≡ some u → get_elem? wl_old j ≡ none
+       → NodeV3TrackOk p_src u
+         × (u.exec.latched ≡ true → u.exec.leaf_idx < length cert.input_nodes))
+    × ((w0 w1 g0 f0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+       → NodeV3Matches p_src so.node w0 w1 g0 f0 started st cost
+       → (pot_eval_v3_spec m.h p_src w0 w1 g0 f0 ≤ cost)
+         ⊎ ((j : ℕ) × (v : RtExecNodeV3) × (get_elem? wl_new j ≡ some v)
+            × NodeV3Matches p_src v w0 w1 g0 f0 started st cost)
+         ⊎ ((j : ℕ) × (tm : RtMemberRec) × (tp : RtPotRecV3)
+            × (get_elem? cert.members j ≡ some tm)
+            × (get_elem? pots j ≡ some tp)
+            × MemberMatchesV3 cert pots j started st
+            × (pot_eval_v3_spec m.h p_src w0 w1 g0 f0 ≤ member_pot_v3_spec tm tp st.ram + cost)))
+    × (cert.require_dmc_silent ≡ true → so.node.exec.st.dmc_active ≡ 0)
+
+abbrev pub CheckStepOutsV3Sound :
+  RtCert → List RtPotRecV3 → RtMemberRec → RtPotRecV3 → RtExecNodeV3 → List RtStepOutV3
+  → List RtExecNodeV3 → List RtExecNodeV3 → Result ⊤ RtCertError → Type 0
+CheckStepOutsV3Sound cert pots m p_src cur outs wl_old wl_new res =
+  res ≡ Ok tt
+  → (length wl_new ≤ cert.max_nodes)
+    × ((i : ℕ) (u : RtExecNodeV3) → get_elem? wl_old i ≡ some u → get_elem? wl_new i ≡ some u)
+    × ((j : ℕ) (u : RtExecNodeV3) → get_elem? wl_new j ≡ some u → get_elem? wl_old j ≡ none
+       → NodeV3TrackOk p_src u
+         × (u.exec.latched ≡ true → u.exec.leaf_idx < length cert.input_nodes))
+    × ((idx : ℕ) (so : RtStepOutV3) → get_elem? outs idx ≡ some so
+       → (w0 w1 g0 f0 : ℕ) (started : Bool) (st : LState) (cost : ℕ)
+       → NodeV3Matches p_src so.node w0 w1 g0 f0 started st cost
+       → (pot_eval_v3_spec m.h p_src w0 w1 g0 f0 ≤ cost)
+         ⊎ ((j : ℕ) × (v : RtExecNodeV3) × (get_elem? wl_new j ≡ some v)
+            × NodeV3Matches p_src v w0 w1 g0 f0 started st cost)
+         ⊎ ((j : ℕ) × (tm : RtMemberRec) × (tp : RtPotRecV3)
+            × (get_elem? cert.members j ≡ some tm)
+            × (get_elem? pots j ≡ some tp)
+            × MemberMatchesV3 cert pots j started st
+            × (pot_eval_v3_spec m.h p_src w0 w1 g0 f0 ≤ member_pot_v3_spec tm tp st.ram + cost)))
+    × (cert.require_dmc_silent ≡ true
+       → (idx : ℕ) (so : RtStepOutV3) → get_elem? outs idx ≡ some so
+       → so.node.exec.st.dmc_active ≡ 0)
+
+abbrev pub MemberClosedV3 : List ℕ → RtCert → List RtPotRecV3 → ℕ → Type 0
+MemberClosedV3 prg cert pots i =
+  (m : RtMemberRec) (p : RtPotRecV3)
+  → get_elem? cert.members i ≡ some m
+  → get_elem? pots i ≡ some p
+  → (nodes : List RtExecNodeV3) × (seed : RtExecNodeV3)
+    × (get_elem? nodes 0 ≡ some seed)
+    × ((started : Bool) (st : LState)
+       → (length st.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or st.ram k 0 < 256)
+       → MemberMatchesV3 cert pots i started st
+       → NodeV3Matches p seed
+           (eval_slot_v3 p.slot0 st.ram)
+           (eval_slot_v3 p.slot1 st.ram)
+           (cond (has_grid p) (get_or st.ram p.g_addr 0) 0)
+           (cond (has_freeze p) (get_or st.ram p.f_addr 0) 0)
+           started st 0)
+    × ((j : ℕ) (u : RtExecNodeV3) → get_elem? nodes j ≡ some u
+       → NodeV3Satisfies prg cert pots m.h p nodes u)
+
+abbrev pub MemberOkV3 : List ℕ → RtCert → List RtPotRecV3 → ℕ → Type 0
+MemberOkV3 prg cert pots i =
+  ((m : RtMemberRec) (p : RtPotRecV3)
+   → get_elem? cert.members i ≡ some m
+   → get_elem? pots i ≡ some p
+   → (m.h ≡ 0) × (p.comb_mode ≡ 0) × (p.slot0.kind ≡ 0) × (p.grid_flags ≡ 0))
+  ⊎ MemberSplitValidV3 cert pots i
+  ⊎ MemberClosedV3 prg cert pots i
+
+abbrev pub CertAcceptedV3 : List ℕ → RtCert → List RtPotRecV3 → ℕ → Type 0
+CertAcceptedV3 prg cert pots bound_t =
+  (bound_t ≡ cert.bound_t)
+  × CertStructOk cert
+  × PotsStructOkV3 cert pots
+  × IsAllStatesMemberV3 cert pots cert.all_states_member
+  × InitMemberCoversV3 prg cert pots
+  × ((i : ℕ) → i < length cert.members → MemberOkV3 prg cert pots i)
