@@ -1104,8 +1104,12 @@ uses the general masked RAM transfer. An absolute read indexed by
 X or Y takes the fast path only
 when the index is exact and the effective address stays on the same
 page. Reads in the range $2000 through $7FFF use the general bus.
-Page crossings for indexed reads and taken branches also use the
-general bus to include the extra access.
+Both taken branch paths require a target in PRG.
+The page comparison uses the PC after the operand. On a crossing
+the fourth read combines that PC's high byte with the target low
+byte, so it too is in PRG. The flat and packed tests cover both
+directions, including an operand at the end of a page.
+Indexed reads that cross a page use the general bus.
 
 PHA and PHP write the old stack slot and decrement the pointer in
 three cycles. PLA and PLP first read the old slot, then read the new
