@@ -1,0 +1,164 @@
+-- Reuse one local worklist across prices. A release is a checked
+-- lower bound on the cost at one of the actual old table exits.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Frontier use small
+from Rattle.lift.crate.proofs.R1Raise use Exits, more
+from Rattle.lift.specs.Cert use
+    MemberClosed, MemberMatches, NodeMatches, NodeSatisfies,
+    goal_holds_spec, next_started, tick_cost
+from Rattle.lift.specs.Machine use EvInstr, EvIrq, EvNmi, EvTick, LEvent, LState, LStep
+from Rattle.lift.specs.Safety use DmcSilentAt, SafeAt, safe_instr
+from Rattle.lift.types use
+    abs-ExecNode as Node, cert-Certificate as Cert, cert-MemberRec as Entry
+from RattleGenerated.Prelude use Bool, List, Some, false, true, length, ◌≡◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Logic use inl, inr
+from std.Path use refl
+
+abbrev pub Inside : List Node → Bool → LState → ℕ → Type 0
+Inside ns b s c =
+    (j : ℕ) × (v : Node) × (get_elem? ns j ≡ Some v) × NodeMatches v b s c
+
+abbrev pub Outside : Cert → (ℕ → ℕ → Type 0) → Bool → LState → ℕ → Type 0
+Outside old release b s c =
+    (k : ℕ) × (d : ℕ) × (d ≤ c) × release k d × MemberMatches old k b s
+
+-- No spending limit on the interior. Every next state stays on
+-- the worklist or has a specific exit, even if an old price was met.
+abbrev pub Stored : List ℕ → Cert → List Node → Node → (ℕ → ℕ → Type 0) → Type 0
+Stored prg old ns u release =
+    (b : Bool) (s : LState) (c : ℕ) → NodeMatches u b s c →
+    SafeAt safe_instr prg s
+    × (old.require_dmc_silent ≡ true → DmcSilentAt prg s)
+    × (goal_holds_spec old.goals s.ram ≡ true → ⊥)
+    × ((e : LEvent) (z : LState) → LStep prg s e z →
+        Inside ns (next_started b e) z (c + tick_cost b e)
+        ⊎ Outside old release (next_started b e) z (c + tick_cost b e))
+
+-- Uniform internal transitions have no price or exit side condition.
+pub inside : {prg : List ℕ} {old : Cert} {ns : List Node} {u : Node}
+    {release : ℕ → ℕ → Type 0} →
+    ((b : Bool) (s : LState) (c : ℕ) → NodeMatches u b s c →
+        SafeAt safe_instr prg s
+        × (old.require_dmc_silent ≡ true → DmcSilentAt prg s)
+        × (goal_holds_spec old.goals s.ram ≡ true → ⊥)
+        × ((e : LEvent) (z : LState) → LStep prg s e z →
+            Inside ns (next_started b e) z (c + tick_cost b e))) →
+    Stored prg old ns u release
+inside prior b s c hit =
+    let (safe, silent, goal, move) = prior b s c hit in
+    (safe, silent, goal, λ e z step. inl (move e z step))
+
+pub record Funding (old new : Cert) (price : ℕ) (release : ℕ → ℕ → Type 0) : Type 0 where
+    pub goal : (ram : List ℕ) → goal_holds_spec new.goals ram ≡ true →
+        goal_holds_spec old.goals ram ≡ true
+    pub dmc : new.require_dmc_silent ≡ true → old.require_dmc_silent ≡ true
+    pub pay : (k d : ℕ) (b : Bool) (s : LState) →
+        release k d → MemberMatches old k b s →
+        (price ≤ d) ⊎ ((j : ℕ) × (v : Entry) × (get_elem? new.members j ≡ Some v)
+             × MemberMatches new j b s × (price ≤ v.h + d))
+
+pub apply : {prg : List ℕ} {old new : Cert} {ns : List Node} {u : Node}
+    {price : ℕ} {release : ℕ → ℕ → Type 0} →
+    Funding old new price release → Stored prg old ns u release →
+    NodeSatisfies prg new price ns u
+apply funds prior b s c hit =
+    let (safe, silent, goal, move) = prior b s c hit in
+    (λ _. safe,
+     λ live _. silent (funds.dmc live),
+     λ win. absurd (goal (funds.goal s.ram win)),
+     λ e z step. elim (move e z step) [
+        inl inner ↦ inr (inl inner)
+      | inr (k, d, le, permit, member) ↦
+        elim (funds.pay k d (next_started b e) z permit member) [
+            inl paid ↦ inl (omega only (le, paid))
+          | inr (j, v, at, match-v, enough) ↦
+            inr (inr (j, v, at, match-v, omega only (le, enough))) ]
+     ])
+
+pub record Segment (prg : List ℕ) (old : Cert) (i : ℕ) (release : ℕ → ℕ → Type 0) : Type 0 where
+    pub nodes : List Node
+    pub seed : Node
+    pub first : get_elem? nodes 0 ≡ Some seed
+    pub begin : (b : Bool) (s : LState) →
+        (length s.ram ≡ 2048) × ((k : ℕ) → k < 2048 → get_or s.ram k 0 < 256) →
+        MemberMatches old i b s → NodeMatches seed b s 0
+    pub all : (j : ℕ) (u : Node) → get_elem? nodes j ≡ Some u →
+        Stored prg old nodes u release
+
+pub reuse : {prg : List ℕ} {old new : Cert} {i j : ℕ} {release : ℕ → ℕ → Type 0} →
+    Segment prg old i release →
+    ((b : Bool) (s : LState) → MemberMatches new j b s → MemberMatches old i b s) →
+    ((m : Entry) → get_elem? new.members j ≡ Some m → Funding old new m.h release) →
+    MemberClosed prg new j
+reuse segment starts funds m at =
+    (segment.nodes, segment.seed, segment.first,
+     λ b s valid hit. segment.begin b s valid (starts b s hit),
+     λ k u found. apply {u = u} (funds m at) (segment.all k u found))
+
+-- An old node proof can supply the stored information even if it
+-- did not log its exits. Before Start, an instruction can still
+-- charge one. After Start, only an enabled tick can charge one.
+abbrev pub Fits : ℕ → Node → Type 0
+Fits h u =
+    (u.cost.has_cf ≡ true → u.cost.cf + 1 < h)
+    × (u.cost.has_ct ≡ true → (u.cost.ct < h) × (u.st.min_until_tick ≡ 0 → u.cost.ct + 1 < h))
+
+pub started : {prg : List ℕ} {s : LState} {d h until : ℕ} →
+    until ≤ s.until_tick → d < h → (until ≡ 0 → d + 1 < h) →
+    (e : LEvent) (z : LState) → LStep prg s e z → d + tick_cost true e < h
+started bound low extra (EvInstr _) _ _ = omega only low
+started bound low extra EvNmi _ _ = omega only low
+started bound low extra EvIrq _ _ = omega only low
+started bound low extra EvTick _ step = extra (omega only (bound, step.0))
+
+pub least : {prg : List ℕ} {h : ℕ} {u : Node} (b : Bool) (s : LState) (c : ℕ) →
+    Fits h u → NodeMatches u b s c →
+    (d : ℕ) × (d ≤ c) × (d < h) × NodeMatches u b s d
+        × ((e : LEvent) (z : LState) → LStep prg s e z → d + tick_cost b e < h)
+least {u = u} false s c fit hit =
+    let at = hit.1.0 refl in
+    let room = fit.0 at.0 in
+    (u.cost.cf, at.1, omega only room,
+     (hit.0, (λ _. (at.0, omega), λ bad. absurd (grind only bad))),
+     λ e _ _. omega only (room, small false e))
+least {prg} {u = u} true s c fit hit =
+    let at = hit.1.1 refl in
+    let (live, room) = fit.1 at.0 in
+    (u.cost.ct, at.1, live,
+     (hit.0, (λ bad. absurd (grind only bad), λ _. (at.0, omega))),
+     started {prg = prg} {s = s} hit.0.10 live room)
+
+abbrev pub Due : Cert → ℕ → ℕ → ℕ → Type 0
+Due old h k d =
+    (m : Entry) × (get_elem? old.members k ≡ Some m) × (0 < m.h) × (h ≤ m.h + d)
+
+pub from-node : {prg : List ℕ} {old : Cert} {h : ℕ} {ns : List Node} {u : Node} →
+    Fits h u → NodeSatisfies prg old h ns u → Stored prg old ns u (Due old h)
+from-node {prg} {u = u} fit prior b s c hit =
+    let (d, le, low, exact, early) = least {prg = prg} {u = u} b s c fit hit in
+    let (safe, silent, goal, next) = prior b s d exact in
+    (safe low, λ live. silent live low, λ win. absurd (omega only (goal win, low)),
+     λ e z step.
+        let before = early e z step in
+        elim (next e z step) [
+            inl paid ↦ absurd (omega only (paid, before))
+          | inr progress ↦ elim progress [
+                inl (j, v, at, matched) ↦ inl (j, v, at,
+                    more v (next_started b e) z (d + tick_cost b e) (c + tick_cost b e)
+                        matched (omega only le))
+              | inr (k, m, at, member, enough) ↦
+                inr (k, d + tick_cost b e, omega only le,
+                     (m, at, omega only (enough, before), enough), member) ]
+        ])
+
+pub from-exits : {old new : Cert} {h price : ℕ} →
+    Exits old new h price → Funding old new price (Due old h)
+from-exits exits = record {
+    goal = exits.goal;
+    dmc = exits.dmc;
+    pay = λ k d b s due member.
+        let (m, at, pos, enough) = due in
+        let (j, v, found, matched, grows) = exits.cover k m b s at member pos in
+        inr (j, v, found, matched, omega only (grows, enough))
+}

@@ -2155,3 +2155,34 @@ These are sufficient conditions on a proposed cut. The code does not
 assume these speeds, heights or routes on a console. Coverage, motion
 and the relation to real steps still have to be proved or checked for
 the particular certificate.
+
+### Reusing internal steps and recording the cost of each exit
+
+[`R1Relay.reuse`](../crates/lift/proofs/R1Relay.antt) lets a checker
+keep a worklist whose steps stand independently of the source price.
+Every concrete match must be safe and exclude the old goal. For every
+legal event the next state must match an internal node or a recorded
+exit at a proved minimum cost `d`. This includes self loops, both
+Start flags and any enabled tick. `inside` handles a straight step
+with only internal successors. It needs no price comparison.
+
+For a new entry, prove that its states can start the same worklist,
+check the goal implication and the DMC requirement, and fund each
+recorded exit. Either `d` pays the new price in full, or a matching
+new member must pay the remainder. Index equality and hash equality
+alone do not prove this. A release table can name only the exits
+that were actually used if its coverage was proved when the steps
+were checked. It can also retain a conservative superset.
+
+`from-node` converts an old one-step proof if the minimum cost
+in every present lane is below the old price even after a possible
+charge. The pre-Start lane reserves one for an instruction that
+presses Start. In the started lane only a tick can charge one.
+A positive minimum delay rules it out. In this conversion `Due`
+includes all possible positive old targets and `from-exits` accepts
+the same mapping as `R1Raise`. An old proof that could have stopped
+early cannot use this conversion without further evidence.
+
+The result is `MemberClosed` for one new entry. The new table still
+needs its structural, initial and remaining member checks. This is a
+proof interface. The executable checker continues to visit every row.
