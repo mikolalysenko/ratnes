@@ -1,0 +1,134 @@
+-- Indexed writes have one effective address. For a read-modify-write
+-- instruction both writes go there, even when the indexed read crosses
+-- a page. The address bounds apply to the concrete instruction before
+-- the word, freeze, and grid overlays clear their register tags.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Op, Regs, abx_addr, aby_addr, apply_rmw, is_rmw, is_store, izx_addr, izy_addr,
+    mode_tag, store_byte, wrap16_add, zpx_addr, zpy_addr
+from Rattle.lift.crate.proofs.AbsProofs use byte_in_abs_exact
+from Rattle.lift.specs.Cert use StateInAbs, byte_in_abs
+from Rattle.lift.specs.Machine use LState, MemAgrees, Pads, finish_instr_state, is_ram_addr
+from Rattle.lift.types use abs-AbsState as AbsState, abs-AbsByte as Byte
+from RattleGenerated.Prelude use ◌⊎◌
+from native.List use get_or, get_or-set-ne, set
+from std.Bool use cond, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Away : ℕ → ℕ → Type 0
+Away e a = e < 8192 → e % 2048 ≡ a → ⊥
+
+-- Each bus write is either outside RAM, or updates a different cell.
+single : (ram : List ℕ) (e a v : ℕ) → Away e a →
+    get_or (cond (is_ram_addr e) (set ram (e % 2048) (v % 256)) ram) a 0 ≡ get_or ram a 0
+single ram e a v safe =
+    elim (is_ram_addr e) as (λ b. is_ram_addr e ≡ b →
+        get_or (cond b (set ram (e % 2048) (v % 256)) ram) a 0 ≡ get_or ram a 0) [
+      true ↦ λ yes. get_or-set-ne ram (e % 2048) a (v % 256) 0 (safe (grind_qf only yes))
+    | false ↦ λ _. refl ] refl
+
+abbrev pub Indexed : ℕ → Regs → Mem → ℕ → Type 0
+Indexed k r m e =
+    let l = m (wrap16_add r.pc 1) in
+    let h = m (wrap16_add r.pc 2) in
+    (((k ≡ 6) ⊎ (k ≡ 7)) × (e ≡ zpx_addr l r.x))
+    ⊎ ((k ≡ 9) × (e ≡ zpy_addr l r.y))
+    ⊎ (((k ≡ 14) ⊎ (k ≡ 15)) × (e ≡ abx_addr l h r.x))
+    ⊎ (((k ≡ 17) ⊎ (k ≡ 18)) × (e ≡ aby_addr l h r.y))
+    ⊎ (((k ≡ 20) ⊎ (k ≡ 21)) × (e ≡ izx_addr m l r.x))
+    ⊎ (((k ≡ 23) ⊎ (k ≡ 24)) × (e ≡ izy_addr m l r.y))
+
+pub unchanged : (st : LState) (pads : Pads) (m : Mem) (ins : Instr) (d0 d1 a e : ℕ) →
+    Indexed (mode_tag ins.mode ins.op) st.regs m e → Away e a →
+    get_or (finish_instr_state st pads m ins d0 d1).ram a 0 ≡ get_or st.ram a 0
+unchanged st pads m ins d0 d1 a e hit safe =
+    let l = m (wrap16_add st.regs.pc 1) in
+    let h = m (wrap16_add st.regs.pc 2) in
+    let old = m e in
+    let mid = cond (is_ram_addr e) (set st.ram (e % 2048) (old % 256)) st.ram in
+    let one = single st.ram e a (store_byte st.regs ins.op) safe in
+    let pair = single mid e a (apply_rmw st.regs ins.op old).1 safe ∙ single st.ram e a old safe in
+    elim ins.mode as (λ md. Indexed (mode_tag md ins.op) st.regs m e →
+        get_or (finish_instr_state st pads m (record { mode = md; op = ins.op; }) d0 d1).ram a 0
+          ≡ get_or st.ram a 0) [
+    | MZpx ↦ λ ok.
+        let loc : e ≡ zpx_addr l st.regs.x = grind_qf only ok in
+        let form : (is_store ins.op ≡ true) ⊎ ((is_store ins.op ≡ false) × (is_rmw ins.op ≡ true)) =
+            grind_qf only ok in
+        elim form [
+          inl store ↦ grind_qf only (loc, store, one)
+        | inr both ↦ grind_qf only (loc, both, pair) ]
+    | MZpy ↦ λ ok.
+        let loc : e ≡ zpy_addr l st.regs.y = grind_qf only ok in
+        let form : (is_store ins.op ≡ true) ⊎ ((is_store ins.op ≡ false) × (is_rmw ins.op ≡ true)) =
+            grind_qf only ok in
+        elim form [
+          inl store ↦ grind_qf only (loc, store, one)
+        | inr both ↦ grind_qf only (loc, both, pair) ]
+    | MAbx ↦ λ ok.
+        let loc : e ≡ abx_addr l h st.regs.x = grind_qf only ok in
+        let form : (is_store ins.op ≡ true) ⊎ ((is_store ins.op ≡ false) × (is_rmw ins.op ≡ true)) =
+            grind_qf only ok in
+        elim form [
+          inl store ↦ grind_qf only (loc, store, one)
+        | inr both ↦ grind_qf only (loc, both, pair) ]
+    | MAby ↦ λ ok.
+        let loc : e ≡ aby_addr l h st.regs.y = grind_qf only ok in
+        let form : (is_store ins.op ≡ true) ⊎ ((is_store ins.op ≡ false) × (is_rmw ins.op ≡ true)) =
+            grind_qf only ok in
+        elim form [
+          inl store ↦ grind_qf only (loc, store, one)
+        | inr both ↦ grind_qf only (loc, both, pair) ]
+    | MIzx ↦ λ ok.
+        let loc : e ≡ izx_addr m l st.regs.x = grind_qf only ok in
+        let form : (is_store ins.op ≡ true) ⊎ ((is_store ins.op ≡ false) × (is_rmw ins.op ≡ true)) =
+            grind_qf only ok in
+        elim form [
+          inl store ↦ grind_qf only (loc, store, one)
+        | inr both ↦ grind_qf only (loc, both, pair) ]
+    | MIzy ↦ λ ok.
+        let loc : e ≡ izy_addr m l st.regs.y = grind_qf only ok in
+        let form : (is_store ins.op ≡ true) ⊎ ((is_store ins.op ≡ false) × (is_rmw ins.op ≡ true)) =
+            grind_qf only ok in
+        elim form [
+          inl store ↦ grind_qf only (loc, store, one)
+        | inr both ↦ grind_qf only (loc, both, pair) ]
+    | MImp ↦ λ ok. absurd (grind_qf only ok)
+    | MAcc ↦ λ ok. absurd (grind_qf only ok)
+    | MImm ↦ λ ok. absurd (grind_qf only ok)
+    | MZp ↦ λ ok. absurd (grind_qf only ok)
+    | MAbs ↦ λ ok. absurd (grind_qf only ok)
+    | MRel ↦ λ ok. absurd (grind_qf only ok)
+    | MJmpAbs ↦ λ ok. absurd (grind_qf only ok)
+    | MJmpInd ↦ λ ok. absurd (grind_qf only ok)
+    | MJsr ↦ λ ok. absurd (grind_qf only ok)
+    | MRts ↦ λ ok. absurd (grind_qf only ok)
+    | MRti ↦ λ ok. absurd (grind_qf only ok)
+    | MPush ↦ λ ok. absurd (grind_qf only ok)
+    | MPull ↦ λ ok. absurd (grind_qf only ok)
+    | MBrk ↦ λ ok. absurd (grind_qf only ok)
+    ] hit
+
+pub fixed : (b : Byte) (v : ℕ) → b.val ≡ v → b.mask ≡ 255 → v < 256 → byte_in_abs b v
+fixed b v eq mask small = (small, grind_qf only (eq, mask, (byte_in_abs_exact v small).1))
+
+pub pointer : (prg : List ℕ) (cur : AbsState) (st : LState) (pads : Pads) (m : Mem) (b : Byte) (p : ℕ) →
+    StateInAbs cur st → MemAgrees prg st pads m → p < 256 →
+    b.val ≡ get_or cur.ram_val (p % 2048) 0 → b.mask ≡ get_or cur.ram_mask (p % 2048) 0 →
+    byte_in_abs b (m p)
+pointer prg cur st pads m b p states agree small val mask =
+    let inside = states.1.3 (p % 2048) (omega) in
+    let ram = (agree p (omega only small)).1 (grind_qf only small) in
+    ((agree p (omega only small)).0, grind_qf only (ram, val, mask, inside.1))
+
+pub zp : (v a : ℕ) → (v % 256 ≡ a → ⊥) → Away (v % 256) a
+zp v a different _ same = different (omega only same)
+
+pub wide : (v a e : ℕ) → (v % 65536 < 8192 → v % 2048 ≡ a → ⊥) →
+    e ≡ v % 65536 → Away e a
+wide v a e different addr low same =
+    different (omega only (addr, low)) (omega only (same, addr))
