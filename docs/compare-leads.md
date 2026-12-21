@@ -15,11 +15,13 @@
 > - **3-D WorldRunner** matched all 60,000 captured startup instructions.
 > - **Super Mario Bros. `#1962` and `#3728` (warpless)** are analyzed in
 >   [compare-sweep.md §2](compare-sweep.md#2-super-mario-bros-endings-15-full-runs-and-19623728-world-3-1-lag-analysis),
->   separating what `ratnes`, NESdev, and TASVideos establish (neither run finishes at
->   `power-on.alignment` `0..3` on `cf0d25e`; `Apu::power_on` hardcodes GET/PUT parity and
->   `PowerOn` exposes no whole-dot `0..2` CPU-PPU phase, both random at power-on per
->   [DMA](https://www.nesdev.org/wiki/DMA) and
->   [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_clock_alignment);
+>   separating what `ratnes`, NESdev, and TASVideos establish (neither run finishes at the
+>   default clock phase; with the GET/PUT parity and the whole-dot CPU-PPU phase, both random at
+>   power-on per [DMA](https://www.nesdev.org/wiki/DMA) and
+>   [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_clock_alignment),
+>   now `power-on.get-first` and `power-on.dot-offset`, both runs end at `get-first 0`,
+>   `dot-offset 2`; the evidence that a console reaches such a phase is the TASVideos console
+>   verification, not Mesen;
 >   TASVideos `Verified` records a single completion on hardware and allows retries, reset-pin
 >   starts, and multicarts) from Mesen 2.1.1 probe leads (flipping only Mesen's initial GET/PUT
 >   parity matches `ratnes` across all `56,782` / `56,254` traced World 3-1 instructions, and one
