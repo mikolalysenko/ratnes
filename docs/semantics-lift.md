@@ -1105,6 +1105,13 @@ page. Reads in the range $2000 through $7FFF use the general bus.
 Page crossings for indexed reads and taken branches also use the
 general bus to include the extra access.
 
+PHA and PHP write the old stack slot and decrement the pointer in
+three cycles. PLA and PLP first read the old slot, then read the new
+slot and finish in four cycles. The pointer wraps inside the stack
+page. It must be exact for the compact update. Data can retain a
+partial mask. Both execution paths use the same register operations
+for the pushed status bits, pulled flags and PLA's N and Z.
+
 For RTS the stack pointer and both return bytes must be exact.
 The two increments wrap within the stack page. The sixth read
 uses the pulled address, then the next instruction starts one

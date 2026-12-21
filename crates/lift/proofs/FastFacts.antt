@@ -3,9 +3,10 @@
 from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.cpu.specs.Instructions use
-    Instr, MAbs, MAbx, MAby, MAcc, MImp, MImm, MJmpAbs, MRel, MRts, MZp, MZpx, MZpy, Mem, Regs, branch_target,
-    decode_official, hi8, is_rmw, is_store, mode_tag, op_tag, pull_s, stack_addr, u16_of
-from Rattle.cpu.specs.Ops use branch_cond
+    Instr, MAbs, MAbx, MAby, MAcc, MImp, MImm, MJmpAbs, MPull, MPush, MRel, MRts, MZp, MZpx, MZpy,
+    Mem, OPhp, Op, Regs, branch_target,
+    decode_official, hi8, is_rmw, is_store, mode_tag, op_tag, pull_s, push_s, stack_addr, u16_of
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, branch_cond, with_flag
 from Rattle.lift.crate.proofs.AbsProofs use
     abs_bit_known_sound, abs_bus_init_sound, abs_bus_finish_sound,
     abs_bus_read_pure_sound, abs_bus_write_sound, byte_in_abs_exact
@@ -14,7 +15,7 @@ from Rattle.lift.crate.proofs.OpsProofs use branch_cond_op_tag_eq, op_of_tag_id
 from Rattle.lift.specs.Cert use
     BusInAbs, CostStepInstr, NodeMatches, RegsInList, StateInAbs,
     abs_bit_known, abs_bus_init, abs_bus_read_pure, abs_bus_finish, abs_bus_write, byte_in_abs,
-    next_started, regs_in_abs, tick_cost
+    next_started, pull_regs_spec, regs_in_abs, tick_cost
 from Rattle.lift.specs.Fast use Address, Decoded, Group, One, Ready, Stays, StoreAddress, ZpIndex, advance, destination
 from Rattle.lift.specs.Interp use
     apply_imp_tag, apply_read_tag, bus_acc_finish, bus_acc_init, bus_acc_read,
@@ -471,6 +472,81 @@ read_stack acc bus p sp prev =
     let small : stack_addr sp < 512 = omega in
     abs_bus_read_pure_sound acc bus p (stack_addr sp) prev
         (grind_qf only small) (grind_qf only small) (grind_qf only small)
+
+abbrev Pushed : Node → Change → ℕ → Type 0
+Pushed u d op =
+    (s : LState) (o : Op) → StateInAbs u.st s → op_tag o ≡ op →
+    let v : ℕ = elim o [ | OPhp ↦ with_flag (with_flag s.regs.p FLAG_U true) FLAG_B true | _ ↦ s.regs.a ] in
+    (d.addr ≡ stack_addr s.regs.s) × byte_in_abs d.value v ×
+    regs_in_abs d.regs (record s.regs { s = push_s s.regs.s; pc = (s.regs.pc + 1) % 65536 })
+
+pub stack_push : (prg : List ℕ) (u : Node) (op : ℕ) (d : Change) →
+    Ready u → Result3Write u d → Pushed u d op → Decoded prg u 31 op d
+stack_push prg u op d pre out store b s c p m k lo hi hit _ agree tag ot _ =
+    let sp = s.regs.s in let a = stack_addr sp in
+    let small : a < 512 = omega in
+    let v : ℕ = elim k.op [ | OPhp ↦ with_flag (with_flag s.regs.p FLAG_U true) FLAG_B true | _ ↦ s.regs.a ] in
+    let r = record s.regs { s = push_s sp; pc = (s.regs.pc + 1) % 65536 } in
+    let write = bus_acc_write (fetch s p) a v p in
+    let acc = abs_bus_write (twice u) a d.value in
+    let detail = store s k.op hit.0 ot in
+    let ok = abs_bus_write_sound (twice u) (fetch s p) p a v d.value
+        (fetch_ok u s p pre hit.0) detail.1 in
+    let io : is_io_4000 d.regs.pc ≡ false = grind_qf only out.1 in
+    let post3 : (advance u d).st ≡ abs_bus_finish acc u.st d.regs =
+        grind_qf only (io, pre.3, small, detail.0, out.0, out.2, out.4) in
+    let done = abs_bus_finish_sound acc u.st d.regs write s r p (oracle lo hi)
+        hit.0 ok detail.2 in
+    let moved = subst (λ st. StateInAbs st (bus_acc_finish write s r p (oracle lo hi)))
+        (sym post3) done.0 in
+    elim k.mode as (λ md. mode_tag md k.op ≡ 31 →
+        NodeMatches (advance u d) (next_started b (EvInstr p))
+            (finish_instr_state s p m (record { mode = md; op = k.op }) lo hi)
+            (c + tick_cost b (EvInstr p))) [
+      | MPush ↦ λ _.
+          let bus = bus_acc_finish_eq_finish_instr s p m
+              (record { mode = MPush; op = k.op }) (oracle lo hi) in
+          (grind_qf only (moved, bus), out.3 b c p hit.1)
+      | _ ↦ λ hm. absurd (grind_qf only hm)
+    ] tag
+
+abbrev Pulled : List ℕ → Node → Change → ℕ → Type 0
+Pulled prg u d op =
+    (s : LState) (p : Pads) (m : Mem) (o : Op) → StateInAbs u.st s → MemAgrees prg s p m →
+    op_tag o ≡ op →
+    let a = pull_s s.regs.s in
+    let r = record s.regs { s = a; pc = (s.regs.pc + 1) % 65536 } in
+    regs_in_abs d.regs (pull_regs_spec r o (m (stack_addr a)))
+
+pub stack_pull : (prg : List ℕ) (u : Node) (op : ℕ) (d : Change) →
+    Ready u → Result4 u d → Pulled prg u d op → Decoded prg u 32 op d
+stack_pull prg u op d pre out load b s c p m k lo hi hit _ agree tag ot _ =
+    let sp = s.regs.s in let a = pull_s sp in
+    let b3 = bus_acc_read (fetch s p) (stack_addr sp) p in
+    let b4 = bus_acc_read b3 (stack_addr a) p in
+    let ab3 = abs_bus_read_pure (twice u) in
+    let ab4 = abs_bus_read_pure ab3 in
+    let step3 = read_stack (twice u) (fetch s p) p sp (fetch_ok u s p pre hit.0) in
+    let step4 = read_stack ab3 b3 p a step3 in
+    let io : is_io_4000 d.regs.pc ≡ false = grind_qf only out.1 in
+    let post4 : (advance u d).st ≡ abs_bus_finish ab4 u.st d.regs =
+        grind_qf only (io, pre.3, out.0, out.2, out.4) in
+    let before = record s.regs { s = a; pc = (s.regs.pc + 1) % 65536 } in
+    let r = pull_regs_spec before k.op (m (stack_addr a)) in
+    let done = abs_bus_finish_sound ab4 u.st d.regs b4 s r p (oracle lo hi)
+        hit.0 step4 (load s p m k.op hit.0 agree ot) in
+    let moved = subst (λ st. StateInAbs st (bus_acc_finish b4 s r p (oracle lo hi)))
+        (sym post4) done.0 in
+    elim k.mode as (λ md. mode_tag md k.op ≡ 32 →
+        NodeMatches (advance u d) (next_started b (EvInstr p))
+            (finish_instr_state s p m (record { mode = md; op = k.op }) lo hi)
+            (c + tick_cost b (EvInstr p))) [
+      | MPull ↦ λ _.
+          let bus = bus_acc_finish_eq_finish_instr s p m
+              (record { mode = MPull; op = k.op }) (oracle lo hi) in
+          (grind_qf only (moved, bus), out.3 b c p hit.1)
+      | _ ↦ λ hm. absurd (grind_qf only hm)
+    ] tag
 
 abbrev pub Returned : List ℕ → Node → Change → ℕ → Type 0
 Returned prg u d ret =

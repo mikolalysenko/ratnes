@@ -523,6 +523,46 @@ class StraightTests(unittest.TestCase):
         self.check_step(True, code, post, elapsed=12)
         self.check_step(False, code, {**post, "x": (0, 255)}, elapsed=12)
 
+    def test_stack_push_pull(self):
+        # The next NOP makes both the stack effect and the exact cycle count observable.
+        for sp in (0, 0xFD, 0xFF):
+            for op, value in ((0x48, 0x81), (0x08, 0x34)):
+                with self.subTest(op=op, sp=sp):
+                    code = bytes((op, 0xEA))
+                    src = dict(a=(0x81, 255), s=(sp, 255))
+                    ram = [(1, 0, 255), (0x100 + sp, value, 255)]
+                    post = dict(a=(0x81, 255), p=(0x24, 255), s=((sp - 1) & 255, 255), ram=ram)
+                    self.check_step(True, code, post, source=src, elapsed=5)
+                    self.check_step(False, code, post, source=src, elapsed=4)
+                    bad = [ram[0], (0x100 + sp, value ^ 16, 255)]
+                    self.check_step(False, code, {**post, "ram": bad}, source=src, elapsed=5)
+            for op, value, a, p in ((0x68, 0, 0, 0x26), (0x68, 0x80, 0x80, 0xA4),
+                                    (0x28, 0xDD, 0x51, 0xED)):
+                with self.subTest(op=op, sp=sp, value=value):
+                    code = bytes((op, 0xEA))
+                    after = (sp + 1) & 255
+                    ram = [(1, 0, 255), (0x100 + after, value, 255)]
+                    src = dict(a=(0x51, 255), s=(sp, 255), ram=ram)
+                    post = dict(a=(a, 255), p=(p, 255), s=(after, 255), ram=ram)
+                    self.check_step(True, code, post, source=src, elapsed=6)
+                    self.check_step(False, code, post, source=src, elapsed=5)
+                    self.check_step(False, code, {**post, "p": (p ^ 2, 255)}, source=src, elapsed=6)
+
+    def test_stack_masks(self):
+        # PLA retains known bits and a known sign, without deciding the unknown low bits.
+        ram = [(1, 0, 255), (0x100, 0xA0, 0xF0)]
+        src = dict(s=(255, 255), ram=ram)
+        post = dict(s=(0, 255), ram=ram, a=(0xA0, 0xF0), p=(0xA4, 255))
+        self.check_step(True, b"\x68\xea", post, source=src, elapsed=6)
+        self.check_step(False, b"\x68\xea", {**post, "a": (0xA0, 255)}, source=src, elapsed=6)
+        # A whole push and pull restore the stack pointer, even across the wrap.
+        src = dict(s=(0, 255), a=(0xA0, 0xF0))
+        code = bytes.fromhex("48 a9 00 68 ea")
+        self.check_step(True, code, post, source=src, elapsed=11)
+        self.check_step(False, code, {**post, "s": (255, 255)}, source=src, elapsed=11)
+        for op, elapsed in ((0x48, 5), (0x08, 5), (0x68, 6), (0x28, 6)):
+            self.check_step(False, bytes((op, 0xEA)), {}, source={"s": (0, 254)}, elapsed=elapsed)
+
     def test_subroutine_returns(self):
         # RTS skips LDA #$77, then executes LDA #$2a and NOP.
         # Pulling from S=$fe crosses the stack-page wrap between bytes.
