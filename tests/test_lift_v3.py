@@ -585,6 +585,34 @@ class LiftV3Tests(unittest.TestCase):
                         self.assertRejected(result)
                         self.assertIn("condition 2", result.stderr)
 
+    def test_commuted_adc_carry_across_the_low_byte(self):
+        # Track a whole interval of 16-bit positions over a repeated
+        # update. A is the addend, the low byte is the memory operand.
+        reset, pc = std_reset()
+        def trial(addend, carry=0x18, low="65 00", second="69 00"):
+            body = bytes.fromhex(
+                f"{addend} 98 {carry:02x} {low} 85 00 85 20 a5 01 {second} 85 01 "
+                "a5 01 c9 03 90 0c d0 06 a5 00 c9 e8 90 04 a9 01 85 03 40"
+            )
+            return run_v3(make_rom(reset, body), cert)
+
+        # The goal can be raised one instruction before the next tick.
+        # A price floor((999-x)/2) is zero at x >= 998.
+        rows = [
+            power_on_member(500, [0, 1, 3], [1]),
+            nmi_member(0, pc, [(3, 0, 0xFF)], [1, 2]),
+            all_states_member(),
+        ]
+        pot = pot_v3(div0=2, slot0=slot_bin(POT_UP, 1, 0, 1, 0, 999), lim0=999)
+        cert = pack_cert_v3(500, [(3, 1, 0xFF)], rows, [pot_v3(), pot, pot_v3()])
+        self.assertAccepted(trial("a0 02"), 500)                       # zero page
+        self.assertAccepted(trial("a0 02", low="6d 00 08"), 500)     # RAM mirror
+        self.assertRejected(trial("a0 03"))                           # +3 exceeds the slope
+        self.assertRejected(trial("a0 02", carry=0x38))               # SEC
+        self.assertRejected(trial("a0 02", low="6d 00 01"))         # different byte
+        self.assertRejected(trial("a0 02", second="69 01"))         # +258
+        self.assertRejected(trial("a4 20"))                           # unrestricted addend
+
     def test_rational_slope_constant_size_and_mutations(self):
         sizes = []
         for P in (400, 4000, 20003):
