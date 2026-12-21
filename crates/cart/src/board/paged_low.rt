@@ -1,0 +1,158 @@
+//! The boards in `paged.rt` whose registers sit at $6000-$7FFF, where other boards have
+//! only PRG RAM: Taito's X1-005 (80, 207) and X1-017 (82, 552), NTDEC's TC-112 (193) and
+//! the G0151-1 board (246).
+//!
+//! - https://www.nesdev.org/wiki/Taito_X1-005, https://www.nesdev.org/wiki/INES_Mapper_207
+//! - https://www.nesdev.org/wiki/Taito_X1-017, and for its interrupt counter
+//!   https://forums.nesdev.org/viewtopic.php?p=246602#p246602
+//! - https://www.nesdev.org/wiki/INES_Mapper_193, https://www.nesdev.org/wiki/INES_Mapper_246
+#![dialect(Rust)]
+
+use super::paged::{Paged, PagedKind};
+
+impl Paged {
+    /// X1-005: 0 to 5 CHR, 8 to 10 PRG; `mode` is the nametable bit, `sel` the RAM's key.
+    /// The chip ignores A7.
+    pub fn write_x1_005(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_x1_005 self.old addr «data» }
+    {
+        if (addr & 0xFF70) == 0x7E70 {
+            match addr & 0x000F {
+                0 | 1 | 2 | 3 | 4 | 5 => self.regs[(addr & 0x0007) as usize] = data,
+                6 => self.mode = data,
+                8 | 9 => self.sel = data,
+                10 | 11 => self.regs[8] = data,
+                12 | 13 => self.regs[9] = data,
+                14 | 15 => self.regs[10] = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// X1-017: 0 to 5 CHR, 8 to 10 PRG, 11 to 13 the keys of the three pieces of RAM;
+    /// `mode` holds the nametable bit and the CHR inversion.
+    pub fn write_x1_017(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_x1_017 self.old addr «data» }
+    {
+        if (addr & 0xFFF0) == 0x7EF0 {
+            match addr & 0x000F {
+                0 | 1 | 2 | 3 | 4 | 5 => self.regs[(addr & 0x0007) as usize] = data,
+                6 => self.mode = data,
+                7 => self.regs[11] = data,
+                8 => self.regs[12] = data,
+                9 => self.regs[13] = data,
+                10 => self.regs[8] = data,
+                11 => self.regs[9] = data,
+                12 => self.regs[10] = data,
+                13 => self.irq_latch = data as u16,
+                14 => self.irq_ctl = data,
+                _ => {
+                    self.irq_pending = false;
+                    let latch = self.irq_latch & 0x00FF;
+                    self.irq_count = if latch == 0 { 1 } else { (latch + 1) * 16 };
+                }
+            }
+        }
+    }
+
+    /// X1-017, one CPU cycle: the counter is held at its reload value while counting is off.
+    /// `irq_ctl` is bit 0 counting, bit 1 the line's enable, bit 2 something that stops it.
+    /// UNPINNED: the counter stays at 0; the thread could not tell whether it wraps.
+    pub fn clock_x1_017(&mut self)
+        ensures sem { self.new ≡ specs.paged_clock_x1_017 self.old }
+    {
+        if (self.irq_ctl & 0x01) == 0 {
+            let latch = self.irq_latch & 0x00FF;
+            self.irq_count = if latch == 0 { 17 } else { (latch + 2) * 16 };
+        } else if (self.irq_ctl & 0x04) == 0 && self.irq_count > 0 {
+            self.irq_count = self.irq_count - 1;
+            if self.irq_count == 0 {
+                self.irq_pending = true;
+            }
+        }
+    }
+
+    /// TC-112: 0 to 2 CHR, 3 PRG; `mode` is the nametable bit once it has been written.
+    pub fn write_193(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_193 self.old addr «data» }
+    {
+        if addr >= 0x6000 && addr < 0x8000 {
+            match addr & 0x0007 {
+                0 | 1 | 2 | 3 => self.regs[(addr & 0x0003) as usize] = data,
+                4 => self.mode = data & 0x01,
+                _ => {}
+            }
+        }
+    }
+
+    /// G0151-1: 0 to 3 PRG, 4 to 7 CHR.
+    pub fn write_246(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_246 self.old addr «data» }
+    {
+        if (addr & 0xFFF8) == 0x6000 {
+            self.regs[(addr & 0x0007) as usize] = data;
+        }
+    }
+
+    /// G0151-1 forces PRG A17 high for reads of the last addresses of each 16-byte half
+    /// page of $FFE0-$FFFF, so the vectors are found whatever bank is there.
+    pub fn prg_page_at(&self, len: usize, addr: u16) -> usize
+        ensures sem { result ≡ specs.paged_prg_page_at self.now len addr }
+    {
+        let page = self.prg_page(len, ((addr as usize) >> 13) & 0x03);
+        match self.kind {
+            PagedKind::M246 => if (addr & 0xFFE4) == 0xFFE4 { page | 0x10 } else { page },
+            _ => page,
+        }
+    }
+
+    /// Whether PRG RAM answers at `addr`, for the boards whose RAM fills part of
+    /// $6000-$7FFF or is unlocked by a key.
+    pub fn ram_window(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.paged_ram_window self.now addr }
+    {
+        match self.kind {
+            PagedKind::M80 | PagedKind::M207 => addr >= 0x7F00 && self.sel == 0xA3,
+            PagedKind::M82 | PagedKind::M552 => match (addr >> 11) & 0x03 {
+                0 => self.regs[11] == 0xCA,
+                1 => self.regs[12] == 0x69,
+                2 => addr < 0x7400 && self.regs[13] == 0x84,
+                _ => false,
+            },
+            PagedKind::M246 => (addr & 0xF800) == 0x6800,
+            _ => true,
+        }
+    }
+
+    /// Where in $6000-$7FFF's RAM `addr` falls: the X1-005 has 128 bytes, seen twice, and
+    /// the G0151-1 2 KiB.
+    pub fn ram_addr(&self, addr: u16) -> u16
+        requires in_range { 24576 ≤ addr }
+        ensures in_range { 24576 ≤ result }
+        ensures sem { result ≡ specs.paged_ram_addr self.now addr }
+    {
+        match self.kind {
+            PagedKind::M80 | PagedKind::M207 => 0x6000 + (addr & 0x007F),
+            PagedKind::M246 => 0x6000 + (addr & 0x07FF),
+            _ => addr,
+        }
+    }
+
+    /// The 1 KiB CHR page of Taito's X1 chips: two windows of 2 KiB and four of 1 KiB,
+    /// which the X1-017 can swap.
+    pub fn chr_x1(&self, slot: usize) -> usize
+        requires inside { slot < 8 }
+        ensures sem { result ≡ specs.paged_chr_x1 self.now slot }
+    {
+        let swapped = match self.kind {
+            PagedKind::M82 | PagedKind::M552 => (self.mode & 0x02) != 0,
+            _ => false,
+        };
+        let at = if swapped { if slot < 4 { slot + 4 } else { slot - 4 } } else { slot };
+        if at < 4 {
+            ((self.byte(at >> 1) as usize) & 0xFE) | (at & 0x01)
+        } else {
+            self.byte(at - 2) as usize
+        }
+    }
+}
