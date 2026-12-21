@@ -983,3 +983,63 @@ class PageOffsetTests(unittest.TestCase):
             subprocess.run(cmd, capture_output=True, check=True, timeout=10)
             self.assertEqual((meta.read_bytes(), blocks.read_bytes()), pack(raw, page_offsets=True))
             self.assertEqual(src.read_bytes(), raw)
+
+
+class VisitTests(unittest.TestCase):
+    def logged(self, pads, *args, reject=False):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from harness import ines
+        from test_witness import program
+
+        with tempfile.TemporaryDirectory() as directory:
+            rom, movie = (Path(directory) / s for s in ("keys.nes", "pads.raw"))
+            rom.write_bytes(ines(program()))
+            movie.write_bytes(bytes(pads))
+            cmd = [lift.LIFTCHECK, "witness", rom, movie, "16", "1", "17", "1", *args]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, int(reject), proc.stderr + proc.stdout)
+        if reject:
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("rejected:", proc.stderr)
+        else:
+            self.assertEqual(proc.stderr, "")
+            self.assertTrue(proc.stdout.startswith("witness "))
+            return proc.stdout.strip()
+
+    def test_visits_preserve_revisits_and_final(self):
+        # READ in test_witness keeps the A bits of the two pads in $10,$11.
+        # A,B,A is a real return. A,A in the filtered stream contracts.
+        raw = [0, 0, 0, 8, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0]
+        for base in ((), ("--also", "17", "1", "0", "238", "255", "1")):
+            receipt = self.logged(raw, *base)
+            self.assertIn("frames=6 last=5 start=1 billed=5", receipt)
+            for guard, pair, result in (
+                ("0010&00=00", "10 11", "0000,0100,0000,0001,0101"),
+                ("0010&00=00", "11 10", "0000,0001,0000,0100,0101"),
+                ("0010&01=00", "10 11", "0000,0001"),
+                ("0010&01=01,0011&FF=01", "10 11", "0101"),
+                ("0010&01=01,0011&FF=01,0000&FF=01", "10 11", "none"),
+            ):
+                high, low = pair.split()
+                log = self.logged(raw, *base, "--visits", guard, high, low)
+                self.assertEqual(log, receipt + f" filter={guard} high=00{high} low=00{low} visits={result}")
+
+    def test_visits_zero_charge_and_unused_suffix(self):
+        args = ("--visits", "0011&FF=01", "10", "11")
+        got = self.logged([1, 1, 0, 8], *args)
+        self.assertEqual(got, self.logged([1, 1], *args))
+        self.assertIn("frames=1 last=0 start=none billed=0", got)
+        self.assertTrue(got.endswith("visits=0101"))
+        self.logged([0, 0], *args, reject=True)
+        self.logged([1, 1, 0], *args, reject=True)
+
+    def test_bad_visit_requests(self):
+        good = "0010&FF=00"
+        for bad in ("", "x", "0800&FF=00", "0010&01=02", ",".join([good] * 4)):
+            self.logged([1, 1], "--visits", bad, "10", "11", reject=True)
+        for high, low in (("800", "0"), ("0", "800"), ("", "0"), ("z", "10")):
+            self.logged([1, 1], "--visits", good, high, low, reject=True)
+        self.logged([1, 1], "--visits", good, "10", "11", "--cycles", reject=True)
