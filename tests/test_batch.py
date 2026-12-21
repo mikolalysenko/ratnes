@@ -563,6 +563,28 @@ class StraightTests(unittest.TestCase):
         for op, elapsed in ((0x48, 5), (0x08, 5), (0x68, 6), (0x28, 6)):
             self.check_step(False, bytes((op, 0xEA)), {}, source={"s": (0, 254)}, elapsed=elapsed)
 
+    def test_subroutine_calls(self):
+        # At $8040, JSR $8045 pushes $8042, high byte first.
+        code = bytes.fromhex("20 45 80 a9 55 a9 2a ea")
+        for sp in (0, 1, 0xFD, 0xFF):
+            with self.subTest(sp=sp):
+                hi = 0x100 + sp
+                lo = 0x100 + ((sp - 1) & 255)
+                ram = sorted([(1, 0, 255), (hi, 0x80, 255), (lo, 0x42, 255)])
+                src = dict(s=(sp, 255))
+                post = dict(s=((sp - 2) & 255, 255), a=(0x2A, 255), ram=ram)
+                self.check_step(True, code, post, source=src, elapsed=10)
+                self.check_step(False, code, post, source=src, elapsed=9)
+                for addr in (hi, lo):
+                    bad = [(i, val ^ (i == addr), mask) for i, val, mask in ram]
+                    self.check_step(False, code, {**post, "ram": bad}, source=src, elapsed=10)
+                # JSR, LDA #$55, RTS, JMP $8049 and NOP. Both writes must feed RTS.
+                round_trip = bytes.fromhex("20 46 80 4c 49 80 a9 55 60 ea")
+                back = dict(s=(sp, 255), a=(0x55, 255), ram=ram)
+                self.check_step(True, round_trip, back, source=src, elapsed=19)
+                self.check_step(False, round_trip, back, source=src, elapsed=18)
+        self.check_step(False, code, {}, source=dict(s=(0, 254)), elapsed=10)
+
     def test_subroutine_returns(self):
         # RTS skips LDA #$77, then executes LDA #$2a and NOP.
         # Pulling from S=$fe crosses the stack-page wrap between bytes.
