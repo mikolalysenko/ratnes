@@ -201,6 +201,33 @@ class Mmc1BoardTests(unittest.TestCase):
             "C2", f"{byte_at(19, 0):02X}", f"{byte_at(31, 0):02X}",
         ])
 
+    # The banks at $8000 and $C000 for each value 00-1F of $E000, read on an MMC1A devcart with
+    # 256 KiB of PRG ROM, for $8000 = 08 and 0C: https://forums.nesdev.org/viewtopic.php?t=23619
+    MMC1A_BANKS = {
+        0x08: "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F "
+              "00 01 02 03 04 05 06 07 88 89 8A 8B 8C 8D 8E 8F",
+        0x0C: "0F 1F 2F 3F 4F 5F 6F 7F 8F 9F AF BF CF DF EF FF "
+              "07 17 27 37 47 57 67 77 8F 9F AF BF CF DF EF FF",
+    }
+
+    def test_mmc1a_banks_as_measured(self):
+        image = nes2(tagged_banks(16, 16384), mapper=155, prg_ram_shift=7)
+        for control, banks in self.MMC1A_BANKS.items():
+            cmds = mmc1_write_cmds(0x8000, control)
+            want = []
+            for value, pair in enumerate(banks.split()):
+                cmds += mmc1_write_cmds(0xE000, value) + ["r 8000", "r C000"]
+                want += [f"{byte_at(int(nibble, 16), 0):02X}" for nibble in pair]
+            self.assertEqual(self.check_cmds(image, cmds), want, f"$8000 = {control:02X}")
+
+    def test_mmc1a_prg_ram_is_always_enabled(self):
+        # https://www.nesdev.org/wiki/MMC1#ASIC_Revisions
+        cmds = ["w 6000 5A", "clk 2"] + mmc1_write_cmds(0xE000, 0x10)
+        cmds += ["r 6000", "w 6000 A5", "clk 2"] + mmc1_write_cmds(0xE000, 0x00) + ["r 6000"]
+        for mapper, want in ((155, ["5A", "A5"]), (1, ["--", "5A"])):
+            image = nes2(tagged_banks(8, 16384), chr_data=bytes(8192), mapper=mapper, prg_ram_shift=7)
+            self.assertEqual(self.check_cmds(image, cmds, f"m{mapper}.nes"), want, mapper)
+
     def test_snrom_chr_a16_wram_disable(self):
         # SNROM (128 KiB PRG ROM, 8 KiB CHR RAM, 8 KiB PRG RAM): MMC1 CHR A16
         # (bit 4 of the active CHR bank register selected by PPU A12 in 4 KiB

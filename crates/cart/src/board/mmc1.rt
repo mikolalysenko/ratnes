@@ -1,4 +1,4 @@
-//! MMC1 / SxROM (iNES mapper 1): serial 5-bit shift register controlling
+//! MMC1 / SxROM (iNES mapper 1; 155 for boards with an MMC1A): serial 5-bit shift register controlling
 //! mirroring, PRG banking (32 KiB or 16 KiB fixed/switchable), CHR banking
 //! (8 KiB or two 4 KiB banks), and PRG RAM enable.
 //!
@@ -104,17 +104,27 @@ impl Mmc1 {
     /// On MMC1B/C, bit 4 of the PRG bank register disables PRG RAM.
     /// On SNROM, MMC1's CHR A16 output (bit 4 of the active CHR bank register)
     /// is also wired to WRAM `/CE` disable (`1` = disabled, open bus).
-    /// UNPINNED: MMC1A ignores `prg_bank` bit 4 and keeps PRG RAM enabled.
+    /// The MMC1A (mapper 155) has no disable bit: its PRG RAM is always enabled.
     /// https://www.nesdev.org/wiki/MMC1#SNROM
+    /// https://www.nesdev.org/wiki/MMC1#ASIC_Revisions
     /// https://www.nesdev.org/wiki/SxROM
-    fn prg_ram_enabled_for(&self, snrom: bool) -> bool
-        ensures sem { result ≡ specs.mmc1_prg_ram_enabled_for self.now snrom }
+    fn prg_ram_enabled_for(&self, snrom: bool, mmc1a: bool) -> bool
+        ensures sem { result ≡ specs.mmc1_prg_ram_enabled_for self.now snrom mmc1a }
     {
-        (self.prg_bank & 0x10) == 0 && !(snrom && (self.active_chr_bank() & 0x10) != 0)
+        (mmc1a || (self.prg_bank & 0x10) == 0) && !(snrom && (self.active_chr_bank() & 0x10) != 0)
+    }
+
+    /// On the MMC1A, bit 4 of the PRG bank register lets bit 3 drive PRG A17 across all of
+    /// $8000-$FFFF, so the fixed bank is the first or last of the 128 KiB half it selects.
+    /// https://www.nesdev.org/wiki/MMC1#PRG_bank_(internal,_$E000-$FFFF)
+    /// https://forums.nesdev.org/viewtopic.php?t=23619
+    fn a17_direct(&self, mmc1a: bool) -> bool
+        ensures sem { result ≡ specs.mmc1_a17_direct self.now mmc1a }
+    {
+        mmc1a && (self.prg_bank & 0x10) != 0
     }
 
     /// On MMC1B/C, bit 4 of the PRG bank register disables PRG RAM.
-    /// UNPINNED: MMC1A ignores bit 4 and keeps PRG RAM always enabled.
     fn prg_ram_enabled(&self) -> bool
         ensures sem { result ≡ specs.mmc1_prg_ram_enabled self.now }
     {
@@ -179,10 +189,10 @@ impl Mmc1 {
     ) -> Option<u8>
         ensures sem { result ≡ specs.mmc1_cpu_read_with_chr self.now prg.now prg_ram.now large_chr addr }
     {
-        self.cpu_read_for(prg, prg_ram, large_chr, false, addr)
+        self.cpu_read_for(prg, prg_ram, large_chr, false, false, addr)
     }
 
-    /// Reads CPU space `$4020-$FFFF` with explicit `large_chr` and `snrom` flags.
+    /// Reads CPU space `$4020-$FFFF` with explicit `large_chr`, `snrom` and `mmc1a` flags.
     /// On SNROM, CHR A16 (bit 4 of the active CHR bank register) disables PRG RAM.
     /// https://www.nesdev.org/wiki/MMC1#SNROM
     /// https://www.nesdev.org/wiki/SxROM
@@ -192,9 +202,10 @@ impl Mmc1 {
         prg_ram: &[u8],
         large_chr: bool,
         snrom: bool,
+        mmc1a: bool,
         addr: u16,
     ) -> Option<u8>
-        ensures sem { result ≡ specs.mmc1_cpu_read_for self.now prg.now prg_ram.now large_chr snrom addr }
+        ensures sem { result ≡ specs.mmc1_cpu_read_for self.now prg.now prg_ram.now large_chr snrom mmc1a addr }
     {
         if addr >= 0x8000 {
             if prg.is_empty() {
@@ -211,11 +222,19 @@ impl Mmc1 {
             let at = if prg_mode <= 1 {
                 bank_offset(prg.len(), PRG_32K, (outer | bank_reg) >> 1, addr)
             } else if prg_mode == 2 {
-                let bank = if addr < 0xC000 { outer } else { outer | bank_reg };
+                let bank = if addr >= 0xC000 {
+                    outer | bank_reg
+                } else if self.a17_direct(mmc1a) {
+                    outer | (bank_reg & 0x08)
+                } else {
+                    outer
+                };
                 bank_offset(prg.len(), PRG_16K, bank, addr)
             } else {
                 let bank = if addr < 0xC000 {
                     outer | bank_reg
+                } else if self.a17_direct(mmc1a) {
+                    outer | (bank_reg & 0x08) | 0x07
                 } else if large_prg {
                     outer | 0x0F
                 } else {
@@ -224,7 +243,7 @@ impl Mmc1 {
                 bank_offset(prg.len(), PRG_16K, bank, addr)
             };
             Some(prg[at])
-        } else if addr >= 0x6000 && self.prg_ram_enabled_for(snrom) {
+        } else if addr >= 0x6000 && self.prg_ram_enabled_for(snrom, mmc1a) {
             if prg_ram.is_empty() {
                 None
             } else {
@@ -239,7 +258,7 @@ impl Mmc1 {
         ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
         ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram self.old prg_ram.old addr «data» }
     {
-        self.cpu_write_for(prg_ram, false, false, addr, data);
+        self.cpu_write_for(prg_ram, false, false, false, addr, data);
     }
 
     /// Writes CPU space `$4020-$FFFF`, using `large_chr` (`chr_len > 8 KiB`) to
@@ -254,10 +273,10 @@ impl Mmc1 {
         ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
         ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram_with_chr self.old prg_ram.old large_chr addr «data» }
     {
-        self.cpu_write_for(prg_ram, large_chr, false, addr, data);
+        self.cpu_write_for(prg_ram, large_chr, false, false, addr, data);
     }
 
-    /// Writes CPU space `$4020-$FFFF` with explicit `large_chr` and `snrom` flags.
+    /// Writes CPU space `$4020-$FFFF` with explicit `large_chr`, `snrom` and `mmc1a` flags.
     /// On SNROM, CHR A16 (bit 4 of the active CHR bank register) disables PRG RAM.
     /// https://www.nesdev.org/wiki/MMC1#SNROM
     /// https://www.nesdev.org/wiki/SxROM
@@ -266,11 +285,12 @@ impl Mmc1 {
         prg_ram: &mut [u8],
         large_chr: bool,
         snrom: bool,
+        mmc1a: bool,
         addr: u16,
         data: u8,
     )
         ensures sem_board { self.new ≡ specs.mmc1_cpu_write_board self.old addr «data» }
-        ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram_for self.old prg_ram.old large_chr snrom addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.mmc1_cpu_write_ram_for self.old prg_ram.old large_chr snrom mmc1a addr «data» }
     {
         // MMC1 is believed to ignore all consecutive write cycles after the
         // first even if that first write does not target the serial port, while
@@ -306,7 +326,7 @@ impl Mmc1 {
                 self.shift = next;
                 self.count += 1;
             }
-        } else if addr >= 0x6000 && self.prg_ram_enabled_for(snrom) && !prg_ram.is_empty() {
+        } else if addr >= 0x6000 && self.prg_ram_enabled_for(snrom, mmc1a) && !prg_ram.is_empty() {
             let at = self.prg_ram_offset(prg_ram.len(), large_chr, addr);
             prg_ram[at] = data;
         }
