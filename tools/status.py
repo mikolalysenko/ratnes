@@ -185,7 +185,7 @@ TASVIDEOS_ROWS = [
     ('cpu', 'nes_instr_test/rom_singles/10-stack', (('blargg.txt', 'nes_instr_test/rom_singles/10-stack.nes'),), None),
     ('cpu', 'nes_instr_test/rom_singles/11-special', (('blargg.txt', 'nes_instr_test/rom_singles/11-special.nes'),), None),
     # Mapper-specific tests
-    ('mapper', 'exram/mmc5exram', (('blargg.txt', 'exram/mmc5exram.nes'),), None),
+    ('mapper', 'exram/mmc5exram', (('pictures.txt', 'exram/mmc5exram.nes'),), None),
     ('mapper', 'mmc3_irq_tests/1.Clocking', (('onscreen.txt', 'mmc3_irq_tests/1.Clocking.nes'),), None),
     ('mapper', 'mmc3_irq_tests/2.Details', (('onscreen.txt', 'mmc3_irq_tests/2.Details.nes'),), None),
     ('mapper', 'mmc3_irq_tests/3.A12_clocking', (('onscreen.txt', 'mmc3_irq_tests/3.A12_clocking.nes'),), None),

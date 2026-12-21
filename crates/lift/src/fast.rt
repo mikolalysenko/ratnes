@@ -1,4 +1,4 @@
-//! Small updates for instructions with at most one RAM write.
+//! Small updates for instructions with at most two RAM writes.
 //! A miss delegates the entire step to abs_step_all_with.
 #![dialect(Rust)]
 
@@ -14,6 +14,9 @@ pub(crate) struct Change {
     pub store: bool,
     pub addr: u16,
     pub value: AbsByte,
+    pub pair: bool,
+    pub addr2: u16,
+    pub value2: AbsByte,
 }
 
 pub(crate) fn apply(cur: &mut ExecNode, d: Change)
@@ -29,6 +32,9 @@ pub(crate) fn apply(cur: &mut ExecNode, d: Change)
     cur.cost = d.cost;
     if d.store {
         cur.st.set_ram(d.addr, d.value);
+        if d.pair {
+            cur.st.set_ram(d.addr2, d.value2);
+        }
     }
 }
 
@@ -63,6 +69,9 @@ fn short(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(2),
         store: false,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
         addr: 0,
         value: AbsByte::unknown(),
     })
@@ -91,6 +100,9 @@ fn jump(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(3),
         store: false,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
         addr: 0,
         value: AbsByte::unknown(),
     })
@@ -118,6 +130,9 @@ fn branch(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
             cost: cur.cost.after_instr(),
             until: cur.st.min_until_tick.saturating_sub(2),
             store: false,
+            pair: false,
+            addr2: 0,
+            value2: AbsByte::unknown(),
             addr: 0,
             value: AbsByte::unknown(),
         })
@@ -136,6 +151,9 @@ fn branch(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
             cost: cur.cost.after_instr(),
             until: cur.st.min_until_tick.saturating_sub(3),
             store: false,
+            pair: false,
+            addr2: 0,
+            value2: AbsByte::unknown(),
             addr: 0,
             value: AbsByte::unknown(),
         })
@@ -168,6 +186,9 @@ fn zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(3),
         store: false,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
         addr: 0,
         value: AbsByte::unknown(),
     })
@@ -220,9 +241,115 @@ fn zp_indexed(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(4),
         store: false,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
         addr: 0,
         value: AbsByte::unknown(),
     })
+}
+
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// https://www.nesdev.org/6502_cpu.txt (zero page, read-modify-write)
+// Write the old value, then the result. This path only touches RAM.
+// With a device either write could matter even if the values agree.
+fn modify_ram(cur: &ExecNode, op: u8, width: u16, addr: u16, cycles: u32) -> Option<Change>
+    requires ready { specs.fast.Ready cur.now }
+    requires ram { addr < 8192 }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Modified cur.now op width addr cycles d
+    }
+{
+    let mut r = cur.st.regs;
+    let value = cur.st.ram_at(addr);
+    r.pc = r.pc.wrapping_add(width);
+    let update = abs_ops::rmw_one(r, op, value);
+    let regs = update.0;
+    if !regs.pc_known {
+        return None;
+    }
+    if regs.pc < 0x8000 {
+        return None;
+    }
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(cycles),
+        store: true,
+        pair: true,
+        addr,
+        value,
+        addr2: addr,
+        value2: update.1,
+    })
+}
+
+fn modify_zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Group prg.now cur.now 4 op d
+    }
+{
+    let pc1 = cur.st.regs.pc.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    modify_ram(cur, op, 2, b1 as u16, 5)
+}
+
+fn operand_word(prg: &[u8], cur: &ExecNode) -> Option<u16>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem { (a : ℕ) → result ≡ some a → specs.fast.OperandWord prg.now cur.now a }
+{
+    let pc1 = cur.st.regs.pc.wrapping_add(1);
+    let pc2 = cur.st.regs.pc.wrapping_add(2);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let Some(b2) = abs_step::read_exact_code(prg, &cur.st, pc2) else { return None };
+    Some(abs_step::u16_of(b1, b2))
+}
+
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// https://www.nesdev.org/6502_cpu.txt (zero page indexed, absolute,
+// absolute indexed RMW). Zero page wraps before both writes.
+fn modify_zpx(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now 7 op d
+    }
+{
+    let pc1 = cur.st.regs.pc.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let Some(a) = add_zp(b1, cur.st.regs.x) else { return None };
+    modify_ram(cur, op, 2, a as u16, 6)
+}
+
+fn modify_abs(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now 12 op d
+    }
+{
+    let Some(base) = operand_word(prg, cur) else { return None };
+    if base >= 0x2000 {
+        return None;
+    }
+    modify_ram(cur, op, 3, base, 6)
+}
+
+// Like a store, this mode reads through the original high byte first.
+// add_store checks both addresses and requires a known X.
+fn modify_abx(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now 15 op d
+    }
+{
+    let Some(base) = operand_word(prg, cur) else { return None };
+    let Some(addr) = add_store(base, cur.st.regs.x) else { return None };
+    modify_ram(cur, op, 3, addr, 7)
 }
 
 // A zero-page store changes one byte and cannot touch a device.
@@ -243,6 +370,9 @@ fn put_zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(3),
         store: true,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
         addr: b1 as u16,
         value,
     })
@@ -286,6 +416,9 @@ fn put_abs(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(4),
         store: true,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
         addr,
         value,
     })
@@ -347,6 +480,9 @@ fn put_indexed(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(5),
         store: true,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
         addr,
         value,
     })
@@ -427,6 +563,163 @@ fn absolute(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(4),
         store: false,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
+        addr: 0,
+        value: AbsByte::unknown(),
+    })
+}
+
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// https://www.nesdev.org/6502_cpu.txt (PHA/PHP, PLA/PLP)
+// All four instructions read the byte after the opcode. Push writes
+// at S before decrementing. Pull reads at S and again at S+1.
+fn stack_push(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now 31 op d
+    }
+{
+    let mut r = cur.st.regs;
+    if !r.s.is_exact() {
+        return None;
+    }
+    let value = abs_ops::abs_push_val(r, op);
+    let addr = abs_step::stack_addr(r.s.val);
+    let s1 = r.s.val.wrapping_sub(1);
+    r.s = AbsByte::exact(s1);
+    r.pc = r.pc.wrapping_add(1);
+    Some(Change {
+        regs: r,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(3),
+        store: true,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
+        addr,
+        value,
+    })
+}
+
+fn stack_pull(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now 32 op d
+    }
+{
+    let mut r = cur.st.regs;
+    if !r.s.is_exact() {
+        return None;
+    }
+    let s1 = r.s.val.wrapping_add(1);
+    let addr = abs_step::stack_addr(s1);
+    let value = cur.st.ram_at(addr);
+    r.s = AbsByte::exact(s1);
+    r.pc = r.pc.wrapping_add(1);
+    let regs = abs_ops::pull_one(r, op, value);
+    if !regs.pc_known {
+        return None;
+    }
+    if regs.pc < 0x8000 {
+        return None;
+    }
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(4),
+        store: false,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
+        addr: 0,
+        value: AbsByte::unknown(),
+    })
+}
+
+// JSR reads the high operand after pushing the return address.
+// Ready keeps both operands in PRG, disjoint from the two stack writes.
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// https://www.nesdev.org/6502_cpu.txt (JSR)
+fn call(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now 28 op d
+    }
+{
+    let mut r = cur.st.regs;
+    if !r.s.is_exact() {
+        return None;
+    }
+    let pc1 = r.pc.wrapping_add(1);
+    let pc2 = r.pc.wrapping_add(2);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let Some(b2) = abs_step::read_exact_code(prg, &cur.st, pc2) else { return None };
+    let target = abs_step::u16_of(b1, b2);
+    if target < 0x8000 {
+        return None;
+    }
+    let s1 = r.s.val.wrapping_sub(1);
+    let s2 = s1.wrapping_sub(1);
+    let addr = abs_step::stack_addr(r.s.val);
+    let addr2 = abs_step::stack_addr(s1);
+    let value = AbsByte::exact((pc2 >> 8) as u8);
+    let value2 = AbsByte::exact((pc2 % 256) as u8);
+    r.s = AbsByte::exact(s2);
+    r.pc = target;
+    Some(Change {
+        regs: r,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(6),
+        store: true,
+        addr,
+        value,
+        pair: true,
+        addr2,
+        value2,
+    })
+}
+
+// RTS has six reads, including one at the pulled address before
+// incrementing PC. Keep both that read and the next fetch in PRG.
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// https://www.nesdev.org/6502_cpu.txt (RTS)
+fn resume(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now 29 op d
+    }
+{
+    let mut r = cur.st.regs;
+    if !r.s.is_exact() {
+        return None;
+    }
+    let s1 = r.s.val.wrapping_add(1);
+    let s2 = s1.wrapping_add(1);
+    let a1 = abs_step::stack_addr(s1);
+    let a2 = abs_step::stack_addr(s2);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, a1) else { return None };
+    let Some(b2) = abs_step::read_exact_code(prg, &cur.st, a2) else { return None };
+    let ret = abs_step::u16_of(b1, b2);
+    if ret < 0x8000 {
+        return None;
+    }
+    if ret == 0xFFFF {
+        return None;
+    }
+    r.s = AbsByte::exact(s2);
+    r.pc = ret.wrapping_add(1);
+    Some(Change {
+        regs: r,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(6),
+        store: false,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
         addr: 0,
         value: AbsByte::unknown(),
     })
@@ -443,6 +736,30 @@ fn dispatch(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         → specs.fast.Issued (specs.fast.Dest prg.now cur.now) result
     }
 {
+    if mode == decode::MODE_ZP_RMW {
+        return modify_zp(prg, cur, op);
+    }
+    if mode == decode::MODE_ZPX_RMW {
+        return modify_zpx(prg, cur, op);
+    }
+    if mode == decode::MODE_ABS_RMW {
+        return modify_abs(prg, cur, op);
+    }
+    if mode == decode::MODE_ABX_RMW {
+        return modify_abx(prg, cur, op);
+    }
+    if mode == decode::MODE_PUSH {
+        return stack_push(prg, cur, op);
+    }
+    if mode == decode::MODE_PULL {
+        return stack_pull(prg, cur, op);
+    }
+    if mode == decode::MODE_JSR {
+        return call(prg, cur, op);
+    }
+    if mode == decode::MODE_RTS {
+        return resume(prg, cur, op);
+    }
     if mode == decode::MODE_ABX_W || mode == decode::MODE_ABY_W {
         return put_indexed(prg, cur, mode, op);
     }

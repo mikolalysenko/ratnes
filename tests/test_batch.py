@@ -342,6 +342,77 @@ class StraightTests(unittest.TestCase):
         for val in (0xA4, 0xA5):
             self.check_step(False, code, dict(a=(val, 255)), source=src, elapsed=6)
 
+    def test_zero_page_rmw(self):
+        # Opcode, old byte, new byte, N/Z/C after the operation. Carry starts set.
+        cases = ((0x06, 0x81, 0x02, 1), (0x46, 1, 0, 3), (0x26, 0x80, 1, 1),
+                 (0x66, 2, 0x81, 128), (0xE6, 255, 0, 3), (0xC6, 0, 255, 129))
+        for op, old, new, nzc in cases:
+            with self.subTest(op=op):
+                src = dict(p=(0x25, 255), ram=[(1, 0, 255), (255, old, 255)])
+                code = bytes((op, 255, 0xEA))
+                flags = (nzc | 4, 0x87)
+                want = dict(p=flags, ram=[(1, 0, 255), (255, new, 255)])
+                self.check_step(True, code, want, source=src, elapsed=7)
+                self.check_step(False, code, want, source=src, elapsed=6)
+                self.check_step(False, code, dict(ram=src["ram"]), source=src, elapsed=7)
+                wrong = dict(p=(flags[0] ^ 1, flags[1]))
+                self.check_step(False, code, wrong, source=src, elapsed=7)
+
+    def test_zero_page_rmw_mask_and_goal(self):
+        # ASL makes bit zero known even with the low nibble unknown.
+        code = bytes.fromhex("06 ff ea")
+        src = dict(ram=[(1, 0, 255), (255, 0x80, 0xF0)])
+        for mask, ok in ((0xE1, True), (0xE3, False)):
+            want = dict(p=(5, 5), ram=[(1, 0, 255), (255, 0, mask)])
+            self.check_step(ok, code, want, source=src, elapsed=7)
+        # INC reaches the goal. DEC would erase it before the stop PC.
+        self.check_step(False, bytes.fromhex("e6 01 c6 01 ea"), {}, elapsed=12)
+
+    def test_memory_rmw_addresses(self):
+        # INC $fd,X wraps in zero page. Absolute INC and both forms
+        # of INC abs,X see $0002 through its mirror at $1802. The
+        # crossing indexed read visits $1702 first. $fffd + 5 uses
+        # the general path with a 16-bit wrap to $0002.
+        for code, x, cycles in (("f6 fd", 5, 6), ("ee 02 18", 0, 6),
+                                ("fe 00 18", 2, 7), ("fe fd 17", 5, 7),
+                                ("fe fd ff", 5, 7)):
+            with self.subTest(code=code):
+                src = dict(x=(x, 255), ram=[(1, 0, 255), (2, 255, 255),
+                                            (0xFD, 13, 255), (0x702, 21, 255)])
+                want = dict(p=(6, 0x86), ram=[(1, 0, 255), (2, 0, 255),
+                                              (0xFD, 13, 255), (0x702, 21, 255)])
+                program = bytes.fromhex(code + " ea")
+                self.check_step(True, program, want, source=src, elapsed=cycles + 2)
+                self.check_step(False, program, want, source=src, elapsed=cycles + 1)
+                self.check_step(False, program, dict(ram=src["ram"]), source=src,
+                                elapsed=cycles + 2)
+
+    def test_memory_rmw_controls(self):
+        # ASL loses a known bit on its way through the mirror.
+        src = dict(x=(5, 255), ram=[(1, 0, 255), (2, 0x80, 0xF0)])
+        code = bytes.fromhex("1e fd 17 ea")
+        for mask, ok in ((0xE1, True), (0xE3, False)):
+            want = dict(p=(5, 5), ram=[(1, 0, 255), (2, 0, mask)])
+            self.check_step(ok, code, want, source=src, elapsed=9)
+        # A partial X cannot preserve both old values.
+        src = dict(x=(0, 254), ram=[(1, 0, 255), (2, 7, 255), (3, 7, 255)])
+        code = bytes.fromhex("fe 02 00 ea")
+        self.check_step(True, code, {}, source=src, elapsed=9)
+        for addr in (2, 3):
+            self.check_step(False, code, dict(ram=[(addr, 7, 255)]), source=src, elapsed=9)
+        # A device write cannot be treated as a mirrored RAM update.
+        # INC $1ffc,X with X=4 reaches $2000, making NMI enable unknown.
+        src = dict(x=(4, 255))
+        code = bytes.fromhex("fe fc 1f ea")
+        self.check_step(True, code, dict(nmi_enabled=lift.TB_ANY), source=src, elapsed=9)
+        self.check_step(False, code, {}, source=src, elapsed=9)
+        # An RMW at $4016 is outside the safe instruction predicate.
+        for code in ("ee 16 40 ea", "fe 12 40 ea"):
+            self.check_step(False, bytes.fromhex(code), {}, source=src, elapsed=10)
+        # An intermediate goal still terminates the obligation.
+        self.check_step(False, bytes.fromhex("fe fd 17 de fd 17 ea"), {}, source=src,
+                        elapsed=16, reason="goal may hold before bound reaches zero")
+
     def test_zero_page_stores(self):
         # STA $ff replaces both bits and mask, STX $00 and STY $02
         # do the same. LDA $08ff must see the new value through a mirror.
@@ -464,7 +535,7 @@ class StraightTests(unittest.TestCase):
             self.check_step(False, code, bad, source=src, elapsed=15)
 
     def test_zero_page_write_and_increment(self):
-        # Store and RMW must keep the real RAM effects in the general bus.
+        # A load must see the result of the store and the increment.
         code = bytes.fromhex("a9 fe 85 ff e6 ff a5 ff ea")
         post = dict(a=(255, 255), ram=[(1, 0, 255), (255, 255, 255)])
         self.check_step(True, code, post, elapsed=15)
@@ -522,6 +593,91 @@ class StraightTests(unittest.TestCase):
         post = dict(x=(0x62, 255), ram=[(0, 0x62, 255), (1, 0, 255)])
         self.check_step(True, code, post, elapsed=12)
         self.check_step(False, code, {**post, "x": (0, 255)}, elapsed=12)
+
+    def test_stack_push_pull(self):
+        # The next NOP makes both the stack effect and the exact cycle count observable.
+        for sp in (0, 0xFD, 0xFF):
+            for op, value in ((0x48, 0x81), (0x08, 0x34)):
+                with self.subTest(op=op, sp=sp):
+                    code = bytes((op, 0xEA))
+                    src = dict(a=(0x81, 255), s=(sp, 255))
+                    ram = [(1, 0, 255), (0x100 + sp, value, 255)]
+                    post = dict(a=(0x81, 255), p=(0x24, 255), s=((sp - 1) & 255, 255), ram=ram)
+                    self.check_step(True, code, post, source=src, elapsed=5)
+                    self.check_step(False, code, post, source=src, elapsed=4)
+                    bad = [ram[0], (0x100 + sp, value ^ 16, 255)]
+                    self.check_step(False, code, {**post, "ram": bad}, source=src, elapsed=5)
+            for op, value, a, p in ((0x68, 0, 0, 0x26), (0x68, 0x80, 0x80, 0xA4),
+                                    (0x28, 0xDD, 0x51, 0xED)):
+                with self.subTest(op=op, sp=sp, value=value):
+                    code = bytes((op, 0xEA))
+                    after = (sp + 1) & 255
+                    ram = [(1, 0, 255), (0x100 + after, value, 255)]
+                    src = dict(a=(0x51, 255), s=(sp, 255), ram=ram)
+                    post = dict(a=(a, 255), p=(p, 255), s=(after, 255), ram=ram)
+                    self.check_step(True, code, post, source=src, elapsed=6)
+                    self.check_step(False, code, post, source=src, elapsed=5)
+                    self.check_step(False, code, {**post, "p": (p ^ 2, 255)}, source=src, elapsed=6)
+
+    def test_stack_masks(self):
+        # PLA retains known bits and a known sign, without deciding the unknown low bits.
+        ram = [(1, 0, 255), (0x100, 0xA0, 0xF0)]
+        src = dict(s=(255, 255), ram=ram)
+        post = dict(s=(0, 255), ram=ram, a=(0xA0, 0xF0), p=(0xA4, 255))
+        self.check_step(True, b"\x68\xea", post, source=src, elapsed=6)
+        self.check_step(False, b"\x68\xea", {**post, "a": (0xA0, 255)}, source=src, elapsed=6)
+        # A whole push and pull restore the stack pointer, even across the wrap.
+        src = dict(s=(0, 255), a=(0xA0, 0xF0))
+        code = bytes.fromhex("48 a9 00 68 ea")
+        self.check_step(True, code, post, source=src, elapsed=11)
+        self.check_step(False, code, {**post, "s": (255, 255)}, source=src, elapsed=11)
+        for op, elapsed in ((0x48, 5), (0x08, 5), (0x68, 6), (0x28, 6)):
+            self.check_step(False, bytes((op, 0xEA)), {}, source={"s": (0, 254)}, elapsed=elapsed)
+
+    def test_subroutine_calls(self):
+        # At $8040, JSR $8045 pushes $8042, high byte first.
+        code = bytes.fromhex("20 45 80 a9 55 a9 2a ea")
+        for sp in (0, 1, 0xFD, 0xFF):
+            with self.subTest(sp=sp):
+                hi = 0x100 + sp
+                lo = 0x100 + ((sp - 1) & 255)
+                ram = sorted([(1, 0, 255), (hi, 0x80, 255), (lo, 0x42, 255)])
+                src = dict(s=(sp, 255))
+                post = dict(s=((sp - 2) & 255, 255), a=(0x2A, 255), ram=ram)
+                self.check_step(True, code, post, source=src, elapsed=10)
+                self.check_step(False, code, post, source=src, elapsed=9)
+                for addr in (hi, lo):
+                    bad = [(i, val ^ (i == addr), mask) for i, val, mask in ram]
+                    self.check_step(False, code, {**post, "ram": bad}, source=src, elapsed=10)
+                # JSR, LDA #$55, RTS, JMP $8049 and NOP. Both writes must feed RTS.
+                round_trip = bytes.fromhex("20 46 80 4c 49 80 a9 55 60 ea")
+                back = dict(s=(sp, 255), a=(0x55, 255), ram=ram)
+                self.check_step(True, round_trip, back, source=src, elapsed=19)
+                self.check_step(False, round_trip, back, source=src, elapsed=18)
+        self.check_step(False, code, {}, source=dict(s=(0, 254)), elapsed=10)
+
+    def test_subroutine_returns(self):
+        # RTS skips LDA #$77, then executes LDA #$2a and NOP.
+        # Pulling from S=$fe crosses the stack-page wrap between bytes.
+        code = bytes.fromhex("60 a9 77 a9 2a ea")
+        for sp in (0xFD, 0xFE, 0xFF, 0):
+            with self.subTest(sp=sp):
+                lo = 0x100 + ((sp + 1) & 255)
+                hi = 0x100 + ((sp + 2) & 255)
+                ram = sorted([(1, 0, 255), (lo, 0x42, 255), (hi, 0x80, 255)])
+                src = dict(s=(sp, 255), ram=ram)
+                post = dict(s=((sp + 2) & 255, 255), a=(0x2A, 255), ram=ram)
+                self.check_step(True, code, post, source=src, elapsed=10)
+                self.check_step(False, code, post, source=src, elapsed=9)
+                self.check_step(False, code, {**post, "s": (sp, 255)}, source=src, elapsed=10)
+        # An unknown pointer or either missing return byte cannot justify the same step.
+        for s, lo_mask, hi_mask in ((254, 255, 255), (255, 254, 255), (255, 255, 254)):
+            with self.subTest(masks=(s, lo_mask, hi_mask)):
+                src = dict(s=(0, s), ram=[(1, 0, 255), (257, 0x42, lo_mask), (258, 0x80, hi_mask)])
+                self.check_step(False, code, {}, source=src, elapsed=10)
+        # A return through $ffff wraps out of PRG and fails the execution guard.
+        src = dict(ram=[(1, 0, 255), (0x1FE, 255, 255), (0x1FF, 255, 255)])
+        self.check_step(False, code, {}, source=src, elapsed=10)
 
     def test_branches_and_jumps(self):
         # Two taken branches and an absolute jump skip three loads.

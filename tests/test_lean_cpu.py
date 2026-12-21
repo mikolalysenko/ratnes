@@ -230,8 +230,8 @@ class LeanExportTests(unittest.TestCase):
         self.assertEqual(data["commit"], "2f6980a2d95757486c7bee24355c360e40e2a224")
         self.assertIn("MIT", data["license"])
         opcodes = {entry["opcode"] for entry in data["cases"]}
-        self.assertEqual(len(opcodes), 203)
-        self.assertEqual(len(data["cases"]), 406)
+        self.assertEqual(len(opcodes), 256)
+        self.assertEqual(len(data["cases"]), 512)
 
     def test_cpucheck_on_committed_subset(self):
         """ratnes's own cpucheck passes 100% of the committed SingleStepTests subset."""
@@ -324,7 +324,7 @@ class LeanCpuModelTests(unittest.TestCase):
             self.assertNotIn(forbidden, out, f"unexpected axiom {forbidden} in build output")
 
     def test_lean_differential_subset(self):
-        """Run the Lean CPU model on the 406-case committed SingleStepTests subset."""
+        """Run the Lean CPU model on the 512-case committed SingleStepTests subset."""
         lake = _find_lake()
         if lake is None:
             self.skipTest("Lean 4 toolchain not installed")
