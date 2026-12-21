@@ -2884,3 +2884,35 @@ other key. A change between samples need never appear in the word.
 three-test witness from that evidence. This checks a particular
 chronological word. A proof that every cheaper movie follows a required
 word still needs a lower bound for the alternatives.
+
+### Checking a necessary CPU observation
+
+For a v1 table, `--via GOALS [--via-delay D] [--expect-before T]` asks
+whether every terminal frame cheaper than `T` has a checkpoint on its
+history. Use `--expect-goals` for the terminal predicate and `--via` for
+the checkpoint. Both are conjunctions over RAM outside the stack.
+`--expect-shifts any` requires both power-on shift bytes to be unrestricted.
+A raw or packed table uses one lane. The clock must start at first Start.
+The command rejects `--expect-bound`, `--observe` and `--jobs 2` here.
+
+The header supplies `T`. The optional comparison checks it exactly. This
+form returns a `Via` result and prints `via before=...`. It establishes
+neither a lower bound of `T` nor a witness. It also makes no global DMC
+silence claim. The clock, flags, predicates, program identity and initial
+shift policy should all be pinned by the caller.
+
+For the default delay of one, a row can end the check only if it is paid
+and its height exceeds `T`. For `1 < D < T`, the eligible paid rows have
+`0 < h` and `h + D ≤ T`. Each such row must show the exact requested value
+and mask at each checkpoint address. All other rows have their ordinary
+check, even if their height happens to match. At least one eligible row is
+required. Its presence alone gives no path to it.
+
+`Batch.Relative` retains the single parsed plan. `R1Tagged` takes the
+concrete matched state at each admission and proves the checkpoint
+predicate on it. `entry_l_min` is a lower bound on the charged lifted
+prefix at that admission. A predicate could have held even earlier.
+`R1Via.fixed` and `R1Via.wide` derive a physical observation for each
+legal history ending at a cheaper matching frame, including an observation
+at launch or on the final call. This implication does not equate CPU
+observation time with a frame sample.
