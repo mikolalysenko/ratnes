@@ -1,0 +1,444 @@
+-- Register semantics of the boards whose chip maps every 1 KiB of the PPU's address space,
+-- nametables included, to CHR memory or to the console's RAM.
+--
+-- - Namco 129 and 163 (mapper 19): https://www.nesdev.org/wiki/INES_Mapper_019 and
+--   https://www.nesdev.org/wiki/Namco_163_audio
+-- - Konami VRC6 (mappers 24 and 26): https://www.nesdev.org/wiki/VRC6
+-- - Sunsoft 4 (mapper 68): https://www.nesdev.org/wiki/INES_Mapper_068
+-- - Konami VRC7 (mapper 85): https://www.nesdev.org/wiki/VRC7
+-- - The VRCs' interrupt counter: https://www.nesdev.org/wiki/VRC_IRQ
+--
+-- PPU windows 0 to 7 are the pattern tables and 8 to 11 the nametables, 1 KiB each.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use
+    bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank, write_chr, write_prg_ram
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte, paged_pick, paged_wire
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-ntbank-Ntbank as Ntbank,
+    board-ntbank-NtbankKind as NtbankKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, bit_xor, cond, eqb, false, leb, length,
+    ltb, not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌
+from native.List use get_or, replicate, set
+
+-- A second cartridge plugged into the main one: a submapper says so in NES 2.0, and the size
+-- of PRG ROM does without one.
+abbrev pub ntbank_dual_sunsoft4 : Bool → (submapper prg_len : ℕ) → Bool
+ntbank_dual_sunsoft4 nes2 submapper prg_len =
+    cond nes2 (eqb submapper 1) (ltb 131072 prg_len && ltb prg_len 262144)
+
+abbrev pub ntbank_kind : (mapper : ℕ) → Bool → (submapper prg_len : ℕ) → Option NtbankKind
+ntbank_kind mapper nes2 submapper prg_len =
+    cond (eqb mapper 19) (Some NtbankKind.N163)
+    (cond (eqb mapper 24) (Some NtbankKind.Vrc6a)
+    (cond (eqb mapper 26) (Some NtbankKind.Vrc6b)
+    (cond (eqb mapper 68)
+        (cond (ntbank_dual_sunsoft4 nes2 submapper prg_len)
+            (Some NtbankKind.Sunsoft4Dual)
+            (Some NtbankKind.Sunsoft4))
+    (cond (eqb mapper 85)
+        (cond (nes2 && eqb submapper 1) (Some NtbankKind.Vrc7b)
+        (cond (nes2 && eqb submapper 2) (Some NtbankKind.Vrc7a) (Some NtbankKind.Vrc7)))
+    None))))
+
+abbrev pub ntbank_new : NtbankKind → Ntbank
+ntbank_new kind = record {
+    kind = kind;
+    mode = 0;
+    regs = replicate 16 0;
+    irq_ctl = 0;
+    irq_count = 0;
+    irq_scaler = 0;
+    irq_latch = 0;
+    irq_pending = false;
+}
+
+abbrev pub ntbank_reg : Ntbank → (index : ℕ) → ℕ
+ntbank_reg b index = get_or b.regs index 0
+
+-- $3000-$3FFF repeats the nametables.
+abbrev pub ntbank_window : (addr : ℕ) → ℕ
+ntbank_window addr =
+    let slot = bit_and (addr / 1024) 15 in
+    cond (leb 12 slot) (slot - 4) slot
+
+-- CIRAM A10 is the lowest bit of the bank number.
+abbrev pub ntbank_ciram_at : (page addr : ℕ) → ℕ
+ntbank_ciram_at page addr = bit_and page 1 * 1024 + bit_and addr 1023
+
+abbrev pub ntbank_half : (bank low : ℕ) → ℕ
+ntbank_half bank low = bit_or (bit_and bank 254) low
+
+-- ---- PRG ROM ----
+
+abbrev pub ntbank_dual_page : Ntbank → (len slot : ℕ) → ℕ
+ntbank_dual_page b len slot =
+    let inner = bit_and (ntbank_reg b 8) 7 * 2 + bit_and slot 1 in
+    let pages = len / 8192 in
+    cond (not (eqb (bit_and (ntbank_reg b 8) 8) 0) || leb pages 16)
+        inner
+        (16 + inner % (pages - 16))
+
+abbrev pub ntbank_prg_page : Ntbank → (len slot : ℕ) → ℕ
+ntbank_prg_page b len slot =
+    let last = last_bank len 8192 in
+    let second = second_last_bank len 8192 in
+    let wide = bit_and (ntbank_reg b 8) 15 * 2 in
+    let vrc6 = paged_pick slot wide (wide + 1) (bit_and (ntbank_reg b 9) 31) last in
+    let three = paged_pick slot
+        (bit_and (ntbank_reg b 12) 63)
+        (bit_and (ntbank_reg b 13) 63)
+        (bit_and (ntbank_reg b 14) 63)
+        last in
+    elim b.kind [
+        NtbankKind.Vrc6a ↦ vrc6
+        | NtbankKind.Vrc6b ↦ vrc6
+        | NtbankKind.Sunsoft4 ↦ paged_pick slot wide (wide + 1) second last
+        | NtbankKind.Sunsoft4Dual ↦ cond (ltb slot 2) (ntbank_dual_page b len slot) (12 + slot)
+        | _ ↦ three
+    ]
+
+-- The second cartridge of a dual Sunsoft 4 answers only while its licence runs.
+abbrev pub ntbank_rom_answers : Ntbank → (slot : ℕ) → Bool
+ntbank_rom_answers b slot =
+    elim b.kind [
+        NtbankKind.Sunsoft4Dual ↦
+            leb 2 slot || not (eqb (bit_and (ntbank_reg b 8) 8) 0) || ltb 0 b.irq_scaler
+        | _ ↦ true
+    ]
+
+-- ---- The PPU's windows ----
+
+abbrev pub ntbank_vrc6_pattern : Ntbank → (slot : ℕ) → ℕ
+ntbank_vrc6_pattern b slot =
+    let style = bit_and b.mode 3 in
+    let fine = eqb style 0 || (not (eqb style 1) && ltb slot 4) in
+    let index = cond fine slot (cond (eqb style 1) (slot / 2) (slot / 2 + 2)) in
+    let bank = ntbank_reg b index in
+    cond (fine || eqb (bit_and b.mode 32) 0) bank (ntbank_half bank (bit_and slot 1))
+
+abbrev pub ntbank_vrc6_nametable : Ntbank → (slot : ℕ) → ℕ
+ntbank_vrc6_nametable b slot =
+    let low = bit_and b.mode 7 in
+    let index = cond (eqb low 1 || eqb low 5) (4 + slot)
+        (cond (eqb low 2 || eqb low 3 || eqb low 4) (6 + bit_and slot 1) (6 + slot / 2)) in
+    let bank = ntbank_reg b index in
+    let code = bit_and (b.mode / 4) 3 in
+    let style = bit_and b.mode 3 in
+    cond (eqb (bit_and b.mode 32) 0 || eqb style 1 || eqb style 2)
+        bank
+        (ntbank_half bank
+            (cond (paged_wire (cond (eqb style 0) code (bit_xor code 1)) slot) 1 0))
+
+abbrev pub ntbank_page : Ntbank → (slot : ℕ) → ℕ
+ntbank_page b slot =
+    let upper = cond (paged_wire (bit_and b.mode 3) (bit_and slot 3)) 1 0 in
+    let vrc6 = cond (ltb slot 8) (ntbank_vrc6_pattern b slot) (ntbank_vrc6_nametable b (bit_and slot 3)) in
+    let vrc7 = cond (ltb slot 8) (ntbank_reg b slot) upper in
+    let sunsoft = cond (ltb slot 8)
+        (ntbank_reg b (slot / 2) * 2 + bit_and slot 1)
+        (cond (not (eqb (bit_and b.mode 16) 0)) (bit_or (ntbank_reg b (4 + upper)) 128) upper) in
+    elim b.kind [
+        NtbankKind.N163 ↦ ntbank_reg b slot
+        | NtbankKind.Vrc6a ↦ vrc6
+        | NtbankKind.Vrc6b ↦ vrc6
+        | NtbankKind.Sunsoft4 ↦ sunsoft
+        | NtbankKind.Sunsoft4Dual ↦ sunsoft
+        | _ ↦ vrc7
+    ]
+
+abbrev pub ntbank_in_ciram : Ntbank → (slot : ℕ) → Bool
+ntbank_in_ciram b slot =
+    let whole = cond (ltb slot 4)
+        (not (eqb (bit_and (ntbank_reg b 13) 64) 0))
+        (ltb slot 8 && not (eqb (bit_and (ntbank_reg b 13) 128) 0)) in
+    elim b.kind [
+        NtbankKind.N163 ↦ leb 224 (ntbank_reg b slot) && not whole
+        | NtbankKind.Vrc7 ↦ leb 8 slot
+        | NtbankKind.Vrc7a ↦ leb 8 slot
+        | NtbankKind.Vrc7b ↦ leb 8 slot
+        | _ ↦ leb 8 slot && eqb (bit_and b.mode 16) 0
+    ]
+
+abbrev pub ntbank_ppu_read : Ntbank → (chr chr_ram ciram : List ℕ) → (addr : ℕ) → ℕ
+ntbank_ppu_read b chr chr_ram ciram addr =
+    let slot = ntbank_window addr in
+    let page = ntbank_page b slot in
+    cond (ntbank_in_ciram b slot)
+        (get_or ciram (ntbank_ciram_at page addr) 0)
+        (read_chr chr chr_ram 1024 page addr)
+
+abbrev pub ntbank_ppu_write_chr : Ntbank → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+ntbank_ppu_write_chr b chr chr_ram addr byte =
+    let slot = ntbank_window addr in
+    cond (ntbank_in_ciram b slot)
+        chr_ram
+        (write_chr chr chr_ram 1024 (ntbank_page b slot) addr byte)
+
+abbrev pub ntbank_ppu_write_ciram : Ntbank → (addr byte : ℕ) → (ciram : List ℕ) → List ℕ
+ntbank_ppu_write_ciram b addr byte ciram =
+    let slot = ntbank_window addr in
+    cond (ntbank_in_ciram b slot)
+        (set ciram (ntbank_ciram_at (ntbank_page b slot) addr) byte)
+        ciram
+
+abbrev pub ntbank_arrangement : Ntbank → Arrangement
+ntbank_arrangement b =
+    let first = ntbank_page b 8 in
+    let right = ntbank_page b 9 in
+    let below = ntbank_page b 10 in
+    cond (not (eqb right first))
+        (cond (eqb below first) Arrangement.Vertical Arrangement.FourScreen)
+    (cond (not (eqb below first)) Arrangement.Horizontal
+    (cond (eqb (bit_and first 1) 0) Arrangement.SingleLower Arrangement.SingleUpper))
+
+-- ---- CPU reads and PRG RAM ----
+
+abbrev pub ntbank_ram_readable : Ntbank → Bool
+ntbank_ram_readable b =
+    let sunsoft = not (eqb (bit_and (ntbank_reg b 8) 16) 0) in
+    elim b.kind [
+        NtbankKind.N163 ↦ true
+        | NtbankKind.Sunsoft4 ↦ sunsoft
+        | NtbankKind.Sunsoft4Dual ↦ sunsoft
+        | _ ↦ not (eqb (bit_and b.mode 128) 0)
+    ]
+
+abbrev pub ntbank_ram_writable : Ntbank → (addr : ℕ) → Bool
+ntbank_ram_writable b addr =
+    let protect = ntbank_reg b 15 in
+    elim b.kind [
+        NtbankKind.N163 ↦
+            eqb (bit_and protect 240) 64
+            && eqb (bit_and (protect / 2 ^ (bit_and (addr / 2048) 3)) 1) 0
+        | _ ↦ ntbank_ram_readable b
+    ]
+
+abbrev pub ntbank_port : Ntbank → (vram : List ℕ) → (addr : ℕ) → Option ℕ
+ntbank_port b vram addr =
+    let block = addr / 2048 in
+    elim b.kind [
+        NtbankKind.N163 ↦
+            cond (eqb block 9) (Some (mmc5_vram_byte vram (bit_and (mmc5_vram_byte vram 128) 127)))
+            (cond (eqb block 10) (Some (bit_and b.irq_count 255))
+            (cond (eqb block 11) (Some (bit_and (b.irq_count / 256) 127))
+            None))
+        | _ ↦ None
+    ]
+
+abbrev pub ntbank_cpu_read : Ntbank → (prg prg_ram vram : List ℕ) → (addr : ℕ) → Option ℕ
+ntbank_cpu_read b prg prg_ram vram addr =
+    let slot = bit_and (addr / 8192) 3 in
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0 || not (ntbank_rom_answers b slot))
+            None
+            (let page = ntbank_prg_page b (length prg) slot in
+             Some (get_or prg (bank_offset (length prg) 8192 page addr) 0)))
+    (cond (leb 24576 addr)
+        (cond (ntbank_ram_readable b) (read_prg_ram prg_ram addr) None)
+        (ntbank_port b vram addr))
+
+abbrev pub ntbank_cpu_write_ram : Ntbank → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+ntbank_cpu_write_ram b prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 32768 && ntbank_ram_writable b addr)
+        (write_prg_ram prg_ram addr byte)
+        prg_ram
+
+-- ---- The 163's RAM and sound channels: 128 bytes, the address port, a timer, a turn ----
+
+abbrev pub n163_step_address : (vram : List ℕ) → List ℕ
+n163_step_address vram =
+    let port = mmc5_vram_byte vram 128 in
+    cond (leb 128 port && ltb port 255) (mmc5_set_vram_flag vram 128 (port + 1)) vram
+
+abbrev pub n163_write : (vram : List ℕ) → (addr byte : ℕ) → List ℕ
+n163_write vram addr byte =
+    cond (leb 63488 addr) (mmc5_set_vram_flag vram 128 byte)
+    (cond (eqb (bit_and addr 63488) 18432)
+        (n163_step_address (mmc5_set_vram_flag vram (bit_and (mmc5_vram_byte vram 128) 127) byte))
+        vram)
+
+abbrev pub n163_next_phase : (vram : List ℕ) → (base : ℕ) → ℕ
+n163_next_phase vram base =
+    let low = mmc5_vram_byte vram (base + 1) in
+    let middle = mmc5_vram_byte vram (base + 3) in
+    let high = mmc5_vram_byte vram (base + 5) in
+    let top = mmc5_vram_byte vram (base + 4) in
+    let step = mmc5_vram_byte vram base + mmc5_vram_byte vram (base + 2) * 256 + bit_and top 3 * 65536 in
+    let samples = 256 - bit_and top 252 in
+    (low + middle * 256 + high * 65536 + step) % (samples * 65536)
+
+abbrev pub n163_update : (vram : List ℕ) → List ℕ
+n163_update vram =
+    let turn = bit_and (mmc5_vram_byte vram 130) 7 in
+    let base = 120 - 8 * turn in
+    let phase = n163_next_phase vram base in
+    let last = bit_and (mmc5_vram_byte vram 127 / 16) 7 in
+    let v1 = mmc5_set_vram_flag vram (base + 1) (bit_and phase 255) in
+    let v2 = mmc5_set_vram_flag v1 (base + 3) (bit_and (phase / 256) 255) in
+    let v3 = mmc5_set_vram_flag v2 (base + 5) (bit_and (phase / 65536) 255) in
+    mmc5_set_vram_flag v3 130 (cond (leb last turn) 0 (turn + 1))
+
+abbrev pub n163_clock : (vram : List ℕ) → List ℕ
+n163_clock vram =
+    let timer = mmc5_vram_byte vram 129 in
+    cond (ltb timer 14)
+        (mmc5_set_vram_flag vram 129 (timer + 1))
+        (n163_update (mmc5_set_vram_flag vram 129 0))
+
+abbrev pub ntbank_cpu_read_vram : Ntbank → (vram : List ℕ) → (addr : ℕ) → List ℕ
+ntbank_cpu_read_vram b vram addr =
+    elim b.kind [
+        NtbankKind.N163 ↦ cond (eqb (bit_and addr 63488) 18432) (n163_step_address vram) vram
+        | _ ↦ vram
+    ]
+
+abbrev pub ntbank_cpu_write_vram : Ntbank → (vram : List ℕ) → (addr byte : ℕ) → List ℕ
+ntbank_cpu_write_vram b vram addr byte =
+    elim b.kind [
+        NtbankKind.N163 ↦ n163_write vram addr byte
+        | _ ↦ vram
+    ]
+
+abbrev pub ntbank_cpu_clock_vram : Ntbank → (vram : List ℕ) → List ℕ
+ntbank_cpu_clock_vram b vram =
+    elim b.kind [
+        NtbankKind.N163 ↦ cond (eqb (bit_and (ntbank_reg b 12) 64) 0) (n163_clock vram) vram
+        | _ ↦ vram
+    ]
+
+-- ---- Register writes ----
+
+abbrev pub ntbank_set : Ntbank → (index value : ℕ) → Ntbank
+ntbank_set b index value = record b { regs = set b.regs index value }
+
+abbrev pub ntbank_write_n163 : Ntbank → (addr byte : ℕ) → Ntbank
+ntbank_write_n163 b addr byte =
+    cond (leb 32768 addr) (ntbank_set b (bit_and (addr / 2048) 15) byte)
+    (cond (eqb (bit_and addr 63488) 20480)
+        (record b { irq_count = bit_or (bit_and b.irq_count 32512) byte; irq_pending = false })
+    (cond (eqb (bit_and addr 63488) 22528)
+        (record b {
+            irq_count = bit_or (bit_and b.irq_count 255) (bit_and byte 127 * 256);
+            irq_ctl = bit_and byte 128;
+            irq_pending = false;
+        })
+        b))
+
+abbrev pub ntbank_write_vrc_irq : Ntbank → (which byte : ℕ) → Ntbank
+ntbank_write_vrc_irq b which byte =
+    let controlled = record b { irq_pending = false; irq_ctl = bit_and byte 7 } in
+    cond (eqb which 0) (record b { irq_latch = byte })
+    (cond (eqb which 1)
+        (cond (not (eqb (bit_and byte 2) 0))
+            (record controlled { irq_count = b.irq_latch; irq_scaler = 341 })
+            controlled)
+    (cond (eqb which 2)
+        (record b {
+            irq_pending = false;
+            irq_ctl = bit_or (bit_and b.irq_ctl 5) (bit_and b.irq_ctl 1 * 2);
+        })
+        b))
+
+abbrev pub ntbank_write_vrc6 : Ntbank → (addr byte : ℕ) → Ntbank
+ntbank_write_vrc6 b addr byte =
+    let low : ℕ = elim b.kind [
+        NtbankKind.Vrc6b ↦ bit_and addr 1 * 2 + bit_and (addr / 2) 1
+        | _ ↦ bit_and addr 3
+    ] in
+    let block = addr / 4096 in
+    cond (eqb block 8) (ntbank_set b 8 byte)
+    (cond (eqb block 11) (cond (eqb low 3) (record b { mode = byte }) b)
+    (cond (eqb block 12) (ntbank_set b 9 byte)
+    (cond (eqb block 13) (ntbank_set b low byte)
+    (cond (eqb block 14) (ntbank_set b (4 + low) byte)
+    (cond (eqb block 15) (ntbank_write_vrc_irq b low byte)
+    b)))))
+
+abbrev pub ntbank_write_vrc7 : Ntbank → (addr byte : ℕ) → Ntbank
+ntbank_write_vrc7 b addr byte =
+    let line : ℕ = elim b.kind [
+        NtbankKind.Vrc7a ↦ bit_and addr 16
+        | NtbankKind.Vrc7b ↦ bit_and addr 8
+        | _ ↦ bit_and addr 24
+    ] in
+    let second = cond (not (eqb line 0)) 1 0 in
+    let block = addr / 4096 in
+    cond (eqb block 8) (ntbank_set b (12 + second) byte)
+    (cond (eqb block 9) (cond (eqb second 0) (ntbank_set b 14 byte) b)
+    (cond (leb 10 block && leb block 13) (ntbank_set b ((block - 10) * 2 + second) byte)
+    (cond (eqb block 14)
+        (cond (eqb second 0) (record b { mode = byte }) (ntbank_write_vrc_irq b 0 byte))
+    (cond (eqb block 15) (ntbank_write_vrc_irq b (1 + second) byte)
+    b))))
+
+abbrev pub ntbank_write_sunsoft4 : Ntbank → (addr byte : ℕ) → Ntbank
+ntbank_write_sunsoft4 b addr byte =
+    let block = addr / 4096 in
+    let licensed = cond (eqb (bit_and (ntbank_reg b 8) 16) 0)
+        (record b { irq_scaler = 105; irq_count = 0 })
+        b in
+    cond (leb 8 block && leb block 13) (ntbank_set b (block - 8) byte)
+    (cond (eqb block 14) (record b { mode = byte })
+    (cond (eqb block 15) (ntbank_set b 8 byte)
+    (cond (eqb block 6 || eqb block 7)
+        (elim b.kind [ NtbankKind.Sunsoft4Dual ↦ licensed | _ ↦ b ])
+    b)))
+
+abbrev pub ntbank_cpu_write_reg : Ntbank → (addr byte : ℕ) → Ntbank
+ntbank_cpu_write_reg b addr byte =
+    elim b.kind [
+        NtbankKind.N163 ↦ ntbank_write_n163 b addr byte
+        | NtbankKind.Vrc6a ↦ ntbank_write_vrc6 b addr byte
+        | NtbankKind.Vrc6b ↦ ntbank_write_vrc6 b addr byte
+        | NtbankKind.Sunsoft4 ↦ ntbank_write_sunsoft4 b addr byte
+        | NtbankKind.Sunsoft4Dual ↦ ntbank_write_sunsoft4 b addr byte
+        | _ ↦ ntbank_write_vrc7 b addr byte
+    ]
+
+-- ---- Interrupt counters, one CPU cycle ----
+
+abbrev pub ntbank_clock_n163 : Ntbank → Ntbank
+ntbank_clock_n163 b =
+    cond (not (eqb (bit_and b.irq_ctl 128) 0) && ltb b.irq_count 32767)
+        (record b {
+            irq_count = b.irq_count + 1;
+            irq_pending = cond (eqb (b.irq_count + 1) 32767) true b.irq_pending;
+        })
+        b
+
+abbrev pub ntbank_step_vrc : Ntbank → Ntbank
+ntbank_step_vrc b =
+    cond (eqb b.irq_count 255)
+        (record b { irq_count = b.irq_latch; irq_pending = true })
+        (record b { irq_count = (b.irq_count + 1) % 65536 })
+
+abbrev pub ntbank_clock_vrc : Ntbank → Ntbank
+ntbank_clock_vrc b =
+    cond (eqb (bit_and b.irq_ctl 2) 0) b
+    (cond (not (eqb (bit_and b.irq_ctl 4) 0)) (ntbank_step_vrc b)
+    (cond (leb b.irq_scaler 3)
+        (ntbank_step_vrc (record b { irq_scaler = b.irq_scaler + 338 }))
+        (record b { irq_scaler = b.irq_scaler - 3 })))
+
+abbrev pub ntbank_clock_licence : Ntbank → Ntbank
+ntbank_clock_licence b =
+    cond (ltb 0 b.irq_scaler)
+        (cond (leb 1023 b.irq_count)
+            (record b { irq_count = 0; irq_scaler = b.irq_scaler - 1 })
+            (record b { irq_count = b.irq_count + 1 }))
+        b
+
+abbrev pub ntbank_cpu_clock : Ntbank → Ntbank
+ntbank_cpu_clock b =
+    elim b.kind [
+        NtbankKind.N163 ↦ ntbank_clock_n163 b
+        | NtbankKind.Sunsoft4 ↦ b
+        | NtbankKind.Sunsoft4Dual ↦ ntbank_clock_licence b
+        | _ ↦ ntbank_clock_vrc b
+    ]
+
+abbrev pub ntbank_irq : Ntbank → Bool
+ntbank_irq b = b.irq_pending

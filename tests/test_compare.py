@@ -469,7 +469,8 @@ def _cart_crate_mappers():
     """Every mapper number that `build_board` in crates/cart/src/lib.rt accepts."""
     return (_match_arm_mappers("lib.rt", "build_board")
             | _match_arm_mappers("board/latch.rt", "latch_kind")
-            | _match_arm_mappers("board/paged.rt", "paged_kind"))
+            | _match_arm_mappers("board/paged.rt", "paged_kind")
+            | _match_arm_mappers("board/ntbank.rt", "ntbank_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):
