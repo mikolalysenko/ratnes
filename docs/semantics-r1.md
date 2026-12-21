@@ -2712,3 +2712,28 @@ Start. Thus the price at a strictly later frame end is at least
 markers. A mismatch on the very same tick as the event being priced
 does not qualify. The proof uses the actual raw prefix and suffix
 and requires no relation between their button choices.
+
+### An event on a short prefix
+
+Suppose the original table proves a Start-clock lower bound `T`.
+Set a deadline `B < T` and a continuation price `D`. Keep the table
+and change only the list of goal clauses to describe an event.
+`batch.Watched` requires the ordinary member checks for this second
+list at each row of price `h` with `T ≤ B + h`, except when the row
+requires Start and `D ≤ h`. This is a partial check.
+
+`R1Detect.fixed` and `R1Detect.wide` apply at **any** matching point on
+an actual L prefix billed `n ≤ B`. Then `0 < n` and any continuation
+to the original goal costs at least `D + 1 − n` more, with the usual
+instruction safety guarantee up to that price. The second theorem
+also allows arbitrary initial controller shifts with two free masks.
+A run that never visits the event has only the original guarantee.
+The partial check alone proves neither an unconditional increase in
+`T` nor that the event must happen.
+
+The proof follows each input and tick, including internal worklist
+nodes. Before a sufficiently expensive started row, an active node
+with local cost `k` satisfies `T + k ≤ n + h`. A goal test for the
+event there would force `h ≤ k` and contradict the deadline. The
+other case preserves the ordinary continuation bound at every step
+after entering the started row. Splits progress by increasing index.
