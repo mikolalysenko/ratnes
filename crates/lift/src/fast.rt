@@ -249,6 +249,53 @@ fn zp_indexed(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
     })
 }
 
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// https://www.nesdev.org/6502_cpu.txt (zero page, read-modify-write)
+// Write the old value, then the result. This path only touches RAM.
+// With a device either write could matter even if the values agree.
+fn modify_ram(cur: &ExecNode, op: u8, width: u16, addr: u16, cycles: u32) -> Option<Change>
+    requires ready { specs.fast.Ready cur.now }
+    requires ram { addr < 8192 }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Modified cur.now op width addr cycles d
+    }
+{
+    let mut r = cur.st.regs;
+    let value = cur.st.ram_at(addr);
+    r.pc = r.pc.wrapping_add(width);
+    let update = abs_ops::rmw_one(r, op, value);
+    let regs = update.0;
+    if !regs.pc_known {
+        return None;
+    }
+    if regs.pc < 0x8000 {
+        return None;
+    }
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(cycles),
+        store: true,
+        pair: true,
+        addr,
+        value,
+        addr2: addr,
+        value2: update.1,
+    })
+}
+
+fn modify_zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Group prg.now cur.now 4 op d
+    }
+{
+    let pc1 = cur.st.regs.pc.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    modify_ram(cur, op, 2, b1 as u16, 5)
+}
+
 // A zero-page store changes one byte and cannot touch a device.
 fn put_zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
     requires non_empty { 0 < length prg.now }
@@ -633,6 +680,9 @@ fn dispatch(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         → specs.fast.Issued (specs.fast.Dest prg.now cur.now) result
     }
 {
+    if mode == decode::MODE_ZP_RMW {
+        return modify_zp(prg, cur, op);
+    }
     if mode == decode::MODE_PUSH {
         return stack_push(prg, cur, op);
     }
