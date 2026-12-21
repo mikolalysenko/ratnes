@@ -1085,3 +1085,167 @@ bus and register proofs to justify the change against every concrete
 step of L, including the event and cost. The straight run still has
 to establish the same closure theorem at its end. The certificate
 format and the v2 step are unchanged.
+
+### RLFT v3 (core)
+
+RLFT v3 (`version = 3`) extends RLFT v2 with rational slopes, two-slot `COMB_ADD`
+and `COMB_MAX` potentials, and periodic grid rounding with half-unit freeze
+awareness (`GridTrack` + `R1Freeze`). It leaves room in the header and record
+layout for future companion tables and slot kinds (`SLOT_SLOW`, `SLOT_BCD`,
+`GF_CAP`, `RangeRec`, `DiffRec`, `SlotRec`), which the core v3 parser cleanly
+rejects.
+
+#### Current scope (staged landing)
+
+- **Proved and active in `crates/lift` (`verify_certificate_v3_claim`):**
+  80-byte `PotRecV3` layout and parser; 8-bit and 16-bit `SLOT_BIN` (`a0 == 0xFFFF`,
+  `a3 == 0xFFFF`); rational slopes (`mul / div`, Rules E1 and E2c Lemmas L1–L4);
+  two-slot `COMB_ADD` (Rule E2a direct and swapped, Rule E2c) and `COMB_MAX`
+  (Rule E2b max-branch splitting, Rule E2c); periodic grid rounding (`GF_GRID`,
+  `GF_UP`, `v3fix`-hardened `GridTrack`, Rule G1); and freeze-aware grid rounding
+  (`GF_FREEZE`, `f_base`, `f_shift`, merged floor via `R1Freeze` half-units,
+  explicit worst-case rejection of mixed endpoints). Versions 1 and 2 delegate
+  to `verify_certificate_v2_claim` with unchanged semantics.
+- **Not yet wired / still to come:**
+  - Default CLI (`liftcheck <rom> <cert>`) and `crates/lift/src/witness.rt` still
+    call `verify_certificate_v2_claim` (only the synthetic test entry
+    `liftcheck check-v3 <rom> <cert>` invokes `verify_certificate_v3_claim` in
+    this stage; the one-line call-site switch follows once 24-bit slots land).
+  - 24-bit `SLOT_BIN` (`a0 < 2048` sub-byte) is rejected by the parser in this
+    stage and lands next.
+  - Non-zero auxiliary header counts, `SLOT_SLOW`, `SLOT_BCD`, and `grid_cap != 0`
+    are rejected.
+
+#### Byte layout
+
+```text
+Offset 0                                       : Header          (64 bytes, version = 3)
+Offset 64                                      : GoalRec[]       (goal_count   *  4 bytes)
+Offset 64 + 4*G                                : MemberRec[]     (member_count * 56 bytes)
+Offset 64 + 4*G + 56*M                         : RamRec[]        (ram_count    *  4 bytes)
+Offset 64 + 4*G + 56*M + 4*R                   : InputNodeRec[]  (input_count  * 16 bytes)
+Offset 64 + 4*G + 56*M + 4*R + 16*I            : TargetRec[]     (target_count *  4 bytes)
+Trailing M * 80 bytes                          : PotRecV3[]      (member_count * 80 bytes)
+```
+
+In the 64-byte header, bytes `0..47` match RLFT v1/v2 with `version = 3` at
+offset `4`; bytes `48..63` reserve four little-endian `u32` counts
+(`range_count`, `diff_count`, `slot_count`, `reserved`), all required to be `0`
+in core v3.
+
+Each `SlotSpecV3` is 24 bytes little-endian (`<BBBBHHHHHII`):
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 1 | `u8` | `kind` | `0 = SLOT_NONE`, `1 = SLOT_BIN` (`≥ 2` rejected in core v3). |
+| 1 | 1 | `u8` | `dir` | `0 = POT_CONST` (iff `SLOT_NONE`), `1 = POT_UP`, `2 = POT_DOWN`. |
+| 2 | 1 | `u8` | `param` | Must be `0` for `SLOT_NONE`/`SLOT_BIN`. |
+| 3 | 1 | `u8` | `slot_flags` | Reserved `0`. |
+| 4 | 2 | `u16` | `mul` | Numerator multiplier (`0` iff `SLOT_NONE`; `1..=65535` for 8/16-bit `SLOT_BIN`). |
+| 6 | 2 | `u16` | `a0` | `0xFFFF` for 8/16-bit `SLOT_BIN` (reserved for sub-byte `< 2048` in 24-bit `SLOT_BIN`); `0` for `SLOT_NONE`. |
+| 8 | 2 | `u16` | `a1` | `SLOT_BIN`: low-byte RAM offset `< 2048`; `0` for `SLOT_NONE`. |
+| 10 | 2 | `u16` | `a2` | `SLOT_BIN`: high-byte RAM offset `< 2048` (distinct from `a1`) or `0xFFFF` (8-bit); `0` for `SLOT_NONE`. |
+| 12 | 2 | `u16` | `a3` | `0xFFFF` for `SLOT_BIN`; `0` for `SLOT_NONE`. |
+| 14 | 2 | `u16` | `pad` | Must be `0`. |
+| 16 | 4 | `u32` | `val_min` | Inclusive entry lower bound on `eval_slot(slot, ram)` (`0` for `SLOT_NONE`). |
+| 20 | 4 | `u32` | `val_max` | Inclusive entry upper bound (`val_min ≤ val_max ≤ word_max(a2)`; `0` for `SLOT_NONE`). |
+
+Each `PotRecV3` is 80 bytes little-endian:
+
+| Offset | Size | Type | Field | Meaning |
+|---:|---:|---|---|---|
+| 0 | 1 | `u8` | `comb_mode` | `0 = COMB_SINGLE`, `1 = COMB_ADD`, `2 = COMB_MAX`. |
+| 1 | 1 | `u8` | `grid_flags` | Bit 0 (`1`): `GF_GRID`; bit 1 (`2`): `GF_FREEZE` (requires `GF_GRID`); bit 2 (`4`): `GF_UP` (requires `GF_GRID`); bits `3..7` must be `0` in core v3. |
+| 2 | 2 | `u16` | `div0` | Positive denominator for slot 0 (`COMB_SINGLE`/`COMB_MAX`) or shared denominator (`COMB_ADD`); `0` iff `COMB_SINGLE` with `SLOT_NONE`. |
+| 4 | 2 | `u16` | `div1` | Positive denominator for slot 1 iff `COMB_MAX`, else `0`. |
+| 6 | 2 | `u16` | `pad0` | Must be `0`. |
+| 8 | 24 | `SlotSpecV3` | `slot0` | Primary value slot. |
+| 32 | 24 | `SlotSpecV3` | `slot1` | Secondary value slot (`SLOT_NONE` iff `COMB_SINGLE`, `SLOT_BIN` iff `COMB_ADD`/`COMB_MAX`). |
+| 56 | 4 | `u32` | `lim0` | `SINGLE`/`MAX`: term 0 scaled limit `L0`; `ADD`: positive numerator offset `L+`. |
+| 60 | 4 | `u32` | `lim1` | `SINGLE`: `0`; `ADD`: negative numerator offset `L-`; `MAX`: term 1 scaled limit `L1`. |
+| 64 | 4 | `u32` | `pre_add` | Pre-grid offset added before grid rounding (`0` if `!GF_GRID`). |
+| 68 | 2 | `u16` | `g_addr` | Periodic counter RAM offset `< 2048` (`0` if `!GF_GRID`). |
+| 70 | 1 | `u8` | `g_period` | Grid period `P ∈ [2, 255]` (`0` if `!GF_GRID`). |
+| 71 | 1 | `u8` | `g_phase` | Target phase `θ ∈ [0, P - 1]` (`0` if `!GF_GRID`). |
+| 72 | 2 | `u16` | `f_addr` | Freeze countdown RAM offset `< 2048`, `f_addr != g_addr` (`0` if `!GF_FREEZE`). |
+| 74 | 1 | `u8` | `f_min` | Inclusive entry lower bound on `ram[f_addr]` (`0` if `!GF_FREEZE`). |
+| 75 | 1 | `u8` | `f_max` | Inclusive entry upper bound (`f_min ≤ f_max`; `0` if `!GF_FREEZE`). |
+| 76 | 1 | `u8` | `grid_cap` | Reserved `0` in core v3. |
+| 77 | 1 | `u8` | `f_base` | Freeze cutoff `a` (`0` if `!GF_FREEZE`). |
+| 78 | 1 | `u8` | `f_shift` | Freeze unit scale `∈ {0, 1}` (`0` if `!GF_FREEZE`). `f_shift == 1` is accepted only for a constant potential (`COMB_SINGLE` with `SLOT_NONE`, so `div0 == 0`) or for a linear one (`COMB_SINGLE` with `SLOT_BIN`, or `COMB_ADD`) with even `div0 = 2v`. `COMB_MAX` with `f_shift == 1` is rejected whatever `div0` is. |
+| 79 | 1 | `u8` | `pad1` | Must be `0`. |
+
+#### Potential value
+
+For an active 8/16-bit `SLOT_BIN`, `eval_slot(s, ram)` is `ram[a1]` (8-bit,
+`a2 == 0xFFFF`) or `ram[a1] + 256 * ram[a2]` (16-bit). Let `term(dir, m, d, L, w)`
+be `floor((L ∸ w*m) / d)` for `POT_UP`, `floor((w*m ∸ L) / d)` for `POT_DOWN`,
+and `0` for `POT_CONST` (`∸` is saturating subtraction in `ℕ`). The inner
+potential `inner(p, w0, w1)` is:
+
+- `COMB_SINGLE`: `term(slot0.dir, slot0.mul, div0, lim0, w0)`
+- `COMB_ADD`: `floor(((lim0 + Σ_{DOWN i} w_i * m_i) ∸ (lim1 + Σ_{UP i} w_i * m_i)) / div0)` (summed before the single truncated subtraction)
+- `COMB_MAX`: `max(term(slot0..., w0), term(slot1..., w1))`
+
+For the outer potential, let `c = pre_add + inner(p, w0, w1)` and define the
+half-unit representation `x = half_units(p, w0, w1)`: when `p` is an active
+`COMB_SINGLE` or `COMB_ADD` with even `div0 = 2v`, `x = 2 * pre_add + floor(N / v)`
+(where `N` is the saturated inner numerator); otherwise `x = 2 * c`. In every
+case `floor(x / 2) = c`.
+
+- If `!GF_GRID`: `pot = h + inner(p, w0, w1)`.
+- If `GF_GRID` and (`!GF_FREEZE` or `f == 0`, **active**):
+  `pot = h + R_dir(g, g_phase, g_period, c)`, where
+  `R_↓(g, θ, P, c) = c + ((g + P - θ) + P - (c % P)) % P` (`!GF_UP`) and
+  `R_↑(g, θ, P, c) = c + ((θ + P - g) + P - (c % P)) % P` (`GF_UP`).
+- If `GF_GRID` and `GF_FREEZE` and `f > 0` (**frozen**): `R_dir` is disabled
+  and the freeze contribution `(f ∸ f_base)` is folded inside the single floor
+  division via `R1Freeze.paused`:
+  - for `f_shift == 1`: `pot = h + floor((x + (f ∸ f_base)) / 2)`. For a linear
+    potential with even `div0`, `R1Freeze.merge` proves this equal to
+    `h + pre_add + floor((N + (div0 >> 1) * (f ∸ f_base)) / div0)`. For a constant
+    potential, `x = 2 * pre_add`, so `pot = h + pre_add + floor((f ∸ f_base) / 2)`;
+  - for `f_shift == 0`: `pot = h + floor((x + 2 * (f ∸ f_base)) / 2) = h + c + (f ∸ f_base)`.
+
+Membership also requires `val_min ≤ eval_slot(s, ram) ≤ val_max` for each active
+slot, `ram[g_addr] < g_period` when `GF_GRID`, and `f_min ≤ ram[f_addr] ≤ f_max`
+when `GF_FREEZE`. `KIND_ZERO` and `all_states_member` must have `COMB_SINGLE`,
+`SLOT_NONE`, and `grid_flags == 0`.
+
+#### Symbolic overlays and per-step obligations
+
+`ExecNodeV3` carries four orthogonal overlays beside `AbsState`: two word
+trackers (`wt0`, `wt1`), an 8-bit freeze tracker `wt_f`, and the `v3fix`-hardened
+periodic counter tracker `GridTrack` (supporting countdown Idiom A `DEC` with
+`P ≤ 128`, countdown Idiom B `LDA; BNE; SEC; SBC #1; STA` with `GS_SYNC_NOWRAP`
+and carry/tag guards, count-up Idioms C1/C2 `INC`/`ADC #1`/`CMP #P`/`BCC`/`STA #0`
+with `a_tag` guards, sync `CMP #k`, `gt_pinned_g0`, and strict tag invalidation).
+
+At a member's stopping boundary, `check_target_slice_v3_cost` performs a sort-free
+3-axis elementary slab sweep over `(wt0, wt1, wt_f)` (splitting on shifted target
+pullbacks and on `f_base` for frozen axes) and discharges each elementary cell via:
+
+- **Inner obligations:** Rule E1 (single-slot matched rational slope), Rule E2a
+  (`COMB_ADD → COMB_ADD` direct or swapped), Rule E2b (`COMB_MAX` source split
+  into both branches), Rule E2c (common synced-slot elimination across any
+  combination of `SINGLE`/`ADD`/`MAX`: GCD-normalized matched slopes via Lemmas
+  L1–L2 and unequal-slope endpoint cross-product via Lemmas L3–L4), and corner
+  monotonicity (`inner_max_on_box ≤ inner_min_on_box + slack`).
+- **Outer obligations (using [`crates/lift/proofs/R1Freeze.antt`](../crates/lift/proofs/R1Freeze.antt) directly):**
+  - *Pure active → pure active:* Rule G1 (`R1Freeze.running` / `grid_round_running_v3`)
+    with `gt_is_sync` and `budget = k_g + q * P`, plus exact `gt_pinned_g0` / box
+    fallback.
+  - *Pure active → pure frozen:* `R1Freeze.enter` (`2*h_src + x + 2*(m - 1) ≤ 2*h_tgt + y + z'_min + 2*k`).
+  - *Pure frozen → pure frozen:* `R1Freeze.during`
+    (`2*h_src + x + z ≤ 2*h_tgt + y + z' + 2*k`, with cutoff fast path `z = 0`
+    when `bf ≤ f_base` and synced freeze drop bound when `af > f_base`).
+  - *Pure frozen → pure active:* `R1Freeze.leave` (`2*h_src + x + z_max ≤ 2*h_tgt + y + 2*k`).
+  - *Mixed endpoint (`af == 0 && bf > 0` or `tf_lo == 0 && tf_hi > 0`):* never
+    assumed pure; checked against the explicit worst-case bound
+    `h_src + max(active_max, frozen_max) ≤ h_tgt + min(active_min, frozen_min) + k`
+    and rejected unless discharged.
+
+`verify_certificate_v3_claim` in [`crates/lift/src/cert_v3.rt`](../crates/lift/src/cert_v3.rt)
+carries the exact `r3` contract of `verify_certificate_v2_claim` (`GameBoundSafe`
+and conditional `DmcSilentBound` tied to `cert_bytes_*`), delegating versions 1
+and 2 to `verify_certificate_v2_claim`.
