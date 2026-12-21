@@ -2528,3 +2528,21 @@ closing call, adjacent copies, and markers between frame ends. The
 application must still justify its definition of a visit, cover the
 relevant initial states, and establish `Short`. An unobserved detour
 that never satisfies the activation tests is outside this conclusion.
+
+### Changing both controller shift bytes at launch
+
+`R1Seeds.checked` reuses the members of an accepted V1 certificate
+for alternative lifted launches. Both shift masks at the initial row
+must be zero. The original launch match supplies the start bit, all
+other constraints and the fact that the masked shift values are zero.
+Every pair of bytes then matches at the same price. Subsequent rows
+are checked in the normal way, including any reads before the next
+controller latch. Acceptance with a narrower initial row is insufficient.
+
+`R1Seeded.lower` applies this result to winning movies on the
+corresponding NES. It replaces only the two stored shift bytes of the
+ordinary launch, then uses the actual console execution from that
+state. It still needs a goal implied by the victory predicate. The
+unchanged startup model and the upper witness remain separate.
+This is a bound for a larger family of modeled initial conditions,
+without a claim about how a specific controller powers up.
