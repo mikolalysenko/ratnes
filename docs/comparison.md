@@ -35,7 +35,7 @@ page; entries marked *unknown* have no version stated in the page text or cell n
 | Nestopia | `1.53.1` (stated in page prose) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | Mesen | unknown (not stated on page) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | BizHawk | `2.3` (in detail header `Bizhawk (2.3)`) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
-| **ratnes** (`tests/expected/*.txt`) | working tree (row-by-row match below) | **40** | **50** | **12** | **46*** | **2*** | **2*** | **152 / 156** | 97.4% (99.3% of 153 judged) |
+| **ratnes** (`tests/expected/*.txt`) | working tree (row-by-row match below) | **40** | **50** | **13** | **46*** | **2*** | **2*** | **153 / 156** | 98.1% (100.0% of 153 judged) |
 
 Notes:
 - All published emulator scores above were re-checked against the fetched page on **2026-12-20**
@@ -46,10 +46,10 @@ Notes:
   and some APU tests because its menu alters power-on palette/APU state before launching a ROM.
 - `*` The TASVideos detail table groups its 156 rows as APU (40), CPU (50), Mapper-specific (13),
   PPU/graphics (47), Miscellaneous (3), Demos (3), which differs slightly from the summary table's
-  `ppu=45, misc=5`. In `ratnes`, **152 pass** (computed row by row from `tools/status.py`:
+  `ppu=45, misc=5`. In `ratnes`, **153 pass** (computed row by row from `tools/status.py`:
   `nmi_sync/demo_ntsc` is in PPU, and `full_palette/flowing_palette`,
   `full_palette/full_palette_smooth`, and `full_nes_palette` are in Demos), **0 fail**,
-  **1 is unsupported** (`exram/mmc5exram`), and **3 are not matched/unjudged** in
+  **0 is unsupported**, and **3 are not matched/unjudged** in
   `tests/expected/` (`tvpassfail/tv`, `PaddleTest3/PaddleTest`, and `full_nes_palette`, a
   separate ROM not equated to `full_palette/full_palette.nes`). `scrolltest/scroll` is judged
   in `tests/expected/pictures.txt`.
@@ -151,7 +151,7 @@ Notes:
 | CPU tests | `nes_instr_test/rom_singles/09-branches` | `pass` | `blargg.txt:nes_instr_test/rom_singles/09-branches.nes` |
 | CPU tests | `nes_instr_test/rom_singles/10-stack` | `pass` | `blargg.txt:nes_instr_test/rom_singles/10-stack.nes` |
 | CPU tests | `nes_instr_test/rom_singles/11-special` | `pass` | `blargg.txt:nes_instr_test/rom_singles/11-special.nes` |
-| Mapper-specific tests | `exram/mmc5exram` | `unsupported` | `blargg.txt:exram/mmc5exram.nes` |
+| Mapper-specific tests | `exram/mmc5exram` | `pass` | `pictures.txt:exram/mmc5exram.nes` |
 | Mapper-specific tests | `mmc3_irq_tests/1.Clocking` | `pass` | `onscreen.txt:mmc3_irq_tests/1.Clocking.nes` |
 | Mapper-specific tests | `mmc3_irq_tests/2.Details` | `pass` | `onscreen.txt:mmc3_irq_tests/2.Details.nes` |
 | Mapper-specific tests | `mmc3_irq_tests/3.A12_clocking` | `pass` | `onscreen.txt:mmc3_irq_tests/3.A12_clocking.nes` |
@@ -280,7 +280,7 @@ Every non-pass among the 147 matched rows in `tests/expected/{blargg,onscreen,pi
 
 | Test ROM | `ratnes` result | FCEUX (old / new, `r2085`) | BizHawk (`2.3`) | Mesen | Nestopia (`1.53.1`) | Nintendulator | puNES | NES (+PowerPak) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `exram/mmc5exram` | `unsupported` (MMC5 not implemented) | **Pass** / **Pass** | **Pass** | **Pass** | **Pass** | **Pass** (0.9.70) | **Pass** | **Pass** |
+| `exram/mmc5exram` | `pass` (was `unsupported`) | **Pass** / **Pass** | **Pass** | **Pass** | **Pass** | **Pass** (0.9.70) | **Pass** | **Pass** |
 | `blargg_ppu_tests_2005.09.15b/power_up_palette` | `pass` (`--power-on-palette blargg-nes`; was `fail $02`) | Fail / Fail ($02) | **Pass** | **Pass** | **Pass** | Fail (0.9.70) | Fail ($02) | Fail (powerpak?) |
 | `scanline/scanline` | `pass` (was `fail frame 120: 0 err px; frame 121: 10 err px in star column`) | **Pass** / **Pass** | Fail | **Pass** | **Pass** | Fail? (0.9.70) [1] | Fail | Test |
 
