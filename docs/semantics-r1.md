@@ -2321,3 +2321,27 @@ lists cost at least the threshold plus that balance, `remaining`
 finds a retained list in every cheaper accepted run. Its observations
 need not be consecutive. Any further bound on that list must still
 allow the intervening play and any state changes it can cause.
+
+### Rechecking only close intervals
+
+`R1Critical` splits an elapsed time argument into two passes. Choose a
+prefix price `p`, a phase reserve `r` and a window `w`. At each cut,
+earned progress is `p − r`. First prove that its rise across **every**
+interval is at most the interval cost. `screen` shows that an interval
+with at least `w` to spare pays that much extra on the whole trace.
+With prices in multiples of a period and a one-period window this
+leaves only intervals meeting the target number of periods exactly.
+The proof compares sums directly, including when a reserve decreases
+or the change in progress is negative.
+
+`bound` checks that the spare amount suffices at the endpoints. The
+remaining obligation concerns the very same trace with every interval
+close to its floor. A joint argument can use correlations across cuts.
+Alternatively `local` checks an additive correction only on close
+intervals. The correction can go down on a return. The two passes
+must use the same partition. Combining separately rounded pieces from
+different partitions would require another proof of the carry.
+
+This result takes a covered trace as input. Its caller still needs to
+cover starts, returns, unexpected exits and early goals, and to justify
+the elapsed costs of the intervals.
