@@ -2186,3 +2186,30 @@ early cannot use this conversion without further evidence.
 The result is `MemberClosed` for one new entry. The new table still
 needs its structural, initial and remaining member checks. This is a
 proof interface. The executable checker continues to visit every row.
+
+### Two comparisons for a change of acceleration
+
+[`R1Speed`](../crates/lift/proofs/R1Speed.antt) uses a velocity estimate
+`v(j) = a + g j + b min(j, r)`. The base acceleration `g` is shared.
+Initial speed `a`, extra acceleration `b` and its duration `r` may
+all change. For the successor estimate `w` with duration `s`, prove
+
+```
+w(0) ≤ v(1)
+w(s) ≤ v(s + 1)
+```
+
+On the interval from zero to `s` the successor is affine and the
+shifted source is the minimum of two affine functions. Both source
+lines dominate at both ends, hence throughout the interval. Beyond
+`s` the successor has only the base acceleration. `below` proves the
+result for every index, including zero durations.
+
+`preserve` rounds each velocity down by a positive scale, applies a
+cap and sums the displacements. If the source cannot reach the finish
+in the allotted steps and the actual move fits the rounded, capped
+`w(0)`, the successor still falls short with one fewer step. When
+the speed cap alone suffices, `distant` needs no comparison between
+profiles. A producer must check the displacement, clock, coverage
+and goal conditions on its transitions. The estimates do not
+specify any particular game's physics.
