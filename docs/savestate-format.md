@@ -163,7 +163,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
 
 1. `board` tag (`u8`, must match ROM mapper):
    - `0`: NROM (mapper 0) — no extra fields
-   - `1`: MMC1 (mapper 1) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`)
+   - `1`: MMC1 (mapper 1) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`), `ppu_a12` (`bool`)
    - `2`: UxROM (mapper 2) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `3`: CNROM (mapper 3) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`), `mmc6_ram_protect` (`<= 15`)
