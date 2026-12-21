@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`7`** (`nes::FORMAT_VERSION`).
+Format version: **`8`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `8`: `out_pipe` in `PPU\0` became two `u16`, each `<= 511`: the palette index of the pixel in front in bits 0-4, and the opaque pixel it covers in bits 5-8. `CART` gained board tags `20` and `21`.
 - Version `7`: added `Mmc3Revision::Mmc6` (`2`) and `mmc6_ram_protect` (`<= 15`) to MMC3 in `CART`; added `power_on_vblank` (`bool`, save only), `power_on_sprite_overflow` (`bool`, save only), and `oam_prerender_copy` (`bool`) to `PPU\0`.
 - Version `6`: replaced `dma.dmc_reload_after_load` with `dma.dmc_after_load` (`<= 3`) and
   `dma.unexpected_dmc_reload` (`bool`) in `CONS`; added `ppudata_read_cooldown` (`<= 6`) and
@@ -42,8 +43,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `7` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `7` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `8` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `8` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -136,7 +137,7 @@ Owner: `crates/ppu/src/state.rt`.
 5. `latch_decay_dots`: `u64`
 6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`, `power_on_vblank`: `bool`, `power_on_sprite_overflow`: `bool`
 7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`
-8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown` (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u8; 2]`, each `<= 31`), `oam_corrupt_pending` (`bool`), `io_latch`, `latch_age` (`[u64; 8]`)
+8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown` (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u16; 2]`, each `<= 511`), `oam_corrupt_pending` (`bool`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)
 11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_oam1_overflow` (`bool`), `eval_oam2_full` (`bool`), `eval_done_mode` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`)
@@ -168,6 +169,9 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `3`: CNROM (mapper 3) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`), `mmc6_ram_protect` (`<= 15`)
    - `5`: AxROM (mapper 7) — `prg_bank` (`<= 7`), `nametable_high` (`bool`), `bus_conflicts` (`bool`)
+   - `6` to `19`: the other boards written before version `8`; `crates/cart/specs/StateCodec.antt` gives each layout
+   - `20`: the single-latch boards — kind tag (`u8`, `latch_kind_tag`), `reg` (`u8`), `aux` (`u8`)
+   - `21`: the register-file boards — kind tag (`u8`, `paged_kind_tag`), `sel` (`u8`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_latch` (`u16`), `irq_pending` (`bool`), `a12_last` (`bool`)
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes

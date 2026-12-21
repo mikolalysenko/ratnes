@@ -627,6 +627,26 @@ class PpuRenderingTests(unittest.TestCase):
         ]
         self._compare_scene(nt0, nt1, pal, [], ctrl=0, mask=0x0A)
 
+    def test_hidden_layer_does_not_cover_the_other(self):
+        # A layer that $2001 has off is transparent: it leaves no hole in the
+        # layer that is on, in front or behind.
+        # https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+        # https://www.nesdev.org/wiki/PPU_rendering#Preface
+        nt0 = [2 + (i % 2) for i in range(960)] + [0xE4] * 64
+        nt1 = [0] * 1024
+        pal = [
+            0x0F, 0x01, 0x11, 0x21, 0x00, 0x06, 0x16, 0x26,
+            0x00, 0x09, 0x19, 0x29, 0x00, 0x0C, 0x1C, 0x2C,
+            0x0F, 0x02, 0x12, 0x22, 0x00, 0x04, 0x14, 0x24,
+            0x00, 0x07, 0x17, 0x27, 0x00, 0x0A, 0x1A, 0x2A,
+        ]
+        oam = [(40, 1, i % 4 | (0x20 if i % 2 else 0), 3 + i * 21) for i in range(8)]
+        oam += [(90, 3, i % 4 | (0x00 if i % 2 else 0x20), 9 + i * 13) for i in range(8)]
+        for mask in (0x0A, 0x0E, 0x08, 0x14, 0x16, 0x10, 0x1E):
+            with self.subTest(mask=f"{mask:02X}"):
+                self.setUp()
+                self._compare_scene(nt0, nt1, pal, oam, mask=mask)
+
     def test_scrolled_background_crossing_nametables(self):
         nt0 = [0] * 1024
         nt1 = [0] * 1024
