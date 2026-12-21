@@ -25,7 +25,7 @@ not a fact about the game.
 | Reset button | Never pressed, one power-on | Reset keeps RAM, so with it the warm-start path of the reset routine is reachable and the row above stops meaning anything. With Reset allowed the question is a different one. |
 | Controllers | Both ports, any of the 256 button combinations at any time, including Left+Right; nothing else on the ports (bits 1 to 4 of a port read are zero) | A standard pad cannot press opposite directions; the port can carry them. The game also polls the second controller. Expansion hardware that drives the other bits is outside the statement. |
 | Clock start | The first frame in which Start is held on either controller, on any CPU cycle of it, whether or not the program reads the port | Waiting at the title screen is free, so the state of the game when Start is pressed (its random numbers, its timers) is chosen by the player. Frames are the movie's own: frame 0 runs from power-on to the first vertical blank. |
-| Clock end | The first frame at whose end `$0770 == 2` and `$075F == 7`; both ends count (`end − start + 1`) | The mode the game enters when the axe in 8-4 is touched. The frame can end in the middle of an instruction; the test is on RAM as it is then. |
+| Clock end | The first frame at whose end `$0770 == 2`, `$075F == 7` and `$075C == 3`; both ends count (`end − start + 1`) | The mode the game enters when the axe in 8-4 is touched, in the eighth world, at its fourth level. The level test excludes a moment after 7-4 when the first two hold but no finish follows (section 2). The frame can end in the middle of an instruction; the test is on RAM as it is then. |
 | Region | NTSC | PAL and Dendy tables are mostly `UNPINNED`; Dendy's `vblank_start_line` (`291`, [#27](https://github.com/mikolalysenko/ratnes/issues/27)) is fixed in `crates/ppu/src/timing.rt:86` and pinned by `tests/test_ppu_regions.py`. |
 | Other power-on parameters | Every `Choice` and `Picture` in `R1Choices.span` | The bound must hold on every console. |
 
@@ -139,6 +139,29 @@ condition true, both included. Two details keep this a lower bound on the consol
 - A frame of the console can end while a handler that overran is still running. So the end
   condition is tested not only when a step ends but at every instruction boundary inside it:
   a step during which the condition may hold at any moment counts as reaching it.
+
+Because the condition is tested inside steps, it must hold at no moment that is not a finish.
+With only the mode and world tests, it does. After 7-4, inside one NMI handler, the world byte
+reaches 7 while the mode is still 2, for 20 instructions (74 CPU cycles). The game then
+switches back to play and loads 8-1. No console frame end has been seen in that moment: it
+closes more than 23,000 CPU cycles before the frame ends. But L tests every instruction
+boundary, so a bound on the two-test goal can never pass the time of a route through 7-4, about
+17,200 frames. The level test removes the moment. The level byte is 0 throughout it and 3 at
+the axe in 8-4. This was checked at all 20 instruction boundaries of nine transitions out of
+world 7, and at the finish of ten whole-game movies.
+
+The game chooses the ending from the world byte alone, so the level test assumes that every
+finish happens at the fourth level. In ordinary play the axe is only there. A run that reached
+the ending anywhere else would be an exploit path and would be timed on its own. Until one of
+two facts is proved (no console frame ends inside the moment after 7-4, or no finish happens
+at another level), the two sides use these tests:
+
+- **Lower bounds** are proved for the mode and world tests, which every finish meets. Each such
+  bound also holds for the three-test goal, whose states are a subset.
+- **The published run** is checked against all three tests: `R1Upper.Goal` and
+  `liftcheck witness` with `--also` ([semantics-r1.md](semantics-r1.md)).
+- `R1Sandwich` gives both from one bracket: the two-test lower bound and the three-test check of
+  the movie.
 
 ### 3. The certificate
 
