@@ -173,6 +173,58 @@ fn zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
     })
 }
 
+// The discarded base read and the wrapped effective read are both RAM.
+fn add_zp(base: u8, idx: AbsByte) -> Option<u8>
+    ensures sem { (a : ℕ) → result ≡ some a → specs.fast.Wrapped base idx a }
+{
+    if !idx.is_exact() {
+        return None;
+    }
+    Some(base.wrapping_add(idx.val))
+}
+
+fn zp_addr(cur: &ExecNode, mode: u8, base: u8) -> Option<u8>
+    requires reads { (mode ≡ 5) ⊎ (mode ≡ 8) }
+    ensures sem { (a : ℕ) → result ≡ some a → specs.fast.ZpIndex cur.now mode base a }
+{
+    if mode == decode::MODE_ZPX_R {
+        add_zp(base, cur.st.regs.x)
+    } else {
+        add_zp(base, cur.st.regs.y)
+    }
+}
+
+fn zp_indexed(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    requires reads { (mode ≡ 5) ⊎ (mode ≡ 8) }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now mode op d
+    }
+{
+    let mut r = cur.st.regs;
+    let pc1 = r.pc.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let Some(a) = zp_addr(cur, mode, b1) else { return None };
+    let value = cur.st.ram_at(a as u16);
+    r.pc = r.pc.wrapping_add(2);
+    let regs = abs_ops::read_one(r, op, value);
+    if !regs.pc_known {
+        return None;
+    }
+    if regs.pc < 0x8000 {
+        return None;
+    }
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(4),
+        store: false,
+        addr: 0,
+        value: AbsByte::unknown(),
+    })
+}
+
 // A zero-page store changes one byte and cannot touch a device.
 fn put_zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
     requires non_empty { 0 < length prg.now }
@@ -330,6 +382,9 @@ fn dispatch(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         → specs.fast.Issued (specs.fast.Dest prg.now cur.now) result
     }
 {
+    if mode == decode::MODE_ZPX_R || mode == decode::MODE_ZPY_R {
+        return zp_indexed(prg, cur, mode, op);
+    }
     if mode <= decode::MODE_IMM {
         short(prg, cur, mode, op)
     } else if mode == decode::MODE_REL {
