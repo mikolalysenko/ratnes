@@ -2073,3 +2073,24 @@ history labels. They must use the same concrete edge, whose cost is counted once
 `lower` gives `GameBoundSafe` and `DmcSilentBound` at the smaller root bound.
 No property of a continuation beyond first exit is needed. The two universal
 step proofs remain obligations. Timing two selected routes cannot supply them.
+
+### Keeping the earlier two-byte lower bound
+
+[`R1Sandwich`](../crates/lift/proofs/R1Sandwich.antt) extracts two
+facts from the same bracket. The movie reaches all three requested
+values. Every legal frame end matching just the first two costs at
+least the lower bound, **provided** `Header` holds. This premise
+checks implication for the goals decoded from the certificate
+bytes. A certificate that needs the level comparison cannot simply
+drop it. Both frame and cycle inputs have this result.
+
+With `R1Upper.Goal`, the first two tests are mode and world. A
+temporary match can make a lower bound harder to prove. It cannot
+invalidate a proved lower bound. For a different definition of a
+finish, `transfer` states the two remaining obligations. Every
+cheaper legal finish must match mode and world at its frame end,
+and the particular replay must finish. The definition may inspect
+the execution history. No converse about arbitrary RAM, first-hit
+assumption for the broader event, or level restriction on competing
+finishes is needed. An event sampled inside a frame would require
+its own relation to the clock.
