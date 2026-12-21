@@ -79,7 +79,9 @@ const HEADER: &str = "\
 # ppu.spr0_hit.sets               rising edges of ppu.sprite0_hit
 # ppu.sprite_8x16_cycles          CPU cycles spent with ppu.ctrl bit 5 set
 # ppu.sprite_overflow.sets        rising edges of ppu.sprite_overflow
-# ppu.vbl_suppressed              rising edges of ppu.suppress_vbl
+# ppu.vbl_suppressed              VBL flags lost to a $2002 read one dot before the set: the
+#                                 set tick ran in the cycle of a read seen at (vblank start, 1)
+#                                 and the flag stayed clear; or a suppress_vbl rising edge
 # ppu.w2000_rendering.s<SSS>.d<DDD> $2000 writes during rendering at (scanline, dot)
 # ppu.w2000_rendering.total       $2000 writes during rendering (visible/pre-render lines)
 # ppu.w2005_rendering.s<SSS>.d<DDD> $2005 writes during rendering at (scanline, dot)
@@ -114,6 +116,7 @@ pub struct CycleSnap {
     render_active_before: bool,
     sup_vbl_before: bool,
     sup_nmi_before: bool,
+    vblanks_before: u64,
     oam_corrupt_before: bool,
     frame_irq_flag_before: bool,
     frame_irq_asserted_before: bool,
@@ -289,6 +292,8 @@ pub struct Coverage {
     spr_ovf_sets: u64,
     sprite_8x16_cycles: u64,
     vbl_suppressed: u64,
+    /// The current cycle's $2002 read landed on (vblank start, 1).
+    vbl_race_read: bool,
     nmi_suppressed: u64,
     oam_corrupt_pending: u64,
     warmup_ignored: u64,
@@ -372,7 +377,7 @@ impl Coverage {
             render_active_on_mid: 0, render_active_off_mid: 0,
             mask_or: 0,
             spr0_hist: vec![0; HIST_LEN], spr0_sets: 0, spr_ovf_sets: 0,
-            sprite_8x16_cycles: 0, vbl_suppressed: 0, nmi_suppressed: 0,
+            sprite_8x16_cycles: 0, vbl_suppressed: 0, vbl_race_read: false, nmi_suppressed: 0,
             oam_corrupt_pending: 0, warmup_ignored: 0,
             ppu_frame_dots: 0, odd_frame_skips: 0, normal_frames: 0,
             apu_enable: [0; 5],
@@ -432,6 +437,7 @@ impl Coverage {
             render_active_before: nes.ppu.rendering_active,
             sup_vbl_before: nes.ppu.suppress_vbl,
             sup_nmi_before: nes.ppu.suppress_nmi,
+            vblanks_before: nes.ppu.vblanks,
             oam_corrupt_before: nes.ppu.oam_corrupt_pending,
             frame_irq_flag_before: nes.apu.frame.irq_flag,
             frame_irq_asserted_before: nes.apu.frame.irq_flag && !nes.apu.frame.irq_inhibit,
@@ -441,6 +447,7 @@ impl Coverage {
         if dmc_abort_now {
             self.dma_dmc_aborts = self.dma_dmc_aborts.wrapping_add(1);
         }
+        self.vbl_race_read = false;
         self.record_bus_access(nes, &snap);
         snap
     }
@@ -605,6 +612,12 @@ impl Coverage {
         let (line, dot, _rend) = self.access_pos(nes, false);
         let g = region_geom(nes.region);
         self.r2002_total = self.r2002_total.wrapping_add(1);
+        // A read one dot before the flag is set keeps it clear, and the PPU drops its
+        // suppress_vbl latch within the same CPU cycle, so a before/after edge misses it.
+        // https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+        if line == g.vblank_start_line && dot == 1 {
+            self.vbl_race_read = true;
+        }
         inc_hist(&mut self.r2002_hist, line, dot);
         let near_set = (line == g.vblank_start_line && dot <= 6)
             || (line == g.visible_lines && dot >= g.dots_per_line - 3);
@@ -749,9 +762,12 @@ impl Coverage {
         if (nes.ppu.ctrl & 0x20) != 0 {
             self.sprite_8x16_cycles = self.sprite_8x16_cycles.wrapping_add(1);
         }
-        if !snap.sup_vbl_before && nes.ppu.suppress_vbl {
+        let vbl_tick = nes.ppu.vblanks != snap.vblanks_before;
+        let vbl_lost = self.vbl_race_read && vbl_tick && !nes.ppu.vblank;
+        if vbl_lost || (!snap.sup_vbl_before && nes.ppu.suppress_vbl) {
             self.vbl_suppressed = self.vbl_suppressed.wrapping_add(1);
         }
+        self.vbl_race_read = false;
         if !snap.sup_nmi_before && nes.ppu.suppress_nmi {
             self.nmi_suppressed = self.nmi_suppressed.wrapping_add(1);
         }

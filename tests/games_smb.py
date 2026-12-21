@@ -103,7 +103,7 @@ class SmbMovie(unittest.TestCase):
             "run", rom,
             "--movie", fm2,
             "--frames", 18400,
-            "--peek", "0770,075F,0760",
+            "--peek", "0770,075F,075C",
             "--time",
             timeout=600,
         )
@@ -112,7 +112,7 @@ class SmbMovie(unittest.TestCase):
         self.assertEqual(int(kv["frames"]), 18400)
         self.assertEqual(peeks.get("0770"), "02")
         self.assertEqual(peeks.get("075F"), "07")
-        self.assertIn("0760", peeks)
+        self.assertEqual(peeks.get("075C"), "03")
 
     def test_movie_alone_stops_at_17867_frames_and_time(self):
         rom, fm2 = self.need_games()
