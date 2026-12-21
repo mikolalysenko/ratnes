@@ -118,7 +118,7 @@ For a claim proved in Lean about `RatnesModel.Cpu`:
    or solely on `[propext]` (from Lean core's `Nat.land`/`Nat.lor`/`Nat.xor`).
 4. **Differential validation against SingleStepTests (`nes6502` v1, commit
    `2f6980a2d95757486c7bee24355c360e40e2a224`):**
-   - `lean/RatnesCheck/Cpu.lean` (`ratnes-cpu-check`) runs each SingleStepTests case
+   - `lean/RatnesCheck/Cpu.lean` (`ratnes-cpu-check`, entry point `lean/RatnesCpuMain.lean`) runs each SingleStepTests case
      against both the pin-level cycle stepper (`CycleStep.core_pins` +
      `CycleStep.core_clock_official` / `Unofficial.core_clock_unoff`) and the Layer 2/3
      pure-memory definitions (`Instructions.exec_instr` + `Cycles.trace_instr`,
