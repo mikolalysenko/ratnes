@@ -23,9 +23,11 @@ open RatnesModel.Cpu.Ops (norm_p)
 open RatnesModel.Cpu.Instructions (Regs State Mem decode_official exec_instr)
 open RatnesModel.Cpu.Cycles (BusOp Read Write trace_instr)
 open RatnesModel.Cpu.CycleStep
-  (Core CpuPhase PhFetch core_pins core_clock_official fetch_core is_official_opcode)
+  (Core CpuPhase PhFetch PhJammed core_pins core_clock_official fetch_core is_official_opcode)
 open RatnesModel.Cpu.Unofficial
-  (decode_unofficial exec_unoff_instr trace_unoff_instr core_clock_unoff is_unoff_opcode)
+  (decode_unofficial exec_unoff_instr trace_unoff_instr core_clock_unoff is_unoff_opcode
+   decode_extra exec_extra_instr trace_extra_instr core_clock_extra is_extra_opcode
+   is_jam_opcode jam_trace)
 
 structure CycleExpect where
   addr : Nat
@@ -62,6 +64,10 @@ def hexWord (n : Nat) : String :=
 
 def isFetchPhase : CpuPhase → Bool
   | PhFetch => true
+  | _ => false
+
+def isJammedPhase : CpuPhase → Bool
+  | PhJammed => true
   | _ => false
 
 def ramLookup : List (Nat × Nat) → Nat → Nat
@@ -176,8 +182,17 @@ def checkArchFinal (st : State) (tc : TestCase) : Except String Unit :=
           go rest
     go tc.finalRam
 
-/-- Run one SingleStepTests case against the exported Lean CPU model. -/
-def checkCase (tc : TestCase) : Except String Unit :=
+/-- SingleStepTests `nes6502` v1 magic constant for `ANE` (`$8B`) and `LXA` (`$AB`).
+Note: the console default for `lxa_magic` is `$FF` (`docs/nondeterminism.md`), which
+differs from SingleStepTests's `$EE`. -/
+def defaultAneMagic : Nat := 0xEE
+def defaultLxaMagic : Nat := 0xEE
+
+/-- Run one SingleStepTests case against the exported Lean CPU model.
+`rdyDropped` is always `false` here because SingleStepTests records single
+instructions without DMA stalls on the preceding dummy read. -/
+def checkCaseWith (aneMagic lxaMagic : Nat) (tc : TestCase) : Except String Unit :=
+  let rdyDropped := false
   let initRegs : Regs := {
     a := tc.initA,
     x := tc.initX,
@@ -190,15 +205,24 @@ def checkCase (tc : TestCase) : Except String Unit :=
   let opByte := ramLookup tc.initRam tc.initPc
   let official := is_official_opcode opByte
   let unoff := is_unoff_opcode opByte
-  if !official && !unoff then
+  let extra := is_extra_opcode opByte
+  if !official && !unoff && !extra then
     Except.error s!"unspecified opcode {hexByte opByte} (not in specs/Instructions or specs/Unofficial)"
   else
-    let stepClock := if official then core_clock_official else core_clock_unoff
+    let stepClock :=
+      if official then core_clock_official
+      else if unoff then core_clock_unoff
+      else core_clock_extra aneMagic lxaMagic rdyDropped
+    let isJam := extra && is_jam_opcode opByte
     match runTraceCycles stepClock tc.cycles 0 initCore tc.initRam with
     | Except.error e => Except.error e
     | Except.ok (finalCore, finalRam) =>
-      if !isFetchPhase finalCore.phase then
-        Except.error "instruction did not end where the trace does"
+      let termOk := if isJam then isJammedPhase finalCore.phase else isFetchPhase finalCore.phase
+      if !termOk then
+        if isJam then
+          Except.error "JAM instruction did not end in PhJammed"
+        else
+          Except.error "instruction did not end where the trace does"
       else
         match checkFinalRegs finalCore tc with
         | Except.error e => Except.error e
@@ -216,13 +240,26 @@ def checkCase (tc : TestCase) : Except String Unit :=
                 match checkTraceOps 0 (trace_instr st0 instr) tc.cycles with
                 | Except.error e => Except.error e
                 | Except.ok () => checkArchFinal (exec_instr st0 instr) tc
-            else
+            else if unoff then
               match decode_unofficial opByte with
               | none => Except.error "internal: decode_unofficial returned none"
               | some instr =>
                 match checkTraceOps 0 (trace_unoff_instr st0 instr) tc.cycles with
                 | Except.error e => Except.error e
                 | Except.ok () => checkArchFinal (exec_unoff_instr st0 instr) tc
+            else
+              match decode_extra opByte with
+              | none => Except.error "internal: decode_extra returned none"
+              | some instr =>
+                let trace :=
+                  if isJam then jam_trace tc.initPc tc.cycles.length
+                  else trace_extra_instr rdyDropped st0 instr
+                match checkTraceOps 0 trace tc.cycles with
+                | Except.error e => Except.error e
+                | Except.ok () => checkArchFinal (exec_extra_instr aneMagic lxaMagic rdyDropped st0 instr) tc
+
+def checkCase (tc : TestCase) : Except String Unit :=
+  checkCaseWith defaultAneMagic defaultLxaMagic tc
 
 -- ---------------------------------------------------------------------------
 -- Binary `CCHK` v1 stream reader (matches `tools/cpucheck/src/main.rt`)
@@ -337,7 +374,20 @@ def readAllStdin : IO ByteArray := do
     acc := acc ++ chunk
   return acc
 
-def runStream (buf : ByteArray) (maxErrors : Nat := 50) : IO (Nat × Nat × Array Nat × Array Nat) := do
+def parseHexByte (s : String) : Option Nat :=
+  let digits := s.toList
+  let parseDigit (c : Char) : Option Nat :=
+    if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
+    else if 'a' ≤ c && c ≤ 'f' then some (10 + c.toNat - 'a'.toNat)
+    else if 'A' ≤ c && c ≤ 'F' then some (10 + c.toNat - 'A'.toNat)
+    else none
+  match digits with
+  | [] => none
+  | _ => digits.foldlM (fun acc c => do let d ← parseDigit c; pure (acc * 16 + d)) 0
+
+def runStream (buf : ByteArray) (maxErrors : Nat := 50)
+    (aneMagic : Nat := defaultAneMagic) (lxaMagic : Nat := defaultLxaMagic) :
+    IO (Nat × Nat × Array Nat × Array Nat) := do
   let cur0 ← match parseHeader buf with
     | Except.ok c => pure c
     | Except.error msg => throw (IO.userError msg)
@@ -355,7 +405,7 @@ def runStream (buf : ByteArray) (maxErrors : Nat := 50) : IO (Nat × Nat × Arra
       total := total + 1
       let op := tc.opcode % 256
       opTotal := opTotal.set! op (opTotal[op]! + 1)
-      match checkCase tc with
+      match checkCaseWith aneMagic lxaMagic tc with
       | Except.ok () =>
         opPass := opPass.set! op (opPass[op]! + 1)
       | Except.error reason =>
@@ -373,12 +423,29 @@ end RatnesCheck.Cpu
 builds can collide on its object file. -/
 def RatnesCheck.Cpu.runCli (args : List String) : IO UInt32 := do
   let mut summary := false
+  let mut aneMagic := RatnesCheck.Cpu.defaultAneMagic
+  let mut lxaMagic := RatnesCheck.Cpu.defaultLxaMagic
   let mut files : List String := []
-  for a in args do
-    if a == "--summary" then
+  let mut rest := args
+  while !rest.isEmpty do
+    match rest with
+    | "--summary" :: tail =>
       summary := true
-    else
+      rest := tail
+    | "--ane-magic" :: val :: tail =>
+      match RatnesCheck.Cpu.parseHexByte val with
+      | some n => aneMagic := n % 256
+      | none => throw (IO.userError s!"ratnes-cpu-check: bad --ane-magic value: {val}")
+      rest := tail
+    | "--lxa-magic" :: val :: tail =>
+      match RatnesCheck.Cpu.parseHexByte val with
+      | some n => lxaMagic := n % 256
+      | none => throw (IO.userError s!"ratnes-cpu-check: bad --lxa-magic value: {val}")
+      rest := tail
+    | a :: tail =>
       files := files ++ [a]
+      rest := tail
+    | [] => break
 
   let mut totalAll : Nat := 0
   let mut failedAll : Nat := 0
@@ -392,7 +459,8 @@ def RatnesCheck.Cpu.runCli (args : List String) : IO UInt32 := do
       files.mapM (fun path => IO.FS.readBinFile ⟨path⟩)
 
   for buf in buffers do
-    let (tot, fl, ot, op) ← RatnesCheck.Cpu.runStream buf (if summary then 0 else 50)
+    let (tot, fl, ot, op) ←
+      RatnesCheck.Cpu.runStream buf (if summary then 0 else 50) aneMagic lxaMagic
     totalAll := totalAll + tot
     failedAll := failedAll + fl
     for i in [:256] do
