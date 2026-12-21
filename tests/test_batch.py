@@ -557,6 +557,39 @@ class StraightTests(unittest.TestCase):
                 for wrong in (dict(a=(0x52, 255)), dict(y=(0xAC, 255))):
                     self.check_step(False, code, {**post, **wrong}, source=src, elapsed=14)
 
+    def test_indirect_y_reads(self):
+        # The high byte for ($ff),Y comes from $00. Using $0100
+        # instead would return $aa. The real operand is mirrored RAM.
+        code = bytes.fromhex("b1 ff ea")
+        for mask in (0xF0, 0xFF):
+            value = (0x53 & mask, mask)
+            ram = [(0, 0x1F, 255), (1, 0, 255), (2, 0xAA, 255),
+                   (255, 0, 255), (256, 0, 255), (0x702, *value)]
+            src = dict(ram=ram, y=(2, 255))
+            post = dict(a=value, ram=ram, y=(2, 255))
+            self.check_step(True, code, post, source=src, elapsed=7)
+            self.check_step(False, code, post, source=src, elapsed=6)
+            self.check_step(False, code, dict(a=(0xAA, 255)), source=src, elapsed=7)
+        # ($20),Y addresses $8040, the instruction itself in PRG.
+        code = bytes.fromhex("b1 20 ea")
+        src = dict(y=(2, 255), ram=[(1, 0, 255), (32, 0x3E, 255), (33, 0x80, 255)])
+        self.check_step(True, code, dict(a=(0xB1, 255)), source=src, elapsed=7)
+        self.check_step(False, code, dict(a=(0x20, 255)), source=src, elapsed=7)
+
+    def test_indirect_y_fallback(self):
+        # Crossing from $07ff to $0800 costs one more read.
+        code = bytes.fromhex("b1 20 ea")
+        src = dict(y=(1, 255), ram=[(0, 0x45, 255), (1, 0, 255),
+                                   (32, 255, 255), (33, 7, 255), (0x7FF, 0x67, 255)])
+        self.check_step(True, code, dict(a=(0x45, 255)), source=src, elapsed=8)
+        self.check_step(False, code, dict(a=(0x45, 255)), source=src, elapsed=7)
+        self.check_step(False, code, dict(a=(0x67, 255)), source=src, elapsed=8)
+        # A partial Y selects two distinct bytes. Neither exact target suffices.
+        src = dict(y=(0, 254), ram=[(1, 0, 255), (32, 0x40, 255), (33, 0, 255),
+                                   (64, 4, 255), (65, 5, 255)])
+        for value in (4, 5):
+            self.check_step(False, code, dict(a=(value, 255)), source=src, elapsed=8)
+
     def test_indexed_absolute_reads(self):
         # LDA $1f00,X ends at $1fff, LDX $803f,Y reads the first opcode.
         code = bytes.fromhex("bd 00 1f be 3f 80 ea")

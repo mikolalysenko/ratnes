@@ -532,6 +532,55 @@ fn address(cur: &ExecNode, mode: u8, base: u16) -> Option<u16>
     }
 }
 
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// https://www.nesdev.org/6502_cpu.txt (indirect indexed reads)
+// Fetch both pointer bytes in zero page, including the $ff to $00 wrap.
+fn pointer_word(prg: &[u8], cur: &ExecNode, ptr: u8) -> Option<u16>
+    requires non_empty { 0 < length prg.now }
+    ensures sem { (a : ℕ) → result ≡ some a → specs.fast.PointerWord prg.now cur.now ptr a }
+{
+    let next = ptr.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, ptr as u16) else { return None };
+    let Some(b2) = abs_step::read_exact_code(prg, &cur.st, next as u16) else { return None };
+    Some(abs_step::u16_of(b1, b2))
+}
+
+// A crossed page would require an additional read. Leave it to the
+// general bus, along with I/O, unknown pointer bytes and uncertain Y.
+fn indirect_y(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now 22 op d
+    }
+{
+    let mut r = cur.st.regs;
+    let pc1 = r.pc.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let Some(base) = pointer_word(prg, cur, b1) else { return None };
+    let Some(addr) = indexed(base, r.y) else { return None };
+    let Some(value) = operand(prg, cur, addr) else { return None };
+    r.pc = r.pc.wrapping_add(2);
+    let regs = abs_ops::read_one(r, op, value);
+    if !regs.pc_known {
+        return None;
+    }
+    if regs.pc < 0x8000 {
+        return None;
+    }
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(5),
+        store: false,
+        pair: false,
+        addr2: 0,
+        value2: AbsByte::unknown(),
+        addr: 0,
+        value: AbsByte::unknown(),
+    })
+}
+
 fn absolute(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
     requires non_empty { 0 < length prg.now }
     requires ready { specs.fast.Ready cur.now }
@@ -736,6 +785,9 @@ fn dispatch(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         → specs.fast.Issued (specs.fast.Dest prg.now cur.now) result
     }
 {
+    if mode == decode::MODE_IZY_R {
+        return indirect_y(prg, cur, op);
+    }
     if mode == decode::MODE_ZP_RMW {
         return modify_zp(prg, cur, op);
     }
