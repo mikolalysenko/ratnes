@@ -1134,3 +1134,92 @@ class CheckpointTests(unittest.TestCase):
             report = lift.run_liftcheck(gated_game(), opening_game(), args)
             self.assertNotEqual(report.returncode, 0, args)
             self.assertFalse(report.stdout)
+
+
+def waiting_game(**decoy):
+    """The first increment must reach the reset loop before a second increment."""
+    dag, targets = lift.build_pad0_bit_dag(start_targets=[4, 5], no_start_targets=[3, 4])
+    free, paid = lift.TB_FALSE, lift.TB_TRUE
+
+    def handler(cost, started):
+        node = lift.nmi_entry_member(cost, 0, [], started=started, input_root=0, idle_pc=0x8014)
+        # Starting inside an interrupt, UNTIL_RTI would first wait
+        # for another NMI. Stop at the current return instead.
+        node["kind"] = lift.KIND_UNTIL_PC
+        node["stop_pc"] = 0x8014
+        return node
+
+    def loop(cost, started, count):
+        return lift.member_rec(
+            h=cost, started=started, kind=lift.KIND_UNTIL_NMI, pc=0x8014,
+            s=(255, 255), p=(4, 4) if count else (0xA4, 255),
+            nmi_enabled=paid, nmi_pending=free, nmi_inhibit=free, strobe=free, dmc_active=free,
+            min_until_tick=1, ram=[(0, count, 255), (1, 0, 255)], default_targets=[1, 2])
+
+    members = [
+        lift.power_on_member(h=5, targets=[1, 2], started=free),
+        handler(5, free), handler(4, paid),
+        loop(5, free, 0), loop(4, paid, 0), loop(6, paid, 1),
+    ]
+    if decoy:
+        # Keep the real route and its targets unchanged. A second eligible
+        # candidate has to be checked even if the movie never uses that row.
+        extra = loop(6, paid, 1)
+        extra.update(decoy)
+        members.append(extra)
+    members.append(lift.all_states_member())
+    return lift.pack_cert(5, [(1, 1, 255)], members, wait_for_start=True,
+                          require_dmc_silent=True, max_nodes=16384,
+                          input_nodes=dag, extra_targets=targets)
+
+
+class WaitingTests(unittest.TestCase):
+    args = ("--via-idle", *CheckpointTests.args[1:])
+
+    def test_frame_receipt(self):
+        rom = gated_game()
+        raw = waiting_game()
+        meta, pages = pack(raw)
+        for report in (lift.run_liftcheck(rom, raw, self.args), invoke(rom, meta, pages, *self.args)):
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertFalse(report.stderr)
+            self.assertTrue(report.stdout.startswith("via before=5 "))
+            self.assertIn(" checkpoint=0000&FF=01,0001&FF=00 ", report.stdout)
+            self.assertTrue(report.stdout.strip().endswith(" initial_shifts=any sampled=frame"))
+            self.assertNotIn("accepted", report.stdout)
+            self.assertNotIn("bound", report.stdout)
+
+    def test_frame_admission(self):
+        rom = gated_game()
+        for name, change in [
+            ("NMI disabled", dict(nmi_enabled=lift.TB_FALSE)),
+            ("pending NMI", dict(nmi_pending=lift.TB_TRUE)),
+            ("no tick delay", dict(min_until_tick=0)),
+            ("IRQ enabled", dict(p=(0, 4))),
+            ("unknown IRQ", dict(p=(0, 0))),
+            ("wrong opcode", dict(pc=0x8015)),
+            ("RAM", dict(pc=0x0014)),
+            ("end of ROM", dict(pc=0xFFFE)),
+        ]:
+            with self.subTest(name=name):
+                self.cpu_only(rom, waiting_game(**change))
+
+    def cpu_only(self, rom, raw):
+        cpu = lift.run_liftcheck(rom, raw, CheckpointTests.args)
+        self.assertEqual(cpu.returncode, 0, cpu.stderr)
+        self.assertNotIn("sampled=", cpu.stdout)
+        sample = lift.run_liftcheck(rom, raw, self.args)
+        self.assertEqual(sample.returncode, 1, sample.stdout)
+        self.assertFalse(sample.stdout)
+        self.assertIn("checkpoint", sample.stderr)
+
+    def test_jump_destination_and_conflicting_options(self):
+        rom = bytearray(gated_game())
+        # A separate candidate with a jump one byte past itself. The real
+        # waiting instruction remains available to all interior paths.
+        rom[16+0x180:16+0x183] = bytes.fromhex("4C 81 81")
+        self.cpu_only(bytes(rom), waiting_game(pc=0x8180))
+        for key in ("--via", "--via-idle"):
+            report = lift.run_liftcheck(bytes(rom), waiting_game(), (*self.args, key, self.args[1]))
+            self.assertNotEqual(report.returncode, 0)
+            self.assertFalse(report.stdout)

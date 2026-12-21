@@ -2,13 +2,14 @@
 //! certificate. Thread creation is confined to the host.
 #![dialect(Rust)]
 
-use crate::abs::{AbsState, TB_TRUE};
+use crate::abs::{AbsState, TB_FALSE, TB_TRUE};
 use crate::abs_step::StepOut;
 use crate::cert::{
-    Certificate, CertError, GoalRec, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT,
+    Certificate, CertError, GoalRec, MemberRec, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT,
     check_all_states_member_raw, check_init_member_raw, check_member_split_raw,
     check_member_stepped_raw, member_to_abs_state_raw, new_worklist, parse_cert_tables, validate_structure_raw,
 };
+use crate::state::prg_read;
 use crate::cert_packed::{page_offsets, validate};
 
 ghost { from native.List use get_elem? };
@@ -228,6 +229,7 @@ pub struct Via {
     pub flags: u16,
     pub silent: bool,
     pub goals: Vec<GoalRec>,
+    pub sampled: bool,
 }
 
 // Demand exact mask equality at each requested address. Reading a
@@ -274,13 +276,34 @@ fn cut(p: &Plan, i: usize, delay: u32) -> bool
     (m.h as u64) + (delay as u64) <= (p.cert.bound_t as u64)
 }
 
+// Restrict the short persistence rule to a ROM self jump. No
+// controller or output assumption is needed while it is running.
+fn idle(prg: &[u8], m: MemberRec) -> bool
+    requires image { 0 < length prg.now }
+    ensures yes { result ≡ true → specs.batch.IdleRow prg.now m }
+{
+    let pc = m.pc;
+    if !m.pc_known || pc < 0x8000 || pc > 0xFFFD {
+        return false;
+    }
+    if m.nmi_enabled != TB_TRUE || m.nmi_pending != TB_FALSE || m.min_until_tick == 0 {
+        return false;
+    }
+    if m.p.mask != 4 || m.p.val != 4 || prg_read(prg, pc) != 0x4C {
+        return false;
+    }
+    let lo = prg_read(prg, pc + 1) as u32;
+    let hi = prg_read(prg, pc + 2) as u32;
+    lo + 256 * hi == pc as u32
+}
+
 fn opening(
-    prg: &[u8], data: &[u8], p: &Plan, delay: u32, gs: &[GoalRec], hints: &[u8],
+    prg: &[u8], data: &[u8], p: &Plan, delay: u32, gs: &[GoalRec], sampled: bool, hints: &[u8],
 ) -> Result<(), CertError>
     requires checked { specs.batch.Valid prg.now data.now p.now }
     ensures prefix {
         result ≡ Ok tt →
-        specs.batch.Partial prg.now data.now p.now delay gs.now (length p.now.cert.members)
+        specs.batch.Partial prg.now data.now p.now delay gs.now sampled (length p.now.cert.members)
     }
 {
     let mut wl = new_worklist();
@@ -290,7 +313,7 @@ fn opening(
     while i < p.cert.members.len() {
         if cut(p, i, delay) {
             let a = member_to_abs_state_raw(&p.cert, data, p.off, p.count, p.raw, i);
-            if !tagged(&a, gs) {
+            if !tagged(&a, gs) || (sampled && !idle(prg, p.cert.members[i])) {
                 return Err(CertError::BadMask);
             }
             seen = true;
@@ -306,16 +329,18 @@ fn opening(
 }
 
 fn stamp(
-    prg: &[u8], meta: &[u8], data: &[u8], p: Plan, gs: &[GoalRec], delay: u32, any_shifts: bool,
+    prg: &[u8], meta: &[u8], data: &[u8], p: Plan, gs: &[GoalRec], delay: u32, any_shifts: bool, sampled: bool,
 ) -> Via
     requires header { specs.batch.Ready prg.now meta.now data.now p }
     requires asked {
         (p.cert.wait_for_start ≡ true) × (any_shifts ≡ true → specs.batch.Free p.cert)
-        × specs.batch.Partial prg.now data.now p delay gs.now (length p.cert.members)
+        × specs.batch.Partial prg.now data.now p delay gs.now sampled (length p.cert.members)
     }
     ensures relative { specs.batch.Relative prg.now meta.now data.now gs.now delay any_shifts result }
+    ensures kind { result.sampled ≡ sampled }
 {
     Via {
+        sampled,
         before: p.cert.bound_t,
         flags: p.flags,
         silent: p.cert.require_dmc_silent,
@@ -327,13 +352,14 @@ fn stamp(
 /// header carries neither a global lower bound nor a DMC silence proof.
 pub fn via(
     prg: &[u8], meta: &[u8], data: &[u8], raw: bool, gs: &[GoalRec],
-    delay: u32, any_shifts: bool, hints: &[u8],
+    delay: u32, any_shifts: bool, sampled: bool, hints: &[u8],
 ) -> Result<Via, CertError>
     requires same { raw ≡ true → data.now ≡ meta.now }
     ensures relative {
         (v : types.batch-Via) → result ≡ Ok v →
         specs.batch.Relative prg.now meta.now data.now gs.now delay any_shifts v
     }
+    ensures kind { (v : types.batch-Via) → result ≡ Ok v → v.sampled ≡ sampled }
 {
     let p = prepare(prg, meta, data, raw)?;
     if !p.cert.wait_for_start || delay == 0 || delay >= p.cert.bound_t || gs.is_empty() {
@@ -342,6 +368,6 @@ pub fn via(
     if any_shifts && !free_shifts(&p) {
         return Err(CertError::BadInitMember);
     }
-    opening(prg, data, &p, delay, gs, hints)?;
-    Ok(stamp(prg, meta, data, p, gs, delay, any_shifts))
+    opening(prg, data, &p, delay, gs, sampled, hints)?;
+    Ok(stamp(prg, meta, data, p, gs, delay, any_shifts, sampled))
 }
