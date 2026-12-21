@@ -410,7 +410,7 @@ Every module in `crates/lift/src/` is `#![total]`, plain data, zero IO, zero
   `$4014` OAM DMA cycles, and `min_until_tick`.
 - [`crates/lift/src/abs_ops.rt`](../crates/lift/src/abs_ops.rt): sound
   non-forking bit-level transfer functions for all 151 official 6502 opcodes
-  (`abs_add8` 8-bit ripple-carry unifying `ADC`/`SBC`/`CMP`/`CPX`/`CPY`/`INC`/
+  (`abs_add8` masked byte addition unifying `ADC`/`SBC`/`CMP`/`CPX`/`CPY`/`INC`/
   `DEC`/`INX`/`INY`/`DEX`/`DEY`, exact bit-level logical/shift/rotate/`BIT`/
   `PHP`/`PLP`/`PLA`/flag updates, 3-valued `abs_branch_taken`, and
   `abs_refine_branch`).

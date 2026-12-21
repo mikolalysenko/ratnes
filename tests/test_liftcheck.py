@@ -1126,6 +1126,48 @@ class LiftCheckTests(unittest.TestCase):
         self.assertEqual(res_allow.returncode, 0, res_allow.stderr)
         self.assertAccepted(res_allow, 1)
 
+    def test_masked_addition_digits_and_flags(self):
+        # Expand two independent sets of unknown input bits. A successful
+        # certificate must keep all fixed result bits and both fixed flags.
+        for a, ua, b, ub, carry in [
+            (0x70, 0x0F, 0x10, 0x00, 0),  # sign change, positive overflow
+            (0x90, 0x02, 0xA0, 0x04, 0),  # negative overflow and carry
+            (0x7E, 0x01, 0x81, 0x00, 1),  # inclusive carry threshold
+            (0x24, 0x05, 0x33, 0x08, 1),  # unknown digits in both inputs
+            (0xFE, 0x01, 0x00, 0x00, 1),  # either carry is possible
+        ]:
+            with self.subTest(a=a, ua=ua, b=b, ub=ub, carry=carry):
+                xs = [a | x for x in range(256) if x & ~ua == 0]
+                ys = [b | y for y in range(256) if y & ~ub == 0]
+                values = [x + y + carry for x in xs for y in ys]
+                mask = 0xFF
+                for v in values:
+                    mask &= ~(values[0] ^ v)
+                c = {v >= 256 for v in values}
+                v = {bool(~(x ^ y) & (x ^ (x + y + carry)) & 128) for x in xs for y in ys}
+                boot = power_on_member(h=1, targets=[1])
+                boot["ram"] = [(0, 0, 255 ^ ua), (1, 0, 255), (2, 0, 255 ^ ub)]
+                cert = pack_cert(1, [(1, 1, 255)], [boot, all_states_member()], require_dmc_silent=True)
+                code = [
+                    0xA5, 2, 0x09, b, 0x85, 2,  # LDA $02, ORA #b, STA $02
+                    0xA5, 0, 0x09, a,           # LDA $00, ORA #a
+                    0x38 if carry else 0x18, 0x65, 2,  # SEC/CLC, ADC $02
+                ]
+                bad = [0xA9, 1, 0x85, 1]
+                if len(c) == 1:
+                    code += [0xB0 if True in c else 0x90, 4] + bad
+                if len(v) == 1:
+                    code += [0x70 if True in v else 0x50, 4] + bad
+                code += [0x29, mask, 0xC9, values[0] & mask, 0xF0, 4] + bad
+                end = len(code) + 5
+                code += [0xA9, 0x80, 0x8D, 0x00, 0x20, 0x4C, end, 0x80]
+                self.assertAccepted(run_liftcheck(make_rom(bytes(code), b"\x40"), cert), 1)
+                # Reverse the comparison branch so the same inputs reach the goal.
+                code[-14] = 0xD0
+                miss = run_liftcheck(make_rom(bytes(code), b"\x40"), cert)
+                self.assertEqual(miss.returncode, 1, miss.stderr)
+                self.assertIn("goal may hold", miss.stderr)
+
     def test_unknown_izy_and_masked_ram_read(self):
         """Read-only LDA ($00),Y with unknown ZP pointer and LDA $0400,Y masked RAM read."""
         goals = [(0x0005, 0x01, 0xFF)]
