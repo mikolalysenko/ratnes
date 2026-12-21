@@ -83,6 +83,9 @@ pub struct Options {
     pub board_revision: Option<String>,
     /// Override power-on palette RAM preset (`zero` or `blargg-nes`; default `zero`).
     pub power_on_palette: Option<String>,
+    /// Override PPU power-on/reset write-lockout warm-up (`on` or `off`; default `on`).
+    /// https://www.nesdev.org/wiki/PPU_power_up_state
+    pub ppu_warmup: Option<String>,
 }
 
 impl Options {
@@ -115,6 +118,7 @@ impl Options {
             region: None,
             board_revision: None,
             power_on_palette: None,
+            ppu_warmup: None,
         }
     }
 }
@@ -126,6 +130,8 @@ struct RunState {
     total_master: u64,
     recorded: Vec<Frame>,
     recorded_events: Vec<CycleEvent>,
+    recorded_flat: Vec<CycleEvent>,
+    record_flat: bool,
     resampler: Option<crate::wav::Resampler>,
     trace_lines: String,
     /// Whether the cycle before this one was also an opcode fetch: then the
@@ -195,16 +201,25 @@ fn parse_event_options(
     Ok((splits, intervals))
 }
 
+/// Console-level CLI overrides applied after every `Nes::power_on` (initial boot
+/// and movie power cycles).
+#[derive(Clone, Copy)]
+struct HardwareOverrides {
+    revision: Option<Mmc3Revision>,
+    palette: Option<u8>,
+    ppu_warmup: Option<bool>,
+}
+
 /// Apply what the options change in the console after power-on, in this order: the board
-/// revision, the power-on palette, then the battery-backed RAM read from `--save-ram`.
+/// revision, the power-on palette, the PPU warm-up lock setting, then `--save-ram`.
 fn apply_power_on_options(
     nes: &mut Nes,
     options: &Options,
-    revision_override: Option<Mmc3Revision>,
-    palette_override: Option<u8>,
+    overrides: HardwareOverrides,
 ) -> bool {
-    apply_board_revision(nes, revision_override);
-    apply_power_on_palette(nes, palette_override);
+    apply_board_revision(nes, overrides.revision);
+    apply_power_on_palette(nes, overrides.palette);
+    apply_ppu_warmup(nes, overrides.ppu_warmup);
     if let Some(ref path) = options.save_ram {
         if options.blargg {
             crate::say("ratnes: --save-ram cannot be used with --blargg\n");
@@ -215,6 +230,18 @@ fn apply_power_on_options(
         }
     }
     true
+}
+
+fn resolve_overrides(options: &Options, loaded_movie: Option<&Movie>) -> Result<HardwareOverrides, ()> {
+    let revision = parse_board_revision(options.board_revision.as_deref())?;
+    let palette_cli = parse_power_on_palette(options.power_on_palette.as_deref())?;
+    let movie_palette = match loaded_movie {
+        Some(m) => Some(m.header.power_on.palette),
+        None => None,
+    };
+    let palette = resolve_power_on_palette(palette_cli, movie_palette);
+    let ppu_warmup = parse_ppu_warmup(options.ppu_warmup.as_deref())?;
+    Ok(HardwareOverrides { revision, palette, ppu_warmup })
 }
 
 pub fn run(options: &Options) -> ExitCode {
@@ -258,19 +285,10 @@ pub fn run(options: &Options) -> ExitCode {
         Ok(r) => r,
         Err(()) => return ExitCode::FAILURE,
     };
-    let revision_override = match parse_board_revision(options.board_revision.as_deref()) {
-        Ok(rev) => rev,
+    let overrides = match resolve_overrides(options, loaded_movie.as_ref()) {
+        Ok(o) => o,
         Err(()) => return ExitCode::FAILURE,
     };
-    let palette_override = match parse_power_on_palette(options.power_on_palette.as_deref()) {
-        Ok(p) => p,
-        Err(()) => return ExitCode::FAILURE,
-    };
-    let movie_palette = match &loaded_movie {
-        Some(m) => Some(m.header.power_on.palette),
-        None => None,
-    };
-    let effective_palette = resolve_power_on_palette(palette_override, movie_palette);
     let movie_region = match &loaded_movie {
         Some(m) => Some(m.header.region),
         None => None,
@@ -293,7 +311,7 @@ pub fn run(options: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if !apply_power_on_options(&mut nes, options, revision_override, effective_palette) {
+    if !apply_power_on_options(&mut nes, options, overrides) {
         return ExitCode::FAILURE;
     }
 
@@ -308,8 +326,7 @@ pub fn run(options: &Options) -> ExitCode {
         &image,
         power_on,
         effective_region,
-        revision_override,
-        effective_palette,
+        overrides,
         loaded_movie.as_ref(),
         options,
         split_specs,
@@ -440,6 +457,31 @@ pub(crate) fn parse_power_on_palette(name: Option<&str>) -> Result<Option<u8>, (
 pub(crate) fn apply_power_on_palette(nes: &mut Nes, palette_override: Option<u8>) {
     if let Some(id) = palette_override {
         let _ = nes.ppu.set_power_on_palette_by_id(id);
+    }
+}
+
+pub(crate) fn parse_ppu_warmup(name: Option<&str>) -> Result<Option<bool>, ()> {
+    match name {
+        None => Ok(None),
+        Some("on") => Ok(Some(true)),
+        Some("off") => Ok(Some(false)),
+        Some(other) => {
+            crate::say(&format!(
+                "ratnes: unknown --ppu-warmup '{}' (expected on or off)\n",
+                other
+            ));
+            Err(())
+        }
+    }
+}
+
+/// Applies the PPU warm-up lockout parameter (`Ppu::warmup_enabled` / `warming_up`).
+/// Default (`None` / `on`) keeps `Ppu::power_on`'s 2C02G/NES-001 cold-boot lockout;
+/// `off` models a pre-warmed PPU (Famicom RC-delayed CPU `/RST`, NES-101, or flashcart menu).
+/// https://www.nesdev.org/wiki/PPU_power_up_state
+pub(crate) fn apply_ppu_warmup(nes: &mut Nes, warmup_override: Option<bool>) {
+    if let Some(enabled) = warmup_override {
+        nes.ppu.set_warmup_enabled(enabled);
     }
 }
 
@@ -714,15 +756,14 @@ fn apply_cycle_events(
     image: &[u8],
     power_on: PowerOn,
     region: Region,
-    revision_override: Option<Mmc3Revision>,
-    palette_override: Option<u8>,
+    overrides: HardwareOverrides,
     state: &mut RunState,
     options: &Options,
 ) -> bool {
     while *event_idx < events.len() && events[*event_idx].cycle == state.total_cycles {
         let ev = events[*event_idx];
         if ev.power {
-            if !power_cycle(nes, out, image, power_on, region, revision_override, palette_override, options.wav.is_some(), options.save_ram.is_some()) {
+            if !power_cycle(nes, out, image, power_on, region, overrides, options.wav.is_some(), options.save_ram.is_some()) {
                 return false;
             }
             state.held_at_fetch = false;
@@ -734,10 +775,24 @@ fn apply_cycle_events(
         *active_input = Input { pads: ev.pads, reset: ev.reset };
         if options.record.is_some() {
             state.recorded_events.push(ev);
+            if state.record_flat {
+                state.recorded_flat.push(ev);
+            }
         }
         *event_idx += 1;
     }
     true
+}
+
+fn record_frame_start(state: &mut RunState, cur_frame: Frame, pending_power: bool) {
+    if state.record_flat {
+        state.recorded_flat.push(CycleEvent {
+            cycle: state.total_cycles,
+            pads: cur_frame.pads,
+            reset: cur_frame.reset,
+            power: pending_power,
+        });
+    }
 }
 
 fn finish_frame(
@@ -790,6 +845,8 @@ fn new_run_state(
         total_master: 0,
         recorded: Vec::new(),
         recorded_events: Vec::new(),
+        recorded_flat: Vec::new(),
+        record_flat: false,
         resampler,
         trace_lines: String::new(),
         held_at_fetch: false,
@@ -848,8 +905,7 @@ fn run_normal(
     image: &[u8],
     power_on: PowerOn,
     region: Region,
-    revision_override: Option<Mmc3Revision>,
-    palette_override: Option<u8>,
+    overrides: HardwareOverrides,
     loaded_movie: Option<&Movie>,
     options: &Options,
     split_specs: Vec<crate::events::SplitSpec>,
@@ -869,6 +925,7 @@ fn run_normal(
         Some(m) => m.frames.is_empty() && !m.events.is_empty(),
         None => false,
     };
+    state.record_flat = options.record.is_some() && options.cycles != 0 && !pure_event_movie;
     let no_explicit_limit = options.frames == 0 && options.cycles == 0;
     let stop_after_cycle = if pure_event_movie && no_explicit_limit {
         let last = events[events.len() - 1].cycle;
@@ -893,7 +950,7 @@ fn run_normal(
             pending_power = false;
             if !pure_event_movie {
                 if state.completed_frames > 0 && cur_frame.power {
-                    if !power_cycle(nes, out, image, power_on, region, revision_override, palette_override, options.wav.is_some(), options.save_ram.is_some()) {
+                    if !power_cycle(nes, out, image, power_on, region, overrides, options.wav.is_some(), options.save_ram.is_some()) {
                         return ExitCode::FAILURE;
                     }
                     state.held_at_fetch = false;
@@ -903,6 +960,7 @@ fn run_normal(
                     }
                 }
                 active_input = Input { pads: cur_frame.pads, reset: cur_frame.reset };
+                record_frame_start(&mut state, cur_frame, pending_power);
             }
             frame_start_master = state.total_master;
             frame_start_lag = state.lag_frames;
@@ -917,7 +975,7 @@ fn run_normal(
                 continue;
             }
         }
-        if !apply_cycle_events(events, &mut event_idx, &mut active_input, &mut pending_power, nes, out, image, power_on, region, revision_override, palette_override, &mut state, options) {
+        if !apply_cycle_events(events, &mut event_idx, &mut active_input, &mut pending_power, nes, out, image, power_on, region, overrides, &mut state, options) {
             return ExitCode::FAILURE;
         }
         let prev_frame = nes.frames();
@@ -935,7 +993,7 @@ fn run_normal(
         }
     }
 
-    finish_outputs(nes, out, image, power_on, palette_override, loaded_movie, &state, options)
+    finish_outputs(nes, out, image, power_on, overrides.palette, loaded_movie, &state, options, in_frame, pure_event_movie, active_input)
 }
 
 fn step_one_cycle(
@@ -1099,8 +1157,7 @@ fn power_cycle(
     image: &[u8],
     power_on: PowerOn,
     region: Region,
-    revision_override: Option<Mmc3Revision>,
-    palette_override: Option<u8>,
+    overrides: HardwareOverrides,
     want_audio: bool,
     keep_nvram: bool,
 ) -> bool {
@@ -1124,8 +1181,9 @@ fn power_cycle(
             return false;
         }
     };
-    apply_board_revision(nes, revision_override);
-    apply_power_on_palette(nes, palette_override);
+    apply_board_revision(nes, overrides.revision);
+    apply_power_on_palette(nes, overrides.palette);
+    apply_ppu_warmup(nes, overrides.ppu_warmup);
     if keep_nvram {
         restore_nvram(nes, &saved_prg, &saved_chr);
     }
@@ -1167,6 +1225,9 @@ fn finish_outputs(
     loaded_movie: Option<&Movie>,
     state: &RunState,
     options: &Options,
+    in_frame: bool,
+    pure_event_movie: bool,
+    active_input: Input,
 ) -> ExitCode {
     if !state.trace_lines.is_empty() {
         crate::print(&state.trace_lines);
@@ -1196,7 +1257,13 @@ fn finish_outputs(
         }
     }
     if let Some(ref path) = options.record {
-        if !write_recording(path, image, nes, power_on, palette_override, loaded_movie, &state.recorded, &state.recorded_events) {
+        let ok = if in_frame || pure_event_movie {
+            let flat = collect_recorded_events(state, pure_event_movie, active_input);
+            write_recording(path, image, nes, power_on, palette_override, loaded_movie, &[], &flat)
+        } else {
+            write_recording(path, image, nes, power_on, palette_override, loaded_movie, &state.recorded, &state.recorded_events)
+        };
+        if !ok {
             return ExitCode::FAILURE;
         }
     }
@@ -1264,6 +1331,37 @@ fn print_peek(ram: &[u8; 2048], addrs: &[u16]) {
         i += 1;
     }
     crate::print(&out);
+}
+
+fn collect_recorded_events(
+    state: &RunState,
+    pure_event_movie: bool,
+    active_input: Input,
+) -> Vec<CycleEvent> {
+    let src = if pure_event_movie {
+        &state.recorded_events
+    } else {
+        &state.recorded_flat
+    };
+    let mut out: Vec<CycleEvent> = Vec::with_capacity(src.len() + 1);
+    let mut i = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    if state.total_cycles > 0 {
+        let last_cycle = state.total_cycles - 1;
+        let need_hold = out.is_empty() || out[out.len() - 1].cycle < last_cycle;
+        if need_hold {
+            out.push(CycleEvent {
+                cycle: last_cycle,
+                pads: active_input.pads,
+                reset: active_input.reset,
+                power: false,
+            });
+        }
+    }
+    out
 }
 
 fn write_recording(

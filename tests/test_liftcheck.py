@@ -114,7 +114,7 @@ def pack_cert(
     extra_targets=(),
     prg_len=16384,
 ):
-    """Serializes an RLFT v1 binary certificate (docs/semantics-lift.md §5)."""
+    """Serializes an RLFT v1 binary certificate (docs/semantics-lift.md `5)."""
     if all_states_idx is None:
         all_states_idx = len(members) - 1
     ram_table = []
@@ -1589,7 +1589,7 @@ class LiftCheckTests(unittest.TestCase):
             100,
         )
 
-        # --- Format / edge attacks named first in cert-findings.md §2 ---
+        # --- Format / edge attacks named first in cert-findings.md `2 ---
         # A. 1-node zero-step self-loop (vsa repro_01): ROM hits goal + BRK immediately.
         rom_v01 = build_std_rom(bytes([0xA9, 0xAA, 0x85, 0x13, 0x00]), bytes([0x40]), nmi_addr=0x8040)
         m_self = member_rec(
@@ -2101,6 +2101,72 @@ class LiftCheckTests(unittest.TestCase):
         nmi_atk4b[idx4 + 3] = 0xEA
         rom_atk4b = build_std_rom(std_reset, bytes(nmi_atk4b))
         self.assertNotEqual(run_liftcheck(rom_atk4b, make_nmi_loop_cert(2, [(0x0010, 1, 0xFF)], init_ram=[(0x0010, 0, 0xFF)], nmi_ram=[(0x0010, 0, 0xFF)])).returncode, 0)
+
+
+class ImageAgreementTests(unittest.TestCase):
+    """Match the standalone profile in both formats of the paired checker.
+
+    https://www.nesdev.org/wiki/INES
+    https://www.nesdev.org/wiki/NES_2.0
+    """
+
+    def test_profile_agreement(self):
+        from pathlib import Path
+        from cart_helpers import nes2
+        from test_host import make_rnm
+        from test_witness import gated_cert, gated_game
+
+        def change(image, byte, value):
+            return image[:byte] + bytes([value]) + image[byte + 1:]
+
+        legacy = gated_game()
+        prg = legacy[16:16 + 16384]
+        modern = nes2(prg, chr_data=bytes(8192))
+        valid = {
+            "legacy": legacy,
+            "prg_ram": change(legacy, 8, 1),
+            "unspecified": modern,
+            "pads": change(modern, 15, 1),
+            "dual_region": change(modern, 12, 2),
+            "exponent_sizes": nes2(prg, chr_data=bytes(8192), prg_exp=(14, 0), chr_exp=(13, 0)),
+        }
+        invalid = {
+            "legacy_reserved": change(legacy, 9, 2),
+            "legacy_tv": change(legacy, 10, 2),
+            "legacy_padding": change(legacy, 11, 1),
+            "reserved_timing": change(modern, 12, 4),
+            "console": change(modern, 13, 1),
+            "misc": change(modern, 14, 1),
+            "reserved_misc": change(modern, 14, 128),
+            "expansion": change(modern, 15, 2),
+            "device_high_bit": change(modern, 15, 64),
+            "trailer": legacy + bytes(1),
+            "modern_trailer": modern + bytes(1),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rom, cert, raw, rnm = [Path(tmp) / name for name in
+                                   ("sample.nes", "proof.rlft", "pads.raw", "pads.rnm")]
+            cert.write_bytes(gated_cert())
+            raw.write_bytes(bytes(10) + bytes([8, 0, 8, 0]))
+            frames = ["f . ........ ........"] * 5 + ["f . ....T... ........"] * 2
+            for name, image in {**valid, **invalid}.items():
+                rom.write_bytes(image)
+                rnm.write_bytes(make_rnm(image, frames, port1="gamepad"))
+                for mode, args in (
+                    ("lower", [rom, cert]),
+                    ("pairs", ["bracket", rom, cert, raw, "0", "2", "1", "1"]),
+                    ("cycles", ["bracket", rom, cert, rnm, "0", "2", "1", "1", "--cycles"]),
+                ):
+                    with self.subTest(name=name, mode=mode):
+                        result = subprocess.run([LIFTCHECK, *args], capture_output=True, text=True, timeout=30)
+                        if name in invalid:
+                            self.assertEqual(result.returncode, 1, result)
+                            self.assertEqual(result.stdout, "")
+                            self.assertIn("Profile" if mode != "lower" else "rejected:", result.stderr)
+                        else:
+                            self.assertEqual(result.returncode, 0, result)
+                            self.assertIn("accepted 2 " if mode == "lower" else
+                                          "lower=2 upper=2 equal=true", result.stdout)
 
 
 if __name__ == "__main__":

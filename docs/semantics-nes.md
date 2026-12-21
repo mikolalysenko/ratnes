@@ -36,10 +36,11 @@ Hardware sources for console variants:
 - [`crates/nes/specs/MemoryMap.antt`](../crates/nes/specs/MemoryMap.antt): the 2A03 CPU bus
   decoder (`BusTarget`, `decode_external`, `decode_cpu_read`, `decode_cpu_write`), concrete
   helpers for RAM, open bus, cartridge, APU (`$4000-$4013`, `$4015`, `$4017`), controller ports
-  (`$4016`/`$4017`), and OAM DMA (`$4014`), `cpu_read_spec` / `cpu_write_spec` parameterized only
-  over `PpuBusHooks`, the counter-free cycle factoring (`CoreState`, `core_of`, `with_counters`,
-  `same_except_counters`, `cycle_spec`), and the RAM frame predicates (`ram_write_frame`,
-  `ram_bus_frame`, `ram_cycle_frame`).
+  (`$4016`/`$4017`), and OAM DMA (`$4014`), `ppu_early_write_dot`, `cpu_read_spec` /
+  `cpu_write_spec` parameterized only over `PpuBusHooks` (whose `ppu_write` receives pre-write
+  `nes.bus` and `ppu_early_write_dot nes.region nes.clock`), the counter-free cycle factoring
+  (`CoreState`, `core_of`, `with_counters`, `same_except_counters`, `cycle_spec`), and the RAM
+  frame predicates (`ram_write_frame`, `ram_bus_frame`, `ram_cycle_frame`).
 - [`crates/nes/specs/CpuView.antt`](../crates/nes/specs/CpuView.antt): what `Nes::cycle`
   passes to `Cpu::clock` (`nrom_prg_byte`, `cpu_read_data_claim`, `bus_access_data_claim`,
   `cpu_data_view`, `is_ppu_status_read_spec`, `is_ppu_status_read_for_spec`, `cpu_rdy_view`,
@@ -573,3 +574,25 @@ with `run_frame` on both acceptance and rejection.
   [semantics-apu.md](semantics-apu.md)); exposing a `swapped_duty` field on `nes::PowerOn`
   also requires updating the struct literals in `src/run.rt:502` and
   `tools/statecheck/src/main.rt:156`.
+
+## PPUCTRL dot-257 bit-0 race (`ppurace`)
+
+Hardware references:
+[`PPU_registers#Bit_0_race_condition`](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition),
+[`PPU_scrolling#At_dot_257_of_each_scanline`](https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline).
+
+- In `Nes::write` (`crates/nes/src/lib.rt`), the console captures `let prev_bus = self.bus;`
+  *before* writing `self.bus = data;`. For PPU register writes (`$2000-$3FFF`), it computes
+  `early_dot = self.clock.ppu_wait > t.read_at + t.ppu_div && self.clock.ppu_wait <= t.write_at + t.ppu_div`
+  (`ppu_early_write_dot` in `crates/nes/specs/MemoryMap.antt`; `UNPINNED` early-write open-bus
+  window `(read_at, write_at]` reusing `clock::timing(self.region)`) and calls
+  `self.ppu.write_with_bus(addr & 7, data, prev_bus, early_dot, &mut self.cart)`.
+- `PpuBusHooks.ppu_write` (`MemoryMap.antt`) now takes
+  `Ppu → ℕ → ℕ → ℕ → Bool → Cart → (Ppu × Cart)`, and `ppu_bus_hooks` (`NesCycle.antt`) binds it
+  to `reg_write_with_bus`. All `crates/nes` specs and proofs (`MemoryMap`, `NesCycle`, `Facts`,
+  `Range`, `proofs/Lib`) are updated accordingly.
+- Because `prev_bus` is the pre-write CPU data bus (`nes.bus`), absolute `STA $2000` passes
+  `$20` (even -> glitches on alignments 2–3), `STA $2100` passes `$21` (odd -> never glitches),
+  and indexed stores (`STA $1FF0,X`, `STA $2100,X`, `STA ($00),Y`) pass the byte returned by
+  their cycle-4/5 dummy read. Tested by [`tests/test_ppuctrl_257.py`](../tests/test_ppuctrl_257.py)
+  (locked cells `[(2, 8), (3, 8)]` are **believed / `UNPINNED`**; see [`pinning.md`](pinning.md)).

@@ -43,6 +43,23 @@ pub const DEFAULT_LATCH_DECAY_DOTS: u64 = 3_221_590;
 /// `nmi_sync`, `scanline`, and `scanline-a1` (only a synthetic test fails).
 pub const PPUDATA_READ_DELAY_DOTS: u8 = 6;
 
+/// Delay in dots from a $2007 write during rendering until the PPU DATA state
+/// machine increments `v`.
+/// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
+/// UNPINNED: no hardware test ROM pins the write-to-increment delay; assumed
+/// equal to `PPUDATA_READ_DELAY_DOTS` (6 dots) because both share the 2C02's
+/// `$2007` access state machine (`docs/pinning.md`).
+pub const PPUDATA_WRITE_DELAY_DOTS: u8 = 6;
+
+/// Terminal state in `ppudata_read_pending` for a deferred `$2007` write
+/// increment (`7..=12` counts down to `7`, completing without asserting RD).
+pub const PPUDATA_WRITE_FINISH: u8 = PPUDATA_READ_DELAY_DOTS + 1;
+
+/// Maximum valid value of `ppudata_read_pending` (`0` = idle, `1..=6` = read,
+/// `7..=12` = write increment).
+pub const PPUDATA_PENDING_MAX: u8 = PPUDATA_READ_DELAY_DOTS + PPUDATA_WRITE_DELAY_DOTS;
+
 /// Cooldown in dots after a non-rendering $2007 read during which a second
 /// consecutive read (e.g. indexed dummy + real read) is ignored without
 /// refilling `read_buffer` or incrementing `v`.
@@ -171,7 +188,10 @@ pub struct Ppu {
     pub addr_latch: u8,
     /// Last byte driven onto AD0..AD7 by a PPU bus read.
     pub bus_data: u8,
-    /// Countdown for the 6-dot $2007 read state machine during rendering (0..=6).
+    /// Countdown for the 6-dot $2007 access state machine during rendering:
+    /// `0` = idle, `1..=6` = pending read (completes at `1`),
+    /// `7..=12` = pending write increment (completes at `7`).
+    /// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
     pub ppudata_read_pending: u8,
     /// Cooldown in dots after a non-rendering $2007 read (0..=6).
     /// https://www.nesdev.org/wiki/PPU_registers#PPUDATA
@@ -218,7 +238,7 @@ pub struct Ppu {
     ghost fine_x_ok: { fine_x < 8 },
     ghost mask_delay_ok: { mask_delay ≤ 2 },
     ghost v_copy_delay_ok: { v_copy_delay ≤ 3 },
-    ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 6 },
+    ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 12 },
     ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 6 },
     ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 31) × (get_or out_pipe 1 0 ≤ 31) },
 }
@@ -318,6 +338,16 @@ impl Ppu {
             }
             None => false,
         }
+    }
+
+    /// Sets whether the PPU power-on/reset write lockout (`$2000/$2001/$2005/$2006`
+    /// ignored until pre-render dot 1) is enabled, and updates `warming_up` to
+    /// match. Call immediately after `power_on` so default `Ppu::power_on` stays
+    /// bit-identical.
+    /// https://www.nesdev.org/wiki/PPU_power_up_state
+    pub fn set_warmup_enabled(&mut self, enabled: bool) {
+        self.warmup_enabled = enabled;
+        self.warming_up = enabled;
     }
 
     /// The reset line was asserted.
@@ -492,13 +522,15 @@ impl Ppu {
             if self.ppudata_read_pending > 0 {
                 // UNPINNED: neither https://www.nesdev.org/wiki/PPU_registers#PPUDATA nor
                 // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes pins the
-                // exact dot-level behaviour when rendering disables mid-`$2007`-read.
-                // Flushing the pending read here preserves `out_pipe` and
+                // exact dot-level behaviour when rendering disables mid-`$2007`-access.
+                // Flushing the pending access here preserves `out_pipe` and
                 // `ppudata_read_cooldown` (nothing in NESdev supports clearing either).
-                let addr = self.v & 0x3FFF;
-                let val = cart.ppu_read(addr, &self.ciram);
-                self.read_buffer = val;
-                self.bus_data = val;
+                if self.ppudata_read_pending <= PPUDATA_READ_DELAY_DOTS {
+                    let addr = self.v & 0x3FFF;
+                    let val = cart.ppu_read(addr, &self.ciram);
+                    self.read_buffer = val;
+                    self.bus_data = val;
+                }
                 self.ppudata_read_pending = 0;
                 timing::increment_x(self);
                 timing::increment_y(self);
@@ -543,6 +575,34 @@ impl Ppu {
         registers::write(self, reg, data, cart);
     }
 
+    /// The CPU writes register `reg` (0-7) with the pre-write CPU data bus byte
+    /// `prev_bus` and whether a PPU dot fell in the open-bus early-write window
+    /// (`early_dot`), modeling the PPUCTRL dot-257 bit-0 race condition.
+    /// https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
+    pub fn write_with_bus(
+        &mut self,
+        reg: u16,
+        data: u8,
+        prev_bus: u8,
+        early_dot: bool,
+        cart: &mut Cart,
+    )
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
+        }
+        ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures keeps_board { specs.keeps_board cart.old cart.new }
+        ensures sem {
+            (self.new, cart.new)
+            ≡ specs.reg_write_with_bus self.old reg «data» prev_bus early_dot cart.old
+        }
+    {
+        registers::write_with_bus(self, reg, data, prev_bus, early_dot, cart);
+    }
+
     /// Whether the PPU is asserting NMI.
     pub fn nmi(&self) -> bool
         ensures { result ≡ ((self.now.vblank && not (eqb (bit_and self.now.ctrl 128) 0)) && not self.now.suppress_nmi) }
@@ -575,14 +635,20 @@ impl Ppu {
                 // https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
                 background::unused_nt_fetch(self, 340, cart);
             } else if self.ppudata_read_pending > 0 {
-                self.ppudata_read_pending -= 1;
-                if self.ppudata_read_pending == 0 {
+                if self.ppudata_read_pending == 1 {
+                    self.ppudata_read_pending = 0;
                     let addr = self.v & 0x3FFF;
                     let val = cart.ppu_read(addr, &self.ciram);
                     self.read_buffer = val;
                     self.bus_data = val;
                     timing::increment_x(self);
                     timing::increment_y(self);
+                } else if self.ppudata_read_pending == PPUDATA_WRITE_FINISH {
+                    self.ppudata_read_pending = 0;
+                    timing::increment_x(self);
+                    timing::increment_y(self);
+                } else {
+                    self.ppudata_read_pending -= 1;
                 }
             }
         }
@@ -595,7 +661,8 @@ impl Ppu {
                 sprites::apply_counting_reset(self);
             }
             if rendering {
-                let r7_inc = self.ppudata_read_pending == 1;
+                let r7_inc = self.ppudata_read_pending == 1
+                    || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
                 background::shift(self);
                 background::fetch_step(self, dot, cart);
                 if dot <= 64 {
@@ -667,14 +734,20 @@ impl Ppu {
                 sprites::copy_oam_row0(self);
             }
             if self.ppudata_read_pending > 0 {
-                self.ppudata_read_pending -= 1;
-                if self.ppudata_read_pending == 0 {
+                if self.ppudata_read_pending == 1 {
+                    self.ppudata_read_pending = 0;
                     let addr = self.v & 0x3FFF;
                     let val = cart.ppu_read(addr, &self.ciram);
                     self.read_buffer = val;
                     self.bus_data = val;
                     timing::increment_x(self);
                     timing::increment_y(self);
+                } else if self.ppudata_read_pending == PPUDATA_WRITE_FINISH {
+                    self.ppudata_read_pending = 0;
+                    timing::increment_x(self);
+                    timing::increment_y(self);
+                } else {
+                    self.ppudata_read_pending -= 1;
                 }
             }
         }
@@ -754,7 +827,8 @@ impl Ppu {
         self.tick_pre_render_d0(dot, cart);
 
         if dot >= 1 && dot <= 256 {
-            let r7_inc = self.ppudata_read_pending == 1;
+            let r7_inc = self.ppudata_read_pending == 1
+                || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
             background::shift(self);
             background::fetch_step(self, dot, cart);
             if dot == 63 || dot == 255 {
@@ -763,13 +837,14 @@ impl Ppu {
             if dot == 64 || dot == 256 {
                 self.spr.oam2_addr = 0;
             }
-            // Do not double-increment Y when a deferred $2007 read already incremented it.
+            // Do not double-increment Y when a deferred $2007 access already incremented it.
             // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
             if dot == 256 && !r7_inc {
                 timing::increment_y(self);
             }
         } else if dot >= 257 && dot <= 320 {
-            let r7_inc = self.ppudata_read_pending == 1;
+            let r7_inc = self.ppudata_read_pending == 1
+                || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
             self.oam_addr = 0;
             sprites::fetch_step(self, dot, cart);
             // UNPINNED: pinned one way only (>= 257) by hardware tests:

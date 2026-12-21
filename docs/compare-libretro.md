@@ -297,7 +297,7 @@ Notes on `unreadable` counts:
 
 | Emulator | `blargg.txt` (114 judged) | `onscreen.txt` (72 judged) | `AccuracyCoin` (147 sub-tests) |
 | --- | ---: | ---: | ---: |
-| `ratnes` | **110/114** (fail 4) | **63/72** (fail 9) | **147/147** (fail 0) |
+| `ratnes` (`tests/expected`, 2026-12-20) | **114/114** (fail 0) | **72/72** (fail 0) | **147/147** (fail 0) |
 | `nestopia` (`2.0.0 d071ee0`) | **97/114** (fail 0, unr 17) | **65/72** (fail 7) | **147/147** (fail 0) |
 | `fceumm` (`fb919fb`) | **60/114** (fail 53, unr 1) | **32/72** (fail 40) | unfinished (`$0037=0`) |
 | `quicknes` (`26bb785`) | **5/114** (fail 3, to 1, unr 105) | **0/72** (unr 72) | unfinished (`$0037=0`) |
@@ -308,29 +308,32 @@ All 7 `onscreen.txt` failures in `nestopia` are `pal_apu_tests/` (`04, 05, 06,
 (`#2`, and `#3` on `08`) because their iNES headers lack a PAL region flag and
 all three ran them in NTSC mode.
 
-**What the table supports about `ratnes`:** against the three readable
-references measured here, `ratnes` sits between `nestopia` (`2.0.0 d071ee0`)
-and the older `mesen` `0.9.9` / `fceumm` cores — **ahead** of `mesen` `0.9.9`
-(`147/147` vs `109/147` on AccuracyCoin) and far ahead of `fceumm` and
-`quicknes`, yet **behind** `nestopia` on every single NTSC test where `ratnes`
-still fails (`0/6` vs `6/6`: 4 MMC3/MMC6 blargg tests, `5.MMC3_rev_A` and
-`power_up_palette`). The `ratnes` row is as of the merge that brought
-AccuracyCoin to 147 of 147; before it the row read `62/72` and `146/147`, with
-`double_2007_read` and `Implicit DMA Abort` also failing.
+**What the table supports about `ratnes`:** (`ratnes` column updated 2026-12-20
+from `tests/expected`; references as measured.) Against the three readable
+references measured here, `ratnes` sits **ahead** of `mesen` `0.9.9` (`147/147`
+vs `109/147` on AccuracyCoin) and far ahead of `fceumm` and `quicknes`, and now
+passes all 6 NTSC tests that previously failed behind `nestopia` (`4` MMC3/MMC6
+blargg tests, `5.MMC3_rev_A`, and `power_up_palette` under `--power-on-palette
+blargg-nes`; `114/114`, `72/72`, and `147/147` with `0` failures in those three
+suites). Separately, `pictures.txt` now judges 11 visual ROMs: `nrom368/fail368`
+**passes**, while `MMC1_A12/mmc1_a12`, PAL `nmi_sync/demo_pal`, and
+`scrolltest/scroll` **fail**. When originally measured, `ratnes` read `110/114`
+and `63/72` (`62/72` and `146/147` before `double_2007_read` and `Implicit DMA
+Abort` were fixed).
 
-#### Tests `ratnes` fails that a reference passes (6 — accuracy work list)
+#### Tests `ratnes` fails that a reference passes (0 remaining; 6 previously listed)
 
-Ordered by how many references pass each test. Two more rows stood here when this was
-measured (AccuracyCoin's `Implicit DMA Abort` and `double_2007_read`); both pass now.
+`ratnes` column updated 2026-12-20 from `tests/expected`; references as measured. All six rows below (plus AccuracyCoin's `Implicit DMA Abort` and `double_2007_read` from the earlier run) now **pass** in `ratnes`;
+`power_up_palette` passes under `--power-on-palette blargg-nes`.
 
 | Suite | Test | `ratnes` | Passing refs | Failing refs |
 | --- | --- | --- | --- | --- |
-| `blargg` | `nes-test-roms/mmc3_test/4-scanline_timing.nes` | `fail 0C` | 1: `nestopia` | `fceumm` (`fail 02`) |
-| `blargg` | `nes-test-roms/mmc3_test/6-MMC6.nes` | `fail 03` | 1: `nestopia` | `fceumm` (`fail 02`) |
-| `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/4-scanline_timing.nes` | `fail 0C` | 1: `nestopia` | `fceumm` (`fail 02`) |
-| `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/6-MMC3_alt.nes` | `fail 02` | 1: `nestopia` | `fceumm` (`fail 02`) |
-| `onscreen` | `nes-test-roms/blargg_ppu_tests_2005.09.15b/power_up_palette.nes` | `fail $02` | 1: `nestopia` | `fceumm` (`fail $02`) |
-| `onscreen` | `nes-test-roms/mmc3_irq_tests/5.MMC3_rev_A.nes` | `fail #3` | 1: `nestopia` | `fceumm` (`fail #2`) |
+| `blargg` | `nes-test-roms/mmc3_test/4-scanline_timing.nes` | `pass` (was `fail 0C`) | 1: `nestopia` | `fceumm` (`fail 02`) |
+| `blargg` | `nes-test-roms/mmc3_test/6-MMC6.nes` | `pass` (was `fail 03`) | 1: `nestopia` | `fceumm` (`fail 02`) |
+| `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/4-scanline_timing.nes` | `pass` (was `fail 0C`) | 1: `nestopia` | `fceumm` (`fail 02`) |
+| `blargg` | `nes-test-roms/mmc3_test_2/rom_singles/6-MMC3_alt.nes` | `pass` (was `fail 02`) | 1: `nestopia` | `fceumm` (`fail 02`) |
+| `onscreen` | `nes-test-roms/blargg_ppu_tests_2005.09.15b/power_up_palette.nes` | `pass` (`--power-on-palette blargg-nes`; was `fail $02`) | 1: `nestopia` | `fceumm` (`fail $02`) |
+| `onscreen` | `nes-test-roms/mmc3_irq_tests/5.MMC3_rev_A.nes` | `pass` (was `fail #3`) | 1: `nestopia` | `fceumm` (`fail #2`) |
 
 #### Tests `ratnes` passes that a reference fails (117)
 
@@ -458,26 +461,23 @@ artifact (measured in CI run `50642237548`, **293 ROMs**, **204,420 frames**,
 
 ### Pass table by suite
 
-The `ratnes` column reflects the current `tests/expected/{blargg,onscreen,accuracycoin}.txt`
-expectations (referenced by `compare-public.txt`).
+The `ratnes` column reflects the current `tests/expected/{blargg,onscreen,accuracycoin}.txt` expectations (`ratnes` column updated 2026-12-20 from `tests/expected`; references as measured).
 
 | Suite | `ratnes` | `Mesen 2.1.1` |
 | --- | ---: | ---: |
 | `blargg.txt` (114 judged) | **114/114** (fail 0, to 0, unr 0) | **112/114** (fail 2, to 0, unr 0) |
-| `onscreen.txt` (72 judged) | **71/72** (fail 1, to 0, unr 0) | **64/72** (fail 8, to 0, unr 0) |
+| `onscreen.txt` (72 judged) | **72/72** (fail 0, to 0, unr 0) | **64/72** (fail 8, to 0, unr 0) |
 | `AccuracyCoin` (147 sub-tests) | **147/147** (fail 0) | **128/147** (fail 19) |
 
-Memory dumps in Mesen 2.1.1: `wram:nesDebug` answered **102/114** `blargg.txt`
-ROMs and `vram:nesNametableRam` answered the remaining **12/114** (the MMC3
-ROMs whose `$A001` PRG-RAM enable starts cleared under `AllZeros`). All 8
-blargg reset ROMs (`apu_reset/*` and `cpu_reset/*`) triggered `$6000=$81`
-resets (9 resets total, 2 on `4017_written.nes`) and passed.
+Memory dumps in Mesen 2.1.1: `wram:nesDebug` answered **102/114** `blargg.txt` ROMs and `vram:nesNametableRam` answered the remaining **12/114** (the MMC3 ROMs whose `$A001` PRG-RAM enable starts cleared under `AllZeros`). All 8 blargg reset ROMs (`apu_reset/*` and `cpu_reset/*`) triggered `$6000=$81` resets (9 resets total, 2 on `4017_written.nes`) and passed.
 
-### ROMs `ratnes` fails that Mesen 2.1.1 passes (1)
+### ROMs `ratnes` fails that Mesen 2.1.1 passes (0)
+
+`ratnes` column updated 2026-12-20 from `tests/expected`; references as measured. `power_up_palette` now **passes** under `--power-on-palette blargg-nes`. The three newly judged `pictures.txt` failures (`MMC1_A12/mmc1_a12`, PAL `nmi_sync/demo_pal`, and `scrolltest/scroll`) and newly passing `nrom368/fail368` are all **unjudged** (`mesen2=-`) in `tests/expected/compare-mesen2.txt`.
 
 | Suite | Test | `ratnes` | `Mesen 2.1.1` | Source |
 | --- | --- | --- | --- | --- |
-| `onscreen` | `nes-test-roms/blargg_ppu_tests_2005.09.15b/power_up_palette.nes` | `fail $02` | `pass` | `vram:nesNametableRam` |
+| `onscreen` | `nes-test-roms/blargg_ppu_tests_2005.09.15b/power_up_palette.nes` | `pass` (`--power-on-palette blargg-nes`; was `fail $02`) | `pass` | `vram:nesNametableRam` |
 
 ### ROMs and sub-tests `ratnes` passes that Mesen 2.1.1 fails (29)
 

@@ -15,6 +15,7 @@ import zlib
 from harness import ines, need, ratnes
 import host_screen
 import screen_pictures
+import audio_checks
 
 
 # Matches 2C02G_wiki.pal entry $12 (0x4B30FF) from src/png.rt.
@@ -1479,11 +1480,9 @@ class PictureMatrix(unittest.TestCase):
     def test_nmi_sync_pal_finding(self):
         # nmi_sync/readme.txt & demo_pal.s: reference sprite lines at y=119 (x=82)
         # and y=123 (x=84) bound the allowed left edge of the monochrome line at
-        # y=121 (farthest left x=82, farthest right x=84). On --region pal, ratnes
-        # draws y=121 at x=83 on even frames (120, 122) and x=81 on odd frames
-        # (121, 123) — 1 pixel left of the upper reference line.
-        # Pinned here because tests/screen_pictures.py does not yet accept
-        # extra CLI args (--region pal) or define check_nmi_sync_pal.
+        # y=121 (farthest left x=82, farthest right x=84). With PAL RP2A07
+        # `write_at = 14` (`crates/nes/src/clock.rt`), ratnes draws y=121 at
+        # x=84 on even frames (120, 122) and x=82 on odd frames (121, 123).
         only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
         if only and not any("nmi_sync/demo_pal.nes".startswith(part) for part in only):
             self.skipTest("excluded by RATNES_BLARGG_ONLY")
@@ -1506,7 +1505,94 @@ class PictureMatrix(unittest.TestCase):
                 self.assertEqual(top_xs[0], 82, f"frame {fr} y=119 reference edge")
                 self.assertEqual(bot_xs[0], 84, f"frame {fr} y=123 reference edge")
                 got[fr] = mid_xs[0]
-            self.assertEqual(got, {120: 83, 121: 81, 122: 83, 123: 81})
+            self.assertEqual(got, {120: 84, 121: 82, 122: 84, 123: 82})
+
+    def test_ppu_warmup_option_and_scrolltest_verdicts(self):
+        # Synthetic ROM modeled on scrolltest/scroll.s:75-78, 1140-1144:
+        # writes $2000 = $80 immediately after reset (~18 cycles, before PPU
+        # warm-up completes at pre-render dot 1) and spins waiting for NMIs
+        # to increment $00.
+        # https://www.nesdev.org/wiki/PPU_power_up_state
+        code = bytearray([
+            0x78,                   # SEI
+            0xA2, 0xFF,             # LDX #$FF
+            0x9A,                   # TXS
+            0xA9, 0x80,             # LDA #$80
+            0x8D, 0x00, 0x20,       # STA $2000 (immediately after reset)
+            0xA9, 0x00,             # LDA #$00
+            0x8D, 0x01, 0x20,       # STA $2001
+        ])
+        spin(code)
+        nmi = bytes([0xE6, 0x00, 0x40])  # INC $00; RTI
+        prg = bytearray([0xEA] * 16384)
+        prg[0x0000:len(code)] = code
+        prg[0x0100:0x0100 + len(nmi)] = nmi
+        prg[0x3FFA:0x4000] = bytes([0x00, 0xC1, 0x00, 0xC0, 0x00, 0xC0])
+        rom_bytes = ines(prg)
+
+        with tempfile.TemporaryDirectory() as td:
+            rom_path = os.path.join(td, "early_nmi.nes")
+            with open(rom_path, "wb") as out:
+                out.write(rom_bytes)
+
+            def peek_nmi_count(*extra):
+                res = ratnes("run", rom_path, "--frames", 5, "--peek", "0000", *extra)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                for line in res.stdout.decode().splitlines():
+                    if line.startswith("peek 0000="):
+                        return int(line.split("=")[1], 16)
+                self.fail(f"missing peek 0000 in {res.stdout!r}")
+
+            # Default (`on`) and explicit `--ppu-warmup on`: NES-001 cold boot ignores $2000.
+            self.assertEqual(peek_nmi_count(), 0)
+            self.assertEqual(peek_nmi_count("--ppu-warmup", "on"), 0)
+            # `--ppu-warmup off`: pre-warmed PPU accepts $2000 and fires NMIs.
+            self.assertGreaterEqual(peek_nmi_count("--ppu-warmup", "off"), 4)
+
+            # `--ppu-warmup off` survives a power cycle inside a movie.
+            mov_path = os.path.join(td, "power.rnm")
+            mov_frames = [
+                "f . ........ -",
+                "f p ........ -",
+                "f . ........ -",
+                "f . ........ -",
+                "f . ........ -",
+                "f . ........ -",
+            ]
+            with open(mov_path, "wb") as out:
+                out.write(make_rnm(rom_bytes, mov_frames))
+            res_mov = ratnes(
+                "run", rom_path, "--movie", mov_path, "--force",
+                "--ppu-warmup", "off", "--peek", "0000",
+            )
+            self.assertEqual(res_mov.returncode, 0, res_mov.stderr)
+            cnt_mov = int(
+                [l for l in res_mov.stdout.decode().splitlines() if l.startswith("peek 0000=")][0].split("=")[1],
+                16,
+            )
+            self.assertGreaterEqual(cnt_mov, 3)
+
+            bad = ratnes("run", rom_path, "--frames", 1, "--ppu-warmup", "bogus")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"unknown --ppu-warmup", bad.stderr)
+
+        # Record both parameter verdicts on the real scrolltest/scroll.nes ROM.
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        if only and not any("scrolltest/scroll.nes".startswith(part) for part in only):
+            return
+        scroll_path = need(self, "nes-test-roms", "scrolltest", "scroll.nes")
+        self.assertEqual(
+            screen_pictures.check_scrolltest(scroll_path, extra_args=()),
+            "fail solid blank screen (hung; NMI disabled by warm-up lock)",
+        )
+        self.assertEqual(
+            screen_pictures.check_scrolltest(scroll_path, extra_args=("--ppu-warmup", "on")),
+            "fail solid blank screen (hung; NMI disabled by warm-up lock)",
+        )
+        self.assertEqual(
+            screen_pictures.check_scrolltest(scroll_path, extra_args=("--ppu-warmup", "off")),
+            "pass",
+        )
 
     def test_power_on_palette_presets(self):
         # Reads all 32 bytes of $3F00-$3F1F via $2007 into $0000-$001F after warm-up.
@@ -1755,6 +1841,7 @@ class ScreenList(unittest.TestCase):
     def test_screen_file_accounts_for_every_unjudged_rom(self):
         onscreen = {rel for rel, _ in host_screen.load_expected()}
         pictures = {rel for rel, _, _ in screen_pictures.load_expected()}
+        audio = {rel for rel, _, _ in audio_checks.load_expected()}
         screen_path = host_screen.SCREEN_LIST_PATH
         with open(screen_path, encoding="utf-8") as source:
             lines = [raw.rstrip("\n") for raw in source if raw.strip()]
@@ -1765,15 +1852,15 @@ class ScreenList(unittest.TestCase):
             with self.subTest(rom=rel):
                 self.assertNotIn(rel, seen, f"{rel}: duplicate entry in screen.txt")
                 seen.add(rel)
-                if rel in onscreen or rel in pictures:
-                    self.assertFalse(sep, f"{rel}: judged in onscreen.txt or pictures.txt, so it needs no reason here")
+                if rel in onscreen or rel in pictures or rel in audio:
+                    self.assertFalse(sep, f"{rel}: judged in onscreen.txt, pictures.txt, or audio.txt, so it needs no reason here")
                 else:
                     self.assertTrue(
                         sep and comment.startswith("# ") and len(comment) > 2,
                         f"{rel}: unjudged ROM in screen.txt must have a '\\t# reason' comment",
                     )
-        for rel in sorted(onscreen | pictures):
-            self.assertIn(rel, seen, f"{rel}: judged from its screen, so screen.txt must list it")
+        for rel in sorted(onscreen | pictures | audio):
+            self.assertIn(rel, seen, f"{rel}: judged from its screen or audio, so screen.txt must list it")
 
 
 HOLY_MAPPEREL_EXPECTED = os.path.join(

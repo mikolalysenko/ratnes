@@ -175,6 +175,10 @@ and `6012` (mid-frame hardware Reset / ACE).
 | `select5k` | periodic Select | 5,000 | 3 | 4,982 | +1 | 14 | 4, 5, 1001, 1002, 1501, 1502, 2501, 2502 | `[$EC,$FF]` | **MATCH (0 diffs)** |
 | **Total** | **20 runs** | **1,031,240** | 3 | **1,030,359** | **+1** | **821** | | `[$E6,$FF]` | **20/20 MATCH (0 diffs)** |
 
+*Re-verified 2026-12-20 with the fixed `tools/lift/exact/lift-exact` (which reports `INCOMPLETE`
+rather than `MATCH` or lag when a trace's final frame never matches): all 20 rows above —
+including `1330` — stay `MATCH`.*
+
 *(With `--no-chr-2007` on `1715`, the first difference is step 23, frame 27 -> 28, at the
 first byte of the 314-byte buffer: `L=$00` vs `console=$20`, 312 bytes differing in the buffer,
 followed on step 24 by the pointer high byte `L=$03` vs `console=$04`, and then 0 differences

@@ -4,7 +4,9 @@
 //! https://www.nesdev.org/wiki/CPU_power_up_state
 #![dialect(Rust)]
 
-use cart::{parse, Region};
+ghost { from native.List use get_or };
+
+use cart::{parse, Region, Rom};
 use nes::{Input, Nes, Output, PowerOn, RamInit};
 use nes::watch::frame;
 use crate::{CertError, GoalRec, VerifiedClaim, start_held, verify_certificate_v2_claim};
@@ -239,23 +241,87 @@ pub(crate) fn certified(
     Ok(c.bound_t)
 }
 
-// The bracket follows the standalone lower checker's header profile.
+// The lower checker and both bracket formats accept the same image
+// profile. Parse once. Even when the parser tolerates a trailer or a
+// dirty legacy header, the image must name an unambiguous NTSC board.
 // https://www.nesdev.org/wiki/INES
 // https://www.nesdev.org/wiki/NES_2.0
-pub(crate) fn clean(image: &[u8], nes2: bool) -> bool {
-    if image.len() < 16 || (image[7] & 3) != 0 {
-        return false;
-    }
-    nes2 || ((image[7] & 12) == 0 && image[12] == 0 && image[13] == 0
-        && image[14] == 0 && image[15] == 0)
+fn standard(rom: &Rom) -> bool
+    ensures strict { result ≡ true → specs.witness.Strict rom.now }
+{
+    let size = rom.prg.len();
+    rom.header.submapper == 0 && !rom.header.trainer && rom.trainer.is_empty()
+        && (size == 16384 || size == 32768)
 }
 
 pub(crate) fn profile(n: &Nes) -> bool
     ensures strict { result ≡ true → specs.witness.Strict n.now.cart.rom }
 {
-    let size = n.cart.rom.prg.len();
-    n.cart.rom.header.submapper == 0 && !n.cart.rom.header.trainer && n.cart.rom.trainer.is_empty()
-        && (size == 16384 || size == 32768)
+    standard(&n.cart.rom)
+}
+
+fn header_byte(image: &[u8], i: usize) -> u8
+    requires inside { i < length image.now }
+    ensures sem { result ≡ get_or image.now i 0 }
+{
+    image[i]
+}
+
+fn legacy_header(image: &[u8]) -> bool
+    requires header { 16 ≤ length image.now }
+    ensures sem { result ≡ specs.witness.legacy image.now }
+{
+    // Byte 8 is the PRG RAM size. The unofficial TV-system field
+    // in byte 10 and all padding must be zero in this profile.
+    (header_byte(image, 7) & 12) == 0 && header_byte(image, 9) == 0
+        && header_byte(image, 10) == 0 && header_byte(image, 11) == 0
+        && header_byte(image, 12) == 0 && header_byte(image, 13) == 0
+        && header_byte(image, 14) == 0 && header_byte(image, 15) == 0
+}
+
+fn nes2_header(image: &[u8]) -> bool
+    requires header { 16 ≤ length image.now }
+    ensures sem { result ≡ specs.witness.modern image.now }
+{
+    // NES 2.0 timing 0 and 2 use NTSC here. Permit unspecified
+    // controllers or standard pads, and no miscellaneous ROMs.
+    (header_byte(image, 12) & 0xFC) == 0 && header_byte(image, 13) == 0
+        && header_byte(image, 14) == 0 && header_byte(image, 15) <= 1
+}
+
+/// Check the NROM profile of an image and its parsed cartridge.
+/// Callers pass the Rom produced from exactly this image.
+pub fn clean(image: &[u8], rom: &Rom) -> bool
+    ensures valid { result ≡ true → specs.witness.Clean image.now rom.now }
+{
+    if image.len() < 16 {
+        return false;
+    }
+    if !standard(rom) {
+        return false;
+    }
+    if rom.header.mapper != 0 {
+        return false;
+    }
+    match rom.header.region {
+        Region::Ntsc => (),
+        _ => return false,
+    }
+    if (image[7] & 3) != 0 {
+        return false;
+    }
+    let payload = image.len() - 16;
+    if rom.prg.len() > payload {
+        return false;
+    }
+    if payload - rom.prg.len() != rom.chr.len() {
+        return false;
+    }
+    if rom.header.nes2 {
+        nes2_header(image)
+    } else {
+        legacy_header(image)
+    }
 }
 
 /// Verify both directions against a single parse. Report the actual
@@ -290,7 +356,7 @@ pub fn bracket_with(
         Ok(nes) => nes,
         Err(err) => return Err(err),
     };
-    if !profile(&machine) || !clean(image, machine.cart.rom.header.nes2) {
+    if !profile(&machine) || !clean(image, &machine.cart.rom) {
         return Err(Reject::Profile);
     }
     let prg = machine.cart.rom.prg.clone();

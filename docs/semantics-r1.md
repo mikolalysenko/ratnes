@@ -1756,3 +1756,267 @@ for any `j`. The caller must still justify motion, counter
 changes, phase alignment and every exceptional transition for the
 states being covered. These rules do not establish any particular
 motion limit, cutoff, period or reachability invariant.
+
+### Integer distance bounds with acceleration and pushes
+
+[`R1Motion`](../crates/lift/proofs/R1Motion.antt) compares two
+ways to bound progress on a stretch of charged steps. Distances
+and speeds use a common integer scale. A step starts with speed
+bound `v`, increases speed by at most `a`, and has ordinary
+displacement at most `min(c,v+a)`. A push may cover up to `e ≤ c`.
+The caller must prove these inequalities on the actual segment.
+A different route, a jump in position, an uncharged move or a
+change of speed cap needs its own argument.
+
+When a push can also increase speed, bound progress in `n` steps
+by adding `max(e,min(c,v+i*a))` for `i = 1..n`. If the remaining
+distance exceeds this sum, no permitted next step can make it
+reachable in the remaining `n-1` steps. Even a push on every step
+is allowed. The proof uses an upper speed that can grow past the
+cap, then clips the possible displacement.
+
+A certificate can supply three counts `l, m, r` summing to `n`.
+Require `v+l*a ≤ e` if `l>0`, and `e ≤ v+l*a+a` if `m>0`.
+An upper bound on the sum is
+
+```text
+l*e + m*(v+l*a) + tri(m)*a + r*c
+```
+
+The producer can choose the crossings of the two caps. The checker
+only needs the two inequalities, the total count and the identity
+`2*tri(m) = m*(m+1)`. With fixed counts this is affine in speed.
+All products here are mathematical integers. A finite-width checker
+would also have to justify its arithmetic ranges.
+
+There is a stronger result if every push preserves or decreases
+speed. In this case it suffices to take the larger of `n*e` and the
+ordinary sum with no pushes. The proof covers arbitrary mixtures of
+the two types of step. Applying this shortcut without the extra
+speed condition can miss progress from early pushes followed by
+fast motion.
+
+### Limiting the price by the time left
+
+[`R1Deadline`](../crates/lift/proofs/R1Deadline.antt) combines a
+forward lower bound `f` on elapsed cost with a candidate remaining
+price `x` for a target `D`. Use `min(x, max(0, D - f))` at each
+state. Start with `f = 0` and `x >= D`. For a transition of cost
+`c` to values `g, y`, require `g <= f + c`. The usual inequality
+`x <= c + y` is necessary only if `f + c + y < D`. The test uses
+the prefix through this edge, even when the destination admits a
+cheaper arrival by another route. The proof covers zero-cost edges.
+
+The prefix can be an abstract estimate or the exact elapsed cost
+carried as history. An observed timestamp on one trace cannot serve
+as a lower bound for every arrival at a state. The plan still
+requires safety and DMC silence at positive prices, zero at goals
+and coverage of every permitted successor until the target is paid.
+
+### A displacement with a speed cap after a push
+
+[`R1Capped`](../crates/lift/proofs/R1Capped.antt) allows an ordinary
+move with speed growth at most `a` or a push of at most `e` leaving
+speed at most `b`. That last bound may exceed the incoming speed.
+For `n+1` remaining moves, take the larger of `apart(n+1,v)` and
+`e + apart(n,b)` from `R1Motion`. This takes two ordinary ramp
+bounds regardless of the number of possible pushes.
+
+To see why a later push is covered, compare `b` with `v+a`. If the
+ordinary update leaves a speed bound at least `b`, the next push
+is already covered by the first term. Otherwise that first ordinary
+step cannot beat an ordinary step from `b`, so allowing the push
+first covers the pair. When `b <= v`, `small` proves that adding
+this option costs nothing at entry.
+
+`preserve` allows a reserve for additional displacement. A step
+must pay for any excess and its successor's reserve. The hypotheses
+on speed still apply. A new source of displacement or a change of
+velocity law needs separate justification before using the bound.
+
+### Keeping track of slack already spent
+
+[`R1Savings`](../crates/lift/proofs/R1Savings.antt) applies the
+deadline test to just an improvement `D`. For a step of cost `c`
+between base prices `h,k`, first prove `h <= c+k`. Define the
+available slack `s = c+k-h`. Give each state a forward label
+`f` and an extra price `x`. Check the following conditions for
+the successor's label `g` and offer `y`.
+
+* `g <= f+s`.
+* If `f+s+y < D`, require `x <= s+y`.
+
+The resulting state price is `h + min(x, max(0,D-f))`. An entry
+with `f=0` and `x >= D` gets the full improvement. One way to
+construct the label from a lower bound `t` on elapsed time and
+the initial base price `a` is to clamp `t+h-a` between zero and
+`D`. The `accrue` lemma pays the first condition from a prefix
+step inequality. A direct proof of that condition works too.
+
+An auxiliary bit may remember a predicate at entry into a region.
+The `remember` update takes the previous bit, membership before and
+after the step, and the new observation. If two histories reach the
+same state with different bits, both must have covered successors.
+The plan permits any ghost update that satisfies these obligations.
+
+### Paying for lag without spending an NMI twice
+
+[R1Surplus](../crates/lift/proofs/R1Surplus.antt) uses the same
+armed bit, balance and allowed edges as R1Armed. The price available
+on a step is the billed cost plus the old balance minus the new
+balance. The equality in `exact` makes the intermediate balances
+cancel over a path. The available price covers the old charge.
+
+After Start, a tick pays at least one frame if the balance stays
+constant or decreases. A tick that creates a new reservation pays
+zero now. This matters in a long interval with NMI disabled. One can
+prove that a tick must occur, keep the balance at zero through the
+interval, then rearm at a state allowed by R1Armed. The step
+obligations still cover ticks at every allowed position, including
+ticks after the last status read. The result alone does not show that
+any particular game has a forced lag frame.
+
+The `combine` lemma connects this rule to R1WorkPrice. Divide
+the net price of an instruction window between the handler estimate
+and a surplus. If work is owed on entry, prove the work step and
+pay its tick toll from the surplus. If no work is owed yet, the
+handler estimate can use newly established work in the successor.
+In both cases the effective price is the sum of handler price and
+owed work, minus the outstanding reservation, truncated at zero.
+
+### Choosing between two prices
+
+[R1TwoPrices](../crates/lift/proofs/R1TwoPrices.antt) assigns each
+row a lower price and an optional nonnegative increment. The path
+carries one bit selecting the price. Given a current price `h` and a
+step of cost `c`, take the lower successor price if it is at least
+`h - c`. Otherwise take the higher one. The step fails if even the
+higher price is insufficient.
+
+The `least` lemma compares this update to any other choice on the
+same sequence of rows. If the initial greedy price is no larger, it
+remains no larger after each successful competing step. In particular,
+on a fixed sequence starting at the same price, keeping separate
+histories for more expensive choices cannot help.
+
+This argument is about prices. Two machine states with the same
+prices can still have different continuations. The table has to
+cover each selected bit on the actual successor, and the next-step
+proof covers every allowed event. A terminal state must have price
+zero. These obligations also apply when a control variable or a
+timer has been omitted from the price formula.
+
+### Progress relative to a moving reference
+
+[R1Scroll](../crates/lift/proofs/R1Scroll.antt) measures progress
+on a scale of 80 units per step. Write `n` for position in
+sixteenths of a pixel, `x` for its integer part in pixels and `s`
+for a moving reference in whole pixels. The ordinary progress is
+
+    2 n + 48 max(0, x - s).
+
+This permits a step of up to 40 sixteenths when the excess over
+the reference cannot increase. A step of at most one pixel can
+instead leave the reference stationary or advance it.
+
+During a temporary loss of tracking use
+
+    2 n + max(0, 3 n + 5 r - 48 s).
+
+For a displacement cap `d <= 40` and the next reserve `q`, choose
+`r = max(0, d + q - 16)`. The `needed` function computes the
+least reserves meeting these inequalities by working backwards
+from zero. A change from whole pixels to sixteenths can add up to
+45 units. On the first step, `d + q <= 7` covers that change.
+Returning to whole pixels simply rounds down. Each step still
+requires the stated bounds on movement and the reference.
+
+The `before` and `cross` lemmas combine the distance bound with
+an independent lower bound to an intermediate position. At the
+crossing, the remaining distance estimate must account for the
+farthest permitted overshoot. Transitions that violate the movement
+hypotheses require a separate argument.
+
+### Rounded travel with a changing speed limit
+
+[R1Envelope](../crates/lift/proofs/R1Envelope.antt) handles motion
+whose speed and displacement bounds depend on the previous and
+next modes. At each step a table keeps some representative points.
+A point covers one of the same mode if its position, speed and
+remaining resource are all at least as large. A resource can, for
+example, be a flag encoded as zero or one. Several incomparable
+points may be necessary in one mode.
+
+The transfer rule bounds displacement separately from the speed
+stored after the move. It must be monotone in the covering order.
+The checker obligation for a source position `x`, a travel bound
+`v` in 256ths of a position unit and a proposed next position `y` is
+
+    256 x + v < 256 (y + 1).
+
+The strict inequality implements a floor after each step. Rounding
+the sum once at the end can lose a tight bound. The next row must
+also cover the speed, resource and destination mode. It suffices
+to cover every allowed destination mode at each representative.
+
+The `lower` theorem rules out reaching a target in at most `d`
+moves when every point in layers zero through `d` falls short.
+Checking the final layer alone would miss an earlier crossing.
+The caller has to cover the starting point, allow every real move,
+justify the bounds on each move and relate move counts to charged
+time. A finite table, even an exact one for a proposed transfer
+rule, leaves those game-specific obligations open.
+
+### Replacing path history with a fixed price
+
+[R1Static](../crates/lift/proofs/R1Static.antt) asks when a single
+choice of the two prices works at each key for **every** edge of a
+given graph. A worklist of implications suffices.
+
+1. Start with the higher price at every destination where the
+   lower source price exceeds the edge cost plus the lower
+   destination price.
+2. Whenever a key is marked high, repeat this rule from its higher
+   price on every outgoing edge. Keep marked keys marked.
+3. Reject if a lower source price, or a forced higher one, exceeds
+   the cost plus the **higher** destination price on any edge.
+
+A chain of implications certifies the necessity of a higher price.
+If the marks agree in both directions with this reachability
+relation, the test is sufficient and its assignment is pointwise
+least. Cycles and zero-cost edges are allowed. To insist on a
+particular initial price, use a fixed price for a separate initial
+key and connect it by a zero-cost edge.
+
+A failed test can also help refine an abstraction. An implication
+chain may splice outgoing edges from concrete states sharing one
+key. A finer partition has to separate at least one such join to
+remove the contradiction, assuming the prices stay the same.
+The argument uses the supplied graph. Completeness of its
+transition cover, safety and the relationship to the target remain
+separate requirements.
+
+### When a state merge loses time
+
+`R1Levels` considers a graph whose edge charges are zero or one. It
+works with any integer price that satisfies the edge inequality and
+depends only on a chosen state key. A path costing `n` has a visit at
+every remaining cost from 0 to `n`. On a tight path the price at each
+visit is the price at the destination plus that remaining cost.
+
+Suppose two visits have remaining costs `t` and `r`, with `t > r`, on
+paths of the same cost between the same endpoints. Giving the visits
+one key lets the pricing argument combine the earlier prefix with the
+later continuation. The price difference between the endpoints is then
+at most `n − (t − r)`. This bounds how much a proof can show, even if
+the combined path is physically impossible. In particular, a tight
+price needs at least `n + 1` distinct keys along one such path. With
+an allowance of `d` units, `distinct` rules out merging visits farther
+than `d` units apart. The key must include any history on which the
+price depends.
+
+This gives a way to reject a proposed compression using just two
+short path fragments. It says nothing about the number of independent
+predicates required to compute a key. A small arithmetic formula can
+still represent many distinct prices. A sampled route also cannot
+establish that the graph covers all machine transitions.

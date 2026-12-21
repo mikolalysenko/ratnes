@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -19,6 +21,7 @@ from tools.compare.tracediff import (
 )
 from tools.compare.tracediff.align import alignment_covers_dot_offset, ppu_dot_diff
 from tools.compare.tracediff.opcodes import classify_bus_region, effective_addr, format_insn
+from tools.compare.tracediff import runner as td_runner
 from tools.compare.tracediff.runner import make_rnm_movie, read_rom_vectors
 
 
@@ -274,6 +277,34 @@ class RunnerHelperTests(unittest.TestCase):
         prg[-6:] = bytes([0x34, 0x12, 0x78, 0x56, 0xBC, 0x9A])
         hdr = b"NES\x1a\x01\x00\x00\x00" + b"\x00" * 8
         self.assertEqual(read_rom_vectors(hdr + bytes(prg)), (0x1234, 0x5678, 0x9ABC))
+
+    def test_run_mesen_exec_passes_timeout_flag(self):
+        hdr = b"NES\x1a\x01\x00\x00\x00" + b"\x00" * 8
+        rom_bytes = hdr + bytes(16384)
+        with tempfile.TemporaryDirectory() as tmp:
+            rom_path = os.path.join(tmp, "demo.nes")
+            with open(rom_path, "wb") as f:
+                f.write(rom_bytes)
+            out_path = os.path.join(tmp, "out.trace")
+            captured = {}
+
+            def fake_run(cmd, env=None, capture_output=False, text=False, timeout=None):
+                captured["cmd"] = list(cmd)
+                captured["timeout"] = timeout
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(td_runner.subprocess, "run", side_effect=fake_run):
+                td_runner.run_mesen_exec(
+                    mesen_bin="/fake/Mesen",
+                    rom_spec=rom_path,
+                    pad_path=None,
+                    frames=5,
+                    out_path=out_path,
+                    timeout=450,
+                )
+
+            self.assertEqual(captured["cmd"][:3], ["/fake/Mesen", "--testrunner", "--timeout=450"])
+            self.assertEqual(captured["timeout"], 480)
 
 
 if __name__ == "__main__":

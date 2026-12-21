@@ -186,6 +186,7 @@ static int cmd_verify(int argc, char **argv) {
     size_t steps = 0;
     size_t lags = 0;
     int mismatch = 0;
+    int incomplete = 0;
 
     while (f + 1 < trace_frames) {
         long pi = (long)f + pad_offset;
@@ -204,7 +205,11 @@ static int cmd_verify(int argc, char **argv) {
             }
         }
         if (found_skip == 0) {
-            if (f + 3 >= trace_frames) break; /* trace ended mid-lag */
+            if (f + 3 >= trace_frames) {
+                /* Final frame(s) never matched; cannot observe completion within trace */
+                incomplete = 1;
+                break;
+            }
             fprintf(stderr, "RAM mismatch at step=%zu frame=%zu\n", steps + 1, f + 1);
             mismatch = 1;
             break;
@@ -219,11 +224,12 @@ static int cmd_verify(int argc, char **argv) {
     }
 
     if (mf) fclose(mf);
+    const char *status = mismatch ? "MISMATCH" : (incomplete ? "INCOMPLETE" : "MATCH");
     printf("verify: init_frame=%d pad_offset=%d steps=%zu end_frame=%zu/%zu lags=%zu status=%s\n",
-           init_frame, pad_offset, steps, f, trace_frames, lags, mismatch ? "MISMATCH" : "MATCH");
+           init_frame, pad_offset, steps, f, trace_frames, lags, status);
     free(trace);
     gap_pad_free(&movie);
-    return mismatch ? 1 : 0;
+    return mismatch ? 1 : (incomplete ? 3 : 0);
 }
 
 /* ==================== decisions ==================== */

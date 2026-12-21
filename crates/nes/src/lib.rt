@@ -633,7 +633,7 @@ impl Nes {
         }
         ensures map_ram { (addr < 8192) → ((result ≡ specs.read_ram_val self.old addr) × (self.new ≡ self.old)) }
         ensures map_open_bus { (16384 ≤ addr) × (addr < 16416) → ((result ≡ self.old.bus) × (self.new ≡ self.old)) }
-        ensures map_cart { (16416 ≤ addr) → ((result ≡ specs.read_cart_val self.old addr) × (self.new ≡ self.old)) }
+        ensures map_cart { (16416 ≤ addr) → ((result ≡ specs.read_cart_val self.old addr) × (self.new ≡ specs.read_cart_ext_nes self.old addr)) }
         ensures sem { (self.new, result) ≡ specs.read_external_spec self.old addr }
     {
         if addr < 0x2000 {
@@ -643,10 +643,12 @@ impl Nes {
         } else if addr < 0x4020 {
             self.bus
         } else {
-            match self.cart.cpu_read(addr) {
+            let val = match self.cart.cpu_read(addr) {
                 Some(value) => value,
                 None => self.bus,
-            }
+            };
+            self.cart.cpu_read_ack(addr);
+            val
         }
     }
 
@@ -781,12 +783,24 @@ impl Nes {
         ensures map_cart { (16416 ≤ addr) → (self.new ≡ specs.write_cart_nes self.old addr «data») }
         ensures sem { self.new ≡ specs.write_spec self.old addr «data» input }
     {
+        let prev_bus = self.bus;
         self.bus = data;
         self.internal_bus = data;
         if addr < 0x2000 {
             self.ram[ram_index(addr)] = data;
         } else if addr < 0x4000 {
-            self.ppu.write(addr & 7, data, &mut self.cart);
+            // PPUCTRL ($2000) bit-0 race condition at dot 257:
+            // - https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
+            // - https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+            // Pass `prev_bus` (CPU data bus before this write) and whether the
+            // dot just ticked by `run_ppu(t.write_at)` fell in the open-bus
+            // early-write window `(read_at, write_at]` (2 master clocks; UNPINNED
+            // boundary; NTSC steady-state alignments 2 and 3, not 0 or 1).
+            let t = clock::timing(self.region);
+            let early_dot = self.clock.ppu_wait > t.read_at + t.ppu_div
+                && self.clock.ppu_wait <= t.write_at + t.ppu_div;
+            self.ppu.write_with_bus(addr & 7, data, prev_bus, early_dot, &mut self.cart);
+            self.cart.ppu_reg_snoop(addr, data);
         } else if addr == 0x4014 {
             self.dma.start_oam(data);
         } else if addr == 0x4016 {

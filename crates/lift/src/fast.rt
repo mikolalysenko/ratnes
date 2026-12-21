@@ -1,4 +1,4 @@
-//! Small updates for instructions that leave RAM alone.
+//! Small updates for instructions with at most one RAM write.
 //! A miss delegates the entire step to abs_step_all_with.
 #![dialect(Rust)]
 
@@ -11,6 +11,9 @@ pub(crate) struct Change {
     pub regs: AbsRegs,
     pub cost: CostBound,
     pub until: u32,
+    pub store: bool,
+    pub addr: u16,
+    pub value: AbsByte,
 }
 
 pub(crate) fn apply(cur: &mut ExecNode, d: Change)
@@ -24,6 +27,9 @@ pub(crate) fn apply(cur: &mut ExecNode, d: Change)
         cur.st.shift1 = AbsByte::unknown();
     }
     cur.cost = d.cost;
+    if d.store {
+        cur.st.set_ram(d.addr, d.value);
+    }
 }
 
 fn short(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
@@ -34,23 +40,18 @@ fn short(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         (d : types.fast-Change) → result ≡ some d → specs.fast.Group prg.now cur.now mode op d
     }
 {
-    let mut regs_out: Vec<AbsRegs> = Vec::new();
     let mut r = cur.st.regs;
     let pc1 = r.pc.wrapping_add(1);
-    if mode == decode::MODE_IMP {
+    let regs = if mode == decode::MODE_IMP {
         r.pc = pc1;
-        abs_ops::abs_apply_imp(r, op, &mut regs_out);
+        abs_ops::imp_one(r, op)
     } else {
         let Some(value) = abs_step::read_exact_code(prg, &cur.st, pc1) else {
             return None;
         };
         r.pc = r.pc.wrapping_add(2);
-        abs_ops::abs_apply_read(r, op, AbsByte::exact(value), &mut regs_out);
-    }
-    if regs_out.len() != 1 {
-        return None;
-    }
-    let regs = regs_out[0];
+        abs_ops::read_one(r, op, AbsByte::exact(value))
+    };
     if !regs.pc_known {
         return None;
     }
@@ -61,6 +62,9 @@ fn short(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
         regs,
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(2),
+        store: false,
+        addr: 0,
+        value: AbsByte::unknown(),
     })
 }
 
@@ -86,6 +90,9 @@ fn jump(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
         regs: r,
         cost: cur.cost.after_instr(),
         until: cur.st.min_until_tick.saturating_sub(3),
+        store: false,
+        addr: 0,
+        value: AbsByte::unknown(),
     })
 }
 
@@ -110,6 +117,9 @@ fn branch(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
             regs: r,
             cost: cur.cost.after_instr(),
             until: cur.st.min_until_tick.saturating_sub(2),
+            store: false,
+            addr: 0,
+            value: AbsByte::unknown(),
         })
     } else {
         if taken != TB_TRUE {
@@ -125,25 +135,270 @@ fn branch(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
             regs: r,
             cost: cur.cost.after_instr(),
             until: cur.st.min_until_tick.saturating_sub(3),
+            store: false,
+            addr: 0,
+            value: AbsByte::unknown(),
         })
     }
+}
+
+// A zero-page read cannot touch a device. Retain the abstract
+// mask on the operand and the register flags derived from it.
+fn zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Group prg.now cur.now 2 op d
+    }
+{
+    let mut r = cur.st.regs;
+    let pc1 = r.pc.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let value = cur.st.ram_at(b1 as u16);
+    r.pc = r.pc.wrapping_add(2);
+    let regs = abs_ops::read_one(r, op, value);
+    if !regs.pc_known {
+        return None;
+    }
+    if regs.pc < 0x8000 {
+        return None;
+    }
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(3),
+        store: false,
+        addr: 0,
+        value: AbsByte::unknown(),
+    })
+}
+
+// The discarded base read and the wrapped effective read are both RAM.
+fn add_zp(base: u8, idx: AbsByte) -> Option<u8>
+    ensures sem { (a : ℕ) → result ≡ some a → specs.fast.Wrapped base idx a }
+{
+    if !idx.is_exact() {
+        return None;
+    }
+    Some(base.wrapping_add(idx.val))
+}
+
+fn zp_addr(cur: &ExecNode, mode: u8, base: u8) -> Option<u8>
+    requires reads { (mode ≡ 5) ⊎ (mode ≡ 8) }
+    ensures sem { (a : ℕ) → result ≡ some a → specs.fast.ZpIndex cur.now mode base a }
+{
+    if mode == decode::MODE_ZPX_R {
+        add_zp(base, cur.st.regs.x)
+    } else {
+        add_zp(base, cur.st.regs.y)
+    }
+}
+
+fn zp_indexed(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    requires reads { (mode ≡ 5) ⊎ (mode ≡ 8) }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now mode op d
+    }
+{
+    let mut r = cur.st.regs;
+    let pc1 = r.pc.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let Some(a) = zp_addr(cur, mode, b1) else { return None };
+    let value = cur.st.ram_at(a as u16);
+    r.pc = r.pc.wrapping_add(2);
+    let regs = abs_ops::read_one(r, op, value);
+    if !regs.pc_known {
+        return None;
+    }
+    if regs.pc < 0x8000 {
+        return None;
+    }
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(4),
+        store: false,
+        addr: 0,
+        value: AbsByte::unknown(),
+    })
+}
+
+// A zero-page store changes one byte and cannot touch a device.
+fn put_zp(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Group prg.now cur.now 3 op d
+    }
+{
+    let mut regs = cur.st.regs;
+    let pc1 = regs.pc.wrapping_add(1);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    regs.pc = regs.pc.wrapping_add(2);
+    let value = abs_ops::abs_store_byte(regs, op);
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(3),
+        store: true,
+        addr: b1 as u16,
+        value,
+    })
+}
+
+// Only called for mode 11. Some(addr) selects the RAM writer.
+fn store_route(pc: u16, addr: u16) -> Option<u16>
+    ensures route { result ≡ specs.fast.Route pc addr }
+    ensures ram {
+        (a : ℕ) → result ≡ some a
+        → (a ≡ addr) × (a < 8192) × (pc ≤ 65532)
+    }
+{
+    if addr >= 0x2000 || pc > 0xFFFC {
+        None
+    } else {
+        Some(addr)
+    }
+}
+
+// Absolute stores in RAM and its mirrors have no device side effects.
+fn put_abs(prg: &[u8], cur: &ExecNode, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Group prg.now cur.now 11 op d
+    }
+    ensures selected { specs.fast.Issued (specs.fast.Dest prg.now cur.now) result }
+{
+    let mut regs = cur.st.regs;
+    let pc1 = regs.pc.wrapping_add(1);
+    let pc2 = regs.pc.wrapping_add(2);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let Some(b2) = abs_step::read_exact_code(prg, &cur.st, pc2) else { return None };
+    let base = abs_step::u16_of(b1, b2);
+    let Some(addr) = store_route(regs.pc, base) else { return None };
+    regs.pc = regs.pc.wrapping_add(3);
+    let value = abs_ops::abs_store_byte(regs, op);
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(4),
+        store: true,
+        addr,
+        value,
+    })
+}
+
+// Pure reads can retain a masked operand across all four RAM mirrors.
+// Leave every device and unmapped address to the general bus.
+pub(crate) fn operand(prg: &[u8], cur: &ExecNode, addr: u16) -> Option<AbsByte>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (v : types.abs-AbsByte) → result ≡ some v → specs.fast.Operand prg.now cur.now addr v
+    }
+{
+    if addr < 0x2000 {
+        Some(cur.st.ram_at(addr))
+    } else if addr >= 0x8000 {
+        Some(AbsByte::exact(crate::state::prg_read(prg, addr)))
+    } else {
+        None
+    }
+}
+
+// The general bus handles an uncertain index or an extra access.
+fn indexed(base: u16, idx: AbsByte) -> Option<u16>
+    ensures sem { (a : ℕ) → result ≡ some a → specs.fast.SamePage base idx a }
+{
+    if !idx.is_exact() {
+        return None;
+    }
+    if abs_step::page_crossed(base as u8, idx.val) {
+        return None;
+    }
+    Some(base.wrapping_add(idx.val as u16))
+}
+
+fn address(cur: &ExecNode, mode: u8, base: u16) -> Option<u16>
+    ensures sem { (a : ℕ) → result ≡ some a → specs.fast.Address cur.now mode base a }
+{
+    if mode == decode::MODE_ABS_R {
+        Some(base)
+    } else if mode == decode::MODE_ABX_R {
+        indexed(base, cur.st.regs.x)
+    } else if mode == decode::MODE_ABY_R {
+        indexed(base, cur.st.regs.y)
+    } else {
+        None
+    }
+}
+
+fn absolute(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
+    requires non_empty { 0 < length prg.now }
+    requires ready { specs.fast.Ready cur.now }
+    ensures sem {
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now mode op d
+    }
+{
+    if mode != decode::MODE_ABS_R && mode != decode::MODE_ABX_R && mode != decode::MODE_ABY_R {
+        return None;
+    }
+    let mut r = cur.st.regs;
+    let pc1 = r.pc.wrapping_add(1);
+    let pc2 = r.pc.wrapping_add(2);
+    let Some(b1) = abs_step::read_exact_code(prg, &cur.st, pc1) else { return None };
+    let Some(b2) = abs_step::read_exact_code(prg, &cur.st, pc2) else { return None };
+    let base = abs_step::u16_of(b1, b2);
+    let Some(addr) = address(cur, mode, base) else { return None };
+    let Some(value) = operand(prg, cur, addr) else { return None };
+    r.pc = r.pc.wrapping_add(3);
+    let regs = abs_ops::read_one(r, op, value);
+    if !regs.pc_known {
+        return None;
+    }
+    if regs.pc < 0x8000 {
+        return None;
+    }
+    Some(Change {
+        regs,
+        cost: cur.cost.after_instr(),
+        until: cur.st.min_until_tick.saturating_sub(4),
+        store: false,
+        addr: 0,
+        value: AbsByte::unknown(),
+    })
 }
 
 fn dispatch(prg: &[u8], cur: &ExecNode, mode: u8, op: u8) -> Option<Change>
     requires non_empty { 0 < length prg.now }
     requires ready { specs.fast.Ready cur.now }
     ensures sem {
-        (d : types.fast-Change) → result ≡ some d → specs.fast.Group prg.now cur.now mode op d
+        (d : types.fast-Change) → result ≡ some d → specs.fast.Decoded prg.now cur.now mode op d
+    }
+    ensures selected {
+        mode ≡ 11
+        → specs.fast.Issued (specs.fast.Dest prg.now cur.now) result
     }
 {
+    if mode == decode::MODE_ZPX_R || mode == decode::MODE_ZPY_R {
+        return zp_indexed(prg, cur, mode, op);
+    }
     if mode <= decode::MODE_IMM {
         short(prg, cur, mode, op)
     } else if mode == decode::MODE_REL {
         branch(prg, cur, op)
     } else if mode == decode::MODE_JMP_ABS {
         jump(prg, cur, op)
+    } else if mode == decode::MODE_ZP_R {
+        zp(prg, cur, op)
+    } else if mode == decode::MODE_ZP_W {
+        put_zp(prg, cur, op)
+    } else if mode == decode::MODE_ABS_W {
+        put_abs(prg, cur, op)
     } else {
-        None
+        absolute(prg, cur, mode, op)
     }
 }
 
@@ -151,6 +406,10 @@ pub(crate) fn preview(prg: &[u8], cur: &ExecNode, hints: &[u8]) -> Option<Change
     requires non_empty { 0 < length prg.now }
     ensures sem {
         (d : types.fast-Change) → result ≡ some d → specs.fast.One prg.now cur.now d
+    }
+    ensures reached {
+        specs.fast.StoreInput prg.now cur.now hints.now
+        → specs.fast.Issued (specs.fast.Dest prg.now cur.now) result
     }
 {
     if !cur.st.regs.pc_known {
@@ -177,7 +436,9 @@ pub(crate) fn preview(prg: &[u8], cur: &ExecNode, hints: &[u8]) -> Option<Change
     if cur.st.regs.p.bit_known(2) != TB_TRUE {
         return None;
     }
-    if !hints.is_empty() && cur.st.regs.p.bit_known(0) == crate::abs::TB_ANY {
+    // A requested split must reach the two-arm transfer. Other PCs
+    // can still advance with an unknown carry.
+    if !hints.is_empty() && crate::carry::selected(prg, cur, hints) {
         return None;
     }
     let Some(opcode) = abs_step::read_exact_code(prg, &cur.st, cur.st.regs.pc) else {
@@ -186,9 +447,6 @@ pub(crate) fn preview(prg: &[u8], cur: &ExecNode, hints: &[u8]) -> Option<Change
     let Some((mode, op)) = decode::decode_official(opcode) else {
         return None;
     };
-    if mode > decode::MODE_IMM && mode != decode::MODE_REL && mode != decode::MODE_JMP_ABS {
-        return None;
-    }
     if !abs_step::abs_safe_instr(prg, &cur.st, mode) {
         return None;
     }

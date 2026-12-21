@@ -14,9 +14,9 @@ were needed.
 | File | Contents | NESdev sources |
 |---|---|---|
 | `crates/cart/specs/Addressing.antt` | `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index` | Mirroring, CPU memory map, PPU memory map |
-| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), AxROM (7), MMC2/MMC4 (9, 10), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69, without 5B sound), Camerica (71) | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
+| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), MMC5 (5, without expansion audio or vertical split), AxROM (7), MMC2/MMC4 (9, 10), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), Action 53 (28), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69, without 5B sound), Camerica (71), Irem 74HC161/32 (78), TxSROM (118), UNROM 180 (180) | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
 | `crates/cart/specs/Ines.antt` | `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines_header`, `parse_nes2_header`, `parse_rom`, `declared_sizes` | iNES, NES 2.0 |
-| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_ppu_read_state`, `cart_cpu_read`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
+| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_ppu_read_state`, `cart_cpu_read`, `cart_cpu_read_vram`, `cart_ppu_reg_snoop_vram`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
 | `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` and `crates/cart/specs/Facts.antt` | NROM, Mirroring, iNES, NES 2.0 |
 | `crates/cart/specs/Facts.antt` | Exported proofs of `Cart::new` and iNES/NES 2.0 header size theorems (importable by other crates as `Rattle.cart.specs.Facts`) | NROM, iNES, NES 2.0 |
 | `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions (including `Facts`) | — |
@@ -29,15 +29,15 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 
 - `crates/cart/src/board.rt`: `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`,
   `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`
-- `crates/cart/src/board/*.rt`: all 15 board modules (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
-  `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`, `fme7`,
-  `mmc24`; see [docs/boards.md](boards.md))
+- `crates/cart/src/board/*.rt`: all 20 board modules (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
+  `mmc5`, `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`,
+  `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`; see [docs/boards.md](boards.md))
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `sat_add_usize`, `initial_chr_ram_len`,
-  `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, cpu_read, cpu_write, ppu_read, ppu_write,
-  ppu_addr, cpu_clock, irq, arrangement}`
-- `crates/cart/src/state.rt`: canonical savestate codec for all 15 board variants (tags 0..=14)
+  `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, cpu_read, cpu_read_ack, ppu_reg_snoop,
+  cpu_write, ppu_read, ppu_write, ppu_addr, cpu_clock, irq, arrangement}`
+- `crates/cart/src/state.rt`: canonical savestate codec for all 20 board variants (tags 0..=19)
 
 ### Hardware notes and differences from literal code
 
