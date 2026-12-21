@@ -233,10 +233,14 @@ intervening bus operation, the possible sprite status correction
 and both wrapping counters. A CPU cycle consumes three dots, except
 that the initial divider phase may give it only two.
 
-[`R1Rates.first` and `steady`](../crates/lift/proofs/R1Rates.antt)
-apply this to `nes_run_frame_post`. The power-on frame from the
-model's initial position takes 27,395 cycles. Every subsequent
-complete frame takes 29,780 or 29,781, including stolen cycles.
+[`R1Rates.first`, `counts` and `steady`](../crates/lift/proofs/R1Rates.antt)
+apply this to `nes_run_frame_post`. The launch picture can start at
+any of the [three NTSC dot offsets](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment)
+on scanline zero. This choice is independent of the divider phase and
+of which DMA half-cycle comes first. Write `a` for that offset and `b`
+for the missing dot on the first CPU cycle, either zero or one.
+The first frame takes 27,395 cycles for `a ≤ b` and 27,394 otherwise.
+Every subsequent complete frame takes 29,780 or 29,781, including stolen cycles.
 A change to rendering can alter the odd-frame skip. A status read
 can affect NMI. Neither operation buys an additional dot.
 
@@ -250,8 +254,8 @@ including both endpoints when an interval is specified by indices.
   obey `89341 k − 2 ≤ 3 n ≤ 89342 k + 2`. Only the residual dots
   at the two endpoints cost slack, even over long intervals.
 * From power-on to a win at zero-based frame index `k`,
-  `82183 + 89341 k ≤ 3 n ≤ 82186 + 89342 k`. The first interval
-  starts at scanline 0, dot 0.
+  `82183 + 89341 k ≤ 3 n + a ≤ 82186 + 89342 k`. The launch
+  offset enters only once.
 
 Starting at the first **cycle** with Start held is a different
 interval. [`R1Elapsed`](../crates/lift/proofs/R1Elapsed.antt)
@@ -266,10 +270,13 @@ When **both** pads are held constant on each frame, the first charged
 cycle is at the start of a frame. The shorter initial frame can still
 count. [`R1FrameCost`](../crates/lift/proofs/R1FrameCost.antt) uses the
 same endpoint argument across any free title-screen prefix. For either
-clock [`R1Rank.whole`](../crates/lift/proofs/R1Rank.antt) gives
-`89341 d ≤ 3 n + 7158` and `3 n ≤ 89342 d + 3` on a winning frame movie.
+clock [`R1Rank.offset`](../crates/lift/proofs/R1Rank.antt) gives
+`89341 d ≤ 3 n + 7158 + a` and `3 n ≤ 89342 d + 3` on a winning frame movie.
 Here `d` counts completed frames and `n` the corresponding cycles.
-The intervals for `d` and `d + 1` are disjoint when `d < 82180`. So in
+`compare` separates the intervals for `d` and `d + 1` if `d + a < 82180`,
+where `a` is the offset of the longer movie. This recovers `d < 82180`
+for dot zero. `whole` and `strict` cover all offsets together using
+`7160` and `d < 82178`. So in
 this range, fewer charged frames also implies fewer charged cycles
 among whole-frame movies. This says nothing about ties in frame count
 and gives no license to drop inputs that change within a frame.
