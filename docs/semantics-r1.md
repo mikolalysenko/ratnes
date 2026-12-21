@@ -2265,3 +2265,23 @@ other itineraries use `d + 1` for the classification. An independent
 lower bound on accepted runs gives the usual lifted safety and lower
 bound by `R1Itinerary.lower`. Neither the monitor nor a bound on the
 competing paths for a particular program is supplied by this lemma.
+
+### Projecting a putative faster console victory
+
+`R1Contest.separate` packages just the conclusions needed on cheap
+lifted paths. On every such path the guard holds, and a win implies
+acceptance by the itinerary monitor. `R1Contest.console` then takes any
+legal series of console calls with a cheaper frame-end victory and
+produces a lifted run. The run carries the itinerary proof, wins on
+the three tested bytes, agrees with the final RAM outside the stack
+and costs at most the actual console price. The simulation uses an
+empty goal for its safety argument. It requires no bound on accepted
+runs to construct the witness.
+
+This is an existence statement about the projected run. A monitor
+that reads intermediate fields still needs justification if it is to
+describe a particular sequence of frame-end observations. Agreement
+on the final RAM alone cannot give agreement at every previous frame.
+With an independent lower bound on accepted lifted runs,
+`R1Contest.lower` gives `R1FrameBound.All`, the console premise used by
+the frame and replay results.
