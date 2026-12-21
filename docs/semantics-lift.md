@@ -1443,6 +1443,22 @@ The certificate must fund each path, including those that skip the
 update. The synthetic example in [test_lift_v3.py](../tests/test_lift_v3.py)
 checks both directions over a 500-tick bound with three members.
 
+#### Using slot intervals to refine a member
+
+At the start of a stepped member, both the RAM guard and each
+binary slot interval must hold. For a byte at offset i of a slot,
+divide the two endpoints by 256^i, rounding down. When their upper
+bytes agree, the checker fixes each bit k for which the two quotients
+still agree after shifting right by k. This keeps exactly the common
+prefix of that interval in the selected byte. For example, [40,42]
+fixes the five highest bits. The equal low bits of 40 and 42 alone
+give no information about the low bit of 41.
+
+[Band](../crates/lift/proofs/Band.antt) proves the refinement
+contains every concrete state that matched before it. Each incoming
+transition still has to establish the target interval. No RAM mask
+or interval check is dropped, even for overlapping slots.
+
 #### Reusing a subroutine proof with `--contracts 1`
 
 An ordinary v3 certificate and the v3 suffix of `--segment` may opt in.

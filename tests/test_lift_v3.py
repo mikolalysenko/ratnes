@@ -787,6 +787,42 @@ class LiftV3Tests(unittest.TestCase):
         self.assertRejected(trial("a0 02", second="69 01"))         # +258
         self.assertRejected(trial("a4 20"))                           # unrestricted addend
 
+    def test_slot_interval_common_bits_at_member_entry(self):
+        # Only the interval constrains these bytes at the NMI. Any missing
+        # high bit permits a path to the goal before the next tick.
+        def trial(lo, hi, width, addr, mask, want, second=False, initial=None):
+            value = lo if initial is None else initial
+            reset, pc = std_reset([(i, (value >> (8*i)) & 255) for i in range(width)])
+            body = bytes([0xa5, addr, 0x29, mask, 0xc9, want, 0xf0, 4,
+                          0xa9, 1, 0x85, 3, 0x40])
+            rows = [
+                power_on_member(2, [0, 1, 2, 3], [1]),
+                nmi_member(1, pc, [(3, 0, 255)], [2]),
+                all_states_member(),
+            ]
+            # Zero slope over the slot domain isolates the interval check.
+            a0, a1, a2 = {1: (65535, 0, 65535), 2: (65535, 0, 1), 3: (0, 1, 2)}[width]
+            slot = slot_bin(POT_UP, 1, a1, a2, lo, hi, a0=a0)
+            if second:
+                zero = slot_bin(POT_UP, 1, 3, WORD_8BIT, 0, 0)
+                pot = pot_v3(COMB_ADD, div0=1, slot0=zero, slot1=slot)
+            else:
+                pot = pot_v3(div0=1, slot0=slot)
+            data = pack_cert_v3(2, [(3, 1, 255)], rows, [pot_v3(), pot, pot_v3()])
+            return run_v3(make_rom(reset, body), data)
+
+        self.assertAccepted(trial(40, 42, 1, 0, 0xf8, 40), 2)
+        self.assertAccepted(trial(0x128e, 0x1290, 2, 1, 255, 0x12), 2)
+        self.assertAccepted(trial(0x128e, 0x1290, 2, 0, 0xe0, 0x80), 2)
+        for addr, mask, value in [(0, 0xfc, 40), (1, 255, 2), (2, 255, 1)]:
+            self.assertAccepted(trial(0x010228, 0x01022b, 3, addr, mask, value), 2)
+        self.assertAccepted(trial(40, 42, 1, 0, 0xf8, 40, second=True), 2)
+        # Matching endpoints do not imply that an interior bit is fixed.
+        self.assertRejected(trial(40, 42, 1, 0, 1, 0, initial=41))
+        self.assertRejected(trial(255, 256, 2, 0, 0x80, 0x80, initial=256))
+        self.assertRejected(trial(0xffff, 0x10000, 3, 1, 0x80, 0x80, initial=0x10000))
+        self.assertRejected(trial(40, 42, 1, 0, 0xf8, 40, initial=48))
+
     def test_indexed_word_with_carried_signed_addend(self):
         # A low-byte split gives both possible carries from an untracked
         # fractional part. The middle byte can wrap and the high byte
