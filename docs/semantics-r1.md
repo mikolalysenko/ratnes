@@ -1966,3 +1966,32 @@ The caller has to cover the starting point, allow every real move,
 justify the bounds on each move and relate move counts to charged
 time. A finite table, even an exact one for a proposed transfer
 rule, leaves those game-specific obligations open.
+
+### Replacing path history with a fixed price
+
+[R1Static](../crates/lift/proofs/R1Static.antt) asks when a single
+choice of the two prices works at each key for **every** edge of a
+given graph. A worklist of implications suffices.
+
+1. Start with the higher price at every destination where the
+   lower source price exceeds the edge cost plus the lower
+   destination price.
+2. Whenever a key is marked high, repeat this rule from its higher
+   price on every outgoing edge. Keep marked keys marked.
+3. Reject if a lower source price, or a forced higher one, exceeds
+   the cost plus the **higher** destination price on any edge.
+
+A chain of implications certifies the necessity of a higher price.
+If the marks agree in both directions with this reachability
+relation, the test is sufficient and its assignment is pointwise
+least. Cycles and zero-cost edges are allowed. To insist on a
+particular initial price, use a fixed price for a separate initial
+key and connect it by a zero-cost edge.
+
+A failed test can also help refine an abstraction. An implication
+chain may splice outgoing edges from concrete states sharing one
+key. A finer partition has to separate at least one such join to
+remove the contradiction, assuming the prices stay the same.
+The argument uses the supplied graph. Completeness of its
+transition cover, safety and the relationship to the target remain
+separate requirements.

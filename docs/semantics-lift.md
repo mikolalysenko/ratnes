@@ -1059,10 +1059,10 @@ PRG, zero-page reads, absolute reads from RAM or PRG, direct jumps
 back to PRG and relative branches with a known direction. RAM reads
 pass the abstract byte and its mask to the register operation. The
 immediate, zero-page and absolute paths take a single register file
-from `read_one`. The general bus appends the same result to a list
+from `read_one`. Implied and accumulator instructions do the same
+with `imp_one`. The general bus appends these results to a list
 when collecting alternatives. RAM mirrors all use the same underlying
-2 KiB. Absolute reads in the
-range $2000 through $7FFF use the general bus. A taken branch that
+2 KiB. Absolute reads in the range $2000 through $7FFF use the general bus. A taken branch that
 crosses a page uses the general bus to include the extra access.
 The fast step requires no pending NMI, IRQ masked and DMC inactive.
 A tick must either be impossible at that point or keep the

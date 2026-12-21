@@ -216,6 +216,18 @@ class StraightTests(unittest.TestCase):
                 self.check_step(False, code, post, source=src, elapsed=10)
                 self.check_step(False, code, {**post, "x": (0x43, 255)}, source=src, elapsed=11)
 
+    def test_implied_and_accumulator_chain(self):
+        # LDX #$ff, TXS, INX, TXA, ASL, SEC, ROL, TAY, DEY, TSX,
+        # LSR, ROR and NOP. The last rotate shifts the carry into A.
+        code = bytes.fromhex("a2 ff 9a e8 8a 0a 38 2a a8 88 ba 4a 6a ea")
+        post = dict(a=(128, 255), x=(255, 255), y=(0, 255),
+                    s=(255, 255), p=(0x84, 0x87))
+        self.check_step(True, code, post, elapsed=26)
+        for key in post:
+            value, mask = post[key]
+            bad = {**post, key: (value ^ 1, mask)}
+            self.check_step(False, code, bad, elapsed=26)
+
     def test_read_flags_across_modes(self):
         # LDA #$7f, CLC, ADC $ff, SBC $1ffe, CMP #1 and NOP.
         # The sum is $80 with carry clear. The subtraction yields zero.
