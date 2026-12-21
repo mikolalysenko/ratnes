@@ -2020,3 +2020,26 @@ short path fragments. It says nothing about the number of independent
 predicates required to compute a key. A small arithmetic formula can
 still represent many distinct prices. A sampled route also cannot
 establish that the graph covers all machine transitions.
+
+### Keeping one price at an exact state
+
+[`R1Peak`](../crates/lift/proofs/R1Peak.antt) gives a test for removing
+history labels from a lower-bound plan. At each lifted state and Start
+flag supply a price that dominates every one of its live prices and,
+when positive, is itself live. An uncovered state can be priced at
+zero. `compress` proves that those single prices form a plan with the
+same goal, safety requirements and cost scale. It uses the successor
+of the maximizing history and then increases the price at the next
+state to the maximum there. `relax` also permits all cheaper demands.
+
+This makes a useful combination rule. Given two proved prices for
+each state, `better` can select their pointwise maximum even when the
+better choice changes in the middle of a run. The proof requires the
+same transition system, billing flag, target and units for both.
+
+The identity of the state matters. If two different states share a
+coarse key, the history that supplies its maximum may be unable to
+take an edge available at the other state. Pricing that key once
+requires checking the maximum against every outgoing edge of the
+whole class. The path-fragment tests in `R1Levels` can exhibit the
+loss from such a merge.
