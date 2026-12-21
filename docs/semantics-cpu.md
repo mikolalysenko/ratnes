@@ -28,7 +28,7 @@ changes.
 | File | Layer | Lines | Role |
 |---|---|---:|---|
 | [`specs/Lib.antt`](../crates/cpu/specs/Lib.antt) | Entry | 53 | Declares all spec modules and exports lowercase aliases (`specs.ops`, `specs.instructions`, `specs.cycles`, `specs.bus`, `specs.cycle_step`, `specs.refinement`, `specs.interrupts`, `specs.live`, `specs.theorems`, `specs.unofficial`) plus the savestate codec re-exports for contracts in `crates/cpu/src/`. |
-| [`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) | 1 | 402 | Textbook mathematical definitions of flags, arithmetic (`ADC`, `SBC`), bitwise ops (`ORA`, `AND`, `EOR`), compares (`CMP`, `CPX`, `CPY`), `BIT`, shifts/rotates (`ASL`, `LSR`, `ROL`, `ROR`), `INC`/`DEC`, branch conditions, Batch 1 unofficial combined ops (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`), and Batch 2 stable immediate ops (`ANC`, `ALR`, `ARR`, `AXS`/`SBX`). |
+| [`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) | 1 | 469 | Textbook mathematical definitions of flags, arithmetic (`ADC`, `SBC`), bitwise ops (`ORA`, `AND`, `EOR`), compares (`CMP`, `CPX`, `CPY`), `BIT`, shifts/rotates (`ASL`, `LSR`, `ROL`, `ROR`), `INC`/`DEC`, branch conditions, Batch 1 unofficial combined ops (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`), Batch 2 stable immediate ops (`ANC`, `ALR`, `ARR`, `AXS`/`SBX`), and Batch 3 unstable ops (`ANE`, `LXA`, `LAS`, `SHA`, `SHY`, `SHX`, `TAS`, with explicit magic-value and `rdy_dropped` parameters). |
 | [`specs/Instructions.antt`](../crates/cpu/specs/Instructions.antt) | 2 | 742 | Architectural state (`Regs`, `Mem`, `State`), 16-bit address arithmetic and addressing modes (including `JMP (ind)` page-wrap bug), `decode_official` for all 151 official opcodes, `exec_instr` (with `MJsr` reading `b2` from `m2` after both pushes), `step_official`, `exec_irq`, `exec_nmi`, `exec_reset`, and numeric tag mappings (`mode_tag`, `op_tag`, `official_mode_ok`, `official_op_ok`). |
 | [`specs/Cycles.antt`](../crates/cpu/specs/Cycles.antt) | 3 | 230 | `BusOp` (`Read addr` / `Write addr val`) and exact cycle-by-cycle `List BusOp` traces for every official instruction class and addressing mode (`trace_instr`, `trace_official`, `cycles_instr`), plus `trace_irq`, `trace_nmi`, and `trace_reset`. |
 | [`specs/Bus.antt`](../crates/cpu/specs/Bus.antt) | 3→2 | 355 | Stateful bus abstraction (`BusModel B`, `BoundedMem`), per-cycle read oracle (`oracle_of_impl`, `step_core_oracle`, `run_core_oracle`), bus-oracle traces and register transitions (`trace_instr_bus`, `exec_instr_bus`, `cycles_instr_bus`, `exec_nmi_bus`, `exec_irq_bus`, `exec_reset_bus`), `BusInstrOk`, and R1 `interim` predicates (`is_stack_addr`, `nonfinal_writes_transient`). |
@@ -37,7 +37,7 @@ changes.
 | [`specs/Interrupts.antt`](../crates/cpu/specs/Interrupts.antt) | 3 | 239 | Mathematical specification of NMI rising-edge latching (`sample_lines_spec`), IRQ level/masking (`poll_spec`, `poll_or_spec`), priority (`finish_decision_spec`), hijacking (`hijack_spec`), RDY read-only stalling (`rdy_halts_cycle`), the branch-delays-interrupt quirk (`rel_poll_on_step`), the 1-instruction `CLI`/`SEI`/`PLP` delay vs. immediate `RTI` (`poll_before_p_update`, `poll_after_p_update`), plus `unfoldable` code-tied predicates (`poll_decision_eq`, `poll_clock_decision_eq`, `hijack_step_ok`, `rel_no_poll_eq`, `rel_no_poll_clock_eq`). |
 | [`specs/Live.antt`](../crates/cpu/specs/Live.antt) | 3 | 260 | Live-line single-cycle and multi-cycle semantics for arbitrary `RDY`, `NMI`, and `IRQ` (`reset = false`, `reset_prev = false`): `LiveCpu`, `LiveCycle`, `is_fetch`, `finish_live`, `exec_clock_live`, `int_clock_live`, `live_step_granted`, `live_step_official`, `live_run`, `live_run_raw`, `nmi_latch_after`, `irq_line_after`, `boundary_from_lat`, and `unfoldable` wrapper predicates `live_exec_ok` (+ `_elim`), `live_int_ok` (+ `_elim`), and `cpu_clock_live_refines` (+ `_elim`). |
 | [`specs/Theorems.antt`](../crates/cpu/specs/Theorems.antt) | Demo | 88 | Statements of three example theorems against the semantics (`ClcAdcImmTheorem`, `PhaPlaTheorem`, `TakenBranchNoCrossTheorem`). |
-| [`specs/Unofficial.antt`](../crates/cpu/specs/Unofficial.antt) | 2–3 | 936 | Batch 1 + Batch 2 stable unofficial opcodes (85 opcodes: `LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`, 27 `NOP`s, `$EB` `SBC`, `ANC`, `ALR`, `ARR`, `AXS`/`SBX`): `UnoffOp`, `UnoffInstr`, `decode_unofficial`, `exec_unoff_instr`, `step_unofficial`, pure-memory and bus-oracle cycle traces (`trace_unoff_instr`, `trace_unoff_instr_bus`, `exec_unoff_instr_bus`), pin-level transition model (`exec_clock_unoff`, `core_clock_unoff`, `run_cycles_unoff`, `run_core_oracle_unoff`), refinement predicates (`ImplRefinesPinsExact`, `ImplRefinesClockUnoff`, `ImplRefinesUnoffInstr`, `UnoffBusInstrOk`), and opaque `ensures unoff` contract wrappers (`exec_clock_unoff_ok`, `cpu_clock_unoff_refines` + `_elim`). |
+| [`specs/Unofficial.antt`](../crates/cpu/specs/Unofficial.antt) | 2–3 | 1,457 | Batch 1 + Batch 2 stable unofficial opcodes (85 opcodes: `LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`, 27 `NOP`s, `$EB` `SBC`, `ANC`, `ALR`, `ARR`, `AXS`/`SBX`): `UnoffOp`, `UnoffInstr`, `decode_unofficial`, `exec_unoff_instr`, `step_unofficial`, pure-memory and bus-oracle cycle traces (`trace_unoff_instr`, `trace_unoff_instr_bus`, `exec_unoff_instr_bus`), pin-level transition model (`exec_clock_unoff`, `core_clock_unoff`, `run_cycles_unoff`, `run_core_oracle_unoff`), refinement predicates, and opaque `ensures unoff` wrappers; plus Batch 3 (20 opcodes: 12 `JAM` + 8 unstable `ANE`/`LXA`/`LAS`/`SHA`/`TAS`/`SHY`/`SHX`): `ExtraOp`, `ExtraInstr`, `decode_extra`, `is_jam_opcode`, `is_extra_opcode`, `is_specified_opcode` (all 256 opcodes), `jam_trace`, `jam_clock_spec`, `exec_extra_instr`, `trace_extra_instr`, `prepare_sh_store_spec`, `exec_clock_extra`, `core_clock_extra`, and opaque `ensures batch3` wrappers (`prepare_sh_store_ok`, `exec_clock_extra_ok`, `cpu_clock_extra_op_refines`). |
 | [`specs/Codec.antt`](../crates/cpu/specs/Codec.antt) | Codec | 101 | Reusable binary codec primitives (copied verbatim from `crates/apu`). |
 | [`specs/StateCodec.antt`](../crates/cpu/specs/StateCodec.antt) | Codec | 170 | Savestate and key codec specification for `Cpu`. |
 
@@ -249,7 +249,7 @@ was removed from `finish_instruction`):
 | **`CLI`/`SEI`/`PLP` delay, `RTI` immediate effect, hijacking, branch no-poll** | Interrupt decisions | — | **Code-tied to `src/`** (`ensures poll_i`, `ensures hijack`, `ensures rel_no_poll` on `modes.rt`, `interrupts.rt`, and `Cpu::clock`) | `poll_decision_eq`, `poll_clock_decision_eq`, `hijack_step_ok`, `rel_no_poll_eq`, `rel_no_poll_clock_eq` |
 | **Unofficial Batch 1 (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`)** | `LAX` (6 modes: `$A3,$A7,$AF,$B3,$B7,$BF`), `SAX` (4 modes: `$83,$87,$8F,$97`), `SLO` (7 modes: `$03,$07,$0F,$13,$17,$1B,$1F`), `RLA` (7 modes: `$23,$27,$2F,$33,$37,$3B,$3F`), `SRE` (7 modes: `$43,$47,$4F,$53,$57,$5B,$5F`), `RRA` (7 modes: `$63,$67,$6F,$73,$77,$7B,$7F`), `DCP` (7 modes: `$C3,$C7,$CF,$D3,$D7,$DB,$DF`), `ISC`/`ISB` (7 modes: `$E3,$E7,$EF,$F3,$F7,$FB,$FF`) | **52** | **Proved** (bus oracle + pure memory, no `unoff_for_n` premise; disjoint from `decode_official`; R1 `interim`; bus behaviour pinned by SingleStepTests & `nestest`) | `unoff_oracle_cycles_ok` → `unoff_impl_bus_eq_exec_instr` / `cpu_unoff_bus_eq_exec_instr`; `unoff_cycles_ok` → `unoff_impl_eq_exec_instr` / `cpu_unoff_mem_eq_exec_instr`; `unoff_disjoint_official`; `unoff_interim_instr_bus_ok` |
 | **Unofficial Batch 2 (27 `NOP`s, `$EB` `SBC`, `ANC`, `ALR`, `ARR`, `AXS`/`SBX`)** | 1-byte `NOP` (`$1A,$3A,$5A,$7A,$DA,$FA`), imm `NOP` (`$80,$82,$89,$C2,$E2`), zp `NOP` (`$04,$44,$64`), zpx `NOP` (`$14,$34,$54,$74,$D4,$F4`), abs `NOP` (`$0C`), abx `NOP` (`$1C,$3C,$5C,$7C,$DC,$FC`), `SBC #i` (`$EB`), `ANC` (`$0B,$2B`), `ALR` (`$4B`), `ARR` (`$6B`), `AXS`/`SBX` (`$CB`) | **33** | **Proved** (bus oracle + pure memory, no `unoff_for_n` premise; disjoint from `decode_official`; R1 `interim`; exact bus traces including abx page-cross dummy read) | `unoff_oracle_cycles_ok` → `unoff_impl_bus_eq_exec_instr` / `cpu_unoff_bus_eq_exec_instr`; `unoff_cycles_ok` → `unoff_impl_eq_exec_instr` / `cpu_unoff_mem_eq_exec_instr`; `unoff_disjoint_official`; `unoff_interim_instr_bus_ok` |
-| **Remaining unofficial opcodes** (12 `JAM`: `$02,$12,$22,$32,$42,$52,$62,$72,$92,$B2,$D2,$F2`; 8 unstable: `$8B` `ANE`, `$AB` `LXA`, `$BB` `LAS`, `$93/$9F` `SHA`, `$9B` `TAS`, `$9C` `SHY`, `$9E` `SHX`) | Remaining opcode bytes | **20** | **Not yet specified or proved** (`decode_official` and `decode_unofficial` both return `none`; `cpu_pins_exact` still covers `Cpu::pins` for all 256 opcodes) | — |
+| **Unofficial Batch 3 (12 `JAM` + 8 unstable)** | `JAM` (`$02,$12,$22,$32,$42,$52,$62,$72,$92,$B2,$D2,$F2`), `ANE` (`$8B`, param `ane_magic`), `LXA` (`$AB`, param `lxa_magic`), `LAS` (`$BB`), `SHA` (`$93,$9F`, param `rdy_dropped`), `TAS` (`$9B`, param `rdy_dropped`), `SHY` (`$9C`, param `rdy_dropped`), `SHX` (`$9E`, param `rdy_dropped`) | **20** | **Specified & proved at single-cycle level** (`decode_extra`, `exec_extra_instr`, `trace_extra_instr`, `jam_trace`, `core_clock_extra`, `ensures batch3` on `decode`, `ops`, `interrupts`, `modes`, `Cpu::clock`; `is_specified_opcode` covers all 256 bytes; existing `decode_official` and `decode_unofficial` unchanged) | `opcode_is_specified`, `decode_extra_is_exec`, `exec_clock_extra_preserves_mode_op`, `prepare_sh_store_ok`, `exec_clock_extra_ok`, `cpu_clock_extra_op_refines` |
 
 ### R1 field-by-R1-field status (`crates/lift/specs/R1.antt`)
 
@@ -315,9 +315,10 @@ All official operations (`norm_p`, `set_flag`, `set_nz`, `ADC`, `SBC`, `ORA`, `A
 `CPX`, `CPY`, `BIT`, `ASL`, `LSR`, `ROL`, `ROR`, `INC`, `DEC`, `LDA`, `LDX`, `LDY`, `STA`, `STX`,
 `STY`, `INX`, `INY`, `DEX`, `DEY`, `TAX`, `TAY`, `TSX`, `TXA`, `TXS`, `TYA`, `CLC`, `CLD`, `CLI`,
 `CLV`, `SEC`, `SED`, `SEI`, `NOP`, and all 8 branch conditions), Batch 1 unofficial combined
-operations (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`), and Batch 2 stable
-unofficial operations (`UNop`, `USbc`, `ANC`, `ALR`, `ARR`, `AXS`/`SBX`) are specified and proved
-against `src/ops.rt`. The remaining 20 unofficial opcodes (12 `JAM`, 8 unstable) are not yet specified.
+operations (`LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`), Batch 2 stable
+unofficial operations (`UNop`, `USbc`, `ANC`, `ALR`, `ARR`, `AXS`/`SBX`), and Batch 3 unstable
+operations (`ANE`, `LXA`, `LAS`, `SHA`, `SHY`, `SHX`, `TAS`, plus `JAM`) are specified and proved
+against `src/ops.rt` (with `ane_magic`, `lxa_magic`, and `rdy_dropped` kept as parameters).
 
 ### Example theorems (`specs/Theorems.antt` / `proofs/Theorems.antt`)
 
@@ -341,9 +342,11 @@ against `src/ops.rt`. The remaining 20 unofficial opcodes (12 `JAM`, 8 unstable)
      hijack completing all 7 cycles end-to-end as a single `RunOk`). Each individual decision
      (`hijack_step_ok`, `poll_clock_decision_eq`, `rel_no_poll_clock_eq`, `cpu_clock_rdy_refines`,
      `cpu_clock_rdy_write_refines`, `cpu_clock_nmi_edge_refines`) is now tied directly to `src/`.
-  3. Remaining unofficial opcodes (20 of 105 opcode bytes: 12 `JAM` and 8 unstable; the 85 stable
-     unofficial opcodes in Batches 1 and 2 are specified and proved below, and Super Mario Bros.
-     executes 110 official opcodes and no unofficial one).
+  3. All 256 NMOS 6502 opcodes are now specified (151 official + 85 Batch 1+2 stable unofficial +
+     20 Batch 3 `JAM`/unstable; Super Mario Bros. executes 110 official opcodes and no unofficial
+     one). Multi-cycle `JAM`/unstable composition lemmas analogous to `unoff_cycles_ok` remain
+     future work; single-cycle contracts cover `decode`, `ops`, `interrupts`, `modes`, and
+     `Cpu::clock`.
 
 ## Unofficial opcodes — Batch 1 (GitHub issue #11)
 
@@ -415,9 +418,37 @@ specified opcodes to **236**):
 - **`AXS`/`SBX`** (`USbx`, `OP_SBX = 20`, `$CB`, 2 cycles): `X = (A & X) - imm` (no borrow),
   `C`/`N`/`Z` as `CMP (A & X) imm`.
 
-The remaining **20** unspecified opcodes are the 12 `JAM` opcodes (`$02,$12,$22,$32,$42,$52,$62,$72,
-$92,$B2,$D2,$F2`) and the 8 unstable opcodes (`$8B` `ANE`, `$AB` `LXA`, `$BB` `LAS`, `$93/$9F` `SHA`,
-`$9B` `TAS`, `$9C` `SHY`, `$9E` `SHX`).
+## Unofficial opcodes — Batch 3 (12 `JAM` + 8 unstable opcodes)
+
+The last 20 opcodes are added alongside Batch 1+2 in [`specs/Unofficial.antt`](../crates/cpu/specs/Unofficial.antt)
+and [`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) (keeping `decode_unofficial`,
+`core_clock_unoff`, and `cpu_clock_unoff_refines` unchanged), bringing total specified opcodes to
+**256 / 256** (`is_specified_opcode`):
+
+- **12 `JAM` / `KIL` / `HLT` / `STP` opcodes** (`UJam`, `MODE_JAM = 34`, `OP_JAM = 75`):
+  `$02, $12, $22, $32, $42, $52, $62, $72, $92, $B2, $D2, $F2`.
+  Bus sequence from fetch cycle 0 onward (`jam_trace`, `jam_clock_spec`):
+  `Read pc0`, `Read (pc0+1)%65536`, `Read $FFFF`, `Read $FFFE`, `Read $FFFE`, then `Read $FFFF`
+  repeating forever (only RESET exits `PhJammed`).
+- **`ANE` / `XAA`** (`UAne`, `OP_ANE = 18`, `$8B`, `MImm`, 2 cycles):
+  `A = (A | ane_magic) & X & imm`, `N`/`Z` from result. Takes `ane_magic` as a parameter
+  ([`docs/nondeterminism.md`](nondeterminism.md); never a hardcoded literal).
+- **`LXA` / `ATX` / `OAL`** (`ULxa`, `OP_LXA = 19`, `$AB`, `MImm`, 2 cycles):
+  `A = X = (A | lxa_magic) & imm`, `N`/`Z` from result. Takes `lxa_magic` as a parameter.
+- **`LAS` / `LAR`** (`ULas`, `OP_LAS = 14`, `$BB`, `MAby`, 4 or 5 cycles with page-cross dummy read):
+  `A = X = S = M & S`, `N`/`Z` from result.
+- **`SH*` indexed stores** (`prepare_sh_store_spec`, `sh_term`, `sh_addr_hi`):
+  both `rdy_dropped = false` (`& (H + 1)`, corrupted high byte = written value on page cross) and
+  `rdy_dropped = true` (RDY low during preceding dummy read drops `& (H + 1)` and writes to
+  uncorrupted `H + 1` on page cross) are specified verbatim:
+  - **`SHA` / `AHX` / `AXA`** (`USha`, `OP_SHA = 37`, `$93` `MIzy` 6 cycles, `$9F` `MAby` 5 cycles):
+    `A & X & (H + 1)` (or `A & X` when `rdy_dropped`).
+  - **`TAS` / `SHS` / `XAS`** (`UTas`, `OP_TAS = 40`, `$9B` `MAby` 5 cycles):
+    `S = A & X`, store `S & (H + 1)` (or `S` when `rdy_dropped`).
+  - **`SHY` / `SYA` / `SAY`** (`UShy`, `OP_SHY = 38`, `$9C` `MAbx` 5 cycles):
+    `Y & (H + 1)` (or `Y` when `rdy_dropped`).
+  - **`SHX` / `SXA` / `XAS`** (`UShx`, `OP_SHX = 39`, `$9E` `MAby` 5 cycles):
+    `X & (H + 1)` (or `X` when `rdy_dropped`).
 
 ## Live-line execution (`sem-cpu6`)
 

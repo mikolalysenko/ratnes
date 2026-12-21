@@ -233,10 +233,14 @@ intervening bus operation, the possible sprite status correction
 and both wrapping counters. A CPU cycle consumes three dots, except
 that the initial divider phase may give it only two.
 
-[`R1Rates.first` and `steady`](../crates/lift/proofs/R1Rates.antt)
-apply this to `nes_run_frame_post`. The power-on frame from the
-model's initial position takes 27,395 cycles. Every subsequent
-complete frame takes 29,780 or 29,781, including stolen cycles.
+[`R1Rates.first`, `counts` and `steady`](../crates/lift/proofs/R1Rates.antt)
+apply this to `nes_run_frame_post`. The launch picture can start at
+any of the [three NTSC dot offsets](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment)
+on scanline zero. This choice is independent of the divider phase and
+of which DMA half-cycle comes first. Write `a` for that offset and `b`
+for the missing dot on the first CPU cycle, either zero or one.
+The first frame takes 27,395 cycles for `a ≤ b` and 27,394 otherwise.
+Every subsequent complete frame takes 29,780 or 29,781, including stolen cycles.
 A change to rendering can alter the odd-frame skip. A status read
 can affect NMI. Neither operation buys an additional dot.
 
@@ -250,8 +254,8 @@ including both endpoints when an interval is specified by indices.
   obey `89341 k − 2 ≤ 3 n ≤ 89342 k + 2`. Only the residual dots
   at the two endpoints cost slack, even over long intervals.
 * From power-on to a win at zero-based frame index `k`,
-  `82183 + 89341 k ≤ 3 n ≤ 82186 + 89342 k`. The first interval
-  starts at scanline 0, dot 0.
+  `82183 + 89341 k ≤ 3 n + a ≤ 82186 + 89342 k`. The launch
+  offset enters only once.
 
 Starting at the first **cycle** with Start held is a different
 interval. [`R1Elapsed`](../crates/lift/proofs/R1Elapsed.antt)
@@ -266,10 +270,13 @@ When **both** pads are held constant on each frame, the first charged
 cycle is at the start of a frame. The shorter initial frame can still
 count. [`R1FrameCost`](../crates/lift/proofs/R1FrameCost.antt) uses the
 same endpoint argument across any free title-screen prefix. For either
-clock [`R1Rank.whole`](../crates/lift/proofs/R1Rank.antt) gives
-`89341 d ≤ 3 n + 7158` and `3 n ≤ 89342 d + 3` on a winning frame movie.
+clock [`R1Rank.offset`](../crates/lift/proofs/R1Rank.antt) gives
+`89341 d ≤ 3 n + 7158 + a` and `3 n ≤ 89342 d + 3` on a winning frame movie.
 Here `d` counts completed frames and `n` the corresponding cycles.
-The intervals for `d` and `d + 1` are disjoint when `d < 82180`. So in
+`compare` separates the intervals for `d` and `d + 1` if `d + a < 82180`,
+where `a` is the offset of the longer movie. This recovers `d < 82180`
+for dot zero. `whole` and `strict` cover all offsets together using
+`7160` and `d < 82178`. So in
 this range, fewer charged frames also implies fewer charged cycles
 among whole-frame movies. This says nothing about ties in frame count
 and gives no license to drop inputs that change within a frame.
@@ -680,6 +687,16 @@ Alignment and both unstable instruction constants can be any
 byte. [`R1Loader`](../crates/lift/proofs/R1Loader.antt) uses the
 actual cartridge constructor. The configured CPU equality covers the
 sequencer and latches as well as the processor status flags.
+
+### Initial audio state
+
+The console bound needs only two facts about the initial APU.
+The DMC has zero bytes remaining and an empty sample buffer.
+The initial DMA state supplies the other four facts in `DmcSilent`.
+The proof applies to different states of the other audio units,
+including changes caused by a different first CPU/APU phase.
+This generalization concerns the lower bound. A replay still runs
+from the actual state produced by its chosen constructor.
 
 ### Varying the initial PPU state
 
@@ -2239,3 +2256,152 @@ For other regions, `move` handles simultaneous changes in the raw
 affine expression and the cap. A lower cap can be justified by the
 raw expression when the old cap is too loose. A discontinuous cutoff
 needs a separate payment on the crossing edge, as in `drop`.
+
+### Separating competing itineraries
+
+`R1Itinerary.classify` reduces a route claim to local checks. Each allowed
+step observes both endpoints and the event of the actual lifted run.
+A monitor may keep its index on an internal step or advance on entry to
+the next stage. Its end predicate specifies when the word is complete.
+The choice of observations matters. An intermediate register update,
+a restart, a return from a side room and an actual new stage need not
+mean the same thing. A producer must justify those distinctions.
+
+Every step that still owes time must either extend the accepted prefix or
+enter a separate proof for the entire continuation from that exact state.
+The departure step pays once. The second proof includes any later return
+to the prefix, as well as wins reached before returning. An unpriced
+departure can be left open only once the full threshold has been paid.
+The split still checks instruction safety and sample DMA at every cheaper
+state. Reaching a goal while following an incomplete prefix is an
+obligation too.
+
+At threshold `d` the result says that every cheaper winning lifted run
+has an accepted itinerary. It permits ties at `d`. To exclude ties on
+other itineraries use `d + 1` for the classification. An independent
+lower bound on accepted runs gives the usual lifted safety and lower
+bound by `R1Itinerary.lower`. Neither the monitor nor a bound on the
+competing paths for a particular program is supplied by this lemma.
+
+### Projecting a putative faster console victory
+
+`R1Contest.separate` packages just the conclusions needed on cheap
+lifted paths. On every such path the guard holds, and a win implies
+acceptance by the itinerary monitor. `R1Contest.console` then takes any
+legal series of console calls with a cheaper frame-end victory and
+produces a lifted run. The run carries the itinerary proof, wins on
+the three tested bytes, agrees with the final RAM outside the stack
+and costs at most the actual console price. The simulation uses an
+empty goal for its safety argument. It requires no bound on accepted
+runs to construct the witness.
+
+This is an existence statement about the projected run. A monitor
+that reads intermediate fields still needs justification if it is to
+describe a particular sequence of frame-end observations. Agreement
+on the final RAM alone cannot give agreement at every previous frame.
+With an independent lower bound on accepted lifted runs,
+`R1Contest.lower` gives `R1FrameBound.All`, the console premise used by
+the frame and replay results.
+
+### When to check an extra fact
+
+A coarse row may admit many residual prices. In `R1Activation`, an
+assertion indexed by `x` is needed only when the residual exceeds `x`.
+For an edge of cost `c`, a target assertion at `y` first matters at
+source price `c + y + 1`. Check it once there, with precisely the
+source assertions at indices up to `c + y`. Skip the check if that
+first price exceeds the row cap. For a fixed transfer of static facts,
+`necessary` and `sufficient` show equivalence to checking every
+residual price up to the cap.
+
+This allows a precise claim about a role to be inherited from a
+different slot. A higher source threshold leaves a gap above `c + y`
+through that threshold. Another proof must cover that interval or
+exclude those demands. A copy, exchange or return cannot simply
+forget the claim. `plan` keeps the goal and safety checks at every
+positive price, takes the full residual through a free edge and
+charges a paid edge only once.
+
+### Paying for an ordered subsequence
+
+`R1Subword` allows the monitor to retain a list of marked steps in
+order, with arbitrary gaps. Different successful histories may select
+different lists. When working backwards, a step can either leave the
+list alone or prepend one observation on that very step. Both cases
+check the available balance. An unused step may add its elapsed cost
+to the balance, and a marked step must also pay its fee. This prevents
+two overlapping intervals from both contributing the same time.
+
+`extract` gives an actual ordered subsequence and bounds the sum of
+its fees by elapsed cost plus the initial balance. When all unwanted
+lists cost at least the threshold plus that balance, `remaining`
+finds a retained list in every cheaper accepted run. Its observations
+need not be consecutive. Any further bound on that list must still
+allow the intervening play and any state changes it can cause.
+
+### Rechecking only close intervals
+
+`R1Critical` splits an elapsed time argument into two passes. Choose a
+prefix price `p`, a phase reserve `r` and a window `w`. At each cut,
+earned progress is `p − r`. First prove that its rise across **every**
+interval is at most the interval cost. `screen` shows that an interval
+with at least `w` to spare pays that much extra on the whole trace.
+With prices in multiples of a period and a one-period window this
+leaves only intervals meeting the target number of periods exactly.
+The proof compares sums directly, including when a reserve decreases
+or the change in progress is negative.
+
+`bound` checks that the spare amount suffices at the endpoints. The
+remaining obligation concerns the very same trace with every interval
+close to its floor. A joint argument can use correlations across cuts.
+Alternatively `local` checks an additive correction only on close
+intervals. The correction can go down on a return. The two passes
+must use the same partition. Combining separately rounded pieces from
+different partitions would require another proof of the carry.
+
+This result takes a covered trace as input. Its caller still needs to
+cover starts, returns, unexpected exits and early goals, and to justify
+the elapsed costs of the intervals.
+
+### The first departure from a proposed route
+
+When ruling out a different route, the time allowances before and
+after a departure can differ. `R1Diversion.Prices` uses a lower
+bound `pre` on the accumulated cost of a retained prefix and a
+lower bound `post` on the cost of finishing. Work on a monitor that
+already covers all cheap wins. For a retained step, propagate `pre`
+forward. At a departure require that `pre`, this step's cost and the
+successor's `post` together pay the threshold. Propagate `post`
+backwards on **all** monitored steps. This includes every return and
+later departure. At any accepted finish `post` must be zero.
+
+`restrict` then gives a narrower `Short` for `R1Contest.console`.
+The same steps, states and monitor transitions satisfy the extra
+restriction. No lower bound for a complete retained run is needed.
+The caller must define retention precisely. For example an ordered
+subsequence alone is insufficient to require consecutive visits.
+
+### Consecutive visits, including the last interval
+
+`R1Records` observes an actual lifted step. Label zero is silent.
+Labels from one through `last` are the proposed ordered visits. Give
+any unrecognized visit a label above `last`. The retained word may
+repeat the current visit and take silent steps. It must reach each
+new rank in order and finish at `last`.
+
+Start an interval when a new highest rank is first reached. A return to
+a lower rank or a visit outside the list sets a flag. It neither starts
+a new interval nor discards time. At the next record, pay the rise in
+prefix price. Any skipped rank or outstanding flag also requires a
+surcharge. Close the current interval at the actual end, charging the
+last price rise even when the ending arrived before an expected visit.
+This final check also catches a detour after the last ordinary record.
+
+`enforce` returns a `Short` usable by `R1Contest.console`. The surcharge
+need only cover the gap between the desired bound and the total of
+the ordinary rises. This does not assume a lower bound of the desired
+size on the proposed route. The observer must distinguish all visits
+relevant to the claim. For each allowed cheap win the caller must prove
+the interval obligations, including all possible early finishes. The
+theorem places no restriction on where the program can go between
+observations.

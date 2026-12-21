@@ -14,24 +14,26 @@ from harness import ratnes
 ROM_NAME = "Super Mario Bros. (World).nes"
 FM2_NAME = "smb-warps-happylee.fm2"
 
-# Route taken by smb-warps-happylee.fm2 (TASVideos 1715):
-#   $075F = WorldNumber (0-based: 0=World 1, 3=World 4, 7=World 8)
-#   $075C = LevelNumber (0-based displayed stage, unlike $0760 AreaNumber which
-#           advances a second time when entering the underground area of 1-2/4-2)
-#   $0770 = OperMode (01=gameplay, 02=victory)
-#   $0772 = OperMode_Task (00=area load/init; chosen over 03 because on warp
-#           transitions in 1-2 and 4-2, SMB updates $075F/$075C 48 frames before
-#           $0772 resets to 00 to load the destination world)
-LEVEL_SPLITS = [
-    ("1-1", "ram:eq:075F:00,eq:075C:00,eq:0770:01,eq:0772:00"),
-    ("1-2", "ram:eq:075F:00,eq:075C:01,eq:0770:01,eq:0772:00"),
-    ("4-1", "ram:eq:075F:03,eq:075C:00,eq:0770:01,eq:0772:00"),
-    ("4-2", "ram:eq:075F:03,eq:075C:01,eq:0770:01,eq:0772:00"),
-    ("8-1", "ram:eq:075F:07,eq:075C:00,eq:0770:01,eq:0772:00"),
-    ("8-2", "ram:eq:075F:07,eq:075C:01,eq:0770:01,eq:0772:00"),
-    ("8-3", "ram:eq:075F:07,eq:075C:02,eq:0770:01,eq:0772:00"),
-    ("8-4", "ram:eq:075F:07,eq:075C:03,eq:0770:01,eq:0772:00"),
-]
+# Per-level split conditions name game RAM beyond the three end-condition bytes that
+# docs/optimality.md allows in this repository, so they are private, like the ROM: one
+# "NAME EVENT" pair per line in RATNES_GAMES/smb-level-splits.txt, in route order. Without
+# that file only the start, pair and end splits are checked.
+SPLITS_NAME = "smb-level-splits.txt"
+
+
+def _level_splits():
+    games_dir = os.environ.get("RATNES_GAMES", "")
+    path = os.path.join(games_dir, SPLITS_NAME) if games_dir else ""
+    if not path or not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 2 and not parts[0].startswith("#"):
+                out.append((parts[0], parts[1]))
+    return out
+
 
 SPLIT_RE = re.compile(
     r"^split (\S+) at=(start|end) frame=(\d+) "
@@ -90,14 +92,15 @@ class SmbTiming(unittest.TestCase):
     def test_smb_warps_splits_and_interval(self):
         rom, fm2 = self.need_games()
         args = ["run", rom, "--movie", fm2, "--split", "start=press:T"]
-        for name, event in LEVEL_SPLITS:
+        level_splits = _level_splits()
+        for name, event in level_splits:
             args.extend(["--split", f"{name}={event}"])
         # Keep the broader lower-bound event visible in this replay.
         args.extend(["--split", "pair=ram:eq:0770:02,eq:075F:07"])
         args.extend(["--split", "end=ram:eq:0770:02,eq:075F:07,eq:075C:03"])
         args.extend(["--interval", "start..end"])
 
-        ordered_names = ["start"] + [n for n, _ in LEVEL_SPLITS] + ["end"]
+        ordered_names = ["start"] + [n for n, _ in level_splits] + ["end"]
         level_pairs = [
             (ordered_names[i], ordered_names[i + 1])
             for i in range(1, len(ordered_names) - 1)

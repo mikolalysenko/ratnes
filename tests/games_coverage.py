@@ -807,7 +807,7 @@ class SmbCoverage(unittest.TestCase):
                 "run", rom,
                 "--movie", fm2,
                 "--frames", ENDING_FRAMES,
-                "--peek", "0770,075F,0760",
+                "--peek", "0770,075F,075C",
                 "--time",
                 "--coverage", cov_path,
                 timeout=1800,
@@ -817,7 +817,7 @@ class SmbCoverage(unittest.TestCase):
             self.assertEqual(int(kv["frames"]), ENDING_FRAMES)
             self.assertEqual(peeks.get("0770"), "02")
             self.assertEqual(peeks.get("075F"), "07")
-            self.assertIn("0760", peeks)
+            self.assertEqual(peeks.get("075C"), "03")
 
             with open(cov_path, encoding="utf-8") as f:
                 text = f.read()
