@@ -26,6 +26,31 @@ def redirected(index, *, strengthen=True):
     return lift.pack_cert(3, [(1, 1, 255)], members)
 
 
+def cut_certificate(*, pc=0x8040, limit=4, claim=5, invalid_kind=False):
+    """Stop after five paid frames in a game whose goal needs nine."""
+    from test_liftcheck_pot import WORD_8BIT, pot_up
+
+    nodes, targets = lift.build_pad0_bit_dag(start_targets=[2, 3], no_start_targets=[1, 2, 3])
+    active = lift.nmi_entry_member(h=0, count_val=0, targets=[], input_root=0, idle_pc=0x8014)
+    active["ram"] = [r for r in active["ram"] if r[0] != 0]
+    members = [
+        lift.power_on_member(h=5, targets=[1, 2], started=lift.TB_FALSE),
+        lift.nmi_entry_member(h=5, count_val=0, targets=[], started=lift.TB_FALSE,
+                              input_root=0, idle_pc=0x8014),
+        active,
+        lift.member_rec(h=0, kind=lift.KIND_ZERO, pc=pc, started=lift.TB_TRUE, aux0=0),
+        lift.all_states_member(),
+    ]
+    # On increment, w = 0..2 returns to active. Only w = 3 needs
+    # the separate zero target. The all-states member is never named.
+    price = pot_up(0, WORD_8BIT, 0, 3, limit, 1)
+    zero = price if invalid_kind else pot_const()
+    return pack_cert_v2(claim, [(1, 1, 255)], members,
+                        [pot_const(), pot_const(), price, zero, pot_const()],
+                        wait_for_start=True, require_dmc_silent=True, max_nodes=16384,
+                        input_nodes=nodes, extra_targets=targets)
+
+
 class BatchTests(unittest.TestCase):
     def compare(self, rom, raw, accepted, expected=None):
         meta, pages = pack(raw)
@@ -56,6 +81,21 @@ class BatchTests(unittest.TestCase):
             self.assertEqual((got.returncode, got.stdout, got.stderr),
                              (expected.returncode, expected.stdout, expected.stderr))
         self.assertEqual(lift.run_liftcheck(rom, affine_cert(5), ("--jobs", "2")).returncode, 0)
+
+    def test_affine_cut(self):
+        rom = gated_game(9)
+        for args in ((), ("--jobs", "2")):
+            with self.subTest(args=args):
+                run = lift.run_liftcheck(rom, cut_certificate(), args)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("accepted 5 clock=from-start flags=0x0003", run.stdout)
+                for change in (dict(pc=0x8041), dict(limit=5), dict(limit=5, claim=1),
+                               dict(invalid_kind=True)):
+                    with self.subTest(change=change):
+                        run = lift.run_liftcheck(rom, cut_certificate(**change), args)
+                        self.assertNotEqual(run.returncode, 0)
+                        reason = "invalid member kind" if "invalid_kind" in change else "not covered"
+                        self.assertIn(reason, run.stderr)
 
     def test_even_and_odd(self):
         rom = lift.counter_rom(n=3)

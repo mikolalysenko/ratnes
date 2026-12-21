@@ -861,6 +861,33 @@ where membership also requires `w_min ≤ w(ram) ≤ w_max` whenever `pot_dir !=
 must share their parent's exact `PotRec`, and `init_member` must admit `w = 0`
 with `bound_t ≤ pot_eval(m.h, p, 0)`.
 
+### Stopping at a conservative boundary
+
+A generator may give up on a region by assigning zero remaining price there.
+Keep the required all-states member. Additional `KIND_ZERO` members may restrict
+the PC, started flag or abstract state. Set `h = 0`, use `POT_CONST` and clear
+the stop, split and target fields. No continuation is required from that row.
+A predecessor still has to cover **every** successor. A transfer with local
+cost `c` to zero can discharge a source slice only if `P(source) ≤ c` on the
+whole slice. A fully paid node may close before looking up a target at all.
+A zero-cost edge from a positive source cannot use this shortcut.
+
+For example, give a generator zero distance at both the goal and every state
+where it stops reasoning. Compute shortest distances to this union on a
+covering graph, including free edges. A lower estimate must still satisfy
+every local inequality, including edges between regions. If two component
+distances use different formulas, take their pointwise minimum offline and
+emit constant prices or separately targeted ranges. A `KIND_SPLIT` itself
+cannot change the `PotRec`. Reducing the header's `bound_t` alone does not
+repair a failing edge.
+
+`test_affine_cut` uses an extra zero member for the last part of a watched
+interval in a synthetic counter. A wrong target PC or one extra unit of
+source price makes that interval fail coverage, even with a reduced header
+bound. Acceptance certifies the requested lower bound. It does not certify
+the generator's description of the cut set or give a separate lower bound
+on first entry to an arbitrary named region.
+
 ### Watched-word symbolic overlay (`WordTrack`) and Theorem R3 v2
 
 Because `WordTrack` sits beside `AbsState` as an orthogonal symbolic overlay
