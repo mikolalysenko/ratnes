@@ -155,10 +155,13 @@ def run_sweep(
     mesen_bin: str,
     batch_size: int = 120,
     max_batches: int = 1,
+    mappers: Optional[List[int]] = None,
 ) -> None:
     os.makedirs(out_dir, exist_ok=True)
     pad_path = ensure_start600_pad(os.path.join(out_dir, "start600.pad"))
     all_roms = load_supported_roms(index_path, zips_dir)
+    if mappers:
+        all_roms = [r for r in all_roms if r["mapper"] in mappers]
     todo = [r for r in all_roms if not os.path.exists(os.path.join(out_dir, f"{r['id']}.json"))]
     print(f"[commercial] total={len(all_roms)} done={len(all_roms) - len(todo)} todo={len(todo)}", file=sys.stderr, flush=True)
 
@@ -220,6 +223,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--mesen", default=common.env_path("RATNES_REF_MESEN", common.DEFAULT_REF_MESEN))
     p.add_argument("--batch-size", type=int, default=120)
     p.add_argument("--max-batches", type=int, default=1)
+    p.add_argument("--mappers", default="", help="Comma-separated mapper numbers (default: all supported)")
     return p.parse_args(argv)
 
 
@@ -232,6 +236,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         mesen_bin=args.mesen,
         batch_size=args.batch_size,
         max_batches=args.max_batches,
+        mappers=[int(m) for m in args.mappers.split(",") if m],
     )
     return 0
 
