@@ -337,7 +337,7 @@ fn parse_pot_table_v3(bytes: &[u8], off: usize, count: usize) -> Result<Vec<PotR
     Ok(out)
 }
 
-fn parse_cert_v3_tables(
+pub(crate) fn parse_cert_v3_tables(
     bytes: &[u8],
 ) -> Result<(Certificate, Vec<PotRecV3>, u16, usize, usize), CertError>
     ensures sem {
@@ -1031,7 +1031,47 @@ fn node_v3_subsumes(sup: &ExecNodeV3, sub: &ExecNodeV3) -> bool
         && gt_subsumes(&sup.gt, &sub.gt)
 }
 
-fn find_subsuming_v3(nodes: &[ExecNodeV3], target: &ExecNodeV3) -> bool
+// A disposable search index for one member. Pointers are one-based,
+// so an empty chain needs no sentinel arithmetic. A candidate is never
+// accepted from its key alone. Both users still test the full node.
+// Unknown instruction addresses fall back to a complete scan.
+struct PcIndex {
+    heads: [usize; 4096],
+    prev: Vec<usize>,
+    scan: bool,
+}
+
+fn index_v3(idx: &mut PcIndex, node: &ExecNodeV3) {
+    let key = (node.exec.st.regs.pc as usize) % 4096;
+    if !node.exec.st.regs.pc_known {
+        idx.scan = true;
+    }
+    let last = idx.heads[key];
+    idx.prev.push(last);
+    idx.heads[key] = idx.prev.len();
+}
+
+fn first_v3(idx: &PcIndex, target: &ExecNodeV3, len: usize) -> usize {
+    if idx.scan || idx.prev.len() != len {
+        return len;
+    }
+    idx.heads[(target.exec.st.regs.pc as usize) % 4096]
+}
+
+// Even a stale index can only cost precision. Bound every lookup and
+// make termination independent of which keys the index contains.
+fn prior_v3(idx: &PcIndex, j: usize, len: usize) -> usize
+    requires pos { 0 < j }
+    ensures progress { result < j }
+{
+    if idx.scan || idx.prev.len() != len || j > idx.prev.len() {
+        return j - 1;
+    }
+    let prior = idx.prev[j - 1];
+    if prior < j { prior } else { 0 }
+}
+
+fn find_subsuming_v3(nodes: &[ExecNodeV3], target: &ExecNodeV3, idx: &PcIndex) -> bool
     requires same_meta {
         (j : ℕ) (w : types.pot-ExecNodeV3) → get_elem? nodes.now j ≡ some w
         → (w.wt0.active ≡ target.now.wt0.active)
@@ -1054,34 +1094,36 @@ fn find_subsuming_v3(nodes: &[ExecNodeV3], target: &ExecNodeV3) -> bool
           × ((p : types.pot-PotRecV3) → specs.NodeV3Subsumes p w target.now)
     }
 {
-    let mut j: usize = 0;
-    while j < nodes.len() {
-        if node_v3_subsumes(&nodes[j], target) {
+    let mut j = first_v3(idx, target, nodes.len());
+    while j > 0 && j <= nodes.len() {
+        let pos = j - 1;
+        if node_v3_subsumes(&nodes[pos], target) {
             return true;
         }
-        j += 1;
+        j = prior_v3(idx, j, nodes.len());
     }
     false
 }
 
-fn count_loop_partners_v3(nodes: &[ExecNodeV3], target: &ExecNodeV3) -> usize {
+fn count_loop_partners_v3(nodes: &[ExecNodeV3], target: &ExecNodeV3, idx: &PcIndex) -> usize {
     let mut cnt: usize = 0;
-    let mut j: usize = 0;
-    while j < nodes.len() {
-        if target.exec.same_loop_core(&nodes[j].exec)
-            && wt_subsumes(&nodes[j].wt0, &target.wt0)
-            && wt_subsumes(&nodes[j].wt1, &target.wt1)
-            && bt_subsumes(&nodes[j].bt0, &target.bt0)
-            && bt_subsumes(&nodes[j].bt1, &target.bt1)
-            && wt_subsumes(&nodes[j].wt_f, &target.wt_f)
-            && gt_subsumes(&nodes[j].gt, &target.gt)
+    let mut j = first_v3(idx, target, nodes.len());
+    while j > 0 && j <= nodes.len() {
+        let pos = j - 1;
+        if target.exec.same_loop_core(&nodes[pos].exec)
+            && wt_subsumes(&nodes[pos].wt0, &target.wt0)
+            && wt_subsumes(&nodes[pos].wt1, &target.wt1)
+            && bt_subsumes(&nodes[pos].bt0, &target.bt0)
+            && bt_subsumes(&nodes[pos].bt1, &target.bt1)
+            && wt_subsumes(&nodes[pos].wt_f, &target.wt_f)
+            && gt_subsumes(&nodes[pos].gt, &target.gt)
         {
             cnt += 1;
             if cnt >= 8 {
                 return cnt;
             }
         }
-        j += 1;
+        j = prior_v3(idx, j, nodes.len());
     }
     cnt
 }
@@ -1185,6 +1227,7 @@ fn check_succ_v3(
     cur: &ExecNodeV3,
     so: &StepOutV3,
     wl: &mut Vec<ExecNodeV3>,
+    idx: &mut PcIndex,
 ) -> Result<(), CertError>
     requires raw_ok { ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid {
@@ -1228,12 +1271,12 @@ fn check_succ_v3(
         }
         return Err(CertError::UncoveredSuccessor);
     }
-    if find_subsuming_v3(wl, &so.node) {
+    if find_subsuming_v3(wl, &so.node, idx) {
         return Ok(());
     }
     let mut to_push = so.node;
     if so.node.exec.st.min_until_tick > 0 {
-        let partners = count_loop_partners_v3(wl, &so.node);
+        let partners = count_loop_partners_v3(wl, &so.node, idx);
         let is_back = !cur.exec.st.regs.pc_known
             || !so.node.exec.st.regs.pc_known
             || cur.exec.st.regs.pc >= so.node.exec.st.regs.pc;
@@ -1247,7 +1290,7 @@ fn check_succ_v3(
                 wt_f: so.node.wt_f,
                 gt: so.node.gt,
             };
-            if find_subsuming_v3(wl, &to_push) {
+            if find_subsuming_v3(wl, &to_push, idx) {
                 return Ok(());
             }
         }
@@ -1255,6 +1298,7 @@ fn check_succ_v3(
     if wl.len() >= (cert.max_nodes as usize) {
         return Err(CertError::OutOfFuel);
     }
+    index_v3(idx, &to_push);
     wl.push(to_push);
     Ok(())
 }
@@ -1270,6 +1314,7 @@ fn check_step_outs_v3(
     cur: &ExecNodeV3,
     outs_v3: &[StepOutV3],
     wl: &mut Vec<ExecNodeV3>,
+    idx: &mut PcIndex,
 ) -> Result<(), CertError>
     requires raw_ok { ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid {
@@ -1294,7 +1339,7 @@ fn check_step_outs_v3(
         if so.node.exec.latched && (so.node.exec.leaf_idx as usize) >= cert.input_nodes.len() {
             return Err(CertError::BadInputTree);
         }
-        check_succ_v3(cert, pots, ram_bytes, ram_off, ram_count, m, p_src, cur, so, wl)?;
+        check_succ_v3(cert, pots, ram_bytes, ram_off, ram_count, m, p_src, cur, so, wl, idx)?;
         k += 1;
     }
     Ok(())
@@ -1349,6 +1394,8 @@ fn check_member_stepped_v3(
         gt: gt_seed(p_src, &seed_st),
     };
     wl.clear();
+    let mut idx = PcIndex { heads: [0; 4096], prev: Vec::new(), scan: false };
+    index_v3(&mut idx, &seed);
     wl.push(seed);
     let mut head: usize = 0;
     while head < wl.len() {
@@ -1364,7 +1411,7 @@ fn check_member_stepped_v3(
                 return Err(CertError::UnsupportedStep);
             }
             check_step_outs_v3(
-                cert, pots, ram_bytes, ram_off, ram_count, m, p_src, &cur, outs_v3, wl,
+                cert, pots, ram_bytes, ram_off, ram_count, m, p_src, &cur, outs_v3, wl, &mut idx,
             )?;
         }
         head += 1;
@@ -1372,7 +1419,7 @@ fn check_member_stepped_v3(
     Ok(())
 }
 
-fn check_certificate_v3_core(
+pub(crate) fn check_certificate_v3_core(
     prg: &[u8],
     cert: &Certificate,
     pots: &[PotRecV3],
@@ -1391,6 +1438,7 @@ fn check_certificate_v3_core(
           × specs.GameBoundSafe specs.safe_instr prg.now (specs.goal_holds_spec cert.now.goals) t cert.now.wait_for_start
           × (cert.now.require_dmc_silent ≡ true
              → specs.DmcSilentBound prg.now t cert.now.wait_for_start)
+          × specs.CertAcceptedV3 prg.now (specs.with_ram cert.now ram_bytes.now ram_off ram_count true) pots.now t
     }
 {
     if prg.is_empty() {

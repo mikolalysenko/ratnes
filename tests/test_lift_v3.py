@@ -585,6 +585,39 @@ class LiftV3Tests(unittest.TestCase):
                         self.assertRejected(result)
                         self.assertIn("condition 2", result.stderr)
 
+    def test_pc_index_matches_the_linear_worklist(self):
+        # Constant prices have identical v2/v3 semantics. V2 still
+        # searches the whole worklist. V3 has four rows at the same
+        # NMI vector, nine X values at the loop PC and two distinct
+        # instructions whose addresses map to the same bucket.
+        from tests.test_liftcheck import counter_rom
+        from tests.test_liftcheck_pot import pack_cert_v2, pot_const
+
+        def game(n):
+            rom = bytearray(counter_rom(n))
+            rom[16+0x1040:16+0x104d] = rom[16+0x40:16+0x4d]
+            # LDX #9 / DEX / BNE back to DEX / JMP $9040
+            rom[16+0x40:16+0x48] = bytes.fromhex("a2 09 ca d0 fd 4c 40 90")
+            return bytes(rom)
+
+        for n, cap, omit, ok in ((5, 256, False, True), (4, 256, False, False),
+                                 (5, 256, True, False), (5, 8, False, False)):
+            with self.subTest(n=n, cap=cap, omit=omit):
+                rows = [power_on_member(5, [0, 1], [1])]
+                for c in range(4):
+                    dest = 5 if omit and c == 1 else 2 + c
+                    rows.append(nmi_member(4-c, 0x8009, [(0, c, 255), (1, 0, 255)], [dest]))
+                rows.append(all_states_member())
+                args = (5, [(1, 1, 255)], rows)
+                linear = pack_cert_v2(*args, [pot_const()] * len(rows), max_nodes=cap)
+                indexed = pack_cert_v3(*args, [pot_v3()] * len(rows), max_nodes=cap)
+                a, b = (run_v3(game(n), data) for data in (linear, indexed))
+                self.assertEqual((a.returncode, a.stdout, a.stderr), (b.returncode, b.stdout, b.stderr))
+                if ok:
+                    self.assertAccepted(b, 5)
+                else:
+                    self.assertRejected(b)
+
     def test_commuted_adc_carry_across_the_low_byte(self):
         # Track a whole interval of 16-bit positions over a repeated
         # update. A is the addend, the low byte is the memory operand.

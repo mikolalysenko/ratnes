@@ -7,8 +7,10 @@ use crate::abs_step::StepOut;
 use crate::cert::{
     Certificate, CertError, GoalRec, MemberRec, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT,
     check_all_states_member_raw, check_init_member_raw, check_member_split_raw,
-    check_member_stepped_raw, member_to_abs_state_raw, new_worklist, parse_cert_tables, validate_structure_raw,
+    check_member_stepped_raw, member_subsumes_state_raw, member_to_abs_state_raw, new_worklist, parse_cert_tables, validate_structure_raw,
 };
+use crate::cert_v3::{check_certificate_v3_core, parse_cert_v3_tables};
+use crate::pot::PotRecV3;
 use crate::state::prg_read;
 use crate::cert_packed::{page_offsets, validate};
 
@@ -370,4 +372,140 @@ pub fn via(
     }
     opening(prg, data, &p, delay, gs, sampled, hints)?;
     Ok(stamp(prg, meta, data, p, gs, delay, any_shifts, sampled))
+}
+
+// The suffix retains its own lazy RAM view. Its ordinary v3 proof
+// checks every row even when the header's power-on bound is zero.
+pub(crate) struct Suffix {
+    cert: Certificate,
+    pots: Vec<PotRecV3>,
+    off: usize,
+    count: usize,
+}
+
+fn read_suffix(prg: &[u8], ys: &[u8]) -> Result<Suffix, CertError>
+    ensures accepted {
+        (f : types.batch-Suffix) → result ≡ Ok f → specs.batch.Priced prg.now ys.now f
+    }
+{
+    let (cert, pots, flags, off, count) = parse_cert_v3_tables(ys)?;
+    if flags != 3 || !cert.wait_for_start || !cert.require_dmc_silent {
+        return Err(CertError::BadFlags);
+    }
+    check_certificate_v3_core(prg, &cert, &pots, ys, off, count)?;
+    Ok(Suffix { cert, pots, off, count })
+}
+
+fn same_goals(a: &[GoalRec], b: &[GoalRec]) -> bool
+    ensures same { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i].addr != b[i].addr || a[i].val != b[i].val || a[i].mask != b[i].mask {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Match the entire guard, not just the named checkpoint. Only the
+// landing rows must carry a constant price. Beyond them all v3 forms
+// are available, including split nodes and multiple watched words.
+fn funds(ys: &[u8], f: &Suffix, a: &AbsState, j: usize, r: u32) -> bool
+    requires valid {
+        (f.now.off + f.now.count * 4 ≤ length ys.now)
+        × specs.CertStructOk (specs.batch.remainder f.now ys.now)
+    }
+    ensures paid {
+        result ≡ true → specs.batch.Funds ys.now f.now a.now r
+    }
+{
+    if j >= f.cert.members.len() || j >= f.pots.len() {
+        return false;
+    }
+    let m = f.cert.members[j];
+    let v = f.pots[j];
+    if m.started != TB_TRUE || m.h < r || v.comb_mode != 0
+        || v.slot0.kind != 0 || v.slot1.kind != 0 || v.grid_flags != 0
+    {
+        return false;
+    }
+    member_subsumes_state_raw(&f.cert, ys, f.off, f.count, true, j, a)
+}
+
+fn link(
+    prg: &[u8], data: &[u8], p: &Plan, ys: &[u8], f: &Suffix,
+    delay: u32, r: u32, gs: &[GoalRec], hints: &[u8],
+) -> Result<(), CertError>
+    requires checked { specs.batch.Valid prg.now data.now p.now }
+    requires tail { specs.batch.Priced prg.now ys.now f.now }
+    ensures links {
+        result ≡ Ok tt → specs.batch.Linked prg.now data.now p.now ys.now f.now delay r gs.now
+            (length p.now.cert.members)
+    }
+{
+    let mut wl = new_worklist();
+    let mut out: Vec<StepOut> = Vec::new();
+    let mut i = 0usize;
+    let mut j = 1usize;
+    while i < p.cert.members.len() {
+        if cut(p, i, delay) {
+            let a = member_to_abs_state_raw(&p.cert, data, p.off, p.count, p.raw, i);
+            if !tagged(&a, gs) {
+                return Err(CertError::BadMask);
+            }
+            if j >= f.cert.members.len() || !funds(ys, f, &a, j, r) {
+                return Err(CertError::BadInitMember);
+            }
+            j += 1;
+        } else {
+            member(hints, prg, data, p, i, &mut out, &mut wl)?;
+        }
+        i += 1;
+    }
+    if j == 1 {
+        return Err(CertError::BadCount);
+    }
+    Ok(())
+}
+
+/// A lower bound at the same paid state. Prefix cuts in increasing
+/// index order map to suffix roots 1, 2, ... . The caller supplies the
+/// requested continuation cost, not any assumed gameplay state.
+pub fn segment(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ys: &[u8], gs: &[GoalRec],
+    delay: u32, r: u32, any_shifts: bool, hints: &[u8],
+) -> Result<Via, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures chain {
+        (v : types.batch-Via) → result ≡ Ok v →
+        specs.batch.Chain prg.now meta.now data.now ys.now gs.now delay r any_shifts v
+    }
+{
+    let p = prepare(prg, meta, data, raw)?;
+    if !p.cert.wait_for_start || !p.cert.require_dmc_silent {
+        return Err(CertError::BadFlags);
+    }
+    if delay == 0 || r == 0 || (delay as u64) + (r as u64) > p.cert.bound_t as u64 || gs.is_empty() {
+        return Err(CertError::BadBounds);
+    }
+    if any_shifts && !free_shifts(&p) {
+        return Err(CertError::BadInitMember);
+    }
+    let f = read_suffix(prg, ys)?;
+    if !same_goals(&p.cert.goals, &f.cert.goals) {
+        return Err(CertError::BadMask);
+    }
+    link(prg, data, &p, ys, &f, delay, r, gs, hints)?;
+    Ok(Via {
+        sampled: false,
+        before: p.cert.bound_t,
+        flags: p.flags,
+        silent: p.cert.require_dmc_silent,
+        goals: p.cert.goals,
+    })
 }
