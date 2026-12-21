@@ -1,0 +1,134 @@
+-- Price from the actual admission. The cheap prefix uses the Start
+-- clock. The local delay uses the physical tick count, even if the
+-- two clocks have different origins.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.CertProofs use frames_after_start_cons, lstep_preserves_ram_valid
+from Rattle.lift.crate.proofs.MachineProofs use
+    frames_after_start_append, frames_after_start_true_eq_count_ticks, has_start_append, lrun_append
+from Rattle.lift.crate.proofs.R1Checkpoint use Checked, Clear, Cut, Gate, advance, positive
+from Rattle.lift.crate.proofs.R1Dwell use
+    Hold, Short, Waiting, small, start
+from Rattle.lift.crate.proofs.R1Guard use Admits, Arrival, Open, Paid, clear as earlier, later
+from Rattle.lift.crate.proofs.R1Price use ticks-append
+from Rattle.lift.crate.proofs.R1Stage use Stage
+from Rattle.lift.specs.Cert use goal_holds_spec, next_started, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, GoalPred, LEvent, LRun, LState,
+    count_ticks, frames_after_start, has_start, run_cons, run_nil
+from Rattle.lift.types use cert-Certificate as Cert
+from RattleGenerated.Prelude use Bool, List, [], false, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use subst, sym
+
+abbrev pub Toll : List ℕ → Cert → Cut → GoalPred → ℕ → Type 0
+Toll prg c cut p r = (b : Bool) (s : LState) (n : ℕ) → Gate c cut b s n →
+    (Arrival prg p s × Stage prg (goal_holds_spec c.goals) b s r) ⊎ Paid prg c b s n
+
+pub free : {prg : List ℕ} {c : Cert} {d : Cut} {p : GoalPred} →
+    Admits prg c d p → Toll prg c d p 0
+free holds b s n gate = elim (holds b s n gate) [
+    inl mark ↦ inl (mark, λ es z path. (λ win. omega, λ low. absurd (omega only low)))
+  | inr paid ↦ inr paid ]
+
+-- If a site is reached too late, its residual alone excludes the
+-- target through the last sample. The last sample is indexed by the
+-- number t of *previous* physical ticks. Include equality at t.
+abbrev Late : List ℕ → Cert → ℕ → ℕ → LState → Type 0
+Late prg c t q s = Stage prg (goal_holds_spec c.goals) true s (t + 1 - q)
+
+abbrev Pending : List ℕ → Cert → ℕ → ℕ → Bool → LState → ℕ → Type 0
+Pending prg c t q b s n = Open prg c b s n ⊎ Late prg c t q s
+
+abbrev pub Prior : List ℕ → Cert → ℕ → List LEvent → LState → Type 0
+Prior prg c t es s =
+    Pending prg c t (count_ticks es) (has_start false es) s (frames_after_start false es)
+
+pub clear : {prg : List ℕ} {c : Cert} {t : ℕ} {es : List LEvent} {s : LState} →
+    Prior prg c t es s → frames_after_start false es < c.bound_t → count_ticks es ≤ t → Clear prg c s
+clear {prg} {c} {t} {es} {s} prior low live =
+    elim prior [
+      inl old ↦ earlier {c = c} old low
+    | inr late ↦
+        let h = late [] s run_nil in
+        (h.1 (omega only live), λ win. absurd (omega only (live, h.0 win))) ]
+
+pay : {prg : List ℕ} {c : Cert} {s z : LState} {es : List LEvent} →
+    (t q r : ℕ) → t < q + r → LRun prg s es z →
+    Stage prg (goal_holds_spec c.goals) true s r → Late prg c t (q + count_ticks es) z
+pay {prg} {c} {s} {z} {es} t q r late path stage xs u rest =
+    let h = stage (es ++ xs) u (lrun_append path rest) in
+    let time = frames_after_start_true_eq_count_ticks (es ++ xs) in
+    let later = frames_after_start_true_eq_count_ticks xs in
+    let sync = ticks-append es xs in
+    (λ win. omega only (time, later, sync, late, h.0 win),
+        λ low. h.1 (omega only (time, later, sync, late, low)))
+
+drop : (e : LEvent) (es : List LEvent) → count_ticks es ≤ count_ticks (e ∷ es)
+drop EvTick es = omega
+drop (EvInstr _) es = omega
+drop EvNmi es = omega
+drop EvIrq es = omega
+
+-- Keep both bounds. On retirement a Short operation can spend
+-- one more tick after admission. On a frame-ending projection the
+-- physical time can instead be one tick ahead of the committed prefix.
+abbrev Mark : List ℕ → GoalPred → LState → ℕ → ℕ → ℕ → ℕ → Type 0
+Mark prg p s q end t r = Hold prg p 1 s × (q + r ≤ t) × (end + r ≤ t + 1)
+
+walk : {prg : List ℕ} {c : Cert} {d : Cut} {p : GoalPred} {r : ℕ} →
+    Checked prg c d → Toll prg c d p r →
+    {s z : LState} {es : List LEvent} → LRun prg s es z → Short es →
+    (t q : ℕ) (b : Bool) (n : ℕ) → n + frames_after_start b es < c.bound_t → Waiting prg c b s n →
+    Pending prg c t (q + count_ticks es) (has_start b es) z (n + frames_after_start b es) ⊎
+        Mark prg p z q (q + count_ticks es) t r
+walk {prg} {c} checked holds {s} run_nil short t q b n low inside =
+    let eq : n + 0 ≡ n = omega in
+    inl (inl (inl (subst (Waiting prg c b s) (sym eq) inside)))
+walk {prg} {c} {d} {p} {r} checked holds {s} {z}
+    (run_cons {st1 = u} {ev = e} {evs = es} step rest) short t q b n low inside =
+    let price = frames_after_start_cons b e es in
+    let bit = next_started b e in
+    let m = n + tick_cost b e in
+    let ok = lstep_preserves_ram_valid prg s u e step inside.1 in
+    let paid = positive b e n inside.2 in
+    let total : n + frames_after_start b (e ∷ es) ≡ m + frames_after_start bit es =
+        omega only price in
+    let k = q + count_ticks (e ∷ es) - count_ticks es in
+    let at : q ≤ k = omega only (drop e es) in
+    let sync : q + count_ticks (e ∷ es) ≡ k + count_ticks es = omega only (drop e es) in
+    rw (start b e es, total, sync)
+        (elim (advance prg c d checked b s n e u step ok paid (omega only (low, price)) inside.0) [
+            inl gate ↦ elim (holds bit u m gate) [
+                inl mark ↦
+                    let split : (k + r ≤ t) ⊎ (t < k + r) = omega in
+                    elim split [
+                      inl early ↦ inr (mark.0 s e step z es rest short,
+                        omega only (at, early), omega only (short.0, early))
+                    | inr late ↦
+                        let stage = subst (λ x. Stage prg (goal_holds_spec c.goals) x u r) gate.on mark.1 in
+                        inl (inr (pay {c = c} t k r late rest stage)) ]
+              | inr covers ↦ inl (inl (inr (later {c = c} bit m rest covers))) ]
+          | inr more ↦
+            elim (walk checked holds rest (small es short.0 (omega only short.1)) t k bit m
+                (omega only (low, total)) (more, ok, paid)) [
+              inl old ↦ inl old
+            | inr found ↦ inr (found.0, omega only (at, found.1), found.2) ] ])
+
+pub extend : {prg : List ℕ} {c : Cert} {d : Cut} {p : GoalPred} {t r : ℕ} →
+    Checked prg c d → Toll prg c d p r →
+    (es : List LEvent) {s z : LState} {xs : List LEvent} →
+    Prior prg c t es s → LRun prg s xs z → Short xs →
+    frames_after_start false (es ++ xs) < c.bound_t →
+    Prior prg c t (es ++ xs) z ⊎ Mark prg p z (count_ticks es) (count_ticks (es ++ xs)) t r
+extend {prg} {c} {t = t} checked holds es {s} {z} {xs} prior path short low =
+    let time = frames_after_start_append false es xs in
+    let q = count_ticks es in
+    let b = has_start false es in
+    let n = frames_after_start false es in
+    rw (has_start_append false es xs, time, ticks-append es xs)
+        (elim prior [
+            inl old ↦ elim old [
+                inl waiting ↦ walk checked holds path short t q b n (omega only (low, time)) waiting
+              | inr paid ↦ inl (inl (inr (later {c = c} b n path paid))) ]
+          | inr late ↦ inl (inr (pay {c = c} t q (t + 1 - q) omega path late)) ])

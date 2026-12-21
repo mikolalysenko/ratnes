@@ -1359,6 +1359,94 @@ class ReleaseTests(unittest.TestCase):
             self.submit(release_game(dict(release_row(6, 3), nmi_enabled=lift.TB_FALSE)), args=args)
 
 
+def gap_tail(*, height=3, alternative=None, marker=1, goals=((1, 1, 255),), swapped=False, split=False):
+    from test_lift_v3 import pack_cert_v3, pot_v3
+
+    # RTI, one tick, then count once per NMI. Include the fallback
+    # before the NMI continuation rows, in order of prefix admissions.
+    next_slot = 2 if alternative is None else 3
+    rows = [lift.all_states_member(), dict(release_row(height, marker), default_targets=[next_slot])]
+    if alternative is not None:
+        rows.append(dict(alternative, default_targets=[0]))
+        if swapped:
+            rows[1], rows[2] = rows[2], rows[1]
+    rows.extend([lift.nmi_entry_member(2, marker, [next_slot, next_slot + 1], idle_pc=0x8014),
+                 lift.nmi_entry_member(1, marker + 1, [0], idle_pc=0x8014)])
+    if split:
+        rows[-1].update(kind=lift.KIND_UNTIL_PC, stop_pc=0, default_targets=[])
+    return pack_cert_v3(0, goals, rows, [pot_v3()] * len(rows), all_states_idx=0,
+                        wait_for_start=True, require_dmc_silent=True, max_nodes=16384)
+
+
+class GapTests(unittest.TestCase):
+    args = (*CheckpointTests.args, "--via-delay", "1", "--gap-site", "0x806B")
+
+    def submit(self, tail, *rows, rom=None, args=None, packed=False, price="3", ok=False, then=None):
+        from pathlib import Path
+        import tempfile
+
+        if rom is None:
+            rom = gated_game(n=5)
+        raw = release_game(*rows)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "roots.rlft"
+            path.write_bytes(tail)
+            opts = (*(self.args if args is None else args), "--segment", str(path), "--remaining", price)
+            if then is not None:
+                last = Path(folder) / "last.rlft"
+                last.write_bytes(then)
+                opts += ("--then", "1", "1", str(last))
+            result = invoke(rom, *pack(raw), *opts) if packed else lift.run_liftcheck(rom, raw, opts)
+            if not ok:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(result.stdout)
+                self.assertIn("rejected:", result.stderr)
+                return
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(result.stderr)
+            self.assertTrue(result.stdout.startswith("segment lower=4 before=5 "))
+            self.assertIn(" checkpoint=0000&FF=01,0001&FF=00 entry_l_min=1 remaining=3 ", result.stdout)
+            self.assertIn(" sampled=frame gap_site=0x806B elapsed_min=2", result.stdout)
+
+            if then is not None:
+                self.assertTrue(result.stdout.strip().endswith(" elapsed_min=2 parts=1+2+1"))
+
+    def test_gap_spans_a_chain(self):
+        first = gap_tail(split=True)
+        self.submit(first, then=SegmentTests.piece(2, 1), ok=True)
+        self.submit(first, then=SegmentTests.piece(3, 1))
+        self.submit(first)
+
+    def test_paid_frame_gap(self):
+        alt = dict(release_row(6, 2), nmi_enabled=lift.TB_FALSE)
+        for packed in (False, True):
+            self.submit(gap_tail(), packed=packed, ok=True)
+            self.submit(gap_tail(alternative=alt), alt, packed=packed, ok=True)
+            self.submit(gap_tail(alternative=alt), dict(alt, h=7), packed=packed)
+            self.submit(gap_tail(alternative=alt, swapped=True), alt, packed=packed)
+            self.submit(gap_tail(), alt, packed=packed)
+
+    def test_gap_is_tied_to_this_admission(self):
+        self.submit(gap_tail(), price="4")
+        self.submit(gap_tail(), price="1")
+        self.submit(gap_tail(marker=2))
+        self.submit(gap_tail(goals=[(2, 1, 255)]))
+        self.submit(gap_tail(), args=(*self.args[:-1], "0x806A"))
+        self.submit(gap_tail(), args=(*self.args, "--gap-site", "0x806B"))
+        self.submit(gap_tail(), args=(*self.args, "--persist", "0x806B"))
+        self.submit(gap_tail(), args=("--via-idle", *self.args[1:]))
+        result = lift.run_liftcheck(gated_game(n=5), release_game(), self.args)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(result.stdout)
+
+    def test_gap_requires_stable_marker(self):
+        # The same return state and suffix price cannot justify a
+        # frame marker lost at an intermediate instruction boundary.
+        rom = bytearray(gated_game(n=5))
+        rom[16 + 0x6B:16 + 0x70] = bytes.fromhex("e600 c600 40")
+        self.submit(gap_tail(), rom=bytes(rom))
+
+
 def continuation(*, height=3, count=1, wait=True, silent=True, missing=False, goals=((1, 1, 255),),
                  ticks=20000, pose=lift.TB_TRUE, shift=False):
     from test_lift_v3 import pack_cert_v3, pot_v3

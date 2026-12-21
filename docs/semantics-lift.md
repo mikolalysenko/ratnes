@@ -1668,6 +1668,58 @@ cost at the cut. It supplies neither a deadline nor the physical
 time of the frame sample. Only the requested RAM tests have
 a frame-boundary guarantee.
 
+#### Elapsed frames after a necessary checkpoint
+
+```
+liftcheck ROM PREFIX --via TESTS --via-delay D --gap-site SITE --segment TAIL --remaining R
+```
+
+The two conclusions use different clocks. For every legal history
+ending in a completed frame that satisfies the target, the price
+from Start is at least `D + R`. If that price is strictly below the
+prefix ceiling, the **same history** contains a strictly earlier
+frame satisfying all the checkpoint tests. At least `R - 1` physical
+frames separate the two frame ends. Pauses count. The receipt adds
+`sampled=frame gap_site=0x.... elapsed_min=...`. It does not identify
+the first controller input, prescribe a route, or require the target
+to be reached. The checkpoint may have been visited more than once.
+
+The prefix must use Start pricing and require DMC silence. The marker
+and target use the usual stack-free RAM tests. The checker requires
+`D > 0`, `R ≥ 2` and `D + R ≤ before`. Use this mode with either a raw
+or a packed prefix, a v3 continuation and optional `--then` links.
+As with `--persist`, the site selects rows with a known PC that meet
+the ordinary paid cut condition. Every other row has the usual full
+prefix obligation.
+
+The continuation roots start at slot 1, in the order of eligible
+prefix rows. Both kinds of handoff consume one slot.
+
+* A tagged row must pass the persistence check. Its whole entry guard
+  must also fit a checked continuation root paying at least `R`.
+* An untagged row must fit a root paying its entire old height. This
+  rules out that exit on a cheap target history. It cannot supply
+  the checkpoint.
+
+The checker requires at least one tagged handoff. Matching the tested
+RAM alone is insufficient for a join. The price and persistence
+arguments use the same concrete state at admission, even when several
+guards overlap. [R1Pace](../crates/lift/proofs/R1Pace.antt) discharges
+the remaining price in either case.
+
+[R1Clocked](../crates/lift/proofs/R1Clocked.antt) fixes the number
+`T` of physical ticks before the target's closing call. At a tagged
+admission after `u` ticks, if `u + R > T`, the continuation excludes
+the target through that call. Otherwise the marker lasts to the
+sample. An operation can still spend one tick after admission. The
+committed prefix can also lag the physical clock on a frame-ending
+projection. [R1Stamp](../crates/lift/proofs/R1Stamp.antt) handles
+these two cases separately. The number `k` of ticks before the
+marker's closing call satisfies `k + R ≤ T + 1` in either case.
+[R1Distance.fixed and wide](../crates/lift/proofs/R1Distance.antt)
+give both conclusions for the selected initial shifts. No subtraction
+of independent lower bounds is involved.
+
 #### A first-hit upper bound for a masked checkpoint
 
 ```
