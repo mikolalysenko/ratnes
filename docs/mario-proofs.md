@@ -5,6 +5,12 @@ to the end goal stated in [properties.md](properties.md#where-this-is-going-and-
 and the certificate-based reduction plan in [optimality.md](optimality.md):
 finding and proving the fastest possible completion of *Super Mario Bros.* (World, NROM, NTSC).
 
+The published interval comes from [`liftcheck bracket`](semantics-r1.md#what-the-bracket-means).
+It checks the lower certificate and replays the winning movie against
+the same image, clock and ending condition. [`R1Console`](../crates/lift/proofs/R1Console.antt)
+transfers the lower bound to the console. A strict gap between the
+two endpoints leaves optimality open.
+
 Every statement below is tagged with its exact status:
 
 - **Proved** — machine-checked by Rattle/AnTT in CI with zero axioms and zero `unsafe`.

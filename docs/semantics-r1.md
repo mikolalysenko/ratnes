@@ -29,6 +29,13 @@ The [conditions on the certificate and launch](#what-still-has-to-hold-on-the-co
 remain explicit. The unrestricted statement for every NROM program has
 concrete counterexamples.
 
+The `FetchOnly` compatibility modules in [specs](../crates/lift/specs/FetchOnly.antt)
+and [proofs](../crates/lift/proofs/FetchOnly.antt) preserve the
+older statement and its conditional lemma. That lemma assumes a projection at CPU fetch boundaries.
+A frame can end during an instruction. The published [`liftcheck bracket`](#what-the-bracket-means)
+uses `R1Console` with frame-end observations and has no dependency on the
+older conditional lemma or its projection hypothesis.
+
 ## What a component supplies
 
 A `Point` contains the console, the output passed to the next cycle and a
@@ -2405,3 +2412,51 @@ relevant to the claim. For each allowed cheap win the caller must prove
 the interval obligations, including all possible early finishes. The
 theorem places no restriction on where the program can go between
 observations.
+
+### Local tests for a level skip
+
+`R1Permit` reduces the path premise of `R1Records` to local obligations.
+Keep the record `i` and departure bit. The other witnesses are a permission
+`q` and a credit `h`. Credit estimates the sum of the prefix price and
+the age of this interval from below. It can rise by at most the actual
+cost of a step and starts afresh at most at the price of a new record.
+Discounting excess credit is always sound.
+
+Use a table `need j` for the least permission enabling destination `j`.
+One common choice is `j - 1` except at designated branches. The
+permission can change on an unobserved step, including a restoration.
+`Held` requires the current credit to cover the full price, with
+surcharge, of every higher destination enabled beyond the current
+record. This is equivalent to covering the maximum of these prices.
+There is no such cost when the permission is at most the record.
+
+At each higher destination and at the end, `Gate` accepts either the
+full price or an enabled destination. In the latter case `Held` covers
+destinations needing more than the current record. All others must
+be clean adjacent visits paying their ordinary price, or use the
+full-price alternative. Thus an exceptional branch can be priced
+without ruling out the existence of any particular transition.
+The end has its own permission and price, including at the initial
+state. The caller must prove the rules on actual lifted steps in
+the incoming cover. No inferred permission table or observed run
+establishes those rules by itself.
+
+### Matching a sequence of RAM observations
+
+`R1Visit.Reader` observes pairs of RAM states. It must be silent
+on unchanged data and invariant under changes to the stack page.
+The emitted labels form a list with the most recent first. Repeated
+visits are retained. `ordered` converts an accepted itinerary on
+one lifted execution to an ordered word for that same execution.
+
+A tick changes no RAM. Each projected CPU operation contains at
+most one event other than ticks. Its entire contribution to the
+word is therefore one test of its two endpoints, including when
+the closing tick is omitted. `join` explicitly constructs the
+concatenated path with the required word. Agreement on initial
+and final RAM alone would not imply this property.
+
+`FlightFrom` records a lifted path starting from a specified state.
+The ordinary `Flight` takes `l_power_on` as before. For a different
+start, both the initial alignment and a bound for paths from that
+start must be established separately.
