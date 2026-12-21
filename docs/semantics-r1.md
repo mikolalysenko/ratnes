@@ -2765,3 +2765,63 @@ goal list on the same plan, including the same raw or packed RAM data,
 and restores the original list before producing the claim. Checks of
 selected rows include all relevant internal worklist nodes. They
 can conservatively reject even if an offending node is unreachable.
+
+### The preceding physical frame
+
+`R1Previous.previous` extracts the previous completed frame from the
+actual console inputs at any sample billed at least two. The proof
+retains the exact order of the inputs. It shows that the previous
+bill is one less and Start was already observed at that boundary.
+From there to the new boundary, including the closing CPU call, there
+are exactly 29,780 or 29,781 calls. This uses `R1Length.whole` on
+one interval. It includes stalled calls and allows arbitrary legal
+changes in the inputs.
+
+Given a bound `d ≥ 2` for a RAM event, `R1Previous.raise` reduces
+the next unit to excluding the equality case from a predecessor
+at `d − 1` that does not yet show the event. A proof of that
+exclusion has to include a possible write at the very last call.
+Measured delays in particular movies do not establish it.
+
+### Backward deadlines at actual frame samples
+
+`R1Bands.classify` tests an ordered list of gates. A gate is a RAM
+predicate, a strict deadline and a required rank through which the
+previous block must have progressed. Samples carry their actual bills.
+The first match belongs to the following block, even in a tie.
+Each search starts at the preceding match. Nested gates therefore
+select the first matching sample of the whole movie for each predicate.
+An absent crossing puts the entire remaining word in the previous
+block and prices the empty tail at the actual victory bill.
+
+For each block, a timely right endpoint must imply both a timely
+left endpoint and the required progress of the compressed word.
+The final endpoint is victory. Chaining these duties backwards gives
+the exact word on any sufficiently cheap movie. A jump across two
+gates in one sample creates an empty block. The block must still
+justify all of its required ranks. The duties need proof, including
+when no marker is ever reached.
+
+Use one common set of gates on several readers to impose independent
+conditions on the combined sequence and its individual projections.
+Reserve zero for silence. Give an unrecognized observation a nonzero
+label outside the accepted range so that it remains visible.
+
+### Continuing a selective event check on the console
+
+`R1Resume.later` uses `R1Upon` to switch from the original table bound
+to the stronger event bound in the same raw history. Given an accepted
+Start-clock table of threshold T, a watched prefix through B < T and
+a paid price D, suppose a console prefix *strictly below* B completed
+charges satisfies the observed RAM tests. Any continuation to the
+original goal at a later frame boundary costs at least D + 1 in total.
+Both observations must respect R1's agreement off the stack. The prefix
+may stop inside an instruction. The extra unit of margin at B covers
+the reservation for the following call. A goal already present on the
+observed boundary is handled by the original bound.
+
+The proof carries the input-dependent open instruction through the cut.
+Afterwards it only needs safety on extensions of the particular lifted
+prefix that reached the observed RAM, including the final RAM effect
+before a closing tick. No suffix is restarted from a RAM snapshot. No
+occurrence of the event, or exclusion of unobserved routes, follows.
