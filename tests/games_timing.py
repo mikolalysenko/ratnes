@@ -92,7 +92,9 @@ class SmbTiming(unittest.TestCase):
         args = ["run", rom, "--movie", fm2, "--split", "start=press:T"]
         for name, event in LEVEL_SPLITS:
             args.extend(["--split", f"{name}={event}"])
-        args.extend(["--split", "end=ram:eq:0770:02,eq:075F:07"])
+        # Keep the broader lower-bound event visible in this replay.
+        args.extend(["--split", "pair=ram:eq:0770:02,eq:075F:07"])
+        args.extend(["--split", "end=ram:eq:0770:02,eq:075F:07,eq:075C:03"])
         args.extend(["--interval", "start..end"])
 
         ordered_names = ["start"] + [n for n, _ in LEVEL_SPLITS] + ["end"]
@@ -117,6 +119,9 @@ class SmbTiming(unittest.TestCase):
                 f"split {a} (frame {splits[a]['frame']}) after {b} (frame {splits[b]['frame']})",
             )
         self.assertIn("start..end", intervals)
+        # This equality concerns #1715 only. Other routes need a separate check.
+        self.assertIn("pair", splits)
+        self.assertEqual(splits["pair"], splits["end"])
 
         print("\nSMB splits (smb-warps-happylee.fm2):")
         for name in ordered_names:
