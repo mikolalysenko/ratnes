@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from cart_helpers import nes2, run_cartcheck
+import harness
 from harness import STATECHECK
 
 PRG_BANKS = 32  # of 16 KiB
@@ -188,6 +189,32 @@ class LatchBoardTests(unittest.TestCase):
             got = self.run_cmds(image, ["pr 0004", "w 8000 20", "pr 0004", "w 8000 22", "pr 0004", "w 8000 11", "pr 1000",
                                         "w 8000 F0", "pr 0004"])
             self.assertEqual(got, ["40", "05", "40", "44", "05"])
+
+    def test_mapper_77(self):
+        # 2 KiB of CHR ROM and 6 KiB of RAM after it, which an iNES header can't declare, and
+        # four separate nametables, which it can. https://www.nesdev.org/wiki/INES_Mapper_077
+        chr_data = b"".join(bytes([bank]) * 2048 for bank in range(16))
+        image = harness.ines(prg_rom(), chr_data, mapper=77, flags6=8)
+        got = self.run_cmds(image, ["w 8000 93", "r 8100", "r C100", "pr 0000", "pr 07FF", "pw 0000 55", "pr 0000",
+                                    "pw 0800 66", "pw 1FFF 77", "w 8000 20", "pr 0000", "pr 0800", "pr 1FFF"])
+        self.assertEqual(got, ["06", "07", "09", "09", "09", "02", "66", "77"])
+        writes = [f"pw {0x2000 + 0x400 * n:04X} {n + 1:02X}" for n in range(4)]
+        reads = [f"pr {0x2000 + 0x400 * n:04X}" for n in range(4)]
+        self.assertEqual(self.run_cmds(image, writes + reads), ["01", "02", "03", "04"])
+
+    def test_mapper_96(self):
+        # PPU A9 and A8 choose the lower 4 KiB as the bus turns to $2000-$2FFF; the upper is
+        # the outer bank's last. https://www.nesdev.org/wiki/INES_Mapper_096
+        image = harness.ines(prg_rom(), b"", mapper=96)
+        cmds = []
+        for bank in range(8):
+            cmds += [f"w 8000 {bank & 4:02X}", f"pa {0x2000 + (bank & 3) * 0x100:04X}", f"pw 0000 {bank + 0x10:02X}"]
+        cmds += ["w 8000 02", "r 8100", "pa 2100", "pr 0000", "pr 0000", "pr 1000"]
+        # A move within the nametables, or to $3000, latches nothing.
+        cmds += ["pa 2200", "pa 2100", "pr 0000", "pa 3300", "pr 0000", "pa 2FFF", "pr 0000"]
+        cmds += ["w 8000 07", "r C100", "pr 0000", "pa 2400", "pr 0000", "pr 1000"]
+        self.assertEqual(self.run_cmds(image, cmds),
+                         ["04", "11", "11", "13", "12", "12", "13", "07", "17", "14", "17"])
 
     def test_prg_ram(self):
         for mapper in ROWS:

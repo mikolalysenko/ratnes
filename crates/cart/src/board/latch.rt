@@ -5,11 +5,13 @@
 //! - 38: https://www.nesdev.org/wiki/INES_Mapper_038
 //! - 70, 152: https://www.nesdev.org/wiki/INES_Mapper_070, https://www.nesdev.org/wiki/INES_Mapper_152
 //! - 72, 92: https://www.nesdev.org/wiki/INES_Mapper_072, https://www.nesdev.org/wiki/INES_Mapper_092
+//! - 77: https://www.nesdev.org/wiki/INES_Mapper_077
 //! - 79, 146: https://www.nesdev.org/wiki/NINA-003-006
 //! - 86: https://www.nesdev.org/wiki/INES_Mapper_086
 //! - 87, 101: https://www.nesdev.org/wiki/INES_Mapper_087, https://www.nesdev.org/wiki/INES_Mapper_101
 //! - 89, 93: https://www.nesdev.org/wiki/INES_Mapper_089, https://www.nesdev.org/wiki/INES_Mapper_093
 //! - 94: https://www.nesdev.org/wiki/INES_Mapper_094
+//! - 96: https://www.nesdev.org/wiki/INES_Mapper_096
 //! - 97: https://www.nesdev.org/wiki/INES_Mapper_097
 //! - 107: https://www.nesdev.org/wiki/INES_Mapper_107
 //! - 113: https://www.nesdev.org/wiki/INES_Mapper_113
@@ -32,6 +34,7 @@ use crate::Mirroring;
 const PRG_16K: usize = 16384;
 const CHR_8K: usize = 8192;
 const CHR_4K: usize = 4096;
+const CHR_2K: usize = 2048;
 
 /// How the latch is wired, named after the iNES mapper number.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,6 +42,8 @@ pub enum LatchKind {
     M38,
     M70,
     M72,
+    /// 2 KiB of CHR ROM beside RAM. Its four nametables are for the header to say.
+    M77,
     /// NINA-03/06, and Sachen's copies of it (mapper 146).
     M79,
     M86,
@@ -47,6 +52,8 @@ pub enum LatchKind {
     M92,
     M93,
     M94,
+    /// CHR banks follow the nametable address the PPU fetches from.
+    M96,
     M97,
     M101,
     M107,
@@ -82,6 +89,7 @@ pub struct Latch {
     /// The second register, where there is one, else 0. Mapper 232: the inner
     /// bank. Mappers 72 and 92: the PRG bank in bits 7..4, CHR in bits 3..0.
     /// Mapper 185 without a submapper: 4 plus the low bits of the first byte latched.
+    /// Mapper 96: PPU A9 and A8 as latched, and in bit 2 whether a nametable address is out.
     pub aux: u8,
 }
 
@@ -93,6 +101,7 @@ pub fn latch_kind(mapper: u16, nes2: bool, submapper: u8) -> Option<LatchKind>
         38 => Some(LatchKind::M38),
         70 => Some(LatchKind::M70),
         72 => Some(LatchKind::M72),
+        77 => Some(LatchKind::M77),
         79 | 146 => Some(LatchKind::M79),
         86 => Some(LatchKind::M86),
         87 => Some(LatchKind::M87),
@@ -100,6 +109,7 @@ pub fn latch_kind(mapper: u16, nes2: bool, submapper: u8) -> Option<LatchKind>
         92 => Some(LatchKind::M92),
         93 => Some(LatchKind::M93),
         94 => Some(LatchKind::M94),
+        96 => Some(LatchKind::M96),
         97 => Some(LatchKind::M97),
         101 => Some(LatchKind::M101),
         107 => Some(LatchKind::M107),
@@ -181,6 +191,7 @@ pub fn latch_conflict(kind: LatchKind, data: u8, rom: u8) -> u8
         LatchKind::M70 | LatchKind::M72 | LatchKind::M89 | LatchKind::M92 => data & rom,
         LatchKind::M93 | LatchKind::M94 | LatchKind::M148 => data & rom,
         LatchKind::M149 | LatchKind::M152 | LatchKind::M185 => data & rom,
+        LatchKind::M77 | LatchKind::M96 => data & rom,
         LatchKind::M185Is0 | LatchKind::M185Is1 | LatchKind::M185Is2 | LatchKind::M185Is3 => data & rom,
         // A resistor on D0 lets the ROM's lowest bit always win.
         LatchKind::M144 => rom & (data | 1),
@@ -202,7 +213,8 @@ impl Latch {
     {
         let reg = self.reg as usize;
         match self.kind {
-            LatchKind::M38 | LatchKind::M144 => reg & 0x03,
+            LatchKind::M38 | LatchKind::M144 | LatchKind::M96 => reg & 0x03,
+            LatchKind::M77 => reg & 0x0F,
             LatchKind::M79 | LatchKind::M148 => (reg >> 3) & 0x01,
             LatchKind::M86 | LatchKind::M140 => (reg >> 4) & 0x03,
             LatchKind::M107 => reg >> 1,
@@ -277,6 +289,32 @@ impl Latch {
     {
         let reg = self.reg as usize;
         if addr < 0x1000 { reg & 0x07 } else { ((reg >> 4) & 0x03) | 0x04 }
+    }
+
+    /// Mapper 96's 4 KiB bank of CHR RAM: the last of the outer 16 KiB, or the one latched.
+    pub fn chr_96(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.latch_chr_96 self.now addr }
+    {
+        let outer = self.reg as usize & 0x04;
+        if addr < 0x1000 { outer | (self.aux as usize & 0x03) } else { outer | 0x03 }
+    }
+
+    /// The PPU's address bus shows `addr`. Mapper 96 latches A9 and A8 when A13 and A12
+    /// become a nametable's (`$2000-$2FFF`); reads and writes don't matter.
+    /// https://www.nesdev.org/wiki/INES_Mapper_096
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.latch_ppu_addr self.old addr }
+    {
+        match self.kind {
+            LatchKind::M96 => {
+                if (addr & 0x3000) != 0x2000 {
+                    self.aux = self.aux & 0x03;
+                } else if (self.aux & 0x04) == 0 {
+                    self.aux = 0x04 | ((addr >> 8) as u8 & 0x03);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Whether the CHR chip is switched off, which only mappers 93 and 185 can do. An image
@@ -396,6 +434,14 @@ impl Latch {
         } else {
             match self.kind {
                 LatchKind::M184 => read_chr(chr, chr_ram, CHR_4K, self.chr_184(addr), addr),
+                LatchKind::M96 => read_chr(chr, chr_ram, CHR_4K, self.chr_96(addr), addr),
+                LatchKind::M77 => {
+                    if addr < 0x0800 {
+                        read_chr(chr, chr_ram, CHR_2K, self.reg as usize >> 4, addr)
+                    } else {
+                        read_chr(&[], chr_ram, CHR_8K, 0, addr)
+                    }
+                }
                 _ => read_chr(chr, chr_ram, CHR_8K, self.chr_bank(), addr),
             }
         }
@@ -419,6 +465,12 @@ impl Latch {
         if !self.chr_disabled() {
             match self.kind {
                 LatchKind::M184 => write_chr(chr, chr_ram, CHR_4K, self.chr_184(addr), addr, data),
+                LatchKind::M96 => write_chr(chr, chr_ram, CHR_4K, self.chr_96(addr), addr, data),
+                LatchKind::M77 => {
+                    if addr >= 0x0800 {
+                        write_chr(&[], chr_ram, CHR_8K, 0, addr, data);
+                    }
+                }
                 _ => write_chr(chr, chr_ram, CHR_8K, self.chr_bank(), addr, data),
             }
         }
