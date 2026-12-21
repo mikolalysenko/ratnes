@@ -1,4 +1,5 @@
 """Both parities are compulsory, with raw and packed input."""
+import struct
 import unittest
 
 import test_liftcheck as lift
@@ -905,3 +906,80 @@ class ObservationTests(unittest.TestCase):
         got = lift.run_liftcheck(rom, raw, self.flags("0001&FF=01", price=4294967295))
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertTrue(got.stdout.strip().endswith("through=1 conditional_l_min=4294967296"))
+
+
+class PageOffsetTests(unittest.TestCase):
+    def test_equivalent_units(self):
+        cases = [(gated_game(), gated_cert()), (gated_game(), observer_counter())]
+        cases.extend((lift.counter_rom(n=3), counter(n)) for n in (31, 32, 33, 65, 2048))
+        for rom, raw in cases:
+            with self.subTest(size=len(raw)):
+                a, v1 = pack(raw)
+                b, v2 = pack(raw, page_offsets=True)
+                self.assertEqual(v1[4:8], bytes([1, 0, 5, 0]))
+                self.assertEqual(v2[4:8], bytes([2, 0, 5, 5]))
+                self.assertEqual(v1[8:], v2[8:])
+                goals, rows = struct.unpack_from("<II", a, 24)
+                for j in range(rows):
+                    off = 64 + 4 * goals + 56 * j + 36
+                    start, n = struct.unpack_from("<IH", a, off)
+                    page, length = struct.unpack_from("<IH", b, off)
+                    self.assertEqual(length, n)
+                    self.assertEqual(page * 32, start if n else 0)
+                reference = lift.run_liftcheck(rom, raw)
+                self.assertEqual(reference.returncode, 0, reference.stderr)
+                for args in ((), ("--jobs", "2")):
+                    for meta, data in ((a, v1), (b, v2)):
+                        actual = invoke(rom, meta, data, *args)
+                        self.assertEqual(actual.returncode, 0, actual.stderr)
+                        self.assertEqual(actual.stdout, reference.stdout)
+
+    def test_large_offsets_must_not_wrap(self):
+        # Page 2^27 would silently alias page zero if scaled as a u32.
+        # No enormous directory is needed to discriminate the two cases.
+        rom = lift.counter_rom(n=3)
+        meta, pages = pack(counter(65), page_offsets=True)
+        pos = 64 + 4 + 36
+        self.assertEqual(struct.unpack_from("<IH", meta, pos), (0, 65))
+        self.assertEqual(invoke(rom, meta, pages).returncode, 0)
+        bad = []
+        for start in (1 << 27, 1 << 28, 1 << 31, 0xffffffff):
+            copy = bytearray(meta)
+            struct.pack_into("<I", copy, pos, start)
+            bad.append((copy, pages))
+        for version, width, shift in ((1, 5, 5), (2, 5, 0), (2, 6, 5), (2, 5, 1), (3, 5, 5)):
+            data = bytearray(pages)
+            struct.pack_into("<HBB", data, 4, version, width, shift)
+            bad.append((meta, data))
+        bad.extend(((meta, pages[:7]), (meta, pages[:-1]), (meta, pages + bytes(1))))
+        for m, p in bad:
+            for args in ((), ("--jobs", "2")):
+                result = invoke(rom, m, p, *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("accepted ", result.stdout)
+                self.assertIn("rejected:", result.stderr)
+
+    def test_paged_event(self):
+        raw = observer_counter()
+        opts = ("--observe", "0000&FF=2A", "--observe-through", "1",
+                "--observe-price", "1", "--jobs", "2", "--expect-shifts", "any")
+        old = invoke(gated_game(), *pack(raw), *opts)
+        new = invoke(gated_game(), *pack(raw, page_offsets=True), *opts)
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertEqual((new.returncode, new.stdout), (0, old.stdout), new.stderr)
+
+    def test_page_converter_cli(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        raw = counter(65)
+        tool = Path(__file__).resolve().parents[1] / "tools/liftcheck/pack.py"
+        with tempfile.TemporaryDirectory() as td:
+            src, meta, blocks = (Path(td) / f for f in ("x.rlft", "m.rlft", "p.rblk"))
+            src.write_bytes(raw)
+            cmd = [sys.executable, "-B", tool, "--page-offsets", src, meta, blocks]
+            subprocess.run(cmd, capture_output=True, check=True, timeout=10)
+            self.assertEqual((meta.read_bytes(), blocks.read_bytes()), pack(raw, page_offsets=True))
+            self.assertEqual(src.read_bytes(), raw)

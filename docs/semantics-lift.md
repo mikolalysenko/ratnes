@@ -787,16 +787,34 @@ paths. It is an untrusted producer and never establishes a bound.
 
 `META.rlft` has the v1 layout, with zero physical RAM records. Member
 `ram_start` and `ram_len` address a **virtual** table. `PAGES.rblk`
-contains the following fields in little-endian order.
+contains the following fields in little-endian order. The converter
+defaults to RBLK v1. Use `python3 tools/liftcheck/pack.py --page-offsets
+INPUT.rlft META.rlft PAGES.rblk` for RBLK v2. Supply the resulting pair
+to the same checker command. Both sidecar versions accompany **RLFT v1**
+metadata. The two version numbers are independent.
 
 | Offset | Contents |
 | --- | --- |
 | 0 | Four bytes `RBLK` |
-| 4 | `u16` version 1, `u8` block shift 5, `u8` reserved zero |
-| 8 | `u32` number `n` of virtual blocks, between 1 and 2^27 inclusive |
+| 4 | `u16` sidecar version, `u8` block shift, `u8` offset shift. Valid triples are `(1, 5, 0)` and `(2, 5, 5)` |
+| 8 | `u32` number `n` of virtual blocks. RBLK v1 permits 1 through 2^27. RBLK v2 permits 1 through 2^32 − 1 |
 | 12 | `u32` number `k` of stored blocks, between 1 and `n` inclusive |
 | 16 | `n` block IDs as `u32`, each less than `k` |
 | `16 + 4n` | Exactly `k` blocks of 32 consecutive four-byte RAM records each |
+
+The member's four-byte start field at member offset 36 counts records
+in RBLK v1 and blocks in RBLK v2. Its length always counts records. The
+checker widens the start to `usize` before multiplying a v2 offset by
+32, exactly once. Page 134,217,728 therefore starts at record 4,294,967,296.
+The new format can address up to 137,438,953,440 virtual records. Both
+formats check the full directory, dictionary and member ranges. Empty
+slices can start at the end of the virtual table. The converter writes
+zero for the start of every empty v2 slice.
+
+The exported field `MemberRec.ram_start` has changed from `u32` to
+`usize` and always holds a record offset in memory. The raw RLFT v1,
+v2 and v3 layouts and offsets are unchanged. The two packed paths
+use the same decoder as each other.
 
 For a record at index `i`, look up the block ID at `i / 32` and read
 slot `i % 32` of that block. Members can cross block boundaries or

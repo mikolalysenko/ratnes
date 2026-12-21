@@ -35,7 +35,10 @@ def _layout(blob):
     return ram, rest, refs
 
 
-def pack(blob):
+def pack(blob, *, page_offsets=False):
+    """Write RBLK v1 by default, or v2 with offsets in whole pages."""
+    limit = 0xFFFFFFFF if page_offsets else LIMIT
+    unit = 1 if page_offsets else PAGE
     ram, rest, refs = _layout(blob)
     meta = bytearray(blob[:ram])
     meta.extend(blob[rest:])
@@ -47,10 +50,10 @@ def pack(blob):
     for i, n in sorted(refs):
         if not n:
             continue
-        if len(directory) + (n + PAGE - 1) // PAGE > LIMIT:
+        if len(directory) + (n + PAGE - 1) // PAGE > limit:
             raise ValueError("virtual RAM indices exceed 32 bits")
         for p in refs[i, n]:
-            struct.pack_into("<I", meta, p, PAGE * len(directory))
+            struct.pack_into("<I", meta, p, unit * len(directory))
         lo, hi = ram + 4 * i, ram + 4 * (i + n)
         for p in range(lo, hi, WIDTH):
             data = blob[p:min(p + WIDTH, hi)].ljust(WIDTH, b"\0")
@@ -59,20 +62,21 @@ def pack(blob):
         ids[bytes(WIDTH)] = 0
         directory.append(0)
     for (i, n), offsets in refs.items():
-        if n == 0 and i > PAGE * len(directory):
+        if n == 0 and (page_offsets or i > PAGE * len(directory)):
             for p in offsets:
                 struct.pack_into("<I", meta, p, 0)
     if sys.byteorder != "little":
         directory.byteswap()
-    header = struct.pack("<4sHBBII", b"RBLK", 1, 5, 0, len(directory), len(ids))
+    version, shift = (2, 5) if page_offsets else (1, 0)
+    header = struct.pack("<4sHBBII", b"RBLK", version, 5, shift, len(directory), len(ids))
     return meta, header + directory.tobytes() + b"".join(ids)
 
 
-def convert(source, metadata, blocks):
+def convert(source, metadata, blocks, *, page_offsets=False):
     with source.open("rb") as stream:
         with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as buf:
             original = len(buf)
-            meta, pages = pack(buf)
+            meta, pages = pack(buf, page_offsets=page_offsets)
     created = []
     try:
         for path, data in ((metadata, meta), (blocks, pages)):
@@ -91,9 +95,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "metadata", "blocks"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--page-offsets", action="store_true",
+                        help="use RBLK v2 with offsets in blocks of 32 records")
     args = parser.parse_args()
     try:
-        convert(args.source, args.metadata, args.blocks)
+        convert(args.source, args.metadata, args.blocks, page_offsets=args.page_offsets)
     except (OSError, ValueError) as e:
         parser.error(str(e))
 
