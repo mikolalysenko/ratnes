@@ -1226,6 +1226,113 @@ class WaitingTests(unittest.TestCase):
             self.assertFalse(report.stdout)
 
 
+def release_row(h, count, started=lift.TB_TRUE):
+    # Cut immediately before RTI. The return PC and interrupt mask
+    # are carried through the stack back to the stationary JMP.
+    row = lift.nmi_entry_member(h, count, [1, 2], started=started, idle_pc=0x8014)
+    # Also cover longer release sequences before RTI. With just
+    # one cycle left a new interrupt could preempt those instructions.
+    row.update(pc=0x806B, p=(4, 4), min_until_tick=300)
+    return row
+
+
+def release_game(*extra):
+    free, paid = lift.TB_FALSE, lift.TB_TRUE
+    dag, targets = lift.build_pad0_bit_dag(start_targets=[4, 5], no_start_targets=[3, 4])
+
+    def enter(h, bit):
+        row = lift.nmi_entry_member(h, 0, [], started=bit, input_root=0, idle_pc=0x8014)
+        row.update(kind=lift.KIND_UNTIL_PC, stop_pc=0x806B)
+        return row
+
+    rows = [lift.power_on_member(h=5, targets=[1, 2], started=free),
+            enter(5, free), enter(4, paid), release_row(5, 0, free),
+            release_row(4, 0), release_row(6, 1), *extra, lift.all_states_member()]
+    return lift.pack_cert(5, [(1, 1, 255)], rows, wait_for_start=True, require_dmc_silent=True,
+                          max_nodes=16384, input_nodes=dag, extra_targets=targets)
+
+
+class ReleaseTests(unittest.TestCase):
+    args = (*CheckpointTests.args, "--via-delay", "1", "--persist", "0x806B")
+
+    def submit(self, raw, *, rom=None, packed=False, args=None, ok=False):
+        if rom is None:
+            rom = gated_game()
+        if args is None:
+            args = self.args
+        result = invoke(rom, *pack(raw), *args) if packed else lift.run_liftcheck(rom, raw, args)
+        if not ok:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertFalse(result.stdout)
+            self.assertIn("rejected:", result.stderr)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(result.stderr)
+        self.assertTrue(result.stdout.startswith("via before=5 "))
+        self.assertIn(" checkpoint=0000&FF=01,0001&FF=00 entry_l_min=1 ", result.stdout)
+        self.assertTrue(result.stdout.strip().endswith(" sampled=frame"))
+        self.assertNotIn("lower=", result.stdout)
+        return result.stdout.strip()
+
+    def test_release_to_fixed_point(self):
+        # No tick before RTI on the actual guard. The additional
+        # guard also needs closure under an immediate tick.
+        tick = dict(release_row(6, 1), min_until_tick=0, nmi_enabled=lift.TB_FALSE)
+        for packed in (False, True):
+            self.submit(release_game(), packed=packed, ok=True)
+            self.submit(release_game(tick), packed=packed, ok=True)
+        extended = bytearray(gated_game())
+        extended[16 + 0x6B:16 + 0x70] = bytes.fromhex("ad0220 ea 40")
+        self.submit(release_game(tick), rom=bytes(extended), ok=True)
+
+    def test_release_requires_closure(self):
+        for change in [dict(nmi_pending=lift.TB_TRUE), dict(p=(0, 4)), dict(p=(0, 0)),
+                       dict(min_until_tick=0), dict(dmc_active=lift.TB_ANY),
+                       dict(min_until_tick=0, nmi_enabled=lift.TB_FALSE, vblank=lift.TB_FALSE)]:
+            with self.subTest(change=change):
+                self.submit(release_game(dict(release_row(6, 1), **change)))
+        # A transient change before the original value returns must fail.
+        for code in (bytes.fromhex("e600 c600 40"), bytes.fromhex("ea") * 33 + bytes([0x40])):
+            rom = bytearray(gated_game())
+            rom[16 + 0x6B:16 + 0x6B + len(code)] = code
+            raw = release_game()
+            cpu = lift.run_liftcheck(bytes(rom), raw, self.args[:-2])
+            self.assertEqual(cpu.returncode, 0, cpu.stderr)
+            self.submit(raw, rom=bytes(rom))
+
+    def test_release_requires_selected_cut(self):
+        for args in (self.args[:-1] + ("0x806A",), self.args[:-1] + ("65536",),
+                     self.args + ("--persist", "0x806B"), ("--persist", "0x806B"),
+                     ("--via-idle", *self.args[1:]), (*CheckpointTests.args, *self.args[-2:]),
+                     self.args + ("--segment", "file", "--remaining", "1")):
+            with self.subTest(args=args):
+                self.submit(release_game(), args=args)
+
+    def test_release_priced_alternative(self):
+        from pathlib import Path
+        import tempfile
+        from test_lift_v3 import pack_cert_v3, pot_v3
+
+        # With NMI disabled this extra guard releases to a closed JMP.
+        # Price its entire sentinel, including the surplus over the floor.
+        alt = dict(release_row(6, 2), nmi_enabled=lift.TB_FALSE)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "alternative.rlft"
+            args = (*self.args, "--otherwise", str(path))
+            path.write_bytes(b"")
+            self.submit(release_game(alt), args=args)
+            tail = [lift.all_states_member(), dict(alt, default_targets=[0])]
+            path.write_bytes(pack_cert_v3(0, [(1, 1, 255)], tail, [pot_v3()] * 2,
+                                          all_states_idx=0, wait_for_start=True, require_dmc_silent=True))
+            for packed in (False, True):
+                out = self.submit(release_game(alt), packed=packed, args=args, ok=True)
+                self.assertTrue(out.endswith(" alternatives=priced sampled=frame"))
+                self.submit(release_game(dict(alt, h=7)), packed=packed, args=args)
+            self.submit(release_game(alt))
+            self.submit(release_game(), args=args)
+            self.submit(release_game(dict(release_row(6, 3), nmi_enabled=lift.TB_FALSE)), args=args)
+
+
 def continuation(*, height=3, count=1, wait=True, silent=True, missing=False, goals=((1, 1, 255),),
                  ticks=20000, pose=lift.TB_TRUE, shift=False):
     from test_lift_v3 import pack_cert_v3, pot_v3

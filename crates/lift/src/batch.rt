@@ -246,7 +246,7 @@ fn shows(a: &AbsState, g: GoalRec) -> bool
     a.ram_mask[at] == g.mask && a.ram_val[at] == g.val
 }
 
-fn tagged(a: &AbsState, gs: &[GoalRec]) -> bool
+pub(crate) fn tagged(a: &AbsState, gs: &[GoalRec]) -> bool
     ensures all { result ≡ true → specs.batch.Tagged a.now gs.now (length gs.now) }
 {
     let mut j = 0usize;
@@ -590,6 +590,85 @@ pub fn priced_via(
     alternatives(prg, data, &p, ys, &f, delay, gs, hints)?;
     Ok(Via {
         sampled: false,
+        before: p.cert.bound_t,
+        flags: p.flags,
+        silent: p.cert.require_dmc_silent,
+        goals: p.cert.goals,
+    })
+}
+
+fn settled(
+    prg: &[u8], data: &[u8], p: &Plan, ys: &[u8], fs: &[Suffix],
+    delay: u32, site: u16, gs: &[GoalRec], hints: &[u8],
+) -> Result<(), CertError>
+    requires checked { specs.batch.Valid prg.now data.now p.now }
+    requires backed { specs.batch.Backed prg.now ys.now fs.now p.now.cert.goals }
+    ensures exits {
+        result ≡ Ok tt → specs.batch.Locks prg.now data.now p.now ys.now delay site gs.now
+            (length p.now.cert.members)
+    }
+{
+    let mut wl = new_worklist();
+    let mut out: Vec<StepOut> = Vec::new();
+    let mut i = 0usize;
+    let mut j = 1usize;
+    let mut seen = false;
+    while i < p.cert.members.len() {
+        let m = p.cert.members[i];
+        if m.pc_known && m.pc == site && cut(p, i, delay) {
+            let a = member_to_abs_state_raw(&p.cert, data, p.off, p.count, p.raw, i);
+            if tagged(&a, gs) {
+                if !crate::hold::stable(prg, gs, &a) { return Err(CertError::BadMask); }
+                seen = true;
+            } else {
+                if fs.is_empty() { return Err(CertError::BadMask); }
+                let f = &fs[0];
+                if j >= f.cert.members.len() || !funds(ys, f, &a, j, m.h) {
+                    return Err(CertError::BadInitMember);
+                }
+                j += 1;
+            }
+        } else {
+            member(hints, prg, data, p, i, &mut out, &mut wl)?;
+        }
+        i += 1;
+    }
+    if !seen || (!fs.is_empty() && j == 1) { return Err(CertError::BadCount); }
+    Ok(())
+}
+
+/// Fast wins must exhibit this marker at a frame boundary. The
+/// lift-side entry price is separate from the time of that sample.
+/// An empty byte slice forbids all unmarked exits at the selected site.
+pub fn persistent(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ys: &[u8], gs: &[GoalRec],
+    delay: u32, site: u16, any_shifts: bool, hints: &[u8], contracts: bool,
+) -> Result<Via, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures relative {
+        (v : types.batch-Via) → result ≡ Ok v →
+        specs.batch.Preserves prg.now meta.now data.now ys.now gs.now delay site any_shifts v
+    }
+{
+    let p = prepare(prg, meta, data, raw)?;
+    if !p.cert.wait_for_start || !p.cert.require_dmc_silent {
+        return Err(CertError::BadFlags);
+    }
+    if delay == 0 || delay >= p.cert.bound_t || gs.is_empty() {
+        return Err(CertError::BadBounds);
+    }
+    if any_shifts && !free_shifts(&p) {
+        return Err(CertError::BadInitMember);
+    }
+    let mut fs: Vec<Suffix> = Vec::new();
+    if !ys.is_empty() {
+        let f = read_suffix(prg, ys, contracts)?;
+        if !same_goals(&p.cert.goals, &f.cert.goals) { return Err(CertError::BadMask); }
+        fs.push(f);
+    }
+    settled(prg, data, &p, ys, &fs, delay, site, gs, hints)?;
+    Ok(Via {
+        sampled: true,
         before: p.cert.bound_t,
         flags: p.flags,
         silent: p.cert.require_dmc_silent,

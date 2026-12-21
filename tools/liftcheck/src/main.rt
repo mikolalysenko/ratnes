@@ -426,6 +426,7 @@ struct ExpectOpts {
     delay: Option<u32>,
     segment: Option<String>,
     otherwise: Option<String>,
+    persist: Option<u16>,
     remaining: Option<u32>,
     observe: Option<Vec<GoalRec>>,
     through: Option<u32>,
@@ -532,6 +533,9 @@ fn read_condition(opts: &mut ExpectOpts, key: &str, val: &str) -> Result<(), Str
         }
         opts.via = Some(tags);
         opts.sampled = key == "--via-idle";
+    } else if key == "--persist" {
+        check_not_dup(opts.persist.is_some(), key)?;
+        opts.persist = Some(parse_u16_int(val)?);
     } else if key == "--otherwise" {
         check_not_dup(opts.otherwise.is_some(), key)?;
         opts.otherwise = Some(val.to_string());
@@ -583,6 +587,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         delay: None,
         segment: None,
         otherwise: None,
+        persist: None,
         remaining: None,
         observe: None,
         through: None,
@@ -628,6 +633,10 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         }
     } else if opts.before.is_some() || opts.delay.is_some() {
         return Err("--expect-before and --via-delay require --via or --via-idle".to_string());
+    }
+    if opts.persist.is_some() && (opts.via.is_none() || opts.delay.is_none() || opts.sampled
+        || opts.segment.is_some() || opts.remaining.is_some()) {
+        return Err("use --persist with --via and --via-delay, without --segment or --remaining".to_string());
     }
     if opts.otherwise.is_some() && (opts.via.is_none() || opts.delay.is_none() || opts.sampled
         || opts.segment.is_some() || opts.remaining.is_some()) {
@@ -914,7 +923,20 @@ fn run_via(
         }
         return Err("missing segment price".to_string());
     }
-    let result = if let Some(ref path) = opts.otherwise {
+    let result = if let Some(site) = opts.persist {
+        let tail = if let Some(ref path) = opts.otherwise {
+            match fs::read(path.as_str()) {
+                Ok(b) => {
+                    if b.is_empty() { return Err("empty alternative".to_string()); }
+                    b
+                }
+                Err(e) => return Err(format!("cannot read alternative {}: {}", path, e)),
+            }
+        } else {
+            Vec::new()
+        };
+        lift::batch::persistent(prg, cert, data, raw, &tail, gs, delay, site, opts.any_shifts, &opts.carry, opts.contracts)
+    } else if let Some(ref path) = opts.otherwise {
         let tail = match fs::read(path.as_str()) {
             Ok(b) => b,
             Err(e) => return Err(format!("cannot read alternative {}: {}", path, e)),
@@ -925,8 +947,22 @@ fn run_via(
     };
     let v = match result {
         Ok(v) => v,
-        Err(CertError::BadMask) => return Err("checkpoint mismatch or missing idle guarantee".to_string()),
-        Err(CertError::BadCount) => return Err("invalid count or no marked checkpoint".to_string()),
+        Err(CertError::BadMask) => {
+            if opts.persist.is_some() { return Err("checkpoint or persistence check failed".to_string()); }
+            return Err("checkpoint mismatch or missing idle guarantee".to_string());
+        }
+        Err(CertError::BadCount) => {
+            if opts.otherwise.is_some() {
+                return Err("invalid count or missing checkpoint class".to_string());
+            }
+            return Err("invalid count or no marked checkpoint".to_string());
+        }
+        Err(CertError::BadInitMember) => {
+            if opts.otherwise.is_some() {
+                return Err("initial or alternative guard coverage or price failed".to_string());
+            }
+            return Err(err_reason(CertError::BadInitMember).to_string());
+        }
         Err(e) => return Err(err_reason(e).to_string()),
     };
     check_via(opts, &v, prg.len(), digest)?;
@@ -950,7 +986,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err(
             format!("{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--expect-shifts any] ",
-                "[--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] ",
+                "[--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--persist SITE] ",
                 "[--otherwise V3 | --segment V3 --remaining R] [--contracts 1] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
         );
     }
@@ -1031,7 +1067,7 @@ fn main() -> ExitCode {
     // Keep lower-only invocations with a ROM named witness, bracket or check-v3.
     let lower = args.len() == 3 || (args.len() > 3
         && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at"
-            || args[3] == "--contracts" || args[3] == "--segment" || args[3] == "--remaining" || args[3] == "--otherwise"
+            || args[3] == "--contracts" || args[3] == "--segment" || args[3] == "--remaining" || args[3] == "--otherwise" || args[3] == "--persist"
             || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay"
             || args[3] == "--observe" || args[3] == "--observe-through" || args[3] == "--observe-price"));
     if !lower && args.len() >= 2 && (args[1] == "witness" || args[1] == "bracket") {
