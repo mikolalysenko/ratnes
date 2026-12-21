@@ -1017,7 +1017,8 @@ Two high-leverage patterns from abstract-step profiling are also pinned in
 ### Two-worker checking
 
 The lower-only command accepts `--jobs 2` on either v1 layout.
-Affine v2 files use the serial checker with both settings. Omitting
+Affine v2 and v3 files use the serial checker with both settings and give the same claim
+(pinned for v3 by `test_a6_check_v3_alias_jobs_carry_and_packed_versions`). Omitting
 the option or supplying `--jobs 1` uses the existing serial checker.
 
 ```sh
@@ -1251,7 +1252,8 @@ which the core v3 parser cleanly rejects.
 - **Not yet covered:**
   - Non-zero auxiliary header counts (`range_count`, `diff_count`, `slot_count`,
     `reserved`), `SLOT_SLOW`, `SLOT_BCD`, and `grid_cap != 0` are rejected.
-  - Packed `--blocks` mode (`verify_packed_claim`) remains v1/v2 only.
+  - Packed `--blocks` mode (`verify_packed_claim`) accepts v1 only: packed metadata of version 2 or 3 is
+    refused with `unsupported certificate version` (pinned by `test_a6_check_v3_alias_jobs_carry_and_packed_versions`).
 
 #### Byte layout
 

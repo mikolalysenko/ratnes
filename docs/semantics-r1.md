@@ -1331,7 +1331,9 @@ winning movie.
 
 One parsed image supplies the replay and the PRG used by the
 lower checker. Both pad-pair and RNM brackets accept raw RLFT
-v1 and v2. V2 adds checked affine potentials. For packed v1 put
+v1, v2 and v3. V2 adds checked affine potentials and v3 the potentials of
+[the v3 checker](semantics-lift.md). A v3 certificate is pinned in a pad-pair bracket
+(`test_bracket_with_24bit_v3_cert`) but not yet in an RNM bracket. For packed v1 put
 the metadata file in the `CERT` position and append `--blocks FILE`
 after any launch settings, before `--cycles` if present. Keep both
 files for reproduction. Packed and raw checks give the same
@@ -1360,6 +1362,10 @@ A replay alone may inspect that page.
 | 3 | No matching frame in the movie |
 | 4 | Certificate comparisons do not cover the requested goal |
 | 5 | CPU guard failed during replay |
+
+`witness --cycles` uses the same codes. The frame-held `witness` command does not: it exits 1
+when no frame matches. A lower bound of 0 is still reported as `lower=0` rather than refused or
+marked `vacuous` as the lower checker does ([#31](https://github.com/mikolalysenko/ratnes/issues/31), A6-1).
 
 In [the synthetic example](../tests/test_witness.py), a trainer-free
 counter and a DMC-silent certificate give `lower=2 upper=2`.
