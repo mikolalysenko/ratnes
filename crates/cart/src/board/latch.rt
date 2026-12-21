@@ -19,6 +19,7 @@
 //! - 145, 149: https://www.nesdev.org/wiki/INES_Mapper_145, https://www.nesdev.org/wiki/INES_Mapper_149
 //! - 148: https://www.nesdev.org/wiki/INES_Mapper_148
 //! - 184: https://www.nesdev.org/wiki/INES_Mapper_184
+//! - 185: https://www.nesdev.org/wiki/CNROM#Mapper_185, https://www.nesdev.org/wiki/NES_2.0_submappers
 //! - 232: https://www.nesdev.org/wiki/INES_Mapper_232, https://www.nesdev.org/wiki/NES_2.0_submappers
 //! - 240, 241: https://www.nesdev.org/wiki/INES_Mapper_240, https://www.nesdev.org/wiki/INES_Mapper_241
 //!
@@ -58,6 +59,13 @@ pub enum LatchKind {
     M149,
     M152,
     M184,
+    /// Mapper 185 with no submapper to tell which latch value selects the CHR ROM.
+    M185,
+    /// Mapper 185 submappers 4 to 7: the ROM answers when the latch's low bits are 0 to 3.
+    M185Is0,
+    M185Is1,
+    M185Is2,
+    M185Is3,
     M232,
     /// Mapper 232 submapper 1 (Aladdin Deck Enhancer): the outer bank's bits swapped.
     M232Aladdin,
@@ -73,6 +81,7 @@ pub struct Latch {
     pub reg: u8,
     /// The second register, where there is one, else 0. Mapper 232: the inner
     /// bank. Mappers 72 and 92: the PRG bank in bits 7..4, CHR in bits 3..0.
+    /// Mapper 185 without a submapper: pattern table reads so far, up to 2.
     pub aux: u8,
 }
 
@@ -103,6 +112,7 @@ pub fn latch_kind(mapper: u16, nes2: bool, submapper: u8) -> Option<LatchKind>
         149 => Some(LatchKind::M149),
         152 => Some(LatchKind::M152),
         184 => Some(LatchKind::M184),
+        185 => Some(latch_kind_185(nes2, submapper)),
         232 => {
             if nes2 && submapper == 1 {
                 Some(LatchKind::M232Aladdin)
@@ -113,6 +123,22 @@ pub fn latch_kind(mapper: u16, nes2: bool, submapper: u8) -> Option<LatchKind>
         240 => Some(LatchKind::M240),
         241 => Some(LatchKind::M241),
         _ => None,
+    }
+}
+
+fn latch_kind_185(nes2: bool, submapper: u8) -> LatchKind
+    ensures sem { result ≡ specs.latch_kind_185 nes2 submapper }
+{
+    if !nes2 {
+        LatchKind::M185
+    } else {
+        match submapper {
+            4 => LatchKind::M185Is0,
+            5 => LatchKind::M185Is1,
+            6 => LatchKind::M185Is2,
+            7 => LatchKind::M185Is3,
+            _ => LatchKind::M185,
+        }
     }
 }
 
@@ -154,7 +180,8 @@ pub fn latch_conflict(kind: LatchKind, data: u8, rom: u8) -> u8
     match kind {
         LatchKind::M70 | LatchKind::M72 | LatchKind::M89 | LatchKind::M92 => data & rom,
         LatchKind::M93 | LatchKind::M94 | LatchKind::M148 => data & rom,
-        LatchKind::M149 | LatchKind::M152 => data & rom,
+        LatchKind::M149 | LatchKind::M152 | LatchKind::M185 => data & rom,
+        LatchKind::M185Is0 | LatchKind::M185Is1 | LatchKind::M185Is2 | LatchKind::M185Is3 => data & rom,
         // A resistor on D0 lets the ROM's lowest bit always win.
         LatchKind::M144 => rom & (data | 1),
         // UNPINNED: whether mapper 107 has bus conflicts is unknown; it is given none.
@@ -252,12 +279,20 @@ impl Latch {
         if addr < 0x1000 { reg & 0x07 } else { ((reg >> 4) & 0x03) | 0x04 }
     }
 
-    /// Whether mapper 93's CHR RAM is switched off. No other board can do that.
+    /// Whether the CHR chip is switched off, which only mappers 93 and 185 can do. Where the
+    /// right latch value of a mapper 185 game is unknown, its first two pattern table reads
+    /// find the ROM off, whatever is latched: a stand-in that suits every known game, whose
+    /// first test is of a wrong value. A reset does not start the count again.
     pub fn chr_disabled(&self) -> bool
         ensures sem { result ≡ specs.latch_chr_disabled self.now }
     {
         match self.kind {
             LatchKind::M93 => (self.reg & 0x01) == 0,
+            LatchKind::M185 => self.aux < 2,
+            LatchKind::M185Is0 => (self.reg & 0x03) != 0,
+            LatchKind::M185Is1 => (self.reg & 0x03) != 1,
+            LatchKind::M185Is2 => (self.reg & 0x03) != 2,
+            LatchKind::M185Is3 => (self.reg & 0x03) != 3,
             _ => false,
         }
     }
@@ -350,12 +385,38 @@ impl Latch {
         if self.chr_disabled() {
             // Nothing drives the bus, which still holds the address's low byte.
             // https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus
-            (addr & 0xFF) as u8
+            self.open_chr((addr & 0xFF) as u8)
         } else {
             match self.kind {
                 LatchKind::M184 => read_chr(chr, chr_ram, CHR_4K, self.chr_184(addr), addr),
                 _ => read_chr(chr, chr_ram, CHR_8K, self.chr_bank(), addr),
             }
+        }
+    }
+
+    /// What the PPU reads where nothing but `low`, the address's low byte, is on the bus.
+    /// Mapper 185's first Mighty Bomb Jack has a resistor that pulls D0 up, and needs it.
+    /// UNPINNED: whether the other cartridges have one; their games can't tell.
+    fn open_chr(&self, low: u8) -> u8
+        ensures sem { result ≡ specs.latch_open_chr self.now low }
+    {
+        match self.kind {
+            LatchKind::M93 => low,
+            _ => low | 0x01,
+        }
+    }
+
+    /// The PPU has read `addr`.
+    pub fn ppu_read_step(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.latch_ppu_read_step self.old addr }
+    {
+        match self.kind {
+            LatchKind::M185 => {
+                if addr < 0x2000 && self.aux < 2 {
+                    self.aux = self.aux + 1;
+                }
+            }
+            _ => {}
         }
     }
 
