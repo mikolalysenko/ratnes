@@ -1,0 +1,326 @@
+"""Tests for the register-file boards (`crates/cart/src/board/paged.rt` and its neighbours).
+
+Each row gives register writes and what they must select, read off the register diagrams of
+the pages listed in `paged.rt`. They pin the wiki's text, not a console.
+"""
+import os
+import subprocess
+import tempfile
+import unittest
+
+from cart_helpers import nes2, run_cartcheck
+from harness import STATECHECK
+
+PRG_PAGES = 64  # of 8 KiB
+CHR_PAGES = 256  # of 1 KiB
+LAST, SECOND = PRG_PAGES - 1, PRG_PAGES - 2
+H, V, LOW, HIGH = (0, 0, 1, 1), (0, 1, 0, 1), (0, 0, 0, 0), (1, 1, 1, 1)
+
+
+def prg_rom(pages=PRG_PAGES):
+    """8 KiB pages whose byte $0100 is the page's number, each with an idle loop at $0200."""
+    out = bytearray()
+    for page in range(pages):
+        data = bytearray([0xFF]) * 8192
+        data[0x0100] = page
+        data[0x0200:0x0203] = b"\x4C\x00\xE2"
+        data[0x1FFC:0x1FFE] = b"\x00\xE2"
+        out += data
+    return bytes(out)
+
+
+def chr_rom(pages=CHR_PAGES):
+    return b"".join(bytes([page & 0xFF]) * 1024 for page in range(pages))
+
+
+def pages(first, count=8):
+    return list(range(first, first + count))
+
+
+def bank32(n):
+    return pages(n * 4, 4)
+
+
+def nibbles(low_address, value):
+    return "w %04X %02X;w %04X %02X" % (low_address, value & 15, low_address + 1, value >> 4)
+
+
+# The windows of a Namco 108: two of 2 KiB and four of 1 KiB, then two of PRG.
+N108 = "w 8000 00;w 8001 05;w 8000 01;w 9FFF 0A;w 8000 02;w 8001 10;w 8000 03;w 8001 11;" \
+       "w 8000 04;w 8001 12;w 8000 05;w 8001 13;w 8000 06;w 8001 03;w 8000 07;w 8001 14"
+CHR_REGS = ";".join("w B%03X %02X" % (n, 0x20 + 3 * n) for n in range(8))
+CHR_17X = ";".join("w %04X %02X" % (0x8000 + 0x800 * n, 0x20 + 3 * n) for n in range(8))
+CHR_SS = ";".join(nibbles(a, 0x20 + 3 * n) for n, a in enumerate(
+    (0xA000, 0xA002, 0xB000, 0xB002, 0xC000, 0xC002, 0xD000, 0xD002)))
+EIGHT = [0x20 + 3 * n for n in range(8)]
+
+
+def sachen(*values):
+    """Writes of (register, value) pairs through the index and data ports."""
+    return ";".join("w 4100 %02X;w 4101 %02X" % pair for pair in values)
+
+
+def sachen_2k(*regs):
+    return sachen((0, 1), (1, 2), (2, 3), (3, 4), *regs)
+
+
+# The chip of the TXC and JV001 boards: input, then accumulator, then output.
+def chip(value):
+    return "w 4102 %02X;w 4100 00;w 8000 00" % value
+
+
+# (mapper, submapper, writes, PRG pages, CHR pages, nametables). `None`: the header's, or unchecked.
+ROWS = [
+    (206, 0, N108, [3, 4, SECOND, LAST], [4, 5, 10, 11, 16, 17, 18, 19], None),
+    # Writes at $A000 and above reach nothing.
+    (206, 0, "w A000 06;w A001 05;w E001 07", [0, 0, SECOND, LAST], None, None),
+    (206, 1, N108, [0, 1, 2, 3], [4, 5, 10, 11, 16, 17, 18, 19], None),
+    (88, 0, N108, [3, 4, SECOND, LAST], [4, 5, 10, 11, 80, 81, 82, 83], None),
+    (154, 0, N108, None, [4, 5, 10, 11, 80, 81, 82, 83], LOW),
+    (154, 0, "w C000 40", None, None, HIGH),
+    (95, 0, "w 8000 00;w 8001 22;w 8000 01;w 8001 04", None, [34, 35, 4, 5, 0, 0, 0, 0], (1, 1, 0, 0)),
+    (95, 0, "w 8000 01;w 8001 20", None, None, (0, 0, 1, 1)),
+    (76, 0, N108, [3, 4, SECOND, LAST], [32, 33, 34, 35, 36, 37, 38, 39], None),
+    (210, 1, CHR_17X + ";w E000 43;w E800 04;w F7FF 05", [3, 4, 5, LAST], EIGHT, None),
+    (210, 2, CHR_17X + ";w E000 43;w EFFF 04;w F000 05", [3, 4, 5, LAST], EIGHT, V),
+    (210, 2, "w E000 00", None, None, LOW),
+    (210, 2, "w E000 80", None, None, HIGH),
+    (210, 2, "w E7FF C0", None, None, H),
+    (18, 0, CHR_SS + ";" + ";".join((nibbles(0x8000, 0x13), nibbles(0x8002, 0x24), nibbles(0x9000, 0x35))),
+     [0x13, 0x24, 0x35, LAST], EIGHT, H),
+    (18, 0, "w F002 01", None, None, V),
+    (18, 0, "w FFFE 02", None, None, LOW),
+    (18, 0, "w F002 03", None, None, HIGH),
+    (150, 0, sachen((4, 1), (5, 2), (6, 2)), bank32(2), pages(48), (0, 0, 0, 1)),
+    (150, 0, sachen((7, 2)), None, None, H),
+    (150, 0, sachen((7, 4)), None, None, V),
+    (150, 0, sachen((7, 6)), None, None, HIGH),
+    (243, 0, sachen((2, 1), (4, 0), (5, 3), (6, 1)), bank32(3), pages(40), (0, 0, 0, 1)),
+    (243, 0, sachen((2, 0), (4, 1), (6, 3)), None, pages(112), None),
+    (138, 0, sachen_2k((4, 1), (5, 5)), bank32(5), [18, 19, 20, 21, 22, 23, 24, 25], V),
+    (138, 0, sachen_2k((7, 1)), None, [2, 3] * 4, V),
+    (138, 0, sachen_2k((7, 3)), None, [2, 3] * 4, V),
+    (138, 0, sachen((7, 2)), None, None, H),
+    (138, 0, sachen((7, 4)), None, None, (0, 1, 1, 1)),
+    (138, 0, sachen((7, 6)), None, None, LOW),
+    (141, 0, sachen_2k(), None, [4, 5, 10, 11, 12, 13, 18, 19], None),
+    (139, 0, sachen_2k(), None, [8, 9, 18, 19, 28, 29, 38, 39], None),
+    (137, 0, sachen((0, 1), (1, 2), (2, 3), (3, 4), (4, 7), (6, 1), (5, 2)), bank32(2),
+     [1, 18, 19, 28, 28, 29, 30, 31], H),
+    (137, 0, sachen((7, 2)), None, None, V),
+    (36, 0, "w 4102 20;w 4100 00;w 8000 00;w 4200 05", bank32(2), pages(40), None),
+    (36, 0, "w 4102 20;w 4100 00", bank32(0), None, None),
+    (132, 0, chip(6), bank32(1), pages(16), None),
+    (173, 0, chip(1), None, pages(24), None),
+    (173, 0, chip(1) + ";w 4101 01", None, pages(8), None),
+    (136, 0, chip(0x15), bank32(1), pages(40), None),
+    (147, 0, chip(0x94), bank32(3), pages(16), None),
+    (172, 0, chip(0x20), None, pages(8), H),
+    (172, 0, "w 4101 20;w 4102 10;w 4100 00;w 8000 00", None, pages(8), V),
+    (32, 0, CHR_REGS + ";w 8000 03;w A000 04;w 9000 01", [3, 4, SECOND, LAST], EIGHT, H),
+    (32, 0, "w 8FFF 03;w AFFF 04;w 9FFF 02", [SECOND, 4, 3, LAST], None, V),
+    (32, 1, "w 8000 03;w A000 04;w 9000 02", [3, 4, SECOND, LAST], None, HIGH),
+    (65, 0, CHR_REGS, [0, 1, SECOND, LAST], EIGHT, V),
+    (65, 0, "w 8000 03;w A000 04;w 9000 80;w 9001 80", [SECOND, 4, 3, LAST], None, H),
+    (65, 0, "w 9001 40", None, None, LOW),
+    (65, 0, "w 9001 C0", None, None, LOW),
+    (33, 0, "w 8000 43;w 8001 04;w 8002 05;w 8003 06;w A000 21;w A001 22;w A002 23;w BFFF 24",
+     [3, 4, SECOND, LAST], [10, 11, 12, 13, 0x21, 0x22, 0x23, 0x24], H),
+    (33, 0, "w 8000 03", None, None, V),
+    (48, 0, "w 8000 43;w 8001 04;w 8002 05;w 8003 06;w A000 21;w A001 22;w A002 23;w A003 24",
+     [3, 4, SECOND, LAST], [10, 11, 12, 13, 0x21, 0x22, 0x23, 0x24], V),
+    (48, 0, "w E000 40", None, None, H),
+    (75, 0, "w 8000 03;w A000 04;w CFFF 05;w 9000 03;w E000 02;w F000 05", [3, 4, 5, LAST],
+     pages(72, 4) + pages(20, 4), H),
+    (75, 0, "w 9000 04;w F000 01", None, pages(0, 4) + pages(68, 4), V),
+    (73, 0, "w F000 05", [10, 11, SECOND, LAST], None, None),
+    (67, 0, "w 8800 05;w 9FFF 06;w A800 07;w B800 08;w F800 03;w E800 01", [6, 7, SECOND, LAST],
+     [10, 11, 12, 13, 14, 15, 16, 17], H),
+    (67, 0, "w E800 00", None, None, V),
+    (67, 0, "w E800 02", None, None, LOW),
+    (67, 0, "w E800 03", None, None, HIGH),
+]
+
+
+class PagedBoardTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.prg, self.chr = prg_rom(), chr_rom()
+
+    def rom(self, image):
+        path = os.path.join(self.dir.name, "paged.nes")
+        with open(path, "wb") as out:
+            out.write(image)
+        return path
+
+    def image(self, mapper, submapper=0, **more):
+        more.setdefault("chr_data", self.chr)
+        return nes2(self.prg, mapper=mapper, submapper=submapper, **more)
+
+    def run_cmds(self, image, commands):
+        done = run_cartcheck(self.rom(image), "\n".join(commands) + "\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.decode("ascii").split()
+
+    def nametables(self, image, before):
+        """The page of the console's RAM, 0 or 1, that each of the four nametables shows."""
+        got = self.run_cmds(image, before + [
+            cmd for n in range(4) for cmd in ("pw %04X %02X" % (0x2000 + 0x400 * n, n + 1), "ci 000", "ci 400")])
+        pairs = [(got[2 * n], got[2 * n + 1]) for n in range(4)]
+        out = []
+        for n, (low, high) in enumerate(pairs):
+            mark = "%02X" % (n + 1)
+            self.assertEqual((low == mark) + (high == mark), 1)
+            out.append(1 if high == mark else 0)
+        return tuple(out)
+
+    def test_prg_and_chr_pages(self):
+        reads = ["r 8100", "r A100", "r C100", "r E100"] + ["pr %04X" % (n * 0x400 + 5) for n in range(8)]
+        for mapper, submapper, writes, prg, chars, _ in ROWS:
+            with self.subTest(mapper=mapper, submapper=submapper, writes=writes):
+                got = [int(v, 16) for v in self.run_cmds(self.image(mapper, submapper), writes.split(";") + reads)]
+                if prg is not None:
+                    self.assertEqual(got[:4], prg)
+                if chars is not None:
+                    self.assertEqual(got[4:], chars)
+
+    def test_nametables(self):
+        for mapper, submapper, writes, _, _, wanted in ROWS:
+            for header, name in ((0, H), (1, V)):
+                with self.subTest(mapper=mapper, submapper=submapper, writes=writes, header=header):
+                    image = self.image(mapper, submapper, mirroring=header)
+                    if wanted is not None:
+                        self.assertEqual(self.nametables(image, writes.split(";")), wanted)
+                    elif mapper in (206, 88, 76, 36, 132, 173, 136, 147, 73) or (mapper, submapper) == (210, 1):
+                        self.assertEqual(self.nametables(image, writes.split(";")), name)
+
+    def test_four_screen_header(self):
+        # DRROM, the only board of the family with its own nametable RAM.
+        image = self.image(206, four_screen=True)
+        got = self.run_cmds(image, ["pw 2000 01", "pw 2400 02", "pw 2800 03", "pw 2C00 04",
+                                    "pr 2000", "pr 2400", "pr 2800", "pr 2C00"])
+        self.assertEqual(got, ["01", "02", "03", "04"])
+
+    def test_210_without_a_submapper(self):
+        # The page's rule: a battery means a Namco 175, whose nametables are hardwired.
+        from harness import ines
+        for flags, wanted in ((0x02 | 0x01, V), (0x01, H)):
+            image = ines(self.prg, chr_data=self.chr, mapper=210, flags6=flags)
+            self.assertEqual(self.nametables(image, ["w E000 C0"]), wanted)
+
+    def test_chr_ram_of_141_is_not_banked(self):
+        image = self.image(141, chr_data=b"", chr_ram_shift=7)
+        writes = sachen((0, 3), (1, 5), (4, 7)).split(";")
+        got = self.run_cmds(image, writes + ["pw %04X %02X" % (n * 0x400, n + 1) for n in range(8)]
+                            + ["w 4100 00", "w 4101 00"] + ["pr %04X" % (n * 0x400) for n in range(8)])
+        self.assertEqual(got, ["%02X" % (n + 1) for n in range(8)])
+
+    def test_ports(self):
+        """Reads at $4100, whose undriven bits are the high byte of the address, $41."""
+        both = "w 4103 FF;w 4100 00;w 4103 00"  # count once
+        for mapper, writes, addr, wanted in (
+            (150, sachen((6, 5)), "4101", 0x40 | 5),
+            (243, sachen((3, 7), (2, 4)), "4101", 0x40 | 4),
+            (132, "w 4102 0D;w 4100 00", "4100", 0x40 | 0x0D),
+            (132, "w 4102 07;w 4100 00;" + both, "4100", 0x40),
+            # Inverting: S is flipped at once, the three bits when next copied.
+            (132, "w 4102 0D;w 4100 00;w 4101 01", "4100", 0x40 | 5),
+            (132, "w 4102 05;w 4101 01;w 4100 00", "4100", 0x40 | 8 | 2),
+            (173, "w 4102 0D;w 4100 00", "4100", 0x40 | 0x0D),
+            (36, "w 4102 20;w 4100 00", "4100", 0x41 & 0xCF | 0x20),
+            (136, "w 4102 2F;w 4100 00", "4100", 0x40 | 0x2F),
+            (136, "w 4102 2F;w 4100 00;" + both, "4100", 0x40 | 0x20),
+            (136, "w 4102 25;w 4101 01;w 4100 00", "4100", 0x40 | 0x1A),
+            (147, "w 4102 5C;w 4100 00", "4100", 0x5C | 1),
+            (172, "w 4102 21;w 4100 00", "4100", 0x40 | 0x21),
+            (172, "w 4102 20;w 4100 00;w 4103 20;w 4100 00;w 4103 00", "4100", 0x40 | 0x10),
+        ):
+            with self.subTest(mapper=mapper, writes=writes):
+                got = self.run_cmds(self.image(mapper), writes.split(";") + ["r " + addr])
+                self.assertEqual(got, ["%02X" % wanted])
+
+    def test_prg_ram(self):
+        for mapper, submapper, enable, protect in (
+            (206, 0, None, None), (32, 0, None, None), (65, 0, None, None), (33, 0, None, None),
+            (73, 0, None, None), (210, 1, "w C000 01", "w C000 00"), (18, 0, "w 9002 03", "w 9002 00"),
+        ):
+            with self.subTest(mapper=mapper):
+                image = self.image(mapper, submapper, prg_ram_shift=7)
+                commands = ([enable] if enable else []) + ["w 6123 42", "r 6123"]
+                self.assertEqual(self.run_cmds(image, commands), ["42"])
+                if protect:
+                    got = self.run_cmds(image, commands + [protect, "r 6123", "w 6123 55", enable, "r 6123"])
+                    self.assertEqual(got, ["42", "--", "42"])
+        # SS 88006: readable but not writable.
+        got = self.run_cmds(self.image(18, prg_ram_shift=7), ["w 9002 03", "w 6000 42", "w 9002 01", "w 6000 55", "r 6000"])
+        self.assertEqual(got, ["42"])
+        self.assertEqual(self.run_cmds(self.image(210, 2, prg_ram_shift=7), ["w C000 01", "w 6000 42", "r 6000"]), ["--"])
+
+    def irqs(self, mapper, steps):
+        """Runs `steps`; the `irq` answers come back as a string of 0 and 1."""
+        out = self.run_cmds(self.image(mapper), steps.split(";"))
+        return "".join(v for v in out if len(v) == 1)
+
+    def test_irq_ss88006(self):
+        load = "w E000 %X;w E001 %X;w E002 %X;w E003 %X;w F000 00;"
+        # Sixteen bits: the interrupt is the borrow past 0, so N + 1 cycles from N.
+        self.assertEqual(self.irqs(18, load % (3, 1, 0, 0) + "w F001 01;clk 19;irq;clk 1;irq;w F001 01;irq"), "010")
+        # Four, eight and twelve bits: the bits above neither take part nor change.
+        self.assertEqual(self.irqs(18, load % (2, 3, 2, 1) + "w F001 09;clk 2;irq;clk 1;irq"), "01")
+        self.assertEqual(self.irqs(18, load % (2, 0, 2, 1) + "w F001 05;clk 2;irq;clk 1;irq"), "01")
+        self.assertEqual(self.irqs(18, load % (2, 0, 0, 1) + "w F001 03;clk 2;irq;clk 1;irq"), "01")
+        self.assertEqual(self.irqs(18, load % (2, 3, 0, 0) + "w F001 09;clk 3;w F001 01;clk 63;irq;clk 1;irq"), "01")
+        # Not enabled.
+        self.assertEqual(self.irqs(18, load % (2, 0, 0, 0) + "clk 100;irq"), "0")
+
+    def test_irq_h3001(self):
+        load = "w 9005 01;w 9006 02;w 9004 00;w 9003 80;"
+        self.assertEqual(self.irqs(65, load + "clk 257;irq;clk 1;irq;w 9003 80;irq;clk 1000;irq"), "0100")
+        self.assertEqual(self.irqs(65, load + "clk 258;irq;w 9004 00;irq;clk 258;irq"), "101")
+        self.assertEqual(self.irqs(65, "w 9006 02;w 9004 00;clk 9;irq"), "0")
+
+    def test_irq_vrc3(self):
+        load = "w 8000 0D;w 9000 0F;w A000 0F;w B000 0F;"
+        self.assertEqual(self.irqs(73, load + "w C000 02;clk 2;irq;clk 1;irq;w D000 00;irq;clk 9;irq"), "0100")
+        # With A set, an acknowledgement enables it again, from the reloaded count.
+        self.assertEqual(self.irqs(73, load + "w C000 03;clk 3;irq;w D000 00;irq;clk 2;irq;clk 1;irq"), "1001")
+        # Eight bits: the high byte is no part of it.
+        low = "w 8000 0E;w 9000 0F;w A000 00;w B000 00;w C000 06;"
+        self.assertEqual(self.irqs(73, low + "clk 1;irq;clk 1;irq"), "01")
+
+    def test_irq_sunsoft3(self):
+        load = "w D800 00;w C800 01;w C800 02;w D800 10;"
+        self.assertEqual(self.irqs(67, load + "clk 258;irq;clk 1;irq;clk 9;w D800 00;irq;w 8000 00;irq"), "0110")
+        # It pauses itself at the wrap, so nothing follows an acknowledgement.
+        self.assertEqual(self.irqs(67, load + "clk 259;w 8000 00;clk 70000;irq"), "0")
+        # A write to $D800 makes the next $C800 write the high byte again.
+        self.assertEqual(self.irqs(67, "w C800 01;w D800 00;w C800 00;w C800 02;w D800 10;clk 3;irq"), "1")
+
+    def test_irq_tc0690(self):
+        # From the probe of the chip in https://forums.nesdev.org/viewtopic.php?t=18277.
+        line = "pr 1000;pr 2000;pr 0000;"
+        # Counts up from the latch; the wrap past $FF requests.
+        load = "w C000 FD;w C001 00;w C002 00;"
+        self.assertEqual(self.irqs(48, load + line * 2 + "irq;pr 1000;irq;pr 0000;irq"), "001")
+        # $C003 masks the request, $C002 shows it again, and only $C001 drops it.
+        tripped = load + line * 3
+        self.assertEqual(self.irqs(48, tripped + "w C003 00;irq;w C002 00;irq;w C000 00;irq;w C001 00;irq"), "0110")
+        # It counts and requests while masked.
+        self.assertEqual(self.irqs(48, "w C000 FD;w C001 00;" + line * 3 + "irq;w C002 00;irq"), "01")
+        # After the wrap it goes on from 0, not from the latch.
+        self.assertEqual(self.irqs(48, tripped + "w C001 00;" + line * 3 + "irq"), "1")
+        self.assertEqual(self.irqs(48, load + line * 4 + "w C000 00;w C001 00;" + line * 255 + "irq;" + line + "irq"), "01")
+        # An address put on the bus without a read does not clock it; nor does time matter.
+        self.assertEqual(self.irqs(48, load + "pa 1000;pa 0000;" * 9 + "clk 99;irq"), "0")
+
+    def test_state_round_trip(self):
+        for mapper, submapper in sorted({row[:2] for row in ROWS}):
+            with self.subTest(mapper=mapper, submapper=submapper):
+                path = self.rom(self.image(mapper, submapper))
+                done = subprocess.run([STATECHECK, "roundtrip", path, "200", "3"], capture_output=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

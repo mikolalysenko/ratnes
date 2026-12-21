@@ -1,0 +1,364 @@
+//! Register writes of the boards in `paged.rt`, one function per chip. The sources are
+//! listed there; each function says which register holds what.
+#![dialect(Rust)]
+
+use super::paged::{Paged, PagedKind, reverse6};
+
+impl Paged {
+    /// Namco 108: `sel` is the index; registers 0 to 5 are CHR, 6 and 7 PRG.
+    /// Mapper 154 adds a nametable bit over the whole range.
+    fn write_108(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_108 self.old addr «data» }
+    {
+        match self.kind {
+            PagedKind::M154 => self.mode = data,
+            _ => {}
+        }
+        match addr & 0xE001 {
+            0x8000 => self.sel = data,
+            0x8001 => self.regs[(self.sel & 0x07) as usize] = data,
+            _ => {}
+        }
+    }
+
+    /// Namco 175 and 340: 0 to 7 CHR, 8 to 10 PRG; `mode` enables the 175's RAM.
+    fn write_17x(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_17x self.old addr «data» }
+    {
+        if addr < 0xC000 {
+            self.regs[((addr >> 11) & 0x07) as usize] = data;
+        } else {
+            match addr & 0xF800 {
+                0xC000 => self.mode = data,
+                0xE000 => self.regs[8] = data,
+                0xE800 => self.regs[9] = data,
+                0xF000 => self.regs[10] = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// SS 88006: 0 to 7 CHR, 8 to 10 PRG, each written a nibble at a time; `mode` guards
+    /// the RAM and `sel` picks the nametables.
+    fn write_18(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_18 self.old addr «data» }
+    {
+        let nibble = data & 0x0F;
+        let pair = (((addr >> 11) & 0x0E) | ((addr >> 1) & 0x01)) as usize;
+        if addr >= 0xF000 {
+            match addr & 0x0003 {
+                0 => {
+                    self.irq_count = self.irq_latch;
+                    self.irq_pending = false;
+                }
+                1 => {
+                    self.irq_ctl = data;
+                    self.irq_pending = false;
+                }
+                2 => self.sel = data,
+                _ => {}
+            }
+        } else if addr >= 0xE000 {
+            self.irq_latch = put_nibble(self.irq_latch, addr & 0x0003, nibble);
+        } else if pair == 3 {
+            if (addr & 0x0001) == 0 {
+                self.mode = data;
+            }
+        } else {
+            let index = if pair < 3 { pair + 8 } else { (pair - 4) & 0x07 };
+            let old = self.byte(index);
+            self.regs[index] = if (addr & 0x0001) == 0 {
+                (old & 0xF0) | nibble
+            } else {
+                (old & 0x0F) | (nibble << 4)
+            };
+        }
+    }
+
+    /// Sachen's 74LS374N and 8259: an index at $4100 and eight three-bit registers.
+    fn write_sachen(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_sachen self.old addr «data» }
+    {
+        match addr & 0xC101 {
+            0x4100 => self.sel = data & 0x07,
+            0x4101 => self.regs[(self.sel & 0x07) as usize] = data & 0x07,
+            _ => {}
+        }
+    }
+
+    /// What the TXC and JV001 chips see for a written byte.
+    fn chip_input(&self, data: u8) -> u8
+        ensures sem { result ≡ specs.paged_chip_input self.now.kind «data» }
+    {
+        match self.kind {
+            PagedKind::M36 => data >> 4,
+            PagedKind::M147 => data >> 2,
+            PagedKind::M172 => reverse6(data),
+            _ => data & 0x3F,
+        }
+    }
+
+    /// The accumulator after a write to $4100: loaded from the input, or counted up.
+    fn chip_step(&self) -> u8
+        ensures sem { result ≡ specs.paged_chip_step self.now }
+    {
+        let input = self.regs[0];
+        let value = self.regs[1];
+        let inverted = self.regs[3] != 0;
+        let counting = self.regs[4] != 0;
+        match self.kind {
+            // JV001 counts and inverts four bits of six.
+            PagedKind::M136 | PagedKind::M147 | PagedKind::M172 => {
+                if counting {
+                    (value & 0x30) | (value.wrapping_add(1) & 0x0F)
+                } else if inverted {
+                    (input & 0x3F) ^ 0x0F
+                } else {
+                    input & 0x3F
+                }
+            }
+            // 05-00002-010 has three.
+            _ => {
+                if counting {
+                    value.wrapping_add(1) & 0x07
+                } else if inverted {
+                    (input & 0x07) ^ 0x07
+                } else {
+                    input & 0x07
+                }
+            }
+        }
+    }
+
+    /// TXC 05-00002-010 and JV001: 0 the input, 1 the accumulator, 3 invert, 4 count,
+    /// 5 the output latch; 6 is mapper 36's separate CHR latch.
+    fn write_chip(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_chip self.old addr «data» }
+    {
+        let input = self.chip_input(data);
+        if addr >= 0x8000 {
+            self.regs[5] = self.regs[1];
+            // Mapper 172 also latches Invert, which picks the nametables.
+            self.mode = self.regs[3];
+        } else {
+            match addr & 0xE103 {
+                0x4100 => self.regs[1] = self.chip_step(),
+                0x4101 => self.regs[3] = input & 0x01,
+                0x4102 => self.regs[0] = input,
+                0x4103 => self.regs[4] = input & 0x01,
+                _ => {}
+            }
+            match self.kind {
+                PagedKind::M36 => if (addr & 0xE200) == 0x4200 { self.regs[6] = data & 0x0F; },
+                _ => {}
+            }
+        }
+    }
+
+    /// Irem G-101 and H3001: 0 to 7 CHR, 8 and 9 PRG. H3001 keeps its nametable bits in
+    /// `sel` and has a counter.
+    fn write_irem(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_irem self.old addr «data» }
+    {
+        match addr & 0xF000 {
+            0x8000 => self.regs[8] = data,
+            0x9000 => {
+                match self.kind {
+                    PagedKind::M65 => self.write_h3001_mode(addr, data),
+                    _ => self.mode = data,
+                }
+            }
+            0xA000 => self.regs[9] = data,
+            0xB000 => self.regs[(addr & 0x0007) as usize] = data,
+            _ => {}
+        }
+    }
+
+    /// H3001's registers at $9000-$9FFF.
+    fn write_h3001_mode(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_h3001_mode self.old addr «data» }
+    {
+        match addr & 0x0007 {
+            0 => self.mode = data,
+            1 => self.sel = data,
+            3 => {
+                self.irq_ctl = data;
+                self.irq_pending = false;
+            }
+            4 => {
+                self.irq_count = self.irq_latch;
+                self.irq_pending = false;
+            }
+            5 => self.irq_latch = (self.irq_latch & 0x00FF) | ((data as u16) << 8),
+            6 => self.irq_latch = (self.irq_latch & 0xFF00) | (data as u16),
+            _ => {}
+        }
+    }
+
+    /// Taito TC0190 and TC0690: 0 and 1 CHR of 2 KiB, 2 to 5 of 1 KiB, 8 and 9 PRG.
+    fn write_taito(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_taito self.old addr «data» }
+    {
+        match addr & 0xE003 {
+            0x8000 => self.regs[8] = data,
+            0x8001 => self.regs[9] = data,
+            0x8002 => self.regs[0] = data,
+            0x8003 => self.regs[1] = data,
+            0xA000 => self.regs[2] = data,
+            0xA001 => self.regs[3] = data,
+            0xA002 => self.regs[4] = data,
+            0xA003 => self.regs[5] = data,
+            _ => {
+                match self.kind {
+                    PagedKind::M48 => self.write_48_irq(addr, data),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// TC0690's counter; `irq_ctl` bit 0 is its enable. Only $C001 drops a request: $C003
+    /// just masks it. https://forums.nesdev.org/viewtopic.php?t=18277
+    fn write_48_irq(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_48_irq self.old addr «data» }
+    {
+        match addr & 0xE003 {
+            0xC000 => self.irq_latch = data as u16,
+            0xC001 => {
+                self.irq_count = self.irq_latch;
+                self.irq_pending = false;
+            }
+            0xC002 => self.irq_ctl = 1,
+            0xC003 => self.irq_ctl = 0,
+            0xE000 => self.mode = data,
+            _ => {}
+        }
+    }
+
+    /// Konami VRC1: 0 and 1 CHR of 4 KiB, 8 to 10 PRG; `mode` holds their high bits too.
+    fn write_75(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_75 self.old addr «data» }
+    {
+        match addr & 0xF000 {
+            0x8000 => self.regs[8] = data,
+            0x9000 => self.mode = data,
+            0xA000 => self.regs[9] = data,
+            0xC000 => self.regs[10] = data,
+            0xE000 => self.regs[0] = data,
+            0xF000 => self.regs[1] = data,
+            _ => {}
+        }
+    }
+
+    /// Konami VRC3: 8 is the 16 KiB PRG bank. `irq_ctl` is the control byte: bit 0 the
+    /// enable after an acknowledgement, bit 1 the enable, bit 2 eight-bit counting.
+    fn write_73(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_73 self.old addr «data» }
+    {
+        if addr < 0xC000 {
+            self.irq_latch = put_nibble(self.irq_latch, (addr >> 12) & 0x0003, data & 0x0F);
+        } else {
+            match addr & 0xF000 {
+                0xC000 => {
+                    self.irq_pending = false;
+                    self.irq_ctl = data & 0x07;
+                    if (data & 0x02) != 0 {
+                        self.irq_count = self.irq_latch;
+                    }
+                }
+                0xD000 => {
+                    self.irq_pending = false;
+                    self.irq_ctl = if (self.irq_ctl & 0x01) != 0 {
+                        self.irq_ctl | 0x02
+                    } else {
+                        self.irq_ctl & 0x05
+                    };
+                }
+                0xF000 => self.regs[8] = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// Sunsoft 3: 0 to 3 CHR of 2 KiB, 8 PRG. `sel` is 1 when $C800 expects the low byte.
+    fn write_67(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_67 self.old addr «data» }
+    {
+        if (addr & 0x0800) == 0 {
+            if (addr & 0x8000) != 0 {
+                self.irq_pending = false;
+            }
+        } else {
+            match addr & 0xF000 {
+                0x8000 => self.regs[0] = data,
+                0x9000 => self.regs[1] = data,
+                0xA000 => self.regs[2] = data,
+                0xB000 => self.regs[3] = data,
+                0xC000 => {
+                    if self.sel == 0 {
+                        self.irq_count = (self.irq_count & 0x00FF) | ((data as u16) << 8);
+                        self.sel = 1;
+                    } else {
+                        self.irq_count = (self.irq_count & 0xFF00) | (data as u16);
+                        self.sel = 0;
+                    }
+                }
+                0xD000 => {
+                    self.irq_ctl = data & 0x10;
+                    self.sel = 0;
+                }
+                0xE000 => self.mode = data,
+                0xF000 => self.regs[8] = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// The CPU writes a register, or nothing. PRG RAM is `cpu_write_ram`'s.
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_cpu_write_reg self.old addr «data» }
+    {
+        match self.kind {
+            PagedKind::M150 | PagedKind::M243 | PagedKind::M137 | PagedKind::M138 => self.write_sachen(addr, data),
+            PagedKind::M139 | PagedKind::M141 => self.write_sachen(addr, data),
+            PagedKind::M36 | PagedKind::M132 | PagedKind::M173 => self.write_chip(addr, data),
+            PagedKind::M136 | PagedKind::M147 | PagedKind::M172 => self.write_chip(addr, data),
+            _ => {
+                if addr >= 0x8000 {
+                    self.write_high(addr, data);
+                }
+            }
+        }
+    }
+
+    /// Chips whose registers are all at $8000 and above.
+    fn write_high(&mut self, addr: u16, data: u8)
+        requires high { 32768 ≤ addr }
+        ensures sem { self.new ≡ specs.paged_write_high self.old addr «data» }
+    {
+        match self.kind {
+            PagedKind::N175 | PagedKind::N340 => self.write_17x(addr, data),
+            PagedKind::M18 => self.write_18(addr, data),
+            PagedKind::M32 | PagedKind::M32Single | PagedKind::M65 => self.write_irem(addr, data),
+            PagedKind::M33 | PagedKind::M48 => self.write_taito(addr, data),
+            PagedKind::M75 => self.write_75(addr, data),
+            PagedKind::M73 => self.write_73(addr, data),
+            PagedKind::M67 => self.write_67(addr, data),
+            _ => self.write_108(addr, data),
+        }
+    }
+}
+
+/// `old` with its nibble number `at` (0 the lowest) replaced.
+fn put_nibble(old: u16, at: u16, nibble: u8) -> u16
+    requires small { nibble ≤ 15 }
+    ensures sem { result ≡ specs.paged_put_nibble old at nibble }
+{
+    let n = nibble as u16;
+    match at {
+        0 => (old & 0xFFF0) | n,
+        1 => (old & 0xFF0F) | (n << 4),
+        2 => (old & 0xF0FF) | (n << 8),
+        _ => (old & 0x0FFF) | (n << 12),
+    }
+}
