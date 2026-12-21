@@ -29,15 +29,18 @@ not a fact about the game.
 | Region | NTSC | PAL and Dendy tables are mostly `UNPINNED`; Dendy's `vblank_start_line` (`291`, [#27](https://github.com/mikolalysenko/ratnes/issues/27)) is fixed in `crates/ppu/src/timing.rt:86` and pinned by `tests/test_ppu_regions.py`. |
 | Other power-on parameters | Every `Choice` and `Picture` in `R1Choices.span` | The bound must hold on every console. `R1.Picture` also spans the PPU's whole-dot lead of 0 to 2 dots at power-on (R264). For the controllers' shift registers at power-on, `R1Seeded.lower` (R276) extends an accepted V1 certificate to all 65,536 initial shift pairs when both of the certificate's root masks are zero. The published `166` certificate has masks `00 ff 00 ff`, so it fixes both shift registers at zero, and the published bound assumes empty shift registers until a certificate with zero root masks is checked ([#33](https://github.com/mikolalysenko/ratnes/issues/33)). With no assumption about them, the bound is `159` so far: the proof-checked `liftcheck` of hosted run `50772671796` (`main` commit `8b86b86`, SHA-256 `c47751a4c9c3eb55e48f2d57da269499c28b7e99af6462e456ab05a326133ce2`) accepted a `159`-frame certificate with `--expect-shifts any` and printed `initial_shifts=any` (same goal, flags and image; `216,127` members, root masks zero; `52.2 s`, `681,028 KiB`; a control with one corrupted `AllStates` member and one with a nonzero shift mask were both refused; run by the R1 owner as `R292`; held privately, meta SHA-256 `4ea9e97cdabbab9a073fd1919a9ebba6c4a38e7863dba12db2457ea1a70d6673`, pages SHA-256 `91356247a5b5be5620cbd09cfda2852f1aa064c3e7a93ff8f7e9577506f0a02e`). The executable console does not yet take the dot lead as a power-on parameter ([#14](https://github.com/mikolalysenko/ratnes/issues/14)). |
 
-**`PowerOn` in `crates/nes/src/lib.rt` still holds only `ram`, `alignment`, `ane_magic`,
-`lxa_magic`, and `unexpected_dmc_reload`** — it does not yet expose the PPU's initial
-vertical-blank or sprite-overflow flags, nametable RAM, OAM, palette, or APU GET/PUT
-parity ([#14](https://github.com/mikolalysenko/ratnes/issues/14), [#30](https://github.com/mikolalysenko/ratnes/issues/30)).
+**`PowerOn` in `crates/nes/src/lib.rt` holds `ram`, `alignment`, `ane_magic`, `lxa_magic`,
+`unexpected_dmc_reload`, the GET/PUT parity `get_first` (which starts the whole APU one CPU cycle
+ahead) and the PPU's whole-dot lead `dot_offset`.** It does not yet expose the PPU's initial
+vertical-blank or sprite-overflow flags, nametable RAM, OAM or palette
+([#14](https://github.com/mikolalysenko/ratnes/issues/14), [#30](https://github.com/mikolalysenko/ratnes/issues/30)).
 On the proof side, however, **`R1Choices.span`** (`crates/lift/proofs/R1Choices.antt`)
 already quantifies over every `Choice` (including `alignment`, `ane_magic`, `lxa_magic`,
 `unexpected_dmc_reload`, APU parity `get : Bool`, and open-bus bytes, with CPU RAM fixed
 to all `$00`) and every `Picture` (independent initial `vblank` and `overflow` flags,
-2,048 bytes of nametable RAM/CIRAM, 256 bytes of OAM, and 32 bytes of palette RAM).
+2,048 bytes of nametable RAM/CIRAM, 256 bytes of OAM, 32 bytes of palette RAM, and the
+whole-dot `lead` of 0 to 2 dots). The bridge from `nes::PowerOn` maps `get_first` through
+`apu_power_on_phase` and `dot_offset` through `ppu_power_on_ahead`, with no extra premise.
 
 ## What the theorem trusts
 
