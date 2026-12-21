@@ -58,9 +58,18 @@ and how its bits are wired. All power on with the latch at 0 (`UNPINNED`: undefi
 | [144](https://www.nesdev.org/wiki/INES_Mapper_144) | `$8000-$FFFF` | 32 KiB | 8 KiB | Header | ROM's bit 0 always wins, the rest AND |
 | [148](https://www.nesdev.org/wiki/INES_Mapper_148), [149](https://www.nesdev.org/wiki/INES_Mapper_149) | `$8000-$FFFF` | 32 KiB; 149: fixed | 8 KiB | Header | AND |
 | [184](https://www.nesdev.org/wiki/INES_Mapper_184) | `$6000-$7FFF` | Fixed | Two 4 KiB (upper one of 4..7) | Header | No |
+| [185](https://www.nesdev.org/wiki/CNROM#Mapper_185) | `$8000-$FFFF` | Fixed | Fixed, and off unless the latch holds the right value | Header | AND |
 | [232](https://www.nesdev.org/wiki/INES_Mapper_232) | Outer `$8000-$BFFF`, inner `$C000-$FFFF` | 16 KiB + block's last, in 64 KiB blocks | Fixed | Header | No |
 | [240](https://www.nesdev.org/wiki/INES_Mapper_240) | `$4020-$5FFF` | 32 KiB | 8 KiB | Header | No |
 | [241](https://www.nesdev.org/wiki/INES_Mapper_241) | `$8000-$FFFF` | 32 KiB | Fixed | Header | No |
+
+Mapper 185 is a CNROM board whose latch only switches its 8 KiB of CHR ROM on or off, as a copy
+protection. [Submappers 4 to 7](https://www.nesdev.org/wiki/NES_2.0_submappers) name the latch value
+that switches it on. Most images carry no submapper; for those, as the wiki suggests, the first two
+pattern table reads after power-on find the ROM off and the rest find it on. That stands in for what
+the image doesn't say; it is not how the board works, and a reset does not start it again. While the
+ROM is off the PPU reads the address's low byte with bit 0 set, for a pull-up resistor that one
+cartridge is known to have.
 
 Mapper 232 submapper 1 (Aladdin Deck Enhancer) swaps the outer bank's two bits. The speech chips
 of 72, 86 and 92 (uPD7756C) and of 241 (LPC) are not modelled. `tests/test_board_latch.py` checks
@@ -72,8 +81,8 @@ these boards.
 Boards made of a chip that latches bank numbers, a nametable wiring and perhaps an interrupt
 counter. One state (`Paged`: sixteen bank registers, an index, a mode byte, a counter), one
 specification and one codec serve them all; `PagedKind` names the chip and its wiring. The
-registers power on at 0 (`UNPINNED`: undefined on hardware), except 65's PRG banks 0 and 1 and
-246's last bank at `$E000`.
+registers power on at 0 (`UNPINNED`: undefined on hardware), except 65's PRG banks 0 and 1, 246's
+last bank at `$E000`, and the RAMBO-1's measured state.
 
 The Namco 108 has four PRG bank bits, enough for its 128 KiB. An image over that size on its
 mappers (a translation of mapper 76's one game) was never on this chip; ratnes gives it the six
@@ -104,6 +113,7 @@ bits of the MMC3's registers, which changes nothing for images the chip can hold
 | Daou DIS23C01 | [156](https://www.nesdev.org/wiki/INES_Mapper_156) | 16 KiB + fixed last | Eight 1 KiB, 10 bits | One screen until its register is written | — |
 | Zemina | [190](https://www.nesdev.org/wiki/INES_Mapper_190) | 16 KiB + fixed first | Four 2 KiB | Header | — |
 | G0151-1 | [246](https://www.nesdev.org/wiki/INES_Mapper_246) | Four 8 KiB; A17 forced high around the vectors | Four 2 KiB | Header | — |
+| Tengen RAMBO-1 | [64](https://www.nesdev.org/wiki/RAMBO-1), [158](https://www.nesdev.org/wiki/INES_Mapper_158) | 8+8+8 KiB + bank `$1F`, `$8000`/`$C000` swap | 2+2+1+1+1+1 KiB or eight 1 KiB, halves can swap | Register; 158: per nametable, from CHR bank bit 7 | Rises of PPU A12, or every 4 CPU cycles |
 
 - **Mapper 48's interrupt** follows a [hardware probe of the TC0690](https://forums.nesdev.org/viewtopic.php?t=18277):
   the counter steps on every fall of PPU A12 between pattern table reads, with no filter, and
@@ -119,10 +129,16 @@ bits of the MMC3's registers, which changes nothing for images the chip can hold
 - **Mapper 112's ninth CHR bit** (`$C000`) is missing from the wiki. It is taken from
   [MAME](https://github.com/mamedev/mame/blob/master/src/devices/bus/nes/ntdec.cpp), another emulator,
   because a 512 KiB game cannot be reached without it. When the bit takes effect is `UNPINNED`.
+- **RAMBO-1** follows a [study of the chip](https://github.com/teaguecl/nes_tengen_rambo1_research) on a
+  test rig and in a console, which corrects the wiki on the interrupt counter, the first pulse after
+  `$C001` and the state at power-on. One 8-bit counter serves both clocks: PPU A12, which must have
+  been low for 16 falls of M2, or a divider by 4. The study's six test ROMs, which pass on a console,
+  run in `tests/test_board_rambo.py`. `UNPINNED`: the A12 filter's state at power-on, which the study
+  found between 0 and 10. Mapper 158's wiring comes from the wiki alone.
 - Not modelled: mapper 156's interrupt line, which its page says is always asserted and never used;
   the X1-017 pulling down reads of the console's own registers; the ADPCM chip on some mapper 18 boards, and the extra CHR EPROM of one mapper 173 game.
 - `tests/test_board_paged.py` checks the wiring against the register diagrams on synthetic images; no
-  test from hardware covers these boards.
+  test from hardware covers these boards, mapper 64 apart.
 
 ## Boards that map the nametables page by page (`crates/cart/src/board/ntbank.rt`)
 
