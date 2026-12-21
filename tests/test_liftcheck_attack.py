@@ -1388,8 +1388,12 @@ class Attack6Tests(unittest.TestCase):
         image, cert, film = self.zero_bracket_inputs()
         movie = self.RNM if cycles else film
         r = run_bracket(image, cert, movie, (0, 2, 1, 1), cycles=cycles)
-        self.assertTrue(("vacuous" in r.stdout) or (r.returncode != 0 and "vacuous" in r.stderr),
-                        (r.returncode, r.stdout, r.stderr))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        header, witness = r.stdout.splitlines()
+        self.assertIn("bracket lower=0 upper=2 equal=false ", header)
+        self.assertEqual(header.split().count("vacuous=true"), 1)
+        self.assertNotIn("vacuous", witness)
+        self.assertEqual("source=rnm-cycles" in witness, cycles)
 
     def test_a6_bracket_goal_free_certificate(self):
         # With no goal records, `covers` holds for any requested comparisons, but
@@ -1402,23 +1406,21 @@ class Attack6Tests(unittest.TestCase):
         self.assertIn("Certificate", r.stderr)
         self.assertEqual(r.stdout, "")
 
-    @unittest.expectedFailure
-    def test_a6_bracket_bound_zero_is_neither_refused_nor_marked(self):
-        """A6-1: `bracket` accepts a bound_t = 0 certificate and prints
-        `bracket lower=0 upper=2 equal=false ...` with exit 0. The plain path prints
-        `vacuous 0` for the same file and refuses `--expect-bound 0` (round 5, A1), but
-        `certified` in crates/lift/src/witness.rt returns the bound unchecked and
-        `interval` in tools/liftcheck/src/witness.rt has no vacuity guard.
-        """
+    def test_a6_bracket_bound_zero_is_marked(self):
         self.assert_zero_marked(cycles=False)
 
-    @unittest.expectedFailure
-    def test_a6_bracket_cycles_bound_zero_is_neither_refused_nor_marked(self):
-        """A6-1, RNM form: `bracket ... --cycles` shares `certified` and `interval`,
-        prints `bracket lower=0 upper=2 equal=false ...` with exit 0, and marks only
-        its witness line `source=rnm-cycles`.
-        """
+    def test_a6_bracket_cycles_bound_zero_is_marked(self):
         self.assert_zero_marked(cycles=True)
+
+    def test_a6_positive_bracket_has_no_vacuity_marker(self):
+        from tests.test_witness import gated_cert
+        image, _, film = self.zero_bracket_inputs()
+        for cycles, movie in ((False, film), (True, self.RNM)):
+            with self.subTest(cycles=cycles):
+                r = run_bracket(image, gated_cert(), movie, (0, 2, 1, 1), cycles=cycles)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("bracket lower=2 upper=2 equal=true ", r.stdout)
+                self.assertNotIn("vacuous", r.stdout)
 
 
 if __name__ == "__main__":

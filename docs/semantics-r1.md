@@ -1361,6 +1361,12 @@ A replay alone may inspect that page.
 | 4 | Certificate comparisons do not cover the requested goal |
 | 5 | CPU guard failed during replay |
 
+`witness --cycles` uses the same codes. The frame-held `witness` exits 1
+when no frame matches. A valid `bracket` with a lower bound of zero
+prints `lower=0` and `vacuous=true` on the first line. The bound gives
+no positive minimum. Both movie formats still require a successful
+replay and report the upper bound on the same clock.
+
 In [the synthetic example](../tests/test_witness.py), a trainer-free
 counter and a DMC-silent certificate give `lower=2 upper=2`.
 Five initial frames are free. Pressing Start on the unused second
@@ -2691,3 +2697,16 @@ They change neither the verifier nor the on-disk format.
 enough credit remains. `bind` lets a saved post-state descriptor
 select a member of another table. The new member must cover all
 the old states, preserve the clock and provide the new price.
+
+### The frame after a mismatched marker
+
+`R1Later.wrong` applies two nonzero-byte exclusions at a completed
+marker on a legal power-on history. If the observed key differs from
+the singleton zero pair, a positive threshold `d` has already been
+paid. In particular, Start has occurred. The first following input
+reserves another unit on this clock, even when that input releases
+Start. Thus the price at a strictly later frame end is at least
+`d + 1`. This includes a later winning sample with no intervening
+markers. A mismatch on the very same tick as the event being priced
+does not qualify. The proof uses the actual raw prefix and suffix
+and requires no relation between their button choices.
