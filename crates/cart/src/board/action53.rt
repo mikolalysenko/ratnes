@@ -1,0 +1,157 @@
+//! Action 53 (iNES mapper 28): multi-discrete homebrew multicart mapper.
+//!
+//! Register select (`$5000-$5FFF`): `S--- ---R` (`((data >> 7) << 1) | (data & 0x01)`).
+//! Register value (`$8000-$FFFF`), no bus conflicts:
+//! - `$00` (sel 0): CHR bank (`---M --BB`, 8 KiB CHR bank in bits 1..0; bit 4 updates
+//!   mirroring bit 0 when H/V mirroring is disabled).
+//! - `$01` (sel 1): inner PRG bank (`---M BBBB`; bit 4 updates mirroring bit 0 when
+//!   H/V mirroring is disabled).
+//! - `$80` (sel 2): mode (`--SS PPMM`: outer bank size, PRG bank mode, mirroring).
+//! - `$81` (sel 3): outer 32 KiB PRG bank (bits 5..0 on 2 MiB CPLD, 7..0 on 8 MiB).
+//!
+//! - https://www.nesdev.org/wiki/Action_53
+#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset, read_chr, read_prg_ram, write_chr, write_prg_ram};
+
+const PRG_16K: usize = 16384;
+const CHR_8K: usize = 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Action53 {
+    /// Selected register (`0..=3`): 0 = `$00`, 1 = `$01`, 2 = `$80`, 3 = `$81`.
+    /// UNPINNED: power-on register select is unspecified on hardware; defaults to 0.
+    pub sel: u8,
+    /// `$00` bits 1..0: 8 KiB CHR bank (`0..=3`).
+    /// UNPINNED: power-on CHR bank is unspecified on hardware; defaults to 0.
+    pub chr_bank: u8,
+    /// `$01` bits 3..0: inner PRG bank (`0..=15`).
+    /// UNPINNED: power-on inner bank is unspecified on hardware; defaults to 0.
+    pub inner_bank: u8,
+    /// `$80` bits 5..0: `SSPP MM` (outer bank size, PRG mode, mirroring).
+    /// Power-on sets bits 5..2 to 0 (32 KiB NROM/BNROM mode); bits 1..0 are UNPINNED (0).
+    pub mode: u8,
+    /// `$81` bits 7..0: outer 32 KiB PRG bank.
+    /// Power-on sets all bits to 1 so the last 16 KiB bank sits at `$C000-$FFFF`.
+    pub outer_bank: u8,
+    ghost sel_ok: { sel ≤ 3 },
+    ghost chr_bank_ok: { chr_bank ≤ 3 },
+    ghost inner_bank_ok: { inner_bank ≤ 15 },
+    ghost mode_ok: { mode ≤ 63 },
+}
+
+impl Action53 {
+    /// Per https://www.nesdev.org/wiki/Action_53, power-on initializes `outer` to
+    /// all 1s (mapping the last 16 KiB at `$C000-$FFFF`) and `mode[5:2]` to 0.
+    /// UNPINNED: `sel`, `chr_bank`, `inner_bank`, and `mode[1:0]` default to 0.
+    pub fn new() -> Action53
+        ensures sem { result ≡ specs.action53_new }
+    {
+        Action53 { sel: 0, chr_bank: 0, inner_bank: 0, mode: 0, outer_bank: 0xFF }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.action53_arrangement self.now }
+    {
+        match self.mode & 0x03 {
+            0 => Arrangement::SingleLower,
+            1 => Arrangement::SingleUpper,
+            2 => Arrangement::Vertical,
+            _ => Arrangement::Horizontal,
+        }
+    }
+
+    fn prg_bank(&self, addr: u16) -> usize
+        requires in_range { 32768 ≤ addr }
+        ensures sem { result ≡ specs.action53_prg_bank self.now addr }
+    {
+        let prg_size = (self.mode >> 4) & 0x03;
+        let prg_mode = (self.mode >> 2) & 0x03;
+        let high_half = addr >= 0xC000;
+        let outer = self.outer_bank as usize;
+        let inner = self.inner_bank as usize;
+        if prg_mode < 2 {
+            // 32 KiB NROM/BNROM mode: outer bank size selects inner bits shifted above A14.
+            let size_mask: usize = match prg_size {
+                0 => 0,
+                1 => 1,
+                2 => 3,
+                _ => 7,
+            };
+            let bank_32k = (outer & (0xFF - size_mask)) | (inner & size_mask);
+            (bank_32k * 2) | (if high_half { 1 } else { 0 })
+        } else if prg_mode == 2 && !high_half {
+            // UNROM #180 style: fixed first 16 KiB of outer 32 KiB slot at `$8000-$BFFF`.
+            outer * 2
+        } else if prg_mode == 3 && high_half {
+            // UNROM #2 style: fixed last 16 KiB of outer 32 KiB slot at `$C000-$FFFF`.
+            (outer * 2) | 1
+        } else {
+            // Switchable 16 KiB window within the outer bank size.
+            let inner_mask: usize = match prg_size {
+                0 => 1,
+                1 => 3,
+                2 => 7,
+                _ => 15,
+            };
+            ((outer * 2) & (0x1FF - inner_mask)) | (inner & inner_mask)
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.action53_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let bank = self.prg_bank(addr);
+                Some(prg[bank_offset(prg.len(), PRG_16K, bank, addr)])
+            }
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.action53_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.action53_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            match self.sel {
+                0 => {
+                    self.chr_bank = data & 0x03;
+                    if (self.mode & 0x02) == 0 {
+                        self.mode = (self.mode & 0xFE) | ((data >> 4) & 0x01);
+                    }
+                }
+                1 => {
+                    self.inner_bank = data & 0x0F;
+                    if (self.mode & 0x02) == 0 {
+                        self.mode = (self.mode & 0xFE) | ((data >> 4) & 0x01);
+                    }
+                }
+                2 => self.mode = data & 0x3F,
+                _ => self.outer_bank = data,
+            }
+        } else if addr >= 0x6000 {
+            write_prg_ram(prg_ram, addr, data);
+        } else if addr >= 0x5000 {
+            self.sel = ((data >> 7) * 2) | (data & 0x01);
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.action53_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_8K, self.chr_bank as usize, addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.action53_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, CHR_8K, self.chr_bank as usize, addr, data);
+    }
+}

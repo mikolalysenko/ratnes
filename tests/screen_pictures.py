@@ -383,7 +383,7 @@ def _has_horizontal_scroll(rows0, rows1, w, top_diff):
     return False, f"holding Right changed {base_diff} px without coherent leftward scroll"
 
 
-def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
+def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT, extra_args=("--ppu-warmup", "off")):
     """scrolltest/scroll.s & scrtest.pal: NTSC split-screen MMC1 scrolling demo.
     - scrtest.pal byte 0 ($3F00, loaded at scroll.s:1087-1097) is $0D = BLACK,
       NOT BACKDROP_GRAY ($00).
@@ -393,12 +393,22 @@ def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
       (scroll.s:1005-1025) on y=192: vertical mirroring ($1E), v=$0400 ($2400),
       BG only with left-8px clip OFF ($2001=$0A).
     - paneltext2 (scroll.s:1184-1192): row 0 is 32 spaces (y=193..200 BLACK);
-      row 1 ($1D + 'MULTIDIRECTIONAL SCROLLING TEST') starts at y=201, with
-      border tiles $1D/$1E/$1F visible in x=5..7 (scrtest.chr).
-    Note: scroll.s:75-78 enables NMI ($2000=$80) before PPU warm-up finishes
-    (~29,658 cycles per PPU_power_up_state), so a cold-booted 2C02G hangs on a
-    solid screen (#626262 on ratnes's power-on palette)."""
-    res0, err = _run_png_with_args(path, 120, wall_timeout=wall_timeout)
+      row 1 ($1D + 'MULTIDIRECTIONAL SCROLLING TEST') spans y=201..208.
+      Because scrtest.pal sets BG palette 0 = ($0D, $1D, $00, $20) where both
+      color 0 ($0D) and color 1 ($1D) are RGB black, and scrtest.chr row 0 of
+      tile $1D only uses color 1 while letter tiles ($0D 'M', etc.) have blank
+      row 0, y=201 is RGB black and the first non-black row in y=193..239 is
+      y=202 (fine Y = 1 of row 1), with border tiles $1D/$1E/$1F visible in
+      x=5..7.
+    Note: scroll.s:75-78, 1140-1144 (written 2000/2004, before the 2008 warm-up
+    lockout discovery) enables NMI ($2000=$80) ~18 cycles after reset with no
+    warm-up wait, relying on that first write landing. Per
+    https://www.nesdev.org/wiki/PPU_power_up_state, a cold-booted NES-001
+    (2C02G with `warmup_enabled = true`, ratnes default) ignores $2000 until
+    pre-render dot 1 and hangs on a solid screen; Famicom (RC-delayed CPU /RST),
+    NES-101, and flashcart menus start with a pre-warmed PPU (`--ppu-warmup off`).
+    Both parameter verdicts are tested in `tests/test_host.py`."""
+    res0, err = _run_png_with_args(path, 120, extra_args=extra_args, wall_timeout=wall_timeout)
     if err:
         return err
     w, h, rows0, _text = res0
@@ -407,7 +417,9 @@ def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
         return "fail solid blank screen (hung; NMI disabled by warm-up lock)"
     # Short Right hold (~10 frames) + coast keeps horizontal displacement inside 1..127 px.
     mov = ["f . ........ -"] * 95 + ["f . R....... -"] * 10 + ["f . ........ -"] * 15
-    res1, err = _run_png_with_args(path, 120, movie_lines=mov, wall_timeout=wall_timeout)
+    res1, err = _run_png_with_args(
+        path, 120, movie_lines=mov, extra_args=extra_args, wall_timeout=wall_timeout,
+    )
     if err:
         return err
     _w, _h, rows1, _text = res1
@@ -418,18 +430,20 @@ def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
     left8_bad = sum(1 for y in range(0, 192) for x in range(8) if rows1[y][x] != BLACK)
     if left8_bad != 0:
         return f"fail top left-8px clip leaked {left8_bad} px (expected $0D BLACK)"
-    # scroll.s:28, 201, 1005-1025, 1184-1192: y=193..200 is row 0 (spaces = BLACK),
-    # and the first non-black row in y=193..239 must be y=201 (paneltext2 row 1).
+    # scroll.s:28, 201, 1005-1025, 1184-1192 + scrtest.pal/scrtest.chr:
+    # row 0 (spaces) is y=193..200; row 1 is y=201..208 with row 0 of tile $1D
+    # using $1D (black) and letter tiles blank on row 0, so the first non-black
+    # row in y=193..239 must be y=202 (fine Y = 1 of paneltext2 row 1).
     first_bot = next(
         (y for y in range(193, h) if any(c != BLACK for c in rows0[y])),
         None,
     )
     if first_bot is None:
         return "fail bottom panel (y=193..239) is blank"
-    if first_bot != 201:
-        return f"fail bottom panel starts at y={first_bot} (expected y=201; split offset by {first_bot - 201} lines)"
+    if first_bot != 202:
+        return f"fail bottom panel starts at y={first_bot} (expected y=202; split offset by {first_bot - 202} lines)"
     # scroll.s:1023 ($2001=$0A) & scrtest.chr ($1D/$1E/$1F): left-8px clip OFF in bottom panel.
-    bot_left = sum(1 for y in range(201, min(h, 220)) for x in range(5, 8) if rows0[y][x] != BLACK)
+    bot_left = sum(1 for y in range(202, min(h, 220)) for x in range(5, 8) if rows0[y][x] != BLACK)
     if bot_left == 0:
         return "fail bottom panel missing unclipped border pixels in x=5..7, y=201..219"
     # Bottom panel (y=193..239) must remain pixel-identical while top scrolls.

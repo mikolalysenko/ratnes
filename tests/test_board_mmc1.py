@@ -201,6 +201,67 @@ class Mmc1BoardTests(unittest.TestCase):
             "C2", f"{byte_at(19, 0):02X}", f"{byte_at(31, 0):02X}",
         ])
 
+    def test_snrom_chr_a16_wram_disable(self):
+        # SNROM (128 KiB PRG ROM, 8 KiB CHR RAM, 8 KiB PRG RAM): MMC1 CHR A16
+        # (bit 4 of the active CHR bank register selected by PPU A12 in 4 KiB
+        # mode, or always CHR bank 0 in 8 KiB mode) disables WRAM when high.
+        # https://www.nesdev.org/wiki/MMC1#SNROM
+        # https://www.nesdev.org/wiki/SxROM
+        prg = tagged_banks(8, 16384)
+        snrom = nes2(prg, mapper=1, prg_ram_shift=7, chr_ram_shift=7)
+        cmds = []
+        # 1) 8 KiB CHR mode ($8000 = $0C, bit 4 = 0): CHR bank 0 bit 4 controls
+        #    WRAM regardless of PPU A12 or CHR bank 1 bit 4.
+        cmds += mmc1_write_cmds(0x8000, 0x0C)
+        cmds += mmc1_write_cmds(0xA000, 0x00)  # CHR0 bit 4 = 0 (WRAM enabled)
+        cmds += mmc1_write_cmds(0xC000, 0x10)  # CHR1 bit 4 = 1 (ignored in 8K mode)
+        cmds += ["pa 0000", "w 6000 9F", "r 6000", "pa 1000", "r 6000", "clk 2"]
+        # Setting CHR0 bit 4 disables WRAM for both reads and writes regardless of A12.
+        cmds += mmc1_write_cmds(0xA000, 0x10)
+        cmds += mmc1_write_cmds(0xC000, 0x00)
+        cmds += ["pa 0000", "r 6000", "w 6000 55", "clk 2", "pa 1000", "r 6000"]
+        # Clearing CHR0 bit 4 re-enables WRAM; previous disabled write did not land.
+        cmds += mmc1_write_cmds(0xA000, 0x00)
+        cmds += ["r 6000"]
+        # 2) 4 KiB CHR mode ($8000 = $1E, bit 4 = 1): PPU A12 selects CHR0 (A12=0)
+        #    vs CHR1 (A12=1), matching MMC1_A12/mmc1_a12.nes.
+        cmds += mmc1_write_cmds(0x8000, 0x1E)
+        cmds += mmc1_write_cmds(0xA000, 0x00)  # A12=0 -> WRAM enabled
+        cmds += mmc1_write_cmds(0xC000, 0x10)  # A12=1 -> WRAM disabled
+        cmds += ["pa 0000", "r 6000"]          # A12=0 ($0xxx): enabled -> 9F
+        cmds += ["pa 1000", "r 6000"]          # A12=1 ($1xxx): disabled -> --
+        cmds += ["w 6000 77", "clk 2"]         # write while disabled ignored
+        cmds += ["pa 2000", "r 6000"]          # A12=0 ($2xxx): enabled -> 9F
+        cmds += ["pa 3000", "r 6000"]          # A12=1 ($3xxx): disabled -> --
+        cmds += ["pr 0000", "r 6000"]          # PPU read A12=0 -> enabled -> 9F
+        cmds += ["pr 1000", "r 6000"]          # PPU read A12=1 -> disabled -> --
+        # Swap CHR0/CHR1 bit 4 so A12=0 disables and A12=1 enables.
+        cmds += mmc1_write_cmds(0xA000, 0x10)
+        cmds += mmc1_write_cmds(0xC000, 0x00)
+        cmds += ["pa 0000", "r 6000", "pa 1000", "r 6000"]
+
+        out = self.check_cmds(snrom, cmds, name="snrom.nes")
+        self.assertEqual(out, [
+            "9F", "9F",
+            "--", "--",
+            "9F",
+            "9F", "--", "9F", "--",
+            "00", "9F",
+            "00", "--",
+            "--", "9F",
+        ])
+
+        # Non-SNROM CHR-ROM board (SLROM/SKROM) must NOT disable WRAM on CHR bit 4.
+        chr_data = tagged_banks(16, 4096, seed=17)
+        skrom = nes2(prg, chr_data, mapper=1, prg_ram_shift=7)
+        sk_cmds = []
+        sk_cmds += mmc1_write_cmds(0x8000, 0x1E)
+        sk_cmds += mmc1_write_cmds(0xA000, 0x10)
+        sk_cmds += mmc1_write_cmds(0xC000, 0x10)
+        sk_cmds += ["pa 0000", "w 6000 42", "r 6000", "pa 1000", "r 6000"]
+        sk_out = self.check_cmds(skrom, sk_cmds, name="skrom.nes")
+        self.assertEqual(sk_out, ["42", "42"])
+
 
 if __name__ == "__main__":
     unittest.main()
