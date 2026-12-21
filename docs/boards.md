@@ -72,7 +72,12 @@ these boards.
 Boards made of a chip that latches bank numbers, a nametable wiring and perhaps an interrupt
 counter. One state (`Paged`: sixteen bank registers, an index, a mode byte, a counter), one
 specification and one codec serve them all; `PagedKind` names the chip and its wiring. The
-registers power on at 0 (`UNPINNED`: undefined on hardware), except 65's PRG banks 0 and 1.
+registers power on at 0 (`UNPINNED`: undefined on hardware), except 65's PRG banks 0 and 1 and
+246's last bank at `$E000`.
+
+The Namco 108 has four PRG bank bits, enough for its 128 KiB. An image over that size on its
+mappers (a translation of mapper 76's one game) was never on this chip; ratnes gives it the six
+bits of the MMC3's registers, which changes nothing for images the chip can hold.
 
 | Chip | Mapper | PRG | CHR | Mirroring | IRQ |
 |---|---|---|---|---|---|
@@ -92,6 +97,13 @@ registers power on at 0 (`UNPINNED`: undefined on hardware), except 65's PRG ban
 | Konami VRC1 | [75](https://www.nesdev.org/wiki/VRC1) | 8+8+8 KiB + fixed last | Two 4 KiB | Register | — |
 | Konami VRC3 | [73](https://www.nesdev.org/wiki/VRC3) | 16 KiB + fixed last | RAM | Header | CPU cycles, up, 16 or 8 bits |
 | Sunsoft 3 | [67](https://www.nesdev.org/wiki/INES_Mapper_067) | 16 KiB + fixed last | Four 2 KiB | Register | CPU cycles, 16 bits, down |
+| Taito X1-005 | [80](https://www.nesdev.org/wiki/Taito_X1-005), [207](https://www.nesdev.org/wiki/INES_Mapper_207) | 8+8+8 KiB + fixed last | 2+2+1+1+1+1 KiB | Register; 207: per nametable, from CHR bank bit 7 | — |
+| Taito X1-017 | [82, 552](https://www.nesdev.org/wiki/Taito_X1-017) | 8+8+8 KiB + fixed last; 82 and 552 order the bank bits differently | 2+2+1+1+1+1 KiB, halves can swap | Register | CPU cycles, down, 16 to 4,112 |
+| NTDEC | [112](https://www.nesdev.org/wiki/INES_Mapper_112) | 8+8 KiB + fixed last 16 | 2+2+1+1+1+1 KiB, the last four with a ninth bit | Register | — |
+| NTDEC TC-112 | [193](https://www.nesdev.org/wiki/INES_Mapper_193) | 8 KiB + fixed last 24 | 4+2+2 KiB | Header until its register is written | — |
+| Daou DIS23C01 | [156](https://www.nesdev.org/wiki/INES_Mapper_156) | 16 KiB + fixed last | Eight 1 KiB, 10 bits | One screen until its register is written | — |
+| Zemina | [190](https://www.nesdev.org/wiki/INES_Mapper_190) | 16 KiB + fixed first | Four 2 KiB | Header | — |
+| G0151-1 | [246](https://www.nesdev.org/wiki/INES_Mapper_246) | Four 8 KiB; A17 forced high around the vectors | Four 2 KiB | Header | — |
 
 - **Mapper 48's interrupt** follows a [hardware probe of the TC0690](https://forums.nesdev.org/viewtopic.php?t=18277):
   the counter steps on every fall of PPU A12 between pattern table reads, with no filter, and
@@ -99,7 +111,16 @@ registers power on at 0 (`UNPINNED`: undefined on hardware), except 65's PRG ban
   game needs a write of `$C000` to acknowledge as well; the probe did not show that, so it is not
   modelled. That nametable reads leave the last A12 level alone is `UNPINNED`.
 - Mapper 210 without a submapper is taken for a 175 when the header has a battery, else for a 340.
-- Not modelled: the ADPCM chip on some mapper 18 boards, and the extra CHR EPROM of one mapper 173 game.
+- **PRG RAM inside the chip.** The X1-005 has 128 bytes at `$7F00`, seen twice, behind a key; the X1-017
+  has 5 KiB in three pieces with a key each, and pulls the bus to 0 wherever nothing answers; 246 has
+  2 KiB at `$6800`. These sit in the header's PRG RAM, so a header that gives none leaves them out.
+- **Mapper 82's interrupt** follows a [probe of the chip](https://forums.nesdev.org/viewtopic.php?p=246602#p246602).
+  No game uses it. Whether the counter wraps at 0 is `UNPINNED`; here it stops.
+- **Mapper 112's ninth CHR bit** (`$C000`) is missing from the wiki. It is taken from
+  [MAME](https://github.com/mamedev/mame/blob/master/src/devices/bus/nes/ntdec.cpp), another emulator,
+  because a 512 KiB game cannot be reached without it. When the bit takes effect is `UNPINNED`.
+- Not modelled: mapper 156's interrupt line, which its page says is always asserted and never used;
+  the X1-017 pulling down reads of the console's own registers; the ADPCM chip on some mapper 18 boards, and the extra CHR EPROM of one mapper 173 game.
 - `tests/test_board_paged.py` checks the wiring against the register diagrams on synthetic images; no
   test from hardware covers these boards.
 
