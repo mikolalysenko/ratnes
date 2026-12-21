@@ -1217,6 +1217,22 @@ an intermediate goal. The effects and cycle bounds are observable in
 the certificate. Neither the discarded RAM read nor the first RAM write
 is independently observable in its final state.
 
+### Indirect indexed reads in the V1 checker
+
+When both zero-page pointer bytes and Y are known, the in-place path
+can use the usual pure RAM or PRG read if adding Y leaves the page
+unchanged. It gets the high byte at `(pointer + 1) mod 256`. The proof
+accounts for five reads, including both pointer bytes. The final value
+may still have unknown bits. A page crossing, uncertain address or
+device access uses the general step. This changes neither the allowed
+controller inputs nor the V2 step.
+
+The synthetic programs in `tests/test_batch.py` check the zero-page
+wrap with a distinct byte at `$0100`, a masked RAM mirror, a PRG
+read, a crossing into a RAM mirror and rejection of either single
+value when Y can select two. A trailing instruction makes the time
+bound apply to the successor.
+
 ### RLFT v3 (core)
 
 RLFT v3 (`version = 3`) extends RLFT v2 with rational slopes, two-slot `COMB_ADD`
