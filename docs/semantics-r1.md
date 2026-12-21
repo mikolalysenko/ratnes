@@ -1257,8 +1257,8 @@ replay command is useful while a lower-bound certificate is still
 being constructed.
 
 ```sh
-liftcheck witness ROM PADS ADDR VALUE ADDR VALUE [ALIGN ANE LXA RELOAD]
-liftcheck bracket ROM CERT PADS ADDR VALUE ADDR VALUE [ALIGN ANE LXA RELOAD]
+liftcheck witness ROM PADS ADDR VALUE ADDR VALUE [--also ADDR VALUE] [ALIGN ANE LXA RELOAD]
+liftcheck bracket ROM CERT PADS ADDR VALUE ADDR VALUE [--also ADDR VALUE] [ALIGN ANE LXA RELOAD]
 ```
 
 `PADS` is a binary stream with two bytes per frame, controller 1
@@ -1275,11 +1275,13 @@ The launch uses NTSC NROM, RAM filled with zero and the usual console
 initialization. The optional four values select alignment, the ANE
 and LXA constants and unexpected DMC reload (0 or 1). They default
 to 0, 238, 255 and 1. Neither controller can issue Reset. Both
-bytes are applied throughout the frame. The test is equality at two
-CPU RAM offsets in 0 through 2047 at the first vblank count change
-of each frame. Both conditions must hold at the same boundary.
-For the objective in [optimality.md](optimality.md) the four goal
-arguments are `1904 2 1887 7`.
+bytes are applied throughout the frame. Supply two CPU RAM equalities and, for a third,
+`--also ADDR VALUE` before any launch settings. Each address must be
+in 0 through 2047. All requested equalities must hold at the same
+frame end, the first change of the vblank counter for that frame.
+For the objective in [optimality.md](optimality.md) use
+`1904 2 1887 7 --also 1884 3`. A generic two-test run cannot verify
+this three-test objective.
 
 - `frames` counts calls through the first matching frame, inclusive.
   `last` is its zero-based index. A whole-frame suffix is ignored.
@@ -1318,7 +1320,7 @@ format bits. As in the lower checker, the model uses NTSC timing
 for the NES 2.0 multi-region code. The returned byte vector supplies the reported
 program length and SHA-256. That digest identifies the PRG only.
 Keep the full image, input bytes, certificate, launch settings and
-binary version for reproduction. The two requested equalities must
+binary version for reproduction. The requested equalities must
 imply **every** checked goal record. A masked comparison on the same
 byte is allowed when the requested value implies it. An extra
 unrelated comparison is refused even when the movie happens to
@@ -1346,7 +1348,7 @@ for a commercial game follows from this test.
 ### Proof boundary
 
 [The binary checker](../crates/lift/src/witness.rt) returns
-[`Verified` or `Paired`](../crates/lift/specs/Witness.antt). The latter
+[`Verified3` or `Paired3`](../crates/lift/specs/Witness.antt). The latter
 ties a successful typed check, both required flag bytes, the parsed
 program, the requested tests, the launch and the movie together.
 [`Launch.unique`](../crates/nes/specs/Launch.antt) fixes the entire
@@ -1373,6 +1375,16 @@ that the prices are consistent. `tight` concludes minimality when
 the prices agree. The replay needs a passing CPU check at each
 step. Competitors need no such monitor.
 
+The two-test library entry points keep their existing signatures by
+repeating the second comparison. The three-test entry points take a
+`Triple`. The official theorem requires `R1Upper.Goal`, which ties its
+three comparisons to the fixed mode, world and level tests in that
+order. The movie checks all three even when a certificate proves
+a stronger lower bound using only a subset. `R1GoalCover.three` and
+`includes` establish the implication used by `R1Goals.relax`.
+A prior lower bound for the mode and world tests therefore still
+applies. A prior two-test movie needs a fresh replay.
+
 For the specific victory test, `R1Joint.together` also provides
 [`R1Upper.Upper`](../crates/lift/proofs/R1Upper.antt), including the
 first win, the forced frame reports and both timing conventions.
@@ -1386,11 +1398,11 @@ finish and checking the hardware model are separate obligations.
 ### Movies with CPU-cycle input
 
 The second interface takes native [RNM](movie-format.md) bytes.
-Supply the two RAM comparisons in decimal and put `--cycles` last.
+Supply the RAM comparisons in decimal and put `--cycles` last.
 
 ```sh
-liftcheck witness ROM MOVIE.rnm ADDR VALUE ADDR VALUE --cycles
-liftcheck bracket ROM CERT MOVIE.rnm ADDR VALUE ADDR VALUE --cycles
+liftcheck witness ROM MOVIE.rnm ADDR VALUE ADDR VALUE [--also ADDR VALUE] --cycles
+liftcheck bracket ROM CERT MOVIE.rnm ADDR VALUE ADDR VALUE [--also ADDR VALUE] --cycles
 ```
 
 Here the movie header selects alignment, both unstable instruction
@@ -1411,7 +1423,7 @@ initial input is neutral and the last event stays in effect across
 frame boundaries. This kind of movie ends immediately after its
 last event cycle. Otherwise the last supplied frame sets the limit.
 Success requires a completed frame within the movie. The checker
-stops at the first such frame ending with both comparisons true.
+stops at the first such frame ending with all requested comparisons true.
 It refuses to advance past `2^64 - 1` elapsed cycles.
 
 A single cycle of Start on either pad counts even if the program
