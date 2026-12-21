@@ -787,6 +787,51 @@ class LiftV3Tests(unittest.TestCase):
         self.assertRejected(trial("a0 02", second="69 01"))         # +258
         self.assertRejected(trial("a4 20"))                           # unrestricted addend
 
+    def test_indexed_word_with_carried_signed_addend(self):
+        # A low-byte split gives both possible carries from an untracked
+        # fractional part. The middle byte can wrap and the high byte
+        # has to include the corresponding carry or borrow. Using X=3
+        # also wraps the effective address at the zero-page boundary.
+        def trial(lo, hi, carry="18", backwards=False, index="a2 03", between="", low_store="95 fd", save=False):
+            initial = 1256 if backwards else 0
+            reset, pc = std_reset([(0, initial & 255), (1, initial >> 8)])
+            finish = ("a5 01 c9 01 b0 04" if backwards else
+                      "a5 01 c9 03 90 0c d0 06 a5 00 c9 e8 90 04")
+            spill, pop = ("a9 00 2a 48 6a", "68") if save else ("", "")
+            body = bytes.fromhex(
+                f"{index} a9 {lo} 85 10 a9 {hi} 85 11 {carry} {spill} "
+                f"b5 fd 65 10 {low_store} {between} b5 fe 65 11 95 fe {pop} "
+                f"{finish} a9 01 85 03 40"
+            )
+            rows = [
+                power_on_member(500, [0, 1, 3], [1]),
+                nmi_member(0, pc, [(3, 0, 0xff)], [1, 2]),
+                all_states_member(),
+            ]
+            if backwards:
+                pot = pot_v3(div0=2, slot0=slot_bin(POT_DOWN, 1, 0, 1, 256, 1256), lim0=256)
+            else:
+                pot = pot_v3(div0=2, slot0=slot_bin(POT_UP, 1, 0, 1, 0, 999), lim0=999)
+            data = pack_cert_v3(500, [(3, 1, 255)], rows, [pot_v3(), pot, pot_v3()])
+            return run_v3(make_rom(reset, body), data)
+
+        self.assertAccepted(trial("02", "00"), 500)
+        self.assertAccepted(trial("01", "00", "38"), 500)
+        self.assertAccepted(trial("01", "00", "38", save=True), 500)
+        self.assertAccepted(trial("fe", "ff", backwards=True), 500)
+        self.assertAccepted(trial("fe", "ff", backwards=True, save=True), 500)
+        self.assertAccepted(trial("fd", "ff", "38", backwards=True), 500)
+        self.assertAccepted(trial("ff", "ff", "38"), 500)  # exact cancellation
+        self.assertRejected(trial("02", "00", "38"))       # +3
+        self.assertRejected(trial("02", "00", between="18"))  # discarded carry
+        self.assertRejected(trial("02", "00", between="38"))  # forced page increment
+        self.assertRejected(trial("00", "ff"))                 # -256 at the lower boundary
+        self.assertRejected(trial("02", "00", "38", save=True))
+        self.assertRejected(trial("fe", "00"))                 # missing sign extension
+        self.assertRejected(trial("fd", "ff", backwards=True))  # -3
+        self.assertRejected(trial("02", "00", index="a6 22"))  # arbitrary alias
+        self.assertRejected(trial("02", "00", low_store="95 fe"))
+
     def test_ranged_adc_charges_the_largest_possible_step(self):
         reset, pc = std_reset()
         rows = [power_on_member(500, [0, 1, 3], [1]),

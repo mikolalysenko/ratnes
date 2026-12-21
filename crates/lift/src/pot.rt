@@ -609,6 +609,61 @@ fn wt_step_branch(wt: WordTrack, op: u8, taken: bool) -> WordTrack
     wt
 }
 
+// Add the known carry-in before starting a word update. If the
+// total is 256, the low byte is unchanged with carry set. Encoding
+// it as subtraction of zero requires the matching high-byte rule.
+fn wt_carried(wt: WordTrack, k: u8) -> WordTrack
+    requires ready { (wt.w_state ≡ 0) × (wt.a_tag ≡ 1) }
+    ensures meta { (result.active ≡ wt.active) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures valid { specs.WtValid wt → specs.WtValid result }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) → specs.WordTrackMatches wt w0 st →
+        specs.flag_c st.regs.p ≡ true →
+        specs.WordTrackMatches result w0 (record st { regs = specs.apply_read_tag st.regs 4 k; })
+    }
+{
+    let mut r = wt;
+    if k == 255 {
+        r.a_tag = AT_LO_SUB;
+        r.a_arg = 0;
+        r.c_tag = CT_SUB;
+        r.c_arg = 0;
+        return r;
+    }
+    r.a_tag = AT_LO_ADD;
+    r.a_arg = k + 1;
+    r.c_tag = CT_ADD;
+    r.c_arg = k + 1;
+    r
+}
+
+// The sign byte is checked at its use. A low-byte addition of k
+// followed by ADC #$ff is a subtraction of 256-k. Until this point
+// the very same low byte can still be an unsigned positive update.
+fn wt_negative(wt: WordTrack) -> WordTrack
+    requires ok {
+        specs.WtValid wt × (wt.active ≡ true) × (wt.a_tag ≡ 2)
+        × (wt.c_arg ≡ wt.pending_k) ×
+        (((wt.w_state ≡ 1) × (wt.c_tag ≡ 1) × (0 < wt.pending_k))
+         ⊎ ((wt.w_state ≡ 3) × (wt.c_tag ≡ 2)))
+    }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) → specs.WordTrackMatches wt w0 st →
+        specs.WordTrackMatches result w0 (record st { regs = specs.apply_read_tag st.regs 4 255; })
+    }
+{
+    let mut r = wt;
+    if wt.w_state == WS_LO_ADD { r.pending_k = 0u8.wrapping_sub(wt.pending_k); }
+    r.w_state = WS_LO_SUB;
+    r.a_tag = AT_HI_BORROW;
+    r.a_arg = r.pending_k;
+    r.c_tag = CT_NONE;
+    r.c_arg = 0;
+    r
+}
+
 fn wt_step_alu_imm_or_mem(
     cur_st: &AbsState,
     wt: WordTrack,
@@ -673,6 +728,18 @@ fn wt_step_alu_imm_or_mem(
             r.c_tag = CT_CMP_LO;
             r.c_arg = k;
             return r;
+        }
+    }
+    if op == decode::OP_ADC {
+        if wt.w_state == WS_SYNC && wt.a_tag == AT_LO && cur_st.regs.p.bit_known(0) == TB_TRUE {
+            return wt_carried(wt, k);
+        }
+        if wt.a_tag == AT_HI && k == 255 && wt.c_arg == wt.pending_k {
+            if (wt.w_state == WS_LO_ADD && wt.c_tag == CT_ADD && wt.pending_k != 0)
+                || (wt.w_state == WS_LO_SUB && wt.c_tag == CT_SUB)
+            {
+                return wt_negative(wt);
+            }
         }
     }
     wt_clear_tags(wt)
@@ -1156,6 +1223,45 @@ pub(crate) fn indexed_spares(prg: &[u8], cur: &AbsState, mode: u8, watch: u16) -
     false
 }
 
+// A known index lets the existing load and store rules operate on
+// the actual zero-page byte, including wrap at the end of the page.
+// Unknown indices still use the conservative disjointness check.
+fn wt_zpx(
+    prg: &[u8], cur: &AbsState, wt: WordTrack, mode: u8, op: u8,
+) -> Option<WordTrack>
+    requires non_empty { 0 < length prg.now }
+    requires ok {
+        specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5) × (cur.now.regs.pc_known ≡ true)
+    }
+    ensures valid {
+        (r : types.pot-WordTrack) → result ≡ Some r →
+        specs.WtValid r × (r.active ≡ true) × (r.w_lo ≡ wt.w_lo) × (r.w_hi ≡ wt.w_hi)
+    }
+    ensures sem {
+        (r : types.pot-WordTrack) → result ≡ Some r →
+        (st st' : specs.LState) (pads : specs.Pads) (m : specs.Mem)
+        (instr : specs.Instr) (d0 d1 w0 : ℕ)
+        → specs.StateInAbs cur.now st → specs.WordTrackMatches wt w0 st
+        → specs.MemAgrees prg.now st pads m
+        → specs.mode_tag instr.mode instr.op ≡ mode → specs.op_tag instr.op ≡ op
+        → specs.no_zpy_rmw instr
+        → st' ≡ specs.finish_instr_state st pads m instr d0 d1
+        → specs.WordTrackMatches r w0 st'
+    }
+{
+    if mode != decode::MODE_ZPX_R && mode != decode::MODE_ZPX_W { return None; }
+    if !cur.regs.x.is_exact() { return None; }
+    let Some(b) = wt_read_exact(prg, cur, cur.regs.pc.wrapping_add(1)) else { return None };
+    let eff = b.wrapping_add(cur.regs.x.val) as u16;
+    if mode == decode::MODE_ZPX_R && op == decode::OP_LDA {
+        return Some(wt_step_lda_addr(wt, eff));
+    }
+    if mode == decode::MODE_ZPX_W && op == decode::OP_STA {
+        return Some(wt_step_sta_word(wt, eff));
+    }
+    None
+}
+
 /// Soundly updates `WordTrack` across one `EvInstr` step from `cur_st` to `next_st`.
 pub fn wt_step_instr(
     prg: &[u8],
@@ -1186,6 +1292,7 @@ pub fn wt_step_instr(
         Some(pair) => pair,
         None => return wt_lost(wt),
     };
+    if let Some(r) = wt_zpx(prg, cur_st, wt, mode, op) { return r; }
     if wt_is_read_only_mode(mode) {
         return wt_step_read_mode(prg, cur_st, wt, mode, op, pc, next_st);
     }

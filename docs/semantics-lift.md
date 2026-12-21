@@ -1415,6 +1415,34 @@ and 2 to `verify_certificate_v2_claim`. Both `crates/lift/src/witness.rt` and
 `tools/liftcheck/src/main.rt` (plain checking and `bracket`) dispatch through
 `verify_certificate_v3_claim`.
 
+#### Signed updates to a watched word
+
+Both v2 and v3 can track a whole 16-bit position through zero-page
+indexed `LDA` and `STA`. The index must be known for these transfers.
+The operand plus X wraps modulo 256. An uncertain indexed store
+still has to prove that it misses both bytes to preserve the word.
+
+Suppose the low byte adds a known byte `b` with a known incoming
+carry `c`. The caller can split on the carry bit after any earlier
+calculation. This covers an unknown fractional byte without storing
+that byte in the whole-word position. At the low-byte update, let
+`k = b + c`. The following high-byte add must use the original
+arithmetic carry.
+
+* With high operand zero, the ordinary carry rule adds k for k < 256.
+* With high operand 255 and 1 ≤ k ≤ 255, the update subtracts 256−k.
+  The complementary low-byte sum borrows precisely when the original
+  addition has no carry. For k = 256 the low byte is unchanged with
+  carry set. The high operand 255 then restores the original word.
+
+[WordIndex](../crates/lift/proofs/WordIndex.antt) proves the indexed
+effects and the complementary borrow calculation. The existing
+word-range checks still exclude wrap of the complete word. These
+rules do not impose a speed limit or count an update as a tick.
+The certificate must fund each path, including those that skip the
+update. The synthetic example in [test_lift_v3.py](../tests/test_lift_v3.py)
+checks both directions over a 500-tick bound with three members.
+
 #### Reusing a subroutine proof with `--contracts 1`
 
 An ordinary v3 certificate and the v3 suffix of `--segment` may opt in.
