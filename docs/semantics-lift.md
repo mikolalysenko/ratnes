@@ -1481,3 +1481,44 @@ the end of an unfinished trace. Thus a winning history below B has
 a marked visit. The report is `via ... alternatives=priced`, with
 `entry_l_min` a lower bound on the lifted prefix cost to that visit.
 This does not exclude all wins below B or imply a frame sample.
+
+#### Following a checkpoint to a frame sample
+
+With `--via TESTS --via-delay D --persist SITE`, only eligible
+prefix guards whose PC is known and equal to SITE are cuts. Write
+the address in decimal or with a `0x` prefix. Every other row,
+including one with the same price at a different PC, still needs
+the ordinary member proof. At least one cut must show all tests.
+Both the from-Start and DMC checks must be enabled.
+
+The checker in [hold.rt](../crates/lift/src/hold.rt) verifies a short
+sequence ending in an inductive row. Every row must preserve the
+tests, admit a safe instruction and cover every possible non-tick
+successor. The last row must cover its own successors. A single
+abstract output may represent many concrete executions. The search
+stops after 32 rows. Exhaustion, a possible unhandled interrupt or
+a missing bit needed by a test causes rejection. A successful proof
+covers arbitrarily long tick-free continuations.
+
+There are two ways a tick can coincide with admission.
+
+* If the tick follows admission, the entire tick successor must still
+  be covered by the entry guard. A strictly positive timer excludes
+  this case.
+* If admission was itself a tick, the checker reruns the next action
+  with the reset timer and requires a positive time remaining. This
+  excludes a second tick after that action in the same operation.
+
+[R1Hold](../crates/lift/proofs/R1Hold.antt) proves both orders for
+the same lifted history. Only the separate non-tick closure check
+may forget the timer. The optional `--otherwise V3` still requires
+an unmarked guard to pay its full residual. [R1Guard](../crates/lift/proofs/R1Guard.antt)
+carries its safety and goal exclusion up to the frame sample.
+
+[R1Persist.fixed and wide](../crates/lift/proofs/R1Persist.antt)
+give the necessary frame observation on any win strictly below
+the prefix ceiling, with the selected launch shifts. The output
+adds `sampled=frame`. The `entry_l_min` field measures the lifted
+cost at the cut. It supplies neither a deadline nor the physical
+time of the frame sample. Only the requested RAM tests have
+a frame-boundary guarantee.

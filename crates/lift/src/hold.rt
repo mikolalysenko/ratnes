@@ -1,0 +1,66 @@
+//! A checked release sequence for an observation at a frame boundary.
+//! Keep the tags through every non-tick action, including the final
+//! fixed point. Independently check a tick at the entry on either side.
+#![dialect(Rust)]
+
+use crate::abs::{AbsState, CostBound, ExecNode, TB_FALSE, TB_TRUE};
+use crate::abs_step::{self, InputLeaf, StepOut};
+use crate::cert::GoalRec;
+use crate::{MIN_TICK_GAP, batch};
+ghost { from std.Option use some };
+
+fn single(prg: &[u8], n: &AbsState) -> Option<AbsState>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (b : types.abs-AbsState) → result ≡ some b → specs.hold.Action prg.now n.now b
+    }
+{
+    if n.nmi_pending != TB_FALSE || n.regs.p.bit_known(2) != TB_TRUE {
+        return None;
+    }
+    let cur = ExecNode {
+        st: *n, cost: CostBound::seed(TB_TRUE), has_nmi: false, latched: false, leaf_idx: 0,
+    };
+    let leaves: Vec<InputLeaf> = Vec::new();
+    let mut outs: Vec<StepOut> = Vec::new();
+    if !abs_step::abs_step_instr(prg, &cur, &leaves, &mut outs) { return None; }
+    if outs.len() != 1 { return None; }
+    Some(outs[0].node.st)
+}
+
+fn armed(prg: &[u8], n: &AbsState) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { result ≡ true → specs.hold.Armed prg.now n.now }
+{
+    if n.dmc_active != TB_FALSE { return false; }
+    let cur = ExecNode {
+        st: *n, cost: CostBound::seed(TB_TRUE), has_nmi: false, latched: false, leaf_idx: 0,
+    };
+    if n.min_until_tick == 0 {
+        if !abs_step::tick_self_subsumed(&cur) { return false; }
+    }
+    let mut fresh = *n;
+    fresh.min_until_tick = MIN_TICK_GAP;
+    let Some(next) = single(prg, &fresh) else { return false };
+    next.min_until_tick > 0
+}
+
+pub(crate) fn stable(prg: &[u8], gs: &[GoalRec], a: &AbsState) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { result ≡ true → specs.hold.Stable prg.now gs.now a.now }
+{
+    if !armed(prg, a) { return false; }
+    // Only non-tick paths are followed below. Forget time once so
+    // a stationary release loop closes without unwinding the timer.
+    let mut n = a.widen_tick();
+    let mut k = 0usize;
+    // This is a search limit on distinct instructions, never a clock premise.
+    while k < 32 {
+        if !batch::tagged(&n, gs) { return false; }
+        let Some(next) = single(prg, &n) else { return false };
+        if n.subsumes(&next) { return true; }
+        n = next;
+        k += 1;
+    }
+    false
+}
