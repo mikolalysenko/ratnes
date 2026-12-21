@@ -2860,3 +2860,27 @@ checkpoint at launch, after some earlier call, or on the closing call.
 The predicate is visible at CPU-call resolution. Claiming a visit at a
 frame boundary requires a separate argument. A temporary observation
 between frame ends need not persist.
+
+### Frame-end keys on a verified witness
+
+Append `--visits MASKS HIGH LOW` to a frame-held `liftcheck witness`
+invocation. `MASKS` is a comma-separated conjunction of one to three
+`ADDR&MASK=VAL` comparisons in hexadecimal, just like `--expect-goals`.
+Both key addresses are also hexadecimal. The earlier witness arguments
+keep their decimal syntax. For example, with the two-pad synthetic
+program in `tests/test_witness.py`, `--visits '0010&01=00' 10 11`
+selects frame ends with pad 1's stored A bit clear. The high byte comes
+from address `0010` and the low byte from `0011`.
+
+The checker samples every completed frame of the winning prefix,
+including the first hit and any uncharged frames before Start. It
+filters first, then contracts adjacent equal keys. The result prints as
+`visits=0000,0001,0000` for a return to the initial key and `visits=none`
+if the filter never holds. It does not classify, drop or reorder any
+other key. A change between samples need never appear in the word.
+
+`Visits.Checked` binds the word and the timing receipt to one
+`Witness.Movie` derivation. `R1Journal.receipt` recovers the ordinary
+three-test witness from that evidence. This checks a particular
+chronological word. A proof that every cheaper movie follows a required
+word still needs a lower bound for the alternatives.
