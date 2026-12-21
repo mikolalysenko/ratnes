@@ -2043,3 +2043,21 @@ take an edge available at the other state. Pricing that key once
 requires checking the maximum against every outgoing edge of the
 whole class. The path-fragment tests in `R1Levels` can exhibit the
 loss from such a merge.
+
+### Separate prices for the goal and the first exit
+
+[`R1Boundary`](../crates/lift/proofs/R1Boundary.antt) combines two proofs on
+the same lifted state, started flag and cost scale. `Within` supplies goal exclusion,
+instruction safety, DMC silence and progress while a state remains in a chosen
+region. Its step rule may assume that the successor also belongs to the region.
+`Distance` independently pays for reaching the complement. It must cover every
+lifted step while its price is positive. The region can refer to registers as
+well as RAM. `before` proves membership for every cheaper lifted prefix.
+
+`merge` prices each state by the smaller of the two prices. If a step costs
+less than this amount, its remaining distance is positive, which discharges the
+ordinary proof's premise about the successor. The two proofs can use different
+history labels. They must use the same concrete edge, whose cost is counted once.
+`lower` gives `GameBoundSafe` and `DmcSilentBound` at the smaller root bound.
+No property of a continuation beyond first exit is needed. The two universal
+step proofs remain obligations. Timing two selected routes cannot supply them.
