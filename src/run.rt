@@ -1126,7 +1126,8 @@ fn step_one_cycle(
     true
 }
 
-pub(crate) fn nvram_lengths(nes: &Nes) -> (usize, usize) {
+/// Bytes of battery-backed PRG RAM, CHR RAM and RAM inside the cartridge's chip.
+fn nvram_lengths(nes: &Nes) -> (usize, usize, usize) {
     let h = &nes.cart.rom.header;
     let prg_len = if h.prg_nvram < nes.cart.prg_ram.len() {
         h.prg_nvram
@@ -1138,45 +1139,51 @@ pub(crate) fn nvram_lengths(nes: &Nes) -> (usize, usize) {
     } else {
         nes.cart.chr_ram.len()
     };
-    (prg_len, chr_len)
+    // The battery also keeps the 128 bytes inside a Namco 163, where some games save. The
+    // header's sizes leave them out: https://www.nesdev.org/wiki/INES_Mapper_019
+    let chip_len = if h.mapper == 19 && h.battery { 128 } else { 0 };
+    (prg_len, chr_len, chip_len)
 }
 
-pub(crate) fn snapshot_nvram(nes: &Nes) -> (Vec<u8>, Vec<u8>) {
-    let (prg_len, chr_len) = nvram_lengths(nes);
-    let mut prg: Vec<u8> = Vec::with_capacity(prg_len);
+/// The battery-backed RAM in the order of a save file.
+pub(crate) fn snapshot_nvram(nes: &Nes) -> Vec<u8> {
+    let (prg_len, chr_len, chip_len) = nvram_lengths(nes);
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(&nes.cart.prg_ram[..prg_len]);
+    bytes.extend_from_slice(&nes.cart.chr_ram[..chr_len]);
+    bytes.extend_from_slice(&nes.cart.vram[..chip_len]);
+    bytes
+}
+
+/// Puts back what `snapshot_nvram` returned for the same cartridge.
+pub(crate) fn restore_nvram(nes: &mut Nes, bytes: &[u8]) {
+    let (prg_len, chr_len, chip_len) = nvram_lengths(nes);
+    if bytes.len() != prg_len + chr_len + chip_len {
+        return;
+    }
     let mut i = 0;
     while i < prg_len {
-        prg.push(nes.cart.prg_ram[i]);
+        nes.cart.prg_ram[i] = bytes[i];
         i += 1;
     }
-    let mut chr: Vec<u8> = Vec::with_capacity(chr_len);
-    let mut j = 0;
-    while j < chr_len {
-        chr.push(nes.cart.chr_ram[j]);
-        j += 1;
-    }
-    (prg, chr)
-}
-
-pub(crate) fn restore_nvram(nes: &mut Nes, prg: &[u8], chr: &[u8]) {
-    let mut i = 0;
-    while i < prg.len() && i < nes.cart.prg_ram.len() {
-        nes.cart.prg_ram[i] = prg[i];
+    i = 0;
+    while i < chr_len {
+        nes.cart.chr_ram[i] = bytes[prg_len + i];
         i += 1;
     }
-    let mut j = 0;
-    while j < chr.len() && j < nes.cart.chr_ram.len() {
-        nes.cart.chr_ram[j] = chr[j];
-        j += 1;
+    i = 0;
+    while i < chip_len {
+        nes.cart.vram[i] = bytes[prg_len + chr_len + i];
+        i += 1;
     }
 }
 
-/// Loads battery-backed PRG/CHR NVRAM from `path` (if it exists) into `nes`.
+/// Loads battery-backed RAM from `path` (if it exists) into `nes`.
 /// https://www.nesdev.org/wiki/INES
 /// https://www.nesdev.org/wiki/NES_2.0#PRG-RAM_Area
 pub(crate) fn load_save_ram(path: &str, nes: &mut Nes) -> Result<(), ()> {
-    let (prg_len, chr_len) = nvram_lengths(nes);
-    let expected = prg_len.saturating_add(chr_len);
+    let (prg_len, chr_len, chip_len) = nvram_lengths(nes);
+    let expected = prg_len + chr_len + chip_len;
     if expected == 0 {
         crate::say("ratnes: ROM has no battery-backed RAM\n");
         return Err(());
@@ -1205,25 +1212,13 @@ pub(crate) fn load_save_ram(path: &str, nes: &mut Nes) -> Result<(), ()> {
         ));
         return Err(());
     }
-    restore_nvram(nes, &bytes[..prg_len], &bytes[prg_len..]);
+    restore_nvram(nes, &bytes);
     Ok(())
 }
 
-/// Writes battery-backed PRG/CHR NVRAM from `nes` to `path`.
+/// Writes battery-backed RAM from `nes` to `path`.
 pub(crate) fn write_save_ram(path: &str, nes: &Nes) -> bool {
-    let (prg_len, chr_len) = nvram_lengths(nes);
-    let mut bytes: Vec<u8> = Vec::with_capacity(prg_len.saturating_add(chr_len));
-    let mut i = 0;
-    while i < prg_len {
-        bytes.push(nes.cart.prg_ram[i]);
-        i += 1;
-    }
-    let mut j = 0;
-    while j < chr_len {
-        bytes.push(nes.cart.chr_ram[j]);
-        j += 1;
-    }
-    if std::fs::write(path, bytes).is_err() {
+    if std::fs::write(path, snapshot_nvram(nes)).is_err() {
         crate::say(&format!("ratnes: cannot write save RAM file '{}'\n", path));
         return false;
     }
@@ -1240,11 +1235,7 @@ fn power_cycle(
     want_audio: bool,
     keep_nvram: bool,
 ) -> bool {
-    let (saved_prg, saved_chr) = if keep_nvram {
-        snapshot_nvram(nes)
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let saved = if keep_nvram { snapshot_nvram(nes) } else { Vec::new() };
     let mut rom = match cart::parse(image) {
         Ok(r) => r,
         Err(_) => {
@@ -1264,7 +1255,7 @@ fn power_cycle(
     apply_power_on_palette(nes, overrides.palette);
     apply_ppu_warmup(nes, overrides.ppu_warmup);
     if keep_nvram {
-        restore_nvram(nes, &saved_prg, &saved_chr);
+        restore_nvram(nes, &saved);
     }
     *out = Output::new();
     out.want_audio = want_audio;

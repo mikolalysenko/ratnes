@@ -1,0 +1,398 @@
+//! Boards whose chip decides what each 1 KiB of the PPU's whole address space is: a page of
+//! CHR memory or a page of the console's own RAM. On the other boards the pattern tables are
+//! always CHR and the nametables always the console's.
+//!
+//! - 19 (Namco 129 and 163): https://www.nesdev.org/wiki/INES_Mapper_019; its RAM and sound
+//!   channels are in `ntbank_n163.rt`
+//! - 24 and 26 (Konami VRC6): https://www.nesdev.org/wiki/VRC6
+//! - 68 (Sunsoft 4): https://www.nesdev.org/wiki/INES_Mapper_068
+//! - 85 (Konami VRC7): https://www.nesdev.org/wiki/VRC7, whose nametables are the console's
+//!   but whose counter is the VRC6's: https://www.nesdev.org/wiki/VRC_IRQ
+//!
+//! PPU windows are numbered 0 to 7 for the pattern tables and 8 to 11 for the nametables.
+//! Register writes and interrupts are in `ntbank_write.rt`.
+//!
+//! Not modelled: the sound the chips mix into the console's, except what a program can read
+//! back; the 163's debug output; CHR RAM beside CHR ROM on mapper 19, which no known board has.
+#![dialect(Rust)]
+
+use super::mmc5::vram_byte;
+use super::ntbank_n163::ADDRESS;
+use super::paged::{pick, wire};
+use super::{Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank};
+use super::{write_chr, write_prg_ram};
+
+const PAGE_8K: usize = 8192;
+const PAGE_1K: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NtbankKind {
+    N163,
+    /// Mapper 24: A0 and A1 straight.
+    Vrc6a,
+    /// Mapper 26: A0 and A1 swapped.
+    Vrc6b,
+    /// Mapper 85 without a submapper: either line selects the second register of a pair.
+    Vrc7,
+    /// Mapper 85 submapper 2: A4 does.
+    Vrc7a,
+    /// Mapper 85 submapper 1: A3 does.
+    Vrc7b,
+    Sunsoft4,
+    /// Mapper 68, by `dual_sunsoft4`: a second cartridge plugs into the first, behind a licensing chip.
+    Sunsoft4Dual,
+}
+
+/// Chip state. `ntbank_write.rt` says which register is which for each chip.
+/// UNPINNED: registers are undefined at power-on on hardware; here they start at 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ntbank {
+    pub kind: NtbankKind,
+    /// VRC6 $B003, VRC7 $E000, Sunsoft 4 $E000.
+    pub mode: u8,
+    pub regs: [u8; 16],
+    pub irq_ctl: u8,
+    pub irq_count: u16,
+    /// The VRCs' prescaler; on the dual Sunsoft 4, the licence's remaining 1,024-cycle units.
+    pub irq_scaler: u16,
+    pub irq_latch: u8,
+    pub irq_pending: bool,
+}
+
+/// Whether an image for mapper 68 is of the main cartridge with a second one plugged in.
+/// NES 2.0 has a submapper for that. An iNES header can't say, but gives it away by size: the
+/// board alone takes 128 or 256 KiB, and the known second cartridges add 16.
+fn dual_sunsoft4(nes2: bool, submapper: u8, prg_len: usize) -> bool
+    ensures sem { result ≡ specs.ntbank_dual_sunsoft4 nes2 submapper prg_len }
+{
+    if nes2 { submapper == 1 } else { prg_len > 0x20000 && prg_len < 0x40000 }
+}
+
+/// The chip for a mapper number, or `None` if it isn't one of these boards.
+pub fn ntbank_kind(mapper: u16, nes2: bool, submapper: u8, prg_len: usize) -> Option<NtbankKind>
+    ensures sem { result ≡ specs.ntbank_kind mapper nes2 submapper prg_len }
+{
+    match mapper {
+        19 => Some(NtbankKind::N163),
+        24 => Some(NtbankKind::Vrc6a),
+        26 => Some(NtbankKind::Vrc6b),
+        68 => {
+            if dual_sunsoft4(nes2, submapper, prg_len) {
+                Some(NtbankKind::Sunsoft4Dual)
+            } else {
+                Some(NtbankKind::Sunsoft4)
+            }
+        }
+        85 => {
+            if nes2 && submapper == 1 {
+                Some(NtbankKind::Vrc7b)
+            } else if nes2 && submapper == 2 {
+                Some(NtbankKind::Vrc7a)
+            } else {
+                Some(NtbankKind::Vrc7)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The window of a PPU address: $3000-$3FFF repeats the nametables.
+pub fn window(addr: u16) -> usize
+    ensures inside { result < 12 }
+    ensures sem { result ≡ specs.ntbank_window addr }
+{
+    let slot = ((addr as usize) >> 10) & 0x0F;
+    if slot >= 12 { slot - 4 } else { slot }
+}
+
+/// Where an address falls in the console's RAM, whose page is the bank's lowest bit.
+pub fn ciram_at(page: usize, addr: u16) -> usize
+    ensures inside { result < 2048 }
+    ensures sem { result ≡ specs.ntbank_ciram_at page addr }
+{
+    (page & 0x01) * 0x400 + ((addr as usize) & 0x03FF)
+}
+
+/// Half `low` of the 2 KiB that a 1 KiB bank number falls in.
+fn half(bank: usize, low: usize) -> usize
+    ensures sem { result ≡ specs.ntbank_half bank low }
+{
+    (bank & 0xFE) | low
+}
+
+impl Ntbank {
+    pub fn new(kind: NtbankKind) -> Ntbank
+        ensures sem { result ≡ specs.ntbank_new kind }
+    {
+        Ntbank {
+            kind,
+            mode: 0,
+            regs: [0; 16],
+            irq_ctl: 0,
+            irq_count: 0,
+            irq_scaler: 0,
+            irq_latch: 0,
+            irq_pending: false,
+        }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.ntbank_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.ntbank_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// The dual Sunsoft 4's page in $8000-$BFFF. The first 128 KiB of the image are the main
+    /// cartridge, the rest the one plugged into it, which repeats through its 128 KiB.
+    fn dual_page(&self, len: usize, slot: usize) -> usize
+        ensures sem { result ≡ specs.ntbank_dual_page self.now len slot }
+    {
+        let inner = (self.reg(8) & 0x07) * 2 + (slot & 0x01);
+        let pages = len / PAGE_8K;
+        if (self.regs[8] & 0x08) != 0 || pages <= 16 {
+            inner
+        } else {
+            16 + inner % (pages - 16)
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM in `slot` ($8000, $A000, $C000, $E000).
+    pub fn prg_page(&self, len: usize, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.ntbank_prg_page self.now len slot }
+    {
+        let last = last_bank(len, PAGE_8K);
+        let second = second_last_bank(len, PAGE_8K);
+        let wide = (self.reg(8) & 0x0F) * 2;
+        match self.kind {
+            NtbankKind::Vrc6a | NtbankKind::Vrc6b => pick(slot, wide, wide + 1, self.reg(9) & 0x1F, last),
+            NtbankKind::Sunsoft4 => pick(slot, wide, wide + 1, second, last),
+            NtbankKind::Sunsoft4Dual => if slot < 2 { self.dual_page(len, slot) } else { 12 + slot },
+            _ => pick(slot, self.reg(12) & 0x3F, self.reg(13) & 0x3F, self.reg(14) & 0x3F, last),
+        }
+    }
+
+    /// Whether PRG ROM answers. The second cartridge does only while its licence runs.
+    fn rom_answers(&self, slot: usize) -> bool
+        ensures sem { result ≡ specs.ntbank_rom_answers self.now slot }
+    {
+        match self.kind {
+            NtbankKind::Sunsoft4Dual => slot >= 2 || (self.regs[8] & 0x08) != 0 || self.irq_scaler > 0,
+            _ => true,
+        }
+    }
+
+    /// VRC6's page for pattern table window `slot`: 1 KiB each, 2 KiB each, or half and half.
+    fn vrc6_pattern(&self, slot: usize) -> usize
+        requires inside { slot < 8 }
+        ensures sem { result ≡ specs.ntbank_vrc6_pattern self.now slot }
+    {
+        let style = self.mode & 0x03;
+        let fine = style == 0 || (style != 1 && slot < 4);
+        let index = if fine {
+            slot
+        } else if style == 1 {
+            slot >> 1
+        } else {
+            (slot >> 1) + 2
+        };
+        let bank = self.reg(index);
+        if fine || (self.mode & 0x20) == 0 { bank } else { half(bank, slot & 0x01) }
+    }
+
+    /// VRC6's page for nametable `slot`, 0 to 3. With bit 5 of $B003 set, two of the four
+    /// banking modes put the mirroring in place of the bank's lowest bit.
+    fn vrc6_nametable(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.ntbank_vrc6_nametable self.now slot }
+    {
+        let index = match self.mode & 0x07 {
+            1 | 5 => 4 + slot,
+            2 | 3 | 4 => 6 + (slot & 0x01),
+            _ => 6 + (slot >> 1),
+        };
+        let bank = self.reg(index);
+        let code = (self.mode >> 2) & 0x03;
+        let style = self.mode & 0x03;
+        if (self.mode & 0x20) == 0 || style == 1 || style == 2 {
+            bank
+        } else {
+            let code = if style == 0 { code } else { code ^ 0x01 };
+            half(bank, if wire(code, slot) { 1 } else { 0 })
+        }
+    }
+
+    /// The page behind PPU window `slot`: of the console's RAM if `in_ciram`, else of CHR.
+    pub fn page(&self, slot: usize) -> usize
+        requires inside { slot < 12 }
+        ensures sem { result ≡ specs.ntbank_page self.now slot }
+    {
+        let nametable = slot & 0x03;
+        match self.kind {
+            NtbankKind::N163 => self.reg(slot),
+            NtbankKind::Vrc6a | NtbankKind::Vrc6b => {
+                if slot < 8 { self.vrc6_pattern(slot) } else { self.vrc6_nametable(nametable) }
+            }
+            NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => {
+                if slot < 8 {
+                    self.reg(slot)
+                } else if wire(self.mode & 0x03, nametable) {
+                    1
+                } else {
+                    0
+                }
+            }
+            NtbankKind::Sunsoft4 | NtbankKind::Sunsoft4Dual => {
+                if slot < 8 {
+                    self.reg(slot >> 1) * 2 + (slot & 0x01)
+                } else {
+                    let upper = if wire(self.mode & 0x03, nametable) { 1 } else { 0 };
+                    // The chip has no bit 7 for nametables: they are in the last 128 KiB.
+                    if (self.mode & 0x10) != 0 { self.reg(4 + upper) | 0x80 } else { upper }
+                }
+            }
+        }
+    }
+
+    /// Whether PPU window `slot` is the console's RAM.
+    pub fn in_ciram(&self, slot: usize) -> bool
+        requires inside { slot < 12 }
+        ensures sem { result ≡ specs.ntbank_in_ciram self.now slot }
+    {
+        match self.kind {
+            NtbankKind::N163 => {
+                // $E800 bits 6 and 7 give a pattern table all 256 pages of CHR.
+                let whole = if slot < 4 {
+                    (self.regs[13] & 0x40) != 0
+                } else {
+                    slot < 8 && (self.regs[13] & 0x80) != 0
+                };
+                self.reg(slot) >= 0xE0 && !whole
+            }
+            NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => slot >= 8,
+            _ => slot >= 8 && (self.mode & 0x10) == 0,
+        }
+    }
+
+    pub fn ppu_read(&self, chr: &[u8], chr_ram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.ntbank_ppu_read self.now chr.now chr_ram.now ciram.now addr }
+    {
+        let slot = window(addr);
+        let page = self.page(slot);
+        if self.in_ciram(slot) {
+            ciram[ciram_at(page, addr)]
+        } else {
+            read_chr(chr, chr_ram, PAGE_1K, page, addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.ntbank_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        let slot = window(addr);
+        if !self.in_ciram(slot) {
+            write_chr(chr, chr_ram, PAGE_1K, self.page(slot), addr, data);
+        }
+    }
+
+    pub fn ppu_write_ciram(&self, ciram: &mut [u8; 2048], addr: u16, data: u8)
+        ensures sem { ciram.new ≡ specs.ntbank_ppu_write_ciram self.now addr «data» ciram.old }
+    {
+        let slot = window(addr);
+        if self.in_ciram(slot) {
+            ciram[ciram_at(self.page(slot), addr)] = data;
+        }
+    }
+
+    /// The nearest named arrangement, from the pages of three nametables.
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.ntbank_arrangement self.now }
+    {
+        let first = self.page(8);
+        let right = self.page(9);
+        let below = self.page(10);
+        if right != first {
+            if below == first { Arrangement::Vertical } else { Arrangement::FourScreen }
+        } else if below != first {
+            Arrangement::Horizontal
+        } else if (first & 0x01) == 0 {
+            Arrangement::SingleLower
+        } else {
+            Arrangement::SingleUpper
+        }
+    }
+
+    /// Whether $6000-$7FFF reads reach PRG RAM.
+    pub fn ram_readable(&self) -> bool
+        ensures sem { result ≡ specs.ntbank_ram_readable self.now }
+    {
+        match self.kind {
+            NtbankKind::N163 => true,
+            NtbankKind::Sunsoft4 | NtbankKind::Sunsoft4Dual => (self.regs[8] & 0x10) != 0,
+            _ => (self.mode & 0x80) != 0,
+        }
+    }
+
+    /// Whether a write to $6000-$7FFF reaches PRG RAM. The 163 protects each 2 KiB on its own,
+    /// and all of it unless the register's upper half is 4.
+    pub fn ram_writable(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.ntbank_ram_writable self.now addr }
+    {
+        match self.kind {
+            NtbankKind::N163 => {
+                (self.regs[15] & 0xF0) == 0x40 && ((self.regs[15] >> ((addr >> 11) & 0x03)) & 0x01) == 0
+            }
+            _ => self.ram_readable(),
+        }
+    }
+
+    /// The 163's readable registers. Bit 7 of $5800 is a pin that every board grounds.
+    fn port(&self, vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.ntbank_port self.now vram.now addr }
+    {
+        match self.kind {
+            NtbankKind::N163 => match addr >> 11 {
+                9 => Some(vram_byte(vram, (vram_byte(vram, ADDRESS) & 0x7F) as usize)),
+                10 => Some((self.irq_count & 0x00FF) as u8),
+                11 => Some(((self.irq_count >> 8) & 0x007F) as u8),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.ntbank_cpu_read self.now prg.now prg_ram.now vram.now addr }
+    {
+        if addr >= 0x8000 {
+            let slot = ((addr as usize) >> 13) & 0x03;
+            if prg.is_empty() || !self.rom_answers(slot) {
+                None
+            } else {
+                let page = self.prg_page(prg.len(), slot);
+                Some(prg[bank_offset(prg.len(), PAGE_8K, page, addr)])
+            }
+        } else if addr >= 0x6000 {
+            if self.ram_readable() { read_prg_ram(prg_ram, addr) } else { None }
+        } else {
+            self.port(vram, addr)
+        }
+    }
+
+    pub fn cpu_write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.ntbank_cpu_write_ram self.now prg_ram.old addr «data» }
+    {
+        if addr >= 0x6000 && addr < 0x8000 && self.ram_writable(addr) {
+            write_prg_ram(prg_ram, addr, data);
+        }
+    }
+}

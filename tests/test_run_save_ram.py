@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
+from cart_helpers import nes2
 from harness import RATNES, ines, ratnes
 
 
@@ -245,6 +246,31 @@ class SaveRamTests(unittest.TestCase):
             sav2 = f.read()
         self.assertEqual(sav2[0], 0x02)
         self.assertEqual(sav2[8192], 0x02)
+
+    def test_namco_163_saves_the_ram_inside_the_chip(self):
+        # Counts runs in the chip's byte $05, through its address and data ports.
+        # https://www.nesdev.org/wiki/INES_Mapper_019
+        code = bytes([
+            0xA9, 0x05, 0x8D, 0x00, 0xF8,  # LDA #$05; STA $F800
+            0xAD, 0x00, 0x48, 0x85, 0x00,  # LDA $4800; STA $00
+            0x18, 0x69, 0x01, 0x8D, 0x00, 0x48,  # CLC; ADC #1; STA $4800
+            0x4C, 0x10, 0xE0,  # JMP $E010
+        ])
+        prg = bytearray(b"\xEA" * 32768)
+        prg[0x6000:0x6000 + len(code)] = code
+        prg[0x7FFC:0x7FFE] = b"\x00\xE0"
+        for prg_nvram_shift, before in ((0, 0), (7, 8192)):
+            rom_path = self._save("n163.nes", nes2(
+                bytes(prg), chr_data=bytes(8192), mapper=19, battery=True, prg_nvram_shift=prg_nvram_shift))
+            sav_path = os.path.join(self.dir.name, "n163-%d.sav" % before)
+            for run in range(3):
+                done = ratnes("run", rom_path, "--frames", 2, "--save-ram", sav_path, "--peek", "0000")
+                self.assertEqual(done.returncode, 0, done.stderr.decode(errors="replace"))
+                self.assertEqual(parse_peek(done.stdout)[0], run)
+                with open(sav_path, "rb") as f:
+                    saved = f.read()
+                self.assertEqual(len(saved), before + 128)
+                self.assertEqual(saved[before + 5], run + 1)
 
     def test_save_ram_refusals(self):
         no_batt = self._save("nobatt.nes", build_mmc1_battery_rom(battery=False))

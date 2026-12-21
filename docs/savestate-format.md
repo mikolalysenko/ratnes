@@ -172,6 +172,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `6` to `19`: the other boards written before version `8`; `crates/cart/specs/StateCodec.antt` gives each layout
    - `20`: the single-latch boards — kind tag (`u8`, `latch_kind_tag`), `reg` (`u8`), `aux` (`u8`)
    - `21`: the register-file boards — kind tag (`u8`, `paged_kind_tag`), `sel` (`u8`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_latch` (`u16`), `irq_pending` (`bool`), `a12_last` (`bool`)
+   - `22`: the boards that map nametables page by page — kind tag (`u8`, `ntbank_kind_tag`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_scaler` (`u16`), `irq_latch` (`u8`), `irq_pending` (`bool`)
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes
