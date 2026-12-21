@@ -25,6 +25,28 @@ if SCRIPT_DIR not in sys.path:
 
 import bk2  # noqa: E402
 
+START = 0x08
+
+
+def _has_start(pad0: int, pad1: int) -> bool:
+    return bool((pad0 | pad1) & START)
+
+
+def _batch_len(pads: Sequence[Tuple[int, int]]) -> int:
+    """How many of the records `pads` to send in one `step_subframe` while no
+    Start has been seen to drive the console: those before the first record
+    that holds Start, or that record alone if it comes first.
+
+    A strobe that ends as a vertical blank starts ends two records, the second
+    after zero cycles (docs/pipe-protocol.md). A longer batch does not show
+    which record that was; a record sent alone reports `stepped_cycles` 0
+    exactly when it was. So a record with Start is never sent with others.
+    """
+    for j, (p0, p1) in enumerate(pads):
+        if _has_start(p0, p1):
+            return max(j, 1)
+    return len(pads)
+
 
 def _make_rnm_power_on(
     region: str,
@@ -295,8 +317,13 @@ def replay(
             dot = 0
             pc = 0
 
+            # The first record holding Start that was consumed, and the first
+            # that drove at least one cycle; each with the vblanks observed
+            # before the frame it belongs to.
             first_start_vblank: Optional[int] = None
             first_start_record: Optional[int] = None
+            first_effective_start_vblank: Optional[int] = None
+            first_effective_start_record: Optional[int] = None
             first_pc_below_rom: Optional[dict] = None
             first_pc_in_ram: Optional[dict] = None
             first_end_cond: Optional[dict] = None
@@ -312,11 +339,32 @@ def replay(
             desync_detected: Optional[dict] = None
             last_multi_rec_frame: Optional[dict] = None
 
-            def note_start(rec_idx: int, pad0: int, pad1: int, cur_vbl: int) -> None:
+            def note_start(rec_idx: int, pad0: int, pad1: int, cur_vbl: int, drove: bool) -> None:
                 nonlocal first_start_vblank, first_start_record
-                if first_start_record is None and ((pad0 | pad1) & 0x08):
+                nonlocal first_effective_start_vblank, first_effective_start_record
+                if not _has_start(pad0, pad1):
+                    return
+                if first_start_record is None:
                     first_start_record = rec_idx
                     first_start_vblank = cur_vbl
+                if drove and first_effective_start_record is None:
+                    first_effective_start_record = rec_idx
+                    first_effective_start_vblank = cur_vbl
+
+            def note_subframe_starts(first_rec: int, pads: Sequence[Tuple[int, int]], stepped: int) -> None:
+                """Bills Start on the records one `step_subframe` consumed, while
+                no Start has driven the console."""
+                for j, (p0, p1) in enumerate(pads):
+                    if not _has_start(p0, p1):
+                        continue
+                    # _batch_len sent this record alone. With no cycle stepped
+                    # it is the one the last vblank ended after zero cycles,
+                    # and belongs to the frame that vblank ended.
+                    if stepped == 0:
+                        note_start(first_rec + j, p0, p1, vblanks_done - 1, False)
+                    else:
+                        note_start(first_rec + j, p0, p1, vblanks_done, True)
+                    return
 
             def sample_at_vblank(cur_frames: int, cur_cycles: int, cur_pc: int) -> None:
                 nonlocal prev_watch, first_pc_below_rom, first_pc_in_ram, first_end_cond
@@ -380,14 +428,11 @@ def replay(
 
                 if not has_events:
                     end = min(total_records, cursor + batch_size)
+                    if first_effective_start_record is None:
+                        end = cursor + _batch_len(
+                            [(payload[k * 2], payload[k * 2 + 1]) for k in range(cursor, end)]
+                        )
                     chunk = payload[cursor * 2 : end * 2]
-                    if first_start_record is None:
-                        for j in range(end - cursor):
-                            p0 = chunk[j * 2]
-                            p1 = chunk[j * 2 + 1]
-                            if (p0 | p1) & 0x08:
-                                # Only record once we know if it was consumed in this vblank.
-                                break
                     hex_chunk = chunk.hex()
                     reply = drv.cmd(f"step_subframe {hex_chunk}")
                     if not reply.startswith("ok subframe "):
@@ -402,14 +447,10 @@ def replay(
                     dot = int(parts[8])
                     pc = int(parts[9], 16)
 
-                    # Check Start button in the consumed slice.
-                    if first_start_record is None:
-                        for j in range(consumed):
-                            p0 = chunk[j * 2]
-                            p1 = chunk[j * 2 + 1]
-                            if (p0 | p1) & 0x08:
-                                note_start(cursor + j, p0, p1, vblanks_done)
-                                break
+                    if first_effective_start_record is None:
+                        note_subframe_starts(
+                            cursor, [(chunk[j * 2], chunk[j * 2 + 1]) for j in range(consumed)], stepped
+                        )
 
                     cursor += consumed
                     cur_frame_records += consumed
@@ -504,7 +545,7 @@ def replay(
                     # Event-aware path: group contiguous non-power/non-reset records.
                     rc, pr_flags, p0, p1 = struct.unpack_from("<IBBBx", payload, cursor * 8)
                     if pr_flags != 0:
-                        note_start(cursor, p0, p1, vblanks_done)
+                        drove = 0
                         if pr_flags & 2:  # Reset
                             # Convert PPU dot reset_cycle to CPU cycles (NTSC 3 dots/cycle).
                             r_ppu = drv.cmd("ppu").split(" ")
@@ -528,17 +569,31 @@ def replay(
                             scanline = int(parts[5])
                             dot = int(parts[6])
                             total_stepped_cycles += reset_hold_cycles
+                            drove = pre_cyc + reset_hold_cycles
+                        else:
+                            # A power record steps nothing here. Like the
+                            # step_cycles of a reset record, this drops a
+                            # record owed by the last vblank
+                            # (docs/pipe-protocol.md).
+                            r_drop = drv.cmd(f"step_cycles 0 {p0:02x} {p1:02x}")
+                            if not r_drop.startswith("ok cycles "):
+                                raise RuntimeError(f"step_cycles failed at rec {cursor}: {r_drop!r}")
+                        note_start(cursor, p0, p1, vblanks_done, drove > 0)
                         cursor += 1
                     else:
-                        hex_parts: List[str] = []
+                        pads: List[Tuple[int, int]] = []
                         j = cursor
-                        while j < total_records and len(hex_parts) < batch_size:
+                        while j < total_records and len(pads) < batch_size:
                             _, pr_f, b0, b1 = struct.unpack_from("<IBBBx", payload, j * 8)
                             if pr_f != 0:
                                 break
-                            hex_parts.append(f"{b0:02x}{b1:02x}")
+                            pads.append((b0, b1))
                             j += 1
-                        reply = drv.cmd("step_subframe " + "".join(hex_parts))
+                        if first_effective_start_record is None:
+                            pads = pads[: _batch_len(pads)]
+                        reply = drv.cmd(
+                            "step_subframe " + "".join(f"{b0:02x}{b1:02x}" for b0, b1 in pads)
+                        )
                         if not reply.startswith("ok subframe "):
                             raise RuntimeError(f"step_subframe failed at rec {cursor}: {reply!r}")
                         parts = reply.split(" ")
@@ -550,12 +605,8 @@ def replay(
                         scanline = int(parts[7])
                         dot = int(parts[8])
                         pc = int(parts[9], 16)
-                        if first_start_record is None:
-                            for k in range(consumed):
-                                _, _, b0, b1 = struct.unpack_from("<IBBBx", payload, (cursor + k) * 8)
-                                if (b0 | b1) & 0x08:
-                                    note_start(cursor + k, b0, b1, vblanks_done)
-                                    break
+                        if first_effective_start_record is None:
+                            note_subframe_starts(cursor, pads[:consumed], stepped)
                         cursor += consumed
                         cur_frame_records += consumed
                         total_stepped_cycles += stepped
@@ -622,6 +673,8 @@ def replay(
         "ppu_end_reply": r_ppu_end,
         "first_start_vblank": first_start_vblank,
         "first_start_record": first_start_record,
+        "first_effective_start_vblank": first_effective_start_vblank,
+        "first_effective_start_record": first_effective_start_record,
         "first_pc_below_rom": first_pc_below_rom,
         "first_pc_in_ram": first_pc_in_ram,
         "first_end_cond": first_end_cond,
