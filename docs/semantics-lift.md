@@ -1414,3 +1414,47 @@ and conditional `DmcSilentBound` tied to `cert_bytes_*`), delegating versions 1
 and 2 to `verify_certificate_v2_claim`. Both `crates/lift/src/witness.rt` and
 `tools/liftcheck/src/main.rt` (plain checking and `bracket`) dispatch through
 `verify_certificate_v3_claim`.
+
+#### Reusing a subroutine proof with `--contracts 1`
+
+An ordinary v3 certificate and the v3 suffix of `--segment` may opt in.
+The prefix of a segment still uses the usual passage checker. The v3 byte
+layout does not change. Without this flag the same targets have the ordinary
+meaning, even if they happen to match the following pattern.
+
+Write the caller as a started `KIND_UNTIL_PC` row, with no input tree and
+five default target indices `[all_states_member, P, Q, W, continuation]`.
+The initial index selects the convention. The next three indices name
+`KIND_ZERO` rows. Their dense states give the entry assertion P, return
+assertion Q and RAM write set W. Any nonzero RAM mask in W grants the
+**whole byte**. Include stack writes and the physical RAM offsets of
+mirrors. Overestimating W loses information on return.
+
+1. Prove the call from P, with known JSR address and stack pointer. The
+   instruction checker follows all abstract successors, including nested
+   calls. The outer return must reach the sequential PC with the original
+   stack pointer. Each interior node must exclude the goal, satisfy the
+   ordinary instruction and DMC checks, exclude interrupts and preserve
+   every RAM byte outside W. A possible tick must lead back into the same
+   abstract state, including the VBlank and pending NMI fields.
+   The checker requires the outer return address to stay intact.
+   Unsupported steps, incomplete coverage and exhaustion of `max_nodes`
+   reject the hint.
+2. At **each** caller, check inclusion in P. Start with Q and replace
+   bytes outside W by their caller values. Q alone supplies register,
+   timing, DMA, controller and interrupt information. Check the resulting
+   state against the continuation. Both rows must be started. They must
+   have the same potential record, all its inputs outside W, and a
+   nondecreasing base price. This rule spends no local tick credit.
+3. A checked triple is reusable within this verification of the same
+   program and goals. The checker caches up to 64 triples. It checks the
+   caller obligations even on a cache hit. A failed hint rejects the
+   certificate.
+
+[Routine.walk](../crates/lift/proofs/Routine.antt) follows the actual
+lifted run. It covers both a run ending inside the routine and a return
+with a strictly shorter remaining trace. [PotV3Thm](../crates/lift/proofs/PotV3Thm.antt)
+uses this same alternative for inline execution and for a contract.
+The proof does not assume that a routine terminates. A suffix with a
+zero power-on bound still needs a paid guard match through `--segment`
+to imply an additive lower bound.

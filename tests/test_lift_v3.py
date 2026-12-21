@@ -31,6 +31,7 @@ import unittest
 from tests.test_liftcheck import (
     KIND_UNTIL_NMI,
     KIND_UNTIL_PC,
+    KIND_ZERO,
     LIFTCHECK,
     TB_ANY,
     TB_FALSE,
@@ -607,6 +608,44 @@ class LiftV3Tests(unittest.TestCase):
         missing = routine_case(writes=[0x1FB, 0x1FC])
         self.assertAccepted(run_v3(*missing), 2)
         self.assertRejected(run_v3(*missing, args=opt))
+
+    def test_routine_tick_closure(self):
+        # The reset loop has NMI disabled but can tick anywhere, including
+        # just before RTS. No amount of waiting can set the goal byte.
+        rom = make_rom(bytes.fromhex("20 06 80 4c 00 80 ea 60"), bytes.fromhex("40"))
+
+        def check(**more):
+            height = 1000000
+            src = power_on_member(height, [3], [5, 2, 3, 4, 1])
+            src.update(kind=KIND_UNTIL_PC, vblank=TB_ANY, stop_pc=0x8003)
+            back = dict(src, pc=0x8003, stop_pc=0x8000, default_targets=[0])
+            pre = dict(src, h=0, kind=KIND_ZERO, default_targets=[], stop_pc=0, aux0=0)
+            post = dict(pre, pc=0x8003, ram=[])
+            pre.update(more)
+            w = dict(all_states_member(), ram=[(0x1FC, 0, 255), (0x1FD, 0, 255)])
+            rows = [src, back, pre, post, w, all_states_member()]
+            cert = pack_cert_v3(height, [(3, 1, 255)], rows, [pot_v3()] * len(rows),
+                                require_dmc_silent=True)
+            return run_v3(rom, cert, args=("--contracts", "1"))
+
+        self.assertAccepted(check(), 1000000)
+        self.assertRejected(check(nmi_enabled=TB_ANY))
+        self.assertRejected(check(vblank=TB_FALSE))
+        self.assertRejected(check(min_until_tick=1))
+
+    def test_routine_sparse_clear(self):
+        # 63 stores with a known Y, at stride four. Neither the stack nor
+        # bytes between the stores are part of the cleared region.
+        body = "a0 04 a9 f8 99 00 02 c8 c8 c8 c8 d0 f7 60"
+        writes = [0x1FB, 0x1FC, *range(0x204, 0x300, 4)]
+        args = ("--contracts", "1")
+        post = dict(a=(248, 255), y=(0, 255), ram=[(0x204, 248, 255), (0x2FC, 248, 255)])
+        for footprint in (writes, [0x1FB, 0x1FC, *range(0x200, 0x300)]):
+            pair = routine_case(body, footprint, post=post, cap=382)
+            self.assertAccepted(run_v3(*pair, args=args), 2)
+        for change in (dict(writes=writes[:-1]), dict(writes=writes, cap=381),
+                       dict(writes=writes, post=dict(ram=[(0x205, 248, 255)]))):
+            self.assertRejected(run_v3(*routine_case(body, **change), args=args))
 
     def test_routine_rejects_incomplete_proofs(self):
         bad = {
