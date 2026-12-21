@@ -8,7 +8,7 @@
 
 use crate::abs::{AbsByte, AbsState, ExecNode, TB_FALSE, TB_TRUE, tb_contains};
 use crate::abs_step::{
-    InputLeaf, StepOut, abs_step_instr, abs_step_irq, abs_step_nmi, abs_step_tick,
+    InputLeaf, StepOut, abs_step_irq, abs_step_nmi, abs_step_tick,
     tick_self_subsumed,
 };
 use crate::cert::{
@@ -29,6 +29,7 @@ use crate::pot::{
     word_max_u16, wt_seed_freeze, wt_seed_slot, wt_step_instr, wt_step_interrupt, wt_subsumes,
 };
 use crate::routine;
+use crate::carry::abs_step_instr;
 use crate::state::{power_on, prg_read};
 
 ghost { from native.List use get_elem?, get_or };
@@ -1141,6 +1142,7 @@ fn step_all_v3(
     leaves: &[InputLeaf],
     raw_outs: &mut Vec<StepOut>,
     out: &mut Vec<StepOutV3>,
+    hints: &[u8],
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires track_ok { specs.PotValidV3 p_src × specs.NodeV3TrackOk p_src cur.now }
@@ -1148,7 +1150,7 @@ fn step_all_v3(
 {
     raw_outs.clear();
     out.clear();
-    if !abs_step_instr(prg, &cur.exec, leaves, raw_outs) {
+    if !abs_step_instr(prg, &cur.exec, leaves, raw_outs, hints) {
         return false;
     }
     let mut k: usize = 0;
@@ -1244,6 +1246,26 @@ fn small_add_v3(prg: &[u8], cur: &ExecNodeV3) -> bool
         || (cur.wt1.active && cur.wt1.w_state == WS_SYNC && cur.wt1.w_lo == addr)
 }
 
+// Precision requests affect only which partition is checked. Each
+// admitted value goes through the ordinary instruction and clock rules.
+fn partition_v3(prg: &[u8], cur: &ExecNodeV3, hints: &[u8]) -> bool
+    requires non_empty { 0 < length prg.now }
+{
+    let r = cur.exec.st.regs;
+    let i = 65536 + (r.pc as usize);
+    if i < hints.len() && r.pc_known && hints[i] != 0 && !r.a.is_exact() {
+        return true;
+    }
+    small_add_v3(prg, cur)
+}
+
+fn option_byte(k: u16) -> u8
+    requires range { k < 256 }
+    ensures same { result ≡ k }
+{
+    k as u8
+}
+
 // Use the same input leaves and step every interrupt alternative for
 // each refinement. An unsupported alternative rejects the entire step.
 fn step_options_v3(
@@ -1253,22 +1275,24 @@ fn step_options_v3(
     leaves: &[InputLeaf],
     raw_outs: &mut Vec<StepOut>,
     out: &mut Vec<StepOutV3>,
+    hints: &[u8],
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires track_ok { specs.PotValidV3 p_src × specs.NodeV3TrackOk p_src cur.now }
     ensures sem { specs.StepAllV3Sound prg.now p_src cur.now leaves.now result out.new }
 {
-    if !small_add_v3(prg, cur) {
-        return step_all_v3(prg, p_src, cur, leaves, raw_outs, out);
+    if !partition_v3(prg, cur, hints) {
+        return step_all_v3(prg, p_src, cur, leaves, raw_outs, out, hints);
     }
     out.clear();
     let mut part: Vec<StepOutV3> = Vec::new();
-    let mut k = 0u8;
-    while k < 4 {
-        if cur.exec.st.regs.a.contains(k) {
+    let mut k = 0u16;
+    while k < 256 {
+        let v = option_byte(k);
+        if cur.exec.st.regs.a.contains(v) {
             let mut branch = *cur;
-            branch.exec.st.regs.a = AbsByte::exact(k);
-            if !step_all_v3(prg, p_src, &branch, leaves, raw_outs, &mut part) {
+            branch.exec.st.regs.a = AbsByte::exact(v);
+            if !step_all_v3(prg, p_src, &branch, leaves, raw_outs, &mut part, hints) {
                 out.clear();
                 return false;
             }
@@ -1474,6 +1498,47 @@ fn reduced(a: &AbsState, p: PotRecV3) -> AbsState
     r
 }
 
+// A write-only diagnostic for a failed check. No acceptance condition
+// or proof depends on its contents. Tables and worklist nodes start at 0.
+#[derive(Copy, Clone)]
+pub enum Stage {
+    None, Member, Prefix, Split, Exit, Root, Marker,
+    Descriptor, Entry, Interrupt, Dmc, Goal, Return, Writes, Tick, Instruction,
+    Capacity, Post, Stop, Base, Price, Watched, Pre, Destination,
+}
+
+#[derive(Copy, Clone)]
+pub struct Location {
+    pub table: usize,
+    pub row: usize,
+    pub node: usize,
+    pub pc: u16,
+    pub known: bool,
+    pub target: usize,
+    pub stage: Stage,
+}
+
+impl Location {
+    pub fn empty() -> Self {
+        Self { table: 0, row: 0, node: 0, pc: 0, known: false, target: 0, stage: Stage::None }
+    }
+
+    pub(crate) fn start(&mut self, i: usize, m: MemberRec, what: Stage) {
+        self.row = i;
+        self.pc = m.pc;
+        self.known = m.pc_known;
+        self.stage = what;
+        self.node = 0;
+        self.target = 0;
+    }
+
+    pub(crate) fn at(&mut self, head: usize, a: &AbsState) {
+        self.node = head;
+        self.pc = a.regs.pc;
+        self.known = a.regs.pc_known;
+    }
+}
+
 fn check_member_stepped_v3(
     prg: &[u8],
     cert: &Certificate,
@@ -1485,6 +1550,8 @@ fn check_member_stepped_v3(
     raw_outs: &mut Vec<StepOut>,
     outs_v3: &mut Vec<StepOutV3>,
     wl: &mut Vec<ExecNodeV3>,
+    log: &mut Location,
+    hints: &[u8],
 ) -> Result<(), CertError>
     requires non_empty { 0 < length prg.now }
     requires raw_ok { ram_off + ram_count * 4 ≤ length ram_bytes.now }
@@ -1530,6 +1597,7 @@ fn check_member_stepped_v3(
     let mut head: usize = 0;
     while head < wl.len() {
         let cur = wl[head];
+        log.at(head, &cur.exec.st);
         if !node_v3_covers_pot(m.h, p_src, &cur) {
             if goal_may_hold(&cert.goals, &cur.exec.st) {
                 return Err(CertError::GoalViolation);
@@ -1537,7 +1605,7 @@ fn check_member_stepped_v3(
             if cert.require_dmc_silent && cur.exec.st.dmc_active != TB_FALSE {
                 return Err(CertError::DmcActive);
             }
-            if !step_options_v3(prg, p_src, &cur, &leaves, raw_outs, outs_v3) {
+            if !step_options_v3(prg, p_src, &cur, &leaves, raw_outs, outs_v3, hints) {
                 return Err(CertError::UnsupportedStep);
             }
             check_step_outs_v3(
@@ -1553,6 +1621,8 @@ fn checked_row(
     prg: &[u8], c: &Certificate, ps: &[PotRecV3], raw: &[u8], off: usize, count: usize, i: usize,
     contracts: bool, cache: &mut Vec<routine::Ticket>, raw_outs: &mut Vec<StepOut>,
     outs: &mut Vec<StepOutV3>, wl: &mut Vec<ExecNodeV3>,
+    log: &mut Location,
+    hints: &[u8],
 ) -> Result<(), CertError>
     requires non_empty { 0 < length prg.now }
     requires raw_ok { off + count * 4 ≤ length raw.now }
@@ -1567,19 +1637,22 @@ fn checked_row(
         × specs.routine.Booked prg.now c.now.goals cache.new
     }
 {
-    let kind = c.members[i].kind;
+    let m = c.members[i];
+    let kind = m.kind;
+    log.start(i, m, Stage::Member);
     if kind == KIND_ZERO { return Ok(()); }
     if kind == KIND_SPLIT {
+        log.stage = Stage::Split;
         check_member_split_v3(c, ps, raw, off, count, i)?;
         return Ok(());
     }
     if contracts && routine::selected(c, i) {
-        if !routine::check(prg, c, ps, raw, off, count, i, cache) {
+        if !routine::check(prg, c, ps, raw, off, count, i, cache, log) {
             return Err(CertError::UnsupportedStep);
         }
         return Ok(());
     }
-    check_member_stepped_v3(prg, c, ps, raw, off, count, i, raw_outs, outs, wl)?;
+    check_member_stepped_v3(prg, c, ps, raw, off, count, i, raw_outs, outs, wl, log, hints)?;
     Ok(())
 }
 
@@ -1594,6 +1667,8 @@ pub(crate) fn check_prefix_v3(
     ram_count: usize,
     contracts: bool,
     end: usize,
+    log: &mut Location,
+    hints: &[u8],
 ) -> Result<(), CertError>
     requires raw_ok { ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid_pots {
@@ -1605,6 +1680,7 @@ pub(crate) fn check_prefix_v3(
             (specs.with_ram cert.now ram_bytes.now ram_off ram_count true) pots.now end
     }
 {
+    log.stage = Stage::None;
     if prg.is_empty() {
         return Err(CertError::EmptyPrg);
     }
@@ -1624,10 +1700,11 @@ pub(crate) fn check_prefix_v3(
     while i < end {
         checked_row(
             prg, cert, pots, ram_bytes, ram_off, ram_count, i, contracts,
-            &mut cache, &mut raw_outs, &mut outs_v3, &mut wl,
+            &mut cache, &mut raw_outs, &mut outs_v3, &mut wl, log, hints,
         )?;
         i += 1;
     }
+    log.stage = Stage::None;
     Ok(())
 }
 
@@ -1639,6 +1716,8 @@ pub(crate) fn check_certificate_v3_core(
     ram_off: usize,
     ram_count: usize,
     contracts: bool,
+    log: &mut Location,
+    hints: &[u8],
 ) -> Result<u32, CertError>
     requires raw_ok { ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid_pots {
@@ -1654,7 +1733,7 @@ pub(crate) fn check_certificate_v3_core(
           × specs.CertAcceptedV3 prg.now (specs.with_ram cert.now ram_bytes.now ram_off ram_count true) pots.now t
     }
 {
-    check_prefix_v3(prg, cert, pots, ram_bytes, ram_off, ram_count, contracts, cert.members.len())?;
+    check_prefix_v3(prg, cert, pots, ram_bytes, ram_off, ram_count, contracts, cert.members.len(), log, hints)?;
     Ok(cert.bound_t)
 }
 
@@ -1701,6 +1780,31 @@ pub fn verify_v3_with_contracts(prg: &[u8], bytes: &[u8], contracts: bool) -> Re
              → specs.DmcSilentBound prg.now cl.bound_t cl.wait_for_start)
     }
 {
+    let mut log = Location::empty();
+    let hints: Vec<u8> = Vec::new();
+    verify_located(prg, bytes, contracts, &mut log, &hints)
+}
+
+/// Apply optional carry splits to v3 instruction steps. A diagnostic
+/// identifies the failing row, if available. Neither input affects the claim.
+pub fn verify_located(prg: &[u8], bytes: &[u8], contracts: bool, log: &mut Location, hints: &[u8]) -> Result<VerifiedClaim, CertError>
+    ensures r3 {
+        (cl : types.cert-VerifiedClaim) → result ≡ Ok cl
+        → (cl.bound_t ≡ specs.cert_bytes_bound_t bytes.now)
+          × (cl.flags ≡ specs.cert_bytes_flags bytes.now)
+          × (cl.wait_for_start ≡ specs.cert_bytes_wait_for_start bytes.now)
+          × (cl.require_dmc_silent ≡ specs.cert_bytes_require_dmc_silent bytes.now)
+          × (cl.prg_len ≡ specs.cert_bytes_prg_len bytes.now)
+          × (cl.goals ≡ specs.cert_bytes_goals bytes.now)
+          × specs.GameBoundSafe specs.safe_instr prg.now
+              (specs.goal_holds_spec cl.goals)
+              cl.bound_t
+              cl.wait_for_start
+          × (cl.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now cl.bound_t cl.wait_for_start)
+    }
+{
+    *log = Location::empty();
     if bytes.len() >= 6 {
         let ver = read_u16(bytes, 4);
         if ver == CERT_VERSION || ver == CERT_VERSION_V2 {
@@ -1708,7 +1812,7 @@ pub fn verify_v3_with_contracts(prg: &[u8], bytes: &[u8], contracts: bool) -> Re
         }
     }
     let (cert, pots, flags, r_off, rc) = parse_cert_v3_tables(bytes)?;
-    let t = check_certificate_v3_core(prg, &cert, &pots, bytes, r_off, rc, contracts)?;
+    let t = check_certificate_v3_core(prg, &cert, &pots, bytes, r_off, rc, contracts, log, hints)?;
     Ok(VerifiedClaim {
         bound_t: t,
         flags,

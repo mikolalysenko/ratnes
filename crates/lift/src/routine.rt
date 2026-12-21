@@ -1,10 +1,11 @@
-//! Checked JSR-to-RTS summaries. A private worklist describes a routine
+//! Checked call and PC-to-PC summaries. A private worklist describes a block
 //! on its common input. Each application carries the caller's other RAM.
 #![dialect(Rust)]
 
 use crate::abs::{AbsState, CostBound, ExecNode, TB_FALSE, TB_TRUE};
 use crate::abs_step::{self, InputLeaf, StepOut};
 use crate::cert::{self, Certificate, GoalRec};
+use crate::cert_v3::{Location, Stage};
 use crate::pot::{PotRecV3, SlotSpecV3};
 use crate::{decode, pot};
 use crate::state::prg_read;
@@ -140,7 +141,8 @@ fn covered(ns: &[AbsState], n: &AbsState, seen: &Seen) -> bool
 // Retain the node count and map each concrete successor to Q or to
 // an entry in the extended worklist. Never assume a call terminates.
 fn route_one(
-    q: &AbsState, n: &AbsState, returning: bool, cap: usize, ns: &mut Vec<AbsState>, seen: &mut Seen,
+    q: &AbsState, n: &AbsState, returning: bool, block: bool, cap: usize,
+    ns: &mut Vec<AbsState>, seen: &mut Seen, log: &mut Location,
 ) -> bool
     requires room { length ns.old ≤ cap }
     ensures sem {
@@ -148,19 +150,28 @@ fn route_one(
         × specs.routine.Live q.now ns.new n.now
     }
 {
-    if n.dmc_active != TB_FALSE { return false; }
-    if returning {
+    if n.dmc_active != TB_FALSE { log.stage = Stage::Dmc; return false; }
+    if at_end(q, n, returning, block) {
+        log.stage = Stage::Post;
         return q.subsumes(n);
     }
     if covered(ns, n, seen) { return true; }
-    if ns.len() >= cap { return false; }
+    if ns.len() >= cap { log.stage = Stage::Capacity; return false; }
     note(seen, n);
     ns.push(*n);
     true
 }
 
+// A block ends on each path's first instruction successor at Q.pc.
+// A call ends only at the designated outer RTS. In either case the
+// full successor has to fit Q before it leaves the worklist.
+fn at_end(q: &AbsState, n: &AbsState, returning: bool, block: bool) -> bool {
+    if block { n.regs.pc_known && n.regs.pc == q.regs.pc } else { returning }
+}
+
 fn route(
-    q: &AbsState, outs: &[StepOut], returning: bool, cap: usize, ns: &mut Vec<AbsState>, seen: &mut Seen,
+    q: &AbsState, outs: &[StepOut], returning: bool, block: bool, cap: usize,
+    ns: &mut Vec<AbsState>, seen: &mut Seen, log: &mut Location,
 ) -> bool
     requires room { length ns.old ≤ cap }
     ensures sem {
@@ -170,7 +181,7 @@ fn route(
 {
     let mut i: usize = 0;
     while i < outs.len() {
-        if !route_one(q, &outs[i].node.st, returning, cap, ns, seen) { return false; }
+        if !route_one(q, &outs[i].node.st, returning, block, cap, ns, seen, log) { return false; }
         i += 1;
     }
     true
@@ -178,9 +189,10 @@ fn route(
 
 // Admission policy is stricter than the framing theorem. Require the
 // outer return address to remain intact and distinguish a nested RTS.
-fn returns(prg: &[u8], p: &AbsState, n: &AbsState, entry: bool) -> Option<bool>
+fn returns(prg: &[u8], p: &AbsState, n: &AbsState, entry: bool, block: bool) -> Option<bool>
     requires non_empty { 0 < length prg.now }
 {
+    if block { return Some(false); }
     let pc = p.regs.pc;
     let s = p.regs.s.val as u16;
     if pc < 0x8000 || pc > 0xFFFC || s < 2 || !n.regs.s.is_exact() {
@@ -206,7 +218,8 @@ fn returns(prg: &[u8], p: &AbsState, n: &AbsState, entry: bool) -> Option<bool>
 
 fn line(
     prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState, n: &AbsState,
-    head: usize, cap: usize, ns: &mut Vec<AbsState>, seen: &mut Seen,
+    head: usize, block: bool, cap: usize, ns: &mut Vec<AbsState>, seen: &mut Seen,
+    log: &mut Location,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
@@ -217,39 +230,53 @@ fn line(
         × specs.routine.Line prg.now gs.now w.now q.now ns.new n.now
     }
 {
+    log.at(head, n);
     if n.nmi_pending != TB_FALSE || n.regs.p.bit_known(2) != TB_TRUE {
+        log.stage = Stage::Interrupt;
         return false;
     }
-    if n.dmc_active != TB_FALSE || cert::goal_may_hold(gs, n) { return false; }
-    let Some(returning) = returns(prg, p, n, head == 0) else { return false };
-    if !footprint(prg, n, w) { return false; }
+    if n.dmc_active != TB_FALSE { log.stage = Stage::Dmc; return false; }
+    if cert::goal_may_hold(gs, n) { log.stage = Stage::Goal; return false; }
+    let Some(returning) = returns(prg, p, n, head == 0, block) else { log.stage = Stage::Return; return false };
+    if !footprint(prg, n, w) { log.stage = Stage::Writes; return false; }
     let cur = ExecNode {
         st: *n, cost: CostBound::seed(TB_TRUE), has_nmi: false, latched: false, leaf_idx: 0,
     };
     // A tick may occur with NMI disabled. Only admit that edge when
     // the complete successor is represented by the same worklist row.
     if n.min_until_tick == 0 {
-        if !abs_step::tick_self_subsumed(&cur) { return false; }
+        if !abs_step::tick_self_subsumed(&cur) { log.stage = Stage::Tick; return false; }
     }
     let leaves: Vec<InputLeaf> = Vec::new();
     let mut outs: Vec<StepOut> = Vec::new();
-    if !abs_step::abs_step_instr(prg, &cur, &leaves, &mut outs) { return false; }
-    route(q, &outs, returning, cap, ns, seen)
+    if !abs_step::abs_step_instr(prg, &cur, &leaves, &mut outs) {
+        log.stage = Stage::Instruction;
+        return false;
+    }
+    route(q, &outs, returning, block, cap, ns, seen, log)
 }
 
-fn body(prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState, cap: usize) -> bool
+fn endpoints(p: &AbsState, q: &AbsState, block: bool) -> bool {
+    if !p.regs.pc_known || !q.regs.pc_known || !p.regs.s.is_exact() || !q.regs.s.is_exact() {
+        return false;
+    }
+    if block {
+        return p.regs.pc >= 0x8000 && q.regs.pc >= 0x8000 && p.regs.pc != q.regs.pc;
+    }
+    p.regs.pc <= 0xFFFC && q.regs.pc == p.regs.pc + 3 && q.regs.s.val == p.regs.s.val
+}
+
+fn body(
+    prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState,
+    block: bool, cap: usize, log: &mut Location,
+) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
     ensures sem { result ≡ true → specs.routine.Checked prg.now gs.now p.now w.now q.now }
 {
-    if cap == 0 || !p.regs.pc_known || p.regs.pc > 0xFFFC || !p.regs.s.is_exact() {
-        return false;
-    }
-    if !q.regs.pc_known || q.regs.pc != p.regs.pc + 3 || !q.regs.s.is_exact()
-        || q.regs.s.val != p.regs.s.val
-    {
-        return false;
-    }
+    log.at(0, p);
+    log.stage = Stage::Entry;
+    if cap == 0 || !endpoints(p, q, block) { return false; }
     let mut ns: Vec<AbsState> = Vec::new();
     let mut seen = Seen { heads: [0; 4096], prev: Vec::new() };
     note(&mut seen, p);
@@ -257,7 +284,7 @@ fn body(prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState, ca
     let mut head: usize = 0;
     while head < ns.len() {
         let n = ns[head];
-        if !line(prg, gs, p, w, q, &n, head, cap, &mut ns, &mut seen) { return false; }
+        if !line(prg, gs, p, w, q, &n, head, block, cap, &mut ns, &mut seen, log) { return false; }
         head += 1;
     }
     true
@@ -331,6 +358,7 @@ fn free_price(w: &AbsState, v: PotRecV3) -> bool
 fn apply(
     c: &Certificate, ps: &[PotRecV3], raw: &[u8], off: usize, count: usize,
     i: usize, j: usize, p: &AbsState, w: &AbsState, q: &AbsState,
+    log: &mut Location,
 ) -> bool
     requires raw_ok { off + count * 4 ≤ length raw.now }
     requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
@@ -339,19 +367,23 @@ fn apply(
         specs.routine.Instantiation (specs.with_ram c.now raw.now off count true) ps.now i p.now w.now q.now
     }
 {
+    log.stage = Stage::Descriptor;
     if i >= c.members.len() || i >= ps.len() || j >= c.members.len() || j >= ps.len() {
         return false;
     }
     let m = c.members[i];
     let dest = c.members[j];
     let v = ps[i];
+    log.stage = Stage::Base;
     if m.started != TB_TRUE || dest.started != TB_TRUE || m.h > dest.h {
         return false;
     }
-    if !equal_pot(v, ps[j]) || !free_price(w, v) { return false; }
+    if !equal_pot(v, ps[j]) { log.stage = Stage::Price; return false; }
+    if !free_price(w, v) { log.stage = Stage::Watched; return false; }
     let a = cert::member_to_abs_state_raw(c, raw, off, count, true, i);
-    if !p.subsumes(&a) { return false; }
+    if !p.subsumes(&a) { log.stage = Stage::Pre; return false; }
     let r = restore(&a, w, q);
+    log.stage = Stage::Destination;
     cert::member_subsumes_state_raw(c, raw, off, count, true, j, &r)
 }
 
@@ -362,16 +394,17 @@ pub(crate) struct Ticket {
     pub pre: usize,
     pub post: usize,
     pub writes: usize,
+    pub block: bool,
     pub p: AbsState,
     pub w: AbsState,
     pub q: AbsState,
 }
 
-fn find(cache: &[Ticket], pre: usize, post: usize, writes: usize) -> usize {
+fn find(cache: &[Ticket], pre: usize, post: usize, writes: usize, block: bool) -> usize {
     let mut i: usize = 0;
     while i < cache.len() {
         let u = &cache[i];
-        if u.pre == pre && u.post == post && u.writes == writes { return i; }
+        if u.pre == pre && u.post == post && u.writes == writes && u.block == block { return i; }
         i += 1;
     }
     cache.len()
@@ -380,14 +413,17 @@ fn find(cache: &[Ticket], pre: usize, post: usize, writes: usize) -> usize {
 pub(crate) fn selected(c: &Certificate, i: usize) -> bool {
     if i >= c.members.len() { return false; }
     let m = c.members[i];
-    if m.kind != cert::KIND_UNTIL_PC || m.default_target_len != 5 { return false; }
+    if m.kind != cert::KIND_UNTIL_PC { return false; }
     let pos = m.aux1 as usize;
-    pos < c.targets.len() && c.targets[pos] == c.all_states_member
+    if pos >= c.targets.len() || c.targets[pos] != c.all_states_member { return false; }
+    if m.default_target_len == 5 { return true; }
+    m.default_target_len == 6 && pos + 5 < c.targets.len() && c.targets[pos + 5] == c.all_states_member
 }
 
 fn obtain(
     prg: &[u8], c: &Certificate, raw: &[u8], off: usize, count: usize,
-    pre: usize, post: usize, writes: usize, cache: &mut Vec<Ticket>,
+    pre: usize, post: usize, writes: usize, block: bool, cache: &mut Vec<Ticket>,
+    log: &mut Location,
 ) -> Option<Ticket>
     requires non_empty { 0 < length prg.now }
     requires raw_ok { off + count * 4 ≤ length raw.now }
@@ -398,7 +434,7 @@ fn obtain(
         specs.routine.Booked prg.now c.now.goals cache.new × specs.routine.Ready prg.now c.now.goals u
     }
 {
-    let k = find(cache, pre, post, writes);
+    let k = find(cache, pre, post, writes, block);
     if k < cache.len() { return Some(cache[k]); }
     if pre >= c.members.len() || post >= c.members.len() || writes >= c.members.len() {
         return None;
@@ -411,8 +447,8 @@ fn obtain(
     let p = cert::member_to_abs_state_raw(c, raw, off, count, true, pre);
     let q = cert::member_to_abs_state_raw(c, raw, off, count, true, post);
     let w = cert::member_to_abs_state_raw(c, raw, off, count, true, writes);
-    if !body(prg, &c.goals, &p, &w, &q, c.max_nodes as usize) { return None; }
-    let ticket = Ticket { pre, post, writes, p, w, q };
+    if !body(prg, &c.goals, &p, &w, &q, block, c.max_nodes as usize, log) { return None; }
+    let ticket = Ticket { pre, post, writes, block, p, w, q };
     if cache.len() >= 64 { cache.clear(); }
     cache.push(ticket);
     Some(ticket)
@@ -421,6 +457,7 @@ fn obtain(
 pub(crate) fn check(
     prg: &[u8], c: &Certificate, ps: &[PotRecV3], raw: &[u8], off: usize,
     count: usize, i: usize, cache: &mut Vec<Ticket>,
+    log: &mut Location,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires raw_ok { off + count * 4 ≤ length raw.now }
@@ -434,15 +471,20 @@ pub(crate) fn check(
 {
     if i >= c.members.len() { return false; }
     let m = c.members[i];
+    log.start(i, m, Stage::Descriptor);
     let pos = m.aux1 as usize;
     if m.aux0 != cert::NO_INPUT_TREE || pos + 5 > c.targets.len() { return false; }
     let pre = c.targets[pos + 1] as usize;
     let post = c.targets[pos + 2] as usize;
     let writes = c.targets[pos + 3] as usize;
     let j = c.targets[pos + 4] as usize;
-    let Some(u) = obtain(prg, c, raw, off, count, pre, post, writes, cache) else {
+    log.target = j;
+    let block = m.default_target_len == 6;
+    let Some(u) = obtain(prg, c, raw, off, count, pre, post, writes, block, cache, log) else {
         return false;
     };
+    log.at(0, &u.p);
+    log.stage = Stage::Stop;
     if m.stop_pc != u.q.regs.pc { return false; }
-    apply(c, ps, raw, off, count, i, j, &u.p, &u.w, &u.q)
+    apply(c, ps, raw, off, count, i, j, &u.p, &u.w, &u.q, log)
 }

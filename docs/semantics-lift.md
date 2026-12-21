@@ -1063,19 +1063,35 @@ memory and thread creation can fail on a constrained host.
 
 ### Splitting an unknown carry
 
-An optional RLFT v1 hint keeps two possible values of the CPU carry
+An optional RLFT v1 or v3 hint keeps two possible values of the CPU carry
 separate through one instruction. For example, if the accumulator
 contains 255, adding zero can yield 255 or 0 depending on carry.
 Joining those results into a bit mask admits every byte. A split can
 prove that a following store never writes 1.
 
-`--carry-at auto` requests splits before ADC and SBC in PRG.
+`--carry-at adc-sbc` requests splits before ADC and SBC in PRG.
+The original `--carry-at auto` spelling requires a v1 input, including
+when that input is joined to v3 continuations.
 `--carry-at 8006,803a` selects individual PCs written in hexadecimal.
-The hint works with the raw and packed lower-only commands and one or
-two workers. Without it the normal transfer runs. A split uses fuel
+The hint works with v1 raw and packed tables with one or two workers.
+It also applies to ordinary steps in a raw v3 certificate and to each
+v3 table supplied by `--segment`, `--then` or `--otherwise`. A command
+with both a v1 prefix and v3 continuations uses the same sites for
+both. Contract bodies use their own routine checker. No hint is needed
+for a split already explicit in the table. A split uses fuel
 and may increase time or exhaust the worklist. An address can change
 where the checker keeps precision. It cannot eliminate a possible
 outcome.
+
+A separate `--acc-at 8000,8006` hint partitions the accumulator before
+ordinary steps in raw v3 tables and v3 continuations. It leaves the v1
+prefix unchanged. Use explicit hexadecimal PCs. At each selected site
+the checker keeps every value admitted by the incoming mask and executes
+the instruction, tick and interrupt alternatives for each value. This
+can preserve a relation between the result of a mask and the zero flag
+without a separate tree of split rows for every caller. Both accumulator
+and carry splits can apply to the same instruction. No success follows
+from a partial list of values or an unsupported case.
 
 For each selected instruction whose carry is unknown,
 [the dispatcher](../crates/lift/src/carry.rt) invokes the same
@@ -1550,6 +1566,43 @@ uses this same alternative for inline execution and for a contract.
 The proof does not assume that a routine terminates. A suffix with a
 zero power-on bound still needs a paid guard match through `--segment`
 to imply an additive lower bound.
+
+#### Sharing a block between two program counters
+
+A block with ordinary instruction successors can also use `--contracts 1`.
+Give its caller six indices
+`[all_states_member, P, Q, W, continuation, all_states_member]`.
+The final sentinel selects the block rule. The stop PC must agree with Q.
+Both PCs must be known and distinct and lie in PRG. Both stack pointers
+must be exact. They may differ, for example if the last instruction is a
+call into a separately checked part of the program.
+
+The checker steps from P and examines **every** instruction successor.
+When a successor first reaches the PC of Q it must fit the entire Q
+assertion. Other successors stay on the worklist. This policy imposes
+no JSR or RTS shape on the intervening code. It still checks writes,
+stack effects, interrupts, possible ticks, goals and the DMC condition
+at every interior node. The caller, restoration and price checks above
+are identical. The cache key includes the rule so a previously checked
+block cannot satisfy the JSR policy on a later row. Both rules use
+the same `Routine.walk` theorem and spend zero ticks locally.
+
+#### Locating a failed check
+
+When checking a segment or an alternative, or using `--contracts 1`,
+a rejected row can carry a location. For example,
+`[contract write set table=0 row=1 pc=$8052 node=2 target=2]`
+means that the first table could not establish the required write set
+at $8052 for caller row 1. A possible write outside the set is enough
+to reject the proof. The diagnostic gives no evidence of a reachable
+concrete execution.
+
+Tables are numbered from zero in command-line order. The prefix
+has its own label. The node index is local to the member or routine.
+The target identifies the requested root for a join or the continuation
+row for a contract, and defaults to zero when unused. Unknown PCs show
+as `?`. Parsing failures and checks outside a row may have no location.
+The checker uses these fields only to explain a rejection.
 
 #### Requiring a checkpoint only on cheap wins
 

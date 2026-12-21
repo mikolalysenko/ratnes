@@ -609,6 +609,86 @@ class LiftV3Tests(unittest.TestCase):
         self.assertAccepted(run_v3(*missing), 2)
         self.assertRejected(run_v3(*missing, args=opt))
 
+    def test_accumulator_partition(self):
+        # On an arbitrary byte AND #7 admits all eight values. Both
+        # the accumulator and its flags must reach the same successor.
+        def check(mask=7, missing=None, args=("--acc-at", "8000"), direct=False):
+            rom = make_rom(bytes([0x29, mask, 0x4C, 0, 0x80]), bytes([0x40]))
+            values = [k for k in range(256) if k & mask == k and k != missing]
+            first = power_on_member(1000, [3], list(range(1, len(values) + 1)))
+            first.update(a=(0, 0), p=(4, 4), vblank=TB_ANY, kind=KIND_UNTIL_PC, stop_pc=0x8002)
+            ms = [first]
+            for v in values:
+                flags = 4 | (2 if v == 0 else 0) | (v & 128)
+                ms.append(dict(first, pc=0x8002, stop_pc=0x8000, a=(v, 255),
+                               p=(flags, 0x86), default_targets=[0]))
+            ms.append(all_states_member())
+            data = pack_cert_v3(1000, [(3, 1, 255)], ms, [pot_v3()] * len(ms),
+                                require_dmc_silent=True)
+            return run_v3(rom, data, subcmd=None if direct else "check-v3", args=args)
+
+        self.assertAccepted(check(), 1000)
+        self.assertAccepted(check(direct=True), 1000)
+        self.assertAccepted(check(mask=255), 1000)
+        self.assertAccepted(check(args=("--carry-at", "adc-sbc", "--acc-at", "8000")), 1000)
+        self.assertAccepted(check(args=("--acc-at", "8000,8002", "--carry-at", "8000")), 1000)
+        for lost in (0, 1, 4, 7):
+            self.assertRejected(check(missing=lost))
+        self.assertRejected(check(mask=255, missing=255))
+        self.assertRejected(check(args=()))
+        self.assertRejected(check(args=("--acc-at", "8002")))
+        for invalid in ("", "auto", "8000,8000", "10000", "0,"):
+            self.assertRejected(check(args=("--acc-at", invalid)))
+        duplicate = check(args=("--acc-at", "8000", "--acc-at", "8002"))
+        self.assertEqual((duplicate.returncode, duplicate.stdout), (2, ""))
+        self.assertIn("--acc-at", duplicate.stderr)
+
+    def test_block_proves_both_branches_and_preservation(self):
+        # Both BCS arms must reach the same assertion at $8006. The
+        # shorter arm preserves $10, the longer one writes 7 there.
+        def check(code="b0 04 a9 07 85 10", writes=(16,), post=None, short=False,
+                  reuse=False, cap=64, contracts=True, cost=100000):
+            rom = make_rom(bytes.fromhex(code + " ea 4c 00 80"), bytes.fromhex("40"))
+            dest = 0x8000 + len(bytes.fromhex(code))
+            call = [5, 2, 3, 4, 1]
+            src = power_on_member(cost, [3, 90], call if short else call + [5])
+            src.update(kind=KIND_UNTIL_PC, vblank=TB_ANY, stop_pc=dest, p=(4, 4), a=(0, 0))
+            back = dict(src, pc=dest, stop_pc=0x8000, default_targets=[0])
+            pre = dict(src, h=0, kind=KIND_ZERO, default_targets=[], stop_pc=0, aux0=0,
+                       ram=[(3, 0, 255)])
+            q = dict(pre, pc=dest, ram=[])
+            q.update(post or {})
+            w = dict(all_states_member(), ram=[(i, 0, 255) for i in writes])
+            rows = [src, back, pre, q, w, all_states_member()]
+            if reuse:
+                rows.append(dict(src, default_targets=call))
+            cert = pack_cert_v3(cost, [(3, 1, 255)], rows, [pot_v3()] * len(rows),
+                                all_states_idx=5, max_nodes=cap, require_dmc_silent=True)
+            return run_v3(rom, cert, args=("--contracts", "1") if contracts else ())
+
+        self.assertAccepted(check(), 100000)
+        self.assertAccepted(check(contracts=False), 100000)
+        for change in (dict(writes=()), dict(writes=(16, 90)),
+                       dict(post=dict(ram=[(16, 7, 255)])), dict(post=dict(ram=[(16, 0, 255)])),
+                       dict(post=dict(s=(0xFC, 255))), dict(cap=1), dict(short=True),
+                       dict(reuse=True), dict(post=dict(pc=0x8000))):
+            with self.subTest(change=change):
+                self.assertRejected(check(**change))
+
+    def test_block_can_end_inside_call(self):
+        # A JSR changes S. The following inline row must have enough
+        # stack information to check the rest of the body and the RTS.
+        _, pc = std_reset()
+        stack = [(0x1FB, 0x42, 255), (0x1FC, 0x80, 255)]
+        ram = nmi_member(1, pc, [(3, 0, 255), *stack], [1])["ram"]
+        case = dict(caller=dict(stop_pc=0x8050, default_targets=[6, 3, 4, 5, 2, 6]),
+                    dest=dict(pc=0x8050, s=(0xFA, 255), ram=ram))
+        opt = ("--contracts", "1")
+        post = dict(pc=0x8050, s=(0xFA, 255), ram=stack)
+        self.assertAccepted(run_v3(*routine_case(**case, post=post), args=opt), 2)
+        for changed in (dict(post, ram=stack[:1]), dict(post, s=(0xFC, 255))):
+            self.assertRejected(run_v3(*routine_case(**case, post=changed), args=opt))
+
     def test_routine_tick_closure(self):
         # The reset loop has NMI disabled but can tick anywhere, including
         # just before RTS. No amount of waiting can set the goal byte.
@@ -716,6 +796,23 @@ class LiftV3Tests(unittest.TestCase):
         for name, change in bad.items():
             with self.subTest(name=name):
                 self.assertRejected(run_v3(*routine_case(**change), args=("--contracts", "1")))
+
+    def test_routine_rejection_location(self):
+        # The failed check should identify the caller and the interior
+        # instruction. A reused contract can also fail at another caller.
+        cases = [
+            ("write set", 1, "8052", dict(writes=[0x1FB, 0x1FC])),
+            ("postcondition", 1, "8054", dict(post=dict(ram=[(0x10, 6, 255)]))),
+            ("interrupt", 1, "8040", dict(pre=dict(nmi_pending=TB_ANY))),
+            ("precondition", 7, "8040", dict(extra=dict(s=(0xFD, 255)))),
+            ("goal", 1, "8040", dict(pre=dict(ram=[]))),
+            ("watched byte written", 1, "8040", dict(affine=True, writes=[1, 0x10, 0x1FB, 0x1FC])),
+        ]
+        for stage, row, site, change in cases:
+            with self.subTest(stage=stage):
+                result = run_v3(*routine_case(**change), args=("--contracts", "1"))
+                self.assertRejected(result)
+                self.assertIn(f"[contract {stage} table=0 row={row} pc=${site} node=", result.stderr)
 
     def test_indexed_writes_preserve_disjoint_words(self):
         # The recurring row knows nothing about $00:$01. Its whole

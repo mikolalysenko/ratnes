@@ -2,7 +2,7 @@
 //! iNES / NES 2.0 cartridge image using the proved checker in `crates/lift`.
 //!
 //! Usage:
-//!   liftcheck <rom.nes> <cert.rlft> [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--expect-shifts any] [--expect-bound N]
+//!   liftcheck <rom.nes> <cert.rlft> [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--acc-at SITES] [--expect-shifts any] [--expect-bound N]
 //!       [--expect-clock from-start|from-power-on] [--expect-flags N]
 //!       [--expect-dmc-silent 0|1|true|false] [--expect-goals ADDR&MASK=VAL,...]
 //!       [--expect-prg-len N] [--expect-prg-sha256 64HEX]
@@ -21,6 +21,7 @@ use std::fs;
 use std::process::ExitCode;
 
 use cart::{Region, Rom, parse};
+use lift::cert_v3::{Location, Stage};
 use lift::{
     CertError, GoalRec, Oracle, Pads, VerifiedClaim, power_on, step_instr,
     verify_certificate_v3_claim,
@@ -134,6 +135,45 @@ fn sha256_hex(data: &[u8]) -> String {
         k += 1;
     }
     out
+}
+
+// The location is advisory and appears only after a rejection.
+// Table numbers are zero-based in the order supplied on the command line.
+fn located(reason: &str, log: &Location) -> String {
+    let what = match log.stage {
+        Stage::None => return reason.to_string(),
+        Stage::Member => "step",
+        Stage::Prefix => "prefix step",
+        Stage::Split => "split",
+        Stage::Exit => "handoff",
+        Stage::Root => "prefix coverage",
+        Stage::Marker => "prefix checkpoint",
+        Stage::Descriptor => "contract descriptor",
+        Stage::Entry => "contract entry or return PC/SP",
+        Stage::Interrupt => "contract interrupt",
+        Stage::Dmc => "contract DMC",
+        Stage::Goal => "contract goal",
+        Stage::Return => "contract call or return stack",
+        Stage::Writes => "contract write set",
+        Stage::Tick => "contract tick closure",
+        Stage::Instruction => "contract instruction",
+        Stage::Capacity => "contract node limit",
+        Stage::Post => "contract postcondition",
+        Stage::Stop => "contract stop PC",
+        Stage::Base => "contract started flag or base price",
+        Stage::Price => "contract price mismatch",
+        Stage::Watched => "contract watched byte written",
+        Stage::Pre => "contract precondition",
+        Stage::Destination => "contract continuation",
+    };
+    let site = if log.known { format!("${:04X}", log.pc) } else { "?".to_string() };
+    let table = match log.stage {
+        Stage::Prefix => "prefix".to_string(),
+        Stage::Root => "prefix".to_string(),
+        Stage::Marker => "prefix".to_string(),
+        _ => format!("{}", log.table),
+    };
+    format!("{} [{} table={} row={} pc={} node={} target={}]", reason, what, table, log.row, site, log.node, log.target)
 }
 
 fn err_reason(err: CertError) -> &'static str {
@@ -296,9 +336,9 @@ fn parse_u16_int(s: &str) -> Result<u16, String> {
     }
 }
 
-fn carry_sites(s: &str) -> Result<Vec<u8>, String> {
+fn split_sites(s: &str, key: &str) -> Result<Vec<u8>, String> {
     let mut flags = Vec::new();
-    if s == "auto" {
+    if (s == "auto" || s == "adc-sbc") && key == "--carry-at" {
         flags.push(1);
         return Ok(flags);
     }
@@ -311,11 +351,11 @@ fn carry_sites(s: &str) -> Result<Vec<u8>, String> {
     loop {
         if i == data.len() || data[i] == b',' {
             if start == i {
-                return Err("empty PC in --carry-at".to_string());
+                return Err(format!("empty PC in {}", key));
             }
             let addr = parse_hex_bytes(&data[start..i], 0xffff)? as usize;
             if flags[addr] != 0 {
-                return Err("duplicate PC in --carry-at".to_string());
+                return Err(format!("duplicate PC in {}", key));
             }
             flags[addr] = 1;
             if i == data.len() {
@@ -325,6 +365,16 @@ fn carry_sites(s: &str) -> Result<Vec<u8>, String> {
         }
         i += 1;
     }
+}
+
+// Retain the original carry-only representation. The v3 checker indexes
+// the second table by PC without consulting a file or mutable state.
+fn append_acc(sites: &mut Vec<u8>, acc: &mut Vec<u8>) {
+    if acc.is_empty() { return; }
+    let auto = sites.len() == 1;
+    while sites.len() < 65536 { sites.push(0); }
+    sites.append(acc);
+    if auto { sites.push(1); }
 }
 
 fn parse_bool_flag(s: &str) -> Result<bool, String> {
@@ -440,6 +490,7 @@ struct ExpectOpts {
     through: Option<u32>,
     price: Option<u32>,
     carry: Vec<u8>,
+    legacy_auto: bool,
 }
 
 const DUPLICATE_OPT_PREFIX: &str = "duplicate option: ";
@@ -602,7 +653,9 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         through: None,
         price: None,
         carry: Vec::new(),
+        legacy_auto: false,
     };
+    let mut acc: Vec<u8> = Vec::new();
     let mut i: usize = 3;
     while i < args.len() {
         if i + 1 >= args.len() {
@@ -624,7 +677,11 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
             opts.blocks = Some(val.to_string());
         } else if key == "--carry-at" {
             check_not_dup(!opts.carry.is_empty(), key)?;
-            opts.carry = carry_sites(val)?;
+            opts.carry = split_sites(val, key)?;
+            opts.legacy_auto = val == "auto";
+        } else if key == "--acc-at" {
+            check_not_dup(!acc.is_empty(), key)?;
+            acc = split_sites(val, key)?;
         } else if key == "--jobs" {
             check_not_dup(opts.jobs.is_some(), key)?;
             if val != "1" && val != "2" {
@@ -665,6 +722,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
             return Err("use --segment and --remaining with --via and --via-delay".to_string());
         }
     }
+    append_acc(&mut opts.carry, &mut acc);
     Ok(opts)
 }
 
@@ -936,14 +994,15 @@ fn run_segment(
         Err(e) => return Err(format!("cannot read segment {}: {}", path, e)),
     };
     let (more, parts) = read_following(&opts.following, delay, remaining)?;
-    let v = match lift::batch::chain(
-        prg, cert, data, raw, &tail, &more, gs, delay, remaining, opts.any_shifts, &opts.carry, opts.contracts,
+    let mut log = Location::empty();
+    let v = match lift::batch::chain_located(
+        prg, cert, data, raw, &tail, &more, gs, delay, remaining, opts.any_shifts, &opts.carry, opts.contracts, &mut log,
     ) {
         Ok(v) => v,
-        Err(CertError::BadMask) => return Err("segment mask, checkpoint or target mismatch".to_string()),
-        Err(CertError::BadCount) => return Err("invalid count, missing --then exit or no segment checkpoint".to_string()),
-        Err(CertError::BadInitMember) => return Err("initial or segment entry coverage or price failed".to_string()),
-        Err(e) => return Err(err_reason(e).to_string()),
+        Err(CertError::BadMask) => return Err(located("segment mask, checkpoint or target mismatch", &log)),
+        Err(CertError::BadCount) => return Err(located("invalid count, missing --then exit or no segment checkpoint", &log)),
+        Err(CertError::BadInitMember) => return Err(located("initial or segment entry coverage or price failed", &log)),
+        Err(e) => return Err(located(err_reason(e), &log)),
     };
     check_via(opts, &v, prg.len(), digest)?;
     let total = delay as u64 + remaining as u64;
@@ -970,6 +1029,7 @@ fn run_via(
         }
         return Err("missing segment price".to_string());
     }
+    let mut log = Location::empty();
     let result = if let Some(site) = opts.persist {
         let tail = if let Some(ref path) = opts.otherwise {
             match fs::read(path.as_str()) {
@@ -982,21 +1042,21 @@ fn run_via(
         } else {
             Vec::new()
         };
-        lift::batch::persistent(prg, cert, data, raw, &tail, gs, delay, site, opts.any_shifts, &opts.carry, opts.contracts)
+        lift::batch::persistent_located(prg, cert, data, raw, &tail, gs, delay, site, opts.any_shifts, &opts.carry, opts.contracts, &mut log)
     } else if let Some(ref path) = opts.otherwise {
         let tail = match fs::read(path.as_str()) {
             Ok(b) => b,
             Err(e) => return Err(format!("cannot read alternative {}: {}", path, e)),
         };
-        lift::batch::priced_via(prg, cert, data, raw, &tail, gs, delay, opts.any_shifts, &opts.carry, opts.contracts)
+        lift::batch::priced_via_located(prg, cert, data, raw, &tail, gs, delay, opts.any_shifts, &opts.carry, opts.contracts, &mut log)
     } else {
         lift::batch::via(prg, cert, data, raw, gs, delay, opts.any_shifts, opts.sampled, &opts.carry)
     };
     let v = match result {
         Ok(v) => v,
         Err(CertError::BadMask) => {
-            if opts.persist.is_some() { return Err("checkpoint or persistence check failed".to_string()); }
-            return Err("checkpoint mismatch or missing idle guarantee".to_string());
+            if opts.persist.is_some() { return Err(located("checkpoint or persistence check failed", &log)); }
+            return Err(located("checkpoint mismatch or missing idle guarantee", &log));
         }
         Err(CertError::BadCount) => {
             if opts.otherwise.is_some() {
@@ -1006,11 +1066,11 @@ fn run_via(
         }
         Err(CertError::BadInitMember) => {
             if opts.otherwise.is_some() {
-                return Err("initial or alternative guard coverage or price failed".to_string());
+                return Err(located("initial or alternative guard coverage or price failed", &log));
             }
             return Err(err_reason(CertError::BadInitMember).to_string());
         }
-        Err(e) => return Err(err_reason(e).to_string()),
+        Err(e) => return Err(located(err_reason(e), &log)),
     };
     check_via(opts, &v, prg.len(), digest)?;
     let mut msg = format!(
@@ -1032,7 +1092,7 @@ fn run_via(
 fn run_lower(args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err(
-            format!("{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--expect-shifts any] ",
+            format!("{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--acc-at SITES] [--expect-shifts any] ",
                 "[--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--persist SITE] ",
                 "[--otherwise V3 | --segment V3 --remaining R [--then K RESIDUAL V3]...] [--contracts 1] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
         );
@@ -1061,6 +1121,9 @@ fn run_lower(args: &[String]) -> Result<String, String> {
     {
         return Err("--contracts 1 needs a raw v3 certificate, --segment or --otherwise".to_string());
     }
+    if !v1 && opts.legacy_auto {
+        return Err("--carry-at auto needs a v1 certificate. Use --carry-at adc-sbc for raw v3".to_string());
+    }
     if !v1 && opts.via.is_some() {
         return Err("--via or --via-idle needs a v1 certificate".to_string());
     }
@@ -1070,9 +1133,16 @@ fn run_lower(args: &[String]) -> Result<String, String> {
     if !v1 && opts.any_shifts {
         return Err("--expect-shifts needs a v1 certificate".to_string());
     }
-    if !v1 && !opts.carry.is_empty() {
-        return Err("--carry-at needs a v1 certificate".to_string());
+    let v3 = cert_bytes.len() >= 6 && cert_bytes[4] == 3 && cert_bytes[5] == 0;
+    if opts.carry.len() > 65536 && opts.segment.is_none() && opts.otherwise.is_none()
+        && (!v3 || opts.blocks.is_some())
+    {
+        return Err("--acc-at needs a raw v3 certificate, --segment or --otherwise".to_string());
     }
+    if !v1 && !opts.carry.is_empty() && (!v3 || opts.blocks.is_some()) {
+        return Err("--carry-at needs a v1 certificate or a raw v3 certificate".to_string());
+    }
+    let mut log = Location::empty();
     let checked = if let Some(ref path) = opts.blocks {
         let pages = match fs::read(path.as_str()) {
             Ok(b) => b,
@@ -1090,8 +1160,8 @@ fn run_lower(args: &[String]) -> Result<String, String> {
         return run_via(&rom.prg, &cert_bytes, &cert_bytes, true, &prg_sha, &opts, tags);
     } else if mode && v1 {
         run_batch(&rom.prg, &cert_bytes, &cert_bytes, true, &opts)
-    } else if opts.contracts {
-        lift::cert_v3::verify_v3_with_contracts(&rom.prg, &cert_bytes, true)
+    } else if opts.contracts || !opts.carry.is_empty() {
+        lift::cert_v3::verify_located(&rom.prg, &cert_bytes, opts.contracts, &mut log, &opts.carry)
     } else {
         verify_certificate_v3_claim(&rom.prg, &cert_bytes)
     };
@@ -1101,7 +1171,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
             if opts.any_shifts && e == CertError::BadInitMember {
                 return Err("initial member must cover power-on with both shift masks zero".to_string());
             }
-            return Err(err_reason(e).to_string());
+            return Err(located(err_reason(e), &log));
         }
     };
     check_expect_opts(&opts, &claim, prg_len, &prg_sha)?;
@@ -1113,7 +1183,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     // Keep lower-only invocations with a ROM named witness, bracket or check-v3.
     let lower = args.len() == 3 || (args.len() > 3
-        && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at"
+        && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at" || args[3] == "--acc-at"
             || args[3] == "--contracts" || args[3] == "--segment" || args[3] == "--remaining" || args[3] == "--otherwise" || args[3] == "--persist"
             || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay"
             || args[3] == "--observe" || args[3] == "--observe-through" || args[3] == "--observe-price"));

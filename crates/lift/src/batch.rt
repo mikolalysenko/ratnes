@@ -9,7 +9,7 @@ use crate::cert::{
     check_all_states_member_raw, check_init_member_raw, check_member_split_raw,
     check_member_stepped_raw, member_subsumes_state_raw, member_to_abs_state_raw, new_worklist, parse_cert_tables, validate_structure_raw,
 };
-use crate::cert_v3::{check_certificate_v3_core, check_prefix_v3, parse_cert_v3_tables};
+use crate::cert_v3::{Location, Stage, check_certificate_v3_core, check_prefix_v3, parse_cert_v3_tables};
 use crate::pot::PotRecV3;
 use crate::state::prg_read;
 use crate::cert_packed::{page_offsets, validate};
@@ -383,7 +383,7 @@ pub(crate) struct Suffix {
     count: usize,
 }
 
-fn read_suffix(prg: &[u8], ys: &[u8], contracts: bool) -> Result<Suffix, CertError>
+fn read_suffix(prg: &[u8], ys: &[u8], contracts: bool, log: &mut Location, hints: &[u8]) -> Result<Suffix, CertError>
     ensures accepted {
         (f : types.batch-Suffix) → result ≡ Ok f → specs.batch.Priced prg.now ys.now f
     }
@@ -392,7 +392,7 @@ fn read_suffix(prg: &[u8], ys: &[u8], contracts: bool) -> Result<Suffix, CertErr
     if flags != 3 || !cert.wait_for_start || !cert.require_dmc_silent {
         return Err(CertError::BadFlags);
     }
-    check_certificate_v3_core(prg, &cert, &pots, ys, off, count, contracts)?;
+    check_certificate_v3_core(prg, &cert, &pots, ys, off, count, contracts, log, hints)?;
     Ok(Suffix { cert, pots, off, count })
 }
 
@@ -440,6 +440,7 @@ fn funds(ys: &[u8], f: &Suffix, a: &AbsState, j: usize, r: u32) -> bool
 fn link(
     prg: &[u8], data: &[u8], p: &Plan, ys: &[u8], f: &Suffix,
     delay: u32, r: u32, gs: &[GoalRec], hints: &[u8],
+    log: &mut Location,
 ) -> Result<(), CertError>
     requires checked { specs.batch.Valid prg.now data.now p.now }
     requires tail { specs.batch.Priced prg.now ys.now f.now }
@@ -456,14 +457,19 @@ fn link(
         if cut(p, i, delay) {
             let a = member_to_abs_state_raw(&p.cert, data, p.off, p.count, p.raw, i);
             if !tagged(&a, gs) {
+                log.start(i, p.cert.members[i], Stage::Marker);
                 return Err(CertError::BadMask);
             }
             if j >= f.cert.members.len() || !funds(ys, f, &a, j, r) {
+                log.start(i, p.cert.members[i], Stage::Root);
+                log.target = j;
                 return Err(CertError::BadInitMember);
             }
             j += 1;
         } else {
+            log.start(i, p.cert.members[i], Stage::Prefix);
             member(hints, prg, data, p, i, &mut out, &mut wl)?;
+            log.stage = Stage::None;
         }
         i += 1;
     }
@@ -560,12 +566,12 @@ fn ports(c: &Certificate, end: usize) -> bool {
     true
 }
 
-fn last_piece(prg: &[u8], raw: &[u8], contracts: bool) -> Result<Suffix, CertError>
+fn last_piece(prg: &[u8], raw: &[u8], contracts: bool, log: &mut Location, hints: &[u8]) -> Result<Suffix, CertError>
     ensures accepted {
         (a : types.batch-Suffix) → result ≡ Ok a → specs.batch.Priced prg.now raw.now a
     }
 {
-    let f = read_suffix(prg, raw, contracts)?;
+    let f = read_suffix(prg, raw, contracts, log, hints)?;
     if !ports(&f.cert, f.cert.members.len()) {
         return Err(CertError::BadCount);
     }
@@ -576,6 +582,7 @@ fn last_piece(prg: &[u8], raw: &[u8], contracts: bool) -> Result<Suffix, CertErr
 // Only ordinary execution of the explicit final ports is replaced.
 fn close_piece(
     prg: &[u8], raw: &[u8], a: &Suffix, end: usize, t: &Next, f: &Suffix,
+    log: &mut Location,
 ) -> Result<(), CertError>
     requires open_piece {
         (a.now.off + a.now.count * 4 ≤ length raw.now)
@@ -589,6 +596,8 @@ fn close_piece(
     let mut i = end;
     while i < a.cert.members.len() {
         if !handoff(prg, raw, a, i, t, f, i - end + 1) {
+            log.start(i, a.cert.members[i], Stage::Exit);
+            log.target = i - end + 1;
             return Err(CertError::BadInitMember);
         }
         i += 1;
@@ -598,6 +607,8 @@ fn close_piece(
 
 fn prepend(
     prg: &[u8], raw: &[u8], t: &Next, f: &Suffix, contracts: bool,
+    log: &mut Location,
+    hints: &[u8],
 ) -> Result<Suffix, CertError>
     requires tail { specs.batch.Priced prg.now t.now.data f.now }
     ensures accepted {
@@ -613,30 +624,33 @@ fn prepend(
     }
     let end = cert.members.len() - t.exits;
     if !ports(&cert, end) { return Err(CertError::BadCount); }
-    check_prefix_v3(prg, &cert, &pots, raw, off, count, contracts, end)?;
+    check_prefix_v3(prg, &cert, &pots, raw, off, count, contracts, end, log, hints)?;
     let a = Suffix { cert, pots, off, count };
-    close_piece(prg, raw, &a, end, t, f)?;
+    close_piece(prg, raw, &a, end, t, f, log)?;
     Ok(a)
 }
 
 // Working backward keeps only two decoded tables live. A continuation
 // must be closed before it can be used to justify even one earlier row.
-fn read_chain(prg: &[u8], ys: &[u8], more: &[Next], contracts: bool) -> Result<Suffix, CertError>
+fn read_chain(prg: &[u8], ys: &[u8], more: &[Next], contracts: bool, log: &mut Location, hints: &[u8]) -> Result<Suffix, CertError>
     ensures accepted {
         (a : types.batch-Suffix) → result ≡ Ok a → specs.batch.Priced prg.now ys.now a
     }
 {
+    log.table = more.len();
     if more.is_empty() {
-        return last_piece(prg, ys, contracts);
+        return last_piece(prg, ys, contracts, log, hints);
     }
     let mut k = more.len() - 1;
-    let mut f = last_piece(prg, &more[k].data, contracts)?;
+    let mut f = last_piece(prg, &more[k].data, contracts, log, hints)?;
     while k > 0 {
-        let a = prepend(prg, &more[k - 1].data, &more[k], &f, contracts)?;
+        log.table = k;
+        let a = prepend(prg, &more[k - 1].data, &more[k], &f, contracts, log, hints)?;
         f = a;
         k -= 1;
     }
-    prepend(prg, ys, &more[0], &f, contracts)
+    log.table = 0;
+    prepend(prg, ys, &more[0], &f, contracts, log, hints)
 }
 
 /// Check the same segment theorem with any number of paid continuations.
@@ -650,6 +664,23 @@ pub fn chain(
         specs.batch.Chain prg.now meta.now data.now ys.now gs.now delay r any_shifts v
     }
 {
+    let mut log = Location::empty();
+    chain_located(prg, meta, data, raw, ys, more, gs, delay, r, any_shifts, hints, contracts, &mut log)
+}
+
+/// Same theorem with the failing row available to the caller.
+pub fn chain_located(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ys: &[u8], more: &[Next], gs: &[GoalRec],
+    delay: u32, r: u32, any_shifts: bool, hints: &[u8], contracts: bool,
+    log: &mut Location,
+) -> Result<Via, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures chain {
+        (v : types.batch-Via) → result ≡ Ok v →
+        specs.batch.Chain prg.now meta.now data.now ys.now gs.now delay r any_shifts v
+    }
+{
+    *log = Location::empty();
     let p = prepare(prg, meta, data, raw)?;
     if !p.cert.wait_for_start || !p.cert.require_dmc_silent {
         return Err(CertError::BadFlags);
@@ -660,11 +691,11 @@ pub fn chain(
     if any_shifts && !free_shifts(&p) {
         return Err(CertError::BadInitMember);
     }
-    let f = read_chain(prg, ys, more, contracts)?;
+    let f = read_chain(prg, ys, more, contracts, log, hints)?;
     if !same_goals(&p.cert.goals, &f.cert.goals) {
         return Err(CertError::BadMask);
     }
-    link(prg, data, &p, ys, &f, delay, r, gs, hints)?;
+    link(prg, data, &p, ys, &f, delay, r, gs, hints, log)?;
     Ok(Via {
         sampled: false,
         before: p.cert.bound_t,
@@ -677,6 +708,7 @@ pub fn chain(
 fn alternatives(
     prg: &[u8], data: &[u8], p: &Plan, ys: &[u8], f: &Suffix,
     delay: u32, gs: &[GoalRec], hints: &[u8],
+    log: &mut Location,
 ) -> Result<(), CertError>
     requires checked { specs.batch.Valid prg.now data.now p.now }
     requires tail { specs.batch.Priced prg.now ys.now f.now }
@@ -697,12 +729,16 @@ fn alternatives(
                 seen = true;
             } else {
                 if j >= f.cert.members.len() || !funds(ys, f, &a, j, p.cert.members[i].h) {
+                    log.start(i, p.cert.members[i], Stage::Root);
+                    log.target = j;
                     return Err(CertError::BadInitMember);
                 }
                 j += 1;
             }
         } else {
+            log.start(i, p.cert.members[i], Stage::Prefix);
             member(hints, prg, data, p, i, &mut out, &mut wl)?;
+            log.stage = Stage::None;
         }
         i += 1;
     }
@@ -723,6 +759,23 @@ pub fn priced_via(
         specs.batch.Otherwise prg.now meta.now data.now ys.now gs.now delay any_shifts v
     }
 {
+    let mut log = Location::empty();
+    priced_via_located(prg, meta, data, raw, ys, gs, delay, any_shifts, hints, contracts, &mut log)
+}
+
+/// Same theorem with the failing row available to the caller.
+pub fn priced_via_located(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ys: &[u8], gs: &[GoalRec],
+    delay: u32, any_shifts: bool, hints: &[u8], contracts: bool,
+    log: &mut Location,
+) -> Result<Via, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures relative {
+        (v : types.batch-Via) → result ≡ Ok v →
+        specs.batch.Otherwise prg.now meta.now data.now ys.now gs.now delay any_shifts v
+    }
+{
+    *log = Location::empty();
     let p = prepare(prg, meta, data, raw)?;
     if !p.cert.wait_for_start || !p.cert.require_dmc_silent {
         return Err(CertError::BadFlags);
@@ -733,11 +786,11 @@ pub fn priced_via(
     if any_shifts && !free_shifts(&p) {
         return Err(CertError::BadInitMember);
     }
-    let f = read_suffix(prg, ys, contracts)?;
+    let f = read_suffix(prg, ys, contracts, log, hints)?;
     if !same_goals(&p.cert.goals, &f.cert.goals) {
         return Err(CertError::BadMask);
     }
-    alternatives(prg, data, &p, ys, &f, delay, gs, hints)?;
+    alternatives(prg, data, &p, ys, &f, delay, gs, hints, log)?;
     Ok(Via {
         sampled: false,
         before: p.cert.bound_t,
@@ -750,6 +803,7 @@ pub fn priced_via(
 fn settled(
     prg: &[u8], data: &[u8], p: &Plan, ys: &[u8], fs: &[Suffix],
     delay: u32, site: u16, gs: &[GoalRec], hints: &[u8],
+    log: &mut Location,
 ) -> Result<(), CertError>
     requires checked { specs.batch.Valid prg.now data.now p.now }
     requires backed { specs.batch.Backed prg.now ys.now fs.now p.now.cert.goals }
@@ -768,18 +822,25 @@ fn settled(
         if m.pc_known && m.pc == site && cut(p, i, delay) {
             let a = member_to_abs_state_raw(&p.cert, data, p.off, p.count, p.raw, i);
             if tagged(&a, gs) {
-                if !crate::hold::stable(prg, gs, &a) { return Err(CertError::BadMask); }
+                if !crate::hold::stable(prg, gs, &a) {
+                    log.start(i, m, Stage::Marker);
+                    return Err(CertError::BadMask);
+                }
                 seen = true;
             } else {
-                if fs.is_empty() { return Err(CertError::BadMask); }
+                if fs.is_empty() { log.start(i, m, Stage::Marker); return Err(CertError::BadMask); }
                 let f = &fs[0];
                 if j >= f.cert.members.len() || !funds(ys, f, &a, j, m.h) {
+                    log.start(i, p.cert.members[i], Stage::Root);
+                    log.target = j;
                     return Err(CertError::BadInitMember);
                 }
                 j += 1;
             }
         } else {
+            log.start(i, p.cert.members[i], Stage::Prefix);
             member(hints, prg, data, p, i, &mut out, &mut wl)?;
+            log.stage = Stage::None;
         }
         i += 1;
     }
@@ -800,6 +861,23 @@ pub fn persistent(
         specs.batch.Preserves prg.now meta.now data.now ys.now gs.now delay site any_shifts v
     }
 {
+    let mut log = Location::empty();
+    persistent_located(prg, meta, data, raw, ys, gs, delay, site, any_shifts, hints, contracts, &mut log)
+}
+
+/// Same theorem with the failing row available to the caller.
+pub fn persistent_located(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ys: &[u8], gs: &[GoalRec],
+    delay: u32, site: u16, any_shifts: bool, hints: &[u8], contracts: bool,
+    log: &mut Location,
+) -> Result<Via, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    ensures relative {
+        (v : types.batch-Via) → result ≡ Ok v →
+        specs.batch.Preserves prg.now meta.now data.now ys.now gs.now delay site any_shifts v
+    }
+{
+    *log = Location::empty();
     let p = prepare(prg, meta, data, raw)?;
     if !p.cert.wait_for_start || !p.cert.require_dmc_silent {
         return Err(CertError::BadFlags);
@@ -812,11 +890,11 @@ pub fn persistent(
     }
     let mut fs: Vec<Suffix> = Vec::new();
     if !ys.is_empty() {
-        let f = read_suffix(prg, ys, contracts)?;
+        let f = read_suffix(prg, ys, contracts, log, hints)?;
         if !same_goals(&p.cert.goals, &f.cert.goals) { return Err(CertError::BadMask); }
         fs.push(f);
     }
-    settled(prg, data, &p, ys, &fs, delay, site, gs, hints)?;
+    settled(prg, data, &p, ys, &fs, delay, site, gs, hints, log)?;
     Ok(Via {
         sampled: true,
         before: p.cert.bound_t,

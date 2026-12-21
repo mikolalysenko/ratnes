@@ -203,6 +203,32 @@ def carry_pair(subtract=False, routes=(1, 2)):
 
 
 class CarryTests(unittest.TestCase):
+    def test_raw_v3_carry(self):
+        # v3 keeps the v1 row layout. Append four constant potential records.
+        for sub in (False, True):
+            for routes in ((1, 2), (1,), (2,)):
+                rom, v1 = carry_pair(sub, routes)
+                v3 = v1[:4] + b"\x03\x00" + v1[6:] + bytes(4 * 80)
+                for sites in ("", "8005", "8006", "adc-sbc"):
+                    with self.subTest(subtract=sub, routes=routes, sites=sites):
+                        args = ("--carry-at", sites) if sites else ()
+                        result = lift.run_liftcheck(rom, v3, args)
+                        if len(routes) == 2 and sites in ("8006", "adc-sbc"):
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertTrue(result.stdout.startswith("accepted 1 "))
+                        else:
+                            self.assertEqual(result.returncode, 1)
+                            self.assertFalse(result.stdout)
+                            self.assertIn("rejected:", result.stderr)
+
+    def test_raw_v3_auto_keeps_v1_only_spelling(self):
+        rom, v1 = carry_pair()
+        v3 = v1[:4] + b"\x03\x00" + v1[6:] + bytes(4 * 80)
+        for args in ((), ("--acc-at", "8000")):
+            result = lift.run_liftcheck(rom, v3, ("--carry-at", "auto", *args))
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertIn("needs a v1 certificate", result.stderr)
+
     def test_both_arms(self):
         for sub in (False, True):
             for routes in ((1, 2), (1,), (2,)):
@@ -1353,7 +1379,7 @@ def continuation(*, height=3, count=1, wait=True, silent=True, missing=False, go
 
 class SegmentTests(unittest.TestCase):
     def check(self, tail, r="3", d="2", *, packed=False, rom=None, raw=None, opts=None, extra=(),
-              ok=False, status=1, branch=None):
+              ok=False, status=1, branch=None, diagnostic=None):
         from pathlib import Path
         import tempfile
 
@@ -1380,6 +1406,8 @@ class SegmentTests(unittest.TestCase):
                 self.assertEqual(report.returncode, status, report.stdout + report.stderr)
                 self.assertFalse(report.stdout)
                 self.assertIn("rejected:", report.stderr)
+                if diagnostic is not None:
+                    self.assertIn(diagnostic, report.stderr)
             return report.stdout.strip()
 
     @staticmethod
@@ -1432,6 +1460,18 @@ class SegmentTests(unittest.TestCase):
         self.pieces(first, (1, 2, mid), (1, 1, last[:-1]))
         self.pieces(first, (1, 2, mid))
         self.check(first)
+
+    def test_locate_a_failed_join(self):
+        first = self.piece(1, 3, exit_price=2)
+        mid = self.piece(2, 2, exit_price=1)
+        last = self.piece(3, 1, shift=True)
+        for packed in (False, True):
+            self.pieces(first, (1, 2, mid), (1, 1, last), packed=packed,
+                        diagnostic="[handoff table=1 row=2 pc=")
+            self.check(continuation(height=2), packed=packed,
+                       diagnostic="[prefix coverage table=prefix row=")
+            self.check(continuation(shift=True), packed=packed,
+                       diagnostic="[step table=0 row=1 pc=$8014")
 
     def test_handoff_coverage(self):
         first = self.piece(1, 3, exit_price=2)
