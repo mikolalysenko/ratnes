@@ -1055,7 +1055,8 @@ in place. Input routing stays in the node. If strobe is not known low,
 the checker forgets both shift registers just as the bus model does.
 
 The cases cover implied, accumulator and immediate operations in
-PRG, zero-page reads and stores, absolute reads from RAM or PRG, direct jumps
+PRG, zero-page reads and stores, absolute RAM stores,
+absolute reads from RAM or PRG, direct jumps
 back to PRG and relative branches with a known direction. RAM reads
 pass the abstract byte and its mask to the register operation. The
 immediate, zero-page and absolute paths take a single register file
@@ -1076,6 +1077,20 @@ PC or exhausted run budget goes through the general transfer, as does
 any uncertain case. Both paths consult the same selector. A hint for
 another address leaves this step eligible, even if the carry is
 unknown. The checker still tests the goal at every step.
+
+For absolute stores the selector `store_route` takes a RAM address
+below $2000 and a PC through $FFFC. `put_abs.selected` and
+`dispatch.selected` require the selected address and a write, or
+fallback when the selector declines. The `reached` clause of
+`preview` covers STY, STA and STX ($8C, $8D and $8E) before dispatch.
+It assumes a known PRG PC through $FFFD, the interrupt and DMC
+conditions above, positive time until the next tick and no carry
+hints. Under these assumptions a RAM store with no PC wrap must
+produce a write. A device address or a wrapped continuation must
+return `None`. The separate `abs_safe_instr.abs_store` clause gives
+success of the instruction safety guard for mode 11. These checks
+end at the preview result. The stop, bucket and budget decisions
+still apply to that result.
 
 [FastFacts](../crates/lift/proofs/FastFacts.antt) uses the existing
 bus and register proofs to justify the change against every concrete
