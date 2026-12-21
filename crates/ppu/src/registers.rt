@@ -87,6 +87,8 @@ pub fn read(ppu: &mut Ppu, reg: u16, cart: &mut Cart) -> u8
 }
 
 /// Handles a CPU write of `data` to register `reg` (0-7, i.e. $2000-$2007).
+/// Delegates to `write_with_bus` with `early_dot = false` (used by OAM DMA and
+/// standalone PPU callers without sub-cycle CPU bus timing).
 pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
@@ -97,6 +99,57 @@ pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart)
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem { (ppu.new, cart.new) ≡ specs.reg_write ppu.old reg «data» cart.old }
 {
+    write_with_bus(ppu, reg, data, data, false, cart);
+}
+
+/// Handles a CPU write of `data` to register `reg` (0-7, i.e. $2000-$2007),
+/// carrying the pre-write CPU data bus byte `prev_bus` and whether a PPU dot
+/// completed inside the open-bus early-write window (`early_dot`).
+///
+/// PPUCTRL ($2000) bit-0 race condition at dot 257:
+/// - https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
+/// - https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+///
+/// Mechanism:
+/// - Which bus value reaches `t`: when the CPU's M2 rises and `/DBE` enables
+///   the PPUCTRL write before the CPU drives `data` onto D0..D7, the byte
+///   already on the CPU data bus (`prev_bus`, read from `nes.bus` before this
+///   write updates it — normally the high byte `$20` for `STA $2000` or `$21`
+///   for `STA $2100`, or the dummy-read byte for indexed stores such as
+///   `STA $2000,X` and `STA (zp),Y`) transiently reaches bit 0 of `t` (bit 10,
+///   mask `0x0400`).
+/// - For how long: across the early-write open-bus window between `read_at`
+///   (M2 rise / `/DBE` assert) and `write_at` (CPU write data settled) in
+///   `crates/nes/src/clock.rt` — 2 master clocks (0.5 dot on NTSC; 0.4 dot on
+///   PAL and Dendy; exact window boundary is `UNPINNED`). Once `data` settles
+///   at `write_at`, `t` receives `data & 0x03`, so only the single scanline fed
+///   by that dot-257 horizontal copy sees `prev_bus & 1` in `v` bit 10.
+/// - At which alignments: `early_dot` is true iff the last completed dot before
+///   `write_at` landed in `(read_at, write_at]` (`UNPINNED`). On NTSC
+///   (`read_at = 5`, `write_at = 7`, `ppu_div = 4`), steady-state alignments 2
+///   (dot at 6) and 3 (dot at 7) glitch, while alignments 0 (dot at 4) and 1
+///   (dot at 5) do not. `ppu.dot == 258` indicates dot 257's `copy_horizontal`
+///   just ran on the current rendering scanline.
+pub fn write_with_bus(
+    ppu: &mut Ppu,
+    reg: u16,
+    data: u8,
+    prev_bus: u8,
+    early_dot: bool,
+    cart: &mut Cart,
+)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+    ensures sem {
+        (ppu.new, cart.new)
+        ≡ specs.reg_write_with_bus ppu.old reg «data» prev_bus early_dot cart.old
+    }
+{
     refresh_latch(ppu, data, 0xFF);
 
     match reg & 7 {
@@ -106,6 +159,11 @@ pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart)
             }
             ppu.ctrl = data;
             ppu.t = (ppu.t & 0xF3FF) | (((data & 0x03) as u16) << 10);
+            let t = timing::region_timing(ppu.region);
+            let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+            if early_dot && ppu.dot == 258 && in_render_line && ppu.rendering_enabled() {
+                ppu.v = (ppu.v & 0x7BFF) | (((prev_bus & 0x01) as u16) << 10);
+            }
         }
         1 => {
             if ppu.warming_up {
@@ -382,13 +440,25 @@ fn write_data(ppu: &mut Ppu, data: u8, cart: &mut Cart)
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem { (ppu.new, cart.new) ≡ specs.reg_write_data ppu.old «data» cart.old }
 {
+    let t = timing::region_timing(ppu.region);
+    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+    let rendering = in_render_line && ppu.rendering_enabled();
     let addr = ppu.v & 0x3FFF;
     if addr >= 0x3F00 {
         ppu.palette[palette::mirror_index(addr)] = data & 0x3F;
     } else {
         cart.ppu_write(addr, data, &mut ppu.ciram);
     }
-    increment_v_after_data_access(ppu, cart);
+    if rendering {
+        // Defer the coarse-X and Y increment by PPUDATA_WRITE_DELAY_DOTS
+        // (UNPINNED) so it can collide with dot 257's horizontal reload or
+        // pre-render dots 280..=304's vertical reload, matching $2007 reads.
+        // https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+        // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
+        ppu.ppudata_read_pending = super::PPUDATA_PENDING_MAX;
+    } else {
+        increment_v_after_data_access(ppu, cart);
+    }
 }
 
 fn increment_v_after_data_access(ppu: &mut Ppu, cart: &mut Cart)
