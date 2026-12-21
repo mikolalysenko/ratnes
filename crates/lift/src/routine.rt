@@ -96,9 +96,52 @@ fn footprint(prg: &[u8], n: &AbsState, w: &AbsState) -> bool
     by_mode(prg, n, w, mode)
 }
 
+// A disposable index of the worklist by program counter. Links are
+// one-based, so zero ends a chain. A row is never accepted from its key:
+// the caller still tests the whole state, and every lookup is bounded.
+struct Seen {
+    heads: [usize; 4096],
+    prev: Vec<usize>,
+}
+
+fn note(seen: &mut Seen, n: &AbsState) {
+    let key = (n.regs.pc as usize) % 4096;
+    let last = seen.heads[key];
+    seen.prev.push(last);
+    seen.heads[key] = seen.prev.len();
+}
+
+fn prior(seen: &Seen, j: usize) -> usize
+    requires pos { 0 < j }
+    ensures progress { result < j }
+{
+    if j > seen.prev.len() { return j - 1; }
+    let k = seen.prev[j - 1];
+    if k < j { k } else { 0 }
+}
+
+// An earlier row may stand for a successor only if it holds every
+// concrete state of that successor. This closes loops whose number of
+// turns is unknown: their rows repeat, so the worklist stops growing.
+fn covered(ns: &[AbsState], n: &AbsState, seen: &Seen) -> bool
+    ensures sem {
+        result ≡ true → (j : ℕ) × (u : types.abs-AbsState)
+        × (get_elem? ns.now j ≡ some u) × specs.AbsStateSubsumes u n.now
+    }
+{
+    let mut j = seen.heads[(n.regs.pc as usize) % 4096];
+    while j > 0 && j <= ns.len() {
+        if ns[j - 1].subsumes(n) { return true; }
+        j = prior(seen, j);
+    }
+    false
+}
+
 // Retain the node count and map each concrete successor to Q or to
 // an entry in the extended worklist. Never assume a call terminates.
-fn route_one(q: &AbsState, n: &AbsState, returning: bool, cap: usize, ns: &mut Vec<AbsState>) -> bool
+fn route_one(
+    q: &AbsState, n: &AbsState, returning: bool, cap: usize, ns: &mut Vec<AbsState>, seen: &mut Seen,
+) -> bool
     requires room { length ns.old ≤ cap }
     ensures sem {
         result ≡ true → (length ns.new ≤ cap) × specs.ListPrefix ns.old ns.new
@@ -109,12 +152,16 @@ fn route_one(q: &AbsState, n: &AbsState, returning: bool, cap: usize, ns: &mut V
     if returning {
         return q.subsumes(n);
     }
+    if covered(ns, n, seen) { return true; }
     if ns.len() >= cap { return false; }
+    note(seen, n);
     ns.push(*n);
     true
 }
 
-fn route(q: &AbsState, outs: &[StepOut], returning: bool, cap: usize, ns: &mut Vec<AbsState>) -> bool
+fn route(
+    q: &AbsState, outs: &[StepOut], returning: bool, cap: usize, ns: &mut Vec<AbsState>, seen: &mut Seen,
+) -> bool
     requires room { length ns.old ≤ cap }
     ensures sem {
         result ≡ true → (length ns.new ≤ cap) × specs.ListPrefix ns.old ns.new
@@ -123,7 +170,7 @@ fn route(q: &AbsState, outs: &[StepOut], returning: bool, cap: usize, ns: &mut V
 {
     let mut i: usize = 0;
     while i < outs.len() {
-        if !route_one(q, &outs[i].node.st, returning, cap, ns) { return false; }
+        if !route_one(q, &outs[i].node.st, returning, cap, ns, seen) { return false; }
         i += 1;
     }
     true
@@ -159,7 +206,7 @@ fn returns(prg: &[u8], p: &AbsState, n: &AbsState, entry: bool) -> Option<bool>
 
 fn line(
     prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState, n: &AbsState,
-    head: usize, cap: usize, ns: &mut Vec<AbsState>,
+    head: usize, cap: usize, ns: &mut Vec<AbsState>, seen: &mut Seen,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
@@ -187,7 +234,7 @@ fn line(
     let leaves: Vec<InputLeaf> = Vec::new();
     let mut outs: Vec<StepOut> = Vec::new();
     if !abs_step::abs_step_instr(prg, &cur, &leaves, &mut outs) { return false; }
-    route(q, &outs, returning, cap, ns)
+    route(q, &outs, returning, cap, ns, seen)
 }
 
 fn body(prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState, cap: usize) -> bool
@@ -204,11 +251,13 @@ fn body(prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState, ca
         return false;
     }
     let mut ns: Vec<AbsState> = Vec::new();
+    let mut seen = Seen { heads: [0; 4096], prev: Vec::new() };
+    note(&mut seen, p);
     ns.push(*p);
     let mut head: usize = 0;
     while head < ns.len() {
         let n = ns[head];
-        if !line(prg, gs, p, w, q, &n, head, cap, &mut ns) { return false; }
+        if !line(prg, gs, p, w, q, &n, head, cap, &mut ns, &mut seen) { return false; }
         head += 1;
     }
     true

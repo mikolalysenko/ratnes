@@ -633,6 +633,37 @@ class LiftV3Tests(unittest.TestCase):
         self.assertRejected(check(vblank=TB_FALSE))
         self.assertRejected(check(min_until_tick=1))
 
+    def test_routine_loops_with_unknown_count(self):
+        # Every loop here repeats while an unknown byte is nonzero, so no
+        # number of turns bounds it. The rows must close on earlier rows.
+        def check(code, writes=(), cap=64):
+            rom = make_rom(bytes.fromhex("20 06 80 4c 00 80" + code), bytes.fromhex("40"))
+            height = 1000000
+            wide = dict(vblank=TB_ANY, a=(0, 0), x=(0, 0), y=(0, 0), p=(4, 4), ram=[(3, 0, 255)])
+            src = power_on_member(height, [3], [5, 2, 3, 4, 1])
+            src.update(wide, kind=KIND_UNTIL_PC, stop_pc=0x8003)
+            back = dict(src, pc=0x8003, stop_pc=0x8000, default_targets=[0])
+            pre = dict(src, h=0, kind=KIND_ZERO, default_targets=[], stop_pc=0, aux0=0)
+            post = dict(pre, pc=0x8003)
+            w = dict(all_states_member(), ram=[(a, 0, 255) for a in (*writes, 0x1FC, 0x1FD)])
+            rows = [src, back, pre, post, w, all_states_member()]
+            cert = pack_cert_v3(height, [(3, 1, 255)], rows, [pot_v3()] * len(rows),
+                                max_nodes=cap, require_dmc_silent=True)
+            return run_v3(rom, cert, args=("--contracts", "1"))
+
+        # LDA $20 / BNE back / RTS needs the JSR and one row for each.
+        wait = "a5 20 d0 fc 60"
+        self.assertAccepted(check(wait, cap=4), 1000000)
+        self.assertRejected(check(wait, cap=3))
+        # INC $21 inside the loop is a write on every turn.
+        count = "e6 21 a5 20 d0 fa 60"
+        self.assertAccepted(check(count, [0x21]), 1000000)
+        self.assertRejected(check(count))
+        # X stays zero, or counts down from zero and stores the goal value
+        # one only after 255 turns. Closing the loop must not hide that.
+        self.assertAccepted(check("a2 00 86 03 ea a5 20 d0 f9 60", [3]), 1000000)
+        self.assertRejected(check("a2 00 86 03 ca a5 20 d0 f9 60", [3], cap=4096))
+
     def test_routine_sparse_clear(self):
         # 63 stores with a known Y, at stride four. Neither the stack nor
         # bytes between the stores are part of the cleared region.

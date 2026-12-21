@@ -1527,6 +1527,8 @@ mirrors. Overestimating W loses information on return.
    ordinary instruction and DMC checks, exclude interrupts and preserve
    every RAM byte outside W. A possible tick must lead back into the same
    abstract state, including the VBlank and pending NMI fields.
+   A successor covered by an earlier row of the walk adds no row, so a loop
+   with an unknown number of turns can still close.
    The checker requires the outer return address to stay intact.
    Unsupported steps, incomplete coverage and exhaustion of `max_nodes`
    reject the hint.
