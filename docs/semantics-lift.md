@@ -1667,3 +1667,76 @@ adds `sampled=frame`. The `entry_l_min` field measures the lifted
 cost at the cut. It supplies neither a deadline nor the physical
 time of the frame sample. Only the requested RAM tests have
 a frame-boundary guarantee.
+
+#### A first-hit upper bound for a masked checkpoint
+
+```
+liftcheck reach ROM PADS '0000&03=02,0001&FF=01,0002&01=01'
+```
+
+The goal language is the same conjunction as `--expect-goals`. Use
+strictly increasing RAM addresses below $0800 and outside the stack page.
+Masks must be nonzero and the value must have no bits outside the mask.
+For a matching lower bound compare the entire predicate, program, boot
+conditions and clock. A first hit is an upper bound for *that predicate*.
+It does not establish that a winning play must cross it.
+
+The file has two controller bytes per frame, port 0 then port 1. A reset
+is never supplied. The checker uses the default boot parameters printed
+in its receipt. It samples RAM **after each complete console frame**.
+Every mask must match on the same sample. `frames` includes the first
+matching frame, `last` is its zero-based index, and `billed` counts the
+frames starting with the first Start press on either pad, inclusive.
+A match before Start has `start=none billed=0`. The movie digest covers
+the entire file, including any unused suffix. `cycles_mod64` is the
+64-bit console cycle counter at the match.
+
+[`Reach.First`](../crates/lift/specs/Reach.antt) records each supplied
+input, frame execution and earlier failed conjunction. `witness::reach`
+returns a receipt only after this execution. The parser, printed fields
+and file hashes belong to the CLI. Replay supplies an independent upper
+bound and never discharges a lower-bound coverage condition.
+
+[`R1CheckpointRange.bracket`](../crates/lift/proofs/R1CheckpointRange.antt)
+combines a checked segment chain with this first-hit receipt. It requires
+the exact same PRG and terminal goal list, with the terminal tests visible
+outside the stack. The chain's admission marker and the terminal list
+are separate arguments. The resulting interval compares a legal movie
+with arbitrary legal cycle inputs. A tight interval settles the earliest
+time of that checkpoint under this boot model. Neither command compares
+two files on behalf of the other.
+
+#### Budget for a rising interval
+
+[`R1Rise`](../crates/lift/proofs/R1Rise.antt) counts possible upward
+displacement, in fixed-point units, over at most `k` further updates.
+With downward-positive position `y`, nonnegative upward speed bound
+`u` and per-update loss at least `g`, the budget is
+
+```
+rise(0,u,g)   = 0
+rise(k+1,u,g) = u + rise(k, max(u-g,0), g)
+Clear(b,k,y,u,g)  iff  b + rise(k,u,g) <= y
+```
+
+A movement must give `y <= y' + u` and `u' <= max(u-g,0)`.
+A wait preserves the budget under the stated monotonicity conditions.
+Every launch or velocity reset needs a fresh entry proof. For instance,
+`rise(3,20,5)` is 45, so a start at `y >= 100` with `u <= 20` and
+`g >= 5` gives `Clear(55,3,y,u,g)`. The index counts updates. A console time bound also requires an update
+count versus clock proof, coverage of the initial and restart states,
+and coverage of every alternative transition.
+
+For a fixed set of slopes, `budget` uses a drift `m` and speed bands:
+
+```
+q = max(u-m,0)
+B = k*m + t * sum(max(q-j*w,0) for j in 0..n-1)
+```
+
+If `1 <= t`, `w <= g*t` and `q <= n*w`, the loss of the band term
+pays at least `q`. Decreasing `k` pays the rest. A width that divides
+the scale of the stored speed lines the breaks up with its high byte.
+For example `n=2,w=10,t=2,m=0` with `g>=5` and `u=20` costs 60 units
+at any `k`, against an exact rise of at most 50. Fewer bands need fewer
+table entries and give a weaker budget.

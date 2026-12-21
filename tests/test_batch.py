@@ -1614,3 +1614,58 @@ class SegmentTests(unittest.TestCase):
                      (*base, "--segment", "absent", "--remaining", "3"),
                      ("--via-idle", base[1], "--via-delay", "2", "--segment", "absent", "--remaining", "3")):
             self.check(tail, opts=opts)
+
+
+class ReachTests(unittest.TestCase):
+    movie = bytes(10) + bytes((8, 0)) * 2
+    goals = "0000&03=02,0001&FF=01,0002&01=01"
+
+    def replay(self, goals, pads=movie, fail=None):
+        import hashlib
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image = gated_game()
+            rom, movie = Path(tmp) / "game.nes", Path(tmp) / "pads"
+            rom.write_bytes(image)
+            movie.write_bytes(pads)
+            p = subprocess.run([lift.LIFTCHECK, "reach", rom, movie, goals],
+                               text=True, capture_output=True, timeout=10)
+        if fail is not None:
+            self.assertEqual((p.returncode, p.stdout), (1, ""), p)
+            self.assertIn(fail, p.stderr)
+            return
+        self.assertEqual((p.returncode, p.stderr), (0, ""), p)
+        verb, *fields = p.stdout.strip().split()
+        self.assertEqual(verb, "reach")
+        report = dict(field.split("=", 1) for field in fields)
+        self.assertEqual(report["goals"], goals)
+        self.assertEqual(report["prg_sha256"], hashlib.sha256(image[16:16+16384]).hexdigest())
+        self.assertEqual(report["movie_sha256"], hashlib.sha256(pads).hexdigest())
+        return report
+
+    def test_full_conjunction_first_frame(self):
+        # The third and later paid frames cannot change the first hit.
+        for movie in (self.movie, self.movie + bytes(8)):
+            r = self.replay(self.goals, movie)
+            self.assertEqual([r[k] for k in ("frames", "last", "start", "billed", "cycles_mod64")],
+                             ["7", "6", "5", "2", "206079"])
+        self.replay(self.goals, self.movie[:-2], "NoMatch")
+        # The counter is 1 on frame six. The latch first reaches 1 on seven.
+        self.replay("0000&FF=01,0001&FF=01", fail="NoMatch")
+        self.replay("0000&03=02,0001&FF=01,0002&01=00", fail="NoMatch")
+        self.replay(self.goals, self.movie + b"!", "OddLength")
+
+    def test_before_start_and_second_pad(self):
+        r = self.replay("0001&FF=00")
+        self.assertEqual((r["frames"], r["start"], r["billed"]), ("1", "none", "0"))
+        r = self.replay(self.goals, bytes((0, 8)) + self.movie[2:])
+        self.assertEqual((r["frames"], r["start"], r["billed"]), ("7", "0", "7"))
+
+    def test_bad_checkpoint(self):
+        for goals in ("", "0001&00=00", "0001&01=02", "0800&FF=00", "0100&FF=00",
+                      "0000&FF=00,", "0001&FF=01,0000&03=02", "0000&01=00,0000&02=02"):
+            with self.subTest(goals=goals):
+                self.replay(goals, fail="rejected:")

@@ -7,6 +7,7 @@
 //!       [--expect-dmc-silent 0|1|true|false] [--expect-goals ADDR&MASK=VAL,...]
 //!       [--expect-prg-len N] [--expect-prg-sha256 64HEX]
 //!   liftcheck run <rom.nes> <steps>
+//!   liftcheck reach ROM PADS ADDR&MASK=VAL,...
 //!
 //! On success prints a single line with the verified claim (exit 0);
 //! on failure prints `rejected: <reason>` on stderr (exit 1).
@@ -866,7 +867,55 @@ fn run_concrete(rom_path: &str, steps_str: &str) -> Result<String, String> {
 
 // Keep check-v3 as an alias of the regular checker. Both spellings
 // must validate the same console goals and expected claim fields.
+// A first-hit upper bound on the same masked conjunction as --expect-goals.
+// Restrict the CLI to canonical, stack-free checkpoint descriptions.
+fn run_reach(args: &[String]) -> Result<String, String> {
+    if args.len() != 5 {
+        return Err("usage: liftcheck reach ROM PADS ADDR&MASK=VAL,...".to_string());
+    }
+    let gs = parse_goals_arg(&args[4])?;
+    validate_goals_outside_stack(&gs)?;
+    let mut j = 0usize;
+    while j < gs.len() {
+        let g = gs[j];
+        if g.addr >= 2048 || g.mask == 0 || (g.val & g.mask) != g.val {
+            return Err("invalid checkpoint address, mask or value".to_string());
+        }
+        if j > 0 && g.addr <= gs[j - 1].addr {
+            return Err("checkpoint addresses must be strictly increasing".to_string());
+        }
+        j += 1;
+    }
+    let image = match fs::read(&args[2]) {
+        Ok(bytes) => bytes,
+        Err(e) => return Err(format!("cannot read rom {}: {}", args[2], e)),
+    };
+    let rom = match parse(&image) {
+        Ok(r) => r,
+        Err(e) => return Err(format!("bad rom {}: {:?}", args[2], e)),
+    };
+    validate_nrom_ntsc_rom(&image, &rom)?;
+    let raw = match fs::read(&args[3]) {
+        Ok(bytes) => bytes,
+        Err(e) => return Err(format!("cannot read pads {}: {}", args[3], e)),
+    };
+    let boot = lift::witness::Boot { alignment: 0, ane: 0xee, lxa: 0xff, reload: true };
+    let r = match lift::witness::reach(&image, &raw, boot, &gs) {
+        Ok(receipt) => receipt,
+        Err(e) => return Err(format!("reach {:?}", e)),
+    };
+    let first = if r.billed == 0 { "none".to_string() } else { format!("{}", r.frames - r.billed) };
+    let mut msg = format!("reach frames={} last={} start={} billed={} cycles_mod64={} goals={}",
+        r.frames, r.frames - 1, first, r.billed, r.cycles, format_goals(&gs));
+    msg.push_str(&format!(" prg_len={} prg_sha256={} movie_sha256={} alignment={} ane={} lxa={} reload={}",
+        rom.prg.len(), sha256_hex(&rom.prg), sha256_hex(&raw), boot.alignment, boot.ane, boot.lxa, boot.reload));
+    Ok(msg)
+}
+
 fn run(args: &[String], lower: bool) -> Result<String, String> {
+    if !lower && args.len() >= 2 && args[1] == "reach" {
+        return run_reach(args);
+    }
     if args.len() == 4 && args[1] == "run" {
         return run_concrete(&args[2], &args[3]);
     }
@@ -1181,7 +1230,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    // Keep lower-only invocations with a ROM named witness, bracket or check-v3.
+    // Keep lower-only invocations with a ROM named witness, bracket, reach or check-v3.
     let lower = args.len() == 3 || (args.len() > 3
         && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at" || args[3] == "--acc-at"
             || args[3] == "--contracts" || args[3] == "--segment" || args[3] == "--remaining" || args[3] == "--otherwise" || args[3] == "--persist"
