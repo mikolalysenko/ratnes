@@ -81,11 +81,14 @@ records the PAL and Dendy clone additions (`region2`, issue #28).
     `crates/nes/src/dma.rt` and `crates/nes/specs/Ports.antt`: `odd_cycle == false` is PUT
     (even CPU cycle from power-on; `$4017` write delay = 3; deferred `$4015` IRQ clear on
     PUT→GET) and `odd_cycle == true` is GET (odd CPU cycle; `$4017` write delay = 4).
-  - **Pulse and DMC (GET, `odd_cycle == true`):** `dmc_power_on` starts `timer_counter = 1`
-    so its even-period reloads fall on GET cycles alongside `pulse1`/`pulse2`. Verified by
-    mutating `dmc_power_on.timer_counter` to `0`, which fails AccuracyCoin `Explicit DMA Abort`
-    (`fail 2`), `Implicit DMA Abort` (`fail 2`), and `DMC Reload Timing` (`fail 1`). Also
-    checked in `tests/test_apu22.py::test_dmc_timer_reloads_on_get_cycles_matching_pulse`.
+  - **Pulse and DMC (GET, `odd_cycle == true`):** `dmc_power_on` starts `timer_counter` at the odd
+    `dmc_reset_timer = 1023`, so its even-period reloads fall on GET cycles alongside
+    `pulse1`/`pulse2`. Reset empties the timer's 9-bit LFSR, and from 0 it takes 512 APU cycles to
+    reach its reload state ([chip netlist](https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v),
+    `DPCM_FreqLFSR`). The parity was found by mutating it (then `1`) to `0`, which fails
+    AccuracyCoin `Explicit DMA Abort` (`fail 2`), `Implicit DMA Abort` (`fail 2`), and `DMC Reload
+    Timing` (`fail 1`). Also checked in
+    `tests/test_apu22.py::test_dmc_timer_reloads_on_get_cycles_matching_pulse`.
   - **Noise (`UNPINNED`, currently PUT):** `noise_power_on` stays at `timer_counter = 0`
     (reloading on PUT cycles, opposite parity from pulse and DMC) because noise state is
     unobservable through the CPU interface and `tests/test_pin_apu.py` (outside this lane's

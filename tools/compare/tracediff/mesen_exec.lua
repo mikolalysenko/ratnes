@@ -10,9 +10,10 @@
 --   RATNES_TRACE_WITH_OP     If "1", append OP:xx,yy,zz using side-effect-free nesDebug reads.
 --   RATNES_TRACE_WITH_RD     If "1", append RD:aaaa=vv for non-opcode reads inside emitted frames.
 --   RATNES_TRACE_DIGEST_OUT  Optional path to write per-frame instruction counts and FNV-1a hashes.
---   RATNES_MESEN_START       Optional "DOT/CYCLES": as the first instruction (at the reset
---                            vector) executes, set ppu.cycle = DOT and cpu.cycleCount =
---                            CYCLES once, before it is recorded (runner.py --mesen-start).
+--   RATNES_MESEN_START       Optional "DOT/CYCLES[/BITS/TIMER]": as the first instruction (at
+--                            the reset vector) executes, set ppu.cycle = DOT, cpu.cycleCount =
+--                            CYCLES and, with BITS and TIMER, the DMC's bitsRemaining and timer,
+--                            once, before it is recorded (runner.py --mesen-start).
 --   RATNES_MESEN_RESET_LEAD  Frames by which emu.reset() is requested ahead of the pad line
 --                            that carries ' reset' (default 2; runner.py --reset-lead).
 
@@ -40,12 +41,19 @@ local head_count = tonumber(head_env) or 0
 local input_offset = tonumber(offset_env) or 0
 
 local start_dot, start_cyc = nil, nil
+local start_state = nil
 if mesen_start_env and mesen_start_env ~= "" then
-  local d, c = mesen_start_env:match("^(%d+)/(%d+)$")
-  if not d then
-    error("RATNES_MESEN_START must be DOT/CYCLES, got " .. mesen_start_env)
+  local d, c, dmc = mesen_start_env:match("^(%d+)/(%d+)(.*)$")
+  local bits, timer = (dmc or ""):match("^/(%d+)/(%d+)$")
+  if not d or (dmc ~= "" and not bits) then
+    error("RATNES_MESEN_START must be DOT/CYCLES[/BITS/TIMER], got " .. mesen_start_env)
   end
   start_dot, start_cyc = tonumber(d), tonumber(c)
+  start_state = {["ppu.cycle"] = start_dot, ["cpu.cycleCount"] = start_cyc}
+  if bits then
+    start_state["apu.dmc.bitsRemaining"] = tonumber(bits)
+    start_state["apu.dmc.timer.timer"] = tonumber(timer)
+  end
 end
 
 -- Parse .pad file (RLDUTSBA order, optional |pad2, optional ' reset').
@@ -344,7 +352,7 @@ on_exec = function(addr, value)
   end
   local s = emu_get_state()
   if total_insns == 1 and start_dot then
-    emu.setState({["ppu.cycle"] = start_dot, ["cpu.cycleCount"] = start_cyc})
+    emu.setState(start_state)
     s = emu_get_state()
   end
   local pc = s["cpu.pc"]

@@ -19,6 +19,21 @@ const DMC_RATE_PAL: [u16; 16] = [
     398, 354, 316, 298, 276, 236, 210, 198, 176, 148, 132, 118, 98, 78, 66, 50,
 ];
 
+/// CPU cycles left on the timer when reset lets go of the APU, on a PUT cycle.
+///
+/// The timer is a 9-bit LFSR that never stops. While reset is held it can
+/// neither reload nor shift in a 1, so it empties to 0. From 0 it takes 512 APU
+/// cycles to reach its reload state, whatever the rate, so the first tick is
+/// the GET half of the 512th APU cycle: CPU cycle 1023, counting from 0.
+/// - Chip netlist, `DPCM_FreqLFSR`: https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v
+/// - "DMC LFSR: 0?" at power: https://www.nesdev.org/wiki/CPU_power_up_state
+///
+/// The value has to be odd: AccuracyCoin's `Explicit DMA Abort`, `Implicit DMA
+/// Abort` and `DMC Reload Timing` fail when the timer reloads on PUT cycles.
+/// UNPINNED otherwise: no test ROM measures it, and the wiki marks it with a
+/// question mark and as perhaps depending on the chip's revision.
+const DMC_RESET_TIMER: u16 = 1023;
+
 /// Delta Modulation Channel: timer, memory reader state, sample buffer,
 /// output shift register, 7-bit output level, looping, and IRQ flag.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,13 +82,9 @@ impl Dmc {
             irq_flag: false,
             loop_flag: false,
             rate_index: 0,
-            // Start at 1 so that with Apu::odd_cycle == false (PUT) at power-on,
-            // the timer (whose rates are all even) always reloads on GET cycles
-            // (odd_cycle == true), matching pulse timers.
-            // Pinned by AccuracyCoin: setting 0 fails `Explicit DMA Abort` (fail 2),
-            // `Implicit DMA Abort` (fail 2), and `DMC Reload Timing` (fail 1).
-            // https://www.nesdev.org/wiki/APU_DMC
-            timer_counter: 1,
+            // `Apu::odd_cycle` is false (PUT) at power-on and every rate is
+            // even, so the timer always reloads on GET cycles.
+            timer_counter: DMC_RESET_TIMER,
             output_level: 0,
             sample_address: 0xC000,
             sample_length: 1,
@@ -84,6 +95,27 @@ impl Dmc {
             bits_remaining: 8,
             silence: true,
         }
+    }
+
+    /// The reset line was asserted. The rate, the flags and the sample's
+    /// address and length keep their values, and `$4011` keeps its lowest bit.
+    /// The output unit starts again: reset clears the timer, the bit counter,
+    /// the shift register and the flip-flops that say the buffer and the shift
+    /// register hold data (`DPCM_FreqLFSR`, `DPCM_SampleBitCounter`,
+    /// `DPCM_SampleBuffer`, `DPCM_SampleBufferControl`).
+    /// https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v
+    /// https://www.nesdev.org/wiki/CPU_power_up_state
+    /// The timer reloads on GET cycles afterwards as before; which of the two
+    /// neighbouring ones comes first after a reset on a GET cycle is UNPINNED.
+    pub fn reset(&mut self, odd_cycle: bool)
+        ensures sem { self.new ≡ specs.dmc_reset self.old odd_cycle }
+    {
+        self.output_level &= 0x01;
+        self.timer_counter = if odd_cycle { DMC_RESET_TIMER + 1 } else { DMC_RESET_TIMER };
+        self.sample_buffer = None;
+        self.shift_register = 0;
+        self.bits_remaining = 8;
+        self.silence = true;
     }
 
     pub fn rate_value(&self) -> u16

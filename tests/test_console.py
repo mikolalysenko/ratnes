@@ -4,7 +4,7 @@ import re
 import tempfile
 import unittest
 
-from harness import ines, ratnes
+from harness import DMC_PHASE_DELAY, ines, ratnes
 
 TRACE_LINE = re.compile(
     r"^([0-9A-F]{4})\s+A:([0-9A-F]{2}) X:([0-9A-F]{2}) Y:([0-9A-F]{2}) "
@@ -371,7 +371,8 @@ class ConsoleDmaTests(unittest.TestCase):
         # APU cycle as a load DMA, post-mid-1990 RP2A03G/H (unexpected-dmc-reload 1)
         # performs an extra 4-cycle reload DMA; earlier chips (0) perform none.
         def build_rom(nops_before):
-            code = bytearray([
+            code = bytearray(DMC_PHASE_DELAY)
+            code.extend([
                 0xA9, 0x0F,          # LDA #$0F (rate 54, non-looping)
                 0x8D, 0x10, 0x40,    # STA $4010
                 0xA9, 0x00,          # LDA #$00 ($C000, 1 byte)
@@ -397,11 +398,11 @@ class ConsoleDmaTests(unittest.TestCase):
         deltas_off = {}
         for nops in range(70, 96):
             rom_bytes, sta2_pc, end_pc = build_rom(nops)
-            on_rows = {r["pc"]: r["cyc"] for r in self._run_movie_trace(rom_bytes, [], 1500)}
+            on_rows = {r["pc"]: r["cyc"] for r in self._run_movie_trace(rom_bytes, [], 2522)}
             off_rows = {
                 r["pc"]: r["cyc"]
                 for r in self._run_movie_trace(
-                    rom_bytes, ["power-on.unexpected-dmc-reload 0"], 1500,
+                    rom_bytes, ["power-on.unexpected-dmc-reload 0"], 2522,
                 )
             }
             deltas_on[nops] = on_rows[end_pc] - on_rows[sta2_pc]
@@ -423,7 +424,8 @@ class ConsoleDmaTests(unittest.TestCase):
         def measure(use_jsr):
             results = []
             for nops in range(70, 96):
-                code = bytearray([
+                code = bytearray(DMC_PHASE_DELAY)
+                code.extend([
                     0xA9, 0x0F,          # LDA #$0F
                     0x8D, 0x10, 0x40,    # STA $4010
                     0xA9, 0x00,          # LDA #$00
@@ -446,7 +448,7 @@ class ConsoleDmaTests(unittest.TestCase):
                     code.extend([0xEA, 0xEA, 0xEA])
                     end_pc = 0x8000 + len(code)
                 code.extend([0xEA])
-                rows = {r["pc"]: r["cyc"] for r in self._run_movie_trace(_stub_rom(code), [], 1500)}
+                rows = {r["pc"]: r["cyc"] for r in self._run_movie_trace(_stub_rom(code), [], 2522)}
                 results.append(rows[end_pc] - rows[sta2_pc])
             return results
 

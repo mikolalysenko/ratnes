@@ -62,7 +62,7 @@ differing instruction.
 
 **The 64 published runs and the 7 commercial rechecks:** 20 in (a), 8 in (b), 5 in (c), 36 in (d), 2 in (x). Every lead that is a first
 split is found at the matched start (`19/8`). N1 is the first split of 32 of the 36 lead
-runs, and NESdev sides with ratnes on it; the others are D1 (`#4543`), V1 (`#4940`), S1
+runs, and NESdev sides with ratnes on it; the others are D1 (`#4543`, since fixed), V1 (`#4940`), S1
 (`#4610`) and R1 (`#1719`). "Frames" in the two start columns counts the differing samples
 outside the stack page. Class (b) needs every same-start pairing (Section 0.2); a run marked
 "(b), `19/8` only" matches at `19/8` but its `19/7` pairing was not run (only the runs of
@@ -205,10 +205,12 @@ Section 0.2 had one).
    reset handler's first write shows at frame 5, 4 and 3 at leads 0, 1 and 2 (frame 6 before the
    fix); a reset on line 2 at lead 2 shows at frame 1, and one on line 1 is counted. Mocked test:
    a `.bk2` pad gets lead 1, any other lead 2.
-3. **`--mesen-start DOT/CYCLES` or `ratnes`** sets Mesen's PPU dot and CPU cycle count once, at the
-   first reset-vector instruction (`19/8` = the start that matched ratnes's default power-on
-   instruction for instruction on *Super Mario Bros.*; Mesen's own is `25/7`). It is a measured
-   correspondence, not a hardware value.
+3. **`--mesen-start DOT/CYCLES[/BITS/TIMER]` or `ratnes`** sets Mesen's PPU dot and CPU cycle count
+   once, at the first reset-vector instruction (`19/8` = the start that matched ratnes's default
+   power-on instruction for instruction on *Super Mario Bros.*; Mesen's own is `25/7`), and with
+   four numbers the DMC's bits left and timer too. `ratnes` is `19/8/8/1016`; in the tables below,
+   made before D1 was explained, it was `19/8`. It is a measured correspondence, not a hardware
+   value.
 4. **Strict *Super Mario Bros.* end** (`compare_multi.check_smb_ending`, `published.py`): the
    three-byte clock end of [optimality.md](optimality.md) (mode, world and level in one sample); the
    old mode-and-world pair is reported separately as `smb_end_pair` / `legacy_pair`.
@@ -521,28 +523,30 @@ first N1, and the digests cannot either, because an N1 shifts the instruction co
 of the run. So N1 is the first differing instruction of each; that their later RAM differences
 all descend from it is believed, not shown.
 
-**D1. The DMC's first sample fetch after a restart.** *Teenage Mutant Ninja Turtles* `#4543`,
-frame 264: the game stops the DMC (`$4015`), sets rate 15 (`$4010`, 54 CPU cycles a bit), address
-and length, and starts it again (`$4015 = $1F`). The streams stay identical through the writes;
-the next DMC DMA lands 54 to 57 CPU cycles (one bit period) earlier in ratnes than in Mesen, takes
-4 cycles in ratnes and 3 in Mesen (the other GET/PUT half), and every later fetch keeps the
-offset until the PCs part. [APU DMC](https://www.nesdev.org/wiki/APU_DMC): "The output unit runs
-regardless the sample playback is happening or not", "whether the sample buffer is empty or not
-determines if the new byte cycle starts", "the sample playback does not begin immediately after
-you toggle the bit in `$4015`" and "it can take maximum of 8 timer clocks until the shift
-register is ready". So the first fetch after the restart waits for the output unit's count in
-progress, and when it comes depends on the timer and bit counter left from before. The page does
-not say whether a `$4010` rate written during a count takes effect at once or at the timer's
-next reload, which is where a one-period difference would come from. **Unresolved**; no test ROM
-in the library pins a rate change during a count.
+**D1. The DMC's first sample fetch after a restart: the timer's phase at power-on.** *Teenage
+Mutant Ninja Turtles* `#4543`, frame 264: the game stops the DMC (`$4015`), sets rate 15 (`$4010`,
+54 CPU cycles a bit), address and length, and starts it again (`$4015 = $1F`). The streams stay
+identical through the writes; the next DMC DMA landed 54 to 57 CPU cycles (one bit period) earlier
+in ratnes than in Mesen, and every later fetch kept the offset until the PCs parted. Three long
+*The Legend of Zelda* runs, `#4715` (frame 1,934), `#3232` (2,569) and `#4767` (2,570), part the
+same way after a restart at rate 15.
 
-Three long *The Legend of Zelda* runs, `#4715` (frame 1,934), `#3232` (2,569) and `#4767`
-(2,570), first part in a similar place. The game writes `$4011`, sets rate 15 (`$4010 = $0F`),
-address and length, then stops and restarts the DMC (`$4015 = $0F`, then `$1F`); the windows
-open in step, and about 600 CPU cycles after the restart ratnes takes a 4-cycle DMC DMA during
-an instruction that Mesen executes without one, which leaves ratnes 4 cycles behind for the 63
-instructions the comparison looks ahead. Listed under D1 because it is DMC DMA timing after a
-restart at rate 15; that it has `#4543`'s cause is not shown. **Unresolved.**
+[APU DMC](https://www.nesdev.org/wiki/APU_DMC): the output unit runs whether or not a sample
+plays, so the first fetch after a restart waits for the count in progress, and when it comes
+depends on where the timer has stood since power-on. The two emulators started that timer
+differently, and neither start was the chip's: ratnes at 1 CPU cycle before the first tick, Mesen
+at 427. The 2A03's timer is a 9-bit shift register that reset empties
+([`DPCM_FreqLFSR`](https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v)); from there
+it takes 512 APU cycles, 1,024 CPU cycles, to its first tick, and it then gives all 16 rates of
+the published table. BizHawk's source uses 1,020, "confirmed in VisualNES". ratnes now starts at
+1,023 (`DMC_RESET_TIMER`, [nondeterminism.md](nondeterminism.md)).
+
+**Cause shown.** With the new phase, and Mesen started at the same one (`--mesen-start ratnes`,
+Section 0.1 item 3), windows of eight frames around the four splits have no differing
+instruction: `#4543` 37,654 instructions, `#3232` 37,508, `#4767` 37,476, and `#4715` 37,513, where
+ratnes's stream ends. With Mesen's own DMC phase (`19/8`) all four windows part again. The runs
+have not been compared again in full, so the results table still gives the figures of the old
+phase.
 
 **V1. `$6000-$6FFF` on a VRC2 board without RAM.** *Konami Wai Wai World* (mapper 23, iNES 1.0
 header) reads `$6000`: ratnes returns `$00`, Mesen `$60`. With a plain iNES header ratnes cannot

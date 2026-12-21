@@ -137,11 +137,11 @@ def stepped_counts(dot_offset, alignment):
 def boot_row(get, dot_offset, alignment):
     # The machine as `Nes::power_on` leaves it, before its first cycle. The
     # APU (odd_cycle, frame.cycle, dmc.timer_counter) is the power-on APU,
-    # (false, 0, 1), clocked once when the first cycle is a GET: the parity
+    # (false, 0, 1023), clocked once when the first cycle is a GET: the parity
     # flips, the frame counter counts one cycle, and the DMC timer counts
     # down (`Apu::power_on_with_phase`, spec `apu_power_on_phase`). Then
     # the clock's `ppu_wait` and the PPU's scanline and dot.
-    apu = (True, 1, 0) if get else (False, 0, 1)
+    apu = (True, 1, 1022) if get else (False, 0, 1023)
     fields = apu + (first_wait(alignment), 0, lead_dots(dot_offset))
     text = " ".join(str(f).lower() for f in fields)
     return f"boot {str(get).lower()} {dot_offset} {alignment} {text}"
@@ -198,7 +198,7 @@ def without_phase(row):
 
 # (odd_cycle, frame.cycle, dmc.timer_counter) with only odd_cycle flipped, as
 # this test once set it by hand: a state no launch reaches.
-OLD_FLIPPED = ("true", "0", "1")
+OLD_FLIPPED = ("true", "0", "1023")
 
 
 def boot_apu(row):
