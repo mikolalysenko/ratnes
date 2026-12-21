@@ -2611,3 +2611,20 @@ the implication from victory to the certified goal. The shift bytes
 are unconstrained only at launch. The theorem keeps the standard
 strobe, output-enable and controller timing and leaves every other
 power-on hypothesis intact.
+
+### Periodic countdowns
+
+`R1Periods.prepend` extends an existing `R1Potential.Plan` with a region
+whose remaining price is `max(0, phase + periods * p - offset)`. Each
+observation may have several valid descriptions. A suffix credit may be
+included in the phase before truncation. For an internal step, bound the
+number of periods lost by a wrap count and pay for the same wraps in the
+phase comparison. These tests use the actual `tick_cost`, including a zero
+charge on an unbilled event. The period, observation relation and offset
+are supplied by the proof author.
+
+A step leaving the region has to cover its remaining price with the
+original plan or pay the entire balance on that step. Every positive row
+must establish safety and exclude the goal, including intermediate
+updates. The construction gives no period or reachability fact for any
+specific program.
