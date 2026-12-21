@@ -2,7 +2,7 @@
 --   RATNES_PIC_OUT    output file: each picture as 61440 little-endian 24-bit colours
 --   RATNES_PIC_FRAMES comma-separated 1-based frame numbers, ascending
 --   RATNES_PIC_START  comma-separated FIRST-LAST frame ranges that hold Start
---   RATNES_MESEN_START  "DOT/CYCLES", as in trace.lua
+--   RATNES_MESEN_START  "DOT/CYCLES[/BITS/TIMER]", as in trace.lua
 local out = assert(io.open(os.getenv("RATNES_PIC_OUT"), "wb"))
 local want, last = {}, 0
 for f in os.getenv("RATNES_PIC_FRAMES"):gmatch("%d+") do
@@ -14,12 +14,18 @@ for a, b in os.getenv("RATNES_PIC_START"):gmatch("(%d+)-(%d+)") do
   holds[#holds + 1] = { tonumber(a), tonumber(b) }
 end
 
-local dot, cyc = (os.getenv("RATNES_MESEN_START") or ""):match("^(%d+)/(%d+)$")
+local dot, cyc, dmc = (os.getenv("RATNES_MESEN_START") or ""):match("^(%d+)/(%d+)(.*)$")
 if dot then
+  local state = { ["ppu.cycle"] = tonumber(dot), ["cpu.cycleCount"] = tonumber(cyc) }
+  if dmc ~= "" then
+    local bits, timer = dmc:match("^/(%d+)/(%d+)$")
+    state["apu.dmc.bitsRemaining"] = assert(tonumber(bits), "bad RATNES_MESEN_START")
+    state["apu.dmc.timer.timer"] = tonumber(timer)
+  end
   local ref = nil
   ref = emu.addMemoryCallback(function()
     if ref == nil then return end
-    emu.setState({ ["ppu.cycle"] = tonumber(dot), ["cpu.cycleCount"] = tonumber(cyc) })
+    emu.setState(state)
     emu.removeMemoryCallback(ref, emu.callbackType.exec, 0, 0xFFFF)
     ref = nil
   end, emu.callbackType.exec, 0, 0xFFFF)

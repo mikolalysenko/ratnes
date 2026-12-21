@@ -28,6 +28,11 @@ DMC_RATE_PAL = [
 ]
 
 
+# Reset leaves the DMC timer 1023 cycles from its first tick (crates/apu/src/dmc.rt).
+# After this many the tick is on the next GET cycle and the output unit is untouched.
+TO_FIRST_DMC_TICK = "c 1022"
+
+
 def _run_apu(commands, pal=False):
     args = [APUCHECK]
     if pal:
@@ -98,6 +103,7 @@ class PalTablePinTests(unittest.TestCase):
         for idx, period in enumerate(table):
             with self.subTest(index=idx, period=period):
                 cmds = [
+                    TO_FIRST_DMC_TICK,
                     "w 4011 40",  # output_level = 64
                     f"w 4010 {idx:02X}",
                     "w 4012 00",

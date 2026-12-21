@@ -77,6 +77,12 @@ differences that ratnes currently fixes to the commonest NTSC console:
 - Controller `/OE` deduplication (`$4016`/`$4017` consecutive reads clock once, matching US NES /
   AV Famicom rather than Famicom).
 - DMC load DMA delay of 2 APU cycles (common revision, vs. 3 APU cycles on rare revisions).
+- The DMC's timer after power-on and reset. Reset empties its LFSR on the RP2A03G, which puts the
+  first tick 512 APU cycles later (`DMC_RESET_TIMER` in `crates/apu/src/dmc.rt`: the chip netlist's
+  [`DPCM_FreqLFSR`](https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v), which also
+  reproduces the sixteen NTSC rates). [`CPU_power_up_state`](https://www.nesdev.org/wiki/CPU_power_up_state)
+  has "0? (revision-dependent?)" for the LFSR at power and "?" after a reset, so another revision
+  may keep its count through a reset. `UNPINNED` but for its parity.
 - `SH*` (`$93`/`$9B`/`$9C`/`$9E`/`$9F`) high-byte corruption formula (AND with `A & X & (H + 1)`).
 - `$4016`/`$4017` open-bus upper 3 bits (bits 7–5 open bus, bits 4–0 driven).
 - Dendy clone UA6527P / UM6561xx-2 DMC status bit cleared 1 APU cycle later than on RP2A03
