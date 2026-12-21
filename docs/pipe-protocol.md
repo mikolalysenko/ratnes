@@ -132,16 +132,36 @@ Steps `<count>` CPU cycles (decimal `u64`) via `Nes::cycle` with `want_audio = f
 Steps through a non-empty sequence of 1 to 1000 controller input records encoded as contiguous
 4-hex-digit `<pad0><pad1>` pairs (no spaces). Each record is held via `Nes::cycle` with `reset = false` and `want_audio = false` until either a
 vertical blank starts (`frames` advances) or the external controller strobe pin (`ports.out_strobe`)
-transitions from high to low. If `$4016.0` was cleared on a PUT cycle and `ports.out_strobe` falls
-on the following GET cycle together with a vertical blank, two records are consumed (if at least
-two remain): one ended by the strobe and the next ended by the vertical blank. Stops early after
-the first record that reaches a vertical blank boundary, or when all records in the command have
-been consumed. Not recorded into `--record`.
+transitions from high to low. Stops early after the first record that reaches a vertical blank
+boundary, or when all records in the command have been consumed. Not recorded into `--record`.
 
 - Reply: `ok subframe <consumed> <vblank> <stepped_cycles> <frames> <cycles> <scanline> <dot> <PC>\n`
   where `<consumed>` is the number of records consumed, `<vblank>` is `1` if the command stopped on
   a vertical blank boundary and `0` otherwise, `<stepped_cycles>` is the CPU cycles executed by
   this command, and `<PC>` is the CPU program counter in 4 uppercase hex digits.
+
+**A strobe that ends as a vertical blank starts.** If `$4016.0` was cleared on a PUT cycle and
+`ports.out_strobe` falls on the following GET cycle together with a vertical blank, that cycle ends
+two records: the strobe ends the record being held, and the vertical blank ends the next record,
+after zero cycles, so that record never reaches the console. The command consumes that next record
+if it has one. If it has none, the record is *owed*: the next `step_subframe` consumes its first
+record for it, for zero cycles, before stepping, and counts it in `<consumed>`. Either way the
+records that drive the console, and the machine state after each, do not depend on how a client
+splits its records into commands.
+
+- A command that holds only the owed record replies `ok subframe 1 0 0 ...`: the vertical blank
+  that ended that record was reported by the command before.
+- These commands drop an owed record: `step`, `step_n`, `step_cycles`, `step_movie` and `reset`
+  once their arguments are valid (`step_n 0` and `step_cycles 0` too, though they step nothing),
+  and `load` once the state is restored. An error reply changes nothing, and `ppu`, `peek`, `time`,
+  `hash`, `movie`, `palette` and `save` keep it.
+- `save` does not write an owed record into the state file, and `load` drops it: a client that
+  saves where a record is owed and later loads that state must skip that record itself.
+- The reply does not say which records ran zero cycles. To find out whether a record was the owed
+  one, send it alone: its reply has `<stepped_cycles>` `0` exactly when it was. Every other
+  record drives at least one cycle, except a next record that the command itself consumed as
+  above, which is always its last. `tools/compare/subframe/replay.py` sends each record that holds
+  Start alone until one has driven the console, for that reason.
 
 ### `ppu`
 
