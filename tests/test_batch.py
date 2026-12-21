@@ -73,6 +73,69 @@ class BatchTests(unittest.TestCase):
         self.compare(gated_game(), gated_cert(), True, expected_lower())
         self.compare(lift.counter_rom(n=3), counter(2048), True)
 
+    def test_any_initial_shifts(self):
+        rom = lift.counter_rom(n=3)
+        opts = ("--expect-shifts", "any")
+        # The initial row is last. Checking row zero would incorrectly
+        # accept both negative single-bit restrictions.
+        for mask0, mask1 in ((0, 0), (1, 0), (0, 128), (255, 255)):
+            root = lift.power_on_member(h=3, targets=[1])
+            root["shift0"] = (0, mask0)
+            root["shift1"] = (0, mask1)
+            raw = lift.pack_cert(3, [(1, 1, 255)], [
+                lift.all_states_member(),
+                lift.nmi_entry_member(h=2, count_val=0, targets=[2]),
+                lift.nmi_entry_member(h=1, count_val=1, targets=[0]),
+                root,
+            ], init_member=3, all_states_idx=0)
+            base = lift.run_liftcheck(rom, raw)
+            self.assertEqual(base.returncode, 0, base.stderr)
+            self.assertNotIn("initial_shifts", base.stdout)
+            meta, pages = pack(raw)
+            for extra in ((), ("--jobs", "1"), ("--jobs", "2")):
+                for packed in (False, True):
+                    with self.subTest(masks=(mask0, mask1), args=extra, packed=packed):
+                        args = opts + extra
+                        got = (invoke(rom, meta, pages, *args) if packed
+                               else lift.run_liftcheck(rom, raw, args))
+                        if mask0 or mask1:
+                            self.assertEqual(got.returncode, 1, got.stderr)
+                            self.assertFalse(got.stdout)
+                            self.assertIn("shift", got.stderr)
+                        else:
+                            self.assertEqual(got.returncode, 0, got.stderr)
+                            self.assertEqual(got.stdout.strip(), base.stdout.strip() + " initial_shifts=any")
+
+    def test_any_initial_shifts_from_start(self):
+        rom, raw = gated_game(), gated_cert()
+        meta, pages = pack(raw)
+        opts = ("--expect-shifts", "any", "--expect-bound", "2", "--expect-flags", "3",
+                "--expect-dmc-silent", "1", "--expect-goals", "0001&FF=01", "--expect-clock")
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                got = invoke(rom, meta, pages, *opts, "from-start", "--jobs", jobs)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertEqual(got.stdout.strip(), expected_lower() + " initial_shifts=any")
+                wrong = lift.run_liftcheck(rom, raw, opts + ("from-power-on", "--jobs", jobs))
+                self.assertEqual(wrong.returncode, 1, wrong.stderr)
+                self.assertFalse(wrong.stdout)
+                self.assertIn("clock convention differs", wrong.stderr)
+
+    def test_shift_option_requires_a_valid_v1_check(self):
+        opts = ("--expect-shifts", "any")
+        duplicate = lift.run_liftcheck(lift.counter_rom(n=3), counter(2), opts + opts)
+        self.assertEqual(duplicate.returncode, 2, duplicate.stderr)
+        self.assertFalse(duplicate.stdout)
+        self.assertEqual(duplicate.stderr.strip(), "rejected: duplicate option: --expect-shifts")
+        for raw, args in ((counter(2), ("--expect-shifts", "0")),
+                          (redirected(1), opts), (redirected(2), opts + ("--jobs", "2"))):
+            got = lift.run_liftcheck(lift.counter_rom(n=3), raw, args)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertFalse(got.stdout)
+        bad = lift.run_liftcheck(gated_game(5), affine_cert(5), opts)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("needs a v1 certificate", bad.stderr)
+
     def test_affine(self):
         rom = gated_game(5)
         for raw in (affine_cert(5), affine_cert(5, bound=6), affine_cert(5)[:-1]):

@@ -2546,3 +2546,62 @@ state. It still needs a goal implied by the victory predicate. The
 unchanged startup model and the upper witness remain separate.
 This is a bound for a larger family of modeled initial conditions,
 without a claim about how a specific controller powers up.
+
+### Combining independent checkpoint bounds
+
+`R1ByteMask.unite` takes eight lower bounds on single-bit conditions
+at one visible address, with a common activation predicate and clock.
+When that predicate holds below the limit, all the bits must be zero.
+The byte-width premise follows from the lifted path and the initial
+RAM. A zero mask on the high bits of an unrestricted natural number
+would not have implied that its value was zero.
+
+`checked` allows a separate accepted certificate for each bit.
+The query must imply the checked goal. The eight proofs need not use
+the same abstraction or partition. An application can also supply
+`GameBoundSafe` directly for the nonzero test.
+
+`R1MaskListed.prefix` turns two such bounds into a statement about
+the entire supplied sequence of physical calls. Every active key on
+a cheap prefix is the single pair of zero bytes. `movie` handles
+a winning movie with that same restriction. It checks the closing
+observation using the frame-end theorem. A cheap score by itself
+does not imply a cheap budget after the tick. A larger table would
+need a joint restriction on the pair to prevent mixing the first
+byte of one entry with the second byte of another.
+
+### Extending a checked table after its last member
+
+`R1Append.extend` reuses all the members of an earlier accepted V1
+certificate when the identical member records remain at identical
+indices and the effective RAM table is unchanged. A new goal must
+imply the old goal. A new requirement for sample DMA silence must
+already have held for the old check. Both certificates concern the
+same program. The proof transports zero, split and stepped rows.
+Old rows may still refer to any of the old rows, including themselves.
+
+The new initial member and bound may differ. The enlarged table
+needs structural validation, an all-states check, initial coverage
+and `MemberOk` for every appended index. Copying a header, a digest
+or a previous acceptance line supplies none of these. The theorem
+uses the old table's acceptance proof, with a stronger type than a
+bare numerical bound. The standalone command still checks every row.
+
+### Requesting a bound for all initial controller shifts
+
+The V1 lower-bound command accepts `--expect-shifts any` with raw or
+packed data and either worker count. Success adds `initial_shifts=any`
+to its usual output. The default command and output are unchanged.
+Requiring this option for a certificate with either mask nonzero, a
+different version, a duplicate option or a value other than `any`
+fails. A vacuous bound is still vacuous.
+
+`batch.free_shifts` checks the parsed initial member before the two
+lanes process the same immutable plan. `batch.conclude` retains the
+ordinary result and additionally supplies `Uniform` under the two
+mask checks. It includes the accepted table, its two masks, goal,
+clock and DMC requirement. `R1Seeded.claim` uses this evidence with
+the implication from victory to the certified goal. The shift bytes
+are unconstrained only at launch. The theorem keeps the standard
+strobe, output-enable and controller timing and leaves every other
+power-on hypothesis intact.

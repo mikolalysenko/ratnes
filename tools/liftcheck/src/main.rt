@@ -2,7 +2,7 @@
 //! iNES / NES 2.0 cartridge image using the proved checker in `crates/lift`.
 //!
 //! Usage:
-//!   liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-bound N]
+//!   liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-shifts any] [--expect-bound N]
 //!       [--expect-clock from-start|from-power-on] [--expect-flags N]
 //!       [--expect-dmc-silent 0|1|true|false] [--expect-goals ADDR&MASK=VAL,...]
 //!       [--expect-prg-len N] [--expect-prg-sha256 64HEX]
@@ -418,6 +418,7 @@ struct ExpectOpts {
     prg_sha256: Option<String>,
     blocks: Option<String>,
     jobs: Option<u8>,
+    any_shifts: bool,
     carry: Vec<u8>,
 }
 
@@ -477,6 +478,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         prg_sha256: None,
         blocks: None,
         jobs: None,
+        any_shifts: false,
         carry: Vec::new(),
     };
     let mut i: usize = 3;
@@ -498,6 +500,12 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
                 return Err("expected one --jobs 1 or --jobs 2".to_string());
             }
             opts.jobs = Some(if val == "1" { 1 } else { 2 });
+        } else if key == "--expect-shifts" {
+            check_not_dup(opts.any_shifts, key)?;
+            if val != "any" {
+                return Err("expected --expect-shifts any".to_string());
+            }
+            opts.any_shifts = true;
         } else if key == "--expect-bound" {
             check_not_dup(opts.bound_t.is_some(), key)?;
             let b = parse_u32_dec(val, 0xFFFF_FFFF)?;
@@ -687,7 +695,7 @@ fn run(args: &[String], lower: bool) -> Result<String, String> {
 fn run_lower(args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err(
-            "usage: liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
+            "usage: liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-shifts any] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
                 .to_string(),
         );
     }
@@ -709,7 +717,10 @@ fn run_lower(args: &[String]) -> Result<String, String> {
     };
     let pair = opts.jobs == Some(2);
     let v1 = cert_bytes.len() >= 6 && cert_bytes[4] == 1 && cert_bytes[5] == 0;
-    let mode = pair || !opts.carry.is_empty();
+    let mode = pair || !opts.carry.is_empty() || opts.any_shifts;
+    if !v1 && opts.any_shifts {
+        return Err("--expect-shifts needs a v1 certificate".to_string());
+    }
     if !v1 && !opts.carry.is_empty() {
         return Err("--carry-at needs a v1 certificate".to_string());
     }
@@ -719,21 +730,30 @@ fn run_lower(args: &[String]) -> Result<String, String> {
             Err(e) => return Err(format!("cannot read blocks {}: {}", path, e)),
         };
         if mode {
-            parallel::verify(&rom.prg, &cert_bytes, &pages, false, &opts.carry, pair)
+            parallel::verify(&rom.prg, &cert_bytes, &pages, false, &opts.carry, pair, opts.any_shifts)
         } else {
             lift::cert_packed::verify_packed_claim(&rom.prg, &cert_bytes, &pages)
         }
     } else if mode && v1 {
-        parallel::verify(&rom.prg, &cert_bytes, &cert_bytes, true, &opts.carry, pair)
+        parallel::verify(&rom.prg, &cert_bytes, &cert_bytes, true, &opts.carry, pair, opts.any_shifts)
     } else {
         verify_certificate_v3_claim(&rom.prg, &cert_bytes)
     };
     let claim = match checked {
         Ok(c) => c,
-        Err(e) => return Err(err_reason(e).to_string()),
+        Err(e) => {
+            if opts.any_shifts && e == CertError::BadInitMember {
+                return Err("initial member must cover power-on with both shift masks zero".to_string());
+            }
+            return Err(err_reason(e).to_string());
+        }
     };
     check_expect_opts(&opts, &claim, prg_len, &prg_sha)?;
-    Ok(format_claim(&claim, prg_len, &prg_sha))
+    let line = format_claim(&claim, prg_len, &prg_sha);
+    if opts.any_shifts {
+        return Ok(format!("{} initial_shifts=any", line));
+    }
+    Ok(line)
 }
 
 fn main() -> ExitCode {
