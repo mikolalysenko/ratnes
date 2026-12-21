@@ -2,6 +2,7 @@
 import unittest
 
 import test_liftcheck as lift
+from test_liftcheck_pot import pack_cert_v2, pot_const
 from test_packed import counter, invoke
 from test_witness import affine_cert, expected_lower, gated_cert, gated_game
 from tools.liftcheck.pack import pack
@@ -131,7 +132,7 @@ class CarryTests(unittest.TestCase):
         self.assertIn("needs a v1 certificate", r.stderr)
 
 
-def straight(code, target, *, source=None, elapsed=0):
+def straight(code, target, *, source=None, elapsed=0, v2=False):
     """One non-root obligation, kept independent of reset and its optional tick."""
     start = 0x8040
     stop = start + len(code)
@@ -148,6 +149,10 @@ def straight(code, target, *, source=None, elapsed=0):
         min_until_tick=100 - elapsed, ram=[(1, 0, 255)],
     )
     want.update(target)
+    if v2:
+        members = [initial, extra, want, lift.all_states_member()]
+        return rom, pack_cert_v2(1, [(1, 1, 255)], members, [pot_const()] * len(members),
+                                 require_dmc_silent=True)
     raw = lift.pack_cert(1, [(1, 1, 255)], [initial, extra, want, lift.all_states_member()],
                          require_dmc_silent=True)
     return rom, raw
@@ -167,6 +172,60 @@ class StraightTests(unittest.TestCase):
                 self.assertEqual(r.stdout, "")
                 if reason is not None:
                     self.assertIn(reason, r.stderr)
+
+    def check_edge(self, accepted, base, index, target, *, elapsed=7, op=0xB9, ram=None):
+        # A trailing NOP forces the instruction's successor to be used.
+        code = bytes((op, base & 255, base >> 8, 0xEA))
+        src = {"x" if op in (0xBD, 0xFE) else "y": index}
+        if ram is not None:
+            src["ram"] = ram
+        self.check_step(accepted, code, target, elapsed=elapsed, source=src)
+        rom, raw = straight(code, target, source=src, elapsed=elapsed, v2=True)
+        r = lift.run_liftcheck(rom, raw)
+        self.assertEqual(r.returncode, 0 if accepted else 1, r.stderr)
+        if accepted:
+            self.assertTrue(r.stdout.startswith("accepted 1 "), r.stdout)
+        else:
+            self.assertIn("rejected:", r.stderr)
+            self.assertEqual(r.stdout, "")
+
+    def test_indexed_read_wrap(self):
+        # Y in {0,16} reads $fff0 ($ea in this ROM) or $0000 ($eb).
+        # In the second case a dummy read of $ff00 precedes the RAM read.
+        ram = [(0, 0xEB, 255), (1, 0, 255)]
+        post = dict(a=(0xEA, 0xFE))
+        for op in (0xB9, 0xBD):
+            with self.subTest(op=op):
+                kw = dict(op=op, ram=ram)
+                self.check_edge(True, 0xFFF0, (0, 239), post, **kw)
+                self.check_edge(False, 0xFFF0, (0, 239), post, elapsed=6, **kw)
+                for exact in (0xEA, 0xEB):
+                    self.check_edge(False, 0xFFF0, (0, 239), dict(a=(exact, 255)), **kw)
+        # Both possible operands are in RAM. A masked byte must stay masked.
+        ram = [(0, 0, 0xF8), (1, 0, 255)]
+        self.check_edge(True, 0xFFF0, (16, 254), dict(a=(0, 0xF8)), ram=ram)
+        self.check_edge(False, 0xFFF0, (16, 254), dict(a=(0, 255)), ram=ram)
+        self.check_edge(False, 0xFFF0, (16, 254), {}, elapsed=6, ram=ram)
+
+    def test_indexed_read_last_page(self):
+        # The high byte alone cannot determine whether there is a carry.
+        for elapsed in (5, 6):
+            self.check_edge(elapsed == 6, 0xFF9A, (0, 254), dict(a=(0xEA, 255)),
+                            elapsed=elapsed)
+        ram = [(1, 0, 255), (0x700, 0xA0, 255), (0x701, 0xA1, 255)]
+        self.check_edge(True, 0x1F00, (0, 254), dict(a=(0xA0, 254)), ram=ram, elapsed=6)
+        self.check_edge(False, 0x1F00, (0, 254), dict(a=(0xA0, 255)), ram=ram, elapsed=6)
+
+    def test_indexed_read_unsupported(self):
+        # Keep the target weak enough to accept any value or cycle count.
+        for base, idx in ((0x1FFF, (0, 254)), (0x4015, (0, 254)), (0x4020, (0, 254)),
+                          (0x7FFF, (1, 253))):
+            # In the last case both effective addresses are PRG, but
+            # the preliminary reads of $7f00 and $7f02 are unmapped.
+            with self.subTest(base=base):
+                self.check_edge(False, base, idx, {}, elapsed=100)
+        for op in (0x99, 0xFE):
+            self.check_edge(False, 0xFFF0, (0, 239), {}, elapsed=100, op=op)
 
     def test_register_run(self):
         # LDA #$81, ASL A, TAX, INX, TAY, CLC, ADC #8, NOP.
