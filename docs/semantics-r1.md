@@ -2094,3 +2094,30 @@ the execution history. No converse about arbitrary RAM, first-hit
 assumption for the broader event, or level restriction on competing
 finishes is needed. An event sampled inside a frame would require
 its own relation to the clock.
+
+### Two prices in a bonus room
+
+`R1Room` gives local arithmetic lemmas for a candidate 21-step price grid.
+Let `q` count elapsed timer steps, `b` the displayed countdown as an integer,
+`r` its subtimer, `u` a remaining travel estimate and `w` the phase. Under
+`q + r + 24b = 9600` and `0 ≤ r ≤ 24`, `linear` turns the comparison
+
+    850 + w + floor((u + 47 - r) / 24) ≤ b + q + u
+
+into `24(451 + w) ≤ 23(q + u)`. The shifted floor handles `u = 0, r = 24`
+without signed division. For `13 ≤ w ≤ 17`, `window` reduces it further to
+`472 + w ≤ q + u`. The disjunction of this timer test and `1619 + w ≤ h + q`
+is preserved when the phase does not increase, the clock advances by the
+edge cost, and neither the base estimate `h` nor `u` drops by more than that
+cost (`keep`).
+
+`band` and `follow` use the two prices `1619 + w - q` and `1640 + w - q`
+before the first reaches zero. At constant phase the greedy label is unchanged.
+For a unit exit from `h + q - w` equal to 1598 or 1619, assume `u ≤ 1`,
+destination base `z ≥ 1126` with `z = h - 1` or `z ≥ h + 20`, and a destination
+increment `f ≥ 21`. In the phase window above, `leave` pays the low price.
+For the high price, the preserved disjunction suffices except possibly at
+`h = 1127, u = 1, z = 1126, f < 42`. At level 1598 that case is genuinely
+short (`corner_fails`). A generator must still prove the premises along the
+actual edges, justify entries and any change of phase, and handle this case.
+These lemmas assert no game reachability, elapsed time, or console bound.
