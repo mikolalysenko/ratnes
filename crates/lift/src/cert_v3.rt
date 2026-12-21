@@ -6,7 +6,7 @@
 //! Format specification: `docs/semantics-lift.md`.
 #![dialect(Rust)]
 
-use crate::abs::{ExecNode, TB_FALSE, TB_TRUE, tb_contains};
+use crate::abs::{AbsByte, ExecNode, TB_FALSE, TB_TRUE, tb_contains};
 use crate::abs_step::{
     InputLeaf, StepOut, abs_step_instr, abs_step_irq, abs_step_nmi, abs_step_tick,
     tick_self_subsumed,
@@ -28,7 +28,7 @@ use crate::pot::{
     gt_subsumes, node_v3_covers_pot, node_v3_is_dead, pot_eval_v3, pot_step_ok_v3, pot_v3_eq,
     word_max_u16, wt_seed_freeze, wt_seed_slot, wt_step_instr, wt_step_interrupt, wt_subsumes,
 };
-use crate::state::power_on;
+use crate::state::{power_on, prg_read};
 
 ghost { from native.List use get_elem? };
 ghost { from std.Option use some };
@@ -1216,6 +1216,68 @@ fn step_all_v3(
     true
 }
 
+// For a small addend, keep the exact displacement and carry together
+// through the ordinary tracked-word transition. This is a local split
+// of one register, with no new row type or assumptions on the input.
+fn small_add_v3(prg: &[u8], cur: &ExecNodeV3) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures range { result ≡ true → bit_or cur.now.exec.st.regs.a.val (255 - cur.now.exec.st.regs.a.mask) < 4 }
+{
+    let regs = cur.exec.st.regs;
+    if !regs.pc_known || regs.pc < 0x8000 || regs.pc > 0xFFFD || regs.a.is_exact()
+        || (regs.a.val | !regs.a.mask) >= 4 || regs.p.bit_known(0) != TB_FALSE
+    {
+        return false;
+    }
+    let op = prg_read(prg, regs.pc);
+    if op != 0x65 && op != 0x6D {
+        return false;
+    }
+    let lo = prg_read(prg, regs.pc + 1);
+    let hi = if op == 0x6D { prg_read(prg, regs.pc + 2) } else { 0 };
+    if hi >= 0x20 {
+        return false;
+    }
+    let addr = ((lo as u16) | ((hi as u16) << 8)) & 0x7FF;
+    (cur.wt0.active && cur.wt0.w_state == WS_SYNC && cur.wt0.w_lo == addr)
+        || (cur.wt1.active && cur.wt1.w_state == WS_SYNC && cur.wt1.w_lo == addr)
+}
+
+// Use the same input leaves and step every interrupt alternative for
+// each refinement. An unsupported alternative rejects the entire step.
+fn step_options_v3(
+    prg: &[u8],
+    p_src: PotRecV3,
+    cur: &ExecNodeV3,
+    leaves: &[InputLeaf],
+    raw_outs: &mut Vec<StepOut>,
+    out: &mut Vec<StepOutV3>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires track_ok { specs.PotValidV3 p_src × specs.NodeV3TrackOk p_src cur.now }
+    ensures sem { specs.StepAllV3Sound prg.now p_src cur.now leaves.now result out.new }
+{
+    if !small_add_v3(prg, cur) {
+        return step_all_v3(prg, p_src, cur, leaves, raw_outs, out);
+    }
+    out.clear();
+    let mut part: Vec<StepOutV3> = Vec::new();
+    let mut k = 0u8;
+    while k < 4 {
+        if cur.exec.st.regs.a.contains(k) {
+            let mut branch = *cur;
+            branch.exec.st.regs.a = AbsByte::exact(k);
+            if !step_all_v3(prg, p_src, &branch, leaves, raw_outs, &mut part) {
+                out.clear();
+                return false;
+            }
+            out.append(&mut part);
+        }
+        k += 1;
+    }
+    true
+}
+
 fn check_succ_v3(
     cert: &Certificate,
     pots: &[PotRecV3],
@@ -1407,7 +1469,7 @@ fn check_member_stepped_v3(
             if cert.require_dmc_silent && cur.exec.st.dmc_active != TB_FALSE {
                 return Err(CertError::DmcActive);
             }
-            if !step_all_v3(prg, p_src, &cur, &leaves, raw_outs, outs_v3) {
+            if !step_options_v3(prg, p_src, &cur, &leaves, raw_outs, outs_v3) {
                 return Err(CertError::UnsupportedStep);
             }
             check_step_outs_v3(

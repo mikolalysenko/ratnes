@@ -646,6 +646,32 @@ class LiftV3Tests(unittest.TestCase):
         self.assertRejected(trial("a0 02", second="69 01"))         # +258
         self.assertRejected(trial("a4 20"))                           # unrestricted addend
 
+    def test_ranged_adc_charges_the_largest_possible_step(self):
+        reset, pc = std_reset()
+        rows = [power_on_member(500, [0, 1, 3], [1]),
+                nmi_member(0, pc, [(3, 0, 255)], [1, 2]), all_states_member()]
+
+        def run(addend, lo="65 00", carry="18", div=3, lim=1499, top=1499):
+            # A = Y. Add to the low byte, store a copy, then settle
+            # the carry into the high byte. Win on reaching 1500.
+            body = bytes.fromhex(
+                f"a5 60 {addend} a8 98 {carry} {lo} 85 00 85 20 a5 01 69 00 85 01 "
+                "a5 01 c9 05 90 0c d0 06 a5 00 c9 dc 90 04 a9 01 85 03 40"
+            )
+            pot = pot_v3(div0=div, slot0=slot_bin(POT_UP, 1, 0, 1, 0, top), lim0=lim)
+            cert = pack_cert_v3(500, [(3, 1, 255)], rows, [pot_v3(), pot, pot_v3()])
+            return run_v3(make_rom(reset, body), cert)
+
+        self.assertAccepted(run("29 03"), 500)                     # 0 to 3
+        self.assertAccepted(run("29 03", lo="6d 00 08"), 500)     # mirror
+        self.assertAccepted(run("29 02"), 500)                     # 0 or 2
+        self.assertAccepted(run("29 02 09 01"), 500)               # 1 or 3
+        self.assertRejected(run("29 03", div=2))                   # 3 too fast
+        self.assertRejected(run("29 03", top=1494))                # uncovered high end
+        self.assertRejected(run("29 03", carry="38"))              # carry makes 4
+        self.assertRejected(run("29 07"))                          # 0 to 7
+        self.assertRejected(run("29 03", lo="6d 00 01"))          # different byte
+
     def test_rational_slope_constant_size_and_mutations(self):
         sizes = []
         for P in (400, 4000, 20003):
