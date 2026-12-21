@@ -1055,7 +1055,8 @@ in place. Input routing stays in the node. If strobe is not known low,
 the checker forgets both shift registers just as the bus model does.
 
 The cases cover implied, accumulator and immediate operations in
-PRG, zero-page reads and stores, absolute reads from RAM or PRG, direct jumps
+PRG, zero-page reads and stores, absolute RAM stores,
+absolute reads from RAM or PRG, direct jumps
 back to PRG and relative branches with a known direction. RAM reads
 pass the abstract byte and its mask to the register operation. The
 immediate, zero-page and absolute paths take a single register file
