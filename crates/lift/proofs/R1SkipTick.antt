@@ -1,0 +1,246 @@
+-- Erase a charged tick from a lifted run under a finite recovery
+-- condition. The result need only be an L run. It need not be a
+-- physical path and need not have the same spacing timer.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use Instr, Mem
+from Rattle.lift.crate.proofs.MachineProofs use frames_after_start_append, lrun_append
+from Rattle.lift.crate.proofs.R1Actions use Readable, finish-events, finish-run, finish-state
+from Rattle.lift.crate.proofs.R1AgeConsole use lower
+from Rattle.lift.crate.proofs.R1Safety use safe as screen
+from Rattle.lift.crate.proofs.R1Sublevel use BoundOnCalls
+from Rattle.lift.crate.proofs.R1Density use Bound, Path as Aged, forget
+from Rattle.lift.crate.proofs.R1PadEnd use close
+from Rattle.lift.crate.proofs.R1Ram use start-acc
+from Rattle.lift.crate.proofs.R1SubEnd use active, rest
+from Rattle.lift.crate.proofs.R1SubStep use step
+from Rattle.lift.crate.proofs.R1Subsumes use Included, safe, self, trans
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvTick, GoalPred, LEvent, LRun, LState, Pads, StepInstr, StepIrq, StepTick,
+    TraceAcc, apply_bus_op, apply_trace, cpu_trace_instr, finish_instr_state, frames_after_start,
+    has_start, irq_state, is_ppu_ctrl, is_ppu_status, l_power_on, run_cons, run_nil, tick_state
+from Rattle.lift.specs.R1 use Check, Decodes, GameBoundSafe, Path, Plan, SafeAt, StackSafe
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, leb, not, true, ◌∷◌, ◌≡◌, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Forget only the two pending flags for comparing endpoints. The
+-- raw memory oracle in L cannot observe either of these flags.
+abbrev pub dim : LState → LState
+dim s = record s { vblank = false; nmi_pending = false }
+
+abbrev wipe : LState → LState
+wipe s = record (dim s) { until_tick = 0 }
+
+abbrev low : TraceAcc → TraceAcc
+low t = record t { vblank = false; nmi_pending = false }
+
+op : (p : Pads) (t : TraceAcc) (b : BusOp) →
+    apply_bus_op p (low t) b ≡ low (apply_bus_op p t b)
+op p t (Read a) =
+    let blank : cond (is_ppu_status a) false false ≡ false = grind_qf in
+    rw blank refl
+op p t (Write a v) =
+    let pending : (false || (is_ppu_ctrl a && not t.nmi_enabled && leb 128 (v % 256) && false))
+             ≡ false = grind_qf in
+    rw pending refl
+
+trace : (p : Pads) (t : TraceAcc) (xs : List BusOp) →
+    apply_trace p (low t) xs ≡ low (apply_trace p t xs)
+trace p t [] = refl
+trace p t (b ∷ bs) = ap (λ a. apply_trace p a bs) (op p t b)
+    ∙ trace p (apply_bus_op p t b) bs
+
+last : (s : LState) (m : Mem) (k : Instr) (t : TraceAcc) (p : Pads) (x y : ℕ) →
+    s.nmi_pending ≡ false →
+    close (wipe s) m k (low t) p x y ≡ wipe (close s m k t p x y)
+last s m k t p x y off =
+    let zero : cond (active s m k t) 0 (rest (wipe s) m k (low t)) ≡ 0 = grind_qf in
+    rw (off, zero) refl
+
+instr : (s : LState) (m : Mem) (k : Instr) (p : Pads) (x y : ℕ) →
+    s.nmi_pending ≡ false →
+    finish_instr_state (wipe s) p m k x y ≡ wipe (finish_instr_state s p m k x y)
+instr s m k p x y off =
+    let xs = cpu_trace_instr s.regs m k in
+    ap (λ t. close (wipe s) m k t p x y) (trace p (start-acc s) xs)
+    ∙ last s m k (apply_trace p (start-acc s) xs) p x y off
+
+-- Simulation uses the existing order for L. Once the blanking flag
+-- has cleared we can follow any suffix, even if its first instruction
+-- immediately touches a device.
+pub replay : {prg : List ℕ} {s z : LState} {es : List LEvent} →
+    LRun prg s es z → (b : LState) → Included s b →
+    (t : LState) × LRun prg b es t × Included z t
+replay run_nil b h = (b, run_nil, h)
+replay {prg} {s} (run_cons {st1 = a} {ev = e} call tail) b h =
+    let one = step prg s b e a h call in
+    let more = replay tail one.0 one.2 in
+    (more.0, run_cons one.1 more.1, more.2)
+
+darker : (s : LState) → Included (dim s) s
+darker s = record {
+    regs = refl; ram = refl; enable = refl; flag = λ bad. absurd (grind only bad);
+    pending = λ bad. absurd (grind only bad); inhibit = λ x. x;
+    dmc = λ x. x; pads = (self s).pads; timer = omega
+}
+
+ready : (s : LState) → s.vblank ≡ false → s.nmi_pending ≡ false → Included s (wipe s)
+ready s cold off = record {
+    regs = refl; ram = refl; enable = refl; flag = λ on. grind only (on, cold);
+    pending = λ on. grind only (on, off); inhibit = λ x. x;
+    dmc = λ x. x; pads = (self s).pads; timer = omega
+}
+
+-- The final state can be observed without consuming another event.
+-- Resetting the two flags does not alter its RAM or SafeAt.
+terminal : (s : LState) → Included (dim s) (wipe s)
+terminal s = record {
+    regs = refl; ram = refl; enable = refl; flag = λ x. x; pending = λ x. x;
+    inhibit = λ x. x; dmc = λ x. x; pads = (self s).pads; timer = omega
+}
+
+-- Initial tick omitted. This comparison needs exactly the tick guard.
+start : (s : LState) → s.until_tick ≡ 0 → Included (wipe (tick_state s)) s
+start s free = record {
+    regs = refl; ram = refl; enable = refl; flag = λ bad. absurd (grind only bad);
+    pending = λ bad. absurd (grind only bad); inhibit = λ x. x;
+    dmc = λ x. x; pads = (self s).pads; timer = omega only free
+}
+
+-- The following finite prefix condition handles three ways out.
+-- Either sample now, or resume normal simulation after vblank is
+-- cleared or after a fresh tick. There can be no pending interrupt
+-- before an instruction in the prefix, or before the fresh tick.
+pub data Recovery (prg : List ℕ) : LState → List LEvent → LState → Type 0 where
+    sample : {s : LState} → Recovery prg s [] s
+    clear : {s z : LState} {es : List LEvent} →
+        s.vblank ≡ false → s.nmi_pending ≡ false → LRun prg s es z → Recovery prg s es z
+    renew : {s u z : LState} {es : List LEvent} →
+        s.nmi_pending ≡ false → StepTick s u → LRun prg u es z → Recovery prg s (EvTick ∷ es) z
+    action : {s u z : LState} {es : List LEvent} (p : Pads) →
+        s.nmi_pending ≡ false → StepInstr prg s p u →
+        Recovery prg u es z → Recovery prg s (EvInstr p ∷ es) z
+    irq : {s u z : LState} {es : List LEvent} →
+        StepIrq prg s u → Recovery prg u es z → Recovery prg s (EvIrq ∷ es) z
+
+pub keep : {prg : List ℕ} {s z : LState} {es : List LEvent} →
+    Recovery prg s es z → LRun prg s es z
+keep sample = run_nil
+keep (clear _ _ path) = path
+keep (renew _ pulse path) = run_cons pulse path
+keep (action _ _ one tail) = run_cons one (keep tail)
+keep (irq one tail) = run_cons one (keep tail)
+
+-- No PPU result is being substituted in the console. Only the
+-- permissive lifted memory oracle is reused for a different L run.
+pub follow : {prg : List ℕ} {s z : LState} {es : List LEvent} →
+    Recovery prg s es z → (t : LState) × LRun prg (wipe s) es t × Included (dim z) t
+follow {s = s} sample = (wipe s, run_nil, terminal s)
+follow {s = s} {z = z} (clear cold off path) =
+    let copy = replay path (wipe s) (ready s cold off) in
+    (copy.0, copy.1, trans (darker z) copy.2)
+follow {s = s} {z = z} (renew {u = u} off pulse path) =
+    let again : tick_state (wipe s) ≡ tick_state s = rw off refl in
+    let now : StepTick (wipe s) u = (refl, pulse.1 ∙ sym again) in
+    (z, run_cons now path, darker z)
+follow {prg} {s} (action {u = u} p off (pad, (m, k, x, y, read, code, end)) tail) =
+    let now : StepInstr prg (wipe s) p (wipe u) =
+        (pad, (m, k, x, y, read, code, ap wipe end ∙ sym (instr s m k p x y off))) in
+    let copy = follow tail in
+    (copy.0, run_cons now copy.1, copy.2)
+follow {prg} {s} (irq {u = u} one tail) =
+    let now : StepIrq prg (wipe s) (wipe u) = (one.0, ap wipe one.1) in
+    let copy = follow tail in
+    (copy.0, run_cons now copy.1, copy.2)
+
+pub omit : {prg : List ℕ} {s u z : LState} {es : List LEvent} →
+    StepTick s u → Recovery prg u es z →
+    (t : LState) × LRun prg s es t × Included (dim z) t
+omit {prg} {s} {u} pulse gap =
+    let copy = follow gap in
+    let base : Included (wipe u) s = rw pulse.1 (start s pulse.0) in
+    let path = replay copy.1 s base in
+    (path.0, path.1, trans copy.2 path.2)
+
+-- A proof that already prices every lifted path can pay for a
+-- deleted tick exactly once. No second clock or entry cost is used.
+pub strengthen : {prg : List ℕ} {check : Check} {g : GoalPred} {d : ℕ}
+    {s u z : LState} {xs es : List LEvent} →
+    GameBoundSafe check prg g d true → Path prg xs s → has_start false xs ≡ true →
+    StepTick s u → Recovery prg u es z →
+    let bill = frames_after_start false (xs ++ (EvTick ∷ es)) in
+    (g z.ram ≡ true → d + 1 ≤ bill) × (bill < d + 1 → SafeAt check prg z)
+strengthen {prg} {check} {g} {d} {s} {u} {z} {xs} {es} base past began pulse gap =
+    let alt = omit pulse gap in
+    let short = base (xs ++ es) alt.0 (lrun_append past alt.1) in
+    let a = frames_after_start_append false xs es in
+    let b = frames_after_start_append false xs (EvTick ∷ es) in
+    let price : frames_after_start false (xs ++ (EvTick ∷ es)) ≡
+                frames_after_start false (xs ++ es) + 1 =
+            omega only (rw began at a, rw began at b) in
+    (λ hit. omega only (price, short.0 (sym (ap g alt.2.ram) ∙ hit)),
+     λ cheap. safe check prg (dim z) alt.0 alt.2 (short.1 (omega only (cheap, price))))
+
+-- The equality case is the only extra case left by a price d. Both
+-- kinds of final observation must be covered. A stronger independent
+-- bound for a different goal can supply the extra safety at d.
+pub record Split (prg : List ℕ) (es : List LEvent) (z : LState) : Type 0 where
+    pub prefix : List LEvent
+    pub suffix : List LEvent
+    pub entry : LState
+    pub after : LState
+    pub same : es ≡ prefix ++ (EvTick ∷ suffix)
+    pub prior : Path prg prefix entry
+    pub began : has_start false prefix ≡ true
+    pub tick : StepTick entry after
+    pub later : Recovery prg after suffix z
+
+abbrev pub Extra : List ℕ → GoalPred → ℕ → List LEvent → LState → Type 0
+Extra prg g d es z = g z.ram ≡ true → frames_after_start false es ≡ d → Split prg es z
+
+pub record Cover (check : Check) (prg : List ℕ) (g : GoalPred) (d : ℕ) : Type 0 where
+    pub at : (k : ℕ) (es : List LEvent) (s : LState) → Aged check prg k es s →
+        Extra prg g d es s
+    pub last : (k : ℕ) (es : List LEvent) (s : LState) → Aged check prg k es s →
+        (p : Plan) → Decodes check s.regs p.mem p.kind → Readable prg s p p.kind →
+        Extra prg g d (es ++ finish-events p p.kind) (finish-state prg s p p.kind)
+
+gain : {prg : List ℕ} {check : Check} {g : GoalPred} {d : ℕ} {es : List LEvent} {z : LState} →
+    GameBoundSafe check prg g d true → Path prg es z → Extra prg g d es z →
+    g z.ram ≡ true → d + 1 ≤ frames_after_start false es
+gain {d = d} {es = es} {z = z} base path more hit =
+    let earlier = (base es z path).0 hit in
+    let equal : frames_after_start false es ≡ d → d + 1 ≤ frames_after_start false es =
+        λ cost.
+            let a = more hit cost in
+            let paid = (strengthen base a.prior a.began a.tick a.later).0 hit in
+            rw a.same paid in
+    let cases : (frames_after_start false es ≡ d) ⊎ (d + 1 ≤ frames_after_start false es) =
+            omega only earlier in
+    elim cases [ inl cost ↦ equal cost | inr enough ↦ enough ]
+
+pub raise : {prg : List ℕ} {check : Check} {g other : GoalPred} {d k : ℕ} →
+    GameBoundSafe check prg g d true → GameBoundSafe check prg other k true →
+    d < k → Cover check prg g d → Bound check prg g (d + 1) true
+raise {prg} {check} base reserve margin cover = record {
+    safe = λ j es s path cheap.
+        (reserve es s (forget path)).1 (omega only (cheap, margin));
+    goal = λ j es s path.
+        gain base (forget path) (cover.at j es s path);
+    last = λ j es s path p dec read.
+        gain base (lrun_append (forget path) (finish-run check prg s p p.kind dec read))
+            (cover.last j es s path p dec read)
+}
+
+pub console : (prg : List ℕ) (g other : GoalPred) (d k : ℕ) →
+    GameBoundSafe screen prg g d true → GameBoundSafe screen prg other k true →
+    d < k → Cover screen prg g d → StackSafe g →
+    (n : Nes) → BoundOnCalls prg n g (d + 1) true
+console prg g other d k base reserve margin cover stack n on o xs b i z y legal ok path call end hit =
+    let full = raise {prg = prg} {check = screen} {g = g} {other = other} {d = d} {k = k}
+            base reserve margin cover in
+    omega only (lower prg g (d + 1) true full stack n on o xs b i z y legal ok path call end hit)
