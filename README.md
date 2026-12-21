@@ -40,7 +40,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 
 ### Codebase & Formal Proofs by Crate
 
-Built across `473` commits (`281,472` total lines: `49,973` Rattle `.rt`, `151,237` AnTT specs & proofs, `60,195` Python tests & comparison harness, `20,067` docs):
+Built across `475` commits (`281,975` total lines: `50,007` Rattle `.rt`, `151,237` AnTT specs & proofs, `60,644` Python tests & comparison harness, `20,087` docs):
 
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -53,7 +53,7 @@ Built across `473` commits (`281,472` total lines: `49,973` Rattle `.rt`, `151,2
 | `crates/search` | 723 | 0 | 2,587 | 31 (`0`) | **Exact `SeenTable` key-dedup**, `SearchTree`, and beam heap proved |
 | `crates/movie` | 2,934 | 2,468 | 10,669 | 102 (`0`) | Total parsers (`.rnm`, FM2), **both formats' round trips proved**, SHA-256/MD5, reduced rational clock |
 | `crates/ppu` | 3,225 | 7,942 | 7,886 | 97 (`0`) | **90/90** fns specified (`71` machine + `19` codec) + **20+** theorem groups (VBlank/NMI/warmup + all-board ROM invariance; [semantics-ppu.md](docs/semantics-ppu.md)) |
-| **Total (`crates/`)** | **39,543** | **48,050** | **102,849** | **1320 (`0`)** | `+ 7,501` host `src/*.rt`, `2,929` `tools/*.rt`, `338` tool proof lines *(+ `33.6k` untrusted C measurement/attack tools in `tools/lift/`)* |
+| **Total (`crates/`)** | **39,543** | **48,050** | **102,849** | **1320 (`0`)** | `+ 7,535` host `src/*.rt`, `2,929` `tools/*.rt`, `338` tool proof lines *(+ `33.6k` untrusted C measurement/attack tools in `tools/lift/`)* |
 
 ## Live Gameplay & Proof Debug Overlays
 
