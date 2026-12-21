@@ -599,7 +599,9 @@ def collect_metrics(root=ROOT):
         metrics["crate.apu.ensures_sem"] = crate_stats["apu"]["ensures_sem"]
     board_dir = os.path.join(root, "crates", "cart", "src", "board")
     if os.path.isdir(board_dir):
-        metrics["crate.cart.boards"] = len([n for n in os.listdir(board_dir) if n.endswith(".rt")])
+        names = {n[:-3] for n in os.listdir(board_dir) if n.endswith(".rt")}
+        # `paged_irq.rt` and its like are parts of the board `paged.rt`, not boards.
+        metrics["crate.cart.boards"] = len([n for n in names if n.split("_")[0] not in names - {n}])
     # The console's public proof terms: in proofs/Theorems.antt, and in specs/Facts.antt, where
     # they have to live to be importable from other crates.
     nes_thm_files = [
@@ -716,7 +718,7 @@ def check_readme(issues, root, m):
     check_regex(issues, rel, text, "tools proof lines", r"`tools/\*\.rt`, `([\d,]+)` tool proof lines", fmt_int(m["tools.proof_lines"]))
     check_regex(issues, rel, text, "nes theorems", r"memory map \(`(\d+)` theorems\)", str(m["crate.nes.pub_theorems"]))
     check_regex(issues, rel, text, "apu methods", r"sound unit \(`(\d+)` methods", str(m["crate.apu.ensures_sem"]))
-    check_regex(issues, rel, text, "cart boards", r"cartridge boards \(`(\d+)` boards", str(m["crate.cart.boards"]))
+    check_regex(issues, rel, text, "cart boards", r"cartridge boards \(`(\d+)` board modules", str(m["crate.cart.boards"]))
     check_regex(issues, rel, text, "formal stmt totality", r"\*\*Proved\*\* \((\d+/\d+ crates, \d+ fns)\)", f"{m['crates.count']}/{m['crates.count']} crates, {m['crates.fns']} fns")
 
 
