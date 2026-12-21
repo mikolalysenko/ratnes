@@ -166,6 +166,28 @@ class LatchBoardTests(unittest.TestCase):
             "w 8000 20", "r 8100", "pw 0123 BB", "pr 0123", "w 8000 01", "pr 0123"])
         self.assertEqual(got, ["05", "1F", "AA", "02", "23", "AA"])
 
+    def test_mapper_185_selects_its_chr_rom(self):
+        # Submapper 4 + N: the ROM answers when bits 1 and 0 of the latch hold N, else the bus
+        # keeps the address's low byte, with D0 pulled up. The latch switches no bank.
+        chars = b"".join(bytes([0x40 + n]) * 1024 for n in range(8))
+        for right in range(4):
+            image = nes2(prg_rom(), mapper=185, submapper=4 + right, chr_data=chars)
+            for value in range(4):
+                for high in (0x00, 0x30):
+                    got = self.run_cmds(image, ["w 8000 %02X" % (high | value), "pr 0000", "pr 1F20"])
+                    self.assertEqual(got, ["40", "47"] if value == right else ["01", "21"])
+        # Bus conflicts: the ROM byte 1 under a written 3.
+        image = nes2(prg_rom(0x01), mapper=185, submapper=5, chr_data=chars)
+        self.assertEqual(self.run_cmds(image, ["w 8000 03", "pr 0400"]), ["41"])
+
+    def test_mapper_185_without_a_submapper(self):
+        chars = b"".join(bytes([0x40 + n]) * 1024 for n in range(8))
+        for submapper in (0, 1, 15):
+            image = nes2(prg_rom(), mapper=185, submapper=submapper, chr_data=chars)
+            # The first two pattern table reads fail, whatever is latched. Others don't count.
+            got = self.run_cmds(image, ["pr 2000", "pr 23C0", "w 8000 11", "pr 0004", "pr 0004", "pr 0004", "w 8000 00", "pr 1000"])
+            self.assertEqual(got[2:], ["05", "05", "40", "44"])
+
     def test_prg_ram(self):
         for mapper in ROWS:
             with self.subTest(mapper=mapper):
@@ -175,7 +197,7 @@ class LatchBoardTests(unittest.TestCase):
                 self.assertEqual(got, ["42" if has_ram else "--"])
 
     def test_state_round_trip(self):
-        for mapper in list(ROWS) + [93]:
+        for mapper in list(ROWS) + [93, 185]:
             with self.subTest(mapper=mapper):
                 path = self.rom(nes2(prg_rom(), chr_data=chr_rom(), mapper=mapper))
                 done = subprocess.run([STATECHECK, "roundtrip", path, "200", "3"], capture_output=True, timeout=60)
