@@ -1,0 +1,204 @@
+-- Bandai's FCG-1, FCG-2 and LZ93D50 boards.
+--
+-- - https://www.nesdev.org/wiki/Bandai_FCG_board
+-- - Mapper 16: https://www.nesdev.org/wiki/INES_Mapper_016
+-- - Mapper 153: https://www.nesdev.org/wiki/INES_Mapper_153
+-- - Mapper 157: https://www.nesdev.org/wiki/INES_Mapper_157
+-- - Mapper 159: https://www.nesdev.org/wiki/INES_Mapper_159
+--
+-- `regs` by the lower four bits of the address. `vram` holds 256 bytes for the first EEPROM,
+-- 128 for the Datach game cartridge's, and eight bytes of state for each (`Serial.antt`).
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use
+    bank_offset, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.Serial use serial_drive, serial_high
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-fcg-Fcg as Fcg,
+    board-fcg-FcgKind as FcgKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
+    true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
+from native.List use get_elem?, get_or, replicate, set
+
+abbrev pub fcg_kind_16 : Bool → (submapper : ℕ) → Bool → FcgKind
+fcg_kind_16 nes2 submapper battery =
+    cond (nes2 && eqb submapper 4) FcgKind.Fcg12
+    (cond (nes2 && eqb submapper 5)
+        (cond battery FcgKind.LzSaving FcgKind.Lz)
+        (cond battery FcgKind.AnyFcgSaving FcgKind.AnyFcg))
+
+abbrev pub fcg_kind : (mapper : ℕ) → Bool → (submapper : ℕ) → Bool → Option FcgKind
+fcg_kind mapper nes2 submapper battery =
+    cond (eqb mapper 16) (Some (fcg_kind_16 nes2 submapper battery))
+    (cond (eqb mapper 153) (Some FcgKind.Jump2)
+    (cond (eqb mapper 157) (cond battery (Some FcgKind.DatachTwo) (Some FcgKind.Datach))
+    (cond (eqb mapper 159) (Some FcgKind.LzSmall)
+    None)))
+
+abbrev pub fcg_new : FcgKind → Fcg
+fcg_new kind = record {
+    kind = kind;
+    regs = replicate 16 0;
+    irq_count = 0;
+    irq_latch = 0;
+    irq_pending = false;
+}
+
+abbrev pub fcg_reg : Fcg → (index : ℕ) → ℕ
+fcg_reg b index = get_or b.regs index 0
+
+abbrev pub fcg_hits_lz : Fcg → (addr : ℕ) → Bool
+fcg_hits_lz b addr = elim b.kind [ FcgKind.Fcg12 ↦ false | _ ↦ leb 32768 addr ]
+
+abbrev pub fcg_hits_fcg : Fcg → (addr : ℕ) → Bool
+fcg_hits_fcg b addr =
+    let low = leb 24576 addr && ltb addr 32768 in
+    elim b.kind [
+        FcgKind.Fcg12 ↦ low
+        | FcgKind.AnyFcg ↦ low
+        | FcgKind.AnyFcgSaving ↦ low
+        | _ ↦ false
+    ]
+
+abbrev pub fcg_plain_chr : Fcg → Bool
+fcg_plain_chr b =
+    elim b.kind [
+        FcgKind.Jump2 ↦ true
+        | FcgKind.Datach ↦ true
+        | FcgKind.DatachTwo ↦ true
+        | _ ↦ false
+    ]
+
+abbrev pub fcg_prg_page : Fcg → (len slot : ℕ) → ℕ
+fcg_prg_page b len slot =
+    let inner = bit_and (fcg_reg b 8) 15 in
+    let outer = bit_and (fcg_reg b 0) 1 * 16 in
+    elim b.kind [
+        FcgKind.Jump2 ↦ cond (eqb slot 0) (outer + inner) (outer + 15)
+        | _ ↦ cond (eqb slot 0) inner (last_bank len 16384)
+    ]
+
+-- Two chips on one wire: either can pull it low.
+abbrev pub fcg_eeprom_bit : Fcg → (vram : List ℕ) → Option Bool
+fcg_eeprom_bit b vram =
+    elim b.kind [
+        FcgKind.AnyFcgSaving ↦ Some (serial_high vram 384)
+        | FcgKind.LzSaving ↦ Some (serial_high vram 384)
+        | FcgKind.LzSmall ↦ Some (serial_high vram 384)
+        | FcgKind.Datach ↦ Some (serial_high vram 384)
+        | FcgKind.DatachTwo ↦ Some (serial_high vram 384 && serial_high vram 392)
+        | _ ↦ None
+    ]
+
+-- Lines that nothing drives keep the high byte of the address, the last on the bus.
+abbrev pub fcg_low_read : Fcg → (prg_ram vram : List ℕ) → (addr : ℕ) → Option ℕ
+fcg_low_read b prg_ram vram addr =
+    let open_bus = (addr / 256) % 256 in
+    let eeprom : Option ℕ = elim (fcg_eeprom_bit b vram) [
+        Some high ↦ Some (bit_or
+            (cond (fcg_plain_chr b) (bit_and open_bus 231) (bit_and open_bus 239))
+            (cond high 16 0))
+        | None ↦ None
+    ] in
+    elim b.kind [
+        FcgKind.Jump2 ↦
+            cond (not (eqb (bit_and (fcg_reg b 13) 32) 0)) (read_prg_ram prg_ram addr) None
+        | _ ↦ eeprom
+    ]
+
+abbrev pub fcg_cpu_read : Fcg → (prg prg_ram vram : List ℕ) → (addr : ℕ) → Option ℕ
+fcg_cpu_read b prg prg_ram vram addr =
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0)
+            None
+            (let page = fcg_prg_page b (length prg) (bit_and (addr / 16384) 1) in
+             get_elem? prg (bank_offset (length prg) 16384 page addr)))
+    (cond (leb 24576 addr) (fcg_low_read b prg_ram vram addr) None)
+
+abbrev pub fcg_cpu_write_ram : Fcg → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+fcg_cpu_write_ram b prg_ram addr byte =
+    elim b.kind [
+        FcgKind.Jump2 ↦
+            cond (leb 24576 addr && ltb addr 32768 && not (eqb (bit_and (fcg_reg b 13) 32) 0))
+                (write_prg_ram prg_ram addr byte)
+                prg_ram
+        | _ ↦ prg_ram
+    ]
+
+-- The FCG chips write the counter itself; the LZ93D50 a latch, which a write of the control
+-- register copies.
+abbrev pub fcg_write_irq : Fcg → (latched : Bool) → (which byte : ℕ) → Fcg
+fcg_write_irq b latched which byte =
+    cond (eqb which 10)
+        (cond latched
+            (record b { irq_pending = false; irq_count = b.irq_latch })
+            (record b { irq_pending = false }))
+    (cond (eqb which 11)
+        (cond latched
+            (record b { irq_latch = bit_or (bit_and b.irq_latch 65280) byte })
+            (record b { irq_count = bit_or (bit_and b.irq_count 65280) byte }))
+    (cond (eqb which 12)
+        (cond latched
+            (record b { irq_latch = bit_or (bit_and b.irq_latch 255) (byte * 256) })
+            (record b { irq_count = bit_or (bit_and b.irq_count 255) (byte * 256) }))
+        b))
+
+abbrev pub fcg_cpu_write_reg : Fcg → (addr byte : ℕ) → Fcg
+fcg_cpu_write_reg b addr byte =
+    let which = bit_and addr 15 in
+    cond (fcg_hits_lz b addr || fcg_hits_fcg b addr)
+        (fcg_write_irq (record b { regs = set b.regs which byte }) (fcg_hits_lz b addr) which byte)
+        b
+
+-- The EEPROMs' lines after a write. With bit 7 of $800D set the board lets go of SDA, which is
+-- then high unless a chip pulls it low.
+abbrev pub fcg_cpu_write_vram : Fcg → (vram : List ℕ) → (addr : ℕ) → List ℕ
+fcg_cpu_write_vram b vram addr =
+    let lines = fcg_reg b 13 in
+    let clock = not (eqb (bit_and lines 32) 0) in
+    let high : Bool = elim (fcg_eeprom_bit b vram) [ Some high ↦ high | None ↦ true ] in
+    let line = not (eqb (bit_and lines 192) 0) && high in
+    let first = serial_drive vram 384 0 false clock line in
+    let driven : List ℕ = elim b.kind [
+        FcgKind.AnyFcgSaving ↦ first
+        | FcgKind.LzSaving ↦ first
+        | FcgKind.Datach ↦ first
+        | FcgKind.LzSmall ↦ serial_drive vram 384 0 true clock line
+        | FcgKind.DatachTwo ↦
+            serial_drive first 392 256 true (not (eqb (bit_and (fcg_reg b 0) 8) 0)) line
+        | _ ↦ vram
+    ] in
+    cond (leb 32768 addr) driven vram
+
+abbrev pub fcg_ppu_read_chr : Fcg → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+fcg_ppu_read_chr b chr chr_ram addr =
+    cond (fcg_plain_chr b)
+        (read_chr chr chr_ram 8192 0 addr)
+        (read_chr chr chr_ram 1024 (fcg_reg b (bit_and (addr / 1024) 7)) addr)
+
+abbrev pub fcg_ppu_write_chr : Fcg → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+fcg_ppu_write_chr b chr chr_ram addr byte =
+    cond (fcg_plain_chr b)
+        (write_chr chr chr_ram 8192 0 addr byte)
+        (write_chr chr chr_ram 1024 (fcg_reg b (bit_and (addr / 1024) 7)) addr byte)
+
+abbrev pub fcg_arrangement : Fcg → Arrangement
+fcg_arrangement b =
+    let code = bit_and (fcg_reg b 9) 3 in
+    cond (eqb code 0) Arrangement.Vertical
+    (cond (eqb code 1) Arrangement.Horizontal
+    (cond (eqb code 2) Arrangement.SingleLower Arrangement.SingleUpper))
+
+abbrev pub fcg_cpu_clock : Fcg → Fcg
+fcg_cpu_clock b =
+    cond (eqb (bit_and (fcg_reg b 10) 1) 0)
+        b
+        (record b {
+            irq_pending = b.irq_pending || eqb b.irq_count 0;
+            irq_count = (b.irq_count + 65535) % 65536;
+        })
+
+abbrev pub fcg_irq : Fcg → Bool
+fcg_irq b = b.irq_pending

@@ -1,0 +1,330 @@
+//! Bandai's FCG-1, FCG-2 and LZ93D50 boards.
+//! https://www.nesdev.org/wiki/Bandai_FCG_board
+//!
+//! - 16: https://www.nesdev.org/wiki/INES_Mapper_016
+//! - 153, with RAM and an outer PRG bank: https://www.nesdev.org/wiki/INES_Mapper_153
+//! - 157, the Datach system: https://www.nesdev.org/wiki/INES_Mapper_157
+//! - 159, with the smaller EEPROM: https://www.nesdev.org/wiki/INES_Mapper_159
+//!
+//! The EEPROMs are in `fcg_serial.rt`. `Cart::vram` holds the contents of the first at 0 and of the
+//! Datach game cartridge's at 256, then the state of each.
+//!
+//! Not modelled: the Datach's barcode reader, whose line reads as 0; the 512 KiB board choosing
+//! between $8000 and $8003 by the PPU's address, where games write the same value to all four.
+#![dialect(Rust)]
+
+use super::fcg_serial::{SERIAL_STATE, serial_drive, serial_high};
+use super::{Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram};
+
+const PAGE_16K: usize = 16384;
+const PAGE_8K: usize = 8192;
+const PAGE_1K: usize = 1024;
+
+const SECOND: usize = 256;
+const FIRST_STATE: usize = 384;
+const SECOND_STATE: usize = FIRST_STATE + SERIAL_STATE;
+/// Bytes of `Cart::vram` that these boards use.
+pub const FCG_VRAM: usize = SECOND_STATE + SERIAL_STATE;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FcgKind {
+    /// Mapper 16 with nothing to say which chip: answers at both chips' addresses.
+    AnyFcg,
+    AnyFcgSaving,
+    /// FCG-1 and FCG-2: registers at $6000-$7FFF.
+    Fcg12,
+    /// LZ93D50: registers at $8000-$FFFF; the second with a 256-byte EEPROM.
+    Lz,
+    LzSaving,
+    /// Mapper 159: a 128-byte EEPROM.
+    LzSmall,
+    /// Mapper 153: RAM, and 512 KiB of PRG ROM.
+    Jump2,
+    /// Mapper 157; the second with an EEPROM on the game cartridge too.
+    Datach,
+    DatachTwo,
+}
+
+/// `regs` by the lower four bits of the address: 0 to 7 CHR, 8 PRG, 9 nametables, 10 the
+/// counter's control, 13 the EEPROM's lines or the RAM's enable.
+/// UNPINNED: registers are undefined at power-on on hardware; here they start at 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fcg {
+    pub kind: FcgKind,
+    pub regs: [u8; 16],
+    pub irq_count: u16,
+    pub irq_latch: u16,
+    pub irq_pending: bool,
+}
+
+/// Mapper 16's chip. A header's battery stands for the EEPROM.
+fn kind_16(nes2: bool, submapper: u8, battery: bool) -> FcgKind
+    ensures sem { result ≡ specs.fcg_kind_16 nes2 submapper battery }
+{
+    if nes2 && submapper == 4 {
+        FcgKind::Fcg12
+    } else if nes2 && submapper == 5 {
+        if battery { FcgKind::LzSaving } else { FcgKind::Lz }
+    } else {
+        if battery { FcgKind::AnyFcgSaving } else { FcgKind::AnyFcg }
+    }
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn fcg_kind(mapper: u16, nes2: bool, submapper: u8, battery: bool) -> Option<FcgKind>
+    ensures sem { result ≡ specs.fcg_kind mapper nes2 submapper battery }
+{
+    match mapper {
+        16 => Some(kind_16(nes2, submapper, battery)),
+        153 => Some(FcgKind::Jump2),
+        157 => if battery { Some(FcgKind::DatachTwo) } else { Some(FcgKind::Datach) },
+        159 => Some(FcgKind::LzSmall),
+        _ => None,
+    }
+}
+
+impl Fcg {
+    pub fn new(kind: FcgKind) -> Fcg
+        ensures sem { result ≡ specs.fcg_new kind }
+    {
+        Fcg { kind, regs: [0; 16], irq_count: 0, irq_latch: 0, irq_pending: false }
+    }
+
+    fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.fcg_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.fcg_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// Whether `addr` is one of the LZ93D50's registers.
+    fn hits_lz(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.fcg_hits_lz self.now addr }
+    {
+        match self.kind {
+            FcgKind::Fcg12 => false,
+            _ => addr >= 0x8000,
+        }
+    }
+
+    /// Whether `addr` is one of the FCG-1's and FCG-2's.
+    fn hits_fcg(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.fcg_hits_fcg self.now addr }
+    {
+        match self.kind {
+            FcgKind::Fcg12 | FcgKind::AnyFcg | FcgKind::AnyFcgSaving => addr >= 0x6000 && addr < 0x8000,
+            _ => false,
+        }
+    }
+
+    /// Whether CHR is 8 KiB of RAM without banks.
+    fn plain_chr(&self) -> bool
+        ensures sem { result ≡ specs.fcg_plain_chr self.now }
+    {
+        match self.kind {
+            FcgKind::Jump2 | FcgKind::Datach | FcgKind::DatachTwo => true,
+            _ => false,
+        }
+    }
+
+    /// The 16 KiB page of PRG ROM in $8000-$BFFF (`slot` 0) or $C000-$FFFF (1).
+    pub fn prg_page(&self, len: usize, slot: usize) -> usize
+        ensures sem { result ≡ specs.fcg_prg_page self.now len slot }
+    {
+        let inner = self.reg(8) & 0x0F;
+        match self.kind {
+            FcgKind::Jump2 => {
+                let outer = (self.reg(0) & 0x01) * 16;
+                if slot == 0 { outer + inner } else { outer + 15 }
+            }
+            _ => if slot == 0 { inner } else { last_bank(len, PAGE_16K) },
+        }
+    }
+
+    /// What the EEPROMs put on data line 4: together on one wire, so either can pull it low.
+    fn eeprom_bit(&self, vram: &[u8]) -> Option<bool>
+        ensures sem { result ≡ specs.fcg_eeprom_bit self.now vram.now }
+    {
+        match self.kind {
+            FcgKind::AnyFcgSaving | FcgKind::LzSaving | FcgKind::LzSmall | FcgKind::Datach => {
+                Some(serial_high(vram, FIRST_STATE))
+            }
+            FcgKind::DatachTwo => Some(serial_high(vram, FIRST_STATE) && serial_high(vram, SECOND_STATE)),
+            _ => None,
+        }
+    }
+
+    /// $6000-$7FFF. Lines that nothing drives keep the last byte of the instruction, which is
+    /// the high byte of the address.
+    fn low_read(&self, prg_ram: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.fcg_low_read self.now prg_ram.now vram.now addr }
+    {
+        let open = (addr >> 8) as u8;
+        match self.kind {
+            FcgKind::Jump2 => if (self.byte(13) & 0x20) != 0 { read_prg_ram(prg_ram, addr) } else { None },
+            _ => match self.eeprom_bit(vram) {
+                Some(high) => {
+                    let undriven = if self.plain_chr() { open & 0xE7 } else { open & 0xEF };
+                    Some(undriven | (if high { 0x10 } else { 0 }))
+                }
+                None => None,
+            },
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.fcg_cpu_read self.now prg.now prg_ram.now vram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.prg_page(prg.len(), ((addr as usize) >> 14) & 0x01);
+                Some(prg[bank_offset(prg.len(), PAGE_16K, page, addr)])
+            }
+        } else if addr >= 0x6000 {
+            self.low_read(prg_ram, vram, addr)
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.fcg_cpu_write_ram self.now prg_ram.old addr «data» }
+    {
+        match self.kind {
+            FcgKind::Jump2 => {
+                if addr >= 0x6000 && addr < 0x8000 && (self.byte(13) & 0x20) != 0 {
+                    write_prg_ram(prg_ram, addr, data);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The counter's three registers. The FCG chips write the counter itself; the LZ93D50
+    /// writes a latch, which a write of the control register copies.
+    fn write_irq(&mut self, latched: bool, which: u16, data: u8)
+        ensures sem { self.new ≡ specs.fcg_write_irq self.old latched which «data» }
+    {
+        if which == 10 {
+            self.irq_pending = false;
+            if latched {
+                self.irq_count = self.irq_latch;
+            }
+        } else if which == 11 {
+            if latched {
+                self.irq_latch = (self.irq_latch & 0xFF00) | (data as u16);
+            } else {
+                self.irq_count = (self.irq_count & 0xFF00) | (data as u16);
+            }
+        } else if which == 12 {
+            if latched {
+                self.irq_latch = (self.irq_latch & 0x00FF) | ((data as u16) * 256);
+            } else {
+                self.irq_count = (self.irq_count & 0x00FF) | ((data as u16) * 256);
+            }
+        }
+    }
+
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.fcg_cpu_write_reg self.old addr «data» }
+    {
+        let latched = self.hits_lz(addr);
+        if latched || self.hits_fcg(addr) {
+            let which = addr & 0x0F;
+            self.regs[which as usize] = data;
+            self.write_irq(latched, which, data);
+        }
+    }
+
+    /// The EEPROMs' lines after a write, from the registers as it left them. Bit 7 of $800D
+    /// lets go of SDA, which a resistor then holds high unless a chip pulls it low: games let
+    /// go of it in the middle of an acknowledgement, and the chips must see no edge there.
+    pub fn cpu_write_vram(&self, vram: &mut [u8], addr: u16)
+        ensures sem { vram.new ≡ specs.fcg_cpu_write_vram self.now vram.old addr }
+    {
+        if addr >= 0x8000 {
+            let lines = self.byte(13);
+            let clock = (lines & 0x20) != 0;
+            let high = match self.eeprom_bit(vram) {
+                Some(high) => high,
+                None => true,
+            };
+            let data = (lines & 0xC0) != 0 && high;
+            match self.kind {
+                FcgKind::AnyFcgSaving | FcgKind::LzSaving | FcgKind::Datach => {
+                    serial_drive(vram, FIRST_STATE, 0, false, clock, data);
+                }
+                FcgKind::LzSmall => serial_drive(vram, FIRST_STATE, 0, true, clock, data),
+                FcgKind::DatachTwo => {
+                    serial_drive(vram, FIRST_STATE, 0, false, clock, data);
+                    // The game cartridge's clock is CHR A13, bit 3 of the CHR registers.
+                    serial_drive(vram, SECOND_STATE, SECOND, true, (self.byte(0) & 0x08) != 0, data);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.fcg_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        if self.plain_chr() {
+            read_chr(chr, chr_ram, PAGE_8K, 0, addr)
+        } else {
+            read_chr(chr, chr_ram, PAGE_1K, self.reg(((addr as usize) >> 10) & 0x07), addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.fcg_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if self.plain_chr() {
+            write_chr(chr, chr_ram, PAGE_8K, 0, addr, data);
+        } else {
+            write_chr(chr, chr_ram, PAGE_1K, self.reg(((addr as usize) >> 10) & 0x07), addr, data);
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.fcg_arrangement self.now }
+    {
+        let code = self.byte(9) & 0x03;
+        if code == 0 {
+            Arrangement::Vertical
+        } else if code == 1 {
+            Arrangement::Horizontal
+        } else if code == 2 {
+            Arrangement::SingleLower
+        } else {
+            Arrangement::SingleUpper
+        }
+    }
+
+    /// One CPU cycle: the counter goes down while enabled, and requests at 0.
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.fcg_cpu_clock self.old }
+    {
+        if (self.byte(10) & 0x01) != 0 {
+            if self.irq_count == 0 {
+                self.irq_pending = true;
+            }
+            self.irq_count = self.irq_count.wrapping_sub(1);
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.fcg_irq self.now }
+    {
+        self.irq_pending
+    }
+}
