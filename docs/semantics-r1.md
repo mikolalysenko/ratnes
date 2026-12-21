@@ -2737,3 +2737,33 @@ with local cost `k` satisfies `T + k ≤ n + h`. A goal test for the
 event there would force `h ≤ k` and contradict the deadline. The
 other case preserves the ordinary continuation bound at every step
 after entering the started row. Splits progress by increasing index.
+
+The lower-only V1 command accepts one extra observation. Supply
+all three options together. For example, the synthetic counter test
+can ask whether a count of 42 occurs by bill zero.
+
+```sh
+liftcheck ROM CERT --observe '0000&FF=2A' --observe-through 0 --observe-price 2
+```
+
+`--observe` uses the masked conjunction syntax of `--expect-goals`.
+`--observe-through` is the inclusive deadline `B` and `--observe-price`
+is `D`, the price required of a started row. Both are decimal unsigned
+32-bit integers. The original table must use the Start clock. Supply
+`--expect-shifts any` to require coverage of both initial shift bytes.
+For a packed table, pass `--blocks PAGES` as usual.
+
+The output retains the original goal, flags and lower bound. It adds
+`event=... through=B conditional_l_min=...`. The last number is `D+1`
+in widened arithmetic. `R1Detect.surveyed` proves this lower bound
+on total L cost if the event occurs by the stated deadline and the
+original goal occurs then or later. A run can miss the event entirely.
+The statement makes no claim about the cost of reaching the event
+alone beyond the positive first charge. Transferring the conditional
+bound to a console requires a matching projection of both observations.
+
+`batch.observe` runs after both lanes succeed. It checks the temporary
+goal list on the same plan, including the same raw or packed RAM data,
+and restores the original list before producing the claim. Checks of
+selected rows include all relevant internal worklist nodes. They
+can conservatively reject even if an offending node is unreachable.

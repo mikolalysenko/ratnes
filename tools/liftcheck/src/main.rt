@@ -419,6 +419,9 @@ struct ExpectOpts {
     blocks: Option<String>,
     jobs: Option<u8>,
     any_shifts: bool,
+    observe: Option<Vec<GoalRec>>,
+    through: Option<u32>,
+    price: Option<u32>,
     carry: Vec<u8>,
 }
 
@@ -479,6 +482,9 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         blocks: None,
         jobs: None,
         any_shifts: false,
+        observe: None,
+        through: None,
+        price: None,
         carry: Vec::new(),
     };
     let mut i: usize = 3;
@@ -506,6 +512,17 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
                 return Err("expected --expect-shifts any".to_string());
             }
             opts.any_shifts = true;
+        } else if key == "--observe" {
+            check_not_dup(opts.observe.is_some(), key)?;
+            let event = parse_goals_arg(val)?;
+            validate_goals_outside_stack(&event)?;
+            opts.observe = Some(event);
+        } else if key == "--observe-through" {
+            check_not_dup(opts.through.is_some(), key)?;
+            opts.through = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
+        } else if key == "--observe-price" {
+            check_not_dup(opts.price.is_some(), key)?;
+            opts.price = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
         } else if key == "--expect-bound" {
             check_not_dup(opts.bound_t.is_some(), key)?;
             let b = parse_u32_dec(val, 0xFFFF_FFFF)?;
@@ -538,6 +555,9 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
             return Err(format!("unknown option: {}", key));
         }
         i += 2;
+    }
+    if opts.observe.is_some() != opts.through.is_some() || opts.observe.is_some() != opts.price.is_some() {
+        return Err("use --observe, --observe-through and --observe-price together".to_string());
     }
     Ok(opts)
 }
@@ -692,10 +712,48 @@ fn run(args: &[String], lower: bool) -> Result<String, String> {
     run_lower(args)
 }
 
+fn run_batch(
+    prg: &[u8], cert: &[u8], data: &[u8], raw: bool, opts: &ExpectOpts,
+) -> Result<VerifiedClaim, CertError>
+    requires same { raw ≡ true → data.now ≡ cert.now }
+{
+    let pair = opts.jobs == Some(2);
+    if let Some(ref goals) = opts.observe {
+        if let Some(limit) = opts.through {
+            if let Some(price) = opts.price {
+                return parallel::survey(
+                    prg, cert, data, raw, &opts.carry, pair, opts.any_shifts,
+                    goals.clone(), limit, price,
+                );
+            }
+        }
+        return Err(CertError::BadBounds);
+    }
+    parallel::verify(prg, cert, data, raw, &opts.carry, pair, opts.any_shifts)
+}
+
+fn describe_lower(line: String, opts: &ExpectOpts) -> String {
+    let mut note = line;
+    if opts.any_shifts {
+        note.push_str(" initial_shifts=any");
+    }
+    if let Some(ref goals) = opts.observe {
+        if let Some(limit) = opts.through {
+            if let Some(price) = opts.price {
+                note.push_str(&format!(
+                    " event={} through={} conditional_l_min={}",
+                    format_goals(goals), limit, (price as u64) + 1
+                ));
+            }
+        }
+    }
+    note
+}
+
 fn run_lower(args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err(
-            "usage: liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-shifts any] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
+            "usage: liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-shifts any] [--observe GOALS --observe-through B --observe-price D] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
                 .to_string(),
         );
     }
@@ -717,7 +775,10 @@ fn run_lower(args: &[String]) -> Result<String, String> {
     };
     let pair = opts.jobs == Some(2);
     let v1 = cert_bytes.len() >= 6 && cert_bytes[4] == 1 && cert_bytes[5] == 0;
-    let mode = pair || !opts.carry.is_empty() || opts.any_shifts;
+    let mode = pair || !opts.carry.is_empty() || opts.any_shifts || opts.observe.is_some();
+    if !v1 && opts.observe.is_some() {
+        return Err("--observe needs a v1 certificate".to_string());
+    }
     if !v1 && opts.any_shifts {
         return Err("--expect-shifts needs a v1 certificate".to_string());
     }
@@ -730,12 +791,12 @@ fn run_lower(args: &[String]) -> Result<String, String> {
             Err(e) => return Err(format!("cannot read blocks {}: {}", path, e)),
         };
         if mode {
-            parallel::verify(&rom.prg, &cert_bytes, &pages, false, &opts.carry, pair, opts.any_shifts)
+            run_batch(&rom.prg, &cert_bytes, &pages, false, &opts)
         } else {
             lift::cert_packed::verify_packed_claim(&rom.prg, &cert_bytes, &pages)
         }
     } else if mode && v1 {
-        parallel::verify(&rom.prg, &cert_bytes, &cert_bytes, true, &opts.carry, pair, opts.any_shifts)
+        run_batch(&rom.prg, &cert_bytes, &cert_bytes, true, &opts)
     } else {
         verify_certificate_v3_claim(&rom.prg, &cert_bytes)
     };
@@ -750,17 +811,15 @@ fn run_lower(args: &[String]) -> Result<String, String> {
     };
     check_expect_opts(&opts, &claim, prg_len, &prg_sha)?;
     let line = format_claim(&claim, prg_len, &prg_sha);
-    if opts.any_shifts {
-        return Ok(format!("{} initial_shifts=any", line));
-    }
-    Ok(line)
+    Ok(describe_lower(line, &opts))
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     // Keep lower-only invocations with a ROM named witness, bracket or check-v3.
     let lower = args.len() == 3 || (args.len() > 3
-        && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at"));
+        && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at"
+            || args[3] == "--observe" || args[3] == "--observe-through" || args[3] == "--observe-price"));
     if !lower && args.len() >= 2 && (args[1] == "witness" || args[1] == "bracket") {
         return witness::run(&args);
     }

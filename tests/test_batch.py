@@ -820,3 +820,88 @@ class StraightTests(unittest.TestCase):
         for a in (0, 7):
             with self.subTest(a=a):
                 self.check_step(False, code, dict(a=(a, 255)), source=src, elapsed=6)
+
+
+def observer_counter(extra_count=42):
+    """Append a paid row so the price and deadline branches are observable."""
+    nodes, refs = lift.build_pad0_bit_dag(start_targets=[3], no_start_targets=[1, 2])
+    rows = [
+        lift.power_on_member(h=2, targets=[1, 2], started=lift.TB_FALSE),
+        lift.nmi_entry_member(2, 0, [], started=lift.TB_FALSE, input_root=0, idle_pc=0x8014),
+        lift.nmi_entry_member(1, 0, [3], idle_pc=0x8014),
+        lift.all_states_member(),
+        lift.nmi_entry_member(1, extra_count, [3], idle_pc=0x8014),
+    ]
+    return lift.pack_cert(2, [(1, 1, 255)], rows, all_states_idx=3, wait_for_start=True,
+                          require_dmc_silent=True, max_nodes=16384, input_nodes=nodes,
+                          extra_targets=refs)
+
+
+class ObservationTests(unittest.TestCase):
+    def flags(self, event="0000&FF=2A", through=1, price=2):
+        return ("--observe", event, "--observe-through", str(through), "--observe-price", str(price))
+
+    def test_both_gates_on_the_original_plan(self):
+        rom, raw = gated_game(), observer_counter()
+        meta, pages = pack(raw)
+        base = lift.run_liftcheck(rom, raw)
+        self.assertEqual(base.returncode, 0, base.stderr)
+        self.assertEqual(base.stdout.strip(), expected_lower())
+        for jobs in ("1", "2"):
+            for packed in (False, True):
+                for b, d, ok in ((0, 2, True), (1, 1, True), (1, 2, False)):
+                    with self.subTest(jobs=jobs, packed=packed, through=b, price=d):
+                        args = (*self.flags(through=b, price=d), "--jobs", jobs,
+                                "--expect-shifts", "any", "--expect-bound", "2",
+                                "--expect-goals", "0001&FF=01")
+                        got = (invoke(rom, meta, pages, *args) if packed
+                               else lift.run_liftcheck(rom, raw, args))
+                        if ok:
+                            self.assertEqual(got.returncode, 0, got.stderr)
+                            note = f" initial_shifts=any event=0000&FF=2A through={b} conditional_l_min={d+1}"
+                            self.assertEqual(got.stdout.strip(), expected_lower() + note)
+                        else:
+                            self.assertEqual(got.returncode, 1)
+                            self.assertIn("goal may hold", got.stderr)
+                            self.assertFalse(got.stdout)
+
+    def test_never_publish_a_partial_check_as_acceptance(self):
+        rom, raw = gated_game(), gated_cert()
+        # A hit while stepping the free row can occur even when no
+        # positive member has count one at its own entry.
+        for value in ("00", "01"):
+            hit = self.flags("0000&FF=" + value, price=1)
+            got = lift.run_liftcheck(rom, raw, hit)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertIn("goal may hold", got.stderr)
+            self.assertFalse(got.stdout)
+        # The irrelevant row is skipped for this event but must still
+        # pass the original check. Starting at one can reach the goal.
+        bad = observer_counter(1)
+        for x in ((), self.flags(price=1)):
+            got = lift.run_liftcheck(rom, bad, x)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertIn("goal may hold", got.stderr)
+            self.assertFalse(got.stdout)
+
+    def test_observation_request_limits(self):
+        rom, raw = gated_game(), gated_cert()
+        flags = self.flags()
+        for args in (flags[:2], flags[2:], flags[:-2], flags + flags[:2],
+                     self.flags(through=2), self.flags(through=4294967295),
+                     self.flags("0100&FF=00"), self.flags("0000&01=02"),
+                     self.flags("0001&FF=01,0000&FF=00"),
+                     flags + ("--expect-bound", "3"), flags + ("--expect-goals", "0000&FF=2A")):
+            with self.subTest(args=args):
+                got = lift.run_liftcheck(rom, raw, args)
+                self.assertNotEqual(got.returncode, 0, got.stdout)
+                self.assertIn("rejected:", got.stderr)
+                self.assertFalse(got.stdout)
+        for other, cert in ((lift.counter_rom(n=3), counter(2)), (gated_game(5), affine_cert(5))):
+            got = lift.run_liftcheck(other, cert, flags)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertFalse(got.stdout)
+        # Both endpoints are inclusive and d+1 is a 64-bit result.
+        got = lift.run_liftcheck(rom, raw, self.flags("0001&FF=01", price=4294967295))
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertTrue(got.stdout.strip().endswith("through=1 conditional_l_min=4294967296"))
