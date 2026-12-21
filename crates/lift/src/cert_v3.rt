@@ -28,6 +28,7 @@ use crate::pot::{
     gt_subsumes, node_v3_covers_pot, node_v3_is_dead, pot_eval_v3, pot_step_ok_v3, pot_v3_eq,
     word_max_u16, wt_seed_freeze, wt_seed_slot, wt_step_instr, wt_step_interrupt, wt_subsumes,
 };
+use crate::routine;
 use crate::state::{power_on, prg_read};
 
 ghost { from native.List use get_elem? };
@@ -1481,6 +1482,40 @@ fn check_member_stepped_v3(
     Ok(())
 }
 
+fn checked_row(
+    prg: &[u8], c: &Certificate, ps: &[PotRecV3], raw: &[u8], off: usize, count: usize, i: usize,
+    contracts: bool, cache: &mut Vec<routine::Ticket>, raw_outs: &mut Vec<StepOut>,
+    outs: &mut Vec<StepOutV3>, wl: &mut Vec<ExecNodeV3>,
+) -> Result<(), CertError>
+    requires non_empty { 0 < length prg.now }
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid {
+        specs.CertStructOk (specs.with_ram c.now raw.now off count true)
+        × specs.PotsStructOkV3 c.now ps.now × (i < length c.now.members)
+    }
+    requires cached { specs.routine.Booked prg.now c.now.goals cache.old }
+    ensures sem {
+        result ≡ Ok tt →
+        specs.MemberOkV3 prg.now (specs.with_ram c.now raw.now off count true) ps.now i
+        × specs.routine.Booked prg.now c.now.goals cache.new
+    }
+{
+    let kind = c.members[i].kind;
+    if kind == KIND_ZERO { return Ok(()); }
+    if kind == KIND_SPLIT {
+        check_member_split_v3(c, ps, raw, off, count, i)?;
+        return Ok(());
+    }
+    if contracts && routine::selected(c, i) {
+        if !routine::check(prg, c, ps, raw, off, count, i, cache) {
+            return Err(CertError::UnsupportedStep);
+        }
+        return Ok(());
+    }
+    check_member_stepped_v3(prg, c, ps, raw, off, count, i, raw_outs, outs, wl)?;
+    Ok(())
+}
+
 pub(crate) fn check_certificate_v3_core(
     prg: &[u8],
     cert: &Certificate,
@@ -1488,6 +1523,7 @@ pub(crate) fn check_certificate_v3_core(
     ram_bytes: &[u8],
     ram_off: usize,
     ram_count: usize,
+    contracts: bool,
 ) -> Result<u32, CertError>
     requires raw_ok { ram_off + ram_count * 4 ≤ length ram_bytes.now }
     requires valid_pots {
@@ -1516,19 +1552,13 @@ pub(crate) fn check_certificate_v3_core(
     let mut raw_outs: Vec<StepOut> = Vec::new();
     let mut outs_v3: Vec<StepOutV3> = Vec::new();
     let mut wl: Vec<ExecNodeV3> = Vec::new();
+    let mut cache: Vec<routine::Ticket> = Vec::new();
     let mut i: usize = 0;
     while i < cert.members.len() {
-        let kind = cert.members[i].kind;
-        if kind == KIND_ZERO {
-            // h == 0, COMB_SINGLE + SLOT_NONE, grid_flags == 0: vacuously closed.
-        } else if kind == KIND_SPLIT {
-            check_member_split_v3(cert, pots, ram_bytes, ram_off, ram_count, i)?;
-        } else {
-            check_member_stepped_v3(
-                prg, cert, pots, ram_bytes, ram_off, ram_count, i,
-                &mut raw_outs, &mut outs_v3, &mut wl,
-            )?;
-        }
+        checked_row(
+            prg, cert, pots, ram_bytes, ram_off, ram_count, i, contracts,
+            &mut cache, &mut raw_outs, &mut outs_v3, &mut wl,
+        )?;
         i += 1;
     }
     Ok(cert.bound_t)
@@ -1555,6 +1585,28 @@ pub fn verify_certificate_v3_claim(prg: &[u8], bytes: &[u8]) -> Result<VerifiedC
              → specs.DmcSilentBound prg.now cl.bound_t cl.wait_for_start)
     }
 {
+    verify_v3_with_contracts(prg, bytes, false)
+}
+
+/// Opt in to checked summaries on v3 rows carrying a routine descriptor.
+/// The returned theorem is identical for both choices.
+pub fn verify_v3_with_contracts(prg: &[u8], bytes: &[u8], contracts: bool) -> Result<VerifiedClaim, CertError>
+    ensures r3 {
+        (cl : types.cert-VerifiedClaim) → result ≡ Ok cl
+        → (cl.bound_t ≡ specs.cert_bytes_bound_t bytes.now)
+          × (cl.flags ≡ specs.cert_bytes_flags bytes.now)
+          × (cl.wait_for_start ≡ specs.cert_bytes_wait_for_start bytes.now)
+          × (cl.require_dmc_silent ≡ specs.cert_bytes_require_dmc_silent bytes.now)
+          × (cl.prg_len ≡ specs.cert_bytes_prg_len bytes.now)
+          × (cl.goals ≡ specs.cert_bytes_goals bytes.now)
+          × specs.GameBoundSafe specs.safe_instr prg.now
+              (specs.goal_holds_spec cl.goals)
+              cl.bound_t
+              cl.wait_for_start
+          × (cl.require_dmc_silent ≡ true
+             → specs.DmcSilentBound prg.now cl.bound_t cl.wait_for_start)
+    }
+{
     if bytes.len() >= 6 {
         let ver = read_u16(bytes, 4);
         if ver == CERT_VERSION || ver == CERT_VERSION_V2 {
@@ -1562,7 +1614,7 @@ pub fn verify_certificate_v3_claim(prg: &[u8], bytes: &[u8]) -> Result<VerifiedC
         }
     }
     let (cert, pots, flags, r_off, rc) = parse_cert_v3_tables(bytes)?;
-    let t = check_certificate_v3_core(prg, &cert, &pots, bytes, r_off, rc)?;
+    let t = check_certificate_v3_core(prg, &cert, &pots, bytes, r_off, rc, contracts)?;
     Ok(VerifiedClaim {
         bound_t: t,
         flags,

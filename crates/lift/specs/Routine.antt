@@ -1,0 +1,107 @@
+-- Checked local routine summaries. The return assertion covers all
+-- non-RAM state. Only bytes outside the write footprint are framed.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Instructions use Instr, Mem, mode_tag
+from Rattle.lift.specs.Interp use no_zpy_rmw
+from Rattle.lift.specs.Cert use StateInAbs, goal_holds_spec
+from Rattle.lift.specs.Machine use LEvent, LState, LStep, MemAgrees, Pads, StepInstr, finish_instr_state
+from Rattle.lift.specs.PotV3 use
+    MemberMatchesV3, PassageV3, ValidRamV3, eval_slot_v3, member_pot_v3_spec, pot_ram_in_range_v3
+from Rattle.lift.specs.Safety use DmcSilentAt, SafeAt, safe_instr
+from Rattle.lift.types use abs-AbsState as Dense, abs_step-StepOut as Out, cert-Certificate as Cert,
+    cert-GoalRec as Goal, pot-PotRecV3 as Pot, pot-SlotSpecV3 as Slot, cert-MemberRec as Row, routine-Ticket as Ticket
+from RattleGenerated.Prelude use Bool, List, false, length, true, ◌≡◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Option use some
+
+abbrev pub Frame : Dense → LState → LState → Type 0
+Frame w s t = (a : ℕ) → a < 2048 → get_or w.ram_mask a 0 ≡ 0 →
+    get_or t.ram a 0 ≡ get_or s.ram a 0
+
+abbrev pub Here : List Dense → LState → Type 0
+Here ns s = (j : ℕ) × (n : Dense) × (get_elem? ns j ≡ some n) × StateInAbs n s
+
+abbrev pub Line : List ℕ → List Goal → Dense → Dense → List Dense → Dense → Type 0
+Line prg gs w q ns n =
+    (s : LState) → StateInAbs n s →
+      SafeAt safe_instr prg s × DmcSilentAt prg s
+      × (goal_holds_spec gs s.ram ≡ true → ⊥)
+      × ((e : LEvent) (t : LState) → LStep prg s e t →
+          Frame w s t × (StateInAbs q t ⊎ Here ns t))
+
+abbrev pub Checked : List ℕ → List Goal → Dense → Dense → Dense → Type 0
+Checked prg gs p w q =
+    (ns : List Dense) × (get_elem? ns 0 ≡ some p)
+    × ((j : ℕ) (n : Dense) → get_elem? ns j ≡ some n → Line prg gs w q ns n)
+
+-- The continuation must be funded for the whole caller frame, even
+-- when the body does not return on some histories. No call earns ticks.
+abbrev pub Target : Cert → List Pot → LState → ℕ → Type 0
+Target c ps t price =
+    (j : ℕ) × (m : Row) × (v : Pot)
+    × (get_elem? c.members j ≡ some m) × (get_elem? ps j ≡ some v)
+    × MemberMatchesV3 c ps j true t × (price ≤ member_pot_v3_spec m v t.ram)
+
+abbrev pub Instantiation : Cert → List Pot → ℕ → Dense → Dense → Dense → Type 0
+Instantiation c ps i p w q =
+    (m : Row) (v : Pot) → get_elem? c.members i ≡ some m → get_elem? ps i ≡ some v →
+    (b : Bool) (s : LState) → ValidRamV3 s.ram → MemberMatchesV3 c ps i b s →
+    (b ≡ true) × StateInAbs p s ×
+    ((t : LState) → StateInAbs q t → Frame w s t → Target c ps t (member_pot_v3_spec m v s.ram))
+
+-- W is a set of physical byte indices. Marking even one bit declares
+-- the whole byte writable, including all mirrors.
+abbrev pub Grants : Dense → ℕ → Type 0
+Grants w x = x < 8192 → get_or w.ram_mask (x % 2048) 0 ≡ 0 → ⊥
+
+abbrev pub Spared : List ℕ → Dense → ℕ → ℕ → Type 0
+Spared prg n k a =
+    (s : LState) (pads : Pads) (m : Mem) (ins : Instr) (d0 d1 : ℕ) →
+    StateInAbs n s → MemAgrees prg s pads m → mode_tag ins.mode ins.op ≡ k →
+    no_zpy_rmw ins →
+    get_or (finish_instr_state s pads m ins d0 d1).ram a 0 ≡ get_or s.ram a 0
+
+abbrev pub Protected : List ℕ → Dense → Dense → ℕ → ℕ → Type 0
+Protected prg n w k i =
+    (a : ℕ) → a < i → get_or w.ram_mask a 0 ≡ 0 → Spared prg n k a
+
+-- Every successor carries an ordinary abstract state. Exits must be
+-- covered by Q. Interior successors must occur in the worklist.
+abbrev pub Live : Dense → List Dense → Dense → Type 0
+Live q ns n =
+    (t : LState) → StateInAbs n t →
+        (t.dmc_active ≡ false) × (StateInAbs q t ⊎ Here ns t)
+
+abbrev pub Routed : Dense → List Dense → List Out → ℕ → Type 0
+Routed q ns outs k =
+    (i : ℕ) (o : Out) → i < k → get_elem? outs i ≡ some o → Live q ns o.node.st
+
+abbrev pub Lines : List ℕ → List Goal → Dense → Dense → List Dense → ℕ → Type 0
+Lines prg gs w q ns h =
+    (i : ℕ) (n : Dense) → i < h → get_elem? ns i ≡ some n → Line prg gs w q ns n
+
+-- Framing is only allowed on RAM. All other fields are supplied by Q.
+abbrev pub Restored : Dense → Dense → Dense → Dense → Type 0
+Restored a w q r = (s t : LState) → StateInAbs a s → StateInAbs q t →
+    Frame w s t → StateInAbs r t
+
+abbrev pub SameByte : Dense → ℕ → Type 0
+SameByte w i = (s t : LState) → Frame w s t → get_or t.ram i 0 ≡ get_or s.ram i 0
+
+abbrev pub SameSlot : Dense → Slot → Type 0
+SameSlot w v = (s t : LState) → Frame w s t → eval_slot_v3 v t.ram ≡ eval_slot_v3 v s.ram
+
+abbrev pub SamePrice : Dense → Pot → Type 0
+SamePrice w v = (s t : LState) → Frame w s t →
+    pot_ram_in_range_v3 v s.ram →
+    pot_ram_in_range_v3 v t.ram × ((m n : Row) → m.h ≤ n.h →
+        member_pot_v3_spec m v s.ram ≤ member_pot_v3_spec n v t.ram)
+
+abbrev pub Ready : List ℕ → List Goal → Ticket → Type 0
+Ready prg gs u = Checked prg gs u.p u.w u.q
+
+abbrev pub Booked : List ℕ → List Goal → List Ticket → Type 0
+Booked prg gs us = (i : ℕ) (u : Ticket) → get_elem? us i ≡ some u → Ready prg gs u
+
+abbrev pub Passage : List ℕ → Cert → List Pot → ℕ → Type 0
+Passage = PassageV3

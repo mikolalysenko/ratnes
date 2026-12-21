@@ -1,0 +1,392 @@
+//! Checked JSR-to-RTS summaries. A private worklist describes a routine
+//! on its common input. Each application carries the caller's other RAM.
+#![dialect(Rust)]
+
+use crate::abs::{AbsState, CostBound, ExecNode, TB_FALSE, TB_TRUE};
+use crate::abs_step::{self, InputLeaf, StepOut};
+use crate::cert::{self, Certificate, GoalRec};
+use crate::pot::{PotRecV3, SlotSpecV3};
+use crate::{decode, pot};
+use crate::state::prg_read;
+
+ghost { from std.Option use some };
+
+fn grants(w: &AbsState, addr: u16) -> bool
+    ensures sem { result ≡ true → specs.routine.Grants w.now addr }
+{
+    addr >= 0x2000 || w.ram_at(addr).mask != 0
+}
+
+fn direct(prg: &[u8], n: &AbsState, w: &AbsState, mode: u8) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc {
+        (n.now.regs.pc_known ≡ true) × (32768 ≤ n.now.regs.pc) × (n.now.regs.pc ≤ 65533)
+    }
+    requires kind { (mode ≡ 3) ⊎ (mode ≡ 4) ⊎ (mode ≡ 11) ⊎ (mode ≡ 12) }
+    ensures sem { result ≡ true → specs.routine.Protected prg.now n.now w.now mode 2048 }
+{
+    let lo = prg_read(prg, n.regs.pc + 1);
+    let hi = prg_read(prg, n.regs.pc + 2);
+    if mode == decode::MODE_ZP_W || mode == decode::MODE_ZP_RMW {
+        return grants(w, lo as u16);
+    }
+    grants(w, (lo as u16) + 256 * (hi as u16))
+}
+
+fn stack(prg: &[u8], n: &AbsState, w: &AbsState, mode: u8) -> bool
+    requires kind { (mode ≡ 28) ⊎ (mode ≡ 31) }
+    ensures sem { result ≡ true → specs.routine.Protected prg.now n.now w.now mode 2048 }
+{
+    if !n.regs.s.is_exact() { return false; }
+    let s = n.regs.s.val as u16;
+    if s < 2 || !grants(w, 256 + s) { return false; }
+    if mode == decode::MODE_JSR { return grants(w, 255 + s); }
+    true
+}
+
+fn indexed(prg: &[u8], n: &AbsState, w: &AbsState, mode: u8) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc { n.now.regs.pc_known ≡ true }
+    ensures sem { result ≡ true → specs.routine.Protected prg.now n.now w.now mode 2048 }
+{
+    let mut i: usize = 0;
+    while i < 2048 {
+        if w.ram_mask[i] == 0 && !pot::indexed_spares(prg, n, mode, i as u16) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn by_mode(prg: &[u8], n: &AbsState, w: &AbsState, mode: u8) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc {
+        (n.now.regs.pc_known ≡ true) × (32768 ≤ n.now.regs.pc) × (n.now.regs.pc ≤ 65533)
+    }
+    ensures sem { result ≡ true → specs.routine.Protected prg.now n.now w.now mode 2048 }
+{
+    if pot::wt_is_read_only_mode(mode) { return true; }
+    if mode == decode::MODE_JSR || mode == decode::MODE_PUSH {
+        return stack(prg, n, w, mode);
+    }
+    if mode == decode::MODE_ZP_W || mode == decode::MODE_ZP_RMW
+        || mode == decode::MODE_ABS_W || mode == decode::MODE_ABS_RMW
+    {
+        return direct(prg, n, w, mode);
+    }
+    indexed(prg, n, w, mode)
+}
+
+fn footprint(prg: &[u8], n: &AbsState, w: &AbsState) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s t : specs.LState) (pads : specs.Pads) →
+        specs.StateInAbs n.now s → specs.StepInstr prg.now s pads t →
+        specs.routine.Frame w.now s t
+    }
+{
+    if !n.regs.pc_known || n.regs.pc < 0x8000 || n.regs.pc > 0xFFFD {
+        return false;
+    }
+    let opcode = prg_read(prg, n.regs.pc);
+    if opcode == 0x00 || opcode == 0x40 { return false; }
+    let Some((mode, _)) = decode::decode_official(opcode) else { return false };
+    by_mode(prg, n, w, mode)
+}
+
+// Retain the node count and map each concrete successor to Q or to
+// an entry in the extended worklist. Never assume a call terminates.
+fn route_one(q: &AbsState, n: &AbsState, returning: bool, cap: usize, ns: &mut Vec<AbsState>) -> bool
+    requires room { length ns.old ≤ cap }
+    ensures sem {
+        result ≡ true → (length ns.new ≤ cap) × specs.ListPrefix ns.old ns.new
+        × specs.routine.Live q.now ns.new n.now
+    }
+{
+    if n.dmc_active != TB_FALSE { return false; }
+    if returning {
+        return q.subsumes(n);
+    }
+    if ns.len() >= cap { return false; }
+    ns.push(*n);
+    true
+}
+
+fn route(q: &AbsState, outs: &[StepOut], returning: bool, cap: usize, ns: &mut Vec<AbsState>) -> bool
+    requires room { length ns.old ≤ cap }
+    ensures sem {
+        result ≡ true → (length ns.new ≤ cap) × specs.ListPrefix ns.old ns.new
+        × specs.routine.Routed q.now ns.new outs.now (length outs.now)
+    }
+{
+    let mut i: usize = 0;
+    while i < outs.len() {
+        if !route_one(q, &outs[i].node.st, returning, cap, ns) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Admission policy is stricter than the framing theorem. Require the
+// outer return address to remain intact and distinguish a nested RTS.
+fn returns(prg: &[u8], p: &AbsState, n: &AbsState, entry: bool) -> Option<bool>
+    requires non_empty { 0 < length prg.now }
+{
+    let pc = p.regs.pc;
+    let s = p.regs.s.val as u16;
+    if pc < 0x8000 || pc > 0xFFFC || s < 2 || !n.regs.s.is_exact() {
+        return None;
+    }
+    if entry {
+        if prg_read(prg, pc) != 0x20 { return None; }
+        return Some(false);
+    }
+    if !n.regs.pc_known || n.regs.pc < 0x8000 || n.regs.pc == pc + 3
+        || (n.regs.s.val as u16) > s - 2
+    {
+        return None;
+    }
+    let lo = n.ram_at(255 + s);
+    let hi = n.ram_at(256 + s);
+    if !lo.is_exact() || !hi.is_exact() || lo.val != (pc + 2) as u8 || hi.val != ((pc + 2) >> 8) as u8 {
+        return None;
+    }
+    let opcode = prg_read(prg, n.regs.pc);
+    Some(opcode == 0x60 && (n.regs.s.val as u16) == s - 2)
+}
+
+fn line(
+    prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState, n: &AbsState,
+    entry: bool, cap: usize, ns: &mut Vec<AbsState>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    requires room { length ns.old ≤ cap }
+    ensures sem {
+        result ≡ true → (length ns.new ≤ cap) × specs.ListPrefix ns.old ns.new
+        × specs.routine.Line prg.now gs.now w.now q.now ns.new n.now
+    }
+{
+    if n.min_until_tick == 0 || n.nmi_pending != TB_FALSE || n.regs.p.bit_known(2) != TB_TRUE {
+        return false;
+    }
+    if n.dmc_active != TB_FALSE || cert::goal_may_hold(gs, n) { return false; }
+    let Some(returning) = returns(prg, p, n, entry) else { return false };
+    if !footprint(prg, n, w) { return false; }
+    let cur = ExecNode {
+        st: *n, cost: CostBound::seed(TB_TRUE), has_nmi: false, latched: false, leaf_idx: 0,
+    };
+    let leaves: Vec<InputLeaf> = Vec::new();
+    let mut outs: Vec<StepOut> = Vec::new();
+    if !abs_step::abs_step_instr(prg, &cur, &leaves, &mut outs) { return false; }
+    route(q, &outs, returning, cap, ns)
+}
+
+fn body(prg: &[u8], gs: &[GoalRec], p: &AbsState, w: &AbsState, q: &AbsState, cap: usize) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    ensures sem { result ≡ true → specs.routine.Checked prg.now gs.now p.now w.now q.now }
+{
+    if cap == 0 || !p.regs.pc_known || p.regs.pc > 0xFFFC || !p.regs.s.is_exact() {
+        return false;
+    }
+    if !q.regs.pc_known || q.regs.pc != p.regs.pc + 3 || !q.regs.s.is_exact()
+        || q.regs.s.val != p.regs.s.val
+    {
+        return false;
+    }
+    let mut ns: Vec<AbsState> = Vec::new();
+    ns.push(*p);
+    let mut head: usize = 0;
+    while head < ns.len() {
+        let n = ns[head];
+        if !line(prg, gs, p, w, q, &n, head == 0, cap, &mut ns) { return false; }
+        head += 1;
+    }
+    true
+}
+
+// Starting from Q, add each caller byte whose preservation was proved.
+// In particular, the deadline, interrupt latches and ports stay at Q.
+fn restore(a: &AbsState, w: &AbsState, q: &AbsState) -> AbsState
+    ensures sem { specs.routine.Restored a.now w.now q.now result }
+{
+    let mut r = *q;
+    let mut i: usize = 0;
+    while i < 2048 {
+        if w.ram_mask[i] == 0 {
+            r.set_ram(i as u16, a.ram_at(i as u16));
+        }
+        i += 1;
+    }
+    r
+}
+
+fn equal_slot(a: SlotSpecV3, b: SlotSpecV3) -> bool
+    ensures sem { result ≡ true → a ≡ b }
+{
+    a.kind == b.kind && a.dir == b.dir && a.param == b.param
+        && a.slot_flags == b.slot_flags && a.mul == b.mul && a.a0 == b.a0
+        && a.a1 == b.a1 && a.a2 == b.a2 && a.a3 == b.a3
+        && a.val_min == b.val_min && a.val_max == b.val_max
+}
+
+fn equal_pot(a: PotRecV3, b: PotRecV3) -> bool
+    ensures sem { result ≡ true → a ≡ b }
+{
+    equal_slot(a.slot0, b.slot0) && equal_slot(a.slot1, b.slot1)
+        && a.comb_mode == b.comb_mode && a.grid_flags == b.grid_flags
+        && a.div0 == b.div0 && a.div1 == b.div1 && a.lim0 == b.lim0
+        && a.lim1 == b.lim1 && a.pre_add == b.pre_add && a.g_addr == b.g_addr
+        && a.g_period == b.g_period && a.g_phase == b.g_phase
+        && a.f_addr == b.f_addr && a.f_min == b.f_min && a.f_max == b.f_max
+        && a.grid_cap == b.grid_cap && a.f_base == b.f_base && a.f_shift == b.f_shift
+}
+
+fn free(w: &AbsState, i: u16) -> bool
+    ensures sem { result ≡ true → specs.routine.SameByte w.now i }
+{
+    i < 2048 && w.ram_at(i).mask == 0
+}
+
+fn free_slot(w: &AbsState, v: SlotSpecV3) -> bool
+    ensures sem { result ≡ true → specs.routine.SameSlot w.now v }
+{
+    if v.kind != pot::SLOT_BIN { return true; }
+    if !free(w, v.a1) { return false; }
+    if v.a0 != pot::UNUSED_ADDR {
+        return free(w, v.a0) && free(w, v.a2);
+    }
+    v.a2 == pot::UNUSED_ADDR || free(w, v.a2)
+}
+
+// All inputs to the v3 potential (including grid and freeze) must be
+// preserved. No local tick credit is used, even if it could be earned.
+fn free_price(w: &AbsState, v: PotRecV3) -> bool
+    ensures sem { result ≡ true → specs.routine.SamePrice w.now v }
+{
+    if !free_slot(w, v.slot0) || !free_slot(w, v.slot1) { return false; }
+    if v.grid_flags & pot::GF_GRID != 0 && !free(w, v.g_addr) { return false; }
+    if v.grid_flags & pot::GF_FREEZE != 0 && !free(w, v.f_addr) { return false; }
+    true
+}
+
+fn apply(
+    c: &Certificate, ps: &[PotRecV3], raw: &[u8], off: usize, count: usize,
+    i: usize, j: usize, p: &AbsState, w: &AbsState, q: &AbsState,
+) -> bool
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    ensures sem {
+        result ≡ true →
+        specs.routine.Instantiation (specs.with_ram c.now raw.now off count true) ps.now i p.now w.now q.now
+    }
+{
+    if i >= c.members.len() || i >= ps.len() || j >= c.members.len() || j >= ps.len() {
+        return false;
+    }
+    let m = c.members[i];
+    let dest = c.members[j];
+    let v = ps[i];
+    if m.started != TB_TRUE || dest.started != TB_TRUE || m.h > dest.h {
+        return false;
+    }
+    if !equal_pot(v, ps[j]) || !free_price(w, v) { return false; }
+    let a = cert::member_to_abs_state_raw(c, raw, off, count, true, i);
+    if !p.subsumes(&a) { return false; }
+    let r = restore(&a, w, q);
+    cert::member_subsumes_state_raw(c, raw, off, count, true, j, &r)
+}
+
+// Keys affect reuse only. The invariant is on the actual stored
+// assertions, verified for this invocation's PRG and goal list.
+#[derive(Copy, Clone)]
+pub(crate) struct Ticket {
+    pub pre: usize,
+    pub post: usize,
+    pub writes: usize,
+    pub p: AbsState,
+    pub w: AbsState,
+    pub q: AbsState,
+}
+
+fn find(cache: &[Ticket], pre: usize, post: usize, writes: usize) -> usize {
+    let mut i: usize = 0;
+    while i < cache.len() {
+        let u = &cache[i];
+        if u.pre == pre && u.post == post && u.writes == writes { return i; }
+        i += 1;
+    }
+    cache.len()
+}
+
+pub(crate) fn selected(c: &Certificate, i: usize) -> bool {
+    if i >= c.members.len() { return false; }
+    let m = c.members[i];
+    if m.kind != cert::KIND_UNTIL_PC || m.default_target_len != 5 { return false; }
+    let pos = m.aux1 as usize;
+    pos < c.targets.len() && c.targets[pos] == c.all_states_member
+}
+
+fn obtain(
+    prg: &[u8], c: &Certificate, raw: &[u8], off: usize, count: usize,
+    pre: usize, post: usize, writes: usize, cache: &mut Vec<Ticket>,
+) -> Option<Ticket>
+    requires non_empty { 0 < length prg.now }
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    requires cache_ok { specs.routine.Booked prg.now c.now.goals cache.old }
+    ensures sem {
+        (u : types.routine-Ticket) → result ≡ some u →
+        specs.routine.Booked prg.now c.now.goals cache.new × specs.routine.Ready prg.now c.now.goals u
+    }
+{
+    let k = find(cache, pre, post, writes);
+    if k < cache.len() { return Some(cache[k]); }
+    if pre >= c.members.len() || post >= c.members.len() || writes >= c.members.len() {
+        return None;
+    }
+    if c.members[pre].kind != cert::KIND_ZERO || c.members[post].kind != cert::KIND_ZERO
+        || c.members[writes].kind != cert::KIND_ZERO
+    {
+        return None;
+    }
+    let p = cert::member_to_abs_state_raw(c, raw, off, count, true, pre);
+    let q = cert::member_to_abs_state_raw(c, raw, off, count, true, post);
+    let w = cert::member_to_abs_state_raw(c, raw, off, count, true, writes);
+    if !body(prg, &c.goals, &p, &w, &q, c.max_nodes as usize) { return None; }
+    let ticket = Ticket { pre, post, writes, p, w, q };
+    if cache.len() >= 64 { cache.clear(); }
+    cache.push(ticket);
+    Some(ticket)
+}
+
+pub(crate) fn check(
+    prg: &[u8], c: &Certificate, ps: &[PotRecV3], raw: &[u8], off: usize,
+    count: usize, i: usize, cache: &mut Vec<Ticket>,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    requires cache_ok { specs.routine.Booked prg.now c.now.goals cache.old }
+    ensures sem {
+        result ≡ true →
+        specs.routine.Booked prg.now c.now.goals cache.new
+        × specs.routine.Passage prg.now (specs.with_ram c.now raw.now off count true) ps.now i
+    }
+{
+    if i >= c.members.len() { return false; }
+    let m = c.members[i];
+    let pos = m.aux1 as usize;
+    if m.aux0 != cert::NO_INPUT_TREE || pos + 5 > c.targets.len() { return false; }
+    let pre = c.targets[pos + 1] as usize;
+    let post = c.targets[pos + 2] as usize;
+    let writes = c.targets[pos + 3] as usize;
+    let j = c.targets[pos + 4] as usize;
+    let Some(u) = obtain(prg, c, raw, off, count, pre, post, writes, cache) else {
+        return false;
+    };
+    if m.stop_pc != u.q.regs.pc { return false; }
+    apply(c, ps, raw, off, count, i, j, &u.p, &u.w, &u.q)
+}
