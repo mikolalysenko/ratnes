@@ -728,6 +728,27 @@ class StraightTests(unittest.TestCase):
         # A jump into RAM still has an unsafe next instruction.
         self.check_step(False, bytes.fromhex("4c 00 00 ea"), {}, elapsed=5)
 
+    def test_branch_pages(self):
+        # https://www.nesdev.org/6502_cpu.txt (relative addressing).
+        # A jump at the destination sends control past the original
+        # branch. Both loops terminate at the trailing NOP.
+        backward = b"\x4c\x00\x81" + b"\xea" * (0xFD - 0x43)
+        backward += bytes.fromhex("4c 02 81 d0 fb ea")
+        # At $80fe the post-operand PC is $8100. The backwards hop
+        # crosses even though opcode and destination share a page.
+        back_edge = b"\x4c\xfe\x80" + b"\xea" * (0xFB - 0x43)
+        back_edge += bytes.fromhex("4c 00 81 d0 fb ea")
+        # The same post-operand PC has no crossing to $8102.
+        forward = b"\x4c\xfe\x80" + b"\xea" * (0xFE - 0x43)
+        forward += bytes.fromhex("d0 02 a9 07 ea")
+        for code, cycles in ((backward, 12), (back_edge, 12), (forward, 8)):
+            with self.subTest(length=len(code), cycles=cycles):
+                self.check_step(True, code, dict(a=(0, 255)), elapsed=cycles)
+                self.check_step(False, code, dict(a=(0, 255)), elapsed=cycles - 1)
+                self.check_step(False, code, dict(a=(7, 255)), elapsed=cycles)
+        # A negative offset that leaves PRG still fails the execution guard.
+        self.check_step(False, bytes.fromhex("d0 80 ea"), {}, elapsed=6)
+
     def test_unknown_branch_keeps_both_paths(self):
         # BEQ may skip LDA #7. Neither singleton covers both successors.
         code = bytes.fromhex("f0 02 a9 07 ea")
