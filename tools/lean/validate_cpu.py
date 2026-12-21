@@ -123,17 +123,26 @@ def run_directory(
     trace_dir: pathlib.Path,
     limit: int,
     opcodes: Optional[List[int]] = None,
+    ane_magic: int = 0xEE,
+    lxa_magic: int = 0xEE,
 ) -> Tuple[int, int, Dict[int, Tuple[int, int, str]]]:
     total_cases = 0
     total_passed = 0
     failures: Dict[int, Tuple[int, int, str]] = {}
     targets = opcodes if opcodes is not None else list(range(256))
+    cmd = [
+        str(checker),
+        "--ane-magic",
+        f"{ane_magic:02X}",
+        "--lxa-magic",
+        f"{lxa_magic:02X}",
+    ]
 
     for op in targets:
         path = trace_dir / f"{op:02x}.json"
         payload, count = encode_file(op, path, limit)
         done = subprocess.run(
-            [str(checker)],
+            cmd,
             input=payload,
             capture_output=True,
             timeout=120,
@@ -190,10 +199,24 @@ def main() -> int:
         default=None,
         help="Optional hex opcodes to test (e.g. 00 69 a9); default all 256",
     )
+    ap.add_argument(
+        "--ane-magic",
+        default="EE",
+        help="Hex magic constant for ANE ($8B) (default: EE, matching SingleStepTests nes6502/v1)",
+    )
+    ap.add_argument(
+        "--lxa-magic",
+        default="EE",
+        help="Hex magic constant for LXA ($AB) (default: EE, matching SingleStepTests nes6502/v1)",
+    )
     args = ap.parse_args()
     ops = [int(x, 16) for x in args.opcodes] if args.opcodes else None
+    ane_magic = int(args.ane_magic, 16) & 0xFF
+    lxa_magic = int(args.lxa_magic, 16) & 0xFF
 
-    passed, total, failures = run_directory(args.checker, args.traces, args.cases, ops)
+    passed, total, failures = run_directory(
+        args.checker, args.traces, args.cases, ops, ane_magic, lxa_magic
+    )
     print(f"Total: passed {passed}/{total} cases across {len(ops) if ops else 256} opcodes")
     print(f"Opcodes passing 100%: {(len(ops) if ops else 256) - len(failures)}/{len(ops) if ops else 256}")
     if failures:

@@ -120,19 +120,31 @@ For a claim proved in Lean about `RatnesModel.Cpu`:
    `2f6980a2d95757486c7bee24355c360e40e2a224`):**
    - `lean/RatnesCheck/Cpu.lean` (`ratnes-cpu-check`, entry point `lean/RatnesCpuMain.lean`) runs each SingleStepTests case
      against both the pin-level cycle stepper (`CycleStep.core_pins` +
-     `CycleStep.core_clock_official` / `Unofficial.core_clock_unoff`) and the Layer 2/3
-     pure-memory definitions (`Instructions.exec_instr` + `Cycles.trace_instr`,
-     `Unofficial.exec_unoff_instr` + `Unofficial.trace_unoff_instr`), verifying every bus
-     cycle's `(addr, data, write)`, instruction termination at `PhFetch`, final registers,
-     and final RAM.
-   - At 200 cases/opcode across all 256 opcodes (51,200 cases): **47,200 / 51,200 pass**
-     (**236 / 236 specified opcodes pass 100%** — all 151 official opcodes, all 52
-     Batch-1 unofficial opcodes, and all 33 Batch-2 stable unofficial opcodes; the 20
-     remaining opcodes — 12 `JAM` and 8 unstable — are not yet specified in
-     `crates/cpu/specs/` and fail 0/200 each). By contrast,
-     ratnes's own `cpucheck` (`tests/test_cpu.py`) implements all 256 opcodes and passes
-     51,200 / 51,200 (200/opcode).
-   - A 472-case subset (2 cases per specified opcode, ~172 KB, MIT licensed with
+     `CycleStep.core_clock_official` / `Unofficial.core_clock_unoff` /
+     `Unofficial.core_clock_extra`) and the Layer 2/3 pure-memory definitions
+     (`Instructions.exec_instr` + `Cycles.trace_instr`, `Unofficial.exec_unoff_instr` +
+     `Unofficial.trace_unoff_instr`, or `Unofficial.exec_extra_instr` +
+     `Unofficial.trace_extra_instr` / `Unofficial.jam_trace`), verifying every bus cycle's
+     `(addr, data, write)`, instruction termination (`PhJammed` for the 12 `JAM` opcodes,
+     `PhFetch` for the other 244), final registers, and final RAM.
+   - For the 8 unstable opcodes:
+     - **`ANE` (`$8B`) and `LXA` (`$AB`)**: SingleStepTests `nes6502/v1` fixes both magic
+       constants to **`$EE`**, so `ratnes-cpu-check` and `tools/lean/validate_cpu.py` pass
+       `ane_magic = $EE` and `lxa_magic = $EE` (overridable via `--ane-magic` /
+       `--lxa-magic`). Note that the **console default** for `lxa_magic` is **`$FF`**
+       ([`docs/nondeterminism.md`](nondeterminism.md)), which passes blargg's
+       `instr_test-v5`; it differs from SingleStepTests's `$EE` because real NMOS 6502 chips
+       vary by die and temperature. The emulator's default is unchanged.
+     - **`SHA`/`TAS`/`SHY`/`SHX` (`$93`, `$9B`, `$9C`, `$9E`, `$9F`)**: the Lean differential
+       run sets **`rdy_dropped = false`**, which is all that SingleStepTests exercises (no
+       DMA stall occurs on the preceding dummy read). Both `rdy_dropped = false` and
+       `rdy_dropped = true` are specified in `crates/cpu/specs/Unofficial.antt` and proved
+       against `ops::prepare_indexed_store` in `crates/cpu/proofs/UnofficialContracts.antt`.
+   - At 200 cases/opcode across all 256 opcodes (51,200 cases): **51,200 / 51,200 pass**
+     (**256 / 256 opcodes pass 100%** — all 151 official opcodes, all 52 Batch-1 unofficial
+     opcodes, all 33 Batch-2 stable unofficial opcodes, and all 20 Batch-3 `JAM`/unstable
+     opcodes), matching ratnes's own `cpucheck` (`tests/test_cpu.py`, 51,200 / 51,200).
+   - A 512-case subset (2 cases per opcode across all 256 opcodes, ~188 KB, MIT licensed with
      attribution in `tools/lean/fixtures/LICENSE-65x02`) is committed and checked by
      `tests/test_lean_cpu.py` whenever Lean is installed (and skips cleanly otherwise).
 5. **Mutation control:** Mutating one constant in generated `lean/RatnesModel/Cpu/Ops.lean`
@@ -141,21 +153,23 @@ For a claim proved in Lean about `RatnesModel.Cpu`:
    3,000/3,000 to 2,989/3,000 (11 carry-flag failures across 10 opcodes), confirming the
    checker catches single-constant semantic regressions.
 
-## The 20 unspecified opcodes and the R1 theorem
+## All 256 opcodes specified and the R1 theorem
 
-The CPU spec leaves 20 opcodes undefined: the 12 `JAM` opcodes (`$02, $12, $22, $32, $42, $52,
-$62, $72, $92, $B2, $D2, $F2`) and the 8 unstable opcodes (`$8B, $93, $9B, $9C, $9E, $9F, $AB,
-$BB`). The R1 lower bound does not depend on them.
+All 256 NMOS 6502 opcodes are now specified in `crates/cpu/specs/` (`is_specified_opcode`:
+151 official + 85 Batch 1+2 stable unofficial + 20 Batch 3 `JAM`/unstable). The 20 Batch 3
+opcodes (12 `JAM`: `$02, $12, $22, $32, $42, $52, $62, $72, $92, $B2, $D2, $F2`; 8 unstable:
+`$8B, $93, $9B, $9C, $9E, $9F, $AB, $BB`) are kept beside `decode_official` and
+`decode_unofficial`, so the R1 lower bound is unchanged:
 
 - `GameBoundSafe` (`crates/lift/specs/Safety.antt`) requires `SafeAt` on every prefix strictly
   shorter than the bound.
 - `SafeAt` requires the fetched byte to decode as an official opcode under `decode_official`.
 - `R1Opcode.official` recovers that fact at every granted fetch.
 
-So any input on which the game reached one of these opcodes before the bound would fall outside
-the theorem's hypothesis, rather than being silently mis-modelled. `docs/semantics-r1.md`
-("Delta from Machine.antt", item 4) states the same condition. Specifying the remaining opcodes
-is still needed for full-console replays in Lean.
+So any input on which the game reached a non-official opcode before the bound still falls
+outside R1's hypothesis, while full-console replays in Lean now have formal definitions for
+every opcode byte. `docs/semantics-r1.md` ("Delta from Machine.antt", item 4) states the
+same condition.
 
 ## Continuous integration
 
