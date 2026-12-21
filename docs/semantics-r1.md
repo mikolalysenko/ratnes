@@ -2460,3 +2460,54 @@ and final RAM alone would not imply this property.
 The ordinary `Flight` takes `l_power_on` as before. For a different
 start, both the initial alignment and a bound for paths from that
 start must be established separately.
+
+### Reading the actual sequence of calls
+
+`R1Observed.project` lifts a particular execution of the public cycle
+contract, including its final call. The word on the console side uses
+the intermediate RAM values of that execution. The returned lifted
+path has the same word, agrees on all non-stack RAM at the closing
+frame and costs at most the pre-closing price. This holds when the
+price is below the supplied threshold. It requires safety below that
+threshold, an aligned launch and the component simulation.
+
+The proof carries a path with the word of the prefix. Stalls and
+unfinished instructions cannot emit a label. Retiring steps contribute
+one comparison of the two RAM states, even if there are ticks in the
+lifted block. The final step uses the shorter prefix from `R1Step`,
+so a normal instruction writing on that cycle is still visible.
+The construction never replaces the supplied execution with another
+one reaching the same final state.
+
+### Classifying a console movie
+
+`R1Route.classify` concludes an equality of lists for every winning
+console movie priced strictly below the threshold, including first
+wins. The left side reads the supplied call history and coalesces
+adjacent copies. The right side lists the proposed visit ranks from
+`last` down to one because the list stores the newest visit first.
+A return to an earlier rank after an intervening visit cannot vanish.
+
+The supplied `Short` must use the same observer. `reader` builds one
+from a label on RAM that ignores the stack. When the label changes it
+emits the new value, skipping zero. It does not emit an initial value.
+Use a silent initial label or account separately for an initial visit.
+A genuine departure needs a positive label, including unexpected
+destinations. Treating every unrecognized state as silence would
+prove only a statement about the remaining visible visits.
+The result does not exclude a time saving that preserves the word.
+
+### Bounds between frame ends
+
+`R1Moment.checked` applies the visible goal of an accepted V1
+certificate after **any** prefix of legal console calls, including
+an empty prefix. It also covers observations between abstract
+checkpoints, during a stall or part way through an instruction.
+It needs a certificate against the particular goal being observed.
+Checking just the printed entry rows would miss intermediate states.
+
+The price here is the number of completed ticks from power-on, or
+the number of billed frames plus one for an open started frame on
+the Start clock. This latter budget can exceed the frame-end price.
+For a bound on a winning frame use the separate closing-cycle result
+in `R1PriceAt`. The same stack-page restriction applies in both proofs.
