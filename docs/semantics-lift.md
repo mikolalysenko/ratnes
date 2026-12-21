@@ -1198,6 +1198,25 @@ The final-state tests cover the two shifts, two rotations, both directions
 of wraparound, partial knowledge of a byte, the cycle bound and a transient
 goal. They cannot distinguish the intermediate RAM write in isolation.
 
+### Other RAM read-modify-write modes
+
+The same operation handles zero page indexed by X, absolute, and absolute
+indexed by X. The fast path requires an exact index when one is used.
+The zero-page index wraps at 256 and the discarded read uses the base
+byte. The absolute address must be in internal RAM. An absolute indexed
+operation also reads through the original high byte, even on a
+non-crossing access. Both the base and final addresses must be below
+`$2000` for that optimization. The bus proofs account for six cycles
+in the first two modes and seven in the third. Each still ends with the
+two writes to one address.
+
+The synthetic checks exercise zero-page wrapping, RAM mirrors, both
+kinds of indexed page access, a masked shift, an unknown index, the
+`$ffff` boundary, a device write, an unsafe controller operation and
+an intermediate goal. The effects and cycle bounds are observable in
+the certificate. Neither the discarded RAM read nor the first RAM write
+is independently observable in its final state.
+
 ### RLFT v3 (core)
 
 RLFT v3 (`version = 3`) extends RLFT v2 with rational slopes, two-slot `COMB_ADD`

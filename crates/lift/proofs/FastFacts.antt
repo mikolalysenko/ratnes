@@ -2,6 +2,7 @@
 -- proof we can still use the full abstract bus, without building it at run time.
 from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.cpu.specs.Cycles use Read, Write
 from Rattle.cpu.specs.Instructions use
     Instr, MAbs, MAbx, MAby, MAcc, MImp, MImm, MJmpAbs, MJsr, MPull, MPush, MRel, MRts, MZp, MZpx, MZpy,
     Mem, OPhp, Op, Regs, branch_target,
@@ -16,13 +17,13 @@ from Rattle.lift.specs.Cert use
     BusInAbs, CostStepInstr, NodeMatches, RegsInList, StateInAbs,
     abs_bit_known, abs_bus_init, abs_bus_read_pure, abs_bus_finish, abs_bus_write, byte_in_abs,
     next_started, pull_regs_spec, regs_in_abs, tick_cost
-from Rattle.lift.specs.Fast use Address, Decoded, Group, Modified, One, Ready, Stays, StoreAddress, ZpIndex, advance, destination
+from Rattle.lift.specs.Fast use Address, Decoded, Group, Modified, One, OperandWord, Ready, Stays, StoreAddress, StoreOffset, Wrapped, ZpIndex, advance, destination
 from Rattle.lift.specs.Interp use
-    apply_imp_tag, apply_read_tag, apply_rmw_tag, bus_acc_finish, bus_acc_init, bus_acc_read,
+    apply_imp_tag, apply_read_tag, apply_rmw_tag, bus_acc_finish, bus_acc_fold, bus_acc_init, bus_acc_read,
     bus_acc_write, decode_result_ok, no_zpy_rmw, op_of_tag, store_byte_tag, unfixed_addr
 from Rattle.lift.specs.Machine use
     EvInstr, EvIrq, EvNmi, EvTick, LEvent, LState, LStep, MemAgrees,
-    Pads, PadsValid, StepInstr, finish_instr_state, is_io_4000,
+    Pads, PadsValid, StepInstr, cpu_exec_instr_regs, cpu_trace_instr, finish_instr_state, is_io_4000,
     is_joy0, is_joy1, is_ppu_status
 from Rattle.lift.specs.Safety use SafeAt, safe_instr
 from Rattle.lift.types use
@@ -31,7 +32,7 @@ from Rattle.lift.types use
 from native.Bits use bit_and-two-pow, test_bit
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true
-from std.List use List, []
+from std.List use List, [], ◌∷◌
 from std.Option use some, none
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -247,6 +248,121 @@ modify_zp prg u op a d pre byte addr update b s c p m k lo hi hit _ agree tag ot
               (record { mode = MZp; op = actual }) (oracle lo hi) in
           let page : a % 256 ≡ a = omega only byte in
           grind_qf only (same, addr s p m hit.0 agree, page, load, change, bus, moved)
+      | _ ↦ λ hm. absurd (grind_qf only hm)
+    ] tag
+
+pub modify_zpx : (prg : List ℕ) (u : Node) (op base a : ℕ) (d : Change) →
+    Ready u → base < 256 → Code prg u 1 base → Wrapped base u.st.regs.x a →
+    Modified u op 2 a 6 d → Group prg u 7 op d
+modify_zpx prg u op base a d pre byte addr route update b s c p m k lo hi hit _ agree tag ot =
+    let actual = k.op in
+    let same : op_of_tag op ≡ actual = ap op_of_tag (sym ot) ∙ op_of_tag_id actual in
+    let eff = route s.regs.x hit.0.0.1 in
+    let ram : a < 8192 = omega only eff in
+    let page : base % 256 ≡ base = omega only byte in
+    let head = bus_acc_read (fetch s p) base p in
+    let ab = abs_bus_read_pure (twice u) in
+    let prefix = abs_bus_read_pure_sound (twice u) (fetch s p) p base (fetch_ok u s p pre hit.0)
+        (grind_qf only byte) (grind_qf only byte) (grind_qf only byte) in
+    let io : is_io_4000 d.regs.pc ≡ false = grind_qf only update.1 in
+    let post : (advance u d).st ≡ abs_bus_finish (modified_bus ab d a) u.st d.regs =
+        grind_qf only (io, pre.3, ram, update.0, update.2, update.4, update.5, update.6, update.7) in
+    let moved = finish_modify prg u d op 2 a 6 b s c p m lo hi ab head update ram hit agree prefix post in
+    elim k.mode as (λ md. mode_tag md actual ≡ 7 →
+        NodeMatches (advance u d) (next_started b (EvInstr p))
+            (finish_instr_state s p m (record { mode = md; op = actual }) lo hi)
+            (c + tick_cost b (EvInstr p))) [
+      | MZpx ↦ λ hm.
+          let load : is_store actual ≡ false = grind_qf only hm in
+          let change : is_rmw actual ≡ true = grind_qf only hm in
+          let bus = bus_acc_finish_eq_finish_instr s p m
+              (record { mode = MZpx; op = actual }) (oracle lo hi) in
+          grind_qf only (same, addr s p m hit.0 agree, page, eff, load, change, bus, moved)
+      | _ ↦ λ hm. absurd (grind_qf only hm)
+    ] tag
+
+pub modify_abs : (prg : List ℕ) (u : Node) (op a : ℕ) (d : Change) →
+    Ready u → a < 8192 → OperandWord prg u a →
+    Modified u op 3 a 6 d → Group prg u 12 op d
+modify_abs prg u op a d pre ram addr update b s c p m k lo hi hit _ agree tag ot =
+    let actual = k.op in
+    let same : op_of_tag op ≡ actual = ap op_of_tag (sym ot) ∙ op_of_tag_id actual in
+    let pc2 = (s.regs.pc + 2) % 65536 in
+    let rom = pc2_prg u s pre hit.0 in
+    let three = abs_bus_read_pure (twice u) in
+    let operand = bus_acc_read (fetch s p) pc2 p in
+    let third = abs_bus_read_pure_sound (twice u) (fetch s p) p pc2 (fetch_ok u s p pre hit.0)
+        (grind_qf only rom) (grind_qf only rom) (grind_qf only rom) in
+    let ab = three in
+    let head = operand in
+    let prefix = third in
+    let io : is_io_4000 d.regs.pc ≡ false = grind_qf only update.1 in
+    let post : (advance u d).st ≡ abs_bus_finish (modified_bus ab d a) u.st d.regs =
+        grind_qf only (io, pre.3, ram, update.0, update.2, update.4, update.5, update.6, update.7) in
+    let moved = finish_modify prg u d op 3 a 6 b s c p m lo hi ab head update ram hit agree prefix post in
+    elim k.mode as (λ md. mode_tag md actual ≡ 12 →
+        NodeMatches (advance u d) (next_started b (EvInstr p))
+            (finish_instr_state s p m (record { mode = md; op = actual }) lo hi)
+            (c + tick_cost b (EvInstr p))) [
+      | MAbs ↦ λ hm.
+          let load : is_store actual ≡ false = grind_qf only hm in
+          let change : is_rmw actual ≡ true = grind_qf only hm in
+          let bus = bus_acc_finish_eq_finish_instr s p m
+              (record { mode = MAbs; op = actual }) (oracle lo hi) in
+          grind_qf only (same, addr s p m hit.0 agree, load, change, bus, moved)
+      | _ ↦ λ hm. absurd (grind_qf only hm)
+    ] tag
+
+pub modify_abx : (prg : List ℕ) (u : Node) (op base a : ℕ) (d : Change) →
+    Ready u → OperandWord prg u base → StoreOffset base u.st.regs.x a →
+    Modified u op 3 a 7 d → Group prg u 15 op d
+modify_abx prg u op base a d pre addr route update b s c p m k lo hi hit _ agree tag ot =
+    let actual = k.op in
+    let same : op_of_tag op ≡ actual = ap op_of_tag (sym ot) ∙ op_of_tag_id actual in
+    let pc2 = (s.regs.pc + 2) % 65536 in
+    let rom = pc2_prg u s pre hit.0 in
+    let three = abs_bus_read_pure (twice u) in
+    let operand = bus_acc_read (fetch s p) pc2 p in
+    let third = abs_bus_read_pure_sound (twice u) (fetch s p) p pc2 (fetch_ok u s p pre hit.0)
+        (grind_qf only rom) (grind_qf only rom) (grind_qf only rom) in
+    let ram = route.1 in
+    let offset = route.2 s.regs.x hit.0.0.1 in
+    let eff : a ≡ (base + s.regs.x) % 65536 = omega only (offset, ram) in
+    let preliminary = unfixed_addr base s.regs.x in
+    let small : preliminary < 8192 = omega only route.0 in
+    let head = bus_acc_read operand preliminary p in
+    let ab = abs_bus_read_pure three in
+    let prefix = abs_bus_read_pure_sound three operand p preliminary third
+        (grind_qf only small) (grind_qf only small) (grind_qf only small) in
+    let io : is_io_4000 d.regs.pc ≡ false = grind_qf only update.1 in
+    let post : (advance u d).st ≡ abs_bus_finish (modified_bus ab d a) u.st d.regs =
+        grind_qf only (io, pre.3, ram, update.0, update.2, update.4, update.5, update.6, update.7) in
+    let moved = finish_modify prg u d op 3 a 7 b s c p m lo hi ab head update ram hit agree prefix post in
+    elim k.mode as (λ md. mode_tag md actual ≡ 15 →
+        NodeMatches (advance u d) (next_started b (EvInstr p))
+            (finish_instr_state s p m (record { mode = md; op = actual }) lo hi)
+            (c + tick_cost b (EvInstr p))) [
+      | MAbx ↦ λ hm.
+          let load : is_store actual ≡ false = grind_qf only hm in
+          let change : is_rmw actual ≡ true = grind_qf only hm in
+          let bus = bus_acc_finish_eq_finish_instr s p m
+              (record { mode = MAbx; op = actual }) (oracle lo hi) in
+          let index : s.regs.x % 256 ≡ s.regs.x = omega only hit.0.0.1.0 in
+          let inst : Instr = record { mode = MAbx; op = actual } in
+          let r = record s.regs { pc = (s.regs.pc + 3) % 65536 } in
+          let out = apply_rmw_tag r op (m a) in
+          let trace : cpu_trace_instr s.regs m inst ≡
+              Read s.regs.pc ∷ Read ((s.regs.pc + 1) % 65536) ∷ Read pc2 ∷ Read preliminary ∷
+              Read a ∷ Write a (m a) ∷ Write a out.1 ∷ [] =
+              grind_qf only (same, addr s p m hit.0 agree, index, eff, load, change) in
+          let regs : cpu_exec_instr_regs s.regs m inst ≡ out.0 =
+              grind_qf only (same, addr s p m hit.0 agree, index, eff, load, change) in
+          let run = ap (λ xs. bus_acc_finish (bus_acc_fold p (bus_acc_init s) xs)
+              s (cpu_exec_instr_regs s.regs m inst) p (oracle lo hi)) trace in
+          let done = ap (λ z. bus_acc_finish (modified_step head p m a out.1)
+              s z p (oracle lo hi)) regs in
+          subst (λ st. NodeMatches (advance u d) (next_started b (EvInstr p))
+              st (c + tick_cost b (EvInstr p))) (sym done ∙ sym run ∙ bus) moved
       | _ ↦ λ hm. absurd (grind_qf only hm)
     ] tag
 

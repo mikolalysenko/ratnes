@@ -368,6 +368,51 @@ class StraightTests(unittest.TestCase):
         # INC reaches the goal. DEC would erase it before the stop PC.
         self.check_step(False, bytes.fromhex("e6 01 c6 01 ea"), {}, elapsed=12)
 
+    def test_memory_rmw_addresses(self):
+        # INC $fd,X wraps in zero page. Absolute INC and both forms
+        # of INC abs,X see $0002 through its mirror at $1802. The
+        # crossing indexed read visits $1702 first. $fffd + 5 uses
+        # the general path with a 16-bit wrap to $0002.
+        for code, x, cycles in (("f6 fd", 5, 6), ("ee 02 18", 0, 6),
+                                ("fe 00 18", 2, 7), ("fe fd 17", 5, 7),
+                                ("fe fd ff", 5, 7)):
+            with self.subTest(code=code):
+                src = dict(x=(x, 255), ram=[(1, 0, 255), (2, 255, 255),
+                                            (0xFD, 13, 255), (0x702, 21, 255)])
+                want = dict(p=(6, 0x86), ram=[(1, 0, 255), (2, 0, 255),
+                                              (0xFD, 13, 255), (0x702, 21, 255)])
+                program = bytes.fromhex(code + " ea")
+                self.check_step(True, program, want, source=src, elapsed=cycles + 2)
+                self.check_step(False, program, want, source=src, elapsed=cycles + 1)
+                self.check_step(False, program, dict(ram=src["ram"]), source=src,
+                                elapsed=cycles + 2)
+
+    def test_memory_rmw_controls(self):
+        # ASL loses a known bit on its way through the mirror.
+        src = dict(x=(5, 255), ram=[(1, 0, 255), (2, 0x80, 0xF0)])
+        code = bytes.fromhex("1e fd 17 ea")
+        for mask, ok in ((0xE1, True), (0xE3, False)):
+            want = dict(p=(5, 5), ram=[(1, 0, 255), (2, 0, mask)])
+            self.check_step(ok, code, want, source=src, elapsed=9)
+        # A partial X cannot preserve both old values.
+        src = dict(x=(0, 254), ram=[(1, 0, 255), (2, 7, 255), (3, 7, 255)])
+        code = bytes.fromhex("fe 02 00 ea")
+        self.check_step(True, code, {}, source=src, elapsed=9)
+        for addr in (2, 3):
+            self.check_step(False, code, dict(ram=[(addr, 7, 255)]), source=src, elapsed=9)
+        # A device write cannot be treated as a mirrored RAM update.
+        # INC $1ffc,X with X=4 reaches $2000, making NMI enable unknown.
+        src = dict(x=(4, 255))
+        code = bytes.fromhex("fe fc 1f ea")
+        self.check_step(True, code, dict(nmi_enabled=lift.TB_ANY), source=src, elapsed=9)
+        self.check_step(False, code, {}, source=src, elapsed=9)
+        # An RMW at $4016 is outside the safe instruction predicate.
+        for code in ("ee 16 40 ea", "fe 12 40 ea"):
+            self.check_step(False, bytes.fromhex(code), {}, source=src, elapsed=10)
+        # An intermediate goal still terminates the obligation.
+        self.check_step(False, bytes.fromhex("fe fd 17 de fd 17 ea"), {}, source=src,
+                        elapsed=16, reason="goal may hold before bound reaches zero")
+
     def test_zero_page_stores(self):
         # STA $ff replaces both bits and mask, STX $00 and STY $02
         # do the same. LDA $08ff must see the new value through a mirror.
@@ -490,7 +535,7 @@ class StraightTests(unittest.TestCase):
             self.check_step(False, code, bad, source=src, elapsed=15)
 
     def test_zero_page_write_and_increment(self):
-        # Store and RMW must keep the real RAM effects in the general bus.
+        # A load must see the result of the store and the increment.
         code = bytes.fromhex("a9 fe 85 ff e6 ff a5 ff ea")
         post = dict(a=(255, 255), ram=[(1, 0, 255), (255, 255, 255)])
         self.check_step(True, code, post, elapsed=15)
