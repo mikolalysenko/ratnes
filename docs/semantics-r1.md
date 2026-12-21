@@ -2916,3 +2916,73 @@ prefix at that admission. A predicate could have held even earlier.
 legal history ending at a cheaper matching frame, including an observation
 at launch or on the final call. This implication does not equate CPU
 observation time with a frame sample.
+
+### When a checkpoint must appear at a frame end
+
+`R1Stamp.required` requires more than a checkpoint predicate. For
+each actual admission, `R1Dwell.Stay` demands safety and persistence of
+that predicate on every continuation of fewer than two lifted ticks.
+One tick suffices when the admitted state has NMI enabled, no pending
+NMI and a positive tick timer. Each predicate must agree on RAM outside
+the stack as for the preceding CPU observation theorem.
+
+A retirement contributes an optional early tick, at most one action
+and an optional late tick. There is no paid admission at launch.
+After an admission during a new retirement there is at most one
+remaining tick. With the shorter promise, the admitting step cannot
+be a tick because it would have set NMI pending. The action is spent
+and the timer excludes the remaining tick.
+
+The resulting state guarantees persistence until a tick. At that
+commit the lifted and physical tick counts agree. A call without a
+frame change can leave an operation suspended, or commit it with
+zero new ticks. Either preserves the promise. A closing call is
+projected with zero new ticks, including its final instruction effect
+if it retires. If it does not retire, the previous committed data
+still agrees off the stack. This argument also covers a first
+admission in the final projection.
+
+The conclusion is an actual frame end on the same raw derivation,
+possibly the terminal frame itself. To demand an earlier frame,
+prove disjointness from the terminal test. The result does not count
+unobserved intra-frame changes or establish a full sequence of visits.
+
+
+### Checking a necessary frame sample
+
+Use `--via-idle GOALS` in place of `--via GOALS` to require a
+frame observation on the same history. All options and eligibility
+rules for the CPU test still apply. Every eligible row must additionally
+have NMI enabled, no pending NMI, a positive minimum tick timer, an
+interrupt-disable flag guard with value and mask both four, and a known PC
+from `0x8000` through `0xFFFD` at an absolute jump to itself in the PRG.
+It is fine for the jump to read mirrored PRG bytes.
+
+`R1Waiting.stay` proves safety and RAM persistence for the entire
+tick-free suffix in the lifted machine. `R1Tagged.dwell` supplies this
+at each actual admission. `R1Via.fixed` and `R1Via.wide` give both the
+CPU conclusion and, when the receipt has `sampled` set, the frame
+conclusion of `R1Stamp.required`. The latter includes a match at the
+terminal frame itself. It makes no claim about the duration in frames
+between the observation and that frame.
+
+Only this stronger mode appends `sampled=frame` to the relative
+receipt. All such receipts are implications, even when the requested
+delay or price is large.
+
+### Excluding earlier detours
+
+`R1FirstMark.prior` takes a frame receipt and a proof of
+disjointness. It makes the checkpoint a strictly earlier frame on that
+same raw history. An earlier frame may have the same price, especially
+before charging starts.
+
+`R1FirstMark.required` combines two such implications for a common
+checkpoint. If it must precede every cheap win and every cheap
+occurrence of an unwanted event, the first checkpoint on a cheap
+winning history has no earlier occurrence of that event. The proof
+checks all frame changes, including the ones before the first Start,
+and never discards a visit just because the history later rejoins.
+`combine` handles a union of unwanted events. `narrow` allows a smaller
+threshold and a more restrictive target. This proves nothing about
+later departures without additional implications.
