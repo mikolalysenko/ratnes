@@ -545,6 +545,46 @@ class LiftV3Tests(unittest.TestCase):
         res_v1 = run_v3(rom1_img, v1_bytes)
         self.assertAccepted(res_v1, 1)
 
+    def test_indexed_writes_preserve_disjoint_words(self):
+        # The recurring row knows nothing about $00:$01. Its whole
+        # [0,65535] interval must survive by a relation to the entry word.
+        reset, pc = std_reset()
+        members = [
+            power_on_member(500, [0, 1, 3], [1]),
+            nmi_member(0, pc, [(3, 0, 0xFF)], [1, 2]),
+            all_states_member(),
+        ]
+        pot = pot_v3(div0=1, slot0=slot_bin(POT_UP, 1, 0, 1, 0, 65535), lim0=499)
+        cert = pack_cert_v3(500, [(3, 1, 0xFF)], members, [pot_v3(), pot, pot_v3()])
+        # LDA $60 / AND #3 gives an abstract offset in [0,3].
+        x = "a5 60 29 03 aa "
+        y = "a5 60 29 03 a8 "
+        # STA ($10),Y with $10 in [0,3], high byte $11 and Y exact.
+        ptr = "a5 60 29 03 85 10 a9 07 85 11 a0 "
+        # STA ($0D,X) with X=3 reads its pointer at $10 and $11.
+        ind_x = "a9 08 85 11 a2 03 a9 "
+        cases = [
+            ("zpx", x + "95 fc", x + "95 fd"),
+            ("zpx_rmw", x + "f6 fc", x + "f6 fd"),
+            ("zpy", y + "96 fc", y + "96 fd"),
+            ("abx", x + "9d fc 07", x + "9d fd 07"),
+            ("abx_rmw", x + "fe fc 0f", x + "fe fd 0f"),
+            ("aby", y + "99 fc 17", y + "99 fd 17"),
+            ("abx_full", "9d 00 04", "9d 01 07"),
+            ("abx_wrap", "a2 05 9d ff ff", "a2 02 9d ff ff"),
+            ("izx", ind_x + "02 85 10 81 0d", ind_x + "01 85 10 81 0d"),
+            ("izy", ptr + "fc 91 10", ptr + "fd 91 10"),
+        ]
+        for mode, clean, alias in cases:
+            for passes, code in [(True, clean), (False, alias)]:
+                with self.subTest(mode=mode, disjoint=passes):
+                    result = run_v3(make_rom(reset, bytes.fromhex(code + " 40")), cert)
+                    if passes:
+                        self.assertAccepted(result, 500)
+                    else:
+                        self.assertRejected(result)
+                        self.assertIn("condition 2", result.stderr)
+
     def test_rational_slope_constant_size_and_mutations(self):
         sizes = []
         for P in (400, 4000, 20003):
