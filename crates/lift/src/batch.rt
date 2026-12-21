@@ -2,13 +2,17 @@
 //! certificate. Thread creation is confined to the host.
 #![dialect(Rust)]
 
+use crate::abs::TB_TRUE;
 use crate::abs_step::StepOut;
 use crate::cert::{
-    Certificate, CertError, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT,
+    Certificate, CertError, GoalRec, VerifiedClaim, Worklist, KIND_ZERO, KIND_SPLIT,
     check_all_states_member_raw, check_init_member_raw, check_member_split_raw,
     check_member_stepped_raw, new_worklist, parse_cert_tables, validate_structure_raw,
 };
 use crate::cert_packed::validate;
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
 
 pub struct Plan {
     cert: Certificate,
@@ -129,4 +133,88 @@ pub fn conclude(prg: &[u8], meta: &[u8], data: &[u8], p: Plan) -> VerifiedClaim
         prg_len: p.cert.prg_len,
         goals: p.cert.goals,
     }
+}
+
+// Widen both 32-bit terms. In particular an unaffordable prefix
+// must not be manufactured by wrapping b + h at the word boundary.
+fn selected(p: &Plan, i: usize, limit: u32, price: u32) -> bool
+    requires index { i < length p.now.cert.members }
+    ensures enough {
+        (m : types.cert-MemberRec) → get_elem? p.now.cert.members i ≡ some m →
+        specs.batch.Need p.now.cert.bound_t limit price m → result ≡ true
+    }
+{
+    let m = &p.cert.members[i];
+    (p.cert.bound_t as u64) <= (limit as u64) + (m.h as u64)
+        && (m.started != TB_TRUE || m.h < price)
+}
+
+fn scan(
+    prg: &[u8], data: &[u8], p: &Plan, limit: u32, price: u32, hints: &[u8],
+) -> Result<(), CertError>
+    requires checked { specs.batch.Valid prg.now data.now p.now }
+    ensures prefix {
+        result ≡ Ok tt →
+        specs.batch.ObservedThrough prg.now data.now p.now limit price (length p.now.cert.members)
+    }
+{
+    let mut wl = new_worklist();
+    let mut out: Vec<StepOut> = Vec::new();
+    let mut i = 0;
+    while i < p.cert.members.len() {
+        if selected(p, i, limit, price) {
+            member(hints, prg, data, p, i, &mut out, &mut wl)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn report(
+    prg: &[u8], meta: &[u8], data: &[u8], p: Plan, event: Vec<GoalRec>,
+    limit: u32, price: u32, any_shifts: bool,
+) -> VerifiedClaim
+    requires header { specs.batch.Ready prg.now meta.now data.now p }
+    requires members { specs.batch.Both prg.now data.now p }
+    requires asked {
+        (p.cert.wait_for_start ≡ true) × (limit < p.cert.bound_t)
+        × (any_shifts ≡ true → specs.batch.Free p.cert)
+        × specs.batch.ObservedThrough prg.now data.now
+            (specs.batch.shadow p event) limit price (length p.cert.members)
+    }
+    ensures r3 { specs.batch.Sound prg.now meta.now result }
+    ensures observed { specs.batch.Survey prg.now meta.now data.now event limit price any_shifts }
+{
+    conclude(prg, meta, data, p)
+}
+
+/// A full original pair of lanes is mandatory. The temporary event
+/// replaces only the goals. Its verdict is never used as a new claim.
+pub fn observe(
+    prg: &[u8], meta: &[u8], data: &[u8], original: Plan, event: Vec<GoalRec>,
+    limit: u32, price: u32, any_shifts: bool, hints: &[u8],
+) -> Result<VerifiedClaim, CertError>
+    requires header { specs.batch.Ready prg.now meta.now data.now original }
+    requires members { specs.batch.Both prg.now data.now original }
+    ensures r3 {
+        (cl : types.cert-VerifiedClaim) → result ≡ Ok cl → specs.batch.Sound prg.now meta.now cl
+    }
+    ensures observed {
+        (cl : types.cert-VerifiedClaim) → result ≡ Ok cl →
+        specs.batch.Survey prg.now meta.now data.now event limit price any_shifts
+    }
+{
+    let mut p = original;
+    if !p.cert.wait_for_start || limit >= p.cert.bound_t {
+        return Err(CertError::BadBounds);
+    }
+    if any_shifts && !free_shifts(&p) {
+        return Err(CertError::BadInitMember);
+    }
+    let mut goals = event;
+    std::mem::swap(&mut p.cert.goals, &mut goals);
+    validate_structure_raw(&p.cert, data, p.off, p.count, p.raw, true)?;
+    scan(prg, data, &p, limit, price, hints)?;
+    std::mem::swap(&mut p.cert.goals, &mut goals);
+    Ok(report(prg, meta, data, p, goals, limit, price, any_shifts))
 }
