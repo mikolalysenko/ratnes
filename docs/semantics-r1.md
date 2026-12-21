@@ -2239,3 +2239,29 @@ For other regions, `move` handles simultaneous changes in the raw
 affine expression and the cap. A lower cap can be justified by the
 raw expression when the old cap is too loose. A discontinuous cutoff
 needs a separate payment on the crossing edge, as in `drop`.
+
+### Separating competing itineraries
+
+`R1Itinerary.classify` reduces a route claim to local checks. Each allowed
+step observes both endpoints and the event of the actual lifted run.
+A monitor may keep its index on an internal step or advance on entry to
+the next stage. Its end predicate specifies when the word is complete.
+The choice of observations matters. An intermediate register update,
+a restart, a return from a side room and an actual new stage need not
+mean the same thing. A producer must justify those distinctions.
+
+Every step that still owes time must either extend the accepted prefix or
+enter a separate proof for the entire continuation from that exact state.
+The departure step pays once. The second proof includes any later return
+to the prefix, as well as wins reached before returning. An unpriced
+departure can be left open only once the full threshold has been paid.
+The split still checks instruction safety and sample DMA at every cheaper
+state. Reaching a goal while following an incomplete prefix is an
+obligation too.
+
+At threshold `d` the result says that every cheaper winning lifted run
+has an accepted itinerary. It permits ties at `d`. To exclude ties on
+other itineraries use `d + 1` for the classification. An independent
+lower bound on accepted runs gives the usual lifted safety and lower
+bound by `R1Itinerary.lower`. Neither the monitor nor a bound on the
+competing paths for a particular program is supplied by this lemma.
