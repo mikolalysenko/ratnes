@@ -32,6 +32,13 @@ records the PAL and Dendy clone additions (`region2`, issue #28).
   - `swapped-duty-unobservable`: `apu_power_on_swapped pal true` and
     `apu_power_on_swapped pal false` are `ObsEq`, so `swapped_duty` never alters `apu_irq`,
     `apu_dmc_request`, or `$4015` status under any finite sequence of `ApuEvent`s.
+- **Power-on clock phase (`Apu::power_on_with_phase`):** "At power-on, whether the first CPU
+  cycle is get or put is random" ([DMA](https://www.nesdev.org/wiki/DMA)).
+  `power_on_with_phase(pal, swapped_duty, get_first)` ensures
+  `result ≡ specs.apu_power_on_phase pal swapped_duty get_first`, which is
+  `apu_power_on_swapped pal swapped_duty` when `get_first` is false and that state clocked once
+  (`apu_clock`) when it is true, so every APU-clocked unit keeps its phase against GET and PUT.
+  `Apu::power_on` and its ensures are unchanged. `nes::PowerOn::get_first` selects it.
 - **Unowned follow-ups needed to expose on `nes::PowerOn` and CLI:**
   - `src/run.rt:502` (`to_nes_power_on`) and `tools/statecheck/src/main.rt:156` construct
     `nes::PowerOn { ... }` as struct literals and must be updated when adding `swapped_duty` to

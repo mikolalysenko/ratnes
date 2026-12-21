@@ -1,0 +1,79 @@
+-- A periodic countdown inside a lifted proof. Only the selected phase
+-- and whole periods matter. The stored excess and offset need not be
+-- normalized, so a multi-instruction update may keep a pending correction.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Potential use Continue, Domain, Plan, Safe, frames
+from Rattle.lift.specs.Cert use next_started, tick_cost
+from Rattle.lift.specs.Machine use GoalPred, LEvent, LState, LStep
+from RattleGenerated.Prelude use Bool, List, true, ◌≡◌, ◌⊎◌
+from native.Nat use add-mul, mul-le-mul_right
+from std.Logic use inl, inr
+from std.Path use refl
+
+pub record Mark : Type 0 where
+    pub whole : ℕ
+    pub phase : ℕ
+    pub offset : ℕ
+
+abbrev pub rank : ℕ → Mark → ℕ
+rank p x = x.phase + x.whole * p - x.offset
+
+-- A wrap w may be charged only if the phase equation can pay for it.
+-- The same w must cover the fall in remaining whole periods.
+abbrev pub Change : ℕ → Mark → Mark → ℕ → ℕ → Type 0
+Change p x y c w =
+    (x.phase + w * p + y.offset ≤ y.phase + c + x.offset) × (x.whole ≤ y.whole + w)
+
+pub pays : (p : ℕ) (x y : Mark) (c w : ℕ) → Change p x y c w →
+    rank p x ≤ c + rank p y
+pays p x y c w h = omega only (h.0, mul-le-mul_right p h.1, add-mul y.whole w p)
+
+abbrev pub Family : Type 1
+Family = Bool → LState → Mark → Type 0
+
+abbrev pub priced : ℕ → Family → Domain
+priced p f b s h = (x : Mark) × f b s x × (h ≡ rank p x)
+
+-- Include the given continuation domain. This permits an independently
+-- checked region to start at the end of a countdown, with no reset of
+-- either the billing status or the machine.
+abbrev pub live : ℕ → Family → Domain → Domain
+live p f a b s h = priced p f b s h ⊎ a b s h
+
+abbrev pub Return : ℕ → Family → Domain → Bool → LState → Mark → ℕ → Type 0
+Return p f a b t x c =
+    ((y : Mark) × (w : ℕ) × f b t y × Change p x y c w) ⊎
+    Continue a b t (rank p x) c
+
+pub record Rules (prg : List ℕ) (g : GoalPred) (p : ℕ) (f : Family) (a : Domain) : Type 0 where
+    pub goal : (b : Bool) (s : LState) (x : Mark) → f b s x →
+        g s.ram ≡ true → rank p x ≡ 0
+    pub safe : (b : Bool) (s : LState) (x : Mark) → f b s x → 0 < rank p x → Safe prg s
+    pub next : (b : Bool) (s : LState) (x : Mark) → f b s x → 0 < rank p x →
+        (e : LEvent) (t : LState) → LStep prg s e t →
+        Return p f a (next_started b e) t x (tick_cost b e)
+
+handoff : (p : ℕ) (f : Family) (a : Domain) (b : Bool) (s : LState) (h c : ℕ) →
+    Continue a b s h c → Continue (live p f a) b s h c
+handoff p f a b s h c result = elim result [
+    inl stop ↦ inl stop
+  | inr more ↦ inr (more.0, inr more.1, more.2) ]
+
+pub prepend : {prg : List ℕ} {g : GoalPred} {p : ℕ} {f : Family} {a : Domain} →
+    Rules prg g p f a → Plan prg g frames a → Plan prg g frames (live p f a)
+prepend {prg} {g} {p} {f} {a} r table = record {
+    goal = λ b s h entry hit. elim entry [
+        inl x ↦ omega only (x.2, r.goal b s x.0 x.1 hit)
+      | inr y ↦ table.goal b s h y hit ];
+    safe = λ b s h entry pos. elim entry [
+        inl x ↦ r.safe b s x.0 x.1 (omega only (x.2, pos))
+      | inr y ↦ table.safe b s h y pos ];
+    next = λ b s h entry pos e t step.
+        let on = next_started b e in let c = tick_cost b e in
+        elim entry [
+            inl x ↦ elim (r.next b s x.0 x.1 (omega only (x.2, pos)) e t step) [
+                inl y ↦ inr (rank p y.0, inl (y.0, y.2, refl),
+                    omega only (x.2, pays p x.0 y.0 c y.1 y.3))
+              | inr out ↦ rw x.2 (handoff p f a on t (rank p x.0) c out) ]
+          | inr y ↦ handoff p f a on t h c (table.next b s h y pos e t step) ]
+}

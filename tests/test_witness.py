@@ -593,6 +593,23 @@ class CycleTests(unittest.TestCase):
         self.check(game, (0, 2, 1, 1), cert=gated_cert(), header=zero)
         self.check(game, (0, 2, 1, 1), cert=gated_cert(), header=preset, fail=(1, "Profile"))
 
+    def test_power_on_clock_phase(self):
+        # The witness boots at the default clock phase, so it refuses a movie
+        # recorded at another one and accepts both keys written as 0.
+        zero = self.header + "power-on.get-first 0\npower-on.dot-offset 0\n"
+        self.check(self.both, header=zero)
+        moved = ("power-on.get-first 1\n", "power-on.dot-offset 2\n")
+        for key in moved:
+            with self.subTest(key=key):
+                self.check(self.both, header=self.header + key, fail=(1, "Profile"))
+        self.rom.write_bytes(gated_game())
+        game = self.wait * 5 + "f . ....T... ........\n" * 2
+        self.check(game, (0, 2, 1, 1), cert=gated_cert(), header=zero)
+        for key in moved:
+            with self.subTest(key=key, cert=True):
+                self.check(game, (0, 2, 1, 1), cert=gated_cert(), header=self.header + key,
+                           fail=(1, "Profile"))
+
     def test_reject_commands_and_wrong_movie(self):
         for flag in ("r", "p", "rp"):
             for cmd in (f"f {flag} ........ ........\n", f"e 11 {flag} ........ ........\n"):

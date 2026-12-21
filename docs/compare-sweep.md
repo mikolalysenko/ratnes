@@ -7,7 +7,8 @@
 > **Scope note (partly rerun on current `main`).** The published TASVideos sweep, all seven
 > commercial leads from [compare-leads.md](compare-leads.md), the round-2 1,702-ROM boot sweep
 > (Section 4), and the targeted World 3-1 lag investigation of *Super Mario Bros.* `#1962` and
-> `#3728` (Section 2, rerun on `cf0d25e` after the pre-render dot-1 warm-up fix) have been run on
+> `#3728` (Section 2, rerun on `cf0d25e` after the pre-render dot-1 warm-up fix, then swept over the
+> clock-phase parameters `power-on.get-first` and `power-on.dot-offset`) have been run on
 > current `main` against **Mesen 2.1.1** with `--nes.autoConfigureInput=false` and explicit
 > `--timeout=<N>`. This note remains because the historical 120-ROM comparison batch against
 > Mesen, the FCEUmm and Nestopia references, and 25 long (`>62k`-frame) cached publications plus
@@ -103,7 +104,8 @@ and `#2601` (*Mega Man*) flips from `blip@1595` (`al=0`) to **`stack_only` (`160
 - **2 / 15 `diverges`** (`#1962`, `#3728`, warpless): bit-for-bit identical (including stack)
   between `ratnes` (`al=0`) and Mesen baseline through World 3-1 (`f = 17,427` and `17,406`),
   where a single lag frame flips in opposite directions (`ratnes` lags in `#1962`; Mesen lags in
-  `#3728`).
+  `#3728`). That comparison is at `ratnes`'s default clock phase. Both runs end in `ratnes` at
+  `power-on.get-first 0`, `power-on.dot-offset 2` (item 2 below).
 
 Below, what `ratnes`, NESdev, and TASVideos establish on their own is separated from Mesen 2.1.1
 probe leads.
@@ -116,7 +118,8 @@ probe leads.
    completions — and **every lag count, CPU cycle count, master clock count, and final state is
    bit-for-bit identical to `192cb6f`** (before `630bb33`), because the game polls `$2002` through
    two VBlanks before writing `$2000`/`$2001`/`$2005`/`$2006`, well past pre-render dot 1 of
-   frame 0:
+   frame 0. These are the `get-first 0`, `dot-offset 0` rows of item 2, which sweeps the clock
+   phases added since:
 
 | Pub | `alignment` | Frames | Lag | CPU cycles (`cf0d25e`) | Changed vs `192cb6f`? | Reaches World 8-4 ending? |
 |---:|---:|---:|---:|---:|---|---|
@@ -130,15 +133,106 @@ probe leads.
    likewise did not finish (`0 / 20`). At `al=2, 3`, `ratnes` places the startup `$2002` poll on
    `(241, 1)` (`CYC: 27,391`), suppressing the first VBlank flag and shifting startup by a frame.
 
-2. **Unexposed power-on hardware parameters in `ratnes` (NESdev rules)**:
-   - **Hidden GET/PUT parity constant**: `Apu::power_on` (`crates/apu/src/lib.rt`) hardcodes
-     `odd_cycle = false`. Per [NESdev DMA](https://www.nesdev.org/wiki/DMA), *"At power-on,
-     whether the first CPU cycle is get or put is random"*; that parity decides whether an OAM DMA
-     write (`$4014`) stalls for `513` or `514` CPU cycles (`3` PPU dots difference).
-   - **Unexposed whole-dot CPU-PPU clock phase**: `Clock::power_on` (`crates/nes/src/clock.rt`)
-     reduces `alignment` mod 4 (`ppu_div = 4`), so `al=0 == al=1` and `al=2 == al=3` from cycle 1
-     onward (with `al=2, 3` shifting `read_at` relative to `lines_at` and failing timing tests),
-     and `PowerOn` exposes no `0..2` whole-dot CPU-PPU startup offset
+2. **`ratnes` clock-phase sweep (after `power-on.get-first` and `power-on.dot-offset` were
+   added; [nondeterminism.md](nondeterminism.md))**: both runs replayed at every `alignment`
+   (`0..3`), `get-first` (`0, 1`) and `dot-offset` (`0..2`), with `ram=fill:00` and
+   `palette=zero`. "Ends" means the run reaches the World 8-4 victory sequence before its last
+   frame; the frame given is the first frame at whose end the game is in that sequence in World 8
+   (`ratnes run --split`). Lag is the lag-frame count over the whole movie. The last column names
+   the Mesen 2.1.1 probe orbit (table below) that corresponds to the row's `get-first` and
+   `dot-offset`; at `alignment 0` and `1` each row's finish or failure of both runs is that
+   orbit's in Mesen (ending frames were not compared).
+
+| `alignment` | `get-first` | `dot-offset` | `#1962` lag | `#1962` ends | `#3728` lag | `#3728` ends | Mesen orbit |
+|---:|---:|---:|---:|---|---:|---|---|
+| 0 | 0 | 0 | 60 | no | 69 | no | (1, B) |
+| 0 | 0 | 1 | 60 | no | 52 | yes, frame 67,114 | (2, B) |
+| 0 | 0 | 2 | 55 | yes, frame 67,201 | 52 | yes, frame 67,114 | (0, B) |
+| 0 | 1 | 0 | 55 | yes, frame 67,201 | 77 | no | (1, A) |
+| 0 | 1 | 1 | 60 | no | 77 | no | (2, A) |
+| 0 | 1 | 2 | 60 | no | 77 | no | (0, A) |
+| 1 | 0 | 0 | 60 | no | 69 | no | (1, B) |
+| 1 | 0 | 1 | 60 | no | 52 | yes, frame 67,114 | (2, B) |
+| 1 | 0 | 2 | 55 | yes, frame 67,201 | 52 | yes, frame 67,114 | (0, B) |
+| 1 | 1 | 0 | 55 | yes, frame 67,201 | 77 | no | (1, A) |
+| 1 | 1 | 1 | 60 | no | 77 | no | (2, A) |
+| 1 | 1 | 2 | 60 | no | 77 | no | (0, A) |
+| 2 | 0 | 0 | 86 | no | 68 | no | (1, B) |
+| 2 | 0 | 1 | 60 | no | 52 | yes, frame 67,114 | (2, B) |
+| 2 | 0 | 2 | 55 | yes, frame 67,201 | 52 | yes, frame 67,114 | (0, B) |
+| 2 | 1 | 0 | 86 | no | 68 | no | (1, A) |
+| 2 | 1 | 1 | 60 | no | 77 | no | (2, A) |
+| 2 | 1 | 2 | 60 | no | 77 | no | (0, A) |
+| 3 | 0 | 0 | 86 | no | 68 | no | (1, B) |
+| 3 | 0 | 1 | 60 | no | 52 | yes, frame 67,114 | (2, B) |
+| 3 | 0 | 2 | 55 | yes, frame 67,201 | 52 | yes, frame 67,114 | (0, B) |
+| 3 | 1 | 0 | 86 | no | 68 | no | (1, A) |
+| 3 | 1 | 1 | 60 | no | 77 | no | (2, A) |
+| 3 | 1 | 2 | 60 | no | 77 | no | (0, A) |
+
+   - **Both runs end at `get-first 0`, `dot-offset 2`, at every `alignment` `0..3`**: `#1962`
+     on frame `67,201` of `67,203` and `#3728` on frame `67,114` of `67,116`. `#1962` also ends at
+     `get-first 1`, `dot-offset 0` (alignments `0` and `1`), and `#3728` at `get-first 0`,
+     `dot-offset 1` (every alignment). Every other setting fails.
+   - **The defaults change nothing**: `alignment 0`, `get-first 0`, `dot-offset 0` reproduces item
+     1's lag and CPU cycle counts exactly (`60` / `2,001,336,713` and `69` / `1,998,745,843`).
+     `ratnes`'s default stays at that phase: the sweep shows which phases finish, not which phase
+     a console starts in.
+   - **The evidence is the console verification**: each run finished on a real console (item 4),
+     so some console phase finishes each run. That a single `ratnes` phase finishes both, and that
+     it is this one, is shown only by this sweep; no hardware test pins it.
+   - **Alignment is a parameter in its own right**: in every row measured, `alignment 1` gives the
+     same lag and outcome as `alignment 0`, and `alignment 3` the same as `alignment 2` (the CPU
+     cycle totals of `alignment 0` and `1` differ by one cycle in a few rows). At the dot level
+     `alignment 2` moves the CPU one dot against the PPU: `#1715`'s near-vblank `$2002` read
+     at `alignment 2` with `dot-offset 1` and `2` lands on the same dots as at `alignment 0` with
+     `dot-offset 0` and `1` (table below). The movie outcomes do not follow that one-dot shift:
+     `#1962` ends at `alignment 2`, `dot-offset 2` but not at `alignment 0`, `dot-offset 1`. At
+     `alignment 2` or `3` with `dot-offset 0`, both runs suppress the first vblank flag at startup
+     (item 1) and fail; `#1715` fails there too (`10` lag frames, cause not traced).
+   - **`#1715` (warps, `17,867` frames)** ends at every setting except `alignment 2` or `3` with
+     `dot-offset 0`, always with `23` lag frames (ending split on frame `17,865` of `17,867` where it
+     was run). Its one `$2002` read near the vblank-set dot moves with the phase. The vblank
+     flag is set at `(241, 1)`; a read one or two dots later
+     returns the flag, clears it and suppresses that frame's NMI in `ratnes`, and a read three
+     dots later suppresses nothing:
+
+| `alignment` | `get-first` | `dot-offset` | `#1715` lag | ends | near-vblank `$2002` read | NMI suppressed |
+|---:|---:|---:|---:|---|---|---:|
+| 0 | 0 | 0 | 23 | yes | `(241, 2)` | 1 |
+| 0 | 0 | 1 | 23 | yes | `(241, 3)` | 1 |
+| 0 | 0 | 2 | 23 | yes | `(241, 4)` | 0 |
+| 0 | 1 | 0 | 23 | yes | `(241, 2)` | 1 |
+| 0 | 1 | 1 | 23 | yes | `(241, 3)` | 1 |
+| 0 | 1 | 2 | 23 | yes | `(241, 4)` | 0 |
+| 1 | 0 | 0 | 23 | yes | `(241, 2)` | 1 |
+| 1 | 0 | 1 | 23 | yes | `(241, 3)` | 1 |
+| 1 | 0 | 2 | 23 | yes | `(241, 4)` | 0 |
+| 1 | 1 | 0 | 23 | yes | `(241, 2)` | 1 |
+| 1 | 1 | 1 | 23 | yes | `(241, 3)` | 1 |
+| 1 | 1 | 2 | 23 | yes | `(241, 4)` | 0 |
+| 2 | 0 | 0 | 10 | no | — | — |
+| 2 | 0 | 1 | 23 | yes | `(241, 2)` | 1 |
+| 2 | 0 | 2 | 23 | yes | `(241, 3)` | 1 |
+| 2 | 1 | 0 | 10 | no | — | — |
+| 2 | 1 | 1 | 23 | yes | `(241, 2)` | 1 |
+| 2 | 1 | 2 | 23 | yes | `(241, 3)` | 1 |
+| 3 | 0 | 0 | 10 | no | — | — |
+| 3 | 0 | 1 | 23 | yes | `(241, 2)` | 1 |
+| 3 | 0 | 2 | 23 | yes | `(241, 3)` | 1 |
+| 3 | 1 | 0 | 10 | no | — | — |
+| 3 | 1 | 1 | 23 | yes | `(241, 2)` | 1 |
+| 3 | 1 | 2 | 23 | yes | `(241, 3)` | 1 |
+
+3. **Power-on phase parameters (previously unexposed; NESdev rules)**:
+   - **GET/PUT parity**: `Apu::power_on` (`crates/apu/src/lib.rt`) starts with
+     `odd_cycle = false`, and until this change nothing else was possible. Per
+     [NESdev DMA](https://www.nesdev.org/wiki/DMA), *"At power-on, whether the first CPU cycle is
+     get or put is random"*; that parity decides whether an OAM DMA write (`$4014`) stalls for
+     `513` or `514` CPU cycles (`3` PPU dots difference). It is now `PowerOn::get_first`.
+   - **Whole-dot CPU-PPU clock phase**: `Clock::power_on` (`crates/nes/src/clock.rt`)
+     reduces `alignment` mod 4 (`ppu_div = 4`), a phase within one dot, and `PowerOn` exposed no
+     `0..2` whole-dot CPU-PPU startup offset. It is now `PowerOn::dot_offset`
      ([nondeterminism.md](nondeterminism.md)). Per
      [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_clock_alignment) and
      [PPU power up state](https://www.nesdev.org/wiki/PPU_power_up_state), CPU-PPU clock alignment
@@ -151,7 +245,7 @@ probe leads.
      $2002 VBL-suppression dot)` across power cycles and NES-001 resets is required to pin which
      of the 6 classes real front-loading consoles reach.
 
-3. **What the TASVideos `Verified` flag asserts on `#1962` and `#3728`**:
+4. **What the TASVideos `Verified` flag asserts on `#1962` and `#3728`**:
    - TASVideos defines the `Verified` flag (`https://tasvideos.org/Movies`,
      `https://tasvideos.org/ConsoleVerification`, `https://tasvideos.org/Glossary`) simply as
      *"Console-verified TASes - movies played back on a real console"* — *"(Specifically, if it
@@ -206,6 +300,12 @@ for the hardware test above, not as hardware truth.
 | `(1, B)` | `25/8` (`19/8`; matches `ratnes al=0,1`) | fails (World 3-1 lag) | fails (World 4-3 lag) |
 | `(2, A)` | `ppu.cycle=20, cpu.cycleCount=7` | fails | fails |
 | `(2, B)` | `ppu.cycle=20, cpu.cycleCount=8` | fails | finishes |
+
+- **Agreement with the `ratnes` phase sweep (item 2)**: at `alignment 0`, `ratnes`'s six
+  `(get-first, dot-offset)` settings reproduce all 12 cells of this table, with `get-first 0` as
+  `B`, `get-first 1` as `A`, and `dot-offset d` as Mesen's `dot mod 3` class `(d + 1) mod 3`.
+  Two emulators agreeing is a lead, not a pin: the evidence that some phase finishes both runs is
+  the console verification in item 4.
 
 ## 3. Full per-run results (published sweep vs Mesen 2.1.1)
 
