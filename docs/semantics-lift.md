@@ -1082,7 +1082,7 @@ A v1 execution node holds 2,048 RAM values and 2,048 masks. Copying
 both arrays between intermediate states is costly even when an
 instruction reads only program bytes. The
 [short path](../crates/lift/src/fast.rt) computes a small change to
-the registers, delay, cost and at most one RAM byte, then applies it
+the registers, delay, cost and up to two RAM bytes, then applies it
 in place. Input routing stays in the node. If strobe is not known low,
 the checker forgets both shift registers just as the bus model does.
 
@@ -1111,6 +1111,12 @@ slot and finish in four cycles. The pointer wraps inside the stack
 page. It must be exact for the compact update. Data can retain a
 partial mask. Both execution paths use the same register operations
 for the pushed status bits, pulled flags and PLA's N and Z.
+
+JSR can push two bytes in one compact update. It needs an exact stack
+pointer, both operands in PRG and a target in PRG. The high operand
+is read after the writes. The proof checks that neither write can
+change that operand. The two bytes store the address of the high
+operand, most significant byte first. S wraps within the stack page.
 
 For RTS the stack pointer and both return bytes must be exact.
 The two increments wrap within the stack page. The sixth read
