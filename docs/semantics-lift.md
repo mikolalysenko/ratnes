@@ -1740,3 +1740,35 @@ the scale of the stored speed lines the breaks up with its high byte.
 For example `n=2,w=10,t=2,m=0` with `g>=5` and `u=20` costs 60 units
 at any `k`, against an exact rise of at most 50. Fewer bands need fewer
 table entries and give a weaker budget.
+
+#### An extra tick on a lifted path
+
+[`R1SkipTick.strengthen`](../crates/lift/proofs/R1SkipTick.antt)
+applies a previously proved lower bound to a shorter lifted path.
+Suppose Start has already occurred and the next event is a tick.
+The `Recovery` relation describes the suffix after that tick.
+It permits a finite sequence of instructions entered with no pending
+NMI, plus IRQ steps. It stops at a RAM sample, a state with both
+vblank and pending NMI clear, or another tick entered with no pending
+NMI. In the last two cases an arbitrary lifted continuation is allowed.
+
+The proof constructs a second run of the lift with the first tick
+omitted. Its memory oracle can return the same bytes, and resetting
+the timer permits an earlier next tick. The final RAM agrees, and
+the safety obligation transfers to the original path. The shorter
+run is used only to invoke `GameBoundSafe`. A real PPU status read
+can distinguish physical machines whose vblank flags differ.
+
+This adds one to the lower bound on paths with that decomposition.
+Using it for a whole console claim requires the decomposition on all
+the relevant projected prefixes, including cheap safety prefixes,
+or an independent argument for the other cases.
+
+The `console` theorem can use a second lifted certificate for a
+different goal at a larger price. Only its safety conclusion is used.
+It covers the extra safety prefix at price `d`. That leaves `Cover`
+to prove a removable tick only at exact price `d`, for both the
+completed windows and the final, possibly partial, observation of
+the target. This gives `d + 1` at the console interface for a
+stack-independent target. The two certificates must agree on the
+program, safety check and clock.
