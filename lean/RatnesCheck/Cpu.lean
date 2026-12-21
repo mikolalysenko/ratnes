@@ -367,7 +367,11 @@ def runStream (buf : ByteArray) (maxErrors : Nat := 50) : IO (Nat × Nat × Arra
 
 end RatnesCheck.Cpu
 
-def main (args : List String) : IO UInt32 := do
+/-- The command-line driver of `ratnes-cpu-check`. The executable's root is
+`RatnesCpuMain`, not this module: a module that is both imported by the
+`RatnesCheck` library and an executable root is built twice by Lake, and the two
+builds can collide on its object file. -/
+def RatnesCheck.Cpu.runCli (args : List String) : IO UInt32 := do
   let mut summary := false
   let mut files : List String := []
   for a in args do
