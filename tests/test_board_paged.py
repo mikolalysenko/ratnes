@@ -69,18 +69,23 @@ def chip(value):
     return "w 4102 %02X;w 4100 00;w 8000 00" % value
 
 
+# Taito's X1 chips: two banks of 2 KiB, whose bit 0 is ignored, then four of 1 KiB.
+X1 = "w 7EF0 05;w 7EF1 0A;w 7EF2 21;w 7EF3 22;w 7EF4 23;w 7EF5 24"
+X1_CHR = [4, 5, 10, 11, 0x21, 0x22, 0x23, 0x24]
+
+
 # (mapper, submapper, writes, PRG pages, CHR pages, nametables). `None`: the header's, or unchecked.
 ROWS = [
-    (206, 0, N108, [3, 4, SECOND, LAST], [4, 5, 10, 11, 16, 17, 18, 19], None),
+    (206, 0, N108, [3, 0x14, SECOND, LAST], [4, 5, 10, 11, 16, 17, 18, 19], None),
     # Writes at $A000 and above reach nothing.
     (206, 0, "w A000 06;w A001 05;w E001 07", [0, 0, SECOND, LAST], None, None),
     (206, 1, N108, [0, 1, 2, 3], [4, 5, 10, 11, 16, 17, 18, 19], None),
-    (88, 0, N108, [3, 4, SECOND, LAST], [4, 5, 10, 11, 80, 81, 82, 83], None),
+    (88, 0, N108, [3, 0x14, SECOND, LAST], [4, 5, 10, 11, 80, 81, 82, 83], None),
     (154, 0, N108, None, [4, 5, 10, 11, 80, 81, 82, 83], LOW),
     (154, 0, "w C000 40", None, None, HIGH),
     (95, 0, "w 8000 00;w 8001 22;w 8000 01;w 8001 04", None, [34, 35, 4, 5, 0, 0, 0, 0], (1, 1, 0, 0)),
     (95, 0, "w 8000 01;w 8001 20", None, None, (0, 0, 1, 1)),
-    (76, 0, N108, [3, 4, SECOND, LAST], [32, 33, 34, 35, 36, 37, 38, 39], None),
+    (76, 0, N108, [3, 0x14, SECOND, LAST], [32, 33, 34, 35, 36, 37, 38, 39], None),
     (210, 1, CHR_17X + ";w E000 43;w E800 04;w F7FF 05", [3, 4, 5, LAST], EIGHT, None),
     (210, 2, CHR_17X + ";w E000 43;w EFFF 04;w F000 05", [3, 4, 5, LAST], EIGHT, V),
     (210, 2, "w E000 00", None, None, LOW),
@@ -139,6 +144,34 @@ ROWS = [
     (67, 0, "w E800 00", None, None, V),
     (67, 0, "w E800 02", None, None, LOW),
     (67, 0, "w E800 03", None, None, HIGH),
+    # NTDEC 112: 0 and 1 PRG, 2 and 3 CHR of 2 KiB, 4 to 7 of 1 KiB.
+    (112, 0, ";".join("w 8000 %02X;w A000 %02X" % pair for pair in (
+        (0, 3), (1, 4), (2, 5), (3, 0x0A), (4, 0x21), (5, 0x22), (6, 0x23), (7, 0x24))) + ";w E000 01",
+     [3, 4, SECOND, LAST], [4, 5, 10, 11, 0x21, 0x22, 0x23, 0x24], H),
+    (112, 0, "w E000 00;w 8001 01;w A001 07", [0, 0, SECOND, LAST], None, V),
+    (156, 0, ";".join("w C0%02X %02X" % (a, v) for a, v in zip((0, 1, 2, 3, 8, 9, 10, 11), EIGHT))
+     + ";w C010 05;w C014 01", [10, 11, SECOND, LAST], EIGHT, H),
+    (156, 0, "w C014 00", None, None, V),
+    # Its nametable register has not been written: one screen.
+    (156, 0, "w C010 01;w C011 02;w C015 01", [2, 3, SECOND, LAST], None, LOW),
+    (190, 0, "w 8000 05;w A000 07;w A001 08;w A002 09;w BFFF 0A", [10, 11, 0, 1], pages(14), None),
+    (190, 0, "w C000 05", [26, 27, 0, 1], None, None),
+    (193, 0, "w 6000 17;w 6001 21;w 6002 32;w 7FFB 05", [5, LAST - 2, SECOND, LAST],
+     [0x14, 0x15, 0x16, 0x17, 0x20, 0x21, 0x32, 0x33], None),
+    (193, 0, "w 6004 00", None, None, V),
+    (193, 0, "w 6004 01", None, None, H),
+    (246, 0, "w 6000 03;w 6001 04;w 6002 05;w 6004 07;w 6005 08;w 6006 09;w 6007 0A",
+     [3, 4, 5, LAST], pages(14), None),
+    (246, 0, "w 6003 02;w 6008 03", [0, 0, 0, 2], None, None),
+    (80, 0, X1 + ";w 7EFA 03;w 7EFC 04;w 7EFE 05;w 7EF6 01", [3, 4, 5, LAST], X1_CHR, V),
+    # A7 is ignored, and each PRG register answers at the next address too.
+    (80, 0, "w 7E7B 03;w 7E7D 04;w 7E7F 05;w 7E76 00;w 7EF7 01", [3, 4, 5, LAST], None, H),
+    (207, 0, "w 7EF0 85;w 7EF1 0A;w 7EF2 A1", None, [4, 5, 10, 11, 0x21, 0, 0, 0], (1, 1, 0, 0)),
+    (207, 0, "w 7EF1 80;w 7EF6 01", None, None, (0, 0, 1, 1)),
+    (82, 0, X1 + ";w 7EFA 0C;w 7EFB 10;w 7EFC 14;w 7EF6 01", [3, 4, 5, LAST], X1_CHR, V),
+    (82, 0, X1 + ";w 7EF6 02", None, X1_CHR[4:] + X1_CHR[:4], H),
+    # The same chip read with the ROM's real wiring: bit 5 is PRG A13, bit 0 A18.
+    (552, 0, X1 + ";w 7EFA 30;w 7EFB 08;w 7EFC 28;w 7EF6 01", [3, 4, 5, LAST], X1_CHR, V),
 ]
 
 
@@ -185,6 +218,17 @@ class PagedBoardTests(unittest.TestCase):
                 if chars is not None:
                     self.assertEqual(got[4:], chars)
 
+    def test_namco_108_has_four_prg_bank_bits(self):
+        # "only bits 3-0 exist for the two 8 KiB PRG banks", on the 128 KiB the chip can
+        # address. The rows above give it 512 KiB, which gets the MMC3's six bits.
+        # https://www.nesdev.org/wiki/INES_Mapper_206
+        for mapper in (206, 88, 95, 76, 154):
+            with self.subTest(mapper=mapper):
+                image = nes2(prg_rom(16), mapper=mapper, chr_data=self.chr)
+                writes = "w 8000 06;w 8001 33;w 8000 07;w 8001 14".split(";")
+                got = [int(v, 16) for v in self.run_cmds(image, writes + ["r 8100", "r A100", "r C100", "r E100"])]
+                self.assertEqual(got, [3, 4, 14, 15])
+
     def test_nametables(self):
         for mapper, submapper, writes, _, _, wanted in ROWS:
             for header, name in ((0, H), (1, V)):
@@ -192,7 +236,7 @@ class PagedBoardTests(unittest.TestCase):
                     image = self.image(mapper, submapper, mirroring=header)
                     if wanted is not None:
                         self.assertEqual(self.nametables(image, writes.split(";")), wanted)
-                    elif mapper in (206, 88, 76, 36, 132, 173, 136, 147, 73) or (mapper, submapper) == (210, 1):
+                    elif mapper in (206, 88, 76, 36, 132, 173, 136, 147, 73, 190, 246) or (mapper, submapper) == (210, 1):
                         self.assertEqual(self.nametables(image, writes.split(";")), name)
 
     def test_four_screen_header(self):
@@ -313,6 +357,69 @@ class PagedBoardTests(unittest.TestCase):
         self.assertEqual(self.irqs(48, load + line * 4 + "w C000 00;w C001 00;" + line * 255 + "irq;" + line + "irq"), "01")
         # An address put on the bus without a read does not clock it; nor does time matter.
         self.assertEqual(self.irqs(48, load + "pa 1000;pa 0000;" * 9 + "clk 99;irq"), "0")
+
+    def test_chr_past_256_banks(self):
+        # Page N of 512 or 1,024 is marked with N modulo 251, so N and N + 256 differ.
+        chars = b"".join(bytes([page % 251]) * 1024 for page in range(1024))
+        reads = ["pr %04X" % (n * 0x400) for n in range(8)]
+        image = self.image(156, chr_data=chars)
+        writes = ["w C004 01", "w C007 02", "w C00C 03", "w C000 10", "w C003 11", "w C008 12", "w C00F FF"]
+        banks = [0x110, 0, 0, 0x211, 0x312, 0, 0, 0x300]
+        self.assertEqual(self.run_cmds(image, writes + reads), ["%02X" % (n % 251) for n in banks])
+        image = self.image(112, chr_data=chars[:512 * 1024])
+        writes = ["w C000 A6"]  # bits 7, 5, 2 and 1: the last two belong to no 1 KiB bank
+        for n in range(2, 8):
+            writes += ["w 8000 %02X" % n, "w A000 %02X" % (2 * n)]
+        banks = [4, 5, 6, 7, 8, 0x100 + 10, 12, 0x100 + 14]
+        self.assertEqual(self.run_cmds(image, writes + reads), ["%02X" % (n % 251) for n in banks])
+
+    def test_193_before_its_nametable_register_is_written(self):
+        for header, name in ((0, H), (1, V)):
+            self.assertEqual(self.nametables(self.image(193, mirroring=header), ["w 6000 00"]), name)
+
+    def test_246_vectors(self):
+        # Bank $02 is at $E000, but A17 is forced high at the ends of the last two groups.
+        prg = bytearray(self.prg)
+        for page in range(PRG_PAGES):
+            prg[page * 8192 + 0x1FE0:page * 8192 + 0x2000] = bytes([page]) * 32
+        image = nes2(bytes(prg), mapper=246, chr_data=self.chr)
+        got = self.run_cmds(image, ["w 6003 02"] + ["r %04X" % a for a in range(0xFFE0, 0x10000)])
+        wanted = ["12" if a & 4 else "02" for a in range(0xFFE0, 0x10000)]
+        self.assertEqual(got, wanted)
+
+    def test_ram_inside_the_chip(self):
+        image = self.image(246, prg_ram_shift=5)
+        self.assertEqual(self.run_cmds(image, ["w 6800 41", "w 6FFF 42", "w 7000 43", "r 6800", "r 6FFF", "r 6700", "r 7000"]),
+                         ["41", "42", "--", "--"])
+        self.assertEqual(self.run_cmds(self.image(193, prg_ram_shift=7), ["w 6100 41", "r 6100"]), ["--"])
+        for mapper in (80, 207):
+            image = self.image(mapper, prg_ram_shift=1)  # 128 bytes, seen twice
+            got = self.run_cmds(image, ["w 7F05 41", "r 7F05", "w 7EF8 A3", "r 7F05", "w 7F05 42", "r 7F85", "r 7E05",
+                                        "w 7EF9 A2", "r 7F05", "w 7F05 43", "w 7EF9 A3", "r 7F05"])
+            self.assertEqual(got, ["--", "00", "42", "--", "--", "42"])
+        for mapper in (82, 552):
+            image = self.image(mapper, prg_ram_shift=7)
+            # Three keys for three pieces. What does not answer reads as 0: the chip pulls the bus down.
+            got = self.run_cmds(image, ["w 7EF7 CA", "w 6000 41", "w 6800 42", "r 6000", "r 6800",
+                                        "w 7EF8 69", "r 6800", "w 6FFF 42", "r 6FFF", "w 7EF9 84", "w 7000 43", "w 7400 44",
+                                        "r 7000", "r 7400", "w 7EF7 00", "r 6000", "r 6FFF", "r 5000", "r 7EF0"])
+            self.assertEqual(got, ["41", "00", "00", "42", "43", "00", "00", "42", "00", "00"])
+
+    def test_irq_x1_017(self):
+        # https://forums.nesdev.org/viewtopic.php?p=246602#p246602 gives each of these.
+        for mapper in (82, 552):
+            # From the disabled state the counter starts at (latch + 2) * 16; the line follows bit 1.
+            load = "w 7EFD 02;w 7EFE 00;w 7EFF 00;clk 1;w 7EFE 03;"
+            self.assertEqual(self.irqs(mapper, load + "clk 63;irq;clk 1;irq"), "01")
+            masked = load.replace("7EFE 03", "7EFE 01") + "clk 64;irq;w 7EFE 02;irq;w 7EFE 00;irq;w 7EFE 02;irq"
+            self.assertEqual(self.irqs(mapper, masked), "0101")
+            # An acknowledgement drops the request and starts again from (latch + 1) * 16.
+            self.assertEqual(self.irqs(mapper, load + "clk 64;w 7EFF 00;irq;clk 47;irq;clk 1;irq"), "001")
+            # Latch 0 is 17 cycles, and 1 after an acknowledgement.
+            zero = "w 7EFD 00;w 7EFE 00;clk 1;w 7EFE 03;clk 16;irq;clk 1;irq;w 7EFF 00;irq;clk 1;irq"
+            self.assertEqual(self.irqs(mapper, zero), "0101")
+            # Bit 2 stops it.
+            self.assertEqual(self.irqs(mapper, load.replace("7EFE 03", "7EFE 07") + "clk 5000;irq"), "0")
 
     def test_state_round_trip(self):
         for mapper, submapper in sorted({row[:2] for row in ROWS}):

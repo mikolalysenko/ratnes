@@ -471,6 +471,15 @@ skipped poll to IRQ only (`_runIrq`), not to NMI, although its own comment quote
 IRQ/NMI during its last clock". Pinned for IRQ by blargg `cpu_interrupts_v2/5-branch_delays_irq`
 (passes); no test pins the NMI case.
 
+**How much of the difference it causes** was measured on 2026-12-21, on pictures rather than runs.
+`tools/compare/sweep/pictures.py` compared 416 games on 49 of the newer mapper numbers, sixteen
+pictures each, and 50 of them did not match Mesen. A throwaway build of ratnes with this one
+behaviour changed to Mesen's (never committed) was then run on those 50. With nothing else changed,
+28 matched in every pixel, 4 more came within the tool's tolerance, none got worse, and 18 still
+differed. So N1 is what separated those 32, and the 18 need another explanation. The runs in the
+table above have not been put through that build yet, so for them it is still the first split and
+not a shown cause.
+
 This is the first split of most runs that still differ at the matched start: in every instance
 the branch is taken, does not cross a page (3 cycles), and its opcode fetch begins at dot 338–340
 of scanline 240 in ratnes's numbering (336–338 in Mesen's); most are a wait loop branching back
