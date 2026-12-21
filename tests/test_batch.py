@@ -1283,6 +1283,43 @@ class SegmentTests(unittest.TestCase):
                     f"checkpoint=0000&FF=01,0001&FF=00 entry_l_min=2 remaining={r} "
                     f"prg_len=16384 prg_sha256={sha} initial_shifts=any"))
 
+    def test_segment_with_shared_routine(self):
+        from test_lift_v3 import pack_cert_v3, pot_v3
+
+        # Insert a JSR before the original NMI. All its branches are relative.
+        # Only the first paid suffix row uses a contract. Later iterations
+        # run the same instructions via the ordinary checker.
+        game = bytearray(gated_game(n=5))
+        off = 16 + 0x40
+        game[off+3:off+128] = game[off:off+125]
+        game[off:off+3] = bytes.fromhex("20 c0 80")
+        game[off+128:off+130] = bytes.fromhex("ea 60")
+        caller = lift.nmi_entry_member(3, 1, [0, 5, 6, 7, 4], idle_pc=0x8014)
+        after = lift.nmi_entry_member(3, 1, [1, 2], idle_pc=0x8014)
+        after.update(pc=0x8043, min_until_tick=19980)
+        caller.update(kind=lift.KIND_UNTIL_PC, stop_pc=0x8043)
+        pre = dict(caller, h=0, kind=lift.KIND_ZERO, stop_pc=0, aux0=0, default_targets=[],
+                   ram=[(1, 0, 255)])
+        post = dict(pre, pc=0x8043, min_until_tick=19980, ram=[])
+
+        def suffix(slots):
+            writes = dict(lift.all_states_member(), ram=[(addr, 0, 255) for addr in slots])
+            rows = [lift.all_states_member(), caller,
+                    lift.nmi_entry_member(2, 2, [2, 3], idle_pc=0x8014),
+                    lift.nmi_entry_member(1, 3, [0], idle_pc=0x8014), after, pre, post, writes]
+            return pack_cert_v3(0, [(1, 1, 255)], rows, [pot_v3()] * len(rows), all_states_idx=0,
+                                wait_for_start=True, require_dmc_silent=True, max_nodes=16384)
+
+        opts = ("--contracts", "1")
+        tail = suffix([0x1FB, 0x1FC])
+        for packed in (False, True):
+            line = self.check(tail, packed=packed, extra=opts, rom=bytes(game), ok=True)
+            self.assertIn("segment lower=5 before=5 ", line)
+            self.check(suffix([0x1FB]), packed=packed, extra=opts, rom=bytes(game))
+        self.check(tail, extra=("--contracts", "0"), rom=bytes(game))
+        self.check(tail, extra=opts + opts, rom=bytes(game), status=2)
+        self.check(tail, opts=opts, rom=bytes(game))
+
     def test_reject_incomplete_coverage(self):
         for changes in (dict(count=2), dict(height=2), dict(missing=True),
                         dict(wait=False), dict(silent=False), dict(pose=lift.TB_ANY),
