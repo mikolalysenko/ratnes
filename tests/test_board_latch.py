@@ -184,9 +184,10 @@ class LatchBoardTests(unittest.TestCase):
         chars = b"".join(bytes([0x40 + n]) * 1024 for n in range(8))
         for submapper in (0, 1, 15):
             image = nes2(prg_rom(), mapper=185, submapper=submapper, chr_data=chars)
-            # The first two pattern table reads fail, whatever is latched. Others don't count.
-            got = self.run_cmds(image, ["pr 2000", "pr 23C0", "w 8000 11", "pr 0004", "pr 0004", "pr 0004", "w 8000 00", "pr 1000"])
-            self.assertEqual(got[2:], ["05", "05", "40", "44"])
+            # The first value latched is taken for a wrong one, by its low two bits, for good.
+            got = self.run_cmds(image, ["pr 0004", "w 8000 20", "pr 0004", "w 8000 22", "pr 0004", "w 8000 11", "pr 1000",
+                                        "w 8000 F0", "pr 0004"])
+            self.assertEqual(got, ["40", "05", "40", "44", "05"])
 
     def test_prg_ram(self):
         for mapper in ROWS:

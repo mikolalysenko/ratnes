@@ -65,10 +65,11 @@ and how its bits are wired. All power on with the latch at 0 (`UNPINNED`: undefi
 
 Mapper 185 is a CNROM board whose latch only switches its 8 KiB of CHR ROM on or off, as a copy
 protection. [Submappers 4 to 7](https://www.nesdev.org/wiki/NES_2.0_submappers) name the latch value
-that switches it on. Most images carry no submapper; for those, as the wiki suggests, the first two
-pattern table reads after power-on find the ROM off and the rest find it on. That stands in for what
-the image doesn't say; it is not how the board works, and a reset does not start it again. While the
-ROM is off the PPU reads the address's low byte with bit 0 set, for a pull-up resistor that one
+that switches it on. Most images carry no submapper. The wiki suggests that the first two reads of
+`$2007` then find the ROM off, but the cartridge can't tell those from the PPU's own fetches, and one
+game draws before it tests. ratnes takes the first value latched for a wrong one instead: in the wiki's
+table every game tests a wrong value against a right one whose low two bits differ. That stands in for
+what the image doesn't say, and is `UNPINNED` for the games not tried here. While the ROM is off the PPU reads the address's low byte with bit 0 set, for a pull-up resistor that one
 cartridge is known to have.
 
 Mapper 232 submapper 1 (Aladdin Deck Enhancer) swaps the outer bank's two bits. The speech chips
