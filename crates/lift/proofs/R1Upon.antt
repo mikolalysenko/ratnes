@@ -1,0 +1,188 @@
+-- Switch to a stronger bound at an observed state. Keep the
+-- actual flight, including an instruction that has not retired
+-- and the input reserved by its final console call.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.CertProofs use frames_after_start_cons
+from Rattle.lift.crate.proofs.MachineProofs use frames_after_start_append, lrun_append
+from Rattle.lift.crate.proofs.R1Actions use decide, finish-run, readable, realize
+from Rattle.lift.crate.proofs.R1Aged use below
+from Rattle.lift.crate.proofs.R1Calls use Clock, logged, machine, one
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Flight use FlightFrom, launch, look, suspended
+from Rattle.lift.crate.proofs.R1Frontier use paid
+from Rattle.lift.crate.proofs.R1Observed use AlignedAt
+from Rattle.lift.crate.proofs.R1PriceAt use cost
+from Rattle.lift.crate.proofs.R1Safety use safe
+from Rattle.lift.crate.proofs.R1Stage use Stage
+from Rattle.lift.crate.proofs.R1Step use commit, finished, no-input, unfinished
+from Rattle.lift.crate.proofs.R1Sublevel use OnDomain, Raw, grows, price
+from Rattle.lift.crate.proofs.R1Wrap use Matches, one as move
+from Rattle.lift.specs.Cert use next_started, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, GoalPred, LEvent, LRun, LState,
+    frames_after_start, has_start, run_nil
+from Rattle.lift.specs.R1 use
+    Complete, Good, Legal, LegalInput, Model, Point, R1Deps, SafeAt, SameData, StackSafe,
+    arrive, budget, changed, next, plan, released, reserve, retiring, root, unit
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.specs.NesCycle use nes_cycle_hooks, nes_cycle_post
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use Bool, List, [], false, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+start : (b : Bool) (e : LEvent) (xs : List LEvent) →
+    has_start b (e ∷ xs) ≡ has_start (next_started b e) xs
+start true (EvInstr _) xs = refl
+start false (EvInstr _) xs = refl
+start true EvTick xs = refl
+start false EvTick xs = refl
+start true EvIrq xs = refl
+start false EvIrq xs = refl
+start true EvNmi xs = refl
+start false EvNmi xs = refl
+
+hot : (b : Bool) (es : List LEvent) → ((b ≡ true) ⊎ (0 < frames_after_start b es)) →
+    has_start b es ≡ true
+hot b [] h = elim h [ inl on ↦ on | inr pos ↦ absurd (omega only pos) ]
+hot b (e ∷ xs) h =
+    let ok : ((next_started b e ≡ true) ⊎ (0 < frames_after_start (next_started b e) xs)) =
+        elim h [
+          inl on ↦ inl (rw on refl)
+        | inr pos ↦
+            let cases : (0 < tick_cost b e) ⊎ (0 < frames_after_start (next_started b e) xs) =
+                omega only (pos, frames_after_start_cons b e xs) in
+            elim cases [ inl now ↦ inl (paid b e now) | inr later ↦ inr later ] ] in
+    start b e xs ∙ hot (next_started b e) xs ok
+
+-- Once activated, coverage is required only for extensions of this
+-- prefix. A different history with the same RAM need not satisfy it.
+abbrev pub Due : List ℕ → GoalPred → ℕ → List LEvent → LState → Type 0
+Due prg g k es s =
+    (xs : List LEvent) (z : LState) → LRun prg s xs z →
+    let total = frames_after_start false (es ++ xs) in
+    (g z.ram ≡ true → k ≤ total) × (total < k → SafeAt safe prg z)
+
+pub paid-stage : {prg : List ℕ} {g : GoalPred} {k : ℕ} {es : List LEvent} {s : LState} →
+    0 < frames_after_start false es →
+    Stage prg g true s (k - frames_after_start false es) → Due prg g k es s
+paid-stage {es = es} pos stage xs z run =
+    let h = stage xs z run in
+    let total = rw (hot false es (inr pos)) at (frames_after_start_append false es xs) in
+    (λ win. omega only (total, h.0 win), λ low. h.1 (omega only (low, total)))
+
+extend : {prg : List ℕ} {g : GoalPred} {k : ℕ} {es xs : List LEvent} {s z : LState} →
+    Due prg g k es s → LRun prg s xs z → Due prg g k (es ++ xs) z
+extend {es = es} {xs} due run ys u tail =
+    rw (append_assoc es xs ys) (due (xs ++ ys) u (lrun_append run tail))
+
+here : {prg : List ℕ} {g : GoalPred} {k : ℕ} {es : List LEvent} {s : LState} →
+    Due prg g k es s → (g s.ram ≡ true → k ≤ frames_after_start false es)
+    × (frames_after_start false es < k → SafeAt safe prg s)
+here {es = es} {s} due = rw (append-nil es) at (due [] s run_nil)
+
+pub record Active (h : CycleHooks) (m : Model) (prg : List ℕ) (seed : LState)
+    (g : GoalPred) (k : ℕ) (a b : Point) (i : Input) : Type 0 where
+    pub f : FlightFrom seed h m prg a i
+    pub same : Matches a b
+    pub due : Due prg g k f.events f.old
+
+abbrev pub Ready : CycleHooks → Model → List ℕ → LState → GoalPred → ℕ → Point → Point → Type 0
+Ready h m prg seed g k a b = (i : Input) → LegalInput i → Active h m prg seed g k a b i
+
+pub begin : {h : CycleHooks} {m : Model} {prg : List ℕ} {seed : LState} {g : GoalPred} {k : ℕ}
+    (n : Nes) (o : Output) → AlignedAt m prg seed n → Stage prg g false seed k →
+    Ready h m prg seed g k (root n o) (root n o)
+unfolding launch
+begin {h} {m} {prg} {seed} n o on stage i ok =
+    let f : FlightFrom seed h m prg (root n o) i =
+        launch seed [] run_nil (on.1 i ok) (refl, omega, λ bad. grind only bad) in
+    record { f = f; same = (refl, refl, rw on.0 refl, refl); due = stage }
+
+pub low : {h : CycleHooks} {m : Model} {prg : List ℕ} {seed : LState} {g : GoalPred}
+    {k : ℕ} {a b : Point} {i : Input} → (v : Active h m prg seed g k a b i) →
+    frames_after_start false v.f.events ≤ price true b i
+low {a = a} {b} {i} v =
+    subst (λ t. frames_after_start false v.f.events ≤ budget false (reserve t i))
+        (sym v.same.3) (below true a i v.f)
+
+good : {h : CycleHooks} {prg : List ℕ} {n : Nes} {seed : LState} {g : GoalPred} {k : ℕ}
+    (d : R1Deps safe h prg n) {a b : Point} {i : Input} →
+    (v : Active h d.model prg seed g k a b i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
+    price true b i < k → Good (look v.f ok j later)
+good {h} {prg} {n} {seed} {g} {k} d v ok j later cheap =
+    elim (decide d (look v.f ok j later)) [
+        inl pass ↦ pass
+      | inr bad ↦ absurd (bad ((here {prg = prg} {g = g} {k = k} {es = v.f.events} {s = v.f.old} v.due).1 (omega only (low v, cheap)))) ]
+
+pub advance : {clock : Clock} {prg : List ℕ} {n : Nes} {seed : LState} {g : GoalPred} {k : ℕ}
+    (d : R1Deps safe (nes_cycle_hooks (machine clock)) prg n) →
+    OnDomain clock d.model prg → {a b : Point} {i : Input} →
+    Active (nes_cycle_hooks (machine clock)) d.model prg seed g k a b i → LegalInput i →
+    price true b i < k → (z : Nes) (y : Output) → nes_cycle_post b.n z b.out y i →
+    Ready (nes_cycle_hooks (machine clock)) d.model prg seed g k
+        (next (nes_cycle_hooks (machine clock)) a i) (logged b i z y)
+unfolding commit launch suspended
+advance {clock} {prg} {n} {seed} {g} {k} d sound {a} {b} {i} v ok cheap z y call j legal =
+    let h = nes_cycle_hooks (machine clock) in
+    let w = look v.f ok j legal in
+    let pass = good d v ok j legal cheap in
+    let same = (move h a b i (logged b i z y) v.same (one clock b i z y
+        (call, sound w pass b z y v.same call))).0 in
+    elim (cases-bit (retiring w)) [
+        inl done ↦
+        let c : Complete w = (pass, done) in
+        record { f = commit d v.f ok j legal c; same = same; due =
+            extend {prg = prg} {g = g} {k = k} {es = v.f.events} v.due (realize d w c) }
+      | inr wait ↦
+        record { f = suspended d v.f ok j legal pass wait; same = same; due = v.due } ]
+
+-- On the last call, commit the actual RAM effect and leave off the
+-- final tick. An open instruction may instead leave RAM unchanged.
+pub finish : {clock : Clock} {prg : List ℕ} {n : Nes} {seed : LState} {g : GoalPred} {k : ℕ}
+    (d : R1Deps safe (nes_cycle_hooks (machine clock)) prg n) →
+    OnDomain clock d.model prg → StackSafe g → {a b : Point} {i : Input} →
+    Active (nes_cycle_hooks (machine clock)) d.model prg seed g k a b i → LegalInput i →
+    (z : Nes) (y : Output) → nes_cycle_post b.n z b.out y i →
+    price true b i < k → changed b.n z ≡ true → g z.ram ≡ true → k ≤ price true b i
+unfolding finished unfinished
+finish {clock} {prg} {n} {seed} {g} {k} d sound stack {a} {b} {i} v ok z y call cheap tick win =
+    let h = nes_cycle_hooks (machine clock) in
+    let w = look v.f ok released no-input in
+    let pass = good d v ok released no-input cheap in
+    let exact = move h a b i (logged b i z y) v.same (one clock b i z y
+        (call, sound w pass b z y v.same call)) in
+    let end = exact.1 ∙ tick in
+    let eq : price true a i ≡ price true b i =
+        ap (λ t. budget false (reserve t i)) (sym v.same.3) in
+    let transfer : (s : LState) → SameData s.ram (next h a i).n.ram → g s.ram ≡ true =
+        λ s same. stack s.ram (next h a i).n.ram same ∙ ap (λ x. g x.ram) (sym exact.0.0) ∙ win in
+    elim (cases-bit (retiring w)) [
+        inl done ↦
+        let c = finished d v.f ok end (pass, done) in
+        let p = plan w in
+        let tail = finish-run safe prg w.old p p.kind (d.decode w) (readable d w) in
+        let q = v.due _ _ tail in
+        let lower : k ≤ frames_after_start false c.0 = q.0 (transfer c.1 c.5) in
+        omega only (eq, lower, cost h a i true c.0 end c.3 c.4)
+      | inr wait ↦
+        let c = unfinished d v.f ok end pass wait in
+        omega only (low v, (here {prg = prg} {g = g} {k = k} {es = v.f.events} {s = v.f.old} v.due).0 (transfer c.1 c.5)) ]
+
+pub walk : {clock : Clock} {prg : List ℕ} {n : Nes} {seed : LState} {g : GoalPred} {k : ℕ}
+    (d : R1Deps safe (nes_cycle_hooks (machine clock)) prg n) →
+    OnDomain clock d.model prg → (a b : Point) (xs : List Input) (c : Point) (j : Input) →
+    Ready (nes_cycle_hooks (machine clock)) d.model prg seed g k a b →
+    Legal xs → Raw b xs c → price true c j < k →
+    Ready (nes_cycle_hooks (machine clock)) d.model prg seed g k
+        (arrive (nes_cycle_hooks (machine clock)) a xs) c
+walk {clock} {prg} {n} {seed} {g} {k} d sound a b [] c j active valid eq cheap =
+    let h = nes_cycle_hooks (machine clock) in
+    subst (Ready h d.model prg seed g k a) eq active
+walk {clock} {prg} {n} {seed} {g} {k} d sound a b (i ∷ xs) c j active valid path cheap =
+    let h = nes_cycle_hooks (machine clock) in
+    let small : price true b i < k =
+        omega only (grows true b i path.0 path.1 xs c j path.3, cheap) in
+    let now = advance {clock = clock} d sound (active i valid.0) valid.0 small path.0 path.1 path.2 in
+    walk {clock = clock} d sound (next h a i) (logged b i path.0 path.1) xs c j now valid.1 path.3 cheap
