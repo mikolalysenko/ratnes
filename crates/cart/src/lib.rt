@@ -127,6 +127,8 @@ pub enum Board {
     Latch(board::latch::Latch),
     /// The boards made of a register file: see `board::paged::paged_kind`.
     Paged(board::paged::Paged),
+    /// The boards that map the nametables page by page: see `board::ntbank::ntbank_kind`.
+    Ntbank(board::ntbank::Ntbank),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -209,6 +211,16 @@ fn build_paged(rom: &Rom) -> Result<Board, CartError>
     let h = &rom.header;
     match board::paged::paged_kind(h.mapper, h.nes2, h.submapper, h.battery) {
         Some(kind) => Ok(Board::Paged(board::paged::Paged::new(kind))),
+        None => build_ntbank(rom),
+    }
+}
+
+fn build_ntbank(rom: &Rom) -> Result<Board, CartError>
+    ensures sem { result ≡ specs.cart_new_ntbank rom.now }
+{
+    let h = &rom.header;
+    match board::ntbank::ntbank_kind(h.mapper, h.nes2, h.submapper) {
+        Some(kind) => Ok(Board::Ntbank(board::ntbank::Ntbank::new(kind))),
         None => Err(CartError::UnsupportedMapper(h.mapper)),
     }
 }
@@ -229,6 +241,25 @@ fn initial_chr_ram_len(rom: &Rom) -> usize
         16384
     } else {
         total
+    }
+}
+
+/// Bytes of RAM that some boards keep apart from PRG and CHR RAM.
+fn initial_vram_len(rom: &Rom) -> usize
+    ensures sem { result ≡ specs.cart_new_vram_len rom.now }
+{
+    if rom.header.mapper == 5 {
+        // MMC5 internal 1 KiB ExRAM (`0..1024`) plus 4 bus-latch flags (`1024..1028`).
+        // https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
+        1028
+    } else if rom.header.mapper == 19 {
+        // Namco 163's internal RAM and what moves in it (`board/ntbank_n163.rt`).
+        board::ntbank_n163::N163_VRAM
+    } else {
+        match rom.header.mirroring {
+            Mirroring::FourScreen => 4096,
+            _ => 0,
+        }
     }
 }
 
@@ -311,16 +342,8 @@ impl Cart {
         }
         let chr_ram_len = initial_chr_ram_len(&rom);
         let chr_ram = vec![0u8; chr_ram_len];
-        let vram = if rom.header.mapper == 5 {
-            // MMC5 internal 1 KiB ExRAM (`0..1024`) plus 4 bus-latch flags (`1024..1028`).
-            // https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
-            vec![0u8; 1028]
-        } else {
-            match rom.header.mirroring {
-                Mirroring::FourScreen => vec![0u8; 4096],
-                _ => Vec::new(),
-            }
-        };
+        let vram_len = initial_vram_len(&rom);
+        let vram = vec![0u8; vram_len];
         Ok(Cart { rom, board, prg_ram, chr_ram, vram })
     }
 
@@ -378,19 +401,24 @@ impl Cart {
             Board::Unrom180(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Latch(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Paged(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Ntbank(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
         }
     }
 
     /// Side-effecting post-read hook for boards that acknowledge reads on the
     /// CPU bus (MMC5 `$5204` clears IRQ pending; `$FFFA`/`$FFFB` clears in-frame
-    /// and IRQ pending). Leaves `board`, `rom`, and every non-MMC5 board unchanged.
+    /// and IRQ pending; Namco 163 `$4800` moves its address on). Leaves `board`,
+    /// `rom`, and every other board unchanged.
     /// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
+    /// https://www.nesdev.org/wiki/Namco_163_audio
     pub fn cpu_read_ack(&mut self, addr: u16)
         ensures sem { self.new ≡ record self.old { vram = specs.cart_cpu_read_vram self.old addr } }
         ensures keeps_rom { self.new.rom ≡ self.old.rom }
     {
-        if let Board::Mmc5(_) = &self.board {
-            board::mmc5::cpu_read_vram(&mut self.vram, addr);
+        match &self.board {
+            Board::Mmc5(_) => board::mmc5::cpu_read_vram(&mut self.vram, addr),
+            Board::Ntbank(b) => board::ntbank_write::ntbank_cpu_read_vram(b, &mut self.vram, addr),
+            _ => {}
         }
     }
 
@@ -445,6 +473,11 @@ impl Cart {
                 b.cpu_write_ram(&mut self.prg_ram, addr, data);
                 b.cpu_write_reg(addr, data);
             }
+            Board::Ntbank(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_vram(&mut self.vram, addr, data);
+                b.cpu_write_reg(addr, data);
+            }
         }
     }
 
@@ -461,16 +494,11 @@ impl Cart {
         }
     }
 
-    /// The PPU reads `addr` ($0000-$3EFF). `ciram` is the console's nametable RAM,
-    /// which the board decides how to map.
-    pub fn ppu_read(&mut self, addr: u16, ciram: &[u8; 2048]) -> u8
-        ensures sem_val { result ≡ specs.cart_ppu_read_val self.old addr ciram.now }
-        ensures sem_state { self.new ≡ specs.cart_ppu_read_state self.old (bit_and addr 16383) }
-        ensures keeps_rom { self.new.rom ≡ self.old.rom }
+    /// What the PPU reads at `addr` ($0000-$3FFF) from every board but those of `ntbank`.
+    fn plain_read(&self, addr: u16, ciram: &[u8; 2048]) -> u8
+        ensures sem { result ≡ specs.cart_plain_read self.now addr ciram.now }
     {
-        let addr = addr & 0x3FFF;
-        self.ppu_addr(addr);
-        let val = if addr < 0x2000 {
+        if addr < 0x2000 {
             ppu_read_chr(self, addr)
         } else if let Board::Mmc5(b) = &self.board {
             b.ppu_read_nt(addr, ciram, &self.vram)
@@ -481,6 +509,21 @@ impl Cart {
             self.vram[(addr as usize) & 0x0FFF]
         } else {
             ciram[self.nametable_index(addr)]
+        }
+    }
+
+    /// The PPU reads `addr` ($0000-$3EFF). `ciram` is the console's nametable RAM,
+    /// which the board decides how to map.
+    pub fn ppu_read(&mut self, addr: u16, ciram: &[u8; 2048]) -> u8
+        ensures sem_val { result ≡ specs.cart_ppu_read_val self.old addr ciram.now }
+        ensures sem_state { self.new ≡ specs.cart_ppu_read_state self.old (bit_and addr 16383) }
+        ensures keeps_rom { self.new.rom ≡ self.old.rom }
+    {
+        let addr = addr & 0x3FFF;
+        self.ppu_addr(addr);
+        let val = match &self.board {
+            Board::Ntbank(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
+            _ => self.plain_read(addr, ciram),
         };
         match &mut self.board {
             Board::Mmc24(b) => b.ppu_read_latch(addr),
@@ -499,7 +542,9 @@ impl Cart {
     {
         let addr = addr & 0x3FFF;
         self.ppu_addr(addr);
-        if addr < 0x2000 {
+        if let Board::Ntbank(b) = &self.board {
+            b.ppu_write(&self.rom.chr, &mut self.chr_ram, ciram, addr, data);
+        } else if addr < 0x2000 {
             ppu_write_chr(&self.board, &self.rom.chr, &mut self.chr_ram, addr, data);
         } else if let Board::Mmc5(b) = &self.board {
             b.ppu_write_nt(addr, data, ciram, &mut self.vram);
@@ -541,6 +586,10 @@ impl Cart {
             Board::Fme7(b) => b.cpu_clock(),
             Board::Txsrom(b) => b.cpu_clock(),
             Board::Paged(b) => b.cpu_clock(),
+            Board::Ntbank(b) => {
+                b.cpu_clock_vram(&mut self.vram);
+                b.cpu_clock();
+            }
             _ => {}
         }
     }
@@ -556,6 +605,7 @@ impl Cart {
             Board::Fme7(b) => b.irq(),
             Board::Txsrom(b) => b.irq(),
             Board::Paged(b) => b.irq(),
+            Board::Ntbank(b) => b.irq(),
             _ => false,
         }
     }
@@ -597,6 +647,7 @@ impl Cart {
             Board::Txsrom(b) => b.arrangement(),
             Board::Latch(b) => b.arrangement(self.rom.header.mirroring),
             Board::Paged(b) => b.arrangement(self.rom.header.mirroring),
+            Board::Ntbank(b) => b.arrangement(),
             _ => match self.rom.header.mirroring {
                 Mirroring::Horizontal => Arrangement::Horizontal,
                 Mirroring::Vertical => Arrangement::Vertical,
