@@ -218,6 +218,31 @@ class StraightTests(unittest.TestCase):
                 self.check_step(False, code, post, source=src, elapsed=10)
                 self.check_step(False, code, {**post, "x": (0x43, 255)}, source=src, elapsed=11)
 
+    def test_zero_page_indexed_reads(self):
+        # LDA ($fd + X) mod 256, LDY ($ff + X) mod 256,
+        # LDX ($ff + Y) mod 256. The base bytes are different.
+        code = bytes.fromhex("b5 fd b4 ff b6 ff ea")
+        for mask in (0, 0xF0, 255):
+            with self.subTest(mask=mask):
+                ram = [(1, 0, 255), (4, 6, 255), (5, 9, 255)]
+                if mask:
+                    ram.append((2, 0x57 & mask, mask))
+                src = dict(x=(5, 255), ram=sorted(ram + [
+                    (253, 7, 255), (254, 7, 255), (255, 7, 255)]))
+                post = dict(a=(0x57 & mask, mask), x=(9, 255), y=(6, 255))
+                self.check_step(True, code, post, source=src, elapsed=14)
+                self.check_step(False, code, post, source=src, elapsed=13)
+                for reg in ("a", "x", "y"):
+                    self.check_step(False, code, {**post, reg: (7, 255)}, source=src, elapsed=14)
+
+    def test_zero_page_indexed_partial_index(self):
+        # A partly known X must still cover both addresses, $ff and $00.
+        src = dict(x=(0, 254), ram=[(0, 0xA5, 255), (1, 0, 255), (255, 0xA4, 255)])
+        code = bytes.fromhex("b5 ff ea")
+        self.check_step(True, code, dict(a=(0, 0)), source=src, elapsed=6)
+        for val in (0xA4, 0xA5):
+            self.check_step(False, code, dict(a=(val, 255)), source=src, elapsed=6)
+
     def test_zero_page_stores(self):
         # STA $ff replaces both bits and mask, STX $00 and STY $02
         # do the same. LDA $08ff must see the new value through a mirror.

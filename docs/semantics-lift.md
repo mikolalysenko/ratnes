@@ -1068,7 +1068,11 @@ immediate, zero-page and absolute paths take a single register file
 from `read_one`. Implied and accumulator instructions do the same
 with `imp_one`. The general bus appends these results to a list
 when collecting alternatives. RAM mirrors all use the same underlying
-2 KiB. An absolute read indexed by X or Y takes the fast path only
+2 KiB. An indexed zero-page read requires an exact X or Y. It
+wraps the sum of that byte and the operand modulo 256 and counts
+the discarded read from the unindexed address. A partial index
+uses the general masked RAM transfer. An absolute read indexed by
+X or Y takes the fast path only
 when the index is exact and the effective address stays on the same
 page. Reads in the range $2000 through $7FFF use the general bus.
 Page crossings for indexed reads and taken branches also use the
