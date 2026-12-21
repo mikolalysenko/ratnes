@@ -6,7 +6,7 @@
 //! Format specification: `docs/semantics-lift.md`.
 #![dialect(Rust)]
 
-use crate::abs::{AbsByte, ExecNode, TB_FALSE, TB_TRUE, tb_contains};
+use crate::abs::{AbsByte, AbsState, ExecNode, TB_FALSE, TB_TRUE, tb_contains};
 use crate::abs_step::{
     InputLeaf, StepOut, abs_step_instr, abs_step_irq, abs_step_nmi, abs_step_tick,
     tick_self_subsumed,
@@ -31,7 +31,7 @@ use crate::pot::{
 use crate::routine;
 use crate::state::{power_on, prg_read};
 
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, get_or };
 ghost { from std.Option use some };
 
 pub const CERT_VERSION_V3: u16 = 3;
@@ -1408,6 +1408,72 @@ fn check_step_outs_v3(
     Ok(())
 }
 
+// At a member boundary the slot interval and the RAM masks must
+// both hold. Copy only bits shared by the entire inclusive interval
+// into the seed. The unconstrained predecessor still needs coverage.
+fn band_bit(b: AbsByte, lo: u8, hi: u8, k: u8) -> AbsByte
+    requires small { k < 8 }
+    ensures keeps {
+        (v : ℕ) → specs.byte_in_abs b v → lo ≤ v → v ≤ hi → specs.byte_in_abs result v
+    }
+{
+    if (lo >> k) != (hi >> k) { return b; }
+    let value = AbsByte::exact(lo).bit_known(k);
+    b.set_bit_tb(k, value)
+}
+
+fn band_byte(st: &mut AbsState, addr: u16, lo: u32, hi: u32)
+    requires inside { addr < 2048 }
+    ensures keeps {
+        (s : specs.LState) (w : ℕ) → specs.StateInAbs st.old s →
+        lo ≤ w → w ≤ hi → get_or s.ram addr 0 ≡ w % 256 → specs.StateInAbs st.new s
+    }
+{
+    // An interval crossing a byte boundary contains both 255 and
+    // zero. There are no common low-byte bits in that case.
+    if lo / 256 != hi / 256 { return; }
+    let mut b = st.ram_at(addr);
+    let mut k = 0u8;
+    while k < 8 {
+        b = band_bit(b, lo as u8, hi as u8, k);
+        k += 1;
+    }
+    st.set_ram(addr, b);
+}
+
+fn band_slot(st: &mut AbsState, v: SlotSpecV3)
+    requires valid { specs.SlotValidV3 v }
+    ensures keeps {
+        (s : specs.LState) → specs.StateInAbs st.old s →
+        specs.slot_ram_in_range_v3 v s.ram → specs.StateInAbs st.new s
+    }
+{
+    if v.kind != SLOT_BIN { return; }
+    if v.a0 == UNUSED_ADDR {
+        band_byte(st, v.a1, v.val_min, v.val_max);
+        if v.a2 < 2048 {
+            band_byte(st, v.a2, v.val_min / 256, v.val_max / 256);
+        }
+    } else {
+        band_byte(st, v.a0, v.val_min, v.val_max);
+        band_byte(st, v.a1, v.val_min / 256, v.val_max / 256);
+        band_byte(st, v.a2, v.val_min / 65536, v.val_max / 65536);
+    }
+}
+
+fn reduced(a: &AbsState, p: PotRecV3) -> AbsState
+    requires valid { specs.PotValidV3 p }
+    ensures keeps {
+        (s : specs.LState) → specs.StateInAbs a.now s →
+        specs.pot_ram_in_range_v3 p s.ram → specs.StateInAbs result s
+    }
+{
+    let mut r = *a;
+    band_slot(&mut r, p.slot0);
+    band_slot(&mut r, p.slot1);
+    r
+}
+
 fn check_member_stepped_v3(
     prg: &[u8],
     cert: &Certificate,
@@ -1440,7 +1506,8 @@ fn check_member_stepped_v3(
         return Err(CertError::BadKind);
     }
     let leaves = expand_input_leaves_raw(cert, ram_bytes, ram_off, ram_count, true, m.aux0)?;
-    let seed_st = member_to_abs_state_raw(cert, ram_bytes, ram_off, ram_count, true, i);
+    let guard = member_to_abs_state_raw(cert, ram_bytes, ram_off, ram_count, true, i);
+    let seed_st = reduced(&guard, p_src);
     let seed = ExecNodeV3 {
         exec: ExecNode {
             st: seed_st,
