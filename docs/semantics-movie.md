@@ -58,7 +58,7 @@ automatically.
 |---|---|---|
 | [proofs/Base64.antt](../crates/movie/proofs/Base64.antt) | `decode-encode-b64` | `(bs : List ℕ) → bytes_below 256 bs → decode_b64 (encode_b64 bs) ≡ Ok bs` |
 | [proofs/Base64.antt](../crates/movie/proofs/Base64.antt) | `decode-encode-b64-field` | `(bs : List ℕ) → bytes_below 256 bs → is_utf8 bs ≡ true → decode_b64_field (encode_b64_field bs) ≡ Some bs` |
-| [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `decode-power-on-step` | Self-contained round-trip for `encode_power_on` (isolated so adding a `PowerOn` field only adds one `decode-po-*-step` call) |
+| [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `decode-power-on-step` | Self-contained round-trip for `encode_power_on` (isolated so adding a `PowerOn` field only adds one `decode-po-*-step` call), including the clock-phase keys `power-on.get-first` (`decode-po-bool-step`) and `power-on.dot-offset` (`decode-po-dec-step`, decimal, omitted at its default `0`; `HeaderValid` bounds it below 256) |
 | [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `decode-encode-movie` | `(m : Movie) → MovieValid m → decode_movie (encode_movie m) ≡ Some m` |
 | [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `parse-deterministic` | `decode_movie bs ≡ Some m1 → decode_movie bs ≡ Some m2 → m1 ≡ m2` |
 | [proofs/Rnm.antt](../crates/movie/proofs/Rnm.antt) | `same-movie-same-replay` | Equal decoded `Movie`s yield identical `frame_input`, `frame_presses`, `events`, `header.power_on`, and `header.region` |
