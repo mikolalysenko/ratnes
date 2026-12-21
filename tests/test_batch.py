@@ -523,6 +523,29 @@ class StraightTests(unittest.TestCase):
         self.check_step(True, code, post, elapsed=12)
         self.check_step(False, code, {**post, "x": (0, 255)}, elapsed=12)
 
+    def test_subroutine_returns(self):
+        # RTS skips LDA #$77, then executes LDA #$2a and NOP.
+        # Pulling from S=$fe crosses the stack-page wrap between bytes.
+        code = bytes.fromhex("60 a9 77 a9 2a ea")
+        for sp in (0xFD, 0xFE, 0xFF, 0):
+            with self.subTest(sp=sp):
+                lo = 0x100 + ((sp + 1) & 255)
+                hi = 0x100 + ((sp + 2) & 255)
+                ram = sorted([(1, 0, 255), (lo, 0x42, 255), (hi, 0x80, 255)])
+                src = dict(s=(sp, 255), ram=ram)
+                post = dict(s=((sp + 2) & 255, 255), a=(0x2A, 255), ram=ram)
+                self.check_step(True, code, post, source=src, elapsed=10)
+                self.check_step(False, code, post, source=src, elapsed=9)
+                self.check_step(False, code, {**post, "s": (sp, 255)}, source=src, elapsed=10)
+        # An unknown pointer or either missing return byte cannot justify the same step.
+        for s, lo_mask, hi_mask in ((254, 255, 255), (255, 254, 255), (255, 255, 254)):
+            with self.subTest(masks=(s, lo_mask, hi_mask)):
+                src = dict(s=(0, s), ram=[(1, 0, 255), (257, 0x42, lo_mask), (258, 0x80, hi_mask)])
+                self.check_step(False, code, {}, source=src, elapsed=10)
+        # A return through $ffff wraps out of PRG and fails the execution guard.
+        src = dict(ram=[(1, 0, 255), (0x1FE, 255, 255), (0x1FF, 255, 255)])
+        self.check_step(False, code, {}, source=src, elapsed=10)
+
     def test_branches_and_jumps(self):
         # Two taken branches and an absolute jump skip three loads.
         chain = bytes.fromhex("a9 00 f0 02 a9 77 a2 02 d0 02 a2 88 4c 51 80 a2 35 ea")

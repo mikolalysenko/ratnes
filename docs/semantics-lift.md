@@ -1104,6 +1104,13 @@ when the index is exact and the effective address stays on the same
 page. Reads in the range $2000 through $7FFF use the general bus.
 Page crossings for indexed reads and taken branches also use the
 general bus to include the extra access.
+
+For RTS the stack pointer and both return bytes must be exact.
+The two increments wrap within the stack page. The sixth read
+uses the pulled address, then the next instruction starts one
+byte later. Both addresses must be in PRG. A return through $FFFF,
+a read below $8000 or any missing byte uses the general step.
+
 The fast step requires no pending NMI, IRQ masked and DMC inactive.
 A tick must either be impossible at that point or keep the
 state and cost within the current node's bounds.
