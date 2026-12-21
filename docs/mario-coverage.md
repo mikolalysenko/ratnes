@@ -28,7 +28,7 @@ Generated from the `--coverage` output of TASVideos publication 1715
 | Bus | Open-bus dummy reads of write-only `$4000-$4014` (indexed stores) | 7,334 | `accuracycoin:CPU Behavior / Open Bus` (pass), `blargg:instr_misc/rom_singles/04-dummy_reads_apu.nes` (pass) | pinned |
 | PPU reg | `$2000` (PPUCTRL) | R 0 / W 72,907 | `blargg:ppu_vbl_nmi/rom_singles/04-nmi_control.nes` (pass), `accuracycoin:PPU VBlank Timing / NMI Control` (pass) | pinned |
 | PPU reg | `$2001` (PPUMASK) | R 0 / W 36,755 | `accuracycoin:PPU Misc. / Rendering Flag Behavior` (pass) | pinned |
-| PPU reg | `$2002` (PPUSTATUS) | R 2,887,241 / W 0 | `blargg:ppu_vbl_nmi/rom_singles/01-vbl_basics.nes` (pass), `accuracycoin:Sprite Evaluation / $2002 flag timing` (fail 1) | pinned but failing |
+| PPU reg | `$2002` (PPUSTATUS) | R 2,887,241 / W 0 | `blargg:ppu_vbl_nmi/rom_singles/01-vbl_basics.nes` (pass), `accuracycoin:Sprite Evaluation / $2002 flag timing` (pass) | pinned |
 | PPU reg | `$2003` (OAMADDR) | R 0 / W 18,377 | `blargg:oam_read/oam_read.nes` (pass), `accuracycoin:PPU Misc. / Address $2004 behavior` (pass) | pinned |
 | PPU reg | `$2005` (PPUSCROLL) | R 0 / W 110,338 | `accuracycoin:PPU Misc. / t Register Quirks` (pass) | pinned |
 | PPU reg | `$2006` (PPUADDR) | R 0 / W 106,608 | `accuracycoin:PPU Misc. / t Register Quirks` (pass) | pinned |
@@ -37,7 +37,7 @@ Generated from the `--coverage` output of TASVideos publication 1715
 | PPU | `$2002` read near VBL set (`241, 1`) | 1 | `blargg:ppu_vbl_nmi/rom_singles/02-vbl_set_time.nes` (pass), `blargg:ppu_vbl_nmi/rom_singles/06-suppression.nes` (pass), `accuracycoin:PPU VBlank Timing / NMI Suppression` (pass) | pinned |
 | PPU | `$2002` read near VBL clear (`261, 1`) | 458 | `blargg:ppu_vbl_nmi/rom_singles/03-vbl_clear_time.nes` (pass), `onscreen:vbl_nmi_timing/4.vbl_clear_timing.nes` (pass), `accuracycoin:PPU VBlank Timing / VBlank end` (pass) | pinned |
 | PPU | VBL / NMI suppression by `$2002` read race | VBL 0 / NMI 1 | `blargg:ppu_vbl_nmi/rom_singles/06-suppression.nes` (pass), `accuracycoin:PPU VBlank Timing / NMI Suppression` (pass) | pinned |
-| PPU | Sprite 0 hit detection and clearing | 16,848 | `onscreen:sprite_hit_tests_2005.10.05/01.basics.nes` (pass), `onscreen:sprite_hit_tests_2005.10.05/09.timing_basics.nes` (pass), `onscreen:sprite_hit_tests_2005.10.05/10.timing_order.nes` (pass), `onscreen:sprite_hit_tests_2005.10.05/11.edge_timing.nes` (pass), `accuracycoin:Sprite Evaluation / Sprite 0 Hit behavior` (pass), `accuracycoin:Sprite Evaluation / $2002 flag timing` (fail 1) | pinned but failing |
+| PPU | Sprite 0 hit detection and clearing | 16,848 | `onscreen:sprite_hit_tests_2005.10.05/01.basics.nes` (pass), `onscreen:sprite_hit_tests_2005.10.05/09.timing_basics.nes` (pass), `onscreen:sprite_hit_tests_2005.10.05/10.timing_order.nes` (pass), `onscreen:sprite_hit_tests_2005.10.05/11.edge_timing.nes` (pass), `accuracycoin:Sprite Evaluation / Sprite 0 Hit behavior` (pass), `accuracycoin:Sprite Evaluation / $2002 flag timing` (pass) | pinned |
 | PPU | Sprite overflow flag | 239 | `onscreen:sprite_overflow_tests/1.Basics.nes` (pass), `onscreen:sprite_overflow_tests/3.Timing.nes` (pass), `accuracycoin:Sprite Evaluation / Sprite overflow behavior` (pass) | pinned |
 | PPU | Mid-frame rendering enable/disable (`$2001` bits 3–4) | on 2 / off 0 (active on 2 / off 0) | `accuracycoin:PPU Misc. / Rendering Flag Behavior` (pass) | pinned |
 | PPU | Mid-rendering `$2000` writes (nametable select) | 34,983 | `accuracycoin:PPU Misc. / t Register Quirks` (pass) | pinned |

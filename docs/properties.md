@@ -42,8 +42,9 @@ Verified:
 - [x] `cycle` computes the specification needed for R1 and exact search (#11): `CPU7/8`
       (`cpu_clock_eq_fn`, `Cpu::sync`, `monitor.rt`), `NES9` (`cycle_sem`, `exec_sem`,
       `ok_state`), all 90/90 PPU functions (71 machine functions plus all 19 savestate codec
-      functions), and `R1Console.lower`/`.exact` discharge all chip premises on `main`
-      (unofficial CPU opcodes remain outside `ensures sem`).
+      functions), and `R1Console.lower`/`.exact` discharge all chip premises on `main`.
+      The equation for a whole CPU clock (`cpu_clock_eq_fn`) assumes an official opcode; the
+      105 unofficial ones are specified by separate contracts on `Cpu::clock` (`unoff`, `batch3`).
 
 What no proof will give: that the specification matches a real console. That stays tested,
 which is why the first list is as long as the second.
@@ -69,7 +70,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 82 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
 | `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 87 | 0 |
-| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), and RLFT v1/v2/v3 certificate checkers | 461 | 0 |
+| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), and RLFT v1/v2/v3 certificate checkers | 612 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
@@ -82,7 +83,7 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 | Crate | Specified and proved | Not yet |
 |---|---|---|
 | `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding; the loader's ranges as invariants of every reachable state | |
-| `crates/cart` | Every board's reads, writes and registers (19 boards: NROM, MMC1/SNROM, UxROM, CNROM, AxROM, MMC2/MMC4, MMC3/MMC6, Color Dreams, CPROM, VRC2/VRC4, BNROM, NINA-001/002, GxROM, FME-7, Camerica, Action 53, Mapper 78, TxSROM, UNROM-180), nametable mapping, the header parsers, `Cart::new` (board selection and ROM preservation); `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | The codec theorems assume each RAM is under 2^32 bytes |
+| `crates/cart` | Every board's reads, writes and registers (22 board modules: NROM, MMC1/SNROM, UxROM, CNROM, AxROM, MMC2/MMC4, MMC3/MMC6, MMC5, Color Dreams, CPROM, VRC2/VRC4, BNROM, NINA-001/002, GxROM, FME-7, Camerica, Action 53, Mapper 78, TxSROM, UNROM-180, the single-latch boards, the register-file boards), nametable mapping, the header parsers, `Cart::new` (board selection and ROM preservation); `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | The codec theorems assume each RAM is under 2^32 bytes |
 | `crates/cpu` | Arithmetic and flags of every official operation, proved against the code's bit tricks; decode tables for all 256 opcodes; `save`, `key` and `load` with round-trip and key injectivity; bus pins exact for all 256 opcodes; `CPU7/8` clock function (`cpu_clock_eq_fn`), `Cpu::sync`, sequencer monitor (`monitor.rt`), interrupt polling, vector hijacking, stalled-run grant equivalence, and core range preservation ([semantics-cpu.md](semantics-cpu.md)) | Unofficial opcodes |
 | `crates/ppu` | All 90/90 functions: all 71 machine functions (`palette`, `timing`, `background`, `sprites`, `registers`, `Ppu::tick`/reset/NMI/pixel output) and all 19 savestate codec functions (`save`, `key`, `load` with `PpuValid`/`PpuKeyValid`, round-trip, and `KeyEq` key injectivity with no preconditions); 20+ proved theorem groups (NTSC 89,342/89,341-dot frames, PAL/Dendy 106,392-dot frames, VBlank set only at `(vblank_start_line, 1)`, NMI rise/fall, warm-up lock, board-generic ROM & board invariance, pre-render-to-VBL bounds; [semantics-ppu.md](semantics-ppu.md)) | |
 | `crates/nes` | The clock, controller ports, DMA unit (all 18 methods), memory map; `NES9` devices & power-on, `cycle_sem`, `exec_sem`, `ok_state`, NROM cycle range preservation, opt-in `nes::watch::frame` observer; 69 exported console theorems ([semantics-nes.md](semantics-nes.md)) | |
@@ -127,8 +128,9 @@ Some other functional facts are proved as well:
 | `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
 
-What is not proved yet: that equal state keys give equal futures, and that `cycle` computes a
-written specification of the console ([design](design.md#why-rattle-and-how-the-proofs-will-attach)).
+What is not proved yet: that equal state keys give equal futures. `cycle` does compute a written
+specification of the console (`ensures cycle_sem`), with the CPU's part stated as one function
+only for official opcodes ([design](design.md#why-rattle-and-how-the-proofs-will-attach)).
 
 ## Tested
 
