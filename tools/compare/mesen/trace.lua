@@ -6,9 +6,10 @@
 --   RATNES_TRACE_FRAMES   Number of frames to capture (default: pad length).
 --   RATNES_TRACE_OFFSET   Input offset D: pad line k applies to frame k + D.
 --   RATNES_TRACE_LOG      Optional path to write diagnostic metadata (sl/dot/etc).
---   RATNES_MESEN_START    Optional "DOT/CYCLES": when the first instruction (at the
---                         reset vector) executes, set ppu.cycle = DOT and
---                         cpu.cycleCount = CYCLES once (mesen_trace.py --mesen-start).
+--   RATNES_MESEN_START    Optional "DOT/CYCLES[/BITS/TIMER]": when the first instruction
+--                         (at the reset vector) executes, set ppu.cycle = DOT and
+--                         cpu.cycleCount = CYCLES once, and with BITS and TIMER the DMC's
+--                         bitsRemaining and timer (mesen_trace.py --mesen-start).
 --   RATNES_MESEN_RESET_LEAD  Frames by which emu.reset() is requested ahead of the pad
 --                         line that carries ' reset' (default 2). Mesen 2.1.1 latches a
 --                         Lua reset request at the next input poll and applies it at the
@@ -151,12 +152,19 @@ end
 -- exec callback is removed as soon as it has run, so the rest of the run is
 -- not slowed down.
 local start_dot, start_cyc = nil, nil
+local start_state = nil
 if mesen_start_env and mesen_start_env ~= "" then
-  local d, c = mesen_start_env:match("^(%d+)/(%d+)$")
-  if not d then
-    error("RATNES_MESEN_START must be DOT/CYCLES, got " .. mesen_start_env)
+  local d, c, dmc = mesen_start_env:match("^(%d+)/(%d+)(.*)$")
+  local bits, timer = (dmc or ""):match("^/(%d+)/(%d+)$")
+  if not d or (dmc ~= "" and not bits) then
+    error("RATNES_MESEN_START must be DOT/CYCLES[/BITS/TIMER], got " .. mesen_start_env)
   end
   start_dot, start_cyc = tonumber(d), tonumber(c)
+  start_state = {["ppu.cycle"] = start_dot, ["cpu.cycleCount"] = start_cyc}
+  if bits then
+    start_state["apu.dmc.bitsRemaining"] = tonumber(bits)
+    start_state["apu.dmc.timer.timer"] = tonumber(timer)
+  end
 end
 local start_before = nil
 local start_after = nil
@@ -166,7 +174,7 @@ if start_dot then
     if start_ref == nil then return end
     local s0 = emu.getState()
     start_before = string.format("%d/%d", s0["ppu.cycle"], s0["cpu.cycleCount"])
-    emu.setState({["ppu.cycle"] = start_dot, ["cpu.cycleCount"] = start_cyc})
+    emu.setState(start_state)
     local s1 = emu.getState()
     start_after = string.format("%d/%d", s1["ppu.cycle"], s1["cpu.cycleCount"])
     emu.removeMemoryCallback(start_ref, emu.callbackType.exec, 0, 0xFFFF)

@@ -25,6 +25,11 @@ TRIANGLE_SEQ = [
 ]
 
 
+# Reset leaves the DMC timer 1023 cycles from its first tick (crates/apu/src/dmc.rt).
+# After this many the tick is on the next GET cycle and the output unit is untouched.
+TO_FIRST_DMC_TICK = "c 1022"
+
+
 def run_apu(commands, pal=False):
     args = [APUCHECK]
     if pal:
@@ -819,6 +824,7 @@ class DmcTests(unittest.TestCase):
         # Start output_level = 64. Rate $F: NTSC=54, PAL=50.
         for pal, rate_cycles in [(False, 54), (True, 50)]:
             cmds = [
+                TO_FIRST_DMC_TICK,
                 "w 4011 40",  # level = 64
                 "w 4010 0F",  # rate $F, no irq, no loop
                 "w 4012 00",  # addr = $C000
@@ -850,6 +856,7 @@ class DmcTests(unittest.TestCase):
         # Address = $C000 + 0xFF * 64 = $FFC0. Length = 16*4 + 1 = 65 bytes.
         # Supplying 64 bytes reaches $FFFF -> wraps to $8000 on 65th byte.
         cmds = [
+            TO_FIRST_DMC_TICK,
             "w 4010 4F",  # loop=1, irq=0, rate=$F
             "w 4012 FF",  # $FFC0
             "w 4013 04",  # 65 bytes

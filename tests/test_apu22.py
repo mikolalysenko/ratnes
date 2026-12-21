@@ -5,6 +5,11 @@ import unittest
 from harness import APUCHECK
 
 
+# Reset leaves the DMC timer 1023 cycles from its first tick (crates/apu/src/dmc.rt).
+# After this many the tick is on the next GET cycle and the output unit is untouched.
+TO_FIRST_DMC_TICK = "c 1022"
+
+
 def run_apu(commands, pal=False):
     args = [APUCHECK]
     if pal:
@@ -65,16 +70,17 @@ class Apu22Tests(unittest.TestCase):
         # `$4011` unconditionally before `apu.clock()` steps the output unit.
         # https://www.nesdev.org/wiki/APU_DMC
         out = run_apu([
+            TO_FIRST_DMC_TICK,
             "w 4011 40",  # level = 64
             "w 4010 0F",  # rate $F = 54 CPU cycles
             "w 4012 00",
             "w 4013 00",  # 1 byte
             "w 4015 10",
             "supply FF",  # bit 0 = 1 (+2)
-            # Load buffer on first output-unit rollover (8 ticks from power-on
-            # GET parity: 0-based tick 8 is at cycle 1 + 7*54 = 379; first data
+            # Load buffer on first output-unit rollover (8 ticks, GET parity:
+            # counting from here, tick 8 is at cycle 1 + 7*54 = 379; first data
             # bit shifts at cycle 379 + 54 = 433, which is an odd/GET cycle).
-            "c 433",      # next cycle (0-based 433, odd = GET) clocks output unit
+            "c 433",      # next cycle (433 from here, odd = GET) clocks output unit
             "w 4011 20",  # level = 32 on same cycle as +2 output-unit clock
             "c 1",
             "lv",
@@ -85,8 +91,11 @@ class Apu22Tests(unittest.TestCase):
     def test_dmc_timer_reloads_on_get_cycles_matching_pulse(self):
         # Difference 3: pulse timers and DMC both tick/reload on GET cycles
         # (`odd_cycle == true`). With power-on `odd_cycle == false` (PUT),
-        # `dmc.timer_counter == 1` puts every reload on an odd 0-based cycle
-        # (even 1-based `trace` cycle number).
+        # an odd `dmc.timer_counter` puts every reload on an odd 0-based cycle
+        # (even 1-based `trace` cycle number). The first is cycle 1023, when the
+        # LFSR that reset emptied reaches its reload state (UNPINNED on hardware
+        # but for its parity).
+        # https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v
         # Pinned by AccuracyCoin (`Explicit DMA Abort`, `Implicit DMA Abort`,
         # `DMC Reload Timing` all fail if `dmc.timer_counter` starts at 0).
         # https://www.nesdev.org/wiki/APU_DMC
@@ -97,16 +106,43 @@ class Apu22Tests(unittest.TestCase):
             "w 4013 00",
             "w 4015 10",
             "supply 55",  # alternating bits (1,0,1,0,...)
-            "trace 900",
+            "trace 1900",
         ]
         events = parse_trace(run_apu(cmds))
         dmc_events = [(cyc, lv[4]) for cyc, lv in events]
         self.assertEqual(len(dmc_events), 8)
-        # First tick from timer_counter=1 happens at 0-based cycle 1 (`trace` cyc 2).
-        # 8 silence ticks + 1st data bit = 2 + 8*54 = 434 (even 1-based => odd 0-based GET).
-        self.assertEqual(dmc_events[0], (434, 66))
+        # First tick from timer_counter=1023 happens at 0-based cycle 1023 (`trace` cyc 1024).
+        # 8 silence ticks + 1st data bit = 1024 + 8*54 = 1456 (even 1-based => odd 0-based GET).
+        self.assertEqual(dmc_events[0], (1456, 66))
         for cyc, _ in dmc_events:
             self.assertEqual(cyc % 2, 0, f"expected GET reload (even 1-based trace cycle), got {cyc}")
+
+    def test_reset_restarts_the_dmc_timer_and_output_unit(self):
+        # Reset empties the timer's LFSR, the bit counter, the shift register and
+        # the "buffer is full" flip-flop, and keeps the rate and bit 0 of $4011.
+        # https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v
+        # https://www.nesdev.org/wiki/CPU_power_up_state
+        setup = [
+            "w 4010 0F",  # rate $F = 54 CPU cycles
+            "w 4012 00",
+            "w 4013 00",
+            "w 4015 10",
+            "supply FF",
+        ]
+        # 1023 + 8*54 cycles in, the first $FF is in the shift register. A second
+        # byte fills the buffer, some of the first is played, and reset arrives
+        # after an even (PUT next) or odd (GET next) number of cycles.
+        for extra in (0, 1):
+            playing = ["w 4011 41", *setup, "c 1500", "w 4015 10", "supply FF", f"c {200 + extra}"]
+            out = run_apu([*playing, "lv", "reset", "lv", *setup, "trace 1900"])
+            before, after = (int(line.split()[4]) for line in out[:2])
+            self.assertGreater(before, 0x41)
+            self.assertEqual(after, 1)
+            cycle, levels = parse_trace(out[2:])[0]
+            # The next bit played is the new byte's, a whole timer run and eight
+            # empty ticks after the reset, on a GET cycle again.
+            self.assertEqual((cycle, levels[4]), (1700 + extra + 1024 + extra + 8 * 54, 3))
+            self.assertEqual(cycle % 2, 0)
 
     def test_noise_timer_reloads_on_put_cycles(self):
         # Difference 3 (UNPINNED on hardware): noise starts at timer_counter = 0

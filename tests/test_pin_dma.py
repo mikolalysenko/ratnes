@@ -10,7 +10,7 @@ import re
 import tempfile
 import unittest
 
-from harness import ines, ratnes
+from harness import DMC_PHASE_DELAY, ines, ratnes
 
 TRACE_RE = re.compile(r"^([0-9A-F]{4})\s.*\bCYC:(\d+)")
 
@@ -60,7 +60,8 @@ class DmaAbortOamOverlapPinTests(unittest.TestCase):
         observed = []
         for gap in gaps:
             for nops in range(70, 96):
-                code = bytearray([
+                code = bytearray(DMC_PHASE_DELAY)
+                code.extend([
                     0xA0, 0x02,          # LDY #$02 (OAM page)
                     0xA9, 0x0F,          # LDA #$0F (rate 54, non-looping)
                     0x8D, 0x10, 0x40,    # STA $4010
@@ -81,7 +82,7 @@ class DmaAbortOamOverlapPinTests(unittest.TestCase):
                 code.append(0xEA)                # NOP (fetch held by OAM DMA)
                 end_pc = 0x8000 + len(code)
                 code.append(0xEA)
-                by_pc = self._run_trace(_stub_rom(code), cycles=2200)
+                by_pc = self._run_trace(_stub_rom(code), cycles=3222)
                 oam_cycles = (by_pc[end_pc] - by_pc[nop_pc]) - 2
                 observed.append(oam_cycles)
 

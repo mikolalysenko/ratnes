@@ -15,6 +15,12 @@ ROMS = os.environ.get("RATNES_ROMS", "roms")
 REQUIRE_ROMS = bool(os.environ.get("RATNES_REQUIRE_ROMS"))
 
 
+# 1,022 CPU cycles: LDX #203; DEX; BNE -3; NOP; NOP; NOP. Reset leaves the DMC's
+# timer 1,023 cycles from its first tick (crates/apu/src/dmc.rt), so a program that
+# opens with this has that tick on its second cycle, whatever it does next.
+DMC_PHASE_DELAY = bytes([0xA2, 203, 0xCA, 0xD0, 0xFD, 0xEA, 0xEA, 0xEA])
+
+
 def need(case, *parts):
     """The path of a fetched test file under ROMS. Skips the test if it is
     absent, or fails it where REQUIRE_ROMS is set."""

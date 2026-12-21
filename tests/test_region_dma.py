@@ -13,7 +13,7 @@ import os
 import tempfile
 import unittest
 
-from harness import ines, ratnes
+from harness import DMC_PHASE_DELAY, ines, ratnes
 
 REGIONS = ("ntsc", "pal", "dendy")
 
@@ -201,7 +201,7 @@ class RegionDmaConflictTests(unittest.TestCase):
         # 32 reload DMAs [128] = odd) visit all 4 residues mod 4 against the
         # free-running DMC timer (432 or 400 cycles/byte, both 0 mod 4), so
         # exactly one pass collides DmcRead($C017) with `LDA $4016` on every region.
-        code = bytearray()
+        code = bytearray(DMC_PHASE_DELAY)
         _dmc_setup(code, rate=0x0F, addr=0x00, length=0x02)
         # Wait ~500 cycles so DMC timer reloads at rate $0F (not power-on rate 0).
         _delay_nested(code, 2, 48)
