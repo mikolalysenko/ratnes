@@ -1,0 +1,339 @@
+-- A single verified body may serve many callers. The call's frame
+-- travels with the actual run, so unrelated RAM need not be split
+-- into cases in the routine worklist.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ◌%◌, ◌*◌
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, OPhp, abs_addr, hi8, lo8, mode_tag, op_tag, push_s, stack_addr, store_byte,
+    wrap16_add, zp_addr
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, with_flag
+from Prim.Native.Nat use bit_and, ◌^◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.lift.specs.Cert use AbsStateSubsumes, MemberToAbsSound, MemberSubsumesAbs
+from Rattle.lift.specs.PotV3 use
+    MemberMatchesV3, eval_slot_v3, has_freeze, has_grid, pot_eval_v3_spec, pot_ram_in_range_v3
+from Rattle.lift.specs.Routine use Restored, SameByte, SamePrice, SameSlot
+from Rattle.lift.types use cert-MemberRec as Row
+from native.List use get_or-set-ne, get_or-set_same, length-set
+from Rattle.lift.crate.proofs.AbsProofs use abs_bit_known_sound
+from Rattle.lift.crate.proofs.OpsProofs use test_bit_4
+from Rattle.lift.specs.Cert use
+    AbsStepInstrSound, CostInBound, GoalMayHoldSound, ListPrefix, abs_bit_known
+from Rattle.lift.specs.Machine use EvInstr, EvIrq, EvNmi, EvTick, LStep, StepInstr
+from Rattle.lift.specs.Routine use Lines, Live, Routed
+from Rattle.lift.types use abs-ExecNode as Node, abs_step-StepOut as Out, cert-GoalRec as Goal
+from native.Bits use bit_and-two-pow, test_bit
+from native.List use length
+from std.List use []
+from Rattle.lift.crate.proofs.AbsProofs use byte_in_abs_exact_eq
+from Rattle.lift.crate.proofs.IndexedWrites use Away, single
+from Rattle.lift.crate.proofs.PotLemmas use
+    direct_rmw_effect, direct_store_effect, read_only_mode_preserves_ram
+from Rattle.lift.specs.Interp use apply_rmw_tag, decode_result_ok, no_zpy_rmw
+from Rattle.lift.specs.Machine use MemAgrees, Pads, finish_instr_state, is_ram_addr
+from Rattle.lift.specs.Routine use Grants, Protected, Spared
+from native.Bool use eqb
+from native.List use get_or, set
+from std.Bool use cond, false
+from std.Path use ap
+from Rattle.lift.specs.Machine use prg_read
+from Rattle.lift.crate.proofs.CertProofs use
+    Ram2048Valid, frames_after_start_cons, lstep_preserves_ram_valid
+from Rattle.lift.specs.Cert use tick_cost
+from Rattle.lift.specs.Machine use LEvent, LRun, LState, run_cons, run_nil
+from Rattle.lift.specs.PotV3 use EndOutcomeV3, ExitSplitV3, PassageV3, member_pot_v3_spec
+from Rattle.lift.specs.Routine use Checked, Frame, Here, Instantiation, Line, Target
+from Rattle.lift.specs.Cert use StateInAbs
+from Rattle.lift.types use abs-AbsState as Dense, cert-Certificate as Cert, pot-PotRecV3 as Pot
+from RattleGenerated.Prelude use Bool, List, true, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌
+
+walk : (prg : List ℕ) (c : Cert) (ps : List Pot) (u : LState) (w q : Dense) (ns : List Dense) (h : ℕ)
+    → ((j : ℕ) (n : Dense) → get_elem? ns j ≡ some n → Line prg c.goals w q ns n)
+    → ((t : LState) → StateInAbs q t → Frame w u t → Target c ps t h)
+    → {s z : LState} {es : List LEvent} → LRun prg s es z
+    → Ram2048Valid s.ram → Here ns s → Frame w u s →
+        EndOutcomeV3 prg c h true es 0 z ⊎ ExitSplitV3 prg c ps h true es 0 z
+walk prg c ps u w q ns h rows exit run_nil ok (j, n, row, hit) frame =
+    let facts = rows j n row _ hit in
+    inl (λ win. absurd (facts.2 win), λ _. facts.0, λ _ _. facts.1)
+walk prg c ps u w q ns h rows exit
+    (run_cons {st0 = s} {st1 = t} {ev = e} {evs = es} step tail) ok (i, n, row, hit) frame =
+    let next = (rows i n row s hit).3 e t step in
+    let kept : Frame w u t = λ a small away. next.0 a small away ∙ frame a small away in
+    let valid = lstep_preserves_ram_valid prg s t e step ok in
+    let count = frames_after_start_cons true e es in
+    elim next.1 [
+      inl returned ↦
+        let (j, m, v, read, slot, matching, paid) = exit t returned kept in
+        inr (t, es, tick_cost true e, true, omega, count, valid, tail,
+            j, m, v, read, slot, matching, omega only paid)
+    | inr more ↦ elim (walk prg c ps u w q ns h rows exit tail valid more kept) [
+        inl (nowin, safe, silent) ↦
+          inl (λ win. omega only (nowin win, count), λ low. safe (omega only (low, count)),
+               λ req low. silent req (omega only (low, count)))
+      | inr (s1, rest, k, b, short, bill, ram, path, j, m, v, read, slot, matching, paid) ↦
+          inr (s1, rest, tick_cost true e + k, b, omega only short, omega only (count, bill), ram, path,
+              j, m, v, read, slot, matching, omega only paid)
+      ]
+    ]
+
+pub apply : (prg : List ℕ) (c : Cert) (ps : List Pot) (i : ℕ) (p w q : Dense) →
+    Checked prg c.goals p w q → Instantiation c ps i p w q → PassageV3 prg c ps i
+apply prg c ps i p w q (ns, seed, rows) caller m v read slot s z es b path ok hit =
+    let (on, begin, finish) = caller m v read slot b s ok hit in
+    let h = member_pot_v3_spec m v s.ram in
+    subst (λ a. EndOutcomeV3 prg c h a es 0 z ⊎ ExitSplitV3 prg c ps h a es 0 z) (sym on)
+        (walk prg c ps s w q ns h rows finish path ok (0, p, seed, begin) (λ _ _ _. refl))
+
+away : (w : Dense) (e a : ℕ) → Grants w e → get_or w.ram_mask a 0 ≡ 0 → Away e a
+away w e a allows clear small eq =
+    allows small (ap (λ j. get_or w.ram_mask j 0) eq ∙ clear)
+
+-- Both JSR writes are in W, even though RTS restores the stack pointer.
+-- A pushed value below the caller's stack is never implicitly framed.
+pushed : (s : LState) (pads : Pads) (m : Mem) (ins : Instr) (d0 d1 a : ℕ) →
+    ((mode_tag ins.mode ins.op ≡ 28) ⊎ (mode_tag ins.mode ins.op ≡ 31)) →
+    Away (stack_addr s.regs.s) a → (mode_tag ins.mode ins.op ≡ 28 → Away (stack_addr (push_s s.regs.s)) a) →
+    get_or (finish_instr_state s pads m ins d0 d1).ram a 0 ≡ get_or s.ram a 0
+pushed s pads m ins d0 d1 a mode first second =
+    let e = stack_addr s.regs.s in
+    let f = stack_addr (push_s s.regs.s) in
+    let ret = wrap16_add s.regs.pc 2 in
+    let mid = cond (is_ram_addr e) (set s.ram (e % 2048) (hi8 ret % 256)) s.ram in
+    let v : ℕ = elim ins.op [
+        OPhp ↦ with_flag (with_flag s.regs.p FLAG_U true) FLAG_B true
+      | _ ↦ s.regs.a ] in
+    elim ins.mode as (λ md.
+        ((mode_tag md ins.op ≡ 28) ⊎ (mode_tag md ins.op ≡ 31)) →
+        (mode_tag md ins.op ≡ 28 → Away f a) →
+        get_or (finish_instr_state s pads m (record { mode = md; op = ins.op; }) d0 d1).ram a 0
+        ≡ get_or s.ram a 0) [
+      MJsr ↦ λ _ both. single mid f a (lo8 ret) (both refl) ∙ single s.ram e a (hi8 ret) first
+    | MPush ↦ λ _ _. single s.ram e a v first
+    | MAbx ↦ λ bad _. absurd (grind_qf only bad)
+    | MAbs ↦ λ bad _. absurd (grind_qf only bad)
+    | MAby ↦ λ bad _. absurd (grind_qf only bad)
+    | MAcc ↦ λ bad _. absurd (grind_qf only bad)
+    | MBrk ↦ λ bad _. absurd (grind_qf only bad)
+    | MImp ↦ λ bad _. absurd (grind_qf only bad)
+    | MImm ↦ λ bad _. absurd (grind_qf only bad)
+    | MIzx ↦ λ bad _. absurd (grind_qf only bad)
+    | MIzy ↦ λ bad _. absurd (grind_qf only bad)
+    | MJmpAbs ↦ λ bad _. absurd (grind_qf only bad)
+    | MJmpInd ↦ λ bad _. absurd (grind_qf only bad)
+    | MPull ↦ λ bad _. absurd (grind_qf only bad)
+    | MRel ↦ λ bad _. absurd (grind_qf only bad)
+    | MRti ↦ λ bad _. absurd (grind_qf only bad)
+    | MRts ↦ λ bad _. absurd (grind_qf only bad)
+    | MZp ↦ λ bad _. absurd (grind_qf only bad)
+    | MZpx ↦ λ bad _. absurd (grind_qf only bad)
+    | MZpy ↦ λ bad _. absurd (grind_qf only bad)
+    ] mode second
+
+pub stack_ok : (prg : List ℕ) (n w : Dense) (k : ℕ) →
+    (k ≡ 28) ⊎ (k ≡ 31) → n.regs.s.mask ≡ 255 → 2 ≤ n.regs.s.val →
+    Grants w (256 + n.regs.s.val) → (k ≡ 28 → Grants w (255 + n.regs.s.val)) →
+    Protected prg n w k 2048
+stack_ok prg n w k kind fixed low one two a small clear s pads m ins d0 d1 hit _ tag _ =
+    let val = byte_in_abs_exact_eq n.regs.s s.regs.s fixed hit.0.3 in
+    let e : stack_addr s.regs.s ≡ 256 + n.regs.s.val = omega only (val, hit.0.3.0) in
+    let f : stack_addr (push_s s.regs.s) ≡ 255 + n.regs.s.val = omega only (val, hit.0.3.0, low) in
+    pushed s pads m ins d0 d1 a (grind_qf only (tag, kind))
+        (subst (λ x. Away x a) (sym e) (away w _ a one clear))
+        (λ jsr. subst (λ x. Away x a) (sym f) (away w _ a (two (sym tag ∙ jsr)) clear))
+
+pub direct_ok : (prg : List ℕ) (n w : Dense) (k e : ℕ) →
+    (k ≡ 3) ⊎ (k ≡ 4) ⊎ (k ≡ 11) ⊎ (k ≡ 12) →
+    n.regs.pc_known ≡ true → 32768 ≤ n.regs.pc → n.regs.pc ≤ 65533 →
+    (let lo = prg_read prg (n.regs.pc + 1) in
+     let hi = prg_read prg (n.regs.pc + 2) in
+     (((k ≡ 3) ⊎ (k ≡ 4)) × (e ≡ lo)) ⊎ (((k ≡ 11) ⊎ (k ≡ 12)) × (e ≡ lo + 256 * hi))) →
+    Grants w e → Protected prg n w k 2048
+direct_ok prg n w k e kind fixed low high which allows a small clear s pads m ins d0 d1 hit mem tag _ =
+    let pc = hit.0.5 fixed in
+    let l = m (wrap16_add s.regs.pc 1) in
+    let h = m (wrap16_add s.regs.pc 2) in
+    let first = mem (n.regs.pc + 1) (omega only high) in
+    let second = mem (n.regs.pc + 2) (omega only high) in
+    let la : wrap16_add s.regs.pc 1 ≡ n.regs.pc + 1 = omega only (pc, high) in
+    let ha : wrap16_add s.regs.pc 2 ≡ n.regs.pc + 2 = omega only (pc, high) in
+    let lo = first.2 (grind_qf only (low, high)) in
+    let hi = second.2 (grind_qf only (low, high)) in
+    let shape : ((mode_tag ins.mode ins.op ≡ 3) ⊎ (mode_tag ins.mode ins.op ≡ 11))
+              ⊎ ((mode_tag ins.mode ins.op ≡ 4) ⊎ (mode_tag ins.mode ins.op ≡ 12)) =
+        grind_qf only (tag, kind) in
+    let safe = away w e a allows clear in
+    elim shape [
+      inl store ↦
+        let x = cond (eqb (mode_tag ins.mode ins.op) 3) (zp_addr l) (abs_addr l h) in
+        let addr : e ≡ x = grind_qf only (store, tag, which, lo, hi, la, ha, first.0, second.0) in
+        ap (λ r. get_or r a 0) (direct_store_effect s pads m ins d0 d1 store).0
+          ∙ single s.ram x a (store_byte s.regs ins.op) (subst (λ b. Away b a) addr safe)
+    | inr rmw ↦
+        let x = cond (eqb (mode_tag ins.mode ins.op) 4) (zp_addr l) (abs_addr l h) in
+        let addr : e ≡ x = grind_qf only (rmw, tag, which, lo, hi, la, ha, first.0, second.0) in
+        (direct_rmw_effect s pads m ins d0 d1 a rmw hit.1.2).0
+          ∙ single s.ram x a (apply_rmw_tag s.regs (op_tag ins.op) (m x)).1 (subst (λ b. Away b a) addr safe)
+    ]
+
+pub retain : (q : Dense) (xs ys : List Dense) → ListPrefix xs ys →
+    (t : LState) → (StateInAbs q t ⊎ Here xs t) → StateInAbs q t ⊎ Here ys t
+retain q xs ys pref t (inl out) = inl out
+retain q xs ys pref t (inr (j, n, at, hit)) = inr (j, n, pref j n at, hit)
+
+pub next_out : (q : Dense) (xs ys : List Dense) (outs : List Out) (k : ℕ) (o : Out) →
+    Routed q xs outs k → ListPrefix xs ys → get_elem? outs k ≡ some o →
+    Live q ys o.node.st → Routed q ys outs (k + 1)
+next_out q xs ys outs k o before pref at live i a small read t hit =
+    let cases : (i < k) ⊎ (i ≡ k) = omega only small in
+    elim cases [
+      inl lt ↦
+        let prev = before i a lt read t hit in
+        (prev.0, retain q xs ys pref t prev.1)
+    | inr same ↦
+        let eq : o ≡ a = grind_qf only (same, at, read) in
+        subst (λ (b : Out). Live q ys b.node.st) eq live t hit
+    ]
+
+pub next_line : (prg : List ℕ) (gs : List Goal) (w q : Dense) (xs ys : List Dense)
+    (k : ℕ) (n : Dense) →
+    Lines prg gs w q xs k → ListPrefix xs ys → get_elem? xs k ≡ some n →
+    Line prg gs w q ys n → Lines prg gs w q ys (k + 1)
+next_line prg gs w q xs ys k n before pref at one i a small read s hit =
+    let cases : (i < k) ⊎ (i ≡ k) = omega only small in
+    let old : (i < k) ⊎ (i ≡ k) → i < length xs =
+        λ le. omega only (le, at_bound xs k at) in
+    let back : (b : Dense) × (get_elem? xs i ≡ some b) =
+        has_some xs i (old cases) in
+    let eq : back.0 ≡ a = grind_qf only (pref i back.0 back.1, read) in
+    let read0 : get_elem? xs i ≡ some a = back.1 ∙ ap some eq in
+    elim cases [
+      inl lt ↦
+        let facts = before i a lt read0 s hit in
+        (facts.0, facts.1, facts.2, λ e t step.
+            let both = facts.3 e t step in
+            (both.0, retain q xs ys pref t both.1))
+    | inr same ↦
+        let equal : n ≡ a = grind_qf only (same, at, read0) in
+        subst (Line prg gs w q ys) equal one s hit
+    ]
+
+-- Eliminate all other L events at a verified instruction boundary.
+quiet : (prg : List ℕ) (s : LState) (e : LEvent) (t : LState) →
+    0 < s.until_tick → s.nmi_pending ≡ false → flag_i s.regs.p ≡ true →
+    LStep prg s e t → (pads : Pads) × StepInstr prg s pads t
+quiet prg s EvTick t gap _ _ step = absurd (omega only (gap, step.0))
+quiet prg s EvNmi t _ idle _ step = absurd (grind_qf only (idle, step.0))
+quiet prg s EvIrq t _ _ mask step = absurd (grind_qf only (mask, step.0))
+quiet prg s (EvInstr pads) t _ _ _ step = (pads, step)
+
+pub line : (prg : List ℕ) (gs : List Goal) (w q : Dense) (ns : List Dense)
+    (n : Dense) (node : Node) (outs : List Out) →
+    0 < n.min_until_tick → n.nmi_pending ≡ 0 → abs_bit_known n.regs.p 2 ≡ 1 →
+    n.dmc_active ≡ 0 → GoalMayHoldSound gs n false →
+    ((s t : LState) (pads : Pads) → StateInAbs n s → StepInstr prg s pads t → Frame w s t) →
+    node.st ≡ n → CostInBound node.cost true 0 →
+    AbsStepInstrSound prg node [] true [] outs → Routed q ns outs (length outs) →
+    Line prg gs w q ns n
+line prg gs w q ns n node outs gap idle mask silent goal kept same price checked routed s hit =
+    let cur = subst (λ a. StateInAbs a s) (sym same) hit in
+    let obs = checked.2 refl (inl refl) true s 0 (cur, price) in
+    let advance : (pads : Pads) (t : LState) → StepInstr prg s pads t →
+            (t.dmc_active ≡ false) × (StateInAbs q t ⊎ Here ns t) =
+        λ pads t step.
+            let (j, so, at, next) = obs.1 pads t step in
+            routed j so (at_bound outs j at) at t next.0 in
+    let known = abs_bit_known_sound n.regs.p 2 s.regs.p omega hit.0.4 in
+    let htb : test_bit s.regs.p 2 ≡ true = grind_qf only (known, mask) in
+    let bit : bit_and s.regs.p (2 ^ 2) ≡ cond (test_bit s.regs.p 2) (2 ^ 2) 0 =
+        bit_and-two-pow 2 s.regs.p in
+    let h4 : test_bit s.regs.p 2 ≡ flag_i s.regs.p =
+        grind_qf only bit ∙ test_bit_4 s.regs.p in
+    (obs.0, (grind_qf only (silent, hit.9), λ pads t step. (advance pads t step).0),
+     λ win. grind_qf only (goal s hit win),
+     λ e t step.
+       let (pads, instr) = quiet prg s e t (omega only (gap, hit.10))
+            (grind_qf only (idle, hit.4)) (sym h4 ∙ htb) step in
+       (kept s t pads hit instr, (advance pads t instr).1))
+
+pub copy : (a w q r : Dense) (i : ℕ) → Restored a w q r →
+    i < 2048 → get_or w.ram_mask i 0 ≡ 0 →
+    Restored a w q (record r {
+        ram_val = set r.ram_val i (get_or a.ram_val i 0);
+        ram_mask = set r.ram_mask i (get_or a.ram_mask i 0);
+    })
+copy a w q r i prev small clear s t pre post still =
+    let old = prev s t pre post still in
+    let v = get_or a.ram_val i 0 in
+    let m = get_or a.ram_mask i 0 in
+    (old.0,
+     (length-set r.ram_val i v ∙ old.1.0, length-set r.ram_mask i m ∙ old.1.1, old.1.2,
+        λ j lt. elim (same_or_not i j) [
+          inl eq ↦
+            let val = get_or-set_same r.ram_val i v 0 (omega only (small, old.1.0)) in
+            let mask = get_or-set_same r.ram_mask i m 0 (omega only (small, old.1.1)) in
+            let same = still i small clear in
+            let b = pre.1.3 i small in
+            ((old.1.3 j lt).0, grind_qf only (eq, val, mask, same, b.1))
+        | inr diff ↦
+            let val = get_or-set-ne r.ram_val i j v 0 diff in
+            let mask = get_or-set-ne r.ram_mask i j m 0 diff in
+            let b = old.1.3 j lt in
+            (b.0, grind_qf only (val, mask, b.1))
+        ]),
+     old.2, old.3, old.4, old.5, old.6, old.7, old.8, old.9, old.10)
+
+monotone : (a b : ℕ) (v : Pot) (x y g f : ℕ) → a ≤ b →
+    pot_eval_v3_spec a v x y g f ≤ pot_eval_v3_spec b v x y g f
+monotone a b v x y g f le = grind_qf only le
+
+pub preserved : (w : Dense) (v : Pot) → SameSlot w v.slot0 → SameSlot w v.slot1 →
+    (has_grid v ≡ true → SameByte w v.g_addr) →
+    (has_freeze v ≡ true → SameByte w v.f_addr) → SamePrice w v
+preserved w v low high grid freeze s t keep h =
+    let x = low s t keep in
+    let y = high s t keep in
+    let g : cond (has_grid v) (get_or t.ram v.g_addr 0) 0 ≡ cond (has_grid v) (get_or s.ram v.g_addr 0) 0 =
+        elim (has_grid v) as (λ b. has_grid v ≡ b →
+            cond b (get_or t.ram v.g_addr 0) 0 ≡ cond b (get_or s.ram v.g_addr 0) 0) [
+          true ↦ λ on. grid on s t keep | false ↦ λ _. refl ] refl in
+    let f : cond (has_freeze v) (get_or t.ram v.f_addr 0) 0 ≡ cond (has_freeze v) (get_or s.ram v.f_addr 0) 0 =
+        elim (has_freeze v) as (λ b. has_freeze v ≡ b →
+            cond b (get_or t.ram v.f_addr 0) 0 ≡ cond b (get_or s.ram v.f_addr 0) 0) [
+          true ↦ λ on. freeze on s t keep | false ↦ λ _. refl ] refl in
+    ((λ k. rw x (h.0 k), λ k. rw y (h.1 k),
+        λ on. rw (grid on s t keep) (h.2 on), λ on. rw (freeze on s t keep) (h.3 on)),
+     λ m n le. rw (x, y, g, f) (monotone m.h n.h v
+         (eval_slot_v3 v.slot0 s.ram) (eval_slot_v3 v.slot1 s.ram)
+         (cond (has_grid v) (get_or s.ram v.g_addr 0) 0)
+         (cond (has_freeze v) (get_or s.ram v.f_addr 0) 0) le))
+
+pub caller : (c : Cert) (ps : List Pot) (i j : ℕ) (m d : Row) (v : Pot) (a p w q r : Dense) →
+    get_elem? c.members i ≡ some m → get_elem? c.members j ≡ some d →
+    get_elem? ps i ≡ some v → get_elem? ps j ≡ some v →
+    m.started ≡ 1 → d.started ≡ 1 → m.h ≤ d.h →
+    MemberToAbsSound c i a → AbsStateSubsumes p a → Restored a w q r →
+    MemberSubsumesAbs c j r → SamePrice w v → Instantiation c ps i p w q
+caller c ps i j m d v a p w q r src dst before after on next le covers begins restored ends price
+    m1 v1 src1 slot1 b s ok (m2, v2, src2, slot2, start, match0, range) =
+    let eq : m2 ≡ m = grind_qf only (src, src2) in
+    let eqv : v2 ≡ v = grind_qf only (before, slot2) in
+    let init = covers.1 s m2 src2 ok match0 in
+    let m1eq : m1 ≡ m = grind_qf only (src, src1) in
+    let v1eq : v1 ≡ v = grind_qf only (before, slot1) in
+    let bill : member_pot_v3_spec m1 v1 s.ram ≡ member_pot_v3_spec m v s.ram =
+        rw (m1eq, v1eq) refl in
+    (grind_qf only (start, eq, on), begins s init,
+     λ t post frame.
+       let cost = price s t frame (subst (λ u. pot_ram_in_range_v3 u s.ram) eqv range) in
+       let matching = ends d dst t (restored s t init post frame) in
+       (j, d, v, dst, after, (d, v, dst, after, grind_qf only next, matching, cost.0),
+           omega only (bill, cost.1 m d le)))

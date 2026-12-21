@@ -30,6 +30,7 @@ import unittest
 
 from tests.test_liftcheck import (
     KIND_UNTIL_NMI,
+    KIND_UNTIL_PC,
     LIFTCHECK,
     TB_ANY,
     TB_FALSE,
@@ -60,7 +61,7 @@ GF_FREEZE = 0x02
 GF_UP = 0x04
 
 
-def run_v3(rom_bytes, cert_bytes, subcmd="check-v3"):
+def run_v3(rom_bytes, cert_bytes, subcmd="check-v3", args=()):
     with tempfile.TemporaryDirectory() as td:
         rom_path = os.path.join(td, "rom.nes")
         cert_path = os.path.join(td, "cert.rlft")
@@ -69,7 +70,7 @@ def run_v3(rom_bytes, cert_bytes, subcmd="check-v3"):
         with open(cert_path, "wb") as f:
             f.write(cert_bytes)
         cmd = [LIFTCHECK, subcmd, rom_path, cert_path] if subcmd else [LIFTCHECK, rom_path, cert_path]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        return subprocess.run([*cmd, *args], capture_output=True, text=True, timeout=60)
 
 
 def slot_none():
@@ -506,6 +507,39 @@ def grid_round_py(g, theta, period, is_up, c):
     return c + (dist + period - (c % period)) % period
 
 
+def routine_case(body="a9 07 85 10 60", writes=(0x10, 0x1FB, 0x1FC),
+                 pre=None, post=None, caller=None, dest=None, affine=False,
+                 price=None, other_price=None, extra=None, cap=4096):
+    """One NMI calls a subroutine. Its own return frame is private to the caller."""
+    reset, pc = std_reset()
+    nmi = bytes.fromhex("20 50 80 40") + b"\xea" * 12 + bytes.fromhex(body)
+    rom = make_rom(reset, nmi)
+    h, total = (0, 500) if affine else (1, 2)
+    zero = (3, 0, 0xFF)
+    src = nmi_member(h, pc, [zero], [6, 3, 4, 5, 2])
+    src.update(kind=KIND_UNTIL_PC, stop_pc=0x8043)
+    tgt = nmi_member(h, pc, [zero], [1, 6])
+    tgt.update(pc=0x8043, min_until_tick=1, p=(4, 4))
+    common = dict(s=(0xFC, 0xFF), p=(4, 4), dmc_active=TB_FALSE, nmi_pending=TB_FALSE,
+                  nmi_enabled=TB_TRUE, nmi_inhibit=TB_FALSE, strobe=TB_FALSE)
+    p = dict(all_states_member(), **common, pc=0x8040, min_until_tick=20000, ram=[zero])
+    q = dict(all_states_member(), **common, pc=0x8043, min_until_tick=1)
+    w = dict(all_states_member(), ram=[(i, 0, 255) for i in sorted(writes)])
+    for row, change in ((src, caller), (tgt, dest), (p, pre), (q, post)):
+        row.update(change or {})
+    members = [power_on_member(total, [0, 1, 3], [1]), src, tgt, p, q, w, all_states_member()]
+    if price is None:
+        price = pot_v3(div0=1, slot0=slot_bin(POT_UP, 1, 0, 1, 0, 65535),
+                       lim0=499) if affine else pot_v3()
+    pots = [pot_v3(), price, other_price or price] + [pot_v3()] * 4
+    if extra:
+        members += [dict(src, **extra)]
+        pots += [price]
+    cert = pack_cert_v3(total, [(3, 1, 255)], members, pots, all_states_idx=6,
+                        max_nodes=cap, require_dmc_silent=True)
+    return rom, cert
+
+
 class LiftV3Tests(unittest.TestCase):
     def assertAccepted(self, res, bound):
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -544,6 +578,74 @@ class LiftV3Tests(unittest.TestCase):
         )
         res_v1 = run_v3(rom1_img, v1_bytes)
         self.assertAccepted(res_v1, 1)
+
+    def test_routine_frame(self):
+        for affine, total in ((False, 2), (True, 500)):
+            with self.subTest(affine=affine):
+                pair = routine_case(affine=affine)
+                self.assertAccepted(run_v3(*pair, args=("--contracts", "1")), total)
+                self.assertAccepted(run_v3(*pair), total)
+
+    def test_routine_cache_and_write_set(self):
+        opt = ("--contracts", "1")
+        # A second caller uses the same proof, but keeps different RAM.
+        _, pc = std_reset()
+        other = nmi_member(1, pc, [(3, 0, 255), (90, 42, 255)], [1])["ram"]
+        self.assertAccepted(run_v3(*routine_case(extra=dict(ram=other)), args=opt), 2)
+        for name, change in (
+            ("mirror", dict(body="a9 07 8d 10 18 60")),
+            ("rmw", dict(body="e6 10 60")),
+            ("indexed", dict(body="a2 01 9d 0f 10 60")),
+            ("nested", dict(body="20 54 80 60 48 68 60", writes=range(0x1F8, 0x1FD))),
+            ("both branches", dict(body="90 02 85 10 60")),
+            ("dma time", dict(body="8d 14 40 60", post=dict(min_until_tick=19470))),
+        ):
+            with self.subTest(name=name):
+                self.assertAccepted(run_v3(*routine_case(**change), args=opt), 2)
+        # The previous checker can step this call without the hint. With
+        # summaries enabled its incomplete W must be rejected.
+        missing = routine_case(writes=[0x1FB, 0x1FC])
+        self.assertAccepted(run_v3(*missing), 2)
+        self.assertRejected(run_v3(*missing, args=opt))
+
+    def test_routine_rejects_incomplete_proofs(self):
+        bad = {
+            "caller omitted by P": dict(pre=dict(x=(99, 255))),
+            "reuse mismatched SP": dict(extra=dict(s=(0xFD, 255))),
+            "reuse underfunded": dict(extra=dict(h=2)),
+            "wrong return PC": dict(post=dict(pc=0x8044)),
+            "wrong return SP": dict(post=dict(s=(0xFB, 255))),
+            "early exit": dict(body="4c 43 80"),
+            "unbalanced push": dict(body="48 60", writes=range(0x1FA, 0x1FD)),
+            "missing push": dict(body="48 68 60"),
+            "missing JSR low": dict(writes=[0x10, 0x1FC]),
+            "missing JSR high": dict(writes=[0x10, 0x1FB]),
+            "mirror": dict(body="8d 11 18 60"),
+            "indexed": dict(body="a2 02 9d 0f 10 60"),
+            "rmw": dict(body="e6 11 60"),
+            "conditional store": dict(body="90 02 85 11 60"),
+            "incorrect post": dict(post=dict(ram=[(0x10, 6, 255)])),
+            "deadline": dict(post=dict(min_until_tick=20000)),
+            "short timer": dict(pre=dict(min_until_tick=6)),
+            "pending NMI": dict(pre=dict(nmi_pending=TB_ANY)),
+            "IRQ": dict(pre=dict(p=(0, 0))),
+            "DMC": dict(body="a9 10 8d 15 40 60"),
+            "PPU control": dict(body="a9 00 8d 00 20 60"),
+            "controller strobe": dict(body="a9 01 8d 16 40 60"),
+            "DMA": dict(body="8d 14 40 60", post=dict(min_until_tick=19984)),
+            "goal transient": dict(body="a9 01 85 03 a9 00 85 03 60",
+                                   writes=[3, 0x1FB, 0x1FC], post=dict(ram=[(3, 0, 255)])),
+            "goal unknown": dict(pre=dict(ram=[])),
+            "overlap low byte": dict(affine=True, writes=[0, 0x10, 0x1FB, 0x1FC]),
+            "overlap high byte": dict(affine=True, writes=[1, 0x10, 0x1FB, 0x1FC]),
+            "different price": dict(affine=True, other_price=pot_v3()),
+            "wrong target": dict(caller=dict(default_targets=[6, 3, 4, 5, 6])),
+            "missing Q": dict(caller=dict(default_targets=[6, 3, 2, 5, 2])),
+            "entry not started": dict(caller=dict(started=TB_ANY)),
+        }
+        for name, change in bad.items():
+            with self.subTest(name=name):
+                self.assertRejected(run_v3(*routine_case(**change), args=("--contracts", "1")))
 
     def test_indexed_writes_preserve_disjoint_words(self):
         # The recurring row knows nothing about $00:$01. Its whole
