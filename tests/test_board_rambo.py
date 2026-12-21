@@ -34,7 +34,7 @@ class HardwareRoms(unittest.TestCase):
                 where = ",".join("%04X" % a for a in range(0x0300, 0x0700))
                 done = ratnes("run", path, "--frames", 450, "--peek", where, timeout=120)
                 self.assertEqual(done.returncode, 0, done.stderr)
-                memory = bytes(int(v, 16) for v in re.findall(r"^0[3-6][0-9A-F]{2}[:=] ?([0-9A-F]{2})$",
+                memory = bytes(int(v, 16) for v in re.findall(r"^peek 0[3-6][0-9A-F]{2}=([0-9A-F]{2})$",
                                                               done.stdout.decode("ascii"), re.M))
                 self.assertEqual(len(memory), 0x400, done.stdout[-200:])
                 report = memory[4:].split(b"\0")[0].decode("ascii", "replace")
