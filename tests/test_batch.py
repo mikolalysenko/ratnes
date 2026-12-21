@@ -1223,3 +1223,87 @@ class WaitingTests(unittest.TestCase):
             report = lift.run_liftcheck(bytes(rom), waiting_game(), (*self.args, key, self.args[1]))
             self.assertNotEqual(report.returncode, 0)
             self.assertFalse(report.stdout)
+
+
+def continuation(*, height=3, count=1, wait=True, silent=True, missing=False, goals=((1, 1, 255),),
+                 ticks=20000, pose=lift.TB_TRUE, shift=False):
+    from test_lift_v3 import pack_cert_v3, pot_v3
+
+    # Index zero is the universal terminal; the paid suffix does not
+    # claim a separate power-on price.  The first checkpoint is slot 1.
+    rows = [lift.all_states_member()]
+    if not missing:
+        root = lift.nmi_entry_member(height, count, [1, 2], started=pose, idle_pc=0x8014)
+        root["min_until_tick"] = ticks
+        if shift:
+            root["shift0"] = (0, 1)
+        rows += [root, lift.nmi_entry_member(2, 2, [2, 3], idle_pc=0x8014),
+                 lift.nmi_entry_member(1, 3, [0], idle_pc=0x8014)]
+    return pack_cert_v3(0, goals, rows, [pot_v3()] * len(rows), all_states_idx=0,
+                        wait_for_start=wait, require_dmc_silent=silent, max_nodes=16384)
+
+
+class SegmentTests(unittest.TestCase):
+    def check(self, tail, r="3", d="2", *, packed=False, rom=None, raw=None, opts=None, extra=(), ok=False, status=1):
+        from pathlib import Path
+        import tempfile
+
+        if raw is None:
+            raw = opening_game(3)
+        if rom is None:
+            rom = gated_game(n=5)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "suffix.rlft"
+            path.write_bytes(tail)
+            if opts is None:
+                opts = (*CheckpointTests.args, "--via-delay", d, "--segment", str(path), "--remaining", r)
+            args = (*opts, *extra)
+            if packed:
+                report = invoke(rom, *pack(raw), *args)
+            else:
+                report = lift.run_liftcheck(rom, raw, args)
+            if ok:
+                self.assertEqual(report.returncode, 0, report.stderr)
+                self.assertFalse(report.stderr)
+            else:
+                self.assertEqual(report.returncode, status, report.stdout + report.stderr)
+                self.assertFalse(report.stdout)
+                self.assertIn("rejected:", report.stderr)
+            return report.stdout.strip()
+
+    def test_checked_sum_and_clipping(self):
+        import hashlib
+
+        sha = hashlib.sha256(gated_game(n=5)[16:16+16384]).hexdigest()
+        for packed in (False, True):
+            for r in (2, 3):
+                line = self.check(continuation(), str(r), packed=packed, ok=True)
+                self.assertEqual(line, (
+                    f"segment lower={2+r} before=5 clock=from-start flags=0x0003 goals=0001&FF=01 "
+                    f"checkpoint=0000&FF=01,0001&FF=00 entry_l_min=2 remaining={r} "
+                    f"prg_len=16384 prg_sha256={sha} initial_shifts=any"))
+
+    def test_reject_incomplete_coverage(self):
+        for changes in (dict(count=2), dict(height=2), dict(missing=True),
+                        dict(wait=False), dict(silent=False), dict(pose=lift.TB_ANY),
+                        dict(ticks=20001), dict(shift=True), dict(goals=[(1, 2, 255)])):
+            with self.subTest(changes=changes):
+                self.check(continuation(**changes))
+        self.check(continuation(), rom=gated_game(n=2), packed=True)
+        self.check(continuation(), raw=opening_game(4))
+        self.check(continuation(), raw=opening_game(3, force=False))
+        self.check(continuation()[:-1])
+        self.check(opening_game())
+
+    def test_reject_bad_modes_and_prices(self):
+        tail = continuation()
+        for r, d in (("0", "2"), ("3", "0"), ("4", "2"), ("4294967295", "2"), ("1", "4294967295")):
+            self.check(tail, r, d)
+        for extra in (("--expect-bound", "5"), ("--remaining", "1"), ("--segment", "second"),
+                      ("--jobs", "2"), ("--expect-dmc-silent", "0")):
+            self.check(tail, extra=extra, status=2 if extra[0] in ('--remaining', '--segment') else 1)
+        base = CheckpointTests.args
+        for opts in (("--remaining", "3"), ("--segment", "absent"), (*base, "--remaining", "3"),
+                     (*base, "--segment", "absent", "--remaining", "3"),
+                     ("--via-idle", base[1], "--via-delay", "2", "--segment", "absent", "--remaining", "3")):
+            self.check(tail, opts=opts)

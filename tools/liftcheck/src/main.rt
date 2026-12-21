@@ -2,7 +2,7 @@
 //! iNES / NES 2.0 cartridge image using the proved checker in `crates/lift`.
 //!
 //! Usage:
-//!   liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-shifts any] [--expect-bound N]
+//!   liftcheck <rom.nes> <cert.rlft> [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--expect-shifts any] [--expect-bound N]
 //!       [--expect-clock from-start|from-power-on] [--expect-flags N]
 //!       [--expect-dmc-silent 0|1|true|false] [--expect-goals ADDR&MASK=VAL,...]
 //!       [--expect-prg-len N] [--expect-prg-sha256 64HEX]
@@ -423,6 +423,8 @@ struct ExpectOpts {
     sampled: bool,
     before: Option<u32>,
     delay: Option<u32>,
+    segment: Option<String>,
+    remaining: Option<u32>,
     observe: Option<Vec<GoalRec>>,
     through: Option<u32>,
     price: Option<u32>,
@@ -524,6 +526,12 @@ fn read_condition(opts: &mut ExpectOpts, key: &str, val: &str) -> Result<(), Str
         }
         opts.via = Some(tags);
         opts.sampled = key == "--via-idle";
+    } else if key == "--segment" {
+        check_not_dup(opts.segment.is_some(), key)?;
+        opts.segment = Some(val.to_string());
+    } else if key == "--remaining" {
+        check_not_dup(opts.remaining.is_some(), key)?;
+        opts.remaining = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
     } else if key == "--via-delay" {
         check_not_dup(opts.delay.is_some(), key)?;
         opts.delay = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
@@ -563,6 +571,8 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         sampled: false,
         before: None,
         delay: None,
+        segment: None,
+        remaining: None,
         observe: None,
         through: None,
         price: None,
@@ -607,6 +617,11 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         }
     } else if opts.before.is_some() || opts.delay.is_some() {
         return Err("--expect-before and --via-delay require --via or --via-idle".to_string());
+    }
+    if opts.segment.is_some() || opts.remaining.is_some() {
+        if opts.segment.is_none() || opts.remaining.is_none() || opts.via.is_none() || opts.sampled || opts.delay.is_none() {
+            return Err("use --segment and --remaining with --via and --via-delay".to_string());
+        }
     }
     Ok(opts)
 }
@@ -839,12 +854,49 @@ fn check_via(opts: &ExpectOpts, v: &lift::batch::Via, size: usize, digest: &str)
     Ok(())
 }
 
+// A successful segment pays only delay + remaining. The prefix
+// header is a ceiling on the claim, not the size of the claim.
+fn run_segment(
+    prg: &[u8], cert: &[u8], data: &[u8], raw: bool, digest: &str,
+    opts: &ExpectOpts, gs: &[GoalRec], path: &str, delay: u32, remaining: u32,
+) -> Result<String, String>
+    requires same { raw ≡ true → data.now ≡ cert.now }
+{
+    let tail = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("cannot read segment {}: {}", path, e)),
+    };
+    let v = match lift::batch::segment(prg, cert, data, raw, &tail, gs, delay, remaining, opts.any_shifts, &opts.carry) {
+        Ok(v) => v,
+        Err(CertError::BadMask) => return Err("segment mask, checkpoint or target mismatch".to_string()),
+        Err(CertError::BadCount) => return Err("invalid count or no segment checkpoint".to_string()),
+        Err(CertError::BadInitMember) => return Err("initial or segment entry coverage or price failed".to_string()),
+        Err(e) => return Err(err_reason(e).to_string()),
+    };
+    check_via(opts, &v, prg.len(), digest)?;
+    let total = delay as u64 + remaining as u64;
+    let mut msg = format!(
+        "segment lower={} before={} clock=from-start flags=0x{:04X} goals={} checkpoint={} entry_l_min={} remaining={} prg_len={} prg_sha256={}",
+        total, v.before, v.flags, format_goals(&v.goals), format_goals(gs), delay, remaining, prg.len(), digest
+    );
+    if opts.any_shifts {
+        msg.push_str(" initial_shifts=any");
+    }
+    Ok(msg)
+}
+
 fn run_via(
     prg: &[u8], cert: &[u8], data: &[u8], raw: bool, digest: &str, opts: &ExpectOpts, gs: &[GoalRec],
 ) -> Result<String, String>
     requires same { raw ≡ true → data.now ≡ cert.now }
 {
     let delay = match opts.delay { Some(n) => n, None => 1 };
+    if let Some(ref path) = opts.segment {
+        if let Some(remaining) = opts.remaining {
+            return run_segment(prg, cert, data, raw, digest, opts, gs, path, delay, remaining);
+        }
+        return Err("missing segment price".to_string());
+    }
     let v = match lift::batch::via(prg, cert, data, raw, gs, delay, opts.any_shifts, opts.sampled, &opts.carry) {
         Ok(v) => v,
         Err(CertError::BadMask) => return Err("checkpoint mismatch or missing idle guarantee".to_string()),
@@ -868,7 +920,7 @@ fn run_via(
 fn run_lower(args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err(
-            "usage: liftcheck ROM CERT [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-shifts any] [--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D] [--expect-before T]] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
+            "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--expect-shifts any] [--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--segment V3 --remaining R] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
                 .to_string(),
         );
     }
@@ -942,6 +994,7 @@ fn main() -> ExitCode {
     // Keep lower-only invocations with a ROM named witness, bracket or check-v3.
     let lower = args.len() == 3 || (args.len() > 3
         && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at"
+            || args[3] == "--segment" || args[3] == "--remaining"
             || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay"
             || args[3] == "--observe" || args[3] == "--observe-through" || args[3] == "--observe-price"));
     if !lower && args.len() >= 2 && (args[1] == "witness" || args[1] == "bracket") {
