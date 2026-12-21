@@ -1,14 +1,20 @@
 -- There is one immutable parse. Both lanes use the same member
 -- descriptors, the same virtual RAM table and the same program.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.specs.Machine use prg_read
 from Rattle.lift.specs.Cert use
-    CertStructOk, InitMemberCovers, IsAllStatesMember, MemberOk,
+    CertAccepted, CertStructOk, InitMemberCovers, IsAllStatesMember, MemberOk, MemberSubsumesAbs, MemberToAbsSound,
     cert_bytes_bound_t, cert_bytes_flags, cert_bytes_goals, cert_bytes_prg_len,
     cert_bytes_require_dmc_silent, cert_bytes_wait_for_start,
     goal_holds_spec, with_ram
+from Rattle.lift.specs.PotV3 use CertAcceptedV3
 from Rattle.lift.specs.Safety use DmcSilentBound, GameBoundSafe, safe_instr
-from Rattle.lift.types use batch-Plan as Plan, cert-Certificate as Cert, cert-VerifiedClaim as Claim
-from RattleGenerated.Prelude use Bool, List, eqb, false, length, true, ◌≡◌
+from Rattle.lift.types use abs-AbsState as Dense, batch-Via as Via, batch-Plan as Plan, cert-Certificate as Cert, cert-GoalRec as Goal, cert-MemberRec as Row,
+    cert-VerifiedClaim as Claim, batch-Suffix as Suffix, pot-PotRecV3 as Pot
+from RattleGenerated.Prelude use Bool, List, eqb, false, length, true, ◌≡◌, ◌⊎◌
+
+from native.List use get_elem?
+from std.Option use some
 
 abbrev pub table : Plan → List ℕ → Cert
 table p bs = with_ram p.cert bs p.off p.count p.raw
@@ -57,3 +63,142 @@ Sound prg meta cl =
     × (cl.goals ≡ cert_bytes_goals meta)
     × GameBoundSafe safe_instr prg (goal_holds_spec cl.goals) cl.bound_t cl.wait_for_start
     × (cl.require_dmc_silent ≡ true → DmcSilentBound prg cl.bound_t cl.wait_for_start)
+
+-- Attach the property to the table actually consumed by the checker.
+-- Reading a mask from the input file alone would require an additional
+-- theorem about the correspondence between raw bytes and parsed rows.
+abbrev pub Free : Cert → Type 0
+Free c = (m : Row) → get_elem? c.members c.init_member ≡ some m →
+    (m.shift0.mask ≡ 0) × (m.shift1.mask ≡ 0)
+
+abbrev pub Uniform : List ℕ → Claim → Type 0
+Uniform prg cl =
+    (c : Cert) × CertAccepted prg c cl.bound_t × Free c
+    × (c.goals ≡ cl.goals) × (c.wait_for_start ≡ cl.wait_for_start)
+    × (c.require_dmc_silent ≡ cl.require_dmc_silent)
+
+-- A second goal list is observed only on the selected rows. Its
+-- MemberOk checks cannot by themselves establish CertAccepted.
+abbrev pub watch : Cert → List Goal → Cert
+watch c obs = record c { goals = obs }
+
+abbrev pub Need : ℕ → ℕ → ℕ → Row → Type 0
+Need t b d m = (t ≤ b + m.h) × (m.started ≡ 1 → m.h < d)
+
+abbrev pub Watched : List ℕ → Cert → List Goal → ℕ → ℕ → Type 0
+Watched prg c obs b d =
+    (i : ℕ) (m : Row) → get_elem? c.members i ≡ some m →
+    Need c.bound_t b d m → MemberOk prg (watch c obs) i
+
+abbrev pub shadow : Plan → List Goal → Plan
+shadow p obs = record p { cert = watch p.cert obs }
+
+abbrev pub ObservedThrough : List ℕ → List ℕ → Plan → ℕ → ℕ → ℕ → Type 0
+ObservedThrough prg bs p b d end =
+    (i : ℕ) → i < end → (m : Row) → get_elem? p.cert.members i ≡ some m →
+    Need p.cert.bound_t b d m → MemberOk prg (table p bs) i
+
+-- Checked against the original table and its original goal. A
+-- partial recheck may not be combined with a different full plan.
+abbrev pub Survey : List ℕ → List ℕ → List ℕ → List Goal → ℕ → ℕ → Bool → Type 0
+Survey prg meta bs obs b d any =
+    (p : Plan) × Ready prg meta bs p × CertAccepted prg (table p bs) p.cert.bound_t
+    × (p.cert.wait_for_start ≡ true) × (b < p.cert.bound_t)
+    × (any ≡ true → Free p.cert)
+    × Watched prg (table p bs) obs b d
+
+-- Eligibility for the one-tick waiting rule. Requiring an exact
+-- flag mask suffices for this narrow version of the checker.
+abbrev pub IdleCode : List ℕ → ℕ → Type 0
+IdleCode prg pc =
+    (32768 ≤ pc) × (pc ≤ 65533) × (prg_read prg pc ≡ 76)
+    × (prg_read prg (pc + 1) + 256 * prg_read prg (pc + 2) ≡ pc)
+
+abbrev pub IdleRow : List ℕ → Row → Type 0
+IdleRow prg m = (m.pc_known ≡ true) × (m.nmi_enabled ≡ 1)
+    × (m.nmi_pending ≡ 0) × (0 < m.min_until_tick)
+    × (m.p.mask ≡ 4) × (m.p.val ≡ 4) × IdleCode prg m.pc
+
+-- Relative results have their own data type. There is no conversion
+-- to Sound without a separate proof of the continuations.
+abbrev pub Shows : Dense → Goal → Type 0
+Shows a g =
+    (g.addr < 2048)
+    × (get_elem? a.ram_mask g.addr ≡ some g.mask)
+    × (get_elem? a.ram_val g.addr ≡ some g.val)
+
+abbrev pub Tagged : Dense → List Goal → ℕ → Type 0
+Tagged a gs n =
+    (j : ℕ) → j < n → (g : Goal) → get_elem? gs j ≡ some g → Shows a g
+
+abbrev pub Exit : List ℕ → Cert → ℕ → List Goal → Bool → ℕ → Row → Type 0
+Exit prg c delay gs sampled i m =
+    (((delay ≡ 1) × (c.bound_t < m.h)) ⊎ (m.h + delay ≤ c.bound_t))
+    × ((a : Dense) × MemberToAbsSound c i a × Tagged a gs (length gs))
+    × (sampled ≡ true → IdleRow prg m)
+
+abbrev pub Partial : List ℕ → List ℕ → Plan → ℕ → List Goal → Bool → ℕ → Type 0
+Partial prg bs p delay gs sampled end = (i : ℕ) → i < end → (m : Row) →
+    get_elem? p.cert.members i ≡ some m →
+    ((m.started ≡ 1) × Exit prg (table p bs) delay gs sampled i m) ⊎ MemberOk prg (table p bs) i
+
+abbrev pub Relative : List ℕ → List ℕ → List ℕ → List Goal → ℕ → Bool → Via → Type 0
+Relative prg meta bs gs delay any receipt =
+    (p : Plan) × Ready prg meta bs p
+    × (p.cert.wait_for_start ≡ true)
+    × (any ≡ true → Free p.cert)
+    × Partial prg bs p delay gs receipt.sampled (length p.cert.members)
+    × (receipt.before ≡ p.cert.bound_t)
+    × (receipt.flags ≡ p.flags)
+    × (receipt.silent ≡ p.cert.require_dmc_silent)
+    × (receipt.goals ≡ p.cert.goals)
+
+abbrev pub Paired : List Goal → List Goal → ℕ → Type 0
+Paired a b end = (i : ℕ) → i < end → get_elem? a i ≡ get_elem? b i
+
+-- A paid handoff uses the complete prefix guard, including masks,
+-- clock mode, interrupt state and the lower bound on time to a tick.
+-- The continuation is an independently checked raw v3 table.
+abbrev pub remainder : Suffix → List ℕ → Cert
+remainder f ys = with_ram f.cert ys f.off f.count true
+
+abbrev pub Priced : List ℕ → List ℕ → Suffix → Type 0
+Priced prg ys f =
+    (f.off + f.count * 4 ≤ length ys)
+    × CertAcceptedV3 prg (remainder f ys) f.pots f.cert.bound_t
+
+abbrev pub Constant : Pot → Type 0
+Constant v =
+    (v.comb_mode ≡ 0) × (v.slot0.kind ≡ 0) × (v.slot1.kind ≡ 0) × (v.grid_flags ≡ 0)
+
+abbrev pub Funds : List ℕ → Suffix → Dense → ℕ → Type 0
+Funds ys f a r =
+    (j : ℕ) × (m : Row) × (v : Pot)
+    × (get_elem? f.cert.members j ≡ some m) × (get_elem? f.pots j ≡ some v)
+    × (m.started ≡ 1) × (r ≤ m.h) × Constant v
+    × MemberSubsumesAbs (remainder f ys) j a
+
+abbrev pub Attached : List ℕ → Suffix → Cert → ℕ → ℕ → List Goal → ℕ → Row → Type 0
+Attached ys f c delay r gs i m =
+    (((delay ≡ 1) × (c.bound_t < m.h)) ⊎ (m.h + delay ≤ c.bound_t))
+    × ((a : Dense) × MemberToAbsSound c i a × Tagged a gs (length gs) × Funds ys f a r)
+
+abbrev pub Linked : List ℕ → List ℕ → Plan → List ℕ → Suffix → ℕ → ℕ → List Goal → ℕ → Type 0
+Linked prg bs p ys f delay r gs end = (i : ℕ) → i < end → (m : Row) →
+    get_elem? p.cert.members i ≡ some m →
+    ((m.started ≡ 1) × Attached ys f (table p bs) delay r gs i m) ⊎ MemberOk prg (table p bs) i
+
+abbrev pub Chain : List ℕ → List ℕ → List ℕ → List ℕ → List Goal → ℕ → ℕ → Bool → Via → Type 0
+Chain prg meta bs ys gs delay r any v =
+    (p : Plan) × (f : Suffix)
+    × Ready prg meta bs p × Priced prg ys f
+    × (p.cert.wait_for_start ≡ true)
+    × (any ≡ true → Free p.cert)
+    × Linked prg bs p ys f delay r gs (length p.cert.members)
+    × (delay + r ≤ p.cert.bound_t)
+    × (p.cert.goals ≡ f.cert.goals)
+    × (v.before ≡ p.cert.bound_t)
+    × (v.flags ≡ p.flags)
+    × (v.silent ≡ p.cert.require_dmc_silent)
+    × (v.goals ≡ p.cert.goals)
+    × (v.sampled ≡ false)

@@ -29,6 +29,13 @@ The [conditions on the certificate and launch](#what-still-has-to-hold-on-the-co
 remain explicit. The unrestricted statement for every NROM program has
 concrete counterexamples.
 
+The `FetchOnly` compatibility modules in [specs](../crates/lift/specs/FetchOnly.antt)
+and [proofs](../crates/lift/proofs/FetchOnly.antt) preserve the
+older statement and its conditional lemma. That lemma assumes a projection at CPU fetch boundaries.
+A frame can end during an instruction. The published [`liftcheck bracket`](#what-the-bracket-means)
+uses `R1Console` with frame-end observations and has no dependency on the
+older conditional lemma or its projection hypothesis.
+
 ## What a component supplies
 
 A `Point` contains the console, the output passed to the next cycle and a
@@ -233,10 +240,14 @@ intervening bus operation, the possible sprite status correction
 and both wrapping counters. A CPU cycle consumes three dots, except
 that the initial divider phase may give it only two.
 
-[`R1Rates.first` and `steady`](../crates/lift/proofs/R1Rates.antt)
-apply this to `nes_run_frame_post`. The power-on frame from the
-model's initial position takes 27,395 cycles. Every subsequent
-complete frame takes 29,780 or 29,781, including stolen cycles.
+[`R1Rates.first`, `counts` and `steady`](../crates/lift/proofs/R1Rates.antt)
+apply this to `nes_run_frame_post`. The launch picture can start at
+any of the [three NTSC dot offsets](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment)
+on scanline zero. This choice is independent of the divider phase and
+of which DMA half-cycle comes first. Write `a` for that offset and `b`
+for the missing dot on the first CPU cycle, either zero or one.
+The first frame takes 27,395 cycles for `a ≤ b` and 27,394 otherwise.
+Every subsequent complete frame takes 29,780 or 29,781, including stolen cycles.
 A change to rendering can alter the odd-frame skip. A status read
 can affect NMI. Neither operation buys an additional dot.
 
@@ -250,8 +261,8 @@ including both endpoints when an interval is specified by indices.
   obey `89341 k − 2 ≤ 3 n ≤ 89342 k + 2`. Only the residual dots
   at the two endpoints cost slack, even over long intervals.
 * From power-on to a win at zero-based frame index `k`,
-  `82183 + 89341 k ≤ 3 n ≤ 82186 + 89342 k`. The first interval
-  starts at scanline 0, dot 0.
+  `82183 + 89341 k ≤ 3 n + a ≤ 82186 + 89342 k`. The launch
+  offset enters only once.
 
 Starting at the first **cycle** with Start held is a different
 interval. [`R1Elapsed`](../crates/lift/proofs/R1Elapsed.antt)
@@ -266,10 +277,13 @@ When **both** pads are held constant on each frame, the first charged
 cycle is at the start of a frame. The shorter initial frame can still
 count. [`R1FrameCost`](../crates/lift/proofs/R1FrameCost.antt) uses the
 same endpoint argument across any free title-screen prefix. For either
-clock [`R1Rank.whole`](../crates/lift/proofs/R1Rank.antt) gives
-`89341 d ≤ 3 n + 7158` and `3 n ≤ 89342 d + 3` on a winning frame movie.
+clock [`R1Rank.offset`](../crates/lift/proofs/R1Rank.antt) gives
+`89341 d ≤ 3 n + 7158 + a` and `3 n ≤ 89342 d + 3` on a winning frame movie.
 Here `d` counts completed frames and `n` the corresponding cycles.
-The intervals for `d` and `d + 1` are disjoint when `d < 82180`. So in
+`compare` separates the intervals for `d` and `d + 1` if `d + a < 82180`,
+where `a` is the offset of the longer movie. This recovers `d < 82180`
+for dot zero. `whole` and `strict` cover all offsets together using
+`7160` and `d < 82178`. So in
 this range, fewer charged frames also implies fewer charged cycles
 among whole-frame movies. This says nothing about ties in frame count
 and gives no license to drop inputs that change within a frame.
@@ -680,6 +694,16 @@ Alignment and both unstable instruction constants can be any
 byte. [`R1Loader`](../crates/lift/proofs/R1Loader.antt) uses the
 actual cartridge constructor. The configured CPU equality covers the
 sequencer and latches as well as the processor status flags.
+
+### Initial audio state
+
+The console bound needs only two facts about the initial APU.
+The DMC has zero bytes remaining and an empty sample buffer.
+The initial DMA state supplies the other four facts in `DmcSilent`.
+The proof applies to different states of the other audio units,
+including changes caused by a different first CPU/APU phase.
+This generalization concerns the lower bound. A replay still runs
+from the actual state produced by its chosen constructor.
 
 ### Varying the initial PPU state
 
@@ -1307,7 +1331,9 @@ winning movie.
 
 One parsed image supplies the replay and the PRG used by the
 lower checker. Both pad-pair and RNM brackets accept raw RLFT
-v1 and v2. V2 adds checked affine potentials. For packed v1 put
+v1, v2 and v3. V2 adds checked affine potentials and v3 the potentials of
+[the v3 checker](semantics-lift.md). A v3 certificate is pinned in a pad-pair bracket
+(`test_bracket_with_24bit_v3_cert`) but not yet in an RNM bracket. For packed v1 put
 the metadata file in the `CERT` position and append `--blocks FILE`
 after any launch settings, before `--cycles` if present. Keep both
 files for reproduction. Packed and raw checks give the same
@@ -1336,6 +1362,12 @@ A replay alone may inspect that page.
 | 3 | No matching frame in the movie |
 | 4 | Certificate comparisons do not cover the requested goal |
 | 5 | CPU guard failed during replay |
+
+`witness --cycles` uses the same codes. The frame-held `witness` exits 1
+when no frame matches. A valid `bracket` with a lower bound of zero
+prints `lower=0` and `vacuous=true` on the first line. The bound gives
+no positive minimum. Both movie formats still require a successful
+replay and report the upper bound on the same clock.
 
 In [the synthetic example](../tests/test_witness.py), a trainer-free
 counter and a DMC-silent certificate give `lower=2 upper=2`.
@@ -2239,3 +2271,718 @@ For other regions, `move` handles simultaneous changes in the raw
 affine expression and the cap. A lower cap can be justified by the
 raw expression when the old cap is too loose. A discontinuous cutoff
 needs a separate payment on the crossing edge, as in `drop`.
+
+### Separating competing itineraries
+
+`R1Itinerary.classify` reduces a route claim to local checks. Each allowed
+step observes both endpoints and the event of the actual lifted run.
+A monitor may keep its index on an internal step or advance on entry to
+the next stage. Its end predicate specifies when the word is complete.
+The choice of observations matters. An intermediate register update,
+a restart, a return from a side room and an actual new stage need not
+mean the same thing. A producer must justify those distinctions.
+
+Every step that still owes time must either extend the accepted prefix or
+enter a separate proof for the entire continuation from that exact state.
+The departure step pays once. The second proof includes any later return
+to the prefix, as well as wins reached before returning. An unpriced
+departure can be left open only once the full threshold has been paid.
+The split still checks instruction safety and sample DMA at every cheaper
+state. Reaching a goal while following an incomplete prefix is an
+obligation too.
+
+At threshold `d` the result says that every cheaper winning lifted run
+has an accepted itinerary. It permits ties at `d`. To exclude ties on
+other itineraries use `d + 1` for the classification. An independent
+lower bound on accepted runs gives the usual lifted safety and lower
+bound by `R1Itinerary.lower`. Neither the monitor nor a bound on the
+competing paths for a particular program is supplied by this lemma.
+
+### Projecting a putative faster console victory
+
+`R1Contest.separate` packages just the conclusions needed on cheap
+lifted paths. On every such path the guard holds, and a win implies
+acceptance by the itinerary monitor. `R1Contest.console` then takes any
+legal series of console calls with a cheaper frame-end victory and
+produces a lifted run. The run carries the itinerary proof, wins on
+the three tested bytes, agrees with the final RAM outside the stack
+and costs at most the actual console price. The simulation uses an
+empty goal for its safety argument. It requires no bound on accepted
+runs to construct the witness.
+
+This is an existence statement about the projected run. A monitor
+that reads intermediate fields still needs justification if it is to
+describe a particular sequence of frame-end observations. Agreement
+on the final RAM alone cannot give agreement at every previous frame.
+With an independent lower bound on accepted lifted runs,
+`R1Contest.lower` gives `R1FrameBound.All`, the console premise used by
+the frame and replay results.
+
+### When to check an extra fact
+
+A coarse row may admit many residual prices. In `R1Activation`, an
+assertion indexed by `x` is needed only when the residual exceeds `x`.
+For an edge of cost `c`, a target assertion at `y` first matters at
+source price `c + y + 1`. Check it once there, with precisely the
+source assertions at indices up to `c + y`. Skip the check if that
+first price exceeds the row cap. For a fixed transfer of static facts,
+`necessary` and `sufficient` show equivalence to checking every
+residual price up to the cap.
+
+This allows a precise claim about a role to be inherited from a
+different slot. A higher source threshold leaves a gap above `c + y`
+through that threshold. Another proof must cover that interval or
+exclude those demands. A copy, exchange or return cannot simply
+forget the claim. `plan` keeps the goal and safety checks at every
+positive price, takes the full residual through a free edge and
+charges a paid edge only once.
+
+### Paying for an ordered subsequence
+
+`R1Subword` allows the monitor to retain a list of marked steps in
+order, with arbitrary gaps. Different successful histories may select
+different lists. When working backwards, a step can either leave the
+list alone or prepend one observation on that very step. Both cases
+check the available balance. An unused step may add its elapsed cost
+to the balance, and a marked step must also pay its fee. This prevents
+two overlapping intervals from both contributing the same time.
+
+`extract` gives an actual ordered subsequence and bounds the sum of
+its fees by elapsed cost plus the initial balance. When all unwanted
+lists cost at least the threshold plus that balance, `remaining`
+finds a retained list in every cheaper accepted run. Its observations
+need not be consecutive. Any further bound on that list must still
+allow the intervening play and any state changes it can cause.
+
+### Rechecking only close intervals
+
+`R1Critical` splits an elapsed time argument into two passes. Choose a
+prefix price `p`, a phase reserve `r` and a window `w`. At each cut,
+earned progress is `p − r`. First prove that its rise across **every**
+interval is at most the interval cost. `screen` shows that an interval
+with at least `w` to spare pays that much extra on the whole trace.
+With prices in multiples of a period and a one-period window this
+leaves only intervals meeting the target number of periods exactly.
+The proof compares sums directly, including when a reserve decreases
+or the change in progress is negative.
+
+`bound` checks that the spare amount suffices at the endpoints. The
+remaining obligation concerns the very same trace with every interval
+close to its floor. A joint argument can use correlations across cuts.
+Alternatively `local` checks an additive correction only on close
+intervals. The correction can go down on a return. The two passes
+must use the same partition. Combining separately rounded pieces from
+different partitions would require another proof of the carry.
+
+This result takes a covered trace as input. Its caller still needs to
+cover starts, returns, unexpected exits and early goals, and to justify
+the elapsed costs of the intervals.
+
+### The first departure from a proposed route
+
+When ruling out a different route, the time allowances before and
+after a departure can differ. `R1Diversion.Prices` uses a lower
+bound `pre` on the accumulated cost of a retained prefix and a
+lower bound `post` on the cost of finishing. Work on a monitor that
+already covers all cheap wins. For a retained step, propagate `pre`
+forward. At a departure require that `pre`, this step's cost and the
+successor's `post` together pay the threshold. Propagate `post`
+backwards on **all** monitored steps. This includes every return and
+later departure. At any accepted finish `post` must be zero.
+
+`restrict` then gives a narrower `Short` for `R1Contest.console`.
+The same steps, states and monitor transitions satisfy the extra
+restriction. No lower bound for a complete retained run is needed.
+The caller must define retention precisely. For example an ordered
+subsequence alone is insufficient to require consecutive visits.
+
+### Consecutive visits, including the last interval
+
+`R1Records` observes an actual lifted step. Label zero is silent.
+Labels from one through `last` are the proposed ordered visits. Give
+any unrecognized visit a label above `last`. The retained word may
+repeat the current visit and take silent steps. It must reach each
+new rank in order and finish at `last`.
+
+Start an interval when a new highest rank is first reached. A return to
+a lower rank or a visit outside the list sets a flag. It neither starts
+a new interval nor discards time. At the next record, pay the rise in
+prefix price. Any skipped rank or outstanding flag also requires a
+surcharge. Close the current interval at the actual end, charging the
+last price rise even when the ending arrived before an expected visit.
+This final check also catches a detour after the last ordinary record.
+
+`enforce` returns a `Short` usable by `R1Contest.console`. The surcharge
+need only cover the gap between the desired bound and the total of
+the ordinary rises. This does not assume a lower bound of the desired
+size on the proposed route. The observer must distinguish all visits
+relevant to the claim. For each allowed cheap win the caller must prove
+the interval obligations, including all possible early finishes. The
+theorem places no restriction on where the program can go between
+observations.
+
+### Local tests for a level skip
+
+`R1Permit` reduces the path premise of `R1Records` to local obligations.
+Keep the record `i` and departure bit. The other witnesses are a permission
+`q` and a credit `h`. Credit estimates the sum of the prefix price and
+the age of this interval from below. It can rise by at most the actual
+cost of a step and starts afresh at most at the price of a new record.
+Discounting excess credit is always sound.
+
+Use a table `need j` for the least permission enabling destination `j`.
+One common choice is `j - 1` except at designated branches. The
+permission can change on an unobserved step, including a restoration.
+`Held` requires the current credit to cover the full price, with
+surcharge, of every higher destination enabled beyond the current
+record. This is equivalent to covering the maximum of these prices.
+There is no such cost when the permission is at most the record.
+
+At each higher destination and at the end, `Gate` accepts either the
+full price or an enabled destination. In the latter case `Held` covers
+destinations needing more than the current record. All others must
+be clean adjacent visits paying their ordinary price, or use the
+full-price alternative. Thus an exceptional branch can be priced
+without ruling out the existence of any particular transition.
+The end has its own permission and price, including at the initial
+state. The caller must prove the rules on actual lifted steps in
+the incoming cover. No inferred permission table or observed run
+establishes those rules by itself.
+
+### Matching a sequence of RAM observations
+
+`R1Visit.Reader` observes pairs of RAM states. It must be silent
+on unchanged data and invariant under changes to the stack page.
+The emitted labels form a list with the most recent first. Repeated
+visits are retained. `ordered` converts an accepted itinerary on
+one lifted execution to an ordered word for that same execution.
+
+A tick changes no RAM. Each projected CPU operation contains at
+most one event other than ticks. Its entire contribution to the
+word is therefore one test of its two endpoints, including when
+the closing tick is omitted. `join` explicitly constructs the
+concatenated path with the required word. Agreement on initial
+and final RAM alone would not imply this property.
+
+`FlightFrom` records a lifted path starting from a specified state.
+The ordinary `Flight` takes `l_power_on` as before. For a different
+start, both the initial alignment and a bound for paths from that
+start must be established separately.
+
+### Reading the actual sequence of calls
+
+`R1Observed.project` lifts a particular execution of the public cycle
+contract, including its final call. The word on the console side uses
+the intermediate RAM values of that execution. The returned lifted
+path has the same word, agrees on all non-stack RAM at the closing
+frame and costs at most the pre-closing price. This holds when the
+price is below the supplied threshold. It requires safety below that
+threshold, an aligned launch and the component simulation.
+
+The proof carries a path with the word of the prefix. Stalls and
+unfinished instructions cannot emit a label. Retiring steps contribute
+one comparison of the two RAM states, even if there are ticks in the
+lifted block. The final step uses the shorter prefix from `R1Step`,
+so a normal instruction writing on that cycle is still visible.
+The construction never replaces the supplied execution with another
+one reaching the same final state.
+
+### Classifying a console movie
+
+`R1Route.classify` concludes an equality of lists for every winning
+console movie priced strictly below the threshold, including first
+wins. The left side reads the supplied call history and coalesces
+adjacent copies. The right side lists the proposed visit ranks from
+`last` down to one because the list stores the newest visit first.
+A return to an earlier rank after an intervening visit cannot vanish.
+
+The supplied `Short` must use the same observer. `reader` builds one
+from a label on RAM that ignores the stack. When the label changes it
+emits the new value, skipping zero. It does not emit an initial value.
+Use a silent initial label or account separately for an initial visit.
+A genuine departure needs a positive label, including unexpected
+destinations. Treating every unrecognized state as silence would
+prove only a statement about the remaining visible visits.
+The result does not exclude a time saving that preserves the word.
+
+### Bounds between frame ends
+
+`R1Moment.checked` applies the visible goal of an accepted V1
+certificate after **any** prefix of legal console calls, including
+an empty prefix. It also covers observations between abstract
+checkpoints, during a stall or part way through an instruction.
+It needs a certificate against the particular goal being observed.
+Checking just the printed entry rows would miss intermediate states.
+
+The price here is the number of completed ticks from power-on, or
+the number of billed frames plus one for an open started frame on
+the Start clock. This latter budget can exceed the frame-end price.
+For a bound on a winning frame use the separate closing-cycle result
+in `R1PriceAt`. The same stack-page restriction applies in both proofs.
+
+### Naming visits from two visible bytes
+
+`R1Keys.observe` reads two RAM bytes under a user-supplied list of visible
+activation tests. A listed pair gets the position of its first occurrence,
+starting at one. Inactive observations get zero. Every missing pair gets
+one more than the list length. `lookup` and `within` prove that an active
+observation with a code in range really names a pair in the supplied list.
+The table does not assume any constraints on the bytes themselves.
+
+`R1Listed.check` specializes the console projection to a table. Under
+`Short` and an inactive initial state, every active observation on a
+winning movie below the limit has a listed pair. This includes the
+closing call, adjacent copies, and markers between frame ends. The
+application must still justify its definition of a visit, cover the
+relevant initial states, and establish `Short`. An unobserved detour
+that never satisfies the activation tests is outside this conclusion.
+
+### Changing both controller shift bytes at launch
+
+`R1Seeds.checked` reuses the members of an accepted V1 certificate
+for alternative lifted launches. Both shift masks at the initial row
+must be zero. The original launch match supplies the start bit, all
+other constraints and the fact that the masked shift values are zero.
+Every pair of bytes then matches at the same price. Subsequent rows
+are checked in the normal way, including any reads before the next
+controller latch. Acceptance with a narrower initial row is insufficient.
+
+`R1Seeded.lower` applies this result to winning movies on the
+corresponding NES. It replaces only the two stored shift bytes of the
+ordinary launch, then uses the actual console execution from that
+state. It still needs a goal implied by the victory predicate. The
+unchanged startup model and the upper witness remain separate.
+This is a bound for a larger family of modeled initial conditions,
+without a claim about how a specific controller powers up.
+
+### Combining independent checkpoint bounds
+
+`R1ByteMask.unite` takes eight lower bounds on single-bit conditions
+at one visible address, with a common activation predicate and clock.
+When that predicate holds below the limit, all the bits must be zero.
+The byte-width premise follows from the lifted path and the initial
+RAM. A zero mask on the high bits of an unrestricted natural number
+would not have implied that its value was zero.
+
+`checked` allows a separate accepted certificate for each bit.
+The query must imply the checked goal. The eight proofs need not use
+the same abstraction or partition. An application can also supply
+`GameBoundSafe` directly for the nonzero test.
+
+`R1MaskListed.prefix` turns two such bounds into a statement about
+the entire supplied sequence of physical calls. Every active key on
+a cheap prefix is the single pair of zero bytes. `movie` handles
+a winning movie with that same restriction. It checks the closing
+observation using the frame-end theorem. A cheap score by itself
+does not imply a cheap budget after the tick. A larger table would
+need a joint restriction on the pair to prevent mixing the first
+byte of one entry with the second byte of another.
+
+### Extending a checked table after its last member
+
+`R1Append.extend` reuses all the members of an earlier accepted V1
+certificate when the identical member records remain at identical
+indices and the effective RAM table is unchanged. A new goal must
+imply the old goal. A new requirement for sample DMA silence must
+already have held for the old check. Both certificates concern the
+same program. The proof transports zero, split and stepped rows.
+Old rows may still refer to any of the old rows, including themselves.
+
+The new initial member and bound may differ. The enlarged table
+needs structural validation, an all-states check, initial coverage
+and `MemberOk` for every appended index. Copying a header, a digest
+or a previous acceptance line supplies none of these. The theorem
+uses the old table's acceptance proof, with a stronger type than a
+bare numerical bound. The standalone command still checks every row.
+
+### Requesting a bound for all initial controller shifts
+
+The V1 lower-bound command accepts `--expect-shifts any` with raw or
+packed data and either worker count. Success adds `initial_shifts=any`
+to its usual output. The default command and output are unchanged.
+Requiring this option for a certificate with either mask nonzero, a
+different version, a duplicate option or a value other than `any`
+fails. A vacuous bound is still vacuous.
+
+`batch.free_shifts` checks the parsed initial member before the two
+lanes process the same immutable plan. `batch.conclude` retains the
+ordinary result and additionally supplies `Uniform` under the two
+mask checks. It includes the accepted table, its two masks, goal,
+clock and DMC requirement. `R1Seeded.claim` uses this evidence with
+the implication from victory to the certified goal. The shift bytes
+are unconstrained only at launch. The theorem keeps the standard
+strobe, output-enable and controller timing and leaves every other
+power-on hypothesis intact.
+
+### Periodic countdowns
+
+`R1Periods.prepend` extends an existing `R1Potential.Plan` with a region
+whose remaining price is `max(0, phase + periods * p - offset)`. Each
+observation may have several valid descriptions. A suffix credit may be
+included in the phase before truncation. For an internal step, bound the
+number of periods lost by a wrap count and pay for the same wraps in the
+phase comparison. These tests use the actual `tick_cost`, including a zero
+charge on an unbilled event. The period, observation relation and offset
+are supplied by the proof author.
+
+A step leaving the region has to cover its remaining price with the
+original plan or pay the entire balance on that step. Every positive row
+must establish safety and exclude the goal, including intermediate
+updates. The construction gives no period or reachability fact for any
+specific program.
+
+### Checking a route at frame boundaries
+
+`R1AtFrames.classify` observes post-cycle RAM when the console's frame
+counter changes. It includes the closing cycle. The reader returns zero
+for silence, ranks one through the last stage for the proposed order,
+and may use a larger rank for any unexpected sample. The word is stored
+in reverse order. Only consecutive equal observations collapse.
+A transient between two frame ends need never be sampled.
+
+The forward rule can charge a different suffix for any mismatch,
+including a return to an earlier stage. The suffix must stay covered
+and any win there must pay the whole threshold, even on the transition
+into it. A cheap finish on the proposed route must have reached its
+last rank and paid the specified lower bound. The clock is first Start,
+including a press on the last call. These obligations use actual cycle
+postconditions. They apply to varying inputs within a frame and do not
+require a relation between the first observed marker and Start.
+
+The theorem is conditional on those local rules and an initial
+invariant. A proof for one reader says nothing about a different
+definition of a visit without an additional argument.
+
+### Prices at a paid certificate member
+
+`R1Residue.stage` sharpens a continuation bound at an actual
+`R1Stage.Member`. A separate finite table condition covers every
+member compatible with the started clock above a chosen cutoff.
+Its RAM slice has to name an exact byte. The member price must be on
+the grid selected by that byte plus an offset, or one unit higher
+when an explicit exception predicate allows it.
+
+For a known lower price `k`, find the first point `x` on the first
+grid at or above `k`. The second residue can undercut `x` only at `k`
+itself. Any higher price on that residue has a predecessor on the
+first grid at or above `k`. A request must account for the exceptional
+case and both sides of a wrap. The theorem uses natural equalities,
+so even a representative greater than the member price is allowed.
+It gives a full `Stage` with the new lower bound and the same safety
+guarantee below it. Ordinary certificate acceptance alone supplies
+neither this table condition nor membership at a chosen event.
+
+### Reusing a worklist up to its last paid edge
+
+`R1PaidEdges.extend` handles the boundary case left by `R1Raise.Room`.
+For each of the two clock states it keeps the old minimum when that
+minimum is strictly below the old price `h`. The proof clears the
+other lanes in a mathematical copy of the worklist. Any concrete
+match at a larger cost can be considered first at its lane minimum.
+This preserves the original safety, DMC and goal tests before `h`.
+
+If the next cost remains below `h`, use the old transition and cover
+its positive exits at the required increase. A first step reaching
+`h` needs new evidence. It must still match a retained internal
+state, or its **actual** successor must satisfy a predicate funded
+by a new member at the requested increment. A previously accepted
+certificate alone does not contain that evidence.
+
+Once the clock is started, only a tick can make this crossing.
+`only-tick` requires the pre-Start case to have been excluded or
+shown unable to reach the threshold. `tick-row` uses an abstract tick result and a
+full-state member match. `tick-loop` handles ticks already covered
+by the same node. These lemmas return ordinary closure obligations.
+They change neither the verifier nor the on-disk format.
+
+`shut` excludes a crossing when the delay is still positive or
+enough credit remains. `bind` lets a saved post-state descriptor
+select a member of another table. The new member must cover all
+the old states, preserve the clock and provide the new price.
+
+### The frame after a mismatched marker
+
+`R1Later.wrong` applies two nonzero-byte exclusions at a completed
+marker on a legal power-on history. If the observed key differs from
+the singleton zero pair, a positive threshold `d` has already been
+paid. In particular, Start has occurred. The first following input
+reserves another unit on this clock, even when that input releases
+Start. Thus the price at a strictly later frame end is at least
+`d + 1`. This includes a later winning sample with no intervening
+markers. A mismatch on the very same tick as the event being priced
+does not qualify. The proof uses the actual raw prefix and suffix
+and requires no relation between their button choices.
+
+### An event on a short prefix
+
+Suppose the original table proves a Start-clock lower bound `T`.
+Set a deadline `B < T` and a continuation price `D`. Keep the table
+and change only the list of goal clauses to describe an event.
+`batch.Watched` requires the ordinary member checks for this second
+list at each row of price `h` with `T ≤ B + h`, except when the row
+requires Start and `D ≤ h`. This is a partial check.
+
+`R1Detect.fixed` and `R1Detect.wide` apply at **any** matching point on
+an actual L prefix billed `n ≤ B`. Then `0 < n` and any continuation
+to the original goal costs at least `D + 1 − n` more, with the usual
+instruction safety guarantee up to that price. The second theorem
+also allows arbitrary initial controller shifts with two free masks.
+A run that never visits the event has only the original guarantee.
+The partial check alone proves neither an unconditional increase in
+`T` nor that the event must happen.
+
+The proof follows each input and tick, including internal worklist
+nodes. Before a sufficiently expensive started row, an active node
+with local cost `k` satisfies `T + k ≤ n + h`. A goal test for the
+event there would force `h ≤ k` and contradict the deadline. The
+other case preserves the ordinary continuation bound at every step
+after entering the started row. Splits progress by increasing index.
+
+The lower-only V1 command accepts one extra observation. Supply
+all three options together. For example, the synthetic counter test
+can ask whether a count of 42 occurs by bill zero.
+
+```sh
+liftcheck ROM CERT --observe '0000&FF=2A' --observe-through 0 --observe-price 2
+```
+
+`--observe` uses the masked conjunction syntax of `--expect-goals`.
+`--observe-through` is the inclusive deadline `B` and `--observe-price`
+is `D`, the price required of a started row. Both are decimal unsigned
+32-bit integers. The original table must use the Start clock. Supply
+`--expect-shifts any` to require coverage of both initial shift bytes.
+For a packed table, pass `--blocks PAGES` as usual.
+
+The output retains the original goal, flags and lower bound. It adds
+`event=... through=B conditional_l_min=...`. The last number is `D+1`
+in widened arithmetic. `R1Detect.surveyed` proves this lower bound
+on total L cost if the event occurs by the stated deadline and the
+original goal occurs then or later. A run can miss the event entirely.
+The statement makes no claim about the cost of reaching the event
+alone beyond the positive first charge. Transferring the conditional
+bound to a console requires a matching projection of both observations.
+
+`batch.observe` runs after both lanes succeed. It checks the temporary
+goal list on the same plan, including the same raw or packed RAM data,
+and restores the original list before producing the claim. Checks of
+selected rows include all relevant internal worklist nodes. They
+can conservatively reject even if an offending node is unreachable.
+
+### The preceding physical frame
+
+`R1Previous.previous` extracts the previous completed frame from the
+actual console inputs at any sample billed at least two. The proof
+retains the exact order of the inputs. It shows that the previous
+bill is one less and Start was already observed at that boundary.
+From there to the new boundary, including the closing CPU call, there
+are exactly 29,780 or 29,781 calls. This uses `R1Length.whole` on
+one interval. It includes stalled calls and allows arbitrary legal
+changes in the inputs.
+
+Given a bound `d ≥ 2` for a RAM event, `R1Previous.raise` reduces
+the next unit to excluding the equality case from a predecessor
+at `d − 1` that does not yet show the event. A proof of that
+exclusion has to include a possible write at the very last call.
+Measured delays in particular movies do not establish it.
+
+### Backward deadlines at actual frame samples
+
+`R1Bands.classify` tests an ordered list of gates. A gate is a RAM
+predicate, a strict deadline and a required rank through which the
+previous block must have progressed. Samples carry their actual bills.
+The first match belongs to the following block, even in a tie.
+Each search starts at the preceding match. Nested gates therefore
+select the first matching sample of the whole movie for each predicate.
+An absent crossing puts the entire remaining word in the previous
+block and prices the empty tail at the actual victory bill.
+
+For each block, a timely right endpoint must imply both a timely
+left endpoint and the required progress of the compressed word.
+The final endpoint is victory. Chaining these duties backwards gives
+the exact word on any sufficiently cheap movie. A jump across two
+gates in one sample creates an empty block. The block must still
+justify all of its required ranks. The duties need proof, including
+when no marker is ever reached.
+
+Use one common set of gates on several readers to impose independent
+conditions on the combined sequence and its individual projections.
+Reserve zero for silence. Give an unrecognized observation a nonzero
+label outside the accepted range so that it remains visible.
+
+### Continuing a selective event check on the console
+
+`R1Resume.later` uses `R1Upon` to switch from the original table bound
+to the stronger event bound in the same raw history. Given an accepted
+Start-clock table of threshold T, a watched prefix through B < T and
+a paid price D, suppose a console prefix *strictly below* B completed
+charges satisfies the observed RAM tests. Any continuation to the
+original goal at a later frame boundary costs at least D + 1 in total.
+Both observations must respect R1's agreement off the stack. The prefix
+may stop inside an instruction. The extra unit of margin at B covers
+the reservation for the following call. A goal already present on the
+observed boundary is handled by the original bound.
+
+The proof carries the input-dependent open instruction through the cut.
+Afterwards it only needs safety on extensions of the particular lifted
+prefix that reached the observed RAM, including the final RAM effect
+before a closing tick. No suffix is restarted from a RAM snapshot. No
+occurrence of the event, or exclusion of unobserved routes, follows.
+
+### Necessary checkpoints on a lifted run
+
+`R1Checkpoint.Passage` is a relative claim. Let `T` be the header price. Each
+positive row has to pass its usual closure check or carry both a forced
+started bit and the stated checkpoint condition. On any particular run of cost strictly
+below `T`, either a skipped row matches an actual state on that same run or
+the final state is safe and fails the goal. The cut records the complete
+lifted state, its member, and the positive prefix bill. The prefix includes
+both endpoints. This allows the first observation on the winning step.
+The result requires neither eventual progress nor a bound on the length of
+an unpaid prefix. It allows arbitrary departures after a match.
+
+`fixed` uses the ordinary initial shifts. `wide` requires an additional
+mask check and covers each pair of starting bytes separately. `close`
+shows how to recover a global lifted bound up to `T`. For every early cut,
+supply a stage covering the same state with its remaining bill, and show
+the requested finish implies the header goal. Being a cut does not itself
+establish this continuation claim.
+
+`R1Necessary.necessary` needs the lifted exclusion and safety result
+only on prefixes whose observation log is empty. The proof uses it at the
+actual state of the suspended operation. `R1Observed.last-checked`
+finishes the last frame on that window, including a final write on the
+closing call. The old unconditional interface is preserved.
+
+`R1Required.calls` applies the open certificate when each cut implies a
+RAM predicate unchanged by differences on the stack page. On the very
+same sequence of physical calls, any cheaper matching frame must have a
+checkpoint at launch, after some earlier call, or on the closing call.
+The predicate is visible at CPU-call resolution. Claiming a visit at a
+frame boundary requires a separate argument. A temporary observation
+between frame ends need not persist.
+
+### Frame-end keys on a verified witness
+
+Append `--visits MASKS HIGH LOW` to a frame-held `liftcheck witness`
+invocation. `MASKS` is a comma-separated conjunction of one to three
+`ADDR&MASK=VAL` comparisons in hexadecimal, just like `--expect-goals`.
+Both key addresses are also hexadecimal. The earlier witness arguments
+keep their decimal syntax. For example, with the two-pad synthetic
+program in `tests/test_witness.py`, `--visits '0010&01=00' 10 11`
+selects frame ends with pad 1's stored A bit clear. The high byte comes
+from address `0010` and the low byte from `0011`.
+
+The checker samples every completed frame of the winning prefix,
+including the first hit and any uncharged frames before Start. It
+filters first, then contracts adjacent equal keys. The result prints as
+`visits=0000,0001,0000` for a return to the initial key and `visits=none`
+if the filter never holds. It does not classify, drop or reorder any
+other key. A change between samples need never appear in the word.
+
+`Visits.Checked` binds the word and the timing receipt to one
+`Witness.Movie` derivation. `R1Journal.receipt` recovers the ordinary
+three-test witness from that evidence. This checks a particular
+chronological word. A proof that every cheaper movie follows a required
+word still needs a lower bound for the alternatives.
+
+### Checking a necessary CPU observation
+
+For a v1 table, `--via GOALS [--via-delay D] [--expect-before T]` asks
+whether every terminal frame cheaper than `T` has a checkpoint on its
+history. Use `--expect-goals` for the terminal predicate and `--via` for
+the checkpoint. Both are conjunctions over RAM outside the stack.
+`--expect-shifts any` requires both power-on shift bytes to be unrestricted.
+A raw or packed table uses one lane. The clock must start at first Start.
+The command rejects `--expect-bound`, `--observe` and `--jobs 2` here.
+
+The header supplies `T`. The optional comparison checks it exactly. This
+form returns a `Via` result and prints `via before=...`. It establishes
+neither a lower bound of `T` nor a witness. It also makes no global DMC
+silence claim. The clock, flags, predicates, program identity and initial
+shift policy should all be pinned by the caller.
+
+For the default delay of one, a row can end the check only if it is paid
+and its height exceeds `T`. For `1 < D < T`, the eligible paid rows have
+`0 < h` and `h + D ≤ T`. Each such row must show the exact requested value
+and mask at each checkpoint address. All other rows have their ordinary
+check, even if their height happens to match. At least one eligible row is
+required. Its presence alone gives no path to it.
+
+`Batch.Relative` retains the single parsed plan. `R1Tagged` takes the
+concrete matched state at each admission and proves the checkpoint
+predicate on it. `entry_l_min` is a lower bound on the charged lifted
+prefix at that admission. A predicate could have held even earlier.
+`R1Via.fixed` and `R1Via.wide` derive a physical observation for each
+legal history ending at a cheaper matching frame, including an observation
+at launch or on the final call. This implication does not equate CPU
+observation time with a frame sample.
+
+### When a checkpoint must appear at a frame end
+
+`R1Stamp.required` requires more than a checkpoint predicate. For
+each actual admission, `R1Dwell.Stay` demands safety and persistence of
+that predicate on every continuation of fewer than two lifted ticks.
+One tick suffices when the admitted state has NMI enabled, no pending
+NMI and a positive tick timer. Each predicate must agree on RAM outside
+the stack as for the preceding CPU observation theorem.
+
+A retirement contributes an optional early tick, at most one action
+and an optional late tick. There is no paid admission at launch.
+After an admission during a new retirement there is at most one
+remaining tick. With the shorter promise, the admitting step cannot
+be a tick because it would have set NMI pending. The action is spent
+and the timer excludes the remaining tick.
+
+The resulting state guarantees persistence until a tick. At that
+commit the lifted and physical tick counts agree. A call without a
+frame change can leave an operation suspended, or commit it with
+zero new ticks. Either preserves the promise. A closing call is
+projected with zero new ticks, including its final instruction effect
+if it retires. If it does not retire, the previous committed data
+still agrees off the stack. This argument also covers a first
+admission in the final projection.
+
+The conclusion is an actual frame end on the same raw derivation,
+possibly the terminal frame itself. To demand an earlier frame,
+prove disjointness from the terminal test. The result does not count
+unobserved intra-frame changes or establish a full sequence of visits.
+
+
+### Checking a necessary frame sample
+
+Use `--via-idle GOALS` in place of `--via GOALS` to require a
+frame observation on the same history. All options and eligibility
+rules for the CPU test still apply. Every eligible row must additionally
+have NMI enabled, no pending NMI, a positive minimum tick timer, an
+interrupt-disable flag guard with value and mask both four, and a known PC
+from `0x8000` through `0xFFFD` at an absolute jump to itself in the PRG.
+It is fine for the jump to read mirrored PRG bytes.
+
+`R1Waiting.stay` proves safety and RAM persistence for the entire
+tick-free suffix in the lifted machine. `R1Tagged.dwell` supplies this
+at each actual admission. `R1Via.fixed` and `R1Via.wide` give both the
+CPU conclusion and, when the receipt has `sampled` set, the frame
+conclusion of `R1Stamp.required`. The latter includes a match at the
+terminal frame itself. It makes no claim about the duration in frames
+between the observation and that frame.
+
+Only this stronger mode appends `sampled=frame` to the relative
+receipt. All such receipts are implications, even when the requested
+delay or price is large.
+
+### Excluding earlier detours
+
+`R1FirstMark.prior` takes a frame receipt and a proof of
+disjointness. It makes the checkpoint a strictly earlier frame on that
+same raw history. An earlier frame may have the same price, especially
+before charging starts.
+
+`R1FirstMark.required` combines two such implications for a common
+checkpoint. If it must precede every cheap win and every cheap
+occurrence of an unwanted event, the first checkpoint on a cheap
+winning history has no earlier occurrence of that event. The proof
+checks all frame changes, including the ones before the first Start,
+and never discards a visit just because the history later rejoins.
+`combine` handles a union of unwanted events. `narrow` allows a smaller
+threshold and a more restrictive target. This proves nothing about
+later departures without additional implications.

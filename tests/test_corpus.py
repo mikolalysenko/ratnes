@@ -289,10 +289,12 @@ class TestZipAndLegacy(unittest.TestCase):
 
 
 class TestBuildManifestsMatching(unittest.TestCase):
-    def test_supported_mappers_includes_all_sixteen_boards(self):
+    def test_supported_mappers_includes_every_board(self):
+        # The list is shared with the sweeps (tools/compare/common.py); test_compare.py
+        # checks it against `build_board` in crates/cart/src/lib.rt.
         self.assertEqual(
             build_manifests.SUPPORTED_MAPPERS,
-            {0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71},
+            {0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 21, 22, 23, 25, 28, 34, 66, 69, 71, 78, 118, 180},
         )
 
     def test_name_fallback_refuses_cross_region_mismatch(self):

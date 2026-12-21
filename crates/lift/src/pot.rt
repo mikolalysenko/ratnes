@@ -12,7 +12,7 @@
 //! - https://www.nesdev.org/6502_cpu.txt
 #![dialect(Rust)]
 
-use crate::abs::{AbsState, CostBound, ExecNode, TB_FALSE, TB_TRUE};
+use crate::abs::{AbsByte, AbsState, CostBound, ExecNode, TB_FALSE, TB_TRUE};
 use crate::decode;
 use crate::ops;
 use crate::state::prg_read;
@@ -678,6 +678,44 @@ fn wt_step_alu_imm_or_mem(
     wt_clear_tags(wt)
 }
 
+// ADC can read the low byte from RAM with an exact addend already in
+// the accumulator. This reverses the operands of LDA lo / ADC #k.
+// Capture the same carry and low-byte relation for the high-byte update.
+fn wt_step_direct_alu(
+    cur_st: &AbsState,
+    wt: WordTrack,
+    op: u8,
+    eff: u16,
+    val_opt: Option<u8>,
+) -> WordTrack
+    requires ok { specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5) }
+    ensures valid_out { specs.WtValid result }
+    ensures meta { (result.active ≡ true) × (result.w_lo ≡ wt.w_lo) × (result.w_hi ≡ wt.w_hi) }
+    ensures sem {
+        (w0 : ℕ) (st : specs.LState) (v : ℕ)
+        → specs.StateInAbs cur_st.now st
+        → specs.WordTrackMatches wt w0 st
+        → ((k : ℕ) → val_opt ≡ Some k → v ≡ k)
+        → (eff < 8192 → v ≡ get_or st.ram (eff % 2048) 0)
+        → v < 256
+        → let r1 = specs.apply_read_tag st.regs op v in
+          specs.WordTrackMatches result w0 (record st { regs = r1; })
+    }
+{
+    let raddr = eff % 2048;
+    if op == decode::OP_ADC && eff < 0x2000 && raddr == wt.w_lo && wt.w_state == WS_SYNC
+        && cur_st.regs.a.is_exact() && cur_st.regs.p.bit_known(0) == TB_FALSE
+    {
+        let mut r = wt;
+        r.a_tag = AT_LO_ADD;
+        r.a_arg = cur_st.regs.a.val;
+        r.c_tag = CT_ADD;
+        r.c_arg = cur_st.regs.a.val;
+        return r;
+    }
+    wt_step_alu_imm_or_mem(cur_st, wt, op, val_opt)
+}
+
 fn wt_step_lda_addr(wt: WordTrack, eff: u16) -> WordTrack
     requires ok { specs.WtValid wt × (wt.active ≡ true) × (wt.w_state < 5) }
     ensures valid_out { specs.WtValid result }
@@ -1030,9 +1068,92 @@ fn wt_step_read_mode(
             return wt_step_lda_addr(wt, eff);
         }
         let val_opt = wt_read_exact(prg, cur_st, eff);
-        return wt_step_alu_imm_or_mem(cur_st, wt, op, val_opt);
+        return wt_step_direct_alu(cur_st, wt, op, eff, val_opt);
     }
     wt_clear_tags(wt)
+}
+
+// A conservative address interval before wrapping. Only $0000..$1FFF
+// writes change internal RAM. Include all four mirrors and 16-bit wrap.
+// This is an abstract transfer for finish_instr_state, with the same
+// addressing and RAM aliases as abs_step, not an additional machine rule.
+fn span_spares(lo: u32, hi: u32, zp: bool, watch: u16) -> bool
+    requires small { hi < 65791 }
+    ensures sem {
+        result ≡ true → watch < 2048 →
+        (v : ℕ) → lo ≤ v → v ≤ hi →
+        (zp ≡ true → v < 511 → v % 256 ≡ watch → ⊥)
+        × (zp ≡ false → v % 65536 < 8192 → v % 2048 ≡ watch → ⊥)
+    }
+{
+    let a = watch as u32;
+    if zp {
+        return a >= 256 || ((a < lo || hi < a) && (a + 256 < lo || hi < a + 256));
+    }
+    (a < lo || hi < a)
+        && (a + 2048 < lo || hi < a + 2048)
+        && (a + 4096 < lo || hi < a + 4096)
+        && (a + 6144 < lo || hi < a + 6144)
+        && (a + 65536 < lo || hi < a + 65536)
+}
+
+fn range_spares(lo: AbsByte, hi: AbsByte, idx: AbsByte, zp: bool, watch: u16) -> bool
+    ensures sem {
+        result ≡ true → watch < 2048 →
+        (l h i : ℕ) → specs.byte_in_abs lo l → specs.byte_in_abs hi h → specs.byte_in_abs idx i →
+        let v = l + 256 * h + i in
+        (zp ≡ true → v < 511 → v % 256 ≡ watch → ⊥)
+        × (zp ≡ false → v % 65536 < 8192 → v % 2048 ≡ watch → ⊥)
+    }
+{
+    let a = (lo.val as u32) + 256 * (hi.val as u32) + (idx.val as u32);
+    let b = ((lo.val | (255 - lo.mask)) as u32)
+        + 256 * ((hi.val | (255 - hi.mask)) as u32) + ((idx.val | (255 - idx.mask)) as u32);
+    span_spares(a, b, zp, watch)
+}
+
+// Only the effective address can modify RAM, including both writes of
+// read-modify-write. An uncertain indirect-X pointer fails closed.
+fn indexed_spares(prg: &[u8], cur: &AbsState, mode: u8, watch: u16) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires pc_known { cur.now.regs.pc_known ≡ true }
+    ensures sem {
+        result ≡ true → watch < 2048 →
+        (st : specs.LState) (pads : specs.Pads) (m : specs.Mem)
+        (instr : specs.Instr) (ds0 ds1 : ℕ) →
+        specs.StateInAbs cur.now st → specs.MemAgrees prg.now st pads m →
+        specs.mode_tag instr.mode instr.op ≡ mode →
+        get_or (specs.finish_instr_state st pads m instr ds0 ds1).ram watch 0 ≡ get_or st.ram watch 0
+    }
+{
+    let pc = cur.regs.pc;
+    let Some(b1) = wt_read_exact(prg, cur, pc.wrapping_add(1)) else { return false };
+    if mode == decode::MODE_ZPX_W || mode == decode::MODE_ZPX_RMW {
+        return range_spares(AbsByte::exact(b1), AbsByte::exact(0), cur.regs.x, true, watch);
+    }
+    if mode == decode::MODE_ZPY_W {
+        return range_spares(AbsByte::exact(b1), AbsByte::exact(0), cur.regs.y, true, watch);
+    }
+    if mode == decode::MODE_IZX_W || mode == decode::MODE_IZX_RMW {
+        if !cur.regs.x.is_exact() { return false; }
+        let p = b1.wrapping_add(cur.regs.x.val);
+        let l = cur.ram_at(p as u16);
+        let h = cur.ram_at(p.wrapping_add(1) as u16);
+        return range_spares(l, h, AbsByte::exact(0), false, watch);
+    }
+    if mode == decode::MODE_IZY_W || mode == decode::MODE_IZY_RMW {
+        let l = cur.ram_at(b1 as u16);
+        let h = cur.ram_at(b1.wrapping_add(1) as u16);
+        return range_spares(l, h, cur.regs.y, false, watch);
+    }
+    let Some(b2) = wt_read_exact(prg, cur, pc.wrapping_add(2)) else { return false };
+    if mode == decode::MODE_ABX_W || mode == decode::MODE_ABX_RMW {
+        return range_spares(AbsByte::exact(b1), AbsByte::exact(b2), cur.regs.x, false, watch);
+    }
+    if mode == decode::MODE_ABY_W || mode == decode::MODE_ABY_RMW {
+        return range_spares(AbsByte::exact(b1), AbsByte::exact(b2), cur.regs.y, false, watch);
+    }
+    false
 }
 
 /// Soundly updates `WordTrack` across one `EvInstr` step from `cur_st` to `next_st`.
@@ -1084,6 +1205,11 @@ pub fn wt_step_instr(
                 return wt_clear_tags(wt);
             }
         }
+    }
+    if indexed_spares(prg, cur_st, mode, wt.w_lo)
+        && indexed_spares(prg, cur_st, mode, wt.w_hi)
+    {
+        return wt_clear_tags(wt);
     }
     wt_lost(wt)
 }
@@ -1297,7 +1423,7 @@ pub struct PotRecV3 {
     pub f_shift: u8,
 }
 
-/// Symbolic overlay tracking a modulo-P periodic counter byte (RLFT v3 §3.5).
+/// Symbolic overlay tracking a modulo-P periodic counter byte (RLFT v3 `3.5).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GridTrack {
     pub active: bool,
@@ -2512,6 +2638,12 @@ pub fn bt_step_instr(
             }
         }
     }
+    if indexed_spares(prg, cur_st, mode, bt.a0)
+        && indexed_spares(prg, cur_st, mode, bt.a1)
+        && indexed_spares(prg, cur_st, mode, bt.a2)
+    {
+        return bt_drop_if_volatile(bt);
+    }
     bt_lost(bt)
 }
 
@@ -3367,6 +3499,10 @@ pub fn gt_step_instr(
                 return gt_clear_tags(gt);
             }
         }
+    }
+    if indexed_spares(prg, cur_st, mode, gt.g_addr)
+    {
+        return gt_clear_tags(gt);
     }
     gt_lost(gt)
 }

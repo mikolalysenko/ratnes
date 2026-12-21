@@ -1,4 +1,5 @@
 """Both parities are compulsory, with raw and packed input."""
+import struct
 import unittest
 
 import test_liftcheck as lift
@@ -72,6 +73,69 @@ class BatchTests(unittest.TestCase):
     def test_accepted(self):
         self.compare(gated_game(), gated_cert(), True, expected_lower())
         self.compare(lift.counter_rom(n=3), counter(2048), True)
+
+    def test_any_initial_shifts(self):
+        rom = lift.counter_rom(n=3)
+        opts = ("--expect-shifts", "any")
+        # The initial row is last. Checking row zero would incorrectly
+        # accept both negative single-bit restrictions.
+        for mask0, mask1 in ((0, 0), (1, 0), (0, 128), (255, 255)):
+            root = lift.power_on_member(h=3, targets=[1])
+            root["shift0"] = (0, mask0)
+            root["shift1"] = (0, mask1)
+            raw = lift.pack_cert(3, [(1, 1, 255)], [
+                lift.all_states_member(),
+                lift.nmi_entry_member(h=2, count_val=0, targets=[2]),
+                lift.nmi_entry_member(h=1, count_val=1, targets=[0]),
+                root,
+            ], init_member=3, all_states_idx=0)
+            base = lift.run_liftcheck(rom, raw)
+            self.assertEqual(base.returncode, 0, base.stderr)
+            self.assertNotIn("initial_shifts", base.stdout)
+            meta, pages = pack(raw)
+            for extra in ((), ("--jobs", "1"), ("--jobs", "2")):
+                for packed in (False, True):
+                    with self.subTest(masks=(mask0, mask1), args=extra, packed=packed):
+                        args = opts + extra
+                        got = (invoke(rom, meta, pages, *args) if packed
+                               else lift.run_liftcheck(rom, raw, args))
+                        if mask0 or mask1:
+                            self.assertEqual(got.returncode, 1, got.stderr)
+                            self.assertFalse(got.stdout)
+                            self.assertIn("shift", got.stderr)
+                        else:
+                            self.assertEqual(got.returncode, 0, got.stderr)
+                            self.assertEqual(got.stdout.strip(), base.stdout.strip() + " initial_shifts=any")
+
+    def test_any_initial_shifts_from_start(self):
+        rom, raw = gated_game(), gated_cert()
+        meta, pages = pack(raw)
+        opts = ("--expect-shifts", "any", "--expect-bound", "2", "--expect-flags", "3",
+                "--expect-dmc-silent", "1", "--expect-goals", "0001&FF=01", "--expect-clock")
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                got = invoke(rom, meta, pages, *opts, "from-start", "--jobs", jobs)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertEqual(got.stdout.strip(), expected_lower() + " initial_shifts=any")
+                wrong = lift.run_liftcheck(rom, raw, opts + ("from-power-on", "--jobs", jobs))
+                self.assertEqual(wrong.returncode, 1, wrong.stderr)
+                self.assertFalse(wrong.stdout)
+                self.assertIn("clock convention differs", wrong.stderr)
+
+    def test_shift_option_requires_a_valid_v1_check(self):
+        opts = ("--expect-shifts", "any")
+        duplicate = lift.run_liftcheck(lift.counter_rom(n=3), counter(2), opts + opts)
+        self.assertEqual(duplicate.returncode, 2, duplicate.stderr)
+        self.assertFalse(duplicate.stdout)
+        self.assertEqual(duplicate.stderr.strip(), "rejected: duplicate option: --expect-shifts")
+        for raw, args in ((counter(2), ("--expect-shifts", "0")),
+                          (redirected(1), opts), (redirected(2), opts + ("--jobs", "2"))):
+            got = lift.run_liftcheck(lift.counter_rom(n=3), raw, args)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertFalse(got.stdout)
+        bad = lift.run_liftcheck(gated_game(5), affine_cert(5), opts)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("needs a v1 certificate", bad.stderr)
 
     def test_affine(self):
         rom = gated_game(5)
@@ -757,3 +821,489 @@ class StraightTests(unittest.TestCase):
         for a in (0, 7):
             with self.subTest(a=a):
                 self.check_step(False, code, dict(a=(a, 255)), source=src, elapsed=6)
+
+
+def observer_counter(extra_count=42):
+    """Append a paid row so the price and deadline branches are observable."""
+    nodes, refs = lift.build_pad0_bit_dag(start_targets=[3], no_start_targets=[1, 2])
+    rows = [
+        lift.power_on_member(h=2, targets=[1, 2], started=lift.TB_FALSE),
+        lift.nmi_entry_member(2, 0, [], started=lift.TB_FALSE, input_root=0, idle_pc=0x8014),
+        lift.nmi_entry_member(1, 0, [3], idle_pc=0x8014),
+        lift.all_states_member(),
+        lift.nmi_entry_member(1, extra_count, [3], idle_pc=0x8014),
+    ]
+    return lift.pack_cert(2, [(1, 1, 255)], rows, all_states_idx=3, wait_for_start=True,
+                          require_dmc_silent=True, max_nodes=16384, input_nodes=nodes,
+                          extra_targets=refs)
+
+
+class ObservationTests(unittest.TestCase):
+    def flags(self, event="0000&FF=2A", through=1, price=2):
+        return ("--observe", event, "--observe-through", str(through), "--observe-price", str(price))
+
+    def test_both_gates_on_the_original_plan(self):
+        rom, raw = gated_game(), observer_counter()
+        meta, pages = pack(raw)
+        base = lift.run_liftcheck(rom, raw)
+        self.assertEqual(base.returncode, 0, base.stderr)
+        self.assertEqual(base.stdout.strip(), expected_lower())
+        for jobs in ("1", "2"):
+            for packed in (False, True):
+                for b, d, ok in ((0, 2, True), (1, 1, True), (1, 2, False)):
+                    with self.subTest(jobs=jobs, packed=packed, through=b, price=d):
+                        args = (*self.flags(through=b, price=d), "--jobs", jobs,
+                                "--expect-shifts", "any", "--expect-bound", "2",
+                                "--expect-goals", "0001&FF=01")
+                        got = (invoke(rom, meta, pages, *args) if packed
+                               else lift.run_liftcheck(rom, raw, args))
+                        if ok:
+                            self.assertEqual(got.returncode, 0, got.stderr)
+                            note = f" initial_shifts=any event=0000&FF=2A through={b} conditional_l_min={d+1}"
+                            self.assertEqual(got.stdout.strip(), expected_lower() + note)
+                        else:
+                            self.assertEqual(got.returncode, 1)
+                            self.assertIn("goal may hold", got.stderr)
+                            self.assertFalse(got.stdout)
+
+    def test_never_publish_a_partial_check_as_acceptance(self):
+        rom, raw = gated_game(), gated_cert()
+        # A hit while stepping the free row can occur even when no
+        # positive member has count one at its own entry.
+        for value in ("00", "01"):
+            hit = self.flags("0000&FF=" + value, price=1)
+            got = lift.run_liftcheck(rom, raw, hit)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertIn("goal may hold", got.stderr)
+            self.assertFalse(got.stdout)
+        # The irrelevant row is skipped for this event but must still
+        # pass the original check. Starting at one can reach the goal.
+        bad = observer_counter(1)
+        for x in ((), self.flags(price=1)):
+            got = lift.run_liftcheck(rom, bad, x)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertIn("goal may hold", got.stderr)
+            self.assertFalse(got.stdout)
+
+    def test_observation_request_limits(self):
+        rom, raw = gated_game(), gated_cert()
+        flags = self.flags()
+        for args in (flags[:2], flags[2:], flags[:-2], flags + flags[:2],
+                     self.flags(through=2), self.flags(through=4294967295),
+                     self.flags("0100&FF=00"), self.flags("0000&01=02"),
+                     self.flags("0001&FF=01,0000&FF=00"),
+                     flags + ("--expect-bound", "3"), flags + ("--expect-goals", "0000&FF=2A")):
+            with self.subTest(args=args):
+                got = lift.run_liftcheck(rom, raw, args)
+                self.assertNotEqual(got.returncode, 0, got.stdout)
+                self.assertIn("rejected:", got.stderr)
+                self.assertFalse(got.stdout)
+        for other, cert in ((lift.counter_rom(n=3), counter(2)), (gated_game(5), affine_cert(5))):
+            got = lift.run_liftcheck(other, cert, flags)
+            self.assertEqual(got.returncode, 1, got.stderr)
+            self.assertFalse(got.stdout)
+        # Both endpoints are inclusive and d+1 is a 64-bit result.
+        got = lift.run_liftcheck(rom, raw, self.flags("0001&FF=01", price=4294967295))
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertTrue(got.stdout.strip().endswith("through=1 conditional_l_min=4294967296"))
+
+
+class PageOffsetTests(unittest.TestCase):
+    def test_equivalent_units(self):
+        cases = [(gated_game(), gated_cert()), (gated_game(), observer_counter())]
+        cases.extend((lift.counter_rom(n=3), counter(n)) for n in (31, 32, 33, 65, 2048))
+        for rom, raw in cases:
+            with self.subTest(size=len(raw)):
+                a, v1 = pack(raw)
+                b, v2 = pack(raw, page_offsets=True)
+                self.assertEqual(v1[4:8], bytes([1, 0, 5, 0]))
+                self.assertEqual(v2[4:8], bytes([2, 0, 5, 5]))
+                self.assertEqual(v1[8:], v2[8:])
+                goals, rows = struct.unpack_from("<II", a, 24)
+                for j in range(rows):
+                    off = 64 + 4 * goals + 56 * j + 36
+                    start, n = struct.unpack_from("<IH", a, off)
+                    page, length = struct.unpack_from("<IH", b, off)
+                    self.assertEqual(length, n)
+                    self.assertEqual(page * 32, start if n else 0)
+                reference = lift.run_liftcheck(rom, raw)
+                self.assertEqual(reference.returncode, 0, reference.stderr)
+                for args in ((), ("--jobs", "2")):
+                    for meta, data in ((a, v1), (b, v2)):
+                        actual = invoke(rom, meta, data, *args)
+                        self.assertEqual(actual.returncode, 0, actual.stderr)
+                        self.assertEqual(actual.stdout, reference.stdout)
+
+    def test_large_offsets_must_not_wrap(self):
+        # Page 2^27 would silently alias page zero if scaled as a u32.
+        # No enormous directory is needed to discriminate the two cases.
+        rom = lift.counter_rom(n=3)
+        meta, pages = pack(counter(65), page_offsets=True)
+        pos = 64 + 4 + 36
+        self.assertEqual(struct.unpack_from("<IH", meta, pos), (0, 65))
+        self.assertEqual(invoke(rom, meta, pages).returncode, 0)
+        bad = []
+        for start in (1 << 27, 1 << 28, 1 << 31, 0xffffffff):
+            copy = bytearray(meta)
+            struct.pack_into("<I", copy, pos, start)
+            bad.append((copy, pages))
+        for version, width, shift in ((1, 5, 5), (2, 5, 0), (2, 6, 5), (2, 5, 1), (3, 5, 5)):
+            data = bytearray(pages)
+            struct.pack_into("<HBB", data, 4, version, width, shift)
+            bad.append((meta, data))
+        bad.extend(((meta, pages[:7]), (meta, pages[:-1]), (meta, pages + bytes(1))))
+        for m, p in bad:
+            for args in ((), ("--jobs", "2")):
+                result = invoke(rom, m, p, *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("accepted ", result.stdout)
+                self.assertIn("rejected:", result.stderr)
+
+    def test_paged_event(self):
+        raw = observer_counter()
+        opts = ("--observe", "0000&FF=2A", "--observe-through", "1",
+                "--observe-price", "1", "--jobs", "2", "--expect-shifts", "any")
+        old = invoke(gated_game(), *pack(raw), *opts)
+        new = invoke(gated_game(), *pack(raw, page_offsets=True), *opts)
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertEqual((new.returncode, new.stdout), (0, old.stdout), new.stderr)
+
+    def test_page_converter_cli(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        raw = counter(65)
+        tool = Path(__file__).resolve().parents[1] / "tools/liftcheck/pack.py"
+        with tempfile.TemporaryDirectory() as td:
+            src, meta, blocks = (Path(td) / f for f in ("x.rlft", "m.rlft", "p.rblk"))
+            src.write_bytes(raw)
+            cmd = [sys.executable, "-B", tool, "--page-offsets", src, meta, blocks]
+            subprocess.run(cmd, capture_output=True, check=True, timeout=10)
+            self.assertEqual((meta.read_bytes(), blocks.read_bytes()), pack(raw, page_offsets=True))
+            self.assertEqual(src.read_bytes(), raw)
+
+
+class VisitTests(unittest.TestCase):
+    def logged(self, pads, *args, reject=False):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from harness import ines
+        from test_witness import program
+
+        with tempfile.TemporaryDirectory() as directory:
+            rom, movie = (Path(directory) / s for s in ("keys.nes", "pads.raw"))
+            rom.write_bytes(ines(program()))
+            movie.write_bytes(bytes(pads))
+            cmd = [lift.LIFTCHECK, "witness", rom, movie, "16", "1", "17", "1", *args]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, int(reject), proc.stderr + proc.stdout)
+        if reject:
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("rejected:", proc.stderr)
+        else:
+            self.assertEqual(proc.stderr, "")
+            self.assertTrue(proc.stdout.startswith("witness "))
+            return proc.stdout.strip()
+
+    def test_visits_preserve_revisits_and_final(self):
+        # READ in test_witness keeps the A bits of the two pads in $10,$11.
+        # A,B,A is a real return. A,A in the filtered stream contracts.
+        raw = [0, 0, 0, 8, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0]
+        for base in ((), ("--also", "17", "1", "0", "238", "255", "1")):
+            receipt = self.logged(raw, *base)
+            self.assertIn("frames=6 last=5 start=1 billed=5", receipt)
+            for guard, pair, result in (
+                ("0010&00=00", "10 11", "0000,0100,0000,0001,0101"),
+                ("0010&00=00", "11 10", "0000,0001,0000,0100,0101"),
+                ("0010&01=00", "10 11", "0000,0001"),
+                ("0010&01=01,0011&FF=01", "10 11", "0101"),
+                ("0010&01=01,0011&FF=01,0000&FF=01", "10 11", "none"),
+            ):
+                high, low = pair.split()
+                log = self.logged(raw, *base, "--visits", guard, high, low)
+                self.assertEqual(log, receipt + f" filter={guard} high=00{high} low=00{low} visits={result}")
+
+    def test_visits_zero_charge_and_unused_suffix(self):
+        args = ("--visits", "0011&FF=01", "10", "11")
+        got = self.logged([1, 1, 0, 8], *args)
+        self.assertEqual(got, self.logged([1, 1], *args))
+        self.assertIn("frames=1 last=0 start=none billed=0", got)
+        self.assertTrue(got.endswith("visits=0101"))
+        self.logged([0, 0], *args, reject=True)
+        self.logged([1, 1, 0], *args, reject=True)
+
+    def test_bad_visit_requests(self):
+        good = "0010&FF=00"
+        for bad in ("", "x", "0800&FF=00", "0010&01=02", ",".join([good] * 4)):
+            self.logged([1, 1], "--visits", bad, "10", "11", reject=True)
+        for high, low in (("800", "0"), ("0", "800"), ("", "0"), ("z", "10")):
+            self.logged([1, 1], "--visits", good, high, low, reject=True)
+        self.logged([1, 1], "--visits", good, "10", "11", "--cycles", reject=True)
+
+
+def opening_game(cut=6, *, wait=True, force=True, pose=1):
+    """Every success must have passed a paid interrupt with a single count."""
+    dag, targets = lift.build_pad0_bit_dag(start_targets=[2, 3], no_start_targets=[1, 2])
+    free = lift.TB_FALSE
+    paid = lift.TB_TRUE
+    members = [
+        lift.power_on_member(h=5, targets=[1, 2], started=free),
+        lift.nmi_entry_member(5, 0, [], started=free, input_root=0, idle_pc=0x8014),
+        lift.nmi_entry_member(4, 0, [], started=paid, input_root=0, idle_pc=0x8014),
+        lift.nmi_entry_member(cut, pose, [4], started=paid if force else lift.TB_ANY, idle_pc=0x8014),
+        lift.all_states_member(),
+    ]
+    return lift.pack_cert(5, [(1, 1, 255)], members, wait_for_start=wait,
+                          require_dmc_silent=True, max_nodes=16384,
+                          input_nodes=dag, extra_targets=targets)
+
+
+class CheckpointTests(unittest.TestCase):
+    args = ("--via", "0000&FF=01,0001&FF=00", "--expect-before", "5",
+            "--expect-clock", "from-start", "--expect-flags", "3",
+            "--expect-goals", "0001&FF=01", "--expect-shifts", "any")
+
+    def test_actual_checkpoint_is_not_a_global_receipt(self):
+        import hashlib
+
+        rom = gated_game()
+        for delay, height in ((1, 6), (2, 3)):
+            raw = opening_game(height)
+            meta, pages = pack(raw)
+            args = (*self.args, "--via-delay", str(delay))
+            for report in (lift.run_liftcheck(rom, raw, args), invoke(rom, meta, pages, *args)):
+                self.assertEqual(report.returncode, 0, report.stderr)
+                self.assertFalse(report.stderr)
+                self.assertEqual(report.stdout.strip(), (
+                    f"via before=5 clock=from-start flags=0x0003 goals=0001&FF=01 "
+                    f"checkpoint=0000&FF=01,0001&FF=00 entry_l_min={delay} "
+                    f"prg_len=16384 prg_sha256={hashlib.sha256(rom[16:16+16384]).hexdigest()} initial_shifts=any"))
+                self.assertNotIn("accepted", report.stdout)
+                self.assertNotIn("bound", report.stdout)
+            ordinary = lift.run_liftcheck(rom, raw)
+            self.assertEqual(ordinary.returncode, 1)
+            self.assertFalse(ordinary.stdout)
+
+    def test_faster_win_that_never_visits_the_requested_guard(self):
+        # This reset path writes the goal immediately, then loops without
+        # enabling NMI. Byte zero never changes, even during the first frame.
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from test_witness import LIFTCHECK
+
+        rom = bytearray(gated_game())
+        rom[16:23] = bytes.fromhex("A9 01 85 01 4C 04 80")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "fast.nes").write_bytes(rom)
+            (path / "one.raw").write_bytes(bytes([8, 0]))
+            movie = subprocess.run([LIFTCHECK, "witness", path / "fast.nes", path / "one.raw",
+                                    "0", "0", "1", "1"], text=True, capture_output=True, timeout=30)
+            self.assertEqual(movie.returncode, 0, movie.stderr)
+            self.assertIn("billed=1 ", movie.stdout)
+            self.assertIn("ram[0]=0 ram[1]=1", movie.stdout)
+        raw = opening_game()
+        meta, pages = pack(raw)
+        for report in (lift.run_liftcheck(bytes(rom), raw, self.args),
+                       invoke(bytes(rom), meta, pages, *self.args)):
+            self.assertEqual(report.returncode, 1, report.stderr)
+            self.assertFalse(report.stdout)
+            self.assertIn("goal may hold", report.stderr)
+
+    def test_reject_unpaid_or_inconsistent_exits(self):
+        for raw in (opening_game(force=False), opening_game(pose=2), opening_game(wait=False)):
+            report = lift.run_liftcheck(gated_game(), raw, self.args)
+            self.assertEqual(report.returncode, 1, report.stdout)
+            self.assertFalse(report.stdout)
+        for tag in ("0000&FF=02", "0100&FF=00", "0000&00=00", "0000&FF=01,0001&FF=01", "0800&FF=00"):
+            report = lift.run_liftcheck(gated_game(), opening_game(), ("--via", tag))
+            self.assertNotEqual(report.returncode, 0, tag)
+            self.assertFalse(report.stdout)
+
+    def test_never_mix_verdicts(self):
+        for args in (("--expect-before", "5"), ("--via-delay", "1"), ("--via", "0000&FF=01", "--jobs", "2"),
+                     (*self.args, "--via-delay", "0"), (*self.args, "--via-delay", "5"),
+                     (*self.args, "--expect-bound", "5"),
+                     ("--via", "0000&FF=01", "--expect-before", "4"),
+                     (*self.args, "--observe", "0000&FF=01", "--observe-through", "1", "--observe-price", "1")):
+            report = lift.run_liftcheck(gated_game(), opening_game(), args)
+            self.assertNotEqual(report.returncode, 0, args)
+            self.assertFalse(report.stdout)
+
+
+def waiting_game(**decoy):
+    """The first increment must reach the reset loop before a second increment."""
+    dag, targets = lift.build_pad0_bit_dag(start_targets=[4, 5], no_start_targets=[3, 4])
+    free, paid = lift.TB_FALSE, lift.TB_TRUE
+
+    def handler(cost, started):
+        node = lift.nmi_entry_member(cost, 0, [], started=started, input_root=0, idle_pc=0x8014)
+        # Starting inside an interrupt, UNTIL_RTI would first wait
+        # for another NMI. Stop at the current return instead.
+        node["kind"] = lift.KIND_UNTIL_PC
+        node["stop_pc"] = 0x8014
+        return node
+
+    def loop(cost, started, count):
+        return lift.member_rec(
+            h=cost, started=started, kind=lift.KIND_UNTIL_NMI, pc=0x8014,
+            s=(255, 255), p=(4, 4) if count else (0xA4, 255),
+            nmi_enabled=paid, nmi_pending=free, nmi_inhibit=free, strobe=free, dmc_active=free,
+            min_until_tick=1, ram=[(0, count, 255), (1, 0, 255)], default_targets=[1, 2])
+
+    members = [
+        lift.power_on_member(h=5, targets=[1, 2], started=free),
+        handler(5, free), handler(4, paid),
+        loop(5, free, 0), loop(4, paid, 0), loop(6, paid, 1),
+    ]
+    if decoy:
+        # Keep the real route and its targets unchanged. A second eligible
+        # candidate has to be checked even if the movie never uses that row.
+        extra = loop(6, paid, 1)
+        extra.update(decoy)
+        members.append(extra)
+    members.append(lift.all_states_member())
+    return lift.pack_cert(5, [(1, 1, 255)], members, wait_for_start=True,
+                          require_dmc_silent=True, max_nodes=16384,
+                          input_nodes=dag, extra_targets=targets)
+
+
+class WaitingTests(unittest.TestCase):
+    args = ("--via-idle", *CheckpointTests.args[1:])
+
+    def test_frame_receipt(self):
+        rom = gated_game()
+        raw = waiting_game()
+        meta, pages = pack(raw)
+        for report in (lift.run_liftcheck(rom, raw, self.args), invoke(rom, meta, pages, *self.args)):
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertFalse(report.stderr)
+            self.assertTrue(report.stdout.startswith("via before=5 "))
+            self.assertIn(" checkpoint=0000&FF=01,0001&FF=00 ", report.stdout)
+            self.assertTrue(report.stdout.strip().endswith(" initial_shifts=any sampled=frame"))
+            self.assertNotIn("accepted", report.stdout)
+            self.assertNotIn("bound", report.stdout)
+
+    def test_frame_admission(self):
+        rom = gated_game()
+        for name, change in [
+            ("NMI disabled", dict(nmi_enabled=lift.TB_FALSE)),
+            ("pending NMI", dict(nmi_pending=lift.TB_TRUE)),
+            ("no tick delay", dict(min_until_tick=0)),
+            ("IRQ enabled", dict(p=(0, 4))),
+            ("unknown IRQ", dict(p=(0, 0))),
+            ("wrong opcode", dict(pc=0x8015)),
+            ("RAM", dict(pc=0x0014)),
+            ("end of ROM", dict(pc=0xFFFE)),
+        ]:
+            with self.subTest(name=name):
+                self.cpu_only(rom, waiting_game(**change))
+
+    def cpu_only(self, rom, raw):
+        cpu = lift.run_liftcheck(rom, raw, CheckpointTests.args)
+        self.assertEqual(cpu.returncode, 0, cpu.stderr)
+        self.assertNotIn("sampled=", cpu.stdout)
+        sample = lift.run_liftcheck(rom, raw, self.args)
+        self.assertEqual(sample.returncode, 1, sample.stdout)
+        self.assertFalse(sample.stdout)
+        self.assertIn("checkpoint", sample.stderr)
+
+    def test_jump_destination_and_conflicting_options(self):
+        rom = bytearray(gated_game())
+        # A separate candidate with a jump one byte past itself. The real
+        # waiting instruction remains available to all interior paths.
+        rom[16+0x180:16+0x183] = bytes.fromhex("4C 81 81")
+        self.cpu_only(bytes(rom), waiting_game(pc=0x8180))
+        for key in ("--via", "--via-idle"):
+            report = lift.run_liftcheck(bytes(rom), waiting_game(), (*self.args, key, self.args[1]))
+            self.assertNotEqual(report.returncode, 0)
+            self.assertFalse(report.stdout)
+
+
+def continuation(*, height=3, count=1, wait=True, silent=True, missing=False, goals=((1, 1, 255),),
+                 ticks=20000, pose=lift.TB_TRUE, shift=False):
+    from test_lift_v3 import pack_cert_v3, pot_v3
+
+    # Index zero is the universal terminal; the paid suffix does not
+    # claim a separate power-on price.  The first checkpoint is slot 1.
+    rows = [lift.all_states_member()]
+    if not missing:
+        root = lift.nmi_entry_member(height, count, [1, 2], started=pose, idle_pc=0x8014)
+        root["min_until_tick"] = ticks
+        if shift:
+            root["shift0"] = (0, 1)
+        rows += [root, lift.nmi_entry_member(2, 2, [2, 3], idle_pc=0x8014),
+                 lift.nmi_entry_member(1, 3, [0], idle_pc=0x8014)]
+    return pack_cert_v3(0, goals, rows, [pot_v3()] * len(rows), all_states_idx=0,
+                        wait_for_start=wait, require_dmc_silent=silent, max_nodes=16384)
+
+
+class SegmentTests(unittest.TestCase):
+    def check(self, tail, r="3", d="2", *, packed=False, rom=None, raw=None, opts=None, extra=(), ok=False, status=1):
+        from pathlib import Path
+        import tempfile
+
+        if raw is None:
+            raw = opening_game(3)
+        if rom is None:
+            rom = gated_game(n=5)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "suffix.rlft"
+            path.write_bytes(tail)
+            if opts is None:
+                opts = (*CheckpointTests.args, "--via-delay", d, "--segment", str(path), "--remaining", r)
+            args = (*opts, *extra)
+            if packed:
+                report = invoke(rom, *pack(raw), *args)
+            else:
+                report = lift.run_liftcheck(rom, raw, args)
+            if ok:
+                self.assertEqual(report.returncode, 0, report.stderr)
+                self.assertFalse(report.stderr)
+            else:
+                self.assertEqual(report.returncode, status, report.stdout + report.stderr)
+                self.assertFalse(report.stdout)
+                self.assertIn("rejected:", report.stderr)
+            return report.stdout.strip()
+
+    def test_checked_sum_and_clipping(self):
+        import hashlib
+
+        sha = hashlib.sha256(gated_game(n=5)[16:16+16384]).hexdigest()
+        for packed in (False, True):
+            for r in (2, 3):
+                line = self.check(continuation(), str(r), packed=packed, ok=True)
+                self.assertEqual(line, (
+                    f"segment lower={2+r} before=5 clock=from-start flags=0x0003 goals=0001&FF=01 "
+                    f"checkpoint=0000&FF=01,0001&FF=00 entry_l_min=2 remaining={r} "
+                    f"prg_len=16384 prg_sha256={sha} initial_shifts=any"))
+
+    def test_reject_incomplete_coverage(self):
+        for changes in (dict(count=2), dict(height=2), dict(missing=True),
+                        dict(wait=False), dict(silent=False), dict(pose=lift.TB_ANY),
+                        dict(ticks=20001), dict(shift=True), dict(goals=[(1, 2, 255)])):
+            with self.subTest(changes=changes):
+                self.check(continuation(**changes))
+        self.check(continuation(), rom=gated_game(n=2), packed=True)
+        self.check(continuation(), raw=opening_game(4))
+        self.check(continuation(), raw=opening_game(3, force=False))
+        self.check(continuation()[:-1])
+        self.check(opening_game())
+
+    def test_reject_bad_modes_and_prices(self):
+        tail = continuation()
+        for r, d in (("0", "2"), ("3", "0"), ("4", "2"), ("4294967295", "2"), ("1", "4294967295")):
+            self.check(tail, r, d)
+        for extra in (("--expect-bound", "5"), ("--remaining", "1"), ("--segment", "second"),
+                      ("--jobs", "2"), ("--expect-dmc-silent", "0")):
+            self.check(tail, extra=extra, status=2 if extra[0] in ('--remaining', '--segment') else 1)
+        base = CheckpointTests.args
+        for opts in (("--remaining", "3"), ("--segment", "absent"), (*base, "--remaining", "3"),
+                     (*base, "--segment", "absent", "--remaining", "3"),
+                     ("--via-idle", base[1], "--via-delay", "2", "--segment", "absent", "--remaining", "3")):
+            self.check(tail, opts=opts)

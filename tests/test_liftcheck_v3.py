@@ -53,7 +53,7 @@ from tests.test_lift_v3 import (
 )
 
 
-def run_plain(rom_bytes, cert_bytes, extra_args=()):
+def run_plain(rom_bytes, cert_bytes, extra_args=(), *, alias=False):
     with tempfile.TemporaryDirectory() as td:
         rom_path = os.path.join(td, "rom.nes")
         cert_path = os.path.join(td, "cert.rlft")
@@ -61,7 +61,8 @@ def run_plain(rom_bytes, cert_bytes, extra_args=()):
             f.write(rom_bytes)
         with open(cert_path, "wb") as f:
             f.write(cert_bytes)
-        cmd = [LIFTCHECK, rom_path, cert_path, *extra_args]
+        prefix = [LIFTCHECK, "check-v3"] if alias else [LIFTCHECK]
+        cmd = [*prefix, rom_path, cert_path, *extra_args]
         return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
 
@@ -247,6 +248,70 @@ class LiftcheckV3Tests(unittest.TestCase):
             res.stderr.startswith("rejected:"),
             f"expected stderr starting with 'rejected:', got {res.stderr!r}",
         )
+
+    def test_check_v3_and_plain_validate_the_same_claim(self):
+        # One priced interval then zero. Both versions use the same
+        # lower-bound claim and the same two ports.
+        from tests.test_liftcheck import pack_cert
+        code, _ = std_reset()
+        rom = make_rom(code, bytes([0xE6, 0x00, 0x40]))
+        digest = hashlib.sha256(rom[16:16 + 16384]).hexdigest()
+        members = [power_on_member(1, [0], [1]), all_states_member()]
+        goals = [(0, 1, 0xFF)]
+        certs = [
+            pack_cert(1, goals, members, init_member=0, all_states_idx=1),
+            pack_cert_v3(1, goals, members, [pot_v3(), pot_v3()]),
+        ]
+        checks = [
+            ("--expect-bound", "1", "2", "expected bound"),
+            ("--expect-clock", "from-power-on", "from-start", "clock convention"),
+            ("--expect-flags", "0", "1", "expected flags"),
+            ("--expect-dmc-silent", "false", "true", "require_dmc_silent"),
+            ("--expect-goals", "0000&FF=01", "0000&FF=02", "expected goals"),
+            ("--expect-prg-len", "16384", "32768", "expected prg_len"),
+            ("--expect-prg-sha256", digest, "0" * 64, "expected prg_sha256"),
+        ]
+        good = [x for key, value, _, _ in checks for x in (key, value)]
+        for cert in certs:
+            plain = run_plain(rom, cert, good)
+            self.assertAccepted(plain, 1)
+            alias = run_plain(rom, cert, good, alias=True)
+            self.assertAccepted(alias, 1)
+            self.assertEqual(alias.stdout, plain.stdout)
+            for key, _, wrong, reason in checks:
+                with self.subTest(version=cert[4], option=key):
+                    bad = run_plain(rom, cert, [key, wrong], alias=True)
+                    self.assertRejected(bad)
+                    self.assertIn(reason, bad.stderr)
+        # Duplicate options have a distinct usage status in the shared parser.
+        for args, status, reason in [
+            (("--expect-bound",), 1, "missing value"),
+            (("--expect-bound", "1") * 2, 2, "duplicate option"),
+            (("--unknown", "1"), 1, "unknown option"),
+        ]:
+            with self.subTest(arguments=args):
+                regular = run_plain(rom, certs[-1], args)
+                alias = run_plain(rom, certs[-1], args, alias=True)
+                for result in (regular, alias):
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("rejected: " + reason, result.stderr)
+                self.assertEqual(alias.stderr, regular.stderr)
+
+    def test_check_v3_goal_page_boundaries(self):
+        code, _ = std_reset()
+        rom = make_rom(code, bytes([0xE6, 0x00, 0x40]))
+        for addr in (0x00FF, 0x0100, 0x01FF, 0x0200):
+            members = [power_on_member(1, [addr], [1]), all_states_member()]
+            cert = pack_cert_v3(1, [(addr, 1, 0xFF)], members, [pot_v3(), pot_v3()])
+            for alias in (False, True):
+                with self.subTest(addr=addr, alias=alias):
+                    result = run_plain(rom, cert, alias=alias)
+                    if 0x0100 <= addr <= 0x01FF:
+                        self.assertRejected(result)
+                        self.assertIn("stack page", result.stderr)
+                    else:
+                        self.assertAccepted(result, 1)
 
     def test_24bit_low_byte_carry_adc_and_branch_inc(self):
         # Adds +0x0000C0 (192) per frame to $00:$01:$02; goal at >= 0x000300 (768 = 4 frames).

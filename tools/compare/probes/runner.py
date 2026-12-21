@@ -14,6 +14,12 @@ import subprocess
 import sys
 import tempfile
 
+COMPARE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if COMPARE_DIR not in sys.path:
+    sys.path.insert(0, COMPARE_DIR)
+
+import mesen_home  # noqa: E402
+
 from . import DONE_HI, DONE_LO, DONE_MAGIC, PROBES, PROBES_BY_NAME, build_probe, extract_ranges, peek_addrs
 
 DEFAULT_MESEN = "~/.cache/ratnes/ref/mesen-2.1.1/Mesen.app/Contents/MacOS/Mesen"
@@ -67,20 +73,23 @@ def run_mesen(probe, rom_path, mesen_bin, timeout=60):
         env = os.environ.copy()
         env["PROBE_RAM_OUT"] = ram_path
         env["PROBE_FRAMES"] = str(probe["frames"])
-        proc = subprocess.run(
-            [
-                mesen_bin,
-                "--testrunner",
-                lua_path,
-                rom_path,
-                "--nes.autoConfigureInput=false",
-                "--nes.port1.type=NesController",
-                "--nes.port2.type=NesController",
-            ],
-            env=env,
-            capture_output=True,
-            timeout=timeout,
-        )
+        # A new, empty Mesen home per run (mesen_home.py): no save of an
+        # earlier run reaches this one.
+        with mesen_home.isolated_mesen(mesen_bin) as run_bin:
+            proc = subprocess.run(
+                [
+                    run_bin,
+                    "--testrunner",
+                    lua_path,
+                    rom_path,
+                    "--nes.autoConfigureInput=false",
+                    "--nes.port1.type=NesController",
+                    "--nes.port2.type=NesController",
+                ],
+                env=env,
+                capture_output=True,
+                timeout=timeout,
+            )
         if not os.path.isfile(ram_path):
             raise RuntimeError(
                 f"Mesen produced no RAM dump for {probe['name']} "

@@ -545,6 +545,133 @@ class LiftV3Tests(unittest.TestCase):
         res_v1 = run_v3(rom1_img, v1_bytes)
         self.assertAccepted(res_v1, 1)
 
+    def test_indexed_writes_preserve_disjoint_words(self):
+        # The recurring row knows nothing about $00:$01. Its whole
+        # [0,65535] interval must survive by a relation to the entry word.
+        reset, pc = std_reset()
+        members = [
+            power_on_member(500, [0, 1, 3], [1]),
+            nmi_member(0, pc, [(3, 0, 0xFF)], [1, 2]),
+            all_states_member(),
+        ]
+        pot = pot_v3(div0=1, slot0=slot_bin(POT_UP, 1, 0, 1, 0, 65535), lim0=499)
+        cert = pack_cert_v3(500, [(3, 1, 0xFF)], members, [pot_v3(), pot, pot_v3()])
+        # LDA $60 / AND #3 gives an abstract offset in [0,3].
+        x = "a5 60 29 03 aa "
+        y = "a5 60 29 03 a8 "
+        # STA ($10),Y with $10 in [0,3], high byte $11 and Y exact.
+        ptr = "a5 60 29 03 85 10 a9 07 85 11 a0 "
+        # STA ($0D,X) with X=3 reads its pointer at $10 and $11.
+        ind_x = "a9 08 85 11 a2 03 a9 "
+        cases = [
+            ("zpx", x + "95 fc", x + "95 fd"),
+            ("zpx_rmw", x + "f6 fc", x + "f6 fd"),
+            ("zpy", y + "96 fc", y + "96 fd"),
+            ("abx", x + "9d fc 07", x + "9d fd 07"),
+            ("abx_rmw", x + "fe fc 0f", x + "fe fd 0f"),
+            ("aby", y + "99 fc 17", y + "99 fd 17"),
+            ("abx_full", "9d 00 04", "9d 01 07"),
+            ("abx_wrap", "a2 05 9d ff ff", "a2 02 9d ff ff"),
+            ("izx", ind_x + "02 85 10 81 0d", ind_x + "01 85 10 81 0d"),
+            ("izy", ptr + "fc 91 10", ptr + "fd 91 10"),
+        ]
+        for mode, clean, alias in cases:
+            for passes, code in [(True, clean), (False, alias)]:
+                with self.subTest(mode=mode, disjoint=passes):
+                    result = run_v3(make_rom(reset, bytes.fromhex(code + " 40")), cert)
+                    if passes:
+                        self.assertAccepted(result, 500)
+                    else:
+                        self.assertRejected(result)
+                        self.assertIn("condition 2", result.stderr)
+
+    def test_pc_index_matches_the_linear_worklist(self):
+        # Constant prices have identical v2/v3 semantics. V2 still
+        # searches the whole worklist. V3 has four rows at the same
+        # NMI vector, nine X values at the loop PC and two distinct
+        # instructions whose addresses map to the same bucket.
+        from tests.test_liftcheck import counter_rom
+        from tests.test_liftcheck_pot import pack_cert_v2, pot_const
+
+        def game(n):
+            rom = bytearray(counter_rom(n))
+            rom[16+0x1040:16+0x104d] = rom[16+0x40:16+0x4d]
+            # LDX #9 / DEX / BNE back to DEX / JMP $9040
+            rom[16+0x40:16+0x48] = bytes.fromhex("a2 09 ca d0 fd 4c 40 90")
+            return bytes(rom)
+
+        for n, cap, omit, ok in ((5, 256, False, True), (4, 256, False, False),
+                                 (5, 256, True, False), (5, 8, False, False)):
+            with self.subTest(n=n, cap=cap, omit=omit):
+                rows = [power_on_member(5, [0, 1], [1])]
+                for c in range(4):
+                    dest = 5 if omit and c == 1 else 2 + c
+                    rows.append(nmi_member(4-c, 0x8009, [(0, c, 255), (1, 0, 255)], [dest]))
+                rows.append(all_states_member())
+                args = (5, [(1, 1, 255)], rows)
+                linear = pack_cert_v2(*args, [pot_const()] * len(rows), max_nodes=cap)
+                indexed = pack_cert_v3(*args, [pot_v3()] * len(rows), max_nodes=cap)
+                a, b = (run_v3(game(n), data) for data in (linear, indexed))
+                self.assertEqual((a.returncode, a.stdout, a.stderr), (b.returncode, b.stdout, b.stderr))
+                if ok:
+                    self.assertAccepted(b, 5)
+                else:
+                    self.assertRejected(b)
+
+    def test_commuted_adc_carry_across_the_low_byte(self):
+        # Track a whole interval of 16-bit positions over a repeated
+        # update. A is the addend, the low byte is the memory operand.
+        reset, pc = std_reset()
+        def trial(addend, carry=0x18, low="65 00", second="69 00"):
+            body = bytes.fromhex(
+                f"{addend} 98 {carry:02x} {low} 85 00 85 20 a5 01 {second} 85 01 "
+                "a5 01 c9 03 90 0c d0 06 a5 00 c9 e8 90 04 a9 01 85 03 40"
+            )
+            return run_v3(make_rom(reset, body), cert)
+
+        # The goal can be raised one instruction before the next tick.
+        # A price floor((999-x)/2) is zero at x >= 998.
+        rows = [
+            power_on_member(500, [0, 1, 3], [1]),
+            nmi_member(0, pc, [(3, 0, 0xFF)], [1, 2]),
+            all_states_member(),
+        ]
+        pot = pot_v3(div0=2, slot0=slot_bin(POT_UP, 1, 0, 1, 0, 999), lim0=999)
+        cert = pack_cert_v3(500, [(3, 1, 0xFF)], rows, [pot_v3(), pot, pot_v3()])
+        self.assertAccepted(trial("a0 02"), 500)                       # zero page
+        self.assertAccepted(trial("a0 02", low="6d 00 08"), 500)     # RAM mirror
+        self.assertRejected(trial("a0 03"))                           # +3 exceeds the slope
+        self.assertRejected(trial("a0 02", carry=0x38))               # SEC
+        self.assertRejected(trial("a0 02", low="6d 00 01"))         # different byte
+        self.assertRejected(trial("a0 02", second="69 01"))         # +258
+        self.assertRejected(trial("a4 20"))                           # unrestricted addend
+
+    def test_ranged_adc_charges_the_largest_possible_step(self):
+        reset, pc = std_reset()
+        rows = [power_on_member(500, [0, 1, 3], [1]),
+                nmi_member(0, pc, [(3, 0, 255)], [1, 2]), all_states_member()]
+
+        def run(addend, lo="65 00", carry="18", div=3, lim=1499, top=1499):
+            # A = Y. Add to the low byte, store a copy, then settle
+            # the carry into the high byte. Win on reaching 1500.
+            body = bytes.fromhex(
+                f"a5 60 {addend} a8 98 {carry} {lo} 85 00 85 20 a5 01 69 00 85 01 "
+                "a5 01 c9 05 90 0c d0 06 a5 00 c9 dc 90 04 a9 01 85 03 40"
+            )
+            pot = pot_v3(div0=div, slot0=slot_bin(POT_UP, 1, 0, 1, 0, top), lim0=lim)
+            cert = pack_cert_v3(500, [(3, 1, 255)], rows, [pot_v3(), pot, pot_v3()])
+            return run_v3(make_rom(reset, body), cert)
+
+        self.assertAccepted(run("29 03"), 500)                     # 0 to 3
+        self.assertAccepted(run("29 03", lo="6d 00 08"), 500)     # mirror
+        self.assertAccepted(run("29 02"), 500)                     # 0 or 2
+        self.assertAccepted(run("29 02 09 01"), 500)               # 1 or 3
+        self.assertRejected(run("29 03", div=2))                   # 3 too fast
+        self.assertRejected(run("29 03", top=1494))                # uncovered high end
+        self.assertRejected(run("29 03", carry="38"))              # carry makes 4
+        self.assertRejected(run("29 07"))                          # 0 to 7
+        self.assertRejected(run("29 03", lo="6d 00 01"))          # different byte
+
     def test_rational_slope_constant_size_and_mutations(self):
         sizes = []
         for P in (400, 4000, 20003):

@@ -38,7 +38,7 @@ import compare_multi  # noqa: E402
 import mesen_trace  # noqa: E402
 
 LIBRETRO_TRACE = os.path.join(COMPARE_DIR, "libretro", "trace.py")
-SUPPORTED_MAPPERS = {0, 1, 2, 3, 4, 7, 11, 13, 21, 22, 23, 25, 34, 66, 69, 71}
+SUPPORTED_MAPPERS = set(common.SUPPORTED_MAPPERS)
 MAX_FRAMES = 60000
 CAL_FRAMES = 2500
 DEFAULT_OFFSETS = {"mesen": 0, "nestopia": 0, "fceumm": 1}
@@ -465,9 +465,15 @@ def process_group(
                         traces, primary="ratnes", refs=("mesen", "fceumm", "nestopia")
                     )
                     if group == "smb":
-                        entry["smb_end"] = {
+                        # Verdict: the strict end condition. The old
+                        # mode-and-world test stays as its own field.
+                        ends = {
                             emu: compare_multi.check_smb_ending(raw)
                             for emu, raw in traces.items()
+                        }
+                        entry["smb_end"] = ends
+                        entry["smb_end_pair"] = {
+                            emu: end["legacy_pair"] for emu, end in ends.items()
                         }
                     entry["local_elapsed_s"] = round(time.monotonic() - t0, 2)
                     lead = entry["comparison"].get("primary_lead")

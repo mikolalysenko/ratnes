@@ -50,6 +50,10 @@ def _run_one(args: Tuple[int, int, dict, str, str, str]) -> Tuple[str, List[Tupl
             ane_magic=int(str(job.get("ane_magic", "ee")), 16),
             lxa_magic=int(str(job.get("lxa_magic", "ff")), 16),
             timeout=timeout,
+            reset_point=job.get("reset_point", "auto"),
+            get_first=job.get("get_first"),
+            dot_offset=job.get("dot_offset"),
+            reset_at=ratnes_trace.parse_reset_at(job.get("reset_at", "240,0")),
         )
         print(f"[{idx}/{total}] done {jid} in {meta['elapsed_seconds']}s", file=sys.stderr, flush=True)
         return jid, [

@@ -14,6 +14,12 @@ Every ROM image and RLFT certificate is constructed synthetically from bytes
 5. Model-scope and vacuity witnesses: bound_t=0 prints `vacuous` and `--expect-bound 0`
    is refused (A1); stack-page goals `$0100-$01FF` are refused with the mid-JSR frame-end
    console counterexample on `ratnes` retained (A2); power-on shift0=0 and 9th-read=1 (H1).
+6. Round 6 (`Attack6Tests`): the in-place fast step against the general step on edges
+   the batch tests leave out (RTS into $8000, PLP clearing I, (zp),Y on a device or
+   through a partly known pointer, zp,X store wrap, partial-X zp RMW, a branch wrapping
+   past $FFFF, JSR below PRG); a 24-bit v3 borrow that wraps out of the top byte;
+   routing of `check-v3`, `--jobs 2`, `--carry-at` and packed metadata; and the
+   bracket's handling of a zero bound.
 """
 import hashlib
 import os
@@ -24,6 +30,12 @@ import tempfile
 import unittest
 
 from tests import harness
+from tests import test_liftcheck as base
+from tests.test_lift_v3 import COMB_SINGLE, pack_cert_v3, pot_v3, slot_bin, std_reset
+from tests.test_lift_v3 import nmi_member as v3_nmi_member
+from tests.test_lift_v3 import power_on_member as v3_power_on_member
+from tests.test_liftcheck_pot import POT_DOWN, POT_UP, pack_cert_v2, pot_const
+from tools.liftcheck.pack import pack
 
 LIFTCHECK = os.environ.get("LIFTCHECK", "build/liftcheck")
 
@@ -1013,6 +1025,402 @@ class LiftCheckAttackTests(unittest.TestCase):
         )
         m0_9 = power_on_member(h=100, targets=[1], kind=KIND_UNTIL_PC, stop_pc=0x802D, ram=[(0x0001, 0x00, 0xFF)])
         self.assertAccepted(run_liftcheck(rom_9th, pack_cert(100, goals, [m0_9, m_idle9, all_states_member()])), 100)
+
+
+# ----------------------------------------------------------------------
+# Round 6 helpers
+# ----------------------------------------------------------------------
+
+
+def straight_edge(code, target, *, source=None, elapsed=0, at=0x8040, reset=b"\x4c\x00\x80", v2=False):
+    """One UNTIL_PC obligation from `at` to a trailing `JMP` (as `test_batch.straight`).
+
+    A v1 file runs the obligation through the in-place fast step (`cert.rt`
+    straight runs). A v2 file with constant prices runs the same members through
+    the general abstract step only. The claimed bound is 1 in both.
+    """
+    stop = at + len(code)
+    rom = make_rom(reset, code + bytes((0x4C, stop & 255, stop >> 8)), nmi_addr=at)
+    initial = base.power_on_member(1, [])
+    extra = base.power_on_member(1, [2])
+    extra.update(kind=base.KIND_UNTIL_PC, pc=at, stop_pc=stop, min_until_tick=100,
+                 shift0=(0xAA, 255), shift1=(0x55, 255))
+    extra.update(source or {})
+    want = base.member_rec(
+        1, base.KIND_UNTIL_NMI, pc=stop, p=(4, 4), started=base.TB_TRUE,
+        nmi_enabled=base.TB_FALSE, nmi_pending=base.TB_FALSE,
+        nmi_inhibit=base.TB_FALSE, dmc_active=base.TB_FALSE,
+        min_until_tick=100 - elapsed, ram=[(1, 0, 255)],
+    )
+    want.update(target)
+    members = [initial, extra, want, base.all_states_member()]
+    if v2:
+        return rom, pack_cert_v2(1, [(1, 1, 255)], members, [pot_const()] * len(members),
+                                 require_dmc_silent=True)
+    return rom, base.pack_cert(1, [(1, 1, 255)], members, require_dmc_silent=True)
+
+
+def run_blocks(rom, meta, pages, *opts):
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "records.rblk")
+        with open(path, "wb") as f:
+            f.write(pages)
+        return run_liftcheck(rom, meta, ["--blocks", path, *opts])
+
+
+def run_alias(rom, cert, extra_args=()):
+    """`liftcheck check-v3 ROM CERT ...`, the alias routed through the shared lower path."""
+    with tempfile.TemporaryDirectory() as td:
+        rom_path = os.path.join(td, "test.nes")
+        cert_path = os.path.join(td, "test.rlft")
+        with open(rom_path, "wb") as f:
+            f.write(rom)
+        with open(cert_path, "wb") as f:
+            f.write(cert)
+        return subprocess.run([LIFTCHECK, "check-v3", rom_path, cert_path, *extra_args],
+                              capture_output=True, text=True, timeout=30)
+
+
+def run_bracket(image, cert, film, goal, cycles=False):
+    with tempfile.TemporaryDirectory() as td:
+        paths = []
+        movie = "p.rnm" if cycles else "p.raw"
+        for name, data in (("g.nes", image), ("c.rlft", cert), (movie, film)):
+            path = os.path.join(td, name)
+            with open(path, "wb") as f:
+                f.write(data)
+            paths.append(path)
+        tail = ["--cycles"] if cycles else []
+        return subprocess.run([LIFTCHECK, "bracket", *paths, *map(str, goal), *tail],
+                              capture_output=True, text=True, timeout=60)
+
+
+def borrow_rom(wrap):
+    """Reset stores $10 to $00. Each NMI subtracts 1 from the 24-bit word $00:$01:$02
+    (SEC; SBC #1; SBC #0; SBC #0), then tests the new word.
+
+    wrap=True sets $03 = 1 once the word is >= $F00000. The word goes $10, $0F, ...,
+    $00, then borrows out of the top byte to $FFFFFF in the 17th NMI, the first
+    frame that reaches the goal. wrap=False sets $03 = 1 once the word is < 1,
+    which first happens in the 16th NMI with no borrow out of the top byte.
+    """
+    reset, loop_pc = std_reset(init_writes=[(0x00, 0x10)])
+    nmi = bytes([
+        0x38, 0xA5, 0x00, 0xE9, 0x01, 0x85, 0x00,
+        0xA5, 0x01, 0xE9, 0x00, 0x85, 0x01,
+        0xA5, 0x02, 0xE9, 0x00, 0x85, 0x02,
+    ])
+    if wrap:
+        # Unsigned 24-bit word >= $F00000, as in test_liftcheck_v3.
+        nmi += bytes([
+            0xA5, 0x02, 0xC9, 0xF0, 0x90, 20, 0xD0, 14,
+            0xA5, 0x01, 0xC9, 0x00, 0x90, 12, 0xD0, 6,
+            0xA5, 0x00, 0xC9, 0x00, 0x90, 4,
+            0xA9, 0x01, 0x85, 0x03,
+            0x40,
+        ])
+    else:
+        # Unsigned 24-bit word < $000001: BCC to the hit, BNE to the RTI.
+        nmi += bytes([
+            0xA5, 0x02, 0xC9, 0x00, 0x90, 17, 0xD0, 14,
+            0xA5, 0x01, 0xC9, 0x00, 0x90, 9, 0xD0, 6,
+            0xA5, 0x00, 0xC9, 0x01, 0x90, 1,
+            0x40,
+            0xA9, 0x01, 0x85, 0x03,
+            0x40,
+        ])
+    return base.make_rom(reset, nmi), loop_pc
+
+
+def borrow_wrap_cert(loop_pc, bound_t, pot):
+    members = [
+        v3_power_on_member(bound_t, [0, 1, 2, 3], [1]),
+        v3_nmi_member(0, loop_pc, [(3, 0, 0xFF)], [1, 2]),
+        base.all_states_member(),
+    ]
+    return pack_cert_v3(bound_t, [(3, 1, 0xFF)], members, [pot_v3(), pot, pot_v3()])
+
+
+def borrow_wrap_exact_cert(loop_pc, bound_t):
+    """Constant prices: one NMI row per word value 16..0, priced at the value."""
+    members = [v3_power_on_member(bound_t, [0, 1, 2, 3], [1])]
+    for w in range(16, -1, -1):
+        # The row for w names the row for w - 1. At w = 0 the goal is reached
+        # and the borrowed word leaves the table.
+        nxt = len(members) + 1
+        ram = [(0, w, 0xFF), (1, 0, 0xFF), (2, 0, 0xFF), (3, 0, 0xFF)]
+        members.append(v3_nmi_member(w, loop_pc, ram, [nxt]))
+    members.append(base.all_states_member())
+    return pack_cert_v3(bound_t, [(3, 1, 0xFF)], members, [pot_v3()] * len(members))
+
+
+def slot24(direction, mul, val_min, val_max):
+    # Bytes $00 (low), $01, $02 (high) form one 24-bit SLOT_BIN word.
+    return slot_bin(direction, mul, 1, 2, val_min, val_max, a0=0, a3=0xFFFF)
+
+
+class Attack6Tests(unittest.TestCase):
+    """Round 6. A test that passes pins a defence; `expectedFailure` marks a finding."""
+
+    def check_both_steps(self, accepted, code, target, **kw):
+        # Fast and general steps must agree, raw and packed with two workers.
+        rom, raw = straight_edge(code, target, **kw)
+        _, general = straight_edge(code, target, v2=True, **kw)
+        meta, pages = pack(raw)
+        runs = (("v1 in-place", run_liftcheck(rom, raw)),
+                ("v1 packed --jobs 2", run_blocks(rom, meta, pages, "--jobs", "2")),
+                ("v2 general step", run_liftcheck(rom, general)))
+        for name, r in runs:
+            with self.subTest(path=name, code=code.hex(), target=target, elapsed=kw.get("elapsed")):
+                self.assertEqual(r.returncode, 0 if accepted else 1, (r.stdout, r.stderr))
+                if accepted:
+                    self.assertTrue(r.stdout.startswith("accepted 1 "), r.stdout)
+                else:
+                    self.assertIn("rejected:", r.stderr)
+                    self.assertEqual(r.stdout, "")
+
+    # -- In-place step (crates/lift/src/fast.rt) against the general step ----
+
+    def test_a6_rts_into_8000_and_ffff(self):
+        # RTS pulls $7FFF and resumes at $8000. The in-place step refuses a
+        # pulled address below $8000 (its dummy read is at $7FFF); the general
+        # step must still give PC = $8000 in 6 cycles.
+        # https://www.nesdev.org/6502_cpu.txt (RTS)
+        stop = 0x8041
+        reset = bytes((0xA9, 0x2A, 0x4C, stop & 255, stop >> 8))  # LDA #$2A; JMP stop
+        src = dict(s=(0xFD, 255), ram=[(1, 0, 255), (0x1FE, 0xFF, 255), (0x1FF, 0x7F, 255)])
+        post = dict(a=(0x2A, 255), s=(0xFF, 255))
+        self.check_both_steps(True, b"\x60", post, source=src, elapsed=11, reset=reset)
+        self.check_both_steps(False, b"\x60", post, source=src, elapsed=10, reset=reset)
+        self.check_both_steps(False, b"\x60", {**post, "a": (0x2B, 255)}, source=src,
+                              elapsed=11, reset=reset)
+        # A pulled $FFFE resumes at $FFFF, past the last safe PC ($FFFD).
+        top = dict(s=(0xFD, 255), ram=[(1, 0, 255), (0x1FE, 0xFE, 255), (0x1FF, 0xFF, 255)])
+        self.check_both_steps(False, b"\x60", {}, source=top, elapsed=6)
+
+    def test_a6_plp_clearing_i_is_unsafe(self):
+        # PLP; SEI; NOP. The SEI boundary has I clear when the pulled byte has
+        # bit 2 clear, so the IRQ guard must fail on both paths.
+        # https://www.nesdev.org/wiki/Status_flags
+        code = bytes.fromhex("28 78 ea")
+        for pulled, ok in ((0x04, True), (0x00, False), (0xFB, False)):
+            with self.subTest(pulled=pulled):
+                src = dict(s=(0xFE, 255), ram=[(1, 0, 255), (0x1FF, pulled, 255)])
+                self.check_both_steps(ok, code, dict(s=(0xFF, 255)), source=src, elapsed=8)
+
+    def test_a6_indirect_y_device_and_partial_pointer(self):
+        # LDA ($20),Y with pointer $2000 and Y = 2 reads PPUSTATUS, which clears
+        # vblank. The in-place operand reader only takes RAM or PRG.
+        # https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+        code = bytes.fromhex("b1 20 ea")
+        src = dict(y=(2, 255), vblank=base.TB_TRUE,
+                   ram=[(1, 0, 255), (0x20, 0x00, 255), (0x21, 0x20, 255)])
+        self.check_both_steps(True, code, dict(vblank=base.TB_FALSE), source=src, elapsed=7)
+        self.check_both_steps(False, code, dict(vblank=base.TB_TRUE), source=src, elapsed=7)
+        self.check_both_steps(False, code, dict(vblank=base.TB_FALSE), source=src, elapsed=6)
+        # A pointer whose low bit is unknown selects $0040 or $0041. Neither
+        # operand may be claimed. The in-place step needs exact pointer bytes,
+        # so all three runs take the general step's any-address read here: it
+        # drops the operand entirely (not even the shared bits a=(4, $FE)) and
+        # allows a page-crossing sixth cycle (8 cycles to the stop, not 7).
+        src = dict(y=(0, 255), ram=[(1, 0, 255), (0x20, 0x40, 0xFE), (0x21, 0x00, 255),
+                                    (0x40, 4, 255), (0x41, 5, 255)])
+        loose = dict(min_until_tick=0)
+        self.check_both_steps(True, code, loose, source=src)
+        self.check_both_steps(True, code, {}, source=src, elapsed=8)
+        self.check_both_steps(False, code, {}, source=src, elapsed=7)
+        for a in ((4, 255), (5, 255), (4, 0xFE)):
+            self.check_both_steps(False, code, {**loose, "a": a}, source=src)
+
+    def test_a6_zero_page_indexed_store_and_partial_rmw(self):
+        # STA $F0,X with X = $20 writes $0010 (zero-page wrap), never $0110.
+        # https://www.nesdev.org/wiki/CPU_addressing_modes
+        code = bytes.fromhex("95 f0 ea")
+        src = dict(a=(0x5A, 255), x=(0x20, 255),
+                   ram=[(1, 0, 255), (0x10, 0, 255), (0x110, 0, 255)])
+        good = [(1, 0, 255), (0x10, 0x5A, 255), (0x110, 0, 255)]
+        self.check_both_steps(True, code, dict(ram=good), source=src, elapsed=6)
+        self.check_both_steps(False, code, dict(ram=good), source=src, elapsed=5)
+        self.check_both_steps(False, code, dict(ram=[(1, 0, 255), (0x110, 0x5A, 255)]),
+                              source=src, elapsed=6)
+        self.check_both_steps(False, code, dict(ram=[(1, 0, 255), (0x10, 0, 255)]),
+                              source=src, elapsed=6)
+        # INC $02,X with X in {0, 1} may change $0002 or $0003. Neither old
+        # value may be claimed afterwards.
+        code = bytes.fromhex("f6 02 ea")
+        src = dict(x=(0, 254), ram=[(1, 0, 255), (2, 7, 255), (3, 7, 255)])
+        self.check_both_steps(True, code, {}, source=src, elapsed=8)
+        for addr in (2, 3):
+            self.check_both_steps(False, code, dict(ram=[(addr, 7, 255)]), source=src, elapsed=8)
+
+    def test_a6_branch_past_ffff_and_jsr_below_prg(self):
+        # BNE +$7F at $FF80 targets $FF82 + $7F = $0001 after the 16-bit wrap.
+        # Taken, the next fetch is outside PRG. Not taken, it falls through.
+        # https://www.nesdev.org/6502_cpu.txt (relative addressing)
+        code = bytes.fromhex("d0 7f")
+        self.check_both_steps(True, code, {}, source=dict(p=(0x26, 255)), elapsed=2, at=0xFF80)
+        self.check_both_steps(False, code, {}, source=dict(p=(0x26, 255)), elapsed=1, at=0xFF80)
+        self.check_both_steps(False, code, {}, source=dict(p=(0x24, 255)), elapsed=100, at=0xFF80)
+        # JSR $6000 pushes a return address and jumps below PRG.
+        self.check_both_steps(False, bytes.fromhex("20 00 60"), {}, elapsed=100)
+
+    # -- RLFT v3 24-bit slots -------------------------------------------------
+
+    def test_a6_v3_24bit_borrow_out_of_top_byte(self):
+        """In the wrap ROM the goal is reached in the 17th frame, when the word borrows
+        from $000000 to $FFFFFF.
+
+        Control 1: the same SBC chain with a goal below 1 (no top-byte borrow on the
+        way) is priced by a 24-bit POT_DOWN slot and proves exactly 16.
+        Control 2: in the wrap ROM, one constant-priced row per word value proves 17.
+        Attack: price the wrap ROM's word as if it only rose (POT_UP from $0FFFFF,
+        div $1000). Every step that stays in [0, $0FFFFF] raises that price. If the
+        24-bit track read the borrow chain as w' = w - 1 without the wrap, the goal
+        path (w' >= $F00000) would force w >= $F00001, a price of 0, and the file
+        would pass with a claim of 1 + 255 = 256.
+        """
+        rom, loop_pc = borrow_rom(wrap=False)
+        down = pot_v3(comb_mode=COMB_SINGLE, div0=1, slot0=slot24(POT_DOWN, 1, 1, 0x0FFFFF), lim0=1)
+        r = run_liftcheck(rom, borrow_wrap_cert(loop_pc, 16, down))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("accepted 16 "), r.stdout)
+        r = run_liftcheck(rom, borrow_wrap_cert(loop_pc, 17, down))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("rejected:", r.stderr)
+        rom, loop_pc = borrow_rom(wrap=True)
+        r = run_liftcheck(rom, borrow_wrap_exact_cert(loop_pc, 17))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("accepted 17 "), r.stdout)
+        r = run_liftcheck(rom, borrow_wrap_exact_cert(loop_pc, 18))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("rejected:", r.stderr)
+        rising = pot_v3(comb_mode=COMB_SINGLE, div0=0x1000,
+                        slot0=slot24(POT_UP, 1, 0, 0x0FFFFF), lim0=0x0FFFFF)
+        for bound in (256, 2):
+            with self.subTest(bound=bound):
+                r = run_liftcheck(rom, borrow_wrap_cert(loop_pc, bound, rising))
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("rejected: goal may hold before bound reaches zero", r.stderr)
+
+    # -- Routing of the shared lower-bound path (tools/liftcheck/src/main.rt) --
+
+    def test_a6_check_v3_alias_jobs_carry_and_packed_versions(self):
+        code, _ = std_reset()
+        rom = base.make_rom(code, bytes([0xE6, 0x00, 0x40]))
+        members = [v3_power_on_member(1, [0], [1]), base.all_states_member()]
+        goals = [(0, 1, 0xFF)]
+        v3 = pack_cert_v3(1, goals, members, [pot_v3(), pot_v3()])
+        v1 = base.pack_cert(1, goals, members, init_member=0, all_states_idx=1)
+        plain = run_liftcheck(rom, v3)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertTrue(plain.stdout.startswith("accepted 1 "), plain.stdout)
+        # `--jobs 2` on a v3 file falls back to the serial checker with the same claim
+        # (docs/semantics-lift.md "Two-worker checking" names v1 and v2 only).
+        for r in (run_liftcheck(rom, v3, ["--jobs", "2"]), run_alias(rom, v3, ["--jobs", "2"]),
+                  run_alias(rom, v3)):
+            self.assertEqual((r.returncode, r.stdout), (0, plain.stdout), r.stderr)
+        # Carry hints exist only for v1, through either spelling.
+        for r in (run_liftcheck(rom, v3, ["--carry-at", "auto"]),
+                  run_alias(rom, v3, ["--carry-at", "auto"])):
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("needs a v1 certificate", r.stderr)
+        # A zero bound and `--expect-bound 0` keep the A1 treatment through the alias.
+        zero = pack_cert_v3(0, goals, [base.all_states_member()], [pot_v3()],
+                            init_member=0, all_states_idx=0)
+        r = run_alias(rom, zero)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("vacuous 0 "), r.stdout)
+        r = run_alias(rom, v3, ["--expect-bound", "0"])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("vacuous", r.stderr)
+        # The v3 table must end exactly after the last price record.
+        for blob in (v3 + b"\0", v3[:-1], v3 + bytes(80)):
+            r = run_liftcheck(rom, blob)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("rejected:", r.stderr)
+        # Packed metadata is v1 only, although docs/semantics-lift.md says v1/v2.
+        meta, pages = pack(v1)
+        r = run_blocks(rom, meta, pages)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, plain.stdout)
+        for version in (2, 3):
+            with self.subTest(version=version):
+                other = bytearray(meta)
+                struct.pack_into("<H", other, 4, version)
+                for opts in ((), ("--jobs", "2")):
+                    r = run_blocks(rom, bytes(other), pages, *opts)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn("rejected: unsupported certificate version", r.stderr)
+
+    # -- Bracket (crates/lift/src/witness.rt, tools/liftcheck/src/witness.rt) --
+
+    # Same text as test_witness.CycleTests: five idle frames, then two with Start.
+    RNM = ("rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\n"
+           "port0 gamepad\nport1 gamepad\nport2 none\n"
+           + "f . ........ ........\n" * 5 + "f . ....T... ........\n" * 2).encode()
+
+    @staticmethod
+    def zero_bracket_inputs():
+        # Imported here: a module-level import would rerun test_witness classes.
+        from tests.test_witness import gated_game
+        # One AllStates row and bound 0, with both bracket flags and a goal
+        # implied by the requested comparisons. The movie wins after 2 paid frames.
+        cert = base.pack_cert(0, [(1, 1, 255)], [base.all_states_member()], init_member=0,
+                              all_states_idx=0, wait_for_start=True, require_dmc_silent=True)
+        return gated_game(), cert, bytes(10) + bytes([8, 0, 8, 0])
+
+    def test_a6_bracket_bound_zero_baseline(self):
+        image, cert, film = self.zero_bracket_inputs()
+        plain = run_liftcheck(image, cert)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertTrue(plain.stdout.startswith("vacuous 0 "), plain.stdout)
+        for cycles, movie in ((False, film), (True, self.RNM)):
+            with self.subTest(cycles=cycles):
+                r = run_bracket(image, cert, movie, (0, 2, 1, 1), cycles=cycles)
+                # Either the zero bound is printed as such, or it is refused as
+                # vacuous. No other rejection may hide it.
+                if r.returncode == 0:
+                    self.assertIn("bracket lower=0 upper=2 equal=false ", r.stdout)
+                else:
+                    self.assertIn("vacuous", r.stderr)
+
+    def assert_zero_marked(self, cycles):
+        image, cert, film = self.zero_bracket_inputs()
+        movie = self.RNM if cycles else film
+        r = run_bracket(image, cert, movie, (0, 2, 1, 1), cycles=cycles)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        header, witness = r.stdout.splitlines()
+        self.assertIn("bracket lower=0 upper=2 equal=false ", header)
+        self.assertEqual(header.split().count("vacuous=true"), 1)
+        self.assertNotIn("vacuous", witness)
+        self.assertEqual("source=rnm-cycles" in witness, cycles)
+
+    def test_a6_bracket_goal_free_certificate(self):
+        # With no goal records, `covers` holds for any requested comparisons, but
+        # the empty goal holds at power-on, so no positive bound can be checked.
+        from tests.test_witness import gated_cert, gated_game
+        cert = gated_cert(goals=())
+        self.assertEqual(run_liftcheck(gated_game(), cert).returncode, 1)
+        r = run_bracket(gated_game(), cert, bytes(10) + bytes([8, 0, 8, 0]), (0, 2, 1, 1))
+        self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+        self.assertIn("Certificate", r.stderr)
+        self.assertEqual(r.stdout, "")
+
+    def test_a6_bracket_bound_zero_is_marked(self):
+        self.assert_zero_marked(cycles=False)
+
+    def test_a6_bracket_cycles_bound_zero_is_marked(self):
+        self.assert_zero_marked(cycles=True)
+
+    def test_a6_positive_bracket_has_no_vacuity_marker(self):
+        from tests.test_witness import gated_cert
+        image, _, film = self.zero_bracket_inputs()
+        for cycles, movie in ((False, film), (True, self.RNM)):
+            with self.subTest(cycles=cycles):
+                r = run_bracket(image, gated_cert(), movie, (0, 2, 1, 1), cycles=cycles)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("bracket lower=2 upper=2 equal=true ", r.stdout)
+                self.assertNotIn("vacuous", r.stdout)
 
 
 if __name__ == "__main__":

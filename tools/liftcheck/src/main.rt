@@ -2,7 +2,7 @@
 //! iNES / NES 2.0 cartridge image using the proved checker in `crates/lift`.
 //!
 //! Usage:
-//!   liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-bound N]
+//!   liftcheck <rom.nes> <cert.rlft> [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--expect-shifts any] [--expect-bound N]
 //!       [--expect-clock from-start|from-power-on] [--expect-flags N]
 //!       [--expect-dmc-silent 0|1|true|false] [--expect-goals ADDR&MASK=VAL,...]
 //!       [--expect-prg-len N] [--expect-prg-sha256 64HEX]
@@ -418,6 +418,16 @@ struct ExpectOpts {
     prg_sha256: Option<String>,
     blocks: Option<String>,
     jobs: Option<u8>,
+    any_shifts: bool,
+    via: Option<Vec<GoalRec>>,
+    sampled: bool,
+    before: Option<u32>,
+    delay: Option<u32>,
+    segment: Option<String>,
+    remaining: Option<u32>,
+    observe: Option<Vec<GoalRec>>,
+    through: Option<u32>,
+    price: Option<u32>,
     carry: Vec<u8>,
 }
 
@@ -466,6 +476,85 @@ fn validate_goals_outside_stack(goals: &[GoalRec]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_expect(opts: &mut ExpectOpts, key: &str, val: &str) -> Result<(), String> {
+    if key == "--expect-bound" {
+        check_not_dup(opts.bound_t.is_some(), key)?;
+        let b = parse_u32_dec(val, 0xFFFF_FFFF)?;
+        if b == 0 {
+            return Err(
+                "--expect-bound 0 is vacuous and not allowed (bound 0 checks no instructions or safety)"
+                    .to_string(),
+            );
+        }
+        opts.bound_t = Some(b);
+    } else if key == "--expect-clock" {
+        check_not_dup(opts.wait_for_start.is_some(), key)?;
+        opts.wait_for_start = Some(parse_clock_flag(val)?);
+    } else if key == "--expect-flags" {
+        check_not_dup(opts.flags.is_some(), key)?;
+        opts.flags = Some(parse_u16_int(val)?);
+    } else if key == "--expect-dmc-silent" {
+        check_not_dup(opts.require_dmc_silent.is_some(), key)?;
+        opts.require_dmc_silent = Some(parse_bool_flag(val)?);
+    } else if key == "--expect-goals" {
+        check_not_dup(opts.goals.is_some(), key)?;
+        opts.goals = Some(parse_goals_arg(val)?);
+    } else if key == "--expect-prg-len" {
+        check_not_dup(opts.prg_len.is_some(), key)?;
+        opts.prg_len = Some(parse_u32_dec(val, 0xFFFF_FFFF)? as usize);
+    } else if key == "--expect-prg-sha256" {
+        check_not_dup(opts.prg_sha256.is_some(), key)?;
+        opts.prg_sha256 = Some(parse_sha256_arg(val)?);
+    } else {
+        return Err(format!("unknown option: {}", key));
+    }
+    Ok(())
+}
+
+fn read_condition(opts: &mut ExpectOpts, key: &str, val: &str) -> Result<(), String> {
+    if key == "--via" || key == "--via-idle" {
+        check_not_dup(opts.via.is_some(), key)?;
+        let tags = parse_goals_arg(val)?;
+        validate_goals_outside_stack(&tags)?;
+        let mut k = 0usize;
+        while k < tags.len() {
+            let g = tags[k];
+            if g.addr >= 2048 || g.mask == 0 || (g.val & !g.mask) != 0 {
+                return Err("invalid checkpoint test".to_string());
+            }
+            k += 1;
+        }
+        opts.via = Some(tags);
+        opts.sampled = key == "--via-idle";
+    } else if key == "--segment" {
+        check_not_dup(opts.segment.is_some(), key)?;
+        opts.segment = Some(val.to_string());
+    } else if key == "--remaining" {
+        check_not_dup(opts.remaining.is_some(), key)?;
+        opts.remaining = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
+    } else if key == "--via-delay" {
+        check_not_dup(opts.delay.is_some(), key)?;
+        opts.delay = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
+    } else if key == "--expect-before" {
+        check_not_dup(opts.before.is_some(), key)?;
+        opts.before = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
+    } else if key == "--observe" {
+        check_not_dup(opts.observe.is_some(), key)?;
+        let event = parse_goals_arg(val)?;
+        validate_goals_outside_stack(&event)?;
+        opts.observe = Some(event);
+    } else if key == "--observe-through" {
+        check_not_dup(opts.through.is_some(), key)?;
+        opts.through = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
+    } else if key == "--observe-price" {
+        check_not_dup(opts.price.is_some(), key)?;
+        opts.price = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
+    } else {
+        return read_expect(opts, key, val);
+    }
+    Ok(())
+}
+
 fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
     let mut opts = ExpectOpts {
         bound_t: None,
@@ -477,6 +566,16 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         prg_sha256: None,
         blocks: None,
         jobs: None,
+        any_shifts: false,
+        via: None,
+        sampled: false,
+        before: None,
+        delay: None,
+        segment: None,
+        remaining: None,
+        observe: None,
+        through: None,
+        price: None,
         carry: Vec::new(),
     };
     let mut i: usize = 3;
@@ -498,38 +597,31 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
                 return Err("expected one --jobs 1 or --jobs 2".to_string());
             }
             opts.jobs = Some(if val == "1" { 1 } else { 2 });
-        } else if key == "--expect-bound" {
-            check_not_dup(opts.bound_t.is_some(), key)?;
-            let b = parse_u32_dec(val, 0xFFFF_FFFF)?;
-            if b == 0 {
-                return Err(
-                    "--expect-bound 0 is vacuous and not allowed (bound 0 checks no instructions or safety)"
-                        .to_string(),
-                );
+        } else if key == "--expect-shifts" {
+            check_not_dup(opts.any_shifts, key)?;
+            if val != "any" {
+                return Err("expected --expect-shifts any".to_string());
             }
-            opts.bound_t = Some(b);
-        } else if key == "--expect-clock" {
-            check_not_dup(opts.wait_for_start.is_some(), key)?;
-            opts.wait_for_start = Some(parse_clock_flag(val)?);
-        } else if key == "--expect-flags" {
-            check_not_dup(opts.flags.is_some(), key)?;
-            opts.flags = Some(parse_u16_int(val)?);
-        } else if key == "--expect-dmc-silent" {
-            check_not_dup(opts.require_dmc_silent.is_some(), key)?;
-            opts.require_dmc_silent = Some(parse_bool_flag(val)?);
-        } else if key == "--expect-goals" {
-            check_not_dup(opts.goals.is_some(), key)?;
-            opts.goals = Some(parse_goals_arg(val)?);
-        } else if key == "--expect-prg-len" {
-            check_not_dup(opts.prg_len.is_some(), key)?;
-            opts.prg_len = Some(parse_u32_dec(val, 0xFFFF_FFFF)? as usize);
-        } else if key == "--expect-prg-sha256" {
-            check_not_dup(opts.prg_sha256.is_some(), key)?;
-            opts.prg_sha256 = Some(parse_sha256_arg(val)?);
+            opts.any_shifts = true;
         } else {
-            return Err(format!("unknown option: {}", key));
+            read_condition(&mut opts, key, val)?;
         }
         i += 2;
+    }
+    if opts.observe.is_some() != opts.through.is_some() || opts.observe.is_some() != opts.price.is_some() {
+        return Err("use --observe, --observe-through and --observe-price together".to_string());
+    }
+    if opts.via.is_some() {
+        if opts.bound_t.is_some() || opts.observe.is_some() || opts.jobs == Some(2) {
+            return Err("--via or --via-idle cannot be combined with --expect-bound, --observe or --jobs 2".to_string());
+        }
+    } else if opts.before.is_some() || opts.delay.is_some() {
+        return Err("--expect-before and --via-delay require --via or --via-idle".to_string());
+    }
+    if opts.segment.is_some() || opts.remaining.is_some() {
+        if opts.segment.is_none() || opts.remaining.is_none() || opts.via.is_none() || opts.sampled || opts.delay.is_none() {
+            return Err("use --segment and --remaining with --via and --via-delay".to_string());
+        }
     }
     Ok(opts)
 }
@@ -672,39 +764,163 @@ fn run_concrete(rom_path: &str, steps_str: &str) -> Result<String, String> {
     ))
 }
 
-fn run_v3_test(rom_path: &str, cert_path: &str) -> Result<String, String> {
-    let rom_bytes = match fs::read(rom_path) {
-        Ok(b) => b,
-        Err(e) => return Err(format!("cannot read rom {}: {}", rom_path, e)),
-    };
-    let rom = match parse(&rom_bytes) {
-        Ok(r) => r,
-        Err(e) => return Err(format!("bad rom {}: {:?}", rom_path, e)),
-    };
-    validate_nrom_ntsc_rom(&rom_bytes, &rom)?;
-    let prg_sha = sha256_hex(&rom.prg);
-    let prg_len = rom.prg.len();
-    let cert_bytes = match fs::read(cert_path) {
-        Ok(b) => b,
-        Err(e) => return Err(format!("cannot read certificate {}: {}", cert_path, e)),
-    };
-    let claim = match verify_certificate_v3_claim(&rom.prg, &cert_bytes) {
-        Ok(c) => c,
-        Err(e) => return Err(err_reason(e).to_string()),
-    };
-    Ok(format_claim(&claim, prg_len, &prg_sha))
-}
-
-fn run(args: &[String]) -> Result<String, String> {
+// Keep check-v3 as an alias of the regular checker. Both spellings
+// must validate the same console goals and expected claim fields.
+fn run(args: &[String], lower: bool) -> Result<String, String> {
     if args.len() == 4 && args[1] == "run" {
         return run_concrete(&args[2], &args[3]);
     }
-    if args.len() == 4 && args[1] == "check-v3" {
-        return run_v3_test(&args[2], &args[3]);
+    if !lower && args.len() >= 4 && args[1] == "check-v3" {
+        return run_lower(&args[1..args.len()]);
     }
+    run_lower(args)
+}
+
+fn run_batch(
+    prg: &[u8], cert: &[u8], data: &[u8], raw: bool, opts: &ExpectOpts,
+) -> Result<VerifiedClaim, CertError>
+    requires same { raw ≡ true → data.now ≡ cert.now }
+{
+    let pair = opts.jobs == Some(2);
+    if let Some(ref goals) = opts.observe {
+        if let Some(limit) = opts.through {
+            if let Some(price) = opts.price {
+                return parallel::survey(
+                    prg, cert, data, raw, &opts.carry, pair, opts.any_shifts,
+                    goals.clone(), limit, price,
+                );
+            }
+        }
+        return Err(CertError::BadBounds);
+    }
+    parallel::verify(prg, cert, data, raw, &opts.carry, pair, opts.any_shifts)
+}
+
+fn describe_lower(line: String, opts: &ExpectOpts) -> String {
+    let mut note = line;
+    if opts.any_shifts {
+        note.push_str(" initial_shifts=any");
+    }
+    if let Some(ref goals) = opts.observe {
+        if let Some(limit) = opts.through {
+            if let Some(price) = opts.price {
+                note.push_str(&format!(
+                    " event={} through={} conditional_l_min={}",
+                    format_goals(goals), limit, (price as u64) + 1
+                ));
+            }
+        }
+    }
+    note
+}
+
+
+// A relative receipt never enters the lower-bound formatting path.
+fn check_via(opts: &ExpectOpts, v: &lift::batch::Via, size: usize, digest: &str) -> Result<(), String> {
+    validate_goals_outside_stack(&v.goals)?;
+    if let Some(n) = opts.before {
+        if v.before != n {
+            return Err("checkpoint price differs from --expect-before".to_string());
+        }
+    }
+    if opts.wait_for_start == Some(false) {
+        return Err("checkpoint needs --expect-clock from-start".to_string());
+    }
+    if let Some(flags) = opts.flags {
+        if flags != v.flags {
+            return Err("checkpoint header differs from --expect-flags".to_string());
+        }
+    }
+    if let Some(silent) = opts.require_dmc_silent {
+        if silent != v.silent {
+            return Err("checkpoint header differs from --expect-dmc-silent".to_string());
+        }
+    }
+    if let Some(ref gs) = opts.goals {
+        if !goals_eq(&v.goals, gs) {
+            return Err("checkpoint target differs from --expect-goals".to_string());
+        }
+    }
+    if let Some(len) = opts.prg_len {
+        if len != size {
+            return Err("program size differs from --expect-prg-len".to_string());
+        }
+    }
+    if let Some(ref sha) = opts.prg_sha256 {
+        if sha.as_str() != digest {
+            return Err("program differs from --expect-prg-sha256".to_string());
+        }
+    }
+    Ok(())
+}
+
+// A successful segment pays only delay + remaining. The prefix
+// header is a ceiling on the claim, not the size of the claim.
+fn run_segment(
+    prg: &[u8], cert: &[u8], data: &[u8], raw: bool, digest: &str,
+    opts: &ExpectOpts, gs: &[GoalRec], path: &str, delay: u32, remaining: u32,
+) -> Result<String, String>
+    requires same { raw ≡ true → data.now ≡ cert.now }
+{
+    let tail = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("cannot read segment {}: {}", path, e)),
+    };
+    let v = match lift::batch::segment(prg, cert, data, raw, &tail, gs, delay, remaining, opts.any_shifts, &opts.carry) {
+        Ok(v) => v,
+        Err(CertError::BadMask) => return Err("segment mask, checkpoint or target mismatch".to_string()),
+        Err(CertError::BadCount) => return Err("invalid count or no segment checkpoint".to_string()),
+        Err(CertError::BadInitMember) => return Err("initial or segment entry coverage or price failed".to_string()),
+        Err(e) => return Err(err_reason(e).to_string()),
+    };
+    check_via(opts, &v, prg.len(), digest)?;
+    let total = delay as u64 + remaining as u64;
+    let mut msg = format!(
+        "segment lower={} before={} clock=from-start flags=0x{:04X} goals={} checkpoint={} entry_l_min={} remaining={} prg_len={} prg_sha256={}",
+        total, v.before, v.flags, format_goals(&v.goals), format_goals(gs), delay, remaining, prg.len(), digest
+    );
+    if opts.any_shifts {
+        msg.push_str(" initial_shifts=any");
+    }
+    Ok(msg)
+}
+
+fn run_via(
+    prg: &[u8], cert: &[u8], data: &[u8], raw: bool, digest: &str, opts: &ExpectOpts, gs: &[GoalRec],
+) -> Result<String, String>
+    requires same { raw ≡ true → data.now ≡ cert.now }
+{
+    let delay = match opts.delay { Some(n) => n, None => 1 };
+    if let Some(ref path) = opts.segment {
+        if let Some(remaining) = opts.remaining {
+            return run_segment(prg, cert, data, raw, digest, opts, gs, path, delay, remaining);
+        }
+        return Err("missing segment price".to_string());
+    }
+    let v = match lift::batch::via(prg, cert, data, raw, gs, delay, opts.any_shifts, opts.sampled, &opts.carry) {
+        Ok(v) => v,
+        Err(CertError::BadMask) => return Err("checkpoint mismatch or missing idle guarantee".to_string()),
+        Err(CertError::BadCount) => return Err("invalid count or no marked checkpoint".to_string()),
+        Err(e) => return Err(err_reason(e).to_string()),
+    };
+    check_via(opts, &v, prg.len(), digest)?;
+    let mut msg = format!(
+        "via before={} clock=from-start flags=0x{:04X} goals={} checkpoint={} entry_l_min={} prg_len={} prg_sha256={}",
+        v.before, v.flags, format_goals(&v.goals), format_goals(gs), delay, prg.len(), digest
+    );
+    if opts.any_shifts {
+        msg.push_str(" initial_shifts=any");
+    }
+    if v.sampled {
+        msg.push_str(" sampled=frame");
+    }
+    Ok(msg)
+}
+
+fn run_lower(args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err(
-            "usage: liftcheck <rom.nes> <cert.rlft> [--blocks pages.rblk] [--jobs 1|2] [--carry-at auto|HEX,...] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
+            "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--expect-shifts any] [--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--segment V3 --remaining R] [--expect-* ...] | liftcheck run <rom.nes> <steps>"
                 .to_string(),
         );
     }
@@ -726,7 +942,16 @@ fn run(args: &[String]) -> Result<String, String> {
     };
     let pair = opts.jobs == Some(2);
     let v1 = cert_bytes.len() >= 6 && cert_bytes[4] == 1 && cert_bytes[5] == 0;
-    let mode = pair || !opts.carry.is_empty();
+    let mode = pair || !opts.carry.is_empty() || opts.any_shifts || opts.observe.is_some();
+    if !v1 && opts.via.is_some() {
+        return Err("--via or --via-idle needs a v1 certificate".to_string());
+    }
+    if !v1 && opts.observe.is_some() {
+        return Err("--observe needs a v1 certificate".to_string());
+    }
+    if !v1 && opts.any_shifts {
+        return Err("--expect-shifts needs a v1 certificate".to_string());
+    }
     if !v1 && !opts.carry.is_empty() {
         return Err("--carry-at needs a v1 certificate".to_string());
     }
@@ -735,33 +960,47 @@ fn run(args: &[String]) -> Result<String, String> {
             Ok(b) => b,
             Err(e) => return Err(format!("cannot read blocks {}: {}", path, e)),
         };
+        if let Some(ref tags) = opts.via {
+            return run_via(&rom.prg, &cert_bytes, &pages, false, &prg_sha, &opts, tags);
+        }
         if mode {
-            parallel::verify(&rom.prg, &cert_bytes, &pages, false, &opts.carry, pair)
+            run_batch(&rom.prg, &cert_bytes, &pages, false, &opts)
         } else {
             lift::cert_packed::verify_packed_claim(&rom.prg, &cert_bytes, &pages)
         }
+    } else if let Some(ref tags) = opts.via {
+        return run_via(&rom.prg, &cert_bytes, &cert_bytes, true, &prg_sha, &opts, tags);
     } else if mode && v1 {
-        parallel::verify(&rom.prg, &cert_bytes, &cert_bytes, true, &opts.carry, pair)
+        run_batch(&rom.prg, &cert_bytes, &cert_bytes, true, &opts)
     } else {
         verify_certificate_v3_claim(&rom.prg, &cert_bytes)
     };
     let claim = match checked {
         Ok(c) => c,
-        Err(e) => return Err(err_reason(e).to_string()),
+        Err(e) => {
+            if opts.any_shifts && e == CertError::BadInitMember {
+                return Err("initial member must cover power-on with both shift masks zero".to_string());
+            }
+            return Err(err_reason(e).to_string());
+        }
     };
     check_expect_opts(&opts, &claim, prg_len, &prg_sha)?;
-    Ok(format_claim(&claim, prg_len, &prg_sha))
+    let line = format_claim(&claim, prg_len, &prg_sha);
+    Ok(describe_lower(line, &opts))
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    // Keep lower-only invocations with a ROM named witness or bracket.
+    // Keep lower-only invocations with a ROM named witness, bracket or check-v3.
     let lower = args.len() == 3 || (args.len() > 3
-        && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at"));
+        && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at"
+            || args[3] == "--segment" || args[3] == "--remaining"
+            || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay"
+            || args[3] == "--observe" || args[3] == "--observe-through" || args[3] == "--observe-price"));
     if !lower && args.len() >= 2 && (args[1] == "witness" || args[1] == "bracket") {
         return witness::run(&args);
     }
-    match run(&args) {
+    match run(&args, lower) {
         Ok(msg) => {
             println!("{}", msg);
             ExitCode::SUCCESS

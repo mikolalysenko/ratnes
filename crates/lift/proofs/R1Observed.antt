@@ -1,0 +1,224 @@
+-- Preserve the RAM word at each call of the real cycle interface.
+-- The prior word belongs to the given physical history, even if
+-- several paths could have reached the same endpoint.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.R1Actions use decide, finish-run, readable, realize
+from Rattle.lift.crate.proofs.R1Aged use below
+from Rattle.lift.crate.proofs.R1Calls use Clock, logged, machine, one
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Flight use FlightFrom, launch, look, suspended
+from Rattle.lift.crate.proofs.R1PriceAt use cost
+from Rattle.lift.crate.proofs.R1Step use commit, finished, no-input, unfinished
+from Rattle.lift.crate.proofs.R1Sublevel use OnDomain, Raw, grows, price
+from Rattle.lift.crate.proofs.R1Visit use
+    Reader, actions, join, last-step, note, single, whole, word
+from Rattle.lift.crate.proofs.R1Wrap use Matches, one as move
+from Rattle.lift.specs.Machine use LEvent, LRun, LState, frames_after_start, run_nil
+from Rattle.lift.specs.R1 use
+    Aligned, Check, Complete, Good, Legal, LegalInput, Model, Point, R1Deps, SafeAt, SameData,
+    budget, changed, next, plan, released, reserve, retiring, root
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.specs.NesCycle use nes_cycle_hooks, nes_cycle_post
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use Bool, List, [], false, not, true, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub log : Reader → Point → Nes → List ℕ → List ℕ
+log r b z w = note (r.emit b.n.ram z.ram) w
+
+abbrev pub along : (r : Reader) (b : Point) (xs : List Input) (c : Point) →
+    Raw b xs c → List ℕ → List ℕ
+along r b [] c path w = w
+along r b (i ∷ xs) c path w =
+    along r (logged b i path.0 path.1) xs c path.3 (log r b path.0 w)
+
+abbrev pub Protected : Check → List ℕ → LState → ℕ → Bool → Type 0
+Protected check prg seed d wait =
+    (es : List LEvent) (s : LState) → LRun prg seed es s →
+    frames_after_start (not wait) es < d → SafeAt check prg s
+
+pub record Projection (prg : List ℕ) (seed : LState) (r : Reader) (wait : Bool)
+    (z : Nes) (bound : ℕ) (w : List ℕ) : Type 0 where
+    pub es : List LEvent
+    pub s : LState
+    pub path : LRun prg seed es s
+    pub labels : word r path [] ≡ w
+    pub same : SameData s.ram z.ram
+    pub paid : frames_after_start (not wait) es ≤ bound
+
+pub record Active (h : CycleHooks) (m : Model) (prg : List ℕ) (seed : LState)
+    (r : Reader) (a b : Point) (i : Input) (w : List ℕ) : Type 0 where
+    pub f : FlightFrom seed h m prg a i
+    pub path : LRun prg seed f.events f.old
+    pub labels : word r path [] ≡ w
+    pub same : Matches a b
+
+pub good : {check : Check} {h : CycleHooks} {prg : List ℕ} {n : Nes}
+    {seed : LState} {limit : ℕ} {wait : Bool} {r : Reader} {w : List ℕ}
+    (d : R1Deps check h prg n) → Protected check prg seed limit wait →
+    {a b : Point} {i : Input} →
+    (v : Active h d.model prg seed r a b i w) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
+    price wait b i < limit → Good (look v.f ok j later)
+good {limit = limit} {wait = wait} d safe {a} {b} {i} v ok j later cheap =
+    let low : price wait a i < limit =
+        subst (λ t. budget (not wait) (reserve t i) < limit) v.same.3 cheap in
+    elim (decide d (look v.f ok j later)) [
+      inl pass ↦ pass
+    | inr bad ↦ absurd (bad (safe v.f.events v.f.old v.path
+        (omega only (below wait a i v.f, low)))) ]
+
+bytes : {a b : Point} (s : LState) → SameData s.ram a.n.ram → Matches a b →
+    SameData s.ram b.n.ram
+bytes s prior eq = subst (SameData s.ram) (ap (λ x. x.ram) (sym eq.0)) prior
+
+repeat : {prg : List ℕ} {seed t : LState} {es : List LEvent} →
+    (r : Reader) (b : Point) (z : Nes) (w : List ℕ) (p : LRun prg seed es t) →
+    word r p [] ≡ w → SameData t.ram b.n.ram → SameData t.ram z.ram →
+    word r p [] ≡ log r b z w
+repeat {t = t} r b z w p seen old new =
+    let quiet = sym (r.stable t.ram t.ram b.n.ram z.ram old new) ∙ r.skip t.ram in
+    seen ∙ rw quiet refl
+
+append : {prg : List ℕ} {seed t s : LState} {es xs : List LEvent} →
+    (r : Reader) (b : Point) (z : Nes) (w : List ℕ)
+    (p : LRun prg seed es t) (last : LRun prg t xs s) →
+    word r p [] ≡ w → actions xs ≤ 1 → SameData t.ram b.n.ram → SameData s.ram z.ram →
+    (path : LRun prg seed (es ++ xs) s) × (word r path [] ≡ log r b z w)
+append {t = t} {s = s} r b z w p last seen small old new =
+    let x = join r p last [] in
+    let eq = r.stable t.ram s.ram b.n.ram z.ram old new in
+    (x.0, x.1 ∙ ap (word r last) seen ∙ single r last w small ∙ ap (λ v. note v w) eq)
+
+pub advance : {clock : Clock} {check : Check} {prg : List ℕ} {n : Nes}
+    {seed : LState} {r : Reader} {w : List ℕ}
+    (d : R1Deps check (nes_cycle_hooks (machine clock)) prg n) →
+    OnDomain clock d.model prg → {a b : Point} {i : Input} →
+    (v : Active (nes_cycle_hooks (machine clock)) d.model prg seed r a b i w)
+    (ok : LegalInput i) (j : Input) (later : LegalInput j) → Good (look v.f ok j later) →
+    (z : Nes) (y : Output) → nes_cycle_post b.n z b.out y i →
+    Active (nes_cycle_hooks (machine clock)) d.model prg seed r
+        (next (nes_cycle_hooks (machine clock)) a i) (logged b i z y) j (log r b z w)
+unfolding commit launch suspended
+advance {clock} {check} {prg} {n} {seed} {r} {w} d sound {a} {b} {i} v ok j later pass z y called =
+    let h = nes_cycle_hooks (machine clock) in
+    let u = look v.f ok j later in
+    let out = logged b i z y in
+    let same = (move h a b i out v.same (one clock b i z y
+        (called, sound u pass b z y v.same called))).0 in
+    let old = bytes {a = a} {b = b} v.f.old v.f.data_ok v.same in
+    elim (cases-bit (retiring u)) [
+      inl done ↦
+        let c : Complete u = (pass, done) in
+        let f = commit d v.f ok j later c in
+        let new = bytes {a = next h a i} {b = out} f.old f.data_ok same in
+        let path = append r b z w v.path (realize d u c) v.labels (whole (plan u)) old new in
+        record { f = f; path = path.0; labels = path.1; same = same }
+    | inr wait ↦
+        let f = suspended d v.f ok j later pass wait in
+        let new = bytes {a = next h a i} {b = out} f.old f.data_ok same in
+        record { f = f; path = v.path; labels = repeat r b z w v.path v.labels old new; same = same } ]
+
+-- A conditional proof may justify this one window without first
+-- proving safety everywhere after its checkpoint.
+pub last-checked : {clock : Clock} {check : Check} {prg : List ℕ} {n : Nes}
+    {seed : LState} {wait : Bool} {r : Reader} {w : List ℕ}
+    (d : R1Deps check (nes_cycle_hooks (machine clock)) prg n) →
+    OnDomain clock d.model prg → {a b : Point} {i : Input} →
+    (v : Active (nes_cycle_hooks (machine clock)) d.model prg seed r a b i w) (ok : LegalInput i) →
+    (z : Nes) (y : Output) → nes_cycle_post b.n z b.out y i →
+    Good (look v.f ok released no-input) → changed b.n z ≡ true →
+    Projection prg seed r wait z (price wait b i) (log r b z w)
+unfolding finished unfinished
+last-checked {clock} {check} {prg} {n} {seed} {wait} {r} {w} d sound {a} {b} {i}
+    v ok z y called pass tick =
+    let h = nes_cycle_hooks (machine clock) in
+    let u = look v.f ok released no-input in
+    let exact = move h a b i (logged b i z y) v.same (one clock b i z y
+        (called, sound u pass b z y v.same called)) in
+    let end = exact.1 ∙ tick in
+    let old = bytes {a = a} {b = b} v.f.old v.f.data_ok v.same in
+    let eq : price wait a i ≡ price wait b i =
+        ap (λ t. budget (not wait) (reserve t i)) (sym v.same.3) in
+    elim (cases-bit (retiring u)) [
+      inl done ↦
+        let c = finished d v.f ok end (pass, done) in
+        let new = bytes {a = next h a i} {b = logged b i z y} c.1 c.5 exact.0 in
+        let p = plan u in
+        let tail = finish-run check prg u.old p p.kind (d.decode u) (readable d u) in
+        let path = append r b z w v.path tail v.labels (last-step p p.kind) old new in
+        record { es = c.0; s = c.1; path = path.0; labels = path.1; same = new;
+            paid = omega only (eq, cost h a i wait c.0 end c.3 c.4) }
+    | inr ongoing ↦
+        let c = unfinished d v.f ok end pass ongoing in
+        let new = bytes {a = next h a i} {b = logged b i z y} c.1 c.5 exact.0 in
+        record { es = c.0; s = c.1; path = v.path; labels = repeat r b z w v.path v.labels old new;
+            same = new; paid = omega only (eq, cost h a i wait c.0 end c.3 c.4) } ]
+
+pub last : {clock : Clock} {check : Check} {prg : List ℕ} {n : Nes}
+    {seed : LState} {limit : ℕ} {wait : Bool} {r : Reader} {w : List ℕ}
+    (d : R1Deps check (nes_cycle_hooks (machine clock)) prg n) →
+    Protected check prg seed limit wait → OnDomain clock d.model prg → {a b : Point} {i : Input} →
+    Active (nes_cycle_hooks (machine clock)) d.model prg seed r a b i w → LegalInput i →
+    (z : Nes) (y : Output) → nes_cycle_post b.n z b.out y i →
+    price wait b i < limit → changed b.n z ≡ true →
+    Projection prg seed r wait z (price wait b i) (log r b z w)
+last {clock} {check} {prg} {n} {seed} {limit} {wait} d safe sound v ok z y called cheap tick =
+    last-checked {clock = clock} {wait = wait} d sound v ok z y called
+        (good d safe v ok released no-input cheap) tick
+
+abbrev pub Ready : CycleHooks → Model → List ℕ → LState → Reader →
+    Point → Point → List ℕ → Type 0
+Ready h m prg seed r a b w = (i : Input) → LegalInput i → Active h m prg seed r a b i w
+
+pub walk : {clock : Clock} {check : Check} {prg : List ℕ} {n : Nes}
+    {seed : LState} {limit : ℕ} {wait : Bool}
+    (d : R1Deps check (nes_cycle_hooks (machine clock)) prg n) →
+    Protected check prg seed limit wait → OnDomain clock d.model prg →
+    (r : Reader) (w : List ℕ) (a b : Point) (xs : List Input) (c : Point)
+    (j : Input) (z : Nes) (y : Output) →
+    Ready (nes_cycle_hooks (machine clock)) d.model prg seed r a b w →
+    Legal xs → LegalInput j → (path : Raw b xs c) → nes_cycle_post c.n z c.out y j →
+    price wait c j < limit → changed c.n z ≡ true →
+    Projection prg seed r wait z (price wait c j) (log r c z (along r b xs c path w))
+walk {clock} {check} {prg} {n} {seed} d safe sound r w a b [] c j z y ready legal ok same call low tick =
+    let h = nes_cycle_hooks (machine clock) in
+    let cover = subst (λ t. Ready h d.model prg seed r a t w) same ready in
+    last {clock = clock} d safe sound (cover j ok) ok z y call low tick
+walk {clock} {check} {prg} {n} {seed} {limit} {wait} d safe sound r w a b (i ∷ xs) c j z y
+    ready legal ok path call low tick =
+    let h = nes_cycle_hooks (machine clock) in
+    let cheap : price wait b i < limit = omega only (grows wait b i path.0 path.1 xs c j path.3, low) in
+    let v = ready i legal.0 in
+    let continued : Ready h d.model prg seed r (next h a i) (logged b i path.0 path.1) (log r b path.0 w) =
+        λ k yes. advance {clock = clock} d sound v legal.0 k yes
+            (good d safe v legal.0 k yes cheap) path.0 path.1 path.2 in
+    walk {clock = clock} d safe sound r (log r b path.0 w) (next h a i) (logged b i path.0 path.1)
+        xs c j z y continued legal.1 ok path.3 call low tick
+
+abbrev pub AlignedAt : Model → List ℕ → LState → Nes → Type 0
+AlignedAt m prg seed n = (n.counters.vblanks ≡ 0)
+    × ((i : Input) → LegalInput i → Aligned m prg n i seed)
+
+pub begin : {h : CycleHooks} {m : Model} {prg : List ℕ} {seed : LState}
+    (n : Nes) (o : Output) (r : Reader) → AlignedAt m prg seed n →
+    Ready h m prg seed r (root n o) (root n o) []
+unfolding launch
+begin {h} {m} {prg} {seed} n o r on i ok =
+    let f : FlightFrom seed h m prg (root n o) i =
+        launch seed [] run_nil (on.1 i ok) (refl, omega, λ bad. grind only bad) in
+    record { f = f; path = run_nil; labels = refl; same = (refl, refl, rw on.0 refl, refl) }
+
+pub project : {clock : Clock} {check : Check} {prg : List ℕ} {anchor : Nes}
+    {seed : LState} {limit : ℕ} {wait : Bool}
+    (d : R1Deps check (nes_cycle_hooks (machine clock)) prg anchor) →
+    Protected check prg seed limit wait → OnDomain clock d.model prg →
+    (n : Nes) → AlignedAt d.model prg seed n → (o : Output) (r : Reader)
+    (xs : List Input) (c : Point) (j : Input) (z : Nes) (y : Output) →
+    Legal xs → LegalInput j → (path : Raw (root n o) xs c) → nes_cycle_post c.n z c.out y j →
+    price wait c j < limit → changed c.n z ≡ true →
+    Projection prg seed r wait z (price wait c j) (log r c z (along r (root n o) xs c path []))
+project {clock} d safe sound n on o r xs c j z y legal ok path call low tick =
+    walk {clock = clock} d safe sound r [] (root n o) (root n o) xs c j z y
+        (begin n o r on) legal ok path call low tick

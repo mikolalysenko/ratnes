@@ -10,6 +10,11 @@
 --   RATNES_TRACE_WITH_OP     If "1", append OP:xx,yy,zz using side-effect-free nesDebug reads.
 --   RATNES_TRACE_WITH_RD     If "1", append RD:aaaa=vv for non-opcode reads inside emitted frames.
 --   RATNES_TRACE_DIGEST_OUT  Optional path to write per-frame instruction counts and FNV-1a hashes.
+--   RATNES_MESEN_START       Optional "DOT/CYCLES": as the first instruction (at the reset
+--                            vector) executes, set ppu.cycle = DOT and cpu.cycleCount =
+--                            CYCLES once, before it is recorded (runner.py --mesen-start).
+--   RATNES_MESEN_RESET_LEAD  Frames by which emu.reset() is requested ahead of the pad line
+--                            that carries ' reset' (default 2; runner.py --reset-lead).
 
 local out_path = os.getenv("RATNES_TRACE_OUT") or "-"
 local pad_path = os.getenv("RATNES_TRACE_PAD")
@@ -20,11 +25,28 @@ local offset_env = os.getenv("RATNES_TRACE_OFFSET")
 local with_op = (os.getenv("RATNES_TRACE_WITH_OP") == "1")
 local with_rd = (os.getenv("RATNES_TRACE_WITH_RD") == "1")
 local digest_path = os.getenv("RATNES_TRACE_DIGEST_OUT")
+-- Block digests (tracediff/blocks.py computes the same for ratnes): one line
+-- "index frame digest" per RATNES_TRACE_BLOCK_INSNS instructions from power-on.
+local blocks_path = os.getenv("RATNES_TRACE_BLOCKS_OUT")
+local block_insns = tonumber(os.getenv("RATNES_TRACE_BLOCK_INSNS") or "") or 4096
+-- RATNES_TRACE_BLOCK_FIELDS=pc digests the PC alone (tracediff/blocks.py fields="pc").
+local blocks_pc_only = (os.getenv("RATNES_TRACE_BLOCK_FIELDS") or "full") == "pc"
+local mesen_start_env = os.getenv("RATNES_MESEN_START")
+local reset_lead = tonumber(os.getenv("RATNES_MESEN_RESET_LEAD") or "") or 2
 
 local target_frames = tonumber(frames_env) or 0
 local start_frame = tonumber(start_env) or 0
 local head_count = tonumber(head_env) or 0
 local input_offset = tonumber(offset_env) or 0
+
+local start_dot, start_cyc = nil, nil
+if mesen_start_env and mesen_start_env ~= "" then
+  local d, c = mesen_start_env:match("^(%d+)/(%d+)$")
+  if not d then
+    error("RATNES_MESEN_START must be DOT/CYCLES, got " .. mesen_start_env)
+  end
+  start_dot, start_cyc = tonumber(d), tonumber(c)
+end
 
 -- Parse .pad file (RLDUTSBA order, optional |pad2, optional ' reset').
 local pad0_list = {}
@@ -96,16 +118,61 @@ local digest_f = nil
 if digest_path and digest_path ~= "" then
   digest_f = assert(io.open(digest_path, "w"), "cannot open digest output: " .. digest_path)
 end
+local blocks_f = nil
+if blocks_path and blocks_path ~= "" then
+  blocks_f = assert(io.open(blocks_path, "w"), "cannot open block output: " .. blocks_path)
+end
+local blk_h1, blk_h2, blk_n, blk_index, blk_frame, blk_last_cyc = 0x811C9DC5, 0x9E3779B9, 0, 0, 0, nil
+local function blk_mix(v)
+  blk_h1 = ((blk_h1 ~ (v & 0xFFFFFFFF)) * 0x01000193) & 0xFFFFFFFF
+  blk_h2 = ((blk_h2 ~ ((v + 0x9E37) & 0xFFFFFFFF)) * 0x85EBCA6B) & 0xFFFFFFFF
+end
+local function blk_add(pc, a, x, y, p, sp, cyc, frame)
+  if blk_n == 0 then blk_frame = frame end
+  blk_mix(pc)
+  if not blocks_pc_only then
+    local delta = 0
+    if blk_last_cyc then delta = cyc - blk_last_cyc end
+    blk_last_cyc = cyc
+    blk_mix((a << 24) | (x << 16) | (y << 8) | (p & 0xCF))
+    blk_mix(sp)
+    blk_mix(delta)
+  end
+  blk_n = blk_n + 1
+  if blk_n == block_insns then
+    blocks_f:write(string.format("%d %d %08x%08x\n", blk_index, blk_frame, blk_h1, blk_h2))
+    blk_index = blk_index + 1
+    blk_n = 0
+    blk_h1, blk_h2 = 0x811C9DC5, 0x9E3779B9
+  end
+end
 
-local function apply_input_for_frame(emu_frame)
+local reset_outstanding = false
+local poll_scanline = 241  -- replaced by the scanline of the first poll
+local first_poll_seen = false
+
+local function apply_input_for_frame(emu_frame, with_reset)
   local idx = emu_frame - input_offset + 1
   local p0 = pad0_list[idx] or EMPTY_PAD
   local p1 = pad1_list[idx] or EMPTY_PAD
   emu.setInput(p0, 0, 0)
   emu.setInput(p1, 0, 1)
-  if reset_list[idx] then
+  if with_reset and reset_list[idx + reset_lead] then
+    reset_outstanding = true
     emu.reset()
   end
+end
+
+-- Mesen 2.1.1's Emulator::Reset fires inputPolled once more, at the top of the
+-- picture, before the reset event (see tools/compare/mesen/trace.lua). That poll
+-- is not a frame boundary; it clears the controllers, so the input is put back.
+emu.addEventCallback(function()
+  reset_outstanding = false
+end, emu.eventType.reset)
+
+local function is_reset_poll()
+  if not reset_outstanding then return false end
+  return emu.getState()["ppu.scanline"] ~= poll_scanline
 end
 
 local dbg_mem = emu.memType.nesDebug
@@ -158,8 +225,27 @@ local function should_emit()
   return (cur_frame >= start_frame) or (cur_frame == 0 and total_insns <= head_count)
 end
 
--- Apply initial frame 0 input right away.
-apply_input_for_frame(0)
+
+-- Mesen refuses emu.reset() while the script loads (checkinitdone), so a reset
+-- that must be requested before the first poll is requested at the first
+-- instruction; Mesen latches it at the first poll.
+local function request_reset_at_first_instruction()
+  local ref = nil
+  ref = emu.addMemoryCallback(function()
+    if ref == nil then return end
+    emu.removeMemoryCallback(ref, emu.callbackType.exec, 0, 0xFFFF)
+    ref = nil
+    reset_outstanding = true
+    emu.reset()
+  end, emu.callbackType.exec, 0, 0xFFFF)
+end
+
+-- Apply initial frame 0 input right away; its reset request waits for the first
+-- instruction.
+apply_input_for_frame(0, false)
+if reset_list[1 - input_offset + reset_lead] then
+  request_reset_at_first_instruction()
+end
 
 local function finish()
   if stopped then return end
@@ -172,11 +258,55 @@ local function finish()
   if digest_f then
     digest_f:close()
   end
+  if blocks_f then
+    blocks_f:close()
+  end
   emu.stop(0)
+end
+
+-- Per-instruction callbacks cost most of Mesen's speed. Without a digest they
+-- are needed only for the head of frame 0 (and the start intervention) and from
+-- start_frame on, so in that case they are detached in between and the frames
+-- before the window run at full speed. Callbacks do not change emulation.
+local windowed = (digest_f == nil and blocks_f == nil and start_frame > 0)
+local exec_ref = nil
+local read_ref = nil
+local on_exec
+local on_read
+
+local function attach_callbacks()
+  -- An NMI or IRQ taken while detached must not tag the first traced line.
+  pending_int = nil
+  if exec_ref == nil then
+    exec_ref = emu.addMemoryCallback(on_exec, emu.callbackType.exec, 0, 0xFFFF)
+  end
+  if with_rd and read_ref == nil then
+    read_ref = emu.addMemoryCallback(on_read, emu.callbackType.read, 0, 0xFFFF)
+  end
+end
+
+local function detach_callbacks()
+  flush_pending()
+  if exec_ref ~= nil then
+    emu.removeMemoryCallback(exec_ref, emu.callbackType.exec, 0, 0xFFFF)
+    exec_ref = nil
+  end
+  if read_ref ~= nil then
+    emu.removeMemoryCallback(read_ref, emu.callbackType.read, 0, 0xFFFF)
+    read_ref = nil
+  end
 end
 
 emu.addEventCallback(function()
   if stopped then return end
+  if is_reset_poll() then
+    apply_input_for_frame(cur_frame, false)
+    return
+  end
+  if not first_poll_seen then
+    first_poll_seen = true
+    poll_scanline = emu.getState()["ppu.scanline"]
+  end
   if digest_f then
     digest_f:write(fmt("%d %d %08x%08x\n", cur_frame, frame_insns, h1, h2))
   end
@@ -188,7 +318,10 @@ emu.addEventCallback(function()
     finish()
     return
   end
-  apply_input_for_frame(cur_frame)
+  if windowed and cur_frame == start_frame then
+    attach_callbacks()
+  end
+  apply_input_for_frame(cur_frame, true)
 end, emu.eventType.inputPolled)
 
 emu.addEventCallback(function()
@@ -199,12 +332,21 @@ emu.addEventCallback(function()
   pending_int = "IRQ"
 end, emu.eventType.irq)
 
-emu.addMemoryCallback(function(addr, value)
+on_exec = function(addr, value)
   if stopped then return end
   flush_pending()
   total_insns = total_insns + 1
   frame_insns = frame_insns + 1
+  if blocks_pc_only and not digest_f and not (total_insns == 1 and start_dot) and not should_emit() then
+    -- PC-only block digest: the exec callback's address is the PC; skip getState.
+    blk_add(addr, 0, 0, 0, 0, 0, 0, cur_frame)
+    return
+  end
   local s = emu_get_state()
+  if total_insns == 1 and start_dot then
+    emu.setState({["ppu.cycle"] = start_dot, ["cpu.cycleCount"] = start_cyc})
+    s = emu_get_state()
+  end
   local pc = s["cpu.pc"]
   local a = s["cpu.a"]
   local x = s["cpu.x"]
@@ -220,6 +362,9 @@ emu.addMemoryCallback(function(addr, value)
     mix((a << 24) | (x << 16) | (y << 8) | (p & 0xCF))
     mix((sp << 20) | ((sl & 0x1FF) << 9) | (dot & 0x1FF))
     mix(cyc)
+  end
+  if blocks_f then
+    blk_add(pc, a, x, y, p, sp, cyc, cur_frame)
   end
 
   if should_emit() then
@@ -246,14 +391,17 @@ emu.addMemoryCallback(function(addr, value)
     end
   else
     pending_int = nil
-  end
-end, emu.callbackType.exec, 0, 0xFFFF)
-
-if with_rd then
-  emu.addMemoryCallback(function(addr, value)
-    if stopped or not pending_line then return end
-    if #pending_rds < 8 then
-      pending_rds[#pending_rds + 1] = fmt("RD:%04X=%02X", addr, value)
+    if windowed and cur_frame < start_frame then
+      detach_callbacks()
     end
-  end, emu.callbackType.read, 0, 0xFFFF)
+  end
 end
+
+on_read = function(addr, value)
+  if stopped or not pending_line then return end
+  if #pending_rds < 8 then
+    pending_rds[#pending_rds + 1] = fmt("RD:%04X=%02X", addr, value)
+  end
+end
+
+attach_callbacks()

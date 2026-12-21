@@ -80,6 +80,8 @@ fn power(b: Boot) -> PowerOn
         ane_magic: b.ane,
         lxa_magic: b.lxa,
         unexpected_dmc_reload: b.reload,
+        get_first: false,
+        dot_offset: 0,
     }
 }
 
@@ -408,4 +410,121 @@ pub fn bracket_three(
         Err(err) => return Err(err),
     };
     Ok(Bracket { lower, upper, prg })
+}
+
+/// Select RAM on completed frames. The two tag bytes are concatenated
+/// in argument order after all three masked predicates hold.
+#[derive(Clone, Copy)]
+pub struct Visit {
+    pub a: GoalRec,
+    pub b: GoalRec,
+    pub c: GoalRec,
+    pub high: u16,
+    pub low: u16,
+}
+
+pub struct Journal {
+    pub receipt: Receipt,
+    pub keys: Vec<u16>,
+}
+
+fn gate(n: &Nes, g: GoalRec) -> bool
+    requires inside { g.addr < 2048 }
+    ensures test { result ≡ specs.visits.test g n.now.ram }
+{
+    (header_byte(&n.ram, g.addr as usize) & g.mask) == g.val
+}
+
+fn selected(n: &Nes, q: Visit) -> bool
+    requires fits { specs.visits.Fits q }
+    ensures match_key { result ≡ specs.visits.active q n.now.ram }
+{
+    gate(n, q.a) && gate(n, q.b) && gate(n, q.c)
+}
+
+fn tag(n: &Nes, q: Visit) -> u16
+    requires fits { specs.visits.Fits q }
+    ensures value { result ≡ specs.visits.key q n.now.ram }
+{
+    let x = header_byte(&n.ram, q.high as usize);
+    let y = header_byte(&n.ram, q.low as usize);
+    (x as u16) * 256 + (y as u16)
+}
+
+fn previous(keys: &[u16], i: usize) -> u16
+    requires inside { i < length keys.now }
+    ensures sem { result ≡ get_or keys.now i 0 }
+{
+    keys[i]
+}
+
+fn note(keys: &mut Vec<u16>, k: u16)
+    ensures sem { keys.new ≡ specs.visits.remember k keys.old }
+{
+    let len = keys.len();
+    if len > 0 && previous(keys, len - 1) == k {
+        return;
+    }
+    keys.push(k);
+}
+
+fn sample(keys: &mut Vec<u16>, n: &Nes, q: Visit)
+    requires fits { specs.visits.Fits q }
+    ensures sem { keys.new ≡ specs.visits.add q n.now.ram keys.old }
+{
+    if selected(n, q) {
+        note(keys, tag(n, q));
+    }
+}
+
+fn observe(mut n: Nes, raw: &[u8], g: Triple, q: Visit) -> Result<Journal, Reject>
+    requires fits { specs.witness.Fits g }
+    requires valid { specs.visits.Fits q }
+    ensures play { (p : types.witness-Journal) → result ≡ Ok p → specs.visits.Played raw.now g q n p }
+{
+    let mut out = Output::new();
+    let mut billed = 0usize;
+    let mut begun = false;
+    let mut keys: Vec<u16> = Vec::new();
+    let mut j = 0usize;
+    while j < raw.len() / 2 {
+        let i = input(raw, j);
+        begun = active(begun, i);
+        if begun {
+            billed += 1;
+        }
+        if !frame(&mut n, i, &mut out) {
+            return Err(Reject::Unchecked);
+        }
+        sample(&mut keys, &n, q);
+        if matches(g, &n) {
+            let receipt = Receipt { frames: j + 1, billed, cycles: n.counters.cycles };
+            return Ok(Journal { receipt, keys });
+        }
+        n.ports.polled = false;
+        j += 1;
+    }
+    Err(Reject::NoMatch)
+}
+
+/// The first matching frame belongs to both the receipt and the log.
+pub fn verify_visits(image: &[u8], raw: &[u8], b: Boot, g: Triple, q: Visit) -> Result<Journal, Reject>
+    ensures accepted {
+        (p : types.witness-Journal) → result ≡ Ok p → specs.visits.Checked image.now raw.now b g q p
+    }
+{
+    if raw.len() % 2 != 0 {
+        return Err(Reject::OddLength);
+    }
+    if g.left >= 2048 || g.right >= 2048 || g.third >= 2048 {
+        return Err(Reject::Address);
+    }
+    if q.a.addr >= 2048 || q.b.addr >= 2048 || q.c.addr >= 2048 || q.high >= 2048 || q.low >= 2048 {
+        return Err(Reject::Address);
+    }
+    let machine = match launch(image, b) {
+        Ok(nes) => nes,
+        Err(err) => return Err(err),
+    };
+    observe(machine, raw, g, q)
 }

@@ -16,18 +16,18 @@
 -- - https://www.nesdev.org/6502_cpu.txt
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from native.List use length
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 from Rattle.cpu.specs.Ops use
-    alr_a, alr_p, anc_a, anc_p, arr_a, arr_p,
-    dcp_p, dcp_value, flag_c, isc_a, isc_p, isc_value, lax_p,
-    rla_a, rla_p, rla_value, rra_a, rra_p, rra_value, sax_value,
-    sbc_p, sbc_value, sbx_p, sbx_x,
-    slo_a, slo_p, slo_value, sre_a, sre_p, sre_value
+    alr_a, alr_p, anc_a, anc_p, ane_a, ane_p, arr_a, arr_p,
+    dcp_p, dcp_value, flag_c, isc_a, isc_p, isc_value, las_p, las_val, lax_p,
+    lxa_p, lxa_val, rla_a, rla_p, rla_value, rra_a, rra_p, rra_value, sax_value,
+    sbc_p, sbc_value, sbx_p, sbx_x, sh_addr_hi, sha_val, shx_val, shy_val,
+    slo_a, slo_p, slo_value, sre_a, sre_p, sre_value, tas_s, tas_val
 from Rattle.cpu.specs.Instructions use
     MAbx, MAbs, MAby, MImm, MImp, MIzx, MIzy, MZp, MZpx, MZpy, Mem, Mode, Regs, State,
     abs_addr, abx_addr, aby_addr, izx_addr, izx_ptr, izy_addr, izy_base,
@@ -36,7 +36,7 @@ from Rattle.cpu.specs.Cycles use BusOp, Read, Write
 from Rattle.cpu.specs.CycleStep use
     Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed,
     bus_addr, bus_data, bus_write, core_pins, core_regs, finish_spec,
-    int_clock, store_val_spec
+    int_clock, is_official_opcode, store_val_spec
 from Rattle.cpu.specs.Refinement use PinOut, run_impl_cycles
 from Rattle.cpu.specs.Bus use BusModel, oracle_of_impl, run_impl_bus, unfixed_addr_bus
 
@@ -933,3 +933,524 @@ pub cpu_clock_unoff_refines_elim :
       × (c1.phase ≡ PhExec → is_unoff_exec c1.mode c1.op ≡ true)
 unfolding cpu_clock_unoff_refines
 cpu_clock_unoff_refines_elim _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h ok = h ok
+
+-- ---------------------------------------------------------------------------
+-- Batch 3: 12 JAM opcodes ($02,$12,$22,$32,$42,$52,$62,$72,$92,$B2,$D2,$F2)
+--          and 8 unstable opcodes ($8B ANE, $AB LXA, $BB LAS,
+--          $93/$9F SHA, $9B TAS, $9C SHY, $9E SHX)
+--
+-- Added alongside Batch 1+2 definitions so existing `decode_unofficial`,
+-- `core_clock_unoff`, and `cpu_clock_unoff_refines` stay unchanged.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+-- - https://www.nesdev.org/6502_cpu.txt
+-- - docs/nondeterminism.md (`ane_magic`, `lxa_magic`)
+-- ---------------------------------------------------------------------------
+
+pub data ExtraOp : Type 0 where
+  UJam UAne ULxa ULas USha UShy UShx UTas : ExtraOp
+
+pub record ExtraInstr : Type 0 where
+  pub op : ExtraOp
+  pub mode : Mode
+
+abbrev mk_e : ExtraOp → Mode → Option ExtraInstr
+mk_e op mode = some (record { op = op; mode = mode })
+
+-- JAM / KIL / HLT / STP opcodes: $02,$12,$22,$32,$42,$52,$62,$72,$92,$B2,$D2,$F2.
+abbrev pub is_jam_opcode : ℕ → Bool
+is_jam_opcode opcode =
+    eqb (opcode % 16) 2 && (ltb opcode 128 || eqb ((opcode / 16) % 2) 1)
+
+-- Decode the 20 Batch 3 opcodes (12 JAM + 8 unstable); all others map to `none`.
+abbrev pub decode_extra : ℕ → Option ExtraInstr
+decode_extra opcode =
+    cond (is_jam_opcode opcode) (mk_e UJam MImp)
+    (cond (eqb opcode 139) (mk_e UAne MImm)
+    (cond (eqb opcode 171) (mk_e ULxa MImm)
+    (cond (eqb opcode 187) (mk_e ULas MAby)
+    (cond (eqb opcode 147) (mk_e USha MIzy)
+    (cond (eqb opcode 159) (mk_e USha MAby)
+    (cond (eqb opcode 155) (mk_e UTas MAby)
+    (cond (eqb opcode 156) (mk_e UShy MAbx)
+    (cond (eqb opcode 158) (mk_e UShx MAby) none))))))))
+
+abbrev pub is_extra_opcode : ℕ → Bool
+is_extra_opcode op =
+    elim (decode_extra op) [
+      | some _ ↦ true
+      | none ↦ false
+    ]
+
+-- Predicate covering all 256 NMOS 6502 opcodes (151 official + 85 Batch 1+2 + 20 Batch 3).
+abbrev pub is_specified_opcode : ℕ → Bool
+is_specified_opcode op =
+    is_official_opcode op || is_unoff_opcode op || is_extra_opcode op
+
+-- Numeric decode tag mappings matching `crates/cpu/src/decode.rt`.
+abbrev pub extra_op_tag : ExtraOp → ℕ
+extra_op_tag op = elim op [
+  | UJam ↦ 75
+  | ULas ↦ 14
+  | UAne ↦ 18
+  | ULxa ↦ 19
+  | USha ↦ 37
+  | UShy ↦ 38
+  | UShx ↦ 39
+  | UTas ↦ 40
+]
+
+abbrev pub extra_mode_tag : Mode → ExtraOp → ℕ
+extra_mode_tag mode op = elim op [
+  | UJam ↦ 34
+  | ULas ↦ 16
+  | UAne ↦ 1
+  | ULxa ↦ 1
+  | USha ↦ elim mode [ | MIzy ↦ 23 | _ ↦ 17 ]
+  | UShy ↦ 14
+  | UShx ↦ 17
+  | UTas ↦ 17
+]
+
+abbrev pub extra_mode_ok : ℕ → ℕ → Bool
+extra_mode_ok opcode mode =
+    elim (decode_extra opcode) [
+      | some instr ↦ eqb mode (extra_mode_tag instr.mode instr.op)
+      | none ↦ true
+    ]
+
+abbrev pub extra_op_ok : ℕ → ℕ → Bool
+extra_op_ok opcode op =
+    elim (decode_extra opcode) [
+      | some instr ↦ eqb op (extra_op_tag instr.op)
+      | none ↦ true
+    ]
+
+abbrev pub is_extra_store_op : ℕ → Bool
+is_extra_store_op op =
+    eqb op 37 || eqb op 38 || eqb op 39 || eqb op 40
+
+abbrev pub is_extra_exec : ℕ → ℕ → Bool
+is_extra_exec m op =
+    cond (eqb m 1) (eqb op 18 || eqb op 19)
+    (cond (eqb m 16) (eqb op 14)
+    (cond (eqb m 14) (eqb op 38)
+    (cond (eqb m 17) (eqb op 37 || eqb op 39 || eqb op 40)
+    (cond (eqb m 23) (eqb op 37) false))))
+
+-- ---------------------------------------------------------------------------
+-- JAM bus sequence (from fetch cycle 0 onward; only RESET leaves PhJammed)
+-- Observed on NMOS 6502 / SingleStepTests nes6502 v1 (`02.json`, etc.) and
+-- implemented by `crates/cpu/src/interrupts.rt::jam_pins` and `jam_clock`:
+--   cycle 0 (PhFetch):         Read pc0     -> PhJammed, pc = pc0 + 1, step = 1
+--   cycle 1 (PhJammed step 1): Read pc0 + 1 -> step = 2
+--   cycle 2 (PhJammed step 2): Read $FFFF   -> step = 3
+--   cycle 3 (PhJammed step 3): Read $FFFE   -> step = 4
+--   cycle 4 (PhJammed step 4): Read $FFFE   -> step = 5
+--   cycle 5+ (PhJammed step 5): Read $FFFF  -> step = 5 (repeats forever)
+-- https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+-- https://www.nesdev.org/6502_cpu.txt
+-- ---------------------------------------------------------------------------
+
+abbrev pub jam_addr_at : ℕ → ℕ → ℕ
+jam_addr_at pc0 zero = pc0
+jam_addr_at pc0 (suc zero) = wrap16_add pc0 1
+jam_addr_at _ (suc (suc zero)) = 65535
+jam_addr_at _ (suc (suc (suc zero))) = 65534
+jam_addr_at _ (suc (suc (suc (suc zero)))) = 65534
+jam_addr_at _ (suc (suc (suc (suc (suc _))))) = 65535
+
+abbrev pub jam_trace_from : ℕ → ℕ → ℕ → List BusOp
+jam_trace_from _ _ zero = []
+jam_trace_from pc0 k (suc n) = Read (jam_addr_at pc0 k) ∷ jam_trace_from pc0 (suc k) n
+
+abbrev pub jam_trace : ℕ → ℕ → List BusOp
+jam_trace pc0 n = jam_trace_from pc0 0 n
+
+abbrev pub jam_step : ℕ → ℕ
+jam_step step = cond (ltb step 5) (suc step) step
+
+abbrev pub jam_clock_spec : Core → Core
+jam_clock_spec c = record c { step = jam_step c.step }
+
+-- ---------------------------------------------------------------------------
+-- Layer 2: Unstable opcode architectural semantics (explicit magic & RDY params)
+-- ---------------------------------------------------------------------------
+
+abbrev pub apply_extra_read : ℕ → ℕ → Regs → ExtraOp → ℕ → Regs
+apply_extra_read ane_magic lxa_magic r op val = elim op [
+  | UAne ↦ record r { a = ane_a ane_magic r.a r.x val; p = ane_p ane_magic r.p r.a r.x val }
+  | ULxa ↦
+      let v = lxa_val lxa_magic r.a val in
+      record r { a = v; x = v; p = lxa_p lxa_magic r.p r.a val }
+  | ULas ↦
+      let v = las_val r.s val in
+      record r { a = v; x = v; s = v; p = las_p r.p r.s val }
+  | _ ↦ r
+]
+
+-- Returns `(new_regs, written_byte, final_addr_hi)` for SHA/SHY/SHX/TAS.
+-- `rdy_dropped` is true iff RDY went low during the preceding dummy read cycle.
+abbrev pub apply_extra_store : Regs → ExtraOp → ℕ → Bool → Bool → Regs × (ℕ × ℕ)
+apply_extra_store r op base_hi crossed rdy_dropped =
+    elim op [
+      | USha ↦
+          let v = sha_val r.a r.x base_hi rdy_dropped in
+          (r, (v, sh_addr_hi base_hi crossed rdy_dropped v))
+      | UShy ↦
+          let v = shy_val r.y base_hi rdy_dropped in
+          (r, (v, sh_addr_hi base_hi crossed rdy_dropped v))
+      | UShx ↦
+          let v = shx_val r.x base_hi rdy_dropped in
+          (r, (v, sh_addr_hi base_hi crossed rdy_dropped v))
+      | UTas ↦
+          let s1 = tas_s r.a r.x in
+          let v = tas_val r.a r.x base_hi rdy_dropped in
+          (record r { s = s1 }, (v, sh_addr_hi base_hi crossed rdy_dropped v))
+      | _ ↦ (r, (0, base_hi))
+    ]
+
+-- Execute a decoded Batch 3 instruction starting at `st.regs.pc`.
+-- For `UJam`, returns the halted state after the fetch PC increment (memory unchanged).
+abbrev pub exec_extra_instr : ℕ → ℕ → Bool → State → ExtraInstr → State
+exec_extra_instr ane_magic lxa_magic rdy_dropped st instr =
+    let r = st.regs in
+    let m = st.mem in
+    let b1 = m (wrap16_add r.pc 1) in
+    let b2 = m (wrap16_add r.pc 2) in
+    elim instr.op [
+      | UJam ↦ record st { regs = record r { pc = wrap16_add r.pc 1 } }
+      | UAne ↦ record st { regs = apply_extra_read ane_magic lxa_magic (record r { pc = wrap16_add r.pc 2 }) UAne b1 }
+      | ULxa ↦ record st { regs = apply_extra_read ane_magic lxa_magic (record r { pc = wrap16_add r.pc 2 }) ULxa b1 }
+      | ULas ↦
+          let st1 = record st { regs = record r { pc = wrap16_add r.pc 3 } } in
+          let eff = aby_addr b1 b2 r.y in
+          record st1 { regs = apply_extra_read ane_magic lxa_magic st1.regs ULas (m eff) }
+      | USha ↦
+          elim instr.mode [
+            | MIzy ↦
+                let base = izy_base m b1 in
+                let lo = base % 256 in
+                let hi = (base / 256) % 256 in
+                let crossed = page_crossed base r.y in
+                let out = apply_extra_store (record r { pc = wrap16_add r.pc 2 }) USha hi crossed rdy_dropped in
+                let eff = u16_of ((lo + r.y) % 256) out.1.1 in
+                record { regs = out.0; mem = mem_write m eff out.1.0 }
+            | _ ↦
+                let base = abs_addr b1 b2 in
+                let crossed = page_crossed base r.y in
+                let out = apply_extra_store (record r { pc = wrap16_add r.pc 3 }) USha b2 crossed rdy_dropped in
+                let eff = u16_of ((b1 + r.y) % 256) out.1.1 in
+                record { regs = out.0; mem = mem_write m eff out.1.0 }
+          ]
+      | UShy ↦
+          let base = abs_addr b1 b2 in
+          let crossed = page_crossed base r.x in
+          let out = apply_extra_store (record r { pc = wrap16_add r.pc 3 }) UShy b2 crossed rdy_dropped in
+          let eff = u16_of ((b1 + r.x) % 256) out.1.1 in
+          record { regs = out.0; mem = mem_write m eff out.1.0 }
+      | UShx ↦
+          let base = abs_addr b1 b2 in
+          let crossed = page_crossed base r.y in
+          let out = apply_extra_store (record r { pc = wrap16_add r.pc 3 }) UShx b2 crossed rdy_dropped in
+          let eff = u16_of ((b1 + r.y) % 256) out.1.1 in
+          record { regs = out.0; mem = mem_write m eff out.1.0 }
+      | UTas ↦
+          let base = abs_addr b1 b2 in
+          let crossed = page_crossed base r.y in
+          let out = apply_extra_store (record r { pc = wrap16_add r.pc 3 }) UTas b2 crossed rdy_dropped in
+          let eff = u16_of ((b1 + r.y) % 256) out.1.1 in
+          record { regs = out.0; mem = mem_write m eff out.1.0 }
+    ]
+
+-- Cycle-by-cycle bus trace for the 8 unstable opcodes (and the first 6 cycles for JAM;
+-- use `jam_trace pc0 n` for an arbitrary prefix of a JAM instruction).
+abbrev pub trace_extra_instr : Bool → State → ExtraInstr → List BusOp
+trace_extra_instr rdy_dropped st instr =
+    let r = st.regs in
+    let m = st.mem in
+    let pc0 = r.pc in
+    let pc1 = wrap16_add pc0 1 in
+    let pc2 = wrap16_add pc0 2 in
+    let b1 = m pc1 in
+    let b2 = m pc2 in
+    elim instr.op [
+      | UJam ↦ jam_trace pc0 6
+      | UAne ↦ Read pc0 ∷ Read pc1 ∷ []
+      | ULxa ↦ Read pc0 ∷ Read pc1 ∷ []
+      | ULas ↦
+          let base = abs_addr b1 b2 in
+          let eff = aby_addr b1 b2 r.y in
+          let unfixed = unfixed_addr_bus base r.y in
+          Read pc0 ∷ Read pc1 ∷ Read pc2
+            ∷ cond (page_crossed base r.y) (Read unfixed ∷ Read eff ∷ []) (Read eff ∷ [])
+      | USha ↦
+          elim instr.mode [
+            | MIzy ↦
+                let base = izy_base m b1 in
+                let lo = base % 256 in
+                let hi = (base / 256) % 256 in
+                let crossed = page_crossed base r.y in
+                let unfixed = unfixed_addr_bus base r.y in
+                let out = apply_extra_store r USha hi crossed rdy_dropped in
+                let eff = u16_of ((lo + r.y) % 256) out.1.1 in
+                Read pc0 ∷ Read pc1 ∷ Read b1 ∷ Read ((b1 + 1) % 256) ∷ Read unfixed
+                  ∷ Write eff out.1.0 ∷ []
+            | _ ↦
+                let base = abs_addr b1 b2 in
+                let crossed = page_crossed base r.y in
+                let unfixed = unfixed_addr_bus base r.y in
+                let out = apply_extra_store r USha b2 crossed rdy_dropped in
+                let eff = u16_of ((b1 + r.y) % 256) out.1.1 in
+                Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Write eff out.1.0 ∷ []
+          ]
+      | UShy ↦
+          let base = abs_addr b1 b2 in
+          let crossed = page_crossed base r.x in
+          let unfixed = unfixed_addr_bus base r.x in
+          let out = apply_extra_store r UShy b2 crossed rdy_dropped in
+          let eff = u16_of ((b1 + r.x) % 256) out.1.1 in
+          Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Write eff out.1.0 ∷ []
+      | UShx ↦
+          let base = abs_addr b1 b2 in
+          let crossed = page_crossed base r.y in
+          let unfixed = unfixed_addr_bus base r.y in
+          let out = apply_extra_store r UShx b2 crossed rdy_dropped in
+          let eff = u16_of ((b1 + r.y) % 256) out.1.1 in
+          Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Write eff out.1.0 ∷ []
+      | UTas ↦
+          let base = abs_addr b1 b2 in
+          let crossed = page_crossed base r.y in
+          let unfixed = unfixed_addr_bus base r.y in
+          let out = apply_extra_store r UTas b2 crossed rdy_dropped in
+          let eff = u16_of ((b1 + r.y) % 256) out.1.1 in
+          Read pc0 ∷ Read pc1 ∷ Read pc2 ∷ Read unfixed ∷ Write eff out.1.0 ∷ []
+    ]
+
+-- ---------------------------------------------------------------------------
+-- Layer 3: Pin-level transition model for Batch 3 opcodes
+-- ---------------------------------------------------------------------------
+
+abbrev pub exec_read_extra_spec : ℕ → ℕ → Core → ℕ → Core
+exec_read_extra_spec ane_magic lxa_magic c val =
+    let op = c.op in
+    cond (eqb op 14)
+        (let v = las_val c.s val in
+         record c { a = v; x = v; s = v; p = las_p c.p c.s val })
+    (cond (eqb op 18)
+        (record c { a = ane_a ane_magic c.a c.x val; p = ane_p ane_magic c.p c.a c.x val })
+    (cond (eqb op 19)
+        (let v = lxa_val lxa_magic c.a val in
+         record c { a = v; x = v; p = lxa_p lxa_magic c.p c.a val })
+    c))
+
+-- Exact transition of `ops::prepare_indexed_store` for SH* opcodes (37..40).
+-- Clears `rdy_dropped` (not stored in `Core`) and updates `s` (for TAS),
+-- `bus_data`, and `addr_hi`.
+abbrev pub prepare_sh_store_spec : Core → ℕ → Bool → Bool → Core
+prepare_sh_store_spec c base_hi crossed rdy_dropped =
+    let op = c.op in
+    cond (eqb op 37)
+        (let v = sha_val c.a c.x base_hi rdy_dropped in
+         record c { bus_data = v; addr_hi = sh_addr_hi base_hi crossed rdy_dropped v })
+    (cond (eqb op 38)
+        (let v = shy_val c.y base_hi rdy_dropped in
+         record c { bus_data = v; addr_hi = sh_addr_hi base_hi crossed rdy_dropped v })
+    (cond (eqb op 39)
+        (let v = shx_val c.x base_hi rdy_dropped in
+         record c { bus_data = v; addr_hi = sh_addr_hi base_hi crossed rdy_dropped v })
+    (cond (eqb op 40)
+        (let s1 = tas_s c.a c.x in
+         let v = tas_val c.a c.x base_hi rdy_dropped in
+         record c { s = s1; bus_data = v; addr_hi = sh_addr_hi base_hi crossed rdy_dropped v })
+    c)))
+
+abbrev pub exec_clock_abi_w_extra : Core → Bool → ℕ → Core
+exec_clock_abi_w_extra c rdy_dropped d =
+    let idx = abi_idx_u c in
+    let sum = c.addr_lo + idx in
+    cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+    (cond (eqb c.step 2)
+        (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; pc = wrap16_add c.pc 1; step = 3 })
+    (cond (eqb c.step 3)
+        (record (prepare_sh_store_spec c c.addr_hi c.crossed rdy_dropped) { step = 4 })
+    (finish_spec c)))
+
+abbrev pub exec_clock_izy_w_extra : Core → Bool → ℕ → Core
+exec_clock_izy_w_extra c rdy_dropped d =
+    let sum = c.addr_lo + c.y in
+    cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
+    (cond (eqb c.step 2) (record c { addr_lo = d; step = 3 })
+    (cond (eqb c.step 3)
+        (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; step = 4 })
+    (cond (eqb c.step 4)
+        (record (prepare_sh_store_spec c c.addr_hi c.crossed rdy_dropped) { step = 5 })
+    (finish_spec c))))
+
+abbrev pub exec_clock_aby_r_extra : ℕ → ℕ → Core → ℕ → Core
+exec_clock_aby_r_extra ane_magic lxa_magic c d =
+    let sum = c.addr_lo + c.y in
+    cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
+    (cond (eqb c.step 2)
+        (record c { addr_lo = sum % 256; addr_hi = d; crossed = leb 256 sum; pc = wrap16_add c.pc 1; step = 3 })
+    (cond (eqb c.step 3)
+        (cond c.crossed (record c { addr_hi = (c.addr_hi + 1) % 256; step = 4 })
+            (finish_spec (exec_read_extra_spec ane_magic lxa_magic c d)))
+    (finish_spec (exec_read_extra_spec ane_magic lxa_magic c d))))
+
+abbrev pub exec_clock_extra : ℕ → ℕ → Bool → Core → ℕ → Core
+exec_clock_extra ane_magic lxa_magic rdy_dropped c d =
+    let m = c.mode in
+    cond (eqb m 1) (finish_spec (exec_read_extra_spec ane_magic lxa_magic (record c { pc = wrap16_add c.pc 1 }) d))
+    (cond (eqb m 16) (exec_clock_aby_r_extra ane_magic lxa_magic c d)
+    (cond (eqb m 14 || eqb m 17) (exec_clock_abi_w_extra c rdy_dropped d)
+    (cond (eqb m 23) (exec_clock_izy_w_extra c rdy_dropped d)
+    c)))
+
+-- Whether an execution step clears `rdy_dropped` (`abi_w` step 3, `izy_w` step 4).
+abbrev pub clears_rdy_dropped : ℕ → ℕ → Bool
+clears_rdy_dropped m step =
+    ((eqb m 14 || eqb m 17) && eqb step 3) || (eqb m 23 && eqb step 4)
+
+-- Single-cycle clock step for the 20 Batch 3 opcodes (12 JAM + 8 unstable).
+-- `ane_magic` and `lxa_magic` are explicit parameters (never literals).
+-- `rdy_dropped` is the NMOS dummy-read RDY latch on entry to this cycle.
+abbrev pub core_clock_extra : ℕ → ℕ → Bool → Core → ℕ → Core
+core_clock_extra ane_magic lxa_magic rdy_dropped c d = elim c.phase [
+  | PhFetch ↦
+      elim (decode_extra d) [
+        | some instr ↦
+            elim instr.op [
+              | UJam ↦
+                  record c {
+                    opcode = d;
+                    mode = 34;
+                    op = 75;
+                    pc = wrap16_add c.pc 1;
+                    step = 1;
+                    phase = PhJammed;
+                  }
+              | _ ↦
+                  record c {
+                    opcode = d;
+                    mode = extra_mode_tag instr.mode instr.op;
+                    op = extra_op_tag instr.op;
+                    pc = wrap16_add c.pc 1;
+                    step = 1;
+                    phase = PhExec;
+                  }
+            ]
+        | none ↦ c
+      ]
+  | PhExec ↦ exec_clock_extra ane_magic lxa_magic rdy_dropped c d
+  | PhInterrupt ↦ int_clock c d
+  | PhJammed ↦ jam_clock_spec c
+]
+
+-- ---------------------------------------------------------------------------
+-- Opaque `ensures batch3` contract wrappers
+-- ---------------------------------------------------------------------------
+
+-- Opaque `ensures batch3` contract for `ops::prepare_indexed_store`.
+unfoldable pub prepare_sh_store_ok :
+    Core → Core → ℕ → Bool → Bool → Bool → ℕ → ℕ → ℕ → ℕ → Type 0
+prepare_sh_store_ok c0 c1 base_hi crossed o_rd n_rd o_ane o_lxa n_ane n_lxa =
+    (is_extra_store_op c0.op ≡ true →
+        c1 ≡ prepare_sh_store_spec c0 base_hi crossed o_rd)
+    × (n_rd ≡ false)
+    × (n_ane ≡ o_ane)
+    × (n_lxa ≡ o_lxa)
+
+pub prepare_sh_store_ok_elim :
+    (c0 c1 : Core) (base_hi : ℕ) (crossed o_rd n_rd : Bool) (o_ane o_lxa n_ane n_lxa : ℕ)
+    → prepare_sh_store_ok c0 c1 base_hi crossed o_rd n_rd o_ane o_lxa n_ane n_lxa
+    → is_extra_store_op c0.op ≡ true
+    → (c1 ≡ prepare_sh_store_spec c0 base_hi crossed o_rd)
+      × (n_rd ≡ false) × (n_ane ≡ o_ane) × (n_lxa ≡ o_lxa)
+unfolding prepare_sh_store_ok
+prepare_sh_store_ok_elim _ _ _ _ _ _ _ _ _ _ h hst = (h.0 hst, h.1, h.2, h.3)
+
+-- Opaque `ensures batch3` contract for `modes::exec_clock` and `abi_r`/`abi_w`/`izy_w`.
+unfoldable pub exec_clock_extra_ok :
+    Core → Core → ℕ → ℕ → ℕ
+    → Bool → Bool → Bool → Bool → Bool → Bool
+    → Bool → Bool → Bool → Bool → Bool → Bool → Type 0
+exec_clock_extra_ok c0 c1 d ane_magic lxa_magic
+    o_rp o_rd o_np o_il o_rn o_ri
+    n_rp n_rd n_np n_il n_rn n_ri =
+    (is_extra_exec c0.mode c0.op ≡ true
+        × c0.phase ≡ PhExec
+        × o_np ≡ false × o_il ≡ false
+        × o_rn ≡ false × o_ri ≡ false) →
+    (c1 ≡ exec_clock_extra ane_magic lxa_magic o_rd c0 d)
+    × (n_rp ≡ o_rp)
+    × (n_rd ≡ cond (clears_rdy_dropped c0.mode c0.step) false o_rd)
+    × (n_np ≡ false) × (n_il ≡ false)
+    × (n_rn ≡ false) × (n_ri ≡ false)
+
+pub exec_clock_extra_ok_elim :
+    (c0 c1 : Core) (d ane_magic lxa_magic : ℕ)
+    (o1 o2 o3 o4 o5 o6 n1 n2 n3 n4 n5 n6 : Bool)
+    → exec_clock_extra_ok c0 c1 d ane_magic lxa_magic o1 o2 o3 o4 o5 o6 n1 n2 n3 n4 n5 n6
+    → (is_extra_exec c0.mode c0.op ≡ true
+        × c0.phase ≡ PhExec
+        × o3 ≡ false × o4 ≡ false × o5 ≡ false × o6 ≡ false)
+    → (c1 ≡ exec_clock_extra ane_magic lxa_magic o2 c0 d)
+      × (n1 ≡ o1)
+      × (n2 ≡ cond (clears_rdy_dropped c0.mode c0.step) false o2)
+      × (n3 ≡ false) × (n4 ≡ false) × (n5 ≡ false) × (n6 ≡ false)
+unfolding exec_clock_extra_ok
+exec_clock_extra_ok_elim _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h ok = h ok
+
+-- Opaque `ensures batch3` contract for `Cpu::clock` (`crates/cpu/src/lib.rt`).
+-- Covers all 20 Batch 3 opcodes (12 JAM + 8 unstable). Does NOT restrict
+-- `o_rd` (covers both `rdy_dropped = false` and `rdy_dropped = true` cases),
+-- and passes `ane_const`/`lxa_const` as parameters (never hardcoded literals).
+unfoldable pub cpu_clock_extra_op_refines :
+    Core → Core → ℕ → ℕ → ℕ → Bool → Bool → Bool → Bool
+    → Bool → Bool → Bool → Bool → Bool → Bool
+    → Bool → Bool → Bool → Bool → Bool → Bool → Type 0
+cpu_clock_extra_op_refines c0 c1 d ane_magic lxa_magic
+    rdy reset irq nmi
+    o_rp o_rd o_np o_il o_rn o_ri
+    n_rp n_rd n_np n_il n_rn n_ri =
+    (rdy ≡ true × reset ≡ false × irq ≡ false × nmi ≡ false
+        × o_rp ≡ false
+        × o_np ≡ false × o_il ≡ false
+        × o_rn ≡ false × o_ri ≡ false
+        × (c0.phase ≡ PhExec → is_extra_exec c0.mode c0.op ≡ true)
+        × (c0.phase ≡ PhFetch → is_extra_opcode d ≡ true)) →
+    (c1 ≡ core_clock_extra ane_magic lxa_magic o_rd c0 d)
+    × (n_rp ≡ false)
+    × (n_rd ≡ elim c0.phase [
+        | PhFetch ↦ false
+        | PhExec ↦ cond (clears_rdy_dropped c0.mode c0.step) false o_rd
+        | PhInterrupt ↦ o_rd
+        | PhJammed ↦ o_rd
+      ])
+    × (n_np ≡ false) × (n_il ≡ false)
+    × (n_rn ≡ false) × (n_ri ≡ false)
+    × (c1.phase ≡ PhExec → is_extra_exec c1.mode c1.op ≡ true)
+
+pub cpu_clock_extra_op_refines_elim :
+    (c0 c1 : Core) (d ane_magic lxa_magic : ℕ) (rdy reset irq nmi : Bool)
+    (o1 o2 o3 o4 o5 o6 n1 n2 n3 n4 n5 n6 : Bool)
+    → cpu_clock_extra_op_refines c0 c1 d ane_magic lxa_magic rdy reset irq nmi o1 o2 o3 o4 o5 o6 n1 n2 n3 n4 n5 n6
+    → (rdy ≡ true × reset ≡ false × irq ≡ false × nmi ≡ false
+        × o1 ≡ false
+        × o3 ≡ false × o4 ≡ false × o5 ≡ false × o6 ≡ false
+        × (c0.phase ≡ PhExec → is_extra_exec c0.mode c0.op ≡ true)
+        × (c0.phase ≡ PhFetch → is_extra_opcode d ≡ true))
+    → (c1 ≡ core_clock_extra ane_magic lxa_magic o2 c0 d)
+      × (n1 ≡ false)
+      × (n2 ≡ elim c0.phase [
+          | PhFetch ↦ false
+          | PhExec ↦ cond (clears_rdy_dropped c0.mode c0.step) false o2
+          | PhInterrupt ↦ o2
+          | PhJammed ↦ o2
+        ])
+      × (n3 ≡ false) × (n4 ≡ false) × (n5 ≡ false) × (n6 ≡ false)
+      × (c1.phase ≡ PhExec → is_extra_exec c1.mode c1.op ≡ true)
+unfolding cpu_clock_extra_op_refines
+cpu_clock_extra_op_refines_elim _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h ok = h ok

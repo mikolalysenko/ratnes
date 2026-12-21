@@ -134,36 +134,21 @@ arbitrary byte `< 256` (the oracle).
 2. If `frames_after_start (not wait_for_start) evs < T`, then `OfficialAt prg st`
    (no agreeing memory fetches an unofficial opcode before `T` frames elapse).
 
-## 3. Theorem R1 statement (`R1Statement`, `NesProjectsToL`, `ConsoleGameBound`)
+## 3. Projection to the frame where the game ends
 
-> **Status:** All console-level conclusions remain **conditional on discharging
-> Theorem R1**, which is NTSC-only and owned separately (`crates/lift/specs/Machine.antt`
-> still carries the legacy statement-only `OfficialAt` section pending the R1
-> owner's merge; see #31).
+The published bracket uses [the frame-end proof](semantics-r1.md)
+and [`R1Console`](../crates/lift/proofs/R1Console.antt).
+The proof checks the RAM observation at the closing frame even if the
+CPU is part way through an instruction. It tracks the actual event
+count across counter wraparound. See [the bracket contract](semantics-r1.md#what-the-bracket-means)
+for the restrictions on the console, launch, goal and clock.
 
-Stated in [`crates/lift/specs/Machine.antt`](../crates/lift/specs/Machine.antt)
-against `CycleHooks` and `cycle_spec` from `crates/nes/specs/MemoryMap.antt`,
-`ports_power_on` from `crates/nes/specs/Ports.antt`, `Board.Nrom` from
-`crates/cart/types`, and `encode_cpu` from `crates/cpu/specs/StateCodec.antt`.
-
-`R1Statement h` states that for every NROM PRG image `prg`, every power-on
-console state `nes0` satisfying `IsNromPowerOn prg nes0`, every `out0 : Output`, and
-every reset-free cycle input sequence `inputs` (`AllNoReset inputs`), whenever
-`nes_end = (run_nes_end h nes0 out0 inputs).0` is at an instruction boundary
-(`cpu_at_fetch nes_end.cpu ≡ true`), either:
-
-- there is a run `LRun prg (l_power_on prg) evs lst` with `lst.ram ≡ nes_end.ram`,
-  `lst.regs ≡ regs_of_cpu nes_end.cpu`, `count_ticks evs ≡ nes_end.counters.vblanks`,
-  and `frames_after_start false evs ≤ nes_frames_after_start h false nes0 out0 inputs`; or
-- some valid run of **L** with no more frames reaches a state failing `OfficialAt`.
-
-`r1_and_lbound_implies_console_bound` in
-[`crates/lift/proofs/MachineProofs.antt`](../crates/lift/proofs/MachineProofs.antt)
-proves that `R1Statement h` and `GameBound prg goal T wait_for_start` together
-imply `ConsoleGameBound h prg goal T wait_for_start`.
-
-The prerequisites needed from `crates/cpu`, `crates/ppu`, and `crates/nes` to
-discharge `R1Statement h` are listed in full in `crates/lift/specs/Machine.antt`.
+The older [`FetchOnly` specification](../crates/lift/specs/FetchOnly.antt)
+and [conditional lemma](../crates/lift/proofs/FetchOnly.antt) are kept
+separately. Under the hypothesis `R1Statement h`, the lemma derives
+`ConsoleGameBound` from `GameBound` for observations at CPU fetch
+boundaries. A frame can end between those boundaries. The frame-end
+proof has no dependency on that hypothesis or lemma.
 
 ## 4. The proved interpreter of **L** ([`crates/lift/src/`](../crates/lift/src/), [`crates/lift/specs/Interp.antt`](../crates/lift/specs/Interp.antt))
 
@@ -425,7 +410,7 @@ Every module in `crates/lift/src/` is `#![total]`, plain data, zero IO, zero
   `$4014` OAM DMA cycles, and `min_until_tick`.
 - [`crates/lift/src/abs_ops.rt`](../crates/lift/src/abs_ops.rt): sound
   non-forking bit-level transfer functions for all 151 official 6502 opcodes
-  (`abs_add8` 8-bit ripple-carry unifying `ADC`/`SBC`/`CMP`/`CPX`/`CPY`/`INC`/
+  (`abs_add8` masked byte addition unifying `ADC`/`SBC`/`CMP`/`CPX`/`CPY`/`INC`/
   `DEC`/`INX`/`INY`/`DEX`/`DEY`, exact bit-level logical/shift/rotate/`BIT`/
   `PHP`/`PLP`/`PLA`/flag updates, 3-valued `abs_branch_taken`, and
   `abs_refine_branch`).
@@ -685,12 +670,15 @@ Measurements below compare round 4 against the round 5 **proof-checked**
 8. **Earlier `from-start` lower bound: `162` frames (packed V1 form, history)**, same goal and flags (upper bound stays `17,826`, gap **`17,664`** frames; joint bracket `[162, 17826]` checked in one run by `R214` (owner's `R199` build, run `50695945496`, `1,517.4 s`, `547,488 KiB`); earlier `[160, 17826]` by `R207`). **Check 1 (`main`'s binary):** proof-checked `liftcheck` from `main` commit `6679e89` (hosted run `50699248605`, SHA-256 `79c79ef47c39ce30b4c85096cb66d26c5ee359c9a1fd3e72adca7caa8a7f8916`) **accepted `162`** with `--jobs 2` in **`774.3 s`**, **`765,616 KiB`**; the corrupted-`AllStates` control was rejected in `9.4 s`. **Check 2 (owner's build):** R1 owner's proof-checked `R199` build (hosted run `50695945496`) accepted the same certificate in **`720.6 s`**, **`765,648 KiB`**. Produced by the v3 generator (`866,714` members; reference v3 checker accepted it in `218.2 s`), frozen exactly to packed V1 (`190,600,496` bytes, every byte round-tripped). **Held privately** (meta SHA-256 `d342d69b183bc259ead8797e9b0956c4309c39abe7d3340e0d9c1b092e8116bc`; pages SHA-256 `90a06ad2d128e9f2471e81d151fe553ff86a06776b434df6b1a8ae3e8b706b34`).
 9. **Earlier `from-start` lower bound: `163` frames (packed V1 form, history)**, same goal and flags (upper bound stays `17,826`, gap **`17,663`** frames; no joint bracket run covers `163` yet, the latest joint bracket being `[162, 17826]` by `R214`). **Check 1 (`main`'s binary):** proof-checked `liftcheck` from `main` commit `afb05a0` (hosted run `50703506984`, SHA-256 `d4cacc53afb0d694e5ee645b4f42341802a47ad43c6337ca29daf746b0643bac`) **accepted `163`** with `--jobs 2` in **`1,819.9 s`**, **`1,003,460 KiB`**; the corrupted-`AllStates` control was rejected in `22.3 s`. **Check 2 (owner's build):** the R1 owner's proof-checked `R212` build (hosted run `50700048943`, SHA-256 `019aecb50f4c9d5ddc8ea653bfc482c4421a2d00984cd206dcac3a1e53a12339`) accepted the same certificate in **`1,586.5 s`**, **`1,003,600 KiB`** (`R216`). Produced by the v3 generator (`1,785,804` members, `8,604,779,176` bytes, SHA-256 `48e1339354cc6b0dcd11fa6a3ab5892b1b5a1a003208d1e57846785fbb783f35`; reference v3 checker accepted it in `545.7 s`), frozen exactly to packed V1 (`383,954,512` bytes). **Held privately** (meta SHA-256 `2a3a868417d3553bc5a38056641c0e17d8fdd4a080d82dc1ced871f5e6d2872c`; pages SHA-256 `0f3b506917eb3e6dd556a2fcfab6087ec087728e2163f097a770a3f4f1d62de2`).
 10. **Earlier `from-start` lower bound: `164` frames (packed V1 form, history)**, same goal and flags (upper bound stays `17,826`, gap **`17,662`** frames; `164` was not checked as a joint bracket, the latest joint bracket being `[162, 17826]` by `R214`). **Check (`main`'s binary, run by the R1 owner as `R220`):** proof-checked `liftcheck` from `main` commit `afb05a0` (hosted run `50703506984`, SHA-256 `d4cacc53afb0d694e5ee645b4f42341802a47ad43c6337ca29daf746b0643bac`) **accepted `164`** with `--jobs 2` in **`3,383.1 s`**, **`1,081,156 KiB`**; the corrupted-`AllStates` control was rejected in `10.0 s`. Produced by the owner's direct packed generator: `3,542,883` members in packed V1 form (`367,452,588` bytes). **Held privately** (meta SHA-256 `5f5ef81615269f4abff902bbf7c7da40b6b75d9bfa21426bf14ed098242eae23`; pages SHA-256 `3dc6f990d4f060c3b1e4d701dd38db910b8ed2f52588aade6c82d375a121b47e`).
-11. **Latest `from-start` lower bound: `165` frames, as the joint bracket `[165, 17826]`** (packed V1 form, same goal and flags; gap **`17,661`** frames). **Check (run by the R1 owner as `R230`):** the proof-checked `liftcheck` of hosted run `50706982549` (SHA-256 `d4cacc53afb0d694e5ee645b4f42341802a47ad43c6337ca29daf746b0643bac`, the same binary as `afb05a0`'s) checked the lower bound and the published run together in one `bracket` run in **`11,295.3 s`**, **`1,319,408 KiB`**. The certificate has `6,678,768` members in packed V1 form (`663,326,120` bytes) and is **held privately** (meta SHA-256 `403c4bcb3ed65cc25fdbb4b0dc26a9947e9998d9340b01f83c0c30daa1af33cf`; pages SHA-256 `85090f4c30aa5be412c6d4eae6406289a99ab8d5054e87663bf1633573077aae`). Its goals are the mode and world tests; the published run also meets the level test ([optimality.md](optimality.md), section 2).
+11. **Latest `from-start` lower bound: `168` frames for any initial shift registers** (`R314`: the proof-checked `liftcheck` of hosted run `50776528171`, SHA-256 `7c565ded…`, with `--expect-shifts any`; `15,718,281` members; bound `[168, 17826]`, gap `17,658` frames; details in [optimality.md](optimality.md)). **Earlier: `166` frames** (packed V1 form, same goal and flags; bound `[166, 17826]`, gap **`17,660`** frames). **Check (run by the R1 owner as `R250`):** the proof-checked `liftcheck` of hosted run `50731302032` (built from the tested tree of `main` commit `9f6159d`; SHA-256 `184bd9bd343ff958904aaf6ff6aa043fc7235c434e764dc1b6160eca1103a79f`) accepted it with `--jobs 2` in **`12,268.2 s`**, **`2,304,732 KiB`**, after rejecting a control with one corrupted `AllStates` member in `29.3 s`. The certificate has `11,968,521` members in packed V1 form (`1,160,090,832` bytes) and is **held privately** (meta SHA-256 `25f739376a8090c546554c92452134850155e8d979dee02b097be6674d65bc50`; pages SHA-256 `f04b66b20a9ada67f4766056244c354d51db0670ed67bbc3a190943a78786e82`). `166` was checked alone; the upper end `17,826` is the published run as checked by the `165` joint bracket below.
+
+    **Earlier: `165` frames, as the joint bracket `[165, 17826]`** (packed V1 form, same goal and flags; gap **`17,661`** frames). The same joint bracket `[165, 17826]` was checked again with the proof-checked `ratnes` and `liftcheck` of run `50731302032` (SHA-256 `71fa5933…` and `184bd9bd…`) in `13,932.2 s`, `1,319,220 KiB`; at the witness's last frame `$0770 = 2`, `$075F = 7` and `$075C = 3`, so the published run meets the full three-byte end condition. **Check (run by the R1 owner as `R230`):** the proof-checked `liftcheck` of hosted run `50706982549` (SHA-256 `d4cacc53afb0d694e5ee645b4f42341802a47ad43c6337ca29daf746b0643bac`, the same binary as `afb05a0`'s) checked the lower bound and the published run together in one `bracket` run in **`11,295.3 s`**, **`1,319,408 KiB`**. The certificate has `6,678,768` members in packed V1 form (`663,326,120` bytes) and is **held privately** (meta SHA-256 `403c4bcb3ed65cc25fdbb4b0dc26a9947e9998d9340b01f83c0c30daa1af33cf`; pages SHA-256 `85090f4c30aa5be412c6d4eae6406289a99ab8d5054e87663bf1633573077aae`). Its goals are the mode and world tests; the published run also meets the level test ([optimality.md](optimality.md), section 2).
 
 **Indicative checker performance** (proof-checked binaries from carry split mode R138b `6d93121`, in-place step R148 `6c6f1cf`, its extension to jumps and known branches R155 / BG `fff024f`, the earlier `O` = `17d11a6` / run `50661436034`, `R189`, `R191` / run `50693178374`, `main` `5a24caf` / run `50697389757`, `R199` / run `50695945496`, and `main` `6679e89` / run `50699248605`). All runs are two-worker (`--jobs 2`) unless marked. Because these come from adjacent runs on a shared builder, treat them as **indicative**; compare each improvement against the same plain baseline and **never multiply them together**. In-place adds no robust gain on top of carry folding.
 
 | Run | Certificate | Binary | Time | Peak RSS | vs. plain baseline |
 |---|---:|---|---:|---:|---|
+| packed V1 (owner, `R250`, `--jobs 2`) | 166 | run `50731302032` | 12,268.2 s | 2,304,732 KiB | — (`11,968,521` members, `1,160,090,832` B; control rejected `29.3 s`) |
 | packed V1 joint bracket (owner, `R230`) | 165 | run `50706982549` | 11,295.3 s | 1,319,408 KiB | — (`6,678,768` members, `663,326,120` B; the published run checked in the same run) |
 | packed V1 (main binary, owner) | 164 | `afb05a0` | 3,383.1 s | 1,081,156 KiB | — (`3,542,883` members, `367,452,588` B; control rejected `10.0 s`; `R220`) |
 | packed V1 (Check 1, main) | 163 | `afb05a0` | 1,819.9 s | 1,003,460 KiB | — (`1,785,804` members, `383,954,512` B; control rejected `22.3 s`) |
@@ -799,16 +787,34 @@ paths. It is an untrusted producer and never establishes a bound.
 
 `META.rlft` has the v1 layout, with zero physical RAM records. Member
 `ram_start` and `ram_len` address a **virtual** table. `PAGES.rblk`
-contains the following fields in little-endian order.
+contains the following fields in little-endian order. The converter
+defaults to RBLK v1. Use `python3 tools/liftcheck/pack.py --page-offsets
+INPUT.rlft META.rlft PAGES.rblk` for RBLK v2. Supply the resulting pair
+to the same checker command. Both sidecar versions accompany **RLFT v1**
+metadata. The two version numbers are independent.
 
 | Offset | Contents |
 | --- | --- |
 | 0 | Four bytes `RBLK` |
-| 4 | `u16` version 1, `u8` block shift 5, `u8` reserved zero |
-| 8 | `u32` number `n` of virtual blocks, between 1 and 2^27 inclusive |
+| 4 | `u16` sidecar version, `u8` block shift, `u8` offset shift. Valid triples are `(1, 5, 0)` and `(2, 5, 5)` |
+| 8 | `u32` number `n` of virtual blocks. RBLK v1 permits 1 through 2^27. RBLK v2 permits 1 through 2^32 − 1 |
 | 12 | `u32` number `k` of stored blocks, between 1 and `n` inclusive |
 | 16 | `n` block IDs as `u32`, each less than `k` |
 | `16 + 4n` | Exactly `k` blocks of 32 consecutive four-byte RAM records each |
+
+The member's four-byte start field at member offset 36 counts records
+in RBLK v1 and blocks in RBLK v2. Its length always counts records. The
+checker widens the start to `usize` before multiplying a v2 offset by
+32, exactly once. Page 134,217,728 therefore starts at record 4,294,967,296.
+The new format can address up to 137,438,953,440 virtual records. Both
+formats check the full directory, dictionary and member ranges. Empty
+slices can start at the end of the virtual table. The converter writes
+zero for the start of every empty v2 slice.
+
+The exported field `MemberRec.ram_start` has changed from `u32` to
+`usize` and always holds a record offset in memory. The raw RLFT v1,
+v2 and v3 layouts and offsets are unchanged. The two packed paths
+use the same decoder as each other.
 
 For a record at index `i`, look up the block ID at `i / 32` and read
 slot `i % 32` of that block. Members can cross block boundaries or
@@ -1029,7 +1035,8 @@ Two high-leverage patterns from abstract-step profiling are also pinned in
 ### Two-worker checking
 
 The lower-only command accepts `--jobs 2` on either v1 layout.
-Affine v2 files use the serial checker with both settings. Omitting
+Affine v2 and v3 files use the serial checker with both settings and give the same claim
+(pinned for v3 by `test_a6_check_v3_alias_jobs_carry_and_packed_versions`). Omitting
 the option or supplying `--jobs 1` uses the existing serial checker.
 
 ```sh
@@ -1263,7 +1270,8 @@ which the core v3 parser cleanly rejects.
 - **Not yet covered:**
   - Non-zero auxiliary header counts (`range_count`, `diff_count`, `slot_count`,
     `reserved`), `SLOT_SLOW`, `SLOT_BCD`, and `grid_cap != 0` are rejected.
-  - Packed `--blocks` mode (`verify_packed_claim`) remains v1/v2 only.
+  - Packed `--blocks` mode (`verify_packed_claim`) accepts v1 only: packed metadata of version 2 or 3 is
+    refused with `unsupported certificate version` (pinned by `test_a6_check_v3_alias_jobs_carry_and_packed_versions`).
 
 #### Byte layout
 

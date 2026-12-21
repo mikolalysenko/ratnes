@@ -28,7 +28,8 @@ if SCRIPT_DIR not in sys.path:
 import commercial  # noqa: E402
 import common  # noqa: E402
 
-NEW_MAPPERS = {11, 13, 21, 22, 23, 25, 34, 66, 69, 71}
+# Boards added since the round-2 sweep (which covered 0-4, 7, 11, 13, 21-25, 34, 66, 69, 71).
+NEW_MAPPERS = {5, 9, 10, 28, 78, 118, 180}
 
 
 def load_done_ids(results_path: str) -> Dict[str, dict]:
@@ -143,7 +144,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--ratnes-bin", default="/work/build/ratnes-fast")
     p.add_argument("--summarize-only", action="store_true")
     p.add_argument("--new-first", action="store_true", help="Put newly supported mappers first in todo order")
+    p.add_argument("--mappers", default="", help="Comma-separated mapper numbers to sweep (default: all supported)")
     return p.parse_args(argv)
+
+
+def parse_mappers(spec: str) -> Optional[set]:
+    """`"5,9"` -> {5, 9}; empty -> None (every supported mapper). Unsupported numbers are an error."""
+    if not spec.strip():
+        return None
+    out = {int(x) for x in spec.split(",") if x.strip()}
+    bad = sorted(out - set(common.SUPPORTED_MAPPERS))
+    if bad:
+        raise ValueError(f"mappers not supported by crates/cart: {bad}")
+    return out
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -156,6 +169,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     pad_path = commercial.ensure_start600_pad(os.path.join(args.out, "start600.pad"))
     all_roms = commercial.load_supported_roms(args.index, args.zips)
+    only = parse_mappers(args.mappers)
+    if only is not None:
+        all_roms = [r for r in all_roms if r["mapper"] in only]
     if args.new_first:
         all_roms.sort(key=lambda r: (0 if r["mapper"] in NEW_MAPPERS else 1, r["mapper"], r["id"]))
     else:

@@ -1,0 +1,225 @@
+-- Persistence at a cut pays for the remainder of the current
+-- operation. After any event in a chunk, at most one tick remains.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.CertProofs use
+    Ram2048Valid, frames_after_start_cons, lstep_preserves_ram_valid
+from Rattle.lift.crate.proofs.MachineProofs use
+    frames_after_start_append, frames_after_start_true_eq_count_ticks, has_start_append, lrun_append
+from Rattle.lift.crate.proofs.R1Actions use act, at-tick, chunk, finish-events
+from Rattle.lift.crate.proofs.R1Checkpoint use
+    Checked, Clear, Cut, Gate, Inside, advance, positive, settle
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Price use ticks-append
+from Rattle.lift.crate.proofs.R1Safety use safe
+from Rattle.lift.crate.proofs.R1Stage use Stage
+from Rattle.lift.crate.proofs.R1Visit use actions, whole as limits
+from Rattle.lift.specs.Cert use InitMemberCovers, MemberMatches, next_started, tb_in, tick_cost
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, GoalPred, LEvent, LRun, LState, LStep,
+    count_ticks, frames_after_start, has_start, run_cons, run_nil
+from Rattle.lift.specs.R1 use Boot, Idle, Invalid, Kind, Normal, Plan, SafeAt, TakeIrq, TakeNmi
+from Rattle.lift.types use cert-Certificate as Cert
+from RattleGenerated.Prelude use Bool, List, [], false, length, not, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The following promise includes the zero-length continuation.
+abbrev pub Hold : List ℕ → GoalPred → ℕ → LState → Type 0
+Hold prg p k s = (es : List LEvent) (z : LState) → LRun prg s es z →
+    count_ticks es < k → SafeAt safe prg z × (p z.ram ≡ true)
+
+-- The short form has to exclude both a preceding tick at this
+-- very state and an immediate tick after it.
+abbrev pub Quiet : LState → Type 0
+Quiet s = (s.nmi_enabled ≡ true) × (s.nmi_pending ≡ false) × (0 < s.until_tick)
+
+abbrev pub Stay : List ℕ → GoalPred → LState → Type 0
+Stay prg p s = Hold prg p 2 s ⊎ (Quiet s × Hold prg p 1 s)
+
+abbrev pub Dwell : List ℕ → Cert → Cut → GoalPred → Type 0
+Dwell prg c d p =
+    (b : Bool) (s : LState) (n : ℕ) → Gate c d b s n → Stay prg p s
+
+pub complement : {prg : List ℕ} {p : GoalPred} {s : LState} {k : ℕ} →
+    Stage prg (λ ram. not (p ram)) true s k → Hold prg p k s
+complement {p = p} stage es z path short =
+    let h = stage es z path in
+    let small = frames_after_start_true_eq_count_ticks es in
+    let bad : not (p z.ram) ≡ true → ⊥ = λ x. omega only (small, short, h.0 x) in
+    (h.1 (omega only (small, short)), elim (cases-bit (p z.ram)) [
+        inl exact ↦ exact | inr miss ↦ absurd (bad (rw miss refl)) ])
+
+pub spend : {prg : List ℕ} {p : GoalPred} {s z : LState} {es : List LEvent} {k : ℕ} →
+    Hold prg p k s → LRun prg s es z → count_ticks es < k → Hold prg p 1 z
+spend {es = es} prior path small xs u rest none =
+    prior (es ++ xs) u (lrun_append path rest)
+        (omega only (small, none, ticks-append es xs))
+
+abbrev Brief : List LEvent → Type 0
+Brief [] = 0 ≤ 1
+Brief (e ∷ es) = count_ticks es ≤ 1
+
+abbrev pub Short : List LEvent → Type 0
+Short es = Brief es × (actions es ≤ 1)
+
+drop : (e : LEvent) (es : List LEvent) → count_ticks es ≤ count_ticks (e ∷ es)
+drop EvTick es = omega
+drop (EvInstr _) es = omega
+drop EvNmi es = omega
+drop EvIrq es = omega
+
+pub small : (es : List LEvent) → count_ticks es ≤ 1 → actions es ≤ 1 → Short es
+small [] h a = (omega, a)
+small (e ∷ es) h a = (omega only (h, drop e es), a)
+
+tail : (b : Bool) → count_ticks (at-tick b []) ≤ 1
+tail true = omega
+tail false = omega
+
+body : (p : Plan) (k : Kind) (b : Bool) → count_ticks (act p k (at-tick b [])) ≤ 1
+body p (Normal _) b = tail b
+body p TakeIrq b = tail b
+body p TakeNmi b = tail b
+body p Idle b = tail b
+body p Boot b = tail b
+body p Invalid b = tail b
+
+whole : (e : Bool) (es : List LEvent) → count_ticks es ≤ 1 → Brief (at-tick e es)
+whole false [] h = omega
+whole false (e ∷ es) h = omega only (h, drop e es)
+whole true es h = h
+
+pub grant : (p : Plan) → Short (chunk p)
+grant p = (whole p.early (act p p.kind (at-tick p.late [])) (body p p.kind p.late), limits p)
+
+pub last : (p : Plan) (k : Kind) → count_ticks (finish-events p k) ≡ 0
+last p (Normal _) = refl
+last p TakeIrq = refl
+last p TakeNmi = refl
+last p Idle = refl
+last p Boot = refl
+last p Invalid = refl
+
+abbrev pub Waiting : List ℕ → Cert → Bool → LState → ℕ → Type 0
+Waiting prg c b s n = Inside prg c b s n × Ram2048Valid s.ram × (b ≡ true → 0 < n)
+
+pub clear : {prg : List ℕ} {c : Cert} {b : Bool} {s : LState} {n : ℕ} →
+    Waiting prg c b s n → n < c.bound_t → Clear prg c s
+clear {b = b} {s = s} waiting low =
+    let x = waiting.0 in
+    let h = x.6 b s x.1 x.5 in
+    let cheap : x.1 < x.0 = omega only (x.4, low) in
+    (h.0 cheap, λ win. absurd (omega only (h.2 win, cheap)))
+
+pub ready : (prg : List ℕ) (c : Cert) (d : Cut) → Checked prg c d →
+    InitMemberCovers prg c → 0 < c.bound_t → (s : LState) → Ram2048Valid s.ram →
+    MemberMatches c c.init_member false s → Waiting prg c false s 0
+ready prg c d audited initial positive s ok hit =
+    let same : initial.0 ≡ hit.0 = grind only (initial.1, hit.1) in
+    let enough = subst (λ m. c.bound_t ≤ m.h) same initial.2 in
+    let paid : false ≡ true → 0 < 0 = λ eq. absurd (grind only eq) in
+    elim (settle prg c d audited false s 0 ok paid positive (length c.members)
+        c.init_member omega hit (omega only enough)) [
+        inl gate ↦ absurd (omega only gate.paid)
+      | inr before ↦ (before, ok, paid) ]
+
+on : (b : Bool) → tb_in 1 b → b ≡ true
+on true _ = refl
+on false h = absurd (grind only h)
+
+off : (b : Bool) → tb_in 0 b → b ≡ false
+off false _ = refl
+off true h = absurd (grind only h)
+
+pub quiet : {c : Cert} {cut : Cut} {b : Bool} {s : LState} {n : ℕ} →
+    (gate : Gate c cut b s n) → gate.hit.0.nmi_enabled ≡ 1 →
+    gate.hit.0.nmi_pending ≡ 0 → 0 < gate.hit.0.min_until_tick → Quiet s
+quiet {s = s} gate enabled pending room =
+    let h = gate.hit.3 in
+    (on s.nmi_enabled (subst (λ t. tb_in t s.nmi_enabled) enabled h.6),
+        off s.nmi_pending (subst (λ t. tb_in t s.nmi_pending) pending h.8),
+        omega only (h.14, room))
+
+-- No tick can land here. Any other event spends the one action.
+done : {prg : List ℕ} {s : LState} → Quiet s →
+    (u : LState) (e : LEvent) → LStep prg u e s →
+    (es : List LEvent) → actions (e ∷ es) ≤ 1 → actions es ≡ 0
+done q u EvTick step es h =
+    let enabled = sym (ap (λ v. v.nmi_enabled) step.1) ∙ q.0 in
+    let pending = sym (ap (λ v. v.nmi_pending) step.1) ∙ q.1 in
+    absurd (grind only (enabled, pending))
+done q u (EvInstr _) step es h = omega only h
+done q u EvNmi step es h = omega only h
+done q u EvIrq step es h = omega only h
+
+-- With a strictly positive timer, the rest is empty.
+impossible : {prg : List ℕ} {s u : LState} → 0 < s.until_tick →
+    (e : LEvent) → LStep prg s e u → (xs : List LEvent) → actions (e ∷ xs) ≡ 0 → ⊥
+impossible room EvTick step xs none = omega only (room, step.0)
+impossible room (EvInstr _) step xs none = omega only none
+impossible room EvNmi step xs none = omega only none
+impossible room EvIrq step xs none = omega only none
+
+still : {prg : List ℕ} {p : GoalPred} {s z : LState} {es : List LEvent} →
+    Hold prg p 1 s → 0 < s.until_tick → LRun prg s es z → actions es ≡ 0 → Hold prg p 1 z
+still h room run_nil none = h
+still {prg} {p} {s} h room (run_cons {st1 = u} {ev = e} {evs = xs} step rest) none =
+    absurd (impossible {prg = prg} {s = s} {u = u} room e step xs none)
+
+arrive : {prg : List ℕ} {p : GoalPred} {s z : LState} {es : List LEvent} →
+    Stay prg p s → (u : LState) (e : LEvent) → LStep prg u e s →
+    LRun prg s es z → Short (e ∷ es) → Hold prg p 1 z
+arrive {prg} {p} {s} {z} {es} promise u e step rest short =
+    elim promise [
+        inl two ↦ spend two rest (omega only short.0)
+      | inr one ↦ still one.1 one.0.2 rest (done {prg = prg} one.0 u e step es short.1) ]
+
+start : (b : Bool) (e : LEvent) (es : List LEvent) →
+    has_start b (e ∷ es) ≡ has_start (next_started b e) es
+start true EvTick es = refl
+start false EvTick es = refl
+start true (EvInstr _) es = refl
+start false (EvInstr _) es = refl
+start true EvNmi es = refl
+start false EvNmi es = refl
+start true EvIrq es = refl
+start false EvIrq es = refl
+
+pub walk : {prg : List ℕ} {c : Cert} {d : Cut} {p : GoalPred} →
+    Checked prg c d → Dwell prg c d p →
+    {s z : LState} {es : List LEvent} → LRun prg s es z → Short es →
+    (b : Bool) (n : ℕ) → n + frames_after_start b es < c.bound_t → Waiting prg c b s n →
+    Waiting prg c (has_start b es) z (n + frames_after_start b es) ⊎ Hold prg p 1 z
+walk {prg} {c} checked dwell {s} run_nil short b n low inside =
+    let eq : n + 0 ≡ n = omega in
+    inl (subst (Waiting prg c b s) (sym eq) inside)
+walk {prg} {c} {d} {p} checked dwell {s} {z}
+    (run_cons {st1 = u} {ev = e} {evs = es} step rest) short b n low inside =
+    let price = frames_after_start_cons b e es in
+    let bit = next_started b e in
+    let m = n + tick_cost b e in
+    let ok = lstep_preserves_ram_valid prg s u e step inside.1 in
+    let paid = positive b e n inside.2 in
+    elim (advance prg c d checked b s n e u step ok paid (omega only (low, price)) inside.0) [
+        inl gate ↦ inr (arrive (dwell bit u m gate) s e step rest short)
+      | inr more ↦
+        let total : n + frames_after_start b (e ∷ es) ≡ m + frames_after_start bit es =
+            omega only price in
+        rw (start b e es, total) (walk checked dwell rest (small es short.0 (omega only short.1)) bit m
+            (omega only (low, total)) (more, ok, paid)) ]
+
+abbrev pub Before : List ℕ → Cert → List LEvent → LState → Type 0
+Before prg c es s = Waiting prg c (has_start false es) s (frames_after_start false es)
+
+pub extend : {prg : List ℕ} {c : Cert} {d : Cut} {p : GoalPred} →
+    Checked prg c d → Dwell prg c d p →
+    (es : List LEvent) {s z : LState} {xs : List LEvent} →
+    Before prg c es s → LRun prg s xs z → Short xs →
+    frames_after_start false (es ++ xs) < c.bound_t →
+    Before prg c (es ++ xs) z ⊎ Hold prg p 1 z
+extend checked dwell es {s} {z} {xs} prior path short low =
+    let time = frames_after_start_append false es xs in
+    rw (has_start_append false es xs, time)
+        (walk checked dwell path short (has_start false es) (frames_after_start false es)
+            (omega only (low, time)) prior)
