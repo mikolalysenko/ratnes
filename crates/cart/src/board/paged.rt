@@ -33,6 +33,7 @@
 //! - 156 (Daou DIS23C01): https://www.nesdev.org/wiki/INES_Mapper_156
 //! - 190 (Zemina): https://www.nesdev.org/wiki/INES_Mapper_190
 //! - 80, 82, 193, 207, 246, 552: in `paged_low.rt`
+//! - 64, 158 (Tengen's RAMBO-1): in `paged_rambo.rt`
 //!
 //! The ADPCM chip on some boards of mapper 18 is not modelled.
 #![dialect(Rust)]
@@ -90,6 +91,9 @@ pub enum PagedKind {
     M82,
     /// Mapper 82's chip with the PRG address lines in the order the ROM really has them.
     M552,
+    M64,
+    /// Mapper 64 with CHR A17 wired to the console's nametable RAM.
+    M158,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,6 +125,7 @@ pub fn paged_kind(mapper: u16, nes2: bool, submapper: u8, battery: bool) -> Opti
         33 => Some(PagedKind::M33),
         36 => Some(PagedKind::M36),
         48 => Some(PagedKind::M48),
+        64 => Some(PagedKind::M64),
         65 => Some(PagedKind::M65),
         67 => Some(PagedKind::M67),
         73 => Some(PagedKind::M73),
@@ -141,6 +146,7 @@ pub fn paged_kind(mapper: u16, nes2: bool, submapper: u8, battery: bool) -> Opti
         150 => Some(PagedKind::M150),
         154 => Some(PagedKind::M154),
         156 => Some(PagedKind::M156),
+        158 => Some(PagedKind::M158),
         172 => Some(PagedKind::M172),
         173 => Some(PagedKind::M173),
         190 => Some(PagedKind::M190),
@@ -199,6 +205,15 @@ pub fn reverse6(v: u8) -> u8
 impl Paged {
     pub fn new(kind: PagedKind) -> Paged
         ensures sem { result ≡ specs.paged_new kind }
+    {
+        match kind {
+            PagedKind::M64 | PagedKind::M158 => Paged::new_rambo(kind),
+            _ => Paged::new_plain(kind),
+        }
+    }
+
+    fn new_plain(kind: PagedKind) -> Paged
+        ensures sem { result ≡ specs.paged_new_plain kind }
     {
         let regs = match kind {
             // H3001 powers on with PRG banks 0 and 1, and its games rely on it.
@@ -312,6 +327,14 @@ impl Paged {
             PagedKind::M190 => pick(slot, (self.sel as usize & 0x0F) * 2, (self.sel as usize & 0x0F) * 2 + 1, 0, 1),
             PagedKind::M193 => pick(slot, self.reg(3) & 0x0F, if last < 2 { 0 } else { last - 2 }, second, last),
             PagedKind::M246 => self.reg(slot) & 0x3F,
+            // The last slot is bank $1F by the chip's own outputs, not the ROM's size.
+            PagedKind::M64 | PagedKind::M158 => {
+                if (self.sel & 0x40) != 0 {
+                    pick(slot, self.reg(15), self.reg(7), self.reg(6), 0x1F)
+                } else {
+                    pick(slot, self.reg(6), self.reg(7), self.reg(15), 0x1F)
+                }
+            }
             _ => self.prg_32k() * 4 + slot,
         }
     }
@@ -423,6 +446,8 @@ impl Paged {
             PagedKind::M80 | PagedKind::M82 | PagedKind::M552 => self.chr_x1(slot),
             // CHR A17 goes to the console's RAM instead of the ROM.
             PagedKind::M207 => self.chr_x1(slot) & 0x7F,
+            PagedKind::M64 => self.chr_rambo(slot),
+            PagedKind::M158 => self.chr_rambo(slot) & 0x7F,
             PagedKind::M112 | PagedKind::M156 | PagedKind::M193 => self.chr_wide(slot),
             _ => self.chr_8k() * 8 + slot,
         }
@@ -461,7 +486,7 @@ impl Paged {
             PagedKind::M33 => (self.regs[8] >> 6) & 0x01,
             PagedKind::M48 => (self.mode >> 6) & 0x01,
             PagedKind::M67 | PagedKind::M156 => self.mode & 0x03,
-            PagedKind::M112 => self.mode & 0x01,
+            PagedKind::M112 | PagedKind::M64 => self.mode & 0x01,
             PagedKind::M193 => if self.mode == 2 { fixed } else { self.mode & 0x01 },
             PagedKind::M80 | PagedKind::M82 | PagedKind::M552 => (self.mode & 0x01) ^ 0x01,
             _ => fixed,
@@ -479,6 +504,7 @@ impl Paged {
             // CHR A15 drives CIRAM A10, and the chip ignores PPU A13.
             PagedKind::M95 => (self.regs[slot >> 1] & 0x20) != 0,
             PagedKind::M207 => (self.regs[slot >> 1] & 0x80) != 0,
+            PagedKind::M158 => (self.chr_rambo(slot) & 0x80) != 0,
             PagedKind::M150 | PagedKind::M243 => match mm {
                 0 => slot == 3,
                 1 => wire(1, slot),
@@ -515,7 +541,12 @@ impl Paged {
         ensures sem { result ≡ specs.paged_ciram_index self.now header addr }
     {
         let slot = ((addr as usize) >> 10) & 0x03;
-        let a10 = if self.nametable(header, slot) { 0x400 } else { 0 };
+        let high = match self.kind {
+            // The chip sees A12, which is high in the copy at $3000-$3EFF.
+            PagedKind::M158 => (self.chr_rambo(((addr as usize) >> 10) & 0x07) & 0x80) != 0,
+            _ => self.nametable(header, slot),
+        };
+        let a10 = if high { 0x400 } else { 0 };
         a10 | ((addr as usize) & 0x03FF)
     }
 
@@ -544,7 +575,8 @@ impl Paged {
             PagedKind::M150 | PagedKind::M243 | PagedKind::M137 | PagedKind::M138 => false,
             PagedKind::M139 | PagedKind::M141 | PagedKind::M36 | PagedKind::M132 => false,
             PagedKind::M173 | PagedKind::M136 | PagedKind::M147 | PagedKind::M172 => false,
-            PagedKind::M193 => false,
+            // RAMBO-1 has no output for a RAM.
+            PagedKind::M193 | PagedKind::M64 | PagedKind::M158 => false,
             _ => true,
         }
     }
