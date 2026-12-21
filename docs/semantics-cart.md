@@ -29,15 +29,15 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 
 - `crates/cart/src/board.rt`: `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`,
   `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`
-- `crates/cart/src/board/*.rt`: all 20 board modules (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
+- `crates/cart/src/board/*.rt`: all 21 board modules (`nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
   `mmc5`, `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`,
-  `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`; see [docs/boards.md](boards.md))
+  `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`, `latch`; see [docs/boards.md](boards.md))
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `sat_add_usize`, `initial_chr_ram_len`,
   `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, cpu_read, cpu_read_ack, ppu_reg_snoop,
   cpu_write, ppu_read, ppu_write, ppu_addr, cpu_clock, irq, arrangement}`
-- `crates/cart/src/state.rt`: canonical savestate codec for all 20 board variants (tags 0..=19)
+- `crates/cart/src/state.rt`: canonical savestate codec for all 21 board variants (tags 0..=20)
 
 ### Hardware notes and differences from literal code
 
@@ -388,8 +388,8 @@ cart_new rom =
 - `CartNewNromOk` (`cart_new_nrom_ok`): same postconditions framed on `cart_new rom ≡ Ok c`.
 - `CartNewNromNoTrainer` (`cart_new_nrom_no_trainer`): when `rom.trainer ≡ []`, all three RAM
   lengths depend only on `rom.header`.
-- `CartNewUnsupportedMapper` (`cart_new_unsupported_mapper`): any mapper outside
-  `{0, 1, 2, 3, 4, 7}` yields `Err (CartError.UnsupportedMapper rom.header.mapper)`.
+- `CartNewUnsupportedMapper` (`cart_new_unsupported_mapper`): any mapper that
+  has no board of its own and that `latch_kind` does not know yields `Err (CartError.UnsupportedMapper rom.header.mapper)`.
 - `ParseInesSizes` (`parse_ines_sizes`) / `ParseRomInesSizes` (`parse_rom_ines_sizes`): exact
   PRG and PRG RAM lengths for iNES 1.0 headers, including `8192 ≤ prg_ram + prg_nvram` and
   `0 < byte4 → 0 < prg_len`.

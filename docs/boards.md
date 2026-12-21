@@ -2,7 +2,7 @@
 
 All cartridge boards live under `crates/cart/src/board/`, have functional specifications in
 `crates/cart/specs/Boards.antt` and `crates/cart/specs/Cart.antt`, byte-range lemmas in
-`crates/cart/specs/Range.antt`, and canonical savestate codecs in `crates/cart/src/state.rt` /
+`crates/cart/specs/Range.antt` (not yet for the single-latch boards), and canonical savestate codecs in `crates/cart/src/state.rt` /
 `crates/cart/specs/StateCodec.antt`.
 
 | Mapper | Submappers | Board / Chip | PRG Banking | CHR Banking | Mirroring | Bus Conflicts | IRQ | Power-On State | Notes / NESdev Reference |
@@ -30,6 +30,42 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | 78 | 0 (1-screen default), 1 (Cosmo Carrier), 3 (Holy Diver) | Irem 74HC161/32 | 16 KiB `$8000` + fixed last `$C000` | 8 KiB switchable (bits 7..4) | Dynamic (submapper 3: H/V; submapper 0/1: 1-screen) | Yes (AND) | No | `UNPINNED` (banks 0, `mirror_bit = false`) | Submapper 0 default is 1-screen; [INES Mapper 078](https://www.nesdev.org/wiki/INES_Mapper_078) |
 | 118 | — | TxSROM (TKSROM / TLSROM) | MMC3 (two 8 KiB switchable + two fixed) | MMC3 (two 2 KiB + four 1 KiB, bit 7 masked off CHR) | Per-slot CIRAM A10 driven by CHR bank bit 7 (`$A000` ignored) | No | Yes (MMC3 A12 rising edge) | `UNPINNED` (reuses `Mmc3::new()`) | Reuses `Mmc3` unmodified; arbitrary 1 KiB/2 KiB nametable mapping; [INES Mapper 118](https://www.nesdev.org/wiki/INES_Mapper_118) |
 | 180 | — | UNROM variant (Crazy Climber) | Fixed first 16 KiB `$8000` + switchable 16 KiB `$C000` | 8 KiB fixed | Header | Yes (AND) | No | `UNPINNED` (`prg_bank = 0`) | 74HC08 AND gate inverts UNROM; [INES Mapper 180](https://www.nesdev.org/wiki/INES_Mapper_180) |
+
+## Single-latch boards (`crates/cart/src/board/latch.rt`)
+
+Boards whose whole state is the byte last latched, plus one more register on 72, 92 and 232. One
+module, one specification and one codec serve them all; `LatchKind` says where the latch answers
+and how its bits are wired. All power on with the latch at 0 (`UNPINNED`: undefined on hardware).
+"AND" is a bus conflict: the latch sees the written byte ANDed with the ROM byte at that address.
+
+| Mapper | Latch at | PRG | CHR | Mirroring | Conflicts |
+|---|---|---|---|---|---|
+| [38](https://www.nesdev.org/wiki/INES_Mapper_038) | `$7000-$7FFF` | 32 KiB | 8 KiB | Header | No |
+| [70](https://www.nesdev.org/wiki/INES_Mapper_070), [152](https://www.nesdev.org/wiki/INES_Mapper_152) | `$8000-$FFFF` | 16 KiB + fixed last | 8 KiB | Header; 152: one screen, bit 7 | AND |
+| [72](https://www.nesdev.org/wiki/INES_Mapper_072) | `$8000-$FFFF`, on a 0-to-1 command bit | 16 KiB + fixed last | 8 KiB | Header | AND |
+| [92](https://www.nesdev.org/wiki/INES_Mapper_092) | `$8000-$FFFF`, on a 0-to-1 command bit | Fixed first + 16 KiB at `$C000` | 8 KiB | Header | AND |
+| 79, 146 ([NINA-03/06](https://www.nesdev.org/wiki/NINA-003-006)) | `$4100-$5FFF`, A8 set | 32 KiB | 8 KiB | Header | No |
+| [86](https://www.nesdev.org/wiki/INES_Mapper_086) | `$6000-$6FFF`, `$E000-$EFFF` | 32 KiB | 8 KiB | Header | No |
+| [87](https://www.nesdev.org/wiki/INES_Mapper_087), [101](https://www.nesdev.org/wiki/INES_Mapper_101) | `$6000-$7FFF` | Fixed | 8 KiB (87: bits swapped) | Header | No |
+| [89](https://www.nesdev.org/wiki/INES_Mapper_089) | `$8000-$FFFF` | 16 KiB + fixed last | 8 KiB | One screen, bit 3 | AND |
+| [93](https://www.nesdev.org/wiki/INES_Mapper_093) | `$8000-$FFFF` | 16 KiB + fixed last | RAM, enabled by bit 0 | Header | AND |
+| [94](https://www.nesdev.org/wiki/INES_Mapper_094) | `$8000-$FFFF` | 16 KiB (bits 4..2) + fixed last | Fixed | Header | AND |
+| [97](https://www.nesdev.org/wiki/INES_Mapper_097) | `$8000-$BFFF` | Fixed last + 16 KiB at `$C000` | Fixed | H/V, bit 7 | No |
+| [107](https://www.nesdev.org/wiki/INES_Mapper_107) | `$8000-$FFFF` | 32 KiB | 8 KiB | Header | No (`UNPINNED`) |
+| [113](https://www.nesdev.org/wiki/INES_Mapper_113) | `$4100-$5FFF`, A8 set | 32 KiB | 8 KiB | H/V, bit 7 | No |
+| [133](https://www.nesdev.org/wiki/INES_Mapper_133), [145](https://www.nesdev.org/wiki/INES_Mapper_145) | `$4100-$5FFF`, A8 set | 32 KiB; 145: fixed | 8 KiB | Header | No |
+| [140](https://www.nesdev.org/wiki/INES_Mapper_140) | `$6000-$7FFF` | 32 KiB | 8 KiB | Header | No |
+| [144](https://www.nesdev.org/wiki/INES_Mapper_144) | `$8000-$FFFF` | 32 KiB | 8 KiB | Header | ROM's bit 0 always wins, the rest AND |
+| [148](https://www.nesdev.org/wiki/INES_Mapper_148), [149](https://www.nesdev.org/wiki/INES_Mapper_149) | `$8000-$FFFF` | 32 KiB; 149: fixed | 8 KiB | Header | AND |
+| [184](https://www.nesdev.org/wiki/INES_Mapper_184) | `$6000-$7FFF` | Fixed | Two 4 KiB (upper one of 4..7) | Header | No |
+| [232](https://www.nesdev.org/wiki/INES_Mapper_232) | Outer `$8000-$BFFF`, inner `$C000-$FFFF` | 16 KiB + block's last, in 64 KiB blocks | Fixed | Header | No |
+| [240](https://www.nesdev.org/wiki/INES_Mapper_240) | `$4020-$5FFF` | 32 KiB | 8 KiB | Header | No |
+| [241](https://www.nesdev.org/wiki/INES_Mapper_241) | `$8000-$FFFF` | 32 KiB | Fixed | Header | No |
+
+Mapper 232 submapper 1 (Aladdin Deck Enhancer) swaps the outer bank's two bits. The speech chips
+of 72, 86 and 92 (uPD7756C) and of 241 (LPC) are not modelled. `tests/test_board_latch.py` checks
+the wiring against the wiki's register diagrams on synthetic images; no test from hardware covers
+these boards.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 

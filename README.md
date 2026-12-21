@@ -46,7 +46,7 @@ Built across `567` commits (`299,211` total lines: `52,980` Rattle `.rt`, `159,9
 | Crate | Rattle (`.rt`) | AnTT Specs | AnTT Proofs | Total Fns (`#[partial]`) | Formal Semantics Status |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `crates/apu` | 2,038 | 1,624 | 705 | 94 (`0`) | **100%** (68 methods + unconditional codec + 55/101 `ObsEq`) |
-| `crates/cart` | 5,311 | 5,792 | 2,362 | 230 (`0`) | **100%** (20 boards incl. MMC5 + `Cart::new` + codec + NROM immutability) |
+| `crates/cart` | 5,311 | 5,792 | 2,362 | 230 (`0`) | **100%** (21 board modules incl. MMC5 + `Cart::new` + codec + NROM immutability) |
 | `crates/cpu` | 6,400 | 18,269 | 17,253 | 89 (`0`) | **All 256/256 opcodes** specified & proved (`151` official + `105` unofficial/JAM), **exact bus pins**, **`CPU7/8` clock fn**, exact codec, `monitor.rt`, **Lean 4 export (`51,200/51,200`)** |
 | `crates/exact` | 1,531 | 1,046 | 3,424 | 87 (`0`) | Verified BFS search, edge-replaying checker, prefix inspect, and **`Direct.Answer` (no CPU premise)** ([semantics-search.md](docs/semantics-search.md)) |
 | `crates/lift` | 17,426 | 5,402 | 63,630 | 612 (`0`) | **Theorem `R1` discharged** (`R1Console`, `R1Boundary`, `R1Seeded`, whole-dot phases `0..2`, itineraries/bands/checkpoints `R257`–`R333`, no `Chips` premise) + **Theorem `R3` RLFT v1/v2/v3** (24-bit slots, `RBLK v2`, `--observe`, `--visits`; **CI accepted `166f` packed**, **`159f` for any power-on shift registers**; [semantics-r1.md](docs/semantics-r1.md), [semantics-lift.md](docs/semantics-lift.md)) |
