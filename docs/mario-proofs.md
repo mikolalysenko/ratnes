@@ -201,10 +201,10 @@ pipes within a level also bypass the 21-step wait.)*
 **Target 14 — Scaling from `T = 164` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
 The reduction pipeline itself is now **proved and discharged on `main`**:
 
-- **Theorem R1 (`R1Console.lower`, `R1Console.exact`, `R1Choices.span`, `R1Interval.checked`/`tight` — `Proved` on `main`, zero `Chips` premise):**
-  discharged from `crates/{cpu,ppu,cart,nes}` contracts; `R1Choices.span` covers both initial PPU status flags, arbitrary CIRAM/nametable RAM, OAM, palette, and APU parity (`CPU` RAM remains filled with `0`; `struct PowerOn` in `crates/nes/src/lib.rt` itself does not yet carry those extra fields).
-- **Theorem R3 (`verify_certificate_claim` / `liftcheck` — `Proved` on `main`, byte-level parser contract closed):**
-  already accepted **`T = 164` frames on the `from-start` clock** in packed V1 form (`afb05a0`, run `50703506984`: `--jobs 2`, `3,383.1 s`, `1,081,156 KiB`; control rejected in `10.0 s`; `R220`; `367,452,588` B, `3,542,883` members; held privately; gap `17,662` frames to `17,826`; no joint bracket run covers `164` yet. Earlier `163`: `1,819.9 s`, `1,003,460 KiB`; control rejected in `22.3 s`; owner's `R212` build `1,586.5 s`; `383,954,512` B, `1,785,804` members; held privately; gap `17,663` frames to `17,826`; no joint bracket run covers `163` yet. Earlier `162`: `6679e89`, run `50699248605`, SHA-256 `79c79ef47c39ce30b4c85096cb66d26c5ee359c9a1fd3e72adca7caa8a7f8916`: `--jobs 2`, `774.3 s`, `765,616 KiB`; control rejected in `9.4 s`; `R199` run `50695945496` accepted in `720.6 s`, `765,648 KiB`; `190,600,496` B, `866,714` members; held privately; gap `17,664` frames to `17,826`; joint bracket `[162, 17826]` checked in one run by `R214` (owner's `R199` build, run `50695945496`, `1,517.4 s`, `547,488 KiB`); earlier `[160, 17826]` by `R207`; `R191` checks old `158` in `169.1 s`, down from `741 s`, reported separately; `R193` packed bracket `[158, 17826]` passes in `1,446.9 s`, `440,016 KiB` on checked `R189`). Remaining work for play-phase certificates (`16,398+ → T*`): add indirect-Y RAM range writes (~40–60 lines of proof), in-place `RamDelta` straight-line updates, and encode the `1.0B`-tested potential and relational counter domains as RLFT members.
+- **Theorem R1 (`R1Console.lower`, `R1Console.exact`, `R1Choices.span`, `R1Interval.checked`/`tight`, `R1Boundary` — `Proved` on `main`, zero `Chips` premise):**
+  discharged from `crates/{cpu,ppu,cart,nes}` contracts; `R1Choices.span` covers both initial PPU status flags, arbitrary CIRAM/nametable RAM, OAM, palette, and APU parity (`CPU` RAM remains filled with `0`; `struct PowerOn` in `crates/nes/src/lib.rt` itself does not yet carry those extra fields). `R1Boundary` (`R233`) further separates ordinary progress pricing (`Within`) from first-exit pricing (`Distance`) to give unconditional `GameBoundSafe` + `DmcSilentBound` at $\min(T_{\text{safe}}, T_{\text{exit}})$ with no obligations past the exit — and conservative `KIND_ZERO` boundary cuts (`R232`) allow the certificate to stop at an unproved corruption boundary or combine it with a post-exit bound $T_{\text{exit}} + T_{\text{post}}(E \to \text{Victory})$ (proving unexploitability when $T_{\text{post}} = \infty$ or $T_{\text{exit}} + T_{\text{post}} \ge 17{,}826$).
+- **Theorem R3 (`RLFT v1`, `v2`, and `v3`: `verify_certificate_claim`, `verify_certificate_v2_claim`, `verify_certificate_v3_claim` — `Proved` on `main`, byte-level parser contracts closed):**
+  **RLFT v3** (`e98f6a5`, `PotV3Thm.antt`) is now proved sound on `main` with rational slopes, two-slot `COMB_ADD`/`COMB_MAX`, periodic 21-frame `GridTrack` rounding, and freeze-aware `GF_FREEZE` rounding, alongside fast in-place stepping (`R148`–`R229`) and a Lean 4 export of the CPU spec. In packed V1 form, CI proof-checked `liftcheck` (`afb05a0`, run `50703506984`) has already accepted **`T = 164` frames on the `from-start` clock** (`--jobs 2`, `3,383.1 s`, `1,081,156 KiB`; control rejected in `10.0 s`; `R220`; `367,452,588` B, `3,542,883` members; held privately; gap `17,662` frames to `17,826`; earlier `163`, joint `[162, 17826]` via `R214`, `[160, 17826]` via `R207`, `[158, 17826]` via `R193`). Remaining work for play-phase certificates (`164 → 16,398+ → T*`): generate a whole-game RLFT v3 certificate encoding the `1.0B`-tested potential plus relational memory-safety / boundary-exit bounds.
 
 **Target 15 — Global Optimality of *Super Mario Bros.* (`Ultimate Goal`)**
 In AnTT-style notation over the completed console specification:
@@ -283,12 +283,12 @@ for interactive proof-guided search.
 ```mermaid
 flowchart BT
     subgraph Silicon["Layer 1 · Chip Totality & Specs (crates/)"]
-        T1["All 9 crates total (831 fns, 0 partial) ✓"]
-        T2["APU 65/65 + Codec + 55/101 ObsEq ✓"]
-        T3["Cart 6 boards + Cart::new + NROM Immut ✓"]
+        T1["All 9 crates total (1,236 fns, 0 partial) ✓"]
+        T2["APU 67/67 + Codec + 55/101 ObsEq ✓"]
+        T3["Cart 19 boards + Cart::new + NROM Immut ✓"]
         T4["Movie .rnm/FM2 + Search SeenTable ✓"]
-        T5["CPU Ops, 256-op Pins, CPU7/8 ClockFn & Monitor ✓"]
-        T6["PPU 63/63 Machine Fns + 20 Thms (All Boards) ✓"]
+        T5["CPU Ops, 256-op Pins, CPU7/8 ClockFn & Lean 4 Export ✓"]
+        T6["PPU 90/90 Fns (71 Machine + 19 Codec) + 20+ Thms ✓"]
     end
 
     subgraph Console["Layer 2 · Whole-Console & Exact Search (crates/nes, exact)"]
@@ -297,12 +297,12 @@ flowchart BT
         R["crates/exact Direct.Answer (NO CPU premise) ✓"]
     end
 
-    subgraph Game["Layer 3 · Discharged R1, Verified R3 (T=164) & Potential"]
+    subgraph Game["Layer 3 · Discharged R1, Verified R3 (v1/v2/v3, T=164) & Potential"]
         G1["+1px W1-1 local bound (6f, CI binary, no CPU hyp) ✓"]
-        G2["Theorem R1: R1Console.lower / .exact ✓\n(Discharged on main; NO Chips premise!)"]
-        G4["Theorem R3: liftcheck Round 5 ✓\n(CI binary afb05a0 ACCEPTED 164 in 3,383.1s / 1,081,156 KiB)"]
+        G2["Theorem R1: R1Console & R1Boundary ✓\n(Discharged on main; min(safe, first exit)!)"]
+        G4["Theorem R3: liftcheck RLFT v1/v2/v3 ✓\n(CI binary afb05a0 ACCEPTED 164; GridTrack + GF_FREEZE proved)"]
         G3["Play-Phase Potential & Attacks (Measured)\n16,398 potential · 3.99B attack steps"]
-        Certificate["Full-game RLFT play certificate\n(164 → 16,398+ → T*)"]
+        Certificate["Full-game RLFT v3 play certificate\n(164 → 16,398+ → T*)"]
         U1["Upper Bound Witness\nTAS #1715: 17,826f / 17,809 L-steps ✓"]
     end
 
