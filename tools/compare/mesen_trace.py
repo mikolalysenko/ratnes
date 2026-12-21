@@ -71,8 +71,10 @@ def reset_lead_for(pad: common.PadFile) -> int:
 RESET_WIRINGS = {"front-loader": "false", "ignored": "true"}
 
 
-def parse_mesen_start(spec: Optional[str]) -> Optional[Tuple[int, int]]:
-    """Parse `DOT/CYCLES` or a preset name; None or "" means Mesen's own start."""
+def parse_mesen_start(spec: Optional[str]) -> Optional[Tuple[int, ...]]:
+    """Parse `DOT/CYCLES`, `DOT/CYCLES/BITS/TIMER` or a preset name; None or "" means Mesen's
+    own start. BITS and TIMER set the DMC output unit's phase: the bits left in its byte and
+    the CPU cycles left in the bit."""
     if spec is None:
         return None
     text = str(spec).strip()
@@ -81,17 +83,20 @@ def parse_mesen_start(spec: Optional[str]) -> Optional[Tuple[int, int]]:
     if text in MESEN_START_PRESETS:
         return MESEN_START_PRESETS[text]
     parts = text.split("/")
-    if len(parts) != 2 or not all(p.strip().isdigit() for p in parts):
-        raise ValueError(f"Mesen start must be DOT/CYCLES or one of {sorted(MESEN_START_PRESETS)}, got {spec!r}")
-    dot, cycles = int(parts[0]), int(parts[1])
-    if dot > 340:
-        raise ValueError(f"Mesen start dot must be 0..340, got {dot}")
-    return dot, cycles
+    if len(parts) not in (2, 4) or not all(p.strip().isdigit() for p in parts):
+        raise ValueError("Mesen start must be DOT/CYCLES, DOT/CYCLES/BITS/TIMER or one of "
+                         f"{sorted(MESEN_START_PRESETS)}, got {spec!r}")
+    values = tuple(int(p) for p in parts)
+    if values[0] > 340:
+        raise ValueError(f"Mesen start dot must be 0..340, got {values[0]}")
+    if len(values) == 4 and not 1 <= values[2] <= 8:
+        raise ValueError(f"Mesen start needs 1 to 8 DMC bits, got {values[2]}")
+    return values
 
 
-def mesen_start_env(start: Optional[Tuple[int, int]]) -> str:
+def mesen_start_env(start: Optional[Tuple[int, ...]]) -> str:
     """The RATNES_MESEN_START value the Lua scripts read ("" = no intervention)."""
-    return "" if start is None else f"{start[0]}/{start[1]}"
+    return "" if start is None else "/".join(str(v) for v in start)
 
 
 def _mesen_ram_state(ram_spec: str) -> str:

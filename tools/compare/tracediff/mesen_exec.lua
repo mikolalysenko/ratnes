@@ -40,12 +40,19 @@ local head_count = tonumber(head_env) or 0
 local input_offset = tonumber(offset_env) or 0
 
 local start_dot, start_cyc = nil, nil
+local start_state = nil
 if mesen_start_env and mesen_start_env ~= "" then
-  local d, c = mesen_start_env:match("^(%d+)/(%d+)$")
-  if not d then
-    error("RATNES_MESEN_START must be DOT/CYCLES, got " .. mesen_start_env)
+  local d, c, dmc = mesen_start_env:match("^(%d+)/(%d+)(.*)$")
+  local bits, timer = (dmc or ""):match("^/(%d+)/(%d+)$")
+  if not d or (dmc ~= "" and not bits) then
+    error("RATNES_MESEN_START must be DOT/CYCLES[/BITS/TIMER], got " .. mesen_start_env)
   end
   start_dot, start_cyc = tonumber(d), tonumber(c)
+  start_state = {["ppu.cycle"] = start_dot, ["cpu.cycleCount"] = start_cyc}
+  if bits then
+    start_state["apu.dmc.bitsRemaining"] = tonumber(bits)
+    start_state["apu.dmc.timer.timer"] = tonumber(timer)
+  end
 end
 
 -- Parse .pad file (RLDUTSBA order, optional |pad2, optional ' reset').
@@ -344,7 +351,7 @@ on_exec = function(addr, value)
   end
   local s = emu_get_state()
   if total_insns == 1 and start_dot then
-    emu.setState({["ppu.cycle"] = start_dot, ["cpu.cycleCount"] = start_cyc})
+    emu.setState(start_state)
     s = emu_get_state()
   end
   local pc = s["cpu.pc"]
