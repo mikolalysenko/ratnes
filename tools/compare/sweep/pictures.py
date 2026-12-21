@@ -37,8 +37,20 @@ WINDOW = 3
 START = [(f, f + 3) for f in range(200, 960, 90)]
 
 
+# A PAL or Dendy console draws a black border over the picture: the top line and two columns on
+# each side (https://www.nesdev.org/wiki/PAL_video). ratnes does; Mesen shows what is under it.
+BORDER = [i for i in range(PIXELS) if i < 256 or i % 256 < 2 or i % 256 >= 254]
+
+
 def ratnes_frames():
     return sorted({f + d for f in SAMPLES for d in range(-WINDOW, WINDOW + 1)})
+
+
+def without_border(picture):
+    out = list(picture)
+    for i in BORDER:
+        out[i] = 0
+    return out
 
 
 def mismatch(ours, theirs):
@@ -115,9 +127,12 @@ def compare(game, replies, mesen, keep, start="ratnes"):
     except (RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         entry["mesen_error"] = str(error)
         return entry
+    bordered = common.rom_header_region(common.load_rom_spec(game["local_rom"])[0]) in ("pal", "dendy")
     scores, colours = [], []
     for frame, picture in zip(SAMPLES, theirs):
         ours = [raw[at[frame + d] * PIXELS:(at[frame + d] + 1) * PIXELS] for d in range(-WINDOW, WINDOW + 1)]
+        if bordered:
+            ours, picture = [without_border(one) for one in ours], without_border(picture)
         scores.append(min(mismatch(one, picture) for one in ours))
         colours.append([len(set(ours[WINDOW])), len(set(picture))])
     entry["mismatch"] = scores
