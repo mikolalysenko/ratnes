@@ -463,6 +463,35 @@ tables the PPU's address last lay in), one specification (`specs/Mmc3clone.antt`
 - `tests/test_board_mmc3clone.py` checks the module against the wiki's tables; no test from hardware covers these
   boards.
 
+## J.Y. Company's ASIC (`crates/cart/src/board/jy.rt`, `jy_units.rt`)
+
+One state (`Jy`: the registers at `$8000-$8003`, `$9000-$9007`, `$A000-$A007`, `$B000-$B007` and `$D000-$D003`, two CHR
+latches, the interrupt counter `JyIrq` and the multiplier `JyCalc`), one specification (`specs/Jy.antt`) and one codec.
+The chip has PRG banks of 8, 16 or 32 KiB, CHR banks of 1, 2, 4 or 8 KiB, latches as on the MMC4, nametables from CHR
+ROM or from either page of the console's RAM, and an interrupt counter that counts CPU cycles, rises of PPU A12, reads
+of the PPU or writes of the CPU, up or down. The boards differ in the outer banks that `$D003` selects:
+
+| Mapper | PRG outer bank | CHR outer bank | |
+|---|---|---|---|
+| [35](https://www.nesdev.org/wiki/J.Y._Company_ASIC), [209](https://www.nesdev.org/wiki/J.Y._Company_ASIC), [211](https://www.nesdev.org/wiki/J.Y._Company_ASIC) | 512 KiB | 256 or 512 KiB | One board. The wiki has no board that behaves as 211 was once thought to |
+| [90](https://www.nesdev.org/wiki/J.Y._Company_ASIC) | 512 KiB | 256 or 512 KiB | A jumper turns off the chip's own nametable registers |
+| [281](https://www.nesdev.org/wiki/NES_2.0_Mapper_281) | 256 KiB | 256 KiB | One number for both |
+| [282](https://www.nesdev.org/wiki/NES_2.0_Mapper_282), [358](https://www.nesdev.org/wiki/NES_2.0_Mapper_358), [386](https://www.nesdev.org/wiki/NES_2.0_Mapper_386) | 256 KiB | 256 or 512 KiB | The bits in three orders |
+| [388](https://www.nesdev.org/wiki/NES_2.0_Mapper_388) | 256 KiB | 256 or 512 KiB | A fourth order, and the jumper of 90 |
+| [387](https://www.nesdev.org/wiki/NES_2.0_Mapper_387) | 128 KiB | 256 or 512 KiB | The order of 386 |
+| [295](https://www.nesdev.org/wiki/NES_2.0_Mapper_295), [397](https://www.nesdev.org/wiki/NES_2.0_Mapper_397) | 128 KiB, 256 KiB | 128 KiB | One number for both; 397 leaves PRG A17 to the bank registers |
+
+- The boards whose pages mask `$D003` with `$F003` don't wire the CPU's A11 to the chip, so that their registers answer
+  at twice the addresses and the multiplier not at all.
+- The cartridge sees the CPU's writes from `$4000` on. A counter set to count writes therefore misses those to the
+  console's RAM and to the PPU. No known game counts writes.
+- `UNPINNED`: 0 in every register at power-on, and that a reset changes none; the solder pads at `$5000`, `$5400` and
+  `$5C00`, which choose a menu's title, read as 0; what the multiplier shows before its eight cycles are over; that a
+  write counts before it takes effect; that PRG mode 3 also turns round the bank at `$6000`; that the outer CHR bank
+  holds for ROM nametables; that 282's CHR A19 is low while the board ignores its bit. The mode that `$C007` configures
+  is unknown and does nothing here.
+- `tests/test_board_jy.py` checks the module against the wiki's tables; no test from hardware covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
