@@ -867,12 +867,15 @@ class Mmc5Tests(unittest.TestCase):
             prg[last + 0x3FFE:last + 0x4000] = (0xC000).to_bytes(2, "little")
             return nes2(bytes(prg), chr_data=bytes(8192), mapper=1, prg_ram_shift=7)
 
+        # The traces are those of ef30112 with every position six dots later, by
+        # `nes::clock::RELEASE_LEAD`: the same instructions in the same order, but that the first
+        # interrupt ends NROM's waiting loop one turn sooner.
         cases = (
             (
                 "nrom",
                 build_nrom_trace_rom(),
-                36193,
-                "c4a9f297e2ac1e106aa527159cccaff665fc6841558b83ce89b05f01bb244d01",
+                36192,
+                "d16a90f33b17ae49bb69848c6ff08e61e3c4aeeab86f39c50c16a465bff8a253",
                 {
                     "0000": 0xA5, "0001": 0x5A, "0002": 0x52, "0003": 0x78,
                     "0004": 0x66, "0005": 0x80, "0006": 0x01, "0007": 0x52,
@@ -882,7 +885,7 @@ class Mmc5Tests(unittest.TestCase):
                 "mmc1",
                 build_mmc1_trace_rom(),
                 36198,
-                "0d5b780894300b4b4a2338c3d4b4d79a1cca31cb38ccf44a1713030036f50cd9",
+                "f95f67c6ce300d3ce4a93f71fad93c2c4cd3c6bf48a8abbdd0a14c20578ea364",
                 {
                     "0000": 0xB1, "0001": 0xB2, "0002": 0xA5, "0003": 0x52,
                     "0004": 0xC1, "0005": 0xC0, "0006": 0x01, "0007": 0x52,
@@ -904,7 +907,7 @@ class Mmc5Tests(unittest.TestCase):
                 self.assertEqual(
                     hashlib.sha256(res.stdout).hexdigest(),
                     want_sha,
-                    f"{name} full bus/CPU trace diverged from origin/main (ef30112) baseline",
+                    f"{name} full bus/CPU trace diverged from its baseline",
                 )
 
 

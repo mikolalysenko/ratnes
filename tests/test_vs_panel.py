@@ -44,7 +44,7 @@ def read_ports(a):
 
 
 def count_coins(a):
-    """Counts the turns of 27 cycles in which a coin is in the first slot in $10-$11."""
+    """Counts the turns of 20 cycles in which a coin is in the first slot in $10-$11."""
     a.label("again")
     a.lda_abs(0x4017)          # 4: the watchdog's
     a.lda_abs(0x4016)          # 4
@@ -199,15 +199,16 @@ class VsPanelTests(unittest.TestCase):
         """Eight coins took 50 to 80 ms each."""
         def turns(*args):
             low, high = self.peek(vs_image(count_coins), 30, (0x10, 0x11), *args)
-            return low + 256 * high
+            count = low + 256 * high
+            return 20 * count + 7 * (count // 256)  # INC $11 and a JMP for the BNE: 7 more
         self.assertEqual(turns(), 0)
         one = turns("--panel", "coin=3")
-        self.assertTrue(0.050 < one * 20 / CYCLES_PER_SECOND < 0.080, one)
-        self.assertAlmostEqual(one * 20, 116000, delta=200)
-        self.assertAlmostEqual(turns("--panel", "coin=3,coin=15"), 2 * one, delta=2)
+        self.assertTrue(0.050 < one / CYCLES_PER_SECOND < 0.080, one)
+        self.assertAlmostEqual(one, 116000, delta=40)
+        self.assertAlmostEqual(turns("--panel", "coin=3,coin=15"), 2 * one, delta=80)
         self.assertEqual(turns("--panel", "coin2=3"), 0)
         # A second coin right behind the first keeps the contact closed.
-        self.assertAlmostEqual(turns("--panel", "coin=3,coin=4") * 20, 116000 + CYCLES_PER_FRAME, delta=200)
+        self.assertAlmostEqual(turns("--panel", "coin=3,coin=4"), 116000 + CYCLES_PER_FRAME, delta=40)
 
     def test_movie_drops_a_coin(self):
         """https://fceux.com/web/FM2.html calls bit 4 of a frame's commands "VS Insert Coin"."""

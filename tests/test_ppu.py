@@ -168,7 +168,8 @@ class PpuTimingTests(unittest.TestCase):
         )
         self.assertIn("odd=1", out[0])
         self.assertIn("odd=0", out[1])
-        self.assertEqual(out[2], "0 0 2")
+        # The reset leaves the picture on dot 6 (https://www.nesdev.org/wiki/PPU_power_up_state).
+        self.assertEqual(out[2], "0 6 2")
 
     def test_vblank_and_nmi_exact_dots(self):
         to_vbl = 241 * 341
@@ -1556,8 +1557,8 @@ class PpuAccuracyTests(unittest.TestCase):
         self.assertIn("odd=1", out_front[1])
         self.assertIn("warm=0", out_front[1])
         self.assertEqual(out_front[2], "1")
-        # After the reset: beam at (0, 0), vbl and v preserved, regs/t/x/w/odd cleared, warm=1.
-        self.assertEqual(out_front[3], "0 0 1")
+        # After the reset: beam at (0, 6), vbl and v preserved, regs/t/x/w/odd cleared, warm=1.
+        self.assertEqual(out_front[3], "0 6 1")
         self.assertIn("v=2345", out_front[4])
         self.assertIn("t=0000", out_front[4])
         self.assertIn("x=0 w=0", out_front[4])

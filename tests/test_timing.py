@@ -339,11 +339,11 @@ class Timing(unittest.TestCase):
                     cycles = [int(s) for s in re.findall(
                         rb"^hash frame=\d+ cycles=(\d+)", r.stdout, re.M)]
                     self.assertEqual(len(cycles), 12)
-                    self.assertEqual(cycles[0], 27395)
+                    self.assertEqual(cycles[0], 27393)
                     lengths.update(b - a for a, b in zip(cycles, cycles[1:]))
                     for k, n in enumerate(cycles):
-                        self.assertLessEqual(82183 + 89341 * k, 3 * n)
-                        self.assertLessEqual(3 * n, 82186 + 89342 * k)
+                        self.assertLessEqual(82177 + 89341 * k, 3 * n)
+                        self.assertLessEqual(3 * n, 82180 + 89342 * k)
             self.assertEqual(lengths, {29780, 29781})
 
     def test_ntsc_vs_pal_frame_duration(self):

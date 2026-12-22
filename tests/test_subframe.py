@@ -198,7 +198,7 @@ class SubframePipeTests(unittest.TestCase):
         rom_path = self.rom(midframe_reset_rom(), "midreset.nes")
         s = self.open_pipe(rom_path, ("--reset-wiring", wiring))
 
-        self.assertEqual(s.cmd("ppu"), "ok ppu 0 0 0 0 0000")
+        self.assertEqual(s.cmd("ppu"), "ok ppu 0 6 0 0 0000")
 
         # Run 5000 CPU cycles into frame 0 (well before first VBlank at ~27,384 cycles).
         r1 = s.cmd("step_cycles 5000 00 00").split(" ")

@@ -32,7 +32,7 @@ START = 0x08
 # APU's GET/PUT phase starts at PUT, so even cycles are PUT and odd ones GET.
 # With rendering off, the third NTSC vertical blank starts on this cycle
 # (test_schedule checks it on the emulator).
-VBLANK3_CYCLE = 86955
+VBLANK3_CYCLE = 86953
 # The program writes 0 to $4016 on the PUT cycle just before it, so OUT0
 # falls on the GET cycle that starts the third vertical blank.
 STROBE_LOW_CYCLE = VBLANK3_CYCLE - 1
@@ -60,9 +60,9 @@ def collision_program():
     code.extend((0xCA,))                         # DEX
     code.extend((0xD0, (outer - (0x8000 + len(code) + 2)) & 0xFF))  # BNE outer
     code.extend((0x24, 0x00))                    # BIT $00: 3 cycles, to 86173
-    code.extend((0xEA,) * 385)                   # NOP x385: to 86943
-    code.extend((0xA9, 0x01, 0x8D, 0x16, 0x40))  # $4016 = 1 on cycle 86948
-    code.extend((0xA9, 0x00, 0x8D, 0x16, 0x40))  # $4016 = 0 on cycle 86954
+    code.extend((0xEA,) * 384)                   # NOP x384: to 86941
+    code.extend((0xA9, 0x01, 0x8D, 0x16, 0x40))  # $4016 = 1 on cycle 86946
+    code.extend((0xA9, 0x00, 0x8D, 0x16, 0x40))  # $4016 = 0 on cycle 86952
     code.extend((0xA9, 0x01, 0x8D, 0x16, 0x40))  # $4016 = 1: OUT0 stays high
     code.extend((0xAD, 0x17, 0x40))              # LDA $4017
     code.extend((0x29, 0x01))                    # AND #$01
@@ -77,7 +77,7 @@ def schedule():
     counts of the instructions above (6502 timing, no page crossings)."""
     reset = 7
     loop = 2 + 67 * (2 + 255 * (2 + 3) + (2 + 2) + 2) + 66 * 3 + 2
-    before_low = reset + loop + 3 + 385 * 2 + (2 + 4) + 2
+    before_low = reset + loop + 3 + 384 * 2 + (2 + 4) + 2
     return before_low + 3  # STA abs writes on its fourth cycle
 
 

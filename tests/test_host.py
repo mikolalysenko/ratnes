@@ -956,7 +956,7 @@ class HostTests(unittest.TestCase):
     def test_events_after_last_frame_not_reached_unless_extended(self):
         rom_bytes = controller_log_rom()
         rom_path = self.write("after.nes", rom_bytes)
-        # Frames 0..2 end at cycle ~86956; event at 90000 is inside frame 3.
+        # Frames 0..2 end at cycle ~86954; event at 90000 is inside frame 3.
         mov = self.write(
             "after.rnm",
             make_rnm(
@@ -1117,15 +1117,15 @@ class HostTests(unittest.TestCase):
         lines = done.stdout.decode().splitlines()
         self.assertEqual(
             lines[0],
-            "hash frame=5 cycles=146517 sha256=6d7bd1fa33ee71b2d2c4fc8062f6c4b09804b84449ff73a687fe7cfd568d0625",
+            "hash frame=5 cycles=146515 sha256=6d7bd1fa33ee71b2d2c4fc8062f6c4b09804b84449ff73a687fe7cfd568d0625",
         )
         kv = parse_kv("\n".join(lines[1:]).encode())
         self.assertEqual(kv["frames"], "5")
         self.assertEqual(kv["lag"], "2")
-        self.assertEqual(kv["cycles"], "146517")
-        self.assertEqual(kv["master"], "1758204")
+        self.assertEqual(kv["cycles"], "146515")
+        self.assertEqual(kv["master"], "1758180")
         self.assertEqual(kv["time"], "0:00:00.081")
-        self.assertEqual(kv["exact"], "0 + 76747/937500 s")
+        self.assertEqual(kv["exact"], "0 + 322333/3937500 s")
 
     def _run_region_count(self, rom_path, *extra):
         done = ratnes("run", rom_path, "--frames", 3, "--peek", "0000,0001", *extra)

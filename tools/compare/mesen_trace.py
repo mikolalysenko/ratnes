@@ -37,16 +37,18 @@ REGION_MAP = {
 # count) and optionally (DMC bits left, DMC timer), written into Mesen with
 # emu.setState once, as the first instruction at the reset vector executes.
 # Mesen 2.1.1's own start there is dot 25 of scanline 0 with cycle count 7, 8 bits
-# and timer 419. Dot 19 with count 8 reproduced ratnes's default power-on
-# (alignment 0) instruction for instruction over Super Mario Bros.'s first six
-# frames and its World 3-1 frames (docs/compare-leads.md, "Controls and
-# reproducibility"). The DMC timer is ratnes's power-on value (1023,
+# and timer 419. Dot 25 with count 8 is ratnes's default power-on (alignment 0):
+# dot 19 was while ratnes started its picture six dots too early
+# (`nes::clock::RELEASE_LEAD`), and reproduced it instruction for instruction over
+# Super Mario Bros.'s first six frames and its World 3-1 frames
+# (docs/compare-leads.md, "Controls and reproducibility"). Mesen's own start is
+# ratnes with `power-on.get-first 1`. The DMC timer is ratnes's power-on value (1023,
 # crates/apu/src/dmc.rt) less the seven cycles of the reset sequence. It is a
 # measured correspondence between two emulators' numbering, not a hardware
 # state: another emulator is not hardware. A reset inside a movie still gives
 # each emulator its own DMC phase.
 MESEN_START_PRESETS = {
-    "ratnes": (19, 8, 8, 1016),
+    "ratnes": (25, 8, 8, 1016),
 }
 
 
