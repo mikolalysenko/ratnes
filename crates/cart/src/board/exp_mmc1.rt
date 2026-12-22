@@ -1,0 +1,417 @@
+//! EXPERIMENTAL boards around an MMC1: nobody has described them, and what they do here is what
+//! another emulator does (`exp.rt`). UNPINNED, all of it.
+//!
+//! The MMC1 itself is `mmc1.rt`. 613 has an MMC3 as well, `mmc3.rt`, and a reset goes from one to the other.
+#![dialect(Rust)]
+
+use super::exp_mmc3::{among, same, wide};
+use super::mmc1::Mmc1;
+use super::mmc3::{Mmc3, Mmc3Revision};
+use super::mmc3multi::own_page;
+use super::{Arrangement, bank_offset, read_chr, read_prg_ram, write_chr, write_prg_ram};
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+
+/// The board, by its mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpMmc1Kind {
+    /// 3927: resets go through three games with an MMC1, three of CNROM and one without PRG banks.
+    M483,
+    /// K-3011.
+    M498,
+    /// FC-41.
+    M499,
+    /// 03-101.
+    M546,
+    /// S5668 3366: resets go from an MMC1 to an MMC3 and back.
+    M613,
+    /// A bootleg whose registers take five bits at once.
+    M621,
+    /// KL003.
+    M637,
+    /// ET-4337.
+    M638,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpMmc1 {
+    pub kind: ExpMmc1Kind,
+    pub mmc1: Mmc1,
+    /// 613's other chip.
+    pub mmc3: Mmc3,
+    /// The register beside the MMC1, or how many resets there were.
+    pub outer: u8,
+    /// 483: the byte last written to the ROM in a game of CNROM.
+    pub latch: u8,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn exp_mmc1_kind(mapper: u16) -> Option<ExpMmc1Kind>
+    ensures sem { result ≡ specs.exp_mmc1_kind mapper }
+{
+    match mapper {
+        483 => Some(ExpMmc1Kind::M483),
+        498 => Some(ExpMmc1Kind::M498),
+        499 => Some(ExpMmc1Kind::M499),
+        546 => Some(ExpMmc1Kind::M546),
+        613 => Some(ExpMmc1Kind::M613),
+        621 => Some(ExpMmc1Kind::M621),
+        637 => Some(ExpMmc1Kind::M637),
+        638 => Some(ExpMmc1Kind::M638),
+        _ => None,
+    }
+}
+
+impl ExpMmc1 {
+    pub fn new(kind: ExpMmc1Kind) -> ExpMmc1
+        ensures sem { result ≡ specs.exp_mmc1_new kind }
+    {
+        ExpMmc1 { kind, mmc1: Mmc1::new(), mmc3: Mmc3::with_revision(Mmc3Revision::SharpB), outer: 0, latch: 0 }
+    }
+
+    fn reg(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ self.now.outer }
+    {
+        self.outer as usize
+    }
+
+    /// 483 and 613 go on to the next game, and 621 has nothing that notices. The chips themselves keep what
+    /// they have.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.exp_mmc1_reset self.old }
+    {
+        match self.kind {
+            ExpMmc1Kind::M483 => self.outer = if self.outer >= 6 { 0 } else { self.outer + 1 },
+            ExpMmc1Kind::M613 => self.outer = self.outer.wrapping_add(1),
+            _ => self.outer = 0,
+        }
+        self.latch = 0;
+    }
+
+    /// Whether a game of CNROM is on.
+    fn on_cnrom(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc1_on_cnrom self.now }
+    {
+        match self.kind {
+            ExpMmc1Kind::M483 => self.outer >= 3 && self.outer < 6,
+            _ => false,
+        }
+    }
+
+    /// Whether the MMC3 is on.
+    fn on_mmc3(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc1_on_mmc3 self.now }
+    {
+        match self.kind {
+            ExpMmc1Kind::M613 => (self.outer & 0x01) != 0,
+            _ => false,
+        }
+    }
+
+    // ---- PRG ----
+
+    /// The 16 KiB bank that the MMC1 asks for in the lower or the upper half of $8000-$FFFF. 621's is an
+    /// MMC1A, where bit 4 has bit 3 pick the 128 KiB of both.
+    /// https://www.nesdev.org/wiki/MMC1#PRG_bank_(internal,_$E000-$FFFF)
+    fn asks_prg(&self, half: usize) -> usize
+        requires inside { half < 2 }
+        ensures small { result < 16 }
+        ensures sem { result ≡ specs.exp_mmc1_asks_prg self.now half }
+    {
+        let bank = (self.mmc1.prg_bank as usize) & 0x0F;
+        let asked = match (self.mmc1.control >> 2) & 0x03 {
+            2 => if half == 0 { 0 } else { bank },
+            3 => if half == 0 { bank } else { 15 },
+            _ => (bank & 0x0E) + half,
+        };
+        let direct = match self.kind {
+            ExpMmc1Kind::M621 => (self.mmc1.prg_bank & 0x10) != 0,
+            _ => false,
+        };
+        if direct { (bank & 0x08) + (asked & 0x07) } else { asked }
+    }
+
+    /// 637: the bank for games that have no use for all of the MMC1.
+    fn asks_637(&self, half: usize) -> usize
+        requires inside { half < 2 }
+        ensures small { result < 16 }
+        ensures sem { result ≡ specs.exp_mmc1_asks_637 self.now half }
+    {
+        if (self.outer & 0x04) == 0 {
+            self.asks_prg(half)
+        } else if (self.outer & 0x02) != 0 {
+            self.asks_prg(0)
+        } else {
+            (self.asks_prg(0) & 0x0E) + half
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM in slot `s` of $8000-$FFFF.
+    fn page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_mmc1_page self.now s }
+    {
+        let r = self.reg();
+        let asked = self.asks_prg(s >> 1);
+        match self.kind {
+            ExpMmc1Kind::M483 => {
+                if r < 3 {
+                    same((r << 3) + (asked & 0x07), s)
+                } else if r < 6 {
+                    wide(r + 9, s)
+                } else {
+                    wide(15, s)
+                }
+            }
+            ExpMmc1Kind::M498 => {
+                if (r & 0x20) != 0 {
+                    same(((r >> 1) & 0x20) | (r & 0x18) | (asked & 0x07), s)
+                } else if (r & 0x05) != 0 {
+                    wide(r >> 1, s)
+                } else {
+                    same(r, s)
+                }
+            }
+            ExpMmc1Kind::M499 => same((r << 3) + (asked & 0x07), s),
+            ExpMmc1Kind::M546 => {
+                if (r & 0x10) != 0 {
+                    same(16 + asked, s)
+                } else if (r & 0x20) != 0 {
+                    wide(r >> 1, s)
+                } else {
+                    same(r, s)
+                }
+            }
+            ExpMmc1Kind::M613 => {
+                if (r & 0x01) != 0 {
+                    among(own_page(&self.mmc3, s), 0x0F, r << 4)
+                } else {
+                    same((r << 3) + (asked & 0x07), s)
+                }
+            }
+            ExpMmc1Kind::M621 => same(asked, s),
+            ExpMmc1Kind::M637 => same((r << 3) + (self.asks_637(s >> 1) & 0x07), s),
+            ExpMmc1Kind::M638 => wide(r, s),
+        }
+    }
+
+    /// The address that the ROM sees. 637's pads, which are open, take the place of its two lowest lines.
+    fn rom_addr(&self, addr: u16) -> u16
+        ensures sem { result ≡ specs.exp_mmc1_rom_addr self.now addr }
+    {
+        match self.kind {
+            ExpMmc1Kind::M637 => if (self.outer & 0x08) != 0 { addr & 0xFFFC } else { addr },
+            _ => addr,
+        }
+    }
+
+    // ---- RAM ----
+
+    /// Whether RAM answers at $6000-$7FFF, in images that have some. 483's and 546's MMC1 can switch it
+    /// off. 613 has none.
+    fn ram_enabled(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc1_ram_enabled self.now }
+    {
+        match self.kind {
+            ExpMmc1Kind::M483 | ExpMmc1Kind::M546 => (self.mmc1.prg_bank & 0x10) == 0,
+            ExpMmc1Kind::M613 => false,
+            _ => true,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_mmc1_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.page(((addr as usize) >> 13) & 0x03);
+                Some(prg[bank_offset(prg.len(), PRG_8K, page, self.rom_addr(addr))])
+            }
+        } else if addr >= 0x6000 && self.ram_enabled() {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    // ---- Registers ----
+
+    /// The registers at $6000-$7FFF.
+    fn write_low(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_mmc1_write_low self.old addr «data» }
+    {
+        let lines = (addr & 0xFF) as u8;
+        match self.kind {
+            ExpMmc1Kind::M498 | ExpMmc1Kind::M637 | ExpMmc1Kind::M638 => self.outer = lines,
+            ExpMmc1Kind::M499 => if (self.outer & 0x08) == 0 { self.outer = lines; },
+            ExpMmc1Kind::M621 => self.write_621(addr, data),
+            _ => {}
+        }
+    }
+
+    /// 621: a write takes all five bits of a register, by A0 and A1. What the serial port had is lost.
+    fn write_621(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_mmc1_write_621 self.old addr «data» }
+    {
+        let bits = data & 0x1F;
+        self.mmc1.shift = 0;
+        self.mmc1.count = 0;
+        if (data & 0x80) != 0 {
+            self.mmc1.control |= 0x0C;
+        } else {
+            match addr & 0x03 {
+                0 => self.mmc1.control = bits,
+                1 => self.mmc1.chr_bank0 = bits,
+                2 => self.mmc1.chr_bank1 = bits,
+                _ => self.mmc1.prg_bank = bits,
+            }
+        }
+    }
+
+    /// The registers at $8000-$FFFF.
+    fn write_high(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires upper { 32768 ≤ addr }
+        ensures sem { self.new ≡ specs.exp_mmc1_write_high self.old addr «data» }
+        ensures ram { prg_ram.new ≡ prg_ram.old }
+    {
+        if self.on_cnrom() {
+            self.latch = data;
+        } else if self.on_mmc3() {
+            self.mmc3.cpu_write(prg_ram, addr, data);
+        } else {
+            self.mmc1.write_port(addr, data);
+            match self.kind {
+                // The MMC1 gets such a write too.
+                ExpMmc1Kind::M546 => if (addr & 0xEF00) == 0x8000 { self.outer = (addr & 0xFF) as u8; },
+                _ => {}
+            }
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.exp_mmc1_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.exp_mmc1_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.write_high(prg_ram, addr, data);
+        } else {
+            if addr >= 0x6000 && self.ram_enabled() {
+                write_prg_ram(prg_ram, addr, data);
+            }
+            self.mmc1.write_port(addr, data);
+            if addr >= 0x6000 {
+                self.write_low(addr, data);
+            }
+        }
+    }
+
+    // ---- CHR and nametables ----
+
+    /// The 4 KiB page that the MMC1 asks for in the lower or the upper pattern table.
+    fn asks_chr(&self, half: usize) -> usize
+        requires inside { half < 2 }
+        ensures small { result < 32 }
+        ensures sem { result ≡ specs.exp_mmc1_asks_chr self.now half }
+    {
+        let first = (self.mmc1.chr_bank0 as usize) & 0x1F;
+        if (self.mmc1.control & 0x10) == 0 {
+            (first & 0x1E) + half
+        } else if half == 0 {
+            first
+        } else {
+            (self.mmc1.chr_bank1 as usize) & 0x1F
+        }
+    }
+
+    /// The 1 KiB page of CHR in slot `k`, with `third` the page that the MMC3 asks for.
+    fn tile(&self, third: usize, k: usize) -> usize
+        requires inside { k < 8 }
+        ensures sem { result ≡ specs.exp_mmc1_tile self.now third k }
+    {
+        let r = self.reg();
+        let asked = self.asks_chr(k >> 2);
+        let low = k & 0x03;
+        match self.kind {
+            ExpMmc1Kind::M483 => {
+                if r < 3 {
+                    ((r << 5) + asked) * 4 + low
+                } else if r < 6 {
+                    (0x24 + (r << 2) + ((self.latch as usize) & 0x03)) * 8 + k
+                } else {
+                    (0x78 + (asked & 0x07)) * 4 + low
+                }
+            }
+            ExpMmc1Kind::M498 => (((r << 1) & 0x80) + ((r << 2) & 0x60) + asked) * 4 + low,
+            ExpMmc1Kind::M499 | ExpMmc1Kind::M637 => ((r << 5) + asked) * 4 + low,
+            ExpMmc1Kind::M546 => k,
+            ExpMmc1Kind::M613 => {
+                if (r & 0x01) != 0 { among(third, 0x7F, r << 7) } else { ((r << 5) + asked) * 4 + low }
+            }
+            ExpMmc1Kind::M621 => asked * 4 + low,
+            ExpMmc1Kind::M638 => ((r << 3) + (asked & 0x07)) * 4 + low,
+        }
+    }
+
+    /// 546 can protect its CHR RAM.
+    fn chr_protected(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc1_chr_protected self.now }
+    {
+        match self.kind {
+            ExpMmc1Kind::M546 => (self.outer & 0x80) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.exp_mmc1_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_1K, self.tile(self.mmc3.chr_bank(addr), ((addr as usize) >> 10) & 0x07), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.exp_mmc1_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if !self.chr_protected() {
+            let page = self.tile(self.mmc3.chr_bank(addr), ((addr as usize) >> 10) & 0x07);
+            write_chr(chr, chr_ram, CHR_1K, page, addr, data);
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.exp_mmc1_arrangement self.now }
+    {
+        if self.on_cnrom() {
+            Arrangement::Vertical
+        } else if self.on_mmc3() {
+            self.mmc3.arrangement()
+        } else {
+            self.mmc1.arrangement()
+        }
+    }
+
+    // ---- Clocks ----
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc1_irq self.now }
+    {
+        self.on_mmc3() && self.mmc3.irq()
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.exp_mmc1_cpu_clock self.old }
+    {
+        self.mmc1.cpu_clock();
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_mmc1_ppu_addr self.old addr }
+    {
+        self.mmc1.ppu_addr(addr);
+        self.mmc3.ppu_addr(addr);
+    }
+}

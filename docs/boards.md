@@ -1231,6 +1231,40 @@ page in slot `s`:
 - `tests/test_board_exp_regs.py` has a chain of writes for each, whose values come from a second reading of FCEUmm's source.
   FCEUmm's core, that reading and `ratnes` showed the same banks in 524 images of random writes.
 
+### An MMC1 with a register beside it (`exp_mmc1.rt`)
+
+`P` is the 16 KiB bank that the MMC1 has on its lines for a half of `$8000-$FFFF`, and `C` its 4 KiB page for a pattern table. `R` is
+the register beside it, or on 483 and 613 the number of resets; `A` and `D` are the address and the data of a write. `32K(b)` and
+`16K(b)` are a 32 KiB bank and a 16 KiB bank that is seen twice, both without the MMC1.
+
+| Mapper | Name | Register | PRG | CHR |
+|---|---|---|---|---|
+| 483 | 3927 | None: a reset goes to the next of seven games | 0 to 2: `R << 3 \| P & 7`; 3 to 5: `32K(9 + R)`; 6: `32K(15)` | 0 to 2: `R << 5 \| C`; 3 to 5: 8 KiB `$24 + R * 4 + (D & 3)`; 6: `$78 \| C & 7` |
+| 498 | K-3011 | `A` at `$6000-$7FFF` | `R & $20`: `(R >> 1) & $20 \| R & $18 \| P & 7`; else `R & 5`: `32K(R >> 1)`; else `16K(R)` | `(R << 1) & $80 \| (R << 2) & $60 \| C` |
+| 499 | FC-41 | The same, until bit 3 is set | `R << 3 \| P & 7` | `R << 5 \| C` |
+| 546 | 03-101 | `A` at `$8000-$80FF` and `$9000-$90FF` | `R & $10`: `$10 \| P`; else `R & $20`: `32K(R >> 1)`; else `16K(R)` | 8 KiB of RAM, protected by bit 7 |
+| 613 | S5668 3366 | None: resets are counted | Even: `R << 3 \| P & 7`; odd: an MMC3's, with `R << 4` above its lowest four lines | Even: `R << 5 \| C`; odd: the MMC3's, with `R << 7` above its lowest seven |
+| 621 | A bootleg | The MMC1's own | `P` | `C` |
+| 637 | KL003 | `A` at `$6000-$7FFF` | `R << 3 \| Q & 7` | `R << 5 \| C` |
+| 638 | ET-4337 | `A` at `$6000-$7FFF` | `32K(R)` | `R << 3 \| C & 7` |
+
+- 483's games 3 to 5 are CNROM's: `D` is the last write to `$8000-$FFFF`, the nametables have vertical mirroring, and the MMC1 hears
+  nothing. The MMC1 has the nametables in all others, but for 613's odd games, where the MMC3 has them, and the interrupts.
+- 546's MMC1 gets a write to its register too.
+- 621's registers take all five bits at once from a write to `$6000-$7FFF`: `A & 3` is the register, and `D7` does what it does on the
+  serial port, which still works. Such a write drops the bits that the port already had. FCEUmm puts the five bits through the port
+  instead, so that a load that was left half done runs into it: the one difference that the comparison found.
+- `Q` on 637 is `P`; or with bit 2 the lower half's `P` in both halves, whose lowest line is the half's if bit 1 is clear. Bit 3 puts
+  solder pads, open here, in the place of the ROM's A0 and A1.
+- 498, 499, 621, 637 and 638 have an MMC1A, whose RAM is always on. On 621 bit 4 of its PRG register has bit 3 pick the 128 KiB of
+  both halves, as [the MMC1's page](https://www.nesdev.org/wiki/MMC1) says; the others don't use that line. 483 and 546 have an
+  MMC1B, where the bit switches the RAM off. 613 has no RAM.
+- A reset clears 498's, 499's, 546's, 637's and 638's register. The MMC1 and the MMC3 have no pin for a reset and keep theirs; FCEUmm
+  clears them.
+- `tests/test_board_exp_mmc1.py` has a chain of writes for each, whose values come from a second reading of FCEUmm's source. FCEUmm's
+  core, that reading and `ratnes` showed the same banks in 360 images of random writes, but for 621's half-done loads, and in 16 of
+  483 and 613 that ran again after each of eight resets, once the chips' registers were written.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -1267,13 +1301,14 @@ These do, in `Cart::reset`:
 | 459 to 639, the [experimental](#experimental-boards-cratescartsrcboardexprt) latches | Any reset | As at power-on, but 462 keeps its latch, and 612 shows the next 128 KiB (`UNPINNED`) |
 | 475 to 631, the [experimental](#an-mmc3-with-a-register-beside-it-exp_mmc3rt) MMC3s | Any reset | The register beside it as at power-on, but 484 keeps its own, and 475 and 629 show their other half; the MMC3 stays, where FCEUmm clears it (`UNPINNED`) |
 | 181 to 640, the [experimental](#a-few-plain-registers-exp_regsrt) boards with plain registers | Any reset | The registers are 0 again, but 181, 486 and 557 keep theirs, and 640 its four bytes (`UNPINNED`) |
+| 483, 498, 499, 546, 613, 637, 638, the [experimental](#an-mmc1-with-a-register-beside-it-exp_mmc1rt) boards with an MMC1 | Any reset | 483 and 613 go to the next game, and the others' register is 0 again; the MMC1 and the MMC3 keep theirs (`UNPINNED`) |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
