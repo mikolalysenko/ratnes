@@ -183,8 +183,8 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
   100 ms); the bits other than DQ7 and DQ6 while it is; and whether a wrong write that could begin a
   command begins one.
 - Mapper 30 has bus conflicts without the battery bit or with submapper 2. Not modelled: its
-  submapper 4's LEDs and GTROM's; and that a read of GTROM's register latches the open bus, which waits
-  for [issue 36](https://github.com/mikolalysenko/ratnes/issues/36).
+  submapper 4's LEDs and GTROM's.
+- A read of GTROM's register latches what is on the open bus, as its page says.
 - The VRC's page says in one place that every write to the control register resets the prescaler and in
   another that a write with the enable bit set does. The second is implemented, `UNPINNED`.
 - Not modelled: the sound that these chips mix into the console's (VRC6 pulses and sawtooth, VRC7 FM,
@@ -271,14 +271,22 @@ lines of a write to `$8000-$FFFF` and ignore its data.
 | [41](https://www.nesdev.org/wiki/INES_Mapper_041), [46](https://www.nesdev.org/wiki/INES_Mapper_046) | An outer register at `$6000` and an inner one at `$8000` |
 | [57](https://www.nesdev.org/wiki/INES_Mapper_057), [221](https://www.nesdev.org/wiki/INES_Mapper_221), [226](https://www.nesdev.org/wiki/INES_Mapper_226) | Two registers at `$8000-$FFFF`; 221 takes both from the address lines |
 | [178](https://www.nesdev.org/wiki/INES_Mapper_178) | Four registers at `$4800-$4803` |
+| [234](https://www.nesdev.org/wiki/INES_Mapper_234) | Two registers at `$FF80-$FF9F` and `$FFE8-$FFF7`, which take the byte on the bus when the CPU reads there, or writes. Bits 5 to 0 of the first lock it until a reset |
+| [60](https://www.nesdev.org/wiki/INES_Mapper_060) | The reset button: each press shows the next of four games |
+| [230](https://www.nesdev.org/wiki/INES_Mapper_230) | The data, and the reset button: each press changes between the board's two chips |
 | [143](https://www.nesdev.org/wiki/INES_Mapper_143) | None: 32 KiB of PRG, 8 KiB of CHR and a protection read at `$4100-$5FFF` |
 
 - An iNES header cannot say which wiring a cartridge has, so a battery in the header picks the variant of
   15, 227 and 242 that never protects CHR RAM, and 242 with more than 512 KiB of PRG has a second chip.
 - `UNPINNED`: that every latch holds 0 at power-on; that 178 answers at exactly those four addresses; that
-  188's microphone reads low when nobody sings; that only 41 and 188 have bus conflicts; the solder pads
-  and switches, here all 0.
-- Not modelled: the speech chips of 177 and 178; the infrared sensor and the solder pads of 178.
+  188's microphone reads low when nobody sings; that only 41, 188 and 234 have bus conflicts; the solder
+  pads and switches, here all 0; that 230 starts with its 128 KiB chip, and that its bank goes back to 0
+  when the chip changes.
+- Images of 59 are also found numbered 60, whose own board has no register at all. The header cannot tell
+  them apart, so 60 is taken at its word.
+- Not modelled: the speech chips of 177 and 178; the infrared sensor and the solder pads of 178; the
+  lockout chip's register of 234; what the PPU reads when 234 selects CHR ROM that is not there (here the
+  banks repeat).
 - `tests/test_board_multi.py` checks the registers against the wiki; no test from hardware covers these
   boards.
 
@@ -291,7 +299,8 @@ These do, in `Cart::reset`:
 |---|---|---|
 | [37](https://www.nesdev.org/wiki/INES_Mapper_037), [105](https://www.nesdev.org/wiki/INES_Mapper_105) | The lockout chip, so only on a front loader (`--reset-wiring front-loader`) | Clears the outer bank; locks the first 32 KiB of PRG in again |
 | [45](https://www.nesdev.org/wiki/INES_Mapper_045), [52](https://www.nesdev.org/wiki/INES_Mapper_052) | Any reset | Clears the outer registers and the lock |
-| [15](https://www.nesdev.org/wiki/INES_Mapper_015), [41](https://www.nesdev.org/wiki/INES_Mapper_041), [59](https://www.nesdev.org/wiki/INES_Mapper_059), [226](https://www.nesdev.org/wiki/INES_Mapper_226), [227](https://www.nesdev.org/wiki/INES_Mapper_227), [228](https://www.nesdev.org/wiki/INES_Mapper_228), [242](https://www.nesdev.org/wiki/INES_Mapper_242) | Any reset | Clears every latch, and with it the lock of 59. For 228 the wiki says only that its games expect it |
+| [15](https://www.nesdev.org/wiki/INES_Mapper_015), [41](https://www.nesdev.org/wiki/INES_Mapper_041), [59](https://www.nesdev.org/wiki/INES_Mapper_059), [226](https://www.nesdev.org/wiki/INES_Mapper_226), [227](https://www.nesdev.org/wiki/INES_Mapper_227), [228](https://www.nesdev.org/wiki/INES_Mapper_228), [234](https://www.nesdev.org/wiki/INES_Mapper_234), [242](https://www.nesdev.org/wiki/INES_Mapper_242) | Any reset | Clears every latch, and with it the locks of 59 and 234. For 228 the wiki says only that its games expect it |
+| [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230) | Any reset | Shows the next game; changes to the other chip |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py` and `tests/test_reset.py` check them against the
 wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
