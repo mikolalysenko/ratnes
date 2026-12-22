@@ -1,0 +1,364 @@
+//! What the COOLGIRL chip does when M2 falls: it moves the counters of the mappers that count CPU cycles, and then
+//! takes over what the CPU has written. `coolgirl.rt` names the sources.
+//!
+//! All of it is of one moment, so that a counter still sees the registers as they were before the write, and a
+//! write to a counter wins over its step.
+//!
+//! `irqs`:
+//!
+//! | | |
+//! |---|---|
+//! | 0 to 5 | Mapper 18: counter (2), latch (2), control, interrupt |
+//! | 6 to 11 | Mapper 65: counter (2), latch (2), enabled, interrupt |
+//! | 12 to 17 | Mapper 69: counter (2), interrupt enabled, counter enabled, borrow, interrupt |
+//! | 18 to 23 | VRC4: counter, latch, control, prescaler, which of its three lengths is next, interrupt |
+//! | 24 to 29 | VRC3: counter (2), latch (2), control, interrupt |
+//! | 30 to 32 | Mapper 42: counter (2), enabled |
+//! | 33 to 37 | Mapper 83: counter (2), to be enabled, enabled, interrupt |
+//! | 38 to 42 | Mapper 67: counter (2), enabled, whether the low byte is next, interrupt |
+#![dialect(Rust)]
+
+use super::coolgirl::{AT_HIGH, AT_LOW, CoolGirl, DATA, SEEN, TWICE, WRITTEN};
+use super::coolgirl_line::{
+    A12, JY_DOWN, JY_LOADED, JY_ON, JY_OUT, JY_RELOAD, JY_SEEN, LOW_FOR, M3_COUNT, M3_LOADED, M3_ON, M3_OUT, M3_READY,
+    M3_RELOAD, M5_ACK, M5_OUT, PICTURE, QUIET,
+};
+
+pub const C18: usize = 0;
+pub const C18_LATCH: usize = 2;
+pub const C18_CONTROL: usize = 4;
+pub const C18_OUT: usize = 5;
+pub const C65: usize = 6;
+pub const C65_LATCH: usize = 8;
+pub const C65_ON: usize = 10;
+pub const C65_OUT: usize = 11;
+pub const C69: usize = 12;
+pub const C69_IRQ: usize = 14;
+pub const C69_ON: usize = 15;
+pub const C69_BORROW: usize = 16;
+pub const C69_OUT: usize = 17;
+pub const VRC4: usize = 18;
+pub const VRC4_LATCH: usize = 19;
+pub const VRC4_CONTROL: usize = 20;
+pub const VRC4_SCALE: usize = 21;
+pub const VRC4_PHASE: usize = 22;
+pub const VRC4_OUT: usize = 23;
+pub const VRC3: usize = 24;
+pub const VRC3_LATCH: usize = 26;
+pub const VRC3_CONTROL: usize = 28;
+pub const VRC3_OUT: usize = 29;
+pub const C42: usize = 30;
+pub const C42_ON: usize = 32;
+pub const C83: usize = 33;
+pub const C83_NEXT: usize = 35;
+pub const C83_ON: usize = 36;
+pub const C83_OUT: usize = 37;
+pub const C67: usize = 38;
+pub const C67_ON: usize = 40;
+pub const C67_LOW: usize = 41;
+pub const C67_OUT: usize = 42;
+
+impl CoolGirl {
+    pub fn irq_on(&self, index: usize) -> bool
+        requires inside { index < 64 }
+        ensures sem { result ≡ specs.cool_irq_on self.now index }
+    {
+        self.irq_byte(index) != 0
+    }
+
+    /// Two bytes of `irqs`, the lower first.
+    pub fn word(&self, index: usize) -> u16
+        requires inside { index < 63 }
+        ensures sem { result ≡ specs.cool_word self.now index }
+    {
+        self.irq_byte(index) as u16 + self.irq_byte(index + 1) as u16 * 256
+    }
+
+    pub fn set_word(&mut self, index: usize, value: u16)
+        requires inside { index < 63 }
+        ensures sem { self.new ≡ specs.cool_set_word self.old index value }
+    {
+        self.set_irq(index, (value & 0x00FF) as u8);
+        self.set_irq(index + 1, (value >> 8) as u8);
+    }
+
+    // ---- The counters ----
+
+    /// Mapper 18's has 4, 8, 12 or 16 bits, and the others stay.
+    fn width_18(&self) -> u16
+        ensures sem { result ≡ specs.cool_width_18 self.now }
+    {
+        let control = self.irq_byte(C18_CONTROL);
+        if (control & 8) != 0 {
+            0x000F
+        } else if (control & 4) != 0 {
+            0x00FF
+        } else if (control & 2) != 0 {
+            0x0FFF
+        } else {
+            0xFFFF
+        }
+    }
+
+    fn count_18(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_18 self.old }
+    {
+        if (self.irq_byte(C18_CONTROL) & 1) != 0 {
+            let width = self.width_18();
+            let count = self.word(C18);
+            self.set_word(C18, (count & !width) | (count.wrapping_sub(1) & width));
+            if (count & width) == 0 {
+                self.set_irq(C18_OUT, 1);
+            }
+        }
+    }
+
+    /// Mapper 65's stops at 0.
+    fn count_65(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_65 self.old }
+    {
+        let count = self.word(C65);
+        if self.irq_on(C65_ON) && count != 0 {
+            self.set_word(C65, count.wrapping_sub(1));
+            if count == 1 {
+                self.set_irq(C65_OUT, 1);
+            }
+        }
+    }
+
+    /// Mapper 69's interrupt is a cycle behind the borrow.
+    fn count_69(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_69 self.old }
+    {
+        if self.irq_on(C69_ON) {
+            let count = self.word(C69);
+            if self.irq_on(C69_IRQ) && self.irq_on(C69_BORROW) {
+                self.set_irq(C69_OUT, 1);
+            }
+            self.set_word(C69, count.wrapping_sub(1));
+            self.set_irq(C69_BORROW, if count == 0 { 1 } else { 0 });
+        }
+    }
+
+    /// The VRC4's prescaler counts 114, 114 and 113 cycles. Its cycle mode isn't there: the bit does nothing.
+    fn step_vrc4(&mut self)
+        ensures sem { self.new ≡ specs.cool_step_vrc4 self.old }
+    {
+        let count = self.irq_byte(VRC4);
+        if count == 255 {
+            self.set_irq(VRC4_OUT, 1);
+            self.set_irq(VRC4, self.irq_byte(VRC4_LATCH));
+        } else {
+            self.set_irq(VRC4, count.wrapping_add(1));
+        }
+    }
+
+    fn count_vrc4(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_vrc4 self.old }
+    {
+        if (self.irq_byte(VRC4_CONTROL) & 2) != 0 {
+            let scale = self.irq_byte(VRC4_SCALE).wrapping_add(1) & 0x7F;
+            let phase = self.irq_byte(VRC4_PHASE);
+            if scale == (if phase >= 2 { 113 } else { 114 }) {
+                self.set_irq(VRC4_SCALE, 0);
+                self.set_irq(VRC4_PHASE, if phase >= 2 { 0 } else { phase + 1 });
+                self.step_vrc4();
+            } else {
+                self.set_irq(VRC4_SCALE, scale);
+            }
+        }
+    }
+
+    /// The VRC3's lower half alone, and all of it.
+    fn count_vrc3_low(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_vrc3_low self.old }
+    {
+        let count = self.irq_byte(VRC3);
+        if count == 255 {
+            self.set_irq(VRC3_OUT, 1);
+            self.set_irq(VRC3, self.irq_byte(VRC3_LATCH));
+        } else {
+            self.set_irq(VRC3, count.wrapping_add(1));
+        }
+    }
+
+    fn count_vrc3_all(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_vrc3_all self.old }
+    {
+        let count = self.word(VRC3);
+        if count == 0xFFFF {
+            self.set_irq(VRC3_OUT, 1);
+            self.set_word(VRC3, self.word(VRC3_LATCH));
+        } else {
+            self.set_word(VRC3, count.wrapping_add(1));
+        }
+    }
+
+    fn count_vrc3(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_vrc3 self.old }
+    {
+        let control = self.irq_byte(VRC3_CONTROL);
+        if (control & 2) != 0 {
+            if (control & 4) != 0 {
+                self.count_vrc3_low();
+            } else {
+                self.count_vrc3_all();
+            }
+        }
+    }
+
+    fn count_42(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_42 self.old }
+    {
+        if self.irq_on(C42_ON) {
+            self.set_word(C42, self.word(C42).wrapping_add(1) & 0x7FFF);
+        }
+    }
+
+    fn count_83(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_83 self.old }
+    {
+        if self.irq_on(C83_ON) {
+            let count = self.word(C83);
+            if count == 0 {
+                self.set_irq(C83_OUT, 1);
+            }
+            self.set_word(C83, count.wrapping_sub(1));
+        }
+    }
+
+    fn count_67(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_67 self.old }
+    {
+        if self.irq_on(C67_ON) {
+            let count = self.word(C67);
+            self.set_word(C67, count.wrapping_sub(1));
+            if count == 0 {
+                self.set_irq(C67_OUT, 1);
+                self.set_irq(C67_ON, 0);
+            }
+        }
+    }
+
+    fn count(&mut self)
+        ensures sem { self.new ≡ specs.cool_count self.old }
+    {
+        self.count_vrc4();
+        self.count_vrc3();
+        self.count_69();
+        self.count_18();
+        self.count_65();
+        self.count_42();
+        self.count_83();
+        self.count_67();
+    }
+
+    // ---- What the PPU's side asked for ----
+
+    fn settle_jy(&mut self)
+        ensures sem { self.new ≡ specs.cool_settle_jy self.old }
+    {
+        if !self.line_on(JY_DOWN) {
+            self.set_line(JY_SEEN, 0);
+        } else if !self.line_on(JY_SEEN) {
+            self.set_line(JY_OUT, 1);
+            self.set_line(JY_SEEN, 1);
+        }
+        if self.line_on(JY_LOADED) {
+            self.set_line(JY_RELOAD, 0);
+        }
+        if !self.line_on(JY_ON) {
+            self.set_line(JY_OUT, 0);
+        }
+    }
+
+    /// The MMC3's interrupt comes when the counter gets to 0, and not if it was 0 when it was enabled.
+    fn settle_mmc3(&mut self)
+        ensures sem { self.new ≡ specs.cool_settle_mmc3 self.old }
+    {
+        if self.line_on(M3_LOADED) {
+            self.set_line(M3_RELOAD, 0);
+        }
+        if !self.line_on(M3_ON) {
+            self.set_line(M3_READY, 0);
+            self.set_line(M3_OUT, 0);
+        } else if self.line_on(M3_COUNT) {
+            self.set_line(M3_READY, 1);
+        } else if self.line_on(M3_READY) {
+            self.set_line(M3_OUT, 1);
+        }
+    }
+
+    /// Any access to $5204 acknowledges the MMC5's interrupt, whichever mapper the chip does as. That lasts until
+    /// the interrupt is over: `settled` is whether it was before this cycle.
+    fn settle_mmc5(&mut self, settled: bool, access: bool)
+        ensures sem { self.new ≡ specs.cool_settle_mmc5 self.old settled access }
+    {
+        if settled {
+            self.set_line(M5_ACK, 0);
+        } else if access {
+            self.set_line(M5_ACK, 1);
+        }
+    }
+
+    /// How long the PPU hasn't read, and how long A12 has been low.
+    fn wait(&mut self)
+        ensures sem { self.new ≡ specs.cool_wait self.old }
+    {
+        let quiet = self.line_byte(QUIET);
+        if quiet < 15 {
+            self.set_line(QUIET, quiet + 1);
+        } else {
+            self.set_line(PICTURE, 1);
+        }
+        let low = self.line_byte(LOW_FOR);
+        if !self.line_on(A12) && low < 3 {
+            self.set_line(LOW_FOR, low + 1);
+        }
+    }
+
+    // ---- The cycle ----
+
+    fn written_at(&self) -> u16
+        ensures sem { result ≡ specs.cool_written_at self.now }
+    {
+        self.byte(AT_LOW) as u16 + self.byte(AT_HIGH) as u16 * 256
+    }
+
+    /// The chip takes only the first of two writes in a row, for the second is of an instruction that writes back
+    /// what it has read and then the result.
+    fn take_write(&mut self)
+        ensures sem { self.new ≡ specs.cool_take_write self.old }
+    {
+        if !self.on(WRITTEN) {
+            self.set(TWICE, 0);
+        } else if !self.on(TWICE) {
+            self.set(TWICE, 1);
+            self.write(self.written_at(), self.byte(DATA));
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.cool_cpu_clock self.old }
+    {
+        let settled = self.line_on(M5_ACK) && !self.line_on(M5_OUT);
+        let access = self.on(SEEN) || (self.on(WRITTEN) && self.written_at() == 0x5204);
+        self.count();
+        self.settle_jy();
+        self.settle_mmc3();
+        self.take_write();
+        self.settle_mmc5(settled, access);
+        self.set(WRITTEN, 0);
+        self.set(SEEN, 0);
+        self.wait();
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.cool_irq self.now }
+    {
+        let lines = self.line_on(M3_OUT) || self.line_on(M5_OUT) || self.line_on(JY_OUT);
+        let first = self.irq_on(C18_OUT) || self.irq_on(C65_OUT) || self.irq_on(C69_OUT) || self.irq_on(VRC4_OUT);
+        let second = self.irq_on(VRC3_OUT) || self.irq_on(C83_OUT) || self.irq_on(C67_OUT);
+        lines || first || second || (self.word(C42) & 0x6000) == 0x6000
+    }
+}
