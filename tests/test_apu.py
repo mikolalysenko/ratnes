@@ -63,6 +63,10 @@ def lfsr_step(shift, mode):
     return (shift >> 1) | (feedback << 14)
 
 
+# The noise's first shift comes with this cycle, 2,048 APU cycles after power-on or a reset.
+FIRST_NOISE_SHIFT = 4096
+
+
 def trigger_half_frame(cmds):
     """A quarter and half frame clock by $4017 = $80, on the second cycle after it at even parity;
     the counter's reset is on the third."""
@@ -128,45 +132,14 @@ class ApuPowerAndStatusTests(unittest.TestCase):
         self.assertEqual(status_after, "00")
         self.assertEqual(after_reset, (0, 0, 15, 0, 1))
 
-        # Verify noise LFSR was not reset back to 1.
-        seq_no_reset = []
-        shift = 1
-        for _ in range(10):
-            seq_no_reset.append(0 if (shift & 1) else 15)
-            shift = lfsr_step(shift, mode=False)
-
-        # After reset, re-enable noise with constant volume 15 and check its
-        # output continues from shifted state rather than restarting at step 0.
-        out_cont = run_apu([
-            "w 4015 08",
-            "w 400C 3F",
-            "w 400E 00",
-            "w 400F 18",
-            "c 40",  # advance noise LFSR 10 steps
-            "reset",
-            "w 4015 08",
-            "w 400C 3F",
-            "w 400E 00",
-            "w 400F 18",
-            "c 1",
-            "lv",
-            "c 4",
-            "lv",
-            "c 4",
-            "lv",
-        ])
-        out_fresh = run_apu([
-            "w 4015 08",
-            "w 400C 3F",
-            "w 400E 00",
-            "w 400F 18",
-            "c 41",
-            "lv",
-            "c 4",
-            "lv",
-            "c 4",
-            "lv",
-        ])
+        # The noise's shift register is not reset, but its timer is: the next shift
+        # comes a whole timer run after the reset, and goes on from the state before.
+        on = ["w 4015 08", "w 400C 3F", "w 400E 00", "w 400F 18"]
+        read = ["lv", "c 4"] * 40
+        out_cont = run_apu(on + [f"c {FIRST_NOISE_SHIFT + 4 * 59}", "reset"] + on
+                           + [f"c {FIRST_NOISE_SHIFT}"] + read)
+        out_fresh = run_apu(on + [f"c {FIRST_NOISE_SHIFT + 4 * 60}"] + read)
+        self.assertEqual(len(set(out_fresh)), 2)
         self.assertEqual(out_cont, out_fresh)
 
 
@@ -552,14 +525,14 @@ class NoiseTests(unittest.TestCase):
             "w 400C 3F",  # halt=1, const=1, vol=15
             f"w 400E {mode_byte:02X}",
             "w 400F 08",
-            "c 1",        # flush length; also shifts LFSR once since timer starts at 0
+            f"c {FIRST_NOISE_SHIFT}",
         ]
         for _ in range(40):
             cmds.extend(["lv", f"c {period}"])
         out = run_apu(cmds, pal=pal)
         got = [parse_levels(line)[3] for line in out]
 
-        shift = lfsr_step(1, mode)  # initial clock on c 1
+        shift = 0x4000  # the first clock shifts a 1 into the zeros of power-on
         expected = []
         for _ in range(40):
             expected.append(0 if (shift & 1) else 15)

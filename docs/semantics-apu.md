@@ -91,10 +91,15 @@ records the PAL and Dendy clone additions (`region2`, issue #28).
     AccuracyCoin `Explicit DMA Abort` (`fail 2`), `Implicit DMA Abort` (`fail 2`), and `DMC Reload
     Timing` (`fail 1`). Also checked in
     `tests/test_apu22.py::test_dmc_timer_reloads_on_get_cycles_matching_pulse`.
-  - **Noise (`UNPINNED`, currently PUT):** `noise_power_on` stays at `timer_counter = 0`
-    (reloading on PUT cycles, opposite parity from pulse and DMC) because noise state is
-    unobservable through the CPU interface and `tests/test_pin_apu.py` (outside this lane's
-    files) assumes the first shift at cycle 0.
+  - **Noise (GET, from the netlist):** until 2026-12-22 `noise_power_on` had `timer_counter = 0`, which
+    reloads on PUT cycles, as a guess. In a switch-level simulation of the 2A03 the noise's shift register moves in
+    the same half of the APU cycle as the pulses' sequencers, and reset empties the timer's 11-bit LFSR, which then
+    takes 2,048 APU cycles to its reload. So `noise_power_on` and `noise_reset` set `noise_reset_timer = 4095`, the
+    counterpart of `dmc_reset_timer`. No CPU access can see any of this (`Observability.antt`), only the sound output.
+  - **Noise shift register at power-on:** all zeros, from which the first clock shifts in a 1
+    ([CPU power up state](https://www.nesdev.org/wiki/CPU_power_up_state), from a
+    [recording of a console](https://forums.nesdev.org/viewtopic.php?p=172797#p172797)). The noise page's 1 gives
+    the same bits from the first clock on, but would keep the channel silent before it.
 - **Cosmetic doc anchors:** Updated broken/redirected NESdev URLs in `crates/apu/` comments:
   `APU#Power-up_state` and `APU#After_reset` → `CPU_power_up_state`, `APU#Status_($4015)` →
   `APU#Status`, `APU_Sweep` → `APU_Pulse#Sweep_unit`, and `APU_registers` → `APU#Registers`.

@@ -137,6 +137,10 @@ hardware behaviour; they are listed separately below each hardware result.
     ([Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03)) at both parities. In the same run its own steps start 7,457, 14,913,
     22,371, 29,829 and 37,281 cycles after a reset, as in ratnes. Synthetic: `test_4017_clock_that_meets_a_step_counts_once`.
     UNPINNED for the 2A07.
+- **The noise's first shift, `NOISE_RESET_TIMER` `4095`** (`crates/apu/src/noise.rt`):
+  - No test ROM can see it. In the same simulation the noise's shift register first moves with the 4,096th cycle after
+    `/RST` rises, and always in the half of the APU cycle in which the pulses' sequencers move. Synthetic:
+    `test_apu22.py::test_noise_first_shift_and_its_parity`.
 - **`DMC_RATE_PAL[15]` `50`** (`crates/apu/src/dmc.rt`):
   - At `49` and `51`: hardware tests all pass (including `pal_apu_tests`); synthetic: `test_apu.py::test_short_sample_playback_and_rate_tables`
 - **PAL 5-step half-frame `41565`** (`crates/apu/src/frame.rt`):
