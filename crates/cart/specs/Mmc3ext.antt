@@ -1,0 +1,395 @@
+-- Register semantics of the two chips that are an MMC3 and more, the 8025 and the AA6023.
+-- Sources: https://www.nesdev.org/wiki/MMC3, https://www.nesdev.org/wiki/INES_Mapper_176,
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_523 and https://www.nesdev.org/wiki/NES_2.0_Mapper_268,
+-- with the data sheets of the AA6023A and the AA6023B that the last one links to.
+--
+-- The interrupt, the bank select and the mirroring are `mmc3_*` of `Boards.antt`. `regs` holds the
+-- outer registers (`src/board/mmc3ext_write.rt` has the table; 14 is whether the header of 523 has
+-- horizontal mirroring, 15 the submapper), `banks` the bank registers with all their bits, and
+-- `place` which 1 KiB of $0000-$1FFF the PPU's address last lay in.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use bank_offset, read_chr, write_chr
+from Rattle.cart.specs.Boards use
+    mmc3_arrangement, mmc3_cpu_clock, mmc3_cpu_write_board, mmc3_irq, mmc3_ppu_addr,
+    mmc3_with_revision
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-mmc3-Mmc3Revision as Mmc3Revision,
+    board-mmc3ext-Mmc3Ext as Mmc3Ext,
+    board-mmc3ext-Mmc3ExtKind as Mmc3ExtKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length,
+    ltb, not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- Which board ----
+
+abbrev pub mmc3ext_kind : (mapper : ℕ) → Option Mmc3ExtKind
+mmc3ext_kind mapper =
+    cond (eqb mapper 176) (Some Mmc3ExtKind.M176)
+    (cond (eqb mapper 268) (Some Mmc3ExtKind.M268)
+    (cond (eqb mapper 523) (Some Mmc3ExtKind.M523)
+    None))
+
+abbrev pub mmc3ext_new : Mmc3ExtKind → (submapper : ℕ) → (horizontal : Bool) → Mmc3Ext
+mmc3ext_new kind submapper horizontal =
+    let revision : Mmc3Revision =
+        elim kind [ Mmc3ExtKind.M268 ↦ Mmc3Revision.Alt | _ ↦ Mmc3Revision.SharpB ] in
+    let board : ℕ = elim kind [ Mmc3ExtKind.M523 ↦ 2 | _ ↦ submapper ] in
+    record {
+        kind = kind;
+        mmc3 = mmc3_with_revision revision;
+        regs = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, cond horizontal 1 0, board ];
+        banks = [ 0, 2, 4, 5, 6, 7, 0, 1, 254, 255, 255, 255, 0, 0, 0, 0 ];
+        place = 0;
+    }
+
+abbrev pub mmc3ext_reg : Mmc3Ext → (index : ℕ) → ℕ
+mmc3ext_reg b index = get_or b.regs index 0
+
+abbrev pub mmc3ext_has : Mmc3Ext → (index mask : ℕ) → Bool
+mmc3ext_has b index mask = not (eqb (bit_and (mmc3ext_reg b index) mask) 0)
+
+abbrev pub mmc3ext_bank : Mmc3Ext → (index : ℕ) → ℕ
+mmc3ext_bank b index = get_or b.banks index 0
+
+abbrev pub mmc3ext_set : Mmc3Ext → (index value : ℕ) → Mmc3Ext
+mmc3ext_set b index value = record b { regs = set b.regs index value }
+
+abbrev pub mmc3ext_is_aa6023 : Mmc3Ext → Bool
+mmc3ext_is_aa6023 b = elim b.kind [ Mmc3ExtKind.M268 ↦ true | _ ↦ false ]
+
+abbrev pub mmc3ext_reset : Mmc3Ext → Mmc3Ext
+mmc3ext_reset b =
+    cond (mmc3ext_is_aa6023 b)
+        (record b { regs = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, mmc3ext_reg b 15 ] })
+        b
+
+abbrev pub mmc3ext_extended : Mmc3Ext → Bool
+mmc3ext_extended b =
+    let board = mmc3ext_reg b 15 in
+    not (mmc3ext_is_aa6023 b) && (eqb board 1 || eqb board 2) && mmc3ext_has b 3 2
+
+abbrev pub mmc3ext_small_game : Mmc3Ext → Bool
+mmc3ext_small_game b = mmc3ext_is_aa6023 b && mmc3ext_has b 3 16
+
+abbrev pub mmc3ext_weird : Mmc3Ext → Bool
+mmc3ext_weird b = mmc3ext_is_aa6023 b && mmc3ext_has b 3 64
+
+-- ---- The MMC3's own pages, all eight bits of them ----
+
+abbrev pub mmc3ext_prg_inner : Mmc3Ext → (slot : ℕ) → ℕ
+mmc3ext_prg_inner b slot =
+    let swapped = not (eqb (bit_and b.mmc3.bank_select 64) 0) in
+    let movable = cond swapped (eqb slot 2) (not (eqb slot 2)) in
+    cond (eqb slot 1) (mmc3ext_bank b 7)
+    (cond (mmc3ext_weird b && not swapped && leb 2 slot) 0
+    (cond (eqb slot 3) (cond (mmc3ext_extended b) (mmc3ext_bank b 9) 255)
+    (cond movable (mmc3ext_bank b 6)
+    (cond (mmc3ext_extended b) (mmc3ext_bank b 8) 254))))
+
+abbrev pub mmc3ext_chr_inner : Mmc3Ext → (low : ℕ) → ℕ
+mmc3ext_chr_inner b low =
+    let slot = cond (not (eqb (bit_and b.mmc3.bank_select 128) 0)) (bit_xor low 4) low in
+    let second = not (eqb (bit_and slot 1) 0) in
+    let pair = bit_and (slot / 2) 1 in
+    cond (not (eqb (bit_and slot 4) 0)) (mmc3ext_bank b (2 + bit_and slot 3))
+    (cond (mmc3ext_extended b)
+        (cond second (mmc3ext_bank b (10 + pair)) (mmc3ext_bank b pair))
+    (cond (mmc3ext_weird b)
+        (cond second 0 (mmc3ext_bank b pair))
+        (bit_and (mmc3ext_bank b pair) 254 + bit_and slot 1)))
+
+-- ---- The 8025: PRG in 8 KiB pages, CHR in 1 KiB pages ----
+
+abbrev pub mmc3ext_base_8025 : Mmc3Ext → ℕ
+mmc3ext_base_8025 b =
+    cond (eqb (mmc3ext_reg b 15) 5)
+        (bit_and (mmc3ext_reg b 1) 31 * 2 + bit_and (mmc3ext_reg b 4) 3 * 64)
+        (bit_and (mmc3ext_reg b 1) 127 * 2)
+
+abbrev pub mmc3ext_high_8025 : Mmc3Ext → ℕ
+mmc3ext_high_8025 b =
+    let board = mmc3ext_reg b 15 in
+    let mode = mmc3ext_reg b 0 in
+    let chr = mmc3ext_reg b 2 in
+    cond (eqb board 2)
+        (bit_and mode 8 * 32 + bit_and mode 128 * 4 + bit_and chr 192 * 16 + bit_and chr 32 * 128)
+    (cond (eqb board 3) (bit_and (mmc3ext_reg b 4) 15 * 256)
+    (cond (eqb board 4) (bit_and chr 128 * 2)
+    (cond (eqb board 5) (bit_and (mmc3ext_reg b 4) 60 * 64)
+    0)))
+
+abbrev pub mmc3ext_low_8025 : Mmc3Ext → (slot : ℕ) → ℕ
+mmc3ext_low_8025 b slot =
+    let own = mmc3ext_prg_inner b slot in
+    let base = mmc3ext_base_8025 b in
+    let board = mmc3ext_reg b 15 in
+    let mode = cond (mmc3ext_extended b) 0 (bit_and (mmc3ext_reg b 0) 7) in
+    let inner = cond (leb 2 slot) 14 (bit_and (mmc3ext_reg b 6) 7 * 2) in
+    cond (eqb mode 0 && (mmc3ext_extended b || eqb board 1 || eqb board 3)) own
+    (cond (eqb mode 0) (bit_and own 63 + bit_and base 192)
+    (cond (eqb mode 1) (bit_and own 31 + bit_and base 224)
+    (cond (eqb mode 2) (bit_and own 15 + bit_and base 240)
+    (cond (eqb mode 3) (bit_and slot 1 + bit_and base 254)
+    (cond (eqb mode 4) (bit_and slot 3 + bit_and base 252)
+    (bit_and slot 1 + inner + bit_and base 240))))))
+
+abbrev pub mmc3ext_chr_8025 : Mmc3Ext → (low : ℕ) → ℕ
+mmc3ext_chr_8025 b low =
+    let own = mmc3ext_chr_inner b low in
+    let base = mmc3ext_reg b 2 * 8 in
+    let high = cond (eqb (mmc3ext_reg b 15) 3) (bit_and (mmc3ext_reg b 5) 15 * 2048) 0 in
+    let half = mmc3ext_has b 0 16 in
+    let latch = mmc3ext_reg b 6 in
+    let mmc3 = cond half (bit_and own 127 + bit_and base 1920) (own + bit_and base 1792) in
+    let cnrom = cond half
+        (bit_and low 7 + bit_and latch 1 * 8 + bit_and base 2032)
+        (bit_and low 7 + bit_and latch 3 * 8 + bit_and base 2016) in
+    cond (not (mmc3ext_has b 0 64)) mmc3
+    (cond (eqb (mmc3ext_reg b 15) 1 && not (mmc3ext_has b 0 32)) cnrom
+    (bit_and low 7 + bit_and base 2040))
+    + high
+
+-- ---- The AA6023 ----
+
+abbrev pub mmc3ext_chr_aa6023 : Mmc3Ext → (low : ℕ) → ℕ
+mmc3ext_chr_aa6023 b low =
+    let own = mmc3ext_chr_inner b low in
+    let third = mmc3ext_reg b 2 in
+    let on = bit_and (bit_and third 15) (bit_xor 15 (bit_and (third / 8) 14)) in
+    cond (mmc3ext_small_game b) (bit_and low 7 + bit_and on 15 * 8) (bit_and own 127)
+    + cond (mmc3ext_has b 0 128) (bit_and (mmc3ext_reg b 0) 8 * 16) (bit_and own 128)
+
+abbrev pub mmc3ext_chr_high_aa6023 : Mmc3Ext → ℕ
+mmc3ext_chr_high_aa6023 b =
+    let board = mmc3ext_reg b 15 in
+    let first = mmc3ext_reg b 0 in
+    cond (leb board 3 || eqb board 6 || eqb board 7) (bit_and first 48 * 16)
+    (cond (eqb board 4 || eqb board 5) (bit_and first 48 * 16 + bit_and first 6 * 512)
+    0)
+
+abbrev pub mmc3ext_high_aa6023 : Mmc3Ext → ℕ
+mmc3ext_high_aa6023 b =
+    let board = mmc3ext_reg b 15 in
+    let first = mmc3ext_reg b 0 in
+    let second = mmc3ext_reg b 1 in
+    let top = bit_and first 48 * 64 in
+    let middle = bit_and second 16 * 8 + bit_and second 4 * 64 + bit_and second 8 * 64 in
+    cond (leb board 1 || eqb board 6 || eqb board 7) (middle + top)
+    (cond (eqb board 2 || eqb board 3)
+        (bit_and second 8 * 16 + bit_and second 4 * 64 + bit_and second 2 * 256 + top)
+    (cond (eqb board 4 || eqb board 5) (bit_and first 48 * 8)
+    (cond (eqb board 10 || eqb board 11) middle
+    0)))
+
+abbrev pub mmc3ext_wide_aa6023 : Mmc3Ext → Bool
+mmc3ext_wide_aa6023 b =
+    let board = mmc3ext_reg b 15 in
+    cond (eqb board 2 || eqb board 3) (not (mmc3ext_has b 1 16)) (mmc3ext_has b 1 2)
+
+abbrev pub mmc3ext_low_aa6023 : Mmc3Ext → (slot own : ℕ) → ℕ
+mmc3ext_low_aa6023 b slot own =
+    let fourth = mmc3ext_reg b 3 in
+    let a14 = cond (mmc3ext_wide_aa6023 b) (bit_and slot 2) (bit_and fourth 2) in
+    cond (mmc3ext_small_game b) (bit_and slot 1 + a14 + bit_and fourth 12) (bit_and own 15)
+    + cond (mmc3ext_has b 0 64) (bit_and (mmc3ext_reg b 0) 1 * 16) (bit_and own 16)
+
+abbrev pub mmc3ext_middle_aa6023 : Mmc3Ext → (slot own : ℕ) → ℕ
+mmc3ext_middle_aa6023 b slot own =
+    let first = mmc3ext_reg b 0 in
+    let lines = bit_and (mmc3ext_chr_aa6023 b (bit_and b.place 7)) 192 / 2 in
+    cond (mmc3ext_has b 5 16) (cond (leb 2 slot) 96 lines)
+        (cond (mmc3ext_has b 1 128) (bit_and first 2 * 16) (bit_and own 32)
+         + cond (mmc3ext_has b 1 64) (bit_and own 64) (bit_and first 4 * 16))
+
+abbrev pub mmc3ext_prg_aa6023 : Mmc3Ext → (slot : ℕ) → (odd : Bool) → ℕ
+mmc3ext_prg_aa6023 b slot odd =
+    let own = mmc3ext_prg_inner b slot in
+    let outer = mmc3ext_high_aa6023 b in
+    let second = not (mmc3ext_has b 1 1) && (mmc3ext_has b 3 1 || odd) in
+    mmc3ext_low_aa6023 b slot own + mmc3ext_middle_aa6023 b slot own
+    + cond (mmc3ext_has b 1 32) (bit_and own 128) (bit_and outer 128)
+    + bit_and outer 3840
+    + cond (ltb (mmc3ext_reg b 15) 2 && second) 4096 0
+
+abbrev pub mmc3ext_second_chip : Mmc3Ext → Bool
+mmc3ext_second_chip b =
+    not (eqb (bit_and (mmc3ext_chr_aa6023 b (bit_and b.place 7)) 128) 0)
+
+-- ---- What the CPU and the PPU see ----
+
+abbrev pub mmc3ext_prg_page : Mmc3Ext → (slot : ℕ) → (odd : Bool) → ℕ
+mmc3ext_prg_page b slot odd =
+    cond (mmc3ext_is_aa6023 b) (mmc3ext_prg_aa6023 b slot odd)
+        (mmc3ext_low_8025 b slot + mmc3ext_high_8025 b)
+
+abbrev pub mmc3ext_chr_page : Mmc3Ext → (addr : ℕ) → ℕ
+mmc3ext_chr_page b addr =
+    let low = bit_and (addr / 1024) 7 in
+    elim b.kind [
+        Mmc3ExtKind.M176 ↦ mmc3ext_chr_8025 b low
+        | Mmc3ExtKind.M268 ↦ mmc3ext_chr_aa6023 b low + mmc3ext_chr_high_aa6023 b
+        | Mmc3ExtKind.M523 ↦
+            bit_and (mmc3ext_chr_8025 b (bit_and low 6)) 65535 * 2 + bit_and low 1
+    ]
+
+abbrev pub mmc3ext_picks_ram : Mmc3Ext → (page : ℕ) → Bool
+mmc3ext_picks_ram b page =
+    let board = mmc3ext_reg b 15 in
+    cond (mmc3ext_is_aa6023 b)
+        (mmc3ext_has b 4 1 && eqb (bit_and page 254) (bit_and (mmc3ext_reg b 4) 254))
+    (cond (eqb board 0 || eqb board 1) (mmc3ext_has b 0 32)
+    (cond (eqb board 2) (eqb (bit_and (mmc3ext_reg b 8) 36) 36 && ltb page 8)
+    false))
+
+abbrev pub mmc3ext_ppu_read_chr : Mmc3Ext → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+mmc3ext_ppu_read_chr b chr chr_ram addr =
+    let page = mmc3ext_chr_page b addr in
+    cond (not (eqb (length chr_ram) 0) && mmc3ext_picks_ram b page)
+        (read_chr [] chr_ram 1024 page addr)
+        (read_chr chr chr_ram 1024 page addr)
+
+abbrev pub mmc3ext_ppu_write_chr : Mmc3Ext → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc3ext_ppu_write_chr b chr chr_ram addr byte =
+    let page = mmc3ext_chr_page b addr in
+    let board = mmc3ext_reg b 15 in
+    cond (mmc3ext_is_aa6023 b && (eqb board 8 || eqb board 9) && mmc3ext_has b 0 32) chr_ram
+    (cond (mmc3ext_picks_ram b page)
+        (write_chr [] chr_ram 1024 page addr byte)
+        (write_chr chr chr_ram 1024 page addr byte))
+
+abbrev pub mmc3ext_arrangement : Mmc3Ext → Arrangement
+mmc3ext_arrangement b =
+    let board = mmc3ext_reg b 15 in
+    elim b.kind [
+        Mmc3ExtKind.M176 ↦
+            cond (eqb board 2 && mmc3ext_has b 8 32 && mmc3ext_has b 7 2)
+                (cond (mmc3ext_has b 7 1) Arrangement.SingleUpper Arrangement.SingleLower)
+                (mmc3_arrangement b.mmc3)
+        | Mmc3ExtKind.M268 ↦
+            cond ((eqb board 10 || eqb board 11) && not (mmc3ext_has b 0 32))
+                (cond (mmc3ext_has b 0 16) Arrangement.SingleUpper Arrangement.SingleLower)
+                (mmc3_arrangement b.mmc3)
+        | Mmc3ExtKind.M523 ↦
+            cond (not (eqb (mmc3ext_reg b 14) 0)) Arrangement.Horizontal Arrangement.Vertical
+    ]
+
+-- ---- CPU reads ----
+
+abbrev pub mmc3ext_read_rom : Mmc3Ext → (prg : List ℕ) → (addr : ℕ) → Option ℕ
+mmc3ext_read_rom b prg addr =
+    let odd = not (eqb (bit_and addr 1) 0) in
+    let page = mmc3ext_prg_page b (bit_and (addr / 8192) 3) odd in
+    let board = mmc3ext_reg b 15 in
+    let half = length prg / 2 in
+    let at = bank_offset half 8192 page addr in
+    cond (eqb (length prg) 0) None
+    (cond (mmc3ext_is_aa6023 b && (eqb board 6 || eqb board 7) && ltb 0 half)
+        (cond (mmc3ext_second_chip b) (get_elem? prg (half + at)) (get_elem? prg at))
+        (get_elem? prg (bank_offset (length prg) 8192 page addr)))
+
+abbrev pub mmc3ext_more_ram : Mmc3Ext → Bool
+mmc3ext_more_ram b =
+    not (mmc3ext_is_aa6023 b) && eqb (mmc3ext_reg b 15) 2 && mmc3ext_has b 8 32
+
+abbrev pub mmc3ext_ram_place : Mmc3Ext → (addr : ℕ) → Option ℕ
+mmc3ext_ram_place b addr =
+    let inside = bit_and addr 8191 in
+    let more = mmc3ext_more_ram b in
+    let on = cond more (mmc3ext_has b 8 128) b.mmc3.prg_ram_enable in
+    cond (not on || ltb addr 20480) None
+    (cond (leb 24576 addr)
+        (cond more (Some (bit_and (mmc3ext_reg b 8) 3 * 8192 + inside)) (Some inside))
+    (cond more
+        (cond (mmc3ext_has b 8 64) None (Some (16384 + inside)))
+    (cond (mmc3ext_is_aa6023 b && mmc3ext_has b 3 32)
+        (Some (8192 + bit_and inside 4095))
+        None)))
+
+abbrev pub mmc3ext_cpu_read : Mmc3Ext → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+mmc3ext_cpu_read b prg prg_ram addr =
+    cond (leb 32768 addr) (mmc3ext_read_rom b prg addr)
+    (cond (eqb (length prg_ram) 0) None
+    (elim (mmc3ext_ram_place b addr) [
+        Some at ↦ get_elem? prg_ram (at % length prg_ram)
+        | None ↦ None
+    ]))
+
+-- ---- CPU writes ----
+
+abbrev pub mmc3ext_write_ram : Mmc3Ext → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc3ext_write_ram b prg_ram addr byte =
+    let guarded =
+        not (mmc3ext_is_aa6023 b) && not (mmc3ext_more_ram b) && b.mmc3.prg_ram_write_protect in
+    cond (leb 32768 addr || guarded || eqb (length prg_ram) 0) prg_ram
+    (elim (mmc3ext_ram_place b addr) [
+        Some at ↦ set prg_ram (at % length prg_ram) byte
+        | None ↦ prg_ram
+    ])
+
+abbrev pub mmc3ext_write_8025 : Mmc3Ext → (addr byte : ℕ) → Mmc3Ext
+mmc3ext_write_8025 b addr byte =
+    let board = mmc3ext_reg b 15 in
+    let closed = mmc3ext_more_ram b && not (mmc3ext_has b 8 64) in
+    let which = bit_and addr 7 in
+    let low = bit_and which 3 in
+    cond (eqb board 5 && eqb (bit_and addr 63488) 18432) (mmc3ext_set b 4 byte)
+    (cond (eqb (bit_and addr 61456) 20496 && not closed)
+        (cond (eqb board 3)
+            (cond (ltb which 3) (mmc3ext_set b which byte)
+            (cond (eqb which 5 || eqb which 6) (mmc3ext_set b (which - 1) byte) b))
+        (cond (ltb low 3 || eqb board 1 || eqb board 2) (mmc3ext_set b low byte) b))
+        b)
+
+abbrev pub mmc3ext_write_aa6023 : Mmc3Ext → (addr byte : ℕ) → Mmc3Ext
+mmc3ext_write_aa6023 b addr byte =
+    let board = mmc3ext_reg b 15 in
+    let base = cond (not (eqb (bit_and board 1) 0)) 20480 (cond (eqb board 2) 28672 24576) in
+    let which = bit_and addr 7 in
+    let locked = mmc3ext_has b 3 128 && not (mmc3ext_has b 3 16) in
+    let kept = mmc3ext_reg b 2 in
+    let half = bit_or (bit_and kept 240) (bit_and byte 15) in
+    cond (not (eqb (bit_and addr 61440) base) || ltb 5 which) b
+    (cond (eqb which 2)
+        (mmc3ext_set b 2 (cond (not (eqb (bit_and kept 128) 0)) half byte))
+    (cond locked b (mmc3ext_set b which byte)))
+
+abbrev pub mmc3ext_wired_select : Mmc3Ext → (byte : ℕ) → ℕ
+mmc3ext_wired_select b byte =
+    cond (not (mmc3ext_is_aa6023 b) && eqb (mmc3ext_reg b 15) 2 && (eqb byte 70 || eqb byte 71))
+        (bit_xor byte 1) byte
+
+abbrev pub mmc3ext_write_banks : Mmc3Ext → (addr byte : ℕ) → Mmc3Ext
+mmc3ext_write_banks b addr byte =
+    let which = bit_and addr 57345 in
+    let index = bit_and b.mmc3.bank_select (cond (mmc3ext_extended b) 15 7) in
+    cond (eqb which 32769) (cond (ltb index 12) (record b { banks = set b.banks index byte }) b)
+    (cond (eqb which 40960) (mmc3ext_set b 7 byte)
+    (cond (eqb which 40961) (mmc3ext_set b 8 byte) b))
+
+abbrev pub mmc3ext_write_chip : Mmc3Ext → (addr byte : ℕ) → Mmc3Ext
+mmc3ext_write_chip b addr byte =
+    let latched = cond (mmc3ext_is_aa6023 b) b (mmc3ext_set b 6 byte) in
+    let value = cond (eqb (bit_and addr 57345) 32768) (mmc3ext_wired_select b byte) byte in
+    cond (mmc3ext_is_aa6023 b || eqb (bit_and addr 2) 0)
+        (record (mmc3ext_write_banks latched addr value) {
+            mmc3 = mmc3_cpu_write_board b.mmc3 addr value;
+        })
+        latched
+
+abbrev pub mmc3ext_cpu_write_board : Mmc3Ext → (addr byte : ℕ) → Mmc3Ext
+mmc3ext_cpu_write_board b addr byte =
+    cond (leb 32768 addr) (mmc3ext_write_chip b addr byte)
+    (cond (mmc3ext_is_aa6023 b) (mmc3ext_write_aa6023 b addr byte) (mmc3ext_write_8025 b addr byte))
+
+abbrev pub mmc3ext_irq : Mmc3Ext → Bool
+mmc3ext_irq b = mmc3_irq b.mmc3 && not (mmc3ext_small_game b)
+
+abbrev pub mmc3ext_cpu_clock : Mmc3Ext → Mmc3Ext
+mmc3ext_cpu_clock b = record b { mmc3 = mmc3_cpu_clock b.mmc3 }
+
+abbrev pub mmc3ext_ppu_addr : Mmc3Ext → (addr : ℕ) → Mmc3Ext
+mmc3ext_ppu_addr b addr =
+    record b { mmc3 = mmc3_ppu_addr b.mmc3 addr; place = bit_and (addr / 1024) 7 }
