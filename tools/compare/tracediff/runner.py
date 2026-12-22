@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 COMPARE_DIR = os.path.dirname(SCRIPT_DIR)
@@ -19,6 +19,7 @@ if COMPARE_DIR not in sys.path:
 import common  # noqa: E402
 import mesen_home  # noqa: E402
 import mesen_trace  # noqa: E402
+import ratnes_trace  # noqa: E402
 from . import blocks  # noqa: E402
 from .classify import compare_streams  # noqa: E402
 from .parser import iter_trace, open_trace_stream  # noqa: E402
@@ -53,8 +54,13 @@ def make_rnm_movie(
     frames: Optional[int] = None,
     ane_magic: int = 0xEE,
     lxa_magic: int = 0xFF,
+    reset_frames: Optional[Set[int]] = None,
+    reset_cycles: Sequence[Tuple[int, int, int]] = (),
 ) -> str:
-    """Serialize a PadFile into a valid `.rnm` version 1 movie for `ratnes run --movie`."""
+    """Serialize a PadFile into a valid `.rnm` version 1 movie for `ratnes run --movie`.
+
+    `reset_frames` and `reset_cycles` (cycle, pad0, pad1) place the resets as
+    `ratnes_trace.reset_events` found them; without them each one starts its line's frame."""
     kind, byte = common.parse_ram_init(ram_spec)
     ram_str = "stripes" if kind == "stripes" else f"fill:{(byte or 0):02x}"
     lines = [
@@ -72,11 +78,29 @@ def make_rnm_movie(
     n = frames if frames is not None else len(pad.frames)
     for i in range(n):
         fr = pad.frames[i] if i < len(pad.frames) else common.PadFrame(0, 0, False)
-        flags = "r" if fr.reset else "."
+        flags = "r" if (fr.reset if reset_frames is None else i in reset_frames) else "."
         p0 = common.format_pad_byte(fr.pad0)
         p1 = common.format_pad_byte(fr.pad1)
         lines.append(f"f {flags} {p0} {p1}")
+    for cycle, pad0, pad1 in reset_cycles:
+        pads = f"{common.format_pad_byte(pad0)} {common.format_pad_byte(pad1)}"
+        lines += [f"e {cycle} r {pads}", f"e {cycle + 1} . {pads}"]
     return "\n".join(lines) + "\n"
+
+
+def _write_movie(path: str, ratnes_bin: str, rom_path: str, pad: common.PadFile, region: str, ram_spec: str,
+                 alignment: int, frames: int) -> None:
+    """The movie of a pad file with its resets where the movie's emulator had them, which is
+    where Mesen's side of a trace has them too (`ratnes_trace.RESET_POINTS`)."""
+    where = {"region": region, "ram_spec": ram_spec, "alignment": alignment}
+    whole: Set[int] = set()
+    late: List[Tuple[int, int, int]] = []
+    if any(fr.reset for fr in pad.frames[: frames + 1]):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(make_rnm_movie(common.PadFile({}, []), frames=0, **where))
+        whole, late = ratnes_trace.reset_events(ratnes_bin, rom_path, pad, frames, region, path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(make_rnm_movie(pad, frames=frames, reset_frames=whole, reset_cycles=late, **where))
 
 
 def _build_mesen_settings(region: str, ram_spec: str, reset_wiring: str = "front-loader") -> Dict[str, str]:
@@ -296,8 +320,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         region = common.rom_header_region(rom_bytes) if args.region == "auto" else args.region
         nmi_vec, _, irq_vec = read_rom_vectors(rom_bytes)
         rnm_path = os.path.join(td, "input.rnm")
-        with open(rnm_path, "w", encoding="utf-8") as f:
-            f.write(make_rnm_movie(pad, region=region, ram_spec=args.ram, alignment=args.alignment, frames=args.frames))
+        _write_movie(rnm_path, ratnes_bin, rom_path, pad, region, args.ram, args.alignment, args.frames)
 
         mesen_trace = os.path.join(td, "mesen.trace")
         run_mesen_exec(
@@ -436,8 +459,7 @@ def _cmd_batch_ratnes(args: argparse.Namespace) -> int:
                 else:
                     pad = common.PadFile({}, [])
                 rnm_path = os.path.join(td, "in.rnm")
-                with open(rnm_path, "w", encoding="utf-8") as rf:
-                    rf.write(make_rnm_movie(pad, region=region, ram_spec=ram_spec, alignment=alignment, frames=frames))
+                _write_movie(rnm_path, ratnes_bin, rom_path, pad, region, ram_spec, alignment, frames)
 
                 cmd = [
                     ratnes_bin, "run", rom_path,

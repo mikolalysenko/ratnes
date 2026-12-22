@@ -145,10 +145,10 @@ def _dots_until(scanline: int, dot: int, target: Tuple[int, int], lines: int) ->
 def _frame_with_late_reset(
     proc: subprocess.Popen, pad0: int, pad1: int, region: str,
     reset_at: Tuple[int, int] = (RESET_SCANLINE, 0),
-) -> None:
+) -> int:
     """Run one frame, pulling /RST low for one CPU cycle at the first CPU cycle that ends at or
     after PPU position `reset_at` (default: the start of scanline 240, where FCEUX starts a
-    frame)."""
+    frame). Returns the number of that cycle since power-on."""
     pal = region.lower().startswith("pal")
     lines = 312 if pal or region.lower().startswith("dendy") else 262
     dots_per_cycle = 3.2 if pal else 3.0
@@ -166,10 +166,46 @@ def _frame_with_late_reset(
         guard += 1
         if guard > 64:
             raise RuntimeError(f"could not reach {reset_at} (at {scanline},{dot})")
-    _step_cycles(proc, 1, pad0, pad1, reset=True)
+    reply = _send_and_reply(proc, f"step_cycles 1 {pad0:02x} {pad1:02x} reset")
+    if not reply.startswith("ok cycles "):
+        raise RuntimeError(f"reset failed: {reply!r}")
+    cycle = int(reply.split(" ")[-3]) - 1
     reply = _send_and_reply(proc, f"step_n 1 {pad0:02x} {pad1:02x}")
     if not reply.startswith("ok "):
         raise RuntimeError(f"step after reset failed: {reply!r}")
+    return cycle
+
+
+def reset_events(
+    ratnes_bin: str, rom_path: str, pad: common.PadFile, n_frames: int, region: str,
+    power_on_movie: str, reset_point: str = "auto",
+) -> Tuple[set, List[Tuple[int, int, int]]]:
+    """Where `run_trace` would pull /RST low for the pad's resets, as a movie can say it: the
+    frames that start with one, and the (cycle, pad0, pad1) of the others. It plays the
+    movie up to the last of them, for only the machine knows on which cycle scanline 240 starts."""
+    whole, late = _reset_plan(pad.frames, n_frames, 0, _resolve_reset_point(reset_point, pad))
+    events: List[Tuple[int, int, int]] = []
+    if not late:
+        return whole, events
+    cmd = [ratnes_bin, "pipe", rom_path, "--region", region.lower(), "--movie", power_on_movie, "--force"]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            greeting = _read_line(proc)
+            if not greeting.startswith("ok ratnes-pipe "):
+                raise RuntimeError(f"unexpected greeting from ratnes pipe: {greeting!r}")
+            for fidx in range(max(late) + 1):
+                fr = _pad_input_for_frame(pad.frames, fidx, 0)
+                if fidx in late:
+                    cycle = _frame_with_late_reset(proc, fr.pad0, fr.pad1, region)
+                    events.append((cycle, fr.pad0, fr.pad1))
+                    continue
+                step = "reset" if fidx in whole else f"step_n 1 {fr.pad0:02x} {fr.pad1:02x}"
+                reply = _send_and_reply(proc, step)
+                if not reply.startswith("ok "):
+                    raise RuntimeError(f"frame {fidx} step failed: {reply!r}")
+        finally:
+            proc.kill()
+    return whole, events
 
 
 def parse_reset_at(text: str) -> Tuple[int, int]:
