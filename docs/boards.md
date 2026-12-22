@@ -14,7 +14,7 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | 105 | — | NES-EVENT (MMC1) | First 128 KiB ROM: 32 KiB by CHR lines 2 and 1; second: as MMC1. The first 32 KiB until line 4 rises | 8 KiB RAM, fixed | As mapper 1 | No | Yes: a level, CPU cycle counter bit 29 with bits 28 to 25 as the DIP switches choose | Locked, counter 0 | Switches fixed as in the tournament, 6.25 minutes. The counter's switches from [a hardware study](http://kevtris.org/mappers/nes_custom/NES_EVENT.html); [NES-EVENT](https://www.nesdev.org/wiki/NES-EVENT) |
 | 2 | 0, 1 (none), 2 (AND) | UxROM | 16 KiB `$8000` + fixed last `$C000` | 8 KiB fixed | Header | Unless submapper 1 ([NES 2.0 submappers](https://www.nesdev.org/wiki/NES_2.0_submappers): with submapper 0 an emulator should "enforce bus conflicts for mappers 2 and 3") | No | `UNPINNED` (`bank = 0`) | [UxROM](https://www.nesdev.org/wiki/UxROM) |
 | 3 | 0, 1 (none), 2 (AND) | CNROM | 16 or 32 KiB fixed | 8 KiB switchable | Header | Unless submapper 1 ([NES 2.0 submappers](https://www.nesdev.org/wiki/NES_2.0_submappers): with submapper 0 an emulator should "enforce bus conflicts for mappers 2 and 3") | No | `UNPINNED` (`bank = 0`) | [CNROM](https://www.nesdev.org/wiki/CNROM) |
-| 4 | 0 (SharpB), 1 (MMC6), 3 (MC-ACC), 4 (Alt) | MMC3 / MMC6 / MC-ACC | Two 8 KiB switchable + two fixed | Two 2 KiB + four 1 KiB | Dynamic (H/V) | No | Yes (PPU A12 rising edge; MC-ACC: [every eighth falling edge](https://forums.nesdev.org/viewtopic.php?p=242427#p242427)) | `UNPINNED` (regs 0; MMC6 RAM disabled) | CLI `--board-revision` overrides iNES 1.0; [MMC3](https://www.nesdev.org/wiki/MMC3), [MMC6](https://www.nesdev.org/wiki/MMC6) |
+| 4 | 0 (SharpB), 1 (MMC6), 3 (MC-ACC), 4 (Alt); 5 is a clone of the MMC3, below | MMC3 / MMC6 / MC-ACC | Two 8 KiB switchable + two fixed | Two 2 KiB + four 1 KiB | Dynamic (H/V) | No | Yes (PPU A12 rising edge; MC-ACC: [every eighth falling edge](https://forums.nesdev.org/viewtopic.php?p=242427#p242427)) | `UNPINNED` (regs 0; MMC6 RAM disabled) | CLI `--board-revision` overrides iNES 1.0; [MMC3](https://www.nesdev.org/wiki/MMC3), [MMC6](https://www.nesdev.org/wiki/MMC6) |
 | 5 | — | MMC5 (ExROM) | 32 / 16+16 / 16+8+8 / four 8 KiB (ROM & RAM) + 8 KiB RAM `$6000` | 8 / 4 / 2 / 1 KiB, 10-bit (`$5130`), separate 8x16 sprite (Set A) & BG (Set B), ExGrafix 4 KiB per-tile | Per-quadrant (`$5105`): CIRAM 0/1, ExRAM, Fill (`$5106-$5107`) | No | Yes (PPU `/RD` 3-match scanline counter, `$5203-$5204`) | PRG mode 3, `$5117 = $FF`; `UNPINNED` other regs | ExRAM modes 0–3 (incl. mode 1 ExGrafix attributes + 4 KiB banks), 8x8→16 multiplier (`$5205-$5206`), PRG RAM protect (`$5102-$5103`), `$2000`/`$2001` bus snoop; **without expansion audio (`$5000-$5015`) or vertical split (`$5200-$5202`)**; [MMC5](https://www.nesdev.org/wiki/MMC5) |
 | 7 | 0, 1 (none), 2 (AND) | AxROM | 32 KiB switchable | 8 KiB fixed | Dynamic (1-screen) | Submapper 2 only | No | `UNPINNED` (`prg_bank = 0`, lower NT) | [AxROM](https://www.nesdev.org/wiki/AxROM) |
 | 9 | — | MMC2 (PxROM) | 8 KiB `$8000` + fixed last three 8 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Latch 0 triggers only on `$0FD8`/`$0FE8`; latch 1 on `$1FD8-$1FDF`/`$1FE8-$1FEF`; [MMC2](https://www.nesdev.org/wiki/MMC2) |
@@ -458,6 +458,7 @@ tables the PPU's address last lay in), one specification (`specs/Mmc3clone.antt`
 | [208](https://www.nesdev.org/wiki/INES_Mapper_208) | 32 KiB PRG banks and the mirroring in a register at `$4800`, and a guard at `$5000-$5FFF` that changes the bytes written to it. Submapper 1 has neither, and takes its PRG bank from the MMC3's register 6 |
 | [215](https://www.nesdev.org/wiki/INES_Mapper_215) | Outer banks and NROM games by `$5000` and `$5001`; `$5007` changes the order of the MMC3's addresses and bank numbers |
 | [219](https://www.nesdev.org/wiki/INES_Mapper_219) | A second set of bank registers behind `$8000` and `$8001`, which `$8002` turns on, and an outer bank at `$5002` and `$5003` |
+| [249](https://www.nesdev.org/wiki/INES_Mapper_249), 4 submapper 5 | The T9552: `$5000` picks one of four orders for PRG A14 to A17 and of eight for CHR A12 to A17. An image for 249 is ordered as with 0 there, one for submapper 5 as with 2, which every known game writes |
 | [263](https://www.nesdev.org/wiki/NES_2.0_Mapper_263), [325](https://www.nesdev.org/wiki/NES_2.0_Mapper_325) | Crossed lines: 263's address and data, 325's address and bank outputs |
 | [369](https://www.nesdev.org/wiki/NES_2.0_Mapper_369) | A multicart whose games are for an NROM, the MMC3, and mapper 40, whose bank and counter are here too |
 | [399](https://www.nesdev.org/wiki/NES_2.0_Mapper_399) | BATMAP-000: two 8 KiB PRG and two 4 KiB CHR banks of its own behind `$8000` and `$8001`; the mirroring and the interrupt are the MMC3's |
@@ -468,6 +469,9 @@ tables the PPU's address last lay in), one specification (`specs/Mmc3clone.antt`
 - An iNES header cannot declare 165's and 195's CHR RAM or the RAM at `$5000` of 198 and 199, so the mapper
   number does. For 195 only a NES 2.0 header can say that the RAM at `$5000` is there.
 - Submapper 1 of 12 is another device, a RAM cartridge for disks, and is not covered.
+- An iNES header has no submapper, so an image for the T9552 in the chips' own order has to have a NES 2.0
+  header. Without one it is a plain MMC3, which shows the games right, but not what they show before they write to
+  `$5000`.
 - `UNPINNED`: 0 in the registers at power-on where a page doesn't say, and 3 in 219's outer bank, which its page
   asks for; that resets leave all but 215's outer bank alone; the MMC3B's interrupt counter for all but 12; that
   the bit which 12's game reads for its language is 1; that 121 has the one array of its page and not the second
@@ -477,8 +481,8 @@ tables the PPU's address last lay in), one specification (`specs/Mmc3clone.antt`
   on two chips at once, shows the third; that 536 and 537 are 195, whose text their pages have; for 369, that a
   value of the outer register that its page doesn't list is an NROM game, that the second of these starts at 32 KiB,
   that both MMC3 games have 128 KiB of CHR ROM, and that the outer register needs A13 low.
-- `tests/test_board_mmc3clone.py` checks the module against the wiki's tables; no test from hardware covers these
-  boards.
+- `tests/test_board_mmc3clone.py`, and `tests/test_t9552.py` for the T9552, check the module against the wiki's
+  tables; no test from hardware covers these boards.
 
 ## J.Y. Company's ASIC (`crates/cart/src/board/jy.rt`, `jy_units.rt`)
 
