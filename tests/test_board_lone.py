@@ -1,7 +1,7 @@
 """Tests for the boards of one game or one multicart (`crates/cart/src/board/lone.rt`).
 
 Each row gives register writes and what they must select, worked out from the pages of mappers 55,
-233, 283, 331, 354, 360, 400, 452, 551 and 553 on the wiki. They pin those texts, not a console.
+233, 283, 331, 352, 354, 360, 400, 433, 452, 551 and 553 on the wiki. They pin those texts, not a console.
 """
 import subprocess
 import unittest
@@ -14,8 +14,8 @@ from test_board_mmc3ext import HORIZONTAL, READ_PRG, TABLES, UPPER, VERTICAL, pr
 FILL = ["pw 2000 11", "pw 2C00 22"]
 # 8 KiB pages of PRG ROM in an image, and the size of CHR RAM as the header gives it.
 PRG = {55: 6, 283: 64, 331: 64, 354: 512, 400: 512, 551: 512, 553: 2}
-CHR_RAM = {233: 7, 283: 7, 354: 7, 400: 9, 452: 7}
-ALL = ((55, 0), (233, 0), (283, 0), (331, 0), (354, 0), (354, 1), (360, 0), (400, 0), (452, 0), (551, 0), (553, 0))
+CHR_RAM = {233: 7, 283: 7, 354: 7, 400: 9, 433: 7, 452: 7}
+ALL = ((55, 0), (233, 0), (283, 0), (331, 0), (354, 0), (354, 1), (360, 0), (400, 0), (433, 0), (452, 0), (551, 0), (553, 0))
 
 
 def image(mapper, submapper=0, prg=None, **more):
@@ -51,6 +51,9 @@ ROWS = [
     (354, 0, "w EFFF 05", two(0, 1)), (354, 0, "w FFE1 0A", two(10, 15)),
     (354, 1, "w E000 05", two(4, 5)), (354, 1, "w F000 05", two(132, 133)), (354, 1, "w F011 4A", two(202, 207)),
     (354, 1, "w F012 8A", [405] * 4), (354, 1, "w DFFF 05", two(0, 1)),
+    (433, 0, "", two(0, 1)), (433, 0, "w 8000 C5", two(4, 5)), (433, 0, "w FFFF E5", two(5, 5)), (433, 0, "w 7FFF 05", two(0, 1)),
+    # 352 has no register but the number of its game.
+    (352, 0, "w 8000 05;w 6000 05", two(0, 1)), (352, 0, "rst 0", two(2, 3)), (352, 0, "rst 1;rst 0;rst 1", two(6, 7)),
     (360, 0, "w 8000 05;w 6000 05", two(0, 1)),
     # An inner bank for one half, and an outer one for each. APU registers have copies at $7001.
     (400, 0, "", two(0, 7)), (400, 0, "w C000 05", two(5, 7)), (400, 0, "w FFFF 0D", two(5, 7)), (400, 0, "w 7000 1F;w C000 05", two(29, 7)),
@@ -118,7 +121,7 @@ class LoneBoard(BoardCase):
         for mapper, cmds, wanted in (
             (55, "w 8000 05", (0, 1)), (553, "w 8000 05", (0, 1)), (360, "", (0, 1)),
             (331, "w A000 2F;w C000 F8", (5, 31)), (331, "w A000 2F;w C000 F8;w E000 03", (101, 127)),
-            (551, "w 4803 05", (10, 11)), (551, "w 4803 7F", (254, 255)),
+            (352, "w 8000 05", (0, 1)), (352, "rst 0", (2, 3)), (352, "rst 0;rst 1", (4, 5)), (551, "w 4803 05", (10, 11)), (551, "w 4803 7F", (254, 255)),
         ):
             with self.subTest(mapper=mapper, writes=cmds):
                 got = [int(v, 16) for v in self.run_cmds(image(mapper), ([cmds] if cmds else []) + READ_CHR)]
@@ -138,6 +141,7 @@ class LoneBoard(BoardCase):
             (233, 0, "w 8000 40", VERTICAL), (233, 0, "w 8000 80", HORIZONTAL), (233, 0, "w 8000 C0", UPPER), (233, 0, "w 8000 00", "11 11 11 22"),
             (331, 0, "w E000 04", HORIZONTAL), (331, 0, "w E000 0B", VERTICAL), (354, 0, "w F000 40", HORIZONTAL), (354, 0, "w F000 BF", VERTICAL),
             (354, 1, "w E000 40", HORIZONTAL), (360, 0, "w 8000 10", VERTICAL), (400, 0, "w 7800 20", HORIZONTAL), (400, 0, "w 7800 DF", VERTICAL),
+            (433, 0, "w 8000 40", HORIZONTAL), (433, 0, "w 8000 C0", HORIZONTAL), (433, 0, "w 8000 80", VERTICAL), (433, 0, "w 8000 00", VERTICAL),
             (452, 0, latch(0, 0x01), HORIZONTAL), (452, 0, latch(0, 0x7E), VERTICAL),
         ):
             for header in (0, 1):
@@ -145,7 +149,7 @@ class LoneBoard(BoardCase):
                     first = ["w 8000 40"] if mapper == 233 else []
                     got = self.run_cmds(image(mapper, submapper, mirroring=header), first + FILL + [cmds] + TABLES)
                     self.assertEqual(got, wanted.split())
-        for mapper in (55, 283, 551, 553):
+        for mapper in (55, 283, 352, 551, 553):
             for header, wanted in ((0, HORIZONTAL), (1, VERTICAL)):
                 got = self.run_cmds(image(mapper, mirroring=header), FILL + ["w 8000 FF"] + TABLES)
                 self.assertEqual(got, wanted.split(), mapper)
@@ -159,6 +163,10 @@ class LoneBoard(BoardCase):
 
     def test_ines_1_images(self):
         self.assertEqual(self.prg(ines(prg_rom(6), chr_data=rom(2, 4096), mapper=55), []), two(0, 1))
+        # 352 starts over after the last game of the image, 256 resets or not.
+        short = nes2(prg_rom(16), rom(8, 4096), mapper=352)
+        self.assertEqual(self.prg(short, ["rst 0"] * 5), two(2, 3))
+        self.assertEqual(self.prg(image(352), ["rst 0"] * 256), two(0, 1))
         self.assertEqual(self.prg(ines(prg_rom(64), chr_data=b"", mapper=233), ["w 8000 3E"]), two(30, 30))
 
     def test_state_round_trip(self):

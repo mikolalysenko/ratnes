@@ -135,6 +135,15 @@ ROWS = [
     (205, 0, 64, 512, PLAIN, "w 6000 01", [19, 20, 30, 31], plus(0x80)),
     (205, 0, 64, 512, PLAIN, "w 6000 02", [0x23, 0x24, 0x2E, 0x2F], plus(0x100)),
     (205, 0, 64, 512, PLAIN, "w 6000 03", [0x33, 0x34, 0x3E, 0x3F], plus(0x180)),
+    # 367: 205's register, on the address lines.
+    (367, 0, 64, 512, PLAIN, "w 6000 03", [3, 20, 30, 31], C),
+    (367, 0, 64, 512, PLAIN, "w 6001 00", [19, 20, 30, 31], plus(0x80)),
+    (367, 0, 64, 512, PLAIN, "w 7FFE 00", [0x23, 0x24, 0x2E, 0x2F], plus(0x100)),
+    (367, 0, 64, 512, PLAIN, "w 6ABF 00", [0x33, 0x34, 0x3E, 0x3F], plus(0x180)),
+    (367, 0, 64, 512, PLAIN, "w 5FFF 03", [3, 20, 30, 31], C),
+    # 410 is a 45 as long as bit 6 of the third register is clear.
+    (410, 0, 128, 1024, PLAIN, "", [3, 20, 62, 63], C),
+    (410, 0, 128, 1024, PLAIN, "w 6000 80;w 6000 40;w 6000 1E;w 6000 30", [0x43, 0x44, 0x4E, 0x4F], [0x180 | page & 0x7F for page in C]),
     (250, 0, 64, 256, [cmd for m, v in enumerate(REGS) for cmd in ("w %04X FF" % (0x8000 + m), "w %04X FF" % (0x8400 + v))],
      "", [3, 20, 62, 63], C),
     (262, 0, 64, 1024, PLAIN, "w 4100 08", [3, 20, 62, 63], plus(0x100, 0, 2)),
@@ -223,10 +232,12 @@ class Mmc3xBoardTests(unittest.TestCase):
         get = ["pr %04X" % (n * 0x400) for n in range(8)]
         wanted = [0x90 + n for n in range(8)]
         for mapper, submapper, switch, back in ((52, 13, "w 6000 0B", "w 6000 00"), (52, 14, "w 6000 20", "w 6000 00"),
-                                                (262, 0, "w 4100 40", "w 4100 00")):
+                                                (262, 0, "w 4100 40", "w 4100 00"),
+                                                # 410's third register; $6001 starts over.
+                                                (410, 0, "w 6000 00;w 6000 00;w 6000 4F", "w 6001 00")):
             with self.subTest(mapper=mapper, submapper=submapper):
                 image = nes2(prg_rom(64), chr_rom(1024), mapper=mapper, submapper=submapper, chr_ram_shift=7)
-                got = self.run_cmds(image, [switch] + put + PLAIN + get + [back] + get)
+                got = self.run_cmds(image, switch.split(";") + put + PLAIN + get + [back] + get)
                 self.assertEqual([int(v, 16) for v in got], wanted + C)
 
     def test_245_prg_a19(self):
@@ -245,7 +256,7 @@ class Mmc3xBoardTests(unittest.TestCase):
         for mapper, chr_pages, commands, wanted in (
             (37, 256, "w 6000 04;r 6000", "--"), (47, 256, "w 6000 01;r 6000", "--"), (49, 512, "r 6000", "--"),
             (115, 512, "r 6002;r 6000", "60 --"), (187, 512, "r 5000", "D0"), (262, 1024, "r 4100", "41"),
-            (205, 512, "r 6000", "--"), (189, 256, "r 6000", "--"),
+            (205, 512, "r 6000", "--"), (367, 512, "r 6000", "--"), (410, 1024, "r 6000", "--"), (189, 256, "r 6000", "--"),
         ):
             with self.subTest(mapper=mapper):
                 image = nes2(prg_rom(32), chr_rom(chr_pages), mapper=mapper, prg_ram_shift=7)
