@@ -7,6 +7,10 @@
 -- - Sunsoft 4 (mapper 68): https://www.nesdev.org/wiki/INES_Mapper_068
 -- - Konami VRC7 (mapper 85): https://www.nesdev.org/wiki/VRC7
 -- - The VRCs' interrupt counter: https://www.nesdev.org/wiki/VRC_IRQ
+-- - UNROM 512 (mapper 30): https://www.nesdev.org/wiki/UNROM_512
+-- - GTROM (mapper 111): https://www.nesdev.org/wiki/GTROM
+-- - Mapper 218: https://www.nesdev.org/wiki/INES_Mapper_218
+-- - SST39SF040, a flash chip: https://ww1.microchip.com/downloads/en/DeviceDoc/20005022C.pdf
 --
 -- PPU windows 0 to 7 are the pattern tables and 8 to 11 the nametables, 1 KiB each.
 
@@ -15,12 +19,12 @@ from Rattle.cart.specs.Addressing use
     bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank, write_chr, write_prg_ram
 from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte, paged_pick, paged_wire
 from Rattle.cart.types use
-    board-Arrangement as Arrangement,
+    Header, Mirroring, board-Arrangement as Arrangement,
     board-ntbank-Ntbank as Ntbank,
     board-ntbank-NtbankKind as NtbankKind
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, bit_and, bit_or, bit_xor, cond, eqb, false, leb, length,
-    ltb, not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌
+    ltb, not, suc, true, zero, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌
 from native.List use get_elem?, get_or, replicate, set
 
 -- A second cartridge plugged into the main one: a submapper says so in NES 2.0, and the size
@@ -41,12 +45,38 @@ ntbank_kind mapper nes2 submapper prg_len =
     (cond (eqb mapper 85)
         (cond (nes2 && eqb submapper 1) (Some NtbankKind.Vrc7b)
         (cond (nes2 && eqb submapper 2) (Some NtbankKind.Vrc7a) (Some NtbankKind.Vrc7)))
-    None))))
+    (cond (eqb mapper 30) (Some NtbankKind.Unrom512)
+    (cond (eqb mapper 111) (Some NtbankKind.Gtrom)
+    (cond (eqb mapper 218) (Some NtbankKind.M218)
+    None)))))))
 
-abbrev pub ntbank_new : NtbankKind → Ntbank
-ntbank_new kind = record {
+-- What byte 6 of the header says of mappers 30, 111 and 218: how CIRAM A10 is driven in bits
+-- 0 to 2, bus conflicts in bit 3, a rewritable PRG ROM in bit 4.
+abbrev pub ntbank_pads : Header → ℕ
+ntbank_pads h =
+    let wiring : ℕ = elim h.mirroring [
+        Mirroring.Vertical ↦ 0
+        | Mirroring.Horizontal ↦ 1
+        | Mirroring.FourScreen ↦ cond h.vertical 3 2
+    ] in
+    let unrom512 =
+        cond (eqb h.submapper 0) (cond h.battery (bit_or wiring 16) (bit_or wiring 8))
+        (cond (eqb h.submapper 2) (bit_or wiring 8)
+        (cond (eqb h.submapper 3) 4
+        (cond h.battery (bit_or wiring 16) wiring))) in
+    cond (eqb h.mapper 30) unrom512
+    (cond (eqb h.mapper 111) 16
+    (cond (eqb h.mapper 218) wiring 0))
+
+abbrev pub ntbank_has_flash : (mapper submapper : ℕ) → Bool → Bool
+ntbank_has_flash mapper submapper battery =
+    eqb mapper 111
+    || (eqb mapper 30 && battery && not (eqb submapper 2) && not (eqb submapper 3))
+
+abbrev pub ntbank_new : NtbankKind → (pads : ℕ) → Ntbank
+ntbank_new kind pads = record {
     kind = kind;
-    mode = 0;
+    mode = pads;
     regs = replicate 16 0;
     irq_ctl = 0;
     irq_count = 0;
@@ -97,8 +127,17 @@ ntbank_prg_page b len slot =
         | NtbankKind.Vrc6b ↦ vrc6
         | NtbankKind.Sunsoft4 ↦ paged_pick slot wide (wide + 1) second last
         | NtbankKind.Sunsoft4Dual ↦ cond (ltb slot 2) (ntbank_dual_page b len slot) (12 + slot)
+        | NtbankKind.Unrom512 ↦
+            (let bank = bit_and (ntbank_reg b 0) 31 * 2 in paged_pick slot bank (bank + 1) second last)
+        | NtbankKind.Gtrom ↦ bit_and (ntbank_reg b 0) 15 * 4 + slot
+        | NtbankKind.M218 ↦ slot
         | _ ↦ three
     ]
+
+abbrev pub ntbank_rewritable : Ntbank → Bool
+ntbank_rewritable b =
+    let flash = not (eqb (bit_and b.mode 16) 0) in
+    elim b.kind [ NtbankKind.Unrom512 ↦ flash | NtbankKind.Gtrom ↦ flash | _ ↦ false ]
 
 -- The second cartridge of a dual Sunsoft 4 answers only while its licence runs.
 abbrev pub ntbank_rom_answers : Ntbank → (slot : ℕ) → Bool
@@ -110,6 +149,37 @@ ntbank_rom_answers b slot =
     ]
 
 -- ---- The PPU's windows ----
+
+-- Boards with memory of their own in the nametables, or CIRAM A10 on PPU A12, tell
+-- $3000-$3EFF from $2000-$2EFF.
+abbrev pub ntbank_slot_of : Ntbank → (addr : ℕ) → ℕ
+ntbank_slot_of b addr =
+    let whole = bit_and (addr / 1024) 15 in
+    elim b.kind [
+        NtbankKind.Unrom512 ↦ whole
+        | NtbankKind.Gtrom ↦ whole
+        | NtbankKind.M218 ↦ whole
+        | _ ↦ ntbank_window addr
+    ]
+
+abbrev pub ntbank_unrom512_page : Ntbank → (slot : ℕ) → ℕ
+ntbank_unrom512_page b slot =
+    let latch = ntbank_reg b 0 in
+    let wiring = bit_and b.mode 7 in
+    let high = leb 128 latch in
+    let upper = cond (eqb wiring 2) high
+        (cond (eqb wiring 4)
+            (paged_wire (cond high 0 1) (bit_and slot 3))
+            (paged_wire wiring (bit_and slot 3))) in
+    cond (ltb slot 8) (bit_and (latch / 32) 3 * 8 + slot)
+    (cond (eqb wiring 3) (16 + slot) (cond upper 1 0))
+
+abbrev pub ntbank_gtrom_page : Ntbank → (slot : ℕ) → ℕ
+ntbank_gtrom_page b slot =
+    let latch = ntbank_reg b 0 in
+    cond (ltb slot 8)
+        (bit_and (latch / 16) 1 * 8 + slot)
+        (8 + bit_and (latch / 32) 1 * 8 + slot)
 
 abbrev pub ntbank_vrc6_pattern : Ntbank → (slot : ℕ) → ℕ
 ntbank_vrc6_pattern b slot =
@@ -146,6 +216,9 @@ ntbank_page b slot =
         | NtbankKind.Vrc6b ↦ vrc6
         | NtbankKind.Sunsoft4 ↦ sunsoft
         | NtbankKind.Sunsoft4Dual ↦ sunsoft
+        | NtbankKind.Unrom512 ↦ ntbank_unrom512_page b slot
+        | NtbankKind.Gtrom ↦ ntbank_gtrom_page b slot
+        | NtbankKind.M218 ↦ bit_and (slot / 2 ^ (bit_and b.mode 3)) 1
         | _ ↦ vrc7
     ]
 
@@ -159,12 +232,15 @@ ntbank_in_ciram b slot =
         | NtbankKind.Vrc7 ↦ leb 8 slot
         | NtbankKind.Vrc7a ↦ leb 8 slot
         | NtbankKind.Vrc7b ↦ leb 8 slot
+        | NtbankKind.Unrom512 ↦ leb 8 slot && not (eqb (bit_and b.mode 7) 3)
+        | NtbankKind.Gtrom ↦ false
+        | NtbankKind.M218 ↦ true
         | _ ↦ leb 8 slot && eqb (bit_and b.mode 16) 0
     ]
 
 abbrev pub ntbank_ppu_read : Ntbank → (chr chr_ram ciram : List ℕ) → (addr : ℕ) → ℕ
 ntbank_ppu_read b chr chr_ram ciram addr =
-    let slot = ntbank_window addr in
+    let slot = ntbank_slot_of b addr in
     let page = ntbank_page b slot in
     cond (ntbank_in_ciram b slot)
         (get_or ciram (ntbank_ciram_at page addr) 0)
@@ -172,14 +248,14 @@ ntbank_ppu_read b chr chr_ram ciram addr =
 
 abbrev pub ntbank_ppu_write_chr : Ntbank → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
 ntbank_ppu_write_chr b chr chr_ram addr byte =
-    let slot = ntbank_window addr in
+    let slot = ntbank_slot_of b addr in
     cond (ntbank_in_ciram b slot)
         chr_ram
         (write_chr chr chr_ram 1024 (ntbank_page b slot) addr byte)
 
 abbrev pub ntbank_ppu_write_ciram : Ntbank → (addr byte : ℕ) → (ciram : List ℕ) → List ℕ
 ntbank_ppu_write_ciram b addr byte ciram =
-    let slot = ntbank_window addr in
+    let slot = ntbank_slot_of b addr in
     cond (ntbank_in_ciram b slot)
         (set ciram (ntbank_ciram_at (ntbank_page b slot) addr) byte)
         ciram
@@ -203,6 +279,9 @@ ntbank_ram_readable b =
         NtbankKind.N163 ↦ true
         | NtbankKind.Sunsoft4 ↦ sunsoft
         | NtbankKind.Sunsoft4Dual ↦ sunsoft
+        | NtbankKind.Unrom512 ↦ false
+        | NtbankKind.Gtrom ↦ false
+        | NtbankKind.M218 ↦ false
         | _ ↦ not (eqb (bit_and b.mode 128) 0)
     ]
 
@@ -228,14 +307,93 @@ ntbank_port b vram addr =
         | _ ↦ None
     ]
 
+-- ---- The flash chip of mappers 30 and 111 ----
+-- `regs`: 0 the board's latch, 1 the step of a command, 2 whether reads identify the chip,
+-- 3 DQ7 while it is busy. `vram`: 0 whether DQ6 is low next, then the chip's bytes
+-- exclusive-ored with the image's.
+
+-- Steps: 1 and 2 unlocked, 3 a byte follows, 4 to 6 unlocked again for an erase.
+abbrev pub flash_next : (step low byte : ℕ) → ℕ
+flash_next step low byte =
+    let first = eqb low 21845 in
+    let second = eqb low 10922 in
+    cond (eqb step 0) (cond (first && eqb byte 170) 1 0)
+    (cond (eqb step 1) (cond (second && eqb byte 85) 2 0)
+    (cond (eqb step 2) (cond (first && eqb byte 160) 3 (cond (first && eqb byte 128) 4 0))
+    (cond (eqb step 4) (cond (first && eqb byte 170) 5 0)
+    (cond (eqb step 5) (cond (second && eqb byte 85) 6 0)
+    0))))
+
+abbrev pub flash_identity : (len at : ℕ) → ℕ
+flash_identity len at =
+    cond (eqb (at % 2) 0) 191
+    (cond (leb len 131072) 181 (cond (leb len 262144) 182 183))
+
+abbrev pub flash_program : (prg vram : List ℕ) → (at byte : ℕ) → List ℕ
+flash_program prg vram at byte =
+    let image = mmc5_vram_byte prg at in
+    let stored = bit_xor image (mmc5_vram_byte vram (at + 1)) in
+    mmc5_set_vram_flag vram (at + 1) (bit_xor image (bit_and stored byte))
+
+pub flash_erase : (prg vram : List ℕ) → (base count : ℕ) → List ℕ
+flash_erase prg vram base zero = vram
+flash_erase prg vram base (suc n) =
+    mmc5_set_vram_flag (flash_erase prg vram base n) (base + n + 1)
+        (bit_xor (mmc5_vram_byte prg (base + n)) 255)
+
+abbrev pub ntbank_at_flash : Ntbank → (addr : ℕ) → Bool
+ntbank_at_flash b addr = not (eqb (bit_and b.mode 16) 0) && leb 32768 addr
+
+abbrev pub ntbank_writes_flash : Ntbank → (addr : ℕ) → Bool
+ntbank_writes_flash b addr =
+    ntbank_at_flash b addr
+    && (elim b.kind [ NtbankKind.Unrom512 ↦ ltb addr 49152 | NtbankKind.Gtrom ↦ true | _ ↦ false ])
+
+abbrev pub ntbank_is_busy : Ntbank → Bool
+ntbank_is_busy b = ltb 0 b.irq_scaler
+
+abbrev pub ntbank_chip_address : Ntbank → (len addr : ℕ) → ℕ
+ntbank_chip_address b len addr =
+    let slot = bit_and (addr / 8192) 3 in
+    bank_offset len 8192 (ntbank_prg_page b len slot) addr % 524288
+
+abbrev pub ntbank_flash_read : Ntbank → (prg vram : List ℕ) → (addr : ℕ) → ℕ
+ntbank_flash_read b prg vram addr =
+    let at = ntbank_chip_address b (length prg) addr in
+    cond (ntbank_is_busy b)
+        (bit_or (ntbank_reg b 3) (cond (eqb (mmc5_vram_byte vram 0) 0) 64 0))
+    (cond (not (eqb (ntbank_reg b 2) 0))
+        (flash_identity (length prg) at)
+        (bit_xor (mmc5_vram_byte prg at) (mmc5_vram_byte vram (at + 1))))
+
+abbrev pub ntbank_flash_after_read : Ntbank → (vram : List ℕ) → (addr : ℕ) → List ℕ
+ntbank_flash_after_read b vram addr =
+    cond (ntbank_at_flash b addr && ntbank_is_busy b)
+        (mmc5_set_vram_flag vram 0 (cond (eqb (mmc5_vram_byte vram 0) 0) 1 0))
+        vram
+
+abbrev pub ntbank_flash_store : Ntbank → (prg vram : List ℕ) → (addr byte : ℕ) → List ℕ
+ntbank_flash_store b prg vram addr byte =
+    let at = ntbank_chip_address b (length prg) addr in
+    let step = ntbank_reg b 1 in
+    let started = mmc5_set_vram_flag vram 0 0 in
+    cond (ntbank_writes_flash b addr && not (ntbank_is_busy b))
+        (cond (eqb step 3) (flash_program prg started at byte)
+        (cond (eqb step 6 && eqb byte 48) (flash_erase prg started (at / 4096 * 4096) 4096)
+        (cond (eqb step 6 && eqb byte 16 && eqb (at % 32768) 21845) (flash_erase prg started 0 524288)
+            vram)))
+        vram
+
 abbrev pub ntbank_cpu_read : Ntbank → (prg prg_ram vram : List ℕ) → (addr : ℕ) → Option ℕ
 ntbank_cpu_read b prg prg_ram vram addr =
     let slot = bit_and (addr / 8192) 3 in
     cond (leb 32768 addr)
         (cond (eqb (length prg) 0 || not (ntbank_rom_answers b slot))
             None
-            (let page = ntbank_prg_page b (length prg) slot in
-             get_elem? prg (bank_offset (length prg) 8192 page addr)))
+            (cond (ntbank_rewritable b)
+                (Some (ntbank_flash_read b prg vram addr))
+                (let page = ntbank_prg_page b (length prg) slot in
+                 get_elem? prg (bank_offset (length prg) 8192 page addr))))
     (cond (leb 24576 addr)
         (cond (ntbank_ram_readable b) (read_prg_ram prg_ram addr) None)
         (ntbank_port b vram addr))
@@ -292,13 +450,17 @@ abbrev pub ntbank_cpu_read_vram : Ntbank → (vram : List ℕ) → (addr : ℕ) 
 ntbank_cpu_read_vram b vram addr =
     elim b.kind [
         NtbankKind.N163 ↦ cond (eqb (bit_and addr 63488) 18432) (n163_step_address vram) vram
+        | NtbankKind.Unrom512 ↦ ntbank_flash_after_read b vram addr
+        | NtbankKind.Gtrom ↦ ntbank_flash_after_read b vram addr
         | _ ↦ vram
     ]
 
-abbrev pub ntbank_cpu_write_vram : Ntbank → (vram : List ℕ) → (addr byte : ℕ) → List ℕ
-ntbank_cpu_write_vram b vram addr byte =
+abbrev pub ntbank_cpu_write_vram : Ntbank → (prg vram : List ℕ) → (addr byte : ℕ) → List ℕ
+ntbank_cpu_write_vram b prg vram addr byte =
     elim b.kind [
         NtbankKind.N163 ↦ n163_write vram addr byte
+        | NtbankKind.Unrom512 ↦ ntbank_flash_store b prg vram addr byte
+        | NtbankKind.Gtrom ↦ ntbank_flash_store b prg vram addr byte
         | _ ↦ vram
     ]
 
@@ -387,14 +549,57 @@ ntbank_write_sunsoft4 b addr byte =
         (elim b.kind [ NtbankKind.Sunsoft4Dual ↦ licensed | _ ↦ b ])
     b)))
 
-abbrev pub ntbank_cpu_write_reg : Ntbank → (addr byte : ℕ) → Ntbank
-ntbank_cpu_write_reg b addr byte =
+abbrev pub ntbank_busy_for : Ntbank → (cycles status : ℕ) → Ntbank
+ntbank_busy_for b cycles status = record (ntbank_set b 3 status) {
+    irq_scaler = cycles / 1024 + 1;
+    irq_count = 1023 - cycles % 1024;
+}
+
+abbrev pub ntbank_flash_command : Ntbank → (at byte : ℕ) → Ntbank
+ntbank_flash_command b at byte =
+    let low = at % 32768 in
+    let step = ntbank_reg b 1 in
+    let next = flash_next step low byte in
+    let moved = ntbank_set b 1 next in
+    let named = cond (eqb step 2 && eqb low 21845 && eqb byte 144) (ntbank_set moved 2 1)
+        (cond (eqb next 0) (ntbank_set moved 2 0) moved) in
+    cond (ntbank_is_busy b) b
+    (cond (eqb step 3) (ntbank_busy_for named 25 (bit_and (255 - byte) 128))
+    (cond (eqb step 6 && eqb byte 48) (ntbank_busy_for named 32216 0)
+    (cond (eqb step 6 && eqb byte 16 && eqb low 21845) (ntbank_busy_for named 125284 0)
+        named)))
+
+abbrev pub ntbank_conflicted : Ntbank → (prg : List ℕ) → (addr byte : ℕ) → ℕ
+ntbank_conflicted b prg addr byte =
+    cond (not (eqb (bit_and b.mode 8) 0))
+        (bit_and byte (mmc5_vram_byte prg (ntbank_chip_address b (length prg) addr)))
+        byte
+
+abbrev pub ntbank_write_unrom512 : Ntbank → (prg : List ℕ) → (addr byte : ℕ) → Ntbank
+ntbank_write_unrom512 b prg addr byte =
+    cond (ntbank_writes_flash b addr)
+        (ntbank_flash_command b (ntbank_chip_address b (length prg) addr) byte)
+    (cond (leb 49152 addr || (leb 32768 addr && not (eqb (bit_and b.mode 8) 0)))
+        (ntbank_set b 0 (ntbank_conflicted b prg addr byte))
+        b)
+
+abbrev pub ntbank_write_gtrom : Ntbank → (prg : List ℕ) → (addr byte : ℕ) → Ntbank
+ntbank_write_gtrom b prg addr byte =
+    cond (ntbank_writes_flash b addr)
+        (ntbank_flash_command b (ntbank_chip_address b (length prg) addr) byte)
+    (cond (eqb (bit_and addr 53248) 20480) (ntbank_set b 0 byte) b)
+
+abbrev pub ntbank_cpu_write_reg : Ntbank → (prg : List ℕ) → (addr byte : ℕ) → Ntbank
+ntbank_cpu_write_reg b prg addr byte =
     elim b.kind [
         NtbankKind.N163 ↦ ntbank_write_n163 b addr byte
         | NtbankKind.Vrc6a ↦ ntbank_write_vrc6 b addr byte
         | NtbankKind.Vrc6b ↦ ntbank_write_vrc6 b addr byte
         | NtbankKind.Sunsoft4 ↦ ntbank_write_sunsoft4 b addr byte
         | NtbankKind.Sunsoft4Dual ↦ ntbank_write_sunsoft4 b addr byte
+        | NtbankKind.Unrom512 ↦ ntbank_write_unrom512 b prg addr byte
+        | NtbankKind.Gtrom ↦ ntbank_write_gtrom b prg addr byte
+        | NtbankKind.M218 ↦ b
         | _ ↦ ntbank_write_vrc7 b addr byte
     ]
 
@@ -437,6 +642,9 @@ ntbank_cpu_clock b =
         NtbankKind.N163 ↦ ntbank_clock_n163 b
         | NtbankKind.Sunsoft4 ↦ b
         | NtbankKind.Sunsoft4Dual ↦ ntbank_clock_licence b
+        | NtbankKind.Unrom512 ↦ ntbank_clock_licence b
+        | NtbankKind.Gtrom ↦ ntbank_clock_licence b
+        | NtbankKind.M218 ↦ b
         | _ ↦ ntbank_clock_vrc b
     ]
 
