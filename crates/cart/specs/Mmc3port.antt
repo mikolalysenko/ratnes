@@ -1,0 +1,421 @@
+-- Register semantics of the multicarts around an MMC3 whose outer registers are at $4100, at
+-- $5000-$5FFF or among the MMC3's own addresses, or are a counter that a reset moves.
+-- Sources: https://www.nesdev.org/wiki/MMC3, https://www.nesdev.org/wiki/INES_Mapper_118,
+-- https://www.nesdev.org/wiki/INES_Mapper_197 and, as
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_NNN, the pages of 260, 313, 333, 353, 370, 383, 411,
+-- 445, 455, 456, 467, 516 and 545.
+--
+-- The MMC3 itself is `mmc3_*` of `Boards.antt`. `regs` 0 to 3 are the registers around it, 7 the
+-- submapper. `place` is which 1 KiB of $0000-$1FFF the PPU's address last lay in.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use bank_offset, ciram_index, read_chr, write_chr
+from Rattle.cart.specs.Boards use
+    mmc3_arrangement, mmc3_chr_bank, mmc3_cpu_clock, mmc3_cpu_read, mmc3_cpu_write_board,
+    mmc3_cpu_write_ram, mmc3_irq, mmc3_ppu_addr, mmc3_with_revision
+from Rattle.cart.specs.Mmc3multi use mmc3multi_beside, mmc3multi_own_page
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-mmc3-Mmc3Revision as Mmc3Revision,
+    board-mmc3port-Mmc3Port as Mmc3Port,
+    board-mmc3port-Mmc3PortKind as Mmc3PortKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
+    true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- Which board ----
+
+abbrev pub mmc3port_kind : (mapper : ℕ) → Option Mmc3PortKind
+mmc3port_kind mapper =
+    cond (eqb mapper 260) (Some Mmc3PortKind.M260)
+    (cond (eqb mapper 313) (Some Mmc3PortKind.M313)
+    (cond (eqb mapper 333) (Some Mmc3PortKind.M333)
+    (cond (eqb mapper 353) (Some Mmc3PortKind.M353)
+    (cond (eqb mapper 370) (Some Mmc3PortKind.M370)
+    (cond (eqb mapper 383) (Some Mmc3PortKind.M383)
+    (cond (eqb mapper 411) (Some Mmc3PortKind.M411)
+    (cond (eqb mapper 445) (Some Mmc3PortKind.M445)
+    (cond (eqb mapper 455) (Some Mmc3PortKind.M455)
+    (cond (eqb mapper 456) (Some Mmc3PortKind.M456)
+    (cond (eqb mapper 467) (Some Mmc3PortKind.M467)
+    (cond (eqb mapper 516) (Some Mmc3PortKind.M516)
+    (cond (eqb mapper 545) (Some Mmc3PortKind.M545)
+    None))))))))))))
+
+abbrev pub mmc3port_new : Mmc3PortKind → Bool → (submapper : ℕ) → Mmc3Port
+mmc3port_new kind nes2 submapper =
+    let first : ℕ = elim kind [ Mmc3PortKind.M411 ↦ 128 | _ ↦ 0 ] in
+    let second : ℕ = elim kind [ Mmc3PortKind.M411 ↦ 130 | _ ↦ 0 ] in
+    record {
+        kind = kind;
+        mmc3 = mmc3_with_revision Mmc3Revision.SharpB;
+        regs = [ first, second, 0, 0, 0, 0, 0, cond nes2 submapper 0 ];
+        place = 0;
+    }
+
+abbrev pub mmc3port_reg : Mmc3Port → (index : ℕ) → ℕ
+mmc3port_reg b index = get_or b.regs index 0
+
+abbrev pub mmc3port_has : Mmc3Port → (index mask : ℕ) → Bool
+mmc3port_has b index mask = not (eqb (bit_and (mmc3port_reg b index) mask) 0)
+
+abbrev pub mmc3port_set : Mmc3Port → (index value : ℕ) → Mmc3Port
+mmc3port_set b index value = record b { regs = set b.regs index value }
+
+abbrev pub mmc3port_reset : Mmc3Port → Mmc3Port
+mmc3port_reset b =
+    elim b.kind [
+        Mmc3PortKind.M313 ↦ mmc3port_set b 0 (bit_and (bit_and (mmc3port_reg b 0) 3 + 1) 3)
+        | Mmc3PortKind.M353 ↦ mmc3port_set b 0 0
+        | Mmc3PortKind.M456 ↦ mmc3port_set b 0 0
+        | _ ↦ b
+    ]
+
+-- `own` on the lines that `inner` leaves to the MMC3, `outer` on the others.
+abbrev pub mmc3port_joined : (own inner outer : ℕ) → ℕ
+mmc3port_joined own inner outer = bit_or (bit_and own inner) (mmc3multi_beside outer inner)
+
+-- ---- PRG ROM: 8 KiB pages, `slot` 0 to 3 for $8000, $A000, $C000 and $E000 ----
+
+abbrev pub mmc3port_prg_260 : Mmc3Port → (slot own : ℕ) → ℕ
+mmc3port_prg_260 b slot own =
+    let base = bit_and (mmc3port_reg b 1) 63 * 2 in
+    let mode = bit_and (mmc3port_reg b 0) 7 in
+    cond (ltb mode 4)
+        (mmc3port_joined own (cond (not (eqb (bit_and mode 2) 0)) 15 31) base)
+    (cond (eqb mode 4) (base + bit_and slot 1) (bit_and base 124 + slot))
+
+abbrev pub mmc3port_prg_313 : Mmc3Port → (own : ℕ) → ℕ
+mmc3port_prg_313 b own =
+    let game = bit_and (mmc3port_reg b 0) 3 in
+    let submapper = mmc3port_reg b 7 in
+    cond (eqb submapper 1 || eqb submapper 3 || (eqb submapper 4 && eqb game 0))
+        (bit_and own 31 + game * 32)
+    (cond (eqb submapper 4)
+        (bit_and own 15 + (game + 1) * 16)
+        (bit_and own 15 + game * 16))
+
+-- Whether the MMC3 holds CHR A17 high for the address that the PPU has on its bus.
+abbrev pub mmc3port_chr_a17 : Mmc3Port → Bool
+mmc3port_chr_a17 b = not (eqb (bit_and (mmc3_chr_bank b.mmc3 (bit_and b.place 7 * 1024)) 128) 0)
+
+abbrev pub mmc3port_prg_353 : Mmc3Port → (slot own : ℕ) → ℕ
+mmc3port_prg_353 b slot own =
+    let outer = bit_and (mmc3port_reg b 0) 3 in
+    let high =
+        cond (eqb outer 2) (mmc3port_chr_a17 b)
+        (cond (eqb outer 3 && not (mmc3port_chr_a17 b)) (leb 2 slot)
+        (not (eqb (bit_and own 16) 0))) in
+    bit_and own 15 + cond high 16 0 + outer * 32
+
+-- 383's PRG A16: the MMC3's own while the CPU reads $8000-$BFFF, and what was kept elsewhere.
+abbrev pub mmc3port_a16_383 : Mmc3Port → (slot : ℕ) → ℕ
+mmc3port_a16_383 b slot =
+    cond (ltb slot 2) (bit_and (mmc3multi_own_page b.mmc3 slot) 8) (bit_and (mmc3port_reg b 1) 8)
+
+abbrev pub mmc3port_prg_383 : Mmc3Port → (slot own : ℕ) → ℕ
+mmc3port_prg_383 b slot own =
+    let outer = bit_and (mmc3port_reg b 0) 48 in
+    cond (eqb outer 48)
+        (bit_and (mmc3multi_own_page b.mmc3 (bit_and (slot + 2) 3)) 15 + 48)
+    (cond (not (eqb outer 0)) (bit_and own 15 + outer)
+    (cond (not (eqb (mmc3port_a16_383 b slot) 0))
+        (bit_and own 7 + 8)
+        (bit_and own 3 + bit_and (mmc3port_reg b 0) 4)))
+
+abbrev pub mmc3port_prg_411 : Mmc3Port → (slot own : ℕ) → ℕ
+mmc3port_prg_411 b slot own =
+    let first = mmc3port_reg b 0 in
+    let second = mmc3port_reg b 1 in
+    let a14 = cond (mmc3port_has b 0 2) (bit_and slot 2) (bit_and first 1 * 2) in
+    let direct = bit_and slot 1 + a14 + bit_and first 8 / 2 + bit_and first 4 * 2 in
+    let a17 = cond (mmc3port_has b 1 2) (bit_and own 16) (bit_and second 8 * 2) in
+    cond (mmc3port_has b 0 64) direct (bit_and own 15) + a17 + bit_and second 64 / 2
+
+abbrev pub mmc3port_outer_455 : Mmc3Port → ℕ
+mmc3port_outer_455 b = bit_and (mmc3port_reg b 0) 4 * 4 + bit_and (mmc3port_reg b 0) 32
+
+abbrev pub mmc3port_prg_455 : Mmc3Port → (slot own : ℕ) → ℕ
+mmc3port_prg_455 b slot own =
+    let second = mmc3port_reg b 1 in
+    let outer = mmc3port_outer_455 b in
+    cond (not (mmc3port_has b 1 1)) (mmc3port_joined own (cond (mmc3port_has b 0 1) 31 15) outer)
+    (cond (mmc3port_has b 1 2)
+        (slot + bit_and second 24 / 2 + outer)
+        (bit_and slot 1 + bit_and second 28 / 2 + outer))
+
+abbrev pub mmc3port_prg_467 : Mmc3Port → (slot own : ℕ) → ℕ
+mmc3port_prg_467 b slot own =
+    let first = mmc3port_reg b 0 in
+    cond (not (mmc3port_has b 0 32)) (bit_and first 31 * 2 + bit_and slot 1)
+    (cond (mmc3port_has b 0 64)
+        (bit_and own 15 + bit_and first 56 * 2)
+        (bit_and own 3 + bit_and first 62 * 2))
+
+abbrev pub mmc3port_prg_545 : Mmc3Port → (own : ℕ) → ℕ
+mmc3port_prg_545 b own =
+    cond (mmc3port_has b 0 8 && eqb (bit_and own 16) 0)
+        (bit_and own 15 + 64)
+        (bit_and own 15 + bit_and (mmc3port_reg b 0) 3 * 16)
+
+abbrev pub mmc3port_prg_page : Mmc3Port → (slot : ℕ) → ℕ
+mmc3port_prg_page b slot =
+    let own = mmc3multi_own_page b.mmc3 slot in
+    let first = mmc3port_reg b 0 in
+    let inside = bit_and own 15 + bit_and first 3 * 16 in
+    elim b.kind [
+        Mmc3PortKind.M260 ↦ mmc3port_prg_260 b slot own
+        | Mmc3PortKind.M313 ↦ mmc3port_prg_313 b own
+        | Mmc3PortKind.M333 ↦
+            cond (mmc3port_has b 0 16) (bit_and own 15 + bit_and first 12 * 4) (bit_and first 15 * 4 + slot)
+        | Mmc3PortKind.M353 ↦ mmc3port_prg_353 b slot own
+        | Mmc3PortKind.M370 ↦ mmc3port_joined own (cond (mmc3port_has b 0 32) 31 15) (bit_and first 56 * 2)
+        | Mmc3PortKind.M383 ↦ mmc3port_prg_383 b slot own
+        | Mmc3PortKind.M411 ↦ mmc3port_prg_411 b slot own
+        | Mmc3PortKind.M445 ↦ mmc3port_joined own (cond (mmc3port_has b 2 1) 15 31) (bit_and first 112)
+        | Mmc3PortKind.M455 ↦ mmc3port_prg_455 b slot own
+        | Mmc3PortKind.M467 ↦ mmc3port_prg_467 b slot own
+        | Mmc3PortKind.M456 ↦ inside
+        | Mmc3PortKind.M516 ↦ inside
+        | Mmc3PortKind.M545 ↦ mmc3port_prg_545 b own
+    ]
+
+-- ---- CHR: 1 KiB pages, from the page that the MMC3 has on its lines ----
+
+abbrev pub mmc3port_chr_260 : Mmc3Port → (low page : ℕ) → ℕ
+mmc3port_chr_260 b low page =
+    let base = bit_and (mmc3port_reg b 2) 127 in
+    let latched = mmc3port_reg b 3 in
+    let mode = bit_and (mmc3port_reg b 0) 7 in
+    cond (eqb mode 0 || eqb mode 2) (mmc3port_joined page 255 (base * 8))
+    (cond (eqb mode 1 || eqb mode 3) (mmc3port_joined page 127 (base * 8))
+    (cond (eqb mode 6) ((bit_and base 126 + bit_and latched 1) * 8 + low)
+    (cond (eqb mode 7) ((bit_and base 124 + bit_and latched 3) * 8 + low)
+    (base * 8 + low))))
+
+abbrev pub mmc3port_chr_467 : Mmc3Port → (low page : ℕ) → ℕ
+mmc3port_chr_467 b low page =
+    cond (mmc3port_has b 0 64) (page * 2 + bit_and low 1 + 512) (bit_and page 252 * 2 + low)
+
+-- The address that the MMC3 sees the PPU at.
+abbrev pub mmc3port_wired_ppu : Mmc3Port → (addr : ℕ) → ℕ
+mmc3port_wired_ppu b addr =
+    elim b.kind [ Mmc3PortKind.M467 ↦ bit_and addr 4096 + bit_and addr 2048 / 2 | _ ↦ addr ]
+
+-- The page of CHR ROM when the MMC3 has `page` on its lines.
+abbrev pub mmc3port_chr_place : Mmc3Port → (page addr : ℕ) → ℕ
+mmc3port_chr_place b page addr =
+    let low = bit_and (addr / 1024) 7 in
+    let first = mmc3port_reg b 0 in
+    let second = mmc3port_reg b 1 in
+    let submapper = mmc3port_reg b 7 in
+    let a17 = cond (mmc3port_has b 1 2) (bit_and page 128) (bit_and second 4 * 32) in
+    let two = bit_and page 127 + bit_and first 12 * 32 in
+    let four = bit_and page 127 + bit_and first 3 * 128 in
+    elim b.kind [
+        Mmc3PortKind.M260 ↦ mmc3port_chr_260 b low page
+        | Mmc3PortKind.M313 ↦
+            cond (eqb submapper 2 || eqb submapper 3) (page + bit_and first 3 * 256) four
+        | Mmc3PortKind.M333 ↦ two
+        | Mmc3PortKind.M516 ↦ two
+        | Mmc3PortKind.M353 ↦ four
+        | Mmc3PortKind.M456 ↦ four
+        | Mmc3PortKind.M370 ↦
+            mmc3port_joined page (cond (mmc3port_has b 0 4) 255 127) (bit_and first 7 * 128)
+        | Mmc3PortKind.M383 ↦ bit_and page 127 + bit_and first 48 * 8
+        | Mmc3PortKind.M411 ↦ bit_and page 127 + a17 + bit_and first 16 * 16
+        | Mmc3PortKind.M445 ↦
+            mmc3port_joined page (cond (mmc3port_has b 2 8) 127 255) (bit_and second 112 * 8)
+        | Mmc3PortKind.M455 ↦
+            mmc3port_joined page (cond (mmc3port_has b 0 2) 255 127) (mmc3port_outer_455 b * 8)
+        | Mmc3PortKind.M467 ↦ mmc3port_chr_467 b low page
+        | Mmc3PortKind.M545 ↦
+            cond (mmc3port_has b 0 4) (bit_and page 127) (bit_and page 63 + 64) + bit_and first 3 * 128
+    ]
+
+abbrev pub mmc3port_chr_page : Mmc3Port → (addr : ℕ) → ℕ
+mmc3port_chr_page b addr =
+    mmc3port_chr_place b (mmc3_chr_bank b.mmc3 (mmc3port_wired_ppu b addr)) addr
+
+-- Whether RAM that nothing banks answers when the MMC3 has `page` on its lines.
+abbrev pub mmc3port_ram_at : Mmc3Port → (page : ℕ) → Bool
+mmc3port_ram_at b page =
+    elim b.kind [
+        Mmc3PortKind.M353 ↦
+            eqb (bit_and (mmc3port_reg b 0) 3) 2 && not (eqb (bit_and page 128) 0)
+        | _ ↦ false
+    ]
+
+abbrev pub mmc3port_plain_chr_ram : Mmc3Port → (addr : ℕ) → Bool
+mmc3port_plain_chr_ram b addr = mmc3port_ram_at b (mmc3_chr_bank b.mmc3 addr)
+
+-- The byte at `addr` when the MMC3 puts `page`, or `wired` for the address that it sees, on its
+-- CHR lines.
+abbrev pub mmc3port_chr_at : Mmc3Port → (chr chr_ram : List ℕ) → (page wired addr : ℕ) → ℕ
+mmc3port_chr_at b chr chr_ram page wired addr =
+    cond (mmc3port_ram_at b page) (read_chr [] chr_ram 8192 0 addr)
+        (read_chr chr chr_ram 1024 (mmc3port_chr_place b wired addr) addr)
+
+abbrev pub mmc3port_ppu_read_chr : Mmc3Port → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+mmc3port_ppu_read_chr b chr chr_ram addr =
+    mmc3port_chr_at b chr chr_ram (mmc3_chr_bank b.mmc3 addr)
+        (mmc3_chr_bank b.mmc3 (mmc3port_wired_ppu b addr)) addr
+
+abbrev pub mmc3port_ppu_write_chr : Mmc3Port → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc3port_ppu_write_chr b chr chr_ram addr byte =
+    cond (mmc3port_plain_chr_ram b addr) (write_chr [] chr_ram 8192 0 addr byte)
+        (write_chr chr chr_ram 1024 (mmc3port_chr_page b addr) addr byte)
+
+-- ---- Nametables ----
+
+abbrev pub mmc3port_wired_ciram : Mmc3Port → Bool
+mmc3port_wired_ciram b =
+    elim b.kind [
+        Mmc3PortKind.M353 ↦ eqb (bit_and (mmc3port_reg b 0) 3) 0
+        | Mmc3PortKind.M370 ↦ eqb (bit_and (mmc3port_reg b 0) 7) 1
+        | _ ↦ false
+    ]
+
+-- The arrangement when the MMC3 makes `own`.
+abbrev pub mmc3port_arranged : Mmc3Port → Arrangement → Arrangement
+mmc3port_arranged b own =
+    let side = λ (horizontal : Bool). cond horizontal Arrangement.Horizontal Arrangement.Vertical in
+    elim b.kind [
+        Mmc3PortKind.M260 ↦ cond (not (mmc3port_has b 0 4)) own (side (mmc3port_has b 3 4))
+        | Mmc3PortKind.M467 ↦ side (mmc3port_has b 0 128)
+        | _ ↦ own
+    ]
+
+abbrev pub mmc3port_arrangement : Mmc3Port → Arrangement
+mmc3port_arrangement b = mmc3port_arranged b (mmc3_arrangement b.mmc3)
+
+-- Where a nametable address falls when the MMC3 makes `own` and has `page` on its CHR lines.
+abbrev pub mmc3port_ciram_at : Mmc3Port → (own : Arrangement) → (page addr : ℕ) → ℕ
+mmc3port_ciram_at b own page addr =
+    cond (mmc3port_wired_ciram b)
+        (cond (not (eqb (bit_and page 128) 0)) 1024 0 + bit_and addr 1023)
+        (ciram_index (mmc3port_arranged b own) addr)
+
+abbrev pub mmc3port_ciram_index : Mmc3Port → (addr : ℕ) → ℕ
+mmc3port_ciram_index b addr =
+    mmc3port_ciram_at b (mmc3_arrangement b.mmc3) (mmc3_chr_bank b.mmc3 addr) addr
+
+-- ---- CPU reads ----
+
+abbrev pub mmc3port_read_rom : (prg : List ℕ) → (page addr : ℕ) → Option ℕ
+mmc3port_read_rom prg page addr =
+    cond (eqb (length prg) 0) None (get_elem? prg (bank_offset (length prg) 8192 page addr))
+
+abbrev pub mmc3port_pads : Mmc3Port → (addr : ℕ) → Option ℕ
+mmc3port_pads b addr =
+    let open_bus = (addr / 256) % 256 in
+    elim b.kind [
+        Mmc3PortKind.M260 ↦ cond (eqb (bit_and addr 61443) 20480) (Some (bit_and open_bus 252)) None
+        | Mmc3PortKind.M370 ↦ cond (eqb (bit_and addr 61440) 20480) (Some (bit_and open_bus 127)) None
+        | _ ↦ None
+    ]
+
+abbrev pub mmc3port_low_rom : Mmc3Port → (addr : ℕ) → Bool
+mmc3port_low_rom b addr =
+    elim b.kind [
+        Mmc3PortKind.M383 ↦ eqb (bit_and (mmc3port_reg b 0) 48) 48 && leb 24576 addr
+        | _ ↦ false
+    ]
+
+abbrev pub mmc3port_cpu_read : Mmc3Port → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+mmc3port_cpu_read b prg prg_ram addr =
+    cond (leb 32768 addr)
+        (mmc3port_read_rom prg (mmc3port_prg_page b (bit_and (addr / 8192) 3)) addr)
+    (cond (mmc3port_low_rom b addr)
+        (mmc3port_read_rom prg (bit_and (mmc3multi_own_page b.mmc3 3) 11 + 48) addr)
+    (cond (leb 24576 addr) (mmc3_cpu_read b.mmc3 prg prg_ram addr) (mmc3port_pads b addr)))
+
+abbrev pub mmc3port_cpu_read_ack : Mmc3Port → (addr : ℕ) → Mmc3Port
+mmc3port_cpu_read_ack b addr =
+    let kept = mmc3port_a16_383 b (bit_and (addr / 8192) 1) % 256 in
+    elim b.kind [
+        Mmc3PortKind.M383 ↦
+            cond (eqb (bit_and addr 49152) 32768 && eqb (bit_and (mmc3port_reg b 0) 48) 0)
+                (mmc3port_set b 1 kept) b
+        | _ ↦ b
+    ]
+
+-- ---- CPU writes ----
+
+abbrev pub mmc3port_outer : Mmc3Port → (addr : ℕ) → Bool
+mmc3port_outer b addr =
+    let fives = eqb (bit_and addr 61440) 20480 in
+    let ports = eqb (bit_and addr 57600) 16640 in
+    elim b.kind [
+        Mmc3PortKind.M260 ↦ leb 32768 addr || (fives && not (mmc3port_has b 0 128))
+        | Mmc3PortKind.M313 ↦ false
+        | Mmc3PortKind.M333 ↦ eqb (bit_and addr 36864) 36864
+        | Mmc3PortKind.M353 ↦ eqb (bit_and addr 40959) 32896
+        | Mmc3PortKind.M370 ↦ fives
+        | Mmc3PortKind.M383 ↦ eqb (bit_and addr 33024) 33024
+        | Mmc3PortKind.M411 ↦ fives
+        | Mmc3PortKind.M445 ↦ fives && not (mmc3port_has b 3 32)
+        | Mmc3PortKind.M455 ↦ ports
+        | Mmc3PortKind.M456 ↦ ports
+        | Mmc3PortKind.M467 ↦ eqb (bit_and addr 61440) 36864
+        | Mmc3PortKind.M516 ↦ eqb (bit_and addr 32784) 32784
+        | Mmc3PortKind.M545 ↦ eqb (bit_and addr 61728) 61728
+    ]
+
+-- Whether the MMC3 misses the writes that reach the board's own registers.
+abbrev pub mmc3port_apart : Mmc3Port → Bool
+mmc3port_apart b =
+    elim b.kind [
+        Mmc3PortKind.M333 ↦ true
+        | Mmc3PortKind.M467 ↦ true
+        | Mmc3PortKind.M516 ↦ true
+        | _ ↦ false
+    ]
+
+abbrev pub mmc3port_write_outer : Mmc3Port → (addr byte : ℕ) → Mmc3Port
+mmc3port_write_outer b addr byte =
+    let which = bit_and addr 3 in
+    elim b.kind [
+        Mmc3PortKind.M260 ↦
+            cond (leb 32768 addr) (mmc3port_set b 3 byte)
+            (cond (not (eqb which 3)) (mmc3port_set b which byte) b)
+        | Mmc3PortKind.M353 ↦ mmc3port_set b 0 (bit_and (addr / 8192) 3)
+        | Mmc3PortKind.M370 ↦ mmc3port_set b 0 (bit_and addr 255)
+        | Mmc3PortKind.M383 ↦ mmc3port_set b 0 (bit_and (addr / 2048) 4 + bit_and addr 48)
+        | Mmc3PortKind.M411 ↦ mmc3port_set b (bit_and addr 1) byte
+        | Mmc3PortKind.M445 ↦ mmc3port_set b which byte
+        | Mmc3PortKind.M455 ↦ mmc3port_set (mmc3port_set b 0 (bit_and addr 255)) 1 byte
+        | Mmc3PortKind.M516 ↦ mmc3port_set b 0 (bit_and addr 15)
+        | _ ↦ mmc3port_set b 0 byte
+    ]
+
+abbrev pub mmc3port_wired_data : Mmc3Port → (addr byte : ℕ) → ℕ
+mmc3port_wired_data b addr byte =
+    elim b.kind [
+        Mmc3PortKind.M467 ↦ cond (eqb (bit_and addr 57345) 32768) (bit_and byte 63) byte
+        | _ ↦ byte
+    ]
+
+abbrev pub mmc3port_cpu_write_board : Mmc3Port → (addr byte : ℕ) → Mmc3Port
+mmc3port_cpu_write_board b addr byte =
+    let outer = mmc3port_outer b addr in
+    record (cond outer (mmc3port_write_outer b addr byte) b) {
+        mmc3 = cond (outer && mmc3port_apart b) b.mmc3
+            (mmc3_cpu_write_board b.mmc3 addr (mmc3port_wired_data b addr byte));
+    }
+
+abbrev pub mmc3port_cpu_write_ram : Mmc3Port → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc3port_cpu_write_ram b prg_ram addr byte =
+    cond (mmc3port_outer b addr && mmc3port_apart b) prg_ram
+        (mmc3_cpu_write_ram b.mmc3 prg_ram addr (mmc3port_wired_data b addr byte))
+
+abbrev pub mmc3port_irq : Mmc3Port → Bool
+mmc3port_irq b = mmc3_irq b.mmc3
+
+abbrev pub mmc3port_cpu_clock : Mmc3Port → Mmc3Port
+mmc3port_cpu_clock b = record b { mmc3 = mmc3_cpu_clock b.mmc3 }
+
+abbrev pub mmc3port_ppu_addr : Mmc3Port → (addr : ℕ) → Mmc3Port
+mmc3port_ppu_addr b addr =
+    record b { mmc3 = mmc3_ppu_addr b.mmc3 addr; place = bit_and (addr / 1024) 7 }
