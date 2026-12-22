@@ -3,8 +3,9 @@
 Nobody has described these boards, so there is no page to work a row out from. Each line of ROWS is a
 chain of register writes and what another emulator, FCEUmm, showed after each: up to 592 and for 599 and
 603 its libretro core ran an image with these writes; the others (466, and 606 and up) are worked out by a
-second reading of its source, and the core showed the same as ratnes for all of them but 466, which it
-refuses, in 180 images of random writes. So these rows pin that ratnes does what FCEUmm does. They say nothing about a cartridge.
+second reading of its source, and the core showed the same as ratnes for all of them but 466, on which
+it crashes, in 180 images of random writes. So these rows pin that ratnes does what FCEUmm does. They say
+nothing about a cartridge.
 """
 import re
 import subprocess
