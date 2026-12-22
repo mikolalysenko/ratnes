@@ -1,0 +1,551 @@
+//! Multicarts, and a few other boards, that keep an outer bank or a mode in a register of its
+//! own beside the latch of the game's board.
+//!
+//! Each number's page is https://www.nesdev.org/wiki/INES_Mapper_NNN for 031, 122, 166, 167, 236
+//! (which is 390 too) and 237, and https://www.nesdev.org/wiki/NES_2.0_Mapper_NNN for 274, 286,
+//! 289, 293, 294, 310, 314, 319, 320, 324, 332, 335, 336, 337, 350, 389, 396, 403, 434, 437, 439,
+//! 470, 487, 493, 521 and 533.
+#![dialect(Rust)]
+
+use super::{Arrangement, last_bank, read_chr, write_chr};
+use super::menu::{choose, unrom};
+use crate::Mirroring;
+
+const CHR_2K: usize = 2048;
+
+/// How the registers are wired, named after the iNES mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OuterKind {
+    M31,
+    M122,
+    /// 167 with its image's banks in another order.
+    M166,
+    M167,
+    M236,
+    /// With CHR RAM: the first latch holds an outer PRG bank in place of the CHR bank.
+    M236Ram,
+    M237,
+    M274,
+    M286,
+    M289,
+    M293,
+    M294,
+    M310,
+    M314,
+    M319,
+    M320,
+    M324,
+    M332,
+    M335,
+    M336,
+    /// Submapper 1: M1K30, with bus conflicts.
+    M336Conflict,
+    /// Submapper 2: D3 is the mirroring.
+    M336Low,
+    M337,
+    M350,
+    M389,
+    /// Submapper 0: either of the two mirroring bits.
+    M396,
+    /// Submapper 1: YY850437C.
+    M396Jy,
+    /// Submapper 2: GN-51.
+    M396Gn,
+    /// Submapper 3: 8030, whose outer register is at $8000-$BFFF.
+    M396Low,
+    M403,
+    M434,
+    M437,
+    M439,
+    M470,
+    M487,
+    M493,
+    M521,
+    M533,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Outer {
+    pub kind: OuterKind,
+    /// 0 and 1: address lines latched. 2: the byte last written to the game's own latch.
+    /// 3 to 6: the board's other registers, in the order of their addresses (337 and 350 have
+    /// A13 of the last write to $C000-$FFFF in 5, 274 has A14 of the last one to $A000-$FFFF
+    /// there). 7: what the solder pads say. 8 to 15: bank registers: 31's eight PRG banks, 122's
+    /// two CHR banks, 286's four CHR and four PRG banks.
+    pub regs: [u8; 16],
+}
+
+fn kind_of_336(first: bool, second: bool) -> OuterKind
+    ensures sem { result ≡ specs.outer_kind_of_336 first second }
+{
+    if first {
+        OuterKind::M336Conflict
+    } else if second {
+        OuterKind::M336Low
+    } else {
+        OuterKind::M336
+    }
+}
+
+fn kind_of_396(nes2: bool, submapper: u8) -> OuterKind
+    ensures sem { result ≡ specs.outer_kind_of_396 nes2 submapper }
+{
+    if !nes2 {
+        OuterKind::M396
+    } else {
+        match submapper {
+            1 => OuterKind::M396Jy,
+            2 => OuterKind::M396Gn,
+            3 => OuterKind::M396Low,
+            _ => OuterKind::M396,
+        }
+    }
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn outer_kind(mapper: u16, nes2: bool, submapper: u8, chr_len: usize) -> Option<OuterKind>
+    ensures sem { result ≡ specs.outer_kind mapper nes2 submapper chr_len }
+{
+    match mapper {
+        31 => Some(OuterKind::M31),
+        122 => Some(OuterKind::M122),
+        166 => Some(OuterKind::M166),
+        167 => Some(OuterKind::M167),
+        236 | 390 => if chr_len == 0 { Some(OuterKind::M236Ram) } else { Some(OuterKind::M236) },
+        237 => Some(OuterKind::M237),
+        274 => Some(OuterKind::M274),
+        286 => Some(OuterKind::M286),
+        289 => Some(OuterKind::M289),
+        293 => Some(OuterKind::M293),
+        294 => Some(OuterKind::M294),
+        310 => Some(OuterKind::M310),
+        314 => Some(OuterKind::M314),
+        319 => Some(OuterKind::M319),
+        320 => Some(OuterKind::M320),
+        324 => Some(OuterKind::M324),
+        332 => Some(OuterKind::M332),
+        335 => Some(OuterKind::M335),
+        336 => Some(kind_of_336(nes2 && submapper == 1, nes2 && submapper == 2)),
+        337 => Some(OuterKind::M337),
+        350 => Some(OuterKind::M350),
+        389 => Some(OuterKind::M389),
+        396 => Some(kind_of_396(nes2, submapper)),
+        403 => Some(OuterKind::M403),
+        434 => Some(OuterKind::M434),
+        437 => Some(OuterKind::M437),
+        439 => Some(OuterKind::M439),
+        470 => Some(OuterKind::M470),
+        487 => Some(OuterKind::M487),
+        493 => Some(OuterKind::M493),
+        521 => Some(OuterKind::M521),
+        533 => Some(OuterKind::M533),
+        _ => None,
+    }
+}
+
+impl Outer {
+    /// The pages give the start of 31, 286, 314 and those that a reset clears. UNPINNED: 0 for
+    /// the registers of the rest, and that 286's cartridges have their first pad connected,
+    /// without which no write to its PRG registers would count.
+    pub fn new(kind: OuterKind) -> Outer
+        ensures sem { result ≡ specs.outer_new kind }
+    {
+        let regs = match kind {
+            OuterKind::M31 => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255],
+            OuterKind::M286 => [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 15, 15, 15, 15],
+            OuterKind::M314 => [0, 0, 0, 0x80, 0x43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            _ => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        Outer { kind, regs }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.outer_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.outer_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// The console's reset, where the page says that it clears the registers. It clears one of
+    /// 324's two latches, and 470's outer register but not its bank.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.outer_reset self.old }
+    {
+        match self.kind {
+            OuterKind::M237 | OuterKind::M274 | OuterKind::M310 | OuterKind::M332 | OuterKind::M439 => {
+                self.regs[0] = 0;
+                self.regs[2] = 0;
+                self.regs[3] = 0;
+                self.regs[4] = 0;
+                self.regs[5] = 0;
+            }
+            OuterKind::M324 | OuterKind::M470 => self.regs[3] = 0,
+            _ => {}
+        }
+    }
+
+    /// 166 and 167: the bank is the exclusive or of two registers.
+    fn bank_167(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_167 self.now upper }
+    {
+        let bank = (((self.reg(3) ^ self.reg(4)) & 0x10) << 1) | ((self.reg(5) ^ self.reg(6)) & 0x1F);
+        let old = match self.kind {
+            OuterKind::M166 => true,
+            _ => false,
+        };
+        match (self.reg(4) >> 2) & 0x03 {
+            0 => if upper { if old { 7 } else { 0x20 } } else { bank },
+            1 => if upper { bank } else { 0x1F },
+            _ => choose(true, bank, upper != !old),
+        }
+    }
+
+    /// 236: D5-D4 of the second latch are the mode.
+    fn bank_236(&self, bank: usize, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_236 self.now bank upper }
+    {
+        let mode = (self.reg(1) >> 4) & 0x03;
+        if mode < 2 { unrom(bank, upper) } else { choose(mode == 2, bank, upper) }
+    }
+
+    /// 274: an extra ROM of 16 or 64 KiB lies behind the 2 MiB of the main one, and is in the
+    /// lower half until a write to $C000-$FFFF.
+    fn bank_274(&self, len: usize, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_274 self.now len upper }
+    {
+        let inner = self.reg(3) & 0x0F;
+        if upper {
+            self.reg(4) & 0x7F
+        } else if self.reg(5) != 0 || len <= 0x200000 {
+            (self.reg(4) & 0x70) | inner
+        } else if len <= 0x204000 {
+            128
+        } else {
+            128 + (inner & 0x03)
+        }
+    }
+
+    fn bank_289(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_289 self.now upper }
+    {
+        let bank = self.reg(4) & 0x7F;
+        match self.reg(3) & 0x03 {
+            0 => bank,
+            1 => choose(true, bank, upper),
+            2 => unrom((bank & 0x78) | (self.reg(2) & 0x07), upper),
+            _ => bank | 0x07,
+        }
+    }
+
+    /// 293: the two registers' addresses overlap at $8000-$9FFF.
+    fn bank_293(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_293 self.now upper }
+    {
+        let second = self.reg(4);
+        let bank = ((second & 0x01) << 5) | ((second >> 1) & 0x18) | (self.reg(3) & 0x07);
+        if upper && (self.reg(3) & 0x08) == 0 { bank | 0x07 } else { choose((second & 0x40) != 0, bank, upper) }
+    }
+
+    /// 314. UNPINNED: that the upper half's bank ends in 7 in UNROM mode whatever $5001 says.
+    fn bank_314(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_314 self.now upper }
+    {
+        let first = self.reg(3);
+        let second = self.reg(4);
+        let bank = ((first & 0x01) << 7) | ((second & 0x3F) << 1) | ((second >> 6) & 0x01);
+        if (first & 0x80) == 0 {
+            unrom((bank & 0xF8) | (self.reg(2) & 0x07), upper)
+        } else {
+            choose((second & 0x80) != 0, bank, upper)
+        }
+    }
+
+    /// 320. UNPINNED: that the lowest outer line counts for nothing in the 256 KiB mode.
+    fn bank_320(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_320 self.now upper }
+    {
+        let outer = self.reg(0);
+        let data = self.reg(2);
+        if (outer & 0x10) != 0 {
+            unrom(((outer & 0x0F) << 3) | (data & 0x07), upper)
+        } else {
+            ((outer & 0x0E) << 3) | (if upper { 15 } else { data & 0x0F })
+        }
+    }
+
+    /// 389: four banks of 16 KiB with the last one fixed, or 32 KiB.
+    fn bank_389(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_389 self.now upper }
+    {
+        let outer = (self.reg(3) >> 2) & 0x1E;
+        if (self.reg(4) & 0x02) == 0 {
+            choose(true, outer, upper)
+        } else {
+            (outer & 0x1C) | (if upper { 3 } else { (self.reg(5) >> 2) & 0x03 })
+        }
+    }
+
+    /// 439: $6001 says which of the three highest lines come from $6000.
+    fn bank_439(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_439 self.now upper }
+    {
+        let mask = (self.reg(4) >> 1) & 0x38;
+        let inner = if upper { 0x3F } else { self.reg(2) & 0x3F };
+        (inner & (0x3F ^ mask)) | ((self.reg(3) >> 1) & mask)
+    }
+
+    /// 487: whether a game of the second and third chips is in place, with Color Dreams' register.
+    pub fn dreams(&self) -> bool
+        ensures sem { result ≡ specs.outer_dreams self.now }
+    {
+        (self.reg(3) & 0x20) != 0
+    }
+
+    fn bank_487(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank_487 self.now upper }
+    {
+        let outer = self.reg(3);
+        let dreams = self.dreams();
+        let low = if (outer & 0x40) == 0 {
+            outer & 0x01
+        } else if dreams {
+            self.reg(2) & 0x01
+        } else {
+            (self.reg(4) >> 3) & 0x01
+        };
+        let bank = if dreams { 32 + ((outer & 0x1E) << 1) } else { (outer & 0x0E) << 1 };
+        choose(true, bank + (low << 1), upper)
+    }
+
+    /// The boards with one outer register and one inner latch.
+    fn simple_bank(&self, len: usize, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_simple_bank self.now len upper }
+    {
+        let data = self.reg(2);
+        let first = self.reg(3);
+        match self.kind {
+            OuterKind::M294 => unrom(((first & 0x0F) << 3) | (data & 0x07), upper),
+            OuterKind::M324 => unrom(((first >> 1) & 0x38) | (data & 0x07), upper),
+            OuterKind::M336 | OuterKind::M336Conflict | OuterKind::M336Low => unrom(data & 0x3F, upper),
+            OuterKind::M396 | OuterKind::M396Jy | OuterKind::M396Gn | OuterKind::M396Low | OuterKind::M434 => {
+                unrom(((first & 0x07) << 3) | (data & 0x07), upper)
+            }
+            OuterKind::M437 => unrom(((self.reg(0) & 0x07) << 3) | (data & 0x07), upper),
+            OuterKind::M439 => self.bank_439(upper),
+            OuterKind::M470 => choose(true, (first << 4) | ((data & 0x07) << 1), upper),
+            OuterKind::M487 => self.bank_487(upper),
+            OuterKind::M493 => choose(true, ((first & 0x0F) << 2) | ((data & 0x01) << 1), upper),
+            // UNPINNED: four bits of bank, as the page's diagram has it; its text names five.
+            OuterKind::M521 => if upper { last_bank(len, 16384) } else { first & 0x0F },
+            // 122 and 533: 32 KiB.
+            _ => choose(true, 0, upper),
+        }
+    }
+
+    /// The 16 KiB bank number in the lower or the upper half of $8000-$FFFF.
+    pub fn bank(&self, len: usize, upper: bool) -> usize
+        ensures sem { result ≡ specs.outer_bank self.now len upper }
+    {
+        let lines = self.reg(0);
+        let data = self.reg(2);
+        let first = self.reg(3);
+        let second = self.reg(4);
+        match self.kind {
+            OuterKind::M166 | OuterKind::M167 => self.bank_167(upper),
+            OuterKind::M236 => self.bank_236(self.reg(1) & 0x0F, upper),
+            OuterKind::M236Ram => self.bank_236(((lines & 0x07) << 3) | (self.reg(1) & 0x07), upper),
+            // UNPINNED: A2 is taken to be the highest of the three outer lines.
+            OuterKind::M237 => {
+                let bank = ((lines & 0x04) << 3) | (data & 0x1F);
+                if upper && (data & 0x80) == 0 { bank | 0x07 } else { choose((data & 0x40) != 0, bank, upper) }
+            }
+            OuterKind::M274 => self.bank_274(len, upper),
+            OuterKind::M289 => self.bank_289(upper),
+            OuterKind::M293 => self.bank_293(upper),
+            OuterKind::M310 => {
+                let bank = ((lines & 0x0C) << 4) | (first & 0x3F);
+                if (lines & 0x03) == 1 { unrom(bank, upper) } else { choose((lines & 0x03) == 0, bank, upper) }
+            }
+            OuterKind::M314 => self.bank_314(upper),
+            OuterKind::M319 => choose((second & 0x40) != 0, ((second >> 2) & 0x06) | ((second >> 5) & 0x01), upper),
+            OuterKind::M320 => self.bank_320(upper),
+            OuterKind::M332 => choose((first & 0x08) == 0, ((first >> 3) & 0x08) | (first & 0x07), upper),
+            OuterKind::M335 => choose((second & 0x10) == 0, ((second & 0x07) << 1) | ((second >> 3) & 0x01), upper),
+            OuterKind::M337 => {
+                let bank = (first & 0x18) | (data & 0x07);
+                if (first & 0x80) != 0 { unrom(bank, upper) } else { choose((first & 0x40) != 0, bank, upper) }
+            }
+            // The second 512 KiB answer in UNROM mode only.
+            OuterKind::M350 => {
+                let bank = (first & 0x18) | (data & 0x07);
+                if (first & 0x40) != 0 {
+                    unrom((first & 0x20) | bank, upper)
+                } else {
+                    choose((first & 0x20) != 0, bank, upper)
+                }
+            }
+            OuterKind::M389 => self.bank_389(upper),
+            OuterKind::M403 => choose((self.reg(5) & 0x01) == 0, (first >> 1) & 0x3F, upper),
+            _ => self.simple_bank(len, upper),
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM at `addr` ($8000-$FFFF), for all but 31. No board here has
+    /// more than 12 lines of 16 KiB bank number.
+    pub fn page(&self, len: usize, addr: u16) -> usize
+        ensures sem { result ≡ specs.outer_page self.now len addr }
+    {
+        let quarter = ((addr as usize) >> 13) & 0x01;
+        let twice = (self.bank(len, addr >= 0xC000) & 0xFFF) * 2;
+        match self.kind {
+            OuterKind::M286 => self.reg(12 + (((addr as usize) >> 13) & 0x03)) & 0x0F,
+            // Mode 2 shows one page of 8 KiB four times.
+            OuterKind::M310 => if (self.reg(0) & 0x03) == 2 { twice + (self.reg(3) >> 7) } else { twice + quarter },
+            _ => twice + quarter,
+        }
+    }
+
+    /// 332: D5 and D4 of the second register take a CHR line each from it, not from the latch.
+    fn chr_332(&self) -> usize
+        ensures sem { result ≡ specs.outer_chr_332 self.now }
+    {
+        let second = self.reg(4);
+        let data = self.reg(2);
+        let low = if (second & 0x10) != 0 { second & 0x01 } else { data & 0x01 };
+        let middle = if (second & 0x20) != 0 { second & 0x02 } else { data & 0x02 };
+        ((self.reg(3) >> 3) & 0x08) | (second & 0x04) | middle | low
+    }
+
+    fn chr_487(&self) -> usize
+        ensures sem { result ≡ specs.outer_chr_487 self.now }
+    {
+        let outer = self.reg(3);
+        let dreams = self.dreams();
+        let inner = if dreams { (self.reg(2) >> 4) & 0x07 } else { self.reg(4) & 0x07 };
+        let bank = if (outer & 0x40) == 0 { ((outer & 0x01) << 2) | (inner & 0x03) } else { inner };
+        if dreams { 64 + (((outer & 0x1E) << 2) | bank) } else { ((outer & 0x0E) << 2) | bank }
+    }
+
+    /// The 8 KiB CHR bank, of the boards that have whole ones.
+    fn chr_bank(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.outer_chr_bank self.now }
+    {
+        let data = self.reg(2);
+        let first = self.reg(3);
+        match self.kind {
+            OuterKind::M236 => self.reg(0) & 0x0F,
+            OuterKind::M310 => data & 0x03,
+            OuterKind::M314 => ((self.reg(5) & 0x0F) << 2) | ((first >> 1) & 0x03),
+            OuterKind::M319 => first >> 4,
+            OuterKind::M332 => self.chr_332() & 0xFF,
+            OuterKind::M335 => first & 0x0F,
+            OuterKind::M389 => ((self.reg(4) >> 1) & 0x1C) | (self.reg(5) & 0x03),
+            OuterKind::M403 => self.reg(4) & 0x03,
+            OuterKind::M487 => self.chr_487() & 0xFF,
+            OuterKind::M493 => ((first & 0x0F) << 3) | ((data >> 4) & 0x07),
+            OuterKind::M533 => (data >> 4) & 0x01,
+            _ => 0,
+        }
+    }
+
+    /// The 2 KiB page of CHR at `addr` ($0000-$1FFF).
+    pub fn chr_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.outer_chr_page self.now addr }
+    {
+        let quarter = ((addr as usize) >> 11) & 0x03;
+        match self.kind {
+            OuterKind::M122 => (self.reg(8 + (quarter >> 1)) & 0x07) * 2 + (quarter & 0x01),
+            OuterKind::M286 => self.reg(8 + quarter) & 0x0F,
+            _ => self.chr_bank() * 4 + quarter,
+        }
+    }
+
+    /// Whether PPU A11 is the nametables' A10, on the boards that decide it.
+    fn horizontal(&self) -> bool
+        ensures sem { result ≡ specs.outer_horizontal self.now }
+    {
+        let lines = self.reg(0);
+        let data = self.reg(2);
+        let first = self.reg(3);
+        let second = self.reg(4);
+        match self.kind {
+            // "Vertical arrangement", which is horizontal mirroring.
+            OuterKind::M166 | OuterKind::M167 | OuterKind::M286 => (first & 0x01) != 0,
+            OuterKind::M236 | OuterKind::M236Ram => (lines & 0x20) != 0,
+            OuterKind::M237 => (data & 0x20) == 0,
+            OuterKind::M274 | OuterKind::M294 | OuterKind::M332 => (first & 0x10) != 0,
+            OuterKind::M289 => (first & 0x08) != 0,
+            OuterKind::M293 => (second & 0x80) != 0,
+            // UNPINNED: as on mapper 15, which it extends; the page doesn't say which is which.
+            OuterKind::M310 | OuterKind::M396Jy => (first & 0x40) != 0,
+            OuterKind::M314 | OuterKind::M337 | OuterKind::M396Gn | OuterKind::M396Low => (first & 0x20) != 0,
+            OuterKind::M319 => (second & 0x80) == 0,
+            OuterKind::M335 => (second & 0x20) != 0,
+            OuterKind::M336 | OuterKind::M336Conflict => (data & 0x20) != 0,
+            OuterKind::M336Low => (data & 0x08) != 0,
+            OuterKind::M350 | OuterKind::M487 => (first & 0x80) != 0,
+            OuterKind::M389 => (first & 0x01) != 0,
+            OuterKind::M396 => (first & 0x60) != 0,
+            OuterKind::M403 => (self.reg(5) & 0x10) != 0,
+            OuterKind::M434 => (first & 0x20) == 0,
+            OuterKind::M437 => (lines & 0x08) != 0,
+            // 439.
+            _ => (data & 0x80) != 0,
+        }
+    }
+
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+        ensures sem { result ≡ specs.outer_arrangement self.now header }
+    {
+        match self.kind {
+            OuterKind::M31 | OuterKind::M122 | OuterKind::M320 | OuterKind::M324 | OuterKind::M493 | OuterKind::M521
+            | OuterKind::M533 => match header {
+                Mirroring::Horizontal => Arrangement::Horizontal,
+                Mirroring::Vertical => Arrangement::Vertical,
+                Mirroring::FourScreen => Arrangement::FourScreen,
+            },
+            // As on AxROM.
+            OuterKind::M470 => {
+                if (self.reg(2) & 0x10) != 0 { Arrangement::SingleUpper } else { Arrangement::SingleLower }
+            }
+            _ => if self.horizontal() { Arrangement::Horizontal } else { Arrangement::Vertical },
+        }
+    }
+
+    /// Whether writes to CHR RAM are switched off.
+    pub fn chr_protected(&self) -> bool
+        ensures sem { result ≡ specs.outer_chr_protected self.now }
+    {
+        let first = self.reg(3);
+        match self.kind {
+            OuterKind::M289 => (first & 0x04) != 0,
+            OuterKind::M310 => (self.reg(0) & 0x03) == 0 || (self.reg(0) & 0x03) == 3,
+            OuterKind::M337 => (first & 0x80) == 0 || self.reg(5) != 0,
+            OuterKind::M350 => (first & 0x40) == 0,
+            _ => false,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.outer_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_2K, self.chr_page(addr), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.outer_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if !self.chr_protected() {
+            write_chr(chr, chr_ram, CHR_2K, self.chr_page(addr), addr, data);
+        }
+    }
+}
