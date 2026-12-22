@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`9`** (`nes::FORMAT_VERSION`).
+Format version: **`10`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `10`: J.Y. Company's ASIC (board tag `33` in `CART`) gained `mode`, `outer` and an MMC3, for mapper 394.
 - Version `9`: added `reset_wired` (`bool`) to `PPU\0`, in `save` and `key`.
 - Version `8`: `out_pipe` in `PPU\0` became two `u16`, each `<= 511`: the palette index of the pixel in front in bits 0-4, and the opaque pixel it covers in bits 5-8. `CART` gained board tags `20` and `21`.
 - Version `7`: added `Mmc3Revision::Mmc6` (`2`) and `mmc6_ram_protect` (`<= 15`) to MMC3 in `CART`; added `power_on_vblank` (`bool`, save only), `power_on_sprite_overflow` (`bool`, save only), and `oam_prerender_copy` (`bool`) to `PPU\0`.
@@ -185,7 +186,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `30`: multicarts around an MMC3 — kind tag (`u8`, `mmc3multi_kind_tag`), `regs` (`[u8; 8]`), then the MMC3 as in tag `4`
    - `31`: multicarts around an MMC3 with registers elsewhere — kind tag (`u8`, `mmc3port_kind_tag`), `regs` (`[u8; 8]`), `place` (`u8`), then the MMC3 as in tag `4`
    - `32`: clones of the MMC3 — kind tag (`u8`, `mmc3clone_kind_tag`), `regs` (`[u8; 16]`), `place` (`u8`), then the MMC3 as in tag `4`
-   - `33`: J.Y. Company's ASIC — kind tag (`u8`, `jy_kind_tag`), `regs` (`[u8; 16]`), `high` (`[u8; 16]`), `latches` (`u8`); the timer: `enabled` (`bool`), `mode`, `prescaler`, `counter`, `flip` (`u8`), `pending`, `a12` (`bool`); the multiplier: `factor` (`u8`), `moved` (`u16`), `rest` (`u8`), `product` (`u16`), `sum`, `test` (`u8`)
+   - `33`: J.Y. Company's ASIC — kind tag (`u8`, `jy_kind_tag`), `regs` (`[u8; 16]`), `high` (`[u8; 16]`), `latches` (`u8`); the timer: `enabled` (`bool`), `mode`, `prescaler`, `counter`, `flip` (`u8`), `pending`, `a12` (`bool`); the multiplier: `factor` (`u8`), `moved` (`u16`), `rest` (`u8`), `product` (`u16`), `sum`, `test` (`u8`); then, for mapper 394, `mode` and `outer` (`u8`) and an MMC3 as tag `4` has it
    - `34`: boards around a VRC2 or VRC4 — kind tag (`u8`, `vrcclone_kind_tag`), `regs` (`[u8; 16]`), `place` (`u8`), `count` (`u16`), then the VRC as in tag `12`
    - `35`: the 8025 and the AA6023 — kind tag (`u8`, `mmc3ext_kind_tag`), `regs` (`[u8; 16]`), `banks` (`[u8; 16]`), `place` (`u8`), then the MMC3 as in tag `4`
    - `36`: boards with a counter of their own — kind tag (`u8`, `counted_kind_tag`), `regs` (`[u8; 16]`), `banks` (`[u8; 16]`), `count` (`u16`), `step` (`u8`), `on` and `line` (`bool`), then the MMC3 as in tag `4`
