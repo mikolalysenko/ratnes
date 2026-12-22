@@ -34,7 +34,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 - `crates/cart/src/board/*.rt`: all 48 board modules (`event`, `nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
   `mmc5`, `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`,
   `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`, `latch`, `paged` with
-  `paged_write`, `paged_low`, `paged_rambo` and `paged_irq`, `ntbank` with `ntbank_write`, `ntbank_n163`, `ntbank_vrc6` and `ntbank_flash`,
+  `paged_write`, `paged_low`, `paged_rambo`, `paged_irq` and `paged_key`, `ntbank` with `ntbank_write`, `ntbank_n163`, `ntbank_vrc6` and `ntbank_flash`,
   `fcg` with `fcg_serial`, `mmc3x` with `mmc3x_write`, `multi` with `multi_write`,
   `disk` with `disk_write`, `menu` with `menu_write`, `outer` with `outer_write`, `mmc3multi` with `mmc3multi_write`,
   `mmc3port` with `mmc3port_write`, `mmc3clone` with `mmc3clone_write`, `jy` with `jy_units`, `vrcclone` with
@@ -55,7 +55,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `build_paged`, `build_ntbank`, `build_fcg`, `build_mmc3x`, `build_multi`,
   `build_disk`, `build_menu`, `build_outer`, `build_mmc3multi`, `build_mmc3port`, `build_mmc3clone`, `build_jy`, `build_vrcclone`, `build_mmc3ext`, `build_counted`, `build_autochr`, `build_mmc1multi`, `build_lone`, `build_multichip`, `build_mmc3vram`, `build_mmc3chip`, `build_vrc5`, `build_tilebank`, `build_pic`, `build_ramcart`, `least_prg_ram`, `sat_add_usize`, `initial_prg_ram_len`, `initial_chr_ram_len`, `initial_vram_len`,
-  `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, cpu_read, cpu_read_ack, ppu_reg_snoop,
+  `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, fit_chip, cpu_read, cpu_read_ack, ppu_reg_snoop,
   cpu_write, plain_read, ppu_read, ppu_write, ppu_addr, cpu_clock, irq, arrangement}`
 - `crates/cart/src/state.rt`: canonical savestate codec for all 48 board variants (tags 0..=47)
 
