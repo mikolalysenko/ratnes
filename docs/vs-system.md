@@ -1,0 +1,49 @@
+# The Vs. System
+
+Nintendo's arcade board is close to a home console: the same CPU, an RGB PPU, and on the controller ports a panel with coin slots
+and switches. ratnes has the board's own ROM sockets as mapper 99 ([docs/boards.md](boards.md)) and the panel. The RGB PPUs, the protection chips and a
+second CPU are still missing: issue [#38](https://github.com/mikolalysenko/ratnes/issues/38). Until then a picture has the
+home console's colours, and a game that swaps two PPU registers (2C05) doesn't run.
+
+## The panel
+
+An image whose header names the console gets a panel. `ratnes info` prints what the header says of it.
+
+```sh
+ratnes run GAME.nes --panel coin=120,coin=180 --frames 600 --png out.png
+ratnes run GAME.nes --panel dip=05,service=60-70 --frames 600
+ratnes run GAME.nes --movie IN.fm2 --force                  # command 16 of a frame drops a coin
+```
+
+| Item of `--panel` | What it does |
+|---|---|
+| `dip=HEX` | The eight DIP switches: bit 0 is switch 1, and a set bit a switch that is on. All are off by default |
+| `coin=FRAME`, `coin2=FRAME` | A coin falls through the first or the second slot as the frame begins |
+| `service=FIRST-LAST` | The service button is held through these frames |
+| `left`, `right` | Which stick the first player has, in place of what the header says |
+| `main` | The game runs on the board's first CPU |
+| `on` | None of these: a panel for an image whose header doesn't ask for one |
+
+It is a device beside the console, like the Arkanoid controller, so a savestate and a recording don't hold it, and `--panel` can't be used
+with them. `ratnes pipe`, `serve` and `search` have no panel yet: there the ports are a home console's.
+
+## What it is
+
+`crates/nes/src/vs.rt` makes the levels on the ports' lines, and [`crates/nes/specs/Vs.antt`](../crates/nes/specs/Vs.antt) is its specification.
+The bits are those of [the wiki](https://www.nesdev.org/wiki/Vs._System#Registers) and of [Nintendo's circuit diagram](https://nesdev.org/VSSCHEM.pdf).
+
+- Inverting buffers drive all eight lines, so nothing of the bus is left in a read of `$4016` or `$4017`. D1's input is open and reads 0.
+- **D7 of `$4016` is 1 on the second CPU**, whose buffer has that input grounded, and 0 on the first. A game for a single CPU runs on the second one:
+  [the watchdog listens to it](https://forums.nesdev.org/viewtopic.php?p=127463#p127463), and *Vs. Super Mario Bros.* has a dummy in the first
+  one's socket, which ties a pin to ground.
+- **The watchdog** resets the board if that CPU doesn't read `$4017` for a while. Six measurements on a board gave
+  [1.23 to 1.33 seconds](https://forums.nesdev.org/viewtopic.php?p=127443#p127443). It is `Panel::patience`, 1.28 s.
+- **A coin** holds its contact closed for [50 to 80 ms](https://forums.nesdev.org/viewtopic.php?p=127443#p127443), measured with eight coins. It is `Panel::fall`, 65 ms.
+- **The sticks** have the shift registers of home controllers, down to the 1 that follows the eighth button. The left one is on `$4017`. Games differ in which one
+  the first player has, and byte 15 of the header says it. Then the directions, A and B change places, and
+  [the panel's buttons don't](https://forums.nesdev.org/viewtopic.php?p=220654#p220654): button 1, which starts a game, is where Select is, and button 3 where Start is; 2 and 4 are those of `$4017`.
+
+`UNPINNED`: how long the watchdog holds the reset line, which nothing on the board can tell; that the service button doesn't bounce. The
+coin counter at `$4020` has no effect that a program could see, and is left out.
+
+`tests/test_vs_panel.py` has programs that read all of this. No image of a game was at hand, so no game has been run.

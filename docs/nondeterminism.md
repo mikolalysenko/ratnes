@@ -77,6 +77,8 @@ Outside the console:
 |---|---|---|
 | `--ntsc 0\|1\|2` (`src/ntsc.rt`) | The phase of the colour subcarrier against the picture, one of three thirds of a cycle, which is settled when the PPU starts ([`NTSC_video`](https://www.nesdev.org/wiki/NTSC_video#Color_Artifacts)). It changes only the decoded picture, never the machine | Off: `--png` writes the palette's colours |
 | `Vaus::period` (`crates/nes/src/vaus.rt`) | How many CPU cycles the Arkanoid controller's converter takes for one step, set by its own oscillator ([`Arkanoid_controller`](https://www.nesdev.org/wiki/Arkanoid_controller)) | 25 (UNPINNED), and its counter and latches start at 0 (UNPINNED) |
+| `Panel::fall` (`crates/nes/src/vs.rt`) | How many CPU cycles a coin in a Vs. System holds its contact closed: [50 to 80 ms were measured](https://forums.nesdev.org/viewtopic.php?p=127443#p127443) | 116,000, which is 65 ms |
+| `Panel::patience` (`crates/nes/src/vs.rt`) | How many CPU cycles its watchdog waits for a read of `$4017`: [1.23 to 1.33 s on one board](https://forums.nesdev.org/viewtopic.php?p=127443#p127443) | 2,290,000, which is 1.28 s |
 
 To add one: add the field with a default that matches the commonest console, add a row here with a
 link to the evidence, and never read host state (time, randomness, the environment) to fill it.
