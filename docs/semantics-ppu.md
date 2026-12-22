@@ -44,7 +44,7 @@ on `key`). The crate is `#![total]` with **0** `#[partial]` annotations and **0*
 | `crates/ppu/src/background.rt` | 11 / 11 | `BgState::new`, `shift`, `load_shifters`, `bus_ale`, `bus_read`, `fetch_step`, `unused_nt_fetch`, `sample_pixel`, `nt_addr`, `at_addr`, `pt_addr` |
 | `crates/ppu/src/sprites.rt` | 17 / 17 | `SpriteState::new`, `inc_oam2_addr`, `clear_step`, `eval_step`, `sprite_height`, `in_range`, `eval_step_normal`, `eval_step_full`, `fetch_step`, `load_slot`, `sprite_pattern_addr`, `reverse_bits`, `apply_counting_reset`, `sample_pixel`, `shift_all`, `apply_oam_corruption`, `copy_oam_row0` |
 | `crates/ppu/src/registers.rt` | 13 / 13 | `tick_decay`, `refresh_latch`, `read`, `write`, `write_with_bus`, `read_status`, `read_oam_data`, `write_oam_data`, `write_scroll`, `write_addr`, `read_data`, `write_data`, `increment_v_after_data_access` |
-| `crates/ppu/src/lib.rt` | 21 / 21 | `Video::new`, `Ppu::power_on`, `power_on_with_flags`, `reset`, `reset_for`, `rendering_enabled`, `tick`, `conflict_vertical`, `apply_mask_active`, `read`, `write`, `write_with_bus`, `nmi`, `tick_visible`, `tick_pre_render_d0`, `tick_pre_render_prefetch`, `tick_pre_render`, `emit_pixel`, `flush_pixel`, `is_border_pixel`, `gate_pipe_pixel` |
+| `crates/ppu/src/lib.rt` | 21 / 21 | `Video::new`, `Ppu::power_on`, `power_on_with_flags`, `reset`, `restart`, `rendering_enabled`, `tick`, `conflict_vertical`, `apply_mask_active`, `read`, `write`, `write_with_bus`, `nmi`, `tick_visible`, `tick_pre_render_d0`, `tick_pre_render_prefetch`, `tick_pre_render`, `emit_pixel`, `flush_pixel`, `is_border_pixel`, `gate_pipe_pixel` |
 | `crates/ppu/src/state.rt` | 19 / 19 | `ensures codec` on all 19 savestate/key codec functions, plus `valid`/`roundtrip` on `save` and `valid`/`key_injective` on `key` (see "Savestate codec" below) |
 | **Total** | **92 / 92** | **All 73 machine functions and all 19 codec functions specified** |
 
@@ -229,12 +229,12 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
     - `ppu_tick`: preserves `ctrl`; clears `vblank`, `suppress_nmi`, `suppress_vbl` at
       `(pre_render_line, 1)`; at `(vblank_start_line, 1)` sets `vblank = true` unless
       `suppress_vbl` is set, and clears `suppress_vbl`.
-18. **Held reset**
-    (`ResetKeepsBeamAndVblank`):
-    `ppu_reset` preserves `region`, `scanline`, `dot`, `vblanks`, and `vblank`; clears
-    `ctrl = 0`, `suppress_nmi = false`, `suppress_vbl = false`, `odd_frame = false`, and
-    `odd_skip_latched = false` (suppressing the odd-frame skip while reset is held); sets
-    `warming_up = warmup_enabled`; and leaves `ppu_nmi = false`.
+18. **Reset by the console's wiring**
+    (`ResetByWiring`):
+    with `reset_wired` (NES-001), `ppu_reset` restarts the beam at `(0, 0)`; preserves `region`,
+    `vblanks`, and `vblank`; clears `ctrl = 0`, `suppress_nmi = false`, `suppress_vbl = false`,
+    `odd_frame = false`, and `odd_skip_latched = false`; sets `warming_up = warmup_enabled`; and
+    leaves `ppu_nmi = false`. Without it (Famicom, NES-101), `ppu_reset` changes nothing.
 19. **Warm-up write lock**
     (`WriteWarmupKeepsCtrlAndNmi`):
     while `warming_up = true`, `reg_write` cannot alter `ctrl`, `vblank`, `suppress_nmi`,
@@ -258,8 +258,8 @@ what `crates/ppu` proves for the PPU-dependent obligations and what remains in
 
 | R1 obligation | PPU theorem(s) / contract(s) serving it | Remaining outside `crates/ppu` |
 |---|---|---|
-| `ticks` (counting frame ticks via `counters.vblanks`) | `PpuTickStep` (`ensures step` on `Ppu::tick`), `VblankRiseOnlyAtTick241_1`, `NtscVblToVblNormal`, `NtscVblToVblSkip`, `PalVblToVbl`, `DendyVblToVbl`, `RegReadKeepsBeam`, `RegWriteKeepsBeam`, `ResetKeepsBeamAndVblank` (reset preserves beam and `vblanks` and clears `odd_frame` / `odd_skip_latched`) | `crates/nes` must connect `Ppu::vblanks` to `counters.vblanks` and account for the CPU-to-PPU clock divider (`NtscMinCyclesPerFrame`, `PalMinCyclesPerFrame`, `DendyMinCyclesPerFrame`) and `u64` rollover / `Meter`. |
-| `nmi` (`LineLink` across `tick`, `read`, `write`, `reset`, and warm-up) | `NmiCondition`, `PpuNmiSemantics`, `RegReadKeepsNmiFalse`, `TickNmiRiseOnlyAt241_1`, `RegWriteNmiRiseOnlyCtrl`, `ReadStatusClearsNmi`, `WriteCtrlClearBit7ClearsNmi`, `TickPreRenderDot1ClearsNmi`, `ReadStatusBits`, `ResetKeepsBeamAndVblank`, `WriteWarmupKeepsCtrlAndNmi`, `NtscPreRenderToVblNormal`, `NtscPreRenderToVblSkip`, `PalPreRenderToVbl`, `DendyPreRenderToVbl` | `crates/nes` / `crates/lift` must connect `Ppu::nmi()` sampled at `timing.lines_at` to the CPU's edge detector (`nmi_prev`, `nmi_pending`, `nmi_inhibit`), model the CPU's view of `$2000` / `$2002` writes/reads across the oracle boundary, and prove the exact `gap` / `Spaced` bound using the per-region minimum dot counts above. |
+| `ticks` (counting frame ticks via `counters.vblanks`) | `PpuTickStep` (`ensures step` on `Ppu::tick`), `VblankRiseOnlyAtTick241_1`, `NtscVblToVblNormal`, `NtscVblToVblSkip`, `PalVblToVbl`, `DendyVblToVbl`, `RegReadKeepsBeam`, `RegWriteKeepsBeam`, `ResetByWiring` (a reset restarts the beam at `(0, 0)` or changes nothing, by the console's wiring; it preserves `vblanks`) | `crates/nes` must connect `Ppu::vblanks` to `counters.vblanks` and account for the CPU-to-PPU clock divider (`NtscMinCyclesPerFrame`, `PalMinCyclesPerFrame`, `DendyMinCyclesPerFrame`) and `u64` rollover / `Meter`. |
+| `nmi` (`LineLink` across `tick`, `read`, `write`, `reset`, and warm-up) | `NmiCondition`, `PpuNmiSemantics`, `RegReadKeepsNmiFalse`, `TickNmiRiseOnlyAt241_1`, `RegWriteNmiRiseOnlyCtrl`, `ReadStatusClearsNmi`, `WriteCtrlClearBit7ClearsNmi`, `TickPreRenderDot1ClearsNmi`, `ReadStatusBits`, `ResetByWiring`, `WriteWarmupKeepsCtrlAndNmi`, `NtscPreRenderToVblNormal`, `NtscPreRenderToVblSkip`, `PalPreRenderToVbl`, `DendyPreRenderToVbl` | `crates/nes` / `crates/lift` must connect `Ppu::nmi()` sampled at `timing.lines_at` to the CPU's edge detector (`nmi_prev`, `nmi_pending`, `nmi_inhibit`), model the CPU's view of `$2000` / `$2002` writes/reads across the oracle boundary, and prove the exact `gap` / `Spaced` bound using the per-region minimum dot counts above. |
 | `PpuTickKeepsBoard` (supporting `memory` / NROM invariance) | `PpuTickKeepsBoard`, `PpuReadKeepsBoard`, `PpuWriteKeepsBoard` (`ensures keeps_board` on `tick`, `read`, `write`) | `crates/nes` can replace its `PpuTickKeepsBoard` hypothesis directly with `ensures keeps_board`. |
 
 ## Findings (where the code differs from, refines, or goes beyond the wiki)
@@ -582,6 +582,9 @@ sprite on a line) was already fixed on `main` (`3dba8949`).
   states that on a front-loading NES-001 *"The PPU comes out of power and reset at the top of
   the picture"* and *"The VBL flag (PPUSTATUS bit 7) is random at power, and unchanged by
   reset"*, whereas on the Famicom / NES-101 top-loader reset does not reach the PPU at all.
+- **Superseded by issue #36:** the wiring is now the field `Ppu::reset_wired`, which `Ppu::reset`
+  obeys and `Nes::cycle` uses; `ResetWiring`, `reset_for`, `ppu_reset_for`, `ResetForWiring` and
+  `ResetKeepsBeamAndVblank` are gone (theorem 18, `ResetByWiring`). What follows is the first step.
 - **Implemented (no new field in `Ppu`):**
   - Added `pub enum ResetWiring { FrontLoader, Ignored }` and `Ppu::reset_for(&mut self, wiring)`
     in `crates/ppu/src/lib.rt`, mirrored as `ppu_reset_for` in `crates/ppu/specs/Ppu.antt`
@@ -772,7 +775,7 @@ Updated comments in `crates/ppu/specs/Theorems.antt` for `NtscFrameNormal`, `Nts
 The canonical little-endian savestate and search-key codec for `crates/ppu`
 ([crates/ppu/src/state.rt](../crates/ppu/src/state.rt), GitHub issues #11 and
 #25) is formally specified and proved exact. The wire format is documented in
-[savestate-format.md](savestate-format.md) (format version `8`).
+[savestate-format.md](savestate-format.md) (format version `9`).
 
 ### Files
 
@@ -968,11 +971,9 @@ Exported from [crates/ppu/specs/Facts.antt](../crates/ppu/specs/Facts.antt) and 
 `Rattle.ppu.specs.Facts.ppu_nmi_semantics` so existing consumers continue to typecheck.
 Auditing its four conjuncts against hardware:
 
-1. **`ppu_reset` conjunct — false of real hardware.** States that `ppu_reset` preserves beam
-   position and `vblank`, clears `ctrl`/`suppress_nmi`/`suppress_vbl`, and leaves `ppu_nmi =
-   false`. Real consoles differ: on NES-001 (`FrontLoader`) reset restarts the beam at `(0, 0)`,
-   and on Famicom / NES-101 (`Ignored`) reset does not reach the PPU at all. `ppu_reset_for`
-   and `ResetForWiring` model both wirings.
+1. **Reset conjunct.** Now about `ppu_restart`, a reset that reaches the PPU: it preserves
+   `vblank`, clears `ctrl`/`suppress_nmi`/`suppress_vbl`, and leaves `ppu_nmi = false`. Whether
+   one does is the console's wiring (`ResetByWiring`).
 2. **`reg_read` conjunct — model-only latches and fixed alignment-0 window.** `suppress_nmi`
    and `suppress_vbl` are model-internal latches rather than separate PPU registers, and the
    hard-coded dots `1..3` / dot `1` suppression window is measured only on NTSC at alignment 0
@@ -1008,7 +1009,7 @@ suppression-window width):
 ## Desired console contract for power-on flags and reset wiring
 
 When `crates/nes` wires `power_on_vblank`, `power_on_sprite_overflow`, and `reset_wiring`
-through `PowerOn` (using `Ppu::power_on_with_flags` and `Ppu::reset_for` from
+through `PowerOn` (using `Ppu::power_on_with_flags` from
 `crates/ppu/src/lib.rt`), the PPU side would want the console's contracts to state:
 
 1. On `Nes::power_on(rom, region, init)`:
@@ -1017,13 +1018,9 @@ through `PowerOn` (using `Ppu::power_on_with_flags` and `Ppu::reset_for` from
      `result.ppu.vblank ≡ init.power_on_vblank`,
      `result.ppu.power_on_sprite_overflow ≡ init.power_on_sprite_overflow`, and
      `result.ppu.sprite_overflow ≡ init.power_on_sprite_overflow`).
-2. On `Nes::reset(wiring)` (or using `self.reset_wiring` stored on `Nes`/`PowerOn`):
-   - `self.new.ppu ≡ ppu_reset_for wiring self.old.ppu` (so `FrontLoader` restarts the PPU at
-     `(0, 0)` preserving `vblank` and `vblanks`, while `Ignored` leaves `self.ppu` completely
-     unchanged).
+2. On the reset line's falling edge: done in `Nes::cycle` with `Ppu::reset_wired` (issue #36).
 3. Defaults in `PowerOn::default()` remain `power_on_vblank: false`,
-   `power_on_sprite_overflow: false`, and `reset_wiring: ResetWiring::FrontLoader` (or explicit
-   per console model) so existing tests keep their current behavior.
+   `power_on_sprite_overflow: false`, so existing tests keep their current behavior.
 
 ## PPU review follow-up (`ppu8`, issue #30)
 
@@ -1050,11 +1047,8 @@ findings 3, 10, and NTSC line 241 dot 1):
    `tick_visible` (`ppu_tick_visible_d0`) now runs the RD half of the 2nd unused nametable
    fetch (`background::unused_nt_fetch(self, 340, cart)`) at `(0, 0)`, pinned by
    `test_odd_frame_skip_runs_last_dummy_nt_read_at_0_0`.
-6. **Finding 2 (Reset wiring parameter):** `ResetWiring { FrontLoader, Ignored }`,
-   `Ppu::reset_for`, `ppu_reset_for`, and `ResetForWiring` were already present in `crates/ppu`
-   and are now documented in `docs/nondeterminism.md`. Legacy `Ppu::reset` and
-   `ResetKeepsBeamAndVblank` remain intact for `crates/nes` until `Nes::reset` switches to
-   `Ppu::reset_for`.
+6. **Finding 2 (Reset wiring parameter):** `Ppu::reset_wired`, documented in
+   `docs/nondeterminism.md` and used by `Nes::cycle` since issue #36.
 7. **Finding 7 (`$2007` during rendering):**
    - Suppressed duplicate coarse-X increment (`background::fetch_step` arm `0`) and duplicate Y
      increment (`tick_visible` / `tick_pre_render` dot `256`) when `ppudata_read_pending == 1`

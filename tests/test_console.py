@@ -497,5 +497,41 @@ class ConsoleDmaTests(unittest.TestCase):
             self.assertIn(without_disable, (23, 24), f"flip={flip} without_disable={without_disable}")
 
 
+class TakenBranchInterruptTests(unittest.TestCase):
+    """A taken branch that crosses no page looks for interrupts before its second cycle only.
+
+    https://www.nesdev.org/wiki/CPU_interrupts#Branch_instructions_and_interrupts. blargg's
+    `5-branch_delays_irq` pins it for IRQ. For NMI, where emulators differ, a switch-level simulation
+    of the Visual 2A03 netlist gave the figures below (docs/compare-sweep.md, N1).
+    """
+
+    def latencies(self, loop):
+        """The dots from the start of vertical blank to the first instruction of the NMI's handler, over
+        40 frames. Each frame moves a 3-cycle loop by a dot, so they cover all of its 9 positions."""
+        code = bytearray(b"\x78\xA2\xFF\x9A\x2C\x02\x20\x10\xFB\x2C\x02\x20\x10\xFB")  # two vblanks
+        code += b"\xA9\x80\x8D\x00\x20\x38"  # NMI on; SEC
+        code += loop(0x8000 + len(code))
+        image = _stub_rom(code, {0x1000: b"\x40", 0x3FFA: b"\x00\x90"})  # RTI
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "loop.nes")
+            with open(path, "wb") as out:
+                out.write(image)
+            done = ratnes("run", path, "--trace", "--frames", 45)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        at = re.findall(rb"^9000 .*PPU:\s*(\d+),\s*(\d+)", done.stdout, re.M)
+        self.assertGreater(len(at), 38)
+        # The trace gives the dot that comes next, so dot 1, which raises the NMI, has run at 2.
+        return sorted({(int(line) - 241) * 341 + int(dot) - 2 for line, dot in at[1:]})
+
+    def test_nmi_waits_a_cycle_longer(self):
+        jump = self.latencies(lambda at: bytes([0x4C, at & 0xFF, at >> 8]))
+        branch = self.latencies(lambda at: b"\xB0\xFE")
+        # The netlist: 202 to 273 half clocks for JMP to itself and 226 to 297 for BCS, to the rise
+        # of M2 in the handler's first cycle, which is 9 half clocks into it. A dot is 8.
+        self.assertEqual((len(jump), jump[-1] - jump[0]), (9, 8), jump)
+        self.assertEqual(branch, [dots + 3 for dots in jump])
+        self.assertLessEqual(abs(jump[0] - (202 - 9) / 8), 1, jump)
+
+
 if __name__ == "__main__":
     unittest.main()

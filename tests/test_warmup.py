@@ -258,16 +258,15 @@ class WarmupEdgeTests(unittest.TestCase):
         for region in ("ntsc", "pal", "dendy"):
             with self.subTest(region=region):
                 pre = PRE_RENDER_LINE[region]
-                full = FRAME_DOTS[region]
                 out = _run_ppucheck(
                     region,
                     f"t {pre * 341 + 2}",  # past first (pre, 1) -> warm=0
                     "state",
-                    "reset",               # re-arms warm=1 (while keeping beam at (pre, 2))
+                    "reset",               # re-arms warm=1 and restarts the beam at (0, 0)
                     "state",
                     "w 5 0x34",
                     "state",
-                    f"t {full - 1}",       # back to (pre, 1), just before dot 1
+                    f"t {pre * 341 + 1}",  # to (pre, 1) again, just before dot 1
                     "pos",
                     "state",
                     "w 5 0x34",
@@ -280,7 +279,7 @@ class WarmupEdgeTests(unittest.TestCase):
                 self.assertEqual(_parse_state(out[0])["warm"], "0")
                 self.assertEqual(_parse_state(out[1])["warm"], "1")
                 self.assertEqual(_parse_state(out[2])["w"], "0")
-                self.assertEqual(out[3], f"{pre} 1 1")
+                self.assertEqual(out[3], f"{pre} 1 0")
                 self.assertEqual(_parse_state(out[4])["warm"], "1")
                 self.assertEqual(_parse_state(out[5])["w"], "0")
                 self.assertEqual(_parse_state(out[6])["warm"], "0")

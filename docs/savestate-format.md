@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`8`** (`nes::FORMAT_VERSION`).
+Format version: **`9`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `9`: added `reset_wired` (`bool`) to `PPU\0`, in `save` and `key`.
 - Version `8`: `out_pipe` in `PPU\0` became two `u16`, each `<= 511`: the palette index of the pixel in front in bits 0-4, and the opaque pixel it covers in bits 5-8. `CART` gained board tags `20` and `21`.
 - Version `7`: added `Mmc3Revision::Mmc6` (`2`) and `mmc6_ram_protect` (`<= 15`) to MMC3 in `CART`; added `power_on_vblank` (`bool`, save only), `power_on_sprite_overflow` (`bool`, save only), and `oam_prerender_copy` (`bool`) to `PPU\0`.
 - Version `6`: replaced `dma.dmc_reload_after_load` with `dma.dmc_after_load` (`<= 3`) and
@@ -91,6 +92,7 @@ Fields that *are* kept in `key` because future execution can still observe them:
 - `Cpu::ane_const`, `Cpu::lxa_const` (read by unofficial opcodes `$8B` and `$AB`)
 - `Ppu::latch_decay_dots` (read every dot by I/O latch decay)
 - `Ppu::warmup_enabled` (read by `Ppu::reset`)
+- `Ppu::reset_wired` (read by `Ppu::reset`, and by `Nes::cycle` for the cartridge's lockout chip)
 - `Ppu::oam_prerender_copy` (read on pre-render dot 0 when rendering starts with `oam_addr >= 8`)
 - `Clock::ppu_wait` (relative master-clock countdown to the next PPU dot)
 - `Mmc1::write_cooldown` (relative 2-cycle countdown replacing the old absolute cycle counter)
@@ -136,7 +138,7 @@ Owner: `crates/ppu/src/state.rt`.
 4. `ciram`: `[u8; 2048]`, `oam`: `[u8; 256]`, `palette`: `[u8; 32]`
 5. `latch_decay_dots`: `u64`
 6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`, `power_on_vblank`: `bool`, `power_on_sprite_overflow`: `bool`
-7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`
+7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`, `reset_wired`: `bool`
 8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown` (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u16; 2]`, each `<= 511`), `oam_corrupt_pending` (`bool`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)

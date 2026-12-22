@@ -188,8 +188,15 @@ class SubframePipeTests(unittest.TestCase):
         return s
 
     def test_midframe_reset_preserves_ram_and_restarts_at_reset_vector(self):
+        # A front loader's reset also takes the PPU back to the top of the picture.
+        # https://www.nesdev.org/wiki/PPU_power_up_state
+        for wiring in ("front-loader", "ignored"):
+            with self.subTest(wiring=wiring):
+                self.check_midframe_reset(wiring)
+
+    def check_midframe_reset(self, wiring):
         rom_path = self.rom(midframe_reset_rom(), "midreset.nes")
-        s = self.open_pipe(rom_path)
+        s = self.open_pipe(rom_path, ("--reset-wiring", wiring))
 
         self.assertEqual(s.cmd("ppu"), "ok ppu 0 0 0 0 0000")
 
@@ -217,7 +224,10 @@ class SubframePipeTests(unittest.TestCase):
         r_after = s.cmd("step_cycles 200 00 00").split(" ")
         self.assertEqual(r_after[:4], ["ok", "cycles", "200", "0"])
         self.assertEqual(int(r_after[4]), 5202)
-        self.assertGreater(int(r_after[5]), sl_before)
+        if wiring == "ignored":
+            self.assertGreater(int(r_after[5]), sl_before)
+        else:
+            self.assertEqual(int(r_after[5]), 201 * 3 // 341)
 
         # After mid-frame reset: boot count $00 == 2, sentinel $10 still $5A,
         # and $02 captured $01's pre-reset value (proving RAM survived reset

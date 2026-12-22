@@ -8,7 +8,7 @@ Because `ratnes` has no windowing library, all presentation lives outside the em
 ## Command line
 
 ```text
-ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm]
+ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring front-loader|ignored]
 ```
 
 - `ROM` is an iNES or NES 2.0 image.
@@ -17,6 +17,8 @@ ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm]
 - `--force` bypasses the ROM hash mismatch check when loading `--movie`.
 - `--record FILE.rnm` records every executed frame (`step`, `step_n`, `step_movie`, `reset`) and
   writes the resulting `.rnm` movie on `quit` or end-of-input.
+- `--reset-wiring ignored` makes a console whose reset does not reach the PPU (Famicom, NES-101);
+  the default is the front loader. A `.rnm` movie cannot express it, so `--record` refuses it.
 
 Frame steps call `Nes::run_frame`, and cycle/subframe steps call `Nes::cycle`. The pipe adds no
 machine behaviour of its own.
@@ -196,7 +198,8 @@ Returns the 512-entry 24-bit RGB lookup table for the ROM's region (computed wit
 ### `reset`
 
 Performs a one-frame soft reset via `Nes::run_frame` with `Input { pads: [0, 0], reset: true }`
-(matching a movie frame with the `r` flag).
+(matching a movie frame with the `r` flag). On a front loader the PPU restarts at the top of the
+picture, so the frame ends one start of vertical blank later, after 241 lines instead of 262.
 
 - Reply: `ok reset <frames> <cycles>\n`
 
