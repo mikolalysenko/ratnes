@@ -1,0 +1,140 @@
+//! What else can happen in a row besides its own instruction: a frame ends,
+//! or the interrupt that a frame's end has raised arrives. And how a plain
+//! state is placed in a row. See specs/TypedEdge.antt.
+#![dialect(Rust)]
+
+use crate::abs::{AbsState, CostBound, ExecNode, TB_FALSE, TB_TRUE};
+use crate::cert::{self, GoalRec};
+use crate::routine::{self, Seen};
+use crate::typed::{self, One, Pact, Row, Table, Two};
+use crate::typed_line::{inside, reach, room};
+use crate::abs_step;
+
+ghost { from std.Option use some };
+ghost { from native.List use get_elem?, get_or };
+
+// The state came about in neither of the two ways that meets knows.
+const BY_EDGE: u8 = 2;
+
+// The goal is not met, and only the two interrupts below can arrive.
+pub(crate) fn calm(gs: &[GoalRec], n: &AbsState) -> bool
+    requires goals { specs.GoalsValid gs.now }
+    ensures sem { result ≡ true → specs.typed_edge.Calm gs.now n.now }
+{
+    n.regs.p.bit_known(2) == TB_TRUE && n.dmc_active == TB_FALSE && !cert::goal_may_hold(gs, n)
+}
+
+fn node(n: &AbsState) -> ExecNode
+    ensures sem {
+        (result.st ≡ n.now) × specs.CostInBound result.cost true 0
+    }
+{
+    ExecNode { st: *n, cost: CostBound::seed(TB_TRUE), has_nmi: false, latched: false, leaf_idx: 0 }
+}
+
+// The frame ends here: one frame more may be spent.
+pub(crate) fn tick_ok(
+    prg: &[u8], t: &Table, d: u32, p: &Pact, ns: &[Row], seen: &Seen, n: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (x j : ℕ) → get_elem? ns.now j ≡ some n.now →
+        specs.typed_edge.Ends t.now x d p.now ns.now n.now
+    }
+{
+    if n.st.min_until_tick != 0 { return true; }
+    let cur = node(&n.st);
+    if abs_step::tick_self_subsumed(&cur) { return true; }
+    let out = abs_step::abs_step_tick(&cur);
+    let mut w = n.st;
+    w.ram_mask = [0; 2048];
+    reach(prg, t, n, &w, &out.node.st, n, BY_EDGE, p, ns, seen, n.g as u64 + d as u64)
+}
+
+// The three bytes that an interrupt pushes are marked in w.
+fn pushes(n: &AbsState, w: &AbsState) -> bool
+    ensures sem {
+        result ≡ true → (prg : List ℕ) (s u : specs.LState) →
+        specs.StateInAbs n.now s → specs.StepNmi prg s u → specs.routine.Frame w.now s u
+    }
+{
+    if !n.regs.s.is_exact() { return false; }
+    let s = n.regs.s.val as u16;
+    s >= 2 && routine::grants(w, 256 + s) && routine::grants(w, 255 + s) && routine::grants(w, 254 + s)
+}
+
+pub(crate) fn nmi_ok(
+    prg: &[u8], t: &Table, x: u16, p: &Pact, ns: &[Row], seen: &Seen, n: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → specs.typed_edge.Interrupts prg.now t.now x p.now ns.now n.now
+    }
+{
+    if n.st.nmi_pending == TB_FALSE || n.st.nmi_inhibit == TB_TRUE { return true; }
+    let s = n.st.regs.s.val as usize;
+    if s < 2 { return false; }
+    let mut w = n.st;
+    w.ram_mask = [0; 2048];
+    w.ram_mask[256 + s] = 1;
+    w.ram_mask[255 + s] = 1;
+    w.ram_mask[254 + s] = 1;
+    if !pushes(&n.st, &w) || !inside(&w, &p.w) { return false; }
+    let out = abs_step::abs_step_nmi(prg, &node(&n.st));
+    let d = &out.node.st;
+    let Some(cap) = room(&w, n, d, x) else { return false };
+    reach(prg, t, n, &w, d, n, BY_EDGE, p, ns, seen, cap)
+}
+
+fn types_in(t: &Table, d: &AbsState, r: &AbsState) -> bool
+    ensures sem {
+        result ≡ true → (u : specs.LState) → specs.StateInAbs d.now u → specs.typed.Typed t.now r.now u
+    }
+{
+    let mut c: u16 = 0;
+    while c < 2048 {
+        if r.ram_at(c).mask != 0xFF && !typed::within(&t.sets, typed::kind(&t.kinds, c), typed::peek(d, c)) {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+fn ones_in(t: &Table, d: &AbsState, us: &[One]) -> bool
+    ensures sem {
+        result ≡ true → (u : specs.LState) → specs.StateInAbs d.now u → specs.typed.Ones t.now us.now u
+    }
+{
+    let mut i: usize = 0;
+    while i < us.len() {
+        if !typed::within(&t.sets, us[i].p, typed::peek(d, us[i].c)) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn twos_in(t: &Table, d: &AbsState, r: &AbsState, ts: &[Two]) -> bool
+    ensures sem {
+        result ≡ true → (u : specs.LState) → specs.StateInAbs d.now u → specs.typed.Twos t.now ts.now r.now u
+    }
+{
+    let mut i: usize = 0;
+    while i < ts.len() {
+        let f = ts[i];
+        let both = typed::peek(r, f.c).mask == 0xFF && typed::peek(r, f.d).mask == 0xFF;
+        if !both && !typed::bound(&t.rels, f.r, typed::peek(d, f.c), typed::peek(d, f.d)) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Every state that d describes is in row r.
+pub(crate) fn enters(t: &Table, d: &AbsState, r: &Row) -> bool
+    ensures sem {
+        result ≡ true → (u : specs.LState) → specs.StateInAbs d.now u → specs.typed.Meets t.now r.now u
+    }
+{
+    r.st.subsumes(d) && types_in(t, d, &r.st) && twos_in(t, d, &r.st, &t.pairs)
+        && ones_in(t, d, &r.ones) && twos_in(t, d, &r.st, &r.twos)
+}
