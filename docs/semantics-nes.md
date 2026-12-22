@@ -335,7 +335,10 @@ All 42 theorems (plus helper definitions `DmcSilent`, `PpuTickStepHyp`, and `ite
 ### Memory map and counters
 - `RamMirroring`: for `k < 4`, `off < 2048`, `decode_cpu_read` / `decode_cpu_write` map `k * 2048 + off` to `Ram off`.
 - `PpuMirroring`: for `k < 1024`, `off < 8`, `decode_cpu_read` / `decode_cpu_write` map `8192 + k * 8 + off` to `PpuReg off`.
-- `CpuWriteBelow2000`: writing below `$2000` updates only `bus`, `internal_bus`, and `ram[addr % 2048]`.
+- `CpuWriteBelow2000`: writing below `$2000` updates only `bus`, `internal_bus`, `ram[addr % 2048]`, and what the
+  cartridge takes note of (`cart_snoop_vram`), since it has the CPU's address, data and R/W lines.
+- `CpuWriteBelow2000Unheard`: with every board but the MMC5 and those of `Mmc3Chip` (`HearsNoWrites`) that last part
+  is nothing.
 - `CpuWriteBelow2000PreservesOtherRam`: every index `i ≠ addr % 2048` is unchanged.
 - `CpuReadBelow2000`: reading below `$2000` returns `(ram[addr % 2048], 0)` and updates only `bus`.
 - `CountersDoNotSteer`: over `cycle_spec`, two consoles equal except in `counters` remain equal except in `counters` and produce identical output.

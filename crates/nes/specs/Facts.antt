@@ -8,9 +8,9 @@ from Rattle.apu.specs use
 from Rattle.apu.specs.Dmc use dmc_clock_timer, dmc_is_active, dmc_request, dmc_set_enabled
 from Rattle.apu.types use dmc-Dmc as ApuDmc
 from Rattle.cart.specs.Cart use
-    cart_cpu_clock, cart_irq, cart_ppu_reg_snoop_vram, cart_reset
-from Rattle.cart.specs.Facts use cart_cpu_read_ack_unchanged, cart_ppu_reg_snoop_vram_non_mmc5
-from Rattle.cart.specs.Theorems use IsNotMmc5, ReadsLeaveCart
+    cart_cpu_clock, cart_irq, cart_snoop_vram, cart_reset
+from Rattle.cart.specs.Facts use cart_cpu_read_ack_unchanged, cart_snoop_vram_unheard
+from Rattle.cart.specs.Theorems use HearsNoWrites, ReadsLeaveCart
 from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region
 from Rattle.cpu.types use Interrupt, Lines, Pins, Reset
 from Rattle.nes.specs.Clock use
@@ -48,6 +48,7 @@ from Rattle.nes.specs.Theorems use
     AlignmentShiftsPowerOn, CartClockKeepsBoard, CartNewNromSpec,
     ConsolePreservesClockNtsc, ConsolePreservesNromBoard, ConsolePreservesPortsOe,
     CountersDoNotSteer, CpuPowerOnSpec, CpuReadBelow2000, CpuWriteBelow2000,
+    CpuWriteBelow2000Unheard,
     CpuWriteBelow2000PreservesOtherRam, DendyMinCyclesPerFrame, DendySteadyThreeDots,
     DmaCpuOwnerImpliesWriteCpuOwner, DmaCycleTwoKinds, DmaHoldBounds, DmaNeverHaltsOnWrite,
     DmcAbortHold1, DmcLoadHold3, DmcReloadHold4, DmcSilent, DmcSilentApuPreserved,
@@ -65,7 +66,7 @@ from Rattle.nes.specs.Theorems use
     PpuBeamValid, PpuTickKeepsBoard, PpuTickStepValid, R1MemoryView, R1PadsView, R1RamWriteMatchesGranted, iter_ppu_cv,
     RamMirroring, RamUnchangedOnDmaCycle, ReadCartExtNesUnchanged, ReadyBusR1, ReadyCpuR1, ReadyPpuR1,
     RunFrameExecMatchesIter, StatusReadFalseOnCpuViewAddrs, TimingInstantsOrdered,
-    UnexpectedDmcReloadIgnoredWhenSilent, WritePpuRegFullNonMmc5, WritePpuRegSnoopNonMmc5, iter_ppu
+    UnexpectedDmcReloadIgnoredWhenSilent, WritePpuRegFullUnheard, WritePpuRegSnoopUnheard, iter_ppu
 from Rattle.nes.types use
     Counters, Input, Nes, Output, dma-BusOwner as BusOwner, dma-Dma as Dma,
     dma-DmcPhase as DmcPhase
@@ -462,6 +463,16 @@ pub cpu_write_below_2000 : CpuWriteBelow2000
 cpu_write_below_2000 h nes addr byte pads hlt =
   let hb : ltb addr 8192 ≡ true = grind in
   rw hb refl
+
+pub cpu_write_below_2000_unheard : CpuWriteBelow2000Unheard
+cpu_write_below_2000_unheard h nes addr byte pads hlt unheard =
+  cpu_write_below_2000 h nes addr byte pads hlt
+  ∙ ap (λ v. record nes {
+        bus = byte;
+        internal_bus = byte;
+        ram = set nes.ram (addr % 2048) byte;
+        cart = record nes.cart { vram = v };
+      }) (cart_snoop_vram_unheard nes.cart addr byte unheard)
 
 pub cpu_write_below_2000_preserves_other_ram : CpuWriteBelow2000PreservesOtherRam
 cpu_write_below_2000_preserves_other_ram h nes addr byte i pads hlt hne =
@@ -2004,13 +2015,13 @@ write_spec_indep_counters n1 n2 addr byte input h =
     elim (decode_cpu_write addr) as (λ t.
       let f : Nes → CoreState = λ n. core_of (elim t as (λ _. Nes) [
         Ram _ ↦ write_ram_nes n addr byte
-        | PpuReg reg ↦ let rr = reg_write_with_bus n.ppu reg byte n.bus (ppu_early_write_dot n.region n.clock) n.cart in record n { bus = byte; internal_bus = byte; ppu = rr.0; cart = record rr.1 { vram = cart_ppu_reg_snoop_vram rr.1 addr byte } }
+        | PpuReg reg ↦ let rr = reg_write_with_bus n.ppu reg byte n.bus (ppu_early_write_dot n.region n.clock) n.cart in record n { bus = byte; internal_bus = byte; ppu = rr.0; cart = record rr.1 { vram = cart_snoop_vram rr.1 addr byte } }
         | OamDma ↦ write_oam_dma_nes n byte
         | JoyPort _ ↦ write_4016_nes n byte
         | ApuStatus ↦ write_4015_nes n byte
         | ApuReg a ↦ write_apu_nes n a byte
         | CartSpace a ↦ write_cart_nes n a byte
-        | OpenBus ↦ write_open_bus_nes n byte
+        | OpenBus ↦ write_open_bus_nes n addr byte
       ]) in
       f (with_counters (core_of n1) n1.counters) ≡ f (with_counters (core_of n1) n2.counters)) [
       Ram _ ↦ refl | PpuReg _ ↦ refl | OamDma ↦ refl | JoyPort _ ↦ refl
@@ -2143,7 +2154,7 @@ perform_bus_access_spec_indep_counters n1 n2 (BusOwner.OamWrite byte) _ _ _ inpu
   let hpair = ap {B = CoreState × ℕ} (λ cs.
     let r : Nes = with_counters cs n1.counters in
     let rp = reg_write r.ppu 4 byte r.cart in
-    (core_of (record r { bus = byte; ppu = rp.0; cart = rp.1; dma = dma_record_bus r.dma 8196 true; ports = ports_finish_bus r.ports 0 input.pads }), byte)) h in
+    (core_of (record r { bus = byte; ppu = rp.0; cart = record rp.1 { vram = cart_snoop_vram rp.1 8196 byte }; dma = dma_record_bus r.dma 8196 true; ports = ports_finish_bus r.ports 0 input.pads }), byte)) h in
   (ap (λ p. p.0) hpair, refl)
 perform_bus_access_spec_indep_counters n1 n2 (BusOwner.DmcRead addr) cpu_addr _ _ input h =
   let hr = read_dma_bus_spec_indep_counters n1 n2 addr cpu_addr input true h in
@@ -2442,165 +2453,161 @@ read_cart_ext_nes_unchanged nes addr h =
   ap (λ c. record nes { cart = c })
     (cart_cpu_read_ack_unchanged nes.cart addr (read_cart_val nes addr) h)
 
-keeps_board_preserves_non_mmc5 :
-  (c0 c1 : Cart) → keeps_board c0 c1 → IsNotMmc5 c0.board → IsNotMmc5 c1.board
-keeps_board_preserves_non_mmc5 c0 c1 hkb hnon =
+keeps_board_preserves_unheard :
+  (c0 c1 : Cart) → keeps_board c0 c1 → HearsNoWrites c0.board → HearsNoWrites c1.board
+keeps_board_preserves_unheard c0 c1 hkb hnon =
   elim c0.board as (λ b0.
-    keeps_board (record c0 { board = b0 }) c1 → IsNotMmc5 b0 → IsNotMmc5 c1.board)
+    keeps_board (record c0 { board = b0 }) c1 → HearsNoWrites b0 → HearsNoWrites c1.board)
     [ Board.Mmc1 _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc1 _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc1 _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc1 _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc3 _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc3 _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc3 _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc3 _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc24 _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc24 _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc24 _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc24 _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Paged _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Paged _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Paged _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Paged _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Exp _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Exp _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Exp _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Exp _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Event _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Event _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Event _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Event _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Latch _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Latch _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Latch _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Latch _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc3x _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc3x _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc3x _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc3x _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc3Multi _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Multi _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Multi _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc3Multi _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc3Port _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Port _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Port _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc3Port _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc3Clone _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Clone _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Clone _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc3Clone _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc3Ext _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Ext _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Ext _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc3Ext _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Counted _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Counted _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Counted _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Counted _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.AutoChr _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.AutoChr _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.AutoChr _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.AutoChr _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc1Multi _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc1Multi _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc1Multi _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc1Multi _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Lone _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Lone _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Lone _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Lone _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.MultiChip _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.MultiChip _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.MultiChip _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.MultiChip _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc3Vram _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Vram _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Vram _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Mmc3Vram _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Vrc5 _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Vrc5 _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Vrc5 _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Vrc5 _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Tilebank _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Tilebank _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Tilebank _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Tilebank _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
-    | Board.Mmc3Chip _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Mmc3Chip _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
-          [ Board.Mmc3Chip _ ↦ λ _. record {}
-          | _ ↦ λ f. elim f [ ]
-          ] h1
+    | Board.Mmc3Chip _ ↦ λ _ f. elim f [ ]
     | Board.Jy _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Jy _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Jy _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Jy _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.RamCart _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.RamCart _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.RamCart _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.RamCart _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.VrcClone _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.VrcClone _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.VrcClone _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.VrcClone _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Txsrom _ ↦ λ h1 _.
-        elim c1.board as (λ b1. elim b1 [ Board.Txsrom _ ↦ ⊤ | _ ↦ ⊥ ] → IsNotMmc5 b1)
+        elim c1.board as (λ b1. elim b1 [ Board.Txsrom _ ↦ ⊤ | _ ↦ ⊥ ] → HearsNoWrites b1)
           [ Board.Txsrom _ ↦ λ _. record {}
           | _ ↦ λ f. elim f [ ]
           ] h1
     | Board.Mmc5 _ ↦ λ _ f. elim f [ ]
-    | _ ↦ λ heq hn. subst IsNotMmc5 (sym heq) hn
+    | _ ↦ λ heq hn. subst HearsNoWrites (sym heq) hn
     ] hkb hnon
 
-pub write_ppu_reg_snoop_non_mmc5 : WritePpuRegSnoopNonMmc5
-write_ppu_reg_snoop_non_mmc5 nes addr byte input hge hlt hnon =
+pub write_ppu_reg_snoop_unheard : WritePpuRegSnoopUnheard
+write_ppu_reg_snoop_unheard nes addr byte input hge hlt hnon =
   let h1 : ltb addr 8192 ≡ false = grind hge in
   let h2 : ltb addr 16384 ≡ true = grind hlt in
   let early = ppu_early_write_dot nes.region nes.clock in
   let r = reg_write_with_bus nes.ppu (bit_and addr 7) byte nes.bus early nes.cart in
   let hkb : keeps_board nes.cart r.1 = ppu_write_with_bus_keeps_board nes.ppu (bit_and addr 7) byte nes.bus early nes.cart in
-  let hnon' : IsNotMmc5 r.1.board = keeps_board_preserves_non_mmc5 nes.cart r.1 hkb hnon in
-  let hv : cart_ppu_reg_snoop_vram r.1 addr byte ≡ r.1.vram =
-    cart_ppu_reg_snoop_vram_non_mmc5 r.1 addr byte hnon' in
-  let hdec : (write_spec nes addr byte input).cart ≡ record r.1 { vram = cart_ppu_reg_snoop_vram r.1 addr byte } =
+  let hnon' : HearsNoWrites r.1.board = keeps_board_preserves_unheard nes.cart r.1 hkb hnon in
+  let hv : cart_snoop_vram r.1 addr byte ≡ r.1.vram =
+    cart_snoop_vram_unheard r.1 addr byte hnon' in
+  let hdec : (write_spec nes addr byte input).cart ≡ record r.1 { vram = cart_snoop_vram r.1 addr byte } =
     rw (h1, h2) refl in
   hdec ∙ ap (λ v. record r.1 { vram = v }) hv
 
-pub write_ppu_reg_full_non_mmc5 : WritePpuRegFullNonMmc5
-write_ppu_reg_full_non_mmc5 nes addr byte input hge hlt hnon =
+pub write_ppu_reg_full_unheard : WritePpuRegFullUnheard
+write_ppu_reg_full_unheard nes addr byte input hge hlt hnon =
   let h1 : ltb addr 8192 ≡ false = grind hge in
   let h2 : ltb addr 16384 ≡ true = grind hlt in
   let early = ppu_early_write_dot nes.region nes.clock in
   let r = reg_write_with_bus nes.ppu (bit_and addr 7) byte nes.bus early nes.cart in
   let hkb : keeps_board nes.cart r.1 = ppu_write_with_bus_keeps_board nes.ppu (bit_and addr 7) byte nes.bus early nes.cart in
-  let hnon' : IsNotMmc5 r.1.board = keeps_board_preserves_non_mmc5 nes.cart r.1 hkb hnon in
-  let hv : cart_ppu_reg_snoop_vram r.1 addr byte ≡ r.1.vram =
-    cart_ppu_reg_snoop_vram_non_mmc5 r.1 addr byte hnon' in
+  let hnon' : HearsNoWrites r.1.board = keeps_board_preserves_unheard nes.cart r.1 hkb hnon in
+  let hv : cart_snoop_vram r.1 addr byte ≡ r.1.vram =
+    cart_snoop_vram_unheard r.1 addr byte hnon' in
   let hdec : write_spec nes addr byte input
-    ≡ record nes { bus = byte; internal_bus = byte; ppu = r.0; cart = record r.1 { vram = cart_ppu_reg_snoop_vram r.1 addr byte } } =
+    ≡ record nes { bus = byte; internal_bus = byte; ppu = r.0; cart = record r.1 { vram = cart_snoop_vram r.1 addr byte } } =
     rw (h1, h2) refl in
   hdec ∙ ap (λ v. record nes { bus = byte; internal_bus = byte; ppu = r.0; cart = record r.1 { vram = v } }) hv

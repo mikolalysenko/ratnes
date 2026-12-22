@@ -78,8 +78,8 @@ SUPPORTED_MAPPERS = frozenset({
     14, 116, 351, 556,
     # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).
     269, 356, 512, 555,
-    # An MMC3 with a flash chip or an ADPCM queue (crates/cart/src/board/mmc3chip.rt).
-    406, 451, 594,
+    # An MMC3 with a flash chip, an ADPCM queue or a write latch (crates/cart/src/board/mmc3chip.rt).
+    292, 406, 451, 594,
     # Konami's Q-Ta adapter (crates/cart/src/board/vrc5.rt).
     547,
     # Boards that choose tiles by what the PPU read (crates/cart/src/board/tilebank.rt).
