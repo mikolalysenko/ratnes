@@ -34,7 +34,8 @@ def vs_image(body, ppu=0, hardware=0, device=4, console=1):
 
 
 def read_ports(a):
-    """$4016 to $10, and $4017 to $11, over and over."""
+    """$4016 to $10, and $4017 to $11, over and over. The strobe holds the sticks at button A."""
+    a.lda_imm(1), a.sta_abs(0x4016)
     a.label("again")
     a.lda_abs(0x4016), a.sta_zp(0x10)
     a.lda_abs(0x4017), a.sta_zp(0x11)
@@ -166,8 +167,9 @@ class VsPanelTests(unittest.TestCase):
         for player in (0, 1):
             for bit, name in enumerate(order):
                 held = "".join(c if c == name else "." for c in "RLDUTSBA")
-                row = "|0|%s|%s||" % ((held, "." * 8) if player == 0 else ("." * 8, held))
-                movie = self.write("s.fm2", ("version 3\nport0 1\nport1 1\nport2 0\n" + (row + "\n") * 6).encode())
+                row = "|0|%s|%s||\n" % ((held, "." * 8) if player == 0 else ("." * 8, held))
+                head = "version 3\nport0 1\nport1 1\nport2 0\n|0|........|........||\n"
+                movie = self.write("s.fm2", (head + row * 6).encode())
                 for device, script in ((4, None), (5, None), (4, "left"), (5, "right")):
                     left = (device == 5) if script is None else script == "left"
                     args = [] if script is None else ["--panel", script]
@@ -177,6 +179,17 @@ class VsPanelTests(unittest.TestCase):
                     want = [0] * 16
                     want[8 * port + bit] = 1
                     self.assertEqual(got, want, (player, name, device, script))
+
+    def test_after_the_eighth_button(self):
+        """The shift register's serial input is grounded, and the buffer behind it inverts: from there on D0 is 1."""
+        def body(a):
+            a.lda_imm(1), a.sta_abs(0x4016), a.lda_imm(0), a.sta_abs(0x4016)
+            a.ldx_imm(0)
+            a.label("next")
+            a.lda_abs(0x4016), a.emit(0x95, 0x20), a.lda_abs(0x4017), a.emit(0x95, 0x30)
+            a.inx(), a.emit(0xE0, 10), a.bne("next")
+        got = self.peek(vs_image(body), 2, list(range(0x20, 0x2A)) + list(range(0x30, 0x3A)))
+        self.assertEqual(got, [0x80] * 8 + [0x81] * 2 + [0x00] * 8 + [0x01] * 2)
 
     def test_what_asks_for_a_panel(self):
         """A NES 2.0 header's console type, or bit 0 of byte 7 in a clean iNES header."""
