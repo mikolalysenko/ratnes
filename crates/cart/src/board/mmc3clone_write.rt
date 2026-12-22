@@ -9,6 +9,8 @@
 //! | 198, 199 | 0, 1: the MMC3's registers 6 and 7, all eight bits |
 //! | 208 | 0: PRG bank and mirroring; 1: the guard's index; 4 to 7: the guard's bytes |
 //! | 215 | 0: mode; 1: outer bank; 2: how the registers are scrambled |
+//! | 369 | 0: which game; 1, 2: mapper 40's counter, low byte first; 3: whether it counts; 4: the bank at $C000 |
+//! | 399 | 0, 1: CHR banks; 2, 3: PRG banks at $A000 and $C000 |
 //! | 219 | 0 to 3: PRG banks; 4 to 11: CHR banks; 12: CHR A14 to A16 for the next one; 13: index; 14: outer bank, and in bit 7 whether these registers count |
 #![dialect(Rust)]
 
@@ -102,6 +104,16 @@ impl Mmc3Clone {
         Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
     }
 
+    /// Whether 369 runs its game for mapper 40, which has ROM at $6000 too.
+    fn game_40(&self) -> bool
+        ensures sem { result ≡ specs.mmc3clone_game_40 self.now }
+    {
+        match self.kind {
+            Mmc3CloneKind::M369 => self.byte(0) == 0x13,
+            _ => false,
+        }
+    }
+
     /// Whether the board has 4 KiB of RAM at $5000-$5FFF, which the header counts with the rest.
     fn has_low_ram(&self, len: usize) -> bool
         ensures sem { result ≡ specs.mmc3clone_has_low_ram self.now len }
@@ -146,7 +158,11 @@ impl Mmc3Clone {
         if addr >= 0x8000 {
             self.read_rom(prg, addr)
         } else if addr >= 0x6000 {
-            self.mmc3.cpu_read(prg, prg_ram, addr)
+            if self.game_40() {
+                if prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, 0x0E, addr)]) }
+            } else {
+                self.mmc3.cpu_read(prg, prg_ram, addr)
+            }
         } else if addr >= 0x5000 && self.has_low_ram(prg_ram.len()) {
             Some(prg_ram[LOW_RAM + ((addr & 0x0FFF) as usize)])
         } else {
@@ -257,6 +273,41 @@ impl Mmc3Clone {
         }
     }
 
+    /// 369: the outer register, and those of mapper 40. UNPINNED: that A13 has to be low for the
+    /// first, where the page's mask leaves the line out: one of the games has RAM at $6000, and
+    /// its writes there would pick another.
+    fn write_369(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3clone_write_369 self.old addr «data» }
+    {
+        let ours = self.game_40();
+        if (addr & 0xE100) == 0x4100 {
+            self.regs[0] = data;
+        } else if ours {
+            match addr & 0xE000 {
+                0x8000 => {
+                    self.regs[1] = 0;
+                    self.regs[2] = 0;
+                    self.regs[3] = 0;
+                }
+                0xA000 => self.regs[3] = 1,
+                0xE000 => self.regs[4] = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// 399: bit 7 says which of the two banks.
+    fn write_399(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3clone_write_399 self.old addr «data» }
+    {
+        let which = (data >> 7) as usize;
+        match addr & 0xE001 {
+            0x8000 => self.regs[which] = data,
+            0x8001 => self.regs[2 + which] = data,
+            _ => {}
+        }
+    }
+
     /// What a board keeps for itself of a write, whether or not its MMC3 takes it too.
     fn write_beside(&mut self, addr: u16, data: u8)
         ensures sem { self.new ≡ specs.mmc3clone_write_beside self.old addr «data» }
@@ -280,11 +331,14 @@ impl Mmc3Clone {
                 }
             }
             Mmc3CloneKind::M219 => self.write_219(addr, data),
+            Mmc3CloneKind::M369 => self.write_369(addr, data),
+            Mmc3CloneKind::M399 => self.write_399(addr, data),
             _ => {}
         }
     }
 
-    /// Whether the MMC3 takes a write: while 219's second set counts, $8000 and $8001 are its.
+    /// Whether the MMC3 takes a write: while 219's second set counts, $8000 and $8001 are its,
+    /// and 399's are always. UNPINNED: that 369's misses those of the game for mapper 40.
     fn seen(&self, addr: u16, data: u8) -> bool
         ensures sem { result ≡ specs.mmc3clone_seen self.now addr «data» }
     {
@@ -296,6 +350,8 @@ impl Mmc3Clone {
                     (addr & 0xE000) != 0x8000 || !self.has(14, 0x80)
                 }
             }
+            Mmc3CloneKind::M369 => addr < 0x8000 || !self.game_40(),
+            Mmc3CloneKind::M399 => (addr & 0xE000) != 0x8000,
             _ => true,
         }
     }
@@ -364,13 +420,42 @@ impl Mmc3Clone {
     pub fn irq(&self) -> bool
         ensures sem { result ≡ specs.mmc3clone_irq self.now }
     {
-        self.mmc3.irq()
+        self.mmc3.irq() || self.due_40()
+    }
+
+    /// 369: mapper 40's interrupt is the thirteenth bit of its counter, which takes it back after
+    /// as many cycles more.
+    fn due_40(&self) -> bool
+        ensures sem { result ≡ specs.mmc3clone_due_40 self.now }
+    {
+        match self.kind {
+            Mmc3CloneKind::M369 => self.has(2, 0x10),
+            _ => false,
+        }
+    }
+
+    fn count_40(&mut self)
+        ensures sem { self.new ≡ specs.mmc3clone_count_40 self.old }
+    {
+        match self.kind {
+            Mmc3CloneKind::M369 => {
+                if self.byte(3) != 0 {
+                    let low = self.byte(1).wrapping_add(1);
+                    self.regs[1] = low;
+                    if low == 0 {
+                        self.regs[2] = self.byte(2).wrapping_add(1) & 0x1F;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn cpu_clock(&mut self)
         ensures sem { self.new ≡ specs.mmc3clone_cpu_clock self.old }
     {
         self.mmc3.cpu_clock();
+        self.count_40();
     }
 
     pub fn ppu_addr(&mut self, addr: u16)

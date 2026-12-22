@@ -164,6 +164,7 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
 | UNROM 512 | [30](https://www.nesdev.org/wiki/UNROM_512) | 16 KiB + fixed last; flash | 8 of 32 KiB of RAM | Header: two pages, one by register, or four in the last 8 KiB of CHR RAM; submapper 3: register | — |
 | GTROM | [111](https://www.nesdev.org/wiki/GTROM) | 32 KiB; flash | 8 of 16 KiB of RAM | Four and `$3000-$3EFF`, one of two sets, in 16 KiB of RAM | — |
 | One ROM | [218](https://www.nesdev.org/wiki/INES_Mapper_218) | Fixed 32 KiB | The console's 2 KiB | The same 2 KiB, with its A10 on PPU A10, A11, A12 or A13 by the header | — |
+| Two copies of licensed games | [417](https://www.nesdev.org/wiki/NES_2.0_Mapper_417); submapper 1: *RoboCop* | 8+8+8 KiB + fixed last | Eight 1 KiB | One of the console's two pages each, by a register, or on submapper 1 by bit 7 of the first four CHR banks | CPU cycles: 1,024 after `$8030` is written, or 4,096 on submapper 1; the counter never stops |
 
 - **The Namco 163's RAM.** 128 bytes behind an address and a data port, in the cartridge's `vram`
   with the port and the sound's two counters. The [sound channels](https://www.nesdev.org/wiki/Namco_163_audio)
@@ -319,6 +320,7 @@ CPU cycles stands in for the disk system's timer.
 | [538](https://www.nesdev.org/wiki/NES_2.0_Mapper_538) | One register for the banks at `$6000` and `$8000` | None |
 | [539](https://www.nesdev.org/wiki/NES_2.0_Mapper_539) | 8 KiB at `$A000`, with RAM in six pieces over the ROM | None |
 | [548](https://www.nesdev.org/wiki/NES_2.0_Mapper_548) | 16 KiB at `$8000`, which waits in a latch until a second write | Asked for from 23,680 to 24,319 cycles |
+| [303](https://www.nesdev.org/wiki/NES_2.0_Mapper_303) | 16 KiB at `$8000`, which waits in a latch until `$5100` is written; RAM at `$6000` | The disk system's timer by `$4020`, `$4021` and `$4030`: once, one cycle after the count gets to 0 |
 | [554](https://www.nesdev.org/wiki/NES_2.0_Mapper_554) | 8 KiB at `$6000` and 8 KiB of CHR, by reading certain addresses | None |
 
 - An iNES header has no submapper: 108's boards are told apart by the CHR memory and the mirroring, as its page
@@ -328,7 +330,8 @@ CPU cycles stands in for the disk system's timer.
   address given; the lengths of 304's and 535's counters, which the pages take from another emulator, and
   whether 304 has a working one at all; what a counter does when nobody answers its interrupt, unless the page
   says so; the length of 548's; that a write to `$C000` answers the KS202's; three fixed banks of 416, taken from
-  mapper 50; the address lines of 539's RAM.
+  mapper 50; the address lines of 539's RAM; that 303's `$4021` starts its timer, for the board's page has no
+  `$4022`, with which a program starts the disk system's; the other bits of its `$4030`, here 0.
 - Not modelled: 357's switches, which only the disk game's position is for.
 - These cartridges have no sound chip, though many of the games still write to the disk system's.
 - `tests/test_board_disk.py` checks the registers, the RAM's places and the counters against the wiki; no test
@@ -388,7 +391,8 @@ A13 and A14 the MMC3 sees.
 | Mapper | The outer register |
 |---|---|
 | [267](https://www.nesdev.org/wiki/NES_2.0_Mapper_267), [287](https://www.nesdev.org/wiki/NES_2.0_Mapper_287), [291](https://www.nesdev.org/wiki/NES_2.0_Mapper_291), [315](https://www.nesdev.org/wiki/NES_2.0_Mapper_315), [334](https://www.nesdev.org/wiki/NES_2.0_Mapper_334), [345](https://www.nesdev.org/wiki/NES_2.0_Mapper_345), [348](https://www.nesdev.org/wiki/NES_2.0_Mapper_348), [361](https://www.nesdev.org/wiki/NES_2.0_Mapper_361), [364](https://www.nesdev.org/wiki/NES_2.0_Mapper_364), [457](https://www.nesdev.org/wiki/NES_2.0_Mapper_457) | One, in the byte |
-| [322](https://www.nesdev.org/wiki/NES_2.0_Mapper_322), [327](https://www.nesdev.org/wiki/NES_2.0_Mapper_327), [339](https://www.nesdev.org/wiki/NES_2.0_Mapper_339), [344](https://www.nesdev.org/wiki/NES_2.0_Mapper_344), [366](https://www.nesdev.org/wiki/NES_2.0_Mapper_366), [393](https://www.nesdev.org/wiki/NES_2.0_Mapper_393), [430](https://www.nesdev.org/wiki/NES_2.0_Mapper_430), [443](https://www.nesdev.org/wiki/NES_2.0_Mapper_443), [444](https://www.nesdev.org/wiki/NES_2.0_Mapper_444), [458](https://www.nesdev.org/wiki/NES_2.0_Mapper_458), [460](https://www.nesdev.org/wiki/NES_2.0_Mapper_460) | One, in the address lines. 327, 339 and 366 can lock it |
+| [392](https://www.nesdev.org/wiki/NES_2.0_Mapper_392) | One, in the byte, which takes one game and then nothing; until then, a menu in a ROM of 32 KiB with 8 KiB of CHR RAM |
+| [321](https://www.nesdev.org/wiki/NES_2.0_Mapper_321), [322](https://www.nesdev.org/wiki/NES_2.0_Mapper_322), [327](https://www.nesdev.org/wiki/NES_2.0_Mapper_327), [339](https://www.nesdev.org/wiki/NES_2.0_Mapper_339), [344](https://www.nesdev.org/wiki/NES_2.0_Mapper_344), [366](https://www.nesdev.org/wiki/NES_2.0_Mapper_366), [393](https://www.nesdev.org/wiki/NES_2.0_Mapper_393), [430](https://www.nesdev.org/wiki/NES_2.0_Mapper_430), [443](https://www.nesdev.org/wiki/NES_2.0_Mapper_443), [444](https://www.nesdev.org/wiki/NES_2.0_Mapper_444), [458](https://www.nesdev.org/wiki/NES_2.0_Mapper_458), [460](https://www.nesdev.org/wiki/NES_2.0_Mapper_460) | One, in the address lines. 327, 339 and 366 can lock it |
 | [376](https://www.nesdev.org/wiki/NES_2.0_Mapper_376), [391](https://www.nesdev.org/wiki/NES_2.0_Mapper_391), [395](https://www.nesdev.org/wiki/NES_2.0_Mapper_395), [412](https://www.nesdev.org/wiki/NES_2.0_Mapper_412), [432](https://www.nesdev.org/wiki/NES_2.0_Mapper_432), [441](https://www.nesdev.org/wiki/NES_2.0_Mapper_441) | 391 a byte and an address line, 441 a byte, 376, 395 and 432 two bytes, 412 four. All but 376 can lock them; of 432, only submappers 2 and 3 |
 | [372](https://www.nesdev.org/wiki/NES_2.0_Mapper_372), [373](https://www.nesdev.org/wiki/NES_2.0_Mapper_373), [401](https://www.nesdev.org/wiki/NES_2.0_Mapper_401) | Four in turn at `$6000`, as on 45, until one of them locks them; `$6001` clears them |
 | [134](https://www.nesdev.org/wiki/INES_Mapper_134) | Four, for games of MMC3 and of CNROM; the lock leaves CNROM's two bits free |
@@ -440,12 +444,14 @@ tables the PPU's address last lay in), one specification (`specs/Mmc3clone.antt`
 | [12](https://www.nesdev.org/wiki/INES_Mapper_012) | A register at `$4132` holds CHR A18 for either pattern table. The interrupt counter is the MMC3A's |
 | [121](https://www.nesdev.org/wiki/INES_Mapper_121) | A guard at `$8001` and `$8003` puts PRG banks in place of the MMC3's, and an array at `$5000-$5FFF` answers reads. More than 256 KiB of PRG ROM means the board with an outer bank; the other wires CHR A18 to PPU A12 |
 | [165](https://www.nesdev.org/wiki/INES_Mapper_165) | 4 KiB CHR banks, two for each pattern table, chosen by latches as on the MMC2; bank 0 is 4 KiB of RAM |
-| [195](https://www.nesdev.org/wiki/INES_Mapper_195) | 8 KiB of CHR RAM covers two or four of the CHR ROM's pages: the last page from `$80` on that the PPU wrote to says which. Some boards have 4 KiB more of PRG RAM at `$5000` |
+| [195](https://www.nesdev.org/wiki/INES_Mapper_195), [536](https://www.nesdev.org/wiki/NES_2.0_Mapper_536), [537](https://www.nesdev.org/wiki/NES_2.0_Mapper_537) | 8 KiB of CHR RAM covers two or four of the CHR ROM's pages: the last page from `$80` on that the PPU wrote to says which. Some boards have 4 KiB more of PRG RAM at `$5000` |
 | [198](https://www.nesdev.org/wiki/INES_Mapper_198), [199](https://www.nesdev.org/wiki/INES_Mapper_199) | Seven bits of PRG bank, 12 KiB of RAM at `$5000-$7FFF`, and 8 KiB of CHR RAM that nothing banks. The last 128 KiB of 198's ROM are a chip of their own |
 | [208](https://www.nesdev.org/wiki/INES_Mapper_208) | 32 KiB PRG banks and the mirroring in a register at `$4800`, and a guard at `$5000-$5FFF` that changes the bytes written to it. Submapper 1 has neither, and takes its PRG bank from the MMC3's register 6 |
 | [215](https://www.nesdev.org/wiki/INES_Mapper_215) | Outer banks and NROM games by `$5000` and `$5001`; `$5007` changes the order of the MMC3's addresses and bank numbers |
 | [219](https://www.nesdev.org/wiki/INES_Mapper_219) | A second set of bank registers behind `$8000` and `$8001`, which `$8002` turns on, and an outer bank at `$5002` and `$5003` |
 | [263](https://www.nesdev.org/wiki/NES_2.0_Mapper_263), [325](https://www.nesdev.org/wiki/NES_2.0_Mapper_325) | Crossed lines: 263's address and data, 325's address and bank outputs |
+| [369](https://www.nesdev.org/wiki/NES_2.0_Mapper_369) | A multicart whose games are for an NROM, the MMC3, and mapper 40, whose bank and counter are here too |
+| [399](https://www.nesdev.org/wiki/NES_2.0_Mapper_399) | BATMAP-000: two 8 KiB PRG and two 4 KiB CHR banks of its own behind `$8000` and `$8001`; the mirroring and the interrupt are the MMC3's |
 | [513](https://www.nesdev.org/wiki/NES_2.0_Mapper_513) | The MMC3's CHR A16 and A17 are PRG A19 and A20, so the CPU's bank follows the PPU's address |
 
 - The page of 208 gives a table of 256 bytes for its guard. The code has the few gates that make the same table,
@@ -459,7 +465,9 @@ tables the PPU's address last lay in), one specification (`specs/Mmc3clone.antt`
   that an emulator has; the addresses that turn 165's latches, from the MMC2 but for their low bits; that 198
   doesn't bank its CHR RAM; which address lines 219's outer bank compares, and that its MMC3 misses the writes
   meant for the second set; that 325's two lines to A0 are joined by an OR; that bank 3 of 513, which would turn
-  on two chips at once, shows the third.
+  on two chips at once, shows the third; that 536 and 537 are 195, whose text their pages have; for 369, that a
+  value of the outer register that its page doesn't list is an NROM game, that the second of these starts at 32 KiB,
+  that both MMC3 games have 128 KiB of CHR ROM, and that the outer register needs A13 low.
 - `tests/test_board_mmc3clone.py` checks the module against the wiki's tables; no test from hardware covers these
   boards.
 
@@ -476,7 +484,7 @@ of the PPU or writes of the CPU, up or down. The boards differ in the outer bank
 | [35](https://www.nesdev.org/wiki/J.Y._Company_ASIC), [209](https://www.nesdev.org/wiki/J.Y._Company_ASIC), [211](https://www.nesdev.org/wiki/J.Y._Company_ASIC) | 512 KiB | 256 or 512 KiB | One board. The wiki has no board that behaves as 211 was once thought to |
 | [90](https://www.nesdev.org/wiki/J.Y._Company_ASIC) | 512 KiB | 256 or 512 KiB | A jumper turns off the chip's own nametable registers |
 | [281](https://www.nesdev.org/wiki/NES_2.0_Mapper_281) | 256 KiB | 256 KiB | One number for both |
-| [282](https://www.nesdev.org/wiki/NES_2.0_Mapper_282), [358](https://www.nesdev.org/wiki/NES_2.0_Mapper_358), [386](https://www.nesdev.org/wiki/NES_2.0_Mapper_386) | 256 KiB | 256 or 512 KiB | The bits in three orders |
+| [282](https://www.nesdev.org/wiki/NES_2.0_Mapper_282), [358](https://www.nesdev.org/wiki/NES_2.0_Mapper_358), [363](https://www.nesdev.org/wiki/NES_2.0_Mapper_363), [386](https://www.nesdev.org/wiki/NES_2.0_Mapper_386) | 256 KiB | 256 or 512 KiB | The bits in three orders. The page of 363 is a copy of that of 358 |
 | [388](https://www.nesdev.org/wiki/NES_2.0_Mapper_388) | 256 KiB | 256 or 512 KiB | A fourth order, and the jumper of 90 |
 | [387](https://www.nesdev.org/wiki/NES_2.0_Mapper_387) | 128 KiB | 256 or 512 KiB | The order of 386 |
 | [295](https://www.nesdev.org/wiki/NES_2.0_Mapper_295), [397](https://www.nesdev.org/wiki/NES_2.0_Mapper_397) | 128 KiB, 256 KiB | 128 KiB | One number for both; 397 leaves PRG A17 to the bank registers |
@@ -504,6 +512,7 @@ One state (`VrcClone`: the `Vrc24` of [`vrc24.rt`](../crates/cart/src/board/vrc2
 | [266](https://www.nesdev.org/wiki/NES_2.0_Mapper_266) | VRC4 with the CPU's A13 and A14 crossed, inside 32 KiB of PRG; a four-bit converter |
 | [298](https://www.nesdev.org/wiki/NES_2.0_Mapper_298) | VRC4 whose `$F003` drops the interrupt but doesn't touch the counter's switch |
 | [308](https://www.nesdev.org/wiki/NES_2.0_Mapper_308) | VRC2 with an interrupt counter of 12 and 4 bits |
+| [362](https://www.nesdev.org/wiki/NES_2.0_Mapper_362) | VRC4; the two highest bits of the CHR register that the PPU's address picks are PRG A17 and A18. `$F003` as on 298 |
 | [384](https://www.nesdev.org/wiki/NES_2.0_Mapper_384), [450](https://www.nesdev.org/wiki/NES_2.0_Mapper_450) | VRC4 or VRC2 with an outer bank of 128 KiB; 384's can be locked |
 | [398](https://www.nesdev.org/wiki/NES_2.0_Mapper_398) | VRC4; the address of a write picks a second CHR chip and 32 KiB of PRG, whose A15 follows the PPU's address |
 | [447](https://www.nesdev.org/wiki/NES_2.0_Mapper_447) | VRC4 with an outer bank, and games of 16 or 32 KiB |
@@ -511,6 +520,7 @@ One state (`VrcClone`: the `Vrc24` of [`vrc24.rt`](../crates/cart/src/board/vrc2
 | [520](https://www.nesdev.org/wiki/NES_2.0_Mapper_520) | VRC4 with CHR RAM; bit 3 of the CHR register that the PPU's address picks is PRG A18 |
 | [525](https://www.nesdev.org/wiki/NES_2.0_Mapper_525) | No VRC, but discrete logic at a VRC2's addresses |
 | [528](https://www.nesdev.org/wiki/NES_2.0_Mapper_528) | An FME-7's banks without its index register, and a VRC4's interrupt counter |
+| [529](https://www.nesdev.org/wiki/NES_2.0_Mapper_529) | VRC4; its second PRG register picks 16 KiB at `$8000`. A 93C56 to save in, if the header has 256 bytes of saved RAM |
 | [542](https://www.nesdev.org/wiki/NES_2.0_Mapper_542) | VRC4; the console's second KiB of RAM can take the place of the tiles at `$0C00` |
 | [544](https://www.nesdev.org/wiki/NES_2.0_Mapper_544) | VRC4 with a third PRG bank, a page for each nametable, and 2 KiB of CHR RAM that writes to CHR ROM place |
 
@@ -521,7 +531,8 @@ One state (`VrcClone`: the `Vrc24` of [`vrc24.rt`](../crates/cart/src/board/vrc2
   253's and 544's RAM needs no switch; the last 16 KiB of PRG at `$C000` on 525; that 448's AOROM register takes every
   write to ROM; that 528's second game follows the first in the image; that 542's two addresses reach the VRC4 as well.
   544's page says that its interrupt "seems to occur one M2 cycle later than on an original VRC4": here it doesn't.
-- [529](https://www.nesdev.org/wiki/NES_2.0_Mapper_529) has a serial EEPROM and isn't supported yet.
+- 529's serial EEPROM is that of `microwire.rt` (see 164 below), with 128 words of 16 bits. `UNPINNED`: the seven lines beside its output at `$5000`, here 0; and that all eight of
+  362's CHR registers are missing where A2 is high, which its page says of the first.
 - `tests/test_board_vrcclone.py` checks the module against the wiki's tables; no test from hardware covers these boards.
 
 ## The 8025 and the AA6023 (`crates/cart/src/board/mmc3ext.rt`, `mmc3ext_write.rt`)
@@ -587,6 +598,8 @@ screen. One state (`AutoChr`: 16 bytes of registers, that bit, and the PPU's A13
 | [162](https://www.nesdev.org/wiki/INES_Mapper_162), [163](https://www.nesdev.org/wiki/INES_Mapper_163) | FS304; FC-001, with a feedback bit at `$5500` | Two halves of 4 KiB by A9, while bit 7 of `$5000` is set |
 | [164](https://www.nesdev.org/wiki/INES_Mapper_164) | cy2000-3, with a 93C66 to save in | The same, and one bit for each dot: A0 picks half of a tile |
 | [558](https://www.nesdev.org/wiki/NES_2.0_Mapper_558) | YC-03-09, with a 93C66 or saved RAM | Unbanked |
+| [257](https://www.nesdev.org/wiki/NES_2.0_Mapper_257) | Dongda's PEC-586 in China, whose program is spread over the last KiB of every 8 KiB of ROM | As 164 |
+| [371](https://www.nesdev.org/wiki/NES_2.0_Mapper_371) | The same computer in Spain: a ROM of 64 KiB and one of 512 KiB | As 164 |
 | [497](https://www.nesdev.org/wiki/NES_2.0_Mapper_497) | Subor's LOGO cartridge | 32 KiB; the upper 4 KiB by A8 and A9 |
 | [514](https://www.nesdev.org/wiki/NES_2.0_Mapper_514), [518](https://www.nesdev.org/wiki/NES_2.0_Mapper_518) | Subor Karaoke, and Subor's learning cartridges | The lower 4 KiB, for reads only, by the console's own nametable |
 
@@ -595,10 +608,14 @@ The 93C66 is a serial EEPROM of 512 bytes (`microwire.rt`, `specs/Microwire.antt
 What the header calls saved RAM is this chip, always on 164 and at 512 bytes on 558, so it is not mapped at `$6000`.
 
 - Not modelled: the speech chips of 163's submapper 1 and of 518 (its port reads as ready and at the end of a message),
-  518's disk drive and its 128 KiB of further RAM.
+  518's disk drive and its 128 KiB of further RAM; the tape recorder of 257 and 371, whose input stays low; and 371's
+  guard, which resets the console when a program reads `$D100-$D1FF` of the ROM's first half.
+- The page of 257 has no registers for its submapper 1, the Russian computer, so `ratnes` refuses it.
 - `UNPINNED`: that Subor's boards keep their registers in a reset; what 163's two highest PRG lines do where a board of up
   to 1 MiB ties them together; 0 in the port bits that the pages don't show; that 558's input is 1 without an EEPROM;
-  that 518 looks at A8 to A11 for its registers. Of the EEPROM: that a write takes no time (the data sheet has up to
+  that 518 looks at A8 to A11 for its registers; that a reset gives 257 and 371 what they have at power-on; that 371's
+  smaller ROM comes first in the image, and that nothing answers for the numbers that its page doesn't list.
+  Of the EEPROM: that a write takes no time (the data sheet has up to
   5 ms, with the output low), that the output is 1 while the chip doesn't drive it, that it starts with zeros, and that a
   write with too few bits does nothing.
 - `tests/test_board_autochr.py` checks the module against the wiki's tables and the data sheet; no test from hardware
@@ -667,7 +684,7 @@ These do, in `Cart::reset`:
 | [324](https://www.nesdev.org/wiki/NES_2.0_Mapper_324), [470](https://www.nesdev.org/wiki/NES_2.0_Mapper_470) | Any reset | Clears the outer bank, and 324's lock, but not the game's bank |
 | [313](https://www.nesdev.org/wiki/NES_2.0_Mapper_313) | Any reset | Shows the next game |
 | [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381) | Any reset | Shows the next game; changes to the other chip; changes to the other half |
-| [162](https://www.nesdev.org/wiki/INES_Mapper_162), [163](https://www.nesdev.org/wiki/INES_Mapper_163), [164](https://www.nesdev.org/wiki/INES_Mapper_164), [558](https://www.nesdev.org/wiki/NES_2.0_Mapper_558) | Any reset | Clears the registers |
+| [162](https://www.nesdev.org/wiki/INES_Mapper_162), [163](https://www.nesdev.org/wiki/INES_Mapper_163), [164](https://www.nesdev.org/wiki/INES_Mapper_164), [558](https://www.nesdev.org/wiki/NES_2.0_Mapper_558), [257](https://www.nesdev.org/wiki/NES_2.0_Mapper_257), [371](https://www.nesdev.org/wiki/NES_2.0_Mapper_371) | Any reset | Gives the registers what they have at power-on |
 | [323](https://www.nesdev.org/wiki/NES_2.0_Mapper_323) | Any reset | Clears the outer bank and the lock, but not the MMC1 |
 | [374](https://www.nesdev.org/wiki/NES_2.0_Mapper_374) | Any reset | Shows the next game |
 | [354](https://www.nesdev.org/wiki/NES_2.0_Mapper_354) | Any reset | Clears the latch |
@@ -691,7 +708,8 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
   image's PRG ROM, and nothing else.
 - Mapper 16 and 159 images with a battery persist their EEPROM alone, 256 and 128 bytes. Mapper 157
   images persist the Datach's own 256 bytes, then with a battery the game cartridge's 128. Mapper 164 images, and
-  558 images with 512 bytes of saved RAM, persist the 512 bytes of theirs.
+  558 images with 512 bytes of saved RAM, persist the 512 bytes of theirs, and 529 images the 256 bytes that
+  their header must declare.
 - Power cycles preserve the battery-backed slices when `--save-ram` is active.
 - Runs without `--save-ram` never touch save files, keeping headless runs and movie replays
   deterministic. The ROM image itself is never written.

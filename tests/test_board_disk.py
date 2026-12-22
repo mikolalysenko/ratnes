@@ -86,6 +86,12 @@ ROWS = [
     (302, 0, 16, 0, "w B000 F1;w B001 F2;w B002 04;w C000 05;w CFFE 06;w D000 07;w D002 08;w E000 09;w E003 01",
      [rom(7, 8, 9, 16), rom(33, 4, 5, 6), 13, 14, 15], 0, H),
     (302, 0, 16, 0, "w 9FFF 01;w A000 00;w F000 05", [rom(0) * 4, rom(0) * 4, 13, 14, 15], 0, V),
+    # 303's bank is A6, A3 and A2, and waits for $5100.
+    (303, 0, 16, 0, "", [RAM, 0, 1, 4, 5], 0, V),
+    (303, 0, 16, 0, "w 4A4C 00", [RAM, 0, 1, 4, 5], 0, V),
+    (303, 0, 16, 0, "w 4AFF 00;w 51FF 00", [RAM, 14, 15, 4, 5], 0, V),
+    (303, 0, 16, 0, "w 4A48 00;w 5100 00;w 4A04 00;w 4025 08", [RAM, 12, 13, 4, 5], 0, H),
+    (303, 0, 16, 0, "w 4A44 00;w 4B00 00;w 5000 00;w 5200 00;w 5100 00;w 4025 F7", [RAM, 10, 11, 4, 5], 0, V),
     (304, 0, 8, 1, "", [4, 0, 1, 2, 3], 0, HEADER),
     (304, 0, 8, 1, "w 4027 FF", [5, 0, 1, 2, 3], 0, HEADER),
     (304, 0, 4, 1, "w 4027 01", [1, 0, 1, 2, 3], 0, HEADER),
@@ -222,7 +228,7 @@ class DiskBoard(unittest.TestCase):
         span = lambda first, last: set(range(first, last + 1))
         six = span(0x60, 0x7F)
         for mapper, prg, wanted in (
-            (56, 32, six), (106, 32, six), (309, 16, six), (346, 8, six), (548, 16, six),
+            (303, 16, six), (56, 32, six), (106, 32, six), (309, 16, six), (346, 8, six), (548, 16, six),
             (125, 16, span(0xC0, 0xDF)), (522, 16, span(0xC0, 0xDF)),
             (307, 16, span(0x60, 0x6F) | span(0xB0, 0xBF)), (535, 16, span(0xB8, 0xD7)),
             (347, 16, span(0x60, 0x6B) | span(0xB8, 0xBF) | span(0xCC, 0xD7)),
@@ -267,6 +273,7 @@ class DiskBoard(unittest.TestCase):
 
     def test_registers_that_can_be_read(self):
         for mapper, prg, commands, wanted in (
+            (303, 16, "r 4030;w 4020 02;w 4021 00;clk 2;r 4030;clk 1;r 4030;r 4030;r 4020;r 4031", "00 00 01 00 -- --"),
             (304, 8, "r 4041;r 4042;r 4055;r 4056", "-- FF FF --"),
             (368, 16, "r 4122;w 4122 FF;r 4122;w 4F22 24;r 4322;r 4120;r 4022;w 4122 CA;r 4122", "8A BF AE -- -- 8A"),
             (43, 10, "r 4122", "--"), (357, 64, "r 4122", "--"),
@@ -291,6 +298,8 @@ class DiskBoard(unittest.TestCase):
             (368, 0, 16, "w 4122 01;clk 4095;irq;clk 1;irq;w 4122 34;irq", "010"),
             (416, 0, 16, "w 4120 01;clk 4095;irq;clk 1;irq;w 4120 00;irq", "010"),
             (416, 0, 16, "w 8000 08;w 4120 01;clk 4096;irq;w 8000 00;w 4120 01;clk 4096;irq", "01"),
+            # The disk system's timer: once, and one cycle after it gets to 0.
+            (303, 0, 16, "clk 9000;irq;w 4020 05;clk 9000;irq;w 4021 01;clk 261;irq;clk 1;irq;clk 9000;irq;w 4021 01;irq", "000111"),
             # The page quotes 5,750 and 7,560 from another emulator.
             (304, 0, 8, "clk 6000;irq;w 4068 01;clk 5749;irq;clk 1;irq;w 4068 00;irq", "0010"),
             (535, 0, 16, "clk 8000;irq;w E000 02;clk 7559;irq;clk 1;irq;w EFFF 02;irq;clk 7560;irq;w E000 FD;clk 8000;irq",
@@ -312,6 +321,11 @@ class DiskBoard(unittest.TestCase):
             with self.subTest(mapper=mapper, submapper=submapper, commands=commands):
                 got = self.run_cmds(board_image(mapper, submapper, prg, 1), commands.split(";"))
                 self.assertEqual("".join(got), wanted)
+
+    def test_303_interrupts_once(self):
+        got = self.run_cmds(board_image(303, 0, 16, 1),
+                            "w 4021 00;clk 1;irq;r 4030;irq;clk 70000;irq;w 4021 00;clk 1;irq".split(";"))
+        self.assertEqual(got, ["1", "01", "0", "0", "1"])
 
     def test_boards_without_a_counter(self):
         for mapper in (103, 120, 125, 302, 305, 306, 307, 309, 312, 346, 347, 415, 522, 538, 539, 554):
