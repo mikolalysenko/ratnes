@@ -102,6 +102,14 @@ ROWS = [
     (306, 0, 16, 0, "w D957 00", [5] + LAST, 0, HEADER),
     (306, 0, 16, 0, "w D94B 00;w D902 00;w C903 00;w 5903 00", [2] + LAST, 0, HEADER),
     (306, 0, 16, 0, "w D973 00", [11] + LAST, 0, HEADER),
+    # 549: the address picks the bank, not the byte. Banks 8 to 11 are only at $8000-$FFFF.
+    (549, 0, 16, 0, "", [0, 8, 9, 10, 11], 0, HEADER),
+    (549, 0, 16, 0, "w 8014 00", [5, 8, 9, 10, 11], 0, HEADER),
+    (549, 0, 16, 0, "w FFDC 03", [7, 8, 9, 10, 11], 0, HEADER),
+    (549, 0, 16, 0, "w 8020 00", [12, 8, 9, 10, 11], 0, HEADER),
+    (549, 0, 16, 0, "w A02F 00", [15, 8, 9, 10, 11], 0, HEADER),
+    (549, 0, 16, 0, "w C038 00", [14, 8, 9, 10, 11], 0, HEADER),
+    (549, 0, 16, 0, "w 8008 00;w 7FFC 00;w 5010 00", [2, 8, 9, 10, 11], 0, HEADER),
     (307, 0, 16, 0, "w 8000 06;w 8001 05;w 9FFE 07;w 9FFF 09;w A001 03",
      [[RAM] * 2 + rom(30, 31), 5, rom(56, 57) + [RAM] * 2, 9, 15], 0, ONE),
     (307, 0, 16, 0, "w 8000 03;w 8001 01;w 8000 05;w 8001 01",
@@ -328,7 +336,7 @@ class DiskBoard(unittest.TestCase):
         self.assertEqual(got, ["1", "01", "0", "0", "1"])
 
     def test_boards_without_a_counter(self):
-        for mapper in (103, 120, 125, 302, 305, 306, 307, 309, 312, 346, 347, 415, 522, 538, 539, 554):
+        for mapper in (103, 120, 125, 302, 305, 306, 307, 309, 312, 346, 347, 415, 522, 538, 539, 549, 554):
             writes = ["w %X000 FF" % n for n in range(6, 16)] + ["w 4122 01", "w 4120 01", "w 4068 01"]
             with self.subTest(mapper=mapper):
                 self.assertEqual(self.run_cmds(board_image(mapper, 0, 16, 0), writes + ["clk 70000", "irq"]), ["0"])

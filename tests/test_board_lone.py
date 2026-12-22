@@ -1,8 +1,8 @@
 """Tests for the boards of one game or one multicart (`crates/cart/src/board/lone.rt`).
 
 Each row gives register writes and what they must select, worked out from the pages of mappers 55,
-233, 283, 331, 352, 354, 360, 400, 433, 452, 551 and 553 on the wiki, and for 51 from the two boards
-traced on the forum. They pin those texts, not a console.
+233, 283, 331, 352, 354, 360, 400, 433, 452, 551 and 553 on the wiki, and for 51 and 418 from the
+boards traced on the forum. They pin those texts, not a console.
 """
 import subprocess
 import unittest
@@ -14,9 +14,9 @@ from test_board_mmc3ext import HORIZONTAL, READ_PRG, TABLES, UPPER, VERTICAL, pr
 
 FILL = ["pw 2000 11", "pw 2C00 22"]
 # 8 KiB pages of PRG ROM in an image, and the size of CHR RAM as the header gives it.
-PRG = {51: 64, 55: 6, 283: 64, 331: 64, 354: 512, 400: 512, 551: 512, 553: 2}
-CHR_RAM = {51: 7, 233: 7, 283: 7, 354: 7, 400: 9, 433: 7, 452: 7}
-ALL = ((51, 0), (51, 1), (55, 0), (233, 0), (283, 0), (331, 0), (354, 0), (354, 1), (360, 0), (400, 0), (433, 0), (452, 0), (551, 0), (553, 0))
+PRG = {51: 64, 55: 6, 283: 64, 331: 64, 354: 512, 400: 512, 418: 16, 474: 6, 551: 512, 553: 2}
+CHR_RAM = {51: 7, 233: 7, 283: 7, 354: 7, 400: 9, 418: 7, 433: 7, 452: 7}
+ALL = ((51, 0), (51, 1), (55, 0), (233, 0), (283, 0), (331, 0), (354, 0), (354, 1), (360, 0), (400, 0), (418, 0), (433, 0), (452, 0), (474, 0), (474, 1), (551, 0), (553, 0))
 
 
 def image(mapper, submapper=0, prg=None, **more):
@@ -60,10 +60,12 @@ ROWS = [
     (400, 0, "", two(0, 7)), (400, 0, "w C000 05", two(5, 7)), (400, 0, "w FFFF 0D", two(5, 7)), (400, 0, "w 7000 1F;w C000 05", two(29, 7)),
     (400, 0, "w 77C0 18", two(24, 7)), (400, 0, "w 7001 18;w 7015 18", two(0, 7)), (400, 0, "w 7FFF F8", two(0, 255)),
     (400, 0, "w 8000 05;w BFFF 05", two(0, 7)),
+    (418, 0, "", two(0, 7)), (418, 0, "w 8001 0A", two(5, 7)), (418, 0, "w 8FFF F5", two(2, 7)), (418, 0, "w 8001 04;w 8000 0A;w 9001 0A;w A001 0A;w 7001 0A", two(2, 7)),
     (452, 0, "", two(0, 0)), (452, 0, latch(0x15, 0x00), two(10, 0)), (452, 0, latch(0x15, 0x02), [21] * 4),
     (452, 0, latch(0x14, 0x08), [20, 21, 22, 23]), (452, 0, latch(0x17, 0x08), [22, 23, 22, 23]), (452, 0, latch(0x10, 0x0A), [16, 17, 18, 19]),
     (452, 0, latch(0x10, 0x0C), [16, 17, 18, 23]), (452, 0, latch(0x10, 0x4C), [16, 17, 18, 31]), (452, 0, latch(0x10, 0x48), [16, 17, 18, 19]),
     (452, 0, latch(0xFF, 0x02), [255] * 4), (452, 0, "w DE2B 02", [21] * 4), (452, 0, "w E02A 02;w 7000 02", two(0, 0)),
+    (474, 0, "w 8000 01;w 6000 01", two(1, 2)), (474, 1, "w 8000 01;w 6000 01", two(1, 2)),
     (551, 0, "", two(0, 1)), (551, 0, "w 4801 05", two(4, 5)), (551, 0, "w 4800 02;w 4801 05", two(5, 7)),
     (551, 0, "w 4800 04;w 4801 05", two(5, 5)), (551, 0, "w 4800 06;w 4801 05", two(5, 7)), (551, 0, "w 4800 06;w 4801 0C", two(4, 6)),
     (551, 0, "w 4802 1F;w 4801 05", two(252, 253)), (551, 0, "w 4805 05;w 4C01 05;w 5801 05", two(0, 1)),
@@ -97,6 +99,15 @@ class LoneBoard(BoardCase):
         got = self.run_cmds(image(354, prg_ram_shift=7), [
             "w 6100 77;r 6100", "w F005 8A;r 6100;w 6100 55;w F015 0A;r 6100", "w F000 00;r 6100"])
         self.assertEqual(got, ["77", "15", "94", "77"])
+
+    def test_474_rom_below_8000(self):
+        """48 KiB for $4000-$FFFF, of which the console sees what is above its own registers."""
+        prg = bytes((n * 7 + n // 256) & 0xFF for n in range(0xC000))
+        for submapper, first in ((0, 0x4020), (1, 0x4800)):
+            rom_image = nes2(prg, rom(2, 4096), mapper=474, submapper=submapper, prg_ram_shift=7)
+            seen = [first, first + 1, 0x4FFF, 0x5000, 0x5FFF, 0x6000, 0x7FFF, 0x8000, 0xBFFF, 0xC000, 0xFFFF]
+            got = self.run_cmds(rom_image, ["w 6000 FF;w 5000 FF"] + ["r %04X" % at for at in [first - 1] + seen])
+            self.assertEqual(got, ["--"] + ["%02X" % prg[at - 0x4000] for at in seen])
 
     def test_ram(self):
         for mapper in (233, 331, 360, 551, 553):
@@ -180,6 +191,7 @@ class LoneBoard(BoardCase):
             (331, 0, "w E000 04", HORIZONTAL), (331, 0, "w E000 0B", VERTICAL), (354, 0, "w F000 40", HORIZONTAL), (354, 0, "w F000 BF", VERTICAL),
             (354, 1, "w E000 40", HORIZONTAL), (360, 0, "w 8000 10", VERTICAL), (400, 0, "w 7800 20", HORIZONTAL), (400, 0, "w 7800 DF", VERTICAL),
             (433, 0, "w 8000 40", HORIZONTAL), (433, 0, "w 8000 C0", HORIZONTAL), (433, 0, "w 8000 80", VERTICAL), (433, 0, "w 8000 00", VERTICAL),
+            (418, 0, "w 9001 01", HORIZONTAL), (418, 0, "w 9FFF FE", VERTICAL), (418, 0, "w 9001 01;w 9000 00;w 8001 0E", HORIZONTAL), (418, 0, "w 8001 01", VERTICAL),
             (452, 0, latch(0, 0x01), HORIZONTAL), (452, 0, latch(0, 0x7E), VERTICAL),
         ):
             for header in (0, 1):
@@ -209,7 +221,7 @@ class LoneBoard(BoardCase):
 
     def test_state_round_trip(self):
         for mapper, submapper in ALL:
-            if mapper in (55, 360, 553):
+            if mapper in (55, 360, 474, 553):
                 continue  # They have no register, so `statecheck` cannot give them another state.
             with self.subTest(mapper=mapper):
                 path = self.rom(image(mapper, submapper, prg_ram_shift=7))

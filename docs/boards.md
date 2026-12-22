@@ -263,8 +263,13 @@ the page number that the MMC3 puts out, whose two fixed pages are 62 and 63.
 | [189](https://www.nesdev.org/wiki/INES_Mapper_189), [196](https://www.nesdev.org/wiki/INES_Mapper_196) | PRG by 32 KiB; 196 wires the MMC3's A0 to another line |
 | [197](https://www.nesdev.org/wiki/INES_Mapper_197) | CHR in pages of twice the size |
 | [250](https://www.nesdev.org/wiki/INES_Mapper_250) | The MMC3's A0 is A10 and its data is A0-A7 |
+| [472](https://www.nesdev.org/wiki/NES_2.0_Mapper_472) | 52 with its bits in another order |
+| [473](https://www.nesdev.org/wiki/NES_2.0_Mapper_473) | Four registers at `$4800`: until the first is written, the last page of the first 512 KiB everywhere; then 8 KiB four times, or an MMC3 with up to 2 MiB of PRG, whose registers can be locked |
 | [254](https://www.nesdev.org/wiki/INES_Mapper_254) | RAM reads are garbled until `$8000` has been written |
 
+- The pages of 472 and 473 have no registers. Those here are from [472's board](http://krzysiobal.com/carts/?action=view&id=494)
+  and from [a description of 473's](https://forums.nesdev.org/viewtopic.php?p=288190#p288190). `UNPINNED`: that a reset takes 472 back to its menu, as it does 52;
+  473's last two pages with 2 MiB, and that it answers at those four addresses only.
 - An iNES header cannot declare CHR RAM beside CHR ROM, so for mappers 74, 119, 191, 192 and 194 the
   mapper number decides its size.
 - `UNPINNED`: what the registers hold at power-on, here 0, with all of CHR within reach on 45; the solder
@@ -328,6 +333,7 @@ CPU cycles stands in for the disk system's timer.
 | [120](https://www.nesdev.org/wiki/INES_Mapper_120), [125](https://www.nesdev.org/wiki/INES_Mapper_125), [306](https://www.nesdev.org/wiki/NES_2.0_Mapper_306), [415](https://www.nesdev.org/wiki/NES_2.0_Mapper_415) | 8 KiB at `$6000`; 125 has RAM at `$C000` | None |
 | [304](https://www.nesdev.org/wiki/NES_2.0_Mapper_304) | 8 KiB at `$6000` | 5,750 cycles |
 | [535](https://www.nesdev.org/wiki/NES_2.0_Mapper_535) | 8 KiB at `$6000`; RAM at `$B800-$D7FF` | 7,560 cycles |
+| [549](https://www.nesdev.org/wiki/NES_2.0_Mapper_549) | 8 KiB at `$6000`, by the address of a write | None |
 | [302](https://www.nesdev.org/wiki/NES_2.0_Mapper_302), [305](https://www.nesdev.org/wiki/NES_2.0_Mapper_305) | Eight, or four, banks of 2 KiB from `$6000`. The fixed ones of 305 are in reverse order | None |
 | [307](https://www.nesdev.org/wiki/NES_2.0_Mapper_307), [522](https://www.nesdev.org/wiki/NES_2.0_Mapper_522) | An MMC3's pair of registers for two PRG banks; 307 also has one for each nametable | None |
 | [309](https://www.nesdev.org/wiki/NES_2.0_Mapper_309) | 8 KiB at `$8000`; RAM at `$6000` | None |
@@ -349,6 +355,7 @@ CPU cycles stands in for the disk system's timer.
   says so; the length of 548's; that a write to `$C000` answers the KS202's; three fixed banks of 416, taken from
   mapper 50; the address lines of 539's RAM; that 303's `$4021` starts its timer, for the board's page has no
   `$4022`, with which a program starts the disk system's; the other bits of its `$4030`, here 0.
+- 549's page has no registers; they are from [its board](https://forums.nesdev.org/viewtopic.php?p=242567#p242567), as is the order of the ROM's banks.
 - Not modelled: 357's switches, which only the disk game's position is for.
 - These cartridges have no sound chip, though many of the games still write to the disk system's.
 - `tests/test_board_disk.py` checks the registers, the RAM's places and the counters against the wiki; no test
@@ -370,6 +377,11 @@ often with the upper 16 KiB fixed as on UNROM, an 8 KiB CHR bank and the mirrori
   missing banks either; that 235 shows vertical mirroring for a clear A13, where its page says one thing in the
   table and another in the note on the 74'153; the outer lines of 285 in its 32 KiB mode; that 409 hears all of `$8000-$FFFF`; that
   only 271, 381, 382, 414 and 429's submapper 2 have bus conflicts.
+- Nor have the pages of 277, 279 and 280. The registers are those of the boards that people traced:
+  [277](https://forums.nesdev.org/viewtopic.php?p=211420#p211420), a byte; [279](http://krzysiobal.com/carts/?action=view&id=29), a byte at `$7000-$7FFF`, with
+  bit 7 for a lock and other wiring for some of its banks; [280](https://forums.nesdev.org/viewtopic.php?p=211772#p211772), the address lines and the byte in
+  turn, for its reset button changes between a multicart and a 128 KiB game with UNROM's wiring. `UNPINNED`: which of the
+  two 280 starts with, and that the game's ROM comes last in the image.
 - The pages of 214 and 217 have no registers. [Those here](https://forums.nesdev.org/viewtopic.php?p=294026#p294026) are
   the ones that a person who dumped the cartridges worked out; 217's are also on
   [its board's page](http://krzysiobal.com/carts/?action=view&id=131).
@@ -706,7 +718,9 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
 | [354](https://www.nesdev.org/wiki/NES_2.0_Mapper_354) | FAM250, 810139C; submapper 1: 810331C | Mapper 15's modes by address lines, and one with 8 KiB of ROM at `$6000` |
 | [360](https://www.nesdev.org/wiki/NES_2.0_Mapper_360) | Bit Corp's 3150 | Five switches in place of a menu |
 | [400](https://www.nesdev.org/wiki/NES_2.0_Mapper_400) | retroUSB's 8-BIT XMAS 2017 | Outer banks at `$7000` and `$7800`, 32 KiB of CHR RAM |
+| [418](https://www.nesdev.org/wiki/NES_2.0_Mapper_418) | 821007C | *Highway Star*: 16 KiB beside the last 16, and the mirroring, in two latches |
 | [452](https://www.nesdev.org/wiki/NES_2.0_Mapper_452) | DS-9-27 | 8 KiB of RAM in place of any 8 KiB of `$8000-$FFFF` |
+| [474](https://www.nesdev.org/wiki/NES_2.0_Mapper_474) | NROM-383; submapper 1: NROM-368 | ROM from `$4020`, or from `$4800`, to `$FFFF`; no register |
 | [551](https://www.nesdev.org/wiki/NES_2.0_Mapper_551) | Mapper 178 with CHR ROM | Registers at `$4800-$4803` |
 | [553](https://www.nesdev.org/wiki/NES_2.0_Mapper_553) | Sachen 3013 | `$8000-$BFFF` reads as `$3A` |
 
@@ -715,6 +729,9 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
   and [F-13-G](https://forums.nesdev.org/viewtopic.php?p=248952#p248952). The page gives submapper 1 to a third, 850828C.
   `UNPINNED`: that it is like 820718C, whose number is of the same kind. The usual image is F-13-G's: both end with *Double
   Dribble*.
+- 418's page has no registers either. Those here are from [the circuit diagram](https://forums.nesdev.org/viewtopic.php?p=256955#p256955) of one of its two boards.
+  `UNPINNED`: which latch is at `$8001` and which at `$9001`, for the text beside the diagram says the opposite.
+- 474 is described [on the forum](https://forums.nesdev.org/viewtopic.php?p=288104#p288104).
 - 233's page doubts its own description, which its author could not test: `ratnes` follows it, `UNPINNED`.
 - `UNPINNED`: that registers start at 0 (354's page says so); that 360's switches pick a CHR bank of the same number;
   that the lines A1 to A8 pick 452's bank, for the page shows twelve of the sixteen bits, in that order.
@@ -858,6 +875,8 @@ These do, in `Cart::reset`:
 | [374](https://www.nesdev.org/wiki/NES_2.0_Mapper_374) | Any reset | Shows the next game |
 | [51](https://www.nesdev.org/wiki/INES_Mapper_051) | Any reset | Shows the menu; submapper 0 keeps the mirroring |
 | [354](https://www.nesdev.org/wiki/NES_2.0_Mapper_354) | Any reset | Clears the latch |
+| [280](https://www.nesdev.org/wiki/NES_2.0_Mapper_280) | Any reset | Clears the latch and changes to the other ROM |
+| [472](https://www.nesdev.org/wiki/NES_2.0_Mapper_472) | Any reset | Shows the menu (`UNPINNED`) |
 | [352](https://www.nesdev.org/wiki/NES_2.0_Mapper_352) | Any reset | The next game. `UNPINNED`: that they come in the image's order |
 | [116](https://www.nesdev.org/wiki/INES_Mapper_116), submapper 3 | Any reset | Shows the next game, with the MMC3 in place |
 | [269](https://www.nesdev.org/wiki/NES_2.0_Mapper_269), [356](https://www.nesdev.org/wiki/NES_2.0_Mapper_356) | Any reset | As at power-on (269: `UNPINNED`) |
@@ -895,5 +914,9 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
 ## Not yet supported
 
 - **NROM-368 (mapper 0, 48 KiB PRG)**: deferred as a saved patch (`nrom368.diff`) pending the `crates/lift` owner's decision on `R1Loader.{constructed, ready, initial}`, which currently assume any mapper-0 ROM yields `Board.Nrom`.
+- **Mapper [127](https://www.nesdev.org/wiki/INES_Mapper_127)**, *Double Dragon II* with an interrupt counter of its own: at least two boards of
+  this family exist, whose registers are at different addresses ([one of them](http://krzysiobal.com/carts/?action=view&id=90)),
+  its page has no registers, no image with this number is known here, and [a list of the
+  family](https://forums.nesdev.org/viewtopic.php?p=283728#p283728) does not say which board the number means.
 - **MMC5 vertical split (`$5200-$5202`)**: deferred; core MMC5 (PRG/CHR banking, 8x16 CHR split, ExRAM modes 0–3 including ExGrafix mode 1, fill mode, nametable mapping, scanline IRQ & in-frame detection, multiplier, PRG RAM protection) is supported.
 - **Expansion audio** (Sunsoft 5B `$C000-$FFFF`, VRC6, VRC7, Namco 163, FDS, MMC5 pulse/PCM): audio mixing hooks are not yet wired between `crates/cart` and `crates/apu`.
