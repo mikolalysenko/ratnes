@@ -874,6 +874,29 @@ specification is `specs/Tilebank.antt`.
 - `tests/test_board_tilebank.py` checks the module against the pages, and two pictures as the console draws them. No test
   from hardware covers these boards, and no image of them was at hand.
 
+## A board with a microcontroller (`crates/cart/src/board/pic.rt`)
+
+[355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) is *3D Block* and *Block Force*: 32 KiB of PRG ROM, 8 KiB of CHR RAM, and a PIC16C54, a whole
+small computer that watches the CPU's lines A4 to A14 and pulls `/IRQ`. The image has the chip's program behind PRG and
+CHR, as a miscellaneous ROM of 512 words, and the module runs it. Its specification, `specs/Pic.antt`, has a function for
+each group of instructions.
+
+- The clocks, the registers and the instructions follow [Microchip's data sheet](https://trackballs.eu/media/MicroSpeed/FastTRAP/PIC16C5X.pdf), DS30453B. The CPU's M2 is the
+  chip's clock, with four clocks to an instruction. The chip reads its pins as the second of them begins and changes them
+  as the next instruction does, so it answers on `/IRQ` three CPU cycles after it saw an address.
+- The game asks for an interrupt by running one of eight equal loops from `$E180` on. The chip looks three times for an
+  address there, and then at A4 to A6 for which loop it is.
+- Not modelled: the counter TMR0 and its prescaler, the watchdog, SLEEP and the oscillator's choices, which this program
+  doesn't use; and the address lines while the CPU is below `$4020`, of which a cartridge isn't told here. The chip sees
+  address 0 then, so it can't take such an access for one of the loops, but if an NMI comes between its last look and its
+  reading of A4 to A6, it may read 0 there where the real one would read bits of an address in RAM.
+- `UNPINNED`: which CPU cycle begins an instruction; how long the chip takes to start, for which the data sheet has 18 ms
+  as typical and the module no delay; what W, the RAM and the ports' latches hold then (0 here, and STATUS as the data
+  sheet has it); that the chip reads its own pin on `/IRQ` as 1 while that is an input, whatever else pulls it.
+- `tests/test_board_pic.py` runs made-up programs that put their registers out on `/IRQ`, and compares every instruction
+  with a model of the data sheet's tables. The game shows its whole playfield, whose halves come from different pattern
+  tables; with the chip's program erased, one half is drawn from the wrong one.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -905,10 +928,11 @@ These do, in `Cart::reset`:
 | [351](https://www.nesdev.org/wiki/NES_2.0_Mapper_351) | Any reset | Clears the registers |
 | [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | Any reset | As at power-on (`UNPINNED`) |
 | [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560), submapper 1 | Any reset | Shows mode 1 |
+| [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 

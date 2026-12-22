@@ -1,0 +1,217 @@
+-- The PIC16C54 of mapper 355, and what it sees of the CPU's address lines.
+-- Sources: https://www.nesdev.org/wiki/NES_2.0_Mapper_355 for the pins and the clock, and
+-- https://trackballs.eu/media/MicroSpeed/FastTRAP/PIC16C5X.pdf, Microchip's data sheet DS30453B,
+-- for the rest.
+--
+-- `low` and `high` are the 32 file registers: 3 is STATUS (carry 1, digit carry 2, zero 4), 4 is
+-- FSR, 5 and 6 are what the ports drive. `pc` is the program counter.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.cart.types use board-pic-Pic as Pic
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, ltb, not, true,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_or, set
+
+abbrev pub pic_new : Pic
+pic_new = record {
+    low = [ 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    high = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    w = 0;
+    pc = 511;
+    newer = 0;
+    older = 0;
+    tris_a = 15;
+    tris_b = 255;
+    bus = 0;
+    seen = 0;
+    phase = 0;
+    idle = false;
+}
+
+-- ---- The program and the arithmetic ----
+
+-- 512 words with the low byte first. What isn't there is erased: all ones.
+abbrev pub pic_fetch : (program : List ℕ) → (pc : ℕ) → ℕ
+pic_fetch program pc =
+    let at = bit_and pc 511 * 2 in
+    cond (ltb (at + 1) (length program))
+        (get_or program at 0 + bit_and (get_or program (at + 1) 0) 15 * 256)
+        4095
+
+abbrev pub pic_bit : (number : ℕ) → ℕ
+pic_bit number =
+    cond (eqb number 0) 1
+    (cond (eqb number 1) 2
+    (cond (eqb number 2) 4
+    (cond (eqb number 3) 8
+    (cond (eqb number 4) 16
+    (cond (eqb number 5) 32
+    (cond (eqb number 6) 64 128))))))
+
+-- SUBWF, DECF, IORWF, ANDWF, XORWF, ADDWF, MOVF, COMF, INCF, DECFSZ, RRF, RLF, SWAPF and INCFSZ
+-- are 2 to 15, and 1 is CLRF and CLRW.
+abbrev pub pic_result : (kind x w carry : ℕ) → ℕ
+pic_result kind x w carry =
+    cond (eqb kind 2) ((x + 256 - w) % 256)
+    (cond (eqb kind 3 || eqb kind 11) ((x + 255) % 256)
+    (cond (eqb kind 4) (bit_or x w)
+    (cond (eqb kind 5) (bit_and x w)
+    (cond (eqb kind 6) (bit_xor x w)
+    (cond (eqb kind 7) ((x + w) % 256)
+    (cond (eqb kind 8) x
+    (cond (eqb kind 9) (255 - x)
+    (cond (eqb kind 10 || eqb kind 15) ((x + 1) % 256)
+    (cond (eqb kind 12) (x / 2 + bit_and carry 1 * 128)
+    (cond (eqb kind 13) (bit_and x 127 * 2 + bit_and carry 1)
+    (cond (eqb kind 14) (x / 16 + bit_and x 15 * 16)
+        0)))))))))))
+
+abbrev pub pic_flags : (kind : ℕ) → ℕ
+pic_flags kind =
+    cond (eqb kind 2 || eqb kind 7) 7
+    (cond (eqb kind 11 || eqb kind 14 || eqb kind 15) 0
+    (cond (eqb kind 12 || eqb kind 13) 1
+        4))
+
+abbrev pub pic_carries : (kind x w : ℕ) → ℕ
+pic_carries kind x w =
+    cond (eqb kind 2)
+        (cond (leb w x) 1 0 + cond (leb (bit_and w 15) (bit_and x 15)) 2 0)
+    (cond (eqb kind 7)
+        (cond (ltb 255 (x + w)) 1 0 + cond (ltb 15 (bit_and x 15 + bit_and w 15)) 2 0)
+    (cond (eqb kind 12) (bit_and x 1)
+    (cond (eqb kind 13) (x / 128)
+        0)))
+
+-- ---- The pins and the registers ----
+
+abbrev pub pic_cell : Pic → (index : ℕ) → ℕ
+pic_cell b index = cond (ltb index 16) (get_or b.low index 0) (get_or b.high (index - 16) 0)
+
+abbrev pub pic_set_cell : Pic → (index value : ℕ) → Pic
+pic_set_cell b index value =
+    cond (ltb index 16)
+        (record b { low = set b.low index value })
+        (record b { high = set b.high (index - 16) value })
+
+abbrev pub pic_irq : Pic → Bool
+pic_irq b = eqb (bit_and b.tris_a 1) 0 && eqb (bit_and (pic_cell b 5) 1) 0
+
+-- A line as a pin of value `pin`.
+abbrev pub pic_line : (seen mask pin : ℕ) → ℕ
+pic_line seen mask pin = cond (not (eqb (bit_and seen mask) 0)) pin 0
+
+-- RA1 to RA3 have A6, A5 and A4.
+abbrev pub pic_pins_a : Pic → ℕ
+pic_pins_a b = 1 + pic_line b.seen 64 2 + pic_line b.seen 32 4 + pic_line b.seen 16 8
+
+-- RB0 to RB7 have A12, A7, A10, A11, A9, A8, A13 and A14.
+abbrev pub pic_pins_b : Pic → ℕ
+pic_pins_b b =
+    pic_line b.seen 4096 1 + pic_line b.seen 128 2 + pic_line b.seen 1024 4 + pic_line b.seen 2048 8
+        + pic_line b.seen 512 16 + pic_line b.seen 256 32 + pic_line b.seen 8192 64
+        + pic_line b.seen 16384 128
+
+abbrev pub pic_place : Pic → (file : ℕ) → ℕ
+pic_place b file =
+    let named = bit_and file 31 in
+    cond (eqb named 0) (bit_and (pic_cell b 4) 31) named
+
+abbrev pub pic_load : Pic → (file : ℕ) → ℕ
+pic_load b file =
+    let at = pic_place b file in
+    cond (eqb at 0) 0
+    (cond (eqb at 2) (bit_and b.pc 255)
+    (cond (eqb at 4) (bit_or (pic_cell b 4) 224)
+    (cond (eqb at 5)
+        (bit_or (bit_and (pic_pins_a b) b.tris_a) (bit_and (bit_and (pic_cell b 5) (255 - b.tris_a)) 15))
+    (cond (eqb at 6)
+        (bit_or (bit_and (pic_pins_b b) b.tris_b) (bit_and (pic_cell b 6) (255 - b.tris_b)))
+        (pic_cell b at)))))
+
+abbrev pub pic_jump : Pic → (to : ℕ) → Pic
+pic_jump b to = record b { pc = bit_and to 511; idle = true }
+
+abbrev pub pic_skip : Pic → Pic
+pic_skip b = pic_jump b (bit_and b.pc 511 + 1)
+
+-- `keep` has the bits of STATUS that can't be written.
+abbrev pub pic_store : Pic → (file value keep : ℕ) → Pic
+pic_store b file value keep =
+    let at = pic_place b file in
+    cond (eqb at 0) b
+    (cond (eqb at 2) (pic_jump b value)
+    (cond (eqb at 3)
+        (pic_set_cell b 3 (bit_or (bit_and value (255 - keep)) (bit_and (pic_cell b 3) keep)))
+        (pic_set_cell b at value)))
+
+abbrev pub pic_set_flags : Pic → (which value : ℕ) → Pic
+pic_set_flags b which value =
+    pic_set_cell b 3 (bit_or (bit_and (pic_cell b 3) (255 - which)) (bit_and value which))
+
+-- ---- The instructions ----
+
+abbrev pub pic_plain : Pic → (op : ℕ) → Pic
+pic_plain b op =
+    cond (not (eqb (bit_and op 32) 0)) (pic_store b op b.w 24)
+    (cond (eqb op 5) (record b { tris_a = bit_and b.w 15 })
+    (cond (eqb op 6) (record b { tris_b = b.w })
+        b))
+
+abbrev pub pic_on_file : Pic → (kind op : ℕ) → Pic
+pic_on_file b kind op =
+    let x = pic_load b op in
+    let value = pic_result kind x b.w (pic_cell b 3) in
+    let flags = pic_carries kind x b.w + cond (eqb value 0) 4 0 in
+    -- Who changes a flag can write none of the three.
+    let keep = cond (eqb (pic_flags kind) 0) 24 31 in
+    let stored = cond (not (eqb (bit_and op 32) 0)) (pic_store b op value keep) (record b { w = value }) in
+    let marked = pic_set_flags stored (pic_flags kind) flags in
+    cond ((eqb kind 11 || eqb kind 15) && eqb value 0) (pic_skip marked) marked
+
+abbrev pub pic_on_bit : Pic → (kind op : ℕ) → Pic
+pic_on_bit b kind op =
+    let mask = pic_bit (bit_and (op / 32) 7) in
+    let x = pic_load b op in
+    cond (eqb kind 4) (pic_store b op (bit_and x (255 - mask)) 24)
+    (cond (eqb kind 5) (pic_store b op (bit_or x mask) 24)
+    (cond (eqb kind 6) (cond (eqb (bit_and x mask) 0) (pic_skip b) b)
+        (cond (not (eqb (bit_and x mask) 0)) (pic_skip b) b)))
+
+abbrev pub pic_set_w : Pic → (value : ℕ) → Pic
+pic_set_w b value = pic_set_flags (record b { w = value }) 4 (cond (eqb value 0) 4 0)
+
+abbrev pub pic_on_literal : Pic → (kind op : ℕ) → Pic
+pic_on_literal b kind op =
+    let value = bit_and op 255 in
+    cond (eqb kind 8) (pic_jump (record b { w = value; newer = b.older }) b.newer)
+    (cond (eqb kind 9) (pic_jump (record b { older = b.newer; newer = b.pc }) value)
+    (cond (eqb kind 10 || eqb kind 11) (pic_jump b op)
+    (cond (eqb kind 12) (record b { w = value })
+    (cond (eqb kind 13) (pic_set_w b (bit_or b.w value))
+    (cond (eqb kind 14) (pic_set_w b (bit_and b.w value))
+        (pic_set_w b (bit_xor b.w value)))))))
+
+abbrev pub pic_step : Pic → (program : List ℕ) → Pic
+pic_step b program =
+    let op = pic_fetch program b.pc in
+    let next = record b { pc = bit_and (bit_and b.pc 511 + 1) 511 } in
+    cond (leb 8 (op / 256)) (pic_on_literal next (op / 256) op)
+    (cond (leb 4 (op / 256)) (pic_on_bit next (op / 256) op)
+    (cond (ltb op 64) (pic_plain next op)
+        (pic_on_file next (op / 64) op)))
+
+-- ---- The CPU's side ----
+
+abbrev pub pic_see : Pic → (addr : ℕ) → Pic
+pic_see b addr = record b { bus = addr }
+
+-- Four of the CPU's cycles to an instruction, which reads its pins in the second.
+abbrev pub pic_cpu_clock : Pic → (program : List ℕ) → Pic
+pic_cpu_clock b program =
+    let looked = record b { seen = cond (eqb b.phase 1) b.bus b.seen; bus = 0 } in
+    cond (ltb b.phase 3) (record looked { phase = b.phase + 1 })
+    (cond b.idle
+        (record looked { phase = 0; idle = false })
+        (pic_step (record looked { phase = 0 }) program))
