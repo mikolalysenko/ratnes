@@ -68,6 +68,8 @@ SUPPORTED_MAPPERS = frozenset({
     83, 91, 117, 168, 264, 359, 471, 526, 540,
     # Boards that switch their CHR RAM by the nametable address (crates/cart/src/board/autochr.rt).
     162, 163, 164, 497, 514, 518, 558,
+    # Multicarts around an MMC1 (crates/cart/src/board/mmc1multi.rt).
+    297, 323, 374, 404, 461, 543, 550,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })
