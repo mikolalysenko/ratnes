@@ -136,7 +136,7 @@ class WitnessTests(unittest.TestCase):
         # Win even before Start, including a hit on the very first frame.
         r = self.run_check([1, 1, 8, 8])
         self.assertEqual((r["last"], r["start"], r["billed"], r["cycles_mod64"]),
-                         ("0", "none", "0", "27395"))
+                         ("0", "none", "0", "27393"))
 
     def test_third_comparison_is_simultaneous(self):
         self.rom.write_bytes(gated_game())
@@ -228,7 +228,7 @@ class WitnessTests(unittest.TestCase):
         film = bytes(10) + bytes([8, 0, 8, 0])
         r = self.run_check(film, (0, 2, 1, 1))
         self.assertEqual((r["frames"], r["start"], r["billed"], r["cycles_mod64"]),
-                         ("7", "5", "2", "206079"))
+                         ("7", "5", "2", "206077"))
         p = lift.run_liftcheck(image, gated_cert())
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.strip(), expected_lower())
@@ -516,30 +516,30 @@ class CycleTests(unittest.TestCase):
         r = self.check(self.wait + "e 0 . ....T... ........\ne 0 . .......A .......A\n")
         self.assertEqual((r["last"], r["start"], r["billed"]), ("0", "none", "0"))
         r = self.check(self.wait + "f . ....T... ........\n"
-                       "e 27395 . ........ ....T...\ne 27395 . .......A .......A\n")
+                       "e 27393 . ........ ....T...\ne 27393 . .......A .......A\n")
         self.assertEqual((r["last"], r["start"], r["billed"]), ("1", "none", "0"))
         self.check(self.both + "e 0 . ........ ........\n", fail=(3, "NoMatch"))
 
     def test_pulse_on_either_pad(self):
         for pads in ("....T... ........", "........ ....T..."):
             with self.subTest(pads=pads):
-                for t in (1, 27394, 27395):
+                for t in (1, 27392, 27393):
                     changes = f"e {t} . {pads}\ne {t+1} . ........ ........\n"
                     r = self.check(self.wait * 2 + self.both + changes)
-                    first = int(t >= 27395)
+                    first = int(t >= 27393)
                     self.assertEqual((r["frames"], r["start"], r["billed"]),
                                      ("3", str(first), str(3 - first)))
         # A transient mid-frame hit gives no victory. With a finite
         # frame list, an event just past the end cannot rescue it.
-        self.check(self.both + "e 22000 . ........ ........\ne 27395 . .......A .......A\n",
+        self.check(self.both + "e 22000 . ........ ........\ne 27393 . .......A .......A\n",
                    fail=(3, "NoMatch"))
 
     def test_pure_event_duration_and_hold(self):
         down = "e 0 . .......A .......A\n"
         self.check("", fail=(3, "NoMatch"))
-        self.check(down + "e 27393 . .......A .......A\n", fail=(3, "NoMatch"))
-        r = self.check(down + "e 27394 . .......A .......A\n")
-        self.assertEqual((r["last"], r["cycles_mod64"]), ("0", "27395"))
+        self.check(down + "e 27391 . .......A .......A\n", fail=(3, "NoMatch"))
+        r = self.check(down + "e 27392 . .......A .......A\n")
+        self.assertEqual((r["last"], r["cycles_mod64"]), ("0", "27393"))
         # This program delays its first poll until frame 1.
         delay = "a220 a000 88 d0fd ca d0f8"
         jump = f"4c{len(bytes.fromhex(delay)):02x}80"
@@ -553,7 +553,7 @@ class CycleTests(unittest.TestCase):
         game = self.wait * 5 + "f . ....T... ........\n" * 2
         r, h = self.check(game, (0, 2, 1, 1), cert=gated_cert())
         self.assertEqual((h["lower"], h["upper"], h["equal"]), ("2", "2", "true"))
-        self.assertEqual((r["start"], r["frames"], r["cycles_mod64"]), ("5", "7", "206079"))
+        self.assertEqual((r["start"], r["frames"], r["cycles_mod64"]), ("5", "7", "206077"))
         # A one-cycle press during the free opening makes the bill
         # larger, even though this program never reads the second pad.
         pulse = "e 27 . ........ ....T...\ne 28 . ........ ........\n"

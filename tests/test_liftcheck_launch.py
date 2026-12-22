@@ -16,9 +16,9 @@ import subprocess
 import tempfile
 import unittest
 
-CLOSE = 27394  # zero-based final CPU cycle of NTSC frame 0 at the default launch
-DMA = 26875
-COUNTS = (27395, 57175)  # cycles at the first two vblanks at the default launch
+CLOSE = 27392  # zero-based final CPU cycle of NTSC frame 0 at the default launch
+DMA = 26873
+COUNTS = (27393, 57173)  # cycles at the first two vblanks at the default launch
 PAIR = (0x0620, 2, 0x0621, 7)
 TRIPLE = PAIR + ("--also", 0x0622, 3)
 
@@ -29,6 +29,9 @@ ALIGNMENTS = (0, 1, 2, 3)
 
 # NTSC (clock::timing): 12 master clocks per CPU cycle, 4 per PPU dot.
 CPU_DIV, PPU_DIV = 12, 4
+# clock::RELEASE_LEAD: the dots of the two cycles before the CPU's reset sequence.
+# https://www.nesdev.org/wiki/PPU_power_up_state
+RELEASE_LEAD = 6
 # The program writes no PPU register, so rendering stays off and no frame
 # skips its last dot: every frame is 262 lines of 341 dots.
 FRAME_DOTS = 262 * 341
@@ -41,7 +44,7 @@ POLL_TAIL = 4 * 4 + 2 + 2 + 2 + 4
 # The driver gives up on a launch that has not begun its second vblank by
 # this cycle: the latest second vblank in the matrix (`test_phase_schedule`
 # pins it).
-GUARD = 57176
+GUARD = 57174
 
 
 def program(request, poll):
@@ -87,7 +90,7 @@ def commit(request, get_first):
 def lead_dots(dot_offset):
     # clock::lead_dots: whole dots by which the PPU leads, `dot_offset` modulo
     # the dots that begin in one CPU cycle, rounded up (3 on NTSC).
-    return dot_offset % -(-CPU_DIV // PPU_DIV)
+    return RELEASE_LEAD + dot_offset % -(-CPU_DIV // PPU_DIV)
 
 
 def first_wait(alignment):
@@ -221,7 +224,7 @@ use std::process::ExitCode;
 
 // The latest second vblank of any launch in the matrix, from the test's
 // derivation. A launch still short of it here has gone wrong.
-const GUARD: u64 = 57176;
+const GUARD: u64 = 57174;
 
 // The zero-based last cycle of frame 0 for this launch, with no input.
 fn close(boot: &Nes) -> Option<u64> {
@@ -319,8 +322,8 @@ class LaunchParity(unittest.TestCase):
         # This arithmetic-only test also runs without the builder.
         self.assertEqual([(commit(t, False), commit(t, True))
                           for t in (DMA - 1, DMA, DMA + 1)],
-                         [(27394, 27393), (27394, 27395), (27396, 27395)])
-        first = 241 * 341 + 2
+                         [(27392, 27391), (27392, 27393), (27394, 27393)])
+        first = 241 * 341 + 2 - RELEASE_LEAD
         self.assertEqual(tuple((dots + 2) // 3 for dots in (first, first + 262 * 341)),
                          COUNTS)
         for t in (DMA - 1, DMA, DMA + 1):
@@ -343,12 +346,12 @@ class LaunchParity(unittest.TestCase):
         self.assertEqual(vblank_counts(0, 0)[0] - 1, CLOSE)
         table = {(d, a): vblank_counts(d, a) for d in DOT_OFFSETS for a in ALIGNMENTS}
         self.assertEqual(table, {
-            (0, 0): (27395, 57175), (0, 1): (27395, 57176),
-            (0, 2): (27395, 57176), (0, 3): (27395, 57176),
-            (1, 0): (27394, 57175), (1, 1): (27395, 57175),
-            (1, 2): (27395, 57175), (1, 3): (27395, 57175),
-            (2, 0): (27394, 57175), (2, 1): (27394, 57175),
-            (2, 2): (27394, 57175), (2, 3): (27394, 57175),
+            (0, 0): (27393, 57173), (0, 1): (27393, 57174),
+            (0, 2): (27393, 57174), (0, 3): (27393, 57174),
+            (1, 0): (27392, 57173), (1, 1): (27393, 57173),
+            (1, 2): (27393, 57173), (1, 3): (27393, 57173),
+            (2, 0): (27392, 57173), (2, 1): (27392, 57173),
+            (2, 2): (27392, 57173), (2, 3): (27392, 57173),
         })
         for (d, a), counts in table.items():
             self.assertEqual(stepped_counts(d, a), counts, (d, a))
@@ -358,7 +361,7 @@ class LaunchParity(unittest.TestCase):
                   for d in DOT_OFFSETS for a in ALIGNMENTS}
         self.assertEqual(phases, set(range(CPU_DIV)))
         # NTSC has three dots per CPU cycle: offset 3 is offset 0.
-        self.assertEqual(lead_dots(3), 0)
+        self.assertEqual(lead_dots(3), RELEASE_LEAD)
         self.assertEqual(GUARD, max(counts[1] for counts in table.values()))
         self.assertIn(f"const GUARD: u64 = {GUARD};", DRIVER)
         # The poll variant's tail, decoded from the program.

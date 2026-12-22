@@ -5,11 +5,13 @@ the first of each eight pulses of A12 clocks the counter, however short they are
 $C001 starts the eight again. https://forums.nesdev.org/viewtopic.php?p=116691#p116691 has the
 interrupt at A12's fall.
 """
+import os
 import subprocess
 
 from cart_helpers import BoardCase, nes2
 from harness import STATECHECK, ratnes
 from test_board_mmc5 import _Asm, _emit_clear_oam_and_sprite0, _emit_wait_vblanks
+from test_host import make_rnm
 
 LOAD = "w C000 %02X;w C001 00;w E000 00;w E001 00;"
 
@@ -49,8 +51,10 @@ class McAccTests(BoardCase):
         got = self.lines(3, LOAD % 1 + ";".join(["pa 1000;clk 50;pa 1FFF;pa 0000;clk 50;pa 2FFF;pa 0FFF;irq"] * 10))
         self.assertEqual(got, [0] * 8 + [1] * 2)
 
-    def interrupts(self, submapper, latch):
-        """How many interrupts come in a frame with a handler that starts the counter again."""
+    def interrupts(self, submapper, latch, nops=0):
+        """How many interrupts come in a frame with a handler that starts the counter again,
+        `nops` NOPs after counting: for each clock alignment (0 to 3) a row, and in it for each
+        dot offset (0 to 2) the count."""
         a = _Asm(0xE000)
         a.sei()
         a.ldx_imm(0xFF)
@@ -81,6 +85,8 @@ class McAccTests(BoardCase):
         a.jmp("idle")
         a.label("irq")
         a.inc_zp(0x10)
+        for _ in range(nops):
+            a.nop()
         for address in (0xE000, 0xC001, 0xE001):
             a.sta_abs(address)
         a.rti()
@@ -88,15 +94,31 @@ class McAccTests(BoardCase):
         prg = bytearray(b"\xEA" * 0x8000)
         prg[0x6000:0x6000 + len(code)] = code
         prg[-6:] = b"\x00\xE0\x00\xE0" + a.labels["irq"].to_bytes(2, "little")
-        path = self.rom(nes2(bytes(prg), bytes(0x2000), mapper=4, submapper=submapper))
-        done = ratnes("run", path, "--region", "ntsc", "--frames", 8, "--peek", "0011")
+        image = nes2(bytes(prg), bytes(0x2000), mapper=4, submapper=submapper)
+        path = self.rom(image)
+        return [[self.count(path, image, alignment, offset) for offset in range(3)] for alignment in range(4)]
+
+    def count(self, path, image, alignment, offset):
+        movie = os.path.join(self.dir.name, f"{alignment}.rnm")
+        with open(movie, "wb") as f:
+            f.write(make_rnm(image, ["f . ........ -"] * 8, alignment=alignment))
+        done = ratnes("run", path, "--movie", movie, "--region", "ntsc", "--frames", 8, "--peek", "0011",
+                      "--power-on-dot-offset", offset)
         self.assertEqual(done.returncode, 0, done.stderr)
         return int(done.stdout.split(b"peek 0011=")[1][:2], 16)
 
     def test_interrupts_in_a_frame(self):
-        """What a real cartridge of Alien 3 counted with such a handler:
-        https://forums.nesdev.org/viewtopic.php?p=128148#p128148."""
-        self.assertEqual([self.interrupts(3, latch) for latch in (1, 0)], [120, 241])
+        """What a real cartridge of Alien 3 counted with such a handler, 120 and 241:
+        https://forums.nesdev.org/viewtopic.php?p=128148#p128148.
+
+        With an interrupt on every line the count hangs on the clock phase, which the post
+        doesn't give. The handler reaches $C001 about 60 dots after the pulse that called it,
+        and the last of the line's eight pulses ends 56 dots after that one. A write before
+        that end lets the last pulse clock the counter while the interrupt is off, and lines
+        are lost. Two cycles later the write is behind the pulse in every phase."""
+        self.assertEqual(self.interrupts(3, 1), [[120] * 3] * 4)
+        self.assertEqual(self.interrupts(3, 0), [[226, 241, 241], [226, 241, 241], [241, 226, 241], [241, 226, 241]])
+        self.assertEqual(self.interrupts(3, 0, nops=1), [[241] * 3] * 4)
 
     def test_host_choice(self):
         """An iNES 1.0 image can't name the chip; `--board-revision mc-acc` does."""

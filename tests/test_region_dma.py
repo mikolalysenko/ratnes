@@ -281,7 +281,8 @@ class RegionDmaConflictTests(unittest.TestCase):
         rom = _rom(code)
 
         for region in REGIONS:
-            vals = self._run(rom, region, 100_000, ("0000", "0001"))
+            # Three Dendy frames and more: a poll that reads on the flag's own dot loses a frame.
+            vals = self._run(rom, region, 150_000, ("0000", "0001"))
             expected = (0x11, 0x22) if region == "pal" else (0x22, 0x33)
             self.assertEqual(
                 (vals["0000"], vals["0001"]), expected,
@@ -373,7 +374,8 @@ class RegionDmaConflictTests(unittest.TestCase):
         rom = _rom(code)
 
         for region in REGIONS:
-            vals = self._run(rom, region, 100_000, ("0000",))
+            # Three Dendy frames and more: a poll that reads on the flag's own dot loses a frame.
+            vals = self._run(rom, region, 150_000, ("0000",))
             self.assertEqual(
                 vals["0000"], 0xEA,
                 f"{region} OAM DMA from $4000 page should latch $EA open bus, got {vals['0000']:02X}",
