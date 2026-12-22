@@ -1653,6 +1653,79 @@ interrupt, and 4 + i for the instruction in state i of the split. A refused link
 is `[link to a book ... row=M ...]` with the member's number.
 `tests/test_lift_book.py` writes a small book from scratch.
 
+#### Several books that share a table with `--joint FILE`
+
+One book has to follow everything at once. When two parts of the memory have
+little to do with each other, their rows multiply. `liftcheck ROM CERT --joint
+FILE` reads several books instead. Each has its own contracts and rows, which may
+be about a few bytes only, and all of them share the sets of RAM and the pairs of
+the file. Together these are the **table**. A state **obeys** the table when every
+RAM byte is in its set and every pair is related, also where a row knows the bytes
+exactly.
+
+Every fact of the table has an **owner**: a book that shows for it that no step
+breaks it. Only the set of all 256 values needs none. A row of a book may assume
+that the state before the step obeys the table. After the step it has to show
+
+1. the facts that its own book owns, without assuming anything about the state
+   after the step;
+2. that the state is in a listed row or at an exit, and that the contract may
+   write what was written. For this it may assume the facts that others own. So a
+   successor in which a known byte contradicts such a fact needs no row.
+
+This is not circular. The books rely on each other only for the state before a
+step and, at the state after it, only for facts whose owner shows them without
+help. At the first step that broke a fact, its owner would have been refused.
+
+The **first book** has the price, the goals and the exits. The others, its
+helpers, have no price, may pass a goal, and may not have exits in the contracts
+that a member starts in. Their own price parts `g` still may not rise by more than
+`d` at the end of a frame; 0 will do.
+
+The first book may also leave the table, for example with the store that meets the
+goal. A successor for which its own facts fail is accepted when it is at a **stray**
+exit: one whose first listed set is about a RAM byte that the exit knows exactly,
+with a value outside the byte's set in the table. Its price counts as at any
+exit. A caller of a contract that leaves at a stray exit has to be at a stray exit of
+its own right away. Rows and entries may not be stray.
+
+A contract of a joint file may also list sets for bytes that it doesn't mark as
+written. Such a byte stays as it was, or it gets a value from one of its listed
+sets. A caller then still knows that the byte is in any set that holds both what
+the caller knew before and all the listed values, so one contract can serve callers
+that know different things. The list of a callee has to be within that of the
+caller, byte by byte, unless the caller marks the byte. The three bytes that an
+interrupt pushes have to be marked.
+
+What an accepted file means is [`joint`](../crates/lift/proofs/TypedJoint.antt).
+Take any run from a state that obeys the table and is in the chosen entry of every
+book. Then either every state of the run obeys the table and the last one is safe
+and meets no goal, or the first book has left at one of its exits, at a price that
+the frames until then have paid. `together` in
+[TypedPass](../crates/lift/proofs/TypedPass.antt) makes this a passage of the v3
+certificate, as for a single book.
+
+The file is laid out like a book, with these differences:
+
+| Part | Content |
+|---|---|
+| Header | `RLTJ`, format `u32` = 1, price byte `u16`, `d` `u32` |
+| Sets, relations, sets of RAM, pairs | the table, as in a book |
+| Books | count `u16`; each: 256 bytes with a bit for every RAM byte whose set it owns, a bit for every pair it owns in as many bytes as that takes (the lowest bit first), then its contracts |
+| A contract | entry row, count `u16` and addresses `u16` of the bytes it marks, count `u16` and for each listed set address `u16` and set `u32`, count `u16` and exit rows |
+| Bonds | count `u32`; each: member `u32`, a contract number `u32` for every book, count `u16` and a member `u32` for each exit of the first one |
+| Listings | those of the first book, then those of the second, and so on |
+
+A row is refused with the messages of [the next section](#locating-a-failed-check),
+where the table is the number of the book, the row that of the contract, the node
+that of the row and the target the state of the split, all from zero.
+`fact that the book owns` is a step that breaks a fact of its own, which is also
+the message for a stray exit that costs too much. `successor without a row` and
+`row outside the table` say what they mean. `fact without an owner` has the RAM
+byte as its node, or 2048 and the pair as its target. The other two are about a
+member, given as the node: `entry outside the table`, and `entry of a book` with
+the book as its target. `tests/test_lift_joint.py` writes small files from scratch.
+
 #### Locating a failed check
 
 When checking a segment or an alternative, or using `--contracts 1`,
