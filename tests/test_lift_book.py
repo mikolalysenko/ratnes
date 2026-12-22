@@ -41,7 +41,9 @@ TURN = 0x11             # the loop leaves its count here
 COPY = 0x12             # the routine writes it, and nobody reads it
 DONE = 0x20             # the goal: this byte is 1
 GOALS = [(DONE, 1, 0xFF)]
-CELL_X = 2049
+MOVED = 0x30            # a value that only goes from place to place
+KEPT = 0x231
+CELL_A, CELL_X, CELL_Y = 2048, 2049, 2050
 
 UNKNOWN = (0, 0)
 IRQ_OFF = (0x04, 0x04)  # of the flags, only I is known, and it is set
@@ -100,6 +102,7 @@ class Row:
     s: int = 0xFD
     p: tuple = IRQ_OFF
     a: tuple = UNKNOWN
+    y: tuple = UNKNOWN
     enabled: int = TB_FALSE
     vblank: int = TB_ANY
     pending: int = TB_FALSE
@@ -159,7 +162,7 @@ def pack_row(r, before):
     changes = [(c, *r.ram.get(c, UNKNOWN)) for c in sorted(r.ram.keys() | before.keys())
                if r.ram.get(c, UNKNOWN) != before.get(c, UNKNOWN)]
     return b"".join([
-        struct.pack("<10B", *r.a, *UNKNOWN, *UNKNOWN, *exact(r.s), *r.p),
+        struct.pack("<10B", *r.a, *UNKNOWN, *r.y, *exact(r.s), *r.p),
         struct.pack("<HB", r.pc, 1),
         struct.pack("<5B", r.enabled, r.vblank, r.pending, r.inhibit, TB_FALSE),
         struct.pack("<4BBI", *UNKNOWN, *UNKNOWN, TB_FALSE, r.wait),
@@ -262,6 +265,48 @@ def main_contract(frames, per):
     end = row("exit", 0x8048, 0, frames, {DONE: exact(1)}, **inside)
     writes = [LEFT, TURN, COPY, DONE, 0x1FB, 0x1FC, 0x1FD]
     return Contract(row("entry", 0x8000, 0, 0), writes, [end], rows)
+
+
+# RAM answers at three more addresses: https://www.nesdev.org/wiki/CPU_memory_map
+MOVES = bytes.fromhex(
+    "a530"          # 8060 LDA MOVED
+    "aa"            # 8062 TAX
+    "8e310a"        # 8063 STX KEPT     by its second address
+    "a002"          # 8066 LDY #2
+    "992f02"        # 8068 STA KEPT - 2,Y
+    "ac3102"        # 806B LDY KEPT
+    "98"            # 806E TYA
+    "8530"          # 806F STA MOVED
+    "60"            # 8071 RTS
+)
+
+
+def with_moves(rom):
+    at = 16 + 0x60
+    return rom[:at] + MOVES + rom[at + len(MOVES):]
+
+
+def moves_contract():
+    """$8060 to $8071. No row knows the value, only what holds of it."""
+    waits = iter(range(1000, 0, -10))
+
+    def row(name, pc, cells, same=(), **more):
+        return Row(name, pc, 5, {LEFT: exact(0), DONE: exact(0)}, wait=next(waits),
+                   ones=[(c, FROM_1_TO_3) for c in cells], twos=[(*f, SAME) for f in same], **more)
+
+    rows = [
+        row("load", 0x8060, [MOVED]),
+        row("transfer", 0x8062, [CELL_A, MOVED], [(CELL_A, MOVED)]),
+        row("store", 0x8063, [CELL_A, CELL_X], [(CELL_X, MOVED)]),
+        row("index", 0x8066, [CELL_A, KEPT], [(KEPT, MOVED)]),
+        row("indexed", 0x8068, [CELL_A, KEPT], y=exact(2)),
+        row("reload", 0x806B, [KEPT]),
+        row("to a", 0x806E, [CELL_Y], [(CELL_Y, KEPT)]),
+        row("last", 0x806F, [CELL_A], [(CELL_A, KEPT)]),
+    ]
+    end = row("exit", 0x8071, [MOVED], [(MOVED, KEPT)])
+    entry = Row(**{**vars(rows[0]), "name": "entry"})
+    return Contract(entry, [MOVED, KEPT], [end], rows)
 
 
 def make_book(frames=3, per=1):
@@ -474,6 +519,97 @@ class FactTests(BookCase):
         self.refuses_row(0, "loop", 4)
 
 
+class CopyTests(BookCase):
+    """A fact goes with a value from cell to cell, and nowhere else. Nothing calls
+    this contract, but every contract of a book has to be right."""
+
+    def setUp(self):
+        super().setUp()
+        self.rom = with_moves(self.rom)
+        self.book.contracts.append(moves_contract())
+
+    def test_facts_go_with_the_value(self):
+        self.accepts(self.run_it(), 3)
+
+    def test_fact_of_another_cell(self):
+        for claims, cell, name in (
+            ("transfer", CELL_X, "load"),
+            ("transfer", CELL_Y, "load"),
+            ("transfer", MOVED + 1, "load"),
+            ("store", CELL_Y, "transfer"),
+            ("index", KEPT - 1, "store"),
+            ("index", KEPT + 0x100, "store"),
+            ("indexed", CELL_X, "index"),       # it was so, but the row before doesn't say it
+            ("reload", KEPT - 2, "indexed"),
+            ("to a", CELL_A, "reload"),
+            ("last", CELL_X, "to a"),
+        ):
+            with self.subTest(claims=claims, cell=hex(cell)):
+                self.book.contracts[2] = moves_contract()
+                self.book.contracts[2].row(claims).ones.append((cell, FROM_1_TO_3))
+                self.refuses_row(2, name, 4)
+
+    def test_fact_has_to_hold_before(self):
+        for gone, name in (("transfer", "transfer"), ("store", "store"), ("reload", "reload"),
+                           ("to a", "to a"), ("last", "last")):
+            with self.subTest(gone=gone):
+                self.book.contracts[2] = moves_contract()
+                self.book.contracts[2].row(gone).ones = []
+                self.refuses_row(2, name, 4)
+
+    def test_smaller_set(self):
+        for claims, cell, name in (("transfer", CELL_A, "load"), ("store", CELL_X, "transfer"),
+                                   ("index", KEPT, "store"), ("to a", CELL_Y, "reload")):
+            with self.subTest(claims=claims):
+                self.book.contracts[2] = moves_contract()
+                self.book.contracts[2].row(claims).ones.append((cell, ONE_OR_TWO))
+                self.refuses_row(2, name, 4)
+
+    def test_relation_of_other_cells(self):
+        for claims, pair, name in (
+            ("transfer", (CELL_X, MOVED), "load"),
+            ("store", (CELL_Y, MOVED), "transfer"),
+            ("index", (KEPT + 1, MOVED), "store"),
+            ("reload", (KEPT, MOVED), "indexed"),   # nothing relates A and MOVED there
+        ):
+            with self.subTest(claims=claims):
+                self.book.contracts[2] = moves_contract()
+                self.book.contracts[2].row(claims).twos.append((*pair, SAME))
+                self.refuses_row(2, name, 4)
+
+    def test_written_byte_is_not_kept(self):
+        # The rows know KEPT exactly up to the store, and the next one still says so.
+        k = self.book.contracts[2]
+        early = [k.entry, *k.rows[:3]]
+        for r in early:
+            r.ram[KEPT] = exact(0)
+        self.accepts(self.run_it(), 3)
+        k.row("index").ram[KEPT] = exact(0)
+        self.refuses_row(2, "store", 4)
+
+    def test_other_bytes_are_kept(self):
+        # A byte that no instruction writes may be known everywhere, or nowhere,
+        # but it can't become known on the way.
+        for cell in (0, 0x1F, 0x20 - 1, KEPT - 1, KEPT + 1, 0x7FF):
+            k = self.book.contracts[2] = moves_contract()
+            with self.subTest(cell=hex(cell)):
+                for r in (k.entry, *k.rows, *k.exits):
+                    r.ram[cell] = exact(7)
+                self.accepts(self.run_it(), 3)
+                k.row("index").ram[cell] = exact(8)
+                self.refuses_row(2, "store", 4)
+                k.row("index").ram[cell] = exact(7)
+                del k.row("store").ram[cell]
+                self.refuses_row(2, "store", 4)
+
+    def test_write_marks(self):
+        for cell, name in ((KEPT, "store"), (MOVED, "last")):
+            with self.subTest(cell=hex(cell)):
+                self.book.contracts[2] = moves_contract()
+                self.book.contracts[2].writes.remove(cell)
+                self.refuses_row(2, name, 4)
+
+
 class LinkTests(BookCase):
     def test_wrong_destinations(self):
         # Too few, too many, power-on itself, no such member. The member of all
@@ -507,7 +643,10 @@ class LinkTests(BookCase):
 class FileTests(BookCase):
     def test_not_a_book(self):
         data = pack_book(self.book)
-        self.rejects(run_book(self.rom, self.cert, b"RLTC" + data[4:]), "bad magic (expected RLFT)")
+        self.rejects(run_book(self.rom, self.cert, b"RLTC" + data[4:]), "bad magic (expected RLTB)")
+        self.rejects(run_book(self.rom, b"RLFX" + self.cert[4:], data), "bad magic (expected RLFT)")
+        self.rejects(run_book(self.rom, b"RLFX" + self.cert[4:], b"RLTC" + data[4:]),
+                     "bad magic (expected RLFT)")
         self.rejects(run_book(self.rom, self.cert, data[:4] + b"\x02" + data[5:]),
                      "unsupported certificate version")
 

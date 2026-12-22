@@ -1638,6 +1638,14 @@ RAM is told by its changes from another row: from the row before in a listing,
 from the contract's own entry for its first row and its exits, from the entry
 before for the next entry, and from nothing known for the first entry.
 
+Most of a row is only compared. An instruction with a known address changes a few
+registers and at most one or two bytes of RAM, so the checker compares everything
+else in the next row with this row, 32 bytes at a time, without making a new
+state. A fact about a cell follows from the same fact about the cell that held
+the value before a load, a store or a transfer (`crates/lift/src/typed_copy.rt`).
+Rows that this doesn't settle take the full abstract step. Both ways are proved
+to accept only what is described above.
+
 A refused row is reported as `[row of a book table=0 row=C pc=$P node=N target=R]`:
 row `N` of contract `C`, both from zero. `R` is 0 for the entry or a call, 1 if
 the goal, an IRQ or the DMC is possible, 2 for the end of a frame, 3 for the
