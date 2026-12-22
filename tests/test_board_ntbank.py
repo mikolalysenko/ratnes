@@ -20,6 +20,10 @@ VRC6B_CHR = ";".join("w %04X %02X" % (0xD000 + 0x1000 * (n >> 2) + (0, 2, 1, 3)[
 CHR_417 = ";".join("w %04X %02X" % (0x8010 + 0x10 * (n >> 2) + (n & 3), v) for n, v in enumerate(EIGHT))
 
 
+# 326: A4 with A3 to A0 for the PPU's pages, A14 and A13 for the PRG banks.
+CHR_326 = ";".join("w %04X %02X" % (0x8010 + n, v) for n, v in enumerate(EIGHT))
+
+
 def vrc7_chr(line):
     return ";".join("w %04X %02X" % (0xA000 + 0x1000 * (n >> 1) + line * (n & 1), v) for n, v in enumerate(EIGHT))
 
@@ -58,6 +62,15 @@ ROWS = [
     # 417 looks at A15, A6 to A4, A1 and A0.
     (417, 0, CHR_417 + ";w 8000 03;w 8001 04;w 8002 05", [3, 4, 5, LAST], EIGHT),
     (417, 1, CHR_417 + ";w FF8C 03;w 8405 04;w 900E 05;w 8003 09;w 0000 07", [3, 4, 5, LAST], EIGHT),
+    (326, 0, CHR_326 + ";w 8000 03;w A000 04;w C000 05", [3, 4, 5, LAST], EIGHT),
+    (326, 0, CHR_326.replace("w 8", "w F") + ";w 9FEF 03;w BFE0 04;w DFE5 05;w E000 09", [3, 4, 5, LAST], EIGHT),
+    (326, 0, CHR_326 + ";w 801C 01;w 801D 01;w 801E 01;w 801F 01;w 7010 01", [0, 0, 0, LAST], EIGHT),
+    # 330's are the 163's, but where A10 is high.
+    (330, 0, N163_CHR + ";w E000 03;w E800 04;w F3FF 05", [3, 4, 5, LAST], EIGHT),
+    (330, 0, N163_CHR + ";w E000 E3;w E800 24;w F000 45;w F800 09", [3, 4, 5, LAST], EIGHT),
+    (330, 0, N163_CHR + ";w 8400 01;w 8C00 01;w C400 01;w E400 01;w EC00 01;w F400 01", [0, 0, 0, LAST], EIGHT),
+    # The 163's two ways to show the console's RAM as a pattern table are not there.
+    (330, 0, "w 87FF 05;w 8000 E0;w B800 FF", None, [0xE0, 0, 0, 0, 0, 0, 0, 0xFF]),
     (417, 0, CHR_417 + ";w 8060 01;w 8070 01;w 8030 01;w 8040 01;w 8050 01", None, EIGHT),
 ]
 
@@ -90,6 +103,12 @@ CIRAM_ROWS = [
     (417, "w 8050 FE;w 8051 01;w 8052 02;w 8053 03", V),
     (417, "w 8050 01;w 8051 00;w 8052 00;w 8053 01", (1, 0, 0, 1)),
     (417, "w 8010 80;w 8011 80", LOW),
+    (326, "w 8018 FE;w 8019 01;w 801A 02;w 801B 03", V),
+    (326, "w 8018 01;w 8019 00;w 801A 00;w 801B 01", (1, 0, 0, 1)),
+    (326, "w 8010 E1;w E018 00;w E019 00", LOW),
+    (330, "w C000 E0;w C800 E1;w D000 E0;w DBFF E1", V),
+    (330, "w C000 01;w C800 00;w D000 04;w D800 07", (1, 0, 0, 1)),
+    (330, "w C400 01;w CC00 01;w D400 01;w DC00 01", LOW),
 ]
 
 # (mapper, writes, pages of CHR ROM shown as nametables)
@@ -183,6 +202,29 @@ class NtbankBoardTests(unittest.TestCase):
                 got = self.run_cmds(self.image(mapper, prg_ram_shift=7), [
                     "r 6123", enable, "w 6123 42", "r 6123", disable, "w 6123 55", "r 6123", enable, "r 6123"])
                 self.assertEqual(got, ["--", "42", "--", "42"])
+
+    def test_330_ram(self):
+        got = self.run_cmds(self.image(330, prg_ram_shift=7), ["w 6123 42", "w 7FFF 24", "r 6123", "r 7FFF", "w F800 00",
+                                                               "w 6123 55", "r 6123"])
+        self.assertEqual(got, ["42", "24", "55"])
+        self.assertEqual(self.run_cmds(self.image(326, prg_ram_shift=7), ["w 6123 42", "r 6123"]), ["--"])
+
+    def test_330_irq(self):
+        """Two bytes at $8400 and $A400, whose highest bit lets the counter run up to its own carry."""
+        for commands, wanted in (
+            ("w 8400 FB;w A400 FF;clk 4;irq;clk 1;irq", "0 1"),
+            # The write to $A400 takes the interrupt back, the one to $8400 doesn't.
+            ("w 8400 FB;w A400 FF;clk 5;w 8400 00;irq;w A400 00;irq;clk 200000;irq", "1 0 0"),
+            # At 0 the counter has cleared its own switch.
+            ("w 8400 FE;w A400 FF;clk 2;w 8400 FF;clk 9;irq;w A400 7F;irq;clk 70000;irq", "1 0 0"),
+            ("w 8400 FB;w A400 7F;clk 70000;irq", "0"),
+            ("w A400 80;clk 32767;irq;clk 1;irq", "0 1"),
+            # A10 low, or another A14 and A13: not the counter.
+            ("w 8400 FB;w A400 FF;w 8000 00;w A000 00;w C400 00;w E400 00;clk 4;irq;clk 1;irq", "0 1"),
+            ("w 8FFF FB;w BFFF FF;clk 4;irq;clk 1;irq", "0 1"),
+        ):
+            with self.subTest(commands=commands):
+                self.assertEqual(self.run_cmds(self.image(330), commands.split(";")), wanted.split())
 
     def test_163_write_protection(self):
         # The upper half of $F800 must be 4; each lower bit protects 2 KiB. Reads always answer.
