@@ -148,6 +148,8 @@ pub enum Board {
     Mmc3Multi(board::mmc3multi::Mmc3Multi),
     /// Multicarts around an MMC3 with registers elsewhere: see `board::mmc3port::mmc3port_kind`.
     Mmc3Port(board::mmc3port::Mmc3Port),
+    /// Clones of the MMC3 with guarded or scrambled registers: see `board::mmc3clone::mmc3clone_kind`.
+    Mmc3Clone(board::mmc3clone::Mmc3Clone),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -325,6 +327,19 @@ fn build_mmc3port(rom: &Rom) -> Result<Board, CartError>
     let h = &rom.header;
     match board::mmc3port::mmc3port_kind(h.mapper) {
         Some(kind) => Ok(Board::Mmc3Port(board::mmc3port::Mmc3Port::new(kind, h.nes2, h.submapper))),
+        None => build_mmc3clone(rom),
+    }
+}
+
+fn build_mmc3clone(rom: &Rom) -> Result<Board, CartError>
+    ensures sem { result ≡ specs.cart_new_mmc3clone rom.now }
+{
+    let h = &rom.header;
+    match board::mmc3clone::mmc3clone_kind(h.mapper, h.submapper) {
+        Some(kind) => {
+            let large = rom.prg.len() > 262144;
+            Ok(Board::Mmc3Clone(board::mmc3clone::Mmc3Clone::new(kind, h.submapper, large)))
+        }
         None => Err(CartError::UnsupportedMapper(h.mapper)),
     }
 }
@@ -339,17 +354,37 @@ fn chr_ram_beside_rom(mapper: u16) -> usize
     ensures sem { result ≡ specs.cart_chr_ram_beside_rom mapper }
 {
     // https://www.nesdev.org/wiki/INES_Mapper_077
-    if mapper == 77 { 8192 } else { board::mmc3x::mmc3x_chr_ram(mapper) }
+    // https://www.nesdev.org/wiki/INES_Mapper_165, https://www.nesdev.org/wiki/INES_Mapper_195
+    if mapper == 77 || mapper == 195 {
+        8192
+    } else if mapper == 165 {
+        4096
+    } else {
+        board::mmc3x::mmc3x_chr_ram(mapper)
+    }
+}
+
+/// PRG RAM that a board always has and an iNES 1.0 header cannot declare: two RAMs of 8 KiB for
+/// 103, and 4 KiB beside the usual 8 KiB for 198 and 199.
+/// https://www.nesdev.org/wiki/INES_Mapper_103, https://www.nesdev.org/wiki/INES_Mapper_198,
+/// https://www.nesdev.org/wiki/INES_Mapper_199
+fn least_prg_ram(mapper: u16) -> usize
+    ensures sem { result ≡ specs.cart_least_prg_ram mapper }
+{
+    match mapper {
+        103 => 16384,
+        198 | 199 => 12288,
+        _ => 0,
+    }
 }
 
 fn initial_prg_ram_len(rom: &Rom) -> usize
     ensures sem { result ≡ specs.cart_new_prg_ram_len rom.now }
 {
     let total = sat_add_usize(rom.header.prg_ram, rom.header.prg_nvram);
-    // Mapper 103 has two RAMs of 8 KiB, which iNES 1.0 cannot declare.
-    // https://www.nesdev.org/wiki/INES_Mapper_103
-    if rom.header.mapper == 103 && !rom.header.nes2 && total < 16384 {
-        16384
+    let least = least_prg_ram(rom.header.mapper);
+    if !rom.header.nes2 && total < least {
+        least
     } else if !rom.trainer.is_empty() && total < 0x1200 {
         // A 512-byte trainer loads at $7000-$71FF (offset 0x1000..0x1200 in PRG RAM).
         // If a header declares a trainer with less than 0x1200 bytes of PRG RAM,
@@ -428,6 +463,7 @@ fn ppu_read_chr(cart: &Cart, addr: u16) -> u8
         Board::Fcg(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Mmc3x(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Mmc3Port(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Mmc3Clone(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Mmc3Multi(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Multi(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Disk(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
@@ -461,6 +497,7 @@ fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], addr: u16, data:
         Board::Fcg(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3x(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3Port(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Mmc3Clone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Disk(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
@@ -559,6 +596,7 @@ impl Cart {
             Board::Fcg(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
             Board::Mmc3x(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Mmc3Port(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Mmc3Clone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Mmc3Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Event(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
@@ -643,6 +681,7 @@ impl Cart {
             Board::Txsrom(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Mmc3x(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Mmc3Port(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Mmc3Clone(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Mmc3Multi(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Multi(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
             Board::Event(b) => b.cpu_write(&mut self.prg_ram, addr, data),
@@ -717,10 +756,20 @@ impl Cart {
         match &mut self.board {
             Board::Mmc24(b) => b.ppu_read_latch(addr),
             Board::Paged(b) => b.ppu_read_step(addr),
+            Board::Mmc3Clone(b) => b.ppu_read_step(addr),
             Board::Mmc5(b) => b.ppu_read_step(addr, &mut self.vram),
             _ => {}
         }
         val
+    }
+
+    /// What a board makes of the address of a write to its pattern tables.
+    fn ppu_write_step(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.cart_ppu_write_step self.old addr }
+    {
+        if let Board::Mmc3Clone(b) = &mut self.board {
+            b.ppu_write_step(addr);
+        }
     }
 
     /// The PPU writes `data` to `addr` ($0000-$3EFF).
@@ -736,6 +785,7 @@ impl Cart {
             b.ppu_write_ciram(ciram, addr, data);
         } else if addr < 0x2000 {
             ppu_write_chr(&self.board, &self.rom.chr, &mut self.chr_ram, addr, data);
+            self.ppu_write_step(addr);
         } else if let Board::Mmc5(b) = &self.board {
             b.ppu_write_nt(addr, data, ciram, &mut self.vram);
         } else if (match self.rom.header.mirroring {
@@ -761,6 +811,7 @@ impl Cart {
             Board::Txsrom(b) => b.ppu_addr(addr),
             Board::Mmc3x(b) => b.ppu_addr(addr),
             Board::Mmc3Port(b) => b.ppu_addr(addr),
+            Board::Mmc3Clone(b) => b.ppu_addr(addr),
             Board::Mmc3Multi(b) => b.ppu_addr(addr),
             Board::Event(b) => b.ppu_addr(addr),
             Board::Paged(b) => b.ppu_addr(addr),
@@ -789,6 +840,7 @@ impl Cart {
             Board::Fcg(b) => b.cpu_clock(),
             Board::Mmc3x(b) => b.cpu_clock(),
             Board::Mmc3Port(b) => b.cpu_clock(),
+            Board::Mmc3Clone(b) => b.cpu_clock(),
             Board::Mmc3Multi(b) => b.cpu_clock(),
             Board::Event(b) => b.cpu_clock(),
             Board::Disk(b) => b.cpu_clock(),
@@ -808,6 +860,7 @@ impl Cart {
         match &mut self.board {
             Board::Mmc3x(b) => b.reset(lockout),
             Board::Mmc3Port(b) => b.reset(),
+            Board::Mmc3Clone(b) => b.reset(),
             Board::Mmc3Multi(b) => b.reset(),
             Board::Event(b) => b.reset(lockout),
             Board::Multi(b) => b.reset(),
@@ -832,6 +885,7 @@ impl Cart {
             Board::Fcg(b) => b.irq(),
             Board::Mmc3x(b) => b.irq(),
             Board::Mmc3Port(b) => b.irq(),
+            Board::Mmc3Clone(b) => b.irq(),
             Board::Mmc3Multi(b) => b.irq(),
             Board::Event(b) => b.irq(),
             Board::Disk(b) => b.irq(),
@@ -880,6 +934,7 @@ impl Cart {
             Board::Fcg(b) => b.arrangement(),
             Board::Mmc3x(b) => b.arrangement(),
             Board::Mmc3Port(b) => b.arrangement(),
+            Board::Mmc3Clone(b) => b.arrangement(),
             Board::Mmc3Multi(b) => b.arrangement(),
             Board::Multi(b) => b.arrangement(self.rom.header.mirroring),
             Board::Event(b) => b.arrangement(),
