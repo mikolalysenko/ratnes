@@ -290,9 +290,10 @@ class ExpVrcTests(BoardCase):
     def test_ram(self):
         for mapper, submapper in KINDS:
             with self.subTest(mapper=mapper, submapper=submapper):
-                # A VRC2 without RAM has a latch of one bit at $6000-$6FFF.
+                # A VRC2 without RAM has a latch of one bit at $6000-$6FFF, and open bus above it: the
+                # high byte of the address. https://www.nesdev.org/wiki/VRC2_and_VRC4
                 got = self.run_cmds(image(mapper, submapper), writes("6123=45") + ["r 6123", "r 7123"])
-                self.assertEqual(got, ["01" if mapper in (563, 565) else "--", "--"])
+                self.assertEqual(got, ["61" if mapper in (563, 565) else "--", "--"])
                 # 8 KiB of RAM answer whatever the VRC4's switch says.
                 off = "9800=00" if mapper == 559 else "9002=00" if mapper in (563, 570) else "9008=00" if mapper in (571, 617, 635) else "9004=00"
                 got = self.run_cmds(image(mapper, submapper, prg_ram_shift=7), writes("6123=45 7123=67 " + off) + ["r 6123", "r 7123"])
