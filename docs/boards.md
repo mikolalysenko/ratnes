@@ -1110,6 +1110,90 @@ is one bank, as a rule of RAM. H and V are horizontal and vertical mirroring, lo
   chains, and 648 images of random writes besides, without a difference in a bank. 466 and those from 606 up are newer than the
   core at hand: their rows come from a second reading of the source.
 
+### An MMC3 with a register beside it (`exp_mmc3.rt`)
+
+`P` is the 8 KiB page that the MMC3 has on its lines for slot `s` of `$8000-$FFFF`, and `C` its 1 KiB page for slot `k` of the pattern
+tables. `P[m; o]` takes the lines of the mask `m` from `P` and the others from `o`, and `C[m; o]` the same. `32K(b)` and `16K(b)`
+are a 32 KiB bank and a 16 KiB bank that is seen twice, both without the MMC3. `C2` is `C` with the MMC3's CHR lines wired one up: it
+has 2 KiB banks and `k`'s lowest line comes from the PPU. `R0` and `R1` are the registers beside it, and `M0` to `M5` the MMC3's own
+CHR registers.
+
+| Mapper | Name | PRG | CHR |
+|---|---|---|---|
+| 475 | DH-1016 | `R1 & 1 ? (R0 & 3) == 3 ? 32K(((R0 << 2) & 0x0C) \| ((R0 >> 2) & 3)) : (P & 0x0F) \| ((R0 << 4) & 0xF0) : 32K(((R0 >> 4) & 3) \| 0x10)` | `R1 & 1 ? (C & 0x7F) \| ((R0 << 7) & 0x180) : (C & 0x7F) \| 0x200` |
+| 478 | WE7HGX | `P[(R0 & 0x0C) == 0x0C ? 3 : 0x0F; R0 << 2]` | `C[(R0 & 0x0C) == 0x0C ? 0x1F : 0x7F; R0 << 5]` |
+| 480 |  | `P[R0 & 0x20 ? 0x1F : 0x0F; R0 << 4]` | `C[R0 & 0x20 ? 0xFF : 0x7F; R0 << 7]` |
+| 480, submapper 1 |  | `P[(R0 & 0x1F) == 0x1F ? 0x1F : 0x0F; R0 << 4]` | `C[(R0 & 0x1F) == 0x19 ? 0xFF : 0x7F; R0 << 7]` |
+| 480, submapper 2 |  | `R0 & 0x20 ? 32K((R1 & 3) \| (R0 << 2)) : P[(R0 & 0x0E) == 0x0E ? 0x1F : 0x0F; R0 << 4]` | `R0 & 0x10 ? k < 4 ? k < 2 ? (M0 << 1) \| (k & 1) \| 0x800 : (M1 << 1) \| (k & 1) \| 0x802 : ((k < 6 ? M2 : M5) << 1) \| (k & 1) \| 0x800 : C[(R0 & 0x0F) == 3 \|\| (R0 & 0x0F) == 0x0F ? 0xFF : 0x7F; R0 << 7]` |
+| 484 |  | `P[R0 & 0x80 ? 0x1F : 0x3F; (R0 << 5) & 0x20]` | `C` |
+| 490 | K-3101 | `R0 & 0x20 ? 32K(R0 >> 1) : 16K(R0)` | `C[0xFF; R0 << 4]` |
+| 503 | ET-170 | `R0 & 0x10 ? 32K(R0 >> 1) : 16K(R0)` | `C[0x7F; R0 << 4]` |
+| 504 | K-3054 | `P[R0 & 2 ? 0x0F : 0x1F; R0 << 4]` | `C[R0 & 2 ? 0x7F : 0xFF; R0 << 7]` |
+| 505 | 5426757A-Y2-230630 | `R0 & 1 ? (P & 0x1F) \| (R0 & 0x60) : 32K((R0 >> 2) \| (R1 << 6))` | `(C & (R1 & 1 ? 0x7F : 0xFF)) \| ((R1 << 7) & 0x100) \| (R0 & 0x80)` |
+| 506 | GA-009 | `P[(R0 & 3) == 3 ? 0x1F : 0x0F; ((R0 << 5) & 0x20) \| ((R0 << 3) & 0x10)]` | `C[R0 & 3 ? 0x7F : 0xFF; ((R0 << 7) & 0x100) \| (((R0 << 7) ^ 0x80) & 0x80)]` |
+| 507 | A-018 | `P[R0 & 0x20 ? 0x0F : 0x1F; R0]` | `C[R0 & 0x20 ? 0x7F : 0xFF; R0 << 3]` |
+| 508 | JY-014 | `R0 & 0x80 ? P[0x1F; R0 >> 1] : R0 & 0x20 ? 32K(((R0 & 0x0F) \| ((R0 >> 2) & 0x30)) >> 1) : 16K((R0 & 0x0F) \| ((R0 >> 2) & 0x30))` | `k` |
+| 509 | K-3022 | `R0 & 0x20 ? P[R0 & 0x10 ? 0x1F : 0x0F; R0 << 1] : R0 & 6 ? 32K(R0 >> 1) : 16K(R0)` | `C[R0 & 0x10 ? 0xFF : 0x7F; R0 << 4]` |
+| 510 | FC-53A | `P[R0 & 0x20 ? 0x0F : 0x1F; ((R0 << 2) & 0x20) \| ((R0 >> 2) & 0x10)]` | `C[R0 & 1 ? 0xFF : 0x7F; (R0 << 6) & 0x180]` |
+| 511 | 1n4148 | `P[0x0F; R0 << 4]` | `C[0xFF; R0 << 7]` |
+| 511, submapper 1 |  | `P[0x0F; R0 << 4]` | `C[0x7F; R0 << 7]` |
+| 566 | ET-149 | `P[R0 & 4 ? 0x0F : 0x1F; ((R0 << 4) & 0x10) \| ((R0 << 2) & 0x20) \| ((R0 << 1) & 0xC0)]` | `C[R0 & 2 ? 0x7F : 0xFF; ((R0 << 7) & 0x80) \| ((R0 << 4) & 0x700)]` |
+| 567 | Top Ten Variety | `P[0x0F; R0 << 4]` | `R0 == 0x0F ? (C2 & 0x1FF) \| 0x400 : (C & 0x7F) \| ((R0 << 7) & 0x380)` |
+| 568 | T-227 | `P[R0 & 0x20 ? 0x1F : 0x0F; R0 << 1]` | `C[R0 & 0x20 ? 0xFF : 0x7F; R0 << 4]` |
+| 568, submapper 1 |  | `P[0x0F; (R0 & 0x20) \| ((R0 << 1) & 0x10)]` | `C[0x7F; (R0 << 3) & 0x180]` |
+| 569 | 820315-C | `P[0x0F; R0 << 4]` | `R0 & 4 ? C2[0x1FF; R0 << 7] : C[R0 & 2 ? 0xFF : 0x7F; R0 << 7]` |
+| 572 | F-648 | `P[0x1F; R0 << 5]` | `C[0x7F; R0 << 7]` |
+| 578 | 910610 | `P[(R0 & 6) == 6 ? 0x1F : 0x0F; R0 << 4]` | `C[(R0 & 6) == 6 ? 0xFF : 0x7F; R0 << 7]` |
+| 596 | FC-49 | `P[R0 & 4 ? 0x1F : 0x0F; R0 << 4]` | `C[0x7F; R0 << 7]` |
+| 597 | GN-27 | `P[0x0F; R0 << 4]` | `C[R0 & 1 ? 0xFF : 0x7F; ((R0 << 6) & 0x80) \| ((R0 & 2) == 0 ? (R0 << 8) & 0x100 : 0)]` |
+| 616 | K-3044 | `P[0x0F; R0 << 4]` | `C[0x7F; R0 << 7]` |
+| 618 | FC 4-in-1 (NS32) | `R0 & 2 ? (P & 0x0F) \| ((R0 >> 1) & 0x20) \| ((R0 << 2) & 0x10) : 32K(((R0 >> 3) & 8) \| (R0 & 4) \| ((R0 << 1) & 2) \| ((R0 >> 4) & 1))` | `R0 & 0x80 ? (C2 & 0x1FF) \| 0x200 : C \| ((R0 << 6) & 0x100)` |
+| 618, submapper 1 |  | `(P & 0x0F) \| (R0 << 4)` | `R0 & 0x80 ? (C2 & 0x1FF) \| 0x200 : C \| ((R0 << 7) & 0x100)` |
+| 618, submapper 2 |  | `R1 & 4 ? 32K(((R0 << 1) & 0x0E) \| ((R0 >> 4) & 1)) : (P & 0x0F) \| ((R0 << 3) & 0x30)` | `C[R1 & 4 ? 0xFF : R0 & 0x80 ? 0x3F : 0x7F; ((R0 << 5) & 0x100) \| ((R0 << 1) & 0x80) \| ((R0 >> 1) & 0x40)]` |
+| 620 | 4782/820226 | `R0 & 0x40 ? 16K(((R0 >> 3) & 0x0E) \| (R0 >> 7)) : 32K((R0 >> 4) & 7)` | `(C & 0x7F) \| ((R0 << 1) & 0x80)` |
+| 629 | Rinco 12-in-1 | `R0 & 0x40 ? 32K(R0 >> 4) : P & 0x0F` | `(C & 0x7F) \| ((R0 << 1) & 0x80)` |
+| 630 | 200-in-1 | `P[0x0F; R0 << 3]` | `C[0x7F; R0 << 6]` |
+| 631 | YS4IN1 | `(P & 0x0F) \| ((R0 >> 2) & 0x30)` | `C[R0 & 0x10 ? 0xFF : R0 & 0x20 ? 0x3F : 0x7F; ((R0 << 7) & 0x180) \| ((R0 << 1) & 0x40)]` |
+
+Some give the MMC3 fewer of the CPU's lines for games of another board, and then `P` is the following, where `own(s)` is the MMC3's
+page in slot `s`:
+
+| Mapper | `P` |
+|---|---|
+| 504 | `(R0 & 0x0B) == 3 ? (own(s & 1) & 0x3E) \| (s & 1) : own(s)` |
+| 511 | `R0 & 4 ? R0 & 2 ? (own(s & 1) & 0x3E) \| (s & 1) : (own(s & 1) & 0x3C) \| s : own(s)` |
+| 567 | `R0 == 8 ? (own(s & 1) & 0x3C) \| s : own(s)` |
+| 568 | `R0 & 2 ? R0 & 1 ? (own(0) & 0x3C) \| s : (own(0) & 0x3E) \| (s & 1) : own(s)` |
+| 569 | `R0 & 8 ? (own(0) & 0x3C) \| s : own(s)` |
+| 597 | `R0 & 4 ? R0 & 0x10 ? (own(0) & 0x3E) \| (s & 1) : (own(0) & 0x3C) \| s : own(s)` |
+| 630 | `R0 & 8 ? (own(s & 1) & 0x3C) \| s : R0 & 4 ? (own(s & 1) & 0x3C) \| ((R0 << 1) & 2) \| (s & 1) : own(s)` |
+
+- `R0` is the lower byte of the address of a write to `$6000-$7FFF`, but for these: 507, 508, 510, 578, 596, 620 and 631 take the
+  data; 484 takes the data of a write to `$5000-$5FFF`; 475 takes the data, and the address in its other half; 629 takes bits 4 and
+  5 of the data. 478 has the address in `R0` and the data in `R1`, and 618 the reverse. 505 has the address in both, its lower byte
+  turned by `$1C`. 620 hears `$4020-$7FFF` with A8 high, and 578 also a write to `$8000-$FFFF` with A1 high, which its MMC3 doesn't
+  get.
+- 480, submapper 2: while bit 4 or 5 of `R0` is set, a write goes to `R1`: `A >> 4` with A8 high, or else D0 and D4 in bits 1 and 0.
+  478 hears `$6000` only while bit 5 or 6 of `R1` is set. With bit 7 clear a write to `$8000-$FFFF` doesn't reach its MMC3 but
+  puts D0 and D1 on lines 3 and 4 of its six CHR banks.
+- The MMC3 lets the writes through with its RAM controls. 567, 569, 597, 616, 618, 629, 630 and 631 need `$A001` to have the RAM on
+  and not protected, and the others not protected. 475, 478, 480 and 484, and 620 below `$6000`, always take them. The MMC3's RAM is
+  on at power-on here, and off there.
+- `R0` at power-on is 0 but `$FE` on 505, `$0F` on 508, `$C2` on 618 (`$C3` with submapper 1, 0 with submapper 2) and `$40` on 620.
+  `R1` is 0 but `$F0` on 478, 3 on 480 and 1 on 618.
+- Locked until a reset: 509 by bit 5, 510 by anything but 0, 572 and 596 by bit 3. 484 locks itself by bit 7 for good.
+- One screen: 566 with bit 7 of `R0` and 618, submapper 2, with bit 3 of `R1`: the first or the second KiB by bit 7 of the MMC3's
+  first CHR page. The others have the MMC3's mirroring.
+- 480, submapper 1, with bit 5 and 616 with bit 2 show 8 KiB of CHR RAM instead of the ROM.
+- Solder pads, open here: 490 with bit 7 and 597 with bit 5 show the ROM with A0 low, 503 with bit 5 and 511 with bit 3 with A0
+  and A1 low, and 568 with bit 6 with A0 to A3 low. 505, 507 and 508 read 0 at `$6000-$7FFF`.
+- 509, 510 and 596 have RAM at `$6000-$7FFF` that reads whatever `$A001` says. 484's is an MMC3's usual RAM; there it is always on.
+  Elsewhere `$6000-$7FFF` is open bus.
+- `tests/test_board_exp_mmc3.py` has a chain of eight writes for each. Up to 597 FCEUmm's core ran these chains (but 475's, which
+  need a reset) and 832 images of random writes besides, without a difference in a bank once the MMC3's registers were written; its
+  MMC3 starts with 0, 2, 4, 5, 6, 7, 0 and 1 in them. The rows of 475 and from 616 up come from a second reading of the source;
+  for the latter it was compared in 320 more images, without a difference.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -1144,13 +1228,14 @@ These do, in `Cart::reset`:
 | [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | Any reset | As at power-on (`UNPINNED`) |
 | [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560), submapper 1 | Any reset | Shows mode 1 |
 | 459 to 639, the [experimental](#experimental-boards-cratescartsrcboardexprt) latches | Any reset | As at power-on, but 462 keeps its latch, and 612 shows the next 128 KiB (`UNPINNED`) |
+| 475 to 631, the [experimental](#an-mmc3-with-a-register-beside-it-exp_mmc3rt) MMC3s | Any reset | The register beside it as at power-on, but 484 keeps its own, and 475 and 629 show their other half; the MMC3 stays, where FCEUmm clears it (`UNPINNED`) |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
