@@ -152,6 +152,8 @@ pub enum Board {
     Mmc3Clone(board::mmc3clone::Mmc3Clone),
     /// Boards with J.Y. Company's ASIC: see `board::jy::jy_kind`.
     Jy(board::jy::Jy),
+    /// Boards around a VRC2 or VRC4 with banks, RAM or an interrupt of their own: see `board::vrcclone::vrcclone_kind`.
+    VrcClone(board::vrcclone::VrcClone),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -352,6 +354,16 @@ fn build_jy(rom: &Rom) -> Result<Board, CartError>
     let h = &rom.header;
     match board::jy::jy_kind(h.mapper) {
         Some(kind) => Ok(Board::Jy(board::jy::Jy::new(kind))),
+        None => build_vrcclone(rom),
+    }
+}
+
+fn build_vrcclone(rom: &Rom) -> Result<Board, CartError>
+    ensures sem { result ≡ specs.cart_new_vrcclone rom.now }
+{
+    let h = &rom.header;
+    match board::vrcclone::vrcclone_kind(h.mapper) {
+        Some(kind) => Ok(Board::VrcClone(board::vrcclone::VrcClone::new(kind))),
         None => Err(CartError::UnsupportedMapper(h.mapper)),
     }
 }
@@ -371,6 +383,9 @@ fn chr_ram_beside_rom(mapper: u16) -> usize
         8192
     } else if mapper == 165 {
         4096
+    } else if mapper == 252 || mapper == 253 {
+        // https://www.nesdev.org/wiki/INES_Mapper_252, https://www.nesdev.org/wiki/INES_Mapper_253
+        2048
     } else {
         board::mmc3x::mmc3x_chr_ram(mapper)
     }
@@ -511,6 +526,7 @@ fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], addr: u16, data:
         Board::Mmc3Port(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3Clone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Jy(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::VrcClone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Disk(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
@@ -611,6 +627,7 @@ impl Cart {
             Board::Mmc3Port(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Mmc3Clone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Jy(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::VrcClone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Mmc3Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Event(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
@@ -697,6 +714,7 @@ impl Cart {
             Board::Mmc3Port(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Mmc3Clone(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Jy(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::VrcClone(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Mmc3Multi(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Multi(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
             Board::Event(b) => b.cpu_write(&mut self.prg_ram, addr, data),
@@ -737,8 +755,8 @@ impl Cart {
         }
     }
 
-    /// What the PPU reads at `addr` ($0000-$3FFF) from every board but those of `ntbank` and
-    /// `jy`, which can have CHR ROM there.
+    /// What the PPU reads at `addr` ($0000-$3FFF) from every board but those of `ntbank`,
+    /// `jy` and `vrcclone`, which can have CHR ROM there or that RAM among the tiles.
     fn plain_read(&self, addr: u16, ciram: &[u8; 2048]) -> u8
         ensures sem { result ≡ specs.cart_plain_read self.now addr ciram.now }
     {
@@ -768,6 +786,7 @@ impl Cart {
         let val = match &self.board {
             Board::Ntbank(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
             Board::Jy(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
+            Board::VrcClone(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
             _ => self.plain_read(addr, ciram),
         };
         match &mut self.board {
@@ -785,8 +804,10 @@ impl Cart {
     fn ppu_write_step(&mut self, addr: u16)
         ensures sem { self.new ≡ specs.cart_ppu_write_step self.old addr }
     {
-        if let Board::Mmc3Clone(b) = &mut self.board {
-            b.ppu_write_step(addr);
+        match &mut self.board {
+            Board::Mmc3Clone(b) => b.ppu_write_step(addr),
+            Board::VrcClone(b) => b.ppu_write_step(addr),
+            _ => {}
         }
     }
 
@@ -804,6 +825,12 @@ impl Cart {
         } else if let Board::Jy(b) = &self.board {
             b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data);
             b.ppu_write_ciram(ciram, addr, data);
+        } else if let Board::VrcClone(b) = &self.board {
+            b.ppu_write_ciram(ciram, addr, data);
+            if addr < 0x2000 {
+                b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data);
+                self.ppu_write_step(addr);
+            }
         } else if addr < 0x2000 {
             ppu_write_chr(&self.board, &self.rom.chr, &mut self.chr_ram, addr, data);
             self.ppu_write_step(addr);
@@ -834,6 +861,7 @@ impl Cart {
             Board::Mmc3Port(b) => b.ppu_addr(addr),
             Board::Mmc3Clone(b) => b.ppu_addr(addr),
             Board::Jy(b) => b.ppu_addr(addr),
+            Board::VrcClone(b) => b.ppu_addr(addr),
             Board::Mmc3Multi(b) => b.ppu_addr(addr),
             Board::Event(b) => b.ppu_addr(addr),
             Board::Paged(b) => b.ppu_addr(addr),
@@ -864,6 +892,7 @@ impl Cart {
             Board::Mmc3Port(b) => b.cpu_clock(),
             Board::Mmc3Clone(b) => b.cpu_clock(),
             Board::Jy(b) => b.cpu_clock(),
+            Board::VrcClone(b) => b.cpu_clock(),
             Board::Mmc3Multi(b) => b.cpu_clock(),
             Board::Event(b) => b.cpu_clock(),
             Board::Disk(b) => b.cpu_clock(),
@@ -910,6 +939,7 @@ impl Cart {
             Board::Mmc3Port(b) => b.irq(),
             Board::Mmc3Clone(b) => b.irq(),
             Board::Jy(b) => b.irq(),
+            Board::VrcClone(b) => b.irq(),
             Board::Mmc3Multi(b) => b.irq(),
             Board::Event(b) => b.irq(),
             Board::Disk(b) => b.irq(),
@@ -960,6 +990,7 @@ impl Cart {
             Board::Mmc3Port(b) => b.arrangement(),
             Board::Mmc3Clone(b) => b.arrangement(),
             Board::Jy(b) => b.arrangement(),
+            Board::VrcClone(b) => b.arrangement(),
             Board::Mmc3Multi(b) => b.arrangement(),
             Board::Multi(b) => b.arrangement(self.rom.header.mirroring),
             Board::Event(b) => b.arrangement(),
