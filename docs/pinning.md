@@ -353,6 +353,26 @@ Together with earlier runs (`16627`, `33252`, `41565`), every PAL frame-counter 
   - **Pass**: `oam_read/oam_read.nes`, `oam_stress/oam_stress.nes`, `apu_test/rom_singles/1-len_ctr.nes`, `apu_test/rom_singles/5-len_timing.nes`, `cpu_interrupts_v2/rom_singles/1-cli_latency.nes`, `sprite_hit_tests_2005.10.05/01.basics.nes`.
   - **Fail as expected** (hardcoded NTSC VBL line `241` vs Dendy `291` / frame length): `ppu_vbl_nmi/rom_singles/01-vbl_basics.nes` (`fail 02`), `02-vbl_set_time.nes` (`fail 01`), `05-nmi_timing.nes` (`fail 01`), `06-suppression.nes` (`fail 01`), `09-even_odd_frames.nes` (`fail 02`), `sprite_hit_tests_2005.10.05/09.timing_basics.nes` (`FAILED #3`).
 
+## The cycle in which the DMC's interrupt flag reaches the CPU (`Nes::irq_seen`)
+
+The fetch of a sample's last byte raises the DMC's interrupt flag
+([APU DMC](https://www.nesdev.org/wiki/APU_DMC#Memory_reader)). Call the cycle of that fetch F. The
+wiki doesn't say in which cycle the CPU first sees the flag, and ratnes used F until December 2026.
+
+- **Test ROMs give an upper bound.** With the flag seen from F or from F + 1 on, AccuracyCoin, the
+  blargg tests and the pin tests all pass. From F + 2 on, AccuracyCoin's `CPU Interrupts / Interrupt
+  flag latency` fails (error 8) and so does `apu_test/apu_test.nes`. No test ROM separates F from F + 1.
+- **The chip gives the rest.** In a switch-level simulation of the
+  [Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03) netlist, the flag changes only at the start of
+  a put cycle. A DMA fetches in a get cycle, so the flag can't rise in F. It rises at the start of
+  F + 1. This is one simulated die, not a measurement on a console.
+- **What a program can see**: the CPU polls its interrupt line in the cycle before an instruction's
+  last. If the fetch holds up an instruction's last cycle, F is that poll, and one more instruction
+  runs before the interrupt. `tests/test_pin_dma.py` (`DmcInterruptFlagPinTests`) has both parities.
+
+The rule needs no new state: the flag can only rise between the start and the end of F, so in a cycle
+in which the DMC fetches, the CPU gets the line as it was at the start of the cycle.
+
 ## Not yet run
 
 - `test_cpu.py::test_sync_and_rdy_drop` on the `cpu_rdy_halts_writes` mutant (requires Rattle test compiler).

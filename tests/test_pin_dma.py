@@ -92,5 +92,44 @@ class DmaAbortOamOverlapPinTests(unittest.TestCase):
         self.assertNotIn(515, observed, f"unexpected 515-cycle OAM DMA delay in {sorted(set(observed))}")
 
 
+
+class DmcInterruptFlagPinTests(unittest.TestCase):
+    """The CPU sees the flag of a sample's end from the cycle after the last fetch on."""
+
+    def test_fetch_in_the_last_cycle_leaves_one_more_instruction(self):
+        # A one-byte sample's fetch holds up LDA $0200 in its third cycle or in its last, by the
+        # parity of the write to $4015. The CPU polls in the cycle before an instruction's last.
+        # In the third cycle's case that is the repeated third cycle, after the fetch, so the
+        # interrupt follows LDA. In the other it is the fetch itself, and INX still runs.
+        # No test ROM separates the fetch's own cycle from the next one; docs/pinning.md says
+        # which bounds they give and why the flag cannot rise in the fetch's cycle.
+        after = {}
+        for name, pad in (("even", [0xEA, 0xEA]), ("odd", [0x24, 0x00, 0xEA])):
+            code = bytearray([0x78, 0xD8, 0xA2, 0xFF, 0x9A])     # SEI, CLD, LDX #$FF, TXS
+            code += bytes([0xA9, 0x40, 0x8D, 0x17, 0x40])        # no frame interrupt
+            code += bytes([0xA9, 0x8F, 0x8D, 0x10, 0x40])        # DMC interrupt, rate 54
+            code += bytes([0xA9, 0x00, 0x8D, 0x12, 0x40, 0x8D, 0x13, 0x40, 0x58])
+            code += bytes(pad)
+            code += bytes([0xA9, 0x10, 0x8D, 0x15, 0x40])        # start the sample
+            load = 0x8000 + len(code)
+            code += bytes([0xAD, 0x00, 0x02, 0xE8, 0xE8, 0xE8])  # LDA $0200, INX three times
+            prg = bytearray(b"\xEA" * 16384)
+            prg[:len(code)] = code
+            prg[0x1000:0x1003] = bytes([0x4C, 0x00, 0x90])       # the interrupt's handler: stop
+            prg[0x3FFC:0x4000] = bytes([0x00, 0x80, 0x00, 0x90])
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "test.nes")
+                with open(path, "wb") as f:
+                    f.write(ines(prg))
+                done = ratnes("run", path, "--trace", "--cycles", 200)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rows = _parse_trace(done.stdout)
+            at = [pc for pc, _ in rows].index(load)
+            entry = 7 if rows[at + 1][0] == 0x9000 else 0        # the interrupt's own cycles
+            self.assertEqual(rows[at + 1][1] - rows[at][1] - entry, 7, "4 cycles, and 3 of the fetch")
+            after[name] = ["handler" if pc == 0x9000 else pc - load for pc, _ in rows[at + 1:at + 3]]
+        self.assertCountEqual(after.values(), [["handler", "handler"], [3, "handler"]], after)
+
+
 if __name__ == "__main__":
     unittest.main()

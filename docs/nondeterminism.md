@@ -83,6 +83,14 @@ differences that ratnes currently fixes to the commonest NTSC console:
 - Controller `/OE` deduplication (`$4016`/`$4017` consecutive reads clock once, matching US NES /
   AV Famicom rather than Famicom).
 - DMC load DMA delay of 2 APU cycles (common revision, vs. 3 APU cycles on rare revisions).
+- The byte of a load DMA that arrives as the DMC's output cycle ends. The wiki's
+  [`DMA`](https://www.nesdev.org/wiki/DMA) page says that on the RP2A03H and late RP2A03G the output
+  unit takes it at once and a second DMA follows: ratnes with `unexpected_dmc_reload = true`, the
+  default. In a switch-level simulation of the [Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03)
+  netlist, whose DMA behaves as on the earlier chips, the output unit misses the byte. It stays in the buffer and plays one
+  output cycle later (432 CPU cycles at rate 15), and no second DMA follows. With
+  `unexpected_dmc_reload = false` ratnes has that chip's DMA timing, but it still plays the byte at
+  once, so the sound is one output cycle early. `UNPINNED`, and wrong for that revision.
 - The DMC's timer after power-on and reset. Reset empties its LFSR on the RP2A03G, which puts the
   first tick 512 APU cycles later (`DMC_RESET_TIMER` in `crates/apu/src/dmc.rt`: the chip netlist's
   [`DPCM_FreqLFSR`](https://github.com/emu-russia/breaks/blob/master/HDL/APU/dpcm.v), which also
