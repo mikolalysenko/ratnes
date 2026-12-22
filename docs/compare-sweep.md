@@ -761,7 +761,7 @@ publications went through the build:
   | `#2539` | River City Ransom | 1,228 | a `$2004` read during sprite evaluation, where the chips' netlists agree with ratnes |
   | `#3135` | Cosmo Police: Galivan | 7,082 | a run with a reset; **open** |
   | `#3282` | Cybernoid | 1,312 | an input falls on the edge between two frames of the movie; given one frame's input at the other side of it, no sample differs |
-  | `#6460` | Hokuto no Ken 4 | 24,924 | 700 frames, then equal to the end; **open** |
+  | `#6460` | Hokuto no Ken 4 | 24,924 | the second of *Gimmick!*'s ties, and an input on the edge between two frames as in *Cybernoid*: below |
 
 *Gimmick!* `#1546` was followed further with the setting for earlier chips, block by block. All 12,896
 blocks of 4,096 instructions agree up to frame 3,849 but for six single ones, and two ties explain these
@@ -776,6 +776,12 @@ and the lasting split. Both were put to a switch-level simulation of the Visual 
   rate 12). ratnes reloads with the new period, Mesen with the old one, and from there on every fetch is
   106 - 72 = 34 cycles apart. The write was moved across a reload one cycle at a time, over 88 cycles: the
   netlist's fetches come where ratnes's do at every one, with the new period at the tie.
+
+*Hokuto no Ken 4* `#6460` has that second tie at frame 20,034, 4,890 frames before its RAM first differs in a sample.
+With Mesen's rule for the tie put into ratnes for the test, the first 51,576 blocks of 4,096 instructions agree, up to frame
+21,018. There the game reads the pad on line 240, where Mesen's script already gives the movie's next frame and ratnes still
+gives this one, and one press of a button lasts a poll longer. In every window opened after that the two run the same
+instructions with the same registers, a constant cycle apart: at frames 22,000, 24,915 to 24,944, 25,200, 25,500 and 26,095.
 
 *Wizardry III* `#1834` parts after the reset on line 433. The trace tool had put that reset at the start
 of the line's frame and Mesen puts it at the start of vertical blank; `tracediff` now does so as well.
