@@ -1,0 +1,269 @@
+-- Register semantics of the EXPERIMENTAL boards around an MMC1. They say what ratnes does, which is
+-- what another emulator does: see `Exp.antt`. The MMC1 itself is `mmc1_*` of `Boards.antt`.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use bank_offset, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.Boards use
+    mmc1_arrangement, mmc1_cpu_clock, mmc1_cpu_write_board, mmc1_new, mmc1_ppu_addr,
+    mmc3_arrangement, mmc3_chr_bank, mmc3_cpu_clock, mmc3_cpu_write_board, mmc3_irq, mmc3_ppu_addr,
+    mmc3_with_revision
+from Rattle.cart.specs.ExpMmc3 use exp_among, exp_same, exp_wide
+from Rattle.cart.specs.Mmc3multi use mmc3multi_own_page
+from Rattle.cart.types use
+    board-Arrangement as Arrangement, board-exp_mmc1-ExpMmc1 as ExpMmc1,
+    board-exp_mmc1-ExpMmc1Kind as ExpMmc1Kind, board-mmc1-Mmc1 as Mmc1,
+    board-mmc3-Mmc3Revision as Mmc3Revision
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, true,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌
+from native.List use get_elem?
+
+-- ---- Which board ----
+
+abbrev pub exp_mmc1_kind : (mapper : ℕ) → Option ExpMmc1Kind
+exp_mmc1_kind mapper =
+    cond (eqb mapper 483) (Some ExpMmc1Kind.M483)
+    (cond (eqb mapper 498) (Some ExpMmc1Kind.M498)
+    (cond (eqb mapper 499) (Some ExpMmc1Kind.M499)
+    (cond (eqb mapper 546) (Some ExpMmc1Kind.M546)
+    (cond (eqb mapper 613) (Some ExpMmc1Kind.M613)
+    (cond (eqb mapper 621) (Some ExpMmc1Kind.M621)
+    (cond (eqb mapper 637) (Some ExpMmc1Kind.M637)
+    (cond (eqb mapper 638) (Some ExpMmc1Kind.M638) None)))))))
+
+abbrev pub exp_mmc1_new : ExpMmc1Kind → ExpMmc1
+exp_mmc1_new kind = record {
+    kind = kind; mmc1 = mmc1_new; mmc3 = mmc3_with_revision Mmc3Revision.SharpB;
+    outer = 0; latch = 0;
+}
+
+abbrev pub exp_mmc1_reset : ExpMmc1 → ExpMmc1
+exp_mmc1_reset b =
+    let outer : ℕ = elim b.kind [
+        ExpMmc1Kind.M483 ↦ cond (leb 6 b.outer) 0 (b.outer + 1)
+        | ExpMmc1Kind.M613 ↦ (b.outer + 1) % 256
+        | _ ↦ 0
+    ] in
+    record b { outer = outer; latch = 0 }
+
+-- Whether a game of CNROM is on.
+abbrev pub exp_mmc1_on_cnrom : ExpMmc1 → Bool
+exp_mmc1_on_cnrom b =
+    elim b.kind [
+        ExpMmc1Kind.M483 ↦ leb 3 b.outer && ltb b.outer 6
+        | _ ↦ false
+    ]
+
+-- Whether the MMC3 is on.
+abbrev pub exp_mmc1_on_mmc3 : ExpMmc1 → Bool
+exp_mmc1_on_mmc3 b =
+    elim b.kind [
+        ExpMmc1Kind.M613 ↦ not (eqb (bit_and b.outer 1) 0)
+        | _ ↦ false
+    ]
+
+-- ---- PRG ----
+
+-- The 16 KiB bank that the MMC1 asks for in the lower or the upper half of $8000-$FFFF.
+abbrev pub exp_mmc1_asks_prg : ExpMmc1 → (half : ℕ) → ℕ
+exp_mmc1_asks_prg b half =
+    let bank = bit_and b.mmc1.prg_bank 15 in
+    let mode = bit_and (b.mmc1.control / 4) 3 in
+    let asked =
+        cond (eqb mode 2) (cond (eqb half 0) 0 bank)
+        (cond (eqb mode 3) (cond (eqb half 0) bank 15) (bit_and bank 14 + half)) in
+    let direct : Bool = elim b.kind [
+        ExpMmc1Kind.M621 ↦ not (eqb (bit_and b.mmc1.prg_bank 16) 0)
+        | _ ↦ false
+    ] in
+    cond direct (bit_and bank 8 + bit_and asked 7) asked
+
+-- 637: the bank for games that have no use for all of the MMC1.
+abbrev pub exp_mmc1_asks_637 : ExpMmc1 → (half : ℕ) → ℕ
+exp_mmc1_asks_637 b half =
+    cond (eqb (bit_and b.outer 4) 0) (exp_mmc1_asks_prg b half)
+    (cond (not (eqb (bit_and b.outer 2) 0)) (exp_mmc1_asks_prg b 0)
+        (bit_and (exp_mmc1_asks_prg b 0) 14 + half))
+
+-- The 8 KiB page in slot `s` of $8000-$FFFF.
+abbrev pub exp_mmc1_page : ExpMmc1 → (s : ℕ) → ℕ
+exp_mmc1_page b s =
+    let r = b.outer in
+    let asked = exp_mmc1_asks_prg b (s / 2) in
+    let small = exp_same (r * 8 + bit_and asked 7) s in
+    elim b.kind [
+        ExpMmc1Kind.M483 ↦
+            cond (ltb r 3) small (cond (ltb r 6) (exp_wide (r + 9) s) (exp_wide 15 s))
+        | ExpMmc1Kind.M498 ↦
+            cond (not (eqb (bit_and r 32) 0))
+                (exp_same (bit_or (bit_or (bit_and (r / 2) 32) (bit_and r 24)) (bit_and asked 7)) s)
+            (cond (not (eqb (bit_and r 5) 0)) (exp_wide (r / 2) s) (exp_same r s))
+        | ExpMmc1Kind.M499 ↦ small
+        | ExpMmc1Kind.M546 ↦
+            cond (not (eqb (bit_and r 16) 0)) (exp_same (16 + asked) s)
+            (cond (not (eqb (bit_and r 32) 0)) (exp_wide (r / 2) s) (exp_same r s))
+        | ExpMmc1Kind.M613 ↦
+            cond (not (eqb (bit_and r 1) 0))
+                (exp_among (mmc3multi_own_page b.mmc3 s) 15 (r * 16)) small
+        | ExpMmc1Kind.M621 ↦ exp_same asked s
+        | ExpMmc1Kind.M637 ↦ exp_same (r * 8 + bit_and (exp_mmc1_asks_637 b (s / 2)) 7) s
+        | ExpMmc1Kind.M638 ↦ exp_wide r s
+    ]
+
+-- The address that the ROM sees, with 637's open pads.
+abbrev pub exp_mmc1_rom_addr : ExpMmc1 → (addr : ℕ) → ℕ
+exp_mmc1_rom_addr b addr =
+    elim b.kind [
+        ExpMmc1Kind.M637 ↦ cond (not (eqb (bit_and b.outer 8) 0)) (bit_and addr 65532) addr
+        | _ ↦ addr
+    ]
+
+-- ---- RAM ----
+
+abbrev pub exp_mmc1_ram_enabled : ExpMmc1 → Bool
+exp_mmc1_ram_enabled b =
+    let on = eqb (bit_and b.mmc1.prg_bank 16) 0 in
+    elim b.kind [
+        ExpMmc1Kind.M483 ↦ on
+        | ExpMmc1Kind.M546 ↦ on
+        | ExpMmc1Kind.M613 ↦ false
+        | _ ↦ true
+    ]
+
+abbrev pub exp_mmc1_cpu_read : ExpMmc1 → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+exp_mmc1_cpu_read b prg prg_ram addr =
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0) None
+            (get_elem? prg
+                (bank_offset (length prg) 8192 (exp_mmc1_page b (bit_and (addr / 8192) 3))
+                    (exp_mmc1_rom_addr b addr))))
+    (cond (leb 24576 addr && exp_mmc1_ram_enabled b) (read_prg_ram prg_ram addr) None)
+
+-- ---- Registers ----
+
+-- 621: a write takes all five bits of a register, by A0 and A1.
+abbrev pub exp_mmc1_write_621 : ExpMmc1 → (addr byte : ℕ) → ExpMmc1
+exp_mmc1_write_621 b addr byte =
+    let bits = bit_and byte 31 in
+    let which = bit_and addr 3 in
+    let idle : Mmc1 = record b.mmc1 { shift = 0; count = 0 } in
+    let mmc1 : Mmc1 =
+        cond (not (eqb (bit_and byte 128) 0))
+            (record idle { control = bit_or b.mmc1.control 12 })
+        (cond (eqb which 0) (record idle { control = bits })
+        (cond (eqb which 1) (record idle { chr_bank0 = bits })
+        (cond (eqb which 2) (record idle { chr_bank1 = bits })
+            (record idle { prg_bank = bits })))) in
+    record b { mmc1 = mmc1 }
+
+-- The registers at $6000-$7FFF.
+abbrev pub exp_mmc1_write_low : ExpMmc1 → (addr byte : ℕ) → ExpMmc1
+exp_mmc1_write_low b addr byte =
+    let set : ExpMmc1 = record b { outer = bit_and addr 255 } in
+    elim b.kind [
+        ExpMmc1Kind.M498 ↦ set
+        | ExpMmc1Kind.M637 ↦ set
+        | ExpMmc1Kind.M638 ↦ set
+        | ExpMmc1Kind.M499 ↦ cond (eqb (bit_and b.outer 8) 0) set b
+        | ExpMmc1Kind.M621 ↦ exp_mmc1_write_621 b addr byte
+        | _ ↦ b
+    ]
+
+abbrev pub exp_mmc1_port : ExpMmc1 → (addr byte : ℕ) → ExpMmc1
+exp_mmc1_port b addr byte = record b { mmc1 = mmc1_cpu_write_board b.mmc1 addr byte }
+
+-- The registers at $8000-$FFFF. 546 has one of its own there, and its MMC1 gets such a write too.
+abbrev pub exp_mmc1_write_high : ExpMmc1 → (addr byte : ℕ) → ExpMmc1
+exp_mmc1_write_high b addr byte =
+    let written = exp_mmc1_port b addr byte in
+    let own : ExpMmc1 = elim b.kind [
+        ExpMmc1Kind.M546 ↦
+            cond (eqb (bit_and addr 61184) 32768) (record written { outer = bit_and addr 255 }) written
+        | _ ↦ written
+    ] in
+    cond (exp_mmc1_on_cnrom b) (record b { latch = byte })
+    (cond (exp_mmc1_on_mmc3 b) (record b { mmc3 = mmc3_cpu_write_board b.mmc3 addr byte }) own)
+
+abbrev pub exp_mmc1_cpu_write_board : ExpMmc1 → (addr byte : ℕ) → ExpMmc1
+exp_mmc1_cpu_write_board b addr byte =
+    let written = exp_mmc1_port b addr byte in
+    cond (leb 32768 addr) (exp_mmc1_write_high b addr byte)
+    (cond (leb 24576 addr) (exp_mmc1_write_low written addr byte) written)
+
+abbrev pub exp_mmc1_cpu_write_ram : ExpMmc1 → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+exp_mmc1_cpu_write_ram b prg_ram addr byte =
+    cond (ltb addr 32768 && leb 24576 addr && exp_mmc1_ram_enabled b)
+        (write_prg_ram prg_ram addr byte)
+        prg_ram
+
+-- ---- CHR and nametables ----
+
+-- The 4 KiB page that the MMC1 asks for in the lower or the upper pattern table.
+abbrev pub exp_mmc1_asks_chr : ExpMmc1 → (half : ℕ) → ℕ
+exp_mmc1_asks_chr b half =
+    let first = bit_and b.mmc1.chr_bank0 31 in
+    cond (eqb (bit_and b.mmc1.control 16) 0) (bit_and first 30 + half)
+    (cond (eqb half 0) first (bit_and b.mmc1.chr_bank1 31))
+
+-- The 1 KiB page in slot `k`, with `third` the page that the MMC3 asks for.
+abbrev pub exp_mmc1_tile : ExpMmc1 → (third k : ℕ) → ℕ
+exp_mmc1_tile b third k =
+    let r = b.outer in
+    let asked = exp_mmc1_asks_chr b (k / 4) in
+    let low = bit_and k 3 in
+    let large = (r * 32 + asked) * 4 + low in
+    elim b.kind [
+        ExpMmc1Kind.M483 ↦
+            cond (ltb r 3) large
+            (cond (ltb r 6) ((36 + r * 4 + bit_and b.latch 3) * 8 + k)
+                ((120 + bit_and asked 7) * 4 + low))
+        | ExpMmc1Kind.M498 ↦ (bit_and (r * 2) 128 + bit_and (r * 4) 96 + asked) * 4 + low
+        | ExpMmc1Kind.M499 ↦ large
+        | ExpMmc1Kind.M637 ↦ large
+        | ExpMmc1Kind.M546 ↦ k
+        | ExpMmc1Kind.M613 ↦
+            cond (not (eqb (bit_and r 1) 0)) (exp_among third 127 (r * 128)) large
+        | ExpMmc1Kind.M621 ↦ asked * 4 + low
+        | ExpMmc1Kind.M638 ↦ (r * 8 + bit_and asked 7) * 4 + low
+    ]
+
+-- 546 can protect its CHR RAM.
+abbrev pub exp_mmc1_chr_protected : ExpMmc1 → Bool
+exp_mmc1_chr_protected b =
+    elim b.kind [
+        ExpMmc1Kind.M546 ↦ not (eqb (bit_and b.outer 128) 0)
+        | _ ↦ false
+    ]
+
+abbrev pub exp_mmc1_ppu_read_chr : ExpMmc1 → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+exp_mmc1_ppu_read_chr b chr chr_ram addr =
+    read_chr chr chr_ram 1024
+        (exp_mmc1_tile b (mmc3_chr_bank b.mmc3 addr) (bit_and (addr / 1024) 7)) addr
+
+abbrev pub exp_mmc1_ppu_write_chr :
+    ExpMmc1 → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+exp_mmc1_ppu_write_chr b chr chr_ram addr byte =
+    let page = exp_mmc1_tile b (mmc3_chr_bank b.mmc3 addr) (bit_and (addr / 1024) 7) in
+    cond (exp_mmc1_chr_protected b) chr_ram (write_chr chr chr_ram 1024 page addr byte)
+
+-- The nametables, when the MMC3 has `third`.
+abbrev pub exp_mmc1_nametables : ExpMmc1 → (third : Arrangement) → Arrangement
+exp_mmc1_nametables b third =
+    cond (exp_mmc1_on_cnrom b) Arrangement.Vertical
+    (cond (exp_mmc1_on_mmc3 b) third (mmc1_arrangement b.mmc1))
+
+abbrev pub exp_mmc1_arrangement : ExpMmc1 → Arrangement
+exp_mmc1_arrangement b = exp_mmc1_nametables b (mmc3_arrangement b.mmc3)
+
+-- ---- Clocks ----
+
+abbrev pub exp_mmc1_irq : ExpMmc1 → Bool
+exp_mmc1_irq b = exp_mmc1_on_mmc3 b && mmc3_irq b.mmc3
+
+abbrev pub exp_mmc1_cpu_clock : ExpMmc1 → ExpMmc1
+exp_mmc1_cpu_clock b =
+    record b { mmc1 = mmc1_cpu_clock b.mmc1; mmc3 = mmc3_cpu_clock b.mmc3 }
+
+abbrev pub exp_mmc1_ppu_addr : ExpMmc1 → (addr : ℕ) → ExpMmc1
+exp_mmc1_ppu_addr b addr =
+    record b { mmc1 = mmc1_ppu_addr b.mmc1 addr; mmc3 = mmc3_ppu_addr b.mmc3 addr }
