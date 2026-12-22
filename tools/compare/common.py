@@ -38,16 +38,16 @@ SUPPORTED_MAPPERS = frozenset({
     16, 153, 157, 159,
     # Registers around an MMC3 (crates/cart/src/board/mmc3x.rt).
     37, 44, 45, 47, 49, 52, 74, 114, 115, 119, 123, 182, 187, 189, 191, 192, 194, 196, 197, 205,
-    245, 248, 250, 254, 262, 367, 410,
+    245, 248, 250, 254, 262, 367, 410, 472, 473,
     # Whole games at a time (crates/cart/src/board/multi.rt).
     15, 41, 46, 57, 58, 59, 60, 61, 62, 143, 177, 178, 188, 200, 201, 202, 203, 212, 213, 221,
     225, 226, 227, 228, 229, 230, 231, 234, 242, 255, 290,
     # The disk system's games on cartridges (crates/cart/src/board/disk.rt).
     40, 42, 43, 50, 56, 103, 106, 108, 120, 125, 142, 302, 303, 304, 305, 306, 307, 309, 312, 346,
-    347, 357, 368, 415, 416, 522, 535, 538, 539, 548, 554,
+    347, 357, 368, 415, 416, 522, 535, 538, 539, 548, 549, 554,
     # Multicarts with one latch (crates/cart/src/board/menu.rt).
-    29, 63, 81, 174, 214, 217, 235, 261, 265, 271, 285, 288, 299, 300, 338, 340, 341, 349, 375, 378, 379,
-    380, 381, 382, 385, 402, 409, 414, 429, 435, 438, 449, 453, 454, 481, 519, 541,
+    29, 63, 81, 174, 214, 217, 235, 261, 265, 271, 277, 279, 280, 285, 288, 299, 300, 338,
+    340, 341, 349, 375, 378, 379, 380, 381, 382, 385, 402, 409, 414, 429, 435, 438, 449, 453, 454, 481, 519, 541,
     # Multicarts with an outer register (crates/cart/src/board/outer.rt).
     31, 122, 166, 167, 236, 237, 274, 286, 289, 293, 294, 310, 314, 319, 320, 324, 332, 335,
     336, 337, 350, 389, 390, 396, 403, 434, 437, 439, 470, 487, 493, 521, 533,
@@ -72,7 +72,7 @@ SUPPORTED_MAPPERS = frozenset({
     # Multicarts around an MMC1 (crates/cart/src/board/mmc1multi.rt).
     297, 323, 374, 404, 461, 543, 550,
     # Boards of one game or one multicart (crates/cart/src/board/lone.rt).
-    51, 55, 233, 283, 331, 352, 354, 360, 400, 433, 452, 551, 553,
+    51, 55, 233, 283, 331, 352, 354, 360, 400, 418, 433, 452, 474, 551, 553,
     # Boards with several chips in one (crates/cart/src/board/multichip.rt).
     14, 116, 351, 556,
     # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).

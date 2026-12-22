@@ -40,6 +40,26 @@ MENU = [
     (217, 0, 16, 8, "w 800F 00", wide(3), 7, HEADER),
     (217, 0, 16, 8, "w 7FFF 00", wide(0), 0, HEADER),
     (174, 0, 16, 8, "w FFD6 00", wide(2), 3, V),
+    # 277: UNROM in the first 128 KiB, NROM in the second, where bit 5 locks the byte.
+    (277, 0, 32, 0, "", wide(4), 0, V),
+    (277, 0, 32, 0, "w 8000 C5", halves(5, 7), 0, V),
+    (277, 0, 32, 0, "w FFFF 17", twice(7), 0, H),
+    (277, 0, 32, 0, "w 8000 1C", wide(6), 0, H),
+    (277, 0, 32, 0, "w 8000 0B", twice(11), 0, V),
+    (277, 0, 32, 0, "w 8000 2B;w 8000 15", twice(11), 0, V),
+    (277, 0, 32, 0, "w 8000 25;w 8000 19", twice(9), 0, H),
+    # Page 16's number is at $8100 then.
+    (277, 0, 32, 0, "w 8100 FF", halves(0, 7), 0, H),
+    # 280: UNROM in the last 128 KiB; a reset changes to the other 512, with a latch of the address.
+    (280, 0, 80, 0, "", halves(32, 39), 0, V),
+    (280, 0, 80, 0, "w 8002 03", halves(35, 39), 0, V),
+    (280, 0, 80, 0, "w C100 FF", halves(38, 39), 0, V),
+    (280, 0, 80, 0, "rst 0", twice(0), 0, V),
+    (280, 0, 80, 0, "rst 0;w 8014 07", halves(5, 0), 0, V),
+    (280, 0, 80, 0, "rst 0;w FF57 00", halves(20, 16), 0, H),
+    (280, 0, 80, 0, "rst 0;w 80D4 00", twice(21), 0, V),
+    (280, 0, 80, 0, "rst 0;w 80D7 00", wide(10), 0, H),
+    (280, 0, 80, 0, "w 8000 03;rst 0;w 80D6 05;rst 0", halves(32, 39), 0, V),
     # 235: chips 0 and 2 are the image's two MiB.
     (235, 0, 256, 0, "", wide(0), 0, V),
     (235, 0, 256, 0, "w 8005 00", wide(5), 0, V),
@@ -343,6 +363,21 @@ def board_image(mapper, submapper, prg, chr_banks, header=0, **more):
     return nes2(prg_rom(prg), chr_rom(chr_banks), mapper=mapper, submapper=submapper, mirroring=header, **more)
 
 
+# 279's bank at $8000, its bank at $C000 and whether its mirroring is vertical, for each value of its
+# register: the table of http://krzysiobal.com/carts/?action=view&id=29, read off the board's gates.
+LOWER_279 = bytes.fromhex(
+    "000102030405060708090A0B0E0F0C0D101112131415161718191A1B1C1D1E1E000102030405060708090A0B0E0F0C0D"
+    "101112131415161718191A1B1C1D1E1E000002020404060608080A0A0E0E0C0C101012121414161618181A1A1C1D1E1E"
+    "000002020404060608080A0A0E0E0C0C101012121414161618181A1A1C1D1E1E")
+UPPER_279 = bytes.fromhex(
+    "000102030405060708090A0B0E0F0C0D101112131415161718191A1B1C1D1F1F000102030405060708090A0B0E0F0C0D"
+    "101112131415161718191A1B1C1D1F1F010103030505070709090B0B0F0F0D0D111113131515171719191B1B1D1D1F1F"
+    "010103030505070709090B0B0F0F0D0D111113131515171719191B1B1D1D1F1F")
+VERTICAL_279 = (
+    "0000000000000000000000000000001111111111111111111111111111111011"
+    "0000000000000000000000000000001111111111111111111111111111111011")
+
+
 class MenuBoard(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -378,6 +413,20 @@ class MenuBoard(unittest.TestCase):
                                         commands(writes) + MARKS + SEEN)
                     self.assertEqual(seen[tuple(got)], "single" if wanted in (LOW, HIGH) else wanted or name)
 
+    def test_279(self):
+        image = board_image(279, 0, 64, 32)
+        for first in range(0, 128, 8):
+            cmds, wanted = [], []
+            for value in range(first, first + 8):
+                cmds += ["w 7%03X %02X" % (value * 31, value)] + READ_PRG + ["pr 0000"] + MARKS + SEEN
+                lower, upper = LOWER_279[value] * 2, UPPER_279[value] * 2
+                wanted += ["%02X" % n for n in (lower, lower + 1, upper, upper + 1, value & 31)]
+                wanted += ["33", "44", "33", "44"] if VERTICAL_279[value] == "1" else ["22", "22", "44", "44"]
+            self.assertEqual(self.run_cmds(image, cmds), wanted)
+        # Bit 7 locks it, a reset doesn't open it, and no other address reaches it.
+        got = self.run_cmds(image, ["w 6FFF 05", "w 8000 05", "r 8100", "w 7000 83", "w 7000 05", "rst 0", "w 7FFF 05", "r 8100"])
+        self.assertEqual(got, ["00", "06"])
+
     def test_which_single_nametable(self):
         """What one screen shows is still there in the other mode's half of the video memory."""
         for mapper, submapper, prg, low, high in (
@@ -408,6 +457,7 @@ class MenuBoard(unittest.TestCase):
             (375, 0, 256, "w 8080 00", False), (375, 0, 256, "w 877F 00", True),
             (380, 0, 64, "w 8080 00", False), (380, 0, 64, "w 837F 00", True), (380, 1, 64, "w 8080 00", False),
             (402, 0, 64, "", False), (402, 0, 64, "w 8400 00", True), (402, 0, 64, "w 8BFF 00", False),
+            (280, 0, 80, "w 8080 00", True), (280, 0, 80, "rst 0;w 8080 00", False), (280, 0, 80, "rst 0;w 8000 00", True),
             (435, 0, 256, "w 8800 00", False), (435, 0, 256, "w 87FF 00", True),
             (289, 0, 256, "w 6000 04", False), (289, 0, 256, "w 6000 FB", True),
             (310, 0, 256, "", False), (310, 0, 256, "w C001 00", True), (310, 0, 256, "w C002 00", True),
@@ -496,7 +546,7 @@ class MenuBoard(unittest.TestCase):
     def test_reset(self):
         """A reset clears the registers of the boards whose pages say so, and of no other."""
         cleared = {235, 375, 380, 435, 449, 301, 237, 274, 310, 332, 439}
-        partly = {381, 324, 470}  # in the rows above
+        partly = {280, 381, 324, 470}  # in the rows above
         reads = READ_PRG + ["pr 0000", "pr 0001"] + MARKS + SEEN
         for mapper, submapper, prg, chr_banks, writes, _, _, _ in ROWS:
             if not writes or mapper in partly:
@@ -517,7 +567,7 @@ class MenuBoard(unittest.TestCase):
                 self.assertEqual([int(v, 16) for v in got], pages)
 
     def test_state_round_trip(self):
-        kinds = {(row[0], row[1], row[2], row[3] != 0) for row in ROWS} | {(31, 0, 16, False), (122, 0, 4, True)}
+        kinds = {(row[0], row[1], row[2], row[3] != 0) for row in ROWS} | {(31, 0, 16, False), (122, 0, 4, True), (279, 0, 64, True)}
         for mapper, submapper, pages, has_chr in sorted(kinds):
             with self.subTest(mapper=mapper, submapper=submapper, pages=pages):
                 image = nes2(prg_rom(pages), chr_rom(8 if has_chr else 0), mapper=mapper, submapper=submapper,
