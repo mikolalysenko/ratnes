@@ -2,6 +2,11 @@
 //! dynamic mirroring, PRG RAM protect, and PPU A12 rising-edge IRQ counter.
 //!
 //! https://www.nesdev.org/wiki/MMC3
+//!
+//! Acclaim's MC-ACC (submapper 3) counts otherwise. A real cartridge was measured in
+//! https://forums.nesdev.org/viewtopic.php?p=242427#p242427: it takes every pulse of A12, however
+//! short, the first of each eight clocks the counter, and a write to $C001 starts the eight again.
+//! A pulse counts when A12 falls: https://forums.nesdev.org/viewtopic.php?p=116691#p116691
 #![dialect(Rust)]
 
 use super::{
@@ -42,6 +47,10 @@ pub enum Mmc3Revision {
     /// read/write enable per 512-byte half (`$8000` bit 5 and `$A001` bits
     /// 7..=4), and Sharp MMC3 IRQ behaviour. NES 2.0 submapper 1.
     Mmc6,
+    /// Acclaim MC-ACC: a counter clocked by every eighth fall of A12. A latch of 0 gives an
+    /// interrupt on each clock, as on the Sharp chips: 241 in a frame, measured in
+    /// https://forums.nesdev.org/viewtopic.php?p=128148#p128148. NES 2.0 submapper 3.
+    McAcc,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,7 +81,9 @@ pub struct Mmc3 {
     pub revision: Mmc3Revision,
     /// Last sampled state of PPU A12.
     pub a12_last: bool,
-    /// Consecutive CPU cycles observed while PPU A12 is low (saturated at 8).
+    /// Consecutive CPU cycles observed while PPU A12 is low (saturated at 8). On the MC-ACC
+    /// instead the pulses of A12 since the last that clocked the counter, 0 to 7.
+    /// UNPINNED: that this starts at 0.
     pub a12_low_cycles: u8,
     ghost a12_low_cycles_ok: { a12_low_cycles ≤ 8 },
     ghost mmc6_ram_protect_ok: { mmc6_ram_protect ≤ 15 },
@@ -161,6 +172,15 @@ impl Mmc3 {
         }
     }
 
+    fn is_mcacc(&self) -> bool
+        ensures sem { result ≡ specs.mmc3_is_mcacc self.now }
+    {
+        match self.revision {
+            Mmc3Revision::McAcc => true,
+            _ => false,
+        }
+    }
+
     pub fn arrangement(&self) -> Arrangement
         ensures sem { result ≡ specs.mmc3_arrangement self.now }
     {
@@ -180,7 +200,7 @@ impl Mmc3 {
     pub fn cpu_clock(&mut self)
         ensures sem { self.new ≡ specs.mmc3_cpu_clock self.old }
     {
-        if !self.a12_last && self.a12_low_cycles < 8 {
+        if !self.is_mcacc() && !self.a12_last && self.a12_low_cycles < 8 {
             self.a12_low_cycles += 1;
         }
     }
@@ -189,13 +209,35 @@ impl Mmc3 {
         ensures sem { self.new ≡ specs.mmc3_ppu_addr self.old addr }
     {
         let a12 = (addr & 0x1000) != 0;
+        if self.is_mcacc() {
+            self.watch_pulse(a12);
+        } else {
+            self.watch_rise(a12);
+        }
+        self.a12_last = a12;
+    }
+
+    fn watch_rise(&mut self, a12: bool)
+        ensures sem { self.new ≡ specs.mmc3_watch_rise self.old a12 }
+    {
         if a12 && !self.a12_last && self.a12_low_cycles >= A12_LOW_THRESHOLD {
             self.clock_irq();
         }
         if a12 {
             self.a12_low_cycles = 0;
         }
-        self.a12_last = a12;
+    }
+
+    /// The MC-ACC: the end of a pulse, the first of eight.
+    fn watch_pulse(&mut self, a12: bool)
+        ensures sem { self.new ≡ specs.mmc3_watch_pulse self.old a12 }
+    {
+        if self.a12_last && !a12 {
+            if self.a12_low_cycles == 0 {
+                self.clock_irq();
+            }
+            self.a12_low_cycles = (self.a12_low_cycles + 1) & 0x07;
+        }
     }
 
     fn clock_irq(&mut self)
@@ -210,8 +252,8 @@ impl Mmc3 {
             self.irq_counter = self.irq_counter.wrapping_sub(1);
         }
         let fire = match self.revision {
-            Mmc3Revision::SharpB | Mmc3Revision::Mmc6 => self.irq_counter == 0,
             Mmc3Revision::Alt => self.irq_counter == 0 && (!was_zero || reloaded),
+            _ => self.irq_counter == 0,
         };
         if fire && self.irq_enabled {
             self.irq_pending = true;
@@ -338,6 +380,9 @@ impl Mmc3 {
                 0xC001 => {
                     self.irq_counter = 0;
                     self.irq_reload = true;
+                    if self.is_mcacc() {
+                        self.a12_low_cycles = 0;
+                    }
                 }
                 0xE000 => {
                     self.irq_enabled = false;
