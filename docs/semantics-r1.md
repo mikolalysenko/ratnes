@@ -242,11 +242,14 @@ that the initial divider phase may give it only two.
 
 [`R1Rates.first`, `counts` and `steady`](../crates/lift/proofs/R1Rates.antt)
 apply this to `nes_run_frame_post`. The launch picture can start at
-any of the [three NTSC dot offsets](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment)
-on scanline zero. This choice is independent of the divider phase and
+any of the first nine dots of scanline zero. The model's own launches are at 6 to 8:
+[three NTSC dot offsets](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment)
+behind the six dots of the two cycles in which the CPU comes out of reset
+(`clock::RELEASE_LEAD`). This choice is independent of the divider phase and
 of which DMA half-cycle comes first. Write `a` for that offset and `b`
 for the missing dot on the first CPU cycle, either zero or one.
-The first frame takes 27,395 cycles for `a ≤ b` and 27,394 otherwise.
+The first frame takes 27,395 cycles for `a ≤ b`, and one fewer for every three dots (or part of three)
+that `a` is past `b`: 27,393 or 27,392 at offsets 6 to 8.
 Every subsequent complete frame takes 29,780 or 29,781, including stolen cycles.
 A change to rendering can alter the odd-frame skip. A status read
 can affect NMI. Neither operation buys an additional dot.
@@ -283,7 +286,7 @@ Here `d` counts completed frames and `n` the corresponding cycles.
 `compare` separates the intervals for `d` and `d + 1` if `d + a < 82180`,
 where `a` is the offset of the longer movie. This recovers `d < 82180`
 for dot zero. `whole` and `strict` cover all offsets together using
-`7160` and `d < 82178`. So in
+`7166` and `d < 82172`. So in
 this range, fewer charged frames also implies fewer charged cycles
 among whole-frame movies. This says nothing about ties in frame count
 and gives no license to drop inputs that change within a frame.

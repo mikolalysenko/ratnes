@@ -1825,7 +1825,7 @@ class ReachTests(unittest.TestCase):
         for movie in (self.movie, self.movie + bytes(8)):
             r = self.replay(self.goals, movie)
             self.assertEqual([r[k] for k in ("frames", "last", "start", "billed", "cycles_mod64")],
-                             ["7", "6", "5", "2", "206079"])
+                             ["7", "6", "5", "2", "206077"])
         self.replay(self.goals, self.movie[:-2], "NoMatch")
         # The counter is 1 on frame six. The latch first reaches 1 on seven.
         self.replay("0000&FF=01,0001&FF=01", fail="NoMatch")

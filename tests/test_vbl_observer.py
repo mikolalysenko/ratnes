@@ -9,7 +9,10 @@ import tempfile
 import unittest
 
 
-THIRD = 86955  # CPU cycle index, alignment zero, rendering off
+THIRD = 86953  # CPU cycle index, alignment zero, rendering off
+# The dot that the PPU is on when the CPU's first cycle starts (`clock::RELEASE_LEAD`).
+# https://www.nesdev.org/wiki/PPU_power_up_state
+LEAD = 6
 # CPU index, (line, dot) at read_status, first VBL bit, second bit, suppressions
 CASES = [(THIRD - 1, (240, 339), 0, 128, 0),
          (THIRD,     (241, 1),   0,   0, 1),
@@ -40,8 +43,8 @@ class VblObserver(unittest.TestCase):
                 counted += 3
                 nop -= 2
             self.assertEqual(counted + 2 * nop + 3, cycle)
-            read = (12 * cycle + 5) // 4
-            end = (12 * cycle + 12) // 4
+            read = LEAD + (12 * cycle + 5) // 4
+            end = LEAD + (12 * cycle + 12) // 4
             self.assertEqual(divmod(read % (262 * 341), 341), pos)
             self.assertEqual((int(read > target) * 128, int(read < target) * 128),
                              (left, right))

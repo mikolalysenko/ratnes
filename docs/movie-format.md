@@ -89,7 +89,7 @@ hex-byte    = 2HEXDIG                      ; lowercase or uppercase on read; low
 | `power-on.unexpected-dmc-reload` | `0` or `1` | Whether an implicit DMC stop in the same APU cycle as a load DMA triggers an unexpected 4-cycle reload DMA (defaults to `1` = post-mid-1990 RP2A03G/H; omitted when writing the default) |
 | `power-on.palette` | `zero` or `blargg-nes` | Initial contents of PPU palette RAM (`$3F00-$3F1F`) at power-on (defaults to `zero`, all zero bytes; `blargg-nes` is the table measured on blargg's NTSC NES in `blargg_ppu_tests_2005.09.15b`; omitted when writing the default; see [nondeterminism.md](nondeterminism.md)) |
 | `power-on.get-first` | `0` or `1` | Whether the CPU's first cycle is a GET cycle (`nes::PowerOn::get_first`; defaults to `0`, a PUT cycle, when absent; omitted when writing the default; see [nondeterminism.md](nondeterminism.md)) |
-| `power-on.dot-offset` | decimal `0..255` | Whole PPU dots by which the PPU leads the CPU at power-on, on top of `power-on.alignment` (`nes::PowerOn::dot_offset`, reduced modulo 3 on NTSC and Dendy and modulo 4 on PAL; defaults to `0` when absent; omitted when writing the default) |
+| `power-on.dot-offset` | decimal `0..255` | Whole PPU dots by which the PPU leads the CPU at power-on, on top of `power-on.alignment` and of the six dots every start has (`nes::PowerOn::dot_offset`, reduced modulo 3 on NTSC and Dendy and modulo 4 on PAL; defaults to `0` when absent; omitted when writing the default) |
 
 ### Repeatable keys
 

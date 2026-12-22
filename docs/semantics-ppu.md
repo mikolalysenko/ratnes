@@ -589,7 +589,7 @@ sprite on a line) was already fixed on `main` (`3dba8949`).
   - Added `pub enum ResetWiring { FrontLoader, Ignored }` and `Ppu::reset_for(&mut self, wiring)`
     in `crates/ppu/src/lib.rt`, mirrored as `ppu_reset_for` in `crates/ppu/specs/Ppu.antt`
     (exported in `specs/Lib.antt`).
-  - `FrontLoader` calls `self.reset()` and sets `scanline = 0, dot = 0` (keeping `vblank` and
+  - `FrontLoader` calls `self.reset()` and sets `scanline = 0, dot = 6` (keeping `vblank` and
     `vblanks`). `Ignored` is a no-op.
   - Legacy `Ppu::reset` is kept unchanged because `crates/nes/src/lib.rt:299` calls it inside
     `Nes::cycle`, whose `ensures progress` clause requires `dots_to_vblank` not to increase.
