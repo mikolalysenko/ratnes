@@ -1,0 +1,477 @@
+-- Register semantics of the MMC5 (iNES mapper 5). They say what ratnes does: see `src/board/mmc5.rt` and
+-- `src/board/mmc5_ppu.rt`, which name the sources. The chip's four flags are kept behind the ExRAM:
+-- `vram[1024]` interrupt pending, `vram[1025]` sprite size (1) and last CHR set (2), `vram[1026]` rendering
+-- enabled in $2001, `vram[1027]` in the frame.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use bank_offset, read_chr, write_chr
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte, mmc5_vram_flag
+from Rattle.cart.types use board-Arrangement as Arrangement, board-mmc5-Mmc5 as Mmc5
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb,
+    not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌||◌
+from native.List use get_elem?, get_or, set
+
+-- ---- What the CPU's bus does besides `cpu_read` and `cpu_write` ----
+
+abbrev pub mmc5_cpu_read_vram : List ℕ → ℕ → List ℕ
+mmc5_cpu_read_vram vram addr =
+    cond (eqb addr 20996)
+        (mmc5_set_vram_flag vram 1024 0)
+        (cond (eqb addr 65530 || eqb addr 65531)
+            (mmc5_set_vram_flag vram 1027 0)
+            vram)
+
+abbrev pub mmc5_ppu_reg_snoop_vram : List ℕ → ℕ → ℕ → List ℕ
+mmc5_ppu_reg_snoop_vram vram addr byte =
+    cond (eqb addr 8192)
+        (mmc5_set_vram_flag vram 1025
+            (cond (not (eqb (bit_and byte 32) 0)) (bit_or (mmc5_vram_byte vram 1025) 1) 0))
+        (cond (eqb addr 8193)
+            (mmc5_set_vram_flag vram 1026 (cond (not (eqb (bit_and byte 24) 0)) 1 0))
+            vram)
+
+-- 8x8 sprites leave only the first set of CHR registers.
+abbrev pub mmc5_note_chr_set : List ℕ → (addr : ℕ) → List ℕ
+mmc5_note_chr_set vram addr =
+    let big = bit_and (mmc5_vram_byte vram 1025) 1 in
+    cond (leb 20768 addr && leb addr 20775) (mmc5_set_vram_flag vram 1025 big)
+        (cond (leb 20776 addr && leb addr 20779) (mmc5_set_vram_flag vram 1025 (big * 3)) vram)
+
+-- ---- Power-on and reset ----
+
+abbrev pub mmc5_new : Mmc5
+mmc5_new = record {
+    prg_mode = 3;
+    chr_mode = 0;
+    prg_ram_protect1 = 1;
+    prg_ram_protect2 = 2;
+    exram_mode = 3;
+    nt_map = 0;
+    fill_tile = 0;
+    fill_color = 0;
+    prg_ram_bank = 0;
+    prg_banks = [ 255, 255, 255, 255 ];
+    chr_lo = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    chr_hi_latched = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    chr_hi = 0;
+    split_mode = 0;
+    split_scroll = 0;
+    split_bank = 0;
+    irq_scanline = 0;
+    irq_enabled = false;
+    scanline_counter = 0;
+    mult_a = 255;
+    mult_b = 255;
+    last_nt_addr = 0;
+    nt_match_count = 0;
+    m2_idle = 3;
+    fetch = 0;
+    counting = false;
+    background = true;
+    shown = 0;
+    split_reached = false;
+    split_pipe = 0;
+    split_line = 0;
+    ext = 0;
+}
+
+abbrev pub mmc5_reset : Mmc5 → Mmc5
+mmc5_reset b = record b {
+    prg_mode = 3;
+    prg_ram_protect1 = 1;
+    prg_ram_protect2 = 2;
+    exram_mode = 3;
+    prg_banks = set b.prg_banks 3 255;
+    chr_hi = 0;
+    split_mode = 0;
+    split_scroll = 0;
+    irq_enabled = false;
+}
+
+abbrev pub mmc5_arrangement : Mmc5 → Arrangement
+mmc5_arrangement b =
+    cond (eqb b.nt_map 0) Arrangement.SingleLower
+        (cond (eqb b.nt_map 85) Arrangement.SingleUpper
+            (cond (eqb b.nt_map 80) Arrangement.Horizontal
+                Arrangement.Vertical))
+
+abbrev pub mmc5_irq : Mmc5 → List ℕ → Bool
+mmc5_irq b vram = b.irq_enabled && mmc5_vram_flag vram 1024
+
+-- ---- PRG banks ----
+
+abbrev pub mmc5_prg_ram_writable : Mmc5 → Bool
+mmc5_prg_ram_writable b = eqb b.prg_ram_protect1 2 && eqb b.prg_ram_protect2 1
+
+abbrev pub mmc5_prg_slot_mapping : Mmc5 → (addr : ℕ) → (Bool × ℕ)
+mmc5_prg_slot_mapping b addr =
+    let slot = (addr - 32768) / 8192 in
+    cond (eqb b.prg_mode 0)
+        (false, bit_and (get_or b.prg_banks 3 0) 124 + slot)
+        (cond (eqb b.prg_mode 1)
+            (cond (ltb slot 2)
+                (let r = get_or b.prg_banks 1 0 in
+                 (eqb (bit_and r 128) 0, bit_and r 126 + slot))
+                (let r = get_or b.prg_banks 3 0 in
+                 (false, bit_and r 126 + (slot - 2))))
+            (cond (eqb b.prg_mode 2)
+                (cond (ltb slot 2)
+                    (let r = get_or b.prg_banks 1 0 in
+                     (eqb (bit_and r 128) 0, bit_and r 126 + slot))
+                    (cond (eqb slot 2)
+                        (let r = get_or b.prg_banks 2 0 in
+                         (eqb (bit_and r 128) 0, bit_and r 127))
+                        (let r = get_or b.prg_banks 3 0 in
+                         (false, bit_and r 127))))
+                (let r = get_or b.prg_banks slot 0 in
+                 cond (ltb slot 3)
+                     (eqb (bit_and r 128) 0, bit_and r 127)
+                     (false, bit_and r 127))))
+
+-- Bit 2 of a RAM bank is the choice between two chips.
+abbrev pub mmc5_ram_answers : (len bank : ℕ) → Bool
+mmc5_ram_answers len bank =
+    cond (eqb len 0) false
+        (cond (leb len 8192 || eqb len 32768) (eqb (bit_and bank 4) 0) true)
+
+abbrev pub mmc5_ram_page : (len bank : ℕ) → ℕ
+mmc5_ram_page len bank = cond (eqb len 16384) (bit_and (bank / 4) 1) (bit_and bank 15)
+
+abbrev pub mmc5_read_ram : List ℕ → (bank addr : ℕ) → Option ℕ
+mmc5_read_ram prg_ram bank addr =
+    cond (mmc5_ram_answers (length prg_ram) bank)
+        (get_elem? prg_ram (bank_offset (length prg_ram) 8192 (mmc5_ram_page (length prg_ram) bank) addr))
+        None
+
+abbrev pub mmc5_write_ram : List ℕ → (bank addr byte : ℕ) → List ℕ
+mmc5_write_ram prg_ram bank addr byte =
+    cond (mmc5_ram_answers (length prg_ram) bank)
+        (set prg_ram (bank_offset (length prg_ram) 8192 (mmc5_ram_page (length prg_ram) bank) addr) byte)
+        prg_ram
+
+-- ---- CHR registers ----
+
+-- The ten bits that a write stores: a bank in steps of 1 KiB.
+abbrev pub mmc5_chr_value : Mmc5 → (byte : ℕ) → ℕ
+mmc5_chr_value b byte =
+    let low = bit_and byte 1 in
+    cond (eqb b.chr_mode 0) (bit_and byte 127 * 8 + 6 + low)
+        (cond (eqb b.chr_mode 1) (byte * 4 + 2 + low)
+            (cond (eqb b.chr_mode 2) (bit_and b.chr_hi 1 * 512 + byte * 2 + low)
+                (bit_and b.chr_hi 3 * 256 + byte)))
+
+abbrev pub mmc5_raw_chr : Mmc5 → (reg : ℕ) → ℕ
+mmc5_raw_chr b reg =
+    bit_and (get_or b.chr_hi_latched reg 0) 3 * 256 + get_or b.chr_lo reg 0
+
+abbrev pub mmc5_chr_bank_for : Mmc5 → Bool → (addr : ℕ) → ℕ
+mmc5_chr_bank_for b set_b addr =
+    let slot = bit_and (addr / 1024) 7 in
+    let half = bit_and slot 3 in
+    cond (eqb b.chr_mode 0)
+        (mmc5_raw_chr b (cond set_b 11 7) / 8 * 8 + slot)
+        (cond (eqb b.chr_mode 1)
+            (mmc5_raw_chr b (cond set_b 11 (cond (ltb slot 4) 3 7)) / 4 * 4 + half)
+            (cond (eqb b.chr_mode 2)
+                (mmc5_raw_chr b (cond set_b (9 + bit_and half 2) (bit_and slot 6 + 1)) / 2 * 2
+                    + bit_and slot 1)
+                (mmc5_raw_chr b (cond set_b (8 + half) slot))))
+
+-- ---- The CPU ----
+
+abbrev pub mmc5_cpu_read : Mmc5 → (prg prg_ram vram : List ℕ) → (addr : ℕ) → Option ℕ
+mmc5_cpu_read b prg prg_ram vram addr =
+    cond (leb 32768 addr)
+        (let m = mmc5_prg_slot_mapping b addr in
+         cond m.0
+             (mmc5_read_ram prg_ram m.1 addr)
+             (cond (eqb (length prg) 0)
+                 None
+                 (get_elem? prg (bank_offset (length prg) 8192 m.1 addr))))
+        (cond (leb 24576 addr)
+            (mmc5_read_ram prg_ram b.prg_ram_bank addr)
+            (cond (leb 23552 addr)
+                (cond (leb 2 b.exram_mode)
+                    (let idx = addr - 23552 in
+                     cond (ltb idx 1024 && ltb idx (length vram)) (get_elem? vram idx) None)
+                    None)
+                (cond (eqb addr 20996)
+                    (Some (bit_or (cond (mmc5_vram_flag vram 1024) 128 0) (cond (mmc5_vram_flag vram 1027) 64 0)))
+                    (cond (eqb addr 20997)
+                        (Some ((b.mult_a * b.mult_b) % 256))
+                        (cond (eqb addr 20998)
+                            (Some ((b.mult_a * b.mult_b) / 256))
+                            None)))))
+
+abbrev pub mmc5_write_status : Mmc5 → (addr byte : ℕ) → Mmc5
+mmc5_write_status b addr byte =
+    cond (eqb addr 20992) (record b { split_mode = byte })
+        (cond (eqb addr 20993) (record b { split_scroll = byte })
+            (cond (eqb addr 20994) (record b { split_bank = byte })
+                (cond (eqb addr 20995) (record b { irq_scanline = byte })
+                    (cond (eqb addr 20996) (record b { irq_enabled = not (eqb (bit_and byte 128) 0) })
+                        (cond (eqb addr 20997) (record b { mult_a = byte })
+                            (cond (eqb addr 20998) (record b { mult_b = byte })
+                                b))))))
+
+abbrev pub mmc5_write_register : Mmc5 → (addr byte : ℕ) → Mmc5
+mmc5_write_register b addr byte =
+    cond (eqb addr 20736) (record b { prg_mode = bit_and byte 3 })
+        (cond (eqb addr 20737) (record b { chr_mode = bit_and byte 3 })
+            (cond (eqb addr 20738) (record b { prg_ram_protect1 = bit_and byte 3 })
+                (cond (eqb addr 20739) (record b { prg_ram_protect2 = bit_and byte 3 })
+                    (cond (eqb addr 20740) (record b { exram_mode = bit_and byte 3 })
+                        (cond (eqb addr 20741) (record b { nt_map = byte })
+                            (cond (eqb addr 20742) (record b { fill_tile = byte })
+                                (cond (eqb addr 20743) (record b { fill_color = bit_and byte 3 })
+                                    (cond (eqb addr 20755) (record b { prg_ram_bank = bit_and byte 15 })
+                                        (cond (leb 20756 addr && leb addr 20759)
+                                            (let idx = addr - 20756 in
+                                             let val = cond (eqb idx 3) (bit_or byte 128) byte in
+                                             record b { prg_banks = set b.prg_banks idx val })
+                                            (cond (leb 20768 addr && leb addr 20779)
+                                                (let idx = addr - 20768 in
+                                                 let value = mmc5_chr_value b byte in
+                                                 record b {
+                                                     chr_lo = set b.chr_lo idx (bit_and value 255);
+                                                     chr_hi_latched = set b.chr_hi_latched idx (value / 256);
+                                                 })
+                                                (cond (eqb addr 20784) (record b { chr_hi = bit_and byte 3 })
+                                                    (mmc5_write_status b addr byte))))))))))))
+
+abbrev pub mmc5_cpu_write_board : Mmc5 → (addr byte : ℕ) → Mmc5
+mmc5_cpu_write_board b addr byte =
+    cond (leb 23552 addr) b (mmc5_write_register b addr byte)
+
+abbrev pub mmc5_cpu_write_ram : Mmc5 → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc5_cpu_write_ram b prg_ram addr byte =
+    cond (leb 32768 addr)
+        (let m = mmc5_prg_slot_mapping b addr in
+         cond (m.0 && mmc5_prg_ram_writable b) (mmc5_write_ram prg_ram m.1 addr byte) prg_ram)
+        (cond (leb 24576 addr && mmc5_prg_ram_writable b)
+            (mmc5_write_ram prg_ram b.prg_ram_bank addr byte)
+            prg_ram)
+
+abbrev pub mmc5_cpu_write_vram : Mmc5 → (vram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc5_cpu_write_vram b vram addr byte =
+    cond (leb 24576 addr) vram
+        (cond (leb 23552 addr)
+            (let idx = addr - 23552 in
+             cond (ltb idx (length vram) && ltb idx 1024)
+                 (cond (ltb b.exram_mode 2)
+                     (set vram idx (cond (mmc5_vram_flag vram 1027 && mmc5_vram_flag vram 1026) byte 0))
+                     (cond (eqb b.exram_mode 2)
+                         (set vram idx byte)
+                         vram))
+                 vram)
+            (mmc5_note_chr_set vram addr))
+
+-- ---- What a PPU read finds ----
+
+abbrev pub mmc5_starting : Mmc5 → Bool
+mmc5_starting b = eqb b.nt_match_count 3
+
+abbrev pub mmc5_frame_now : Mmc5 → List ℕ → Bool
+mmc5_frame_now b vram =
+    let in_frame = mmc5_vram_flag vram 1027 in
+    cond (mmc5_starting b) (not in_frame || ltb b.scanline_counter 239) in_frame
+
+abbrev pub mmc5_rendering : Mmc5 → List ℕ → Bool
+mmc5_rendering b vram = mmc5_vram_flag vram 1026 && mmc5_frame_now b vram
+
+abbrev pub mmc5_fetch_now : Mmc5 → ℕ
+mmc5_fetch_now b = cond (mmc5_starting b) 11 b.fetch
+
+abbrev pub mmc5_split_now : Mmc5 → List ℕ → Bool
+mmc5_split_now b vram =
+    let right = not (eqb (bit_and b.split_mode 64) 0) in
+    let inside : Bool = cond right b.split_reached (not b.split_reached) in
+    inside && not (eqb (bit_and b.split_mode 128) 0) && ltb b.exram_mode 2
+        && not (eqb (bit_and b.shown 1) 0) && mmc5_rendering b vram
+
+abbrev pub mmc5_split_address : Mmc5 → (fetch : ℕ) → ℕ
+mmc5_split_address b fetch =
+    cond (eqb (bit_and fetch 1) 0)
+        (b.split_line / 8 * 32 + bit_and (fetch / 4) 31)
+        (960 + b.split_line / 32 * 8 + bit_and (fetch / 16) 7)
+
+abbrev pub mmc5_exram_byte : Mmc5 → (vram : List ℕ) → (addr : ℕ) → (split : Bool) → ℕ
+mmc5_exram_byte b vram addr split =
+    cond (leb 2 b.exram_mode) 0
+        (cond split (mmc5_vram_byte vram (mmc5_split_address b (mmc5_fetch_now b)))
+            (mmc5_vram_byte vram (bit_and addr 1023)))
+
+abbrev pub mmc5_colour_byte : Mmc5 → (byte : ℕ) → (split : Bool) → ℕ
+mmc5_colour_byte b byte split =
+    let pair : ℕ = cond split
+        (let at = bit_and (b.split_line / 16) 1 * 4 + bit_and (mmc5_fetch_now b / 8) 1 * 2 in
+         bit_and (byte / (2 ^ at)) 3)
+        (b.ext / 64) in
+    pair * 85
+
+abbrev pub mmc5_nt_source : Mmc5 → (addr : ℕ) → ℕ
+mmc5_nt_source b addr = bit_and (b.nt_map / (2 ^ (bit_and (addr / 1024) 3 * 2))) 3
+
+abbrev pub mmc5_own_byte : Mmc5 → (vram : List ℕ) → (addr : ℕ) → (split extended : Bool) → ℕ
+mmc5_own_byte b vram addr split extended =
+    let colour = eqb (bit_and addr 960) 960 in
+    let byte = mmc5_exram_byte b vram addr split in
+    let source = mmc5_nt_source b addr in
+    cond (colour && (split || extended)) (mmc5_colour_byte b byte split)
+        (cond (split || eqb source 2) byte
+            (cond (eqb source 3) (cond colour (b.fill_color * 85) b.fill_tile) 0))
+
+abbrev pub mmc5_table_byte : List ℕ → (at : ℕ) → ℕ
+mmc5_table_byte ciram at = get_or ciram at 0
+
+abbrev pub mmc5_ppu_read_nt : Mmc5 → (addr : ℕ) → (ciram vram : List ℕ) → ℕ
+mmc5_ppu_read_nt b addr ciram vram =
+    let inner = bit_and addr 1023 in
+    let source = mmc5_nt_source b addr in
+    let split = mmc5_split_now b vram in
+    let extended = eqb b.exram_mode 1 && mmc5_rendering b vram in
+    cond (leb 12288 addr) (bit_and addr 255)
+        (cond (ltb source 2 && not split && not (extended && eqb (bit_and (mmc5_fetch_now b) 3) 3))
+            (mmc5_table_byte ciram (source * 1024 + inner))
+            (mmc5_own_byte b vram addr split extended))
+
+abbrev pub mmc5_ppu_write_nt_ciram : Mmc5 → (addr byte : ℕ) → (ciram : List ℕ) → List ℕ
+mmc5_ppu_write_nt_ciram b addr byte ciram =
+    cond (ltb addr 12288 && ltb (mmc5_nt_source b addr) 2)
+        (set ciram (mmc5_nt_source b addr * 1024 + bit_and addr 1023) byte)
+        ciram
+
+abbrev pub mmc5_ppu_write_nt_vram : Mmc5 → (addr byte : ℕ) → (vram : List ℕ) → List ℕ
+mmc5_ppu_write_nt_vram b addr byte vram =
+    cond (ltb addr 12288 && eqb (mmc5_nt_source b addr) 2 && ltb b.exram_mode 2)
+        (mmc5_set_vram_flag vram (bit_and addr 1023) byte)
+        vram
+
+abbrev pub mmc5_second_set : Mmc5 → (vram : List ℕ) → (tiles : Bool) → Bool
+mmc5_second_set b vram tiles =
+    let big = mmc5_vram_byte vram 1025 in
+    cond (mmc5_rendering b vram)
+        (tiles && not (eqb (bit_and big 1) 0))
+        (not (eqb (bit_and big 2) 0))
+
+abbrev pub mmc5_chr_bank : Mmc5 → (vram : List ℕ) → (addr : ℕ) → ℕ
+mmc5_chr_bank b vram addr =
+    let page = bit_and (addr / 1024) 3 in
+    let rendering = mmc5_rendering b vram in
+    let tiles = rendering && not (eqb (bit_and b.shown 4) 0) in
+    cond (rendering && not (eqb (bit_and b.split_pipe 2) 0))
+        (b.split_bank * 4 + page)
+        (cond (tiles && eqb b.exram_mode 1)
+            ((b.chr_hi * 64 + bit_and b.ext 63) * 4 + page)
+            (mmc5_chr_bank_for b (mmc5_second_set b vram tiles) addr))
+
+abbrev pub mmc5_ppu_read_chr : Mmc5 → (chr chr_ram vram : List ℕ) → (addr : ℕ) → ℕ
+mmc5_ppu_read_chr b chr chr_ram vram addr =
+    read_chr chr chr_ram 1024 (mmc5_chr_bank b vram addr) addr
+
+abbrev pub mmc5_ppu_write_chr : Mmc5 → (chr chr_ram vram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc5_ppu_write_chr b chr chr_ram vram addr byte =
+    write_chr chr chr_ram 1024 (mmc5_chr_bank b vram addr) addr byte
+
+-- ---- One CPU cycle ----
+
+abbrev pub mmc5_idle : Mmc5 → ℕ
+mmc5_idle b = cond (ltb b.m2_idle 3) (b.m2_idle + 1) b.m2_idle
+
+-- The flags once the third cycle without a PPU read has ended the frame.
+abbrev pub mmc5_leave_frame : Mmc5 → List ℕ → List ℕ
+mmc5_leave_frame b vram = cond (leb 3 (mmc5_idle b)) (mmc5_set_vram_flag vram 1027 0) vram
+
+abbrev pub mmc5_cpu_clock_vram : Mmc5 → List ℕ → List ℕ
+mmc5_cpu_clock_vram b vram =
+    let left = mmc5_leave_frame b vram in
+    cond (not (mmc5_vram_flag left 1027) && mmc5_starting b) (mmc5_set_vram_flag left 1024 0) left
+
+abbrev pub mmc5_cpu_clock_board : Mmc5 → List ℕ → Mmc5
+mmc5_cpu_clock_board b vram =
+    let idle = mmc5_idle b in
+    let left = mmc5_leave_frame b vram in
+    let in_frame = mmc5_vram_flag left 1027 in
+    let b1 : Mmc5 = record b {
+        m2_idle = idle;
+        last_nt_addr = cond (leb 3 idle) 0 b.last_nt_addr;
+        scanline_counter = cond in_frame b.scanline_counter 0;
+    } in
+    cond (in_frame && mmc5_vram_flag left 1026) b1
+        (record b1 { shown = 0; split_pipe = 0; split_line = b.split_scroll })
+
+-- ---- One PPU read ----
+
+abbrev pub mmc5_start_line : Mmc5 → List ℕ → Mmc5
+mmc5_start_line b vram = record b {
+    fetch = 11;
+    counting = true;
+    scanline_counter = cond (mmc5_vram_flag vram 1027) ((b.scanline_counter + 1) % 256) 0;
+}
+
+abbrev pub mmc5_start_line_vram : Mmc5 → List ℕ → List ℕ
+mmc5_start_line_vram b vram =
+    cond (mmc5_vram_flag vram 1027)
+        (let line = (b.scanline_counter + 1) % 256 in
+         let matched : List ℕ = cond (eqb line b.irq_scanline) (mmc5_set_vram_flag vram 1024 1) vram in
+         cond (leb 240 line) (mmc5_set_vram_flag matched 1027 0) matched)
+        (mmc5_set_vram_flag (mmc5_set_vram_flag vram 1024 0) 1027 1)
+
+abbrev pub mmc5_end_line : Mmc5 → (rendering : Bool) → Mmc5
+mmc5_end_line b rendering = record b {
+    fetch = 0;
+    background = true;
+    split_reached = false;
+    split_line = cond rendering (cond (eqb b.split_line 239) 0 ((b.split_line + 1) % 256)) b.split_line;
+}
+
+abbrev pub mmc5_count_read : Mmc5 → (rendering : Bool) → Mmc5
+mmc5_count_read b rendering =
+    let b1 : Mmc5 = record b {
+        fetch = (b.fetch + 1) % 256;
+        counting = cond (eqb b.fetch 9) false b.counting;
+    } in
+    cond (eqb (bit_and b.fetch 167) 167) (mmc5_end_line b1 rendering)
+        (cond (eqb (bit_and b.fetch 151) 135) (record b1 { background = false }) b1)
+
+abbrev pub mmc5_end_read : Mmc5 → (rendering split : Bool) → Mmc5
+mmc5_end_read b rendering split =
+    let b1 : Mmc5 = record b {
+        shown = cond rendering (bit_and b.shown 3 * 2 + cond b.background 1 0) 0;
+        split_pipe = cond rendering (bit_and b.split_pipe 1 * 2 + cond split 1 0) 0;
+        split_reached = cond (eqb (b.fetch / 4) (bit_and b.split_mode 31)) true b.split_reached;
+    } in
+    cond b.counting (mmc5_count_read b1 rendering) b1
+
+abbrev pub mmc5_match_read : Mmc5 → (addr : ℕ) → Mmc5
+mmc5_match_read b addr =
+    cond (ltb addr 8192 || leb 12288 addr) (record b { nt_match_count = 0; last_nt_addr = 0 })
+        (cond (eqb b.nt_match_count 0 || not (eqb addr b.last_nt_addr))
+            (record b { nt_match_count = 1; last_nt_addr = addr })
+            (cond (ltb b.nt_match_count 3) (record b { nt_match_count = b.nt_match_count + 1 }) b))
+
+-- The ExRAM byte that goes with a nametable byte is kept for the tile's other reads.
+abbrev pub mmc5_keep_ext : Mmc5 → (addr : ℕ) → List ℕ → Mmc5
+mmc5_keep_ext b addr vram = record b {
+    m2_idle = 0;
+    ext = cond (eqb (bit_and (mmc5_fetch_now b) 3) 2 && leb 8192 addr)
+        (mmc5_exram_byte b vram addr (mmc5_split_now b vram)) b.ext;
+}
+
+abbrev pub mmc5_started_vram : Mmc5 → List ℕ → List ℕ
+mmc5_started_vram b vram = cond (mmc5_starting b) (mmc5_start_line_vram b vram) vram
+
+abbrev pub mmc5_ppu_read_step_board : Mmc5 → ℕ → List ℕ → Mmc5
+mmc5_ppu_read_step_board b addr vram =
+    let b1 = mmc5_keep_ext b addr vram in
+    let b2 : Mmc5 = cond (mmc5_starting b) (mmc5_start_line b1 vram) b1 in
+    let b3 : Mmc5 = cond (mmc5_vram_flag (mmc5_started_vram b vram) 1027)
+        (mmc5_end_read b2 (mmc5_rendering b vram) (mmc5_split_now b vram)) b2 in
+    mmc5_match_read b3 addr
+
+abbrev pub mmc5_ppu_read_step_vram : Mmc5 → ℕ → List ℕ → List ℕ
+mmc5_ppu_read_step_vram b addr vram =
+    let started = mmc5_started_vram b vram in
+    cond (not (mmc5_vram_flag started 1027) && mmc5_starting (mmc5_ppu_read_step_board b addr vram))
+        (mmc5_set_vram_flag started 1024 0) started

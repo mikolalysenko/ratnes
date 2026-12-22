@@ -646,7 +646,8 @@ scanline is detected", which is "the attribute table byte read, which is at PPU 
 then "if the 'in-frame' flag (register `$5204`) was clear, it becomes set". Mesen 2 sets a
 `_needInFrame` there and sets the flag only at the next nametable fetch (dot 9), so a read between
 dot 4 and dot 9 sees it clear. **NESdev supports ratnes**, by a few dots: the result turns on the
-CPU/PPU phase. No test ROM in the library pins the dot.
+CPU/PPU phase. No test ROM in the library pins the dot. A [traced die](https://github.com/benboldtumd/mmc5-decap)
+shows the flag set by the read at dot 4 as well.
 
 **M2. The MMC5 scanline IRQ, one instruction apart.** *Castlevania III* (USA, boot, frame 13):
 Mesen takes the scanline IRQ for line 8 after a 4-cycle load whose opcode fetch begins at dot 337
@@ -659,7 +660,8 @@ not give to the dot. *Castlevania III* (World, Konami Collector's Series) shows 
 parts at frame 13 on the IRQ, taken one instruction later in ratnes after the same 4-cycle
 load at dot 337 of line 7. **Unresolved.**
 
-**M3. MMC5 PRG-RAM banks 4–7 with 8 KiB of RAM.** *SimCity* (prototype, boot, frame 5) has an
+**M3. MMC5 PRG-RAM banks 4–7 with 8 KiB of RAM.** *Fixed since: ratnes has the page's chip selects, and 64 KiB for an
+iNES 1.0 header.* *SimCity* (prototype, boot, frame 5) has an
 iNES 1.0 header with byte 8 = 0. The game selects RAM bank 4 at `$6000` (`$5113`), fills it, then
 reads through `$8000` with RAM bank 0 selected (`$5114`): ratnes returns the byte it wrote
 (`$90`), Mesen `$00`. ratnes takes 8 KiB of PRG RAM from the header and reduces the bank number
