@@ -1910,7 +1910,9 @@ latch_kind mapper nes2 submapper =
     (cond (eqb mapper 240) (Some LatchKind.M240)
     (cond (eqb mapper 241) (Some LatchKind.M241)
     (cond (eqb mapper 185) (Some (latch_kind_185 nes2 submapper))
-        None)))))))))))))))))))))))))
+    (cond (eqb mapper 77) (Some LatchKind.M77)
+    (cond (eqb mapper 96) (Some LatchKind.M96)
+        None)))))))))))))))))))))))))))
 
 -- Which CPU writes reach the latch.
 abbrev pub latch_selected : LatchKind → (addr : ℕ) → Bool
@@ -1963,6 +1965,8 @@ latch_conflict kind byte rom_byte =
         | LatchKind.M185Is1 ↦ bit_and byte rom_byte
         | LatchKind.M185Is2 ↦ bit_and byte rom_byte
         | LatchKind.M185Is3 ↦ bit_and byte rom_byte
+        | LatchKind.M77 ↦ bit_and byte rom_byte
+        | LatchKind.M96 ↦ bit_and byte rom_byte
         | LatchKind.M144 ↦ bit_and rom_byte (bit_or byte 1)
         | _ ↦ byte
     ]
@@ -1976,6 +1980,8 @@ latch_prg_32k b =
     elim b.kind [
         LatchKind.M38 ↦ bit_and b.reg 3
         | LatchKind.M144 ↦ bit_and b.reg 3
+        | LatchKind.M96 ↦ bit_and b.reg 3
+        | LatchKind.M77 ↦ bit_and b.reg 15
         | LatchKind.M79 ↦ bit_and (b.reg / 8) 1
         | LatchKind.M148 ↦ bit_and (b.reg / 8) 1
         | LatchKind.M86 ↦ bit_and (b.reg / 16) 3
@@ -2043,6 +2049,26 @@ latch_chr_bank b =
 abbrev pub latch_chr_184 : Latch → (addr : ℕ) → ℕ
 latch_chr_184 b addr =
     cond (ltb addr 4096) (bit_and b.reg 7) (bit_or (bit_and (b.reg / 16) 3) 4)
+
+-- Mapper 96: the last 4 KiB of the outer 16 KiB, or the one that the PPU's address chose.
+abbrev pub latch_chr_96 : Latch → (addr : ℕ) → ℕ
+latch_chr_96 b addr =
+    cond (ltb addr 4096)
+        (bit_or (bit_and b.reg 4) (bit_and b.aux 3))
+        (bit_or (bit_and b.reg 4) 3)
+
+-- Mapper 96 latches PPU A9 and A8 as the bus turns to $2000-$2FFF.
+abbrev pub latch_ppu_addr : Latch → (addr : ℕ) → Latch
+latch_ppu_addr b addr =
+    elim b.kind [
+        LatchKind.M96 ↦
+            cond (not (eqb (bit_and addr 12288) 8192))
+                (record b { aux = bit_and b.aux 3 })
+                (cond (eqb (bit_and b.aux 4) 0)
+                    (record b { aux = bit_or 4 (bit_and ((addr / 256) % 256) 3) })
+                    b)
+        | _ ↦ b
+    ]
 
 -- Mapper 93 bit 0 clear: CHR RAM is off, reads are open bus, writes are lost. Mapper 185:
 -- CHR ROM is off unless the latch holds the right value, or, where that is unknown, while it
@@ -2136,6 +2162,10 @@ latch_ppu_read_chr b chr chr_ram addr =
         (latch_open_chr b (bit_and addr 255))
         (elim b.kind [
             LatchKind.M184 ↦ read_chr chr chr_ram 4096 (latch_chr_184 b addr) addr
+            | LatchKind.M96 ↦ read_chr chr chr_ram 4096 (latch_chr_96 b addr) addr
+            | LatchKind.M77 ↦ cond (ltb addr 2048)
+                (read_chr chr chr_ram 2048 (b.reg / 16) addr)
+                (read_chr [] chr_ram 8192 0 addr)
             | _ ↦ read_chr chr chr_ram 8192 (latch_chr_bank b) addr
         ])
 
@@ -2145,6 +2175,8 @@ latch_ppu_write_chr b chr chr_ram addr byte =
         chr_ram
         (elim b.kind [
             LatchKind.M184 ↦ write_chr chr chr_ram 4096 (latch_chr_184 b addr) addr byte
+            | LatchKind.M96 ↦ write_chr chr chr_ram 4096 (latch_chr_96 b addr) addr byte
+            | LatchKind.M77 ↦ cond (leb 2048 addr) (write_chr [] chr_ram 8192 0 addr byte) chr_ram
             | _ ↦ write_chr chr chr_ram 8192 (latch_chr_bank b) addr byte
         ])
 
@@ -3079,6 +3111,16 @@ paged_count_rambo b =
         irq_ctl = bit_or (bit_and b.irq_ctl 3) (cond expired 8 0);
     }
 
+-- What reaches the counter in one CPU cycle: the prescaler's turn, or a filtered rise.
+abbrev pub paged_tick_rambo : Paged → Bool → Paged
+paged_tick_rambo b rise =
+    let wait = paged_reg b 11 in
+    cond (not (eqb (bit_and b.irq_ctl 1) 0))
+        (cond (leb wait 1)
+            (paged_count_rambo (paged_set b 11 4))
+            (paged_set b 11 (wait - 1)))
+        (cond rise (paged_count_rambo b) b)
+
 -- The fall of M2: the line follows an expiry of the fall before, then the prescaler or
 -- the filtered PPU A12 clocks the counter, then the filter counts.
 abbrev pub paged_clock_rambo : Paged → Paged
@@ -3089,13 +3131,7 @@ paged_clock_rambo b =
         irq_ctl = bit_and b.irq_ctl 7;
     } in
     let filter = paged_reg b 10 in
-    let wait = paged_reg b 11 in
-    let counted : Paged = cond (not (eqb (bit_and ready.irq_ctl 1) 0))
-        (cond (leb wait 1)
-            (paged_count_rambo (paged_set ready 11 4))
-            (paged_set ready 11 (wait - 1)))
-        (cond (b.a12_last && eqb filter 16) (paged_count_rambo ready) ready) in
-    paged_set counted 10 (cond b.a12_last 0 (cond (ltb filter 16) (filter + 1) filter))
+    paged_set (paged_tick_rambo ready (b.a12_last && eqb filter 16)) 10 (cond b.a12_last 0 (cond (ltb filter 16) (filter + 1) filter))
 
 abbrev pub paged_cpu_clock : Paged → Paged
 paged_cpu_clock b =
