@@ -86,8 +86,8 @@ SUPPORTED_MAPPERS = frozenset({
     102, 284, 495, 560,
     # A microcontroller (crates/cart/src/board/pic.rt).
     355,
-    # Copiers' RAM cartridges (crates/cart/src/board/ramcart.rt).
-    6, 8, 17, 561, 562,
+    # Copiers' RAM cartridges, and the multicart COOLGIRL (crates/cart/src/board/ramcart.rt).
+    6, 8, 17, 342, 561, 562,
     # The Famicom Disk System (crates/cart/src/board/fds.rt).
     20,
     # Experimental: known only from another emulator's source (crates/cart/src/board/exp.rt).

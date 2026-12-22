@@ -43,7 +43,8 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `counted` with `counted_write`, `autochr` with `autochr_write` and `microwire`,
   `mmc1multi` with `mmc1multi_write`,
   `lone` with `lone_write`, `multichip` with `multichip_write`, `mmc3vram` with `mmc3vram_555`,
-`mmc3chip` with `mmc3chip_flash` and `mmc3chip_latch`, `vrc5`, `tilebank`, `pic`, `ramcart`,
+`mmc3chip` with `mmc3chip_flash` and `mmc3chip_latch`, `vrc5`, `tilebank`, `pic`, `ramcart` with `copier`, `copier_write`,
+  `coolgirl`, `coolgirl_line`, `coolgirl_clock`, `coolgirl_write` and `coolgirl_high`,
   `fds` with `fds_drive` and `fds_sound`,
   `exp` with `exp_latch`, `exp_latch_write`, `exp_mmc3`, `exp_mmc3_write`, `exp_regs`, `exp_mmc1`, `exp_vrc`, `exp_lone` and `exp_host` with `guise`;
   see [docs/boards.md](boards.md)); the last twenty-six are specified in `specs/Ntbank.antt`, `specs/Fcg.antt`, `specs/Serial.antt`,
@@ -51,7 +52,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `specs/Mmc3port.antt`, `specs/Mmc3clone.antt`, `specs/Jy.antt`,
   `specs/Vrcclone.antt`, `specs/Mmc3ext.antt`,
   `specs/Counted.antt`, `specs/Autochr.antt` (with `specs/Microwire.antt`), `specs/Mmc1multi.antt`,
-  `specs/Lone.antt`, `specs/Multichip.antt`, `specs/Mmc3vram.antt`, `specs/Mmc3chip.antt`, `specs/Vrc5.antt`, `specs/Tilebank.antt`, `specs/Pic.antt`, `specs/Ramcart.antt`, `specs/Fds.antt`
+  `specs/Lone.antt`, `specs/Multichip.antt`, `specs/Mmc3vram.antt`, `specs/Mmc3chip.antt`, `specs/Vrc5.antt`, `specs/Tilebank.antt`, `specs/Pic.antt`, `specs/Ramcart.antt` (with `specs/Copier.antt` and `specs/Coolgirl.antt`), `specs/Fds.antt`
   (with `specs/FdsSound.antt`) and `specs/Exp.antt` (with `specs/ExpLatch.antt`, `specs/ExpMmc3.antt`, `specs/ExpRegs.antt`, `specs/ExpMmc1.antt`, `specs/ExpVrc.antt`, `specs/ExpLone.antt`, `specs/ExpHost.antt`, `specs/Guise.antt` and `specs/ExpOneBus.antt`)
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
