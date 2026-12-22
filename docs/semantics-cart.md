@@ -14,7 +14,9 @@ were needed.
 | File | Contents | NESdev sources |
 |---|---|---|
 | `crates/cart/specs/Addressing.antt` | `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index` | Mirroring, CPU memory map, PPU memory map |
-| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), MMC5 (5, without expansion audio or vertical split), AxROM (7), MMC2/MMC4 (9, 10), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), Action 53 (28), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69, without 5B sound), Camerica (71), Irem 74HC161/32 (78), TxSROM (118), UNROM 180 (180), the single-latch boards, and the register-file boards | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
+| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), MMC5 (5, without vertical split), AxROM (7), MMC2/MMC4 (9, 10), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), Action 53 (28), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69), Camerica (71), Irem 74HC161/32 (78), TxSROM (118), UNROM 180 (180), the single-latch boards, and the register-file boards | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
+| `crates/cart/specs/Sound.antt` | What the Namco 163, VRC6, Sunsoft 5B and MMC5 put out, and the clocks and registers of the last three | Namco 163 audio, VRC6 audio, Sunsoft 5B audio, MMC5 audio |
+| `crates/cart/specs/Opll.antt` | An operator of the YM2413, and the VRC7's sound | VRC7 audio, [measurements of a YM2413](https://github.com/andete/ym2413) |
 | `crates/cart/specs/Ines.antt` | `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines_header`, `parse_nes2_header`, `parse_rom`, `declared_sizes` | iNES, NES 2.0 |
 | `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_ppu_read_state`, `cart_cpu_read`, `cart_cpu_read_ack`, `cart_cpu_read_board`, `cart_cpu_read_vram`, `cart_ppu_reg_snoop_vram`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
 | `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` and `crates/cart/specs/Facts.antt` | NROM, Mirroring, iNES, NES 2.0 |
@@ -32,7 +34,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 - `crates/cart/src/board/*.rt`: all 47 board modules (`event`, `nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
   `mmc5`, `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`,
   `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`, `latch`, `paged` with
-  `paged_write`, `paged_low`, `paged_rambo` and `paged_irq`, `ntbank` with `ntbank_write`, `ntbank_n163` and `ntbank_flash`,
+  `paged_write`, `paged_low`, `paged_rambo` and `paged_irq`, `ntbank` with `ntbank_write`, `ntbank_n163`, `ntbank_vrc6` and `ntbank_flash`,
   `fcg` with `fcg_serial`, `mmc3x` with `mmc3x_write`, `multi` with `multi_write`,
   `disk` with `disk_write`, `menu` with `menu_write`, `outer` with `outer_write`, `mmc3multi` with `mmc3multi_write`,
   `mmc3port` with `mmc3port_write`, `mmc3clone` with `mmc3clone_write`, `jy` with `jy_units`, `vrcclone` with
