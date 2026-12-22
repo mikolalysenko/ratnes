@@ -1616,6 +1616,8 @@ class SegmentTests(unittest.TestCase):
             bad.sides[0].cells.clear()
             check(bad, diagnostic="fact without an owner")
             check(good, opts=(*GapTests.args, "--segment", "suffix", "--remaining", "3"), status=1)
+            check(good, opts=(*CheckpointTests.args, "--via-delay", "2"),
+                  diagnostic="--joint needs a raw v3 certificate, or --via with --segment")
 
     def test_two_handoffs(self):
         first = self.piece(1, 3, exit_price=2)

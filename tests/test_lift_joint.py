@@ -736,7 +736,8 @@ class FileTests(JointCase):
                      "--book and --joint exclude each other")
 
     def test_only_beside_a_raw_v3_certificate(self):
-        self.rejects(self.run_it(args=("--blocks", "cert")), "--joint needs a raw v3 certificate")
+        self.rejects(self.run_it(args=("--blocks", "cert")),
+                     "--joint needs a raw v3 certificate, or --via with --segment")
 
     def test_truncated(self):
         end = 0
