@@ -85,8 +85,11 @@ class Vrc24Tests(unittest.TestCase):
             # VRC2 has no IRQ and no PRG swap ($9002 ignored).
             "w 9001 02", "r 8100", "r C100",
             "w F000 0F", "w F002 0F", "w F001 06", "clk 5", "irq",
-            # Microwire 1-bit latch at $6000-$6FFF; $7000-$7FFF is open bus.
-            "r 6000", "w 6000 01", "r 6FFF", "w 6123 FE", "r 6000", "r 7000",
+            # Board 351618 has the pin that would read an EEPROM at ground, so the latch behind
+            # $6000-$6FFF shows 0, with open bus on the other seven lines: the high byte of the
+            # address, which an instruction fetches last. $7000-$7FFF is open bus.
+            # https://www.nesdev.org/wiki/VRC2_and_VRC4
+            "r 6000", "w 6000 01", "r 6000", "r 6FFF", "w 6123 FE", "r 6000", "r 6FFF", "r 7000",
         ])
         self.assertEqual(out, [
             "A6", "A7",
@@ -98,8 +101,19 @@ class Vrc24Tests(unittest.TestCase):
             "33", "44",
             "A3", "A6",
             "0",
-            "00", "01", "00", "--",
+            "60", "60", "6E", "60", "6E", "--",
         ])
+
+    def test_vrc2_microwire_latch_by_board(self):
+        """Contra (Japan) and Ganbare Goemon 2 read back what they wrote: "both LDA $6100 and LDA $6000
+        will return $60|latch". On 351948, which is mapper 25, the chip doesn't answer at $6000.
+        https://www.nesdev.org/wiki/VRC2_and_VRC4"""
+        prg = _make_vrc24_prg(8)
+        cmds = ["r 6000", "w 6000 01", "r 6000", "r 6100", "r 6FFF", "w 6123 FE", "r 6000", "r 6FFF", "r 7000"]
+        for mapper, want in ((23, ["60", "61", "61", "6F", "60", "6E", "--"]), (25, ["--"] * 7)):
+            with self.subTest(mapper=mapper):
+                img = nes2(prg, chr_data=bytes(8192), mapper=mapper, submapper=3)
+                self.assertEqual(self.check_cmds(img, cmds), want)
 
     def test_vrc4_prg_swap_wram_mirroring_and_9bit_chr(self):
         # Mapper 23 submapper 1 = VRC4f (A0=A0, A1=A1).
