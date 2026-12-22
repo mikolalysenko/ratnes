@@ -196,7 +196,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `39`: boards of one game or one multicart — kind tag (`u8`, `lone_kind_tag`), `regs` (`[u8; 16]`), `a12` (`bool`)
    - `40`: boards with several chips in one — kind tag (`u8`, `multichip_kind_tag`), `regs` (`[u8; 8]`), then an MMC1 as in tag `1`, an MMC3 as in tag `4` and a VRC as in tag `12`
    - `41`: an MMC3 with more memory for the PPU — kind tag (`u8`, `mmc3vram_kind_tag`), `regs` (`[u8; 8]`), then an MMC3 as in tag `4`
-   - `42`: an MMC3 with a flash chip or an ADPCM queue — kind tag (`u8`, `mmc3chip_kind_tag`), `regs` (`[u8; 8]`), `timer` (`u32`), `count` (`u16`), then an MMC3 as in tag `4`
+   - `42`: an MMC3 with a flash chip, an ADPCM queue or a write latch — kind tag (`u8`, `mmc3chip_kind_tag`), `regs` (`[u8; 8]`), `timer` (`u32`), `count` (`u16`), then an MMC3 as in tag `4`
    - `43`: Konami's Q-Ta adapter — `regs` (`[u8; 16]`), `irq_count` (`u16`), `irq_on` (`bool`), `irq_pending` (`bool`), `phase` (`u8`), `last` (`u16`), `bank` (`u8`)
    - `44`: Boards that choose tiles by the PPU's reads — `kind` (`u8`: 0 mapper 284, 1 mapper 495, 2 mapper 560, 3 its submapper 1), `regs` (`[u8; 16]`), `low_fd` (`bool`), `high_fd` (`bool`), `latch` (`u8`), `bus` (`u8`), `last` (`u16`), `irq_count` (`u16`), `irq_on` (`bool`), `irq_pending` (`bool`), then `fill` (`u16`) and `left` (`u16`) of each of the two queues
    - `45`: PIC16C54 of mapper 355 — file registers 0 to 15 (`[u8; 16]`) and 16 to 31 (`[u8; 16]`), `w` (`u8`), `pc` (`u16`), `newer` (`u16`), `older` (`u16`), `tris_a` (`u8`), `tris_b` (`u8`), `bus` (`u16`), `seen` (`u16`), `phase` (`u8`), `idle` (`bool`). Its program is part of the ROM image and isn't saved

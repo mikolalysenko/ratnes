@@ -19,7 +19,7 @@ were needed.
 | `crates/cart/specs/Sound.antt` | What the Namco 163, VRC6, Sunsoft 5B and MMC5 put out, and the clocks and registers of the last three | Namco 163 audio, VRC6 audio, Sunsoft 5B audio, MMC5 audio |
 | `crates/cart/specs/Opll.antt` | An operator of the YM2413, and the VRC7's sound | VRC7 audio, [measurements of a YM2413](https://github.com/andete/ym2413) |
 | `crates/cart/specs/Ines.antt` | `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines_header`, `parse_nes2_header`, `parse_rom`, `declared_sizes` | iNES, NES 2.0 |
-| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_ppu_read_state`, `cart_cpu_read`, `cart_cpu_read_ack`, `cart_cpu_read_board`, `cart_cpu_read_vram`, `cart_ppu_reg_snoop_vram`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
+| `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_ppu_read_state`, `cart_cpu_read`, `cart_cpu_read_ack`, `cart_cpu_read_board`, `cart_cpu_read_vram`, `cart_snoop_vram`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
 | `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` and `crates/cart/specs/Facts.antt` | NROM, Mirroring, iNES, NES 2.0 |
 | `crates/cart/specs/Facts.antt` | Exported proofs of `Cart::new` and iNES/NES 2.0 header size theorems (importable by other crates as `Rattle.cart.specs.Facts`) | NROM, iNES, NES 2.0 |
 | `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions (including `Facts`) | — |
@@ -43,7 +43,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `counted` with `counted_write`, `autochr` with `autochr_write` and `microwire`,
   `mmc1multi` with `mmc1multi_write`,
   `lone` with `lone_write`, `multichip` with `multichip_write`, `mmc3vram` with `mmc3vram_555`,
-`mmc3chip` with `mmc3chip_flash`, `vrc5`, `tilebank`, `pic`, `ramcart`,
+`mmc3chip` with `mmc3chip_flash` and `mmc3chip_latch`, `vrc5`, `tilebank`, `pic`, `ramcart`,
   `fds` with `fds_drive` and `fds_sound`,
   `exp` with `exp_latch`, `exp_latch_write`, `exp_mmc3`, `exp_mmc3_write`, `exp_regs`, `exp_mmc1`, `exp_vrc`, `exp_lone` and `exp_host` with `guise`;
   see [docs/boards.md](boards.md)); the last twenty-six are specified in `specs/Ntbank.antt`, `specs/Fcg.antt`, `specs/Serial.antt`,
@@ -57,7 +57,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `build_paged`, `build_ntbank`, `build_fcg`, `build_mmc3x`, `build_multi`,
   `build_disk`, `build_menu`, `build_outer`, `build_mmc3multi`, `build_mmc3port`, `build_mmc3clone`, `build_jy`, `build_vrcclone`, `build_mmc3ext`, `build_counted`, `build_autochr`, `build_mmc1multi`, `build_lone`, `build_multichip`, `build_mmc3vram`, `build_mmc3chip`, `build_vrc5`, `build_tilebank`, `build_pic`, `build_ramcart`, `build_exp`, `least_prg_ram`, `sat_add_usize`, `initial_prg_ram_len`, `initial_chr_ram_len`, `initial_vram_len`,
-  `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, fit_chip, cpu_read, cpu_read_ack, ppu_reg_snoop,
+  `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, fit_chip, cpu_read, cpu_read_ack, snoop,
   cpu_write, plain_read, ppu_read, ppu_write, ppu_addr, cpu_clock, irq, arrangement}`
 - `crates/cart/src/state.rt`: canonical savestate codec for all 49 board variants (tags 0..=48)
 
