@@ -1109,7 +1109,7 @@ is one bank, as a rule of RAM. H and V are horizontal and vertical mirroring, lo
 - `tests/test_board_exp.py` has a chain of ten writes for each. Up to 592, and for 599 and 603, FCEUmm's libretro core ran these
   chains, and 648 images of random writes besides, without a difference in a bank. The rows of 466 and of those from 606 up come
   from a second reading of the source. The core ran 180 images of random writes for the latter, without a difference in a bank; it
-  refuses the test's images of 466, which has only the reading.
+  crashes on 466, which has only the reading.
 
 ### An MMC3 with a register beside it (`exp_mmc3.rt`)
 
@@ -1265,6 +1265,44 @@ the register beside it, or on 483 and 613 the number of resets; `A` and `D` are 
   core, that reading and `ratnes` showed the same banks in 360 images of random writes, but for 621's half-done loads, and in 16 of
   483 and 613 that ran again after each of eight resets, once the chips' registers were written.
 
+### A VRC4 or VRC2 with something beside it (`exp_vrc.rt`)
+
+`P` is the 8 KiB page that the chip has on its lines for slot `s` of `$8000-$FFFF`, with `$FE` and `$FF` for the two fixed ones, and `C`
+its 1 KiB page for slot `k` of the pattern tables. `R` is the register beside it, and `P[m; o]`, `C[m; o]`, `32K` and `16K` are as for
+the MMC3s. *Lines* are the CPU's for the chip's A0 and A1; where there are two, either will do.
+
+| Mapper | Name | Chip | Lines | Register | PRG | CHR |
+|---|---|---|---|---|---|---|
+| 559 | Subor Sango II | VRC4 | A10, A11 | See below | `P & $1F`; `$C000`: `R & $1F` | `C` |
+| 563 | J-2020 | VRC2 | A0, A1 | `D` at `$F018` | `P[$1F; R << 4]` | `C[$FF; R << 7]` |
+| 563, any other submapper | | VRC2 | A0, A1 | The same | `P[$0F; R << 4]`, `R & 2`: `$1F` | `C[$7F; R << 7]`, `R & 2`: `$FF` |
+| 565 | J-33-C | VRC2 | A3, A2 | None | `P & $1F` | `C`, of nine lines |
+| 570 | 9052 | VRC4 | A0, A1 | `A` at `$5000-$5FFF` | `P[$0F; R << 4]` | `R & 3`: `$200 \| (R & 2) << 7 \| C & $FF`; else `C` |
+| 571 | JC-011 | VRC4 | A2, A3; `R & $10`: A3, A2 | `A` at `$6000-$7FFF` until bit 0 is set | `R & $20`: `P[$0F; R << 1]`, `R & $10`: `$1F`; else `R & 6`: `32K(R >> 1)`; else `16K(R)` | `C[$7F; R << 4]`, `R & $10`: `$FF` |
+| 571, submapper 1 | | VRC4 | The same | The same | The same, but 32 KiB only with both bits of `R & 6` | The same |
+| 571, submapper 2 | | VRC4 | The same | `A` at `$7000-$7FFF` | The same, but always 32 KiB | The same |
+| 617 | AD-301 | VRC4 | A0 or A2, A1 or A3 | `A` at `$6000-$7FFF` until bit 3 is set | `P[$0F; R << 4]`, `R & 4`: `$1F` | `C[$FF; R << 7]`, `R & 2`: `$7F` |
+| 617, submapper 1 | | VRC4 | The same | The same | `P[$0F; R << 4]`, `R & 2`: `$1F` | `C[$FF; o]`, `R & 1`: `$7F`, with `o = (R << 8) & $100 \| (R << 6) & $80` |
+| 635 | A 19-in-1 | VRC4 | A0 or A2, A1 or A3; `R & $30` of `$20`: the other way round | `A` at `$6000-$7FFF` until bit 0 is set | `Q[$0F; R << 3]`, `R & $0E` of 4: `$7F` | `E[$7F; R << 6]`, `R & $0E` of 0: `$3FF` |
+
+- 559 has the data's upper four lines on the chip as well: from `$B000` up a write with A10 high gives it `D >> 4`. Where the chip has
+  no register, `$9C00-$9FFF`, a write with A2 high says in bit 0 which page of the console's RAM the nametable `A & 3` shows, and one
+  with A2 low is `R`. The chip's own mirroring does nothing.
+- 563's interrupts count the falls of the PPU's A12, and come with every sixteenth, two lines of the picture. By `A & $1C` a write to
+  `$F000-$FFFF` allows them and clears the count (8), stops them ($0C) or clears the count ($1C); each such write takes a pending one
+  back. FCEUmm has a comment that says so and counts lines instead.
+- 565's counter goes up in the 64th cycle of every 112 and interrupts when it gets to 0. By `A & $0C` a write to `$F000-$FFFF` loads it (0)
+  or switches it by bit 0 (4). Switched off, it takes a pending interrupt back.
+- On 635 one game has the last 128 KiB of the PRG ROM for its second half and another those of the CHR ROM. `Q` is
+  `P & $0F` with `$70` if bit 4 of `P` is set and `$20` if not, and `E` is `C & $7F` with `$380` if bit 7 of `C` is set.
+- A VRC4 switches its RAM off with bit 0 of `$9002`, but not a chip of 8 KiB. 571 has 2 KiB: its register is off with them.
+- A reset clears the register, but on 559 and 565. The chip has no pin for a reset and keeps what it has; FCEUmm clears it on 563 and 570.
+- The chip is `vrc24.rt`'s, which answers for the mirroring at `$9001` as well as at `$9000`, and whose CHR registers start with 0.
+  FCEUmm's ignores `$9001`, and its CHR registers start with 0 to 7.
+- `tests/test_board_exp_vrc.py` has a chain of writes for each, whose values come from a second reading of FCEUmm's source. FCEUmm's
+  core and that reading showed the same banks in 256 images of random writes, and so did `ratnes`, but for these two differences. The
+  interrupts of 563 and 565 were not compared.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -1302,13 +1340,14 @@ These do, in `Cart::reset`:
 | 475 to 631, the [experimental](#an-mmc3-with-a-register-beside-it-exp_mmc3rt) MMC3s | Any reset | The register beside it as at power-on, but 484 keeps its own, and 475 and 629 show their other half; the MMC3 stays, where FCEUmm clears it (`UNPINNED`) |
 | 181 to 640, the [experimental](#a-few-plain-registers-exp_regsrt) boards with plain registers | Any reset | The registers are 0 again, but 181, 486 and 557 keep theirs, and 640 its four bytes (`UNPINNED`) |
 | 483, 498, 499, 546, 613, 637, 638, the [experimental](#an-mmc1-with-a-register-beside-it-exp_mmc1rt) boards with an MMC1 | Any reset | 483 and 613 go to the next game, and the others' register is 0 again; the MMC1 and the MMC3 keep theirs (`UNPINNED`) |
+| 563, 570, 571, 617, 635, the [experimental](#a-vrc4-or-vrc2-with-something-beside-it-exp_vrcrt) boards with a VRC | Any reset | The register beside the chip is 0 again, and 563's interrupts are off; the chip keeps what it has (`UNPINNED`) |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py`, `tests/test_board_exp_vrc.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
