@@ -238,7 +238,7 @@ TASVIDEOS_ROWS = [
     ('ppu', 'sprite_overflow_tests/3.Timing', (('onscreen.txt', 'sprite_overflow_tests/3.Timing.nes'),), None),
     ('ppu', 'sprite_overflow_tests/4.Obscure', (('onscreen.txt', 'sprite_overflow_tests/4.Obscure.nes'),), None),
     ('ppu', 'sprite_overflow_tests/5.Emulator', (('onscreen.txt', 'sprite_overflow_tests/5.Emulator.nes'),), None),
-    ('ppu', 'tvpassfail/tv', None, 'requires human eye / NTSC composite decoding'),
+    ('ppu', 'tvpassfail/tv', (('pictures.txt', 'tvpassfail/tv.nes'),), None),
     ('ppu', 'vbl_nmi_timing/1.frame_basics', (('onscreen.txt', 'vbl_nmi_timing/1.frame_basics.nes'),), None),
     ('ppu', 'vbl_nmi_timing/2.vbl_timing', (('onscreen.txt', 'vbl_nmi_timing/2.vbl_timing.nes'),), None),
     ('ppu', 'vbl_nmi_timing/3.even_odd_frames', (('onscreen.txt', 'vbl_nmi_timing/3.even_odd_frames.nes'),), None),
@@ -247,7 +247,7 @@ TASVIDEOS_ROWS = [
     ('ppu', 'vbl_nmi_timing/6.nmi_disable', (('onscreen.txt', 'vbl_nmi_timing/6.nmi_disable.nes'),), None),
     ('ppu', 'vbl_nmi_timing/7.nmi_timing', (('onscreen.txt', 'vbl_nmi_timing/7.nmi_timing.nes'),), None),
     # Miscellaneous tests
-    ('misc', 'PaddleTest3/PaddleTest', None, 'requires Arkanoid Vaus paddle peripheral'),
+    ('misc', 'PaddleTest3/PaddleTest', (('pictures.txt', 'PaddleTest3/PaddleTest.nes'),), None),
     ('misc', 'read_joy3/test_buttons', (('onscreen.txt', 'read_joy3/test_buttons.nes'),), None),
     ('misc', 'read_joy3/thorough_test', (('onscreen.txt', 'read_joy3/thorough_test.nes'),), None),
     # Demos that require accuracy

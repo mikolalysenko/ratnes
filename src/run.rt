@@ -94,6 +94,11 @@ pub struct Options {
     /// Override whether the console's reset reaches the PPU (`front-loader` or `ignored`;
     /// default `front-loader`). https://www.nesdev.org/wiki/PPU_power_up_state
     pub reset_wiring: Option<String>,
+    /// Plug in an Arkanoid controller and turn its knob (`src/vaus.rt`).
+    pub vaus: Option<String>,
+    /// Decode `--png` pictures from the composite signal (`src/ntsc.rt`), for a console whose
+    /// colour phase at power-on is this third of a cycle (`0`, `1` or `2`).
+    pub ntsc: Option<String>,
 }
 
 impl Options {
@@ -130,6 +135,8 @@ impl Options {
             power_on_dot_offset: None,
             ppu_warmup: None,
             reset_wiring: None,
+            vaus: None,
+            ntsc: None,
         }
     }
 }
@@ -153,6 +160,7 @@ struct RunState {
     coverage: Option<crate::coverage::Coverage>,
     tracker: crate::events::SplitTracker,
     intervals: Vec<crate::events::IntervalSpec>,
+    paddle: Option<crate::vaus::Paddle>,
 }
 
 fn parse_event_options(
@@ -650,6 +658,53 @@ fn validate_options(options: &Options) -> bool {
         crate::say("ratnes: --split, --interval, and --splits cannot be used with --blargg\n");
         return false;
     }
+    if let Some(ref phase) = options.ntsc {
+        if options.png.is_none() || ntsc_phase(phase).is_none() {
+            crate::say("ratnes: --ntsc expects 0|1|2 and needs --png\n");
+            return false;
+        }
+    }
+    validate_vaus(options)
+}
+
+fn ntsc_phase(text: &str) -> Option<u64> {
+    match crate::number(text, 10) {
+        Some(phase) if phase < 3 => Some(phase),
+        _ => None,
+    }
+}
+
+/// The last finished frame as a PNG file: the palette's colours, or the composite picture.
+fn png_bytes(nes: &Nes, out: &Output, state: &RunState, options: &Options) -> Option<Vec<u8>> {
+    let phase = match options.ntsc {
+        Some(ref text) => ntsc_phase(text),
+        None => return Some(crate::png::encode(&out.video.pixels, nes.region)),
+    };
+    if nes.region != Region::Ntsc {
+        crate::say("ratnes: --ntsc is only for an NTSC console\n");
+        return None;
+    }
+    let timing = nes::clock::timing(nes.region);
+    let dots = (state.total_master + nes.clock.ppu_wait) / timing.ppu_div;
+    let start = crate::ntsc::frame_start(dots, nes.ppu.scanline, nes.ppu.dot, phase.unwrap_or(0));
+    Some(crate::png::encode_rgb(&crate::ntsc::picture(&out.video.pixels, start)))
+}
+
+/// The Arkanoid controller stands outside the console, so a state, a key and a movie do not hold
+/// its knob or its counter.
+fn validate_vaus(options: &Options) -> bool {
+    let text = match options.vaus {
+        Some(ref text) => text,
+        None => return true,
+    };
+    if crate::vaus::parse(text).is_none() {
+        crate::say("ratnes: --vaus expects 1|2|expansion:[FRAME=]POSITION[+][,...], frames ascending, positions 0-511\n");
+        return false;
+    }
+    if options.blargg || options.save_state.is_some() || options.save_key.is_some() || options.record.is_some() {
+        crate::say("ratnes: --vaus cannot be used with --blargg, --save-state, --save-key or --record\n");
+        return false;
+    }
     true
 }
 
@@ -964,6 +1019,19 @@ fn new_run_state(
         coverage: if options.coverage.is_some() { Some(crate::coverage::Coverage::new()) } else { None },
         tracker: crate::events::SplitTracker::new(split_specs),
         intervals,
+        paddle: match options.vaus {
+            Some(ref text) => crate::vaus::parse(text),
+            None => None,
+        },
+    }
+}
+
+/// One cycle of the console, with the Arkanoid controller if one is plugged in.
+fn clock_console(nes: &mut Nes, out: &mut Output, state: &mut RunState, input: Input) {
+    if let Some(ref mut paddle) = state.paddle {
+        paddle.cycle(nes, input, state.completed_frames, out);
+    } else {
+        nes.cycle(input, out);
     }
 }
 
@@ -984,6 +1052,7 @@ fn can_use_fast_path(
         && !options.trace
         && state.entry.is_none()
         && state.coverage.is_none()
+        && state.paddle.is_none()
         && state.resampler.is_none()
         && !state.tracker.needs_cycle_fetch()
         && !pure_event_movie
@@ -1136,12 +1205,15 @@ fn step_one_cycle(
         state.held_at_fetch = false;
     }
     let master_before = nes.counters.master;
+    let before = match state.coverage {
+        Some(ref mut cov) => Some(cov.before_cycle(nes, input.reset)),
+        None => None,
+    };
+    clock_console(nes, out, state, input);
     if let Some(ref mut cov) = state.coverage {
-        let snap = cov.before_cycle(nes, input.reset);
-        nes.cycle(input, out);
-        cov.after_cycle(nes, &snap);
-    } else {
-        nes.cycle(input, out);
+        if let Some(ref snap) = before {
+            cov.after_cycle(nes, snap);
+        }
     }
     state.total_cycles += 1;
     state.total_master += nes.counters.master - master_before;
@@ -1345,7 +1417,10 @@ fn on_frame_boundary(nes: &Nes, out: &Output, state: &RunState, options: &Option
                     return false;
                 }
             };
-            let bytes = crate::png::encode(&out.video.pixels, nes.region);
+            let bytes = match png_bytes(nes, out, state, options) {
+                Some(bytes) => bytes,
+                None => return false,
+            };
             if std::fs::write(&path, bytes).is_err() {
                 crate::say("ratnes: cannot write PNG file\n");
                 return false;
@@ -1379,7 +1454,10 @@ fn finish_outputs(
     }
     if options.png_every == 0 {
         if let Some(ref path) = options.png {
-            let bytes = crate::png::encode(&out.video.pixels, nes.region);
+            let bytes = match png_bytes(nes, out, state, options) {
+                Some(bytes) => bytes,
+                None => return ExitCode::FAILURE,
+            };
             if std::fs::write(path, bytes).is_err() {
                 crate::say("ratnes: cannot write PNG file\n");
                 return ExitCode::FAILURE;
