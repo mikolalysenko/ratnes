@@ -90,6 +90,14 @@ ROWS = [
     (388, "w D003 08", up(0x40, HALF), CHR),
     (388, "w D003 03", HALF, up(0x300, CHR)),
     (388, "w D003 23", HALF, up(0x200, CHR)),
+    # 421 is known from other emulators' answers only.
+    (421, "", HALF, CHR),
+    (421, "w D003 01", HALF, up(0x100, CHR)),
+    (421, "w D003 02", up(0x20, HALF), up(0x200, CHR)),
+    (421, "w D003 04", up(0x40, HALF), CHR),
+    (421, "w D003 F8", HALF, CHR),
+    (421, "w A000 03", HALF, [0x110] + CHR[1:]),
+    (421, "w A000 03;w D003 21", HALF, up(0x100, CHR)),
     (397, "w D003 05", up(0x40, HALF), up(0x280, CHR_SMALL)),
     (397, "w D003 02", up(0x20, HALF), up(0x100, CHR_SMALL)),
 ]
@@ -177,7 +185,7 @@ class JyBoard(BoardCase):
 
     def test_multiplier(self):
         """The product after eight cycles; the adder and the test byte."""
-        for mapper in (35, 90, 209, 211, 358):
+        for mapper in (35, 90, 209, 211, 358, 421):
             for a, b in ((0x7B, 0xC9), (0xFF, 0xFF), (0x01, 0x80), (0x00, 0xFF)):
                 got = self.run_cmds(self.image(mapper), ["w 5800 %02X" % a, "w 5801 %02X" % b, "clk 8", "r 5800", "r 5801",
                                                          "clk 50", "r 5FF8", "r 5FF9"])
