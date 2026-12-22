@@ -1,0 +1,454 @@
+//! Register writes and the cycle counters of the boards in `disk.rt`. Their pages are listed
+//! there; where a page gives no address mask, the register answers only at the address given.
+//! UNPINNED: those masks, and what the counters do after an interrupt that nobody answers.
+#![dialect(Rust)]
+
+use super::disk::{AT_6000, AT_8000, AT_A000, AT_C000, AT_E000, FINE, INDEX, NAMES, OUTER};
+use super::disk::{Disk, DiskKind};
+use super::paged_write::put_nibble;
+
+/// The bank that 306 takes from the address lines. The last four are copies of the eleventh.
+fn bank_306(addr: u16) -> u8
+    ensures sem { result ≡ specs.disk_bank_306 addr }
+{
+    let low = ((addr >> 2) & 0x03) as u8;
+    let high = ((addr >> 2) & 0x0C) as u8;
+    let bank = if (addr & 0x0040) != 0 { high | low } else { 0x08 | low };
+    if bank >= 12 { 11 } else { bank }
+}
+
+/// Whether a CPU read of `addr` switches 554's banks.
+/// UNPINNED: the page knows no mask, only these addresses, which are the ones the game uses.
+fn switches_554(addr: u16) -> bool
+    ensures sem { result ≡ specs.disk_switches_554 addr }
+{
+    (addr >= 0xCAB6 && addr <= 0xCAD6) || addr == 0xEBE2 || addr == 0xEE32 || addr == 0xFFFC
+}
+
+impl Disk {
+    fn put(&mut self, index: usize, value: u8)
+        requires inside { index < 16 }
+        ensures sem { self.new ≡ specs.disk_put self.old index value }
+    {
+        self.regs[index] = value;
+    }
+
+    /// Starts the counter where it stands, or stops it at 0 and takes its interrupt back.
+    fn switch_irq(&mut self, on: bool)
+        ensures sem { self.new ≡ specs.disk_switch_irq self.old on }
+    {
+        self.irq_on = on;
+        if !on {
+            self.irq_count = 0;
+            self.irq_pending = false;
+        }
+    }
+
+    /// Kaiser's KS202. Its first four registers are the counter itself, not a reload value.
+    /// https://forums.nesdev.org/viewtopic.php?t=19314
+    /// UNPINNED: that a write to $C000 takes the interrupt back, as on Konami's VRC3.
+    fn write_ks202(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_ks202 self.old addr «data» }
+    {
+        match addr >> 12 {
+            8 => self.irq_count = put_nibble(self.irq_count, 0, data & 0x0F),
+            9 => self.irq_count = put_nibble(self.irq_count, 1, data & 0x0F),
+            10 => self.irq_count = put_nibble(self.irq_count, 2, data & 0x0F),
+            11 => self.irq_count = put_nibble(self.irq_count, 3, data & 0x0F),
+            12 => {
+                self.irq_on = (data & 0x0F) != 0;
+                self.irq_pending = false;
+            }
+            13 => self.irq_pending = false,
+            14 => self.put(INDEX, data & 0x07),
+            _ => match self.byte(INDEX) {
+                1 => self.put(AT_8000, data & 0x0F),
+                2 => self.put(AT_A000, data & 0x0F),
+                3 => self.put(AT_C000, data & 0x0F),
+                4 => self.put(AT_6000, data & 0x0F),
+                _ => {}
+            },
+        }
+    }
+
+    /// What 56 has beside its KS202, at $F000-$FFFF: PRG A17 for each window, the mirroring and
+    /// the CHR banks.
+    fn write_56(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_56 self.old addr «data» }
+    {
+        match (addr >> 10) & 0x3F {
+            0x3C => {
+                let line: u8 = match addr & 0x0003 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    _ => 8,
+                };
+                let others = self.byte(OUTER) & (15 - line);
+                self.put(OUTER, if (data & 0x10) != 0 { others | line } else { others });
+            }
+            0x3E => self.put(NAMES, data),
+            0x3F => self.put(FINE + ((addr & 0x0007) as usize), data),
+            _ => {}
+        }
+    }
+
+    /// The counter of 106 stands still only at $FFFF, where it asks for an interrupt if it may.
+    fn write_106(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_106 self.old addr «data» }
+    {
+        match addr & 0x000F {
+            // The banks at $8000 and $E000 are always in the second ROM.
+            8 => self.put(AT_8000, 0x10 | (data & 0x0F)),
+            9 => self.put(AT_A000, data & 0x1F),
+            10 => self.put(AT_C000, data & 0x1F),
+            11 => self.put(AT_E000, 0x10 | (data & 0x0F)),
+            12 => self.put(NAMES, data),
+            13 => {
+                self.irq_on = false;
+                self.irq_count = 0;
+            }
+            14 => self.irq_count = (self.irq_count & 0xFF00) | (data as u16),
+            15 => {
+                self.irq_on = true;
+                self.irq_count = (self.irq_count & 0x00FF) | ((data as u16) << 8);
+            }
+            _ => self.put(FINE + ((addr & 0x0007) as usize), data),
+        }
+    }
+
+    /// 307's MMC3-like pair of registers, wired to nametables and to two PRG banks; 522's has
+    /// only the PRG banks.
+    fn write_pair(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_pair self.old addr «data» }
+    {
+        let paged = match self.kind {
+            DiskKind::M307 => true,
+            _ => false,
+        };
+        if (addr & 0x0001) == 0 {
+            self.put(INDEX, data & 0x07);
+        } else {
+            match self.byte(INDEX) {
+                2 => if paged { self.put(FINE, data); },
+                3 => if paged { self.put(FINE + 2, data); },
+                4 => if paged { self.put(FINE + 1, data); },
+                5 => if paged { self.put(FINE + 3, data); },
+                6 => self.put(AT_8000, data),
+                7 => self.put(if paged { AT_C000 } else { AT_A000 }, data),
+                _ => {}
+            }
+        }
+    }
+
+    /// 43, 357 and 368, whose registers are at $4022, $4120 and $4122. 43's second board has
+    /// the last one at $8122.
+    fn write_4022(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_4022 self.old addr «data» }
+    {
+        let at = match self.kind {
+            DiskKind::M368 => addr & 0xF1FF,
+            _ => addr & 0x71FF,
+        };
+        let is_43 = match self.kind {
+            DiskKind::M43 => true,
+            _ => false,
+        };
+        let is_357 = match self.kind {
+            DiskKind::M357 => true,
+            _ => false,
+        };
+        if at == 0x4022 {
+            self.put(AT_C000, data & 0x07);
+        } else if at == 0x4120 && is_357 {
+            self.put(AT_6000, data & 0x01);
+        } else if at == 0x4122 || ((addr & 0xF1FF) == 0x8122 && is_43) {
+            if !is_43 && !is_357 { self.put(OUTER, data); }
+            self.switch_irq((data & 0x01) != 0);
+        }
+    }
+
+    /// 50's registers, and 416's in the mode of its disk game: the bank's lines in one scrambled
+    /// order, and the counter's switch.
+    fn write_4020(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_4020 self.old addr «data» }
+    {
+        if addr < 0x6000 {
+            if (addr & 0x4120) == 0x4020 {
+                let low = ((data & 0x01) << 2) | ((data >> 1) & 0x03);
+                let bank = match self.kind {
+                    DiskKind::M50 => low | (data & 0x08),
+                    _ => low,
+                };
+                self.put(AT_C000, bank);
+            } else if (addr & 0x4120) == 0x4120 {
+                self.switch_irq((data & 0x01) != 0);
+            }
+        }
+    }
+
+    /// 548's bank waits in a latch until $5000 is written. The latch's lowest line stops the
+    /// counter.
+    fn write_548(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.disk_write_548 self.old addr }
+    {
+        if (addr & 0xF800) == 0x4800 {
+            let waiting = (((addr >> 3) & 0x04) | ((addr >> 2) & 0x03)) as u8;
+            self.put(INDEX, waiting);
+            self.switch_irq((waiting & 0x01) == 0);
+        } else if (addr & 0xF800) == 0x5000 {
+            self.put(AT_8000, self.byte(INDEX) ^ 0x05);
+        }
+    }
+
+    /// Registers below $8000.
+    fn write_low(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_low self.old addr «data» }
+    {
+        match self.kind {
+            DiskKind::M43 | DiskKind::M368 => self.write_4022(addr, data),
+            DiskKind::M357 => if self.byte(OUTER) == 0 { self.write_4022(addr, data); },
+            DiskKind::M50 => self.write_4020(addr, data),
+            DiskKind::M416 => if (self.byte(OUTER) & 0x08) == 0 { self.write_4020(addr, data); },
+            DiskKind::M120 => if (addr & 0xE100) == 0x4100 { self.put(AT_6000, data & 0x07); },
+            DiskKind::M125 => if addr >= 0x6000 { self.put(AT_6000, data & 0x0F); },
+            // UNPINNED: a recording of the real cartridge suggests that its counter never
+            // interrupts. The disk game's image needs one, and stops without it.
+            DiskKind::M304 => {
+                if addr == 0x4027 {
+                    self.put(AT_6000, data & 0x01);
+                } else if addr == 0x4068 {
+                    self.switch_irq((data & 0x01) != 0);
+                }
+            }
+            DiskKind::M312 => if addr >= 0x6000 { self.put(AT_8000, data & 0x07); },
+            DiskKind::M548 => self.write_548(addr),
+            _ => {}
+        }
+    }
+
+    /// 40, 42 and 103 at $8000-$FFFF.
+    fn write_first(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_first self.old addr «data» }
+    {
+        match self.kind {
+            DiskKind::M42 => match addr & 0xE003 {
+                0x8000 => self.put(FINE, data & 0x0F),
+                0xE000 => self.put(AT_6000, data & 0x0F),
+                0xE001 => self.put(NAMES, data),
+                0xE002 => self.switch_irq((data & 0x02) != 0),
+                _ => {}
+            },
+            DiskKind::M103 => match addr >> 12 {
+                8 => self.put(AT_6000, data & 0x0F),
+                14 => self.put(NAMES, data),
+                15 => self.put(OUTER, data),
+                _ => {}
+            },
+            // 40. Only the multicart has a register at $C000, and it takes address lines.
+            _ => match addr >> 13 {
+                4 => self.switch_irq(false),
+                5 => self.switch_irq(true),
+                6 => match self.kind {
+                    DiskKind::M40Multi => self.put(OUTER, (addr & 0x007F) as u8),
+                    _ => {}
+                },
+                _ => self.put(AT_C000, data & 0x07),
+            },
+        }
+    }
+
+    /// Kaiser's boards with small banks: 302, 305, 306, 346 and 347.
+    fn write_kaiser(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_kaiser self.old addr «data» }
+    {
+        match self.kind {
+            DiskKind::M302 => {
+                if addr < 0xA000 {
+                    self.put(NAMES, data);
+                } else if addr >= 0xB000 && addr < 0xF000 {
+                    let window = ((((addr >> 12) - 11) << 1) | ((addr >> 1) & 0x01)) as usize & 0x07;
+                    let old = self.byte(FINE + window);
+                    let new = if (addr & 0x0001) == 0 {
+                        (old & 0xF0) | (data & 0x0F)
+                    } else {
+                        (old & 0x0F) | ((data & 0x0F) << 4)
+                    };
+                    self.put(FINE + window, new);
+                }
+            }
+            DiskKind::M305 => self.put(FINE + (((addr >> 11) & 0x03) as usize), data),
+            DiskKind::M306 => if (addr & 0xD903) == 0xD903 { self.put(AT_6000, bank_306(addr)); },
+            DiskKind::M346 => {
+                if addr == 0xE0A0 {
+                    self.put(AT_8000, 0);
+                } else if addr == 0xEE36 {
+                    self.put(AT_8000, 1);
+                }
+            }
+            // 347 takes address lines.
+            _ => {
+                if (addr >> 12) == 8 {
+                    self.put(AT_6000, (addr & 0x0007) as u8);
+                    self.put(NAMES, (addr & 0x0008) as u8);
+                } else if (addr >> 12) == 9 {
+                    self.put(AT_C000, (addr & 0x000F) as u8);
+                }
+            }
+        }
+    }
+
+    /// The boards with one or two plain latches at $8000-$FFFF.
+    fn write_plain(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_plain self.old addr «data» }
+    {
+        match self.kind {
+            DiskKind::M108High => if addr >= 0xF000 { self.put(AT_6000, data); },
+            DiskKind::M108Both => {
+                if addr >= 0xE000 {
+                    self.put(AT_6000, data);
+                    self.put(FINE, data);
+                }
+            }
+            DiskKind::M108Prg => self.put(AT_6000, data),
+            DiskKind::M108Chr => self.put(FINE, data),
+            DiskKind::M309 => {
+                if addr < 0xA000 {
+                    self.put(AT_8000, data & 0x0F);
+                } else if addr >= 0xE000 {
+                    self.put(NAMES, data);
+                }
+            }
+            DiskKind::M312 => self.put(NAMES, data),
+            DiskKind::M357 => if self.byte(OUTER) != 0 { self.put(AT_8000, data & 0x07); },
+            DiskKind::M415 => {
+                self.put(AT_6000, data & 0x0F);
+                self.put(NAMES, data);
+            }
+            DiskKind::M416 => self.put(OUTER, data),
+            DiskKind::M535 => {
+                if (addr >> 12) == 14 {
+                    // Any write here also takes the interrupt back and clears the counter.
+                    self.switch_irq(false);
+                    self.irq_on = (data & 0x02) != 0;
+                } else if (addr >> 12) == 15 {
+                    self.put(AT_6000, data);
+                }
+            }
+            DiskKind::M538 => if addr >= 0xC000 && addr < 0xE000 { self.put(AT_6000, data & 0x0F); },
+            DiskKind::M539 => {
+                if addr == 0xA000 {
+                    self.put(AT_A000, data & 0x0F);
+                } else if addr == 0xFFFF {
+                    self.put(NAMES, data);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Registers at $8000-$FFFF.
+    fn write_high(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.disk_write_high self.old addr «data» }
+    {
+        match self.kind {
+            DiskKind::M40 | DiskKind::M40Multi | DiskKind::M42 | DiskKind::M103 => self.write_first(addr, data),
+            DiskKind::M43 => self.write_4022(addr, data),
+            DiskKind::M56 => {
+                self.write_ks202(addr, data);
+                self.write_56(addr, data);
+            }
+            DiskKind::M142 => self.write_ks202(addr, data),
+            DiskKind::M106 => self.write_106(addr, data),
+            DiskKind::M302 | DiskKind::M305 | DiskKind::M306 => self.write_kaiser(addr, data),
+            DiskKind::M346 | DiskKind::M347 => self.write_kaiser(addr, data),
+            DiskKind::M307 | DiskKind::M522 => if addr < 0xA000 { self.write_pair(addr, data); },
+            _ => self.write_plain(addr, data),
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.disk_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.disk_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if let Some(at) = self.ram_at(addr) {
+            if !prg_ram.is_empty() {
+                let index = at % prg_ram.len();
+                prg_ram[index] = data;
+            }
+        }
+        if addr >= 0x8000 {
+            self.write_high(addr, data);
+        } else {
+            self.write_low(addr, data);
+        }
+    }
+
+    /// 554's banks are switched by reads: A5 to A2 of a few addresses, the reset vector's
+    /// among them.
+    pub fn cpu_read_ack(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.disk_cpu_read_ack self.old addr }
+    {
+        match self.kind {
+            DiskKind::M554 => {
+                if switches_554(addr) {
+                    let bank = ((addr >> 2) & 0x0F) as u8;
+                    self.put(AT_6000, bank);
+                    self.put(FINE, bank);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The count at which a counter goes back to 0.
+    /// UNPINNED: 304's and 535's, which come from an emulator that the pages quote; and that
+    /// 548's divider by 640 runs into 6 more bits and no others.
+    fn period(&self) -> u32
+        ensures small { result ≤ 65536 }
+        ensures sem { result ≡ specs.disk_period self.now }
+    {
+        match self.kind {
+            DiskKind::M40 | DiskKind::M40Multi | DiskKind::M50 => 8192,
+            DiskKind::M42 => 32768,
+            DiskKind::M56 | DiskKind::M142 => 65536,
+            DiskKind::M304 => 5750,
+            DiskKind::M535 => 7560,
+            DiskKind::M548 => 40960,
+            _ => 4096,
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.disk_cpu_clock self.old }
+    {
+        match self.kind {
+            DiskKind::M106 => if self.irq_count != 0xFFFF { self.irq_count += 1; },
+            _ => {
+                if self.irq_on {
+                    let next = self.irq_count as u32 + 1;
+                    if next >= self.period() {
+                        self.irq_count = 0;
+                        self.irq_pending = true;
+                    } else {
+                        self.irq_count = next as u16;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Most boards hold their interrupt until it is taken back. On the others `/IRQ` is a line
+    /// of the counter, which takes it back by itself if nobody does.
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.disk_irq self.now }
+    {
+        match self.kind {
+            DiskKind::M40 | DiskKind::M40Multi | DiskKind::M50 => (self.irq_count & 0x1000) != 0,
+            DiskKind::M42 => self.irq_count >= 0x6000,
+            DiskKind::M106 => self.irq_on && self.irq_count == 0xFFFF,
+            DiskKind::M548 => ((self.irq_count / 640) & 0x25) == 0x25,
+            _ => self.irq_pending,
+        }
+    }
+}
