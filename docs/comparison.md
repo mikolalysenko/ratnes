@@ -35,7 +35,7 @@ page; entries marked *unknown* have no version stated in the page text or cell n
 | Nestopia | `1.53.1` (stated in page prose) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | Mesen | unknown (not stated on page) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
 | BizHawk | `2.3` (in detail header `Bizhawk (2.3)`) | 40 | 50 | 13 | 45 | 5 | 3 | 156 | 100% |
-| **ratnes** (`tests/expected/*.txt`) | working tree (row-by-row match below) | **40** | **50** | **13** | **46*** | **2*** | **2*** | **153 / 156** | 98.1% (100.0% of 153 judged) |
+| **ratnes** (`tests/expected/*.txt`) | working tree (row-by-row match below) | **40** | **50** | **13** | **47*** | **3*** | **3*** | **156 / 156** | 100.0% (100.0% of 156 judged) |
 
 Notes:
 - All published emulator scores above were re-checked against the fetched page on **2026-12-20**
@@ -49,7 +49,7 @@ Notes:
   `ppu=45, misc=5`. In `ratnes`, **156 pass** (computed row by row from `tools/status.py`:
   `nmi_sync/demo_ntsc` is in PPU, and `full_palette/flowing_palette`,
   `full_palette/full_palette_smooth`, and `full_nes_palette` are in Demos), **0 fail**,
-  **0 is unsupported**, and **0 are unjudged**. Three rows need more than the console:
+  **0 is unsupported**, and **0 are not matched/unjudged**. Three rows need more than the console:
   `PaddleTest3/PaddleTest` runs with an Arkanoid controller (`--vaus`), `tvpassfail/tv` shows its
   "PASS!" only in a picture decoded from the composite signal (`--ntsc`), and `full_nes_palette`
   is not in `nes-test-roms` ([where it comes from](test-roms.md)). The pictures are judged by the
@@ -204,7 +204,7 @@ Notes:
 | PPU/graphics tests | `sprite_overflow_tests/3.Timing` | `pass` | `onscreen.txt:sprite_overflow_tests/3.Timing.nes` |
 | PPU/graphics tests | `sprite_overflow_tests/4.Obscure` | `pass` | `onscreen.txt:sprite_overflow_tests/4.Obscure.nes` |
 | PPU/graphics tests | `sprite_overflow_tests/5.Emulator` | `pass` | `onscreen.txt:sprite_overflow_tests/5.Emulator.nes` |
-| PPU/graphics tests | `tvpassfail/tv` | `unmatched` | requires human eye / NTSC composite decoding |
+| PPU/graphics tests | `tvpassfail/tv` | `pass` | `pictures.txt:tvpassfail/tv.nes` |
 | PPU/graphics tests | `vbl_nmi_timing/1.frame_basics` | `pass` | `onscreen.txt:vbl_nmi_timing/1.frame_basics.nes` |
 | PPU/graphics tests | `vbl_nmi_timing/2.vbl_timing` | `pass` | `onscreen.txt:vbl_nmi_timing/2.vbl_timing.nes` |
 | PPU/graphics tests | `vbl_nmi_timing/3.even_odd_frames` | `pass` | `onscreen.txt:vbl_nmi_timing/3.even_odd_frames.nes` |
@@ -212,12 +212,12 @@ Notes:
 | PPU/graphics tests | `vbl_nmi_timing/5.nmi_suppression` | `pass` | `onscreen.txt:vbl_nmi_timing/5.nmi_suppression.nes` |
 | PPU/graphics tests | `vbl_nmi_timing/6.nmi_disable` | `pass` | `onscreen.txt:vbl_nmi_timing/6.nmi_disable.nes` |
 | PPU/graphics tests | `vbl_nmi_timing/7.nmi_timing` | `pass` | `onscreen.txt:vbl_nmi_timing/7.nmi_timing.nes` |
-| Miscellaneous tests | `PaddleTest3/PaddleTest` | `unmatched` | requires Arkanoid Vaus paddle peripheral |
+| Miscellaneous tests | `PaddleTest3/PaddleTest` | `pass` | `pictures.txt:PaddleTest3/PaddleTest.nes` |
 | Miscellaneous tests | `read_joy3/test_buttons` | `pass` | `onscreen.txt:read_joy3/test_buttons.nes` |
 | Miscellaneous tests | `read_joy3/thorough_test` | `pass` | `onscreen.txt:read_joy3/thorough_test.nes` |
 | Demos that require accuracy | `full_palette/flowing_palette` | `pass` | `pictures.txt:full_palette/flowing_palette.nes` |
 | Demos that require accuracy | `full_palette/full_palette_smooth` | `pass` | `pictures.txt:full_palette/full_palette_smooth.nes` |
-| Demos that require accuracy | `full_nes_palette` | `unmatched` | not in test collection (separate Dropbox ROM; not equated to full_palette/full_palette.nes) |
+| Demos that require accuracy | `full_nes_palette` | `pass` | `demos.txt:full_nes_palette/full_nes_palette.nes` |
 
 </details>
 
