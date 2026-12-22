@@ -76,6 +76,7 @@ ROWS = [
     (295, "w D003 03", up(0x30, SMALL), up(0x180, CHR_SMALL)),
     (295, "w D003 06", up(0x60, SMALL), up(0x300, CHR_SMALL)),
     (358, "w D003 05", up(0x40, HALF), up(0x300, CHR)),
+    (363, "w D003 05", up(0x40, HALF), up(0x300, CHR)),
     (358, "w D003 25", up(0x40, HALF), up(0x200, CHR)),
     (358, "w D803 05", HALF, CHR),
     (386, "w D003 0A", up(0x60, HALF), CHR),
