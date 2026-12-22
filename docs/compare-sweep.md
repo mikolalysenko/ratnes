@@ -658,7 +658,15 @@ seen in the second-to-last cycle is taken after the instruction. Whether dot 4 i
 in that cycle depends on where the CPU cycle's φ2 falls against the PPU dots, which NESdev does
 not give to the dot. *Castlevania III* (World, Konami Collector's Series) shows the same at the same place: its boot
 parts at frame 13 on the IRQ, taken one instruction later in ratnes after the same 4-cycle
-load at dot 337 of line 7. **Unresolved.**
+load at dot 337 of line 7. *Settled since, for ratnes.* The two differ in the dot of the read: Mesen fetches
+the attribute byte at dot 3, ratnes at dot 4, as the page says. In a switch-level simulation of the
+2C02 and the 2A03 the PPU's `/RD` falls exactly as its dot counter reaches 4, in all four phases of the
+dividers, and `/INT` exactly as it reaches 1 on line 241: both sit at the same place in their dot. In this
+frame dot 4 is the last of the three dots of the load's second-to-last cycle. In the phase of both
+emulators' start that dot begins half a master clock before φ2 ends, and there both take an NMI for too late. The
+chip's own delay can only make its IRQ later still. **NESdev supports ratnes.** Not measured: that delay, which
+decides whether the last dot counts in the other three phases (1.5 to 3.5 master clocks before the end), where
+ratnes lets it.
 
 **M3. MMC5 PRG-RAM banks 4–7 with 8 KiB of RAM.** *Fixed since: ratnes has the page's chip selects, and 64 KiB for an
 iNES 1.0 header.* *SimCity* (prototype, boot, frame 5) has an
