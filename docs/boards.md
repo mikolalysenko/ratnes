@@ -626,6 +626,29 @@ mapper 1 are here too, whose boards wire the chip differently.
   CHR chip; that only 323 and 374 notice a reset.
 - `tests/test_board_mmc1multi.py` checks the module against the wiki's tables; no test from hardware covers these boards.
 
+## Boards of one game or one multicart (`crates/cart/src/board/lone.rt`, `lone_write.rt`)
+
+One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (`specs/Lone.antt`) and one codec.
+
+| Mapper | Board | What is its own |
+|---|---|---|
+| [55](https://www.nesdev.org/wiki/INES_Mapper_055) | BTL-MARIO1-MALEE2 | 2 KiB of ROM at `$6000-$6FFF` and 2 KiB of RAM at `$7000-$7FFF`, each twice; no register |
+| [233](https://www.nesdev.org/wiki/INES_Mapper_233) | 42-in-1 | A latch, one of whose layouts has the first nametable three times and the second once |
+| [283](https://www.nesdev.org/wiki/NES_2.0_Mapper_283) | GS-2004, GS-2013 | ROM at `$6000`: a chip of 8 KiB at the end of the image, or the last 8 KiB of the first 256 |
+| [331](https://www.nesdev.org/wiki/NES_2.0_Mapper_331) | NS03 | Two registers of PRG and CHR banks; the PPU's A12 picks the one that gives the PRG bank |
+| [354](https://www.nesdev.org/wiki/NES_2.0_Mapper_354) | FAM250, 810139C; submapper 1: 810331C | Mapper 15's modes by address lines, and one with 8 KiB of ROM at `$6000` |
+| [360](https://www.nesdev.org/wiki/NES_2.0_Mapper_360) | Bit Corp's 3150 | Five switches in place of a menu |
+| [400](https://www.nesdev.org/wiki/NES_2.0_Mapper_400) | retroUSB's 8-BIT XMAS 2017 | Outer banks at `$7000` and `$7800`, 32 KiB of CHR RAM |
+| [452](https://www.nesdev.org/wiki/NES_2.0_Mapper_452) | DS-9-27 | 8 KiB of RAM in place of any 8 KiB of `$8000-$FFFF` |
+| [551](https://www.nesdev.org/wiki/NES_2.0_Mapper_551) | Mapper 178 with CHR ROM | Registers at `$4800-$4803` |
+| [553](https://www.nesdev.org/wiki/NES_2.0_Mapper_553) | Sachen 3013 | `$8000-$BFFF` reads as `$3A` |
+
+- Not modelled: 360's switches, which are all off, so that only its first game runs; 400's lights and display.
+- 233's page doubts its own description, which its author could not test: `ratnes` follows it, `UNPINNED`.
+- `UNPINNED`: that registers start at 0 (354's page says so); that 360's switches pick a CHR bank of the same number;
+  which address lines 452's latch has, for the page gives twelve of the sixteen bits.
+- `tests/test_board_lone.py` checks the module against the wiki's tables; no test from hardware covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -647,10 +670,11 @@ These do, in `Cart::reset`:
 | [162](https://www.nesdev.org/wiki/INES_Mapper_162), [163](https://www.nesdev.org/wiki/INES_Mapper_163), [164](https://www.nesdev.org/wiki/INES_Mapper_164), [558](https://www.nesdev.org/wiki/NES_2.0_Mapper_558) | Any reset | Clears the registers |
 | [323](https://www.nesdev.org/wiki/NES_2.0_Mapper_323) | Any reset | Clears the outer bank and the lock, but not the MMC1 |
 | [374](https://www.nesdev.org/wiki/NES_2.0_Mapper_374) | Any reset | Shows the next game |
+| [354](https://www.nesdev.org/wiki/NES_2.0_Mapper_354) | Any reset | Clears the latch |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
