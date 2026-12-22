@@ -41,6 +41,11 @@ Mesen 2.1.1):
   root, runs all missing `ratnes` traces in **one** `tools/builder.sh run` call returning a single
   tar stream on stdout, compares every pair, and skips work whose outputs already exist.
 
+- **`tools/compare/sweep/beside.py`**: plays a run beside a finished Mesen trace and reads RAM twice a frame, after the
+  frame's last CPU cycle and after the one before it. Mesen samples at scanline 241 dot 0 and `Nes::run_frame` ends with
+  the cycle that reaches dot 1, so a write in that cycle shows one frame earlier in ratnes's trace. With the
+  second sample such frames count as equal, and every frame that still differs is a real difference.
+
 Default tool locations come from environment variables (`RATNES_REF_MESEN`, `RATNES_REF_MAME`,
 `RATNES_GAMES_ZIPS`, `RATNES_GAMES_INDEX`, `RATNES_CORPUS`) with `~`-relative defaults.
 
