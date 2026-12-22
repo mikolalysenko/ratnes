@@ -38,12 +38,13 @@ def nes2(
     prg_exp=None,
     chr_exp=None,
     four_screen=False,
+    misc=b"",
 ):
     """Build a NES 2.0 image.
 
     If `prg_exp` is `(exp, mult_idx)`, byte 4 and byte 9's low nibble encode
     exponent-multiplier notation and `prg` is used verbatim (no padding).
-    Same for `chr_exp`.
+    Same for `chr_exp`. `misc` is a miscellaneous ROM, which goes behind the others.
     """
     prg = bytes(prg)
     chr_data = bytes(chr_data)
@@ -95,9 +96,9 @@ def nes2(
         byte10,
         byte11,
         byte12,
-        0, 0, 0,
+        0, 1 if misc else 0, 0,
     ])
-    body = (bytes(trainer) if trainer is not None else b"") + prg + chr_data
+    body = (bytes(trainer) if trainer is not None else b"") + prg + chr_data + bytes(misc)
     return header + body
 
 
