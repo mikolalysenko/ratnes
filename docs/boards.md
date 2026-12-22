@@ -1336,6 +1336,35 @@ the MMC3s. *Lines* are the CPU's for the chip's A0 and A1; where there are two, 
   Study Box's page and not in FCEUmm: the RAM at `$5000` and the four nametables. No emulator at hand runs 84 or 100.
   `tests/test_board_exp_lone.py` and `tests/test_board_fcg.py` check all six.
 
+### Multicarts that imitate other boards (`exp_host.rt`, `guise.rt`)
+
+| Mapper | Name | Where it is from |
+|---|---|---|
+| 446 | Mindkids' SMD172B_FPGA | [The wiki's page](https://www.nesdev.org/wiki/NES_2.0_Mapper_446) for the registers and most boards; FCEUmm for submappers 0 and 4 and for what the page leaves open |
+| 468 | BlazePro's multicarts | [The wiki's page](https://www.nesdev.org/wiki/NES_2.0_Mapper_468) for the list of boards; FCEUmm for the registers |
+
+The logic chip of such a cartridge takes the part of the board of the game that is chosen: an MMC1, an MMC3, a VRC6. `guise.rt` has 36 of them. Where
+`ratnes` has the chip already (MMC1, MMC2, MMC3, MMC4, MMC6, FME-7, VRC2, VRC4), the imitation is that chip, with the widths of its registers.
+The VRC1, VRC3, VRC6, VRC7, H3001 and the others are written again there, without their sound, which nobody says that the multicarts have.
+
+- 446 chooses with bits 0 to 4 of `$5000`; bit 7 puts the board on and closes all of `$5000-$5FFF` until a reset. `$5001` and `$5002` are the lines above a
+  game, `$5003` the mask that says which lines are its own (inverted in submapper 2), `$5004` its mirroring and the size of its CHR, bit 2 of
+  `$5005` protects the CHR RAM, bits 0 and 1 choose a page of the PRG RAM, and `$5006` is the outer bank of CHR.
+- The page and FCEUmm differ on 446 in three places. `$08` of submapper 2 is a GNROM on the page and an SUROM in FCEUmm, and `$10` is a VRC6 with
+  exchanged lines (mapper 26) on the page and with straight ones (mapper 24) in FCEUmm; `ratnes` has FCEUmm's, which runs the images. The mask
+  holds for every board here, as on the page, where FCEUmm lays the outer bank over all lines of a BNROM, a CNROM and Konami's latch.
+- 446's ROM is a flash chip, and writes to it do nothing here.
+- 468 chooses with the upper half of `$5700`, whose other bits are the size of the game and its mirroring; `$5701`, `$5601` and, in submapper 1, `$5702` are
+  the lines above it. Submapper 0 has a serial chip at `$5301` and submapper 1 at `$5601`: 16 bytes, which answers a write with one of 512
+  numbers. One multicart looks its games up in that table. What the bytes hold isn't saved with `--save-ram`.
+- In 468's Nanjing board each half of the screen can have its own 4 KiB of CHR RAM. Here the PPU's A9 chooses when A13 rises, as on
+  [mapper 163](https://www.nesdev.org/wiki/INES_Mapper_163); FCEUmm changes it at scanlines 128 and 240.
+- `tests/expected/board-exp-host.txt` has random writes for 91 choices of a board and the banks after them, and FCEUmm's core has the same banks at
+  each look. The core differs from `ratnes` where a game writes bits that the real chip doesn't have (a VRC4 has five for a PRG
+  bank), where a VRC4 gets `$9001`, which changes the mirroring here, where a chip has switched its RAM off, and in a guise of an MMC3 with
+  mapper 189's register, which takes the address for the data when the write is at `$6000-$7FFF`.
+- Not compared with anything: the interrupts, and `$07`, `$0D`, `$0F` and `$10` of 446's submapper 2, which only the page has.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -1374,13 +1403,14 @@ These do, in `Cart::reset`:
 | 181 to 640, the [experimental](#a-few-plain-registers-exp_regsrt) boards with plain registers | Any reset | The registers are 0 again, but 181, 486 and 557 keep theirs, and 640 its four bytes (`UNPINNED`) |
 | 483, 498, 499, 546, 613, 637, 638, the [experimental](#an-mmc1-with-a-register-beside-it-exp_mmc1rt) boards with an MMC1 | Any reset | 483 and 613 go to the next game, and the others' register is 0 again; the MMC1 and the MMC3 keep theirs (`UNPINNED`) |
 | 563, 570, 571, 617, 635, the [experimental](#a-vrc4-or-vrc2-with-something-beside-it-exp_vrcrt) boards with a VRC | Any reset | The register beside the chip is 0 again, and 563's interrupts are off; the chip keeps what it has (`UNPINNED`) |
+| 446, 468, the [experimental](#multicarts-that-imitate-other-boards-exp_hostrt-guisert) multicarts that imitate other boards | Any reset | As at power-on: 446 shows its menu; 468's serial chip keeps its bytes (`UNPINNED`) |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py`, `tests/test_board_exp_vrc.py`, `tests/test_board_exp_lone.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py`, `tests/test_board_exp_vrc.py`, `tests/test_board_exp_lone.py`, `tests/test_board_exp_host.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
