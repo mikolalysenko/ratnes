@@ -707,6 +707,31 @@ the cartridges of 356 and 512 are `Cart::vram`, 4 KiB whatever the header says.
 - `tests/test_board_mmc3vram.py` checks the module against the wiki's tables; no test from hardware covers these boards.
   The game of 512 shows its board, status line and text as it should.
 
+## An MMC3 with one more chip (`crates/cart/src/board/mmc3chip.rt`, `mmc3chip_flash.rt`)
+
+The state (`Mmc3Chip`) is an MMC3, 8 bytes of registers, a timer and a counter; the specification is
+`specs/Mmc3chip.antt`. What a program has changed in a flash chip is in `Cart::vram`, as for mappers 30 and 111, and
+`--save-ram` keeps the whole chip.
+
+| Mapper | Board | Beside the MMC3 |
+|---|---|---|
+| [406](https://www.nesdev.org/wiki/NES_2.0_Mapper_406) | Haradius Zero | PRG ROM is a flash chip, an MX29F040 or, on submapper 1, an AM29F040. The MMC3's A0 is the CPU's A1; on submapper 1 its registers at `$8000` and `$E000` have changed places |
+| [451](https://www.nesdev.org/wiki/NES_2.0_Mapper_451) | Haratyler HG and MP | PRG ROM is an A29040B flash chip. The registers take the address: mirroring at `$A000`, a counter of scanlines at `$C000`, one of four sets of banks at `$E000` |
+| [594](https://www.nesdev.org/wiki/NES_2.0_Mapper_594) | Rinco FSG2 | An 8 KiB page of ROM at `$6000` (`$9000`), a choice of 512 KiB blocks (`$B000`), and at `$5000` a queue of 1,024 bytes for an ADPCM decoder |
+
+- The commands, the 64 KiB sectors, the status bits (DQ7, DQ6, DQ3, DQ2) and the times of the flash chips are those of
+  the [MX29F040C's data sheet](https://makerselectronics.com/wp-content/uploads/2025/05/MX29F040C.pdf). `UNPINNED`:
+  that the AM29F040 and the A29040B do the same beyond their identity, the typical times (9 us, 0.7 s and 4 s, at an
+  NTSC console's clock), and that DQ2 and DQ6 start high.
+- Not here: suspending an erase, naming more sectors within the first 30 us of one, and DQ5, with which a chip may lock
+  up when a byte is programmed that has not been erased. Here such a byte keeps the bits that both have set.
+- 451's MP3 player isn't there: `$6003` is open bus.
+- 594 makes no ADPCM sound yet. The queue empties at two samples to a byte, by an NTSC console's clock, so that programs
+  which wait for bit 6 of `$5001` go on. `UNPINNED`: that clock, the exact count at which the bit falls, `$9001`
+  (its use isn't known), and bits 7 and 6 of `$B000` both set.
+- `tests/test_board_mmc3chip.py` checks the module against the wiki's tables and the data sheet; no test from hardware
+  covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -736,7 +761,7 @@ These do, in `Cart::reset`:
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 

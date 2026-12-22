@@ -1,0 +1,378 @@
+//! Boards around an MMC3 with one more chip beside it: a flash ROM that a program rewrites, or a
+//! queue of sound data for an ADPCM decoder. `mmc3chip_flash.rt` has the flash ROMs.
+//!
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_406 (Haradius Zero)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_451 (Haratyler HG/MP)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_594 (Rinco FSG2)
+//!
+//! | Mapper | 0 | 1 | 2 | 3 | 4 | `timer` | `count` |
+//! |---|---|---|---|---|---|---|---|
+//! | 406, 451 | How far a command has got | 1: reads give the chip's identity | DQ7 and DQ3 while it is busy | The sector being erased | 451: its bank register | CPU cycles that it stays busy | |
+//! | 594 | $9000 | $9001 | $B000 | $5001, bits 7 and 6 | | Fraction of a byte's time | Bytes in the queue |
+//!
+//! No sound comes of 594's queue yet, and 451's MP3 player isn't there: nothing answers at $6003.
+#![dialect(Rust)]
+
+use super::mmc3::Mmc3;
+use super::mmc3multi::own_page;
+use super::{Arrangement, bank_offset, read_chr, write_chr};
+
+pub const PRG_8K: usize = 8192;
+const CHR_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+/// 451's bank register.
+const BANK: usize = 4;
+
+/// The queue is an Am7202A, 1024 bytes long. The decoder is an MSM6585, which takes 4 bits for a
+/// sample, at 4, 8, 16 or 32 kHz. UNPINNED: the console's clock, here an NTSC one, and whether
+/// the flag needs one byte more than the half.
+const QUEUE: u16 = 1024;
+const HALF: u16 = 512;
+const CLOCK: u32 = 1789773;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mmc3ChipKind {
+    M406,
+    /// Submapper 1.
+    M406Swapped,
+    M451,
+    M594,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mmc3Chip {
+    pub kind: Mmc3ChipKind,
+    pub mmc3: Mmc3,
+    pub regs: [u8; 8],
+    pub timer: u32,
+    pub count: u16,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn mmc3chip_kind(mapper: u16, submapper: u8) -> Option<Mmc3ChipKind>
+    ensures sem { result ≡ specs.mmc3chip_kind mapper submapper }
+{
+    match mapper {
+        406 => if submapper == 1 { Some(Mmc3ChipKind::M406Swapped) } else { Some(Mmc3ChipKind::M406) },
+        451 => Some(Mmc3ChipKind::M451),
+        594 => Some(Mmc3ChipKind::M594),
+        _ => None,
+    }
+}
+
+impl Mmc3Chip {
+    /// UNPINNED: the registers at power-on, and that a reset leaves them alone.
+    pub fn new(kind: Mmc3ChipKind) -> Mmc3Chip
+        ensures sem { result ≡ specs.mmc3chip_new kind }
+    {
+        Mmc3Chip { kind, mmc3: Mmc3::new(), regs: [0, 0, 0, 0, 0, 0, 0, 0], timer: 0, count: 0 }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.mmc3chip_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 8 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3chip_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    pub fn set(&mut self, index: usize, value: u8)
+        requires inside { index < 8 }
+        ensures sem { self.new ≡ specs.mmc3chip_set self.old index «value» }
+    {
+        self.regs[index] = value;
+    }
+
+    /// Whether the PRG ROM is a flash chip.
+    pub fn rewritable(&self) -> bool
+        ensures sem { result ≡ specs.mmc3chip_rewritable self.now }
+    {
+        match self.kind {
+            Mmc3ChipKind::M594 => false,
+            _ => true,
+        }
+    }
+
+    // ---- PRG ROM ----
+
+    /// 451: two pages are fixed, and two move together, by PRG A13 and A16.
+    fn page_451(&self, slot: usize) -> usize
+        ensures small { result < 64 }
+        ensures sem { result ≡ specs.mmc3chip_page_451 self.now slot }
+    {
+        let bank = (self.reg(BANK) & 0x01) + (self.reg(BANK) & 0x02) * 4;
+        match slot {
+            0 => 0,
+            1 => 0x10 + bank,
+            2 => 0x20 + bank,
+            _ => 0x30,
+        }
+    }
+
+    /// 594: the first page of the 512 KiB that the MMC3 has, by bits 7 and 6 of $B000.
+    /// UNPINNED: that both bits set are as bit 7 alone.
+    fn first_594(&self) -> usize
+        ensures small { result < 512 }
+        ensures sem { result ≡ specs.mmc3chip_first_594 self.now }
+    {
+        match self.byte(2) & 0xC0 {
+            0x00 => 0,
+            0x40 => 0xC0,
+            _ => 0x100,
+        }
+    }
+
+    /// 594: the page at $6000, in 2 MiB, 512 KiB or 1 MiB from there on.
+    fn low_page(&self) -> usize
+        ensures sem { result ≡ specs.mmc3chip_low_page self.now }
+    {
+        match self.byte(2) & 0xC0 {
+            0x00 => self.reg(0),
+            0x40 => 0xC0 + (self.reg(0) & 0x3F),
+            _ => 0x100 + (self.reg(0) & 0x7F),
+        }
+    }
+
+    /// The 8 KiB page at $8000, $A000, $C000 or $E000 (`slot` 0 to 3).
+    pub fn prg_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.mmc3chip_prg_page self.now slot }
+    {
+        let page = own_page(&self.mmc3, slot);
+        match self.kind {
+            Mmc3ChipKind::M451 => self.page_451(slot),
+            Mmc3ChipKind::M594 => self.first_594() + (page & 0x3F),
+            _ => page,
+        }
+    }
+
+    /// 594 below $8000: ROM, and in bit 6 of $5001 whether the queue is less than half full. The
+    /// other bits keep the high byte of the address, the last on the bus.
+    fn read_594(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3chip_read_594 self.now prg.now addr }
+    {
+        let open = ((addr >> 8) as u8) & 0xBF;
+        if addr >= 0x6000 {
+            if prg.is_empty() {
+                None
+            } else {
+                Some(prg[bank_offset(prg.len(), PRG_8K, self.low_page(), addr)])
+            }
+        } else if (addr & 0xF001) == 0x5001 {
+            if self.count >= HALF { Some(open) } else { Some(open | 0x40) }
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3chip_cpu_read self.now prg.now vram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else if self.rewritable() {
+                Some(self.flash_read(prg, vram, addr))
+            } else {
+                let page = self.prg_page(((addr as usize) >> 13) & 0x03);
+                Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+            }
+        } else if self.rewritable() {
+            None
+        } else {
+            self.read_594(prg, addr)
+        }
+    }
+
+    // ---- CHR ----
+
+    /// The 1 KiB page of CHR. 594: with bits 7 and 6 of $B000 clear PPU A12 picks one of the
+    /// first two 256 KiB; else one 256 KiB serves both halves.
+    fn chr_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.mmc3chip_chr_page self.now addr }
+    {
+        let page = self.mmc3.chr_bank(addr);
+        match self.kind {
+            Mmc3ChipKind::M594 => match self.byte(2) & 0xC0 {
+                0x00 => page + (((addr & 0x1000) >> 4) as usize),
+                0x40 => page + 0x200,
+                _ => page + 0x300,
+            },
+            _ => page,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3chip_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        match self.kind {
+            Mmc3ChipKind::M451 => read_chr(chr, chr_ram, CHR_8K, self.reg(BANK) & 0x01, addr),
+            _ => read_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr),
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.mmc3chip_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        match self.kind {
+            Mmc3ChipKind::M451 => write_chr(chr, chr_ram, CHR_8K, self.reg(BANK) & 0x01, addr, data),
+            _ => write_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr, data),
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.mmc3chip_arrangement self.now }
+    {
+        self.mmc3.arrangement()
+    }
+
+    // ---- Registers ----
+
+    /// The address that 406's MMC3 sees. Its A0 is the CPU's A1; on submapper 1 its registers at
+    /// $8000 and at $E000 have changed places instead.
+    fn wired(&self, addr: u16) -> u16
+        requires high { 32768 ≤ addr }
+        ensures high { 32768 ≤ result }
+        ensures sem { result ≡ specs.mmc3chip_wired self.now addr }
+    {
+        match self.kind {
+            Mmc3ChipKind::M406 => 0x8000 + (addr & 0x6000) + (addr & 0x0002) / 2,
+            Mmc3ChipKind::M406Swapped => match addr & 0xE000 {
+                0x8000 => 0xE000 + (addr & 0x0001),
+                0xE000 => 0x8000 + (addr & 0x0001),
+                _ => addr,
+            },
+            _ => addr,
+        }
+    }
+
+    /// 451: a write to $C000-$DFFF is three on an MMC3, for the scanlines in its low byte.
+    fn count_451(&mut self, prg_ram: &mut [u8], lines: u8)
+        ensures sem { self.new ≡ specs.mmc3chip_count_451 self.old lines }
+        ensures keeps_ram { prg_ram.new ≡ prg_ram.old }
+    {
+        self.mmc3.cpu_write(prg_ram, 0xC000, lines.wrapping_sub(1));
+        self.mmc3.cpu_write(prg_ram, 0xC001, 0);
+        if lines == 0xFF {
+            self.mmc3.cpu_write(prg_ram, 0xE000, 0);
+        } else {
+            self.mmc3.cpu_write(prg_ram, 0xE001, 0);
+        }
+    }
+
+    /// 451's registers take the address, not the data.
+    fn write_451(&mut self, prg_ram: &mut [u8], addr: u16)
+        ensures sem { self.new ≡ specs.mmc3chip_write_451 self.old addr }
+        ensures keeps_ram { prg_ram.new ≡ prg_ram.old }
+    {
+        match addr & 0xE000 {
+            0xA000 => self.mmc3.mirror_horizontal = (addr & 0x0001) != 0,
+            0xC000 => self.count_451(prg_ram, (addr & 0x00FF) as u8),
+            0xE000 => self.set(BANK, (addr & 0x0003) as u8),
+            _ => {}
+        }
+    }
+
+    /// 594's registers, some of them in the place of the MMC3's. A full queue takes no more.
+    fn write_594(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3chip_write_594 self.old addr «data» }
+        ensures keeps_ram { prg_ram.new ≡ prg_ram.old }
+    {
+        match addr & 0xF001 {
+            0x5000 => if self.count < QUEUE { self.count += 1; },
+            0x5001 => {
+                self.count = 0;
+                self.timer = 0;
+                self.set(3, data & 0xC0);
+            }
+            0x9000 => self.set(0, data),
+            0x9001 => self.set(1, data),
+            0xB000 | 0xB001 => self.set(2, data),
+            _ => if addr >= 0x8000 { self.mmc3.cpu_write(prg_ram, addr, data); },
+        }
+    }
+
+    fn write_board(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3chip_write_board self.old addr «data» }
+        ensures keeps_ram { prg_ram.new ≡ prg_ram.old }
+    {
+        match self.kind {
+            Mmc3ChipKind::M451 => self.write_451(prg_ram, addr),
+            Mmc3ChipKind::M594 => self.write_594(prg_ram, addr, data),
+            _ => {
+                if addr >= 0x8000 {
+                    let at = self.wired(addr);
+                    self.mmc3.cpu_write(prg_ram, at, data);
+                }
+            }
+        }
+    }
+
+    /// A write to ROM reaches the flash chip and the registers alike. UNPINNED: that the chip has
+    /// taken its address before a register changes the page.
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], vram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.mmc3chip_cpu_write_board self.old prg.now addr «data» }
+        ensures sem_vram { vram.new ≡ specs.mmc3chip_cpu_write_vram self.old prg.now vram.old addr «data» }
+        ensures keeps_ram { prg_ram.new ≡ prg_ram.old }
+    {
+        if addr >= 0x8000 && self.rewritable() {
+            let at = self.chip_address(prg.len(), addr);
+            self.flash_store(prg, vram, at, data);
+            self.flash_command(at, data);
+        }
+        self.write_board(prg_ram, addr, data);
+    }
+
+    // ---- Time ----
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.mmc3chip_irq self.now }
+    {
+        self.mmc3.irq()
+    }
+
+    /// 594: two samples to a byte, so 2000 bytes a second at 4 kHz.
+    fn clock_594(&mut self)
+        ensures sem { self.new ≡ specs.mmc3chip_clock_594 self.old }
+    {
+        let rate: u32 = match self.byte(3) & 0xC0 {
+            0x00 => 2000,
+            0x40 => 4000,
+            0x80 => 8000,
+            _ => 16000,
+        };
+        let sum = self.timer.wrapping_add(rate);
+        if sum < CLOCK {
+            self.timer = sum;
+        } else {
+            self.timer = sum - CLOCK;
+            if self.count > 0 {
+                self.count -= 1;
+            }
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.mmc3chip_cpu_clock self.old }
+    {
+        if !self.rewritable() {
+            self.clock_594();
+        } else if self.timer > 0 {
+            self.timer -= 1;
+        }
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc3chip_ppu_addr self.old addr }
+    {
+        self.mmc3.ppu_addr(addr);
+    }
+}
