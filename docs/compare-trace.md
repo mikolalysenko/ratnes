@@ -5,6 +5,13 @@
 documentation settles; where documentation settles one, the page is cited and the side it
 supports is stated explicitly.
 
+> **Since 2026-12-22** ratnes's first instruction starts at `PPU: 0, 27`, six dots later than in
+> the traces below, because the way from the release of `/RST` to the first instruction is two CPU
+> cycles longer than the reset sequence (`nes::clock::RELEASE_LEAD`,
+> [`PPU_power_up_state`](https://www.nesdev.org/wiki/PPU_power_up_state)). Mesen's own start is
+> ratnes with `power-on.get-first 1`, so cause 1 is settled: where the PPU stands *is* fixed by
+> the documentation, to within the phase of the dividers.
+
 ## Method
 
 - Tool: `tools/compare/tracediff/` (Python 3 standard library plus `mesen_exec.lua`).

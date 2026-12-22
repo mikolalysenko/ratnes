@@ -765,8 +765,10 @@ gameplay timing):
      RP2C02G) while capturing master clock, M2, and `/DBE` on a logic analyzer/oscilloscope (or
      running coupled Visual 2A03 + Visual 2C02 across all 4 divider phases) to record the exact
      phase mapping and fraction of alignments that produce `03 - -` vs `03 - V`.
-2. **Initial PPU dot when the CPU exits `/RST` (issue #14, not yet a `PowerOn` parameter):**
-   - `ratnes` executes the first reset-vector opcode at PPU dot `(0, 21)` (matching `nestest`),
+2. **Initial PPU dot when the CPU exits `/RST` (settled for a front loader on 2026-12-22 by
+   `nes::clock::RELEASE_LEAD`, see `dot_offset` in `docs/nondeterminism.md`; the text below is
+   from before, when `ratnes` started six dots earlier):**
+   - `ratnes` executed the first reset-vector opcode at PPU dot `(0, 21)` (matching `nestest`),
      whereas Mesen 2.1.1 starts at `(0, 25)` (`docs/compare-leads.md`) and real hardware varies
      across resets (`https://www.nesdev.org/wiki/PPU_power_up_state`). Because the game's boot
      vblank-wait loop advances by 21 dots per iteration, shifting the initial reset dot by ±1 dot

@@ -1028,7 +1028,7 @@ class SearchAttackTests(unittest.TestCase):
                 rom = self.d / f"nes2_{label}.nes"
                 rom.write_bytes(nes2(prg, mapper=0, timing=timing))
                 mv = self.d / f"nes2_{label}.rnm"
-                write_rnm(mv, frames=["f . ........ -"] * 3, region=mv_reg)
+                write_rnm(mv, frames=["f . ........ -"] * 4, region=mv_reg)
                 p = self.search(
                     rom, "--start-movie", mv,
                     "--buttons", "-", "--goal", "eq:0010:01", "--max-depth", 0,
@@ -1719,7 +1719,8 @@ class OnlineSearchAttackTests(unittest.TestCase):
         cls.start3_pal = cls.d / "start3_pal.rnm"
         write_rnm(cls.start3_pal, frames=["f . ........ -"] * 3, region="pal")
         cls.start3_dendy = cls.d / "start3_dendy.rnm"
-        write_rnm(cls.start3_dendy, frames=["f . ........ -"] * 3, region="dendy")
+        # One frame more than the others: a poll for vblank that reads on the flag's own dot loses one.
+        write_rnm(cls.start3_dendy, frames=["f . ........ -"] * 4, region="dendy")
 
     @classmethod
     def tearDownClass(cls):
