@@ -46,7 +46,7 @@ SUPPORTED_MAPPERS = frozenset({
     40, 42, 43, 50, 56, 103, 106, 108, 120, 125, 142, 302, 303, 304, 305, 306, 307, 309, 312, 346,
     347, 357, 368, 415, 416, 522, 535, 538, 539, 548, 554,
     # Multicarts with one latch (crates/cart/src/board/menu.rt).
-    29, 63, 81, 174, 235, 261, 265, 271, 285, 288, 299, 300, 338, 340, 341, 349, 375, 378, 379,
+    29, 63, 81, 174, 214, 217, 235, 261, 265, 271, 285, 288, 299, 300, 338, 340, 341, 349, 375, 378, 379,
     380, 381, 382, 385, 402, 409, 414, 429, 435, 438, 449, 453, 454, 481, 519, 541,
     # Multicarts with an outer register (crates/cart/src/board/outer.rt).
     31, 122, 166, 167, 236, 237, 274, 286, 289, 293, 294, 310, 314, 319, 320, 324, 332, 335,
@@ -61,7 +61,7 @@ SUPPORTED_MAPPERS = frozenset({
     # J.Y. Company's ASIC (crates/cart/src/board/jy.rt).
     35, 90, 209, 211, 281, 282, 295, 358, 363, 386, 387, 388, 397,
     # Around a VRC2 or VRC4 (crates/cart/src/board/vrcclone.rt).
-    183, 252, 253, 266, 272, 273, 298, 308, 362, 384, 398, 447, 448, 450, 520, 524, 525, 527,
+    183, 222, 252, 253, 266, 272, 273, 298, 308, 362, 384, 398, 447, 448, 450, 520, 524, 525, 527,
     528, 529, 530, 542, 544,
     # The 8025 and the AA6023 (crates/cart/src/board/mmc3ext.rt).
     176, 268, 523,
@@ -72,7 +72,7 @@ SUPPORTED_MAPPERS = frozenset({
     # Multicarts around an MMC1 (crates/cart/src/board/mmc1multi.rt).
     297, 323, 374, 404, 461, 543, 550,
     # Boards of one game or one multicart (crates/cart/src/board/lone.rt).
-    55, 233, 283, 331, 352, 354, 360, 400, 433, 452, 551, 553,
+    51, 55, 233, 283, 331, 352, 354, 360, 400, 433, 452, 551, 553,
     # Boards with several chips in one (crates/cart/src/board/multichip.rt).
     14, 116, 351, 556,
     # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).

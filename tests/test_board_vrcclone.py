@@ -23,7 +23,7 @@ A0A1 = [0, 1, 2, 3]
 A2A3 = [0, 4, 8, 12]
 A1A0 = [0, 2, 1, 3]
 A10A11 = [0, 0x400, 0x800, 0xC00]
-LINES = {272: A0A1, 527: A0A1, 530: A0A1, 308: A0A1, 362: A0A1, 398: A0A1, 450: A0A1, 542: A0A1, 298: A1A0, 544: A10A11}
+LINES = {222: A0A1, 272: A0A1, 527: A0A1, 530: A0A1, 308: A0A1, 362: A0A1, 398: A0A1, 450: A0A1, 542: A0A1, 298: A1A0, 544: A10A11}
 
 
 def lines(mapper):
@@ -61,6 +61,8 @@ def on(mapper):
 ROWS = [
     (183, [], PRG, CHR),
     (183, chip(183, (0x9002, 2)), [30, 9, 5, 31], CHR),
+    (222, [], PRG, CHR),
+    (222, ["w 9002 02", "w F000 FF", "w F001 FF", "w F002 FF"], PRG, CHR),
     (252, [], PRG, CHR),
     (253, [], PRG, CHR),
     # 266: the chip's bank at $A000 is the CPU's at $C000, and the other way round.
@@ -181,7 +183,7 @@ class VrcCloneBoard(BoardCase):
 
     def test_vrc2_latch(self):
         """These have a VRC2, which keeps one bit of a write to $6000-$6FFF."""
-        for mapper in (272, 273, 308, 450, 524, 527):
+        for mapper in (222, 272, 273, 308, 450, 524, 527):
             self.assertEqual(self.run_cmds(self.image(mapper), ["w 6000 03", "r 6ABC", "w 6000 02", "r 6000", "r 7000"]),
                              ["01", "00", "--"])
 
@@ -268,7 +270,7 @@ class VrcCloneBoard(BoardCase):
                 with self.subTest(mapper=mapper, way=way):
                     got = self.run_cmds(self.image(mapper), FILL + chip(mapper, (0x9000, way)) + TABLES)
                     self.assertEqual(got, wanted.split())
-        for mapper in (272, 273, 308, 450, 524):
+        for mapper in (222, 272, 273, 308, 450, 524):
             got = self.run_cmds(self.image(mapper), FILL + chip(mapper, (0x9000, 3)) + TABLES)
             self.assertEqual(got, WAYS[1].split(), "a VRC2 has one bit")
 
@@ -375,6 +377,42 @@ class VrcCloneBoard(BoardCase):
                 commands += ["pa 2000", "pa 0000"] * step[0] if isinstance(step, tuple) else [step]
             with self.subTest(run=run):
                 self.assertEqual(self.run_cmds(self.image(272), commands + ["irq"]), [wanted])
+
+    def test_222_irq(self):
+        """The schematic's two 74161: the upper one steps as the lower becomes 15, and brings the interrupt."""
+        def line(*commands):
+            return self.run_cmds(self.image(222), list(commands) + ["irq"])[-1]
+
+        def steps(value):
+            count = 0
+            while value < 0xF0:
+                low = (value + 1) % 16
+                value = (value // 16 + (low == 15)) % 16 * 16 + low
+                count += 1
+            return count
+        self.assertEqual([steps(value) for value in (0xEE, 0xED, 0xEF, 0xE0, 0xDE, 0x00)], [1, 2, 16, 15, 17, 239])
+        for value in (0xEE, 0xED, 0xEF, 0xE0, 0xDE, 0x00):
+            # The prescaler's bit 6 rises after 64 cycles, and then every 128.
+            first = 64 + (steps(value) - 1) * 128
+            start = ["w F000 00", "w F001 %02X" % value, "w F002 00"]
+            for cycles, wanted in ((first - 1, "0"), (first, "1"), (first + 5000, "1")):
+                with self.subTest(value=value, cycles=cycles):
+                    self.assertEqual(line(*start, "clk %d" % cycles), wanted)
+        # Taking it back lets the prescaler go from 0; the upper counter is 15 and comes round after 256 steps.
+        start = ["w F001 EE", "w F002 00", "clk 1000", "w F001 00"]
+        self.assertEqual(line(*start), "0")
+        again = 64 + 255 * 128
+        self.assertEqual((line(*start, "clk %d" % (again - 1)), line(*start, "clk %d" % again)), ("0", "1"))
+        # A value from $F0 on brings it at once, but only as the upper counter becomes 15.
+        self.assertEqual((line("w F001 EF"), line("w F001 F0"), line("w F001 F0", "w F001 FF")), ("0", "1", "0"))
+        # No count while it loads, no load while it counts. A2 to A11 are not looked at.
+        self.assertEqual(line("w F001 EE", "clk 1000"), "0")
+        self.assertEqual(line("w F001 EE", "w FFFE 00", "w F001 00", "clk 64"), "1")
+        self.assertEqual(line("w F001 EE", "w FFFE 00", "w FFFC 00", "clk 1000"), "0")
+        # $F003 is $F001.
+        self.assertEqual(line("w F003 EE", "w F002 00", "clk 64"), "1")
+        self.assertEqual(line("w F003 EE", "w F002 00", "clk 64", "w F003 00"), "0")
+        self.assertEqual(line("w E001 F0"), "0")
 
     def test_273_irq(self):
         """The counter steps at the prescaler's 128 and each 256 later; the line is low for 128."""

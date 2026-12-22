@@ -79,7 +79,8 @@ impl VrcClone {
         match self.kind {
             VrcCloneKind::M298 => high | ((addr >> 1) & 0x0001) | ((addr & 0x0001) << 1),
             VrcCloneKind::M308 | VrcCloneKind::M362 | VrcCloneKind::M398 | VrcCloneKind::M450
-            | VrcCloneKind::M542 | VrcCloneKind::M272 | VrcCloneKind::M527 | VrcCloneKind::M530 => {
+            | VrcCloneKind::M542 | VrcCloneKind::M272 | VrcCloneKind::M527 | VrcCloneKind::M530
+            | VrcCloneKind::M222 => {
                 high | (addr & 0x0003)
             }
             VrcCloneKind::M544 => high | ((addr >> 10) & 0x0003),
@@ -219,6 +220,34 @@ impl VrcClone {
         }
     }
 
+    /// 222's two 74161, whose upper one brings the interrupt as it becomes 15 and holds the
+    /// prescaler, a 4020, at 0 until a write to $F001. `count` after the upper one goes from
+    /// `before` to `after`, both as the top bits of the counter's byte.
+    fn count_222(&self, before: u8, after: u8) -> u16
+        ensures sem { result ≡ specs.vrcclone_count_222 self.now «before» «after» }
+    {
+        if after >= 0xF0 && before < 0xF0 { 0x0200 } else { self.count & 0x007F }
+    }
+
+    /// 222: $F000 and $F002 give A1 to a flip-flop that lets the counter load or count, $F001 takes
+    /// the interrupt back and, while it loads, is the counters' clock.
+    /// UNPINNED: that the change to loading neither loads nor counts, though the counters may see
+    /// an edge of their clock just then.
+    fn write_222(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.vrcclone_write_222 self.old addr «data» }
+    {
+        if (addr & 0xF000) == 0xF000 {
+            if (addr & 0x0001) == 0 {
+                self.regs[1] = ((addr >> 1) & 0x0001) as u8;
+            } else if self.byte(1) == 0 {
+                self.count = self.count_222(self.byte(0), data);
+                self.regs[0] = data;
+            } else {
+                self.count = self.count & 0x007F;
+            }
+        }
+    }
+
     /// What a board keeps for itself of a write, whether or not its chip takes it too.
     fn write_beside(&mut self, addr: u16, data: u8)
         ensures sem { self.new ≡ specs.vrcclone_write_beside self.old addr «data» }
@@ -237,6 +266,7 @@ impl VrcClone {
                 if (addr & 0xF003) == 0xF003 { self.vrc.irq_pending = false; }
             }
             VrcCloneKind::M308 => self.write_308(addr, data),
+            VrcCloneKind::M222 => self.write_222(addr, data),
             VrcCloneKind::M272 => self.write_272(addr, data),
             VrcCloneKind::M273 | VrcCloneKind::M524 => self.write_counter(addr, data),
             VrcCloneKind::M384 | VrcCloneKind::M447 | VrcCloneKind::M448 | VrcCloneKind::M450 => {
@@ -296,10 +326,27 @@ impl VrcClone {
     {
         match self.kind {
             VrcCloneKind::M308 => self.byte(1) != 0 && self.byte(0) == 0 && self.count < 0x0800,
-            VrcCloneKind::M272 => (self.count & 0x0200) != 0,
+            VrcCloneKind::M222 | VrcCloneKind::M272 => (self.count & 0x0200) != 0,
             VrcCloneKind::M273 => self.byte(1) != 0 && self.byte(0) == 0xFF && self.count < 0x0080,
             VrcCloneKind::M524 => (self.count & 0x0400) != 0,
             _ => self.vrc.irq(),
+        }
+    }
+
+    /// 222: the lower 74161 steps when bit 6 of the prescaler rises, so after 64 cycles and then
+    /// every 128, and the upper one when the lower becomes 15: $0D, $0E, $1F, $10.
+    fn clock_222(&mut self)
+        ensures sem { self.new ≡ specs.vrcclone_clock_222 self.old }
+    {
+        if (self.count & 0x0200) == 0 {
+            self.count = self.count.wrapping_add(1) & 0x007F;
+            if self.count == 0x0040 && self.byte(1) != 0 {
+                let before = self.byte(0);
+                let low = before.wrapping_add(1) & 0x0F;
+                let high = if low == 0x0F { before.wrapping_add(0x10) & 0xF0 } else { before & 0xF0 };
+                self.count = self.count_222(before, high);
+                self.regs[0] = high + low;
+            }
         }
     }
 
@@ -315,6 +362,7 @@ impl VrcClone {
                     }
                 }
             }
+            VrcCloneKind::M222 => self.clock_222(),
             // The counter's clock is the prescaler's highest bit.
             VrcCloneKind::M273 => {
                 if self.byte(1) != 0 {

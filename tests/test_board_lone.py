@@ -114,7 +114,7 @@ class LoneBoard(BoardCase):
                 for bank in range(16):
                     bits = dict(zip("ABCD01", "{:04b}01".format(bank)))
                     wanted = [int("".join(bits[c] for c in cell), 2) for cell in row.split()]
-                    if submapper == 0:
+                    if submapper == 1:
                         ways = ["w 7FFF %02X;w BFFF %02X" % (0xED | mode << 4 | other << 1, 0xF0 | bank),
                                 # A write from $C000 on has the first register's bit too, and leaves its other one.
                                 "w 6000 %02X;w C000 %02X" % (other << 1, mode << 4 | bank)]
@@ -127,15 +127,17 @@ class LoneBoard(BoardCase):
                         with self.subTest(submapper=submapper, writes=cmds):
                             got = self.run_cmds(rom_image, FILL + [cmds] + read + TABLES)
                             self.assertEqual([int(v, 16) for v in got[:5]], wanted)
-                            horizontal = across if submapper == 0 else way == 1
+                            horizontal = across if submapper == 1 else way == 1
                             self.assertEqual(got[5:], (HORIZONTAL if horizontal else VERTICAL).split())
 
     def test_51_starts_in_its_menu(self):
         for submapper in (0, 1):
             for cmds in ([], ["w 6000 00;w C000 1D", "rst 0"], ["w 6000 00;w C000 1D", "rst 1"]):
                 self.assertEqual(self.prg(image(51, submapper), cmds), two(0, 1))
-        got = self.run_cmds(image(51, 1), FILL + ["w 6000 10;rst 0"] + TABLES)
-        self.assertEqual(got, HORIZONTAL.split())
+        # The PAL's equation for the mirroring has no reset in it; the other board's register is cleared.
+        for submapper, wanted in ((0, HORIZONTAL), (1, VERTICAL)):
+            got = self.run_cmds(image(51, submapper), FILL + ["w 6000 12;rst 0"] + TABLES)
+            self.assertEqual(got, wanted.split())
         self.assertEqual(self.run_cmds(image(51, prg_ram_shift=7), ["w 6100 02;r 6100"]), ["23"])
 
     def test_452_ram_in_place_of_rom(self):
