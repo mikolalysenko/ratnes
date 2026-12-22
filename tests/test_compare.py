@@ -499,7 +499,8 @@ def _cart_crate_mappers():
             | _match_arm_mappers("board/mmc3chip.rt", "mmc3chip_kind")
             | _match_arm_mappers("lib.rt", "build_vrc5")
             | _match_arm_mappers("board/tilebank.rt", "tilebank_kind")
-            | _match_arm_mappers("lib.rt", "build_pic"))
+            | _match_arm_mappers("lib.rt", "build_pic")
+            | _match_arm_mappers("board/ramcart.rt", "ramcart_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):

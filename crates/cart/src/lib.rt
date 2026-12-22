@@ -179,6 +179,8 @@ pub enum Board {
     Tilebank(board::tilebank::Tilebank),
     /// NROM with a PIC16C54 on the address lines: see `board::pic`.
     Pic(board::pic::Pic),
+    /// RAM cartridges, as a copier's BIOS starts them: see `board::ramcart`.
+    RamCart(board::ramcart::RamCart),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -513,14 +515,26 @@ fn build_tilebank(rom: &Rom) -> Result<Board, CartError>
     }
 }
 
-/// 3D Block's board, or the refusal of a number that no board knows.
+/// 3D Block's board.
 /// https://www.nesdev.org/wiki/NES_2.0_Mapper_355
 fn build_pic(rom: &Rom) -> Result<Board, CartError>
     ensures sem { result ≡ specs.cart_new_pic rom.now }
 {
     match rom.header.mapper {
         355 => Ok(Board::Pic(board::pic::Pic::new())),
-        _ => Err(CartError::UnsupportedMapper(rom.header.mapper)),
+        _ => build_ramcart(rom),
+    }
+}
+
+/// The numbers of the copiers' RAM cartridges, or the refusal of a number that no board knows.
+/// Their pages are listed in `board/ramcart.rt`.
+fn build_ramcart(rom: &Rom) -> Result<Board, CartError>
+    ensures sem { result ≡ specs.cart_new_ramcart rom.now }
+{
+    let h = &rom.header;
+    match board::ramcart::ramcart_kind(h.mapper, h.submapper) {
+        Some(kind) => Ok(Board::RamCart(board::ramcart::RamCart::new(kind, rom))),
+        None => Err(CartError::UnsupportedMapper(h.mapper)),
     }
 }
 
@@ -587,7 +601,10 @@ fn initial_prg_ram_len(rom: &Rom) -> usize
         sat_add_usize(rom.header.prg_ram, rom.header.prg_nvram)
     };
     let least = least_prg_ram(rom.header.mapper);
-    if !rom.header.nes2 && total < least {
+    if board::ramcart::is_ramcart(rom.header.mapper, rom.header.submapper) && total < board::ramcart::RAM_BYTES {
+        // Two RAMs, which the disk drive filled: `board/ramcart.rt`.
+        board::ramcart::RAM_BYTES
+    } else if !rom.header.nes2 && total < least {
         least
     } else if !rom.trainer.is_empty() && total < 0x1200 {
         // A 512-byte trainer loads at $7000-$71FF (offset 0x1000..0x1200 in PRG RAM).
@@ -606,7 +623,9 @@ fn initial_chr_ram_len(rom: &Rom) -> usize
     // CPROM hardware always has 16 KiB of CHR RAM and mapper 96's 32 KiB, which iNES 1.0
     // cannot declare. https://www.nesdev.org/wiki/CPROM,
     // https://www.nesdev.org/wiki/INES_Mapper_096
-    if rom.header.mapper == 13 && !rom.header.nes2 && total < 16384 {
+    if board::ramcart::is_ramcart(rom.header.mapper, rom.header.submapper) {
+        board::ramcart::CHR_BYTES
+    } else if rom.header.mapper == 13 && !rom.header.nes2 && total < 16384 {
         16384
     } else if (rom.header.mapper == 96 || rom.header.mapper == 30) && !rom.header.nes2 && total < 32768 {
         32768
@@ -654,6 +673,9 @@ fn initial_vram_len(rom: &Rom) -> usize
         board::vrc5::QTRAM
     } else if board::tilebank::has_vram(rom.header.mapper) {
         board::tilebank::ATTRIBUTES
+    } else if board::ramcart::is_ramcart(rom.header.mapper, rom.header.submapper) {
+        // PRG memory, as for a flash chip.
+        board::ntbank_flash::FLASH_VRAM
     } else {
         match rom.header.mirroring {
             Mirroring::FourScreen => 4096,
@@ -738,6 +760,7 @@ fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], addr: u16, data:
         Board::Tilebank(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3Chip(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Jy(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::RamCart(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::VrcClone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
@@ -756,6 +779,7 @@ fn ppu_write_low_ciram(board: &Board, ciram: &mut [u8; 2048], addr: u16, data: u
         Board::Ntbank(b) => b.ppu_write_ciram(ciram, addr, data),
         Board::Jy(b) => b.ppu_write_ciram(ciram, addr, data),
         Board::VrcClone(b) => b.ppu_write_ciram(ciram, addr, data),
+        Board::RamCart(b) => b.ppu_write_ciram(ciram, addr, data),
         _ => {}
     }
 }
@@ -862,6 +886,7 @@ impl Cart {
             Board::Tilebank(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Mmc3Chip(b) => b.cpu_read(&self.rom.prg, &self.vram, addr),
             Board::Jy(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::RamCart(b) => b.cpu_read(&self.rom, &self.prg_ram, &self.vram, addr),
             Board::VrcClone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
             Board::Mmc3Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
@@ -875,9 +900,9 @@ impl Cart {
     /// Side-effecting post-read hook for boards that acknowledge reads on the
     /// CPU bus (MMC5 `$5204` clears IRQ pending; `$FFFA`/`$FFFB` clears in-frame
     /// and IRQ pending; Namco 163 `$4800` moves its address on; 234 and GTROM latch `bus`, the
-    /// byte that was read or what was left on the bus; 383 keeps an address line, 560 that it was a read, and 355's chip sees
-    /// the address). Leaves `rom`
-    /// and every other board unchanged.
+    /// byte that was read or what was left on the bus; 383 keeps an address line, 560
+    /// that it was a read, 355's chip sees the address, and a RAM cartridge's start goes on).
+    /// Leaves `rom` and every other board unchanged.
     /// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
     /// https://www.nesdev.org/wiki/Namco_163_audio
     /// https://www.nesdev.org/wiki/INES_Mapper_234
@@ -900,6 +925,7 @@ impl Cart {
             Board::Mmc3Port(b) => b.cpu_read_ack(addr),
             Board::Tilebank(b) => b.cpu_read_ack(addr),
             Board::Pic(b) => b.see(addr),
+            Board::RamCart(b) => b.cpu_read_ack(addr),
             Board::Mmc3Chip(b) => b.after_read(&mut self.vram, addr),
             _ => {}
         }
@@ -978,6 +1004,11 @@ impl Cart {
                 b.cpu_write_reg(addr, data);
             }
             Board::Jy(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::RamCart(b) => {
+                b.cpu_write_ram(&self.rom, &mut self.prg_ram, addr, data);
+                b.cpu_write_vram(&self.rom, &mut self.vram, addr, data);
+                b.cpu_write_reg(addr, data);
+            }
             Board::VrcClone(b) => {
                 b.cpu_write_vram(&mut self.vram, addr, data);
                 b.cpu_write(&mut self.prg_ram, addr, data);
@@ -1029,7 +1060,7 @@ impl Cart {
     }
 
     /// What the PPU reads at `addr` ($0000-$3FFF) from every board but those of `ntbank`,
-    /// `jy`, `vrcclone`, `mmc3vram`, `vrc5` and `tilebank`, which can have other memory there or that RAM among the tiles.
+    /// `jy`, `vrcclone`, `mmc3vram`, `vrc5`, `tilebank` and `ramcart`, which can have other memory there or that RAM among the tiles.
     fn plain_read(&self, addr: u16, ciram: &[u8; 2048]) -> u8
         ensures sem { result ≡ specs.cart_plain_read self.now addr ciram.now }
     {
@@ -1063,6 +1094,7 @@ impl Cart {
             Board::Mmc3Vram(b) => b.ppu_read(&self.rom.prg, &self.rom.chr, &self.chr_ram, &self.vram, ciram, addr),
             Board::Vrc5(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
             Board::Tilebank(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, &self.vram, ciram, addr),
+            Board::RamCart(b) => b.ppu_read(&self.rom.chr, &self.chr_ram, ciram, addr),
             _ => self.plain_read(addr, ciram),
         };
         match &mut self.board {
@@ -1070,6 +1102,7 @@ impl Cart {
             Board::Paged(b) => b.ppu_read_step(addr),
             Board::Mmc3Clone(b) => b.ppu_read_step(addr),
             Board::Jy(b) => b.ppu_read_step(addr),
+            Board::RamCart(b) => b.ppu_read_step(addr),
             Board::Mmc5(b) => b.ppu_read_step(addr, &mut self.vram),
             Board::Vrc5(b) => b.ppu_read_step(addr, &self.vram),
             Board::Tilebank(b) => b.ppu_read_step(addr, &self.vram),
@@ -1125,6 +1158,9 @@ impl Cart {
             b.ppu_write_nt(addr, data, ciram, &mut self.vram);
         } else if let Board::Tilebank(b) = &self.board {
             b.ppu_write_nt(addr, data, ciram, &mut self.vram);
+        } else if let Board::RamCart(b) = &self.board {
+            b.ppu_write_chr(&self.rom.chr, &mut self.chr_ram, addr, data);
+            b.ppu_write_ciram(ciram, addr, data);
         } else if (match self.rom.header.mirroring {
             Mirroring::FourScreen => true,
             _ => false,
@@ -1159,6 +1195,7 @@ impl Cart {
             Board::Mmc3Chip(b) => b.ppu_addr(addr),
             Board::Tilebank(b) => b.ppu_addr(addr),
             Board::Jy(b) => b.ppu_addr(addr),
+            Board::RamCart(b) => b.ppu_addr(addr),
             Board::VrcClone(b) => b.ppu_addr(addr),
             Board::Mmc3Multi(b) => b.ppu_addr(addr),
             Board::Event(b) => b.ppu_addr(addr),
@@ -1199,6 +1236,7 @@ impl Cart {
             Board::Pic(b) => b.cpu_clock(&self.rom.misc),
             Board::Mmc3Chip(b) => b.cpu_clock(),
             Board::Jy(b) => b.cpu_clock(),
+            Board::RamCart(b) => b.cpu_clock(),
             Board::VrcClone(b) => b.cpu_clock(),
             Board::Mmc3Multi(b) => b.cpu_clock(),
             Board::Event(b) => b.cpu_clock(),
@@ -1227,6 +1265,7 @@ impl Cart {
             Board::MultiChip(b) => b.reset(),
             Board::Mmc3Vram(b) => b.reset(),
             Board::Tilebank(b) => b.reset(),
+            Board::RamCart(b) => b.reset(),
             Board::Mmc3Multi(b) => b.reset(),
             Board::Event(b) => b.reset(lockout),
             Board::Multi(b) => b.reset(),
@@ -1261,6 +1300,7 @@ impl Cart {
             Board::Pic(b) => b.irq(),
             Board::Mmc3Chip(b) => b.irq(),
             Board::Jy(b) => b.irq(),
+            Board::RamCart(b) => b.irq(),
             Board::VrcClone(b) => b.irq(),
             Board::Mmc3Multi(b) => b.irq(),
             Board::Event(b) => b.irq(),
@@ -1322,6 +1362,7 @@ impl Cart {
             Board::Tilebank(b) => b.arrangement(),
             Board::Mmc3Chip(b) => b.arrangement(),
             Board::Jy(b) => b.arrangement(),
+            Board::RamCart(b) => b.arrangement(),
             Board::VrcClone(b) => b.arrangement(),
             Board::Mmc3Multi(b) => b.arrangement(),
             Board::Multi(b) => b.arrangement(self.rom.header.mirroring),
