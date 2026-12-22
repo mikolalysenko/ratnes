@@ -80,6 +80,9 @@ ratnes run game.nes --movie run.fm2 \
   --split start=press-any:T --split end=ram:eq:0770:02,eq:075F:07 \
   --interval start..end --time
 
+# Judge a run by a category file (ROM, region, events, input rules, claimed time)
+python3 tools/speedrun verify game.nes run.fm2 --category any.json --claim 4:56.611
+
 # Verified local exhaustive search (or add --beam N --score ... for heuristic search)
 ratnes search game.nes --start-movie prefix.rnm --start-frames 195 \
   --buttons -,R,RB,RA,RBA,A,B,L --goal ge:006D+0086:0029 --avoid eq:000E:0B \
@@ -111,7 +114,7 @@ To verify the independent Lean 4 CPU model locally: `python3 tools/lean/export.p
 ## Documentation
 
 - **Model & hardware:** [design.md](docs/design.md) · [properties.md](docs/properties.md) · [nondeterminism.md](docs/nondeterminism.md) · [boards.md](docs/boards.md) · [disk-system.md](docs/disk-system.md) · [vs-system.md](docs/vs-system.md) · [game-analysis.md](docs/game-analysis.md)
-- **Speedrun research & tools:** [timing.md](docs/timing.md) · [search.md](docs/search.md) · [movie-format.md](docs/movie-format.md) · [savestate-format.md](docs/savestate-format.md) · [serve.md](docs/serve.md) · [tools/play](tools/play/README.md)
+- **Speedrun research & tools:** [timing.md](docs/timing.md) · [speedrun.md](docs/speedrun.md) · [search.md](docs/search.md) · [movie-format.md](docs/movie-format.md) · [savestate-format.md](docs/savestate-format.md) · [serve.md](docs/serve.md) · [tools/play](tools/play/README.md)
 - ***Super Mario Bros.*:** [optimality.md](docs/optimality.md) · [mario-proofs.md](docs/mario-proofs.md) · [lift-gap.md](docs/lift-gap.md) · [lift-attack.md](docs/lift-attack.md) · [mario-coverage.md](docs/mario-coverage.md)
 - **Accuracy & benchmarks:** [comparison.md](docs/comparison.md) · [compare-sweep.md](docs/compare-sweep.md) · [test-roms.md](docs/test-roms.md) · [pinning.md](docs/pinning.md) · [corpus.md](docs/corpus.md)
 - **Proofs & specs:** [proving.md](docs/proving.md) · [semantics.md](docs/semantics.md) · [semantics-r1.md](docs/semantics-r1.md) · [semantics-lift.md](docs/semantics-lift.md) · [semantics-search.md](docs/semantics-search.md) · [lean.md](docs/lean.md)

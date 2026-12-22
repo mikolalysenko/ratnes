@@ -2,6 +2,7 @@
 
 `ratnes run` can mark named events during a run and report the exact elapsed
 frames, master clocks, and rational time between any two of them.
+[speedrun.md](speedrun.md) describes a tool that judges whole runs with it.
 
 ## Command
 
