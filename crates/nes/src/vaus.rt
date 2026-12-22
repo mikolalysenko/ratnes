@@ -1,0 +1,162 @@
+//! Taito's Arkanoid controller, the "Vaus": a knob, whose position a converter turns into a
+//! count, and a button. It stands outside the console: a host calls `Vaus::clock` once after
+//! every CPU cycle and gives `Vaus::lines` to the next `Nes::cycle_lines`.
+//! https://www.nesdev.org/wiki/Arkanoid_controller
+#![dialect(Rust)]
+
+/// Where the controller is plugged in. The NES version puts the button on D3 and the position on
+/// D4 of its port; the Famicom version, on the expansion port, puts them on D1 of $4016 and D1 of
+/// $4017. https://www.nesdev.org/wiki/Arkanoid_controller#Output_($4016/$4017_read)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Socket {
+    Port1,
+    Port2,
+    Expansion,
+}
+
+/// What the player does to the controller during one cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Knob {
+    /// The count that a conversion reaches with the knob here. The converter's bits 8-1 are what
+    /// a game reads.
+    pub position: u16,
+    pub fire: bool,
+}
+
+/// The controller's 4040 counter, its shift register and its two timers.
+/// https://www.nesdev.org/wiki/Arkanoid_controller#Hardware
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Vaus {
+    pub socket: Socket,
+    /// CPU cycles that the inner timer takes: a trimmer inside the controller sets it, so it is
+    /// a parameter.
+    pub period: u16,
+    pub shift: u8,
+    /// The 12-bit counter. OUT0 clears it for as long as it is high.
+    pub count: u16,
+    /// Whether the outer timer runs, which is also what lets the inner one run.
+    pub converting: bool,
+    /// Times that the inner timer has expired in this conversion: the outer timer's clock.
+    pub expired: u16,
+    /// CPU cycles until the inner timer next expires.
+    pub wait: u16,
+    /// OUT0 and the port's /OE (asserted = true) as they were in the last cycle.
+    pub strobe: bool,
+    pub selected: bool,
+}
+
+/// CPU cycles per count of a controller as it left the factory. UNPINNED: the page gives "up to
+/// 7 ms" for a conversion and $FC for the largest 8-bit value seen, 12,500 cycles for 504 counts.
+/// https://www.nesdev.org/wiki/Arkanoid_controller
+pub const PERIOD: u16 = 25;
+
+impl Vaus {
+    /// UNPINNED: the shift register and the counter at power-on, taken as zero.
+    pub fn power_on(socket: Socket, period: u16) -> Vaus
+        ensures sem { result ≡ specs.vaus_power_on socket period }
+    {
+        Vaus {
+            socket,
+            period,
+            shift: 0,
+            count: 0,
+            converting: false,
+            expired: 0,
+            wait: 0,
+            strobe: false,
+            selected: false,
+        }
+    }
+
+    /// The levels on D1-D4 of each port. The position comes inverted, highest bit first; the
+    /// button is wired straight through.
+    pub fn lines(&self, fire: bool) -> [u8; 2]
+        ensures sem { result ≡ specs.vaus_lines self.now fire }
+    {
+        let low = self.shift & 0x80 == 0;
+        match self.socket {
+            Socket::Port1 => [pair(fire, low), 0],
+            Socket::Port2 => [0, pair(fire, low)],
+            Socket::Expansion => [if fire { 0x02 } else { 0 }, if low { 0x02 } else { 0 }],
+        }
+    }
+
+    /// One CPU cycle, with OUT0 and the ports' /OE mask (bit 0 = $4016, bit 1 = $4017) as the
+    /// cycle left them.
+    pub fn clock(&mut self, knob: Knob, out0: bool, oe: u8)
+        ensures sem { self.new ≡ specs.vaus_clock self.old knob out0 oe }
+    {
+        self.select(oe);
+        self.count(out0);
+        self.convert(knob.position, out0);
+        self.strobe = out0;
+    }
+
+    /// Whether the mask has the /OE of this controller's port.
+    fn is_selected(&self, oe: u8) -> bool
+        ensures sem { result ≡ specs.vaus_selected self.now oe }
+    {
+        match self.socket {
+            Socket::Port1 => oe & 1 != 0,
+            _ => oe & 2 != 0,
+        }
+    }
+
+    /// The end of a read shifts the register, and the counter's lowest bit comes in behind.
+    /// https://www.nesdev.org/wiki/Arkanoid_controller#Output_($4016/$4017_read)
+    fn select(&mut self, oe: u8)
+        ensures sem { self.new ≡ specs.vaus_select self.old oe }
+    {
+        let selected = self.is_selected(oe);
+        if self.selected && !selected {
+            self.shift = ((self.shift & 0x7F) << 1) | (self.count & 1) as u8;
+        }
+        self.selected = selected;
+    }
+
+    /// The timers and the counter. A rising edge of OUT0 starts them if they rest; one during a
+    /// conversion does not start it again, though OUT0 does clear the counter.
+    /// https://www.nesdev.org/wiki/Arkanoid_controller#Conversion
+    fn count(&mut self, out0: bool)
+        ensures sem { self.new ≡ specs.vaus_count self.old out0 }
+    {
+        if !self.converting {
+            if out0 && !self.strobe {
+                self.converting = true;
+                self.expired = 0;
+                self.wait = self.period;
+            }
+        } else if self.wait > 1 {
+            self.wait -= 1;
+        } else {
+            self.wait = self.period;
+            self.count = self.count.wrapping_add(1) & 0xFFF;
+            if self.expired < 0xFFFF {
+                self.expired += 1;
+            }
+        }
+        if out0 {
+            self.count = 0;
+        }
+    }
+
+    /// The outer timer's end: it stops the inner one and latches bits 8-1 of the counter. It
+    /// cannot end while OUT0 is high.
+    fn convert(&mut self, position: u16, out0: bool)
+        ensures sem { self.new ≡ specs.vaus_convert self.old position out0 }
+    {
+        if self.converting && !out0 && self.expired >= position {
+            self.converting = false;
+            self.shift = (self.count >> 1) as u8;
+        }
+    }
+}
+
+/// The NES version's two lines: D3 for the button, D4 for the position.
+fn pair(fire: bool, position: bool) -> u8
+    ensures sem { result ≡ specs.vaus_pair fire position }
+{
+    let button = if fire { 0x08 } else { 0 };
+    let level = if position { 0x10 } else { 0 };
+    button | level
+}

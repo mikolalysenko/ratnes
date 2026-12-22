@@ -1,0 +1,83 @@
+-- Specification of Taito's Arkanoid controller, the "Vaus": a counter, a shift register and two timers.
+-- https://www.nesdev.org/wiki/Arkanoid_controller
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌
+from Rattle.nes.types use vaus-Knob as Knob, vaus-Socket as Socket, vaus-Vaus as Vaus
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌*◌, ◌/◌
+from std.List use [], ◌∷◌
+
+abbrev pub vaus_power_on : Socket → (period : ℕ) → Vaus
+vaus_power_on socket period = record {
+  socket = socket;
+  period = period;
+  shift = 0;
+  count = 0;
+  converting = false;
+  expired = 0;
+  wait = 0;
+  strobe = false;
+  selected = false;
+}
+
+-- The NES version's two lines: D3 for the button, D4 for the position.
+abbrev pub vaus_pair : (fire position : Bool) → ℕ
+vaus_pair fire position = bit_or (cond fire 8 0) (cond position 16 0)
+
+-- The levels on D1-D4 of the two ports. The position comes inverted, highest bit first.
+abbrev pub vaus_lines : Vaus → (fire : Bool) → List ℕ
+vaus_lines v fire =
+  let low = eqb (bit_and v.shift 128) 0 in
+  elim v.socket [
+    Socket.Port1 ↦ vaus_pair fire low ∷ 0 ∷ []
+    | Socket.Port2 ↦ 0 ∷ vaus_pair fire low ∷ []
+    | Socket.Expansion ↦ cond fire 2 0 ∷ cond low 2 0 ∷ []
+  ]
+
+-- Whether the /OE mask has this controller's port.
+abbrev pub vaus_selected : Vaus → (oe : ℕ) → Bool
+vaus_selected v oe =
+  elim v.socket [
+    Socket.Port1 ↦ not (eqb (bit_and oe 1) 0)
+    | _ ↦ not (eqb (bit_and oe 2) 0)
+  ]
+
+-- The end of a read shifts the register, and the counter's lowest bit comes in behind.
+abbrev pub vaus_select : Vaus → (oe : ℕ) → Vaus
+vaus_select v oe =
+  let now = vaus_selected v oe in
+  record v {
+    shift = cond (v.selected && not now)
+      (bit_or (bit_and v.shift 127 * 2) (bit_and v.count 1 % 256))
+      v.shift;
+    selected = now;
+  }
+
+-- The timers and the counter. OUT0's rising edge starts them if they rest, and OUT0 clears the
+-- counter for as long as it is high.
+abbrev pub vaus_count : Vaus → (out0 : Bool) → Vaus
+vaus_count v out0 =
+  let starts = out0 && not v.strobe in
+  let next : Vaus =
+    cond (not v.converting)
+      (cond starts (record v { converting = true; expired = 0; wait = v.period }) v)
+      (cond (ltb 1 v.wait)
+        (record v { wait = v.wait - 1 })
+        (record v {
+          wait = v.period;
+          count = bit_and ((v.count + 1) % 65536) 4095;
+          expired = cond (ltb v.expired 65535) (v.expired + 1) v.expired;
+        })) in
+  record next { count = cond out0 0 next.count }
+
+-- The outer timer's end stops the inner one and latches bits 8-1 of the counter.
+abbrev pub vaus_convert : Vaus → (position : ℕ) → (out0 : Bool) → Vaus
+vaus_convert v position out0 =
+  cond (v.converting && not out0 && leb position v.expired)
+    (record v { converting = false; shift = (v.count / 2) % 256 })
+    v
+
+-- One CPU cycle.
+abbrev pub vaus_clock : Vaus → Knob → (out0 : Bool) → (oe : ℕ) → Vaus
+vaus_clock v knob out0 oe =
+  record (vaus_convert (vaus_count (vaus_select v oe) out0) knob.position out0) { strobe = out0 }

@@ -1,0 +1,288 @@
+-- One console cycle with a device that drives data lines D1-D4 of a controller port.
+--
+-- A standard controller drives D0 alone, and `NesCycle.antt` describes the console with nothing on
+-- the other lines. This file says the same with levels on them, `lines`, one byte a port. The two
+-- agree when every line is low: `nes_cycle_lines_body_zero`, at the end.
+--
+-- https://www.nesdev.org/wiki/Controller_port_pinout
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.apu.specs use apu_clock, apu_dmc_request, apu_irq, apu_levels, apu_reset
+from Rattle.cart.specs.Cart use cart_cpu_clock, cart_irq, cart_reset
+from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.nes.specs.Clock use cpu_div, is_pal, timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_for_spec
+from Rattle.nes.specs.Dma use
+    dma_finish_dmc_read, dma_finish_oam_read, dma_record_bus, dma_reset, dma_step
+from Rattle.nes.specs.MemoryMap use core_of
+from Rattle.nes.specs.NesCycle use
+    CpuClockOf, CpuPinsOf, is_cpu_owner, nes_cycle_body, nes_cycle_post, opt_is_some,
+    perform_bus_access_spec, read_cpu_spec, read_dma_bus_spec, refresh_status_sprites_spec,
+    run_ppu_spec, update_dmc_after_apu_spec, write_spec
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_tick
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as BusOwner
+from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_reset
+from Rattle.ppu.specs.Registers use reg_write
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌||◌
+from native.Bits use bit_or-zero
+from native.List use get_or
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ap, subst, ◌∙◌
+
+-- No device on the lines beside the standard controllers'.
+abbrev pub no_lines : List ℕ
+no_lines = 0 ∷ 0 ∷ []
+
+-- The levels on D1-D4 of the port whose /OE a read asserted: `oe` is 1 for $4016, 2 for $4017 and
+-- 0 for a read of anything else. D5-D7 are not wired to the ports: the bus keeps its old bits there.
+abbrev pub port_lines : (lines : List ℕ) → (oe : ℕ) → ℕ
+port_lines lines oe =
+  cond (eqb oe 0) 0 (bit_and (get_or lines (cond (eqb oe 1) 0 1) 0) 30)
+
+-- `Nes::read_cpu` followed by `Nes::drive_lines`.
+abbrev pub read_cpu_lines : Nes → ℕ → Input → (lines : List ℕ) → (Nes × ℕ × ℕ)
+read_cpu_lines nes addr input lines =
+  let r = read_cpu_spec nes addr input in
+  let driven = port_lines lines r.2 in
+  (record r.0 { bus = bit_or r.0.bus driven }, bit_or r.1 driven, r.2)
+
+-- `Nes::read_dma_bus` followed by `Nes::drive_lines`.
+abbrev pub read_dma_bus_lines :
+    Nes → ℕ → ℕ → Input → Bool → (lines : List ℕ) → (Nes × ℕ × ℕ × ℕ)
+read_dma_bus_lines nes dma_addr cpu_addr input is_dmc lines =
+  let r = read_dma_bus_spec nes dma_addr cpu_addr input is_dmc in
+  let driven = port_lines lines r.2 in
+  (record r.0 { bus = bit_or r.0.bus driven }, bit_or r.1 driven, r.2, r.3)
+
+-- `perform_bus_access_spec` with levels on the lines.
+abbrev pub perform_bus_access_lines_spec :
+    Nes → BusOwner → ℕ → ℕ → Bool → Input → (lines : List ℕ) → (Nes × ℕ)
+perform_bus_access_lines_spec nes owner cpu_addr cpu_data cpu_write input lines =
+  let res : (Nes × ℕ × ℕ) = elim owner [
+    BusOwner.Cpu ↦
+      cond cpu_write
+        (let n1 = write_spec nes cpu_addr cpu_data input in
+         (record n1 { dma = dma_record_bus n1.dma cpu_addr true }, 0, cpu_data))
+        (let r = read_cpu_lines nes cpu_addr input lines in
+         (record r.0 { internal_bus = r.1; dma = dma_record_bus r.0.dma cpu_addr false },
+          r.2, r.1))
+    | BusOwner.HaltRepeat ↦
+      cond (is_pal nes.region && leb 8192 cpu_addr && ltb cpu_addr 16416)
+        (record nes { dma = dma_record_bus nes.dma cpu_addr false }, 0, nes.bus)
+        (let r = read_cpu_lines nes cpu_addr input lines in
+         (record r.0 { dma = dma_record_bus r.0.dma cpu_addr false }, r.2, r.1))
+    | BusOwner.OamRead addr ↦
+      let r = read_dma_bus_lines nes addr cpu_addr input false lines in
+      (record r.0 { dma = dma_finish_oam_read (dma_record_bus r.0.dma r.3 false) r.1 },
+       r.2, r.1)
+    | BusOwner.OamWrite byte ↦
+      let rp = reg_write nes.ppu 4 byte nes.cart in
+      (record nes {
+         bus = byte;
+         ppu = rp.0;
+         cart = rp.1;
+         dma = dma_record_bus nes.dma 8196 true;
+       }, 0, byte)
+    | BusOwner.DmcRead addr ↦
+      let r = read_dma_bus_lines nes addr cpu_addr input true lines in
+      (record r.0 { dma = dma_record_bus (dma_finish_dmc_read r.0.dma) r.3 false },
+       r.2, r.1)
+  ] in
+  (record res.0 { ports = ports_finish_bus res.0.ports res.1 input.pads }, res.2)
+
+-- `nes_cycle_body` from the bus access on: `out1` is the picture up to the access, and `r2` is
+-- what the access left and returned.
+abbrev pub nes_cycle_rest :
+    Nes → Pins → Input → (out1 : Output) → (r2 : Nes × ℕ) → (Nes × Output × ℕ × Lines × ℕ × ℕ)
+nes_cycle_rest old pins1 input out1 r2 =
+  let t = timing_spec old.region in
+  let d_step = dma_step old.dma pins1.write old.apu.odd_cycle in
+  let owner = d_step.1 in
+  let status_read = is_ppu_status_read_for_spec old.region owner pins1.write pins1.addr in
+  let r3 = run_ppu_spec r2.0 t.lines_at out1 in
+  let r4 : (Nes × ℕ) = cond status_read
+    (refresh_status_sprites_spec r3.0 owner r2.1)
+    (r3.0, r2.1) in
+  let nmi = ppu_nmi r4.0.ppu in
+  let cart_irq_v = cart_irq r4.0.cart in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let n5 = r5.0 in
+  let n6 = record n5 {
+    clock = record n5.clock { ppu_wait = n5.clock.ppu_wait - t.cpu_div };
+    counters = record n5.counters {
+      master = (n5.counters.master + t.cpu_div) % 2 ^ 64;
+      cycles = (n5.counters.cycles + 1) % 2 ^ 64;
+    };
+  } in
+  let irq = apu_irq n6.apu || cart_irq_v in
+  let dmc_before = apu_dmc_request n6.apu in
+  let buf_before = opt_is_some n6.apu.dmc.sample_buffer in
+  let bits_before = n6.apu.dmc.bits_remaining in
+  let p_ticked = ports_tick n6.ports n6.apu.odd_cycle input.pads in
+  let a_clocked = apu_clock n6.apu in
+  let n7 = update_dmc_after_apu_spec
+    (record n6 { ports = p_ticked; apu = a_clocked })
+    dmc_before buf_before bits_before in
+  let c_clocked = cart_cpu_clock n7.cart in
+  let out_final = record r5.1 {
+    audio = cond r5.1.want_audio (r5.1.audio ++ (apu_levels n7.apu ∷ [])) r5.1.audio;
+  } in
+  let do_reset = input.reset && not n7.reset_held in
+  let n8 = record n7 {
+    cart = cond do_reset (cart_reset c_clocked n7.ppu.reset_wired) c_clocked;
+    ppu = cond do_reset (ppu_reset n7.ppu) n7.ppu;
+    apu = cond do_reset (apu_reset n7.apu) n7.apu;
+    dma = cond do_reset (dma_reset n7.dma) n7.dma;
+    reset_held = input.reset;
+  } in
+  let rdy : Bool = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ] in
+  let lines : Lines = record { irq = irq; nmi = nmi; rdy = rdy; reset = input.reset } in
+  let df = (n8.ppu.frame + 2 ^ 64 - old.ppu.frame) % 2 ^ 64 in
+  let dv = (n8.ppu.vblanks + 2 ^ 64 - old.ppu.vblanks) % 2 ^ 64 in
+  (n8, out_final, r4.1, lines, df, dv)
+
+-- `nes_cycle_body` with levels on the lines.
+abbrev pub nes_cycle_lines_body :
+    Nes → Pins → Bool → Input → (lines : List ℕ) → Output → (Nes × Output × ℕ × Lines × ℕ × ℕ)
+nes_cycle_lines_body old pins1 cw2 input lines out =
+  let t = timing_spec old.region in
+  let d_step = dma_step old.dma pins1.write old.apu.odd_cycle in
+  let owner = d_step.1 in
+  let n0 = record old { dma = d_step.0 } in
+  let is_write : Bool = elim owner [
+    BusOwner.Cpu ↦ pins1.write
+    | BusOwner.OamWrite _ ↦ true
+    | _ ↦ false
+  ] in
+  let at = cond is_write t.write_at t.read_at in
+  let r1 = run_ppu_spec n0 at out in
+  nes_cycle_rest old pins1 input r1.1
+    (perform_bus_access_lines_spec r1.0 owner pins1.addr pins1.«data» cw2 input lines)
+
+-- `perform_bus_access_pins_exact` with levels on the lines.
+abbrev pub perform_bus_access_lines_pins_exact :
+    Nes → BusOwner → ℕ → ℕ → Input → (lines : List ℕ) → Nes → ℕ → Type 0
+perform_bus_access_lines_pins_exact old owner cpu_addr cpu_data input lines new result =
+  (is_cpu_owner owner ≡ true)
+  → (p2 : Pins) × CpuPinsOf old.cpu p2
+    × ((new, result) ≡ perform_bus_access_lines_spec old owner cpu_addr cpu_data p2.write input lines)
+
+-- `nes_cycle_post` with levels on the lines: what `Nes::cycle_lines` does.
+abbrev pub nes_cycle_lines_post :
+    Nes → Nes → Output → Output → Input → (lines : List ℕ) → Type 0
+nes_cycle_lines_post old new out_old out_new input lines =
+  (pins1 : Pins) × (cw2 : Bool) × (cpu_next : Cpu)
+  × (let b = nes_cycle_lines_body old pins1 cw2 input lines out_old in
+     let df = b.4 in
+     let dv = b.5 in
+     (core_of new ≡ core_of (record b.0 { cpu = cpu_next }))
+     × (out_new ≡ b.1)
+     × (new.counters.master ≡ (old.counters.master + cpu_div old.region) % 2 ^ 64)
+     × (new.counters.cycles ≡ (old.counters.cycles + 1) % 2 ^ 64)
+     × (new.counters.frames ≡ (old.counters.frames + df) % 2 ^ 64)
+     × (new.counters.vblanks ≡ (old.counters.vblanks + dv) % 2 ^ 64)
+     × CpuPinsOf old.cpu pins1
+     × (cw2 ≡ pins1.write)
+     × CpuClockOf b.0.cpu b.2 b.3 cpu_next)
+
+-- With every line low, all of this is `NesCycle.antt`'s account of the cycle.
+
+cond_both :
+  {A : Type 0} (b : Bool) (x y : A) (P : A → Type 0) → P x → P y → P (cond b x y)
+cond_both true _ _ _ px _ = px
+cond_both false _ _ _ _ py = py
+
+pub port_lines_zero : (oe : ℕ) → port_lines no_lines oe ≡ 0
+port_lines_zero oe =
+  cond_both (eqb oe 0) 0 (bit_and (get_or no_lines (cond (eqb oe 1) 0 1) 0) 30) (λ x. x ≡ 0) refl
+    (cond_both (eqb oe 1) 0 1 (λ port. bit_and (get_or no_lines port 0) 30 ≡ 0) refl refl)
+
+pub read_cpu_lines_zero :
+  (nes : Nes) (addr : ℕ) (input : Input)
+  → read_cpu_lines nes addr input no_lines ≡ read_cpu_spec nes addr input
+read_cpu_lines_zero nes addr input =
+  let r = read_cpu_spec nes addr input in
+  ap (λ d. (record r.0 { bus = bit_or r.0.bus d }, bit_or r.1 d, r.2)) (port_lines_zero r.2)
+  ∙ ap (λ b. (record r.0 { bus = b }, bit_or r.1 0, r.2)) (bit_or-zero r.0.bus)
+  ∙ ap (λ v. (r.0, v, r.2)) (bit_or-zero r.1)
+
+pub read_dma_bus_lines_zero :
+  (nes : Nes) (dma_addr cpu_addr : ℕ) (input : Input) (is_dmc : Bool)
+  → read_dma_bus_lines nes dma_addr cpu_addr input is_dmc no_lines
+    ≡ read_dma_bus_spec nes dma_addr cpu_addr input is_dmc
+read_dma_bus_lines_zero nes dma_addr cpu_addr input is_dmc =
+  let r = read_dma_bus_spec nes dma_addr cpu_addr input is_dmc in
+  ap (λ d. (record r.0 { bus = bit_or r.0.bus d }, bit_or r.1 d, r.2, r.3)) (port_lines_zero r.2)
+  ∙ ap (λ b. (record r.0 { bus = b }, bit_or r.1 0, r.2, r.3)) (bit_or-zero r.0.bus)
+  ∙ ap (λ v. (r.0, v, r.2, r.3)) (bit_or-zero r.1)
+
+pub perform_bus_access_lines_zero :
+  (nes : Nes) (owner : BusOwner) (cpu_addr cpu_data : ℕ) (cpu_write : Bool) (input : Input)
+  → perform_bus_access_lines_spec nes owner cpu_addr cpu_data cpu_write input no_lines
+    ≡ perform_bus_access_spec nes owner cpu_addr cpu_data cpu_write input
+perform_bus_access_lines_zero nes BusOwner.Cpu cpu_addr cpu_data cpu_write input =
+  ap (λ (r : Nes × ℕ × ℕ).
+      let n1 = write_spec nes cpu_addr cpu_data input in
+      let res : (Nes × ℕ × ℕ) =
+        cond cpu_write
+          (record n1 { dma = dma_record_bus n1.dma cpu_addr true }, 0, cpu_data)
+          (record r.0 { internal_bus = r.1; dma = dma_record_bus r.0.dma cpu_addr false }, r.2, r.1) in
+      (record res.0 { ports = ports_finish_bus res.0.ports res.1 input.pads }, res.2))
+    (read_cpu_lines_zero nes cpu_addr input)
+perform_bus_access_lines_zero nes BusOwner.HaltRepeat cpu_addr _ _ input =
+  ap (λ (r : Nes × ℕ × ℕ).
+      let res : (Nes × ℕ × ℕ) =
+        cond (is_pal nes.region && leb 8192 cpu_addr && ltb cpu_addr 16416)
+          (record nes { dma = dma_record_bus nes.dma cpu_addr false }, 0, nes.bus)
+          (record r.0 { dma = dma_record_bus r.0.dma cpu_addr false }, r.2, r.1) in
+      (record res.0 { ports = ports_finish_bus res.0.ports res.1 input.pads }, res.2))
+    (read_cpu_lines_zero nes cpu_addr input)
+perform_bus_access_lines_zero nes (BusOwner.OamRead addr) cpu_addr _ _ input =
+  ap (λ (r : Nes × ℕ × ℕ × ℕ).
+      let n = record r.0 { dma = dma_finish_oam_read (dma_record_bus r.0.dma r.3 false) r.1 } in
+      (record n { ports = ports_finish_bus n.ports r.2 input.pads }, r.1))
+    (read_dma_bus_lines_zero nes addr cpu_addr input false)
+perform_bus_access_lines_zero _ (BusOwner.OamWrite _) _ _ _ _ = refl
+perform_bus_access_lines_zero nes (BusOwner.DmcRead addr) cpu_addr _ _ input =
+  ap (λ (r : Nes × ℕ × ℕ × ℕ).
+      let n = record r.0 { dma = dma_record_bus (dma_finish_dmc_read r.0.dma) r.3 false } in
+      (record n { ports = ports_finish_bus n.ports r.2 input.pads }, r.1))
+    (read_dma_bus_lines_zero nes addr cpu_addr input true)
+
+pub nes_cycle_lines_body_zero :
+  (old : Nes) (pins1 : Pins) (cw2 : Bool) (input : Input) (out : Output)
+  → nes_cycle_lines_body old pins1 cw2 input no_lines out ≡ nes_cycle_body old pins1 cw2 input out
+nes_cycle_lines_body_zero old pins1 cw2 input out =
+  let t = timing_spec old.region in
+  let d_step = dma_step old.dma pins1.write old.apu.odd_cycle in
+  let owner = d_step.1 in
+  let n0 = record old { dma = d_step.0 } in
+  let is_write : Bool = elim owner [
+    BusOwner.Cpu ↦ pins1.write
+    | BusOwner.OamWrite _ ↦ true
+    | _ ↦ false
+  ] in
+  let at = cond is_write t.write_at t.read_at in
+  let r1 = run_ppu_spec n0 at out in
+  ap (nes_cycle_rest old pins1 input r1.1)
+    (perform_bus_access_lines_zero r1.0 owner pins1.addr pins1.«data» cw2 input)
+
+pub nes_cycle_lines_post_zero :
+  (old new : Nes) (out_old out_new : Output) (input : Input)
+  → nes_cycle_lines_post old new out_old out_new input no_lines
+  → nes_cycle_post old new out_old out_new input
+nes_cycle_lines_post_zero old new out_old out_new input (pins1, cw2, cpu_next, h) =
+  ( pins1, cw2, cpu_next
+  , subst (λ (b : Nes × Output × ℕ × Lines × ℕ × ℕ).
+        (core_of new ≡ core_of (record b.0 { cpu = cpu_next }))
+        × (out_new ≡ b.1)
+        × (new.counters.master ≡ (old.counters.master + cpu_div old.region) % 2 ^ 64)
+        × (new.counters.cycles ≡ (old.counters.cycles + 1) % 2 ^ 64)
+        × (new.counters.frames ≡ (old.counters.frames + b.4) % 2 ^ 64)
+        × (new.counters.vblanks ≡ (old.counters.vblanks + b.5) % 2 ^ 64)
+        × CpuPinsOf old.cpu pins1
+        × (cw2 ≡ pins1.write)
+        × CpuClockOf b.0.cpu b.2 b.3 cpu_next)
+      (nes_cycle_lines_body_zero old pins1 cw2 input out_old) h
+  )
