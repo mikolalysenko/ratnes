@@ -66,6 +66,8 @@ SUPPORTED_MAPPERS = frozenset({
     176, 268, 523,
     # Boards with a counter of their own (crates/cart/src/board/counted.rt).
     83, 91, 117, 168, 264, 359, 471, 526, 540,
+    # Boards that switch their CHR RAM by the nametable address (crates/cart/src/board/autochr.rt).
+    162, 163, 164, 497, 514, 518, 558,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })

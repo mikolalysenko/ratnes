@@ -575,6 +575,35 @@ specification (`specs/Counted.antt`) and one codec.
   526, if the header has it.
 - `tests/test_board_counted.py` checks the module against the wiki's tables; no test from hardware covers these boards.
 
+## Boards that switch their CHR RAM by the nametable address (`crates/cart/src/board/autochr.rt`, `autochr_write.rt`)
+
+Chinese boards for long role-playing games and learning computers. They remember a bit of the address of the PPU's last
+nametable fetch (`ppu_addr`; attribute fetches don't count), and with it they show other tiles in the lower half of the
+screen. One state (`AutoChr`: 16 bytes of registers, that bit, and the PPU's A13), one specification
+(`specs/Autochr.antt`) and one codec.
+
+| Mapper | Board | CHR RAM |
+|---|---|---|
+| [162](https://www.nesdev.org/wiki/INES_Mapper_162), [163](https://www.nesdev.org/wiki/INES_Mapper_163) | FS304; FC-001, with a feedback bit at `$5500` | Two halves of 4 KiB by A9, while bit 7 of `$5000` is set |
+| [164](https://www.nesdev.org/wiki/INES_Mapper_164) | cy2000-3, with a 93C66 to save in | The same, and one bit for each dot: A0 picks half of a tile |
+| [558](https://www.nesdev.org/wiki/NES_2.0_Mapper_558) | YC-03-09, with a 93C66 or saved RAM | Unbanked |
+| [497](https://www.nesdev.org/wiki/NES_2.0_Mapper_497) | Subor's LOGO cartridge | 32 KiB; the upper 4 KiB by A8 and A9 |
+| [514](https://www.nesdev.org/wiki/NES_2.0_Mapper_514), [518](https://www.nesdev.org/wiki/NES_2.0_Mapper_518) | Subor Karaoke, and Subor's learning cartridges | The lower 4 KiB, for reads only, by the console's own nametable |
+
+The 93C66 is a serial EEPROM of 512 bytes (`microwire.rt`, `specs/Microwire.antt`), after the
+[CAT93C66 data sheet](https://www.onsemi.com/pdf/datasheet/cat93c66-d.pdf). Its contents and state are in `Cart::vram`.
+What the header calls saved RAM is this chip, always on 164 and at 512 bytes on 558, so it is not mapped at `$6000`.
+
+- Not modelled: the speech chips of 163's submapper 1 and of 518 (its port reads as ready and at the end of a message),
+  518's disk drive and its 128 KiB of further RAM.
+- `UNPINNED`: that Subor's boards keep their registers in a reset; what 163's two highest PRG lines do where a board of up
+  to 1 MiB ties them together; 0 in the port bits that the pages don't show; that 558's input is 1 without an EEPROM;
+  that 518 looks at A8 to A11 for its registers. Of the EEPROM: that a write takes no time (the data sheet has up to
+  5 ms, with the output low), that the output is 1 while the chip doesn't drive it, that it starts with zeros, and that a
+  write with too few bits does nothing.
+- `tests/test_board_autochr.py` checks the module against the wiki's tables and the data sheet; no test from hardware
+  covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -593,10 +622,11 @@ These do, in `Cart::reset`:
 | [324](https://www.nesdev.org/wiki/NES_2.0_Mapper_324), [470](https://www.nesdev.org/wiki/NES_2.0_Mapper_470) | Any reset | Clears the outer bank, and 324's lock, but not the game's bank |
 | [313](https://www.nesdev.org/wiki/NES_2.0_Mapper_313) | Any reset | Shows the next game |
 | [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381) | Any reset | Shows the next game; changes to the other chip; changes to the other half |
+| [162](https://www.nesdev.org/wiki/INES_Mapper_162), [163](https://www.nesdev.org/wiki/INES_Mapper_163), [164](https://www.nesdev.org/wiki/INES_Mapper_164), [558](https://www.nesdev.org/wiki/NES_2.0_Mapper_558) | Any reset | Clears the registers |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
-`tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py` and
-`tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
+`tests/test_board_autochr.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
@@ -612,7 +642,8 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
 - Mapper 30 images with a battery and mapper 111 images save the whole flash chip, as many bytes as the
   image's PRG ROM, and nothing else.
 - Mapper 16 and 159 images with a battery persist their EEPROM alone, 256 and 128 bytes. Mapper 157
-  images persist the Datach's own 256 bytes, then with a battery the game cartridge's 128.
+  images persist the Datach's own 256 bytes, then with a battery the game cartridge's 128. Mapper 164 images, and
+  558 images with 512 bytes of saved RAM, persist the 512 bytes of theirs.
 - Power cycles preserve the battery-backed slices when `--save-ram` is active.
 - Runs without `--save-ram` never touch save files, keeping headless runs and movie replays
   deterministic. The ROM image itself is never written.

@@ -486,7 +486,8 @@ def _cart_crate_mappers():
             | _match_arm_mappers("board/jy.rt", "jy_kind")
             | _match_arm_mappers("board/vrcclone.rt", "vrcclone_kind")
             | _match_arm_mappers("board/mmc3ext.rt", "mmc3ext_kind")
-            | _match_arm_mappers("board/counted.rt", "counted_kind"))
+            | _match_arm_mappers("board/counted.rt", "counted_kind")
+            | _match_arm_mappers("board/autochr.rt", "autochr_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):

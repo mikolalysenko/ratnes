@@ -1,0 +1,229 @@
+//! Serial EEPROMs on a three-wire bus: a 93C66 with bytes (512 of them), or a 93C56 with 16-bit
+//! words (128 of them; `wide`). From a manufacturer's data sheet:
+//! https://www.onsemi.com/pdf/datasheet/cat93c66-d.pdf (CAT93C66). The 93C56 has the same
+//! instructions, with one address bit that doesn't matter.
+//!
+//! With CS high, the chip reads its data line at each rise of the clock: a 1 to start, two bits
+//! of opcode, nine or eight of address, and for some instructions a byte or a word. A read sends
+//! a 0 and then the data, highest bit first, and goes on with the next address for as long as the
+//! clock runs. CS has to fall for a write or an erase to begin.
+//!
+//! The contents are the first 512 (or 256) bytes of `Cart::vram`, and `MICROWIRE_VRAM` has the
+//! chip's state behind them.
+//!
+//! UNPINNED: a write takes no time, where the data sheet has up to 5 ms with the output low; the
+//! output reads as 1 while the chip doesn't drive it; a word's low byte comes first in the
+//! contents, which start as 0; and a write with too few bits does nothing.
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+
+/// Bytes of `Cart::vram` that a board with such a chip has.
+pub const MICROWIRE_VRAM: usize = 528;
+
+/// 0: waits for a start; 1: takes an instruction; 2: takes data; 3: sends; 4: has an instruction
+/// that the fall of CS carries out; 5: does nothing until CS falls.
+const STEP: usize = 512;
+const BITS: usize = 513;
+/// The shift register, low byte first.
+const SHIFT: usize = 514;
+/// The address, low byte first.
+const WORD: usize = 516;
+/// 1 to store at one address, 2 at every one.
+const REACH: usize = 518;
+/// 1 while the chip drives its output low, so that it is high from power-on.
+const LOW: usize = 519;
+/// 1 once an instruction has allowed writes.
+const UNLOCKED: usize = 520;
+/// The clock line as the board last drove it.
+const CLOCK: usize = 521;
+
+/// Whether a cartridge has one: always on 164; on 558 and 529 the size of the saved RAM tells.
+/// https://www.nesdev.org/wiki/INES_Mapper_164, https://www.nesdev.org/wiki/NES_2.0_Mapper_558
+pub fn has_microwire(mapper: u16, saved: usize) -> bool
+    ensures sem { result ≡ specs.has_microwire mapper saved }
+{
+    mapper == 164 || (mapper == 558 && saved == 512)
+}
+
+fn pair(vram: &[u8], at: usize) -> u16
+    requires room { at < 1024 }
+    ensures sem { result ≡ specs.microwire_pair vram.now at }
+{
+    (vram_byte(vram, at) as u16) + ((vram_byte(vram, at + 1) as u16) << 8)
+}
+
+fn set_pair(vram: &mut [u8], at: usize, value: u16)
+    requires room { at < 1024 }
+    ensures sem { vram.new ≡ specs.microwire_set_pair vram.old at value }
+{
+    set_vram_flag(vram, at, (value & 0x00FF) as u8);
+    set_vram_flag(vram, at + 1, (value >> 8) as u8);
+}
+
+/// What the chip holds at an address, with its first bit in bit 15.
+fn fetch(vram: &[u8], wide: bool, word: u16) -> u16
+    ensures sem { result ≡ specs.microwire_fetch vram.now wide word }
+{
+    if wide {
+        pair(vram, ((word & 0x007F) as usize) * 2)
+    } else {
+        (vram_byte(vram, (word & 0x01FF) as usize) as u16) << 8
+    }
+}
+
+/// Stores `value` at every address.
+fn fill(vram: &mut [u8], wide: bool, value: u16)
+    ensures sem { vram.new ≡ specs.microwire_fill vram.old wide value (cond wide 256 512) }
+{
+    let low = (value & 0x00FF) as u8;
+    let high = if wide { (value >> 8) as u8 } else { low };
+    let count: usize = if wide { 256 } else { 512 };
+    let mut n: usize = 0;
+    while n < count {
+        set_vram_flag(vram, n, if n % 2 == 0 { low } else { high });
+        n += 1;
+    }
+}
+
+/// CS falls after a whole write or erase, whose data is in the shift register.
+fn carry_out(vram: &mut [u8], wide: bool)
+    ensures sem { vram.new ≡ specs.microwire_carry_out vram.old wide }
+{
+    let value = pair(vram, SHIFT);
+    let word = pair(vram, WORD);
+    if vram_byte(vram, UNLOCKED) != 0 {
+        if vram_byte(vram, REACH) != 1 {
+            fill(vram, wide, value);
+        } else if wide {
+            set_pair(vram, ((word & 0x007F) as usize) * 2, value);
+        } else {
+            set_vram_flag(vram, (word & 0x01FF) as usize, (value & 0x00FF) as u8);
+        }
+    }
+}
+
+/// Another step begins, with no bit of it in yet.
+fn begin(vram: &mut [u8], step: u8)
+    ensures sem { vram.new ≡ specs.microwire_begin vram.old step }
+{
+    set_vram_flag(vram, STEP, step);
+    set_vram_flag(vram, BITS, 0);
+}
+
+/// A write to one address or to all, which takes data first, or an erase, which stores ones.
+fn prepare(vram: &mut [u8], reach: u8, erase: bool)
+    ensures sem { vram.new ≡ specs.microwire_prepare vram.old reach erase }
+{
+    set_vram_flag(vram, REACH, reach);
+    set_pair(vram, SHIFT, if erase { 0xFFFF } else { 0 });
+    begin(vram, if erase { 4 } else { 2 });
+}
+
+/// The four instructions with the opcode 00, which the two highest address bits tell apart.
+fn extended(vram: &mut [u8], which: u16)
+    ensures sem { vram.new ≡ specs.microwire_extended vram.old which }
+{
+    if which == 1 || which == 2 {
+        prepare(vram, 2, which == 2);
+    } else {
+        set_vram_flag(vram, UNLOCKED, if which == 3 { 1 } else { 0 });
+        begin(vram, 5);
+    }
+}
+
+/// The instruction is complete.
+fn decode(vram: &mut [u8], wide: bool)
+    ensures sem { vram.new ≡ specs.microwire_decode vram.old wide }
+{
+    let shift = pair(vram, SHIFT);
+    let opcode = if wide { (shift >> 8) & 0x03 } else { (shift >> 9) & 0x03 };
+    let which = if wide { (shift >> 6) & 0x03 } else { (shift >> 7) & 0x03 };
+    set_pair(vram, WORD, if wide { shift & 0x00FF } else { shift & 0x01FF });
+    if opcode == 2 {
+        set_vram_flag(vram, LOW, 1);
+        begin(vram, 3);
+    } else if opcode == 0 {
+        extended(vram, which);
+    } else {
+        prepare(vram, 1, opcode == 3);
+    }
+}
+
+/// A bit comes in. Whether it is the last of `count`.
+fn take(vram: &mut [u8], count: u8, data: bool) -> bool
+    ensures sem_last { result ≡ specs.microwire_last vram.old count }
+    ensures sem { vram.new ≡ specs.microwire_take vram.old «data» }
+{
+    let shift = pair(vram, SHIFT);
+    let bits = vram_byte(vram, BITS).wrapping_add(1);
+    set_pair(vram, SHIFT, (shift & 0x7FFF) * 2 + (if data { 1 } else { 0 }));
+    set_vram_flag(vram, BITS, bits);
+    bits == count
+}
+
+/// The next bit goes out.
+fn send(vram: &mut [u8], wide: bool)
+    ensures sem { vram.new ≡ specs.microwire_send vram.old wide }
+{
+    let word = pair(vram, WORD);
+    let left = vram_byte(vram, BITS);
+    let value = if left == 0 { fetch(vram, wide, word) } else { pair(vram, SHIFT) };
+    if left == 0 {
+        set_pair(vram, WORD, word.wrapping_add(1));
+        set_vram_flag(vram, BITS, if wide { 15 } else { 7 });
+    } else {
+        set_vram_flag(vram, BITS, left.wrapping_sub(1));
+    }
+    set_vram_flag(vram, LOW, if value >= 0x8000 { 0 } else { 1 });
+    set_pair(vram, SHIFT, (value & 0x7FFF) * 2);
+}
+
+/// The clock rises with CS high.
+fn rise(vram: &mut [u8], wide: bool, data: bool)
+    ensures sem { vram.new ≡ specs.microwire_rise vram.old wide «data» }
+{
+    let step = vram_byte(vram, STEP);
+    if step == 0 {
+        if data {
+            set_vram_flag(vram, LOW, 0);
+            begin(vram, 1);
+        }
+    } else if step == 1 {
+        if take(vram, if wide { 10 } else { 11 }, data) {
+            decode(vram, wide);
+        }
+    } else if step == 2 {
+        if take(vram, if wide { 16 } else { 8 }, data) {
+            begin(vram, 4);
+        }
+    } else if step == 3 {
+        send(vram, wide);
+    }
+}
+
+/// The board drives the three lines.
+pub fn microwire_drive(vram: &mut [u8], wide: bool, select: bool, clock: bool, data: bool)
+    ensures sem { vram.new ≡ specs.microwire_drive vram.old wide select clock «data» }
+{
+    let rises = clock && vram_byte(vram, CLOCK) == 0;
+    set_vram_flag(vram, CLOCK, if clock { 1 } else { 0 });
+    if select {
+        if rises {
+            rise(vram, wide, data);
+        }
+    } else {
+        if vram_byte(vram, STEP) == 4 {
+            carry_out(vram, wide);
+        }
+        set_vram_flag(vram, LOW, 0);
+        begin(vram, 0);
+    }
+}
+
+/// The level of the output.
+pub fn microwire_high(vram: &[u8]) -> bool
+    ensures sem { result ≡ specs.microwire_high vram.now }
+{
+    vram_byte(vram, LOW) == 0
+}
