@@ -1,4 +1,5 @@
-"""Tests for `liftcheck ROM CERT --joint FILE`: several books that share a table.
+"""Tests for `liftcheck ROM CERT --joint FILE`: several books that share a table,
+and for the files of books of a chain, `--segment-joint` and `--then-joint`.
 
 The table gives each byte of RAM a set and relates some pairs of bytes. Every
 such fact is owned by a book, which shows that no step breaks it, and the other
@@ -751,6 +752,236 @@ class FileTests(JointCase):
                     result = run_files(self.rom, self.cert, ("--joint", "f"), f=data)
                     self.assertEqual((result.returncode, result.stdout), (1, ""))
                     self.assertTrue(result.stderr.startswith("rejected: "), result.stderr)
+
+
+TOO_LONG = "member exceeded max_nodes worklist budget"
+
+
+def turns_of(first, last=None):
+    """The one book from the interrupt that finds a count of first to the one that
+    finds last, or without it to the goal, which a count of 5 meets.
+
+    The game is the one of the chains in tests/test_batch.py: each frame counts up
+    or, without the button, leaves the count as it is."""
+    from tests.test_batch import SegmentTests
+
+    joint = SegmentTests.counting_book()
+    book = joint.sides[0].contracts[0]
+    rows = {}
+    for r in book.rows + book.exits:
+        name, turn = r.name.rsplit(" ", 1)
+        between = name in ("back", "wait", "due")
+        if 0x1FD in r.ram:
+            r.ram[0x1FD] = exact(0xA4)      # the flags that nmi_entry_member has
+        if name in ("start", "wait", "due"):
+            r.p = exact(0xA4)
+        if int(turn) >= first and (last is None or int(turn) < last or between and int(turn) == last):
+            rows[r.name] = r
+        if name == "start" and int(turn) in (first, last):
+            rows[r.name] = r
+    book.entry = rows[f"start {first}"]
+    book.exits = [rows.pop("goal 4" if last is None else f"start {last}")]
+    book.rows = list(rows.values())
+    return joint
+
+
+def turns_table(count, last=None):
+    """The table for turns_of. Without the book its first row doesn't hold, since the
+    file allows the checker to follow a row for 8 instructions only."""
+    from tests.test_liftcheck import KIND_UNTIL_PC, nmi_entry_member
+
+    if last is None:
+        out = member_rec(h=0, kind=KIND_ZERO, started=TB_TRUE, aux0=0, aux1=0)
+    else:
+        out = nmi_entry_member(4 - last, last, [], idle_pc=0x8014)
+        out.update(kind=KIND_UNTIL_PC, stop_pc=0)
+    rows = [all_states_member(), nmi_entry_member(4 - count, count, [0], idle_pc=0x8014), out]
+    return pack_cert_v3(0, [(1, 1, 0xFF)], rows, [pot_v3()] * 3, all_states_idx=0, wait_for_start=True,
+                        require_dmc_silent=True, max_nodes=8)
+
+
+@dataclass
+class Link:
+    """One table of a chain: from a count to the next table's, and its file of books."""
+    count: int
+    table: bytes
+    book: bytes = None
+
+
+class ChainTests(unittest.TestCase):
+    """`--segment` and `--then` with a file of books for any of the tables."""
+
+    def links(self, cuts, booked):
+        """Tables that start at the counts in cuts. Those in booked need their books,
+        and the others, which are for one frame, hold by themselves."""
+        from tests.test_batch import SegmentTests
+
+        out = []
+        for i, (count, last) in enumerate(zip(cuts, [*cuts[1:], None])):
+            if i in booked:
+                out.append(Link(count, turns_table(count, last), pack_joint(turns_of(count, last))))
+            else:
+                self.assertEqual(last or 4, count + 1)
+                out.append(Link(count, SegmentTests.piece(count, 4 - count, exit_price=last and 4 - last)))
+        return out
+
+    def run_args(self, args, packed=False, **files):
+        from tests.test_batch import CheckpointTests, gated_game, opening_game
+        from tools.liftcheck.pack import pack
+
+        cert = opening_game(3)
+        if packed:
+            cert, files["pages"] = pack(cert)
+            args = ("--blocks", "pages", *args)
+        return run_files(gated_game(n=5), cert, (*CheckpointTests.args, "--via-delay", "2", *args), **files)
+
+    def run_chain(self, links, extra=(), **kw):
+        files, args = {}, []
+        for i, k in enumerate(links):
+            files[f"t{i}"] = k.table
+            args += ["--then", "1", str(4 - k.count), f"t{i}"] if i else ["--segment", "t0", "--remaining", "3"]
+            if k.book is not None:
+                files[f"b{i}"] = k.book
+                args += ["--then-joint" if i else "--segment-joint", f"b{i}"]
+        return self.run_args((*args, *extra), **files, **kw)
+
+    def accepts(self, result, parts=""):
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertTrue(result.stdout.startswith("segment lower=5 before=5 "), result.stdout)
+        self.assertTrue(result.stdout.endswith(f" initial_shifts=any{parts}\n"), result.stdout)
+
+    def rejects(self, result, message, code=1):
+        self.assertEqual((result.returncode, result.stdout), (code, ""))
+        self.assertIn(f"rejected: {message}", result.stderr)
+
+    def test_two_tables(self):
+        # The first table may also be for two frames, with the second one on its own.
+        for cuts, booked, parts in (([1, 2], {0, 1}, "2+1+2"), ([1, 2], {1}, "2+1+2"), ([1, 3], {0}, "2+2+1")):
+            with self.subTest(cuts=cuts, booked=booked):
+                self.accepts(self.run_chain(self.links(cuts, booked)), f" parts={parts}")
+
+    def test_three_tables(self):
+        for bits in range(8):
+            booked = {i for i in range(3) if bits >> i & 1}
+            links = self.links([1, 2, 3], booked)
+            with self.subTest(booked=booked):
+                self.accepts(self.run_chain(links), " parts=2+1+1+1")
+            for i in booked:                    # and each of these books is needed
+                with self.subTest(booked=booked, without=i):
+                    book, links[i].book = links[i].book, None
+                    self.rejects(self.run_chain(links), f"{TOO_LONG} [step table={i} row=1 ")
+                    links[i].book = book
+        self.accepts(self.run_chain(links, packed=True), " parts=2+1+1+1")
+
+    def test_one_table(self):
+        links = self.links([1], {0})
+        self.accepts(self.run_chain(links))
+        same = self.run_args(("--segment", "t", "--remaining", "3", "--joint", "b"), t=links[0].table, b=links[0].book)
+        self.assertEqual(same.stdout, self.run_chain(links).stdout)
+
+    def test_a_changed_row(self):
+        links = self.links([1, 2, 3], {0, 1, 2})
+        for i, last in ((0, 2), (1, 3), (2, None)):
+            for change in ("gone", "dear"):
+                with self.subTest(table=i, change=change):
+                    joint = turns_of(i + 1, last)
+                    book = joint.sides[0].contracts[0]
+                    name = f"load {i + 1}"
+                    if change == "gone":
+                        del book.rows[book.at(name)]
+                    else:
+                        book.row(name).g += 1
+                    good, links[i].book = links[i].book, pack_joint(joint)
+                    self.rejects(self.run_chain(links), f"{UNCOVERED} [{PLACE} table={i} book=0 row=0 "
+                                 f"pc=$805F node={book.at(f'count {i + 1}')} target=0]")
+                    links[i].book = good
+
+    def test_swapped_books(self):
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            with self.subTest(tables=(i, j)):
+                links = self.links([1, 2, 3], {0, 1, 2})
+                links[i].book, links[j].book = links[j].book, links[i].book
+                # The tables are checked from the last one to the first.
+                self.rejects(self.run_chain(links), f"{UNCOVERED} [entry of a book table={j} row=1 pc=$8040 ")
+
+    def test_a_book_without_a_bond(self):
+        # The books are right, but the row that needs them doesn't get them. The
+        # exits of a table are never asked for a bond.
+        for i, last in ((0, 2), (1, 3), (2, None)):
+            for bonds in ([], [(2, [0], [2])], [(9, [0], [2])]):
+                with self.subTest(table=i, bonds=bonds):
+                    links = self.links([1, 2, 3], {0, 1, 2})
+                    joint = turns_of(i + 1, last)
+                    joint.bonds = bonds
+                    links[i].book = pack_joint(joint)
+                    self.rejects(self.run_chain(links), f"{TOO_LONG} [step table={i} row=1 ")
+
+    def test_which_book_of_the_file(self):
+        links = self.links([1, 2, 3], {0, 1, 2})
+        joint = turns_of(1, 2)
+        start = joint.sides[0].contracts[0].entry
+        joint.sides.append(Side([Contract(start, [], [], [start])], set()))
+        links[0].book = pack_joint(joint)
+        self.rejects(self.run_chain(links), f"{UNCOVERED} [{PLACE} table=0 book=1 row=0 pc=$8040 node=0 ")
+        joint = turns_of(2, 3)
+        joint.sides[0].cells.clear()
+        links[1].book = pack_joint(joint)
+        self.rejects(self.run_chain(links), f"{UNCOVERED} [fact without an owner table=1 row=0 pc=? node=1 ")
+
+    def test_joint_belongs_to_the_last_table(self):
+        links = self.links([1, 2, 3], {2})
+        named = self.run_chain(links)
+        book, links[2].book = links[2].book, None
+        self.accepts(self.run_chain(links, ("--joint", "b"), b=book), " parts=2+1+1+1")
+        self.assertEqual(self.run_chain(links, ("--joint", "b"), b=book).stdout, named.stdout)
+        # Not to the first one, wherever the option stands. Without a bond the last
+        # table, which holds by itself here, has no use for the books.
+        links = self.links([1, 2, 3], {0})
+        args = ("--segment", "t0", "--remaining", "3", "--joint", "b", "--then", "1", "2", "t1", "--then", "1", "1", "t2")
+        files = {f"t{i}": k.table for i, k in enumerate(links)}
+        self.rejects(self.run_args(args, b=links[0].book, **files),
+                     f"{UNCOVERED} [entry of a book table=2 row=1 pc=$8040 ")
+        joint = turns_of(1, 2)
+        joint.bonds = []
+        self.rejects(self.run_args(args, b=pack_joint(joint), **files), f"{TOO_LONG} [step table=0 row=1 ")
+
+    def test_files(self):
+        for i in range(3):
+            links = self.links([1, 2, 3], {0, 1, 2})
+            good = links[i].book
+            for data, message in ((b"", "bad magic (expected RLTJ)"), (b"RLTB" + good[4:], "bad magic (expected RLTJ)"),
+                                  (good[:4] + b"\x02" + good[5:], "unsupported certificate version")):
+                with self.subTest(table=i, message=message):
+                    links[i].book = data
+                    self.rejects(self.run_chain(links), f"{message} [file of books table={i}]\n")
+
+    def test_usage(self):
+        first = ("--segment", "t", "--remaining", "3")
+        then = ("--then", "1", "2", "t")
+        behind = "--then-joint FILE has to come directly after the --then K RESIDUAL V3 of its table"
+        mixed = "--joint cannot be combined with --segment-joint or --then-joint"
+        for args, message in (
+            ((*first, "--then-joint", "b"), behind),
+            ((*first, "--then-joint", "b", *then), behind),
+            ((*first, *then, "--contracts", "1", "--then-joint", "b"), behind),
+            ((*first, *then, "--then-joint", "b", "--then-joint", "b"), behind),
+            ((*first, *then, "--then-joint"), "missing value for option --then-joint"),
+            (("--segment-joint", "b"), "--segment-joint needs --segment"),
+            ((*first, "--joint", "b", "--segment-joint", "b"), mixed),
+            ((*first, "--segment-joint", "b", *then, "--joint", "b"), mixed),
+            ((*first, *then, "--then-joint", "b", "--joint", "b"), mixed),
+            ((*first, "--joint", "b", *then, *then, "--then-joint", "b"), mixed),
+            ((*first, "--segment-joint", "b", "--gap-site", "0x806B"), "--segment-joint and --then-joint cannot be"),
+            ((*first, *then, "--then-joint", "b", "--gap-site", "0x806B"), "--segment-joint and --then-joint cannot be"),
+            ((*first, *then, "--joint", "b", "--gap-site", "0x806B"), "--joint cannot be combined with --gap-site"),
+            ((*first, "--segment-joint", "b", "--book", "b"), "--book needs a raw v3 certificate"),
+            ((*first, "--segment-joint", "absent"), "cannot read book absent: "),
+            ((*first, *then, "--then-joint", "absent"), "cannot read book absent: "),
+        ):
+            with self.subTest(args=args):
+                self.rejects(self.run_args(args, t=b"", b=b"RLTJ"), message)
+        twice = (*first, "--segment-joint", "b", "--segment-joint", "b")
+        self.rejects(self.run_args(twice, t=b"", b=b"RLTJ"), "duplicate option: --segment-joint", 2)
 
 
 if __name__ == "__main__":
