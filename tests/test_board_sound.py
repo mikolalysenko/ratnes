@@ -2,7 +2,8 @@
 and how loud `run --wav` makes them beside the console's own channels.
 
 Sources: https://www.nesdev.org/wiki/Namco_163_audio, https://www.nesdev.org/wiki/VRC6_audio,
-https://www.nesdev.org/wiki/Sunsoft_5B_audio and https://www.nesdev.org/wiki/NSFe#mixe.
+https://www.nesdev.org/wiki/Sunsoft_5B_audio, https://www.nesdev.org/wiki/MMC5_audio,
+https://www.nesdev.org/wiki/APU_Pulse and https://www.nesdev.org/wiki/NSFe#mixe.
 """
 
 import math
@@ -147,6 +148,71 @@ class Sunsoft5b:
             volume = self.envelope() if byte & 16 else (byte & 15) * 2 + 1 if byte & 15 else 0
             levels.append(volume if tone and noise else 0)
         return levels
+
+
+class Mmc5:
+    """The console's pulse channels without their sweep, clocked by a counter of 7,424 CPU cycles."""
+
+    WAVES = ("01000000", "01100000", "01111000", "10011111")
+    LENGTHS = (0x0A, 0xFE, 0x14, 0x02, 0x28, 0x04, 0x50, 0x06, 0xA0, 0x08, 0x3C, 0x0A, 0x0E, 0x0C, 0x1A, 0x0E,
+               0x0C, 0x10, 0x18, 0x12, 0x30, 0x14, 0x60, 0x16, 0xC0, 0x18, 0x48, 0x1A, 0x10, 0x1C, 0x20, 0x1E)
+
+    def __init__(self):
+        self.cycle = 0
+        self.enabled = 0
+        self.pulses = [dict(control=0, period=0, timer=0, place=0, length=0, start=False, divider=0, decay=0)
+                       for _ in range(2)]
+        self.pcm = 0
+
+    def write(self, addr, byte):
+        if addr == 0x5015:
+            self.enabled = byte & 3
+            for i, p in enumerate(self.pulses):
+                if not byte >> i & 1:
+                    p["length"] = 0
+        elif addr == 0x5011:
+            self.pcm = byte or self.pcm
+        elif addr < 0x5008:
+            which, register = divmod(addr - 0x5000, 4)
+            p = self.pulses[which]
+            if register == 0:
+                p["control"] = byte
+            elif register == 2:
+                p["period"] = p["period"] & 0x700 | byte
+            elif register == 3:
+                p["period"] = p["period"] & 0xFF | (byte & 7) << 8
+                p["place"], p["start"] = 0, True
+                if self.enabled >> which & 1:
+                    p["length"] = self.LENGTHS[byte >> 3]
+
+    def clock(self):
+        self.cycle += 1
+        if self.cycle % 2 == 0:
+            for p in self.pulses:
+                if p["timer"]:
+                    p["timer"] -= 1
+                else:
+                    p["timer"] = p["period"]
+                    p["place"] = (p["place"] + 1) % 8
+        if self.cycle % 7424 == 0:
+            for p in self.pulses:
+                volume = p["control"] & 15
+                if p["start"]:
+                    p["start"], p["decay"], p["divider"] = False, 15, volume
+                elif p["divider"]:
+                    p["divider"] -= 1
+                else:
+                    p["divider"] = volume
+                    p["decay"] = p["decay"] - 1 if p["decay"] else 15 if p["control"] & 32 else 0
+                if p["length"] and not p["control"] & 32:
+                    p["length"] -= 1
+
+    def out(self):
+        levels = []
+        for p in self.pulses:
+            high = p["length"] and self.WAVES[p["control"] >> 6][p["place"]] == "1"
+            levels.append((p["control"] & 15 if p["control"] & 16 else p["decay"]) if high else 0)
+        return levels + [self.pcm]
 
 
 class ChipTests(BoardCase):
@@ -313,6 +379,81 @@ class ChipTests(BoardCase):
                           for _ in range(150)])
 
 
+    def mmc5(self, writes):
+        """`writes`: (cycles to wait first, cycles between two looks, address, byte)."""
+        model, commands, want = Mmc5(), [], []
+        for wait, step, addr, byte in writes:
+            for _ in range(wait // step):
+                for _ in range(step):
+                    model.clock()
+                commands += ["clk %d" % step, "snd"]
+                want.append(model.out())
+            model.write(addr, byte)
+            commands += ["w %04X %02X" % (addr, byte), "snd"]
+            want.append(model.out())
+        self.assertEqual(self.all_levels(nes2(PRG, CHR, mapper=5), commands), ("mmc5", want))
+        return want
+
+    def test_mmc5_pulses(self):
+        for duty in range(4):
+            want = self.mmc5([(0, 1, 0x5015, 3), (0, 1, 0x5000, duty << 6 | 0x3B), (0, 1, 0x5002, 3), (0, 1, 0x5003, 0),
+                              (0, 1, 0x5004, duty << 6 | 0x36), (0, 1, 0x5006, 0), (0, 1, 0x5007, 1),
+                              (2 * 4 * 8 * 3, 1, 0x5003, 0), (40, 1, 0x5015, 0)])
+            self.assertEqual({x[0] for x in want}, {0, 11})
+
+    def test_mmc5_has_no_sweep_and_plays_short_periods(self):
+        # $5001 is nothing, and a period under 8 is heard.
+        want = self.mmc5([(0, 1, 0x5015, 1), (0, 1, 0x5001, 0xFF), (0, 1, 0x5000, 0xBF), (0, 1, 0x5002, 1), (0, 1, 0x5003, 0),
+                          (60000, 97, 0x5015, 0)])
+        self.assertEqual(max(x[0] for x in want), 15)
+
+    def test_mmc5_envelope_and_length(self):
+        # A wave that is mostly high, looked at in every eighth of a frame.
+        for control, load in ((0xC2, 0x18), (0xE1, 0x18), (0xC0, 0x08), (0xD9, 0x18), (0xF9, 0x18)):
+            self.mmc5([(0, 1, 0x5015, 1), (0, 1, 0x5000, control), (0, 1, 0x5002, 0), (0, 1, 0x5003, load),
+                       (7424 * 40, 928, 0x5000, control), (7424, 1024, 0x5015, 0)])
+
+    def test_mmc5_lengths(self):
+        # $5015 says how long each of the 32 lasts: 7,424 cycles to a step, twice the console's rate.
+        image = nes2(PRG, CHR, mapper=5)
+        for number, length in enumerate(Mmc5.LENGTHS):
+            commands = ["w 5015 02", "w 5004 1F", "w 5007 %02X" % (number << 3), "r 5015"]
+            commands += ["clk 7424"] * (length - 1) + ["clk 7423", "r 5015", "clk 1", "r 5015"]
+            self.assertEqual(self.run_cmds(image, commands), ["02", "02", "00"], number)
+        # Bit 5 of $5004 halts it; a channel that $5015 has off isn't loaded, and loses what it has.
+        self.assertEqual(self.run_cmds(image, ["w 5015 02", "w 5004 3F", "w 5007 18", "clk 100000", "r 5015"]), ["02"])
+        self.assertEqual(self.run_cmds(image, ["w 5007 18", "r 5015", "w 5015 03", "r 5015", "w 5003 18", "w 5007 18",
+                                               "r 5015", "w 5015 01", "r 5015"]), ["00", "00", "03", "01"])
+
+    def test_mmc5_converter(self):
+        image = nes2(PRG, CHR, mapper=5)
+        # Write mode. A 0 leaves the converter as it is and asks for an interrupt, if bit 7 allows it.
+        self.assertEqual(self.run_cmds(image, ["w 5011 C8", "snd", "w 5011 00", "snd", "irq", "w 5010 80", "irq", "w 5011 01",
+                                               "irq", "w 5011 00", "irq", "r 5010", "irq", "r 5010"]),
+                         ["mmc5", "0", "0", "200", "mmc5", "0", "0", "200", "0", "1", "0", "1", "81", "0", "01"])
+        # Without the permission $5010 doesn't say so either, and still forgets it.
+        self.assertEqual(self.run_cmds(image, ["w 5011 00", "r 5010", "w 5010 80", "irq"]), ["01", "0"])
+
+    def test_mmc5_converter_reads(self):
+        # Read mode: bytes from $8000-$BFFF go to the converter, and writes to $5011 don't.
+        prg = bytearray(b"\x77" * 0x8000)
+        prg[0x6010], prg[0x6011] = 0x99, 0x00
+        image = nes2(bytes(prg), CHR, mapper=5)
+        begin = ["w 5117 83", "w 5114 83", "w 5115 83", "w 5116 83", "w 5100 03"]
+        def look(*commands):
+            return self.run_cmds(image, begin + list(commands))
+        self.assertEqual(look("w 5010 81", "r 8010", "snd", "r C000", "w 5011 05", "snd"),
+                         ["99", "mmc5", "0", "0", "153", "77", "mmc5", "0", "0", "153"])
+        self.assertEqual(look("w 5010 81", "r A010", "r A011", "snd", "irq", "r 5010", "irq"),
+                         ["99", "00", "mmc5", "0", "0", "153", "1", "81", "0"])
+        self.assertEqual(look("w 5010 80", "r A010", "r A011", "snd", "irq"), ["99", "00", "mmc5", "0", "0", "0", "0"])
+
+    def test_mmc5_reset(self):
+        # The chip can tell that M2 stopped: $5010 is cleared, with the interrupt.
+        got = self.run_cmds(nes2(PRG, CHR, mapper=5), ["w 5010 80", "w 5011 00", "irq", "rst 0", "irq", "w 5010 80", "irq"])
+        self.assertEqual(got, ["1", "0", "0"])
+
+
 class LoudnessTests(unittest.TestCase):
     """The RMS of a square wave in the WAV, against the same from a pulse channel of the console."""
 
@@ -357,6 +498,10 @@ class LoudnessTests(unittest.TestCase):
             for register, byte in ((7, 0x3E), (8, volume), (0, 127), (1, 0)):
                 pairs += [(0xC000, register), (0xE000, byte)]
             self.assertAlmostEqual(self.decibels(69, 0, pairs), want, delta=0.1)
+
+    def test_mmc5_is_as_loud_as_the_console(self):
+        pairs = ((0x5015, 1), (0x5000, 0xBF), (0x5002, 0xFD), (0x5003, 0))
+        self.assertAlmostEqual(self.decibels(5, 0, pairs), 0, delta=0.1)
 
     def test_namco_163_by_submapper(self):
         # One channel, 32 samples, 16 of them 15 and 16 of them 0, 440 Hz.
