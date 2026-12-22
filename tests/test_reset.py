@@ -27,6 +27,21 @@ def nmi_count_rom():
     return ines(prg)
 
 
+def nmi_log_rom(again):
+    """NMIs count in $20 plus the number of the start. The first start turns them on; so does the
+    second if `again`, and otherwise it leaves $2000 alone."""
+    prg = bytearray(b"\xEA" * 16384)
+    code = b"\x78\xE6\x10\xA6\x10"  # SEI; INC $10; LDX $10
+    if not again:
+        code += b"\xE0\x02\xB0\x0F"  # CPX #2; BCS the end
+    code += b"\x2C\x02\x20\x10\xFB" * 2 + b"\xA9\x80\x8D\x00\x20"  # two vblanks; $2000 = $80
+    end = 0xC000 + len(code)
+    prg[:len(code) + 3] = code + bytes([0x4C, end & 0xFF, end >> 8])
+    prg[0x100:0x105] = b"\xF6\x20\x40\xEA\xEA"  # INC $20,X; RTI
+    prg[0x3FFA:0x4000] = bytes([0x00, 0xC1, 0x00, 0xC0, 0x00, 0xC0])
+    return ines(prg)
+
+
 def flag_log_rom():
     """Every start writes bit 7 of its first read of $2002 to $20 plus the number of the start."""
     prg = bytearray(b"\xEA" * 16384)
@@ -102,6 +117,35 @@ class ResetTests(unittest.TestCase):
         path = self.rom(nmi_count_rom())
         self.assertEqual(self.reset_reply(path, 5)[2], "00")
         self.assertEqual(self.reset_reply(path, 5, "--reset-wiring", "ignored")[2], "0B")
+
+    def nmis_around(self, wiring, offsets):
+        """For a reset about `offset` cycles after the fourth frame's NMI is due: the NMIs that ran
+        before it, and those in the 60 cycles after it."""
+        path = self.rom(nmi_log_rom(False))
+        got = {}
+        for offset in offsets:
+            out = self.pipe(path, ["step_n 3 00 00", f"step_cycles {29780 + offset} 00 00",
+                                   "step_cycles 1 00 00 reset", "peek 0021 1", "step_cycles 60 00 00", "peek 0021 2"],
+                            "--reset-wiring", wiring)
+            peeks = [line.split()[-1].decode() for line in out.split(b"\n") if line.startswith(b"ok peek")]
+            before = int(peeks[0], 16)
+            got[offset] = (before, int(peeks[1][:2], 16) - before + int(peeks[1][2:], 16))
+        return got
+
+    def test_reset_uses_up_the_nmi(self):
+        # Not in the wiki; measured on the 2A03's netlist (docs/compare-sweep.md, R3). An edge up to
+        # the fourth of the reset sequence's seven cycles never runs; a later one does.
+        for wiring in ("front-loader", "ignored"):
+            got = self.nmis_around(wiring, range(-14, 30))
+            late = [offset for offset, (_, after) in got.items() if after]
+            # The frame before has had its NMI; the last offsets come after this one's.
+            self.assertEqual((got[-14][0], got[29][0]), (1, 2), got)
+            if wiring == "front-loader":
+                # The PPU's reset turns NMI off, so there is no later edge.
+                self.assertEqual(late, [], got)
+            else:
+                # The edges after the fourth cycle, and nothing between them and the ones before.
+                self.assertTrue(late and late == list(range(-14, max(late) + 1)), got)
 
     def test_vblank_flag_survives(self):
         # "The VBL flag (PPUSTATUS bit 7) is random at power, and unchanged by reset." The reset here

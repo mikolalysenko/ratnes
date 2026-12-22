@@ -644,8 +644,16 @@ records).
 `/RST` falls survives the reset sequence and is taken after the reset handler's first
 instruction. NESdev's [CPU interrupts](https://www.nesdev.org/wiki/CPU_interrupts) says only that
 "a reset also goes through the same sequence, but suppresses writes"; it does not say whether a
-reset clears a pending NMI. **Unresolved.** With the reset point of Section 0.1 item 7 no movie
-in this sweep reaches it.
+reset clears a pending NMI. With the reset point of Section 0.1 item 7 no movie in this sweep
+reaches it. **Resolved since (issue #36): the reset uses the NMI up.** Measured on a switch-level
+simulation of the [Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03) netlist, half a master
+clock at a time: `/NMI` falls some time before or during a reset, and the vector fetches are
+listed. An NMI latched before `/RST` falls never runs, whether `/NMI` stays low or not and whether
+`/RST` is held for 2 cycles or 40. Nor does one that falls after the release, up to 33 half clocks
+before M2 rises for the read of `$FFFC`; one half clock later it runs after the handler's first
+instruction. `BRK` in the same simulation changes from the NMI's vector to its own at the same 33.
+That is the end of M2 in the cycle of the third push, so a reset takes the NMI at the step where
+the other sequences are hijacked, and keeps its own vector.
 
 **I1. An iNES 1.0 header with 0 PRG banks (1 boot ROM, mapper 0).** The image is 16,400 bytes: a
 16-byte header with PRG count `0` and CHR count `1`, then 8 KiB of PRG and 8 KiB of CHR. iNES 1.0
