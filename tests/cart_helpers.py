@@ -1,6 +1,9 @@
 """Helpers for cartridge tests: NES 2.0 image builder, banked byte patterns,
 and driving `cartcheck` and `ratnes info`."""
+import os
 import subprocess
+import tempfile
+import unittest
 
 from harness import CARTCHECK, ratnes
 
@@ -120,3 +123,24 @@ def parse_info(stdout_bytes):
 
 def info_cmd(rom_path, timeout=30):
     return ratnes("info", rom_path, timeout=timeout)
+
+
+class BoardCase(unittest.TestCase):
+    """A test that runs `cartcheck` commands on images it builds."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def rom(self, image):
+        path = os.path.join(self.dir.name, "board.nes")
+        with open(path, "wb") as out:
+            out.write(image)
+        return path
+
+    def run_cmds(self, image, cmds):
+        """What the commands print. One string may hold several, with semicolons between them."""
+        cmds = [one for cmd in cmds for one in cmd.split(";") if one]
+        done = run_cartcheck(self.rom(image), "\n".join(cmds) + "\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.decode("ascii").split()

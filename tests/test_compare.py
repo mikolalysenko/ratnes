@@ -480,7 +480,8 @@ def _cart_crate_mappers():
             | _match_arm_mappers("board/menu.rt", "menu_kind")
             | _match_arm_mappers("board/outer.rt", "outer_kind")
             | _match_arm_mappers("board/mmc3multi.rt", "mmc3multi_kind")
-            | _match_arm_mappers("board/mmc3multi.rt", "kind_below_373"))
+            | _match_arm_mappers("board/mmc3multi.rt", "kind_below_373")
+            | _match_arm_mappers("board/mmc3port.rt", "mmc3port_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):
