@@ -1,0 +1,173 @@
+//! What the CPU reads from and writes to the boards of `menu.rt`.
+#![dialect(Rust)]
+
+use super::menu::{Menu, MenuKind};
+use super::bank_offset;
+
+const PRG_8K: usize = 8192;
+const PRG_16K: usize = 16384;
+
+impl Menu {
+    /// Whether nothing answers at `addr`.
+    fn absent(&self, len: usize, addr: u16) -> bool
+        ensures sem { result ≡ specs.menu_absent self.now len addr }
+    {
+        let lines = self.lines();
+        match self.kind {
+            // Its menu counts the games by finding the banks that are not there. UNPINNED: that
+            // submapper 1 does the same; the page says it of submapper 0.
+            MenuKind::M63 | MenuKind::M63Small => (self.bank(len, addr >= 0xC000) & 0xFF) * PRG_16K >= len,
+            MenuKind::M235 => self.empty_socket(len),
+            // While A8 is low, a connected pad that A7-A4 name turns the upper half off.
+            MenuKind::M414 => addr >= 0xC000 && (lines & 0x100) == 0 && ((lines >> 4) & self.reg(7) & 0x0F) != 0,
+            _ => false,
+        }
+    }
+
+    /// The address that the ROM sees: the solder pads can take the place of its lowest lines.
+    fn rom_addr(&self, addr: u16) -> u16
+        ensures sem { result ≡ specs.menu_rom_addr self.now addr }
+    {
+        let lines = self.lines();
+        let pads = (addr & 0xFFF0) | ((self.byte(7) & 0x0F) as u16);
+        match self.kind {
+            MenuKind::M380 => if (lines & 0x100) != 0 { pads } else { addr },
+            MenuKind::M449 => if (lines & 0x200) != 0 { pads } else { addr },
+            MenuKind::M519 => if (lines & 0x40) != 0 { pads } else { addr },
+            _ => addr,
+        }
+    }
+
+    fn read_rom(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.menu_read_rom self.now prg.now addr }
+    {
+        if prg.is_empty() || self.absent(prg.len(), addr) {
+            None
+        } else {
+            let at = self.rom_addr(addr);
+            Some(prg[bank_offset(prg.len(), PRG_8K, self.page(prg.len(), addr), at)])
+        }
+    }
+
+    /// 402 has no RAM: A11 lets $6000-$7FFF show what $E000-$FFFF does.
+    fn shows_rom_low(&self) -> bool
+        ensures sem { result ≡ specs.menu_shows_rom_low self.now }
+    {
+        (self.lines() & 0x800) != 0
+    }
+
+    /// Whether $6000-$7FFF is PRG RAM, for images that have some.
+    fn has_ram(&self) -> bool
+        ensures sem { result ≡ specs.menu_has_ram self.now }
+    {
+        match self.kind {
+            MenuKind::M402 => false,
+            _ => true,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.menu_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, addr)
+        } else if addr < 0x6000 {
+            None
+        } else if self.has_ram() {
+            if prg_ram.is_empty() { None } else { Some(prg_ram[bank_offset(prg_ram.len(), PRG_8K, 0, addr)]) }
+        } else if self.shows_rom_low() {
+            self.read_rom(prg, addr | 0x8000)
+        } else {
+            None
+        }
+    }
+
+    fn latch_lines(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.menu_latch_lines self.old addr }
+    {
+        self.regs[0] = (addr & 0xFF) as u8;
+        self.regs[1] = ((addr >> 8) & 0x7F) as u8;
+    }
+
+    /// Whether the address lines last latched keep the next ones out.
+    fn locked(&self) -> bool
+        ensures sem { result ≡ specs.menu_locked self.now }
+    {
+        let lines = self.lines();
+        match self.kind {
+            MenuKind::M265 => (lines & 0x2000) != 0,
+            MenuKind::M375 => (lines & 0x800) != 0,
+            MenuKind::M382 => (lines & 0x20) != 0,
+            MenuKind::M454 | MenuKind::M519 => (lines & 0x100) != 0,
+            _ => false,
+        }
+    }
+
+    /// What the byte's latch holds after a write.
+    fn next_byte(&self, value: u8) -> u8
+        ensures sem { result ≡ specs.menu_next_byte self.now value }
+    {
+        let old = self.byte(2);
+        match self.kind {
+            // Either of the two outer bits locks both.
+            MenuKind::M453 => if (old & 0x60) != 0 { (old & 0x60) | (value & 0x9F) } else { value },
+            // The byte's latch opens only once A8 has closed that of the lines.
+            MenuKind::M454 => if self.locked() { value } else { old },
+            // Of the locked byte only the inner CHR bank still changes.
+            MenuKind::M519 => if self.locked() { (old & 0xFC) | (value & 0x03) } else { value },
+            _ => value,
+        }
+    }
+
+    /// The latch. `value` is what the bus carries.
+    fn write_high(&mut self, addr: u16, value: u8)
+        ensures sem { self.new ≡ specs.menu_write_high self.old addr value }
+    {
+        let next = self.next_byte(value);
+        if !self.locked() {
+            self.latch_lines(addr);
+        }
+        self.regs[2] = next;
+    }
+
+    /// What the bus carries when the CPU writes `data` over the ROM. UNPINNED: the pages of the
+    /// boards that aren't listed here say nothing of bus conflicts, or say that there are none.
+    fn conflict(&self, prg: &[u8], addr: u16, data: u8) -> u8
+        ensures sem { result ≡ specs.menu_conflict self.now prg.now addr «data» }
+    {
+        match self.kind {
+            MenuKind::M271 | MenuKind::M381 | MenuKind::M382 | MenuKind::M414 | MenuKind::M429Conflict => {
+                match self.read_rom(prg, addr) {
+                    Some(rom) => data & rom,
+                    None => data,
+                }
+            }
+            _ => data,
+        }
+    }
+
+    /// Whether the latch hears a write to `addr`. 541's is at $C000-$FFFF. UNPINNED: that
+    /// 409's hears all of $8000-$FFFF; its one game writes to $C000-$CFFF.
+    fn hears(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.menu_hears self.now addr }
+    {
+        match self.kind {
+            MenuKind::M541 => addr >= 0xC000,
+            _ => addr >= 0x8000,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.menu_cpu_write_board self.old prg.now addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.menu_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if self.hears(addr) {
+            let value = self.conflict(prg, addr, data);
+            self.write_high(addr, value);
+        }
+        if addr >= 0x6000 && addr < 0x8000 && self.has_ram() && !prg_ram.is_empty() {
+            let at = bank_offset(prg_ram.len(), PRG_8K, 0, addr);
+            prg_ram[at] = data;
+        }
+    }
+}
