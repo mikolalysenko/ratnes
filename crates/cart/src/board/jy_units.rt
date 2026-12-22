@@ -1,0 +1,178 @@
+//! The two units of J.Y. Company's ASIC that count by themselves: its interrupt counter and its
+//! multiplier. https://www.nesdev.org/wiki/J.Y._Company_ASIC
+#![dialect(Rust)]
+
+/// $C000-$C007, and what they count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JyIrq {
+    pub enabled: bool,
+    /// $C001: the direction in bits 6 and 7, the prescaler's size in bit 2, the source in 0 and 1.
+    pub mode: u8,
+    pub prescaler: u8,
+    pub counter: u8,
+    /// $C006: what the values for the prescaler and the counter are XORed with.
+    pub flip: u8,
+    pub pending: bool,
+    /// The PPU's A12 as it was last seen.
+    pub a12: bool,
+}
+
+/// One up or one down, as `up` says.
+fn moved(value: u8, up: bool) -> u8
+    ensures sem { result ≡ specs.jy_moved value up }
+{
+    if up { value.wrapping_add(1) } else { value.wrapping_sub(1) }
+}
+
+/// Whether the bits of `value` under `mask` have just wrapped: to 0 counting up, to all ones
+/// counting down.
+fn wrapped(value: u8, mask: u8, up: bool) -> bool
+    ensures sem { result ≡ specs.jy_wrapped value mask up }
+{
+    (value & mask) == (if up { 0 } else { mask })
+}
+
+impl JyIrq {
+    /// UNPINNED: all 0 at power-on.
+    pub fn new() -> JyIrq
+        ensures sem { result ≡ specs.jy_irq_new }
+    {
+        JyIrq {
+            enabled: false,
+            mode: 0,
+            prescaler: 0,
+            counter: 0,
+            flip: 0,
+            pending: false,
+            a12: false,
+        }
+    }
+
+    /// One clock from the chosen source.
+    fn step(&mut self)
+        ensures sem { self.new ≡ specs.jy_irq_step self.old }
+    {
+        let way = self.mode & 0xC0;
+        if self.enabled && (way == 0x40 || way == 0x80) {
+            let up = way == 0x40;
+            self.prescaler = moved(self.prescaler, up);
+            if wrapped(self.prescaler, if (self.mode & 0x04) != 0 { 0x07 } else { 0xFF }, up) {
+                self.counter = moved(self.counter, up);
+                if wrapped(self.counter, 0xFF, up) {
+                    self.pending = true;
+                }
+            }
+        }
+    }
+
+    /// A clock from `source`: 0 for a CPU cycle, 1 for a rise of the PPU's A12, 2 for a read of
+    /// the PPU, 3 for a write of the CPU.
+    pub fn clock(&mut self, source: u8)
+        ensures sem { self.new ≡ specs.jy_irq_clock self.old source }
+    {
+        if (self.mode & 0x03) == source {
+            self.step();
+        }
+    }
+
+    /// The PPU's address. A12 has no filter here, so that it rises eight times in a scanline.
+    pub fn watch(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.jy_irq_watch self.old addr }
+    {
+        let high = (addr & 0x1000) != 0;
+        if high && !self.a12 {
+            self.clock(1);
+        }
+        self.a12 = high;
+    }
+
+    /// Off: a pending interrupt is acknowledged and the prescaler cleared.
+    fn switch(&mut self, on: bool)
+        ensures sem { self.new ≡ specs.jy_irq_switch self.old on }
+    {
+        self.enabled = on;
+        if !on {
+            self.pending = false;
+            self.prescaler = 0;
+        }
+    }
+
+    /// $C000-$C007. The mode that $C007 configures is unknown, and no known game uses it.
+    pub fn write(&mut self, index: u8, data: u8)
+        ensures sem { self.new ≡ specs.jy_irq_write self.old index «data» }
+    {
+        match index {
+            0 => self.switch((data & 0x01) != 0),
+            1 => self.mode = data,
+            2 => self.switch(false),
+            3 => self.switch(true),
+            4 => self.prescaler = data ^ self.flip,
+            5 => self.counter = data ^ self.flip,
+            6 => self.flip = data,
+            _ => {}
+        }
+    }
+}
+
+/// $5800-$5803: a multiplier of two bytes, an adder and a byte to test the chip with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JyCalc {
+    pub factor: u8,
+    /// The factor, moved up by a bit for each bit of `rest` that is done.
+    pub moved: u16,
+    pub rest: u8,
+    pub product: u16,
+    pub sum: u8,
+    pub test: u8,
+}
+
+impl JyCalc {
+    /// UNPINNED: all 0 at power-on.
+    pub fn new() -> JyCalc
+        ensures sem { result ≡ specs.jy_calc_new }
+    {
+        JyCalc { factor: 0, moved: 0, rest: 0, product: 0, sum: 0, test: 0 }
+    }
+
+    /// The product is there eight cycles after the write to $5801, and "if the registers are read
+    /// from earlier than that, intermediate results are obtained". UNPINNED: which ones; here
+    /// each cycle adds what one bit of the second factor gives, from its lowest.
+    pub fn clock(&mut self)
+        ensures sem { self.new ≡ specs.jy_calc_clock self.old }
+    {
+        if (self.rest & 0x01) != 0 {
+            self.product = self.product.wrapping_add(self.moved);
+        }
+        self.moved = (self.moved & 0x7FFF) << 1;
+        self.rest >>= 1;
+    }
+
+    pub fn write(&mut self, index: u8, data: u8)
+        ensures sem { self.new ≡ specs.jy_calc_write self.old index «data» }
+    {
+        match index {
+            0 => self.factor = data,
+            1 => {
+                self.moved = self.factor as u16;
+                self.rest = data;
+                self.product = 0;
+            }
+            2 => self.sum = self.sum.wrapping_add(data),
+            _ => {
+                self.sum = 0;
+                self.test = data;
+            }
+        }
+    }
+
+    pub fn read(&self, index: u8) -> u8
+        ensures sem { result ≡ specs.jy_calc_read self.now index }
+    {
+        match index {
+            0 => self.product as u8,
+            1 => (self.product >> 8) as u8,
+            2 => self.sum,
+            _ => self.test,
+        }
+    }
+}

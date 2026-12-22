@@ -1,0 +1,403 @@
+-- Register semantics of the boards with J.Y. Company's ASIC.
+-- Sources: https://www.nesdev.org/wiki/J.Y._Company_ASIC (35, 90, 209, 211) and, as
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_NNN, the pages of 281, 282, 295, 358, 386, 387, 388
+-- and 397.
+--
+-- `regs` holds $8000-$8003, $D000-$D003 and $9000-$9007; `high` holds $A000-$A007 and
+-- $B000-$B007. `timer` is the interrupt counter with $C000-$C007, `calc` the multiplier, the
+-- adder and the test byte at $5800-$5803.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use
+    bank_offset, ciram_index, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-jy-Jy as Jy,
+    board-jy-JyKind as JyKind,
+    board-jy_units-JyCalc as JyCalc,
+    board-jy_units-JyIrq as JyIrq
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length,
+    ltb, not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- The interrupt counter ----
+
+abbrev pub jy_moved : (value : ℕ) → (up : Bool) → ℕ
+jy_moved value up = cond up ((value + 1) % 256) ((value + 255) % 256)
+
+-- Counting up wraps to 0, counting down to all ones.
+abbrev pub jy_wrapped : (value mask : ℕ) → (up : Bool) → Bool
+jy_wrapped value mask up = eqb (bit_and value mask) (cond up 0 mask)
+
+abbrev pub jy_irq_new : JyIrq
+jy_irq_new = record {
+    enabled = false;
+    mode = 0;
+    prescaler = 0;
+    counter = 0;
+    flip = 0;
+    pending = false;
+    a12 = false;
+}
+
+abbrev pub jy_irq_step : JyIrq → JyIrq
+jy_irq_step t =
+    let way = bit_and t.mode 192 in
+    let up = eqb way 64 in
+    let scaled = jy_moved t.prescaler up in
+    let counted = jy_moved t.counter up in
+    let small = cond (not (eqb (bit_and t.mode 4) 0)) 7 255 in
+    cond (t.enabled && (up || eqb way 128))
+        (cond (jy_wrapped scaled small up)
+            (record t {
+                prescaler = scaled;
+                counter = counted;
+                pending = cond (jy_wrapped counted 255 up) true t.pending;
+            })
+            (record t { prescaler = scaled }))
+        t
+
+abbrev pub jy_irq_clock : JyIrq → (source : ℕ) → JyIrq
+jy_irq_clock t source = cond (eqb (bit_and t.mode 3) source) (jy_irq_step t) t
+
+abbrev pub jy_irq_watch : JyIrq → (addr : ℕ) → JyIrq
+jy_irq_watch t addr =
+    let high = not (eqb (bit_and addr 4096) 0) in
+    record (cond (high && not t.a12) (jy_irq_clock t 1) t) { a12 = high }
+
+abbrev pub jy_irq_switch : JyIrq → (on : Bool) → JyIrq
+jy_irq_switch t on =
+    cond on
+        (record t { enabled = on })
+        (record t { enabled = on; pending = false; prescaler = 0 })
+
+abbrev pub jy_irq_write : JyIrq → (index byte : ℕ) → JyIrq
+jy_irq_write t index byte =
+    cond (eqb index 0) (jy_irq_switch t (not (eqb (bit_and byte 1) 0)))
+    (cond (eqb index 1) (record t { mode = byte })
+    (cond (eqb index 2) (jy_irq_switch t false)
+    (cond (eqb index 3) (jy_irq_switch t true)
+    (cond (eqb index 4) (record t { prescaler = bit_xor byte t.flip })
+    (cond (eqb index 5) (record t { counter = bit_xor byte t.flip })
+    (cond (eqb index 6) (record t { flip = byte })
+    t))))))
+
+-- ---- The multiplier ----
+
+abbrev pub jy_calc_new : JyCalc
+jy_calc_new = record { factor = 0; moved = 0; rest = 0; product = 0; sum = 0; test = 0 }
+
+abbrev pub jy_calc_clock : JyCalc → JyCalc
+jy_calc_clock c = record c {
+    product = cond (not (eqb (bit_and c.rest 1) 0)) ((c.product + c.moved) % 65536) c.product;
+    moved = bit_and c.moved 32767 * 2;
+    rest = c.rest / 2;
+}
+
+abbrev pub jy_calc_write : JyCalc → (index byte : ℕ) → JyCalc
+jy_calc_write c index byte =
+    cond (eqb index 0) (record c { factor = byte })
+    (cond (eqb index 1) (record c { moved = c.factor; rest = byte; product = 0 })
+    (cond (eqb index 2) (record c { sum = (c.sum + byte) % 256 })
+    (record c { sum = 0; test = byte })))
+
+abbrev pub jy_calc_read : JyCalc → (index : ℕ) → ℕ
+jy_calc_read c index =
+    cond (eqb index 0) (c.product % 256)
+    (cond (eqb index 1) (c.product / 256 % 256)
+    (cond (eqb index 2) c.sum c.test))
+
+-- ---- Which board, and its outer banks ----
+
+abbrev pub jy_kind : (mapper : ℕ) → Option JyKind
+jy_kind mapper =
+    cond (eqb mapper 35 || eqb mapper 209 || eqb mapper 211) (Some JyKind.M209)
+    (cond (eqb mapper 90) (Some JyKind.M90)
+    (cond (eqb mapper 281) (Some JyKind.M281)
+    (cond (eqb mapper 282) (Some JyKind.M282)
+    (cond (eqb mapper 295) (Some JyKind.M295)
+    (cond (eqb mapper 358) (Some JyKind.M358)
+    (cond (eqb mapper 386) (Some JyKind.M386)
+    (cond (eqb mapper 387) (Some JyKind.M387)
+    (cond (eqb mapper 388) (Some JyKind.M388)
+    (cond (eqb mapper 397) (Some JyKind.M397)
+    None)))))))))
+
+abbrev pub jy_prg_inner : JyKind → ℕ
+jy_prg_inner kind =
+    elim kind [
+        JyKind.M209 ↦ 63
+        | JyKind.M90 ↦ 63
+        | JyKind.M295 ↦ 15
+        | JyKind.M387 ↦ 15
+        | _ ↦ 31
+    ]
+
+abbrev pub jy_prg_outer : JyKind → (outer : ℕ) → ℕ
+jy_prg_outer kind outer =
+    let split = bit_or (bit_and (outer / 2) 1) (bit_and (outer / 4) 2) in
+    elim kind [
+        JyKind.M209 ↦ bit_and outer 6 * 32
+        | JyKind.M90 ↦ bit_and outer 6 * 32
+        | JyKind.M281 ↦ bit_and outer 3 * 32
+        | JyKind.M282 ↦ bit_and outer 6 * 16
+        | JyKind.M358 ↦ bit_and outer 6 * 16
+        | JyKind.M397 ↦ bit_and outer 6 * 16
+        | JyKind.M295 ↦ bit_and outer 7 * 16
+        | JyKind.M386 ↦ split * 32
+        | JyKind.M387 ↦ split * 16
+        | JyKind.M388 ↦ bit_and outer 12 * 8
+    ]
+
+abbrev pub jy_chr_inner : JyKind → (outer : ℕ) → ℕ
+jy_chr_inner kind outer =
+    elim kind [
+        JyKind.M281 ↦ 255
+        | JyKind.M295 ↦ 127
+        | JyKind.M397 ↦ 127
+        | _ ↦ cond (not (eqb (bit_and outer 32) 0)) 511 255
+    ]
+
+abbrev pub jy_chr_a19 : JyKind → (outer : ℕ) → ℕ
+jy_chr_a19 kind outer =
+    elim kind [
+        JyKind.M209 ↦ bit_and (outer / 8) 3
+        | JyKind.M90 ↦ bit_and (outer / 8) 3
+        | JyKind.M282 ↦ cond (not (eqb (bit_and outer 16) 0)) (bit_and (outer / 8) 1) 0
+        | JyKind.M388 ↦ bit_and (outer / 2) 1
+        | _ ↦ bit_and (outer / 4) 1
+    ]
+
+abbrev pub jy_chr_outer : JyKind → (outer : ℕ) → ℕ
+jy_chr_outer kind outer =
+    let a18 = cond (not (eqb (bit_and outer 32) 0)) 0 (bit_and outer 1) in
+    elim kind [
+        JyKind.M281 ↦ bit_and outer 3 * 256
+        | JyKind.M295 ↦ bit_and outer 7 * 128
+        | JyKind.M397 ↦ bit_and outer 7 * 128
+        | _ ↦ bit_or (jy_chr_a19 kind outer * 512) (a18 * 256)
+    ]
+
+abbrev pub jy_reversed : (v : ℕ) → ℕ
+jy_reversed v =
+    bit_or (bit_or (bit_or (bit_or (bit_or (bit_or
+        (bit_and v 1 * 64)
+        (bit_and v 2 * 16))
+        (bit_and v 4 * 4))
+        (bit_and v 8))
+        (bit_and (v / 4) 4))
+        (bit_and (v / 16) 2))
+        (bit_and (v / 64) 1)
+
+-- ---- The chip's registers ----
+
+abbrev pub jy_new : JyKind → Jy
+jy_new kind = record {
+    kind = kind;
+    regs = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    high = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    latches = 0;
+    timer = jy_irq_new;
+    calc = jy_calc_new;
+}
+
+abbrev pub jy_reg : Jy → (index : ℕ) → ℕ
+jy_reg b index = get_or b.regs index 0
+
+abbrev pub jy_high : Jy → (index : ℕ) → ℕ
+jy_high b index = get_or b.high index 0
+
+abbrev pub jy_has : Jy → (index mask : ℕ) → Bool
+jy_has b index mask = not (eqb (bit_and (jy_reg b index) mask) 0)
+
+-- The boards that don't connect the CPU's A11 to the chip.
+abbrev pub jy_wired : Jy → (addr : ℕ) → ℕ
+jy_wired b addr =
+    elim b.kind [
+        JyKind.M209 ↦ addr
+        | JyKind.M90 ↦ addr
+        | JyKind.M358 ↦ addr
+        | _ ↦ bit_and addr 63487
+    ]
+
+-- ---- PRG ROM: banks of 8 KiB ----
+
+abbrev pub jy_prg_number : Jy → (index : ℕ) → ℕ
+jy_prg_number b index =
+    let bank = jy_reg b index in
+    cond (eqb (bit_and (jy_reg b 4) 3) 3) (jy_reversed bank) bank
+
+abbrev pub jy_prg_top : Jy → ℕ
+jy_prg_top b = cond (jy_has b 4 4) (jy_prg_number b 3) 255
+
+abbrev pub jy_prg_window : Jy → (slot : ℕ) → ℕ
+jy_prg_window b slot =
+    let mode = bit_and (jy_reg b 4) 3 in
+    cond (eqb mode 0) (jy_prg_top b * 4 + slot)
+    (cond (eqb mode 1) (cond (ltb slot 2) (jy_reg b 1) (jy_prg_top b) * 2 + bit_and slot 1)
+    (cond (eqb slot 3) (jy_prg_top b) (jy_prg_number b slot)))
+
+abbrev pub jy_prg_low : Jy → ℕ
+jy_prg_low b =
+    let mode = bit_and (jy_reg b 4) 3 in
+    let bank = jy_prg_number b 3 in
+    cond (eqb mode 0) (bank * 4 + 3) (cond (eqb mode 1) (bank * 2 + 1) bank)
+
+abbrev pub jy_read_rom : Jy → (prg : List ℕ) → (addr : ℕ) → Option ℕ
+jy_read_rom b prg addr =
+    let window = cond (leb 32768 addr)
+        (jy_prg_window b (bit_and (addr / 8192) 3)) (jy_prg_low b) in
+    let bank = bit_or (bit_and window (jy_prg_inner b.kind)) (jy_prg_outer b.kind (jy_reg b 7)) in
+    cond (eqb (length prg) 0) None
+        (get_elem? prg (bank_offset (length prg) 8192 bank addr))
+
+-- ---- CPU reads ----
+
+abbrev pub jy_port : Jy → (addr : ℕ) → Option ℕ
+jy_port b addr =
+    let at = jy_wired b addr in
+    cond (eqb at 20480 || eqb at 21504 || eqb at 23552) (Some 0)
+    (cond (eqb (bit_and at 63488) 22528) (Some (jy_calc_read b.calc (bit_and at 3 % 256))) None)
+
+abbrev pub jy_cpu_read : Jy → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+jy_cpu_read b prg prg_ram addr =
+    cond (leb 32768 addr) (jy_read_rom b prg addr)
+    (cond (leb 24576 addr)
+        (cond (jy_has b 4 128) (jy_read_rom b prg addr) (read_prg_ram prg_ram addr))
+        (jy_port b addr))
+
+-- ---- CPU writes ----
+
+-- 0 to 15 for `regs`, 16 to 31 for `high`, 255 for neither.
+abbrev pub jy_place : Jy → (addr : ℕ) → ℕ
+jy_place b addr =
+    let at = jy_wired b addr in
+    let block = bit_and at 63488 in
+    cond (eqb block 32768) (bit_and at 3)
+    (cond (eqb block 36864) (8 + bit_and at 7)
+    (cond (eqb block 40960) (16 + bit_and at 7)
+    (cond (eqb block 45056) (24 + bit_and at 7)
+    (cond (eqb block 53248) (4 + bit_and at 3)
+    255))))
+
+abbrev pub jy_write_reg : Jy → (addr byte : ℕ) → Jy
+jy_write_reg b addr byte =
+    let place = jy_place b addr in
+    cond (eqb (bit_and addr 61440) 49152)
+        (record b { timer = jy_irq_write b.timer (bit_and addr 7 % 256) byte })
+    (cond (eqb (bit_and (jy_wired b addr) 63488) 22528)
+        (record b { calc = jy_calc_write b.calc (bit_and addr 3 % 256) byte })
+    (cond (ltb place 16) (record b { regs = set b.regs place byte })
+    (cond (ltb place 32) (record b { high = set b.high (bit_and place 15) byte })
+    b)))
+
+abbrev pub jy_cpu_write_board : Jy → (addr byte : ℕ) → Jy
+jy_cpu_write_board b addr byte =
+    jy_write_reg (record b { timer = jy_irq_clock b.timer 3 }) addr byte
+
+abbrev pub jy_cpu_write_ram : Jy → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+jy_cpu_write_ram b prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 32768 && not (jy_has b 4 128))
+        (write_prg_ram prg_ram addr byte) prg_ram
+
+-- ---- CHR: banks of 1 KiB, `slot` 0 to 7 ----
+
+abbrev pub jy_chr_mode : Jy → ℕ
+jy_chr_mode b = bit_and (jy_reg b 4 / 8) 3
+
+abbrev pub jy_chr_index : Jy → (slot : ℕ) → ℕ
+jy_chr_index b slot =
+    let mode = jy_chr_mode b in
+    let latch = cond (ltb slot 4) 1 2 in
+    let second = jy_has b 7 128 && not (eqb (bit_and b.latches latch) 0) in
+    cond (eqb mode 0) 0
+    (cond (eqb mode 1) (bit_and slot 4 + cond second 2 0)
+    (cond (eqb mode 2) (bit_and slot 6) slot))
+
+abbrev pub jy_chr_placed : Jy → (bank : ℕ) → ℕ
+jy_chr_placed b bank =
+    let outer = jy_reg b 7 in
+    bit_or (bit_and bank (jy_chr_inner b.kind outer)) (jy_chr_outer b.kind outer)
+
+abbrev pub jy_chr_page : Jy → (addr : ℕ) → ℕ
+jy_chr_page b addr =
+    let slot = bit_and (addr / 1024) 7 in
+    let index = jy_chr_index b slot in
+    let bank = jy_reg b (8 + index) + jy_high b index * 256 in
+    let mode = jy_chr_mode b in
+    jy_chr_placed b
+        (cond (eqb mode 0) (bank * 8 + slot)
+        (cond (eqb mode 1) (bank * 4 + bit_and slot 3)
+        (cond (eqb mode 2) (bank * 2 + bit_and slot 1) bank)))
+
+-- ---- Nametables: `table` 0 to 3 ----
+
+abbrev pub jy_free_tables : Jy → Bool
+jy_free_tables b = elim b.kind [ JyKind.M90 ↦ false | JyKind.M388 ↦ false | _ ↦ true ]
+
+abbrev pub jy_rom_table : Jy → (table : ℕ) → Bool
+jy_rom_table b table =
+    let differs = not (eqb (bit_and (bit_xor (jy_high b (8 + table)) (jy_reg b 6)) 128) 0) in
+    jy_free_tables b && jy_has b 4 32 && (jy_has b 4 64 || differs)
+
+abbrev pub jy_table_page : Jy → (table : ℕ) → ℕ
+jy_table_page b table =
+    jy_chr_placed b (bit_or (jy_high b (8 + table)) (jy_high b (12 + table) * 256))
+
+-- $D001's arrangement, for boards and modes without pages for each nametable.
+abbrev pub jy_arrangement : Jy → Arrangement
+jy_arrangement b =
+    let which = bit_and (jy_reg b 5) 3 in
+    cond (eqb which 0) Arrangement.Vertical
+    (cond (eqb which 1) Arrangement.Horizontal
+    (cond (eqb which 2) Arrangement.SingleLower Arrangement.SingleUpper))
+
+abbrev pub jy_ciram_at : Jy → (addr : ℕ) → ℕ
+jy_ciram_at b addr =
+    let table = bit_and (addr / 1024) 3 in
+    cond (jy_free_tables b && (jy_has b 4 32 || jy_has b 5 8))
+        (bit_and (jy_high b (8 + table)) 1 * 1024 + bit_and addr 1023)
+        (ciram_index (jy_arrangement b) addr)
+
+-- ---- The PPU's reads, writes and address ----
+
+abbrev pub jy_ppu_read : Jy → (chr chr_ram ciram : List ℕ) → (addr : ℕ) → ℕ
+jy_ppu_read b chr chr_ram ciram addr =
+    let table = bit_and (addr / 1024) 3 in
+    cond (ltb addr 8192) (read_chr chr chr_ram 1024 (jy_chr_page b addr) addr)
+    (cond (jy_rom_table b table) (read_chr chr chr_ram 1024 (jy_table_page b table) addr)
+        (get_or ciram (jy_ciram_at b addr) 0))
+
+abbrev pub jy_ppu_write_chr : Jy → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+jy_ppu_write_chr b chr chr_ram addr byte =
+    let table = bit_and (addr / 1024) 3 in
+    cond (jy_has b 6 64)
+        (cond (ltb addr 8192) (write_chr chr chr_ram 1024 (jy_chr_page b addr) addr byte)
+        (cond (jy_rom_table b table)
+            (write_chr chr chr_ram 1024 (jy_table_page b table) addr byte) chr_ram))
+        chr_ram
+
+abbrev pub jy_ppu_write_ciram : Jy → (addr byte : ℕ) → (ciram : List ℕ) → List ℕ
+jy_ppu_write_ciram b addr byte ciram =
+    let table = bit_and (addr / 1024) 3 in
+    cond (leb 8192 addr && not (jy_rom_table b table)) (set ciram (jy_ciram_at b addr) byte) ciram
+
+abbrev pub jy_ppu_read_step : Jy → (addr : ℕ) → Jy
+jy_ppu_read_step b addr =
+    let latch = cond (not (eqb (bit_and addr 4096) 0)) 2 1 in
+    let at = bit_and addr 12280 in
+    record b {
+        timer = jy_irq_clock b.timer 2;
+        latches = cond (eqb at 4056) (bit_and b.latches (bit_xor 3 latch))
+            (cond (eqb at 4072) (bit_or b.latches latch) b.latches);
+    }
+
+abbrev pub jy_ppu_addr : Jy → (addr : ℕ) → Jy
+jy_ppu_addr b addr = record b { timer = jy_irq_watch b.timer addr }
+
+abbrev pub jy_cpu_clock : Jy → Jy
+jy_cpu_clock b = record b { timer = jy_irq_clock b.timer 0; calc = jy_calc_clock b.calc }
+
+abbrev pub jy_irq : Jy → Bool
+jy_irq b = b.timer.pending
