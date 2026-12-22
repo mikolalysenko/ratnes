@@ -1,0 +1,370 @@
+//! Several books that share one table. Each book follows the same run and
+//! shows the facts of the table that it owns; it may use the facts of the
+//! others. The first book has the goals and the price.
+//! See specs/TypedJoint.antt.
+#![dialect(Rust)]
+
+use crate::abs::{AbsState, TB_TRUE};
+use crate::cert::{self, CertError, Certificate, GoalRec};
+use crate::cert_v3::{Location, Stage};
+use crate::pot::PotRecV3;
+use crate::typed::{self, Pact, Table};
+use crate::typed_book;
+use crate::typed_edge;
+use crate::typed_law::{self, Own};
+use crate::typed_pass::{self, Book};
+use crate::typed_side;
+
+ghost { from std.Option use some };
+ghost { from native.List use get_elem?, get_or };
+
+/// One of the books: the facts of the table that it proves, and its contracts.
+pub struct Side {
+    pub own: Own,
+    pub pacts: Vec<Pact>,
+}
+
+/// Member number member uses contract number roots[k] of each book k. The
+/// exits of the first of them are the members dests, in order.
+pub struct Bond {
+    pub member: u32,
+    pub roots: Vec<u32>,
+    pub dests: Vec<u32>,
+}
+
+/// The first book leads. The price of its rows is their own part plus byte x,
+/// and it may rise by d for every frame.
+pub struct Joint {
+    pub table: Table,
+    pub x: u16,
+    pub d: u32,
+    pub sides: Vec<Side>,
+    pub bonds: Vec<Bond>,
+}
+
+/// What comes beside a certificate: one book of its own, or several that
+/// share a table. One of the two is empty.
+pub struct Aid {
+    pub book: Book,
+    pub joint: Joint,
+}
+
+fn apart() -> Joint
+    ensures none { length result.sides ≡ 0 }
+{
+    let table = Table { sets: Vec::new(), rels: Vec::new(), kinds: Vec::new(), pairs: Vec::new() };
+    Joint { table, x: 0, d: 0, sides: Vec::new(), bonds: Vec::new() }
+}
+
+fn alone(book: Book) -> Aid
+    ensures sound {
+        (prg : List ℕ) (gs : List types.cert-GoalRec) →
+        specs.typed_pass.Sound prg gs book → specs.typed_bond.Sound prg gs result
+    }
+{
+    Aid { book, joint: apart() }
+}
+
+/// Nothing beside the certificate.
+pub(crate) fn none() -> Aid
+    ensures sound {
+        (prg : List ℕ) (gs : List types.cert-GoalRec) → specs.typed_bond.Sound prg gs result
+    }
+{
+    alone(typed_pass::none())
+}
+
+fn cell_owned(sides: &[Side], c: usize) -> bool
+    ensures sem { result ≡ true → specs.typed_bond.CellOwned sides.now c }
+{
+    let mut k: usize = 0;
+    while k < sides.len() {
+        if typed_law::owns(&sides[k].own.cells, c) { return true; }
+        k += 1;
+    }
+    false
+}
+
+fn tie_owned(sides: &[Side], i: usize) -> bool
+    ensures sem { result ≡ true → specs.typed_bond.TieOwned sides.now i }
+{
+    let mut k: usize = 0;
+    while k < sides.len() {
+        if typed_law::owns(&sides[k].own.ties, i) { return true; }
+        k += 1;
+    }
+    false
+}
+
+// Every set but the full one has an owner.
+fn cells_owned(j: &Joint, log: &mut Location) -> bool
+    ensures sem { result ≡ true → specs.typed_bond.CellsOwned j.now 2048 }
+{
+    let mut c: usize = 0;
+    while c < 2048 {
+        let p = typed::kind(&j.table.kinds, c as u16);
+        if !typed_law::whole(&j.table, p) && !cell_owned(&j.sides, c) {
+            log.node = c;
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+fn ties_owned(j: &Joint, log: &mut Location) -> bool
+    ensures sem {
+        result ≡ true → specs.typed_bond.TiesOwned j.now (length j.now.table.pairs)
+    }
+{
+    let mut i: usize = 0;
+    while i < j.table.pairs.len() {
+        if !tie_owned(&j.sides, i) {
+            log.node = 2048;
+            log.target = i;
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Every contract of one book does what it says. The rows of each are read
+// from the bytes, from place at onward.
+fn pacts_ok(
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, x: u16, d: u32, ps: &[Pact],
+    bytes: &[u8], at: &mut usize, log: &mut Location,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    ensures sem {
+        result ≡ true →
+        specs.typed_bond.SwornTo prg.now gs.now t.now o.now lead x d ps.now (length ps.now)
+    }
+{
+    let mut i: usize = 0;
+    while i < ps.len() {
+        let l = typed_book::listing(bytes, at, &ps[i].entry.st);
+        if !typed_side::pact_ok(prg, gs, t, o, lead, x, d, ps, i, &l.rows, &l.ways) {
+            let (j, why, m) = typed_side::fault(prg, gs, t, o, lead, x, d, ps, i, &l.rows, &l.ways);
+            if j < l.rows.len() { log.at(j, &l.rows[j].st); }
+            log.row = i;
+            log.target = m;
+            log.stage = why;
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Book k does what it says. The first one leads.
+fn side_ok(
+    prg: &[u8], gs: &[GoalRec], j: &Joint, k: usize, bytes: &[u8], at: &mut usize, log: &mut Location,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    requires inside { k < length j.now.sides }
+    ensures sem { result ≡ true → specs.typed_bond.SideOk prg.now gs.now j.now k }
+{
+    let h = &j.sides[k];
+    pacts_ok(prg, gs, &j.table, &h.own, k == 0, j.x, j.d, &h.pacts, bytes, at, log)
+}
+
+fn sides_ok(
+    prg: &[u8], gs: &[GoalRec], j: &Joint, bytes: &[u8], at: usize, log: &mut Location,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    ensures sem {
+        result ≡ true → specs.typed_bond.SidesTo prg.now gs.now j.now (length j.now.sides)
+    }
+{
+    let mut at = at;
+    let mut k: usize = 0;
+    while k < j.sides.len() {
+        log.table = k;
+        if !side_ok(prg, gs, j, k, bytes, &mut at, log) { return false; }
+        k += 1;
+    }
+    log.table = 0;
+    true
+}
+
+/// Every fact of the table has an owner, and every book does what it says.
+fn joint_ok(
+    prg: &[u8], gs: &[GoalRec], j: &Joint, bytes: &[u8], at: usize, log: &mut Location,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    ensures sem { result ≡ true → specs.typed_joint.Allied prg.now gs.now j.now }
+{
+    log.stage = Stage::Owner;
+    if !cells_owned(j, log) { return false; }
+    if !ties_owned(j, log) { return false; }
+    sides_ok(prg, gs, j, bytes, at, log)
+}
+
+// The state is in the entry of the contract that the roots name in book k.
+fn door(j: &Joint, roots: &[u32], a: &AbsState, k: usize) -> bool
+    requires inside { k < length j.now.sides }
+    ensures sem { result ≡ true → specs.typed_bond.Door j.now roots.now a.now k }
+{
+    if k >= roots.len() { return false; }
+    let ps = &j.sides[k].pacts;
+    let i = roots[k] as usize;
+    if i >= ps.len() { return false; }
+    if k > 0 && ps[i].exits.len() != 0 { return false; }
+    typed_edge::enters(&j.table, a, &ps[i].entry)
+}
+
+fn opens(j: &Joint, roots: &[u32], a: &AbsState, log: &mut Location) -> bool
+    ensures sem {
+        result ≡ true → specs.typed_bond.DoorsTo j.now roots.now a.now (length j.now.sides)
+    }
+{
+    let mut k: usize = 0;
+    while k < j.sides.len() {
+        if !door(j, roots, a, k) {
+            log.target = k;
+            log.stage = Stage::Door;
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The number of the bond that starts at member i, or the number of bonds.
+fn bond_of(j: &Joint, i: usize) -> usize {
+    let mut k: usize = 0;
+    while k < j.bonds.len() {
+        if j.bonds[k].member as usize == i { return k; }
+        k += 1;
+    }
+    k
+}
+
+/// Member i goes on through a contract.
+pub(crate) fn linked(e: &Aid, i: usize) -> bool {
+    typed_pass::link_of(&e.book, i) < e.book.links.len() || bond_of(&e.joint, i) < e.joint.bonds.len()
+}
+
+// Member i goes on through bond number k.
+fn bond_ok(
+    prg: &[u8], c: &Certificate, pots: &[PotRecV3], raw: &[u8], off: usize, count: usize,
+    j: &Joint, i: usize, k: usize, log: &mut Location,
+) -> bool
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    requires sound {
+        (length j.now.sides ≡ 0) ⊎ specs.typed_joint.Allied prg.now c.now.goals j.now
+    }
+    ensures sem {
+        result ≡ true →
+        specs.routine.Passage prg.now (specs.with_ram c.now raw.now off count true) pots.now i
+    }
+{
+    if k >= j.bonds.len() || i >= c.members.len() || i >= pots.len() { return false; }
+    let b = &j.bonds[k];
+    if j.sides.len() == 0 || b.roots.len() == 0 { return false; }
+    let g = b.roots[0] as usize;
+    if g >= j.sides[0].pacts.len() { return false; }
+    let p = &j.sides[0].pacts[g];
+    let m = c.members[i];
+    if m.started != TB_TRUE || !typed_pass::plain(pots[i]) { return false; }
+    let a = cert::member_to_abs_state_raw(c, raw, off, count, true, i);
+    if !typed_law::lawful(&j.table, &a) {
+        log.stage = Stage::Outside;
+        return false;
+    }
+    if !opens(j, &b.roots, &a, log) { return false; }
+    typed_pass::all_leave(
+        c, pots, raw, off, count, m.h, j.d, p, typed_pass::most(&p.entry, j.x), &b.dests,
+    )
+}
+
+/// Member i goes on through its contract, or through one of each book.
+pub(crate) fn pass_ok(
+    prg: &[u8], c: &Certificate, pots: &[PotRecV3], raw: &[u8], off: usize, count: usize,
+    e: &Aid, i: usize, log: &mut Location,
+) -> bool
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    requires sound { specs.typed_bond.Sound prg.now c.now.goals e.now }
+    ensures sem {
+        result ≡ true →
+        specs.routine.Passage prg.now (specs.with_ram c.now raw.now off count true) pots.now i
+    }
+{
+    let k = typed_pass::link_of(&e.book, i);
+    if k < e.book.links.len() {
+        return typed_pass::pass_ok(prg, c, pots, raw, off, count, &e.book, i, k);
+    }
+    bond_ok(prg, c, pots, raw, off, count, &e.joint, i, bond_of(&e.joint, i), log)
+}
+
+// "RLTJ", and the number of the format.
+const MAGIC: u32 = 0x4A54_4C52;
+const FORMAT: u32 = 1;
+
+fn side(b: &[u8], at: &mut usize, pairs: usize) -> Side {
+    let cells = typed_book::flags(b, at, 256);
+    let more = if pairs % 8 == 0 { 0 } else { 1 };
+    let ties = typed_book::flags(b, at, pairs / 8 + more);
+    let pacts = typed_book::pacts(b, at, true);
+    Side { own: Own { cells, ties }, pacts }
+}
+
+fn sides(b: &[u8], at: &mut usize, pairs: usize) -> Vec<Side> {
+    let n = typed_book::half(b, at);
+    let mut out: Vec<Side> = Vec::new();
+    let mut i: u16 = 0;
+    while i < n && *at < b.len() {
+        out.push(side(b, at, pairs));
+        i += 1;
+    }
+    out
+}
+
+fn bonds(b: &[u8], at: &mut usize, sides: usize) -> Vec<Bond> {
+    let n = typed_book::word(b, at);
+    let mut out: Vec<Bond> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let member = typed_book::word(b, at);
+        let roots = typed_book::words(b, at, sides);
+        let count = typed_book::half(b, at) as usize;
+        out.push(Bond { member, roots, dests: typed_book::words(b, at, count) });
+        i += 1;
+    }
+    out
+}
+
+fn read(b: &[u8], at: &mut usize) -> Joint {
+    let x = typed_book::half(b, at);
+    let d = typed_book::word(b, at);
+    let table = typed_book::table(b, at);
+    let sides = sides(b, at, table.pairs.len());
+    let bonds = bonds(b, at, sides.len());
+    Joint { table, x, d, sides, bonds }
+}
+
+/// The book or the books in the bytes, once everything in them is checked.
+pub(crate) fn load(prg: &[u8], gs: &[GoalRec], b: &[u8], log: &mut Location) -> Result<Aid, CertError>
+    ensures sem {
+        (e : types.typed_joint-Aid) → result ≡ Ok e → specs.typed_bond.Sound prg.now gs.now e
+    }
+{
+    let mut at: usize = 0;
+    if typed_book::word(b, &mut at) != MAGIC {
+        let book = typed_book::load(prg, gs, b, log)?;
+        return Ok(alone(book));
+    }
+    if prg.is_empty() { return Err(CertError::EmptyPrg); }
+    if !typed_book::goals_ok(gs) { return Err(CertError::BadBounds); }
+    if typed_book::word(b, &mut at) != FORMAT { return Err(CertError::BadVersion); }
+    let joint = read(b, &mut at);
+    if !joint_ok(prg, gs, &joint, b, at, log) { return Err(CertError::UncoveredSuccessor); }
+    Ok(Aid { book: typed_pass::none(), joint })
+}

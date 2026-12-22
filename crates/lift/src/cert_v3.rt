@@ -29,8 +29,7 @@ use crate::pot::{
     word_max_u16, wt_seed_freeze, wt_seed_slot, wt_step_instr, wt_step_interrupt, wt_subsumes,
 };
 use crate::routine;
-use crate::typed_book;
-use crate::typed_pass::{self, Book};
+use crate::typed_joint::{self, Aid};
 use crate::carry::abs_step_instr;
 use crate::state::{power_on, prg_read};
 
@@ -1502,12 +1501,12 @@ fn reduced(a: &AbsState, p: PotRecV3) -> AbsState
 
 // A write-only diagnostic for a failed check. No acceptance condition
 // or proof depends on its contents. Tables and worklist nodes start at 0.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Stage {
     None, Member, Prefix, Split, Exit, Root, Marker,
     Descriptor, Entry, Interrupt, Dmc, Goal, Return, Writes, Tick, Instruction,
     Capacity, Post, Stop, Base, Price, Watched, Pre, Destination,
-    Row, Link,
+    Row, Link, Own, Place, Stray, Owner, Door, Outside,
 }
 
 #[derive(Copy, Clone)]
@@ -1622,7 +1621,7 @@ fn check_member_stepped_v3(
 
 fn checked_row(
     prg: &[u8], c: &Certificate, ps: &[PotRecV3], raw: &[u8], off: usize, count: usize, i: usize,
-    contracts: bool, book: &Book, cache: &mut Vec<routine::Ticket>, raw_outs: &mut Vec<StepOut>,
+    contracts: bool, aid: &Aid, cache: &mut Vec<routine::Ticket>, raw_outs: &mut Vec<StepOut>,
     outs: &mut Vec<StepOutV3>, wl: &mut Vec<ExecNodeV3>,
     log: &mut Location,
     hints: &[u8],
@@ -1634,7 +1633,7 @@ fn checked_row(
         × specs.PotsStructOkV3 c.now ps.now × (i < length c.now.members)
     }
     requires cached { specs.routine.Booked prg.now c.now.goals cache.old }
-    requires sound { specs.typed_pass.Sound prg.now c.now.goals book.now }
+    requires sound { specs.typed_bond.Sound prg.now c.now.goals aid.now }
     ensures sem {
         result ≡ Ok tt →
         specs.MemberOkV3 prg.now (specs.with_ram c.now raw.now off count true) ps.now i
@@ -1650,10 +1649,9 @@ fn checked_row(
         check_member_split_v3(c, ps, raw, off, count, i)?;
         return Ok(());
     }
-    let link = typed_pass::link_of(book, i);
-    if link < book.links.len() {
+    if typed_joint::linked(aid, i) {
         log.stage = Stage::Link;
-        if !typed_pass::pass_ok(prg, c, ps, raw, off, count, book, i, link) {
+        if !typed_joint::pass_ok(prg, c, ps, raw, off, count, aid, i, log) {
             return Err(CertError::UncoveredSuccessor);
         }
         return Ok(());
@@ -1678,7 +1676,7 @@ pub(crate) fn check_prefix_v3(
     ram_off: usize,
     ram_count: usize,
     contracts: bool,
-    book: &Book,
+    aid: &Aid,
     end: usize,
     log: &mut Location,
     hints: &[u8],
@@ -1688,7 +1686,7 @@ pub(crate) fn check_prefix_v3(
         (length pots.now ≡ length cert.now.members)
         × ((i : ℕ) (p : types.pot-PotRecV3) → get_elem? pots.now i ≡ some p → specs.PotValidV3 p)
     }
-    requires sound { specs.typed_pass.Sound prg.now cert.now.goals book.now }
+    requires sound { specs.typed_bond.Sound prg.now cert.now.goals aid.now }
     ensures checked {
         result ≡ Ok tt → specs.batch.Piece prg.now
             (specs.with_ram cert.now ram_bytes.now ram_off ram_count true) pots.now end
@@ -1713,7 +1711,7 @@ pub(crate) fn check_prefix_v3(
     let mut i: usize = 0;
     while i < end {
         checked_row(
-            prg, cert, pots, ram_bytes, ram_off, ram_count, i, contracts, book,
+            prg, cert, pots, ram_bytes, ram_off, ram_count, i, contracts, aid,
             &mut cache, &mut raw_outs, &mut outs_v3, &mut wl, log, hints,
         )?;
         i += 1;
@@ -1730,7 +1728,7 @@ pub(crate) fn check_certificate_v3_core(
     ram_off: usize,
     ram_count: usize,
     contracts: bool,
-    book: &Book,
+    aid: &Aid,
     log: &mut Location,
     hints: &[u8],
 ) -> Result<u32, CertError>
@@ -1739,7 +1737,7 @@ pub(crate) fn check_certificate_v3_core(
         (length pots.now ≡ length cert.now.members)
         × ((i : ℕ) (p : types.pot-PotRecV3) → get_elem? pots.now i ≡ some p → specs.PotValidV3 p)
     }
-    requires sound { specs.typed_pass.Sound prg.now cert.now.goals book.now }
+    requires sound { specs.typed_bond.Sound prg.now cert.now.goals aid.now }
     ensures r3 {
         (t : ℕ) → result ≡ Ok t
         → (t ≡ cert.now.bound_t)
@@ -1749,7 +1747,7 @@ pub(crate) fn check_certificate_v3_core(
           × specs.CertAcceptedV3 prg.now (specs.with_ram cert.now ram_bytes.now ram_off ram_count true) pots.now t
     }
 {
-    check_prefix_v3(prg, cert, pots, ram_bytes, ram_off, ram_count, contracts, book, cert.members.len(), log, hints)?;
+    check_prefix_v3(prg, cert, pots, ram_bytes, ram_off, ram_count, contracts, aid, cert.members.len(), log, hints)?;
     Ok(cert.bound_t)
 }
 
@@ -1831,8 +1829,8 @@ pub fn verify_located(
         }
     }
     let (cert, pots, flags, r_off, rc) = parse_cert_v3_tables(bytes)?;
-    let book = typed_book::load(prg, &cert.goals, extra, log)?;
-    let t = check_certificate_v3_core(prg, &cert, &pots, bytes, r_off, rc, contracts, &book, log, hints)?;
+    let aid = typed_joint::load(prg, &cert.goals, extra, log)?;
+    let t = check_certificate_v3_core(prg, &cert, &pots, bytes, r_off, rc, contracts, &aid, log, hints)?;
     Ok(VerifiedClaim {
         bound_t: t,
         flags,
