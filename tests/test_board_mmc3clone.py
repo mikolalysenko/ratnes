@@ -205,9 +205,8 @@ class Mmc3CloneBoard(BoardCase):
         self.assertEqual(self.run_cmds(self.image(12), ["r 4132;r 5100;r 5E32;r 4032"]), ["41", "51", "--", "--"])
 
     def test_12_magic_card(self):
-        """Submapper 1 is a RAM cartridge for disks, not this board."""
-        done = run_cartcheck(self.rom(board_image(12, 1)), "r 8000\n")
-        self.assertNotEqual(done.returncode, 0)
+        """Submapper 1 is a copier's RAM cartridge, not this board: it answers at $4500 and not at $4100."""
+        self.assertEqual(self.run_cmds(self.image(12, 1), ["r 4500;r 4100"]), ["4F", "--"])
 
     def test_121_array(self):
         got = self.run_cmds(self.image(121), [
