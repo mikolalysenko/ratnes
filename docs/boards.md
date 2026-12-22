@@ -45,12 +45,14 @@ and how its bits are wired. All power on with the latch at 0 (`UNPINNED`: undefi
 | [70](https://www.nesdev.org/wiki/INES_Mapper_070), [152](https://www.nesdev.org/wiki/INES_Mapper_152) | `$8000-$FFFF` | 16 KiB + fixed last | 8 KiB | Header; 152: one screen, bit 7 | AND |
 | [72](https://www.nesdev.org/wiki/INES_Mapper_072) | `$8000-$FFFF`, on a 0-to-1 command bit | 16 KiB + fixed last | 8 KiB | Header | AND |
 | [92](https://www.nesdev.org/wiki/INES_Mapper_092) | `$8000-$FFFF`, on a 0-to-1 command bit | Fixed first + 16 KiB at `$C000` | 8 KiB | Header | AND |
+| [77](https://www.nesdev.org/wiki/INES_Mapper_077) | `$8000-$FFFF` | 32 KiB | 2 KiB at `$0000`, then 6 KiB of RAM | Four nametables, if the header says so | AND |
 | 79, 146 ([NINA-03/06](https://www.nesdev.org/wiki/NINA-003-006)) | `$4100-$5FFF`, A8 set | 32 KiB | 8 KiB | Header | No |
 | [86](https://www.nesdev.org/wiki/INES_Mapper_086) | `$6000-$6FFF`, `$E000-$EFFF` | 32 KiB | 8 KiB | Header | No |
 | [87](https://www.nesdev.org/wiki/INES_Mapper_087), [101](https://www.nesdev.org/wiki/INES_Mapper_101) | `$6000-$7FFF` | Fixed | 8 KiB (87: bits swapped) | Header | No |
 | [89](https://www.nesdev.org/wiki/INES_Mapper_089) | `$8000-$FFFF` | 16 KiB + fixed last | 8 KiB | One screen, bit 3 | AND |
 | [93](https://www.nesdev.org/wiki/INES_Mapper_093) | `$8000-$FFFF` | 16 KiB + fixed last | RAM, enabled by bit 0 | Header | AND |
 | [94](https://www.nesdev.org/wiki/INES_Mapper_094) | `$8000-$FFFF` | 16 KiB (bits 4..2) + fixed last | Fixed | Header | AND |
+| [96](https://www.nesdev.org/wiki/INES_Mapper_096) | `$8000-$FFFF`, and PPU A9 and A8 as the bus turns to `$2000-$2FFF` | 32 KiB | RAM: 4 KiB by the PPU latch + the outer 16 KiB's last | Header | AND |
 | [97](https://www.nesdev.org/wiki/INES_Mapper_097) | `$8000-$BFFF` | Fixed last + 16 KiB at `$C000` | Fixed | H/V, bit 7 | No |
 | [107](https://www.nesdev.org/wiki/INES_Mapper_107) | `$8000-$FFFF` | 32 KiB | 8 KiB | Header | No (`UNPINNED`) |
 | [113](https://www.nesdev.org/wiki/INES_Mapper_113) | `$4100-$5FFF`, A8 set | 32 KiB | 8 KiB | H/V, bit 7 | No |
@@ -63,6 +65,8 @@ and how its bits are wired. All power on with the latch at 0 (`UNPINNED`: undefi
 | [232](https://www.nesdev.org/wiki/INES_Mapper_232) | Outer `$8000-$BFFF`, inner `$C000-$FFFF` | 16 KiB + block's last, in 64 KiB blocks | Fixed | Header | No |
 | [240](https://www.nesdev.org/wiki/INES_Mapper_240) | `$4020-$5FFF` | 32 KiB | 8 KiB | Header | No |
 | [241](https://www.nesdev.org/wiki/INES_Mapper_241) | `$8000-$FFFF` | 32 KiB | Fixed | Header | No |
+
+The drawing tablet that mapper 96's two games use is not modelled.
 
 Mapper 185 is a CNROM board whose latch only switches its 8 KiB of CHR ROM on or off, as a copy
 protection. [Submappers 4 to 7](https://www.nesdev.org/wiki/NES_2.0_submappers) name the latch value
