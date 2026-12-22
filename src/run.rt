@@ -99,6 +99,8 @@ pub struct Options {
     /// The program of the Famicom Disk System's RAM adapter, for disk images (`src/fds.rt`).
     pub fds_bios: Option<String>,
     pub save_disk: Option<String>,
+    /// What happens at the control panel of a Vs. System (`src/vs.rt`).
+    pub panel: Option<String>,
     /// Which disk side is in the drive from which frame on.
     pub disk: Option<String>,
     /// Decode `--png` pictures from the composite signal (`src/ntsc.rt`), for a console whose
@@ -143,6 +145,7 @@ impl Options {
             vaus: None,
             fds_bios: None,
             save_disk: None,
+            panel: None,
             disk: None,
             ntsc: None,
         }
@@ -169,6 +172,7 @@ struct RunState {
     tracker: crate::events::SplitTracker,
     intervals: Vec<crate::events::IntervalSpec>,
     paddle: Option<crate::vaus::Paddle>,
+    cabinet: Option<crate::vs::Cabinet>,
     disks: crate::fds::Changes,
 }
 
@@ -674,7 +678,19 @@ fn validate_options(options: &Options) -> bool {
             return false;
         }
     }
-    validate_disk(options) && validate_vaus(options)
+    validate_disk(options) && validate_vaus(options) && validate_panel(options)
+}
+
+/// The commands in a movie's frames that this game's console has a use for.
+fn known_commands(image: &[u8], rom: &Rom) -> u8 {
+    let mut known = 0;
+    if crate::fds::has_drive(rom) {
+        known |= movie::CMD_FDS_INSERT | movie::CMD_FDS_SELECT;
+    }
+    if cart::vs_board(image, rom.header.nes2).is_some() {
+        known |= movie::CMD_VS_COIN;
+    }
+    known
 }
 
 fn ntsc_phase(text: &str) -> Option<u64> {
@@ -688,8 +704,17 @@ fn ntsc_phase(text: &str) -> Option<u64> {
 fn png_bytes(nes: &Nes, out: &Output, state: &RunState, options: &Options) -> Option<Vec<u8>> {
     let phase = match options.ntsc {
         Some(ref text) => ntsc_phase(text),
-        None => return Some(crate::png::encode(&out.video.pixels, nes.region)),
+        None => {
+            return match state.cabinet {
+                Some(ref cabinet) => Some(cabinet.picture(&out.video.pixels)),
+                None => Some(crate::png::encode(&out.video.pixels, nes.region)),
+            };
+        }
     };
+    if state.cabinet.is_some() {
+        crate::say("ratnes: --ntsc is not for the Vs. System, whose PPU makes no composite signal\n");
+        return None;
+    }
     if nes.region != Region::Ntsc {
         crate::say("ratnes: --ntsc is only for an NTSC console\n");
         return None;
@@ -730,6 +755,23 @@ fn validate_vaus(options: &Options) -> bool {
     }
     if options.blargg || options.save_state.is_some() || options.save_key.is_some() || options.record.is_some() {
         crate::say("ratnes: --vaus cannot be used with --blargg, --save-state, --save-key or --record\n");
+        return false;
+    }
+    true
+}
+
+/// The panel stands outside the console too.
+fn validate_panel(options: &Options) -> bool {
+    let text = match options.panel {
+        Some(ref text) => text,
+        None => return true,
+    };
+    if crate::vs::parse(text).is_none() {
+        crate::say("ratnes: --panel expects on, or dip=HEX, coin=FRAME, coin2=FRAME, service=FIRST-LAST, left, right, main with commas between\n");
+        return false;
+    }
+    if options.blargg || options.save_state.is_some() || options.save_key.is_some() || options.record.is_some() || options.vaus.is_some() {
+        crate::say("ratnes: --panel cannot be used with --blargg, --save-state, --save-key, --record or --vaus\n");
         return false;
     }
     true
@@ -801,7 +843,7 @@ fn load_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Option<Movie
             return Err(());
         }
     };
-    if let Some(issue) = crate::moviecmd::find_replay_issue(&m, &bytes, is_fm2, crate::fds::has_drive(rom)) {
+    if let Some(issue) = crate::moviecmd::find_replay_issue(&m, &bytes, is_fm2, known_commands(image, rom)) {
         crate::say(&format!(
             "ratnes: movie line {}: cannot replay {}\n",
             issue.line, issue.reason
@@ -1024,11 +1066,13 @@ fn finish_frame(
 }
 
 fn new_run_state(
-    timing: nes::clock::Timing,
+    nes: &Nes,
+    image: &[u8],
     options: &Options,
     split_specs: Vec<crate::events::SplitSpec>,
     intervals: Vec<crate::events::IntervalSpec>,
 ) -> RunState {
+    let timing = nes::clock::timing(nes.region);
     let resampler = if options.wav.is_some() {
         Some(crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div))
     } else {
@@ -1054,6 +1098,7 @@ fn new_run_state(
             Some(ref text) => crate::vaus::parse(text),
             None => None,
         },
+        cabinet: crate::vs::cabinet(image, nes.cart.rom.header.nes2, &options.panel),
         disks: match options.disk {
             Some(ref text) => crate::fds::Changes::parse(text).unwrap_or(crate::fds::Changes::none()),
             None => crate::fds::Changes::none(),
@@ -1061,9 +1106,20 @@ fn new_run_state(
     }
 }
 
-/// One cycle of the console, with the Arkanoid controller if one is plugged in.
+/// What the disk drive and the coin slot of a movie's frame do as it begins.
+fn frame_commands(nes: &mut Nes, state: &mut RunState, bits: u8) {
+    state.disks.apply(nes, state.completed_frames);
+    state.disks.command(nes, bits);
+    if let Some(ref mut cabinet) = state.cabinet {
+        cabinet.command(bits);
+    }
+}
+
+/// One cycle of the console, with an arcade's panel or the Arkanoid controller if there is one.
 fn clock_console(nes: &mut Nes, out: &mut Output, state: &mut RunState, input: Input) {
-    if let Some(ref mut paddle) = state.paddle {
+    if let Some(ref mut cabinet) = state.cabinet {
+        cabinet.cycle(nes, input, state.completed_frames, out);
+    } else if let Some(ref mut paddle) = state.paddle {
         paddle.cycle(nes, input, state.completed_frames, out);
     } else {
         nes.cycle(input, out);
@@ -1088,6 +1144,7 @@ fn can_use_fast_path(
         && state.entry.is_none()
         && state.coverage.is_none()
         && state.paddle.is_none()
+        && state.cabinet.is_none()
         && state.resampler.is_none()
         && !state.tracker.needs_cycle_fetch()
         && !pure_event_movie
@@ -1125,8 +1182,7 @@ fn run_normal(
     split_specs: Vec<crate::events::SplitSpec>,
     intervals: Vec<crate::events::IntervalSpec>,
 ) -> ExitCode {
-    let timing = nes::clock::timing(nes.region);
-    let mut state = new_run_state(timing, options, split_specs, intervals);
+    let mut state = new_run_state(nes, image, options, split_specs, intervals);
     let movie_len = match loaded_movie {
         Some(m) => Some(m.frames.len() as u64),
         None => None,
@@ -1176,8 +1232,7 @@ fn run_normal(
                 active_input = Input { pads: cur_frame.pads, reset: cur_frame.reset };
                 record_frame_start(&mut state, cur_frame, pending_power);
             }
-            state.disks.apply(nes, state.completed_frames);
-            state.disks.command(nes, cur_frame.extra_commands);
+            frame_commands(nes, &mut state, cur_frame.extra_commands);
             frame_start_master = state.total_master;
             frame_start_lag = state.lag_frames;
             in_frame = true;

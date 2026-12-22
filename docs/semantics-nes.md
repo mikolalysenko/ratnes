@@ -58,13 +58,18 @@ Hardware sources for console variants:
   `CpuHooks`), plus `RunFramePrefix`, `RunFrameExec`, `iter_cycle`, `nes_run_frame_post`,
   `zero_ram`, and `is_ram_fill_zero`.
 - [`crates/nes/specs/Lines.antt`](../crates/nes/specs/Lines.antt): the same cycle with levels on the
-  controller ports' lines from outside (`Nes::cycle_lines`): one byte for each port, whose bit 0 says that no
-  standard controller is plugged in and whose bits 1 to 4 are D1 to D4 (`drive_lines`,
-  `perform_bus_access_lines_spec`, `nes_cycle_lines_body`, `nes_cycle_lines_post`). `Nes::cycle` is the case
-  of two zero bytes, and `nes_cycle_lines_post_zero` proves that its contract then is `nes_cycle_post`.
+  controller ports' lines from outside (`Nes::cycle_lines` with a `Wires`): one word for each port, whose bit 0 says that no
+  standard controller is plugged in and whose bits 1 to 4 are D1 to D4. Bit 8 says that D5 to D7 are driven too (`drive_lines`,
+  `perform_bus_access_lines_spec`, `nes_cycle_lines_body`, `nes_cycle_lines_post`). A `Wires` also says
+  whether the PPU is a 2C05, with two registers exchanged and an identifier in PPUSTATUS (`wired_register`,
+  `refresh_status`), and whether something outside holds /IRQ low (`pulled`). `Nes::cycle` is the case
+  where all of it is zero, and `nes_cycle_lines_post_zero` proves that its contract then is `nes_cycle_post`.
 - [`crates/nes/specs/Vaus.antt`](../crates/nes/specs/Vaus.antt): the Arkanoid controller
   (`crates/nes/src/vaus.rt`), a device beside the console that makes such lines from its knob, its button and
   the console's OUT0 and read strobes.
+- [`crates/nes/specs/Vs.antt`](../crates/nes/specs/Vs.antt): the panel of the Vs. System
+  (`crates/nes/src/vs.rt`), a device of the same kind: coin slots, switches and a watchdog. `vs_cycle_post` is a cycle of that
+  console, whose PPU never skips a dot and may be a 2C05 ([docs/vs-system.md](vs-system.md)).
 - [`crates/nes/specs/Theorems.antt`](../crates/nes/specs/Theorems.antt): statements of all
   console theorems (including beam-valid `PpuBeamValid`, `PpuTickStepValid`,
   `NtscPreRenderStepValid`, `iter_ppu_cv`, `PpuTickKeepsBoardSpec`, and
