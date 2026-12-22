@@ -64,6 +64,8 @@ SUPPORTED_MAPPERS = frozenset({
     183, 252, 253, 266, 298, 308, 384, 398, 447, 448, 450, 520, 525, 528, 542, 544,
     # The 8025 and the AA6023 (crates/cart/src/board/mmc3ext.rt).
     176, 268, 523,
+    # Boards with a counter of their own (crates/cart/src/board/counted.rt).
+    83, 91, 117, 168, 264, 359, 471, 526, 540,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })
