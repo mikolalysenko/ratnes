@@ -33,7 +33,7 @@ SUPPORTED_MAPPERS = frozenset({
     18, 32, 33, 36, 48, 65, 67, 73, 75, 76, 88, 95, 132, 136, 137, 138, 139, 141, 147, 150, 154,
     172, 173, 206, 210, 243, 80, 82, 112, 156, 190, 193, 207, 246, 552, 64, 158, 365,
     # Nametables mapped page by page (crates/cart/src/board/ntbank.rt).
-    19, 24, 26, 68, 85, 417, 595,
+    19, 24, 26, 68, 85, 326, 330, 417, 595,
     # Bandai's boards (crates/cart/src/board/fcg.rt).
     16, 153, 157, 159,
     # Registers around an MMC3 (crates/cart/src/board/mmc3x.rt).
@@ -66,7 +66,7 @@ SUPPORTED_MAPPERS = frozenset({
     # The 8025 and the AA6023 (crates/cart/src/board/mmc3ext.rt).
     176, 268, 523,
     # Boards with a counter of their own (crates/cart/src/board/counted.rt).
-    83, 91, 117, 168, 264, 359, 471, 526, 540,
+    83, 91, 104, 117, 168, 264, 328, 359, 471, 526, 540,
     # Boards that switch their CHR RAM by the nametable address (crates/cart/src/board/autochr.rt).
     162, 163, 164, 257, 371, 497, 514, 518, 558,
     # Multicarts around an MMC1 (crates/cart/src/board/mmc1multi.rt).

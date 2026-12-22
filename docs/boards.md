@@ -171,6 +171,8 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
 | GTROM | [111](https://www.nesdev.org/wiki/GTROM) | 32 KiB; flash | 8 of 16 KiB of RAM | Four and `$3000-$3EFF`, one of two sets, in 16 KiB of RAM | — |
 | NES-4MROM-512 | [595](https://www.nesdev.org/wiki/NES_2.0_Mapper_595) | 16 KiB + fixed last; flash | 8 KiB of RAM | Four, in the other 8 KiB of that RAM | — |
 | One ROM | [218](https://www.nesdev.org/wiki/INES_Mapper_218) | Fixed 32 KiB | The console's 2 KiB | The same 2 KiB, with its A10 on PPU A10, A11, A12 or A13 by the header | — |
+| A copy of *Gryzor* | [326](https://www.nesdev.org/wiki/NES_2.0_Mapper_326) | 8+8+8 KiB + fixed last | Eight 1 KiB | One of the console's two pages each, by a register | — |
+| Discrete logic in place of the 163 | [330](https://www.nesdev.org/wiki/NES_2.0_Mapper_330) | 8+8+8 KiB + fixed last | Eight 1 KiB | One of the console's two pages each, by a register | CPU cycles, 15 bits, up to the carry that clears its own switch |
 | Two copies of licensed games | [417](https://www.nesdev.org/wiki/NES_2.0_Mapper_417); submapper 1: *RoboCop* | 8+8+8 KiB + fixed last | Eight 1 KiB | One of the console's two pages each, by a register, or on submapper 1 by bit 7 of the first four CHR banks | CPU cycles: 1,024 after `$8030` is written, or 4,096 on submapper 1; the counter never stops |
 
 - **The Namco 163's RAM.** 128 bytes behind an address and a data port, in the cartridge's `vram`
@@ -194,6 +196,10 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
   submapper 4's LEDs and GTROM's.
 - 595's bank register takes one bit at a time, from bit 0 of a write to `$C000-$FFFF`, and shows what it holds after
   each. `UNPINNED`: that it starts at 0.
+- The pages of 326 and 330 only link to a forum. The registers here are those that people there traced on the boards:
+  [326](https://forums.nesdev.org/viewtopic.php?p=218722#p218722),
+  [330](https://forums.nesdev.org/viewtopic.php?p=220157#p220157). `UNPINNED`: that their registers start at 0, and
+  that 330's RAM is always on.
 - A read of GTROM's register latches what is on the open bus, as its page says.
 - The VRC's page says in one place that every write to the control register resets the prescaler and in
   another that a write with the enable bit set does. The second is implemented, `UNPINNED`.
@@ -594,13 +600,21 @@ specification (`specs/Counted.antt`) and one codec.
 |---|---|---|
 | [83](https://www.nesdev.org/wiki/INES_Mapper_083), [264](https://www.nesdev.org/wiki/NES_2.0_Mapper_264) | Cony's chip, on five boards that the submappers of 83 tell apart | 16 bits, up or down to 0, of CPU cycles or rises of the PPU's A12 |
 | [91](https://www.nesdev.org/wiki/INES_Mapper_091) | JY830623C; submapper 1 is EJ-006-1 | 64 rises of A12; submapper 1: 16 bits, five down for every four CPU cycles |
+| [104](https://www.nesdev.org/wiki/INES_Mapper_104) | *Pegasus 5-in-1*: 256 KiB for each game, by a register that locks | A capacitor that holds the registers clear after power-on: here for 131,072 CPU cycles |
 | [117](https://www.nesdev.org/wiki/INES_Mapper_117) | Future Media | 8 bits of scanlines, down to 0 |
 | [168](https://www.nesdev.org/wiki/INES_Mapper_168) | RacerMate Challenge 2, with 64 KiB of CHR RAM of which half has a battery and starts protected | 12 bits of CPU cycles; bit 10 is the line |
+| [328](https://www.nesdev.org/wiki/NES_2.0_Mapper_328) | RT-01, a test cartridge of 16 KiB whose EPROM has weak bits at two places | None; a count of cycles stands for the noise |
 | [359](https://www.nesdev.org/wiki/NES_2.0_Mapper_359), [540](https://www.nesdev.org/wiki/NES_2.0_Mapper_540) | SB-5013, and one with 2 KiB CHR banks | 16 bits of CPU cycles down to 0, or an MMC3's |
 | [471](https://www.nesdev.org/wiki/NES_2.0_Mapper_471) | Impact Soft IM1 | None: each fall of A12 is an interrupt |
 | [526](https://www.nesdev.org/wiki/NES_2.0_Mapper_526) | BJ-56 | 13 bits of CPU cycles; bit 12 is the line |
 
 - The bicycle that 168's program is for is not modelled.
+- 104's program writes to its bank register in cycle 101,077 and needs that write to come to nothing, which it does
+  because the capacitor is still charging. How long it charges is not measured and differs from board to board; `UNPINNED`.
+- **328 is the one board here whose reads real hardware doesn't repeat.** Its program adds up 128 bytes until the sum
+  changes, so that some bits must differ between one read and the next; the page gives the bits (0, 2 and 3) and no
+  values. ratnes takes them from the count of CPU cycles and the address, so that a replay stays exact. No model can be
+  right about the values themselves.
 - `UNPINNED`: 0 in the registers whose pages don't say what they start with, and that a reset changes none; that Cony's
   solder pads read 0; that any bit of `$8318` has its chip count A12, and that a write to `$8201` with the mode's bit
   clear stops the counter; which address lines its four bytes of RAM see; where 91's counters go once they have fired,

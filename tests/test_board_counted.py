@@ -1,8 +1,8 @@
 """Tests for the boards with an interrupt counter of their own (`crates/cart/src/board/counted.rt`).
 
 Each row gives register writes and what they must select, worked out from the register tables of
-mappers 83, 91, 117, 168, 264, 359, 471, 526 and 540 on the wiki. They pin those texts, not a
-console.
+mappers 83, 91, 104, 117, 168, 264, 328, 359, 471, 526 and 540 on the wiki. They pin those texts,
+not a console.
 """
 import subprocess
 import unittest
@@ -33,6 +33,9 @@ CHR_91 = writes(0x6000, REGS[:4])
 CHR_359 = writes(0xA000, REGS[:4]) + ";" + writes(0xB000, REGS[4:])
 PRG_359 = "w 8000 05;w 8001 09;w 8002 2B"
 LOW = [value & 0x7F for value in REGS]
+
+# 104's registers take writes once the capacitor on the board is charged.
+FREE = "clk 131072;"
 
 # (mapper, submapper, writes, PRG pages seen, CHR pages seen)
 ROWS = [
@@ -67,6 +70,16 @@ ROWS = [
     (359, 0, CHR_359 + ";" + PRG_359 + ";w 9001 03;w 9000 38;w 9003 03", up(112, [5, 9, 11, 15]), up(0x180, LOW)),
     (359, 0, CHR_359 + ";w 8FF4 05;w 9FF7 02", [5, 0, 0, 63], up(0x100, LOW)),
     (540, 0, CHR_359 + ";" + PRG_359 + ";w 9001 43", [5, 9, 11, 15], WIDE),
+    (104, 0, FREE, [0, 1, 30, 31], PLAIN),
+    (104, 0, FREE + "w C000 05;w BFFF 03", up(96, [10, 11, 30, 31]), PLAIN),
+    (104, 0, FREE + "w FFFF F5;w 8000 F4", up(128, [10, 11, 30, 31]), PLAIN),
+    # Bit 3 locks the game and not its bank.
+    (104, 0, FREE + "w 8000 0A;w 8000 01;w C000 07", up(64, [14, 15, 30, 31]), PLAIN),
+    (104, 0, FREE + "w 6000 03;w 7FFF 03", [0, 1, 30, 31], PLAIN),
+    # The menu's own write at $8927 in cycle 101,077, which has to come to nothing.
+    (104, 0, "clk 101077;w 8927 0C;w C000 05", [0, 1, 30, 31], PLAIN),
+    (104, 0, "clk 101077;w 8927 0C;" + FREE + "w 8000 01", up(32, [0, 1, 30, 31]), PLAIN),
+    (328, 0, "w 8000 FF;w C000 FF", [0, 1, 2, 3], PLAIN),
     (471, 0, "", [0, 1, 2, 3], PLAIN),
     (471, 0, "w 8001 00", [4, 5, 6, 7], up(8, PLAIN)),
     (471, 0, "w FFFF 00;w 9000 FF", [0, 1, 2, 3], PLAIN),
@@ -75,7 +88,7 @@ ROWS = [
     (526, 0, "w 800C 77;w 800E 77;w FFF9 09", [0, 9, 0, 255], [0] * 8),
 ]
 ALL = [(83, 0), (83, 1), (83, 2), (83, 3), (91, 0), (91, 1), (117, 0), (168, 0), (264, 0), (359, 0), (471, 0),
-       (526, 0), (540, 0)]
+       (526, 0), (540, 0), (104, 0), (328, 0)]
 FILL = ["pw 2000 11", "pw 2C00 22"]
 RISE = ["pa 0000", "pa 1000"]
 LINE = ["pa 0000", "clk 20", "pa 1000"]
@@ -149,7 +162,7 @@ class CountedBoard(BoardCase):
             with self.subTest(mapper=mapper, submapper=submapper, writes=cmds):
                 got = self.run_cmds(image(mapper, submapper, 64), FILL + [cmds] + TABLES)
                 self.assertEqual(got, wanted.split())
-        for mapper, submapper in ((91, 0), (168, 0), (471, 0), (526, 0)):
+        for mapper, submapper in ((91, 0), (104, 0), (168, 0), (328, 0), (471, 0), (526, 0)):
             for header, wanted in ((0, HORIZONTAL), (1, VERTICAL)):
                 got = self.run_cmds(image(mapper, submapper, 64, mirroring=header), FILL + ["w 6005 00"] + TABLES)
                 self.assertEqual(got, wanted.split())
@@ -219,6 +232,28 @@ class CountedBoard(BoardCase):
                 (["w C002 06;w C000 00;w C001 02"] + LINE * 2 + ["irq"] + LINE + ["irq;w C000 00;irq"], "0 1 0"),
                 (["w C002 02;w C001 02;w C000 00"] + LINE * 5 + ["irq;clk 90;irq"], "0 0"),
             ])
+
+    def test_328_weak_bits(self):
+        """The test program adds up 128 bytes at two places until the sum is another one."""
+        rom = nes2(bytes([0xA5]) * 0x4000, bytes(0x2000), mapper=328)
+        for start in (0xCE80, 0xFE80):
+            sums = []
+            for _ in range(8):
+                cmds = ["clk %d" % (1 + 1000 * len(sums))]
+                for n in range(128):
+                    cmds += ["r %04X" % (start + n), "clk 11"]
+                got = [int(v, 16) for v in self.run_cmds(rom, cmds)]
+                # D7 to D4 and D1 always read as 1.
+                self.assertEqual({v & 0xF2 for v in got}, {0xF2})
+                self.assertEqual({v & 0x0D for v in got} - {0, 1, 4, 5, 8, 9, 12, 13}, set())
+                sums.append(sum(got))
+            self.assertGreater(len(set(sums)), 1)
+        around = "r CE7F;r CF00;r FE7F;r FF00;r DE80;r EE80;r 9E80"
+        self.assertEqual(self.run_cmds(rom, [around]), ["A5"] * 7)
+
+    def test_104_after_a_reset(self):
+        got = self.run_cmds(image(104, 0), [FREE + "w 8000 0B;w C000 05;rst 0;r 8100;r C100;w 8000 01;r 8100"])
+        self.assertEqual(got, ["6A", "7E", "6A"])
 
     def test_irq_471(self):
         self.irq(471, 0, [(["pa 1000;irq;pa 1FFF;irq;pa 0000;irq;w 8000 00;irq;pa 0FFF;irq;pa 1000;pa 2000;irq"],
