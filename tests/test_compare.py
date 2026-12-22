@@ -27,6 +27,7 @@ if SWEEP_DIR not in sys.path:
 import compare_multi  # noqa: E402
 import published  # noqa: E402
 
+from cart_helpers import info_cmd, nes2, parse_info  # noqa: E402
 from harness import RATNES, ines  # noqa: E402
 
 
@@ -500,7 +501,9 @@ def _cart_crate_mappers():
             | _match_arm_mappers("lib.rt", "build_vrc5")
             | _match_arm_mappers("board/tilebank.rt", "tilebank_kind")
             | _match_arm_mappers("lib.rt", "build_pic")
-            | _match_arm_mappers("board/ramcart.rt", "ramcart_kind"))
+            | _match_arm_mappers("board/ramcart.rt", "ramcart_kind")
+            | _match_arm_mappers("board/exp_latch.rt", "first_kind")
+            | _match_arm_mappers("board/exp_latch.rt", "exp_latch_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):
@@ -523,6 +526,16 @@ class TestSupportedMappers(unittest.TestCase):
         self.assertEqual(build_manifests.SUPPORTED_MAPPERS, expected)
         self.assertEqual(commercial.SUPPORTED_MAPPERS, {str(m) for m in expected})
         self.assertTrue(boot_sweep.NEW_MAPPERS <= expected)
+
+    def test_every_supported_board_has_a_name(self):
+        """`ratnes info` names each board that the crate builds."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "board.nes")
+            for mapper in sorted(common.SUPPORTED_MAPPERS):
+                with open(path, "wb") as f:
+                    f.write(nes2(bytes(32768), bytes(8192), mapper=mapper))
+                with self.subTest(mapper=mapper):
+                    self.assertNotEqual(dict(parse_info(info_cmd(path).stdout))["board"], "unknown")
 
     def test_boot_sweep_mapper_filter(self):
         import boot_sweep

@@ -360,7 +360,7 @@ class VsPanelTests(unittest.TestCase):
 
     def test_info(self):
         def info(**more):
-            return ratnes("info", self.write("t.nes", vs_image(read_ports, **more))).stdout.decode().splitlines()[14:]
+            return ratnes("info", self.write("t.nes", vs_image(read_ports, **more))).stdout.decode().splitlines()[15:]
         self.assertEqual(info(), ["console: vs", "vs_ppu: 2C03", "vs_board: unisystem", "first_stick: right"])
         self.assertEqual(info(ppu=5, device=5), ["console: vs", "vs_ppu: 2C04-0004", "vs_board: unisystem", "first_stick: left"])
         self.assertEqual(info(ppu=9, hardware=5)[1:3], ["vs_ppu: 2C05-02", "vs_board: dualsystem"])

@@ -22,6 +22,7 @@ INFO_KEYS = [
     "battery",
     "trainer",
     "region",
+    "experimental",
 ]
 
 
