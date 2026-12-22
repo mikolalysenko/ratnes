@@ -203,6 +203,10 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes
 
+A board's memory has these lengths since its sound is emulated, so that an older state of it is refused with
+`LengthMismatch`: `vram` 1,055 for mapper 5, 132 for 19, 4,116 for 24 and 26, 4,129 for 69 and 4,226 for 85.
+States of other boards are as they were, and so is the format's version.
+
 ## State Hash (`crates/search`)
 
 `search::hash128(bytes)` computes **MurmurHash3_x64_128** (Austin Appleby,

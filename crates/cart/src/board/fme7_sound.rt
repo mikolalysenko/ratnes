@@ -1,0 +1,175 @@
+//! The Sunsoft 5B's sound, a YM2149F: three square waves, a noise and an envelope.
+//! https://www.nesdev.org/wiki/Sunsoft_5B_audio
+//!
+//! A header can't say whether a cartridge of mapper 69 has the 5B or a chip without sound, so all of
+//! them have it. A program can't read it back. `Cart::vram` has its state, from 4096 on (`sound.rt`):
+//! - 0 to 15: the registers;
+//! - 16: what was written to $C000 last;
+//! - 17: the CPU's cycles by sixteen;
+//! - 18 to 27: the counters of the three tones, the noise and the envelope, low bytes first;
+//! - 28: bits 0 to 2 the tones' outputs, bit 3 the noise's, which moves its shift
+//!   register every other time;
+//! - 29 to 31: the shift register of 17 bits, each the other way up, for it may not be all 0;
+//! - 32: where the envelope is, 0 to 31 in its first ramp and 32 to 63 in its second.
+//!
+//! UNPINNED: that all of these are 0 at power-on, which bit of the shift register is heard, and
+//! that a write to register 13 begins the envelope's counter again too.
+#![dialect(Rust)]
+
+use super::sound::{CHIP, Sound, SoundChip, chip_byte, count_up, is_due, set_chip_byte, set_vram_word, vram_word};
+
+/// Bytes of `Cart::vram` that the board uses.
+pub const SSG_VRAM: usize = CHIP + 33;
+const SELECT: usize = 16;
+const SIXTEENTH: usize = 17;
+const COUNTERS: usize = 18;
+const OUTPUTS: usize = 28;
+const SHIFTER: usize = 29;
+const PLACE: usize = 32;
+
+/// Channel A's `mask` is 1, B's 2 and C's 4.
+fn ssg_tone(vram: &mut [u8], channel: usize, mask: u8)
+    requires inside { channel < 3 }
+    ensures sem { vram.new ≡ specs.ssg_tone vram.old channel mask }
+{
+    let period = vram_word(vram, CHIP + channel * 2) & 0x0FFF;
+    let at = CHIP + COUNTERS + channel * 2;
+    let due = is_due(vram, at, period);
+    count_up(vram, at, period);
+    if due {
+        let outputs = chip_byte(vram, OUTPUTS);
+        set_chip_byte(vram, OUTPUTS, outputs ^ mask);
+    }
+}
+
+/// The shift register's taps are bits 16 and 13.
+fn ssg_shift(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.ssg_shift vram.old }
+{
+    let low = chip_byte(vram, SHIFTER);
+    let middle = chip_byte(vram, SHIFTER + 1);
+    let high = chip_byte(vram, SHIFTER + 2) & 0x01;
+    let next: u8 = if high == ((middle >> 5) & 0x01) { 1 } else { 0 };
+    set_chip_byte(vram, SHIFTER, (low & 0x7F) * 2 + next);
+    set_chip_byte(vram, SHIFTER + 1, (middle & 0x7F) * 2 + (low >> 7));
+    set_chip_byte(vram, SHIFTER + 2, middle >> 7);
+}
+
+fn ssg_noise(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.ssg_noise vram.old }
+{
+    let period = (chip_byte(vram, 6) & 0x1F) as usize;
+    let due = is_due(vram, CHIP + COUNTERS + 6, period);
+    count_up(vram, CHIP + COUNTERS + 6, period);
+    if due {
+        let outputs = chip_byte(vram, OUTPUTS);
+        set_chip_byte(vram, OUTPUTS, outputs ^ 0x08);
+        if (outputs & 0x08) != 0 {
+            ssg_shift(vram);
+        }
+    }
+}
+
+/// The envelope has two ramps, and a shape that doesn't go on stays in the second.
+fn ssg_envelope(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.ssg_envelope vram.old }
+{
+    let period = vram_word(vram, CHIP + 11);
+    let due = is_due(vram, CHIP + COUNTERS + 8, period);
+    count_up(vram, CHIP + COUNTERS + 8, period);
+    if due {
+        let place = chip_byte(vram, PLACE) & 0x3F;
+        let over: u8 = if (chip_byte(vram, 13) & 0x09) == 0x08 { 0 } else { 32 };
+        set_chip_byte(vram, PLACE, if place == 63 { over } else { place + 1 });
+    }
+}
+
+/// One CPU cycle. The counters go up in every sixteenth, whatever is heard of them.
+pub fn ssg_clock(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.ssg_clock vram.old }
+{
+    let sixteenth = chip_byte(vram, SIXTEENTH);
+    if sixteenth < 15 {
+        set_chip_byte(vram, SIXTEENTH, sixteenth + 1);
+    } else {
+        set_chip_byte(vram, SIXTEENTH, 0);
+        ssg_tone(vram, 0, 0x01);
+        ssg_tone(vram, 1, 0x02);
+        ssg_tone(vram, 2, 0x04);
+        ssg_noise(vram);
+        ssg_envelope(vram);
+    }
+}
+
+/// A CPU write: $C000-$DFFF select a register and $E000-$FFFF write to it, unless there is none of
+/// that number.
+pub fn ssg_write(vram: &mut [u8], addr: u16, data: u8)
+    ensures sem { vram.new ≡ specs.ssg_write vram.old addr «data» }
+{
+    if addr >= 0xE000 {
+        let register = chip_byte(vram, SELECT) as usize;
+        if register < 16 {
+            set_chip_byte(vram, register, data);
+            if register == 13 {
+                set_vram_word(vram, CHIP + COUNTERS + 8, 0);
+                set_chip_byte(vram, PLACE, 0);
+            }
+        }
+    } else if addr >= 0xC000 {
+        set_chip_byte(vram, SELECT, data);
+    }
+}
+
+/// Bit 3 of a shape has it go on after its first ramp, bit 2 begins it upwards, bit 1 turns it round
+/// and bit 0 holds it.
+fn ssg_ramp(shape: u8, place: u8) -> u8
+    requires inside { place < 64 }
+    ensures small { result < 32 }
+    ensures sem { result ≡ specs.ssg_ramp shape place }
+{
+    if place < 32 {
+        if (shape & 0x04) != 0 { place } else { 31 - place }
+    } else if (shape & 0x08) == 0 {
+        0
+    } else {
+        let up = (shape & 0x06) == 0x02 || (shape & 0x06) == 0x04;
+        if (shape & 0x01) != 0 {
+            if up { 31 } else { 0 }
+        } else {
+            if up { place - 32 } else { 63 - place }
+        }
+    }
+}
+
+/// What a channel gives its converter: 31 is the loudest, and 0 and 1 are silent.
+fn ssg_channel(vram: &[u8], channel: usize, mask: u8) -> u16
+    requires inside { channel < 3 }
+    requires known_mask { mask ≤ 4 }
+    ensures small { result < 32 }
+    ensures sem { result ≡ specs.ssg_channel vram.now channel mask }
+{
+    let off = chip_byte(vram, 7);
+    let tone = (chip_byte(vram, OUTPUTS) & mask) != 0 || (off & mask) != 0;
+    let noise = (chip_byte(vram, SHIFTER + 2) & 0x01) == 0 || (off & (mask * 8)) != 0;
+    let volume = chip_byte(vram, 8 + channel);
+    if !(tone && noise) {
+        0
+    } else if (volume & 0x10) != 0 {
+        ssg_ramp(chip_byte(vram, 13), chip_byte(vram, PLACE) & 0x3F) as u16
+    } else if (volume & 0x0F) == 0 {
+        0
+    } else {
+        ((volume & 0x0F) * 2 + 1) as u16
+    }
+}
+
+pub fn ssg_sound(vram: &[u8]) -> Sound
+    ensures sem { result ≡ specs.ssg_sound vram.now }
+{
+    Sound {
+        chip: SoundChip::Sunsoft5b,
+        level: ssg_channel(vram, 0, 0x01),
+        second: ssg_channel(vram, 1, 0x02),
+        third: ssg_channel(vram, 2, 0x04),
+    }
+}

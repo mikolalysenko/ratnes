@@ -15,7 +15,7 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | 2 | 0, 1 (none), 2 (AND) | UxROM | 16 KiB `$8000` + fixed last `$C000` | 8 KiB fixed | Header | Unless submapper 1 ([NES 2.0 submappers](https://www.nesdev.org/wiki/NES_2.0_submappers): with submapper 0 an emulator should "enforce bus conflicts for mappers 2 and 3") | No | `UNPINNED` (`bank = 0`) | [UxROM](https://www.nesdev.org/wiki/UxROM) |
 | 3 | 0, 1 (none), 2 (AND) | CNROM | 16 or 32 KiB fixed | 8 KiB switchable | Header | Unless submapper 1 ([NES 2.0 submappers](https://www.nesdev.org/wiki/NES_2.0_submappers): with submapper 0 an emulator should "enforce bus conflicts for mappers 2 and 3") | No | `UNPINNED` (`bank = 0`) | [CNROM](https://www.nesdev.org/wiki/CNROM) |
 | 4 | 0 (SharpB), 1 (MMC6), 3 (MC-ACC), 4 (Alt); 5 is a clone of the MMC3, below | MMC3 / MMC6 / MC-ACC | Two 8 KiB switchable + two fixed | Two 2 KiB + four 1 KiB | Dynamic (H/V) | No | Yes (PPU A12 rising edge; MC-ACC: [every eighth falling edge](https://forums.nesdev.org/viewtopic.php?p=242427#p242427)) | `UNPINNED` (regs 0; MMC6 RAM disabled) | CLI `--board-revision` overrides iNES 1.0; [MMC3](https://www.nesdev.org/wiki/MMC3), [MMC6](https://www.nesdev.org/wiki/MMC6) |
-| 5 | — | MMC5 (ExROM) | 32 / 16+16 / 16+8+8 / four 8 KiB (ROM & RAM) + 8 KiB RAM `$6000` | 8 / 4 / 2 / 1 KiB, 10-bit (`$5130`), separate 8x16 sprite (Set A) & BG (Set B), ExGrafix 4 KiB per-tile | Per-quadrant (`$5105`): CIRAM 0/1, ExRAM, Fill (`$5106-$5107`) | No | Yes (PPU `/RD` 3-match scanline counter, `$5203-$5204`) | PRG mode 3, `$5117 = $FF`; `UNPINNED` other regs | ExRAM modes 0–3 (incl. mode 1 ExGrafix attributes + 4 KiB banks), 8x8→16 multiplier (`$5205-$5206`), PRG RAM protect (`$5102-$5103`), `$2000`/`$2001` bus snoop; **without expansion audio (`$5000-$5015`) or vertical split (`$5200-$5202`)**; [MMC5](https://www.nesdev.org/wiki/MMC5) |
+| 5 | — | MMC5 (ExROM) | 32 / 16+16 / 16+8+8 / four 8 KiB (ROM & RAM) + 8 KiB RAM `$6000` | 8 / 4 / 2 / 1 KiB, 10-bit (`$5130`), separate 8x16 sprite (Set A) & BG (Set B), ExGrafix 4 KiB per-tile | Per-quadrant (`$5105`): CIRAM 0/1, ExRAM, Fill (`$5106-$5107`) | No | Yes (PPU `/RD` 3-match scanline counter, `$5203-$5204`) | PRG mode 3, `$5117 = $FF`; `UNPINNED` other regs | ExRAM modes 0–3 (incl. mode 1 ExGrafix attributes + 4 KiB banks), 8x8→16 multiplier (`$5205-$5206`), PRG RAM protect (`$5102-$5103`), `$2000`/`$2001` bus snoop; [sound](#sound-chips-cratescartsrcboardsoundrt) (`$5000-$5015`); **without vertical split (`$5200-$5202`)**; [MMC5](https://www.nesdev.org/wiki/MMC5) |
 | 7 | 0, 1 (none), 2 (AND) | AxROM | 32 KiB switchable | 8 KiB fixed | Dynamic (1-screen) | Submapper 2 only | No | `UNPINNED` (`prg_bank = 0`, lower NT) | [AxROM](https://www.nesdev.org/wiki/AxROM) |
 | 9 | — | MMC2 (PxROM) | 8 KiB `$8000` + fixed last three 8 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Latch 0 triggers only on `$0FD8`/`$0FE8`; latch 1 on `$1FD8-$1FDF`/`$1FE8-$1FEF`; [MMC2](https://www.nesdev.org/wiki/MMC2) |
 | 10 | — | MMC4 (FxROM) | 16 KiB `$8000` + fixed last 16 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Both latches trigger on full 8-byte ranges (`$xFD8-$xFDF`/`$xFE8-$xFEF`); [MMC4](https://www.nesdev.org/wiki/MMC4) |
@@ -29,7 +29,7 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | 28 | — | Action 53 | 32 KiB / UNROM #180 / UNROM #2 with 32–256 KiB outer bank | 8 KiB switchable (up to 32 KiB) | Dynamic (H/V/1-screen, `$00`/`$01` bit 4 in 1-screen mode) | No | No | `outer_bank = 0xFF`, `mode[5:2] = 0`; `UNPINNED` `sel`/`chr`/`inner`/`mode[1:0]` | Register select at `$5000-$5FFF`, values at `$8000-$FFFF`; [Action 53](https://www.nesdev.org/wiki/Action_53) |
 | 34 | 0 (heuristic), 1 (NINA-001), 2 (BNROM) | BNROM / NINA-001 | 32 KiB switchable | BNROM: 8 KiB fixed; NINA-001: two 4 KiB | Header | BNROM: Yes (AND); NINA-001: No | No | `UNPINNED` (banks 0) | Submapper 0 selects NINA-001 iff CHR ROM > 8 KiB; [INES Mapper 034](https://www.nesdev.org/wiki/INES_Mapper_034) |
 | 66 | — | GxROM (GNROM / MHROM) | 32 KiB switchable (bits 5..4) | 8 KiB switchable (bits 1..0) | Header | Yes (AND) | No | `UNPINNED` (`prg_bank = 0, chr_bank = 0`) | [GxROM](https://www.nesdev.org/wiki/GxROM) |
-| 69 | — | Sunsoft FME-7 / 5A / 5B | Three 8 KiB (`$8000-$DFFF`) + fixed last (`$E000`) + ROM/banked RAM (`$6000`) | Eight 1 KiB | Dynamic (4-way) | No | Yes (16-bit CPU-cycle down-counter) | `UNPINNED` (regs 0; `$E000` fixed last) | **Without Sunsoft 5B expansion sound** (`$C000-$FFFF` writes ignored); [Sunsoft FME-7](https://www.nesdev.org/wiki/Sunsoft_FME-7) |
+| 69 | — | Sunsoft FME-7 / 5A / 5B | Three 8 KiB (`$8000-$DFFF`) + fixed last (`$E000`) + ROM/banked RAM (`$6000`) | Eight 1 KiB | Dynamic (4-way) | No | Yes (16-bit CPU-cycle down-counter) | `UNPINNED` (regs 0; `$E000` fixed last) | [Sound](#sound-chips-cratescartsrcboardsoundrt) as if every one of them were a 5B (`$C000-$FFFF`), which a header can't say; [Sunsoft FME-7](https://www.nesdev.org/wiki/Sunsoft_FME-7) |
 | 71 | 0 (BF9093 + Fire Hawk heuristic), 1 (BF9097 1-screen) | Camerica / Codemasters | 16 KiB `$8000` (`$C000-$FFFF` write) + fixed last `$C000` | 8 KiB fixed | Header, or dynamic 1-screen (submapper 1 / Fire Hawk `$9000-$9FFF` write) | No | No | `UNPINNED` (`prg_bank = 0`) | [INES Mapper 071](https://www.nesdev.org/wiki/INES_Mapper_071) |
 | 78 | 0 (1-screen default), 1 (Cosmo Carrier), 3 (Holy Diver) | Irem 74HC161/32 | 16 KiB `$8000` + fixed last `$C000` | 8 KiB switchable (bits 7..4) | Dynamic (submapper 3: H/V; submapper 0/1: 1-screen) | Yes (AND) | No | `UNPINNED` (banks 0, `mirror_bit = false`) | Submapper 0 default is 1-screen; [INES Mapper 078](https://www.nesdev.org/wiki/INES_Mapper_078) |
 | 118 | — | TxSROM (TKSROM / TLSROM) | MMC3 (two 8 KiB switchable + two fixed) | MMC3 (two 2 KiB + four 1 KiB, bit 7 masked off CHR) | Per-slot CIRAM A10 driven by CHR bank bit 7 (`$A000` ignored) | No | Yes (MMC3 A12 rising edge) | `UNPINNED` (reuses `Mmc3::new()`) | Reuses `Mmc3` unmodified; arbitrary 1 KiB/2 KiB nametable mapping; [INES Mapper 118](https://www.nesdev.org/wiki/INES_Mapper_118) |
@@ -203,8 +203,8 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
 - A read of GTROM's register latches what is on the open bus, as its page says.
 - The VRC's page says in one place that every write to the control register resets the prescaler and in
   another that a write with the enable bit set does. The second is implemented, `UNPINNED`.
-- Not modelled: the sound that these chips mix into the console's (VRC6 pulses and sawtooth, VRC7 FM,
-  the 163's waves); the Namco 163 with CHR RAM beside its CHR ROM, which no known board has.
+- [What the 163, the VRC6 and the VRC7 add to the console's sound](#sound-chips-cratescartsrcboardsoundrt).
+- Not modelled: the Namco 163 with CHR RAM beside its CHR ROM, which no known board has.
 - `tests/test_board_ntbank.py` and `tests/test_board_flash.py` check the wiring against the register
   diagrams, and the flash chip against its data sheet, on synthetic images; no test from hardware covers
   these boards.
@@ -577,7 +577,7 @@ One state (`VrcClone`: the `Vrc24` of [`vrc24.rt`](../crates/cart/src/board/vrc2
   [272's PAL](https://forums.nesdev.org/viewtopic.php?p=205789#p205789),
   [273's counters](https://forums.nesdev.org/viewtopic.php?p=205658#p205658). `UNPINNED`: that 272's PAL and 273's and
   524's counters start cleared and halted.
-- 266's converter makes no sound here, like the other expansion audio.
+- 266's converter makes no sound here.
 - `UNPINNED`: 0 in the registers whose pages don't say what they start with, and that a reset changes none; that 252's,
   253's and 544's RAM needs no switch; the last 16 KiB of PRG at `$C000` on 525; that 448's AOROM register takes every
   write to ROM; that 528's second game follows the first in the image; that 542's two addresses reach the VRC4 as well.
@@ -929,6 +929,38 @@ register set of the [Super Magic Card](https://www.nesdev.org/wiki/Super_Magic_C
 - `tests/test_board_ramcart.py` checks the module against the pages' tables, and starts a console with each kind of
   start-up code. No test from hardware covers these cartridges, and no image of one was at hand.
 
+## Sound chips (`crates/cart/src/board/sound.rt`)
+
+A Famicom leads its sound through the cartridge, which may add some of its own. The chips that do so are part of the
+machine: their state is in `Cart::vram`, every step has a specification, and `Cart::sound` says what they put out in a
+CPU cycle, in the chip's own steps before its converter. How loud that is beside the console's sound depends on the
+board's resistors, and is left to the program that writes the sound (`src/cartsound.rt`).
+
+| Chip | Mappers | Channels | Code |
+|---|---|---|---|
+| [Namco 163](https://www.nesdev.org/wiki/Namco_163_audio) | 19 | One to eight waves from its RAM, one after another | `ntbank_n163.rt` |
+| [Konami VRC6](https://www.nesdev.org/wiki/VRC6_audio) | 24, 26 | Two pulses and a sawtooth | `ntbank_vrc6.rt` |
+| [Konami VRC7](https://www.nesdev.org/wiki/VRC7_audio) | 85, but not submapper 1, whose board doesn't lead the sound anywhere | Six of FM synthesis | `vrc7_sound.rt`, `opll.rt` |
+| [Sunsoft 5B](https://www.nesdev.org/wiki/Sunsoft_5B_audio) | 69 | Three square waves with a noise and an envelope | `fme7_sound.rt` |
+| [Nintendo MMC5](https://www.nesdev.org/wiki/MMC5_audio) | 5 | Two pulses as the console's, and a converter | `mmc5_sound.rt` |
+
+- A program can see the MMC5's: `$5015` says which of its pulses are still counting, and its converter, which a program
+  writes to or has listen to its reads from `$8000-$BFFF`, interrupts at a 0.
+- The VRC7's operators are those of Yamaha's YM2413, as [measured on that chip](https://github.com/andete/ym2413): the
+  tables of the logarithm and the power, the bits that are dropped between them, the envelopes' rates and turns, the
+  feedback, and that a modulator runs a sample behind its carrier.
+- Loudness goes by [the usual level of each chip](https://www.nesdev.org/wiki/NSFe#mixe) against one of the console's
+  pulses: the VRC6 and the MMC5 as loud, the 5B 1.3 dB quieter at volume 12, the VRC7 11 dB louder with a patch that is
+  almost a square wave. The 163's boards differ: 12, 16.5 or 18.75 dB louder by submapper 3, 4 or 5, and silent by
+  submappers 1 and 2, whose boards don't lead it anywhere.
+- `tests/test_board_sound.py` has a second model of each chip, written from the pages above, and compares every
+  step of the outputs; it also measures the loudness. No recording of a cartridge is compared.
+- `UNPINNED`: the state at power-on, here silent; the MMC5's 7,424 cycles between two clocks of its envelopes, the bits
+  of `$5010` and `$5015` that nobody describes, and that it is an MMC5A; which bit of the 5B's shift register is heard;
+  that the 5B's amplifier is linear, which it isn't where it is loud; that a sample of the VRC7, which has an oscillator of
+  its own, takes 36 CPU cycles, that it takes a register at once, and that its attack is sudden from a rate of 60 on
+  and not by the patch's number alone.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -998,4 +1030,4 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
   its page has no registers, no image with this number is known here, and [a list of the
   family](https://forums.nesdev.org/viewtopic.php?p=283728#p283728) does not say which board the number means.
 - **MMC5 vertical split (`$5200-$5202`)**: deferred; core MMC5 (PRG/CHR banking, 8x16 CHR split, ExRAM modes 0–3 including ExGrafix mode 1, fill mode, nametable mapping, scanline IRQ & in-frame detection, multiplier, PRG RAM protection) is supported.
-- **Expansion audio** (Sunsoft 5B `$C000-$FFFF`, VRC6, VRC7, Namco 163, FDS, MMC5 pulse/PCM): audio mixing hooks are not yet wired between `crates/cart` and `crates/apu`.
+- **Other sound in cartridges** ([#40](https://github.com/mikolalysenko/ratnes/issues/40)): the disk system's, which some of its games on cartridges still write to; the speech chips and converters of the boards that say so above.

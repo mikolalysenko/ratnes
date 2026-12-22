@@ -1,0 +1,359 @@
+-- The sound of the cartridges: what the chip puts out in one CPU cycle.
+--
+-- - Namco 163: https://www.nesdev.org/wiki/Namco_163_audio (its clock is in `Ntbank.antt`)
+-- - Konami VRC6: https://www.nesdev.org/wiki/VRC6_audio
+-- - Sunsoft 5B: https://www.nesdev.org/wiki/Sunsoft_5B_audio
+-- - Nintendo MMC5: https://www.nesdev.org/wiki/MMC5_audio
+--
+-- The VRC6's part of `Cart::vram`, from 4096 on: 0 to 8 the registers of the three channels, 9 is $9003, 10 to
+-- 18 each channel's divider (low byte first) and place in its wave, 19 the sawtooth's accumulator.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.types use board-sound-Sound as Sound, board-sound-SoundChip as SoundChip
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_xor, cond, eqb, leb, ltb, not, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
+
+abbrev pub sound_silent : Sound
+sound_silent = record { chip = SoundChip.Silent; level = 0; second = 0; third = 0 }
+
+-- ---- The state of a chip that is behind the four nametables that a header can ask for ----
+
+abbrev pub chip_byte : (vram : List ℕ) → (at : ℕ) → ℕ
+chip_byte vram at = mmc5_vram_byte vram (4096 + at)
+
+abbrev pub set_chip_byte : (vram : List ℕ) → (at byte : ℕ) → List ℕ
+set_chip_byte vram at byte = mmc5_set_vram_flag vram (4096 + at) byte
+
+-- ---- Numbers of two bytes, the lower one first, and counters that go up to a period ----
+
+abbrev pub vram_word : (vram : List ℕ) → (at : ℕ) → ℕ
+vram_word vram at = mmc5_vram_byte vram (at + 1) * 256 + mmc5_vram_byte vram at
+
+abbrev pub set_vram_word : (vram : List ℕ) → (at value : ℕ) → List ℕ
+set_vram_word vram at value =
+    mmc5_set_vram_flag (mmc5_set_vram_flag vram at (bit_and value 255 % 256)) (at + 1) (value / 256 % 256)
+
+abbrev pub is_due : (vram : List ℕ) → (at period : ℕ) → Bool
+is_due vram at period = leb period (vram_word vram at + 1)
+
+abbrev pub count_up : (vram : List ℕ) → (at period : ℕ) → List ℕ
+count_up vram at period =
+    set_vram_word vram at (cond (is_due vram at period) 0 (vram_word vram at + 1))
+
+-- ---- Namco 163 ----
+
+abbrev pub n163_sample : (vram : List ℕ) → (position : ℕ) → ℕ
+n163_sample vram position =
+    let pair = mmc5_vram_byte vram (position / 2) in
+    cond (eqb (bit_and position 1) 0) (bit_and pair 15) (bit_and (pair / 16) 15)
+
+abbrev pub n163_held : (vram : List ℕ) → (base phase : ℕ) → ℕ
+n163_held vram base phase =
+    let position = bit_and (phase / 65536 + mmc5_vram_byte vram (base + 6)) 255 in
+    n163_sample vram position + bit_and (mmc5_vram_byte vram (base + 7)) 15 * 16
+
+abbrev pub n163_level : (vram : List ℕ) → ℕ
+n163_level vram =
+    let held = mmc5_vram_byte vram 131 in
+    let volume = bit_and (held / 16) 15 in
+    120 + bit_and held 15 * volume - 8 * volume
+
+-- ---- VRC6 ----
+
+abbrev pub vrc6_period : (vram : List ℕ) → (channel : ℕ) → ℕ
+vrc6_period vram channel =
+    let low = chip_byte vram (channel * 3 + 1) in
+    let high = bit_and (chip_byte vram (channel * 3 + 2)) 15 in
+    let period = high * 256 + low in
+    let speed = chip_byte vram 9 in
+    cond (not (eqb (bit_and speed 4) 0)) (period / 256)
+    (cond (not (eqb (bit_and speed 2) 0)) (period / 16) period)
+
+-- A pulse has sixteen steps. The sawtooth has fourteen, and adds as it gets to each even one.
+abbrev pub vrc6_step : (vram : List ℕ) → (channel : ℕ) → List ℕ
+vrc6_step vram channel =
+    let at = 12 + channel * 3 in
+    let place = bit_and (chip_byte vram at) 15 in
+    let moved = set_chip_byte vram at (place + 1) in
+    let sum = (chip_byte moved 19 + bit_and (chip_byte moved 6) 63) % 256 in
+    cond (eqb (bit_and (chip_byte vram (channel * 3 + 2)) 128) 0) vram
+    (cond (ltb channel 2) (set_chip_byte vram at (bit_and (place + 1) 15))
+    (cond (leb 13 place) (set_chip_byte (set_chip_byte vram at 0) 19 0)
+    (cond (eqb (bit_and place 1) 0) moved (set_chip_byte moved 19 sum))))
+
+abbrev pub vrc6_tick : (vram : List ℕ) → (channel : ℕ) → List ℕ
+vrc6_tick vram channel =
+    let at = 10 + channel * 3 in
+    let left = chip_byte vram (at + 1) * 256 + chip_byte vram at in
+    let next = cond (eqb left 0) (vrc6_period vram channel) (left - 1) in
+    let counted = set_chip_byte (set_chip_byte vram at (bit_and next 255 % 256)) (at + 1) (next / 256 % 256) in
+    cond (eqb left 0) (vrc6_step counted channel) counted
+
+abbrev pub vrc6_clock : (vram : List ℕ) → List ℕ
+vrc6_clock vram =
+    cond (eqb (bit_and (chip_byte vram 9) 1) 0)
+        (vrc6_tick (vrc6_tick (vrc6_tick vram 0) 1) 2)
+        vram
+
+abbrev pub vrc6_sound_write : (vram : List ℕ) → (block low byte : ℕ) → List ℕ
+vrc6_sound_write vram block low byte =
+    let channel = block - 9 in
+    let kept = set_chip_byte vram (channel * 3 + low) byte in
+    let begun = set_chip_byte kept (12 + channel * 3) 0 in
+    cond (leb 9 block && ltb block 12 && ltb low 3)
+        (cond (eqb low 2 && eqb (bit_and byte 128) 0)
+            (cond (eqb channel 2) (set_chip_byte begun 19 0) begun)
+            kept)
+        (cond (eqb block 9 && eqb low 3) (set_chip_byte vram 9 byte) vram)
+
+abbrev pub vrc6_pulse : (vram : List ℕ) → (channel : ℕ) → ℕ
+vrc6_pulse vram channel =
+    let duty = chip_byte vram (channel * 3) in
+    let on = not (eqb (bit_and (chip_byte vram (channel * 3 + 2)) 128) 0) in
+    let place = chip_byte vram (12 + channel * 3) in
+    let high = not (eqb (bit_and duty 128) 0) || leb 15 (place + bit_and (duty / 16) 7) in
+    cond (on && high) (bit_and duty 15) 0
+
+abbrev pub vrc6_level : (vram : List ℕ) → ℕ
+vrc6_level vram = vrc6_pulse vram 0 + vrc6_pulse vram 1 + chip_byte vram 19 / 8
+
+-- ---- Sunsoft 5B ----
+--
+-- Its part of `Cart::vram`, from 4096 on: 0 to 15 the registers, 16 what $C000 selected, 17 the CPU's cycles by
+-- sixteen, 18 to 27 five counters, 28 the outputs of the tones and the noise, 29 to 31 the noise's
+-- shift register with every bit the other way up, 32 where the envelope is.
+
+abbrev pub ssg_tone : (vram : List ℕ) → (channel mask : ℕ) → List ℕ
+ssg_tone vram channel mask =
+    let period = bit_and (vram_word vram (4096 + channel * 2)) 4095 in
+    let at = 4096 + 18 + channel * 2 in
+    let counted = count_up vram at period in
+    cond (is_due vram at period)
+        (set_chip_byte counted 28 (bit_xor (chip_byte counted 28) mask))
+        counted
+
+abbrev pub ssg_shift : (vram : List ℕ) → List ℕ
+ssg_shift vram =
+    let low = chip_byte vram 29 in
+    let middle = chip_byte vram 30 in
+    let high = bit_and (chip_byte vram 31) 1 in
+    let next = cond (eqb high (bit_and (middle / 32) 1)) 1 0 in
+    let first = set_chip_byte vram 29 (bit_and low 127 * 2 + next) in
+    let second = set_chip_byte first 30 (bit_and middle 127 * 2 + low / 128) in
+    set_chip_byte second 31 (middle / 128)
+
+abbrev pub ssg_noise : (vram : List ℕ) → List ℕ
+ssg_noise vram =
+    let period = bit_and (chip_byte vram 6) 31 in
+    let counted = count_up vram (4096 + 24) period in
+    let outputs = chip_byte counted 28 in
+    let turned = set_chip_byte counted 28 (bit_xor outputs 8) in
+    cond (is_due vram (4096 + 24) period)
+        (cond (not (eqb (bit_and outputs 8) 0)) (ssg_shift turned) turned)
+        counted
+
+abbrev pub ssg_envelope : (vram : List ℕ) → List ℕ
+ssg_envelope vram =
+    let period = vram_word vram (4096 + 11) in
+    let counted = count_up vram (4096 + 26) period in
+    let place = bit_and (chip_byte counted 32) 63 in
+    let over = cond (eqb (bit_and (chip_byte counted 13) 9) 8) 0 32 in
+    cond (is_due vram (4096 + 26) period)
+        (set_chip_byte counted 32 (cond (eqb place 63) over (place + 1)))
+        counted
+
+abbrev pub ssg_clock : (vram : List ℕ) → List ℕ
+ssg_clock vram =
+    let sixteenth = chip_byte vram 17 in
+    let begun = set_chip_byte vram 17 0 in
+    cond (ltb sixteenth 15)
+        (set_chip_byte vram 17 (sixteenth + 1))
+        (ssg_envelope (ssg_noise (ssg_tone (ssg_tone (ssg_tone begun 0 1) 1 2) 2 4)))
+
+abbrev pub ssg_write : (vram : List ℕ) → (addr byte : ℕ) → List ℕ
+ssg_write vram addr byte =
+    let register = chip_byte vram 16 in
+    let written = set_chip_byte vram register byte in
+    cond (leb 57344 addr)
+        (cond (ltb register 16)
+            (cond (eqb register 13) (set_chip_byte (set_vram_word written (4096 + 26) 0) 32 0) written)
+            vram)
+        (cond (leb 49152 addr) (set_chip_byte vram 16 byte) vram)
+
+abbrev pub ssg_ramp : (shape place : ℕ) → ℕ
+ssg_ramp shape place =
+    let up = eqb (bit_and shape 6) 2 || eqb (bit_and shape 6) 4 in
+    cond (ltb place 32) (cond (not (eqb (bit_and shape 4) 0)) place (31 - place))
+    (cond (eqb (bit_and shape 8) 0) 0
+    (cond (not (eqb (bit_and shape 1) 0)) (cond up 31 0) (cond up (place - 32) (63 - place))))
+
+abbrev pub ssg_channel : (vram : List ℕ) → (channel mask : ℕ) → ℕ
+ssg_channel vram channel mask =
+    let off = chip_byte vram 7 in
+    let tone = not (eqb (bit_and (chip_byte vram 28) mask) 0) || not (eqb (bit_and off mask) 0) in
+    let noise = eqb (bit_and (chip_byte vram 31) 1) 0 || not (eqb (bit_and off (mask * 8)) 0) in
+    let volume = chip_byte vram (8 + channel) in
+    cond (not (tone && noise)) 0
+    (cond (not (eqb (bit_and volume 16) 0)) (ssg_ramp (chip_byte vram 13) (bit_and (chip_byte vram 32) 63))
+    (cond (eqb (bit_and volume 15) 0) 0 (bit_and volume 15 * 2 + 1)))
+
+abbrev pub ssg_sound : (vram : List ℕ) → Sound
+ssg_sound vram =
+    record {
+        chip = SoundChip.Sunsoft5b;
+        level = ssg_channel vram 0 1;
+        second = ssg_channel vram 1 2;
+        third = ssg_channel vram 2 4;
+    }
+
+-- ---- MMC5 ----
+--
+-- Behind the 1,028 bytes of `Cart::vram` that the rest of the chip uses, for each pulse channel at 1028
+-- and at 1038: $5000, $5002, $5003, the timer (two bytes), the place in the wave, the length counter,
+-- the envelope's start flag, divider and level. 1048 is $5015, 1049 the converter, 1050 $5010, 1051
+-- whether a 0 was the last to go to the converter, 1052 and 1053 count CPU cycles to 7,424, and 1054
+-- halves them.
+
+abbrev pub mmc5_even_length : (half : ℕ) → ℕ
+mmc5_even_length half =
+    cond (eqb half 0) 10
+    (cond (eqb half 1) 20
+    (cond (eqb half 2) 40
+    (cond (eqb half 3) 80
+    (cond (eqb half 4) 160
+    (cond (eqb half 5) 60
+    (cond (eqb half 6) 14
+    (cond (eqb half 7) 26
+    (cond (eqb half 8) 12
+    (cond (eqb half 9) 24
+    (cond (eqb half 10) 48
+    (cond (eqb half 11) 96
+    (cond (eqb half 12) 192
+    (cond (eqb half 13) 72
+    (cond (eqb half 14) 16 32))))))))))))))
+
+abbrev pub mmc5_length_of : (byte : ℕ) → ℕ
+mmc5_length_of byte =
+    let number = byte / 8 in
+    cond (eqb number 1) 254
+    (cond (not (eqb (bit_and number 1) 0)) (number - 1) (mmc5_even_length (number / 2)))
+
+abbrev pub mmc5_pulse_write : (vram : List ℕ) → (at mask register byte : ℕ) → List ℕ
+mmc5_pulse_write vram at mask register byte =
+    let high = mmc5_set_vram_flag vram (at + 2) byte in
+    let begun = mmc5_set_vram_flag (mmc5_set_vram_flag high (at + 5) 0) (at + 7) 1 in
+    cond (eqb register 0) (mmc5_set_vram_flag vram at byte)
+    (cond (eqb register 2) (mmc5_set_vram_flag vram (at + 1) byte)
+    (cond (eqb register 3)
+        (cond (not (eqb (bit_and (mmc5_vram_byte begun 1048) mask) 0))
+            (mmc5_set_vram_flag begun (at + 6) (mmc5_length_of byte))
+            begun)
+        vram))
+
+abbrev pub mmc5_envelope : (vram : List ℕ) → (at : ℕ) → List ℕ
+mmc5_envelope vram at =
+    let control = mmc5_vram_byte vram at in
+    let divider = mmc5_vram_byte vram (at + 8) in
+    let level = mmc5_vram_byte vram (at + 9) in
+    let reloaded = mmc5_set_vram_flag vram (at + 8) (bit_and control 15) in
+    cond (not (eqb (mmc5_vram_byte vram (at + 7)) 0))
+        (mmc5_set_vram_flag
+            (mmc5_set_vram_flag (mmc5_set_vram_flag vram (at + 7) 0) (at + 8) (bit_and control 15))
+            (at + 9) 15)
+    (cond (not (eqb divider 0)) (mmc5_set_vram_flag vram (at + 8) (divider - 1))
+    (cond (not (eqb level 0)) (mmc5_set_vram_flag reloaded (at + 9) (level - 1))
+    (cond (not (eqb (bit_and control 32) 0)) (mmc5_set_vram_flag reloaded (at + 9) 15) reloaded)))
+
+abbrev pub mmc5_length : (vram : List ℕ) → (at : ℕ) → List ℕ
+mmc5_length vram at =
+    let left = mmc5_vram_byte vram (at + 6) in
+    cond (not (eqb left 0) && eqb (bit_and (mmc5_vram_byte vram at) 32) 0)
+        (mmc5_set_vram_flag vram (at + 6) (left - 1))
+        vram
+
+abbrev pub mmc5_frame : (vram : List ℕ) → List ℕ
+mmc5_frame vram =
+    let counted = count_up vram 1052 7424 in
+    cond (is_due vram 1052 7424)
+        (mmc5_length (mmc5_envelope (mmc5_length (mmc5_envelope counted 1028) 1028) 1038) 1038)
+        counted
+
+abbrev pub mmc5_timer : (vram : List ℕ) → (at : ℕ) → List ℕ
+mmc5_timer vram at =
+    let left = vram_word vram (at + 3) in
+    let period = bit_and (vram_word vram (at + 1)) 2047 in
+    let place = bit_and (mmc5_vram_byte vram (at + 5)) 7 in
+    cond (not (eqb left 0)) (set_vram_word vram (at + 3) (left - 1))
+        (mmc5_set_vram_flag (set_vram_word vram (at + 3) period) (at + 5) (bit_and (place + 1) 7))
+
+abbrev pub mmc5_sound_clock : (vram : List ℕ) → List ℕ
+mmc5_sound_clock vram =
+    let turned = mmc5_set_vram_flag vram 1054 0 in
+    mmc5_frame
+        (cond (eqb (mmc5_vram_byte vram 1054) 0)
+            (mmc5_set_vram_flag vram 1054 1)
+            (mmc5_timer (mmc5_timer turned 1028) 1038))
+
+abbrev pub mmc5_convert : (vram : List ℕ) → (byte : ℕ) → List ℕ
+mmc5_convert vram byte =
+    cond (eqb byte 0)
+        (mmc5_set_vram_flag vram 1051 1)
+        (mmc5_set_vram_flag (mmc5_set_vram_flag vram 1051 0) 1049 byte)
+
+abbrev pub mmc5_enable : (vram : List ℕ) → (byte : ℕ) → List ℕ
+mmc5_enable vram byte =
+    let kept = mmc5_set_vram_flag vram 1048 (bit_and byte 3) in
+    let first = cond (eqb (bit_and byte 1) 0) (mmc5_set_vram_flag kept 1034 0) kept in
+    cond (eqb (bit_and byte 2) 0) (mmc5_set_vram_flag first 1044 0) first
+
+abbrev pub mmc5_sound_write : (vram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc5_sound_write vram addr byte =
+    cond (leb 20480 addr && ltb addr 20484) (mmc5_pulse_write vram 1028 1 (addr - 20480) byte)
+    (cond (leb 20484 addr && ltb addr 20488) (mmc5_pulse_write vram 1038 2 (addr - 20484) byte)
+    (cond (eqb addr 20496) (mmc5_set_vram_flag vram 1050 (bit_and byte 129))
+    (cond (eqb addr 20497)
+        (cond (eqb (bit_and (mmc5_vram_byte vram 1050) 1) 0) (mmc5_convert vram byte) vram)
+    (cond (eqb addr 20501) (mmc5_enable vram byte) vram))))
+
+abbrev pub mmc5_sound_irq : (vram : List ℕ) → Bool
+mmc5_sound_irq vram =
+    not (eqb (mmc5_vram_byte vram 1051) 0) && not (eqb (bit_and (mmc5_vram_byte vram 1050) 128) 0)
+
+abbrev pub mmc5_sound_read : (vram : List ℕ) → (addr : ℕ) → Option ℕ
+mmc5_sound_read vram addr =
+    let first = cond (not (eqb (mmc5_vram_byte vram 1034) 0)) 1 0 in
+    let second = cond (not (eqb (mmc5_vram_byte vram 1044) 0)) 2 0 in
+    cond (eqb addr 20496) (Some (cond (mmc5_sound_irq vram) 129 1))
+    (cond (eqb addr 20501) (Some (first + second)) None)
+
+abbrev pub mmc5_sound_after_read : (vram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc5_sound_after_read vram addr byte =
+    cond (eqb addr 20496) (mmc5_set_vram_flag vram 1051 0)
+    (cond (leb 32768 addr && ltb addr 49152)
+        (cond (not (eqb (bit_and (mmc5_vram_byte vram 1050) 1) 0)) (mmc5_convert vram byte) vram)
+        vram)
+
+abbrev pub mmc5_sound_reset : (vram : List ℕ) → List ℕ
+mmc5_sound_reset vram = mmc5_set_vram_flag (mmc5_set_vram_flag vram 1050 0) 1051 0
+
+abbrev pub mmc5_high : (duty place : ℕ) → Bool
+mmc5_high duty place =
+    let last = cond (eqb duty 0) 1 (cond (eqb duty 2) 4 2) in
+    let within = leb 1 place && leb place last in
+    cond (eqb duty 3) (not within) within
+
+abbrev pub mmc5_pulse : (vram : List ℕ) → (at : ℕ) → ℕ
+mmc5_pulse vram at =
+    let control = mmc5_vram_byte vram at in
+    cond (eqb (mmc5_vram_byte vram (at + 6)) 0 || not (mmc5_high (control / 64) (mmc5_vram_byte vram (at + 5)))) 0
+    (cond (not (eqb (bit_and control 16) 0)) (bit_and control 15) (mmc5_vram_byte vram (at + 9)))
+
+abbrev pub mmc5_sound : (vram : List ℕ) → Sound
+mmc5_sound vram =
+    record {
+        chip = SoundChip.Mmc5;
+        level = mmc5_pulse vram 1028;
+        second = mmc5_pulse vram 1038;
+        third = mmc5_vram_byte vram 1049;
+    }

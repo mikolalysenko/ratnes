@@ -1,0 +1,290 @@
+//! The MMC5's sound: two pulse channels as the console's own, and an 8-bit converter that a program
+//! writes to, or has every byte it reads from $8000-$BFFF go to.
+//! https://www.nesdev.org/wiki/MMC5_audio
+//!
+//! Its state is in `Cart::vram`, behind what `mmc5.rt` keeps there:
+//! - `vram[1028..1038]` and `vram[1038..1048]`: for each pulse channel $5000, $5002 and $5003, the
+//!   timer (low byte first), the place in the wave, the length counter, and the envelope's
+//!   start flag, divider and level;
+//! - `vram[1048]`: $5015; `vram[1049]`: the converter; `vram[1050]`: $5010;
+//! - `vram[1051]`: whether a 0 was the last byte to go to the converter;
+//! - `vram[1052..1054]`: CPU cycles since the envelopes and length counters were clocked;
+//! - `vram[1054]`: which of the two CPU cycles of an APU cycle it is.
+//!
+//! UNPINNED: that all of it is 0 at power-on (the page has the converter at $EF or $FF then, which is
+//! heard as no more than a click), and what bits 2 to 7 of $5015 and 1 to 6 of $5010 read as.
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+use super::sound::{Sound, SoundChip, count_up, is_due, set_vram_word, vram_word};
+
+/// Bytes of `Cart::vram` that the board uses, with the 1,028 of `mmc5.rt`.
+pub const MMC5_VRAM: usize = 1055;
+const FIRST: usize = 1028;
+const SECOND: usize = 1038;
+const ENABLED: usize = 1048;
+const CONVERTER: usize = 1049;
+const MODE: usize = 1050;
+const ZERO: usize = 1051;
+const FRAME: usize = 1052;
+const HALF: usize = 1054;
+
+/// CPU cycles between two clocks of the envelopes and length counters.
+/// UNPINNED: the page has it from pictures of the chip and not from a measurement.
+const FRAME_CYCLES: usize = 7424;
+
+/// What the console's length counters get for the even ones of the 32 numbers.
+fn mmc5_even_length(half: u8) -> u8
+    ensures sem { result ≡ specs.mmc5_even_length half }
+{
+    match half {
+        0 => 10,
+        1 => 20,
+        2 => 40,
+        3 => 80,
+        4 => 160,
+        5 => 60,
+        6 => 14,
+        7 => 26,
+        8 => 12,
+        9 => 24,
+        10 => 48,
+        11 => 96,
+        12 => 192,
+        13 => 72,
+        14 => 16,
+        _ => 32,
+    }
+}
+
+/// The length in the upper five bits of $5003. Those of the odd numbers are one less than the number,
+/// but for the first.
+fn mmc5_length_of(data: u8) -> u8
+    ensures sem { result ≡ specs.mmc5_length_of «data» }
+{
+    let number = data >> 3;
+    if number == 1 {
+        254
+    } else if (number & 0x01) != 0 {
+        number - 1
+    } else {
+        mmc5_even_length(number / 2)
+    }
+}
+
+/// `at` is where the channel's state begins, and `mask` its bit in $5015. $5001 is nothing here: there
+/// is no sweep.
+fn mmc5_pulse_write(vram: &mut [u8], at: usize, mask: u8, register: u16, data: u8)
+    requires inside { at ≤ 1038 }
+    ensures sem { vram.new ≡ specs.mmc5_pulse_write vram.old at mask register «data» }
+{
+    if register == 0 {
+        set_vram_flag(vram, at, data);
+    } else if register == 2 {
+        set_vram_flag(vram, at + 1, data);
+    } else if register == 3 {
+        set_vram_flag(vram, at + 2, data);
+        set_vram_flag(vram, at + 5, 0);
+        set_vram_flag(vram, at + 7, 1);
+        if (vram_byte(vram, ENABLED) & mask) != 0 {
+            set_vram_flag(vram, at + 6, mmc5_length_of(data));
+        }
+    }
+}
+
+fn mmc5_envelope(vram: &mut [u8], at: usize)
+    requires inside { at ≤ 1038 }
+    ensures sem { vram.new ≡ specs.mmc5_envelope vram.old at }
+{
+    let control = vram_byte(vram, at);
+    let divider = vram_byte(vram, at + 8);
+    let level = vram_byte(vram, at + 9);
+    if vram_byte(vram, at + 7) != 0 {
+        set_vram_flag(vram, at + 7, 0);
+        set_vram_flag(vram, at + 8, control & 0x0F);
+        set_vram_flag(vram, at + 9, 15);
+    } else if divider != 0 {
+        set_vram_flag(vram, at + 8, divider - 1);
+    } else {
+        set_vram_flag(vram, at + 8, control & 0x0F);
+        if level != 0 {
+            set_vram_flag(vram, at + 9, level - 1);
+        } else if (control & 0x20) != 0 {
+            set_vram_flag(vram, at + 9, 15);
+        }
+    }
+}
+
+fn mmc5_length(vram: &mut [u8], at: usize)
+    requires inside { at ≤ 1038 }
+    ensures sem { vram.new ≡ specs.mmc5_length vram.old at }
+{
+    let left = vram_byte(vram, at + 6);
+    if left != 0 && (vram_byte(vram, at) & 0x20) == 0 {
+        set_vram_flag(vram, at + 6, left - 1);
+    }
+}
+
+/// Twice as fast as the console's length counters: with every clock of the envelopes.
+fn mmc5_frame(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.mmc5_frame vram.old }
+{
+    let due = is_due(vram, FRAME, FRAME_CYCLES);
+    count_up(vram, FRAME, FRAME_CYCLES);
+    if due {
+        mmc5_envelope(vram, FIRST);
+        mmc5_length(vram, FIRST);
+        mmc5_envelope(vram, SECOND);
+        mmc5_length(vram, SECOND);
+    }
+}
+
+fn mmc5_timer(vram: &mut [u8], at: usize)
+    requires inside { at ≤ 1038 }
+    ensures sem { vram.new ≡ specs.mmc5_timer vram.old at }
+{
+    let left = vram_word(vram, at + 3);
+    if left != 0 {
+        set_vram_word(vram, at + 3, left - 1);
+    } else {
+        let period = vram_word(vram, at + 1) & 0x07FF;
+        let place = vram_byte(vram, at + 5) & 0x07;
+        set_vram_word(vram, at + 3, period);
+        set_vram_flag(vram, at + 5, (place + 1) & 0x07);
+    }
+}
+
+/// One CPU cycle.
+pub fn mmc5_sound_clock(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.mmc5_sound_clock vram.old }
+{
+    if vram_byte(vram, HALF) == 0 {
+        set_vram_flag(vram, HALF, 1);
+    } else {
+        set_vram_flag(vram, HALF, 0);
+        mmc5_timer(vram, FIRST);
+        mmc5_timer(vram, SECOND);
+    }
+    mmc5_frame(vram);
+}
+
+/// A 0 doesn't go to the converter but asks for an interrupt.
+fn mmc5_convert(vram: &mut [u8], data: u8)
+    ensures sem { vram.new ≡ specs.mmc5_convert vram.old «data» }
+{
+    if data == 0 {
+        set_vram_flag(vram, ZERO, 1);
+    } else {
+        set_vram_flag(vram, ZERO, 0);
+        set_vram_flag(vram, CONVERTER, data);
+    }
+}
+
+fn mmc5_enable(vram: &mut [u8], data: u8)
+    ensures sem { vram.new ≡ specs.mmc5_enable vram.old «data» }
+{
+    set_vram_flag(vram, ENABLED, data & 0x03);
+    if (data & 0x01) == 0 {
+        set_vram_flag(vram, FIRST + 6, 0);
+    }
+    if (data & 0x02) == 0 {
+        set_vram_flag(vram, SECOND + 6, 0);
+    }
+}
+
+pub fn mmc5_sound_write(vram: &mut [u8], addr: u16, data: u8)
+    ensures sem { vram.new ≡ specs.mmc5_sound_write vram.old addr «data» }
+{
+    if addr >= 0x5000 && addr < 0x5004 {
+        mmc5_pulse_write(vram, FIRST, 0x01, addr - 0x5000, data);
+    } else if addr >= 0x5004 && addr < 0x5008 {
+        mmc5_pulse_write(vram, SECOND, 0x02, addr - 0x5004, data);
+    } else if addr == 0x5010 {
+        set_vram_flag(vram, MODE, data & 0x81);
+    } else if addr == 0x5011 {
+        if (vram_byte(vram, MODE) & 0x01) == 0 {
+            mmc5_convert(vram, data);
+        }
+    } else if addr == 0x5015 {
+        mmc5_enable(vram, data);
+    }
+}
+
+/// Whether the converter pulls the IRQ line low.
+pub fn mmc5_sound_irq(vram: &[u8]) -> bool
+    ensures sem { result ≡ specs.mmc5_sound_irq vram.now }
+{
+    vram_byte(vram, ZERO) != 0 && (vram_byte(vram, MODE) & 0x80) != 0
+}
+
+/// $5010 and $5015, which can be read. Bit 0 of $5010 says that the chip is an MMC5A.
+/// UNPINNED: on the older one it is 0.
+pub fn mmc5_sound_read(vram: &[u8], addr: u16) -> Option<u8>
+    ensures sem { result ≡ specs.mmc5_sound_read vram.now addr }
+{
+    if addr == 0x5010 {
+        Some(if mmc5_sound_irq(vram) { 0x81 } else { 0x01 })
+    } else if addr == 0x5015 {
+        let first = if vram_byte(vram, FIRST + 6) != 0 { 1 } else { 0 };
+        let second = if vram_byte(vram, SECOND + 6) != 0 { 2 } else { 0 };
+        Some(first + second)
+    } else {
+        None
+    }
+}
+
+/// What a read of `data` does: $5010 takes the interrupt back, and in read mode a byte from
+/// $8000-$BFFF goes to the converter.
+pub fn mmc5_sound_after_read(vram: &mut [u8], addr: u16, data: u8)
+    ensures sem { vram.new ≡ specs.mmc5_sound_after_read vram.old addr «data» }
+{
+    if addr == 0x5010 {
+        set_vram_flag(vram, ZERO, 0);
+    } else if addr >= 0x8000 && addr < 0xC000 {
+        if (vram_byte(vram, MODE) & 0x01) != 0 {
+            mmc5_convert(vram, data);
+        }
+    }
+}
+
+/// M2 stops while the console is reset, which this chip can tell.
+pub fn mmc5_sound_reset(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.mmc5_sound_reset vram.old }
+{
+    set_vram_flag(vram, MODE, 0);
+    set_vram_flag(vram, ZERO, 0);
+}
+
+/// Whether the wave of a duty is high at its place: https://www.nesdev.org/wiki/APU_Pulse
+fn mmc5_high(duty: u8, place: u8) -> bool
+    ensures sem { result ≡ specs.mmc5_high duty place }
+{
+    let last = if duty == 0 { 1 } else if duty == 2 { 4 } else { 2 };
+    let within = place >= 1 && place <= last;
+    if duty == 3 { !within } else { within }
+}
+
+fn mmc5_pulse(vram: &[u8], at: usize) -> u16
+    requires inside { at ≤ 1038 }
+    ensures sem { result ≡ specs.mmc5_pulse vram.now at }
+{
+    let control = vram_byte(vram, at);
+    if vram_byte(vram, at + 6) == 0 || !mmc5_high(control >> 6, vram_byte(vram, at + 5)) {
+        0
+    } else if (control & 0x10) != 0 {
+        (control & 0x0F) as u16
+    } else {
+        vram_byte(vram, at + 9) as u16
+    }
+}
+
+pub fn mmc5_sound(vram: &[u8]) -> Sound
+    ensures sem { result ≡ specs.mmc5_sound vram.now }
+{
+    Sound {
+        chip: SoundChip::Mmc5,
+        level: mmc5_pulse(vram, FIRST),
+        second: mmc5_pulse(vram, SECOND),
+        third: vram_byte(vram, CONVERTER) as u16,
+    }
+}

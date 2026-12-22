@@ -53,6 +53,10 @@ power-up states; and `latch_decay_dots` is `UNPINNED`.
 | `lxa_magic` | The same for LXA (`$AB`) | `$FF`, with which blargg's `instr_test-v5` passes; the recorded traces show `$EE` | The same |
 | `unexpected_dmc_reload` | Whether an implicit DMC stop in the same APU cycle as a load DMA triggers an unexpected 4-cycle reload DMA ([`DMA`](https://www.nesdev.org/wiki/DMA)): post-mid-1990 RP2A03G/H do; earlier revisions do not | `true` (post-mid-1990; matches AccuracyCoin `Implicit Abort Behavior 1`) | Cycle-exact DMC DMA code and AccuracyCoin `Implicit DMA Abort` |
 
+The VRC7 has an oscillator of its own, whose phase and exact frequency beside the console's are left to chance too. A
+program can't notice, and only the sound depends on it: a sample of the chip takes 36 CPU cycles here
+([boards.md](boards.md#sound-chips-cratescartsrcboardsoundrt)).
+
 Parameters of single chips sit beside the chip's other state and are set by its `power_on`:
 
 | Field | What varies on hardware | Default |
