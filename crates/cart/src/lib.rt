@@ -158,6 +158,8 @@ pub enum Board {
     Mmc3Ext(board::mmc3ext::Mmc3Ext),
     /// Boards with an interrupt counter of their own: see `board::counted::counted_kind`.
     Counted(board::counted::Counted),
+    /// Boards that switch their CHR RAM by the nametable address: see `board::autochr::autochr_kind`.
+    AutoChr(board::autochr::AutoChr),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -390,6 +392,18 @@ fn build_counted(rom: &Rom) -> Result<Board, CartError>
     let horizontal = match h.mirroring { Mirroring::Horizontal => true, _ => false };
     match board::counted::counted_kind(h.mapper) {
         Some(kind) => Ok(Board::Counted(board::counted::Counted::new(kind, h.submapper, horizontal))),
+        None => build_autochr(rom),
+    }
+}
+
+fn build_autochr(rom: &Rom) -> Result<Board, CartError>
+    ensures sem { result ≡ specs.cart_new_autochr rom.now }
+{
+    let h = &rom.header;
+    let horizontal = match h.mirroring { Mirroring::Horizontal => true, _ => false };
+    let saving = board::microwire::has_microwire(h.mapper, h.prg_nvram);
+    match board::autochr::autochr_kind(h.mapper) {
+        Some(kind) => Ok(Board::AutoChr(board::autochr::AutoChr::new(kind, horizontal, saving))),
         None => Err(CartError::UnsupportedMapper(h.mapper)),
     }
 }
@@ -427,6 +441,9 @@ fn least_prg_ram(mapper: u16) -> usize
     match mapper {
         103 => 16384,
         198 | 199 => 12288,
+        // The boards with a serial EEPROM, which such a header takes for saved RAM. 164 has address
+        // lines for 8 KiB: https://www.nesdev.org/wiki/INES_Mapper_164
+        164 | 558 => 8192,
         _ => 0,
     }
 }
@@ -434,7 +451,12 @@ fn least_prg_ram(mapper: u16) -> usize
 fn initial_prg_ram_len(rom: &Rom) -> usize
     ensures sem { result ≡ specs.cart_new_prg_ram_len rom.now }
 {
-    let total = sat_add_usize(rom.header.prg_ram, rom.header.prg_nvram);
+    let total = if board::microwire::has_microwire(rom.header.mapper, rom.header.prg_nvram) {
+        // What is saved is in a serial EEPROM.
+        rom.header.prg_ram
+    } else {
+        sat_add_usize(rom.header.prg_ram, rom.header.prg_nvram)
+    };
     let least = least_prg_ram(rom.header.mapper);
     if !rom.header.nes2 && total < least {
         least
@@ -487,6 +509,8 @@ fn initial_vram_len(rom: &Rom) -> usize
     } else if rom.header.mapper == 16 || rom.header.mapper == 157 || rom.header.mapper == 159 {
         // Serial EEPROMs and their state (`board/fcg.rt`).
         board::fcg::FCG_VRAM
+    } else if board::microwire::has_microwire(rom.header.mapper, rom.header.prg_nvram) {
+        board::microwire::MICROWIRE_VRAM
     } else if board::ntbank_flash::has_flash(rom.header.mapper, rom.header.submapper, rom.header.battery) {
         board::ntbank_flash::FLASH_VRAM
     } else {
@@ -523,6 +547,7 @@ fn ppu_read_chr(cart: &Cart, addr: u16) -> u8
         Board::Mmc3Clone(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Mmc3Ext(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Counted(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::AutoChr(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Mmc3Multi(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Multi(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Disk(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
@@ -559,6 +584,7 @@ fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], addr: u16, data:
         Board::Mmc3Clone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3Ext(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Counted(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::AutoChr(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Jy(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::VrcClone(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
@@ -669,6 +695,7 @@ impl Cart {
             Board::Paged(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Ntbank(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
             Board::Fcg(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
+            Board::AutoChr(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
             Board::Mmc3x(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Mmc3Port(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Mmc3Clone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
@@ -783,6 +810,11 @@ impl Cart {
                 b.cpu_write_reg(&self.rom.prg, addr, data);
             }
             Board::Fcg(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.cpu_write_reg(addr, data);
+                b.cpu_write_vram(&mut self.vram, addr);
+            }
+            Board::AutoChr(b) => {
                 b.cpu_write_ram(&mut self.prg_ram, addr, data);
                 b.cpu_write_reg(addr, data);
                 b.cpu_write_vram(&mut self.vram, addr);
@@ -917,6 +949,7 @@ impl Cart {
             Board::Mmc3Clone(b) => b.ppu_addr(addr),
             Board::Mmc3Ext(b) => b.ppu_addr(addr),
             Board::Counted(b) => b.ppu_addr(addr),
+            Board::AutoChr(b) => b.ppu_addr(addr),
             Board::Jy(b) => b.ppu_addr(addr),
             Board::VrcClone(b) => b.ppu_addr(addr),
             Board::Mmc3Multi(b) => b.ppu_addr(addr),
@@ -973,6 +1006,7 @@ impl Cart {
             Board::Mmc3Port(b) => b.reset(),
             Board::Mmc3Clone(b) => b.reset(),
             Board::Mmc3Ext(b) => b.reset(),
+            Board::AutoChr(b) => b.reset(),
             Board::Mmc3Multi(b) => b.reset(),
             Board::Event(b) => b.reset(lockout),
             Board::Multi(b) => b.reset(),
@@ -1053,6 +1087,7 @@ impl Cart {
             Board::Mmc3Clone(b) => b.arrangement(),
             Board::Mmc3Ext(b) => b.arrangement(),
             Board::Counted(b) => b.arrangement(),
+            Board::AutoChr(b) => b.arrangement(),
             Board::Jy(b) => b.arrangement(),
             Board::VrcClone(b) => b.arrangement(),
             Board::Mmc3Multi(b) => b.arrangement(),

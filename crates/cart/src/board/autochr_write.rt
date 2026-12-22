@@ -1,0 +1,174 @@
+//! What the CPU sees of the boards of `autochr.rt`.
+//!
+//! | Mapper | What `regs` holds |
+//! |---|---|
+//! | 162, 164 | 0 to 3: $5000, $5100, $5200, $5300 |
+//! | 163 | 0: $5000; 2: $5200; 3: $5300; 4: what $5500 gives back, in bit 2 |
+//! | 558 | 0 to 3, as on 164 but with the wires for D0 and D1 crossed where the board has them so |
+//! | 497, 514 | 0: the register at $8000 |
+//! | 518 | 0: $5000; 1: $5200 |
+//!
+//! Not modelled: the speech chip of 163's submapper 1 and of 518, 518's disk drive and its 128 KiB
+//! of further RAM.
+#![dialect(Rust)]
+
+use super::autochr::{AutoChr, AutoChrKind};
+use super::bank_offset;
+use super::microwire::{microwire_drive, microwire_high};
+
+const PRG_16K: usize = 16384;
+
+/// D0 and D1 change places.
+fn crossed(data: u8) -> u8
+    ensures sem { result ≡ specs.autochr_crossed «data» }
+{
+    (data & 0xFC) + ((data & 0x01) << 1) + ((data & 0x02) >> 1)
+}
+
+impl AutoChr {
+    /// The registers of the four boards whose pages say so are 0 after a reset.
+    /// UNPINNED: that Subor's boards keep theirs.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.autochr_reset self.old }
+    {
+        match self.kind {
+            AutoChrKind::M162 | AutoChrKind::M163 | AutoChrKind::M164 | AutoChrKind::M558 => {
+                let wired = self.byte(14);
+                let chip = self.byte(15);
+                self.regs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, wired, chip];
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Reads ----
+
+    /// UNPINNED: 0 in the bits that the pages don't show; 558's input without an EEPROM, as 1; and
+    /// 518's speech chip, of which programs only learn that it is ready and at the end of a message.
+    fn read_port(&self, vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.autochr_read_port self.now vram.now addr }
+    {
+        let which = (addr >> 8) & 0x000F;
+        let high = self.byte(15) == 0 || microwire_high(vram);
+        match self.kind {
+            AutoChrKind::M163 => if (which & 0x03) == 1 { Some((self.byte(4) & 0x04) ^ 0x04) } else { None },
+            AutoChrKind::M164 => if which == 5 { Some(if high { 0x00 } else { 0x04 }) } else { None },
+            AutoChrKind::M558 => if which == 5 { Some(if high { 0x04 } else { 0x00 }) } else { None },
+            AutoChrKind::M518 => if which == 3 { Some(0x8F) } else { None },
+            _ => None,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.autochr_cpu_read self.now prg.now prg_ram.now vram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.prg_page(prg.len(), ((addr as usize) >> 14) & 0x01);
+                Some(prg[bank_offset(prg.len(), PRG_16K, page, addr)])
+            }
+        } else if addr >= 0x6000 {
+            if prg_ram.is_empty() { None } else { Some(prg_ram[((addr as usize) & 0x1FFF) % prg_ram.len()]) }
+        } else if addr >= 0x5000 {
+            self.read_port(vram, addr)
+        } else {
+            None
+        }
+    }
+
+    // ---- Writes ----
+
+    pub fn cpu_write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.autochr_cpu_write_ram prg_ram.old addr «data» }
+    {
+        if addr >= 0x6000 && addr < 0x8000 && !prg_ram.is_empty() {
+            let len = prg_ram.len();
+            prg_ram[((addr as usize) & 0x1FFF) % len] = data;
+        }
+    }
+
+    /// 163. A write to $5101 with D0 set turns the bit round that $5500 gives back.
+    fn write_163(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.autochr_write_163 self.old addr «data» }
+    {
+        let value = if self.has(3, 0x01) { crossed(data) } else { data };
+        match (addr >> 8) & 0x000F {
+            0 => self.regs[0] = value,
+            1 => {
+                if (addr & 0x0001) == 0 {
+                    self.regs[4] = value & 0x04;
+                } else if (value & 0x01) != 0 {
+                    self.regs[4] = self.byte(4) ^ 0x04;
+                }
+            }
+            2 => self.regs[2] = value,
+            3 => self.regs[3] = data,
+            _ => {}
+        }
+    }
+
+    /// 558. $5500 is $5100 again.
+    fn write_558(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.autochr_write_558 self.old addr «data» }
+    {
+        let value = if self.has(3, 0x02) { data } else { crossed(data) };
+        match (addr >> 8) & 0x000F {
+            0 => self.regs[0] = value,
+            1 | 5 => self.regs[1] = value,
+            2 => self.regs[2] = value,
+            3 => self.regs[3] = data,
+            _ => {}
+        }
+    }
+
+    /// The registers from $5000 to $5FFF. UNPINNED: that 518's look at A8 to A11 as the others'.
+    fn write_port(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.autochr_write_port self.old addr «data» }
+    {
+        let which = (addr >> 8) & 0x000F;
+        match self.kind {
+            AutoChrKind::M162 | AutoChrKind::M164 => {
+                if which < 4 {
+                    self.regs[which as usize] = data;
+                }
+            }
+            AutoChrKind::M163 => self.write_163(addr, data),
+            AutoChrKind::M558 => self.write_558(addr, data),
+            AutoChrKind::M518 => {
+                if which == 0 {
+                    self.regs[0] = data;
+                } else if which == 2 {
+                    self.regs[1] = data;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.autochr_cpu_write_reg self.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            match self.kind {
+                AutoChrKind::M497 | AutoChrKind::M514 => self.regs[0] = data,
+                _ => {}
+            }
+        } else if (addr & 0xF000) == 0x5000 {
+            self.write_port(addr, data);
+        }
+    }
+
+    /// The EEPROM's lines after a write, from the registers as it left them.
+    pub fn cpu_write_vram(&self, vram: &mut [u8], addr: u16)
+        ensures sem { vram.new ≡ specs.autochr_cpu_write_vram self.now vram.old addr }
+    {
+        if self.byte(15) != 0 && (addr & 0xF000) == 0x5000 {
+            match self.kind {
+                AutoChrKind::M164 => microwire_drive(vram, false, self.has(2, 0x10), self.has(2, 0x04), self.has(2, 0x01)),
+                _ => microwire_drive(vram, false, self.has(2, 0x04), self.has(2, 0x02), self.has(2, 0x01)),
+            }
+        }
+    }
+}
