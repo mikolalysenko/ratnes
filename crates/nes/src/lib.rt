@@ -127,13 +127,42 @@ impl Output {
     }
 }
 
-/// In the `lines` of `Nes::cycle_lines`: no standard controller on this port.
+/// What is wired to the console for a CPU cycle beside a home console's own parts, for
+/// `Nes::cycle_lines`. All zero is a home console with standard controllers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wires {
+    /// A word for each controller port. Bits 1-4 are the levels that a device puts on D1-D4, and
+    /// bit 0 (`UNPLUGGED`) says that the port has no standard controller, whose place the device
+    /// took. https://www.nesdev.org/wiki/Controller_port_pinout
+    /// D5-D7 are not wired to a home console's ports, but the Vs. System's panel drives them:
+    /// with `DRIVEN`, bits 1-7 are the levels on D1-D7, and D0 is the stick's.
+    /// https://www.nesdev.org/wiki/Vs._System#Registers
+    pub ports: [u16; 2],
+    /// Not 0 (`SWAPPED`) for a PPU of the 2C05 kind, which has PPUCTRL at $2001 and PPUMASK at
+    /// $2000. Bits 0-5 are what it drives on the open bits of PPUSTATUS.
+    /// https://www.nesdev.org/wiki/PPU_registers#2C05_identifier
+    pub ppu: u8,
+    /// Whether something outside the console holds /IRQ low.
+    pub irq: bool,
+}
+
+impl Wires {
+    /// Levels on the controller ports, and nothing else.
+    pub fn on_ports(ports: [u16; 2]) -> Wires {
+        Wires { ports, ppu: 0, irq: false }
+    }
+}
+
+/// In `Wires::ppu`: a 2C05.
+pub const SWAPPED: u8 = 0x80;
+
+/// In `Wires::ports`: no standard controller on this port.
 pub const UNPLUGGED: u16 = 0x01;
 
-/// In the `lines` of `Nes::cycle_lines`: something drives all of D1-D7.
+/// In `Wires::ports`: something drives all of D1-D7.
 pub const DRIVEN: u16 = 0x100;
 
-/// A byte read from a port, with the port's `line` (see `Nes::cycle_lines`) on it.
+/// A byte read from a port, with the port's `line` (see `Wires::ports`) on it.
 fn with_line(line: u16, value: u8) -> u8
     ensures sem { result ≡ specs.with_line line value }
 {
@@ -142,6 +171,40 @@ fn with_line(line: u16, value: u8) -> u8
     }
     let rest = if line & UNPLUGGED == 0 { value } else { value & 0xFE };
     rest | (line & 0x1E) as u8
+}
+
+/// Where a CPU write to `addr` lands: a 2C05 has its first two registers the other way round.
+/// (A cartridge that watches these addresses, as the MMC5 does, would see the exchanged one. No
+/// Vs. System board has one.) https://www.nesdev.org/wiki/Vs._System#Registers
+fn wired_register(addr: u16, ppu: u8) -> u16
+    ensures sem { result ≡ specs.wired_register addr ppu }
+    ensures low { (result ≡ addr) ⊎ (8192 ≤ result) }
+{
+    if ppu == 0 || addr < 0x2000 || addr >= 0x4000 {
+        return addr;
+    }
+    if addr & 7 == 0 {
+        0x2001
+    } else if addr & 7 == 1 {
+        0x2000
+    } else {
+        addr
+    }
+}
+
+/// Whether an open-drain line is low, which either end can pull down.
+fn pulled(outside: bool, own: bool) -> bool
+    ensures sem { result ≡ specs.pulled outside own }
+{
+    outside || own
+}
+
+/// A byte that has PPUSTATUS on it, with what a 2C05 drives on the bits that other PPUs leave
+/// open. https://www.nesdev.org/wiki/PPU_registers#2C05_identifier
+fn with_identifier(ppu: u8, value: u8) -> u8
+    ensures sem { result ≡ specs.with_identifier ppu value }
+{
+    if ppu == 0 { value } else { (value & 0xE0) | (ppu & 0x3F) }
 }
 
 /// Where a CPU address below $2000 lands in the console's 2 KiB of RAM, which
@@ -338,17 +401,11 @@ impl Nes {
                 × ((self.old.clock.ppu_wait ≤ specs.cpu_div self.old.region) → (specs.dots_to_vblank self.new.ppu.region self.new.ppu.scanline self.new.ppu.dot < specs.dots_to_vblank self.old.ppu.region self.old.ppu.scanline self.old.ppu.dot)))
         }
     {
-        self.cycle_lines(input, [0, 0], out);
+        self.cycle_lines(input, Wires { ports: [0, 0], ppu: 0, irq: false }, out);
     }
 
-    /// `cycle`, with a device other than a standard controller on a controller port. `lines` has
-    /// a word for each port: bits 1-4 are the levels that the device puts on D1-D4, and bit 0
-    /// (`UNPLUGGED`) says that the port has no standard controller, whose place the device took.
-    /// https://www.nesdev.org/wiki/Controller_port_pinout
-    /// D5-D7 are not wired to a home console's ports, but the Vs. System's panel drives them:
-    /// with `DRIVEN`, bits 1-7 are the levels on D1-D7, and D0 is the stick's.
-    /// https://www.nesdev.org/wiki/Vs._System#Registers
-    pub fn cycle_lines(&mut self, input: Input, lines: [u16; 2], out: &mut Output)
+    /// `cycle`, with something more on the console's lines than standard controllers.
+    pub fn cycle_lines(&mut self, input: Input, lines: Wires, out: &mut Output)
         ensures keeps_region { (self.new.region ≡ self.old.region) × (self.new.ppu.region ≡ self.old.ppu.region) }
         ensures keeps_rom { self.new.cart.rom ≡ self.old.cart.rom }
         ensures ram_frame { specs.ram_cycle_frame self.old self.new }
@@ -397,7 +454,7 @@ impl Nes {
         // their state as M2 falls late in the cycle (`lines_at`).
         // https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
         if status_read {
-            data = self.refresh_status_sprites(owner, data);
+            data = self.refresh_status_sprites(owner, data, lines.ppu);
         }
         let nmi = self.ppu.nmi();
         let cart_irq = self.cart.irq();
@@ -411,7 +468,8 @@ impl Nes {
         // polls /IRQ on the same boundary as a $4015 read, so an IRQ flag
         // raised during this cycle is seen on the following cycle.
         // https://www.nesdev.org/wiki/CPU_interrupts
-        let irq = self.irq_seen(owner, irq_found) || cart_irq;
+        let own_irq = self.irq_seen(owner, irq_found) || cart_irq;
+        let irq = pulled(lines.irq, own_irq);
         let dmc_before = self.apu.dmc_request();
         let buf_before = self.apu.dmc.sample_buffer.is_some();
         let bits_before = self.apu.dmc.bits_remaining;
@@ -602,9 +660,10 @@ impl Nes {
     }
 
     /// Re-samples unlatched sprite 0 hit and sprite overflow flags at M2
-    /// falling edge (end of cycle) for a $2002 read started at `read_at`.
+    /// falling edge (end of cycle) for a $2002 read started at `read_at`. A 2C05 (`ppu`, see
+    /// `Wires::ppu`) also drives its identifier, and with that all eight bits.
     /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
-    fn refresh_status_sprites(&mut self, owner: BusOwner, data: u8) -> u8
+    fn refresh_status_sprites(&mut self, owner: BusOwner, data: u8, ppu: u8) -> u8
         ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
@@ -617,22 +676,25 @@ impl Nes {
             × (self.new.cart.rom ≡ self.old.cart.rom)
             × (self.new.ram ≡ self.old.ram)
         }
-        ensures sem { (self.new, result) ≡ specs.refresh_status_sprites_spec self.old owner «data» }
+        ensures sem { (self.new, result) ≡ specs.refresh_status ppu self.old owner «data» }
     {
         let mut spr_bits = 0u8;
         if self.ppu.sprite0_hit { spr_bits |= 0x40; }
         if self.ppu.sprite_overflow { spr_bits |= 0x20; }
-        let updated = (data & !0x60) | spr_bits;
-        self.bus = (self.bus & !0x60) | spr_bits;
-        self.ppu.io_latch = (self.ppu.io_latch & !0x60) | spr_bits;
+        let updated = with_identifier(ppu, (data & !0x60) | spr_bits);
+        self.bus = with_identifier(ppu, (self.bus & !0x60) | spr_bits);
+        self.ppu.io_latch = with_identifier(ppu, (self.ppu.io_latch & !0x60) | spr_bits);
         self.ppu.latch_age[5] = 0;
         self.ppu.latch_age[6] = 0;
+        if ppu != 0 {
+            self.ppu.latch_age = [0; 8];
+        }
         match owner {
             BusOwner::Cpu => {
-                self.internal_bus = (self.internal_bus & !0x60) | spr_bits;
+                self.internal_bus = with_identifier(ppu, (self.internal_bus & !0x60) | spr_bits);
             }
             BusOwner::OamRead(_) => {
-                self.dma.oam_latch = (self.dma.oam_latch & !0x60) | spr_bits;
+                self.dma.oam_latch = with_identifier(ppu, (self.dma.oam_latch & !0x60) | spr_bits);
             }
             _ => {}
         }
@@ -647,7 +709,7 @@ impl Nes {
         cpu_addr: u16,
         cpu_data: u8,
         input: Input,
-        lines: [u16; 2],
+        lines: Wires,
     ) -> u8
         ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }
         ensures keeps_pos {
@@ -669,7 +731,8 @@ impl Nes {
         let val = match owner {
             BusOwner::Cpu => {
                 if self.cpu.pins().write {
-                    self.write(cpu_addr, cpu_data, input);
+                    let register = wired_register(cpu_addr, lines.ppu);
+                    self.write(register, cpu_data, input);
                     self.dma.record_bus(cpu_addr, true);
                     cpu_data
                 } else {
@@ -733,7 +796,7 @@ impl Nes {
     /// asserted, if it asserted one: bit 0 of `oe` for $4016, bit 1 for $4017. D0 reads as 0
     /// where the standard controller is unplugged.
     /// https://www.nesdev.org/wiki/Controller_reading#Unconnected_data_lines_and_open_bus
-    fn drive_lines(&mut self, value: u8, oe: u8, lines: [u16; 2]) -> u8
+    fn drive_lines(&mut self, value: u8, oe: u8, lines: Wires) -> u8
         ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
@@ -748,9 +811,9 @@ impl Nes {
         let line = if oe == 0 {
             0
         } else if oe == 1 {
-            lines[0]
+            lines.ports[0]
         } else {
-            lines[1]
+            lines.ports[1]
         };
         self.bus = with_line(line, self.bus);
         with_line(line, value)

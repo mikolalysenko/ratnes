@@ -84,10 +84,10 @@ def read_sticks(a):
 SOLID = b"".join(bytes([255 * (n & 1)] * 8 + [255 * (n >> 1)] * 8) for n in range(4)) + bytes(8192 - 64)
 
 
-def sixteen_stripes(colours, mask):
+def sixteen_stripes(colours, mask, control=0x2000):
     """A picture of stripes 8 pixels wide: the backdrop, and three more colours, for each of four palettes in turn."""
     def body(a):
-        a.lda_imm(0), a.sta_abs(0x2000), a.sta_abs(0x2001)
+        a.lda_imm(0), a.sta_abs(control), a.sta_abs(control ^ 1)
         for turn in range(2):
             a.label("wait%d" % turn), a.bit_abs(0x2002), a.bpl("wait%d" % turn)
         a.lda_imm(0x3F), a.sta_abs(0x2006), a.lda_imm(0), a.sta_abs(0x2006)
@@ -107,9 +107,13 @@ def sixteen_stripes(colours, mask):
         a.dex(), a.bne("attributes")
         a.lda_imm(0), a.sta_abs(0x2005), a.sta_abs(0x2005)
         a.label("start"), a.bit_abs(0x2002), a.bpl("start")
-        a.lda_imm(mask), a.sta_abs(0x2001)
+        a.lda_imm(mask), a.sta_abs(control ^ 1)
     return body
 
+
+# What games expect of the four 2C05, and a guess for the first.
+# https://www.nesdev.org/wiki/PPU_registers#2C05_identifier
+IDENTIFIERS = {8: 0x1E, 9: 0x3D, 10: 0x1C, 11: 0x1B}
 
 # Red, green and blue in octal, 0 to 7, for each PPU number of the header.
 PALETTES = {
@@ -261,7 +265,8 @@ class VsPanelTests(unittest.TestCase):
     def colours(self, want, ppu, mask=0x0A, **more):
         """What the PNG has for these 16 colour numbers; each palette's first is the backdrop."""
         path = os.path.join(self.dir.name, "out.png")
-        image = vs_image(sixteen_stripes(want, mask), ppu=ppu, chr_rom=SOLID, **more)
+        body = sixteen_stripes(want, mask, 0x2001 if ppu in IDENTIFIERS else 0x2000)
+        image = vs_image(body, ppu=ppu, chr_rom=SOLID, **more)
         done = ratnes("run", self.write("t.nes", image), "--frames", 6, "--png", path)
         self.assertEqual(done.returncode, 0, done.stderr)
         with open(path, "rb") as f:
@@ -292,16 +297,52 @@ class VsPanelTests(unittest.TestCase):
         for ppu in (0, 5):
             self.assertEqual(self.colours(screen, ppu, 0x0B), self.colours([0x00, 0x20, 0x10, 0x20] * 4, ppu))
 
+    def test_exchanged_registers(self):
+        """A 2C05 has PPUCTRL at $2001 and PPUMASK at $2000, and the colours of a 2C03."""
+        screen = [0x0F, 0x21, 0x16, 0x2A] * 4
+        for ppu in IDENTIFIERS:
+            self.assertEqual(self.colours(screen, ppu), self.colours(screen, 0))
+
+        def step(control):
+            """Bit 2 of PPUCTRL makes $2007 step by 32. The mirrors at $3FF8 and $3FF9 do the same as $2000 and $2001."""
+            def body(a):
+                a.lda_imm(0), a.sta_abs(0x2000), a.sta_abs(0x2001)
+                for turn in range(2):
+                    a.label("wait%d" % turn), a.bit_abs(0x2002), a.bpl("wait%d" % turn)
+                a.lda_imm(4), a.sta_abs(control)
+                a.lda_imm(0x20), a.sta_abs(0x2006), a.lda_imm(0), a.sta_abs(0x2006)
+                a.lda_imm(0x55), a.sta_abs(0x2007), a.lda_imm(0x66), a.sta_abs(0x2007)
+                a.lda_imm(0x20), a.sta_abs(0x2006), a.lda_imm(0x20), a.sta_abs(0x2006)
+                a.lda_abs(0x2007), a.lda_abs(0x2007), a.sta_abs(0x0010)
+            return body
+        for ppu, control, want in ((0, 0x2000, 0x66), (0, 0x2001, 0), (9, 0x2001, 0x66), (9, 0x2000, 0),
+                                   (0, 0x3FF8, 0x66), (0, 0x3FF9, 0), (9, 0x3FF9, 0x66), (9, 0x3FF8, 0)):
+            self.assertEqual(self.peek(vs_image(step(control), ppu=ppu), 6, (0x10,)), [want], (ppu, hex(control)))
+
+    def test_identifier(self):
+        """A 2C05 drives all of PPUSTATUS, and what it drives stays on the PPU's own bus."""
+        def body(a):
+            for turn in range(2):
+                a.label("wait%d" % turn), a.bit_abs(0x2002), a.bpl("wait%d" % turn)
+            for at, last in ((0x10, 0xFF), (0x12, 0x00)):
+                a.lda_imm(last), a.sta_abs(0x2003)                       # On the PPU's bus.
+                a.lda_abs(0x2002), a.sta_abs(at)
+                a.lda_abs(0x2000), a.sta_abs(at + 1)                     # Not readable: the bus again.
+        for ppu in (0, 2):
+            self.assertEqual(self.peek(vs_image(body, ppu=ppu), 6, range(0x10, 0x14)), [0x1F, 0x1F, 0, 0])
+        for ppu, identifier in IDENTIFIERS.items():
+            self.assertEqual(self.peek(vs_image(body, ppu=ppu), 6, range(0x10, 0x14)), [identifier] * 4)
+
     def test_no_dot_is_left_out(self):
         """60 frames with the picture on: an RGB PPU's are all 341 x 262 dots, and a 2C02 leaves one out of every other.
 
         They end before the watchdog bites, for the program doesn't read $4017.
         """
         def dots(frames, **more):
-            path = self.write("t.nes", vs_image(sixteen_stripes([0] * 16, 0x0A), **more))
+            path = self.write("t.nes", vs_image(sixteen_stripes([0] * 16, 0x0A, 0x2001 if more.get("ppu") == 9 else 0x2000), **more))
             done = ratnes("run", path, "--frames", frames, "--time")
             return int(re.search(r"master: (\d+)", done.stdout.decode())[1]) // 4
-        for ppu in (0, 2, 5):
+        for ppu in (0, 2, 5, 9):
             self.assertAlmostEqual(dots(70, ppu=ppu) - dots(10, ppu=ppu), 60 * 341 * 262, delta=3)
         self.assertAlmostEqual(dots(70, console=0) - dots(10, console=0), 60 * 341 * 262 - 30, delta=3)
 

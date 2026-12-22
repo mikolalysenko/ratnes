@@ -1,8 +1,8 @@
 # The Vs. System
 
 Nintendo's arcade board is close to a home console: the same CPU, an RGB PPU, and on the controller ports a panel with coin slots
-and switches. ratnes has the board's own ROM sockets as mapper 99 ([docs/boards.md](boards.md)), the panel, and the PPUs of the 2C03 and 2C04 kinds. The
-2C05, which swaps two registers, the protection chips and a second CPU are still missing: issue [#38](https://github.com/mikolalysenko/ratnes/issues/38).
+and switches. ratnes has the board's own ROM sockets as mapper 99 ([docs/boards.md](boards.md)), the panel, and the RGB PPUs. The
+protection chips and a second CPU are still missing: issue [#38](https://github.com/mikolalysenko/ratnes/issues/38).
 
 ## The panel
 
@@ -34,6 +34,11 @@ on its own chip. An emphasis bit drives its colour to the full.
 
 [None of them leaves out a dot of an odd frame](https://www.nesdev.org/wiki/PPU_variants#RGB), as a 2C02 does with the picture on: `vs::cycle` in `crates/nes/src/vs.rt` makes every frame an even
 one. Their OAM and their palette [can't be read back](https://www.nesdev.org/wiki/PPU_variants#RGB). ratnes still reads them as a late 2C02 does.
+
+The four 2C05 have the colours of the 2C03. They have [PPUCTRL and PPUMASK the other way round](https://www.nesdev.org/wiki/Vs._System#Registers), and
+[an identifier](https://www.nesdev.org/wiki/PPU_registers#2C05_identifier) in the bits of PPUSTATUS that other PPUs leave open. Nobody has read it from the chips: the
+values are what the games compare with. For the 2C05-02 that includes bit 5, the sprite overflow flag, so ratnes has that bit always set. The one game known to have a
+2C05-01 doesn't look, and `$1E` there is a guess (UNPINNED). The console model itself has none of this: the host gives it to each cycle in `Wires::ppu`.
 
 ## What the panel is
 
