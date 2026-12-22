@@ -1,0 +1,217 @@
+//! How the COOLGIRL chip counts the picture's lines: with PPU A12, as an MMC3 and the J.Y. chip do, and with the
+//! PPU's reads, as an MMC5 does. `coolgirl.rt` names the sources.
+//!
+//! The chip has these counters for two clocks at once, M2 and the PPU, so that what one of them asks for (a
+//! counter's new value, an end to the interrupt) is only done when the other next moves. That is kept here, for a
+//! program can see it: an MMC5's interrupt that is acknowledged in vertical blanking goes on until the PPU reads
+//! again.
+//!
+//! `lines`:
+//!
+//! | | |
+//! |---|---|
+//! | 0, 1 | PPU A12, and how many cycles it has been low, up to 3 |
+//! | 2 to 8 | The MMC3's: enabled, latch, counter, reload asked for, reload done, may end, interrupt |
+//! | 9 to 13 | Cycles since the PPU's last read, up to 15; reads of a nametable in a row, up to 3; the line; whether a new picture is to begin; whether it has |
+//! | 14 to 17 | The MMC5's: enabled, line, acknowledged, interrupt |
+//! | 18 to 28 | Mapper 90's: latch (2), counter (2), enabled, what new values are exclusive-ored with, reload asked for, reload done, counted down, interrupt, interrupt seen |
+#![dialect(Rust)]
+
+use super::coolgirl::{CoolGirl, HALF, TILE_HIGH, TILE_LOW};
+
+pub const A12: usize = 0;
+pub const LOW_FOR: usize = 1;
+pub const M3_ON: usize = 2;
+pub const M3_LATCH: usize = 3;
+pub const M3_COUNT: usize = 4;
+pub const M3_RELOAD: usize = 5;
+pub const M3_LOADED: usize = 6;
+pub const M3_READY: usize = 7;
+pub const M3_OUT: usize = 8;
+pub const QUIET: usize = 9;
+pub const TABLES: usize = 10;
+pub const LINE: usize = 11;
+pub const PICTURE: usize = 12;
+pub const BEGUN: usize = 13;
+pub const M5_ON: usize = 14;
+pub const M5_LINE: usize = 15;
+pub const M5_ACK: usize = 16;
+pub const M5_OUT: usize = 17;
+pub const JY_LATCH: usize = 18;
+pub const JY_COUNT: usize = 20;
+pub const JY_ON: usize = 22;
+pub const JY_XOR: usize = 23;
+pub const JY_RELOAD: usize = 24;
+pub const JY_LOADED: usize = 25;
+pub const JY_DOWN: usize = 26;
+pub const JY_OUT: usize = 27;
+pub const JY_SEEN: usize = 28;
+
+impl CoolGirl {
+    pub fn line_on(&self, index: usize) -> bool
+        requires inside { index < 64 }
+        ensures sem { result ≡ specs.cool_line_on self.now index }
+    {
+        self.line_byte(index) != 0
+    }
+
+    /// What $5204 reads as: the interrupt, and whether a picture is being drawn.
+    pub fn answers_mmc5(&self) -> u8
+        ensures sem { result ≡ specs.cool_answers_mmc5 self.now }
+    {
+        (if self.line_on(M5_OUT) { 0x80 } else { 0 }) + (if self.line_on(PICTURE) { 0 } else { 0x40 })
+    }
+
+    // ---- PPU A12 ----
+
+    /// The MMC3's counter, which A12 only moves after it has been low for three cycles.
+    fn rise_mmc3(&mut self)
+        ensures sem { self.new ≡ specs.cool_rise_mmc3 self.old }
+    {
+        if self.line_byte(LOW_FOR) == 3 {
+            let asked = self.line_on(M3_RELOAD);
+            let count = self.line_byte(M3_COUNT);
+            if count == 0 || (asked && !self.line_on(M3_LOADED)) {
+                self.set_line(M3_COUNT, self.line_byte(M3_LATCH));
+                if asked {
+                    self.set_line(M3_LOADED, 1);
+                }
+            } else {
+                self.set_line(M3_COUNT, count.wrapping_sub(1));
+            }
+        }
+        if !self.line_on(M3_RELOAD) {
+            self.set_line(M3_LOADED, 0);
+        }
+    }
+
+    /// Mapper 90's counter of 11 bits, which every rise moves: first its new value, then the step.
+    fn load_jy(&mut self)
+        ensures sem { self.new ≡ specs.cool_load_jy self.old }
+    {
+        if self.line_on(JY_SEEN) {
+            self.set_line(JY_DOWN, 0);
+        }
+        if !self.line_on(JY_RELOAD) {
+            self.set_line(JY_LOADED, 0);
+        } else if !self.line_on(JY_LOADED) {
+            self.set_line(JY_COUNT, self.line_byte(JY_LATCH));
+            self.set_line(JY_COUNT + 1, self.line_byte(JY_LATCH + 1));
+            self.set_line(JY_LOADED, 1);
+        }
+    }
+
+    fn step_jy(&mut self)
+        ensures sem { self.new ≡ specs.cool_step_jy self.old }
+    {
+        if self.line_on(JY_ON) {
+            let low = self.line_byte(JY_COUNT);
+            let high = self.line_byte(JY_COUNT + 1);
+            self.set_line(JY_COUNT, low.wrapping_sub(1));
+            if low == 0 {
+                self.set_line(JY_COUNT + 1, high.wrapping_sub(1) & 7);
+                if high == 0 {
+                    self.set_line(JY_DOWN, 1);
+                }
+            }
+        }
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.cool_ppu_addr self.old addr }
+    {
+        let high = (addr & 0x1000) != 0;
+        if high && !self.line_on(A12) {
+            self.rise_mmc3();
+            self.load_jy();
+            self.step_jy();
+        }
+        if high {
+            self.set_line(LOW_FOR, 0);
+        }
+        self.set_line(A12, if high { 1 } else { 0 });
+    }
+
+    // ---- The PPU's reads ----
+
+    /// Fifteen cycles without a read mean vertical blanking, and the read after them begins a picture.
+    fn begin_picture(&mut self)
+        ensures sem { self.new ≡ specs.cool_begin_picture self.old }
+    {
+        self.set_line(LINE, 0);
+        self.set_line(BEGUN, 1);
+        self.set(HALF, 0);
+    }
+
+    /// The fourth read in a row of a nametable is on a new line. Line 129 is where mapper 163 changes the half.
+    fn count_line(&mut self)
+        ensures sem { self.new ≡ specs.cool_count_line self.old }
+    {
+        let row = self.line_byte(TABLES);
+        if row < 3 {
+            self.set_line(TABLES, row + 1);
+        } else {
+            let line = self.line_byte(LINE).wrapping_add(1);
+            self.set_line(LINE, line);
+            if self.line_on(M5_ON) && line as usize == self.line_byte(M5_LINE) as usize + 1 {
+                self.set_line(M5_OUT, 1);
+            }
+            if line == 129 {
+                self.set(HALF, 1);
+            }
+        }
+    }
+
+    fn see_read(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.cool_see_read self.old addr }
+    {
+        if (addr & 0x3000) == 0x2000 {
+            self.count_line();
+        } else {
+            self.set_line(TABLES, 0);
+        }
+    }
+
+    /// The MMC2's and the MMC4's latches.
+    fn see_tile(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.cool_see_tile self.old addr }
+    {
+        match addr & 0x3FF8 {
+            0x0FD8 => self.set(TILE_LOW, 0),
+            0x0FE8 => self.set(TILE_LOW, 1),
+            0x1FD8 => self.set(TILE_HIGH, 0),
+            0x1FE8 => self.set(TILE_HIGH, 1),
+            _ => {}
+        }
+    }
+
+    /// What asks for a new picture ends with the second read of it.
+    fn settle_picture(&mut self, begun: bool)
+        ensures sem { self.new ≡ specs.cool_settle_picture self.old begun }
+    {
+        self.set_line(QUIET, 0);
+        if begun {
+            self.set_line(PICTURE, 0);
+        }
+    }
+
+    pub fn ppu_read_step(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.cool_ppu_read_step self.old addr }
+    {
+        let begun = self.line_on(BEGUN);
+        let asked = self.line_on(PICTURE);
+        if self.line_on(M5_ACK) {
+            self.set_line(M5_OUT, 0);
+        }
+        if asked && !begun {
+            self.begin_picture();
+        } else {
+            if !asked {
+                self.set_line(BEGUN, 0);
+            }
+            self.see_read(addr);
+        }
+        self.settle_picture(begun);
+        self.see_tile(addr);
+    }
+}

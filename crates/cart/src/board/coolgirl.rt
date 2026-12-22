@@ -1,0 +1,542 @@
+//! COOLGIRL, a homebrew multicart (mapper 342): one programmable chip that can do as some forty other mappers
+//! do. A menu copies a game's pictures into CHR RAM, says at $5000-$5FFF where the game's ROM is and which
+//! mapper it wants, and locks those registers.
+//!
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_342 has the registers and the numbers of the mappers.
+//! - https://github.com/ClusterM/coolgirl-famicom-multicart is by the cartridge's author. What each of the mappers
+//!   does here, and where it differs from the board it stands for, is as in the chip's own logic there
+//!   (`CoolGirl_mappers.vh`, and `CoolGirl.v` of revision 6), of which this is a description and not a copy.
+//!
+//! The author's file leaves out some of the mappers, for they don't all fit into the chip. Here all of them are in,
+//! with mapper 42's interrupts, mapper 90's own interrupts and its multiplier.
+//!
+//! The chip acts at three moments: when M2 falls it counts, and takes over what the CPU has written in that
+//! cycle (`coolgirl_clock.rt`, `coolgirl_write.rt`, `coolgirl_high.rt`); when PPU A12 rises, and when the PPU
+//! begins a read, it counts lines (`coolgirl_line.rt`).
+//!
+//! UNPINNED: M2's rises, with which it measures how long A12 was low, are counted at M2's falls here.
+//! Not here: programming the flash chip; the menu's way back out of a game, which is to hold Left, Start, B and A
+//! while the game reads the controller; and the test for a new famiclone, so that $5000 reads as 0 (it isn't one).
+//!
+//! `regs` has what the CPU sets, `lines` what the PPU's address and reads change, and `irqs` the counters of M2.
+#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset};
+use super::mmc5::{set_vram_flag, vram_byte};
+
+// ---- `regs` ----
+/// The 8 KiB banks A to D, and the one for $6000.
+pub const PRG_A: usize = 0;
+pub const PRG_B: usize = 1;
+pub const PRG_C: usize = 2;
+pub const PRG_D: usize = 3;
+pub const PRG_LOW: usize = 4;
+pub const BASE_LOW: usize = 5;
+pub const BASE_HIGH: usize = 6;
+pub const PRG_MASK: usize = 7;
+pub const PRG_MODE: usize = 8;
+pub const CHR_MODE: usize = 9;
+pub const CHR_MASK: usize = 10;
+/// Which mapper it does as, 0 to 63, and that mapper's flags.
+pub const CODE: usize = 11;
+pub const FLAGS: usize = 12;
+pub const LOCKED: usize = 13;
+/// ROM instead of RAM at $6000.
+pub const LOW_ROM: usize = 14;
+pub const RAM_ON: usize = 15;
+/// The 1 KiB banks A to H: bits 0 to 7, and from 24 on bit 8.
+pub const CHR: usize = 16;
+pub const CHR_TOP: usize = 24;
+pub const RAM_PAGE: usize = 32;
+pub const CHR_WRITE: usize = 33;
+pub const PRG_WRITE: usize = 34;
+pub const MIRRORING: usize = 35;
+pub const FOUR: usize = 36;
+/// MMC1's shift register; which register is next on an MMC3, an FME-7 and mapper 112.
+pub const SHIFT: usize = 37;
+pub const SELECT_3: usize = 38;
+pub const SELECT_69: usize = 39;
+pub const SELECT_112: usize = 40;
+/// MMC2's latches, 1 after tile $FE.
+pub const TILE_LOW: usize = 41;
+pub const TILE_HIGH: usize = 42;
+/// Mapper 163's registers 0 to 5, and whether the lower half of the picture is being drawn.
+pub const NANJING: usize = 43;
+pub const HALF: usize = 49;
+/// Mapper 90's two factors.
+pub const FACTOR: usize = 50;
+/// The cycle's write: 1 if there is one, its address and its data. `SEEN` is 1 if the CPU reads $5204, and `TWICE`
+/// if the last cycle was a write, in which case the chip ignores the next.
+pub const WRITTEN: usize = 52;
+pub const AT_LOW: usize = 53;
+pub const AT_HIGH: usize = 54;
+pub const DATA: usize = 55;
+pub const SEEN: usize = 56;
+pub const TWICE: usize = 57;
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CoolGirl {
+    pub regs: [u8; 64],
+    pub irqs: [u8; 64],
+    pub lines: [u8; 64],
+}
+
+pub fn is_coolgirl(mapper: u16) -> bool
+    ensures sem { result ≡ specs.is_coolgirl mapper }
+{
+    mapper == 342
+}
+
+impl CoolGirl {
+    pub fn new() -> CoolGirl
+        ensures sem { result ≡ specs.cool_new }
+    {
+        CoolGirl {
+            regs: [
+                0, 1, 0xFE, 0xFF, 0, 0, 0, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            irqs: [0; 64],
+            lines: [0; 64],
+        }
+    }
+
+    // ---- The three arrays ----
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 64 }
+        ensures sem { result ≡ specs.cool_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn irq_byte(&self, index: usize) -> u8
+        requires inside { index < 64 }
+        ensures sem { result ≡ specs.cool_irq_reg self.now index }
+    {
+        self.irqs[index]
+    }
+
+    pub fn line_byte(&self, index: usize) -> u8
+        requires inside { index < 64 }
+        ensures sem { result ≡ specs.cool_line_reg self.now index }
+    {
+        self.lines[index]
+    }
+
+    pub fn set(&mut self, index: usize, value: u8)
+        requires inside { index < 64 }
+        ensures sem { self.new ≡ specs.cool_set self.old index value }
+    {
+        self.regs[index] = value;
+    }
+
+    pub fn set_irq(&mut self, index: usize, value: u8)
+        requires inside { index < 64 }
+        ensures sem { self.new ≡ specs.cool_set_irq self.old index value }
+    {
+        self.irqs[index] = value;
+    }
+
+    pub fn set_line(&mut self, index: usize, value: u8)
+        requires inside { index < 64 }
+        ensures sem { self.new ≡ specs.cool_set_line self.old index value }
+    {
+        self.lines[index] = value;
+    }
+
+    /// Replaces the bits of a register that `mask` has with those of `bits`.
+    pub fn put(&mut self, index: usize, mask: u8, bits: u8)
+        requires inside { index < 64 }
+        ensures sem { self.new ≡ specs.cool_put self.old index mask bits }
+    {
+        let kept = self.byte(index) & !mask;
+        self.set(index, kept | (bits & mask));
+    }
+
+    pub fn on(&self, index: usize) -> bool
+        requires inside { index < 64 }
+        ensures sem { result ≡ specs.cool_on self.now index }
+    {
+        self.byte(index) != 0
+    }
+
+    /// Bit `mask` of the flags that belong to the mapper.
+    pub fn flag(&self, mask: u8) -> bool
+        ensures sem { result ≡ specs.cool_flag self.now mask }
+    {
+        (self.byte(FLAGS) & mask) != 0
+    }
+
+    // ---- PRG ----
+
+    fn prg_reg(&self, index: usize) -> usize
+        requires inside { index < 64 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.cool_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// The page of a 32 KiB bank, or of a 16 KiB one.
+    fn wide_page(&self, index: usize, slot: usize) -> usize
+        requires inside { (index < 64) × (slot < 4) }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.cool_wide_page self.now index slot }
+    {
+        (self.prg_reg(index) & 0xFC) + slot
+    }
+
+    fn half_page(&self, index: usize, slot: usize) -> usize
+        requires inside { index < 64 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.cool_half_page self.now index slot }
+    {
+        (self.prg_reg(index) & 0xFE) + (slot & 1)
+    }
+
+    /// The page that the mapper asks for at $8000, $A000, $C000 and $E000.
+    fn asks_prg(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.cool_asks_prg self.now slot }
+    {
+        match self.byte(PRG_MODE) {
+            7 => self.wide_page(PRG_A, slot),
+            6 => self.wide_page(PRG_B, slot),
+            5 => match slot {
+                0 => self.prg_reg(PRG_C),
+                1 => self.prg_reg(PRG_B),
+                2 => self.prg_reg(PRG_A),
+                _ => self.prg_reg(PRG_D),
+            },
+            4 => match slot {
+                0 => self.prg_reg(PRG_A),
+                1 => self.prg_reg(PRG_B),
+                2 => self.prg_reg(PRG_C),
+                _ => self.prg_reg(PRG_D),
+            },
+            1 | 3 => if slot < 2 { self.half_page(PRG_C, slot) } else { self.half_page(PRG_A, slot) },
+            _ => if slot < 2 { self.half_page(PRG_A, slot) } else { self.half_page(PRG_C, slot) },
+        }
+    }
+
+    /// The game's place in the chip, in pages.
+    fn base(&self) -> usize
+        ensures small { result < 16384 }
+        ensures sem { result ≡ specs.cool_base self.now }
+    {
+        (self.prg_reg(BASE_HIGH) & 0x1F) * 512 + self.prg_reg(BASE_LOW) * 2
+    }
+
+    /// The page of the flash chip for the one the mapper asks for: the mask takes its upper lines away, and the
+    /// base puts others there.
+    fn prg_page(&self, asked: usize) -> usize
+        requires small { asked < 256 }
+        ensures sem { result ≡ specs.cool_prg_page self.now asked }
+    {
+        let window = 255 - (self.prg_reg(PRG_MASK) & 0x7F) * 2;
+        self.base() | (asked & window)
+    }
+
+    // ---- CHR ----
+
+    fn chr_bank(&self, which: usize) -> usize
+        requires inside { which < 8 }
+        ensures small { result < 512 }
+        ensures sem { result ≡ specs.cool_chr_bank self.now which }
+    {
+        self.byte(CHR + which) as usize + (self.byte(CHR_TOP + which) & 1) as usize * 256
+    }
+
+    /// Whether tile $FD or $FE was the last in the left or the right pattern table. The chip decides as the PPU
+    /// begins to read, so that the tile's own second half already comes from the new bank.
+    fn after_fe(&self, high: bool, addr: u16) -> bool
+        ensures sem { result ≡ specs.cool_after_fe self.now high addr }
+    {
+        let base: u16 = if high { 0x1000 } else { 0 };
+        let line = addr & 0x3FF8;
+        if line == base + 0x0FD8 {
+            false
+        } else if line == base + 0x0FE8 {
+            true
+        } else {
+            self.on(if high { TILE_HIGH } else { TILE_LOW })
+        }
+    }
+
+    /// Two 4 KiB banks, each of which can be one of two that the latches choose.
+    fn chr_4k(&self, slot: usize, addr: u16) -> usize
+        requires inside { slot < 8 }
+        ensures small { result < 512 }
+        ensures sem { result ≡ specs.cool_chr_4k self.now slot addr }
+    {
+        let latched = self.byte(CHR_MODE) == 5 && self.after_fe(slot >= 4, addr);
+        let first = if slot >= 4 { 4 } else { 0 };
+        (self.chr_bank(if latched { first + 1 } else { first }) & 0x1FC) + (slot & 3)
+    }
+
+    /// Two 2 KiB banks and four of 1 KiB, as an MMC3 has them.
+    fn chr_mmc3(&self, slot: usize) -> usize
+        requires inside { slot < 8 }
+        ensures small { result < 512 }
+        ensures sem { result ≡ specs.cool_chr_mmc3 self.now slot }
+    {
+        if slot >= 4 { self.chr_bank(slot) } else { (self.chr_bank(slot & 2) & 0x1FE) + (slot & 1) }
+    }
+
+    /// The 1 KiB page that the mapper asks for.
+    fn asks_chr(&self, addr: u16) -> usize
+        ensures small { result < 512 }
+        ensures sem { result ≡ specs.cool_asks_chr self.now addr }
+    {
+        let slot = ((addr as usize) >> 10) & 7;
+        match self.byte(CHR_MODE) {
+            0 => (self.chr_bank(0) & 0x1F8) + slot,
+            1 => (if self.on(HALF) { 4 } else { 0 }) + (slot & 3),
+            2 => self.chr_mmc3(slot),
+            3 => self.chr_mmc3(if slot >= 4 { slot - 4 } else { slot + 4 }),
+            4 | 5 => self.chr_4k(slot, addr),
+            6 => (self.chr_bank(slot & 6) & 0x1FE) + (slot & 1),
+            _ => self.chr_bank(slot),
+        }
+    }
+
+    /// VRC2a leaves the lowest line of its bank numbers out.
+    fn chr_lines(&self, addr: u16) -> usize
+        ensures small { result < 512 }
+        ensures sem { result ≡ specs.cool_chr_lines self.now addr }
+    {
+        let page = self.asks_chr(addr);
+        if self.byte(CODE) == 24 && self.flag(2) { page / 2 } else { page }
+    }
+
+    /// Where a tile's byte is in CHR RAM. The mask takes lines from A13 up away.
+    fn tile_at(&self, len: usize, addr: u16) -> usize
+        requires some { 0 < len }
+        ensures inside { result < len }
+        ensures sem { result ≡ specs.cool_tile_at self.now len addr }
+    {
+        let window = 511 - (self.byte(CHR_MASK) & 0x3F) as usize * 8;
+        bank_offset(len, CHR_1K, self.chr_lines(addr) & window, addr)
+    }
+
+    /// Where a nametable's byte is in CHR RAM, with four of them there: in the last 4 KiB that the game's own banks
+    /// can reach without line A18.
+    fn table_at(&self, len: usize, addr: u16) -> usize
+        requires some { 0 < len }
+        ensures inside { result < len }
+        ensures sem { result ≡ specs.cool_table_at len addr }
+    {
+        bank_offset(len, CHR_1K, 252 + (((addr as usize) >> 10) & 3), addr)
+    }
+
+    /// Whether the chip has CHR RAM answer at $2000-$2FFF. The mirror at $3000 is still the console's own.
+    fn own_table(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.cool_own_table self.now addr }
+    {
+        self.on(FOUR) && (addr & 0x3000) == 0x2000
+    }
+
+    pub fn in_ciram(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.cool_in_ciram self.now addr }
+    {
+        addr >= 0x2000 && !self.own_table(addr)
+    }
+
+    fn chr_at(&self, len: usize, addr: u16) -> usize
+        requires some { 0 < len }
+        ensures inside { result < len }
+        ensures sem { result ≡ specs.cool_chr_at self.now len addr }
+    {
+        if self.own_table(addr) { self.table_at(len, addr) } else { self.tile_at(len, addr) }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.cool_arrangement self.now }
+    {
+        if self.on(FOUR) {
+            return Arrangement::FourScreen;
+        }
+        match self.byte(MIRRORING) & 3 {
+            0 => Arrangement::Vertical,
+            1 => Arrangement::Horizontal,
+            2 => Arrangement::SingleLower,
+            _ => Arrangement::SingleUpper,
+        }
+    }
+
+    /// Whether CIRAM A10 is high. As mapper 118 it is a line of the CHR banks.
+    fn upper_table(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.cool_upper_table self.now addr }
+    {
+        if self.byte(CODE) == 20 && self.flag(1) {
+            return (self.chr_lines(addr) & 0x80) != 0;
+        }
+        match self.byte(MIRRORING) & 3 {
+            0 => (addr & 0x0400) != 0,
+            1 => (addr & 0x0800) != 0,
+            2 => false,
+            _ => true,
+        }
+    }
+
+    fn ciram_at(&self, addr: u16) -> usize
+        ensures inside { result < 2048 }
+        ensures sem { result ≡ specs.cool_ciram_at self.now addr }
+    {
+        let offset = (addr as usize) & 0x03FF;
+        if self.upper_table(addr) { offset + 1024 } else { offset }
+    }
+
+    fn ciram_byte(&self, ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.cool_ciram_byte self.now ciram.now addr }
+    {
+        ciram[self.ciram_at(addr)]
+    }
+
+    pub fn ppu_read(&self, chr_ram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.cool_ppu_read self.now chr_ram.now ciram.now addr }
+    {
+        if self.in_ciram(addr) {
+            self.ciram_byte(ciram, addr)
+        } else if chr_ram.is_empty() {
+            0
+        } else {
+            vram_byte(chr_ram, self.chr_at(chr_ram.len(), addr))
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.cool_ppu_write_chr self.now chr_ram.old addr «data» }
+    {
+        let ours = self.own_table(addr) || (addr < 0x2000 && self.on(CHR_WRITE));
+        if ours && !chr_ram.is_empty() {
+            let at = self.chr_at(chr_ram.len(), addr);
+            set_vram_flag(chr_ram, at, data);
+        }
+    }
+
+    pub fn ppu_write_ciram(&self, ciram: &mut [u8; 2048], addr: u16, data: u8)
+        ensures sem { ciram.new ≡ specs.cool_ppu_write_ciram self.now addr «data» ciram.old }
+    {
+        if self.in_ciram(addr) {
+            ciram[self.ciram_at(addr)] = data;
+        }
+    }
+
+    // ---- The CPU ----
+
+    /// The registers that a few of the mappers let a program read.
+    fn answers(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.cool_answers self.now addr }
+    {
+        let five = (addr & 0xF000) == 0x5000;
+        match self.byte(CODE) {
+            0 => if five { Some(0) } else { None },
+            6 => if five { self.answers_163(addr) } else { None },
+            13 => match addr {
+                0x5800 => Some((self.product() % 256) as u8),
+                0x5801 => Some((self.product() / 256) as u8),
+                _ => None,
+            },
+            15 => if addr == 0x5204 { Some(self.answers_mmc5()) } else { None },
+            29 => if (addr & 0xE100) == 0x4100 { Some((self.byte(PRG_A) & 0x0C) * 4) } else { None },
+            35 => if five { Some(self.byte(FLAGS) & 3) } else { None },
+            _ => None,
+        }
+    }
+
+    fn product(&self) -> usize
+        ensures small { result < 65536 }
+        ensures sem { result ≡ specs.cool_product self.now }
+    {
+        self.prg_reg(FACTOR) * self.prg_reg(FACTOR + 1)
+    }
+
+    fn answers_163(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.cool_answers_163 self.now addr }
+    {
+        match addr & 0x0700 {
+            0x0100 => {
+                let three = self.byte(NANJING + 2) | self.byte(NANJING) | self.byte(NANJING + 1);
+                Some(three | !self.byte(NANJING + 3))
+            }
+            0x0500 => Some(if (self.byte(NANJING + 5) & 1) != 0 { self.byte(NANJING + 2) } else { self.byte(NANJING + 1) }),
+            _ => None,
+        }
+    }
+
+    /// Whether an ROM or RAM of the cartridge is at $6000-$7FFF, and what the CPU reads.
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.cool_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.rom_byte(prg, self.asks_prg(((addr as usize) >> 13) & 3), addr)
+        } else if addr >= 0x6000 && self.on(LOW_ROM) {
+            self.rom_byte(prg, self.prg_reg(PRG_LOW), addr)
+        } else if addr >= 0x6000 {
+            self.ram_byte(prg_ram, addr)
+        } else {
+            self.answers(addr)
+        }
+    }
+
+    fn rom_byte(&self, prg: &[u8], asked: usize, addr: u16) -> Option<u8>
+        requires small { asked < 256 }
+        ensures sem { result ≡ specs.cool_rom_byte self.now prg.now asked addr }
+    {
+        if prg.is_empty() {
+            return None;
+        }
+        Some(vram_byte(prg, bank_offset(prg.len(), PRG_8K, self.prg_page(asked), addr)))
+    }
+
+    fn ram_at(&self, len: usize, addr: u16) -> usize
+        requires some { 0 < len }
+        ensures inside { result < len }
+        ensures sem { result ≡ specs.cool_ram_at self.now len addr }
+    {
+        bank_offset(len, PRG_8K, self.prg_reg(RAM_PAGE) & 3, addr)
+    }
+
+    fn ram_byte(&self, prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.cool_ram_byte self.now prg_ram.now addr }
+    {
+        if !self.on(RAM_ON) || prg_ram.is_empty() {
+            return None;
+        }
+        Some(vram_byte(prg_ram, self.ram_at(prg_ram.len(), addr)))
+    }
+
+    pub fn cpu_write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.cool_cpu_write_ram self.now prg_ram.old addr «data» }
+    {
+        let ours = (addr & 0xE000) == 0x6000 && self.on(RAM_ON) && !self.on(LOW_ROM);
+        if ours && !prg_ram.is_empty() {
+            let at = self.ram_at(prg_ram.len(), addr);
+            set_vram_flag(prg_ram, at, data);
+        }
+    }
+
+    /// The chip takes a write over when M2 falls, at the end of the cycle: `cpu_clock`.
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.cool_cpu_write_reg self.old addr «data» }
+    {
+        self.set(WRITTEN, 1);
+        self.set(AT_LOW, (addr & 0x00FF) as u8);
+        self.set(AT_HIGH, (addr >> 8) as u8);
+        self.set(DATA, data);
+    }
+
+    pub fn cpu_read_ack(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.cool_cpu_read_ack self.old addr }
+    {
+        if addr == 0x5204 {
+            self.set(SEEN, 1);
+        }
+    }
+}

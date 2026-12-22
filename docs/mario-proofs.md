@@ -291,7 +291,7 @@ flowchart BT
     subgraph Silicon["Layer 1 · Chip Totality & Specs (crates/)"]
         T1["All 9 crates total (3,697 fns, 0 partial) ✓"]
         T2["APU 69/69 sem + 26 codec + 55/101 ObsEq ✓"]
-        T3["Cart 49 board modules (606 mappers) + NROM Immut ✓"]
+        T3["Cart 49 board modules (607 mappers) + NROM Immut ✓"]
         T4["Movie .rnm/FM2 + Search SeenTable ✓"]
         T5["CPU 256/256 Ops, Pins, CPU7/8 & Lean 4 (51.2k/51.2k) ✓"]
         T6["PPU 93 Spec+Codec Fns + 20+ Thms ✓"]

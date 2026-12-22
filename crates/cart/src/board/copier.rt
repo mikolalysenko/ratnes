@@ -1,0 +1,533 @@
+//! RAM cartridges: the copiers of the late 1980s, whose memory a disk drive filled with a game.
+//! An image for one of these numbers has what was on the disk and starts as the copier's BIOS
+//! started it.
+//!
+//! - 6 and 8 (Front Fareast's Magic Card 1M and 2M), 12 submapper 1 (Magic Card 4M) and 17 (Super
+//!   Magic Card), all by the registers of the last: https://www.nesdev.org/wiki/Super_Magic_Card,
+//!   https://www.nesdev.org/wiki/INES_Mapper_006, https://www.nesdev.org/wiki/INES_Mapper_012,
+//!   https://www.nesdev.org/wiki/INES_Mapper_017
+//! - 561 (Bung's Super Game Doctor): https://www.nesdev.org/wiki/NES_2.0_Mapper_561
+//! - 562 (Venus's Turbo Game Doctor): https://www.nesdev.org/wiki/NES_2.0_Mapper_562
+//!
+//! PRG, CHR and what the disk put elsewhere are all RAM here. Each byte of it is kept
+//! exclusive-ored with what the image has for its place: PRG's 512 KiB in `Cart::vram` from 1 on,
+//! as for a flash chip; CHR's 256 KiB in `chr_ram`; and in `prg_ram` the 32 KiB for $6000 and
+//! then the 4 KiB for $5000. Register writes and interrupts are in `copier_write.rt`.
+//!
+//! Not here: the BIOS, and so its menu, the pass-through mode, the disk drive, and what some disks
+//! put into the console's own RAM; the copies of the console's registers that a Magic Card keeps at
+//! $5000 and $5800, for a cartridge isn't told of writes below $4020 here; and the pages of the BIOS
+//! that a Turbo Game Doctor shows at $4800.
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+use super::{Arrangement, last_bank};
+use crate::{Mirroring, Rom};
+
+/// Offsets in `prg_ram` of the RAM at $6000 and at $5000, and the size of both.
+const SCRATCH: usize = 0x8000;
+pub const RAM_BYTES: usize = 0x9000;
+pub const CHR_BYTES: usize = 0x40000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CopierKind {
+    /// Mappers 6 and 8.
+    Magic,
+    /// Mapper 12 submapper 1: its CHR data is in the upper half of PRG memory.
+    Magic4m,
+    /// Mapper 17.
+    Super,
+    /// Mapper 561.
+    Bung,
+    /// Mapper 562.
+    Venus,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Copier {
+    pub kind: CopierKind,
+    /// $42FC-$42FF: the data's upper half and the address's lower two bits.
+    pub mode: u8,
+    /// $43FC-$43FF: the address's lower two bits, and Venus's PRG A17 in bit 2.
+    pub wide: u8,
+    /// The latch at $8000-$FFFF.
+    pub latch: u8,
+    /// The 8 KiB CHR bank.
+    pub chr8: u8,
+    /// $4500, or Venus's $4411.
+    pub setup: u8,
+    /// 8 KiB PRG banks.
+    pub prg: [u8; 4],
+    /// 1 KiB CHR banks, the last four for the nametables.
+    pub chr: [u8; 12],
+    pub count: u16,
+    pub target: u16,
+    pub irq_on: bool,
+    pub irq_pending: bool,
+    /// PPU A12, and the 1 KiB page of the last address in the pattern tables.
+    pub line: bool,
+    pub page: u8,
+    /// Which tile the PPU last read in either pattern table: $FE, or else $FD.
+    pub low_fe: bool,
+    pub high_fe: bool,
+    /// The disk system's own interrupt, in master clocks.
+    pub fds_on: bool,
+    pub fds_pending: bool,
+    pub fds_count: u16,
+    /// Where the image's own start-up code begins, and how far the start is: see `boot_byte`.
+    pub start: u16,
+    pub boot: u8,
+}
+
+pub fn copier_kind(mapper: u16, submapper: u8) -> Option<CopierKind>
+    ensures sem { result ≡ specs.copier_kind mapper submapper }
+{
+    match mapper {
+        6 | 8 => Some(CopierKind::Magic),
+        12 => if submapper == 1 { Some(CopierKind::Magic4m) } else { None },
+        17 => Some(CopierKind::Super),
+        561 => Some(CopierKind::Bung),
+        562 => Some(CopierKind::Venus),
+        _ => None,
+    }
+}
+
+pub fn is_copier(mapper: u16, submapper: u8) -> bool
+    ensures sem { result ≡ specs.is_copier mapper submapper }
+{
+    match copier_kind(mapper, submapper) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The mode that the BIOS chose, which a NES 2.0 submapper gives for four of the numbers. An older
+/// header means UN1ROM with CHR banks, and 8 GNROM.
+fn first_mode(kind: CopierKind, rom: &Rom) -> u8
+    ensures sem { result ≡ specs.copier_first_mode kind rom.now }
+{
+    let latch = match kind {
+        CopierKind::Magic4m | CopierKind::Super => 1,
+        _ => {
+            if rom.header.mapper == 8 {
+                4
+            } else if rom.header.nes2 || rom.header.mapper != 6 {
+                rom.header.submapper & 0x07
+            } else {
+                1
+            }
+        }
+    };
+    let sideways = match rom.header.mirroring {
+        Mirroring::Vertical => 0,
+        _ => 0x10,
+    };
+    latch * 32 + sideways + 3
+}
+
+/// Two bytes of a trainer's description, which is in front of it.
+fn word(misc: &[u8], at: usize) -> u16
+    requires small { at < 4 }
+    ensures sem { result ≡ specs.copier_word misc.now at }
+{
+    vram_byte(misc, at) as u16 + vram_byte(misc, at + 1) as u16 * 256
+}
+
+/// Where the image's start-up code begins, 0 if it has none. A Super Magic Card's trainer can
+/// load at four addresses, and is all of the start; the others are called and return.
+fn first_start(kind: CopierKind, rom: &Rom) -> u16
+    ensures sem { result ≡ specs.copier_first_start kind rom.now }
+{
+    match kind {
+        CopierKind::Magic | CopierKind::Magic4m => if rom.trainer.is_empty() { 0 } else { 0x7003 },
+        CopierKind::Super => {
+            if rom.trainer.is_empty() {
+                0
+            } else {
+                match rom.header.submapper {
+                    1 => 0x5D00,
+                    2 => 0x5E00,
+                    3 => 0x5F00,
+                    _ => 0x7000,
+                }
+            }
+        }
+        CopierKind::Bung | CopierKind::Venus => word(&rom.misc, 2),
+    }
+}
+
+impl Copier {
+    pub fn new(kind: CopierKind, rom: &Rom) -> Copier
+        ensures sem { result ≡ specs.copier_new kind rom.now }
+    {
+        let last = last_bank(rom.prg.len(), 8192) as u8 & 0x3F;
+        let mode = first_mode(kind, rom);
+        let start = first_start(kind, rom);
+        let (setup, wide, called) = match kind {
+            CopierKind::Magic => (0x42, 3, 1),
+            CopierKind::Magic4m => (0x42, 0, 1),
+            CopierKind::Super => (0x47, 0, 3),
+            CopierKind::Bung | CopierKind::Venus => (0, 1, 1),
+        };
+        Copier {
+            kind,
+            mode,
+            wide,
+            latch: 0,
+            chr8: 0,
+            setup,
+            prg: [last.wrapping_sub(3) & 0x3F, last.wrapping_sub(2) & 0x3F, last.wrapping_sub(1) & 0x3F, last],
+            // UNPINNED: no page has these. A Super Magic Card starts with small banks on, so only
+            // these show the first 8 KiB to a game that never chooses any.
+            chr: [0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0],
+            count: 0,
+            target: 0,
+            irq_on: false,
+            irq_pending: false,
+            line: false,
+            page: 0,
+            low_fe: false,
+            high_fe: false,
+            fds_on: false,
+            fds_pending: false,
+            fds_count: 0,
+            start,
+            boot: if start == 0 { 0 } else { called },
+        }
+    }
+
+    /// Front Fareast's three, which have the registers at $4500 and the RAM at $5000.
+    pub fn is_ffe(&self) -> bool
+        ensures sem { result ≡ specs.copier_is_ffe self.now }
+    {
+        match self.kind {
+            CopierKind::Bung | CopierKind::Venus => false,
+            _ => true,
+        }
+    }
+
+    pub fn is_venus(&self) -> bool
+        ensures sem { result ≡ specs.copier_is_venus self.now }
+    {
+        match self.kind {
+            CopierKind::Venus => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the image's CHR data went to the upper half of PRG memory.
+    fn is_4m(&self) -> bool
+        ensures sem { result ≡ specs.copier_is_4m self.now }
+    {
+        match self.kind {
+            CopierKind::Magic4m => true,
+            _ => false,
+        }
+    }
+
+    // ---- PRG ----
+
+    pub fn latch_mode(&self) -> u8
+        ensures small { result < 8 }
+        ensures sem { result ≡ specs.copier_latch_mode self.now }
+    {
+        self.mode / 32
+    }
+
+    /// The latch and the banks are only written while PRG memory isn't.
+    pub fn protected(&self) -> bool
+        ensures sem { result ≡ specs.copier_protected self.now }
+    {
+        (self.mode & 0x02) != 0
+    }
+
+    /// The mode whose banks have all six bits of their own: Front Fareast's by $4504, Bung's its
+    /// only one, Venus's by $4411.
+    pub fn full_banks(&self) -> bool
+        ensures sem { result ≡ specs.copier_full_banks self.now }
+    {
+        match self.kind {
+            CopierKind::Venus => (self.setup & 0x80) != 0,
+            CopierKind::Bung => (self.wide & 0x01) == 0,
+            _ => (self.wide & 0x03) == 0,
+        }
+    }
+
+    /// Whether four registers choose the PRG banks and not the latch.
+    pub fn banked(&self) -> bool
+        ensures sem { result ≡ specs.copier_banked self.now }
+    {
+        (self.wide & 0x01) == 0 || (self.is_venus() && (self.setup & 0x80) != 0)
+    }
+
+    fn prg_reg(&self, slot: usize) -> u8
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.copier_prg_reg self.now slot }
+    {
+        self.prg[slot]
+    }
+
+    /// The bank that a register gives for the window `slot`.
+    fn banked_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 64 }
+        ensures sem { result ≡ specs.copier_banked_page self.now slot }
+    {
+        let page = self.prg_reg(slot) as usize & 0x3F;
+        if self.is_venus() && !self.full_banks() {
+            (page & 0x0F) + (self.wide as usize & 0x04) * 4
+        } else {
+            page
+        }
+    }
+
+    /// The two modes that Bung and Venus have in place of CNROM-128 and NROM-256.
+    fn custom_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 64 }
+        ensures sem { result ≡ specs.copier_custom_page self.now slot }
+    {
+        let odd = self.latch_mode() == 7;
+        let latch = self.latch as usize;
+        match slot {
+            0 => if odd { latch & 0x0E } else { latch & 0x0F },
+            1 => if odd { latch / 32 * 2 + 1 } else { latch / 16 },
+            _ => 12 + slot,
+        }
+    }
+
+    /// What the latch gives. The modes: UNROM, UN1ROM, UOROM, UOROM the other way round, GNROM,
+    /// and three with the fourth 32 KiB.
+    fn latched_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 64 }
+        ensures sem { result ≡ specs.copier_latched_page self.now slot }
+    {
+        let half = slot & 0x01;
+        let high = slot >= 2;
+        let latch = self.latch as usize;
+        match self.latch_mode() {
+            0 => if high { 14 + half } else { (latch & 0x07) * 2 + half },
+            1 => if high { 14 + half } else { (latch / 4 & 0x0F) * 2 + half },
+            2 => if high { 30 + half } else { (latch & 0x0F) * 2 + half },
+            3 => if high { (latch & 0x0F) * 2 + half } else { 30 + half },
+            4 => (latch / 16 & 0x03) * 4 + slot,
+            5 => 12 + slot,
+            _ => if self.is_ffe() { 12 + slot } else { self.custom_page(slot) },
+        }
+    }
+
+    /// Where a CPU address from $8000 on is in PRG memory.
+    pub fn prg_at(&self, addr: u16) -> usize
+        ensures inside { result < 524288 }
+        ensures sem { result ≡ specs.copier_prg_at self.now addr }
+    {
+        let slot = addr as usize / 0x2000 & 0x03;
+        let page = if self.banked() { self.banked_page(slot) } else { self.latched_page(slot) };
+        page * 0x2000 + (addr as usize & 0x1FFF)
+    }
+
+    /// What the image has for a place in PRG memory. A shorter one repeats, which is the BIOS's
+    /// doing for the modes with fixed banks.
+    pub fn prg_image(&self, rom: &Rom, at: usize) -> u8
+        ensures sem { result ≡ specs.copier_prg_image self.now rom.now at }
+    {
+        if self.is_4m() && at >= 0x40000 {
+            vram_byte(&rom.chr, at - 0x40000)
+        } else if rom.prg.is_empty() {
+            0
+        } else {
+            vram_byte(&rom.prg, at % rom.prg.len())
+        }
+    }
+
+    // ---- The RAM below $8000 ----
+
+    /// Where an address from $5000 to $7FFF is in `prg_ram`.
+    pub fn ram_at(&self, addr: u16) -> Option<usize>
+        ensures sem { result ≡ specs.copier_ram_at self.now addr }
+    {
+        if addr >= 0x6000 && addr < 0x8000 {
+            let bank = if self.is_ffe() { self.setup / 16 & 0x03 } else { 0 };
+            Some(bank as usize * 0x2000 + (addr as usize - 0x6000))
+        } else if addr >= 0x5000 && addr < 0x6000 && self.is_ffe() {
+            Some(SCRATCH + (addr as usize - 0x5000))
+        } else {
+            None
+        }
+    }
+
+    /// What the image has for a place there, unless `Cart::new` put it there, which it does with
+    /// a trainer for $7000.
+    pub fn ram_image(&self, rom: &Rom, at: usize) -> u8
+        ensures sem { result ≡ specs.copier_ram_image self.now rom.now at }
+    {
+        let address = if at >= SCRATCH { at - SCRATCH + 0x5000 } else { at + 0x6000 };
+        match self.kind {
+            CopierKind::Magic | CopierKind::Magic4m => 0,
+            CopierKind::Super => {
+                let base = self.start as usize;
+                if base < 0x6000 && address >= base { vram_byte(&rom.trainer, address - base) } else { 0 }
+            }
+            CopierKind::Bung | CopierKind::Venus => {
+                let base = word(&rom.misc, 0) as usize;
+                if address >= base { vram_byte(&rom.misc, address - base + 4) } else { 0 }
+            }
+        }
+    }
+
+    // ---- CHR ----
+
+    pub fn chr_reg(&self, at: usize) -> u8
+        requires inside { at < 12 }
+        ensures sem { result ≡ specs.copier_chr_reg self.now at }
+    {
+        self.chr[at]
+    }
+
+    pub fn small_pages(&self) -> bool
+        ensures sem { result ≡ specs.copier_small_pages self.now }
+    {
+        match self.kind {
+            CopierKind::Bung => false,
+            CopierKind::Venus => (self.setup & 0x40) != 0,
+            _ => (self.setup & 0x01) != 0,
+        }
+    }
+
+    /// The MMC4's way: 4 KiB pages by the last tile $FD or $FE that the PPU read.
+    fn by_tile(&self) -> bool
+        ensures sem { result ≡ specs.copier_by_tile self.now }
+    {
+        self.is_ffe() && (self.setup & 0x04) == 0
+    }
+
+    /// The register for an address in the pattern tables. PPU A10 still picks one of a pair in
+    /// the MMC4's way.
+    fn chr_register(&self, addr: u16) -> usize
+        ensures inside { result < 8 }
+        ensures sem { result ≡ specs.copier_chr_register self.now addr }
+    {
+        if self.by_tile() {
+            let high = (addr & 0x1000) != 0;
+            let fe = if high { self.high_fe } else { self.low_fe };
+            (if high { 4 } else { 0 }) + (if fe { 2 } else { 0 }) + (addr as usize / 0x0400 & 0x01)
+        } else {
+            addr as usize / 0x0400 & 0x07
+        }
+    }
+
+    /// Where an address in the pattern tables is in CHR memory.
+    fn pattern_at(&self, addr: u16) -> usize
+        ensures inside { result < 262144 }
+        ensures sem { result ≡ specs.copier_pattern_at self.now addr }
+    {
+        if !self.small_pages() {
+            (self.chr8 as usize & 0x1F) * 0x2000 + (addr as usize & 0x1FFF)
+        } else {
+            let page = self.chr_reg(self.chr_register(addr)) as usize;
+            if self.by_tile() {
+                page / 4 * 0x1000 + (addr as usize & 0x0FFF)
+            } else {
+                page * 0x0400 + (addr as usize & 0x03FF)
+            }
+        }
+    }
+
+    /// Whether the nametables are in CHR memory.
+    pub fn own_tables(&self) -> bool
+        ensures sem { result ≡ specs.copier_own_tables self.now }
+    {
+        self.is_ffe() && (self.setup & 0x02) == 0
+    }
+
+    fn table_at(&self, addr: u16) -> usize
+        ensures inside { result < 262144 }
+        ensures sem { result ≡ specs.copier_table_at self.now addr }
+    {
+        self.chr_reg(8 + (addr as usize / 0x0400 & 0x03)) as usize * 0x0400 + (addr as usize & 0x03FF)
+    }
+
+    fn chr_at(&self, addr: u16) -> usize
+        ensures inside { result < 262144 }
+        ensures sem { result ≡ specs.copier_chr_at self.now addr }
+    {
+        if addr < 0x2000 { self.pattern_at(addr) } else { self.table_at(addr) }
+    }
+
+    /// A shorter image repeats here too. A Magic Card 4M's CHR memory starts empty.
+    fn chr_image(&self, chr: &[u8], at: usize) -> u8
+        ensures sem { result ≡ specs.copier_chr_image self.now chr.now at }
+    {
+        if self.is_4m() || chr.is_empty() { 0 } else { vram_byte(chr, at % chr.len()) }
+    }
+
+    /// Whether an address of the PPU is one in the console's own RAM.
+    fn in_ciram(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.copier_in_ciram self.now addr }
+    {
+        addr >= 0x2000 && !self.own_tables()
+    }
+
+    fn ciram_byte(&self, ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.copier_ciram_byte self.now ciram.now addr }
+    {
+        ciram[super::ciram_index(self.arrangement(), addr)]
+    }
+
+    pub fn ppu_read(&self, chr: &[u8], chr_ram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.copier_ppu_read self.now chr.now chr_ram.now ciram.now addr }
+    {
+        if self.in_ciram(addr) {
+            self.ciram_byte(ciram, addr)
+        } else {
+            let at = self.chr_at(addr);
+            self.chr_image(chr, at) ^ vram_byte(chr_ram, at)
+        }
+    }
+
+    /// The four modes after UOROM's protect CHR memory. UNPINNED: that Bung's and Venus's own two
+    /// do, for which the pages don't say it.
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.copier_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if !self.in_ciram(addr) && self.latch_mode() < 4 {
+            let at = self.chr_at(addr);
+            set_vram_flag(chr_ram, at, self.chr_image(chr, at) ^ data);
+        }
+    }
+
+    pub fn ppu_write_ciram(&self, ciram: &mut [u8; 2048], addr: u16, data: u8)
+        ensures sem { ciram.new ≡ specs.copier_ppu_write_ciram self.now addr «data» ciram.old }
+    {
+        if self.in_ciram(addr) {
+            ciram[super::ciram_index(self.arrangement(), addr)] = data;
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.copier_arrangement self.now }
+    {
+        let sideways = (self.mode & 0x10) != 0;
+        if (self.mode & 0x01) != 0 {
+            if sideways { Arrangement::Horizontal } else { Arrangement::Vertical }
+        } else if sideways {
+            Arrangement::SingleUpper
+        } else {
+            Arrangement::SingleLower
+        }
+    }
+
+    /// The MMC4's latches: https://www.nesdev.org/wiki/MMC4#Banks
+    pub fn ppu_read_step(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.copier_ppu_read_step self.old addr }
+    {
+        match addr & 0x3FF8 {
+            0x0FD8 => self.low_fe = false,
+            0x0FE8 => self.low_fe = true,
+            0x1FD8 => self.high_fe = false,
+            0x1FE8 => self.high_fe = true,
+            _ => {}
+        }
+    }
+}
