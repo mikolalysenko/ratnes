@@ -31,9 +31,9 @@ SUPPORTED_MAPPERS = frozenset({
     152, 184, 185, 232, 240, 241, 77, 96,
     # A register file (crates/cart/src/board/paged.rt).
     18, 32, 33, 36, 48, 65, 67, 73, 75, 76, 88, 95, 132, 136, 137, 138, 139, 141, 147, 150, 154,
-    172, 173, 206, 210, 243, 80, 82, 112, 156, 190, 193, 207, 246, 552, 64, 158,
+    172, 173, 206, 210, 243, 80, 82, 112, 156, 190, 193, 207, 246, 552, 64, 158, 365,
     # Nametables mapped page by page (crates/cart/src/board/ntbank.rt).
-    19, 24, 26, 68, 85, 417,
+    19, 24, 26, 68, 85, 417, 595,
     # Bandai's boards (crates/cart/src/board/fcg.rt).
     16, 153, 157, 159,
     # Registers around an MMC3 (crates/cart/src/board/mmc3x.rt).
@@ -79,7 +79,7 @@ SUPPORTED_MAPPERS = frozenset({
     # An MMC3 with a flash chip or an ADPCM queue (crates/cart/src/board/mmc3chip.rt).
     406, 451, 594,
     # Second numbers of boards listed above.
-    39, 54, 110, 129, 301,
+    27, 39, 54, 110, 129, 151, 161, 179, 223, 301,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).
