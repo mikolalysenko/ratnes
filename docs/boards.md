@@ -549,6 +549,32 @@ with all their bits, and which 1 KiB of the pattern tables the PPU's address las
 - `tests/test_board_mmc3ext.py` checks the module against the wiki's tables and the data sheets; no test from hardware
   covers these boards.
 
+## Boards with a counter of their own (`crates/cart/src/board/counted.rt`, `counted_write.rt`)
+
+Unlicensed chips and discrete logic with an interrupt counter that is no copy of a known one. One state (`Counted`: 16
+bytes of registers, the CHR banks, a 16-bit counter, a prescaler, and an `Mmc3` for how long the PPU's A12 was low), one
+specification (`specs/Counted.antt`) and one codec.
+
+| Mapper | Board | Counter |
+|---|---|---|
+| [83](https://www.nesdev.org/wiki/INES_Mapper_083), [264](https://www.nesdev.org/wiki/NES_2.0_Mapper_264) | Cony's chip, on five boards that the submappers of 83 tell apart | 16 bits, up or down to 0, of CPU cycles or rises of the PPU's A12 |
+| [91](https://www.nesdev.org/wiki/INES_Mapper_091) | JY830623C; submapper 1 is EJ-006-1 | 64 rises of A12; submapper 1: 16 bits, five down for every four CPU cycles |
+| [117](https://www.nesdev.org/wiki/INES_Mapper_117) | Future Media | 8 bits of scanlines, down to 0 |
+| [168](https://www.nesdev.org/wiki/INES_Mapper_168) | RacerMate Challenge 2, with 64 KiB of CHR RAM of which half has a battery and starts protected | 12 bits of CPU cycles; bit 10 is the line |
+| [359](https://www.nesdev.org/wiki/NES_2.0_Mapper_359), [540](https://www.nesdev.org/wiki/NES_2.0_Mapper_540) | SB-5013, and one with 2 KiB CHR banks | 16 bits of CPU cycles down to 0, or an MMC3's |
+| [471](https://www.nesdev.org/wiki/NES_2.0_Mapper_471) | Impact Soft IM1 | None: each fall of A12 is an interrupt |
+| [526](https://www.nesdev.org/wiki/NES_2.0_Mapper_526) | BJ-56 | 13 bits of CPU cycles; bit 12 is the line |
+
+- The bicycle that 168's program is for is not modelled.
+- `UNPINNED`: 0 in the registers whose pages don't say what they start with, and that a reset changes none; that Cony's
+  solder pads read 0; that any bit of `$8318` has its chip count A12, and that a write to `$8201` with the mode's bit
+  clear stops the counter; which address lines its four bytes of RAM see; where 91's counters go once they have fired,
+  and that all of `$8000-$9FFF` is its outer register; that 117 filters A12 as an MMC3 does, and which address lines it
+  decodes; that 359's inner and outer banks are ORed, and that turning its interrupt off also acknowledges it; which of
+  526's two registers does what (both do both), and that its last bank starts at `$E000`; RAM at `$6000` on 117, 471 and
+  526, if the header has it.
+- `tests/test_board_counted.py` checks the module against the wiki's tables; no test from hardware covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
