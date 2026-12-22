@@ -1,8 +1,9 @@
 """Tests for the boards of one game or one multicart (`crates/cart/src/board/lone.rt`).
 
 Each row gives register writes and what they must select, worked out from the pages of mappers 55,
-233, 283, 331, 352, 354, 360, 400, 433, 452, 551 and 553 on the wiki, and for 51 and 418 from the
-boards traced on the forum. They pin those texts, not a console.
+233, 283, 331, 352, 354, 360, 400, 433, 452, 515, 517, 551 and 553 on the wiki, for 51, 216, 329 and
+418 from the boards that people traced, and for 244 from the tables in the game's ROM. They pin those
+texts, not a console.
 """
 import subprocess
 import unittest
@@ -14,9 +15,10 @@ from test_board_mmc3ext import HORIZONTAL, READ_PRG, TABLES, UPPER, VERTICAL, pr
 
 FILL = ["pw 2000 11", "pw 2C00 22"]
 # 8 KiB pages of PRG ROM in an image, and the size of CHR RAM as the header gives it.
-PRG = {51: 64, 55: 6, 283: 64, 331: 64, 354: 512, 400: 512, 418: 16, 474: 6, 551: 512, 553: 2}
-CHR_RAM = {51: 7, 233: 7, 283: 7, 354: 7, 400: 9, 418: 7, 433: 7, 452: 7}
-ALL = ((51, 0), (51, 1), (55, 0), (233, 0), (283, 0), (331, 0), (354, 0), (354, 1), (360, 0), (400, 0), (418, 0), (433, 0), (452, 0), (474, 0), (474, 1), (551, 0), (553, 0))
+PRG = {51: 64, 55: 6, 216: 8, 244: 16, 283: 64, 329: 4, 515: 128, 517: 64, 331: 64, 354: 512, 400: 512, 418: 16, 474: 6, 551: 512, 553: 2}
+CHR_RAM = {51: 7, 233: 7, 283: 7, 354: 7, 400: 9, 418: 7, 433: 7, 452: 7, 515: 7, 517: 7}
+ALL = ((51, 0), (51, 1), (55, 0), (216, 0), (233, 0), (244, 0), (283, 0), (329, 0), (331, 0), (354, 0), (354, 1), (360, 0), (400, 0), (418, 0), (433, 0), (452, 0), (474, 0), (474, 1), (515, 0), (517, 0),
+       (551, 0), (553, 0))
 
 
 def image(mapper, submapper=0, prg=None, **more):
@@ -36,9 +38,24 @@ def latch(page, data):
     return "w %04X %02X" % (0x8000 | page << 1, data)
 
 
+# What the game of 244 writes for each bank of PRG (rows of four) and of CHR (rows of eight), one row for
+# each of the keys it may use.
+DECATHLON_PRG = "00010203 13121110 20222123 33313230"
+DECATHLON_CHR = """08090A0B0C0D0E0F 181A191B1C1E1D1F 28292C2D2A2B2E2F 383A3C3E393B3D3F
+                   484C4A4E494D4B4F 585C595D5A5E5B5F 6F6E6D6C6B6A6968"""
+
 # (mapper, submapper, writes, 8 KiB pages of PRG seen)
 ROWS = [
     (55, 0, "w 8000 01", two(0, 1)), (553, 0, "", [0x3A, 0x3A, 0, 1]),
+    # A0 has the PRG bank, whatever byte is written.
+    (216, 0, "", two(0, 1)), (216, 0, "w 8001 00", two(2, 3)), (216, 0, "w FFFF 00", two(2, 3)), (216, 0, "w 8001 00;w 800E 01", two(0, 1)),
+    (216, 0, "w 5001 01;w 7FFF 01", two(0, 1)),
+    (244, 0, "", two(0, 1)), (244, 0, "w 8000 02;w 7FFF 03;w 8000 0B", two(4, 5)),
+    (329, 0, "w 8000 05;w 5000 05", two(0, 1)),
+    # 1 MiB is the cartridge's own ROM, with nothing plugged into it.
+    (515, 0, "w 8000 80", two(0, 63)), (515, 0, "w 8000 C5", two(5, 63)), (515, 0, "w 9FF0 BF", two(63, 63)),
+    (515, 0, "w 8000 85;w 8001 86;w 8002 86;w 8008 86;w A000 86;w C000 86;w E000 86;w 6000 86", two(5, 63)),
+    (517, 0, "", two(0, 31)), (517, 0, "w 8000 05", two(5, 31)), (517, 0, "w FFFF 9E", two(30, 31)), (517, 0, "w 7FFF 05", two(0, 31)),
     (233, 0, "", two(0, 1)), (233, 0, "w 8000 05", two(4, 5)), (233, 0, "w 8000 25", two(5, 5)),
     (233, 0, "w FFFF FF", two(31, 31)), (233, 0, "w 7FFF 05", two(0, 1)),
     (283, 0, "", two(0, 1)), (283, 0, "w 8000 05", two(10, 11)), (283, 0, "w FFFF 0F", two(30, 31)),
@@ -109,8 +126,54 @@ class LoneBoard(BoardCase):
             got = self.run_cmds(rom_image, ["w 6000 FF;w 5000 FF"] + ["r %04X" % at for at in [first - 1] + seen])
             self.assertEqual(got, ["--"] + ["%02X" % prg[at - 0x4000] for at in seen])
 
+    def test_244_keys(self):
+        for key, row in enumerate(DECATHLON_PRG.split()):
+            for bank, value in enumerate(bytes.fromhex(row)):
+                with self.subTest(key=key, bank=bank):
+                    got = self.prg(image(244), ["w %04X %02X" % (0x8065 + 8 * key + bank, value)])
+                    self.assertEqual(got, two(2 * bank, 2 * bank + 1))
+        for key, row in enumerate(DECATHLON_CHR.split()):
+            for bank, value in enumerate(bytes.fromhex(row)):
+                with self.subTest(key=key, chr_bank=bank):
+                    got = self.run_cmds(image(244), ["w 8000 01;w %04X %02X" % (0x80A5 + 8 * key + bank, value)] + READ_CHR)
+                    self.assertEqual([int(v, 16) for v in got], [2 * bank, 0, 2 * bank + 1, 0])
+
+    def test_216_card_readers(self):
+        """Both empty: they answer when the register's bit 3 lets the cards drive their lines."""
+        got = self.run_cmds(image(216, prg_ram_shift=7), ["r 5000;r 57FF;r 5800;r 4FFF;r 6000;r 7000", "w 5000 08;r 5000;w 57FF F7;r 5000"])
+        self.assertEqual(got, "D1 D7 -- -- -- -- -- D1".split())
+
+    def test_329_keyboard(self):
+        """No key: the two halves of its shift register are clear. RAM is above it."""
+        got = self.run_cmds(image(329, prg_ram_shift=7), ["r 5000;r 5001;r 5002;r 5FFF;r 4FFF", "w 6001 5A;r 6001;irq"])
+        self.assertEqual(got, "50 50 50 50 -- 5A 0".split())
+
+    def test_515_two_cartridges(self):
+        """The one plugged into it comes first in the image, and bit 7 picks it when clear."""
+        for shift, own in ((256, 64), (384, 128)):
+            rom_image = image(515, prg=128 + 2 * own)
+            self.assertEqual(self.prg(rom_image, []), two(0, own + 63), shift)
+            self.assertEqual(self.prg(rom_image, ["w 8000 25"]), two(0x25, own + 63))
+            self.assertEqual(self.prg(rom_image, ["w 8000 A5"]), two(own + 0x25, own + 63))
+            self.assertEqual(self.prg(rom_image, ["w 8000 7F"]), two(0x7F % own, own + 63))
+        self.assertEqual(self.run_cmds(image(515), ["w 8000 05;r 8100;r BFFF;r C100"]), ["--", "--", "7E"])
+
+    def test_515_converter(self):
+        """The game's own sequence: three clocks with the line high, then eight bits, all low in silence."""
+        begin = "w C002 00;w C003 00" + ";w C003 FF;w C003 00" * 3
+        rom_image = image(515, prg_ram_shift=7)
+        self.assertEqual(self.run_cmds(rom_image, ["r 6003", begin + ";r 6003", "w C003 FF;w C003 00;r 7FFF;w C002 80;r 6003"]),
+                         ["E0", "60", "7F", "E0"])
+        # Not before the third clock, nor without the select line; and only at that address.
+        self.assertEqual(self.run_cmds(rom_image, ["w C002 00;w C003 00" + ";w C003 FF;w C003 00" * 2 + ";r 6003;w C003 80;r 6003;r 6000;r 6002"]),
+                         ["E0", "60", "--", "--"])
+        self.assertEqual(self.run_cmds(rom_image, ["w C003 00" + ";w C003 FF;w C003 00" * 9 + ";r 6003;w C002 00;r 6003"]), ["E0", "E0"])
+
+    def test_517_microphone(self):
+        self.assertEqual(self.run_cmds(image(517, prg_ram_shift=7), ["w 6000 5A;r 6000;r 6001"]), ["--", "--"])
+
     def test_ram(self):
-        for mapper in (233, 331, 360, 551, 553):
+        for mapper in (233, 244, 331, 360, 551, 553):
             got = self.run_cmds(image(mapper, prg_ram_shift=7), ["w 6001 5A;r 6001;w 7FFF A5;r 7FFF;r 7801"])
             self.assertEqual(got, ["5A", "A5", "00"], mapper)
 
@@ -168,6 +231,7 @@ class LoneBoard(BoardCase):
 
     def test_chr_pages(self):
         for mapper, cmds, wanted in (
+            (216, "w 800F 00", (14, 15)), (216, "w 8004 0F", (4, 5)), (216, "w 8001 0F", (0, 1)), (329, "w 8000 05", (0, 1)),
             (55, "w 8000 05", (0, 1)), (553, "w 8000 05", (0, 1)), (360, "", (0, 1)),
             (331, "w A000 2F;w C000 F8", (5, 31)), (331, "w A000 2F;w C000 F8;w E000 03", (101, 127)),
             (352, "w 8000 05", (0, 1)), (352, "rst 0", (2, 3)), (352, "rst 0;rst 1", (4, 5)), (551, "w 4803 05", (10, 11)), (551, "w 4803 7F", (254, 255)),
@@ -199,7 +263,7 @@ class LoneBoard(BoardCase):
                     first = ["w 8000 40"] if mapper == 233 else []
                     got = self.run_cmds(image(mapper, submapper, mirroring=header), first + FILL + [cmds] + TABLES)
                     self.assertEqual(got, wanted.split())
-        for mapper in (55, 283, 352, 551, 553):
+        for mapper in (55, 216, 244, 283, 329, 352, 515, 517, 551, 553):
             for header, wanted in ((0, HORIZONTAL), (1, VERTICAL)):
                 got = self.run_cmds(image(mapper, mirroring=header), FILL + ["w 8000 FF"] + TABLES)
                 self.assertEqual(got, wanted.split(), mapper)
@@ -221,7 +285,7 @@ class LoneBoard(BoardCase):
 
     def test_state_round_trip(self):
         for mapper, submapper in ALL:
-            if mapper in (55, 360, 474, 553):
+            if mapper in (55, 329, 360, 474, 553):
                 continue  # They have no register, so `statecheck` cannot give them another state.
             with self.subTest(mapper=mapper):
                 path = self.rom(image(mapper, submapper, prg_ram_shift=7))
