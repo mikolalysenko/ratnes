@@ -1705,6 +1705,13 @@ the frames until then have paid. `together` in
 [TypedPass](../crates/lift/proofs/TypedPass.antt) makes this a passage of the v3
 certificate, as for a single book.
 
+`--joint` also works with `--via TESTS --segment TAIL --remaining R`, with a raw or a
+packed prefix and with `--then` links. The books then belong to the last table of the
+chain, and its members use them through the bonds. They are proved for that table's
+goals before any of its rows may use them, and the claim is the same as without them
+([Chain](../crates/lift/specs/Batch.antt)). `--gap-site` and `--via` without a segment
+refuse the option.
+
 The file is laid out like a book, with these differences:
 
 | Part | Content |

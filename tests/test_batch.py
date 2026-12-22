@@ -1533,6 +1533,90 @@ class SegmentTests(unittest.TestCase):
                 args.extend(("--then", str(count), str(residual), str(path)))
             return self.check(first, extra=tuple(args), **kw)
 
+    @staticmethod
+    def counting_book(end=5):
+        """From the interrupt with a count of 1 to the store that meets the goal, in one book.
+
+        A frame without the button leaves the count as it is. So a row's price goes by
+        its count only, and the frames until the store are at least end - 2."""
+        from tests.test_lift_book import CELL_X, NOT_ZERO, UNKNOWN, ZERO, IRQ_OFF, Row, exact
+        from tests.test_lift_joint import Contract, Joint, Side
+
+        COUNT, DONE, BITS, STACK = 0, 1, 2, [0x1FD, 0x1FE, 0x1FF]
+        on = {"enabled": lift.TB_TRUE}
+
+        def row(name, pc, count, g, **more):
+            return Row(name, pc, g, {COUNT: exact(count), DONE: exact(0), **more.pop("ram", {})}, **on, **more)
+
+        rows, exits = [], []
+        for k in range(1, end):
+            clock = iter(range(20000, 0, -100))
+
+            def inner(name, pc, count=k, **more):
+                pushed = {STACK[0]: IRQ_OFF, STACK[1]: exact(0x14), STACK[2]: exact(0x80)}
+                return row(f"{name} {k}", pc, count, 9 + k, ram=pushed, s=0xFC, wait=next(clock), **more)
+
+            rows += [inner("start", 0x8040), inner("high", 0x8042, a=exact(1)),
+                     inner("zero", 0x8045, strobe=lift.TB_TRUE),
+                     inner("low", 0x8047, a=exact(0), strobe=lift.TB_TRUE),
+                     inner("clear", 0x804A), inner("four", 0x804C)]
+            for x in range(4, 0, -1):
+                left, less = [(CELL_X, x)], [(CELL_X, x - 1)]
+                rows += [inner(f"read {x}", 0x804E, ones=left), inner(f"bit {x}", 0x8051, ones=left),
+                         inner(f"carry {x}", 0x8053, ones=left), inner(f"push {x}", 0x8054, ones=left),
+                         inner(f"next {x}", 0x8056, ones=left, cuts=[CELL_X]),
+                         inner(f"again {x}", 0x8057, ones=less, p=NOT_ZERO if x > 1 else ZERO)]
+            rows += [inner("bits", 0x8059), inner("last", 0x805B), inner("pressed", 0x805D),
+                     inner("count", 0x805F), inner("load", 0x8061, k + 1),
+                     inner("compare", 0x8063, k + 1, a=exact(k + 1)),
+                     inner("enough", 0x8065, k + 1, p=NOT_ZERO if k + 1 < end else ZERO)]
+            if k + 1 == end:
+                exits = [inner("goal", 0x8067, end)]
+            rows += [row(f"back {k}", 0x806B, k, 8 + k, s=0xFC, wait=16000,
+                         ram={STACK[0]: IRQ_OFF, STACK[1]: exact(0x14), STACK[2]: exact(0x80)}),
+                     row(f"wait {k}", 0x8014, k, 8 + k, s=0xFF, inhibit=lift.TB_ANY),
+                     row(f"due {k}", 0x8014, k, 9 + k, s=0xFF, inhibit=lift.TB_ANY, pending=lift.TB_TRUE)]
+        # Set x is {x}, and the last two are {0} for the goal byte and all bytes.
+        sets = [{x} for x in range(5)] + [{0}, set(range(256))]
+        book = Contract(rows[0], [COUNT, BITS, *STACK], exits, rows)
+        kinds = {c: 6 for c in range(2048)} | {DONE: 5}
+        return Joint([Side([book], {DONE})], sets, [], kinds, [], cell=DONE, bonds=[(1, [0], [2])])
+
+    def test_books_under_the_segment(self):
+        from pathlib import Path
+        import tempfile
+        from tests.test_lift_joint import pack_joint
+        from test_lift_v3 import pack_cert_v3, pot_v3
+
+        def tail(h):
+            # Member 1 has no rows of its own that would do: it goes on through the book.
+            rows = [lift.all_states_member(), lift.nmi_entry_member(h, 1, [0], idle_pc=0x8014),
+                    lift.member_rec(h=0, kind=lift.KIND_ZERO, started=lift.TB_TRUE, aux0=0, aux1=0)]
+            return pack_cert_v3(0, [(1, 1, 255)], rows, [pot_v3()] * 3, all_states_idx=0, wait_for_start=True,
+                                require_dmc_silent=True, max_nodes=16384)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "books.rltj"
+
+            def check(joint, h=3, **kw):
+                path.write_bytes(pack_joint(joint))
+                return self.check(tail(h), extra=("--joint", str(path)), **kw)
+
+            good = self.counting_book()
+            for packed in (False, True):
+                msg = check(good, ok=True, packed=packed)
+                self.assertTrue(msg.startswith("segment lower=5 before=5 "), msg)
+            self.check(tail(3))                 # the member alone does not hold
+            check(good, h=4, diagnostic="link to a book")
+            bad = self.counting_book()
+            k = bad.sides[0].contracts[0]
+            del k.rows[k.at("load 2")]
+            check(bad, diagnostic="successor without a row")
+            bad = self.counting_book()
+            bad.sides[0].cells.clear()
+            check(bad, diagnostic="fact without an owner")
+            check(good, opts=(*GapTests.args, "--segment", "suffix", "--remaining", "3"), status=1)
+
     def test_two_handoffs(self):
         first = self.piece(1, 3, exit_price=2)
         mid = self.piece(2, 2, exit_price=1)

@@ -112,6 +112,7 @@ class Row:
     twos: list = field(default_factory=list)
     call: int = 0           # 1 + the number of the contract that it goes on through
     cuts: list = field(default_factory=list)
+    strobe: int = TB_FALSE
 
 
 @dataclass
@@ -164,7 +165,7 @@ def pack_row(r, before):
     return b"".join([
         struct.pack("<10B", *r.a, *UNKNOWN, *r.y, *exact(r.s), *r.p),
         struct.pack("<HB", r.pc, 1),
-        struct.pack("<5B", r.enabled, r.vblank, r.pending, r.inhibit, TB_FALSE),
+        struct.pack("<5B", r.enabled, r.vblank, r.pending, r.inhibit, r.strobe),
         struct.pack("<4BBI", *UNKNOWN, *UNKNOWN, TB_FALSE, r.wait),
         struct.pack("<H", len(changes)), *(struct.pack("<HBB", *c) for c in changes),
         struct.pack("<I", r.g), pack_ones(r.ones), pack_twos(r.twos),
