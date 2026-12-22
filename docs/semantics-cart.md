@@ -44,14 +44,14 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `lone` with `lone_write`, `multichip` with `multichip_write`, `mmc3vram` with `mmc3vram_555`,
 `mmc3chip` with `mmc3chip_flash`, `vrc5`, `tilebank`, `pic`, `ramcart`,
   `fds` with `fds_drive` and `fds_sound`,
-  `exp` with `exp_latch`, `exp_latch_write`, `exp_mmc3` and `exp_mmc3_write`;
+  `exp` with `exp_latch`, `exp_latch_write`, `exp_mmc3`, `exp_mmc3_write` and `exp_regs`;
   see [docs/boards.md](boards.md)); the last twenty-six are specified in `specs/Ntbank.antt`, `specs/Fcg.antt`, `specs/Serial.antt`,
   `specs/Mmc3x.antt`, `specs/Multi.antt`, `specs/Disk.antt`, `specs/Menu.antt`, `specs/Outer.antt`, `specs/Mmc3multi.antt`,
   `specs/Mmc3port.antt`, `specs/Mmc3clone.antt`, `specs/Jy.antt`,
   `specs/Vrcclone.antt`, `specs/Mmc3ext.antt`,
   `specs/Counted.antt`, `specs/Autochr.antt` (with `specs/Microwire.antt`), `specs/Mmc1multi.antt`,
   `specs/Lone.antt`, `specs/Multichip.antt`, `specs/Mmc3vram.antt`, `specs/Mmc3chip.antt`, `specs/Vrc5.antt`, `specs/Tilebank.antt`, `specs/Pic.antt`, `specs/Ramcart.antt`, `specs/Fds.antt`
-  (with `specs/FdsSound.antt`) and `specs/Exp.antt` (with `specs/ExpLatch.antt` and `specs/ExpMmc3.antt`)
+  (with `specs/FdsSound.antt`) and `specs/Exp.antt` (with `specs/ExpLatch.antt`, `specs/ExpMmc3.antt` and `specs/ExpRegs.antt`)
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `build_paged`, `build_ntbank`, `build_fcg`, `build_mmc3x`, `build_multi`,
