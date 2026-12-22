@@ -2,8 +2,8 @@
 //! 32 KiB PRG bank, an 8 KiB CHR bank and the mirroring, often on the address lines.
 //!
 //! Each number's page is https://www.nesdev.org/wiki/INES_Mapper_NNN, for 015, 041, 046, 057,
-//! 058, 059, 061, 062, 143, 177, 178, 188, 200, 201, 202, 203, 212, 213, 221, 225, 226, 227,
-//! 228, 229, 231, 242 and 255; 290 is https://www.nesdev.org/wiki/NES_2.0_Mapper_290.
+//! 058, 059, 060, 061, 062, 143, 177, 178, 188, 200, 201, 202, 203, 212, 213, 221, 225, 226,
+//! 227, 228, 229, 230, 231, 234, 242 and 255; 290 is https://www.nesdev.org/wiki/NES_2.0_Mapper_290.
 //!
 //! Not modelled: the speech chips of 177 and 178, 178's infrared sensor and solder pads, the
 //! microphone of 188 (silent, its buttons up).
@@ -25,6 +25,8 @@ pub enum MultiKind {
     M57,
     M58,
     M59,
+    /// The reset button steps through its four games.
+    M60,
     M61,
     /// Submapper 1: 256 KiB of CHR ROM.
     M61Wide,
@@ -52,7 +54,11 @@ pub enum MultiKind {
     M227Low,
     M228,
     M229,
+    /// The reset button changes between its two chips.
+    M230,
     M231,
+    /// Its registers take what the bus carries, when the CPU reads as when it writes.
+    M234,
     M242,
     /// With a battery: CHR RAM is never protected.
     M242Open,
@@ -85,7 +91,8 @@ pub struct Multi {
     pub kind: MultiKind,
     /// 0 and 1: the address lines last latched, low byte first. 2: the byte last latched.
     /// 3: a second register. 4 to 7: mapper 225's RAM; on other boards 7 is what the solder
-    /// pads or switches say. 178 has its four registers in 0 to 3.
+    /// pads or switches say. 178 has its four registers in 0 to 3; 60 has the game's number in
+    /// 2; 230 has in 3 which chip is in place, 0 for the first.
     pub regs: [u8; 8],
 }
 
@@ -127,6 +134,7 @@ pub fn multi_kind(mapper: u16, nes2: bool, submapper: u8, battery: bool, prg_len
         57 => Some(MultiKind::M57),
         58 | 213 => Some(MultiKind::M58),
         59 => Some(MultiKind::M59),
+        60 => Some(MultiKind::M60),
         61 => if first { Some(MultiKind::M61Wide) } else { Some(MultiKind::M61) },
         62 => Some(MultiKind::M62),
         143 => Some(MultiKind::M143),
@@ -144,7 +152,9 @@ pub fn multi_kind(mapper: u16, nes2: bool, submapper: u8, battery: bool, prg_len
         227 => Some(kind_of_227(nes2, submapper, battery)),
         228 => Some(MultiKind::M228),
         229 => Some(MultiKind::M229),
+        230 => Some(MultiKind::M230),
         231 => Some(MultiKind::M231),
+        234 => Some(MultiKind::M234),
         242 => Some(kind_of_242(battery, prg_len)),
         290 => Some(MultiKind::M290),
         _ => None,
@@ -160,7 +170,7 @@ fn wide_or_twice(wide: bool) -> Layout
 
 impl Multi {
     /// UNPINNED: the pages say of most of these latches that a reset or power-on clears them;
-    /// the others are given the same.
+    /// the others are given the same. So is which chip of 230 comes first.
     pub fn new(kind: MultiKind) -> Multi
         ensures sem { result ≡ specs.multi_new kind }
     {
@@ -181,7 +191,8 @@ impl Multi {
         match self.kind {
             MultiKind::M15 | MultiKind::M15Open | MultiKind::M41 | MultiKind::M59 | MultiKind::M226 => true,
             MultiKind::M227 | MultiKind::M227Open | MultiKind::M227Pads | MultiKind::M227Low => true,
-            MultiKind::M228 | MultiKind::M242 | MultiKind::M242Open | MultiKind::M242Two => true,
+            MultiKind::M228 | MultiKind::M234 => true,
+            MultiKind::M242 | MultiKind::M242Open | MultiKind::M242Two => true,
             _ => false,
         }
     }
@@ -191,11 +202,19 @@ impl Multi {
     pub fn reset(&mut self)
         ensures sem { self.new ≡ specs.multi_reset self.old }
     {
-        if self.hears_reset() {
-            self.regs[0] = 0;
-            self.regs[1] = 0;
-            self.regs[2] = 0;
-            self.regs[3] = 0;
+        match self.kind {
+            MultiKind::M60 => self.regs[2] = ((self.reg(2) + 1) & 0x03) as u8,
+            // UNPINNED: that the bank goes back to 0. The page says only that the chip changes.
+            MultiKind::M230 => {
+                self.regs[2] = 0;
+                self.regs[3] = self.byte(3) ^ 0x01;
+            }
+            _ => if self.hears_reset() {
+                self.regs[0] = 0;
+                self.regs[1] = 0;
+                self.regs[2] = 0;
+                self.regs[3] = 0;
+            },
         }
     }
 
@@ -230,6 +249,14 @@ impl Multi {
             MultiKind::M188 => if (first & 0x10) != 0 { first & 0x07 } else { 8 + (first & 0x07) },
             MultiKind::M203 => first >> 2,
             MultiKind::M226 => (first & 0x1F) | ((first >> 2) & 0x20) | ((second & 0x01) << 6),
+            MultiKind::M60 => first & 0x03,
+            // 128 KiB of the first chip, then the second.
+            MultiKind::M230 => if (second & 0x01) == 0 { first & 0x07 } else { 8 + (first & 0x1F) },
+            // Bit 6 gives the lowest line to the second register; bit 5 is the second pair of ROMs.
+            MultiKind::M234 => {
+                let low = if (first & 0x40) == 0 { first & 0x01 } else { second & 0x01 };
+                ((first & 0x0E) | low) * 2 + (first & 0x20)
+            }
             _ => 0,
         }
     }
@@ -309,6 +336,10 @@ impl Multi {
             }
             MultiKind::M226 => wide_or_twice((self.reg(2) & 0x20) == 0),
             MultiKind::M231 => Layout::Pair,
+            MultiKind::M60 => Layout::Twice,
+            MultiKind::M230 => {
+                if (self.reg(3) & 0x01) == 0 { Layout::Last } else { wide_or_twice((self.reg(2) & 0x20) == 0) }
+            }
             _ => Layout::Wide,
         }
     }
@@ -408,6 +439,11 @@ impl Multi {
             MultiKind::M228 => ((lines & 0x0F) << 2) | (first & 0x03),
             MultiKind::M229 => lines & 0x1F,
             MultiKind::M290 => (lines & 0x07) | ((lines >> 5) & 0x18),
+            MultiKind::M60 => first & 0x03,
+            MultiKind::M234 => {
+                let line = if (first & 0x40) == 0 { (first & 0x01) << 2 } else { (second >> 4) & 0x04 };
+                ((first & 0x0E) << 2) + line + ((second >> 4) & 0x03) + ((first & 0x20) << 1)
+            }
             _ => 0,
         }
     }
@@ -430,6 +466,8 @@ impl Multi {
             MultiKind::M225 | MultiKind::M228 => (lines & 0x2000) != 0,
             MultiKind::M226 => (self.reg(2) & 0x40) == 0,
             MultiKind::M290 => (lines & 0x400) != 0,
+            MultiKind::M230 => (self.reg(3) & 0x01) != 0 && (self.reg(2) & 0x40) == 0,
+            MultiKind::M234 => (self.reg(2) & 0x80) != 0,
             // 227 and 242.
             _ => (lines & 0x02) != 0,
         }
@@ -439,7 +477,7 @@ impl Multi {
         ensures sem { result ≡ specs.multi_arrangement self.now header }
     {
         match self.kind {
-            MultiKind::M46 | MultiKind::M143 | MultiKind::M201 | MultiKind::M203 => match header {
+            MultiKind::M46 | MultiKind::M60 | MultiKind::M143 | MultiKind::M201 | MultiKind::M203 => match header {
                 Mirroring::Horizontal => Arrangement::Horizontal,
                 Mirroring::Vertical => Arrangement::Vertical,
                 Mirroring::FourScreen => Arrangement::FourScreen,
