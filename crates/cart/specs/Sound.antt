@@ -1,0 +1,93 @@
+-- The sound of the cartridges: what the chip puts out in one CPU cycle.
+--
+-- - Namco 163: https://www.nesdev.org/wiki/Namco_163_audio (its clock is in `Ntbank.antt`)
+-- - Konami VRC6: https://www.nesdev.org/wiki/VRC6_audio
+--
+-- The VRC6's part of `Cart::vram`: 0 to 8 the registers of the three channels, 9 is $9003, 10 to
+-- 18 each channel's divider (low byte first) and place in its wave, 19 the sawtooth's accumulator.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.types use board-sound-Sound as Sound, board-sound-SoundChip as SoundChip
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, leb, ltb, not, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
+
+abbrev pub sound_silent : Sound
+sound_silent = record { chip = SoundChip.Silent; level = 0 }
+
+-- ---- Namco 163 ----
+
+abbrev pub n163_sample : (vram : List ℕ) → (position : ℕ) → ℕ
+n163_sample vram position =
+    let pair = mmc5_vram_byte vram (position / 2) in
+    cond (eqb (bit_and position 1) 0) (bit_and pair 15) (bit_and (pair / 16) 15)
+
+abbrev pub n163_held : (vram : List ℕ) → (base phase : ℕ) → ℕ
+n163_held vram base phase =
+    let position = bit_and (phase / 65536 + mmc5_vram_byte vram (base + 6)) 255 in
+    n163_sample vram position + bit_and (mmc5_vram_byte vram (base + 7)) 15 * 16
+
+abbrev pub n163_level : (vram : List ℕ) → ℕ
+n163_level vram =
+    let held = mmc5_vram_byte vram 131 in
+    let volume = bit_and (held / 16) 15 in
+    120 + bit_and held 15 * volume - 8 * volume
+
+-- ---- VRC6 ----
+
+abbrev pub vrc6_period : (vram : List ℕ) → (channel : ℕ) → ℕ
+vrc6_period vram channel =
+    let low = mmc5_vram_byte vram (channel * 3 + 1) in
+    let high = bit_and (mmc5_vram_byte vram (channel * 3 + 2)) 15 in
+    let period = high * 256 + low in
+    let speed = mmc5_vram_byte vram 9 in
+    cond (not (eqb (bit_and speed 4) 0)) (period / 256)
+    (cond (not (eqb (bit_and speed 2) 0)) (period / 16) period)
+
+-- A pulse has sixteen steps. The sawtooth has fourteen, and adds as it gets to each even one.
+abbrev pub vrc6_step : (vram : List ℕ) → (channel : ℕ) → List ℕ
+vrc6_step vram channel =
+    let at = 12 + channel * 3 in
+    let place = bit_and (mmc5_vram_byte vram at) 15 in
+    let moved = mmc5_set_vram_flag vram at (place + 1) in
+    let sum = (mmc5_vram_byte moved 19 + bit_and (mmc5_vram_byte moved 6) 63) % 256 in
+    cond (eqb (bit_and (mmc5_vram_byte vram (channel * 3 + 2)) 128) 0) vram
+    (cond (ltb channel 2) (mmc5_set_vram_flag vram at (bit_and (place + 1) 15))
+    (cond (leb 13 place) (mmc5_set_vram_flag (mmc5_set_vram_flag vram at 0) 19 0)
+    (cond (eqb (bit_and place 1) 0) moved (mmc5_set_vram_flag moved 19 sum))))
+
+abbrev pub vrc6_tick : (vram : List ℕ) → (channel : ℕ) → List ℕ
+vrc6_tick vram channel =
+    let at = 10 + channel * 3 in
+    let left = mmc5_vram_byte vram (at + 1) * 256 + mmc5_vram_byte vram at in
+    let next = cond (eqb left 0) (vrc6_period vram channel) (left - 1) in
+    let counted = mmc5_set_vram_flag (mmc5_set_vram_flag vram at (bit_and next 255 % 256)) (at + 1) (next / 256 % 256) in
+    cond (eqb left 0) (vrc6_step counted channel) counted
+
+abbrev pub vrc6_clock : (vram : List ℕ) → List ℕ
+vrc6_clock vram =
+    cond (eqb (bit_and (mmc5_vram_byte vram 9) 1) 0)
+        (vrc6_tick (vrc6_tick (vrc6_tick vram 0) 1) 2)
+        vram
+
+abbrev pub vrc6_sound_write : (vram : List ℕ) → (block low byte : ℕ) → List ℕ
+vrc6_sound_write vram block low byte =
+    let channel = block - 9 in
+    let kept = mmc5_set_vram_flag vram (channel * 3 + low) byte in
+    let begun = mmc5_set_vram_flag kept (12 + channel * 3) 0 in
+    cond (leb 9 block && ltb block 12 && ltb low 3)
+        (cond (eqb low 2 && eqb (bit_and byte 128) 0)
+            (cond (eqb channel 2) (mmc5_set_vram_flag begun 19 0) begun)
+            kept)
+        (cond (eqb block 9 && eqb low 3) (mmc5_set_vram_flag vram 9 byte) vram)
+
+abbrev pub vrc6_pulse : (vram : List ℕ) → (channel : ℕ) → ℕ
+vrc6_pulse vram channel =
+    let duty = mmc5_vram_byte vram (channel * 3) in
+    let on = not (eqb (bit_and (mmc5_vram_byte vram (channel * 3 + 2)) 128) 0) in
+    let place = mmc5_vram_byte vram (12 + channel * 3) in
+    let high = not (eqb (bit_and duty 128) 0) || leb 15 (place + bit_and (duty / 16) 7) in
+    cond (on && high) (bit_and duty 15) 0
+
+abbrev pub vrc6_level : (vram : List ℕ) → ℕ
+vrc6_level vram = vrc6_pulse vram 0 + vrc6_pulse vram 1 + mmc5_vram_byte vram 19 / 8
