@@ -1,0 +1,316 @@
+//! Konami's Q-Ta adapter, whose VRC5 gives every background tile a bank of its own and turns the
+//! code of a Japanese character into the place of its picture in a ROM.
+//! https://www.nesdev.org/wiki/NES_2.0_Mapper_547
+//!
+//! `regs` are the registers $D000 to $DF00 as last written, by A8 to A11: 0 and 1 the RAM banks,
+//! 2 to 4 the PRG banks, 5 the sprites' CHR bank, 6 and 7 the counter's latch, 9 its control, 10
+//! the nametables, 11 to 13 the character. `Cart::vram` is the page's QTRAM, which has a byte for
+//! each one in the console's nametables.
+//!
+//! PRG ROM is the adapter's 128 KiB and then the game's; PRG RAM is the game's 8 KiB, with a
+//! battery, and then the adapter's.
+//!
+//! UNPINNED: the registers' first values, here 0; that A0 to A7 don't matter; that a program reads
+//! the console's nametables when it has chosen to write QTRAM.
+#![dialect(Rust)]
+
+use super::mmc5::vram_byte;
+use super::{Arrangement, bank_offset, ciram_index, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram};
+
+const PRG_8K: usize = 8192;
+const CHR_4K: usize = 4096;
+/// Bytes of QTRAM.
+pub const QTRAM: usize = 2048;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Vrc5 {
+    pub regs: [u8; 16],
+    pub irq_count: u16,
+    pub irq_on: bool,
+    pub irq_pending: bool,
+    /// What the PPU read last: 1 a byte of a nametable, 2 the attribute byte after it, 3 the first
+    /// half of that tile's row, 0 anything else.
+    pub phase: u8,
+    /// The address of the nametable byte, and the byte of QTRAM that goes with it.
+    pub last: u16,
+    pub bank: u8,
+}
+
+/// The adapter's ROM has no pictures for rows that the character set leaves empty, so 256 codes
+/// at a time have another place in it. 36 of these are real; UNPINNED: the rest, here 0.
+fn picture_page(codes: usize) -> usize
+    ensures small { result < 16 }
+    ensures sem { result ≡ specs.vrc5_picture_page codes }
+{
+    if codes < 2 {
+        0
+    } else if codes < 4 {
+        2
+    } else if codes < 6 {
+        1
+    } else if codes < 18 {
+        codes - 2
+    } else if codes < 34 {
+        codes - 18
+    } else if codes < 36 {
+        13
+    } else {
+        0
+    }
+}
+
+impl Vrc5 {
+    pub fn new() -> Vrc5
+        ensures sem { result ≡ specs.vrc5_new }
+    {
+        Vrc5 { regs: [0; 16], irq_count: 0, irq_on: false, irq_pending: false, phase: 0, last: 0, bank: 0 }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.vrc5_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.vrc5_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    // ---- Characters ----
+
+    /// The place of the character's picture. The page's text takes $21 from the row and the
+    /// column, but its table begins at row $20, and only with $20 do the codes find their
+    /// pictures in the ROM.
+    fn picture(&self) -> usize
+        ensures small { result < 4096 }
+        ensures sem { result ≡ specs.vrc5_picture self.now }
+    {
+        let column = ((self.reg(12) & 0x7F) + 0x60) & 0x7F;
+        let row = ((self.reg(13) & 0x7F) + 0x60) & 0x7F;
+        let codes = ((row >> 3) & 0x01) + (column >> 5) * 2 + (row >> 4) * 6;
+        picture_page(codes) * 256 + (row & 0x07) * 32 + (column & 0x1F)
+    }
+
+    /// The tile number to write to the nametable for the quarter that register 11 names.
+    fn tile_number(&self) -> u8
+        ensures sem { result ≡ specs.vrc5_tile_number self.now }
+    {
+        ((self.picture() & 0x3F) * 4 + (self.reg(11) & 0x03)) as u8
+    }
+
+    /// The byte to write to QTRAM with it: the ROM, and which two of the four colours.
+    fn tile_bank(&self) -> u8
+        ensures sem { result ≡ specs.vrc5_tile_bank self.now }
+    {
+        ((self.picture() >> 6) + 0x40 + ((self.reg(11) >> 2) & 0x01) * 0x80) as u8
+    }
+
+    // ---- The CPU's side ----
+
+    /// The 8 KiB page at $8000, $A000, $C000 or $E000 (`slot` 0 to 3).
+    fn prg_page(&self, len: usize, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.vrc5_prg_page self.now len slot }
+    {
+        if slot == 3 {
+            last_bank(len, PRG_8K)
+        } else {
+            let chosen = self.reg(slot + 2);
+            if (chosen & 0x40) != 0 { 16 + (chosen & 0x3F) } else { chosen & 0x0F }
+        }
+    }
+
+    fn read_rom(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.vrc5_read_rom self.now prg.now addr }
+    {
+        if prg.is_empty() {
+            None
+        } else {
+            let page = self.prg_page(prg.len(), ((addr as usize) >> 13) & 0x03);
+            Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+        }
+    }
+
+    /// Where an address of $6000 to $7FFF is in the 16 KiB of RAM, from $6000.
+    fn ram_addr(&self, addr: u16) -> u16
+        ensures inside { 24576 ≤ result }
+        ensures sem { result ≡ specs.vrc5_ram_addr self.now addr }
+    {
+        let bank = self.byte(((addr >> 12) & 0x01) as usize) as u16;
+        0x6000 + ((bank >> 3) & 0x01) * 0x2000 + (bank & 0x01) * 0x1000 + (addr & 0x0FFF)
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.vrc5_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            match addr & 0xFF00 {
+                0xDC00 => Some(self.tile_number()),
+                0xDD00 => Some(self.tile_bank()),
+                _ => self.read_rom(prg, addr),
+            }
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, self.ram_addr(addr))
+        } else {
+            None
+        }
+    }
+
+    /// A write to $D800 or $D900 also ends an interrupt.
+    fn write_reg(&mut self, index: usize, data: u8)
+        requires inside { index < 16 }
+        ensures sem { self.new ≡ specs.vrc5_write_reg self.old index «data» }
+    {
+        self.regs[index] = data;
+        if index == 8 {
+            self.irq_pending = false;
+            self.irq_on = (self.byte(9) & 0x01) != 0;
+        } else if index == 9 {
+            self.irq_pending = false;
+            self.irq_on = (data & 0x02) != 0;
+            if self.irq_on {
+                self.irq_count = self.latch();
+            }
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.vrc5_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.vrc5_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            if (addr & 0xF000) == 0xD000 {
+                self.write_reg(((addr >> 8) & 0x0F) as usize, data);
+            }
+        } else if addr >= 0x6000 {
+            write_prg_ram(prg_ram, self.ram_addr(addr), data);
+        }
+    }
+
+    // ---- The interrupt ----
+
+    fn latch(&self) -> u16
+        ensures sem { result ≡ specs.vrc5_latch self.now }
+    {
+        self.byte(7) as u16 * 256 + self.byte(6) as u16
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.vrc5_irq self.now }
+    {
+        self.irq_pending
+    }
+
+    /// The counter goes up with every cycle of the CPU's.
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.vrc5_cpu_clock self.old }
+    {
+        if self.irq_on {
+            if self.irq_count == 0xFFFF {
+                self.irq_count = self.latch();
+                self.irq_pending = true;
+            } else {
+                self.irq_count += 1;
+            }
+        }
+    }
+
+    // ---- The PPU's side ----
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.vrc5_arrangement self.now }
+    {
+        if (self.byte(10) & 0x02) != 0 { Arrangement::Horizontal } else { Arrangement::Vertical }
+    }
+
+    /// A row of a character's picture: one bit for each dot in the ROM. The chip itself gives the
+    /// other bit, the same for all, by bit 7 of the bank.
+    fn read_picture(&self, chr: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.vrc5_read_picture self.now chr.now addr }
+    {
+        if (addr & 0x0008) != 0 {
+            if self.bank >= 0x80 { 0xFF } else { 0 }
+        } else {
+            let tiles = (self.bank & 0x3F) as usize * 2048 + (((addr as usize) & 0x0FE0) >> 1);
+            vram_byte(chr, tiles + ((addr as usize) & 0x07) * 2 + (((addr as usize) >> 4) & 0x01))
+        }
+    }
+
+    /// The 4 KiB of CHR RAM at `addr`, when it isn't for the background.
+    fn plain_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.vrc5_plain_page self.now addr }
+    {
+        if addr < 0x1000 { self.reg(5) & 0x01 } else { 1 }
+    }
+
+    fn read_tile(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.vrc5_read_tile self.now chr.now chr_ram.now addr }
+    {
+        if self.phase < 2 {
+            read_chr(&[], chr_ram, CHR_4K, self.plain_page(addr), addr)
+        } else if (self.bank & 0x40) != 0 {
+            self.read_picture(chr, addr)
+        } else {
+            read_chr(&[], chr_ram, CHR_4K, (self.bank & 0x01) as usize, addr)
+        }
+    }
+
+    pub fn ppu_read(&self, chr: &[u8], chr_ram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.vrc5_ppu_read self.now chr.now chr_ram.now ciram.now addr }
+    {
+        if addr < 0x2000 {
+            self.read_tile(chr, chr_ram, addr)
+        } else {
+            ciram[ciram_index(self.arrangement(), addr)]
+        }
+    }
+
+    /// Follows what the PPU reads, to know the background's tiles from the sprites'. For a
+    /// background tile it reads a nametable and then the attributes; for a sprite, one address
+    /// in a nametable twice.
+    /// UNPINNED: that the chip tells them apart like this. Its page only says that it does.
+    /// https://www.nesdev.org/wiki/PPU_rendering
+    pub fn ppu_read_step(&mut self, addr: u16, vram: &[u8])
+        ensures sem { self.new ≡ specs.vrc5_ppu_read_step self.old addr vram.now }
+    {
+        if addr < 0x2000 {
+            self.phase = if self.phase == 2 { 3 } else { 0 };
+        } else if self.phase == 1 && addr != self.last && (addr & 0x03C0) == 0x03C0 {
+            self.phase = 2;
+        } else {
+            self.phase = 1;
+            self.last = addr;
+            self.bank = vram_byte(vram, ciram_index(self.arrangement(), addr));
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.vrc5_ppu_write_chr self.now chr_ram.old addr «data» }
+    {
+        write_chr(&[], chr_ram, CHR_4K, self.plain_page(addr), addr, data);
+    }
+
+    /// Whether a write to the nametables goes to QTRAM, given how much of that there is.
+    fn to_qtram(&self, len: usize) -> bool
+        ensures sem { result ≡ specs.vrc5_to_qtram self.now len }
+    {
+        (self.byte(10) & 0x01) != 0 && len >= QTRAM
+    }
+
+    pub fn ppu_write_nt(&self, addr: u16, data: u8, ciram: &mut [u8; 2048], vram: &mut [u8])
+        ensures sem_ciram { ciram.new ≡ specs.vrc5_ppu_write_ciram self.now addr «data» vram.old ciram.old }
+        ensures sem_vram { vram.new ≡ specs.vrc5_ppu_write_vram self.now addr «data» vram.old }
+    {
+        let at = ciram_index(self.arrangement(), addr);
+        if self.to_qtram(vram.len()) {
+            vram[at] = data;
+        } else {
+            ciram[at] = data;
+        }
+    }
+}

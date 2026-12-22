@@ -741,6 +741,27 @@ The state (`Mmc3Chip`) is an MMC3, 8 bytes of registers, a timer and a counter; 
 - `tests/test_board_mmc3chip.py` checks the module against the wiki's tables and the data sheet; no test from hardware
   covers these boards.
 
+## Konami's Q-Ta adapter (`crates/cart/src/board/vrc5.rt`)
+
+Mapper [547](https://www.nesdev.org/wiki/NES_2.0_Mapper_547): an adapter with a VRC5, 128 KiB of programs and a ROM of Japanese characters, into
+which the cartridges of a correspondence school go. The state (`Vrc5`) is the chip's 16 registers as last written, its
+counter, and what it has seen of the PPU's reads; the specification is `specs/Vrc5.antt`.
+
+- **Background tiles.** Beside the console's nametables the adapter has 2 KiB of its own (QTRAM, here `Cart::vram`),
+  with a bank for each tile: one of the two halves of CHR RAM, or 4 KiB of the character ROM, which has one bit for a
+  dot. Sprites and programs see CHR RAM through `$D500`. `UNPINNED`: how the chip tells a background tile from a
+  sprite. Here it is by the reads before it: a nametable and then an attribute byte, or one address in a nametable
+  [twice](https://www.nesdev.org/wiki/PPU_rendering).
+- **Characters.** A program writes a character's two-byte code (JIS X 0208) and reads the tile and the bank of its
+  picture. The page's text counts rows and columns from `$21`, its table from `$20`. Only the second gives the codes
+  of あ, ア, 一 and 人 their pictures in the ROM, and only then do the games' texts make sense.
+- The counter is 16 bits wide and goes up with every CPU cycle; PRG ROM and RAM have a bit that picks the adapter's
+  chip or the cartridge's.
+- `UNPINNED`: the registers' first values, here 0; that A0 to A7 don't matter; that a program reads the console's
+  nametables, not QTRAM; the characters that no code should name.
+- `tests/test_board_vrc5.py` checks the module against the page. The four games of it that were tried show their first
+  screens, with text; no test from hardware covers the adapter.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -770,7 +791,7 @@ These do, in `Cart::reset`:
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
