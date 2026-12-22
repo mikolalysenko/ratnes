@@ -1,0 +1,965 @@
+//! EXPERIMENTAL multicarts whose logic chip imitates the board of the game that is chosen. `guise.rt` has
+//! those boards; this file has the multicarts' own registers and the lines that they put above a game's pages.
+//! UNPINNED, all of it (`exp.rt`).
+//!
+//! - 446, Mindkids' SMD172B_FPGA. Its registers are on https://www.nesdev.org/wiki/NES_2.0_Mapper_446. What
+//!   submappers 0 and 4 can imitate, and every detail that isn't there, is from FCEUmm's source, which also
+//!   has other boards than the page for $10 of submapper 1 and $08 of submapper 2:
+//!   https://github.com/libretro/libretro-fceumm/blob/fb919fb/src/boards/446.c
+//!   Its ROM is a flash chip, which takes no writes here.
+//! - 468, BlazePro's. https://www.nesdev.org/wiki/NES_2.0_Mapper_468 lists the boards, and the registers are
+//!   from FCEUmm: https://github.com/libretro/libretro-fceumm/blob/fb919fb/src/boards/468.c
+//!
+//! | Mapper | `regs` |
+//! |---|---|
+//! | 446 | 0 to 7: $5000 to $5007 |
+//! | 468 | 0 to 2: $5700 to $5702; 3: $5601; 12: the last write to an MMC3's $A000; the serial chip has 8: its clock, 9: the bits so far, 10: its command, 11: its answer |
+#![dialect(Rust)]
+
+use super::exp::{single, split, wired};
+use super::exp_mmc3::{among, same, wide};
+use super::guise::{Chip, Guise, Guised, by_two};
+use super::{Arrangement, bank_offset, ciram_index, read_chr, write_chr};
+use crate::Mirroring;
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+
+/// The board, by its mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpHostKind {
+    M446,
+    M468,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpHost {
+    pub kind: ExpHostKind,
+    pub submapper: u8,
+    /// See the table above.
+    pub regs: [u8; 16],
+    /// The bytes of 468's serial chip.
+    pub kept: [u8; 16],
+    /// The board that is imitated.
+    pub inside: Guised,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn exp_host_kind(mapper: u16) -> Option<ExpHostKind>
+    ensures sem { result ≡ specs.exp_host_kind mapper }
+{
+    match mapper {
+        446 => Some(ExpHostKind::M446),
+        468 => Some(ExpHostKind::M468),
+        _ => None,
+    }
+}
+
+/// 446 with submapper 0.
+fn guise_446_zero(select: u8) -> Option<Guise>
+    ensures sem { result ≡ specs.exp_host_446_zero select }
+{
+    match select {
+        0x00 => Some(Guise::Uxrom),
+        0x01 => Some(Guise::Sxrom),
+        0x02 => Some(Guise::Bnrom),
+        0x03 => Some(Guise::Cnrom),
+        0x04 => Some(Guise::Txrom),
+        0x06 => Some(Guise::Vrc4a),
+        0x07 => Some(Guise::Vrc2a),
+        0x08 => Some(Guise::Vrc4e),
+        0x09 => Some(Guise::Vrc6),
+        0x0A => Some(Guise::Vrc4b),
+        0x0B => Some(Guise::Vrc6b),
+        0x0C => Some(Guise::Vrc3),
+        0x0D => Some(Guise::Vrc7),
+        0x0E => Some(Guise::Konami),
+        _ => None,
+    }
+}
+
+/// 446 with submapper 1 or 2, which only differ in what a few numbers mean.
+fn guise_446_large(second: bool, select: u8) -> Option<Guise>
+    ensures sem { result ≡ specs.exp_host_446_large second select }
+{
+    match select {
+        0x00 => Some(Guise::Uxrom),
+        0x01 => Some(Guise::Txrom),
+        0x02 => Some(Guise::Bnrom),
+        0x03 => Some(Guise::Cnrom),
+        0x04 => Some(Guise::Axrom),
+        0x05 | 0x06 => Some(Guise::Sxrom),
+        0x07 => Some(Guise::Surom),
+        0x08 => Some(if second { Guise::Surom } else { Guise::Gnrom }),
+        0x09 => Some(if second { Guise::Txrom } else { Guise::Pxrom }),
+        0x0A => Some(Guise::Hkrom),
+        0x0B => Some(Guise::M152),
+        0x0D => if second { Some(Guise::Txrom) } else { None },
+        0x0E => Some(Guise::Txsrom),
+        0x0F => Some(Guise::M189),
+        0x10 => Some(Guise::Vrc6),
+        0x12 => Some(Guise::Vrc2a),
+        0x15 => Some(Guise::Vrc4b),
+        0x18 => Some(Guise::Vrc4e),
+        0x19 => if second { None } else { Some(Guise::Qj) },
+        0x1A => Some(Guise::Vrc1),
+        _ => None,
+    }
+}
+
+/// The board that bits 0 to 4 of 446's $5000 choose, or `None` for a number that nobody knows.
+fn guise_446(submapper: u8, select: u8) -> Option<Guise>
+    ensures sem { result ≡ specs.exp_host_guise_446 submapper select }
+{
+    match submapper {
+        0 => guise_446_zero(select),
+        1 => guise_446_large(false, select),
+        2 => guise_446_large(true, select),
+        3 => if select == 1 { Some(Guise::H3001) } else { None },
+        4 => match select {
+            0 => Some(Guise::Uxrom),
+            1 => Some(Guise::Tc3294),
+            2 => Some(Guise::Fme7),
+            3 => Some(Guise::Vrc4e),
+            6 => Some(Guise::Vrc3),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 468 with submapper 0.
+fn guise_468_zero(select: u8) -> Option<Guise>
+    ensures sem { result ≡ specs.exp_host_468_zero select }
+{
+    let third = (select & 0x08) != 0;
+    match select >> 4 {
+        0 => Some(Guise::Sxrom),
+        1 => Some(Guise::Surom),
+        4 | 6 => Some(if third { Guise::Bnrom } else { Guise::Axrom }),
+        5 => Some(Guise::Misc),
+        7 => Some(Guise::Lf36),
+        8 => Some(Guise::Fxrom),
+        9 => Some(if third { Guise::Uxrom } else { Guise::If12 }),
+        10 => Some(Guise::Pxrom),
+        11 => Some(Guise::Unrom512),
+        12 | 13 => Some(Guise::Gnrom),
+        14 => Some(Guise::Nanjing),
+        _ => None,
+    }
+}
+
+/// 468 with submapper 1.
+fn guise_468_one(select: u8) -> Option<Guise>
+    ensures sem { result ≡ specs.exp_host_468_one select }
+{
+    let third = (select & 0x08) != 0;
+    match select >> 4 {
+        0 | 1 => Some(Guise::Txrom),
+        2 => Some(Guise::Txsrom),
+        4 | 6 => Some(if third { Guise::Bnrom } else { Guise::Axrom }),
+        5 => Some(Guise::Misc),
+        7 => Some(if third { Guise::Uxrom } else { Guise::If12 }),
+        12 | 13 => Some(Guise::Gnrom),
+        14 => Some(Guise::Nanjing),
+        _ => None,
+    }
+}
+
+/// The board that 468's $5700 chooses, or `None` for a number that nobody knows.
+fn guise_468(submapper: u8, select: u8) -> Option<Guise>
+    ensures sem { result ≡ specs.exp_host_guise_468 submapper select }
+{
+    let number = select >> 4;
+    match submapper {
+        0 => guise_468_zero(select),
+        1 => guise_468_one(select),
+        2 => match number {
+            0 => Some(Guise::Vrc2b),
+            1 => Some(Guise::Vrc4e),
+            2 => Some(Guise::Vrc2c),
+            3 => Some(Guise::Vrc4b),
+            _ => None,
+        },
+        3 => match number {
+            0 | 1 => Some(Guise::Vrc6),
+            2 => Some(Guise::Sxrom),
+            7 => Some(if (select & 0x08) != 0 { Guise::Uxrom } else { Guise::If12 }),
+            _ => None,
+        },
+        4 => match number {
+            0 => Some(Guise::Vrc1),
+            1 => Some(Guise::Vrc7),
+            4 => Some(Guise::Vrc3),
+            _ => None,
+        },
+        5 => if number == 0 { Some(Guise::Fme7) } else { None },
+        _ => None,
+    }
+}
+
+/// The table in 468's serial chip that one multicart asks for the number of a game.
+fn table_468(index: usize) -> usize
+    requires inside { index < 512 }
+    ensures small { result < 518 }
+    ensures sem { result ≡ specs.exp_host_table_468 index }
+{
+    if index < 66 {
+        index + 7
+    } else if index < 68 {
+        index - 66
+    } else if index < 86 {
+        index + 5
+    } else if index == 86 {
+        4
+    } else if index < 126 {
+        index + 4
+    } else if index < 128 {
+        index - 124
+    } else if index < 138 {
+        index + 2
+    } else if index == 138 {
+        5
+    } else if index < 236 {
+        index + 1
+    } else if index < 253 {
+        index + 2
+    } else if index == 253 {
+        256
+    } else if index == 254 {
+        6
+    } else if index < 346 {
+        index + 2
+    } else if index < 506 {
+        index + 3
+    } else {
+        index + 6
+    }
+}
+
+impl ExpHost {
+    fn start_regs(kind: ExpHostKind, submapper: u8) -> [u8; 16]
+        ensures sem { result ≡ specs.exp_host_start_regs kind submapper }
+    {
+        match kind {
+            ExpHostKind::M446 => [0; 16],
+            ExpHostKind::M468 => {
+                [0x0F, 0xFF, if submapper == 1 { 0x10 } else { 0 }, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0]
+            }
+        }
+    }
+
+    /// 446 starts with its menu, and 468 with the first board of its submapper.
+    pub fn new(kind: ExpHostKind, submapper: u8) -> ExpHost
+        ensures sem { result ≡ specs.exp_host_new kind submapper }
+    {
+        let guise = match kind {
+            ExpHostKind::M446 => Guise::Menu,
+            ExpHostKind::M468 => match guise_468(submapper, 0x0F) {
+                Some(guise) => guise,
+                None => Guise::Menu,
+            },
+        };
+        let regs = ExpHost::start_regs(kind, submapper);
+        ExpHost { kind, submapper, regs, kept: [0; 16], inside: Guised::new(guise, regs[0]) }
+    }
+
+    /// The button starts everything again, but for what the serial chip keeps.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.exp_host_reset self.old }
+    {
+        let next = ExpHost::new(self.kind, self.submapper);
+        self.regs = next.regs;
+        self.inside = next.inside;
+    }
+
+    fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.exp_host_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    /// A byte of the serial chip.
+    fn saved(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.exp_host_saved self.now index }
+    {
+        self.kept[index]
+    }
+
+    fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_host_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    fn has(&self, index: usize, mask: u8) -> bool
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.exp_host_has self.now index mask }
+    {
+        (self.byte(index) & mask) != 0
+    }
+
+    /// The byte written to a board that is no more than a latch.
+    fn latch(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_host_latch self.now }
+    {
+        self.inside.reg(0)
+    }
+
+    // ---- PRG ----
+
+    /// The 8 KiB page that the game's board asks for, for the boards that both multicarts have in common.
+    fn asks_prg(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_host_asks_prg self.now s }
+    {
+        match self.inside.guise {
+            Guise::Uxrom | Guise::Unrom512 => same(if s < 2 { self.latch() } else { 255 }, s),
+            Guise::Bnrom | Guise::Axrom => wide(self.latch(), s),
+            Guise::Surom => self.inside.prg(s) | (((self.high_line() & 0x10) as usize) << 1),
+            _ => self.inside.prg(s),
+        }
+    }
+
+    /// SUROM: the MMC1's first CHR register, whose bit 4 is the highest line of its PRG ROM.
+    fn high_line(&self) -> u8
+        ensures sem { result ≡ specs.exp_host_high_line self.now }
+    {
+        match &self.inside.chip {
+            Chip::Mmc1(m) => m.chr_bank0,
+            _ => 0,
+        }
+    }
+
+    /// 446. A page takes the lines that $5003 masks from $5001 and $5002, and the others from the game's board.
+    fn page_446(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_host_page_446 self.now s }
+    {
+        let outer = self.reg(1) | (self.reg(2) << 8);
+        let mask = if self.submapper == 2 { self.reg(3) } else { 0xFF ^ self.reg(3) };
+        match self.inside.guise {
+            // The menu has two pages, and the end of its first 256 or 512 KiB.
+            Guise::Menu => {
+                if s < 2 { outer + s } else if self.submapper == 3 { 0x1C + s } else { 0x3C + s }
+            }
+            Guise::Gnrom => among(wide(self.latch() >> 4, s), mask, outer),
+            Guise::M152 => among(same(if s < 2 { self.latch() >> 4 } else { 255 }, s), mask, outer),
+            _ => among(self.asks_prg(s), mask, outer),
+        }
+    }
+
+    /// 468: the lines above a game, from $5700, $5701, and $5702 or $5601.
+    fn outer_468(&self) -> usize
+        ensures sem { result ≡ specs.exp_host_outer_468 self.now }
+    {
+        let far = if self.submapper == 1 { self.reg(2) } else { self.reg(3) };
+        ((far << 9) & 0x2000) | (self.reg(1) << 5) | ((self.reg(0) << 4) & 0x10)
+    }
+
+    /// 468: which lines of its page a game's board has for itself.
+    fn mask_468(&self) -> usize
+        ensures sem { result ≡ specs.exp_host_mask_468 self.now }
+    {
+        let half = self.has(0, 0x02);
+        let large = self.has(0, 0x04);
+        let huge = self.has(0, 0x08);
+        match self.inside.guise {
+            Guise::Axrom | Guise::Bnrom => if self.has(0, 0x20) { 0x3F } else if half { 0x0F } else { 0x1F },
+            Guise::Gnrom => if huge { 0x07 } else { 0x0F },
+            Guise::Fxrom | Guise::If12 => if half { 0x0F } else { 0x1F },
+            Guise::Lf36 => 0x07,
+            Guise::Pxrom | Guise::Vrc3 => 0x0F,
+            Guise::Sxrom => if !half { 0x1F } else if huge { 0x07 } else { 0x0F },
+            Guise::Surom | Guise::Unrom512 => 0x3F,
+            Guise::Uxrom => if half { 0x0F } else if self.submapper == 1 && !large { 0x3F } else { 0x1F },
+            Guise::Txrom | Guise::Txsrom | Guise::Vrc1 | Guise::Vrc7 => {
+                if !huge { 0x7F } else if !large { 0x3F } else if !half { 0x1F } else { self.smallest_468() }
+            }
+            _ => if half { 0x0F } else { 0x1F },
+        }
+    }
+
+    /// An MMC3 can have as little as 64 KiB, by bit 1 of $5702.
+    fn smallest_468(&self) -> usize
+        ensures sem { result ≡ specs.exp_host_smallest_468 self.now }
+    {
+        if self.on_mmc3() && self.has(2, 0x02) { 0x07 } else { 0x0F }
+    }
+
+    fn on_mmc3(&self) -> bool
+        ensures sem { result ≡ specs.exp_host_on_mmc3 self.now }
+    {
+        match self.inside.guise {
+            Guise::Txrom | Guise::Txsrom => true,
+            _ => false,
+        }
+    }
+
+    /// 468: a GNROM's latch, which on Color Dreams' board has its halves the other way round. With submapper 1
+    /// bit 3 of $5700 says which it is, and with the others the ROM's highest line.
+    fn gnrom_468(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_host_gnrom_468 self.now }
+    {
+        let turned = if self.submapper == 1 { !self.has(0, 0x08) } else { (self.outer_468() & 0x2000) != 0 };
+        let byte = self.latch();
+        if turned { (byte >> 4) + (byte & 0x0F) * 16 } else { byte }
+    }
+
+    /// 468: the page that a game asks for where the board is BlazePro's own idea.
+    fn inner_468(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_host_inner_468 self.now s }
+    {
+        match self.inside.guise {
+            Guise::Gnrom => wide(self.gnrom_468(), s),
+            Guise::If12 => same(if s < 2 { self.inside.reg(1) } else { 255 }, s),
+            Guise::Lf36 => if s == 2 { self.latch() } else { 4 + s },
+            _ => self.asks_prg(s),
+        }
+    }
+
+    fn page_468(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_host_page_468 self.now s }
+    {
+        let outer = self.outer_468();
+        let more = match self.inside.guise {
+            Guise::Gnrom => (self.reg(0) & 0x04) * 2,
+            Guise::Lf36 => self.reg(0) & 0x08,
+            Guise::Sxrom => (self.reg(0) & 0x06) * 2,
+            Guise::Txrom | Guise::Txsrom => if self.has(2, 0x01) { 0x0C } else { 0 },
+            _ => 0,
+        };
+        match self.inside.guise {
+            Guise::Misc => {
+                let bank = self.inside.reg(2) & 0x07;
+                let page = if self.has(0, 0x02) { same(bank * 2 + (self.reg(0) & 0x01), s) } else { wide(bank, s) };
+                among(page, 0x1F, outer)
+            }
+            Guise::Nanjing => {
+                let open = if (self.inside.byte(3) & 0x04) != 0 { 0 } else { 3 };
+                let bank = ((self.inside.reg(2) & 0x03) << 4) | (self.latch() & 0x0F) | open;
+                wide(bank, s) | outer
+            }
+            _ => among(self.inner_468(s), self.mask_468(), outer | more),
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM in slot `s` of $8000-$FFFF.
+    fn page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_host_page self.now s }
+    {
+        match self.kind {
+            ExpHostKind::M446 => self.page_446(s),
+            ExpHostKind::M468 => self.page_468(s),
+        }
+    }
+
+    // ---- What the CPU reads ----
+
+    /// The 8 KiB page of RAM: 446 has 32 KiB and chooses with $5005.
+    fn ram_page(&self) -> usize
+        ensures sem { result ≡ specs.exp_host_ram_page self.now }
+    {
+        match self.kind {
+            ExpHostKind::M446 => self.reg(5) & 0x03,
+            ExpHostKind::M468 => 0,
+        }
+    }
+
+    /// The page of ROM that an FME-7 has at $6000-$7FFF.
+    fn low_page(&self, bank: usize) -> usize
+        ensures sem { result ≡ specs.exp_host_low_page self.now bank }
+    {
+        match self.kind {
+            ExpHostKind::M446 => {
+                let mask = if self.submapper == 2 { self.reg(3) } else { 0xFF ^ self.reg(3) };
+                among(bank, mask, self.reg(1) | (self.reg(2) << 8))
+            }
+            ExpHostKind::M468 => among(bank, self.mask_468(), self.outer_468()),
+        }
+    }
+
+    /// 446 has RAM only while it imitates a board of a chip that can have some, and 468 always but for the VRC1.
+    fn has_ram(&self) -> bool
+        ensures sem { result ≡ specs.exp_host_has_ram self.now }
+    {
+        match self.kind {
+            ExpHostKind::M446 => match self.inside.guise {
+                Guise::Vrc3 => true,
+                Guise::M189 | Guise::Qj => false,
+                _ => match &self.inside.chip {
+                    Chip::Plain | Chip::Mmc24(_) => false,
+                    _ => true,
+                },
+            },
+            ExpHostKind::M468 => match self.inside.guise {
+                Guise::Vrc1 => false,
+                _ => true,
+            },
+        }
+    }
+
+    fn read_ram(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        requires in_range { (24576 ≤ addr) × (addr < 32768) }
+        ensures sem { result ≡ specs.exp_host_read_ram self.now prg.now prg_ram.now addr }
+    {
+        match self.inside.mmc6() {
+            Some(m) => m.cpu_read(prg, prg_ram, addr),
+            None => self.read_page(prg, prg_ram, addr),
+        }
+    }
+
+    fn read_page(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        requires in_range { (24576 ≤ addr) × (addr < 32768) }
+        ensures sem { result ≡ specs.exp_host_read_page self.now prg.now prg_ram.now addr }
+    {
+        match self.inside.low_rom() {
+            Some(bank) => {
+                if prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, self.low_page(bank), addr)]) }
+            }
+            None => {
+                if self.has_ram() && self.inside.ram_on() && !prg_ram.is_empty() {
+                    Some(prg_ram[bank_offset(prg_ram.len(), PRG_8K, self.ram_page(), addr)])
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// $5000-$5FFF. 468 shows the answer of its serial chip in bit 7 of two addresses.
+    fn port(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_host_port self.now addr }
+    {
+        match self.kind {
+            ExpHostKind::M446 => None,
+            ExpHostKind::M468 => {
+                if addr == 0x5301 || addr == 0x5601 {
+                    Some(if self.byte(11) != 0 { 0x80 } else { 0 })
+                } else if addr >= 0x5000 {
+                    Some(0xFF)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_host_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.page(((addr as usize) >> 13) & 0x03);
+                Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+            }
+        } else if addr >= 0x6000 {
+            self.read_ram(prg, prg_ram, addr)
+        } else {
+            self.port(addr)
+        }
+    }
+
+    // ---- Registers ----
+
+    /// 446: $5000 with bit 7 puts the game's board on and closes these registers until a reset. An MMC3
+    /// starts with the nametables that $5004 asks for.
+    fn write_446(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_host_write_446 self.old addr «data» }
+    {
+        let which = (addr & 0x0007) as usize;
+        if (self.byte(0) & 0x80) == 0 {
+            self.regs[which] = data;
+            if which == 0 && data >= 0x80 {
+                match guise_446(self.submapper, data & 0x1F) {
+                    Some(guise) => self.inside = Guised::new(guise, data),
+                    None => {}
+                }
+                self.start_mmc3((self.byte(4) & 0x04) == 0);
+            }
+        }
+    }
+
+    fn start_mmc3(&mut self, horizontal: bool)
+        ensures sem { self.new ≡ specs.exp_host_start_mmc3 self.old horizontal }
+    {
+        let plain = match self.inside.guise {
+            Guise::Txrom => true,
+            _ => false,
+        };
+        match &mut self.inside.chip {
+            Chip::Mmc3(m) => if plain { m.mirror_horizontal = horizontal; },
+            _ => {}
+        }
+    }
+
+    /// 468: $5700 chooses a board, which starts again. TxROM keeps the nametables of the MMC3 before it.
+    fn choose_468(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.exp_host_choose_468 self.old «data» }
+    {
+        self.regs[0] = data;
+        match guise_468(self.submapper, data) {
+            Some(guise) => {
+                self.inside = Guised::new(guise, data);
+                match guise {
+                    Guise::Txsrom => self.regs[12] = 0,
+                    _ => {}
+                }
+                self.start_mmc3((self.byte(12) & 0x01) != 0);
+            }
+            None => {}
+        }
+    }
+
+    /// A bit for 468's serial chip on the rise of its clock. The first eight are a command, `$A0` to write or `$50`
+    /// to read one of 16 bytes, and the next eight are the byte. A write answers with the table's number for
+    /// the 9 bits in the chip's first three bytes.
+    fn shift_468(&mut self, bit: u8)
+        requires one { bit < 2 }
+        ensures sem { self.new ≡ specs.exp_host_shift_468 self.old bit }
+    {
+        let step = self.byte(9) & 0x0F;
+        let command = self.byte(10);
+        if step < 8 {
+            let next = (command & 0x7F) * 2 + bit;
+            let known = (next & 0xF0) == 0x50 || (next & 0xF0) == 0xA0;
+            self.regs[10] = next;
+            self.regs[9] = if step == 7 && !known { 0 } else { step + 1 };
+        } else {
+            let place = (command & 0x0F) as usize;
+            let mask = bit_of(15 - step);
+            if (command & 0xF0) == 0xA0 {
+                self.kept[place] = if bit != 0 { self.saved(place) | mask } else { self.saved(place) & (0xFF ^ mask) };
+                self.regs[11] = if (self.number_468(place) & mask) != 0 { 1 } else { 0 };
+            } else {
+                self.regs[11] = if (self.saved(place) & mask) != 0 { 1 } else { 0 };
+            }
+            self.regs[9] = (step + 1) & 0x0F;
+        }
+    }
+
+    /// The byte of the table's number that goes with one of the chip's bytes: the low one with the odd ones.
+    fn number_468(&self, place: usize) -> u8
+        ensures sem { result ≡ specs.exp_host_number_468 self.now place }
+    {
+        let index = ((self.saved(0) | self.saved(1)) as usize) + ((self.saved(2) & 0x01) as usize) * 256;
+        let number = table_468(index);
+        (if (place & 0x01) != 0 { number & 0xFF } else { number >> 8 }) as u8
+    }
+
+    /// The three lines of 468's serial chip.
+    fn pins_468(&mut self, select: bool, clock: u8, bit: u8)
+        requires one { (clock < 2) × (bit < 2) }
+        ensures sem { self.new ≡ specs.exp_host_pins_468 self.old select clock bit }
+    {
+        let rises = clock != 0 && self.byte(8) == 0;
+        if select {
+            self.regs[9] = 0;
+        } else if rises {
+            self.shift_468(bit);
+        }
+        self.regs[8] = clock;
+    }
+
+    fn write_468(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_host_write_468 self.old addr «data» }
+    {
+        let clock = (data >> 1) & 0x01;
+        match addr {
+            0x5301 => if self.submapper == 0 && !self.on_nanjing() {
+                self.pins_468((data & 0x04) != 0, clock, data & 0x01);
+            },
+            0x5601 => {
+                if self.submapper == 1 {
+                    self.pins_468((data & 0x10) != 0, clock, data & 0x01);
+                }
+                if !self.has(3, 0x80) {
+                    self.regs[3] = data;
+                }
+            }
+            0x5700 => self.choose_468(data),
+            0x5701 => self.regs[1] = data,
+            0x5702 => self.regs[2] = data,
+            _ => {}
+        }
+    }
+
+    /// Nanjing's own registers are in the way of $5301.
+    fn on_nanjing(&self) -> bool
+        ensures sem { result ≡ specs.exp_host_on_nanjing self.now }
+    {
+        match self.inside.guise {
+            Guise::Nanjing => true,
+            _ => false,
+        }
+    }
+
+    fn write_low(&mut self, addr: u16, data: u8)
+        requires low { addr < 32768 }
+        ensures sem { self.new ≡ specs.exp_host_write_low self.old addr «data» }
+    {
+        self.inside.write_low(addr, data);
+        if addr >= 0x5000 && addr < 0x6000 {
+            match self.kind {
+                ExpHostKind::M446 => self.write_446(addr, data),
+                ExpHostKind::M468 => self.write_468(addr, data),
+            }
+        }
+    }
+
+    fn write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires in_range { (24576 ≤ addr) × (addr < 32768) }
+        ensures sem { prg_ram.new ≡ specs.exp_host_write_ram self.now prg_ram.old addr «data» }
+    {
+        match self.inside.mmc6() {
+            Some(m) => {
+                let mut chip = m;
+                chip.cpu_write(prg_ram, addr, data);
+            }
+            None => {
+                if self.has_ram() && self.inside.ram_writable() && !prg_ram.is_empty() {
+                    let at = bank_offset(prg_ram.len(), PRG_8K, self.ram_page(), addr);
+                    prg_ram[at] = data;
+                }
+            }
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.exp_host_cpu_write_board self.old prg_ram.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.exp_host_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.inside.write(prg_ram, addr, data);
+            if (addr & 0xE001) == 0xA000 && self.on_mmc3() {
+                self.regs[12] = data;
+            }
+        } else {
+            if addr >= 0x6000 {
+                self.write_ram(prg_ram, addr, data);
+            }
+            self.write_low(addr, data);
+        }
+    }
+
+    // ---- CHR and nametables ----
+
+    /// 446: which lines of its page a game's board has for itself, by bits 4 and 5 of $5004.
+    fn chr_mask_446(&self) -> usize
+        ensures sem { result ≡ specs.exp_host_chr_mask_446 self.now }
+    {
+        let small: usize = match self.inside.guise {
+            Guise::Surom => 0x3F,
+            _ => 0xFF,
+        };
+        match (self.byte(4) >> 4) & 0x03 {
+            2 => small & 0x7F,
+            3 => 0x1F,
+            _ => small,
+        }
+    }
+
+    fn tile_446(&self, asked: usize, k: usize) -> usize
+        requires inside { k < 8 }
+        ensures sem { result ≡ specs.exp_host_tile_446 self.now asked k }
+    {
+        let latch = self.latch();
+        let outer = self.reg(6) * 8;
+        match self.inside.guise {
+            Guise::Menu | Guise::Uxrom | Guise::Bnrom | Guise::Axrom => outer + k,
+            Guise::Cnrom => (latch & (if self.has(4, 0x01) { 0x07 } else { 0x03 })) * 8 + k,
+            Guise::Konami => ((latch & 0x01) * 2 + ((latch >> 1) & 0x01)) * 8 + k,
+            Guise::Gnrom => (latch & 0x03) * 8 + k,
+            Guise::M152 => among((latch & 0x0F) * 8 + k, self.chr_mask_446(), outer),
+            Guise::Tc3294 => k,
+            // Its CHR A17 chooses the nametable instead.
+            Guise::Txsrom => among(asked & 0x7F, self.chr_mask_446(), outer),
+            _ => among(asked, self.chr_mask_446(), outer),
+        }
+    }
+
+    fn tile_468(&self, asked: usize, k: usize) -> usize
+        requires inside { k < 8 }
+        ensures sem { result ≡ specs.exp_host_tile_468 self.now asked k }
+    {
+        let first = self.latch();
+        match self.inside.guise {
+            Guise::Gnrom => (self.gnrom_468() >> 4) * 8 + k,
+            Guise::If12 => ((first >> 1) & 0x0F) * 8 + k,
+            Guise::Misc => (first & (if self.has(0, 0x02) { 0x03 } else { 0x0F })) * 8 + k,
+            Guise::Unrom512 => (first >> 5) * 8 + k,
+            Guise::Surom => asked & 0x3F,
+            Guise::Txsrom => asked & 0x7F,
+            Guise::Txrom | Guise::Vrc7 => asked & (if self.has(0, 0x10) { 0xFF } else { 0x7F }),
+            _ => asked,
+        }
+    }
+
+    /// The 1 KiB page of CHR for `addr`.
+    fn tile(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.exp_host_tile self.now addr }
+    {
+        let k = ((addr as usize) >> 10) & 0x07;
+        let asked = self.inside.chr(addr);
+        match self.kind {
+            ExpHostKind::M446 => self.tile_446(asked, k),
+            ExpHostKind::M468 => self.tile_468(asked, k),
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.exp_host_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_1K, self.tile(addr), addr)
+    }
+
+    /// 446 can protect its CHR RAM.
+    fn chr_protected(&self) -> bool
+        ensures sem { result ≡ specs.exp_host_chr_protected self.now }
+    {
+        match self.kind {
+            ExpHostKind::M446 => self.has(5, 0x04),
+            ExpHostKind::M468 => false,
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.exp_host_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if !self.chr_protected() {
+            write_chr(chr, chr_ram, CHR_1K, self.tile(addr), addr, data);
+        }
+    }
+
+    /// The nametables of the boards that have no register for them, by the multicart's.
+    fn plain_446(&self) -> Arrangement
+        ensures sem { result ≡ specs.exp_host_plain_446 self.now }
+    {
+        match self.inside.guise {
+            Guise::Axrom => single((self.inside.byte(0) & 0x10) != 0),
+            Guise::M152 => single((self.inside.byte(0) & 0x80) != 0),
+            _ => split(!self.has(4, 0x01)),
+        }
+    }
+
+    fn plain_468(&self) -> Arrangement
+        ensures sem { result ≡ specs.exp_host_plain_468 self.now }
+    {
+        match self.inside.guise {
+            Guise::Axrom => single((self.inside.byte(0) & 0x10) != 0),
+            Guise::Gnrom => split(self.has(0, 0x10)),
+            Guise::If12 => split((self.inside.byte(0) & 0x01) != 0),
+            Guise::Misc => {
+                if self.has(0, 0x08) { split(self.has(0, 0x04)) } else { single((self.inside.byte(1) & 0x10) != 0) }
+            }
+            _ => split(self.has(0, 0x04)),
+        }
+    }
+
+    /// The nametables, but for a TxSROM's own. 468's TxSROM takes two bits at $A000, of which 2 stands for those.
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.exp_host_arrangement self.now }
+    {
+        let two = match self.kind {
+            ExpHostKind::M446 => false,
+            ExpHostKind::M468 => self.on_txsrom(),
+        };
+        if two {
+            by_two(self.byte(12))
+        } else {
+            match self.inside.arrangement() {
+                Some(arrangement) => arrangement,
+                None => match self.kind {
+                    ExpHostKind::M446 => self.plain_446(),
+                    ExpHostKind::M468 => self.plain_468(),
+                },
+            }
+        }
+    }
+
+    fn on_txsrom(&self) -> bool
+        ensures sem { result ≡ specs.exp_host_on_txsrom self.now }
+    {
+        match self.inside.guise {
+            Guise::Txsrom => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the highest line of a CHR bank picks the nametable, as on TKSROM and TLSROM.
+    /// https://www.nesdev.org/wiki/INES_Mapper_118
+    fn own_tables(&self) -> bool
+        ensures sem { result ≡ specs.exp_host_own_tables self.now }
+    {
+        let chosen = match self.kind {
+            ExpHostKind::M446 => true,
+            ExpHostKind::M468 => (self.byte(12) & 0x03) == 2,
+        };
+        self.on_txsrom() && chosen
+    }
+
+    pub fn ciram_index(&self, addr: u16) -> usize
+        ensures inside { result < 2048 }
+        ensures sem { result ≡ specs.exp_host_ciram_index self.now addr }
+    {
+        if self.own_tables() {
+            ((self.inside.chr(addr) >> 7) & 0x01) * 1024 + ((addr as usize) & 0x03FF)
+        } else {
+            ciram_index(self.arrangement(), addr)
+        }
+    }
+
+    // ---- Clocks ----
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.exp_host_irq self.now }
+    {
+        self.inside.irq()
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.exp_host_cpu_clock self.old }
+    {
+        self.inside.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_host_ppu_addr self.old addr }
+    {
+        self.inside.ppu_addr(addr);
+    }
+
+    pub fn ppu_read_step(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_host_ppu_read_step self.old addr }
+    {
+        self.inside.ppu_read_step(addr);
+    }
+}
+
+/// The byte with one bit, `n` places from the right.
+fn bit_of(n: u8) -> u8
+    requires small { n < 8 }
+    ensures sem { result ≡ specs.exp_host_bit_of n }
+{
+    match n {
+        0 => 0x01,
+        1 => 0x02,
+        2 => 0x04,
+        3 => 0x08,
+        4 => 0x10,
+        5 => 0x20,
+        6 => 0x40,
+        _ => 0x80,
+    }
+}
