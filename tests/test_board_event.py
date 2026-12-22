@@ -53,6 +53,17 @@ class EventTests(unittest.TestCase):
             cmds = start + mmc1_write_cmds(0xA000, 0x08) + mmc1_write_cmds(0xE000, 0x05)
             self.assertEqual(self.banks(cmds + mmc1_write_cmds(0x8000, mode)), want, hex(mode))
 
+    def test_reset_locks_it_again(self):
+        # "On powerup and reset, the first 32k of PRG is selected at $8000 no matter what."
+        # By the lockout chip: a console without one leaves it alone.
+        cmds = mmc1_write_cmds(0xA000, 0x00) + mmc1_write_cmds(0xA000, 0x10) + mmc1_write_cmds(0xA000, 0x04)
+        self.assertEqual(self.banks(cmds), [4, 5])
+        self.assertEqual(self.banks(cmds + ["rst 0"]), [4, 5])
+        self.assertEqual(self.banks(cmds + ["rst 1"]), [0, 1])
+        self.assertEqual(self.banks(cmds + ["rst 1"] + mmc1_write_cmds(0xA000, 0x02)), [0, 1])
+        again = mmc1_write_cmds(0xA000, 0x10) + mmc1_write_cmds(0xA000, 0x02)
+        self.assertEqual(self.banks(cmds + ["rst 1"] + again), [2, 3])
+
     def test_ram_and_mirroring(self):
         image = self.image()
         cmds = ["w 6000 5A", "clk 2", "r 6000"] + mmc1_write_cmds(0xE000, 0x10) + ["r 6000"]

@@ -146,12 +146,18 @@ def pad_read_loop(port=0):
     ])
 
 
-def reset_stub(init_code=b"", enable_nmi=True, base=0xC000):
+def reset_stub(init_code=b"", enable_nmi=True, base=0xC000, survives_reset=False):
     code = bytearray([
         0x78, 0xD8,                         # SEI; CLD
         0xA2, 0xFF, 0x9A,                   # LDX #$FF; TXS
         0xA9, 0x00, 0x8D, 0x00, 0x20,       # PPUCTRL = 0
         0x8D, 0x01, 0x20,                   # PPUMASK = 0
+    ])
+    if survives_reset:
+        # A reset leaves the vblank flag set, and then the first wait would not wait.
+        # https://www.nesdev.org/wiki/PPU_power_up_state
+        code.extend([0x2C, 0x02, 0x20])
+    code.extend([
         0x2C, 0x02, 0x20, 0x10, 0xFB,       # wait vblank 1
         0x2C, 0x02, 0x20, 0x10, 0xFB,       # wait vblank 2
     ])
@@ -163,7 +169,7 @@ def reset_stub(init_code=b"", enable_nmi=True, base=0xC000):
     return bytes(code)
 
 
-def build_grid_game():
+def build_grid_game(survives_reset=False):
     """Minimal 5x2 grid (x at $10, y at $11, dead at $12) with balanced cycles."""
     base_reset = 0xC000
     base_nmi = 0xC100
@@ -173,7 +179,7 @@ def build_grid_game():
         0x85, 0x12,              # dead = 0
         0x85, 0x00,              # scratch = 0
     ])
-    reset = reset_stub(init, enable_nmi=True, base=base_reset)
+    reset = reset_stub(init, enable_nmi=True, base=base_reset, survives_reset=survives_reset)
 
     nmi = bytearray([0x48, 0x98, 0x48])
     nmi.extend(pad_read_loop(0))
@@ -866,7 +872,11 @@ class SearchAttackTests(unittest.TestCase):
                 ]
                 if hint:
                     args += ["--hint", hint]
-                self._compare_boot_paths(self.grid, mv, args, expect_rc=0, label=label)
+                game = self.grid
+                if label == "reset":
+                    game = self.d / "grid_reset.nes"
+                    game.write_bytes(build_grid_game(survives_reset=True))
+                self._compare_boot_paths(game, mv, args, expect_rc=0, label=label)
 
     def test_dual_boot_paths_agree_via_trailing_cycle_event(self):
         # Adding a harmless cycle event well past the prefix forces host boot without --board-revision.

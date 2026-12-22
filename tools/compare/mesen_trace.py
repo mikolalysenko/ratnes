@@ -67,11 +67,10 @@ def reset_lead_for(pad: common.PadFile) -> int:
     `format` header; DEFAULT_RESET_LEAD when the header is absent or unknown)."""
     return RESET_LEAD_BY_FORMAT.get(pad.headers.get("format", "").lower(), DEFAULT_RESET_LEAD)
 
-# How the console's /RST reaches the PPU, named as ratnes names it (ResetWiring,
-# docs/nondeterminism.md). Mesen's NES-001 setting restarts the PPU at the top of the
+# How the console's /RST reaches the PPU, named as ratnes's own --reset-wiring names it
+# (docs/nondeterminism.md). Mesen's NES-001 setting restarts the PPU at the top of the
 # picture on a reset (NesPpu::Reset); with nes.disablePpuReset the PPU keeps running,
-# as on the Famicom and the NES-101, and as ratnes's crates/nes does until it wires
-# ResetWiring. https://www.nesdev.org/wiki/PPU_power_up_state
+# as on the Famicom and the NES-101. https://www.nesdev.org/wiki/PPU_power_up_state
 RESET_WIRINGS = {"front-loader": "false", "ignored": "true"}
 
 

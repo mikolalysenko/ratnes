@@ -282,6 +282,20 @@ lines of a write to `$8000-$FFFF` and ignore its data.
 - `tests/test_board_multi.py` checks the registers against the wiki; no test from hardware covers these
   boards.
 
+## Resets
+
+Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
+These do, in `Cart::reset`:
+
+| Mapper | Hears it by | What it does |
+|---|---|---|
+| [37](https://www.nesdev.org/wiki/INES_Mapper_037), [105](https://www.nesdev.org/wiki/INES_Mapper_105) | The lockout chip, so only on a front loader (`--reset-wiring front-loader`) | Clears the outer bank; locks the first 32 KiB of PRG in again |
+| [45](https://www.nesdev.org/wiki/INES_Mapper_045), [52](https://www.nesdev.org/wiki/INES_Mapper_052) | Any reset | Clears the outer registers and the lock |
+| [15](https://www.nesdev.org/wiki/INES_Mapper_015), [41](https://www.nesdev.org/wiki/INES_Mapper_041), [59](https://www.nesdev.org/wiki/INES_Mapper_059), [226](https://www.nesdev.org/wiki/INES_Mapper_226), [227](https://www.nesdev.org/wiki/INES_Mapper_227), [228](https://www.nesdev.org/wiki/INES_Mapper_228), [242](https://www.nesdev.org/wiki/INES_Mapper_242) | Any reset | Clears every latch, and with it the lock of 59. For 228 the wiki says only that its games expect it |
+
+`tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py` and `tests/test_reset.py` check them against the
+wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+
 ## Battery-backed RAM (`--save-ram FILE`)
 
 Both `ratnes run` and `ratnes pipe` accept an opt-in `--save-ram FILE` flag to load

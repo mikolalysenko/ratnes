@@ -207,6 +207,26 @@ class MultiBoard(unittest.TestCase):
             image[6] |= 2 if battery else 0
             self.assertEqual(self.takes_chr(bytes(image), "w 8080 00"), battery)
 
+    def test_reset(self):
+        """A reset clears the latches of the boards whose pages say so, and of no other."""
+        cleared = {15, 41, 59, 226, 227, 228, 242}
+        reads = READ_PRG + ["pr 0000", "pr 0001"]
+        for mapper, submapper, prg, chr_banks, writes, _, _, _ in ROWS:
+            if not writes:
+                continue
+            with self.subTest(mapper=mapper, submapper=submapper, writes=writes):
+                image = nes2(prg_rom(prg), chr_rom(chr_banks), mapper=mapper, submapper=submapper,
+                             chr_ram_shift=0 if chr_banks else 7)
+                before = [] if mapper in cleared else writes.split(";")
+                wanted = self.run_cmds(image, before + reads)
+                for lockout in "01":
+                    self.assertEqual(self.run_cmds(image, writes.split(";") + ["rst " + lockout] + reads), wanted)
+
+    def test_reset_unlocks_59(self):
+        image = nes2(prg_rom(16), chr_rom(8), mapper=59)
+        got = self.run_cmds(image, ["w 82AD 00", "rst 0", "w 8035 00"] + READ_PRG)
+        self.assertEqual([int(v, 16) for v in got], wide(1))
+
     def test_reads(self):
         """What answers besides ROM banks and RAM. `--` is an open bus."""
         for mapper, submapper, pages, commands, wanted in (

@@ -219,8 +219,9 @@ Section 0.2 had one).
    `5, 9, 10, 28, 78, 118, 180` are no longer left out. `boot_sweep.py --mappers` sweeps a subset.
 6. **`--reset-wiring front-loader|ignored`** (`mesen_trace.py`, `tracediff/runner.py`): whether
    Mesen's reset restarts the PPU at the top of the picture (its NES-001 setting, the default) or
-   leaves it running (`nes.disablePpuReset`, the Famicom / NES-101 wiring and what ratnes's
-   `crates/nes` does until it wires `ResetWiring`). Test: the switch reaches Mesen's command line.
+   leaves it running (`nes.disablePpuReset`, the Famicom / NES-101 wiring). ratnes had only the
+   second when this sweep ran; it now has the same switch with the same default (issue #36), and
+   `ratnes_trace.py` passes it on. Test: the switch reaches Mesen's command line.
 7. **ratnes resets where the movie's emulator reset** (`ratnes_trace.py --reset-point`, default
    `auto`). The tool sent `reset` on the pad line's frame: `/RST` low from the start of that
    frame, which in ratnes is the start of vblank, just after the VBL flag has set and the PPU has
@@ -471,7 +472,20 @@ seen in the opcode or operand fetch is therefore not visible at the branch's onl
 and the next instruction runs first: **NESdev supports ratnes.** Mesen 2's `BranchRelative` applies the
 skipped poll to IRQ only (`_runIrq`), not to NMI, although its own comment quotes "ignores
 IRQ/NMI during its last clock". Pinned for IRQ by blargg `cpu_interrupts_v2/5-branch_delays_irq`
-(passes); no test pins the NMI case.
+(passes).
+
+**Settled for the NMI since, by the chip's own transistors.** In a switch-level simulation of the
+[Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03) netlist, `/NMI` or `/IRQ` falls at every
+half clock of an instruction, and the return address that the CPU pushes shows after which
+instruction it was served. The last edge served right after the instruction itself falls at the
+end of M2 in cycle 2 for a load of 3 cycles, in cycle 1 for a branch not taken (2 cycles), in
+cycle 3 for a taken branch into another page (4), and in **cycle 1 for a taken branch within its
+page (3)**; NMI and IRQ give the same figures. From an NMI at any point of a loop to the handler's
+first cycle, `JMP` to itself takes 202 to 273 half clocks and `BCS` to itself 226 to 297: one CPU
+cycle longer at both ends. ratnes does the same (`tests/test_console.py`,
+`TakenBranchInterruptTests`); Mesen does not. So the runs whose first split is N1 part from Mesen
+where Mesen parts from the chip. The netlist is that of one 2A03 die, simulated and not measured
+on a console.
 
 **How much of the difference it causes** was measured on 2026-12-21, on pictures rather than runs.
 `tools/compare/sweep/pictures.py` compared 416 games on 49 of the newer mapper numbers, sixteen
@@ -641,9 +655,9 @@ In no configuration on the page do banks 0 and 4 share memory. **NESdev supports
 Mesen's RAM 8 KiB too (a NES 2.0 copy of the header, run privately) does not make the two agree,
 since Mesen then makes bank 4 open bus. The bank decode is in `crates/cart` (not this lane).
 
-**R1. The PPU on a reset.** ratnes's `crates/nes` applies the legacy `Ppu::reset` (registers
-cleared, position kept, as on a Famicom or NES-101); `ResetWiring::FrontLoader` exists in
-`crates/ppu` but is not wired, although `docs/nondeterminism.md` names it the default.
+**R1. The PPU on a reset.** *Fixed since (issue #36): `--reset-wiring`, by default the front
+loader's.* When this sweep ran, ratnes's `crates/nes` cleared the PPU's registers and kept its
+position, which no console does.
 [PPU power-up state](https://www.nesdev.org/wiki/PPU_power_up_state): on the NES-001 the PPU is
 reset with the CPU and comes out "at the top of the picture". **NESdev supports Mesen's NES-001
 setting** for front-loader verifications.
@@ -660,8 +674,16 @@ records).
 `/RST` falls survives the reset sequence and is taken after the reset handler's first
 instruction. NESdev's [CPU interrupts](https://www.nesdev.org/wiki/CPU_interrupts) says only that
 "a reset also goes through the same sequence, but suppresses writes"; it does not say whether a
-reset clears a pending NMI. **Unresolved.** With the reset point of Section 0.1 item 7 no movie
-in this sweep reaches it.
+reset clears a pending NMI. With the reset point of Section 0.1 item 7 no movie in this sweep
+reaches it. **Resolved since (issue #36): the reset uses the NMI up.** Measured on a switch-level
+simulation of the [Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03) netlist, half a master
+clock at a time: `/NMI` falls some time before or during a reset, and the vector fetches are
+listed. An NMI latched before `/RST` falls never runs, whether `/NMI` stays low or not and whether
+`/RST` is held for 2 cycles or 40. Nor does one that falls after the release, up to 33 half clocks
+before M2 rises for the read of `$FFFC`; one half clock later it runs after the handler's first
+instruction. `BRK` in the same simulation changes from the NMI's vector to its own at the same 33.
+That is the end of M2 in the cycle of the third push, so a reset takes the NMI at the step where
+the other sequences are hijacked, and keeps its own vector.
 
 **I1. An iNES 1.0 header with 0 PRG banks (1 boot ROM, mapper 0).** The image is 16,400 bytes: a
 16-byte header with PRG count `0` and CHR count `1`, then 8 KiB of PRG and 8 KiB of CHR. iNES 1.0

@@ -1521,11 +1521,11 @@ class PpuAccuracyTests(unittest.TestCase):
         self.assertIn("ovf=1", out_cmd[0])
         self.assertEqual(out_cmd[1], "A0")
 
-    def test_reset_for_front_loader_vs_ignored(self):
-        # On a front-loading NES-001 (`ResetWiring::FrontLoader`), reset restarts
-        # the PPU at (0, 0), clears registers/scroll/odd_frame, re-arms warm-up,
-        # and keeps vblank unchanged. On a Famicom / NES-101 top-loader
-        # (`ResetWiring::Ignored`), reset does not reach the PPU at all.
+    def test_reset_follows_the_consoles_wiring(self):
+        # On a front-loading NES-001 (`reset_wired`), reset restarts the PPU at
+        # (0, 0), clears registers/scroll/odd_frame, re-arms warm-up, and keeps
+        # vblank unchanged. On a Famicom / NES-101 top-loader, reset does not
+        # reach the PPU at all.
         # https://www.nesdev.org/wiki/PPU_power_up_state
         setup = [
             f"t {FRAME_DOTS}",        # complete frame 0 warm-up -> (0, 0) frame 1 (odd), warm=0
@@ -1541,7 +1541,7 @@ class PpuAccuracyTests(unittest.TestCase):
 
         out_front = self.ppu.run(
             *setup,
-            "reset_for front",
+            "reset",
             "pos",
             "state",
             "nmi",
@@ -1556,7 +1556,7 @@ class PpuAccuracyTests(unittest.TestCase):
         self.assertIn("odd=1", out_front[1])
         self.assertIn("warm=0", out_front[1])
         self.assertEqual(out_front[2], "1")
-        # After FrontLoader reset: beam at (0, 0), vbl and v preserved, regs/t/x/w/odd cleared, warm=1.
+        # After the reset: beam at (0, 0), vbl and v preserved, regs/t/x/w/odd cleared, warm=1.
         self.assertEqual(out_front[3], "0 0 1")
         self.assertIn("v=2345", out_front[4])
         self.assertIn("t=0000", out_front[4])
@@ -1570,7 +1570,8 @@ class PpuAccuracyTests(unittest.TestCase):
 
         out_ignored = self.ppu.run(
             *setup,
-            "reset_for ignored",
+            "reset_wired 0",
+            "reset",
             "pos",
             "state",
             "nmi",

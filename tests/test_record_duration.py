@@ -175,7 +175,8 @@ class EdgeCases(unittest.TestCase):
         self.roundtrip(
             reset_probe_rom(), [], ["e 0 r ........ ........"], ["--frames", 1],
             peeks="0010,0011,0012,0014",
-            expected_body=["e 0 r ........ ........", "e 27394 r ........ ........"],
+            # The PPU starts again at the end of the first cycle, so the frame is a cycle longer.
+            expected_body=["e 0 r ........ ........", "e 27395 r ........ ........"],
         )
 
     def test_frame1_power_cycle_cut_mid_frame(self):
