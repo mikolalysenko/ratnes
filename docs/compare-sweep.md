@@ -646,7 +646,8 @@ scanline is detected", which is "the attribute table byte read, which is at PPU 
 then "if the 'in-frame' flag (register `$5204`) was clear, it becomes set". Mesen 2 sets a
 `_needInFrame` there and sets the flag only at the next nametable fetch (dot 9), so a read between
 dot 4 and dot 9 sees it clear. **NESdev supports ratnes**, by a few dots: the result turns on the
-CPU/PPU phase. No test ROM in the library pins the dot.
+CPU/PPU phase. No test ROM in the library pins the dot. A [traced die](https://github.com/benboldtumd/mmc5-decap)
+shows the flag set by the read at dot 4 as well.
 
 **M2. The MMC5 scanline IRQ, one instruction apart.** *Castlevania III* (USA, boot, frame 13):
 Mesen takes the scanline IRQ for line 8 after a 4-cycle load whose opcode fetch begins at dot 337
@@ -659,7 +660,8 @@ not give to the dot. *Castlevania III* (World, Konami Collector's Series) shows 
 parts at frame 13 on the IRQ, taken one instruction later in ratnes after the same 4-cycle
 load at dot 337 of line 7. **Unresolved.**
 
-**M3. MMC5 PRG-RAM banks 4–7 with 8 KiB of RAM.** *SimCity* (prototype, boot, frame 5) has an
+**M3. MMC5 PRG-RAM banks 4–7 with 8 KiB of RAM.** *Fixed since: ratnes has the page's chip selects, and 64 KiB for an
+iNES 1.0 header.* *SimCity* (prototype, boot, frame 5) has an
 iNES 1.0 header with byte 8 = 0. The game selects RAM bank 4 at `$6000` (`$5113`), fills it, then
 reads through `$8000` with RAM bank 0 selected (`$5114`): ratnes returns the byte it wrote
 (`$90`), Mesen `$00`. ratnes takes 8 KiB of PRG RAM from the header and reduces the bank number
@@ -671,6 +673,13 @@ have a single SRAM chip that will only be active when bit 2 is clear" (banks 4�
 In no configuration on the page do banks 0 and 4 share memory. **NESdev supports Mesen.** Making
 Mesen's RAM 8 KiB too (a NES 2.0 copy of the header, run privately) does not make the two agree,
 since Mesen then makes bank 4 open bus. The bank decode is in `crates/cart` (not this lane).
+
+**M4. The third tile of line 0 with 8x16 sprites.** *Gun Sight* and *Laser Invasion* show 4 to 8 other pixels at
+the top left, on line 0 in the third tile, and nothing else in fourteen pictures of each. There ratnes takes
+the tile's pattern from the sprites' banks and Mesen from the set of registers written last. [A measurement at the
+chip's pins](https://forums.nesdev.org/viewtopic.php?p=229375#p229375) gives the sprites' banks for reads 2, 3 and
+4 of line 0, and [a raw capture](https://forums.nesdev.org/viewtopic.php?p=233136#p233136) of *Just Breed* shows that
+the change of banks comes after the third tile. **The measurements support ratnes.**
 
 **R1. The PPU on a reset.** *Fixed since (issue #36): `--reset-wiring`, by default the front
 loader's.* When this sweep ran, ratnes's `crates/nes` cleared the PPU's registers and kept its
