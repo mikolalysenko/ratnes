@@ -193,6 +193,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `38`: multicarts around an MMC1 — kind tag (`u8`, `mmc1multi_kind_tag`), `outer`, `latch` and `step` (`u8`), `horizontal` (`bool`), then the MMC1 as in tag `1`
    - `39`: boards of one game or one multicart — kind tag (`u8`, `lone_kind_tag`), `regs` (`[u8; 16]`), `a12` (`bool`)
    - `40`: boards with several chips in one — kind tag (`u8`, `multichip_kind_tag`), `regs` (`[u8; 8]`), then an MMC1 as in tag `1`, an MMC3 as in tag `4` and a VRC as in tag `12`
+   - `41`: an MMC3 with more memory for the PPU — kind tag (`u8`, `mmc3vram_kind_tag`), `regs` (`[u8; 8]`), then an MMC3 as in tag `4`
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes
