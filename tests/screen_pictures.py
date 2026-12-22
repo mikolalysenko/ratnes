@@ -511,7 +511,73 @@ def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT, extra_args=("--ppu
     return "pass"
 
 
+# PaddleTest.nes, by the source beside it (PaddleTest.asm): where ReadPaddle starts, and where the
+# NMI handler reads the port once more for the button.
+PADDLE_POLL = "C0BE"
+PADDLE_BUTTON = "C15A"
+
+
+def paddletest_value(trace, position):
+    """The value that PaddleTest has on its screen, by the controller's shift register.
+
+    ReadPaddle strobes, which starts a conversion, and reads the eight bits that the last one left:
+    https://www.nesdev.org/wiki/Arkanoid_controller. The handler's button read shifts them once a
+    frame. The main loop (`LDA Frame`, `CMP Frame`, `BEQ`) sees a new frame only if the NMI comes
+    between those two instructions, so one, two or more button reads can come before a poll.
+    """
+    latched, shifts, polled, shown = None, 0, None, None
+    for line in trace.splitlines():
+        at = line[:4]
+        if at == PADDLE_POLL:
+            if latched is not None:
+                behind = (1 << shifts) - 1 if position & 1 else 0
+                polled = ((latched << shifts) | behind) & 0xFF
+            latched, shifts = position >> 1, 0
+        elif at == PADDLE_BUTTON:
+            shifts += 1
+            shown = polled
+    return shown
+
+
+def _paddletest_block(rows, y):
+    """The first x and the colour of the coloured block that covers the line `y`."""
+    for x, colour in enumerate(rows[y]):
+        if max(colour) - min(colour) > 0x40:
+            return x, "green" if colour[1] > colour[0] else "red"
+    return None
+
+
+def check_paddletest(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
+    """The block follows the knob and turns green with the button; "ND" has its own place."""
+    seen = set()
+    for position, fire in ((0x62, False), (0x9B, True), (0xC4, False), (0xF2, True), (0x188, False)):
+        spec = "1:%d%s" % (position, "+" if fire else "")
+        args = ("--vaus", spec, "--trace")
+        got, err = _run_png_with_args(path, 40, extra_args=args, wall_timeout=wall_timeout, screen=True)
+        if err:
+            return err
+        value = paddletest_value(got[3], position)
+        if value is None or value == 0xFF:
+            return f"fail no value for position {position}"
+        # A sprite shows one line below its Y ($47); X is the value less $30, no lower than 0.
+        want = (max(0, value - 0x30), "green" if fire else "red")
+        if _paddletest_block(got[2], 0x47 + 4) != want:
+            return f"fail position {position}: block {_paddletest_block(got[2], 0x47 + 4)}, expected {want}"
+        seen.add(want[0])
+    if len(seen) < 4:
+        return f"fail the block stood in only {len(seen)} places"
+    got, err = _run_png_with_args(path, 40, wall_timeout=wall_timeout)
+    if err:
+        return err
+    if _paddletest_block(got[2], 0x47 + 4) is not None:
+        return "fail a block on the scale with nothing plugged in"
+    if not any(_paddletest_block(got[2], y) == (0x7D, "red") for y in range(0x47)):
+        return "fail no block above the scale with nothing plugged in"
+    return "pass"
+
+
 CHECKS = {
+    "PaddleTest3/PaddleTest.nes": check_paddletest,
     "MMC1_A12/mmc1_a12.nes": check_mmc1_a12,
     "dpcmletterbox/dpcmletterbox.nes": check_dpcmletterbox,
     "exram/mmc5exram.nes": check_mmc5exram,
