@@ -58,6 +58,21 @@ errors in seconds; when the lock is busy it has taken 4–7 minutes in practice,
 than running one proof per edit, and never run two `tools/prove.sh` calls for the same `NAME`
 at once).
 
+### Trying a proof while you write it
+
+```sh
+tools/builder.sh trial lift                                # one crate, all its proofs
+tools/builder.sh trial lift --only batch-owner --no-callees   # one function
+```
+
+`trial` runs the prover on one crate and keeps its caches on the builder, so only what an edit
+touches is proved again. On `crates/lift` the first run took 73 seconds, a run after an edit 14
+to 34, and one function 6; the hosted job takes several minutes for any edit. Names for `--only`
+are written as the compiler prints them, `batch-owner` and not `batch::owner`.
+
+A trial is **not** a verdict. It trusts its caches, does not link or check the theorem of the
+whole program, and does not look at the crates that use this one. Finish with `tools/prove.sh`.
+
 ### Reading a failure
 
 When a goal fails, the compiler prints the local context (`this-call`, `args`, `target`,

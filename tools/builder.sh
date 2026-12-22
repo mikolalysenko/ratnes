@@ -4,6 +4,7 @@
 #
 #   tools/builder.sh dev            # make dev   (unproved build, seconds)
 #   tools/builder.sh test           # make test  (unproved build + test suite)
+#   tools/builder.sh trial CRATE    # try one crate's proofs, with caches; no verdict
 #   tools/builder.sh run CMD ARG..  # any command inside the sandbox, at /ratnes
 #
 # tools/matrix.sh uses it to rerun every test ROM and update tests/expected.
@@ -33,7 +34,7 @@ if [[ ! $tree =~ ^[A-Za-z0-9._-]+$ || ! $dir =~ ^/[A-Za-z0-9._/-]+$ ]]; then
     exit 2
 fi
 if (( $# == 0 )); then
-    echo "usage: builder.sh (dev|fast|test|TARGET.. | run COMMAND [ARG ..])" >&2
+    echo "usage: builder.sh (dev|fast|test|TARGET.. | trial CRATE [ARG ..] | run COMMAND [ARG ..])" >&2
     exit 2
 fi
 limit=${RATNES_TIMEOUT:-900}
@@ -47,6 +48,9 @@ fi
 if [[ $1 == run ]]; then
     shift
     command=("$@")
+elif [[ $1 == trial ]]; then
+    shift
+    command=(python3 -B /ratnes/tools/trial.py "$@")
 else
     command=(make OUT=/work/build RATTLE=/rattle/rattle "$@")
 fi
