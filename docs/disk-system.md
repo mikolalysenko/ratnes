@@ -11,6 +11,7 @@ of your own.
 ```sh
 ratnes run GAME.fds --fds-bios FILE --frames 600 --png out.png
 ratnes run GAME.fds --fds-bios FILE --disk 900=0,960=2     # out at frame 900, side 2 in at 960
+ratnes run GAME.fds --fds-bios FILE --movie IN.rnm --save-disk AFTER.fds    # the disk as the game left it
 ratnes disk GAME.fds --fds-bios FILE --out GAME.nes        # one file with both, for every other command
 ```
 
@@ -20,6 +21,9 @@ that asks for the other side wants to see the drive empty first. The first side 
 A movie changes disks by its frames' command bits, as `.fm2` files name them: `4` takes the disk out or puts it in, and `8` goes on to the
 next side while the drive is empty. That is how FCEUmm was seen to behave. A movie says `fds 1` (`FDS 1` in an `.fm2`), and `--record` keeps the
 commands. The checksum in an `.fm2` is that of another file, so it needs `--force`.
+
+`--save-disk FILE` writes all sides as they are at the end, which can go in again. A power cycle in a movie leaves the disk and what was written
+to it as they are. `ratnes pipe` and `ratnes serve` take a `.fds` file with `--fds-bios` too, and `ratnes info` says how many sides one has.
 
 `.fds` files have [65,500 bytes a side](https://www.nesdev.org/wiki/FDS_file_format), with or without a 16-byte header, and
 leave out what lies between the blocks. `src/fds.rt` puts it back: 28,300 bits before the first block and 976 between two,
@@ -91,6 +95,7 @@ ratnes differs, it follows the page named:
 - `UNPINNED`: how long a drive takes to be ready and to go back; whether its head goes home as soon as the motor stops; the registers at
   power-on; whether bit 7 of `$4083` has the envelopes run faster or stop; which of the sound's units goes first and in which of 16 cycles;
   the upper half of `$4095`. The headers of the three modules have the rest.
-- Writing a changed disk back to a file isn't there yet. `ratnes pipe`, `serve` and `search` take
-  the converted image only.
+- `.fds` files leave out the CRCs and the gaps, so `--save-disk` loses a CRC that is wrong on purpose. On a side that was written to, a block
+  that is out of the usual order ends the side, as it is what is left of an older one.
+- `ratnes search` takes the converted image only.
 - The expansion connector on the adapter has nothing plugged in.

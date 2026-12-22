@@ -13,8 +13,8 @@ from fractions import Fraction
 
 import audio_checks
 from cart_helpers import BoardCase
-from fds_helpers import SIDE, block, crc_bits, disk_file, image, misc, player, reader, side_blocks, track
-from harness import STATECHECK, ratnes
+from fds_helpers import SIDE, block, crc_bits, disk_file, image, misc, player, reader, side_blocks, track, writer
+from harness import RATNES, STATECHECK, ines, ratnes
 
 PROGRAM = bytes((i * 7 + (i >> 8)) & 0xFF for i in range(8192))
 # A bit takes 224 periods of the clock that the CPU divides by 12.
@@ -437,6 +437,61 @@ class TestImages(FdsCase):
         self.assertIn("replayable: yes\n", found[0])
         self.assertIn("replayable: with a disk\n", found[1])
         self.assertIn("replayable: no (line 9: extra command bits 0x04 (FDS disk insert))\n", found[2])
+
+    def saved(self, sides, program, *more):
+        """The disk image that `--save-disk` leaves."""
+        disk, bios, _ = self.paths(sides, program=program)
+        out = os.path.join(self.dir.name, "after.fds")
+        done = ratnes("run", disk, "--fds-bios", bios, "--save-disk", out, *more)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(out, "rb") as f:
+            return f.read()
+
+    def test_saves_what_was_there(self):
+        """Blocks of every kind, one of them as long as they get, and more sides than one."""
+        full = [bytes(range(256)) * 100, b"\x80" * 1000, bytes(3)]
+        for sides in ([side_blocks(0, self.FILES), side_blocks(1), side_blocks(2, full)], [side_blocks(0)]):
+            self.assertEqual(self.saved(sides, reader(), "--frames", 2), disk_file(sides))
+
+    def test_saves_what_was_written(self):
+        """A block over an old one, at a bit that isn't the first of a byte, with the files behind it left alone."""
+        sides = [side_blocks(0, self.FILES), side_blocks(1)]
+        new = bytes(reversed(sides[0][0]))[:-1]
+        new = b"\x01" + new
+        want = disk_file([[new] + sides[0][1:], sides[1]])
+        self.assertNotEqual(want, disk_file(sides))
+        self.assertEqual(self.saved(sides, writer(new), "--frames", 60), want)
+        # A power cycle leaves the disk as it is. The program isn't ready to write again 3 frames later.
+        cut = self.movie("p.rnm", 43, {})
+        with open(cut) as f:
+            lines = f.read().split("\n")
+        lines[-4] = "f p ........ -"
+        with open(cut, "w") as f:
+            f.write("\n".join(lines))
+        self.assertEqual(self.saved(sides, writer(new), "--movie", cut, "--force"), want)
+
+    def test_older_blocks_end_a_side(self):
+        """After a block in the wrong place comes what a program meant to be gone, if it wrote to the side."""
+        sides = [side_blocks(0, self.FILES)]
+        got = self.saved(sides, writer(b"\x02\x00"), "--frames", 60)
+        self.assertEqual(got, disk_file([[]]))
+        got = self.saved(sides, writer(b"\x01" + bytes(55)), "--frames", 60)
+        self.assertEqual(got, disk_file([[b"\x01" + bytes(55)] + sides[0][1:]]))
+
+    def test_other_commands_take_disks(self):
+        sides = [side_blocks(0), side_blocks(1)]
+        disk, bios, _ = self.paths(sides)
+        self.assertEqual(ratnes("info", disk).stdout, b"format: disk\nsides: 2\n")
+        for command in ("pipe", "serve"):
+            self.assertNotEqual(ratnes(command, disk).returncode, 0)
+            done = subprocess.run([RATNES, command, disk, "--fds-bios", bios], input=b"", capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 0, (command, done.stderr))
+        cartridge = os.path.join(self.dir.name, "cartridge.nes")
+        with open(cartridge, "wb") as f:
+            f.write(ines(bytes(16384), bytes(8192)))
+        done = ratnes("run", cartridge, "--frames", 1, "--save-disk", disk)
+        self.assertIn(b"--save-disk", done.stderr)
+        self.assertNotEqual(done.returncode, 0)
 
     def loudness(self, writes, hertz):
         """The strength of one frequency, once Nintendo's 2 kHz filter has settled."""

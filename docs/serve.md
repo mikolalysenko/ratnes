@@ -7,8 +7,10 @@ input, manage savestate slots, and record `.rnm` movies without linking a
 windowing library into the verified program.
 
 ```sh
-ratnes serve ROM [--region ntsc|pal|dendy] [--movie-out FILE.rnm]
+ratnes serve ROM [--region ntsc|pal|dendy] [--movie-out FILE.rnm] [--fds-bios FILE]
 ```
+
+`ROM` can be a `.fds` disk image with `--fds-bios FILE` ([docs/disk-system.md](disk-system.md)).
 
 ## Frame envelope
 

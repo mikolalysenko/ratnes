@@ -1,0 +1,162 @@
+//! What becomes of a disk that a game has written to: it stays as it is when the console is switched off, and
+//! `--save-disk` makes a disk image of it, the other way round from `fds.rt`.
+//!
+//! - https://www.nesdev.org/wiki/FDS_file_format and https://www.nesdev.org/wiki/FDS_disk_format
+#![dialect(Rust)]
+
+use cart::Board;
+use cart::board::fds_drive::{HEAD, SIDE, WRITTEN};
+use nes::Nes;
+
+use crate::fds::{FILE_SIDE, block_length, file_size};
+
+/// The disks of a console and the side in its drive, across a power cycle.
+pub struct Kept {
+    written: Vec<u8>,
+    side: u8,
+}
+
+pub fn keep(nes: &Nes) -> Option<Kept> {
+    match &nes.cart.board {
+        Board::Fds(b) => Some(Kept { written: nes.cart.vram[WRITTEN..].to_vec(), side: b.drive.side }),
+        _ => None,
+    }
+}
+
+pub fn put_back(nes: &mut Nes, kept: Option<Kept>) {
+    if let Some(kept) = kept {
+        if nes.cart.vram.len() == WRITTEN + kept.written.len() {
+            nes.cart.vram[WRITTEN..].copy_from_slice(&kept.written);
+            nes.cart.insert_disk(kept.side);
+        }
+    }
+}
+
+/// The bits of a side, which the head meets one after the other.
+struct Bits {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Bits {
+    fn left(&self) -> usize {
+        self.bytes.len() * 8 - self.at
+    }
+
+    fn bit(&mut self) -> u8 {
+        let bit = (self.bytes[self.at / 8] >> (self.at % 8)) & 1;
+        self.at += 1;
+        bit
+    }
+
+    /// Goes past a gap and the mark that ends it.
+    fn find_block(&mut self) -> bool {
+        while self.left() > 0 {
+            if self.bit() != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `count` bytes from here on, which a program may have written at any bit.
+    fn bytes(&mut self, count: usize) -> Option<Vec<u8>> {
+        if self.left() < count * 8 {
+            return None;
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut byte = 0;
+            for place in 0..8 {
+                byte |= self.bit() << place;
+            }
+            out.push(byte);
+        }
+        Some(out)
+    }
+}
+
+/// Whether `kind` can be the block number `count` of a side: the disk's, how many files, and two for each file.
+fn in_order(kind: u8, count: usize) -> bool {
+    kind as usize == if count < 2 { count + 1 } else { 3 + count % 2 }
+}
+
+/// The blocks of a side, without gaps, marks and CRCs, or nothing if they don't fit in a file. On a side
+/// that was `written` to, what is left of older blocks can come after the last one, and ends it.
+fn side_of_file(bytes: Vec<u8>, written: bool) -> Option<Vec<u8>> {
+    let mut bits = Bits { bytes, at: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    let mut size = 0;
+    let mut count = 0;
+    while bits.find_block() {
+        let begin = bits.at;
+        let kind = match bits.bytes(1) {
+            Some(kind) => kind,
+            None => break,
+        };
+        let length = match block_length(&kind, size) {
+            Some(length) => length,
+            None => break,
+        };
+        if written && !in_order(kind[0], count) {
+            break;
+        }
+        bits.at = begin;
+        // Two more for the CRC, of which a file says nothing.
+        let block = match bits.bytes(length + 2) {
+            Some(block) => block,
+            None => break,
+        };
+        if kind[0] == 3 {
+            size = file_size(&block);
+        }
+        out.extend_from_slice(&block[..length]);
+        count += 1;
+    }
+    if out.len() > FILE_SIDE {
+        return None;
+    }
+    out.resize(FILE_SIDE, 0);
+    Some(out)
+}
+
+/// The disks as they are now, in a disk image with a header.
+fn disk_file(nes: &Nes) -> Option<Vec<u8>> {
+    let misc = &nes.cart.rom.misc;
+    let count = if misc.is_empty() { 0 } else { misc[0] as usize };
+    let mut out: Vec<u8> = b"FDS\x1A".to_vec();
+    out.push(count as u8);
+    out.resize(16, 0);
+    for side in 0..count {
+        let from = HEAD + side * SIDE;
+        let mut bytes = misc[from..from + SIDE].to_vec();
+        let mut written = false;
+        for i in 0..SIDE {
+            let change = nes.cart.vram[WRITTEN + from + i];
+            written |= change != 0;
+            bytes[i] ^= change;
+        }
+        out.extend_from_slice(&side_of_file(bytes, written)?);
+    }
+    Some(out)
+}
+
+/// `--save-disk FILE`.
+pub fn save(path: &str, nes: &Nes) -> bool {
+    if !crate::fds::has_drive(&nes.cart.rom) {
+        crate::say("ratnes: --save-disk needs a game on a disk\n");
+        return false;
+    }
+    let file = match disk_file(nes) {
+        Some(file) => file,
+        None => {
+            crate::say("ratnes: a side of the disk has more on it than a disk image can hold\n");
+            return false;
+        }
+    };
+    if std::fs::write(path, file).is_err() {
+        crate::say("ratnes: cannot write the disk image\n");
+        return false;
+    }
+    true
+}

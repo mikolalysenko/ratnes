@@ -114,3 +114,39 @@ def player(writes):
     program = bytearray(a.finish().ljust(8192, b"\xea"))
     program[0x1FFA:] = a.labels["end"].to_bytes(2, "little") + b"\0\xe0" + a.labels["end"].to_bytes(2, "little")
     return bytes(program)
+
+
+def writer(content):
+    """A program for the place of Nintendo's that writes `content`, a block of up to 255 bytes, where a disk has its
+    first one: from some 400 bits behind the old one's beginning on, and zeros up to there. Then it stops the motor."""
+    a = _Asm(0xE000)
+    a.sei(), a.cld(), a.ldx_imm(0xFF), a.txs()
+    for addr, value in ((0x4017, 0x40), (0x4023, 0x00), (0x4023, 0x83), (0x4025, 0x26), (0x4025, 0x25)):
+        a.lda_imm(value), a.sta_abs(addr)
+    a.label("busy")
+    a.lda_abs(0x4032), a.emit(0x29, 0x02), a.bne("busy")
+    a.lda_imm(0x21), a.sta_abs(0x4025)
+    # Each count of Y takes 1,796 cycles, which are 96 bits.
+    for name in ("one", "two"):
+        a.ldy_imm(149), a.lda_imm(0)
+        a.label(name)
+        a.emit(0x38), a.emit(0xE9, 0x01), a.bne(name)
+        a.emit(0x88), a.bne(name)
+    # The mark, the bytes, and the chip's CRC for two more. Bit 7 of $4030 asks for the next one.
+    a.lda_imm(0x80), a.sta_abs(0x4024), a.lda_imm(0x61), a.sta_abs(0x4025)
+    a.ldx_imm(0)
+    a.label("next")
+    a.lda_abs(0x4030), a.bpl("next")
+    a.emit(0xBD, 0x00, 0xE1), a.sta_abs(0x4024), a.inx()
+    a.emit(0xE0, len(content)), a.bne("next")
+    for name, control in (("last", 0x71), ("low", 0x71), ("high", 0x71), ("over", 0x21)):
+        a.label(name)
+        a.lda_abs(0x4030), a.bpl(name)
+        a.lda_imm(control), a.sta_abs(0x4025), a.sta_abs(0x4024)
+    a.lda_imm(0x26), a.sta_abs(0x4025)
+    a.label("end")
+    a.jmp("end")
+    program = bytearray(a.finish().ljust(0x100, b"\xea") + content)
+    program = bytearray(program.ljust(8192, b"\xea"))
+    program[0x1FFA:] = a.labels["end"].to_bytes(2, "little") + b"\0\xe0" + a.labels["end"].to_bytes(2, "little")
+    return bytes(program)
