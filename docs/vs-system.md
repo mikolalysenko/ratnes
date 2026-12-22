@@ -1,8 +1,8 @@
 # The Vs. System
 
 Nintendo's arcade board is close to a home console: the same CPU, an RGB PPU, and on the controller ports a panel with coin slots
-and switches. ratnes has the board's own ROM sockets as mapper 99 ([docs/boards.md](boards.md)), the panel, and the RGB PPUs. The
-protection chips and a second CPU are still missing: issue [#38](https://github.com/mikolalysenko/ratnes/issues/38).
+and switches. ratnes has the board's own ROM sockets as mapper 99 ([docs/boards.md](boards.md)), the panel, the RGB PPUs, and the
+protection chips. A second CPU is still missing: issue [#38](https://github.com/mikolalysenko/ratnes/issues/38).
 
 ## The panel
 
@@ -24,7 +24,7 @@ ratnes run GAME.nes --movie IN.fm2 --force                  # command 16 of a fr
 | `on` | None of these: a panel for an image whose header doesn't ask for one |
 
 It is a device beside the console, like the Arkanoid controller, so a savestate and a recording don't hold it, and `--panel` can't be used
-with them. `ratnes pipe`, `serve` and `search` have no panel yet: there the ports are a home console's.
+with them. `ratnes pipe` and `serve` have no panel yet: there the ports are a home console's. `search` refuses these images.
 
 ## The PPU
 
@@ -39,6 +39,31 @@ The four 2C05 have the colours of the 2C03. They have [PPUCTRL and PPUMASK the o
 [an identifier](https://www.nesdev.org/wiki/PPU_registers#2C05_identifier) in the bits of PPUSTATUS that other PPUs leave open. Nobody has read it from the chips: the
 values are what the games compare with. For the 2C05-02 that includes bit 5, the sprite overflow flag, so ratnes has that bit always set. The one game known to have a
 2C05-01 doesn't look, and `$1E` there is a guess (UNPINNED). The console model itself has none of this: the host gives it to each cycle in `Wires::ppu`.
+
+## The protection chips
+
+Three games by Namco have mapper 206 and beside it a chip that the game asks for numbers before it starts. Byte 13 of the header
+names it, and `Cart::fit_chip` puts it on the board (`crates/cart/src/board/paged_key.rt`).
+
+| Hardware type | Game | Chip |
+|---|---|---|
+| 1 | *Atari R.B.I. Baseball* | Marked 127 |
+| 2 | *TKO Boxing* | Marked 126 |
+| 3 | *Super Xevious* | Unknown |
+
+The 126 and the 127 are one circuit with different wiring: a shift register of 23 bits, in which bit 4 XOR bit 22 comes in at the bottom. A
+read of `$5E00` sets every bit, and a read of `$5E01` returns eight of them and moves the register on. A11 isn't decoded, so `$5600` and
+`$5601` do the same.
+
+- The 127 was [measured on a board](https://forums.nesdev.org/viewtopic.php?p=179715#p179715), which gave the polynomial and the addresses. Which
+  eight bits come out follows from the numbers: only one choice gives the 272 that we read off the photograph there.
+- The 126's eight bits were found in the same way, from the [32 numbers in the game](https://problemkaputt.de/everynes.htm#vssystemprotections). That it has
+  the 127's register is an inference, and those 32 numbers bear it out.
+- Of the chip in *Super Xevious* nobody knows more than [the game's two questions](https://problemkaputt.de/everynes.htm#vssystemprotections) and the answers it wants.
+  **This one is experimental**: ratnes gives those answers, and what it does at any other address or for any other question is made up.
+
+`UNPINNED`: the register at power-on, which both games set before they use it; that a write to the chip does nothing; whether reads of
+`$1E00` and `$1E01` reach it too, since nothing on the 127's board seems to tell it A14.
 
 ## What the panel is
 
@@ -59,4 +84,4 @@ The bits are those of [the wiki](https://www.nesdev.org/wiki/Vs._System#Register
 `UNPINNED`: how long the watchdog holds the reset line, which nothing on the board can tell; that the service button doesn't bounce. The
 coin counter at `$4020` has no effect that a program could see, and is left out.
 
-`tests/test_vs_panel.py` has programs that try all of this. No image of a game was at hand, so no game has been run.
+`tests/test_vs_panel.py` has programs that try all of this, and `tests/test_board_vs.py` the chips' numbers. No image of a game was at hand, so no game has been run.
