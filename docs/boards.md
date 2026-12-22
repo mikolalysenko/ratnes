@@ -290,6 +290,50 @@ lines of a write to `$8000-$FFFF` and ignore its data.
 - `tests/test_board_multi.py` checks the registers against the wiki; no test from hardware covers these
   boards.
 
+## The disk system's games on cartridges (`crates/cart/src/board/disk.rt`, `disk_write.rt`)
+
+Unlicensed cartridges of Famicom Disk System games, and two copies of *Super Mario Bros. 3* made of the same
+parts. One state (`Disk`), one specification (`specs/Disk.antt`) and one codec. A disk game was one program in
+RAM, so most of the ROM is at fixed places, a piece or two of it is banked, often at `$6000`, and a counter of
+CPU cycles stands in for the disk system's timer.
+
+| Mapper | What is banked | Interrupt |
+|---|---|---|
+| [40](https://www.nesdev.org/wiki/INES_Mapper_040) | 8 KiB at `$C000`, by a register at `$E000`; submapper 1 is a multicart with one more, which takes address lines | 4,096 cycles after it is enabled, for 4,096 |
+| [42](https://www.nesdev.org/wiki/INES_Mapper_042) | 8 KiB at `$6000`, 8 KiB of CHR and the mirroring | 24,576 cycles, for 8,192 |
+| [43](https://www.nesdev.org/wiki/INES_Mapper_043), [368](https://www.nesdev.org/wiki/NES_2.0_Mapper_368) | 8 KiB at `$C000`, by `$4022`, in a scrambled order; 43 has 2 KiB of ROM at `$5000`, and 368 a latch that can be read | 4,096 cycles |
+| [50](https://www.nesdev.org/wiki/INES_Mapper_050), [416](https://www.nesdev.org/wiki/NES_2.0_Mapper_416) | The same game by `$4020`; 416 is a multicart, with 50's registers in the mode for it | 4,096 cycles; 50's takes itself back like 40's |
+| [357](https://www.nesdev.org/wiki/NES_2.0_Mapper_357) | The same game on a multicart that picks by switches, here set to it | 4,096 cycles |
+| [142](https://www.nesdev.org/wiki/INES_Mapper_142), [56](https://www.nesdev.org/wiki/INES_Mapper_056) | Kaiser's KS202: 8 KiB at `$6000`, `$8000`, `$A000` and `$C000`; 56 has RAM at `$6000`, a high PRG line for each window, eight 1 KiB CHR banks and the mirroring beside it | 16 bits, counting up to the overflow |
+| [106](https://www.nesdev.org/wiki/INES_Mapper_106) | Four PRG and eight CHR banks and the mirroring, in 16 registers | 16 bits; it always runs, and stops at `$FFFF` by itself |
+| [108](https://www.nesdev.org/wiki/INES_Mapper_108) | 8 KiB at `$6000`, or 8 KiB of CHR, or both: four boards, one for each submapper | None |
+| [120](https://www.nesdev.org/wiki/INES_Mapper_120), [125](https://www.nesdev.org/wiki/INES_Mapper_125), [306](https://www.nesdev.org/wiki/NES_2.0_Mapper_306), [415](https://www.nesdev.org/wiki/NES_2.0_Mapper_415) | 8 KiB at `$6000`; 125 has RAM at `$C000` | None |
+| [304](https://www.nesdev.org/wiki/NES_2.0_Mapper_304) | 8 KiB at `$6000` | 5,750 cycles |
+| [535](https://www.nesdev.org/wiki/NES_2.0_Mapper_535) | 8 KiB at `$6000`; RAM at `$B800-$D7FF` | 7,560 cycles |
+| [302](https://www.nesdev.org/wiki/NES_2.0_Mapper_302), [305](https://www.nesdev.org/wiki/NES_2.0_Mapper_305) | Eight, or four, banks of 2 KiB from `$6000`. The fixed ones of 305 are in reverse order | None |
+| [307](https://www.nesdev.org/wiki/NES_2.0_Mapper_307), [522](https://www.nesdev.org/wiki/NES_2.0_Mapper_522) | An MMC3's pair of registers for two PRG banks; 307 also has one for each nametable | None |
+| [309](https://www.nesdev.org/wiki/NES_2.0_Mapper_309) | 8 KiB at `$8000`; RAM at `$6000` | None |
+| [312](https://www.nesdev.org/wiki/NES_2.0_Mapper_312) | 16 KiB at `$8000`, by a register at `$6000` | None |
+| [346](https://www.nesdev.org/wiki/NES_2.0_Mapper_346) | 32 KiB, by a write to one of two addresses | None |
+| [103](https://www.nesdev.org/wiki/INES_Mapper_103), [347](https://www.nesdev.org/wiki/NES_2.0_Mapper_347) | *Doki Doki Panic*, with RAM in the middle of the ROM: 103 has 16 KiB of it and can switch it off for reads; 347 has 8 KiB, and its banks are 3 KiB and 1 KiB | None |
+| [538](https://www.nesdev.org/wiki/NES_2.0_Mapper_538) | One register for the banks at `$6000` and `$8000` | None |
+| [539](https://www.nesdev.org/wiki/NES_2.0_Mapper_539) | 8 KiB at `$A000`, with RAM in six pieces over the ROM | None |
+| [548](https://www.nesdev.org/wiki/NES_2.0_Mapper_548) | 16 KiB at `$8000`, which waits in a latch until a second write | Asked for from 23,680 to 24,319 cycles |
+| [554](https://www.nesdev.org/wiki/NES_2.0_Mapper_554) | 8 KiB at `$6000` and 8 KiB of CHR, by reading certain addresses | None |
+
+- An iNES header has no submapper: 108's boards are told apart by the CHR memory and the mirroring, as its page
+  says. Nor can it declare 103's 16 KiB of RAM, so the mapper number does.
+- `UNPINNED`: the registers' values at power-on, but for those that the pages give (56's high lines, 106's PRG
+  banks, 346, 548), here 0; the address masks that the pages do not know, where a register answers only at the
+  address given; the lengths of 304's and 535's counters, which the pages take from another emulator, and
+  whether 304 has a working one at all; what a counter does when nobody answers its interrupt, unless the page
+  says so; the length of 548's; that a write to `$C000` answers the KS202's; three fixed banks of 416, taken from
+  mapper 50; the address lines of 539's RAM.
+- Not modelled: 357's switches, which only the disk game's position is for.
+- These cartridges have no sound chip, though many of the games still write to the disk system's.
+- `tests/test_board_disk.py` checks the registers, the RAM's places and the counters against the wiki; no test
+  from hardware covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.

@@ -138,6 +138,8 @@ pub enum Board {
     /// Multicarts and other boards that choose whole games: see `board::multi::multi_kind`.
     Multi(board::multi::Multi),
     Event(board::event::Event),
+    /// The disk system's games on cartridges: see `board::disk::disk_kind`.
+    Disk(board::disk::Disk),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -261,6 +263,20 @@ fn build_multi(rom: &Rom) -> Result<Board, CartError>
     let h = &rom.header;
     match board::multi::multi_kind(h.mapper, h.nes2, h.submapper, h.battery, rom.prg.len()) {
         Some(kind) => Ok(Board::Multi(board::multi::Multi::new(kind))),
+        None => build_disk(rom),
+    }
+}
+
+fn build_disk(rom: &Rom) -> Result<Board, CartError>
+    ensures sem { result ≡ specs.cart_new_disk rom.now }
+{
+    let h = &rom.header;
+    let vertical = match h.mirroring {
+        Mirroring::Vertical => true,
+        _ => false,
+    };
+    match board::disk::disk_kind(h.mapper, h.nes2, h.submapper, rom.chr.len(), vertical) {
+        Some(kind) => Ok(Board::Disk(board::disk::Disk::new(kind))),
         None => Err(CartError::UnsupportedMapper(h.mapper)),
     }
 }
@@ -276,6 +292,24 @@ fn chr_ram_beside_rom(mapper: u16) -> usize
 {
     // https://www.nesdev.org/wiki/INES_Mapper_077
     if mapper == 77 { 8192 } else { board::mmc3x::mmc3x_chr_ram(mapper) }
+}
+
+fn initial_prg_ram_len(rom: &Rom) -> usize
+    ensures sem { result ≡ specs.cart_new_prg_ram_len rom.now }
+{
+    let total = sat_add_usize(rom.header.prg_ram, rom.header.prg_nvram);
+    // Mapper 103 has two RAMs of 8 KiB, which iNES 1.0 cannot declare.
+    // https://www.nesdev.org/wiki/INES_Mapper_103
+    if rom.header.mapper == 103 && !rom.header.nes2 && total < 16384 {
+        16384
+    } else if !rom.trainer.is_empty() && total < 0x1200 {
+        // A 512-byte trainer loads at $7000-$71FF (offset 0x1000..0x1200 in PRG RAM).
+        // If a header declares a trainer with less than 0x1200 bytes of PRG RAM,
+        // back it with 8 KiB so the trainer is always loaded without panicking.
+        8192
+    } else {
+        total
+    }
 }
 
 fn initial_chr_ram_len(rom: &Rom) -> usize
@@ -346,6 +380,7 @@ fn ppu_read_chr(cart: &Cart, addr: u16) -> u8
         Board::Fcg(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Mmc3x(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         Board::Multi(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
+        Board::Disk(b) => b.ppu_read_chr(&cart.rom.chr, &cart.chr_ram, addr),
         _ => board::read_chr(&cart.rom.chr, &cart.chr_ram, 8192, 0, addr),
     }
 }
@@ -374,6 +409,7 @@ fn ppu_write_chr(board: &Board, chr: &[u8], chr_ram: &mut [u8], addr: u16, data:
         Board::Fcg(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Mmc3x(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         Board::Multi(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
+        Board::Disk(b) => b.ppu_write_chr(chr, chr_ram, addr, data),
         _ => board::write_chr(chr, chr_ram, 8192, 0, addr, data),
     }
 }
@@ -392,13 +428,7 @@ impl Cart {
             Ok(b) => b,
             Err(e) => return Err(e),
         };
-        let mut prg_ram_total = rom.header.prg_ram.saturating_add(rom.header.prg_nvram);
-        // A 512-byte trainer loads at $7000-$71FF (offset 0x1000..0x1200 in PRG RAM).
-        // If a header declares a trainer with less than 0x1200 bytes of PRG RAM,
-        // back it with 8 KiB so the trainer is always loaded without panicking.
-        if !rom.trainer.is_empty() && prg_ram_total < 0x1200 {
-            prg_ram_total = 8192;
-        }
+        let prg_ram_total = initial_prg_ram_len(&rom);
         let mut prg_ram = vec![0u8; prg_ram_total];
         let mut i: usize = 0;
         while i < rom.trainer.len() {
@@ -474,6 +504,7 @@ impl Cart {
             Board::Mmc3x(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Event(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
+            Board::Disk(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
         }
     }
 
@@ -497,6 +528,7 @@ impl Cart {
                 b.cpu_read_ack(addr, bus);
             }
             Board::Multi(b) => b.cpu_read_ack(addr, bus),
+            Board::Disk(b) => b.cpu_read_ack(addr),
             _ => {}
         }
     }
@@ -550,6 +582,7 @@ impl Cart {
             Board::Mmc3x(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Multi(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
             Board::Event(b) => b.cpu_write(&mut self.prg_ram, addr, data),
+            Board::Disk(b) => b.cpu_write(&mut self.prg_ram, addr, data),
             Board::Unrom180(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
             Board::Latch(b) => b.cpu_write(&self.rom.prg, &mut self.prg_ram, addr, data),
             Board::Paged(b) => {
@@ -578,6 +611,7 @@ impl Cart {
         match &self.board {
             Board::Txsrom(b) => b.ciram_index(addr),
             Board::Paged(b) => b.ciram_index(self.rom.header.mirroring, addr),
+            Board::Disk(b) => b.ciram_index(self.rom.header.mirroring, addr),
             _ => board::ciram_index(self.arrangement(), addr),
         }
     }
@@ -686,6 +720,7 @@ impl Cart {
             Board::Fcg(b) => b.cpu_clock(),
             Board::Mmc3x(b) => b.cpu_clock(),
             Board::Event(b) => b.cpu_clock(),
+            Board::Disk(b) => b.cpu_clock(),
             _ => {}
         }
     }
@@ -722,6 +757,7 @@ impl Cart {
             Board::Fcg(b) => b.irq(),
             Board::Mmc3x(b) => b.irq(),
             Board::Event(b) => b.irq(),
+            Board::Disk(b) => b.irq(),
             _ => false,
         }
     }
@@ -768,6 +804,7 @@ impl Cart {
             Board::Mmc3x(b) => b.arrangement(),
             Board::Multi(b) => b.arrangement(self.rom.header.mirroring),
             Board::Event(b) => b.arrangement(),
+            Board::Disk(b) => b.arrangement(self.rom.header.mirroring),
             _ => match self.rom.header.mirroring {
                 Mirroring::Horizontal => Arrangement::Horizontal,
                 Mirroring::Vertical => Arrangement::Vertical,

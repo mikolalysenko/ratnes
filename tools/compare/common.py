@@ -42,6 +42,9 @@ SUPPORTED_MAPPERS = frozenset({
     # Whole games at a time (crates/cart/src/board/multi.rt).
     15, 41, 46, 57, 58, 59, 60, 61, 62, 143, 177, 178, 188, 200, 201, 202, 203, 212, 213, 221,
     225, 226, 227, 228, 229, 230, 231, 234, 242, 255, 290,
+    # The disk system's games on cartridges (crates/cart/src/board/disk.rt).
+    40, 42, 43, 50, 56, 103, 106, 108, 120, 125, 142, 302, 304, 305, 306, 307, 309, 312, 346,
+    347, 357, 368, 415, 416, 522, 535, 538, 539, 548, 554,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).
