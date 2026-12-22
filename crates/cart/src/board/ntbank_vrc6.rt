@@ -1,0 +1,130 @@
+//! The VRC6's sound: two pulse channels and a sawtooth, added to one number of six bits.
+//! https://www.nesdev.org/wiki/VRC6_audio and http://kevtris.org/nes/vrcvi.txt
+//!
+//! A program can't read any of it back. It is state all the same, for what comes out depends on
+//! it, and it is in `Cart::vram`, like the 163's sound:
+//! - `vram[0..9]`: the three registers of each channel, $9000, $A000 and $B000 first;
+//! - `vram[9]`: $9003, which stops or speeds up all three;
+//! - `vram[10..19]`: for each channel its divider, low byte first, and its place in the wave;
+//! - `vram[19]`: the sawtooth's accumulator.
+//!
+//! A pulse channel's place counts up from 0 here, where the page has the chip count down from 15.
+//!
+//! UNPINNED: that all of it is 0 at power-on, and that the divider of a channel that is off goes on,
+//! which the page says of the sawtooth's.
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+
+/// Bytes of `Cart::vram` that the board uses.
+pub const VRC6_VRAM: usize = 20;
+const SPEED: usize = 9;
+const DIVIDERS: usize = 10;
+const LEVEL: usize = 19;
+
+/// What a channel's divider starts again from: twelve bits, of which $9003 can take away four or
+/// eight.
+pub fn vrc6_period(vram: &[u8], channel: usize) -> usize
+    requires inside { channel < 3 }
+    ensures small { result < 4096 }
+    ensures sem { result ≡ specs.vrc6_period vram.now channel }
+{
+    let low = vram_byte(vram, channel * 3 + 1) as usize;
+    let high = (vram_byte(vram, channel * 3 + 2) & 0x0F) as usize;
+    let period = high * 256 + low;
+    let speed = vram_byte(vram, SPEED);
+    if (speed & 0x04) != 0 {
+        period / 256
+    } else if (speed & 0x02) != 0 {
+        period / 16
+    } else {
+        period
+    }
+}
+
+/// The divider ran out: the channel's wave goes on by one. Each sixteenth step of a pulse and each
+/// fourteenth of the sawtooth begins it again; the sawtooth adds at every other one.
+fn vrc6_step(vram: &mut [u8], channel: usize)
+    requires inside { channel < 3 }
+    ensures sem { vram.new ≡ specs.vrc6_step vram.old channel }
+{
+    if (vram_byte(vram, channel * 3 + 2) & 0x80) != 0 {
+        let at = DIVIDERS + 2 + channel * 3;
+        let place = vram_byte(vram, at) & 0x0F;
+        if channel < 2 {
+            set_vram_flag(vram, at, (place + 1) & 0x0F);
+        } else if place >= 13 {
+            set_vram_flag(vram, at, 0);
+            set_vram_flag(vram, LEVEL, 0);
+        } else {
+            set_vram_flag(vram, at, place + 1);
+            if (place & 0x01) != 0 {
+                let sum = vram_byte(vram, LEVEL).wrapping_add(vram_byte(vram, 6) & 0x3F);
+                set_vram_flag(vram, LEVEL, sum);
+            }
+        }
+    }
+}
+
+fn vrc6_tick(vram: &mut [u8], channel: usize)
+    requires inside { channel < 3 }
+    ensures sem { vram.new ≡ specs.vrc6_tick vram.old channel }
+{
+    let at = DIVIDERS + channel * 3;
+    let left = vram_byte(vram, at + 1) as usize * 256 + vram_byte(vram, at) as usize;
+    let next = if left == 0 { vrc6_period(vram, channel) } else { left - 1 };
+    set_vram_flag(vram, at, (next & 0xFF) as u8);
+    set_vram_flag(vram, at + 1, (next / 256) as u8);
+    if left == 0 {
+        vrc6_step(vram, channel);
+    }
+}
+
+/// One CPU cycle.
+pub fn vrc6_clock(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.vrc6_clock vram.old }
+{
+    if (vram_byte(vram, SPEED) & 0x01) == 0 {
+        vrc6_tick(vram, 0);
+        vrc6_tick(vram, 1);
+        vrc6_tick(vram, 2);
+    }
+}
+
+/// A CPU write to $9000-$BFFF, whose lower two address bits are `low`. A channel that is turned off
+/// goes back to the beginning of its wave.
+pub fn vrc6_sound_write(vram: &mut [u8], block: usize, low: usize, data: u8)
+    ensures sem { vram.new ≡ specs.vrc6_sound_write vram.old block low «data» }
+{
+    if block >= 9 && block < 12 && low < 3 {
+        let channel = block - 9;
+        set_vram_flag(vram, channel * 3 + low, data);
+        if low == 2 && (data & 0x80) == 0 {
+            set_vram_flag(vram, DIVIDERS + 2 + channel * 3, 0);
+            if channel == 2 {
+                set_vram_flag(vram, LEVEL, 0);
+            }
+        }
+    } else if block == 9 && low == 3 {
+        set_vram_flag(vram, SPEED, data);
+    }
+}
+
+fn vrc6_pulse(vram: &[u8], channel: usize) -> u16
+    requires inside { channel < 2 }
+    ensures small { result < 16 }
+    ensures sem { result ≡ specs.vrc6_pulse vram.now channel }
+{
+    let duty = vram_byte(vram, channel * 3);
+    let on = (vram_byte(vram, channel * 3 + 2) & 0x80) != 0;
+    let place = vram_byte(vram, DIVIDERS + 2 + channel * 3);
+    let high = (duty & 0x80) != 0 || place as usize + (((duty >> 4) & 0x07) as usize) >= 15;
+    if on && high { (duty & 0x0F) as u16 } else { 0 }
+}
+
+/// What the chip gives its resistors: 0 to 61.
+pub fn vrc6_level(vram: &[u8]) -> u16
+    ensures sem { result ≡ specs.vrc6_level vram.now }
+{
+    vrc6_pulse(vram, 0) + vrc6_pulse(vram, 1) + (vram_byte(vram, LEVEL) >> 3) as u16
+}
