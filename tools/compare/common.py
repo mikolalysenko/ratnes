@@ -84,6 +84,8 @@ SUPPORTED_MAPPERS = frozenset({
     547,
     # Boards that choose tiles by what the PPU read (crates/cart/src/board/tilebank.rt).
     102, 284, 495, 560,
+    # A microcontroller (crates/cart/src/board/pic.rt).
+    355,
     # Second numbers of boards listed above.
     27, 39, 54, 109, 110, 128, 129, 130, 131, 135, 151, 160, 161, 179, 223, 224, 251, 301, 431,
 })
