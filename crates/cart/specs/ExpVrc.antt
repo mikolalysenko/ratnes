@@ -1,0 +1,347 @@
+-- Register semantics of the EXPERIMENTAL boards around a VRC4 or a VRC2. They say what ratnes does,
+-- which is what another emulator does: see `Exp.antt`. The chip itself is `vrc24_*` of `Boards.antt`.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use
+    bank_offset, ciram_index, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.Boards use
+    vrc24_arrangement, vrc24_chr_bank, vrc24_cpu_clock, vrc24_cpu_write_board, vrc24_irq, vrc24_new
+from Rattle.cart.specs.ExpMmc3 use exp_among, exp_same, exp_wide
+from Rattle.cart.types use
+    board-Arrangement as Arrangement, board-exp_vrc-ExpVrc as ExpVrc,
+    board-exp_vrc-ExpVrcKind as ExpVrcKind, board-vrc24-Vrc24 as Vrc24
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, get_or, leb, length, ltb, not,
+    set, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌∷◌, ◌||◌, []
+from native.List use get_elem?
+
+-- ---- Which board ----
+
+abbrev pub exp_vrc_kind : (mapper submapper : ℕ) → Option ExpVrcKind
+exp_vrc_kind mapper submapper =
+    cond (eqb mapper 559) (Some ExpVrcKind.M559)
+    (cond (eqb mapper 563)
+        (cond (eqb submapper 0) (Some ExpVrcKind.M563) (Some ExpVrcKind.M563One))
+    (cond (eqb mapper 565) (Some ExpVrcKind.M565)
+    (cond (eqb mapper 570) (Some ExpVrcKind.M570)
+    (cond (eqb mapper 571)
+        (cond (eqb submapper 1) (Some ExpVrcKind.M571One)
+        (cond (eqb submapper 2) (Some ExpVrcKind.M571Two) (Some ExpVrcKind.M571)))
+    (cond (eqb mapper 617)
+        (cond (eqb submapper 1) (Some ExpVrcKind.M617One) (Some ExpVrcKind.M617))
+    (cond (eqb mapper 635) (Some ExpVrcKind.M635) None))))))
+
+abbrev pub exp_vrc_new : ExpVrcKind → ExpVrc
+exp_vrc_new kind =
+    let chip = vrc24_new 23 true 1 in
+    let vrc : Vrc24 = record chip { prg_ram_enable = true } in
+    let outer : ℕ = elim kind [
+        ExpVrcKind.M559 ↦ 254
+        | _ ↦ 0
+    ] in
+    record {
+        kind = kind; vrc = vrc; outer = outer; tables = 0 ∷ 0 ∷ 1 ∷ 1 ∷ [];
+        on = false; pending = false; a12 = false; ticks = 0; count = 0;
+    }
+
+abbrev pub exp_vrc_is_563 : ExpVrcKind → Bool
+exp_vrc_is_563 kind =
+    elim kind [
+        ExpVrcKind.M563 ↦ true
+        | ExpVrcKind.M563One ↦ true
+        | _ ↦ false
+    ]
+
+abbrev pub exp_vrc_is_vrc2 : ExpVrcKind → Bool
+exp_vrc_is_vrc2 kind =
+    elim kind [
+        ExpVrcKind.M563 ↦ true
+        | ExpVrcKind.M563One ↦ true
+        | ExpVrcKind.M565 ↦ true
+        | _ ↦ false
+    ]
+
+abbrev pub exp_vrc_reset : ExpVrc → ExpVrc
+exp_vrc_reset b =
+    let cleared : ExpVrc = record b { outer = 0; on = false; pending = false; ticks = 0 } in
+    elim b.kind [
+        ExpVrcKind.M559 ↦ b
+        | ExpVrcKind.M565 ↦ b
+        | _ ↦ cleared
+    ]
+
+-- ---- PRG ----
+
+-- The 8 KiB page that the chip asks for in slot `s` of $8000-$FFFF. 559 has a register for $C000.
+abbrev pub exp_vrc_asks_prg : ExpVrc → (s : ℕ) → ℕ
+exp_vrc_asks_prg b s =
+    let third : Bool = elim b.kind [
+        ExpVrcKind.M559 ↦ eqb s 2
+        | _ ↦ false
+    ] in
+    cond third b.outer
+    (cond (eqb s 1) b.vrc.prg_bank1
+    (cond (eqb s 3) 255
+    (cond (cond (eqb s 2) b.vrc.prg_swap (not b.vrc.prg_swap)) b.vrc.prg_bank0 254)))
+
+-- 571: the chip's banks, or 32 KiB or 16 KiB without them.
+abbrev pub exp_vrc_page_571 : ExpVrc → (asked s : ℕ) → ℕ
+exp_vrc_page_571 b asked s =
+    let r = b.outer in
+    let large : Bool = elim b.kind [
+        ExpVrcKind.M571 ↦ not (eqb (bit_and r 6) 0)
+        | ExpVrcKind.M571One ↦ eqb (bit_and r 6) 6
+        | _ ↦ true
+    ] in
+    cond (not (eqb (bit_and r 32) 0))
+        (exp_among asked (cond (not (eqb (bit_and r 16) 0)) 31 15) (r * 2))
+    (cond large (exp_wide (r / 2) s) (exp_same r s))
+
+-- The 8 KiB page in slot `s` of $8000-$FFFF.
+abbrev pub exp_vrc_page : ExpVrc → (s : ℕ) → ℕ
+exp_vrc_page b s =
+    let r = b.outer in
+    let asked = exp_vrc_asks_prg b s in
+    let own = exp_vrc_page_571 b asked s in
+    let far = bit_or (bit_and asked 15) (cond (not (eqb (bit_and asked 16) 0)) 112 32) in
+    elim b.kind [
+        ExpVrcKind.M559 ↦ bit_and asked 31
+        | ExpVrcKind.M565 ↦ bit_and asked 31
+        | ExpVrcKind.M563 ↦ exp_among asked 31 (r * 16)
+        | ExpVrcKind.M563One ↦ exp_among asked (cond (not (eqb (bit_and r 2) 0)) 31 15) (r * 16)
+        | ExpVrcKind.M570 ↦ exp_among asked 15 (r * 16)
+        | ExpVrcKind.M571 ↦ own
+        | ExpVrcKind.M571One ↦ own
+        | ExpVrcKind.M571Two ↦ own
+        | ExpVrcKind.M617 ↦ exp_among asked (cond (not (eqb (bit_and r 4) 0)) 31 15) (r * 16)
+        | ExpVrcKind.M617One ↦ exp_among asked (cond (not (eqb (bit_and r 2) 0)) 31 15) (r * 16)
+        | ExpVrcKind.M635 ↦ exp_among far (cond (eqb (bit_and r 14) 4) 127 15) (r * 8)
+    ]
+
+-- ---- RAM ----
+
+abbrev pub exp_vrc_ram_enabled : ExpVrc → (size : ℕ) → Bool
+exp_vrc_ram_enabled b size = exp_vrc_is_vrc2 b.kind || b.vrc.prg_ram_enable || leb 8192 size
+
+abbrev pub exp_vrc_read_ram : ExpVrc → (prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+exp_vrc_read_ram b prg_ram addr =
+    cond (exp_vrc_is_vrc2 b.kind && eqb (length prg_ram) 0)
+        (cond (ltb addr 28672) (Some b.vrc.microwire_latch) None)
+    (cond (exp_vrc_ram_enabled b (length prg_ram)) (read_prg_ram prg_ram addr) None)
+
+abbrev pub exp_vrc_cpu_read : ExpVrc → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+exp_vrc_cpu_read b prg prg_ram addr =
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0) None
+            (get_elem? prg (bank_offset (length prg) 8192 (exp_vrc_page b (bit_and (addr / 8192) 3)) addr)))
+    (cond (leb 24576 addr) (exp_vrc_read_ram b prg_ram addr) None)
+
+-- ---- Registers ----
+
+-- Which of the chip's four registers an address picks.
+abbrev pub exp_vrc_register : ExpVrc → (addr : ℕ) → ℕ
+exp_vrc_register b addr =
+    let r = b.outer in
+    let apart = not (eqb (bit_and r 16) 0) in
+    let crossed = eqb (bit_and r 48) 32 in
+    let first : ℕ = elim b.kind [
+        ExpVrcKind.M559 ↦ 1024
+        | ExpVrcKind.M563 ↦ 1
+        | ExpVrcKind.M563One ↦ 1
+        | ExpVrcKind.M570 ↦ 1
+        | ExpVrcKind.M565 ↦ 8
+        | ExpVrcKind.M571 ↦ cond apart 8 4
+        | ExpVrcKind.M571One ↦ cond apart 8 4
+        | ExpVrcKind.M571Two ↦ cond apart 8 4
+        | ExpVrcKind.M617 ↦ 5
+        | ExpVrcKind.M617One ↦ 5
+        | ExpVrcKind.M635 ↦ cond crossed 10 5
+    ] in
+    let second : ℕ = elim b.kind [
+        ExpVrcKind.M559 ↦ 2048
+        | ExpVrcKind.M563 ↦ 2
+        | ExpVrcKind.M563One ↦ 2
+        | ExpVrcKind.M570 ↦ 2
+        | ExpVrcKind.M565 ↦ 4
+        | ExpVrcKind.M571 ↦ cond apart 4 8
+        | ExpVrcKind.M571One ↦ cond apart 4 8
+        | ExpVrcKind.M571Two ↦ cond apart 4 8
+        | ExpVrcKind.M617 ↦ 10
+        | ExpVrcKind.M617One ↦ 10
+        | ExpVrcKind.M635 ↦ cond crossed 5 10
+    ] in
+    cond (not (eqb (bit_and addr second) 0)) 2 0 + cond (not (eqb (bit_and addr first) 0)) 1 0
+
+-- The register beside a VRC4, at the one address of $9000-$9FFF that the chip has no use for.
+abbrev pub exp_vrc_write_beside : ExpVrc → (addr byte : ℕ) → ExpVrc
+exp_vrc_write_beside b addr byte =
+    let low : ExpVrc = record b { outer = bit_and addr 255 } in
+    let first = cond (eqb (bit_and b.outer 1) 0) low b in
+    let fourth = cond (eqb (bit_and b.outer 8) 0) low b in
+    elim b.kind [
+        ExpVrcKind.M559 ↦
+            cond (not (eqb (bit_and addr 4) 0))
+                (record b { tables = set b.tables (bit_and addr 3) (bit_and byte 1) })
+                (record b { outer = byte })
+        | ExpVrcKind.M571 ↦ first
+        | ExpVrcKind.M571One ↦ first
+        | ExpVrcKind.M635 ↦ first
+        | ExpVrcKind.M617 ↦ fourth
+        | ExpVrcKind.M617One ↦ fourth
+        | _ ↦ b
+    ]
+
+-- The interrupt registers of 563 and 565 at $F000-$FFFF.
+abbrev pub exp_vrc_write_irq : ExpVrc → (addr byte : ℕ) → ExpVrc
+exp_vrc_write_irq b addr byte =
+    let quiet : ExpVrc = record b { pending = false } in
+    let five = bit_and addr 28 in
+    let two = bit_and addr 12 in
+    cond (exp_vrc_is_563 b.kind)
+        (cond (eqb five 8) (record quiet { on = true; ticks = 0 })
+        (cond (eqb five 12) (record quiet { on = false })
+        (cond (eqb five 24) (record quiet { outer = byte })
+        (cond (eqb five 28) (record quiet { ticks = 0 }) quiet))))
+    (cond (eqb two 0) (record b { count = byte; ticks = 0; pending = false })
+    (cond (eqb two 4) (record b { on = not (eqb (bit_and byte 1) 0) }) b))
+
+-- The registers at $8000-$FFFF.
+abbrev pub exp_vrc_write_high : ExpVrc → (addr byte : ℕ) → ExpVrc
+exp_vrc_write_high b addr byte =
+    let register = exp_vrc_register b addr in
+    let at_9000 = leb 36864 addr && ltb addr 40960 in
+    let lines : ℕ = elim b.kind [
+        ExpVrcKind.M559 ↦ cond (leb 45056 addr && not (eqb (bit_and addr 1024) 0)) (byte / 16) byte
+        | _ ↦ byte
+    ] in
+    cond (exp_vrc_is_vrc2 b.kind && leb 61440 addr) (exp_vrc_write_irq b addr byte)
+    (cond (exp_vrc_is_vrc2 b.kind && at_9000)
+        (record b { vrc = record b.vrc { mirroring = bit_and byte 1 } })
+    (cond (at_9000 && eqb register 3) (exp_vrc_write_beside b addr byte)
+        (record b {
+            vrc = vrc24_cpu_write_board b.vrc [] (32768 + bit_and addr 28672 + register) lines
+        })))
+
+-- The registers below $8000.
+abbrev pub exp_vrc_write_low : ExpVrc → (addr byte : ℕ) → ExpVrc
+exp_vrc_write_low b addr byte =
+    let page = bit_and addr 61440 in
+    let latched : ExpVrc =
+        cond (eqb page 24576)
+            (record b { vrc = record b.vrc { microwire_latch = bit_and byte 1 } }) b in
+    let low : ExpVrc = record b { outer = bit_and addr 255 } in
+    elim b.kind [
+        ExpVrcKind.M563 ↦ latched
+        | ExpVrcKind.M563One ↦ latched
+        | ExpVrcKind.M565 ↦ latched
+        | ExpVrcKind.M570 ↦ cond (eqb page 20480) low b
+        | ExpVrcKind.M571Two ↦ cond (eqb page 28672) low b
+        | _ ↦ b
+    ]
+
+-- Whether a write at $6000-$7FFF goes to a register instead of the RAM.
+abbrev pub exp_vrc_takes : ExpVrc → (addr : ℕ) → Bool
+exp_vrc_takes b addr =
+    elim b.kind [
+        ExpVrcKind.M571Two ↦ leb 28672 addr
+        | _ ↦ false
+    ]
+
+abbrev pub exp_vrc_cpu_write_board : ExpVrc → (addr byte : ℕ) → ExpVrc
+exp_vrc_cpu_write_board b addr byte =
+    cond (leb 32768 addr) (exp_vrc_write_high b addr byte) (exp_vrc_write_low b addr byte)
+
+abbrev pub exp_vrc_cpu_write_ram : ExpVrc → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+exp_vrc_cpu_write_ram b prg_ram addr byte =
+    cond (ltb addr 32768 && leb 24576 addr && not (exp_vrc_takes b addr)
+            && exp_vrc_ram_enabled b (length prg_ram))
+        (write_prg_ram prg_ram addr byte)
+        prg_ram
+
+-- ---- CHR and nametables ----
+
+-- The 1 KiB page of CHR where the chip asks for `asked`.
+abbrev pub exp_vrc_tile : ExpVrc → (asked : ℕ) → ℕ
+exp_vrc_tile b asked =
+    let r = b.outer in
+    let own = exp_among asked (cond (not (eqb (bit_and r 16) 0)) 255 127) (r * 16) in
+    let far = bit_or (bit_and asked 127) (cond (not (eqb (bit_and asked 128) 0)) 896 0) in
+    elim b.kind [
+        ExpVrcKind.M559 ↦ asked
+        | ExpVrcKind.M565 ↦ asked
+        | ExpVrcKind.M563 ↦ exp_among asked 255 (r * 128)
+        | ExpVrcKind.M563One ↦ exp_among asked (cond (not (eqb (bit_and r 2) 0)) 255 127) (r * 128)
+        | ExpVrcKind.M570 ↦
+            cond (not (eqb (bit_and r 3) 0))
+                (bit_or (bit_or (bit_and asked 255) 512) (bit_and r 2 * 128)) asked
+        | ExpVrcKind.M571 ↦ own
+        | ExpVrcKind.M571One ↦ own
+        | ExpVrcKind.M571Two ↦ own
+        | ExpVrcKind.M617 ↦ exp_among asked (cond (not (eqb (bit_and r 2) 0)) 127 255) (r * 128)
+        | ExpVrcKind.M617One ↦
+            exp_among asked (cond (not (eqb (bit_and r 1) 0)) 127 255)
+                (bit_or (bit_and (r * 256) 256) (bit_and (r * 64) 128))
+        | ExpVrcKind.M635 ↦ exp_among far (cond (eqb (bit_and r 14) 0) 1023 127) (r * 64)
+    ]
+
+abbrev pub exp_vrc_ppu_read_chr : ExpVrc → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+exp_vrc_ppu_read_chr b chr chr_ram addr =
+    read_chr chr chr_ram 1024 (exp_vrc_tile b (vrc24_chr_bank b.vrc addr)) addr
+
+abbrev pub exp_vrc_ppu_write_chr :
+    ExpVrc → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+exp_vrc_ppu_write_chr b chr chr_ram addr byte =
+    write_chr chr chr_ram 1024 (exp_vrc_tile b (vrc24_chr_bank b.vrc addr)) addr byte
+
+abbrev pub exp_vrc_arrangement : ExpVrc → Arrangement
+exp_vrc_arrangement b = vrc24_arrangement b.vrc
+
+-- Where a nametable address falls in the console's 2 KiB. 559 has a register for each.
+abbrev pub exp_vrc_ciram_index : ExpVrc → (addr : ℕ) → ℕ
+exp_vrc_ciram_index b addr =
+    let page = get_or b.tables (bit_and (addr / 1024) 3) 0 in
+    elim b.kind [
+        ExpVrcKind.M559 ↦ bit_and page 1 * 1024 + bit_and addr 1023
+        | _ ↦ ciram_index (exp_vrc_arrangement b) addr
+    ]
+
+-- ---- Clocks ----
+
+abbrev pub exp_vrc_irq : ExpVrc → Bool
+exp_vrc_irq b = b.pending || vrc24_irq b.vrc
+
+-- 565: the counter goes up in the 64th cycle of each 112, and interrupts when it gets to 0.
+abbrev pub exp_vrc_clock_565 : ExpVrc → ExpVrc
+exp_vrc_clock_565 b =
+    let ticks = (b.ticks + 1) % 256 in
+    let next = (b.count + 1) % 256 in
+    let first = eqb ticks 64 in
+    cond b.on
+        (record b {
+            ticks = cond (eqb ticks 112) 0 ticks;
+            count = cond first next b.count;
+            pending = cond (first && eqb next 0) true b.pending;
+        })
+        (record b { ticks = 0; pending = false })
+
+abbrev pub exp_vrc_cpu_clock : ExpVrc → ExpVrc
+exp_vrc_cpu_clock b =
+    let clocked : ExpVrc = record b { vrc = vrc24_cpu_clock b.vrc } in
+    elim b.kind [
+        ExpVrcKind.M563 ↦ b
+        | ExpVrcKind.M563One ↦ b
+        | ExpVrcKind.M565 ↦ exp_vrc_clock_565 b
+        | _ ↦ clocked
+    ]
+
+-- 563: each sixteenth fall of A12 interrupts, two lines of the picture.
+abbrev pub exp_vrc_ppu_addr : ExpVrc → (addr : ℕ) → ExpVrc
+exp_vrc_ppu_addr b addr =
+    let high = not (eqb (bit_and addr 4096) 0) in
+    let fell = exp_vrc_is_563 b.kind && b.a12 && not high in
+    let ticks = bit_and ((b.ticks + 1) % 256) 15 in
+    record b {
+        a12 = high;
+        ticks = cond fell ticks b.ticks;
+        pending = cond (fell && b.on && eqb ticks 0) true b.pending;
+    }
