@@ -64,7 +64,8 @@ def lfsr_step(shift, mode):
 
 
 def trigger_half_frame(cmds):
-    """Issues an immediate quarter+half frame clock via $4017 = $80 (assumes even parity)."""
+    """A quarter and half frame clock by $4017 = $80, on the second cycle after it at even parity;
+    the counter's reset is on the third."""
     cmds.extend(["w 4017 80", "c 3"])
 
 
@@ -172,7 +173,7 @@ class ApuPowerAndStatusTests(unittest.TestCase):
 class LengthCounterTests(unittest.TestCase):
     def test_all_32_length_table_entries(self):
         # For each entry L, enable pulse1 with halt=0, load L, then clock
-        # half-frames via $4017=$80 (immediate clock on cycle 3).
+        # half-frames via $4017=$80 (its clock is on cycle 2).
         # After L clocks the counter reaches 0.
         for idx, expected in enumerate(LENGTH_TABLE):
             cmds = [
@@ -185,7 +186,7 @@ class LengthCounterTests(unittest.TestCase):
             # Wait to align to even parity before writing $4017 (currently odd).
             cmds.append("c 1")
             for _ in range(expected - 1):
-                cmds.extend(["w 4017 80", "c 4"])  # 3 to clock + 1 for even parity
+                cmds.extend(["w 4017 80", "c 4"])  # 3 to the reset + 1 for even parity
             cmds.append("r")
             cmds.extend(["w 4017 80", "c 3", "r"])
             out = run_apu(cmds)
@@ -210,10 +211,10 @@ class LengthCounterTests(unittest.TestCase):
         cmds_zero = [
             "w 4015 01",
             "w 4000 10",  # halt=0
-            "w 4017 80",  # immediate clock in 3 cycles
-            "c 2",
-            "w 4003 18",  # index 3 -> length 2; races cycle 3's half-frame clock
+            "w 4017 80",  # its clock is in 2 cycles
             "c 1",
+            "w 4003 18",  # index 3 -> length 2; races cycle 2's half-frame clock
+            "c 2",
             "r",
             "c 1",        # align even (total cycles = 4)
             "w 4017 80",
@@ -235,8 +236,8 @@ class LengthCounterTests(unittest.TestCase):
             "w 4017 80",
             "c 3",        # 2 -> 1
             "c 1",        # align even
-            "w 4017 80",  # clock in 3 cycles
-            "c 2",
+            "w 4017 80",  # clock in 2 cycles
+            "c 1",
             "w 4003 08",  # try reload 254 on exact same cycle as half-frame
             "c 1",
             "r",
@@ -499,8 +500,8 @@ class TriangleTests(unittest.TestCase):
             "w 400B 08",  # load length, set linear reload flag
             "c 1",        # flush length
             "c 1",        # align even
-            "w 4017 80",  # load linear counter on cycle 3
-            "c 3",
+            "w 4017 80",  # load linear counter on cycle 2
+            "c 2",
             "trace 128",  # 32 steps * 4 cycles
         ]
         events = parse_trace(run_apu(cmds))
@@ -670,7 +671,7 @@ class FrameCounterTests(unittest.TestCase):
         )
 
     def _test_5step_no_irq_and_clocks(self, pal, q2, q5):
-        # Write $4017=$80 (takes effect in 3 cycles, emits immediate clock).
+        # Write $4017=$80 (resets the counter in 3 cycles and clocks the units in 2).
         # Load length=2 after that, then check q2 (2->1) and q5 (1->0) and no IRQ.
         cmds = [
             "w 4017 80",
@@ -704,14 +705,16 @@ class FrameCounterTests(unittest.TestCase):
         self._test_5step_no_irq_and_clocks(pal=True, q2=16627, q5=41565)
 
     def test_4017_write_delay_both_parities(self):
-        # Even parity (immediately after power-on): immediate clock happens on cycle 3.
+        # Even parity (immediately after power-on): the reset is on cycle 3, and the clocks of
+        # bit 7 are one cycle before it, on cycle 2. Read off the 2A03's transistor netlist.
+        # https://www.nesdev.org/wiki/APU_Frame_Counter
         even_out = run_apu([
             "w 4015 01",
             "w 4000 10",  # halt=0
             "w 4003 18",  # length=2
             "c 2",        # flush length, stay on even parity
             "w 4017 80",  # even parity -> delay 3
-            "c 2",
+            "c 1",
             "r",          # not clocked yet
             "c 1",
             "r",          # clocked (2->1)
@@ -727,7 +730,7 @@ class FrameCounterTests(unittest.TestCase):
             "w 4003 0F",  # start=1
             "c 2",        # even parity, enters duty step 1
             "w 4017 80",
-            "c 2",
+            "c 1",
             "lv",
             "c 1",
             "lv",
@@ -743,13 +746,32 @@ class FrameCounterTests(unittest.TestCase):
             "w 4003 0F",
             "c 3",        # odd parity, enters duty step 1
             "w 4017 80",
-            "c 3",
+            "c 2",
             "lv",
             "c 1",
             "lv",
         ])
         self.assertEqual(parse_levels(odd_env[0])[0], 0)
         self.assertEqual(parse_levels(odd_env[1])[0], 15)
+
+    def test_4017_clock_that_meets_a_step_counts_once(self):
+        """A write whose clock falls on the sequence's own half-frame step clocks the units once;
+        the next one a write can make, two cycles later, counts as well, and one two cycles before
+        resets the counter ahead of the step. blargg's test_apu_2 needs the first
+        (https://forums.nesdev.org/viewtopic.php?t=11174). Steps at 29829 (NTSC) and 33253 (PAL)."""
+        for pal, step in ((False, 29829), (True, 33253)):
+            for ahead, left in ((-2, 2), (0, 2), (2, 1)):
+                out = run_apu([
+                    "w 4017 00", "c 3",        # The counter is at 0, at odd parity.
+                    f"c {step + ahead - 40}",
+                    "w 4015 01", "w 4000 10",
+                    "w 4003 28",               # Length 4.
+                    "c 38",
+                    "w 4017 80", "c 2", "c 2",  # Its clock is at step + ahead, its reset one later.
+                ] + ["r"] + ["c 1", "w 4017 80", "c 4", "r"] * 3, pal=pal)
+                with self.subTest(pal=pal, ahead=ahead):
+                    # Bit 0: the length is not 0. Bit 6 is the frame interrupt of the first sequence.
+                    self.assertEqual([int(v, 16) & 1 for v in out], [1] * (1 + left) + [0] * (3 - left))
 
     def test_4017_inhibit_clears_irq(self):
         out = run_apu([
