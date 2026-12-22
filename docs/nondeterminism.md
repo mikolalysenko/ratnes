@@ -82,6 +82,20 @@ differences that ratnes currently fixes to the commonest NTSC console:
   reproduces the sixteen NTSC rates). [`CPU_power_up_state`](https://www.nesdev.org/wiki/CPU_power_up_state)
   has "0? (revision-dependent?)" for the LFSR at power and "?" after a reset, so another revision
   may keep its count through a reset. `UNPINNED` but for its parity.
+- The secondary OAM address at power-on (`SpriteState::oam2_addr`, which starts at 0). Nothing sets it
+  before the first rendered line, and that line copies OAM row 0 over the row it names, the same
+  corruption that [turning rendering off](https://www.nesdev.org/wiki/PPU_errata) in the middle of a
+  line causes. In a switch-level simulation of the [Visual 2C02](https://www.nesdev.org/wiki/Visual_2C02)
+  netlist the counter came up as 3; a program that loaded OAM and then turned rendering on for the
+  first time during vblank lost sprites 6 and 7 to copies of sprites 0 and 1, in all four clock
+  alignments, and one that had rendered a frame before loading OAM lost nothing. With 0 the copy
+  changes nothing, so ratnes never shows it. `UNPINNED`: the value on a console is not known.
+- When a PPU register is sampled within the CPU cycle. ratnes reads every register at one instant
+  (`read_at` in `crates/nes/src/clock.rt`). With the 2A03 and 2C02 netlists run as one console, 960
+  reads of `$2004` during sprite evaluation (240 in each clock alignment) all agree with ratnes if
+  that register is read one master clock earlier than the `$2002` flags. This moves a read by a dot
+  in one alignment of four, and not in the default one. `UNPINNED`; the other registers are not
+  measured yet.
 - `SH*` (`$93`/`$9B`/`$9C`/`$9E`/`$9F`) high-byte corruption formula (AND with `A & X & (H + 1)`).
 - `$4016`/`$4017` open-bus upper 3 bits (bits 7–5 open bus, bits 4–0 driven).
 - Dendy clone UA6527P / UM6561xx-2 DMC status bit cleared 1 APU cycle later than on RP2A03
