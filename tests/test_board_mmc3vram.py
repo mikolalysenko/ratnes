@@ -1,7 +1,8 @@
 """Tests for the MMC3 boards with more than CHR ROM for the PPU (`crates/cart/src/board/mmc3vram.rt`).
 
 Each row gives register writes and what they must select, worked out from the register tables of
-mappers 269, 356, 512 and 45 on the wiki. They pin those texts, not a console.
+mappers 269, 356, 512 and 45 on the wiki. They pin those texts, not a console. The rows of 555
+are what the program on its cartridge needs.
 """
 import functools
 import subprocess
@@ -67,6 +68,12 @@ ROWS = [
     (356, turn6(0x80, 0x40) + ";w 6001 00;" + turn6(0, 0x80, 0x2F, 0), up(128, PRG), CHR),
     (512, "", low(PRG, 31, 0), CHR),
     (512, "w 4100 01", low(PRG, 31, 0), CHR),
+    (555, "", low(PRG, 7, 0), CHR),
+    (555, "w 5800 08", low(PRG, 7, 0), CHR),
+    (555, "w 5800 09", low(PRG, 15, 0), CHR),
+    (555, "w 5800 0B", low(PRG, 31, 0), CHR[:5] + [0, 0, 0]),
+    (555, "w 5800 0F", up(32, low(PRG, 31, 0)), up(128, CHR)),
+    (555, "w 5BFF 0F;w 5C00 08;w 57FF 08;w 4800 08", up(32, low(PRG, 31, 0)), up(128, CHR)),
 ]
 
 
@@ -74,7 +81,7 @@ class Mmc3VramBoard(BoardCase):
     def image(self, mapper, **more):
         if mapper == 269:
             return nes2(program_with_tiles(), b"", mapper=269, **more)
-        prg, chr_pages = {356: (256, 512), 512: (32, 128)}[mapper]
+        prg, chr_pages = {356: (256, 512), 512: (32, 128), 555: (64, 256)}[mapper]
         more.setdefault("chr_ram_shift", 7)
         return nes2(prg_rom(prg), patterns(chr_pages), mapper=mapper, **more)
 
@@ -132,9 +139,34 @@ class Mmc3VramBoard(BoardCase):
             got = self.run_cmds(self.image(512, prg_ram_shift=7), MMC3 + [writes, "pr 0000"])
             self.assertEqual(got, ["00" if ram else "10"], writes)
 
+    def test_555_chr_ram(self):
+        """As on TQROM: 1 KiB pages of 8 KiB, by the MMC3's lines."""
+        page = "w 8000 02;w 8001 %02X"
+        cmds = MMC3 + ["w 5800 0B", page % 0x43, "pw 1000 5A", page % 0x44, "pw 1000 A5", page % 0x4B, "pr 1000",
+                       page % 0x04, "pr 1000;pw 1000 77;pr 1000", "w 5800 0F", page % 0x43, "pr 1000"]
+        self.assertEqual(self.run_cmds(self.image(555), cmds), ["5A", "04", "04", "C3"])
+
+    def test_555_ram(self):
+        """2 KiB at $5000, apart from the 8 KiB at $6000 and from the MMC3's switch."""
+        cmds = ["w A001 80;w 5000 11;w 57FF 22;w 6000 33;w 67FF 44", "r 5000;r 57FF;r 6000;r 67FF",
+                "w A001 00;w 5000 55", "r 5000;r 6000;r 4FFF;r 5C00"]
+        got = self.run_cmds(self.image(555, prg_ram_shift=8), cmds)
+        self.assertEqual(got, ["11", "22", "33", "44", "55", "--", "--", "--"])
+
+    def test_555_timer(self):
+        """Bit 7 of $5A00 when the time is up; the desk's two bits are 0. Bit 3 of $5800 low clears it."""
+        due = 0x28000000
+        steps, rest = divmod(due - 1, 1000000)
+        run = ["clk 1000000"] * steps + ["clk %d" % rest]
+        cmds = ["clk 1000;r 5A00;w 5800 08"] + run + ["r 5A00;clk 1;r 5A00;w 5800 09;r 5A00;clk 1000;r 5A00"]
+        cmds += ["w 5800 00;r 5A00;clk 1;r 5A00;w 5800 08;clk 1000;r 5A00"]
+        got = self.run_cmds(self.image(555), cmds)
+        self.assertEqual(got, ["58", "58", "D8", "D8", "D8", "D8", "58", "58"])
+
     def test_ram(self):
         """269's as the MMC3 has it, 512's always there, and 356's registers in its place."""
-        for mapper, wanted in ((269, ["5A", "--", "5A"]), (356, ["--"] * 3), (512, ["5A", "A5", "A5"])):
+        for mapper, wanted in ((269, ["5A", "--", "5A"]), (356, ["--"] * 3), (512, ["5A", "A5", "A5"]),
+                               (555, ["5A", "--", "5A"])):
             cmds = ["w A001 80;w 6123 5A;r 6123", "w A001 00;w 6123 A5;r 6123", "w A001 C0;w 6123 A5;r 6123"]
             self.assertEqual(self.run_cmds(self.image(mapper, prg_ram_shift=7), cmds), wanted, mapper)
 
@@ -143,14 +175,15 @@ class Mmc3VramBoard(BoardCase):
         cmds = MMC3 + [turn6(0x80, 0x40, 0x2E, 0x70), "rst 0", turn6(0, 0x80, 0x2F, 0)]
         self.assertEqual(self.pages(356, cmds), (up(128, PRG), CHR))
         self.assertEqual(self.run_cmds(self.image(512), MMC3 + ["w 4100 02;pw 0000 5A;rst 0;pr 0000"]), ["5A"])
+        self.assertEqual(self.pages(555, MMC3 + ["w 5800 0F", "rst 0"]), (up(32, low(PRG, 31, 0)), up(128, CHR)))
 
     def test_interrupts(self):
-        for mapper in (269, 356, 512):
+        for mapper in (269, 356, 512, 555):
             cmds = ["w C000 01;w C001 00;w E001 00"] + ["pa 0000;clk 12;pa 1000;irq"] * 2
             self.assertEqual(self.run_cmds(self.image(mapper), cmds), ["0", "1"], mapper)
 
     def test_state_round_trip(self):
-        for mapper in (269, 356, 512):
+        for mapper in (269, 356, 512, 555):
             with self.subTest(mapper=mapper):
                 # Without the tiles, which the CPU would run.
                 plain = nes2(prg_rom(1024), b"", mapper=269, prg_ram_shift=7)

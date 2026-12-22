@@ -1,0 +1,137 @@
+//! Mapper 555, the Nintendo Campus Challenge cartridge of 1991: an MMC3 with a register that picks
+//! one of three games or the menu, 2 KiB of RAM, a timer, and a link to the desk that keeps score.
+//!
+//! The wiki names the cartridge and says no more: https://www.nesdev.org/wiki/NES_2.0_Mapper_555.
+//! What is here comes from the program itself, which copies the code that starts a game to $5100:
+//!
+//! | $5800 | PRG ROM | CHR | |
+//! |---|---|---|---|
+//! | $08 | 64 KiB from the start | the first 128 KiB | the menu, and the scores |
+//! | $09 | 128 KiB from the start | the first 128 KiB | Dr. Mario |
+//! | $0B | 256 KiB from the start | 64 KiB of ROM, and RAM with bit 6 set, as on TQROM | Pin*Bot |
+//! | $0F | the last 256 KiB | the last 128 KiB | Super Mario Bros. 3 |
+//!
+//! So bits 0 and 1 let two of the MMC3's PRG lines through and bit 2 is the highest line of both
+//! ROMs. With bit 3 clear the timer is held at 0. In $5A00 bit 7 says that the time is up, bit 1
+//! that the desk is there, and bit 0 is its answer; $5C00 is the line to it. No desk is connected:
+//! both bits are 0, and writes to $5C00 go nowhere.
+//!
+//! UNPINNED: which addresses each of the three answers to; the bits of $5A00 that no program looks
+//! at; that with bit 1 but not bit 0 the banks are what the lines say; and the time. Two emulators
+//! disagree on that. Here it is as NES-EVENT's, the same contest a year before, with the same
+//! switches, which the cartridge may not have.
+#![dialect(Rust)]
+
+use super::mmc3vram::{Mmc3Vram, Mmc3VramKind};
+use super::{read_chr, read_prg_ram, write_chr};
+
+const CHR_1K: usize = 1024;
+
+/// Where the RAM at $5000-$57FF is in PRG RAM: past the 8 KiB at $6000, as an address.
+pub fn low_place(addr: u16) -> u16
+    ensures high { 32768 ≤ result }
+    ensures sem { result ≡ specs.mmc3vram_low_place addr }
+{
+    0x8000 + (addr & 0x07FF)
+}
+
+impl Mmc3Vram {
+    fn is_555(&self) -> bool
+        ensures sem { result ≡ specs.mmc3vram_is_555 self.now }
+    {
+        match self.kind {
+            Mmc3VramKind::M555 => true,
+            _ => false,
+        }
+    }
+
+    pub fn prg_555(&self, page: usize) -> usize
+        ensures sem { result ≡ specs.mmc3vram_prg_555 self.now page }
+    {
+        let lines = 0x07 + (self.reg(0) & 0x03) * 8;
+        (page & lines) | ((self.reg(0) & 0x04) * 8)
+    }
+
+    pub fn chr_555(&self, page: usize) -> usize
+        ensures sem { result ≡ specs.mmc3vram_chr_555 self.now page }
+    {
+        (page & 0x7F) | ((self.reg(0) & 0x04) * 32)
+    }
+
+    /// Whether an address of the PPU's falls in CHR RAM.
+    fn ram_555(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.mmc3vram_ram_555 self.now addr }
+    {
+        (self.byte(0) & 0x06) == 0x02 && (self.mmc3.chr_bank(addr) & 0x40) != 0
+    }
+
+    pub fn tile_555(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3vram_tile_555 self.now chr.now chr_ram.now addr }
+    {
+        let page = self.chr_555(self.mmc3.chr_bank(addr));
+        if self.ram_555(addr) {
+            read_chr(&[], chr_ram, CHR_1K, page, addr)
+        } else {
+            read_chr(chr, chr_ram, CHR_1K, page, addr)
+        }
+    }
+
+    pub fn write_tile_555(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.mmc3vram_write_tile_555 self.now chr.now chr_ram.old addr «data» }
+    {
+        let page = self.chr_555(self.mmc3.chr_bank(addr));
+        if self.ram_555(addr) {
+            write_chr(&[], chr_ram, CHR_1K, page, addr, data);
+        } else {
+            write_chr(chr, chr_ram, CHR_1K, page, addr, data);
+        }
+    }
+
+    pub fn in_low_ram(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.mmc3vram_in_low_ram self.now addr }
+    {
+        self.is_555() && (addr & 0xF800) == 0x5000
+    }
+
+    /// Counter bits 29 and 28 to 25, the latter where a switch is closed, as on NES-EVENT.
+    fn time_up(&self) -> bool
+        ensures sem { result ≡ specs.mmc3vram_time_up self.now }
+    {
+        let high = self.byte(4) / 2;
+        let wanted = self.byte(5) & 0x0F;
+        (high & 0x10) != 0 && (high & wanted) == wanted
+    }
+
+    /// Below $6000. The bits that nothing drives keep the high byte of the address, the last on
+    /// the bus.
+    pub fn read_low(&self, prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3vram_read_low self.now prg_ram.now addr }
+    {
+        if self.in_low_ram(addr) {
+            read_prg_ram(prg_ram, low_place(addr))
+        } else if self.is_555() && (addr & 0xFC00) == 0x5800 {
+            let open = ((addr >> 8) as u8) & 0x7C;
+            if self.time_up() { Some(open | 0x80) } else { Some(open) }
+        } else {
+            None
+        }
+    }
+
+    /// The timer counts CPU cycles in 30 bits.
+    pub fn clock_timer(&mut self)
+        ensures sem { self.new ≡ specs.mmc3vram_clock_timer self.old }
+    {
+        if self.is_555() {
+            let run = (self.byte(0) & 0x08) != 0;
+            let first = self.byte(1).wrapping_add(1);
+            let second = if first == 0 { self.byte(2).wrapping_add(1) } else { self.byte(2) };
+            let third = if first == 0 && second == 0 { self.byte(3).wrapping_add(1) } else { self.byte(3) };
+            let carry = first == 0 && second == 0 && third == 0;
+            let fourth = if carry { self.byte(4).wrapping_add(1) & 0x3F } else { self.byte(4) };
+            self.regs[1] = if run { first } else { 0 };
+            self.regs[2] = if run { second } else { 0 };
+            self.regs[3] = if run { third } else { 0 };
+            self.regs[4] = if run { fourth } else { 0 };
+        }
+    }
+}
