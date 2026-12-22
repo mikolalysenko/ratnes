@@ -1,0 +1,338 @@
+//! One instruction from a row with value sets. A fact about the next state is
+//! accepted when the known bits show it, when its bytes were not written, or
+//! when it holds after the instruction for every value of the bytes that
+//! went into it. See specs/TypedStep.antt.
+#![dialect(Rust)]
+
+use crate::abs::{AbsByte, AbsState, CostBound, ExecNode, TB_TRUE};
+use crate::abs_step::{self, InputLeaf, StepOut};
+use crate::state::prg_read;
+use crate::typed::{self, One, Row, Table, Two};
+
+ghost { from std.Option use some };
+
+// The successors of a state for its next instruction.
+pub(crate) fn after(prg: &[u8], m: &AbsState) -> Option<Vec<StepOut>>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (outs : _) → result ≡ some outs →
+        specs.typed_step.After prg.now m.now outs
+    }
+{
+    let cur = ExecNode {
+        st: *m, cost: CostBound::seed(TB_TRUE), has_nmi: false, latched: false, leaf_idx: 0,
+    };
+    let leaves: Vec<InputLeaf> = Vec::new();
+    let mut outs: Vec<StepOut> = Vec::new();
+    if !abs_step::abs_step_instr(prg, &cur, &leaves, &mut outs) { return None; }
+    Some(outs)
+}
+
+fn all_in(t: &Table, outs: &[StepOut], c: u16, p: u32) -> bool
+    ensures sem { result ≡ true → specs.typed_step.AllIn t.now outs.now c p (length outs.now) }
+{
+    let mut i: usize = 0;
+    while i < outs.len() {
+        if !typed::within(&t.sets, p, typed::peek(&outs[i].node.st, c)) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn all_tied(t: &Table, outs: &[StepOut], f: Two) -> bool
+    ensures sem { result ≡ true → specs.typed_step.AllTied t.now outs.now f (length outs.now) }
+{
+    let mut i: usize = 0;
+    while i < outs.len() {
+        let n = &outs[i].node.st;
+        if !typed::bound(&t.rels, f.r, typed::peek(n, f.c), typed::peek(n, f.d)) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// After the next instruction, cell c is in set p. The bytes cs are split
+// first, so that the instruction is followed for each of their values.
+fn lands(prg: &[u8], t: &Table, us: &[One], ts: &[Two], m: &AbsState, cs: &[u16], c: u16, p: u32) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { result ≡ true → specs.typed_step.Lands prg.now t.now us.now ts.now m.now c p }
+{
+    let ms = typed::sift(t, us, ts, m, cs);
+    let mut i: usize = 0;
+    while i < ms.len() {
+        let Some(outs) = after(prg, &ms[i]) else { return false };
+        if !all_in(t, &outs, c, p) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn lands_tied(prg: &[u8], t: &Table, us: &[One], ts: &[Two], m: &AbsState, cs: &[u16], f: Two) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { result ≡ true → specs.typed_step.LandsTied prg.now t.now us.now ts.now m.now f }
+{
+    let ms = typed::sift(t, us, ts, m, cs);
+    let mut i: usize = 0;
+    while i < ms.len() {
+        let Some(outs) = after(prg, &ms[i]) else { return false };
+        if !all_tied(t, &outs, f) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Before the instruction, cell c is in set p.
+fn stays(t: &Table, us: &[One], m: &AbsState, c: u16, p: u32) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.StateInAbs m.now s →
+        specs.typed.Typed t.now m.now s → specs.typed.Ones t.now us.now s →
+        specs.typed.In t.now.sets p (specs.typed.cell s c)
+    }
+{
+    let b = typed::peek(m, c);
+    if c < 2048 && b.mask != 0xFF && typed::kind(&t.kinds, c) == p { return true; }
+    if typed::within(&t.sets, p, b) { return true; }
+    if c < 2048 && b.mask != 0xFF && typed::narrower(&t.sets, typed::kind(&t.kinds, c), p) {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < us.len() {
+        let u = us[i];
+        if u.c == c && typed::narrower(&t.sets, u.p, p) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// Before the instruction, the two cells of f are related.
+fn stays_tied(t: &Table, ts: &[Two], m: &AbsState, f: Two) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.StateInAbs m.now s →
+        specs.typed.Twos t.now ts.now m.now s →
+        specs.typed.Tied t.now.rels f.r (specs.typed.cell s f.c) (specs.typed.cell s f.d)
+    }
+{
+    let a = typed::peek(m, f.c);
+    let b = typed::peek(m, f.d);
+    if a.mask == 0xFF && b.mask == 0xFF { return typed::related(&t.rels, f.r, a.val, b.val); }
+    let mut i: usize = 0;
+    while i < ts.len() {
+        let e = ts[i];
+        if e.c == f.c && e.d == f.d && e.r == f.r { return true; }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn untouched(w: &AbsState, c: u16) -> bool
+    ensures sem {
+        result ≡ true → (s u : specs.LState) → specs.routine.Frame w.now s u →
+        specs.typed.cell u c ≡ specs.typed.cell s c
+    }
+{
+    c < 2048 && w.ram_at(c).mask == 0
+}
+
+// How the state in question came about: by an instruction from row a, or
+// it is known to be in row e, or neither is said. In every case the bytes
+// that w does not mark are those of row a, and d describes the state.
+pub const BY_STEP: u8 = 0;
+pub const BY_ROW: u8 = 1;
+
+fn one_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, c: u16, p: u32,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed.In t.now.sets p (specs.typed.cell u c)
+    }
+{
+    if untouched(w, c) && stays(t, &a.ones, &a.st, c, p) { return true; }
+    if typed::within(&t.sets, p, typed::peek(d, c)) { return true; }
+    if how == BY_ROW { return stays(t, &e.ones, &e.st, c, p); }
+    if how != BY_STEP { return false; }
+    lands(prg, t, &a.ones, &a.twos, &a.st, &feeds(prg, &a.st, c), c, p)
+}
+
+fn two_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, f: Two,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed.Tied t.now.rels f.r (specs.typed.cell u f.c) (specs.typed.cell u f.d)
+    }
+{
+    if untouched(w, f.c) && untouched(w, f.d) && held_tied(t, a, f) { return true; }
+    if typed::bound(&t.rels, f.r, typed::peek(d, f.c), typed::peek(d, f.d)) { return true; }
+    if how == BY_ROW { return held_tied(t, e, f); }
+    if how != BY_STEP { return false; }
+    let mut cs = feeds(prg, &a.st, f.c);
+    let more = feeds(prg, &a.st, f.d);
+    let mut i: usize = 0;
+    while i < more.len() {
+        cs.push(more[i]);
+        i += 1;
+    }
+    lands_tied(prg, t, &a.ones, &a.twos, &a.st, &cs, f)
+}
+
+fn held_tied(t: &Table, a: &Row, f: Two) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed.Meets t.now a.now s →
+        specs.typed.Tied t.now.rels f.r (specs.typed.cell s f.c) (specs.typed.cell s f.d)
+    }
+{
+    stays_tied(t, &t.pairs, &a.st, f) || stays_tied(t, &a.twos, &a.st, f)
+}
+
+// The cells to split so that the next instruction decides cell c. This is
+// only advice: a wrong answer makes a check fail, never pass.
+fn feeds(prg: &[u8], m: &AbsState, c: u16) -> Vec<u16>
+    requires non_empty { 0 < length prg.now }
+{
+    let mut cs: Vec<u16> = Vec::new();
+    if !in_code(m.regs.pc) { return cs; }
+    let op = prg_read(prg, m.regs.pc);
+    let from = source(op);
+    if from != CELLS { cs.push(from); return cs; }
+    let read = operand(prg, m, op);
+    if loads(op) && read != CELLS { cs.push(read); return cs; }
+    cs.push(c);
+    if read != CELLS && read != c { cs.push(read); }
+    cs
+}
+
+const CELLS: u16 = 2051;
+
+// The register that a transfer or a store copies.
+fn source(op: u8) -> u16 {
+    if op == 0xAA || op == 0xA8 || op == 0x85 || op == 0x8D || op == 0x95 || op == 0x9D
+        || op == 0x99 || op == 0x91 || op == 0x81
+    {
+        return typed::CELL_A;
+    }
+    if op == 0x8A || op == 0x86 || op == 0x8E || op == 0x96 { return typed::CELL_X; }
+    if op == 0x98 || op == 0x84 || op == 0x8C || op == 0x94 { return typed::CELL_X + 1; }
+    CELLS
+}
+
+fn loads(op: u8) -> bool {
+    op == 0xA5 || op == 0xAD || op == 0xB5 || op == 0xBD || op == 0xB9 || op == 0xB1
+        || op == 0xA6 || op == 0xAE || op == 0xB6 || op == 0xBE
+        || op == 0xA4 || op == 0xAC || op == 0xB4 || op == 0xBC
+}
+
+// The RAM cell that an instruction with a direct or indexed operand reads.
+pub(crate) fn operand(prg: &[u8], m: &AbsState, op: u8) -> u16
+    requires non_empty { 0 < length prg.now }
+{
+    if !in_code(m.regs.pc) { return CELLS; }
+    let lo = prg_read(prg, m.regs.pc + 1) as u16;
+    let hi = prg_read(prg, m.regs.pc + 2) as u16;
+    let low = op & 0x1F;
+    if low == 0x04 || low == 0x05 || low == 0x06 { return lo; }
+    if low == 0x0C || low == 0x0D || low == 0x0E { return ram(lo + 256 * hi); }
+    let y = low == 0x19 || op == 0xB6 || op == 0xBE;
+    let i = if y { m.regs.y } else { m.regs.x };
+    if i.mask != 0xFF { return CELLS; }
+    let k = i.val as u16;
+    if low == 0x14 || low == 0x15 || low == 0x16 { return (lo + k) & 0xFF; }
+    if low == 0x19 || low == 0x1C || low == 0x1D || low == 0x1E {
+        return ram((lo + 256 * hi).wrapping_add(k));
+    }
+    CELLS
+}
+
+// An instruction with two more bytes fits into the cartridge from here.
+pub(crate) fn in_code(pc: u16) -> bool
+    ensures sem { result ≡ true → (32768 ≤ pc) × (pc ≤ 65532) }
+{
+    pc >= 0x8000 && pc <= 0xFFFC
+}
+
+fn ram(a: u16) -> u16 {
+    if a < 0x2000 { a & 0x7FF } else { CELLS }
+}
+
+fn types_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, r: &AbsState,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed.Typed t.now r.now u
+    }
+{
+    let mut c: u16 = 0;
+    while c < 2048 {
+        if r.ram_at(c).mask != 0xFF
+            && !one_ok(prg, t, a, w, d, e, how, c, typed::kind(&t.kinds, c))
+        {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+fn twos_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, r: &AbsState,
+    ts: &[Two],
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed.Twos t.now ts.now r.now u
+    }
+{
+    let mut i: usize = 0;
+    while i < ts.len() {
+        let f = ts[i];
+        let both = typed::peek(r, f.c).mask == 0xFF && typed::peek(r, f.d).mask == 0xFF;
+        if !both && !two_ok(prg, t, a, w, d, e, how, f) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn ones_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One],
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed.Ones t.now us.now u
+    }
+{
+    let mut i: usize = 0;
+    while i < us.len() {
+        if !one_ok(prg, t, a, w, d, e, how, us[i].c, us[i].p) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The state is in row r.
+pub(crate) fn meets(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, r: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed.Meets t.now r.now u
+    }
+{
+    if !r.st.subsumes(d) { return false; }
+    types_ok(prg, t, a, w, d, e, how, &r.st)
+        && twos_ok(prg, t, a, w, d, e, how, &r.st, &t.pairs)
+        && ones_ok(prg, t, a, w, d, e, how, &r.ones)
+        && twos_ok(prg, t, a, w, d, e, how, &r.st, &r.twos)
+}
