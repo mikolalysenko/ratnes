@@ -182,6 +182,8 @@ pub enum Board {
     Pic(board::pic::Pic),
     /// RAM cartridges, as a copier's BIOS starts them: see `board::ramcart`.
     RamCart(board::ramcart::RamCart),
+    /// The Famicom Disk System: see `board::fds`.
+    Fds(board::fds::Fds),
 }
 
 /// A cartridge in the slot: the image, the board's registers and its RAM.
@@ -516,13 +518,14 @@ fn build_tilebank(rom: &Rom) -> Result<Board, CartError>
     }
 }
 
-/// 3D Block's board.
-/// https://www.nesdev.org/wiki/NES_2.0_Mapper_355
+/// 3D Block's board, and the Famicom Disk System.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_355, https://www.nesdev.org/wiki/INES_Mapper_020
 fn build_pic(rom: &Rom) -> Result<Board, CartError>
     ensures sem { result ≡ specs.cart_new_pic rom.now }
 {
     match rom.header.mapper {
         355 => Ok(Board::Pic(board::pic::Pic::new())),
+        20 => Ok(Board::Fds(board::fds::Fds::new(&rom.misc))),
         _ => build_ramcart(rom),
     }
 }
@@ -605,6 +608,8 @@ fn initial_prg_ram_len(rom: &Rom) -> usize
     if board::ramcart::is_ramcart(rom.header.mapper, rom.header.submapper) && total < board::ramcart::RAM_BYTES {
         // Two RAMs, which the disk drive filled: `board/ramcart.rt`.
         board::ramcart::RAM_BYTES
+    } else if rom.header.mapper == 20 {
+        board::fds::RAM_BYTES
     } else if !rom.header.nes2 && total < least {
         least
     } else if !rom.trainer.is_empty() && total < 0x1200 {
@@ -626,6 +631,8 @@ fn initial_chr_ram_len(rom: &Rom) -> usize
     // https://www.nesdev.org/wiki/INES_Mapper_096
     if board::ramcart::is_ramcart(rom.header.mapper, rom.header.submapper) {
         board::ramcart::CHR_BYTES
+    } else if rom.header.mapper == 20 {
+        8192
     } else if rom.header.mapper == 13 && !rom.header.nes2 && total < 16384 {
         16384
     } else if (rom.header.mapper == 96 || rom.header.mapper == 30) && !rom.header.nes2 && total < 32768 {
@@ -687,6 +694,9 @@ fn initial_vram_len(rom: &Rom) -> usize
     } else if board::ramcart::is_ramcart(rom.header.mapper, rom.header.submapper) {
         // PRG memory, as for a flash chip.
         board::ntbank_flash::FLASH_VRAM
+    } else if rom.header.mapper == 20 {
+        // The sound's memory, and what was written to the disks.
+        sat_add_usize(board::fds_drive::WRITTEN, rom.misc.len())
     } else {
         match rom.header.mirroring {
             Mirroring::FourScreen => 4096,
@@ -901,6 +911,7 @@ impl Cart {
             Board::Mmc3Chip(b) => b.cpu_read(&self.rom.prg, &self.vram, addr),
             Board::Jy(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::RamCart(b) => b.cpu_read(&self.rom, &self.prg_ram, &self.vram, addr),
+            Board::Fds(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.rom.misc, &self.vram, addr),
             Board::VrcClone(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, &self.vram, addr),
             Board::Mmc3Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
             Board::Multi(b) => b.cpu_read(&self.rom.prg, &self.prg_ram, addr),
@@ -915,7 +926,8 @@ impl Cart {
     /// CPU bus (MMC5 `$5204` clears IRQ pending; `$FFFA`/`$FFFB` clears in-frame
     /// and IRQ pending; Namco 163 `$4800` moves its address on; 234 and GTROM latch `bus`, the
     /// byte that was read or what was left on the bus; 383 keeps an address line, 560
-    /// that it was a read, 355's chip sees the address, and a RAM cartridge's start goes on).
+    /// that it was a read, 355's chip sees the address, a RAM cartridge's start goes on, and the disk
+    /// system acknowledges its interrupts and misses a refresh).
     /// Leaves `rom` and every other board unchanged.
     /// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
     /// https://www.nesdev.org/wiki/Namco_163_audio
@@ -944,6 +956,7 @@ impl Cart {
             Board::Pic(b) => b.see(addr),
             Board::Lone(b) => b.cpu_read_ack(addr),
             Board::RamCart(b) => b.cpu_read_ack(addr),
+            Board::Fds(b) => b.cpu_read_ack(addr),
             Board::Mmc3Chip(b) => b.after_read(&mut self.vram, addr),
             _ => {}
         }
@@ -1031,6 +1044,11 @@ impl Cart {
             Board::RamCart(b) => {
                 b.cpu_write_ram(&self.rom, &mut self.prg_ram, addr, data);
                 b.cpu_write_vram(&self.rom, &mut self.vram, addr, data);
+                b.cpu_write_reg(addr, data);
+            }
+            Board::Fds(b) => {
+                b.cpu_write_ram(&mut self.prg_ram, addr, data);
+                b.sound.write_vram(&mut self.vram, addr, data);
                 b.cpu_write_reg(addr, data);
             }
             Board::VrcClone(b) => {
@@ -1267,6 +1285,10 @@ impl Cart {
             Board::Mmc3Chip(b) => b.cpu_clock(),
             Board::Jy(b) => b.cpu_clock(),
             Board::RamCart(b) => b.cpu_clock(),
+            Board::Fds(b) => {
+                b.cpu_clock_vram(&self.rom.misc, &mut self.vram);
+                b.cpu_clock(&self.rom.misc, &self.vram);
+            }
             Board::VrcClone(b) => b.cpu_clock(),
             Board::Mmc3Multi(b) => b.cpu_clock(),
             Board::Event(b) => b.cpu_clock(),
@@ -1306,6 +1328,17 @@ impl Cart {
         }
     }
 
+    /// Another side goes into the disk drive, 1 being the first, or none with 0.
+    /// https://www.nesdev.org/wiki/Family_Computer_Disk_System
+    pub fn insert_disk(&mut self, side: u8)
+        ensures sem { self.new ≡ specs.cart_insert_disk self.old side }
+        ensures keeps_rom { self.new.rom ≡ self.old.rom }
+    {
+        if let Board::Fds(b) = &mut self.board {
+            b.insert(side);
+        }
+    }
+
     /// Whether the board is pulling the IRQ line low.
     pub fn irq(&self) -> bool
         ensures sem { result ≡ specs.cart_irq self.now }
@@ -1332,6 +1365,7 @@ impl Cart {
             Board::Mmc3Chip(b) => b.irq(),
             Board::Jy(b) => b.irq(),
             Board::RamCart(b) => b.irq(),
+            Board::Fds(b) => b.irq(),
             Board::VrcClone(b) => b.irq(),
             Board::Mmc3Multi(b) => b.irq(),
             Board::Event(b) => b.irq(),
@@ -1348,6 +1382,7 @@ impl Cart {
             Board::Ntbank(b) => b.sound(&self.vram),
             Board::Fme7(_) => board::fme7_sound::ssg_sound(&self.vram),
             Board::Mmc5(_) => board::mmc5_sound::mmc5_sound(&self.vram),
+            Board::Fds(b) => b.sound.sound(),
             _ => Sound::silent(),
         }
     }
@@ -1406,6 +1441,7 @@ impl Cart {
             Board::Mmc3Chip(b) => b.arrangement(),
             Board::Jy(b) => b.arrangement(),
             Board::RamCart(b) => b.arrangement(),
+            Board::Fds(b) => b.arrangement(),
             Board::VrcClone(b) => b.arrangement(),
             Board::Mmc3Multi(b) => b.arrangement(),
             Board::Multi(b) => b.arrangement(self.rom.header.mirroring),
