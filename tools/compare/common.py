@@ -70,6 +70,8 @@ SUPPORTED_MAPPERS = frozenset({
     162, 163, 164, 497, 514, 518, 558,
     # Multicarts around an MMC1 (crates/cart/src/board/mmc1multi.rt).
     297, 323, 374, 404, 461, 543, 550,
+    # Boards of one game or one multicart (crates/cart/src/board/lone.rt).
+    55, 233, 283, 331, 354, 360, 400, 452, 551, 553,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })
