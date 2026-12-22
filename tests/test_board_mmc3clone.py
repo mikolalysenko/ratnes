@@ -2,7 +2,8 @@
 (`crates/cart/src/board/mmc3clone.rt`).
 
 Each row gives register writes and what they must select, worked out from the register tables of
-the wiki pages listed in `mmc3clone.rt`. They pin the wiki's text, not a console.
+the wiki pages listed in `mmc3clone.rt`. They pin the wiki's text, not a console. Those of 238 and 258 pin
+less: what other emulators answered, for boards that no text describes.
 """
 import subprocess
 import unittest
@@ -112,6 +113,15 @@ ROWS = [
     (208, 0, PLAIN, "w 4700 00;w 5000 00;w 7000 00", quad(12), C),
     (208, 1, PLAIN, "", quad(0), C),
     (208, 1, PLAIN, "w 4800 11;w 8000 06;w 8001 17", quad(20), C),
+    # 258: 215's NROM games, without its outer banks or its scrambling.
+    (258, 0, HIGH, "", P128, HC),
+    (258, 0, HIGH, "w 5001 3F;w 5007 01;w 5000 4F", P128, HC),
+    (258, 0, HIGH, "w 5000 85", pair(10), HC),
+    (258, 0, HIGH, "w 5FF8 8F", pair(14), HC),
+    (258, 0, HIGH, "w 5000 A5", quad(8), HC),
+    (258, 0, HIGH, "w 5000 E6", quad(12), HC),
+    (258, 0, HIGH, "w 5002 85;w 6000 85;w 4000 85", P128, HC),
+    (238, 0, HIGH, "w 4020 03;w 5000 FF;w 7FFF 01", P512, HC),
     # 215: outer banks of 256 or 128 KiB, and NROM games inside them.
     (215, 0, HIGH, "", up(0x60, P256), up(0x300, HC)),
     (215, 0, HIGH, "w 5001 05", up(0x20, P256), up(0x100, HC)),
@@ -320,6 +330,16 @@ class Mmc3CloneBoard(BoardCase):
         got = self.run_cmds(self.image(208), ["w 5000 48;w 5800 11;w 5801 22;w 5802 33;w 5803 44;r 5800;r 5801;r 5802;r 5803;r 5000"])
         self.assertEqual(got, ["11", "22", "33", "44", "--"])
 
+    def test_238_guard(self):
+        """One byte for all addresses, in place of the RAM."""
+        got = self.run_cmds(self.image(238, prg_ram_shift=7), [
+            "r 5000;w 4020 01;r 4020;r 7FFF;w 5123 FE;r 6000;w 6000 FF;r 4100;w 7FFF 7C;r 5000", "w 6000 03;w 8000 00;w FFFF 01;r 6000"])
+        self.assertEqual(got, "00 02 02 02 03 00 03".split())
+
+    def test_258_guard(self):
+        got = self.run_cmds(self.image(258), ["w 5000 FF"] + ["r %04X" % (0x5000 + n) for n in range(8)] + ["r 5FFB;r 57F6;r 4FFB"])
+        self.assertEqual(got, "50 50 50 51 52 54 5F 50 51 5F --".split())
+
     def test_208_nametables(self):
         cmds = ["w 4800 00", "w A000 01", "pw 2000 11", "pw 2400 22", "pr 2400", "w 4800 20", "w A000 00", "pr 2400"]
         self.assertEqual(self.run_cmds(self.image(208), cmds), ["22", "11"])
@@ -351,6 +371,8 @@ class Mmc3CloneBoard(BoardCase):
     def test_ram(self):
         """$6000-$7FFF is the MMC3's RAM, which $A001 turns off."""
         for mapper, submapper in MAPPERS:
+            if mapper == 238:
+                continue  # Its guard answers there.
             with self.subTest(mapper=mapper):
                 cmds = self.written(mapper, ["w A001 80", "w 6104 5A", "r 6104", "w A001 00", "r 6104"])
                 self.assertEqual(self.run_cmds(self.image(mapper, submapper, prg_ram_shift=7), cmds), ["5A", "--"])

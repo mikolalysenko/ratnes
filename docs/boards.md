@@ -961,6 +961,47 @@ board's resistors, and is left to the program that writes the sound (`src/cartso
   its own, takes 36 CPU cycles, that it takes a register at once, and that its attack is sudden from a rate of 60 on
   and not by the patch's number alone.
 
+## Boards known only from other emulators
+
+Nobody has published how these boards work, as far as we could find: their pages on the wiki give a name or a game, and
+no more. Their numbers are supported all the same, because other emulators run images with them. What `ratnes` does for
+them comes from the outside of those emulators: small test images wrote to the boards' registers, and what the PRG, CHR,
+nametables and reads then were is what the tables here say. No emulator's source was read for it. This is the weakest
+evidence in this file: it says what emulators agree on, not what a cartridge does, and **all of it is `UNPINNED`**.
+
+| Mapper | Name | Module | Registers |
+|---|---|---|---|
+| [53](https://www.nesdev.org/wiki/INES_Mapper_053) | Supervision 16-in-1 | `lone` | `$6000-$7FFF`: bits 0-3 a game of 128 KiB, bit 4 the game in place of the menu, bit 5 horizontal mirroring; `$8000-$FFFF`: bits 0-2 the game's 16 KiB at `$8000`. The menu's 32 KiB follow 2 MiB of games; `$6000-$7FFF` reads the 16th 8 KiB of the game |
+| [170](https://www.nesdev.org/wiki/INES_Mapper_170) | *Shiko Game Syu* | `lone` | NROM; `$7001` and `$7777` read bit 7 as bit 6 of the last byte written to `$6502` or `$7000` |
+| [175](https://www.nesdev.org/wiki/INES_Mapper_175) | Kaiser's 15-in-1 | `lone` | `$8000` bit 2 mirroring, `$A000` bits 0-3 a bank of 16 KiB PRG, seen twice, and 8 KiB CHR, which counts from the next read of `$FFFC` on |
+| [204](https://www.nesdev.org/wiki/INES_Mapper_204) | 4-in-1, 64-in-1 and others | `lone` | Address lines A0 to A2 a bank of 16 KiB PRG, seen twice, and 8 KiB CHR; 6 and 7 are one game of 32 KiB; A4 horizontal mirroring |
+| [428](https://www.nesdev.org/wiki/NES_2.0_Mapper_428) | 1000000-in-1 (KB-46), 14-in-1 (FL-14A) | `lone` | `$6001`: bits 0-2 CHR, bit 3 horizontal mirroring, bit 4 32 KiB, bits 5-7 PRG; `$6002`: bits 6 and 7 give the lower two CHR lines to the latch at `$8000-$FFFF` |
+| 500, 501, 502 (no page) | Multicarts of UNROM games, of AxROM games, and of both | `lone` | `$6000-$7FFF`, A0 low: bits 0-3 count 128 KiB, to which the game's bank is added. A0 high: bit 7 locks both registers, though not the game's latch at `$8000-$FFFF`; 500 and 502: bit 0 vertical mirroring; 502: bit 1 or 2 32 KiB banks, bit 1 also one screen by the latch's bit 4, bits 4 and 5 a game of 128, 256, 512 KiB or 1 MiB |
+| [238](https://www.nesdev.org/wiki/INES_Mapper_238) | *Contra Fighter* | `mmc3clone` | An MMC3 and a guard at `$4020-$7FFF`, which answers 0, 2, 2 or 3 for the last byte's lower two bits |
+| [258](https://www.nesdev.org/wiki/NES_2.0_Mapper_258) | 158B | `mmc3clone` | An MMC3 with 128 KiB of PRG and 215's NROM modes at `$5000`; the guard's lower half at `$5000-$5FFF` is 0, 0, 0, 1, 2, 4, 15, 0 by A0 to A2 |
+| [259](https://www.nesdev.org/wiki/NES_2.0_Mapper_259) | F-15 | `mmc3multi` | An MMC3 whose PRG bank is `$6000-$7FFF` bits 0-3: 16 KiB twice, or 32 KiB with bit 3 |
+| [377](https://www.nesdev.org/wiki/NES_2.0_Mapper_377) | JY-111 | `mmc3multi` | 267, but the MMC3 has 128 KiB of PRG: bits 1, 2 and 5 of `$6000-$7FFF` are A17, A18 and A19 of PRG and CHR; bit 7 locks |
+| [420](https://www.nesdev.org/wiki/NES_2.0_Mapper_420) | Kasheng A971210 | `mmc3multi` | Four registers at `$6000-$6003`, with copies up to `$7FFF`. 0: bit 7 puts 32 KiB of bits 1-3 in place of the MMC3's banks, bit 5 leaves the MMC3 128 KiB; 3: bit 5 leaves it 256 KiB, bit 2 is PRG A18; 1: bit 7 leaves it 128 KiB of CHR and is CHR A18, bit 2 is CHR A17; 2: nothing seen |
+| [421](https://www.nesdev.org/wiki/NES_2.0_Mapper_421) | SC871115C | `jy` | J.Y. Company's ASIC; `$D003`: bit 2 512 KiB of PRG, or bit 1 one of two times 256 KiB; bits 0 and 1 are put on top of a CHR bank of 512 KiB |
+
+- Where the emulators disagree, `ratnes` does what most do. Mesen 2 and one other give 258 no outer bank, and two give it
+  215's: its images of 128 KiB can't show which. One emulator has 53's menu before the games and a lock on its register.
+- 377's page says that it is 267 "except it has an outer 256KiB PRG-ROM bank", which is what 267's own page gives 267.
+  Both emulators that have 377 move its PRG by 128 KiB.
+- What a reset does was measured with the emulators' reset button. It has 175's first game again; it clears the outer
+  registers and the lock of 377, 420, 428, 500, 501 and 502 in both emulators that have them; and it changes nothing in 170,
+  204, 259 and 421. For 53 and 258 Mesen keeps the registers, as `ratnes` does, and one emulator clears them. That one starts
+  the MMC3 again too, which `ratnes` leaves to the game, as on its other multicarts.
+- The emulators are not independent of each other. Mesen 2 and Mesen's older core are versions of one program, and
+  authors read each other's code: that two agree says less than two measurements would.
+- For 500 to 502, one emulator has at least one more bit in the outer register, for images of more than 2 MiB.
+- For 420, one emulator lets bit 5 of register 3 take a line from the 128 KiB of register 0's too, and has it for A18 of the
+  32 KiB banks; the other doesn't, and neither does `ratnes`.
+- Left out, because the emulators that have the number run different boards for it: 343.
+- `tests/test_board_lone.py`, `test_board_mmc3clone.py`, `test_board_mmc3multi.py` and `test_board_jy.py` pin these tables.
+  Over random register writes, `ratnes` and four other cores agree wherever those agree among themselves, but for the
+  MMC3's registers before their first write, which are 0 here and 0, 2, 4, 5, 6, 7, 0 and 1 there.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -974,6 +1015,8 @@ These do, in `Cart::reset`:
 | [235](https://www.nesdev.org/wiki/INES_Mapper_235), [237](https://www.nesdev.org/wiki/INES_Mapper_237), [274](https://www.nesdev.org/wiki/NES_2.0_Mapper_274), [301](https://www.nesdev.org/wiki/NES_2.0_Mapper_301), [310](https://www.nesdev.org/wiki/NES_2.0_Mapper_310), [332](https://www.nesdev.org/wiki/NES_2.0_Mapper_332), [375](https://www.nesdev.org/wiki/NES_2.0_Mapper_375), [380](https://www.nesdev.org/wiki/NES_2.0_Mapper_380), [435](https://www.nesdev.org/wiki/NES_2.0_Mapper_435), [439](https://www.nesdev.org/wiki/NES_2.0_Mapper_439), [449](https://www.nesdev.org/wiki/NES_2.0_Mapper_449) | Any reset | Clears every register, and with them the locks of 237, 375 and 439 |
 | [126](https://www.nesdev.org/wiki/INES_Mapper_126), [134](https://www.nesdev.org/wiki/INES_Mapper_134), [372](https://www.nesdev.org/wiki/NES_2.0_Mapper_372), [373](https://www.nesdev.org/wiki/NES_2.0_Mapper_373), [401](https://www.nesdev.org/wiki/NES_2.0_Mapper_401), [412](https://www.nesdev.org/wiki/NES_2.0_Mapper_412), [422](https://www.nesdev.org/wiki/NES_2.0_Mapper_422), [457](https://www.nesdev.org/wiki/NES_2.0_Mapper_457), [458](https://www.nesdev.org/wiki/NES_2.0_Mapper_458), [460](https://www.nesdev.org/wiki/NES_2.0_Mapper_460), [534](https://www.nesdev.org/wiki/NES_2.0_Mapper_534) | Any reset | Clears the outer registers and their locks, but not the MMC3 |
 | [353](https://www.nesdev.org/wiki/NES_2.0_Mapper_353), [456](https://www.nesdev.org/wiki/NES_2.0_Mapper_456) | Any reset | Clears the outer bank, but not the MMC3 |
+| [175](https://www.nesdev.org/wiki/INES_Mapper_175) | Any reset | Shows the first game |
+| [377](https://www.nesdev.org/wiki/NES_2.0_Mapper_377), [420](https://www.nesdev.org/wiki/NES_2.0_Mapper_420), [428](https://www.nesdev.org/wiki/NES_2.0_Mapper_428), 500, 501, 502 | Any reset | Clears the outer registers and the lock, but not the MMC3 or the game's latch (`UNPINNED`) |
 | [215](https://www.nesdev.org/wiki/INES_Mapper_215) | Any reset | Shows the last outer bank again; the mode and the scrambling stay |
 | [268](https://www.nesdev.org/wiki/NES_2.0_Mapper_268) | Any reset | Clears the six outer registers and their locks; the MMC3 stays |
 | [324](https://www.nesdev.org/wiki/NES_2.0_Mapper_324), [470](https://www.nesdev.org/wiki/NES_2.0_Mapper_470) | Any reset | Clears the outer bank, and 324's lock, but not the game's bank |

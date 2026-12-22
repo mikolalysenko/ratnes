@@ -2,7 +2,8 @@
 (`crates/cart/src/board/mmc3multi.rt`).
 
 Each row gives register writes and what they must select, worked out from the register tables of
-the wiki pages listed in `mmc3multi.rt`. They pin the wiki's text, not a console.
+the wiki pages listed in `mmc3multi.rt`. They pin the wiki's text, not a console. Those of 259, 377 and 420
+pin less: what other emulators answered, for boards that no text describes.
 """
 import os
 import subprocess
@@ -77,6 +78,34 @@ ROWS = [
     (134, 0, PLAIN, "w 6002 15;w 6000 08;w 6001 40", P256, list(range(40, 48))),
     (134, 0, PLAIN, "w 6000 80;w 6001 05", P256, C),
     (134, 0, PLAIN, "w 6002 04;w 6000 88;w 6002 0B", P256, list(range(56, 64))),
+    # 259's register has the whole PRG bank, and takes a write whether or not the RAM may.
+    (259, 0, PLAIN, "", pair(0), C),
+    (259, 0, HIGH, "w 7FFF F5", pair(10), HC),
+    (259, 0, PLAIN, "w 6000 0D", quad(24), C),
+    (259, 0, PLAIN, "w A001 C0;w 6000 05", pair(10), C),
+    (259, 0, PLAIN, "w A001 40;w 6000 05", pair(0), C),
+    # 420: how many lines the MMC3 keeps, or 32 KiB from the first register alone.
+    (420, 0, HIGH, "", P512, HC),
+    (420, 0, PLAIN, "w 6000 20", P128, C),
+    (420, 0, PLAIN, "w 6003 20", P256, C),
+    (420, 0, PLAIN, "w 6003 04", [0x23, 0x34, 62, 63], C),
+    (420, 0, PLAIN, "w 7FFC 20;w 6803 04", up(0x20, P128), C),
+    (420, 0, PLAIN, "w 6003 DB;w 6002 FF;w 6000 51", P512, C),
+    (420, 0, PLAIN, "w 6000 8B;w 6003 20", quad(20), C),
+    (420, 0, PLAIN, "w 6000 FF", quad(28), C),
+    (420, 0, PLAIN, "w A001 00;w 6000 82", quad(4), C),
+    (420, 0, HIGH, "w 6001 7B", P512, HC),
+    (420, 0, PLAIN, "w 6001 04", P512, plus(0x80)),
+    (420, 0, HIGH, "w 6001 04", P512, plus(0x80)),
+    (420, 0, HIGH, "w 6001 80", P512, plus(0x100)),
+    (420, 0, HIGH, "w 6001 84", P512, plus(0x180)),
+    (377, 0, PLAIN, "", P128, C),
+    (377, 0, PLAIN, "w 6000 02", up(0x10, P128), plus(0x80)),
+    (377, 0, PLAIN, "w 6000 04", up(0x20, P128), plus(0x100)),
+    (377, 0, HIGH, "w 7FFF 20", up(0x40, P128), plus(0x200)),
+    (377, 0, PLAIN, "w 6000 5B", up(0x10, P128), plus(0x80)),
+    (377, 0, PLAIN, "w 6000 82;w 6000 04", up(0x10, P128), plus(0x80)),
+    (377, 0, PLAIN, "w A001 00;w 6000 02", up(0x10, P128), plus(0x80)),
     (267, 0, PLAIN, "w 6000 C2", up(0x20, P256), plus(0x80)),
     (267, 0, HIGH, "w 6000 04", up(0x40, P256), plus(0x100)),
     (267, 0, PLAIN, "w 6000 20", P256, plus(0x200)),
@@ -347,7 +376,7 @@ class Mmc3MultiBoard(unittest.TestCase):
             (126, "w A001 00;w 6104 5A;r 6104", "5A"), (366, "w 6100 5A;r 6100;w A001 00;r 6100", "5A --"),
             (327, "w 6100 5A;r 6100", "5A"), (395, "w 6100 5A;r 6100;w A001 00;r 6100", "5A --"),
             (287, "w 6100 5A;r 6100", "--"), (334, "r 6002;r 6000;w A001 00;r 6002", "60 -- --"),
-            (457, "w 6100 5A;r 6100", "--"), (134, "w 6100 5A;r 6100", "--"),
+            (457, "w 6100 5A;r 6100", "--"), (259, "w 6100 5A;r 6100", "--"), (377, "w 6100 5A;r 6100", "--"), (420, "w 6100 5A;r 6100", "--"), (134, "w 6100 5A;r 6100", "--"),
         ):
             with self.subTest(mapper=mapper, writes=writes):
                 got = self.run_cmds(board_image(mapper, 0, prg_ram_shift=7), commands(writes))
@@ -369,6 +398,7 @@ class Mmc3MultiBoard(unittest.TestCase):
     def test_reset(self):
         """A reset clears the registers of the boards whose pages say so, and of no other."""
         cleared = {126, 134, 372, 373, 401, 412, 422, 457, 458, 460, 534}
+        cleared |= {377, 420}  # No page says so, but two emulators do it.
         for mapper, submapper, first, writes, _, _ in ROWS:
             if "w 8" in writes or "w A" in writes:
                 continue
@@ -381,6 +411,7 @@ class Mmc3MultiBoard(unittest.TestCase):
     def test_reset_opens_the_locks(self):
         for mapper, writes, pages in ((134, "w 6000 80;rst 0;w 6001 05", up(0x10, P128)),
                                       (412, "w 6001 01;rst 0;w 6001 06", up(0x20, P256)),
+                                      (377, "w 6000 80;rst 0;w 6000 02", up(0x10, P128)),
                                       (422, "w 6003 80;rst 0;w 6000 42", up(0x20, P128)),
                                       (339, "w 6030 00;rst 0;w 6005 00", up(0x20, P128)),
                                       (327, "w 6003 00;rst 0;w 6005 00", up(0x30, P128))):
