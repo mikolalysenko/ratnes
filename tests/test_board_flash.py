@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 from cart_helpers import nes2, run_cartcheck
-from harness import STATECHECK, ines, ratnes
+from harness import RATNES, STATECHECK, ines, ratnes
 from test_board_paged import H, HIGH, LAST, LOW, SECOND, V, prg_rom
 
 READS = ["r 8100", "r A100", "r C100", "r E100"]
@@ -181,6 +181,29 @@ class FlashBoardTests(unittest.TestCase):
             self.assertEqual(got, ["%02X" % (0x10 * (bank & 1 if a < 0x2000 else bank >> 1) + n + 1)
                                    for n, a in enumerate(places)])
         self.assertEqual(self.run_cmds(image, fill + ["ci 005", "ci 405"]), ["00", "00"])
+
+    def test_gtrom_read_latches_the_open_bus(self):
+        """cartcheck has the address's high byte left on the bus, as after an absolute load."""
+        image = ines(self.prg, mapper=111)
+        for where, bank in (("5000", 0), ("5FFF", 15), ("7ABC", 10), ("7123", 1)):
+            got = self.run_cmds(image, ["w 5000 05", "r " + where] + READS)
+            self.assertEqual((got[0], [int(v, 16) for v in got[1:]]), ("--", [4 * bank + n for n in range(4)]))
+        for where in ("4FFF", "6000", "6FFF"):
+            self.assertEqual(self.run_cmds(image, ["w 5000 05", "r " + where] + READS)[1:], ["14", "15", "16", "17"])
+
+    def test_gtrom_read_in_a_console(self):
+        """LDA $7ABC leaves $7A on the bus: bank 10, whose first page is 40."""
+        code = b"\xA9\x05\x8D\x00\x50\xAD\x00\x81\x85\x00"  # $5000 = 5; $00 = [$8100]
+        code += b"\xAD\xBC\x7A\x85\x01\xAD\x00\x81\x85\x02"  # $01 = [$7ABC]; $02 = [$8100]
+        code += b"\x4C\x14\xE0"
+        prg = bytearray(self.prg)
+        for page in range(3, len(prg) // 8192, 4):
+            prg[page * 8192:page * 8192 + len(code)] = code
+            prg[page * 8192 + 0x1FFA:page * 8192 + 0x2000] = b"\x14\xE0\x00\xE0\x14\xE0"
+        done = subprocess.run([RATNES, "pipe", self.rom(ines(bytes(prg), mapper=111))],
+                              input=b"step_n 1 00 00\npeek 0000 3\nquit\n", capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"147a28", done.stdout.lower())
 
     def test_gtrom_flash(self):
         image = ines(self.prg, mapper=111)

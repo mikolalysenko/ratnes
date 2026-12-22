@@ -138,6 +138,17 @@ ROWS = [
     (242, 0, 80, 0, "", twice(32), 0, V),
     (242, 0, 80, 0, "w 8094 00", twice(37), 0, V),
     (242, 0, 80, 0, "w 8494 00", twice(5), 0, V),
+    # 60: a reset picks the next of four games.
+    (60, 0, 8, 4, "w 8000 03", twice(0), 0, HEADER),
+    (60, 0, 8, 4, "rst 0", twice(1), 1, HEADER),
+    (60, 0, 8, 4, "rst 0;rst 1;rst 0", twice(3), 3, HEADER),
+    (60, 0, 8, 4, "rst 0;rst 1;rst 0;rst 0", twice(0), 0, HEADER),
+    # 230: 128 KiB of one chip, then the other. D6 is the mirroring, clear for horizontal.
+    (230, 0, 80, 0, "w 8000 05", halves(5, 7), 0, V),
+    (230, 0, 80, 0, "w 8000 05;rst 0", wide(4), 0, H),
+    (230, 0, 80, 0, "rst 0;w FFFF 25", twice(13), 0, H),
+    (230, 0, 80, 0, "rst 0;w 8000 5F", wide(19), 0, V),
+    (230, 0, 80, 0, "rst 0;w 8000 5F;rst 0;w 8000 63", halves(3, 7), 0, V),
     (290, 0, 64, 32, "w DAC5 00", twice(23), 21, V),
     (290, 0, 64, 32, "w 9705 00", wide(2), 29, H),
 ]
@@ -210,9 +221,10 @@ class MultiBoard(unittest.TestCase):
     def test_reset(self):
         """A reset clears the latches of the boards whose pages say so, and of no other."""
         cleared = {15, 41, 59, 226, 227, 228, 242}
+        stepped = {60, 230}  # in ROWS
         reads = READ_PRG + ["pr 0000", "pr 0001"]
         for mapper, submapper, prg, chr_banks, writes, _, _, _ in ROWS:
-            if not writes:
+            if not writes or mapper in stepped:
                 continue
             with self.subTest(mapper=mapper, submapper=submapper, writes=writes):
                 image = nes2(prg_rom(prg), chr_rom(chr_banks), mapper=mapper, submapper=submapper,
@@ -226,6 +238,59 @@ class MultiBoard(unittest.TestCase):
         image = nes2(prg_rom(16), chr_rom(8), mapper=59)
         got = self.run_cmds(image, ["w 82AD 00", "rst 0", "w 8035 00"] + READ_PRG)
         self.assertEqual([int(v, 16) for v in got], wide(1))
+
+    def rom_234(self, prg_pages, chr_banks):
+        """The registers' bytes at the same places of every 32 KiB bank."""
+        prg = bytearray(prg_rom(prg_pages))
+        for bank in range(0, len(prg), 32768):
+            top = bank + 32768 - 0x80
+            prg[top - 1:top + 0x20] = bytes([0x05]) + bytes([0x03, 0xC2, 0x80, 0x23, 0x33, 0x40]) + bytes([0x05] * 26)
+            prg[top + 0x20] = 0x05
+            prg[top + 0x67:top + 0x79] = bytes([0x75, 0x10, 0x31, 0x71]) + bytes([0x20] * 13) + bytes([0x75])
+        return nes2(bytes(prg), chr_rom(chr_banks), mapper=234)
+
+    def state_234(self, image, commands):
+        """What `commands` leave: the 32 KiB PRG bank, the CHR bank, the mirroring."""
+        marks = ["pw 2000 11", "pw 2400 22", "pw 2800 33", "pw 2C00 44"]
+        got = self.run_cmds(image, [c for c in commands.split(";") if c] + marks + READ_PRG
+                            + ["pr 0000", "pr 0001", "pr 2000"])[-7:]
+        pages = None if got[0] == "--" else [int(v, 16) for v in got[:4]]
+        if pages is not None:
+            self.assertEqual(pages, wide(pages[0] // 4))
+        return pages and pages[0] // 4, int(got[4], 16) | int(got[5], 16) << 8, H if got[6] == "22" else V
+
+    def test_234_latches_what_it_reads(self):
+        image = self.rom_234(64, 64)
+        for commands, wanted in (
+            ("", (0, 0, V)),
+            # The first register: bank 3 for a CNROM game, whose four CHR banks the second picks.
+            ("r FF80", (3, 12, V)), ("r FF80;r FFE8", (3, 13, V)), ("r FFE9;r FF80", (3, 15, V)),
+            ("r FF80;r FFF7", (3, 14, V)),
+            # Bit 6, for a NINA-03 game: the second register has the PRG line and three CHR lines.
+            ("r FF81", (2, 8, H)), ("r FF81;r FFEA", (3, 15, H)), ("r FF81;r FFE9", (3, 11, H)),
+            # Locked by its bits 5 to 0 until a reset, and by neither of the others.
+            ("r FF80;r FF81", (3, 12, V)), ("r FF82", (0, 0, H)), ("r FF82;r FF80", (3, 12, V)),
+            ("r FF85;r FF80", (3, 12, V)), ("r FF80;r FFE8;rst 0", (0, 0, V)),
+            ("r FF80;rst 1;r FF81", (2, 8, H)),
+            ("r FF9F", (5, 20, V)),
+            # Just outside.
+            ("r FF7F;r FFA0;r FFE7;r FFF8", (0, 0, V)),
+            # A write takes part too, over the ROM's own byte.
+            ("w FF80 07", (3, 12, V)), ("w FF80 04", (0, 0, V)), ("w FF80 01;w FFE8 FF", (1, 5, V)),
+        ):
+            with self.subTest(commands=commands):
+                self.assertEqual(self.state_234(image, commands), wanted)
+
+    def test_234_second_pair_of_roms(self):
+        whole, half = self.rom_234(128, 128), self.rom_234(64, 64)
+        self.assertEqual(self.state_234(whole, "r FF83"), (19, 76, V))
+        # Bit 4 turns it off, and most cartridges don't have it.
+        self.assertEqual(self.state_234(whole, "r FF84")[0], None)
+        self.assertEqual(self.state_234(half, "r FF83")[0], None)
+        self.assertEqual(self.state_234(half, "r FF83;rst 0"), (0, 0, V))
+
+    def test_234_has_no_ram(self):
+        self.assertEqual(self.run_cmds(self.rom_234(64, 64), ["w 6000 5A", "r 6000"]), ["--"])
 
     def test_reads(self):
         """What answers besides ROM banks and RAM. `--` is an open bus."""
