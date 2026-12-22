@@ -1,0 +1,196 @@
+//! The registers of the boards of `multichip.rt`, and what the CPU sees of them.
+//!
+//! | Mapper | 0 | 1 | 2 | 3 | 4 |
+//! |---|---|---|---|---|---|
+//! | 14 | Data written to $A131 | | | | |
+//! | 116 | Data written to $4100-$5FFF with A8 high (mask $E100) | The game that the resets have come to | | | |
+//! | 351 | $5000 | $5001 | $5002 (mask $F003) | | |
+//! | 556 | The four bytes written to $5000 | | | | Which of them comes next |
+//!
+//! 7 is the submapper.
+#![dialect(Rust)]
+
+use super::multichip::{Chip, MultiChip, MultiChipKind};
+use super::{read_prg_ram, write_prg_ram};
+
+impl MultiChip {
+    /// 351 clears its registers. UNPINNED: that 116's multicart starts its next game with the
+    /// MMC3 in place, that 556 does as the board of mapper 45, and that the others don't notice.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.multichip_reset self.old }
+    {
+        let next = if self.byte(1) >= 4 { 0 } else { self.byte(1) + 1 };
+        let last = self.byte(7);
+        match self.kind {
+            MultiChipKind::M116 => if self.by_reset() { self.regs = [1, next, 0, 0, 0, 0, 0, last]; },
+            MultiChipKind::M351 => self.regs = [0, 0, 0, 0, 0, 0, 0, last],
+            MultiChipKind::M556 => self.regs = [0, 0, 0x0F, 0, 0, 0, 0, last],
+            _ => {}
+        }
+    }
+
+    /// UNPINNED: that RAM at $6000, where the header has some, needs no switch.
+    pub fn cpu_read(&self, prg: &[u8], chr: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.multichip_cpu_read self.now prg.now chr.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, chr, addr)
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    // ---- Registers ----
+
+    /// 116: which chip has the ROM. On submappers 0 and 3 the MMC1 starts its serial register over
+    /// when it is put in place, as if by a write with bit 7 set. UNPINNED: that a write which
+    /// leaves it in place doesn't do that, and that submapper 2 doesn't either.
+    fn write_116(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.multichip_write_116 self.old «data» }
+    {
+        let was_there = (self.byte(0) & 0x02) != 0;
+        let clears = self.byte(7) == 0 || self.byte(7) == 3;
+        self.regs[0] = data;
+        if clears && !was_there && (data & 0x02) != 0 {
+            self.mmc1.write_port(0x8000, 0x80);
+        }
+    }
+
+    /// 351: a register of the disk system, for the nametables of games without a chip. It sets
+    /// the bit of the chip that is in place, which can do so itself too.
+    fn turn_351(&mut self, horizontal: bool)
+        ensures sem { self.new ≡ specs.multichip_turn_351 self.old horizontal }
+    {
+        let bit = if horizontal { 1 } else { 0 };
+        match self.chip() {
+            Chip::Mmc1 => self.mmc1.control = (self.mmc1.control & 0x1C) + 2 + bit,
+            Chip::Mmc3 => self.mmc3.mirror_horizontal = horizontal,
+            Chip::Vrc => self.vrc.mirroring = bit,
+        }
+    }
+
+    fn write_351(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.multichip_write_351 self.old addr «data» }
+    {
+        match addr & 0xF003 {
+            0x5000 => self.regs[0] = data,
+            0x5001 => self.regs[1] = data,
+            0x5002 => self.regs[2] = data,
+            _ => if addr == 0x4025 && self.has(2, 0x10) { self.turn_351((data & 0x08) != 0); },
+        }
+    }
+
+    /// 556: four registers in turn, until the fourth locks them.
+    fn write_556(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.multichip_write_556 self.old «data» }
+    {
+        let index = self.byte(4) & 0x03;
+        if !self.has(3, 0x80) {
+            self.regs[index as usize] = data;
+            self.regs[4] = (index + 1) & 0x03;
+        }
+    }
+
+    /// The registers below $8000. UNPINNED: that 556's answers at the one address.
+    fn write_outer(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.multichip_write_outer self.old addr «data» }
+    {
+        match self.kind {
+            MultiChipKind::M14 => {}
+            MultiChipKind::M116 => if (addr & 0xE100) == 0x4100 { self.write_116(data); },
+            MultiChipKind::M351 => self.write_351(addr, data),
+            MultiChipKind::M556 => if addr == 0x5000 { self.write_556(data); },
+        }
+    }
+
+    /// The address that the VRC sees: its A0 and A1 are the CPU's on 14 and 116, and A2 and A3 on
+    /// 351 and 556, which the variant of `vrc24.rt` has. On 351 those two change places while A11
+    /// is high.
+    fn wired(&self, addr: u16) -> u16
+        requires high { 32768 ≤ addr }
+        ensures high { 32768 ≤ result }
+        ensures sem { result ≡ specs.multichip_wired self.now addr }
+    {
+        let crossed = match self.kind { MultiChipKind::M351 => (addr & 0x0800) != 0, _ => false };
+        if crossed {
+            0x8000 + (addr & 0x7000) + (addr & 0x0004) * 2 + (addr & 0x0008) / 2
+        } else {
+            addr
+        }
+    }
+
+    /// A write to ROM reaches the chip in place, and only that one.
+    fn write_chip(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires high { 32768 ≤ addr }
+        ensures sem { self.new ≡ specs.multichip_write_chip self.old prg_ram.old addr «data» }
+        ensures keeps_ram { prg_ram.new ≡ prg_ram.old }
+    {
+        let at = self.wired(addr);
+        match self.chip() {
+            Chip::Mmc1 => self.mmc1.write_port(addr, data),
+            Chip::Mmc3 => self.mmc3.cpu_write(prg_ram, addr, data),
+            Chip::Vrc => self.vrc.cpu_write(prg_ram, at, data),
+        }
+    }
+
+    /// 14's register is among those of its chips. UNPINNED: that they don't see a write to it.
+    fn is_14(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.multichip_is_14 self.now addr }
+    {
+        match self.kind {
+            MultiChipKind::M14 => addr == 0xA131,
+            _ => false,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.multichip_cpu_write_board self.old prg_ram.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.multichip_cpu_write_ram prg_ram.old addr «data» }
+    {
+        if self.is_14(addr) {
+            self.regs[0] = data;
+        } else if addr >= 0x8000 {
+            self.write_chip(prg_ram, addr, data);
+        } else {
+            self.write_outer(addr, data);
+            if addr >= 0x6000 {
+                write_prg_ram(prg_ram, addr, data);
+            }
+        }
+    }
+
+    // ---- The interrupt, and what the chips count ----
+
+    /// UNPINNED: that a chip which isn't in place asks for nothing, and that its counter stands.
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.multichip_irq self.now }
+    {
+        match self.chip() {
+            Chip::Mmc1 => false,
+            Chip::Mmc3 => self.mmc3.irq(),
+            Chip::Vrc => self.vrc.irq(),
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.multichip_cpu_clock self.old }
+    {
+        match self.chip() {
+            Chip::Mmc1 => self.mmc1.cpu_clock(),
+            Chip::Mmc3 => self.mmc3.cpu_clock(),
+            Chip::Vrc => self.vrc.cpu_clock(),
+        }
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.multichip_ppu_addr self.old addr }
+    {
+        match self.chip() {
+            Chip::Mmc1 => self.mmc1.ppu_addr(addr),
+            Chip::Mmc3 => self.mmc3.ppu_addr(addr),
+            Chip::Vrc => {}
+        }
+    }
+}
