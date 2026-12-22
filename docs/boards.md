@@ -897,6 +897,38 @@ each group of instructions.
   with a model of the data sheet's tables. The game shows its whole playfield, whose halves come from different pattern
   tables; with the chip's program erased, one half is drawn from the wrong one.
 
+## Copiers' RAM cartridges (`crates/cart/src/board/ramcart.rt`)
+
+[6](https://www.nesdev.org/wiki/INES_Mapper_006) and [8](https://www.nesdev.org/wiki/INES_Mapper_008) (Front Fareast's Magic Card 1M and 2M),
+[12 submapper 1](https://www.nesdev.org/wiki/INES_Mapper_012) (Magic Card 4M), [17](https://www.nesdev.org/wiki/INES_Mapper_017) (Super Magic Card),
+[561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561) (Bung's Super Game Doctor) and [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) (Venus's Turbo Game Doctor) are
+images of games as a disk held them for a copier: a cartridge with RAM in place of ROM, which its BIOS fills from the
+disk. The module is the cartridge after that, with the registers that the pages say the BIOS leaves. The first four use the
+register set of the [Super Magic Card](https://www.nesdev.org/wiki/Super_Magic_Card), as their pages ask.
+
+- All memory is RAM: 512 KiB for PRG, writable while bit 1 of the address of the last write to `$42FC-$42FF` is clear, 256
+  KiB for CHR, 32 KiB at `$6000` and 4 KiB at `$5000`. The module keeps it exclusive-ored with what the image has for each
+  place, PRG in the bytes that rewritable flash chips use too, so a save state has it all.
+- The bank modes: eight by a latch, of which the header's submapper gives the first; two with a register for each 8 KiB;
+  1 KiB CHR banks; the MMC4's way of choosing them; and nametables in CHR memory. Bung and Venus have two latch modes of
+  their own.
+- The interrupts: a counter that goes up to 0, by the CPU's cycles or by every rise of PPU A12; Bung's; Venus's, which runs
+  to a target; and the disk system's own, every 1,792 master clocks, for which some of these games write `$4025`. The disk
+  system's other registers aren't there (issue #39).
+- The start: a disk can bring code that runs before the game. The Magic Cards' BIOS calls it at `$7003`, a Super Magic Card
+  jumps to it in place of the game, and Bung's and Venus's images say in a miscellaneous ROM where it goes and what to
+  call. The module has no BIOS, so the CPU's reset vector leads to `JSR start`, `JMP ($FFFC)` at `$5FF0`, seen until both
+  are read, or straight to a Super Magic Card's code.
+- Not modelled: the BIOS with its menu and its save states, the pass-through mode, the disk drive and the parallel port;
+  what a disk put into the console's own RAM; the copies of the APU's and the PPU's registers that a Magic Card keeps at
+  `$5000` and `$5800`; the BIOS pages that a Turbo Game Doctor shows at `$4800`.
+- `UNPINNED`: where the short program is; what the 1 KiB CHR banks start as; that a write to `$8000-$FFFF` leaves the bank
+  registers alone in a Magic Card's 4M mode; that `$4504-$4507` set the CHR bank too outside it; that Bung's and Venus's own
+  two modes protect CHR memory; that Venus's counter goes by the CPU's cycles and restarts at `$8000`; that clearing bit 7
+  of `$4025` takes that interrupt back; that a reset leaves everything as it is.
+- `tests/test_board_ramcart.py` checks the module against the pages' tables, and starts a console with each kind of
+  start-up code. No test from hardware covers these cartridges, and no image of one was at hand.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -929,10 +961,11 @@ These do, in `Cart::reset`:
 | [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | Any reset | As at power-on (`UNPINNED`) |
 | [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560), submapper 1 | Any reset | Shows mode 1 |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
+| [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
