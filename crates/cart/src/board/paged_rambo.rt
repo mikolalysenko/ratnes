@@ -1,0 +1,176 @@
+//! Tengen's RAMBO-1 (mapper 64) and the board that gives CHR A17 to the nametables (158).
+//!
+//! - https://www.nesdev.org/wiki/RAMBO-1, https://www.nesdev.org/wiki/INES_Mapper_158
+//! - where that page is silent or wrong, a study of the chip on a test rig and in a console:
+//!   https://github.com/teaguecl/nes_tengen_rambo1_research, `docs/emulator_guide.md`. Its
+//!   finding numbers (F-nnn) are given below. Its six test ROMs pass on a console.
+//!
+//! In a `Paged` that holds this chip:
+//! - `sel` is the last write to $8000: the index in bits 3-0, K in bit 5 (1 KiB CHR banks
+//!   throughout), P in bit 6 (PRG layout) and C in bit 7 (CHR halves swapped)
+//! - `mode` is the nametable bit
+//! - `regs` 0 to 5, 8 and 9 are CHR banks and 6, 7 and 15 PRG banks, at the chip's own
+//!   index; 10 is the A12 filter (`FILTER`) and 11 the prescaler (`PRESCALER`)
+//! - `irq_ctl`: see the constants
+//! - `irq_count` is the 8-bit counter, `irq_latch` its reload value and `a12_last` PPU A12.
+#![dialect(Rust)]
+
+use super::paged::{Paged, PagedKind};
+
+/// Falls of M2 for which PPU A12 has been low, up to 16; 17 when a write to $C001 found 16.
+const FILTER: usize = 10;
+/// CPU cycles until the counter's next clock, in CPU cycle mode.
+const PRESCALER: usize = 11;
+
+/// `irq_ctl`: the counter runs on CPU cycles, not on PPU A12.
+const CYCLES: u8 = 0x01;
+/// `irq_ctl`: interrupts are enabled.
+const ENABLED: u8 = 0x02;
+/// `irq_ctl`: the next clock loads the counter, because $C001 was written.
+const RELOAD: u8 = 0x04;
+/// `irq_ctl`: the counter expired at the last fall of M2; the line follows at the next.
+const EXPIRED: u8 = 0x08;
+
+impl Paged {
+    /// The state at power-on (F-001 to F-004, F-088, F-096): every PRG bank is $1F, the
+    /// counter already runs on CPU cycles from $FF, and the line is low until $E000.
+    /// UNPINNED: the filter, which was found between 0 and 10; and C, which can't be seen.
+    pub fn new_rambo(kind: PagedKind) -> Paged
+        ensures sem { result ≡ specs.paged_new_rambo kind }
+    {
+        Paged {
+            kind,
+            sel: 0xEF,
+            mode: 0,
+            regs: [0, 0, 0, 0, 0, 0, 0x1F, 0x1F, 0, 0, 8, 1, 0, 0, 0, 0x1F],
+            irq_ctl: CYCLES,
+            irq_count: 0xFF,
+            irq_latch: 0xFF,
+            irq_pending: true,
+            a12_last: false,
+        }
+    }
+
+    /// The chip decodes A0, A13 and A14 only (F-063).
+    pub fn write_rambo(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_rambo self.old addr «data» }
+    {
+        match addr & 0xE001 {
+            0x8000 => self.sel = data,
+            0x8001 => self.write_rambo_bank(data),
+            0xA000 => self.mode = data & 0x01,
+            0xC000 => self.irq_latch = data as u16,
+            0xC001 => self.restart_rambo(data),
+            0xE000 => {
+                self.irq_ctl = self.irq_ctl & (CYCLES | RELOAD | EXPIRED);
+                self.irq_pending = false;
+            }
+            0xE001 => self.irq_ctl = self.irq_ctl | ENABLED,
+            _ => {}
+        }
+    }
+
+    /// Indices 10 to 14 store nothing (F-039), and PRG banks have five bits (F-010).
+    fn write_rambo_bank(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.paged_write_rambo_bank self.old «data» }
+    {
+        match self.sel & 0x0F {
+            6 | 7 | 15 => self.regs[(self.sel & 0x0F) as usize] = data & 0x1F,
+            10 | 11 | 12 | 13 | 14 => {}
+            _ => self.regs[(self.sel & 0x0F) as usize] = data,
+        }
+    }
+
+    /// $C001 picks the counter's clock and restarts it. In CPU cycle mode the first clock
+    /// comes at the fifth fall of M2 after the write's own (F-018, F-028), or at the first if
+    /// the chip was in A12 mode with its filter not full (F-087). In A12 mode a full filter
+    /// becomes 17, and the next rise of A12 doesn't count (F-052).
+    fn restart_rambo(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.paged_restart_rambo self.old «data» }
+    {
+        let filter = self.regs[FILTER];
+        let from_a12 = (self.irq_ctl & CYCLES) == 0;
+        self.regs[PRESCALER] = if from_a12 && filter < 16 { 2 } else { 6 };
+        if filter == 16 {
+            self.regs[FILTER] = 17;
+        }
+        self.irq_ctl = (self.irq_ctl & ENABLED) | (data & CYCLES) | RELOAD;
+    }
+
+    /// The fall of M2 that ends a CPU cycle. The line goes low one fall after the counter
+    /// expires, if interrupts are enabled by then (F-050, F-074).
+    pub fn clock_rambo(&mut self)
+        ensures sem { self.new ≡ specs.paged_clock_rambo self.old }
+    {
+        if (self.irq_ctl & EXPIRED) != 0 && (self.irq_ctl & ENABLED) != 0 {
+            self.irq_pending = true;
+        }
+        self.irq_ctl = self.irq_ctl & (CYCLES | ENABLED | RELOAD);
+        let filter = self.regs[FILTER];
+        if (self.irq_ctl & CYCLES) != 0 {
+            if self.regs[PRESCALER] <= 1 {
+                self.regs[PRESCALER] = 4;
+                self.count_rambo();
+            } else {
+                self.regs[PRESCALER] = self.regs[PRESCALER] - 1;
+            }
+        } else if self.a12_last && filter == 16 {
+            self.count_rambo();
+        }
+        self.regs[FILTER] = if self.a12_last {
+            0
+        } else if filter < 16 {
+            filter + 1
+        } else {
+            filter
+        };
+    }
+
+    /// One clock of the counter. It expires on reaching 0, or on loading a 0 after $C001; the
+    /// load that follows a 0 never expires, so a latch of 0 gives one interrupt (F-075, F-093).
+    fn count_rambo(&mut self)
+        ensures sem { self.new ≡ specs.paged_count_rambo self.old }
+    {
+        let reload = (self.irq_ctl & RELOAD) != 0;
+        let empty = self.irq_count == 0;
+        self.irq_count = if reload || empty { self.irq_latch } else { self.irq_count - 1 };
+        let expired = self.irq_count == 0 && (reload || !empty);
+        self.irq_ctl = (self.irq_ctl & (CYCLES | ENABLED)) | (if expired { EXPIRED } else { 0 });
+    }
+
+    /// The 1 KiB CHR bank for `slot`. In the 2 KiB windows PPU A10 replaces the bank's bit 0
+    /// (F-006, F-007).
+    pub fn chr_rambo(&self, slot: usize) -> usize
+        requires inside { slot < 8 }
+        ensures sem { result ≡ specs.paged_chr_rambo self.now slot }
+    {
+        let single = (self.sel & 0x20) != 0;
+        let at = if (self.sel & 0x80) == 0 {
+            slot
+        } else if slot < 4 {
+            slot + 4
+        } else {
+            slot - 4
+        };
+        match at {
+            0 => if single { self.byte(0) as usize } else { (self.byte(0) as usize) & 0xFE },
+            1 => if single { self.byte(8) as usize } else { (self.byte(0) as usize) | 0x01 },
+            2 => if single { self.byte(1) as usize } else { (self.byte(1) as usize) & 0xFE },
+            3 => if single { self.byte(9) as usize } else { (self.byte(1) as usize) | 0x01 },
+            4 => self.byte(2) as usize,
+            5 => self.byte(3) as usize,
+            6 => self.byte(4) as usize,
+            _ => self.byte(5) as usize,
+        }
+    }
+
+    /// The PPU's address bus holds `addr`: these boards sample A12 at each fall of M2.
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.paged_ppu_addr self.old addr }
+    {
+        match self.kind {
+            PagedKind::M64 | PagedKind::M158 => self.a12_last = (addr & 0x1000) != 0,
+            _ => {}
+        }
+    }
+}
