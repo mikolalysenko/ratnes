@@ -1,6 +1,8 @@
-//! Boards around an MMC3 with one more chip beside it: a flash ROM that a program rewrites, or a
-//! queue of sound data for an ADPCM decoder. `mmc3chip_flash.rt` has the flash ROMs.
+//! Boards around an MMC3 with one more chip beside it: a flash ROM that a program rewrites, a queue
+//! of sound data for an ADPCM decoder, or a chip that listens to every write. `mmc3chip_flash.rt`
+//! has the flash ROMs, and `mmc3chip_latch.rt` the last of these.
 //!
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_292 (Dragon Fighter, by Flying Star)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_406 (Haradius Zero)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_451 (Haratyler HG/MP)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_594 (Rinco FSG2)
@@ -10,7 +12,7 @@
 //! | 406, 451 | How far a command has got | 1: reads give the chip's identity | DQ7 and DQ3 while it is busy | The sector being erased | 451: its bank register | CPU cycles that it stays busy | |
 //! | 594 | $9000 | $9001 | $B000 | $5001, bits 7 and 6 | | Fraction of a byte's time | Bytes in the queue |
 //!
-//! No sound comes of 594's queue yet, and 451's MP3 player isn't there: nothing answers at $6003.
+//! 292 has its registers in `Cart::vram`. No sound comes of 594's queue yet, and 451's MP3 player isn't there: nothing answers at $6003.
 #![dialect(Rust)]
 
 use super::mmc3::Mmc3;
@@ -37,6 +39,7 @@ pub enum Mmc3ChipKind {
     M406Swapped,
     M451,
     M594,
+    M292,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +59,7 @@ pub fn mmc3chip_kind(mapper: u16, submapper: u8) -> Option<Mmc3ChipKind>
         406 => if submapper == 1 { Some(Mmc3ChipKind::M406Swapped) } else { Some(Mmc3ChipKind::M406) },
         451 => Some(Mmc3ChipKind::M451),
         594 => Some(Mmc3ChipKind::M594),
+        292 => Some(Mmc3ChipKind::M292),
         _ => None,
     }
 }
@@ -95,7 +99,7 @@ impl Mmc3Chip {
         ensures sem { result ≡ specs.mmc3chip_rewritable self.now }
     {
         match self.kind {
-            Mmc3ChipKind::M594 => false,
+            Mmc3ChipKind::M594 | Mmc3ChipKind::M292 => false,
             _ => true,
         }
     }
@@ -184,10 +188,11 @@ impl Mmc3Chip {
                 let page = self.prg_page(((addr as usize) >> 13) & 0x03);
                 Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
             }
-        } else if self.rewritable() {
-            None
         } else {
-            self.read_594(prg, addr)
+            match self.kind {
+                Mmc3ChipKind::M594 => self.read_594(prg, addr),
+                _ => None,
+            }
         }
     }
 
@@ -209,19 +214,21 @@ impl Mmc3Chip {
         }
     }
 
-    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
-        ensures sem { result ≡ specs.mmc3chip_ppu_read_chr self.now chr.now chr_ram.now addr }
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], vram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3chip_ppu_read_chr self.now chr.now chr_ram.now vram.now addr }
     {
         match self.kind {
+            Mmc3ChipKind::M292 => read_chr(chr, chr_ram, CHR_1K, self.chr_page_292(vram, addr), addr),
             Mmc3ChipKind::M451 => read_chr(chr, chr_ram, CHR_8K, self.reg(BANK) & 0x01, addr),
             _ => read_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr),
         }
     }
 
-    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
-        ensures sem { chr_ram.new ≡ specs.mmc3chip_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], vram: &[u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.mmc3chip_ppu_write_chr self.now chr.now chr_ram.old vram.now addr «data» }
     {
         match self.kind {
+            Mmc3ChipKind::M292 => write_chr(chr, chr_ram, CHR_1K, self.chr_page_292(vram, addr), addr, data),
             Mmc3ChipKind::M451 => write_chr(chr, chr_ram, CHR_8K, self.reg(BANK) & 0x01, addr, data),
             _ => write_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr, data),
         }
@@ -315,6 +322,17 @@ impl Mmc3Chip {
         }
     }
 
+    fn write_flash(&mut self, prg: &[u8], vram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.mmc3chip_write_flash self.old prg.now addr «data» }
+        ensures sem_vram { vram.new ≡ specs.mmc3chip_write_flash_vram self.old prg.now vram.old addr «data» }
+    {
+        if addr >= 0x8000 && self.rewritable() {
+            let at = self.chip_address(prg.len(), addr);
+            self.flash_store(prg, vram, at, data);
+            self.flash_command(at, data);
+        }
+    }
+
     /// A write to ROM reaches the flash chip and the registers alike. UNPINNED: that the chip has
     /// taken its address before a register changes the page.
     pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], vram: &mut [u8], addr: u16, data: u8)
@@ -322,10 +340,9 @@ impl Mmc3Chip {
         ensures sem_vram { vram.new ≡ specs.mmc3chip_cpu_write_vram self.old prg.now vram.old addr «data» }
         ensures keeps_ram { prg_ram.new ≡ prg_ram.old }
     {
-        if addr >= 0x8000 && self.rewritable() {
-            let at = self.chip_address(prg.len(), addr);
-            self.flash_store(prg, vram, at, data);
-            self.flash_command(at, data);
+        match self.kind {
+            Mmc3ChipKind::M292 => self.write_292(vram, addr, data),
+            _ => self.write_flash(prg, vram, addr, data),
         }
         self.write_board(prg_ram, addr, data);
     }
@@ -362,10 +379,9 @@ impl Mmc3Chip {
     pub fn cpu_clock(&mut self)
         ensures sem { self.new ≡ specs.mmc3chip_cpu_clock self.old }
     {
-        if !self.rewritable() {
-            self.clock_594();
-        } else if self.timer > 0 {
-            self.timer -= 1;
+        match self.kind {
+            Mmc3ChipKind::M594 => self.clock_594(),
+            _ => if self.timer > 0 { self.timer -= 1; },
         }
         self.mmc3.cpu_clock();
     }

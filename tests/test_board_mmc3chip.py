@@ -1,7 +1,7 @@
 """Tests for the MMC3 boards with one more chip (`crates/cart/src/board/mmc3chip.rt` and
 `mmc3chip_flash.rt`).
 
-The registers are read off the wiki's pages for mappers 406, 451 and 594, the flash chip's commands,
+The registers are read off the wiki's pages for mappers 292, 406, 451 and 594, the flash chip's commands,
 status bits and times off the MX29F040C's data sheet. They pin those texts, not a console.
 """
 import os
@@ -44,8 +44,23 @@ def halves(pages, second):
     return pages[:4] + [page + second for page in pages[4:]]
 
 
+def latched(first, second):
+    """Fills 292's two registers: an index, a byte written anywhere, and a read that takes it."""
+    return ["w 6000 C0;w 0010 %02X;r 6000;w 7FFF E0;w 07F0 %02X;r 7FFF" % (first, second)]
+
+
+def chr_292(first, second, regs, inverted):
+    """The eight 1 KiB pages of CHR, by the C code of the wiki's page for 292."""
+    own = regs[2:6] if inverted else [regs[0], regs[0], regs[1], regs[1]]
+    extra = [first] * 2 + [(second << 1) & 0x80] * 2
+    pages = [((extra[n] ^ (own[n] >> 1)) << 1) + (n & 1) for n in range(4)]
+    return pages + [((second & 0x3F) << 2) + n for n in range(4)]
+
+
 class Mmc3ChipBoard(BoardCase):
     def image(self, mapper, submapper=0, **more):
+        if mapper == 292:
+            return nes2(prg_rom(64), patterns(512), mapper=292, **more)
         if mapper == 594:
             return nes2(prg_rom(384), patterns(1024), mapper=594, **more)
         if mapper == 451:
@@ -270,10 +285,71 @@ class Mmc3ChipBoard(BoardCase):
                 got = self.run_cmds(rom, cmds + ["clk %d" % (cycles - 4), "r 5001", "clk 8", "r 5001"])
                 self.assertEqual(got, ["10", "50"], (rate, pushes))
 
+    # ---- 292 ----
+
+    def test_292_banks(self):
+        rom = self.image(292)
+        regs = [0x10, 0x22, 0x34, 0x45, 0x56, 0x67]
+        for first, second in ((0x00, 0x00), (0x05, 0x12), (0x80, 0x40), (0xFF, 0xFF), (0x5A, 0xA5), (0x08, 0x3F)):
+            for inverted in (False, True):
+                got = self.pages(rom, MMC3 + ["w 8000 %02X" % (0x80 if inverted else 0)] + latched(first, second))
+                self.assertEqual(got, (PRG, chr_292(first, second, regs, inverted)), (first, second, inverted))
+
+    def test_292_takes_the_last_byte_written_anywhere(self):
+        """A write to any address counts, and $8000-$FFFF is no exception. The index is a write too."""
+        rom = self.image(292)
+        for addr in ("0000", "1FFF", "2003", "3FFF", "4000", "4014", "4015", "4016", "4017", "401F", "5000", "E000"):
+            got = self.run_cmds(rom, ["w 6000 C0;w 0010 11;w %s 06;r 6000;pr 0000" % addr])
+            self.assertEqual(got[-1], "0C", addr)
+        self.assertEqual(self.run_cmds(rom, ["w 6000 C0;r 6000;pr 0000;pr 0001"])[-2:], ["80", "01"])
+        # Reads leave the byte alone, and take it again and again.
+        got = self.run_cmds(rom, ["w 6000 C0;w 0010 11;r 8000;r 6000;w 6000 E0;w 0010 07;r 6000;r 6001;pr 0000;pr 1000"])
+        self.assertEqual(got[-2:], ["22", "1C"])
+
+    def test_292_only_while_ram_is_enabled(self):
+        rom = self.image(292)
+        got = self.run_cmds(rom, ["w 6000 C0;w 0010 03;r 6000;w A001 00;w 6000 E0;w 0010 09;r 6000;pr 0000;pr 1000",
+                                  "w A001 80;w 0010 09;r 6000;pr 0000;pr 1000"])
+        self.assertEqual([value for value in got if value != "--"], ["06", "00", "12", "00"])
+        # The board has no RAM: a read gives what was on the bus.
+        self.assertEqual(self.run_cmds(rom, ["w 6123 5A;r 6123;r 5FFF"]), ["--", "--"])
+
+    def test_292_in_a_console(self):
+        """Which byte the board has after each kind of write, seen through the bank at PPU $0000."""
+        def show(kind):
+            # LDA $6000; JSR show
+            return kind + b"\xAD\x00\x60\x20\x00\xE1"
+
+        code = b"\x78\xA2\xFF\x9A\xE8\xA9\x80\x8D\x01\xA0"                 # SEI; LDX #$FF; TXS; INX; LDA #$80; STA $A001
+        code += b"\x2C\x02\x20\x10\xFB" * 2                                 # two vertical blanks: BIT $2002; BPL back
+        code += b"\xA9\x2A\x8D\xFF\x02\xA9\xC0\x8D\x00\x60"                 # LDA #$2A; STA $02FF; LDA #$C0; STA $6000
+        code += show(b"\xA9\x11\x85\x10")                                    # LDA #$11; STA $10
+        code += show(b"\xE6\x10")                                            # INC $10: $11 again, then $12
+        code += show(b"\xA9\x33\x48")                                        # LDA #$33; PHA
+        code += show(b"\xA9\x05\x8D\x11\x40")                                # LDA #$05; STA $4011
+        code += show(b"\xA9\x06\x8D\x16\x40")                                # LDA #$06; STA $4016
+        code += show(b"\xA9\x09\x8D\x18\x40")                                # LDA #$09; STA $4018
+        code += show(b"\xA9\x0B\x8D\x03\x20")                                # LDA #$0B; STA $2003
+        code += show(b"\xA9\x02\x8D\x14\x40")                                # LDA #$02; STA $4014, whose last byte is $2A
+        code += b"\x4C" + (0xE000 + len(code)).to_bytes(2, "little")
+        # LDA #0; STA $2006; STA $2006; LDA $2007; LDA $2007; STA $30,X; INX; RTS
+        read = b"\xA9\x00\x8D\x06\x20\x8D\x06\x20\xAD\x07\x20\xAD\x07\x20\x95\x30\xE8\x60"
+        self.assertLessEqual(len(code), 0x100)
+        prg = bytearray(prg_rom(64))
+        prg[-0x2000:-0x2000 + len(code)] = code
+        prg[-0x1F00:-0x1F00 + len(read)] = read
+        path = self.rom(nes2(bytes(prg), patterns(512), mapper=292))
+        spots = ",".join("%04X" % (0x30 + n) for n in range(8))
+        done = subprocess.run([RATNES, "run", path, "--frames", "6", "--peek", spots], capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        got = [int(line.split(b"=")[1], 16) // 2 for line in done.stdout.splitlines() if line.startswith(b"peek ")]
+        self.assertEqual(["%02X" % value for value in got], ["11", "12", "33", "05", "06", "09", "0B", "2A"])
+
     # ---- All ----
 
     def test_resets(self):
-        for mapper, cmds in ((406, [p.replace("8001", "8002") for p in MMC3]), (594, MMC3 + [mode(0x40)])):
+        for mapper, cmds in ((406, [p.replace("8001", "8002") for p in MMC3]), (594, MMC3 + [mode(0x40)]),
+                             (292, MMC3 + latched(0x05, 0x12))):
             rom = self.image(mapper)
             self.assertEqual(self.pages(rom, cmds + ["rst 0"]), self.pages(rom, cmds))
         self.assertEqual(self.pages(self.image(451), ["w E003 00;rst 0"])[0], [0, 0x19, 0x29, 0x30])
@@ -285,7 +361,7 @@ class Mmc3ChipBoard(BoardCase):
         self.assertEqual(got[0], up(0xC0, low([0x45, 9, 62, 63], 63, 0)))
 
     def test_state_round_trip(self):
-        for mapper, submapper in FLASH + [(594, 0)]:
+        for mapper, submapper in FLASH + [(594, 0), (292, 0)]:
             with self.subTest(mapper=mapper, submapper=submapper):
                 path = self.rom(self.image(mapper, submapper))
                 done = subprocess.run([STATECHECK, "roundtrip", path, "200", "3"], capture_output=True, timeout=60)
