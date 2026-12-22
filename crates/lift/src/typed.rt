@@ -1,0 +1,278 @@
+//! Rows with value sets: an abstract state plus finite facts about its bytes.
+//! See specs/Typed.antt for what a row means. Everything a certificate says
+//! here is data to be checked.
+#![dialect(Rust)]
+
+use crate::abs::{AbsByte, AbsState};
+
+ghost { from std.Option use some };
+ghost { from native.List use get_elem?, get_or };
+
+pub const CELL_A: u16 = 2048;
+pub const CELL_X: u16 = 2049;
+
+/// Cell c lies in set p.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct One {
+    pub c: u16,
+    pub p: u32,
+}
+
+/// Cells c and d are related by relation r.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Two {
+    pub c: u16,
+    pub d: u16,
+    pub r: u32,
+}
+
+/// The sets and relations of a certificate, one byte for each flag. Every
+/// RAM byte has one set for the whole program, and some pairs have a relation.
+pub struct Table {
+    pub sets: Vec<u8>,
+    pub rels: Vec<u8>,
+    pub kinds: Vec<u32>,
+    pub pairs: Vec<Two>,
+}
+
+/// A row: the state, its facts, and its part of the price.
+pub struct Row {
+    pub st: AbsState,
+    pub ones: Vec<One>,
+    pub twos: Vec<Two>,
+    pub g: u32,
+}
+
+/// What a piece of the program does: from any state of the entry it writes
+/// only bytes marked in w, and it can only leave in a state of an exit.
+pub struct Pact {
+    pub entry: Row,
+    pub w: AbsState,
+    pub exits: Vec<Row>,
+}
+
+pub(crate) fn member(sets: &[u8], p: u32, v: u8) -> bool
+    ensures sem {
+        (result ≡ true → specs.typed.In sets.now p v)
+        × (result ≡ false → specs.typed.In sets.now p v → ⊥)
+    }
+{
+    let i = (p as usize) * 256 + (v as usize);
+    if i >= sets.len() { return false; }
+    sets[i] == 1
+}
+
+pub(crate) fn related(rels: &[u8], r: u32, v: u8, w: u8) -> bool
+    ensures sem {
+        (result ≡ true → specs.typed.Tied rels.now r v w)
+        × (result ≡ false → specs.typed.Tied rels.now r v w → ⊥)
+    }
+{
+    let i = (r as usize) * 65536 + ((v as usize) * 256 + (w as usize));
+    if i >= rels.len() { return false; }
+    rels[i] == 1
+}
+
+pub(crate) fn kind(kinds: &[u32], c: u16) -> u32
+    ensures sem { result ≡ get_or kinds.now c 0 }
+{
+    if (c as usize) >= kinds.len() { return 0; }
+    kinds[c as usize]
+}
+
+pub(crate) fn peek(n: &AbsState, c: u16) -> AbsByte
+    ensures sem { result ≡ specs.typed.look n.now c }
+{
+    if c < 2048 { return n.ram_at(c); }
+    if c == CELL_A { return n.regs.a; }
+    if c == CELL_X { return n.regs.x; }
+    n.regs.y
+}
+
+pub(crate) fn poke(n: &AbsState, c: u16, v: u8) -> AbsState
+    ensures sem { result ≡ specs.typed.put n.now c v }
+{
+    let mut r = *n;
+    if c < 2048 {
+        r.set_ram(c, AbsByte::exact(v));
+        return r;
+    }
+    if c == CELL_A {
+        r.regs.a = AbsByte::exact(v);
+        return r;
+    }
+    if c == CELL_X {
+        r.regs.x = AbsByte::exact(v);
+        return r;
+    }
+    r.regs.y = AbsByte::exact(v);
+    r
+}
+
+// Every value that the known bits allow is in the set.
+pub(crate) fn within(sets: &[u8], p: u32, b: AbsByte) -> bool
+    ensures sem {
+        result ≡ true → (v : ℕ) → specs.byte_in_abs b v → specs.typed.In sets.now p v
+    }
+{
+    if b.mask == 0xFF { return member(sets, p, b.val); }
+    let mut v: u16 = 0;
+    while v < 256 {
+        if (v as u8) & b.mask == b.val && !member(sets, p, v as u8) { return false; }
+        v += 1;
+    }
+    true
+}
+
+fn bound_one(rels: &[u8], r: u32, v: u8, b: AbsByte) -> bool
+    ensures sem {
+        result ≡ true → (w : ℕ) → specs.byte_in_abs b w → specs.typed.Tied rels.now r v w
+    }
+{
+    if b.mask == 0xFF { return related(rels, r, v, b.val); }
+    let mut w: u16 = 0;
+    while w < 256 {
+        if (w as u8) & b.mask == b.val && !related(rels, r, v, w as u8) { return false; }
+        w += 1;
+    }
+    true
+}
+
+// Every two values that the known bits allow are related.
+pub(crate) fn bound(rels: &[u8], r: u32, a: AbsByte, b: AbsByte) -> bool
+    ensures sem {
+        result ≡ true → (v w : ℕ) → specs.byte_in_abs a v → specs.byte_in_abs b w →
+        specs.typed.Tied rels.now r v w
+    }
+{
+    if a.mask == 0xFF { return bound_one(rels, r, a.val, b); }
+    let mut v: u16 = 0;
+    while v < 256 {
+        if (v as u8) & a.mask == a.val && !bound_one(rels, r, v as u8, b) { return false; }
+        v += 1;
+    }
+    true
+}
+
+pub(crate) fn narrower(sets: &[u8], p: u32, q: u32) -> bool
+    ensures sem {
+        result ≡ true → (v : ℕ) → v < 256 → specs.typed.In sets.now p v → specs.typed.In sets.now q v
+    }
+{
+    if p == q { return true; }
+    let mut v: u16 = 0;
+    while v < 256 {
+        if member(sets, p, v as u8) && !member(sets, q, v as u8) { return false; }
+        v += 1;
+    }
+    true
+}
+
+fn barred(t: &Table, us: &[One], c: u16, v: u8) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed.Ones t.now us.now s →
+        specs.typed.cell s c ≡ v → ⊥
+    }
+{
+    let mut i: usize = 0;
+    while i < us.len() {
+        let u = us[i];
+        if u.c == c && !member(&t.sets, u.p, v) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// One relation, with its other byte known, excludes the value v of cell c.
+fn conflict(t: &Table, n: &AbsState, p: Two, c: u16, v: u8) -> bool
+    requires loose { specs.typed.Fixed n.now c → ⊥ }
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.StateInAbs n.now s →
+        specs.typed.Pair t.now n.now s p → specs.typed.cell s c ≡ v → ⊥
+    }
+{
+    if p.c == c {
+        let b = peek(n, p.d);
+        return b.mask == 0xFF && !related(&t.rels, p.r, v, b.val);
+    }
+    if p.d == c {
+        let b = peek(n, p.c);
+        return b.mask == 0xFF && !related(&t.rels, p.r, b.val, v);
+    }
+    false
+}
+
+fn severed(t: &Table, n: &AbsState, ts: &[Two], c: u16, v: u8) -> bool
+    requires loose { specs.typed.Fixed n.now c → ⊥ }
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.StateInAbs n.now s →
+        specs.typed.Twos t.now ts.now n.now s → specs.typed.cell s c ≡ v → ⊥
+    }
+{
+    let mut i: usize = 0;
+    while i < ts.len() {
+        if conflict(t, n, ts[i], c, v) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn refuted(t: &Table, us: &[One], ts: &[Two], n: &AbsState, c: u16, v: u8) -> bool
+    requires loose { specs.typed.Fixed n.now c → ⊥ }
+    ensures sem { result ≡ true → specs.typed.Barred t.now us.now ts.now n.now c v }
+{
+    let b = peek(n, c);
+    if v & b.mask != b.val { return true; }
+    if c < 2048 && !member(&t.sets, kind(&t.kinds, c), v) { return true; }
+    if barred(t, us, c, v) { return true; }
+    severed(t, n, &t.pairs, c, v) || severed(t, n, ts, c, v)
+}
+
+// List a state for every value that cell c can have in the row.
+fn split(t: &Table, us: &[One], ts: &[Two], n: &AbsState, c: u16, out: &mut Vec<AbsState>)
+    ensures sem {
+        specs.ListPrefix out.old out.new
+        × ((s : specs.LState) → specs.typed.Fits t.now us.now ts.now n.now s →
+            specs.typed.Held t.now us.now ts.now out.new s)
+    }
+{
+    if peek(n, c).mask == 0xFF {
+        out.push(*n);
+        return;
+    }
+    let mut v: u16 = 0;
+    while v < 256 {
+        if !refuted(t, us, ts, n, c, v as u8) {
+            out.push(poke(n, c, v as u8));
+        }
+        v += 1;
+    }
+}
+
+fn split_all(t: &Table, us: &[One], ts: &[Two], ns: &[AbsState], c: u16) -> Vec<AbsState>
+    ensures sem { specs.typed.Sifted t.now us.now ts.now ns.now result }
+{
+    let mut out: Vec<AbsState> = Vec::new();
+    let mut i: usize = 0;
+    while i < ns.len() {
+        split(t, us, ts, &ns[i], c, &mut out);
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn sift(t: &Table, us: &[One], ts: &[Two], n: &AbsState, cs: &[u16]) -> Vec<AbsState>
+    ensures sem {
+        (s : specs.LState) → specs.typed.Fits t.now us.now ts.now n.now s →
+        specs.typed.Held t.now us.now ts.now result s
+    }
+{
+    let mut ns: Vec<AbsState> = Vec::new();
+    ns.push(*n);
+    let mut i: usize = 0;
+    while i < cs.len() {
+        ns = split_all(t, us, ts, &ns, cs[i]);
+        i += 1;
+    }
+    ns
+}
