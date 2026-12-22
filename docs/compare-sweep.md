@@ -529,6 +529,8 @@ emulators glitch a scanline of the second. The test ROMs of the
 [hardware study](https://github.com/teaguecl/nes_tengen_rambo1_research) that ratnes follows there
 decide between the two emulators; no picture of either game from a console has been compared.
 
+The four games on mapper 30 and the one on 111 match on both starts, within 45 pixels.
+
 **Later RAM differences of the N1 runs.** A run whose first split is N1 can first differ in RAM
 many frames later, and an N1 need not change RAM at all (*Zelda II* `#4367` differs only on the
 stack). Windows were placed at the first RAM difference, and at the first lasting one, of 31 N1
