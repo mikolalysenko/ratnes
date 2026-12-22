@@ -1,0 +1,114 @@
+//! NES-EVENT (iNES mapper 105), the Nintendo World Championships cartridge: an MMC1, two
+//! 128 KiB PRG ROMs and a 30-bit counter of CPU cycles that ends the game.
+//!
+//! The MMC1's CHR bank lines are not wired to CHR RAM. Line 4 holds the counter at 0 while it
+//! is high, and its first rise unlocks lines 3 to 1; line 3 picks the ROM, and lines 2 and 1
+//! the 32 KiB bank of the first ROM. The second ROM is banked as on any MMC1 board.
+//!
+//! - https://www.nesdev.org/wiki/NES-EVENT
+//! - http://kevtris.org/mappers/nes_custom/NES_EVENT.html (the counter and its switches)
+#![dialect(Rust)]
+
+use super::mmc1::Mmc1;
+use super::{Arrangement, bank_offset};
+
+const PRG_16K: usize = 16384;
+
+/// The DIP switches as set in the official tournament: only the third is closed, for 6.25
+/// minutes. https://www.nesdev.org/wiki/NES-EVENT
+pub const TOURNAMENT: u8 = 0x04;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Event {
+    pub mmc1: Mmc1,
+    /// Whether line 4 has risen since power-on. The lockout chip's reset clears it.
+    pub unlocked: bool,
+    /// Line 4 in the last CPU cycle, to find its rise. UNPINNED: its level at power-on.
+    pub held: bool,
+    /// CPU cycles since line 4 fell, 30 bits.
+    pub timer: u32,
+    /// The DIP switches, 1 for closed, in bits 3 to 0: counter bits 28 to 25.
+    pub switches: u8,
+}
+
+impl Event {
+    pub fn new() -> Event
+        ensures sem { result ≡ specs.event_new }
+    {
+        Event { mmc1: Mmc1::new(), unlocked: false, held: false, timer: 0, switches: TOURNAMENT }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.event_arrangement self.now }
+    {
+        self.mmc1.arrangement()
+    }
+
+    /// The counter's top bit and every bit whose switch is closed go through one NAND gate to
+    /// `/IRQ`: a level, not an event.
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.event_irq self.now }
+    {
+        let high = (self.timer >> 25) as u8;
+        (high & 0x10) != 0 && (high & self.switches & 0x0F) == (self.switches & 0x0F)
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.event_ppu_addr self.old addr }
+    {
+        self.mmc1.ppu_addr(addr);
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.event_cpu_clock self.old }
+    {
+        self.mmc1.cpu_clock();
+        let high = (self.mmc1.active_chr_bank() & 0x10) != 0;
+        if high && !self.held {
+            self.unlocked = true;
+        }
+        self.held = high;
+        self.timer = if high { 0 } else { self.timer.wrapping_add(1) & 0x3FFF_FFFF };
+    }
+
+    /// The 16 KiB bank that the MMC1 asks for: its four PRG lines.
+    fn mmc1_bank(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.event_mmc1_bank self.now addr }
+    {
+        let reg = (self.mmc1.prg_bank & 0x0F) as usize;
+        let upper = addr >= 0xC000;
+        match (self.mmc1.control >> 2) & 0x03 {
+            2 => if upper { reg } else { 0 },
+            3 => if upper { 15 } else { reg },
+            _ => (reg & 0x0E) | (if upper { 1 } else { 0 }),
+        }
+    }
+
+    /// The 16 KiB bank of the two ROMs together. The MMC1's lowest PRG line reaches both.
+    pub fn prg_bank(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.event_prg_bank self.now addr }
+    {
+        let lines = if self.unlocked { self.mmc1.active_chr_bank() as usize } else { 0 };
+        let bank = self.mmc1_bank(addr);
+        if (lines & 0x08) != 0 { (bank & 0x07) | 0x08 } else { (lines & 0x06) | (bank & 0x01) }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.event_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr < 0x8000 {
+            self.mmc1.cpu_read(prg, prg_ram, addr)
+        } else if prg.is_empty() {
+            None
+        } else {
+            Some(prg[bank_offset(prg.len(), PRG_16K, self.prg_bank(addr), addr)])
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.event_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.event_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        self.mmc1.cpu_write(prg_ram, addr, data);
+    }
+}

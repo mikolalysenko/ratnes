@@ -25,7 +25,7 @@ PAD_BITS = (0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01)
 # The sweep and corpus tools take their list from here; tests/test_compare.py checks it
 # against the crate's source so that a new board cannot be left out of the sweeps.
 SUPPORTED_MAPPERS = frozenset({
-    0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 21, 22, 23, 25, 28, 34, 66, 69, 71, 78, 118, 155, 180,
+    0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 21, 22, 23, 25, 28, 34, 66, 69, 71, 78, 105, 118, 155, 180,
     # One bank latch (crates/cart/src/board/latch.rt).
     38, 70, 72, 79, 86, 87, 89, 92, 93, 94, 97, 101, 107, 113, 133, 140, 144, 145, 146, 148, 149,
     152, 184, 185, 232, 240, 241, 77, 96,

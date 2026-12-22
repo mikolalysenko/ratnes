@@ -37,7 +37,7 @@ from Rattle.cart.types use
     board-nina001-Nina001 as Nina001,
     board-paged-Paged as Paged,
     board-paged-PagedKind as PagedKind,
-    board-txsrom-Txsrom as Txsrom,
+    board-event-Event as Event, board-txsrom-Txsrom as Txsrom,
     board-unrom180-Unrom180 as Unrom180,
     board-uxrom-Uxrom as Uxrom,
     board-vrc24-Vrc24 as Vrc24,
@@ -345,6 +345,72 @@ mmc1_ppu_write_chr b chr chr_ram addr byte =
         (write_chr chr chr_ram 8192 (bit_and b.chr_bank0 30 / 2) addr byte)
         (let bank = cond (ltb addr 4096) b.chr_bank0 b.chr_bank1 in
          write_chr chr chr_ram 4096 (bit_and bank 31) addr byte)
+
+-- ============================================================================
+-- NES-EVENT (iNES mapper 105): an MMC1 whose CHR lines hold a 30-bit cycle counter at 0
+-- (line 4), pick the PRG ROM (line 3) and bank the first one (lines 2 and 1)
+-- https://www.nesdev.org/wiki/NES-EVENT
+-- http://kevtris.org/mappers/nes_custom/NES_EVENT.html
+-- ============================================================================
+
+abbrev pub event_new : Event
+event_new = record { mmc1 = mmc1_new; unlocked = false; held = false; timer = 0; switches = 4 }
+
+abbrev pub event_arrangement : Event → Arrangement
+event_arrangement b = mmc1_arrangement b.mmc1
+
+-- Counter bit 29 and each of bits 28 to 25 whose switch is closed.
+abbrev pub event_irq : Event → Bool
+event_irq b =
+    let high = (b.timer / 33554432) % 256 in
+    not (eqb (bit_and high 16) 0)
+    && eqb (bit_and (bit_and high b.switches) 15) (bit_and b.switches 15)
+
+abbrev pub event_ppu_addr : Event → (addr : ℕ) → Event
+event_ppu_addr b addr = record b { mmc1 = mmc1_ppu_addr b.mmc1 addr }
+
+abbrev pub event_cpu_clock : Event → Event
+event_cpu_clock b =
+    let chip = mmc1_cpu_clock b.mmc1 in
+    let high = not (eqb (bit_and (mmc1_active_chr_bank chip) 16) 0) in
+    record b {
+        mmc1 = chip;
+        unlocked = cond (high && not b.held) true b.unlocked;
+        held = high;
+        timer = cond high 0 (bit_and ((b.timer + 1) % 2 ^ 32) 1073741823);
+    }
+
+-- The 16 KiB bank on the MMC1's four PRG lines.
+abbrev pub event_mmc1_bank : Event → (addr : ℕ) → ℕ
+event_mmc1_bank b addr =
+    let bank = bit_and b.mmc1.prg_bank 15 in
+    let mode = bit_and (b.mmc1.control / 4) 3 in
+    let upper = leb 49152 addr in
+    cond (eqb mode 2) (cond upper bank 0)
+    (cond (eqb mode 3) (cond upper 15 bank)
+        (bit_or (bit_and bank 14) (cond upper 1 0)))
+
+abbrev pub event_prg_bank : Event → (addr : ℕ) → ℕ
+event_prg_bank b addr =
+    let lines = cond b.unlocked (mmc1_active_chr_bank b.mmc1) 0 in
+    let bank = event_mmc1_bank b addr in
+    cond (not (eqb (bit_and lines 8) 0))
+        (bit_or (bit_and bank 7) 8)
+        (bit_or (bit_and lines 6) (bit_and bank 1))
+
+abbrev pub event_cpu_read : Event → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+event_cpu_read b prg prg_ram addr =
+    cond (ltb addr 32768)
+        (mmc1_cpu_read b.mmc1 prg prg_ram addr)
+        (cond (eqb (length prg) 0)
+            None
+            (get_elem? prg (bank_offset (length prg) 16384 (event_prg_bank b addr) addr)))
+
+abbrev pub event_cpu_write_board : Event → (addr byte : ℕ) → Event
+event_cpu_write_board b addr byte = record b { mmc1 = mmc1_cpu_write_board b.mmc1 addr byte }
+
+abbrev pub event_cpu_write_ram : Event → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+event_cpu_write_ram b prg_ram addr byte = mmc1_cpu_write_ram b.mmc1 prg_ram addr byte
 
 -- ============================================================================
 -- MMC3 / TxROM (iNES mapper 4) and MMC6 (mapper 4, submapper 1)
@@ -2054,7 +2120,7 @@ latch_chr_184 b addr =
 abbrev pub latch_chr_96 : Latch → (addr : ℕ) → ℕ
 latch_chr_96 b addr =
     cond (ltb addr 4096)
-        (bit_or (bit_and b.reg 4) (bit_and b.aux 3))
+        (bit_or (bit_and b.reg 4) (b.aux % 4))
         (bit_or (bit_and b.reg 4) 3)
 
 -- Mapper 96 latches PPU A9 and A8 as the bus turns to $2000-$2FFF.
@@ -2062,10 +2128,10 @@ abbrev pub latch_ppu_addr : Latch → (addr : ℕ) → Latch
 latch_ppu_addr b addr =
     elim b.kind [
         LatchKind.M96 ↦
-            cond (not (eqb (bit_and addr 12288) 8192))
-                (record b { aux = bit_and b.aux 3 })
-                (cond (eqb (bit_and b.aux 4) 0)
-                    (record b { aux = bit_or 4 (bit_and ((addr / 256) % 256) 3) })
+            cond (not (eqb ((addr / 4096) % 4) 2))
+                (record b { aux = b.aux % 4 })
+                (cond (ltb b.aux 4)
+                    (record b { aux = 4 + (addr / 256) % 4 })
                     b)
         | _ ↦ b
     ]
