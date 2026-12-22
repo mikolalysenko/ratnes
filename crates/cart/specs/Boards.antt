@@ -1856,13 +1856,23 @@ mmc5_ppu_read_step_vram b addr vram =
 
 -- ============================================================================
 -- Single-latch boards (iNES mappers 38, 70, 72, 79, 86, 87, 89, 92, 93, 94, 97,
--- 101, 107, 113, 133, 140, 144, 145, 146, 148, 149, 152, 184, 232, 240, 241)
+-- 101, 107, 113, 133, 140, 144, 145, 146, 148, 149, 152, 184, 185, 232, 240, 241)
 --
 -- `reg` is the byte last latched; every bank number is a function of it. One
 -- page each: https://www.nesdev.org/wiki/INES_Mapper_NNN (79 and 146 are at
--- https://www.nesdev.org/wiki/NINA-003-006; 232's submapper 1 is at
--- https://www.nesdev.org/wiki/NES_2.0_submappers).
+-- https://www.nesdev.org/wiki/NINA-003-006; 185 is at https://www.nesdev.org/wiki/CNROM; the
+-- submappers of 185 and 232 are at https://www.nesdev.org/wiki/NES_2.0_submappers).
 -- ============================================================================
+
+-- Submappers 4 to 7 name the latch value that selects the CHR ROM.
+abbrev pub latch_kind_185 : Bool → (submapper : ℕ) → LatchKind
+latch_kind_185 nes2 submapper =
+    cond (not nes2) LatchKind.M185
+    (cond (eqb submapper 4) LatchKind.M185Is0
+    (cond (eqb submapper 5) LatchKind.M185Is1
+    (cond (eqb submapper 6) LatchKind.M185Is2
+    (cond (eqb submapper 7) LatchKind.M185Is3
+    LatchKind.M185))))
 
 abbrev pub latch_kind : (mapper : ℕ) → Bool → (submapper : ℕ) → Option LatchKind
 latch_kind mapper nes2 submapper =
@@ -1892,7 +1902,8 @@ latch_kind mapper nes2 submapper =
         (cond (nes2 && eqb submapper 1) (Some LatchKind.M232Aladdin) (Some LatchKind.M232))
     (cond (eqb mapper 240) (Some LatchKind.M240)
     (cond (eqb mapper 241) (Some LatchKind.M241)
-        None))))))))))))))))))))))))
+    (cond (eqb mapper 185) (Some (latch_kind_185 nes2 submapper))
+        None)))))))))))))))))))))))))
 
 -- Which CPU writes reach the latch.
 abbrev pub latch_selected : LatchKind → (addr : ℕ) → Bool
@@ -1940,6 +1951,11 @@ latch_conflict kind byte rom_byte =
         | LatchKind.M148 ↦ bit_and byte rom_byte
         | LatchKind.M149 ↦ bit_and byte rom_byte
         | LatchKind.M152 ↦ bit_and byte rom_byte
+        | LatchKind.M185 ↦ bit_and byte rom_byte
+        | LatchKind.M185Is0 ↦ bit_and byte rom_byte
+        | LatchKind.M185Is1 ↦ bit_and byte rom_byte
+        | LatchKind.M185Is2 ↦ bit_and byte rom_byte
+        | LatchKind.M185Is3 ↦ bit_and byte rom_byte
         | LatchKind.M144 ↦ bit_and rom_byte (bit_or byte 1)
         | _ ↦ byte
     ]
@@ -2021,13 +2037,24 @@ abbrev pub latch_chr_184 : Latch → (addr : ℕ) → ℕ
 latch_chr_184 b addr =
     cond (ltb addr 4096) (bit_and b.reg 7) (bit_or (bit_and (b.reg / 16) 3) 4)
 
--- Mapper 93 bit 0 clear: CHR RAM is off, reads are open bus, writes are lost.
+-- Mapper 93 bit 0 clear: CHR RAM is off, reads are open bus, writes are lost. Mapper 185:
+-- CHR ROM is off unless the latch holds the right value, or, where that is unknown, while it
+-- holds the first value it was given.
 abbrev pub latch_chr_disabled : Latch → Bool
 latch_chr_disabled b =
     elim b.kind [
         LatchKind.M93 ↦ eqb (bit_and b.reg 1) 0
+        | LatchKind.M185 ↦ not (eqb b.aux 0) && eqb (bit_and b.aux 3) (bit_and b.reg 3)
+        | LatchKind.M185Is0 ↦ not (eqb (bit_and b.reg 3) 0)
+        | LatchKind.M185Is1 ↦ not (eqb (bit_and b.reg 3) 1)
+        | LatchKind.M185Is2 ↦ not (eqb (bit_and b.reg 3) 2)
+        | LatchKind.M185Is3 ↦ not (eqb (bit_and b.reg 3) 3)
         | _ ↦ false
     ]
+
+-- The address's low byte is all that drives the bus then; mapper 185 has D0 pulled up.
+abbrev pub latch_open_chr : Latch → (low : ℕ) → ℕ
+latch_open_chr b low = elim b.kind [ LatchKind.M93 ↦ low | _ ↦ bit_or low 1 ]
 
 abbrev pub latch_header_arrangement : Mirroring → Arrangement
 latch_header_arrangement header =
@@ -2080,6 +2107,7 @@ latch_store b addr value =
         | LatchKind.M92 ↦ latch_load_on_edge b value
         | LatchKind.M232 ↦ cond (leb 49152 addr) (record b { aux = value }) (record b { reg = value })
         | LatchKind.M232Aladdin ↦ cond (leb 49152 addr) (record b { aux = value }) (record b { reg = value })
+        | LatchKind.M185 ↦ record b { reg = value; aux = cond (eqb b.aux 0) (bit_or 4 (bit_and value 3)) b.aux }
         | _ ↦ record b { reg = value }
     ]
 
@@ -2098,7 +2126,7 @@ latch_cpu_write_ram b prg_ram addr byte =
 abbrev pub latch_ppu_read_chr : Latch → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
 latch_ppu_read_chr b chr chr_ram addr =
     cond (latch_chr_disabled b)
-        (bit_and addr 255)
+        (latch_open_chr b (bit_and addr 255))
         (elim b.kind [
             LatchKind.M184 ↦ read_chr chr chr_ram 4096 (latch_chr_184 b addr) addr
             | _ ↦ read_chr chr chr_ram 8192 (latch_chr_bank b) addr
