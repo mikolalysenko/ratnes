@@ -273,7 +273,9 @@ class Mmc5Tests(unittest.TestCase):
             "w 5130 00", "w 5121 05",   # bank 0x005 (does not disturb $5120)
             "w 5127 1F",                # bank 0x01F
             "pr 0000", "pr 0001", "pr 0400", "pr 0401", "pr 1C00",
-            # Set B ($5128-$512B) mirrors $0000-$0FFF and $1000-$1FFF in mode 3.
+            # Set B ($5128-$512B) mirrors $0000-$0FFF and $1000-$1FFF in mode 3. Only with 8x16 sprites
+            # is it used at all: https://www.nesdev.org/wiki/MMC5#CHR_Bankswitching_.28.245120-.245130.29
+            "w 2000 20",
             "w 5130 01", "w 5128 33",   # bank 0x133
             "w 5130 00", "w 512B 0C",   # bank 0x00C
             "pr 0000", "pr 0001", "pr 1000", "pr 0C00", "pr 1C00",
@@ -632,6 +634,9 @@ class Mmc5Tests(unittest.TestCase):
             a.sta_abs(0x5101)
             a.lda_imm(0x01)
             a.sta_abs(0x5120)
+            # The second set can only be written to effect while sprites are 8x16.
+            a.lda_imm(0x20)
+            a.sta_abs(0x2000)
             a.lda_imm(0x02)
             a.sta_abs(0x5128)
             # Verify blanked $2007 read follows last-written register set:

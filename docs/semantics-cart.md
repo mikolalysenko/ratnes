@@ -14,7 +14,8 @@ were needed.
 | File | Contents | NESdev sources |
 |---|---|---|
 | `crates/cart/specs/Addressing.antt` | `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`, `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index` | Mirroring, CPU memory map, PPU memory map |
-| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), MMC5 (5, without vertical split), AxROM (7), MMC2/MMC4 (9, 10), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), Action 53 (28), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69), Camerica (71), Irem 74HC161/32 (78), TxSROM (118), UNROM 180 (180), the single-latch boards, and the register-file boards | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
+| `crates/cart/specs/Mmc5.antt` | MMC5 (5): banks, RAM chips, ExRAM and fill mode, vertical split, line counter and interrupt, and what each PPU read changes | MMC5 |
+| `crates/cart/specs/Boards.antt` | NROM (0), MMC1 (1), UxROM (2), CNROM (3), MMC3/MMC6 (4), AxROM (7), MMC2/MMC4 (9, 10), Color Dreams (11), CPROM (13), VRC2/VRC4 (21, 22, 23, 25), Action 53 (28), BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7 (69), Camerica (71), Irem 74HC161/32 (78), TxSROM (118), UNROM 180 (180), the single-latch boards, and the register-file boards | See [docs/boards.md](boards.md) and NESdev wiki links beside each board |
 | `crates/cart/specs/Sound.antt` | What the Namco 163, VRC6, Sunsoft 5B and MMC5 put out, and the clocks and registers of the last three | Namco 163 audio, VRC6 audio, Sunsoft 5B audio, MMC5 audio |
 | `crates/cart/specs/Opll.antt` | An operator of the YM2413, and the VRC7's sound | VRC7 audio, [measurements of a YM2413](https://github.com/andete/ym2413) |
 | `crates/cart/specs/Ines.antt` | `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines_header`, `parse_nes2_header`, `parse_rom`, `declared_sizes` | iNES, NES 2.0 |

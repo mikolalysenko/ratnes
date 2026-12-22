@@ -15,7 +15,7 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | 2 | 0, 1 (none), 2 (AND) | UxROM | 16 KiB `$8000` + fixed last `$C000` | 8 KiB fixed | Header | Unless submapper 1 ([NES 2.0 submappers](https://www.nesdev.org/wiki/NES_2.0_submappers): with submapper 0 an emulator should "enforce bus conflicts for mappers 2 and 3") | No | `UNPINNED` (`bank = 0`) | [UxROM](https://www.nesdev.org/wiki/UxROM) |
 | 3 | 0, 1 (none), 2 (AND) | CNROM | 16 or 32 KiB fixed | 8 KiB switchable | Header | Unless submapper 1 ([NES 2.0 submappers](https://www.nesdev.org/wiki/NES_2.0_submappers): with submapper 0 an emulator should "enforce bus conflicts for mappers 2 and 3") | No | `UNPINNED` (`bank = 0`) | [CNROM](https://www.nesdev.org/wiki/CNROM) |
 | 4 | 0 (SharpB), 1 (MMC6), 3 (MC-ACC), 4 (Alt); 5 is a clone of the MMC3, below | MMC3 / MMC6 / MC-ACC | Two 8 KiB switchable + two fixed | Two 2 KiB + four 1 KiB | Dynamic (H/V) | No | Yes (PPU A12 rising edge; MC-ACC: [every eighth falling edge](https://forums.nesdev.org/viewtopic.php?p=242427#p242427)) | `UNPINNED` (regs 0; MMC6 RAM disabled) | CLI `--board-revision` overrides iNES 1.0; [MMC3](https://www.nesdev.org/wiki/MMC3), [MMC6](https://www.nesdev.org/wiki/MMC6) |
-| 5 | — | MMC5 (ExROM) | 32 / 16+16 / 16+8+8 / four 8 KiB (ROM & RAM) + 8 KiB RAM `$6000` | 8 / 4 / 2 / 1 KiB, 10-bit (`$5130`), separate 8x16 sprite (Set A) & BG (Set B), ExGrafix 4 KiB per-tile | Per-quadrant (`$5105`): CIRAM 0/1, ExRAM, Fill (`$5106-$5107`) | No | Yes (PPU `/RD` 3-match scanline counter, `$5203-$5204`) | PRG mode 3, `$5117 = $FF`; `UNPINNED` other regs | ExRAM modes 0–3 (incl. mode 1 ExGrafix attributes + 4 KiB banks), 8x8→16 multiplier (`$5205-$5206`), PRG RAM protect (`$5102-$5103`), `$2000`/`$2001` bus snoop; [sound](#sound-chips-cratescartsrcboardsoundrt) (`$5000-$5015`); **without vertical split (`$5200-$5202`)**; [MMC5](https://www.nesdev.org/wiki/MMC5) |
+| 5 | — | MMC5 (ExROM) | 32 / 16+16 / 16+8+8 / four 8 KiB (ROM & RAM) + 8 KiB RAM `$6000` | 8 / 4 / 2 / 1 KiB, 10-bit (`$5130`), separate 8x16 sprite (Set A) & BG (Set B), ExGrafix 4 KiB per-tile | Per-quadrant (`$5105`): CIRAM 0/1, ExRAM, Fill (`$5106-$5107`) | No | Yes (PPU `/RD` 3-match scanline counter, `$5203-$5204`) | PRG mode 3, `$5117 = $FF`, RAM locked, ExRAM mode 3, split and IRQ off; `UNPINNED` other regs | ExRAM modes 0–3 (incl. mode 1 ExGrafix attributes + 4 KiB banks), vertical split (`$5200-$5202`), 8x8→16 multiplier (`$5205-$5206`), PRG RAM protect (`$5102-$5103`), `$2000`/`$2001` bus snoop; [sound](#sound-chips-cratescartsrcboardsoundrt) (`$5000-$5015`); [how it follows the PPU](#the-mmc5-and-the-ppus-reads-mmc5_ppurt); [MMC5](https://www.nesdev.org/wiki/MMC5) |
 | 7 | 0, 1 (none), 2 (AND) | AxROM | 32 KiB switchable | 8 KiB fixed | Dynamic (1-screen) | Submapper 2 only | No | `UNPINNED` (`prg_bank = 0`, lower NT) | [AxROM](https://www.nesdev.org/wiki/AxROM) |
 | 9 | — | MMC2 (PxROM) | 8 KiB `$8000` + fixed last three 8 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Latch 0 triggers only on `$0FD8`/`$0FE8`; latch 1 on `$1FD8-$1FDF`/`$1FE8-$1FEF`; [MMC2](https://www.nesdev.org/wiki/MMC2) |
 | 10 | — | MMC4 (FxROM) | 16 KiB `$8000` + fixed last 16 KiB | Two pairs of 4 KiB (`$FD`/`$FE` post-read latches) | Dynamic (H/V) | No | No | `UNPINNED` (regs 0, latches `$FD`) | Both latches trigger on full 8-byte ranges (`$xFD8-$xFDF`/`$xFE8-$xFEF`); [MMC4](https://www.nesdev.org/wiki/MMC4) |
@@ -1419,6 +1419,7 @@ These do, in `Cart::reset`:
 | [126](https://www.nesdev.org/wiki/INES_Mapper_126), [134](https://www.nesdev.org/wiki/INES_Mapper_134), [372](https://www.nesdev.org/wiki/NES_2.0_Mapper_372), [373](https://www.nesdev.org/wiki/NES_2.0_Mapper_373), [401](https://www.nesdev.org/wiki/NES_2.0_Mapper_401), [412](https://www.nesdev.org/wiki/NES_2.0_Mapper_412), [422](https://www.nesdev.org/wiki/NES_2.0_Mapper_422), [457](https://www.nesdev.org/wiki/NES_2.0_Mapper_457), [458](https://www.nesdev.org/wiki/NES_2.0_Mapper_458), [460](https://www.nesdev.org/wiki/NES_2.0_Mapper_460), [534](https://www.nesdev.org/wiki/NES_2.0_Mapper_534) | Any reset | Clears the outer registers and their locks, but not the MMC3 |
 | [353](https://www.nesdev.org/wiki/NES_2.0_Mapper_353), [456](https://www.nesdev.org/wiki/NES_2.0_Mapper_456) | Any reset | Clears the outer bank, but not the MMC3 |
 | [175](https://www.nesdev.org/wiki/INES_Mapper_175) | Any reset | Shows the first game |
+| [5](https://www.nesdev.org/wiki/MMC5) | Any reset, since M2 stops | PRG mode 3 with the last bank at `$E000`, PRG RAM locked, ExRAM mode 3, `$5130`, `$5200` and `$5201` 0, the line interrupt off; the other registers stay |
 | [377](https://www.nesdev.org/wiki/NES_2.0_Mapper_377), [420](https://www.nesdev.org/wiki/NES_2.0_Mapper_420), [428](https://www.nesdev.org/wiki/NES_2.0_Mapper_428), 500, 501, 502 | Any reset | Clears the outer registers and the lock, but not the MMC3 or the game's latch (`UNPINNED`) |
 | [215](https://www.nesdev.org/wiki/INES_Mapper_215) | Any reset | Shows the last outer bank again; the mode and the scrambling stay |
 | [268](https://www.nesdev.org/wiki/NES_2.0_Mapper_268) | Any reset | Clears the six outer registers and their locks; the MMC3 stays |
@@ -1477,6 +1478,31 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
 - Refused on ROMs with no battery-backed RAM, when an existing file's length does not match
   those sizes, or alongside `--blargg`.
 
+## The MMC5 and the PPU's reads (`mmc5_ppu.rt`)
+
+The chip sees only the PPU's address and read lines, so it finds the lines, the tiles and the sprites by counting
+reads. ratnes counts them as the chip does. The mechanism is from [a traced die](https://github.com/benboldtumd/mmc5-decap),
+and it gives what people [measured at the chip's pins](https://forums.nesdev.org/viewtopic.php?t=17841). `tests/test_board_mmc5_ppu.py`
+feeds the cartridge whole lines of reads and compares each byte with the descriptions.
+
+- A line starts at the read after three of one nametable address, whatever its own address is. Line 240 ends the
+  frame, and the next one is line 0 again.
+- Reads 130 to 161 of a line get the sprites' CHR banks, and on line 0 also reads 2 to 4: so the third tile of
+  line 0 has a wrong pattern with 8x16 sprites, as on the hardware.
+- Writing `$2001` ends all substitutions, but changes neither the "in frame" flag nor the line counter nor a pending
+  interrupt. The end of a frame drops a pending interrupt only if the last reads were the three equal ones. The wiki's
+  text says otherwise in both cases; the [later](https://forums.nesdev.org/viewtopic.php?p=234372#p234372)
+  [measurements](https://forums.nesdev.org/viewtopic.php?p=234452#p234452) and the die decide here.
+- With 8x8 sprites only `$5120-$5127` count, also for `$2007`; `$5128-$512B` count again once they are written with
+  8x16 sprites on.
+- `$5120-$512B` keep ten bits made with the CHR mode at the time of the write.
+- PRG RAM: banks 4 to 7 are open bus with one chip of 8 or 32 KiB, and a second chip with 16 or 64 KiB. An iNES 1.0
+  header cannot say which it is, and gets 64 KiB, all of it saved if there is a battery.
+- The split's tiles use the PPU's own row in a tile, as on every board that was sold ("CL" wiring).
+- `UNPINNED`: the two bits of a CHR register that have no source in the 4 and 8 KiB modes (here 1); `$3000-$3EFF`, where
+  the chip neither answers nor turns the console's RAM on (here open bus); a split scroll of 239 or more on its first line;
+  the counters at power-on; `$4014`, which the die shows to end the frame too, and which is not modelled.
+
 ## Not yet supported
 
 - **NROM-368 (mapper 0, 48 KiB PRG)**: deferred as a saved patch (`nrom368.diff`) pending the `crates/lift` owner's decision on `R1Loader.{constructed, ready, initial}`, which currently assume any mapper-0 ROM yields `Board.Nrom`.
@@ -1484,5 +1510,5 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
   this family exist, whose registers are at different addresses ([one of them](http://krzysiobal.com/carts/?action=view&id=90)),
   its page has no registers, no image with this number is known here, and [a list of the
   family](https://forums.nesdev.org/viewtopic.php?p=283728#p283728) does not say which board the number means.
-- **MMC5 vertical split (`$5200-$5202`)**: deferred; core MMC5 (PRG/CHR banking, 8x16 CHR split, ExRAM modes 0–3 including ExGrafix mode 1, fill mode, nametable mapping, scanline IRQ & in-frame detection, multiplier, PRG RAM protection) is supported.
+- **The MMC5A's additions**: its timer (`$5209-$520A`) and its ports (`$5207-$5208`, `$5800-$5BFF`). No game is known to need them.
 - **Other sound in cartridges** ([#40](https://github.com/mikolalysenko/ratnes/issues/40)): the disk system's channel in the boards that carry its games on cartridges, some of which still write to it; the speech chips and converters of the boards that say so above.
