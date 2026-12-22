@@ -24,6 +24,7 @@ SWEEP_DIR = os.path.join(COMPARE_DIR, "sweep")
 if SWEEP_DIR not in sys.path:
     sys.path.insert(0, SWEEP_DIR)
 
+import beside  # noqa: E402
 import compare_multi  # noqa: E402
 import published  # noqa: E402
 
@@ -410,6 +411,51 @@ class TestRatnesResetPoint(unittest.TestCase):
             # fm2: /RST at scanline 240 of frame 3, so the handler has run when frame 3's
             # sample is taken at the next start of vblank; bk2 and vblank: in frame 4.
             self.assertEqual(first, {"fm2": 3, "bk2": 4, "vblank": 4})
+
+
+class TestBeside(unittest.TestCase):
+    """beside.py holds a RAM trace against ratnes at the frame's last CPU cycle and one before it."""
+
+    def test_judge(self):
+        end, before = bytes(2048), b"\x01" + bytes(2047)
+        self.assertEqual(beside.judge(before, end, end), "equal")
+        self.assertEqual(beside.judge(before, end, before), "earlier")
+        self.assertEqual(beside.judge(before, end, bytes(0x1F0) + b"\x05" + bytes(2048 - 0x1F1)), "stack")
+        self.assertEqual(beside.judge(before, end, b"\x02" + bytes(2047)), "differ")
+
+    def _play(self, tmp, name, change=None, resets=()):
+        """Records a trace of a program that counts in $10 without a pause, and plays it beside itself."""
+        code = bytes([0x78, 0xD8, 0xE6, 0x10, 0x4C, 0x02, 0x80])  # SEI; CLD; loop: INC $10; JMP loop
+        prg = bytearray(code + b"\xEA" * (16384 - len(code)))
+        prg[0x3FFA:0x4000] = bytes([0x00, 0x80] * 3)
+        with open(os.path.join(tmp, "count.nes"), "wb") as f:
+            f.write(ines(bytes(prg), mapper=0))
+        frames = [common.PadFrame(0, 0, k in resets) for k in range(12)]
+        common.write_pad_file(os.path.join(tmp, "a.pad"), common.PadFile(headers={"format": "bk2"}, frames=frames))
+        trace = os.path.join(tmp, name)
+        ratnes_trace.run_trace(RATNES, os.path.join(tmp, "count.nes"), os.path.join(tmp, "a.pad"), trace)
+        if change:
+            raw, meta = common.read_ramtrace(trace)
+            common.write_ramtrace(trace, change(bytearray(raw)), meta)
+        run = {"id": name, "rom": os.path.join(tmp, "count.nes"), "pad": "a.pad", "trace": name}
+        return beside.play((RATNES, run, tmp))
+
+    def test_a_trace_beside_the_machine_that_made_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for resets in ((), (4,)):
+                r = self._play(tmp, "same", resets=resets)
+                self.assertEqual((r["frames"], r["equal"], r["ranges"]), (12, 12, []))
+                self.assertEqual(r["resets"], list(resets))
+
+    def test_changed_frames_are_listed(self):
+        def change(raw):
+            for f in (3, 4, 9):
+                raw[f * 2048 + 0x700] ^= 0xFF
+            raw[6 * 2048 + 0x120] ^= 0xFF
+            return bytes(raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self._play(tmp, "changed", change)
+            self.assertEqual((r["equal"], r["stack"], r["ranges"]), (8, 1, [[3, 4], [9, 9]]))
 
 
 class TestCompareMulti(unittest.TestCase):
