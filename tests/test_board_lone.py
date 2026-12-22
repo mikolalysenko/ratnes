@@ -1,7 +1,8 @@
 """Tests for the boards of one game or one multicart (`crates/cart/src/board/lone.rt`).
 
 Each row gives register writes and what they must select, worked out from the pages of mappers 55,
-233, 283, 331, 352, 354, 360, 400, 433, 452, 551 and 553 on the wiki. They pin those texts, not a console.
+233, 283, 331, 352, 354, 360, 400, 433, 452, 551 and 553 on the wiki, and for 51 from the two boards
+traced on the forum. They pin those texts, not a console.
 """
 import subprocess
 import unittest
@@ -13,9 +14,9 @@ from test_board_mmc3ext import HORIZONTAL, READ_PRG, TABLES, UPPER, VERTICAL, pr
 
 FILL = ["pw 2000 11", "pw 2C00 22"]
 # 8 KiB pages of PRG ROM in an image, and the size of CHR RAM as the header gives it.
-PRG = {55: 6, 283: 64, 331: 64, 354: 512, 400: 512, 551: 512, 553: 2}
-CHR_RAM = {233: 7, 283: 7, 354: 7, 400: 9, 433: 7, 452: 7}
-ALL = ((55, 0), (233, 0), (283, 0), (331, 0), (354, 0), (354, 1), (360, 0), (400, 0), (433, 0), (452, 0), (551, 0), (553, 0))
+PRG = {51: 64, 55: 6, 283: 64, 331: 64, 354: 512, 400: 512, 551: 512, 553: 2}
+CHR_RAM = {51: 7, 233: 7, 283: 7, 354: 7, 400: 9, 433: 7, 452: 7}
+ALL = ((51, 0), (51, 1), (55, 0), (233, 0), (283, 0), (331, 0), (354, 0), (354, 1), (360, 0), (400, 0), (433, 0), (452, 0), (551, 0), (553, 0))
 
 
 def image(mapper, submapper=0, prg=None, **more):
@@ -101,6 +102,41 @@ class LoneBoard(BoardCase):
         for mapper in (233, 331, 360, 551, 553):
             got = self.run_cmds(image(mapper, prg_ram_shift=7), ["w 6001 5A;r 6001;w 7FFF A5;r 7FFF;r 7801"])
             self.assertEqual(got, ["5A", "A5", "00"], mapper)
+
+    def test_51(self):
+        """Both boards' tables, copied: the 8 KiB pages from $6000 on, as letters of the registers."""
+        table = {(0, 0): "1B1111 ABCD00 ABCD01 AB1110 AB1111", (0, 1): "1BCD11 ABCD00 ABCD01 ABCD10 ABCD11",
+                 (1, 0): "1B1111 ABCD10 ABCD11 AB1110 AB1111", (1, 1): "1BCD11 ABCD00 ABCD01 ABCD10 ABCD11"}
+        read = ["r 6100"] + ["r %s100" % bank for bank in "8ACE"]
+        for submapper in (0, 1):
+            rom_image = image(51, submapper)
+            for (mode, other), row in table.items():
+                for bank in range(16):
+                    bits = dict(zip("ABCD01", "{:04b}01".format(bank)))
+                    wanted = [int("".join(bits[c] for c in cell), 2) for cell in row.split()]
+                    if submapper == 0:
+                        ways = ["w 7FFF %02X;w BFFF %02X" % (0xED | mode << 4 | other << 1, 0xF0 | bank),
+                                # A write from $C000 on has the first register's bit too, and leaves its other one.
+                                "w 6000 %02X;w C000 %02X" % (other << 1, mode << 4 | bank)]
+                        across = (mode, other) == (1, 1) or bank >= 12
+                    else:
+                        # The PAL's mirroring is on its own, and the mode beside the bank.
+                        ways = ["w 6000 %02X;w 8000 %02X" % (other << 1, mode << 4 | bank),
+                                "w 7FFF %02X;w FFFF %02X" % (0x10 | other << 1, 0xE0 | mode << 4 | bank)]
+                    for way, cmds in enumerate(ways):
+                        with self.subTest(submapper=submapper, writes=cmds):
+                            got = self.run_cmds(rom_image, FILL + [cmds] + read + TABLES)
+                            self.assertEqual([int(v, 16) for v in got[:5]], wanted)
+                            horizontal = across if submapper == 0 else way == 1
+                            self.assertEqual(got[5:], (HORIZONTAL if horizontal else VERTICAL).split())
+
+    def test_51_starts_in_its_menu(self):
+        for submapper in (0, 1):
+            for cmds in ([], ["w 6000 00;w C000 1D", "rst 0"], ["w 6000 00;w C000 1D", "rst 1"]):
+                self.assertEqual(self.prg(image(51, submapper), cmds), two(0, 1))
+        got = self.run_cmds(image(51, 1), FILL + ["w 6000 10;rst 0"] + TABLES)
+        self.assertEqual(got, HORIZONTAL.split())
+        self.assertEqual(self.run_cmds(image(51, prg_ram_shift=7), ["w 6100 02;r 6100"]), ["23"])
 
     def test_452_ram_in_place_of_rom(self):
         """8 KiB of it, at one place, or two of them when one page of ROM is there four times."""
