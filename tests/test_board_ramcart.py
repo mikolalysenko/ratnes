@@ -1,4 +1,4 @@
-"""Tests for the RAM cartridges (`crates/cart/src/board/ramcart.rt`): mappers 6, 8, 12 submapper
+"""Tests for the RAM cartridges (`crates/cart/src/board/copier.rt`): mappers 6, 8, 12 submapper
 1, 17, 561 and 562.
 
 Expected values come from the bank tables and register pictures of

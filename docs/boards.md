@@ -919,7 +919,7 @@ each group of instructions.
   with a model of the data sheet's tables. The game shows its whole playfield, whose halves come from different pattern
   tables; with the chip's program erased, one half is drawn from the wrong one.
 
-## Copiers' RAM cartridges (`crates/cart/src/board/ramcart.rt`)
+## Copiers' RAM cartridges (`crates/cart/src/board/copier.rt`)
 
 [6](https://www.nesdev.org/wiki/INES_Mapper_006) and [8](https://www.nesdev.org/wiki/INES_Mapper_008) (Front Fareast's Magic Card 1M and 2M),
 [12 submapper 1](https://www.nesdev.org/wiki/INES_Mapper_012) (Magic Card 4M), [17](https://www.nesdev.org/wiki/INES_Mapper_017) (Super Magic Card),
@@ -950,6 +950,34 @@ register set of the [Super Magic Card](https://www.nesdev.org/wiki/Super_Magic_C
   of `$4025` takes that interrupt back; that a reset leaves everything as it is.
 - `tests/test_board_ramcart.py` checks the module against the pages' tables, and starts a console with each kind of
   start-up code. No test from hardware covers these cartridges, and no image of one was at hand.
+
+## COOLGIRL (`crates/cart/src/board/coolgirl.rt` and four more)
+
+[342](https://www.nesdev.org/wiki/NES_2.0_Mapper_342) is a homebrew multicart for up to 128 MiB of games. Its one programmable chip can do as
+49 other mapper numbers. The menu copies a game's pictures into 512 KiB of CHR RAM, says at `$5000-$5007` where the game is, which address
+lines it doesn't have, which mapper it wants and how the banks are arranged, and locks those registers. The
+[author's sources](https://github.com/ClusterM/coolgirl-famicom-multicart) have the chip's logic; the semantics in `specs/Coolgirl.antt` say
+what that logic does, and are not a copy of it.
+
+- `coolgirl.rt` has the registers, the banks and the reads; `coolgirl_write.rt` and `coolgirl_high.rt` the writes; `coolgirl_clock.rt` what
+  happens as M2 falls; `coolgirl_line.rt` what the PPU's address and reads count.
+- The author's file leaves some mappers out, since not all of them fit into the chip at once. Here all of them are in: 0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 18,
+  21, 22, 23, 25, 30, 32, 33, 34, 36, 38, 42, 48, 65, 66, 67, 69, 70, 71, 73, 75, 78, 79, 83, 87, 89, 90, 93, 97, 112, 118, 133, 146, 152, 163, 184,
+  189, 206 and 228.
+- They are not always as on the boards they stand for, and `ratnes` keeps the chip's way: a bank at `$C000` that mapper 65 doesn't
+  have; no CHR banks for mapper 30; no cycle mode in the VRC4's timer; the FME-7's interrupt a cycle later; the VRC3's counter started only by a
+  write that finds it going; the MMC2's new bank in the very read that asks for it; an MMC3 whose counter gives no interrupt while it stays
+  at 0; an MMC5 and a J.Y. chip with only what one or two games need. The second of two writes in a row is ignored for every mapper.
+- **Not here:** programming the flash chip; the way back to the menu, which is to hold Left, Start, B and A while a game reads the controller;
+  and the test for a new famiclone.
+- `UNPINNED`: how long A12 was low is measured in falls of M2, where the chip counts its rises. CHR RAM and the console's RAM are as every other board has
+  them at power-on.
+- `tests/test_board_coolgirl.py` gives the chip and the boards of 41 of these mappers the same writes, and compares banks and
+  nametables after each. The other tests are the wiki's tables and cycle counts worked out from the author's logic. FCEUmm's core,
+  whose code for this mapper is by the same author, showed the same as `ratnes` in 1,596 images of random writes, but for a few
+  things in which it doesn't follow that logic: the PRG modes 2 and 3; a mask for A14 inside a 32 KiB bank; mapper 118 with four nametables; the
+  halved bank numbers of a VRC2a with CHR banks of more than 1 KiB; and mapper 83's registers for PRG bank C and, with flag 2, at four addresses of
+  the third CHR bank. The interrupts weren't compared with it. No test from hardware covers this cartridge.
 
 ## The Famicom Disk System (`crates/cart/src/board/fds.rt`, `fds_drive.rt`, `fds_sound.rt`)
 
@@ -1453,13 +1481,14 @@ These do, in `Cart::reset`:
 | 563, 570, 571, 617, 635, the [experimental](#a-vrc4-or-vrc2-with-something-beside-it-exp_vrcrt) boards with a VRC | Any reset | The register beside the chip is 0 again, and 563's interrupts are off; the chip keeps what it has (`UNPINNED`) |
 | 446, 468, the [experimental](#multicarts-that-imitate-other-boards-exp_hostrt-guisert) multicarts that imitate other boards | Any reset | As at power-on: 446 shows its menu; 468's serial chip keeps its bytes (`UNPINNED`) |
 | 256, 270, 408, 436, the [experimental](#consoles-whose-cpu-and-ppu-share-one-address-space-exp_onebusrt-exp_onebus_writert) consoles on one chip | Any reset | As at power-on (`UNPINNED`) |
+| [342](https://www.nesdev.org/wiki/NES_2.0_Mapper_342) | Never | The chip has no reset line; its registers, and the lock, stay |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py`, `tests/test_board_exp_vrc.py`, `tests/test_board_exp_lone.py`, `tests/test_board_exp_host.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_coolgirl.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py`, `tests/test_board_exp_vrc.py`, `tests/test_board_exp_lone.py`, `tests/test_board_exp_host.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 

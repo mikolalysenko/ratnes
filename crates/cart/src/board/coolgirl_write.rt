@@ -1,0 +1,229 @@
+//! Writes to the COOLGIRL chip below $8000: its own registers at $5000-$5FFF, and those of the mappers that have
+//! theirs there. `coolgirl.rt` names the sources, and `coolgirl_high.rt` has the writes from $8000 up.
+//!
+//! The chip's own registers are at the address's lower three bits, until bit 7 of the last locks them:
+//!
+//! | | |
+//! |---|---|
+//! | 0, 1 | Where the game is in the flash chip: A22 up, and A14 to A21 |
+//! | 2 | Bits 0 to 6: lines A14 to A20 that the game doesn't have. Bit 7: CHR A18, the same |
+//! | 3 | Bits 0 to 4: CHR bank A from A13 up. Bits 5 to 7: how the PRG banks are arranged |
+//! | 4 | Bits 0 to 4: CHR lines A13 to A17 that the game doesn't have. Bits 5 to 7: how the CHR banks are arranged |
+//! | 5 | Bits 0 and 1: the RAM's page. Bits 2 to 6: PRG bank A from A14 up. Bit 7: CHR bank A, A18 |
+//! | 6 | Bits 0 to 4: the mapper. Bits 5 to 7: its flags |
+//! | 7 | RAM on, CHR RAM writable, flash writable, mirroring (2), four nametables, the mapper's bit 5, lock |
+#![dialect(Rust)]
+
+use super::coolgirl::{
+    BASE_HIGH, BASE_LOW, CHR, CHR_MASK, CHR_MODE, CHR_TOP, CHR_WRITE, CODE, CoolGirl, FACTOR, FLAGS, FOUR, LOCKED,
+    LOW_ROM, MIRRORING, NANJING, PRG_A, PRG_B, PRG_C, PRG_D, PRG_MASK, PRG_MODE, PRG_WRITE, RAM_ON, RAM_PAGE,
+};
+use super::coolgirl_line::{M5_ACK, M5_LINE, M5_ON};
+
+impl CoolGirl {
+    // ---- The chip's own registers ----
+
+    /// The last register. Three mappers start with a bank of their own, which goes by the number there was
+    /// before this write.
+    fn setup_last(&mut self, code: u8, data: u8)
+        ensures sem { self.new ≡ specs.cool_setup_last self.old code «data» }
+    {
+        self.set(LOCKED, data >> 7);
+        self.put(CODE, 0x20, data / 2);
+        self.set(FOUR, (data >> 5) & 1);
+        self.set(MIRRORING, (data >> 3) & 3);
+        self.set(PRG_WRITE, (data >> 2) & 1);
+        self.set(CHR_WRITE, (data >> 1) & 1);
+        self.set(RAM_ON, data & 1);
+        match code {
+            17 => self.set(PRG_B, 0xFD),
+            23 => self.set(LOW_ROM, 1),
+            14 => self.set(PRG_B, 1),
+            _ => {}
+        }
+    }
+
+    fn setup(&mut self, code: u8, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.cool_setup self.old code addr «data» }
+    {
+        match addr & 7 {
+            0 => self.set(BASE_HIGH, data & 0x1F),
+            1 => self.set(BASE_LOW, data),
+            2 => {
+                self.put(CHR_MASK, 0x20, data / 4);
+                self.set(PRG_MASK, data & 0x7F);
+            }
+            3 => {
+                self.put(CHR, 0xF8, (data & 0x1F) * 8);
+                self.set(PRG_MODE, data >> 5);
+            }
+            4 => {
+                self.put(CHR_MASK, 0x1F, data);
+                self.set(CHR_MODE, data >> 5);
+            }
+            5 => {
+                self.set(CHR_TOP, data >> 7);
+                self.put(PRG_A, 0x3E, data / 2);
+                self.set(RAM_PAGE, data & 3);
+            }
+            6 => {
+                self.put(CODE, 0x1F, data);
+                self.set(FLAGS, data >> 5);
+            }
+            _ => self.setup_last(code, data),
+        }
+    }
+
+    // ---- Mappers with registers below $8000 ----
+
+    /// Mapper 163, whose registers turn the chip's own PRG modes 6 and 7 into each other.
+    fn write_163(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.cool_write_163 self.old addr «data» }
+    {
+        if addr == 0x5101 {
+            if self.on(NANJING + 4) && data == 0 {
+                self.set(NANJING + 5, self.byte(NANJING + 5) ^ 1);
+            }
+            self.set(NANJING + 4, data);
+        } else if addr == 0x5100 && data == 6 {
+            self.put(PRG_MODE, 1, 0);
+            self.set(PRG_B, 0x0C);
+        } else {
+            match (addr >> 8) & 3 {
+                0 => {
+                    self.put(PRG_MODE, 1, 1);
+                    self.put(PRG_A, 0x3C, (data & 0x0F) * 4);
+                    self.put(CHR_MODE, 1, data >> 7);
+                    self.set(NANJING + 1, data);
+                }
+                1 => self.set(NANJING + 3, data),
+                2 => {
+                    self.put(PRG_MODE, 1, 1);
+                    self.put(PRG_A, 0xC0, (data & 3) * 64);
+                    self.set(NANJING, data);
+                }
+                _ => self.set(NANJING + 2, data),
+            }
+        }
+    }
+
+    /// The MMC5's nametables: four, or one of the four usual arrangements.
+    fn tables_mmc5(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.cool_tables_mmc5 self.old «data» }
+    {
+        if data == 0xFF {
+            self.set(FOUR, 1);
+        } else {
+            self.set(FOUR, 0);
+            self.set(MIRRORING, match data & 0x14 {
+                0x00 => 2,
+                0x04 => 0,
+                0x10 => 1,
+                _ => 3,
+            });
+        }
+    }
+
+    /// As much of an MMC5 as one game needs.
+    fn write_mmc5(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.cool_write_mmc5 self.old addr «data» }
+    {
+        match addr {
+            0x5105 => self.tables_mmc5(data),
+            0x5115 => {
+                self.put(PRG_A, 0x1F, data & 0x1E);
+                self.put(PRG_B, 0x1F, data | 1);
+            }
+            0x5116 => self.put(PRG_C, 0x1F, data),
+            0x5117 => self.put(PRG_D, 0x1F, data),
+            0x5120 | 0x5121 | 0x5122 | 0x5123 => self.set(CHR + (addr & 3) as usize, data),
+            0x5128 | 0x5129 | 0x512A | 0x512B => self.set(CHR + 4 + (addr & 3) as usize, data),
+            0x5203 => {
+                self.set_line(M5_ACK, 1);
+                self.set_line(M5_LINE, data);
+            }
+            0x5204 => {
+                self.set_line(M5_ACK, 1);
+                self.set_line(M5_ON, data >> 7);
+            }
+            _ => {}
+        }
+    }
+
+    /// Mappers 79 and 146, and 133: at $4100-$5FFF where A8 is high.
+    fn write_nina(&mut self, code: u8, data: u8)
+        ensures sem { self.new ≡ specs.cool_write_nina self.old code «data» }
+    {
+        if code == 27 {
+            self.put(CHR, 0x38, (data & 7) * 8);
+            self.put(PRG_A, 0x04, data / 2);
+        } else {
+            self.put(CHR, 0x18, (data & 3) * 8);
+            self.put(PRG_A, 0x04, data);
+        }
+    }
+
+    /// Mappers 87 and 184 at $6000-$7FFF, and 38 in the upper half of it.
+    fn write_six(&mut self, code: u8, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.cool_write_six self.old code addr «data» }
+    {
+        match code {
+            12 => self.put(CHR, 0x18, (data & 1) * 16 + (data & 2) * 4),
+            31 => {
+                self.put(CHR, 0x1C, (data & 7) * 4);
+                self.put(CHR + 4, 0x1C, 0x10 + ((data >> 4) & 3) * 4);
+            }
+            32 => if addr >= 0x7000 {
+                self.put(PRG_A, 0x0C, (data & 3) * 4);
+                self.put(CHR, 0x18, (data & 0x0C) * 2);
+            },
+            _ => {}
+        }
+    }
+
+    /// Mapper 189, which is an MMC3 with another PRG register, at $4120-$7FFF.
+    fn write_189(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.cool_write_189 self.old «data» }
+    {
+        self.put(PRG_A, 0x3C, ((data & 0x0F) * 4) | ((data >> 4) * 4));
+    }
+
+    fn write_low(&mut self, code: u8, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.cool_write_low self.old code addr «data» }
+    {
+        let five = (addr & 0xF000) == 0x5000;
+        let nina = (addr & 0xE100) == 0x4100;
+        match code {
+            6 => if five { self.write_163(addr, data); },
+            13 => if addr == 0x5800 {
+                self.set(FACTOR, data);
+            } else if addr == 0x5801 {
+                self.set(FACTOR + 1, data);
+            },
+            15 => self.write_mmc5(addr, data),
+            27 | 28 => if nina { self.write_nina(code, data); },
+            12 | 31 | 32 => if addr >= 0x6000 { self.write_six(code, addr, data); },
+            _ => {}
+        }
+    }
+
+    /// The number and the flags are those from before the write, for the mapper's own registers work beside the
+    /// chip's while these aren't locked.
+    pub fn write(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.cool_write self.old addr «data» }
+    {
+        let code = self.byte(CODE);
+        let as_189 = code == 20 && self.flag(2) && addr >= 0x4120;
+        if addr >= 0x8000 {
+            self.write_high(code, addr, data);
+        } else {
+            if (addr & 0xF000) == 0x5000 && !self.on(LOCKED) {
+                self.setup(code, addr, data);
+            }
+            self.write_low(code, addr, data);
+            if as_189 {
+                self.write_189(data);
+            }
+        }
+    }
+}
