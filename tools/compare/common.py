@@ -72,7 +72,8 @@ SUPPORTED_MAPPERS = frozenset({
     # Multicarts around an MMC1 (crates/cart/src/board/mmc1multi.rt).
     297, 323, 374, 404, 461, 543, 550,
     # Boards of one game or one multicart (crates/cart/src/board/lone.rt).
-    51, 55, 233, 283, 331, 352, 354, 360, 400, 418, 433, 452, 474, 551, 553,
+    51, 55, 216, 233, 244, 283, 329, 331, 352, 354, 360, 400, 418, 433, 452, 474, 515, 517, 551,
+    553,
     # Boards with several chips in one (crates/cart/src/board/multichip.rt).
     14, 116, 351, 556,
     # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).
