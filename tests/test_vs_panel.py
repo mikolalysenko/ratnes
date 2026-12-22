@@ -1,4 +1,4 @@
-"""The control panel of the Vs. System (`crates/nes/src/vs.rt`, `src/vs.rt`).
+"""The Vs. System: its control panel and its RGB PPUs (`crates/nes/src/vs.rt`, `src/vs.rt`, `src/rgb.rt`).
 
 Programs read the ports the way a game does; what they must see is what
 https://www.nesdev.org/wiki/Vs._System#Registers and the board's schematic,
@@ -10,14 +10,15 @@ import re
 import tempfile
 import unittest
 
-from harness import ines, ratnes
+from harness import ratnes
+from screen_pictures import decode_png
 from test_board_mmc5 import _Asm
 
 CYCLES_PER_FRAME = 29780.5
 CYCLES_PER_SECOND = 1789773
 
 
-def vs_image(body, ppu=0, hardware=0, device=4, console=1):
+def vs_image(body, ppu=0, hardware=0, device=4, console=1, chr_rom=bytes(8192)):
     """An image for mapper 99 whose program starts with `body(asm)`, and then stands still."""
     a = _Asm(0xE000)
     a.sei(), a.cld(), a.ldx_imm(0xFF), a.txs()
@@ -30,7 +31,7 @@ def vs_image(body, ppu=0, hardware=0, device=4, console=1):
     prg[0x6000:0x6000 + len(code)] = code
     prg[0x7FFA:] = a.labels["end"].to_bytes(2, "little") + b"\x00\xE0" + b"\x00\xE0"
     head = bytes([0x4E, 0x45, 0x53, 0x1A, 2, 1, 0x30, 0x68 | console, 0, 0, 0, 0, 0, ppu | hardware << 4, 0, device])
-    return head + bytes(prg) + bytes(8192)
+    return head + bytes(prg) + chr_rom
 
 
 def read_ports(a):
@@ -77,6 +78,72 @@ def read_sticks(a):
     a.lda_abs(0x4017), a.emit(0x29, 1), a.emit(0x95, 0x30)
     a.inx(), a.emit(0xE0, 8), a.bne("next")
     a.jmp("again")
+
+
+# Tiles 0 to 3 are solid, in the colour of their number.
+SOLID = b"".join(bytes([255 * (n & 1)] * 8 + [255 * (n >> 1)] * 8) for n in range(4)) + bytes(8192 - 64)
+
+
+def sixteen_stripes(colours, mask):
+    """A picture of stripes 8 pixels wide: the backdrop, and three more colours, for each of four palettes in turn."""
+    def body(a):
+        a.lda_imm(0), a.sta_abs(0x2000), a.sta_abs(0x2001)
+        for turn in range(2):
+            a.label("wait%d" % turn), a.bit_abs(0x2002), a.bpl("wait%d" % turn)
+        a.lda_imm(0x3F), a.sta_abs(0x2006), a.lda_imm(0), a.sta_abs(0x2006)
+        for colour in colours:
+            a.lda_imm(colour), a.sta_abs(0x2007)
+        a.lda_imm(0x20), a.sta_abs(0x2006), a.lda_imm(0), a.sta_abs(0x2006)
+        a.ldy_imm(4), a.ldx_imm(0)
+        a.label("tiles")
+        a.emit(0x8A, 0x29, 0x03), a.sta_abs(0x2007)          # TXA; AND #3
+        a.inx(), a.bne("tiles")
+        a.emit(0x88), a.bne("tiles")                         # DEY
+        a.lda_imm(0x23), a.sta_abs(0x2006), a.lda_imm(0xC0), a.sta_abs(0x2006)
+        a.ldx_imm(16)
+        a.label("attributes")
+        for palette in range(4):
+            a.lda_imm(palette * 0x55), a.sta_abs(0x2007)
+        a.dex(), a.bne("attributes")
+        a.lda_imm(0), a.sta_abs(0x2005), a.sta_abs(0x2005)
+        a.label("start"), a.bit_abs(0x2002), a.bpl("start")
+        a.lda_imm(mask), a.sta_abs(0x2001)
+    return body
+
+
+# Red, green and blue in octal, 0 to 7, for each PPU number of the header.
+PALETTES = {
+    0: (
+        "333 014 006 326 403 503 510 420 320 120 031 040 022 000 000 000 "
+        "555 036 027 407 507 704 700 630 430 140 040 053 044 000 000 000 "
+        "777 357 447 637 707 737 740 750 660 360 070 276 077 000 000 000 "
+        "777 567 657 757 747 755 764 772 773 572 473 276 467 000 000 000 "
+    ),
+    2: (
+        "755 637 700 447 044 120 222 704 777 333 750 503 403 660 320 777 "
+        "357 653 310 360 467 657 764 027 760 276 000 200 666 444 707 014 "
+        "003 567 757 070 077 022 053 507 000 420 747 510 407 006 740 000 "
+        "000 140 555 031 572 326 770 630 020 036 040 111 773 737 430 473 "
+    ),
+    3: (
+        "000 750 430 572 473 737 044 567 700 407 773 747 777 637 467 040 "
+        "020 357 510 666 053 360 200 447 222 707 003 276 657 320 000 326 "
+        "403 764 740 757 036 310 555 006 507 760 333 120 027 000 660 777 "
+        "653 111 070 630 022 014 704 140 000 077 420 770 755 503 031 444 "
+    ),
+    4: (
+        "507 737 473 555 040 777 567 120 014 000 764 320 704 666 653 467 "
+        "447 044 503 027 140 430 630 053 333 326 000 006 700 510 747 755 "
+        "637 020 003 770 111 750 740 777 360 403 357 707 036 444 000 310 "
+        "077 200 572 757 420 070 660 222 031 000 657 773 407 276 760 022 "
+    ),
+    5: (
+        "430 326 044 660 000 755 014 630 555 310 070 003 764 770 040 572 "
+        "737 200 027 747 000 222 510 740 653 053 447 140 403 000 473 357 "
+        "503 031 420 006 407 507 333 704 022 666 036 020 111 773 444 707 "
+        "757 777 320 700 760 276 777 467 000 750 637 567 360 657 077 120 "
+    ),
+}
 
 
 class VsPanelTests(unittest.TestCase):
@@ -190,6 +257,50 @@ class VsPanelTests(unittest.TestCase):
             a.inx(), a.emit(0xE0, 10), a.bne("next")
         got = self.peek(vs_image(body), 2, list(range(0x20, 0x2A)) + list(range(0x30, 0x3A)))
         self.assertEqual(got, [0x80] * 8 + [0x81] * 2 + [0x00] * 8 + [0x01] * 2)
+
+    def colours(self, want, ppu, mask=0x0A, **more):
+        """What the PNG has for these 16 colour numbers; each palette's first is the backdrop."""
+        path = os.path.join(self.dir.name, "out.png")
+        image = vs_image(sixteen_stripes(want, mask), ppu=ppu, chr_rom=SOLID, **more)
+        done = ratnes("run", self.write("t.nes", image), "--frames", 6, "--png", path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(path, "rb") as f:
+            _, _, rows = decode_png(f.read())
+        return [rows[100][8 * i + 4] for i in range(16)]
+
+    def test_palettes(self):
+        """All 64 entries of each table, as https://www.nesdev.org/wiki/PPU_palettes#RGB draws them in octal."""
+        for ppu, row in PALETTES.items():
+            table = [tuple(int(d) for d in entry) for entry in "".join(row).split()]
+            self.assertEqual(len(table), 64)
+            for first in range(0, 64, 12):
+                numbers = [(first + i) % 64 for i in range(12)]
+                screen = []
+                for palette in range(4):
+                    screen += [0x0F] + numbers[3 * palette:3 * palette + 3]
+                got = self.colours(screen, ppu)
+                self.assertEqual(got, [tuple(round(d * 255 / 7) for d in table[n]) for n in screen], (ppu, first))
+
+    def test_emphasis_and_grey(self):
+        """An emphasis bit drives its own channel to the full; the grey bit takes the first column of the same row."""
+        screen = [0x0F, 0x21, 0x16, 0x2A] * 4
+        for mask, channel in ((0x20, 0), (0x40, 1), (0x80, 2)):
+            for ppu in (0, 2):
+                plain, tinted = self.colours(screen, ppu), self.colours(screen, ppu, 0x0A | mask)
+                for before, after in zip(plain, tinted):
+                    self.assertEqual(after, tuple(255 if i == channel else before[i] for i in range(3)))
+        for ppu in (0, 5):
+            self.assertEqual(self.colours(screen, ppu, 0x0B), self.colours([0x00, 0x20, 0x10, 0x20] * 4, ppu))
+
+    def test_no_dot_is_left_out(self):
+        """100 frames with the picture on: an RGB PPU's are all 341 x 262 dots, and a 2C02 leaves one out of every other."""
+        def dots(frames, **more):
+            path = self.write("t.nes", vs_image(sixteen_stripes([0] * 16, 0x0A), **more))
+            done = ratnes("run", path, "--frames", frames, "--time")
+            return int(re.search(r"master: (\d+)", done.stdout.decode())[1]) // 4
+        for ppu in (0, 2, 5):
+            self.assertAlmostEqual(dots(110, ppu=ppu) - dots(10, ppu=ppu), 100 * 341 * 262, delta=3)
+        self.assertAlmostEqual(dots(110, console=0) - dots(10, console=0), 100 * 341 * 262 - 50, delta=3)
 
     def test_what_asks_for_a_panel(self):
         """A NES 2.0 header's console type, or bit 0 of byte 7 in a clean iNES header."""
