@@ -99,7 +99,7 @@ bits of the MMC3's registers, which changes nothing for images the chip can hold
 
 | Chip | Mapper | PRG | CHR | Mirroring | IRQ |
 |---|---|---|---|---|---|
-| Namco 108 | [206](https://www.nesdev.org/wiki/INES_Mapper_206) | 8+8 KiB + fixed last 16; submapper 1: fixed 32 | 2+2+1+1+1+1 KiB | Header | — |
+| Namco 108 | [206](https://www.nesdev.org/wiki/INES_Mapper_206) | 8+8 KiB + fixed last 16; submapper 1: fixed 32 | 2+2+1+1+1+1 KiB | Header | Three games for the Vs. System have [a protection chip](vs-system.md#the-protection-chips) beside it |
 | Namco 108 | [88](https://www.nesdev.org/wiki/INES_Mapper_088), [154](https://www.nesdev.org/wiki/INES_Mapper_154) | As 206 | As 206; `$1000-$1FFF` from the second 64 KiB | Header; 154: one screen, bit 6 | — |
 | Namco 108 | [95](https://www.nesdev.org/wiki/INES_Mapper_095) | As 206 | As 206 | Per nametable, from CHR bank bit 5 | — |
 | Namco 108 | [76](https://www.nesdev.org/wiki/INES_Mapper_076) | As 206 | Four 2 KiB | Header | — |
