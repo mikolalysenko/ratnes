@@ -189,6 +189,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `34`: boards around a VRC2 or VRC4 — kind tag (`u8`, `vrcclone_kind_tag`), `regs` (`[u8; 16]`), `place` (`u8`), `count` (`u16`), then the VRC as in tag `12`
    - `35`: the 8025 and the AA6023 — kind tag (`u8`, `mmc3ext_kind_tag`), `regs` (`[u8; 16]`), `banks` (`[u8; 16]`), `place` (`u8`), then the MMC3 as in tag `4`
    - `36`: boards with a counter of their own — kind tag (`u8`, `counted_kind_tag`), `regs` (`[u8; 16]`), `banks` (`[u8; 16]`), `count` (`u16`), `step` (`u8`), `on` and `line` (`bool`), then the MMC3 as in tag `4`
+   - `37`: boards that switch their CHR RAM by the nametable address — kind tag (`u8`, `autochr_kind_tag`), `regs` (`[u8; 16]`), `seen` (`u8`), `high` (`bool`); a serial EEPROM's contents and state are in the cartridge's `vram`
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes

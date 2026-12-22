@@ -1,0 +1,140 @@
+-- Serial EEPROMs on a three-wire bus: a 93C66 with bytes (`wide` false), or a 93C56 with 16-bit
+-- words. From a manufacturer's data sheet: https://www.onsemi.com/pdf/datasheet/cat93c66-d.pdf
+--
+-- The contents are the first 512 (or 256) bytes of `vram`. Behind them:
+--
+-- - 512: 0 waits for a start, 1 takes an instruction, 2 takes data, 3 sends, 4 has an instruction
+--   that the fall of CS carries out, 5 does nothing until CS falls
+-- - 513: bits in, or left to send
+-- - 514 and 515: the shift register, low byte first; 516 and 517: the address
+-- - 518: 1 to store at one address, 2 at every one
+-- - 519: 1 while the output is driven low; 520: whether writes are allowed; 521: the clock line
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌≡◌, ◌||◌,
+    refl
+
+abbrev pub has_microwire : (mapper saved : ℕ) → Bool
+has_microwire mapper saved = eqb mapper 164 || (eqb mapper 558 && eqb saved 512)
+
+abbrev pub microwire_pair : (vram : List ℕ) → (at : ℕ) → ℕ
+microwire_pair vram at = mmc5_vram_byte vram at + mmc5_vram_byte vram (at + 1) * 256
+
+abbrev pub microwire_set_pair : (vram : List ℕ) → (at value : ℕ) → List ℕ
+microwire_set_pair vram at value =
+    mmc5_set_vram_flag (mmc5_set_vram_flag vram at (bit_and value 255)) (at + 1) (value / 256)
+
+abbrev pub microwire_fetch : (vram : List ℕ) → (wide : Bool) → (word : ℕ) → ℕ
+microwire_fetch vram wide word =
+    cond wide (microwire_pair vram (bit_and word 127 * 2))
+        (mmc5_vram_byte vram (bit_and word 511) * 256)
+
+-- The first `count` bytes, from the last to the first.
+pub microwire_fill : (vram : List ℕ) → (wide : Bool) → (value count : ℕ) → List ℕ
+microwire_fill vram wide value zero = vram
+microwire_fill vram wide value (suc n) =
+    mmc5_set_vram_flag (microwire_fill vram wide value n) n
+        (cond (eqb (n % 2) 0) (bit_and value 255) (cond wide (value / 256) (bit_and value 255)))
+
+-- The two equations of `microwire_fill`, for proofs outside this module.
+pub microwire_fill_none :
+  (vram : List ℕ) (wide : Bool) (value : ℕ) → microwire_fill vram wide value 0 ≡ vram
+unfolding microwire_fill
+microwire_fill_none vram wide value = refl
+
+pub microwire_fill_step :
+  (vram : List ℕ) (wide : Bool) (value n : ℕ) →
+  microwire_fill vram wide value (suc n) ≡
+    mmc5_set_vram_flag (microwire_fill vram wide value n) n
+      (cond (eqb (n % 2) 0) (bit_and value 255) (cond wide (value / 256) (bit_and value 255)))
+unfolding microwire_fill
+microwire_fill_step vram wide value n = refl
+
+abbrev pub microwire_carry_out : (vram : List ℕ) → (wide : Bool) → List ℕ
+microwire_carry_out vram wide =
+    let value = microwire_pair vram 514 in
+    let word = microwire_pair vram 516 in
+    cond (eqb (mmc5_vram_byte vram 520) 0) vram
+    (cond (not (eqb (mmc5_vram_byte vram 518) 1))
+        (microwire_fill vram wide value (cond wide 256 512))
+    (cond wide (microwire_set_pair vram (bit_and word 127 * 2) value)
+    (mmc5_set_vram_flag vram (bit_and word 511) (bit_and value 255))))
+
+abbrev pub microwire_begin : (vram : List ℕ) → (step : ℕ) → List ℕ
+microwire_begin vram step = mmc5_set_vram_flag (mmc5_set_vram_flag vram 512 step) 513 0
+
+abbrev pub microwire_prepare : (vram : List ℕ) → (reach : ℕ) → (erase : Bool) → List ℕ
+microwire_prepare vram reach erase =
+    microwire_begin
+        (microwire_set_pair (mmc5_set_vram_flag vram 518 reach) 514 (cond erase 65535 0))
+        (cond erase 4 2)
+
+abbrev pub microwire_extended : (vram : List ℕ) → (which : ℕ) → List ℕ
+microwire_extended vram which =
+    cond (eqb which 1 || eqb which 2) (microwire_prepare vram 2 (eqb which 2))
+        (microwire_begin (mmc5_set_vram_flag vram 520 (cond (eqb which 3) 1 0)) 5)
+
+abbrev pub microwire_decode : (vram : List ℕ) → (wide : Bool) → List ℕ
+microwire_decode vram wide =
+    let shift = microwire_pair vram 514 in
+    let opcode = cond wide (bit_and (shift / 256) 3) (bit_and (shift / 512) 3) in
+    let which = cond wide (bit_and (shift / 64) 3) (bit_and (shift / 128) 3) in
+    let placed =
+        microwire_set_pair vram 516 (cond wide (bit_and shift 255) (bit_and shift 511)) in
+    cond (eqb opcode 2) (microwire_begin (mmc5_set_vram_flag placed 519 1) 3)
+    (cond (eqb opcode 0) (microwire_extended placed which)
+    (microwire_prepare placed 1 (eqb opcode 3)))
+
+abbrev pub microwire_last : (vram : List ℕ) → (count : ℕ) → Bool
+microwire_last vram count = eqb ((mmc5_vram_byte vram 513 + 1) % 256) count
+
+abbrev pub microwire_take : (vram : List ℕ) → (line : Bool) → List ℕ
+microwire_take vram line =
+    mmc5_set_vram_flag
+        (microwire_set_pair vram 514
+            (bit_and (microwire_pair vram 514) 32767 * 2 + cond line 1 0))
+        513
+        ((mmc5_vram_byte vram 513 + 1) % 256)
+
+abbrev pub microwire_send : (vram : List ℕ) → (wide : Bool) → List ℕ
+microwire_send vram wide =
+    let word = microwire_pair vram 516 in
+    let left = mmc5_vram_byte vram 513 in
+    let value =
+        cond (eqb left 0) (microwire_fetch vram wide word) (microwire_pair vram 514) in
+    let counted =
+        cond (eqb left 0)
+            (mmc5_set_vram_flag (microwire_set_pair vram 516 ((word + 1) % 65536)) 513
+                (cond wide 15 7))
+            (mmc5_set_vram_flag vram 513 ((left + 255) % 256)) in
+    microwire_set_pair (mmc5_set_vram_flag counted 519 (cond (leb 32768 value) 0 1)) 514
+        (bit_and value 32767 * 2)
+
+abbrev pub microwire_rise : (vram : List ℕ) → (wide line : Bool) → List ℕ
+microwire_rise vram wide line =
+    let step = mmc5_vram_byte vram 512 in
+    let taken = microwire_take vram line in
+    cond (eqb step 0)
+        (cond line (microwire_begin (mmc5_set_vram_flag vram 519 0) 1) vram)
+    (cond (eqb step 1)
+        (cond (microwire_last vram (cond wide 10 11)) (microwire_decode taken wide) taken)
+    (cond (eqb step 2)
+        (cond (microwire_last vram (cond wide 16 8)) (microwire_begin taken 4) taken)
+    (cond (eqb step 3) (microwire_send vram wide)
+    vram)))
+
+abbrev pub microwire_drive : (vram : List ℕ) → (wide select clock line : Bool) → List ℕ
+microwire_drive vram wide select clock line =
+    let clocked = mmc5_set_vram_flag vram 521 (cond clock 1 0) in
+    let done =
+        cond (eqb (mmc5_vram_byte clocked 512) 4) (microwire_carry_out clocked wide) clocked in
+    cond select
+        (cond (clock && eqb (mmc5_vram_byte vram 521) 0)
+            (microwire_rise clocked wide line)
+            clocked)
+        (microwire_begin (mmc5_set_vram_flag done 519 0) 0)
+
+abbrev pub microwire_high : (vram : List ℕ) → Bool
+microwire_high vram = eqb (mmc5_vram_byte vram 519) 0
