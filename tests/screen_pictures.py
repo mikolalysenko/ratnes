@@ -552,7 +552,7 @@ def _paddletest_block(rows, y):
 def check_paddletest(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
     """The block follows the knob and turns green with the button; "ND" has its own place."""
     seen = set()
-    for position, fire in ((0x62, False), (0x9B, True), (0xC4, False), (0xF2, True), (0x188, False)):
+    for position, fire in ((0x62, False), (0x98, True), (0xB3, False), (0xE9, True), (0x170, False)):
         spec = "1:%d%s" % (position, "+" if fire else "")
         args = ("--vaus", spec, "--trace")
         got, err = _run_png_with_args(path, 40, extra_args=args, wall_timeout=wall_timeout, screen=True)

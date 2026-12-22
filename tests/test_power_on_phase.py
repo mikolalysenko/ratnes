@@ -22,19 +22,22 @@ import tempfile
 import unittest
 
 from harness import ines, ratnes
+from test_host import make_rnm
 from test_pin_clock import _build_rom, _emit_exact_delay, _parse_peeks
 
 TRACE_RE = re.compile(r"^([0-9A-F]{4})\s.*\bCYC:(\d+)")
 
 # CPU cycles at which an NTSC `$2002` read lands on dot (241, 1), the dot that
-# sets the vblank flag, at alignment 0 with the PPU `k` dots ahead. A read there
+# sets the vblank flag, at alignment 0 with a dot offset of `k`. A read there
 # returns 0 and suppresses the flag for that frame
 # (https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing). With rendering
 # off every frame is 341 * 262 = 89,342 dots, the flag is set at linear dot
 # 241 * 341 + 1 = 82,182 of each frame, and a read on CPU cycle C at alignment
-# 0 sees 3 * C - 2 dots (tests/test_pin_clock.py pins that relation). So
-# 3 * C - 2 + k = 82,182 + 89,342 * frame:
-SUPPRESS_CYCLE = {2: 27394, 1: 57175, 0: 86956}
+# 0 sees 3 * C - 2 dots (tests/test_pin_clock.py pins that relation) and the
+# six that pass between the release of /RST and the CPU's reset sequence
+# (https://www.nesdev.org/wiki/PPU_power_up_state). So
+# 3 * C - 2 + 6 + k = 82,182 + 89,342 * frame:
+SUPPRESS_CYCLE = {2: 27392, 1: 57173, 0: 86954}
 
 
 def _race_rom(cycle):
@@ -54,6 +57,18 @@ def _race_rom(cycle):
     spin = 0xC000 + len(code)
     code.extend((0x4C, spin & 0xFF, (spin >> 8) & 0xFF))
     return _build_rom(code)
+
+
+def _nmi_rom(cycle):
+    """Writes $80 to $2000 in the cycle `cycle` after the first instruction's first, then
+    waits. The interrupt handler counts in $10 and turns interrupts off."""
+    code = bytearray()
+    _emit_exact_delay(code, cycle - 2 - 3)
+    code += bytes((0xA9, 0x80, 0x8D, 0x00, 0x20))  # LDA #$80; STA $2000
+    spin = 0xC000 + len(code)
+    code += bytes((0x4C, spin & 0xFF, spin >> 8))
+    # INC $10; LDA #0; STA $2000; RTI
+    return _build_rom(code, bytes((0xE6, 0x10, 0xA9, 0x00, 0x8D, 0x00, 0x20, 0x40)))
 
 
 def _dma_rom():
@@ -183,6 +198,28 @@ class PowerOnPhaseTests(unittest.TestCase):
                             ("--power-on-dot-offset", "256"), ("--power-on-dot-offset", "x")):
             done = ratnes("run", rom, "--frames", 1, flag, value)
             self.assertNotEqual(done.returncode, 0, f"{flag} {value}")
+
+    def test_register_writes_are_lost_until_the_documented_cycle(self):
+        # "Writes to the following registers are ignored if earlier than ~29658 CPU clocks
+        # after reset", and on a PAL console "until ~33132 CPU clocks after power and reset,
+        # 9 clocks less than 311 scanlines": https://www.nesdev.org/wiki/PPU_power_up_state.
+        # Counted from the first instruction, a write of $80 to $2000 is lost a cycle before
+        # the page's figure and lets the next vertical blank interrupt two cycles after it,
+        # in every clock phase. Without `nes::clock::RELEASE_LEAD` it would take two more.
+        for region, figure, alignments, offsets in (("ntsc", 29658, 4, 3), ("pal", 33132, 5, 4)):
+            for after, want in ((figure - 1, 0), (figure + 2, 1)):
+                image = _nmi_rom(after)
+                rom = self.path(f"{region}{after}.nes", image)
+                for alignment in range(alignments):
+                    movie = self.path(f"{region}{alignment}.rnm", make_rnm(
+                        image, ["f . ........ -"] * 4, alignment=alignment, region=region))
+                    for offset in range(offsets):
+                        done = ratnes("run", rom, "--movie", movie, "--region", region,
+                                      "--cycles", after + 34000, "--peek", "0010",
+                                      "--power-on-dot-offset", offset)
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual(_parse_peeks(done.stdout)["0010"], want,
+                                         f"{region}, write in cycle {after}, phase {alignment}, {offset}")
 
     def test_get_first_changes_the_oam_dma_length(self):
         # https://www.nesdev.org/wiki/DMA#OAM_DMA

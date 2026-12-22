@@ -61,7 +61,7 @@ class Encoding(unittest.TestCase):
         self.assertEqual(observed(list(trace([], events, 46))), [0, 0])
         start = [(0, 9, 0, False, False)]
         self.assertEqual(start[-1][0] + 1, 1)
-        self.assertEqual(encode_partial([], start, 27395)[-1], (27394, 9, 0, False, False))
+        self.assertEqual(encode_partial([], start, 27391)[-1], (27392, 9, 0, False, False))
 
 
 @unittest.skipUnless(os.path.isfile(RATNES), "requires ratnes test builder")
@@ -97,7 +97,7 @@ class Recording(unittest.TestCase):
                             "--cycles"], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("billed=1", p.stdout)
-        self.assertIn("cycles_mod64=27395", p.stdout)
+        self.assertIn("cycles_mod64=27393", p.stdout)
 
 
 @unittest.skipUnless(os.path.isfile(RATNES), "requires ratnes test builder")
@@ -145,13 +145,13 @@ class EdgeCases(unittest.TestCase):
         self.roundtrip(
             controller_log_rom(),
             ["f . ........ -", "f . .......A -"],
-            ["e 27395 . ......B. ........", "e 28000 . ........ ........"],
+            ["e 27393 . ......B. ........", "e 28000 . ........ ........"],
             ["--cycles", 30000],
             peeks="0000,0001,0002",
             expected_body=[
                 "e 0 . ........ ........",
-                "e 27395 . .......A ........",
-                "e 27395 . ......B. ........",
+                "e 27393 . .......A ........",
+                "e 27393 . ......B. ........",
                 "e 28000 . ........ ........",
                 "e 29999 . ........ ........",
             ],
@@ -176,7 +176,7 @@ class EdgeCases(unittest.TestCase):
             reset_probe_rom(), [], ["e 0 r ........ ........"], ["--frames", 1],
             peeks="0010,0011,0012,0014",
             # The PPU starts again at the end of the first cycle, so the frame is a cycle longer.
-            expected_body=["e 0 r ........ ........", "e 27395 r ........ ........"],
+            expected_body=["e 0 r ........ ........", "e 27393 r ........ ........"],
         )
 
     def test_frame1_power_cycle_cut_mid_frame(self):
@@ -188,7 +188,7 @@ class EdgeCases(unittest.TestCase):
             peeks="0010,0011,0012,0014",
             expected_body=[
                 "e 0 . ........ ........",
-                "e 27395 p ........ ........",
+                "e 27393 p ........ ........",
                 "e 27400 . .......A ........",
                 "e 27499 . .......A ........",
             ],
@@ -212,8 +212,8 @@ class EdgeCases(unittest.TestCase):
         self.roundtrip(
             two_reads_rom(),
             ["f . .......A -", "f . ......B. -"],
-            ["e 27395 . ........ ........"],
-            ["--cycles", 27395],
+            ["e 27393 . ........ ........"],
+            ["--cycles", 27393],
             expected_body=["f . .......A -"],
         )
 

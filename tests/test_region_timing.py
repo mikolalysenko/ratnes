@@ -130,6 +130,11 @@ def first_trace_at(stdout_bytes, pc_hex):
     return None
 
 
+# The dot of line 0 that the picture is on when the CPU's first cycle starts (`clock::RELEASE_LEAD`).
+# https://www.nesdev.org/wiki/PPU_power_up_state
+RELEASE_LEAD = 6
+
+
 class RegionVblankTimingTests(unittest.TestCase):
     """Issue #27: per-region first-vblank/first-NMI cycle and VBL flag duration."""
 
@@ -144,21 +149,22 @@ class RegionVblankTimingTests(unittest.TestCase):
         return path
 
     def test_first_vblank_and_first_nmi_cycle_per_region(self):
-        # Frame 0 vblank start dot (0-indexed tick):
-        #   NTSC:  241*341+1 = 82,182 -> master 82,183*4 = 328,732 -> ceil(/12) = 27,395 cycles
-        #   PAL:   241*341+1 = 82,182 -> master 82,183*5 = 410,915 -> ceil(/16) = 25,683 cycles
-        #   Dendy: 291*341+1 = 99,232 -> master 99,233*5 = 496,165 -> ceil(/15) = 33,078 cycles
+        # Frame 0 vblank start dot (0-indexed tick from the CPU's first cycle, when the picture is on dot 6:
+        # `clock::RELEASE_LEAD`, https://www.nesdev.org/wiki/PPU_power_up_state):
+        #   NTSC:  241*341+1-6 = 82,176 -> master 82,177*4 = 328,708 -> ceil(/12) = 27,393 cycles
+        #   PAL:   241*341+1-6 = 82,176 -> master 82,177*5 = 410,885 -> ceil(/16) = 25,681 cycles
+        #   Dendy: 291*341+1-6 = 99,226 -> master 99,227*5 = 496,135 -> ceil(/15) = 33,076 cycles
         # First NMI fires on frame 1 (after frame-0 warm-up ends):
-        #   NTSC:  dot 89,342 + 82,182 = 171,524 -> master 686,100 -> NMI sampled cycle 57,175
-        #   PAL:   dot 106,392 + 82,182 = 188,574 -> master 942,875 -> NMI sampled cycle 58,929
-        #   Dendy: dot 106,392 + 99,232 = 205,624 -> master 1,028,125 -> NMI sampled cycle 68,541
+        #   NTSC:  dot 89,342 + 82,176 = 171,518 -> master 686,076 -> NMI sampled cycle 57,173
+        #   PAL:   dot 106,392 + 82,176 = 188,568 -> master 942,845 -> NMI sampled cycle 58,927
+        #   Dendy: dot 106,392 + 99,226 = 205,618 -> master 1,028,095 -> NMI sampled cycle 68,539
         # https://www.nesdev.org/wiki/Cycle_reference_chart
         # https://www.nesdev.org/wiki/PPU_frame_timing
         rom = self._save("nmi.nes", build_nmi_probe_rom())
         cases = [
-            ("ntsc",  27395, 241, 57175),
-            ("pal",   25683, 241, 58929),
-            ("dendy", 33078, 291, 68541),
+            ("ntsc",  27393, 241, 57173),
+            ("pal",   25681, 241, 58927),
+            ("dendy", 33076, 291, 68539),
         ]
         for region, exp_first_vbl_cyc, exp_vbl_line, exp_nmi_signal_cyc in cases:
             with self.subTest(region=region):
@@ -266,6 +272,7 @@ class RegionVblankTimingTests(unittest.TestCase):
                 0xD8,             # CLD
                 0xA2, 0xFF,       # LDX #$FF
                 0x9A,             # TXS
+                0x24, 0x00, 0xEA, # BIT $00; NOP: no read of $2002 below meets the flag's own dot
                 0x2C, 0x02, 0x20, # BIT $2002
                 0x2C, 0x02, 0x20, # v1: BIT $2002
                 0x10, 0xFB,       #     BPL v1
@@ -321,7 +328,7 @@ class RegionVblankTimingTests(unittest.TestCase):
                 gray_xs = [x for x in range(2, w - 2) if rows[100][x][0] == rows[100][x][1] == rows[100][x][2]]
                 self.assertTrue(gray_xs, f"{region}: no grayscale pixels found on y=100")
                 m_write = cpu_div * (hit["cyc"] + 3) + want_write_at
-                want_x = (m_write // ppu_div) - (3 * frame_dots + 100 * 341 + 3)
+                want_x = (m_write // ppu_div) - (3 * frame_dots + 100 * 341 + 3 - RELEASE_LEAD)
                 self.assertEqual(
                     gray_xs[0], want_x,
                     f"{region}: grayscale started at x={gray_xs[0]}, expected x={want_x} "
