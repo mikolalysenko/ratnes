@@ -76,6 +76,8 @@ SUPPORTED_MAPPERS = frozenset({
     14, 116, 351, 556,
     # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).
     269, 356, 512,
+    # An MMC3 with a flash chip or an ADPCM queue (crates/cart/src/board/mmc3chip.rt).
+    406, 451, 594,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })
