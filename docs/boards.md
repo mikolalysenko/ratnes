@@ -929,6 +929,12 @@ register set of the [Super Magic Card](https://www.nesdev.org/wiki/Super_Magic_C
 - `tests/test_board_ramcart.py` checks the module against the pages' tables, and starts a console with each kind of
   start-up code. No test from hardware covers these cartridges, and no image of one was at hand.
 
+## The Famicom Disk System (`crates/cart/src/board/fds.rt`, `fds_drive.rt`, `fds_sound.rt`)
+
+[20](https://www.nesdev.org/wiki/INES_Mapper_020) is Nintendo's RAM adapter with its disk drive: 32 KiB of RAM, a timer, a watchdog over the RAM's refresh,
+the drive bit by bit and a wavetable channel. The disks are the image's miscellaneous ROM. [docs/disk-system.md](disk-system.md)
+has how to run one, what is modelled, and what is `UNPINNED`; `tests/test_board_fds.py` checks it with programs of its own.
+
 ## Sound chips (`crates/cart/src/board/sound.rt`)
 
 A Famicom leads its sound through the cartridge, which may add some of its own. The chips that do so are part of the
@@ -942,6 +948,7 @@ board's resistors, and is left to the program that writes the sound (`src/cartso
 | [Konami VRC6](https://www.nesdev.org/wiki/VRC6_audio) | 24, 26 | Two pulses and a sawtooth | `ntbank_vrc6.rt` |
 | [Konami VRC7](https://www.nesdev.org/wiki/VRC7_audio) | 85, but not submapper 1, whose board doesn't lead the sound anywhere | Six of FM synthesis | `vrc7_sound.rt`, `opll.rt` |
 | [Sunsoft 5B](https://www.nesdev.org/wiki/Sunsoft_5B_audio) | 69 | Three square waves with a noise and an envelope | `fme7_sound.rt` |
+| [Famicom Disk System](https://www.nesdev.org/wiki/FDS_audio) | 20 | One wave, with a unit that bends its pitch | `fds_sound.rt` |
 | [Nintendo MMC5](https://www.nesdev.org/wiki/MMC5_audio) | 5 | Two pulses as the console's, and a converter | `mmc5_sound.rt` |
 
 - A program can see the MMC5's: `$5015` says which of its pulses are still counting, and its converter, which a program
@@ -1037,11 +1044,12 @@ These do, in `Cart::reset`:
 | [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | Any reset | As at power-on (`UNPINNED`) |
 | [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560), submapper 1 | Any reset | Shows mode 1 |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
+| [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
@@ -1074,4 +1082,4 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
   its page has no registers, no image with this number is known here, and [a list of the
   family](https://forums.nesdev.org/viewtopic.php?p=283728#p283728) does not say which board the number means.
 - **MMC5 vertical split (`$5200-$5202`)**: deferred; core MMC5 (PRG/CHR banking, 8x16 CHR split, ExRAM modes 0–3 including ExGrafix mode 1, fill mode, nametable mapping, scanline IRQ & in-frame detection, multiplier, PRG RAM protection) is supported.
-- **Other sound in cartridges** ([#40](https://github.com/mikolalysenko/ratnes/issues/40)): the disk system's, which some of its games on cartridges still write to; the speech chips and converters of the boards that say so above.
+- **Other sound in cartridges** ([#40](https://github.com/mikolalysenko/ratnes/issues/40)): the disk system's channel in the boards that carry its games on cartridges, some of which still write to it; the speech chips and converters of the boards that say so above.

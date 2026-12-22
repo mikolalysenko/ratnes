@@ -1045,6 +1045,10 @@ class HostTests(unittest.TestCase):
                 info = ratnes("movie", "info", mp)
                 self.assertEqual(info.returncode, 0, info.stderr)
                 rep = parse_kv(info.stdout)["replayable"]
+                if want_substr == "fds":
+                    # Refused above because this game isn't on a disk, which `info` can't know.
+                    self.assertEqual(rep, "with a disk")
+                    continue
                 self.assertTrue(rep.startswith(f"no (line {want_line}:"), rep)
                 self.assertIn(want_substr, rep)
 

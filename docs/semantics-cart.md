@@ -31,7 +31,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 
 - `crates/cart/src/board.rt`: `bank_offset`, `last_bank`, `second_last_bank`, `read_prg_ram`,
   `write_prg_ram`, `read_chr`, `write_chr`, `ciram_index`
-- `crates/cart/src/board/*.rt`: all 47 board modules (`event`, `nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
+- `crates/cart/src/board/*.rt`: all 48 board modules (`event`, `nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
   `mmc5`, `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`,
   `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`, `latch`, `paged` with
   `paged_write`, `paged_low`, `paged_rambo` and `paged_irq`, `ntbank` with `ntbank_write`, `ntbank_n163`, `ntbank_vrc6` and `ntbank_flash`,
@@ -42,20 +42,22 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `counted` with `counted_write`, `autochr` with `autochr_write` and `microwire`,
   `mmc1multi` with `mmc1multi_write`,
   `lone` with `lone_write`, `multichip` with `multichip_write`, `mmc3vram` with `mmc3vram_555`,
-`mmc3chip` with `mmc3chip_flash`, `vrc5`, `tilebank`, `pic`, `ramcart`;
-  see [docs/boards.md](boards.md)); the last twenty-four are specified in `specs/Ntbank.antt`, `specs/Fcg.antt`, `specs/Serial.antt`,
+`mmc3chip` with `mmc3chip_flash`, `vrc5`, `tilebank`, `pic`, `ramcart`,
+  `fds` with `fds_drive` and `fds_sound`;
+  see [docs/boards.md](boards.md)); the last twenty-five are specified in `specs/Ntbank.antt`, `specs/Fcg.antt`, `specs/Serial.antt`,
   `specs/Mmc3x.antt`, `specs/Multi.antt`, `specs/Disk.antt`, `specs/Menu.antt`, `specs/Outer.antt`, `specs/Mmc3multi.antt`,
   `specs/Mmc3port.antt`, `specs/Mmc3clone.antt`, `specs/Jy.antt`,
   `specs/Vrcclone.antt`, `specs/Mmc3ext.antt`,
   `specs/Counted.antt`, `specs/Autochr.antt` (with `specs/Microwire.antt`), `specs/Mmc1multi.antt`,
-  `specs/Lone.antt`, `specs/Multichip.antt`, `specs/Mmc3vram.antt`, `specs/Mmc3chip.antt`, `specs/Vrc5.antt`, `specs/Tilebank.antt`, `specs/Pic.antt` and `specs/Ramcart.antt`
+  `specs/Lone.antt`, `specs/Multichip.antt`, `specs/Mmc3vram.antt`, `specs/Mmc3chip.antt`, `specs/Vrc5.antt`, `specs/Tilebank.antt`, `specs/Pic.antt`, `specs/Ramcart.antt` and `specs/Fds.antt`
+  (with `specs/FdsSound.antt`)
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `build_paged`, `build_ntbank`, `build_fcg`, `build_mmc3x`, `build_multi`,
   `build_disk`, `build_menu`, `build_outer`, `build_mmc3multi`, `build_mmc3port`, `build_mmc3clone`, `build_jy`, `build_vrcclone`, `build_mmc3ext`, `build_counted`, `build_autochr`, `build_mmc1multi`, `build_lone`, `build_multichip`, `build_mmc3vram`, `build_mmc3chip`, `build_vrc5`, `build_tilebank`, `build_pic`, `build_ramcart`, `least_prg_ram`, `sat_add_usize`, `initial_prg_ram_len`, `initial_chr_ram_len`, `initial_vram_len`,
   `ppu_read_chr`, `ppu_write_chr`, `Cart::{new, cpu_read, cpu_read_ack, ppu_reg_snoop,
   cpu_write, plain_read, ppu_read, ppu_write, ppu_addr, cpu_clock, irq, arrangement}`
-- `crates/cart/src/state.rt`: canonical savestate codec for all 47 board variants (tags 0..=46)
+- `crates/cart/src/state.rt`: canonical savestate codec for all 48 board variants (tags 0..=47)
 
 ### Hardware notes and differences from literal code
 

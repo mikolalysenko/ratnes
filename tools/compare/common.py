@@ -88,6 +88,8 @@ SUPPORTED_MAPPERS = frozenset({
     355,
     # Copiers' RAM cartridges (crates/cart/src/board/ramcart.rt).
     6, 8, 17, 561, 562,
+    # The Famicom Disk System (crates/cart/src/board/fds.rt).
+    20,
     # Second numbers of boards listed above.
     27, 39, 54, 109, 110, 128, 129, 130, 131, 135, 151, 160, 161, 179, 223, 224, 251, 301, 431,
 })

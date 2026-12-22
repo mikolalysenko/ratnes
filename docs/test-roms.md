@@ -291,5 +291,5 @@ their current upstream HEADs (`christopherpow/nes-test-roms` `95d8f621ae55`,
 | `pinobatch/zap-ruder` | NOASSERTION | release `ruder.nes` | 113 KB | No | No (Zapper peripheral required) | Not added |
 | `calcwatch/nestests` | MIT | `8182e4e6583ecb290bea8e7fca474e7f2b3ebefc` | 45 KB | No | Source only; Family BASIC keyboard / MMC5 (unsupported) | Not added |
 | `nesdev-org/MesenTests` | None specified | `30d3fef97a1014b0f6b5c7e760e33d4481bb68a1` | 46.6 MB | Duplicates (`.mtp`) | Not ROMs (MesenCE `.mtp` recordings) | Not added |
-| `TakuikaNinja/FDS-*` | Mixed / none | various | < 200 KB | No | FDS (unsupported) | Not added |
+| `TakuikaNinja/FDS-*` | Mixed / none | various | < 200 KB | No | FDS: they need a copy of Nintendo's program | Not added |
 | Older blargg APU (`test_apu_2`, `test_apu_env`, `test_apu_sweep`, `test_apu_timers`, `test_tri_lin_ctr`, `square_timer_div2`) | Freeware (parodius) | — (URLs 404) | — | No | Yes (historical) | Not added (dead URLs) |

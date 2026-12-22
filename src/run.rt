@@ -96,6 +96,10 @@ pub struct Options {
     pub reset_wiring: Option<String>,
     /// Plug in an Arkanoid controller and turn its knob (`src/vaus.rt`).
     pub vaus: Option<String>,
+    /// The program of the Famicom Disk System's RAM adapter, for disk images (`src/fds.rt`).
+    pub fds_bios: Option<String>,
+    /// Which disk side is in the drive from which frame on.
+    pub disk: Option<String>,
     /// Decode `--png` pictures from the composite signal (`src/ntsc.rt`), for a console whose
     /// colour phase at power-on is this third of a cycle (`0`, `1` or `2`).
     pub ntsc: Option<String>,
@@ -136,6 +140,8 @@ impl Options {
             ppu_warmup: None,
             reset_wiring: None,
             vaus: None,
+            fds_bios: None,
+            disk: None,
             ntsc: None,
         }
     }
@@ -161,6 +167,7 @@ struct RunState {
     tracker: crate::events::SplitTracker,
     intervals: Vec<crate::events::IntervalSpec>,
     paddle: Option<crate::vaus::Paddle>,
+    disks: crate::fds::Changes,
 }
 
 fn parse_event_options(
@@ -274,10 +281,10 @@ pub fn run(options: &Options) -> ExitCode {
         Ok(pair) => pair,
         Err(()) => return ExitCode::FAILURE,
     };
-    let image = match std::fs::read(&options.rom) {
+    let image = match crate::fds::read_image(&options.rom, options.fds_bios.as_deref()) {
         Ok(image) => image,
-        Err(_) => {
-            crate::say("ratnes: cannot read the ROM image\n");
+        Err(text) => {
+            crate::say(text);
             return ExitCode::FAILURE;
         }
     };
@@ -665,7 +672,7 @@ fn validate_options(options: &Options) -> bool {
             return false;
         }
     }
-    validate_vaus(options)
+    validate_disk(options) && validate_vaus(options)
 }
 
 fn ntsc_phase(text: &str) -> Option<u64> {
@@ -689,6 +696,23 @@ fn png_bytes(nes: &Nes, out: &Output, state: &RunState, options: &Options) -> Op
     let dots = (state.total_master + nes.clock.ppu_wait) / timing.ppu_div;
     let start = crate::ntsc::frame_start(dots, nes.ppu.scanline, nes.ppu.dot, phase.unwrap_or(0));
     Some(crate::png::encode_rgb(&crate::ntsc::picture(&out.video.pixels, start)))
+}
+
+/// A recording has a movie's commands, which can't say all that `--disk` can.
+fn validate_disk(options: &Options) -> bool {
+    let text = match options.disk {
+        Some(ref text) => text,
+        None => return true,
+    };
+    if crate::fds::Changes::parse(text).is_none() {
+        crate::say("ratnes: --disk expects FRAME=SIDE[,...], frames ascending, 0 for no disk\n");
+        return false;
+    }
+    if options.blargg || options.record.is_some() {
+        crate::say("ratnes: --disk cannot be used with --blargg or --record\n");
+        return false;
+    }
+    true
 }
 
 /// The Arkanoid controller stands outside the console, so a state, a key and a movie do not hold
@@ -742,6 +766,10 @@ pub(crate) fn load_movie_path(path: &str, force: bool, image: &[u8], rom: &Rom) 
 }
 
 fn load_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Option<Movie>, ()> {
+    if options.record.is_some() && options.cycles != 0 && crate::fds::has_drive(rom) {
+        crate::say("ratnes: --record with --cycles can't keep changes of disks\n");
+        return Err(());
+    }
     let path = match &options.movie {
         Some(p) => p,
         None => return Ok(None),
@@ -771,7 +799,7 @@ fn load_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Option<Movie
             return Err(());
         }
     };
-    if let Some(issue) = crate::moviecmd::find_replay_issue(&m, &bytes, is_fm2) {
+    if let Some(issue) = crate::moviecmd::find_replay_issue(&m, &bytes, is_fm2, crate::fds::has_drive(rom)) {
         crate::say(&format!(
             "ratnes: movie line {}: cannot replay {}\n",
             issue.line, issue.reason
@@ -1024,6 +1052,10 @@ fn new_run_state(
             Some(ref text) => crate::vaus::parse(text),
             None => None,
         },
+        disks: match options.disk {
+            Some(ref text) => crate::fds::Changes::parse(text).unwrap_or(crate::fds::Changes::none()),
+            None => crate::fds::Changes::none(),
+        },
     }
 }
 
@@ -1142,6 +1174,8 @@ fn run_normal(
                 active_input = Input { pads: cur_frame.pads, reset: cur_frame.reset };
                 record_frame_start(&mut state, cur_frame, pending_power);
             }
+            state.disks.apply(nes, state.completed_frames);
+            state.disks.command(nes, cur_frame.extra_commands);
             frame_start_master = state.total_master;
             frame_start_lag = state.lag_frames;
             in_frame = true;
@@ -1601,6 +1635,7 @@ fn write_recording(
         None => [PortDevice::Gamepad, PortDevice::Gamepad],
     };
     m.header.expansion = ExpansionDevice::None;
+    m.header.fds = crate::fds::has_drive(&nes.cart.rom);
     let mut i = 0;
     while i < frames.len() {
         m.frames.push(frames[i]);

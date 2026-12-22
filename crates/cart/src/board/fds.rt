@@ -1,0 +1,360 @@
+//! The Famicom Disk System: Nintendo's RAM adapter, whose chip is the RP2C33, and the disk drive on its cable.
+//!
+//! - https://www.nesdev.org/wiki/Family_Computer_Disk_System (the registers, mostly measured on hardware)
+//! - https://www.nesdev.org/wiki/FDS_RAM_adaptor_cable_pinout (what goes to the drive and what comes back)
+//! - https://www.nesdev.org/wiki/FDS_disk_format (gaps, block marks and the CRC)
+//! - https://www.nesdev.org/FDS%20technical%20reference.txt (Brad Taylor's notes: the transfers and the head)
+//! - https://forums.nesdev.org/viewtopic.php?t=26313 ($4023) and
+//!   https://forums.nesdev.org/viewtopic.php?t=26359 (the watchdog of the DRAM's refresh)
+//!
+//! `fds_sound.rt` has its sound. The adapter has 32 KiB of RAM at $6000-$DFFF and 8 KiB of CHR RAM, both of which
+//! the header has to say, and Nintendo's program at $E000-$FFFF, which is
+//! `Rom::prg` here: the user has to have it. This file has the adapter; `fds_drive.rt` has the drive and
+//! the bits that go between the two, one every 56 thirds of a CPU cycle.
+//!
+//! `Rom::misc` is the drive and its disks, as `src/fds.rt` builds it from a disk image. 16 bytes come first:
+//! - 0: how many disk sides follow;
+//! - 1: bit 0 has them protected from writes, and bit 1 has the head go home as soon as the motor is off;
+//! - 2 and 3: how long the drive takes to be ready, in the time of eight bits, low byte first;
+//! - 4 and 5: how long the head takes to go back, likewise;
+//! - 6 and 7: how much of a side there is, in sixteens of bytes;
+//! - 8: the side in the drive at power-on, 1 for the first, or 0 for none.
+//!
+//! Then come the sides, 96 KiB for each, as the head meets them: the gaps, marks and CRCs are there too, and the
+//! lowest bit of a byte is first. What a program writes is kept in `Cart::vram` as a difference from that.
+//!
+//! UNPINNED: the registers at power-on, here as after a 0 in $4023; that they answer at one address each; that
+//! nothing is plugged into the expansion connector, whose lines have pull-ups; what bit 5 of $4025 does to them.
+#![dialect(Rust)]
+
+use super::fds_drive::{FdsDrive, FdsLink, RETURNS};
+use super::fds_sound::FdsSound;
+use super::{Arrangement, bank_offset, last_bank};
+
+const PRG_8K: usize = 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fds {
+    /// $4020 and $4021.
+    pub reload: u16,
+    pub count: u16,
+    pub timer_on: bool,
+    pub timer_repeats: bool,
+    pub timer_irq: bool,
+    /// $4023, $4025 and $4026.
+    pub enable: u8,
+    pub control: u8,
+    pub ext: u8,
+    /// The row that the DRAM's refresh is at, and the watchdog's counter.
+    pub row: u8,
+    pub watch: u16,
+    pub watch_irq: bool,
+    /// Whether this CPU cycle was for the PRG RAM.
+    pub used_ram: bool,
+    pub link: FdsLink,
+    pub drive: FdsDrive,
+    pub sound: FdsSound,
+}
+
+impl Fds {
+    pub fn new(misc: &[u8]) -> Fds
+        ensures sem { result ≡ specs.fds_new misc.now }
+    {
+        Fds {
+            reload: 0,
+            count: 0,
+            timer_on: false,
+            timer_repeats: false,
+            timer_irq: false,
+            enable: 0,
+            control: 0x06,
+            ext: 0x7F,
+            row: 0,
+            watch: 4095,
+            watch_irq: false,
+            used_ram: false,
+            link: FdsLink::new(),
+            drive: FdsDrive::new(misc),
+            sound: FdsSound::new(),
+        }
+    }
+
+    /// Another side goes into the drive, or none with 0. UNPINNED: that the flags of $4032 change together. A real
+    /// drive shows a protected disk for a moment while one goes out:
+    /// https://forums.nesdev.org/viewtopic.php?p=306311#p306311
+    pub fn insert(&mut self, side: u8)
+        ensures sem { self.new ≡ specs.fds_insert self.old side }
+    {
+        self.drive.side = side;
+    }
+
+    /// What clearing bit 0 of $4023 does, and holds for as long as it is clear.
+    fn reset_disk(&mut self)
+        ensures sem { self.new ≡ specs.fds_reset_disk self.old }
+    {
+        self.control = 0x06;
+        self.ext = 0x7F;
+        self.timer_on = false;
+        self.timer_irq = false;
+        self.row = 0;
+        self.watch = 4095;
+        self.watch_irq = false;
+        self.link.stop();
+    }
+
+    /// Whether bytes are counted: with bit 6 of $4025, and for reads with the motor on too.
+    pub fn transfers(&self) -> bool
+        ensures sem { result ≡ specs.fds_transfers self.now }
+    {
+        (self.control & 0x40) != 0 && (self.control & 0x06) != 0x06
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.fds_irq self.now }
+    {
+        self.timer_irq || self.watch_irq || (self.link.flag && (self.control & 0x80) != 0)
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.fds_arrangement self.now }
+    {
+        if (self.control & 0x08) != 0 { Arrangement::Horizontal } else { Arrangement::Vertical }
+    }
+
+    // ---- The CPU's side ----
+
+    /// $4030. Bits 2 and 5 aren't driven, and keep the address's: 0. UNPINNED: that bit 6 is set while the head
+    /// goes back; it has been seen set before the end of a side as well.
+    fn status(&self) -> u8
+        ensures sem { result ≡ specs.fds_status self.now }
+    {
+        let timer: u8 = if self.timer_irq { 0x01 } else { 0 };
+        let watch: u8 = if self.watch_irq { 0x02 } else { 0 };
+        let wrong: u8 = if self.link.crc != 0 { 0x10 } else { 0 };
+        let past: u8 = if self.drive.head == RETURNS { 0x40 } else { 0 };
+        let byte: u8 = if self.link.flag { 0x80 } else { 0 };
+        byte + past + wrong + (self.control & 0x08) + watch + timer
+    }
+
+    /// $4032, whose upper five bits keep the address's. An empty drive shows a protected disk.
+    fn drive_status(&self, misc: &[u8]) -> u8
+        ensures sem { result ≡ specs.fds_drive_status self.now misc.now }
+    {
+        if self.drive.side == 0 {
+            0x47
+        } else {
+            let busy: u8 = if self.drive.is_ready(self.control) { 0 } else { 0x02 };
+            let protected: u8 = if self.drive.is_protected(misc) { 0x04 } else { 0 };
+            0x40 + protected + busy
+        }
+    }
+
+    /// The registers that can be read, whatever $4023 says. $4033 has the supply's voltage in bit 7, seen while the
+    /// motor is on, and the expansion connector, on which nothing pulls a line low but $4026.
+    fn read_port(&self, misc: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.fds_read_port self.now misc.now addr }
+    {
+        match addr {
+            0x4030 => Some(self.status()),
+            0x4031 => Some(self.link.got),
+            0x4032 => Some(self.drive_status(misc)),
+            0x4033 => Some((self.ext & 0x7F) + (if (self.control & 0x02) == 0 { 0x80 } else { 0 })),
+            _ => None,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], misc: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.fds_cpu_read self.now prg.now prg_ram.now misc.now vram.now addr }
+    {
+        if addr < 0x4040 {
+            self.read_port(misc, addr)
+        } else if addr < 0x6000 {
+            self.sound.read(vram, addr)
+        } else if addr < 0xE000 {
+            if prg_ram.is_empty() { None } else { Some(prg_ram[((addr as usize) - 0x6000) % prg_ram.len()]) }
+        } else if prg.is_empty() {
+            None
+        } else {
+            Some(prg[bank_offset(prg.len(), PRG_8K, last_bank(prg.len(), PRG_8K), addr)])
+        }
+    }
+
+    /// Reading $4030 acknowledges the timer and the watchdog, and $4031 the byte.
+    pub fn cpu_read_ack(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.fds_cpu_read_ack self.old addr }
+    {
+        if addr >= 0x6000 && addr < 0xE000 {
+            self.used_ram = true;
+        } else if addr == 0x4030 {
+            self.timer_irq = false;
+            self.watch_irq = false;
+        } else if addr == 0x4031 {
+            self.link.flag = false;
+        }
+    }
+
+    pub fn cpu_write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.fds_cpu_write_ram prg_ram.old addr «data» }
+    {
+        if addr >= 0x6000 && addr < 0xE000 && !prg_ram.is_empty() {
+            let at = ((addr as usize) - 0x6000) % prg_ram.len();
+            prg_ram[at] = data;
+        }
+    }
+
+    /// The timer starts from its reload value with bit 1, and is acknowledged without it.
+    fn write_timer(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.fds_write_timer self.old «data» }
+    {
+        self.timer_repeats = (data & 0x01) != 0;
+        self.timer_on = (data & 0x02) != 0;
+        if self.timer_on {
+            self.count = self.reload;
+        } else {
+            self.timer_irq = false;
+        }
+    }
+
+    fn write_enable(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.fds_write_enable self.old «data» }
+    {
+        self.enable = data;
+        if (data & 0x01) == 0 {
+            self.reset_disk();
+        } else if (data & 0x80) == 0 {
+            self.watch_irq = false;
+        }
+    }
+
+    /// The registers that bit 0 of $4023 has to open.
+    fn write_disk(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.fds_write_disk self.old addr «data» }
+    {
+        match addr {
+            0x4022 => self.write_timer(data),
+            0x4024 => {
+                self.link.out = data;
+                self.link.flag = false;
+            }
+            0x4025 => {
+                self.control = data;
+                if !self.transfers() {
+                    self.link.stop();
+                }
+            }
+            0x4026 => self.ext = data,
+            _ => {}
+        }
+    }
+
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.fds_cpu_write_reg self.old addr «data» }
+    {
+        if addr >= 0x6000 {
+            self.used_ram = addr < 0xE000;
+        } else if addr == 0x4020 {
+            self.reload = (self.reload & 0xFF00) + (data as u16);
+        } else if addr == 0x4021 {
+            self.reload = ((data as u16) << 8) + (self.reload & 0x00FF);
+        } else if addr == 0x4023 {
+            self.write_enable(data);
+        } else if addr >= 0x4040 {
+            self.sound.write(addr, data);
+        } else if (self.enable & 0x01) != 0 {
+            self.write_disk(addr, data);
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], vram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.fds_cpu_write_reg self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.fds_cpu_write_ram prg_ram.old addr «data» }
+        ensures sem_vram { vram.new ≡ specs.fds_sound_write_vram self.old.sound vram.old addr «data» }
+    {
+        self.cpu_write_ram(prg_ram, addr, data);
+        self.sound.write_vram(vram, addr, data);
+        self.cpu_write_reg(addr, data);
+    }
+
+    // ---- The adapter's clocks ----
+
+    /// At 0 the timer interrupts and starts again, for good if it doesn't repeat.
+    fn clock_timer(&mut self)
+        ensures sem { self.new ≡ specs.fds_clock_timer self.old }
+    {
+        if self.timer_on {
+            if self.count == 0 {
+                self.timer_irq = true;
+                self.count = self.reload;
+                self.timer_on = self.timer_repeats;
+            } else {
+                self.count -= 1;
+            }
+        }
+    }
+
+    /// Each CPU cycle that isn't for the DRAM refreshes one of its 128 rows. The watchdog interrupts if that takes
+    /// too long: 3,245 cycles from one time around to the next.
+    fn clock_watchdog(&mut self)
+        ensures sem { self.new ≡ specs.fds_clock_watchdog self.old }
+    {
+        if (self.enable & 0x01) != 0 {
+            let around = !self.used_ram && self.row >= 127;
+            if !self.used_ram {
+                self.row = if self.row >= 127 { 0 } else { self.row + 1 };
+            }
+            if around {
+                self.watch = 3245;
+            } else if self.watch == 0 {
+                self.watch = 4095;
+                if (self.enable & 0x80) != 0 {
+                    self.watch_irq = true;
+                }
+            } else {
+                self.watch -= 1;
+            }
+        }
+        self.used_ram = false;
+    }
+
+    /// One CPU cycle.
+    pub fn cpu_clock(&mut self, misc: &[u8], vram: &[u8])
+        ensures sem { self.new ≡ specs.fds_cpu_clock self.old misc.now vram.now }
+    {
+        let on = (self.enable & 0x02) != 0;
+        self.sound.clock(on, vram);
+        self.clock_timer();
+        self.clock_watchdog();
+        self.clock_link(misc, vram);
+    }
+
+    /// What `cpu_clock` writes to the disk, before it moves on.
+    pub fn cpu_clock_vram(&self, misc: &[u8], vram: &mut [u8])
+        ensures sem { vram.new ≡ specs.fds_cpu_clock_vram self.now misc.now vram.old }
+    {
+        if self.link.thirds >= 53 && (self.control & 0x04) == 0 {
+            let bit = if self.transfers() { self.link.next_out(self.control) } else { 0 };
+            self.drive.write_bit(self.control, misc, vram, bit);
+        }
+    }
+
+    /// A bit takes 224 of the clock's 21.47727 MHz, 18 2/3 CPU cycles. UNPINNED: that the drive's bits come as exactly
+    /// as that, and in step with the CPU.
+    fn clock_link(&mut self, misc: &[u8], vram: &[u8])
+        ensures sem { self.new ≡ specs.fds_clock_link self.old misc.now vram.now }
+    {
+        if self.link.thirds >= 53 {
+            self.link.thirds = if self.link.thirds > 55 { 0 } else { self.link.thirds - 53 };
+            if self.transfers() {
+                if (self.control & 0x04) == 0 {
+                    self.link.send_bit(self.control);
+                } else {
+                    let bit = self.drive.read_bit(self.control, misc, vram);
+                    self.link.take_bit(bit);
+                }
+            }
+            self.drive.go(self.control, misc);
+        } else {
+            self.link.thirds += 3;
+        }
+    }
+}

@@ -189,7 +189,7 @@ unambiguous and replay requires no lookahead:
 `ratnes run --movie` either replays a movie faithfully or exits non-zero with
 a single line on stderr naming the unsupported feature and its 1-based line
 number, before executing a single frame. `ratnes movie info` reports the same
-check as `replayable: yes` or `replayable: no (line N: REASON)`.
+check as `replayable: yes`, `replayable: with a disk` or `replayable: no (line N: REASON)`.
 
 **Replayed:**
 - Standard controllers on `port0`/`port1` (`gamepad`, or `none` when no button
@@ -245,15 +245,14 @@ to report the movie's own `region` header.
 **Refused (non-zero exit before frame 0):**
 - `fourscore 1` (four-player adapter).
 - `microphone 1` (Famicom controller 2 microphone).
-- `fds 1` / `FDS 1` (Famicom Disk System).
+- `fds 1` / `FDS 1` (Famicom Disk System), unless the game is a disk ([docs/disk-system.md](disk-system.md)).
 - `savestate` header (movie starting from a savestate rather than power-on).
 - Non-standard devices on `port0` or `port1` (`zapper`, `powerpad`, `arkanoid`,
   `other:<id>`).
 - Any expansion device on `port2` (`other:<id>`).
 - Any raw port frame (`fraw`, or FM2 frames parsed into `raw_ports`).
 - Extra command bits on any frame line (`+XX` / FM2 bits 2..7 such as FDS disk
-  insert `0x04`, FDS disk select `0x08`, VS coin `0x10`, on boards that lack
-  them).
+  insert `0x04`, FDS disk select `0x08`, VS coin `0x10`). With a disk, the first two are replayed.
 - Cycle events that press buttons on a port declared `none`.
 - A movie whose `region` disagrees with the single region explicitly stated by
   a ROM header, unless `--region` is passed.
