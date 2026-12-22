@@ -674,8 +674,9 @@ In no configuration on the page do banks 0 and 4 share memory. **NESdev supports
 Mesen's RAM 8 KiB too (a NES 2.0 copy of the header, run privately) does not make the two agree,
 since Mesen then makes bank 4 open bus. The bank decode is in `crates/cart` (not this lane).
 
-**M4. The third tile of line 0 with 8x16 sprites.** *Gun Sight* and *Laser Invasion* show 4 to 8 other pixels at
-the top left, on line 0 in the third tile, and nothing else in fourteen pictures of each. There ratnes takes
+**M4. The third tile of line 0 with 8x16 sprites.** Of 24 MMC5 images, compared in fourteen pictures each,
+21 are the same in every pixel. *Gun Sight*, *Laser Invasion* and the *SimCity* prototype show 4 to 8 other pixels at
+the top left, on line 0 in the third tile, and nothing else. There ratnes takes
 the tile's pattern from the sprites' banks and Mesen from the set of registers written last. [A measurement at the
 chip's pins](https://forums.nesdev.org/viewtopic.php?p=229375#p229375) gives the sprites' banks for reads 2, 3 and
 4 of line 0, and [a raw capture](https://forums.nesdev.org/viewtopic.php?p=233136#p233136) of *Just Breed* shows that
