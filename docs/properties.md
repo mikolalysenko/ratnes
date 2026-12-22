@@ -152,7 +152,7 @@ except the last, which says so.
 | blargg `blargg_ppu_tests` | Palette RAM, sprite RAM, VRAM access, vblank clear time | 4 of 5: `power_up_palette` expects one console's power-on palette, which is a [chance parameter](nondeterminism.md) |
 | blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | **all 18 pass** (three alternate-revision ROMs run with `--board-revision alt`) |
 | blargg `pal_apu_tests` | The APU on a PAL console | **all 10 pass** (run with `--region pal`) |
-| Other ROMs that report only on screen or by sound (86 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
+| Other ROMs that report only on screen or by sound (83 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
 | AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **147 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) |
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 

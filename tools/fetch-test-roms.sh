@@ -9,6 +9,8 @@
 #   holy-mapperel/      cartridge PCB/mapper tests for NROM, MMC1, UxROM, CNROM, MMC3, AxROM, etc. (Zlib)
 #   Famicom-Tests/      Heemin's SAX addressing-mode test (DBPL v1.1)
 #   rambo1/             tests of Tengen's RAMBO-1 mapper, run on a console with the chip (MIT)
+#   full_nes_palette/   blargg's demo of every colour, which nes-test-roms lacks; his site is gone,
+#                       so it comes from the Internet Archive's copy
 set -euo pipefail
 dest=${1:-roms}
 mkdir -p "$dest"
@@ -76,6 +78,25 @@ fetch_7z() { # NAME URL SHA256
     echo "$name: fetched $want"
 }
 
+fetch_file() { # NAME FILE URL SHA256
+    local name=$1 file=$dest/$1/$2 url=$3 want=$4
+    if [[ -f $file && $(sha256_file "$file") == "$want" ]]; then
+        echo "$name: already at $want"
+        return
+    fi
+    mkdir -p "$dest/$name"
+    curl -fsSL --retry 5 --retry-delay 10 "$url" -o "$file.part"
+    local got
+    got=$(sha256_file "$file.part")
+    if [[ $got != "$want" ]]; then
+        rm -f "$file.part"
+        echo "$name: SHA-256 mismatch: got $got, want $want" >&2
+        exit 1
+    fi
+    mv "$file.part" "$file"
+    echo "$name: fetched $want"
+}
+
 fetch nes-test-roms https://github.com/christopherpow/nes-test-roms 95d8f621ae55cee0d09b91519a8989ae0e64753b
 fetch 65x02 https://github.com/SingleStepTests/65x02 2f6980a2d95757486c7bee24355c360e40e2a224 '/nes6502/v1/*' /LICENSE
 fetch AccuracyCoin https://github.com/100thCoin/AccuracyCoin df7b38b3cdd68c6af34c898960e18c58094d6a39 \
@@ -87,3 +108,6 @@ fetch Famicom-Tests https://github.com/HeeminTV/Famicom-Tests e4c11fdd102f765320
     '/saxtest/*' /LICENSE.md
 fetch rambo1 https://github.com/teaguecl/nes_tengen_rambo1_research 19f06123a05d8d8e183a13dec31d9b6ef19f3554 \
     '/rom/build/*.nes' /LICENSE
+fetch_file full_nes_palette full_nes_palette.nes \
+    http://web.archive.org/web/20230826074735id_/http://www.slack.net/~ant/nes-hacks/full_nes_palette.nes \
+    715494583c17c3884923e47032374da12f0a8aac3b5e68dc59a29fd02f005033

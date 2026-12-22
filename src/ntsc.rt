@@ -1,0 +1,147 @@
+//! Presentation only: the picture as a television makes it from the 2C02's composite signal.
+//!
+//! The 2C02 has no colour generator in the RGB sense. It "generates NTSC video directly in the
+//! composite domain" (https://www.nesdev.org/wiki/NTSC_video): each pixel is eight samples of a
+//! square wave whose period is twelve samples, so neighbouring pixels share a colour cycle and
+//! some patterns show as brightness or as other colours than the palette's. This module makes
+//! that signal for a finished frame and decodes it again, with the levels, phases and matrix of
+//! that page. Nothing here feeds back into `Nes`.
+//!
+//! What it leaves out: the phase distortion that grows with the level, the borders (the pixel at
+//! an edge is repeated instead of the backdrop), and any filter wider than one colour cycle,
+//! which real sets have and which differs from set to set.
+#![dialect(Rust)]
+
+use crate::png::{HEIGHT, WIDTH};
+
+/// Samples of the signal in one pixel, and in one cycle of the colour subcarrier.
+/// https://www.nesdev.org/wiki/NTSC_video#Color_Phases
+const PER_PIXEL: usize = 8;
+const PER_CYCLE: usize = 12;
+/// Samples kept on both sides of a line for the decoder's window.
+const MARGIN: usize = 8;
+
+/// The signal in millivolts into a terminated line: the low levels of the four rows of the
+/// palette, their high levels, then the same eight attenuated by the emphasis bits.
+/// https://www.nesdev.org/wiki/NTSC_video#Terminated_measurement
+const LEVELS: [i32; 16] = [
+    228, 312, 552, 880, 616, 840, 1100, 1100,
+    192, 256, 448, 712, 500, 676, 896, 896,
+];
+const BLACK: i32 = 312;
+const WHITE: i32 = 1100;
+
+/// 1000 sin(30 (k + 2.5) degrees): the subcarrier against which U is measured, a quarter of a
+/// cycle before V's. The burst, colour 8, lies on -U.
+const SINE: [i32; 12] = [966, 966, 707, 259, -259, -707, -966, -966, -707, -259, 259, 707];
+
+/// Dots of a scanline and of a frame whose odd-frame dot is not skipped.
+/// https://www.nesdev.org/wiki/PPU_frame_timing
+const LINE_DOTS: usize = 341;
+const FRAME_DOTS: u64 = 341 * 262;
+
+/// Whether the square wave of `color` (1 to 12) is high at `phase`.
+fn high(color: usize, phase: usize) -> bool {
+    (color + phase) % PER_CYCLE < PER_CYCLE / 2
+}
+
+/// Whether the emphasis bits attenuate the signal at `phase`: PPUMASK's red, green and blue
+/// follow the waves of colours 12, 4 and 8, and columns 14 and 15 stay as they are.
+/// https://www.nesdev.org/wiki/NTSC_video#Color_Tint_Bits
+fn attenuated(pixel: u16, phase: usize) -> bool {
+    (pixel & 0x0F) < 0x0E
+        && ((pixel & 0x40 != 0 && high(12, phase))
+            || (pixel & 0x80 != 0 && high(4, phase))
+            || (pixel & 0x100 != 0 && high(8, phase)))
+}
+
+/// One sample of the signal for a 9-bit PPU pixel.
+fn sample(pixel: u16, phase: usize) -> i32 {
+    let color = (pixel & 0x0F) as usize;
+    let row = if color > 13 { 1 } else { ((pixel >> 4) & 0x03) as usize };
+    let up = color == 0 || (color < 13 && high(color, phase));
+    let base = if attenuated(pixel, phase) { 8 } else { 0 };
+    LEVELS[base + if up { 4 } else { 0 } + row]
+}
+
+/// The signal of one line, with `MARGIN` samples of its edge pixels on both sides.
+/// `phase` is that of the first sample of pixel 0.
+fn line_signal(row: &[u16], phase: usize) -> Vec<i32> {
+    let mut signal: Vec<i32> = Vec::with_capacity(WIDTH * PER_PIXEL + 2 * MARGIN);
+    let mut i = 0;
+    while i < WIDTH * PER_PIXEL + 2 * MARGIN {
+        let x = if i < MARGIN {
+            0
+        } else if i - MARGIN >= WIDTH * PER_PIXEL {
+            WIDTH - 1
+        } else {
+            (i - MARGIN) / PER_PIXEL
+        };
+        signal.push(sample(row[x], (phase + i + PER_CYCLE - MARGIN) % PER_CYCLE));
+        i += 1;
+    }
+    signal
+}
+
+/// A colour channel from millionths of a millivolt summed over a cycle, as a byte.
+fn channel(sum: i64) -> u8 {
+    let full = (WHITE - BLACK) as i64 * PER_CYCLE as i64 * 1_000_000;
+    let value = sum * 255 / full;
+    if value < 0 {
+        0
+    } else if value > 255 {
+        255
+    } else {
+        value as u8
+    }
+}
+
+/// Decodes the colour cycle around the middle of pixel `x`: brightness is the mean, U and V the
+/// two products with the subcarrier. https://www.nesdev.org/wiki/NTSC_video#Composite_decoding
+fn decode(signal: &[i32], phase: usize, x: usize, out: &mut Vec<u8>) {
+    let first = MARGIN + x * PER_PIXEL + PER_PIXEL / 2 - PER_CYCLE / 2;
+    let mut y: i64 = 0;
+    let mut u: i64 = 0;
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < PER_CYCLE {
+        let level = signal[first + i] as i64;
+        let at = (phase + first + i + PER_CYCLE - MARGIN) % PER_CYCLE;
+        y += level - BLACK as i64;
+        u += level * SINE[at] as i64;
+        v += level * SINE[(at + 3) % PER_CYCLE] as i64;
+        i += 1;
+    }
+    // Twice each product: the mean of a squared sine is a half.
+    let luma = y * 1_000_000;
+    out.push(channel(luma + 2 * 1140 * v));
+    out.push(channel(luma - 2 * 395 * u - 2 * 581 * v));
+    out.push(channel(luma + 2 * 2032 * u));
+}
+
+/// The frame as 256x240 RGB bytes. `start` is the count of dots, modulo 3, at pixel (0, 0):
+/// a dot is two thirds of a colour cycle, so three dots bring the phase round.
+pub fn picture(pixels: &[u16], start: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(WIDTH * HEIGHT * 3);
+    let mut y = 0;
+    while y < HEIGHT {
+        let phase = (start + y * LINE_DOTS) * PER_PIXEL % PER_CYCLE;
+        let signal = line_signal(&pixels[y * WIDTH..(y + 1) * WIDTH], phase);
+        let mut x = 0;
+        while x < WIDTH {
+            decode(&signal, phase, x, &mut out);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// The `start` of the frame being drawn, from the dots run since power-on and the PPU's place in
+/// the frame. `power_on` (0 to 2) is the phase in which the console came up: "The starting phase
+/// depends on a random alignment of the PPU to the picture which is determined on reset"
+/// (https://www.nesdev.org/wiki/NTSC_video#Color_Artifacts).
+pub fn frame_start(dots: u64, scanline: u16, dot: u16, power_on: u64) -> usize {
+    let into = scanline as u64 * LINE_DOTS as u64 + dot as u64;
+    ((dots % 3 + power_on + 3 * FRAME_DOTS - into % (3 * FRAME_DOTS)) % 3) as usize
+}
