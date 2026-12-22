@@ -1,0 +1,492 @@
+//! The VRC7's sound: six channels, each a sine wave whose phase is moved by another's.
+//! https://www.nesdev.org/wiki/VRC7_audio, and `opll.rt` for the operators.
+//!
+//! A program can't read any of it back. Its state is in `Cart::vram`, from 4096 on (`sound.rt`):
+//! - 0 to 7: the patch that a program can write, and 8: the test register $0F;
+//! - 9: the register that $9010 selected, and 10: bit 6 of $E000, which holds the chip in reset;
+//! - 11: CPU cycles since the last sample, 12 and 13: samples, which clock the envelopes;
+//! - 14 and 15: the places of the tremolo and the vibrato;
+//! - 16 to 33: $10-$15, $20-$25 and $30-$35;
+//! - 34 to 45: what each channel puts out, two bytes, with bit 8 the other way up;
+//! - 46 to 105: for each operator, a channel's modulator first, the phase (three bytes), how far
+//!   the envelope is from silence, and its part: 0 the fall to silence before a new note, 1
+//!   attack, 2 decay, 3 sustain;
+//! - 106 to 129: for each channel's modulator its last two outputs, with bit 11 the other way up.
+//!
+//! The chip has an oscillator of its own, of about twice the CPU's frequency. UNPINNED: that its sample
+//! of 72 clocks takes exactly 36 CPU cycles; that everything is 0 at power-on; that a register
+//! is written at once and not within 42 cycles; and what becomes of a note that ends during the fall
+//! to silence before it.
+#![dialect(Rust)]
+
+use super::opll::{
+    opll_carrier, opll_fall, opll_feedback, opll_modulator, opll_multiple, opll_rate, opll_rise, opll_scaling, opll_step,
+    opll_tremolo,
+};
+use super::sound::{CHIP, Sound, SoundChip, chip_byte, set_chip_byte, set_vram_word, vram_word};
+
+/// Bytes of `Cart::vram` that the board uses.
+pub const VRC7_VRAM: usize = CHIP + 130;
+const TEST: usize = 8;
+const SELECT: usize = 9;
+const HELD: usize = 10;
+const CYCLES: usize = 11;
+const SAMPLES: usize = 12;
+const TREMOLO: usize = 14;
+const VIBRATO: usize = 15;
+const LOW: usize = 16;
+const HIGH: usize = 22;
+const VOLUME: usize = 28;
+const OUTPUTS: usize = 34;
+const OPERATORS: usize = 46;
+const LASTS: usize = 106;
+
+/// The fifteen patches that are in the chip. The program's own has the first eight places.
+const PATCHES: [u8; 128] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x21, 0x05, 0x06, 0xE8, 0x81, 0x42, 0x27,
+    0x13, 0x41, 0x14, 0x0D, 0xD8, 0xF6, 0x23, 0x12,
+    0x11, 0x11, 0x08, 0x08, 0xFA, 0xB2, 0x20, 0x12,
+    0x31, 0x61, 0x0C, 0x07, 0xA8, 0x64, 0x61, 0x27,
+    0x32, 0x21, 0x1E, 0x06, 0xE1, 0x76, 0x01, 0x28,
+    0x02, 0x01, 0x06, 0x00, 0xA3, 0xE2, 0xF4, 0xF4,
+    0x21, 0x61, 0x1D, 0x07, 0x82, 0x81, 0x11, 0x07,
+    0x23, 0x21, 0x22, 0x17, 0xA2, 0x72, 0x01, 0x17,
+    0x35, 0x11, 0x25, 0x00, 0x40, 0x73, 0x72, 0x01,
+    0xB5, 0x01, 0x0F, 0x0F, 0xA8, 0xA5, 0x51, 0x02,
+    0x17, 0xC1, 0x24, 0x07, 0xF8, 0xF8, 0x22, 0x12,
+    0x71, 0x23, 0x11, 0x06, 0x65, 0x74, 0x18, 0x16,
+    0x01, 0x02, 0xD3, 0x05, 0xC9, 0x95, 0x03, 0x02,
+    0x61, 0x63, 0x0C, 0x00, 0x94, 0xC0, 0x33, 0xF6,
+    0x21, 0x72, 0x0D, 0x00, 0xC1, 0xD5, 0x56, 0x06,
+];
+
+/// A byte of the channel's patch.
+fn vrc7_patch(vram: &[u8], channel: usize, index: usize) -> u8
+    requires inside { channel < 6 }
+    requires known_index { index < 8 }
+    ensures sem { result ≡ specs.vrc7_patch vram.now channel index }
+{
+    let number = (chip_byte(vram, VOLUME + channel) >> 4) as usize;
+    if number == 0 { chip_byte(vram, index) } else { PATCHES[number * 8 + index] }
+}
+
+fn vrc7_frequency(vram: &[u8], channel: usize) -> usize
+    requires inside { channel < 6 }
+    ensures small { result < 512 }
+    ensures sem { result ≡ specs.vrc7_frequency vram.now channel }
+{
+    let ninth = (chip_byte(vram, HIGH + channel) & 0x01) as usize;
+    ninth * 256 + chip_byte(vram, LOW + channel) as usize
+}
+
+fn vrc7_block(vram: &[u8], channel: usize) -> usize
+    requires inside { channel < 6 }
+    ensures small { result < 8 }
+    ensures sem { result ≡ specs.vrc7_block vram.now channel }
+{
+    ((chip_byte(vram, HIGH + channel) >> 1) & 0x07) as usize
+}
+
+/// Where an operator's state is. `side` is 0 for a channel's modulator and 1 for its carrier.
+fn vrc7_place(channel: usize, side: usize) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 102 }
+    ensures sem { result ≡ specs.vrc7_place channel side }
+{
+    OPERATORS + channel * 10 + side * 5
+}
+
+fn vrc7_envelope(vram: &[u8], channel: usize, side: usize) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 128 }
+    ensures sem { result ≡ specs.vrc7_envelope vram.now channel side }
+{
+    127 - (chip_byte(vram, vrc7_place(channel, side) + 3) & 0x7F) as usize
+}
+
+fn vrc7_set_envelope(vram: &mut [u8], channel: usize, side: usize, envelope: usize)
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    requires range { envelope < 128 }
+    ensures sem { vram.new ≡ specs.vrc7_set_envelope vram.old channel side envelope }
+{
+    set_chip_byte(vram, vrc7_place(channel, side) + 3, (127 - envelope) as u8);
+}
+
+/// The upper ten bits of an operator's phase.
+fn vrc7_phase(vram: &[u8], channel: usize, side: usize) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 1024 }
+    ensures sem { result ≡ specs.vrc7_phase vram.now channel side }
+{
+    let at = vrc7_place(channel, side);
+    let upper = (chip_byte(vram, at + 2) & 0x07) as usize;
+    upper * 128 + (chip_byte(vram, at + 1) >> 1) as usize
+}
+
+/// Has an operator's phase go on by one sample. Bit 2 of the test register holds it at 0.
+fn vrc7_turn(vram: &mut [u8], channel: usize, side: usize)
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures sem { vram.new ≡ specs.vrc7_turn vram.old channel side }
+{
+    let at = vrc7_place(channel, side);
+    let flags = vrc7_patch(vram, channel, side);
+    let vibrato = if (flags & 0x40) != 0 { (chip_byte(vram, VIBRATO) & 0x07) as usize } else { 0 };
+    let step = opll_step(vrc7_frequency(vram, channel), vrc7_block(vram, channel), opll_multiple(flags), vibrato);
+    let upper = (chip_byte(vram, at + 2) & 0x07) as usize;
+    let phase = upper * 65536 + vram_word(vram, CHIP + at) + step;
+    let next = if (chip_byte(vram, TEST) & 0x04) != 0 { 0 } else { phase };
+    set_vram_word(vram, CHIP + at, next & 0xFFFF);
+    set_chip_byte(vram, at + 2, ((next / 65536) & 0x07) as u8);
+}
+
+/// How many steps faster the channel's envelopes are for its note (20151224).
+fn vrc7_more(vram: &[u8], channel: usize, side: usize) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 16 }
+    ensures sem { result ≡ specs.vrc7_more vram.now channel side }
+{
+    let note = (chip_byte(vram, HIGH + channel) & 0x0F) as usize;
+    if (vrc7_patch(vram, channel, side) & 0x10) != 0 { note } else { note / 4 }
+}
+
+fn vrc7_attack_rate(vram: &[u8], channel: usize, side: usize) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 64 }
+    ensures sem { result ≡ specs.vrc7_attack_rate vram.now channel side }
+{
+    let number = (vrc7_patch(vram, channel, 4 + side) >> 4) as usize;
+    opll_rate(number, vrc7_more(vram, channel, side))
+}
+
+/// How fast the envelope falls when it isn't in its attack. Only a carrier has a release: a modulator goes
+/// on as it was (20151231).
+fn vrc7_fall_rate(vram: &[u8], channel: usize, side: usize, part: u8) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 64 }
+    ensures sem { result ≡ specs.vrc7_fall_rate vram.now channel side part }
+{
+    let control = chip_byte(vram, HIGH + channel);
+    let stays = (vrc7_patch(vram, channel, side) & 0x20) != 0;
+    let release = (vrc7_patch(vram, channel, 6 + side) & 0x0F) as usize;
+    let number = if side == 1 && (control & 0x10) == 0 {
+        if (control & 0x20) != 0 {
+            5
+        } else if stays {
+            release
+        } else {
+            7
+        }
+    } else if part == 0 {
+        12
+    } else if part == 2 {
+        (vrc7_patch(vram, channel, 4 + side) & 0x0F) as usize
+    } else if stays {
+        0
+    } else {
+        release
+    };
+    opll_rate(number, vrc7_more(vram, channel, side))
+}
+
+/// Attack ends at the top, and decay in the eight steps of its sustain level (20151231).
+fn vrc7_part(vram: &[u8], channel: usize, side: usize) -> u8
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 4 }
+    ensures sem { result ≡ specs.vrc7_part vram.now channel side }
+{
+    let part = chip_byte(vram, vrc7_place(channel, side) + 4) & 0x03;
+    let envelope = vrc7_envelope(vram, channel, side);
+    let sustain = (vrc7_patch(vram, channel, 6 + side) >> 4) as usize;
+    if part == 1 && envelope == 0 {
+        2
+    } else if part == 2 && envelope / 8 == sustain {
+        3
+    } else {
+        part
+    }
+}
+
+/// Has an operator's envelope go on by one sample.
+fn vrc7_move(vram: &mut [u8], channel: usize, side: usize)
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures sem { vram.new ≡ specs.vrc7_move vram.old channel side }
+{
+    let part = vrc7_part(vram, channel, side);
+    let released = side == 1 && (chip_byte(vram, HIGH + channel) & 0x10) == 0;
+    let envelope = vrc7_envelope(vram, channel, side);
+    let samples = vram_word(vram, CHIP + SAMPLES);
+    let next = if part == 1 && !released {
+        opll_rise(envelope, vrc7_attack_rate(vram, channel, side), samples)
+    } else {
+        opll_fall(envelope, vrc7_fall_rate(vram, channel, side, part), samples)
+    };
+    set_chip_byte(vram, vrc7_place(channel, side) + 4, part);
+    vrc7_set_envelope(vram, channel, side, next);
+}
+
+/// The attack of an operator begins, or is over at once if it is of the fastest (20170126).
+fn vrc7_start(vram: &mut [u8], channel: usize, side: usize)
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures sem { vram.new ≡ specs.vrc7_start vram.old channel side }
+{
+    let at = vrc7_place(channel, side);
+    let sudden = vrc7_attack_rate(vram, channel, side) >= 60;
+    set_vram_word(vram, CHIP + at, 0);
+    set_chip_byte(vram, at + 2, 0);
+    set_chip_byte(vram, at + 4, if sudden { 2 } else { 1 });
+    if sudden {
+        vrc7_set_envelope(vram, channel, side, 0);
+    }
+}
+
+/// A new note begins when its carrier has fallen silent, for both operators (20151231). The modulator
+/// had its turn before, so that it is a sample behind from here on (20151203).
+fn vrc7_begin(vram: &mut [u8], channel: usize)
+    requires inside { channel < 6 }
+    ensures sem { vram.new ≡ specs.vrc7_begin vram.old channel }
+{
+    let falling = (chip_byte(vram, vrc7_place(channel, 1) + 4) & 0x03) == 0;
+    let on = (chip_byte(vram, HIGH + channel) & 0x10) != 0;
+    if on && falling && vrc7_envelope(vram, channel, 1) >= 124 {
+        vrc7_start(vram, channel, 0);
+        vrc7_start(vram, channel, 1);
+    }
+}
+
+/// The attenuation of an operator, in steps of 0.375 dB (20160716). Bit 0 of the test register has the
+/// envelopes at the top.
+fn vrc7_attenuation(vram: &[u8], channel: usize, side: usize) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 128 }
+    ensures sem { result ≡ specs.vrc7_attenuation vram.now channel side }
+{
+    let level = vrc7_patch(vram, channel, 2 + side);
+    let own = if side == 0 {
+        2 * (level & 0x3F) as usize
+    } else {
+        8 * (chip_byte(vram, VOLUME + channel) & 0x0F) as usize
+    };
+    let scaling = opll_scaling(level >> 6, vrc7_frequency(vram, channel), vrc7_block(vram, channel));
+    let shakes = (vrc7_patch(vram, channel, side) & 0x80) != 0;
+    let tremolo = if shakes { opll_tremolo(chip_byte(vram, TREMOLO) as usize) } else { 0 };
+    let envelope = if (chip_byte(vram, TEST) & 0x01) != 0 { 0 } else { vrc7_envelope(vram, channel, side) };
+    let sum = own + scaling + tremolo + envelope;
+    if sum > 127 { 127 } else { sum }
+}
+
+fn vrc7_silent(vram: &[u8], channel: usize, side: usize) -> bool
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures sem { result ≡ specs.vrc7_silent vram.now channel side }
+{
+    (chip_byte(vram, TEST) & 0x01) == 0 && vrc7_envelope(vram, channel, side) >= 124
+}
+
+/// The last output of a channel's modulator, or the one before.
+fn vrc7_last(vram: &[u8], channel: usize, before: usize) -> usize
+    requires inside { channel < 6 }
+    requires known { before < 2 }
+    ensures small { result < 4096 }
+    ensures sem { result ≡ specs.vrc7_last vram.now channel before }
+{
+    (vram_word(vram, CHIP + LASTS + channel * 4 + before * 2) & 0x0FFF) ^ 0x0800
+}
+
+fn vrc7_modulate(vram: &mut [u8], channel: usize)
+    requires inside { channel < 6 }
+    ensures sem { vram.new ≡ specs.vrc7_modulate vram.old channel }
+{
+    vrc7_turn(vram, channel, 0);
+    vrc7_move(vram, channel, 0);
+    let shape = vrc7_patch(vram, channel, 3);
+    let last = vrc7_last(vram, channel, 0);
+    let phase = vrc7_phase(vram, channel, 0) + opll_feedback(shape, last, vrc7_last(vram, channel, 1));
+    let attenuation = vrc7_attenuation(vram, channel, 0);
+    let output = opll_modulator(phase, (shape & 0x08) != 0, attenuation, vrc7_silent(vram, channel, 0));
+    let at = CHIP + LASTS + channel * 4;
+    set_vram_word(vram, at + 2, last ^ 0x0800);
+    set_vram_word(vram, at, output ^ 0x0800);
+}
+
+fn vrc7_carry(vram: &mut [u8], channel: usize)
+    requires inside { channel < 6 }
+    ensures sem { vram.new ≡ specs.vrc7_carry vram.old channel }
+{
+    vrc7_begin(vram, channel);
+    vrc7_turn(vram, channel, 1);
+    vrc7_move(vram, channel, 1);
+    let shape = vrc7_patch(vram, channel, 3);
+    let phase = vrc7_phase(vram, channel, 1) + 2 * vrc7_last(vram, channel, 0);
+    let attenuation = vrc7_attenuation(vram, channel, 1);
+    let output = opll_carrier(phase, (shape & 0x10) != 0, attenuation, vrc7_silent(vram, channel, 1));
+    set_vram_word(vram, CHIP + OUTPUTS + channel * 2, output ^ 0x0100);
+}
+
+/// The slow waves of the tremolo and the vibrato go on, every 64 samples and every 1,024. Bit 3 of the
+/// test register has them go on with every sample, and bit 1 holds them at their beginning.
+fn vrc7_waves(vram: &mut [u8], samples: usize)
+    ensures sem { vram.new ≡ specs.vrc7_waves vram.old samples }
+{
+    let test = chip_byte(vram, TEST);
+    let quick = (test & 0x08) != 0;
+    if (test & 0x02) != 0 {
+        set_chip_byte(vram, TREMOLO, 0);
+        set_chip_byte(vram, VIBRATO, 0);
+    } else {
+        if quick || samples % 64 == 0 {
+            let place = chip_byte(vram, TREMOLO);
+            set_chip_byte(vram, TREMOLO, if place >= 209 { 0 } else { place + 1 });
+        }
+        if quick || samples % 1024 == 0 {
+            let place = chip_byte(vram, VIBRATO) & 0x07;
+            set_chip_byte(vram, VIBRATO, (place + 1) & 0x07);
+        }
+    }
+}
+
+fn vrc7_channel(vram: &mut [u8], channel: usize)
+    requires inside { channel < 6 }
+    ensures sem { vram.new ≡ specs.vrc7_channel vram.old channel }
+{
+    vrc7_modulate(vram, channel);
+    vrc7_carry(vram, channel);
+}
+
+fn vrc7_sample(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.vrc7_sample vram.old }
+{
+    let samples = (vram_word(vram, CHIP + SAMPLES) + 1) & 0x7FFF;
+    set_vram_word(vram, CHIP + SAMPLES, samples);
+    vrc7_waves(vram, samples);
+    vrc7_channel(vram, 0);
+    vrc7_channel(vram, 1);
+    vrc7_channel(vram, 2);
+    vrc7_channel(vram, 3);
+    vrc7_channel(vram, 4);
+    vrc7_channel(vram, 5);
+}
+
+/// One CPU cycle.
+pub fn vrc7_sound_clock(vram: &mut [u8])
+    ensures sem { vram.new ≡ specs.vrc7_sound_clock vram.old }
+{
+    let cycles = chip_byte(vram, CYCLES);
+    if cycles < 35 {
+        set_chip_byte(vram, CYCLES, cycles + 1);
+    } else {
+        set_chip_byte(vram, CYCLES, 0);
+        if chip_byte(vram, HELD) == 0 {
+            vrc7_sample(vram);
+        }
+    }
+}
+
+fn vrc7_clear(vram: &mut [u8], count: usize)
+    requires inside { count ≤ 130 }
+    ensures sem { vram.new ≡ specs.vrc7_clear vram.old count }
+{
+    let mut n: usize = 0;
+    while n < count {
+        set_chip_byte(vram, n, 0);
+        n += 1;
+    }
+}
+
+/// $E000: bit 6 holds the chip in reset, which clears everything but the vibrato's place. The
+/// oscillator goes on.
+fn vrc7_hold(vram: &mut [u8], data: u8)
+    ensures sem { vram.new ≡ specs.vrc7_hold vram.old «data» }
+{
+    if (data & 0x40) != 0 {
+        let vibrato = chip_byte(vram, VIBRATO);
+        let cycles = chip_byte(vram, CYCLES);
+        vrc7_clear(vram, 130);
+        set_chip_byte(vram, HELD, 1);
+        set_chip_byte(vram, VIBRATO, vibrato);
+        set_chip_byte(vram, CYCLES, cycles);
+    } else {
+        set_chip_byte(vram, HELD, 0);
+    }
+}
+
+/// $20-$25: a new note begins when bit 4 goes from 0 to 1, by falling to silence.
+fn vrc7_key(vram: &mut [u8], channel: usize, data: u8)
+    requires inside { channel < 6 }
+    ensures sem { vram.new ≡ specs.vrc7_key vram.old channel «data» }
+{
+    let was_on = (chip_byte(vram, HIGH + channel) & 0x10) != 0;
+    set_chip_byte(vram, HIGH + channel, data);
+    if !was_on && (data & 0x10) != 0 {
+        set_chip_byte(vram, vrc7_place(channel, 0) + 4, 0);
+        set_chip_byte(vram, vrc7_place(channel, 1) + 4, 0);
+    }
+}
+
+fn vrc7_register(vram: &mut [u8], data: u8)
+    ensures sem { vram.new ≡ specs.vrc7_register vram.old «data» }
+{
+    let register = chip_byte(vram, SELECT) as usize;
+    let block = register / 16;
+    let channel = register % 16;
+    if register < 8 {
+        set_chip_byte(vram, register, data);
+    } else if register == 15 {
+        set_chip_byte(vram, TEST, data);
+    } else if channel < 6 {
+        if block == 1 {
+            set_chip_byte(vram, LOW + channel, data);
+        } else if block == 2 {
+            vrc7_key(vram, channel, data);
+        } else if block == 3 {
+            set_chip_byte(vram, VOLUME + channel, data);
+        }
+    }
+}
+
+/// $9010 selects a register and $9030 writes to it, but not while the chip is held in reset.
+pub fn vrc7_sound_write(vram: &mut [u8], addr: u16, data: u8)
+    ensures sem { vram.new ≡ specs.vrc7_sound_write vram.old addr «data» }
+{
+    let block = addr >> 12;
+    if block == 9 && (addr & 0x10) != 0 {
+        if chip_byte(vram, HELD) == 0 {
+            if (addr & 0x20) == 0 {
+                set_chip_byte(vram, SELECT, data);
+            } else {
+                vrc7_register(vram, data);
+            }
+        }
+    } else if block == 14 && (addr & 0x10) == 0 {
+        vrc7_hold(vram, data);
+    }
+}
+
+fn vrc7_output(vram: &[u8], channel: usize) -> usize
+    requires inside { channel < 6 }
+    ensures small { result < 512 }
+    ensures sem { result ≡ specs.vrc7_output vram.now channel }
+{
+    (vram_word(vram, CHIP + OUTPUTS + channel * 2) & 0x01FF) ^ 0x0100
+}
+
+/// The six channels follow one another in the converter, 1,536 being silence for them all together.
+pub fn vrc7_sound(vram: &[u8]) -> Sound
+    ensures sem { result ≡ specs.vrc7_sound vram.now }
+{
+    let first = vrc7_output(vram, 0) + vrc7_output(vram, 1) + vrc7_output(vram, 2);
+    let second = vrc7_output(vram, 3) + vrc7_output(vram, 4) + vrc7_output(vram, 5);
+    Sound { chip: SoundChip::Vrc7, level: (first + second) as u16, second: 0, third: 0 }
+}

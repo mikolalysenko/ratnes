@@ -2,7 +2,9 @@
 and how loud `run --wav` makes them beside the console's own channels.
 
 Sources: https://www.nesdev.org/wiki/Namco_163_audio, https://www.nesdev.org/wiki/VRC6_audio,
-https://www.nesdev.org/wiki/Sunsoft_5B_audio and https://www.nesdev.org/wiki/NSFe#mixe.
+https://www.nesdev.org/wiki/Sunsoft_5B_audio, https://www.nesdev.org/wiki/MMC5_audio,
+https://www.nesdev.org/wiki/APU_Pulse, https://www.nesdev.org/wiki/VRC7_audio with the measurements of a YM2413 at
+https://github.com/andete/ym2413 (`results/`, named by date below), and https://www.nesdev.org/wiki/NSFe#mixe.
 """
 
 import math
@@ -147,6 +149,238 @@ class Sunsoft5b:
             volume = self.envelope() if byte & 16 else (byte & 15) * 2 + 1 if byte & 15 else 0
             levels.append(volume if tone and noise else 0)
         return levels
+
+
+class Mmc5:
+    """The console's pulse channels without their sweep, clocked by a counter of 7,424 CPU cycles."""
+
+    WAVES = ("01000000", "01100000", "01111000", "10011111")
+    LENGTHS = (0x0A, 0xFE, 0x14, 0x02, 0x28, 0x04, 0x50, 0x06, 0xA0, 0x08, 0x3C, 0x0A, 0x0E, 0x0C, 0x1A, 0x0E,
+               0x0C, 0x10, 0x18, 0x12, 0x30, 0x14, 0x60, 0x16, 0xC0, 0x18, 0x48, 0x1A, 0x10, 0x1C, 0x20, 0x1E)
+
+    def __init__(self):
+        self.cycle = 0
+        self.enabled = 0
+        self.pulses = [dict(control=0, period=0, timer=0, place=0, length=0, start=False, divider=0, decay=0)
+                       for _ in range(2)]
+        self.pcm = 0
+
+    def write(self, addr, byte):
+        if addr == 0x5015:
+            self.enabled = byte & 3
+            for i, p in enumerate(self.pulses):
+                if not byte >> i & 1:
+                    p["length"] = 0
+        elif addr == 0x5011:
+            self.pcm = byte or self.pcm
+        elif addr < 0x5008:
+            which, register = divmod(addr - 0x5000, 4)
+            p = self.pulses[which]
+            if register == 0:
+                p["control"] = byte
+            elif register == 2:
+                p["period"] = p["period"] & 0x700 | byte
+            elif register == 3:
+                p["period"] = p["period"] & 0xFF | (byte & 7) << 8
+                p["place"], p["start"] = 0, True
+                if self.enabled >> which & 1:
+                    p["length"] = self.LENGTHS[byte >> 3]
+
+    def clock(self):
+        self.cycle += 1
+        if self.cycle % 2 == 0:
+            for p in self.pulses:
+                if p["timer"]:
+                    p["timer"] -= 1
+                else:
+                    p["timer"] = p["period"]
+                    p["place"] = (p["place"] + 1) % 8
+        if self.cycle % 7424 == 0:
+            for p in self.pulses:
+                volume = p["control"] & 15
+                if p["start"]:
+                    p["start"], p["decay"], p["divider"] = False, 15, volume
+                elif p["divider"]:
+                    p["divider"] -= 1
+                else:
+                    p["divider"] = volume
+                    p["decay"] = p["decay"] - 1 if p["decay"] else 15 if p["control"] & 32 else 0
+                if p["length"] and not p["control"] & 32:
+                    p["length"] -= 1
+
+    def out(self):
+        levels = []
+        for p in self.pulses:
+            high = p["length"] and self.WAVES[p["control"] >> 6][p["place"]] == "1"
+            levels.append((p["control"] & 15 if p["control"] & 16 else p["decay"]) if high else 0)
+        return levels + [self.pcm]
+
+
+class Vrc7:
+    """Six of the YM2413's channels, with signed numbers and the measurements' tables in full."""
+
+    PATCHES = """0000000000000000 03210506E8814227 1341140DD8F62312 11110808FAB22012 31610C07A8646127 32211E06E1760128
+                 02010600A3E2F4F4 21611D0782811107 23212217A2720117 3511250040737201 B5010F0FA8A55102 17C12407F8F82212
+                 7123110665741816 0102D305C9950302 61630C0094C033F6 21720D00C1D55606""".split()
+    LOGSIN = [round(-math.log2(math.sin((i + 0.5) * math.pi / 512)) * 256) for i in range(256)]
+    EXP = [round(2 ** (i / 256) * 1024) for i in range(256)]
+    MOVES = ((0, 1, 0, 1, 0, 1, 0, 1), (0, 1, 0, 1, 1, 1, 0, 1), (0, 1, 1, 1, 0, 1, 1, 1), (0, 1, 1, 1, 1, 1, 1, 1))
+    MULTIPLES = (0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 12, 12, 15, 15)
+    # 20151216, for 6 dB in an octave and block 7
+    SCALING = (0, 48, 64, 74, 80, 86, 90, 94, 96, 100, 102, 104, 106, 108, 110, 112)
+    # 20151128
+    TREMOLO = [0] * 8 + [n for n in range(1, 13) for _ in range(8)] + [13] * 3 \
+        + [n for n in range(12, 0, -1) for _ in range(8)] + [0] * 7
+    DAMP, ATTACK, DECAY, SUSTAIN = range(4)
+
+    def __init__(self):
+        self.custom, self.test, self.selected, self.held = bytearray(8), 0, 0, False
+        self.cycle = self.samples = self.tremolo = self.vibrato = 0
+        self.reset()
+
+    def reset(self):
+        self.custom, self.test, self.selected = bytearray(8), 0, 0
+        self.samples = self.tremolo = 0
+        self.low, self.high, self.volume = [0] * 6, [0] * 6, [0] * 6
+        self.ops = [[dict(phase=0, env=127, state=self.DAMP) for _ in range(2)] for _ in range(6)]
+        self.lasts = [[0, 0] for _ in range(6)]
+        self.outputs = [0] * 6
+
+    def write(self, addr, byte):
+        if addr == 0xE000:
+            if byte & 0x40:
+                self.reset()
+            self.held = bool(byte & 0x40)
+        elif self.held:
+            pass
+        elif addr == 0x9010:
+            self.selected = byte
+        elif addr == 0x9030:
+            kind, n = divmod(self.selected, 16)
+            if self.selected < 8:
+                self.custom[n] = byte
+            elif self.selected == 15:
+                self.test = byte
+            elif n < 6 and kind == 1:
+                self.low[n] = byte
+            elif n < 6 and kind == 2:
+                if byte & 0x10 and not self.high[n] & 0x10:
+                    for op in self.ops[n]:
+                        op["state"] = self.DAMP
+                self.high[n] = byte
+            elif n < 6 and kind == 3:
+                self.volume[n] = byte
+
+    def patch(self, channel):
+        number = self.volume[channel] >> 4
+        return bytes.fromhex(self.PATCHES[number]) if number else self.custom
+
+    def rate(self, channel, side, number):
+        note = self.high[channel] & 15
+        return 0 if number == 0 else min(63, 4 * number + (note if self.patch(channel)[side] & 0x10 else note >> 2))
+
+    def advance(self, channel, side):
+        """The phase: 20150316, and 20151201 for the vibrato."""
+        op, flags = self.ops[channel][side], self.patch(channel)[side]
+        frequency = self.low[channel] | (self.high[channel] & 1) << 8
+        top = frequency >> 6
+        change = (0, top >> 1, top, top >> 1, 0, -(top >> 1), -top, -(top >> 1))[self.vibrato] if flags & 0x40 else 0
+        doubled = int(2 * self.MULTIPLES[flags & 15])
+        op["phase"] = (op["phase"] + (((2 * frequency + change) * doubled << (self.high[channel] >> 1 & 7)) >> 2)) % 2 ** 19
+        if self.test & 4:
+            op["phase"] = 0
+        return op["phase"] >> 9
+
+    def envelope(self, channel, side):
+        """20150320, 20151231, 20160210 and 20170126."""
+        op, patch, key = self.ops[channel][side], self.patch(channel), self.high[channel]
+        if op["state"] == self.ATTACK and op["env"] == 0:
+            op["state"] = self.DECAY
+        elif op["state"] == self.DECAY and op["env"] >> 3 == patch[6 + side] >> 4:
+            op["state"] = self.SUSTAIN
+        state, sustained = op["state"], patch[side] & 0x20
+        if side == 1 and not key & 0x10:
+            number = 5 if key & 0x20 else patch[7] & 15 if sustained else 7
+        elif state == self.ATTACK:
+            return self.attack(op, self.rate(channel, side, patch[4 + side] >> 4))
+        else:
+            number = {self.DAMP: 12, self.DECAY: patch[4 + side] & 15, self.SUSTAIN: 0 if sustained else patch[6 + side] & 15}[state]
+        rate, count = self.rate(channel, side, number), self.samples
+        row, by = self.MOVES[rate % 4], 0
+        if 4 <= rate < 52:
+            shift = 13 - rate // 4
+            by = row[(count >> shift) % 8] if count % 2 ** shift == 0 else 0
+        elif 52 <= rate < 56:
+            by = row[(count & 12) >> 1 | count & 1]
+        elif 56 <= rate < 60:
+            by = 1 + row[(count & 12) >> 1]
+        elif rate >= 60:
+            by = 2
+        op["env"] = min(127, op["env"] + by)
+
+    def attack(self, op, rate):
+        count, row, env = self.samples, self.MOVES[rate % 4], op["env"]
+        if 4 <= rate < 48:
+            shift = 13 - rate // 4
+            if count % 2 ** shift & ~3 == 0 and row[(count >> shift) % 8]:
+                op["env"] = env - (env >> 4) - 1
+        elif 48 <= rate < 60:
+            op["env"] = env - (env >> (16 - rate // 4 - row[(count & 12) >> 1])) - 1
+
+    def operator(self, channel, side, phase, half, level):
+        """20150409, 20151216 and 20160716: thirteen bits, the ones' complement of a size."""
+        env, patch = self.ops[channel][side]["env"], self.patch(channel)
+        if self.test & 1:
+            env = 0
+        elif env >= 124:
+            return 0
+        kind = patch[2 + side] >> 6
+        up = self.SCALING[(self.low[channel] >> 5) + 8 * (self.high[channel] & 1)] - 16 * (7 - (self.high[channel] >> 1 & 7))
+        total = level + env + (max(0, up) >> (3 - kind) if kind else 0)
+        total += self.TREMOLO[self.tremolo] if patch[side] & 0x80 else 0
+        phase %= 1024
+        log = self.LOGSIN[phase % 256 if not phase & 256 else 255 - phase % 256]
+        if half and phase & 512:
+            log = 0xFFF
+        log += 16 * min(127, total)
+        size = self.EXP[255 - log % 256] * 2 >> (log >> 8)
+        return ~size if phase & 512 else size
+
+    def sample(self):
+        self.samples = (self.samples + 1) % 32768
+        if self.test & 2:
+            self.tremolo = self.vibrato = 0
+        else:
+            if self.test & 8 or self.samples % 64 == 0:
+                self.tremolo = (self.tremolo + 1) % 210
+            if self.test & 8 or self.samples % 1024 == 0:
+                self.vibrato = (self.vibrato + 1) % 8
+        for c in range(6):
+            patch, lasts = self.patch(c), self.lasts[c]
+            # The modulator, with its own last two outputs: 20151212.
+            phase = self.advance(c, 0)
+            self.envelope(c, 0)
+            back = sum(lasts) >> (8 - (patch[3] & 7)) if patch[3] & 7 else 0
+            out = self.operator(c, 0, phase + back, patch[3] & 8, 2 * (patch[2] & 63)) >> 1
+            lasts[:] = [out, lasts[0]]
+            # A new note begins once the carrier is silent, with both phases: 20151203 and 20151231.
+            if self.high[c] & 0x10 and self.ops[c][1]["state"] == self.DAMP and self.ops[c][1]["env"] >= 124:
+                for side in range(2):
+                    fast = self.rate(c, side, patch[4 + side] >> 4) >= 60
+                    self.ops[c][side].update(phase=0, state=self.DECAY if fast else self.ATTACK)
+                    if fast:
+                        self.ops[c][side]["env"] = 0
+            phase = self.advance(c, 1)
+            self.envelope(c, 1)
+            self.outputs[c] = self.operator(c, 1, phase + 2 * out, patch[3] & 16, 8 * (self.volume[c] & 15)) >> 4
+
+    def clock(self):
+        self.cycle += 1
+        if self.cycle % 36 == 0 and not self.held:
+            self.sample()
+
+    def out(self):
+        return [sum(self.outputs) + 1536, 0, 0]
 
 
 class ChipTests(BoardCase):
@@ -313,6 +547,182 @@ class ChipTests(BoardCase):
                           for _ in range(150)])
 
 
+    def mmc5(self, writes):
+        """`writes`: (cycles to wait first, cycles between two looks, address, byte)."""
+        model, commands, want = Mmc5(), [], []
+        for wait, step, addr, byte in writes:
+            for _ in range(wait // step):
+                for _ in range(step):
+                    model.clock()
+                commands += ["clk %d" % step, "snd"]
+                want.append(model.out())
+            model.write(addr, byte)
+            commands += ["w %04X %02X" % (addr, byte), "snd"]
+            want.append(model.out())
+        self.assertEqual(self.all_levels(nes2(PRG, CHR, mapper=5), commands), ("mmc5", want))
+        return want
+
+    def test_mmc5_pulses(self):
+        for duty in range(4):
+            want = self.mmc5([(0, 1, 0x5015, 3), (0, 1, 0x5000, duty << 6 | 0x3B), (0, 1, 0x5002, 3), (0, 1, 0x5003, 0),
+                              (0, 1, 0x5004, duty << 6 | 0x36), (0, 1, 0x5006, 0), (0, 1, 0x5007, 1),
+                              (2 * 4 * 8 * 3, 1, 0x5003, 0), (40, 1, 0x5015, 0)])
+            self.assertEqual({x[0] for x in want}, {0, 11})
+
+    def test_mmc5_has_no_sweep_and_plays_short_periods(self):
+        # $5001 is nothing, and a period under 8 is heard.
+        want = self.mmc5([(0, 1, 0x5015, 1), (0, 1, 0x5001, 0xFF), (0, 1, 0x5000, 0xBF), (0, 1, 0x5002, 1), (0, 1, 0x5003, 0),
+                          (60000, 97, 0x5015, 0)])
+        self.assertEqual(max(x[0] for x in want), 15)
+
+    def test_mmc5_envelope_and_length(self):
+        # A wave that is mostly high, looked at in every eighth of a frame.
+        for control, load in ((0xC2, 0x18), (0xE1, 0x18), (0xC0, 0x08), (0xD9, 0x18), (0xF9, 0x18)):
+            self.mmc5([(0, 1, 0x5015, 1), (0, 1, 0x5000, control), (0, 1, 0x5002, 0), (0, 1, 0x5003, load),
+                       (7424 * 40, 928, 0x5000, control), (7424, 1024, 0x5015, 0)])
+
+    def test_mmc5_lengths(self):
+        # $5015 says how long each of the 32 lasts: 7,424 cycles to a step, twice the console's rate.
+        image = nes2(PRG, CHR, mapper=5)
+        for number, length in enumerate(Mmc5.LENGTHS):
+            commands = ["w 5015 02", "w 5004 1F", "w 5007 %02X" % (number << 3), "r 5015"]
+            commands += ["clk 7424"] * (length - 1) + ["clk 7423", "r 5015", "clk 1", "r 5015"]
+            self.assertEqual(self.run_cmds(image, commands), ["02", "02", "00"], number)
+        # Bit 5 of $5004 halts it; a channel that $5015 has off isn't loaded, and loses what it has.
+        self.assertEqual(self.run_cmds(image, ["w 5015 02", "w 5004 3F", "w 5007 18", "clk 100000", "r 5015"]), ["02"])
+        self.assertEqual(self.run_cmds(image, ["w 5007 18", "r 5015", "w 5015 03", "r 5015", "w 5003 18", "w 5007 18",
+                                               "r 5015", "w 5015 01", "r 5015"]), ["00", "00", "03", "01"])
+
+    def test_mmc5_converter(self):
+        image = nes2(PRG, CHR, mapper=5)
+        # Write mode. A 0 leaves the converter as it is and asks for an interrupt, if bit 7 allows it.
+        self.assertEqual(self.run_cmds(image, ["w 5011 C8", "snd", "w 5011 00", "snd", "irq", "w 5010 80", "irq", "w 5011 01",
+                                               "irq", "w 5011 00", "irq", "r 5010", "irq", "r 5010"]),
+                         ["mmc5", "0", "0", "200", "mmc5", "0", "0", "200", "0", "1", "0", "1", "81", "0", "01"])
+        # Without the permission $5010 doesn't say so either, and still forgets it.
+        self.assertEqual(self.run_cmds(image, ["w 5011 00", "r 5010", "w 5010 80", "irq"]), ["01", "0"])
+
+    def test_mmc5_converter_reads(self):
+        # Read mode: bytes from $8000-$BFFF go to the converter, and writes to $5011 don't.
+        prg = bytearray(b"\x77" * 0x8000)
+        prg[0x6010], prg[0x6011] = 0x99, 0x00
+        image = nes2(bytes(prg), CHR, mapper=5)
+        begin = ["w 5117 83", "w 5114 83", "w 5115 83", "w 5116 83", "w 5100 03"]
+        def look(*commands):
+            return self.run_cmds(image, begin + list(commands))
+        self.assertEqual(look("w 5010 81", "r 8010", "snd", "r C000", "w 5011 05", "snd"),
+                         ["99", "mmc5", "0", "0", "153", "77", "mmc5", "0", "0", "153"])
+        self.assertEqual(look("w 5010 81", "r A010", "r A011", "snd", "irq", "r 5010", "irq"),
+                         ["99", "00", "mmc5", "0", "0", "153", "1", "81", "0"])
+        self.assertEqual(look("w 5010 80", "r A010", "r A011", "snd", "irq"), ["99", "00", "mmc5", "0", "0", "0", "0"])
+
+    def test_mmc5_reset(self):
+        # The chip can tell that M2 stopped: $5010 is cleared, with the interrupt.
+        got = self.run_cmds(nes2(PRG, CHR, mapper=5), ["w 5010 80", "w 5011 00", "irq", "rst 0", "irq", "w 5010 80", "irq"])
+        self.assertEqual(got, ["1", "0", "0"])
+
+
+    def vrc7(self, writes, image=None):
+        """`writes`: (samples to wait first, samples between two looks, register or address, byte)."""
+        model, commands, want = Vrc7(), [], []
+
+        def write(addr, byte):
+            model.write(addr, byte)
+            commands.append("w %04X %02X" % (addr, byte))
+
+        for wait, step, register, byte in writes:
+            for _ in range(wait // step):
+                for _ in range(step * 36):
+                    model.clock()
+                commands.extend(["clk %d" % (step * 36), "snd"])
+                want.append(model.out())
+            if register >= 0x8000:
+                write(register, byte)
+            else:
+                write(0x9010, register)
+                write(0x9030, byte)
+            commands.append("snd")
+            want.append(model.out())
+        self.assertEqual(self.all_levels(image or nes2(PRG, CHR, mapper=85), commands), ("vrc7", want))
+        return [x[0] - 1536 for x in want]
+
+    def note(self, channel, patch, volume, frequency, block, sustain=0):
+        return [(0, 1, 0x30 + channel, patch << 4 | volume), (0, 1, 0x10 + channel, frequency & 255),
+                (0, 1, 0x20 + channel, 0x10 | sustain << 5 | block << 1 | frequency >> 8)]
+
+    def test_vrc7_patches(self):
+        # Every patch of the chip: a note, its end and the next one, sample by sample.
+        for patch in range(1, 16):
+            writes = self.note(0, patch, 0, 0x120 + patch, 2 + patch % 5)
+            writes += [(900, 1, 0x20, 0x04), (150, 1, 0x20, 0x17), (400, 1, 0x20, 0x07), (100, 1, 0x20, 0x07)]
+            self.assertGreater(max(self.vrc7(writes)), 60, patch)
+
+    def test_vrc7_all_channels(self):
+        writes = []
+        for c in range(6):
+            writes += self.note(c, 2 * c + 1, c, 0x0A0 + 37 * c, c + 1, c & 1) + [(77, 7, 0x0F, 0)]
+        writes += [(700, 7, 0x20 + c, 0x02 * c) for c in range(6)] + [(2100, 7, 0x0F, 0)]
+        self.vrc7(writes)
+
+    def custom(self, *patch):
+        return [(0, 1, n, byte) for n, byte in enumerate(patch)]
+
+    def test_vrc7_envelope_rates(self):
+        # Every rate of attack and decay, with the key's effect on them and without.
+        for number in range(16):
+            for scale, block in ((0x00, 0), (0x10, 3), (0x10, 7), (0x00, 7)):
+                writes = self.custom(0x20 | scale, 0x20 | scale | 1, 0x20, 0, number << 4 | 15 - number,
+                                     number << 4 | number, 0x37, 0x57)
+                writes += self.note(1, 0, 0, 0x155, block)
+                self.vrc7(writes + [(1500, 1, 0x21, block << 1), (300, 1, 0x21, block << 1)])
+
+    def test_vrc7_slow_envelopes(self):
+        for decay, release in ((1, 2), (3, 4), (5, 6), (7, 8)):
+            writes = self.custom(0x21, 0x01, 0x10, 0x02, 0x70 | decay, 0x50 | decay, 0x20 | release, 0x40 | release)
+            writes += self.note(2, 0, 1, 0x1FF, 4) + [(24000, 60, 0x22, 0x09), (6000, 60, 0x22, 0x29), (6000, 60, 0x22, 0x09)]
+            self.vrc7(writes)
+
+    def test_vrc7_waves_feedback_and_scaling(self):
+        for n in range(16):
+            # Multiples, key scaling, output level, both half waves, feedback.
+            writes = self.custom(0x20 | n, 0x20 | 15 - n, (n & 3) << 6 | n * 3, (n >> 2) << 6 | (n & 3) << 3 | n & 7,
+                                 0xF0, 0xF0, 0x0F, 0x0F)
+            writes += self.note(3, 0, 0, 0x1D3 - 31 * n & 0x1FF, n & 7)
+            self.vrc7(writes + [(600, 1, 0x23, 0x00)])
+
+    def test_vrc7_tremolo_and_vibrato(self):
+        for flags in (0xA1, 0x61, 0xE1):
+            writes = self.custom(flags, flags, 0x18, 0x03, 0xF0, 0xF0, 0x0F, 0x0F) + self.note(4, 0, 0, 0x1C0, 5)
+            self.vrc7(writes + [(27000, 45, 0x24, 0x0B)])
+
+    def test_vrc7_test_register(self):
+        # Bit 0 lets the envelopes be, 1 stops the slow waves, 2 the phases, and 3 speeds the slow waves up.
+        writes = self.custom(0xE1, 0xE1, 0x20, 0x04, 0x61, 0x52, 0x27, 0x37) + self.note(5, 0, 2, 0x133, 4)
+        for bits in range(16):
+            writes += [(300, 1, 0x0F, bits)]
+        self.vrc7(writes + [(300, 1, 0x0F, 0)])
+
+    def test_vrc7_reset_bit(self):
+        # Bit 6 of $E000 silences the chip, clears its registers and has it ignore writes.
+        writes = self.note(0, 3, 0, 0x111, 4) + [(500, 1, 0xE000, 0x40), (50, 1, 0x20, 0x19)]
+        writes += [(50, 1, 0xE000, 0x00), (50, 1, 0x30, 0x20), (0, 1, 0x20, 0x19), (300, 1, 0x20, 0x09)]
+        got = self.vrc7(writes)
+        self.assertEqual(set(got[-352:-302]), {0})
+
+    def test_vrc7_registers_it_lacks(self):
+        writes = self.note(0, 1, 0, 0x100, 3)
+        for register in (0x08, 0x0E, 0x16, 0x19, 0x26, 0x29, 0x36, 0x39, 0x40, 0x4F, 0xFF):
+            writes += [(20, 1, register, 0xFF)]
+        self.vrc7(writes + [(100, 1, 0x20, 0)])
+
+    def test_vrc7_boards(self):
+        # Submapper 1's board doesn't lead the sound anywhere; its lines are others, too.
+        commands = ["w 9010 30", "w 9030 10", "w 9010 20", "w 9030 18", "clk 36000", "snd"]
+        self.assertEqual(self.run_cmds(nes2(PRG, CHR, mapper=85, submapper=1), commands), ["silent", "0", "0", "0"])
+        self.assertEqual(self.run_cmds(nes2(PRG, CHR, mapper=85, submapper=2), commands),
+                         self.run_cmds(nes2(PRG, CHR, mapper=85), commands))
+
+
 class LoudnessTests(unittest.TestCase):
     """The RMS of a square wave in the WAV, against the same from a pulse channel of the console."""
 
@@ -357,6 +767,10 @@ class LoudnessTests(unittest.TestCase):
             for register, byte in ((7, 0x3E), (8, volume), (0, 127), (1, 0)):
                 pairs += [(0xC000, register), (0xE000, byte)]
             self.assertAlmostEqual(self.decibels(69, 0, pairs), want, delta=0.1)
+
+    def test_mmc5_is_as_loud_as_the_console(self):
+        pairs = ((0x5015, 1), (0x5000, 0xBF), (0x5002, 0xFD), (0x5003, 0))
+        self.assertAlmostEqual(self.decibels(5, 0, pairs), 0, delta=0.1)
 
     def test_namco_163_by_submapper(self):
         # One channel, 32 samples, 16 of them 15 and 16 of them 0, 440 Hz.
