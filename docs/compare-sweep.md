@@ -434,6 +434,25 @@ first 8,000 frames.
 - ***Wizardry III* `#1834`** parts at frame 46 at every placement, long before its reset; its
   first split is in the results table.
 
+**The same nine since ratnes restarts the PPU** (issue #36, `--reset-wiring front-loader`, now the
+default), at `240,0` against Mesen's NES-001 run at the format's lead:
+
+| Run | Game | Frames that differ | Before | Final state |
+|---|---|---:|---|---|
+| `#7461` | Solar Jetman: Hunt for the Golden Warpship | 2 of 3,325 | 5 | equal |
+| `#7467` | Solar Jetman: Hunt for the Golden Warpship | 7 of 10,686 | 5 | equal |
+| `#4468` | Final Fantasy | 2 of 5,798 | 2 | equal |
+| `#4523` | Final Fantasy III | 4 of 21,315 | 6 | equal |
+| `#6389` | Kirby's Adventure | 21 of 2,044 | 27 | equal |
+| `#4521` | Final Fantasy II | 2 of 16,759 | from 5,459 | equal |
+| `#1719` | Linus Spacehead's Cosmic Crusade | from 44,672 | from 18 | differs |
+| `#3135` | Cosmo Police: Galivan | from 7,082 | from 7,078 | differs |
+| `#1834` | Wizardry III: Legacy of Llylgamyn | from 46 | from 46 | differs |
+
+In the first six no difference lasts more than two frames. *Final Fantasy II* no longer depends on
+the cycle that the reset falls on, and *Linus Spacehead* passes its reset and follows Mesen for
+44,671 frames. The later splits of the last three are not traced.
+
 
 ### 0.5 The 22 skipped publications
 
