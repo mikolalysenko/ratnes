@@ -1,0 +1,336 @@
+//! Boards with PRG banks of 8, 16 or 32 KiB, CHR banks of 1, 2, 4 or 8 KiB and an interrupt
+//! counter of their own. `counted_write.rt` has the registers and the counters, this file what the
+//! banks select.
+//!
+//! - https://www.nesdev.org/wiki/INES_Mapper_083 (Cony's chip, on five boards; 264 is one of them)
+//! - https://www.nesdev.org/wiki/INES_Mapper_091 (JY830623C and EJ-006-1)
+//! - https://www.nesdev.org/wiki/INES_Mapper_117 (Future Media)
+//! - https://www.nesdev.org/wiki/INES_Mapper_168 (RacerMate Challenge 2)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_359 (SB-5013), and with its CHR lines moved,
+//!   https://www.nesdev.org/wiki/NES_2.0_Mapper_540
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_471 (Impact Soft IM1)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_526 (BJ-56)
+#![dialect(Rust)]
+
+use super::mmc3::{Mmc3, Mmc3Revision};
+use super::{Arrangement, read_chr, write_chr};
+
+const CHR_1K: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CountedKind {
+    M83,
+    M91,
+    M117,
+    M168,
+    M264,
+    M359,
+    M471,
+    M526,
+    M540,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Counted {
+    pub kind: CountedKind,
+    /// The PPU's A12 and how long it was low; on 359 and 540 also the second of two counters,
+    /// which is as an MMC3's.
+    pub mmc3: Mmc3,
+    /// The registers but those for CHR; `counted_write.rt` says which is which. 14: whether the
+    /// board has horizontal mirroring. 15: the submapper.
+    pub regs: [u8; 16],
+    /// 0 to 7: the CHR banks.
+    pub banks: [u8; 16],
+    pub count: u16,
+    /// 91's prescaler.
+    pub step: u8,
+    /// Whether the counter runs.
+    pub on: bool,
+    /// Whether the board holds the interrupt line down.
+    pub line: bool,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn counted_kind(mapper: u16) -> Option<CountedKind>
+    ensures sem { result ≡ specs.counted_kind mapper }
+{
+    match mapper {
+        83 => Some(CountedKind::M83),
+        91 => Some(CountedKind::M91),
+        117 => Some(CountedKind::M117),
+        168 => Some(CountedKind::M168),
+        264 => Some(CountedKind::M264),
+        359 => Some(CountedKind::M359),
+        471 => Some(CountedKind::M471),
+        526 => Some(CountedKind::M526),
+        540 => Some(CountedKind::M540),
+        _ => None,
+    }
+}
+
+/// Where Cony's chip and 540's find the CHR bank for the eighth `low` of the pattern tables when
+/// PPU A11 and A12 reach the lines for A10 and for A11 and A12.
+fn moved_line(low: usize) -> usize
+    requires inside { low < 8 }
+    ensures inside { result < 8 }
+    ensures sem { result ≡ specs.counted_moved_line low }
+{
+    let pair = low >> 1;
+    if pair >= 2 { pair + 4 } else { pair }
+}
+
+/// Two bits that name one of the four arrangements in the order that most chips have.
+fn four_ways(bits: u8) -> Arrangement
+    ensures sem { result ≡ specs.counted_four_ways bits }
+{
+    match bits & 0x03 {
+        0 => Arrangement::Vertical,
+        1 => Arrangement::Horizontal,
+        2 => Arrangement::SingleLower,
+        _ => Arrangement::SingleUpper,
+    }
+}
+
+impl Counted {
+    /// UNPINNED: 0 in every register, where no page says what they start with. 526 has no fixed
+    /// bank, so its window at $E000 has to start with the vectors: the last bank here.
+    pub fn new(kind: CountedKind, submapper: u8, horizontal: bool) -> Counted
+        ensures sem { result ≡ specs.counted_new kind submapper horizontal }
+    {
+        let last = match kind { CountedKind::M526 => 0xFF, _ => 0 };
+        let wired = if horizontal { 1 } else { 0 };
+        Counted {
+            kind,
+            mmc3: Mmc3::with_revision(Mmc3Revision::SharpB),
+            regs: [0, 0, 0, last, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, wired, submapper],
+            banks: [0; 16],
+            count: 0,
+            step: 0,
+            on: false,
+            line: false,
+        }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.counted_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.counted_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    pub fn has(&self, index: usize, mask: u8) -> bool
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.counted_has self.now index mask }
+    {
+        (self.byte(index) & mask) != 0
+    }
+
+    pub fn bank_byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.counted_bank self.now index }
+    {
+        self.banks[index]
+    }
+
+    fn bank(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.counted_bank self.now index }
+    {
+        self.bank_byte(index) as usize
+    }
+
+    // ---- Cony's chip ----
+
+    /// Whether the chip's banks move within 128 KiB rather than 256 KiB.
+    fn small_cony(&self) -> bool
+        ensures sem { result ≡ specs.counted_small_cony self.now }
+    {
+        match self.kind { CountedKind::M83 => self.byte(15) == 3, _ => true }
+    }
+
+    /// The register at $8000 as an 8 KiB page. On the multicarts its top bits are other lines.
+    fn base_cony(&self) -> usize
+        ensures small { result < 512 }
+        ensures sem { result ≡ specs.counted_base_cony self.now }
+    {
+        let board = self.byte(15);
+        match self.kind {
+            CountedKind::M83 => if board == 2 || board == 3 { (self.reg(0) & 0x3F) << 1 } else { self.reg(0) << 1 },
+            _ => self.reg(0) << 1,
+        }
+    }
+
+    /// The 8 KiB page `inner` of the 128 or 256 KiB that the register at $8000 is in.
+    fn within_cony(&self, inner: usize) -> usize
+        requires small { inner < 256 }
+        ensures sem { result ≡ specs.counted_within_cony self.now inner }
+    {
+        let base = self.base_cony();
+        if self.small_cony() { (base & 0x1F0) + (inner & 0x0F) } else { (base & 0x1E0) + (inner & 0x1F) }
+    }
+
+    /// Mode 0 is for UNROM games, 1 for NROM-128, 2 and 3 have a register for each 8 KiB.
+    fn prg_cony(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.counted_prg_cony self.now slot }
+    {
+        let straight = (self.base_cony() & 0x1E) + (slot & 0x01);
+        match (self.byte(1) >> 3) & 0x03 {
+            0 => self.within_cony(if slot >= 2 { 0x1C + slot } else { straight }),
+            1 => self.within_cony(straight),
+            _ => self.within_cony(if slot == 3 { 0x1F } else { self.reg(2 + slot) }),
+        }
+    }
+
+    // ---- The others' PRG ----
+
+    /// 91: submapper 0 has 128 KiB at a time, in an outer bank for its multicarts.
+    fn prg_91(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.counted_prg_91 self.now slot }
+    {
+        if self.byte(15) == 1 {
+            if slot >= 2 { 0xFC + slot } else { self.reg(slot) }
+        } else {
+            let inner = if slot >= 2 { 0x0C + slot } else { self.reg(slot) & 0x0F };
+            inner + ((self.reg(2) & 0x06) << 3)
+        }
+    }
+
+    /// 359 and 540: a bank under the mask at $9001 and the outer bank at $9000.
+    /// UNPINNED: that the two are ORed where they overlap.
+    fn prg_359(&self, bank: usize) -> usize
+        requires small { bank < 256 }
+        ensures sem { result ≡ specs.counted_prg_359 self.now bank }
+    {
+        let inner = match self.byte(5) & 0x03 {
+            0 => bank & 0x3F,
+            1 => bank & 0x1F,
+            2 => bank & 0x2F,
+            _ => bank & 0x0F,
+        };
+        ((self.reg(4) & 0x38) << 1) | inner
+    }
+
+    /// The 8 KiB page of PRG ROM at $8000, $A000, $C000 or $E000 (`slot` 0 to 3).
+    pub fn prg_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.counted_prg_page self.now slot }
+    {
+        match self.kind {
+            CountedKind::M83 | CountedKind::M264 => self.prg_cony(slot),
+            CountedKind::M91 => self.prg_91(slot),
+            CountedKind::M117 => if slot == 3 { 0xFF } else { self.reg(slot) },
+            CountedKind::M168 => {
+                if slot >= 2 { 0xFC + slot } else { ((self.reg(0) & 0xC0) >> 5) + (slot & 0x01) }
+            }
+            CountedKind::M359 | CountedKind::M540 => self.prg_359(if slot == 3 { 0xFF } else { self.reg(slot) }),
+            CountedKind::M471 => ((self.reg(0) & 0x01) << 2) + slot,
+            CountedKind::M526 => self.reg(slot),
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM at $6000, where the board has ROM there.
+    pub fn low_page(&self) -> Option<usize>
+        ensures sem { result ≡ specs.counted_low_page self.now }
+    {
+        match self.kind {
+            CountedKind::M83 => {
+                if self.byte(15) != 2 && self.has(1, 0x20) { Some(self.within_cony(self.reg(5))) } else { None }
+            }
+            CountedKind::M264 => if self.has(1, 0x20) { Some(self.within_cony(self.reg(5))) } else { None },
+            CountedKind::M359 | CountedKind::M540 => Some(self.prg_359(self.reg(3))),
+            _ => None,
+        }
+    }
+
+    // ---- CHR ----
+
+    fn chr_83(&self, low: usize) -> usize
+        requires inside { low < 8 }
+        ensures sem { result ≡ specs.counted_chr_83 self.now low }
+    {
+        match self.byte(15) {
+            1 => (self.bank(moved_line(low)) << 1) + (low & 0x01),
+            2 => self.bank(low) + ((self.reg(0) & 0x30) << 4),
+            3 => self.bank(low) + ((self.reg(0) & 0xC0) << 2),
+            _ => self.bank(low),
+        }
+    }
+
+    /// 359 and 540: a bank under the mask at $9001 and the outer bank at $9003, ORed.
+    fn chr_359(&self, bank: usize) -> usize
+        requires small { bank < 256 }
+        ensures small { result < 1024 }
+        ensures sem { result ≡ specs.counted_chr_359 self.now bank }
+    {
+        let inner = if self.has(5, 0x40) { bank } else { bank & 0x7F };
+        ((self.reg(7) & 0x03) << 7) | inner
+    }
+
+    /// The 1 KiB page of CHR ROM or CHR RAM. `ram`: the board has no CHR ROM.
+    fn chr_page(&self, ram: bool, addr: u16) -> usize
+        ensures sem { result ≡ specs.counted_chr_page self.now ram addr }
+    {
+        let low = ((addr as usize) >> 10) & 0x07;
+        let odd = low & 0x01;
+        match self.kind {
+            CountedKind::M83 => self.chr_83(low),
+            CountedKind::M264 => (self.bank(moved_line(low)) << 1) + odd,
+            CountedKind::M91 => {
+                let a19 = if self.byte(15) == 1 { 0 } else { (self.reg(2) & 0x01) << 9 };
+                (self.bank(low >> 1) << 1) + odd + a19
+            }
+            CountedKind::M168 => if low < 4 { low } else { ((self.reg(0) & 0x0F) << 2) + (low & 0x03) },
+            CountedKind::M359 => if ram { low } else { self.chr_359(self.bank(low)) },
+            CountedKind::M540 => (self.chr_359(self.bank(moved_line(low))) << 1) + odd,
+            CountedKind::M471 => ((self.reg(0) & 0x01) << 3) + low,
+            _ => self.bank(low),
+        }
+    }
+
+    /// 168: whether the page is in the RAM with the battery and that is still protected.
+    fn guarded(&self, page: usize) -> bool
+        ensures sem { result ≡ specs.counted_guarded self.now page }
+    {
+        match self.kind { CountedKind::M168 => self.byte(1) == 0 && page >= 32, _ => false }
+    }
+
+    /// Protected RAM doesn't drive the bus, which still holds the address's low byte.
+    /// https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.counted_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        let page = self.chr_page(chr.is_empty(), addr);
+        if self.guarded(page) { (addr & 0xFF) as u8 } else { read_chr(chr, chr_ram, CHR_1K, page, addr) }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.counted_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        let page = self.chr_page(chr.is_empty(), addr);
+        if !self.guarded(page) {
+            write_chr(chr, chr_ram, CHR_1K, page, addr, data);
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.counted_arrangement self.now }
+    {
+        match self.kind {
+            CountedKind::M83 | CountedKind::M264 => four_ways(self.byte(1)),
+            CountedKind::M359 | CountedKind::M540 => four_ways(self.byte(6)),
+            CountedKind::M117 => if self.has(3, 0x01) { Arrangement::Horizontal } else { Arrangement::Vertical },
+            _ => if self.byte(14) != 0 { Arrangement::Horizontal } else { Arrangement::Vertical },
+        }
+    }
+}

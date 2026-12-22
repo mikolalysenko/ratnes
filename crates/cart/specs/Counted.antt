@@ -1,0 +1,520 @@
+-- Register semantics of the boards that have an interrupt counter of their own.
+-- Sources: https://www.nesdev.org/wiki/INES_Mapper_083, https://www.nesdev.org/wiki/INES_Mapper_091,
+-- https://www.nesdev.org/wiki/INES_Mapper_117, https://www.nesdev.org/wiki/INES_Mapper_168,
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_359, https://www.nesdev.org/wiki/NES_2.0_Mapper_471,
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_526 and https://www.nesdev.org/wiki/NES_2.0_Mapper_540.
+--
+-- `regs` holds the registers (`src/board/counted_write.rt` has the table; 14 is whether the board
+-- has horizontal mirroring, 15 the submapper), `banks` the CHR banks, and `mmc3` how long the PPU's
+-- A12 was low and, for 359 and 540, the counter that is as an MMC3's.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use bank_offset, read_chr, write_chr
+from Rattle.cart.specs.Boards use
+    mmc3_cpu_clock, mmc3_irq, mmc3_ppu_addr, mmc3_with_revision
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-counted-Counted as Counted,
+    board-counted-CountedKind as CountedKind,
+    board-mmc3-Mmc3 as Mmc3,
+    board-mmc3-Mmc3Revision as Mmc3Revision
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
+    true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- Which board ----
+
+abbrev pub counted_kind : (mapper : ℕ) → Option CountedKind
+counted_kind mapper =
+    cond (eqb mapper 83) (Some CountedKind.M83)
+    (cond (eqb mapper 91) (Some CountedKind.M91)
+    (cond (eqb mapper 117) (Some CountedKind.M117)
+    (cond (eqb mapper 168) (Some CountedKind.M168)
+    (cond (eqb mapper 264) (Some CountedKind.M264)
+    (cond (eqb mapper 359) (Some CountedKind.M359)
+    (cond (eqb mapper 471) (Some CountedKind.M471)
+    (cond (eqb mapper 526) (Some CountedKind.M526)
+    (cond (eqb mapper 540) (Some CountedKind.M540)
+    None))))))))
+
+abbrev pub counted_new : CountedKind → (submapper : ℕ) → (horizontal : Bool) → Counted
+counted_new kind submapper horizontal =
+    let last : ℕ = elim kind [ CountedKind.M526 ↦ 255 | _ ↦ 0 ] in
+    record {
+        kind = kind;
+        mmc3 = mmc3_with_revision Mmc3Revision.SharpB;
+        regs = [ 0, 0, 0, last, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, cond horizontal 1 0, submapper ];
+        banks = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+        count = 0;
+        step = 0;
+        on = false;
+        line = false;
+    }
+
+abbrev pub counted_reg : Counted → (index : ℕ) → ℕ
+counted_reg b index = get_or b.regs index 0
+
+abbrev pub counted_has : Counted → (index mask : ℕ) → Bool
+counted_has b index mask = not (eqb (bit_and (counted_reg b index) mask) 0)
+
+abbrev pub counted_bank : Counted → (index : ℕ) → ℕ
+counted_bank b index = get_or b.banks index 0
+
+abbrev pub counted_set : Counted → (index value : ℕ) → Counted
+counted_set b index value = record b { regs = set b.regs index value }
+
+abbrev pub counted_set_bank : Counted → (index value : ℕ) → Counted
+counted_set_bank b index value = record b { banks = set b.banks index value }
+
+abbrev pub counted_moved_line : (low : ℕ) → ℕ
+counted_moved_line low = cond (leb 2 (low / 2)) (low / 2 + 4) (low / 2)
+
+abbrev pub counted_four_ways : (bits : ℕ) → Arrangement
+counted_four_ways bits =
+    let way = bit_and bits 3 in
+    cond (eqb way 0) Arrangement.Vertical
+    (cond (eqb way 1) Arrangement.Horizontal
+    (cond (eqb way 2) Arrangement.SingleLower
+    Arrangement.SingleUpper))
+
+-- ---- PRG, in 8 KiB pages ----
+
+abbrev pub counted_is_cony : Counted → Bool
+counted_is_cony b = elim b.kind [ CountedKind.M83 ↦ true | CountedKind.M264 ↦ true | _ ↦ false ]
+
+abbrev pub counted_small_cony : Counted → Bool
+counted_small_cony b =
+    let third = eqb (counted_reg b 15) 3 in
+    elim b.kind [ CountedKind.M83 ↦ third | _ ↦ true ]
+
+abbrev pub counted_base_cony : Counted → ℕ
+counted_base_cony b =
+    let board = counted_reg b 15 in
+    let first = counted_reg b 0 in
+    elim b.kind [
+        CountedKind.M83 ↦ cond (eqb board 2 || eqb board 3) (bit_and first 63 * 2) (first * 2)
+        | _ ↦ first * 2
+    ]
+
+abbrev pub counted_within_cony : Counted → (inner : ℕ) → ℕ
+counted_within_cony b inner =
+    let base = counted_base_cony b in
+    cond (counted_small_cony b)
+        (bit_and base 496 + bit_and inner 15)
+        (bit_and base 480 + bit_and inner 31)
+
+abbrev pub counted_prg_cony : Counted → (slot : ℕ) → ℕ
+counted_prg_cony b slot =
+    let straight = bit_and (counted_base_cony b) 30 + bit_and slot 1 in
+    let mode = bit_and (counted_reg b 1 / 8) 3 in
+    cond (eqb mode 0) (counted_within_cony b (cond (leb 2 slot) (28 + slot) straight))
+    (cond (eqb mode 1) (counted_within_cony b straight)
+    (counted_within_cony b (cond (eqb slot 3) 31 (counted_reg b (2 + slot)))))
+
+abbrev pub counted_prg_91 : Counted → (slot : ℕ) → ℕ
+counted_prg_91 b slot =
+    cond (eqb (counted_reg b 15) 1)
+        (cond (leb 2 slot) (252 + slot) (counted_reg b slot))
+        (cond (leb 2 slot) (12 + slot) (bit_and (counted_reg b slot) 15)
+         + bit_and (counted_reg b 2) 6 * 8)
+
+abbrev pub counted_prg_359 : Counted → (bank : ℕ) → ℕ
+counted_prg_359 b bank =
+    let size = bit_and (counted_reg b 5) 3 in
+    let inner =
+        cond (eqb size 0) (bit_and bank 63)
+        (cond (eqb size 1) (bit_and bank 31)
+        (cond (eqb size 2) (bit_and bank 47)
+        (bit_and bank 15))) in
+    bit_or (bit_and (counted_reg b 4) 56 * 2) inner
+
+abbrev pub counted_prg_page : Counted → (slot : ℕ) → ℕ
+counted_prg_page b slot =
+    let first = counted_reg b 0 in
+    let own = counted_reg b slot in
+    elim b.kind [
+        CountedKind.M83 ↦ counted_prg_cony b slot
+        | CountedKind.M264 ↦ counted_prg_cony b slot
+        | CountedKind.M91 ↦ counted_prg_91 b slot
+        | CountedKind.M117 ↦ cond (eqb slot 3) 255 own
+        | CountedKind.M168 ↦ cond (leb 2 slot) (252 + slot) (bit_and first 192 / 32 + bit_and slot 1)
+        | CountedKind.M359 ↦ counted_prg_359 b (cond (eqb slot 3) 255 own)
+        | CountedKind.M540 ↦ counted_prg_359 b (cond (eqb slot 3) 255 own)
+        | CountedKind.M471 ↦ bit_and first 1 * 4 + slot
+        | CountedKind.M526 ↦ own
+    ]
+
+abbrev pub counted_low_page : Counted → Option ℕ
+counted_low_page b =
+    let ram = eqb (counted_reg b 15) 2 in
+    let on = counted_has b 1 32 in
+    let cony = counted_within_cony b (counted_reg b 5) in
+    let own = counted_prg_359 b (counted_reg b 3) in
+    elim b.kind [
+        CountedKind.M83 ↦ cond (not ram && on) (Some cony) None
+        | CountedKind.M264 ↦ cond on (Some cony) None
+        | CountedKind.M359 ↦ Some own
+        | CountedKind.M540 ↦ Some own
+        | _ ↦ None
+    ]
+
+-- ---- CHR, in 1 KiB pages ----
+
+abbrev pub counted_chr_83 : Counted → (low : ℕ) → ℕ
+counted_chr_83 b low =
+    let board = counted_reg b 15 in
+    let first = counted_reg b 0 in
+    cond (eqb board 1) (counted_bank b (counted_moved_line low) * 2 + bit_and low 1)
+    (cond (eqb board 2) (counted_bank b low + bit_and first 48 * 16)
+    (cond (eqb board 3) (counted_bank b low + bit_and first 192 * 4)
+    (counted_bank b low)))
+
+abbrev pub counted_chr_359 : Counted → (bank : ℕ) → ℕ
+counted_chr_359 b bank =
+    bit_or (bit_and (counted_reg b 7) 3 * 128) (cond (counted_has b 5 64) bank (bit_and bank 127))
+
+abbrev pub counted_chr_page : Counted → (ram : Bool) → (addr : ℕ) → ℕ
+counted_chr_page b ram addr =
+    let low = bit_and (addr / 1024) 7 in
+    let odd = bit_and low 1 in
+    let first = counted_reg b 0 in
+    let a19 = cond (eqb (counted_reg b 15) 1) 0 (bit_and (counted_reg b 2) 1 * 512) in
+    elim b.kind [
+        CountedKind.M83 ↦ counted_chr_83 b low
+        | CountedKind.M264 ↦ counted_bank b (counted_moved_line low) * 2 + odd
+        | CountedKind.M91 ↦ counted_bank b (low / 2) * 2 + odd + a19
+        | CountedKind.M168 ↦ cond (ltb low 4) low (bit_and first 15 * 4 + bit_and low 3)
+        | CountedKind.M359 ↦ cond ram low (counted_chr_359 b (counted_bank b low))
+        | CountedKind.M540 ↦ counted_chr_359 b (counted_bank b (counted_moved_line low)) * 2 + odd
+        | CountedKind.M471 ↦ bit_and first 1 * 8 + low
+        | _ ↦ counted_bank b low
+    ]
+
+abbrev pub counted_guarded : Counted → (page : ℕ) → Bool
+counted_guarded b page =
+    let closed = eqb (counted_reg b 1) 0 && leb 32 page in
+    elim b.kind [ CountedKind.M168 ↦ closed | _ ↦ false ]
+
+abbrev pub counted_ppu_read_chr : Counted → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+counted_ppu_read_chr b chr chr_ram addr =
+    let page = counted_chr_page b (eqb (length chr) 0) addr in
+    cond (counted_guarded b page) (bit_and addr 255) (read_chr chr chr_ram 1024 page addr)
+
+abbrev pub counted_ppu_write_chr : Counted → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+counted_ppu_write_chr b chr chr_ram addr byte =
+    let page = counted_chr_page b (eqb (length chr) 0) addr in
+    cond (counted_guarded b page) chr_ram (write_chr chr chr_ram 1024 page addr byte)
+
+abbrev pub counted_arrangement : Counted → Arrangement
+counted_arrangement b =
+    let mode = counted_four_ways (counted_reg b 1) in
+    let third = counted_four_ways (counted_reg b 6) in
+    let own = cond (counted_has b 3 1) Arrangement.Horizontal Arrangement.Vertical in
+    let wired = cond (not (eqb (counted_reg b 14) 0)) Arrangement.Horizontal Arrangement.Vertical in
+    elim b.kind [
+        CountedKind.M83 ↦ mode
+        | CountedKind.M264 ↦ mode
+        | CountedKind.M359 ↦ third
+        | CountedKind.M540 ↦ third
+        | CountedKind.M117 ↦ own
+        | _ ↦ wired
+    ]
+
+-- ---- CPU reads ----
+
+abbrev pub counted_cony_addr : Counted → (addr : ℕ) → ℕ
+counted_cony_addr b addr = elim b.kind [
+    CountedKind.M264 ↦ bit_and addr 3072 / 4 + bit_and addr 255
+    | _ ↦ bit_and addr 1023
+]
+
+abbrev pub counted_read_rom : (prg : List ℕ) → (page addr : ℕ) → Option ℕ
+counted_read_rom prg page addr =
+    cond (eqb (length prg) 0) None (get_elem? prg (bank_offset (length prg) 8192 page addr))
+
+abbrev pub counted_read_scratch : Counted → (addr : ℕ) → Option ℕ
+counted_read_scratch b addr =
+    let seen = counted_cony_addr b addr in
+    cond (not (counted_is_cony b) || not (eqb (bit_and addr 61440) 20480)) None
+    (cond (eqb (bit_and seen 256) 0) (Some 0)
+    (cond (eqb (bit_and seen 780) 256) (Some (counted_reg b (8 + bit_and seen 3)))
+    None))
+
+abbrev pub counted_ram_place : Counted → (addr : ℕ) → Option ℕ
+counted_ram_place b addr =
+    let inside = bit_and addr 8191 in
+    let banked = bit_and (counted_reg b 0) 192 * 128 + inside in
+    let has_ram = eqb (counted_reg b 15) 2 in
+    elim b.kind [
+        CountedKind.M83 ↦ cond has_ram (Some banked) None
+        | CountedKind.M117 ↦ Some inside
+        | CountedKind.M471 ↦ Some inside
+        | CountedKind.M526 ↦ Some inside
+        | _ ↦ None
+    ]
+
+abbrev pub counted_read_low : Counted → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+counted_read_low b prg prg_ram addr =
+    elim (counted_low_page b) [
+        Some page ↦ counted_read_rom prg page addr
+        | None ↦ elim (counted_ram_place b addr) [
+            Some at ↦ cond (eqb (length prg_ram) 0) None (get_elem? prg_ram (at % length prg_ram))
+            | None ↦ None
+        ]
+    ]
+
+abbrev pub counted_cpu_read : Counted → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+counted_cpu_read b prg prg_ram addr =
+    cond (leb 32768 addr)
+        (counted_read_rom prg (counted_prg_page b (bit_and (addr / 8192) 3)) addr)
+    (cond (leb 24576 addr) (counted_read_low b prg prg_ram addr)
+    (counted_read_scratch b addr))
+
+-- ---- CPU writes ----
+
+abbrev pub counted_write_ram : Counted → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+counted_write_ram b prg_ram addr byte =
+    cond (ltb addr 24576 || leb 32768 addr || eqb (length prg_ram) 0) prg_ram
+    (elim (counted_ram_place b addr) [
+        Some at ↦ set prg_ram (at % length prg_ram) byte
+        | None ↦ prg_ram
+    ])
+
+abbrev pub counted_set_count : Counted → (high : Bool) → (byte : ℕ) → Counted
+counted_set_count b high byte = record b {
+    count = cond high (bit_and b.count 255 + byte * 256) (bit_and b.count 65280 + byte)
+}
+
+abbrev pub counted_switch : Counted → (on : Bool) → Counted
+counted_switch b on = record b { on = on; line = cond on b.line false }
+
+abbrev pub counted_count_cony : Counted → (high : Bool) → (byte : ℕ) → Counted
+counted_count_cony b high byte =
+    let loaded = counted_set_count b high byte in
+    cond high (record loaded { on = counted_has b 1 128 }) (record loaded { line = false })
+
+abbrev pub counted_bank_cony : Counted → (seen byte : ℕ) → Counted
+counted_bank_cony b seen byte =
+    cond (eqb (bit_and seen 16) 0) (counted_set b (2 + bit_and seen 3) byte)
+    (cond (eqb (bit_and seen 8) 0) (counted_set_bank b (bit_and seen 7) byte)
+    (counted_set b 6 byte))
+
+abbrev pub counted_write_cony : Counted → (addr byte : ℕ) → Counted
+counted_write_cony b addr byte =
+    let seen = counted_cony_addr b addr in
+    let which = bit_and seen 768 in
+    cond (leb 32768 addr)
+        (cond (eqb which 0) (counted_set b 0 byte)
+        (cond (eqb which 256) (counted_set b 1 byte)
+        (cond (eqb which 512) (counted_count_cony b (not (eqb (bit_and seen 1) 0)) byte)
+        (counted_bank_cony b seen byte))))
+    (cond (eqb (bit_and addr 61440) 20480 && eqb (bit_and seen 780) 256)
+        (counted_set b (8 + bit_and seen 3) byte)
+        b)
+
+abbrev pub counted_low_91 : Counted → (which byte : ℕ) → Counted
+counted_low_91 b which byte =
+    cond (ltb which 4) (counted_set_bank b which byte)
+    (cond (ltb which 6) (counted_set b 14 (cond (eqb which 4) 1 0))
+    (counted_set_count b (eqb which 7) byte))
+
+abbrev pub counted_high_91 : Counted → (which byte : ℕ) → Counted
+counted_high_91 b which byte =
+    cond (ltb which 2) (counted_set b which byte)
+    (cond (eqb which 6) (counted_switch b false)
+    (cond (eqb which 7)
+        (record b { on = true; step = 0; count = cond (eqb (counted_reg b 15) 1) b.count 0 })
+        b))
+
+abbrev pub counted_write_91 : Counted → (addr byte : ℕ) → Counted
+counted_write_91 b addr byte =
+    let single = eqb (counted_reg b 15) 1 in
+    let pair = bit_and addr 3 in
+    let which = cond single (bit_and addr 7) pair in
+    let control = cond single (bit_and addr 7) (cond (leb 2 pair) (pair + 4) pair) in
+    cond (eqb (bit_and addr 61440) 24576) (counted_low_91 b which byte)
+    (cond (eqb (bit_and addr 61440) 28672) (counted_high_91 b control byte)
+    (cond (eqb (bit_and addr 57344) 32768 && not single) (counted_set b 2 (bit_and addr 7))
+    b))
+
+abbrev pub counted_count_117 : Counted → (which byte : ℕ) → Counted
+counted_count_117 b which byte =
+    cond (eqb which 1) (counted_set b 5 byte)
+    (cond (eqb which 2) (record b { line = false })
+    (cond (eqb which 3) (record b { count = counted_reg b 5; on = true })
+    b))
+
+abbrev pub counted_write_117 : Counted → (addr byte : ℕ) → Counted
+counted_write_117 b addr byte =
+    let which = bit_and addr 15 in
+    let place = bit_and addr 61440 in
+    cond (eqb place 32768) (cond (ltb which 3) (counted_set b which byte) b)
+    (cond (eqb place 40960) (cond (ltb which 8) (counted_set_bank b which byte) b)
+    (cond (eqb place 49152) (counted_count_117 b which byte)
+    (cond (eqb place 53248) (cond (eqb which 0) (counted_set b 3 byte) b)
+    (cond (eqb place 57344)
+        (cond (eqb which 0) (record b { regs = set b.regs 4 byte; line = false }) b)
+        b))))
+
+abbrev pub counted_write_168 : Counted → (addr byte : ℕ) → Counted
+counted_write_168 b addr byte =
+    let released = cond (eqb (counted_reg b 2) 0) b.regs (set b.regs 1 1) in
+    cond (leb 49152 addr)
+        (cond (not (eqb (bit_and byte 4) 0))
+            (record b { regs = set b.regs 2 1; count = 0 })
+            (record b { regs = set released 2 0 }))
+    (cond (leb 32768 addr) (counted_set b 0 byte)
+    b)
+
+abbrev pub counted_enable_359 : Counted → (on : Bool) → Counted
+counted_enable_359 b on = record b {
+    on = on;
+    line = cond on b.line false;
+    mmc3 = record b.mmc3 {
+        irq_enabled = on && counted_has b 8 2;
+        irq_pending = cond on b.mmc3.irq_pending false;
+    };
+}
+
+abbrev pub counted_load_359 : Counted → (high : Bool) → (byte : ℕ) → Counted
+counted_load_359 b high byte =
+    cond (not (counted_has b 8 2)) (counted_set_count b high byte)
+    (cond high
+        (record b { mmc3 = record b.mmc3 { irq_latch = byte } })
+        (record b { mmc3 = record b.mmc3 { irq_counter = 0; irq_reload = true } }))
+
+abbrev pub counted_count_359 : Counted → (which byte : ℕ) → Counted
+counted_count_359 b which byte =
+    let by_itself = counted_has b 8 4 in
+    let on = not (eqb (bit_and byte 1) 0) in
+    let loaded = counted_load_359 b (eqb which 1) byte in
+    cond (ltb which 2) (cond by_itself (counted_enable_359 loaded (eqb which 1)) loaded)
+    (cond (eqb which 2) (counted_enable_359 (counted_set b 8 byte) on)
+    (cond by_itself b (counted_enable_359 b on)))
+
+abbrev pub counted_write_359 : Counted → (addr byte : ℕ) → Counted
+counted_write_359 b addr byte =
+    let which = bit_and addr 3 in
+    let place = bit_and addr 61440 in
+    cond (eqb place 32768) (counted_set b which byte)
+    (cond (eqb place 36864) (counted_set b (4 + which) byte)
+    (cond (eqb place 40960) (counted_set_bank b which byte)
+    (cond (eqb place 45056) (counted_set_bank b (4 + which) byte)
+    (cond (eqb place 49152) (counted_count_359 b which byte)
+    b))))
+
+abbrev pub counted_write_526 : Counted → (addr byte : ℕ) → Counted
+counted_write_526 b addr byte =
+    let which = bit_and addr 15 in
+    cond (ltb addr 32768) b
+    (cond (ltb which 8) (counted_set_bank b which byte)
+    (cond (ltb which 12) (counted_set b (which - 8) byte)
+    (cond (eqb which 13 || eqb which 15) (record b { count = 0 })
+    b)))
+
+abbrev pub counted_write_471 : Counted → (addr : ℕ) → Counted
+counted_write_471 b addr =
+    cond (leb 32768 addr) (record b { regs = set b.regs 0 (bit_and addr 1); line = false }) b
+
+abbrev pub counted_cpu_write_board : Counted → (addr byte : ℕ) → Counted
+counted_cpu_write_board b addr byte = elim b.kind [
+    CountedKind.M83 ↦ counted_write_cony b addr byte
+    | CountedKind.M264 ↦ counted_write_cony b addr byte
+    | CountedKind.M91 ↦ counted_write_91 b addr byte
+    | CountedKind.M117 ↦ counted_write_117 b addr byte
+    | CountedKind.M168 ↦ counted_write_168 b addr byte
+    | CountedKind.M359 ↦ counted_write_359 b addr byte
+    | CountedKind.M540 ↦ counted_write_359 b addr byte
+    | CountedKind.M471 ↦ counted_write_471 b addr
+    | CountedKind.M526 ↦ counted_write_526 b addr byte
+]
+
+-- ---- The counters ----
+
+abbrev pub counted_step_cony : Counted → Counted
+counted_step_cony b =
+    let next = cond (counted_has b 1 64) ((b.count + 65535) % 65536) ((b.count + 1) % 65536) in
+    cond (b.on && not (eqb b.count 0))
+        (record b {
+            count = next;
+            on = cond (eqb next 0) false b.on;
+            line = cond (eqb next 0) true b.line;
+        })
+        b
+
+abbrev pub counted_step_91 : Counted → Counted
+counted_step_91 b =
+    let next = bit_and ((b.step + 1) % 256) 3 in
+    cond (not b.on) b
+    (cond (eqb next 0)
+        (record b { step = next; line = b.line || ltb b.count 5; count = (b.count + 65531) % 65536 })
+        (record b { step = next }))
+
+abbrev pub counted_rise_91 : Counted → Counted
+counted_rise_91 b =
+    let next = (b.count + 1) % 65536 in
+    cond (not b.on) b
+    (record b {
+        count = next;
+        on = cond (eqb next 64) false b.on;
+        line = cond (eqb next 64) true b.line;
+    })
+
+abbrev pub counted_step_down : Counted → Counted
+counted_step_down b =
+    let next = (b.count + 65535) % 65536 in
+    cond (b.on && not (eqb b.count 0))
+        (record b { count = next; line = cond (eqb next 0) true b.line })
+        b
+
+abbrev pub counted_step_up : Counted → (mask : ℕ) → Counted
+counted_step_up b mask = record b { count = bit_and ((b.count + 1) % 65536) mask }
+
+abbrev pub counted_cpu_clock : Counted → Counted
+counted_cpu_clock b =
+    let next = record b { mmc3 = mmc3_cpu_clock b.mmc3 } in
+    let cony = cond (eqb (counted_reg b 6) 0) (counted_step_cony next) next in
+    let fifth = cond (eqb (counted_reg b 15) 1) (counted_step_91 next) next in
+    let free = cond (eqb (counted_reg b 2) 0) (counted_step_up next 4095) next in
+    let down = cond (not (counted_has b 8 2)) (counted_step_down next) next in
+    elim b.kind [
+        CountedKind.M83 ↦ cony
+        | CountedKind.M264 ↦ cony
+        | CountedKind.M91 ↦ fifth
+        | CountedKind.M168 ↦ free
+        | CountedKind.M359 ↦ down
+        | CountedKind.M540 ↦ down
+        | CountedKind.M526 ↦ counted_step_up next 8191
+        | _ ↦ next
+    ]
+
+abbrev pub counted_ppu_addr : Counted → (addr : ℕ) → Counted
+counted_ppu_addr b addr =
+    let high = not (eqb (bit_and addr 4096) 0) in
+    let last = b.mmc3.a12_last in
+    let rise = high && not last in
+    let line_over = rise && leb 4 b.mmc3.a12_low_cycles in
+    let next = record b { mmc3 = mmc3_ppu_addr b.mmc3 addr } in
+    let cony = cond (rise && not (eqb (counted_reg b 6) 0)) (counted_step_cony next) next in
+    let single = cond (rise && not (eqb (counted_reg b 15) 1)) (counted_rise_91 next) next in
+    let down = cond (line_over && counted_has b 4 1) (counted_step_down next) next in
+    let fall = cond (not high && last) (record next { line = true }) next in
+    elim b.kind [
+        CountedKind.M83 ↦ cony
+        | CountedKind.M264 ↦ cony
+        | CountedKind.M91 ↦ single
+        | CountedKind.M117 ↦ down
+        | CountedKind.M471 ↦ fall
+        | _ ↦ next
+    ]
+
+abbrev pub counted_irq : Counted → Bool
+counted_irq b =
+    let count = b.count in
+    let own = b.line || mmc3_irq b.mmc3 in
+    elim b.kind [
+        CountedKind.M168 ↦ not (eqb (bit_and count 1024) 0)
+        | CountedKind.M526 ↦ not (eqb (bit_and count 4096) 0)
+        | _ ↦ own
+    ]
