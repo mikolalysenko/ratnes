@@ -74,6 +74,8 @@ SUPPORTED_MAPPERS = frozenset({
     55, 233, 283, 331, 354, 360, 400, 452, 551, 553,
     # Boards with several chips in one (crates/cart/src/board/multichip.rt).
     14, 116, 351, 556,
+    # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).
+    269, 356, 512,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })

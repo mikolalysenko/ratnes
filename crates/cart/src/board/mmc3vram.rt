@@ -1,0 +1,373 @@
+//! Boards around an MMC3 whose PPU side has more than CHR ROM: nametables of their own, CHR RAM
+//! beside the ROM, or tiles that lie in PRG ROM.
+//!
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_269 (Games Xplosion 121-in-1)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_356 (JY-208)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_512 (Zhongguo Daheng)
+//!
+//! `regs` 0 to 3 are 269's and 356's outer registers, written in turn, and 4 says which comes
+//! next; 0 is 512's one register. The nametables of 356 and 512 are `Cart::vram`, 4 KiB.
+#![dialect(Rust)]
+
+use super::mmc3::Mmc3;
+use super::mmc3multi::own_page;
+use super::{Arrangement, bank_offset, ciram_index, read_chr, read_prg_ram, write_chr, write_prg_ram};
+
+const PRG_8K: usize = 8192;
+const CHR_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+/// The four nametables on the cartridge.
+pub const TABLES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mmc3VramKind {
+    M269,
+    M356,
+    M512,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mmc3Vram {
+    pub kind: Mmc3VramKind,
+    pub mmc3: Mmc3,
+    pub regs: [u8; 8],
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn mmc3vram_kind(mapper: u16) -> Option<Mmc3VramKind>
+    ensures sem { result ≡ specs.mmc3vram_kind mapper }
+{
+    match mapper {
+        269 => Some(Mmc3VramKind::M269),
+        356 => Some(Mmc3VramKind::M356),
+        512 => Some(Mmc3VramKind::M512),
+        _ => None,
+    }
+}
+
+/// Whether the cartridge has nametables of its own, which no header can say.
+pub fn has_tables(mapper: u16) -> bool
+    ensures sem { result ≡ specs.mmc3vram_has_tables mapper }
+{
+    mapper == 356 || mapper == 512
+}
+
+/// 269's page gives its first values. UNPINNED: that 356 starts as the board of mapper 45 does.
+fn first_regs(kind: Mmc3VramKind) -> [u8; 8]
+    ensures sem { result ≡ specs.mmc3vram_first_regs kind }
+{
+    match kind {
+        Mmc3VramKind::M512 => [0, 0, 0, 0, 0, 0, 0, 0],
+        _ => [0, 0, 0x0F, 0, 0, 0, 0, 0],
+    }
+}
+
+/// 269: a byte of a tile, whose bits lie in PRG ROM in another order. This is the page's formula;
+/// its table has the names of its two rows the other way round.
+fn unmixed(stored: u8) -> u8
+    ensures sem { result ≡ specs.mmc3vram_unmixed stored }
+{
+    let high = (stored & 0x80) + (stored & 0x01) * 64 + (stored & 0x40) / 2 + (stored & 0x02) * 8;
+    let low = (stored & 0x20) / 4 + (stored & 0x04) + (stored & 0x10) / 8 + (stored & 0x08) / 8;
+    high | low
+}
+
+impl Mmc3Vram {
+    pub fn new(kind: Mmc3VramKind) -> Mmc3Vram
+        ensures sem { result ≡ specs.mmc3vram_new kind }
+    {
+        Mmc3Vram { kind, mmc3: Mmc3::new(), regs: first_regs(kind) }
+    }
+
+    /// 356 starts its registers over, as the board of mapper 45 does. UNPINNED: that 269 does too,
+    /// and that 512 doesn't notice.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.mmc3vram_reset self.old }
+    {
+        match self.kind {
+            Mmc3VramKind::M512 => {}
+            _ => self.regs = first_regs(self.kind),
+        }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.mmc3vram_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 8 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3vram_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    // ---- PRG ROM ----
+
+    /// The 8 KiB page at $8000, $A000, $C000 or $E000 (`slot` 0 to 3). On 269 the outer page
+    /// takes the place of the MMC3's lines that register 3 names; on 356 it is added to the rest.
+    fn prg_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.mmc3vram_prg_page self.now slot }
+    {
+        let page = own_page(&self.mmc3, slot);
+        let taken = self.reg(3) & 0x3F;
+        let outer = self.reg(1);
+        match self.kind {
+            Mmc3VramKind::M269 => {
+                let wide = outer + (self.reg(3) & 0xC0) * 4;
+                (page & (taken ^ 0x3F)) | (wide & (taken + 0x3C0))
+            }
+            Mmc3VramKind::M356 => (page & (taken ^ 0x3F)) | outer,
+            Mmc3VramKind::M512 => page,
+        }
+    }
+
+    /// UNPINNED: that 356 has no RAM, because its registers are where RAM would be. 512's game
+    /// never enables its RAM and uses it all the same.
+    fn ram_on(&self) -> bool
+        ensures sem { result ≡ specs.mmc3vram_ram_on self.now }
+    {
+        match self.kind {
+            Mmc3VramKind::M269 => self.mmc3.prg_ram_enable,
+            Mmc3VramKind::M356 => false,
+            Mmc3VramKind::M512 => true,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3vram_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.prg_page(((addr as usize) >> 13) & 0x03);
+                Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+            }
+        } else if addr >= 0x6000 && self.ram_on() {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    // ---- What the PPU sees ----
+
+    /// The lines of the MMC3's CHR page that count: 8 to 15 in register 2 for one to all eight.
+    /// 269's page counts the lines of the outer page instead, from 0 for none. But it also has
+    /// this register start at 15 and calls the board an enhanced mapper 45, and only as there is
+    /// that a start with all of the MMC3's lines. UNPINNED.
+    fn chr_lines(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3vram_chr_lines self.now }
+    {
+        let count = self.reg(2) & 0x0F;
+        if count >= 8 { 0xFF >> (15 - count) } else { 0 }
+    }
+
+    /// The 1 KiB page of CHR, which on 269 is one of PRG ROM.
+    fn chr_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.mmc3vram_chr_page self.now addr }
+    {
+        let page = self.mmc3.chr_bank(addr);
+        let lines = self.chr_lines();
+        let outer = self.reg(0);
+        match self.kind {
+            Mmc3VramKind::M269 => {
+                let wide = outer + (self.reg(2) & 0xF0) * 16 + (self.reg(3) & 0xC0) * 64;
+                (page & lines) | (wide & (lines ^ 0x3FFF))
+            }
+            Mmc3VramKind::M356 => (page & lines) | outer | ((self.reg(2) & 0x10) * 16),
+            Mmc3VramKind::M512 => page,
+        }
+    }
+
+    /// UNPINNED: that this RAM is on the PPU's own lines rather than the MMC3's.
+    fn in_chr_ram(&self) -> bool
+        ensures sem { result ≡ specs.mmc3vram_in_chr_ram self.now }
+    {
+        match self.kind {
+            Mmc3VramKind::M269 => false,
+            Mmc3VramKind::M356 => (self.byte(2) & 0x20) == 0,
+            Mmc3VramKind::M512 => (self.byte(0) & 0x02) != 0,
+        }
+    }
+
+    /// Whether the cartridge's nametables are in the place of the console's.
+    fn own_tables(&self) -> bool
+        ensures sem { result ≡ specs.mmc3vram_own_tables self.now }
+    {
+        match self.kind {
+            Mmc3VramKind::M269 => false,
+            Mmc3VramKind::M356 => (self.byte(2) & 0x40) != 0,
+            Mmc3VramKind::M512 => (self.byte(0) & 0x03) == 1,
+        }
+    }
+
+    /// Whether they answer, given how much memory the cartridge has for them.
+    fn tables_here(&self, len: usize) -> bool
+        ensures sem { result ≡ specs.mmc3vram_tables_here self.now len }
+    {
+        self.own_tables() && len >= TABLES
+    }
+
+    fn read_program(&self, prg: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3vram_read_program self.now prg.now addr }
+    {
+        if prg.is_empty() {
+            0
+        } else {
+            unmixed(prg[bank_offset(prg.len(), CHR_1K, self.chr_page(addr), addr)])
+        }
+    }
+
+    fn read_tile(&self, prg: &[u8], chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3vram_read_tile self.now prg.now chr.now chr_ram.now addr }
+    {
+        match self.kind {
+            Mmc3VramKind::M269 => self.read_program(prg, addr),
+            _ => {
+                if self.in_chr_ram() {
+                    read_chr(&[], chr_ram, CHR_8K, 0, addr)
+                } else {
+                    read_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr)
+                }
+            }
+        }
+    }
+
+    fn read_table(&self, vram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3vram_read_table self.now vram.now ciram.now addr }
+    {
+        if self.tables_here(vram.len()) {
+            vram[(addr as usize) & 0x0FFF]
+        } else {
+            ciram[ciram_index(self.arrangement(), addr)]
+        }
+    }
+
+    pub fn ppu_read(&self, prg: &[u8], chr: &[u8], chr_ram: &[u8], vram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3vram_ppu_read self.now prg.now chr.now chr_ram.now vram.now ciram.now addr }
+    {
+        if addr < 0x2000 {
+            self.read_tile(prg, chr, chr_ram, addr)
+        } else {
+            self.read_table(vram, ciram, addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.mmc3vram_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        match self.kind {
+            Mmc3VramKind::M269 => {}
+            _ => {
+                if self.in_chr_ram() {
+                    write_chr(&[], chr_ram, CHR_8K, 0, addr, data);
+                } else {
+                    write_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr, data);
+                }
+            }
+        }
+    }
+
+    pub fn ppu_write_nt(&self, addr: u16, data: u8, ciram: &mut [u8; 2048], vram: &mut [u8])
+        ensures sem_ciram { ciram.new ≡ specs.mmc3vram_ppu_write_ciram self.now addr «data» vram.old ciram.old }
+        ensures sem_vram { vram.new ≡ specs.mmc3vram_ppu_write_vram self.now addr «data» vram.old }
+    {
+        if self.tables_here(vram.len()) {
+            vram[(addr as usize) & 0x0FFF] = data;
+        } else {
+            ciram[ciram_index(self.arrangement(), addr)] = data;
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.mmc3vram_arrangement self.now }
+    {
+        self.mmc3.arrangement()
+    }
+
+    // ---- Registers ----
+
+    /// Four registers in turn.
+    fn write_turn(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.mmc3vram_write_turn self.old «data» }
+    {
+        let turn = self.byte(4) & 0x03;
+        self.regs[turn as usize] = data;
+        self.regs[4] = (turn + 1) & 0x03;
+    }
+
+    /// 356: as on the board of mapper 45, where register 3 can lock them all until a write to
+    /// $6001 or a reset.
+    fn write_356(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3vram_write_356 self.old addr «data» }
+    {
+        let which = addr & 0xF001;
+        if which == 0x6001 {
+            self.regs = first_regs(self.kind);
+        } else if which == 0x6000 && (self.byte(3) & 0x40) == 0 {
+            self.write_turn(data);
+        }
+    }
+
+    /// The registers below $8000. 269's page takes mask $F008 for probable, and 512's $C100, here
+    /// only below the RAM. UNPINNED.
+    fn write_outer(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3vram_write_outer self.old addr «data» }
+    {
+        match self.kind {
+            Mmc3VramKind::M269 => if (addr & 0xF008) == 0x5000 { self.write_turn(data); },
+            Mmc3VramKind::M356 => self.write_356(addr, data),
+            Mmc3VramKind::M512 => if addr < 0x6000 && (addr & 0xC100) == 0x4100 { self.regs[0] = data; },
+        }
+    }
+
+    /// Whether RAM takes a write: 269's asks the MMC3, 512's doesn't.
+    fn ram_open(&self) -> bool
+        ensures sem { result ≡ specs.mmc3vram_ram_open self.now }
+    {
+        match self.kind {
+            Mmc3VramKind::M269 => self.mmc3.prg_ram_enable && !self.mmc3.prg_ram_write_protect,
+            Mmc3VramKind::M356 => false,
+            Mmc3VramKind::M512 => true,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.mmc3vram_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.mmc3vram_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.mmc3.cpu_write(prg_ram, addr, data);
+        } else {
+            if addr >= 0x6000 && self.ram_open() {
+                write_prg_ram(prg_ram, addr, data);
+            }
+            self.write_outer(addr, data);
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.mmc3vram_irq self.now }
+    {
+        self.mmc3.irq()
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.mmc3vram_cpu_clock self.old }
+    {
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc3vram_ppu_addr self.old addr }
+    {
+        self.mmc3.ppu_addr(addr);
+    }
+}
