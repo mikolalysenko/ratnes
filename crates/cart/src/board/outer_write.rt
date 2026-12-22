@@ -1,0 +1,328 @@
+//! What the CPU reads from and writes to the boards of `outer.rt`.
+#![dialect(Rust)]
+
+use super::outer::{Outer, OuterKind};
+use super::bank_offset;
+
+const PRG_4K: usize = 4096;
+const PRG_8K: usize = 8192;
+
+impl Outer {
+    /// Whether nothing answers at $8000-$FFFF: 332's pads can switch the ROM off.
+    fn absent(&self) -> bool
+        ensures sem { result ≡ specs.outer_absent self.now }
+    {
+        match self.kind {
+            OuterKind::M332 => ((self.reg(4) >> 6) & self.reg(7)) != 0,
+            _ => false,
+        }
+    }
+
+    /// The address that the ROM sees. 236's pads take the place of its lowest lines in mode 1.
+    /// UNPINNED: 237's A0 holds the ROM's A1 high, which its page thinks depends on the cartridge.
+    fn rom_addr(&self, addr: u16) -> u16
+        ensures sem { result ≡ specs.outer_rom_addr self.now addr }
+    {
+        match self.kind {
+            OuterKind::M236 | OuterKind::M236Ram => {
+                if (self.byte(1) & 0x30) == 0x10 { (addr & 0xFFF0) | ((self.byte(7) & 0x0F) as u16) } else { addr }
+            }
+            OuterKind::M237 => if (self.byte(0) & 0x01) != 0 { addr | 0x0002 } else { addr },
+            _ => addr,
+        }
+    }
+
+    /// Where the ROM's byte at $8000-$FFFF is in an image of `len` bytes.
+    fn rom_place(&self, len: usize, addr: u16) -> usize
+        requires some { 0 < len }
+        ensures inside { result < len }
+        ensures sem { result ≡ specs.outer_rom_place self.now len addr }
+    {
+        match self.kind {
+            OuterKind::M31 => {
+                let slot = ((addr as usize) >> 12) & 0x07;
+                bank_offset(len, PRG_4K, self.reg(8 + slot), addr)
+            }
+            _ => {
+                let at = self.rom_addr(addr);
+                bank_offset(len, PRG_8K, self.page(len, addr), at)
+            }
+        }
+    }
+
+    fn read_rom(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.outer_read_rom self.now prg.now addr }
+    {
+        if prg.is_empty() || self.absent() {
+            None
+        } else {
+            let byte = prg[self.rom_place(prg.len(), addr)];
+            match self.kind {
+                // 533's latch answers in the low half. UNPINNED: that it always wins over the
+                // ROM; the game reads ten times to be sure.
+                OuterKind::M533 => {
+                    if (addr & 0xF000) == 0xE000 { Some((byte & 0xF0) | (self.byte(2) >> 4)) } else { Some(byte) }
+                }
+                _ => Some(byte),
+            }
+        }
+    }
+
+    /// Whether $6000-$7FFF is PRG RAM, for images that have some.
+    fn has_ram(&self) -> bool
+        ensures sem { result ≡ specs.outer_has_ram self.now }
+    {
+        match self.kind {
+            OuterKind::M289 | OuterKind::M319 | OuterKind::M332 | OuterKind::M337 | OuterKind::M350 => false,
+            OuterKind::M434 | OuterKind::M439 | OuterKind::M493 => false,
+            _ => true,
+        }
+    }
+
+    /// What answers below $8000 other than PRG RAM.
+    fn read_low(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.outer_read_low self.now prg.now addr }
+    {
+        // The bus still holds the address's high byte.
+        // https://www.nesdev.org/wiki/Open_bus_behavior#CPU_open_bus
+        let open = (addr >> 8) as u8;
+        match self.kind {
+            OuterKind::M289 => {
+                if addr >= 0x6000 { Some((open & 0xFC) | (self.byte(7) & 0x03)) } else { None }
+            }
+            OuterKind::M319 => {
+                if (addr & 0xF000) == 0x5000 { Some((open & 0xBF) | (self.byte(7) & 0x40)) } else { None }
+            }
+            OuterKind::M337 | OuterKind::M350 => {
+                if addr < 0x6000 || prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, 1, addr)]) }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.outer_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, addr)
+        } else if addr >= 0x6000 && self.has_ram() {
+            if prg_ram.is_empty() { None } else { Some(prg_ram[bank_offset(prg_ram.len(), PRG_8K, 0, addr)]) }
+        } else {
+            self.read_low(prg, addr)
+        }
+    }
+
+    /// The registers of 319 see only A14, A13 and A2.
+    fn write_319(&mut self, addr: u16, value: u8)
+        ensures sem { self.new ≡ specs.outer_write_319 self.old addr value }
+    {
+        if (addr & 0x6004) == 0x6000 {
+            self.regs[3] = value;
+        } else if (addr & 0x6004) == 0x6004 {
+            self.regs[4] = value;
+        }
+    }
+
+    fn write_237(&mut self, addr: u16, value: u8)
+        ensures sem { self.new ≡ specs.outer_write_237 self.old addr value }
+    {
+        if (self.byte(0) & 0x02) != 0 {
+            self.regs[2] = (self.byte(2) & 0xF8) | (value & 0x07);
+        } else {
+            self.regs[0] = (addr & 0xFF) as u8;
+            self.regs[2] = value;
+        }
+    }
+
+    /// 286: address lines only. A write to its PRG registers counts if it names a connected pad.
+    fn write_286(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.outer_write_286 self.old addr }
+    {
+        let low = (addr & 0x0F) as u8;
+        let slot = ((addr as usize) >> 10) & 0x03;
+        if addr < 0xA000 {
+            self.regs[8 + slot] = low;
+        } else if addr < 0xC000 {
+            if ((((addr >> 4) & 0x0F) as u8) & self.byte(7)) != 0 { self.regs[12 + slot] = low; }
+        } else if addr < 0xE000 {
+            self.regs[3] = low;
+        }
+    }
+
+    /// 324: D7 is the clock of the outer bank's latch, until D3 of that latch closes it.
+    fn write_324(&mut self, value: u8)
+        ensures sem { self.new ≡ specs.outer_write_324 self.old value }
+    {
+        if (value & 0x80) != 0 && (self.byte(2) & 0x80) == 0 && (self.byte(3) & 0x08) == 0 {
+            self.regs[3] = value & 0x78;
+        }
+        self.regs[2] = value;
+    }
+
+    /// The boards whose registers split $8000-$FFFF by the address: `split` says whether the
+    /// first one takes the write.
+    fn write_split(&mut self, split: bool, other: usize, value: u8)
+        requires inside { other < 16 }
+        ensures sem { self.new ≡ specs.outer_write_split self.old split other value }
+    {
+        if split { self.regs[3] = value; } else { self.regs[other] = value; }
+    }
+
+    /// Registers at $8000-$FFFF that split it. `value` is what the bus carries.
+    fn write_parts(&mut self, addr: u16, value: u8)
+        ensures sem { self.new ≡ specs.outer_write_parts self.old addr value }
+    {
+        let low = (addr & 0xFF) as u8;
+        match self.kind {
+            OuterKind::M166 | OuterKind::M167 => self.regs[3 + (((addr as usize) >> 13) & 0x03)] = value,
+            OuterKind::M236 | OuterKind::M236Ram => {
+                if addr < 0xC000 { self.regs[0] = low; } else { self.regs[1] = low; }
+            }
+            OuterKind::M274 => {
+                self.write_split(addr < 0xA000, 4, value);
+                if addr >= 0xA000 { self.regs[5] = ((addr >> 14) & 0x01) as u8; }
+            }
+            OuterKind::M293 => {
+                if (addr & 0x2000) == 0 { self.regs[3] = value; }
+                if (addr & 0x4000) == 0 { self.regs[4] = value; }
+            }
+            OuterKind::M310 => {
+                self.write_split(addr < 0xC000, 2, value);
+                if addr >= 0xC000 { self.regs[0] = low; }
+            }
+            OuterKind::M335 => {
+                if (self.byte(4) & 0x40) == 0 { self.write_split(addr < 0xC000, 4, value); }
+            }
+            OuterKind::M337 | OuterKind::M350 => {
+                self.write_split(addr < 0xC000, 2, value);
+                if addr >= 0xC000 { self.regs[5] = ((addr >> 13) & 0x01) as u8; }
+            }
+            OuterKind::M389 => {
+                if addr < 0x9000 {
+                    self.regs[3] = low;
+                } else if addr < 0xA000 {
+                    self.regs[4] = low;
+                } else {
+                    self.regs[5] = low;
+                }
+            }
+            OuterKind::M396Low => self.write_split(addr < 0xC000, 2, value),
+            // 396 and its first two submappers.
+            _ => self.write_split((addr & 0xE000) == 0xA000, 2, value),
+        }
+    }
+
+    /// Registers at $8000-$FFFF. `value` is what the bus carries.
+    fn write_high(&mut self, addr: u16, value: u8)
+        ensures sem { self.new ≡ specs.outer_write_high self.old addr value }
+    {
+        match self.kind {
+            OuterKind::M31 | OuterKind::M521 => {}
+            OuterKind::M122 => self.regs[8 + ((addr & 0x01) as usize)] = value,
+            OuterKind::M237 => self.write_237(addr, value),
+            OuterKind::M286 => self.write_286(addr),
+            OuterKind::M319 => self.write_319(addr, value),
+            OuterKind::M320 => {
+                if (addr & 0xFFE0) == 0xF0E0 { self.regs[0] = (addr & 0x1F) as u8; }
+                self.regs[2] = value;
+            }
+            OuterKind::M324 => self.write_324(value),
+            OuterKind::M403 => if (self.byte(5) & 0x04) != 0 { self.regs[4] = value; },
+            OuterKind::M439 => {
+                self.regs[2] = if (self.byte(4) & 0x80) != 0 {
+                    (self.byte(2) & 0x80) | (value & 0x7F)
+                } else {
+                    value
+                };
+            }
+            OuterKind::M487 => if self.dreams() { self.regs[2] = value; },
+            OuterKind::M166 | OuterKind::M167 | OuterKind::M236 | OuterKind::M236Ram | OuterKind::M274
+            | OuterKind::M293 | OuterKind::M310 | OuterKind::M335 | OuterKind::M337 | OuterKind::M350
+            | OuterKind::M389 | OuterKind::M396 | OuterKind::M396Jy | OuterKind::M396Gn | OuterKind::M396Low => {
+                self.write_parts(addr, value);
+            }
+            _ => self.regs[2] = value,
+        }
+    }
+
+    /// Two registers side by side at $6000 and $6001, seen through a mask of $E001.
+    fn write_pair(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.outer_write_pair self.old addr «data» }
+    {
+        if (addr & 0xE001) == 0x6000 {
+            self.regs[3] = data;
+        } else if (addr & 0xE001) == 0x6001 {
+            self.regs[4] = data;
+        }
+    }
+
+    /// 487: the outer register at $4180, and the NINA-03's, which only its own games reach.
+    fn write_487(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.outer_write_487 self.old addr «data» }
+    {
+        if (addr & 0xC180) == 0x4180 {
+            self.regs[3] = data;
+        } else if (addr & 0xC180) == 0x4100 && !self.dreams() {
+            self.regs[4] = data;
+        }
+    }
+
+    /// Registers below $8000. UNPINNED: 314's page only guesses at its mask of $F003.
+    fn write_low(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.outer_write_low self.old addr «data» }
+    {
+        let at_5000 = (addr & 0xF000) == 0x5000;
+        match self.kind {
+            OuterKind::M31 => if at_5000 { self.regs[8 + ((addr & 0x07) as usize)] = data; },
+            OuterKind::M289 | OuterKind::M332 | OuterKind::M439 => self.write_pair(addr, data),
+            OuterKind::M294 => if (addr & 0xC100) == 0x4100 { self.regs[3] = data; },
+            OuterKind::M314 => {
+                if at_5000 && (addr & 0x0003) != 3 { self.regs[3 + ((addr & 0x03) as usize)] = data; }
+            }
+            OuterKind::M319 => self.write_319(addr, data),
+            OuterKind::M403 => {
+                if (addr & 0xE100) == 0x4100 && (addr & 0x0003) != 3 {
+                    self.regs[3 + ((addr & 0x03) as usize)] = data;
+                }
+            }
+            OuterKind::M434 | OuterKind::M493 => if addr >= 0x6000 { self.regs[3] = data; },
+            OuterKind::M437 => if at_5000 { self.regs[0] = (addr & 0x0F) as u8; },
+            OuterKind::M470 => if at_5000 { self.regs[3] = data; },
+            OuterKind::M487 => self.write_487(addr, data),
+            OuterKind::M521 => if (addr & 0xF030) == 0x5020 { self.regs[3] = data; },
+            _ => {}
+        }
+    }
+
+    /// What the bus carries when the CPU writes `data` over the ROM. On 336's submapper 1 the ROM
+    /// always wins on D3. UNPINNED: that D4 to D7 conflict there like D0 to D2, and that the
+    /// boards that aren't listed here have none.
+    fn conflict(&self, prg: &[u8], addr: u16, data: u8) -> u8
+        ensures sem { result ≡ specs.outer_conflict self.now prg.now addr «data» }
+    {
+        match self.read_rom(prg, addr) {
+            Some(rom) => match self.kind {
+                OuterKind::M324 | OuterKind::M434 | OuterKind::M493 | OuterKind::M533 => data & rom,
+                OuterKind::M336Conflict => (data & rom & 0xF7) | (rom & 0x08),
+                _ => data,
+            },
+            None => data,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.outer_cpu_write_board self.old prg.now addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.outer_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            let value = self.conflict(prg, addr, data);
+            self.write_high(addr, value);
+        } else {
+            if addr >= 0x6000 && self.has_ram() && !prg_ram.is_empty() {
+                let at = bank_offset(prg_ram.len(), PRG_8K, 0, addr);
+                prg_ram[at] = data;
+            }
+            self.write_low(addr, data);
+        }
+    }
+}

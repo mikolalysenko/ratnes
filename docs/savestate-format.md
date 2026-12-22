@@ -180,6 +180,8 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `25`: boards that choose whole games at once — kind tag (`u8`, `multi_kind_tag`), `regs` (`[u8; 8]`)
    - `26`: NES-EVENT (mapper 105) — the MMC1 as in tag `1`, `unlocked` (`bool`), `held` (`bool`), `timer` (`u32`), `switches` (`u8`)
    - `27`: the disk system's games on cartridges — kind tag (`u8`, `disk_kind_tag`), `regs` (`[u8; 16]`), `irq_on` (`bool`), `irq_count` (`u16`), `irq_pending` (`bool`)
+   - `28`: multicarts with one latch — kind tag (`u8`, `menu_kind_tag`), `regs` (`[u8; 8]`)
+   - `29`: multicarts with an outer register — kind tag (`u8`, `outer_kind_tag`), `regs` (`[u8; 16]`)
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes

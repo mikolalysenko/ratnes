@@ -334,6 +334,49 @@ CPU cycles stands in for the disk system's timer.
 - `tests/test_board_disk.py` checks the registers, the RAM's places and the counters against the wiki; no test
   from hardware covers these boards.
 
+## Multicarts with one latch (`crates/cart/src/board/menu.rt`, `menu_write.rt`)
+
+More multicarts and a few single games. One state (`Menu`), one specification (`specs/Menu.antt`) and one codec.
+A write to `$8000-$FFFF` latches address lines, the byte, or both; the latch holds a PRG bank of 16 or 32 KiB,
+often with the upper 16 KiB fixed as on UNROM, an 8 KiB CHR bank and the mirroring.
+
+| Mapper | What the latch takes |
+|---|---|
+| [63](https://www.nesdev.org/wiki/INES_Mapper_063), [81](https://www.nesdev.org/wiki/INES_Mapper_081), [174](https://www.nesdev.org/wiki/INES_Mapper_174), [235](https://www.nesdev.org/wiki/INES_Mapper_235), [261](https://www.nesdev.org/wiki/NES_2.0_Mapper_261), [288](https://www.nesdev.org/wiki/NES_2.0_Mapper_288), [300](https://www.nesdev.org/wiki/NES_2.0_Mapper_300), [338](https://www.nesdev.org/wiki/NES_2.0_Mapper_338), [340](https://www.nesdev.org/wiki/NES_2.0_Mapper_340), [341](https://www.nesdev.org/wiki/NES_2.0_Mapper_341), [349](https://www.nesdev.org/wiki/NES_2.0_Mapper_349), [385](https://www.nesdev.org/wiki/NES_2.0_Mapper_385), [402](https://www.nesdev.org/wiki/NES_2.0_Mapper_402), [541](https://www.nesdev.org/wiki/NES_2.0_Mapper_541); [39](https://www.nesdev.org/wiki/INES_Mapper_039), [54](https://www.nesdev.org/wiki/INES_Mapper_054), [110](https://www.nesdev.org/wiki/INES_Mapper_110), [129](https://www.nesdev.org/wiki/INES_Mapper_129), [301](https://www.nesdev.org/wiki/NES_2.0_Mapper_301) are second numbers of 241, 201, 243, 58 and 242 | The address lines. 235 has one to four ROMs, and no ROM answers for the empty sockets; 63's menu finds out in the same way how many games there are; 402 can show the last 8 KiB at `$6000`; 541 hears `$C000-$FFFF` only |
+| [29](https://www.nesdev.org/wiki/INES_Mapper_029), [271](https://www.nesdev.org/wiki/NES_2.0_Mapper_271), [285](https://www.nesdev.org/wiki/NES_2.0_Mapper_285), [299](https://www.nesdev.org/wiki/NES_2.0_Mapper_299), [379](https://www.nesdev.org/wiki/NES_2.0_Mapper_379), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381), [409](https://www.nesdev.org/wiki/NES_2.0_Mapper_409), [429](https://www.nesdev.org/wiki/NES_2.0_Mapper_429), [453](https://www.nesdev.org/wiki/NES_2.0_Mapper_453), [481](https://www.nesdev.org/wiki/NES_2.0_Mapper_481) | The byte. 285's submapper 1 and 429's submappers 1 and 2 are wired differently; 381 changes to its other half at each reset |
+| [265](https://www.nesdev.org/wiki/NES_2.0_Mapper_265), [375](https://www.nesdev.org/wiki/NES_2.0_Mapper_375), [378](https://www.nesdev.org/wiki/NES_2.0_Mapper_378), [380](https://www.nesdev.org/wiki/NES_2.0_Mapper_380), [382](https://www.nesdev.org/wiki/NES_2.0_Mapper_382), [414](https://www.nesdev.org/wiki/NES_2.0_Mapper_414), [435](https://www.nesdev.org/wiki/NES_2.0_Mapper_435), [438](https://www.nesdev.org/wiki/NES_2.0_Mapper_438), [449](https://www.nesdev.org/wiki/NES_2.0_Mapper_449), [454](https://www.nesdev.org/wiki/NES_2.0_Mapper_454), [519](https://www.nesdev.org/wiki/NES_2.0_Mapper_519) | Both: usually the game's bank in the byte, and the outer bank and the mode in the address lines, which one of them can lock |
+
+- `UNPINNED`: that the latches hold 0 at power-on, but for 429's; that 63's submapper 1 has no ROM in the
+  missing banks either; the outer lines of 285 in its 32 KiB mode; that 409 hears all of `$8000-$FFFF`; that
+  only 271, 381, 382, 414 and 429's submapper 2 have bus conflicts.
+- The solder pads and switches that some games read in place of the ROM's lowest address lines are all 0.
+
+## Multicarts with an outer register (`crates/cart/src/board/outer.rt`, `outer_write.rt`)
+
+One state (`Outer`), one specification (`specs/Outer.antt`) and one codec. Beside the latch of the game's own
+board, these keep an outer bank or a mode in a register of its own.
+
+| Mapper | Where the registers are |
+|---|---|
+| [289](https://www.nesdev.org/wiki/NES_2.0_Mapper_289), [319](https://www.nesdev.org/wiki/NES_2.0_Mapper_319), [332](https://www.nesdev.org/wiki/NES_2.0_Mapper_332), [434](https://www.nesdev.org/wiki/NES_2.0_Mapper_434), [439](https://www.nesdev.org/wiki/NES_2.0_Mapper_439), [493](https://www.nesdev.org/wiki/NES_2.0_Mapper_493) | The outer one at `$6000-$7FFF`, the game's at `$8000-$FFFF` |
+| [294](https://www.nesdev.org/wiki/NES_2.0_Mapper_294), [314](https://www.nesdev.org/wiki/NES_2.0_Mapper_314), [403](https://www.nesdev.org/wiki/NES_2.0_Mapper_403), [437](https://www.nesdev.org/wiki/NES_2.0_Mapper_437), [470](https://www.nesdev.org/wiki/NES_2.0_Mapper_470), [487](https://www.nesdev.org/wiki/NES_2.0_Mapper_487), [521](https://www.nesdev.org/wiki/NES_2.0_Mapper_521) | The outer one at `$4100-$5FFF`; 437 takes it from the address lines. 487 holds NINA-03 games and Color Dreams games, and hears each at its own address |
+| [166](https://www.nesdev.org/wiki/INES_Mapper_166), [167](https://www.nesdev.org/wiki/INES_Mapper_167), [236](https://www.nesdev.org/wiki/INES_Mapper_236), [237](https://www.nesdev.org/wiki/INES_Mapper_237), [274](https://www.nesdev.org/wiki/NES_2.0_Mapper_274), [293](https://www.nesdev.org/wiki/NES_2.0_Mapper_293), [310](https://www.nesdev.org/wiki/NES_2.0_Mapper_310), [320](https://www.nesdev.org/wiki/NES_2.0_Mapper_320), [324](https://www.nesdev.org/wiki/NES_2.0_Mapper_324), [335](https://www.nesdev.org/wiki/NES_2.0_Mapper_335), [336](https://www.nesdev.org/wiki/NES_2.0_Mapper_336), [337](https://www.nesdev.org/wiki/NES_2.0_Mapper_337), [350](https://www.nesdev.org/wiki/NES_2.0_Mapper_350), [389](https://www.nesdev.org/wiki/NES_2.0_Mapper_389), [390](https://www.nesdev.org/wiki/NES_2.0_Mapper_390), [396](https://www.nesdev.org/wiki/NES_2.0_Mapper_396), [533](https://www.nesdev.org/wiki/NES_2.0_Mapper_533) | All of them at `$8000-$FFFF`, told apart by the address or by a mode bit. 236 (which is 390 too) and 389 take them from the address lines; 324 takes its outer bank when bit 7 rises; 533's latch can be read at `$E000-$EFFF` |
+| [31](https://www.nesdev.org/wiki/INES_Mapper_031) | Eight 4 KiB PRG banks at `$5000-$5FFF` |
+| [122](https://www.nesdev.org/wiki/INES_Mapper_122) | Two 4 KiB CHR banks at `$8000-$FFFF` |
+| [286](https://www.nesdev.org/wiki/NES_2.0_Mapper_286) | Four 2 KiB CHR and four 8 KiB PRG banks, in address lines; a PRG write counts only if its solder pad's line is high |
+
+- `UNPINNED`: that the registers hold 0 at power-on, but for those of 31, 286, 314 and the boards that a reset
+  clears; 237's order of outer lines, and what its A0 does to a read; that 286's first pad is the one
+  connected; which value of 310's bit is which mirroring; 314's fixed bank in UNROM mode, and the addresses its
+  registers answer at; that 320's lowest outer line counts for nothing in its 256 KiB mode; that bits 4 to 7
+  conflict on 336's submapper 1; that 521's bank has four bits; that 533's latch always wins over the ROM; that
+  only 324, 336's submapper 1, 434, 493 and 533 have bus conflicts.
+- The solder pads and switches are all 0, except 286's first.
+- `tests/test_board_menu.py` checks both modules against the wiki; no test from hardware covers these boards.
+- Three of these numbers have a game here to try. The one on 521 gives the same pictures as Mesen 2.1.1; the
+  menu and the first game of 389 and the lessons of 533, behind its protection check, run, but Mesen refuses
+  both numbers, so nothing else says how they should look.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -344,9 +387,11 @@ These do, in `Cart::reset`:
 | [37](https://www.nesdev.org/wiki/INES_Mapper_037), [105](https://www.nesdev.org/wiki/INES_Mapper_105) | The lockout chip, so only on a front loader (`--reset-wiring front-loader`) | Clears the outer bank; locks the first 32 KiB of PRG in again |
 | [45](https://www.nesdev.org/wiki/INES_Mapper_045), [52](https://www.nesdev.org/wiki/INES_Mapper_052) | Any reset | Clears the outer registers and the lock |
 | [15](https://www.nesdev.org/wiki/INES_Mapper_015), [41](https://www.nesdev.org/wiki/INES_Mapper_041), [59](https://www.nesdev.org/wiki/INES_Mapper_059), [226](https://www.nesdev.org/wiki/INES_Mapper_226), [227](https://www.nesdev.org/wiki/INES_Mapper_227), [228](https://www.nesdev.org/wiki/INES_Mapper_228), [234](https://www.nesdev.org/wiki/INES_Mapper_234), [242](https://www.nesdev.org/wiki/INES_Mapper_242) | Any reset | Clears every latch, and with it the locks of 59 and 234. For 228 the wiki says only that its games expect it |
-| [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230) | Any reset | Shows the next game; changes to the other chip |
+| [235](https://www.nesdev.org/wiki/INES_Mapper_235), [237](https://www.nesdev.org/wiki/INES_Mapper_237), [274](https://www.nesdev.org/wiki/NES_2.0_Mapper_274), [301](https://www.nesdev.org/wiki/NES_2.0_Mapper_301), [310](https://www.nesdev.org/wiki/NES_2.0_Mapper_310), [332](https://www.nesdev.org/wiki/NES_2.0_Mapper_332), [375](https://www.nesdev.org/wiki/NES_2.0_Mapper_375), [380](https://www.nesdev.org/wiki/NES_2.0_Mapper_380), [435](https://www.nesdev.org/wiki/NES_2.0_Mapper_435), [439](https://www.nesdev.org/wiki/NES_2.0_Mapper_439), [449](https://www.nesdev.org/wiki/NES_2.0_Mapper_449) | Any reset | Clears every register, and with them the locks of 237, 375 and 439 |
+| [324](https://www.nesdev.org/wiki/NES_2.0_Mapper_324), [470](https://www.nesdev.org/wiki/NES_2.0_Mapper_470) | Any reset | Clears the outer bank, and 324's lock, but not the game's bank |
+| [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381) | Any reset | Shows the next game; changes to the other chip; changes to the other half |
 
-`tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py` and `tests/test_reset.py` check them against the
+`tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py` and `tests/test_reset.py` check them against the
 wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
