@@ -181,7 +181,7 @@ and CI enforce these invariants automatically:
 
 - **Speedrun research on SMB and other games:**
   - Generating symbolic **RLFT v3** certificates and **`--joint`** routine-contract books for
-    *Super Mario Bros.* to scale the proved lower bound past `173` frames into active play,
+    *Super Mario Bros.* to scale the proved lower bound past `177` frames into active play,
     toward the `16,398`-step potential and `T*`.
   - Designing relational invariants or boundary-exit bounds (`R1Boundary`, `KIND_ZERO`) for
     SMB's display-buffer and object-slot overflows.
