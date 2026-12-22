@@ -1,0 +1,520 @@
+//! EXPERIMENTAL boards around a VRC4 or a VRC2: nobody has described them, and what they do here is
+//! what another emulator does (`exp.rt`). UNPINNED, all of it.
+//!
+//! The chip is `vrc24.rt`'s, which gets its register lines from here.
+#![dialect(Rust)]
+
+use super::exp_mmc3::{among, same, wide};
+use super::vrc24::Vrc24;
+use super::{
+    Arrangement, bank_offset, ciram_index, read_chr, read_prg_ram, write_chr, write_prg_ram,
+};
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+/// Cycles between two counts of 565's counter, and when the first of them comes.
+const LINE_565: u8 = 112;
+const FIRST_565: u8 = 64;
+
+/// The board, by its mapper and submapper numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpVrcKind {
+    /// Subor Sango II: the VRC4 has the data's upper lines too, and a register for each nametable.
+    M559,
+    /// J-2020: a VRC2 and a counter of the PPU's A12.
+    M563,
+    /// Mapper 563, any other submapper: games of 128 KiB too.
+    M563One,
+    /// J-33-C: a VRC2 and a counter of CPU cycles.
+    M565,
+    /// 9052.
+    M570,
+    /// JC-011.
+    M571,
+    /// Mapper 571, submapper 1.
+    M571One,
+    /// Mapper 571, submapper 2: the register is at $7000-$7FFF.
+    M571Two,
+    /// AD-301.
+    M617,
+    /// Mapper 617, submapper 1.
+    M617One,
+    /// A 19-in-1.
+    M635,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpVrc {
+    pub kind: ExpVrcKind,
+    pub vrc: Vrc24,
+    /// The register beside the chip. 559: the bank at $C000.
+    pub outer: u8,
+    /// 559: the page of the console's RAM for each nametable.
+    pub tables: [u8; 4],
+    /// 563 and 565: whether the counter can interrupt.
+    pub on: bool,
+    pub pending: bool,
+    /// The PPU's A12 as last seen.
+    pub a12: bool,
+    /// 563: falls of A12, up to 15. 565: cycles, up to 111.
+    pub ticks: u8,
+    /// 565: the counter.
+    pub count: u8,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn exp_vrc_kind(mapper: u16, submapper: u8) -> Option<ExpVrcKind>
+    ensures sem { result ≡ specs.exp_vrc_kind mapper submapper }
+{
+    match mapper {
+        559 => Some(ExpVrcKind::M559),
+        563 => if submapper == 0 { Some(ExpVrcKind::M563) } else { Some(ExpVrcKind::M563One) },
+        565 => Some(ExpVrcKind::M565),
+        570 => Some(ExpVrcKind::M570),
+        571 => {
+            if submapper == 1 {
+                Some(ExpVrcKind::M571One)
+            } else if submapper == 2 {
+                Some(ExpVrcKind::M571Two)
+            } else {
+                Some(ExpVrcKind::M571)
+            }
+        }
+        617 => if submapper == 1 { Some(ExpVrcKind::M617One) } else { Some(ExpVrcKind::M617) },
+        635 => Some(ExpVrcKind::M635),
+        _ => None,
+    }
+}
+
+impl ExpVrc {
+    pub fn new(kind: ExpVrcKind) -> ExpVrc
+        ensures sem { result ≡ specs.exp_vrc_new kind }
+    {
+        let mut vrc = Vrc24::new(23, true, 1);
+        vrc.prg_ram_enable = true;
+        let outer = match kind {
+            ExpVrcKind::M559 => 0xFE,
+            _ => 0,
+        };
+        ExpVrc {
+            kind,
+            vrc,
+            outer,
+            tables: [0, 0, 1, 1],
+            on: false,
+            pending: false,
+            a12: false,
+            ticks: 0,
+            count: 0,
+        }
+    }
+
+    fn reg(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ self.now.outer }
+    {
+        self.outer as usize
+    }
+
+    /// 563, whose interrupts count the falls of A12.
+    fn is_563(&self) -> bool
+        ensures sem { result ≡ specs.exp_vrc_is_563 self.now.kind }
+    {
+        match self.kind {
+            ExpVrcKind::M563 | ExpVrcKind::M563One => true,
+            _ => false,
+        }
+    }
+
+    /// A VRC2 has no interrupts, no swapped banks and no switch for the RAM.
+    fn is_vrc2(&self) -> bool
+        ensures sem { result ≡ specs.exp_vrc_is_vrc2 self.now.kind }
+    {
+        match self.kind {
+            ExpVrcKind::M563 | ExpVrcKind::M563One | ExpVrcKind::M565 => true,
+            _ => false,
+        }
+    }
+
+    /// The chip has no pin for a reset and keeps what it has.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.exp_vrc_reset self.old }
+    {
+        match self.kind {
+            ExpVrcKind::M559 | ExpVrcKind::M565 => {}
+            _ => {
+                self.outer = 0;
+                self.on = false;
+                self.pending = false;
+                self.ticks = 0;
+            }
+        }
+    }
+
+    // ---- PRG ----
+
+    /// The 8 KiB page that the chip asks for in slot `s` of $8000-$FFFF. 559 has a register for $C000.
+    fn asks_prg(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_vrc_asks_prg self.now s }
+    {
+        let third = match self.kind {
+            ExpVrcKind::M559 => s == 2,
+            _ => false,
+        };
+        if third {
+            self.outer as usize
+        } else if s == 1 {
+            self.vrc.prg_bank1 as usize
+        } else if s == 3 {
+            255
+        } else if (s == 2) == self.vrc.prg_swap {
+            self.vrc.prg_bank0 as usize
+        } else {
+            254
+        }
+    }
+
+    /// 571: the chip's banks, or 32 KiB or 16 KiB without them.
+    fn page_571(&self, asked: usize, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_vrc_page_571 self.now asked s }
+    {
+        let r = self.reg();
+        let large = match self.kind {
+            ExpVrcKind::M571 => (r & 0x06) != 0,
+            ExpVrcKind::M571One => (r & 0x06) == 6,
+            _ => true,
+        };
+        if (r & 0x20) != 0 {
+            among(asked, if (r & 0x10) != 0 { 0x1F } else { 0x0F }, r << 1)
+        } else if large {
+            wide(r >> 1, s)
+        } else {
+            same(r, s)
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM in slot `s` of $8000-$FFFF.
+    fn page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_vrc_page self.now s }
+    {
+        let r = self.reg();
+        let asked = self.asks_prg(s);
+        match self.kind {
+            ExpVrcKind::M559 | ExpVrcKind::M565 => asked & 0x1F,
+            ExpVrcKind::M563 => among(asked, 0x1F, r << 4),
+            ExpVrcKind::M563One => among(asked, if (r & 0x02) != 0 { 0x1F } else { 0x0F }, r << 4),
+            ExpVrcKind::M570 => among(asked, 0x0F, r << 4),
+            ExpVrcKind::M571 | ExpVrcKind::M571One | ExpVrcKind::M571Two => self.page_571(asked, s),
+            ExpVrcKind::M617 => among(asked, if (r & 0x04) != 0 { 0x1F } else { 0x0F }, r << 4),
+            ExpVrcKind::M617One => among(asked, if (r & 0x02) != 0 { 0x1F } else { 0x0F }, r << 4),
+            // The one game of 256 KiB has its second half at the end of the ROM.
+            ExpVrcKind::M635 => {
+                let far = (asked & 0x0F) | (if (asked & 0x10) != 0 { 0x70 } else { 0x20 });
+                among(far, if (r & 0x0E) == 4 { 0x7F } else { 0x0F }, r << 3)
+            }
+        }
+    }
+
+    // ---- RAM ----
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_vrc_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.page(((addr as usize) >> 13) & 0x03);
+                Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+            }
+        } else if addr >= 0x6000 {
+            self.read_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    /// $6000-$7FFF. A VRC2 without RAM has a latch of one bit there. A VRC4's switch does nothing to a
+    /// chip of 8 KiB.
+    fn read_ram(&self, prg_ram: &[u8], addr: u16) -> Option<u8>
+        requires in_range { 24576 ≤ addr }
+        ensures sem { result ≡ specs.exp_vrc_read_ram self.now prg_ram.now addr }
+    {
+        if self.is_vrc2() && prg_ram.is_empty() {
+            if addr < 0x7000 { Some(self.vrc.microwire_latch) } else { None }
+        } else if self.ram_enabled(prg_ram.len()) {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            None
+        }
+    }
+
+    fn ram_enabled(&self, size: usize) -> bool
+        ensures sem { result ≡ specs.exp_vrc_ram_enabled self.now size }
+    {
+        self.is_vrc2() || self.vrc.prg_ram_enable || size >= PRG_8K
+    }
+
+    // ---- Registers ----
+
+    /// Which of the chip's four registers an address picks: the CPU's lines for its A0 and A1.
+    fn register(&self, addr: u16) -> u16
+        ensures small { result < 4 }
+        ensures sem { result ≡ specs.exp_vrc_register self.now addr }
+    {
+        let r = self.outer;
+        let first: u16 = match self.kind {
+            ExpVrcKind::M559 => 0x400,
+            ExpVrcKind::M563 | ExpVrcKind::M563One | ExpVrcKind::M570 => 0x01,
+            ExpVrcKind::M565 => 0x08,
+            ExpVrcKind::M571 | ExpVrcKind::M571One | ExpVrcKind::M571Two => if (r & 0x10) != 0 { 0x08 } else { 0x04 },
+            ExpVrcKind::M617 | ExpVrcKind::M617One => 0x05,
+            ExpVrcKind::M635 => if (r & 0x30) == 0x20 { 0x0A } else { 0x05 },
+        };
+        let second: u16 = match self.kind {
+            ExpVrcKind::M559 => 0x800,
+            ExpVrcKind::M563 | ExpVrcKind::M563One | ExpVrcKind::M570 => 0x02,
+            ExpVrcKind::M565 => 0x04,
+            ExpVrcKind::M571 | ExpVrcKind::M571One | ExpVrcKind::M571Two => if (r & 0x10) != 0 { 0x04 } else { 0x08 },
+            ExpVrcKind::M617 | ExpVrcKind::M617One => 0x0A,
+            ExpVrcKind::M635 => if (r & 0x30) == 0x20 { 0x05 } else { 0x0A },
+        };
+        let low: u16 = if (addr & first) != 0 { 1 } else { 0 };
+        let high: u16 = if (addr & second) != 0 { 2 } else { 0 };
+        high + low
+    }
+
+    /// 559's registers, at the one address of $9000-$9FFF that the chip has no use for.
+    fn write_beside(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_vrc_write_beside self.old addr «data» }
+    {
+        match self.kind {
+            ExpVrcKind::M559 => {
+                if (addr & 0x04) != 0 {
+                    self.tables[(addr & 0x03) as usize] = data & 0x01;
+                } else {
+                    self.outer = data;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The interrupt registers of 563 and 565 at $F000-$FFFF.
+    fn write_irq(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_vrc_write_irq self.old addr «data» }
+    {
+        if self.is_563() {
+            self.pending = false;
+            match addr & 0x1C {
+                0x08 => {
+                    self.on = true;
+                    self.ticks = 0;
+                }
+                0x0C => self.on = false,
+                0x18 => self.outer = data,
+                0x1C => self.ticks = 0,
+                _ => {}
+            }
+        } else {
+            match addr & 0x0C {
+                0x00 => {
+                    self.count = data;
+                    self.ticks = 0;
+                    self.pending = false;
+                }
+                0x04 => self.on = (data & 0x01) != 0,
+                _ => {}
+            }
+        }
+    }
+
+    /// The registers at $8000-$FFFF. 559's chip has D0 to D3 on all its data lines, and D4 to D7 with A10
+    /// high, from $B000 up.
+    fn write_high(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires upper { 32768 ≤ addr }
+        ensures sem { self.new ≡ specs.exp_vrc_write_high self.old addr «data» }
+        ensures ram { prg_ram.new ≡ prg_ram.old }
+    {
+        let register = self.register(addr);
+        let at_9000 = addr >= 0x9000 && addr < 0xA000;
+        let byte = match self.kind {
+            ExpVrcKind::M559 => if addr >= 0xB000 && (addr & 0x0400) != 0 { data >> 4 } else { data },
+            _ => data,
+        };
+        if self.is_vrc2() && addr >= 0xF000 {
+            self.write_irq(addr, data);
+        } else if self.is_vrc2() && at_9000 {
+            self.vrc.mirroring = data & 0x01;
+        } else if at_9000 && register == 3 {
+            self.write_beside(addr, data);
+        } else {
+            self.vrc.cpu_write(prg_ram, 0x8000 + (addr & 0x7000) + register, byte);
+        }
+    }
+
+    /// The registers below $8000. Those at $6000-$7FFF get what the RAM gets, until one of their own bits
+    /// locks them; 571's 2 KiB can be switched off, and its register with it.
+    fn write_low(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_vrc_write_low self.old addr «data» }
+    {
+        let lines = (addr & 0xFF) as u8;
+        let at_ram = addr >= 0x6000;
+        match self.kind {
+            ExpVrcKind::M563 | ExpVrcKind::M563One | ExpVrcKind::M565 => {
+                if (addr & 0xF000) == 0x6000 {
+                    self.vrc.microwire_latch = data & 0x01;
+                }
+            }
+            ExpVrcKind::M570 => if (addr & 0xF000) == 0x5000 { self.outer = lines; },
+            ExpVrcKind::M571 | ExpVrcKind::M571One => {
+                if at_ram && self.vrc.prg_ram_enable && (self.outer & 0x01) == 0 {
+                    self.outer = lines;
+                }
+            }
+            ExpVrcKind::M571Two => if (addr & 0xF000) == 0x7000 { self.outer = lines; },
+            ExpVrcKind::M617 | ExpVrcKind::M617One => if at_ram && (self.outer & 0x08) == 0 { self.outer = lines; },
+            ExpVrcKind::M635 => if at_ram && (self.outer & 0x01) == 0 { self.outer = lines; },
+            ExpVrcKind::M559 => {}
+        }
+    }
+
+    /// Whether a write at $6000-$7FFF goes to a register instead of the RAM.
+    fn takes(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.exp_vrc_takes self.now addr }
+    {
+        match self.kind {
+            ExpVrcKind::M571Two => addr >= 0x7000,
+            _ => false,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.exp_vrc_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.exp_vrc_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.write_high(prg_ram, addr, data);
+        } else {
+            if addr >= 0x6000 && !self.takes(addr) && self.ram_enabled(prg_ram.len()) {
+                write_prg_ram(prg_ram, addr, data);
+            }
+            self.write_low(addr, data);
+        }
+    }
+
+    // ---- CHR and nametables ----
+
+    /// The 1 KiB page of CHR where the chip asks for `asked`.
+    fn tile(&self, asked: usize) -> usize
+        ensures sem { result ≡ specs.exp_vrc_tile self.now asked }
+    {
+        let r = self.reg();
+        match self.kind {
+            ExpVrcKind::M559 | ExpVrcKind::M565 => asked,
+            ExpVrcKind::M563 => among(asked, 0xFF, r << 7),
+            ExpVrcKind::M563One => among(asked, if (r & 0x02) != 0 { 0xFF } else { 0x7F }, r << 7),
+            ExpVrcKind::M570 => {
+                if (r & 0x03) != 0 { (asked & 0xFF) | 0x200 | ((r & 0x02) << 7) } else { asked }
+            }
+            ExpVrcKind::M571 | ExpVrcKind::M571One | ExpVrcKind::M571Two => {
+                among(asked, if (r & 0x10) != 0 { 0xFF } else { 0x7F }, r << 4)
+            }
+            ExpVrcKind::M617 => among(asked, if (r & 0x02) != 0 { 0x7F } else { 0xFF }, r << 7),
+            ExpVrcKind::M617One => {
+                among(asked, if (r & 0x01) != 0 { 0x7F } else { 0xFF }, ((r << 8) & 0x100) | ((r << 6) & 0x80))
+            }
+            // The one game of 256 KiB has its second half at the end of the ROM.
+            ExpVrcKind::M635 => {
+                let far = (asked & 0x7F) | (if (asked & 0x80) != 0 { 0x380 } else { 0 });
+                among(far, if (r & 0x0E) == 0 { 0x3FF } else { 0x7F }, r << 6)
+            }
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.exp_vrc_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_1K, self.tile(self.vrc.chr_bank(addr)), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.exp_vrc_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, CHR_1K, self.tile(self.vrc.chr_bank(addr)), addr, data);
+    }
+
+    /// The chip's mirroring. 559 doesn't use it.
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.exp_vrc_arrangement self.now }
+    {
+        self.vrc.arrangement()
+    }
+
+    /// Where a nametable address falls in the console's 2 KiB.
+    pub fn ciram_index(&self, addr: u16) -> usize
+        ensures inside { result < 2048 }
+        ensures sem { result ≡ specs.exp_vrc_ciram_index self.now addr }
+    {
+        let page = self.tables[((addr >> 10) & 0x03) as usize] as usize;
+        match self.kind {
+            ExpVrcKind::M559 => (page & 0x01) * 0x400 + ((addr as usize) & 0x03FF),
+            _ => ciram_index(self.arrangement(), addr),
+        }
+    }
+
+    // ---- Clocks ----
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.exp_vrc_irq self.now }
+    {
+        self.pending || self.vrc.irq()
+    }
+
+    /// 565: the counter goes up in the 64th cycle of each 112, and interrupts when it gets to 0.
+    fn clock_565(&mut self)
+        ensures sem { self.new ≡ specs.exp_vrc_clock_565 self.old }
+    {
+        if self.on {
+            let ticks = self.ticks.wrapping_add(1);
+            if ticks == FIRST_565 {
+                self.count = self.count.wrapping_add(1);
+                if self.count == 0 {
+                    self.pending = true;
+                }
+            }
+            self.ticks = if ticks == LINE_565 { 0 } else { ticks };
+        } else {
+            self.ticks = 0;
+            self.pending = false;
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.exp_vrc_cpu_clock self.old }
+    {
+        match self.kind {
+            ExpVrcKind::M563 | ExpVrcKind::M563One => {}
+            ExpVrcKind::M565 => self.clock_565(),
+            _ => self.vrc.cpu_clock(),
+        }
+    }
+
+    /// 563: each sixteenth fall of A12 interrupts, two lines of the picture.
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_vrc_ppu_addr self.old addr }
+    {
+        let high = (addr & 0x1000) != 0;
+        if self.is_563() && self.a12 && !high {
+            self.ticks = self.ticks.wrapping_add(1) & 0x0F;
+            if self.on && self.ticks == 0 {
+                self.pending = true;
+            }
+        }
+        self.a12 = high;
+    }
+}
