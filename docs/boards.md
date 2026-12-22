@@ -1303,6 +1303,39 @@ the MMC3s. *Lines* are the CPU's for the chip's A0 and A1; where there are two, 
   core and that reading showed the same banks in 256 images of random writes, and so did `ratnes`, but for these two differences. The
   interrupts of 563 and 565 were not compared.
 
+### Boards with a register for each bank (`exp_lone.rt`), and one with a serial EEPROM (`fcg.rt`)
+
+| Mapper | Name | Where it is from |
+|---|---|---|
+| 84 | PC-SMB2J, a cartridge that the emulator fwNES ran | [The wiki's page](https://www.nesdev.org/wiki/INES_Mapper_084), whose registers were found by running images in fwNES |
+| 100 | Games changed to run in the emulator Nesticle, whose MMC3 has a register for each bank | [The wiki's page](https://www.nesdev.org/wiki/INES_Mapper_100) |
+| 171 | Kaiser KS-7058, as other emulators have it | Mesen |
+| 186 | [Study Box](https://www.nesdev.org/wiki/Fukutake_Study_Box), a tape drive for lessons | The registers and memories from that page; what they answer without a tape from Mesen and FCEUmm |
+| 413 | Super Russian Roulette | FCEUmm |
+| 636 | A cartridge with a speech chip | FCEUmm |
+
+- 84 has 8 KiB of PRG ROM by each of `$8000-$8003`, 1 KiB of CHR by each of `$A000-$A007`, and its mirroring by bit 0 of `$D000`, where
+  1 for horizontal is a guess. It has interrupts by `$C002`, `$C003` and `$E000`, but the page doesn't know how they count, so there are none here.
+- 100: on an MMC3 bits 6 and 7 of `$8000` turn all banks round. Here they only say where the next write of `$8001` goes, so that all eight
+  pages of CHR and three of PRG can be chosen. The rest is an MMC3, and the image's trainer is at `$7000`.
+- 171 has two 4 KiB banks of CHR, written at `$F000` and `$F080` of the addresses that `$F080` masks. [The wiki](https://www.nesdev.org/wiki/INES_Mapper_171)
+  has since given the number to a computer (which isn't here), calls the KS-7058 a clone of the MMC1 (submapper 7 of mapper 1) and has a
+  copy of it with two plain registers as 122. An image with the old number runs in other emulators with these two registers.
+- 186 has 32 KiB of RAM by bits 6 and 7 of `$4200` at `$6000-$7FFF`, 16 KiB by bits 0 and 1 at `$5000-$5FFF`, whose first page is at `$4400-$4FFF`
+  too, 16 KiB of ROM by `$4201` at `$8000`, and four nametables. **There is no tape**: no byte comes, nothing interrupts, and the drive
+  takes every bit of a command and does nothing. An image of the machine's own ROM is all that can run.
+- 413 has 8 KiB of PRG ROM by registers 0 to 2 at `$6000`, `$8000` and `$A000`, fixed ones at `$5000`, `$D000` and `$E000`, 4 KiB of CHR by register 3
+  at `$0000` and the last but two at `$1000`; a write to `$E000-$FFFF` has the register in its upper two bits. Its counter is the MMC3's, with
+  the four registers at `$8000`, `$9000`, `$A000` and `$B000`. Reads of `$C000-$CFFF` give the byte of the image's miscellaneous ROM at a place that is
+  shifted in through D7 of `$C000` and moves on after each read if bit 1 of `$D000` is set. FCEUmm doesn't move it on twice within six
+  cycles; here every read counts.
+- 636 has 32 KiB of PRG ROM by bits 1 to 4 and 7 of a write to `$8000-$FFFF`. A write to `$6000-$7FFF` drives a 24C02, the clock with bit 2 and the data
+  with bit 0, and a read has the chip's answer in bit 0. The chip here is the X24C02 of [Bandai's boards](#bandais-boards-and-their-serial-eeproms-cratescartsrcboardfcgrt-fcg_serialrt),
+  which lets its line go high when it has nothing to say; FCEUmm's holds it low until it is first asked. Nobody knows what the speech chip does.
+- FCEUmm's core and `ratnes` showed the same banks in 20 images of random writes for 636 and 28 for 413, and in 12 for 186, but for what is on the
+  Study Box's page and not in FCEUmm: the RAM at `$5000` and the four nametables. No emulator at hand runs 84 or 100.
+  `tests/test_board_exp_lone.py` and `tests/test_board_fcg.py` check all six.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -1347,7 +1380,7 @@ These do, in `Cart::reset`:
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py`, `tests/test_board_exp_vrc.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py`, `tests/test_board_exp_mmc1.py`, `tests/test_board_exp_vrc.py`, `tests/test_board_exp_lone.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 

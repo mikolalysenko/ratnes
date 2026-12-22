@@ -86,6 +86,13 @@ class Wire:
         self.stop()
 
 
+class Latched(Wire):
+    """The lines of mapper 636: the clock on D2 and the data on D0 of a byte written at $6000-$7FFF."""
+
+    def lines(self, clock, data, listen=False):
+        self.commands.append("w 6000 %02X" % (0x50 | clock << 2 | (data or listen)))
+
+
 def answers(replies):
     """The replies as bits. The other seven lines keep the address's high byte, $60."""
     assert set(replies) <= {"60", "70"}, replies
@@ -265,6 +272,38 @@ class FcgBoardTests(unittest.TestCase):
         # A game cartridge without a chip of its own lets the line stay high.
         self.assertEqual(answers(self.chip(157, outer, battery=False)), [1, 1])
 
+    def latched(self, commands, mirroring=0):
+        """Mapper 636, which is experimental: https://github.com/libretro/libretro-fceumm/blob/fb919fb/src/boards/636.c"""
+        return self.run_cmds(nes2(prg_rom(128), mapper=636, chr_ram_shift=7, mirroring=mirroring), commands)
+
+    def test_636_banks(self):
+        """32 KiB by D1 to D4 and D7, which FCEUmm's core showed too, in 20 images of random writes."""
+        reads = ["r 8100", "r A100", "r C100", "r E100"]
+        for data, bank in ((0x00, 0), (0x02, 1), (0x1E, 15), (0x80, 16), (0x9E, 31), (0x61, 0), (0xFF, 31)):
+            for addr in (0x8000, 0xFFFF):
+                got = [int(v, 16) for v in self.latched(["w %04X %02X" % (addr, data)] + reads)]
+                self.assertEqual(got, [bank * 4 + n for n in range(4)])
+        self.assertEqual([int(v, 16) for v in self.latched(["w 6000 1E", "w 5000 1E"] + reads)], [0, 1, 2, 3])
+
+    def test_636_eeprom(self):
+        wire = Latched()
+        wire.write(0xA0, 0x35, 0xC9)
+        wire.write(0xA0, 0x36, 0x5A)
+        wire.read([[0xA0, 0x35], [0xA1]], 2)
+        # A write to the latch moves neither line.
+        moved = [c for command in wire.commands for c in (command, "w 8000 05")]
+        for commands in (wire.commands, moved, [c.replace("6000", "7FFF") for c in wire.commands]):
+            replies = self.latched(commands)
+            self.assertLessEqual(set(replies), {"00", "01"})
+            self.assertEqual(replies[:9], ["00"] * 9)
+            self.assertEqual(bytes_of([int(v) for v in replies[9:]]), [0xC9, 0x5A])
+
+    def test_636_nametables_are_wired(self):
+        """By the header, whatever the byte that chooses them on Bandai's boards."""
+        for mirroring, wanted in ((0, ["02", "02"]), (1, ["03", "02"])):
+            got = self.latched(["w 8009 02", "pw 2000 01", "pw 2400 02", "pw 2800 03", "pr 2000", "pr 2400"], mirroring)
+            self.assertEqual(got, wanted)
+
     def test_no_eeprom(self):
         self.assertEqual(self.run_cmds(self.image(16, 5), ["r 6000", "r 7FFF"]), ["--", "--"])
         self.assertEqual(self.run_cmds(self.image(16, 4, battery=True), ["r 6000"]), ["--"])
@@ -272,7 +311,8 @@ class FcgBoardTests(unittest.TestCase):
                          ["70", "7F"])
 
     def test_save_files(self):
-        for mapper, battery, size in ((16, True, 256), (157, True, 384), (157, False, 256), (159, True, 128)):
+        for mapper, battery, size in ((16, True, 256), (157, True, 384), (157, False, 256), (159, True, 128),
+                                      (636, False, 256)):
             with self.subTest(mapper=mapper, battery=battery):
                 contents = bytes((n * 7 + 3) & 0xFF for n in range(size))
                 path, save = self.rom(self.image(mapper, battery=battery)), os.path.join(self.dir.name, "chip.sav")
@@ -286,7 +326,7 @@ class FcgBoardTests(unittest.TestCase):
 
     def test_state_round_trip(self):
         for mapper, submapper, battery in ((16, 0, 0), (16, 0, 1), (16, 4, 0), (16, 5, 0), (16, 5, 1), (153, 0, 1),
-                                           (157, 0, 0), (157, 0, 1), (159, 0, 1)):
+                                           (157, 0, 0), (157, 0, 1), (159, 0, 1), (636, 0, 0)):
             with self.subTest(mapper=mapper, submapper=submapper, battery=battery):
                 path = self.rom(self.image(mapper, submapper, battery=bool(battery)))
                 done = subprocess.run([STATECHECK, "roundtrip", path, "200", "3"], capture_output=True, timeout=60)
