@@ -36,7 +36,8 @@ from Rattle.ppu.specs.Registers use
 from Rattle.ppu.specs.Sprites use
     spr_apply_counting_reset, spr_apply_oam_corruption, spr_clear_step,
     spr_copy_oam_row0, spr_corrupt_steps, spr_counting_reset_steps,
-    spr_eval_step, spr_eval_step_full, spr_eval_step_normal, spr_fetch_step,
+    ppu_turning_off, spr_eval_cut, spr_eval_cuts, spr_eval_off, spr_eval_stop, spr_eval_step, spr_eval_step_full, spr_eval_step_normal,
+    spr_fetch_oam_addr, spr_fetch_step,
     spr_inc_oam2_addr, spr_in_range, spr_load_slot, spr_new, spr_sample_pixel, spr_shift_all, spr_shift_one,
     spr_shift_steps, sprite_pattern_addr
 from Rattle.ppu.specs.Timing use
@@ -430,11 +431,142 @@ reg_write_data_nrom_keeps_valid p byte c hp hc hb hbyte =
     hmid
     (reg_inc_v_after_data_nrom_keeps_valid mid.0 mid.1 hmid.0 hmid.1 hmid.2)
 
+spr_inc_oam2_addr_keeps_valid :
+  (p : Ppu) → PpuByteValid p → PpuByteValid (spr_inc_oam2_addr p)
+spr_inc_oam2_addr_keeps_valid p hp =
+  cond-p p.spr.oam2_overflow _ _ PpuByteValid hp hp
+
+spr_clear_step_keeps_valid :
+  (p : Ppu) (dot : ℕ) → PpuByteValid p → PpuByteValid (spr_clear_step p dot)
+spr_clear_step_keeps_valid p dot hp =
+  let s1 = cond (eqb dot 63) (record p { spr = record p.spr { oam2_overflow = false } }) p in
+  let h1 : PpuByteValid s1 = cond-p (eqb dot 63) _ _ PpuByteValid hp hp in
+  let s2 = cond (eqb (bit_and dot 1) 1)
+    (record s1 { spr = record s1.spr { oam_read_latch = 255 } })
+    (let idx = bit_and s1.spr.oam2_addr 31 in
+     let s_w = record s1 {
+       spr = record s1.spr {
+         secondary_oam = set s1.spr.secondary_oam idx 255;
+         oam_read_latch = 255;
+       };
+     } in
+     spr_inc_oam2_addr s_w) in
+  let h2 : PpuByteValid s2 =
+    cond-p (eqb (bit_and dot 1) 1) _ _ PpuByteValid
+      (h1.0, h1.1, h1.2, h1.3, h1.4, omega)
+      (spr_inc_oam2_addr_keeps_valid _
+        (h1.0, h1.1, h1.2, h1.3, byte_list_set s1.spr.secondary_oam _ 255 h1.4 omega, omega)) in
+  cond-p (eqb dot 64) _ _ PpuByteValid h2 h2
+
+spr_eval_step_normal_keeps_valid :
+  (p : Ppu) (dot val : ℕ) → PpuByteValid p → val < 256 →
+  PpuByteValid (spr_eval_step_normal p dot val)
+spr_eval_step_normal_keeps_valid p dot val hp hval =
+  let dst = bit_and p.spr.oam2_addr 31 in
+  let prev = p.oam_addr in
+  let hit = leb val p.scanline && ltb (p.scanline - val) (cond (not (eqb (bit_and p.ctrl 32) 0)) 16 8) in
+  let s1 = record p {
+    spr = record p.spr { secondary_oam = set p.spr.secondary_oam dst val };
+  } in
+  let h1 : PpuByteValid s1 = (hp.0, hp.1, hp.2, hp.3, byte_list_set p.spr.secondary_oam dst val hp.4 hval, hp.5) in
+  cond-p (eqb s1.spr.eval_copy_step 0) _ _ PpuByteValid
+    (cond-p hit _ _ PpuByteValid
+      (let s2 = cond (eqb dot 66) (record s1 { spr = record s1.spr { sprite0_in_next = true } }) s1 in
+       let h2 : PpuByteValid s2 = cond-p (eqb dot 66) _ _ PpuByteValid h1 h1 in
+       spr_inc_oam2_addr_keeps_valid (record s2 { oam_addr = (prev + 1) % 256 }) h2)
+      (let next = bit_and ((prev + 4) % 256) 252 in
+       cond-p (eqb next 0) _ _ PpuByteValid h1 h1))
+    (let s2 = spr_inc_oam2_addr s1 in
+     let h2 : PpuByteValid s2 = spr_inc_oam2_addr_keeps_valid s1 h1 in
+     let s3 = cond s2.spr.oam2_overflow (record s2 { spr = record s2.spr { eval_oam2_full = true } }) s2 in
+     let h3 : PpuByteValid s3 = cond-p s2.spr.oam2_overflow _ _ PpuByteValid h2 h2 in
+     let s4 = cond (ltb s3.spr.eval_copy_step 3)
+       (record s3 { oam_addr = (prev + 1) % 256; spr = record s3.spr { eval_copy_step = (s3.spr.eval_copy_step + 1) % 256 } })
+       (let na = cond hit ((prev + 1) % 256) (bit_and ((prev + 1) % 256) 252) in
+        record s3 { oam_addr = na; spr = record s3.spr { eval_copy_step = 0 } }) in
+     let h4 : PpuByteValid s4 = cond-p (ltb s3.spr.eval_copy_step 3) _ _ PpuByteValid h3 h3 in
+     cond-p (leb 252 prev && ltb s4.oam_addr 4) _ _ PpuByteValid h4 h4)
+
+spr_eval_step_full_keeps_valid :
+  (p : Ppu) (val : ℕ) → PpuByteValid p → PpuByteValid (spr_eval_step_full p val)
+spr_eval_step_full_keeps_valid p val hp =
+  let prev = p.oam_addr in
+  let hit = leb val p.scanline && ltb (p.scanline - val) (cond (not (eqb (bit_and p.ctrl 32) 0)) 16 8) in
+  cond-p (p.spr.eval_oam1_overflow || p.spr.eval_done_mode) _ _ PpuByteValid
+    hp
+    (cond-p (eqb p.spr.eval_copy_step 0) _ _ PpuByteValid
+      (cond-p hit _ _ PpuByteValid
+        hp
+        (let n = bit_and ((prev / 4 + 1) % 256) 63 in
+         cond-p (eqb n 0) _ _ PpuByteValid hp hp))
+      (let s1 = cond (ltb p.spr.eval_copy_step 3)
+         (record p { oam_addr = (prev + 1) % 256; spr = record p.spr { eval_copy_step = (p.spr.eval_copy_step + 1) % 256 } })
+         (let na = cond hit ((prev + 1) % 256) (bit_and ((prev + 1) % 256) 252) in
+          record p { oam_addr = na; spr = record p.spr { eval_copy_step = 0; eval_done_mode = true } }) in
+       let h1 : PpuByteValid s1 = cond-p (ltb p.spr.eval_copy_step 3) _ _ PpuByteValid hp hp in
+       cond-p (leb 252 prev && ltb s1.oam_addr 4) _ _ PpuByteValid h1 h1))
+
+spr_eval_step_keeps_valid :
+  (p : Ppu) (dot : ℕ) → PpuByteValid p → PpuByteValid (spr_eval_step p dot)
+spr_eval_step_keeps_valid p dot hp =
+  let s1 = cond (eqb dot 255) (record p { spr = record p.spr { oam2_overflow = false } }) p in
+  let h1 : PpuByteValid s1 = cond-p (eqb dot 255) _ _ PpuByteValid hp hp in
+  cond-p (eqb (bit_and dot 1) 1) _ _ PpuByteValid
+    (let raw = get_or s1.oam s1.oam_addr 0 in
+     let hraw : raw < 256 = h1.3 s1.oam_addr in
+     let val = cond (eqb (bit_and s1.oam_addr 3) 2) (bit_and raw 227) raw in
+     let hval : val < 256 =
+       cond-p (eqb (bit_and s1.oam_addr 3) 2) _ _ Lt256
+         (bit_and_lt_left raw 227 256 hraw) hraw in
+     let h2 : PpuByteValid (record s1 { spr = record s1.spr { oam_read_latch = val } }) =
+       (h1.0, h1.1, h1.2, h1.3, h1.4, hval) in
+     cond-p (eqb dot 256) _ _ PpuByteValid h2 h2)
+    (let sf = record s1 { spr = record s1.spr { eval_from = s1.oam_addr } } in
+     let val = s1.spr.oam_read_latch in
+     let latched = get_or s1.spr.secondary_oam (bit_and s1.spr.oam2_addr 31) 0 in
+     let hlat : latched < 256 = h1.4 (bit_and s1.spr.oam2_addr 31) in
+     let h2 = cond-p (s1.spr.eval_oam1_overflow || s1.spr.eval_oam2_full) _ _ PpuByteValid
+       (spr_eval_step_full_keeps_valid (record sf { spr = record sf.spr { oam_read_latch = latched } }) val (h1.0, h1.1, h1.2, h1.3, h1.4, hlat))
+       (spr_eval_step_normal_keeps_valid sf dot val h1 h1.5) in
+     cond-p (eqb dot 256) _ _ PpuByteValid h2 h2)
+
+spr_eval_cut_keeps_valid :
+  (p : Ppu) (quarter : ℕ) → PpuByteValid p → PpuByteValid (spr_eval_cut p quarter)
+unfolding spr_eval_cut
+spr_eval_cut_keeps_valid p quarter hp =
+  let even = eqb (bit_and p.dot 1) 0 in
+  let late = eqb quarter 3 in
+  let p1 = cond (even && late) (spr_eval_step p p.dot) p in
+  let h1 : PpuByteValid p1 =
+    cond-p (even && late) _ _ PpuByteValid (spr_eval_step_keeps_valid p p.dot hp) hp in
+  cond-p ((even && late) || (not even && eqb quarter 0 && ltb 65 p.dot)) _ _ PpuByteValid h1
+    (cond-p (even || late) _ _ PpuByteValid h1 h1)
+
+spr_eval_off_keeps_valid :
+  (p : Ppu) (quarter : ℕ) → PpuByteValid p → PpuByteValid (spr_eval_off p quarter)
+unfolding spr_eval_off
+spr_eval_off_keeps_valid p quarter hp =
+  let t = region_timing p.region in
+  let visible = ltb p.scanline t.visible_lines in
+  let p1 = cond visible (spr_eval_cut p quarter) p in
+  let h1 : PpuByteValid p1 =
+    cond-p visible _ _ PpuByteValid (spr_eval_cut_keeps_valid p quarter hp) hp in
+  cond-p (eqb p.dot 256 && eqb quarter 3 && (visible || eqb p.scanline t.pre_render_line)) _ _ PpuByteValid
+    h1 h1
+
+spr_eval_stop_keeps_valid :
+  (p : Ppu) (want : Bool) (quarter : ℕ) → PpuByteValid p → PpuByteValid (spr_eval_stop p want quarter)
+spr_eval_stop_keeps_valid p want quarter hp =
+  let q = cond (spr_eval_cuts p want) (spr_eval_off p quarter) p in
+  let hq : PpuByteValid q =
+    cond-p (spr_eval_cuts p want) _ _ PpuByteValid (spr_eval_off_keeps_valid p quarter hp) hp in
+  (hp.0, hp.1, hp.2, hp.3, hq.4, hq.5)
+
 pub reg_write_with_bus_nrom_keeps_valid :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (c : Cart) →
+  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (quarter : ℕ) (c : Cart) →
   PpuByteValid p → CartByteValid c → c.board ≡ Board.Nrom → byte < 256 →
-  PpuCartNromValid (reg_write_with_bus p reg byte prev_bus early_dot c).0 (reg_write_with_bus p reg byte prev_bus early_dot c).1
-reg_write_with_bus_nrom_keeps_valid p reg byte _ _ c hp hc hb hbyte =
+  PpuCartNromValid (reg_write_with_bus p reg byte prev_bus early_dot quarter c).0 (reg_write_with_bus p reg byte prev_bus early_dot quarter c).1
+reg_write_with_bus_nrom_keeps_valid p reg byte _ _ quarter c hp hc hb hbyte =
   let p1 = reg_refresh_latch p byte 255 in
   let hp1 : PpuByteValid p1 = reg_refresh_latch_keeps_valid_val p byte 255 hp hbyte in
   let r = bit_and reg 7 in
@@ -447,7 +579,7 @@ reg_write_with_bus_nrom_keeps_valid p reg byte _ _ c hp hc hb hbyte =
       (cond-p p1.warming_up _ _ PcValid
         (hp1, hc, hb)
         (cond-p (differs || ltb 0 ppu2.mask_delay) _ _ PcValid
-          (hp1, hc, hb) (hp1, hc, hb)))
+          (spr_eval_stop_keeps_valid ppu2 want quarter hp1, hc, hb) (hp1, hc, hb)))
       (cond-p (eqb r 3) _ _ PcValid
         (hp1, hc, hb)
         (cond-p (eqb r 4) _ _ PcValid
@@ -465,7 +597,7 @@ pub reg_write_nrom_keeps_valid :
   PpuByteValid p → CartByteValid c → c.board ≡ Board.Nrom → byte < 256 →
   PpuCartNromValid (reg_write p reg byte c).0 (reg_write p reg byte c).1
 reg_write_nrom_keeps_valid p reg byte c hp hc hb hbyte =
-  reg_write_with_bus_nrom_keeps_valid p reg byte byte false c hp hc hb hbyte
+  reg_write_with_bus_nrom_keeps_valid p reg byte byte false 0 c hp hc hb hbyte
 
 -- ---- `ppu_tick` helpers ----
 
@@ -561,104 +693,6 @@ bg_unused_nt_fetch_nrom_keeps_valid p dot c hp hc hb =
   cond-p (eqb (bit_and dot 1) 1) _ _ PcValid
     (bg_bus_ale_nrom_keeps_valid p _ c hp hc hb)
     (bg_bus_read_nrom_keeps_valid p _ c hp hc hb)
-
-spr_inc_oam2_addr_keeps_valid :
-  (p : Ppu) → PpuByteValid p → PpuByteValid (spr_inc_oam2_addr p)
-spr_inc_oam2_addr_keeps_valid p hp =
-  cond-p p.spr.oam2_overflow _ _ PpuByteValid hp hp
-
-spr_clear_step_keeps_valid :
-  (p : Ppu) (dot : ℕ) → PpuByteValid p → PpuByteValid (spr_clear_step p dot)
-spr_clear_step_keeps_valid p dot hp =
-  let s1 = cond (eqb dot 63) (record p { spr = record p.spr { oam2_overflow = false } }) p in
-  let h1 : PpuByteValid s1 = cond-p (eqb dot 63) _ _ PpuByteValid hp hp in
-  let s2 = cond (eqb (bit_and dot 1) 1)
-    (record s1 { spr = record s1.spr { oam_read_latch = 255 } })
-    (let idx = bit_and s1.spr.oam2_addr 31 in
-     let s_w = record s1 {
-       spr = record s1.spr {
-         secondary_oam = set s1.spr.secondary_oam idx 255;
-         oam_read_latch = 255;
-       };
-     } in
-     spr_inc_oam2_addr s_w) in
-  let h2 : PpuByteValid s2 =
-    cond-p (eqb (bit_and dot 1) 1) _ _ PpuByteValid
-      (h1.0, h1.1, h1.2, h1.3, h1.4, omega)
-      (spr_inc_oam2_addr_keeps_valid _
-        (h1.0, h1.1, h1.2, h1.3, byte_list_set s1.spr.secondary_oam _ 255 h1.4 omega, omega)) in
-  cond-p (eqb dot 64) _ _ PpuByteValid h2 h2
-
-spr_eval_step_normal_keeps_valid :
-  (p : Ppu) (dot val : ℕ) → PpuByteValid p → val < 256 →
-  PpuByteValid (spr_eval_step_normal p dot val)
-spr_eval_step_normal_keeps_valid p dot val hp hval =
-  let dst = bit_and p.spr.oam2_addr 31 in
-  let prev = p.oam_addr in
-  let hit = leb val p.scanline && ltb (p.scanline - val) (cond (not (eqb (bit_and p.ctrl 32) 0)) 16 8) in
-  let s1 = record p {
-    spr = record p.spr { secondary_oam = set p.spr.secondary_oam dst val };
-  } in
-  let h1 : PpuByteValid s1 = (hp.0, hp.1, hp.2, hp.3, byte_list_set p.spr.secondary_oam dst val hp.4 hval, hp.5) in
-  cond-p (eqb s1.spr.eval_copy_step 0) _ _ PpuByteValid
-    (cond-p hit _ _ PpuByteValid
-      (let s2 = cond (eqb dot 66) (record s1 { spr = record s1.spr { sprite0_in_next = true } }) s1 in
-       let h2 : PpuByteValid s2 = cond-p (eqb dot 66) _ _ PpuByteValid h1 h1 in
-       spr_inc_oam2_addr_keeps_valid (record s2 { oam_addr = (prev + 1) % 256 }) h2)
-      (let next = bit_and ((prev + 4) % 256) 252 in
-       cond-p (eqb next 0) _ _ PpuByteValid h1 h1))
-    (let s2 = spr_inc_oam2_addr s1 in
-     let h2 : PpuByteValid s2 = spr_inc_oam2_addr_keeps_valid s1 h1 in
-     let s3 = cond s2.spr.oam2_overflow (record s2 { spr = record s2.spr { eval_oam2_full = true } }) s2 in
-     let h3 : PpuByteValid s3 = cond-p s2.spr.oam2_overflow _ _ PpuByteValid h2 h2 in
-     let s4 = cond (ltb s3.spr.eval_copy_step 3)
-       (record s3 { oam_addr = (prev + 1) % 256; spr = record s3.spr { eval_copy_step = (s3.spr.eval_copy_step + 1) % 256 } })
-       (let na = cond hit ((prev + 1) % 256) (bit_and ((prev + 1) % 256) 252) in
-        record s3 { oam_addr = na; spr = record s3.spr { eval_copy_step = 0 } }) in
-     let h4 : PpuByteValid s4 = cond-p (ltb s3.spr.eval_copy_step 3) _ _ PpuByteValid h3 h3 in
-     cond-p (leb 252 prev && ltb s4.oam_addr 4) _ _ PpuByteValid h4 h4)
-
-spr_eval_step_full_keeps_valid :
-  (p : Ppu) (val : ℕ) → PpuByteValid p → PpuByteValid (spr_eval_step_full p val)
-spr_eval_step_full_keeps_valid p val hp =
-  let prev = p.oam_addr in
-  let hit = leb val p.scanline && ltb (p.scanline - val) (cond (not (eqb (bit_and p.ctrl 32) 0)) 16 8) in
-  cond-p (p.spr.eval_oam1_overflow || p.spr.eval_done_mode) _ _ PpuByteValid
-    hp
-    (cond-p (eqb p.spr.eval_copy_step 0) _ _ PpuByteValid
-      (cond-p hit _ _ PpuByteValid
-        hp
-        (let n = bit_and ((prev / 4 + 1) % 256) 63 in
-         cond-p (eqb n 0) _ _ PpuByteValid hp hp))
-      (let s1 = cond (ltb p.spr.eval_copy_step 3)
-         (record p { oam_addr = (prev + 1) % 256; spr = record p.spr { eval_copy_step = (p.spr.eval_copy_step + 1) % 256 } })
-         (let na = cond hit ((prev + 1) % 256) (bit_and ((prev + 1) % 256) 252) in
-          record p { oam_addr = na; spr = record p.spr { eval_copy_step = 0; eval_done_mode = true } }) in
-       let h1 : PpuByteValid s1 = cond-p (ltb p.spr.eval_copy_step 3) _ _ PpuByteValid hp hp in
-       cond-p (leb 252 prev && ltb s1.oam_addr 4) _ _ PpuByteValid h1 h1))
-
-spr_eval_step_keeps_valid :
-  (p : Ppu) (dot : ℕ) → PpuByteValid p → PpuByteValid (spr_eval_step p dot)
-spr_eval_step_keeps_valid p dot hp =
-  let s1 = cond (eqb dot 255) (record p { spr = record p.spr { oam2_overflow = false } }) p in
-  let h1 : PpuByteValid s1 = cond-p (eqb dot 255) _ _ PpuByteValid hp hp in
-  cond-p (eqb (bit_and dot 1) 1) _ _ PpuByteValid
-    (let raw = get_or s1.oam s1.oam_addr 0 in
-     let hraw : raw < 256 = h1.3 s1.oam_addr in
-     let val = cond (eqb (bit_and s1.oam_addr 3) 2) (bit_and raw 227) raw in
-     let hval : val < 256 =
-       cond-p (eqb (bit_and s1.oam_addr 3) 2) _ _ Lt256
-         (bit_and_lt_left raw 227 256 hraw) hraw in
-     let h2 : PpuByteValid (record s1 { spr = record s1.spr { oam_read_latch = val } }) =
-       (h1.0, h1.1, h1.2, h1.3, h1.4, hval) in
-     cond-p (eqb dot 256) _ _ PpuByteValid h2 h2)
-    (let val = s1.spr.oam_read_latch in
-     let latched = get_or s1.spr.secondary_oam (bit_and s1.spr.oam2_addr 31) 0 in
-     let hlat : latched < 256 = h1.4 (bit_and s1.spr.oam2_addr 31) in
-     let h2 = cond-p (s1.spr.eval_oam1_overflow || s1.spr.eval_oam2_full) _ _ PpuByteValid
-       (spr_eval_step_full_keeps_valid (record s1 { spr = record s1.spr { oam_read_latch = latched } }) val (h1.0, h1.1, h1.2, h1.3, h1.4, hlat))
-       (spr_eval_step_normal_keeps_valid s1 dot val h1 h1.5) in
-     cond-p (eqb dot 256) _ _ PpuByteValid h2 h2)
 
 spr_load_slot_keeps_valid :
   (p : Ppu) (slot : ℕ) (empty : Bool) (attr x : ℕ) →
@@ -882,7 +916,8 @@ ppu_tick_visible_rest_nrom_keeps_valid rendering dot p2 c1 hp hc hb =
      let hf = bg_fetch_step_nrom_keeps_valid (bg_shift p2) dot c1 hp hc hb in
      let hp3 = cond-p (leb dot 64) _ _ PpuByteValid
        (spr_clear_step_keeps_valid f.0 dot hf.0)
-       (spr_eval_step_keeps_valid f.0 dot hf.0) in
+       (cond-p (ppu_turning_off f.0) _ _ PpuByteValid hf.0
+         (spr_eval_step_keeps_valid f.0 dot hf.0)) in
      (hp3, hf.1, hf.2))
     (hp, hc, hb)
 
@@ -915,7 +950,7 @@ ppu_tick_visible_else_nrom_keeps_valid rendering dot p1 c1 vid hp hc hb =
        cond-p (eqb dot 257) _ _ (λ (q : Ppu × Video). PpuByteValid q.0) hp
          (cond-p (eqb dot 258) _ _ (λ (q : Ppu × Video). PpuByteValid q.0) hp hp) in
      cond-p rendering _ _ PcvValid
-       (let p2 = record f1.0 { oam_addr = 0 } in
+       (let p2 = record f1.0 { oam_addr = spr_fetch_oam_addr f1.0 dot } in
         let hf = spr_fetch_step_nrom_keeps_valid p2 dot c1 hf1 hc hb in
         (cond-p (eqb dot 257) _ _ PpuByteValid hf.0 hf.0, hf.1, hf.2))
        (hf1, hc, hb))
@@ -1020,7 +1055,7 @@ ppu_tick_pre_render_nrom_keeps_valid p dot c hp hc hb =
         let hp4 = cond-p (eqb dot 64 || eqb dot 256) _ _ PpuByteValid hp3 hp3 in
         (hp4, hf.1, hf.2))
        (cond-p (leb 257 dot && leb dot 320) _ _ PcValid
-         (let p3 = record r_d0.0 { oam_addr = 0 } in
+         (let p3 = record r_d0.0 { oam_addr = spr_fetch_oam_addr r_d0.0 dot } in
           let hf = spr_fetch_step_nrom_keeps_valid p3 dot r_d0.1 hd0.0 hd0.1 hd0.2 in
           let hp4 = cond-p (eqb dot 257) _ _ PpuByteValid hf.0 hf.0 in
           (cond-p (leb 280 dot && leb dot 304) _ _ PpuByteValid hp4 hp4, hf.1, hf.2))

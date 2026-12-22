@@ -27,6 +27,8 @@ from Rattle.ppu.crate.needs use
     sprites-apply_counting_reset-loop-i-preserved-goal,
     sprites-apply_oam_corruption-loop-i-preserved-goal,
     sprites-apply_oam_corruption-returns-clause-sem-goal,
+    sprites-eval_cut-returns-clause-sem-goal,
+    sprites-eval_stop-returns-clause-sem-goal,
     sprites-fetch_step-returns-clause-sem-goal,
     sprites-sample_pixel-loop-i-preserved-goal,
     sprites-sample_pixel-returns-clause-sem-goal,
@@ -138,14 +140,23 @@ from Rattle.ppu.specs.Ppu use
     step_pending_ppudata_d0
 from Rattle.ppu.specs.Registers use decay_steps, refresh_age_steps, reg_tick_decay
 from Rattle.ppu.specs.Sprites use
+    ppu_turning_off,
     spr_apply_counting_reset,
     spr_apply_oam_corruption,
     spr_clear_step,
     spr_copy_oam_row0,
     spr_corrupt_steps,
     spr_counting_reset_steps,
+    spr_eval_cut,
+    spr_eval_off,
     spr_eval_step,
+    spr_eval_step_full,
+    spr_eval_step_normal,
+    spr_eval_stop,
+    spr_fetch_oam_addr,
     spr_fetch_step,
+    spr_in_range,
+    spr_inc_oam2_addr,
     spr_sample_pixel,
     spr_sample_steps,
     spr_shift_all,
@@ -264,6 +275,127 @@ pub background-fetch_step-returns-clause-sem {𝓁} : background-fetch_step-retu
 background-fetch_step-returns-clause-sem known =
   let b_lt : bit_and known.args.dot 7 < 8 = omega (bit_and-le_right known.args.dot 7) in
   grind (default_tactic, b_lt)
+
+cond-p : {A : Type 0} (b : Bool) (x y : A) (P : A → Type 0) → P x → P y → P (cond b x y)
+cond-p true _ _ _ px _ = px
+cond-p false _ _ _ _ py = py
+
+-- `q` differs from `p` only in OAMADDR, the evaluation's own state and its overflow flag.
+abbrev eval-part : Ppu → Ppu → Ppu
+eval-part p q =
+  record p { oam_addr = q.oam_addr; spr = q.spr; sprite_overflow_pending = q.sprite_overflow_pending }
+
+abbrev EvalOnly : Ppu → Ppu → Type 0
+EvalOnly p q = q ≡ eval-part p q
+
+eval-only-trans : (p q r : Ppu) → EvalOnly p q → EvalOnly q r → EvalOnly p r
+eval-only-trans p q r hq hr = hr ∙ ap (λ z. eval-part z r) hq
+
+inc-oam2-eval-only : (p : Ppu) → EvalOnly p (spr_inc_oam2_addr p)
+inc-oam2-eval-only p = cond-p p.spr.oam2_overflow _ _ (EvalOnly p) refl refl
+
+eval-normal-only : (p : Ppu) (dot val : ℕ) → EvalOnly p (spr_eval_step_normal p dot val)
+eval-normal-only p dot val =
+  let hit = spr_in_range p.scanline val p.ctrl in
+  let s1 = record p { spr = record p.spr { secondary_oam = set p.spr.secondary_oam (bit_and p.spr.oam2_addr 31) val } } in
+  cond-p (eqb s1.spr.eval_copy_step 0) _ _ (EvalOnly p)
+    (cond-p hit _ _ (EvalOnly p)
+      (let s2 = cond (eqb dot 66) (record s1 { spr = record s1.spr { sprite0_in_next = true } }) s1 in
+       let h2 : EvalOnly p s2 = cond-p (eqb dot 66) _ _ (EvalOnly p) refl refl in
+       let s3 = record s2 { oam_addr = (p.oam_addr + 1) % 256 } in
+       let h3 : EvalOnly p s3 = eval-only-trans p s2 _ h2 refl in
+       let h4 : EvalOnly p (spr_inc_oam2_addr s3) = eval-only-trans p s3 _ h3 (inc-oam2-eval-only s3) in
+       eval-only-trans p (spr_inc_oam2_addr s3) _ h4 refl)
+      (let next = bit_and ((p.oam_addr + 4) % 256) 252 in
+       cond-p (eqb next 0) _ _ (EvalOnly p) refl refl))
+    (let s2 = spr_inc_oam2_addr s1 in
+     let h2 : EvalOnly p s2 = eval-only-trans p s1 _ refl (inc-oam2-eval-only s1) in
+     let s3 = cond s2.spr.oam2_overflow (record s2 { spr = record s2.spr { eval_oam2_full = true } }) s2 in
+     let h3 : EvalOnly p s3 =
+       cond-p s2.spr.oam2_overflow _ _ (EvalOnly p) (eval-only-trans p s2 _ h2 refl) h2 in
+     let s4 = cond (ltb s3.spr.eval_copy_step 3)
+       (record s3 { oam_addr = (p.oam_addr + 1) % 256; spr = record s3.spr { eval_copy_step = (s3.spr.eval_copy_step + 1) % 256 } })
+       (let na = cond hit ((p.oam_addr + 1) % 256) (bit_and ((p.oam_addr + 1) % 256) 252) in
+        record s3 { oam_addr = na; spr = record s3.spr { eval_copy_step = 0 } }) in
+     let h4 : EvalOnly p s4 =
+       cond-p (ltb s3.spr.eval_copy_step 3) _ _ (EvalOnly p)
+         (eval-only-trans p s3 _ h3 refl) (eval-only-trans p s3 _ h3 refl) in
+     cond-p (leb 252 p.oam_addr && ltb s4.oam_addr 4) _ _ (EvalOnly p)
+       (eval-only-trans p s4 _ h4 refl) h4)
+
+eval-full-only : (p : Ppu) (val : ℕ) → EvalOnly p (spr_eval_step_full p val)
+eval-full-only p val =
+  let prev = p.oam_addr in
+  let hit = spr_in_range p.scanline val p.ctrl in
+  cond-p (p.spr.eval_oam1_overflow || p.spr.eval_done_mode) _ _ (EvalOnly p)
+    refl
+    (cond-p (eqb p.spr.eval_copy_step 0) _ _ (EvalOnly p)
+      (cond-p hit _ _ (EvalOnly p)
+        refl
+        (let n = bit_and ((prev / 4 + 1) % 256) 63 in
+         cond-p (eqb n 0) _ _ (EvalOnly p) refl refl))
+      (let s1 = cond (ltb p.spr.eval_copy_step 3)
+         (record p { oam_addr = (prev + 1) % 256; spr = record p.spr { eval_copy_step = (p.spr.eval_copy_step + 1) % 256 } })
+         (let na = cond hit ((prev + 1) % 256) (bit_and ((prev + 1) % 256) 252) in
+          record p { oam_addr = na; spr = record p.spr { eval_copy_step = 0; eval_done_mode = true } }) in
+       let h1 : EvalOnly p s1 = cond-p (ltb p.spr.eval_copy_step 3) _ _ (EvalOnly p) refl refl in
+       cond-p (leb 252 prev && ltb s1.oam_addr 4) _ _ (EvalOnly p)
+         (eval-only-trans p s1 _ h1 refl) h1))
+
+eval-step-only : (p : Ppu) (dot : ℕ) → EvalOnly p (spr_eval_step p dot)
+eval-step-only p dot =
+  let s1 = cond (eqb dot 255) (record p { spr = record p.spr { oam2_overflow = false } }) p in
+  let h1 : EvalOnly p s1 = cond-p (eqb dot 255) _ _ (EvalOnly p) refl refl in
+  let raw = get_or s1.oam s1.oam_addr 0 in
+  let read = cond (eqb (bit_and s1.oam_addr 3) 2) (bit_and raw 227) raw in
+  let s2 = record s1 { spr = record s1.spr { oam_read_latch = read } } in
+  let h2 : EvalOnly p s2 = eval-only-trans p s1 _ h1 refl in
+  let sf = record s1 { spr = record s1.spr { eval_from = s1.oam_addr } } in
+  let hf : EvalOnly p sf = eval-only-trans p s1 _ h1 refl in
+  let val = s1.spr.oam_read_latch in
+  let latched = get_or s1.spr.secondary_oam (bit_and s1.spr.oam2_addr 31) 0 in
+  let sl = record sf { spr = record sf.spr { oam_read_latch = latched } } in
+  let hl : EvalOnly p sl = eval-only-trans p sf _ hf refl in
+  let s3 = cond (s1.spr.eval_oam1_overflow || s1.spr.eval_oam2_full)
+    (spr_eval_step_full sl val) (spr_eval_step_normal sf dot val) in
+  let h3 : EvalOnly p s3 =
+    cond-p (s1.spr.eval_oam1_overflow || s1.spr.eval_oam2_full) _ _ (EvalOnly p)
+      (eval-only-trans p sl _ hl (eval-full-only sl val))
+      (eval-only-trans p sf _ hf (eval-normal-only sf dot val)) in
+  cond-p (eqb (bit_and dot 1) 1) _ _ (EvalOnly p)
+    (cond-p (eqb dot 256) _ _ (EvalOnly p) (eval-only-trans p s2 _ h2 refl) h2)
+    (cond-p (eqb dot 256) _ _ (EvalOnly p) (eval-only-trans p s3 _ h3 refl) h3)
+
+eval-cut-only : (p : Ppu) (quarter : ℕ) → EvalOnly p (spr_eval_cut p quarter)
+unfolding spr_eval_cut
+eval-cut-only p quarter =
+  let even = eqb (bit_and p.dot 1) 0 in
+  let late = eqb quarter 3 in
+  let p1 = cond (even && late) (spr_eval_step p p.dot) p in
+  let h1 : EvalOnly p p1 = cond-p (even && late) _ _ (EvalOnly p) (eval-step-only p p.dot) refl in
+  cond-p ((even && late) || (not even && eqb quarter 0 && ltb 65 p.dot)) _ _ (EvalOnly p)
+    (eval-only-trans p p1 _ h1 refl)
+    (cond-p (even || late) _ _ (EvalOnly p) (eval-only-trans p p1 _ h1 refl) h1)
+
+eval-off-only : (p : Ppu) (quarter : ℕ) → EvalOnly p (spr_eval_off p quarter)
+unfolding spr_eval_off
+eval-off-only p quarter =
+  let t = region_timing p.region in
+  let visible = ltb p.scanline t.visible_lines in
+  let p1 = cond visible (spr_eval_cut p quarter) p in
+  let h1 : EvalOnly p p1 = cond-p visible _ _ (EvalOnly p) (eval-cut-only p quarter) refl in
+  cond-p (eqb p.dot 256 && eqb quarter 3 && (visible || eqb p.scanline t.pre_render_line)) _ _ (EvalOnly p)
+    (eval-only-trans p p1 _ h1 refl) h1
+
+pub sprites-eval_cut-returns-clause-sem {𝓁} : sprites-eval_cut-returns-clause-sem-goal {𝓁}
+unfolding spr_eval_cut
+sprites-eval_cut-returns-clause-sem known = grind (default_tactic)
+
+pub sprites-eval_stop-returns-clause-sem {𝓁} : sprites-eval_stop-returns-clause-sem-goal {𝓁}
+unfolding spr_eval_off
+sprites-eval_stop-returns-clause-sem known =
+  let only = eval-off-only known.args.ppu.old known.args.quarter in
+  grind (default_tactic, only)
 
 pub sprites-fetch_step-returns-clause-sem {𝓁} : sprites-fetch_step-returns-clause-sem-goal {𝓁}
 sprites-fetch_step-returns-clause-sem known =
@@ -570,7 +702,8 @@ abbrev tv-rest : Bool → ℕ → Ppu → Cart → (Ppu × Cart)
 tv-rest rendering dot p2 c1 =
   cond rendering
     (let f = bg_fetch_step (bg_shift p2) dot c1 in
-     let p3 = cond (leb dot 64) (spr_clear_step f.0 dot) (spr_eval_step f.0 dot) in
+     let p3 = cond (leb dot 64) (spr_clear_step f.0 dot)
+       (cond (ppu_turning_off f.0) f.0 (spr_eval_step f.0 dot)) in
      let r7 = eqb p2.ppudata_read_pending 1 || eqb p2.ppudata_read_pending 7 in
      let p4 = record p3 { v = cond (eqb dot 256 && not r7) (increment_y_v p3.v) p3.v } in
      (p4, f.1))
@@ -585,7 +718,7 @@ tv-from-d0-else rendering dot p1 c1 vid =
          (ppu_flush_pixel p1 p1.scanline 255 vid)
          (p1, vid)) in
      cond rendering
-       (let p2 = record f1.0 { oam_addr = 0 } in
+       (let p2 = record f1.0 { oam_addr = spr_fetch_oam_addr f1.0 dot } in
         let f = spr_fetch_step p2 dot c1 in
         let p3 = cond (eqb dot 257) (copy_horizontal f.0) f.0 in
         (p3, f.1, f1.1))
@@ -1057,7 +1190,7 @@ impl-Ppu-write_with_bus-returns-clause-keeps_board known =
   let ec = ap (λ (q : Ppu × Cart). q.1) known.write_with_bus.ensures.sem in
   subst (keeps_board known.args.cart.old) (sym ec)
     (ppu_write_with_bus_keeps_board known.args.self.old known.args.reg known.args.«data»
-       known.args.prev_bus known.args.early_dot known.args.cart.old)
+       known.args.prev_bus known.args.early_dot known.args.quarter known.args.cart.old)
 
 -- ---- Savestate codec goal proofs ----
 
@@ -1253,7 +1386,7 @@ impl-Ppu-tick_pre_render-returns-clause-sem known =
     (p5, f.1) in
   let r257 : (Ppu × Cart) =
     let r7 = eqb p2.ppudata_read_pending 1 || eqb p2.ppudata_read_pending 7 in
-    let p3 = record p2 { oam_addr = 0 } in
+    let p3 = record p2 { oam_addr = spr_fetch_oam_addr p2 dot } in
     let f = spr_fetch_step p3 dot c1 in
     let p4 = cond (eqb dot 257) (copy_horizontal f.0) f.0 in
     let p5 = cond (leb 280 dot && leb dot 304) (apply_copy_vertical r7 p4) p4 in
@@ -1417,7 +1550,7 @@ state-save_spr-returns-clause-codec known =
         known.loop-i.invariant.1, hti,
         he5, he4, he3, he2, he1,
         known.put_u16.ensures.codec,
-        known.push-5.ensures.value, known.push-4.ensures.value, known.push-3.ensures.value,
+        known.push-6.ensures.value, known.push-5.ensures.value, known.push-4.ensures.value, known.push-3.ensures.value,
         known.put_bool-5.ensures.codec, known.put_bool-4.ensures.codec, known.put_bool-3.ensures.codec, known.put_bool-2.ensures.codec,
         known.push-2.ensures.value,
         known.put_bool.ensures.codec,
@@ -1475,6 +1608,7 @@ state-load_spr-returns-clause-codec known =
   let le7 = step-ok-le ppu_get_bool known.get_bool-eval_done_mode.ensures.codec known.in_ok-eval_done_mode.is in
   let le8 = step-ok-le ppu_get_bool known.get_bool-sprite0_in_next.ensures.codec known.in_ok-sprite0_in_next.is in
   let le9 = step-ok-le ppu_get_u8 known.get_u8-oam_read_latch.ensures.codec known.in_ok-oam_read_latch.is in
+  let le9f = step-ok-le ppu_get_u8 known.get_u8-eval_from.ensures.codec known.in_ok-eval_from.is in
   let le10 = step-ok-le ppu_get_u8 known.get_u8-fetch_pat_lo.ensures.codec known.in_ok-fetch_pat_lo.is in
   let le11 = step-ok-le ppu_get_u8 known.get_u8-fetch_pat_hi.ensures.codec known.in_ok-fetch_pat_hi.is in
   let le12 = step-ok-le ppu_get_u16 known.get_u16-fetch_addr_lo.ensures.codec known.in_ok-fetch_addr_lo.is in
@@ -1493,6 +1627,7 @@ state-load_spr-returns-clause-codec known =
     ∙ bind-ok-step ppu_get_bool _ known.get_bool-eval_done_mode.ensures.codec known.in_ok-eval_done_mode.is
     ∙ bind-ok-step ppu_get_bool _ known.get_bool-sprite0_in_next.ensures.codec known.in_ok-sprite0_in_next.is
     ∙ bind-ok-step ppu_get_u8 _ known.get_u8-oam_read_latch.ensures.codec known.in_ok-oam_read_latch.is
+    ∙ bind-ok-step ppu_get_u8 _ known.get_u8-eval_from.ensures.codec known.in_ok-eval_from.is
     ∙ bind-ok-step ppu_get_u8 _ known.get_u8-fetch_pat_lo.ensures.codec known.in_ok-fetch_pat_lo.is
     ∙ bind-ok-step ppu_get_u8 _ known.get_u8-fetch_pat_hi.ensures.codec known.in_ok-fetch_pat_hi.is
     ∙ bind-ok-step ppu_get_u16 _ known.get_u16-fetch_addr_lo.ensures.codec known.in_ok-fetch_addr_lo.is
@@ -1504,7 +1639,7 @@ state-load_spr-returns-clause-codec known =
     ∙ decode-bind-ok (decode_bools 8) _ _ _ _ hbi
     ∙ decode-bind-ok (decode_bools 8) _ _ _ _ hbj
     ∙ bind-ok-step ppu_get_bool _ known.get_bool-counting_reset_pending.ensures.codec known.in_ok-counting_reset_pending.is in
-  (omega (le1, le2, le3, le4, le5, le6, le7, le8, le9, le10, le11, le12, le13, le14, le15, le16, le17, known.loop-i.invariant.4, known.loop-j.invariant.4),
+  (omega (le1, le2, le3, le4, le5, le6, le7, le8, le9, le9f, le10, le11, le12, le13, le14, le15, le16, le17, known.loop-i.invariant.4, known.loop-j.invariant.4),
    (subst (λ r. decode_step ppu_get_bool known.args.data.now known.loop-j.pos known.args.pos.new r) known.in_ok-counting_reset_pending.is known.get_bool-counting_reset_pending.ensures.codec).1,
    heq)
 
