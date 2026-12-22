@@ -37,7 +37,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `paged_write`, `paged_low`, `paged_rambo`, `paged_irq` and `paged_key`, `ntbank` with `ntbank_write`, `ntbank_n163`, `ntbank_vrc6` and `ntbank_flash`,
   `fcg` with `fcg_serial`, `mmc3x` with `mmc3x_write`, `multi` with `multi_write`,
   `disk` with `disk_write`, `menu` with `menu_write`, `outer` with `outer_write`, `mmc3multi` with `mmc3multi_write`,
-  `mmc3port` with `mmc3port_write`, `mmc3clone` with `mmc3clone_write`, `jy` with `jy_units`, `vrcclone` with
+  `mmc3port` with `mmc3port_write`, `mmc3clone` with `mmc3clone_write`, `jy` with `jy_units` and `jy_mmc3`, `vrcclone` with
   `vrcclone_write`, `mmc3ext` with `mmc3ext_write`,
   `counted` with `counted_write`, `autochr` with `autochr_write` and `microwire`,
   `mmc1multi` with `mmc1multi_write`,

@@ -1,0 +1,111 @@
+//! Mapper 394, Realtec's HSK007: a multicart whose chip is an MMC3 for some games and J.Y. Company's for
+//! the others. https://www.nesdev.org/wiki/NES_2.0_Mapper_394
+//!
+//! | Register | Bits |
+//! |---|---|
+//! | `mode`, $5009 | 0 and 1: PRG A18 and A19, and CHR's with submapper 0; 1 and 2: CHR A19 and A18 with submapper 1; 3 and 4: 0 BNROM, 1 MMC3, 2 and 3 J.Y. |
+//! | `outer`, $500B | 1 and 2: PRG A15 and A16 of BNROM; 3: PRG A17, unless bit 4 leaves it to the MMC3; 6: CHR A17, unless bit 7 does |
+//!
+//! UNPINNED: which addresses reach the two registers (the page only knows that A3 has to be high; here A15 to A11,
+//! A3, A1 and A0 count); that each chip keeps its registers while the other is in place, and counts; that
+//! BNROM takes its CHR and its nametables from the MMC3; and that the button starts it again.
+#![dialect(Rust)]
+
+use super::bank_offset;
+use super::jy::{Jy, JyKind, chr_outer, prg_outer};
+
+const PRG_8K: usize = 8192;
+
+impl Jy {
+    pub fn is_394(&self) -> bool
+        ensures sem { result ≡ specs.jy_is_394 self.now.kind }
+    {
+        match self.kind {
+            JyKind::M394 | JyKind::M394Split => true,
+            _ => false,
+        }
+    }
+
+    /// Whether 394 has its MMC3 in place, or the BNROM that shares its CHR.
+    pub fn on_mmc3(&self) -> bool
+        ensures sem { result ≡ specs.jy_on_mmc3 self.now }
+    {
+        self.is_394() && (self.mode & 0x10) == 0
+    }
+
+    /// The register that has the lines above the chip's: $D003, or 394's $5009.
+    pub fn lines(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.jy_lines self.now }
+    {
+        if self.is_394() { self.mode as usize } else { self.reg(7) }
+    }
+
+    pub fn write_lines(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.jy_write_lines self.old addr «data» }
+    {
+        if self.is_394() {
+            match addr & 0xF80B {
+                0x5009 => self.mode = data,
+                0x500B => self.outer = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// The 8 KiB page that the MMC3 asks for in slot `s` of $8000-$FFFF, with every line of the fixed ones high.
+    fn mmc3_asks(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.jy_mmc3_asks self.now s }
+    {
+        let swapped = (self.mmc3.bank_select & 0x40) != 0;
+        if s == 1 {
+            self.mmc3.bank(7)
+        } else if s == 3 {
+            255
+        } else if (s == 2) == swapped {
+            self.mmc3.bank(6)
+        } else {
+            254
+        }
+    }
+
+    /// The page in slot `s` with an MMC3 or a BNROM in place.
+    fn mmc3_page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.jy_mmc3_page self.now s }
+    {
+        let outer = self.outer as usize;
+        let bnrom = (self.mode & 0x08) == 0;
+        let asked = if bnrom { ((outer & 0x06) << 1) + s } else { self.mmc3_asks(s) };
+        let page = if !bnrom && (outer & 0x10) != 0 {
+            asked & 0x1F
+        } else {
+            (asked & 0x0F) | ((outer & 0x08) << 1)
+        };
+        page | prg_outer(self.kind, self.lines())
+    }
+
+    pub fn mmc3_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.jy_mmc3_read self.now prg.now prg_ram.now addr }
+    {
+        if addr < 0x8000 {
+            self.mmc3.cpu_read(prg, prg_ram, addr)
+        } else if prg.is_empty() {
+            None
+        } else {
+            let page = self.mmc3_page(((addr >> 13) & 0x03) as usize);
+            Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+        }
+    }
+
+    /// The 1 KiB page of CHR for `addr` with an MMC3 or a BNROM in place.
+    pub fn mmc3_tile(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.jy_mmc3_tile self.now addr }
+    {
+        let outer = self.outer as usize;
+        let asked = self.mmc3.chr_bank(addr);
+        let page = if (outer & 0x80) != 0 { asked & 0xFF } else { (asked & 0x7F) | ((outer & 0x40) << 1) };
+        page | chr_outer(self.kind, self.lines())
+    }
+}

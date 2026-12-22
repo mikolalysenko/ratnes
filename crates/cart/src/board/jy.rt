@@ -9,11 +9,14 @@
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_386, https://www.nesdev.org/wiki/NES_2.0_Mapper_387
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_388, https://www.nesdev.org/wiki/NES_2.0_Mapper_397
 //!
+//! 394 can be this chip or an MMC3: `jy_mmc3.rt`. https://www.nesdev.org/wiki/NES_2.0_Mapper_394
+//!
 //! https://www.nesdev.org/wiki/NES_2.0_Mapper_421 only names the board of 421 (SC871115C): its $D003 and that the multiplier
 //! answers are what other emulators' answers to test images look like from the outside. UNPINNED: both.
 #![dialect(Rust)]
 
 use super::jy_units::{JyCalc, JyIrq};
+use super::mmc3::Mmc3;
 use super::{Arrangement, bank_offset, ciram_index, read_chr, read_prg_ram, write_chr, write_prg_ram};
 
 const PRG_8K: usize = 8192;
@@ -34,6 +37,9 @@ pub enum JyKind {
     M388,
     M397,
     M421,
+    M394,
+    /// Submapper 1 of 394, whose CHR A18 has a bit of its own.
+    M394Split,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,11 +55,15 @@ pub struct Jy {
     pub latches: u8,
     pub timer: JyIrq,
     pub calc: JyCalc,
+    /// 394 alone: $5009, which chip is in place and the lines above both; $500B, more of an MMC3's lines.
+    pub mode: u8,
+    pub outer: u8,
+    pub mmc3: Mmc3,
 }
 
 /// The board for a mapper number, or `None` if it isn't one of these.
-pub fn jy_kind(mapper: u16) -> Option<JyKind>
-    ensures sem { result ≡ specs.jy_kind mapper }
+pub fn jy_kind(mapper: u16, submapper: u8) -> Option<JyKind>
+    ensures sem { result ≡ specs.jy_kind mapper submapper }
 {
     match mapper {
         35 | 209 | 211 => Some(JyKind::M209),
@@ -67,6 +77,7 @@ pub fn jy_kind(mapper: u16) -> Option<JyKind>
         386 => Some(JyKind::M386),
         387 => Some(JyKind::M387),
         388 => Some(JyKind::M388),
+        394 => Some(if submapper == 1 { JyKind::M394Split } else { JyKind::M394 }),
         397 => Some(JyKind::M397),
         421 => Some(JyKind::M421),
         _ => None,
@@ -85,14 +96,14 @@ fn prg_inner(kind: JyKind, outer: usize) -> usize
     }
 }
 
-/// The PRG bank, of 8 KiB, at which $D003 has the outer bank start.
-fn prg_outer(kind: JyKind, outer: usize) -> usize
+/// The PRG bank, of 8 KiB, at which $D003, or 394's $5009, has the outer bank start.
+pub fn prg_outer(kind: JyKind, outer: usize) -> usize
     ensures sem { result ≡ specs.jy_prg_outer kind outer }
 {
     let split = ((outer >> 1) & 0x01) | ((outer >> 2) & 0x02);
     match kind {
         JyKind::M209 | JyKind::M90 => (outer & 0x06) << 5,
-        JyKind::M281 => (outer & 0x03) << 5,
+        JyKind::M281 | JyKind::M394 | JyKind::M394Split => (outer & 0x03) << 5,
         JyKind::M282 | JyKind::M358 | JyKind::M397 => (outer & 0x06) << 4,
         JyKind::M421 => if (outer & 0x04) != 0 { 0x40 } else { (outer & 0x02) << 4 },
         JyKind::M295 => (outer & 0x07) << 4,
@@ -108,7 +119,7 @@ fn chr_inner(kind: JyKind, outer: usize) -> usize
     ensures sem { result ≡ specs.jy_chr_inner kind outer }
 {
     match kind {
-        JyKind::M281 => 0xFF,
+        JyKind::M281 | JyKind::M394 | JyKind::M394Split => 0xFF,
         JyKind::M295 | JyKind::M397 => 0x7F,
         JyKind::M421 => 0x1FF,
         _ => if (outer & 0x20) != 0 { 0x1FF } else { 0xFF },
@@ -128,12 +139,13 @@ fn chr_a19(kind: JyKind, outer: usize) -> usize
     }
 }
 
-/// The CHR bank, of 1 KiB, at which $D003 has the outer bank start.
-fn chr_outer(kind: JyKind, outer: usize) -> usize
+/// The CHR bank, of 1 KiB, at which $D003, or 394's $5009, has the outer bank start.
+pub fn chr_outer(kind: JyKind, outer: usize) -> usize
     ensures sem { result ≡ specs.jy_chr_outer kind outer }
 {
     match kind {
-        JyKind::M281 | JyKind::M421 => (outer & 0x03) << 8,
+        JyKind::M281 | JyKind::M421 | JyKind::M394 => (outer & 0x03) << 8,
+        JyKind::M394Split => ((outer & 0x02) << 8) | ((outer & 0x04) << 6),
         JyKind::M295 | JyKind::M397 => (outer & 0x07) << 7,
         _ => {
             let a18 = if (outer & 0x20) != 0 { 0 } else { outer & 0x01 };
@@ -163,6 +175,10 @@ impl Jy {
             latches: 0,
             timer: JyIrq::new(),
             calc: JyCalc::new(),
+            // The page's values at power-on: an MMC3 in the last of the outer banks.
+            mode: 0x0F,
+            outer: 0x90,
+            mmc3: Mmc3::new(),
         }
     }
 
@@ -202,7 +218,8 @@ impl Jy {
         ensures sem { result ≡ specs.jy_wired self.now addr }
     {
         match self.kind {
-            JyKind::M209 | JyKind::M90 | JyKind::M358 | JyKind::M421 => addr,
+            // UNPINNED for 394, whose page doesn't say.
+            JyKind::M209 | JyKind::M90 | JyKind::M358 | JyKind::M421 | JyKind::M394 | JyKind::M394Split => addr,
             _ => addr & 0xF7FF,
         }
     }
@@ -272,7 +289,7 @@ impl Jy {
             } else {
                 self.prg_low()
             };
-            let bank = (window & prg_inner(self.kind, self.reg(7))) | prg_outer(self.kind, self.reg(7));
+            let bank = (window & prg_inner(self.kind, self.lines())) | prg_outer(self.kind, self.lines());
             Some(prg[bank_offset(prg.len(), PRG_8K, bank, addr)])
         }
     }
@@ -295,7 +312,9 @@ impl Jy {
     pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
         ensures sem { result ≡ specs.jy_cpu_read self.now prg.now prg_ram.now addr }
     {
-        if addr >= 0x8000 {
+        if self.on_mmc3() {
+            self.mmc3_read(prg, prg_ram, addr)
+        } else if addr >= 0x8000 {
             self.read_rom(prg, addr)
         } else if addr >= 0x6000 {
             if self.has(4, 0x80) { self.read_rom(prg, addr) } else { read_prg_ram(prg_ram, addr) }
@@ -343,11 +362,16 @@ impl Jy {
         ensures sem_ram { prg_ram.new ≡ specs.jy_cpu_write_ram self.old prg_ram.old addr «data» }
         ensures sem_board { self.new ≡ specs.jy_cpu_write_board self.old addr «data» }
     {
-        if addr >= 0x6000 && addr < 0x8000 && !self.has(4, 0x80) {
-            write_prg_ram(prg_ram, addr, data);
+        if self.on_mmc3() {
+            self.mmc3.cpu_write(prg_ram, addr, data);
+        } else {
+            if addr >= 0x6000 && addr < 0x8000 && !self.has(4, 0x80) {
+                write_prg_ram(prg_ram, addr, data);
+            }
+            self.timer.clock(3);
+            self.write_reg(addr, data);
         }
-        self.timer.clock(3);
-        self.write_reg(addr, data);
+        self.write_lines(addr, data);
     }
 
     // ---- CHR and nametables ----
@@ -375,13 +399,19 @@ impl Jy {
     fn chr_placed(&self, bank: usize) -> usize
         ensures sem { result ≡ specs.jy_chr_placed self.now bank }
     {
-        let outer = self.reg(7);
+        let outer = self.lines();
         (bank & chr_inner(self.kind, outer)) | chr_outer(self.kind, outer)
     }
 
     /// The CHR bank of 1 KiB for an address below $2000.
     fn chr_page(&self, addr: u16) -> usize
         ensures sem { result ≡ specs.jy_chr_page self.now addr }
+    {
+        if self.on_mmc3() { self.mmc3_tile(addr) } else { self.own_page(addr) }
+    }
+
+    fn own_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.jy_own_page self.now addr }
     {
         let slot = ((addr >> 10) & 0x07) as usize;
         let index = self.chr_index(slot);
@@ -402,7 +432,7 @@ impl Jy {
     {
         match self.kind {
             JyKind::M90 | JyKind::M388 => false,
-            _ => true,
+            _ => !self.on_mmc3(),
         }
     }
 
@@ -452,12 +482,12 @@ impl Jy {
         }
     }
 
-    /// CHR RAM takes writes only with bit 6 of $D002 set.
+    /// CHR RAM takes writes only with bit 6 of $D002 set, but for an MMC3's.
     pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
         ensures sem { chr_ram.new ≡ specs.jy_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
     {
         let table = ((addr >> 10) & 0x03) as usize;
-        if self.has(6, 0x40) {
+        if self.on_mmc3() || self.has(6, 0x40) {
             if addr < 0x2000 {
                 write_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr, data);
             } else if self.rom_table(table) {
@@ -493,6 +523,7 @@ impl Jy {
         ensures sem { self.new ≡ specs.jy_ppu_addr self.old addr }
     {
         self.timer.watch(addr);
+        self.mmc3.ppu_addr(addr);
     }
 
     pub fn cpu_clock(&mut self)
@@ -500,17 +531,33 @@ impl Jy {
     {
         self.timer.clock(0);
         self.calc.clock();
+        self.mmc3.cpu_clock();
     }
 
     pub fn irq(&self) -> bool
         ensures sem { result ≡ specs.jy_irq self.now }
     {
-        self.timer.pending
+        if self.on_mmc3() { self.mmc3.irq() } else { self.timer.pending }
+    }
+
+    /// The button, which only 394 is taken to hear, as FCEUmm has it. UNPINNED.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.jy_reset self.old }
+    {
+        if self.is_394() {
+            *self = Jy::new(self.kind);
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.jy_arrangement self.now }
+    {
+        if self.on_mmc3() { self.mmc3.arrangement() } else { self.own_arrangement() }
     }
 
     /// $D001's arrangement, which counts unless the nametables have pages of their own.
-    pub fn arrangement(&self) -> Arrangement
-        ensures sem { result ≡ specs.jy_arrangement self.now }
+    fn own_arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.jy_own_arrangement self.now }
     {
         match self.byte(5) & 0x03 {
             0 => Arrangement::Vertical,

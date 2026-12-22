@@ -508,7 +508,7 @@ tables the PPU's address last lay in), one specification (`specs/Mmc3clone.antt`
 - `tests/test_board_mmc3clone.py`, and `tests/test_t9552.py` for the T9552, check the module against the wiki's
   tables; no test from hardware covers these boards.
 
-## J.Y. Company's ASIC (`crates/cart/src/board/jy.rt`, `jy_units.rt`)
+## J.Y. Company's ASIC (`crates/cart/src/board/jy.rt`, `jy_units.rt`, `jy_mmc3.rt`)
 
 One state (`Jy`: the registers at `$8000-$8003`, `$9000-$9007`, `$A000-$A007`, `$B000-$B007` and `$D000-$D003`, two CHR
 latches, the interrupt counter `JyIrq` and the multiplier `JyCalc`), one specification (`specs/Jy.antt`) and one codec.
@@ -535,7 +535,18 @@ of the PPU or writes of the CPU, up or down. The boards differ in the outer bank
   write counts before it takes effect; that PRG mode 3 also turns round the bank at `$6000`; that the outer CHR bank
   holds for ROM nametables; that 282's CHR A19 is low while the board ignores its bit. The mode that `$C007` configures
   is unknown and does nothing here.
-- `tests/test_board_jy.py` checks the module against the wiki's tables; no test from hardware covers these boards.
+- [394](https://www.nesdev.org/wiki/NES_2.0_Mapper_394), Realtec's HSK007 (`jy_mmc3.rt`), is this chip for some games
+  and an MMC3 for the others. `$5009` chooses between them, or a BNROM, and has PRG and CHR A18 and A19 (submapper 1
+  gives CHR A18 a bit of its own); `$500B` has the MMC3's A17 lines and the BNROM's bank. `$D003` has no outer bank here.
+  `UNPINNED`: the addresses of the two registers beyond "A3 must be set" (here `$5009` and `$500B` under the mask
+  `$F80B`); that each chip keeps its registers, and counts, while the other is in place, where FCEUmm starts it again;
+  that only the chip in place holds the interrupt line; that the BNROM has the MMC3's CHR and nametables; that A11 is
+  wired to J.Y.'s chip; that a reset is as power-on. In 96 random runs FCEUmm showed the same banks and nametables,
+  but for its nametables that stay closed to writes after they have shown CHR ROM. On two lines it differs from the page,
+  which ratnes follows and the runs left alone: with J.Y.'s chip, `$500B` also drives A17 there, and submapper 0 takes
+  CHR A18 from bit 2.
+- `tests/test_board_jy.py` and `tests/test_board_jy_mmc3.py` check the module against the wiki's tables; no test from
+  hardware covers these boards.
 
 ## Around a VRC2 or VRC4 (`crates/cart/src/board/vrcclone.rt`, `vrcclone_write.rt`)
 
@@ -1396,6 +1407,7 @@ These do, in `Cart::reset`:
 | [116](https://www.nesdev.org/wiki/INES_Mapper_116), submapper 3 | Any reset | Shows the next game, with the MMC3 in place |
 | [269](https://www.nesdev.org/wiki/NES_2.0_Mapper_269), [356](https://www.nesdev.org/wiki/NES_2.0_Mapper_356) | Any reset | As at power-on (269: `UNPINNED`) |
 | [351](https://www.nesdev.org/wiki/NES_2.0_Mapper_351) | Any reset | Clears the registers |
+| [394](https://www.nesdev.org/wiki/NES_2.0_Mapper_394) | Any reset | As at power-on (`UNPINNED`) |
 | [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | Any reset | As at power-on (`UNPINNED`) |
 | [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560), submapper 1 | Any reset | Shows mode 1 |
 | 459 to 639, the [experimental](#experimental-boards-cratescartsrcboardexprt) latches | Any reset | As at power-on, but 462 keeps its latch, and 612 shows the next 128 KiB (`UNPINNED`) |
