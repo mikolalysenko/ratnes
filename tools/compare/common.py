@@ -90,6 +90,10 @@ SUPPORTED_MAPPERS = frozenset({
     6, 8, 17, 561, 562,
     # The Famicom Disk System (crates/cart/src/board/fds.rt).
     20,
+    # Experimental: known only from another emulator's source (crates/cart/src/board/exp.rt).
+    459, 462, 463, 464, 465, 466, 476, 477, 482, 485, 488, 489, 491, 492, 494, 564, 573, 574, 575,
+    576, 577, 579, 580, 581, 582, 583, 584, 585, 586, 589, 590, 591, 592, 599, 603, 606, 607, 608,
+    610, 611, 612, 619, 622, 623, 624, 625, 626, 627, 628, 632, 633, 634, 639,
     # Second numbers of boards listed above.
     27, 39, 54, 109, 110, 128, 129, 130, 131, 135, 151, 160, 161, 179, 223, 224, 251, 301, 431,
 })

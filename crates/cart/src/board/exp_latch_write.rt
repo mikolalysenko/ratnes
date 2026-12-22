@@ -1,0 +1,203 @@
+//! What the CPU reads from and writes to the EXPERIMENTAL boards of `exp_latch.rt`.
+#![dialect(Rust)]
+
+use super::bank_offset;
+use super::exp_latch::{ExpLatch, ExpLatchKind};
+
+const PRG_8K: usize = 8192;
+
+impl ExpLatch {
+    /// The address that the ROM sees. 488's and 624's pads, which are open, take the place of its lowest lines.
+    fn rom_addr(&self, addr: u16) -> u16
+        ensures sem { result ≡ specs.exp_latch_rom_addr self.now addr }
+    {
+        let pads = match self.kind {
+            ExpLatchKind::M488 => (self.lines & 0x0100) != 0,
+            ExpLatchKind::M624 => (self.lines & 0x0020) != 0,
+            _ => false,
+        };
+        if pads { addr & 0xFFF0 } else { addr }
+    }
+
+    fn rom_byte(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_latch_rom_byte self.now prg.now addr }
+    {
+        if prg.is_empty() {
+            None
+        } else {
+            Some(prg[bank_offset(prg.len(), PRG_8K, self.page(prg.len(), addr), self.rom_addr(addr))])
+        }
+    }
+
+    /// Whether the board has switched the ROM off, or shows a chip that isn't there.
+    fn absent(&self, len: usize) -> bool
+        ensures sem { result ≡ specs.exp_latch_absent self.now len }
+    {
+        match self.kind {
+            ExpLatchKind::M573 => (self.lines & 0x0010) != 0 && len > 0x20000,
+            ExpLatchKind::M607 => (self.byte(0) & 0x0C) != 0,
+            ExpLatchKind::M466 => (self.byte(1) & 0x01) != 0 && len < 0x100000,
+            _ => false,
+        }
+    }
+
+    fn read_rom(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_latch_read_rom self.now prg.now addr }
+    {
+        // 482's pads answer in place of the ROM.
+        let pads = match self.kind {
+            ExpLatchKind::M482 => (self.lines & 0x0003) == 0x0003,
+            _ => false,
+        };
+        if pads {
+            Some(0)
+        } else if self.absent(prg.len()) {
+            None
+        } else {
+            self.rom_byte(prg, addr)
+        }
+    }
+
+    /// Whether $6000-$7FFF is PRG RAM, for images that have some.
+    fn has_ram(&self) -> bool
+        ensures sem { result ≡ specs.exp_latch_has_ram self.now }
+    {
+        match self.kind {
+            ExpLatchKind::M584 | ExpLatchKind::M606 | ExpLatchKind::M607 => false,
+            _ => true,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_latch_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, addr)
+        } else if addr >= 0x6000 && self.has_ram() && !prg_ram.is_empty() {
+            Some(prg_ram[bank_offset(prg_ram.len(), PRG_8K, 0, addr)])
+        } else {
+            None
+        }
+    }
+
+    /// What the bus carries when the CPU writes `data` over the ROM. On 477, resistors have the ROM win on
+    /// D0-D3 while its first chip is selected.
+    fn conflict(&self, prg: &[u8], addr: u16, data: u8) -> u8
+        ensures sem { result ≡ specs.exp_latch_conflict self.now prg.now addr «data» }
+    {
+        match self.rom_byte(prg, addr) {
+            Some(rom) => match self.kind {
+                ExpLatchKind::M573 | ExpLatchKind::M632 => data & rom,
+                ExpLatchKind::M477 => {
+                    if (self.value & 0x08) != 0 { (rom & 0x0F) | (data & rom & 0xF0) } else { data & rom }
+                }
+                _ => data,
+            },
+            None => data,
+        }
+    }
+
+    /// The address lines after a write of `data` to `n` ($8000-$FFFF).
+    fn next_lines(&self, n: u16, data: u8) -> u16
+        ensures sem { result ≡ specs.exp_latch_next_lines self.now n «data» }
+    {
+        let a = self.lines;
+        match self.kind {
+            // A second write goes to the byte alone.
+            ExpLatchKind::M465 => if (a & 0x0200) != 0 { a } else { n },
+            // Once locked, only the byte changes, here and on 599 and 625.
+            ExpLatchKind::M573 => if (a & 0x0020) != 0 { a } else { n },
+            // Once locked, two lines still change.
+            ExpLatchKind::M574 => if (a & 0x0080) != 0 { (a & 0xFFFC) | (n & 0x0003) } else { n },
+            // Once locked, three lines still change.
+            ExpLatchKind::M579 => if (a & 0x0200) != 0 { (a & 0xFFE3) | (n & 0x001C) } else { n },
+            // A6 and A7 come in as A5 falls.
+            ExpLatchKind::M581 => if (a & 0x0020) != 0 && (n & 0x0020) == 0 { n } else { (n & 0xFF3F) | (a & 0x00C0) },
+            // The lines come in as A7 rises.
+            ExpLatchKind::M583 => if (a & 0x0080) == 0 && (n & 0x0080) != 0 { n } else { a },
+            // The lines come in as D3 falls.
+            ExpLatchKind::M589 => if (self.value & 0x08) != 0 && (data & 0x08) == 0 { n } else { a },
+            ExpLatchKind::M599 => if (a & 0x4000) != 0 { a } else { n },
+            // The lines come in with A4 low and A3 high.
+            ExpLatchKind::M608 => if (n & 0x0018) == 0x0008 { n } else { a },
+            ExpLatchKind::M625 => if (a & 0x0008) != 0 { a } else { n },
+            // The lines come in as A6 rises.
+            ExpLatchKind::M632 => if (a & 0x0040) == 0 && (n & 0x0040) != 0 { n } else { a },
+            // The lines come in as A5 rises.
+            ExpLatchKind::M639 => if (a & 0x0020) == 0 && (n & 0x0020) != 0 { n } else { a },
+            _ => n,
+        }
+    }
+
+    /// The byte after such a write. On 564 and 625 only some bits of it change once a mode is set.
+    fn next_value(&self, data: u8) -> u8
+        ensures sem { result ≡ specs.exp_latch_next_value self.now «data» }
+    {
+        let old = self.value;
+        match self.kind {
+            ExpLatchKind::M465 => if (self.lines & 0x0200) != 0 { data } else { old },
+            ExpLatchKind::M564 => {
+                if (old & 0x20) == 0 {
+                    data
+                } else if (old & 0x08) != 0 {
+                    (old & 0x28) | (data & 0xD7)
+                } else {
+                    (old & 0x2C) | (data & 0xD3)
+                }
+            }
+            ExpLatchKind::M625 => if (self.lines & 0x0008) != 0 { (old & 0xF8) | (data & 0x07) } else { data },
+            _ => data,
+        }
+    }
+
+    /// The registers at $8000-$FFFF.
+    fn write_high(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_latch_write_high self.old addr «data» }
+    {
+        match self.kind {
+            ExpLatchKind::M462 => if (addr & 0x6000) == 0x2000 { self.regs[0] = data; } else { self.value = data; },
+            ExpLatchKind::M582 => self.regs[((addr >> 13) & 0x03) as usize] = data,
+            ExpLatchKind::M463 | ExpLatchKind::M476 | ExpLatchKind::M584 => {}
+            _ => {
+                let lines = self.next_lines(addr, data);
+                let value = self.next_value(data);
+                self.lines = lines;
+                self.value = value;
+            }
+        }
+    }
+
+    /// The registers below $8000. 463's address line comes from a pad: UNPINNED, as with the other pads.
+    fn write_low(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_latch_write_low self.old addr «data» }
+    {
+        let at_5000 = (addr & 0xF000) == 0x5000;
+        match self.kind {
+            ExpLatchKind::M463 => if at_5000 && (addr & 0x0010) != 0 { self.regs[(addr & 0x03) as usize] = data; },
+            ExpLatchKind::M466 => if at_5000 { self.regs[((addr >> 11) & 0x01) as usize] = (addr & 0xFF) as u8; },
+            ExpLatchKind::M476 => if at_5000 { self.regs[((addr >> 8) & 0x03) as usize] = data; },
+            ExpLatchKind::M485 | ExpLatchKind::M610 | ExpLatchKind::M623 => if at_5000 { self.regs[0] = data; },
+            ExpLatchKind::M584 => if (addr & 0x0100) != 0 { self.regs[((addr >> 13) & 0x01) as usize] = data; },
+            // The register locks itself.
+            ExpLatchKind::M606 => if addr >= 0x6000 && (self.byte(0) & 0x10) == 0 { self.regs[0] = data; },
+            ExpLatchKind::M607 => if addr >= 0x6000 { self.regs[0] = data; },
+            _ => {}
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.exp_latch_cpu_write_board self.old prg.now addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.exp_latch_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            let value = self.conflict(prg, addr, data);
+            self.write_high(addr, value);
+        } else {
+            if addr >= 0x6000 && self.has_ram() && !prg_ram.is_empty() {
+                let at = bank_offset(prg_ram.len(), PRG_8K, 0, addr);
+                prg_ram[at] = data;
+            }
+            self.write_low(addr, data);
+        }
+    }
+}
