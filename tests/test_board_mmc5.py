@@ -782,7 +782,7 @@ class Mmc5Tests(unittest.TestCase):
 
     def test_non_mmc5_nrom_and_mmc1_bus_trace_unchanged(self):
         # Regression guard for the Round 2/3 console contract changes
-        # (`cart.cpu_read_ack` and `cart.ppu_reg_snoop`): non-MMC5 boards must
+        # (`cart.cpu_read_ack` and `cart.snoop`): non-MMC5 boards must
         # produce byte-identical full execution traces, frame pixel hashes, and
         # RAM peeks on `$2000`/`$2001`/`$2008`/`$2009` writes and cart-space
         # reads/writes (`$5204`, `$6000-$7FFF`, `$8000-$FFFF`, `$FFFA`/`$FFFB`).

@@ -217,6 +217,11 @@ class Mmc5PpuTests(BoardCase):
         for vector in ("FFFA", "FFFB"):
             out = self.run_cmds(image(), start + ["pr 0000", "r " + vector, "irq", "r 5204"])
             self.assertEqual(out[-2:], ["1", "80"], vector)
+        # So does an OAM DMA, whatever page it takes: the die has $4014 beside $FFFA and $FFFB there.
+        # https://github.com/benboldtumd/mmc5-decap. $4013 and $4015 don't.
+        for addr, status in (("4014", "80"), ("4013", "C0"), ("4015", "C0")):
+            out = self.run_cmds(image(), start + ["pr 0000", f"w {addr} 02", "irq", "r 5204"])
+            self.assertEqual(out[-2:], ["1", status], addr)
 
     def test_chr_registers_keep_the_mode_they_were_written_in(self):
         # https://www.nesdev.org/wiki/MMC5#CHR_Bankswitching_.28.245120-.245130.29: "$5120-512B are 10-bit

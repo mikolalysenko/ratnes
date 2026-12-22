@@ -816,14 +816,15 @@ the cartridges of 356 and 512 are `Cart::vram`, 4 KiB whatever the header says.
   The game of 512 shows its board, status line and text as it should. Of 555's, the menu
   and the first game start as they should, and so do the other two when the menu is made to begin with them.
 
-## An MMC3 with one more chip (`crates/cart/src/board/mmc3chip.rt`, `mmc3chip_flash.rt`)
+## An MMC3 with one more chip (`crates/cart/src/board/mmc3chip.rt`, `mmc3chip_flash.rt`, `mmc3chip_latch.rt`)
 
 The state (`Mmc3Chip`) is an MMC3, 8 bytes of registers, a timer and a counter; the specification is
 `specs/Mmc3chip.antt`. What a program has changed in a flash chip is in `Cart::vram`, as for mappers 30 and 111, and
-`--save-ram` keeps the whole chip.
+`--save-ram` keeps the whole chip. 292's four bytes are in `Cart::vram` as well.
 
 | Mapper | Board | Beside the MMC3 |
 |---|---|---|
+| [292](https://www.nesdev.org/wiki/NES_2.0_Mapper_292) | Dragon Fighter by Flying Star (BMW8544) | A latch of the byte that the CPU wrote last, to any address. A read of `$6000-$7FFF` moves it into one of two CHR registers, which bit 5 of the last write there chooses; both only while the MMC3 has RAM enabled |
 | [406](https://www.nesdev.org/wiki/NES_2.0_Mapper_406) | Haradius Zero | PRG ROM is a flash chip, an MX29F040 or, on submapper 1, an AM29F040. The MMC3's A0 is the CPU's A1; on submapper 1 its registers at `$8000` and `$E000` have changed places |
 | [451](https://www.nesdev.org/wiki/NES_2.0_Mapper_451) | Haratyler HG and MP | PRG ROM is an A29040B flash chip. The registers take the address: mirroring at `$A000`, a counter of scanlines at `$C000`, one of four sets of banks at `$E000` |
 | [594](https://www.nesdev.org/wiki/NES_2.0_Mapper_594) | Rinco FSG2 | An 8 KiB page of ROM at `$6000` (`$9000`), a choice of 512 KiB blocks (`$B000`), and at `$5000` a queue of 1,024 bytes for an ADPCM decoder |
@@ -834,6 +835,11 @@ The state (`Mmc3Chip`) is an MMC3, 8 bytes of registers, a timer and a counter; 
   NTSC console's clock), and that DQ2 and DQ6 start high.
 - Not here: suspending an erase, naming more sectors within the first 30 us of one, and DQ5, with which a chip may lock
   up when a byte is programmed that has not been erased. Here such a byte keeps the bits that both have set.
+- 292 is why the cartridge sees every CPU write (`Cart::snoop`), and not only those from `$4020` up. `UNPINNED`: its
+  registers at power-on, that the board has no RAM of its own, that the MMC3's write protection doesn't matter to the
+  index, and that the bytes of an OAM DMA are latched like others. Its page suspects that bits 7 and 6 of the index give
+  the MMC3's own CHR banks when they are 0; nobody has tried it, and here they do nothing. No image with this number
+  was at hand. Two other emulators take the byte from fixed addresses in RAM, which fits the one game only.
 - 451's MP3 player isn't there: `$6003` is open bus.
 - 594 makes no ADPCM sound yet. The queue empties at two samples to a byte, by an NTSC console's clock, so that programs
   which wait for bit 6 of `$5001` go on. `UNPINNED`: that clock, the exact count at which the bit falls, `$9001`
@@ -1501,7 +1507,9 @@ feeds the cartridge whole lines of reads and compares each byte with the descrip
 - The split's tiles use the PPU's own row in a tile, as on every board that was sold ("CL" wiring).
 - `UNPINNED`: the two bits of a CHR register that have no source in the 4 and 8 KiB modes (here 1); `$3000-$3EFF`, where
   the chip neither answers nor turns the console's RAM on (here open bus); a split scroll of 239 or more on its first line;
-  the counters at power-on; `$4014`, which the die shows to end the frame too, and which is not modelled.
+  the counters at power-on.
+- `$4014` ends the frame, as reading `$FFFA` or `$FFFB` does: so the die shows it. In the same place it has reads of
+  `$2002` with bit 7 set, which is not modelled, because that bit rises a whole line after the frame's last read.
 
 ## Not yet supported
 
