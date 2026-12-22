@@ -1,0 +1,395 @@
+//! RAM cartridges (`ramcart.rt`): what the CPU sees, the registers, the counters and the start.
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+use super::ramcart::RamCart;
+use crate::Rom;
+
+/// Where the short program that calls the image's start-up code is seen: in the RAM that a Magic
+/// Card has at $5000, from $5FF0 on. UNPINNED: the BIOS's own is somewhere else.
+const STUB_LOW: u8 = 0xF0;
+const STUB_HIGH: u8 = 0x5F;
+/// The master clocks between two of the disk system's interrupts, and those of a CPU cycle.
+/// https://www.nesdev.org/wiki/Super_Magic_Card#FDS_Control_.28.244025.29
+const FDS_PERIOD: u16 = 1792;
+const CPU_CYCLE: u16 = 12;
+
+impl RamCart {
+    // ---- The start ----
+
+    /// A BIOS fills the memory, calls the image's start-up code and jumps through the reset
+    /// vector. Here the CPU's own start finds a vector to six bytes that do the last two, `boot`
+    /// 1 and then 2. A Super Magic Card jumps to that code, which has to do the rest: 3.
+    fn boot_byte(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.ramcart_boot_byte self.now addr }
+    {
+        let low = (self.start & 0x00FF) as u8;
+        let high = (self.start / 256) as u8;
+        if self.boot == 2 {
+            match addr {
+                0x5FF0 => Some(0x20),
+                0x5FF1 => Some(low),
+                0x5FF2 => Some(high),
+                0x5FF3 => Some(0x6C),
+                0x5FF4 => Some(0xFC),
+                0x5FF5 => Some(0xFF),
+                _ => None,
+            }
+        } else if self.boot == 0 {
+            None
+        } else {
+            match addr {
+                0xFFFC => Some(if self.boot == 3 { low } else { STUB_LOW }),
+                0xFFFD => Some(if self.boot == 3 { high } else { STUB_HIGH }),
+                _ => None,
+            }
+        }
+    }
+
+    /// The vector's second byte and the short program's last are read once.
+    pub fn cpu_read_ack(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.ramcart_cpu_read_ack self.old addr }
+    {
+        if self.boot == 2 && addr == 0x5FF5 {
+            self.boot = 0;
+        } else if self.boot == 3 && addr == 0xFFFD {
+            self.boot = 0;
+        } else if self.boot == 1 && addr == 0xFFFD {
+            self.boot = 2;
+        }
+    }
+
+    /// UNPINNED: a reset leaves the game and its banks as they are. The BIOS would show its menu.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.ramcart_reset self.old }
+    {
+        self.boot = 0;
+    }
+
+    // ---- Reads ----
+
+    /// The registers that can be read. No byte waits at the parallel port, and the button isn't
+    /// pressed.
+    fn status(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.ramcart_status self.now addr }
+    {
+        if self.is_ffe() {
+            match addr {
+                0x4500 => Some(0x40 | (self.mode / 4 & 0x3C) | (self.mode & 0x03)),
+                0x4501 => Some((self.latch & 0xFC) | (self.wide & 0x03)),
+                _ => None,
+            }
+        } else if !self.is_venus() {
+            None
+        } else if (addr & 0xFFF8) == 0x4400 {
+            Some(self.chr_reg(addr as usize & 0x0007))
+        } else {
+            match addr {
+                0x440C => Some((self.count / 256) as u8),
+                0x440D => Some((self.count & 0x00FF) as u8),
+                0x4411 => Some(self.setup),
+                0x4420 => Some(self.chr_reg(self.page as usize & 0x07)),
+                _ => None,
+            }
+        }
+    }
+
+    pub fn cpu_read(&self, rom: &Rom, prg_ram: &[u8], vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.ramcart_cpu_read self.now rom.now prg_ram.now vram.now addr }
+    {
+        match self.boot_byte(addr) {
+            Some(byte) => Some(byte),
+            None => {
+                if addr >= 0x8000 {
+                    let at = self.prg_at(addr);
+                    Some(self.prg_image(rom, at) ^ vram_byte(vram, at + 1))
+                } else {
+                    match self.ram_at(addr) {
+                        Some(at) => Some(self.ram_image(rom, at) ^ vram_byte(prg_ram, at)),
+                        None => self.status(addr),
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Writes to memory ----
+
+    /// The RAM below $8000. A Magic Card keeps what is written to its registers at $4500 in the
+    /// RAM at $5500: https://www.nesdev.org/wiki/Super_Magic_Card#Scratch_RAM_.28.245000-.245FFF.29
+    pub fn cpu_write_ram(&self, rom: &Rom, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.ramcart_cpu_write_ram self.now rom.now prg_ram.old addr «data» }
+    {
+        let kept = self.is_ffe() && addr >= 0x4500 && addr < 0x4520;
+        match self.ram_at(if kept { addr + 0x1000 } else { addr }) {
+            Some(at) => set_vram_flag(prg_ram, at, self.ram_image(rom, at) ^ data),
+            None => {}
+        }
+    }
+
+    /// PRG memory, while it isn't protected.
+    pub fn cpu_write_vram(&self, rom: &Rom, vram: &mut [u8], addr: u16, data: u8)
+        ensures sem { vram.new ≡ specs.ramcart_cpu_write_vram self.now rom.now vram.old addr «data» }
+    {
+        if addr >= 0x8000 && !self.protected() {
+            let at = self.prg_at(addr);
+            set_vram_flag(vram, at + 1, self.prg_image(rom, at) ^ data);
+        }
+    }
+
+    // ---- The registers ----
+
+    /// The 8 KiB CHR bank of the mode there is, but Bung's and Venus's two own modes leave the
+    /// last one.
+    fn settle(&mut self)
+        ensures sem { self.new ≡ specs.ramcart_settle self.old }
+    {
+        let mode = self.latch_mode();
+        if self.banked() {
+            self.chr8 = self.latch & 0x03;
+        } else {
+            match mode {
+                1 | 4 | 5 => self.chr8 = self.latch & 0x03,
+                3 => self.chr8 = self.latch / 16 & 0x03,
+                0 | 2 => self.chr8 = 0,
+                _ => if self.is_ffe() {
+                    self.chr8 = if mode == 6 { self.latch & 0x01 } else { 0 };
+                },
+            }
+        }
+    }
+
+    /// The latch and the four bank registers are at the same addresses. Those of a Magic Card's
+    /// 4M mode are elsewhere. UNPINNED: that a write here leaves those alone while it is on.
+    fn write_latch(&mut self, slot: usize, data: u8)
+        requires inside { slot < 4 }
+        ensures sem { self.new ≡ specs.ramcart_write_latch self.old slot «data» }
+    {
+        self.latch = data;
+        if !(self.is_ffe() && self.full_banks()) {
+            self.prg[slot] = data / 4;
+        }
+        self.settle();
+    }
+
+    /// $43FC-$43FF, of which Bung and Venus have the upper two.
+    fn write_wide(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.ramcart_write_wide self.old addr «data» }
+    {
+        if self.is_ffe() || (addr & 0x0002) != 0 {
+            self.wide = if self.is_ffe() {
+                (addr & 0x0003) as u8
+            } else {
+                (addr & 0x0001) as u8 + (if self.is_venus() { data / 16 & 0x04 } else { 0 })
+            };
+            self.latch = (self.latch & 0xFC) | (data & 0x03);
+            self.settle();
+        }
+    }
+
+    /// $4504-$4507: six bits in the 4M mode, and else what a write from $8000 on has.
+    /// UNPINNED: that the CHR bank is among that.
+    fn write_bank(&mut self, slot: usize, data: u8)
+        requires inside { slot < 4 }
+        ensures sem { self.new ≡ specs.ramcart_write_bank self.old slot «data» }
+    {
+        if self.full_banks() {
+            self.prg[slot] = data & 0x3F;
+        } else {
+            self.prg[slot] = data / 4;
+            self.latch = (self.latch & 0xFC) | (data & 0x03);
+            self.settle();
+        }
+    }
+
+    fn write_count(&mut self, high: bool, data: u8)
+        ensures sem { self.new ≡ specs.ramcart_write_count self.old high «data» }
+    {
+        if high {
+            self.count = (self.count & 0x00FF) + data as u16 * 256;
+        } else {
+            self.count = (self.count & 0xFF00) + data as u16;
+        }
+    }
+
+    fn write_ffe(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.ramcart_write_ffe self.old addr «data» }
+    {
+        if addr >= 0x4510 && addr < 0x451C {
+            self.chr[addr as usize - 0x4510] = data;
+        } else if addr >= 0x4504 && addr < 0x4508 {
+            self.write_bank(addr as usize - 0x4504, data);
+        } else {
+            match addr {
+                0x4500 => self.setup = data,
+                0x4501 => {
+                    self.irq_on = false;
+                    self.irq_pending = false;
+                }
+                0x4502 => {
+                    self.write_count(false, data);
+                    self.irq_pending = false;
+                }
+                0x4503 => {
+                    self.write_count(true, data);
+                    self.irq_on = true;
+                    self.irq_pending = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn write_bung(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.ramcart_write_bung self.old addr «data» }
+    {
+        match addr {
+            0x4100 => self.write_count(false, data),
+            0x4101 => {
+                self.write_count(true, data);
+                self.irq_on = data != 0;
+                self.irq_pending = self.irq_pending && data != 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// The counter goes on from $8000 while the target is negative, and starts there again with
+    /// one that isn't. UNPINNED: that it starts there, which is where it first is negative.
+    fn write_venus(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.ramcart_write_venus self.old addr «data» }
+    {
+        if (addr & 0xFFF8) == 0x4400 {
+            self.chr[addr as usize & 0x0007] = data;
+        } else {
+            match addr {
+                0x440C => {
+                    self.target = (self.target & 0x00FF) + data as u16 * 256;
+                    self.irq_pending = false;
+                    self.irq_on = data >= 0x80;
+                    if data < 0x80 {
+                        self.count = 0x8000;
+                    }
+                }
+                0x440D => {
+                    self.target = (self.target & 0xFF00) + data as u16;
+                    self.irq_pending = false;
+                }
+                0x4411 => {
+                    self.setup = data;
+                    self.settle();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The disk system's: a write to $4024 takes its interrupt back, and bit 7 of $4025 lets them
+    /// come. Venus's page has neither. UNPINNED: that bit 7 clear takes one back too.
+    fn write_fds(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.ramcart_write_fds self.old addr «data» }
+    {
+        if addr == 0x4024 {
+            self.fds_pending = false;
+        } else if addr == 0x4025 {
+            self.fds_on = (data & 0x80) != 0;
+            self.fds_pending = self.fds_pending && (data & 0x80) != 0;
+        }
+    }
+
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.ramcart_cpu_write_reg self.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            if self.protected() {
+                self.write_latch(addr as usize / 0x2000 & 0x03, data);
+            }
+        } else if (addr & 0xFFFC) == 0x42FC {
+            self.mode = (data & 0xF0) + (addr & 0x0003) as u8;
+            self.settle();
+        } else if (addr & 0xFFFC) == 0x43FC {
+            self.write_wide(addr, data);
+        } else if self.is_venus() {
+            self.write_venus(addr, data);
+        } else if addr < 0x4100 {
+            self.write_fds(addr, data);
+        } else if self.is_ffe() {
+            self.write_ffe(addr, data);
+        } else {
+            self.write_bung(addr, data);
+        }
+    }
+
+    // ---- The counters ----
+
+    /// The counter goes up. Venus's stops at $FFFF. UNPINNED: that Venus's goes by the CPU's
+    /// cycles, where the page has "every M2 or PA12 rise".
+    fn next_count(&self) -> u16
+        ensures sem { result ≡ specs.ramcart_next_count self.now }
+    {
+        if !self.irq_on || (self.is_venus() && self.count == 0xFFFF) {
+            self.count
+        } else {
+            self.count.wrapping_add(1)
+        }
+    }
+
+    /// It asks for an interrupt when it gets to 0, or Venus's when it gets to its target.
+    fn next_pending(&self) -> bool
+        ensures sem { result ≡ specs.ramcart_next_pending self.now }
+    {
+        let end = if self.is_venus() { self.target } else { 0 };
+        self.irq_pending || (self.irq_on && self.count.wrapping_add(1) == end)
+    }
+
+    fn tick(&mut self)
+        ensures sem { self.new ≡ specs.ramcart_tick self.old }
+    {
+        let pending = self.next_pending();
+        self.count = self.next_count();
+        self.irq_pending = pending;
+    }
+
+    /// Whether the counter goes by PPU A12 and not by the CPU's cycles.
+    fn by_line(&self) -> bool
+        ensures sem { result ≡ specs.ramcart_by_line self.now }
+    {
+        self.is_ffe() && (self.setup & 0x08) != 0
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.ramcart_cpu_clock self.old }
+    {
+        if self.fds_on {
+            let count = (self.fds_count & 0x07FF) + CPU_CYCLE;
+            if count >= FDS_PERIOD {
+                self.fds_count = count - FDS_PERIOD;
+                self.fds_pending = true;
+            } else {
+                self.fds_count = count;
+            }
+        }
+        if !self.by_line() {
+            self.tick();
+        }
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.ramcart_ppu_addr self.old addr }
+    {
+        let line = (addr & 0x1000) != 0;
+        if line && !self.line && self.by_line() {
+            self.tick();
+        }
+        self.line = line;
+        if addr < 0x2000 {
+            self.page = (addr / 0x0400 & 0x07) as u8;
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.ramcart_irq self.now }
+    {
+        self.irq_pending || self.fds_pending
+    }
+}
