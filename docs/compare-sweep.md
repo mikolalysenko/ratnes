@@ -529,6 +529,21 @@ emulators glitch a scanline of the second. The test ROMs of the
 [hardware study](https://github.com/teaguecl/nes_tengen_rambo1_research) that ratnes follows there
 decide between the two emulators; no picture of either game from a console has been compared.
 
+The games on the boards of Bandai (mappers 16, 153, 157 and 159), on the boards with registers around an
+MMC3 and on the multicart boards were compared the same way on 2026-12-21, 16 pictures each:
+
+- Bandai: 23 of 26 match on both starts. *Famicom Jump II* is black in both emulators. *Crayon Shin-chan:
+  Ora to Poi Poi* differs from the ninth picture on, and one *Knight Gundam* image in two pictures;
+  neither has been looked into.
+- Around an MMC3: 13 of 13 match, one of them with the PAL border left out, which ratnes draws and Mesen
+  does not.
+- Multicarts: 16 of 20 match. In the other four both emulators show the same tiles in the same places, and
+  what differs is how far the game has come: *Caltron 6-in-1* (mapper 41) leaves a title screen a little
+  earlier in ratnes, *Asder 20-in-1* (290) has its demo and its blinking stars at another point, and
+  *Magical Mathematics* (143) draws another character in the last picture. *Shang Gu Shen Jian* (177)
+  differs in at most 34 pixels. The first differing instruction has not been looked for, so the cause
+  is open.
+
 **Later RAM differences of the N1 runs.** A run whose first split is N1 can first differ in RAM
 many frames later, and an N1 need not change RAM at all (*Zelda II* `#4367` differs only on the
 stack). Windows were placed at the first RAM difference, and at the first lasting one, of 31 N1
