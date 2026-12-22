@@ -1196,6 +1196,41 @@ page in slot `s`:
   the core ran 180 images of random writes for these, without a difference from then on either. A core has 616's CHR RAM only if
   the header declares it.
 
+### A few plain registers (`exp_regs.rt`)
+
+`R0` to `R7` are byte registers, `A` and `D` the address and the data of a write, and `s` is the slot of 8 KiB at `$8000-$FFFF`. `32K`,
+`16K` and `UNROM` are as for the latches, `two(a, b)` is bank `a` at `$8000` and `b` at `$C000`, and `8K(p)` an 8 KiB page. CHR is
+8 KiB and doesn't switch unless the table says so.
+
+| Mapper | Name | Registers | PRG | CHR | Nametables |
+|---|---|---|---|---|---|
+| 181 | | `$8000-$FFFF`: `R0 = D` | `32K(0)` | Reads `$FF` with `R0 & 1` | header |
+| 239 | OK-043 | `$8000-$FFFF`: `R0 = A & 0xFF` | `R0 & 4 ? 32K(R0) : 16K(R0)` | `R0` | `R0 & 0x10 ? H : V` |
+| 343 | I030 | `$5000-$5FFF`: `R0 = D`; `$8000-$FFFF`: `R1 = D`, where a 0 of the ROM wins | `(R0 & 7) == 0 ? 32K(((R0 << 2) \| (R1 & 3)) << 1) : UNROM((R0 << 3) \| (R1 & 7))` | | `R0 & 8 ? H : V` |
+| 343, submapper 1 | | The same | `UNROM((R0 << 3) \| (R1 & 7))` | | The same |
+| 486 | KS7009 | `$8000-$9FFF`: `R[A & 7] = D` | `8K(R6)`, `8K(R7)` and the last two | 2 KiB `R0 >> 1` and `R1 >> 1`, 1 KiB `R2` to `R5` | header |
+| 557 | NTDEC 2718 | `$8000-$9FFF`: the index at even addresses, `R[index & 7] = D` at odd ones | `8K(R6 & 15)`, `8K(R7 & 15)`, `8K(14)` and `8K(15)` | | `R5 & 0x20 ? H : V` |
+| 587 | 3355 | `$8000-$FFFF`: `R0 = D` until its bit 7 is set, and then `R1 = D` | `R0 & 2 ? two((R0 & 0xF8) \| (R1 & 7), R0 \| 7) : R0 & 0x80 ? 32K((R0 & 0xF8) \| ((R1 & 3) << 1)) : 16K((R0 & 0xF8) \| (R1 & 7))` | | `R0 & 4 ? (R1 & 0x10 ? upper : lower) : R0 & 1 ? H : V` |
+| 588 | ET-81 | `$E000-$EFFF`: `R0 = D`; `$F000-$FFFF`: `R1 = D` | `32K((R0 >> 3) & 14)`; `8K(8 \| (R1 & 7))` at `$6000` | `R0 & 15` | `R0 & 0x80 ? H : V` |
+| 598 | K-3021, 3936 | `$8000-$FFFF`: `R[D >> 7] = D` | `UNROM((R1 & 0x18) \| (R0 & 7))` | | `R1 & 3`: lower, V, H, upper |
+| 605 | New Star TX5, 8IN1 | `$8000-$BFFF`: `R0 = D`, `R2 = A & 0xFF`, `R3 = A >> 8`; `$C000-$FFFF`: `R1 = D` | See below | | `R0 & 1 ? H : V` |
+| 609 | 63-100 | `$4020-$5FFF` with A8 high: `R0 = D` | `8K(R0)`, but bit 0 is `s & 1` with `R0 & 0x20` and bit 1 is `s & 2` with `R0 & 0x40` | | `R0 & 0x80 ? H : V` |
+| 614 | New Star 9135 | `$8000-$BFFF`: `R0 = D`, `R1 = A & 0xFF`; `$C000-$FFFF`: `R2 = D` | With `q = (R0 & 0x30) \| ((R1 & 1) << 3)`: `!(R0 & 8) ? UNROM(q \| (R2 & 7)) : R0 & 0x40 ? 32K(q \| (R0 & 6)) : 16K(q \| (R2 & 7))` | | `R0 & 0x80 ? H : V` |
+| 615 | LB12in1 | `$6000-$7FFF`: `R0 = D`, `R1 = A & 0xFF`; `$8000-$FFFF`: `R2 = D` | With the same `q`: `!(R0 & 8) ? 32K(q \| (R0 & 6)) : R0 & 0x20 && R1 & 1 ? two(q \| (R0 & 4) \| (R2 & 3), q \| (R0 & 4) \| 3) : UNROM(q \| (R2 & 7))` | | `R0 & 0x80 ? H : V` |
+| 640 | N6-H/D+RAM | `$8000-$BFFF`: `R0 = D` with A8 low, `R1 = D` with A8 high; `$6000-$7FFF` and `$C000-$FFFF`: bits 0-2 of `R0` | `!(R1 & 8) ? two(R0, R0 \| 7) : R1 & 4 ? 16K(R0) : 32K(R0)` | | `R1 & 1 ? H : V` |
+
+- 605, with `q = (R2 >> 3) & 0x18`: `!(R3 & 1) ? 32K(q | R1)`, or else `R2 & 0x20 ? UNROM(q | (R1 & 7))`, or else, for games of 64 KiB,
+  `two(q | (R1 & 7), q | (R1 & 4) | 3)`.
+- 640 has four bytes of RAM at `$5000-$5FFF`, by A0 and A1. A reset leaves them, and clears the registers of all but 181, 486 and
+  557, which have nothing that notices one.
+- The wiki has one sentence on 343, of a multicart of four games that go by resets. FCEUmm has another board under that number, with
+  a register at `$5000`, and Mesen's older core has a third. `ratnes` follows FCEUmm.
+- 557 is a Namco 108 with 8 KiB of RAM and one bank of CHR RAM, where line 5 of the last KiB's bank turns the nametables. Its
+  registers end at `$9FFF`, as on mapper 206; Mesen's old core has them up to `$FFFF`.
+- `R7` starts with 1 on 486 and 557, and all else with 0.
+- `tests/test_board_exp_regs.py` has a chain of writes for each, whose values come from a second reading of FCEUmm's source.
+  FCEUmm's core, that reading and `ratnes` showed the same banks in 524 images of random writes.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -1231,13 +1266,14 @@ These do, in `Cart::reset`:
 | [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560), submapper 1 | Any reset | Shows mode 1 |
 | 459 to 639, the [experimental](#experimental-boards-cratescartsrcboardexprt) latches | Any reset | As at power-on, but 462 keeps its latch, and 612 shows the next 128 KiB (`UNPINNED`) |
 | 475 to 631, the [experimental](#an-mmc3-with-a-register-beside-it-exp_mmc3rt) MMC3s | Any reset | The register beside it as at power-on, but 484 keeps its own, and 475 and 629 show their other half; the MMC3 stays, where FCEUmm clears it (`UNPINNED`) |
+| 181 to 640, the [experimental](#a-few-plain-registers-exp_regsrt) boards with plain registers | Any reset | The registers are 0 again, but 181, 486 and 557 keep theirs, and 640 its four bytes (`UNPINNED`) |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py`, `tests/test_board_pic.py`, `tests/test_board_ramcart.py`, `tests/test_board_fds.py`, `tests/test_board_exp.py`, `tests/test_board_exp_mmc3.py`, `tests/test_board_exp_regs.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
