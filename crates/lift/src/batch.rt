@@ -12,7 +12,7 @@ use crate::cert::{
 use crate::cert_v3::{Location, Stage, check_certificate_v3_core, check_prefix_v3, parse_cert_v3_tables};
 use crate::pot::PotRecV3;
 use crate::state::prg_read;
-use crate::typed_joint;
+use crate::typed_joint::{self, Aid};
 use crate::cert_packed::{page_offsets, validate};
 
 ghost { from native.List use get_elem? };
@@ -384,9 +384,34 @@ pub(crate) struct Suffix {
     count: usize,
 }
 
-// The books in extra, if there are bytes in it, are proved for the goals of
-// this table before any of its rows may use them.
-fn read_suffix(prg: &[u8], ys: &[u8], contracts: bool, extra: &[u8], log: &mut Location, hints: &[u8]) -> Result<Suffix, CertError>
+// The books in extra, if there are bytes in it, once they are proved for gs.
+// Their check numbers the books of the file in the field where log has the
+// number of the table, so it gets a location of its own. A refusal leaves the
+// number of the book in side and keeps that of the table in log.
+fn shelf(
+    prg: &[u8], gs: &[GoalRec], extra: &[u8], side: &mut Option<usize>, log: &mut Location,
+) -> Result<Aid, CertError>
+    ensures sound {
+        (e : types.typed_joint-Aid) → result ≡ Ok e → specs.typed_bond.Sound prg.now gs.now e
+    }
+{
+    if extra.is_empty() { return Ok(typed_joint::none()); }
+    let mut spot = Location::empty();
+    let found = typed_joint::load(prg, gs, extra, &mut spot);
+    if found.is_err() {
+        *side = Some(spot.table);
+        spot.table = log.table;
+        *log = spot;
+    }
+    found
+}
+
+// The books in extra are proved for the goals of this table before any of its
+// rows may use them, and freed on return.
+fn read_suffix(
+    prg: &[u8], ys: &[u8], contracts: bool, extra: &[u8], side: &mut Option<usize>,
+    log: &mut Location, hints: &[u8],
+) -> Result<Suffix, CertError>
     ensures accepted {
         (f : types.batch-Suffix) → result ≡ Ok f → specs.batch.Priced prg.now ys.now f
     }
@@ -395,7 +420,7 @@ fn read_suffix(prg: &[u8], ys: &[u8], contracts: bool, extra: &[u8], log: &mut L
     if flags != 3 || !cert.wait_for_start || !cert.require_dmc_silent {
         return Err(CertError::BadFlags);
     }
-    let book = typed_joint::load(prg, &cert.goals, extra, log)?;
+    let book = shelf(prg, &cert.goals, extra, side, log)?;
     check_certificate_v3_core(prg, &cert, &pots, ys, off, count, contracts, &book, log, hints)?;
     Ok(Suffix { cert, pots, off, count })
 }
@@ -516,10 +541,13 @@ pub fn segment_with_contracts(
 
 /// An adjacent raw v3 table. The previous table designates its last
 /// exits rows as demands for this continuation, each at price remaining.
+/// The rows of this table may go on through the books in the bytes of book,
+/// if there are any. They don't affect the claim.
 pub struct Next {
     pub exits: usize,
     pub remaining: u32,
     pub data: Vec<u8>,
+    pub book: Vec<u8>,
 }
 
 // A demand stands for the whole matching state. In particular it
@@ -570,12 +598,15 @@ fn ports(c: &Certificate, end: usize) -> bool {
     true
 }
 
-fn last_piece(prg: &[u8], raw: &[u8], contracts: bool, extra: &[u8], log: &mut Location, hints: &[u8]) -> Result<Suffix, CertError>
+fn last_piece(
+    prg: &[u8], raw: &[u8], contracts: bool, extra: &[u8], side: &mut Option<usize>,
+    log: &mut Location, hints: &[u8],
+) -> Result<Suffix, CertError>
     ensures accepted {
         (a : types.batch-Suffix) → result ≡ Ok a → specs.batch.Priced prg.now raw.now a
     }
 {
-    let f = read_suffix(prg, raw, contracts, extra, log, hints)?;
+    let f = read_suffix(prg, raw, contracts, extra, side, log, hints)?;
     if !ports(&f.cert, f.cert.members.len()) {
         return Err(CertError::BadCount);
     }
@@ -609,9 +640,10 @@ fn close_piece(
     Ok(())
 }
 
+// The books in extra belong to the table in raw, as in read_suffix.
 fn prepend(
     prg: &[u8], raw: &[u8], t: &Next, f: &Suffix, contracts: bool,
-    log: &mut Location,
+    extra: &[u8], side: &mut Option<usize>, log: &mut Location,
     hints: &[u8],
 ) -> Result<Suffix, CertError>
     requires tail { specs.batch.Priced prg.now t.now.data f.now }
@@ -628,17 +660,20 @@ fn prepend(
     }
     let end = cert.members.len() - t.exits;
     if !ports(&cert, end) { return Err(CertError::BadCount); }
-    let book = typed_joint::none();
+    let book = shelf(prg, &cert.goals, extra, side, log)?;
     check_prefix_v3(prg, &cert, &pots, raw, off, count, contracts, &book, end, log, hints)?;
     let a = Suffix { cert, pots, off, count };
     close_piece(prg, raw, &a, end, t, f, log)?;
     Ok(a)
 }
 
-// Working backward keeps only two decoded tables live. A continuation
-// must be closed before it can be used to justify even one earlier row.
+// Working backward keeps only two decoded tables live, and the books of one.
+// A continuation must be closed before it can be used to justify even one
+// earlier row. The books in extra belong to the table in ys, which is the
+// first one. Every other table has its own in more.
 fn read_chain(
-    prg: &[u8], ys: &[u8], more: &[Next], contracts: bool, extra: &[u8], log: &mut Location, hints: &[u8],
+    prg: &[u8], ys: &[u8], more: &[Next], contracts: bool, extra: &[u8], side: &mut Option<usize>,
+    log: &mut Location, hints: &[u8],
 ) -> Result<Suffix, CertError>
     ensures accepted {
         (a : types.batch-Suffix) → result ≡ Ok a → specs.batch.Priced prg.now ys.now a
@@ -646,18 +681,19 @@ fn read_chain(
 {
     log.table = more.len();
     if more.is_empty() {
-        return last_piece(prg, ys, contracts, extra, log, hints);
+        return last_piece(prg, ys, contracts, extra, side, log, hints);
     }
     let mut k = more.len() - 1;
-    let mut f = last_piece(prg, &more[k].data, contracts, extra, log, hints)?;
+    let mut f = last_piece(prg, &more[k].data, contracts, &more[k].book, side, log, hints)?;
     while k > 0 {
         log.table = k;
-        let a = prepend(prg, &more[k - 1].data, &more[k], &f, contracts, log, hints)?;
+        let t = &more[k - 1];
+        let a = prepend(prg, &t.data, &more[k], &f, contracts, &t.book, side, log, hints)?;
         f = a;
         k -= 1;
     }
     log.table = 0;
-    prepend(prg, ys, &more[0], &f, contracts, log, hints)
+    prepend(prg, ys, &more[0], &f, contracts, extra, side, log, hints)
 }
 
 /// Check the same segment theorem with any number of paid continuations.
@@ -687,15 +723,18 @@ pub fn chain_located(
         specs.batch.Chain prg.now meta.now data.now ys.now gs.now delay r any_shifts v
     }
 {
-    chain_joined(prg, meta, data, raw, ys, more, gs, delay, r, any_shifts, hints, contracts, &[], log)
+    let mut side: Option<usize> = None;
+    chain_joined(prg, meta, data, raw, ys, more, gs, delay, r, any_shifts, hints, contracts, &[], &mut side, log)
 }
 
-/// Same theorem. The last table may go on through the books in extra, the
-/// file of --joint. They are proved first and don't affect the claim.
+/// Same theorem. The table in ys may go on through the books in extra, and
+/// every other one through its own. They are proved first and don't affect the
+/// claim. If one of them is refused, side is its number in the file of table
+/// number log.table, and otherwise None.
 pub fn chain_joined(
     prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ys: &[u8], more: &[Next], gs: &[GoalRec],
     delay: u32, r: u32, any_shifts: bool, hints: &[u8], contracts: bool,
-    extra: &[u8], log: &mut Location,
+    extra: &[u8], side: &mut Option<usize>, log: &mut Location,
 ) -> Result<Via, CertError>
     requires same { raw ≡ true → data.now ≡ meta.now }
     ensures chain {
@@ -703,6 +742,7 @@ pub fn chain_joined(
         specs.batch.Chain prg.now meta.now data.now ys.now gs.now delay r any_shifts v
     }
 {
+    *side = None;
     *log = Location::empty();
     let p = prepare(prg, meta, data, raw)?;
     if !p.cert.wait_for_start || !p.cert.require_dmc_silent {
@@ -714,7 +754,7 @@ pub fn chain_joined(
     if any_shifts && !free_shifts(&p) {
         return Err(CertError::BadInitMember);
     }
-    let f = read_chain(prg, ys, more, contracts, extra, log, hints)?;
+    let f = read_chain(prg, ys, more, contracts, extra, side, log, hints)?;
     if !same_goals(&p.cert.goals, &f.cert.goals) {
         return Err(CertError::BadMask);
     }
@@ -809,7 +849,8 @@ pub fn priced_via_located(
     if any_shifts && !free_shifts(&p) {
         return Err(CertError::BadInitMember);
     }
-    let f = read_suffix(prg, ys, contracts, &[], log, hints)?;
+    let mut side: Option<usize> = None;
+    let f = read_suffix(prg, ys, contracts, &[], &mut side, log, hints)?;
     if !same_goals(&p.cert.goals, &f.cert.goals) {
         return Err(CertError::BadMask);
     }
@@ -913,7 +954,8 @@ pub fn persistent_located(
     }
     let mut fs: Vec<Suffix> = Vec::new();
     if !ys.is_empty() {
-        let f = read_suffix(prg, ys, contracts, &[], log, hints)?;
+        let mut side: Option<usize> = None;
+        let f = read_suffix(prg, ys, contracts, &[], &mut side, log, hints)?;
         if !same_goals(&p.cert.goals, &f.cert.goals) { return Err(CertError::BadMask); }
         fs.push(f);
     }
@@ -1008,7 +1050,8 @@ pub fn paced_located(
     if any_shifts && !free_shifts(&p) {
         return Err(CertError::BadInitMember);
     }
-    let f = read_chain(prg, ys, more, contracts, &[], log, hints)?;
+    let mut side: Option<usize> = None;
+    let f = read_chain(prg, ys, more, contracts, &[], &mut side, log, hints)?;
     if !same_goals(&p.cert.goals, &f.cert.goals) {
         return Err(CertError::BadMask);
     }

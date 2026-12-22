@@ -141,8 +141,17 @@ fn sha256_hex(data: &[u8]) -> String {
 // The location is advisory and appears only after a rejection.
 // Table numbers are zero-based in the order supplied on the command line.
 fn located(reason: &str, log: &Location) -> String {
+    located_in(reason, log, None)
+}
+
+// With a side, the books of a table of a chain were refused, and side is the
+// number of the book in their file.
+fn located_in(reason: &str, log: &Location, side: Option<usize>) -> String {
     let what = match log.stage {
-        Stage::None => return reason.to_string(),
+        Stage::None => {
+            if side.is_some() { return format!("{} [file of books table={}]", reason, log.table); }
+            return reason.to_string();
+        }
         Stage::Member => "step",
         Stage::Prefix => "prefix step",
         Stage::Split => "split",
@@ -180,9 +189,18 @@ fn located(reason: &str, log: &Location) -> String {
         Stage::Prefix => "prefix".to_string(),
         Stage::Root => "prefix".to_string(),
         Stage::Marker => "prefix".to_string(),
-        _ => format!("{}", log.table),
+        _ => format!("{}{}", log.table, book_number(log, side)),
     };
     format!("{} [{} table={} row={} pc={} node={} target={}]", reason, what, table, log.row, site, log.node, log.target)
+}
+
+// A fact without an owner is the fault of no single book.
+fn book_number(log: &Location, side: Option<usize>) -> String {
+    let Some(k) = side else { return String::new() };
+    match log.stage {
+        Stage::Owner => String::new(),
+        _ => format!(" book={}", k),
+    }
 }
 
 fn err_reason(err: CertError) -> &'static str {
@@ -471,6 +489,7 @@ struct Following {
     exits: usize,
     remaining: u32,
     path: String,
+    joint: Option<String>,
 }
 
 #[derive(Clone, Debug, Drop)]
@@ -503,6 +522,7 @@ struct ExpectOpts {
     legacy_auto: bool,
     book: Option<String>,
     joint: Option<String>,
+    segment_joint: Option<String>,
 }
 
 const DUPLICATE_OPT_PREFIX: &str = "duplicate option: ";
@@ -616,6 +636,11 @@ fn read_condition(opts: &mut ExpectOpts, key: &str, val: &str) -> Result<(), Str
     } else if key == "--segment" {
         check_not_dup(opts.segment.is_some(), key)?;
         opts.segment = Some(val.to_string());
+    } else if key == "--segment-joint" {
+        check_not_dup(opts.segment_joint.is_some(), key)?;
+        opts.segment_joint = Some(val.to_string());
+    } else if key == "--then-joint" {
+        return Err("--then-joint FILE has to come directly after the --then K RESIDUAL V3 of its table".to_string());
     } else if key == "--remaining" {
         check_not_dup(opts.remaining.is_some(), key)?;
         opts.remaining = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
@@ -640,6 +665,25 @@ fn read_condition(opts: &mut ExpectOpts, key: &str, val: &str) -> Result<(), Str
         return read_expect(opts, key, val);
     }
     Ok(())
+}
+
+// One --then K RESIDUAL V3 at i, with the --then-joint FILE of the same table
+// if that is what comes next. Returns how many arguments they take.
+fn read_then(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize, String> {
+    let left = args.len() - i;
+    if left < 4 {
+        return Err("expected --then EXIT_COUNT RESIDUAL V3".to_string());
+    }
+    let exits = parse_u32_dec(args[i + 1].as_str(), 0xFFFF_FFFF)? as usize;
+    let remaining = parse_u32_dec(args[i + 2].as_str(), 0xFFFF_FFFF)?;
+    let path = args[i + 3].as_str().to_string();
+    let named = left > 4 && args[i + 4] == "--then-joint";
+    if named && left < 6 {
+        return Err("missing value for option --then-joint".to_string());
+    }
+    let joint = if named { Some(args[i + 5].as_str().to_string()) } else { None };
+    opts.following.push(Following { exits, remaining, path, joint });
+    Ok(if named { 6 } else { 4 })
 }
 
 fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
@@ -672,6 +716,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         legacy_auto: false,
         book: None,
         joint: None,
+        segment_joint: None,
     };
     let mut acc: Vec<u8> = Vec::new();
     let mut i: usize = 3;
@@ -682,14 +727,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         let key = args[i].as_str();
         let val = args[i + 1].as_str();
         if key == "--then" {
-            if args.len() - i < 4 {
-                return Err("expected --then EXIT_COUNT RESIDUAL V3".to_string());
-            }
-            let exits = parse_u32_dec(val, 0xFFFF_FFFF)? as usize;
-            let remaining = parse_u32_dec(args[i + 2].as_str(), 0xFFFF_FFFF)?;
-            let path = args[i + 3].as_str().to_string();
-            opts.following.push(Following { exits, remaining, path });
-            i += 2;
+            i += read_then(&mut opts, args, i)? - 2;
         } else if key == "--blocks" {
             check_not_dup(opts.blocks.is_some(), key)?;
             opts.blocks = Some(val.to_string());
@@ -724,8 +762,42 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         i += 2;
     }
     check_combined(&opts)?;
+    share_books(&mut opts)?;
     append_acc(&mut opts.carry, &mut acc);
     Ok(opts)
+}
+
+/// Give every table its own file of books. Afterwards joint belongs to the
+/// certificate, or to the table of --segment, and each other table of a chain
+/// has its own in following.
+///
+/// With --then, a --joint belongs to the last table, as it did before the
+/// others could have one. Beside an option that names its table that would be
+/// easy to misread, so the two ways can't be mixed.
+fn share_books(opts: &mut ExpectOpts) -> Result<(), String> {
+    let n = opts.following.len();
+    let mut named = opts.segment_joint.is_some();
+    let mut i: usize = 0;
+    while i < n {
+        named = named || opts.following[i].joint.is_some();
+        i += 1;
+    }
+    if opts.segment_joint.is_some() && opts.segment.is_none() {
+        return Err("--segment-joint needs --segment".to_string());
+    }
+    if named && opts.joint.is_some() {
+        return Err("--joint cannot be combined with --segment-joint or --then-joint: use --then-joint for the last table too".to_string());
+    }
+    if named && opts.gap_site.is_some() {
+        return Err("--segment-joint and --then-joint cannot be combined with --gap-site".to_string());
+    }
+    // check_books refuses a --joint beside --gap-site, so that one stays.
+    if named {
+        opts.joint = opts.segment_joint.take();
+    } else if n > 0 && opts.gap_site.is_none() {
+        opts.following[n - 1].joint = opts.joint.take();
+    }
+    Ok(())
 }
 
 /// Options that only make sense together, or that exclude each other.
@@ -1053,7 +1125,8 @@ fn read_following(
             Ok(b) => b,
             Err(e) => return Err(format!("cannot read continuation {}: {}", file.path, e)),
         };
-        later.push(lift::batch::Next { exits: file.exits, remaining: file.remaining, data });
+        let book = read_joint(&file.joint, Some(i + 1))?;
+        later.push(lift::batch::Next { exits: file.exits, remaining: file.remaining, data, book });
         parts.push_str(&format!("+{}", left - file.remaining));
         left = file.remaining;
         i += 1;
@@ -1076,6 +1149,7 @@ fn run_segment(
     };
     let (more, parts) = read_following(&opts.following, delay, remaining)?;
     let mut log = Location::empty();
+    let mut side: Option<usize> = None;
     let checked = if let Some(site) = opts.gap_site {
         lift::batch::paced_located(
             prg, cert, data, raw, &tail, &more, gs, delay, site, remaining,
@@ -1084,7 +1158,7 @@ fn run_segment(
     } else {
         lift::batch::chain_joined(
             prg, cert, data, raw, &tail, &more, gs, delay, remaining,
-            opts.any_shifts, &opts.carry, opts.contracts, extra, &mut log,
+            opts.any_shifts, &opts.carry, opts.contracts, extra, &mut side, &mut log,
         )
     };
     let v = match checked {
@@ -1092,7 +1166,7 @@ fn run_segment(
         Err(CertError::BadMask) => return Err(located("segment mask, checkpoint or target mismatch", &log)),
         Err(CertError::BadCount) => return Err(located("invalid count, missing --then exit or no segment checkpoint", &log)),
         Err(CertError::BadInitMember) => return Err(located("initial or segment entry coverage or price failed", &log)),
-        Err(e) => return Err(located(err_reason(e), &log)),
+        Err(e) => return Err(located_in(err_reason(e), &log, side)),
     };
     check_via(opts, &v, prg.len(), digest)?;
     let total = delay as u64 + remaining as u64;
@@ -1196,20 +1270,31 @@ fn is_joint(b: &[u8]) -> bool {
     b.len() >= 4 && b[0] == b'R' && b[1] == b'L' && b[2] == b'T' && b[3] == b'J'
 }
 
-// The file of --book or --joint, whose magic has to agree with the option.
-fn read_book(opts: &ExpectOpts) -> Result<Vec<u8>, String> {
-    let several = opts.joint.is_some();
-    if several && opts.book.is_some() {
-        return Err("--book and --joint exclude each other".to_string());
-    }
-    let chosen = if several { &opts.joint } else { &opts.book };
+// The books that a certificate uses, or a table of a chain with that number.
+// Without a file there are no bytes.
+fn read_joint(chosen: &Option<String>, table: Option<usize>) -> Result<Vec<u8>, String> {
     let Some(ref path) = *chosen else { return Ok(Vec::new()) };
     let b = match fs::read(path.as_str()) {
         Ok(b) => b,
         Err(e) => return Err(format!("cannot read book {}: {}", path, e)),
     };
-    if several && !is_joint(&b) { return Err("bad magic (expected RLTJ)".to_string()); }
-    if !several && is_joint(&b) { return Err("bad magic (expected RLTB)".to_string()); }
+    if is_joint(&b) { return Ok(b); }
+    let place = match table { Some(k) => format!(" [file of books table={}]", k), None => String::new() };
+    Err(format!("bad magic (expected RLTJ){}", place))
+}
+
+// The file of --book or --joint, whose magic has to agree with the option.
+fn read_book(opts: &ExpectOpts) -> Result<Vec<u8>, String> {
+    if opts.joint.is_some() && opts.book.is_some() {
+        return Err("--book and --joint exclude each other".to_string());
+    }
+    let first = if opts.following.is_empty() { None } else { Some(0) };
+    let Some(ref path) = opts.book else { return read_joint(&opts.joint, first) };
+    let b = match fs::read(path.as_str()) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("cannot read book {}: {}", path, e)),
+    };
+    if is_joint(&b) { return Err("bad magic (expected RLTB)".to_string()); }
     Ok(b)
 }
 
@@ -1234,7 +1319,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
         return Err(
             format!("{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--acc-at SITES] [--expect-shifts any] ",
                 "[--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--persist SITE] ",
-                "[--otherwise V3 | --segment V3 --remaining R [--gap-site SITE] [--then K RESIDUAL V3]...] [--contracts 1] [--book FILE | --joint FILE] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
+                "[--otherwise V3 | --segment V3 --remaining R [--gap-site SITE] [--segment-joint FILE] [--then K RESIDUAL V3 [--then-joint FILE]]...] [--contracts 1] [--book FILE | --joint FILE] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
         );
     }
     let opts = parse_expect_opts(args)?;
@@ -1329,7 +1414,7 @@ fn main() -> ExitCode {
     // Keep lower-only invocations with a ROM named witness, bracket, reach or check-v3.
     let lower = args.len() == 3 || (args.len() > 3
         && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at" || args[3] == "--acc-at"
-            || args[3] == "--contracts" || args[3] == "--segment" || args[3] == "--remaining" || args[3] == "--otherwise" || args[3] == "--persist" || args[3] == "--gap-site"
+            || args[3] == "--contracts" || args[3] == "--segment" || args[3] == "--segment-joint" || args[3] == "--remaining" || args[3] == "--otherwise" || args[3] == "--persist" || args[3] == "--gap-site"
             || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay" || args[3] == "--book" || args[3] == "--joint"
             || args[3] == "--observe" || args[3] == "--observe-through" || args[3] == "--observe-price"));
     if !lower && args.len() >= 2 && (args[1] == "witness" || args[1] == "bracket") {
