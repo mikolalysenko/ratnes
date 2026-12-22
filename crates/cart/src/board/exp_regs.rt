@@ -1,0 +1,423 @@
+//! EXPERIMENTAL boards with a few plain registers: nobody has described them, and what they do here is
+//! what another emulator does (`exp.rt`). UNPINNED, all of it.
+//!
+//! Each has at most eight byte registers and nothing that counts. What the registers select is worked out in
+//! 8 KiB pages of PRG and 1 KiB pages of CHR.
+#![dialect(Rust)]
+
+use super::exp::{single, split, wired};
+use super::exp_mmc3::{same, wide};
+use super::{Arrangement, bank_offset, read_chr, read_prg_ram, write_chr, write_prg_ram};
+use crate::Mirroring;
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+
+/// The board, by its mapper number and, where it matters, its submapper.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpRegsKind {
+    /// 32 KiB of each, with tiles that a write can switch off.
+    M181,
+    /// OK-043.
+    M239,
+    /// I030.
+    M343,
+    /// Mapper 343, submapper 1.
+    M343One,
+    /// KS7009.
+    M486,
+    /// NTDEC 2718.
+    M557,
+    /// 3355.
+    M587,
+    /// ET-81.
+    M588,
+    /// K-3021 and 3936.
+    M598,
+    /// New Star TX5 and 8IN1.
+    M605,
+    /// 63-100.
+    M609,
+    /// New Star 9135.
+    M614,
+    /// LB12in1.
+    M615,
+    /// N6-H/D+RAM.
+    M640,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpRegs {
+    pub kind: ExpRegsKind,
+    /// 557: the register that the next write to an odd address goes to.
+    pub index: u8,
+    pub regs: [u8; 8],
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn exp_regs_kind(mapper: u16, submapper: u8) -> Option<ExpRegsKind>
+    ensures sem { result ≡ specs.exp_regs_kind mapper submapper }
+{
+    match mapper {
+        181 => Some(ExpRegsKind::M181),
+        239 => Some(ExpRegsKind::M239),
+        343 => if submapper == 0 { Some(ExpRegsKind::M343) } else { Some(ExpRegsKind::M343One) },
+        486 => Some(ExpRegsKind::M486),
+        557 => Some(ExpRegsKind::M557),
+        587 => Some(ExpRegsKind::M587),
+        588 => Some(ExpRegsKind::M588),
+        598 => Some(ExpRegsKind::M598),
+        605 => Some(ExpRegsKind::M605),
+        609 => Some(ExpRegsKind::M609),
+        614 => Some(ExpRegsKind::M614),
+        615 => Some(ExpRegsKind::M615),
+        640 => Some(ExpRegsKind::M640),
+        _ => None,
+    }
+}
+
+/// The 8 KiB page in `slot` of $8000-$FFFF with the 16 KiB bank `low` at $8000 and `high` at $C000.
+fn halves(low: usize, high: usize, slot: usize) -> usize
+    ensures sem { result ≡ specs.exp_regs_halves low high slot }
+{
+    if (slot & 0x02) != 0 { same(high, slot) } else { same(low, slot) }
+}
+
+/// The byte at `addr` with the 8 KiB page `page` of PRG ROM there.
+fn rom_byte(prg: &[u8], page: usize, addr: u16) -> Option<u8>
+    ensures sem { result ≡ specs.exp_regs_rom_byte prg.now page addr }
+{
+    if prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)]) }
+}
+
+impl ExpRegs {
+    /// The registers at power-on. 486 and 557 start with two different pages at $8000 and $A000.
+    pub fn new(kind: ExpRegsKind) -> ExpRegs
+        ensures sem { result ≡ specs.exp_regs_new kind }
+    {
+        let last = match kind {
+            ExpRegsKind::M486 | ExpRegsKind::M557 => 1,
+            _ => 0,
+        };
+        ExpRegs { kind, index: 0, regs: [0, 0, 0, 0, 0, 0, 0, last] }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.exp_regs_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    fn reg(&self, index: usize) -> usize
+        requires inside { index < 8 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_regs_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// A reset clears the registers. Nothing on 181, 486 and 557 notices one, and 640 keeps its four bytes.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.exp_regs_reset self.old }
+    {
+        self.regs = match self.kind {
+            ExpRegsKind::M181 | ExpRegsKind::M486 | ExpRegsKind::M557 => self.regs,
+            ExpRegsKind::M640 => [0, 0, 0, 0, self.byte(4), self.byte(5), self.byte(6), self.byte(7)],
+            _ => [0, 0, 0, 0, 0, 0, 0, 0],
+        };
+    }
+
+    /// The 8 KiB page of PRG ROM in slot `s` of $8000-$FFFF.
+    fn page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_regs_page self.now s }
+    {
+        let r0 = self.reg(0);
+        let r1 = self.reg(1);
+        let r2 = self.reg(2);
+        match self.kind {
+            ExpRegsKind::M181 => halves(0, 0xFF, s),
+            ExpRegsKind::M239 => if (r0 & 0x04) != 0 { wide(r0 >> 1, s) } else { same(r0, s) },
+            ExpRegsKind::M343 => {
+                if (r0 & 0x07) == 0 {
+                    wide((r0 << 2) | (r1 & 0x03), s)
+                } else {
+                    halves((r0 << 3) | (r1 & 0x07), (r0 << 3) | 7, s)
+                }
+            }
+            ExpRegsKind::M343One => halves((r0 << 3) | (r1 & 0x07), (r0 << 3) | 7, s),
+            ExpRegsKind::M486 => if s >= 2 { 0xFE | (s & 0x01) } else { self.reg(6 + s) },
+            ExpRegsKind::M557 => if s >= 2 { 0x0E | (s & 0x01) } else { self.reg(6 + s) & 0x0F },
+            ExpRegsKind::M587 => {
+                if (r0 & 0x02) != 0 {
+                    halves((r0 & 0xF8) | (r1 & 0x07), r0 | 7, s)
+                } else if (r0 & 0x80) != 0 {
+                    wide(((r0 >> 1) & 0x7C) | (r1 & 0x03), s)
+                } else {
+                    same((r0 & 0xF8) | (r1 & 0x07), s)
+                }
+            }
+            ExpRegsKind::M588 => wide((r0 >> 4) & 0x07, s),
+            ExpRegsKind::M598 => halves((r1 & 0x18) | (r0 & 0x07), (r1 & 0x18) | 7, s),
+            ExpRegsKind::M605 => self.page_605(s),
+            // Two lines come from the CPU or from the register, each by a bit of its own.
+            ExpRegsKind::M609 => {
+                let own = (r0 >> 5) & 0x03;
+                (r0 & (0xFF ^ own)) | (s & own)
+            }
+            ExpRegsKind::M614 => {
+                let outer = (r0 & 0x30) | ((r1 << 3) & 0x08);
+                if (r0 & 0x08) == 0 {
+                    halves(outer | (r2 & 0x07), outer | 7, s)
+                } else if (r0 & 0x40) != 0 {
+                    wide((outer >> 1) | ((r0 >> 1) & 0x03), s)
+                } else {
+                    same(outer | (r2 & 0x07), s)
+                }
+            }
+            ExpRegsKind::M615 => self.page_615(s),
+            ExpRegsKind::M640 => {
+                if (r1 & 0x08) == 0 {
+                    halves(r0, r0 | 7, s)
+                } else if (r1 & 0x04) != 0 {
+                    same(r0, s)
+                } else {
+                    wide(r0 >> 1, s)
+                }
+            }
+        }
+    }
+
+    fn page_605(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_regs_page_605 self.now s }
+    {
+        let r1 = self.reg(1);
+        let lines = self.reg(2);
+        let outer = (lines >> 3) & 0x18;
+        if (self.reg(3) & 0x01) == 0 {
+            halves(outer | (r1 & 0xFE), outer | r1 | 1, s)
+        } else if (lines & 0x20) != 0 {
+            halves(outer | (r1 & 0x07), outer | 7, s)
+        } else {
+            // Games of 64 KiB, by the lower two of the three lines that a game may switch.
+            let outer = (lines >> 3) & 0x1C;
+            halves(outer | (r1 & 0x07), outer | (r1 & 0x04) | 3, s)
+        }
+    }
+
+    fn page_615(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_regs_page_615 self.now s }
+    {
+        let r0 = self.reg(0);
+        let r1 = self.reg(1);
+        let r2 = self.reg(2);
+        let outer = (r0 & 0x30) | ((r1 << 3) & 0x08);
+        if (r0 & 0x08) == 0 {
+            wide((outer >> 1) | ((r0 >> 1) & 0x03), s)
+        } else if (r0 & 0x20) != 0 && (r1 & 0x01) != 0 {
+            let outer = outer | (r0 & 0x04);
+            halves(outer | (r2 & 0x03), outer | 3, s)
+        } else {
+            halves(outer | (r2 & 0x07), outer | 7, s)
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_regs_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            rom_byte(prg, self.page(((addr as usize) >> 13) & 0x03), addr)
+        } else if addr >= 0x6000 {
+            match self.kind {
+                ExpRegsKind::M588 => rom_byte(prg, (self.reg(1) & 0x07) | 0x08, addr),
+                _ => read_prg_ram(prg_ram, addr),
+            }
+        } else if addr >= 0x5000 {
+            match self.kind {
+                ExpRegsKind::M640 => Some(self.byte(4 + (addr & 0x03) as usize)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// What the bus carries when the CPU writes `data` over the ROM. On 343 a 0 of either wins.
+    fn conflict(&self, prg: &[u8], addr: u16, data: u8) -> u8
+        requires upper { 32768 ≤ addr }
+        ensures sem { result ≡ specs.exp_regs_conflict self.now prg.now addr «data» }
+    {
+        match self.kind {
+            ExpRegsKind::M343 | ExpRegsKind::M343One => {
+                match rom_byte(prg, self.page(((addr as usize) >> 13) & 0x03), addr) {
+                    Some(rom) => data & rom,
+                    None => data,
+                }
+            }
+            _ => data,
+        }
+    }
+
+    /// The registers at $8000-$FFFF.
+    fn write_high(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_regs_write_high self.old addr «data» }
+    {
+        let lines = (addr & 0xFF) as u8;
+        let a14 = (addr & 0x4000) != 0;
+        match self.kind {
+            ExpRegsKind::M181 => self.regs[0] = data,
+            ExpRegsKind::M239 => self.regs[0] = lines,
+            ExpRegsKind::M343 | ExpRegsKind::M343One => self.regs[1] = data,
+            ExpRegsKind::M486 => if addr < 0xA000 { self.regs[(addr & 0x07) as usize] = data; },
+            ExpRegsKind::M557 => {
+                if addr < 0xA000 {
+                    if (addr & 0x01) != 0 {
+                        self.regs[(self.index & 0x07) as usize] = data;
+                    } else {
+                        self.index = data & 0x07;
+                    }
+                }
+            }
+            // Once its D7 is set the first register keeps what it has.
+            ExpRegsKind::M587 => self.regs[(self.byte(0) >> 7) as usize] = data,
+            ExpRegsKind::M588 => if addr >= 0xE000 { self.regs[((addr >> 12) & 0x01) as usize] = data; },
+            ExpRegsKind::M598 => self.regs[(data >> 7) as usize] = data,
+            ExpRegsKind::M605 => {
+                if a14 {
+                    self.regs[1] = data;
+                } else {
+                    self.regs = [data, self.byte(1), lines, (addr >> 8) as u8, 0, 0, 0, 0];
+                }
+            }
+            ExpRegsKind::M609 => {}
+            ExpRegsKind::M614 => {
+                if a14 {
+                    self.regs[2] = data;
+                } else {
+                    self.regs = [data, lines, self.byte(2), 0, 0, 0, 0, 0];
+                }
+            }
+            ExpRegsKind::M615 => self.regs[2] = data,
+            ExpRegsKind::M640 => {
+                if a14 {
+                    self.regs[0] = (self.byte(0) & 0xF8) | (data & 0x07);
+                } else {
+                    self.regs[((addr >> 8) & 0x01) as usize] = data;
+                }
+            }
+        }
+    }
+
+    /// The registers below $8000.
+    fn write_low(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_regs_write_low self.old addr «data» }
+    {
+        let at_5000 = (addr & 0xF000) == 0x5000;
+        match self.kind {
+            ExpRegsKind::M343 | ExpRegsKind::M343One => if at_5000 { self.regs[0] = data; },
+            ExpRegsKind::M609 => if addr < 0x6000 && (addr & 0x0100) != 0 { self.regs[0] = data; },
+            ExpRegsKind::M615 => {
+                if addr >= 0x6000 {
+                    self.regs = [data, (addr & 0xFF) as u8, self.byte(2), 0, 0, 0, 0, 0];
+                }
+            }
+            ExpRegsKind::M640 => {
+                if at_5000 {
+                    self.regs[4 + (addr & 0x03) as usize] = data;
+                } else if addr >= 0x6000 {
+                    self.regs[0] = (self.byte(0) & 0xF8) | (data & 0x07);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg: &[u8], prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.exp_regs_cpu_write_board self.old prg.now addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.exp_regs_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            let value = self.conflict(prg, addr, data);
+            self.write_high(addr, value);
+        } else {
+            if addr >= 0x6000 {
+                match self.kind {
+                    ExpRegsKind::M588 => {}
+                    _ => write_prg_ram(prg_ram, addr, data),
+                }
+            }
+            self.write_low(addr, data);
+        }
+    }
+
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+        ensures sem { result ≡ specs.exp_regs_arrangement self.now header }
+    {
+        let r0 = self.byte(0);
+        let r1 = self.byte(1);
+        match self.kind {
+            ExpRegsKind::M181 | ExpRegsKind::M486 => wired(header),
+            ExpRegsKind::M239 => split((r0 & 0x10) != 0),
+            ExpRegsKind::M343 | ExpRegsKind::M343One => split((r0 & 0x08) != 0),
+            // The line of the CHR bank of the last KiB, which selects no tiles here.
+            ExpRegsKind::M557 => split((self.byte(5) & 0x20) != 0),
+            ExpRegsKind::M587 => if (r0 & 0x04) != 0 { single((r1 & 0x10) != 0) } else { split((r0 & 0x01) != 0) },
+            ExpRegsKind::M588 | ExpRegsKind::M609 | ExpRegsKind::M614 | ExpRegsKind::M615 => split((r0 & 0x80) != 0),
+            ExpRegsKind::M598 => {
+                if (r1 & 0x03) == 0 || (r1 & 0x03) == 3 {
+                    single((r1 & 0x01) != 0)
+                } else {
+                    split((r1 & 0x02) != 0)
+                }
+            }
+            ExpRegsKind::M605 => split((r0 & 0x01) != 0),
+            ExpRegsKind::M640 => split((r1 & 0x01) != 0),
+        }
+    }
+
+    /// The 1 KiB page of CHR in slot `k`.
+    fn tile(&self, k: usize) -> usize
+        requires inside { k < 8 }
+        ensures sem { result ≡ specs.exp_regs_tile self.now k }
+    {
+        match self.kind {
+            ExpRegsKind::M239 => self.reg(0) * 8 + k,
+            ExpRegsKind::M588 => (self.reg(0) & 0x0F) * 8 + k,
+            ExpRegsKind::M486 => {
+                if k >= 4 { self.reg((k & 0x03) + 2) } else { (self.reg(k >> 1) & 0xFE) | (k & 0x01) }
+            }
+            _ => k,
+        }
+    }
+
+    /// Whether the board has switched its tiles off.
+    fn dark(&self) -> bool
+        ensures sem { result ≡ specs.exp_regs_dark self.now }
+    {
+        match self.kind {
+            ExpRegsKind::M181 => (self.byte(0) & 0x01) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.exp_regs_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        if self.dark() {
+            0xFF
+        } else {
+            read_chr(chr, chr_ram, CHR_1K, self.tile(((addr as usize) >> 10) & 0x07), addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.exp_regs_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if !self.dark() {
+            write_chr(chr, chr_ram, CHR_1K, self.tile(((addr as usize) >> 10) & 0x07), addr, data);
+        }
+    }
+}

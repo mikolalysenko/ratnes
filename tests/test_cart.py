@@ -328,14 +328,14 @@ class CartTests(unittest.TestCase):
 
     def test_unsupported_and_supported_mappers(self):
         prg = tagged_banks(1, 16384)
-        for mapper in (98, 124, 181):
+        for mapper in (98, 124, 247):
             with self.subTest(fmt="ines", mapper=mapper):
                 flags6 = (mapper & 0x0F) << 4
                 header = bytes([0x4E, 0x45, 0x53, 0x1A, 1, 0, flags6, mapper & 0xF0]) + bytes(8)
                 done = run_cartcheck(self.write_rom(header + prg, f"ines_m{mapper}.nes"), "r 8000\n")
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(f"unsupported mapper {mapper}".encode("ascii"), done.stderr)
-        for mapper in (98, 181, 0x5AB):
+        for mapper in (98, 247, 0x5AB):
             with self.subTest(fmt="nes2", mapper=mapper):
                 img = nes2(prg, mapper=mapper)
                 done = run_cartcheck(self.write_rom(img, f"nes2_m{mapper}.nes"), "r 8000\n")
