@@ -1,0 +1,378 @@
+-- Register semantics of the EXPERIMENTAL consoles whose CPU and PPU share one address space. They say what
+-- ratnes does: see `Exp.antt`, and `src/board/exp_onebus.rt`, which names the sources and lists the fields.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use bank_offset, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.Boards use
+    mmc3_arrangement, mmc3_chr_bank, mmc3_clock_irq, mmc3_cpu_clock, mmc3_irq, mmc3_ppu_addr, mmc3_reg,
+    mmc3_with_revision
+from Rattle.cart.types use
+    Rom, board-Arrangement as Arrangement, board-exp_onebus-ExpOneBus as ExpOneBus,
+    board-exp_onebus-ExpOneBusKind as ExpOneBusKind, board-mmc3-Mmc3Revision as Mmc3Revision
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb,
+    not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌||◌
+from native.List use get_elem?, get_or, replicate, set
+
+-- ---- Which console ----
+
+abbrev pub exp_onebus_kind : (mapper submapper : ℕ) → Option ExpOneBusKind
+exp_onebus_kind mapper submapper =
+    cond (leb 10 submapper) None
+    (cond (eqb mapper 256) (Some ExpOneBusKind.M256)
+    (cond (eqb mapper 270) (Some ExpOneBusKind.M270)
+    (cond (eqb mapper 408) (Some ExpOneBusKind.M408)
+    (cond (eqb mapper 436) (Some ExpOneBusKind.M436) None))))
+
+-- Without CHR ROM the PPU finds its pictures in the PRG ROM.
+abbrev pub exp_onebus_one_space : Rom → Rom
+exp_onebus_one_space rom =
+    let ours : Bool = elim (exp_onebus_kind rom.header.mapper rom.header.submapper) [ Some _ ↦ true | None ↦ false ] in
+    cond (ours && eqb (length rom.chr) 0) (record rom { chr = rom.prg }) rom
+
+-- ---- Registers ----
+
+abbrev pub exp_onebus_new : ExpOneBusKind → (submapper : ℕ) → ExpOneBus
+exp_onebus_new kind submapper = record {
+    kind = kind;
+    submapper = submapper;
+    cpu = set (replicate 64 0) 15 255;
+    ppu = replicate 16 0;
+    own = set (replicate 16 0) 4 12;
+    seen = 0;
+    same = 0;
+    mmc3 = mmc3_with_revision Mmc3Revision.Alt;
+}
+
+abbrev pub exp_onebus_port : ExpOneBus → (index : ℕ) → ℕ
+exp_onebus_port b index = get_or b.cpu index 0
+
+abbrev pub exp_onebus_video : ExpOneBus → (index : ℕ) → ℕ
+exp_onebus_video b index = get_or b.ppu index 0
+
+abbrev pub exp_onebus_saved : ExpOneBus → (index : ℕ) → ℕ
+exp_onebus_saved b index = get_or b.own index 0
+
+abbrev pub exp_onebus_fit : ExpOneBus → (serial : Bool) → ExpOneBus
+exp_onebus_fit b serial = record b { own = set b.own 15 (cond serial 1 0) }
+
+abbrev pub exp_onebus_reset : ExpOneBus → ExpOneBus
+exp_onebus_reset b = exp_onebus_fit (exp_onebus_new b.kind b.submapper) (eqb (exp_onebus_saved b 15) 1)
+
+-- ---- Banks ----
+
+abbrev pub exp_onebus_prg_mask : (select : ℕ) → ℕ
+exp_onebus_prg_mask select =
+    let mode = bit_and select 7 in
+    cond (eqb mode 0) 63
+    (cond (eqb mode 1) 31
+    (cond (eqb mode 2) 15
+    (cond (eqb mode 3) 7
+    (cond (eqb mode 4) 3
+    (cond (eqb mode 5) 1
+    (cond (eqb mode 6) 0 255))))))
+
+abbrev pub exp_onebus_chr_mask : (select : ℕ) → ℕ
+exp_onebus_chr_mask select =
+    let mode = bit_and select 7 in
+    cond (eqb mode 1) 127
+    (cond (eqb mode 2) 63
+    (cond (eqb mode 4) 31
+    (cond (eqb mode 5) 15
+    (cond (eqb mode 6) 7 255))))
+
+-- Which chip 408 takes the writes above $8000 for: 2 an MMC1, 3 a UNROM, or an MMC3.
+abbrev pub exp_onebus_chip : ExpOneBus → ℕ
+exp_onebus_chip b = elim b.kind [
+    ExpOneBusKind.M408 ↦ bit_and (exp_onebus_port b 11 / 16) 3
+    | _ ↦ 0
+]
+
+abbrev pub exp_onebus_asked : ExpOneBus → (s : ℕ) → ℕ
+exp_onebus_asked b s =
+    let swapped = not (eqb (bit_and b.mmc3.bank_select 64) 0) in
+    let first : ℕ = cond swapped 2 0 in
+    cond (eqb s 1) (mmc3_reg b.mmc3 7)
+    (cond (eqb s 3) 255
+    (cond (eqb s first) (mmc3_reg b.mmc3 6)
+    (cond (not (eqb (bit_and (exp_onebus_port b 11) 64) 0)) (exp_onebus_port b 9) 254)))
+
+abbrev pub exp_onebus_bank_mmc1 : ExpOneBus → (mask beside s : ℕ) → ℕ
+exp_onebus_bank_mmc1 b mask beside s =
+    let mode = bit_and (exp_onebus_saved b 4 / 4) 3 in
+    let asked : ℕ =
+        cond (eqb mode 3 && leb 2 s) 255
+        (cond (eqb mode 2 && ltb s 2) 0 (exp_onebus_saved b 7)) in
+    bit_or (bit_and asked (mask / 2)) (beside / 2)
+
+abbrev pub exp_onebus_page_mmc1 : ExpOneBus → (mask beside s : ℕ) → ℕ
+exp_onebus_page_mmc1 b mask beside s =
+    let bank = exp_onebus_bank_mmc1 b mask beside s in
+    cond (eqb (bit_and (exp_onebus_saved b 4) 8) 0) (bit_or (bit_and bank 254 * 2) s)
+        (bit_or (bank * 2) (bit_and s 1))
+
+abbrev pub exp_onebus_outer_270 : ExpOneBus → ℕ
+exp_onebus_outer_270 b =
+    let port = exp_onebus_port b 44 in
+    cond (eqb b.submapper 1) (bit_and (port / 2) 1)
+    (cond (eqb b.submapper 2) (bit_or (bit_and (port / 2) 1) (bit_and port 1 * 2))
+    (cond (eqb b.submapper 3) (bit_and (port / 4) 1)
+        (bit_or (cond (not (eqb (bit_and port 6) 0)) 1 0) (bit_and port 1 * 2))))
+
+abbrev pub exp_onebus_outer_408 : ExpOneBus → ℕ
+exp_onebus_outer_408 b =
+    cond (eqb (exp_onebus_saved b 15) 1) (exp_onebus_port b 15 / 32)
+        (bit_and (exp_onebus_port b 57 / 2) 1)
+
+abbrev pub exp_onebus_outer_prg : ExpOneBus → (page : ℕ) → ℕ
+exp_onebus_outer_prg b page = elim b.kind [
+    ExpOneBusKind.M256 ↦ page
+    | ExpOneBusKind.M270 ↦ bit_or (bit_and page 2047) (exp_onebus_outer_270 b * 2048)
+    | ExpOneBusKind.M408 ↦ bit_or (bit_and page 2047) (exp_onebus_outer_408 b * 2048)
+    | ExpOneBusKind.M436 ↦
+        cond (eqb b.submapper 1)
+            (bit_or (bit_and page 2047) (cond (eqb (bit_and (exp_onebus_port b 28) 5) 1) 2048 0))
+            (bit_or (bit_or (bit_and page 1023) (bit_and (exp_onebus_port b 15) 32 * 32))
+                (bit_and (exp_onebus_port b 0) 64 * 32))
+]
+
+abbrev pub exp_onebus_outer_chr : ExpOneBus → (page : ℕ) → ℕ
+exp_onebus_outer_chr b page = elim b.kind [
+    ExpOneBusKind.M256 ↦ page
+    | ExpOneBusKind.M270 ↦ bit_or (bit_and page 16383) (exp_onebus_outer_270 b * 16384)
+    | ExpOneBusKind.M408 ↦ bit_or (bit_and page 16383) (exp_onebus_outer_408 b * 16384)
+    | ExpOneBusKind.M436 ↦
+        cond (eqb b.submapper 1)
+            (bit_or (bit_and page 16383) (cond (eqb (bit_and (exp_onebus_port b 28) 5) 1) 16384 0))
+            (bit_or (bit_or (bit_and page 8191) (bit_and (exp_onebus_port b 15) 32 * 256))
+                (bit_and (exp_onebus_port b 0) 4 * 4096))
+]
+
+-- The page of 8 KiB in slot `s` of $8000-$FFFF.
+abbrev pub exp_onebus_page : ExpOneBus → (s : ℕ) → ℕ
+exp_onebus_page b s =
+    let mask = exp_onebus_prg_mask (exp_onebus_port b 11) in
+    let beside = bit_and (exp_onebus_port b 10) (255 - mask) in
+    let high = bit_and (exp_onebus_port b 0) 240 * 16 in
+    let page : ℕ = cond (eqb (exp_onebus_chip b) 2) (exp_onebus_page_mmc1 b mask beside s)
+        (bit_or (bit_and (exp_onebus_asked b s) mask) beside) in
+    exp_onebus_outer_prg b (bit_or page high)
+
+-- The page of 1 KiB of CHR.
+abbrev pub exp_onebus_tile : ExpOneBus → (addr : ℕ) → ℕ
+exp_onebus_tile b addr =
+    let mask = exp_onebus_chr_mask (exp_onebus_video b 10) in
+    let page = bit_or (bit_and (mmc3_chr_bank b.mmc3 addr) mask) (bit_and (exp_onebus_video b 10) (255 - mask)) in
+    exp_onebus_outer_chr b (bit_or (bit_or page (bit_and (exp_onebus_video b 8) 112 * 16))
+        (bit_and (exp_onebus_port b 0) 15 * 2048))
+
+abbrev pub exp_onebus_on_ram : ExpOneBus → Bool
+exp_onebus_on_ram b = elim b.kind [
+    ExpOneBusKind.M270 ↦ not (eqb (bit_and (exp_onebus_saved b 0) 1) 0)
+    | ExpOneBusKind.M408 ↦ not (eqb (bit_and (exp_onebus_port b 0) 8) 0)
+    | _ ↦ false
+]
+
+-- ---- Reads ----
+
+-- The bit of the serial ROM that was shown last, or 0.
+abbrev pub exp_onebus_shown : ExpOneBus → (misc : List ℕ) → ℕ
+exp_onebus_shown b misc =
+    let at = exp_onebus_saved b 13 in
+    cond (eqb (exp_onebus_saved b 12) 1 && ltb at (length misc))
+        (elim (get_elem? misc at) [
+            Some byte ↦ bit_and (byte / 2 ^ (7 - bit_and (exp_onebus_saved b 14) 7)) 1
+            | None ↦ 0
+        ]) 0
+
+abbrev pub exp_onebus_read_port : ExpOneBus → (misc : List ℕ) → (addr : ℕ) → Option ℕ
+exp_onebus_read_port b misc addr = elim b.kind [
+    ExpOneBusKind.M270 ↦ cond (eqb addr 16684) (Some 0) None
+    | ExpOneBusKind.M408 ↦
+        let port = exp_onebus_port b 57 in
+        let shown = exp_onebus_shown b misc in
+        cond (not (eqb addr 16697) || not (eqb (exp_onebus_saved b 15) 1)) None
+        (cond (not (eqb (bit_and (exp_onebus_port b 56) 8) 0)) (Some (bit_and port 254))
+            (Some (bit_or (bit_and port 246) (shown * 8))))
+    | _ ↦ None
+]
+
+abbrev pub exp_onebus_cpu_read : ExpOneBus → (prg misc prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+exp_onebus_cpu_read b prg misc prg_ram addr =
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0) None
+            (get_elem? prg (bank_offset (length prg) 8192 (exp_onebus_page b (bit_and (addr / 8192) 3)) addr)))
+    (cond (leb 24576 addr) (read_prg_ram prg_ram addr) (exp_onebus_read_port b misc addr))
+
+abbrev pub exp_onebus_ppu_read_chr : ExpOneBus → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+exp_onebus_ppu_read_chr b chr chr_ram addr =
+    cond (exp_onebus_on_ram b) (read_chr [] chr_ram 1024 (bit_and (addr / 1024) 7) addr)
+        (read_chr chr chr_ram 1024 (exp_onebus_tile b addr) addr)
+
+abbrev pub exp_onebus_ppu_write_chr : ExpOneBus → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+exp_onebus_ppu_write_chr b chr chr_ram addr byte =
+    cond (exp_onebus_on_ram b) (write_chr [] chr_ram 1024 (bit_and (addr / 1024) 7) addr byte)
+        (write_chr chr chr_ram 1024 (exp_onebus_tile b addr) addr byte)
+
+abbrev pub exp_onebus_arrangement : ExpOneBus → Arrangement
+exp_onebus_arrangement b = mmc3_arrangement b.mmc3
+
+-- ---- The timer ----
+
+abbrev pub exp_onebus_ppu_addr : ExpOneBus → (addr : ℕ) → ExpOneBus
+exp_onebus_ppu_addr b addr =
+    cond (eqb (bit_and (exp_onebus_port b 11) 128) 0) (record b { mmc3 = mmc3_ppu_addr b.mmc3 addr }) b
+
+-- The third read in a row of one address in a nametable is the first of a line.
+abbrev pub exp_onebus_ppu_read_step : ExpOneBus → (addr : ℕ) → ExpOneBus
+exp_onebus_ppu_read_step b addr =
+    let again = eqb addr b.seen && leb 8192 addr in
+    let line = again && eqb b.same 1 in
+    let same : ℕ = cond (not again) 0 (cond (eqb b.same 0) 1 2) in
+    let next : ExpOneBus = record b { seen = addr; same = same } in
+    cond (line && not (eqb (bit_and (exp_onebus_port b 11) 128) 0))
+        (record next { mmc3 = mmc3_clock_irq b.mmc3 }) next
+
+abbrev pub exp_onebus_cpu_clock : ExpOneBus → ExpOneBus
+exp_onebus_cpu_clock b = record b { mmc3 = mmc3_cpu_clock b.mmc3 }
+
+abbrev pub exp_onebus_irq : ExpOneBus → Bool
+exp_onebus_irq b = mmc3_irq b.mmc3
+
+-- ---- Writes ----
+
+-- The MMC3's register for the write to $2010 + `index`, from 2 to 7.
+abbrev pub exp_onebus_video_register : (submapper index : ℕ) → ℕ
+exp_onebus_video_register submapper index =
+    cond (eqb submapper 1 || eqb submapper 5)
+        (cond (eqb index 2) 3 (cond (eqb index 3) 2 (cond (eqb index 4) 1
+        (cond (eqb index 5) 0 (cond (eqb index 6) 5 4)))))
+    (cond (eqb submapper 3)
+        (cond (eqb index 2) 1 (cond (eqb index 3) 0 (cond (eqb index 4) 5
+        (cond (eqb index 5) 4 (cond (eqb index 6) 2 3)))))
+    (cond (eqb submapper 4)
+        (cond (eqb index 2) 4 (cond (eqb index 3) 1 (cond (eqb index 4) 2
+        (cond (eqb index 5) 0 (cond (eqb index 6) 5 3)))))
+        (cond (eqb index 6) 0 (cond (eqb index 7) 1 (cond (eqb index 2) 2
+        (cond (eqb index 3) 3 (cond (eqb index 4) 4 5)))))))
+
+abbrev pub exp_onebus_mmc3_register : (submapper byte : ℕ) → ℕ
+exp_onebus_mmc3_register submapper byte =
+    let index = bit_and byte 7 in
+    cond (eqb submapper 1) (cond (ltb index 6) (5 - index) index)
+    (cond (eqb submapper 2) (cond (ltb index 6) index (13 - index)) index)
+
+abbrev pub exp_onebus_order : ExpOneBus → ℕ
+exp_onebus_order b = elim b.kind [ ExpOneBusKind.M256 ↦ b.submapper | _ ↦ 0 ]
+
+abbrev pub exp_onebus_set_bank : ExpOneBus → (index byte : ℕ) → ExpOneBus
+exp_onebus_set_bank b index byte = record b { mmc3 = record b.mmc3 { regs = set b.mmc3.regs index byte } }
+
+abbrev pub exp_onebus_write_video : ExpOneBus → (index byte : ℕ) → ExpOneBus
+exp_onebus_write_video b index byte =
+    cond (leb 2 index && ltb index 8)
+        (exp_onebus_set_bank b (exp_onebus_video_register (exp_onebus_order b) index) byte)
+        (record b { ppu = set b.ppu index byte })
+
+abbrev pub exp_onebus_write_port : ExpOneBus → (index byte : ℕ) → ExpOneBus
+exp_onebus_write_port b index byte =
+    let second = eqb (exp_onebus_order b) 2 in
+    cond (eqb index 1) (record b { mmc3 = record b.mmc3 { irq_latch = byte } })
+    (cond (eqb index 2) (record b { mmc3 = record b.mmc3 { irq_counter = 0; irq_reload = true } })
+    (cond (eqb index 3) (record b { mmc3 = record b.mmc3 { irq_enabled = false; irq_pending = false } })
+    (cond (eqb index 4) (record b { mmc3 = record b.mmc3 { irq_enabled = true } })
+    (cond (eqb index 5) (record b { mmc3 = record b.mmc3 { bank_select = byte } })
+    (cond (eqb index 6) (record b { mmc3 = record b.mmc3 { mirror_horizontal = not (eqb (bit_and byte 1) 0) } })
+    (cond (eqb index 7) (exp_onebus_set_bank b (cond second 7 6) byte)
+    (cond (eqb index 8) (exp_onebus_set_bank b (cond second 6 7) byte)
+        (record b { cpu = set b.cpu index byte }))))))))
+
+abbrev pub exp_onebus_write_mmc3 : ExpOneBus → (addr byte : ℕ) → ExpOneBus
+exp_onebus_write_mmc3 b addr byte =
+    let at = bit_and addr 57345 in
+    let index = exp_onebus_mmc3_register (exp_onebus_order b) byte in
+    let select = bit_or (bit_or (bit_and b.mmc3.bank_select 56) (bit_and byte 192)) index in
+    cond (eqb at 32768) (record b { mmc3 = record b.mmc3 { bank_select = select } })
+    (cond (eqb at 32769) (exp_onebus_set_bank b (bit_and b.mmc3.bank_select 7) byte)
+    (cond (eqb at 40960) (exp_onebus_write_port b 6 byte)
+    (cond (eqb at 40961) b
+    (cond (eqb at 49152) (exp_onebus_write_port b 1 byte)
+    (cond (eqb at 49153) (exp_onebus_write_port b 2 byte)
+    (cond (eqb at 57344) (exp_onebus_write_port b 3 byte)
+        (exp_onebus_write_port b 4 byte)))))))
+
+abbrev pub exp_onebus_write_unrom : ExpOneBus → (byte : ℕ) → ExpOneBus
+exp_onebus_write_unrom b byte =
+    let low = bit_and byte 127 * 2 in
+    exp_onebus_set_bank (exp_onebus_set_bank b 6 low) 7 (bit_or low 1)
+
+-- An MMC1's CHR banks, in the registers of the MMC3.
+abbrev pub exp_onebus_show_mmc1 : ExpOneBus → ExpOneBus
+exp_onebus_show_mmc1 b =
+    let first = bit_and (exp_onebus_saved b 5) 63 * 4 in
+    let second = bit_and (exp_onebus_saved b 6) 63 * 4 in
+    let small = not (eqb (bit_and (exp_onebus_saved b 4) 16) 0) in
+    let low : ℕ = cond small first (bit_and first 248) in
+    let high : ℕ = cond small second (bit_or low 4) in
+    record b { mmc3 = record b.mmc3 {
+        regs = low ∷ bit_or low 2 ∷ high ∷ bit_or high 1 ∷ bit_or high 2 ∷ bit_or high 3
+            ∷ mmc3_reg b.mmc3 6 ∷ mmc3_reg b.mmc3 7 ∷ []
+    } }
+
+abbrev pub exp_onebus_write_mmc1 : ExpOneBus → (addr byte : ℕ) → ExpOneBus
+exp_onebus_write_mmc1 b addr byte =
+    let bits = bit_or (exp_onebus_saved b 1 / 2) (bit_and byte 1 * 16) in
+    let own : List ℕ =
+        cond (not (eqb (bit_and byte 128) 0))
+            (set (set (set b.own 4 (bit_or (exp_onebus_saved b 4) 12)) 1 0) 2 0)
+        (cond (leb 4 (exp_onebus_saved b 2))
+            (set (set (set b.own (4 + bit_and (addr / 8192) 3) bits) 1 0) 2 0)
+            (set (set b.own 1 bits) 2 (exp_onebus_saved b 2 + 1))) in
+    exp_onebus_show_mmc1 (record b { own = own })
+
+-- ---- The serial ROM of 408 ----
+
+abbrev pub exp_onebus_take_command : ExpOneBus → (bit : ℕ) → ExpOneBus
+exp_onebus_take_command b bit =
+    let command = bit_or (bit_and (exp_onebus_saved b 9) 127 * 2) (bit_and bit 1) in
+    let count = exp_onebus_saved b 8 in
+    let next : ℕ = cond (ltb count 7) (count + 1) (cond (eqb command 32) 8 0) in
+    record b { own = set (set (set (set b.own 9 command) 8 next) 10 0) 11 0 }
+
+abbrev pub exp_onebus_show_bit : ExpOneBus → ExpOneBus
+exp_onebus_show_bit b =
+    let at = exp_onebus_saved b 10 in
+    let bit = exp_onebus_saved b 11 in
+    let shown = set (set (set b.own 12 1) 13 at) 14 bit in
+    record b { own =
+        cond (leb 7 bit)
+            (set (set (cond (eqb at 255) (set shown 8 0) shown) 10 ((at + 1) % 256)) 11 0)
+            (set shown 11 (bit + 1)) }
+
+abbrev pub exp_onebus_write_serial : ExpOneBus → (byte : ℕ) → ExpOneBus
+exp_onebus_write_serial b byte =
+    cond (not (eqb (bit_and byte 4) 0)) (record b { own = set (set (set (set b.own 8 0) 9 0) 10 0) 11 0 })
+    (cond (eqb (bit_and (exp_onebus_port b 57) 2) 0 && not (eqb (bit_and byte 2) 0))
+        (cond (ltb (exp_onebus_saved b 8) 8) (exp_onebus_take_command b (byte / 8)) (exp_onebus_show_bit b))
+        b)
+
+abbrev pub exp_onebus_write_low : ExpOneBus → (addr byte : ℕ) → ExpOneBus
+exp_onebus_write_low b addr byte =
+    cond (eqb (bit_and addr 65520) 20240) (exp_onebus_write_video b (bit_and addr 15) byte)
+    (cond (eqb (bit_and addr 65472) 16640)
+        (exp_onebus_write_port
+            (cond (eqb addr 16697 && eqb (exp_onebus_saved b 15) 1) (exp_onebus_write_serial b byte) b)
+            (bit_and addr 63) byte)
+    (cond (eqb addr 16962) (record b { own = set b.own 0 byte }) b))
+
+abbrev pub exp_onebus_cpu_write_board : ExpOneBus → (addr byte : ℕ) → ExpOneBus
+exp_onebus_cpu_write_board b addr byte =
+    cond (ltb addr 24576) (exp_onebus_write_low b addr byte)
+    (cond (ltb addr 32768) b
+    (cond (eqb (exp_onebus_chip b) 2) (exp_onebus_write_mmc1 b addr byte)
+    (cond (eqb (exp_onebus_chip b) 3) (exp_onebus_write_unrom b byte)
+    (cond (eqb (bit_and (exp_onebus_port b 11) 8) 0) (exp_onebus_write_mmc3 b addr byte) b))))
+
+abbrev pub exp_onebus_cpu_write_ram : (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+exp_onebus_cpu_write_ram prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 32768) (write_prg_ram prg_ram addr byte) prg_ram

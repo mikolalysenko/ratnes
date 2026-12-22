@@ -1376,6 +1376,35 @@ The VRC1, VRC3, VRC6, VRC7, H3001 and the others are written again there, withou
   mapper 189's register, which takes the address for the data when the write is at `$6000-$7FFF`.
 - Not compared with anything: the interrupts, and `$07`, `$0D`, `$0F` and `$10` of 446's submapper 2, which only the page has.
 
+### Consoles whose CPU and PPU share one address space (`exp_onebus.rt`, `exp_onebus_write.rt`)
+
+Plug-and-play games have the NES on one chip, which VR Technology's VT02 began, and that chip has a cartridge's bank registers in itself.
+An image of such a game needs that console, not a board. `ratnes` has the part that games written for a VT02 use.
+
+| Mapper | Name | Where it is from |
+|---|---|---|
+| 256 | The console by itself; the submappers exchange the bank registers | The wiki's pages for its [registers](https://www.nesdev.org/wiki/VT02%2B_Registers), its [PRG](https://www.nesdev.org/wiki/VT02%2B_PRG-ROM_Bankswitching) and [CHR banks](https://www.nesdev.org/wiki/VT02%2B_CHR-ROM_Bankswitching) and [the mapper](https://www.nesdev.org/wiki/NES_2.0_Mapper_256); FCEUmm for submapper 5 |
+| 270 | With outer banks of 16 MiB, by `$412C` | [The wiki's page](https://www.nesdev.org/wiki/NES_2.0_Mapper_270); FCEUmm for how each submapper wires them |
+| 408 | Konami's *Arcade Advanced*: 16 MiB by `$4139` or, with a serial ROM, by `$410F` | [The wiki's page](https://www.nesdev.org/wiki/NES_2.0_Mapper_408); FCEUmm for the MMC1, the UNROM and the serial ROM |
+| 436 | ZLX-08 | [The wiki's page](https://www.nesdev.org/wiki/NES_2.0_Mapper_436); FCEUmm for submapper 1 |
+
+- The registers are an MMC3's twice over: at `$8000-$FFFF`, unless bit 3 of `$410B` turns those off, and at `$2012-$2017` (CHR) and
+  `$4101-$4108` (interrupts, bank select, mirroring, PRG). `$410A`, `$410B`, `$4100`, `$2018` and `$201A` add more lines above the banks. The MMC3 here
+  is the [revision](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) that interrupts when its counter becomes 0, and not each time that it is 0.
+- A NES has its PPU's registers again at `$2010-$201F`. For these mappers the console (`crates/nes/src/vt.rt`) keeps writes there from the PPU
+  and hands them to the board at `$4F10-$4F1F`, which is where `cartcheck` has them.
+- Without CHR ROM the PPU sees the PRG ROM (`one_space`).
+- With bit 7 of `$410B` the timer counts lines instead of rises of A12. Here the third read in a row of one nametable address is a line, as for the MMC5.
+- 270 has CHR RAM by `$4242`, and 408 by bit 3 of `$4100`. 408's `$410B` can also put an MMC1 or a UNROM at `$8000-$FFFF`. Its serial ROM is
+  the image's miscellaneous ROM: after the command `$20`, `$4139` shows its bits one by one.
+- The [wiki](https://www.nesdev.org/wiki/VT02%2B_Registers) leaves bit 0 of `$4101` in place, which FCEUmm clears; here it stays. The wiki's row for submapper 5 of 256 leaves two
+  banks without a register, so here it has the order that FCEUmm gives it, which is submapper 1's at `$2012-$2017`. A write to `$4102` clears the counter here, and in FCEUmm it only reloads it.
+- **Not here:** the VT03's pictures with 16 colours and its longer CHR addresses, the second half of the sound chip and its samples,
+  the DMA's other targets (`$4034`), the RS-232 port, light guns, and video RAM as CHR RAM. A game that needs one of these will look
+  or sound wrong. Submappers 10 to 15, whose CPU has exchanged bits in its opcodes, are refused.
+- FCEUmm's core and `ratnes` showed the same banks and mirroring in 108 images of random writes of 2 MiB and in 72 of 32 MiB, for every submapper.
+  The programs in them ran on both whole consoles. `tests/expected/board-exp-onebus.txt` has 36 of these runs. Not compared: the interrupts, the serial ROM.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -1416,6 +1445,7 @@ These do, in `Cart::reset`:
 | 483, 498, 499, 546, 613, 637, 638, the [experimental](#an-mmc1-with-a-register-beside-it-exp_mmc1rt) boards with an MMC1 | Any reset | 483 and 613 go to the next game, and the others' register is 0 again; the MMC1 and the MMC3 keep theirs (`UNPINNED`) |
 | 563, 570, 571, 617, 635, the [experimental](#a-vrc4-or-vrc2-with-something-beside-it-exp_vrcrt) boards with a VRC | Any reset | The register beside the chip is 0 again, and 563's interrupts are off; the chip keeps what it has (`UNPINNED`) |
 | 446, 468, the [experimental](#multicarts-that-imitate-other-boards-exp_hostrt-guisert) multicarts that imitate other boards | Any reset | As at power-on: 446 shows its menu; 468's serial chip keeps its bytes (`UNPINNED`) |
+| 256, 270, 408, 436, the [experimental](#consoles-whose-cpu-and-ppu-share-one-address-space-exp_onebusrt-exp_onebus_writert) consoles on one chip | Any reset | As at power-on (`UNPINNED`) |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |

@@ -1,0 +1,440 @@
+//! EXPERIMENTAL. ROMs for the consoles on one chip that VR Technology's VT02 began, in which the CPU and the PPU
+//! share one address space, "OneBus". The bank registers are the console's, and stand here because a
+//! cartridge of ratnes is what has banks. They can be reached as an MMC3's as well.
+//!
+//! - https://www.nesdev.org/wiki/VT02%2B_Registers, https://www.nesdev.org/wiki/VT02%2B_PRG-ROM_Bankswitching and
+//!   https://www.nesdev.org/wiki/VT02%2B_CHR-ROM_Bankswitching
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_256, https://www.nesdev.org/wiki/NES_2.0_Mapper_270,
+//!   https://www.nesdev.org/wiki/NES_2.0_Mapper_408 and https://www.nesdev.org/wiki/NES_2.0_Mapper_436
+//! - What isn't there is from FCEUmm's source: all that 408 has of its own, 436's submapper 1, that writes above
+//!   $8000 reach the MMC3's registers unless $410B bit 3 is set, what the registers are at power-on, and the
+//!   exchanged registers of 256's submapper 5, whose row on the page leaves two banks without one.
+//!   https://github.com/libretro/libretro-fceumm/blob/fb919fb/src/boards/onebus.c
+//!
+//! UNPINNED, all of it (`exp.rt`). A ROM without CHR ROM shows the PPU its PRG ROM: `one_space` puts it there.
+//! The console hands its writes to $2010-$201F over at $4F10-$4F1F (`nes::vt`).
+//!
+//! Not here: the VT03's pictures of 16 colours and its address extension, the sound chip's second half and its
+//! samples, the DMA's other targets ($4034), the RS-232 port, the light guns and the internal video RAM as
+//! CHR RAM. Submappers 10 to 15, whose CPU has exchanged bits in its opcodes, are refused.
+//!
+//! | Field | |
+//! |---|---|
+//! | `cpu` | $4100 and $4109 to $413F; `mmc3` has $4101 to $4108 |
+//! | `ppu` | $2010, $2011 and $2018 to $201F; `mmc3` has the others |
+//! | `own` | 0: $4242; 408 has 1 and 2: an MMC1's shift register and its count, 4 to 7: that MMC1's registers, 8 to 14: the serial ROM (`exp_onebus_write.rt`), 15: 1 if the image has that ROM |
+#![dialect(Rust)]
+
+use super::mmc3::{Mmc3, Mmc3Revision};
+use super::{Arrangement, bank_offset, read_chr, read_prg_ram, write_chr};
+use crate::Rom;
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+
+/// The console, by the mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpOneBusKind {
+    M256,
+    M270,
+    M408,
+    M436,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpOneBus {
+    pub kind: ExpOneBusKind,
+    pub submapper: u8,
+    /// See the table above.
+    pub cpu: [u8; 64],
+    pub ppu: [u8; 16],
+    pub own: [u8; 16],
+    /// The PPU's last read, and how many reads in a row had its address, up to 3: the third is a new line.
+    pub seen: u16,
+    pub same: u8,
+    /// The bank registers, the mirroring and the timer, which both ways of reaching them share.
+    pub mmc3: Mmc3,
+}
+
+/// The console for a mapper number, or `None` if it isn't one of these.
+pub fn exp_onebus_kind(mapper: u16, submapper: u8) -> Option<ExpOneBusKind>
+    ensures sem { result ≡ specs.exp_onebus_kind mapper submapper }
+{
+    if submapper >= 10 {
+        return None;
+    }
+    match mapper {
+        256 => Some(ExpOneBusKind::M256),
+        270 => Some(ExpOneBusKind::M270),
+        408 => Some(ExpOneBusKind::M408),
+        436 => Some(ExpOneBusKind::M436),
+        _ => None,
+    }
+}
+
+/// The ROM as the PPU of such a console sees it: without CHR ROM the pictures are in the PRG ROM.
+pub fn one_space(rom: Rom) -> Rom
+    ensures sem { result ≡ specs.exp_onebus_one_space rom }
+{
+    let mut rom = rom;
+    let ours = match exp_onebus_kind(rom.header.mapper, rom.header.submapper) {
+        Some(_) => true,
+        None => false,
+    };
+    if ours && rom.chr.is_empty() {
+        rom.chr = rom.prg.clone();
+    }
+    rom
+}
+
+/// The lines of a PRG bank that the bank registers have, by bits 0 to 2 of $410B.
+fn prg_mask(select: u8) -> u8
+    ensures sem { result ≡ specs.exp_onebus_prg_mask select }
+{
+    match select & 0x07 {
+        0 => 0x3F,
+        1 => 0x1F,
+        2 => 0x0F,
+        3 => 0x07,
+        4 => 0x03,
+        5 => 0x01,
+        6 => 0x00,
+        _ => 0xFF,
+    }
+}
+
+/// The same for a CHR bank and $201A. The pages call 3 and 7 invalid, and they are as 0 here.
+fn chr_mask(select: u8) -> u8
+    ensures sem { result ≡ specs.exp_onebus_chr_mask select }
+{
+    match select & 0x07 {
+        1 => 0x7F,
+        2 => 0x3F,
+        4 => 0x1F,
+        5 => 0x0F,
+        6 => 0x07,
+        _ => 0xFF,
+    }
+}
+
+impl ExpOneBus {
+    pub fn new(kind: ExpOneBusKind, submapper: u8) -> ExpOneBus
+        ensures sem { result ≡ specs.exp_onebus_new kind submapper }
+    {
+        let mut cpu = [0u8; 64];
+        cpu[0x0F] = 0xFF;
+        let mut own = [0u8; 16];
+        own[4] = 0x0C;
+        ExpOneBus {
+            kind,
+            submapper,
+            cpu,
+            ppu: [0; 16],
+            own,
+            seen: 0,
+            same: 0,
+            mmc3: Mmc3::with_revision(Mmc3Revision::Alt),
+        }
+    }
+
+    /// Whether the image has the serial ROM of 408: 256 bytes of miscellaneous ROM.
+    pub fn fit(&mut self, serial: bool)
+        ensures sem { self.new ≡ specs.exp_onebus_fit self.old serial }
+    {
+        self.own[15] = if serial { 1 } else { 0 };
+    }
+
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.exp_onebus_reset self.old }
+    {
+        let serial = self.saved(15) == 1;
+        *self = ExpOneBus::new(self.kind, self.submapper);
+        self.fit(serial);
+    }
+
+    /// The register at $4100 + `index`.
+    pub fn port_byte(&self, index: usize) -> u8
+        requires inside { index < 64 }
+        ensures sem { result ≡ specs.exp_onebus_port self.now index }
+    {
+        self.cpu[index]
+    }
+
+    pub fn port(&self, index: usize) -> usize
+        requires inside { index < 64 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_onebus_port self.now index }
+    {
+        self.port_byte(index) as usize
+    }
+
+    /// The register at $2010 + `index`.
+    pub fn video_byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.exp_onebus_video self.now index }
+    {
+        self.ppu[index]
+    }
+
+    pub fn video(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_onebus_video self.now index }
+    {
+        self.video_byte(index) as usize
+    }
+
+    pub fn own_byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.exp_onebus_saved self.now index }
+    {
+        self.own[index]
+    }
+
+    pub fn saved(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_onebus_saved self.now index }
+    {
+        self.own_byte(index) as usize
+    }
+
+    /// 408 takes writes above $8000 as an MMC1's or as a UNROM's by bits 5 and 4 of $410B: 2 and 3.
+    pub fn chip(&self) -> usize
+        ensures sem { result ≡ specs.exp_onebus_chip self.now }
+    {
+        match self.kind {
+            ExpOneBusKind::M408 => (self.port(0x0B) >> 4) & 0x03,
+            _ => 0,
+        }
+    }
+
+    /// The bank register of slot `s` of $8000-$FFFF. $4105 bit 6 exchanges $8000 and $C000.
+    fn asked(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_onebus_asked self.now s }
+    {
+        let swapped = (self.mmc3.bank_select & 0x40) != 0;
+        let first = if swapped { 2 } else { 0 };
+        if s == 1 {
+            self.mmc3.bank(7)
+        } else if s == 3 {
+            0xFF
+        } else if s == first {
+            self.mmc3.bank(6)
+        } else if (self.port(0x0B) & 0x40) != 0 {
+            self.port(0x09)
+        } else {
+            0xFE
+        }
+    }
+
+    /// The bank of 16 KiB that an MMC1 has in slot `s`, with the lines of `mask` its own and the others `beside`.
+    /// Both are in units of 8 KiB, whose lowest line isn't the MMC1's.
+    fn bank_mmc1(&self, mask: u8, beside: u8, s: usize) -> u8
+        ensures sem { result ≡ specs.exp_onebus_bank_mmc1 self.now mask beside s }
+    {
+        let mode = (self.own_byte(4) >> 2) & 0x03;
+        let asked = if mode == 3 && s >= 2 {
+            0xFF
+        } else if mode == 2 && s < 2 {
+            0
+        } else {
+            self.own_byte(7)
+        };
+        (asked & (mask >> 1)) | (beside >> 1)
+    }
+
+    /// The page of 8 KiB for that.
+    fn page_mmc1(&self, mask: u8, beside: u8, s: usize) -> usize
+        ensures sem { result ≡ specs.exp_onebus_page_mmc1 self.now mask beside s }
+    {
+        let bank = self.bank_mmc1(mask, beside, s) as usize;
+        if (self.own_byte(4) & 0x08) == 0 { ((bank & 0xFE) << 1) | s } else { (bank << 1) | (s & 1) }
+    }
+
+    /// The outer lines of 270, in units of 16 MiB: PRG and CHR A24 and A25.
+    fn outer_270(&self) -> usize
+        ensures small { result < 4 }
+        ensures sem { result ≡ specs.exp_onebus_outer_270 self.now }
+    {
+        let port = self.port(0x2C);
+        match self.submapper {
+            1 => (port >> 1) & 1,
+            2 => ((port >> 1) & 1) | ((port & 1) << 1),
+            3 => (port >> 2) & 1,
+            _ => (if (port & 0x06) != 0 { 1 } else { 0 }) | ((port & 1) << 1),
+        }
+    }
+
+    /// The same for 408: from the serial ROM's port, or $410F with that ROM there.
+    fn outer_408(&self) -> usize
+        ensures small { result < 8 }
+        ensures sem { result ≡ specs.exp_onebus_outer_408 self.now }
+    {
+        if self.saved(15) == 1 {
+            self.port(0x0F) >> 5
+        } else {
+            (self.port(0x39) >> 1) & 1
+        }
+    }
+
+    /// `page`, of 8 KiB, with the lines that a console has wired elsewhere.
+    fn outer_prg(&self, page: usize) -> usize
+        ensures sem { result ≡ specs.exp_onebus_outer_prg self.now page }
+    {
+        match self.kind {
+            ExpOneBusKind::M256 => page,
+            ExpOneBusKind::M270 => (page & 0x07FF) | (self.outer_270() << 11),
+            ExpOneBusKind::M408 => (page & 0x07FF) | (self.outer_408() << 11),
+            ExpOneBusKind::M436 => {
+                if self.submapper == 1 {
+                    let high = (self.port(0x1C) & 0x05) == 0x01;
+                    (page & 0x07FF) | (if high { 0x0800 } else { 0 })
+                } else {
+                    (page & 0x03FF) | ((self.port(0x0F) & 0x20) << 5) | ((self.port(0) & 0x40) << 5)
+                }
+            }
+        }
+    }
+
+    /// The same for a page of 1 KiB of CHR.
+    fn outer_chr(&self, page: usize) -> usize
+        ensures sem { result ≡ specs.exp_onebus_outer_chr self.now page }
+    {
+        match self.kind {
+            ExpOneBusKind::M256 => page,
+            ExpOneBusKind::M270 => (page & 0x3FFF) | (self.outer_270() << 14),
+            ExpOneBusKind::M408 => (page & 0x3FFF) | (self.outer_408() << 14),
+            ExpOneBusKind::M436 => {
+                if self.submapper == 1 {
+                    let high = (self.port(0x1C) & 0x05) == 0x01;
+                    (page & 0x3FFF) | (if high { 0x4000 } else { 0 })
+                } else {
+                    (page & 0x1FFF) | ((self.port(0x0F) & 0x20) << 8) | ((self.port(0) & 0x04) << 12)
+                }
+            }
+        }
+    }
+
+    /// The page of 8 KiB in slot `s` of $8000-$FFFF.
+    fn page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_onebus_page self.now s }
+    {
+        let mask = prg_mask(self.port_byte(0x0B));
+        let beside = self.port_byte(0x0A) & (0xFF - mask);
+        let high = (self.port(0) & 0xF0) << 4;
+        let page = if self.chip() == 2 {
+            self.page_mmc1(mask, beside, s)
+        } else {
+            (self.asked(s) & (mask as usize)) | (beside as usize)
+        };
+        self.outer_prg(page | high)
+    }
+
+    /// The page of 1 KiB of CHR for `addr`.
+    fn tile(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.exp_onebus_tile self.now addr }
+    {
+        let mask = chr_mask(self.video_byte(0x0A)) as usize;
+        let page = (self.mmc3.chr_bank(addr) & mask) | (self.video(0x0A) & (0xFF - mask));
+        self.outer_chr(page | ((self.video(0x08) & 0x70) << 4) | ((self.port(0) & 0x0F) << 11))
+    }
+
+    /// Whether the PPU has 8 KiB of RAM for its tiles, without banks.
+    fn on_ram(&self) -> bool
+        ensures sem { result ≡ specs.exp_onebus_on_ram self.now }
+    {
+        match self.kind {
+            ExpOneBusKind::M270 => (self.saved(0) & 0x01) != 0,
+            ExpOneBusKind::M408 => (self.port(0) & 0x08) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], misc: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_onebus_cpu_read self.now prg.now misc.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.page(((addr >> 13) & 0x03) as usize);
+                Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+            }
+        } else if addr >= 0x6000 {
+            read_prg_ram(prg_ram, addr)
+        } else {
+            self.read_port(misc, addr)
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.exp_onebus_arrangement self.now }
+    {
+        self.mmc3.arrangement()
+    }
+
+    /// The timer counts rises of A12, as an MMC3 does, unless $410B bit 7 has it count lines.
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_onebus_ppu_addr self.old addr }
+    {
+        if (self.port(0x0B) & 0x80) == 0 {
+            self.mmc3.ppu_addr(addr);
+        }
+    }
+
+    /// The PPU ends a line with two reads of one address in a nametable and begins the next with a third.
+    /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
+    pub fn ppu_read_step(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_onebus_ppu_read_step self.old addr }
+    {
+        let again = addr == self.seen && addr >= 0x2000;
+        let line = again && self.same == 1;
+        self.seen = addr;
+        self.same = if !again {
+            0
+        } else if self.same == 0 {
+            1
+        } else {
+            2
+        };
+        if line && (self.port(0x0B) & 0x80) != 0 {
+            self.mmc3.clock_irq();
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.exp_onebus_cpu_clock self.old }
+    {
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.exp_onebus_irq self.now }
+    {
+        self.mmc3.irq()
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.exp_onebus_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        if self.on_ram() {
+            read_chr(&[], chr_ram, CHR_1K, ((addr >> 10) & 0x07) as usize, addr)
+        } else {
+            read_chr(chr, chr_ram, CHR_1K, self.tile(addr), addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.exp_onebus_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if self.on_ram() {
+            write_chr(&[], chr_ram, CHR_1K, ((addr >> 10) & 0x07) as usize, addr, data);
+        } else {
+            write_chr(chr, chr_ram, CHR_1K, self.tile(addr), addr, data);
+        }
+    }
+}
