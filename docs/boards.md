@@ -524,6 +524,31 @@ One state (`VrcClone`: the `Vrc24` of [`vrc24.rt`](../crates/cart/src/board/vrc2
 - [529](https://www.nesdev.org/wiki/NES_2.0_Mapper_529) has a serial EEPROM and isn't supported yet.
 - `tests/test_board_vrcclone.py` checks the module against the wiki's tables; no test from hardware covers these boards.
 
+## The 8025 and the AA6023 (`crates/cart/src/board/mmc3ext.rt`, `mmc3ext_write.rt`)
+
+Two chips that are an MMC3 and more. One state (`Mmc3Ext`: an `Mmc3`, 16 bytes of outer registers, the bank registers
+with all their bits, and which 1 KiB of the pattern tables the PPU's address last lay in), one specification
+(`specs/Mmc3ext.antt`) and one codec.
+
+| Mapper | Chip and boards |
+|---|---|
+| [176](https://www.nesdev.org/wiki/INES_Mapper_176) | 8025. Outer banks at `$5010-$5013`, modes for NROM, UNROM and CNROM games, and on submappers 1 and 2 an extended mode with four more bank registers. Submapper 2 (FS005) has 32 KiB of PRG RAM; 3, 4 and 5 differ in where the highest PRG lines come from |
+| [268](https://www.nesdev.org/wiki/NES_2.0_Mapper_268) | AA6023, sold as SMD132 and SMD133. Six outer registers at `$6000`, `$7000` or `$5000`, with a lock; PRG ROM of up to 64 MiB. All twelve submappers |
+| [523](https://www.nesdev.org/wiki/NES_2.0_Mapper_523) | FS005 with 2 KiB CHR banks and nametables that the board wires |
+
+- The page of 268 links to the data sheets of the AA6023A and the AA6023B. They settle what the page leaves open: that
+  bits 6 to 4 of the third register turn CHR lines off, that the interrupt line rests in the mode for small games, and
+  that CPU A14 holds PRG A18 and A19 high in the mode for large UNROM games.
+- They contradict it in one place: with bit 0 of the fifth register clear, the sheets have 4 KiB of CHR RAM beside the
+  ROM where the page has none. ratnes follows the page.
+- `UNPINNED`: that; the Sharp interrupt counter of the 8025; its solder pad, in the setting that its page says is good
+  for any image; that its latch for UNROM and CNROM games takes every write to ROM; its PRG modes 6 and 7; all eight
+  PRG bits in submapper 2's extended mode; the values that the AA6023's bank registers start with; where the 4 KiB of
+  RAM at `$5000` lie that it can turn on; that a reset leaves the 8025 and both MMC3s alone.
+- The AA6023's modes for more hardware on the board (`$xxx5`, bits 3 to 0) are not covered: no known cartridge has it.
+- `tests/test_board_mmc3ext.py` checks the module against the wiki's tables and the data sheets; no test from hardware
+  covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -538,6 +563,7 @@ These do, in `Cart::reset`:
 | [126](https://www.nesdev.org/wiki/INES_Mapper_126), [134](https://www.nesdev.org/wiki/INES_Mapper_134), [372](https://www.nesdev.org/wiki/NES_2.0_Mapper_372), [373](https://www.nesdev.org/wiki/NES_2.0_Mapper_373), [401](https://www.nesdev.org/wiki/NES_2.0_Mapper_401), [412](https://www.nesdev.org/wiki/NES_2.0_Mapper_412), [422](https://www.nesdev.org/wiki/NES_2.0_Mapper_422), [457](https://www.nesdev.org/wiki/NES_2.0_Mapper_457), [458](https://www.nesdev.org/wiki/NES_2.0_Mapper_458), [460](https://www.nesdev.org/wiki/NES_2.0_Mapper_460), [534](https://www.nesdev.org/wiki/NES_2.0_Mapper_534) | Any reset | Clears the outer registers and their locks, but not the MMC3 |
 | [353](https://www.nesdev.org/wiki/NES_2.0_Mapper_353), [456](https://www.nesdev.org/wiki/NES_2.0_Mapper_456) | Any reset | Clears the outer bank, but not the MMC3 |
 | [215](https://www.nesdev.org/wiki/INES_Mapper_215) | Any reset | Shows the last outer bank again; the mode and the scrambling stay |
+| [268](https://www.nesdev.org/wiki/NES_2.0_Mapper_268) | Any reset | Clears the six outer registers and their locks; the MMC3 stays |
 | [324](https://www.nesdev.org/wiki/NES_2.0_Mapper_324), [470](https://www.nesdev.org/wiki/NES_2.0_Mapper_470) | Any reset | Clears the outer bank, and 324's lock, but not the game's bank |
 | [313](https://www.nesdev.org/wiki/NES_2.0_Mapper_313) | Any reset | Shows the next game |
 | [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381) | Any reset | Shows the next game; changes to the other chip; changes to the other half |
