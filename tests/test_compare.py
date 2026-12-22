@@ -503,7 +503,9 @@ def _cart_crate_mappers():
             | _match_arm_mappers("lib.rt", "build_pic")
             | _match_arm_mappers("board/ramcart.rt", "ramcart_kind")
             | _match_arm_mappers("board/exp_latch.rt", "first_kind")
-            | _match_arm_mappers("board/exp_latch.rt", "exp_latch_kind"))
+            | _match_arm_mappers("board/exp_latch.rt", "exp_latch_kind")
+            | _match_arm_mappers("board/exp_mmc3.rt", "low_kind")
+            | _match_arm_mappers("board/exp_mmc3.rt", "exp_mmc3_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):
