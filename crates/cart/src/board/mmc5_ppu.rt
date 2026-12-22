@@ -1,0 +1,399 @@
+//! The MMC5's side of the PPU's bus: it finds lines and tiles by watching the PPU's reads, and puts
+//! its own banks, nametable bytes and colours in place of the usual ones.
+//!
+//! What it does read by read is from the traced die, checked against what was measured at the pins:
+//! - the trace and its schematics (sheets "scanline detection", "ppu fetch counting", "v split",
+//!   "chr a0 a1 a2", "chr bank selection logic", "nametable mapping", "ppu data bus", "exram mode"):
+//!   https://github.com/benboldtumd/mmc5-decap
+//! - which reads get the sprites' banks: numbers 130 to 161 of a line and, on line 0 only, 2 to 4 too:
+//!   https://forums.nesdev.org/viewtopic.php?p=229375#p229375
+//! - the third read of one nametable address, and the read after it that starts the line:
+//!   https://forums.nesdev.org/viewtopic.php?p=234130#p234130
+//! - the wrong tiles that this gives at the left of line 0:
+//!   https://forums.nesdev.org/viewtopic.php?p=233136#p233136
+//!
+//! The chip counts reads so that tile `t` of a line (0 and 1 are fetched at the end of the line before)
+//! has the numbers `4 * t + 2` to `4 * t + 5`:
+//!
+//! | number | read |
+//! |---|---|
+//! | 10 | tile 2's nametable byte, and the two idle reads before it: the count stands still |
+//! | 11 | tile 2's attribute byte, where the line starts and the count goes on |
+//! | 12-137 | the tiles up to 33 |
+//! | 138-167 | the sprites, up to the last but one read for the eighth |
+//! | 0, 1 | its two pattern bytes |
+//! | 2-9 | tiles 0 and 1 of the next line |
+#![dialect(Rust)]
+
+use super::mmc5::{
+    EXRAM_LEN, Mmc5, VRAM_IN_FRAME, VRAM_IRQ_PENDING, VRAM_RENDERING, VRAM_SPRITE_8X16, set_vram_flag,
+    vram_byte, vram_flag,
+};
+use super::{read_chr, write_chr};
+
+const CHR_1K: usize = 1024;
+
+impl Mmc5 {
+    /// Whether the next read starts a line, whatever its address: the three before it had one
+    /// nametable address.
+    /// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+    pub fn starting(&self) -> bool
+        ensures sem { result ≡ specs.mmc5_starting self.now }
+    {
+        self.nt_match_count == 3
+    }
+
+    /// The "in frame" flag as a read finds it: a read that starts a line sets it, but for line 240,
+    /// which clears it.
+    pub fn frame_now(&self, vram: &[u8]) -> bool
+        ensures sem { result ≡ specs.mmc5_frame_now self.now vram.now }
+    {
+        let in_frame = vram_flag(vram, VRAM_IN_FRAME);
+        if self.starting() {
+            !in_frame || self.scanline_counter < 239
+        } else {
+            in_frame
+        }
+    }
+
+    /// Whether the chip may substitute anything: only in the frame, and while `$2001` says that the
+    /// PPU renders. https://www.nesdev.org/wiki/MMC5#PPU_Data_Substitution_Enable_.28.242001_.3D_PPUMASK.29
+    pub fn rendering(&self, vram: &[u8]) -> bool
+        ensures sem { result ≡ specs.mmc5_rendering self.now vram.now }
+    {
+        vram_flag(vram, VRAM_RENDERING) && self.frame_now(vram)
+    }
+
+    /// The number of the read that comes now.
+    pub fn fetch_now(&self) -> u8
+        ensures sem { result ≡ specs.mmc5_fetch_now self.now }
+    {
+        if self.starting() { 11 } else { self.fetch }
+    }
+
+    /// Whether a nametable or attribute byte read now is in the split. Extended RAM modes 2 and 3 have
+    /// no split. https://www.nesdev.org/wiki/MMC5#Vertical_Split_Mode_.28.245200.29
+    pub fn split_now(&self, vram: &[u8]) -> bool
+        ensures sem { result ≡ specs.mmc5_split_now self.now vram.now }
+    {
+        let right = (self.split_mode & 0x40) != 0;
+        let inside = if right { self.split_reached } else { !self.split_reached };
+        inside
+            && (self.split_mode & 0x80) != 0
+            && self.exram_mode < 2
+            && (self.shown & 1) != 0
+            && self.rendering(vram)
+    }
+
+    /// Where the split has the byte of read `fetch`: its nametable is the ExRAM, its column the tile's
+    /// place in the line and its row that of its own line counter.
+    /// https://www.nesdev.org/wiki/MMC5#Method_of_Operation
+    pub fn split_address(&self, fetch: u8) -> usize
+        ensures inside { result < 1024 }
+        ensures sem { result ≡ specs.mmc5_split_address self.now fetch }
+    {
+        if (fetch & 1) == 0 {
+            ((self.split_line >> 3) as usize) * 32 + (((fetch >> 2) & 31) as usize)
+        } else {
+            960 + ((self.split_line >> 5) as usize) * 8 + (((fetch >> 4) & 7) as usize)
+        }
+    }
+
+    /// The ExRAM byte for a read of `addr`: 0 in the modes that give the ExRAM to the CPU.
+    /// https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
+    pub fn exram_byte(&self, vram: &[u8], addr: u16, split: bool) -> u8
+        ensures sem { result ≡ specs.mmc5_exram_byte self.now vram.now addr split }
+    {
+        if self.exram_mode >= 2 {
+            0
+        } else if split {
+            vram_byte(vram, self.split_address(self.fetch_now()))
+        } else {
+            vram_byte(vram, (addr as usize) & (EXRAM_LEN - 1))
+        }
+    }
+
+    /// The colour that takes the place of an attribute byte: in the split two bits of the ExRAM's
+    /// attribute byte, elsewhere the upper two bits of the tile's ExRAM byte, for all four quarters.
+    /// The split picks its two bits as the PPU does.
+    /// https://www.nesdev.org/wiki/MMC5#Extended_attribute_mode
+    pub fn colour_byte(&self, byte: u8, split: bool) -> u8
+        ensures sem { result ≡ specs.mmc5_colour_byte self.now byte split }
+    {
+        let pair = if split {
+            let at = ((self.split_line >> 4) & 1) * 4 + ((self.fetch_now() >> 3) & 1) * 2;
+            (byte >> at) & 3
+        } else {
+            self.ext >> 6
+        };
+        pair * 0x55
+    }
+
+    /// What `$5105` maps where `addr` is: 0 and 1 the console's two nametables, 2 the ExRAM, 3 the fill
+    /// mode. https://www.nesdev.org/wiki/MMC5#Nametable_mapping_.28.245105.29
+    pub fn nt_source(&self, addr: u16) -> u8
+        ensures small { result < 4 }
+        ensures sem { result ≡ specs.mmc5_nt_source self.now addr }
+    {
+        (self.nt_map >> (((addr >> 10) & 3) * 2)) & 3
+    }
+
+    /// Reads a nametable or attribute byte. With extended attributes the chip switches the console's
+    /// RAM off for each tile's second read, and in the split for both; it answers itself whenever that
+    /// RAM is off. It decodes `$2000-$2FFF` only, so at `$3000-$3FFF` nothing answers and the bus keeps
+    /// the low byte of the address (UNPINNED).
+    /// https://www.nesdev.org/wiki/MMC5#Extended_attribute_mode
+    /// https://www.nesdev.org/wiki/MMC5#Nametable_mapping_.28.245105.29
+    /// https://www.nesdev.org/wiki/MMC5#Fill-mode_tile_.28.245106.29
+    /// https://www.nesdev.org/wiki/MMC5#Fill-mode_color_.28.245107.29
+    pub fn ppu_read_nt(&self, addr: u16, ciram: &[u8; 2048], vram: &[u8]) -> u8
+        ensures sem { result ≡ specs.mmc5_ppu_read_nt self.now addr ciram.now vram.now }
+    {
+        let inner = (addr as usize) & 0x03FF;
+        let source = self.nt_source(addr);
+        let split = self.split_now(vram);
+        let extended = self.exram_mode == 1 && self.rendering(vram);
+        if addr >= 0x3000 {
+            (addr & 0xFF) as u8
+        } else if source < 2 && !split && !(extended && (self.fetch_now() & 3) == 3) {
+            ciram[(source as usize) * 1024 + inner]
+        } else {
+            self.own_byte(vram, addr, split, extended)
+        }
+    }
+
+    /// What the chip itself answers to a read of a nametable or attribute byte.
+    pub fn own_byte(&self, vram: &[u8], addr: u16, split: bool, extended: bool) -> u8
+        ensures sem { result ≡ specs.mmc5_own_byte self.now vram.now addr split extended }
+    {
+        let colour = (addr & 0x03C0) == 0x03C0;
+        let byte = self.exram_byte(vram, addr, split);
+        let source = self.nt_source(addr);
+        if colour && (split || extended) {
+            self.colour_byte(byte, split)
+        } else if split || source == 2 {
+            byte
+        } else if source == 3 {
+            if colour { self.fill_color * 0x55 } else { self.fill_tile }
+        } else {
+            0
+        }
+    }
+
+    /// Writes nametable space `$2000-$2FFF` to CIRAM or ExRAM per `$5105`.
+    /// Fill mode (3) and ExRAM modes 2/3 ignore PPU writes.
+    /// https://www.nesdev.org/wiki/MMC5#Nametable_mapping_.28.245105.29
+    pub fn ppu_write_nt(&self, addr: u16, data: u8, ciram: &mut [u8; 2048], vram: &mut [u8])
+        ensures sem_ciram { ciram.new ≡ specs.mmc5_ppu_write_nt_ciram self.now addr «data» ciram.old }
+        ensures sem_vram { vram.new ≡ specs.mmc5_ppu_write_nt_vram self.now addr «data» vram.old }
+    {
+        let inner = (addr as usize) & 0x03FF;
+        let source = self.nt_source(addr);
+        if addr < 0x3000 {
+            if source < 2 {
+                ciram[(source as usize) * 1024 + inner] = data;
+            } else if source == 2 && self.exram_mode < 2 {
+                set_vram_flag(vram, inner, data);
+            }
+        }
+    }
+
+    /// Whether the second set of CHR registers (`$5128-$512B`) is in use. Only 8x16 sprites have two:
+    /// then the background has the second while the PPU renders, and otherwise the set written last
+    /// serves for everything. `tiles` tells the background's reads.
+    /// https://www.nesdev.org/wiki/MMC5#CHR_Bankswitching_.28.245120-.245130.29
+    pub fn second_set(&self, vram: &[u8], tiles: bool) -> bool
+        ensures sem { result ≡ specs.mmc5_second_set self.now vram.now tiles }
+    {
+        let big = vram_byte(vram, VRAM_SPRITE_8X16);
+        if self.rendering(vram) {
+            tiles && (big & 1) != 0
+        } else {
+            (big & 2) != 0
+        }
+    }
+
+    /// The 1 KiB CHR bank at `addr`: in the split `$5202`'s, with extended attributes the tile's own,
+    /// both of 4 KiB whatever `$5101` says; for all other reads the CHR registers'.
+    /// https://www.nesdev.org/wiki/MMC5#Vertical_Split_Bank_.28.245202.29
+    /// https://www.nesdev.org/wiki/MMC5#Extended_attribute_mode
+    pub fn chr_bank(&self, vram: &[u8], addr: u16) -> usize
+        ensures sem { result ≡ specs.mmc5_chr_bank self.now vram.now addr }
+    {
+        let page = ((addr as usize) >> 10) & 3;
+        let rendering = self.rendering(vram);
+        let tiles = rendering && (self.shown & 4) != 0;
+        if rendering && (self.split_pipe & 2) != 0 {
+            (self.split_bank as usize) * 4 + page
+        } else if tiles && self.exram_mode == 1 {
+            ((self.chr_hi as usize) * 64 + ((self.ext & 0x3F) as usize)) * 4 + page
+        } else {
+            self.chr_bank_for(self.second_set(vram, tiles), addr)
+        }
+    }
+
+    /// Reads CHR space `$0000-$1FFF`. In the split every board leaves the row of the tile to the PPU's
+    /// own address lines ("CL" wiring), so the split's fine scroll has to match the picture's.
+    /// https://www.nesdev.org/wiki/MMC5#Vertical_Split_Scroll_.28.245201.29
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], vram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc5_ppu_read_chr self.now chr.now chr_ram.now vram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_1K, self.chr_bank(vram, addr), addr)
+    }
+
+    /// Writes CHR RAM space `$0000-$1FFF`, where a read would find the byte.
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], vram: &[u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.mmc5_ppu_write_chr self.now chr.now chr_ram.old vram.now addr «data» }
+    {
+        write_chr(chr, chr_ram, CHR_1K, self.chr_bank(vram, addr), addr, data);
+    }
+
+    /// One CPU M2 cycle. Three without a PPU read end the frame. Outside the frame the line counter
+    /// stands at 0, and a pending interrupt is dropped if a line is about to start: at the first line
+    /// of the next frame, that is, for nothing else but reading `$5204` clears it. While the chip may
+    /// not substitute, the split's line counter follows `$5201`.
+    /// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+    /// https://forums.nesdev.org/viewtopic.php?p=234372#p234372
+    pub fn cpu_clock(&mut self, vram: &mut [u8])
+        ensures sem_board { self.new ≡ specs.mmc5_cpu_clock_board self.old vram.old }
+        ensures sem_vram { vram.new ≡ specs.mmc5_cpu_clock_vram self.old vram.old }
+    {
+        if self.m2_idle < 3 {
+            self.m2_idle += 1;
+        }
+        if self.m2_idle >= 3 {
+            set_vram_flag(vram, VRAM_IN_FRAME, 0);
+            self.last_nt_addr = 0;
+        }
+        let in_frame = vram_flag(vram, VRAM_IN_FRAME);
+        if !in_frame {
+            self.scanline_counter = 0;
+            if self.starting() {
+                set_vram_flag(vram, VRAM_IRQ_PENDING, 0);
+            }
+        }
+        if !(in_frame && vram_flag(vram, VRAM_RENDERING)) {
+            self.shown = 0;
+            self.split_pipe = 0;
+            self.split_line = self.split_scroll;
+        }
+    }
+
+    /// A read that starts a line: the counter goes on, and is compared with `$5203`. The first line
+    /// of a frame is number 0 and drops a pending interrupt; line 240 ends the frame.
+    /// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+    /// https://forums.nesdev.org/viewtopic.php?p=234700#p234700
+    pub fn start_line(&mut self, vram: &mut [u8])
+        ensures sem_board { self.new ≡ specs.mmc5_start_line self.old vram.old }
+        ensures sem_vram { vram.new ≡ specs.mmc5_start_line_vram self.old vram.old }
+    {
+        self.fetch = 11;
+        self.counting = true;
+        if vram_flag(vram, VRAM_IN_FRAME) {
+            let line = self.scanline_counter.wrapping_add(1);
+            self.scanline_counter = line;
+            if line == self.irq_scanline {
+                set_vram_flag(vram, VRAM_IRQ_PENDING, 1);
+            }
+            if line >= 240 {
+                set_vram_flag(vram, VRAM_IN_FRAME, 0);
+            }
+        } else {
+            self.scanline_counter = 0;
+            set_vram_flag(vram, VRAM_IRQ_PENDING, 0);
+            set_vram_flag(vram, VRAM_IN_FRAME, 1);
+        }
+    }
+
+    /// The end of read 167, two reads before the next line's tile 0: the background follows, and the
+    /// split's line counter goes on, from 239 to 0.
+    /// https://www.nesdev.org/wiki/MMC5#Method_of_Operation
+    pub fn end_line(&mut self, rendering: bool)
+        ensures sem { self.new ≡ specs.mmc5_end_line self.old rendering }
+    {
+        self.fetch = 0;
+        self.background = true;
+        self.split_reached = false;
+        if rendering {
+            let line = self.split_line;
+            self.split_line = if line == 239 { 0 } else { line.wrapping_add(1) };
+        }
+    }
+
+    /// The count after a read in the frame.
+    pub fn count_read(&mut self, rendering: bool)
+        ensures sem { self.new ≡ specs.mmc5_count_read self.old rendering }
+    {
+        let fetch = self.fetch;
+        self.fetch = fetch.wrapping_add(1);
+        if fetch == 9 {
+            self.counting = false;
+        }
+        if (fetch & 0xA7) == 0xA7 {
+            self.end_line(rendering);
+        } else if (fetch & 0x97) == 0x87 {
+            self.background = false;
+        }
+    }
+
+    /// The end of a read in the frame: what the last reads were moves up, and the split may begin.
+    pub fn end_read(&mut self, rendering: bool, split: bool)
+        ensures sem { self.new ≡ specs.mmc5_end_read self.old rendering split }
+    {
+        if rendering {
+            self.shown = (self.shown & 3) * 2 + (self.background as u8);
+            self.split_pipe = (self.split_pipe & 1) * 2 + (split as u8);
+        } else {
+            self.shown = 0;
+            self.split_pipe = 0;
+        }
+        if (self.fetch >> 2) == (self.split_mode & 0x1F) {
+            self.split_reached = true;
+        }
+        if self.counting {
+            self.count_read(rendering);
+        }
+    }
+
+    /// Counts how many reads in a row had one address in `$2000-$2FFF`.
+    pub fn match_read(&mut self, addr: u16)
+        requires masked { addr ≤ 16383 }
+        ensures sem { self.new ≡ specs.mmc5_match_read self.old addr }
+    {
+        if addr < 0x2000 || addr >= 0x3000 {
+            self.nt_match_count = 0;
+            self.last_nt_addr = 0;
+        } else if self.nt_match_count == 0 || addr != self.last_nt_addr {
+            self.nt_match_count = 1;
+            self.last_nt_addr = addr;
+        } else if self.nt_match_count < 3 {
+            self.nt_match_count += 1;
+        }
+    }
+
+    /// Everything that a PPU read does to the chip, after the byte has been read.
+    pub fn ppu_read_step(&mut self, addr: u16, vram: &mut [u8])
+        requires masked { addr ≤ 16383 }
+        ensures sem_board { self.new ≡ specs.mmc5_ppu_read_step_board self.old addr vram.old }
+        ensures sem_vram { vram.new ≡ specs.mmc5_ppu_read_step_vram self.old addr vram.old }
+    {
+        let rendering = self.rendering(vram);
+        let split = self.split_now(vram);
+        let started = self.starting();
+        self.m2_idle = 0;
+        if (self.fetch_now() & 3) == 2 && addr >= 0x2000 {
+            self.ext = self.exram_byte(vram, addr, split);
+        }
+        if started {
+            self.start_line(vram);
+        }
+        let in_frame = vram_flag(vram, VRAM_IN_FRAME);
+        if in_frame {
+            self.end_read(rendering, split);
+        }
+        self.match_read(addr);
+        if !in_frame && self.starting() {
+            set_vram_flag(vram, VRAM_IRQ_PENDING, 0);
+        }
+    }
+}

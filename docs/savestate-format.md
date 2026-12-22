@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`10`** (`nes::FORMAT_VERSION`).
+Format version: **`11`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `11`: the MMC5 (board tag `19` in `CART`) follows the PPU's reads as the chip does and has the vertical split; bit 1 of `vram[1025]` tells the CHR set written last.
 - Version `10`: J.Y. Company's ASIC (board tag `33` in `CART`) gained `mode`, `outer` and an MMC3, for mapper 394.
 - Version `9`: added `reset_wired` (`bool`) to `PPU\0`, in `save` and `key`.
 - Version `8`: `out_pipe` in `PPU\0` became two `u16`, each `<= 511`: the palette index of the pixel in front in bits 0-4, and the opaque pixel it covers in bits 5-8. `CART` gained board tags `20` and `21`.
