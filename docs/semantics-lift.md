@@ -1498,7 +1498,8 @@ price 1. The CLI requires positive exit counts and positive,
 nonincreasing residual prices. Equal prices allow a division of the
 work inside a single tick. The receipt `parts=2+1+1+1` gives the
 allocation of a lower bound of 5. No additional credit comes from
-passing control between files.
+passing control between files. Any of the tables can have
+[books of its own](#several-books-that-share-a-table-with---joint-file).
 
 In a segment, reserve the last K rows of the preceding table as
 explicit exits for `--then K S NEXT`. An exit is a started, positive
@@ -1706,11 +1707,29 @@ the frames until then have paid. `together` in
 certificate, as for a single book.
 
 `--joint` also works with `--via TESTS --segment TAIL --remaining R`, with a raw or a
-packed prefix and with `--then` links. The books then belong to the last table of the
-chain, and its members use them through the bonds. They are proved for that table's
-goals before any of its rows may use them, and the claim is the same as without them
-([Chain](../crates/lift/specs/Batch.antt)). `--gap-site` and `--via` without a segment
-refuse the option.
+packed prefix. In a chain with `--then`, every table can have a file of its own:
+
+```text
+--segment A --segment-joint X --remaining 3 --then 1 2 B --then-joint Y --then 1 1 C
+```
+
+| Option | The table that it belongs to |
+|---|---|
+| `--segment-joint FILE` | that of `--segment` |
+| `--then-joint FILE` | that of the `--then K S NEXT` directly before it. Anywhere else it is refused |
+| `--joint FILE` | the last one of the chain, which is that of `--segment` if there is no `--then` |
+
+`--joint` can't be mixed with the other two, since beside them it would read as if it
+belonged to the option before it. A table without a file is checked as usual.
+
+The members of a table use its books through the bonds, and those of no other table.
+A bond may lead to the exits that the table reserves for `--then`, but one that starts
+at such an exit is never used: only the next table can close it. The books are proved
+for the table's goals before any of its rows may use them, and the claim is the same as
+without them ([Chain](../crates/lift/specs/Batch.antt)). The checker goes from the last
+table to the first and frees the books of one before it reads those of the next. The
+bytes of all the files stay in memory until the end. `--gap-site` refuses all three
+options, and so does `--via` without a segment.
 
 The file is laid out like a book, with these differences:
 
@@ -1731,7 +1750,12 @@ the message for a stray exit that costs too much. `successor without a row` and
 `row outside the table` say what they mean. `fact without an owner` has the RAM
 byte as its node, or 2048 and the pair as its target. The other two are about a
 member, given as the node: `entry outside the table`, and `entry of a book` with
-the book as its target. `tests/test_lift_joint.py` writes small files from scratch.
+the book as its target. After `--segment` the table is the number of the table in the
+chain, as below, and `book=` gives the number of the book in that table's file, for
+example `[successor without a row table=0 book=1 row=0 pc=$8040 node=0 target=0]`.
+`fact without an owner` has no such number. A file that can't be read as one of books
+ends its message with `[file of books table=0]`.
+`tests/test_lift_joint.py` writes small files from scratch.
 
 #### Locating a failed check
 
