@@ -51,7 +51,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `specs/Vrcclone.antt`, `specs/Mmc3ext.antt`,
   `specs/Counted.antt`, `specs/Autochr.antt` (with `specs/Microwire.antt`), `specs/Mmc1multi.antt`,
   `specs/Lone.antt`, `specs/Multichip.antt`, `specs/Mmc3vram.antt`, `specs/Mmc3chip.antt`, `specs/Vrc5.antt`, `specs/Tilebank.antt`, `specs/Pic.antt`, `specs/Ramcart.antt`, `specs/Fds.antt`
-  (with `specs/FdsSound.antt`) and `specs/Exp.antt` (with `specs/ExpLatch.antt`, `specs/ExpMmc3.antt`, `specs/ExpRegs.antt`, `specs/ExpMmc1.antt`, `specs/ExpVrc.antt`, `specs/ExpLone.antt`, `specs/ExpHost.antt` and `specs/Guise.antt`)
+  (with `specs/FdsSound.antt`) and `specs/Exp.antt` (with `specs/ExpLatch.antt`, `specs/ExpMmc3.antt`, `specs/ExpRegs.antt`, `specs/ExpMmc1.antt`, `specs/ExpVrc.antt`, `specs/ExpLone.antt`, `specs/ExpHost.antt`, `specs/Guise.antt` and `specs/ExpOneBus.antt`)
 - `crates/cart/src/ines.rt`: `parse_mirroring`, `nes2_ram_size`, `nes2_rom_size`, `parse_ines`,
   `parse_nes2`, `parse`
 - `crates/cart/src/lib.rt`: `build_board`, `build_paged`, `build_ntbank`, `build_fcg`, `build_mmc3x`, `build_multi`,
