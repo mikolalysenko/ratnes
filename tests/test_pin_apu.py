@@ -164,8 +164,8 @@ class FrameCounterResetDelayPinTests(unittest.TestCase):
     def test_frame_counter_reset_delay_both_parities(self):
         # https://www.nesdev.org/wiki/APU_Frame_Counter
         # On reset in 5-step mode, the pending rewrite takes effect 3 CPU cycles
-        # later on even parity and 4 CPU cycles later on odd parity, emitting an
-        # immediate quarter+half frame clock that loads pulse1's envelope to 15.
+        # later on even parity and 4 CPU cycles later on odd parity, and one cycle before
+        # that come the quarter and half frame clocks that load pulse1's envelope to 15.
         for extra_cyc, expected_delay in ((1, 3), (0, 4)):
             with self.subTest(parity="even" if expected_delay == 3 else "odd"):
                 cmds = [
@@ -181,7 +181,7 @@ class FrameCounterResetDelayPinTests(unittest.TestCase):
                     "w 4001 08",  # sweep negate=1
                     "w 4002 FF",
                     "w 4003 0F",  # start=1, length=254
-                    f"c {expected_delay - 1}",
+                    f"c {expected_delay - 2}",
                     "lv",
                     "c 1",
                     "lv",

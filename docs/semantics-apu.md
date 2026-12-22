@@ -80,7 +80,9 @@ records the PAL and Dendy clone additions (`region2`, issue #28).
   - Comments across `crates/apu/src/` and `crates/apu/specs/` now share one convention matching
     `crates/nes/src/dma.rt` and `crates/nes/specs/Ports.antt`: `odd_cycle == false` is PUT
     (even CPU cycle from power-on; `$4017` write delay = 3; deferred `$4015` IRQ clear on
-    PUT→GET) and `odd_cycle == true` is GET (odd CPU cycle; `$4017` write delay = 4).
+    PUT→GET) and `odd_cycle == true` is GET (odd CPU cycle; `$4017` write delay = 4). The delay
+    is that of the counter's reset; the quarter and half frame clocks of a write with bit 7 come
+    one cycle before it, on a PUT cycle like every step of the sequence (`frame_clock`).
   - **Pulse and DMC (GET, `odd_cycle == true`):** `dmc_power_on` starts `timer_counter` at the odd
     `dmc_reset_timer = 1023`, so its even-period reloads fall on GET cycles alongside
     `pulse1`/`pulse2`. Reset empties the timer's 9-bit LFSR, and from 0 it takes 512 APU cycles to
