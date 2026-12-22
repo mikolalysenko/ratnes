@@ -130,6 +130,13 @@ hardware behaviour; they are listed separately below each hardware result.
 - **`$4017` write delay `odd_cycle ? 4 : 3`** (`crates/apu/src/frame.rt`):
   - At `2`/`3`: AccuracyCoin (3): `APU Tests / Frame Counter 4-step`, `APU Tests / Frame Counter 5-step`, `APU Tests / Frame Counter IRQ`; blargg (8): `apu_test/apu_test.nes`, `apu_test/rom_singles/4-jitter.nes`, `apu_test/rom_singles/5-len_timing.nes`, `apu_test/rom_singles/6-irq_flag_timing.nes`, `cpu_interrupts_v2/cpu_interrupts.nes`, `cpu_interrupts_v2/rom_singles/3-nmi_and_irq.nes`, `cpu_interrupts_v2/rom_singles/4-irq_and_dma.nes`, `cpu_interrupts_v2/rom_singles/5-branch_delays_irq.nes`; onscreen (6): `blargg_apu_2005.07.30/04.clock_jitter.nes`, `05.len_timing_mode0.nes`, `06.len_timing_mode1.nes`, `07.irq_flag_timing.nes`, `08.irq_timing.nes`, `10.len_halt_timing.nes`; synthetic (11): `test_4017_inhibit_sets_status_flag_on_29828_29829_without_irq`, `test_4017_write_delay_both_parities`, `test_ntsc_4step_exact_timings`, `test_ntsc_5step_exact_timings`, `test_pal_4step_exact_timings`, `test_pal_5step_exact_timings`, `test_reload_race_with_half_frame_clock`, `test_32_steps_at_exact_period`, `probe:p07_frame_irq_inhibit`, `probe:p08_4017_parity`, `probe:p13_len_halt_reload`
   - At `4`/`5`: tied by proof to `FrameCounter::pending_delay_bound: { pending_delay ≤ 4 }` (`frame-impl-FrameCounter-write`)
+- **The clocks of a `$4017` write with bit 7** (`crates/apu/src/frame.rt`):
+  - On the cycle of the counter's reset, where ratnes had them until 2026-12-22: `test_apu_2` tests 1, 5 and 11 fail in
+    every power-on state, since a write whose clock meets the sequence's half-frame step clocks the units twice.
+  - One cycle before the reset, where they are now: read off the 2A03's transistor netlist
+    ([Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03)) at both parities. In the same run its own steps start 7,457, 14,913,
+    22,371, 29,829 and 37,281 cycles after a reset, as in ratnes. Synthetic: `test_4017_clock_that_meets_a_step_counts_once`.
+    UNPINNED for the 2A07.
 - **`DMC_RATE_PAL[15]` `50`** (`crates/apu/src/dmc.rt`):
   - At `49` and `51`: hardware tests all pass (including `pal_apu_tests`); synthetic: `test_apu.py::test_short_sample_playback_and_rate_tables`
 - **PAL 5-step half-frame `41565`** (`crates/apu/src/frame.rt`):
